@@ -31,6 +31,20 @@ const links = [
   { href: "/rules", label: "规则", icon: BookOpen },
 ];
 
+function PageSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="h-10 w-48 animate-pulse rounded-lg bg-muted" />
+      <div className="h-24 animate-pulse rounded-xl bg-muted" />
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
+      </div>
+    </div>
+  );
+}
+
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
 
@@ -101,20 +115,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
           {mounted ? children : <PageSkeleton />}
         </main>
-      </div>
-    </div>
-  );
-}
-
-function PageSkeleton() {
-  return (
-    <div className="space-y-4">
-      <div className="h-10 w-48 animate-pulse rounded-lg bg-muted" />
-      <div className="h-24 animate-pulse rounded-xl bg-muted" />
-      <div className="grid gap-3 sm:grid-cols-3">
-        <div className="h-28 animate-pulse rounded-xl bg-muted" />
-        <div className="h-28 animate-pulse rounded-xl bg-muted" />
-        <div className="h-28 animate-pulse rounded-xl bg-muted" />
       </div>
     </div>
   );
