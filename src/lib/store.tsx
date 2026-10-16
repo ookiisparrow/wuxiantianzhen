@@ -4,6 +4,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useSyncExternalStore,
   type ReactNode,
@@ -293,14 +294,14 @@ function reducer(state: AppState, action: Action): AppState {
 
 interface StoreValue {
   state: AppState;
-  ready: boolean;
   dispatch: (action: Action) => void;
 }
 
 const StoreContext = createContext<StoreValue | null>(null);
 
 const listeners = new Set<() => void>();
-let current = createSeedState();
+const serverSnapshot = createSeedState();
+let current: AppState = serverSnapshot;
 let loaded = false;
 
 function emit() {
@@ -315,20 +316,16 @@ function subscribe(listener: () => void) {
 function readStorage() {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createSeedState();
+    if (!raw) return serverSnapshot;
     const parsed = JSON.parse(raw) as AppState;
     if (parsed?.styles && parsed?.weavers) return parsed;
   } catch {
     // Keep seed data if the browser cache is unreadable.
   }
-  return createSeedState();
+  return serverSnapshot;
 }
 
 function getClientSnapshot() {
-  if (!loaded) {
-    current = readStorage();
-    loaded = true;
-  }
   return current;
 }
 
@@ -340,11 +337,23 @@ function apply(action: Action) {
   emit();
 }
 
+function loadClientStore() {
+  if (loaded || typeof window === "undefined") return;
+  loaded = true;
+  const stored = readStorage();
+  if (stored === current) return;
+  current = stored;
+  emit();
+}
+
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const state = useSyncExternalStore(subscribe, getClientSnapshot, createSeedState);
-  const ready = useSyncExternalStore(subscribe, () => true, () => false);
+  const state = useSyncExternalStore(subscribe, getClientSnapshot, () => serverSnapshot);
   const dispatch = useCallback((action: Action) => apply(action), []);
-  const value = useMemo(() => ({ state, ready, dispatch }), [state, ready, dispatch]);
+  const value = useMemo(() => ({ state, dispatch }), [state, dispatch]);
+
+  useEffect(() => {
+    loadClientStore();
+  }, []);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }
@@ -357,6 +366,3 @@ export function useStore() {
   return value;
 }
 
-export function useOptionalStore() {
-  return useContext(StoreContext);
-}

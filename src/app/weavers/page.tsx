@@ -1,7 +1,6 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { WeaverStatusBadge } from "@/components/status-pills";
 import { Button } from "@/components/ui/button";
@@ -22,11 +21,7 @@ import { useStore } from "@/lib/store";
 import { toast } from "sonner";
 
 export default function WeaversPage() {
-  return (
-    <HydrateGate>
-      <WeaversBody />
-    </HydrateGate>
-  );
+  return <WeaversBody />;
 }
 
 function WeaversBody() {

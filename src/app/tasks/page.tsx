@@ -2,7 +2,6 @@
 
 import { useMemo, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { TaskStatusBadge } from "@/components/status-pills";
 import { Button } from "@/components/ui/button";
@@ -39,11 +38,7 @@ import { useStore } from "@/lib/store";
 import { toast } from "sonner";
 
 export default function TasksPage() {
-  return (
-    <HydrateGate>
-      <TasksBody />
-    </HydrateGate>
-  );
+  return <TasksBody />;
 }
 
 function TasksBody() {

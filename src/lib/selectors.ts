@@ -254,9 +254,11 @@ export function alerts(state: AppState) {
 export function nextAction(state: AppState) {
   const submitted = state.tasks.find((task) => task.status === "submitted");
   if (submitted) {
+    const weaver = weaverById(state, submitted.weaverId);
+    const style = styleById(state, submitted.styleId);
     return {
       title: "先把到仓的一批验收掉",
-      detail: "阿秋的草莓钥匙扣已到仓。验收合格才会入库、记应付；不要先开新任务。",
+      detail: `${weaver?.name ?? "织女"}的${style?.name ?? "成品"}已到仓。验收合格才会入库、记应付；不要先开新任务。`,
       href: "/tasks",
       label: "去验收",
     };

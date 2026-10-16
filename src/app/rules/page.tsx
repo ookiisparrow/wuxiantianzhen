@@ -1,6 +1,5 @@
 "use client";
 
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,11 +8,7 @@ import { useStore } from "@/lib/store";
 import { toast } from "sonner";
 
 export default function RulesPage() {
-  return (
-    <HydrateGate>
-      <RulesBody />
-    </HydrateGate>
-  );
+  return <RulesBody />;
 }
 
 function RulesBody() {

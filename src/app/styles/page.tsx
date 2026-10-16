@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, type ComponentProps } from "react";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { TierBadge } from "@/components/status-pills";
 import { Button } from "@/components/ui/button";
@@ -32,11 +31,7 @@ import type { StyleTier } from "@/lib/types";
 import { toast } from "sonner";
 
 export default function StylesPage() {
-  return (
-    <HydrateGate>
-      <StylesBody />
-    </HydrateGate>
-  );
+  return <StylesBody />;
 }
 
 function StylesBody() {

@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -26,11 +25,7 @@ const pipeline = [
 ];
 
 export default function OverviewPage() {
-  return (
-    <HydrateGate>
-      <OverviewBody />
-    </HydrateGate>
-  );
+  return <OverviewBody />;
 }
 
 function OverviewBody() {

@@ -2,7 +2,6 @@
 
 import { useMemo, useState } from "react";
 import { EmptyState } from "@/components/empty-state";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { OrderStatusBadge } from "@/components/status-pills";
 import { Button } from "@/components/ui/button";
@@ -39,11 +38,7 @@ import { useStore } from "@/lib/store";
 import { toast } from "sonner";
 
 export default function OrdersPage() {
-  return (
-    <HydrateGate>
-      <OrdersBody />
-    </HydrateGate>
-  );
+  return <OrdersBody />;
 }
 
 function OrdersBody() {

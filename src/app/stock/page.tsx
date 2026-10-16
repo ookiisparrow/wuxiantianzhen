@@ -1,7 +1,6 @@
 "use client";
 
 import { EmptyState } from "@/components/empty-state";
-import { HydrateGate } from "@/components/hydrate-gate";
 import { PageHeader } from "@/components/page-header";
 import { TierBadge } from "@/components/status-pills";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -18,11 +17,7 @@ import { styleStock } from "@/lib/selectors";
 import { useStore } from "@/lib/store";
 
 export default function StockPage() {
-  return (
-    <HydrateGate>
-      <StockBody />
-    </HydrateGate>
-  );
+  return <StockBody />;
 }
 
 function StockBody() {
