@@ -17,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
 const links = [
@@ -60,6 +61,7 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
+  const { mounted } = useStore();
   const [open, setOpen] = useState(false);
 
   return (
@@ -97,8 +99,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </SheetContent>
         </Sheet>
         <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
-          {children}
+          {mounted ? children : <PageSkeleton />}
         </main>
+      </div>
+    </div>
+  );
+}
+
+function PageSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="h-10 w-48 animate-pulse rounded-lg bg-muted" />
+      <div className="h-24 animate-pulse rounded-xl bg-muted" />
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
+        <div className="h-28 animate-pulse rounded-xl bg-muted" />
       </div>
     </div>
   );

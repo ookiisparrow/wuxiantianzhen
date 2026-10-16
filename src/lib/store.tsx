@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -294,6 +295,7 @@ function reducer(state: AppState, action: Action): AppState {
 
 interface StoreValue {
   state: AppState;
+  mounted: boolean;
   dispatch: (action: Action) => void;
 }
 
@@ -347,12 +349,18 @@ function loadClientStore() {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
+  const [mounted, setMounted] = useState(false);
   const state = useSyncExternalStore(subscribe, getClientSnapshot, () => serverSnapshot);
   const dispatch = useCallback((action: Action) => apply(action), []);
-  const value = useMemo(() => ({ state, dispatch }), [state, dispatch]);
+  const value = useMemo(
+    () => ({ state, mounted, dispatch }),
+    [state, mounted, dispatch],
+  );
 
   useEffect(() => {
     loadClientStore();
+    const frame = requestAnimationFrame(() => setMounted(true));
+    return () => cancelAnimationFrame(frame);
   }, []);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
