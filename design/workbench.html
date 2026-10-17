@@ -467,6 +467,31 @@
     pointer-events: none;
   }
 
+  .sheet-frame {
+    position: relative;
+    flex: none;
+    border: 1px solid #d8c0a8;
+    border-radius: 24px;
+    background: #fffdf8;
+    box-shadow:
+      0 2px 2px rgba(34, 26, 22, 0.08),
+      0 24px 60px rgba(60, 42, 30, 0.18);
+    transform-origin: top center;
+  }
+
+  .sheet-frame .frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 24px;
+    background: #fffdf8;
+    display: block;
+  }
+
+  .sheet-frame .comment-layer,
+  .sheet-frame .canvas-shield,
+  .sheet-frame .canvas-status { border-radius: 24px; }
+
   .island {
     position: absolute;
     top: 9px;
@@ -1383,7 +1408,8 @@
     color: var(--ink-3);
   }
 
-  .canvas-card .phone { margin: 0 auto; }
+  .canvas-card .phone,
+  .canvas-card .sheet-frame { margin: 0 auto; }
   .canvas-card .phone .frame {
     width: 100%;
     height: 100%;
@@ -1522,6 +1548,8 @@
     padding: 6px 0;
     font-size: 10.5px;
   }
+
+  body.sheet-active .phone-only { display: none; }
 
   .canvas-actions #deleteCanvas { color: #9a3a26; }
   .canvas-actions button:disabled { opacity: 0.45; cursor: default; }
@@ -1668,7 +1696,7 @@
         <div class="screen-meta" id="screenRoute">#/pages/login/login</div>
       </section>
 
-      <section class="panel">
+      <section class="panel phone-only">
         <h2>设计 Token</h2>
         <div class="swatches" id="swatches">
           <label class="swatch"><input type="color" data-token="brand" /><span>主色<em id="hex-brand"></em></span></label>
@@ -1683,7 +1711,7 @@
         </div>
       </section>
 
-      <section class="panel">
+      <section class="panel phone-only">
         <h2>对比度检查</h2>
         <div class="checks" id="checks"></div>
       </section>
@@ -1878,6 +1906,9 @@
       note: String(overrides.note || "").slice(0, 160),
       src: String(overrides.src || FRAME_SRC),
       seed: String(overrides.seed || ""),
+      kind: overrides.kind === "sheet" ? "sheet" : "phone",
+      sheetWidth: Number(overrides.sheetWidth) || 1440,
+      sheetHeight: Number(overrides.sheetHeight) || 1250,
       route,
       device,
       tokens,
@@ -2237,11 +2268,22 @@
     const iframe = card.querySelector("iframe");
     iframe.dataset.loading = "1";
     iframe.addEventListener("load", () => onFrameLoad(canvas, card));
-    iframe.src = canvasUrl(canvas, true);
+    iframe.src = canvas.kind === "sheet"
+      ? canvas.src + "?review=" + Date.now()
+      : canvasUrl(canvas, true);
   }
 
   function onFrameLoad(canvas, card) {
     const iframe = card.querySelector("iframe");
+    if (canvas.kind === "sheet") {
+      iframe.dataset.loading = "0";
+      const status = card.querySelector(".canvas-status");
+      if (status) status.hidden = true;
+      banner.hidden = true;
+      updateLayers();
+      fitCanvases();
+      return;
+    }
     let doc;
     try {
       doc = iframe.contentDocument;
@@ -2302,11 +2344,14 @@
     status.hidden = false;
     status.textContent = "载入 " + canvas.src + "…";
     updateLayers();
-    iframe.src = canvasUrl(canvas, true);
+    iframe.src = canvas.kind === "sheet"
+      ? canvas.src + "?review=" + Date.now()
+      : canvasUrl(canvas, true);
   }
 
   function createCanvasCard(canvas) {
     const card = document.createElement("article");
+    const isSheet = canvas.kind === "sheet";
     card.className = "canvas-card" + (canvas.id === state.activeId ? " active" : "");
     card.dataset.canvasId = canvas.id;
     card.innerHTML = `
@@ -2320,8 +2365,8 @@
         <button class="canvas-open" data-open="${canvas.id}" title="新窗口打开">↗</button>
         <button class="canvas-delete" data-delete="${canvas.id}" title="删除这个画板">×</button>
       </header>
-      <div class="phone" style="width:${canvas.device + 20}px">
-        <div class="island"></div>
+      <div class="${isSheet ? "sheet-frame" : "phone"} canvas-screen" style="width:${isSheet ? canvas.sheetWidth : canvas.device + 20}px;height:${isSheet ? canvas.sheetHeight : 864}px">
+        ${isSheet ? "" : '<div class="island"></div>'}
         <iframe class="frame" title="${escapeHtml(canvas.name)}"></iframe>
         <div class="canvas-status">载入 ${escapeHtml(canvas.src)}…</div>
         <div class="canvas-shield" data-activate="${canvas.id}" title="设为当前画板" hidden><span>设为当前</span></div>
@@ -2347,7 +2392,7 @@
     bindCommentLayer(card, canvas);
     card.querySelector("[data-open]").addEventListener("click", (event) => {
       event.stopPropagation();
-      window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
+      window.open(isSheet ? canvas.src : canvas.src + "#" + canvas.route, "_blank", "noopener");
     });
     card.querySelector("[data-delete]").addEventListener("click", (event) => {
       event.stopPropagation();
@@ -2373,11 +2418,16 @@
     const badge = card.querySelector(".canvas-count");
     badge.textContent = count ? String(count) : "";
     badge.hidden = count === 0;
+    const isSheet = canvas.kind === "sheet";
     const foot = card.querySelectorAll(".canvas-foot span");
-    foot[0].textContent = canvas.device + "px · " + presetLabel(canvas);
+    foot[0].textContent = isSheet
+      ? canvas.sheetWidth + "px · 探索板"
+      : canvas.device + "px · " + presetLabel(canvas);
     foot[1].textContent = canvas.src;
-    card.querySelector(".phone").style.width = (canvas.device + 20) + "px";
-    card.title = canvas.route;
+    const screen = card.querySelector(".canvas-screen");
+    screen.style.width = (isSheet ? canvas.sheetWidth : canvas.device + 20) + "px";
+    screen.style.height = (isSheet ? canvas.sheetHeight : 864) + "px";
+    card.title = isSheet ? canvas.src : canvas.route;
     card.classList.toggle("active", canvas.id === state.activeId);
   }
 
@@ -2436,8 +2486,12 @@
     boardEl.classList.toggle("compare", state.board);
     boardEl.classList.toggle("focus", !state.board);
     const button = document.getElementById("toggleBoard");
-    button.textContent = state.board ? "手机" : "探索";
-    button.title = state.board ? "切回单部手机模拟" : "平铺所有画板，做设计探索";
+    const current = activeCanvas();
+    const sheetActive = Boolean(current) && current.kind === "sheet";
+    button.textContent = state.board ? (sheetActive ? "单板" : "手机") : "探索";
+    button.title = state.board
+      ? (sheetActive ? "只看这张探索板" : "切回单部手机模拟")
+      : "平铺所有画板，做设计探索";
     button.classList.toggle("on", state.board);
     button.disabled = state.canvases.length === 0;
     const sync = document.getElementById("syncToggle");
@@ -2465,24 +2519,32 @@
 
   function fitCanvases() {
     const height = canvasEl.clientHeight;
+    const width = canvasEl.clientWidth || 900;
     if (!height) return;
-    const total = 864 + 94;
-    let zoom = Math.min(1, Math.max(0.5, (height - 18) / total));
-    if (state.board) {
-      const width = canvasEl.clientWidth || 900;
-      const baseWidth = Math.max(410, ...state.canvases.map((canvas) => canvas.device + 20));
-      const perRow = state.canvases.length >= 3 && width >= 760 ? 3 : 2;
-      const maxCard = (width - 40 - 22 * (perRow - 1)) / perRow;
-      const byWidth = (maxCard - 20) / baseWidth;
-      const byHeight = (height - 26) / total;
-      zoom = Math.min(0.7, Math.max(0.38, Math.min(byHeight, byWidth)));
-    }
+    const phoneCount = state.canvases.filter((canvas) => canvas.kind !== "sheet").length;
+    const perRow = phoneCount >= 3 && width >= 760 ? 3 : 2;
+    const maxPhoneCard = (width - 40 - 22 * (perRow - 1)) / perRow;
     state.canvases.forEach((canvas) => {
       const card = cardFor(canvas.id);
       if (!card) return;
-      const phone = card.querySelector(".phone");
-      phone.style.zoom = String(zoom);
-      card.style.width = (canvas.device + 20) * zoom + 20 + "px";
+      const screen = card.querySelector(".canvas-screen");
+      const isSheet = canvas.kind === "sheet";
+      const baseWidth = isSheet ? canvas.sheetWidth : canvas.device + 20;
+      const baseHeight = isSheet ? canvas.sheetHeight : 864;
+      let zoom;
+      if (!state.board) {
+        zoom = Math.min(1, (width - 40) / baseWidth, (height - (isSheet ? 80 : 26)) / baseHeight);
+        zoom = Math.max(0.2, zoom);
+      } else if (isSheet) {
+        const sheetWidth = Math.min(width - 40, 940);
+        zoom = Math.min(0.62, Math.max(0.28, Math.min(sheetWidth / baseWidth, (height - 70) / baseHeight)));
+      } else {
+        const byWidth = (maxPhoneCard - 20) / baseWidth;
+        const byHeight = (height - 26) / (864 + 94);
+        zoom = Math.min(0.7, Math.max(0.38, Math.min(byHeight, byWidth)));
+      }
+      screen.style.zoom = String(zoom);
+      card.style.width = baseWidth * zoom + 20 + "px";
     });
   }
 
@@ -2577,6 +2639,9 @@
           note: source.note,
           src: source.src,
           seed: sourceSeed,
+          kind: source.kind,
+          sheetWidth: source.sheetWidth,
+          sheetHeight: source.sheetHeight,
           route: sourceRoute,
           device: sourceDevice,
           tokens: sourceTokens,
@@ -2694,15 +2759,34 @@
   function updateActive() {
     const canvas = activeCanvas();
     if (!canvas) {
+      document.body.classList.remove("sheet-active");
       document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
       document.getElementById("screenName").textContent = "还没有画板";
       document.getElementById("currentName").textContent = "还没有画板";
       document.getElementById("routeLabel").textContent = "#";
       document.getElementById("screenRoute").textContent = "#";
-      document.querySelectorAll("#sizes button").forEach((button) => button.classList.remove("on"));
+      document.querySelectorAll("#sizes button").forEach((button) => {
+        button.classList.remove("on");
+        button.disabled = true;
+      });
       updateBadges();
       return;
     }
+    if (canvas.kind === "sheet") {
+      document.body.classList.add("sheet-active");
+      document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
+      document.getElementById("screenName").textContent = canvas.name;
+      document.getElementById("currentName").textContent = canvas.name;
+      document.getElementById("routeLabel").textContent = "探索板";
+      document.getElementById("screenRoute").textContent = "整张设计稿";
+      document.querySelectorAll("#sizes button").forEach((button) => {
+        button.classList.remove("on");
+        button.disabled = true;
+      });
+      updateBadges();
+      return;
+    }
+    document.body.classList.remove("sheet-active");
     document.querySelectorAll(".nav-item").forEach((item) => {
       item.classList.toggle("on", item.dataset.route === canvas.route);
     });
@@ -2713,6 +2797,7 @@
     document.getElementById("screenRoute").textContent = "#" + canvas.route;
     updateBadges();
     document.querySelectorAll("#sizes button").forEach((button) => {
+      button.disabled = false;
       button.classList.toggle("on", Number(button.dataset.size) === canvas.device);
     });
   }
@@ -2743,8 +2828,13 @@
 
   function navigate(route) {
     if (!NAMES[route]) return;
-    if (!activeCanvas()) {
+    const active = activeCanvas();
+    if (!active) {
       flash("先新建一块画板");
+      return;
+    }
+    if (active.kind === "sheet") {
+      flash("探索板是整张设计稿，用标签切换");
       return;
     }
     clearSelection();
@@ -2776,11 +2866,18 @@
       canvasMeta.textContent = "还没有画板";
       versionSelect.innerHTML = "";
       topHtmlSelect.innerHTML = "";
+      document.querySelectorAll("#sizes button").forEach((button) => { button.disabled = true; });
       return;
     }
     nameInput.value = canvas.name;
     noteInput.value = canvas.note;
-    canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
+    const isSheet = canvas.kind === "sheet";
+    versionSelect.disabled = isSheet;
+    topHtmlSelect.disabled = isSheet;
+    canvasMeta.textContent = isSheet
+      ? canvas.sheetWidth + "px · 探索板"
+      : canvas.device + "px · " + presetLabel(canvas);
+    document.querySelectorAll("#sizes button").forEach((button) => { button.disabled = isSheet; });
     renderVersionOptions();
   }
 
@@ -2871,12 +2968,18 @@
       const label = data.file === FRAME_SRC ? "当前原型" : data.file.replace(/\.html$/i, "");
       versions = versions.filter((version) => version.file !== data.file);
       versions.push({ file: data.file, label });
+      const sheetMatch = content.match(/<meta[^>]+name=["']wb-artboard["'][^>]+content=["']sheet["']/i);
+      const widthMatch = content.match(/<meta[^>]+name=["']wb-width["'][^>]+content=["'](\d+)["']/i);
+      const heightMatch = content.match(/<meta[^>]+name=["']wb-height["'][^>]+content=["'](\d+)["']/i);
       const source = activeCanvas();
       const canvas = makeCanvas(state.canvases.length, {
         name: label,
-        note: "新 HTML 画板，做设计探索。",
+        note: sheetMatch ? "新的探索稿：整张设计板。" : "新 HTML 画板，做设计探索。",
         src: data.file,
-        seed: source ? source.seed : "",
+        seed: source && !sheetMatch ? source.seed : "",
+        kind: sheetMatch ? "sheet" : "phone",
+        sheetWidth: widthMatch ? Number(widthMatch[1]) : 1440,
+        sheetHeight: heightMatch ? Number(heightMatch[1]) : 1250,
         route: source ? source.route : "/pages/login/login",
         device: source ? source.device : 390,
         tokens: source ? { ...source.tokens } : { ...PRESETS.warm },
@@ -2920,6 +3023,81 @@
       versions.unshift({ file: FRAME_SRC, label: "prototype.html" });
     }
     renderVersionOptions();
+    maybeAddLoginSheet();
+  }
+
+  function maybeAddLoginSheet() {
+    if (!versions.some((version) => version.file === "login-explore.html")) return;
+    const existing = state.canvases.find((canvas) => canvas.src === "login-explore.html");
+    if (existing && existing.kind !== "sheet") {
+      existing.kind = "sheet";
+      existing.sheetWidth = 1440;
+      existing.sheetHeight = 1250;
+      state.activeId = existing.id;
+      state.board = false;
+      persistCanvases();
+      persistMode();
+      updateCanvasCard(existing);
+      renderTabs();
+      renderInspector();
+      renderTokens();
+      updateActive();
+      renderComments();
+      applyBoardMode();
+      applyLayout();
+      fitCanvases();
+      try {
+        localStorage.setItem("wb-login-sheet-added", "1");
+      } catch {}
+      flash("登录页探索已换成宽画板");
+      return;
+    }
+    let added = false;
+    try {
+      added = localStorage.getItem("wb-login-sheet-added") === "1";
+    } catch {}
+    if (added) return;
+    if (existing) {
+      try {
+        localStorage.setItem("wb-login-sheet-added", "1");
+      } catch {}
+      return;
+    }
+    if (state.canvases.length >= MAX_CANVASES) return;
+    const sheet = makeCanvas(state.canvases.length, {
+      name: "登录页探索",
+      note: "A 少读 / B 先看钱 / C 有人带；三屏平铺。",
+      src: "login-explore.html",
+      kind: "sheet",
+      sheetWidth: 1440,
+      sheetHeight: 1250,
+      route: "/pages/login/login",
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+    });
+    state.canvases.push(sheet);
+    state.activeId = sheet.id;
+    state.board = false;
+    state.sync = false;
+    persistCanvases();
+    persistMode();
+    appendCanvasCard(sheet);
+    renderVersionOptions();
+    renderTabs();
+    renderInspector();
+    renderTokens();
+    updateActive();
+    renderComments();
+    applyBoardMode();
+    applyLayout();
+    fitCanvases();
+    scrollActiveTab();
+    const card = cardFor(sheet.id);
+    if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
+    try {
+      localStorage.setItem("wb-login-sheet-added", "1");
+    } catch {}
+    flash("已加入登录页探索板");
   }
 
   /* ---------------- token ---------------- */
@@ -2957,15 +3135,16 @@
 
   function renderTokens() {
     const canvas = activeCanvas();
+    const isSheet = Boolean(canvas) && canvas.kind === "sheet";
     document.querySelectorAll("[data-token]").forEach((input) => {
-      input.disabled = !canvas;
+      input.disabled = !canvas || isSheet;
       if (canvas) input.value = canvas.tokens[input.dataset.token];
     });
     document.querySelectorAll("[data-preset]").forEach((button) => {
-      button.disabled = !canvas;
-      button.classList.toggle("on", Boolean(canvas) && button.dataset.preset === canvas.preset);
+      button.disabled = !canvas || isSheet;
+      button.classList.toggle("on", Boolean(canvas) && !isSheet && button.dataset.preset === canvas.preset);
     });
-    if (!canvas) {
+    if (!canvas || isSheet) {
       ["brand", "ink", "paper", "card"].forEach((key) => {
         const label = document.getElementById("hex-" + key);
         if (label) label.textContent = "—";
@@ -2987,7 +3166,8 @@
   }
 
   function renderChecks() {
-    if (!activeCanvas()) {
+    const canvas = activeCanvas();
+    if (!canvas || canvas.kind === "sheet") {
       document.getElementById("checks").innerHTML = "";
       return;
     }
@@ -3015,7 +3195,7 @@
 
   function applyPreset(name) {
     const canvas = activeCanvas();
-    if (!canvas) return;
+    if (!canvas || canvas.kind === "sheet") return;
     canvas.preset = name;
     canvas.tokens = { ...PRESETS[name] };
     persistCanvases();
@@ -3599,7 +3779,7 @@
       flash("先新建一块画板");
       return;
     }
-    window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
+    window.open(canvas.kind === "sheet" ? canvas.src : canvas.src + "#" + canvas.route, "_blank", "noopener");
   });
 
   document.getElementById("resetData").addEventListener("click", () => {
@@ -3631,7 +3811,7 @@
     const input = event.target.closest("[data-token]");
     if (!input) return;
     const canvas = activeCanvas();
-    if (!canvas) return;
+    if (!canvas || canvas.kind === "sheet") return;
     canvas.tokens[input.dataset.token] = input.value;
     canvas.preset = "";
     persistCanvases();
@@ -3790,6 +3970,7 @@
 
   setInterval(() => {
     state.canvases.forEach((canvas) => {
+      if (canvas.kind === "sheet") return;
       const iframe = frameFor(canvas.id);
       if (!iframe || iframe.dataset.loading !== "0") return;
       const hash = frameHash(iframe);
