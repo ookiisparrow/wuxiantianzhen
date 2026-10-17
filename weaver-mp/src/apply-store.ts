@@ -298,7 +298,7 @@ export function seedDemoWorks() {
 }
 
 export function seedQuizAnswers() {
-  // 每题取第一个选项，用于演示推进。
+  // 每题取一个选项，用于演示推进。
   apply.quiz.answers = {
     q1: ["1-3"],
     q2: ["short", "inc", "ring", "slip"],

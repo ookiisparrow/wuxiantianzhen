@@ -1,5 +1,5 @@
 <template>
-  <view class="u-page quiz" :class="{ 'has-foot': current.multi }">
+  <view class="u-page quiz">
     <view class="top">
       <text class="progress-label">第 {{ index + 1 }} / {{ questions.length }} 题</text>
       <view class="top-actions">
@@ -34,9 +34,10 @@
       </view>
     </view>
 
-    <view v-if="current.multi" class="u-foot">
-      <button class="u-btn" :class="{ 'is-off': !picked.length }" :disabled="!picked.length" @click="next">选好了</button>
-      <text class="u-foot-hint">选完点这里</text>
+    <view class="u-foot">
+      <button class="u-btn" @click="next">
+        {{ index === questions.length - 1 ? "答完了" : "下一页" }}
+      </button>
     </view>
   </view>
 </template>
@@ -56,8 +57,7 @@ interface Option {
 interface Question {
   id: string;
   title: string;
-  hint: string;
-  multi: boolean;
+  multi?: boolean;
   options: Option[];
 }
 
@@ -65,8 +65,6 @@ const questions: Question[] = [
   {
     id: "q1",
     title: "钩织多久了？",
-    hint: "看你会做什么款。",
-    multi: false,
     options: [
       { value: "under-half", label: "不到半年", weight: 1 },
       { value: "half-one", label: "半年到一年", weight: 2 },
@@ -77,7 +75,6 @@ const questions: Question[] = [
   {
     id: "q2",
     title: "你会哪些针法？",
-    hint: "决定给你什么图解。",
     multi: true,
     options: [
       { value: "short", label: "短针", weight: 1 },
@@ -92,8 +89,6 @@ const questions: Question[] = [
   {
     id: "q3",
     title: "能照图解自己做吗？",
-    hint: "会看图，才能做。",
-    multi: false,
     options: [
       { value: "solo", label: "能，看图就会", weight: 4 },
       { value: "explain", label: "要人讲一遍", weight: 3 },
@@ -104,7 +99,6 @@ const questions: Question[] = [
   {
     id: "q4",
     title: "做过哪些？",
-    hint: "看给你推什么活。",
     multi: true,
     options: [
       { value: "pin", label: "胸针、发饰", weight: 1 },
@@ -118,8 +112,6 @@ const questions: Question[] = [
   {
     id: "q5",
     title: "每周能做多久？",
-    hint: "按这个排活，别多报。",
-    multi: false,
     options: [
       { value: "lt5", label: "5 小时以内", weight: 1, note: "约 2–3 件" },
       { value: "5-10", label: "5–10 小时", weight: 2, note: "约 4–6 件" },
@@ -130,8 +122,6 @@ const questions: Question[] = [
   {
     id: "q6",
     title: "一次能做多久？",
-    hint: "做久了手会松。",
-    multi: false,
     options: [
       { value: "lt30", label: "半小时内", weight: 1 },
       { value: "30-60", label: "半小时到 1 小时", weight: 2 },
@@ -142,8 +132,6 @@ const questions: Question[] = [
   {
     id: "q7",
     title: "尺寸不对，怎么办？",
-    hint: "照实选，不扣分。",
-    multi: false,
     options: [
       { value: "redo", label: "拆了重做", weight: 4 },
       { value: "adjust", label: "先调，再问", weight: 3 },
@@ -154,8 +142,6 @@ const questions: Question[] = [
   {
     id: "q8",
     title: "你想怎么合作？",
-    hint: "以后能改。",
-    multi: false,
     options: [
       { value: "long", label: "长期做几款", weight: 3 },
       { value: "order", label: "有单就接", weight: 2 },
@@ -183,19 +169,10 @@ function choose(value: string) {
     picked.value = picked.value.includes(value)
       ? picked.value.filter((item) => item !== value)
       : [...picked.value, value];
-    setAnswer(current.value.id, picked.value);
-    return;
+  } else {
+    picked.value = [value];
   }
-  picked.value = [value];
   setAnswer(current.value.id, picked.value);
-  if (index.value < questions.length - 1) {
-    setTimeout(() => {
-      index.value += 1;
-      loadPicked();
-    }, 380);
-    return;
-  }
-  setTimeout(() => submit(), 450);
 }
 
 function next() {
@@ -246,7 +223,7 @@ function submit() {
 
 <style scoped>
 .quiz {
-  padding-bottom: calc(291rpx + env(safe-area-inset-bottom));
+  padding-bottom: calc(269rpx + env(safe-area-inset-bottom));
 }
 
 .top {
@@ -255,21 +232,29 @@ function submit() {
   justify-content: space-between;
 }
 
-.count {
+.progress-label {
+  font-size: 29rpx;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.top-actions {
   display: flex;
-  align-items: baseline;
-  gap: 4rpx;
+  align-items: center;
+  gap: 20rpx;
 }
 
-.count-now {
-  font-size: 45rpx;
-  font-weight: 650;
-  color: var(--brand);
-}
-
-.count-all {
+.back-link {
   font-size: 27rpx;
   color: var(--ink-3);
+}
+
+.multi {
+  padding: 4rpx 16rpx;
+  border-radius: 1119rpx;
+  background: #f3e2d9;
+  color: var(--brand);
+  font-size: 27rpx;
 }
 
 .track {
@@ -288,30 +273,14 @@ function submit() {
 }
 
 .q-head {
-  margin-top: 58rpx;
-}
-
-.q-index {
-  display: block;
-  font-size: 27rpx;
-  letter-spacing: 3rpx;
-  color: var(--ink-3);
+  margin-top: 49rpx;
 }
 
 .q-title {
   display: block;
-  margin-top: 20rpx;
-  font-size: 52rpx;
-  line-height: 1.34;
+  font-size: 54rpx;
+  line-height: 1.4;
   font-weight: 650;
-}
-
-.q-hint {
-  display: block;
-  margin-top: 16rpx;
-  font-size: 27rpx;
-  line-height: 1.6;
-  color: var(--ink-2);
 }
 
 .options {
@@ -325,6 +294,7 @@ function submit() {
   display: flex;
   align-items: flex-start;
   gap: 22rpx;
+  min-height: 112rpx;
   padding: 31rpx 27rpx;
   border-radius: 27rpx;
   background: var(--card);
@@ -371,95 +341,12 @@ function submit() {
 }
 
 .option-label {
-  font-size: 32rpx;
+  font-size: 34rpx;
   line-height: 1.5;
 }
 
 .option-note {
   font-size: 27rpx;
   color: var(--ink-3);
-}
-
-.tip {
-  display: block;
-  margin-top: 31rpx;
-  text-align: center;
-  font-size: 27rpx;
-  color: var(--ink-3);
-}
-
-.foot-row {
-  display: flex;
-  gap: 18rpx;
-}
-
-.back {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 202rpx;
-  height: 108rpx;
-  line-height: 1;
-  border-radius: 1119rpx;
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--ink-2);
-  font-size: 31rpx;
-}
-
-.next {
-  flex: 1;
-}
-
-.quiz {
-  padding-bottom: 90rpx;
-}
-
-.quiz.has-foot {
-  padding-bottom: calc(269rpx + env(safe-area-inset-bottom));
-}
-
-.progress-label {
-  font-size: 29rpx;
-  font-weight: 600;
-  color: var(--ink-2);
-}
-
-.top-actions {
-  display: flex;
-  align-items: center;
-  gap: 20rpx;
-}
-
-.multi {
-  padding: 4rpx 16rpx;
-  border-radius: 1119rpx;
-  background: #f3e2d9;
-  color: var(--brand);
-  font-size: 27rpx;
-}
-
-.back-link {
-  font-size: 27rpx;
-  color: var(--ink-3);
-}
-
-.q-head {
-  margin-top: 49rpx;
-}
-
-.q-title {
-  font-size: 54rpx;
-  line-height: 1.4;
-  font-weight: 650;
-}
-
-.option {
-  min-height: 112rpx;
-}
-
-.option-label {
-  font-size: 34rpx;
 }
 </style>
