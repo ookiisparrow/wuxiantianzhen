@@ -1,18 +1,62 @@
 #!/usr/bin/env python3
-"""设计工作台的本地服务：静态文件 + /api/handoff 交接接口。"""
+"""设计工作台的本地服务：静态文件、画布隔离注入、版本列表和 /api/handoff 交接接口。"""
 import json
 import os
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 HANDOFF_JSON = os.path.join(ROOT, "handoff.json")
 HANDOFF_MD = os.path.join(ROOT, "handoff.md")
+PRESET_LABELS = {"warm": "暖纸", "moss": "苔绿", "slate": "灰蓝"}
+
+
+GUARD = """<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var id = params.get("wb");
+  if (!id) return;
+  var prefix = "wb-canvas:" + id + ":";
+  var proto = Storage.prototype;
+  if (!proto.__wbOrig) {
+    proto.__wbOrig = { get: proto.getItem, set: proto.setItem, remove: proto.removeItem };
+  }
+  var orig = proto.__wbOrig;
+  function isLocal(s) { return s === window.localStorage; }
+  function key(s, k) { return isLocal(s) && typeof k === "string" ? prefix + k : k; }
+  proto.getItem = function (k) { return orig.get.call(this, key(this, k)); };
+  proto.setItem = function (k, v) { return orig.set.call(this, key(this, k), v); };
+  proto.removeItem = function (k) { return orig.remove.call(this, key(this, k)); };
+  var seed = params.get("seed");
+  if (seed) {
+    try {
+      var bin = atob(seed);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      var state = JSON.parse(new TextDecoder().decode(bytes));
+      window.localStorage.setItem("gouzhi-apply-v1", JSON.stringify({ type: "object", data: state }));
+    } catch (e) {}
+  }
+})();
+</script>
+"""
+
+
+def inject_guard(html):
+    if "wb-canvas:" in html:
+        return html
+    marker = '<script type="module">'
+    if marker not in html:
+        return html
+    return html.replace(marker, GUARD + marker, 1)
 
 
 def render_md(data):
     comments = data.get("comments") or []
     tokens = data.get("tokens") or {}
+    canvases = data.get("canvases") or []
+    canvas_names = {canvas.get("id"): canvas.get("name", "") for canvas in canvases}
     screens = []
     for comment in comments:
         screen = comment.get("screen")
@@ -26,15 +70,35 @@ def render_md(data):
         f"- 轮次：第 {data.get('round', 1)} 轮",
         f"- 本轮重点：{data.get('focus') or '未填写'}",
         f"- 涉及屏幕：{screen_label}",
+        f"- 画布：{len(canvases)} 个，当前 {data.get('canvasName', '') or '未命名'}",
         f"- 当前停留在：{data.get('screen', '')} `{data.get('route', '')}`",
         f"- 设备宽度：{data.get('device', '')}px",
         f"- 设计 token：主色 {tokens.get('brand', '')} · 纸色 {tokens.get('paper', '')} · 墨色 {tokens.get('ink', '')} · 卡片 {tokens.get('card', '')}",
         f"- 评论：{len(comments)} 条",
         "",
     ]
+    if canvases:
+        lines.append("## 画布")
+        lines.append("")
+        for canvas in canvases:
+            name = canvas.get("name") or "未命名画布"
+            preset = canvas.get("preset") or ""
+            preset_label = PRESET_LABELS.get(preset, preset or "自定义")
+            lines.append(
+                f"- **{name}** `{canvas.get('src', '')}` · `{canvas.get('route', '')}` · "
+                f"{canvas.get('device', '')}px · {preset_label}"
+            )
+            note = (canvas.get("note") or "").strip()
+            if note:
+                lines.append(f"  {note}")
+        lines.append("")
+
     groups = {}
     for comment in comments:
-        groups.setdefault(comment.get("screen") or "未命名屏幕", []).append(comment)
+        canvas_name = canvas_names.get(comment.get("canvasId")) or comment.get("canvasName") or ""
+        screen = comment.get("screen") or "未命名屏幕"
+        key = f"{canvas_name} · {screen}" if canvas_name else screen
+        groups.setdefault(key, []).append(comment)
     for screen, items in groups.items():
         lines.append(f"## {screen}")
         lines.append("")
@@ -55,6 +119,38 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=ROOT, **kwargs)
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/api/versions":
+            files = []
+            for name in sorted(os.listdir(ROOT)):
+                if not name.endswith(".html") or name == "workbench.html" or name.startswith("."):
+                    continue
+                path = os.path.join(ROOT, name)
+                files.append({
+                    "file": name,
+                    "label": "当前原型" if name == "prototype.html" else name[:-5],
+                    "mtime": int(os.path.getmtime(path)),
+                })
+            files.sort(key=lambda item: (item["file"] != "prototype.html", item["file"]))
+            body = json.dumps({"files": files}, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        parsed = urlparse(self.path)
+        if parsed.path.endswith(".html") and parse_qs(parsed.query).get("wb"):
+            rel = parsed.path.lstrip("/")
+            file_path = os.path.realpath(os.path.join(ROOT, rel))
+            if file_path.startswith(os.path.realpath(ROOT) + os.sep) and os.path.isfile(file_path):
+                with open(file_path, encoding="utf-8") as handle:
+                    body = inject_guard(handle.read()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         if self.path.split("?")[0] == "/api/handoff":
             if os.path.exists(HANDOFF_JSON):
                 with open(HANDOFF_JSON, encoding="utf-8") as handle:

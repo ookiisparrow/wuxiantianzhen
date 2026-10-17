@@ -284,17 +284,13 @@
   .canvas {
     flex: 1;
     min-height: 0;
-    display: flex;
-    align-items: flex-start;
-    justify-content: center;
-    padding: 4px 20px 24px;
     overflow: auto;
   }
 
   .phone {
     position: relative;
-    width: 390px;
-    height: 844px;
+    width: 410px;
+    height: 864px;
     flex: none;
     border: 10px solid #221a16;
     border-radius: 48px;
@@ -325,15 +321,6 @@
     background: #17110e;
     z-index: 3;
     pointer-events: none;
-  }
-
-  #frame {
-    width: 100%;
-    height: 100%;
-    border: 0;
-    border-radius: 38px;
-    background: #f3eee4;
-    display: block;
   }
 
   .comment-layer {
@@ -621,12 +608,13 @@
 
   .comment-filters {
     display: flex;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 5px;
     margin-top: 9px;
   }
 
   .comment-filters button {
-    padding: 4px 9px;
+    padding: 4px 7px;
     border-radius: 999px;
     font-size: 10px;
     color: var(--ink-2);
@@ -906,6 +894,343 @@
     font-weight: 600;
   }
 
+  /* ---------- 画布条 / 多画布 ---------- */
+
+  .canvas-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 18px 8px;
+    flex: none;
+  }
+
+  .canvas-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .canvas-tabs::-webkit-scrollbar { display: none; }
+
+  .canvas-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    padding: 5px 9px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .canvas-tab:hover { background: rgba(255, 253, 248, 0.6); }
+
+  .canvas-tab.on {
+    background: var(--panel);
+    border-color: #dcc6ae;
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(60, 40, 28, 0.08);
+  }
+
+  .canvas-tab .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+
+  .canvas-tab .tab-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fffdf8;
+    font-size: 9px;
+    display: grid;
+    place-items: center;
+  }
+
+  .canvas-tab .tab-count[hidden] { display: none; }
+
+  .canvas-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+
+  .canvas-tools .btn { padding: 5px 9px; font-size: 11px; }
+
+  .board {
+    display: flex;
+    align-items: flex-start;
+    justify-content: safe center;
+    gap: 22px;
+    min-height: 100%;
+    min-width: max-content;
+    padding: 4px 20px 28px;
+  }
+
+  .board.focus {
+    justify-content: center;
+    min-width: 0;
+  }
+
+  .board.focus .canvas-card:not(.active) { display: none; }
+
+  .canvas-card {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px;
+    border: 1px solid transparent;
+    border-radius: 18px;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+
+  .canvas-card.active {
+    background: rgba(255, 253, 248, 0.62);
+    border-color: #d8c0a8;
+    box-shadow: 0 10px 26px rgba(60, 42, 30, 0.09);
+  }
+
+  .board.compare .canvas-card:not(.active) { opacity: 0.94; }
+  .board.compare .canvas-card:not(.active):hover { background: rgba(255, 253, 248, 0.4); }
+
+  .canvas-card-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .canvas-pick {
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    color: inherit;
+  }
+
+  .canvas-name {
+    display: block;
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .canvas-sub {
+    display: block;
+    margin-top: 1px;
+    font-size: 10px;
+    line-height: 1.3;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .canvas-route {
+    flex: none;
+    max-width: 120px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(255, 253, 248, 0.7);
+    border: 1px solid rgba(226, 213, 195, 0.8);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 9px;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .canvas-count {
+    flex: none;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fffdf8;
+    font-size: 9px;
+    display: grid;
+    place-items: center;
+  }
+
+  .canvas-count[hidden] { display: none; }
+
+  .canvas-open {
+    flex: none;
+    padding: 1px 3px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .canvas-open:hover { color: var(--accent); }
+
+  .canvas-card .phone { margin: 0 auto; }
+  .canvas-card .phone .frame {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    border-radius: 38px;
+    background: #f3eee4;
+    display: block;
+  }
+
+  .canvas-status {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: grid;
+    place-items: center;
+    border-radius: 38px;
+    background: var(--panel);
+    font-size: 11px;
+    color: var(--ink-3);
+    text-align: center;
+    padding: 20px;
+  }
+
+  .canvas-status[hidden] { display: none; }
+
+  .canvas-shield {
+    position: absolute;
+    inset: 0;
+    z-index: 7;
+    border-radius: 38px;
+    cursor: pointer;
+    background: transparent;
+  }
+
+  .canvas-shield[hidden] { display: none; }
+
+  .canvas-shield span {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: rgba(46, 35, 29, 0.82);
+    color: #fffdf8;
+    font-size: 11px;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    white-space: nowrap;
+  }
+
+  .canvas-card:hover .canvas-shield span { opacity: 1; }
+
+  .canvas-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 9.5px;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .canvas-foot span:last-child { overflow: hidden; text-overflow: ellipsis; }
+
+  /* ---------- 画布检查器 ---------- */
+
+  .canvas-input,
+  .canvas-note {
+    width: 100%;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fffefb;
+    color: var(--ink);
+    font-size: 11.5px;
+  }
+
+  .canvas-input {
+    height: 30px;
+    padding: 0 9px;
+    font-weight: 600;
+  }
+
+  .canvas-note {
+    min-height: 48px;
+    margin-top: 6px;
+    padding: 7px 9px;
+    font-size: 11px;
+    line-height: 1.5;
+    resize: vertical;
+  }
+
+  .canvas-input:focus,
+  .canvas-note:focus {
+    outline: 2px solid rgba(140, 62, 47, 0.22);
+    border-color: #c9a58f;
+  }
+
+  .canvas-fields {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 7px;
+    font-size: 10px;
+    color: var(--ink-3);
+  }
+
+  .canvas-fields label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .canvas-fields select {
+    max-width: 118px;
+    height: 26px;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+    font-size: 10px;
+    color: var(--ink-2);
+  }
+
+  .canvas-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .canvas-actions button {
+    flex: 1;
+    padding: 6px 0;
+    font-size: 10.5px;
+  }
+
+  .canvas-actions #deleteCanvas { color: #9a3a26; }
+  .canvas-actions button:disabled { opacity: 0.45; cursor: default; }
+
   @media (max-width: 1180px) {
     .app { grid-template-columns: 190px minmax(0, 1fr) 290px; }
   }
@@ -951,33 +1276,37 @@
         <code id="routeLabel">#/pages/login/login</code>
       </div>
       <div class="banner" id="banner" hidden>
-        为了能改 token 和加评论，请通过本地服务器打开：<code>cd design && python3 server.py</code>
+        多画布状态隔离、改 token 和加评论都需要本地服务器：<code>cd design && python3 server.py</code>
       </div>
-      <div class="canvas" id="canvas">
-        <div class="phone" id="phone">
-          <div class="island"></div>
-          <iframe id="frame" title="织女小程序原型"></iframe>
-          <div class="comment-layer" id="commentLayer" hidden>
-            <div class="pins" id="pins"></div>
-            <div class="marquee" id="marquee" hidden></div>
-            <div class="composer" id="composer" hidden>
-              <div class="composer-head">
-                <span class="composer-target" id="composerTarget"></span>
-                <button class="composer-close" id="composerClose" aria-label="关闭">×</button>
-              </div>
-              <textarea id="composerNote" placeholder="写下要改什么。比如：这个按钮改成「开始第 1 题」，高度加到 104rpx。"></textarea>
-              <div class="composer-actions">
-                <button id="composerCancel">取消</button>
-                <button class="save" id="composerSave">保存评论</button>
-              </div>
-            </div>
-          </div>
+      <div class="canvas-bar">
+        <div class="canvas-tabs" id="canvasTabs"></div>
+        <div class="canvas-tools">
+          <button class="btn" id="addCanvas" title="新建一个空白画布">+ 画布</button>
+          <button class="btn" id="toggleBoard" title="并排看所有画布">并排</button>
+          <button class="btn" id="syncToggle" title="切屏时所有画布一起换">同步切屏</button>
         </div>
       </div>
-      <p class="stage-hint">在手机里点按钮走流程 · C 评论 · [ ] 切屏 · 框选后直接写</p>
+      <div class="canvas" id="canvas">
+        <div class="board focus" id="board"></div>
+      </div>
+      <p class="stage-hint">点画布标题设为当前 · 并排对比 · C 评论 · [ ] 切屏 · 框选后直接写</p>
     </main>
 
     <aside class="inspector">
+      <section class="panel">
+        <h2>画布</h2>
+        <input class="canvas-input" id="canvasName" maxlength="24" aria-label="画布名字" />
+        <textarea class="canvas-note" id="canvasNote" rows="2" maxlength="160" placeholder="这个画布在试什么？例如：更短的登录文案"></textarea>
+        <div class="canvas-fields">
+          <label>版本 <select id="canvasVersion" aria-label="原型版本"></select></label>
+          <span id="canvasMeta">390px · 暖纸</span>
+        </div>
+        <div class="canvas-actions">
+          <button id="duplicateCanvas">复制一份</button>
+          <button id="deleteCanvas">删除</button>
+        </div>
+      </section>
+
       <section class="panel">
         <h2>当前屏幕</h2>
         <div class="screen-name" id="screenName">微信登录</div>
@@ -1012,6 +1341,7 @@
         <div class="comment-filters" id="commentFilters">
           <button data-filter="open" class="on">未解决</button>
           <button data-filter="all">全部</button>
+          <button data-filter="canvas">本画布</button>
           <button data-filter="screen">本屏</button>
         </div>
         <div class="comments" id="comments"></div>
@@ -1025,7 +1355,7 @@
       </section>
 
       <div class="foot-note">
-        改 token 会即时作用到手机里的新流程页面。工作台的「机会 / 任务」两页仍是旧版硬编码颜色，只影响流程页。<br />
+        每个画布有独立的屏幕、token、设备宽度和评论。复制一份，改 token 或版本，就能并排做 A/B。<br />
         本地服务器：<code>cd design && python3 server.py</code>
       </div>
     </aside>
@@ -1083,33 +1413,23 @@
     moss: { brand: "#4f6b52", paper: "#eef0e8", card: "#fdfdf9", ink: "#2c332b" },
     slate: { brand: "#3f5a73", paper: "#eff2f5", card: "#ffffff", ink: "#22303c" },
   };
+  const PRESET_LABELS = { warm: "暖纸", moss: "苔绿", slate: "灰蓝" };
+  const MAX_CANVASES = 8;
 
-  const frame = document.getElementById("frame");
-  const phone = document.getElementById("phone");
-  const canvas = document.getElementById("canvas");
+  const boardEl = document.getElementById("board");
+  const canvasEl = document.getElementById("canvas");
+  const tabsEl = document.getElementById("canvasTabs");
   const banner = document.getElementById("banner");
+  const nameInput = document.getElementById("canvasName");
+  const noteInput = document.getElementById("canvasNote");
+  const versionSelect = document.getElementById("canvasVersion");
+  const canvasMeta = document.getElementById("canvasMeta");
 
-  const SAVED_ROUTE = (() => {
-    try {
-      return localStorage.getItem("wb-route") || "";
-    } catch {
-      return "";
-    }
-  })();
+  let versions = [{ file: FRAME_SRC, label: "prototype.html" }];
+  let drag = null;
+  let outlineEl = null;
 
-  const state = {
-    route: NAMES[SAVED_ROUTE] ? SAVED_ROUTE : "/pages/login/login",
-    commentMode: false,
-    selection: null,
-    device: 390,
-    tokens: loadJSON("wb-tokens", { ...PRESETS.warm }),
-    comments: loadArray("wb-comments").map((comment) => ({ resolved: false, sentRound: 0, ...comment })),
-    preset: "warm",
-    filter: "open",
-    round: loadNumber("wb-round", 1),
-    focus: "",
-    ready: false,
-  };
+  /* ---------------- 存储与初始状态 ---------------- */
 
   function loadJSON(key, fallback) {
     try {
@@ -1139,20 +1459,151 @@
     }
   }
 
-  function saveRoute(route) {
-    try {
-      localStorage.setItem("wb-route", route);
-    } catch {}
-  }
-
   function saveJSON(key, value) {
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {}
   }
 
+  function saveFlag(key, value) {
+    try {
+      localStorage.setItem(key, value ? "1" : "0");
+    } catch {}
+  }
+
+  function readFlag(key) {
+    try {
+      return localStorage.getItem(key) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function uid() {
+    return "cv-" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function presetFor(tokens) {
+    return Object.keys(PRESETS).find((name) =>
+      ["brand", "paper", "card", "ink"].every(
+        (key) => String(tokens[key] || "").toLowerCase() === PRESETS[name][key].toLowerCase(),
+      ),
+    ) || "";
+  }
+
+  function makeCanvas(index, overrides = {}) {
+    const hasPreset = typeof overrides.preset === "string";
+    const tokens = { ...PRESETS.warm, ...(overrides.tokens || {}) };
+    const route = NAMES[overrides.route] ? overrides.route : "/pages/login/login";
+    const device = [375, 390, 430].includes(Number(overrides.device)) ? Number(overrides.device) : 390;
+    const letter = String.fromCharCode(65 + (index % 26));
+    return {
+      id: overrides.id || uid(),
+      name: String(overrides.name || `方案 ${letter}`).slice(0, 24),
+      note: String(overrides.note || "").slice(0, 160),
+      src: String(overrides.src || FRAME_SRC),
+      route,
+      device,
+      tokens,
+      preset: hasPreset ? overrides.preset : presetFor(tokens),
+    };
+  }
+
+  const legacyRoute = (() => {
+    try {
+      return localStorage.getItem("wb-route") || "";
+    } catch {
+      return "";
+    }
+  })();
+  const legacyTokens = loadJSON("wb-tokens", { ...PRESETS.warm });
+  const legacyDevice = loadNumber("wb-device", 390);
+  const savedCanvases = loadArray("wb-canvases");
+  const canvases = savedCanvases.length
+    ? savedCanvases.map((canvas, index) => makeCanvas(index, canvas))
+    : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
+
+  const seenIds = new Set();
+  canvases.forEach((canvas) => {
+    if (!canvas.id || seenIds.has(canvas.id)) canvas.id = uid();
+    seenIds.add(canvas.id);
+  });
+
+  const savedActive = (() => {
+    try {
+      return localStorage.getItem("wb-active-canvas") || "";
+    } catch {
+      return "";
+    }
+  })();
+
+  const rawComments = loadArray("wb-comments");
+
+  const state = {
+    canvases,
+    activeId: canvases.some((canvas) => canvas.id === savedActive) ? savedActive : canvases[0].id,
+    comments: rawComments.map((comment) => {
+      const canvas = canvases.find((item) => item.id === comment.canvasId) || canvases[0];
+      return {
+        resolved: false,
+        sentRound: 0,
+        ...comment,
+        canvasId: canvas.id,
+        canvasName: comment.canvasName || canvas.name,
+      };
+    }),
+    board: readFlag("wb-board"),
+    sync: readFlag("wb-sync"),
+    commentMode: false,
+    selection: null,
+    filter: "open",
+    round: loadNumber("wb-round", 1),
+    focus: "",
+  };
+
+  function activeCanvas() {
+    return state.canvases.find((canvas) => canvas.id === state.activeId) || state.canvases[0];
+  }
+
+  function canvasById(id) {
+    return state.canvases.find((canvas) => canvas.id === id) || null;
+  }
+
+  Object.defineProperties(state, {
+    route: {
+      get: () => activeCanvas().route,
+      set: (value) => { activeCanvas().route = value; },
+    },
+    device: {
+      get: () => activeCanvas().device,
+      set: (value) => { activeCanvas().device = value; },
+    },
+    tokens: {
+      get: () => activeCanvas().tokens,
+      set: (value) => { activeCanvas().tokens = value; },
+    },
+    preset: {
+      get: () => activeCanvas().preset,
+      set: (value) => { activeCanvas().preset = value; },
+    },
+  });
+
+  function persistCanvases() {
+    saveJSON("wb-canvases", state.canvases);
+    try {
+      localStorage.setItem("wb-active-canvas", state.activeId);
+    } catch {}
+  }
+
+  function persistMode() {
+    saveFlag("wb-board", state.board);
+    saveFlag("wb-sync", state.sync);
+  }
+
+  /* ---------------- 颜色与对比度 ---------------- */
+
   function hexToRgb(hex) {
-    const value = hex.replace("#", "");
+    const value = String(hex).replace("#", "");
     const full = value.length === 3 ? value.split("").map((c) => c + c).join("") : value;
     return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
   }
@@ -1292,14 +1743,362 @@
     };
   }
 
-  function seedIframe(route) {
+  function encodeSeed(value) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return encodeURIComponent(btoa(binary));
+  }
+
+  function canvasUrl(canvas, bust = false) {
+    const separator = canvas.src.includes("?") ? "&" : "?";
+    const seed = encodeSeed(buildState(canvas.route));
+    return `${canvas.src}${separator}wb=${encodeURIComponent(canvas.id)}&seed=${seed}${bust ? "&review=" + Date.now() : ""}#${canvas.route}`;
+  }
+
+  /* ---------------- 画布 DOM ---------------- */
+
+  function cardFor(id) {
+    return boardEl.querySelector(`.canvas-card[data-canvas-id="${id}"]`);
+  }
+
+  function frameFor(id) {
+    const card = cardFor(id);
+    return card ? card.querySelector("iframe") : null;
+  }
+
+  function frameHash(iframe) {
     try {
-      const store = frame.contentWindow.localStorage;
-      store.setItem("gouzhi-apply-v1", JSON.stringify({ type: "object", data: buildState(route) }));
+      const hash = iframe.contentWindow.location.hash.replace(/^#/, "");
+      if (!hash || hash === "/") return "/pages/login/login";
+      return hash;
+    } catch {
+      return "";
+    }
+  }
+
+  function mountCanvas(canvas, card) {
+    const iframe = card.querySelector("iframe");
+    iframe.dataset.loading = "1";
+    iframe.addEventListener("load", () => onFrameLoad(canvas, card));
+    iframe.src = canvasUrl(canvas, true);
+  }
+
+  function onFrameLoad(canvas, card) {
+    const iframe = card.querySelector("iframe");
+    let doc;
+    try {
+      doc = iframe.contentDocument;
+    } catch {
+      iframe.dataset.loading = "error";
+      banner.hidden = false;
+      return;
+    }
+    if (!doc || !doc.querySelector("#app")) {
+      iframe.dataset.loading = "error";
+      const status = card.querySelector(".canvas-status");
+      status.hidden = false;
+      status.textContent = "载入失败：" + canvas.src;
+      return;
+    }
+    iframe.dataset.loading = "0";
+    const status = card.querySelector(".canvas-status");
+    if (status) status.hidden = true;
+    banner.hidden = true;
+    injectTokens(doc, canvas.tokens);
+    bindFrame(canvas, iframe);
+    const hash = frameHash(iframe);
+    if (hash && hash !== canvas.route) applyFrameRoute(canvas, hash);
+    if (canvas.id === state.activeId) renderTokens();
+    updateLayers();
+    renderPins();
+    fitCanvases();
+  }
+
+  function bindFrame(canvas, iframe) {
+    try {
+      iframe.contentWindow.addEventListener("hashchange", () => {
+        const hash = frameHash(iframe);
+        if (hash) applyFrameRoute(canvas, hash);
+      });
     } catch {}
   }
 
-  /* ---------------- 导航 ---------------- */
+  function applyFrameRoute(canvas, hash) {
+    if (!hash || hash === "/") hash = "/pages/login/login";
+    if (canvas.route === hash) return;
+    canvas.route = hash;
+    persistCanvases();
+    updateCanvasCard(canvas);
+    if (canvas.id === state.activeId) {
+      updateActive();
+      renderComments();
+    }
+  }
+
+  function reloadCanvas(canvas) {
+    const iframe = frameFor(canvas.id);
+    const card = cardFor(canvas.id);
+    if (!iframe || !card) return;
+    if (canvas.id === state.activeId) clearSelection();
+    iframe.dataset.loading = "1";
+    const status = card.querySelector(".canvas-status");
+    status.hidden = false;
+    status.textContent = "载入 " + canvas.src + "…";
+    updateLayers();
+    iframe.src = canvasUrl(canvas, true);
+  }
+
+  function createCanvasCard(canvas) {
+    const card = document.createElement("article");
+    card.className = "canvas-card" + (canvas.id === state.activeId ? " active" : "");
+    card.dataset.canvasId = canvas.id;
+    card.innerHTML = `
+      <header class="canvas-card-head">
+        <button class="canvas-pick" data-activate="${canvas.id}" title="设为当前画布">
+          <span class="canvas-name"></span>
+          <span class="canvas-sub"></span>
+        </button>
+        <span class="canvas-route"></span>
+        <span class="canvas-count" hidden></span>
+        <button class="canvas-open" data-open="${canvas.id}" title="新窗口打开">↗</button>
+      </header>
+      <div class="phone" style="width:${canvas.device + 20}px">
+        <div class="island"></div>
+        <iframe class="frame" title="${escapeHtml(canvas.name)}"></iframe>
+        <div class="canvas-status">载入 ${escapeHtml(canvas.src)}…</div>
+        <div class="canvas-shield" data-activate="${canvas.id}" title="设为当前画布" hidden><span>设为当前</span></div>
+        <div class="comment-layer" hidden>
+          <div class="pins"></div>
+          <div class="marquee" hidden></div>
+          <div class="composer" hidden>
+            <div class="composer-head">
+              <span class="composer-target"></span>
+              <button class="composer-close" aria-label="关闭">×</button>
+            </div>
+            <textarea class="composer-note" placeholder="写下要改什么。比如：这个按钮改成「开始第 1 题」，高度加到 104rpx。"></textarea>
+            <div class="composer-actions">
+              <button class="composer-cancel">取消</button>
+              <button class="save composer-save">保存评论</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <footer class="canvas-foot"><span></span><span></span></footer>
+    `;
+    updateCanvasCard(canvas, card);
+    bindCommentLayer(card, canvas);
+    card.querySelector("[data-open]").addEventListener("click", (event) => {
+      event.stopPropagation();
+      window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
+    });
+    card.querySelectorAll("[data-activate]").forEach((element) => {
+      element.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setActive(canvas.id);
+      });
+    });
+    return card;
+  }
+
+  function updateCanvasCard(canvas, card = cardFor(canvas.id)) {
+    if (!card) return;
+    card.querySelector(".canvas-name").textContent = canvas.name;
+    card.querySelector(".canvas-sub").textContent = canvas.note || "未写变体说明";
+    const route = card.querySelector(".canvas-route");
+    route.textContent = "#" + canvas.route;
+    route.title = canvas.route;
+    const count = state.comments.filter((comment) => comment.canvasId === canvas.id && !comment.resolved).length;
+    const badge = card.querySelector(".canvas-count");
+    badge.textContent = count ? String(count) : "";
+    badge.hidden = count === 0;
+    const foot = card.querySelectorAll(".canvas-foot span");
+    foot[0].textContent = canvas.device + "px · " + presetLabel(canvas);
+    foot[1].textContent = canvas.src;
+    card.querySelector(".phone").style.width = (canvas.device + 20) + "px";
+    card.classList.toggle("active", canvas.id === state.activeId);
+  }
+
+  function appendCanvasCard(canvas) {
+    const card = createCanvasCard(canvas);
+    boardEl.appendChild(card);
+    mountCanvas(canvas, card);
+    updateLayers();
+    fitCanvases();
+    return card;
+  }
+
+  function renderTabs() {
+    tabsEl.innerHTML = "";
+    state.canvases.forEach((canvas) => {
+      const count = state.comments.filter((comment) => comment.canvasId === canvas.id && !comment.resolved).length;
+      const button = document.createElement("button");
+      button.className = "canvas-tab" + (canvas.id === state.activeId ? " on" : "");
+      button.dataset.canvasId = canvas.id;
+      button.title = canvas.note || `${canvas.name} · ${NAMES[canvas.route] || canvas.route}`;
+      button.innerHTML = `<span class="dot" style="background:${escapeHtml(canvas.tokens.brand)}"></span><span>${escapeHtml(canvas.name)}</span><span class="tab-count" ${count ? "" : "hidden"}>${count || ""}</span>`;
+      button.addEventListener("click", () => setActive(canvas.id));
+      tabsEl.appendChild(button);
+    });
+    scrollActiveTab();
+  }
+
+  function scrollActiveTab() {
+    const active = tabsEl.querySelector(".canvas-tab.on");
+    if (!active) return;
+    const left = active.offsetLeft;
+    const right = left + active.offsetWidth;
+    if (left < tabsEl.scrollLeft) tabsEl.scrollLeft = left - 8;
+    else if (right > tabsEl.scrollLeft + tabsEl.clientWidth) tabsEl.scrollLeft = right - tabsEl.clientWidth + 8;
+  }
+
+  /* ---------------- 画布切换与布局 ---------------- */
+
+  function updateLayers() {
+    state.canvases.forEach((canvas) => {
+      const card = cardFor(canvas.id);
+      if (!card) return;
+      const active = canvas.id === state.activeId;
+      card.classList.toggle("active", active);
+      const iframe = card.querySelector("iframe");
+      const loading = iframe.dataset.loading !== "0";
+      const layer = card.querySelector(".comment-layer");
+      layer.hidden = !(state.commentMode && active) || loading;
+      const shield = card.querySelector(".canvas-shield");
+      shield.hidden = !state.board || active;
+    });
+    renderPins();
+  }
+
+  function applyBoardMode() {
+    boardEl.classList.toggle("compare", state.board);
+    boardEl.classList.toggle("focus", !state.board);
+    const button = document.getElementById("toggleBoard");
+    button.textContent = state.board ? "单屏" : "并排";
+    button.classList.toggle("on", state.board);
+    const sync = document.getElementById("syncToggle");
+    sync.classList.toggle("on", state.sync);
+    sync.setAttribute("aria-pressed", String(state.sync));
+    updateLayers();
+    fitCanvases();
+  }
+
+  function fitCanvases() {
+    const height = canvasEl.clientHeight;
+    if (!height) return;
+    const total = 864 + 94;
+    const zoom = state.board
+      ? Math.min(0.64, Math.max(0.38, (height - 26) / total))
+      : Math.min(1, Math.max(0.5, (height - 18) / total));
+    state.canvases.forEach((canvas) => {
+      const card = cardFor(canvas.id);
+      if (!card) return;
+      const phone = card.querySelector(".phone");
+      phone.style.zoom = String(zoom);
+      card.style.width = (canvas.device + 20) * zoom + 20 + "px";
+    });
+  }
+
+  function setActive(id) {
+    if (!id || id === state.activeId) return;
+    clearSelection();
+    state.activeId = id;
+    persistCanvases();
+    updateActive();
+    renderTabs();
+    state.canvases.forEach((canvas) => updateCanvasCard(canvas));
+    renderInspector();
+    renderTokens();
+    renderComments();
+    updateLayers();
+    fitCanvases();
+    scrollActiveTab();
+    if (state.board) {
+      const card = cardFor(id);
+      if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
+    }
+  }
+
+  function addCanvas(copy = false) {
+    if (state.canvases.length >= MAX_CANVASES) {
+      flash(`最多 ${MAX_CANVASES} 个画布`);
+      return;
+    }
+    const source = activeCanvas();
+    const index = state.canvases.length;
+    const letter = String.fromCharCode(65 + (index % 26));
+    const canvas = copy
+      ? makeCanvas(index, {
+          id: uid(),
+          name: source.name + " 副本",
+          note: source.note,
+          src: source.src,
+          route: source.route,
+          device: source.device,
+          tokens: { ...source.tokens },
+          preset: source.preset,
+        })
+      : makeCanvas(index, {
+          name: `方案 ${letter}`,
+          route: "/pages/login/login",
+          device: source.device,
+          src: FRAME_SRC,
+          tokens: { ...PRESETS.warm },
+          preset: "warm",
+        });
+    state.canvases.push(canvas);
+    state.activeId = canvas.id;
+    persistCanvases();
+    appendCanvasCard(canvas);
+    renderTabs();
+    renderInspector();
+    renderTokens();
+    updateActive();
+    renderComments();
+    updateLayers();
+    fitCanvases();
+    scrollActiveTab();
+    const card = cardFor(canvas.id);
+    if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
+    flash(copy ? "已复制画布" : "已新建画布");
+  }
+
+  function deleteCanvas() {
+    if (state.canvases.length <= 1) {
+      flash("至少保留一个画布");
+      return;
+    }
+    const canvas = activeCanvas();
+    if (!window.confirm(`删除「${canvas.name}」？这个画布的评论也会一起删掉。`)) return;
+    const index = state.canvases.indexOf(canvas);
+    state.canvases.splice(index, 1);
+    state.comments = state.comments.filter((comment) => comment.canvasId !== canvas.id);
+    state.activeId = state.canvases[Math.max(0, index - 1)].id;
+    try {
+      Object.keys(localStorage)
+        .filter((key) => key.startsWith("wb-canvas:" + canvas.id + ":"))
+        .forEach((key) => localStorage.removeItem(key));
+    } catch {}
+    saveJSON("wb-comments", state.comments);
+    persistCanvases();
+    const card = cardFor(canvas.id);
+    if (card) card.remove();
+    renderTabs();
+    renderInspector();
+    renderTokens();
+    updateActive();
+    renderComments();
+    updateLayers();
+    fitCanvases();
+    scrollActiveTab();
+    if (state.board) {
+      const nextCard = cardFor(state.activeId);
+      if (nextCard) nextCard.scrollIntoView({ block: "nearest", inline: "center" });
+    }
+    flash("画布已删除");
+  }
+
+  /* ---------------- 导航 / 检查器 ---------------- */
 
   function renderNav() {
     const nav = document.getElementById("nav");
@@ -1321,126 +2120,223 @@
   }
 
   function updateActive() {
+    const canvas = activeCanvas();
     document.querySelectorAll(".nav-item").forEach((item) => {
-      item.classList.toggle("on", item.dataset.route === state.route);
+      item.classList.toggle("on", item.dataset.route === canvas.route);
     });
-    const name = NAMES[state.route] || "未知页面";
+    const name = NAMES[canvas.route] || canvas.route;
     document.getElementById("screenName").textContent = name;
     document.getElementById("currentName").textContent = name;
-    document.getElementById("routeLabel").textContent = "#" + state.route;
-    document.getElementById("screenRoute").textContent = "#" + state.route;
+    document.getElementById("routeLabel").textContent = "#" + canvas.route;
+    document.getElementById("screenRoute").textContent = "#" + canvas.route;
     updateBadges();
+    document.querySelectorAll("#sizes button").forEach((button) => {
+      button.classList.toggle("on", Number(button.dataset.size) === canvas.device);
+    });
   }
 
   function updateBadges() {
     document.querySelectorAll("[data-badge]").forEach((badge) => {
       const count = state.comments.filter(
-        (comment) => comment.route === badge.dataset.badge && !comment.resolved,
+        (comment) => comment.canvasId === state.activeId && comment.route === badge.dataset.badge && !comment.resolved,
       ).length;
       badge.textContent = count ? String(count) : "";
       badge.hidden = count === 0;
     });
+    state.canvases.forEach((canvas) => {
+      const count = state.comments.filter((comment) => comment.canvasId === canvas.id && !comment.resolved).length;
+      const tab = tabsEl.querySelector(`.canvas-tab[data-canvas-id="${canvas.id}"] .tab-count`);
+      if (tab) {
+        tab.textContent = count ? String(count) : "";
+        tab.hidden = count === 0;
+      }
+      const card = cardFor(canvas.id);
+      if (card) {
+        const badge = card.querySelector(".canvas-count");
+        badge.textContent = count ? String(count) : "";
+        badge.hidden = count === 0;
+      }
+    });
   }
 
   function navigate(route) {
-    state.route = route;
-    saveRoute(route);
+    if (!NAMES[route]) return;
     clearSelection();
+    const targets = state.sync ? state.canvases : [activeCanvas()];
+    targets.forEach((canvas) => {
+      canvas.route = route;
+      reloadCanvas(canvas);
+    });
+    persistCanvases();
+    state.canvases.forEach((canvas) => updateCanvasCard(canvas));
     updateActive();
-    seedIframe(route);
-    frame.src = FRAME_SRC + "?review=" + Date.now() + "#" + route;
+    renderTabs();
+    renderComments();
+    fitCanvases();
   }
 
-  /* ---------------- iframe ---------------- */
+  function renderInspector() {
+    const canvas = activeCanvas();
+    nameInput.value = canvas.name;
+    noteInput.value = canvas.note;
+    canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
+    document.getElementById("deleteCanvas").disabled = state.canvases.length <= 1;
+    renderVersionOptions();
+  }
 
-  function onFrameLoad() {
-    state.ready = true;
-    clearSelection();
-    try {
-      const doc = frame.contentDocument;
-      banner.hidden = true;
-      injectTokens(doc);
-      bindDocument();
-      syncRoute();
-      fitPhone();
-    } catch {
-      banner.hidden = false;
+  function renderVersionOptions() {
+    const canvas = activeCanvas();
+    if (!versions.some((version) => version.file === canvas.src)) {
+      versions.push({ file: canvas.src, label: canvas.src });
     }
+    versionSelect.innerHTML = "";
+    versions.forEach((version) => {
+      const option = document.createElement("option");
+      option.value = version.file;
+      option.textContent = version.label || version.file;
+      versionSelect.appendChild(option);
+    });
+    versionSelect.value = canvas.src;
   }
 
-  function bindDocument() {
+  async function loadVersions() {
     try {
-      frame.contentWindow.addEventListener("hashchange", syncRoute);
-    } catch {}
-  }
-
-  function syncRoute() {
-    try {
-      const hash = frame.contentWindow.location.hash.replace(/^#/, "");
-      if (!hash || hash === "/") {
-        if (state.route !== "/pages/login/login") {
-          state.route = "/pages/login/login";
-          updateActive();
-        }
-        return;
-      }
-      if (hash !== state.route) {
-        state.route = hash;
-        saveRoute(hash);
-        updateActive();
+      const response = await fetch("/api/versions", { cache: "no-store" });
+      if (response.ok) {
+        const data = await response.json();
+        if (Array.isArray(data.files) && data.files.length) versions = data.files;
       }
     } catch {}
+    if (!versions.some((version) => version.file === FRAME_SRC)) {
+      versions.unshift({ file: FRAME_SRC, label: "prototype.html" });
+    }
+    renderVersionOptions();
   }
 
-  function injectTokens(doc) {
+  /* ---------------- token ---------------- */
+
+  function presetLabel(canvas) {
+    return (canvas.preset && PRESET_LABELS[canvas.preset]) || "自定义";
+  }
+
+  function injectTokens(doc, tokens) {
+    if (!doc || !doc.head) return;
     let style = doc.getElementById("wb-tokens");
     if (!style) {
       style = doc.createElement("style");
       style.id = "wb-tokens";
       doc.head.appendChild(style);
     }
-    const t = state.tokens;
-    const ink2 = mix(t.ink, t.paper, 0.78);
-    const ink3 = mix(t.ink, t.paper, 0.68);
-    const line = mix(t.ink, t.paper, 0.14);
-    const soft = mix(t.brand, t.card, 0.14);
+    const ink2 = mix(tokens.ink, tokens.paper, 0.78);
+    const ink3 = mix(tokens.ink, tokens.paper, 0.68);
+    const line = mix(tokens.ink, tokens.paper, 0.14);
+    const soft = mix(tokens.brand, tokens.card, 0.14);
     style.textContent = `
       uni-page-body, page {
-        --brand: ${t.brand};
+        --brand: ${tokens.brand};
         --brand-soft: ${soft};
-        --paper: ${t.paper};
-        --card: ${t.card};
-        --ink: ${t.ink};
+        --paper: ${tokens.paper};
+        --card: ${tokens.card};
+        --ink: ${tokens.ink};
         --ink-2: ${ink2};
         --ink-3: ${ink3};
         --line: ${line};
       }
-      uni-page-body { background: ${t.paper} !important; }
+      uni-page-body { background: ${tokens.paper} !important; }
     `;
+  }
+
+  function renderTokens() {
+    const canvas = activeCanvas();
+    document.querySelectorAll("[data-token]").forEach((input) => {
+      input.value = canvas.tokens[input.dataset.token];
+    });
+    Object.keys(canvas.tokens).forEach((key) => {
+      const label = document.getElementById("hex-" + key);
+      if (label) label.textContent = String(canvas.tokens[key]).toUpperCase();
+    });
+    document.querySelectorAll("[data-preset]").forEach((button) => {
+      button.classList.toggle("on", button.dataset.preset === canvas.preset);
+    });
+    renderChecks();
+    const iframe = frameFor(canvas.id);
+    if (iframe && iframe.dataset.loading === "0") {
+      try {
+        injectTokens(iframe.contentDocument, canvas.tokens);
+      } catch {}
+    }
+  }
+
+  function renderChecks() {
+    const t = state.tokens;
+    const ink3 = mix(t.ink, t.paper, 0.68);
+    const rows = [
+      ["正文 · 墨/纸", contrast(t.ink, t.paper)],
+      ["主按钮 · 纸/主色", contrast(t.card, t.brand)],
+      ["辅助文字 · 浅墨/纸", contrast(ink3, t.paper)],
+      ["链接 · 主色/纸", contrast(t.brand, t.paper)],
+    ];
+    document.getElementById("checks").innerHTML = rows
+      .map(([label, ratio]) => {
+        const pass = ratio >= 4.5;
+        return `<div class="check">
+          <span>${label}</span>
+          <span style="display:flex;align-items:center;gap:6px">
+            <span class="ratio">${ratio.toFixed(2)}:1</span>
+            <span class="pill ${pass ? "ok" : "bad"}">${pass ? "AA" : "偏低"}</span>
+          </span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function applyPreset(name) {
+    const canvas = activeCanvas();
+    canvas.preset = name;
+    canvas.tokens = { ...PRESETS[name] };
+    persistCanvases();
+    renderTokens();
+    renderTabs();
+    updateCanvasCard(canvas);
+    canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
   }
 
   /* ---------------- 评论 ---------------- */
 
-  const layer = document.getElementById("commentLayer");
-  const marquee = document.getElementById("marquee");
-  const composer = document.getElementById("composer");
-  const composerNote = document.getElementById("composerNote");
-  const composerTarget = document.getElementById("composerTarget");
-
-  let drag = null;
-  let outlineEl = null;
-
   function setCommentMode(on) {
+    if (on && state.board) {
+      state.board = false;
+      persistMode();
+      applyBoardMode();
+    }
     state.commentMode = on;
-    layer.hidden = !on;
-    if (!on) clearSelection();
     const toggle = document.getElementById("commentToggle");
     toggle.classList.toggle("on", on);
     toggle.textContent = on ? "退出评论" : "评论模式";
+    if (!on) clearSelection();
+    updateLayers();
     renderComments();
   }
 
-  function localPoint(event) {
+  function bindCommentLayer(card, canvas) {
+    const layer = card.querySelector(".comment-layer");
+    layer.addEventListener("pointerdown", (event) => onPointerDown(event, canvas.id));
+    layer.addEventListener("pointermove", (event) => onPointerMove(event, canvas.id));
+    layer.addEventListener("pointerup", (event) => onPointerUp(event, canvas.id));
+    layer.addEventListener("pointercancel", () => {
+      drag = null;
+      clearSelection();
+    });
+    card.querySelector(".composer-close").addEventListener("click", clearSelection);
+    card.querySelector(".composer-cancel").addEventListener("click", clearSelection);
+    card.querySelector(".composer-save").addEventListener("click", saveComment);
+    card.querySelector(".composer-note").addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") saveComment();
+      if (event.key === "Escape") clearSelection();
+    });
+  }
+
+  function localPoint(event, layer) {
     const rect = layer.getBoundingClientRect();
     const scale = rect.width / layer.offsetWidth || 1;
     return {
@@ -1449,39 +2345,54 @@
     };
   }
 
-  function onPointerDown(event) {
-    if (!state.commentMode) return;
+  function marqueeFor(canvasId) {
+    const card = cardFor(canvasId);
+    return card ? card.querySelector(".marquee") : null;
+  }
+
+  function onPointerDown(event, canvasId) {
+    if (!state.commentMode || state.activeId !== canvasId) return;
+    if (event.button && event.button !== 0) return;
     if (event.target.closest(".composer, .pin")) return;
+    const card = cardFor(canvasId);
+    if (!card) return;
+    const layer = card.querySelector(".comment-layer");
+    const composer = card.querySelector(".composer");
     event.preventDefault();
     try {
       layer.setPointerCapture(event.pointerId);
     } catch {}
-    const point = localPoint(event);
-    drag = { start: point, current: point, moved: false };
+    const point = localPoint(event, layer);
+    drag = { canvasId, layer, start: point, current: point, moved: false };
     composer.hidden = true;
+    const marquee = card.querySelector(".marquee");
     marquee.hidden = false;
-    paintMarquee(point, point);
+    paintMarquee(marquee, point, point);
   }
 
-  function onPointerMove(event) {
-    if (!drag) return;
-    const point = localPoint(event);
+  function onPointerMove(event, canvasId) {
+    if (!drag || drag.canvasId !== canvasId) return;
+    const point = localPoint(event, drag.layer);
     drag.current = point;
     if (Math.abs(point.x - drag.start.x) > 4 || Math.abs(point.y - drag.start.y) > 4) {
       drag.moved = true;
     }
-    paintMarquee(drag.start, point);
+    const marquee = marqueeFor(canvasId);
+    if (marquee) paintMarquee(marquee, drag.start, point);
   }
 
-  function onPointerUp(event) {
-    if (!drag) return;
-    const point = localPoint(event);
+  function onPointerUp(event, canvasId) {
+    if (!drag || drag.canvasId !== canvasId) return;
+    const layer = drag.layer;
+    const point = localPoint(event, layer);
     const start = drag.start;
     const moved = drag.moved;
     drag = null;
+    const marquee = marqueeFor(canvasId);
+    if (marquee) marquee.hidden = true;
 
     if (!moved) {
-      selectPoint(point.x, point.y);
+      selectPoint(canvasId, point.x, point.y);
       return;
     }
 
@@ -1489,10 +2400,10 @@
     const y = Math.max(0, Math.min(start.y, point.y));
     const w = Math.max(1, Math.abs(point.x - start.x));
     const h = Math.max(1, Math.abs(point.y - start.y));
-    selectRegion({ x, y, w, h });
+    selectRegion(canvasId, { x, y, w, h });
   }
 
-  function paintMarquee(a, b) {
+  function paintMarquee(marquee, a, b) {
     const x = Math.min(a.x, b.x);
     const y = Math.min(a.y, b.y);
     marquee.style.left = x + "px";
@@ -1501,9 +2412,11 @@
     marquee.style.height = Math.max(1, Math.abs(b.y - a.y)) + "px";
   }
 
-  function elementAt(x, y) {
+  function elementAt(canvasId, x, y) {
     try {
-      const el = frame.contentDocument.elementFromPoint(x, y);
+      const iframe = frameFor(canvasId);
+      const doc = iframe && iframe.contentDocument;
+      const el = doc && doc.elementFromPoint(x, y);
       if (!el) return null;
       return el.closest("uni-button, uni-text, uni-view") || el;
     } catch {
@@ -1513,17 +2426,13 @@
 
   function describe(el) {
     if (!el) return { label: "这块区域", tag: "" };
-    const label =
-      (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 48) ||
-      el.tagName.toLowerCase();
-    const tag =
-      el.tagName.toLowerCase() +
-      (typeof el.className === "string" && el.className ? "." + el.className.split(" ")[0] : "");
+    const label = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 48) || el.tagName.toLowerCase();
+    const tag = el.tagName.toLowerCase() + (typeof el.className === "string" && el.className ? "." + el.className.split(" ")[0] : "");
     return { label, tag };
   }
 
-  function selectPoint(x, y) {
-    const el = elementAt(x, y);
+  function selectPoint(canvasId, x, y) {
+    const el = elementAt(canvasId, x, y);
     const info = describe(el);
     let rect = { x: 0, y: 0, w: 0, h: 0 };
     if (el) {
@@ -1532,16 +2441,17 @@
         rect = { x: r.left, y: r.top, w: r.width, h: r.height };
       } catch {}
     }
-    marquee.hidden = true;
+    const marquee = marqueeFor(canvasId);
+    if (marquee) marquee.hidden = true;
     outline(el);
-    showComposer(info.label, info.tag, rect, "element");
+    showComposer(canvasId, info.label, info.tag, rect, "element");
   }
 
-  function selectRegion(rect) {
-    const el = elementAt(rect.x + rect.w / 2, rect.y + rect.h / 2);
+  function selectRegion(canvasId, rect) {
+    const el = elementAt(canvasId, rect.x + rect.w / 2, rect.y + rect.h / 2);
     const info = describe(el);
     outline(null);
-    showComposer(info.label, info.tag, rect, "region");
+    showComposer(canvasId, info.label, info.tag, rect, "region");
   }
 
   function outline(el) {
@@ -1556,12 +2466,18 @@
     }
   }
 
-  function showComposer(label, tag, rect, kind) {
-    state.selection = { label, tag, rect, kind };
+  function showComposer(canvasId, label, tag, rect, kind) {
+    const card = cardFor(canvasId);
+    if (!card) return;
+    const layer = card.querySelector(".comment-layer");
+    const composer = card.querySelector(".composer");
+    const target = card.querySelector(".composer-target");
+    const note = card.querySelector(".composer-note");
+    state.selection = { canvasId, label, tag, rect, kind };
     const size = `${Math.round(rect.w)} × ${Math.round(rect.h)}`;
-    composerTarget.textContent = kind === "region" ? `${label} · ${size}` : `「${label}」`;
+    target.textContent = kind === "region" ? `${label} · ${size}` : `「${label}」`;
     composer.hidden = false;
-    composerNote.value = "";
+    note.value = "";
     if (rect.y + rect.h / 2 > layer.offsetHeight / 2) {
       composer.style.top = "12px";
       composer.style.bottom = "auto";
@@ -1569,42 +2485,192 @@
       composer.style.top = "auto";
       composer.style.bottom = "12px";
     }
-    setTimeout(() => composerNote.focus(), 30);
-  }
-
-  function closeComposer() {
-    composer.hidden = true;
-    marquee.hidden = true;
-    state.selection = null;
+    setTimeout(() => note.focus(), 30);
   }
 
   function clearSelection() {
-    closeComposer();
+    state.selection = null;
+    drag = null;
+    boardEl.querySelectorAll(".composer").forEach((composer) => { composer.hidden = true; });
+    boardEl.querySelectorAll(".marquee").forEach((marquee) => { marquee.hidden = true; });
     outline(null);
   }
 
   function saveComment() {
-    const note = composerNote.value.trim();
-    if (!note || !state.selection) return;
+    const note = state.selection ? boardEl.querySelector(`.canvas-card[data-canvas-id="${state.selection.canvasId}"] .composer-note`) : null;
+    const text = note ? note.value.trim() : "";
+    if (!text || !state.selection) return;
+    const canvas = canvasById(state.selection.canvasId) || activeCanvas();
     state.comments.unshift({
       id: "c-" + Date.now(),
-      screen: NAMES[state.route] || state.route,
-      route: state.route,
+      canvasId: canvas.id,
+      canvasName: canvas.name,
+      screen: NAMES[canvas.route] || canvas.route,
+      route: canvas.route,
       target: state.selection.label,
       tag: state.selection.tag,
       rect: state.selection.rect,
       kind: state.selection.kind,
-      note,
+      note: text,
       at: Date.now(),
+      resolved: false,
+      sentRound: 0,
     });
     saveJSON("wb-comments", state.comments);
     clearSelection();
     renderComments();
   }
 
+  function commentCanvasName(comment) {
+    const canvas = canvasById(comment.canvasId);
+    return canvas ? canvas.name : comment.canvasName || "画布";
+  }
+
+  function renderPins() {
+    const card = cardFor(state.activeId);
+    if (!card) return;
+    const pins = card.querySelector(".pins");
+    pins.innerHTML = "";
+    if (!state.commentMode) return;
+    const layer = card.querySelector(".comment-layer");
+    const list = state.comments
+      .filter((comment) => comment.canvasId === state.activeId && comment.route === state.route && comment.rect && !comment.resolved)
+      .slice()
+      .reverse();
+    list.forEach((comment, index) => {
+      const pin = document.createElement("button");
+      pin.className = "pin";
+      const size = 20;
+      const left = Math.min(Math.max(0, comment.rect.x + comment.rect.w - size / 2), layer.offsetWidth - size);
+      const top = Math.min(Math.max(0, comment.rect.y - size / 2), layer.offsetHeight - size);
+      pin.style.left = left + "px";
+      pin.style.top = top + "px";
+      pin.textContent = String(index + 1);
+      pin.title = comment.note;
+      pin.addEventListener("click", (event) => {
+        event.stopPropagation();
+        flash(comment.target + "：" + comment.note);
+      });
+      pins.appendChild(pin);
+    });
+  }
+
   function sendableComments() {
     return state.comments.filter((comment) => !comment.resolved && !comment.sentRound);
   }
+
+  function renderComments() {
+    const list = document.getElementById("comments");
+    list.innerHTML = "";
+
+    const open = state.comments.filter((comment) => !comment.resolved);
+    const visible = state.comments
+      .filter((comment) => {
+        if (state.filter === "canvas" && comment.canvasId !== state.activeId) return false;
+        if (state.filter === "screen" && (comment.canvasId !== state.activeId || comment.route !== state.route)) return false;
+        if (state.filter === "open" && comment.resolved) return false;
+        return true;
+      })
+      .sort((a, b) => Number(a.resolved) - Number(b.resolved) || b.at - a.at);
+
+    document.getElementById("commentCount").textContent = open.length ? `${open.length} 待处理` : "";
+    const sendable = sendableComments();
+    const sendButton = document.getElementById("sendClaude");
+    sendButton.textContent = sendable.length
+      ? `发送 ${sendable.length} 条给 Claude`
+      : open.length
+        ? "等待 Claude 修改"
+        : "没有待发送的评论";
+    sendButton.disabled = sendable.length === 0;
+    document.getElementById("roundPill").textContent = `第 ${state.round} 轮`;
+    document.getElementById("roundPillPanel").textContent = `第 ${state.round} 轮`;
+
+    const empty = document.getElementById("commentEmpty");
+    empty.hidden = visible.length > 0;
+    empty.textContent =
+      state.filter === "open"
+        ? "没有未解决的评论。切到「全部」看已解决的，或者开评论模式继续写。"
+        : state.filter === "canvas"
+          ? "这个画布还没有评论。开评论模式，点元素或拖框选区域。"
+          : state.filter === "screen"
+            ? "这一屏还没有评论。开评论模式，点元素或拖框选区域。"
+            : "还没有评论。开启评论模式，点元素或拖框选区域。";
+
+    visible.forEach((comment) => {
+      const item = document.createElement("div");
+      item.className = "comment" + (comment.resolved ? " resolved" : "");
+      const date = new Date(comment.at);
+      const size = comment.rect ? ` (${Math.round(comment.rect.w)}×${Math.round(comment.rect.h)})` : "";
+      const status = comment.resolved
+        ? "已解决"
+        : comment.sentRound
+          ? `已发送 R${comment.sentRound}`
+          : "未发送";
+      const screen = NAMES[comment.route] || comment.screen || comment.route;
+      item.innerHTML = `
+        <div class="comment-top">
+          <span>${escapeHtml(commentCanvasName(comment))} · ${escapeHtml(screen)}</span>
+          <span>${status} · ${date.getMonth() + 1}/${date.getDate()}</span>
+        </div>
+        <div class="comment-target">「${escapeHtml(comment.target)}」${size}</div>
+        <div style="margin-top:3px">${escapeHtml(comment.note)}</div>
+        <div class="comment-row">
+          <button data-resolve="${comment.id}">${comment.resolved ? "重新打开" : "标记解决"}</button>
+          <button data-go="${comment.id}">定位</button>
+          <button data-del="${comment.id}">删除</button>
+        </div>
+      `;
+      list.appendChild(item);
+    });
+
+    list.querySelectorAll("[data-resolve]").forEach((button) => {
+      button.addEventListener("click", () => toggleResolved(button.dataset.resolve));
+    });
+    list.querySelectorAll("[data-go]").forEach((button) => {
+      button.addEventListener("click", () => locateComment(button.dataset.go));
+    });
+    list.querySelectorAll("[data-del]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.comments = state.comments.filter((comment) => comment.id !== button.dataset.del);
+        saveJSON("wb-comments", state.comments);
+        renderComments();
+      });
+    });
+
+    updateBadges();
+    renderPins();
+  }
+
+  function toggleResolved(id) {
+    state.comments = state.comments.map((comment) =>
+      comment.id === id ? { ...comment, resolved: !comment.resolved } : comment,
+    );
+    saveJSON("wb-comments", state.comments);
+    renderComments();
+  }
+
+  function locateComment(id) {
+    const comment = state.comments.find((item) => item.id === id);
+    if (!comment) return;
+    const canvas = canvasById(comment.canvasId);
+    if (!canvas) return;
+    clearSelection();
+    state.activeId = canvas.id;
+    canvas.route = comment.route;
+    persistCanvases();
+    reloadCanvas(canvas);
+    updateActive();
+    renderTabs();
+    state.canvases.forEach((item) => updateCanvasCard(item));
+    renderInspector();
+    renderTokens();
+    renderComments();
+    updateLayers();
+    fitCanvases();
+    scrollActiveTab();
+  }
+
+  /* ---------------- 交接 ---------------- */
 
   function openSend() {
     const open = sendableComments();
@@ -1612,10 +2678,11 @@
       flash("没有未解决的评论");
       return;
     }
+    const canvases = new Set(open.map((comment) => comment.canvasId));
     const screens = new Set(open.map((comment) => comment.screen));
     document.getElementById("sendRound").textContent = String(state.round);
     document.getElementById("sendSummary").textContent =
-      `${open.length} 条未解决 · ${screens.size} 个屏幕 · 发送后标记为第 ${state.round} 轮`;
+      `${open.length} 条未解决 · ${canvases.size} 个画布 · ${screens.size} 个屏幕 · 发送后标记为第 ${state.round} 轮`;
     document.getElementById("focusInput").value = state.focus || "";
     document.getElementById("sendMask").hidden = false;
     setTimeout(() => document.getElementById("focusInput").focus(), 30);
@@ -1634,6 +2701,7 @@
     const status = document.getElementById("sendStatus");
     const round = state.round;
     const focus = document.getElementById("focusInput").value.trim();
+    const active = activeCanvas();
     state.focus = focus;
     status.textContent = "发送中…";
     const payload = {
@@ -1641,11 +2709,23 @@
       sentAt: Date.now(),
       round,
       focus,
-      screen: NAMES[state.route] || state.route,
-      route: state.route,
-      device: state.device,
-      preset: state.preset,
-      tokens: state.tokens,
+      canvasId: active.id,
+      canvasName: active.name,
+      screen: NAMES[active.route] || active.route,
+      route: active.route,
+      device: active.device,
+      preset: active.preset,
+      tokens: active.tokens,
+      canvases: state.canvases.map((canvas) => ({
+        id: canvas.id,
+        name: canvas.name,
+        note: canvas.note,
+        src: canvas.src,
+        route: canvas.route,
+        device: canvas.device,
+        preset: canvas.preset,
+        tokens: canvas.tokens,
+      })),
       comments: open,
     };
     try {
@@ -1675,129 +2755,18 @@
     }
   }
 
-  function renderPins() {
-    const pins = document.getElementById("pins");
-    pins.innerHTML = "";
-    if (!state.commentMode) return;
-    const list = state.comments
-      .filter((comment) => comment.route === state.route && comment.rect && !comment.resolved)
-      .slice()
-      .reverse();
-    list.forEach((comment, index) => {
-      const pin = document.createElement("button");
-      pin.className = "pin";
-      const size = 20;
-      const left = Math.min(Math.max(0, comment.rect.x + comment.rect.w - size / 2), layer.offsetWidth - size);
-      const top = Math.min(Math.max(0, comment.rect.y - size / 2), layer.offsetHeight - size);
-      pin.style.left = left + "px";
-      pin.style.top = top + "px";
-      pin.textContent = String(index + 1);
-      pin.title = comment.note;
-      pin.addEventListener("click", (event) => {
-        event.stopPropagation();
-        flash(comment.target + "：" + comment.note);
-      });
-      pins.appendChild(pin);
-    });
-  }
-
-  function renderComments() {
-    const list = document.getElementById("comments");
-    list.innerHTML = "";
-
-    const open = state.comments.filter((comment) => !comment.resolved);
-    const visible = state.comments
-      .filter((comment) => {
-        if (state.filter === "screen" && comment.route !== state.route) return false;
-        if (state.filter === "open" && comment.resolved) return false;
-        return true;
-      })
-      .sort((a, b) => Number(a.resolved) - Number(b.resolved) || b.at - a.at);
-
-    document.getElementById("commentCount").textContent = open.length ? `${open.length} 待处理` : "";
-    const sendable = sendableComments();
-    const sendButton = document.getElementById("sendClaude");
-    sendButton.textContent = sendable.length
-      ? `发送 ${sendable.length} 条给 Claude`
-      : open.length
-        ? "等待 Claude 修改"
-        : "没有待发送的评论";
-    sendButton.disabled = sendable.length === 0;
-    document.getElementById("roundPill").textContent = `第 ${state.round} 轮`;
-    document.getElementById("roundPillPanel").textContent = `第 ${state.round} 轮`;
-
-    const empty = document.getElementById("commentEmpty");
-    empty.hidden = visible.length > 0;
-    empty.textContent =
-      state.filter === "open"
-        ? "没有未解决的评论。切到「全部」看已解决的，或者开评论模式继续写。"
-        : state.filter === "screen"
-          ? "这一屏还没有评论。开评论模式，点元素或拖框选区域。"
-          : "还没有评论。开启评论模式，点元素或拖框选区域。";
-
-    visible.forEach((comment) => {
-      const item = document.createElement("div");
-      item.className = "comment" + (comment.resolved ? " resolved" : "");
-      const date = new Date(comment.at);
-      const size = comment.rect ? ` (${Math.round(comment.rect.w)}×${Math.round(comment.rect.h)})` : "";
-      const status = comment.resolved
-        ? "已解决"
-        : comment.sentRound
-          ? `已发送 R${comment.sentRound}`
-          : "未发送";
-      item.innerHTML = `
-        <div class="comment-top">
-          <span>${escapeHtml(comment.screen)}</span>
-          <span>${status} · ${date.getMonth() + 1}/${date.getDate()}</span>
-        </div>
-        <div class="comment-target">「${escapeHtml(comment.target)}」${size}</div>
-        <div style="margin-top:3px">${escapeHtml(comment.note)}</div>
-        <div class="comment-row">
-          <button data-resolve="${comment.id}">${comment.resolved ? "重新打开" : "标记解决"}</button>
-          <button data-go="${comment.route}">定位</button>
-          <button data-del="${comment.id}">删除</button>
-        </div>
-      `;
-      list.appendChild(item);
-    });
-
-    list.querySelectorAll("[data-resolve]").forEach((button) => {
-      button.addEventListener("click", () => toggleResolved(button.dataset.resolve));
-    });
-    list.querySelectorAll("[data-go]").forEach((button) => {
-      button.addEventListener("click", () => navigate(button.dataset.go));
-    });
-    list.querySelectorAll("[data-del]").forEach((button) => {
-      button.addEventListener("click", () => {
-        state.comments = state.comments.filter((comment) => comment.id !== button.dataset.del);
-        saveJSON("wb-comments", state.comments);
-        renderComments();
-      });
-    });
-
-    updateBadges();
-    renderPins();
-  }
-
-  function toggleResolved(id) {
-    state.comments = state.comments.map((comment) =>
-      comment.id === id ? { ...comment, resolved: !comment.resolved } : comment,
-    );
-    saveJSON("wb-comments", state.comments);
-    renderComments();
-  }
-
   function commentsMarkdown() {
     if (!state.comments.length) return "# 设计评论\n\n暂无评论。\n";
     const groups = new Map();
     state.comments.forEach((comment) => {
-      if (!groups.has(comment.screen)) groups.set(comment.screen, []);
-      groups.get(comment.screen).push(comment);
+      const key = `${commentCanvasName(comment)} · ${NAMES[comment.route] || comment.screen || comment.route}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(comment);
     });
     const openCount = state.comments.filter((comment) => !comment.resolved).length;
-    let md = `# 织女小程序 · 设计评论\n\n第 ${state.round} 轮 · 未解决 ${openCount} 条\n\n`;
-    groups.forEach((items, screen) => {
-      md += `## ${screen}\n\n`;
+    let md = `# 织女小程序 · 设计评论\n\n第 ${state.round} 轮 · 未解决 ${openCount} 条 · ${state.canvases.length} 个画布\n\n`;
+    groups.forEach((items, key) => {
+      md += `## ${key}\n\n`;
       items.forEach((comment) => {
         const size = comment.rect ? ` (${Math.round(comment.rect.w)}×${Math.round(comment.rect.h)})` : "";
         const status = comment.resolved
@@ -1832,67 +2801,10 @@
     URL.revokeObjectURL(url);
   }
 
-  function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  }
-
-  /* ---------------- token ---------------- */
-
-  function renderTokens() {
-    document.querySelectorAll("[data-token]").forEach((input) => {
-      input.value = state.tokens[input.dataset.token];
-    });
-    Object.keys(state.tokens).forEach((key) => {
-      const label = document.getElementById("hex-" + key);
-      if (label) label.textContent = state.tokens[key].toUpperCase();
-    });
-    document.querySelectorAll("[data-preset]").forEach((button) => {
-      button.classList.toggle("on", button.dataset.preset === state.preset);
-    });
-    renderChecks();
-    if (state.ready) {
-      try {
-        injectTokens(frame.contentDocument);
-      } catch {}
-    }
-  }
-
-  function renderChecks() {
-    const t = state.tokens;
-    const ink3 = mix(t.ink, t.paper, 0.68);
-    const rows = [
-      ["正文 · 墨/纸", contrast(t.ink, t.paper)],
-      ["主按钮 · 纸/主色", contrast(t.card, t.brand)],
-      ["辅助文字 · 浅墨/纸", contrast(ink3, t.paper)],
-      ["链接 · 主色/纸", contrast(t.brand, t.paper)],
-    ];
-    document.getElementById("checks").innerHTML = rows
-      .map(([label, ratio]) => {
-        const pass = ratio >= 4.5;
-        return `<div class="check">
-          <span>${label}</span>
-          <span style="display:flex;align-items:center;gap:6px">
-            <span class="ratio">${ratio.toFixed(2)}:1</span>
-            <span class="pill ${pass ? "ok" : "bad"}">${pass ? "AA" : "偏低"}</span>
-          </span>
-        </div>`;
-      })
-      .join("");
-  }
-
-  function applyPreset(name) {
-    state.preset = name;
-    state.tokens = { ...PRESETS[name] };
-    saveJSON("wb-tokens", state.tokens);
-    renderTokens();
-  }
-
   /* ---------------- 工具 ---------------- */
 
-  function fitPhone() {
-    const avail = canvas.clientHeight - 24;
-    const zoom = Math.min(1, avail / 844);
-    phone.style.zoom = zoom > 0.55 ? zoom : 0.55;
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
   function flash(text) {
@@ -1904,24 +2816,36 @@
     setTimeout(() => el.remove(), 1400);
   }
 
+  function stepRoute(delta) {
+    const index = FLAT_ROUTES.indexOf(state.route);
+    const next = FLAT_ROUTES[(index + delta + FLAT_ROUTES.length) % FLAT_ROUTES.length];
+    navigate(next);
+  }
+
   /* ---------------- 绑定 ---------------- */
 
   renderNav();
+  renderTabs();
+  state.canvases.forEach((canvas) => appendCanvasCard(canvas));
+  renderInspector();
   renderTokens();
   renderComments();
   updateActive();
-
-  frame.addEventListener("load", onFrameLoad);
-  seedIframe(state.route);
-  frame.src = FRAME_SRC + "#" + state.route;
+  applyBoardMode();
+  loadVersions();
+  if (location.protocol === "file:") banner.hidden = false;
+  setTimeout(fitCanvases, 80);
 
   document.getElementById("sizes").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
-    state.device = Number(button.dataset.size);
-    phone.style.width = state.device + "px";
-    document.querySelectorAll("#sizes button").forEach((item) => item.classList.toggle("on", item === button));
-    fitPhone();
+    const canvas = activeCanvas();
+    canvas.device = Number(button.dataset.size);
+    persistCanvases();
+    updateCanvasCard(canvas);
+    canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
+    updateActive();
+    fitCanvases();
   });
 
   document.getElementById("commentToggle").addEventListener("click", () => {
@@ -1929,28 +2853,46 @@
   });
 
   document.getElementById("openPrototype").addEventListener("click", () => {
-    window.open(FRAME_SRC + "#" + state.route, "_blank", "noopener");
+    const canvas = activeCanvas();
+    window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
   });
 
   document.getElementById("resetData").addEventListener("click", () => {
+    clearSelection();
+    state.canvases.forEach((canvas) => {
+      canvas.route = "/pages/login/login";
+      const iframe = frameFor(canvas.id);
+      if (!iframe) return;
+      try {
+        iframe.contentWindow.localStorage.removeItem("gouzhi-apply-v1");
+        iframe.contentWindow.localStorage.removeItem("gouzhi-mp-v1");
+      } catch {}
+    });
     try {
-      const store = frame.contentWindow.localStorage;
-      store.removeItem("gouzhi-apply-v1");
-      store.removeItem("gouzhi-mp-v1");
+      localStorage.removeItem("gouzhi-apply-v1");
+      localStorage.removeItem("gouzhi-mp-v1");
     } catch {}
-    state.route = "/pages/login/login";
+    persistCanvases();
+    state.canvases.forEach((canvas) => reloadCanvas(canvas));
     updateActive();
-    frame.src = FRAME_SRC + "?reset=" + Date.now() + "#" + state.route;
+    renderTabs();
+    renderComments();
+    updateLayers();
+    fitCanvases();
     flash("演示数据已重置");
   });
 
   document.getElementById("swatches").addEventListener("input", (event) => {
     const input = event.target.closest("[data-token]");
     if (!input) return;
-    state.tokens[input.dataset.token] = input.value;
-    state.preset = "";
-    saveJSON("wb-tokens", state.tokens);
+    const canvas = activeCanvas();
+    canvas.tokens[input.dataset.token] = input.value;
+    canvas.preset = "";
+    persistCanvases();
     renderTokens();
+    renderTabs();
+    updateCanvasCard(canvas);
+    canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
   });
 
   document.getElementById("presets").addEventListener("click", (event) => {
@@ -1958,29 +2900,54 @@
     if (button) applyPreset(button.dataset.preset);
   });
 
-  layer.addEventListener("pointerdown", onPointerDown);
-  layer.addEventListener("pointermove", onPointerMove);
-  layer.addEventListener("pointerup", onPointerUp);
-  layer.addEventListener("pointercancel", () => {
-    drag = null;
-    clearSelection();
+  document.getElementById("addCanvas").addEventListener("click", () => addCanvas(false));
+  document.getElementById("duplicateCanvas").addEventListener("click", () => addCanvas(true));
+  document.getElementById("deleteCanvas").addEventListener("click", deleteCanvas);
+
+  document.getElementById("toggleBoard").addEventListener("click", () => {
+    state.board = !state.board;
+    if (state.board && state.commentMode) setCommentMode(false);
+    persistMode();
+    applyBoardMode();
   });
 
-  document.getElementById("composerCancel").addEventListener("click", clearSelection);
-  document.getElementById("composerClose").addEventListener("click", clearSelection);
-  document.getElementById("composerSave").addEventListener("click", saveComment);
-  composerNote.addEventListener("keydown", (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") saveComment();
-    if (event.key === "Escape") clearSelection();
+  document.getElementById("syncToggle").addEventListener("click", () => {
+    state.sync = !state.sync;
+    persistMode();
+    applyBoardMode();
+    flash(state.sync ? "切屏会同步到所有画布" : "每个画布独立切屏");
   });
 
-  document.getElementById("sendClaude").addEventListener("click", openSend);
-  document.getElementById("sendClose").addEventListener("click", closeSend);
-  document.getElementById("sendCancel").addEventListener("click", closeSend);
-  document.getElementById("sendConfirm").addEventListener("click", confirmSend);
-  document.getElementById("sendMask").addEventListener("click", (event) => {
-    if (event.target === event.currentTarget) closeSend();
+  nameInput.addEventListener("input", () => {
+    const canvas = activeCanvas();
+    canvas.name = nameInput.value.trim().slice(0, 24) || "未命名";
+    persistCanvases();
+    updateCanvasCard(canvas);
+    renderTabs();
+    scrollActiveTab();
   });
+
+  nameInput.addEventListener("blur", () => {
+    nameInput.value = activeCanvas().name;
+  });
+
+  noteInput.addEventListener("input", () => {
+    const canvas = activeCanvas();
+    canvas.note = noteInput.value.slice(0, 160);
+    persistCanvases();
+    updateCanvasCard(canvas);
+  });
+
+  versionSelect.addEventListener("change", () => {
+    const canvas = activeCanvas();
+    if (!versionSelect.value || versionSelect.value === canvas.src) return;
+    canvas.src = versionSelect.value;
+    persistCanvases();
+    updateCanvasCard(canvas);
+    reloadCanvas(canvas);
+    flash("已切换版本：" + canvas.src);
+  });
+
   document.getElementById("commentFilters").addEventListener("click", (event) => {
     const button = event.target.closest("[data-filter]");
     if (!button) return;
@@ -1990,14 +2957,16 @@
     });
     renderComments();
   });
+
+  document.getElementById("sendClaude").addEventListener("click", openSend);
+  document.getElementById("sendClose").addEventListener("click", closeSend);
+  document.getElementById("sendCancel").addEventListener("click", closeSend);
+  document.getElementById("sendConfirm").addEventListener("click", confirmSend);
+  document.getElementById("sendMask").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeSend();
+  });
   document.getElementById("copyComments").addEventListener("click", copyComments);
   document.getElementById("downloadComments").addEventListener("click", downloadComments);
-
-  function stepRoute(delta) {
-    const index = FLAT_ROUTES.indexOf(state.route);
-    const next = FLAT_ROUTES[(index + delta + FLAT_ROUTES.length) % FLAT_ROUTES.length];
-    navigate(next);
-  }
 
   document.addEventListener("keydown", (event) => {
     const tag = event.target.tagName;
@@ -2015,14 +2984,29 @@
       setCommentMode(!state.commentMode);
       return;
     }
+    if (event.key.toLowerCase() === "b") {
+      state.board = !state.board;
+      if (state.board && state.commentMode) setCommentMode(false);
+      persistMode();
+      applyBoardMode();
+      return;
+    }
     if (event.key === "[") stepRoute(-1);
     if (event.key === "]") stepRoute(1);
   });
 
-  window.addEventListener("resize", fitPhone);
-  setTimeout(fitPhone, 60);
-  setInterval(syncRoute, 700);
+  window.addEventListener("resize", fitCanvases);
+
+  setInterval(() => {
+    state.canvases.forEach((canvas) => {
+      const iframe = frameFor(canvas.id);
+      if (!iframe || iframe.dataset.loading !== "0") return;
+      const hash = frameHash(iframe);
+      if (hash && hash !== canvas.route) applyFrameRoute(canvas, hash);
+    });
+  }, 700);
 })();
+
 </script>
 </body>
 </html>

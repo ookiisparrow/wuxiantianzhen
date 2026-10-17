@@ -46,3 +46,8 @@ next-env.d.ts
 
 # local UI review captures
 /docs/ui-review/
+
+# design workbench runtime artifacts
+/design/handoff.json
+/design/handoff.md
+/design/__pycache__/
