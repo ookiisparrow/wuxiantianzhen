@@ -14,6 +14,12 @@
       }
     },
     {
+      "path": "pages/apply/guide",
+      "style": {
+        "navigationBarTitleText": "报名"
+      }
+    },
+    {
       "path": "pages/apply/quiz",
       "style": {
         "navigationBarTitleText": "答题"

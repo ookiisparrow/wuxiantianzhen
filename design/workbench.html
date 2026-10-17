@@ -1486,6 +1486,7 @@
       <div class="canvas-bar">
         <div class="canvas-tabs" id="canvasTabs"></div>
         <div class="canvas-tools">
+          <button class="btn" id="loadScreeningAB" title="载入两个筛选方案：四步清单 / 对话报名">A/B 筛选</button>
           <button class="btn" id="addCanvas" title="新建一个空白画布">+ 画布</button>
           <button class="btn" id="toggleBoard" title="并排看所有画布">并排</button>
           <button class="btn" id="syncToggle" title="切屏时所有画布一起换">同步切屏</button>
@@ -1605,6 +1606,7 @@
       group: "筛选",
       items: [
         { name: "筛选进度", route: "/pages/apply/apply", idx: "·", short: "筛" },
+        { name: "对话报名", route: "/pages/apply/guide", idx: "B", short: "聊" },
         { name: "经验问答", route: "/pages/apply/quiz", idx: "1", short: "答" },
         { name: "作品集", route: "/pages/apply/portfolio", idx: "2", short: "作" },
         { name: "指定试钩", route: "/pages/apply/trial", idx: "3", short: "试" },
@@ -1721,6 +1723,7 @@
       name: String(overrides.name || `方案 ${letter}`).slice(0, 24),
       note: String(overrides.note || "").slice(0, 160),
       src: String(overrides.src || FRAME_SRC),
+      seed: String(overrides.seed || ""),
       route,
       device,
       tokens,
@@ -1738,9 +1741,39 @@
   const legacyTokens = loadJSON("wb-tokens", { ...PRESETS.warm });
   const legacyDevice = loadNumber("wb-device", 390);
   const savedCanvases = loadArray("wb-canvases");
+  const hasLegacy = Boolean(legacyRoute)
+    || (() => {
+      try {
+        return Boolean(localStorage.getItem("wb-tokens"));
+      } catch {
+        return false;
+      }
+    })()
+    || loadArray("wb-comments").length > 0;
+  const isFresh = !savedCanvases.length && !hasLegacy;
   const canvases = savedCanvases.length
     ? savedCanvases.map((canvas, index) => makeCanvas(index, canvas))
-    : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
+    : isFresh
+      ? [
+          makeCanvas(0, {
+            name: "方案 A · 四步清单",
+            note: "四步进度，分开填；每一步只看一件事。",
+            route: "/pages/apply/apply",
+            device: 390,
+            seed: "start",
+            tokens: { ...PRESETS.warm },
+            preset: "warm",
+          }),
+          makeCanvas(1, {
+            name: "方案 B · 对话报名",
+            note: "一条对话走完报名，选项和卡片都在聊天里。",
+            route: "/pages/apply/guide",
+            device: 390,
+            tokens: { ...PRESETS.warm },
+            preset: "warm",
+          }),
+        ]
+      : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
 
   const seenIds = new Set();
   canvases.forEach((canvas) => {
@@ -1771,7 +1804,7 @@
         canvasName: comment.canvasName || canvas.name,
       };
     }),
-    board: readFlag("wb-board"),
+    board: readFlag("wb-board") || isFresh,
     sync: readFlag("wb-sync"),
     leftCollapsed: readFlag("wb-left-collapsed"),
     rightCollapsed: readFlag("wb-right-collapsed"),
@@ -1886,7 +1919,7 @@
     ];
   }
 
-  function buildState(route) {
+  function buildState(route, canvas) {
     const now = Date.now();
     const st = baseState();
     const passed = { ...st.trial, status: "passed", startedAt: now - 172800000, submittedAt: now - 7200000, passedAt: now - 3600000 };
@@ -1895,8 +1928,30 @@
       return { ...st, loggedIn: false, agreement: false };
     }
 
+    if (canvas && canvas.seed === "start") {
+      return {
+        ...st,
+        quiz: { answers: {}, score: 0, submittedAt: 0 },
+        portfolio: { items: [], submittedAt: 0, reviewedAt: 0 },
+        trial: { ...st.trial, status: "locked" },
+        chat: { ...st.chat, messages: [], agreedAt: 0 },
+        status: "screening",
+      };
+    }
+
     if (route === "/pages/apply/quiz") {
       return { ...st, quiz: { answers: {}, score: 0, submittedAt: 0 } };
+    }
+
+    if (route === "/pages/apply/guide") {
+      return {
+        ...st,
+        quiz: { answers: {}, score: 0, submittedAt: 0 },
+        portfolio: { items: [], submittedAt: 0, reviewedAt: 0 },
+        trial: { ...st.trial, status: "locked" },
+        chat: { ...st.chat, messages: [], agreedAt: 0 },
+        status: "screening",
+      };
     }
 
     if (route === "/pages/apply/portfolio") {
@@ -1973,7 +2028,7 @@
 
   function canvasUrl(canvas, bust = false) {
     const separator = canvas.src.includes("?") ? "&" : "?";
-    const seed = encodeSeed(buildState(canvas.route));
+    const seed = encodeSeed(buildState(canvas.route, canvas));
     return `${canvas.src}${separator}wb=${encodeURIComponent(canvas.id)}&seed=${seed}${bust ? "&review=" + Date.now() : ""}#${canvas.route}`;
   }
 
@@ -2253,6 +2308,53 @@
     }
   }
 
+  function loadScreeningAB() {
+    if (state.canvases.length > MAX_CANVASES - 2) {
+      flash(`最多 ${MAX_CANVASES} 个画布，先删几个`);
+      return;
+    }
+    const index = state.canvases.length;
+    const a = makeCanvas(index, {
+      name: "方案 A · 四步清单",
+      note: "四步进度，分开填；每一步只看一件事。",
+      route: "/pages/apply/apply",
+      device: 390,
+      seed: "start",
+      src: FRAME_SRC,
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+    });
+    const b = makeCanvas(index + 1, {
+      name: "方案 B · 对话报名",
+      note: "一条对话走完报名，选项和卡片都在聊天里。",
+      route: "/pages/apply/guide",
+      device: 390,
+      src: FRAME_SRC,
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+    });
+    state.canvases.push(a, b);
+    state.activeId = a.id;
+    state.board = true;
+    state.sync = false;
+    persistCanvases();
+    persistMode();
+    appendCanvasCard(a);
+    appendCanvasCard(b);
+    renderTabs();
+    renderInspector();
+    renderTokens();
+    updateActive();
+    renderComments();
+    applyBoardMode();
+    applyLayout();
+    fitCanvases();
+    scrollActiveTab();
+    const firstCard = cardFor(a.id);
+    if (firstCard) firstCard.scrollIntoView({ block: "nearest", inline: "center" });
+    flash("已载入筛选 A/B");
+  }
+
   function addCanvas(copy = false) {
     if (state.canvases.length >= MAX_CANVASES) {
       flash(`最多 ${MAX_CANVASES} 个画布`);
@@ -2267,6 +2369,7 @@
           name: source.name + " 副本",
           note: source.note,
           src: source.src,
+          seed: source.seed,
           route: source.route,
           device: source.device,
           tokens: { ...source.tokens },
@@ -3174,6 +3277,7 @@
 
   document.getElementById("miniSend").addEventListener("click", openSend);
 
+  document.getElementById("loadScreeningAB").addEventListener("click", loadScreeningAB);
   document.getElementById("addCanvas").addEventListener("click", () => addCanvas(false));
   document.getElementById("duplicateCanvas").addEventListener("click", () => addCanvas(true));
   document.getElementById("deleteCanvas").addEventListener("click", deleteCanvas);
