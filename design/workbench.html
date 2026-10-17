@@ -3321,7 +3321,11 @@
 
   function fillHtmlSelect(select, current) {
     select.innerHTML = "";
+    const boardSources = new Set(
+      state.boards.filter((board) => board.kind === "explore").map((board) => board.src),
+    );
     versions.forEach((version) => {
+      if (boardSources.has(version.file)) return;
       const option = document.createElement("option");
       option.value = version.file;
       option.textContent = version.label || version.file;
