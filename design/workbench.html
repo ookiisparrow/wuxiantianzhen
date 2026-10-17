@@ -384,9 +384,64 @@
   }
 
   .canvas {
+    position: relative;
     flex: 1;
     min-height: 0;
     overflow: auto;
+  }
+
+  .board-empty {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 40px;
+    pointer-events: none;
+  }
+
+  .board-empty[hidden] { display: none; }
+
+  .empty-card {
+    width: 360px;
+    max-width: 100%;
+    padding: 28px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: var(--panel);
+    box-shadow: 0 16px 40px rgba(60, 42, 30, 0.08);
+    text-align: center;
+    pointer-events: auto;
+  }
+
+  .empty-kicker {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: var(--ink-3);
+  }
+
+  .empty-title {
+    margin-top: 8px;
+    font-size: 22px;
+    font-weight: 650;
+  }
+
+  .empty-sub {
+    margin-top: 8px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  .empty-actions {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  .empty-actions .btn {
+    padding: 8px 14px;
+    font-size: 12px;
   }
 
   .phone {
@@ -1098,6 +1153,13 @@
     font-weight: 600;
   }
 
+  .modal-actions .danger {
+    background: #9a3a26;
+    border-color: #9a3a26;
+    color: #fffdf8;
+    font-weight: 600;
+  }
+
   /* ---------- 画板条 / 多画板 ---------- */
 
   .canvas-bar {
@@ -1557,6 +1619,17 @@
       </div>
       <div class="canvas" id="canvas">
         <div class="board focus" id="board"></div>
+        <div class="board-empty" id="boardEmpty" hidden>
+          <div class="empty-card">
+            <div class="empty-kicker">WORKBENCH</div>
+            <div class="empty-title">还没有画板</div>
+            <div class="empty-sub">新建一块，或上传一份 HTML 开始设计探索。</div>
+            <div class="empty-actions">
+              <button class="btn primary" id="emptyAdd">＋画板</button>
+              <button class="btn" id="emptyHtml">＋HTML</button>
+            </div>
+          </div>
+        </div>
       </div>
       <p class="stage-hint">点画板标题设为当前 · 探索模式平铺 · C 评论 · [ ] 切屏 · 框选后直接写</p>
     </main>
@@ -1646,6 +1719,20 @@
 
   <input type="file" id="htmlFile" accept=".html,text/html" hidden />
 
+  <div class="modal-mask" id="deleteMask" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <span class="modal-title">删除画板</span>
+        <button class="modal-close" id="deleteClose" aria-label="关闭">×</button>
+      </div>
+      <p class="modal-summary" id="deleteSummary"></p>
+      <div class="modal-actions">
+        <button id="deleteCancel">取消</button>
+        <button class="danger" id="deleteConfirm">删除</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-mask" id="sendMask" hidden>
     <div class="modal">
       <div class="modal-head">
@@ -1715,6 +1802,7 @@
   let versions = [{ file: FRAME_SRC, label: "prototype.html" }];
   let drag = null;
   let outlineEl = null;
+  let pendingDeleteId = "";
 
   /* ---------------- 存储与初始状态 ---------------- */
 
@@ -1807,6 +1895,13 @@
   const legacyTokens = loadJSON("wb-tokens", { ...PRESETS.warm });
   const legacyDevice = loadNumber("wb-device", 390);
   const savedCanvases = loadArray("wb-canvases");
+  const hasSavedCanvases = (() => {
+    try {
+      return localStorage.getItem("wb-canvases") !== null;
+    } catch {
+      return false;
+    }
+  })();
   const hasLegacy = Boolean(legacyRoute)
     || (() => {
       try {
@@ -1816,8 +1911,8 @@
       }
     })()
     || loadArray("wb-comments").length > 0;
-  const isFresh = !savedCanvases.length && !hasLegacy;
-  const canvases = savedCanvases.length
+  const isFresh = !hasSavedCanvases && !hasLegacy;
+  const canvases = hasSavedCanvases
     ? savedCanvases.map((canvas, index) => makeCanvas(index, canvas))
     : isFresh
       ? [
@@ -1859,17 +1954,24 @@
 
   const state = {
     canvases,
-    activeId: canvases.some((canvas) => canvas.id === savedActive) ? savedActive : canvases[0].id,
-    comments: rawComments.map((comment) => {
-      const canvas = canvases.find((item) => item.id === comment.canvasId) || canvases[0];
-      return {
-        resolved: false,
-        sentRound: 0,
-        ...comment,
-        canvasId: canvas.id,
-        canvasName: comment.canvasName || canvas.name,
-      };
-    }),
+    activeId: canvases.some((canvas) => canvas.id === savedActive)
+      ? savedActive
+      : canvases.length
+        ? canvases[0].id
+        : "",
+    comments: rawComments
+      .map((comment) => {
+        const canvas = canvases.find((item) => item.id === comment.canvasId) || canvases[0];
+        if (!canvas) return null;
+        return {
+          resolved: false,
+          sentRound: 0,
+          ...comment,
+          canvasId: canvas.id,
+          canvasName: comment.canvasName || canvas.name,
+        };
+      })
+      .filter(Boolean),
     board: readFlag("wb-board") || isFresh,
     sync: readFlag("wb-sync"),
     leftCollapsed: readFlag("wb-left-collapsed"),
@@ -1882,7 +1984,7 @@
   };
 
   function activeCanvas() {
-    return state.canvases.find((canvas) => canvas.id === state.activeId) || state.canvases[0];
+    return state.canvases.find((canvas) => canvas.id === state.activeId) || state.canvases[0] || null;
   }
 
   function canvasById(id) {
@@ -1891,20 +1993,32 @@
 
   Object.defineProperties(state, {
     route: {
-      get: () => activeCanvas().route,
-      set: (value) => { activeCanvas().route = value; },
+      get: () => (activeCanvas() ? activeCanvas().route : "/pages/login/login"),
+      set: (value) => {
+        const canvas = activeCanvas();
+        if (canvas) canvas.route = value;
+      },
     },
     device: {
-      get: () => activeCanvas().device,
-      set: (value) => { activeCanvas().device = value; },
+      get: () => (activeCanvas() ? activeCanvas().device : 390),
+      set: (value) => {
+        const canvas = activeCanvas();
+        if (canvas) canvas.device = value;
+      },
     },
     tokens: {
-      get: () => activeCanvas().tokens,
-      set: (value) => { activeCanvas().tokens = value; },
+      get: () => (activeCanvas() ? activeCanvas().tokens : PRESETS.warm),
+      set: (value) => {
+        const canvas = activeCanvas();
+        if (canvas) canvas.tokens = value;
+      },
     },
     preset: {
-      get: () => activeCanvas().preset,
-      set: (value) => { activeCanvas().preset = value; },
+      get: () => (activeCanvas() ? activeCanvas().preset : "warm"),
+      set: (value) => {
+        const canvas = activeCanvas();
+        if (canvas) canvas.preset = value;
+      },
     },
   });
 
@@ -2237,7 +2351,7 @@
     });
     card.querySelector("[data-delete]").addEventListener("click", (event) => {
       event.stopPropagation();
-      deleteCanvas(canvas.id);
+      askDelete(canvas.id);
     });
     card.querySelectorAll("[data-activate]").forEach((element) => {
       element.addEventListener("click", (event) => {
@@ -2264,8 +2378,6 @@
     foot[1].textContent = canvas.src;
     card.querySelector(".phone").style.width = (canvas.device + 20) + "px";
     card.title = canvas.route;
-    const remove = card.querySelector(".canvas-delete");
-    if (remove) remove.disabled = state.canvases.length <= 1;
     card.classList.toggle("active", canvas.id === state.activeId);
   }
 
@@ -2316,8 +2428,6 @@
       layer.hidden = !(state.commentMode && active) || loading;
       const shield = card.querySelector(".canvas-shield");
       shield.hidden = !state.board || active;
-      const remove = card.querySelector(".canvas-delete");
-      if (remove) remove.disabled = state.canvases.length <= 1;
     });
     renderPins();
   }
@@ -2329,9 +2439,13 @@
     button.textContent = state.board ? "手机" : "探索";
     button.title = state.board ? "切回单部手机模拟" : "平铺所有画板，做设计探索";
     button.classList.toggle("on", state.board);
+    button.disabled = state.canvases.length === 0;
     const sync = document.getElementById("syncToggle");
     sync.classList.toggle("on", state.sync);
     sync.setAttribute("aria-pressed", String(state.sync));
+    sync.disabled = state.canvases.length === 0;
+    const empty = document.getElementById("boardEmpty");
+    if (empty) empty.hidden = state.canvases.length > 0;
     updateLayers();
     fitCanvases();
   }
@@ -2445,31 +2559,40 @@
       return;
     }
     const source = activeCanvas();
+    if (copy && !source) {
+      flash("先新建一块画板");
+      return;
+    }
     const index = state.canvases.length;
     const letter = String.fromCharCode(65 + (index % 26));
+    const sourceDevice = source ? source.device : 390;
+    const sourceTokens = source ? { ...source.tokens } : { ...PRESETS.warm };
+    const sourceRoute = source ? source.route : "/pages/login/login";
+    const sourceSeed = source ? source.seed : "";
+    const sourcePreset = source ? source.preset : "warm";
     const canvas = copy
       ? makeCanvas(index, {
           id: uid(),
           name: source.name + " 副本",
           note: source.note,
           src: source.src,
-          seed: source.seed,
-          route: source.route,
-          device: source.device,
-          tokens: { ...source.tokens },
-          preset: source.preset,
+          seed: sourceSeed,
+          route: sourceRoute,
+          device: sourceDevice,
+          tokens: sourceTokens,
+          preset: sourcePreset,
         })
       : makeCanvas(index, {
           name: `方案 ${letter}`,
           route: "/pages/login/login",
-          device: source.device,
+          device: sourceDevice,
           src: FRAME_SRC,
           tokens: { ...PRESETS.warm },
           preset: "warm",
         });
     state.canvases.push(canvas);
     state.activeId = canvas.id;
-    state.board = true;
+    state.board = state.canvases.length > 1;
     state.sync = false;
     persistCanvases();
     persistMode();
@@ -2487,19 +2610,16 @@
   }
 
   function deleteCanvas(id = state.activeId) {
-    if (state.canvases.length <= 1) {
-      flash("至少保留一个画板");
-      return;
-    }
-    const canvas = canvasById(id) || activeCanvas();
+    const canvas = canvasById(id);
     if (!canvas) return;
     const active = canvas.id === state.activeId;
-    if (!window.confirm(`删除「${canvas.name}」？这个画板的评论也会一起删掉。`)) return;
     const index = state.canvases.indexOf(canvas);
     state.canvases.splice(index, 1);
     state.comments = state.comments.filter((comment) => comment.canvasId !== canvas.id);
     if (active) {
-      state.activeId = state.canvases[Math.max(0, index - 1)].id;
+      state.activeId = state.canvases.length
+        ? state.canvases[Math.min(index, state.canvases.length - 1)].id
+        : "";
     }
     try {
       Object.keys(localStorage)
@@ -2510,8 +2630,9 @@
     persistCanvases();
     const card = cardFor(canvas.id);
     if (card) card.remove();
-    if (state.canvases.length === 1) {
+    if (!state.canvases.length) {
       state.board = false;
+      state.sync = false;
       persistMode();
     }
     renderTabs();
@@ -2521,11 +2642,31 @@
     renderComments();
     applyBoardMode();
     scrollActiveTab();
-    if (state.board) {
+    if (state.board && state.canvases.length) {
       const nextCard = cardFor(state.activeId);
       if (nextCard) nextCard.scrollIntoView({ block: "nearest", inline: "center" });
     }
-    flash("画板已删除");
+    flash(state.canvases.length ? "画板已删除" : "画板已删除，可以新建一块");
+  }
+
+  function askDelete(id) {
+    const canvas = canvasById(id);
+    if (!canvas) return;
+    pendingDeleteId = canvas.id;
+    const summary = document.getElementById("deleteSummary");
+    summary.textContent = `删除「${canvas.name}」？这个画板的评论也会一起删掉。`;
+    document.getElementById("deleteMask").hidden = false;
+  }
+
+  function closeDelete() {
+    document.getElementById("deleteMask").hidden = true;
+    pendingDeleteId = "";
+  }
+
+  function confirmDelete() {
+    const id = pendingDeleteId;
+    closeDelete();
+    deleteCanvas(id);
   }
 
   /* ---------------- 导航 / 检查器 ---------------- */
@@ -2552,6 +2693,16 @@
 
   function updateActive() {
     const canvas = activeCanvas();
+    if (!canvas) {
+      document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
+      document.getElementById("screenName").textContent = "还没有画板";
+      document.getElementById("currentName").textContent = "还没有画板";
+      document.getElementById("routeLabel").textContent = "#";
+      document.getElementById("screenRoute").textContent = "#";
+      document.querySelectorAll("#sizes button").forEach((button) => button.classList.remove("on"));
+      updateBadges();
+      return;
+    }
     document.querySelectorAll(".nav-item").forEach((item) => {
       item.classList.toggle("on", item.dataset.route === canvas.route);
     });
@@ -2592,6 +2743,10 @@
 
   function navigate(route) {
     if (!NAMES[route]) return;
+    if (!activeCanvas()) {
+      flash("先新建一块画板");
+      return;
+    }
     clearSelection();
     const targets = state.sync ? state.canvases : [activeCanvas()];
     targets.forEach((canvas) => {
@@ -2608,10 +2763,24 @@
 
   function renderInspector() {
     const canvas = activeCanvas();
+    const has = Boolean(canvas);
+    nameInput.disabled = !has;
+    noteInput.disabled = !has;
+    document.getElementById("duplicateCanvas").disabled = !has;
+    document.getElementById("deleteCanvas").disabled = !has;
+    versionSelect.disabled = !has;
+    topHtmlSelect.disabled = !has;
+    if (!canvas) {
+      nameInput.value = "";
+      noteInput.value = "";
+      canvasMeta.textContent = "还没有画板";
+      versionSelect.innerHTML = "";
+      topHtmlSelect.innerHTML = "";
+      return;
+    }
     nameInput.value = canvas.name;
     noteInput.value = canvas.note;
     canvasMeta.textContent = canvas.device + "px · " + presetLabel(canvas);
-    document.getElementById("deleteCanvas").disabled = state.canvases.length <= 1;
     renderVersionOptions();
   }
 
@@ -2628,6 +2797,11 @@
 
   function renderVersionOptions() {
     const canvas = activeCanvas();
+    if (!canvas) {
+      versionSelect.innerHTML = "";
+      topHtmlSelect.innerHTML = "";
+      return;
+    }
     if (!versions.some((version) => version.file === canvas.src)) {
       versions.push({ file: canvas.src, label: canvas.src });
     }
@@ -2637,7 +2811,7 @@
 
   function switchActiveSrc(file) {
     const canvas = activeCanvas();
-    if (!file || file === canvas.src) return;
+    if (!canvas || !file || file === canvas.src) return;
     canvas.src = file;
     persistCanvases();
     updateCanvasCard(canvas);
@@ -2702,15 +2876,15 @@
         name: label,
         note: "新 HTML 画板，做设计探索。",
         src: data.file,
-        seed: source.seed,
-        route: source.route,
-        device: source.device,
-        tokens: { ...source.tokens },
-        preset: source.preset,
+        seed: source ? source.seed : "",
+        route: source ? source.route : "/pages/login/login",
+        device: source ? source.device : 390,
+        tokens: source ? { ...source.tokens } : { ...PRESETS.warm },
+        preset: source ? source.preset : "warm",
       });
       state.canvases.push(canvas);
       state.activeId = canvas.id;
-      state.board = true;
+      state.board = state.canvases.length > 1;
       state.sync = false;
       persistCanvases();
       persistMode();
@@ -2784,14 +2958,24 @@
   function renderTokens() {
     const canvas = activeCanvas();
     document.querySelectorAll("[data-token]").forEach((input) => {
-      input.value = canvas.tokens[input.dataset.token];
+      input.disabled = !canvas;
+      if (canvas) input.value = canvas.tokens[input.dataset.token];
     });
+    document.querySelectorAll("[data-preset]").forEach((button) => {
+      button.disabled = !canvas;
+      button.classList.toggle("on", Boolean(canvas) && button.dataset.preset === canvas.preset);
+    });
+    if (!canvas) {
+      ["brand", "ink", "paper", "card"].forEach((key) => {
+        const label = document.getElementById("hex-" + key);
+        if (label) label.textContent = "—";
+      });
+      document.getElementById("checks").innerHTML = "";
+      return;
+    }
     Object.keys(canvas.tokens).forEach((key) => {
       const label = document.getElementById("hex-" + key);
       if (label) label.textContent = String(canvas.tokens[key]).toUpperCase();
-    });
-    document.querySelectorAll("[data-preset]").forEach((button) => {
-      button.classList.toggle("on", button.dataset.preset === canvas.preset);
     });
     renderChecks();
     const iframe = frameFor(canvas.id);
@@ -2803,6 +2987,10 @@
   }
 
   function renderChecks() {
+    if (!activeCanvas()) {
+      document.getElementById("checks").innerHTML = "";
+      return;
+    }
     const t = state.tokens;
     const ink3 = mix(t.ink, t.paper, 0.68);
     const rows = [
@@ -2827,6 +3015,7 @@
 
   function applyPreset(name) {
     const canvas = activeCanvas();
+    if (!canvas) return;
     canvas.preset = name;
     canvas.tokens = { ...PRESETS[name] };
     persistCanvases();
@@ -3136,7 +3325,9 @@
     const empty = document.getElementById("commentEmpty");
     empty.hidden = visible.length > 0;
     empty.textContent =
-      state.filter === "open"
+      !state.canvases.length
+        ? "还没有画板，先新建一块。"
+        : state.filter === "open"
         ? "没有未解决的评论。切到「全部」看已解决的，或者开评论模式继续写。"
         : state.filter === "canvas"
           ? "这个画板还没有评论。开评论模式，点元素或拖框选区域。"
@@ -3404,6 +3595,10 @@
 
   document.getElementById("openPrototype").addEventListener("click", () => {
     const canvas = activeCanvas();
+    if (!canvas) {
+      flash("先新建一块画板");
+      return;
+    }
     window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
   });
 
@@ -3436,6 +3631,7 @@
     const input = event.target.closest("[data-token]");
     if (!input) return;
     const canvas = activeCanvas();
+    if (!canvas) return;
     canvas.tokens[input.dataset.token] = input.value;
     canvas.preset = "";
     persistCanvases();
@@ -3477,6 +3673,10 @@
   document.getElementById("uploadHtml").addEventListener("click", () => {
     document.getElementById("htmlFile").click();
   });
+  document.getElementById("emptyHtml").addEventListener("click", () => {
+    document.getElementById("htmlFile").click();
+  });
+  document.getElementById("emptyAdd").addEventListener("click", () => addCanvas(false));
   document.getElementById("htmlFile").addEventListener("change", async (event) => {
     const file = event.target.files && event.target.files[0];
     event.target.value = "";
@@ -3486,7 +3686,7 @@
   document.getElementById("loadScreeningAB").addEventListener("click", loadScreeningAB);
   document.getElementById("addCanvas").addEventListener("click", () => addCanvas(false));
   document.getElementById("duplicateCanvas").addEventListener("click", () => addCanvas(true));
-  document.getElementById("deleteCanvas").addEventListener("click", () => deleteCanvas());
+  document.getElementById("deleteCanvas").addEventListener("click", () => askDelete(state.activeId));
 
   document.getElementById("toggleBoard").addEventListener("click", () => {
     state.board = !state.board;
@@ -3504,6 +3704,7 @@
 
   nameInput.addEventListener("input", () => {
     const canvas = activeCanvas();
+    if (!canvas) return;
     canvas.name = nameInput.value.trim().slice(0, 24) || "未命名";
     persistCanvases();
     updateCanvasCard(canvas);
@@ -3512,11 +3713,13 @@
   });
 
   nameInput.addEventListener("blur", () => {
-    nameInput.value = activeCanvas().name;
+    const canvas = activeCanvas();
+    nameInput.value = canvas ? canvas.name : "";
   });
 
   noteInput.addEventListener("input", () => {
     const canvas = activeCanvas();
+    if (!canvas) return;
     canvas.note = noteInput.value.slice(0, 160);
     persistCanvases();
     updateCanvasCard(canvas);
@@ -3535,6 +3738,13 @@
     renderComments();
   });
 
+  document.getElementById("deleteClose").addEventListener("click", closeDelete);
+  document.getElementById("deleteCancel").addEventListener("click", closeDelete);
+  document.getElementById("deleteConfirm").addEventListener("click", confirmDelete);
+  document.getElementById("deleteMask").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeDelete();
+  });
+
   document.getElementById("sendClaude").addEventListener("click", openSend);
   document.getElementById("sendClose").addEventListener("click", closeSend);
   document.getElementById("sendCancel").addEventListener("click", closeSend);
@@ -3549,6 +3759,10 @@
     const tag = event.target.tagName;
     const typing = tag === "INPUT" || tag === "TEXTAREA" || event.target.isContentEditable;
     if (event.key === "Escape") {
+      if (!document.getElementById("deleteMask").hidden) {
+        closeDelete();
+        return;
+      }
       if (!document.getElementById("sendMask").hidden) {
         closeSend();
         return;
