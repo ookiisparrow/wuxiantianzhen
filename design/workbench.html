@@ -22,6 +22,8 @@
 
   * { box-sizing: border-box; }
 
+  button:disabled { opacity: 0.45; cursor: default; }
+
   html, body {
     margin: 0;
     height: 100%;
@@ -1187,6 +1189,177 @@
 
   /* ---------- 画板条 / 多画板 ---------- */
 
+  .board-switch {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 18px 8px;
+    flex: none;
+    min-width: 0;
+  }
+
+  .board-switch-label {
+    flex: none;
+    font-size: 10px;
+    letter-spacing: 1.5px;
+    color: var(--ink-3);
+  }
+
+  .board-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .board-tabs::-webkit-scrollbar { display: none; }
+
+  .board-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+    padding: 6px 11px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: rgba(255, 253, 248, 0.62);
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .board-tab:hover { background: var(--card); color: var(--ink); }
+
+  .board-tab.on {
+    border-color: #d8b8a4;
+    background: var(--brand-soft);
+    color: var(--brand);
+    font-weight: 600;
+  }
+
+  .board-tab .board-kind {
+    display: inline-grid;
+    place-items: center;
+    min-width: 28px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 5px;
+    background: rgba(58, 42, 34, 0.08);
+    font-size: 9px;
+    letter-spacing: 0.5px;
+    color: var(--ink-3);
+  }
+
+  .board-tab.on .board-kind {
+    background: rgba(140, 62, 47, 0.12);
+    color: var(--brand);
+  }
+
+  .board-switch-note {
+    min-width: 0;
+    margin-left: auto;
+    overflow: hidden;
+    color: var(--ink-3);
+    font-size: 10px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .explore-board {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 8px 18px 18px;
+    min-height: 0;
+  }
+
+  .explore-board[hidden],
+  .canvas-bar[hidden],
+  .board[hidden],
+  .comment-filters[hidden] { display: none; }
+
+  .explore-head {
+    flex: none;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 2px 2px 4px;
+  }
+
+  .explore-kicker {
+    font-size: 9px;
+    letter-spacing: 2px;
+    color: var(--brand);
+  }
+
+  .explore-title {
+    margin-top: 3px;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.2px;
+  }
+
+  .explore-note {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--ink-2);
+    line-height: 1.5;
+  }
+
+  .explore-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+  }
+
+  .explore-size {
+    font-size: 10px;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+
+  .explore-actions .btn {
+    padding: 6px 10px;
+    font-size: 11px;
+  }
+
+  .explore-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 2px 0 12px;
+  }
+
+  .explore-sheet {
+    flex: none;
+    width: 1440px;
+    height: 1250px;
+    border: 1px solid #d8c0a8;
+    border-radius: 22px;
+    background: #fffdf8;
+    box-shadow: 0 20px 50px rgba(60, 42, 30, 0.16);
+    transform-origin: top center;
+    overflow: hidden;
+  }
+
+  .explore-sheet iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: #fffdf8;
+  }
+
   .canvas-bar {
     display: flex;
     align-items: center;
@@ -1549,7 +1722,10 @@
     font-size: 10.5px;
   }
 
-  body.sheet-active .phone-only { display: none; }
+  body.sheet-active .phone-only,
+  body.board-explore .phone-only,
+  body.board-explore .html-switch,
+  body.board-explore #sizes { display: none; }
 
   .canvas-actions #deleteCanvas { color: #9a3a26; }
   .canvas-actions button:disabled { opacity: 0.45; cursor: default; }
@@ -1635,7 +1811,12 @@
       <div class="banner" id="banner" hidden>
         多画板状态隔离、改 token 和加评论都需要本地服务器：<code>cd design && python3 server.py</code>
       </div>
-      <div class="canvas-bar">
+      <div class="board-switch">
+        <span class="board-switch-label">画布</span>
+        <div class="board-tabs" id="boardTabs"></div>
+        <span class="board-switch-note" id="boardSwitchNote">流程板里是手机画板；探索板是一整张 HTML</span>
+      </div>
+      <div class="canvas-bar" id="canvasBar">
         <div class="canvas-tabs" id="canvasTabs"></div>
         <div class="canvas-tools">
           <button class="btn" id="uploadHtml" title="新增一套 HTML，自动平铺对比">＋HTML</button>
@@ -1647,6 +1828,25 @@
       </div>
       <div class="canvas" id="canvas">
         <div class="board focus" id="board"></div>
+        <div class="explore-board" id="exploreBoard" hidden>
+          <div class="explore-head">
+            <div class="explore-copy">
+              <div class="explore-kicker">探索板 / BOARD</div>
+              <div class="explore-title" id="exploreTitle">登录页探索</div>
+              <div class="explore-note" id="exploreNote"></div>
+            </div>
+            <div class="explore-actions">
+              <span class="explore-size" id="exploreSize">1440 × 1250</span>
+              <button class="btn" id="exploreUpload">＋HTML</button>
+              <button class="btn" id="exploreOpen">打开原稿 ↗</button>
+            </div>
+          </div>
+          <div class="explore-stage" id="exploreStage">
+            <div class="explore-sheet" id="exploreSheet">
+              <iframe id="exploreIframe" title="探索板"></iframe>
+            </div>
+          </div>
+        </div>
         <div class="board-empty" id="boardEmpty" hidden>
           <div class="empty-card">
             <div class="empty-kicker">WORKBENCH</div>
@@ -1677,7 +1877,7 @@
         <button class="rail-toggle" id="toggleRight" title="收起检查器">›</button>
       </div>
       <section class="panel">
-        <h2>画板</h2>
+        <h2 id="canvasPanelTitle">画板</h2>
         <input class="canvas-input" id="canvasName" maxlength="24" aria-label="画板名字" />
         <textarea class="canvas-note" id="canvasNote" rows="2" maxlength="160" placeholder="这个画板在试什么？例如：更短的登录文案"></textarea>
         <div class="canvas-fields">
@@ -1780,6 +1980,7 @@
 <script>
 (() => {
   const FRAME_SRC = "prototype.html";
+  const LOGIN_EXPLORE_SRC = "login-explore.html";
   const ROUTES = [
     { group: "登录", items: [{ name: "微信登录", route: "/pages/login/login", short: "登" }] },
     {
@@ -1942,30 +2143,37 @@
       }
     })()
     || loadArray("wb-comments").length > 0;
-  const isFresh = !hasSavedCanvases && !hasLegacy;
-  const canvases = hasSavedCanvases
-    ? savedCanvases.map((canvas, index) => makeCanvas(index, canvas))
-    : isFresh
-      ? [
-          makeCanvas(0, {
-            name: "方案 A · 四步清单",
-            note: "四步进度，分开填；每一步只看一件事。",
-            route: "/pages/apply/apply",
-            device: 390,
-            seed: "start",
-            tokens: { ...PRESETS.warm },
-            preset: "warm",
-          }),
-          makeCanvas(1, {
-            name: "方案 B · 对话报名",
-            note: "一条对话走完报名，选项和卡片都在聊天里。",
-            route: "/pages/apply/guide",
-            device: 390,
-            tokens: { ...PRESETS.warm },
-            preset: "warm",
-          }),
-        ]
-      : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
+
+  const mappedSavedCanvases = savedCanvases.map((canvas, index) => makeCanvas(index, canvas));
+  const flowSavedCanvases = mappedSavedCanvases.filter((canvas) => canvas.src !== LOGIN_EXPLORE_SRC);
+  const savedOnlyLogin = mappedSavedCanvases.length > 0 && flowSavedCanvases.length === 0;
+  const emptyFlow = hasSavedCanvases && mappedSavedCanvases.length === 0;
+  const isFresh = (!hasSavedCanvases && !hasLegacy) || savedOnlyLogin;
+  const canvases = flowSavedCanvases.length
+    ? flowSavedCanvases
+    : emptyFlow
+      ? []
+      : isFresh
+        ? [
+            makeCanvas(0, {
+              name: "方案 A · 四步清单",
+              note: "四步进度，分开填；每一步只看一件事。",
+              route: "/pages/apply/apply",
+              device: 390,
+              seed: "start",
+              tokens: { ...PRESETS.warm },
+              preset: "warm",
+            }),
+            makeCanvas(1, {
+              name: "方案 B · 对话报名",
+              note: "一条对话走完报名，选项和卡片都在聊天里。",
+              route: "/pages/apply/guide",
+              device: 390,
+              tokens: { ...PRESETS.warm },
+              preset: "warm",
+            }),
+          ]
+        : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
 
   const seenIds = new Set();
   canvases.forEach((canvas) => {
@@ -1981,28 +2189,91 @@
     }
   })();
 
-  const rawComments = loadArray("wb-comments");
+  const normalizeBoard = (board, index) => ({
+    id: String(board.id || `board-${index}`),
+    name: String(board.name || (index === 0 ? "筛选 A/B" : "登录页探索")).slice(0, 24),
+    kind: board.kind === "explore" ? "explore" : "flow",
+    src: String(board.src || ""),
+    width: Number(board.width) || 1440,
+    height: Number(board.height) || 1250,
+    note: String(board.note || "").slice(0, 160),
+  });
+  const defaultBoards = [
+    { id: "board-main", name: "筛选 A/B", kind: "flow", note: "四步清单 / 对话报名" },
+    {
+      id: "board-login",
+      name: "登录页探索",
+      kind: "explore",
+      src: LOGIN_EXPLORE_SRC,
+      width: 1440,
+      height: 1250,
+      note: "A 少读 / B 先看钱 / C 有人带；三屏平铺。",
+    },
+  ];
+  const savedBoards = loadArray("wb-boards");
+  const hasSavedBoards = (() => {
+    try {
+      return localStorage.getItem("wb-boards") !== null;
+    } catch {
+      return false;
+    }
+  })();
+  let boards = (hasSavedBoards && savedBoards.length ? savedBoards : defaultBoards)
+    .map(normalizeBoard)
+    .filter((board, index, list) => list.findIndex((item) => item.id === board.id) === index);
+  if (!boards.some((board) => board.kind === "flow")) {
+    boards.unshift(normalizeBoard(defaultBoards[0], 0));
+  }
+  if (!boards.some((board) => board.src === LOGIN_EXPLORE_SRC)) {
+    boards.push(normalizeBoard(defaultBoards[1], 1));
+  }
+  const savedActiveBoard = (() => {
+    try {
+      return localStorage.getItem("wb-active-board") || "";
+    } catch {
+      return "";
+    }
+  })();
+  const exploreBoard = boards.find((board) => board.src === LOGIN_EXPLORE_SRC)
+    || boards.find((board) => board.kind === "explore")
+    || boards[0];
+  const activeBoardId = boards.some((board) => board.id === savedActiveBoard)
+    ? savedActiveBoard
+    : exploreBoard.id;
+  saveJSON("wb-boards", boards);
+  try {
+    localStorage.setItem("wb-active-board", activeBoardId);
+  } catch {}
+
+  const flowIds = new Set(canvases.map((canvas) => canvas.id));
+  const initialComments = loadArray("wb-comments")
+    .filter((comment) => !comment.canvasId || flowIds.has(comment.canvasId))
+    .map((comment) => {
+      const canvas = comment.canvasId
+        ? canvases.find((item) => item.id === comment.canvasId)
+        : canvases[0];
+      if (!canvas) return null;
+      return {
+        resolved: false,
+        sentRound: 0,
+        ...comment,
+        canvasId: canvas.id,
+        canvasName: comment.canvasName || canvas.name,
+      };
+    })
+    .filter(Boolean);
+  saveJSON("wb-comments", initialComments);
 
   const state = {
     canvases,
+    boards,
+    activeBoardId,
     activeId: canvases.some((canvas) => canvas.id === savedActive)
       ? savedActive
       : canvases.length
         ? canvases[0].id
         : "",
-    comments: rawComments
-      .map((comment) => {
-        const canvas = canvases.find((item) => item.id === comment.canvasId) || canvases[0];
-        if (!canvas) return null;
-        return {
-          resolved: false,
-          sentRound: 0,
-          ...comment,
-          canvasId: canvas.id,
-          canvasName: comment.canvasName || canvas.name,
-        };
-      })
-      .filter(Boolean),
+    comments: initialComments,
     board: readFlag("wb-board") || isFresh,
     sync: readFlag("wb-sync"),
     leftCollapsed: readFlag("wb-left-collapsed"),
@@ -2014,12 +2285,33 @@
     focus: "",
   };
 
+  persistCanvases();
+
   function activeCanvas() {
     return state.canvases.find((canvas) => canvas.id === state.activeId) || state.canvases[0] || null;
   }
 
   function canvasById(id) {
     return state.canvases.find((canvas) => canvas.id === id) || null;
+  }
+
+  function activeBoard() {
+    return state.boards.find((board) => board.id === state.activeBoardId) || state.boards[0] || null;
+  }
+
+  function isExploreBoard() {
+    const board = activeBoard();
+    return Boolean(board) && board.kind === "explore";
+  }
+
+  function saveBoards() {
+    saveJSON("wb-boards", state.boards);
+  }
+
+  function persistActiveBoard() {
+    try {
+      localStorage.setItem("wb-active-board", state.activeBoardId);
+    } catch {}
   }
 
   Object.defineProperties(state, {
@@ -2482,7 +2774,112 @@
     renderPins();
   }
 
+  function renderBoardTabs() {
+    const tabs = document.getElementById("boardTabs");
+    tabs.innerHTML = state.boards
+      .map((board) => {
+        const on = board.id === state.activeBoardId ? " on" : "";
+        const kind = board.kind === "explore" ? "探索" : "流程";
+        const extra = board.kind === "flow" ? ` title="画布：${escapeHtml(board.name)}；${state.canvases.length} 块手机画板"` : ` title="画布：${escapeHtml(board.name)}；整张探索板"`;
+        return `<button class="board-tab${on}" data-board-id="${board.id}"${extra}>
+          <span class="board-kind">${kind}</span>${escapeHtml(board.name)}
+        </button>`;
+      })
+      .join("");
+    tabs.querySelectorAll("[data-board-id]").forEach((button) => {
+      button.addEventListener("click", () => setBoard(button.dataset.boardId));
+    });
+  }
+
+  function setBoard(id) {
+    if (!id || id === state.activeBoardId) return;
+    const board = state.boards.find((item) => item.id === id);
+    if (!board) return;
+    if (state.commentMode) setCommentMode(false);
+    clearSelection();
+    state.activeBoardId = id;
+    persistActiveBoard();
+    applyBoardView();
+    flash(`切到「${board.name}」`);
+  }
+
+  function loadExploreBoard() {
+    const board = activeBoard();
+    if (!board || board.kind !== "explore") return;
+    const frame = document.getElementById("exploreIframe");
+    const key = board.id + "|" + board.src;
+    if (frame.dataset.key !== key) {
+      frame.dataset.key = key;
+      frame.src = board.src + "?board=" + encodeURIComponent(board.id) + "&t=" + Date.now();
+    }
+    document.getElementById("exploreTitle").textContent = board.name;
+    document.getElementById("exploreNote").textContent = board.note || "整张 HTML 探索板";
+    document.getElementById("exploreSize").textContent = board.width + " × " + board.height;
+    const sheet = document.getElementById("exploreSheet");
+    sheet.style.width = board.width + "px";
+    sheet.style.height = board.height + "px";
+  }
+
+  function fitExploreBoard() {
+    const board = activeBoard();
+    const stage = document.getElementById("exploreStage");
+    const sheet = document.getElementById("exploreSheet");
+    if (!board || board.kind !== "explore" || !stage || !sheet) return;
+    const width = Math.max(320, stage.clientWidth - 20);
+    const height = Math.max(240, stage.clientHeight - 8);
+    const zoom = Math.min(1, width / board.width, height / board.height);
+    sheet.style.zoom = String(Math.max(0.2, zoom));
+  }
+
+  function applyBoardView() {
+    const explore = isExploreBoard();
+    const board = activeBoard();
+    document.body.classList.toggle("board-explore", explore);
+    renderBoardTabs();
+    document.getElementById("boardSwitchNote").textContent = explore
+      ? "一块 HTML = 一块画布"
+      : "一块画布 = 一组手机画板";
+    const hint = document.querySelector(".stage-hint");
+    if (hint) {
+      hint.textContent = explore
+        ? "画布级探索板 · 点上方「筛选 A/B」切回手机画板 · 打开原稿看全尺寸"
+        : "点画板标题设为当前 · 探索模式平铺 · C 评论 · [ ] 切屏 · 框选后直接写";
+    }
+    document.getElementById("canvasBar").hidden = explore;
+    document.getElementById("exploreBoard").hidden = !explore;
+    document.getElementById("board").hidden = explore;
+    document.getElementById("boardEmpty").hidden = explore || state.canvases.length > 0;
+    const commentToggle = document.getElementById("commentToggle");
+    const miniComment = document.getElementById("miniComment");
+    commentToggle.disabled = explore;
+    miniComment.disabled = explore;
+    commentToggle.title = explore ? "探索板先整板看；评论到方案级再细化" : "点手机里的元素写评论";
+    if (explore) {
+      state.commentMode = false;
+      document.getElementById("commentToggle").classList.remove("on");
+      document.getElementById("exploreTitle").textContent = board.name;
+      document.getElementById("exploreNote").textContent = board.note || "整张 HTML 探索板";
+      document.getElementById("exploreSize").textContent = board.width + " × " + board.height;
+      loadExploreBoard();
+      renderInspector();
+      renderTokens();
+      updateActive();
+      renderComments();
+      requestAnimationFrame(fitExploreBoard);
+      return;
+    }
+    renderTabs();
+    renderInspector();
+    renderTokens();
+    updateActive();
+    renderComments();
+    applyBoardMode();
+    applyLayout();
+    fitCanvases();
+  }
+
   function applyBoardMode() {
+    if (isExploreBoard()) return;
     boardEl.classList.toggle("compare", state.board);
     boardEl.classList.toggle("focus", !state.board);
     const button = document.getElementById("toggleBoard");
@@ -2514,10 +2911,17 @@
     const right = document.getElementById("toggleRight");
     right.textContent = state.rightCollapsed ? "‹" : "›";
     right.title = state.rightCollapsed ? "展开检查器" : "收起检查器";
-    requestAnimationFrame(fitCanvases);
+    requestAnimationFrame(() => {
+      if (isExploreBoard()) fitExploreBoard();
+      else fitCanvases();
+    });
   }
 
   function fitCanvases() {
+    if (isExploreBoard()) {
+      fitExploreBoard();
+      return;
+    }
     const height = canvasEl.clientHeight;
     const width = canvasEl.clientWidth || 900;
     if (!height) return;
@@ -2757,6 +3161,23 @@
   }
 
   function updateActive() {
+    if (isExploreBoard()) {
+      const board = activeBoard();
+      document.body.classList.remove("sheet-active");
+      document.body.classList.add("board-explore");
+      document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
+      document.getElementById("screenName").textContent = board.name;
+      document.getElementById("currentName").textContent = board.name;
+      document.getElementById("routeLabel").textContent = "探索板";
+      document.getElementById("screenRoute").textContent = "整张 HTML";
+      document.querySelectorAll("#sizes button").forEach((button) => {
+        button.classList.remove("on");
+        button.disabled = true;
+      });
+      updateBadges();
+      return;
+    }
+    document.body.classList.remove("board-explore");
     const canvas = activeCanvas();
     if (!canvas) {
       document.body.classList.remove("sheet-active");
@@ -2852,6 +3273,23 @@
   }
 
   function renderInspector() {
+    if (isExploreBoard()) {
+      const board = activeBoard();
+      document.getElementById("canvasPanelTitle").textContent = "探索板";
+      nameInput.disabled = true;
+      nameInput.value = board.name;
+      noteInput.disabled = true;
+      noteInput.value = board.note || "";
+      canvasMeta.textContent = board.width + " × " + board.height + " · 探索板";
+      document.getElementById("duplicateCanvas").disabled = true;
+      document.getElementById("deleteCanvas").disabled = true;
+      versionSelect.disabled = true;
+      topHtmlSelect.disabled = true;
+      renderVersionOptions();
+      document.querySelectorAll("#sizes button").forEach((button) => { button.disabled = true; });
+      return;
+    }
+    document.getElementById("canvasPanelTitle").textContent = "画板";
     const canvas = activeCanvas();
     const has = Boolean(canvas);
     nameInput.disabled = !has;
@@ -2893,6 +3331,15 @@
   }
 
   function renderVersionOptions() {
+    if (isExploreBoard()) {
+      const board = activeBoard();
+      const source = board && board.src
+        ? `<option value="${escapeHtml(board.src)}" selected>${escapeHtml(board.src)}</option>`
+        : "";
+      versionSelect.innerHTML = source;
+      topHtmlSelect.innerHTML = source;
+      return;
+    }
     const canvas = activeCanvas();
     if (!canvas) {
       versionSelect.innerHTML = "";
@@ -2907,6 +3354,7 @@
   }
 
   function switchActiveSrc(file) {
+    if (isExploreBoard()) return;
     const canvas = activeCanvas();
     if (!canvas || !file || file === canvas.src) return;
     canvas.src = file;
@@ -2971,15 +3419,47 @@
       const sheetMatch = content.match(/<meta[^>]+name=["']wb-artboard["'][^>]+content=["']sheet["']/i);
       const widthMatch = content.match(/<meta[^>]+name=["']wb-width["'][^>]+content=["'](\d+)["']/i);
       const heightMatch = content.match(/<meta[^>]+name=["']wb-height["'][^>]+content=["'](\d+)["']/i);
+      if (sheetMatch) {
+        const existingBoard = state.boards.find((board) => board.kind === "explore" && board.src === data.file);
+        if (existingBoard) {
+          document.getElementById("exploreIframe").dataset.key = "";
+          state.activeBoardId = existingBoard.id;
+          persistActiveBoard();
+          applyBoardView();
+          flash("已切到探索板：" + data.file);
+          return;
+        }
+        const board = {
+          id: "board-" + Math.random().toString(36).slice(2, 8),
+          name: label,
+          kind: "explore",
+          src: data.file,
+          width: widthMatch ? Number(widthMatch[1]) : 1440,
+          height: heightMatch ? Number(heightMatch[1]) : 1250,
+          note: "新的探索板：一块 HTML，平铺多个方案。",
+        };
+        state.boards.push(board);
+        state.activeBoardId = board.id;
+        saveBoards();
+        persistActiveBoard();
+        applyBoardView();
+        flash("已新增探索板：" + data.file);
+        return;
+      }
+      if (isExploreBoard()) {
+        const flowBoard = state.boards.find((board) => board.kind === "flow");
+        if (flowBoard) {
+          state.activeBoardId = flowBoard.id;
+          persistActiveBoard();
+          applyBoardView();
+        }
+      }
       const source = activeCanvas();
       const canvas = makeCanvas(state.canvases.length, {
         name: label,
-        note: sheetMatch ? "新的探索稿：整张设计板。" : "新 HTML 画板，做设计探索。",
+        note: "新 HTML 画板，做设计探索。",
         src: data.file,
-        seed: source && !sheetMatch ? source.seed : "",
-        kind: sheetMatch ? "sheet" : "phone",
-        sheetWidth: widthMatch ? Number(widthMatch[1]) : 1440,
-        sheetHeight: heightMatch ? Number(heightMatch[1]) : 1250,
+        seed: source ? source.seed : "",
         route: source ? source.route : "/pages/login/login",
         device: source ? source.device : 390,
         tokens: source ? { ...source.tokens } : { ...PRESETS.warm },
@@ -3023,81 +3503,6 @@
       versions.unshift({ file: FRAME_SRC, label: "prototype.html" });
     }
     renderVersionOptions();
-    maybeAddLoginSheet();
-  }
-
-  function maybeAddLoginSheet() {
-    if (!versions.some((version) => version.file === "login-explore.html")) return;
-    const existing = state.canvases.find((canvas) => canvas.src === "login-explore.html");
-    if (existing && existing.kind !== "sheet") {
-      existing.kind = "sheet";
-      existing.sheetWidth = 1440;
-      existing.sheetHeight = 1250;
-      state.activeId = existing.id;
-      state.board = false;
-      persistCanvases();
-      persistMode();
-      updateCanvasCard(existing);
-      renderTabs();
-      renderInspector();
-      renderTokens();
-      updateActive();
-      renderComments();
-      applyBoardMode();
-      applyLayout();
-      fitCanvases();
-      try {
-        localStorage.setItem("wb-login-sheet-added", "1");
-      } catch {}
-      flash("登录页探索已换成宽画板");
-      return;
-    }
-    let added = false;
-    try {
-      added = localStorage.getItem("wb-login-sheet-added") === "1";
-    } catch {}
-    if (added) return;
-    if (existing) {
-      try {
-        localStorage.setItem("wb-login-sheet-added", "1");
-      } catch {}
-      return;
-    }
-    if (state.canvases.length >= MAX_CANVASES) return;
-    const sheet = makeCanvas(state.canvases.length, {
-      name: "登录页探索",
-      note: "A 少读 / B 先看钱 / C 有人带；三屏平铺。",
-      src: "login-explore.html",
-      kind: "sheet",
-      sheetWidth: 1440,
-      sheetHeight: 1250,
-      route: "/pages/login/login",
-      tokens: { ...PRESETS.warm },
-      preset: "warm",
-    });
-    state.canvases.push(sheet);
-    state.activeId = sheet.id;
-    state.board = false;
-    state.sync = false;
-    persistCanvases();
-    persistMode();
-    appendCanvasCard(sheet);
-    renderVersionOptions();
-    renderTabs();
-    renderInspector();
-    renderTokens();
-    updateActive();
-    renderComments();
-    applyBoardMode();
-    applyLayout();
-    fitCanvases();
-    scrollActiveTab();
-    const card = cardFor(sheet.id);
-    if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
-    try {
-      localStorage.setItem("wb-login-sheet-added", "1");
-    } catch {}
-    flash("已加入登录页探索板");
   }
 
   /* ---------------- token ---------------- */
@@ -3135,16 +3540,17 @@
 
   function renderTokens() {
     const canvas = activeCanvas();
+    const explore = isExploreBoard();
     const isSheet = Boolean(canvas) && canvas.kind === "sheet";
     document.querySelectorAll("[data-token]").forEach((input) => {
-      input.disabled = !canvas || isSheet;
+      input.disabled = !canvas || isSheet || explore;
       if (canvas) input.value = canvas.tokens[input.dataset.token];
     });
     document.querySelectorAll("[data-preset]").forEach((button) => {
-      button.disabled = !canvas || isSheet;
-      button.classList.toggle("on", Boolean(canvas) && !isSheet && button.dataset.preset === canvas.preset);
+      button.disabled = !canvas || isSheet || explore;
+      button.classList.toggle("on", Boolean(canvas) && !isSheet && !explore && button.dataset.preset === canvas.preset);
     });
-    if (!canvas || isSheet) {
+    if (!canvas || isSheet || explore) {
       ["brand", "ink", "paper", "card"].forEach((key) => {
         const label = document.getElementById("hex-" + key);
         if (label) label.textContent = "—";
@@ -3167,7 +3573,7 @@
 
   function renderChecks() {
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet") {
+    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) {
       document.getElementById("checks").innerHTML = "";
       return;
     }
@@ -3195,7 +3601,7 @@
 
   function applyPreset(name) {
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet") return;
+    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) return;
     canvas.preset = name;
     canvas.tokens = { ...PRESETS[name] };
     persistCanvases();
@@ -3208,6 +3614,13 @@
   /* ---------------- 评论 ---------------- */
 
   function setCommentMode(on) {
+    if (isExploreBoard()) {
+      if (on) flash("探索板先整板看；评论细化到方案是下一步");
+      state.commentMode = false;
+      document.getElementById("commentToggle").classList.remove("on");
+      document.querySelectorAll(".comment-layer").forEach((layer) => { layer.hidden = true; });
+      return;
+    }
     if (on && state.board) {
       state.board = false;
       persistMode();
@@ -3479,6 +3892,21 @@
   function renderComments() {
     const list = document.getElementById("comments");
     list.innerHTML = "";
+    if (isExploreBoard()) {
+      document.getElementById("commentFilters").hidden = true;
+      document.getElementById("commentCount").textContent = "";
+      document.getElementById("sendClaude").textContent = "探索板先整板看";
+      document.getElementById("sendClaude").disabled = true;
+      document.getElementById("copyComments").disabled = true;
+      document.getElementById("downloadComments").disabled = true;
+      const empty = document.getElementById("commentEmpty");
+      empty.hidden = false;
+      empty.textContent = "这是画布级探索板；评论细化到方案是下一步。先整板看三个方向。";
+      return;
+    }
+    document.getElementById("commentFilters").hidden = false;
+    document.getElementById("copyComments").disabled = false;
+    document.getElementById("downloadComments").disabled = false;
 
     const open = state.comments.filter((comment) => !comment.resolved);
     const visible = state.comments
@@ -3745,17 +4173,14 @@
   /* ---------------- 绑定 ---------------- */
 
   renderNav();
-  renderTabs();
   state.canvases.forEach((canvas) => appendCanvasCard(canvas));
-  renderInspector();
-  renderTokens();
-  renderComments();
-  updateActive();
-  applyBoardMode();
-  applyLayout();
+  applyBoardView();
   loadVersions();
   if (location.protocol === "file:") banner.hidden = false;
-  setTimeout(fitCanvases, 80);
+  setTimeout(() => {
+    if (isExploreBoard()) fitExploreBoard();
+    else fitCanvases();
+  }, 80);
 
   document.getElementById("sizes").addEventListener("click", (event) => {
     const button = event.target.closest("button");
@@ -3774,6 +4199,11 @@
   });
 
   document.getElementById("openPrototype").addEventListener("click", () => {
+    if (isExploreBoard()) {
+      const board = activeBoard();
+      if (board && board.src) window.open(board.src, "_blank", "noopener");
+      return;
+    }
     const canvas = activeCanvas();
     if (!canvas) {
       flash("先新建一块画板");
@@ -3811,7 +4241,7 @@
     const input = event.target.closest("[data-token]");
     if (!input) return;
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet") return;
+    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) return;
     canvas.tokens[input.dataset.token] = input.value;
     canvas.preset = "";
     persistCanvases();
@@ -3857,6 +4287,13 @@
     document.getElementById("htmlFile").click();
   });
   document.getElementById("emptyAdd").addEventListener("click", () => addCanvas(false));
+  document.getElementById("exploreUpload").addEventListener("click", () => {
+    document.getElementById("htmlFile").click();
+  });
+  document.getElementById("exploreOpen").addEventListener("click", () => {
+    const board = activeBoard();
+    if (board && board.src) window.open(board.src, "_blank", "noopener");
+  });
   document.getElementById("htmlFile").addEventListener("change", async (event) => {
     const file = event.target.files && event.target.files[0];
     event.target.value = "";
