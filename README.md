@@ -42,7 +42,7 @@ cd design
 python3 server.py
 ```
 
-打开 [http://127.0.0.1:43182/workbench.html](http://127.0.0.1:43182/workbench.html)。说明见 [design/README.md](design/README.md)。
+打开 [http://127.0.0.1:43182/workbench.html](http://127.0.0.1:43182/workbench.html)。说明见 [design/README.md](design/README.md)，日常流程见 [design/WORKFLOW.md](design/WORKFLOW.md)，技能草案见 [skills/weaver-design-workbench](skills/weaver-design-workbench)。
 
 ## 负责人运营台
 

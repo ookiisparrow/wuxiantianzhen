@@ -18,6 +18,8 @@ python3 server.py
 
 打开 <http://127.0.0.1:43182/workbench.html>。
 
+日常操作、探索流程和验证清单见 [WORKFLOW.md](WORKFLOW.md)。可复用的技能草案在 [../skills/weaver-design-workbench/SKILL.md](../skills/weaver-design-workbench/SKILL.md)。
+
 必须通过这个本地服务打开：浏览器才允许工作台修改手机里的样式、读取点击的元素；`server.py` 还负责给每个画板隔离存储、列出可用版本，并把评论交给 Claude。直接双击 `workbench.html` 也能看流程，但 token、评论、多画板状态隔离和发送都不可用。
 
 ## 三个区域
