@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>登录页 · 三个方向</title>
+<style>
+  :root {
+    --bg: #e9e1d4;
+    --paper: #f3eee4;
+    --card: #fffdf8;
+    --ink: #3a2a22;
+    --ink-2: #6d584c;
+    --ink-3: #8a7565;
+    --line: #e2d5c3;
+    --brand: #8c3e2f;
+    --brand-soft: #f3e2d9;
+    --sage: #4f6b52;
+    --green: #07c160;
+    --amber: #9a6a2f;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body { margin: 0; min-height: 100%; }
+
+  body {
+    padding: 42px 36px 64px;
+    background-color: var(--bg);
+    background-image: radial-gradient(rgba(120, 95, 72, 0.14) 1px, transparent 1px);
+    background-size: 20px 20px;
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+      "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: inherit; }
+
+  .board {
+    max-width: 1298px;
+    margin: 0 auto;
+  }
+
+  .board-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 32px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid rgba(140, 62, 47, 0.18);
+  }
+
+  .eyebrow {
+    font-size: 11px;
+    letter-spacing: 3px;
+    color: var(--brand);
+    font-weight: 600;
+  }
+
+  .board-head h1 {
+    margin: 10px 0 0;
+    font-size: 42px;
+    line-height: 1.18;
+    letter-spacing: -0.8px;
+    font-weight: 700;
+  }
+
+  .lede {
+    max-width: 610px;
+    margin: 12px 0 0;
+    font-size: 15px;
+    line-height: 1.7;
+    color: var(--ink-2);
+  }
+
+  .back {
+    flex: none;
+    padding-bottom: 3px;
+    border-bottom: 1px solid rgba(109, 88, 76, 0.45);
+    font-size: 12px;
+    color: var(--ink-2);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .back:hover { color: var(--brand); border-color: var(--brand); }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
+  .chip {
+    padding: 6px 11px;
+    border: 1px solid rgba(226, 213, 195, 0.95);
+    border-radius: 999px;
+    background: rgba(255, 253, 248, 0.72);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .chip b { color: var(--brand); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, 390px);
+    justify-content: center;
+    align-items: start;
+    gap: 30px;
+    margin-top: 28px;
+  }
+
+  .variant {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .variant-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    min-height: 60px;
+  }
+
+  .variant-id {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: var(--brand);
+    color: var(--card);
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .variant-title {
+    font-size: 16px;
+    line-height: 1.3;
+    font-weight: 700;
+  }
+
+  .variant-note {
+    margin-top: 3px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--ink-2);
+  }
+
+  .screen {
+    position: relative;
+    width: 390px;
+    height: 844px;
+    overflow: hidden;
+    border-radius: 34px;
+    background: var(--paper);
+    box-shadow:
+      0 0 0 1px rgba(58, 42, 34, 0.08),
+      0 26px 55px rgba(58, 42, 34, 0.17);
+  }
+
+  .screen-inner {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0 26px 28px;
+  }
+
+  .status {
+    flex: none;
+    height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+    font-size: 10px;
+    color: var(--ink-3);
+    letter-spacing: 0.4px;
+  }
+
+  .status .signal { letter-spacing: 2px; }
+
+  /* ---------- 通用品牌 / 按钮 / 协议 ---------- */
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .mark {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    background: var(--brand);
+    color: var(--card);
+    font-size: 16px;
+    font-weight: 650;
+  }
+
+  .brand-name {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: 0.4px;
+  }
+
+  .kicker {
+    font-size: 12px;
+    letter-spacing: 3px;
+    color: var(--brand);
+    font-weight: 600;
+  }
+
+  .wechat {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    width: 100%;
+    height: 56px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--green);
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: 0.2px;
+    box-shadow: 0 12px 26px rgba(7, 193, 96, 0.2);
+    cursor: pointer;
+  }
+
+  .wechat:hover { filter: brightness(1.03); }
+
+  .wx-mark {
+    display: grid;
+    place-items: center;
+    width: 25px;
+    height: 25px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.2);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .agree {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 13px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+
+  .checkbox {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-top: 1px;
+    border: 1px solid #c9b6a2;
+    border-radius: 4px;
+    background: #fffefb;
+  }
+
+  .agree a {
+    color: var(--brand);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .privacy {
+    margin: 8px 0 0;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-3);
+  }
+
+  /* ---------- A 一句话 ---------- */
+
+  .a-top {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+  }
+
+  .a-tag {
+    font-size: 11px;
+    color: var(--ink-3);
+    letter-spacing: 1px;
+  }
+
+  .a-hero {
+    flex: none;
+    margin-top: 102px;
+  }
+
+  .a-hero h2 {
+    margin: 13px 0 0;
+    font-size: 40px;
+    line-height: 1.24;
+    letter-spacing: -1px;
+    font-weight: 700;
+  }
+
+  .a-hero p {
+    margin: 16px 0 0;
+    font-size: 15px;
+    line-height: 1.65;
+    color: var(--ink-2);
+  }
+
+  .a-loop {
+    position: absolute;
+    top: 154px;
+    right: -66px;
+    width: 206px;
+    height: 206px;
+    border: 1px solid rgba(140, 62, 47, 0.18);
+    border-radius: 50%;
+    pointer-events: none;
+  }
+
+  .a-loop::before,
+  .a-loop::after {
+    content: "";
+    position: absolute;
+    border: 1px solid rgba(140, 62, 47, 0.13);
+    border-radius: 50%;
+  }
+
+  .a-loop::before { inset: 34px; }
+  .a-loop::after { inset: 70px; }
+
+  .a-bottom { margin-top: auto; }
+
+  /* ---------- B 先看钱 ---------- */
+
+  .b-top {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  .proof {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+
+  .avatars {
+    display: flex;
+    padding-left: 8px;
+  }
+
+  .avatars span {
+    display: grid;
+    place-items: center;
+    width: 21px;
+    height: 21px;
+    margin-left: -8px;
+    border: 2px solid var(--paper);
+    border-radius: 50%;
+    background: #ddc4ad;
+    color: #6d584c;
+    font-size: 9px;
+    font-weight: 600;
+  }
+
+  .avatars span:nth-child(2) { background: #c9d2bd; color: #4f6b52; }
+  .avatars span:nth-child(3) { background: #e3c4c0; color: #8c3e2f; }
+
+  .b-hero { flex: none; margin-top: 34px; }
+
+  .b-hero h2 {
+    margin: 10px 0 0;
+    font-size: 38px;
+    line-height: 1.24;
+    letter-spacing: -1px;
+    font-weight: 700;
+  }
+
+  .b-hero .sub {
+    margin: 12px 0 0;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  .task {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 20px;
+    padding: 13px;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: var(--card);
+    box-shadow: 0 10px 24px rgba(58, 42, 34, 0.07);
+  }
+
+  .task-art {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 70px;
+    height: 70px;
+    border-radius: 14px;
+    background: #f8ead9;
+  }
+
+  .task-art svg { width: 58px; height: 58px; }
+
+  .task-body { min-width: 0; }
+
+  .task-title {
+    font-size: 15px;
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  .task-meta {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--ink-3);
+  }
+
+  .task-price {
+    margin-left: auto;
+    flex: none;
+    text-align: right;
+  }
+
+  .task-price b {
+    display: block;
+    font-size: 23px;
+    line-height: 1.1;
+    color: var(--brand);
+    font-weight: 700;
+  }
+
+  .task-price span {
+    display: block;
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+
+  .steps {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+
+  .steps b { color: var(--ink-2); font-weight: 600; }
+  .steps i { font-style: normal; color: #c2ad98; }
+
+  .b-bottom { margin-top: auto; }
+
+  /* ---------- C 有人带 ---------- */
+
+  .c-top {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .c-avatar {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: var(--brand);
+    color: var(--card);
+    font-size: 15px;
+    font-weight: 650;
+  }
+
+  .c-name {
+    font-size: 15px;
+    line-height: 1.3;
+    font-weight: 650;
+  }
+
+  .c-role {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+
+  .c-online {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--sage);
+  }
+
+  .c-online::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--sage);
+  }
+
+  .c-chat {
+    flex: 1;
+    padding-top: 16px;
+  }
+
+  .c-day {
+    margin-bottom: 14px;
+    text-align: center;
+    font-size: 10px;
+    color: var(--ink-3);
+  }
+
+  .c-msg {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .c-mini {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--brand);
+    color: var(--card);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .c-bubble {
+    max-width: 272px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 0 16px 16px 16px;
+    background: var(--card);
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--ink);
+  }
+
+  .c-typing {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 2px 0 0 38px;
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+
+  .c-typing span {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #c2ad98;
+  }
+
+  .c-tip {
+    margin: 16px 0 0 38px;
+    padding: 11px 13px;
+    border: 1px dashed #d8c3ac;
+    border-radius: 14px;
+    background: rgba(255, 253, 248, 0.55);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+
+  .c-bottom { margin-top: auto; }
+
+  /* ---------- 底部规则 ---------- */
+
+  .board-foot {
+    max-width: 1298px;
+    margin: 34px auto 0;
+    padding-top: 18px;
+    border-top: 1px solid rgba(140, 62, 47, 0.16);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 24px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--ink-3);
+  }
+
+  .rules {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .rules b { color: var(--ink-2); font-weight: 600; }
+
+  .foot-note {
+    max-width: 340px;
+    text-align: right;
+  }
+
+  @media (max-width: 1320px) {
+    .grid { grid-template-columns: repeat(2, 390px); }
+    .board-head h1 { font-size: 36px; }
+  }
+
+  @media (max-width: 880px) {
+    body { padding: 24px 16px 44px; }
+    .board-head { flex-direction: column; align-items: flex-start; gap: 18px; }
+    .board-head h1 { font-size: 32px; }
+    .grid { grid-template-columns: 390px; }
+    .screen { width: 390px; }
+    .board-foot { flex-direction: column; }
+    .foot-note { text-align: left; }
+  }
+
+  @media (max-width: 430px) {
+    body { padding: 18px 10px 36px; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .screen { width: 100%; max-width: 390px; height: 844px; }
+  }
+</style>
+</head>
+<body>
+  <main class="board">
+    <header class="board-head">
+      <div>
+        <div class="eyebrow">DESIGN EXPLORATION · 登录页</div>
+        <h1>登录页，先让她们敢点。</h1>
+        <p class="lede">同一件事，三种重心：少读一点、先看到钱、有人带着走。三个方案都只保留一个主按钮。</p>
+        <div class="legend">
+          <span class="chip"><b>A</b> 少读</span>
+          <span class="chip"><b>B</b> 先看钱</span>
+          <span class="chip"><b>C</b> 有人带</span>
+        </div>
+      </div>
+      <a class="back" href="/workbench.html">回工作台 ↗</a>
+    </header>
+
+    <div class="grid">
+      <!-- A -->
+      <article class="variant">
+        <div class="variant-head">
+          <span class="variant-id">A</span>
+          <div>
+            <div class="variant-title">一句话</div>
+            <div class="variant-note">最少阅读：只留一句价值和一个绿色按钮。</div>
+          </div>
+        </div>
+
+        <section class="screen a">
+          <div class="screen-inner">
+            <div class="status"><span>9:41</span><span class="signal">5G ▮▮</span></div>
+
+            <div class="a-top">
+              <div class="brand-row">
+                <span class="mark">钩</span>
+                <span class="brand-name">钩织合作社</span>
+              </div>
+              <span class="a-tag">织女报名</span>
+            </div>
+
+            <div class="a-loop" aria-hidden="true"></div>
+
+            <div class="a-hero">
+              <div class="kicker">四步报名</div>
+              <h2>靠手艺，<br />多挣点钱。</h2>
+              <p>按件算钱，两周发一次。</p>
+            </div>
+
+            <div class="a-bottom">
+              <button class="wechat" type="button"><span class="wx-mark">微</span>微信登录</button>
+              <div class="agree">
+                <span class="checkbox"></span>
+                <span>我已看过<a href="#">《合作说明》</a>和<a href="#">《隐私政策》</a></span>
+              </div>
+              <p class="privacy">只拿昵称和头像，不读通讯录。</p>
+            </div>
+          </div>
+        </section>
+      </article>
+
+      <!-- B -->
+      <article class="variant">
+        <div class="variant-head">
+          <span class="variant-id">B</span>
+          <div>
+            <div class="variant-title">先看钱</div>
+            <div class="variant-note">把第一单的件数、工钱、材料讲清楚，再让登录。</div>
+          </div>
+        </div>
+
+        <section class="screen b">
+          <div class="screen-inner">
+            <div class="status"><span>9:41</span><span class="signal">5G ▮▮</span></div>
+
+            <div class="b-top">
+              <div class="brand-row">
+                <span class="mark">钩</span>
+                <span class="brand-name">钩织合作社</span>
+              </div>
+              <div class="proof">
+                <span class="avatars"><span>阿</span><span>兰</span><span>珍</span></span>
+                1,284 位已加入
+              </div>
+            </div>
+
+            <div class="b-hero">
+              <div class="kicker">先看一单</div>
+              <h2>做 6 件，<br />挣 108 元。</h2>
+              <p class="sub">小樱桃胸针 · 7 天做完 · 材料我们寄</p>
+            </div>
+
+            <div class="task">
+              <div class="task-art" aria-hidden="true">
+                <svg viewBox="0 0 80 80">
+                  <path d="M40 24 C 38 12, 24 8, 16 14" fill="none" stroke="#4f6b52" stroke-width="2.6" stroke-linecap="round" />
+                  <path d="M40 24 C 48 12, 60 10, 66 18" fill="none" stroke="#4f6b52" stroke-width="2.6" stroke-linecap="round" />
+                  <circle cx="27" cy="47" r="17" fill="#a94b3c" />
+                  <circle cx="54" cy="51" r="15" fill="#8c3e2f" />
+                  <circle cx="22" cy="41" r="5" fill="#c97968" opacity="0.65" />
+                  <circle cx="49" cy="46" r="4" fill="#b76d5b" opacity="0.6" />
+                </svg>
+              </div>
+              <div class="task-body">
+                <div class="task-title">小樱桃胸针</div>
+                <div class="task-meta">6 件 · 约 6 小时 · 做完寄回</div>
+              </div>
+              <div class="task-price">
+                <b>108 元</b>
+                <span>按件算</span>
+              </div>
+            </div>
+
+            <div class="steps">
+              <b>报名</b><i>→</i><b>试做</b><i>→</i><b>接单</b>
+            </div>
+
+            <div class="b-bottom">
+              <button class="wechat" type="button"><span class="wx-mark">微</span>微信登录，接这一单</button>
+              <div class="agree">
+                <span class="checkbox"></span>
+                <span>我已看过<a href="#">《合作说明》</a>和<a href="#">《隐私政策》</a></span>
+              </div>
+              <p class="privacy">只拿昵称和头像，不读通讯录。</p>
+            </div>
+          </div>
+        </section>
+      </article>
+
+      <!-- C -->
+      <article class="variant">
+        <div class="variant-head">
+          <span class="variant-id">C</span>
+          <div>
+            <div class="variant-title">有人带</div>
+            <div class="variant-note">像微信聊天；得有人真回，不能装在线。</div>
+          </div>
+        </div>
+
+        <section class="screen c">
+          <div class="screen-inner">
+            <div class="status"><span>9:41</span><span class="signal">5G ▮▮</span></div>
+
+            <div class="c-top">
+              <div class="c-avatar">青</div>
+              <div>
+                <div class="c-name">合作社 · 阿青</div>
+                <div class="c-role">报名助手</div>
+              </div>
+              <div class="c-online">在线</div>
+            </div>
+
+            <div class="c-chat">
+              <div class="c-day">今天</div>
+              <div class="c-msg">
+                <div class="c-mini">青</div>
+                <div class="c-bubble">阿南，报名就四步，我带你走。</div>
+              </div>
+              <div class="c-msg">
+                <div class="c-mini">青</div>
+                <div class="c-bubble">先登录，不用填表。材料我们寄，做完寄回。</div>
+              </div>
+              <div class="c-typing">
+                <span></span><span></span><span></span>
+                阿青正在输入
+              </div>
+              <div class="c-tip">
+                报名只是聊几句：会什么、做过什么、每周能做多久。不合适也会直说。
+              </div>
+            </div>
+
+            <div class="c-bottom">
+              <button class="wechat" type="button"><span class="wx-mark">微</span>微信登录，开始报名</button>
+              <div class="agree">
+                <span class="checkbox"></span>
+                <span>我已看过<a href="#">《合作说明》</a>和<a href="#">《隐私政策》</a></span>
+              </div>
+              <p class="privacy">只拿昵称和头像，不读通讯录。</p>
+            </div>
+          </div>
+        </section>
+      </article>
+    </div>
+
+    <footer class="board-foot">
+      <div class="rules">
+        <span><b>共同约束</b></span>
+        <span>微信一键登录</span>
+        <span>不读通讯录</span>
+        <span>协议可点</span>
+        <span>主按钮 56px</span>
+        <span>正文不小于 12px</span>
+      </div>
+      <div class="foot-note">
+        这是探索稿：数字、头像、文案都可替换。先看哪一种让人更愿意点，再决定往哪一版细化。
+      </div>
+    </footer>
+  </main>
+</body>
+</html>

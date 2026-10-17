@@ -64,6 +64,18 @@ python3 server.py
 
 ![方案 B 中段](../docs/ux/screening-b.png)
 
+## 登录页探索
+
+登录页单独做了一张探索稿：`login-explore.html`。不是手机里的单页，而是一张平铺板，三个 390×844 的登录屏并排：
+
+- **A 少读**：一句价值 + 一个绿色按钮，信任交给后面的流程。
+- **B 先看钱**：把第一单的件数、工钱、材料摆在登录前。
+- **C 有人带**：像微信聊天，阿青带着走，不像报名表。
+
+打开 <http://127.0.0.1:43182/login-explore.html> 看完整平铺稿。
+
+![登录页探索](../docs/ux/login-exploration.png)
+
 ## 收起侧栏
 
 两侧都能收窄。左侧收起后只留页面首字（登 / 筛 / 答 / 作…），仍然可以切屏；右侧收起后留「评论 / 发送」，仍然可以开评论模式、发送交接。窗口窄于 980px 时自动用这套紧凑布局，不会把侧栏整个藏掉。
@@ -104,6 +116,7 @@ python3 server.py
 
 - `workbench.html`：工作台本体，零依赖。
 - `prototype.html`：单文件小程序原型（由 `../钩织小程序原型.html` 复制而来）。
+- `login-explore.html`：登录页平铺探索稿（A 少读 / B 先看钱 / C 有人带）。
 - `server.py`：静态服务 + `/api/handoff` 交接接口 + `/api/versions` 版本列表 + 画板存储隔离注入。
 - `start.command`：双击启动服务（macOS）。
 
