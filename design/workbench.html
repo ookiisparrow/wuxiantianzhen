@@ -142,11 +142,16 @@
   /* ---------- 三栏 ---------- */
 
   .app {
+    --rail-w: 218px;
+    --ins-w: 312px;
     flex: 1;
     display: grid;
-    grid-template-columns: 218px minmax(0, 1fr) 312px;
+    grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--ins-w);
     min-height: 0;
   }
+
+  .app.left-collapsed { --rail-w: 54px; }
+  .app.right-collapsed { --ins-w: 64px; }
 
   .rail {
     background: var(--panel);
@@ -155,8 +160,43 @@
     flex-direction: column;
     min-height: 0;
     overflow-y: auto;
-    padding: 14px 12px 16px;
+    padding: 10px 8px 14px;
   }
+
+  .rail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex: none;
+    padding: 0 4px 8px;
+  }
+
+  .rail-title {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: var(--ink-3);
+    text-transform: uppercase;
+  }
+
+  .rail-toggle {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel-2);
+    color: var(--ink-3);
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .rail-toggle:hover { color: var(--accent); border-color: #cbb69f; }
+
+  .nav-short { display: none; font-size: 13px; font-weight: 600; }
+  .reset-short { display: none; }
 
   .rail-label {
     margin: 14px 8px 6px;
@@ -245,6 +285,41 @@
     line-height: 1.6;
     color: var(--ink-3);
   }
+
+  .app.left-collapsed .rail { padding: 8px 6px 12px; }
+  .app.left-collapsed .rail-head { justify-content: center; padding: 0 0 8px; }
+  .app.left-collapsed .rail-title { display: none; }
+  .app.left-collapsed .rail-label { display: none; }
+  .app.left-collapsed .nav-item {
+    position: relative;
+    justify-content: center;
+    padding: 9px 0;
+    margin-bottom: 3px;
+    text-align: center;
+  }
+  .app.left-collapsed .nav-name { display: none; }
+  .app.left-collapsed .nav-short { display: block; }
+  .app.left-collapsed .nav-right {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    gap: 0;
+  }
+  .app.left-collapsed .idx { display: none; }
+  .app.left-collapsed .nav-badge {
+    min-width: 13px;
+    height: 13px;
+    padding: 0 3px;
+    font-size: 8px;
+  }
+  .app.left-collapsed .rail-foot { padding: 8px 0 0; }
+  .app.left-collapsed .rail-foot p { display: none; }
+  .app.left-collapsed .rail-foot .btn { padding: 6px 0; font-size: 0; }
+  .app.left-collapsed .reset-full { display: none; }
+  .app.left-collapsed .reset-short { display: inline; font-size: 15px; }
+
+  .app.right-collapsed .inspector-mini { display: flex; }
+  .app.right-collapsed .inspector-full { display: none; }
 
   /* ---------- 画布 ---------- */
 
@@ -476,9 +551,111 @@
   .inspector {
     background: var(--panel);
     border-left: 1px solid var(--line);
-    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     min-height: 0;
   }
+
+  .inspector-full {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .inspector-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 16px 0;
+    flex: none;
+  }
+
+  .inspector-title {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: var(--ink-3);
+    text-transform: uppercase;
+  }
+
+  .inspector-mini {
+    display: none;
+    flex: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 6px;
+  }
+
+  .mini-toggle {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--panel-2);
+    color: var(--ink-3);
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .mini-action {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    width: 44px;
+    white-space: nowrap;
+    height: 40px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    color: var(--ink-2);
+    font-size: 10px;
+    line-height: 1.1;
+  }
+
+  .mini-action:hover { border-color: #cbb69f; }
+
+  .mini-action.on {
+    background: var(--accent-soft);
+    border-color: #d8b3a5;
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mini-action.send-mini {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fffdf8;
+    font-weight: 600;
+  }
+
+  .mini-action.send-mini:disabled { opacity: 0.45; cursor: default; }
+
+  .mini-badge {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: #fffdf8;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    font-size: 8px;
+    display: grid;
+    place-items: center;
+  }
+
+  .mini-badge[hidden] { display: none; }
 
   .panel {
     padding: 14px 16px;
@@ -1232,13 +1409,34 @@
   .canvas-actions button:disabled { opacity: 0.45; cursor: default; }
 
   @media (max-width: 1180px) {
-    .app { grid-template-columns: 190px minmax(0, 1fr) 290px; }
+    .app { --rail-w: 190px; --ins-w: 290px; }
   }
 
   @media (max-width: 980px) {
-    .app { grid-template-columns: 1fr; }
-    .rail { display: none; }
-    .inspector { display: none; }
+    .app { --rail-w: 54px; --ins-w: 64px; }
+    .rail { padding: 8px 6px 12px; }
+    .rail-head { display: none; }
+    .rail-label,
+    .nav-name,
+    .idx,
+    .rail-foot p { display: none; }
+    .nav-item {
+      position: relative;
+      justify-content: center;
+      padding: 9px 0;
+      margin-bottom: 3px;
+      text-align: center;
+    }
+    .nav-short { display: block; }
+    .nav-right { position: absolute; top: 1px; right: 1px; gap: 0; }
+    .nav-badge { min-width: 13px; height: 13px; padding: 0 3px; font-size: 8px; }
+    .rail-foot { padding: 8px 0 0; }
+    .rail-foot .btn { padding: 6px 0; font-size: 0; }
+    .reset-full { display: none; }
+    .reset-short { display: inline; font-size: 15px; }
+    .inspector-full { display: none; }
+    .inspector-mini { display: flex; }
+    .mini-toggle { display: none; }
   }
 </style>
 </head>
@@ -1262,10 +1460,17 @@
   </header>
 
   <div class="app">
-    <aside class="rail">
+    <aside class="rail" id="rail">
+      <div class="rail-head">
+        <span class="rail-title">页面</span>
+        <button class="rail-toggle" id="toggleLeft" title="收起左侧">‹</button>
+      </div>
       <div id="nav"></div>
       <div class="rail-foot">
-        <button class="btn" id="resetData" style="width:100%">重置演示数据</button>
+        <button class="btn" id="resetData" style="width:100%" title="重置演示数据">
+          <span class="reset-full">重置演示数据</span>
+          <span class="reset-short">↺</span>
+        </button>
         <p>点击左侧屏幕会带入该屏的评审状态；直接在手机里点，则按真实流程往下走。</p>
       </div>
     </aside>
@@ -1292,7 +1497,20 @@
       <p class="stage-hint">点画布标题设为当前 · 并排对比 · C 评论 · [ ] 切屏 · 框选后直接写</p>
     </main>
 
-    <aside class="inspector">
+    <aside class="inspector" id="inspector">
+      <div class="inspector-mini" id="inspectorMini">
+        <button class="mini-toggle" id="expandRight" title="展开检查器">‹</button>
+        <button class="mini-action" id="miniComment" title="评论模式">评论</button>
+        <button class="mini-action send-mini" id="miniSend" title="发送评论给 Claude">
+          <span>发送</span>
+          <span class="mini-badge" id="miniSendCount" hidden></span>
+        </button>
+      </div>
+      <div class="inspector-full">
+      <div class="inspector-head">
+        <span class="inspector-title">检查器</span>
+        <button class="rail-toggle" id="toggleRight" title="收起检查器">›</button>
+      </div>
       <section class="panel">
         <h2>画布</h2>
         <input class="canvas-input" id="canvasName" maxlength="24" aria-label="画布名字" />
@@ -1358,6 +1576,7 @@
         每个画布有独立的屏幕、token、设备宽度和评论。复制一份，改 token 或版本，就能并排做 A/B。<br />
         本地服务器：<code>cd design && python3 server.py</code>
       </div>
+      </div>
     </aside>
   </div>
 
@@ -1381,25 +1600,25 @@
 (() => {
   const FRAME_SRC = "prototype.html";
   const ROUTES = [
-    { group: "登录", items: [{ name: "微信登录", route: "/pages/login/login" }] },
+    { group: "登录", items: [{ name: "微信登录", route: "/pages/login/login", short: "登" }] },
     {
       group: "筛选",
       items: [
-        { name: "筛选进度", route: "/pages/apply/apply", idx: "·" },
-        { name: "经验问答", route: "/pages/apply/quiz", idx: "1" },
-        { name: "作品集", route: "/pages/apply/portfolio", idx: "2" },
-        { name: "指定试钩", route: "/pages/apply/trial", idx: "3" },
-        { name: "合作沟通", route: "/pages/apply/chat", idx: "4" },
-        { name: "已通过", route: "/pages/apply/done", idx: "✓" },
+        { name: "筛选进度", route: "/pages/apply/apply", idx: "·", short: "筛" },
+        { name: "经验问答", route: "/pages/apply/quiz", idx: "1", short: "答" },
+        { name: "作品集", route: "/pages/apply/portfolio", idx: "2", short: "作" },
+        { name: "指定试钩", route: "/pages/apply/trial", idx: "3", short: "试" },
+        { name: "合作沟通", route: "/pages/apply/chat", idx: "4", short: "谈" },
+        { name: "已通过", route: "/pages/apply/done", idx: "✓", short: "✓" },
       ],
     },
     {
       group: "工作台",
       items: [
-        { name: "机会", route: "/pages/pick/pick" },
-        { name: "任务", route: "/pages/make/make" },
-        { name: "收入", route: "/pages/pay/pay" },
-        { name: "我的", route: "/pages/me/me" },
+        { name: "机会", route: "/pages/pick/pick", short: "接" },
+        { name: "任务", route: "/pages/make/make", short: "做" },
+        { name: "收入", route: "/pages/pay/pay", short: "钱" },
+        { name: "我的", route: "/pages/me/me", short: "我" },
       ],
     },
   ];
@@ -1554,6 +1773,8 @@
     }),
     board: readFlag("wb-board"),
     sync: readFlag("wb-sync"),
+    leftCollapsed: readFlag("wb-left-collapsed"),
+    rightCollapsed: readFlag("wb-right-collapsed"),
     commentMode: false,
     selection: null,
     filter: "open",
@@ -1983,6 +2204,19 @@
     fitCanvases();
   }
 
+  function applyLayout() {
+    const app = document.querySelector(".app");
+    app.classList.toggle("left-collapsed", state.leftCollapsed);
+    app.classList.toggle("right-collapsed", state.rightCollapsed);
+    const left = document.getElementById("toggleLeft");
+    left.textContent = state.leftCollapsed ? "›" : "‹";
+    left.title = state.leftCollapsed ? "展开左侧" : "收起左侧";
+    const right = document.getElementById("toggleRight");
+    right.textContent = state.rightCollapsed ? "‹" : "›";
+    right.title = state.rightCollapsed ? "展开检查器" : "收起检查器";
+    requestAnimationFrame(fitCanvases);
+  }
+
   function fitCanvases() {
     const height = canvasEl.clientHeight;
     if (!height) return;
@@ -2112,7 +2346,8 @@
         const button = document.createElement("button");
         button.className = "nav-item";
         button.dataset.route = item.route;
-        button.innerHTML = `<span>${item.name}</span><span class="nav-right"><span class="nav-badge" data-badge="${item.route}" hidden></span><span class="idx">${item.idx || "·"}</span></span>`;
+        button.title = item.name;
+        button.innerHTML = `<span class="nav-name">${item.name}</span><span class="nav-short">${item.short || item.name.slice(0, 1)}</span><span class="nav-right"><span class="nav-badge" data-badge="${item.route}" hidden></span><span class="idx">${item.idx || "·"}</span></span>`;
         button.addEventListener("click", () => navigate(item.route));
         nav.appendChild(button);
       });
@@ -2559,6 +2794,19 @@
     return state.comments.filter((comment) => !comment.resolved && !comment.sentRound);
   }
 
+  function updateMiniActions() {
+    const sendable = sendableComments();
+    const send = document.getElementById("miniSend");
+    const badge = document.getElementById("miniSendCount");
+    send.disabled = sendable.length === 0;
+    send.title = sendable.length ? `发送 ${sendable.length} 条给 Claude` : "没有待发送的评论";
+    if (badge) {
+      badge.textContent = sendable.length ? String(sendable.length) : "";
+      badge.hidden = sendable.length === 0;
+    }
+    document.getElementById("miniComment").classList.toggle("on", state.commentMode);
+  }
+
   function renderComments() {
     const list = document.getElementById("comments");
     list.innerHTML = "";
@@ -2639,6 +2887,7 @@
 
     updateBadges();
     renderPins();
+    updateMiniActions();
   }
 
   function toggleResolved(id) {
@@ -2832,6 +3081,7 @@
   renderComments();
   updateActive();
   applyBoardMode();
+  applyLayout();
   loadVersions();
   if (location.protocol === "file:") banner.hidden = false;
   setTimeout(fitCanvases, 80);
@@ -2899,6 +3149,30 @@
     const button = event.target.closest("[data-preset]");
     if (button) applyPreset(button.dataset.preset);
   });
+
+  document.getElementById("toggleLeft").addEventListener("click", () => {
+    state.leftCollapsed = !state.leftCollapsed;
+    saveFlag("wb-left-collapsed", state.leftCollapsed);
+    applyLayout();
+  });
+
+  document.getElementById("toggleRight").addEventListener("click", () => {
+    state.rightCollapsed = true;
+    saveFlag("wb-right-collapsed", true);
+    applyLayout();
+  });
+
+  document.getElementById("expandRight").addEventListener("click", () => {
+    state.rightCollapsed = false;
+    saveFlag("wb-right-collapsed", false);
+    applyLayout();
+  });
+
+  document.getElementById("miniComment").addEventListener("click", () => {
+    setCommentMode(!state.commentMode);
+  });
+
+  document.getElementById("miniSend").addEventListener("click", openSend);
 
   document.getElementById("addCanvas").addEventListener("click", () => addCanvas(false));
   document.getElementById("duplicateCanvas").addEventListener("click", () => addCanvas(true));
