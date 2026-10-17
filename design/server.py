@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""设计工作台的本地服务：静态文件、画布隔离注入、版本列表和 /api/handoff 交接接口。"""
+"""设计工作台的本地服务：静态文件、画布隔离注入、版本列表、HTML 上传和 /api/handoff 交接接口。"""
 import json
 import os
 import time
@@ -10,6 +10,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 HANDOFF_JSON = os.path.join(ROOT, "handoff.json")
 HANDOFF_MD = os.path.join(ROOT, "handoff.md")
 PRESET_LABELS = {"warm": "暖纸", "moss": "苔绿", "slate": "灰蓝"}
+PROTECTED_HTML = {"workbench.html", "prototype.html"}
 
 
 GUARD = """<script>
@@ -165,11 +166,54 @@ class Handler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        if self.path.split("?")[0] != "/api/handoff":
+        path = self.path.split("?")[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        if path == "/api/html":
+            if length > 25_000_000:
+                self.send_json(413, {"ok": False, "error": "too_large"})
+                return
+            try:
+                data = json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError:
+                self.send_json(400, {"ok": False, "error": "invalid_json"})
+                return
+            name = str(data.get("name") or "").strip()
+            content = data.get("content")
+            if not name or "/" in name or "\\" in name or any(ch in name for ch in "#%&?") or not name.lower().endswith(".html"):
+                self.send_json(400, {"ok": False, "error": "bad_name"})
+                return
+            if name in PROTECTED_HTML:
+                self.send_json(400, {"ok": False, "error": "protected"})
+                return
+            if not isinstance(content, str):
+                self.send_json(400, {"ok": False, "error": "no_content"})
+                return
+            if len(content.encode("utf-8")) > 20_000_000:
+                self.send_json(413, {"ok": False, "error": "too_large"})
+                return
+            target = os.path.realpath(os.path.join(ROOT, name))
+            if not target.startswith(os.path.realpath(ROOT) + os.sep):
+                self.send_json(400, {"ok": False, "error": "bad_path"})
+                return
+            if os.path.exists(target) and not data.get("overwrite"):
+                self.send_json(409, {"ok": False, "error": "exists"})
+                return
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            self.send_json(200, {"ok": True, "file": name})
+            return
+        if path != "/api/handoff":
             self.send_error(404)
             return
-        length = int(self.headers.get("Content-Length") or 0)
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:

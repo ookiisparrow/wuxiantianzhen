@@ -321,7 +321,7 @@
   .app.right-collapsed .inspector-mini { display: flex; }
   .app.right-collapsed .inspector-full { display: none; }
 
-  /* ---------- 画布 ---------- */
+  /* ---------- 画板 ---------- */
 
   .stage {
     position: relative;
@@ -354,6 +354,33 @@
     padding: 3px 7px;
     border-radius: 6px;
     border: 1px solid rgba(226, 213, 195, 0.8);
+  }
+
+  .stage-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .html-switch {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+
+  .html-switch select {
+    max-width: 150px;
+    height: 24px;
+    padding: 0 5px;
+    border: 1px solid rgba(226, 213, 195, 0.8);
+    border-radius: 6px;
+    background: rgba(255, 253, 248, 0.72);
+    color: var(--ink-2);
+    font-size: 10px;
   }
 
   .canvas {
@@ -1071,7 +1098,7 @@
     font-weight: 600;
   }
 
-  /* ---------- 画布条 / 多画布 ---------- */
+  /* ---------- 画板条 / 多画板 ---------- */
 
   .canvas-bar {
     display: flex;
@@ -1151,10 +1178,11 @@
   .board {
     display: flex;
     align-items: flex-start;
+    align-content: flex-start;
     justify-content: safe center;
+    flex-wrap: wrap;
     gap: 22px;
     min-height: 100%;
-    min-width: max-content;
     padding: 4px 20px 28px;
   }
 
@@ -1224,6 +1252,7 @@
   }
 
   .canvas-route {
+    display: none;
     flex: none;
     max-width: 120px;
     padding: 2px 5px;
@@ -1264,6 +1293,33 @@
   }
 
   .canvas-open:hover { color: var(--accent); }
+
+  .canvas-delete {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .canvas-delete:hover {
+    background: #f7dfd8;
+    color: #9a3a26;
+  }
+
+  .canvas-delete:disabled {
+    opacity: 0.28;
+    cursor: default;
+    background: transparent;
+    color: var(--ink-3);
+  }
 
   .canvas-card .phone { margin: 0 auto; }
   .canvas-card .phone .frame {
@@ -1332,7 +1388,7 @@
 
   .canvas-foot span:last-child { overflow: hidden; text-overflow: ellipsis; }
 
-  /* ---------- 画布检查器 ---------- */
+  /* ---------- 画板检查器 ---------- */
 
   .canvas-input,
   .canvas-note {
@@ -1478,24 +1534,31 @@
     <main class="stage">
       <div class="stage-top">
         <span>当前：<b id="currentName">微信登录</b></span>
-        <code id="routeLabel">#/pages/login/login</code>
+        <div class="stage-right">
+          <label class="html-switch" title="当前画板使用的 HTML 文件">
+            HTML
+            <select id="topHtml" aria-label="当前画板的 HTML 文件"></select>
+          </label>
+          <code id="routeLabel">#/pages/login/login</code>
+        </div>
       </div>
       <div class="banner" id="banner" hidden>
-        多画布状态隔离、改 token 和加评论都需要本地服务器：<code>cd design && python3 server.py</code>
+        多画板状态隔离、改 token 和加评论都需要本地服务器：<code>cd design && python3 server.py</code>
       </div>
       <div class="canvas-bar">
         <div class="canvas-tabs" id="canvasTabs"></div>
         <div class="canvas-tools">
+          <button class="btn" id="uploadHtml" title="新增一套 HTML，自动平铺对比">＋HTML</button>
           <button class="btn" id="loadScreeningAB" title="载入两个筛选方案：四步清单 / 对话报名">A/B 筛选</button>
-          <button class="btn" id="addCanvas" title="新建一个空白画布">+ 画布</button>
-          <button class="btn" id="toggleBoard" title="并排看所有画布">并排</button>
-          <button class="btn" id="syncToggle" title="切屏时所有画布一起换">同步切屏</button>
+          <button class="btn" id="addCanvas" title="新建一个空白画板">＋画板</button>
+          <button class="btn" id="toggleBoard" title="平铺所有画板，做设计探索">探索</button>
+          <button class="btn" id="syncToggle" title="切屏时所有画板一起换">同步切屏</button>
         </div>
       </div>
       <div class="canvas" id="canvas">
         <div class="board focus" id="board"></div>
       </div>
-      <p class="stage-hint">点画布标题设为当前 · 并排对比 · C 评论 · [ ] 切屏 · 框选后直接写</p>
+      <p class="stage-hint">点画板标题设为当前 · 探索模式平铺 · C 评论 · [ ] 切屏 · 框选后直接写</p>
     </main>
 
     <aside class="inspector" id="inspector">
@@ -1513,11 +1576,11 @@
         <button class="rail-toggle" id="toggleRight" title="收起检查器">›</button>
       </div>
       <section class="panel">
-        <h2>画布</h2>
-        <input class="canvas-input" id="canvasName" maxlength="24" aria-label="画布名字" />
-        <textarea class="canvas-note" id="canvasNote" rows="2" maxlength="160" placeholder="这个画布在试什么？例如：更短的登录文案"></textarea>
+        <h2>画板</h2>
+        <input class="canvas-input" id="canvasName" maxlength="24" aria-label="画板名字" />
+        <textarea class="canvas-note" id="canvasNote" rows="2" maxlength="160" placeholder="这个画板在试什么？例如：更短的登录文案"></textarea>
         <div class="canvas-fields">
-          <label>版本 <select id="canvasVersion" aria-label="原型版本"></select></label>
+          <label>HTML <select id="canvasVersion" aria-label="当前画板的 HTML 文件"></select></label>
           <span id="canvasMeta">390px · 暖纸</span>
         </div>
         <div class="canvas-actions">
@@ -1560,7 +1623,7 @@
         <div class="comment-filters" id="commentFilters">
           <button data-filter="open" class="on">未解决</button>
           <button data-filter="all">全部</button>
-          <button data-filter="canvas">本画布</button>
+          <button data-filter="canvas">本画板</button>
           <button data-filter="screen">本屏</button>
         </div>
         <div class="comments" id="comments"></div>
@@ -1574,12 +1637,14 @@
       </section>
 
       <div class="foot-note">
-        每个画布有独立的屏幕、token、设备宽度和评论。复制一份，改 token 或版本，就能并排做 A/B。<br />
+        每个画板有独立的屏幕、token、设备宽度和评论。复制一份，改 token 或版本，就能并排做 A/B。<br />
         本地服务器：<code>cd design && python3 server.py</code>
       </div>
       </div>
     </aside>
   </div>
+
+  <input type="file" id="htmlFile" accept=".html,text/html" hidden />
 
   <div class="modal-mask" id="sendMask" hidden>
     <div class="modal">
@@ -1644,6 +1709,7 @@
   const nameInput = document.getElementById("canvasName");
   const noteInput = document.getElementById("canvasNote");
   const versionSelect = document.getElementById("canvasVersion");
+  const topHtmlSelect = document.getElementById("topHtml");
   const canvasMeta = document.getElementById("canvasMeta");
 
   let versions = [{ file: FRAME_SRC, label: "prototype.html" }];
@@ -2032,7 +2098,7 @@
     return `${canvas.src}${separator}wb=${encodeURIComponent(canvas.id)}&seed=${seed}${bust ? "&review=" + Date.now() : ""}#${canvas.route}`;
   }
 
-  /* ---------------- 画布 DOM ---------------- */
+  /* ---------------- 画板 DOM ---------------- */
 
   function cardFor(id) {
     return boardEl.querySelector(`.canvas-card[data-canvas-id="${id}"]`);
@@ -2131,19 +2197,20 @@
     card.dataset.canvasId = canvas.id;
     card.innerHTML = `
       <header class="canvas-card-head">
-        <button class="canvas-pick" data-activate="${canvas.id}" title="设为当前画布">
+        <button class="canvas-pick" data-activate="${canvas.id}" title="设为当前画板">
           <span class="canvas-name"></span>
           <span class="canvas-sub"></span>
         </button>
         <span class="canvas-route"></span>
         <span class="canvas-count" hidden></span>
         <button class="canvas-open" data-open="${canvas.id}" title="新窗口打开">↗</button>
+        <button class="canvas-delete" data-delete="${canvas.id}" title="删除这个画板">×</button>
       </header>
       <div class="phone" style="width:${canvas.device + 20}px">
         <div class="island"></div>
         <iframe class="frame" title="${escapeHtml(canvas.name)}"></iframe>
         <div class="canvas-status">载入 ${escapeHtml(canvas.src)}…</div>
-        <div class="canvas-shield" data-activate="${canvas.id}" title="设为当前画布" hidden><span>设为当前</span></div>
+        <div class="canvas-shield" data-activate="${canvas.id}" title="设为当前画板" hidden><span>设为当前</span></div>
         <div class="comment-layer" hidden>
           <div class="pins"></div>
           <div class="marquee" hidden></div>
@@ -2167,6 +2234,10 @@
     card.querySelector("[data-open]").addEventListener("click", (event) => {
       event.stopPropagation();
       window.open(canvas.src + "#" + canvas.route, "_blank", "noopener");
+    });
+    card.querySelector("[data-delete]").addEventListener("click", (event) => {
+      event.stopPropagation();
+      deleteCanvas(canvas.id);
     });
     card.querySelectorAll("[data-activate]").forEach((element) => {
       element.addEventListener("click", (event) => {
@@ -2192,6 +2263,9 @@
     foot[0].textContent = canvas.device + "px · " + presetLabel(canvas);
     foot[1].textContent = canvas.src;
     card.querySelector(".phone").style.width = (canvas.device + 20) + "px";
+    card.title = canvas.route;
+    const remove = card.querySelector(".canvas-delete");
+    if (remove) remove.disabled = state.canvases.length <= 1;
     card.classList.toggle("active", canvas.id === state.activeId);
   }
 
@@ -2228,7 +2302,7 @@
     else if (right > tabsEl.scrollLeft + tabsEl.clientWidth) tabsEl.scrollLeft = right - tabsEl.clientWidth + 8;
   }
 
-  /* ---------------- 画布切换与布局 ---------------- */
+  /* ---------------- 画板切换与布局 ---------------- */
 
   function updateLayers() {
     state.canvases.forEach((canvas) => {
@@ -2242,6 +2316,8 @@
       layer.hidden = !(state.commentMode && active) || loading;
       const shield = card.querySelector(".canvas-shield");
       shield.hidden = !state.board || active;
+      const remove = card.querySelector(".canvas-delete");
+      if (remove) remove.disabled = state.canvases.length <= 1;
     });
     renderPins();
   }
@@ -2250,7 +2326,8 @@
     boardEl.classList.toggle("compare", state.board);
     boardEl.classList.toggle("focus", !state.board);
     const button = document.getElementById("toggleBoard");
-    button.textContent = state.board ? "单屏" : "并排";
+    button.textContent = state.board ? "手机" : "探索";
+    button.title = state.board ? "切回单部手机模拟" : "平铺所有画板，做设计探索";
     button.classList.toggle("on", state.board);
     const sync = document.getElementById("syncToggle");
     sync.classList.toggle("on", state.sync);
@@ -2276,9 +2353,16 @@
     const height = canvasEl.clientHeight;
     if (!height) return;
     const total = 864 + 94;
-    const zoom = state.board
-      ? Math.min(0.64, Math.max(0.38, (height - 26) / total))
-      : Math.min(1, Math.max(0.5, (height - 18) / total));
+    let zoom = Math.min(1, Math.max(0.5, (height - 18) / total));
+    if (state.board) {
+      const width = canvasEl.clientWidth || 900;
+      const baseWidth = Math.max(410, ...state.canvases.map((canvas) => canvas.device + 20));
+      const perRow = state.canvases.length >= 3 && width >= 760 ? 3 : 2;
+      const maxCard = (width - 40 - 22 * (perRow - 1)) / perRow;
+      const byWidth = (maxCard - 20) / baseWidth;
+      const byHeight = (height - 26) / total;
+      zoom = Math.min(0.7, Math.max(0.38, Math.min(byHeight, byWidth)));
+    }
     state.canvases.forEach((canvas) => {
       const card = cardFor(canvas.id);
       if (!card) return;
@@ -2310,7 +2394,7 @@
 
   function loadScreeningAB() {
     if (state.canvases.length > MAX_CANVASES - 2) {
-      flash(`最多 ${MAX_CANVASES} 个画布，先删几个`);
+      flash(`最多 ${MAX_CANVASES} 个画板，先删几个`);
       return;
     }
     const index = state.canvases.length;
@@ -2357,7 +2441,7 @@
 
   function addCanvas(copy = false) {
     if (state.canvases.length >= MAX_CANVASES) {
-      flash(`最多 ${MAX_CANVASES} 个画布`);
+      flash(`最多 ${MAX_CANVASES} 个画板`);
       return;
     }
     const source = activeCanvas();
@@ -2385,32 +2469,38 @@
         });
     state.canvases.push(canvas);
     state.activeId = canvas.id;
+    state.board = true;
+    state.sync = false;
     persistCanvases();
+    persistMode();
     appendCanvasCard(canvas);
     renderTabs();
     renderInspector();
     renderTokens();
     updateActive();
     renderComments();
-    updateLayers();
-    fitCanvases();
+    applyBoardMode();
     scrollActiveTab();
     const card = cardFor(canvas.id);
     if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
-    flash(copy ? "已复制画布" : "已新建画布");
+    flash(copy ? "已复制画板" : "已新建画板");
   }
 
-  function deleteCanvas() {
+  function deleteCanvas(id = state.activeId) {
     if (state.canvases.length <= 1) {
-      flash("至少保留一个画布");
+      flash("至少保留一个画板");
       return;
     }
-    const canvas = activeCanvas();
-    if (!window.confirm(`删除「${canvas.name}」？这个画布的评论也会一起删掉。`)) return;
+    const canvas = canvasById(id) || activeCanvas();
+    if (!canvas) return;
+    const active = canvas.id === state.activeId;
+    if (!window.confirm(`删除「${canvas.name}」？这个画板的评论也会一起删掉。`)) return;
     const index = state.canvases.indexOf(canvas);
     state.canvases.splice(index, 1);
     state.comments = state.comments.filter((comment) => comment.canvasId !== canvas.id);
-    state.activeId = state.canvases[Math.max(0, index - 1)].id;
+    if (active) {
+      state.activeId = state.canvases[Math.max(0, index - 1)].id;
+    }
     try {
       Object.keys(localStorage)
         .filter((key) => key.startsWith("wb-canvas:" + canvas.id + ":"))
@@ -2420,19 +2510,22 @@
     persistCanvases();
     const card = cardFor(canvas.id);
     if (card) card.remove();
+    if (state.canvases.length === 1) {
+      state.board = false;
+      persistMode();
+    }
     renderTabs();
     renderInspector();
     renderTokens();
     updateActive();
     renderComments();
-    updateLayers();
-    fitCanvases();
+    applyBoardMode();
     scrollActiveTab();
     if (state.board) {
       const nextCard = cardFor(state.activeId);
       if (nextCard) nextCard.scrollIntoView({ block: "nearest", inline: "center" });
     }
-    flash("画布已删除");
+    flash("画板已删除");
   }
 
   /* ---------------- 导航 / 检查器 ---------------- */
@@ -2522,19 +2615,123 @@
     renderVersionOptions();
   }
 
+  function fillHtmlSelect(select, current) {
+    select.innerHTML = "";
+    versions.forEach((version) => {
+      const option = document.createElement("option");
+      option.value = version.file;
+      option.textContent = version.label || version.file;
+      select.appendChild(option);
+    });
+    select.value = current;
+  }
+
   function renderVersionOptions() {
     const canvas = activeCanvas();
     if (!versions.some((version) => version.file === canvas.src)) {
       versions.push({ file: canvas.src, label: canvas.src });
     }
-    versionSelect.innerHTML = "";
-    versions.forEach((version) => {
-      const option = document.createElement("option");
-      option.value = version.file;
-      option.textContent = version.label || version.file;
-      versionSelect.appendChild(option);
+    fillHtmlSelect(versionSelect, canvas.src);
+    fillHtmlSelect(topHtmlSelect, canvas.src);
+  }
+
+  function switchActiveSrc(file) {
+    const canvas = activeCanvas();
+    if (!file || file === canvas.src) return;
+    canvas.src = file;
+    persistCanvases();
+    updateCanvasCard(canvas);
+    reloadCanvas(canvas);
+    renderVersionOptions();
+    flash("已切换 HTML：" + file);
+  }
+
+  async function uploadHtml(file) {
+    if (!file) return;
+    if (!/\.html$/i.test(file.name)) {
+      flash("只支持 .html 文件");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      flash("文件太大，20MB 以内");
+      return;
+    }
+    let name = file.name.replace(/[\\/:*?"<>|#%&]/g, "-");
+    let content;
+    try {
+      content = await file.text();
+    } catch {
+      flash("读不了这个文件");
+      return;
+    }
+    const post = (overwrite) => fetch("/api/html", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, content, overwrite }),
     });
-    versionSelect.value = canvas.src;
+    try {
+      let response = await post(false);
+      if (response.status === 409) {
+        if (!window.confirm(`「${name}」已存在，覆盖它？其它画板也会刷新。`)) return;
+        response = await post(true);
+      }
+      if (!response.ok) {
+        let payload = null;
+        try {
+          payload = await response.json();
+        } catch {}
+        const messages = {
+          protected: "prototype.html / workbench.html 不能覆盖",
+          bad_name: "文件名要用 .html 结尾",
+          no_content: "文件是空的",
+          too_large: "文件太大，20MB 以内",
+        };
+        flash((payload && messages[payload.error]) || "上传失败：检查 server.py 是否在运行");
+        return;
+      }
+      const data = await response.json();
+      if (!data.ok || !data.file) {
+        flash("上传失败：" + (data.error || "未知错误"));
+        return;
+      }
+      const label = data.file === FRAME_SRC ? "当前原型" : data.file.replace(/\.html$/i, "");
+      versions = versions.filter((version) => version.file !== data.file);
+      versions.push({ file: data.file, label });
+      const source = activeCanvas();
+      const canvas = makeCanvas(state.canvases.length, {
+        name: label,
+        note: "新 HTML 画板，做设计探索。",
+        src: data.file,
+        seed: source.seed,
+        route: source.route,
+        device: source.device,
+        tokens: { ...source.tokens },
+        preset: source.preset,
+      });
+      state.canvases.push(canvas);
+      state.activeId = canvas.id;
+      state.board = true;
+      state.sync = false;
+      persistCanvases();
+      persistMode();
+      appendCanvasCard(canvas);
+      state.canvases.forEach((item) => {
+        if (item.src === data.file) reloadCanvas(item);
+      });
+      renderVersionOptions();
+      renderTabs();
+      renderInspector();
+      renderTokens();
+      updateActive();
+      renderComments();
+      applyBoardMode();
+      scrollActiveTab();
+      const card = cardFor(canvas.id);
+      if (card) card.scrollIntoView({ block: "nearest", inline: "center" });
+      flash("已新增 HTML 画板：" + data.file);
+    } catch {
+      flash("上传失败：请用 server.py 打开工作台");
+    }
   }
 
   async function loadVersions() {
@@ -2861,7 +3058,7 @@
 
   function commentCanvasName(comment) {
     const canvas = canvasById(comment.canvasId);
-    return canvas ? canvas.name : comment.canvasName || "画布";
+    return canvas ? canvas.name : comment.canvasName || "画板";
   }
 
   function renderPins() {
@@ -2942,7 +3139,7 @@
       state.filter === "open"
         ? "没有未解决的评论。切到「全部」看已解决的，或者开评论模式继续写。"
         : state.filter === "canvas"
-          ? "这个画布还没有评论。开评论模式，点元素或拖框选区域。"
+          ? "这个画板还没有评论。开评论模式，点元素或拖框选区域。"
           : state.filter === "screen"
             ? "这一屏还没有评论。开评论模式，点元素或拖框选区域。"
             : "还没有评论。开启评论模式，点元素或拖框选区域。";
@@ -3034,7 +3231,7 @@
     const screens = new Set(open.map((comment) => comment.screen));
     document.getElementById("sendRound").textContent = String(state.round);
     document.getElementById("sendSummary").textContent =
-      `${open.length} 条未解决 · ${canvases.size} 个画布 · ${screens.size} 个屏幕 · 发送后标记为第 ${state.round} 轮`;
+      `${open.length} 条未解决 · ${canvases.size} 个画板 · ${screens.size} 个屏幕 · 发送后标记为第 ${state.round} 轮`;
     document.getElementById("focusInput").value = state.focus || "";
     document.getElementById("sendMask").hidden = false;
     setTimeout(() => document.getElementById("focusInput").focus(), 30);
@@ -3116,7 +3313,7 @@
       groups.get(key).push(comment);
     });
     const openCount = state.comments.filter((comment) => !comment.resolved).length;
-    let md = `# 织女小程序 · 设计评论\n\n第 ${state.round} 轮 · 未解决 ${openCount} 条 · ${state.canvases.length} 个画布\n\n`;
+    let md = `# 织女小程序 · 设计评论\n\n第 ${state.round} 轮 · 未解决 ${openCount} 条 · ${state.canvases.length} 个画板\n\n`;
     groups.forEach((items, key) => {
       md += `## ${key}\n\n`;
       items.forEach((comment) => {
@@ -3277,10 +3474,19 @@
 
   document.getElementById("miniSend").addEventListener("click", openSend);
 
+  document.getElementById("uploadHtml").addEventListener("click", () => {
+    document.getElementById("htmlFile").click();
+  });
+  document.getElementById("htmlFile").addEventListener("change", async (event) => {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    if (file) await uploadHtml(file);
+  });
+
   document.getElementById("loadScreeningAB").addEventListener("click", loadScreeningAB);
   document.getElementById("addCanvas").addEventListener("click", () => addCanvas(false));
   document.getElementById("duplicateCanvas").addEventListener("click", () => addCanvas(true));
-  document.getElementById("deleteCanvas").addEventListener("click", deleteCanvas);
+  document.getElementById("deleteCanvas").addEventListener("click", () => deleteCanvas());
 
   document.getElementById("toggleBoard").addEventListener("click", () => {
     state.board = !state.board;
@@ -3293,7 +3499,7 @@
     state.sync = !state.sync;
     persistMode();
     applyBoardMode();
-    flash(state.sync ? "切屏会同步到所有画布" : "每个画布独立切屏");
+    flash(state.sync ? "切屏会同步到所有画板" : "每个画板独立切屏");
   });
 
   nameInput.addEventListener("input", () => {
@@ -3316,15 +3522,8 @@
     updateCanvasCard(canvas);
   });
 
-  versionSelect.addEventListener("change", () => {
-    const canvas = activeCanvas();
-    if (!versionSelect.value || versionSelect.value === canvas.src) return;
-    canvas.src = versionSelect.value;
-    persistCanvases();
-    updateCanvasCard(canvas);
-    reloadCanvas(canvas);
-    flash("已切换版本：" + canvas.src);
-  });
+  versionSelect.addEventListener("change", () => switchActiveSrc(versionSelect.value));
+  topHtmlSelect.addEventListener("change", () => switchActiveSrc(topHtmlSelect.value));
 
   document.getElementById("commentFilters").addEventListener("click", (event) => {
     const button = event.target.closest("[data-filter]");
