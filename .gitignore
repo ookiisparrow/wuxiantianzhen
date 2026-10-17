@@ -43,3 +43,6 @@ next-env.d.ts
 # cloud session leftovers
 /uploads
 /agent-tools
+
+# local UI review captures
+/docs/ui-review/

@@ -1,20 +1,42 @@
 <template>
-  <view class="page">
-    <text class="hello">做完就交付</text>
-    <text class="sub">按图解做，每件独立包装，整箱寄仓。提交之后等验收，这一步还不能打款。</text>
-
-    <view v-if="mine.length === 0" class="card">
-      <text class="sub">{{ weaver.name }} 还没有待交付的活。</text>
-      <button class="btn ghost" @click="goPick">去筛选</button>
+  <view class="u-page task-page">
+    <view class="head">
+      <text class="u-h1">做完就交</text>
+      <text class="u-lead">
+        按图解做，包好寄回。合格才算工钱。
+      </text>
     </view>
 
-    <view v-for="task in mine" :key="task.id" class="card">
-      <text class="name">{{ styleOf(task.styleId)?.name }}</text>
-      <text class="sub">{{ task.qty }} 件 · {{ task.due }}前寄到仓库</text>
-      <text class="sub">{{ styleOf(task.styleId)?.diagramNote }}</text>
-      <text v-if="task.status === 'submitted'" class="sub">已提交，等仓库点收。</text>
-      <button v-else class="btn" @click="send(task.id)">交付 {{ task.qty }} 件</button>
+    <view v-if="mine.length === 0" class="u-card empty">
+      <text class="empty-title">{{ weaver.name }}，现在没有活</text>
+      <text class="empty-text">去「接活」看看。有活时会出现在这里。</text>
+      <button class="u-btn-ghost empty-btn" @click="goPick">去接活</button>
     </view>
+
+    <view v-for="task in mine" :key="task.id" class="u-card task-card">
+      <view class="u-between card-head">
+        <text
+          class="u-badge"
+          :class="task.status === 'submitted' ? 'u-badge-amber' : 'u-badge-brand'"
+        >
+          {{ task.status === "submitted" ? "等检查" : "在做" }}
+        </text>
+        <text class="task-meta">{{ task.qty }} 件 · {{ task.due }}前</text>
+      </view>
+
+      <text class="task-name">{{ styleOf(task.styleId)?.name }}</text>
+      <text class="task-note">{{ styleOf(task.styleId)?.diagramNote }}</text>
+
+      <view class="u-hr" />
+
+      <template v-if="task.status === 'submitted'">
+        <text class="task-hint">已交 {{ task.qty }} 件，等检查。</text>
+      </template>
+      <template v-else>
+        <button class="u-btn task-cta" @click="send(task.id)">交 {{ task.qty }} 件</button>
+      </template>
+    </view>
+
     <tab-bar current="/pages/make/make" />
   </view>
 </template>
@@ -35,7 +57,7 @@ const mine = computed(() =>
 
 function send(taskId: string) {
   deliver(taskId);
-  uni.showToast({ title: "已交付，去看这笔钱卡在哪", icon: "none" });
+  uni.showToast({ title: "交了，去看看工钱", icon: "none" });
   uni.redirectTo({ url: "/pages/pay/pay" });
 }
 
@@ -44,47 +66,88 @@ function goPick() {
 }
 </script>
 
-<style>
-page {
-  background: #f3eee4;
-  color: #3a2a22;
+<style scoped>
+.task-page {
+  padding-bottom: calc(246rpx + env(safe-area-inset-bottom));
 }
-.page {
-  padding: 32rpx 32rpx 180rpx;
+
+.head {
+  padding-top: 9rpx;
 }
-.hello {
+
+.head .u-h1 {
+  margin-top: 0;
+}
+
+.head .u-lead {
+  margin-top: 18rpx;
+}
+
+.empty {
+  margin-top: 31rpx;
+  padding: 36rpx;
+}
+
+.empty-title {
   display: block;
-  font-size: 44rpx;
+  font-size: 34rpx;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.empty-text {
+  display: block;
+  margin-top: 11rpx;
+  font-size: 27rpx;
+  line-height: 1.65;
+  color: var(--ink-3);
+}
+
+.empty-btn {
+  margin-top: 27rpx;
+}
+
+.task-card {
+  margin-top: 27rpx;
+  padding: 34rpx;
+}
+
+.card-head {
+  margin-bottom: 20rpx;
+}
+
+.task-meta {
+  font-size: 27rpx;
+  color: var(--ink-3);
+}
+
+.task-name {
+  display: block;
+  font-size: 40rpx;
+  line-height: 1.35;
   font-weight: 650;
 }
-.sub {
+
+.task-note {
   display: block;
-  margin-top: 8rpx;
-  font-size: 26rpx;
-  line-height: 1.6;
-  color: #6d584c;
-}
-.card {
-  margin-top: 24rpx;
-  padding: 28rpx;
-  border-radius: 24rpx;
-  background: #fffdf8;
-}
-.name {
-  display: block;
-  font-size: 36rpx;
-  font-weight: 650;
-}
-.btn {
-  margin-top: 20rpx;
-  background: #8c3e2f;
-  color: #fffdf8;
-  border-radius: 999rpx;
+  margin-top: 11rpx;
   font-size: 28rpx;
+  line-height: 1.65;
+  color: var(--ink-2);
 }
-.ghost {
-  background: transparent;
-  color: #8c3e2f;
-  border: 1px solid #8c3e2f;
+
+.u-hr {
+  margin: 25rpx 0 20rpx;
+}
+
+.task-hint {
+  display: block;
+  font-size: 27rpx;
+  line-height: 1.6;
+  color: var(--ink-3);
+}
+
+.task-cta {
+  margin-top: 20rpx;
 }
 </style>

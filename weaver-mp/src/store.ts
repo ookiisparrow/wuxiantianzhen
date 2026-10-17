@@ -53,8 +53,8 @@ export const styles: Style[] = [
     pieceRate: 18,
     materialCost: 6.5,
     laborMinutes: 90,
-    qcStandard: "两粒果实等高，叶子不翻边，线头不超过 2 毫米。",
-    diagramNote: "图解 v1：花萼 6 针起步，别针座缝死，不用胶水。",
+    qcStandard: "两个果一样高，叶子不卷，线头藏好。",
+    diagramNote: "图解 v1：花萼 6 针起，别针缝死，不用胶水。",
   },
   {
     id: "st-b",
@@ -63,8 +63,8 @@ export const styles: Style[] = [
     pieceRate: 20,
     materialCost: 7,
     laborMinutes: 110,
-    qcStandard: "颗粒均匀，钥匙环开合正常，填充不漏棉。",
-    diagramNote: "图解 v1：颗粒 8 组，叶子三片，环从叶柄穿入。",
+    qcStandard: "颗粒匀，环好开，不漏棉。",
+    diagramNote: "图解 v1：颗粒 8 组，叶子 3 片。",
   },
   {
     id: "st-c",
@@ -73,8 +73,8 @@ export const styles: Style[] = [
     pieceRate: 28,
     materialCost: 8,
     laborMinutes: 150,
-    qcStandard: "花瓣 5 片，花心不歪。未验证前不能复制给别人。",
-    diagramNote: "图解还在打样，只有会做这款的人能接。",
+    qcStandard: "花瓣 5 片，花心不歪。",
+    diagramNote: "图解还没定，只给会做的人。",
   },
 ];
 
@@ -87,7 +87,7 @@ export const weavers: Weaver[] = [
 function seed(): Shop {
   return {
     weaverId: "ZN0004",
-    payouts: [],
+    payouts: [{ id: `pay-${Date.now() - 86400000}`, weaverId: "ZN0004", amount: 108 }],
     tasks: [
       {
         id: "RW-07",
@@ -105,7 +105,7 @@ function seed(): Shop {
         qty: 4,
         due: "10月24日",
         status: "open",
-        note: "件酬更高，一件大约多 20 分钟。",
+        note: "工钱更高，一件多 20 分钟。",
       },
       {
         id: "RW-09",
@@ -115,6 +115,24 @@ function seed(): Shop {
         due: "10月22日",
         status: "open",
         note: "试制款。图解没验证完，不会这款就不要接。",
+      },
+      {
+        id: "RW-04",
+        weaverId: "ZN0004",
+        styleId: "st-a",
+        qty: 6,
+        due: "10月18日",
+        status: "accepted",
+        note: "已检查，等发钱。",
+      },
+      {
+        id: "RW-05",
+        weaverId: "ZN0004",
+        styleId: "st-b",
+        qty: 4,
+        due: "10月18日",
+        status: "accepted",
+        note: "已检查，等发钱。",
       },
       {
         id: "RW-01",
@@ -142,7 +160,11 @@ function load(): Shop {
 export const shop = reactive<Shop>(load());
 
 function save() {
-  uni.setStorageSync(KEY, JSON.parse(JSON.stringify(shop)) as Shop);
+  try {
+    uni.setStorageSync(KEY, JSON.parse(JSON.stringify(shop)) as Shop);
+  } catch {
+    // 有些浏览器（比如 file:// 下的 Safari）不允许本地存储，演示仍应能点下去。
+  }
 }
 
 export function yuan(value: number) {
@@ -179,7 +201,7 @@ export function claim(taskId: string) {
   if (!task || task.status !== "open") return "这单已经被人接了";
   if (!weaver.skills.includes(task.styleId)) return "不会这款";
   if (freeCapacity(weaver) < task.qty) {
-    return `这周还剩 ${freeCapacity(weaver)} 件产能，这单要 ${task.qty} 件`;
+    return `还能做 ${freeCapacity(weaver)} 件，这单要 ${task.qty} 件`;
   }
   task.weaverId = weaver.id;
   task.status = "assigned";

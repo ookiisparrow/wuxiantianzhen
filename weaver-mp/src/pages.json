@@ -1,21 +1,71 @@
 {
   "pages": [
     {
+      "path": "pages/login/login",
+      "style": {
+        "navigationStyle": "custom",
+        "navigationBarTitleText": "登录"
+      }
+    },
+    {
+      "path": "pages/apply/apply",
+      "style": {
+        "navigationBarTitleText": "报名"
+      }
+    },
+    {
+      "path": "pages/apply/quiz",
+      "style": {
+        "navigationBarTitleText": "答题"
+      }
+    },
+    {
+      "path": "pages/apply/portfolio",
+      "style": {
+        "navigationBarTitleText": "作品"
+      }
+    },
+    {
+      "path": "pages/apply/trial",
+      "style": {
+        "navigationBarTitleText": "试做"
+      }
+    },
+    {
+      "path": "pages/apply/chat",
+      "style": {
+        "navigationBarTitleText": "谈合作"
+      }
+    },
+    {
+      "path": "pages/apply/done",
+      "style": {
+        "navigationStyle": "custom",
+        "navigationBarTitleText": "通过"
+      }
+    },
+    {
       "path": "pages/pick/pick",
       "style": {
-        "navigationBarTitleText": "筛选"
+        "navigationBarTitleText": "接活"
       }
     },
     {
       "path": "pages/make/make",
       "style": {
-        "navigationBarTitleText": "交付"
+        "navigationBarTitleText": "做活"
       }
     },
     {
       "path": "pages/pay/pay",
       "style": {
-        "navigationBarTitleText": "结款"
+        "navigationBarTitleText": "工钱"
+      }
+    },
+    {
+      "path": "pages/me/me",
+      "style": {
+        "navigationBarTitleText": "我的"
       }
     }
   ],
