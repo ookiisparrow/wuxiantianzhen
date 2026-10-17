@@ -1581,6 +1581,8 @@
     color: var(--ink-3);
   }
 
+  .canvas-card[hidden] { display: none; }
+
   .canvas-card .phone,
   .canvas-card .sheet-frame { margin: 0 auto; }
   .canvas-card .phone .frame {
@@ -1725,7 +1727,9 @@
   body.sheet-active .phone-only,
   body.board-explore .phone-only,
   body.board-explore .html-switch,
-  body.board-explore #sizes { display: none; }
+  body.board-explore #sizes,
+  body.static-active .phone-only,
+  body.static-active .html-switch { display: none; }
 
   .canvas-actions #deleteCanvas { color: #9a3a26; }
   .canvas-actions button:disabled { opacity: 0.45; cursor: default; }
@@ -2107,6 +2111,9 @@
       note: String(overrides.note || "").slice(0, 160),
       src: String(overrides.src || FRAME_SRC),
       seed: String(overrides.seed || ""),
+      boardId: String(overrides.boardId || "board-main"),
+      static: Boolean(overrides.static),
+      variant: ["a", "b", "c"].includes(String(overrides.variant || "")) ? String(overrides.variant) : "",
       kind: overrides.kind === "sheet" ? "sheet" : "phone",
       sheetWidth: Number(overrides.sheetWidth) || 1440,
       sheetHeight: Number(overrides.sheetHeight) || 1250,
@@ -2144,36 +2151,76 @@
     })()
     || loadArray("wb-comments").length > 0;
 
-  const mappedSavedCanvases = savedCanvases.map((canvas, index) => makeCanvas(index, canvas));
-  const flowSavedCanvases = mappedSavedCanvases.filter((canvas) => canvas.src !== LOGIN_EXPLORE_SRC);
-  const savedOnlyLogin = mappedSavedCanvases.length > 0 && flowSavedCanvases.length === 0;
-  const emptyFlow = hasSavedCanvases && mappedSavedCanvases.length === 0;
-  const isFresh = (!hasSavedCanvases && !hasLegacy) || savedOnlyLogin;
-  const canvases = flowSavedCanvases.length
-    ? flowSavedCanvases
-    : emptyFlow
-      ? []
-      : isFresh
-        ? [
-            makeCanvas(0, {
-              name: "方案 A · 四步清单",
-              note: "四步进度，分开填；每一步只看一件事。",
-              route: "/pages/apply/apply",
-              device: 390,
-              seed: "start",
-              tokens: { ...PRESETS.warm },
-              preset: "warm",
-            }),
-            makeCanvas(1, {
-              name: "方案 B · 对话报名",
-              note: "一条对话走完报名，选项和卡片都在聊天里。",
-              route: "/pages/apply/guide",
-              device: 390,
-              tokens: { ...PRESETS.warm },
-              preset: "warm",
-            }),
-          ]
-        : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice })];
+  const mappedSavedCanvases = savedCanvases.map((canvas, index) => makeCanvas(index, canvas)).map((canvas) => {
+    if (canvas.variant) canvas.boardId = "board-login";
+    else if (canvas.kind !== "sheet") canvas.boardId = canvas.boardId || "board-main";
+    return canvas;
+  });
+  const savedArtboards = mappedSavedCanvases.filter(
+    (canvas) => !(canvas.kind === "sheet" && canvas.src === LOGIN_EXPLORE_SRC),
+  );
+  const mainSaved = savedArtboards.filter((canvas) => canvas.boardId === "board-main" && !canvas.variant);
+  const loginSaved = savedArtboards.filter((canvas) => canvas.boardId === "board-login" && canvas.variant);
+  const emptyFlow = hasSavedCanvases && savedArtboards.length === 0;
+  const isFresh = (!hasSavedCanvases && !hasLegacy)
+    || (hasSavedCanvases && !mainSaved.length && !loginSaved.length);
+  const defaultMain = [
+    makeCanvas(0, {
+      name: "方案 A · 四步清单",
+      note: "四步进度，分开填；每一步只看一件事。",
+      route: "/pages/apply/apply",
+      device: 390,
+      seed: "start",
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+      boardId: "board-main",
+    }),
+    makeCanvas(1, {
+      name: "方案 B · 对话报名",
+      note: "一条对话走完报名，选项和卡片都在聊天里。",
+      route: "/pages/apply/guide",
+      device: 390,
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+      boardId: "board-main",
+    }),
+  ];
+  const mainCanvases = mainSaved.length
+    ? mainSaved
+    : isFresh || loginSaved.length
+      ? defaultMain
+      : emptyFlow
+        ? []
+        : [makeCanvas(0, { name: "方案 A", route: legacyRoute, tokens: legacyTokens, device: legacyDevice, boardId: "board-main" })];
+
+  const LOGIN_VARIANTS = [
+    { variant: "a", name: "A · 一句话", note: "最少阅读：一句价值 + 一个绿色按钮。" },
+    { variant: "b", name: "B · 先看钱", note: "把第一单的件数、工钱、材料摆在登录前。" },
+    { variant: "c", name: "C · 有人带", note: "像微信聊天；得有人真回，不能装在线。" },
+  ];
+  const loginCanvases = LOGIN_VARIANTS.map((spec, index) => {
+    const saved = loginSaved.find((canvas) => canvas.variant === spec.variant);
+    if (saved) {
+      saved.boardId = "board-login";
+      saved.static = true;
+      saved.src = LOGIN_EXPLORE_SRC;
+      saved.kind = "phone";
+      return saved;
+    }
+    return makeCanvas(index, {
+      name: spec.name,
+      note: spec.note,
+      src: LOGIN_EXPLORE_SRC,
+      route: "/pages/login/login",
+      device: 390,
+      tokens: { ...PRESETS.warm },
+      preset: "warm",
+      boardId: "board-login",
+      static: true,
+      variant: spec.variant,
+    });
+  });
+  const canvases = [...mainCanvases, ...loginCanvases];
 
   const seenIds = new Set();
   canvases.forEach((canvas) => {
@@ -2189,25 +2236,30 @@
     }
   })();
 
-  const normalizeBoard = (board, index) => ({
-    id: String(board.id || `board-${index}`),
-    name: String(board.name || (index === 0 ? "筛选 A/B" : "登录页探索")).slice(0, 24),
-    kind: board.kind === "explore" ? "explore" : "flow",
-    src: String(board.src || ""),
-    width: Number(board.width) || 1440,
-    height: Number(board.height) || 1250,
-    note: String(board.note || "").slice(0, 160),
-  });
+  const normalizeBoard = (board, index) => {
+    const loginBoard = board.id === "board-login" || board.src === LOGIN_EXPLORE_SRC;
+    const kind = loginBoard ? "flow" : board.kind === "explore" ? "explore" : "flow";
+    return {
+      id: String(board.id || `board-${index}`),
+      name: String(board.name || (index === 0 ? "筛选 A/B" : "登录页探索")).slice(0, 24),
+      kind,
+      tag: String(board.tag || (loginBoard ? "探索" : kind === "flow" ? "流程" : "探索")),
+      tiled: Boolean(board.tiled) || loginBoard,
+      src: loginBoard ? "" : String(board.src || ""),
+      width: Number(board.width) || 1440,
+      height: Number(board.height) || 1250,
+      note: String(board.note || "").slice(0, 160),
+    };
+  };
   const defaultBoards = [
-    { id: "board-main", name: "筛选 A/B", kind: "flow", note: "四步清单 / 对话报名" },
+    { id: "board-main", name: "筛选 A/B", kind: "flow", tag: "流程", tiled: false, note: "四步清单 / 对话报名" },
     {
       id: "board-login",
       name: "登录页探索",
-      kind: "explore",
-      src: LOGIN_EXPLORE_SRC,
-      width: 1440,
-      height: 1250,
-      note: "A 少读 / B 先看钱 / C 有人带；三屏平铺。",
+      kind: "flow",
+      tag: "探索",
+      tiled: true,
+      note: "A 少读 / B 先看钱 / C 有人带；三块登录画板。",
     },
   ];
   const savedBoards = loadArray("wb-boards");
@@ -2221,10 +2273,10 @@
   let boards = (hasSavedBoards && savedBoards.length ? savedBoards : defaultBoards)
     .map(normalizeBoard)
     .filter((board, index, list) => list.findIndex((item) => item.id === board.id) === index);
-  if (!boards.some((board) => board.kind === "flow")) {
+  if (!boards.some((board) => board.id === "board-main")) {
     boards.unshift(normalizeBoard(defaultBoards[0], 0));
   }
-  if (!boards.some((board) => board.src === LOGIN_EXPLORE_SRC)) {
+  if (!boards.some((board) => board.id === "board-login")) {
     boards.push(normalizeBoard(defaultBoards[1], 1));
   }
   const savedActiveBoard = (() => {
@@ -2234,16 +2286,22 @@
       return "";
     }
   })();
-  const exploreBoard = boards.find((board) => board.src === LOGIN_EXPLORE_SRC)
-    || boards.find((board) => board.kind === "explore")
-    || boards[0];
+  const loginBoard = boards.find((board) => board.id === "board-login") || boards[1] || boards[0];
   const activeBoardId = boards.some((board) => board.id === savedActiveBoard)
     ? savedActiveBoard
-    : exploreBoard.id;
+    : loginBoard.id;
+  const initialBoard = boards.find((board) => board.id === activeBoardId) || boards[0];
   saveJSON("wb-boards", boards);
   try {
     localStorage.setItem("wb-active-board", activeBoardId);
   } catch {}
+
+  const activeInitial = canvases.filter((canvas) => canvas.boardId === activeBoardId);
+  const initialActiveId = activeInitial.some((canvas) => canvas.id === savedActive)
+    ? savedActive
+    : activeInitial.length
+      ? activeInitial[0].id
+      : "";
 
   const flowIds = new Set(canvases.map((canvas) => canvas.id));
   const initialComments = loadArray("wb-comments")
@@ -2268,13 +2326,9 @@
     canvases,
     boards,
     activeBoardId,
-    activeId: canvases.some((canvas) => canvas.id === savedActive)
-      ? savedActive
-      : canvases.length
-        ? canvases[0].id
-        : "",
+    activeId: initialActiveId,
     comments: initialComments,
-    board: readFlag("wb-board") || isFresh,
+    board: initialBoard ? Boolean(initialBoard.tiled) : true,
     sync: readFlag("wb-sync"),
     leftCollapsed: readFlag("wb-left-collapsed"),
     rightCollapsed: readFlag("wb-right-collapsed"),
@@ -2287,8 +2341,13 @@
 
   persistCanvases();
 
+  function currentCanvases() {
+    return state.canvases.filter((canvas) => canvas.boardId === state.activeBoardId);
+  }
+
   function activeCanvas() {
-    return state.canvases.find((canvas) => canvas.id === state.activeId) || state.canvases[0] || null;
+    const list = currentCanvases();
+    return list.find((canvas) => canvas.id === state.activeId) || list[0] || null;
   }
 
   function canvasById(id) {
@@ -2532,7 +2591,8 @@
   function canvasUrl(canvas, bust = false) {
     const separator = canvas.src.includes("?") ? "&" : "?";
     const seed = encodeSeed(buildState(canvas.route, canvas));
-    return `${canvas.src}${separator}wb=${encodeURIComponent(canvas.id)}&seed=${seed}${bust ? "&review=" + Date.now() : ""}#${canvas.route}`;
+    const variant = canvas.variant ? `&variant=${encodeURIComponent(canvas.variant)}` : "";
+    return `${canvas.src}${separator}wb=${encodeURIComponent(canvas.id)}&seed=${seed}${variant}${bust ? "&review=" + Date.now() : ""}#${canvas.route}`;
   }
 
   /* ---------------- 画板 DOM ---------------- */
@@ -2567,6 +2627,15 @@
 
   function onFrameLoad(canvas, card) {
     const iframe = card.querySelector("iframe");
+    if (canvas.static) {
+      iframe.dataset.loading = "0";
+      const status = card.querySelector(".canvas-status");
+      if (status) status.hidden = true;
+      banner.hidden = true;
+      updateLayers();
+      fitCanvases();
+      return;
+    }
     if (canvas.kind === "sheet") {
       iframe.dataset.loading = "0";
       const status = card.querySelector(".canvas-status");
@@ -2646,6 +2715,7 @@
     const isSheet = canvas.kind === "sheet";
     card.className = "canvas-card" + (canvas.id === state.activeId ? " active" : "");
     card.dataset.canvasId = canvas.id;
+    card.dataset.boardId = canvas.boardId || "board-main";
     card.innerHTML = `
       <header class="canvas-card-head">
         <button class="canvas-pick" data-activate="${canvas.id}" title="设为当前画板">
@@ -2684,7 +2754,11 @@
     bindCommentLayer(card, canvas);
     card.querySelector("[data-open]").addEventListener("click", (event) => {
       event.stopPropagation();
-      window.open(isSheet ? canvas.src : canvas.src + "#" + canvas.route, "_blank", "noopener");
+      window.open(
+        isSheet ? canvas.src : canvas.static ? canvas.src + "?variant=" + encodeURIComponent(canvas.variant) : canvas.src + "#" + canvas.route,
+        "_blank",
+        "noopener",
+      );
     });
     card.querySelector("[data-delete]").addEventListener("click", (event) => {
       event.stopPropagation();
@@ -2714,12 +2788,15 @@
     const foot = card.querySelectorAll(".canvas-foot span");
     foot[0].textContent = isSheet
       ? canvas.sheetWidth + "px · 探索板"
-      : canvas.device + "px · " + presetLabel(canvas);
+      : canvas.static
+        ? canvas.device + "px · 静态稿"
+        : canvas.device + "px · " + presetLabel(canvas);
     foot[1].textContent = canvas.src;
     const screen = card.querySelector(".canvas-screen");
     screen.style.width = (isSheet ? canvas.sheetWidth : canvas.device + 20) + "px";
     screen.style.height = (isSheet ? canvas.sheetHeight : 864) + "px";
     card.title = isSheet ? canvas.src : canvas.route;
+    card.hidden = canvas.boardId !== state.activeBoardId;
     card.classList.toggle("active", canvas.id === state.activeId);
   }
 
@@ -2734,7 +2811,7 @@
 
   function renderTabs() {
     tabsEl.innerHTML = "";
-    state.canvases.forEach((canvas) => {
+    currentCanvases().forEach((canvas) => {
       const count = state.comments.filter((comment) => comment.canvasId === canvas.id && !comment.resolved).length;
       const button = document.createElement("button");
       button.className = "canvas-tab" + (canvas.id === state.activeId ? " on" : "");
@@ -2762,13 +2839,20 @@
     state.canvases.forEach((canvas) => {
       const card = cardFor(canvas.id);
       if (!card) return;
+      const current = canvas.boardId === state.activeBoardId;
+      card.hidden = !current;
       const active = canvas.id === state.activeId;
       card.classList.toggle("active", active);
       const iframe = card.querySelector("iframe");
       const loading = iframe.dataset.loading !== "0";
       const layer = card.querySelector(".comment-layer");
-      layer.hidden = !(state.commentMode && active) || loading;
       const shield = card.querySelector(".canvas-shield");
+      if (!current) {
+        layer.hidden = true;
+        shield.hidden = true;
+        return;
+      }
+      layer.hidden = !(state.commentMode && active) || loading;
       shield.hidden = !state.board || active;
     });
     renderPins();
@@ -2779,8 +2863,11 @@
     tabs.innerHTML = state.boards
       .map((board) => {
         const on = board.id === state.activeBoardId ? " on" : "";
-        const kind = board.kind === "explore" ? "探索" : "流程";
-        const extra = board.kind === "flow" ? ` title="画布：${escapeHtml(board.name)}；${state.canvases.length} 块手机画板"` : ` title="画布：${escapeHtml(board.name)}；整张探索板"`;
+        const kind = board.tag || (board.kind === "explore" ? "探索" : "流程");
+        const count = state.canvases.filter((canvas) => canvas.boardId === board.id).length;
+        const extra = board.kind === "flow"
+          ? ` title="画布：${escapeHtml(board.name)}；${count} 块手机画板"`
+          : ` title="画布：${escapeHtml(board.name)}；整张探索板"`;
         return `<button class="board-tab${on}" data-board-id="${board.id}"${extra}>
           <span class="board-kind">${kind}</span>${escapeHtml(board.name)}
         </button>`;
@@ -2797,8 +2884,19 @@
     if (!board) return;
     if (state.commentMode) setCommentMode(false);
     clearSelection();
+    const previous = activeBoard();
+    if (previous && state.activeId) previous.activeCanvasId = state.activeId;
     state.activeBoardId = id;
+    const nextCanvases = state.canvases.filter((canvas) => canvas.boardId === id);
+    state.activeId = nextCanvases.some((canvas) => canvas.id === board.activeCanvasId)
+      ? board.activeCanvasId
+      : nextCanvases.length
+        ? nextCanvases[0].id
+        : "";
+    state.board = Boolean(board.tiled);
+    saveBoards();
     persistActiveBoard();
+    persistCanvases();
     applyBoardView();
     flash(`切到「${board.name}」`);
   }
@@ -2848,7 +2946,7 @@
     document.getElementById("canvasBar").hidden = explore;
     document.getElementById("exploreBoard").hidden = !explore;
     document.getElementById("board").hidden = explore;
-    document.getElementById("boardEmpty").hidden = explore || state.canvases.length > 0;
+    document.getElementById("boardEmpty").hidden = explore || currentCanvases().length > 0;
     const commentToggle = document.getElementById("commentToggle");
     const miniComment = document.getElementById("miniComment");
     commentToggle.disabled = explore;
@@ -2890,13 +2988,13 @@
       ? (sheetActive ? "只看这张探索板" : "切回单部手机模拟")
       : "平铺所有画板，做设计探索";
     button.classList.toggle("on", state.board);
-    button.disabled = state.canvases.length === 0;
+    button.disabled = currentCanvases().length === 0;
     const sync = document.getElementById("syncToggle");
     sync.classList.toggle("on", state.sync);
     sync.setAttribute("aria-pressed", String(state.sync));
-    sync.disabled = state.canvases.length === 0;
+    sync.disabled = currentCanvases().length === 0;
     const empty = document.getElementById("boardEmpty");
-    if (empty) empty.hidden = state.canvases.length > 0;
+    if (empty) empty.hidden = currentCanvases().length > 0;
     updateLayers();
     fitCanvases();
   }
@@ -2925,10 +3023,11 @@
     const height = canvasEl.clientHeight;
     const width = canvasEl.clientWidth || 900;
     if (!height) return;
-    const phoneCount = state.canvases.filter((canvas) => canvas.kind !== "sheet").length;
+    const list = currentCanvases();
+    const phoneCount = list.filter((canvas) => canvas.kind !== "sheet").length;
     const perRow = phoneCount >= 3 && width >= 760 ? 3 : 2;
     const maxPhoneCard = (width - 40 - 22 * (perRow - 1)) / perRow;
-    state.canvases.forEach((canvas) => {
+    list.forEach((canvas) => {
       const card = cardFor(canvas.id);
       if (!card) return;
       const screen = card.querySelector(".canvas-screen");
@@ -2973,11 +3072,14 @@
   }
 
   function loadScreeningAB() {
-    if (state.canvases.length > MAX_CANVASES - 2) {
+    const board = state.boards.find((item) => item.id === "board-main") || state.boards[0];
+    if (!board) return;
+    const boardCanvases = state.canvases.filter((canvas) => canvas.boardId === board.id);
+    if (boardCanvases.length > MAX_CANVASES - 2) {
       flash(`最多 ${MAX_CANVASES} 个画板，先删几个`);
       return;
     }
-    const index = state.canvases.length;
+    const index = boardCanvases.length;
     const a = makeCanvas(index, {
       name: "方案 A · 四步清单",
       note: "四步进度，分开填；每一步只看一件事。",
@@ -2987,6 +3089,7 @@
       src: FRAME_SRC,
       tokens: { ...PRESETS.warm },
       preset: "warm",
+      boardId: board.id,
     });
     const b = makeCanvas(index + 1, {
       name: "方案 B · 对话报名",
@@ -2996,31 +3099,28 @@
       src: FRAME_SRC,
       tokens: { ...PRESETS.warm },
       preset: "warm",
+      boardId: board.id,
     });
+    const previous = activeBoard();
+    if (previous && state.activeId) previous.activeCanvasId = state.activeId;
     state.canvases.push(a, b);
+    state.activeBoardId = board.id;
     state.activeId = a.id;
     state.board = true;
+    board.tiled = true;
     state.sync = false;
     persistCanvases();
+    saveBoards();
+    persistActiveBoard();
     persistMode();
     appendCanvasCard(a);
     appendCanvasCard(b);
-    renderTabs();
-    renderInspector();
-    renderTokens();
-    updateActive();
-    renderComments();
-    applyBoardMode();
-    applyLayout();
-    fitCanvases();
-    scrollActiveTab();
-    const firstCard = cardFor(a.id);
-    if (firstCard) firstCard.scrollIntoView({ block: "nearest", inline: "center" });
+    applyBoardView();
     flash("已载入筛选 A/B");
   }
 
   function addCanvas(copy = false) {
-    if (state.canvases.length >= MAX_CANVASES) {
+    if (currentCanvases().length >= MAX_CANVASES) {
       flash(`最多 ${MAX_CANVASES} 个画板`);
       return;
     }
@@ -3029,7 +3129,7 @@
       flash("先新建一块画板");
       return;
     }
-    const index = state.canvases.length;
+    const index = currentCanvases().length;
     const letter = String.fromCharCode(65 + (index % 26));
     const sourceDevice = source ? source.device : 390;
     const sourceTokens = source ? { ...source.tokens } : { ...PRESETS.warm };
@@ -3046,6 +3146,9 @@
           kind: source.kind,
           sheetWidth: source.sheetWidth,
           sheetHeight: source.sheetHeight,
+          boardId: state.activeBoardId,
+          static: source.static,
+          variant: source.variant,
           route: sourceRoute,
           device: sourceDevice,
           tokens: sourceTokens,
@@ -3056,14 +3159,18 @@
           route: "/pages/login/login",
           device: sourceDevice,
           src: FRAME_SRC,
+          boardId: state.activeBoardId,
           tokens: { ...PRESETS.warm },
           preset: "warm",
         });
     state.canvases.push(canvas);
     state.activeId = canvas.id;
-    state.board = state.canvases.length > 1;
+    state.board = currentCanvases().length > 1;
+    const board = activeBoard();
+    if (board) board.tiled = state.board;
     state.sync = false;
     persistCanvases();
+    saveBoards();
     persistMode();
     appendCanvasCard(canvas);
     renderTabs();
@@ -3080,14 +3187,17 @@
 
   function deleteCanvas(id = state.activeId) {
     const canvas = canvasById(id);
-    if (!canvas) return;
+    if (!canvas || canvas.boardId !== state.activeBoardId) return;
     const active = canvas.id === state.activeId;
-    const index = state.canvases.indexOf(canvas);
-    state.canvases.splice(index, 1);
+    const list = currentCanvases();
+    const index = list.indexOf(canvas);
+    if (index < 0) return;
+    state.canvases.splice(state.canvases.indexOf(canvas), 1);
     state.comments = state.comments.filter((comment) => comment.canvasId !== canvas.id);
     if (active) {
-      state.activeId = state.canvases.length
-        ? state.canvases[Math.min(index, state.canvases.length - 1)].id
+      const remaining = currentCanvases();
+      state.activeId = remaining.length
+        ? remaining[Math.min(index, remaining.length - 1)].id
         : "";
     }
     try {
@@ -3099,11 +3209,21 @@
     persistCanvases();
     const card = cardFor(canvas.id);
     if (card) card.remove();
-    if (!state.canvases.length) {
+    const remaining = currentCanvases();
+    const board = activeBoard();
+    if (!remaining.length) {
       state.board = false;
       state.sync = false;
+      if (board) board.tiled = false;
+      saveBoards();
+      persistMode();
+    } else if (remaining.length === 1 && board) {
+      board.tiled = false;
+      state.board = false;
+      saveBoards();
       persistMode();
     }
+    renderBoardTabs();
     renderTabs();
     renderInspector();
     renderTokens();
@@ -3111,11 +3231,11 @@
     renderComments();
     applyBoardMode();
     scrollActiveTab();
-    if (state.board && state.canvases.length) {
+    if (state.board && remaining.length) {
       const nextCard = cardFor(state.activeId);
       if (nextCard) nextCard.scrollIntoView({ block: "nearest", inline: "center" });
     }
-    flash(state.canvases.length ? "画板已删除" : "画板已删除，可以新建一块");
+    flash(remaining.length ? "画板已删除" : "画板已删除，可以新建一块");
   }
 
   function askDelete(id) {
@@ -3193,8 +3313,24 @@
       updateBadges();
       return;
     }
+    if (canvas.static) {
+      document.body.classList.remove("sheet-active");
+      document.body.classList.add("static-active");
+      document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
+      document.getElementById("screenName").textContent = canvas.name;
+      document.getElementById("currentName").textContent = canvas.name;
+      document.getElementById("routeLabel").textContent = "静态画板";
+      document.getElementById("screenRoute").textContent = "登录页 · " + canvas.variant.toUpperCase();
+      document.querySelectorAll("#sizes button").forEach((button) => {
+        button.disabled = true;
+        button.classList.toggle("on", Number(button.dataset.size) === canvas.device);
+      });
+      updateBadges();
+      return;
+    }
     if (canvas.kind === "sheet") {
       document.body.classList.add("sheet-active");
+      document.body.classList.remove("static-active");
       document.querySelectorAll(".nav-item").forEach((item) => item.classList.remove("on"));
       document.getElementById("screenName").textContent = canvas.name;
       document.getElementById("currentName").textContent = canvas.name;
@@ -3254,8 +3390,8 @@
       flash("先新建一块画板");
       return;
     }
-    if (active.kind === "sheet") {
-      flash("探索板是整张设计稿，用标签切换");
+    if (active.kind === "sheet" || active.static) {
+      flash("这块是静态登录稿，没有屏幕导航");
       return;
     }
     clearSelection();
@@ -3310,12 +3446,15 @@
     nameInput.value = canvas.name;
     noteInput.value = canvas.note;
     const isSheet = canvas.kind === "sheet";
-    versionSelect.disabled = isSheet;
-    topHtmlSelect.disabled = isSheet;
+    const isStatic = Boolean(canvas.static);
+    versionSelect.disabled = isSheet || isStatic;
+    topHtmlSelect.disabled = isSheet || isStatic;
     canvasMeta.textContent = isSheet
       ? canvas.sheetWidth + "px · 探索板"
-      : canvas.device + "px · " + presetLabel(canvas);
-    document.querySelectorAll("#sizes button").forEach((button) => { button.disabled = isSheet; });
+      : isStatic
+        ? canvas.device + "px · 静态稿"
+        : canvas.device + "px · " + presetLabel(canvas);
+    document.querySelectorAll("#sizes button").forEach((button) => { button.disabled = isSheet || isStatic; });
     renderVersionOptions();
   }
 
@@ -3350,6 +3489,12 @@
       topHtmlSelect.innerHTML = "";
       return;
     }
+    if (canvas.static) {
+      const source = `<option value="${escapeHtml(canvas.src)}" selected>${escapeHtml(canvas.src)}</option>`;
+      versionSelect.innerHTML = source;
+      topHtmlSelect.innerHTML = source;
+      return;
+    }
     if (!versions.some((version) => version.file === canvas.src)) {
       versions.push({ file: canvas.src, label: canvas.src });
     }
@@ -3360,7 +3505,7 @@
   function switchActiveSrc(file) {
     if (isExploreBoard()) return;
     const canvas = activeCanvas();
-    if (!canvas || !file || file === canvas.src) return;
+    if (!canvas || canvas.static || !file || file === canvas.src) return;
     canvas.src = file;
     persistCanvases();
     updateCanvasCard(canvas);
@@ -3458,8 +3603,9 @@
           applyBoardView();
         }
       }
+      const targetBoard = activeBoard();
       const source = activeCanvas();
-      const canvas = makeCanvas(state.canvases.length, {
+      const canvas = makeCanvas(currentCanvases().length, {
         name: label,
         note: "新 HTML 画板，做设计探索。",
         src: data.file,
@@ -3468,12 +3614,15 @@
         device: source ? source.device : 390,
         tokens: source ? { ...source.tokens } : { ...PRESETS.warm },
         preset: source ? source.preset : "warm",
+        boardId: targetBoard ? targetBoard.id : "board-main",
       });
       state.canvases.push(canvas);
       state.activeId = canvas.id;
-      state.board = state.canvases.length > 1;
+      state.board = currentCanvases().length > 1;
+      if (targetBoard) targetBoard.tiled = state.board;
       state.sync = false;
       persistCanvases();
+      saveBoards();
       persistMode();
       appendCanvasCard(canvas);
       state.canvases.forEach((item) => {
@@ -3546,15 +3695,16 @@
     const canvas = activeCanvas();
     const explore = isExploreBoard();
     const isSheet = Boolean(canvas) && canvas.kind === "sheet";
+    const isStatic = Boolean(canvas) && Boolean(canvas.static);
     document.querySelectorAll("[data-token]").forEach((input) => {
-      input.disabled = !canvas || isSheet || explore;
+      input.disabled = !canvas || isSheet || explore || isStatic;
       if (canvas) input.value = canvas.tokens[input.dataset.token];
     });
     document.querySelectorAll("[data-preset]").forEach((button) => {
-      button.disabled = !canvas || isSheet || explore;
-      button.classList.toggle("on", Boolean(canvas) && !isSheet && !explore && button.dataset.preset === canvas.preset);
+      button.disabled = !canvas || isSheet || explore || isStatic;
+      button.classList.toggle("on", Boolean(canvas) && !isSheet && !explore && !isStatic && button.dataset.preset === canvas.preset);
     });
-    if (!canvas || isSheet || explore) {
+    if (!canvas || isSheet || explore || isStatic) {
       ["brand", "ink", "paper", "card"].forEach((key) => {
         const label = document.getElementById("hex-" + key);
         if (label) label.textContent = "—";
@@ -3577,7 +3727,7 @@
 
   function renderChecks() {
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) {
+    if (!canvas || canvas.kind === "sheet" || canvas.static || isExploreBoard()) {
       document.getElementById("checks").innerHTML = "";
       return;
     }
@@ -3605,7 +3755,7 @@
 
   function applyPreset(name) {
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) return;
+    if (!canvas || canvas.kind === "sheet" || canvas.static || isExploreBoard()) return;
     canvas.preset = name;
     canvas.tokens = { ...PRESETS[name] };
     persistCanvases();
@@ -4213,7 +4363,11 @@
       flash("先新建一块画板");
       return;
     }
-    window.open(canvas.kind === "sheet" ? canvas.src : canvas.src + "#" + canvas.route, "_blank", "noopener");
+    window.open(
+      canvas.kind === "sheet" ? canvas.src : canvas.static ? canvas.src + "?variant=" + encodeURIComponent(canvas.variant) : canvas.src + "#" + canvas.route,
+      "_blank",
+      "noopener",
+    );
   });
 
   document.getElementById("resetData").addEventListener("click", () => {
@@ -4245,7 +4399,7 @@
     const input = event.target.closest("[data-token]");
     if (!input) return;
     const canvas = activeCanvas();
-    if (!canvas || canvas.kind === "sheet" || isExploreBoard()) return;
+    if (!canvas || canvas.kind === "sheet" || canvas.static || isExploreBoard()) return;
     canvas.tokens[input.dataset.token] = input.value;
     canvas.preset = "";
     persistCanvases();
@@ -4311,6 +4465,11 @@
 
   document.getElementById("toggleBoard").addEventListener("click", () => {
     state.board = !state.board;
+    const board = activeBoard();
+    if (board) {
+      board.tiled = state.board;
+      saveBoards();
+    }
     if (state.board && state.commentMode) setCommentMode(false);
     persistMode();
     applyBoardMode();
@@ -4410,8 +4569,8 @@
   window.addEventListener("resize", fitCanvases);
 
   setInterval(() => {
-    state.canvases.forEach((canvas) => {
-      if (canvas.kind === "sheet") return;
+    currentCanvases().forEach((canvas) => {
+      if (canvas.kind === "sheet" || canvas.static) return;
       const iframe = frameFor(canvas.id);
       if (!iframe || iframe.dataset.loading !== "0") return;
       const hash = frameHash(iframe);

@@ -35,7 +35,7 @@ npm run dev:mp-weixin
 
 ## 设计工作台
 
-`design/` 里是一个本地设计工作台，分两级：**画布 Board → 画板 Artboard**。流程画布里每块画板是一部能点的手机，各有独立 token、屏幕和 HTML，可平铺做 A/B；探索画布里是一整张 HTML，一页平铺多个方案，不套手机框。两侧栏可收窄，收窄后仍能切屏和发评论。
+`design/` 里是一个本地设计工作台，分两级：**画布 Board → 画板 Artboard**。流程画布里每块画板是一部能点的手机，各有独立 token、屏幕和 HTML，可平铺做 A/B；探索画布里可以放三块并排的登录 artboard（登录页），也可以放一整张宽幅 HTML（sheet）。两侧栏可收窄，收窄后仍能切屏和发评论。
 
 ```bash
 cd design

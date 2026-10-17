@@ -3,9 +3,6 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta name="wb-artboard" content="sheet" />
-<meta name="wb-width" content="1440" />
-<meta name="wb-height" content="1250" />
 <title>登录页 · 三个方向</title>
 <style>
   :root {
@@ -638,6 +635,32 @@
     text-align: right;
   }
 
+  /* 工作台单方案模式：?variant=a|b|c，只显示一块 390×844 登录屏 */
+  body.single {
+    width: 390px;
+    height: 844px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--paper);
+    background-image: none;
+  }
+
+  body.single .board { max-width: none; margin: 0; }
+  body.single .board-head,
+  body.single .board-foot,
+  body.single .legend { display: none; }
+  body.single .grid { display: block; margin: 0; }
+  body.single .variant { display: none; }
+  body.single .variant[data-variant] { display: block; }
+  body.single .variant[hidden] { display: none; }
+  body.single .variant-head { display: none; }
+  body.single .screen {
+    width: 390px;
+    height: 844px;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
   @media (max-width: 1320px) {
     .grid { grid-template-columns: repeat(2, 390px); }
     .board-head h1 { font-size: 36px; }
@@ -678,7 +701,7 @@
 
     <div class="grid">
       <!-- A -->
-      <article class="variant">
+      <article class="variant" data-variant="a">
         <div class="variant-head">
           <span class="variant-id">A</span>
           <div>
@@ -720,7 +743,7 @@
       </article>
 
       <!-- B -->
-      <article class="variant">
+      <article class="variant" data-variant="b">
         <div class="variant-head">
           <span class="variant-id">B</span>
           <div>
@@ -788,7 +811,7 @@
       </article>
 
       <!-- C -->
-      <article class="variant">
+      <article class="variant" data-variant="c">
         <div class="variant-head">
           <span class="variant-id">C</span>
           <div>
@@ -856,5 +879,15 @@
       </div>
     </footer>
   </main>
+  <script>
+    (() => {
+      const variant = new URLSearchParams(location.search).get("variant");
+      if (!["a", "b", "c"].includes(variant)) return;
+      document.body.classList.add("single");
+      document.querySelectorAll(".variant").forEach((item) => {
+        item.hidden = item.dataset.variant !== variant;
+      });
+    })();
+  </script>
 </body>
 </html>
