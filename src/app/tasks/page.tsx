@@ -211,7 +211,7 @@ function TasksBody() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      {weaver?.name}
+                      {task.status === "open" ? "待接单" : weaver?.name}
                       <div className="text-xs text-muted-foreground">{style?.name}</div>
                     </TableCell>
                     <TableCell>

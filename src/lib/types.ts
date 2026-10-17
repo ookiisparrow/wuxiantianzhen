@@ -1,6 +1,6 @@
 export type StyleTier = "traffic" | "diff" | "trial";
 export type WeaverStatus = "active" | "paused";
-export type TaskStatus = "assigned" | "submitted" | "rework" | "accepted";
+export type TaskStatus = "open" | "assigned" | "submitted" | "rework" | "accepted";
 export type OrderStatus = "paid" | "shipped" | "confirmed" | "refunded";
 
 export interface Style {
@@ -121,7 +121,9 @@ export type Action =
         note: string;
       };
     }
+  | { type: "claimTask"; taskId: string; weaverId: string }
   | { type: "submitTask"; taskId: string; submittedQty: number }
+  | { type: "advanceSubmitted"; taskId: string }
   | {
       type: "acceptTask";
       taskId: string;

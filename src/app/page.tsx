@@ -51,6 +51,26 @@ function OverviewBody() {
       <Card className="border-primary/20 bg-primary/5 shadow-none">
         <CardHeader className="gap-2">
           <p className="text-xs font-medium tracking-[0.16em] text-primary uppercase">
+            这一步由你来当织女
+          </p>
+          <CardTitle className="font-heading text-2xl">筛选、接单、交付、结款</CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <p className="max-w-xl text-sm leading-6 text-muted-foreground">
+            默认扮演阿南。她会做小樱桃和草莓钥匙扣，这周还没有活。先比较件酬和工时，接一单，做完提交，再看这笔钱什么时候能发。
+          </p>
+          <Button asChild>
+            <Link href="/play">
+              开始扮演
+              <ArrowRight data-icon="inline-end" />
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+
+      <Card className="shadow-none">
+        <CardHeader className="gap-2">
+          <p className="text-xs font-medium tracking-[0.16em] text-primary uppercase">
             现在最该做的一步
           </p>
           <CardTitle className="font-heading text-2xl">{action.title}</CardTitle>

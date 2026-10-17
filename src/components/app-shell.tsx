@@ -11,6 +11,7 @@ import {
   Menu,
   Package,
   Shirt,
+  Sparkles,
   Users,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -18,6 +19,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 
 const links = [
+  { href: "/play", label: "我是织女", icon: Sparkles },
   { href: "/", label: "总览", icon: LayoutDashboard },
   { href: "/styles", label: "款式", icon: Shirt },
   { href: "/weavers", label: "织女", icon: Users },
@@ -59,7 +61,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <Separator className="my-4" />
         <NavLinks />
         <p className="mt-auto pt-6 text-xs leading-5 text-muted-foreground">
-          第一期只服务负责人。织女端和小程序以后再拆，不先做第二套录入。
+          现在先走织女这一遍：筛选、接单、交付、结款。仓库和抖音仍由负责人看。
         </p>
       </aside>
 

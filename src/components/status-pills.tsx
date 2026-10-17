@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import type { OrderStatus, StyleTier, TaskStatus, WeaverStatus } from "@/lib/types";
 
 const taskLabel: Record<TaskStatus, string> = {
+  open: "可接",
   assigned: "制作中",
   submitted: "待验收",
   rework: "返工",
@@ -23,7 +24,11 @@ const tierLabel: Record<StyleTier, string> = {
 
 export function TaskStatusBadge({ status }: { status: TaskStatus }) {
   const variant =
-    status === "submitted" || status === "rework" ? "destructive" : "secondary";
+    status === "submitted" || status === "rework"
+      ? "destructive"
+      : status === "open"
+        ? "outline"
+        : "secondary";
   return <Badge variant={variant}>{taskLabel[status]}</Badge>;
 }
 

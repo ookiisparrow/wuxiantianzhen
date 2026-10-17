@@ -11,10 +11,10 @@ import {
 } from "react";
 import { todayIso } from "@/lib/format";
 import { createSeedState } from "@/lib/seed";
-import { pickBatch, styleById, weaverLedgers } from "@/lib/selectors";
+import { pickBatch, styleById, suggestQty, weaverLedgers } from "@/lib/selectors";
 import type { Action, AppState, Task } from "@/lib/types";
 
-const STORAGE_KEY = "gouzhi-ops-v1";
+const STORAGE_KEY = "gouzhi-ops-v2";
 
 function stamp() {
   return new Date().toISOString();
@@ -91,6 +91,27 @@ function reducer(state: AppState, action: Action): AppState {
           counters: { ...state.counters, task: state.counters.task + 1 },
         },
         `已把 ${style?.name ?? "款式"} ${action.input.promisedQty} 件分配给 ${weaver?.name ?? "织女"}，承诺 ${action.input.dueDate} 前交付。`,
+      );
+    }
+    case "claimTask": {
+      const task = state.tasks.find((item) => item.id === action.taskId);
+      const weaver = state.weavers.find((item) => item.id === action.weaverId);
+      if (!task || task.status !== "open" || !weaver || weaver.status !== "active") {
+        return state;
+      }
+      if (!weaver.skills.includes(task.styleId)) return state;
+      if (suggestQty(weaver, state) < task.promisedQty) return state;
+      const style = styleById(state, task.styleId);
+      return pushActivity(
+        {
+          ...state,
+          tasks: state.tasks.map((item) =>
+            item.id === task.id
+              ? { ...item, weaverId: weaver.id, status: "assigned" as const }
+              : item,
+          ),
+        },
+        `${weaver.name} 接了 ${style?.name ?? "款式"} ${task.promisedQty} 件，承诺 ${task.dueDate} 前交付。`,
       );
     }
     case "submitTask": {
@@ -262,6 +283,52 @@ function reducer(state: AppState, action: Action): AppState {
         order.status === "confirmed"
           ? `${order.platformOrderId} 已退款并回库。对应件酬从可发放扣回；若已发放，下期抵扣。`
           : `${order.platformOrderId} 已退款，库存回到批次 ${order.batchId}。报酬仍按入库应付，不按未成交单发放。`,
+      );
+    }
+    case "advanceSubmitted": {
+      const task = state.tasks.find((item) => item.id === action.taskId);
+      if (!task || task.status !== "submitted" || !task.weaverId) return state;
+      const accepted = reducer(state, {
+        type: "acceptTask",
+        taskId: task.id,
+        passedQty: task.submittedQty,
+        failedQty: 0,
+        inboundFreight: 12,
+      });
+      const batch = accepted.batches.find(
+        (item) => item.taskId === task.id && item.availableQty >= task.submittedQty,
+      );
+      if (!batch) return accepted;
+      const style = styleById(accepted, task.styleId);
+      const qty = task.submittedQty;
+      const sell = (style?.sellPrice ?? 0) * qty;
+      return pushActivity(
+        {
+          ...accepted,
+          orders: [
+            {
+              id: `ord-${accepted.counters.order}`,
+              platformOrderId: `DY-DEMO-${task.id.slice(-2)}`,
+              styleId: task.styleId,
+              batchId: batch.id,
+              weaverId: task.weaverId,
+              qty,
+              paidAmount: Number(sell.toFixed(2)),
+              platformFee: Number((sell * 0.05).toFixed(2)),
+              outboundFreight: 6 * qty,
+              status: "confirmed",
+              createdAt: stamp(),
+            },
+            ...accepted.orders,
+          ],
+          batches: accepted.batches.map((item) =>
+            item.id === batch.id
+              ? { ...item, availableQty: item.availableQty - qty }
+              : item,
+          ),
+          counters: { ...accepted.counters, order: accepted.counters.order + 1 },
+        },
+        `演示后续：${task.id} 仓库验收通过，${qty} 件已确认收货，件酬可以发放。`,
       );
     }
     case "payoutWeaver": {
