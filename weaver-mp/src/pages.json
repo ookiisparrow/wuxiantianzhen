@@ -1,0 +1,28 @@
+{
+  "pages": [
+    {
+      "path": "pages/pick/pick",
+      "style": {
+        "navigationBarTitleText": "筛选"
+      }
+    },
+    {
+      "path": "pages/make/make",
+      "style": {
+        "navigationBarTitleText": "交付"
+      }
+    },
+    {
+      "path": "pages/pay/pay",
+      "style": {
+        "navigationBarTitleText": "结款"
+      }
+    }
+  ],
+  "globalStyle": {
+    "navigationBarTextStyle": "black",
+    "navigationBarTitleText": "钩织",
+    "navigationBarBackgroundColor": "#F3EEE4",
+    "backgroundColor": "#F3EEE4"
+  }
+}
