@@ -804,16 +804,14 @@ const SCREENS = [
   { id: "phone_fallback", label: "0-a 补绑手机（拒绝授权兜底）", macro: 0, sub: 0.50, stage: "fallback" },
   { id: "addr_fallback",  label: "0-b 补填地址（拒绝定位兜底）", macro: 0, sub: 0.65, stage: "fallback" },
   { id: "deposit_notice", label: "1. 200元保证金说明（点选直进）", macro: 0, sub: 1.00, stage: "deposit_ack" },
-  { id: "aes",              label: "2-1 审美标准测试（10题·点即进）", macro: 1, sub: 0.25, stage: "aes_10" },
-  { id: "pattern_quiz",     label: "2-2 读图解实测（4题·英文加分）",  macro: 1, sub: 0.42, stage: "pat_4" },
-  { id: "crochet_years",    label: "3-1 钩织年限（含7年以上）",      macro: 1, sub: 0.50, stage: "profile" },
-  { id: "main_category",    label: "3-2 最常钩哪一类（Q1）",         macro: 1, sub: 0.58, stage: "profile" },
-  { id: "pattern_habit",    label: "3-3 看哪种图解多（Q2）",         macro: 1, sub: 0.66, stage: "profile" },
-  { id: "can_create",       label: "3-4 会不会创作（5档）",          macro: 1, sub: 0.74, stage: "creator" },
-  { id: "can_draw_pattern", label: "3-5 会不会画/写图解",            macro: 1, sub: 0.80, stage: "creator" },
-  { id: "experience",       label: "3-6 有无接单经历（点即进）",     macro: 1, sub: 0.86, stage: "profile" },
-  { id: "daily_time",       label: "3-7 每天可钩时长（点即进）",     macro: 1, sub: 0.92, stage: "profile" },
-  { id: "wage",             label: "3-8 合理手工费（3件·点即进）",   macro: 1, sub: 1.00, stage: "wage_tag" },
+  { id: "aes",              label: "2. 审美标准测试（10题·点即进）",  macro: 1, sub: 0.28, stage: "aes_10" },
+  { id: "crochet_years",    label: "3-1 钩织年限（含7年以上）",      macro: 1, sub: 0.38, stage: "profile" },
+  { id: "main_category",    label: "3-2 最常钩哪一类（Q1）",         macro: 1, sub: 0.48, stage: "profile" },
+  { id: "can_create",       label: "3-3 会不会创作（4档）",          macro: 1, sub: 0.58, stage: "creator" },
+  { id: "experience",       label: "3-4 有无接单经历（点即进）",     macro: 1, sub: 0.68, stage: "profile" },
+  { id: "daily_time",       label: "3-5 每天可钩时长（点即进）",     macro: 1, sub: 0.78, stage: "profile" },
+  { id: "wage",             label: "3-6 合理手工费（3件·点即进）",   macro: 1, sub: 0.88, stage: "wage_tag" },
+  { id: "pattern_quiz",     label: "3-7 读图解实测（4题·英文加分）",  macro: 1, sub: 1.00, stage: "pat_4" },
   { id: "order_proof",    label: "4-1 接单截图凭证（选完直进）",   macro: 2, sub: 0.20, stage: "wx.media" },
   { id: "p1",             label: "4-2 作品正面（日期纸条实拍）",   macro: 2, sub: 0.40, stage: "wx.camera" },
   { id: "p2",             label: "4-3 作品针脚近照",               macro: 2, sub: 0.60, stage: "wx.media" },
@@ -857,16 +855,14 @@ const state = {
   patAns: {},
   crochetYears: null,
   mainCategory: null,
-  patternHabit: null,
   createLevel: null,
-  drawPattern: null,
   hasExperience: null,
   dailyHours: null,
   wageIdx: 0,
   wageAns: {},
   orderProofUploaded: false,
   pPhotos: [false, false, false],
-  subscribed: { wait_1: false, wait_2: false, wait_3: false },
+  subscribed: false,
   stitchIdx: 0,
   tPhotos: [false, false, false],
   pickupAddr: "",
@@ -1087,7 +1083,7 @@ function confirmKd100Pickup() {
 
 function confirmSubscribe() {
   closeWxSheet("wxSubSheet");
-  if (state.view in state.subscribed) state.subscribed[state.view] = true;
+  state.subscribed = true;
   showToast("已开启消息提醒");
   render("none");
 }
@@ -1241,7 +1237,6 @@ function evaluateHiddenCriteria() {
   else if (state.crochetYears === "2_3") bonus += 3;
   else if (state.crochetYears === "lt_1") bonus += 1;
   if (state.mainCategory === "doll") bonus += 4;
-  if (state.patternHabit === "text" || state.patternHabit === "symbol") bonus += 2;
   if (state.hasExperience === true) bonus += 6;
   if (state.dailyHours === "high") bonus += 8;
   else if (state.dailyHours === "mid") bonus += 5;
@@ -1255,18 +1250,14 @@ function evaluateHiddenCriteria() {
   });
   const yearsMap = { lt_1: "1年以内", "2_3": "2-3年", "4_6": "4-6年", "7_plus": "7年以上" };
   const catMap = { doll: "玩偶挂件", bag: "包包帽子", flower: "花朵摆件", clothes: "衣服围巾" };
-  const habitMap = { text: "文字图解", symbol: "符号图解", video: "视频教程" };
-  const createMap = { follow: "照图钩", simple: "简单创作", more: "更多创作", complex: "复杂创作", any_shape: "有造型就能创" };
-  const drawMap = { none: "不会写", text: "写文字图解", symbol: "画符号图解", both: "文字+符号" };
+  const createMap = { follow: "照图钩", simple: "简单创作", complex: "复杂创作", any_shape: "有造型就能创" };
   const wageChannel = wageCount === 0 ? "未填工价" : wageDiffSum <= 1 ? "常规踏实工价" : "高客单精品预期";
   tags.push({ key: "pat_base", label: `中符图解:${patBaseHit}/2`, status: patBaseHit === 2 ? "pass" : Object.keys(state.patAns).length ? "info" : "pending" });
   if (patAbbrHit) tags.push({ key: "pat_abbr", label: "字母图解+分", status: "pass" });
   if (patEnHit) tags.push({ key: "pat_en", label: "纯英文图解+分", status: "pass" });
   tags.push({ key: "years", label: state.crochetYears ? `年限:${yearsMap[state.crochetYears]}` : "年限:未填", status: state.crochetYears ? "info" : "pending" });
   if (state.mainCategory) tags.push({ key: "cat", label: `主攻:${catMap[state.mainCategory]}`, status: state.mainCategory === "doll" ? "pass" : "info" });
-  if (state.patternHabit) tags.push({ key: "habit", label: `习惯:${habitMap[state.patternHabit]}`, status: "info" });
   if (state.createLevel) tags.push({ key: "creator", label: `创作:${createMap[state.createLevel]}`, status: (state.createLevel === "complex" || state.createLevel === "any_shape") ? "pass" : "info" });
-  if (state.drawPattern) tags.push({ key: "draw", label: `画图解:${drawMap[state.drawPattern]}`, status: state.drawPattern !== "none" ? "pass" : "info" });
   tags.push({ key: "capacity", label: state.dailyHours === "high" ? "产能:充裕" : state.dailyHours === "mid" ? "产能:稳定" : state.dailyHours === "low" ? "产能:碎片" : "产能:未填", status: state.dailyHours ? "info" : "pending" });
   tags.push({ key: "wage_channel", label: wageChannel, status: wageCount ? "info" : "pending" });
 
@@ -1316,7 +1307,7 @@ function renderPhotoScreen(opts) {
 }
 
 function renderCalmWaitScreen(opts) {
-  const isSub = Boolean(state.subscribed[opts.waitKey]);
+  const isSub = Boolean(state.subscribed);
   const lines = [opts.line1, opts.line2, opts.line3].filter(Boolean);
   return `
     <div class="center-block">
@@ -1508,57 +1499,19 @@ function render(animDir = "none") {
         }).join("")}
       </div>
     `;
-  } else if (state.view === "pattern_habit") {
-    const opts = [
-      { id: "text",   t: "文字图解" },
-      { id: "symbol", t: "符号图解" },
-      { id: "video",  t: "视频教程" }
-    ];
-    screen.innerHTML = `
-      <div class="head-row"><h1 class="h1">平时看哪种图解多？</h1></div>
-      <div class="stack" style="margin-top:12px;" role="radiogroup" aria-label="平时看哪种图解多">
-        ${opts.map((o) => {
-          const sel = state.patternHabit === o.id;
-          return `<button type="button" role="radio" aria-checked="${sel}" class="choice-card ${sel ? "selected" : ""}" onclick="pickPatternHabit('${o.id}')">
-            <span style="font-size:var(--font-body);font-weight:600;">${o.t}</span>
-            ${radioHtml()}
-          </button>`;
-        }).join("")}
-      </div>
-    `;
   } else if (state.view === "can_create") {
     const opts = [
       { id: "follow",    t: "照着图解钩" },
       { id: "simple",    t: "会简单创作" },
-      { id: "more",      t: "会更多创作" },
       { id: "complex",   t: "会复杂创作" },
       { id: "any_shape", t: "只要有造型就会创作" }
     ];
     screen.innerHTML = `
       <div class="head-row"><h1 class="h1">平时会自己创作吗？</h1></div>
-      <div class="stack" style="margin-top:10px;gap:8px;" role="radiogroup" aria-label="平时会自己创作吗">
+      <div class="stack" style="margin-top:12px;" role="radiogroup" aria-label="平时会自己创作吗">
         ${opts.map((o) => {
           const sel = state.createLevel === o.id;
-          return `<button type="button" role="radio" aria-checked="${sel}" class="choice-card ${sel ? "selected" : ""}" style="padding:12px 16px;min-height:52px;" onclick="pickCreateLevel('${o.id}')">
-            <span style="font-size:var(--font-body);font-weight:500;">${o.t}</span>
-            ${radioHtml()}
-          </button>`;
-        }).join("")}
-      </div>
-    `;
-  } else if (state.view === "can_draw_pattern") {
-    const opts = [
-      { id: "none",   t: "不会写图解" },
-      { id: "text",   t: "会写文字图解" },
-      { id: "symbol", t: "会画符号图解" },
-      { id: "both",   t: "文字和符号都会" }
-    ];
-    screen.innerHTML = `
-      <div class="head-row"><h1 class="h1">会画图解或写图解吗？</h1></div>
-      <div class="stack" style="margin-top:12px;" role="radiogroup" aria-label="会画图解或写图解吗">
-        ${opts.map((o) => {
-          const sel = state.drawPattern === o.id;
-          return `<button type="button" role="radio" aria-checked="${sel}" class="choice-card ${sel ? "selected" : ""}" onclick="pickDrawPattern('${o.id}')">
+          return `<button type="button" role="radio" aria-checked="${sel}" class="choice-card ${sel ? "selected" : ""}" onclick="pickCreateLevel('${o.id}')">
             <span style="font-size:var(--font-body);font-weight:600;">${o.t}</span>
             ${radioHtml()}
           </button>`;
@@ -1840,9 +1793,7 @@ function renderReviewer() {
     profile: {
       crochetYears: state.crochetYears,
       mainCategory: state.mainCategory,
-      patternHabit: state.patternHabit,
       createLevel: state.createLevel,
-      drawPattern: state.drawPattern,
       dailyHours: state.dailyHours
     },
     wageChannelTag: ev.wageChannel,
@@ -1867,8 +1818,7 @@ function pickAes(oIdx) {
       state.aesIdx++;
       render("fwd");
     } else {
-      state.patIdx = 0;
-      jump("pattern_quiz", "fwd");
+      jump("crochet_years", "fwd");
     }
   }, 190);
 }
@@ -1881,7 +1831,7 @@ function pickPat(oIdx) {
       state.patIdx++;
       render("fwd");
     } else {
-      jump("crochet_years", "fwd");
+      jump(state.hasExperience === false ? "p1" : "order_proof", "fwd");
     }
   }, 190);
 }
@@ -1895,23 +1845,11 @@ function pickYears(id) {
 function pickCategory(id) {
   state.mainCategory = id;
   render("none");
-  scheduleAdvance(() => jump("pattern_habit", "fwd"), 180);
-}
-
-function pickPatternHabit(id) {
-  state.patternHabit = id;
-  render("none");
   scheduleAdvance(() => jump("can_create", "fwd"), 180);
 }
 
 function pickCreateLevel(id) {
   state.createLevel = id;
-  render("none");
-  scheduleAdvance(() => jump("can_draw_pattern", "fwd"), 180);
-}
-
-function pickDrawPattern(id) {
-  state.drawPattern = id;
   render("none");
   scheduleAdvance(() => jump("experience", "fwd"), 180);
 }
@@ -1925,7 +1863,7 @@ function pickExp(flag) {
 function pickTime(id) {
   state.dailyHours = id;
   render("none");
-  scheduleAdvance(() => jump("wage", "fwd"), 180);
+  scheduleAdvance(() => { state.wageIdx = 0; jump("wage", "fwd"); }, 180);
 }
 
 function pickWage(oIdx) {
@@ -1936,13 +1874,14 @@ function pickWage(oIdx) {
       state.wageIdx++;
       render("fwd");
     } else {
-      jump(state.hasExperience === false ? "p1" : "order_proof", "fwd");
+      state.patIdx = 0;
+      jump("pattern_quiz", "fwd");
     }
   }, 190);
 }
 
 function onWaitAction(waitKey) {
-  if (!state.subscribed[waitKey]) { openWxSheet("wxSubSheet"); return; }
+  if (!state.subscribed) { openWxSheet("wxSubSheet"); return; }
   const ev = evaluateHiddenCriteria();
   if (ev.activeTier !== "priority") {
     showToast("提醒已打开，有消息会发微信通知你");
@@ -1976,18 +1915,22 @@ function goBack() {
     if (state.aesIdx > 0) { state.aesIdx--; return render("back"); }
     return jump("deposit_notice", "back");
   }
-  if (v === "pattern_quiz") {
-    if (state.patIdx > 0) { state.patIdx--; return render("back"); }
+  if (v === "crochet_years") {
     state.aesIdx = AESTHETIC_10.length - 1;
     return jump("aes", "back");
-  }
-  if (v === "crochet_years") {
-    state.patIdx = PATTERN_QUIZ_4.length - 1;
-    return jump("pattern_quiz", "back");
   }
   if (v === "wage") {
     if (state.wageIdx > 0) { state.wageIdx--; return render("back"); }
     return jump("daily_time", "back");
+  }
+  if (v === "pattern_quiz") {
+    if (state.patIdx > 0) { state.patIdx--; return render("back"); }
+    state.wageIdx = WAGE_QUESTIONS.length - 1;
+    return jump("wage", "back");
+  }
+  if (v === "order_proof") {
+    state.patIdx = PATTERN_QUIZ_4.length - 1;
+    return jump("pattern_quiz", "back");
   }
   if (v === "deposit_notice") {
     if (state.locDenied) return jump("addr_fallback", "back");
@@ -1995,16 +1938,19 @@ function goBack() {
     return jump("welcome", "back");
   }
   if (v === "addr_fallback") return jump(state.phoneDenied ? "phone_fallback" : "welcome", "back");
-  if (v === "p1") return jump(state.hasExperience === false ? "wage" : "order_proof", "back");
+  if (v === "p1") {
+    if (state.hasExperience === false) {
+      state.patIdx = PATTERN_QUIZ_4.length - 1;
+      return jump("pattern_quiz", "back");
+    }
+    return jump("order_proof", "back");
+  }
   const prev = {
     phone_fallback: "welcome",
     main_category: "crochet_years",
-    pattern_habit: "main_category",
-    can_create: "pattern_habit",
-    can_draw_pattern: "can_create",
-    experience: "can_draw_pattern",
+    can_create: "main_category",
+    experience: "can_create",
     daily_time: "experience",
-    order_proof: "wage",
     p2: "p1",
     p3: "p2",
     wait_1: "p3",
@@ -2064,8 +2010,7 @@ function simFillPass() {
   state.locAuthorized = true; state.weaverAddr = "浙江省杭州市滨江区西兴街道"; state.depositAccepted = true;
   AESTHETIC_10.forEach((q, i) => { state.aesAns[i] = q.ans; });
   PATTERN_QUIZ_4.forEach((q, i) => { state.patAns[i] = q.ans; });
-  state.crochetYears = "7_plus"; state.mainCategory = "doll"; state.patternHabit = "text";
-  state.createLevel = "any_shape"; state.drawPattern = "both";
+  state.crochetYears = "7_plus"; state.mainCategory = "doll"; state.createLevel = "any_shape";
   state.hasExperience = true; state.dailyHours = "high";
   WAGE_QUESTIONS.forEach((q) => { state.wageAns[q.idx] = q.fairIdx; });
   state.orderProofUploaded = true; state.pPhotos = [true, true, true];
@@ -2077,8 +2022,7 @@ function simFillReserve() {
   state.wxAgreed = true; state.phone = "13805718899"; state.locAuthorized = true; state.weaverAddr = "浙江省杭州市滨江区西兴街道"; state.depositAccepted = true;
   AESTHETIC_10.forEach((q, i) => { state.aesAns[i] = i < 8 ? q.ans : 1 - q.ans; });
   state.patAns = { 0: 1, 1: 1, 2: 3, 3: 3 };
-  state.crochetYears = "2_3"; state.mainCategory = "bag"; state.patternHabit = "symbol";
-  state.createLevel = "follow"; state.drawPattern = "none";
+  state.crochetYears = "2_3"; state.mainCategory = "bag"; state.createLevel = "follow";
   state.hasExperience = false; state.dailyHours = "mid"; state.wageAns = { 0: 2, 1: 2, 2: 2 };
   state.pPhotos = [true, true, true]; state.poolMode = "auto";
   jump("wait_1", "none");
@@ -2088,8 +2032,7 @@ function simFillMiss() {
   state.wxAgreed = true; state.phone = "13805718899"; state.locAuthorized = true; state.weaverAddr = "浙江省杭州市滨江区西兴街道"; state.depositAccepted = true;
   AESTHETIC_10.forEach((q, i) => { state.aesAns[i] = i < 4 ? q.ans : 1 - q.ans; });
   state.patAns = { 0: 0, 1: 0, 2: 3, 3: 3 };
-  state.crochetYears = "lt_1"; state.mainCategory = "clothes"; state.patternHabit = "video";
-  state.createLevel = "follow"; state.drawPattern = "none";
+  state.crochetYears = "lt_1"; state.mainCategory = "clothes"; state.createLevel = "follow";
   state.hasExperience = false; state.dailyHours = "low"; state.wageAns = { 0: 3, 1: 3, 2: 3 };
   state.pPhotos = [true, true, true]; state.poolMode = "auto";
   jump("wait_1", "none");
@@ -2102,10 +2045,10 @@ function resetAll() {
     view: "welcome", wxAgreed: false, phone: "", phoneSource: "", phoneDenied: false,
     locAuthorized: false, locDenied: false, locationSource: "", weaverAddr: "",
     depositAccepted: false, aesIdx: 0, aesAns: {}, patIdx: 0, patAns: {},
-    crochetYears: null, mainCategory: null, patternHabit: null, createLevel: null, drawPattern: null,
+    crochetYears: null, mainCategory: null, createLevel: null,
     hasExperience: null, dailyHours: null,
     wageIdx: 0, wageAns: {}, orderProofUploaded: false, pPhotos: [false, false, false],
-    subscribed: { wait_1: false, wait_2: false, wait_3: false },
+    subscribed: false,
     stitchIdx: 0, tPhotos: [false, false, false],
     pickupAddr: "", pickupSlot: "今天 14:00-16:00", shipMode: "kd100_pickup",
     trackingNo: "", sampleSigned: false, depositPaid: false, poolMode: "auto"
