@@ -104,8 +104,10 @@ export async function commitPaidStockReservation(
   params: { orderId: string; packageId: string; nowUtcMs?: number },
 ): Promise<string | undefined> {
   const now = params.nowUtcMs ?? Date.now();
-  const docs = await db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (d) =>
-    d.reservations.some((r) => r.orderId === params.orderId),
+  const docs = await db.findWhere<WeaverStockDoc>(
+    COLLECTIONS.WEAVER_STOCK,
+    { reservedQty: { $gt: 0 } },
+    (d) => d.reservations.some((r) => r.orderId === params.orderId),
   );
   const holder = docs[0];
   if (!holder) return undefined;
@@ -138,7 +140,11 @@ export async function releaseStockReservationForOrderOrPackage(
   const matches = (r: WeaverStockDoc["reservations"][number]) =>
     orderSet.has(r.orderId) || (params.packageId !== undefined && r.packageId === params.packageId);
 
-  const docs = await db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (d) => d.reservations.some(matches));
+  const docs = await db.findWhere<WeaverStockDoc>(
+    COLLECTIONS.WEAVER_STOCK,
+    { reservedQty: { $gt: 0 } },
+    (d) => d.reservations.some(matches),
+  );
   let totalFreed = 0;
 
   for (const doc of docs) {
@@ -234,8 +240,9 @@ export async function releaseExpiredReservations(
 ): Promise<{ releasedUnits: number; touchedDocs: number }> {
   const isExpiredUnpaid = (r: WeaverStockDoc["reservations"][number]) => !r.paid && r.expireAt <= nowUtcMs;
 
-  const docs = await db.find<WeaverStockDoc>(
+  const docs = await db.findWhere<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK,
+    { reservedQty: { $gt: 0 } },
     (d) => d.reservations.some(isExpiredUnpaid),
   );
 

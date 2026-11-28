@@ -56,10 +56,10 @@ export async function dispatchPoolTick(
   let movedToManualHold = 0;
 
   // 1. Promote matured confirming packages
-  const confirming = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.status === "confirming" && now >= p.dispatchableAt,
-  );
+  const confirming = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: "confirming",
+    dispatchableAt: { $lte: now },
+  });
   for (const pkg of confirming) {
     const tr = await transitionStatus(
       db,
@@ -76,19 +76,19 @@ export async function dispatchPoolTick(
   }
 
   // 2. Load weavers, active packages (for backlog & pending offer counts), styles, enrollments
-  const weavers = await db.find<UserDoc>(
-    COLLECTIONS.USERS,
-    (u) => u.roles.includes("weaver") && u.funnelStage === "approved" && u.acceptingOrders,
-  );
-  const activePkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) =>
-    ["offered", "making", "photo_review", "awaiting_seal"].includes(p.status),
-  );
-  const styles = await db.find<StyleDoc>(COLLECTIONS.STYLES, () => true);
+  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, {
+    roles: "weaver",
+    funnelStage: "approved",
+    acceptingOrders: true,
+  });
+  const activePkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] },
+  });
+  const styles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: { $in: ["draft", "active", "archived"] } });
   const styleMap = new Map(styles.map((s) => [s._id, s]));
-  const enrollments = await db.find<StyleEnrollmentDoc>(
-    COLLECTIONS.STYLE_ENROLLMENTS,
-    (e) => e.status === "certified",
-  );
+  const enrollments = await db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, {
+    status: "certified",
+  });
   const certifiedByWeaver = new Map<string, string[]>();
   for (const e of enrollments) {
     const arr = certifiedByWeaver.get(e.weaverId) ?? [];
@@ -113,25 +113,32 @@ export async function dispatchPoolTick(
     }
   }
 
-  // Preload prior offers: never re-offer within the current manual-reset epoch to a weaver who rejected/timed-out
-  const allOffers = await db.find<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, () => true);
+  const waiting = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: "waiting_dispatch",
+    dispatchableAt: { $lte: now },
+  });
+  waiting.sort((a, b) => a.dispatchableAt - b.dispatchableAt);
+
+  // Preload prior offers & ready stock ONLY for packages waiting in this tick (zero full-history scan)
+  const waitingIds = waiting.map((p) => p._id);
+  const waitingSkus = [...new Set(waiting.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
+  const [relevantOffers, relevantStocks] = await Promise.all([
+    waitingIds.length > 0
+      ? db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: { $in: waitingIds } })
+      : Promise.resolve([] as DispatchOfferDoc[]),
+    waitingSkus.length > 0
+      ? db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: { $in: waitingSkus } })
+      : Promise.resolve([] as WeaverStockDoc[]),
+  ]);
   const offersByPkg = new Map<string, DispatchOfferDoc[]>();
-  for (const off of allOffers) {
+  for (const off of relevantOffers) {
     const list = offersByPkg.get(off.packageId) ?? [];
     list.push(off);
     offersByPkg.set(off.packageId, list);
   }
 
-  // Preload ready stock docs & track unreserved free stock across this tick
-  const allStocks = await db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, () => true);
-  const stockDocById = new Map(allStocks.map((s) => [s._id, s]));
-  const freeStockByDocId = new Map(allStocks.map((s) => [s._id, s.availableQty]));
-
-  const waiting = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.status === "waiting_dispatch" && now >= p.dispatchableAt,
-  );
-  waiting.sort((a, b) => a.dispatchableAt - b.dispatchableAt);
+  const stockDocById = new Map(relevantStocks.map((s) => [s._id, s]));
+  const freeStockByDocId = new Map(relevantStocks.map((s) => [s._id, s.availableQty]));
 
   for (const pkg of waiting) {
     const resetBaseline = pkg.lastManualResetAttempt ?? 0;
@@ -451,12 +458,10 @@ export async function respondDispatchOffer(
   }
 
   // Compute linear queueSeq for this weaver
-  const existingQueue = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) =>
-      p.assignedWeaverId === params.weaverId &&
-      ["making", "photo_review", "awaiting_seal"].includes(p.status),
-  );
+  const existingQueue = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    assignedWeaverId: params.weaverId,
+    status: { $in: ["making", "photo_review", "awaiting_seal"] },
+  });
   const maxSeq = existingQueue.reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0);
   const nextSeq = maxSeq + 1;
 
@@ -584,10 +589,10 @@ export async function sweepOffersAndStalledPackages(
   let reclaimedStalls = 0;
 
   // 1. Expired 1h dispatch offers
-  const expiredOffers = await db.find<DispatchOfferDoc>(
-    COLLECTIONS.DISPATCH_OFFERS,
-    (o) => o.status === "pending" && nowUtcMs >= o.expireAt,
-  );
+  const expiredOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
+    status: "pending",
+    expireAt: { $lte: nowUtcMs },
+  });
   for (const off of expiredOffers) {
     const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
     // If buyer already cancelled the package before offer expiry, cancel the offer cleanly without penalizing weaver!
@@ -650,10 +655,10 @@ export async function sweepOffersAndStalledPackages(
   }
 
   // 2. Head-of-queue stall guard (24h prompt -> 6 awake hours reclaim)
-  const headMaking = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.status === "making" && p.queueSeq === 1,
-  );
+  const headMaking = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: "making",
+    queueSeq: 1,
+  });
   for (const pkg of headMaking) {
     const lastActive = pkg.lastProgressAt ?? pkg.acceptedAt ?? pkg.updatedAt;
     if (!pkg.stallPromptedAt && nowUtcMs - lastActive >= 24 * HOUR_MS) {

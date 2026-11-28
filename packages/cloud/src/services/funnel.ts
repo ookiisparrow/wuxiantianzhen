@@ -180,13 +180,10 @@ export async function passPortfolioAndUnlockExamSample(
   if (params.requireApprovedPortfolio) {
     const expectedReviewId =
       cur.portfolioAttempts > 0 ? `rev_portfolio_${params.userId}_${cur.portfolioAttempts}` : undefined;
-    const approvedPortfolio = await db.find<PhotoReviewDoc>(
+    const approvedPortfolio = await db.findWhere<PhotoReviewDoc>(
       COLLECTIONS.PHOTO_REVIEWS,
-      (r) =>
-        r.scene === "funnel_portfolio" &&
-        r.targetId === fId &&
-        r.status === "approved" &&
-        (expectedReviewId ? r._id === expectedReviewId : true),
+      { scene: "funnel_portfolio", targetId: fId, status: "approved" },
+      (r) => (expectedReviewId ? r._id === expectedReviewId : true),
     );
     if (approvedPortfolio.length === 0) {
       throw new AppError(ERROR_CODES.FORBIDDEN, "历史作品集盲审通过后方可解锁考级小样");

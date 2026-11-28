@@ -1,4 +1,5 @@
 import type { AddressDoc, Fen } from "@wxtz/shared";
+export * from "./webhooks.ts";
 
 /**
  * Hexagonal Ports & Adapters layer for all external 3rd-party gateways.

@@ -4,14 +4,66 @@ export interface BaseDoc {
   _id: string;
 }
 
+export type DbPrimitive = string | number | boolean;
+
+export interface DbRangeCondition {
+  readonly $gt?: number;
+  readonly $gte?: number;
+  readonly $lt?: number;
+  readonly $lte?: number;
+}
+
+export type DbFilterCondition =
+  | DbPrimitive
+  | { readonly $in: readonly DbPrimitive[] }
+  | DbRangeCondition;
+
+export type DbFilter = Readonly<Record<string, DbFilterCondition | undefined>>;
+
+export function matchesDbFilter(doc: Record<string, unknown>, filter: DbFilter): boolean {
+  for (const [key, cond] of Object.entries(filter)) {
+    if (cond === undefined) continue;
+    const val = doc[key];
+    if (typeof cond === "string" || typeof cond === "number" || typeof cond === "boolean") {
+      if (Array.isArray(val)) {
+        if (!val.includes(cond)) return false;
+      } else if (val !== cond) {
+        return false;
+      }
+      continue;
+    }
+    if ("$in" in cond && Array.isArray(cond.$in)) {
+      if (cond.$in.length === 0) return false;
+      if (Array.isArray(val)) {
+        if (!val.some((item) => cond.$in.includes(item as DbPrimitive))) return false;
+      } else if (!cond.$in.includes(val as DbPrimitive)) {
+        return false;
+      }
+      continue;
+    }
+    const range = cond as DbRangeCondition;
+    if (typeof val !== "number" || !Number.isFinite(val)) return false;
+    if (range.$gt !== undefined && !(val > range.$gt)) return false;
+    if (range.$gte !== undefined && !(val >= range.$gte)) return false;
+    if (range.$lt !== undefined && !(val < range.$lt)) return false;
+    if (range.$lte !== undefined && !(val <= range.$lte)) return false;
+  }
+  return true;
+}
+
 /**
- * Minimal CloudBase-compatible DB abstraction supporting atomic CAS updates
- * and deterministic idempotent inserts. Production plugs in wx-server-sdk;
- * tests run against InMemoryDb with identical concurrency semantics.
+ * Minimal CloudBase-compatible DB abstraction supporting indexed queries,
+ * atomic CAS updates, and deterministic idempotent inserts. Production plugs in
+ * wx-server-sdk; tests run against InMemoryDb with identical concurrency semantics.
  */
 export interface DbAdapter {
   get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null>;
   find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]>;
+  findWhere<T extends BaseDoc>(
+    col: CollectionName,
+    filter: DbFilter,
+    refine?: (doc: T) => boolean,
+  ): Promise<T[]>;
   insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }>;
   put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void>;
   /**
@@ -53,6 +105,20 @@ export class InMemoryDb implements DbAdapter {
     for (const doc of this.bucket(col).values()) {
       const cloned = deepClone(doc as T);
       if (predicate(cloned)) out.push(cloned);
+    }
+    return out;
+  }
+
+  async findWhere<T extends BaseDoc>(
+    col: CollectionName,
+    filter: DbFilter,
+    refine?: (doc: T) => boolean,
+  ): Promise<T[]> {
+    const out: T[] = [];
+    for (const doc of this.bucket(col).values()) {
+      if (!matchesDbFilter(doc as unknown as Record<string, unknown>, filter)) continue;
+      const cloned = deepClone(doc as T);
+      if (!refine || refine(cloned)) out.push(cloned);
     }
     return out;
   }

@@ -6,12 +6,13 @@ import type { DbAdapter } from "./db.ts";
  * so the oldest remaining package always holds `queueSeq === 1` (unlocking its pattern).
  */
 export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtcMs: number): Promise<void> {
-  const remaining = await db.find<OrderPackageDoc>(
+  const remaining = await db.findWhere<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
-    (p) =>
-      p.assignedWeaverId === weaverId &&
-      ["making", "photo_review", "awaiting_seal"].includes(p.status) &&
-      p.queueSeq !== undefined,
+    {
+      assignedWeaverId: weaverId,
+      status: { $in: ["making", "photo_review", "awaiting_seal"] },
+    },
+    (p) => p.queueSeq !== undefined,
   );
   remaining.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
   for (let i = 0; i < remaining.length; i++) {

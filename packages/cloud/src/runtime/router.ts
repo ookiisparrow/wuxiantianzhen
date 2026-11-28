@@ -29,7 +29,11 @@ import { newUserId, recruitFunnelId, weaverAccountId } from "../kit/ids.ts";
 import { reconcileWeaverAccount } from "../kit/ledger.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
-import type { ExternalPorts } from "../ports/index.ts";
+import {
+  type ExternalPorts,
+  verifyAndDecryptWxPayV3Notification,
+  verifyKuaidi100Signature,
+} from "../ports/index.ts";
 import {
   checkProductSellability,
   createMpBuyerOrder,
@@ -100,6 +104,12 @@ import {
 } from "../services/supplyAndPayout.ts";
 import { recordAdminAudit, verifyAdminJwt } from "./adminJwt.ts";
 
+export interface WebhookSecretsConfig {
+  wxpayPlatformPublicKeyPem?: string;
+  wxpayApiV3Key?: string;
+  kuaidi100Salt?: string;
+}
+
 export interface CloudRequestContext {
   db: DbAdapter;
   ports: ExternalPorts;
@@ -109,6 +119,7 @@ export interface CloudRequestContext {
   invocationSource?: "mp_client" | "timer" | "http_gateway" | "internal";
   adminJwtSecret: string;
   adminToken?: string;
+  webhookSecrets?: WebhookSecretsConfig;
   nowUtcMs?: number;
 }
 
@@ -127,7 +138,7 @@ async function requireMiniProgramUser(ctx: CloudRequestContext, expectedApp?: Mi
     throw new AppError(ERROR_CODES.FORBIDDEN, "当前小程序端无权调用该接口");
   }
   const field = ctx.app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid";
-  const found = await ctx.db.find<UserDoc>(COLLECTIONS.USERS, (u) => u[field] === ctx.openid);
+  const found = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { [field]: ctx.openid });
   if (!found[0]) {
     throw new AppError(ERROR_CODES.PHONE_REQUIRED, "请先完成手机号绑定登录");
   }
@@ -230,14 +241,12 @@ export async function dispatchCloudAction(
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const [account, packages, yarnClaims, baseYarns, skeinUnitFen] = await Promise.all([
           ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
-          ctx.db.find<OrderPackageDoc>(
-            COLLECTIONS.ORDER_PACKAGES,
-            (p) =>
-              p.assignedWeaverId === u._id &&
-              ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"].includes(p.status),
-          ),
-          ctx.db.find<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, (c) => c.weaverId === u._id),
-          ctx.db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, (y) => y.status === "active"),
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+            assignedWeaverId: u._id,
+            status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+          }),
+          ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }),
+          ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
           getServerSkeinRedeemUnitFen(ctx.db),
         ]);
         packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
@@ -580,8 +589,8 @@ export async function dispatchCloudAction(
       // ---------------- BUYER (mp-buyer) ----------------
       case "buyer.listCatalog": {
         const [products, stocks] = await Promise.all([
-          ctx.db.find<ProductDoc>(COLLECTIONS.PRODUCTS, (p) => p.isOnSale === true),
-          ctx.db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (s) => s.availableQty > 0),
+          ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true }),
+          ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
         ]);
         products.sort((a, b) => a.sortOrder - b.sortOrder);
         const readyStockBySku: Record<string, number> = {};
@@ -691,16 +700,17 @@ export async function dispatchCloudAction(
       case "admin.liveSafeStockPlan": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const [styles, liveWeavers, activePkgs, stocks, enrollments] = await Promise.all([
-          ctx.db.find<StyleDoc>(COLLECTIONS.STYLES, (s) => s.status === "active"),
-          ctx.db.find<UserDoc>(
-            COLLECTIONS.USERS,
-            (u) => u.pool === "live" && u.funnelStage === "approved" && u.acceptingOrders,
-          ),
-          ctx.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) =>
-            ["confirming", "waiting_dispatch", "offered", "making", "photo_review"].includes(p.status),
-          ),
-          ctx.db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (s) => s.availableQty > 0),
-          ctx.db.find<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, (e) => e.status === "certified"),
+          ctx.db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
+          ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, {
+            pool: "live",
+            funnelStage: "approved",
+            acceptingOrders: true,
+          }),
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+            status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
+          }),
+          ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
+          ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
         ]);
 
         const certifiedByWeaver = new Map<string, string[]>();
@@ -833,9 +843,10 @@ export async function dispatchCloudAction(
       case "admin.funnelPassPortfolio": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const fId = recruitFunnelId(String(payload.userId));
-        const reviews = await ctx.db.find<PhotoReviewDoc>(
+        const reviews = await ctx.db.findWhere<PhotoReviewDoc>(
           COLLECTIONS.PHOTO_REVIEWS,
-          (r) => r.scene === "funnel_portfolio" && r.targetId === fId && r.status !== "approved",
+          { scene: "funnel_portfolio", targetId: fId },
+          (r) => r.status !== "approved",
         );
         for (const rev of reviews) {
           if (rev.status === "pending" || rev.status === "needs_admin") {
@@ -1082,13 +1093,13 @@ export async function dispatchCloudAction(
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const [readyPkgs, holdPkgs, escalatedReviews, funnelCandidates, openTickets, currentMonthSalesFen] =
           await Promise.all([
-            ctx.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.status === "ready_to_ship"),
-            ctx.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.status === "manual_hold"),
-            ctx.db.find<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, (r) => r.status === "needs_admin"),
-            ctx.db.find<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, (f) =>
-              ["sample_inspect", "pending_contract"].includes(f.stage),
-            ),
-            ctx.db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.status !== "resolved"),
+            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
+            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
+            ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
+            ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
+              stage: { $in: ["sample_inspect", "pending_contract"] },
+            }),
+            ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
             computeCurrentMonthSalesFen(ctx.db, now),
           ]);
         return {
@@ -1108,22 +1119,66 @@ export async function dispatchCloudAction(
       // ---------------- WEBHOOKS ----------------
       case "webhook.wxpay": {
         assertNotMiniProgramClient(ctx);
+        let orderId = payload.orderId ? String(payload.orderId) : "";
+        let wxTransactionId = payload.wxTransactionId ? String(payload.wxTransactionId) : "";
+
+        if (
+          ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ||
+          ctx.webhookSecrets?.wxpayApiV3Key ||
+          payload.rawBody !== undefined ||
+          payload.headers !== undefined
+        ) {
+          const decrypted = verifyAndDecryptWxPayV3Notification({
+            headers: (payload.headers as Record<string, string | undefined>) ?? {},
+            rawBody: String(payload.rawBody ?? ""),
+            platformPublicKeyPem: ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ?? "",
+            apiV3Key: ctx.webhookSecrets?.wxpayApiV3Key ?? "",
+            nowUtcMs: now,
+          });
+          if (decrypted.trade_state && decrypted.trade_state !== "SUCCESS") {
+            return { ok: true, data: { ignoredTradeState: decrypted.trade_state } };
+          }
+          orderId = decrypted.out_trade_no.replace(/^WXTZ_/, "");
+          wxTransactionId = decrypted.transaction_id;
+        }
+
         const res = await handleWxPaySuccessWebhook(ctx.db, {
-          orderId: String(payload.orderId),
-          wxTransactionId: String(payload.wxTransactionId),
+          orderId,
+          wxTransactionId,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "webhook.kuaidi100": {
         assertNotMiniProgramClient(ctx);
+        let effectivePayload = payload;
+        if (ctx.webhookSecrets?.kuaidi100Salt || payload.sign !== undefined || payload.paramRaw !== undefined) {
+          const paramRaw =
+            typeof payload.paramRaw === "string"
+              ? payload.paramRaw
+              : typeof payload.param === "string"
+                ? payload.param
+                : "";
+          verifyKuaidi100Signature({
+            paramRaw,
+            sign: String(payload.sign ?? ""),
+            salt: ctx.webhookSecrets?.kuaidi100Salt ?? "",
+          });
+          try {
+            const parsed = JSON.parse(paramRaw) as Record<string, any>;
+            effectivePayload = { ...payload, ...parsed };
+          } catch {
+            throw new AppError(ERROR_CODES.FORBIDDEN, "快递100回调报文 param 非法 JSON");
+          }
+        }
         const res = await handleKuaidi100Webhook(ctx.db, {
-          packageId: payload.packageId ? String(payload.packageId) : undefined,
-          taskId: payload.taskId ? String(payload.taskId) : undefined,
-          state: payload.state,
-          trackingNo: payload.trackingNo ? String(payload.trackingNo) : undefined,
-          carrierCode: payload.carrierCode ? String(payload.carrierCode) : undefined,
-          shippingCostFen: payload.shippingCostFen !== undefined ? Number(payload.shippingCostFen) : undefined,
+          packageId: effectivePayload.packageId ? String(effectivePayload.packageId) : undefined,
+          taskId: effectivePayload.taskId ? String(effectivePayload.taskId) : undefined,
+          state: effectivePayload.state,
+          trackingNo: effectivePayload.trackingNo ? String(effectivePayload.trackingNo) : undefined,
+          carrierCode: effectivePayload.carrierCode ? String(effectivePayload.carrierCode) : undefined,
+          shippingCostFen:
+            effectivePayload.shippingCostFen !== undefined ? Number(effectivePayload.shippingCostFen) : undefined,
           logisticsPort: ctx.ports.logistics,
           nowUtcMs: now,
         });
@@ -1150,7 +1205,7 @@ export async function dispatchCloudAction(
       case "cron.dailySettleAndReconcile": {
         assertCronCaller(ctx, now);
         const settle = await sweepSettleEligiblePackages(ctx.db, now);
-        const weavers = await ctx.db.find<UserDoc>(COLLECTIONS.USERS, (u) => u.roles.includes("weaver"));
+        const weavers = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver" });
         const mismatches: string[] = [];
         for (const w of weavers) {
           const r = await reconcileWeaverAccount(ctx.db, w._id);

@@ -289,9 +289,10 @@ export async function exportSupplierCsvAndMarkDispatched(
   const normalizedWeekKey = params.weekKey.replace(/-/g, "").trim();
   const exportBatchId = `YARN_${normalizedWeekKey}_${formatCstCompactYmd(now)}`;
 
-  const claims = await db.find<YarnClaimDoc>(
+  const claims = await db.findWhere<YarnClaimDoc>(
     COLLECTIONS.YARN_CLAIMS,
-    (c) => c.weekKey.replace(/-/g, "") === normalizedWeekKey && c.status === "confirmed",
+    { status: "confirmed" },
+    (c) => c.weekKey.replace(/-/g, "") === normalizedWeekKey,
   );
 
   const lines: string[] = [
@@ -408,14 +409,12 @@ export async function createSettlementBatchAndExportBankCsv(
     throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `今日结款批次已生成：${batchId}`);
   }
 
-  const accounts = await db.find<WeaverAccountDoc>(
-    COLLECTIONS.WEAVER_ACCOUNTS,
-    (a) => a.payableBalanceFen > 0,
-  );
-  const readyPkgs = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.status === "settled_ready" || p.status === "lost_compensated",
-  );
+  const accounts = await db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
+    payableBalanceFen: { $gt: 0 },
+  });
+  const readyPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: { $in: ["settled_ready", "lost_compensated"] },
+  });
 
   const lines = ["收款户名,收款银行账号,金额(元),备注(附订单台账批次)"];
   const items: SettlementBatchDoc["items"] = [];

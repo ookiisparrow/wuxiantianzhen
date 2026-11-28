@@ -72,10 +72,14 @@ export async function submitFinishedWork(
   }
 
   // pHash cross-package duplicate check
-  const priorReviews = await db.find<PhotoReviewDoc>(
-    COLLECTIONS.PHOTO_REVIEWS,
-    (r) => r.targetId !== pkg._id && r.imageHashes.some((h) => params.imageHashes.includes(h)),
-  );
+  const priorReviews =
+    params.imageHashes.length > 0
+      ? await db.findWhere<PhotoReviewDoc>(
+          COLLECTIONS.PHOTO_REVIEWS,
+          { imageHashes: { $in: params.imageHashes } },
+          (r) => r.targetId !== pkg._id,
+        )
+      : [];
   const duplicateFlag = priorReviews.length > 0;
 
   // High-credit merged 1-step direct ship (ONLY if no duplicate image hash hit!)
@@ -318,7 +322,7 @@ export async function castVolunteerVote(
     },
   );
 
-  const allVotes = await db.find<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, (v) => v.reviewId === rev._id);
+  const allVotes = await db.findWhere<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, { reviewId: rev._id });
   const scores = allVotes.map((v) => v.score).sort((a, b) => a - b);
   const spread = scores.length > 0 ? scores[scores.length - 1]! - scores[0]! : 0;
 
@@ -384,15 +388,15 @@ export async function sweepPhotoReviewSla(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
 ): Promise<{ autoApproved: number; escalatedToAdmin: number }> {
-  const overdue = await db.find<PhotoReviewDoc>(
-    COLLECTIONS.PHOTO_REVIEWS,
-    (r) => r.status === "pending" && nowUtcMs >= r.slaDeadlineAt,
-  );
+  const overdue = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+    status: "pending",
+    slaDeadlineAt: { $lte: nowUtcMs },
+  });
   let autoApproved = 0;
   let escalatedToAdmin = 0;
 
   for (const rev of overdue) {
-    const votes = await db.find<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, (v) => v.reviewId === rev._id);
+    const votes = await db.findWhere<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, { reviewId: rev._id });
     let allHighAndTrusted = votes.length >= 2 && votes.every((v) => v.score >= 4);
     if (allHighAndTrusted) {
       for (const v of votes) {
@@ -838,7 +842,7 @@ export async function handleKuaidi100Webhook(
     ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId));
   }
   if (!ship && params.taskId) {
-    const found = await db.find<ShipmentDoc>(COLLECTIONS.SHIPMENTS, (s) => s.kuaidi100TaskId === params.taskId);
+    const found = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { kuaidi100TaskId: params.taskId });
     ship = found[0] ?? null;
   }
   if (!ship) {
@@ -1164,9 +1168,10 @@ export async function sweepUnscheduledMpPickups(
   logisticsPort: LogisticsPort,
   nowUtcMs: number = Date.now(),
 ): Promise<{ retriedCount: number; scheduledCount: number; escalatedToManualHold: number }> {
-  const pendingShips = await db.find<ShipmentDoc>(
+  const pendingShips = await db.findWhere<ShipmentDoc>(
     COLLECTIONS.SHIPMENTS,
-    (s) => s.fulfillMode === "kuaidi100_pickup" && s.status === "ready_to_ship" && !s.kuaidi100TaskId,
+    { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship" },
+    (s) => !s.kuaidi100TaskId,
   );
   let retriedCount = 0;
   let scheduledCount = 0;
@@ -1190,10 +1195,10 @@ export async function sweepSettleEligiblePackages(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
 ): Promise<{ settledReadyCount: number }> {
-  const due = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.status === "signed" && p.settleEligibleAt !== undefined && nowUtcMs >= p.settleEligibleAt,
-  );
+  const due = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    status: "signed",
+    settleEligibleAt: { $lte: nowUtcMs },
+  });
 
   let settledReadyCount = 0;
   for (const pkg of due) {

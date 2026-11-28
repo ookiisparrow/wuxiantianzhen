@@ -77,9 +77,10 @@ export async function checkProductSellability(
     return { sellable: false, availableReadyUnits: 0, reason: "off_sale" };
   }
 
-  const stocks = await db.find<WeaverStockDoc>(
+  const stocks = await db.findWhere<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK,
-    (s) => s.skuCode === prod.skuCode && s.availableQty > 0 && s.weaverId !== params.buyerUserId,
+    { skuCode: prod.skuCode, availableQty: { $gt: 0 } },
+    (s) => s.weaverId !== params.buyerUserId,
   );
   const availableReadyUnits = stocks.reduce((sum, s) => sum + s.availableQty, 0);
   const maxSingleWeaverReady = stocks.reduce((m, s) => Math.max(m, s.availableQty), 0);
@@ -101,18 +102,15 @@ export async function checkProductSellability(
   }
 
   const [weavers, inFlightPkgs, enrollments] = await Promise.all([
-    db.find<UserDoc>(
+    db.findWhere<UserDoc>(
       COLLECTIONS.USERS,
-      (u) =>
-        u.roles.includes("weaver") &&
-        u.funnelStage === "approved" &&
-        u.acceptingOrders &&
-        u._id !== params.buyerUserId,
+      { roles: "weaver", funnelStage: "approved", acceptingOrders: true },
+      (u) => u._id !== params.buyerUserId,
     ),
-    db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) =>
-      ["confirming", "waiting_dispatch", "offered", "making", "photo_review"].includes(p.status),
-    ),
-    db.find<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, (e) => e.status === "certified"),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
+    }),
+    db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
   ]);
 
   const certifiedByWeaver = new Map<string, string[]>();
@@ -224,9 +222,10 @@ export async function createMpBuyerOrder(
   let reservedStockWeaverId: string | undefined;
 
   if (prod.saleType === "ready_stock") {
-    const stocks = await db.find<WeaverStockDoc>(
+    const stocks = await db.findWhere<WeaverStockDoc>(
       COLLECTIONS.WEAVER_STOCK,
-      (s) => s.skuCode === prod.skuCode && s.availableQty >= qty && s.weaverId !== params.buyerUserId,
+      { skuCode: prod.skuCode, availableQty: { $gte: qty } },
+      (s) => s.weaverId !== params.buyerUserId,
     );
     stocks.sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt);
     let locked = false;
@@ -302,10 +301,9 @@ export async function handleWxPaySuccessWebhook(
   const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
   if (!ord) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
 
-  const existingPkgs = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.orderIds.includes(ord._id),
-  );
+  const existingPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    orderIds: ord._id,
+  });
   if (ord.status !== "unpaid" && existingPkgs[0]) {
     return { packageId: existingPkgs[0]._id, alreadyProcessed: true };
   }
@@ -419,7 +417,7 @@ export async function requestMpBuyerRefund(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "当前订单未支付，不可发起退款");
   }
 
-  const pkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.orderIds.includes(ord._id));
+  const pkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { orderIds: ord._id });
   const pkg = pkgs[0];
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到关联履约包裹");
 
@@ -446,7 +444,7 @@ export async function requestMpBuyerRefund(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后7天无理由退货时效");
   }
 
-  const existingRefunds = await db.find<RefundDoc>(COLLECTIONS.REFUNDS, (r) => r.orderId === ord._id);
+  const existingRefunds = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: ord._id });
   if (existingRefunds.some((r) => ["pending_review", "refunding", "succeeded"].includes(r.status))) {
     throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中或已完成的退款单");
   }

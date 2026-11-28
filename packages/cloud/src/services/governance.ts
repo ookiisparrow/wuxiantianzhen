@@ -103,11 +103,10 @@ export async function listTickets(
   db: DbAdapter,
   filter: { userId?: string; status?: TicketStatus; role?: "buyer" | "weaver" } = {},
 ): Promise<TicketDoc[]> {
-  const tickets = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => {
-    if (filter.userId && t.userId !== filter.userId) return false;
-    if (filter.status && t.status !== filter.status) return false;
-    if (filter.role && t.role !== filter.role) return false;
-    return true;
+  const tickets = await db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, {
+    userId: filter.userId,
+    status: filter.status,
+    role: filter.role,
   });
   tickets.sort((a, b) => b.createdAt - a.createdAt);
   return tickets;
@@ -208,10 +207,10 @@ export async function requestWeaverExit(
     throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
   }
 
-  const blocking = await db.find<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES,
-    (p) => p.assignedWeaverId === params.weaverId && UNSETTLED_PACKAGE_STATUSES.has(p.status),
-  );
+  const blocking = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+    assignedWeaverId: params.weaverId,
+    status: { $in: [...UNSETTLED_PACKAGE_STATUSES] },
+  });
   if (blocking.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
@@ -220,10 +219,10 @@ export async function requestWeaverExit(
     );
   }
 
-  const lockedStocks = await db.find<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK,
-    (s) => s.weaverId === params.weaverId && s.reservedQty > 0,
-  );
+  const lockedStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+    weaverId: params.weaverId,
+    reservedQty: { $gt: 0 },
+  });
   if (lockedStocks.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
@@ -231,10 +230,10 @@ export async function requestWeaverExit(
     );
   }
 
-  const inFlightClaims = await db.find<YarnClaimDoc>(
-    COLLECTIONS.YARN_CLAIMS,
-    (c) => c.weaverId === params.weaverId && ["reserved", "confirmed", "dispatched"].includes(c.status),
-  );
+  const inFlightClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
+    weaverId: params.weaverId,
+    status: { $in: ["reserved", "confirmed", "dispatched"] },
+  });
   if (inFlightClaims.length > 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有在途周度领线单未完结，请先确认收货或取消后再申请退出");
   }
@@ -258,9 +257,10 @@ export async function requestWeaverExit(
       depPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(funnel.depositRefId));
     }
     if (!depPay || depPay.status !== "paid") {
-      const paidDeps = await db.find<PaymentDoc>(
+      const paidDeps = await db.findWhere<PaymentDoc>(
         COLLECTIONS.PAYMENTS,
-        (p) => p.buyerUserId === params.weaverId && p.orderId.startsWith("DEP_") && p.status === "paid",
+        { buyerUserId: params.weaverId, status: "paid" },
+        (p) => p.orderId.startsWith("DEP_"),
       );
       paidDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0));
       depPay = paidDeps[0] ?? null;
@@ -316,10 +316,11 @@ export async function requestWeaverExit(
     );
   }
 
-  const stocks = await db.find<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK,
-    (s) => s.weaverId === params.weaverId && s.availableQty > 0 && s.reservedQty === 0,
-  );
+  const stocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+    weaverId: params.weaverId,
+    availableQty: { $gt: 0 },
+    reservedQty: 0,
+  });
   for (const st of stocks) {
     await db.atomicUpdate<WeaverStockDoc>(
       COLLECTIONS.WEAVER_STOCK,
@@ -367,13 +368,13 @@ export async function sweepOfferPreExpirySmsReminders(
   notifyPort: NotificationPort,
   nowUtcMs: number = Date.now(),
 ): Promise<{ smsSentCount: number }> {
-  const expiringSoon = await db.find<DispatchOfferDoc>(
+  const expiringSoon = await db.findWhere<DispatchOfferDoc>(
     COLLECTIONS.DISPATCH_OFFERS,
-    (o) =>
-      o.status === "pending" &&
-      !o.smsReminderSentAt &&
-      o.expireAt > nowUtcMs &&
-      o.expireAt - nowUtcMs <= 10 * MINUTE_MS,
+    {
+      status: "pending",
+      expireAt: { $gt: nowUtcMs, $lte: nowUtcMs + 10 * MINUTE_MS },
+    },
+    (o) => !o.smsReminderSentAt,
   );
 
   let smsSentCount = 0;
@@ -414,11 +415,10 @@ export async function sweepOfferPreExpirySmsReminders(
 
 export async function computeCurrentMonthSalesFen(db: DbAdapter, nowUtcMs: number = Date.now()): Promise<Fen> {
   const currentYm = formatCstYmd(nowUtcMs).slice(0, 7);
-  const paidOrders = await db.find<OrderDoc>(
+  const paidOrders = await db.findWhere<OrderDoc>(
     COLLECTIONS.ORDERS,
-    (o) =>
-      (o.status === "paid" || o.status === "fulfilled") &&
-      formatCstYmd(o.paidAt ?? o.createdAt).slice(0, 7) === currentYm,
+    { status: { $in: ["paid", "fulfilled"] } },
+    (o) => formatCstYmd(o.paidAt ?? o.createdAt).slice(0, 7) === currentYm,
   );
   let total = ZERO_FEN;
   for (const ord of paidOrders) {
@@ -445,17 +445,15 @@ export async function runDailyDueAndStockAlerts(
   taxAlertTriggered: boolean;
 }> {
   const [nearDuePkgs, staleStocks, currentMonthSalesFen, finCfg] = await Promise.all([
-    db.find<OrderPackageDoc>(
+    db.findWhere<OrderPackageDoc>(
       COLLECTIONS.ORDER_PACKAGES,
-      (p) =>
-        ["making", "photo_review", "awaiting_seal", "ready_to_ship"].includes(p.status) &&
-        p.dueAt !== undefined &&
-        p.dueAt - nowUtcMs <= 48 * HOUR_MS,
+      { status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] } },
+      (p) => p.dueAt !== undefined && p.dueAt - nowUtcMs <= 48 * HOUR_MS,
     ),
-    db.find<WeaverStockDoc>(
-      COLLECTIONS.WEAVER_STOCK,
-      (s) => s.availableQty > 0 && nowUtcMs - s.oldestCreatedAt >= 7 * DAY_MS,
-    ),
+    db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+      availableQty: { $gt: 0 },
+      oldestCreatedAt: { $lte: nowUtcMs - 7 * DAY_MS },
+    }),
     computeCurrentMonthSalesFen(db, nowUtcMs),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance"),
   ]);

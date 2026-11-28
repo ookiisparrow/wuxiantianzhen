@@ -31,7 +31,7 @@ export async function loginOrMergeUser(
   const defaultRole: UserRole = input.app === "mp-buyer" ? "buyer" : "weaver";
 
   // 1. Lookup by current app's openid
-  const byOpenid = await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u[openidField] === input.openid);
+  const byOpenid = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { [openidField]: input.openid });
   if (byOpenid[0]) {
     const existing = byOpenid[0];
     if (input.unionid && !existing.unionid) {
@@ -51,7 +51,7 @@ export async function loginOrMergeUser(
     );
   }
 
-  const byPhone = await db.find<UserDoc>(COLLECTIONS.USERS, (u) => u.phone === normalizedPhone);
+  const byPhone = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone: normalizedPhone });
   if (byPhone[0]) {
     const existing = byPhone[0];
     if (existing.unionid && input.unionid && existing.unionid !== input.unionid) {

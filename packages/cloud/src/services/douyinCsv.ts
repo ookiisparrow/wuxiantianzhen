@@ -124,10 +124,11 @@ export async function previewDouyinImport(
     } else {
       newOrderCount++;
       const mKey = buildCustomerMergeKey(r);
-      const existingConfirming = await db.find<OrderPackageDoc>(
-        COLLECTIONS.ORDER_PACKAGES,
-        (p) => p.channel === "douyin_online" && p.status === "confirming" && p.mergeKey === mKey,
-      );
+      const existingConfirming = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+        channel: "douyin_online",
+        status: "confirming",
+        mergeKey: mKey,
+      });
       if (existingConfirming.length > 0) mergedIntoExistingPkgCount++;
     }
   }
@@ -503,14 +504,14 @@ export async function commitDouyinImport(
     }
 
     // Try merging into an open `confirming` package for the same customer within工时 cap
-    const candidates = await db.find<OrderPackageDoc>(
+    const candidates = await db.findWhere<OrderPackageDoc>(
       COLLECTIONS.ORDER_PACKAGES,
-      (p) =>
-        p.channel === "douyin_online" &&
-        p.status === "confirming" &&
-        p.mergeKey === mergeKey &&
-        now < p.dispatchableAt &&
-        p.totalMin + itemMin <= maxMin,
+      {
+        channel: "douyin_online",
+        status: "confirming",
+        mergeKey,
+      },
+      (p) => now < p.dispatchableAt && p.totalMin + itemMin <= maxMin,
     );
 
     if (candidates[0]) {

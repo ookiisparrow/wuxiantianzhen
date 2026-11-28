@@ -1,5 +1,25 @@
 import { AppError, ERROR_CODES, type CollectionName } from "@wxtz/shared";
-import type { BaseDoc, DbAdapter } from "../kit/db.ts";
+import {
+  matchesDbFilter,
+  type BaseDoc,
+  type DbAdapter,
+  type DbFilter,
+  type DbPrimitive,
+  type DbRangeCondition,
+} from "../kit/db.ts";
+
+export interface WxCloudCommandExpr {
+  and?(other: WxCloudCommandExpr): WxCloudCommandExpr;
+}
+
+export interface WxCloudCommand {
+  in(values: DbPrimitive[]): unknown;
+  gt(value: number): WxCloudCommandExpr;
+  gte(value: number): WxCloudCommandExpr;
+  lt(value: number): WxCloudCommandExpr;
+  lte(value: number): WxCloudCommandExpr;
+  and?(...exprs: unknown[]): unknown;
+}
 
 /**
  * Minimal structural typing for `wx-server-sdk` database instance so `@wxtz/cloud`
@@ -21,6 +41,7 @@ export interface WxCloudCollection {
 }
 
 export interface WxCloudDatabase {
+  command?: WxCloudCommand;
   collection(name: string): WxCloudCollection;
   runTransaction<T>(fn: (tx: WxCloudDatabase) => Promise<T>): Promise<T>;
 }
@@ -58,9 +79,48 @@ export class WxCloudDbAdapter implements DbAdapter {
     }
   }
 
-  async find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
+  private buildCloudQuery(filter: DbFilter): Record<string, unknown> | null {
+    const cmd = this.db.command;
+    const out: Record<string, unknown> = {};
+    for (const [key, cond] of Object.entries(filter)) {
+      if (cond === undefined) continue;
+      if (typeof cond === "string" || typeof cond === "number" || typeof cond === "boolean") {
+        out[key] = cond;
+        continue;
+      }
+      if ("$in" in cond && Array.isArray(cond.$in)) {
+        if (cond.$in.length === 0) return null;
+        out[key] = cmd ? cmd.in([...cond.$in]) : { $in: [...cond.$in] };
+        continue;
+      }
+      const range = cond as DbRangeCondition;
+      if (cmd) {
+        const exprs: WxCloudCommandExpr[] = [];
+        if (range.$gt !== undefined) exprs.push(cmd.gt(range.$gt));
+        if (range.$gte !== undefined) exprs.push(cmd.gte(range.$gte));
+        if (range.$lt !== undefined) exprs.push(cmd.lt(range.$lt));
+        if (range.$lte !== undefined) exprs.push(cmd.lte(range.$lte));
+        if (exprs.length === 1) {
+          out[key] = exprs[0];
+        } else if (exprs.length > 1) {
+          out[key] = cmd.and
+            ? cmd.and(...exprs)
+            : exprs.reduce((acc, cur) => (acc.and ? acc.and(cur) : cur));
+        }
+      } else {
+        out[key] = { ...range };
+      }
+    }
+    return out;
+  }
+
+  private async paginateWhere<T extends BaseDoc>(
+    col: CollectionName,
+    whereQuery: Record<string, unknown>,
+    predicate?: (doc: T) => boolean,
+  ): Promise<T[]> {
     const out: T[] = [];
-    const baseQuery = this.db.collection(col).where({});
+    const baseQuery = this.db.collection(col).where(whereQuery);
 
     if (typeof baseQuery.skip === "function") {
       // Real CloudBase server SDK caps single `.get()` at 100 docs; paginate cleanly until exhausted
@@ -71,7 +131,7 @@ export class WxCloudDbAdapter implements DbAdapter {
         const batch = res.data ?? [];
         for (const raw of batch) {
           const doc = raw as T;
-          if (predicate(doc)) out.push(doc);
+          if (!predicate || predicate(doc)) out.push(doc);
         }
         if (batch.length < pageSize) break;
         offset += batch.length;
@@ -83,9 +143,27 @@ export class WxCloudDbAdapter implements DbAdapter {
     const res = await baseQuery.limit(Number.MAX_SAFE_INTEGER).get();
     for (const raw of res.data ?? []) {
       const doc = raw as T;
-      if (predicate(doc)) out.push(doc);
+      if (!predicate || predicate(doc)) out.push(doc);
     }
     return out;
+  }
+
+  async find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
+    return this.paginateWhere<T>(col, {}, predicate);
+  }
+
+  async findWhere<T extends BaseDoc>(
+    col: CollectionName,
+    filter: DbFilter,
+    refine?: (doc: T) => boolean,
+  ): Promise<T[]> {
+    const cloudQuery = this.buildCloudQuery(filter);
+    if (cloudQuery === null) return [];
+    return this.paginateWhere<T>(
+      col,
+      cloudQuery,
+      (doc) => matchesDbFilter(doc as unknown as Record<string, unknown>, filter) && (!refine || refine(doc)),
+    );
   }
 
   async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
