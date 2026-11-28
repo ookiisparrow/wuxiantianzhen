@@ -2,8 +2,7 @@
   "pages": [
     "pages/mall/index",
     "pages/order/index",
-    "pages/volunteer/index",
-    "pages/deposit-cashier/index"
+    "pages/volunteer/index"
   ],
   "window": {
     "navigationBarTitleText": "无限天真手作商城",

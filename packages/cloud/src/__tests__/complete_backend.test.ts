@@ -26,7 +26,6 @@ import {
   createCloudMainHandler,
   createMockExternalPorts,
   dispatchCloudAction,
-  ledgerKeyDepositOut,
   ledgerKeyShipFee,
   reconcileWeaverAccount,
   recruitFunnelId,
@@ -95,8 +94,8 @@ async function onboardApprovedWeaverViaRouter(params: {
   );
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
@@ -110,14 +109,13 @@ async function onboardApprovedWeaverViaRouter(params: {
   );
   const appRes = await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
-    "admin.funnelApproveDeposit",
+    "admin.funnelApproveContract",
     {
       userId: weaverId,
       weaverNo,
+      contractVersion: "v2026.11",
       dailyCapacityMin: 300,
       base12Codes: ["YARN-WHITE-01", "YARN-MINT-03"],
-      depositChannel: "mp_buyer_cashier",
-      depositRefId: `DEP_${weaverNo}`,
     },
   );
   assert.equal(appRes.ok, true);
@@ -771,7 +769,7 @@ test("3. Master data CRUD enforces yarnPoolAccrualFen >= materialCostFen, dedupl
   assert.equal((scStep1 as any).data.passedQuizAndRegion, true);
 });
 
-test("4. Tickets, restock watch, order-acceptance toggle, and weaver deposit exit (blocked until 7d + payout settled, 100% ledger reconciliation)", async () => {
+test("4. Tickets, restock watch, order-acceptance toggle, and zero-deposit weaver exit (blocked until 7d + payout settled, 100% ledger reconciliation)", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 24, 4, 0, 0);
@@ -917,10 +915,10 @@ test("4. Tickets, restock watch, order-acceptance toggle, and weaver deposit exi
   assert.equal(toggleRes.ok, true);
   assert.equal((toggleRes as any).data.acceptingOrders, false);
 
-  // Attempt deposit exit while package is still `signed` (< 7d unsettled) -> BLOCKED!
+  // Attempt exit while package is still `signed` (< 7d unsettled) -> BLOCKED!
   const prematureExit = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_exit", adminJwtSecret: SECRET, nowUtcMs: tSigned + 2 * DAY_MS },
-    "weaver.requestDepositExit",
+    "weaver.requestExit",
     {},
   );
   assert.equal(prematureExit.ok, false);
@@ -944,21 +942,18 @@ test("4. Tickets, restock watch, order-acceptance toggle, and weaver deposit exi
     { batchId: (batchExp as any).data.batchId },
   );
 
-  // Now weaver deposit exit SUCCEEDS, refunding 20,000 Fen with 100% zero-diff ledger reconciliation!
+  // Now zero-deposit weaver exit SUCCEEDS with refundedFen = 0 and 100% zero-diff ledger reconciliation!
   const okExit = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_exit", adminJwtSecret: SECRET, nowUtcMs: tSettle + 300 },
-    "weaver.requestDepositExit",
+    "weaver.requestExit",
     {},
   );
   assert.equal(okExit.ok, true);
-  assert.equal((okExit as any).data.refundedFen, 20000);
-
-  const depOutEntry = await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyDepositOut(weaverId));
-  assert.ok(depOutEntry);
-  assert.equal(depOutEntry.eventType, "deposit_out");
+  assert.equal((okExit as any).data.refundedFen, 0);
 
   const funnelAfter = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(weaverId));
-  assert.equal(funnelAfter?.depositStatus, "refunded");
+  assert.equal(funnelAfter?.depositStatus, "abolished");
+  assert.ok(funnelAfter?.exitedAt);
 
   const recon = await reconcileWeaverAccount(db, weaverId);
   assert.equal(recon.ok, true);

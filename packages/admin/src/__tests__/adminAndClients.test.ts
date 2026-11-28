@@ -98,11 +98,11 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s 
   assert.match(cleanCode, /setVisualEffectOnCapture/);
   assert.doesNotMatch(cleanCode, /createInnerAudioContext|getBackgroundAudioManager/);
 
-  // 3. Verify all registered pages in mp-buyer/app.json exist + 8s volunteer countdown + deposit cashier
+  // 3. Verify all registered pages in mp-buyer/app.json exist + 8s volunteer countdown + zero deposit cashier
   const buyerAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-buyer/app.json"), "utf8"),
   ) as { pages: string[] };
-  assert.equal(buyerAppJson.pages.length, 4);
+  assert.equal(buyerAppJson.pages.length, 3);
   for (const pg of buyerAppJson.pages) {
     for (const ext of [".ts", ".wxml", ".wxss", ".json"]) {
       assert.ok(
@@ -111,6 +111,11 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s 
       );
     }
   }
+  assert.equal(
+    fs.existsSync(path.join(ROOT, "packages/mp-buyer/pages/deposit-cashier")),
+    false,
+    "deposit-cashier page directory must be deleted",
+  );
 
   const volunteerTs = fs.readFileSync(
     path.join(ROOT, "packages/mp-buyer/pages/volunteer/index.ts"),
@@ -119,19 +124,13 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s 
   assert.match(volunteerTs, /countdownSec:\s*8/);
   assert.match(volunteerTs, /Math\.max\(8000,/);
 
-  const cashierTs = fs.readFileSync(
-    path.join(ROOT, "packages/mp-buyer/pages/deposit-cashier/index.ts"),
-    "utf8",
-  );
-  assert.match(cashierTs, /buyer\.payWeaverDeposit/);
-
   // 4. Verify Admin HTML console exists & default weekKey matches backend YYYY-Www format without hyphen
   const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
   assert.match(adminHtml, /id="yarnWeekKey"[^>]*value="2026W48"/);
   assert.ok(fs.existsSync(path.join(ROOT, "packages/admin/src/console.js")));
 });
 
-test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, deposit webhook, 50g skein check & low-stock claim)", async () => {
+test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, 50g skein check & low-stock claim)", async () => {
   const { registerHooks } = await import("node:module");
   const { fileURLToPath, pathToFileURL } = await import("node:url");
   const {
@@ -319,18 +318,38 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   assert.ok(ordPage.data.currentOrderId.startsWith("ord_"));
   assert.equal(ordPage.data.orderStatus, "paid_waiting_dispatch");
 
-  // 3. Deposit cashier prepay + webhook.wxpay records 20,000 Fen deposit
-  const dep = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_b_r18", adminJwtSecret: SECRET, nowUtcMs: now },
-    "buyer.payWeaverDeposit",
-    {},
+  // 3. Funnel page signs online cooperation contract with zero deposit (`weaver.signContract`)
+  loadingKey = "funnel";
+  await import("../../../mp-weaver/pages/funnel/index.ts");
+  const candRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_cand_r18", adminJwtSecret: SECRET, nowUtcMs: now },
+    "auth.login",
+    { phone: "13619191919" },
   );
-  const depWh = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: now + 10 },
-    "webhook.wxpay",
-    { orderId: (dep as any).data.outTradeNo, wxTransactionId: "WX_DEP_R18" },
-  );
-  assert.equal(depWh.ok, true);
+  const candId = (candRes as any).data.user._id as string;
+  await db.insert(COLLECTIONS.RECRUIT_FUNNEL, {
+    _id: `funnel_${candId}`,
+    userId: candId,
+    stage: "pending_contract",
+    regionCheckPassed: true,
+    ageConfirmed: true,
+    quizAttempts: 1,
+    portfolioAttempts: 1,
+    trialAttempts: 1,
+    sampleAttempts: 1,
+    sampleInspectResult: "pass",
+    depositStatus: "abolished",
+    version: 3,
+    updatedAt: now,
+  });
+  activeOpenid = "oid_w_cand_r18";
+  const funnelPage = {
+    ...pages.funnel,
+    data: { ...structuredClone(pages.funnel.data), funnelStage: "pending_contract" },
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await funnelPage.onSignContract();
+  assert.equal(funnelPage.data.funnelStage, "approved");
 
   // 4. Weaver workbench detects `needCheck` (50g skein check) & yarn page sets low-stock default `claimQty = 3`
   activeOpenid = "oid_w_r18";

@@ -240,7 +240,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 * `settlementBatches`（`_id: batch_${YYYYMMDD}`）：14 天批量结款批次、人数、总金额、**网银标准批量代发模板（招行/网商银行格式）Excel 导出记录**、打款回执一键核销态。
 * `notifications`（`_id: ntf_<ulid>`）：订阅消息授权余量池（在织女端开关接单、交成品照、确认收货、看收入、核对余线等高频按钮顺手挂载订阅授权蓄水，大幅节省短信费）、触达结果、超时前 10 分钟短信补发记录。
 * `auditLog`（`_id: aud_<ulid>`）：运营关键动作审计（改派、强制审过、修改配置、导出结款）。
-* `config`（`_id: <key>`）：动态配置项，含 `regions` 与 `activeRecruitRegions`（一期 `['jzh']`）、`recruitGate`、`dispatchWindow`（8–21 整点）、**`queueHorizonDays`（按渠道分开锁排队工时上限：`mp_wechat: 3` 天可用工时，匹配“3–5 天内发出”承诺；`douyin_online` 按预售天数单独配）**、**`stallGuard`（中途停工快速熔断：接单 `12h` 内无责主动转单；队首超 `24h` 无动静自动询问，`6h` 不回自动收回改派，夜间睡眠时段顺延）**、`reviewSlaHours`（`2`，盲审超 2 小时满 2 票全优自动放行否则弹运营）、`monthlyRevenueTaxAlertFen`（个体户月流水免税临界预警线）、`yarnShippingRates`、`yarnMinQty`（3 团）、`yarnLowAlertSkeins`（`1`）、`payoutChannel`、`depositChannel`、`wxpayActiveMch`、`kuaidi100Config`、`stockClearDays`（7 天）。
+* `config`（`_id: <key>`）：动态配置项，含 `regions` 与 `activeRecruitRegions`（一期 `['jzh']`）、`recruitGate`、`dispatchWindow`（8–21 整点）、**`queueHorizonDays`（按渠道分开锁排队工时上限：`mp_wechat: 3` 天可用工时，匹配“3–5 天内发出”承诺；`douyin_online` 按预售天数单独配）**、**`stallGuard`（中途停工快速熔断：接单 `12h` 内无责主动转单；队首超 `24h` 无动静自动询问，`6h` 不回自动收回改派，夜间睡眠时段顺延）**、`reviewSlaHours`（`2`，盲审超 2 小时满 2 票全优自动放行否则弹运营）、`monthlyRevenueTaxAlertFen`（个体户月流水免税临界预警线）、`yarnShippingRates`、`yarnMinQty`（3 团）、`yarnLowAlertSkeins`（`1`）、`payoutChannel`、`wxpayActiveMch`、`kuaidi100Config`、`stockClearDays`（7 天）。
 
 ---
 

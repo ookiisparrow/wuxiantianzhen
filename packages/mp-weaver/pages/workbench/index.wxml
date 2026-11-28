@@ -2,7 +2,7 @@
   <view class="card summary-card">
     <view class="summary-header">
       <text class="weaver-no">工号：{{weaverNo}}</text>
-      <text class="deposit-tag">履约保证金 ¥{{depositYuan}}（随时可退）</text>
+      <text class="deposit-tag">零押金合作</text>
     </view>
     <view class="metrics-row">
       <view class="metric">

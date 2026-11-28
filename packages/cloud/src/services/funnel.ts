@@ -4,12 +4,9 @@ import {
   HOUR_MS,
   AppError,
   ERROR_CODES,
-  LEDGER_ACCOUNT_CODES,
-  WEAVER_DEPOSIT_FEN,
   RECRUIT_FUNNEL_SPEC,
   canTransition,
   inferRegionFromProvince,
-  type DepositChannel,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
   type RegionCode,
@@ -18,15 +15,14 @@ import {
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
-import { recordWeaverDeposit } from "../kit/ledger.ts";
 import { createBase12Inventory } from "../kit/yarnInventory.ts";
 
 /**
- * Finalized 4-step weaver onboarding funnel (docs/07 §4.2, Round 9 Q5):
- *   Step 1 (`apply_entry`): active region check (e.g. ['jzh']) + 8-question quiz + 3 portfolio photos (<=2 tries)
- *   Step 2 (`trial_make`): acknowledge 200-Yuan deposit notice + non-commercial exam sample photo review (<=2 tries)
+ * Finalized 4-step zero-deposit weaver onboarding funnel (docs/07 §4.2, 2026-11-27 Legal Spec):
+ *   Step 1 (`apply_entry`): active region check (e.g. ['jzh']) + 18+ age declaration + 8-question quiz + 3 portfolio photos (<=2 tries)
+ *   Step 2 (`trial_make`): non-commercial exam sample photo review (<=2 tries, zero deposit)
  *   Step 3 (`sample_inspect`): self-paid physical sample inspection (<=1 retry, no shipping reimbursement)
- *   Step 4 (`pending_deposit` -> `approved`): pay 200-Yuan cooperative deposit -> initialize pool='mp' & base-12 yarns
+ *   Step 4 (`pending_contract` -> `approved`): sign online cooperation contract (`weaver.signContract` / `admin.funnelApproveContract`)
  */
 export async function submitFunnelEntryStep1(
   db: DbAdapter,
@@ -35,12 +31,16 @@ export async function submitFunnelEntryStep1(
     province: string;
     city: string;
     activeRecruitRegions: readonly RegionCode[]; // default ['jzh'] in Stage 1
+    ageConfirmed?: boolean;
     quizCorrectCount: number; // out of 8, pass >= 7
     portfolioPhotoFileIds: string[];
     nowUtcMs?: number;
   },
 ): Promise<{ passedQuizAndRegion: boolean; stage: RecruitFunnelDoc["stage"]; reason?: string }> {
   const now = params.nowUtcMs ?? Date.now();
+  if (params.ageConfirmed === false) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "报名接单须年满 18 周岁");
+  }
   const fId = recruitFunnelId(params.userId);
   const existing = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
 
@@ -54,7 +54,7 @@ export async function submitFunnelEntryStep1(
   const region = inferRegionFromProvince(params.province);
   const regionOk = params.activeRecruitRegions.includes(region);
 
-  const isReapplyingAfterExit = existing?.depositStatus === "refunded";
+  const isReapplyingAfterExit = Boolean(existing?.exitedAt) || existing?.depositStatus === "refunded";
   const prevAttempts =
     existing && existing.stage !== "rejected" && !isReapplyingAfterExit ? existing.quizAttempts : 0;
   const nextAttempts = prevAttempts + 1;
@@ -66,12 +66,12 @@ export async function submitFunnelEntryStep1(
       userId: params.userId,
       stage: "rejected",
       regionCheckPassed: false,
+      ageConfirmed: true,
       quizAttempts: nextAttempts,
       portfolioAttempts: existing?.portfolioAttempts ?? 0,
       trialAttempts: 0,
       sampleAttempts: 0,
-      depositStatus: "unpaid",
-      depositAmountFen: WEAVER_DEPOSIT_FEN,
+      depositStatus: "abolished",
       cooldownUntil: now + 30 * DAY_MS,
       version: (existing?.version ?? 0) + 1,
       updatedAt: now,
@@ -87,12 +87,12 @@ export async function submitFunnelEntryStep1(
       userId: params.userId,
       stage: exceeded ? "rejected" : "apply_entry",
       regionCheckPassed: true,
+      ageConfirmed: true,
       quizAttempts: nextAttempts,
       portfolioAttempts: existing?.portfolioAttempts ?? 0,
       trialAttempts: 0,
       sampleAttempts: 0,
-      depositStatus: "unpaid",
-      depositAmountFen: WEAVER_DEPOSIT_FEN,
+      depositStatus: "abolished",
       cooldownUntil: exceeded ? now + 30 * DAY_MS : undefined,
       version: (existing?.version ?? 0) + 1,
       updatedAt: now,
@@ -114,6 +114,7 @@ export async function submitFunnelEntryStep1(
       ...u,
       regionCode: region,
       cityQuotaKey: `${params.province.trim()}-${params.city.trim()}`,
+      ageConfirmedAt: u.ageConfirmedAt ?? now,
       funnelStage: "apply_entry",
       updatedAt: now,
     }),
@@ -125,12 +126,12 @@ export async function submitFunnelEntryStep1(
     userId: params.userId,
     stage: "apply_entry",
     regionCheckPassed: true,
+    ageConfirmed: true,
     quizAttempts: nextAttempts,
     portfolioAttempts: portfolioAttemptNo,
     trialAttempts: 0,
     sampleAttempts: 0,
-    depositStatus: "unpaid",
-    depositAmountFen: WEAVER_DEPOSIT_FEN,
+    depositStatus: "abolished",
     version: (existing?.version ?? 0) + 1,
     updatedAt: now,
   };
@@ -159,24 +160,17 @@ export async function submitFunnelEntryStep1(
 }
 
 /**
- * Portfolio review passed + weaver acknowledges 200-Yuan deposit notice -> unlocks Step 2 non-commercial exam sample!
+ * Portfolio review passed -> unlocks Step 2 non-commercial exam sample (zero deposit).
  */
 export async function passPortfolioAndUnlockExamSample(
   db: DbAdapter,
   params: {
     userId: string;
-    ackDepositNotice: boolean;
     examSampleCode?: string; // e.g. "EXAM-MINI-MUSHROOM-01" (non-commercial!)
     requireApprovedPortfolio?: boolean;
     nowUtcMs?: number;
   },
 ): Promise<RecruitFunnelDoc> {
-  if (!params.ackDepositNotice) {
-    throw new AppError(
-      ERROR_CODES.VALIDATION_ERROR,
-      "需确认知晓：指定考级作品考察通过后须缴付 200 元合作履约保证金方可正式接单",
-    );
-  }
   const now = params.nowUtcMs ?? Date.now();
   const fId = recruitFunnelId(params.userId);
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
@@ -203,7 +197,6 @@ export async function passPortfolioAndUnlockExamSample(
   const next: RecruitFunnelDoc = {
     ...cur,
     stage: "trial_make",
-    depositNoticeAckAt: now,
     examSampleCode: params.examSampleCode ?? "EXAM-SAMPLE-NON-SALE-01",
     version: cur.version + 1,
     updatedAt: now,
@@ -247,6 +240,7 @@ export async function passTrialPhotosToSampleInspect(
 
 /**
  * Step 3 physical sample inspection (self-paid shipping, max 1 re-shipment on failure).
+ * Passing transitions directly to `pending_contract` (zero deposit).
  */
 export async function recordPhysicalSampleInspection(
   db: DbAdapter,
@@ -270,7 +264,7 @@ export async function recordPhysicalSampleInspection(
   let cooldownUntil: number | undefined;
 
   if (params.passed) {
-    nextStage = "pending_deposit";
+    nextStage = "pending_contract";
   } else if (attempts >= 2) {
     // Initial + 1 retry exhausted -> rejected with 30-day cooldown
     nextStage = "rejected";
@@ -315,49 +309,55 @@ export async function recordPhysicalSampleInspection(
 }
 
 /**
- * Step 4: Weaver pays 200-Yuan cooperative performance deposit -> transitions `pending_deposit -> approved`,
- * assigns `pool = 'mp'`, sets `weaverNo`, and initializes 12 base colors (`wholeSkeins = 1`).
+ * Step 4: Online cooperation contract signing (`pending_contract -> approved`, zero deposit).
+ * Records `contractVersion` and `contractSignedAt`, assigns `pool = 'mp'` and `weaverNo`,
+ * and activates order acceptance without posting any deposit liability.
  */
-export async function completeDepositAndApproveWeaver(
+export async function signContractAndApproveWeaver(
   db: DbAdapter,
   params: {
     userId: string;
-    weaverNo: string;
-    dailyCapacityMin: number;
-    base12Codes: readonly string[];
-    depositChannel: DepositChannel;
-    depositRefId: string;
+    weaverNo?: string;
+    contractVersion?: string;
+    dailyCapacityMin?: number;
+    base12Codes?: readonly string[];
     nowUtcMs?: number;
   },
 ): Promise<UserDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const fId = recruitFunnelId(params.userId);
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-  if (!cur || cur.stage !== "pending_deposit") {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "需先通过实物验收进入待缴保证金阶段");
+  if (!cur || cur.stage !== "pending_contract") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "需先通过实物验收进入待签署合作协议阶段");
   }
 
-  await recordWeaverDeposit(
-    db,
-    params.userId,
-    params.depositChannel === "manual_transfer_verify"
-      ? LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH
-      : LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH,
-    now,
-  );
+  const existingUser = await db.get<UserDoc>(COLLECTIONS.USERS, params.userId);
+  if (!existingUser) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
+  }
+
+  const contractVersion = String(params.contractVersion ?? "v2026.11").trim() || "v2026.11";
+  const fallbackNo = `WV-${(existingUser.regionCode ?? "jzh").toUpperCase()}-${params.userId.slice(-4).toUpperCase()}`;
+  const resolvedWeaverNo = String(params.weaverNo ?? "").trim() || existingUser.weaverNo || fallbackNo;
+  const resolvedCapMin =
+    params.dailyCapacityMin && params.dailyCapacityMin > 0
+      ? params.dailyCapacityMin
+      : existingUser.dailyCapacityMin > 0
+        ? existingUser.dailyCapacityMin
+        : 240;
 
   await db.put<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
     ...cur,
     stage: "approved",
-    depositStatus: "paid",
-    depositChannel: params.depositChannel,
-    depositPaidAt: now,
-    depositRefId: params.depositRefId,
+    contractSignedAt: now,
+    contractVersion,
+    depositStatus: "abolished",
+    exitedAt: undefined,
     version: cur.version + 1,
     updatedAt: now,
   });
 
-  const baseInv = createBase12Inventory(params.base12Codes);
+  const baseInv = createBase12Inventory(params.base12Codes ?? []);
   const upd = await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS,
     params.userId,
@@ -365,12 +365,14 @@ export async function completeDepositAndApproveWeaver(
     (u) => ({
       ...u,
       roles: u.roles.includes("weaver") ? u.roles : [...u.roles, "weaver"],
-      weaverNo: params.weaverNo,
+      weaverNo: resolvedWeaverNo,
       pool: u.pool ?? "mp",
       shippingMode: u.shippingMode ?? "auto_pickup",
       funnelStage: "approved",
+      contractSignedAt: now,
+      contractVersion,
       acceptingOrders: true,
-      dailyCapacityMin: params.dailyCapacityMin,
+      dailyCapacityMin: resolvedCapMin,
       yarnInventory: { ...baseInv, ...u.yarnInventory },
       updatedAt: now,
     }),

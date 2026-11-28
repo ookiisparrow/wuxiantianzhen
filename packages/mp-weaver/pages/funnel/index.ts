@@ -1,7 +1,6 @@
 import { callWeaverCloud } from "../../utils/cloud";
 
 declare const wx: any;
-declare function getApp(): any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
@@ -9,10 +8,11 @@ Page({
     funnelStage: "apply_entry",
     province: "浙江省",
     city: "杭州市",
+    ageConfirmed: true,
     quizCorrectCount: 8,
     portfolioPhotoFileIds: [] as string[],
-    ackDepositNotice: false,
     examSampleCode: "EXAM-SAMPLE-NON-SALE-01",
+    contractVersion: "v2026.11",
   },
 
   onShow() {
@@ -60,6 +60,7 @@ Page({
     const res = await callWeaverCloud("weaver.funnelStep1", {
       province: this.data.province,
       city: this.data.city,
+      ageConfirmed: this.data.ageConfirmed,
       quizCorrectCount: this.data.quizCorrectCount,
       portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
     });
@@ -70,14 +71,8 @@ Page({
     this.syncStage();
   },
 
-  onToggleDepositAck() {
-    this.setData({ ackDepositNotice: !this.data.ackDepositNotice });
-  },
-
   async onUnlockExamSample() {
-    const res = await callWeaverCloud("weaver.funnelAckDeposit", {
-      ackDepositNotice: this.data.ackDepositNotice,
-    });
+    const res = await callWeaverCloud("weaver.unlockExamSample", {});
     this.setData({
       funnelStage: res.stage,
       examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01",
@@ -85,16 +80,11 @@ Page({
     wx.showToast({ title: "已解锁非售卖考级小样", icon: "success" });
   },
 
-  /**
-   * Jumps to `mp-buyer` dedicated cashier page (`pages/deposit-cashier/index`)
-   * so the unified e-commerce merchant account collects the 200-Yuan refundable deposit (`LIAB_WEAVER_DEPOSIT`).
-   */
-  onJumpToDepositCashier() {
-    const app = getApp();
-    const targetAppId = app?.globalData?.buyerCashierAppId || "wxtz-mp-buyer-placeholder";
-    wx.navigateToMiniProgram({
-      appId: targetAppId,
-      path: "pages/deposit-cashier/index",
+  async onSignContract() {
+    const res = await callWeaverCloud("weaver.signContract", {
+      contractVersion: this.data.contractVersion,
     });
+    this.setData({ funnelStage: res.funnelStage || "approved" });
+    wx.showToast({ title: "已签约开通接单", icon: "success" });
   },
 });

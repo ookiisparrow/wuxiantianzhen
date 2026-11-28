@@ -17,7 +17,6 @@ export type WeaverPool = "live" | "mp";
 export type OrderChannel = "douyin_online" | "mp_wechat";
 export type RegionCode = "jzh" | "north" | "sw_ygc" | "nw" | "south_central";
 export type ShippingMode = "auto_pickup" | "self_dropoff";
-export type DepositChannel = "mp_buyer_cashier" | "manual_transfer_verify";
 
 export interface YarnInventorySlot {
   wholeSkeins: number;
@@ -51,6 +50,9 @@ export interface UserDoc {
   poolRank?: number;
   cityQuotaKey?: string;
   funnelStage: "none" | RecruitFunnelStage;
+  ageConfirmedAt?: number;
+  contractSignedAt?: number;
+  contractVersion?: string;
   acceptingOrders: boolean;
   acceptsTrial: boolean;
   restDays: string[];
@@ -88,16 +90,16 @@ export interface AddressDoc {
   updatedAt: number;
 }
 
-// 3) recruitFunnel — finalized 4-step funnel + 200 Yuan deposit
+// 3) recruitFunnel — finalized 4-step zero-deposit funnel + online contract signing
 export interface RecruitFunnelDoc {
   _id: string; // funnel_${userId}
   userId: string;
   stage: RecruitFunnelStage;
   regionCheckPassed: boolean;
+  ageConfirmed?: boolean;
   quizAttempts: number;
   portfolioAttempts: number;
   portfolioReviewId?: string;
-  depositNoticeAckAt?: number;
   examSampleCode?: string;
   trialAttempts: number;
   trialReviewId?: string;
@@ -106,10 +108,13 @@ export interface RecruitFunnelDoc {
   sampleTrackingNo?: string;
   sampleReceivedAt?: number;
   sampleInspectResult?: "pass" | "fail";
-  depositStatus: "unpaid" | "paid" | "refunded";
-  depositAmountFen: Fen;
-  depositChannel?: DepositChannel;
-  depositPaidAt?: number;
+  contractSignedAt?: number;
+  contractVersion?: string;
+  initialYarnOrderId?: string;
+  exitedAt?: number;
+  // Historical pilot compatibility fields (deposit abolished 2026-11-27)
+  depositStatus?: "unpaid" | "paid" | "refunded" | "abolished";
+  depositAmountFen?: Fen;
   depositRefId?: string;
   cooldownUntil?: number;
   firstOrderPkgId?: string;

@@ -73,7 +73,7 @@ Stable handles in `packages/admin/index.html`:
   - `button[data-panel="ws-stock"]` — ① 开播安全库存 & 免税水位 (`#horizonDays`, `#weightSasa`, `#weightPapa`, `#btnCalcStock`, `#stockResult`, `#taxCurrentText`)
   - `button[data-panel="ws-csv"]` — ② 抖店双CSV强校验导单 (`#orderCsvJson`, `#refundCsvJson`, `#chkZeroRefund`, `#btnPreviewCsv`, `#btnCommitCsv`, `#csvResult`)
   - `button[data-panel="ws-ship"]` — ③ 中通吉分组待打单 & 卡单 (`#readyShipGroups`, `#manualHoldList`)
-  - `button[data-panel="ws-funnel"]` — ④ 漏斗实检/保证金 & 10s仲裁 (`#arbitrateList`, `button[data-approve="true"]`, `#funnelUserId`, `#funnelWeaverNo`, `#funnelDepositRef`, `#btnApproveWeaver`, `#funnelResult`)
+  - `button[data-panel="ws-funnel"]` — ④ 漏斗终验/签约 & 10s仲裁 (`#arbitrateList`, `button[data-approve="true"]`, `#funnelUserId`, `#funnelWeaverNo`, `#funnelContractVer`, `#btnApproveWeaver`, `#funnelResult`)
   - `button[data-panel="ws-yarn"]` — ⑤ 江浙沪周度线材ERP导出 (`#yarnWeekKey`, `#btnExportYarnCsv`, `#yarnCsvPreview`)
   - `button[data-panel="ws-payout"]` — ⑥ 14天网银结款 & 账本对账 (`#btnExportBankCsv`, `#btnConfirmBankPaid`, `#bankCsvPreview`, `#reconcileBanner`)
 

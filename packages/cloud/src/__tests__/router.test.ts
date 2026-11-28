@@ -143,7 +143,7 @@ test("WxCloudDbAdapter + createCloudMainHandler mock CloudBase SDK integration",
   assert.equal(loginRes.ok, true);
 });
 
-test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashier, admin JWT + audit, SLA escalation & arbitration", async () => {
+test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit contract signing, admin JWT + audit, SLA escalation & arbitration", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 24, 1, 0, 0);
@@ -210,15 +210,15 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashie
   assert.equal(bLogin.ok, true);
   assert.equal((bLogin as any).data.user._id, weaverId);
 
-  // 2. Weaver jumps to mp-buyer deposit cashier to pay 200 RMB cooperative deposit
+  // 2. Deprecated deposit cashier route is removed cleanly (zero deposit policy)
   const depCashier = await dispatchCloudAction(
     { db, ports, app: "mp-buyer", openid: "oid_b_01", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 200 },
     "buyer.payWeaverDeposit",
     {},
   );
-  assert.equal(depCashier.ok, true);
-  assert.equal((depCashier as any).data.amountFen, 20000);
-  assert.equal(ports.logs.prepays.length, 1);
+  assert.equal(depCashier.ok, false);
+  if (!depCashier.ok) assert.equal(depCashier.code, "NOT_FOUND");
+  assert.equal(ports.logs.prepays.length, 0);
 
   // 3. Admin endpoint without JWT fails with FORBIDDEN
   const unauthAdmin = await dispatchCloudAction(
@@ -229,12 +229,12 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashie
   assert.equal(unauthAdmin.ok, false);
   if (!unauthAdmin.ok) assert.equal(unauthAdmin.code, "FORBIDDEN");
 
-  // 4. Complete 4-step funnel via router + Admin JWT
+  // 4. Complete 4-step zero-deposit funnel via router + Admin JWT
   const adminToken = signAdminJwt({ sub: "usr_admin_root", role: "admin", exp: t0 + 24 * HOUR_MS }, TEST_SECRET);
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_01", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 },
     "weaver.funnelStep1",
-    { province: "浙江省", city: "嘉兴市", quizCorrectCount: 8, portfolioPhotoFileIds: ["f1", "f2", "f3"] },
+    { province: "浙江省", city: "嘉兴市", ageConfirmed: true, quizCorrectCount: 8, portfolioPhotoFileIds: ["f1", "f2", "f3"] },
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 500 },
@@ -243,8 +243,8 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashie
   );
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_01", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 1000 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 2000 },
@@ -258,16 +258,16 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashie
   );
   const approveRes = await dispatchCloudAction(
     { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 4000 },
-    "admin.funnelApproveDeposit",
+    "admin.funnelApproveContract",
     {
       userId: weaverId,
       weaverNo: "WV-JZH-001",
+      contractVersion: "v2026.11",
       base12Codes: ["YARN-WHITE-01"],
-      depositChannel: "mp_buyer_cashier",
-      depositRefId: (depCashier as any).data.outTradeNo,
     },
   );
   assert.equal(approveRes.ok, true);
+  assert.equal((approveRes as any).data.contractVersion, "v2026.11");
 
   // Graduate weaver from mp trial pool to live pool
   const promRes = await dispatchCloudAction(
@@ -310,7 +310,7 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, deposit cashie
   assert.equal((csvRes as any).data.createdPackages, 1);
 
   const audits = await db.find<AuditLogDoc>(COLLECTIONS.AUDIT_LOG, () => true);
-  assert.equal(audits.length, 3); // funnelApproveDeposit + promoteWeaverPool + commitDouyinCsv
+  assert.equal(audits.length, 3); // funnelApproveContract + promoteWeaverPool + commitDouyinCsv
 
   // 6. Cron dispatch -> weaver accepts -> weaver submits 3-slot photos (triggers UGC image checks!)
   await dispatchCloudAction({ db, ports, adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 7000 }, "cron.dispatchTick", {});

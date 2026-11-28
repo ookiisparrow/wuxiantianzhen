@@ -9,7 +9,6 @@ Page({
     weaverNo: "",
     payableYuan: "0.00",
     yarnPoolYuan: "0.00",
-    depositYuan: "0.00",
     packages: [] as any[],
     skeinCheckItem: null as { yarnCode: string; expectedSkeins: number } | null,
     reportedSkeins: 0,
@@ -37,10 +36,9 @@ Page({
       }
 
       this.setData({
-        weaverNo: user.weaverNo || "待认证织女",
+        weaverNo: user.weaverNo || "待开通接单",
         payableYuan: fenToYuanText(acc.payableBalanceFen),
         yarnPoolYuan: fenToYuanText(acc.yarnPoolBalanceFen),
-        depositYuan: fenToYuanText(acc.depositFen),
         packages: data.packages || [],
         skeinCheckItem,
         reportedSkeins: skeinCheckItem ? skeinCheckItem.expectedSkeins : 0,

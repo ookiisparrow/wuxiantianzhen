@@ -919,8 +919,8 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
   );
   const scUnlock = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_sc", adminJwtSecret: SECRET, nowUtcMs: t0 + 10 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   assert.equal(scUnlock.ok, false);
 
@@ -937,8 +937,8 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
   );
   const prematureUnlock = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_hz", adminJwtSecret: SECRET, nowUtcMs: t0 + 10 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   assert.equal(prematureUnlock.ok, false);
 
@@ -950,8 +950,8 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
   );
   const okUnlock = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_hz", adminJwtSecret: SECRET, nowUtcMs: t0 + 30 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   assert.equal(okUnlock.ok, true);
 

@@ -1,7 +1,7 @@
 /**
  * Authoritative state machine specifications (5 core + 2 auxiliary).
  * Mirrors docs/07 §4 (including ready-stock direct seal, reviewMode=skip direct seal,
- * finalized 4-step recruit funnel with 200-Yuan deposit, and merged yarn dispatched state).
+ * finalized 4-step zero-deposit recruit funnel with online contract signing, and merged yarn dispatched state).
  */
 
 export type StateSpec<S extends string> = Readonly<Record<S, readonly S[]>>;
@@ -62,20 +62,20 @@ export const ORDER_PACKAGE_STATUS_SPEC: StateSpec<OrderPackageStatus> = {
   quality_refunded: [],
 };
 
-// 2. 四步准入漏斗状态机 (recruitFunnel) — 第 9 轮正式定型
+// 2. 四步准入漏斗状态机 (recruitFunnel) — 零保证金 + 在线签署合作协议
 export type RecruitFunnelStage =
   | "apply_entry"
   | "trial_make"
   | "sample_inspect"
-  | "pending_deposit"
+  | "pending_contract"
   | "approved"
   | "rejected";
 
 export const RECRUIT_FUNNEL_SPEC: StateSpec<RecruitFunnelStage> = {
   apply_entry: ["apply_entry", "trial_make", "rejected"],
   trial_make: ["trial_make", "sample_inspect", "rejected"],
-  sample_inspect: ["sample_inspect", "pending_deposit", "rejected"],
-  pending_deposit: ["approved", "rejected"],
+  sample_inspect: ["sample_inspect", "pending_contract", "rejected"],
+  pending_contract: ["approved", "rejected"],
   approved: [],
   rejected: ["apply_entry"], // 满 30 天冷却后可重申
 };

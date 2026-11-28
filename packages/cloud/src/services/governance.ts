@@ -192,14 +192,22 @@ export async function setWeaverOrderAcceptance(
 }
 
 /**
- * Processes a weaver's cooperative exit and full 200-Yuan performance deposit refund (`docs/07` §4.2 & §6 #4).
- * Strictly requires zero in-flight or un-settled packages (`signed` must wait 7d + payout settlement).
+ * Processes a weaver's cooperative exit (`docs/07` §4.2 & §6 #4).
+ * Strictly requires zero unsettled packages (`signed` must wait 7d + payout settlement),
+ * zero buyer-reserved ready stock, zero in-flight yarn claims, and zero unpaid craft fee balance.
+ * Exits cleanly with `refundedFen: 0` for standard zero-deposit weavers while preserving
+ * full refund compatibility if a legacy early-pilot account still holds `depositFen > 0`.
  */
-export async function requestWeaverExitAndRefundDeposit(
+export async function requestWeaverExit(
   db: DbAdapter,
   params: { weaverId: string; paymentPort?: PaymentPort; nowUtcMs?: number },
 ): Promise<{ refundedFen: Fen; wxRefundId?: string }> {
   const now = params.nowUtcMs ?? Date.now();
+  const user = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);
+  if (!user) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
+  }
+
   const blocking = await db.find<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
     (p) => p.assignedWeaverId === params.weaverId && UNSETTLED_PACKAGE_STATUSES.has(p.status),
@@ -207,7 +215,7 @@ export async function requestWeaverExitAndRefundDeposit(
   if (blocking.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
-      "仍有在途或未满7天待结清包裹，暂不可退保证金",
+      "仍有在途或未满7天待结清包裹，暂不可申请退出合作",
       { blockingPackageIds: blocking.map((p) => p._id) },
     );
   }
@@ -219,7 +227,7 @@ export async function requestWeaverExitAndRefundDeposit(
   if (lockedStocks.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
-      "仍有买家已锁定的在售余货待发，请发完并结清后再申请退保",
+      "仍有买家已锁定的在售余货待发，请发完并结清后再申请退出",
     );
   }
 
@@ -228,58 +236,58 @@ export async function requestWeaverExitAndRefundDeposit(
     (c) => c.weaverId === params.weaverId && ["reserved", "confirmed", "dispatched"].includes(c.status),
   );
   if (inFlightClaims.length > 0) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有在途周度领线单未完结，请先确认收货或取消后再申请退保");
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有在途周度领线单未完结，请先确认收货或取消后再申请退出");
   }
 
   const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
-  if (!acc || acc.depositFen <= 0) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "当前账户无待退还的合作履约保证金");
-  }
-  if (acc.payableBalanceFen > 0) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后退保");
+  if (acc && acc.payableBalanceFen > 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
   }
 
   const fId = recruitFunnelId(params.weaverId);
   const funnel = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  let refundedFen: Fen = ZERO_FEN;
   let wxRefundId: string | undefined;
-  let cashAccount: typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH =
-    funnel?.depositChannel === "manual_transfer_verify"
-      ? LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH
-      : LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH;
 
-  let depPay: PaymentDoc | null = null;
-  if (funnel?.depositRefId) {
-    depPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(funnel.depositRefId));
-  }
-  if (!depPay || depPay.status !== "paid") {
-    const paidDeps = await db.find<PaymentDoc>(
-      COLLECTIONS.PAYMENTS,
-      (p) => p.buyerUserId === params.weaverId && p.orderId.startsWith("DEP_") && p.status === "paid",
-    );
-    paidDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0));
-    depPay = paidDeps[0] ?? null;
-  }
+  if (acc && acc.depositFen > 0) {
+    let cashAccount: typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH =
+      LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH;
 
-  if (depPay && depPay.status === "paid") {
-    cashAccount = LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH;
-    if (params.paymentPort) {
-      const gw = await params.paymentPort.initiateRefund({
-        mchId: depPay.mchId,
-        outTradeNo: depPay.outTradeNo,
-        outRefundNo: `REF_DEP_${params.weaverId}_${now}`,
-        refundFen: WEAVER_DEPOSIT_FEN,
-        totalFen: depPay.amountFen,
-        reason: "织女合作期满无违约原路退还履约保证金",
-      });
-      wxRefundId = gw.wxRefundId;
+    let depPay: PaymentDoc | null = null;
+    if (funnel?.depositRefId) {
+      depPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(funnel.depositRefId));
     }
-    await db.put<PaymentDoc>(COLLECTIONS.PAYMENTS, {
-      ...depPay,
-      status: "closed",
-    });
-  }
+    if (!depPay || depPay.status !== "paid") {
+      const paidDeps = await db.find<PaymentDoc>(
+        COLLECTIONS.PAYMENTS,
+        (p) => p.buyerUserId === params.weaverId && p.orderId.startsWith("DEP_") && p.status === "paid",
+      );
+      paidDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0));
+      depPay = paidDeps[0] ?? null;
+    }
 
-  await refundWeaverDeposit(db, params.weaverId, cashAccount, now);
+    if (depPay && depPay.status === "paid") {
+      cashAccount = LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH;
+      if (params.paymentPort) {
+        const gw = await params.paymentPort.initiateRefund({
+          mchId: depPay.mchId,
+          outTradeNo: depPay.outTradeNo,
+          outRefundNo: `REF_DEP_${params.weaverId}_${now}`,
+          refundFen: WEAVER_DEPOSIT_FEN,
+          totalFen: depPay.amountFen,
+          reason: "历史试跑期保证金无违约原路退还",
+        });
+        wxRefundId = gw.wxRefundId;
+      }
+      await db.put<PaymentDoc>(COLLECTIONS.PAYMENTS, {
+        ...depPay,
+        status: "closed",
+      });
+    }
+
+    await refundWeaverDeposit(db, params.weaverId, cashAccount, now);
+    refundedFen = WEAVER_DEPOSIT_FEN;
+  }
 
   await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS,
@@ -293,17 +301,20 @@ export async function requestWeaverExitAndRefundDeposit(
     }),
   );
 
-  await db.atomicUpdate<RecruitFunnelDoc>(
-    COLLECTIONS.RECRUIT_FUNNEL,
-    fId,
-    () => true,
-    (f) => ({
-      ...f,
-      depositStatus: "refunded",
-      version: f.version + 1,
-      updatedAt: now,
-    }),
-  );
+  if (funnel) {
+    await db.atomicUpdate<RecruitFunnelDoc>(
+      COLLECTIONS.RECRUIT_FUNNEL,
+      fId,
+      () => true,
+      (f) => ({
+        ...f,
+        exitedAt: now,
+        depositStatus: refundedFen > 0 ? "refunded" : (f.depositStatus ?? "abolished"),
+        version: f.version + 1,
+        updatedAt: now,
+      }),
+    );
+  }
 
   const stocks = await db.find<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK,
@@ -318,7 +329,7 @@ export async function requestWeaverExitAndRefundDeposit(
     );
   }
 
-  return { refundedFen: WEAVER_DEPOSIT_FEN, wxRefundId };
+  return { refundedFen, wxRefundId };
 }
 
 export async function subscribeProductRestockReminder(

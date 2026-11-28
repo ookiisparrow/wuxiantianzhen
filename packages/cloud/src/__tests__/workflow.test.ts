@@ -21,7 +21,6 @@ import {
   bagStickerId,
   castVolunteerVote,
   commitDouyinImport,
-  completeDepositAndApproveWeaver,
   confirmSettlementBatchPaid,
   confirmYarnClaimReceived,
   createSettlementBatchAndExportBankCsv,
@@ -40,6 +39,7 @@ import {
   resolvePendingRefundByAdmin,
   respondDispatchOffer,
   sealAndSubmitShipment,
+  signContractAndApproveWeaver,
   submitFinishedWork,
   submitFunnelEntryStep1,
   submitWeeklyYarnClaim,
@@ -144,7 +144,7 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
   assert.equal(scEntry.passedQuizAndRegion, false);
   assert.equal(scEntry.stage, "rejected");
 
-  // 2. Jiang-Zhe-Hu weaver completes full 4-step funnel + 200 Yuan cooperative deposit
+  // 2. Jiang-Zhe-Hu weaver completes full 4-step zero-deposit funnel + online contract signing
   const wUser = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_hz", phone: "13600002222", nowUtcMs: t0 })).user;
   const hzEntry = await submitFunnelEntryStep1(db, {
     userId: wUser._id,
@@ -159,7 +159,6 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
 
   const step2 = await passPortfolioAndUnlockExamSample(db, {
     userId: wUser._id,
-    ackDepositNotice: true,
     nowUtcMs: t0 + 1000,
   });
   assert.equal(step2.stage, "trial_make");
@@ -172,18 +171,18 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
     passed: true,
     nowUtcMs: t0 + 3000,
   });
-  assert.equal(step3.stage, "pending_deposit");
+  assert.equal(step3.stage, "pending_contract");
 
-  const approvedWeaver = await completeDepositAndApproveWeaver(db, {
+  const approvedWeaver = await signContractAndApproveWeaver(db, {
     userId: wUser._id,
     weaverNo: "W0001",
+    contractVersion: "v2026.11",
     dailyCapacityMin: 300,
     base12Codes: ["YARN-WHITE-01"],
-    depositChannel: "mp_buyer_cashier",
-    depositRefId: "wx_dep_001",
     nowUtcMs: t0 + 4000,
   });
   assert.equal(approvedWeaver.funnelStage, "approved");
+  assert.equal(approvedWeaver.contractVersion, "v2026.11");
   assert.equal(approvedWeaver.yarnInventory["YARN-WHITE-01"]?.wholeSkeins, 1);
 
   // Promote weaver to live pool + add bank info + address + bag stickers for Douyin test
@@ -467,7 +466,7 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
   assert.equal(finalRec.ok, true);
   assert.equal(finalRec.computed.payableBalanceFen, 0);
   assert.equal(finalRec.computed.yarnPoolBalanceFen, 0);
-  assert.equal(finalRec.computed.depositFen, 20000);
+  assert.equal(finalRec.computed.depositFen, 0);
 });
 
 test("Ready-stock reuse jumps offered -> awaiting_seal without deducting yarn, and compressed stall guard reclaims at 24h+6h awake", async () => {

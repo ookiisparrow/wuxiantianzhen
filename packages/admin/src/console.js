@@ -110,8 +110,14 @@ async function callAdmin(action, payload = {}) {
       };
     case "admin.confirmBankPayoutPaid":
       return { paidPayees: 14, settledPackages: 168 };
-    case "admin.funnelApproveDeposit":
-      return { _id: payload.userId, weaverNo: payload.weaverNo, funnelStage: "approved", pool: "mp" };
+    case "admin.funnelApproveContract":
+      return {
+        _id: payload.userId,
+        weaverNo: payload.weaverNo,
+        contractVersion: payload.contractVersion || "v2026.11",
+        funnelStage: "approved",
+        pool: "mp",
+      };
     default:
       return { ok: true };
   }
@@ -231,18 +237,17 @@ document.getElementById("arbitrateList").addEventListener("click", async (e) => 
   }
 });
 
-// ④ Funnel Deposit Approval
+// ④ Funnel Contract Approval (Zero Deposit)
 document.getElementById("btnApproveWeaver").addEventListener("click", async () => {
   const box = document.getElementById("funnelResult");
   try {
-    const res = await callAdmin("admin.funnelApproveDeposit", {
+    const res = await callAdmin("admin.funnelApproveContract", {
       userId: document.getElementById("funnelUserId").value.trim(),
       weaverNo: document.getElementById("funnelWeaverNo").value.trim(),
+      contractVersion: document.getElementById("funnelContractVer")?.value.trim() || "v2026.11",
       base12Codes: ["YARN-WHITE-01"],
-      depositChannel: "mp_buyer_cashier",
-      depositRefId: document.getElementById("funnelDepositRef").value.trim(),
     });
-    box.textContent = `🎉 已入账 ¥200 负债专户并正式开通织女 ${res.weaverNo}（初始排产池：${res.pool}）！`;
+    box.textContent = `🎉 已确认协议 (${res.contractVersion || "v2026.11"}) 签署并正式开通织女 ${res.weaverNo}（零押金 · 初始排产池：${res.pool}）！`;
   } catch (err) {
     box.textContent = err.message;
   }

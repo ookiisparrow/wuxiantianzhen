@@ -20,7 +20,6 @@ import {
   type OrderPackageDoc,
   type PaymentDoc,
   type ProductDoc,
-  type RecruitFunnelDoc,
   type RefundDoc,
   type ShipmentDoc,
   type StyleDoc,
@@ -38,11 +37,10 @@ import {
   newOrderId,
   newPackageId,
   paymentId,
-  recruitFunnelId,
   refundId,
   shipmentId,
 } from "../kit/ids.ts";
-import { accrueSettledPackage, postLedgerEntry, recordWeaverDeposit } from "../kit/ledger.ts";
+import { accrueSettledPackage, postLedgerEntry } from "../kit/ledger.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import {
   commitPaidStockReservation,
@@ -309,38 +307,6 @@ export async function handleWxPaySuccessWebhook(
   },
 ): Promise<{ packageId: string; alreadyProcessed: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
-
-  // Handle weaver cooperative performance deposit cashier callback (`DEP_...`)
-  if (params.orderId.startsWith("DEP_")) {
-    const depPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(params.orderId));
-    if (!depPay) throw new AppError(ERROR_CODES.NOT_FOUND, "Deposit payment record not found");
-    if (depPay.status === "paid") {
-      return { packageId: params.orderId, alreadyProcessed: true };
-    }
-    await db.put<PaymentDoc>(COLLECTIONS.PAYMENTS, {
-      ...depPay,
-      wxTransactionId: params.wxTransactionId,
-      status: "paid",
-      paidAt: now,
-      rawNotifyAt: now,
-    });
-    await recordWeaverDeposit(db, depPay.buyerUserId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, now);
-    await db.atomicUpdate<RecruitFunnelDoc>(
-      COLLECTIONS.RECRUIT_FUNNEL,
-      recruitFunnelId(depPay.buyerUserId),
-      () => true,
-      (f) => ({
-        ...f,
-        depositStatus: "paid",
-        depositChannel: "mp_buyer_cashier",
-        depositRefId: params.orderId,
-        depositPaidAt: now,
-        version: f.version + 1,
-        updatedAt: now,
-      }),
-    );
-    return { packageId: params.orderId, alreadyProcessed: false };
-  }
 
   const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
   if (!ord) throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");

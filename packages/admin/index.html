@@ -26,7 +26,7 @@
       <button class="nav-tab active" data-panel="ws-stock">① 开播安全库存 &amp; 免税水位</button>
       <button class="nav-tab" data-panel="ws-csv">② 抖店双CSV强校验导单</button>
       <button class="nav-tab" data-panel="ws-ship">③ 中通吉分组待打单 &amp; 卡单</button>
-      <button class="nav-tab" data-panel="ws-funnel">④ 漏斗实检/保证金 &amp; 10s仲裁</button>
+      <button class="nav-tab" data-panel="ws-funnel">④ 漏斗终验/签约 &amp; 10s仲裁</button>
       <button class="nav-tab" data-panel="ws-yarn">⑤ 江浙沪周度线材ERP导出</button>
       <button class="nav-tab" data-panel="ws-payout">⑥ 14天网银结款 &amp; 账本对账</button>
     </nav>
@@ -109,7 +109,7 @@
         </div>
       </section>
 
-      <!-- ④ 四步漏斗实物考级/保证金 + 2h超时10秒仲裁 -->
+      <!-- ④ 四步漏斗实物考级终验/签约开通 + 2h超时10秒仲裁 -->
       <section class="panel" id="ws-funnel">
         <div class="grid-2">
           <div class="card">
@@ -118,12 +118,12 @@
             <div id="arbitrateList" class="list-stack"></div>
           </div>
           <div class="card">
-            <h2>🪪 四步准入漏斗：实物考级签收 &amp; ¥200 保证金核准</h2>
+            <h2>🪪 四步准入漏斗：实物考级终验 &amp; 零押金签约开通</h2>
             <div class="form-col">
               <input id="funnelUserId" placeholder="候选人 userId (如 usr_hz_01)" value="usr_hz_candidate_01" />
               <input id="funnelWeaverNo" placeholder="授予正式工号 (如 WV-JZH-018)" value="WV-JZH-018" />
-              <input id="funnelDepositRef" placeholder="200元保证金收银台单号 (DEP_...)" value="DEP_usr_hz_candidate_01" />
-              <button class="btn-primary" id="btnApproveWeaver">确认 ¥200 保证金入负债专户 · 正式开通织女</button>
+              <input id="funnelContractVer" placeholder="合作协议版本号" value="v2026.11" />
+              <button class="btn-primary" id="btnApproveWeaver">确认协议签署 · 正式开通织女（零押金）</button>
             </div>
             <div id="funnelResult" class="result-box"></div>
           </div>

@@ -10,7 +10,7 @@ This directory is the maintained source for verifying user-facing and operator-f
   - Yarns: `YARN-WHITE-01` (`JZH-4P-001`, 50g, ¥4.00) and `YARN-PINK-02` (`JZH-4P-002`, 50g, ¥4.20).
   - Styles & Products: `TZ-SASA-01` (90 min, `prod_sasa_ready` + `prod_sasa_mto`) and `TZ-PAPA-01` (110 min, `prod_papa_mto`).
   - Active weavers: `usr_w_live_01` (`WV-JZH-001`, `live` pool, 2 units `TZ-SASA-01` ready stock, ¥25.00 net payable accrued, confirmed `2026W48` yarn claim) and `usr_w_mp_02` (`WV-JZH-002`, `mp` pool, 1 unit `TZ-SASA-01` ready stock).
-  - Funnel candidate: `usr_hz_candidate_01` at `pending_deposit` (ready for Step 4 ¥200 deposit approval as `WV-JZH-018`).
+  - Funnel candidate: `usr_hz_candidate_01` at `pending_contract` (ready for Step 4 zero-deposit contract signing approval as `WV-JZH-018`).
   - Operational queue: `pkg_ready_seed_01` (`ready_to_ship`), `pkg_hold_seed_01` (`manual_hold`), and `rev_sla_seed_01` (`needs_admin` for `pkg_review_seed_01`).
 - In `ego-browser`, always fill `#endpointInput` and `#jwtInput` first and confirm `#modeBadge` reads `已连 CloudBase 生产接口`. Never verify backend behavior while `#modeBadge` reads `本地交互沙盒模式`.
 
@@ -41,6 +41,6 @@ Each feature file starts with an H1 title and one paragraph describing user-visi
 
 - [Live safe stock calculator](./live-safe-stock.md) covers Workspace ① (`ws-stock`) dual-bucket live capacity calculation across shared yarn and time horizons.
 - [Douyin dual-CSV import guard](./douyin-dual-csv.md) covers Workspace ② (`ws-csv`) zero-refund hard block, dry-run preview, formal import, and `orderPackages` persistence.
-- [Shipping overview, 10s arbitration, and funnel approval](./funnel-and-arbitration.md) covers Workspaces ③ (`ws-ship`) and ④ (`ws-funnel`) live overview rendering, 2h SLA photo arbitration, and ¥200 deposit weaver activation.
+- [Shipping overview, 10s arbitration, and funnel approval](./funnel-and-arbitration.md) covers Workspaces ③ (`ws-ship`) and ④ (`ws-funnel`) live overview rendering, 2h SLA photo arbitration, and zero-deposit contract weaver activation.
 - [Weekly JZH yarn CSV and 14-day bank payout](./yarn-and-payout-csv.md) covers Workspaces ⑤ (`ws-yarn`) and ⑥ (`ws-payout`) supplier CSV download, corporate bank payout batch export, and remittance confirmation.
 - [Mini-Program to cloud full lifecycle](./mp-and-cloud-lifecycle.md) covers `mp-buyer` order & ready-stock lock, `webhook.wxpay`, `cron.dispatchTick`, `mp-weaver` offer acceptance & seal, and `cron.dailySettleAndReconcile` zero-diff ledger check.

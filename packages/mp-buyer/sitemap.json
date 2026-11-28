@@ -1,10 +1,6 @@
 {
-  "desc": "允许索引商城首页，隐藏织女保证金收银台页",
+  "desc": "允许索引商城首页与公开页面",
   "rules": [
-    {
-      "action": "disallow",
-      "page": "pages/deposit-cashier/index"
-    },
     {
       "action": "allow",
       "page": "*"

@@ -6,9 +6,7 @@ import {
   asFen,
   computeSafeLiveStockPlan,
   type AddressDoc,
-  type DepositChannel,
   type OrderPackageDoc,
-  type PaymentDoc,
   type PhotoReviewDoc,
   type ProductDoc,
   type RecruitFunnelDoc,
@@ -25,7 +23,7 @@ import {
 } from "@wxtz/shared";
 import { loginOrMergeUser, type MiniProgramApp } from "../kit/auth.ts";
 import type { DbAdapter } from "../kit/db.ts";
-import { newUserId, paymentId, recruitFunnelId, weaverAccountId } from "../kit/ids.ts";
+import { newUserId, recruitFunnelId, weaverAccountId } from "../kit/ids.ts";
 import { reconcileWeaverAccount } from "../kit/ledger.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
@@ -70,17 +68,17 @@ import {
   sweepUnscheduledMpPickups,
 } from "../services/fulfillment.ts";
 import {
-  completeDepositAndApproveWeaver,
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
   recordPhysicalSampleInspection,
+  signContractAndApproveWeaver,
   submitFunnelEntryStep1,
 } from "../services/funnel.ts";
 import {
   computeCurrentMonthSalesFen,
   listTickets,
   replyAndResolveTicket,
-  requestWeaverExitAndRefundDeposit,
+  requestWeaverExit,
   runDailyDueAndStockAlerts,
   runWeeklyGovernance,
   setWeaverOrderAcceptance,
@@ -428,18 +426,36 @@ export async function dispatchCloudAction(
           province: String(payload.province),
           city: String(payload.city),
           activeRecruitRegions: activeRegions,
+          ageConfirmed: payload.ageConfirmed !== undefined ? Boolean(payload.ageConfirmed) : true,
           quizCorrectCount: Number(payload.quizCorrectCount),
           portfolioPhotoFileIds: photoIds,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
-      case "weaver.funnelAckDeposit": {
+      case "weaver.unlockExamSample": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await passPortfolioAndUnlockExamSample(ctx.db, {
           userId: u._id,
-          ackDepositNotice: Boolean(payload.ackDepositNotice),
           requireApprovedPortfolio: true,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "weaver.signContract": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const res = await signContractAndApproveWeaver(ctx.db, {
+          userId: u._id,
+          contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
+          dailyCapacityMin: payload.dailyCapacityMin !== undefined ? Number(payload.dailyCapacityMin) : undefined,
+          base12Codes: Array.isArray(payload.base12Codes) ? payload.base12Codes.map(String) : undefined,
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: u._id,
+          action: "weaverSignContract",
+          targetId: res._id,
+          summary: `织女在线签署合作协议 (${res.contractVersion}) 并正式开通接单 ${res.weaverNo}`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -455,9 +471,9 @@ export async function dispatchCloudAction(
         });
         return { ok: true, data: res };
       }
-      case "weaver.requestDepositExit": {
+      case "weaver.requestExit": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const res = await requestWeaverExitAndRefundDeposit(ctx.db, {
+        const res = await requestWeaverExit(ctx.db, {
           weaverId: u._id,
           paymentPort: ctx.ports.payment,
           nowUtcMs: now,
@@ -550,31 +566,6 @@ export async function dispatchCloudAction(
           nowUtcMs: now,
         });
         return { ok: true, data: addr };
-      }
-      case "buyer.payWeaverDeposit": {
-        const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const depositAmountFen = asFen(20000); // 200.00 RMB cooperative performance deposit (LIAB_WEAVER_DEPOSIT)
-        const mchId = String(payload.mchId ?? "MCH_DEFAULT");
-        const outTradeNo = `DEP_${u._id}_${now}`;
-        const payDoc: PaymentDoc = {
-          _id: paymentId(outTradeNo),
-          orderId: outTradeNo,
-          buyerUserId: u._id,
-          mchId,
-          outTradeNo,
-          amountFen: depositAmountFen,
-          status: "init",
-        };
-        await ctx.db.insert(COLLECTIONS.PAYMENTS, payDoc);
-
-        const prepay = await ctx.ports.payment.createJsapiPrepay({
-          mchId,
-          outTradeNo,
-          buyerOpenid: ctx.openid!,
-          amountFen: depositAmountFen,
-          description: "无限天真·织女履约合作保证金(可全额退)",
-        });
-        return { ok: true, data: { userId: u._id, outTradeNo, amountFen: depositAmountFen, prepay } };
       }
       case "buyer.checkSellability": {
         const u = ctx.openid && ctx.app ? await requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : null;
@@ -838,25 +829,21 @@ export async function dispatchCloudAction(
         }
         return { ok: true, data: { approvedCount: reviews.length } };
       }
-      case "admin.funnelApproveDeposit": {
+      case "admin.funnelApproveContract": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const rawChannel = String(payload.depositChannel ?? "mp_buyer_cashier");
-        const channel: DepositChannel =
-          rawChannel === "manual_transfer_verify" ? "manual_transfer_verify" : "mp_buyer_cashier";
-        const res = await completeDepositAndApproveWeaver(ctx.db, {
+        const res = await signContractAndApproveWeaver(ctx.db, {
           userId: String(payload.userId),
-          weaverNo: String(payload.weaverNo),
+          weaverNo: payload.weaverNo ? String(payload.weaverNo) : undefined,
+          contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
           dailyCapacityMin: Number(payload.dailyCapacityMin ?? 240),
           base12Codes: payload.base12Codes ?? [],
-          depositChannel: channel,
-          depositRefId: String(payload.depositRefId),
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
-          action: "funnelApproveDeposit",
+          action: "funnelApproveContract",
           targetId: res._id,
-          summary: `确认 200 元保证金到账并正式开通织女 ${res.weaverNo}`,
+          summary: `确认实物考级终验与合作协议签署 (${res.contractVersion})，正式开通织女 ${res.weaverNo}`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -1075,7 +1062,7 @@ export async function dispatchCloudAction(
             ctx.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.status === "manual_hold"),
             ctx.db.find<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, (r) => r.status === "needs_admin"),
             ctx.db.find<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, (f) =>
-              ["sample_inspect", "pending_deposit"].includes(f.stage),
+              ["sample_inspect", "pending_contract"].includes(f.stage),
             ),
             ctx.db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.status !== "resolved"),
             computeCurrentMonthSalesFen(ctx.db, now),

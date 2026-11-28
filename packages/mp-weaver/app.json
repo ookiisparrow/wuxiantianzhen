@@ -32,9 +32,6 @@
       }
     ]
   },
-  "navigateToMiniProgramAppIdList": [
-    "wxtz-mp-buyer-placeholder"
-  ],
   "style": "v2",
   "sitemapLocation": "sitemap.json"
 }

@@ -61,14 +61,13 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       passed: boolean;
       shippingModeConfirmed?: "auto_pickup" | "self_dropoff" | "pickup";
     }) => invoke("admin.funnelSampleInspect", params),
-    funnelApproveDeposit: (params: {
+    funnelApproveContract: (params: {
       userId: string;
-      weaverNo: string;
+      weaverNo?: string;
+      contractVersion?: string;
       dailyCapacityMin?: number;
-      base12Codes: string[];
-      depositChannel: "mp_buyer_cashier" | "manual_transfer_verify";
-      depositRefId: string;
-    }) => invoke("admin.funnelApproveDeposit", params),
+      base12Codes?: string[];
+    }) => invoke("admin.funnelApproveContract", params),
     promoteWeaverPool: (params: { userId: string; pool: "mp" | "live" }) =>
       invoke("admin.promoteWeaverPool", params),
     exportSupplierYarnCsv: (weekKey: string) => invoke("admin.exportSupplierYarnCsv", { weekKey }),

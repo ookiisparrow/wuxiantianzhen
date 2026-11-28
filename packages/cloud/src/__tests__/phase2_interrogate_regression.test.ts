@@ -150,8 +150,8 @@ async function onboardWeaver(params: {
   );
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
@@ -165,14 +165,13 @@ async function onboardWeaver(params: {
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
-    "admin.funnelApproveDeposit",
+    "admin.funnelApproveContract",
     {
       userId: weaverId,
       weaverNo,
+      contractVersion: "v2026.11",
       dailyCapacityMin: 300,
       base12Codes: ["YARN-WHITE-01"],
-      depositChannel: "manual_transfer_verify",
-      depositRefId: `BANK_DEP_${weaverNo}`,
     },
   );
   await db.atomicUpdate<UserDoc>(
@@ -743,10 +742,10 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
 
   const w1Exit = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f06", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
-    "weaver.requestDepositExit",
+    "weaver.requestExit",
     {},
   );
-  assert.equal(w1Exit.ok, true, `w1 deposit exit should succeed, got: ${JSON.stringify(w1Exit)}`);
+  assert.equal(w1Exit.ok, true, `w1 exit should succeed, got: ${JSON.stringify(w1Exit)}`);
 });
 
 test("F07: weaver.setAcceptingOrders never clears server-imposed 7-day timeout suspension via client pauseUntil", async () => {
@@ -798,11 +797,12 @@ test("F07: weaver.setAcceptingOrders never clears server-imposed 7-day timeout s
   );
 });
 
-test("F08: requestWeaverExitAndRefundDeposit initiates WeChat Pay refund even when withdrawing before admin.funnelApproveDeposit", async () => {
+test("F08: requestWeaverExit refunds legacy pilot deposit via WeChat Pay when present and exits cleanly with 0 Fen for zero-deposit weavers", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 25, 8, 0, 0);
-  const adminToken = signAdminJwt({ sub: "usr_admin", role: "admin", exp: t0 + 30 * DAY_MS }, SECRET);
+  const { LEDGER_ACCOUNT_CODES } = await import("@wxtz/shared");
+  const { paymentId, recordWeaverDeposit } = await import("../index.ts");
 
   const wLogin = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 },
@@ -810,61 +810,34 @@ test("F08: requestWeaverExitAndRefundDeposit initiates WeChat Pay refund even wh
     { phone: "13810000011", nickname: "织女F08" },
   );
   const userId = (wLogin as any).data.user._id as string;
-  await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_b_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 10 },
-    "auth.login",
-    { phone: "13810000011" },
-  );
 
-  await dispatchCloudAction(
-    { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 20 },
-    "weaver.funnelStep1",
-    { province: "浙江省", city: "杭州市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] },
-  );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 30 },
-    "admin.funnelPassPortfolio",
-    { userId },
-  );
-  await dispatchCloudAction(
-    { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 40 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
-  );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 50 },
-    "admin.funnelPassTrialPhotos",
-    { userId },
-  );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 60 },
-    "admin.funnelSampleInspect",
-    { userId, trackingNo: "SF_F08", passed: true },
-  );
-
-  const payDep = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_b_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
-    "buyer.payWeaverDeposit",
-    {},
-  );
-  const outTradeNo = (payDep as any).data.outTradeNo as string;
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
-    "webhook.wxpay",
-    { orderId: outTradeNo, wxTransactionId: "WX_DEP_F08_1" },
-  );
+  // Seed legacy early-pilot paid deposit record (`docs/07` §6 #4 historical compatibility)
+  const legacyOrderId = `DEP_${userId}_pilot`;
+  await db.insert(COLLECTIONS.PAYMENTS, {
+    _id: paymentId(legacyOrderId),
+    orderId: legacyOrderId,
+    buyerUserId: userId,
+    mchId: "MCH_PILOT",
+    outTradeNo: legacyOrderId,
+    wxTransactionId: "WX_DEP_PILOT_1",
+    amountFen: asFen(20000),
+    status: "paid",
+    paidAt: t0 + 100,
+  });
+  await recordWeaverDeposit(db, userId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, t0 + 100);
 
   const exitRes = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 300 },
-    "weaver.requestDepositExit",
+    "weaver.requestExit",
     {},
   );
   assert.equal(exitRes.ok, true);
-  assert.equal(ports.logs.refunds.length, 1, "WeChat Pay initiateRefund must be called when refunding paid cashier deposit");
+  assert.equal((exitRes as any).data.refundedFen, 20000);
+  assert.equal(ports.logs.refunds.length, 1, "WeChat Pay initiateRefund must be called for legacy pilot deposit");
   assert.ok((exitRes as any).data.wxRefundId);
 });
 
-test("F09: exited weaver re-onboarding posts cycle-versioned deposit_in ledger entry and records full 20000 Fen deposit", async () => {
+test("F09: exited zero-deposit weaver re-onboarding via weaver.signContract resets quiz attempts and records 0 Fen deposit", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 25, 8, 30, 0);
@@ -882,16 +855,18 @@ test("F09: exited weaver re-onboarding posts cycle-versioned deposit_in ledger e
 
   const firstExit = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + 1000 },
-    "weaver.requestDepositExit",
+    "weaver.requestExit",
     {},
   );
   assert.equal(firstExit.ok, true);
+  assert.equal((firstExit as any).data.refundedFen, 0);
 
-  await dispatchCloudAction(
+  const step1Re = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS },
     "weaver.funnelStep1",
     { province: "浙江省", city: "杭州市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] },
   );
+  assert.equal(step1Re.ok, true);
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 10 },
     "admin.funnelPassPortfolio",
@@ -899,8 +874,8 @@ test("F09: exited weaver re-onboarding posts cycle-versioned deposit_in ledger e
   );
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS + 20 },
-    "weaver.funnelAckDeposit",
-    { ackDepositNotice: true },
+    "weaver.unlockExamSample",
+    {},
   );
   await dispatchCloudAction(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 30 },
@@ -912,20 +887,15 @@ test("F09: exited weaver re-onboarding posts cycle-versioned deposit_in ledger e
     "admin.funnelSampleInspect",
     { userId, trackingNo: "SF_F09_2", passed: true },
   );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 50 },
-    "admin.funnelApproveDeposit",
-    {
-      userId,
-      weaverNo: "WF09B",
-      dailyCapacityMin: 300,
-      base12Codes: ["YARN-WHITE-01"],
-      depositChannel: "manual_transfer_verify",
-      depositRefId: "BANK_F09_2",
-    },
+  const signRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS + 50 },
+    "weaver.signContract",
+    { contractVersion: "v2026.11", dailyCapacityMin: 300, base12Codes: ["YARN-WHITE-01"] },
   );
+  assert.equal(signRes.ok, true);
+  assert.equal((signRes as any).data.funnelStage, "approved");
   const accReonboarded = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId));
-  assert.equal(accReonboarded?.depositFen, asFen(20000), "Re-onboarded weaver must have 20000 Fen deposit recorded");
+  assert.equal(accReonboarded?.depositFen ?? 0, 0, "Re-onboarded weaver must have 0 Fen deposit");
 });
 
 test("F10: importDouyinLogisticsCsv never fabricates in_transit ShipmentDoc for unmade or cancelled_full packages", async () => {

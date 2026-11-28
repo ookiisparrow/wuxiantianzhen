@@ -57,7 +57,7 @@ test("State machines enforce legal transitions including ready-stock direct seal
   assert.equal(canTransition(ORDER_PACKAGE_STATUS_SPEC, "offered", "awaiting_seal"), true);
   assert.equal(canTransition(ORDER_PACKAGE_STATUS_SPEC, "making", "ready_to_ship"), true);
   assert.equal(canTransition(ORDER_PACKAGE_STATUS_SPEC, "making", "settled"), false);
-  assert.equal(canTransition(RECRUIT_FUNNEL_SPEC, "sample_inspect", "pending_deposit"), true);
+  assert.equal(canTransition(RECRUIT_FUNNEL_SPEC, "sample_inspect", "pending_contract"), true);
   assert.equal(canTransition(RECRUIT_FUNNEL_SPEC, "sample_inspect", "approved"), false);
   assert.equal(canTransition(YARN_CLAIM_STATUS_SPEC, "confirmed", "dispatched"), true);
   assert.equal(canTransition(YARN_CLAIM_STATUS_SPEC, "dispatched", "received"), true);

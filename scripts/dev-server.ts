@@ -31,7 +31,6 @@ import {
   bagStickerId,
   createMockExternalPorts,
   dispatchCloudAction,
-  recordWeaverDeposit,
   recruitFunnelId,
   signAdminJwt,
   weaverStockId,
@@ -401,7 +400,7 @@ async function seedLocalDevBaseline(): Promise<void> {
       weaverOpenid: "oid_w_cand_01",
       nickname: "周新织女",
       roles: ["weaver"],
-      funnelStage: "pending_deposit",
+      funnelStage: "pending_contract",
       regionCode: "jzh",
       cityQuotaKey: "浙江省-杭州市",
       acceptingOrders: false,
@@ -460,21 +459,19 @@ async function seedLocalDevBaseline(): Promise<void> {
   ];
   for (const a of addresses) await db.put(COLLECTIONS.ADDRESSES, a);
 
-  await recordWeaverDeposit(db, "usr_w_live_01", undefined, now - 30 * DAY_MS);
-  await recordWeaverDeposit(db, "usr_w_mp_02", undefined, now - 20 * DAY_MS);
-
   await db.put<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
     _id: recruitFunnelId("usr_hz_candidate_01"),
     userId: "usr_hz_candidate_01",
-    stage: "pending_deposit",
+    stage: "pending_contract",
     regionCheckPassed: true,
+    ageConfirmed: true,
     quizAttempts: 1,
     portfolioAttempts: 1,
     trialAttempts: 1,
     sampleAttempts: 1,
-    depositStatus: "unpaid",
-    depositAmountFen: asFen(20000),
-    samplePassedAt: now - DAY_MS,
+    sampleInspectResult: "pass",
+    sampleReceivedAt: now - DAY_MS,
+    depositStatus: "abolished",
     version: 4,
     updatedAt: now,
   });
@@ -783,7 +780,7 @@ function renderDevPanelHtml(lanIp: string | null): string {
     <div class="card">
       <h2>2. 模拟外部回调（微信支付 / 快递100）</h2>
       <div class="row" style="margin-bottom:10px">
-        <input id="wxOrderId" placeholder="输入待支付 orderId 或 DEP_xxx" style="width:260px" />
+        <input id="wxOrderId" placeholder="输入待支付 orderId" style="width:260px" />
         <button onclick="simWxPay()">模拟微信支付成功 (webhook.wxpay)</button>
       </div>
       <div class="row">

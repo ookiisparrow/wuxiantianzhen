@@ -243,7 +243,7 @@ async function seedVerificationBaseline(): Promise<void> {
     updatedAt: t0,
   });
 
-  // 3. Active weavers (`live` pool + `mp` pool) & candidate weaver at Step 4 (`pending_deposit`)
+  // 3. Active weavers (`live` pool + `mp` pool) & candidate weaver at Step 4 (`pending_contract`)
   await db.insert<UserDoc>(COLLECTIONS.USERS, {
     _id: "usr_w_live_01",
     weaverOpenid: "oid_w_live_01",
@@ -338,7 +338,7 @@ async function seedVerificationBaseline(): Promise<void> {
     regionCode: "jzh",
     cityQuotaKey: "浙江省-杭州市",
     shippingMode: "auto_pickup",
-    funnelStage: "pending_deposit",
+    funnelStage: "pending_contract",
     acceptingOrders: false,
     acceptsTrial: false,
     restDays: [],
@@ -354,17 +354,16 @@ async function seedVerificationBaseline(): Promise<void> {
   await db.insert<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
     _id: recruitFunnelId("usr_hz_candidate_01"),
     userId: "usr_hz_candidate_01",
-    stage: "pending_deposit",
+    stage: "pending_contract",
     regionCheckPassed: true,
-    quizScore: 8,
+    ageConfirmed: true,
     quizAttempts: 1,
     portfolioAttempts: 1,
     trialAttempts: 1,
     sampleAttempts: 1,
     sampleTrackingNo: "SF_SAMPLE_018",
     sampleInspectResult: "pass",
-    depositStatus: "unpaid",
-    depositAmountFen: asFen(20000),
+    depositStatus: "abolished",
     version: 3,
     updatedAt: t0,
   });
