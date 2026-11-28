@@ -115,7 +115,6 @@ async function onboardApprovedWeaverViaRouter(params: {
       weaverNo,
       contractVersion: "v2026.11",
       dailyCapacityMin: 300,
-      base12Codes: ["YARN-WHITE-01", "YARN-MINT-03"],
     },
   );
   assert.equal(appRes.ok, true);

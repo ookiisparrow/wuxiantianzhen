@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   ZERO_FEN,
   addFen,
+  asFen,
   asNonNegativeFen,
   asPositiveFen,
   ORDER_PACKAGE_STATUS_SPEC,
@@ -20,10 +21,24 @@ import {
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
-import { ledgerKeyPayout, ledgerKeyYarnRefund, yarnClaimId } from "../kit/ids.ts";
+import { ledgerKeyPayout, ledgerKeyYarnRefund, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry } from "../kit/ledger.ts";
 import { transitionStatus } from "../kit/transition.ts";
-import { receiveYarnClaimToInventory } from "../kit/yarnInventory.ts";
+
+/**
+ * Default hidden redemption rate per 1 skein (`510 Fen` = ¥5.10, non-integer RMB ratio
+ * covering JZH supplier base-12 skein cost + bundled weekly shipping).
+ */
+export const DEFAULT_SKEIN_REDEEM_UNIT_FEN: Fen = asFen(510);
+
+export function computeRedeemableSkeins(
+  yarnPoolBalanceFen: number,
+  skeinRedeemUnitFen: number = DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+): number {
+  if (!Number.isFinite(yarnPoolBalanceFen) || yarnPoolBalanceFen <= 0) return 0;
+  if (!Number.isFinite(skeinRedeemUnitFen) || skeinRedeemUnitFen <= 0) return 0;
+  return Math.floor(yarnPoolBalanceFen / skeinRedeemUnitFen);
+}
 
 function csvEscape(val: string | number): string {
   const s = String(val ?? "");
@@ -34,8 +49,68 @@ function csvEscape(val: string | number): string {
 }
 
 /**
- * Weaver submits weekly yarn & accessory-kit claim (base-12 replenishments allowed!).
- * Atomically checks >= 3 skeins (or material pack) and deducts `weaverAccounts.yarnPoolBalanceFen`.
+ * Saves a weaver's pre-picked yarn color draft (`1..2` skeins, or updated selections <= `redeemableSkeins`)
+ * without exposing RMB/Fen balances to the client.
+ */
+export async function saveWeaverYarnDraft(
+  db: DbAdapter,
+  params: {
+    weaverId: string;
+    items: ReadonlyArray<{ yarnCode: string; qty: number }>;
+    skeinRedeemUnitFen?: Fen;
+    nowUtcMs?: number;
+  },
+): Promise<{ redeemableSkeins: number; savedYarnDraft: Record<string, number> }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const unitFen = params.skeinRedeemUnitFen ?? DEFAULT_SKEIN_REDEEM_UNIT_FEN;
+  const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
+  const redeemableSkeins = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, unitFen);
+
+  const nextDraft: Record<string, number> = {};
+  let totalDraftQty = 0;
+
+  for (const item of params.items) {
+    if (!Number.isInteger(item.qty) || item.qty < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法预选团数：${item.qty}`);
+    }
+    if (item.qty === 0) continue;
+    const code = String(item.yarnCode ?? "").trim();
+    const cat = await db.get<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, code);
+    if (!cat || cat.status !== "active") {
+      throw new AppError(ERROR_CODES.NOT_FOUND, `毛线色号不可选：${code}`);
+    }
+    nextDraft[code] = (nextDraft[code] ?? 0) + item.qty;
+    totalDraftQty += item.qty;
+  }
+
+  if (totalDraftQty > redeemableSkeins) {
+    throw new AppError(
+      ERROR_CODES.INSUFFICIENT_YARN_POOL,
+      `当前最多可领 ${redeemableSkeins} 团免费毛线，无法预选 ${totalDraftQty} 团`,
+    );
+  }
+
+  const upd = await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    params.weaverId,
+    () => true,
+    (u) => ({
+      ...u,
+      savedYarnDraft: nextDraft,
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `Weaver not found: ${params.weaverId}`);
+  }
+
+  return { redeemableSkeins, savedYarnDraft: nextDraft };
+}
+
+/**
+ * Weaver submits weekly yarn & accessory-kit claim (`>= 3` skeins or material pack).
+ * Supports partial skein claims (e.g. `redeemableSkeins = 6`, claim `3` and leave `3` in pool),
+ * atomically debits `weaverAccounts.yarnPoolBalanceFen`, and clears `savedYarnDraft`.
  */
 export async function submitWeeklyYarnClaim(
   db: DbAdapter,
@@ -44,6 +119,7 @@ export async function submitWeeklyYarnClaim(
     sendAddrId: string;
     items: ReadonlyArray<{ yarnCode: string; qty: number }>;
     shippingFeeFen: Fen;
+    skeinRedeemUnitFen?: Fen;
     nowUtcMs?: number;
   },
 ): Promise<YarnClaimDoc> {
@@ -93,6 +169,22 @@ export async function submitWeeklyYarnClaim(
     });
   }
 
+  let effectiveShippingFen = asNonNegativeFen(params.shippingFeeFen);
+  if (params.skeinRedeemUnitFen !== undefined && !hasMaterialPack) {
+    const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
+    const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, params.skeinRedeemUnitFen);
+    if (totalQty > redeemable) {
+      throw new AppError(
+        ERROR_CODES.INSUFFICIENT_YARN_POOL,
+        `当前可领 ${redeemable} 团免费毛线，无法提交 ${totalQty} 团`,
+      );
+    }
+    const targetPoolDebit = totalQty * params.skeinRedeemUnitFen;
+    if (targetPoolDebit >= materialsCost) {
+      effectiveShippingFen = asNonNegativeFen(targetPoolDebit - materialsCost);
+    }
+  }
+
   const nextAttemptVersion = (existing?.version ?? 0) + 1;
 
   // Atomic yarn pool deduction (enforces >=3 skeins or pack, and zero overdraft!)
@@ -102,7 +194,7 @@ export async function submitWeeklyYarnClaim(
     totalQty,
     hasMaterialPack,
     materialsCostFen: materialsCost,
-    shippingFeeFen: asNonNegativeFen(params.shippingFeeFen),
+    shippingFeeFen: effectiveShippingFen,
     attemptNo: nextAttemptVersion,
     nowUtcMs: now,
   });
@@ -115,12 +207,20 @@ export async function submitWeeklyYarnClaim(
     items: resolvedItems,
     totalQty,
     materialsCostFen: materialsCost,
-    shippingFeeFen: asNonNegativeFen(params.shippingFeeFen),
+    shippingFeeFen: effectiveShippingFen,
     status: "confirmed",
     version: nextAttemptVersion,
     createdAt: now,
   };
   await db.put(COLLECTIONS.YARN_CLAIMS, doc);
+
+  await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    params.weaverId,
+    () => true,
+    (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }),
+  );
+
   return doc;
 }
 
@@ -248,7 +348,7 @@ export async function exportSupplierCsvAndMarkDispatched(
 
 /**
  * Weaver confirms receipt of yarn parcel -> transitions `dispatched -> received`
- * and adds whole skeins into `users.yarnInventory`!
+ * (zero home yarn inventory tracking).
  */
 export async function confirmYarnClaimReceived(
   db: DbAdapter,
@@ -258,7 +358,7 @@ export async function confirmYarnClaimReceived(
     confirmPhotoFileId?: string;
     nowUtcMs?: number;
   },
-): Promise<UserDoc> {
+): Promise<YarnClaimDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const claim = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, params.claimId);
   if (!claim || claim.weaverId !== params.weaverId || claim.status !== "dispatched") {
@@ -276,24 +376,10 @@ export async function confirmYarnClaimReceived(
     () => ({ receivedConfirmedAt: now, confirmPhotoFileId: params.confirmPhotoFileId }),
     now,
   );
-  if (!tr.moved) {
+  if (!tr.moved || !tr.doc) {
     throw new AppError(ERROR_CODES.CAS_CONFLICT, "申领单状态已变更");
   }
-
-  // Expand material_pack items into their constituent yarn color skeins (`packItems`)
-  const expandedItems: Array<{ yarnCode: string; qty: number }> = [];
-  for (const i of claim.items) {
-    const cat = await db.get<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, i.yarnCode);
-    if ((cat?.isMaterialPack || cat?.itemType === "material_pack") && cat.packItems && cat.packItems.length > 0) {
-      for (const sub of cat.packItems) {
-        expandedItems.push({ yarnCode: sub.yarnCode, qty: i.qty * sub.qty });
-      }
-    } else if (cat?.itemType !== "accessory_kit") {
-      expandedItems.push({ yarnCode: i.yarnCode, qty: i.qty });
-    }
-  }
-
-  return receiveYarnClaimToInventory(db, params.weaverId, expandedItems, 1, now);
+  return tr.doc;
 }
 
 export interface SettlementBatchDoc {

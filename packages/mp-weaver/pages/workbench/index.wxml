@@ -9,23 +9,10 @@
         <text class="metric-label">待结净工价（元）</text>
         <text class="metric-val">¥{{payableYuan}}</text>
       </view>
-      <view class="metric">
-        <text class="metric-label">免费领线池额度（元）</text>
-        <text class="metric-val">¥{{yarnPoolYuan}}</text>
+      <view class="metric" wx:if="{{redeemableSkeins >= 1}}">
+        <text class="metric-label">你有 {{redeemableSkeins}} 团免费毛线可领</text>
       </view>
     </view>
-  </view>
-
-  <!-- 50g 累计耗线自动触发：整团余线一键核对弹窗 -->
-  <view wx:if="{{skeinCheckItem}}" class="card check-card">
-    <view class="check-title">🧶 累计耗线满 50g · 整团余线快速校准</view>
-    <view class="check-desc">请核对手头【{{skeinCheckItem.yarnCode}}】剩余【未拆封整团数】：</view>
-    <view class="stepper">
-      <view class="step-btn" data-delta="-1" bindtap="onAdjustReportedSkeins">-</view>
-      <text class="step-num">{{reportedSkeins}} 团</text>
-      <view class="step-btn" data-delta="1" bindtap="onAdjustReportedSkeins">+</view>
-    </view>
-    <view class="btn-primary" bindtap="onConfirmSkeinCheck">确认校准（清零手劲误差）</view>
   </view>
 
   <view wx:if="{{packages.length === 0}}" class="card empty-card">

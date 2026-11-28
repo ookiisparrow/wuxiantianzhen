@@ -81,7 +81,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
   * 身份与跨端：`buyerOpenid?`, `weaverOpenid?`, `unionid?`, `phone`（唯一索引）, `nickname`, `avatarFileId`
   * 角色与标签：`roles: ('buyer'|'weaver'|'volunteer'|'creator'|'admin')[]`, `tags: string[]`
   * 分级实名：`verifyLevel: 'none' | 'phone' | 'payee' | 'full'`, `realName?`, `idCardHash?`, `bankCardEncrypted?`（仅云函数解密，供结款导出）
-  * 织女属性：`weaverNo?`（唯一短号，如 `W0012`）, `regionCode?: 'jzh' | 'north' | 'sw_ygc' | 'nw' | 'south_central'`（所属业务大区，一期优先开放 `jzh` 江浙沪圈）, `shippingMode: 'auto_pickup' | 'self_dropoff'`（默认系统自动上门取件；村镇不上门的好织女可切为驿站自寄+填单号按标准价补邮费）, `pool?: 'live' | 'mp'`, `poolRank?`, `cityQuotaKey?`（`省-市`）, `funnelStage: 'none'|'apply_entry'|'trial_make'|'sample_inspect'|'pending_contract'|'approved'|'rejected'`, `ageConfirmedAt?`, `contractSignedAt?`, `contractVersion?`, `acceptingOrders: boolean`, `acceptsTrial: boolean`（阶段 2）, `restDays: string[]`（`YYYY-MM-DD`）, `dailyCapacityMin: number`（自报每日可钩分钟数）, `speedFactor: number`（历史交货手速修正系数，初始 `1.0`，按近 10 单实际耗时在 `0.6 ~ 1.3` 平滑微调）, `stockQuota: Record<string, number>`（常青爆款淡季预做现货配额，如 `{ "TZ-SASA-01": 2 }`）, `yarnInventory: Record<string, { wholeSkeins: number, usedSinceCheckG: number, needCheck: boolean, status: 'ok' | 'low' | 'empty', lastCheckedAt?: number }>`（**“整团 + 克重”双颗粒度台账**：按需自购/领用指定品牌毛线并动态跟踪；余货复用绝不重复扣减；每累计满 1 团即触发核对；**校准后 `wholeSkeins <= 1` 剩最后 1 整团时即提前弹补线预警**，边钩边等新线实现零断料）, `creditScore: number`, `consecutiveTimeouts: number`, `pauseUntil?: number`, `doudianAddressAlias?`, `defaultSendAddrId?`
+  * 织女属性：`weaverNo?`（唯一短号，如 `W0012`）, `regionCode?: 'jzh' | 'north' | 'sw_ygc' | 'nw' | 'south_central'`（所属业务大区，一期优先开放 `jzh` 江浙沪圈）, `shippingMode: 'auto_pickup' | 'self_dropoff'`（默认系统自动上门取件；村镇不上门的好织女可切为驿站自寄+填单号按标准价补邮费）, `pool?: 'live' | 'mp'`, `poolRank?`, `cityQuotaKey?`（`省-市`）, `funnelStage: 'none'|'apply_entry'|'trial_make'|'sample_inspect'|'pending_contract'|'approved'|'rejected'`, `ageConfirmedAt?`, `contractSignedAt?`, `contractVersion?`, `acceptingOrders: boolean`, `acceptsTrial: boolean`（阶段 2）, `restDays: string[]`（`YYYY-MM-DD`）, `dailyCapacityMin: number`（自报每日可钩分钟数）, `speedFactor: number`（历史交货手速修正系数，初始 `1.0`，按近 10 单实际耗时在 `0.6 ~ 1.3` 平滑微调）, `stockQuota: Record<string, number>`（常青爆款淡季预做现货配额，如 `{ "TZ-SASA-01": 2 }`）, `savedYarnDraft?: Record<string, number>`（可领 `1–2` 团毛线时预先记下的色号与团数草稿；满 `3` 团提交寄出后自动清空，不统计织女家中余线克重）, `creditScore: number`, `consecutiveTimeouts: number`, `pauseUntil?: number`, `doudianAddressAlias?`, `defaultSendAddrId?`
   * 预留字段：`orgId?: string`（二期团队）, `creatorLevel?: number`
 * 索引：`phone (unique)`, `buyerOpenid (sparse unique)`, `weaverOpenid (sparse unique)`, `unionid (sparse)`, `weaverNo (sparse unique)`, `(pool, acceptingOrders, funnelStage)`
 
@@ -208,7 +208,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 
 #### 20) `yarnClaims`（每周线材申领，表格一件代发）
 * `_id`：`claim_${weaverId}_${weekKey}`（确定性主键，如 `claim_usr_xxx_2026W48`）
-* 字段：`weaverId`, `weekKey`, `sendAddrId`（引用织女地址）, `items: Array<{ yarnCode, supplierSkuCode, qty, unitWeightG, unitCostFen }>`, `totalQty: number`（校验 `>= 3` 团或含整包材料包）, `materialsCostFen`, `shippingFeeFen`（按锁定运费表含偏远加价算）, `status: 'reserved' | 'confirmed' | 'dispatched' | 'received' | 'cancelled'`（`exported` 与 `shipped` 合并为 `dispatched`，不强制回导几百条运单号）, `exportBatchId?`, `receivedConfirmedAt?`, `confirmPhotoFileId?`（织女收货点击确认并可选拍到货合照，按 `qty` 自动累加 `users.yarnInventory[yarnCode].wholeSkeins`）, `createdAt`
+* 字段：`weaverId`, `weekKey`, `sendAddrId`（引用织女地址）, `items: Array<{ yarnCode, supplierSkuCode, qty, unitWeightG, unitCostFen }>`, `totalQty: number`（校验 `>= 3` 团或含整包材料包；服务端将后台 `yarnPoolBalanceFen` 按 `skeinRedeemUnitFen` 折算为整数可领团数 `redeemableSkeins`，不向织女端暴露分值或金额；满 `1` 团即提示并可预记颜色，满 `3` 团支持部分支取如可领 6 团先寄 3 团留 3 团）, `materialsCostFen`, `shippingFeeFen`（含周度集单运费折算）, `status: 'reserved' | 'confirmed' | 'dispatched' | 'received' | 'cancelled'`（`exported` 与 `shipped` 合并为 `dispatched`，不强制回导几百条运单号）, `exportBatchId?`, `receivedConfirmedAt?`, `confirmPhotoFileId?`（织女收货点击确认流转至 `received`）, `createdAt`
 * 索引：`(status, weekKey)`, `exportBatchId (sparse)`
 
 #### 21) `bagStickers`（封袋贴纸袋码）
@@ -240,7 +240,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 * `settlementBatches`（`_id: batch_${YYYYMMDD}`）：14 天批量结款批次、人数、总金额、**网银标准批量代发模板（招行/网商银行格式）Excel 导出记录**、打款回执一键核销态。
 * `notifications`（`_id: ntf_<ulid>`）：订阅消息授权余量池（在织女端开关接单、交成品照、确认收货、看收入、核对余线等高频按钮顺手挂载订阅授权蓄水，大幅节省短信费）、触达结果、超时前 10 分钟短信补发记录。
 * `auditLog`（`_id: aud_<ulid>`）：运营关键动作审计（改派、强制审过、修改配置、导出结款）。
-* `config`（`_id: <key>`）：动态配置项，含 `regions` 与 `activeRecruitRegions`（一期 `['jzh']`）、`recruitGate`、`dispatchWindow`（8–21 整点）、**`queueHorizonDays`（按渠道分开锁排队工时上限：`mp_wechat: 3` 天可用工时，匹配“3–5 天内发出”承诺；`douyin_online` 按预售天数单独配）**、**`stallGuard`（中途停工快速熔断：接单 `12h` 内无责主动转单；队首超 `24h` 无动静自动询问，`6h` 不回自动收回改派，夜间睡眠时段顺延）**、`reviewSlaHours`（`2`，盲审超 2 小时满 2 票全优自动放行否则弹运营）、`monthlyRevenueTaxAlertFen`（个体户月流水免税临界预警线）、`yarnShippingRates`、`yarnMinQty`（3 团）、`yarnLowAlertSkeins`（`1`）、`payoutChannel`、`wxpayActiveMch`、`kuaidi100Config`、`stockClearDays`（7 天）。
+* `config`（`_id: <key>`）：动态配置项，含 `regions` 与 `activeRecruitRegions`（一期 `['jzh']`）、`recruitGate`、`dispatchWindow`（8–21 整点）、**`queueHorizonDays`（按渠道分开锁排队工时上限：`mp_wechat: 3` 天可用工时，匹配“3–5 天内发出”承诺；`douyin_online` 按预售天数单独配）**、**`stallGuard`（中途停工快速熔断：接单 `12h` 内无责主动转单；队首超 `24h` 无动静自动询问，`6h` 不回自动收回改派，夜间睡眠时段顺延）**、`reviewSlaHours`（`2`，盲审超 2 小时满 2 票全优自动放行否则弹运营）、`monthlyRevenueTaxAlertFen`（个体户月流水免税临界预警线）、`yarnShippingRates`、`yarnMinQty`（3 团）、`skeinRedeemUnitFen`（每 1 团免费毛线对应的后台补贴池折算分值）、`payoutChannel`、`wxpayActiveMch`、`kuaidi100Config`、`stockClearDays`（7 天）。
 
 ---
 
@@ -313,9 +313,9 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
    └── 任一阶段超重提次数或未满年龄 ──► [rejected]（设置 cooldownUntil = now + 30天）
 ```
 
-### 4.3 织女产能与安全可售库存算法 `CAPACITY_SPEC`（2026-11-24 定稿）
+### 4.3 织女产能与安全可售库存算法 `CAPACITY_SPEC`（2026-11-28 更新：纯工时窗口 + 成品余货）
 
-单看“人数 × 每日工时”会产生虚假产能（比如织女请假了、手里积压了旧单、或者**有空但手头白线不够钩 1 个**）。系统采用**「工时约束 × 余线约束」双木桶取小算法**：
+织女手中常备基础色线材由隐藏补贴池满 3 团提前补给，平台不再统计织女家中的余线克重或弹出 50g 盘点，产能计算收敛为**「窗口净可用工时切分 + `weaverStock` 成品余货」**（特色材料款仍受 `styleEnrollments` 准入约束）：
 
 1. **单织女窗口净可用工时 `freeMin(w, H)`**
    * 设渠道承诺对应的制作窗口天数为 $H$（小程序池 $H_{\text{mp}} = 3$ 天，匹配 3–5 天发；直播池 $H_{\text{live}}$ 按抖店预售天数减 2 天物流缓冲）。
@@ -324,17 +324,15 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
    * 结合个人手速修正系数 `speedFactor`（初始 `1.0`，按近 10 单实际交货速度在 `0.6 ~ 1.3` 平滑微调）与 `0.70` 安全垫，减去在途积压工时 `backlogMin`（`offered + making + photo_review` 订单包工时之和）：
      $$\text{freeMin}(w, H) = \max\Bigl(0,\; \lfloor \text{activeDays} \times \text{dailyCapacityMin} \times \text{speedFactor} \times 0.70 \rfloor - \text{backlogMin}(w)\Bigr)$$
 
-2. **单织女对指定款 $S$ 的真实可接件数 `u(w, S)`（工时与余线双木桶取小）**
-   * 工时能钩几件：$u_{\text{time}}(w, S) = \lfloor \text{freeMin}(w, H) / \text{standardMin}(S) \rfloor$
-   * 手头余线够钩几件（防“有空但没线”假产能）：对款 $S$ 的每个 BOM 色号 $c$，估算可用克重 $\text{availG}(w, c) = \text{wholeSkeins} \times W_0 + \max(0, W_0 - \text{usedSinceCheckG})$（若 `status='empty'` 则为 0），取短板色号：
-     $$u_{\text{yarn}}(w, S) = \min_{c \in \text{BOM}(S)} \left\lfloor \frac{\text{availG}(w, c)}{\text{consumedG}(S, c)} \right\rfloor$$
-   * 该织女真实可接件数：$u(w, S) = \min\bigl(u_{\text{time}}(w, S),\; u_{\text{yarn}}(w, S)\bigr)$
+2. **单织女对指定款 $S$ 的真实可接件数 `u(w, S)`**
+   * 若 `S.requiresEnrollment === true` 且织女未在 `styleEnrollments` 获得 `certified` 资格，则 $u(w, S) = 0$。
+   * 否则按可用工时折算：$u(w, S) = \lfloor \text{freeMin}(w, H) / \text{standardMin}(S) \rfloor$。
 
 3. **两端的库存输出方式（防多款重复透支同一批工时）**
    * **直播池开播前安全库存建议（`admin` 首页置顶照抄）**：
      * 单爆款主推：$\text{SafeQty}(S) = \text{availableStock}(S) + \lfloor \eta \times \sum_{w \in \text{live}} u(w, S) \rfloor$（$\eta = 0.85$ 为接单响应率折算）。
-     * 多款同场开播：运营输入主副款预计比例（如 A 款 70%、B 款 30%），系统先按比例切分每位织女的 `freeMin(w, H)` 再分别与余线取小求和，**严防把同一位织女的空闲工时在 A、B 两款上重复卖两次**。
-   * **小程序池实时动态控量**：所有在售定制款实时共享 `pool='mp'`（加直播池富余）的 `freeMin`；顾客每次点进商品页/下单前实时计算当前款 $S$ 是否有至少 1 位候选织女满足 $u(w, S) \ge 1$，为 0 则显示“暂时售罄”并开放到货提醒。
+     * 多款同场开播：运营输入主副款预计比例（如 A 款 70%、B 款 30%），系统先按比例切分每位织女的 `freeMin(w, H)` 再分别折算件数求和，**严防把同一位织女的空闲工时在 A、B 两款上重复卖两次**。
+   * **小程序池实时动态控量**：所有在售定制款实时共享 `pool='mp'`（加直播池富余）的 `freeMin`；顾客每次点进商品页/下单前实时计算当前款 $S$ 是否有至少 1 位候选织女满足 $u(w, S) \ge 1$ 且池总净工时足够，为 0 则显示“暂时售罄”并开放到货提醒。
 
 ---
 
@@ -345,7 +343,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 |---|---|---|
 | `auth` | 双端 + Admin | 跨端登录归并（openid → phone → `userId`）、分级实名提交、角色查询 |
 | `buyer` | `mp-buyer` | 商品与余货列表（带实时剩余工时 70% 容量检查）、下单生成微信预支付单、地址管理、申请退款（派单前自动秒退 / 开工后转人工）、订单物流查询、到货提醒订阅 |
-| `weaver` | `mp-weaver` | 一键接单/拒单（余货复用直通装袋且不重复扣线，接单生成《订单确认单》）、串行队列与歌词式图解获取（仅队首 `queueSeq=1` 解锁）、需审单裸拍送审 + 审过扫袋码装袋封签（免审单一步合二为一）、每周免费领线补贴申领（走 `weaverAccounts` 原子锁防透支 + ≥3 团校验）、收货整团入账与逢 50g 一键核对校准、电子签署《织女订单承揽合作协议》、收入账单、漏斗提交、工单、内部图解编辑器 |
+| `weaver` | `mp-weaver` | 一键接单/拒单（余货复用直通装袋，接单生成《订单确认单》）、串行队列与歌词式图解获取（仅队首 `queueSeq=1` 解锁）、需审单裸拍送审 + 审过扫袋码装袋封签（免审单一步合二为一）、免费毛线按整数团展示与申领（1 团即提示并支持 `saveYarnDraft` 预记颜色、满 3 团起寄且支持部分支取，走 `weaverAccounts` 原子锁防透支）、电子签署《织女订单承揽合作协议》、收入账单、漏斗提交、工单、内部图解编辑器 |
 | `volunteer` | `mp-buyer`（角色入口） | 拉取盲审卡片（去织女身份、回避规则、混入 5% 校准题）、提交评分（校验停留 ≥8 秒）、荣誉积分与激励任务达标发放 |
 | `admin` | `admin` Web | JWT/扫码鉴权；**首页实时计算今晚直播各款安全可售件数**；**抖店导单页双框防呆（未传售后退款表且未勾选确认“今日0退款”时锁死派单按钮）**；待发货清单与按织女分组导出、每周线材申领按主供应商模板一键导出 CSV 并标 `dispatched`、漏斗终审与样品入库验收、成品照复核、异常改派、14 天结款网银批量模板生成与打款确认、款式 BOM/商品/个性化定制属性/配置管理 |
 | `webhook-wxpay` | 微信支付回调 | 验签解密 → 幂等更新 `payments`/`refunds` → 写复式账 → 驱动 `orders`/`orderPackages` 状态 |

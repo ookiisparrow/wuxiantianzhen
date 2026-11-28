@@ -1,6 +1,6 @@
 # Live safe stock calculator
 
-Live safe stock calculator lets an operator compute tonight's Douyin livestream sellable ceiling per style from active `live`-pool weavers' free hours, shared yarn inventory, and ready stock without double-selling shared capacity.
+Live safe stock calculator lets an operator compute tonight's Douyin livestream sellable ceiling per style from active `live`-pool weavers' net free hours and ready stock without double-selling shared time capacity across styles.
 
 ## Sub-features
 
@@ -18,7 +18,7 @@ Live safe stock calculator lets an operator compute tonight's Douyin livestream 
 Preconditions:
 
 - `control-wxtz.mjs doctor --run-id <RUN_ID>` reports `ok: true`.
-- `usr_w_live_01` (`live` pool) has 6 skeins `YARN-WHITE-01`, 4 skeins `YARN-PINK-02`, and 2 units `TZ-SASA-01` in `weaverStock`.
+- `usr_w_live_01` (`live` pool, `300 min/day`) is active and `TZ-SASA-01` holds 3 units in `weaverStock` (`2` on `usr_w_live_01` + `1` on `usr_w_mp_02`).
 
 - **Connect live backend.** Open `baseUrl` in `ego-browser`, fill `#endpointInput` with `meta.apiUrl` and `#jwtInput` with `meta.adminToken`. Wait until `#modeBadge` text includes `已连 CloudBase 生产接口`.
 - **Calculate safe stock.** Fill `#horizonDays` with `"5"`, `#weightSasa` with `"70"`, `#weightPapa` with `"30"`, and click `#btnCalcStock` (`{ label: "calculate live safe stock" }`). Wait until `#stockResult` contains `TZ-SASA-01` and `TZ-PAPA-01`. Observe `TZ-SASA-01` showing `余货直发 3` (2 on `usr_w_live_01` + 1 on `usr_w_mp_02`) plus positive `排产净产能`.

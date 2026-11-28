@@ -3,9 +3,11 @@ import {
   COLLECTIONS,
   ERROR_CODES,
   PHOTO_REVIEW_STATUS_SPEC,
+  ZERO_FEN,
   asFen,
   computeSafeLiveStockPlan,
   type AddressDoc,
+  type Fen,
   type OrderPackageDoc,
   type PhotoReviewDoc,
   type ProductDoc,
@@ -27,7 +29,6 @@ import { newUserId, recruitFunnelId, weaverAccountId } from "../kit/ids.ts";
 import { reconcileWeaverAccount } from "../kit/ledger.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
-import { confirmWeaverSkeinCheck } from "../kit/yarnInventory.ts";
 import type { ExternalPorts } from "../ports/index.ts";
 import {
   checkProductSellability,
@@ -87,11 +88,14 @@ import {
   sweepOfferPreExpirySmsReminders,
 } from "../services/governance.ts";
 import {
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN,
   cancelWeeklyYarnClaim,
+  computeRedeemableSkeins,
   confirmSettlementBatchPaid,
   confirmYarnClaimReceived,
   createSettlementBatchAndExportBankCsv,
   exportSupplierCsvAndMarkDispatched,
+  saveWeaverYarnDraft,
   submitWeeklyYarnClaim,
 } from "../services/supplyAndPayout.ts";
 import { recordAdminAudit, verifyAdminJwt } from "./adminJwt.ts";
@@ -147,6 +151,14 @@ async function getServerRecruitRegions(db: DbAdapter): Promise<readonly RegionCo
   const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, "recruit");
   const raw = cfg?.activeRecruitRegions ?? (cfg?.value as Record<string, unknown> | undefined)?.activeRecruitRegions;
   return Array.isArray(raw) && raw.length > 0 ? (raw as RegionCode[]) : ["jzh"];
+}
+
+async function getServerSkeinRedeemUnitFen(db: DbAdapter): Promise<Fen> {
+  const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, "yarn");
+  const raw = cfg?.skeinRedeemUnitFen ?? (cfg?.value as Record<string, unknown> | undefined)?.skeinRedeemUnitFen;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+    ? asFen(raw)
+    : DEFAULT_SKEIN_REDEEM_UNIT_FEN;
 }
 
 async function upsertUserAddress(
@@ -216,7 +228,7 @@ export async function dispatchCloudAction(
       // ---------------- WEAVER (mp-weaver) ----------------
       case "weaver.dashboard": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const [account, packages, yarnClaims] = await Promise.all([
+        const [account, packages, yarnClaims, baseYarns, skeinUnitFen] = await Promise.all([
           ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
           ctx.db.find<OrderPackageDoc>(
             COLLECTIONS.ORDER_PACKAGES,
@@ -225,9 +237,29 @@ export async function dispatchCloudAction(
               ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"].includes(p.status),
           ),
           ctx.db.find<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, (c) => c.weaverId === u._id),
+          ctx.db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, (y) => y.status === "active"),
+          getServerSkeinRedeemUnitFen(ctx.db),
         ]);
         packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
-        return { ok: true, data: { user: u, account, packages, yarnClaims } };
+        const redeemableSkeins = computeRedeemableSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen);
+        return {
+          ok: true,
+          data: {
+            user: u,
+            // Never expose internal yarnPoolBalanceFen or depositFen to mp-weaver
+            account: {
+              payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN,
+            },
+            yarnSummary: {
+              redeemableSkeins,
+              minShipSkeins: 3,
+              savedYarnDraft: u.savedYarnDraft ?? {},
+            },
+            baseYarns,
+            packages,
+            yarnClaims,
+          },
+        };
       }
       case "weaver.saveAddress": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -363,29 +395,31 @@ export async function dispatchCloudAction(
         });
         return { ok: true, data: res };
       }
-      case "weaver.confirmSkeinCheck": {
+      case "weaver.saveYarnDraft": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const res = await confirmWeaverSkeinCheck(
-          ctx.db,
-          u._id,
-          String(payload.yarnCode),
-          Number(payload.reportedWholeSkeins),
-          50,
-          1,
-          now,
-        );
+        const skeinRedeemUnitFen = await getServerSkeinRedeemUnitFen(ctx.db);
+        const res = await saveWeaverYarnDraft(ctx.db, {
+          weaverId: u._id,
+          items: Array.isArray(payload.items) ? payload.items : [],
+          skeinRedeemUnitFen,
+          nowUtcMs: now,
+        });
         return { ok: true, data: res };
       }
       case "weaver.submitYarnClaim": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const skeinRedeemUnitFen = await getServerSkeinRedeemUnitFen(ctx.db);
         const res = await submitWeeklyYarnClaim(ctx.db, {
           weaverId: u._id,
           sendAddrId: String(payload.sendAddrId),
           items: payload.items ?? [],
           shippingFeeFen: DEFAULT_YARN_SHIP_FEE_FEN,
+          skeinRedeemUnitFen,
           nowUtcMs: now,
         });
-        return { ok: true, data: res };
+        const accAfter = await ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id));
+        const redeemableSkeins = computeRedeemableSkeins(accAfter?.yarnPoolBalanceFen ?? 0, skeinRedeemUnitFen);
+        return { ok: true, data: { ...res, redeemableSkeins } };
       }
       case "weaver.cancelYarnClaim": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -404,7 +438,7 @@ export async function dispatchCloudAction(
           confirmPhotoFileId: payload.confirmPhotoFileId,
           nowUtcMs: now,
         });
-        return { ok: true, data: { yarnInventory: res.yarnInventory } };
+        return { ok: true, data: res };
       }
       case "weaver.funnelStep1": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -448,7 +482,6 @@ export async function dispatchCloudAction(
           userId: u._id,
           contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
           dailyCapacityMin: payload.dailyCapacityMin !== undefined ? Number(payload.dailyCapacityMin) : undefined,
-          base12Codes: Array.isArray(payload.base12Codes) ? payload.base12Codes.map(String) : undefined,
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -657,9 +690,8 @@ export async function dispatchCloudAction(
       // ---------------- ADMIN (Web Console, JWT Protected) ----------------
       case "admin.liveSafeStockPlan": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const [styles, yarns, liveWeavers, activePkgs, stocks, enrollments] = await Promise.all([
+        const [styles, liveWeavers, activePkgs, stocks, enrollments] = await Promise.all([
           ctx.db.find<StyleDoc>(COLLECTIONS.STYLES, (s) => s.status === "active"),
-          ctx.db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, () => true),
           ctx.db.find<UserDoc>(
             COLLECTIONS.USERS,
             (u) => u.pool === "live" && u.funnelStage === "approved" && u.acceptingOrders,
@@ -671,7 +703,6 @@ export async function dispatchCloudAction(
           ctx.db.find<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, (e) => e.status === "certified"),
         ]);
 
-        const yarnWeight = new Map(yarns.map((y) => [y._id, y.unitWeightG || 50]));
         const certifiedByWeaver = new Map<string, string[]>();
         for (const e of enrollments) {
           const list = certifiedByWeaver.get(e.weaverId) ?? [];
@@ -708,7 +739,6 @@ export async function dispatchCloudAction(
             speedFactor: w.speedFactor,
             backlogMin: backlogMap.get(w._id) ?? 0,
             isStalledHead: stalledWeavers.has(w._id),
-            yarnInventory: w.yarnInventory,
             certifiedStyleCodes: certifiedByWeaver.get(w._id) ?? [],
           })),
           styles.map((st) => ({
@@ -716,11 +746,6 @@ export async function dispatchCloudAction(
               skuCode: st._id,
               standardMin: st.standardMin,
               requiresEnrollment: st.requiresEnrollment,
-              yarnBomConsumed: st.yarnBom.map((b) => ({
-                yarnCode: b.yarnCode,
-                consumedG: Math.ceil((b.netWeightG * (10000 + st.wasteRateBp)) / 10000),
-                unitWeightG: yarnWeight.get(b.yarnCode) ?? 50,
-              })),
             },
             shareWeight: weights[st._id] ?? Math.floor(100 / Math.max(1, styles.length)),
             availableReadyStock: stockBySku.get(st._id) ?? 0,
@@ -836,7 +861,6 @@ export async function dispatchCloudAction(
           weaverNo: payload.weaverNo ? String(payload.weaverNo) : undefined,
           contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
           dailyCapacityMin: Number(payload.dailyCapacityMin ?? 240),
-          base12Codes: payload.base12Codes ?? [],
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {

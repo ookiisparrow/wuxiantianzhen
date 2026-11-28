@@ -1,17 +1,16 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud, fenToYuanText } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud } from "../../utils/cloud";
 
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
   data: {
-    yarnPoolYuan: "0.00",
+    redeemableSkeins: 0,
+    minShipSkeins: 3,
     defaultSendAddrId: "",
-    inventoryList: [] as Array<{
+    colorList: [] as Array<{
       yarnCode: string;
-      wholeSkeins: number;
-      usedSinceCheckG: number;
-      lowStock: boolean;
+      name: string;
       claimQty: number;
     }>,
     claims: [] as any[],
@@ -25,22 +24,22 @@ Page({
     try {
       const data = await callWeaverCloud("weaver.dashboard");
       const user = data.user || {};
-      const acc = data.account || {};
-      const inv = user.yarnInventory || {};
-      const inventoryList = Object.entries(inv).map(([yarnCode, st]: [string, any]) => {
-        const isLow = st.status === "low" || st.status === "empty" || (st.wholeSkeins ?? 0) <= 1;
-        return {
-          yarnCode,
-          wholeSkeins: st.wholeSkeins ?? 0,
-          usedSinceCheckG: st.usedSinceCheckG ?? 0,
-          lowStock: isLow,
-          claimQty: isLow ? 3 : 0,
-        };
-      });
+      const summary = data.yarnSummary || {};
+      const draft: Record<string, number> = summary.savedYarnDraft || {};
+      const baseYarns: any[] = data.baseYarns || [];
+      const redeemable = Number(summary.redeemableSkeins || 0);
+
+      const colorList = baseYarns.map((y) => ({
+        yarnCode: y._id,
+        name: y.name || y._id,
+        claimQty: Number(draft[y._id] || 0),
+      }));
+
       this.setData({
-        yarnPoolYuan: fenToYuanText(acc.yarnPoolBalanceFen),
+        redeemableSkeins: redeemable,
+        minShipSkeins: Number(summary.minShipSkeins || 3),
         defaultSendAddrId: user.defaultSendAddrId || "",
-        inventoryList,
+        colorList,
         claims: data.yarnClaims || [],
       });
     } catch {
@@ -50,32 +49,44 @@ Page({
 
   onAdjustClaimQty(e: any) {
     const { idx, delta } = e.currentTarget.dataset;
-    const list = [...this.data.inventoryList];
+    const list = [...this.data.colorList];
     const row = list[Number(idx)];
     if (!row) return;
-    row.claimQty = Math.max(0, row.claimQty + Number(delta));
-    this.setData({ inventoryList: list });
+    const otherTotal = list.reduce((s, r, i) => (i === Number(idx) ? s : s + r.claimQty), 0);
+    const maxForRow = Math.max(0, this.data.redeemableSkeins - otherTotal);
+    const step = Number(delta);
+    row.claimQty = Math.min(maxForRow, Math.max(0, row.claimQty + step));
+    this.setData({ colorList: list });
+  },
+
+  async onSaveDraft() {
+    const items = this.data.colorList
+      .filter((r) => r.claimQty > 0)
+      .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
+    await callWeaverCloud("weaver.saveYarnDraft", { items });
+    wx.showToast({ title: "已记下所选颜色", icon: "success" });
+    await this.loadYarnState();
   },
 
   async onSubmitWeeklyClaim() {
-    const items = this.data.inventoryList
+    const items = this.data.colorList
       .filter((r) => r.claimQty > 0)
       .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
     const totalSkeins = items.reduce((s, i) => s + i.qty, 0);
     if (totalSkeins < 3) {
-      wx.showToast({ title: "江浙沪主仓直发每次满 3 团起申领", icon: "none" });
+      await this.onSaveDraft();
       return;
     }
     await accumulateWeaverSubscribeQuota();
     let sendAddrId = this.data.defaultSendAddrId;
     if (!sendAddrId) {
       const saved = await callWeaverCloud("weaver.saveAddress", {
-        contactName: "织女默认收线人",
+        contactName: "默认收货人",
         contactPhone: "13800000000",
         province: "浙江省",
         city: "杭州市",
         district: "西湖区",
-        detail: "默认收线地址",
+        detail: "默认收货地址",
         isDefault: true,
       });
       sendAddrId = saved._id;
@@ -85,14 +96,14 @@ Page({
       sendAddrId,
       items,
     });
-    wx.showToast({ title: "申领成功，待周度集单直发", icon: "success" });
-    this.loadYarnState();
+    wx.showToast({ title: "提交成功，满三团免费寄出", icon: "success" });
+    await this.loadYarnState();
   },
 
   async onConfirmReceived(e: any) {
     const { id } = e.currentTarget.dataset;
     await callWeaverCloud("weaver.confirmYarnReceived", { claimId: id });
-    wx.showToast({ title: "已入库并刷新余线团数", icon: "success" });
-    this.loadYarnState();
+    wx.showToast({ title: "已确认收到毛线", icon: "success" });
+    await this.loadYarnState();
   },
 });

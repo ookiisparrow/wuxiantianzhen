@@ -39,7 +39,7 @@ Each feature file starts with an H1 title and one paragraph describing user-visi
 
 ## Features
 
-- [Live safe stock calculator](./live-safe-stock.md) covers Workspace ① (`ws-stock`) dual-bucket live capacity calculation across shared yarn and time horizons.
+- [Live safe stock calculator](./live-safe-stock.md) covers Workspace ① (`ws-stock`) live capacity calculation across shared weaver time horizons and ready stock.
 - [Douyin dual-CSV import guard](./douyin-dual-csv.md) covers Workspace ② (`ws-csv`) zero-refund hard block, dry-run preview, formal import, and `orderPackages` persistence.
 - [Shipping overview, 10s arbitration, and funnel approval](./funnel-and-arbitration.md) covers Workspaces ③ (`ws-ship`) and ④ (`ws-funnel`) live overview rendering, 2h SLA photo arbitration, and zero-deposit contract weaver activation.
 - [Weekly JZH yarn CSV and 14-day bank payout](./yarn-and-payout-csv.md) covers Workspaces ⑤ (`ws-yarn`) and ⑥ (`ws-payout`) supplier CSV download, corporate bank payout batch export, and remittance confirmation.

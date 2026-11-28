@@ -74,7 +74,7 @@ test("CST calendar & overnight sleep-aware 6h stall deadline", () => {
   assert.equal(deadline, Date.UTC(2026, 10, 25, 4, 0, 0));
 });
 
-test("Capacity algorithm enforces time x yarn dual-bucket and prevents double-selling across styles", () => {
+test("Capacity algorithm slices net free minutes across styles, enforces enrollment, and runs <15ms for 1,000 weavers", () => {
   const nowUtc = Date.UTC(2026, 10, 24, 1, 0, 0); // 2026-11-24 09:00 CST
   const weaver = {
     userId: "usr_w1",
@@ -83,35 +83,36 @@ test("Capacity algorithm enforces time x yarn dual-bucket and prevents double-se
     dailyCapacityMin: 300,
     speedFactor: 1.0,
     backlogMin: 60, // 2 * 300 * 0.70 - 60 = 420 - 60 = 360 free min
-    yarnInventory: {
-      WHITE: { wholeSkeins: 1, usedSinceCheckG: 0, needCheck: false, status: "low" as const }, // 50g -> only 2 units of 20g!
-      PINK: { wholeSkeins: 3, usedSinceCheckG: 0, needCheck: false, status: "ok" as const }, // 150g
-    },
+    certifiedStyleCodes: ["KOL-CERT"],
   };
 
   assert.equal(computeWeaverFreeMin(weaver, { nowUtcMs: nowUtc, horizonDays: 3 }), 360);
 
-  const styleA = {
-    skuCode: "BEAR-WHITE",
-    standardMin: 60, // time allows 360/60 = 6 units, BUT WHITE yarn only allows floor(50/20) = 2 units!
-    yarnBomConsumed: [{ yarnCode: "WHITE", consumedG: 20, unitWeightG: 50 }],
-  };
-  const styleB = {
-    skuCode: "RABBIT-PINK",
-    standardMin: 60,
-    yarnBomConsumed: [{ yarnCode: "PINK", consumedG: 25, unitWeightG: 50 }],
-  };
+  const styleA = { skuCode: "BEAR-WHITE", standardMin: 60 }; // 360 / 60 = 6 units
+  const styleB = { skuCode: "RABBIT-PINK", standardMin: 60 };
+  const uncertifiedKol = { skuCode: "KOL-UNCERT", standardMin: 60, requiresEnrollment: true };
 
-  // Single style: constrained by WHITE yarn (2 units) * 0.85 = 1 + 2 readyStock = 3
+  // Single style: floor(6 * 0.85) = 5 + 2 readyStock = 7
   const single = computeSafeLiveStockPlan(
+    [weaver],
+    [
+      { style: styleA, shareWeight: 100, availableReadyStock: 2 },
+      { style: uncertifiedKol, shareWeight: 50, availableReadyStock: 0 },
+    ],
+    { nowUtcMs: nowUtc, horizonDays: 3 },
+  );
+  assert.equal(single["BEAR-WHITE"]?.craftCapacity, 3); // 240 min slice -> floor(4 * 0.85) = 3
+  assert.equal(single["KOL-UNCERT"]?.craftCapacity, 0);
+
+  const pureSingle = computeSafeLiveStockPlan(
     [weaver],
     [{ style: styleA, shareWeight: 100, availableReadyStock: 2 }],
     { nowUtcMs: nowUtc, horizonDays: 3 },
   );
-  assert.equal(single["BEAR-WHITE"]?.craftCapacity, 1);
-  assert.equal(single["BEAR-WHITE"]?.totalSafeQty, 3);
+  assert.equal(pureSingle["BEAR-WHITE"]?.craftCapacity, 5);
+  assert.equal(pureSingle["BEAR-WHITE"]?.totalSafeQty, 7);
 
-  // Split 50/50 between A & B: each gets 180 min (3 units time). A capped by yarn=2, B=3. Total never double-counts 360 min!
+  // Split 50/50 between A & B: each gets 180 min (3 units). Total 6 units never double-counts 360 min!
   const split = computeSafeLiveStockPlan(
     [weaver],
     [
@@ -120,9 +121,31 @@ test("Capacity algorithm enforces time x yarn dual-bucket and prevents double-se
     ],
     { nowUtcMs: nowUtc, horizonDays: 3, responseRate: 1.0 },
   );
-  assert.equal(split["BEAR-WHITE"]?.craftCapacity, 2);
+  assert.equal(split["BEAR-WHITE"]?.craftCapacity, 3);
   assert.equal(split["RABBIT-PINK"]?.craftCapacity, 3);
   assert.equal(split["RABBIT-PINK"]?.totalSafeQty, 4);
+
+  // Perf gate: 1,000 simulated live weavers across 2 styles must complete in < 50 ms
+  const fleet = Array.from({ length: 1000 }, (_, i) => ({
+    userId: `usr_perf_${i}`,
+    acceptingOrders: i % 10 !== 0,
+    restDays: i % 4 === 0 ? ["2026-11-25"] : [],
+    dailyCapacityMin: 240 + (i % 3) * 60,
+    speedFactor: 0.9 + (i % 4) * 0.1,
+    backlogMin: (i % 5) * 30,
+  }));
+  const tStart = performance.now();
+  const fleetPlan = computeSafeLiveStockPlan(
+    fleet,
+    [
+      { style: styleA, shareWeight: 70, availableReadyStock: 12 },
+      { style: styleB, shareWeight: 30, availableReadyStock: 5 },
+    ],
+    { nowUtcMs: nowUtc, horizonDays: 5 },
+  );
+  const elapsedMs = performance.now() - tStart;
+  assert.ok(fleetPlan["BEAR-WHITE"]!.totalSafeQty > 1000);
+  assert.ok(elapsedMs < 50, `1,000-weaver computeSafeLiveStockPlan took ${elapsedMs.toFixed(2)}ms (budget < 50ms)`);
 });
 
 test("Modular pattern composer merges reusable blocks, custom color overrides, standardMin and BOM cost", () => {

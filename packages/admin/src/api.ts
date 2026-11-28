@@ -66,7 +66,6 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       weaverNo?: string;
       contractVersion?: string;
       dailyCapacityMin?: number;
-      base12Codes?: string[];
     }) => invoke("admin.funnelApproveContract", params),
     promoteWeaverPool: (params: { userId: string; pool: "mp" | "live" }) =>
       invoke("admin.promoteWeaverPool", params),

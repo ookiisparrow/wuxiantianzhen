@@ -130,7 +130,7 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s 
   assert.ok(fs.existsSync(path.join(ROOT, "packages/admin/src/console.js")));
 });
 
-test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, 50g skein check & low-stock claim)", async () => {
+test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, integer skein pre-save & partial claim)", async () => {
   const { registerHooks } = await import("node:module");
   const { fileURLToPath, pathToFileURL } = await import("node:url");
   const {
@@ -138,7 +138,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     ZERO_FEN,
     asFen,
   } = await import("@wxtz/shared");
-  const { consumeYarnForPackage, weaverStockId } = await import("@wxtz/cloud");
+  const { DEFAULT_SKEIN_REDEEM_UNIT_FEN, accrueSettledPackage, weaverStockId } = await import("@wxtz/cloud");
 
   registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -220,9 +220,6 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     funnelStage: "approved",
     acceptingOrders: true,
     dailyCapacityMin: 300,
-    yarnInventory: {
-      "YARN-WHITE-01": { wholeSkeins: 1, usedSinceCheckG: 0, needCheck: false, status: "low" },
-    },
   }));
   await db.insert(COLLECTIONS.WEAVER_STOCK, {
     _id: weaverStockId(weaverId, "TZ-SASA-01"),
@@ -236,28 +233,14 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     version: 1,
     updatedAt: now,
   });
-  await consumeYarnForPackage(
-    db,
+  await accrueSettledPackage(db, {
+    packageId: "pkg_r18_skein_1",
     weaverId,
-    {
-      isReadyStockReuse: false,
-      itemsSnapshot: [
-        {
-          skuCode: "TZ-SASA-01",
-          qty: 3,
-          standardMin: 90,
-          yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }],
-          materialCostFen: ZERO_FEN,
-          craftFeeFen: asFen(2800),
-          yarnPoolAccrualFen: ZERO_FEN,
-          weaverShipShareFen: ZERO_FEN,
-          saleType: "made_to_order",
-        },
-      ],
-    },
-    { "YARN-WHITE-01": 50 },
-    now,
-  );
+    craftFeeFen: asFen(2800),
+    weaverShipShareFen: asFen(300),
+    yarnPoolAccrualFen: DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+    nowUtcMs: now,
+  });
 
   await dispatchCloudAction(
     { db, ports, app: "mp-buyer", openid: "oid_b_r18", adminJwtSecret: SECRET, nowUtcMs: now },
@@ -351,7 +334,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   await funnelPage.onSignContract();
   assert.equal(funnelPage.data.funnelStage, "approved");
 
-  // 4. Weaver workbench detects `needCheck` (50g skein check) & yarn page sets low-stock default `claimQty = 3`
+  // 4. Weaver workbench displays integer `redeemableSkeins = 1` & yarn page saves 1-skein draft then submits 3 of 6 skeins
   activeOpenid = "oid_w_r18";
   const wb = {
     ...pages.workbench,
@@ -359,7 +342,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     setData(p: any) { Object.assign(this.data, p); },
   };
   await wb.refreshDashboard();
-  assert.deepEqual(wb.data.skeinCheckItem, { yarnCode: "YARN-WHITE-01", expectedSkeins: 1 });
+  assert.equal(wb.data.redeemableSkeins, 1);
 
   const yp = {
     ...pages.yarn,
@@ -367,7 +350,27 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     setData(p: any) { Object.assign(this.data, p); },
   };
   await yp.loadYarnState();
-  assert.equal(yp.data.inventoryList[0]?.claimQty, 3);
+  assert.equal(yp.data.redeemableSkeins, 1);
+  yp.onAdjustClaimQty({ currentTarget: { dataset: { idx: 0, delta: 1 } } });
+  await yp.onSubmitWeeklyClaim(); // < 3 skeins -> saves draft!
+  assert.equal(yp.data.colorList[0]?.claimQty, 1);
+
+  // Accrue 5 more skeins (total 6) and submit 3 skeins -> leaves 3 skeins
+  for (let k = 2; k <= 6; k++) {
+    await accrueSettledPackage(db, {
+      packageId: `pkg_r18_skein_${k}`,
+      weaverId,
+      craftFeeFen: asFen(2800),
+      weaverShipShareFen: asFen(300),
+      yarnPoolAccrualFen: DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+      nowUtcMs: now + k,
+    });
+  }
+  await yp.loadYarnState();
+  assert.equal(yp.data.redeemableSkeins, 6);
+  yp.onAdjustClaimQty({ currentTarget: { dataset: { idx: 0, delta: 2 } } }); // 1 + 2 = 3 skeins
+  await yp.onSubmitWeeklyClaim();
+  assert.equal(yp.data.redeemableSkeins, 3);
 });
 
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {

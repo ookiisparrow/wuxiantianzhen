@@ -3,7 +3,6 @@ export * from "./kit/ids.ts";
 export * from "./kit/transition.ts";
 export * from "./kit/ledger.ts";
 export * from "./kit/auth.ts";
-export * from "./kit/yarnInventory.ts";
 export * from "./kit/stockLock.ts";
 export * from "./kit/queue.ts";
 export * from "./kit/speed.ts";

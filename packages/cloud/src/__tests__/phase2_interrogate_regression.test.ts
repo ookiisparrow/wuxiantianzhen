@@ -171,7 +171,6 @@ async function onboardWeaver(params: {
       weaverNo,
       contractVersion: "v2026.11",
       dailyCapacityMin: 300,
-      base12Codes: ["YARN-WHITE-01"],
     },
   );
   await db.atomicUpdate<UserDoc>(
@@ -890,7 +889,7 @@ test("F09: exited zero-deposit weaver re-onboarding via weaver.signContract rese
   const signRes = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS + 50 },
     "weaver.signContract",
-    { contractVersion: "v2026.11", dailyCapacityMin: 300, base12Codes: ["YARN-WHITE-01"] },
+    { contractVersion: "v2026.11", dailyCapacityMin: 300 },
   );
   assert.equal(signRes.ok, true);
   assert.equal((signRes as any).data.funnelStage, "approved");

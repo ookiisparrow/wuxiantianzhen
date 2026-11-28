@@ -263,7 +263,6 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit c
       userId: weaverId,
       weaverNo: "WV-JZH-001",
       contractVersion: "v2026.11",
-      base12Codes: ["YARN-WHITE-01"],
     },
   );
   assert.equal(approveRes.ok, true);
@@ -320,6 +319,7 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit c
     {},
   );
   assert.equal(dashRes.ok, true);
+  assert.equal("yarnPoolBalanceFen" in (dashRes as any).data.account, false);
   const pkgId = (dashRes as any).data.packages[0]._id as string;
 
   await dispatchCloudAction(

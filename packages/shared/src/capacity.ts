@@ -1,9 +1,9 @@
 import { DAY_MS, formatCstYmd } from "./cst.ts";
-import type { YarnInventorySlot } from "./schemas.ts";
 
 /**
- * Dual-bucket weaver capacity & safe sellable inventory algorithm.
- * Mirrors docs/07 §4.3 (CAPACITY_SPEC): min(time bucket, yarn inventory bucket).
+ * Pure time-horizon weaver capacity & safe sellable inventory algorithm.
+ * Mirrors docs/07 §4.3 (CAPACITY_SPEC): slices net free minutes across styles + ready stock,
+ * with `styleEnrollments` gating for limited special-material styles.
  */
 
 export interface CapacityWeaverInput {
@@ -15,7 +15,6 @@ export interface CapacityWeaverInput {
   dailyCapacityMin: number;
   speedFactor: number; // clamped to [0.6, 1.3]
   backlogMin: number; // sum of totalMin for offered + making + photo_review
-  yarnInventory: Readonly<Record<string, YarnInventorySlot>>;
   certifiedStyleCodes?: readonly string[]; // used when style.requiresEnrollment=true
 }
 
@@ -23,7 +22,6 @@ export interface CapacityStyleInput {
   skuCode: string;
   standardMin: number;
   requiresEnrollment?: boolean;
-  yarnBomConsumed: ReadonlyArray<{ yarnCode: string; consumedG: number; unitWeightG: number }>;
 }
 
 export interface CapacityOptions {
@@ -69,63 +67,26 @@ export function computeWeaverFreeMin(w: CapacityWeaverInput, opts: CapacityOptio
   return Math.max(0, grossBudgetMin - Math.max(0, w.backlogMin));
 }
 
-export function estimateAvailableGrams(slot: YarnInventorySlot | undefined, unitWeightG: number): number {
-  if (!slot || slot.status === "empty") return 0;
-  if (unitWeightG <= 0) return 0;
-  const totalG = Math.max(0, slot.wholeSkeins) * unitWeightG;
-  return Math.max(0, totalG - Math.max(0, slot.usedSinceCheckG));
-}
-
-function aggregateBomByYarn(
-  bomList: CapacityStyleInput["yarnBomConsumed"],
-): Array<{ yarnCode: string; consumedG: number; unitWeightG: number }> {
-  const byYarn = new Map<string, { consumedG: number; unitWeightG: number }>();
-  for (const bom of bomList) {
-    if (bom.consumedG <= 0) continue;
-    const prev = byYarn.get(bom.yarnCode);
-    byYarn.set(bom.yarnCode, {
-      consumedG: (prev?.consumedG ?? 0) + bom.consumedG,
-      unitWeightG: prev?.unitWeightG ?? bom.unitWeightG,
-    });
-  }
-  return [...byYarn.entries()].map(([yarnCode, v]) => ({ yarnCode, ...v }));
-}
-
 export function computeWeaverStyleUnits(
   w: CapacityWeaverInput,
   style: CapacityStyleInput,
   freeMinOverride?: number,
   opts?: CapacityOptions,
-  availableGramsOverride?: ReadonlyMap<string, number>,
-): { timeUnits: number; yarnUnits: number; units: number } {
-  if (style.standardMin <= 0) return { timeUnits: 0, yarnUnits: 0, units: 0 };
+): { timeUnits: number; units: number } {
+  if (style.standardMin <= 0) return { timeUnits: 0, units: 0 };
   if (style.requiresEnrollment && (!w.certifiedStyleCodes || !w.certifiedStyleCodes.includes(style.skuCode))) {
-    return { timeUnits: 0, yarnUnits: 0, units: 0 };
+    return { timeUnits: 0, units: 0 };
   }
 
   const freeMin = freeMinOverride ?? (opts ? computeWeaverFreeMin(w, opts) : 0);
-  const timeUnits = Math.floor(freeMin / style.standardMin);
-  if (timeUnits <= 0) return { timeUnits: 0, yarnUnits: 0, units: 0 };
-
-  const aggregatedBom = aggregateBomByYarn(style.yarnBomConsumed);
-  let yarnUnits = Number.POSITIVE_INFINITY;
-  for (const bom of aggregatedBom) {
-    const availG =
-      availableGramsOverride?.get(bom.yarnCode) ??
-      estimateAvailableGrams(w.yarnInventory[bom.yarnCode], bom.unitWeightG);
-    const possible = Math.floor(availG / bom.consumedG);
-    if (possible < yarnUnits) yarnUnits = possible;
-  }
-  if (!Number.isFinite(yarnUnits)) yarnUnits = timeUnits;
-
-  const units = Math.min(timeUnits, yarnUnits);
-  return { timeUnits, yarnUnits, units };
+  const timeUnits = Math.max(0, Math.floor(freeMin / style.standardMin));
+  return { timeUnits, units: timeUnits };
 }
 
 /**
  * Computes safe sellable quantities for one or multiple styles sharing the same weaver pool
  * (e.g., Douyin live broadcast with split ratios like 70% Style A + 30% Style B),
- * guaranteeing neither a weaver's free minutes NOR her shared yarn inventory is double-sold across styles.
+ * guaranteeing a weaver's free minutes are never double-sold across styles.
  */
 export function computeSafeLiveStockPlan(
   weavers: readonly CapacityWeaverInput[],
@@ -148,24 +109,10 @@ export function computeSafeLiveStockPlan(
       const totalFree = computeWeaverFreeMin(w, opts);
       if (totalFree <= 0) continue;
 
-      // Track remaining grams per yarn color across styles for this weaver so shared colors aren't double-sold
-      const remGrams = new Map<string, number>();
-      for (const alloc of allocations) {
-        for (const bom of alloc.style.yarnBomConsumed) {
-          if (!remGrams.has(bom.yarnCode)) {
-            remGrams.set(bom.yarnCode, estimateAvailableGrams(w.yarnInventory[bom.yarnCode], bom.unitWeightG));
-          }
-        }
-      }
-
       for (const alloc of allocations) {
         const sliceMin = Math.floor((totalFree * Math.max(0, alloc.shareWeight)) / totalWeight);
-        const { units } = computeWeaverStyleUnits(w, alloc.style, sliceMin, undefined, remGrams);
+        const { units } = computeWeaverStyleUnits(w, alloc.style, sliceMin);
         if (units > 0) {
-          for (const bom of aggregateBomByYarn(alloc.style.yarnBomConsumed)) {
-            const curG = remGrams.get(bom.yarnCode) ?? 0;
-            remGrams.set(bom.yarnCode, Math.max(0, curG - units * bom.consumedG));
-          }
           rawUnitsBySku[alloc.style.skuCode] = (rawUnitsBySku[alloc.style.skuCode] ?? 0) + units;
         }
       }

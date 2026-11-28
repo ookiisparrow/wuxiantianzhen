@@ -269,10 +269,6 @@ async function seedVerificationBaseline(): Promise<void> {
     dailyCapacityMin: 300,
     speedFactor: 1.0,
     stockQuota: {},
-    yarnInventory: {
-      "YARN-WHITE-01": { wholeSkeins: 6, usedSinceCheckG: 0, needCheck: false, status: "ok" },
-      "YARN-PINK-02": { wholeSkeins: 4, usedSinceCheckG: 0, needCheck: false, status: "ok" },
-    },
     creditScore: 125,
     consecutiveTimeouts: 0,
     createdAt: t0,
@@ -317,9 +313,6 @@ async function seedVerificationBaseline(): Promise<void> {
     dailyCapacityMin: 240,
     speedFactor: 1.0,
     stockQuota: {},
-    yarnInventory: {
-      "YARN-WHITE-01": { wholeSkeins: 5, usedSinceCheckG: 0, needCheck: false, status: "ok" },
-    },
     creditScore: 105,
     consecutiveTimeouts: 0,
     createdAt: t0,
@@ -345,7 +338,6 @@ async function seedVerificationBaseline(): Promise<void> {
     dailyCapacityMin: 0,
     speedFactor: 1.0,
     stockQuota: {},
-    yarnInventory: {},
     creditScore: 100,
     consecutiveTimeouts: 0,
     createdAt: t0,

@@ -6,7 +6,7 @@ Mini-Program to cloud full lifecycle verifies end-to-end cross-role state transi
 
 - `mp-buyer-order-lock` logs in an `mp-buyer` user, saves a `buyer_recv` address, creates a `ready_stock` order locking 1 unit on `weaverStock`, and commits payment via `webhook.wxpay`.
 - `mp-dispatch-stock-reuse` dispatches the paid order at `stock` tier (`isReadyStockReuse: true`) via `cron.dispatchTick`.
-- `mp-weaver-accept-and-seal` accepts the offer on `mp-weaver` (jumping directly to `awaiting_seal` without deducting `yarnInventory`), seals with a `bagStickers` code into `ready_to_ship`, and schedules Kuaidi100 doorstep pickup (`shipments.status === "pickup_scheduled"`).
+- `mp-weaver-accept-and-seal` accepts the offer on `mp-weaver` (jumping directly to `awaiting_seal` for ready-stock reuse), seals with a `bagStickers` code into `ready_to_ship`, and schedules Kuaidi100 doorstep pickup (`shipments.status === "pickup_scheduled"`).
 - `kuaidi100-and-governance-crons` advances `webhook.kuaidi100` (`picked_up -> signed`), handles `weaver.submitTicket` / `admin.resolveTicket`, and runs `cron.dailyDueAndStockAlert` and `cron.weeklyGovernance` (`config/recruitGate`).
 - `mp-client-boundary-guard` rejects direct `mp-buyer`, `mp-weaver`, or unauthenticated `http_gateway` attempts to invoke `cron.*`, and blocks Mini-Program clients from invoking `webhook.*`.
 

@@ -178,12 +178,10 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
     weaverNo: "W0001",
     contractVersion: "v2026.11",
     dailyCapacityMin: 300,
-    base12Codes: ["YARN-WHITE-01"],
     nowUtcMs: t0 + 4000,
   });
   assert.equal(approvedWeaver.funnelStage, "approved");
   assert.equal(approvedWeaver.contractVersion, "v2026.11");
-  assert.equal(approvedWeaver.yarnInventory["YARN-WHITE-01"]?.wholeSkeins, 1);
 
   // Promote weaver to live pool + add bank info + address + bag stickers for Douyin test
   await db.atomicUpdate<UserDoc>(
@@ -295,19 +293,6 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
   assert.equal(imp.mergedOrders, 1);
   assert.equal(imp.cancelledPreMake, 1);
 
-  // Give weaver extra yarn so she has enough grams for 3 total items (66g)
-  await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    approvedWeaver._id,
-    () => true,
-    (u) => ({
-      ...u,
-      yarnInventory: {
-        "YARN-WHITE-01": { wholeSkeins: 4, usedSinceCheckG: 0, needCheck: false, status: "ok" },
-      },
-    }),
-  );
-
   // 4. 09:00 CST dispatch tick -> offers both active packages to W0001
   const tick = await dispatchPoolTick(db, { nowUtcMs: dispatchAt });
   assert.equal(tick.promotedConfirming, 2);
@@ -322,8 +307,6 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
   const acc2 = await respondDispatchOffer(db, { packageId: pkg2._id, weaverId: approvedWeaver._id, action: "accept", nowUtcMs: dispatchAt + 2000 });
   assert.equal(acc1.queueSeq, 1);
   assert.equal(acc2.queueSeq, 2);
-  // 2 items + 1 item = 3 * 22g = 66g >= 50g -> triggers skein check!
-  assert.deepEqual(acc2.triggeredYarnChecks, ["YARN-WHITE-01"]);
 
   // Head-of-queue isolation: pkg1 unlocks pattern, pkg2 MUST be blocked!
   const patRes = await getHeadPatternForWeaver(db, { packageId: pkg1._id, weaverId: approvedWeaver._id, nowUtcMs: dispatchAt + 3000 });
@@ -443,13 +426,13 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
   assert.match(exp.csvContent, /JZH-4P-001/);
   assert.doesNotMatch(exp.csvContent, /奶白4股棉/);
 
-  // Weaver confirms receipt -> wholeSkeins increases by +3 (4 + 3 = 7)
+  // Weaver confirms receipt -> claim transitions to `received`
   const afterRecv = await confirmYarnClaimReceived(db, {
     claimId: claim._id,
     weaverId: approvedWeaver._id,
     nowUtcMs: settleTime + 3000,
   });
-  assert.equal(afterRecv.yarnInventory["YARN-WHITE-01"]?.wholeSkeins, 7);
+  assert.equal(afterRecv.status, "received");
 
   // 14-day corporate bank batch payout export & confirmation
   const bankBatch = await createSettlementBatchAndExportBankCsv(db, settleTime + 4000);
@@ -485,7 +468,6 @@ test("Ready-stock reuse jumps offered -> awaiting_seal without deducting yarn, a
       funnelStage: "approved",
       acceptingOrders: true,
       dailyCapacityMin: 300,
-      yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 2, usedSinceCheckG: 0, needCheck: false, status: "ok" } },
     }),
   );
 
@@ -519,10 +501,7 @@ test("Ready-stock reuse jumps offered -> awaiting_seal without deducting yarn, a
     nowUtcMs: t0 + 2000,
   });
 
-  const usedBeforeReuse = (await db.get<UserDoc>(COLLECTIONS.USERS, w._id))!.yarnInventory["YARN-WHITE-01"]!.usedSinceCheckG;
-  assert.equal(usedBeforeReuse, 22);
-
-  // Order B arrives -> dispatches at `stock` tier (`isReadyStockReuse=true`) -> accept jumps STRAIGHT to `awaiting_seal` with 0 yarn deducted!
+  // Order B arrives -> dispatches at `stock` tier (`isReadyStockReuse=true`) -> accept jumps STRAIGHT to `awaiting_seal`!
   await commitDouyinImport(db, {
     orderRows: [
       {
@@ -551,8 +530,6 @@ test("Ready-stock reuse jumps offered -> awaiting_seal without deducting yarn, a
     nowUtcMs: t0 + 4000,
   });
   assert.equal(reuseAccept.status, "awaiting_seal");
-  const usedAfterReuse = (await db.get<UserDoc>(COLLECTIONS.USERS, w._id))!.yarnInventory["YARN-WHITE-01"]!.usedSinceCheckG;
-  assert.equal(usedAfterReuse, 22); // Zero double deduction!
 
   // Order C: test <=12h no-penalty voluntary release AND 24h + 6h awake stall auto-reclaim
   await commitDouyinImport(db, {
@@ -645,7 +622,6 @@ test("Mini-Program pool: capacity sellability, anti-self-buy, pre-dispatch insta
       funnelStage: "approved",
       acceptingOrders: true,
       dailyCapacityMin: 300,
-      yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 3, usedSinceCheckG: 0, needCheck: false, status: "ok" } },
     }),
   );
 

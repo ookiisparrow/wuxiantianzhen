@@ -8,10 +8,8 @@ Page({
     loading: false,
     weaverNo: "",
     payableYuan: "0.00",
-    yarnPoolYuan: "0.00",
+    redeemableSkeins: 0,
     packages: [] as any[],
-    skeinCheckItem: null as { yarnCode: string; expectedSkeins: number } | null,
-    reportedSkeins: 0,
   },
 
   onShow() {
@@ -24,24 +22,13 @@ Page({
       const data = await callWeaverCloud("weaver.dashboard");
       const user = data.user || {};
       const acc = data.account || {};
-      const inv = user.yarnInventory || {};
-
-      // Check if any yarn color hit 50g cumulative consumption check
-      let skeinCheckItem: { yarnCode: string; expectedSkeins: number } | null = null;
-      for (const [yarnCode, st] of Object.entries(inv) as Array<[string, any]>) {
-        if (st?.needCheck) {
-          skeinCheckItem = { yarnCode, expectedSkeins: st.wholeSkeins ?? 0 };
-          break;
-        }
-      }
+      const yarnSummary = data.yarnSummary || {};
 
       this.setData({
         weaverNo: user.weaverNo || "待开通接单",
         payableYuan: fenToYuanText(acc.payableBalanceFen),
-        yarnPoolYuan: fenToYuanText(acc.yarnPoolBalanceFen),
+        redeemableSkeins: Number(yarnSummary.redeemableSkeins || 0),
         packages: data.packages || [],
-        skeinCheckItem,
-        reportedSkeins: skeinCheckItem ? skeinCheckItem.expectedSkeins : 0,
       });
     } catch {
       // Unbound users can bind phone first
@@ -82,22 +69,5 @@ Page({
         this.refreshDashboard();
       },
     });
-  },
-
-  onAdjustReportedSkeins(e: any) {
-    const delta = Number(e.currentTarget.dataset.delta || 0);
-    const next = Math.max(0, this.data.reportedSkeins + delta);
-    this.setData({ reportedSkeins: next });
-  },
-
-  async onConfirmSkeinCheck() {
-    const item = this.data.skeinCheckItem;
-    if (!item) return;
-    await callWeaverCloud("weaver.confirmSkeinCheck", {
-      yarnCode: item.yarnCode,
-      reportedWholeSkeins: this.data.reportedSkeins,
-    });
-    wx.showToast({ title: "余线校准完成", icon: "success" });
-    this.refreshDashboard();
   },
 });

@@ -11,7 +11,6 @@ import {
   asFen,
   computeSafeLiveStockPlan,
   computeWeaverStyleUnits,
-  estimateAvailableGrams,
   formatCstYmd,
   type AddressDoc,
   type BagStickerDoc,
@@ -41,8 +40,6 @@ import {
   commitDouyinImport,
   confirmSettlementBatchPaid,
   confirmYarnClaimReceived,
-  consumeYarnForPackage,
-  createBase12Inventory,
   createCloudMainHandler,
   createMockExternalPorts,
   createMpBuyerOrder,
@@ -495,7 +492,6 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
     dailyCapacityMin: 400,
     realName: "陈织女",
     bankCardEncrypted: "622200008888",
-    yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 5, usedSinceCheckG: 0, needCheck: false, status: "ok" } },
   });
   await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
     _id: weaverStockId(w._id, "TZ-SASA-01"),
@@ -607,12 +603,11 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
   assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, whLoss.packageId))?.status, "settled");
 });
 
-test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, dispatch rotation, merged patterns, and queue promotion", async () => {
+test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, dispatch rotation, merged patterns, and queue promotion", async () => {
   const db = new InMemoryDb();
   const t0 = Date.UTC(2026, 10, 26, 1, 0, 0);
   await seedBaseCatalog(db, t0);
 
-  // R11: 1 skein (50g) -> consume 20g -> 30g left (never 80g); material_pack expands packItems
   const w1 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w1_r11", phone: "13600001101", nowUtcMs: t0 })).user;
   const w2 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w2_r11", phone: "13600001102", nowUtcMs: t0 })).user;
   await db.put<UserDoc>(COLLECTIONS.USERS, {
@@ -624,7 +619,6 @@ test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, d
     acceptingOrders: true,
     dailyCapacityMin: 300,
     creditScore: 130,
-    yarnInventory: createBase12Inventory(["YARN-WHITE-01"]),
   });
   await db.put<UserDoc>(COLLECTIONS.USERS, {
     ...w2,
@@ -635,35 +629,9 @@ test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, d
     acceptingOrders: true,
     dailyCapacityMin: 300,
     creditScore: 100,
-    yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 5, usedSinceCheckG: 0, needCheck: false, status: "ok" } },
   });
 
-  await consumeYarnForPackage(
-    db,
-    w1._id,
-    {
-      isReadyStockReuse: false,
-      itemsSnapshot: [
-        {
-          skuCode: "TZ-SASA-01",
-          qty: 1,
-          standardMin: 90,
-          yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }],
-          materialCostFen: ZERO_FEN,
-          craftFeeFen: asFen(2800),
-          yarnPoolAccrualFen: ZERO_FEN,
-          weaverShipShareFen: ZERO_FEN,
-          saleType: "made_to_order",
-        },
-      ],
-    },
-    { "YARN-WHITE-01": 50 },
-    t0,
-  );
-  const after20 = estimateAvailableGrams((await db.get<UserDoc>(COLLECTIONS.USERS, w1._id))!.yarnInventory["YARN-WHITE-01"], 50);
-  assert.equal(after20, 30);
-
-  // R11 material_pack expansion
+  // R11 material_pack claim & receipt
   await db.insert<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, {
     _id: "PACK-SASA-01",
     name: "材料包",
@@ -709,41 +677,37 @@ test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, d
   });
   await exportSupplierCsvAndMarkDispatched(db, { weekKey: packClaim.weekKey, nowUtcMs: t0 + 20 });
   const recvRes = await confirmYarnClaimReceived(db, { claimId: packClaim._id, weaverId: w1._id, nowUtcMs: t0 + 30 });
-  assert.equal(recvRes.yarnInventory["YARN-PINK-02"]?.wholeSkeins, 2);
+  assert.equal(recvRes.status, "received");
 
-  // R12: Cross-style shared yarn & multi-slot BOM
-  const singleSkeinWeaver = {
+  // R12: Cross-style shared time horizon never double-sells a weaver's free minutes
+  const boundedTimeWeaver = {
     userId: "usr_cap",
     acceptingOrders: true,
     restDays: [],
-    dailyCapacityMin: 480,
+    dailyCapacityMin: 120,
     speedFactor: 1.0,
-    backlogMin: 0,
-    yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 1, usedSinceCheckG: 0, needCheck: false, status: "low" as const } },
+    backlogMin: 300, // 5 * 120 * 0.70 - 300 = 420 - 300 = 120 free min (at most 2 units @ 60 min)
   };
   const livePlan = computeSafeLiveStockPlan(
-    [singleSkeinWeaver],
+    [boundedTimeWeaver],
     [
-      { style: { skuCode: "A", standardMin: 60, yarnBomConsumed: [{ yarnCode: "YARN-WHITE-01", consumedG: 25, unitWeightG: 50 }] }, shareWeight: 50, availableReadyStock: 0 },
-      { style: { skuCode: "B", standardMin: 60, yarnBomConsumed: [{ yarnCode: "YARN-WHITE-01", consumedG: 25, unitWeightG: 50 }] }, shareWeight: 50, availableReadyStock: 0 },
+      { style: { skuCode: "A", standardMin: 60 }, shareWeight: 50, availableReadyStock: 0 },
+      { style: { skuCode: "B", standardMin: 60 }, shareWeight: 50, availableReadyStock: 0 },
     ],
     { nowUtcMs: t0, horizonDays: 5, responseRate: 1.0 },
   );
-  assert.ok(livePlan["A"]!.craftCapacity + livePlan["B"]!.craftCapacity <= 2);
-  const dupBomUnits = computeWeaverStyleUnits(
-    singleSkeinWeaver,
+  assert.equal(livePlan["A"]!.craftCapacity + livePlan["B"]!.craftCapacity, 2);
+  const unenrollUnits = computeWeaverStyleUnits(
+    boundedTimeWeaver,
     {
-      skuCode: "DUP-BOM",
+      skuCode: "ENROLL-ONLY",
       standardMin: 60,
-      yarnBomConsumed: [
-        { yarnCode: "YARN-WHITE-01", consumedG: 30, unitWeightG: 50 },
-        { yarnCode: "YARN-WHITE-01", consumedG: 30, unitWeightG: 50 },
-      ],
+      requiresEnrollment: true,
     },
     undefined,
     { nowUtcMs: t0, horizonDays: 5 },
   );
-  assert.equal(dupBomUnits.units, 0);
+  assert.equal(unenrollUnits.units, 0);
 
   // R12 StyleEnrollment sellability
   await db.insert<StyleDoc>(COLLECTIONS.STYLES, {
@@ -809,8 +773,8 @@ test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, d
   const rotPkg2 = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rotPkg!._id);
   assert.equal(rotPkg2?.assignedWeaverId, w2._id);
   await respondDispatchOffer(db, { packageId: rotPkg!._id, weaverId: w2._id, action: "accept", nowUtcMs: t0 + 250 });
-  await releaseMakingOrderVoluntarily(db, { packageId: rotPkg!._id, weaverId: w2._id, nowUtcMs: t0 + 300 });
-  assert.equal((await db.get<UserDoc>(COLLECTIONS.USERS, w2._id))?.yarnInventory["YARN-WHITE-01"]?.usedSinceCheckG, 0);
+  const volRel = await releaseMakingOrderVoluntarily(db, { packageId: rotPkg!._id, weaverId: w2._id, nowUtcMs: t0 + 300 });
+  assert.equal(volRel.penaltyApplied, 0);
 
   // R14: Queue promotion resets lastProgressAt so newly promoted #1 is NOT stall-prompted 1 minute later
   await db.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, {
@@ -821,10 +785,6 @@ test("R11-R14: Yarn depletion & packItems expansion, cross-style BOM capacity, d
     status: "unused",
     version: 1,
   });
-  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, w1._id, () => true, (u) => ({
-    ...u,
-    yarnInventory: { "YARN-WHITE-01": { wholeSkeins: 5, usedSinceCheckG: 0, needCheck: false, status: "ok" } },
-  }));
   await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, w2._id, () => true, (u) => ({ ...u, acceptingOrders: false }));
   await commitDouyinImport(db, {
     orderRows: [

@@ -7,19 +7,21 @@ import {
   ORDER_PACKAGE_STATUS_SPEC,
   ZERO_FEN,
   asFen,
+  type AddressDoc,
   type OrderPackageDoc,
   type WeaverStockDoc,
+  type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN,
   InMemoryDb,
   accrueSettledPackage,
   assertNotSelfOrder,
-  confirmWeaverSkeinCheck,
-  consumeYarnForPackage,
+  createMockExternalPorts,
   debitYarnPoolAtomic,
+  dispatchCloudAction,
   loginOrMergeUser,
   postLedgerEntry,
-  receiveYarnClaimToInventory,
   reconcileWeaverAccount,
   recordWeaverDeposit,
   refundWeaverDeposit,
@@ -212,54 +214,135 @@ test("Cross-MP unified identity merges by phone, survives company openid reset, 
   assert.throws(() => assertNotSelfOrder(r2.user._id, r1.user._id), /cannot be assigned their own buyer order/);
 });
 
-test("Dual-granularity yarn inventory triggers 50g check, calibrates error, warns at <=1 skein, and skips ready-stock reuse", async () => {
+test("Hidden yarn pool converts to integer skeins, saves 1-2 skein draft, supports 6-skein partial claim (ship 3 keep 3), and reconciles 0 Fen", async () => {
   const db = new InMemoryDb();
-  const { user } = await loginOrMergeUser(db, {
-    app: "mp-weaver",
-    openid: "oid_w_yarn",
-    phone: "13900139000",
+  const ports = createMockExternalPorts();
+  const secret = "wxtz-core-yarn-skein-test-secret-2026";
+  const t0 = Date.UTC(2026, 10, 24, 1, 0, 0);
+
+  await db.insert<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, {
+    _id: "YARN-WHITE-01",
+    name: "奶白",
+    brand: "江南线厂",
+    itemType: "yarn",
+    isBase12: true,
+    isMaterialPack: false,
+    unitWeightG: 50,
+    unitCostFen: asFen(400),
+    supplierId: "SUP_JZH_01",
+    supplierSkuCode: "JZH-4P-001",
+    status: "active",
+  });
+  await db.insert<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, {
+    _id: "YARN-PINK-02",
+    name: "浅粉",
+    brand: "江南线厂",
+    itemType: "yarn",
+    isBase12: true,
+    isMaterialPack: false,
+    unitWeightG: 50,
+    unitCostFen: asFen(420),
+    supplierId: "SUP_JZH_01",
+    supplierSkuCode: "JZH-4P-002",
+    status: "active",
   });
 
-  // Receive 5 whole skeins of WHITE (50g each)
-  await receiveYarnClaimToInventory(db, user._id, [{ yarnCode: "WHITE", qty: 5 }]);
+  const { user } = await loginOrMergeUser(db, {
+    app: "mp-weaver",
+    openid: "oid_w_skein",
+    phone: "13900139000",
+    nowUtcMs: t0,
+  });
+  await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, {
+    _id: "addr_w_skein",
+    ownerUserId: user._id,
+    type: "weaver_send",
+    contactName: "林巧手",
+    contactPhone: "13900139000",
+    province: "浙江省",
+    city: "杭州市",
+    district: "西湖区",
+    detail: "文三路18号",
+    isDefault: true,
+    createdAt: t0,
+    updatedAt: t0,
+  });
 
-  const normalPkg = {
-    isReadyStockReuse: false,
-    itemsSnapshot: [
-      {
-        skuCode: "BEAR",
-        qty: 1,
-        standardMin: 90,
-        yarnBomSnapshot: [{ yarnCode: "WHITE", consumedG: 20 }],
-        materialCostFen: asFen(200),
-        craftFeeFen: asFen(2500),
-        yarnPoolAccrualFen: asFen(200),
-        weaverShipShareFen: asFen(300),
-        saleType: "made_to_order" as const,
-      },
-    ],
-  };
+  // 1. Settle 1 order -> accrues 1 skein unit (510 Fen). Dashboard hides Fen and shows redeemableSkeins = 1
+  await accrueSettledPackage(db, {
+    packageId: "pkg_s1",
+    weaverId: user._id,
+    craftFeeFen: asFen(2800),
+    weaverShipShareFen: asFen(300),
+    yarnPoolAccrualFen: DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+    nowUtcMs: t0,
+  });
 
-  // Ready-stock reuse MUST NOT deduct yarn
-  const skipRes = await consumeYarnForPackage(db, user._id, { ...normalPkg, isReadyStockReuse: true });
-  assert.equal(skipRes.skippedReadyStock, true);
+  const dash1 = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_skein", adminJwtSecret: secret, nowUtcMs: t0 + 10 },
+    "weaver.dashboard",
+    {},
+  );
+  assert.equal(dash1.ok, true);
+  assert.equal("yarnPoolBalanceFen" in (dash1 as any).data.account, false);
+  assert.equal((dash1 as any).data.yarnSummary.redeemableSkeins, 1);
 
-  // 3 normal orders: 20 + 20 + 20 = 60g >= 50g -> triggers skein check!
-  assert.deepEqual((await consumeYarnForPackage(db, user._id, normalPkg)).triggeredCheckCodes, []);
-  assert.deepEqual((await consumeYarnForPackage(db, user._id, normalPkg)).triggeredCheckCodes, []);
-  const third = await consumeYarnForPackage(db, user._id, normalPkg);
-  assert.deepEqual(third.triggeredCheckCodes, ["WHITE"]);
+  // Pre-pick 1 skein succeeds; pre-picking 2 skeins when only 1 available fails
+  const draftOk = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_skein", adminJwtSecret: secret, nowUtcMs: t0 + 20 },
+    "weaver.saveYarnDraft",
+    { items: [{ yarnCode: "YARN-WHITE-01", qty: 1 }] },
+  );
+  assert.equal(draftOk.ok, true);
+  assert.deepEqual((draftOk as any).data.savedYarnDraft, { "YARN-WHITE-01": 1 });
 
-  // Weaver reports 3 whole skeins left (loose tension) -> calibrated to 3 skeins, remainder 10g, status ok
-  const calibrated = await confirmWeaverSkeinCheck(db, user._id, "WHITE", 3, 50);
-  assert.equal(calibrated.wholeSkeins, 3);
-  assert.equal(calibrated.usedSinceCheckG, 10);
-  assert.equal(calibrated.needCheck, false);
-  assert.equal(calibrated.status, "ok");
+  const draftOver = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_skein", adminJwtSecret: secret, nowUtcMs: t0 + 30 },
+    "weaver.saveYarnDraft",
+    { items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] },
+  );
+  assert.equal(draftOver.ok, false);
+  if (!draftOver.ok) assert.equal(draftOver.code, "INSUFFICIENT_YARN_POOL");
 
-  // Later weaver reports 1 whole skein left -> proactive refill status = 'low'
-  const lowSlot = await confirmWeaverSkeinCheck(db, user._id, "WHITE", 1, 50);
-  assert.equal(lowSlot.status, "low");
+  // 2. Settle 5 more orders -> total 6 skeins redeemable
+  for (let i = 2; i <= 6; i++) {
+    await accrueSettledPackage(db, {
+      packageId: `pkg_s${i}`,
+      weaverId: user._id,
+      craftFeeFen: asFen(2800),
+      weaverShipShareFen: asFen(300),
+      yarnPoolAccrualFen: DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+      nowUtcMs: t0 + i * 100,
+    });
+  }
+
+  // 3. Partial claim: ship 3 skeins (1 white + 2 pink) and leave 3 skeins in account for next time!
+  const claimRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_skein", adminJwtSecret: secret, nowUtcMs: t0 + 1000 },
+    "weaver.submitYarnClaim",
+    {
+      sendAddrId: "addr_w_skein",
+      items: [
+        { yarnCode: "YARN-WHITE-01", qty: 1 },
+        { yarnCode: "YARN-PINK-02", qty: 2 },
+      ],
+    },
+  );
+  assert.equal(claimRes.ok, true);
+  assert.equal((claimRes as any).data.totalQty, 3);
+  assert.equal((claimRes as any).data.redeemableSkeins, 3);
+
+  const dashAfter = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_skein", adminJwtSecret: secret, nowUtcMs: t0 + 1100 },
+    "weaver.dashboard",
+    {},
+  );
+  assert.equal((dashAfter as any).data.yarnSummary.redeemableSkeins, 3);
+  assert.deepEqual((dashAfter as any).data.yarnSummary.savedYarnDraft, {});
+
+  const rec = await reconcileWeaverAccount(db, user._id);
+  assert.equal(rec.ok, true);
+  assert.equal(rec.computed.yarnPoolBalanceFen, 3 * DEFAULT_SKEIN_REDEEM_UNIT_FEN);
 });
 
 test("Ready-stock 15-min atomic reservation prevents oversell and releases expired unpaid locks", async () => {

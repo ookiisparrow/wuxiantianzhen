@@ -95,7 +95,6 @@ export async function loginOrMergeUser(
     dailyCapacityMin: 0,
     speedFactor: 1.0,
     stockQuota: {},
-    yarnInventory: {},
     creditScore: 100,
     consecutiveTimeouts: 0,
     createdAt: now,

@@ -18,14 +18,6 @@ export type OrderChannel = "douyin_online" | "mp_wechat";
 export type RegionCode = "jzh" | "north" | "sw_ygc" | "nw" | "south_central";
 export type ShippingMode = "auto_pickup" | "self_dropoff";
 
-export interface YarnInventorySlot {
-  wholeSkeins: number;
-  usedSinceCheckG: number;
-  needCheck: boolean;
-  status: "ok" | "low" | "empty";
-  lastCheckedAt?: number;
-}
-
 // 1) users — _id MUST be internal usr_<ulid>, NEVER openid
 export interface UserDoc {
   _id: string;
@@ -59,7 +51,7 @@ export interface UserDoc {
   dailyCapacityMin: number;
   speedFactor: number; // default 1.0, range [0.6, 1.3]
   stockQuota: Record<string, number>;
-  yarnInventory: Record<string, YarnInventorySlot>;
+  savedYarnDraft?: Record<string, number>;
   creditScore: number;
   consecutiveTimeouts: number;
   pauseUntil?: number;

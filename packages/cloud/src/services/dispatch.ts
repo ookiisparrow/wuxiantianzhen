@@ -8,7 +8,6 @@ import {
   DISPATCH_OFFER_STATUS_SPEC,
   ORDER_PACKAGE_STATUS_SPEC,
   computeWeaverFreeMin,
-  estimateAvailableGrams,
   inferRegionFromProvince,
   type DispatchOfferDoc,
   type OrderPackageDoc,
@@ -17,7 +16,6 @@ import {
   type StyleEnrollmentDoc,
   type UserDoc,
   type WeaverStockDoc,
-  type YarnCatalogDoc,
 } from "@wxtz/shared";
 import { assertNotSelfOrder } from "../kit/auth.ts";
 import type { DbAdapter } from "../kit/db.ts";
@@ -25,17 +23,9 @@ import { dispatchOfferId, weaverStockId } from "../kit/ids.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { consumeReadyStockForAcceptedOffer } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
-import { consumeYarnForPackage, restoreYarnForPackage } from "../kit/yarnInventory.ts";
 
 function normProvince(p: string): string {
   return p.trim().replace(/(壮族自治区|回族自治区|维吾尔自治区|自治区|省|市)$/, "");
-}
-
-async function loadUnitWeightMap(db: DbAdapter): Promise<Record<string, number>> {
-  const yarns = await db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, () => true);
-  const out: Record<string, number> = {};
-  for (const y of yarns) out[y._id] = y.unitWeightG || 50;
-  return out;
 }
 
 /**
@@ -85,7 +75,7 @@ export async function dispatchPoolTick(
     if (tr.moved) promotedConfirming++;
   }
 
-  // 2. Load weavers, active packages (for backlog & pending offer counts), styles, yarn catalog, enrollments
+  // 2. Load weavers, active packages (for backlog & pending offer counts), styles, enrollments
   const weavers = await db.find<UserDoc>(
     COLLECTIONS.USERS,
     (u) => u.roles.includes("weaver") && u.funnelStage === "approved" && u.acceptingOrders,
@@ -95,8 +85,6 @@ export async function dispatchPoolTick(
   );
   const styles = await db.find<StyleDoc>(COLLECTIONS.STYLES, () => true);
   const styleMap = new Map(styles.map((s) => [s._id, s]));
-  const yarns = await db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, () => true);
-  const yarnWeightMap = new Map(yarns.map((y) => [y._id, y.unitWeightG || 50]));
   const enrollments = await db.find<StyleEnrollmentDoc>(
     COLLECTIONS.STYLE_ENROLLMENTS,
     (e) => e.status === "certified",
@@ -111,24 +99,11 @@ export async function dispatchPoolTick(
   const backlogByWeaver = new Map<string, number>();
   const pendingOfferCountByWeaver = new Map<string, number>();
   const stalledWeavers = new Set<string>();
-  const pendingOfferGramsByWeaver = new Map<string, Map<string, number>>();
 
   for (const ap of activePkgs) {
     if (!ap.assignedWeaverId) continue;
     if (ap.status === "offered") {
       pendingOfferCountByWeaver.set(ap.assignedWeaverId, (pendingOfferCountByWeaver.get(ap.assignedWeaverId) ?? 0) + 1);
-      if (!ap.isReadyStockReuse) {
-        let gMap = pendingOfferGramsByWeaver.get(ap.assignedWeaverId);
-        if (!gMap) {
-          gMap = new Map();
-          pendingOfferGramsByWeaver.set(ap.assignedWeaverId, gMap);
-        }
-        for (const it of ap.itemsSnapshot) {
-          for (const b of it.yarnBomSnapshot) {
-            gMap.set(b.yarnCode, (gMap.get(b.yarnCode) ?? 0) + b.consumedG * it.qty);
-          }
-        }
-      }
     }
     if (["offered", "making", "photo_review"].includes(ap.status) && !ap.isReadyStockReuse) {
       backlogByWeaver.set(ap.assignedWeaverId, (backlogByWeaver.get(ap.assignedWeaverId) ?? 0) + ap.totalMin);
@@ -190,14 +165,6 @@ export async function dispatchPoolTick(
       }
     }
     const pkgOrderSet = new Set(pkg.orderIds);
-
-    // Aggregate total BOM grams required across ALL items in this package
-    const pkgNeedGrams = new Map<string, number>();
-    for (const it of pkg.itemsSnapshot) {
-      for (const b of it.yarnBomSnapshot) {
-        pkgNeedGrams.set(b.yarnCode, (pkgNeedGrams.get(b.yarnCode) ?? 0) + b.consumedG * it.qty);
-      }
-    }
 
     // Candidate pool rule (docs/07 §16): douyin_online ONLY live pool; mp_wechat allows mp (priority) + live (overflow)
     const eligibleWeavers = weavers.filter((w) => {
@@ -267,25 +234,11 @@ export async function dispatchPoolTick(
             dailyCapacityMin: w.dailyCapacityMin,
             speedFactor: w.speedFactor,
             backlogMin: backlog,
-            yarnInventory: w.yarnInventory,
             certifiedStyleCodes: certified,
           },
           { nowUtcMs: now, horizonDays },
         );
         if (pkg.totalMin <= 0 || freeMin < pkg.totalMin) continue;
-
-        const pendingG = pendingOfferGramsByWeaver.get(w._id);
-        let enoughYarn = true;
-        for (const [yarnCode, needG] of pkgNeedGrams.entries()) {
-          if (needG <= 0) continue;
-          const unitG = yarnWeightMap.get(yarnCode) ?? 50;
-          const availG = estimateAvailableGrams(w.yarnInventory[yarnCode], unitG) - (pendingG?.get(yarnCode) ?? 0);
-          if (availG < needG) {
-            enoughYarn = false;
-            break;
-          }
-        }
-        if (!enoughYarn) continue;
       }
 
       const wProvince = normProvince(w.cityQuotaKey?.split("-")[0] ?? "");
@@ -376,14 +329,6 @@ export async function dispatchPoolTick(
         }
       } else {
         backlogByWeaver.set(chosen.weaver._id, (backlogByWeaver.get(chosen.weaver._id) ?? 0) + pkg.totalMin);
-        let gMap = pendingOfferGramsByWeaver.get(chosen.weaver._id);
-        if (!gMap) {
-          gMap = new Map();
-          pendingOfferGramsByWeaver.set(chosen.weaver._id, gMap);
-        }
-        for (const [yarnCode, needG] of pkgNeedGrams.entries()) {
-          gMap.set(yarnCode, (gMap.get(yarnCode) ?? 0) + needG);
-        }
       }
     }
   }
@@ -394,9 +339,8 @@ export async function dispatchPoolTick(
 /**
  * Weaver accepts or rejects an offered order package.
  * - Ready-stock reuse (`isReadyStockReuse === true`) jumps directly `offered -> awaiting_seal`
- *   and deducts `weaverStock.availableQty` WITHOUT touching `yarnInventory`!
- * - Normal order moves `offered -> making`, appends to weaver's linear queue (`queueSeq`),
- *   and accumulates BOM grams in `yarnInventory`.
+ *   and deducts `weaverStock.availableQty` via CAS.
+ * - Normal order moves `offered -> making` and appends to weaver's linear queue (`queueSeq`).
  */
 export async function respondDispatchOffer(
   db: DbAdapter,
@@ -406,7 +350,7 @@ export async function respondDispatchOffer(
     action: "accept" | "reject";
     nowUtcMs?: number;
   },
-): Promise<{ status: OrderPackageDoc["status"]; queueSeq?: number; triggeredYarnChecks: string[] }> {
+): Promise<{ status: OrderPackageDoc["status"]; queueSeq?: number }> {
   const now = params.nowUtcMs ?? Date.now();
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg || pkg.status !== "offered" || pkg.assignedWeaverId !== params.weaverId) {
@@ -442,7 +386,7 @@ export async function respondDispatchOffer(
       () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
       now,
     );
-    return { status: tr.doc?.status ?? "waiting_dispatch", triggeredYarnChecks: [] };
+    return { status: tr.doc?.status ?? "waiting_dispatch" };
   }
 
   // Accept path
@@ -489,7 +433,7 @@ export async function respondDispatchOffer(
         () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
         now,
       );
-      return { status: backTr.doc?.status ?? "waiting_dispatch", triggeredYarnChecks: [] };
+      return { status: backTr.doc?.status ?? "waiting_dispatch" };
     }
 
     const tr = await transitionStatus(
@@ -503,7 +447,7 @@ export async function respondDispatchOffer(
       () => ({ acceptedAt: now, lastProgressAt: now }),
       now,
     );
-    return { status: tr.doc!.status, triggeredYarnChecks: [] };
+    return { status: tr.doc!.status };
   }
 
   // Compute linear queueSeq for this weaver
@@ -528,14 +472,7 @@ export async function respondDispatchOffer(
     now,
   );
 
-  let triggeredYarnChecks: string[] = [];
-  if (tr.moved && tr.doc) {
-    const unitWeightByYarn = await loadUnitWeightMap(db);
-    const yarnRes = await consumeYarnForPackage(db, params.weaverId, tr.doc, unitWeightByYarn, now);
-    triggeredYarnChecks = yarnRes.triggeredCheckCodes;
-  }
-
-  return { status: tr.doc!.status, queueSeq: nextSeq, triggeredYarnChecks };
+  return { status: tr.doc!.status, queueSeq: nextSeq };
 }
 
 /**
@@ -625,8 +562,6 @@ export async function releaseMakingOrderVoluntarily(
   );
 
   if (tr.moved) {
-    const unitWeightByYarn = await loadUnitWeightMap(db);
-    await restoreYarnForPackage(db, params.weaverId, pkg, unitWeightByYarn, now);
     await compactWeaverQueue(db, params.weaverId, now);
     if (penalty > 0) {
       await db.atomicUpdate<UserDoc>(
@@ -719,7 +654,6 @@ export async function sweepOffersAndStalledPackages(
     COLLECTIONS.ORDER_PACKAGES,
     (p) => p.status === "making" && p.queueSeq === 1,
   );
-  const unitWeightByYarn = headMaking.length > 0 ? await loadUnitWeightMap(db) : {};
   for (const pkg of headMaking) {
     const lastActive = pkg.lastProgressAt ?? pkg.acceptedAt ?? pkg.updatedAt;
     if (!pkg.stallPromptedAt && nowUtcMs - lastActive >= 24 * HOUR_MS) {
@@ -748,7 +682,6 @@ export async function sweepOffersAndStalledPackages(
         if (tr.moved) {
           reclaimedStalls++;
           if (weaverId) {
-            await restoreYarnForPackage(db, weaverId, pkg, unitWeightByYarn, nowUtcMs);
             await compactWeaverQueue(db, weaverId, nowUtcMs);
           }
         }

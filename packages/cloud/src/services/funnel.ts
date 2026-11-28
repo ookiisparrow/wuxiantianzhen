@@ -15,7 +15,6 @@ import {
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
-import { createBase12Inventory } from "../kit/yarnInventory.ts";
 
 /**
  * Finalized 4-step zero-deposit weaver onboarding funnel (docs/07 §4.2, 2026-11-27 Legal Spec):
@@ -320,7 +319,6 @@ export async function signContractAndApproveWeaver(
     weaverNo?: string;
     contractVersion?: string;
     dailyCapacityMin?: number;
-    base12Codes?: readonly string[];
     nowUtcMs?: number;
   },
 ): Promise<UserDoc> {
@@ -357,7 +355,6 @@ export async function signContractAndApproveWeaver(
     updatedAt: now,
   });
 
-  const baseInv = createBase12Inventory(params.base12Codes ?? []);
   const upd = await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS,
     params.userId,
@@ -373,7 +370,6 @@ export async function signContractAndApproveWeaver(
       contractVersion,
       acceptingOrders: true,
       dailyCapacityMin: resolvedCapMin,
-      yarnInventory: { ...baseInv, ...u.yarnInventory },
       updatedAt: now,
     }),
   );

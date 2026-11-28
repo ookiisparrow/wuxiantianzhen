@@ -26,7 +26,6 @@ import {
   type StyleEnrollmentDoc,
   type UserDoc,
   type WeaverStockDoc,
-  type YarnCatalogDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import {
@@ -101,7 +100,7 @@ export async function checkProductSellability(
     return { sellable: false, availableReadyUnits, reason: "off_sale" };
   }
 
-  const [weavers, inFlightPkgs, yarns, enrollments] = await Promise.all([
+  const [weavers, inFlightPkgs, enrollments] = await Promise.all([
     db.find<UserDoc>(
       COLLECTIONS.USERS,
       (u) =>
@@ -113,7 +112,6 @@ export async function checkProductSellability(
     db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) =>
       ["confirming", "waiting_dispatch", "offered", "making", "photo_review"].includes(p.status),
     ),
-    db.find<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, () => true),
     db.find<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, (e) => e.status === "certified"),
   ]);
 
@@ -141,7 +139,6 @@ export async function checkProductSellability(
     }
   }
 
-  const yarnWeightMap = new Map(yarns.map((y) => [y._id, y.unitWeightG || 50]));
   const horizonDays = params.mpHorizonDays ?? 3;
 
   let maxSingleUnits = 0;
@@ -157,7 +154,6 @@ export async function checkProductSellability(
       speedFactor: w.speedFactor,
       backlogMin: backlogMap.get(w._id) ?? 0,
       isStalledHead: stalledWeavers.has(w._id),
-      yarnInventory: w.yarnInventory,
       certifiedStyleCodes: certifiedByWeaver.get(w._id) ?? [],
     };
     const cap = computeWeaverStyleUnits(
@@ -166,11 +162,6 @@ export async function checkProductSellability(
         skuCode: style._id,
         standardMin: style.standardMin,
         requiresEnrollment: style.requiresEnrollment,
-        yarnBomConsumed: style.yarnBom.map((b) => ({
-          yarnCode: b.yarnCode,
-          consumedG: Math.ceil((b.netWeightG * (10000 + style.wasteRateBp)) / 10000),
-          unitWeightG: yarnWeightMap.get(b.yarnCode) ?? 50,
-        })),
       },
       undefined,
       { nowUtcMs: now, horizonDays },
