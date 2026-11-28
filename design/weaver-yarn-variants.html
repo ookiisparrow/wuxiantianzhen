@@ -1,0 +1,1238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>无限天真 · 领毛线页面 4 套重设计方案并列对比</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #E6EAF0;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --focus-ring: #293B63;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 6px 20px rgba(41, 59, 99, 0.07);
+    --l2-recess-bg: #EAEFF5;
+    --l2-border: rgba(17, 24, 39, 0.08);
+
+    /* Strict WeUI Official Font Scale */
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-fade: 160ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+  }
+  button, a, [role="tab"], [role="checkbox"], [role="radio"] {
+    touch-action: manipulation; -webkit-user-select: none; user-select: none;
+  }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+  /* ===== Top Comparison Studio Bar (Reviewer Chrome) ===== */
+  .reviewer {
+    position: sticky; top: 0; z-index: 60;
+    background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line-strong);
+    padding: 10px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .studio-left { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .studio-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--ink); }
+  .studio-sub { font-size: 12px; color: var(--ink-mid); }
+  .studio-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .ctrl-group {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px;
+    background: var(--soft); border-radius: 9px; border: 1px solid var(--line);
+  }
+  .ctrl-lbl { font-size: 11.5px; font-weight: 600; color: var(--ink-mid); padding: 0 6px; }
+  .ctrl-btn {
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-mid);
+    min-height: 30px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 500;
+    font-family: inherit; cursor: pointer; white-space: nowrap;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .ctrl-btn.active {
+    background: var(--card); color: var(--brand); font-weight: 600;
+    border-color: var(--brand-line); box-shadow: 0 1px 3px rgba(17, 24, 39, 0.08);
+  }
+  .back-v8-link {
+    font-size: 12px; font-weight: 600; color: var(--brand); text-decoration: none;
+    padding: 6px 10px; border-radius: 8px; background: var(--brand-soft); border: 1px solid var(--brand-line);
+    white-space: nowrap;
+  }
+
+  /* ===== Side-by-Side 4-Phone Board ===== */
+  .board-wrap {
+    padding: 18px 20px 32px;
+    overflow-x: auto;
+  }
+  .board-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 375px);
+    gap: 20px;
+    justify-content: center;
+    width: max-content;
+    margin: 0 auto;
+    transform-origin: top center;
+  }
+  body.fit-mode .board-wrap { overflow-x: hidden; }
+  body.fit-mode .board-grid {
+    width: 1560px;
+    margin: 0 auto;
+  }
+
+  .variant-col {
+    width: 375px; display: flex; flex-direction: column; gap: 10px; align-items: center;
+  }
+  .variant-meta {
+    width: 100%; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 10px 14px; box-shadow: 0 2px 8px rgba(17, 24, 39, 0.04);
+  }
+  .variant-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+  .variant-tag {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
+    background: var(--brand-soft); color: var(--brand); font-size: 12px; font-weight: 600;
+  }
+  .variant-axis { font-size: 12px; color: var(--ink-mid); font-weight: 500; }
+  .variant-name { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+  .variant-desc { margin: 3px 0 0; font-size: 12px; color: var(--ink-mid); line-height: 1.4; }
+
+  /* ===== Individual 375x760 WeChat Phone Frame ===== */
+  .phone {
+    width: 375px; height: 760px;
+    background: var(--bg); color: var(--ink); border-radius: 42px;
+    box-shadow: 0 0 0 7px #1E222B, 0 0 0 8.5px rgba(255, 255, 255, 0.2), 0 20px 44px rgba(17, 24, 39, 0.18);
+    overflow: hidden; position: relative; display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .wx-top { flex-shrink: 0; background: var(--bg); position: relative; z-index: 15; }
+  .wx-status {
+    height: 40px; padding: 10px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 98px; height: 22px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 8px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between; }
+  .wx-nav-spacer { width: 84px; height: 30px; display: inline-flex; align-items: center; }
+  .wx-back-inline {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    min-height: 44px; padding: 0 6px 0 0; font-size: var(--font-sub); font-weight: 500;
+    display: inline-flex; align-items: center; gap: 2px; cursor: pointer; font-family: inherit;
+  }
+  .wx-title { font-size: var(--font-body); font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.72); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  .screen {
+    flex: 1; min-height: 0; min-width: 0; overflow: hidden;
+    padding: 6px 16px 10px;
+    display: flex; flex-direction: column; justify-content: flex-start; position: relative;
+  }
+
+  .wx-tabbar {
+    flex-shrink: 0; height: 54px; background: #FFFFFF;
+    border-top: 0.5px solid rgba(17, 24, 39, 0.10);
+    display: flex; align-items: stretch; justify-content: space-around; z-index: 15;
+  }
+  .tab-btn {
+    appearance: none; border: none; background: transparent; flex: 1; min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--ink-mid); font-size: var(--font-cap); font-weight: 500; font-family: inherit; cursor: pointer;
+  }
+  .tab-btn.active { color: var(--brand); font-weight: 600; }
+  .tab-ico-wrap { position: relative; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; }
+  .tab-badge {
+    position: absolute; top: -3px; right: -10px; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 999px; background: var(--bad); color: #FFF; font-size: var(--font-cap);
+    font-weight: 600; line-height: 16px; border: 1.5px solid #FFF; font-variant-numeric: tabular-nums;
+  }
+  .home-bar { height: 14px; background: #FFFFFF; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .home-bar span { width: 116px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  /* ===== Shared WeUI + Slate Indigo Primitives ===== */
+  .badge-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
+    font-size: var(--font-cap); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .badge-pill.brand { background: var(--brand-soft); color: var(--brand); }
+  .badge-pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-pill.warn { background: var(--warn-soft); color: var(--warn); }
+
+  .screen-cta {
+    appearance: none; border: none; width: 100%; min-height: 48px; height: 48px; flex-shrink: 0;
+    border-radius: 12px; background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-body); font-weight: 600; font-family: inherit; cursor: pointer;
+    box-shadow: 0 4px 12px rgba(41, 59, 99, 0.20);
+    display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: auto;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .screen-cta:active:not(.muted-cta) { transform: scale(0.97); opacity: 0.92; }
+  .screen-cta.muted-cta { background: #E3E7F0; color: #424D63; box-shadow: none; }
+
+  .transit-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 7px 11px; border-radius: 10px; margin-bottom: 8px; flex-shrink: 0;
+    background: var(--ok-soft); border: 1px solid var(--ok-line); border-left: 3px solid var(--ok);
+    color: var(--ok); font-size: var(--font-desc); font-weight: 600;
+  }
+  .chk-box {
+    width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line-strong);
+    background: #FFFFFF; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .chk-box.on { background: var(--brand); border-color: var(--brand); color: #FFFFFF; }
+
+  .phone-toast {
+    position: absolute; left: 50%; bottom: 74px; transform: translateX(-50%) translateY(8px);
+    background: rgba(17, 24, 39, 0.90); color: #FFFFFF; padding: 8px 14px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; white-space: nowrap; z-index: 45;
+    opacity: 0; pointer-events: none;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .phone-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Phone-Internal Bottom Sheet */
+  .sheet-mask {
+    position: absolute; inset: 0; background: rgba(17, 24, 39, 0.48); z-index: 40;
+    display: flex; align-items: flex-end; justify-content: center;
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 160ms var(--ease-out), visibility 160ms;
+  }
+  .sheet-mask.open { visibility: visible; opacity: 1; pointer-events: auto; }
+  .sheet-box {
+    width: 100%; background: #FFFFFF; border-radius: 18px 18px 0 0;
+    padding: 16px 16px 22px; transform: translateY(100%);
+    transition: transform 220ms var(--ease-drawer);
+  }
+  .sheet-mask.open .sheet-box { transform: translateY(0); }
+
+  /* ===== VARIANT A: Physical 3-Slot Tray ("装袋三格槽") ===== */
+  .tray-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 11px 12px; box-shadow: var(--l1-shadow); margin-bottom: 8px; flex-shrink: 0;
+  }
+  .tray-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+  .tray-slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .tray-slots.three-only { grid-template-columns: repeat(3, 1fr); }
+  .slot-btn {
+    appearance: none; border: 1.5px dashed var(--brand-line); background: var(--bg);
+    border-radius: 10px; min-height: 54px; padding: 5px 4px; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; position: relative;
+    transition: transform var(--dur-press) var(--ease-out), border-color 140ms var(--ease-out);
+  }
+  .slot-btn.filled { border-style: solid; border-color: var(--brand); background: var(--brand-soft); }
+  .slot-btn.locked { border-style: dashed; border-color: var(--line); background: #F1F3F6; cursor: default; }
+  .slot-btn.filled:active { transform: scale(0.95); }
+  .slot-remove {
+    position: absolute; top: 2px; right: 3px; width: 16px; height: 16px; border-radius: 50%;
+    background: rgba(17, 24, 39, 0.14); color: var(--ink); font-size: var(--font-cap);
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .grid-4x3 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; flex-shrink: 0; }
+  .swatch-btn {
+    appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 10px;
+    min-height: 54px; padding: 6px 4px; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; position: relative;
+    transition: transform var(--dur-press) var(--ease-out), border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  .swatch-btn:active { transform: scale(0.95); }
+  .swatch-btn.picked { border-color: var(--brand); background: var(--brand-soft); }
+  .swatch-ball { width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(17, 24, 39, 0.16); flex-shrink: 0; }
+  .swatch-name { font-size: var(--font-desc); font-weight: 600; color: var(--ink); line-height: 1.1; }
+  .swatch-cnt {
+    position: absolute; top: 3px; right: 3px; min-width: 18px; height: 18px; padding: 0 4px;
+    border-radius: 999px; background: var(--brand); color: #FFF; font-size: var(--font-cap);
+    font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums;
+  }
+  .addon-strip {
+    display: grid; grid-template-columns: 1fr auto; gap: 6px; margin-top: 8px; flex-shrink: 0;
+  }
+  .addon-pill {
+    appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 10px;
+    min-height: 44px; padding: 0 10px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: var(--font-desc); font-weight: 500; color: var(--ink);
+  }
+  .addon-pill.on { border-color: var(--brand-line); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+
+  /* ===== VARIANT B: Explicit [- / +] Stepper Cart ("买菜式加减单") ===== */
+  .meter-bar {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 6px 0 8px; flex-shrink: 0;
+  }
+  .meter-seg { height: 6px; border-radius: 999px; background: var(--l2-recess-bg); transition: background-color 160ms var(--ease-out); }
+  .meter-seg.filled { background: var(--brand); }
+  .meter-seg.ready { background: var(--ok); }
+  .palette-compact .swatch-btn { min-height: 46px; padding: 4px 2px; flex-direction: row; gap: 5px; }
+  .palette-compact .swatch-ball { width: 16px; height: 16px; }
+  .stepper-panel {
+    flex: 1; min-height: 0; margin: 8px 0; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 8px 10px; display: flex; flex-direction: column; justify-content: space-between;
+    box-shadow: var(--l1-shadow);
+  }
+  .stepper-list { display: flex; flex-direction: column; gap: 5px; }
+  .stepper-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-height: 44px; padding: 2px 4px; border-bottom: 1px solid var(--line);
+  }
+  .stepper-row:last-child { border-bottom: none; }
+  .step-ctrl { display: inline-flex; align-items: center; gap: 6px; }
+  .step-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink);
+    width: 40px; height: 40px; border-radius: 9px; font-size: var(--font-body); font-weight: 600;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .step-btn.plus { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); }
+  .step-btn:active { transform: scale(0.94); }
+  .step-num { min-width: 34px; text-align: center; font-size: var(--font-sub); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  /* ===== VARIANT C: Order-Matched One-Tap Combos ("按单智能配齐") ===== */
+  .mode-switch {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
+    background: var(--l2-recess-bg); border-radius: 10px; margin-bottom: 8px; flex-shrink: 0;
+  }
+  .mode-tab {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 40px; border-radius: 7px; font-size: var(--font-desc); font-weight: 500;
+    cursor: pointer; font-family: inherit;
+  }
+  .mode-tab.active { background: var(--card); color: var(--brand); font-weight: 600; box-shadow: 0 1px 3px rgba(17, 24, 39, 0.08); }
+  .combo-stack { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+  .combo-card {
+    appearance: none; width: 100%; text-align: left; font-family: inherit; cursor: pointer;
+    background: var(--card); border: 1.5px solid var(--line); border-radius: 14px;
+    padding: 11px 12px; display: flex; flex-direction: column; gap: 7px;
+    transition: transform var(--dur-press) var(--ease-out), border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  .combo-card:active { transform: scale(0.985); }
+  .combo-card.selected { border-color: var(--brand); background: var(--brand-soft); box-shadow: var(--l1-shadow); }
+  .combo-balls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .combo-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.85); border: 1px solid var(--line); font-size: var(--font-cap); font-weight: 500; color: var(--ink);
+  }
+  .radio-circle {
+    width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--line-strong);
+    background: #FFF; flex-shrink: 0; position: relative;
+  }
+  .combo-card.selected .radio-circle { background: var(--brand); border-color: var(--brand); }
+  .combo-card.selected .radio-circle::after {
+    content: ""; position: absolute; left: 6px; top: 3px; width: 5px; height: 9px;
+    border: solid #FFF; border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+
+  /* ===== VARIANT D: Calm Hero Card + Drawer Picker ("大字看板 + 抽屉挑色") ===== */
+  .yarn-hero {
+    padding: 15px 16px; border-radius: 16px; background: var(--brand); color: #FFFFFF;
+    box-shadow: var(--l1-shadow); margin-bottom: 10px; flex-shrink: 0;
+  }
+  .hero-dots { display: flex; align-items: center; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.16); }
+  .hero-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.24); border: 1px solid rgba(255, 255, 255, 0.45);
+  }
+  .hero-dot.on { background: #86EFAC; border-color: #86EFAC; }
+  .pick-summary-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 12px 14px; margin-bottom: 8px; flex-shrink: 0;
+  }
+  .pick-open-btn {
+    appearance: none; width: 100%; border: 1px solid var(--brand-line); background: var(--brand-soft);
+    color: var(--brand); min-height: 44px; border-radius: 10px; padding: 0 12px; margin-top: 10px;
+    font-size: var(--font-sub); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .pick-open-btn:active { transform: scale(0.98); }
+
+  @media (hover: hover) and (pointer: fine) {
+    .ctrl-btn:not(.active):hover { color: var(--brand); background: rgba(255, 255, 255, 0.6); }
+    .swatch-btn:hover, .combo-card:hover, .addon-pill:hover { border-color: var(--brand-line); }
+    .back-v8-link:hover { opacity: 0.86; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body class="fit-mode">
+
+<aside class="reviewer" aria-label="领毛线四套重设计并列评审台">
+  <div class="studio-left">
+    <div>
+      <h1 class="studio-title">领毛线页 · 4 套重设计并列对比</h1>
+      <div class="studio-sub">统一规则：后台隐藏账户累计，前台不露人民币与积分，够几团显可领几团，自选数量、满 3 团寄出，不统计织女家里余线</div>
+    </div>
+  </div>
+  <div class="studio-controls">
+    <div class="ctrl-group" role="group" aria-label="同步切换四台手机的可领团数状态">
+      <span class="ctrl-lbl">同步切状态</span>
+      <button type="button" class="ctrl-btn active" data-tier="3" onclick="syncAllTier(3)">可领 3 团（刚满可寄）</button>
+      <button type="button" class="ctrl-btn" data-tier="5" onclick="syncAllTier(5)">可领 5 团（可只领3留2）</button>
+      <button type="button" class="ctrl-btn" data-tier="2" onclick="syncAllTier(2)">可领 2 团（差1团起寄）</button>
+      <button type="button" class="ctrl-btn" data-tier="1" onclick="syncAllTier(1)">可领 1 团（差2团起寄）</button>
+      <button type="button" class="ctrl-btn" data-tier="0" onclick="syncAllTier(0)">0 团（暂无可领）</button>
+    </div>
+    <div class="ctrl-group" role="group" aria-label="切换在途快递与显示比例">
+      <button type="button" id="transitToggleBtn" class="ctrl-btn" onclick="toggleSharedTransit()">切：在途包裹条</button>
+      <button type="button" id="scaleToggleBtn" class="ctrl-btn active" onclick="toggleFitScale()">自适应同屏看全</button>
+    </div>
+    <a class="back-v8-link" href="./weaver-workbench-v8.html?s=tab_yarn">回 v8 完整工作台 ›</a>
+  </div>
+</aside>
+
+<div class="board-wrap">
+  <div id="boardGrid" class="board-grid">
+
+    <!-- ==================== VARIANT A ==================== -->
+    <section class="variant-col" aria-label="方案 A 装袋三格槽">
+      <div class="variant-meta">
+        <div class="variant-head">
+          <span class="variant-tag">方案 A · 具象凑单槽</span>
+          <span class="variant-axis">点色入袋 · 点槽即退</span>
+        </div>
+        <h2 class="variant-name">快递袋三格槽 + 12 色直点</h2>
+        <p class="variant-desc">把抽象的“满 3 团寄出”变成看得见的 3 个装袋格；点下方颜色落入格内，点格内色球直接退掉 1 团，彻底解决“怎么减 1 团”和“为什么 2 团不能寄”。</p>
+      </div>
+      <div class="phone" id="phoneA">
+        <header class="wx-top">
+          <div class="wx-status"><span>9:41</span><div class="wx-notch" aria-hidden="true"></div><span>5G 100%</span></div>
+          <div class="wx-nav"><span class="wx-nav-spacer"></span><div class="wx-title">领毛线</div><div class="wx-capsule" aria-hidden="true"><svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg><span class="wx-cap-div"></span><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg></div></div>
+        </header>
+        <main id="screenA" class="screen"></main>
+        <nav class="wx-tabbar" aria-label="底部菜单"></nav>
+        <div class="home-bar" aria-hidden="true"><span></span></div>
+        <div id="toastA" class="phone-toast" role="status" aria-live="polite"></div>
+        <div id="sheetA" class="sheet-mask" onclick="if(event.target===this) closeSheet('sheetA')">
+          <div class="sheet-box" role="dialog" aria-modal="true" aria-label="加选辅料包">
+            <div style="font-size:var(--font-body);font-weight:600;margin-bottom:10px;">顺带选辅料包（占可领团数）</div>
+            <div id="sheetABody"></div>
+            <button type="button" class="screen-cta" style="margin-top:10px;" onclick="closeSheet('sheetA')">选好了</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VARIANT B ==================== -->
+    <section class="variant-col" aria-label="方案 B 买菜式加减单">
+      <div class="variant-meta">
+        <div class="variant-head">
+          <span class="variant-tag">方案 B · 显式加减号</span>
+          <span class="variant-axis">上盘点色 · 下栏加减</span>
+        </div>
+        <h2 class="variant-name">紧凑色盘 + 大号「− / +」清单</h2>
+        <p class="variant-desc">完全复用中老年人买菜点单习惯：上方点颜色加入下方清单，下方用 40×40px 大号加减键调团数，不用猜“连点几次归零”，多领或少领一目了然。</p>
+      </div>
+      <div class="phone" id="phoneB">
+        <header class="wx-top">
+          <div class="wx-status"><span>9:41</span><div class="wx-notch" aria-hidden="true"></div><span>5G 100%</span></div>
+          <div class="wx-nav"><span class="wx-nav-spacer"></span><div class="wx-title">领毛线</div><div class="wx-capsule" aria-hidden="true"><svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg><span class="wx-cap-div"></span><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg></div></div>
+        </header>
+        <main id="screenB" class="screen"></main>
+        <nav class="wx-tabbar" aria-label="底部菜单"></nav>
+        <div class="home-bar" aria-hidden="true"><span></span></div>
+        <div id="toastB" class="phone-toast" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VARIANT C ==================== -->
+    <section class="variant-col" aria-label="方案 C 按单智能配齐">
+      <div class="variant-meta">
+        <div class="variant-head">
+          <span class="variant-tag">方案 C · 按单懒人包</span>
+          <span class="variant-axis">一键配满 · 可切自选</span>
+        </div>
+        <h2 class="variant-name">按在手订单一键配齐 + 自选切换</h2>
+        <p class="variant-desc">不用织女回图解页翻看缺什么色，直接根据她刚接的订单生成“一键配齐 3 团”整卡选项（点 1 下即选满），同时也保留“自己挑颜色”自由组合。</p>
+      </div>
+      <div class="phone" id="phoneC">
+        <header class="wx-top">
+          <div class="wx-status"><span>9:41</span><div class="wx-notch" aria-hidden="true"></div><span>5G 100%</span></div>
+          <div class="wx-nav"><span class="wx-nav-spacer"></span><div class="wx-title">领毛线</div><div class="wx-capsule" aria-hidden="true"><svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg><span class="wx-cap-div"></span><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg></div></div>
+        </header>
+        <main id="screenC" class="screen"></main>
+        <nav class="wx-tabbar" aria-label="底部菜单"></nav>
+        <div class="home-bar" aria-hidden="true"><span></span></div>
+        <div id="toastC" class="phone-toast" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VARIANT D ==================== -->
+    <section class="variant-col" aria-label="方案 D 大字看板加抽屉挑色">
+      <div class="variant-meta">
+        <div class="variant-head">
+          <span class="variant-tag">方案 D · 极简看板流</span>
+          <span class="variant-axis">主屏看数 · 抽屉选色</span>
+        </div>
+        <h2 class="variant-name">深蓝大字看板 + 底部抽屉挑色</h2>
+        <p class="variant-desc">与「我的收入」视觉完全同源：平时点进主屏只看清清爽爽的“可领几团 + 已挑预览 + 在途快递”，需要换颜色时再滑出底部抽屉，主屏零密集网格压迫感。</p>
+      </div>
+      <div class="phone" id="phoneD">
+        <header class="wx-top">
+          <div class="wx-status"><span>9:41</span><div class="wx-notch" aria-hidden="true"></div><span>5G 100%</span></div>
+          <div class="wx-nav"><span class="wx-nav-spacer"></span><div class="wx-title">领毛线</div><div class="wx-capsule" aria-hidden="true"><svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg><span class="wx-cap-div"></span><svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg></div></div>
+        </header>
+        <main id="screenD" class="screen"></main>
+        <nav class="wx-tabbar" aria-label="底部菜单"></nav>
+        <div class="home-bar" aria-hidden="true"><span></span></div>
+        <div id="toastD" class="phone-toast" role="status" aria-live="polite"></div>
+        <div id="sheetD" class="sheet-mask" onclick="if(event.target===this) closeSheet('sheetD')">
+          <div class="sheet-box" role="dialog" aria-modal="true" aria-label="挑选毛线颜色与数量">
+            <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;">
+              <span style="font-size:var(--font-body);font-weight:600;">挑颜色与辅料</span>
+              <span id="sheetDSub" style="font-size:var(--font-desc);color:var(--brand);font-weight:600;"></span>
+            </div>
+            <div id="sheetDBody"></div>
+            <button type="button" class="screen-cta" style="margin-top:12px;" onclick="closeSheet('sheetD')">选好了</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<script>
+const SKEIN_UNIT = 178; // Hidden backend accounting unit; never displayed to weavers
+
+const YARNS_12 = [
+  { code: "milk",   n: "奶白", c: "#FAF8F3" },
+  { code: "cream",  n: "米黄", c: "#E6DAC7" },
+  { code: "tan",    n: "浅棕", c: "#B47449" },
+  { code: "pink",   n: "粉色", c: "#EBB7BE" },
+  { code: "red",    n: "大红", c: "#B85542" },
+  { code: "yellow", n: "鹅黄", c: "#EED27E" },
+  { code: "green",  n: "浅绿", c: "#7B9C87" },
+  { code: "blue",   n: "浅蓝", c: "#88A4B8" },
+  { code: "purple", n: "浅紫", c: "#AEA0B8" },
+  { code: "gray",   n: "浅灰", c: "#C5C7CC" },
+  { code: "brown",  n: "深棕", c: "#5A4438" },
+  { code: "black",  n: "黑色", c: "#2B2D33" }
+];
+
+const KITS = [
+  { id: "acc_std", name: "棉花与眼睛配件包", eq: 1 },
+  { id: "bear_kit", name: "小熊发圈整套材料包", eq: 2 }
+];
+
+const COMBOS_C = [
+  {
+    id: "order_match",
+    title: "按在手订单配齐 3 团",
+    sub: "对应《奶油小熊》《小蘑菇》常用色",
+    items: [{ code: "milk", qty: 1 }, { code: "tan", qty: 1 }, { code: "red", qty: 1 }],
+    kitId: null,
+    total: 3
+  },
+  {
+    id: "base_white",
+    title: "百搭底色补充 3 团",
+    sub: "主体最费的奶白与米黄一次备足",
+    items: [{ code: "milk", qty: 2 }, { code: "cream", qty: 1 }],
+    kitId: null,
+    total: 3
+  },
+  {
+    id: "yarn_plus_kit",
+    title: "2 团奶白线 + 1 套棉花配件包",
+    sub: "补齐底色毛线与填充棉、豆豆眼",
+    items: [{ code: "milk", qty: 2 }],
+    kitId: "acc_std",
+    total: 3
+  }
+];
+
+const ICO = {
+  check: (s = 13) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
+  cross: (s = 10) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`,
+  lock: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 018 0v4"/></svg>`,
+  offerTab: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7a2 2 0 012-2h12a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V7z"/><path d="M4 13h4l2 2h4l2-2h4"/></svg>`,
+  workTab: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10h8M8 14h5"/></svg>`,
+  yarnTab: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.5 9.5c4.2-2 8.8-2 13 0M5 14c5-1.2 9.5-.5 14 1.5M8.5 19c3.5-3 6.8-6 9-11"/></svg>`,
+  incomeTab: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 8.5l3 3 3-3M9 12.5h6M9 15.5h6M12 11.5v6"/></svg>`
+};
+
+function makeModel(extra = {}) {
+  return {
+    _hiddenCredit: 3 * SKEIN_UNIT + 42,
+    items: [
+      { type: "yarn", code: "milk", qty: 1 },
+      { type: "yarn", code: "red", qty: 1 }
+    ],
+    stickers: true,
+    inTransit: false,
+    ...extra
+  };
+}
+
+const models = {
+  A: makeModel(),
+  B: makeModel(),
+  C: makeModel({ mode: "preset", selectedCombo: "order_match", items: [{ type: "yarn", code: "milk", qty: 1 }, { type: "yarn", code: "tan", qty: 1 }, { type: "yarn", code: "red", qty: 1 }] }),
+  D: makeModel({ items: [{ type: "yarn", code: "milk", qty: 1 }, { type: "yarn", code: "pink", qty: 1 }, { type: "yarn", code: "red", qty: 1 }] })
+};
+
+let sharedTransit = false;
+let fitMode = true;
+
+function availOf(m) { return Math.floor(m._hiddenCredit / SKEIN_UNIT); }
+function usedOf(m) {
+  return m.items.reduce((sum, it) => {
+    if (it.type === "kit") {
+      const k = KITS.find((x) => x.id === it.id);
+      return sum + (k ? k.eq * it.qty : 0);
+    }
+    return sum + it.qty;
+  }, 0);
+}
+function yarnQty(m, code) {
+  const f = m.items.find((x) => x.type === "yarn" && x.code === code);
+  return f ? f.qty : 0;
+}
+function hasKit(m, kitId) {
+  return m.items.some((x) => x.type === "kit" && x.id === kitId);
+}
+function findYarnMeta(code) { return YARNS_12.find((y) => y.code === code) || YARNS_12[0]; }
+
+function toast(key, msg) {
+  const el = document.getElementById(`toast${key}`);
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2300);
+}
+
+function addOneYarn(key, code) {
+  const m = models[key];
+  const avail = availOf(m);
+  if (usedOf(m) + 1 > avail) {
+    toast(key, avail > 0 ? `现在最多可领 ${avail} 团` : "暂时还没有可领毛线");
+    return false;
+  }
+  const ex = m.items.find((x) => x.type === "yarn" && x.code === code);
+  if (ex) ex.qty += 1;
+  else m.items.push({ type: "yarn", code, qty: 1 });
+  renderOne(key);
+  return true;
+}
+
+function changeYarnDelta(key, code, delta) {
+  const m = models[key];
+  if (delta > 0) { addOneYarn(key, code); return; }
+  const idx = m.items.findIndex((x) => x.type === "yarn" && x.code === code);
+  if (idx < 0) return;
+  m.items[idx].qty += delta;
+  if (m.items[idx].qty <= 0) m.items.splice(idx, 1);
+  renderOne(key);
+}
+
+function cycleSwatch(key, code) {
+  const m = models[key];
+  const cur = yarnQty(m, code);
+  const remain = availOf(m) - usedOf(m);
+  if (cur > 0 && (cur >= 3 || remain <= 0)) {
+    m.items = m.items.filter((x) => !(x.type === "yarn" && x.code === code));
+    renderOne(key);
+    return;
+  }
+  addOneYarn(key, code);
+}
+
+function toggleKitInModel(key, kitId) {
+  const m = models[key];
+  const kit = KITS.find((k) => k.id === kitId);
+  if (!kit) return;
+  const idx = m.items.findIndex((x) => x.type === "kit" && x.id === kitId);
+  if (idx >= 0) {
+    m.items.splice(idx, 1);
+    renderOne(key);
+    return;
+  }
+  const remain = availOf(m) - usedOf(m);
+  if (kit.eq > remain) {
+    toast(key, availOf(m) > 0 ? `可领团数不够（还剩 ${Math.max(0, remain)} 团可选）` : "暂时还没有可领毛线");
+    return;
+  }
+  m.items.push({ type: "kit", id: kitId, qty: 1 });
+  renderOne(key);
+}
+
+function clearModel(key) {
+  models[key].items = [];
+  if (key === "C") models.C.selectedCombo = "";
+  renderOne(key);
+}
+
+function toggleStickers(key) {
+  models[key].stickers = !models[key].stickers;
+  renderOne(key);
+}
+
+function submitClaim(key) {
+  const m = models[key];
+  const avail = availOf(m);
+  const used = usedOf(m);
+  if (used < 3 || used > avail) {
+    toast(key, avail >= 3 ? `满 3 团才能寄出，请再选 ${3 - used} 团` : `已记住选择，攒满 3 团即可免费寄出`);
+    return;
+  }
+  m._hiddenCredit = Math.max(0, m._hiddenCredit - used * SKEIN_UNIT);
+  m.items = [];
+  if (key === "C") m.selectedCombo = "";
+  m.inTransit = true;
+  renderOne(key);
+  toast(key, `已登记领取 ${used} 团，周三免费寄出`);
+}
+
+function confirmArrived(key) {
+  models[key].inTransit = false;
+  renderOne(key);
+  toast(key, "已确认收到毛线");
+}
+
+function openSheet(id) {
+  document.getElementById(id)?.classList.add("open");
+}
+function closeSheet(id) {
+  document.getElementById(id)?.classList.remove("open");
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const top = [...document.querySelectorAll(".sheet-mask.open")].pop();
+    if (top) top.classList.remove("open");
+  }
+});
+
+/* ===== Render Bottom TabBar in All 4 Phones ===== */
+function mountTabBars() {
+  const html = `
+    <button type="button" class="tab-btn"><span class="tab-ico-wrap">${ICO.offerTab}<span class="tab-badge">3</span></span><span>接单</span></button>
+    <button type="button" class="tab-btn"><span class="tab-ico-wrap">${ICO.workTab}</span><span>干活</span></button>
+    <button type="button" class="tab-btn active"><span class="tab-ico-wrap">${ICO.yarnTab}</span><span>领毛线</span></button>
+    <button type="button" class="tab-btn"><span class="tab-ico-wrap">${ICO.incomeTab}</span><span>收入</span></button>
+  `;
+  document.querySelectorAll(".wx-tabbar").forEach((el) => { el.innerHTML = html; });
+}
+
+function renderCtaLabel(avail, used) {
+  if (used >= 3 && used <= avail) return `确认领取 ${used} 团（周三免费寄出）`;
+  if (avail >= 3) return `再选 ${3 - used} 团即可免费寄出`;
+  if (avail >= 1) return `满 3 团才能寄出（再攒 ${3 - avail} 团可寄）`;
+  return `满 3 团才能寄出`;
+}
+
+/* ==================== RENDER VARIANT A (3-Slot Tray) ==================== */
+function expandTrayUnits(m) {
+  const units = [];
+  for (const it of m.items) {
+    if (it.type === "yarn") {
+      const y = findYarnMeta(it.code);
+      for (let i = 0; i < it.qty; i++) units.push({ kind: "yarn", code: it.code, label: y.n, color: y.c });
+    } else {
+      const k = KITS.find((x) => x.id === it.id);
+      if (k) {
+        for (let i = 0; i < k.eq; i++) units.push({ kind: "kit", id: k.id, label: i === 0 ? "配件包" : "含线材", color: "#293B63" });
+      }
+    }
+  }
+  return units;
+}
+
+function removeTraySlotA(idx) {
+  const units = expandTrayUnits(models.A);
+  const target = units[idx];
+  if (!target) return;
+  if (target.kind === "yarn") changeYarnDelta("A", target.code, -1);
+  else toggleKitInModel("A", target.id);
+}
+
+function renderA() {
+  const m = models.A;
+  const avail = availOf(m);
+  const used = usedOf(m);
+  const canSend = used >= 3 && used <= avail;
+  const units = expandTrayUnits(m);
+  const showFourth = avail >= 4 && used >= 3;
+  const slotTotal = showFourth ? 4 : 3;
+
+  let slotsHtml = "";
+  for (let i = 0; i < slotTotal; i++) {
+    const u = units[i];
+    if (u) {
+      slotsHtml += `
+        <button type="button" class="slot-btn filled" onclick="removeTraySlotA(${i})" aria-label="移出${u.label}">
+          <span class="slot-remove" aria-hidden="true">${ICO.cross(9)}</span>
+          <span class="swatch-ball" style="background:${u.color};" aria-hidden="true"></span>
+          <span style="font-size:var(--font-cap);font-weight:600;color:var(--brand);">${u.label}</span>
+        </button>
+      `;
+    } else if (i < avail) {
+      slotsHtml += `
+        <button type="button" class="slot-btn" onclick="toast('A','请点下方颜色放进第 ${i + 1} 格')">
+          <span style="width:20px;height:20px;border-radius:50%;border:1.5px dashed var(--brand-line);" aria-hidden="true"></span>
+          <span style="font-size:var(--font-cap);color:var(--ink-mid);">${i === 3 ? "+多领1团" : `第 ${i + 1} 团`}</span>
+        </button>
+      `;
+    } else {
+      slotsHtml += `
+        <div class="slot-btn locked" aria-label="做单攒够后解锁">
+          <span style="color:var(--ink-mid);">${ICO.lock}</span>
+          <span style="font-size:var(--font-cap);color:var(--ink-mid);">待攒够</span>
+        </div>
+      `;
+    }
+  }
+
+  const extraCount = Math.max(0, used - slotTotal);
+  const kitCnt = m.items.filter((x) => x.type === "kit").length;
+
+  document.getElementById("screenA").innerHTML = `
+    ${m.inTransit ? `<div class="transit-bar"><span>上次领的毛线在路上</span><button type="button" style="appearance:none;border:none;background:transparent;color:var(--ok);font-size:var(--font-desc);font-weight:600;min-height:32px;cursor:pointer;font-family:inherit;" onclick="confirmArrived('A')">收到 ›</button></div>` : ""}
+    <div class="tray-card">
+      <div class="tray-head">
+        <span style="font-size:var(--font-h1);font-weight:600;color:var(--brand);font-variant-numeric:tabular-nums;">${avail >= 1 ? `可领 ${avail} 团毛线` : "暂无可领毛线"}</span>
+        <span class="badge-pill ${canSend ? "ok" : avail >= 3 ? "brand" : "warn"}">${canSend ? `已装 ${used} 团可寄` : "装满 3 格免费寄"}</span>
+      </div>
+      <div class="tray-slots ${showFourth ? "" : "three-only"}">${slotsHtml}</div>
+      ${extraCount > 0 ? `<div style="margin-top:6px;font-size:var(--font-cap);color:var(--brand);font-weight:600;">另外还加选了 ${extraCount} 团（共 ${used} / ${avail} 团） · <button type="button" style="appearance:none;border:none;background:transparent;color:var(--brand);font-size:var(--font-cap);font-weight:600;cursor:pointer;padding:0;" onclick="clearModel('A')">清空重选</button></div>` : ""}
+    </div>
+
+    <div class="grid-4x3">
+      ${YARNS_12.map((y) => {
+        const q = yarnQty(m, y.code);
+        return `
+          <button type="button" class="swatch-btn ${q ? "picked" : ""}" onclick="addOneYarn('A','${y.code}')">
+            ${q ? `<span class="swatch-cnt">${q}</span>` : ""}
+            <span class="swatch-ball" style="background:${y.c};" aria-hidden="true"></span>
+            <span class="swatch-name">${y.n}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+
+    <div class="addon-strip">
+      <button type="button" class="addon-pill ${m.stickers ? "on" : ""}" onclick="toggleStickers('A')">
+        <span>顺带包装袋贴纸（免费）</span>
+        <span class="chk-box ${m.stickers ? "on" : ""}">${m.stickers ? ICO.check(12) : ""}</span>
+      </button>
+      <button type="button" class="addon-pill ${kitCnt ? "on" : ""}" onclick="renderSheetA();openSheet('sheetA')">
+        <span>${kitCnt ? `配件包(${kitCnt})` : "加棉花配件 ›"}</span>
+      </button>
+    </div>
+
+    <button type="button" class="screen-cta ${canSend ? "" : "muted-cta"}" onclick="submitClaim('A')">${renderCtaLabel(avail, used)}</button>
+  `;
+}
+
+function renderSheetA() {
+  const m = models.A;
+  document.getElementById("sheetABody").innerHTML = KITS.map((k) => {
+    const sel = hasKit(m, k.id);
+    return `
+      <button type="button" class="addon-pill ${sel ? "on" : ""}" style="width:100%;margin-bottom:8px;min-height:48px;" onclick="toggleKitInModel('A','${k.id}');renderSheetA()">
+        <span>${k.name}（算 ${k.eq} 团）</span>
+        <span class="chk-box ${sel ? "on" : ""}">${sel ? ICO.check(12) : ""}</span>
+      </button>
+    `;
+  }).join("");
+}
+
+/* ==================== RENDER VARIANT B (Explicit [- / +] Stepper) ==================== */
+function tapPaletteB(code) {
+  const m = models.B;
+  if (yarnQty(m, code) > 0) {
+    addOneYarn("B", code);
+    return;
+  }
+  const yarnRows = m.items.filter((x) => x.type === "yarn").length;
+  if (yarnRows >= 3) {
+    toast("B", "一次最多混选 3 种颜色，先减掉一种可换色");
+    return;
+  }
+  addOneYarn("B", code);
+}
+
+function renderB() {
+  const m = models.B;
+  const avail = availOf(m);
+  const used = usedOf(m);
+  const canSend = used >= 3 && used <= avail;
+  const hasStdKit = hasKit(m, "acc_std");
+
+  const meterHtml = [0, 1, 2].map((i) => {
+    const cls = canSend ? "ready" : i < used ? "filled" : "";
+    return `<span class="meter-seg ${cls}"></span>`;
+  }).join("");
+
+  const yarnItems = m.items.filter((x) => x.type === "yarn");
+
+  document.getElementById("screenB").innerHTML = `
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-shrink:0;">
+      <span style="font-size:var(--font-h1);font-weight:600;color:var(--brand);font-variant-numeric:tabular-nums;">${avail >= 1 ? `可领 ${avail} 团毛线` : "暂无可领毛线"}</span>
+      <span style="font-size:var(--font-desc);font-weight:600;color:${canSend ? "var(--ok)" : "var(--ink-mid)"};font-variant-numeric:tabular-nums;">已选 ${used} / ${avail} 团</span>
+    </div>
+    <div class="meter-bar" aria-hidden="true">${meterHtml}</div>
+
+    <div class="grid-4x3 palette-compact">
+      ${YARNS_12.map((y) => {
+        const q = yarnQty(m, y.code);
+        return `
+          <button type="button" class="swatch-btn ${q ? "picked" : ""}" onclick="tapPaletteB('${y.code}')">
+            <span class="swatch-ball" style="background:${y.c};" aria-hidden="true"></span>
+            <span class="swatch-name">${y.n}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+
+    <div class="stepper-panel">
+      ${yarnItems.length === 0 && !hasStdKit ? `
+        <div style="margin:auto;text-align:center;color:var(--ink-mid);font-size:var(--font-desc);padding:16px 0;">
+          点上方想要的颜色，在这里按「− / +」调几团
+        </div>
+      ` : `
+        <div class="stepper-list">
+          ${yarnItems.map((it) => {
+            const y = findYarnMeta(it.code);
+            return `
+              <div class="stepper-row">
+                <span style="display:inline-flex;align-items:center;gap:8px;font-size:var(--font-sub);font-weight:600;">
+                  <span class="swatch-ball" style="background:${y.c};" aria-hidden="true"></span>
+                  <span>${y.n}</span>
+                </span>
+                <span class="step-ctrl">
+                  <button type="button" class="step-btn" aria-label="减少${y.n}" onclick="changeYarnDelta('B','${it.code}',-1)">−</button>
+                  <span class="step-num">${it.qty}团</span>
+                  <button type="button" class="step-btn plus" aria-label="增加${y.n}" onclick="changeYarnDelta('B','${it.code}',1)">+</button>
+                </span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;padding-top:6px;border-top:1px solid var(--line);">
+        <button type="button" class="addon-pill ${hasStdKit ? "on" : ""}" style="min-height:40px;padding:0 8px;font-size:var(--font-cap);" onclick="toggleKitInModel('B','acc_std')">
+          <span>棉花配件(算1团)</span>
+          <span class="chk-box ${hasStdKit ? "on" : ""}" style="width:18px;height:18px;">${hasStdKit ? ICO.check(11) : ""}</span>
+        </button>
+        <button type="button" class="addon-pill ${m.stickers ? "on" : ""}" style="min-height:40px;padding:0 8px;font-size:var(--font-cap);" onclick="toggleStickers('B')">
+          <span>顺带贴纸(免费)</span>
+          <span class="chk-box ${m.stickers ? "on" : ""}" style="width:18px;height:18px;">${m.stickers ? ICO.check(11) : ""}</span>
+        </button>
+      </div>
+    </div>
+
+    <button type="button" class="screen-cta ${canSend ? "" : "muted-cta"}" onclick="submitClaim('B')">${renderCtaLabel(avail, used)}</button>
+  `;
+}
+
+/* ==================== RENDER VARIANT C (Smart Presets + Custom Toggle) ==================== */
+function pickComboC(comboId) {
+  const m = models.C;
+  const avail = availOf(m);
+  const c = COMBOS_C.find((x) => x.id === comboId);
+  if (!c) return;
+  if (avail < 3) {
+    m.selectedCombo = comboId;
+    m.items = [];
+    let left = avail;
+    for (const it of c.items) {
+      if (left <= 0) break;
+      const take = Math.min(left, it.qty);
+      if (take > 0) { m.items.push({ type: "yarn", code: it.code, qty: take }); left -= take; }
+    }
+    renderOne("C");
+    toast("C", avail > 0 ? `已先按该组合记下 ${avail} 团，满 3 团可寄` : "暂时还没有可领毛线");
+    return;
+  }
+  m.selectedCombo = comboId;
+  m.items = c.items.map((x) => ({ type: "yarn", code: x.code, qty: x.qty }));
+  if (c.kitId) m.items.push({ type: "kit", id: c.kitId, qty: 1 });
+  renderOne("C");
+}
+
+function switchModeC(nextMode) {
+  models.C.mode = nextMode;
+  renderOne("C");
+}
+
+function renderC() {
+  const m = models.C;
+  const avail = availOf(m);
+  const used = usedOf(m);
+  const canSend = used >= 3 && used <= avail;
+
+  let bodyHtml = "";
+  if (m.mode === "preset") {
+    bodyHtml = `
+      <div class="combo-stack">
+        ${COMBOS_C.map((c) => {
+          const sel = m.selectedCombo === c.id && used > 0;
+          const chips = c.items.map((it) => {
+            const y = findYarnMeta(it.code);
+            return `<span class="combo-chip"><span class="swatch-ball" style="width:12px;height:12px;background:${y.c};"></span><span>${y.n} ×${it.qty}</span></span>`;
+          }).join("") + (c.kitId ? `<span class="combo-chip">棉花配件包 ×1</span>` : "");
+          return `
+            <button type="button" class="combo-card ${sel ? "selected" : ""}" onclick="pickComboC('${c.id}')">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
+                <div>
+                  <div style="font-size:var(--font-sub);font-weight:600;color:var(--ink);">${c.title}</div>
+                  <div style="font-size:var(--font-cap);color:var(--ink-mid);margin-top:2px;">${c.sub}</div>
+                </div>
+                <span class="radio-circle" aria-hidden="true"></span>
+              </div>
+              <div class="combo-balls">${chips}</div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+      <button type="button" class="addon-pill ${m.stickers ? "on" : ""}" style="margin-top:8px;" onclick="toggleStickers('C')">
+        <span>顺路免费带一包二维码封口贴</span>
+        <span class="chk-box ${m.stickers ? "on" : ""}">${m.stickers ? ICO.check(12) : ""}</span>
+      </button>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="grid-4x3">
+        ${YARNS_12.map((y) => {
+          const q = yarnQty(m, y.code);
+          return `
+            <button type="button" class="swatch-btn ${q ? "picked" : ""}" onclick="models.C.selectedCombo='';cycleSwatch('C','${y.code}')">
+              ${q ? `<span class="swatch-cnt">${q}团</span>` : ""}
+              <span class="swatch-ball" style="background:${y.c};" aria-hidden="true"></span>
+              <span class="swatch-name">${y.n}</span>
+            </button>
+          `;
+        }).join("")}
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;font-size:var(--font-desc);color:var(--ink-mid);">
+        <span>已自选 ${used} / ${avail} 团（点色块增减）</span>
+        ${used > 0 ? `<button type="button" style="appearance:none;border:none;background:transparent;color:var(--brand);font-size:var(--font-desc);font-weight:600;min-height:40px;cursor:pointer;" onclick="clearModel('C')">清空</button>` : ""}
+      </div>
+    `;
+  }
+
+  document.getElementById("screenC").innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-shrink:0;">
+      <div>
+        <div style="font-size:var(--font-cap);color:var(--ink-mid);">满 3 团每周三免费寄出</div>
+        <div style="font-size:var(--font-h1);font-weight:600;color:var(--brand);font-variant-numeric:tabular-nums;">${avail >= 1 ? `可领 ${avail} 团毛线` : "暂无可领毛线"}</div>
+      </div>
+      <span class="badge-pill ${canSend ? "ok" : "warn"}">${canSend ? `已选 ${used} 团` : "满 3 团起寄"}</span>
+    </div>
+
+    <div class="mode-switch" role="tablist" aria-label="配线方式">
+      <button type="button" role="tab" aria-selected="${m.mode === "preset"}" class="mode-tab ${m.mode === "preset" ? "active" : ""}" onclick="switchModeC('preset')">按订单一键配</button>
+      <button type="button" role="tab" aria-selected="${m.mode === "custom"}" class="mode-tab ${m.mode === "custom" ? "active" : ""}" onclick="switchModeC('custom')">自己挑 12 色</button>
+    </div>
+
+    ${bodyHtml}
+
+    <button type="button" class="screen-cta ${canSend ? "" : "muted-cta"}" onclick="submitClaim('C')">${renderCtaLabel(avail, used)}</button>
+  `;
+}
+
+/* ==================== RENDER VARIANT D (Calm Hero Card + Drawer Picker) ==================== */
+function renderD() {
+  const m = models.D;
+  const avail = availOf(m);
+  const used = usedOf(m);
+  const canSend = used >= 3 && used <= avail;
+
+  const dotsHtml = [0, 1, 2].map((i) => `<span class="hero-dot ${i < avail ? "on" : ""}"></span>`).join("");
+
+  const previewChips = m.items.map((it) => {
+    if (it.type === "yarn") {
+      const y = findYarnMeta(it.code);
+      return `<span class="combo-chip"><span class="swatch-ball" style="width:13px;height:13px;background:${y.c};"></span><span>${y.n} ${it.qty}团</span></span>`;
+    }
+    const k = KITS.find((x) => x.id === it.id);
+    return `<span class="combo-chip">${k ? k.name : "配件包"}（算${k ? k.eq : 1}团）</span>`;
+  }).join("");
+
+  document.getElementById("screenD").innerHTML = `
+    <div class="yarn-hero">
+      <div style="font-size:var(--font-desc);opacity:0.9;">当前可免费申领</div>
+      <div style="display:flex;align-items:baseline;justify-content:space-between;margin-top:4px;">
+        <span style="font-size:var(--font-hero);font-weight:600;font-variant-numeric:tabular-nums;line-height:1.08;">${avail} 团毛线</span>
+        <span style="font-size:var(--font-desc);font-weight:500;opacity:0.92;">每周三寄出</span>
+      </div>
+      <div class="hero-dots">
+        ${dotsHtml}
+        <span style="font-size:var(--font-cap);opacity:0.9;margin-left:4px;">${avail >= 3 ? "已达 3 团免费寄出线" : avail >= 1 ? `再做单攒 ${3 - avail} 团即可寄出` : "做完订单自动累计可领团数"}</span>
+      </div>
+    </div>
+
+    <div class="pick-summary-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span style="font-size:var(--font-sub);font-weight:600;">本次想领的颜色</span>
+        <span style="font-size:var(--font-desc);color:var(--ink-mid);font-variant-numeric:tabular-nums;">已挑 ${used} / ${avail} 团</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;min-height:28px;align-items:center;">
+        ${previewChips || `<span style="font-size:var(--font-desc);color:var(--ink-mid);">还没挑颜色，点下方按钮选色</span>`}
+      </div>
+      <button type="button" class="pick-open-btn" onclick="renderSheetD();openSheet('sheetD')">
+        <span>${used > 0 ? "修改颜色与数量" : "去挑毛线颜色"}</span>
+        <span aria-hidden="true">›</span>
+      </button>
+    </div>
+
+    <button type="button" class="addon-pill ${m.stickers ? "on" : ""}" style="margin-bottom:8px;" onclick="toggleStickers('D')">
+      <span>顺路带一包包装袋封口贴（免费）</span>
+      <span class="chk-box ${m.stickers ? "on" : ""}">${m.stickers ? ICO.check(12) : ""}</span>
+    </button>
+
+    ${m.inTransit ? `
+      <div class="transit-bar">
+        <span>上次领的毛线正在寄来路上</span>
+        <button type="button" style="appearance:none;border:none;background:transparent;color:var(--ok);font-size:var(--font-desc);font-weight:600;min-height:32px;cursor:pointer;font-family:inherit;" onclick="confirmArrived('D')">确认收到 ›</button>
+      </div>
+    ` : ""}
+
+    <button type="button" class="screen-cta ${canSend ? "" : "muted-cta"}" onclick="submitClaim('D')">${renderCtaLabel(avail, used)}</button>
+  `;
+  if (document.getElementById("sheetD")?.classList.contains("open")) renderSheetD();
+}
+
+function renderSheetD() {
+  const m = models.D;
+  const avail = availOf(m);
+  const used = usedOf(m);
+  document.getElementById("sheetDSub").textContent = `已选 ${used} / ${avail} 团`;
+  const hasStd = hasKit(m, "acc_std");
+  document.getElementById("sheetDBody").innerHTML = `
+    <div class="grid-4x3" style="margin-bottom:8px;">
+      ${YARNS_12.map((y) => {
+        const q = yarnQty(m, y.code);
+        return `
+          <button type="button" class="swatch-btn ${q ? "picked" : ""}" onclick="cycleSwatch('D','${y.code}')">
+            ${q ? `<span class="swatch-cnt">${q}团</span>` : ""}
+            <span class="swatch-ball" style="background:${y.c};" aria-hidden="true"></span>
+            <span class="swatch-name">${y.n}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+    <button type="button" class="addon-pill ${hasStd ? "on" : ""}" style="width:100%;" onclick="toggleKitInModel('D','acc_std')">
+      <span>棉花与眼睛配件包（算 1 团）</span>
+      <span class="chk-box ${hasStd ? "on" : ""}">${hasStd ? ICO.check(12) : ""}</span>
+    </button>
+  `;
+}
+
+function renderOne(key) {
+  if (key === "A") renderA();
+  else if (key === "B") renderB();
+  else if (key === "C") renderC();
+  else if (key === "D") renderD();
+}
+
+function renderAll() {
+  renderA(); renderB(); renderC(); renderD();
+}
+
+/* ===== Studio Synchronized State Controls ===== */
+function syncAllTier(skeins) {
+  document.querySelectorAll("[data-tier]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.tier) === skeins);
+  });
+  const credit = skeins === 0 ? 95 : skeins * SKEIN_UNIT + 36;
+  const seedItems = (maxTake) => {
+    const base = [{ type: "yarn", code: "milk", qty: 1 }, { type: "yarn", code: "red", qty: 1 }, { type: "yarn", code: "pink", qty: 1 }];
+    return base.slice(0, Math.min(3, maxTake));
+  };
+  models.A._hiddenCredit = credit;
+  models.A.items = skeins >= 3 ? seedItems(2) : seedItems(skeins);
+
+  models.B._hiddenCredit = credit;
+  models.B.items = skeins >= 3 ? seedItems(2) : seedItems(skeins);
+
+  models.C._hiddenCredit = credit;
+  models.C.selectedCombo = skeins >= 1 ? "order_match" : "";
+  models.C.items = skeins >= 3 ? [{ type: "yarn", code: "milk", qty: 1 }, { type: "yarn", code: "tan", qty: 1 }, { type: "yarn", code: "red", qty: 1 }] : seedItems(skeins);
+
+  models.D._hiddenCredit = credit;
+  models.D.items = seedItems(skeins);
+
+  renderAll();
+}
+
+function toggleSharedTransit() {
+  sharedTransit = !sharedTransit;
+  document.getElementById("transitToggleBtn")?.classList.toggle("active", sharedTransit);
+  ["A", "B", "C", "D"].forEach((k) => { models[k].inTransit = sharedTransit; });
+  renderAll();
+}
+
+function applyFitZoom() {
+  const grid = document.getElementById("boardGrid");
+  if (!grid) return;
+  if (!fitMode) {
+    document.body.classList.remove("fit-mode");
+    grid.style.zoom = "1";
+    return;
+  }
+  document.body.classList.add("fit-mode");
+  const availW = Math.max(360, window.innerWidth - 40);
+  const targetW = 4 * 375 + 3 * 20;
+  const z = Math.min(1, Math.max(0.52, +(availW / targetW).toFixed(3)));
+  grid.style.zoom = String(z);
+}
+
+function toggleFitScale() {
+  fitMode = !fitMode;
+  const btn = document.getElementById("scaleToggleBtn");
+  if (btn) {
+    btn.classList.toggle("active", fitMode);
+    btn.textContent = fitMode ? "自适应同屏看全" : "1:1 原尺寸横排";
+  }
+  applyFitZoom();
+}
+
+window.addEventListener("resize", () => { if (fitMode) applyFitZoom(); });
+
+mountTabBars();
+renderAll();
+applyFitZoom();
+</script>
+</body>
+</html>

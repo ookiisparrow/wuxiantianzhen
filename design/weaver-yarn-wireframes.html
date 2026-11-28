@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>领毛线 · 8 套交互方向线框草图探索（1团即提示 · 满3团寄 · 支持超3团）</title>
+<style>
+  :root {
+    --paper: #F7F7F5;
+    --card: #FFFFFF;
+    --ink: #18181B;
+    --mid: #52525B;
+    --muted: #A1A1AA;
+    --line: #27272A;
+    --line-soft: #D4D4D8;
+    --fill-soft: #F4F4F5;
+    --fill-sel: #E4E4E7;
+    --hatch: repeating-linear-gradient(-45deg, #F4F4F5, #F4F4F5 5px, #E4E4E7 5px, #E4E4E7 10px);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--paper); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  button {
+    font-family: inherit; cursor: pointer; color: var(--ink);
+    touch-action: manipulation; user-select: none;
+  }
+
+  /* ===== Top Wireframe Pinboard Toolbar ===== */
+  .pinbar {
+    position: sticky; top: 0; z-index: 50;
+    background: #FFFFFF; border-bottom: 2px solid var(--ink);
+    padding: 10px 18px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .pin-title { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+  .pin-sub { font-size: 12px; color: var(--mid); margin-top: 2px; }
+  .pin-ctrls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    appearance: none; background: #FFF; border: 1.5px solid var(--ink);
+    padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600;
+  }
+  .wf-pill.active { background: var(--ink); color: #FFF; }
+  .wf-link {
+    font-size: 12px; font-weight: 600; color: var(--ink); text-decoration: underline; margin-left: 4px;
+  }
+
+  /* ===== 8-Wireframe Grid Board ===== */
+  .board {
+    padding: 18px;
+    display: grid;
+    grid-template-columns: repeat(4, 330px);
+    gap: 20px 16px;
+    justify-content: center;
+    transform-origin: top center;
+  }
+  body.row-scroll .board {
+    grid-template-columns: repeat(8, 330px);
+    justify-content: flex-start;
+  }
+  body.row-scroll { overflow-x: auto; }
+
+  .wf-col { display: flex; flex-direction: column; gap: 8px; width: 330px; }
+  .wf-tag-box {
+    background: #FFF; border: 1.5px solid var(--ink); padding: 8px 10px;
+    box-shadow: 3px 3px 0 var(--ink);
+  }
+  .wf-kicker {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 700; color: var(--mid);
+    border-bottom: 1px dashed var(--line-soft); padding-bottom: 4px; margin-bottom: 4px;
+  }
+  .wf-h2 { margin: 0; font-size: 14px; font-weight: 700; }
+  .wf-axes { margin-top: 5px; font-size: 11.5px; color: var(--mid); line-height: 1.42; }
+  .wf-axes b { color: var(--ink); }
+
+  /* ===== Low-Fi Wireframe Phone Canvas ===== */
+  .wf-phone {
+    width: 330px; height: 590px;
+    background: #FFFFFF; border: 2px solid var(--ink); border-radius: 18px;
+    box-shadow: 4px 4px 0 rgba(24, 24, 27, 0.14);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .wf-topbar {
+    height: 38px; border-bottom: 1.5px solid var(--ink); padding: 0 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 700; background: var(--fill-soft); flex-shrink: 0;
+  }
+  .wf-body {
+    flex: 1; min-height: 0; padding: 12px;
+    display: flex; flex-direction: column; gap: 9px; overflow: hidden; position: relative;
+  }
+
+  /* Generic Wireframe Primitives */
+  .wf-box { border: 1.5px solid var(--ink); padding: 9px 10px; background: #FFF; }
+  .wf-dash { border: 1.5px dashed var(--mid); padding: 8px 10px; background: var(--fill-soft); }
+  .wf-hatch { background: var(--hatch); border: 1.5px dashed var(--muted); color: var(--mid); }
+
+  .wf-cta {
+    appearance: none; width: 100%; min-height: 44px; margin-top: auto; flex-shrink: 0;
+    border: 2px solid var(--ink); background: var(--ink); color: #FFF;
+    font-size: 13.5px; font-weight: 700; border-radius: 4px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .wf-cta.secondary-cta {
+    background: #FFFFFF; color: var(--ink); border-style: solid;
+  }
+  .wf-cta.disabled {
+    background: var(--hatch); color: var(--mid); border-style: dashed; border-color: var(--mid);
+  }
+  .wf-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFF;
+    padding: 5px 9px; border-radius: 4px; font-size: 12px; font-weight: 600;
+  }
+  .wf-btn.sel { background: var(--ink); color: #FFF; }
+  .wf-dot {
+    width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid var(--ink);
+    display: inline-block; flex-shrink: 0;
+  }
+  .wf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px;
+    border: 1.5px solid var(--ink); border-radius: 999px; background: #FFF;
+    font-size: 11.5px; font-weight: 700;
+  }
+
+  .wf-msg {
+    position: absolute; left: 12px; right: 12px; bottom: 60px; z-index: 30;
+    background: var(--ink); color: #FFF; padding: 7px 10px; font-size: 12px; font-weight: 600;
+    text-align: center; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
+  }
+  .wf-msg.show { opacity: 1; }
+
+  .wf-pop-mask {
+    position: absolute; inset: 0; background: rgba(24, 24, 27, 0.34); z-index: 25;
+    display: none; align-items: center; justify-content: center; padding: 14px;
+  }
+  .wf-pop-mask.open { display: flex; }
+  .wf-pop-card {
+    width: 100%; background: #FFF; border: 2px solid var(--ink); box-shadow: 5px 5px 0 var(--ink);
+    padding: 13px; display: flex; flex-direction: column; gap: 9px;
+  }
+
+  .wf-drawer {
+    position: absolute; inset: 0; background: #FFF; z-index: 20;
+    display: none; flex-direction: column; padding: 12px; gap: 9px;
+  }
+  .wf-drawer.open { display: flex; }
+</style>
+</head>
+<body>
+
+<header class="pinbar">
+  <div>
+    <h1 class="pin-title">领毛线 · 8 套交互线框草图（有 1 团即提示可领 · 满 3 团寄出 · 兼容超 3 团大额度）</h1>
+    <div class="pin-sub">只看 4 件事：① 有 1 团怎么提示可领 · ② 1~2 团怎么先领/暂存 · ③ 怎么选颜色 · ④ 3 团、6 团、10 团怎么选数量与分批/全领寄出</div>
+  </div>
+  <div class="pin-ctrls">
+    <span style="font-size:12px;font-weight:700;">切可领额度：</span>
+    <button type="button" class="wf-pill" data-q="1" onclick="setGlobalQuota(1)">有 1 团可领（即刻提示）</button>
+    <button type="button" class="wf-pill" data-q="2" onclick="setGlobalQuota(2)">有 2 团可领</button>
+    <button type="button" class="wf-pill" data-q="3" onclick="setGlobalQuota(3)">有 3 团可领（刚满可寄）</button>
+    <button type="button" class="wf-pill active" data-q="6" onclick="setGlobalQuota(6)">有 6 团可领（超3团常态）</button>
+    <button type="button" class="wf-pill" data-q="10" onclick="setGlobalQuota(10)">有 10 团可领（大额囤单）</button>
+    <button type="button" class="wf-pill" data-q="0" onclick="setGlobalQuota(0)">0 团</button>
+    <button type="button" class="wf-pill" onclick="toggleBoardMode()">切：单排/双排</button>
+    <button type="button" class="wf-pill" onclick="resetAllWireframes()">重置</button>
+    <a class="wf-link" href="./weaver-yarn-wireframes-r2.html">去第2轮深化(6稿) →</a>
+    <a class="wf-link" href="./weaver-workbench-v8.html?s=tab_yarn">回 v8</a>
+  </div>
+</header>
+
+<main id="board" class="board">
+
+  <!-- ==================== WF-01: 随有随领 · 待寄暂存袋 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 01</span><span>1团就领进袋 · 袋满3团寄</span></div>
+      <h2 class="wf-h2">「随有随领」待寄包裹袋模型</h2>
+      <div class="wf-axes">
+        <b>告知：</b>满 1 团立刻提示「有 1 团可领」，不用等攒够 3 团才能操作！<br/>
+        <b>选色/选量：</b>平时有 1 团就挑色<b>领进待寄袋</b>；或一次领 6 团直接满袋寄出。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[01] 待寄暂存袋式</span><span id="top1"></span></div>
+      <div id="body1" class="wf-body"></div>
+      <div id="msg1" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-02: 弹性水位条 + 胶囊合并篮 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 02</span><span>不爆格弹性槽 · 1~99团通吃</span></div>
+      <h2 class="wf-h2">3团起寄刻度线 + 同色合并胶囊篮</h2>
+      <div class="wf-axes">
+        <b>告知：</b>顶部进度尺标明「3团起寄线」，1 团也亮、10 团也不撑破格子<br/>
+        <b>选色/选量：</b>点色架 `+1`，上方自动合并成 `[奶白×4 −]` 胶囊，点胶囊减 1 团。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[02] 起寄刻度 + 合并胶囊</span><span id="top2"></span></div>
+      <div id="body2" class="wf-body"></div>
+      <div id="msg2" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-03: 点色弹动态数量盘 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 03</span><span>两拍定任意数量</span></div>
+      <h2 class="wf-h2">点大色块 → 弹出动态团数器（支持全包）</h2>
+      <div class="wf-axes">
+        <b>告知：</b>醒目提示「可领 N 团（剩余可选 M 团）」<br/>
+        <b>选色/选量：</b>点某色弹出 `[− 数量 +]` 及快捷 `[1团] [3团] [剩余N团全要这色]`，领 10 团也只需点两下。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[03] 点色弹动态团数器</span><span id="top3"></span></div>
+      <div id="body3" class="wf-body"></div>
+      <div id="pop3" class="wf-pop-mask" onclick="if(event.target===this) closePop3()"></div>
+      <div id="msg3" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-04: 进货清单单列步进 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 04</span><span>按需展开加减器</span></div>
+      <h2 class="wf-h2">单列清单：未选只露 `[+领]`，已选变 `[− N +]`</h2>
+      <div class="wf-axes">
+        <b>告知：</b>表头提示「你有 N 团可领（满 3 团寄出）」<br/>
+        <b>选色/选量：</b>不设 3 团上限！每行点 `[+领]` 后原地变成 `[− 5团 +]`，选多少团都不乱。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[04] 进货单步进式</span><span id="top4"></span></div>
+      <div id="body4" class="wf-body"></div>
+      <div id="msg4" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-05: 跨页常驻胶囊提示 → 半屏抽屉 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 05</span><span>重点解决“怎么告知”</span></div>
+      <h2 class="wf-h2">干活/接单页顶部常驻「有 N 团可领」胶囊</h2>
+      <div class="wf-axes">
+        <b>告知：</b>满 1 团就在干活页挂出胶囊 `[有 1 团毛线可领 →]`，满 3 团变 `[有 6 团可领·可寄出 →]`<br/>
+        <b>选色/选量：</b>点胶囊直接拉起领线抽屉，1~2 团可预领锁色，≥3 团直接寄。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[05] 跨页胶囊提示 + 抽屉</span><span id="top5"></span></div>
+      <div id="body5" class="wf-body"></div>
+      <div id="drawer5" class="wf-drawer"></div>
+      <div id="msg5" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-06: 左架挑色 + 右侧分批/全领账单 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 06</span><span>左右对照 · 领一部分留一部分</span></div>
+      <h2 class="wf-h2">左架点色 + 右侧包裹袋（支持领3留3）</h2>
+      <div class="wf-axes">
+        <b>告知：</b>右栏实时对比「可领总额 N 团 / 本次装袋 X 团 / 账户留存 N−X 团」<br/>
+        <b>选色/选量：</b>左边点色入袋，满 3 团即可寄走，多余未领团数清楚显示“留着下次领”。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[06] 左架右袋分批式</span><span id="top6"></span></div>
+      <div id="body6" class="wf-body"></div>
+      <div id="msg6" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-07: 底色整拿 vs 自选加减 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 07</span><span>大额度极速领法</span></div>
+      <h2 class="wf-h2">「一键全领某底色（N团）」+「自选混拼」</h2>
+      <div class="wf-axes">
+        <b>告知：</b>大字报出「可领 N 团」<br/>
+        <b>选色/选量：</b>攒了 6 团、10 团时，可点 1 下「全领奶白(6团)」或「只领3团奶白(留3团)」，也可混选。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[07] 整拿同色 / 混拼式</span><span id="top7"></span></div>
+      <div id="body7" class="wf-body"></div>
+      <div id="msg7" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== WF-08: 先定领几团 → 大色卡配数 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>草稿 08</span><span>先定总数 · 再分颜色</span></div>
+      <h2 class="wf-h2">先选「这次领几团」→ 大色球放大镜分配</h2>
+      <div class="wf-axes">
+        <b>告知：</b>先选本次领走数量（如可领 6 团时选：`[领3团]` `[领4团]` `[全领6团]`；1~2团先预领）<br/>
+        <b>选色/选量：</b>大色球看清颜色与用途，超大加减号把团数分完即寄。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[08] 先定团数 + 大色卡</span><span id="top8"></span></div>
+      <div id="body8" class="wf-body"></div>
+      <div id="msg8" class="wf-msg"></div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const COLORS = [
+  { id: "milk",   n: "奶白", c: "#FAF7F0", use: "常钩玩偶身体、蘑菇柄" },
+  { id: "cream",  n: "米黄", c: "#E8DCC8", use: "常钩小羊脸部、饼干底" },
+  { id: "tan",    n: "浅棕", c: "#B87A4F", use: "常钩小熊全身、树干" },
+  { id: "red",    n: "大红", c: "#C45544", use: "常钩草莓、蘑菇伞帽" },
+  { id: "pink",   n: "粉色", c: "#ECB9C0", use: "常钩腮红、花瓣、发圈" },
+  { id: "yellow", n: "鹅黄", c: "#EFE397", use: "常钩花蕊、小鸭子" },
+  { id: "green",  n: "浅绿", c: "#84A38E", use: "常钩草莓叶、花茎" },
+  { id: "blue",   n: "浅蓝", c: "#8EA9BC", use: "常钩背带裤、小云朵" },
+  { id: "purple", n: "浅紫", c: "#B4A6BE", use: "常钩薰衣草、包挂花朵" },
+  { id: "gray",   n: "浅灰", c: "#C8CACF", use: "常钩小猫、考拉耳朵" },
+  { id: "brown",  n: "深棕", c: "#614A3E", use: "常钩巧克力边、眼睛线" },
+  { id: "black",  n: "黑色", c: "#2D2F34", use: "常钩表情嘴巴、描边" }
+];
+
+function cMeta(id) { return COLORS.find((x) => x.id === id) || COLORS[0]; }
+function sumObj(obj) { return Object.values(obj).reduce((a, b) => a + b, 0); }
+function clampCart(cart, maxQ) {
+  let left = Math.max(0, maxQ);
+  const next = {};
+  for (const [k, v] of Object.entries(cart)) {
+    const take = Math.min(left, v);
+    if (take > 0) { next[k] = take; left -= take; }
+  }
+  return next;
+}
+
+let globalQuota = 6;
+let rowScrollMode = false;
+
+const st = {
+  // WF1: Holding bag (previously claimed skeins waiting for 3+ to ship) + newly claimable quota
+  w1: { savedBag: { milk: 1 }, pickNow: { red: 2, milk: 1 }, availLocal: 6 },
+  // WF2: Elastic scale + merged chips
+  w2: { cart: { milk: 2, red: 1 } },
+  // WF3: Tap -> dynamic number popover
+  w3: { cart: { milk: 3, tan: 1 }, popCid: null, tempQty: 1 },
+  // WF4: Expandable stepper rows
+  w4: { cart: { milk: 3, red: 1 }, page: 0 },
+  // WF5: Cross-page notification pill -> drawer
+  w5: { open: false, cart: { milk: 2, pink: 1 } },
+  // WF6: Left shelf + Right bag with "leave remainder" visibility
+  w6: { cart: { milk: 2, red: 1 } },
+  // WF7: Bulk same-color (3 or All N) vs Mix
+  w7: { mode: "bulk", bulkColor: "milk", bulkTake: 6, mixCart: { milk: 2, red: 1 } },
+  // WF8: Target quantity selector -> Zoomed swatch allocator
+  w8: { targetTake: 3, focusId: "milk", cart: { milk: 2, red: 1 } }
+};
+
+function flash(n, text) {
+  const el = document.getElementById(`msg${n}`);
+  if (!el) return;
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+/* Shared 2-state action button helper:
+   - >= 3 total: primary black button "立即寄出 X 团"
+   - 1..2 selected (when quota is 1 or 2): secondary solid button "先领这 X 团（暂存等满 3 团寄）"
+   - 0 selected: disabled hatched button */
+function renderActionBtn(wfNum, avail, used) {
+  if (used >= 3 && used <= avail) {
+    const rem = avail - used;
+    const remTxt = rem > 0 ? `（留 ${rem} 团下次领）` : "";
+    return `<button type="button" class="wf-cta" onclick="actSubmit(${wfNum}, ${avail}, ${used})">满 3 团了 · 免费寄出 ${used} 团${remTxt}</button>`;
+  }
+  if (avail >= 3 && used < 3) {
+    return `<button type="button" class="wf-cta disabled" onclick="flash(${wfNum},'请至少选满 3 团再寄出（还可再选 ${avail - used} 团）')">再选 ${3 - used} 团即可寄出（共可领 ${avail} 团）</button>`;
+  }
+  if (avail >= 1 && used >= 1) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="actPreClaim(${wfNum}, ${used}, ${avail})">先领这 ${used} 团记下（满 3 团自动寄）</button>`;
+  }
+  if (avail >= 1 && used === 0) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="flash(${wfNum},'请先在上面点选想要的颜色')">你有 ${avail} 团可领 · 先点上面选颜色</button>`;
+  }
+  return `<button type="button" class="wf-cta disabled" onclick="flash(${wfNum},'做单满 1 团就会提示你领取')">暂无可领（满 1 团即提示 · 满 3 团寄出）</button>`;
+}
+
+function actSubmit(n, avail, used) {
+  const rem = avail - used;
+  flash(n, rem > 0 ? `✓ 已安排寄出 ${used} 团！剩余 ${rem} 团继续留在账户可随时领` : `✓ 已安排寄出全部 ${used} 团！`);
+}
+function actPreClaim(n, used, avail) {
+  flash(n, `✓ 已领好这 ${used} 团并锁住颜色！再攒 ${3 - used} 团就给你寄出`);
+}
+
+/* ==================== WF-01: 随有随领 · 待寄暂存袋 ==================== */
+function render1() {
+  const avail = st.w1.availLocal;
+  st.w1.pickNow = clampCart(st.w1.pickNow, avail);
+  const savedCnt = sumObj(st.w1.savedBag);
+  const nowCnt = sumObj(st.w1.pickNow);
+  const totalIfClaim = savedCnt + nowCnt;
+  document.getElementById("top1").textContent = `新可领:${avail} | 袋内:${savedCnt}`;
+
+  const bagChips = Object.entries(st.w1.savedBag).map(([k, v]) => `<span class="wf-chip"><span class="wf-dot" style="width:11px;height:11px;background:${cMeta(k).c};"></span>${cMeta(k).n}×${v}</span>`).join(" ");
+
+  let btnHtml = "";
+  if (savedCnt >= 3 && nowCnt === 0) {
+    btnHtml = `<button type="button" class="wf-cta" onclick="st.w1.savedBag={};render1();flash(1,'✓ 袋内 ${savedCnt} 团已提交免费寄出！')">待寄袋已满 ${savedCnt} 团 · 立即寄出</button>`;
+  } else if (nowCnt > 0 && totalIfClaim >= 3) {
+    btnHtml = `<button type="button" class="wf-cta" onclick="claimAndShip1()">领入并立即寄出（共 ${totalIfClaim} 团）</button>`;
+  } else if (nowCnt > 0) {
+    btnHtml = `<button type="button" class="wf-cta secondary-cta" onclick="claimToBag1()">先领这 ${nowCnt} 团放进待寄袋（袋内将有 ${totalIfClaim}/3 团）</button>`;
+  } else if (avail > 0) {
+    btnHtml = `<button type="button" class="wf-cta secondary-cta" onclick="flash(1,'点上方颜色即可领取')">有 ${avail} 团可领 · 点颜色领进袋子</button>`;
+  } else {
+    btnHtml = `<button type="button" class="wf-cta disabled">待寄袋 ${savedCnt}/3 团（满 3 团寄出）</button>`;
+  }
+
+  document.getElementById("body1").innerHTML = `
+    <div class="wf-box" style="background:var(--fill-soft);">
+      <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:800;">
+        <span>我的待寄包裹袋（满 3 团寄出）</span>
+        <span>已存 ${savedCnt} 团</span>
+      </div>
+      <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;min-height:24px;align-items:center;">
+        ${bagChips || `<span style="font-size:11.5px;color:var(--mid);">袋子还是空的，有 1 团也能先领进来存着</span>`}
+        ${savedCnt > 0 ? `<button type="button" style="margin-left:auto;border:none;background:none;text-decoration:underline;font-size:11px;" onclick="st.w1.savedBag={};render1()">清空袋子</button>` : ""}
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:space-between;align-items:baseline;">
+      <span style="font-size:15px;font-weight:800;">${avail > 0 ? `新增可领：${avail} 团` : "当前无新增可领"}</span>
+      <span style="font-size:11.5px;color:var(--mid);">已挑 ${nowCnt}/${avail} 团</span>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px;">
+      ${COLORS.map((c) => {
+        const v = st.w1.pickNow[c.id] || 0;
+        return `
+          <button type="button" class="wf-btn ${v ? "sel" : ""}" style="min-height:46px;padding:3px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;" onclick="tapColor1('${c.id}')">
+            <span class="wf-dot" style="background:${c.c};border-color:${v ? "#FFF" : "var(--ink)"};"></span>
+            <span>${c.n}${v ? `×${v}` : ""}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+    ${nowCnt > 0 ? `<div style="font-size:11px;color:var(--mid);text-align:right;"><button type="button" style="border:none;background:none;text-decoration:underline;padding:0;font-size:11px;" onclick="st.w1.pickNow={};render1()">重选本次颜色</button></div>` : ""}
+
+    ${btnHtml}
+  `;
+}
+function tapColor1(cid) {
+  const avail = st.w1.availLocal;
+  if (avail <= 0) { flash(1, "当前没有新可领毛线"); return; }
+  const used = sumObj(st.w1.pickNow);
+  if (used >= avail) {
+    if (st.w1.pickNow[cid]) { delete st.w1.pickNow[cid]; render1(); return; }
+    flash(1, `本次最多可领 ${avail} 团，点已选色可取消`);
+    return;
+  }
+  st.w1.pickNow[cid] = (st.w1.pickNow[cid] || 0) + 1;
+  render1();
+}
+function claimToBag1() {
+  const nowCnt = sumObj(st.w1.pickNow);
+  for (const [k, v] of Object.entries(st.w1.pickNow)) {
+    st.w1.savedBag[k] = (st.w1.savedBag[k] || 0) + v;
+  }
+  st.w1.availLocal = Math.max(0, st.w1.availLocal - nowCnt);
+  st.w1.pickNow = {};
+  render1();
+  flash(1, `✓ 已领进待寄袋！袋里共 ${sumObj(st.w1.savedBag)} 团`);
+}
+function claimAndShip1() {
+  const tot = sumObj(st.w1.savedBag) + sumObj(st.w1.pickNow);
+  const nowCnt = sumObj(st.w1.pickNow);
+  st.w1.availLocal = Math.max(0, st.w1.availLocal - nowCnt);
+  st.w1.savedBag = {};
+  st.w1.pickNow = {};
+  render1();
+  flash(1, `✓ 已合并寄出共 ${tot} 团毛线！`);
+}
+
+/* ==================== WF-02: 弹性水位刻度 + 合并胶囊篮 ==================== */
+function render2() {
+  const q = globalQuota;
+  st.w2.cart = clampCart(st.w2.cart, q);
+  const used = sumObj(st.w2.cart);
+  document.getElementById("top2").textContent = `已选 ${used}/${q} 团`;
+
+  const maxScale = Math.max(3, q);
+  const pct = maxScale > 0 ? Math.min(100, Math.round((used / maxScale) * 100)) : 0;
+  const line3Pct = Math.round((3 / maxScale) * 100);
+  const chips = Object.entries(st.w2.cart).map(([cid, cnt]) => {
+    const c = cMeta(cid);
+    return `<button type="button" class="wf-chip" onclick="decCart('w2','${cid}',render2)"><span class="wf-dot" style="width:12px;height:12px;background:${c.c};"></span><span>${c.n} ×${cnt}</span><span style="margin-left:2px;">−</span></button>`;
+  }).join("");
+
+  document.getElementById("body2").innerHTML = `
+    <div class="wf-box">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;">
+        <span style="font-size:17px;font-weight:800;">${q > 0 ? `有 ${q} 团毛线可领` : "暂无可领毛线"}</span>
+        <span style="font-size:12px;font-weight:700;">已选 ${used} 团</span>
+      </div>
+      <div style="position:relative;height:14px;border:1.5px solid var(--ink);background:var(--fill-soft);margin:8px 0 14px;">
+        <div style="height:100%;width:${pct}%;background:var(--ink);transition:width 140ms ease;"></div>
+        <div style="position:absolute;left:${line3Pct}%;top:-4px;bottom:-14px;border-left:2px dashed var(--ink);">
+          <span style="position:absolute;top:15px;left:-26px;font-size:10px;font-weight:800;white-space:nowrap;">▲3团起寄</span>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;min-height:26px;align-items:center;">
+        ${chips || `<span style="font-size:11.5px;color:var(--mid);">点下方颜色加团数（点胶囊减 1 团，超 3 团不爆格）</span>`}
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;">
+      ${COLORS.map((c) => {
+        const cnt = st.w2.cart[c.id] || 0;
+        return `
+          <button type="button" class="wf-btn ${cnt ? "sel" : ""}" style="min-height:50px;padding:4px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;" onclick="incCart('w2','${c.id}',2,render2)">
+            <span class="wf-dot" style="background:${c.c};border-color:${cnt ? "#FFF" : "var(--ink)"};"></span>
+            <span>${c.n}${cnt ? `×${cnt}` : ""}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+
+    ${renderActionBtn(2, q, used)}
+  `;
+}
+
+function incCart(key, cid, wfNum, rerender) {
+  if (globalQuota <= 0) { flash(wfNum, "暂时没有可领毛线"); return; }
+  const used = sumObj(st[key].cart);
+  if (used >= globalQuota) {
+    flash(wfNum, `最多可领 ${globalQuota} 团，先减掉再换`);
+    return;
+  }
+  st[key].cart[cid] = (st[key].cart[cid] || 0) + 1;
+  rerender();
+}
+function decCart(key, cid, rerender) {
+  if (!st[key].cart[cid]) return;
+  st[key].cart[cid] -= 1;
+  if (st[key].cart[cid] <= 0) delete st[key].cart[cid];
+  rerender();
+}
+
+/* ==================== WF-03: 点色弹动态数量器（兼容 1~10+ 团） ==================== */
+function render3() {
+  const q = globalQuota;
+  st.w3.cart = clampCart(st.w3.cart, q);
+  const used = sumObj(st.w3.cart);
+  document.getElementById("top3").textContent = `已选 ${used}/${q} 团`;
+
+  document.getElementById("body3").innerHTML = `
+    <div class="wf-box" style="display:flex;align-items:center;justify-content:space-between;">
+      <div>
+        <div style="font-size:17px;font-weight:800;">${q > 0 ? `有 ${q} 团毛线可领` : "暂无可领毛线"}</div>
+        <div style="font-size:11.5px;color:var(--mid);">还剩 ${q - used} 团可选 · 点颜色直接定几团</div>
+      </div>
+      ${used > 0 ? `<button type="button" class="wf-btn" onclick="st.w3.cart={};render3()">清空</button>` : ""}
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:7px;flex:1;align-content:start;">
+      ${COLORS.map((c) => {
+        const cnt = st.w3.cart[c.id] || 0;
+        return `
+          <button type="button" class="wf-btn ${cnt ? "sel" : ""}" style="min-height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;" onclick="openPop3('${c.id}')">
+            <span class="wf-dot" style="background:${c.c};border-color:${cnt ? "#FFF" : "var(--ink)"};"></span>
+            <span>${c.n}${cnt ? ` ×${cnt}` : ""}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+
+    ${renderActionBtn(3, q, used)}
+  `;
+}
+
+function openPop3(cid) {
+  if (globalQuota <= 0) { flash(3, "暂时没有可领毛线"); return; }
+  st.w3.popCid = cid;
+  const cur = st.w3.cart[cid] || 0;
+  const other = sumObj(st.w3.cart) - cur;
+  const maxForThis = globalQuota - other;
+  st.w3.tempQty = cur > 0 ? cur : Math.min(1, maxForThis);
+  paintPop3();
+  document.getElementById("pop3")?.classList.add("open");
+}
+function paintPop3() {
+  const cid = st.w3.popCid;
+  const c = cMeta(cid);
+  const cur = st.w3.cart[cid] || 0;
+  const other = sumObj(st.w3.cart) - cur;
+  const maxForThis = globalQuota - other;
+  const tq = st.w3.tempQty;
+  const quickNums = [...new Set([0, 1, 2, 3, maxForThis])].filter((n) => n >= 0 && n <= maxForThis).sort((a, b) => a - b);
+
+  document.getElementById("pop3").innerHTML = `
+    <div class="wf-pop-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <span style="display:inline-flex;align-items:center;gap:7px;font-size:16px;font-weight:800;">
+          <span class="wf-dot" style="width:18px;height:18px;background:${c.c};"></span>
+          <span>「${c.n}」领几团？</span>
+        </span>
+        <span style="font-size:11.5px;color:var(--mid);">最多可选 ${maxForThis} 团</span>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:center;gap:12px;padding:6px 0;background:var(--fill-soft);border:1px solid var(--line-soft);">
+        <button type="button" class="wf-btn" style="min-width:42px;min-height:38px;font-size:16px;" onclick="st.w3.tempQty=Math.max(0,st.w3.tempQty-1);paintPop3()">−</button>
+        <span style="font-size:18px;font-weight:800;min-width:64px;text-align:center;">${tq} 团</span>
+        <button type="button" class="wf-btn" style="min-width:42px;min-height:38px;font-size:16px;" onclick="st.w3.tempQty=Math.min(${maxForThis},st.w3.tempQty+1);paintPop3()">+</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        ${quickNums.map((n) => `
+          <button type="button" class="wf-btn ${tq === n ? "sel" : ""}" style="flex:1;min-width:62px;" onclick="setQty3('${cid}',${n})">
+            ${n === 0 ? "不要" : n === maxForThis && n > 3 ? `全要(${n}团)` : `${n}团`}
+          </button>
+        `).join("")}
+      </div>
+      <button type="button" class="wf-cta" style="min-height:40px;" onclick="setQty3('${cid}',${tq})">确定选 ${tq} 团</button>
+    </div>
+  `;
+}
+function closePop3() { document.getElementById("pop3")?.classList.remove("open"); }
+function setQty3(cid, n) {
+  if (n <= 0) delete st.w3.cart[cid];
+  else st.w3.cart[cid] = n;
+  closePop3();
+  render3();
+}
+
+/* ==================== WF-04: 单列进货清单（按需展开 − N +，不封顶） ==================== */
+function render4() {
+  const q = globalQuota;
+  st.w4.cart = clampCart(st.w4.cart, q);
+  const used = sumObj(st.w4.cart);
+  document.getElementById("top4").textContent = `已选 ${used}/${q} 团`;
+
+  const slice = st.w4.page === 0 ? COLORS.slice(0, 6) : COLORS.slice(6, 12);
+
+  document.getElementById("body4").innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1.5px solid var(--ink);padding-bottom:6px;">
+      <span style="font-size:15px;font-weight:800;">${q > 0 ? `有 ${q} 团可领（还剩 ${q - used} 团）` : "可领 0 团"}</span>
+      <button type="button" class="wf-btn" style="padding:3px 8px;font-size:11.5px;" onclick="st.w4.page=st.w4.page?0:1;render4()">
+        ${st.w4.page === 0 ? "其余6色 →" : "← 常用6色"}
+      </button>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px;flex:1;">
+      ${slice.map((c) => {
+        const cur = st.w4.cart[c.id] || 0;
+        return `
+          <div class="wf-box" style="padding:6px 9px;display:flex;align-items:center;justify-content:space-between;background:${cur ? "var(--fill-sel)" : "#FFF"};">
+            <span style="display:inline-flex;align-items:center;gap:7px;font-size:14px;font-weight:700;">
+              <span class="wf-dot" style="background:${c.c};"></span>
+              <span>${c.n}</span>
+            </span>
+            ${cur === 0
+              ? `<button type="button" class="wf-btn" style="min-height:34px;padding:0 12px;" onclick="incCart('w4','${c.id}',4,render4)">+ 领这色</button>`
+              : `<span style="display:inline-flex;align-items:center;gap:6px;">
+                   <button type="button" class="wf-btn" style="min-width:34px;min-height:34px;padding:0;" onclick="decCart('w4','${c.id}',render4)">−</button>
+                   <span style="min-width:36px;text-align:center;font-weight:800;font-size:13.5px;">${cur}团</span>
+                   <button type="button" class="wf-btn sel" style="min-width:34px;min-height:34px;padding:0;" onclick="incCart('w4','${c.id}',4,render4)">+</button>
+                 </span>`
+            }
+          </div>
+        `;
+      }).join("")}
+    </div>
+
+    ${renderActionBtn(4, q, used)}
+  `;
+}
+
+/* ==================== WF-05: 跨页常驻提示胶囊 → 半屏抽屉 ==================== */
+function render5() {
+  const q = globalQuota;
+  st.w5.cart = clampCart(st.w5.cart, q);
+  const used = sumObj(st.w5.cart);
+  document.getElementById("top5").textContent = q > 0 ? `提示:可领${q}团` : "0团静默";
+
+  document.getElementById("body5").innerHTML = `
+    ${q >= 1 ? `
+      <button type="button" class="wf-box" style="border-width:2px;background:var(--fill-sel);display:flex;align-items:center;justify-content:space-between;width:100%;text-align:left;" onclick="st.w5.open=true;render5()">
+        <div>
+          <div style="font-size:14.5px;font-weight:800;">你有 ${q} 团免费毛线可领！</div>
+          <div style="font-size:11.5px;color:var(--mid);margin-top:2px;">${q >= 3 ? "已满 3 团起寄线，点此挑色直接寄给你" : `现在可先挑好这 ${q} 团颜色，满 3 团就寄`}</div>
+        </div>
+        <span class="wf-btn sel" style="flex-shrink:0;">去领取 →</span>
+      </button>
+    ` : `
+      <div class="wf-dash" style="font-size:12px;color:var(--mid);text-align:center;">
+        （0 团时干活页顶部完全静默不打扰；一旦够 1 团立刻弹出上方领线横幅！）
+      </div>
+    `}
+
+    <div class="wf-dash" style="flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:8px;color:var(--mid);">
+      <div style="font-size:14px;font-weight:800;color:var(--ink);">[ 干活页主屏：当前钩织订单卡 ]</div>
+      <div style="font-size:12px;max-width:236px;line-height:1.5;">
+        解决“织女平时想不起点领毛线页”：<b>只要有 1 团立刻在干活页顶上提醒可领</b>；如果攒到 6 团、10 团更是醒目提示“可寄出”。
+      </div>
+      ${q > 0 ? `<button type="button" class="wf-btn" onclick="st.w5.open=true;render5()">点开领线抽屉看看 →</button>` : ""}
+    </div>
+  `;
+
+  const drw = document.getElementById("drawer5");
+  drw.classList.toggle("open", st.w5.open);
+  if (st.w5.open) {
+    drw.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1.5px solid var(--ink);padding-bottom:6px;">
+        <span style="font-size:16px;font-weight:800;">领毛线（已选 ${used} / 可领 ${q} 团）</span>
+        <button type="button" class="wf-btn" onclick="st.w5.open=false;render5()">收起 ×</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;">
+        ${COLORS.map((c) => {
+          const cnt = st.w5.cart[c.id] || 0;
+          return `
+            <button type="button" class="wf-btn ${cnt ? "sel" : ""}" style="min-height:48px;padding:3px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;" onclick="incCart('w5','${c.id}',5,render5)">
+              <span class="wf-dot" style="background:${c.c};border-color:${cnt ? "#FFF" : "var(--ink)"};"></span>
+              <span>${c.n}${cnt ? `×${cnt}` : ""}</span>
+            </button>
+          `;
+        }).join("")}
+      </div>
+      ${used > 0 ? `<div style="display:flex;justify-content:space-between;font-size:12px;"><span>点颜色累加团数</span><button type="button" style="border:none;background:none;text-decoration:underline;padding:0;" onclick="st.w5.cart={};render5()">清空重选</button></div>` : ""}
+      ${renderActionBtn(5, q, used)}
+    `;
+  }
+}
+
+/* ==================== WF-06: 左架点色 + 右袋分批留存对照 ==================== */
+function render6() {
+  const q = globalQuota;
+  st.w6.cart = clampCart(st.w6.cart, q);
+  const used = sumObj(st.w6.cart);
+  const remain = Math.max(0, q - used);
+  document.getElementById("top6").textContent = `装袋 ${used} | 留 ${remain}`;
+
+  const entries = Object.entries(st.w6.cart);
+
+  document.getElementById("body6").innerHTML = `
+    <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:8px;flex:1;min-height:0;">
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <div style="font-size:12.5px;font-weight:800;">可领共 ${q} 团 · 点色入袋</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+          ${COLORS.map((c) => `
+            <button type="button" class="wf-btn" style="min-height:36px;padding:2px 4px;display:flex;align-items:center;gap:4px;font-size:12px;" onclick="incCart('w6','${c.id}',6,render6)">
+              <span class="wf-dot" style="width:13px;height:13px;background:${c.c};"></span><span>${c.n}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+
+      <div class="wf-box" style="background:var(--fill-soft);display:flex;flex-direction:column;justify-content:space-between;padding:8px;">
+        <div>
+          <div style="font-size:12px;font-weight:800;border-bottom:1px solid var(--ink);padding-bottom:4px;">本次装袋：${used} 团</div>
+          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">
+            ${entries.length === 0 ? `<div class="wf-dash" style="text-align:center;font-size:11px;padding:14px 4px;">点左架往袋里装</div>` : entries.slice(0, 5).map(([cid, cnt]) => `
+              <div class="wf-box" style="padding:4px 6px;display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:700;">
+                <span>${cMeta(cid).n}×${cnt}</span>
+                <button type="button" class="wf-btn" style="padding:0 6px;" onclick="decCart('w6','${cid}',render6)">−</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+        <div style="border-top:1.5px dashed var(--ink);padding-top:6px;font-size:11px;line-height:1.4;">
+          <div>起寄门槛：<b>${used >= 3 ? "✓ 已满3团" : `差 ${3 - used} 团`}</b></div>
+          <div style="color:var(--mid);">剩余留存：<b>${remain} 团</b></div>
+        </div>
+      </div>
+    </div>
+
+    ${renderActionBtn(6, q, used)}
+  `;
+}
+
+/* ==================== WF-07: 底色整拿（可领3团或全领N团）vs 自选混拼 ==================== */
+function render7() {
+  const q = globalQuota;
+  if (st.w7.bulkTake > q || st.w7.bulkTake === 0) st.w7.bulkTake = q;
+  st.w7.mixCart = clampCart(st.w7.mixCart, q);
+  const used = st.w7.mode === "bulk" ? (q > 0 ? st.w7.bulkTake : 0) : sumObj(st.w7.mixCart);
+  document.getElementById("top7").textContent = `可领:${q}团`;
+
+  const bulkChoices = [...new Set([3, q])].filter((n) => n >= 1 && n <= q).sort((a, b) => a - b);
+
+  document.getElementById("body7").innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:baseline;">
+      <span style="font-size:17px;font-weight:800;">${q > 0 ? `你有 ${q} 团毛线可领` : "暂无可领毛线"}</span>
+      <span style="font-size:11.5px;color:var(--mid);">满 3 团寄出</span>
+    </div>
+
+    <div class="wf-box" style="border-width:${st.w7.mode === "bulk" ? "2px" : "1px"};background:${st.w7.mode === "bulk" ? "var(--fill-sel)" : "#FFF"};">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <span style="font-size:12.5px;font-weight:800;">A. 同一种常用色整拿</span>
+        ${q > 3 ? `<span style="display:inline-flex;gap:4px;">
+          ${bulkChoices.map((n) => `<button type="button" class="wf-btn ${st.w7.mode==='bulk'&&st.w7.bulkTake===n?'sel':''}" style="padding:2px 6px;font-size:11px;" onclick="st.w7.mode='bulk';st.w7.bulkTake=${n};render7()">${n===q?`全拿${q}团`:`先拿${n}团`}</button>`).join("")}
+        </span>` : ""}
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px;">
+        ${["milk", "cream", "tan", "red"].map((cid) => {
+          const c = cMeta(cid);
+          const sel = st.w7.mode === "bulk" && st.w7.bulkColor === cid && q > 0;
+          return `
+            <button type="button" class="wf-btn ${sel ? "sel" : ""}" style="min-height:44px;padding:3px;display:flex;flex-direction:column;align-items:center;gap:2px;" onclick="st.w7.mode='bulk';st.w7.bulkColor='${cid}';if(!st.w7.bulkTake)st.w7.bulkTake=${q};render7()">
+              <span class="wf-dot" style="background:${c.c};border-color:${sel ? "#FFF" : "var(--ink)"};"></span>
+              <span>${c.n}${q > 0 ? `×${st.w7.bulkTake}` : ""}</span>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    </div>
+
+    <div class="wf-box" style="border-width:${st.w7.mode === "mix" ? "2px" : "1px"};flex:1;display:flex;flex-direction:column;justify-content:space-between;">
+      <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:800;margin-bottom:4px;">
+        <span>B. 多种颜色自由混拼（点一下 +1）</span>
+        <span>${sumObj(st.w7.mixCart)}/${q} 团 ${sumObj(st.w7.mixCart)>0?`<button type="button" style="border:none;background:none;text-decoration:underline;font-size:11px;padding:0;" onclick="st.w7.mixCart={};render7()">清空</button>`:""}</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;">
+        ${COLORS.map((c) => {
+          const cnt = st.w7.mixCart[c.id] || 0;
+          const sel = st.w7.mode === "mix" && cnt > 0;
+          return `
+            <button type="button" class="wf-btn ${sel ? "sel" : ""}" style="min-height:33px;padding:2px;font-size:11.5px;" onclick="st.w7.mode='mix';incCart('w7_mix','${c.id}',7,render7)">
+              ${c.n}${cnt ? `×${cnt}` : ""}
+            </button>
+          `;
+        }).join("")}
+      </div>
+    </div>
+
+    ${renderActionBtn(7, q, used)}
+  `;
+}
+// bridge for w7 mixCart
+st.w7_mix = { get cart() { return st.w7.mixCart; }, set cart(v) { st.w7.mixCart = v; } };
+
+/* ==================== WF-08: 先定领几团 → 大色卡放大镜配数 ==================== */
+function render8() {
+  const q = globalQuota;
+  if (q === 0) st.w8.targetTake = 0;
+  else if (q < 3) st.w8.targetTake = q;
+  else if (st.w8.targetTake < 3 || st.w8.targetTake > q) st.w8.targetTake = Math.min(q, Math.max(3, st.w8.targetTake || 3));
+
+  st.w8.cart = clampCart(st.w8.cart, st.w8.targetTake);
+  const used = sumObj(st.w8.cart);
+  const focus = cMeta(st.w8.focusId);
+  const curQty = st.w8.cart[focus.id] || 0;
+  document.getElementById("top8").textContent = `配色 ${used}/${st.w8.targetTake}`;
+
+  const takeOptions = q >= 3 ? [...new Set([3, Math.min(q, 4), q])].sort((a, b) => a - b) : (q > 0 ? [q] : []);
+  const summaryStr = Object.entries(st.w8.cart).map(([k, v]) => `${cMeta(k).n}×${v}`).join("、") || "还未选色";
+
+  document.getElementById("body8").innerHTML = `
+    <div class="wf-box" style="padding:7px 9px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span style="font-size:13px;font-weight:800;">${q > 0 ? `共可领 ${q} 团 · 这次领几团？` : "暂无可领毛线"}</span>
+        <span style="display:inline-flex;gap:4px;">
+          ${takeOptions.map((n) => `
+            <button type="button" class="wf-btn ${st.w8.targetTake === n ? "sel" : ""}" style="padding:3px 7px;font-size:11.5px;" onclick="st.w8.targetTake=${n};render8()">
+              ${n === q && q > 3 ? `全领${q}团` : `${n}团`}
+            </button>
+          `).join("")}
+        </span>
+      </div>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:4px;">
+      ${COLORS.map((c) => `
+        <button type="button" style="height:30px;border-radius:5px;background:${st.w8.focusId === c.id ? "var(--ink)" : "#FFF"};border:1.5px solid var(--ink);display:flex;align-items:center;justify-content:center;position:relative;" onclick="st.w8.focusId='${c.id}';render8()">
+          <span class="wf-dot" style="width:13px;height:13px;background:${c.c};border-color:${st.w8.focusId === c.id ? "#FFF" : "var(--ink)"};"></span>
+          ${st.w8.cart[c.id] ? `<span style="position:absolute;top:-5px;right:-4px;background:var(--ink);color:#FFF;font-size:10px;padding:0 4px;border-radius:99px;">${st.w8.cart[c.id]}</span>` : ""}
+        </button>
+      `).join("")}
+    </div>
+
+    <div class="wf-box" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;">
+      <span class="wf-dot" style="width:52px;height:52px;background:${focus.c};border-width:2px;"></span>
+      <div style="font-size:20px;font-weight:800;">${focus.n}</div>
+      <div style="font-size:12px;color:var(--mid);">${focus.use}</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:2px;">
+        <button type="button" class="wf-btn" style="min-width:46px;min-height:40px;font-size:17px;" onclick="stepFocus8(-1)">−</button>
+        <span style="font-size:17px;font-weight:800;min-width:58px;">${curQty} 团</span>
+        <button type="button" class="wf-btn sel" style="min-width:74px;min-height:40px;font-size:14px;" onclick="stepFocus8(1)">+ 加 1 团</button>
+      </div>
+    </div>
+
+    <div class="wf-dash" style="padding:6px 9px;font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">已分 ${used}/${st.w8.targetTake} 团：<b>${summaryStr}</b></span>
+      ${used > 0 ? `<button type="button" style="border:none;background:none;text-decoration:underline;font-size:11.5px;padding:0;flex-shrink:0;" onclick="st.w8.cart={};render8()">清空</button>` : ""}
+    </div>
+
+    ${renderActionBtn(8, q, used)}
+  `;
+}
+function stepFocus8(delta) {
+  const id = st.w8.focusId;
+  const cur = st.w8.cart[id] || 0;
+  if (delta > 0) {
+    if (sumObj(st.w8.cart) >= st.w8.targetTake) {
+      flash(8, st.w8.targetTake > 0 ? `已配满本次要领的 ${st.w8.targetTake} 团（上面可改总团数）` : "当前可领 0 团");
+      return;
+    }
+    st.w8.cart[id] = cur + 1;
+  } else if (cur > 0) {
+    st.w8.cart[id] = cur - 1;
+    if (st.w8.cart[id] <= 0) delete st.w8.cart[id];
+  }
+  render8();
+}
+
+/* ==================== Global Controls ==================== */
+function renderAll() {
+  render1(); render2(); render3(); render4();
+  render5(); render6(); render7(); render8();
+}
+
+function setGlobalQuota(q) {
+  globalQuota = q;
+  document.querySelectorAll("[data-q]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.q) === q);
+  });
+  st.w1.availLocal = q;
+  if (q === 1) {
+    st.w1.savedBag = { milk: 1 };
+    st.w1.pickNow = { red: 1 };
+    st.w2.cart = { milk: 1 };
+    st.w3.cart = { milk: 1 };
+    st.w4.cart = { milk: 1 };
+    st.w5.cart = { milk: 1 };
+    st.w6.cart = { milk: 1 };
+    st.w7.bulkTake = 1; st.w7.mixCart = { milk: 1 };
+    st.w8.targetTake = 1; st.w8.cart = { milk: 1 };
+  } else if (q >= 3) {
+    st.w1.savedBag = { milk: 1 };
+    st.w1.pickNow = { red: 2 };
+    st.w2.cart = { milk: 2, red: 1 };
+    st.w3.cart = { milk: Math.min(3, q), tan: q > 3 ? 1 : 0 };
+    if (!st.w3.cart.tan) delete st.w3.cart.tan;
+    st.w4.cart = { milk: 2, red: 1 };
+    st.w5.cart = { milk: 2, pink: 1 };
+    st.w6.cart = { milk: 2, red: 1 };
+    st.w7.bulkTake = q; st.w7.mixCart = { milk: 2, red: 1 };
+    st.w8.targetTake = q > 4 ? 4 : q;
+    st.w8.cart = { milk: 2, red: 1 };
+  }
+  closePop3();
+  renderAll();
+}
+
+function resetAllWireframes() {
+  st.w5.open = false;
+  setGlobalQuota(6);
+}
+
+function fitBoardScale() {
+  const board = document.getElementById("board");
+  if (!board) return;
+  if (rowScrollMode) {
+    board.style.zoom = "1";
+    return;
+  }
+  const targetW = 4 * 330 + 3 * 16 + 36;
+  const z = Math.min(1, Math.max(0.56, +((window.innerWidth - 16) / targetW).toFixed(3)));
+  board.style.zoom = String(z);
+}
+
+function toggleBoardMode() {
+  rowScrollMode = !rowScrollMode;
+  document.body.classList.toggle("row-scroll", rowScrollMode);
+  fitBoardScale();
+}
+
+window.addEventListener("resize", fitBoardScale);
+setGlobalQuota(6);
+fitBoardScale();
+</script>
+</body>
+</html>

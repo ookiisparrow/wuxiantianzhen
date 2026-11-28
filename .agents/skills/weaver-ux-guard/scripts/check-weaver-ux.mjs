@@ -69,13 +69,75 @@ if (!/--font-body:\s*17px/i.test(cssNoComments) || !/--font-h1:\s*22px/i.test(cs
   failures.push("STATIC_WEUI_TOKENS: Missing WeUI font scale tokens (--font-h1: 22px, --font-body: 17px).");
 }
 
-/* Rule 7 ("四不出现" Copy Leak Guard): scan weaver-facing UI surface only (exclude reviewer sidebar & reviewer script) */
-const weaverFacingSrc = srcNoComments
+const ctaBlocks = [...cssNoComments.matchAll(/\.screen-cta\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+if (ctaBlocks && !/flex-shrink\s*:\s*0\b/i.test(ctaBlocks)) {
+  failures.push(
+    "STATIC_FLEX_SHRINK_CTA: '.screen-cta' must declare 'flex-shrink: 0' so short viewports never crush primary buttons below 48px."
+  );
+}
+
+/* Rule 7 ("四不出现" Copy Leak Guard): scan weaver-facing UI surface only (exclude reviewer sidebar & reviewer script BEFORE stripping block comments) */
+const weaverFacingRaw = src
+  .replace(/<!--[\s\S]*?-->/g, "")
   .replace(/<aside[^>]*class=["'][^"']*reviewer[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "")
-  .replace(/function\s+renderReviewer\s*\([\s\S]*?(?=\n\/\*|\nfunction\s+(?!renderReviewer))/g, "")
-  .replace(/\/\*\s*Reviewer Simulators[\s\S]*$/g, "")
+  .replace(/\/\*\s*Reviewer Simulators[\s\S]*?(?=<\/script>|$)/g, "");
+
+const weaverFacingSrc = weaverFacingRaw
+  .replace(/\/\*[\s\S]*?\*\//g, "")
+  .replace(/function\s+renderReviewer\s*\([\s\S]*?(?=\nfunction\s+(?!renderReviewer))/g, "")
+  .replace(/function\s+switchScreenFromRev\s*\([\s\S]*?(?=\nfunction\s+(?!switchScreenFromRev))/g, "")
   .replace(/const\s+SCREENS\s*=\s*\[[\s\S]*?\];/g, "")
   .replace(/const\s+POOL_MODES\s*=\s*\[[\s\S]*?\];/g, "");
+
+const simLeakMatch = weaverFacingSrc.match(/\bsim[A-Z]\w*\s*\(/g);
+if (simLeakMatch) {
+  failures.push(
+    `STATIC_SIM_LEAK_IN_UI: Found reviewer simulator call(s) leaked into weaver-facing UI: ${[...new Set(simLeakMatch)].join(", ")}`
+  );
+}
+
+if (/Escape[\s\S]{0,180}?document\.querySelector\(\s*["'][^"']*\.open/.test(weaverFacingSrc)) {
+  failures.push(
+    "STATIC_OVERLAY_TOP_CLOSE: Escape handler uses document.querySelector('.open') which closes the first DOM overlay instead of the topmost open layer; use an explicit stack or [...document.querySelectorAll(...)].pop()."
+  );
+}
+
+/* Dead Screen Route Guard: ensure every declared screen in SCREENS is reachable from weaver-facing UI */
+const screensDeclMatch = srcNoComments.match(/const\s+SCREENS\s*=\s*\[([\s\S]*?)\];/);
+if (screensDeclMatch) {
+  const declaredIds = [...screensDeclMatch[1].matchAll(/\bid\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+  const entryIds = new Set();
+  if (declaredIds[0]) entryIds.add(declaredIds[0]);
+  const initViewMatch = weaverFacingSrc.match(/\bview\s*:\s*["']([^"']+)["']/);
+  if (initViewMatch) entryIds.add(initViewMatch[1]);
+  const rootTabsMatch = weaverFacingSrc.match(/const\s+ROOT_TABS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
+  if (rootTabsMatch) {
+    for (const m of rootTabsMatch[1].matchAll(/["']([^"']+)["']/g)) entryIds.add(m[1]);
+  }
+
+  // Strip top-level helper functions in weaverFacingSrc that have zero call sites outside their own declaration
+  let reachableSrc = weaverFacingSrc.replace(
+    /\nfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[\s\S]*?\n\}/g,
+    (block, fnName) => {
+      const calls = weaverFacingSrc.match(new RegExp(`\\b${fnName}\\s*\\(`, "g")) || [];
+      return calls.length <= 1 ? "\n" : block;
+    }
+  );
+  reachableSrc = reachableSrc
+    .replace(/const\s+titles\s*=\s*\{[\s\S]*?\};/g, "")
+    .replace(/const\s+prev\s*=\s*\{[\s\S]*?\}\s*\[[^\]]+\];/g, "")
+    .replace(/(?:state\.view|\bv)\s*[!=]==\s*["'][^"']+["']/g, "");
+
+  const deadScreens = declaredIds.filter((id) => {
+    if (entryIds.has(id)) return false;
+    return !new RegExp(`["']${id}["']`).test(reachableSrc);
+  });
+  if (deadScreens.length > 0) {
+    failures.push(
+      `STATIC_DEAD_SCREEN_ROUTE: Declared screen(s) unreachable from weaver UI (only accessible via reviewer): ${deadScreens.join(", ")}`
+    );
+  }
+}
 
 const FORBIDDEN_WEAVER_COPY = [
   "防盗图",
@@ -109,7 +171,18 @@ const FORBIDDEN_WEAVER_COPY = [
   "免费配线",
   "随时退押",
   "正式开单",
-  "新名额"
+  "新名额",
+  "回报完成",
+  "袋码",
+  "兜底",
+  "封签",
+  "比对卡",
+  "不扣分",
+  "保持常亮中",
+  "识别码号",
+  "用现货发",
+  "期望上门",
+  "核对余线"
 ];
 
 const leakedTerms = FORBIDDEN_WEAVER_COPY.filter((term) => weaverFacingSrc.includes(term));
@@ -125,8 +198,9 @@ console.log(`[weaver-ux-guard] Static check scanned ${path.relative(process.cwd(
 if (runBrowser) {
   const egoBin = "/Users/sparrow/.local/bin/ego-browser";
   const fileUrl = `file://${absTarget}`;
+  const spaceName = `weaver-ux-guard-${Date.now()}`;
   const browserScript = `
-const task = await taskSpace("weaver-ux-guard audit");
+const task = await taskSpace(${JSON.stringify(spaceName)});
 const page = task.page("p1");
 await page.goto(${JSON.stringify(fileUrl)});
 
@@ -149,7 +223,6 @@ for (const vp of viewports) {
   });
 
   const vpRes = await page.evaluate((vpLabel) => {
-    // Disable transitions during synchronous DOM measurement so settled colors & geometry are read accurately
     let noAnim = document.getElementById("__ux_guard_no_anim");
     if (!noAnim) {
       noAnim = document.createElement("style");
@@ -160,72 +233,126 @@ for (const vp of viewports) {
     const cv = document.createElement("canvas");
     cv.width = 1; cv.height = 1;
     const ctx = cv.getContext("2d", { willReadFrequently: true });
-    const toRgb = (c) => {
+    const parseRgba = (c) => {
       ctx.clearRect(0, 0, 1, 1);
-      ctx.fillStyle = "#000";
+      ctx.fillStyle = "rgba(0,0,0,0)";
       ctx.fillStyle = c;
       ctx.fillRect(0, 0, 1, 1);
       const d = ctx.getImageData(0, 0, 1, 1).data;
-      return [d[0], d[1], d[2]];
+      return [d[0], d[1], d[2], d[3] / 255];
+    };
+    const composite = (fg, bg) => {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a))
+      ];
     };
     const lum = ([r, g, b]) => {
       const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
       return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
     };
-    const contrast = (a, b) => {
-      const l1 = lum(toRgb(a)), l2 = lum(toRgb(b));
+    const ratioRgb = (rgb1, rgb2) => {
+      const l1 = lum(rgb1), l2 = lum(rgb2);
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const resolveBgRgb = (el) => {
+      const layers = [];
+      let cur = el;
+      while (cur && cur !== document.documentElement) {
+        const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+        if (bg[3] > 0) {
+          layers.push(bg);
+          if (bg[3] >= 0.999) break;
+        }
+        cur = cur.parentElement;
+      }
+      let base = [245, 246, 248];
+      for (let i = layers.length - 1; i >= 0; i--) base = composite(layers[i], base);
+      return base;
+    };
+    const effectiveOpacity = (el, root) => {
+      let op = 1;
+      let cur = el;
+      while (cur && cur !== root.parentElement) {
+        op *= parseFloat(getComputedStyle(cur).opacity || "1");
+        cur = cur.parentElement;
+      }
+      return op;
     };
 
     const overflows = [];
     const fonts = new Set();
     const smallTargets = [];
+    const lowContrast = [];
     const btnTops = new Set();
-    let ctaContrast = 99;
+    const hasFixedNextBtn = Boolean(document.getElementById("nextBtn"));
 
     for (const s of SCREENS) {
-      jump(s.id, "instant");
+      if (typeof jump === "function") jump(s.id, "instant");
+      else if (typeof switchScreenFromRev === "function") switchScreenFromRev(s.id);
       const scr = document.getElementById("screen");
       const vOv = Math.round(scr.scrollHeight - scr.clientHeight);
       const hOv = Math.round(scr.scrollWidth - scr.clientWidth);
       if (vOv > 0 || hOv > 0) overflows.push(\`\${vpLabel}:\${s.id}(v=\${vOv},h=\${hOv})\`);
 
       const btnEl = document.getElementById("nextBtn");
-      btnTops.add(Math.round(btnEl.getBoundingClientRect().top));
-      if (!btnEl.disabled) {
-        const cs = getComputedStyle(btnEl);
-        ctaContrast = Math.min(ctaContrast, Math.round(contrast(cs.color, cs.backgroundColor) * 100) / 100);
+      if (btnEl) {
+        btnTops.add(Math.round(btnEl.getBoundingClientRect().top));
+        if (!btnEl.disabled) {
+          const cs = getComputedStyle(btnEl);
+          const fg = parseRgba(cs.color);
+          const bg = resolveBgRgb(btnEl);
+          const cVal = Math.round(ratioRgb(composite(fg, bg), bg) * 100) / 100;
+          if (cVal < 4.5) lowContrast.push(\`\${vpLabel}:\${s.id}:#nextBtn(\${cVal}:1)\`);
+        }
       }
 
       [...scr.querySelectorAll("*")].forEach((el) => {
-        if ([...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) {
-          fonts.add(Math.round(parseFloat(getComputedStyle(el).fontSize)));
+        if (el.closest('[aria-hidden="true"]')) return;
+        const hasText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+        if (!hasText) return;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const cs = getComputedStyle(el);
+        const fs = Math.round(parseFloat(cs.fontSize));
+        fonts.add(fs);
+        if (el.closest(":disabled, [disabled]")) return;
+        const bgRgb = resolveBgRgb(el);
+        const fgRaw = parseRgba(cs.color);
+        const effOp = effectiveOpacity(el, scr);
+        const fgRgb = composite([fgRaw[0], fgRaw[1], fgRaw[2], fgRaw[3] * effOp], bgRgb);
+        const cRatio = Math.round(ratioRgb(fgRgb, bgRgb) * 100) / 100;
+        const minRatio = fs >= 22 ? 3.0 : 4.5;
+        if (cRatio < minRatio) {
+          lowContrast.push(\`\${vpLabel}:\${s.id}:\${el.className || el.tagName}(\${cRatio}:1)\`);
         }
       });
 
-      if (vpLabel === "375x667") {
-        [...scr.querySelectorAll("button, input, .upload-area, .check-card, .scan-card, .addr-tap, .stitch-row")].forEach((el) => {
-          const r = el.getBoundingClientRect();
-          // Account for ::after hit-area expansion on .speak-btn
-          const afterCs = getComputedStyle(el, "::after");
-          let hitH = r.height;
-          if (afterCs && afterCs.content && afterCs.content !== "none") {
-            const top = parseFloat(afterCs.top) || 0;
-            const bottom = parseFloat(afterCs.bottom) || 0;
-            if (top < 0 || bottom < 0) hitH = r.height - top - bottom;
-          }
-          if (hitH > 0 && hitH < 40) {
-            smallTargets.push(\`\${s.id}:\${el.className || el.tagName}(\${Math.round(hitH)}px)\`);
-          }
-        });
-      }
+      [...scr.querySelectorAll("button, input, .upload-area, .check-card, .scan-card, .addr-tap, .stitch-row")].forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const afterCs = getComputedStyle(el, "::after");
+        let hitH = r.height;
+        if (afterCs && afterCs.content && afterCs.content !== "none") {
+          const top = parseFloat(afterCs.top) || 0;
+          const bottom = parseFloat(afterCs.bottom) || 0;
+          if (top < 0 || bottom < 0) hitH = r.height - top - bottom;
+        }
+        const isPrimaryCta = el.classList.contains("screen-cta") || el.classList.contains("next-round-btn");
+        const minH = isPrimaryCta ? 46 : 40;
+        if (hitH < minH) {
+          smallTargets.push(\`\${vpLabel}:\${s.id}:\${el.className || el.tagName}(\${Math.round(hitH)}px<\${minH}px)\`);
+        }
+      });
     }
     return {
       overflows,
       fonts: [...fonts],
       smallTargets,
-      btnTopCount: btnTops.size,
-      ctaContrast
+      btnTopCount: hasFixedNextBtn ? btnTops.size : 0,
+      lowContrast
     };
   }, vp.label);
 
@@ -233,7 +360,7 @@ for (const vp of viewports) {
   vpRes.fonts.forEach((f) => { if (!allowedFonts.has(f)) report.offRampFonts.push(\`\${vp.label}:\${f}px\`); });
   report.smallTargets.push(...vpRes.smallTargets);
   if (vpRes.btnTopCount > 1) report.btnDrift.push(\`\${vp.label}:buttonTopPositions=\${vpRes.btnTopCount}\`);
-  if (vpRes.ctaContrast < 4.5) report.lowContrast.push(\`\${vp.label}:ctaContrast=\${vpRes.ctaContrast}\`);
+  report.lowContrast.push(...vpRes.lowContrast);
 }
 
 await page.cdp("Emulation.clearDeviceMetricsOverride");
@@ -245,7 +372,7 @@ console.log("AUDIT_JSON:" + JSON.stringify({ spaceId: task.spaceId, report }));
   const combined = `${proc.stdout || ""}\n${proc.stderr || ""}`;
   const line = combined.split("\n").find((l) => l.includes("AUDIT_JSON:"));
   if (!line) {
-    failures.push("BROWSER_AUDIT_NO_OUTPUT: Failed to parse ego-browser output.");
+    failures.push(`BROWSER_AUDIT_NO_OUTPUT: Failed to parse ego-browser output. ${combined.trim().slice(0, 240)}`);
   } else {
     const jsonStr = line.slice(line.indexOf("AUDIT_JSON:") + "AUDIT_JSON:".length).trim();
     const { spaceId, report } = JSON.parse(jsonStr);
@@ -254,15 +381,15 @@ console.log("AUDIT_JSON:" + JSON.stringify({ spaceId: task.spaceId, report }));
     });
     if (report.overflows.length) failures.push(`VIEWPORT_OVERFLOW: ${report.overflows.join(", ")}`);
     if (report.offRampFonts.length) failures.push(`NON_WEUI_FONT: ${[...new Set(report.offRampFonts)].join(", ")}`);
-    if (report.smallTargets.length) failures.push(`SMALL_TOUCH_TARGET(<40px): ${report.smallTargets.join(", ")}`);
+    if (report.smallTargets.length) failures.push(`SMALL_TOUCH_TARGET: ${[...new Set(report.smallTargets)].join(", ")}`);
     if (report.btnDrift.length) failures.push(`NEXT_BTN_DRIFT: ${report.btnDrift.join(", ")}`);
-    if (report.lowContrast.length) failures.push(`LOW_CONTRAST(<4.5:1): ${report.lowContrast.join(", ")}`);
+    if (report.lowContrast.length) failures.push(`LOW_CONTRAST(<4.5:1): ${[...new Set(report.lowContrast)].join(", ")}`);
     console.log(`[weaver-ux-guard] Browser check complete across 375x667 & 320x620 (${SCREENS_INFO(report)})`);
   }
 }
 
 function SCREENS_INFO(r) {
-  return `overflows=${r.overflows.length}, nonWeuiFonts=${r.offRampFonts.length}, smallTargets=${r.smallTargets.length}, btnDrift=${r.btnDrift.length}`;
+  return `overflows=${r.overflows.length}, nonWeuiFonts=${r.offRampFonts.length}, smallTargets=${r.smallTargets.length}, lowContrast=${r.lowContrast.length}`;
 }
 
 if (failures.length > 0) {

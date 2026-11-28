@@ -4,21 +4,47 @@
 
 ## 1. 已保留的当前版本基线
 
-- **织女筛选流程原型 v5（已确认保留）**：[weaver-funnel-prototype-v5.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-funnel-prototype-v5.html)
-  - 首页一次性完成微信原生采集（登录 + 手机号 + 位置，拒授可全国兜底）
+- **织女工作台原型 v9（领毛线 R3-02 设计规范精修最新基线）**：[weaver-workbench-v9.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v9.html)
+  - 基于 3 轮线框比选胜出的 `R3-02`（[weaver-yarn-wireframes-r3.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-wireframes-r3.html)）按项目全套设计规范落版：
+  - **极简单行顶卡 + 同位连点纯「+」按钮**：顶部卡片仅保留「你有 N 团免费毛线可领」单行标题（零副文案、零多余按钮），未选颜色行右侧采用 `44×44px` 无字纯 `+` 按钮，展开 `− N团 +` 后 `+` 键保持同一像素位方便拇指连点
+  - **「满三团寄出」三段式绿色进度条动效主按钮**：底部主按钮初始为灰底「满三团寄出」，每加 1 团毛线以 `clip-path` 双层遮罩平滑推进 `1/3` → `2/3` → `3/3` 全绿（文字自动随绿底切换高对比度反白），满 3 团及超 3 团支持「确认寄出 X 团（留 Y 团下次领）」，1–2 团支持先记下颜色
+  - **随滑吸顶瘦身窄条 + 在手订单用色动态置顶 + 外卖式底部已选篮**：开放 12 色全量纵向滑动，在手与排队订单用色自动置顶，滑到底部可点「展开改」就地增减已选色
+- **领毛线 3 轮低保真线框探索稿**：[weaver-yarn-wireframes.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-wireframes.html) · [weaver-yarn-wireframes-r2.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-wireframes-r2.html) · [weaver-yarn-wireframes-r3.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-wireframes-r3.html)
+- **领毛线页 4 套重设计并列对比稿（探索提案）**：[weaver-yarn-variants.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-variants.html)
+  - 同一页面横向并列展示 4 套结构各异的领毛线方案（A 快递袋三格具象凑单槽 / B 买菜式显式 `−/+` 加减清单 / C 按在手订单一键配齐 + 自选切换 / D 深蓝大字看板 + 底部抽屉挑色），支持顶部同步切换 `0 / 1 / 2 / 3 / 5 团` 与在途包裹状态
+- **织女工作台原型 v8（Topinspo 组件整合对照基线）**：[weaver-workbench-v8.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v8.html)
+  - **领毛线隐藏后台账户 + 纯「团数」显示（零人民币、零积分、零余线盘点）**：毛线额度由后台隐藏账户随订单自动累计，织女端前台既不展示人民币金额也不展示积分数值，仅按后台累计结果直接对应显示整数可领团数（够 1 团显示「可领 1 团毛线」、够 2 团显示「可领 2 团毛线」……）；织女可自由选择领取颜色与团数，满 3 团方可寄出，且不追踪织女手中存线余量
+  - 合入 5 项 Topinspo 交互模式精修：**`middle-truncation` 中间截断**（长取件地址锁死门牌号、长单号与收款卡锁死末位尾号）+ **`undo-toast` + `exit-motion`**（「先不接」零弹窗打断、微缩淡出补位 + 底部 5 秒可找回胶囊）
+  - 补齐 **`card-stack` 排队单层叠景深卡边**、**`key-value-alignment` + `divider-vs-space`**（新单详情与寄件页改为去冒号定宽两列对齐）与 **`loading-button` 锁宽双层零位移加载态**（加载态 `0px` 晃动）
+- **织女工作台原型 v7（Origin-Aware 与弱网保障对照基线）**：[weaver-workbench-v7.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v7.html)
+  - 完整融合更新后的设计规范与 Emil Kowalski 交互细节：**Origin-Aware 触发源锚定浮层**（留单上限与图解辅助菜单就近从触发点缩放展开，非对称入/退场 `180ms/130ms`）+ **嵌套浮层栈顶逐层关闭**（`maskStack` LIFO）
+  - 内建 **弱网（Throttled 3G）提交防连点锁重入 + 断网失败原地保留输入重试**，以及 **`17px` 舒适阅读接单保障说明**（对齐 2026-11-27 律师合规定稿）
+  - 补齐 GPU `translateX` 滑块分段器、复制地址上下文勾标反馈与 `?s=&net=&wc=` URL 状态持久化，通过 `check-weaver-ux.mjs --browser` 双视口零告警校验
+- **织女工作台原型 v6（四级视觉分层对照基线）**：[weaver-workbench-v6.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v6.html)
+  - 引入 `L0–L3` 四级视觉层级体系：接单页采用「L1 首推主卡（用线色点前置 + 唯一主按钮）+ L2 候选列表」并打通详情页，杜绝盲接与多主按钮抢焦
+  - 按页面任务收敛 L0 状态栏（仅「接单」Tab 常驻开关并独立拆分「最多留几单」胶囊，「干活」页仅休息态轻提示，「领毛线/收入」零干扰），全站底部主操作栏锁定 `flex-shrink: 0` 兼容 `375×812` / `375×667` / `320×620` 零滚动零压扁
+  - 对齐 14 天批量结款与未绑卡联动文案、领毛线缺线校准顺手加购、图解页 `>5:1` 相邻圈对比度 + 右上角画中画避让区 + 辅助抽屉护眼切换，通过 `check-weaver-ux.mjs` 零告警校验
+- **织女工作台原型 v4/4-tab（功能对齐版）**：[weaver-workbench-4tab.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-4tab.html)
+  - 保留 4-Tab 全流程状态演示，已同步 18 处文案整改与零押金更新，作为 v6 演进对照基线
+- **织女筛选流程原型 v6（零押金签约最新定稿版）**：[weaver-funnel-prototype-v6.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-funnel-prototype-v6.html)
+  - 对齐 2026-11-27 律师合规定稿，全面移除 200 元押金：首页展示「不收押金」，第 1 步改为「零押金与年满 18 周岁确认」，第 4 步改为「在线确认接单约定并直接开通接单」并直连工作台 `v9`
+  - 保留 v5 首页微信一次性采集（登录 + 手机号 + 定位）、10 道审美暗标题、点选直进、全程可返回与快递100 上门取件，全 27 屏通过 `check-weaver-ux.mjs --browser` 双视口零溢出校验
+- **织女筛选流程原型 v5（历史对照版）**：[weaver-funnel-prototype-v5.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-funnel-prototype-v5.html)
+  - 首页一次性完成微信原生采集（登录 + 手机号 + 位置，拒授可默认全国显示）
   - 10 道隐藏标签钩织审美题 + 静默分流机制（前台零失败提示）
   - 全程点选直进，非首页左上角全程保留「返回」
-  - 寄样采用快递100 线下现结「预约上门取件」（免写纸条、仓库扫面单直认；保留村镇驿站自寄 + 后台 6 位织女码兜底）
-  - 阶段 1 免拍身份证，实物通过后直达微信支付 200 元押金开通接单
-  - 已通过全量文案四条铁律逐字审计与 `check-weaver-ux.mjs` 零告警校验
+  - 寄样采用快递100 线下现结「预约上门取件」（仓库扫面单直认；保留村镇驿站自寄 + 后台 6 位织女码备选）
+  - 注：该原型早于 2026-11-27 法律合规决策定稿，仍保留旧版 200 元押金流转示例；当前业务规则已改为**阶段 1 新手零押金接单**
 
 ## 2. 视觉与组件定版标准
 
 - **主视觉风格**：质检靛青灰（`slate_indigo`）
   - 主色 `#293B63`（深态 `#1D2B4A`、浅底 `#F0F3F9`）
   - 页面底色 `#F5F6F8`、卡片 `#FFFFFF`、合格 `#177245`、警示 `#945610`、错误 `#C43626`
+- **四级视觉层级（`L0–L3`）**：
+  - `L0` 系统框架层（顶栏、根 Tab 状态栏、底部导航）-> `L1` 主舞台核心卡（全屏唯一主焦点与主 CTA）-> `L2` 次级说明与辅助区 -> `L3` 低权重工具操作
 - **微信原生能力**：登录、手机号、定位、收货地址簿、相机/相册、扫一扫、消息提醒、微信支付统一遵循微信官方组件规范（主色 `#07C160`）。
-- **字阶与触控**：WeUI 字阶 `34 / 22 / 17 / 15 / 14 / 12px`，字重 `400–600`，可点控件高度 `>= 44px`，无 Emoji，一屏一画面禁止纵向滚动。
+- **字阶、画布与触控**：WeUI 字阶 `34 / 22 / 17 / 15 / 14 / 12px`，字重 `400–600`，可点控件高度 `>= 44px`（主按钮 `48–52px`），`375×812` 手机画布无 Emoji，一屏一画面禁止纵向滚动。
 
 ## 3. 文案设计规则（五条铁律）
 
@@ -34,7 +60,9 @@
 | 避免出现（反例） | 应该这样写（正例） | 触犯规则 |
 |---|---|---|
 | `织女入驻` / `毛线周转保证金` / `收线地址` | `报名接单` / `押金` / `收货地址` | ① 内部用语 |
+| `回报完成` / `核对余线` / `袋码` / `封签` | `算完了` / `看看剩的毛线` / `每袋贴码` / `封条` | ① 内部用语 |
 | `茜红` / `圆润挺括` / `高约 6cm` | `大红` / `圆圆鼓鼓的` / `高约 6 厘米` | ② 小学生难懂 |
+| `比对卡` / `交期` / `期望上门` / `垫付` | `色卡` / `最晚寄出时间` / `想要快递员哪天来` / `自己先出` | ② 小学生难懂 |
 | `约快递上门来取` / `刷新进展` / `复制收件地址` | `预约上门取件` / `查看进度` / `一键复制收件地址` | ③ 非主流通用语 |
-| `防盗图核验` / `免拍身份证` / `无需写纸条` / `编号 609205`（非必要页） | **直接删掉** | ④ 四不出现 |
+| `防盗图核验` / `免拍身份证` / `无需写纸条` / `保持常亮中` | **直接删掉** | ④ 四不出现 |
 | 标题说「按件算钱」副标题再说「按件拿手工费」/ 选项「每天 1–2 小时」下再写「有空钩一点」/ 正误图下方重复写上方要求 | **直接删掉，同一屏只说一次** | ⑤ 零同屏重复与废话填充 |

@@ -1,0 +1,3604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta id="themeColorMeta" name="theme-color" content="#FFFFFF" />
+<title>无限天真 · 织女日常工作台 v9（领毛线 R3-02 设计规范精修版）</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #EAEDF2;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --wx-green-soft: #E9F9F0;
+    --focus-ring: #293B63;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --radius-card: 16px;
+    --radius-btn: 12px;
+    --card-shadow: 0 2px 12px rgba(17, 24, 39, 0.045);
+    --btn-shadow: rgba(41, 59, 99, 0.22);
+
+    /* 4-Tier Visual Hierarchy Tokens (L0 Chrome / L1 Stage / L2 Subordinate / L3 Utility) */
+    --l0-bg: #FFFFFF;
+    --l0-paused-bg: #FDF5E6;
+    --l0-line: rgba(17, 24, 39, 0.08);
+    --l1-bg: #FFFFFF;
+    --l1-radius: 16px;
+    --l1-border: rgba(17, 24, 39, 0.06);
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 6px 20px rgba(41, 59, 99, 0.07);
+    --l2-recess-bg: #EAEFF5;
+    --l2-flat-bg: #FFFFFF;
+    --l2-radius: 12px;
+    --l2-border: rgba(17, 24, 39, 0.08);
+
+    /* WeUI Official Font Scale */
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-enter: 200ms;
+    --dur-fade: 160ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  button, [role="radio"], [role="checkbox"], [role="tab"], .wx-top, .wx-tabbar {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  button, input, a, [role="radio"], [role="checkbox"], [role="tab"] { touch-action: manipulation; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+
+  /* ===== 375x812 Modern Full-Screen WeChat Viewport (19.5:9) ===== */
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 667px;
+    background: var(--bg); color: var(--ink); border-radius: 46px;
+    box-shadow: 0 0 0 8px #1E222B, 0 0 0 9.5px rgba(255, 255, 255, 0.18), 0 24px 56px rgba(17, 24, 39, 0.20);
+    overflow: hidden; position: relative; display: flex; flex-direction: column; flex-shrink: 0;
+    transition: background-color 180ms var(--ease-out);
+  }
+
+  /* Dark eye-care mode ONLY for pattern screen */
+  .phone.dark-pattern {
+    --bg: #151922;
+    --card: #1E2430;
+    --soft: #262E3D;
+    --brand: #4E73C2;
+    --brand-dark: #3B5DA8;
+    --focus-ring: #8EB2F5;
+    --line: rgba(255, 255, 255, 0.10);
+    --line-strong: rgba(255, 255, 255, 0.22);
+    --ink: rgba(255, 255, 255, 0.94);
+    --ink-mid: rgba(255, 255, 255, 0.68);
+    --ink-sub: rgba(255, 255, 255, 0.45);
+    --brand-soft: rgba(93, 126, 200, 0.22);
+    --brand-line: rgba(130, 160, 224, 0.36);
+  }
+  .phone.no-theme-anim, .phone.no-theme-anim * { transition: none !important; }
+  .phone.dark-pattern .wx-top,
+  .phone.dark-pattern .global-status-wrap,
+  .phone.dark-pattern .home-bar { background: var(--bg); }
+  .phone.dark-pattern .status-banner.paused { background: rgba(148, 86, 16, 0.22); border-color: rgba(245, 180, 90, 0.35); }
+  .phone.dark-pattern .wx-capsule { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.18); color: #FFFFFF; }
+  .phone.dark-pattern .wx-cap-div { background: rgba(255, 255, 255, 0.22); }
+  .phone.dark-pattern .home-bar span { background: rgba(255, 255, 255, 0.26); }
+
+  .wx-top { flex-shrink: 0; background: var(--bg); position: relative; z-index: 20; transition: background-color 180ms var(--ease-out); }
+  .phone.root-mode .wx-top { background: var(--l0-bg); }
+  .phone.root-mode.is-paused .wx-top { background: var(--l0-paused-bg); }
+  .phone.root-mode .screen { padding-top: 12px; }
+  .wx-status {
+    height: 42px; padding: 12px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 104px; height: 24px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 9px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between; }
+  .wx-back {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    font-size: var(--font-sub); font-weight: 500; display: inline-flex; align-items: center; gap: 2px;
+    padding: 8px 6px 8px 0; min-height: 44px; min-width: 84px; cursor: pointer; font-family: inherit;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-back:active { opacity: 0.55; transform: translateX(-2px); }
+  .wx-back.hidden { visibility: hidden; pointer-events: none; }
+  .wx-title { font-size: var(--font-body); font-weight: 500; color: var(--ink); white-space: nowrap; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.68); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  @keyframes enterFwd  { from { opacity: 0; transform: translateX(8px); }  to { opacity: 1; transform: translateX(0); } }
+  @keyframes enterBack { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes fadeOnly  { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes rippleOut { from { opacity: 0.45; transform: scale(0.92); } to { opacity: 0; transform: scale(1.06); } }
+  @keyframes scanLine  { 0% { transform: translateY(0); } 50% { transform: translateY(156px); } 100% { transform: translateY(0); } }
+  @keyframes btnSpin   { to { transform: rotate(360deg); } }
+  @keyframes undoCountdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .screen.dir-fwd  > * { animation: enterFwd var(--dur-enter) var(--ease-out) both; }
+    .screen.dir-back > * { animation: enterBack var(--dur-enter) var(--ease-out) both; }
+    .wx-scan-laser { animation: scanLine 2.1s ease-out infinite; }
+    .tap-ripple.active { animation: rippleOut 320ms var(--ease-out) forwards; }
+    /* Asymmetric timing: faster exit (160ms), expressive enter (240ms) */
+    .wx-native-sheet, .wx-action-sheet {
+      transform: translateY(100%);
+      transition: transform 160ms var(--ease-out);
+    }
+    .wx-sys-mask.open .wx-native-sheet,
+    .wx-sys-mask.open .wx-action-sheet {
+      transform: translateY(0);
+      transition: transform 240ms var(--ease-drawer);
+    }
+    .origin-popover {
+      opacity: 0;
+      transform: scale(0.96) translateY(-4px);
+      transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+    }
+    .wx-pop-mask.open .origin-popover {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+    }
+    .seg-thumb { transition: transform 180ms var(--ease-out); }
+    .offer-card-exit {
+      opacity: 0; transform: translateX(-12px) scale(0.97);
+      transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+      pointer-events: none;
+    }
+    .undo-bar.show .undo-timer-bar { animation: undoCountdown 5000ms linear forwards; }
+    .yarn-sticky-bar.visible { animation: stickySlideIn 150ms var(--ease-out) both; }
+    .yarn-basket-scrim { animation: fadeOnly 140ms var(--ease-out) both; }
+    .yarn-basket-drawer { animation: basketPopUp 200ms var(--ease-drawer) both; }
+    .yarn-basket-chev { transition: transform 160ms var(--ease-out); }
+    .yarn-prog-fill { transition: clip-path 260ms var(--ease-out); }
+  }
+  @keyframes stickySlideIn {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes basketPopUp {
+    from { opacity: 0; transform: translateY(12px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .screen.dir-fwd > *, .screen.dir-back > * { animation: fadeOnly 120ms ease both; }
+    .wx-scan-laser { animation: none; top: 76px; }
+    .wx-native-sheet, .wx-action-sheet { transform: none; transition: opacity 140ms ease; }
+    .origin-popover { transform: none; transition: opacity 120ms ease; opacity: 0; }
+    .wx-pop-mask.open .origin-popover { opacity: 1; }
+    .wx-switch-thumb, .wx-switch-track, .seg-thumb, .btn-load-label, .yarn-basket-chev, .yarn-prog-fill { transition: none; }
+    .undo-bar { transform: none; transition: opacity 120ms ease; }
+    .undo-bar.show .undo-timer-bar { animation: none; }
+    .yarn-sticky-bar.visible, .yarn-basket-scrim, .yarn-basket-drawer { animation: fadeOnly 100ms ease both; }
+  }
+
+  /* ===== Main Screen: Zero Vertical Scroll ===== */
+  .screen {
+    flex: 1; min-height: 0; min-width: 0; overflow: hidden;
+    padding: 6px 18px 10px;
+    display: flex; flex-direction: column; justify-content: flex-start; position: relative;
+  }
+  .screen.yarn-screen {
+    padding: 0;
+  }
+
+  /* ===== Native WeChat 3-Tab Bottom Bar ===== */
+  .wx-tabbar {
+    flex-shrink: 0; height: 54px; background: #FFFFFF;
+    border-top: 0.5px solid rgba(17, 24, 39, 0.10);
+    display: flex; align-items: stretch; justify-content: space-around;
+    position: relative; z-index: 20;
+  }
+  .wx-tabbar.hidden { display: none; }
+  .tab-btn {
+    appearance: none; border: none; background: transparent; flex: 1; min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--ink-mid); font-size: var(--font-cap); font-weight: 500; font-family: inherit;
+    cursor: pointer; position: relative; padding: 4px 0;
+    transition: color var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .tab-btn:active { transform: scale(0.96); }
+  .tab-btn.active { color: var(--brand); font-weight: 600; }
+  .tab-ico-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; }
+  .tab-dot {
+    position: absolute; top: -1px; right: -4px; width: 8px; height: 8px;
+    border-radius: 50%; background: var(--bad); border: 1.5px solid #FFFFFF;
+  }
+  .tab-badge {
+    position: absolute; top: -3px; right: -10px; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 999px; background: var(--bad); color: #FFFFFF;
+    font-size: var(--font-cap); font-weight: 600; line-height: 16px; text-align: center;
+    font-variant-numeric: tabular-nums; border: 1.5px solid #FFFFFF;
+  }
+
+  .home-bar { height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #FFFFFF; }
+  .home-bar.sub-mode { background: var(--bg); }
+  .phone.dark-pattern .home-bar.sub-mode { background: var(--bg); }
+  .home-bar span { width: 120px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  /* ===== Typography & Common ===== */
+  .h1 { margin: 0 0 6px; font-size: var(--font-h1); font-weight: 600; line-height: 1.32; letter-spacing: -0.01em; text-wrap: balance; color: var(--ink); }
+  .lead { margin: 0 0 12px; font-size: var(--font-desc); font-weight: 400; line-height: 1.45; text-wrap: pretty; color: var(--ink-mid); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-card); box-shadow: var(--card-shadow); }
+
+  .screen-cta {
+    appearance: none; border: none; width: 100%; min-height: 48px; height: 48px; flex-shrink: 0; border-radius: var(--radius-btn);
+    background: var(--brand); color: #FFFFFF; font-size: var(--font-body); font-weight: 600;
+    cursor: pointer; font-family: inherit; box-shadow: 0 4px 12px var(--btn-shadow);
+    display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: auto;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .screen-cta:active:not(:disabled):not([aria-busy="true"]) { transform: scale(0.97); opacity: 0.92; }
+  .screen-cta:disabled { background: #E4E8F0; color: #424D63; box-shadow: none; cursor: not-allowed; }
+  .screen-cta[aria-busy="true"] { opacity: 0.92; cursor: wait; }
+  .screen-cta.wx-cta { background: var(--wx-green-btn); box-shadow: 0 4px 14px rgba(20, 128, 72, 0.22); }
+  .screen-cta.muted-cta { background: #E4E8F0; color: #424D63; box-shadow: none; }
+  .screen-cta.yarn-prog-cta {
+    position: relative; overflow: hidden;
+    background-color: #E4E8F0; color: #253046;
+    box-shadow: none; padding: 0;
+    transition: box-shadow 220ms var(--ease-out), transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .screen-cta.yarn-prog-cta.is-full {
+    box-shadow: 0 4px 14px rgba(20, 128, 72, 0.24);
+  }
+  .yarn-prog-base {
+    position: relative; z-index: 1; width: 100%; height: 100%; padding: 0 14px;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    color: #253046; font-variant-numeric: tabular-nums;
+  }
+  .yarn-prog-fill {
+    position: absolute; inset: 0; z-index: 2; padding: 0 14px;
+    background-color: var(--wx-green-btn); color: #FFFFFF;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    pointer-events: none; font-variant-numeric: tabular-nums;
+    will-change: clip-path;
+  }
+  .screen-cta.danger-cta { background: var(--bad); box-shadow: 0 4px 12px rgba(196, 54, 38, 0.20); }
+  .btn-spinner {
+    width: 16px; height: 16px; border-radius: 999px; flex-shrink: 0;
+    border: 2px solid rgba(255, 255, 255, 0.34); border-top-color: #FFFFFF;
+    animation: btnSpin 620ms linear infinite;
+  }
+  .btn-spinner.brand-spin {
+    border-color: rgba(41, 59, 99, 0.24); border-top-color: var(--brand);
+  }
+  /* Topinspo: Loading Button (width-locked dual-layer zero layout shift) */
+  .btn-load-wrap {
+    position: relative; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .screen-cta .btn-load-wrap, .offer-primary-btn .btn-load-wrap { width: 100%; }
+  .btn-load-label {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    transition: opacity 130ms var(--ease-out), transform 130ms var(--ease-out);
+  }
+  .btn-load-wrap.is-busy .btn-load-label {
+    visibility: hidden; opacity: 0; transform: translateY(-4px);
+  }
+  .btn-load-overlay {
+    position: absolute; inset: 0; display: inline-flex; align-items: center; justify-content: center;
+    gap: 6px; white-space: nowrap;
+  }
+  /* Topinspo: Middle Truncation (preserve distinguishing suffix: room/unit, card tail, waybill tail) */
+  .mid-trunc {
+    display: inline-flex; align-items: baseline; min-width: 0; max-width: 100%; vertical-align: bottom;
+  }
+  .mid-trunc-head {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto;
+  }
+  .mid-trunc-tail {
+    flex-shrink: 0; white-space: nowrap;
+  }
+  /* Topinspo: Key-Value Alignment & Divider vs. Space */
+  .kv-list { display: flex; flex-direction: column; gap: 8px; }
+  .kv-row {
+    display: grid; grid-template-columns: 68px 1fr; align-items: baseline; gap: 10px; min-width: 0;
+  }
+  .kv-key { font-size: var(--font-desc); color: var(--ink-mid); font-weight: 400; white-space: nowrap; }
+  .kv-val { font-size: var(--font-sub); color: var(--ink); font-weight: 500; min-width: 0; line-height: 1.38; }
+  .hairline-sep { height: 1px; background: var(--line); margin: 10px 0; }
+  .net-retry-bar {
+    padding: 8px 12px; border-radius: 10px; margin-bottom: 8px; flex-shrink: 0;
+    background: var(--warn-soft); border: 1px solid var(--warn-line); border-left: 3px solid var(--warn);
+    color: var(--warn); font-size: var(--font-desc); font-weight: 500; line-height: 1.35;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  .ghost-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    width: 100%; min-height: 44px; flex-shrink: 0; border-radius: var(--radius-btn);
+    font-size: var(--font-sub); font-weight: 500; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .ghost-btn:active:not(:disabled) { transform: scale(0.97); opacity: 0.85; }
+
+  .text-link-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; flex-shrink: 0; padding: 0 10px; font-size: var(--font-desc); font-weight: 500;
+    font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  .text-link-btn:active { opacity: 0.65; }
+  .inline-err {
+    margin-top: 6px; padding: 6px 10px; border-radius: 8px;
+    background: var(--bad-soft); border: 1px solid var(--bad-line);
+    color: var(--bad); font-size: var(--font-desc); font-weight: 500; line-height: 1.35;
+  }
+  .inline-hint {
+    margin: 0 0 8px; font-size: var(--font-desc); color: var(--ink-mid); text-align: center; flex-shrink: 0;
+  }
+
+  /* ===== L0 System Chrome Status Band + Root Tabs ===== */
+  .global-status-wrap {
+    flex-shrink: 0; padding: 0; background: var(--l0-bg);
+    border-bottom: 1px solid var(--l0-line);
+    position: relative; z-index: 15; transition: background-color 180ms var(--ease-out);
+  }
+  .status-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 2px 18px 6px; border-radius: 0; margin-bottom: 0;
+    background: var(--l0-bg); border: none; box-shadow: none;
+    min-height: 48px; flex-shrink: 0;
+  }
+  .status-banner.paused { background: var(--l0-paused-bg); border-bottom-color: var(--warn-line); }
+  .status-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .status-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--wx-green); box-shadow: 0 0 0 3px rgba(7, 193, 96, 0.16); }
+  .status-banner.paused .status-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(148, 86, 16, 0.14); }
+  .status-line { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
+  .status-main { font-size: var(--font-sub); font-weight: 600; color: var(--ink); line-height: 1.2; flex-shrink: 0; }
+  .status-sub { font-size: var(--font-cap); color: var(--ink-mid); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .limit-pill-btn {
+    appearance: none; border: none; background: transparent; padding: 0 2px;
+    min-height: 44px; display: inline-flex; align-items: center; cursor: pointer; font-family: inherit; flex-shrink: 0;
+  }
+  .limit-pill-inner {
+    display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 999px;
+    background: var(--soft); border: 1px solid var(--line); color: var(--ink-mid);
+    font-size: var(--font-cap); font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .limit-pill-btn:active .limit-pill-inner { transform: scale(0.96); background: #E4E8F0; }
+  .resume-text-btn {
+    appearance: none; border: none; background: transparent; color: var(--warn);
+    min-height: 44px; padding: 0 4px; font-size: var(--font-desc); font-weight: 600;
+    cursor: pointer; font-family: inherit; flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px;
+  }
+  .resume-text-btn:active { opacity: 0.65; }
+  .switch-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--soft); color: var(--ink);
+    min-height: 44px; padding: 0 14px; border-radius: 8px; font-size: var(--font-desc); font-weight: 600;
+    cursor: pointer; font-family: inherit; flex-shrink: 0;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .switch-btn.resume { background: var(--wx-green-btn); border-color: var(--wx-green-btn); color: #FFFFFF; }
+  .switch-btn:active { transform: scale(0.97); }
+  .wx-switch-btn {
+    appearance: none; border: none; background: transparent; padding: 0;
+    min-width: 52px; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: flex-end;
+    cursor: pointer; flex-shrink: 0; touch-action: manipulation;
+  }
+  .wx-switch-track {
+    width: 52px; height: 32px; border-radius: 999px; padding: 2px;
+    background: #D1D5DF; border: 1px solid rgba(17, 24, 39, 0.10);
+    display: inline-flex; align-items: center;
+    transition: background-color 180ms var(--ease-out), border-color 180ms var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-switch-btn[aria-checked="true"] .wx-switch-track {
+    background: var(--wx-green); border-color: var(--wx-green);
+  }
+  .wx-switch-thumb {
+    width: 26px; height: 26px; border-radius: 50%; background: #FFFFFF;
+    box-shadow: 0 2px 5px rgba(17, 24, 39, 0.18);
+    transform: translateX(0); transition: transform 200ms var(--ease-out);
+  }
+  .wx-switch-btn[aria-checked="true"] .wx-switch-thumb { transform: translateX(20px); }
+  .wx-switch-btn:active .wx-switch-track { transform: scale(0.96); }
+
+  .seg-bar {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 4px;
+    background: var(--soft); border-radius: 12px; margin-bottom: 8px; flex-shrink: 0;
+  }
+  .seg-tab {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; border-radius: 8px; font-size: var(--font-desc); font-weight: 500;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    font-variant-numeric: tabular-nums; transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .seg-tab.active { background: var(--card); color: var(--brand); font-weight: 600; box-shadow: 0 1px 4px rgba(17, 24, 39, 0.08); }
+  .seg-count {
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: rgba(17, 24, 39, 0.08); color: var(--ink-mid); font-size: var(--font-cap);
+    line-height: 18px; font-weight: 600;
+  }
+  .seg-tab.active .seg-count { background: var(--brand-soft); color: var(--brand); }
+  .seg-tab .seg-count.hot { background: var(--bad); color: #FFFFFF; }
+
+  .focus-card {
+    flex: 1; min-height: 0; padding: 14px 16px 14px; border-radius: 18px;
+    background: var(--l1-bg); border: 1px solid var(--l1-border); box-shadow: var(--l1-shadow);
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .focus-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .badge-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px;
+    font-size: var(--font-cap); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+  }
+  .badge-pill.brand { background: var(--brand-soft); color: var(--brand); }
+  .badge-pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge-pill.bad { background: var(--bad-soft); color: var(--bad); }
+
+  .focus-title { margin: 8px 0 6px; font-size: var(--font-h1); font-weight: 600; color: var(--ink); line-height: 1.26; text-wrap: balance; overflow-wrap: break-word; }
+  .pay-hero { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 2px 0 8px; }
+  .pay-num { font-size: var(--font-hero); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.05; }
+  .yarn-gift {
+    display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+    background: var(--ok-soft); color: var(--ok); font-size: var(--font-desc); font-weight: 600;
+  }
+  .meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .meta-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px;
+    background: var(--soft); color: var(--ink-mid); font-size: var(--font-desc); max-width: 100%;
+  }
+  .meta-chip span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prog-track { height: 8px; border-radius: 999px; background: var(--soft); overflow: hidden; margin: 8px 0 6px; }
+  .prog-fill { height: 100%; border-radius: 999px; background: var(--brand); transition: width 220ms var(--ease-out); }
+
+  .work-steps {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    margin-top: 12px; padding: 6px; border-radius: 10px; background: var(--bg);
+  }
+  .work-step {
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 6px 4px; border-radius: 6px; font-size: var(--font-cap); color: var(--ink-mid); font-weight: 500;
+    white-space: nowrap;
+  }
+  .work-step.done { color: var(--ok); font-weight: 600; }
+  .work-step.cur { background: var(--card); color: var(--brand); font-weight: 600; box-shadow: 0 1px 4px rgba(17, 24, 39, 0.06); }
+  .work-step-dot {
+    width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    font-size: var(--font-cap); background: var(--soft); color: var(--ink-mid); flex-shrink: 0; font-variant-numeric: tabular-nums;
+  }
+  .work-step.done .work-step-dot { background: var(--ok); color: #FFFFFF; }
+  .work-step.cur .work-step-dot { background: var(--brand); color: #FFFFFF; }
+
+  .pager-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 0 2px; margin-top: 4px;
+  }
+  .pager-btn {
+    appearance: none; border: 1px solid var(--line); background: var(--soft); color: var(--ink);
+    min-height: 44px; min-width: 78px; padding: 0 12px; border-radius: 10px;
+    font-size: var(--font-desc); font-weight: 500; cursor: pointer; font-family: inherit;
+  }
+  .pager-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .split-links { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }
+
+  /* ===== Fullscreen Pattern Mode (PiP safe top + watermark + big bottom tap) ===== */
+  .pip-safe-bar {
+    display: flex; align-items: center; justify-content: flex-start; gap: 8px;
+    padding-right: 116px; /* Safe zone avoiding top-right PiP floating video */
+    margin-bottom: 6px; min-height: 44px; position: relative; z-index: 3; flex-shrink: 0;
+  }
+  .pattern-more-btn {
+    appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--ink-mid);
+    min-height: 44px; padding: 0 12px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; cursor: pointer; font-family: inherit;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .pattern-more-btn:active { transform: scale(0.97); opacity: 0.85; }
+  .pattern-stage {
+    flex: 1; min-height: 0; border-radius: 18px; background: var(--card); border: 1px solid var(--line);
+    padding: 14px; position: relative; overflow: hidden;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .pattern-top-meta {
+    position: relative; z-index: 2; padding-right: 96px; flex-shrink: 0;
+  }
+  .wm-layer {
+    position: absolute; inset: -24px; pointer-events: none; z-index: 1;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px 12px;
+    align-content: center; justify-items: center; transform: rotate(-22deg); opacity: 0.075;
+    font-size: var(--font-sub); font-weight: 600; color: var(--ink); letter-spacing: 1px;
+  }
+  .phone.dark-pattern .wm-layer { opacity: 0.085; color: #FFFFFF; }
+  .lyric-stack { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; margin: auto 0; }
+  .lyric-row {
+    width: 100%; appearance: none; border: 1px solid transparent; background: transparent; text-align: left; font-family: inherit;
+    padding: 9px 12px; border-radius: 12px; min-height: 44px;
+    display: flex; align-items: baseline; gap: 10px; transition: background-color 140ms var(--ease-out);
+  }
+  .lyric-row.adj { cursor: pointer; border-color: var(--line); background: var(--bg); }
+  .lyric-row.adj:active { transform: scale(0.985); }
+  .lyric-row.adj .lyric-r { font-size: var(--font-desc); font-weight: 600; color: var(--ink-mid); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .lyric-row.adj .lyric-t { font-size: var(--font-sub); font-weight: 400; color: var(--ink-mid); line-height: 1.35; }
+  .lyric-row.cur {
+    background: var(--brand-soft); border: 1.5px solid var(--brand); border-left-width: 4px;
+    padding: 13px 14px; flex-direction: column; gap: 4px;
+  }
+  .lyric-r { font-size: var(--font-desc); font-weight: 600; color: var(--brand); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .phone.dark-pattern .lyric-r { color: #9BB6F0; }
+  .phone.dark-pattern .lyric-row.adj .lyric-r,
+  .phone.dark-pattern .lyric-row.adj .lyric-t { color: rgba(255, 255, 255, 0.72); }
+  .lyric-t { font-size: var(--font-sub); font-weight: 500; color: var(--ink); line-height: 1.35; }
+  .lyric-row.cur .lyric-t { font-size: var(--font-h1); font-weight: 600; line-height: 1.3; }
+
+  .pattern-controls { position: relative; z-index: 2; display: flex; gap: 8px; flex-shrink: 0; }
+  .prev-round-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--soft); color: var(--ink);
+    width: 96px; height: 52px; border-radius: 12px; flex-shrink: 0;
+    font-size: var(--font-sub); font-weight: 600; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .prev-round-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .prev-round-btn:active:not(:disabled) { transform: scale(0.97); }
+  .next-round-btn {
+    appearance: none; border: none; flex: 1; height: 52px; border-radius: 12px;
+    background: var(--brand); color: #FFFFFF; font-size: var(--font-body); font-weight: 600;
+    cursor: pointer; font-family: inherit; position: relative; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    box-shadow: 0 6px 16px var(--btn-shadow);
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .next-round-btn.done-btn { background: var(--wx-green-btn); box-shadow: 0 6px 16px rgba(20, 128, 72, 0.25); }
+  .next-round-btn:active { transform: scale(0.97); }
+  .tap-ripple {
+    position: absolute; inset: 0; border-radius: inherit;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0) 68%);
+    opacity: 0; pointer-events: none;
+  }
+
+  /* ===== 3-Angle Photo Screens ===== */
+  .step-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: var(--font-desc); color: var(--ink-mid); font-weight: 500; }
+  .step-dots { display: flex; gap: 5px; flex: 1; max-width: 120px; }
+  .s-dot { flex: 1; height: 4px; border-radius: 999px; background: var(--soft); }
+  .s-dot.done { background: var(--ok); }
+  .s-dot.cur { background: var(--brand); }
+
+  .guide-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  .guide-box {
+    border-radius: 13px; overflow: hidden; background: var(--card);
+    border: 1.5px solid var(--line); box-shadow: var(--card-shadow); position: relative;
+  }
+  .guide-box.good { border-color: var(--ok-line); }
+  .guide-box.bad  { border-color: var(--bad-line); }
+  .guide-badge {
+    position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 999px;
+    font-size: var(--font-cap); font-weight: 600; display: inline-flex; align-items: center; gap: 3px; z-index: 2;
+  }
+  .guide-box.good .guide-badge { background: var(--ok); color: #FFFFFF; }
+  .guide-box.bad  .guide-badge { background: var(--bad); color: #FFFFFF; }
+  .guide-svg { width: 100%; height: clamp(114px, 19vh, 148px); display: block; background: #F9FAFB; }
+
+  .upload-area {
+    width: 100%; flex: 1; min-height: 162px; max-height: 210px;
+    border-radius: 16px; border: 1.5px dashed var(--brand-line); background: var(--card);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; font-family: inherit; transition: border-color 140ms var(--ease-out), transform 120ms var(--ease-out);
+  }
+  .upload-area.done { border-style: solid; border-color: var(--ok); background: var(--ok-soft); }
+  .upload-area:active { transform: scale(0.985); }
+  .upload-inner { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px; text-align: center; }
+  .upload-title { font-size: var(--font-body); font-weight: 600; color: var(--ink); }
+
+  /* ===== Quiet Wait & Pack ===== */
+  .center-block { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 10px; padding: 0 4px; }
+  .calm-card { width: 100%; background: var(--l2-recess-bg); border: 1px solid var(--l2-border); border-radius: var(--l2-radius); padding: 12px 14px; text-align: left; }
+  .calm-line { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: var(--font-desc); color: var(--ink-mid); }
+  .calm-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--brand); flex-shrink: 0; }
+  .calm-dot.ok { background: var(--ok); }
+  .calm-dot.bad { background: var(--bad); }
+
+  .action-card {
+    width: 100%; background: var(--card); border: 1.5px solid var(--line-strong); border-radius: 14px;
+    padding: 14px; min-height: 60px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    cursor: pointer; font-family: inherit; text-align: left; margin-bottom: 10px;
+  }
+  .action-card.active-step { border-color: var(--brand); background: var(--brand-soft); box-shadow: var(--l1-shadow); }
+  .action-card.done { border-color: var(--ok); background: var(--ok-soft); }
+  .action-card:active { transform: scale(0.985); }
+
+  .choice-row {
+    width: 100%; appearance: none; background: var(--card); border: 1px solid var(--line); border-radius: 13px;
+    padding: 12px 14px; min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    cursor: pointer; font-family: inherit; text-align: left;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .choice-row.selected { border-color: var(--brand); background: var(--brand-soft); }
+  .choice-row:active { transform: scale(0.98); }
+  .radio-dot { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--line-strong); flex-shrink: 0; position: relative; }
+  .selected .radio-dot { border-color: var(--brand); background: var(--brand); }
+  .selected .radio-dot::after { content: ""; position: absolute; left: 6px; top: 3px; width: 5px; height: 9px; border: solid #FFF; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .chk-box { width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line-strong); flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; background: #FFF; }
+  .chk-box.on { border-color: var(--brand); background: var(--brand); color: #FFF; }
+
+  .big-input {
+    width: 100%; height: 48px; padding: 0 14px; border-radius: 12px;
+    border: 1.5px solid var(--line-strong); background: var(--card); color: var(--ink);
+    font-size: var(--font-body); font-family: inherit; outline: none;
+  }
+  .big-input:focus { border-color: var(--brand); }
+
+  /* ===== Root Tab 3: R3-02 Refined 12-Color Scroll + Sticky Header + 3-Step Progress CTA ===== */
+  .yarn-body-wrap {
+    flex: 1; min-height: 0; min-width: 0; position: relative;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .yarn-sticky-bar {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 18;
+    min-height: 38px; padding: 6px 16px;
+    background-color: #FFFFFF;
+    border-bottom: 1px solid var(--line-strong);
+    box-shadow: 0 4px 12px rgba(17, 24, 39, 0.06);
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: var(--font-desc); font-weight: 600; color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .yarn-sticky-bar.visible { display: flex; }
+  .yarn-sticky-right { color: var(--brand); flex-shrink: 0; }
+  .yarn-sticky-right.full { color: var(--ok); }
+
+  .yarn-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+    overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+    padding: 8px 16px 16px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .yarn-scroll::-webkit-scrollbar { width: 4px; }
+  .yarn-scroll::-webkit-scrollbar-thumb { background: rgba(41, 59, 99, 0.22); border-radius: 999px; }
+  .yarn-scroll::-webkit-scrollbar-track { background: transparent; }
+
+  /* Component 1: Minimalist Single-Line Claim Banner (Zero Subtitle, Zero Button) */
+  .yarn-claim-card {
+    width: 100%; text-align: left; font-family: inherit;
+    background-color: var(--l1-bg);
+    border: 1.5px solid var(--brand); border-left-width: 4px;
+    border-radius: 14px; box-shadow: var(--l1-shadow);
+    padding: 13px 16px; min-height: 52px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .yarn-claim-card.saved-state {
+    appearance: none; cursor: pointer;
+    background-color: var(--brand-soft);
+    border: 1px solid var(--brand-line); border-left: 4px solid var(--brand);
+    box-shadow: none;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .yarn-claim-card.saved-state:active { transform: scale(0.985); opacity: 0.92; }
+  .yarn-claim-card.empty-state {
+    background-color: var(--l2-recess-bg);
+    border: 1px solid var(--l2-border);
+    box-shadow: none;
+  }
+  .yarn-claim-title {
+    font-size: var(--font-h1); font-weight: 600; color: var(--ink);
+    line-height: 1.28; font-variant-numeric: tabular-nums;
+  }
+  .yarn-claim-card.saved-state .yarn-claim-title,
+  .yarn-claim-card.empty-state .yarn-claim-title {
+    font-size: var(--font-body);
+  }
+  .yarn-claim-num { color: var(--brand); }
+  .yarn-edit-link {
+    font-size: var(--font-desc); font-weight: 600; color: var(--brand);
+    flex-shrink: 0; white-space: nowrap;
+  }
+
+  .arrive-strip {
+    width: 100%; appearance: none; border: 1px solid var(--ok-line); border-left: 3px solid var(--ok);
+    background-color: var(--ok-soft); color: var(--ok);
+    border-radius: 11px; padding: 6px 12px; min-height: 44px; flex-shrink: 0; box-shadow: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    cursor: pointer; font-family: inherit; font-size: var(--font-desc); font-weight: 600;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .arrive-strip:active { transform: scale(0.985); opacity: 0.9; }
+
+  /* Component 2: 12-Color Single-Column List with Icon-Only 44x44 + Button */
+  .yarn-sec-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 2px 0; flex-shrink: 0;
+  }
+  .yarn-sec-title { font-size: var(--font-desc); font-weight: 600; color: var(--ink-mid); }
+  .yarn-sec-count { font-size: var(--font-cap); font-weight: 500; color: var(--ink-mid); font-variant-numeric: tabular-nums; }
+
+  .yarn-list { display: flex; flex-direction: column; gap: 7px; flex-shrink: 0; }
+  .yarn-row {
+    background-color: var(--l2-flat-bg); border: 1px solid var(--l2-border);
+    border-radius: 12px; padding: 6px 8px 6px 12px; min-height: 56px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+  }
+  .yarn-row.picked {
+    background-color: var(--brand-soft); border: 1.5px solid var(--brand);
+  }
+  .yarn-row-left {
+    display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap;
+  }
+  .yarn-swatch {
+    width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+    border: 1px solid rgba(17, 24, 39, 0.18);
+    box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.45);
+  }
+  .yarn-color-name {
+    font-size: var(--font-body); font-weight: 600; color: var(--ink); line-height: 1.25; white-space: nowrap;
+  }
+  .yarn-use-tag {
+    display: inline-flex; align-items: center;
+    padding: 2px 7px; border-radius: 6px; white-space: nowrap;
+    font-size: var(--font-cap); font-weight: 600;
+    background-color: var(--brand-soft); color: var(--brand);
+  }
+  .yarn-row.picked .yarn-use-tag {
+    background-color: #FFFFFF; border: 1px solid var(--brand-line);
+  }
+
+  .yarn-add-btn {
+    appearance: none; border: 1px solid var(--brand-line);
+    background-color: var(--brand-soft); color: var(--brand);
+    width: 44px; height: 44px; min-height: 44px; padding: 0; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .yarn-add-btn:active { transform: scale(0.94); opacity: 0.88; }
+  .yarn-add-btn.at-cap {
+    background-color: var(--soft); border-color: var(--line); color: #556078;
+  }
+
+  .yarn-stepper {
+    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  }
+  .yarn-step-btn {
+    appearance: none; width: 44px; height: 44px; min-height: 44px; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
+    cursor: pointer; font-family: inherit; flex-shrink: 0;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .yarn-step-btn:active:not(:disabled) { transform: scale(0.94); }
+  .yarn-step-btn.minus {
+    background-color: #FFFFFF; border: 1px solid var(--brand-line); color: var(--ink);
+  }
+  .yarn-step-btn.plus {
+    background-color: var(--brand); border: 1px solid var(--brand); color: #FFFFFF;
+  }
+  .yarn-step-btn.plus:disabled {
+    background-color: #DCE2EE; border-color: #DCE2EE; color: #556078; cursor: not-allowed;
+  }
+  .yarn-step-qty {
+    min-width: 40px; text-align: center; font-size: var(--font-sub); font-weight: 600;
+    color: var(--brand); font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+
+  /* Meituan-Style Bottom Selected Basket Overlay & Sticky Footer */
+  .yarn-basket-scrim {
+    position: absolute; inset: 0; z-index: 19;
+    background-color: rgba(17, 24, 39, 0.36);
+  }
+  .yarn-basket-drawer {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 20;
+    background-color: #FFFFFF; border-radius: 16px 16px 0 0;
+    border-top: 1px solid var(--line-strong);
+    box-shadow: 0 -8px 24px rgba(17, 24, 39, 0.12);
+    transform-origin: bottom center;
+    display: flex; flex-direction: column; max-height: 76%;
+  }
+  .yarn-basket-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 12px 4px 16px; border-bottom: 1px solid var(--line); flex-shrink: 0;
+    background-color: var(--bg); border-radius: 16px 16px 0 0;
+    font-size: var(--font-desc); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .yarn-clear-all-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; padding: 0 8px; font-size: var(--font-desc); font-weight: 500;
+    font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+  }
+  .yarn-clear-all-btn:active { opacity: 0.65; }
+  .yarn-basket-list {
+    overflow-y: auto; overscroll-behavior: contain; padding: 4px 14px 8px;
+    display: flex; flex-direction: column;
+  }
+  .yarn-basket-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 0; min-height: 52px; border-bottom: 1px solid var(--line);
+  }
+  .yarn-basket-item:last-child { border-bottom: none; }
+  .yarn-basket-item-left {
+    display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+  }
+  .yarn-basket-item-name {
+    font-size: var(--font-body); font-weight: 600; color: var(--ink);
+  }
+
+  .yarn-footer {
+    flex-shrink: 0; background-color: var(--l0-bg);
+    border-top: 1px solid var(--l0-line);
+    padding: 8px 16px 10px;
+    display: flex; flex-direction: column; gap: 8px;
+    position: relative; z-index: 22;
+  }
+  .yarn-footer-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+  }
+  .yarn-picked-pills {
+    display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0;
+    overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+  }
+  .yarn-picked-pills::-webkit-scrollbar { display: none; }
+  .yarn-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 9px; border-radius: 999px; flex-shrink: 0;
+    background-color: var(--soft); border: 1px solid var(--line);
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  .yarn-chip-dot {
+    width: 11px; height: 11px; border-radius: 50%;
+    border: 1px solid rgba(17, 24, 39, 0.18); flex-shrink: 0;
+  }
+  .yarn-basket-btn {
+    appearance: none; border: 1px solid var(--brand-line);
+    background-color: var(--brand-soft); color: var(--brand);
+    min-height: 44px; height: 44px; padding: 0 11px; border-radius: 10px;
+    font-size: var(--font-desc); font-weight: 600; font-family: inherit;
+    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; cursor: pointer;
+    transition: transform var(--dur-press) var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  .yarn-basket-btn:active { transform: scale(0.96); }
+  .yarn-basket-btn[aria-expanded="true"] .yarn-basket-chev { transform: rotate(180deg); }
+
+  /* ===== Root Tab 4: Income (L1 Brand Hero + L2 Flat Log + L3 Utility) ===== */
+  .income-hero {
+    padding: 15px 16px 13px; border-radius: var(--l1-radius); background: var(--brand); color: #FFFFFF;
+    box-shadow: var(--l1-shadow); margin-bottom: 8px; flex-shrink: 0;
+  }
+  .income-sub-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+    margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.16);
+    font-size: var(--font-cap);
+  }
+  .income-sub-val {
+    display: block; margin-top: 2px; font-size: var(--font-sub); font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .sec-kicker {
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink-mid);
+    padding: 2px 2px 5px; flex-shrink: 0;
+  }
+  .cell-group {
+    background: var(--l2-flat-bg); border: 1px solid var(--l2-border);
+    border-radius: var(--l2-radius); box-shadow: none; overflow: hidden; margin-bottom: 6px; flex-shrink: 0;
+  }
+  .cell-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; min-height: 44px; border-bottom: 1px solid var(--line); }
+  .cell-row:last-child { border-bottom: none; }
+  .utility-link {
+    width: 100%; appearance: none; background: transparent; border: none; border-radius: 10px;
+    padding: 8px 4px; min-height: 44px; flex-shrink: 0; margin-top: auto;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    cursor: pointer; font-family: inherit; text-align: left; color: var(--ink-mid);
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .utility-link:active { opacity: 0.65; transform: scale(0.985); }
+  .bank-strip {
+    width: 100%; appearance: none; border-radius: 10px; padding: 8px 12px; min-height: 46px; flex-shrink: 0; margin-bottom: 8px; box-shadow: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-family: inherit; text-align: left;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .bank-strip:active { transform: scale(0.98); opacity: 0.9; }
+  .bank-strip.unbound { border: 1px solid var(--warn-line); border-left: 3px solid var(--warn); background: var(--warn-soft); color: var(--warn); }
+  .bank-strip.bound { border: 1px solid var(--l2-border); background: var(--l2-recess-bg); color: var(--ink); }
+  .stall-strip {
+    padding: 8px 10px; border-radius: 11px; background: var(--warn-soft); border: 1px solid var(--warn-line);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px;
+  }
+  .stall-btn {
+    appearance: none; border: none; background: var(--warn); color: #FFFFFF; border-radius: 9px;
+    min-height: 44px; padding: 0 12px; font-size: var(--font-desc); font-weight: 600; cursor: pointer; font-family: inherit; flex-shrink: 0;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .stall-btn:active { transform: scale(0.97); }
+  .cancel-keep-strip {
+    padding: 7px 10px; border-radius: 10px; background: var(--ok-soft); border: 1px solid var(--ok-line);
+    color: var(--ok); font-size: var(--font-cap); font-weight: 500; line-height: 1.35; margin-top: 6px;
+  }
+  .kit-card {
+    width: 100%; appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 13px;
+    padding: 11px 14px; min-height: 62px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    cursor: pointer; font-family: inherit; text-align: left;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .kit-card:active { transform: scale(0.98); }
+  .kit-card.selected { border-color: var(--brand); background: var(--brand-soft); }
+  .issue-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .issue-opt {
+    appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 12px;
+    min-height: 48px; padding: 8px 10px; font-size: var(--font-sub); font-weight: 500; cursor: pointer; font-family: inherit;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .issue-opt:active { transform: scale(0.97); }
+  .issue-opt.selected { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .lock-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .lock-row {
+    padding: 13px 14px; border-radius: 13px; background: var(--soft); border: 1px solid var(--line);
+    display: flex; align-items: center; gap: 12px;
+  }
+  .lock-ico {
+    width: 34px; height: 34px; border-radius: 9px; background: var(--card); color: var(--ink-mid);
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border: 1px solid var(--line);
+  }
+  /* Topinspo: Card Stack (physical stacked deck depth for locked queued orders) */
+  .queued-stack { position: relative; margin-top: 8px; flex-shrink: 0; }
+  .queued-stack.depth-1 { padding-bottom: 4px; }
+  .queued-stack.depth-2 { padding-bottom: 8px; }
+  .queued-dock {
+    margin-top: 0; padding: 8px 12px; border-radius: var(--l2-radius);
+    background: var(--l2-recess-bg); border: 1px solid var(--l2-border); box-shadow: none; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    position: relative; z-index: 3;
+  }
+  .queued-stack.depth-1::before,
+  .queued-stack.depth-2::before {
+    content: ""; position: absolute; left: 9px; right: 9px; bottom: 0; height: 14px;
+    border-radius: 0 0 11px 11px; background: #DFE6F0; border: 1px solid rgba(17, 24, 39, 0.09); z-index: 2;
+  }
+  .queued-stack.depth-2::before { bottom: 4px; }
+  .queued-stack.depth-2::after {
+    content: ""; position: absolute; left: 18px; right: 18px; bottom: 0; height: 14px;
+    border-radius: 0 0 10px 10px; background: #D4DDEA; border: 1px solid rgba(17, 24, 39, 0.09); z-index: 1;
+  }
+  .offer-stack {
+    display: flex; flex-direction: column; gap: 9px; flex: 1; min-height: 0;
+  }
+  /* L1 Hero Offer Card (Single Primary Focus) */
+  .offer-hero-card {
+    background: var(--l1-bg); border: 1.5px solid var(--brand-line); border-radius: var(--l1-radius);
+    padding: 13px 14px 12px; box-shadow: var(--l1-shadow);
+    display: flex; flex-direction: column; gap: 9px; flex-shrink: 0;
+  }
+  .offer-detail-hit {
+    appearance: none; border: none; background: transparent; padding: 0; width: 100%;
+    text-align: left; font-family: inherit; cursor: pointer; color: inherit; min-height: 44px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .offer-detail-hit:active { opacity: 0.78; }
+  .offer-row-top {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; width: 100%;
+  }
+  .offer-name {
+    font-size: var(--font-body); font-weight: 600; color: var(--ink); line-height: 1.28;
+    min-width: 0; overflow-wrap: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .offer-fee {
+    font-size: var(--font-h1); font-weight: 600; color: var(--brand);
+    font-variant-numeric: tabular-nums; line-height: 1.1; flex-shrink: 0; white-space: nowrap;
+  }
+  .offer-yarn-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  }
+  .yarn-dots-inline {
+    display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap;
+    font-size: var(--font-desc); color: var(--ink-mid);
+  }
+  .yarn-mini-dot {
+    width: 11px; height: 11px; border-radius: 50%; border: 1px solid rgba(17, 24, 39, 0.18); flex-shrink: 0;
+  }
+  .offer-hero-actions {
+    display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line);
+  }
+  .offer-skip-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink-mid);
+    min-height: 44px; padding: 0 14px; border-radius: 10px; font-size: var(--font-desc); font-weight: 500;
+    cursor: pointer; font-family: inherit; flex-shrink: 0;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .offer-skip-btn:active { transform: scale(0.97); }
+  .offer-primary-btn {
+    appearance: none; border: none; flex: 1; min-height: 44px; padding: 0 16px; border-radius: 10px;
+    background: var(--brand); color: #FFFFFF; font-size: var(--font-sub); font-weight: 600;
+    cursor: pointer; font-family: inherit; box-shadow: 0 4px 12px var(--btn-shadow);
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .offer-primary-btn:active:not(:disabled):not([aria-busy="true"]) { transform: scale(0.97); opacity: 0.9; }
+  .offer-primary-btn[aria-busy="true"] { opacity: 0.92; cursor: wait; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  /* L2 Subordinate Candidate Offer Rows */
+  .offer-sub-card {
+    background: var(--l2-flat-bg); border: 1px solid var(--l2-border); border-radius: var(--l2-radius);
+    padding: 9px 12px; box-shadow: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+  }
+  .offer-sub-hit {
+    appearance: none; border: none; background: transparent; padding: 0; flex: 1; min-width: 0; min-height: 44px;
+    text-align: left; font-family: inherit; cursor: pointer; color: inherit;
+    display: flex; flex-direction: column; justify-content: center; gap: 3px;
+  }
+  .offer-sub-hit:active { opacity: 0.75; }
+  .offer-sub-title {
+    font-size: var(--font-sub); font-weight: 600; color: var(--ink); line-height: 1.25;
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  }
+  .offer-sub-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .offer-sub-fee { font-size: var(--font-body); font-weight: 600; color: var(--brand); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .offer-sub-meta {
+    font-size: var(--font-cap); color: var(--ink-mid); line-height: 1.25;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .offer-outline-btn {
+    appearance: none; border: 1px solid var(--brand-line); background: var(--brand-soft); color: var(--brand);
+    min-height: 44px; padding: 0 14px; border-radius: 9px; font-size: var(--font-desc); font-weight: 600;
+    cursor: pointer; font-family: inherit; flex-shrink: 0; white-space: nowrap;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .offer-outline-btn:active:not([aria-busy="true"]) { transform: scale(0.97); opacity: 0.85; }
+  .offer-outline-btn[aria-busy="true"] { cursor: wait; opacity: 0.92; }
+  .limit-notice-strip {
+    padding: 8px 12px; border-radius: 10px; background: var(--l2-recess-bg); border: 1px solid var(--l2-border);
+    font-size: var(--font-desc); color: var(--ink-mid); font-weight: 500; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  /* ===== Origin-Aware Popover + WeChat Native Modal / ActionSheet / ScanCode ===== */
+  .wx-pop-mask {
+    position: absolute; inset: 0; background: rgba(17, 24, 39, 0.14); z-index: 42;
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 130ms var(--ease-out), visibility 130ms;
+  }
+  .wx-pop-mask.open { visibility: visible; opacity: 1; pointer-events: auto; }
+  .origin-popover {
+    position: absolute; width: 236px; background: var(--card); color: var(--ink);
+    border: 1px solid var(--line-strong); border-radius: 14px; padding: 6px;
+    box-shadow: 0 12px 28px -4px rgba(17, 24, 39, 0.16), 0 4px 10px -2px rgba(17, 24, 39, 0.08);
+    transform-origin: var(--pop-origin, top left);
+  }
+  .pop-head {
+    padding: 6px 10px 4px; font-size: var(--font-cap); font-weight: 600; color: var(--ink-mid);
+  }
+  .pop-item {
+    appearance: none; border: none; width: 100%; min-height: 44px; padding: 8px 10px;
+    border-radius: 9px; background: transparent; color: var(--ink); font-family: inherit;
+    font-size: var(--font-sub); font-weight: 500; text-align: left; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background-color 120ms var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .pop-item:active { transform: scale(0.98); background: var(--soft); }
+  .pop-item.selected { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .pop-div { height: 1px; background: var(--line); margin: 4px 6px; }
+  .terms-list {
+    display: flex; flex-direction: column; gap: 12px; margin: 12px 0 16px;
+  }
+  .terms-item {
+    display: flex; align-items: flex-start; gap: 10px;
+    font-size: var(--font-body); line-height: 1.55; color: var(--ink); font-weight: 400;
+  }
+  .terms-num {
+    width: 22px; height: 22px; border-radius: 50%; background: var(--brand-soft); color: var(--brand);
+    font-size: var(--font-cap); font-weight: 600; display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 3px; font-variant-numeric: tabular-nums;
+  }
+
+  .wx-sys-mask {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.52);
+    display: flex; align-items: flex-end; justify-content: center; z-index: 40;
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 160ms var(--ease-out), visibility 160ms;
+  }
+  #abandonSheet { z-index: 46; }
+  .wx-sys-mask.open { visibility: visible; opacity: 1; pointer-events: auto; }
+  .wx-native-sheet, .wx-action-sheet {
+    width: 100%; max-height: 85%; overflow-y: auto; overscroll-behavior: contain;
+    background: #FFFFFF; border-radius: 18px 18px 0 0;
+    padding: 16px 20px 24px; color: rgba(0, 0, 0, 0.9);
+  }
+  .wx-action-sheet { background: #F7F7F7; padding: 8px 0 18px; }
+  .wx-as-head { padding: 10px 20px; text-align: center; font-size: var(--font-cap); color: rgba(0, 0, 0, 0.48); background: #FFF; border-bottom: 1px solid rgba(0, 0, 0, 0.06); }
+  .wx-as-item, .wx-as-cancel {
+    appearance: none; border: none; width: 100%; background: #FFFFFF; color: rgba(0, 0, 0, 0.9);
+    font-size: var(--font-body); min-height: 52px; font-family: inherit; cursor: pointer;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  }
+  .wx-as-cancel { border-bottom: none; margin-top: 8px; font-weight: 500; }
+  .wx-sheet-title { font-size: var(--font-body); font-weight: 600; margin: 0 0 10px; color: var(--ink); }
+  .wx-sheet-opt {
+    appearance: none; border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+    width: 100%; min-height: 48px; padding: 10px 14px; border-radius: 12px;
+    font-size: var(--font-sub); font-weight: 500; font-family: inherit; text-align: left;
+    display: flex; align-items: center; justify-content: space-between; cursor: pointer; margin-bottom: 8px;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-sheet-opt:active { transform: scale(0.98); }
+  .wx-sheet-opt.selected { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .wx-btn-pair { display: flex; gap: 12px; margin-top: 12px; }
+  .wx-btn-deny, .wx-btn-allow {
+    appearance: none; border: none; flex: 1; height: 46px; border-radius: 10px;
+    font-size: var(--font-body); font-weight: 600; cursor: pointer; font-family: inherit;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-btn-deny:active, .wx-btn-allow:active { transform: scale(0.97); }
+  .wx-btn-deny { background: #F2F2F2; color: rgba(0, 0, 0, 0.85); }
+  .wx-btn-allow { background: var(--wx-green-btn); color: #FFFFFF; }
+  .wx-auth-app { display: flex; align-items: center; gap: 8px; font-size: var(--font-desc); font-weight: 500; margin-bottom: 10px; }
+  .wx-app-dot { width: 22px; height: 22px; border-radius: 50%; background: var(--brand); color: #FFF; font-size: var(--font-cap); font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+
+  .wx-scan-overlay {
+    position: absolute; inset: 0; background: #111318; color: #FFFFFF;
+    display: none; flex-direction: column; justify-content: space-between; padding: 52px 24px 36px; z-index: 45;
+  }
+  .wx-scan-overlay.open { display: flex; }
+  .wx-scan-top { display: flex; align-items: center; justify-content: space-between; }
+  .wx-scan-close { appearance: none; border: none; background: rgba(255, 255, 255, 0.14); color: #FFF; width: 44px; height: 44px; border-radius: 50%; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .wx-scan-frame {
+    width: 220px; height: 170px; margin: 0 auto; border-radius: 12px; border: 1.5px solid rgba(255, 255, 255, 0.3);
+    background: rgba(255, 255, 255, 0.04); position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  }
+  .wx-scan-laser { position: absolute; left: 10px; right: 10px; top: 8px; height: 2px; background: var(--wx-green); box-shadow: 0 0 10px var(--wx-green); }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 76px; transform: translateX(-50%) translateY(8px);
+    background: rgba(17, 24, 39, 0.88); color: #FFF; padding: 8px 16px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; opacity: 0; pointer-events: none; white-space: nowrap; z-index: 50;
+    transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  /* Topinspo: Undo Toast (immediate non-blocking skip + 5s undo action bar) */
+  .undo-bar {
+    position: absolute; left: 16px; right: 16px; bottom: 74px; z-index: 51;
+    background: #1D2536; color: #FFFFFF; border-radius: 13px; overflow: hidden;
+    padding: 4px 6px 6px 14px; min-height: 50px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    box-shadow: 0 10px 28px rgba(17, 24, 39, 0.24);
+    opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(8px) scale(0.98);
+    transition: opacity 150ms var(--ease-out), transform 180ms var(--ease-out), visibility 150ms;
+  }
+  .undo-bar.show { opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0) scale(1); }
+  .undo-msg {
+    font-size: var(--font-desc); font-weight: 500; color: #FFFFFF; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .undo-action-btn {
+    appearance: none; border: 1px solid rgba(134, 239, 172, 0.30);
+    background: rgba(255, 255, 255, 0.12); color: #86EFAC;
+    min-height: 44px; padding: 0 13px; border-radius: 9px; flex-shrink: 0;
+    font-size: var(--font-desc); font-weight: 600; font-family: inherit; cursor: pointer;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .undo-action-btn:active { transform: scale(0.96); opacity: 0.85; }
+  .undo-timer-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+    background: #34D399; transform-origin: left center;
+  }
+
+  /* ===== Right Reviewer Panel ===== */
+  .reviewer {
+    width: 344px; height: min(812px, calc(100vh - 32px));
+    background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px;
+    box-shadow: var(--card-shadow); display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+  }
+  .rev-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .rev-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+  .ver-links { display: flex; gap: 4px; flex-wrap: wrap; }
+  .v-link {
+    font-size: 11px; font-weight: 600; color: var(--brand); text-decoration: none;
+    padding: 3px 7px; border-radius: 6px; background: var(--brand-soft); border: 1px solid var(--brand-line);
+  }
+  .rev-note { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-mid); padding: 7px 9px; border-radius: 9px; background: var(--soft); }
+  .rev-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 3px; }
+  .rev-btn {
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-mid);
+    padding: 5px 8px; border-radius: 7px; font-size: 11.5px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; text-align: left;
+  }
+  .rev-btn.active { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); font-weight: 600; }
+  .rev-sim-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .rev-sim {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink-mid);
+    padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: 500; cursor: pointer; font-family: inherit;
+  }
+
+  .rev-sim.active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+
+  @media (hover: hover) and (pointer: fine) {
+    .rev-btn:not(.active):hover, .rev-sim:hover { border-color: var(--brand); color: var(--brand); }
+    .undo-action-btn:hover { background: rgba(255, 255, 255, 0.20); }
+    .pop-item:not(.selected):hover { background: var(--soft); }
+    .v-link:hover { opacity: 0.85; }
+    .yarn-add-btn:not(.at-cap):hover, .yarn-basket-btn:hover { border-color: var(--brand); }
+    .yarn-clear-all-btn:hover { color: var(--bad); }
+  }
+  @media (max-width: 780px) {
+    .stage { flex-direction: column; height: auto; min-height: 100vh; overflow-y: auto; padding: 12px 10px 20px; }
+    .phone { width: min(375px, calc(100vw - 24px)); height: auto; min-height: 0; aspect-ratio: 375 / 812; }
+    .reviewer { width: min(375px, calc(100vw - 24px)); max-width: 100%; height: auto; max-height: none; }
+  }
+  @media (max-width: 460px) {
+    .stage { padding: 0; height: 100vh; height: 100dvh; overflow: hidden; }
+    .phone { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; aspect-ratio: auto; border-radius: 0; box-shadow: none; }
+    .wx-top { padding-top: env(safe-area-inset-top, 0px); }
+    .home-bar { height: max(12px, env(safe-area-inset-bottom, 0px)); }
+    .wx-status, .wx-notch, .reviewer { display: none; }
+  }
+  @media (max-height: 700px) {
+    .screen { padding: 6px 14px 8px; }
+    .phone.root-mode .screen { padding-top: 8px; }
+    .focus-card { padding: 11px 13px; }
+    .focus-title { margin: 5px 0 4px; }
+    .work-steps { margin-top: 8px; padding: 6px; }
+    .yarn-scroll { padding: 6px 12px 12px; gap: 6px; }
+    .yarn-claim-card { padding: 11px 14px; min-height: 48px; }
+    .yarn-row { padding: 5px 7px 5px 10px; min-height: 52px; }
+    .yarn-footer { padding: 6px 12px 8px; gap: 6px; }
+    .income-hero { padding: 11px 14px 10px; margin-bottom: 6px; }
+    .income-sub-grid { margin-top: 7px; padding-top: 7px; }
+    .cell-row { padding: 7px 12px; }
+    .offer-hero-card { padding: 10px 12px; gap: 6px; }
+    .offer-sub-card { padding: 6px 10px; }
+    .offer-stack { gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div id="phoneRoot" class="phone">
+    <header class="wx-top">
+      <div class="wx-status">
+        <span>9:41</span>
+        <div class="wx-notch" aria-hidden="true"></div>
+        <span>5G 100%</span>
+      </div>
+      <div class="wx-nav">
+        <button id="btnBack" class="wx-back hidden" type="button" onclick="goBack()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>返回</span>
+        </button>
+        <div id="navTitle" class="wx-title">无限天真</div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg>
+          <span class="wx-cap-div"></span>
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <div id="globalStatusBar" class="global-status-wrap"></div>
+
+    <main id="screen" class="screen" tabindex="-1"></main>
+
+    <!-- Native WeChat 3-Tab Bottom Bar (Shown on Root Tabs, Hidden in Focused Subflows) -->
+    <nav id="tabBar" class="wx-tabbar" role="tablist" aria-label="底部菜单"></nav>
+    <div id="homeBar" class="home-bar" aria-hidden="true"><span></span></div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="undoBar" class="undo-bar" role="status" aria-live="polite">
+      <span id="undoBarMsg" class="undo-msg">已跳过这单</span>
+      <button id="undoBarBtn" type="button" class="undo-action-btn" onclick="undoSkipOrder()">找回这单</button>
+      <span id="undoTimerBar" class="undo-timer-bar" aria-hidden="true"></span>
+    </div>
+
+    <!-- Pause Order Receiving Bottom Sheet -->
+    <div id="pauseSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('pauseSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="暂停接单设置">
+        <h2 class="wx-sheet-title">想休息多久？</h2>
+        <button type="button" class="wx-sheet-opt" onclick="applyPause('明早 8 点自动恢复')"><span>只歇今天（明早 8 点自动开）</span></button>
+        <button type="button" class="wx-sheet-opt" onclick="applyPause('周一自动恢复')"><span>歇这个周末（周一自动开）</span></button>
+        <button type="button" class="wx-sheet-opt" onclick="applyPause('手动恢复前暂停')"><span>一直休息（想接时再手动打开）</span></button>
+        <button type="button" class="ghost-btn" style="margin-top:6px;" onclick="closeMask('pauseSheet')">先不关</button>
+      </div>
+    </div>
+
+    <!-- Origin-Aware Anchored Popover: Max Keep Orders -->
+    <div id="limitPopover" class="wx-pop-mask" onclick="if(event.target===this) closeMask('limitPopover')">
+      <div id="limitPopoverBox" class="origin-popover" role="dialog" aria-modal="true" aria-label="手里留单数量设置">
+        <div class="pop-head">手里最多同时留几单？</div>
+        <div id="limitChoiceRow"></div>
+      </div>
+    </div>
+
+    <!-- Origin-Aware Anchored Popover: Pattern Screen Options -->
+    <div id="patternMenuPopover" class="wx-pop-mask" onclick="if(event.target===this) closeMask('patternMenuPopover')">
+      <div id="patternMenuPopoverBox" class="origin-popover" role="dialog" aria-modal="true" aria-label="图解页辅助选项">
+        <button type="button" id="darkModeSheetBtn" class="pop-item" onclick="toggleDarkPattern();closeMask('patternMenuPopover')">
+          <span>夜间黑底护眼</span>
+          <span id="darkModeSheetStatus" style="font-size:var(--font-desc);color:var(--brand);font-weight:600;">开启</span>
+        </button>
+        <div class="pop-div" aria-hidden="true"></div>
+        <button type="button" class="pop-item" onclick="openAbandonSheet()">
+          <span>临时有事不做了</span>
+          <span style="font-size:var(--font-desc);color:var(--ink-mid);">退回 ›</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 17px Comfortable Reading Order Terms Sheet (2026-11-27 Legal Spec) -->
+    <div id="orderTermsSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('orderTermsSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="本单接单保障说明">
+        <h2 class="wx-sheet-title">接单保障说明</h2>
+        <div class="terms-list">
+          <div class="terms-item"><span class="terms-num">1</span><span>手工费按件足额打到你银行卡；平时做单消耗的毛线可在「领毛线」免费领取，不扣手工费。</span></div>
+          <div class="terms-item"><span class="terms-num">2</span><span>接单后 12 小时内家里临时有事，点一下就能免费退回这一单。</span></div>
+          <div class="terms-item"><span class="terms-num">3</span><span>只要作品合格，就算买家收货后 7 天退货，这单手工费也照常给你结算。</span></div>
+        </div>
+        <button type="button" class="screen-cta" onclick="closeMask('orderTermsSheet')">我知道了</button>
+      </div>
+    </div>
+
+    <!-- 12h Voluntary Transfer Sheet -->
+    <div id="abandonSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('abandonSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="临时有事不做了">
+        <div id="abandonSheetBody"></div>
+      </div>
+    </div>
+
+    <!-- Native WeChat Camera/Album ActionSheet -->
+    <div id="wxMediaSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxMediaSheet')">
+      <div class="wx-action-sheet" role="dialog" aria-modal="true" aria-label="拍照方式">
+        <div id="wxMediaHint" class="wx-as-head">拍照</div>
+        <button type="button" class="wx-as-item" onclick="confirmPhoto()">拍摄</button>
+        <button type="button" class="wx-as-item" onclick="confirmPhoto()">从手机相册选择</button>
+        <button type="button" class="wx-as-cancel" onclick="closeMask('wxMediaSheet')">取消</button>
+      </div>
+    </div>
+
+    <!-- Native WeChat Subscribe Sheet -->
+    <div id="wxSubSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxSubSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="微信消息提醒">
+        <div class="wx-auth-app"><span class="wx-app-dot">天</span><span>无限天真</span><span style="color:rgba(0,0,0,0.5);font-weight:400;">申请</span></div>
+        <h2 class="wx-sheet-title">发送以下通知</h2>
+        <div style="padding:12px;border-radius:10px;background:var(--bg);display:flex;align-items:center;gap:10px;font-size:var(--font-sub);margin-bottom:8px;">
+          <span style="width:18px;height:18px;border-radius:4px;background:var(--wx-green);color:#FFF;display:inline-flex;align-items:center;justify-content:center;font-size:12px;">✓</span>
+          <span>照片结果与物流进度提醒</span>
+        </div>
+        <div class="wx-btn-pair">
+          <button type="button" class="wx-btn-deny" onclick="closeMask('wxSubSheet')">取消</button>
+          <button type="button" class="wx-btn-allow" onclick="confirmSubscribe()">允许</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- WeChat Address Picker Sheet -->
+    <div id="wxAddrSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxAddrSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="选择取件地址">
+        <h2 class="wx-sheet-title">选择上门取件地址</h2>
+        <button type="button" class="wx-sheet-opt" onclick="pickAddress('浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元')"><span class="mid-trunc"><span class="mid-trunc-head">浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 </span><span class="mid-trunc-tail">12 幢 1 单元</span></span></button>
+        <button type="button" class="wx-sheet-opt" onclick="pickAddress('浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 26 幢 3 单元')"><span class="mid-trunc"><span class="mid-trunc-head">浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 </span><span class="mid-trunc-tail">26 幢 3 单元</span></span></button>
+        <button type="button" class="wx-sheet-opt" onclick="pickAddress('浙江省杭州市余杭区仓前街道桂花城 8 幢')"><span class="mid-trunc"><span class="mid-trunc-head">浙江省杭州市余杭区仓前街道桂花城 </span><span class="mid-trunc-tail">8 幢</span></span></button>
+        <button type="button" class="wx-btn-deny" style="width:100%;" onclick="closeMask('wxAddrSheet')">取消</button>
+      </div>
+    </div>
+
+    <!-- Native WeChat ScanCode Fullscreen Overlay -->
+    <div id="wxScanOverlay" class="wx-scan-overlay" role="dialog" aria-modal="true" aria-label="扫一扫">
+      <div class="wx-scan-top">
+        <button type="button" class="wx-scan-close" aria-label="关闭扫一扫" onclick="closeScan()">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+        <span style="font-size:var(--font-body);font-weight:500;">扫一扫</span>
+        <span style="width:44px;"></span>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:center;gap:14px;">
+        <div class="wx-scan-frame">
+          <div class="wx-scan-laser"></div>
+          <svg width="96" height="96" viewBox="0 0 96 96" fill="none" aria-hidden="true" opacity="0.65">
+            <rect x="14" y="14" width="24" height="24" rx="2" stroke="#FFF" stroke-width="3"/>
+            <rect x="58" y="14" width="24" height="24" rx="2" stroke="#FFF" stroke-width="3"/>
+            <rect x="14" y="58" width="24" height="24" rx="2" stroke="#FFF" stroke-width="3"/>
+            <rect x="56" y="56" width="12" height="12" fill="#FFF"/>
+            <rect x="72" y="72" width="10" height="10" fill="#FFF"/>
+          </svg>
+        </div>
+        <div id="scanHintText" style="font-size:var(--font-desc);color:rgba(255,255,255,0.76);">对准包装袋上的二维码</div>
+      </div>
+      <button type="button" class="wx-btn-allow" style="width:100%;max-width:260px;margin:0 auto;" onclick="confirmScan()">扫好了</button>
+    </div>
+  </div>
+
+  <!-- ===== External Review Panel ===== -->
+  <aside class="reviewer" aria-label="v9 领毛线 R3-02 设计规范精修评审台">
+    <div class="rev-head">
+      <h2 class="rev-title">织女工作台 · v9 最新</h2>
+      <div class="ver-links">
+        <a class="v-link" href="./weaver-yarn-wireframes-r3.html">R3线框稿</a>
+        <a class="v-link" href="./weaver-workbench-v8.html">v8(上版)</a>
+        <a class="v-link" href="./weaver-workbench-v7.html">v7</a>
+        <a class="v-link" href="./weaver-funnel-prototype-v6.html">筛选v6</a>
+      </div>
+    </div>
+    <p class="rev-note"><strong>v9 · R3-02 规范精修版</strong>：<b>极简顶卡「你有 N 团免费毛线可领」</b>｜<b>无字纯「+」按钮同位连点</b>｜<b>「满三团寄出」三段式绿色进度条动效（1/3 → 2/3 → 全绿）</b>｜<b>12 色上下滑 + 吸顶窄条 + 底部已选篮</b>。</p>
+    <div class="rev-sim-row" aria-label="领毛线团数快捷切换">
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(6, {})">6团(未选·测进度动效)</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(6, {milk:2,tan:1})">6团(已满3团)</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(1, {})">1团(先记下)</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(2, {})">2团</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(3, {})">3团(起寄)</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(10, {milk:2,tan:1})">10团</button>
+      <button class="rev-sim" type="button" onclick="simSetYarnQuota(0, {})">0团</button>
+      <button class="rev-sim" type="button" onclick="simToggleYarnTransit()">切：在途毛线</button>
+    </div>
+    <div id="revList" class="rev-list"></div>
+    <div class="rev-sim-row">
+      <button class="rev-sim" type="button" onclick="simToggleChannel()">切：小程序单 / 抖店单</button>
+      <button class="rev-sim" type="button" onclick="simCourierPickedUp()">测：快递拿走(+攒毛线)</button>
+      <button class="rev-sim" type="button" onclick="simPhotoApprove()">测：照片通过</button>
+      <button class="rev-sim" type="button" onclick="simPhotoReject()">测：背面线头打回</button>
+      <button class="rev-sim" type="button" onclick="simToggleSkipReview()">切：免等照片直装袋</button>
+      <button class="rev-sim" type="button" onclick="simStalled24h()">测：24小时停工询问</button>
+      <button class="rev-sim" type="button" onclick="simBuyerCancelledKeep()">测：买家退单留现货</button>
+      <button class="rev-sim" type="button" onclick="simToggleAbandonWindow()">切：12小时内/外转单</button>
+      <button class="rev-sim" id="slow3gBtn" type="button" onclick="simToggleSlow3G()">切：弱网慢速(3G)</button>
+      <button class="rev-sim" id="failOnceBtn" type="button" onclick="simArmNetFailOnce()">测：断网保输入重试</button>
+      <button class="rev-sim" id="worstCaseBtn" type="button" onclick="simToggleWorstCase()">测：极限文案数据</button>
+      <button class="rev-sim" type="button" onclick="resetAll()">重置全程</button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const STITCHES = [
+  { r: "第 12 圈", t: "隔 3 针减 1 针，共 24 针" },
+  { r: "第 13 圈", t: "全圈不加不减，钩 24 短针" },
+  { r: "第 14 圈", t: "换奶白线，钩 24 短针" },
+  { r: "第 15 圈", t: "隔 2 针减 1 针，共 18 针" },
+  { r: "第 16 圈", t: "往里均匀塞满棉花，手捏定型" },
+  { r: "第 17 圈", t: "每针收紧并藏好线头，完成" }
+];
+
+/* Hidden backend yarn account unit (never exposed in weaver UI; UI only surfaces integer redeemable skeins) */
+const SKEIN_HIDDEN_CREDIT = 178;
+
+const YARNS_12 = [
+  { code: "milk",   n: "奶白", c: "#FAF8F3" },
+  { code: "cream",  n: "米黄", c: "#E6DAC7" },
+  { code: "tan",    n: "浅棕", c: "#B47449" },
+  { code: "pink",   n: "粉色", c: "#EBB7BE" },
+  { code: "red",    n: "大红", c: "#B85542" },
+  { code: "yellow", n: "鹅黄", c: "#EED27E" },
+  { code: "green",  n: "浅绿", c: "#7B9C87" },
+  { code: "blue",   n: "浅蓝", c: "#88A4B8" },
+  { code: "purple", n: "浅紫", c: "#AEA0B8" },
+  { code: "gray",   n: "浅灰", c: "#C5C7CC" },
+  { code: "brown",  n: "深棕", c: "#5A4438" },
+  { code: "black",  n: "黑色", c: "#2B2D33" }
+];
+
+const SCREENS = [
+  { id: "tab_offers",     label: "1. 接单页（开关 + 待接新单）", tag: "Tab 1" },
+  { id: "tab_work",       label: "2. 干活页（当前1单 + 排队锁）", tag: "Tab 2" },
+  { id: "offer_detail",   label: "3. 新单详情（接单 / 先不接）", tag: "详情" },
+  { id: "pattern",        label: "4. 歌词式图解（常亮 + 上一圈）", tag: "图解" },
+  { id: "photo_1",        label: "5-1 正面放纸卡拍照", tag: "1/3" },
+  { id: "photo_2",        label: "5-2 背面看线头拍照", tag: "2/3" },
+  { id: "photo_3",        label: "5-3 侧面捏饱满度拍照", tag: "3/3" },
+  { id: "photo_wait",     label: "5-4 等待看照片（含提醒弹窗）", tag: "等待" },
+  { id: "pack_scan",      label: "6-1 装袋并扫码", tag: "扫贴纸" },
+  { id: "pack_pickup",    label: "6-2a 预约上门取件（小程序单）", tag: "快递100" },
+  { id: "pack_report",    label: "6-2b 通知叫快递（抖店单）", tag: "运营寄件" },
+  { id: "pack_self_ship", label: "6-3 自己去驿站寄", tag: "自寄" },
+  { id: "pack_done",      label: "6-4 等快递拿走解锁下一单", tag: "等揽收" },
+  { id: "tab_yarn",       label: "7. 领毛线（R3-02 进度条+已选篮）", tag: "Tab 3" },
+  { id: "tab_income",     label: "8-1 收入看板（含绑卡与客服）", tag: "Tab 4" },
+  { id: "bank_card",      label: "8-2 首次绑收款银行卡", tag: "绑卡" },
+  { id: "help_ticket",    label: "8-3 遇到问题找客服", tag: "客服" }
+];
+
+const ROOT_TABS = new Set(["tab_offers", "tab_work", "tab_yarn", "tab_income"]);
+
+function createInitialSeed() {
+  return {
+    activeOrder: {
+      id: "ord2",
+      channel: "mp_wechat", // mp_wechat | douyin_online
+      name: "小蘑菇钥匙扣",
+      spec: "共 17 圈",
+      fee: 18,
+      _hiddenYarnCredit: 107,
+      due: "5 月 27 日前做好",
+      area: "江苏省苏州市",
+      needColors: "奶白 · 大红",
+      step: "making", // making | photo_wait | awaiting_seal | waiting_pickup
+      roundIdx: 2,
+      totalRounds: 6,
+      acceptedHoursAgo: 4,
+      stalled24h: false,
+      buyerCancelledKeep: false,
+      isReadyStock: false,
+      shipMode: "pickup",
+      pickupSlot: "今天 14:00-16:00",
+      trackingNo: ""
+    },
+    offers: [
+      { id: "ord1", channel: "mp_wechat", name: "奶油小熊发圈（2 个装）", spec: "高约 6 厘米", fee: 28, _hiddenYarnCredit: 182, due: "5 月 28 日前做好", area: "浙江省杭州市", remainMin: 42, needColors: "奶白 · 浅棕 · 粉色", isReadyStock: false },
+      { id: "ord6", channel: "douyin_online", name: "小羊桌面摆件", spec: "高约 12 厘米", fee: 42, _hiddenYarnCredit: 0, due: "今天内装袋寄出", area: "上海市徐汇区", remainMin: 55, needColors: "", isReadyStock: true },
+      { id: "ord8", channel: "mp_wechat", name: "草莓钥匙扣", spec: "高约 5 厘米", fee: 18, _hiddenYarnCredit: 107, due: "5 月 30 日前做好", area: "浙江省金华市", remainMin: 35, needColors: "大红 · 浅绿", isReadyStock: false }
+    ],
+    queuedOrders: [
+      { id: "ord5", channel: "douyin_online", name: "郁金香包挂件", spec: "共 20 圈", fee: 24, _hiddenYarnCredit: 185, due: "5 月 29 日前做好", area: "浙江省温州市", needColors: "浅棕 · 粉色", isReadyStock: false }
+    ]
+  };
+}
+
+const seed0 = createInitialSeed();
+let prevYarnProgPct = 0;
+let lastRenderedView = "";
+const state = {
+  view: "tab_yarn",
+  backStack: [],
+  accepting: true,
+  pauseText: "",
+  maxKeepOrders: 3,
+  workBucket: "active", // active | offer | queued
+  offerCursor: 0,
+  activeOrder: seed0.activeOrder,
+  offers: seed0.offers,
+  queuedOrders: seed0.queuedOrders,
+  darkPattern: false,
+  stitchIdx: 2,
+  photos: [false, false, false],
+  photoState: "waiting", // waiting | approved | rejected
+  skipReview: false,
+  retakeMode: false,
+  subscribed: false,
+  bagScanned: false,
+  sealPhotoDone: false,
+  pickupAddr: "浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元",
+  pickupSlot: "今天 14:00-16:00",
+  shipMode: "pickup", // pickup | self_ship
+  trackingNo: "",
+  _hiddenYarnCredit: 1090, // Hidden backend account; floor(1090 / 178) = 6 skeins
+  yarnCart: {},
+  savedYarn: {},
+  yarnBasketOpen: false,
+  yarnScrolled: false,
+  yarnScrollTop: 0,
+  yarnInTransit: false,
+  lastShippedSkeins: 3,
+  pendingMediaTarget: null,
+  scanPurpose: "bag",
+  manualTrackingOpen: false,
+  selfShipErr: "",
+  packErr: false,
+  bankName: "",
+  bankCardNo: "",
+  bankErr: "",
+  ticketKind: "毛线少了或发错",
+  ticketNote: "",
+  netMode: "normal", // normal | slow3g | fail_once
+  pendingAction: "",
+  netRetryKey: "",
+  addrCopied: false,
+  lastSkippedOffer: null,
+  exitingOfferId: "",
+  worstCaseMode: false
+};
+
+const ICO = {
+  check: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
+  cross: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`,
+  chevDown: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`,
+  chevUp: `<svg class="yarn-basket-chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>`,
+  plus: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`,
+  minus: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>`,
+  sliders: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--card)"/><circle cx="15" cy="17" r="2.5" fill="var(--card)"/></svg>`,
+  lock: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 018 0v4"/></svg>`,
+  pin: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s7-5.6 7-11a7 7 0 10-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>`,
+  clock: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>`,
+  moon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 019.5 4 8.5 8.5 0 1020 14.5z"/></svg>`,
+  camera: `<svg width="32" height="32" viewBox="0 0 36 36" fill="none" aria-hidden="true"><rect x="4.5" y="9.5" width="27" height="20" rx="4.5" stroke="var(--brand)" stroke-width="1.7"/><path d="M12.5 9.5l2-3.5h7l2 3.5" stroke="var(--brand)" stroke-width="1.7" stroke-linejoin="round"/><circle cx="18" cy="19.5" r="5.2" fill="var(--brand-soft)" stroke="var(--brand)" stroke-width="1.7"/><circle cx="26.5" cy="14" r="1.2" fill="var(--brand)"/></svg>`,
+  scan: `<svg width="28" height="28" viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M6 12V7.5A1.5 1.5 0 017.5 6H12M30 12V7.5A1.5 1.5 0 0028.5 6H24M6 24v4.5A1.5 1.5 0 007.5 30H12M30 24v4.5a1.5 1.5 0 01-1.5 1.5H24" stroke="var(--wx-green)" stroke-width="2" stroke-linecap="round"/><rect x="12" y="12" width="12" height="12" rx="2" stroke="var(--brand)" stroke-width="1.6"/></svg>`,
+  copy: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>`,
+  offerTab: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7a2 2 0 012-2h12a2 2 0 012 2v10a2 2 0 01-2 2H6a2 2 0 01-2-2V7z"/><path d="M4 13h4l2 2h4l2-2h4"/></svg>`,
+  workTab: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10h8M8 14h5"/></svg>`,
+  yarnTab: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.5 9.5c4.2-2 8.8-2 13 0M5 14c5-1.2 9.5-.5 14 1.5M8.5 19c3.5-3 6.8-6 9-11"/></svg>`,
+  incomeTab: `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 8.5l3 3 3-3M9 12.5h6M9 15.5h6M12 11.5v6"/></svg>`,
+  wxBubble: `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.5 4C5.3 4 2 6.8 2 10.3c0 2 1.1 3.7 2.8 4.9l-.7 2.2 2.4-1.2c.9.3 2 .4 3 .4h.5c-.2-.5-.3-1.1-.3-1.7 0-3 2.9-5.4 6.5-5.4h.7C16.2 6.4 13.1 4 9.5 4z"/><path d="M16.2 10.5c-3.1 0-5.6 2.1-5.6 4.7s2.5 4.7 5.6 4.7c.7 0 1.4-.1 2-.3l1.9 1-.5-1.8c1.3-.9 2-2.2 2-3.6 0-2.6-2.4-4.7-5.4-4.7z"/></svg>`
+};
+
+function hideUndoToast() {
+  const bar = document.getElementById("undoBar");
+  if (bar) bar.classList.remove("show");
+  clearTimeout(showUndoToast._t);
+}
+function showUndoToast(msg) {
+  document.getElementById("toast")?.classList.remove("show");
+  const bar = document.getElementById("undoBar");
+  const msgEl = document.getElementById("undoBarMsg");
+  if (!bar || !msgEl) return;
+  msgEl.textContent = msg;
+  bar.classList.remove("show");
+  void bar.offsetWidth;
+  bar.classList.add("show");
+  clearTimeout(showUndoToast._t);
+  showUndoToast._t = setTimeout(() => {
+    bar.classList.remove("show");
+    state.lastSkippedOffer = null;
+  }, 5000);
+}
+function showToast(msg) {
+  hideUndoToast();
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2800);
+}
+function escHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderMidTrunc(raw, mode = "addr") {
+  const str = String(raw ?? "");
+  if (!str) return "";
+  if (mode === "addr") {
+    const m = str.match(/^(.*?)(\s*[0-9一二三四五六七八九十]+\s*(?:幢|栋|号楼|号|弄|室|组|队|单元).*)$/);
+    const head = m && m[1] ? m[1] : str.slice(0, Math.max(1, str.length - 7));
+    const tail = m && m[1] ? m[2] : str.slice(Math.max(1, str.length - 7));
+    return `<span class="mid-trunc"><span class="mid-trunc-head">${escHtml(head)}</span><span class="mid-trunc-tail">${escHtml(tail)}</span></span>`;
+  }
+  if (str.length <= 8) return `<span style="font-variant-numeric:tabular-nums;">${escHtml(str)}</span>`;
+  const head = str.slice(0, -5);
+  const tail = str.slice(-5);
+  return `<span class="mid-trunc" style="font-variant-numeric:tabular-nums;"><span class="mid-trunc-head">${escHtml(head)}</span><span class="mid-trunc-tail">${escHtml(tail)}</span></span>`;
+}
+function setChromeInert(flag) {
+  ["#phoneRoot > .wx-top", "#globalStatusBar", "#screen", "#tabBar"].forEach((sel) => {
+    const node = document.querySelector(sel);
+    if (node) node.inert = Boolean(flag);
+  });
+}
+const maskStack = [];
+function openMask(id) {
+  const trigger = document.activeElement;
+  const existIdx = maskStack.findIndex((m) => m.id === id);
+  if (existIdx >= 0) maskStack.splice(existIdx, 1);
+  maskStack.push({ id, trigger });
+  setChromeInert(true);
+  const el = document.getElementById(id);
+  el.classList.add("open");
+  const focusable = el.querySelector("button, input, [tabindex]");
+  if (focusable) focusable.focus();
+}
+function openOriginPopover(maskId, boxId, triggerEl, origin = "top left") {
+  const phone = document.getElementById("phoneRoot");
+  const box = document.getElementById(boxId);
+  if (phone && box && triggerEl) {
+    const pr = phone.getBoundingClientRect();
+    const tr = triggerEl.getBoundingClientRect();
+    const left = Math.max(12, Math.min(pr.width - 248, Math.round(tr.left - pr.left)));
+    const top = Math.round(tr.bottom - pr.top + 4);
+    box.style.left = `${left}px`;
+    box.style.top = `${top}px`;
+    box.style.setProperty("--pop-origin", origin);
+  }
+  openMask(maskId);
+}
+function closeMask(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove("open");
+  const idx = maskStack.findIndex((m) => m.id === id);
+  const closed = idx >= 0 ? maskStack.splice(idx, 1)[0] : null;
+  const anyStillOpen = Boolean(document.querySelector(".wx-pop-mask.open, .wx-sys-mask.open, .wx-scan-overlay.open"));
+  if (!anyStillOpen) setChromeInert(false);
+  if (closed && closed.trigger && typeof closed.trigger.focus === "function") {
+    closed.trigger.focus();
+  }
+}
+function closeAllMasks() {
+  while (maskStack.length > 0) {
+    const top = maskStack.pop();
+    document.getElementById(top.id)?.classList.remove("open");
+  }
+  setChromeInert(false);
+}
+function clearAsyncTransient() {
+  clearTimeout(runAsyncAction._t);
+  state.pendingAction = "";
+  state.netRetryKey = "";
+}
+function runAsyncAction(key, fn) {
+  if (state.pendingAction) return;
+  state.netRetryKey = "";
+  if (state.netMode === "normal") {
+    fn();
+    return;
+  }
+  state.pendingAction = key;
+  render("none");
+  const delay = state.netMode === "fail_once" ? 600 : 850;
+  clearTimeout(runAsyncAction._t);
+  runAsyncAction._t = setTimeout(() => {
+    const shouldFail = state.netMode === "fail_once";
+    state.pendingAction = "";
+    if (shouldFail) {
+      state.netMode = "normal";
+      state.netRetryKey = key;
+      render("none");
+      return;
+    }
+    fn();
+  }, delay);
+}
+function renderBtnContent(key, normalHtml, pendingLabel = "正在提交…", spinCls = "") {
+  const busy = state.pendingAction === key;
+  return `<span class="btn-load-wrap ${busy ? "is-busy" : ""}">` +
+    `<span class="btn-load-label" ${busy ? 'aria-hidden="true"' : ""}>${normalHtml}</span>` +
+    (busy ? `<span class="btn-load-overlay"><span class="btn-spinner ${spinCls}" aria-hidden="true"></span>${pendingLabel ? `<span>${pendingLabel}</span>` : ""}</span>` : "") +
+  `</span>`;
+}
+function renderNetRetryNotice(key) {
+  if (state.netRetryKey !== key) return "";
+  return `<div class="net-retry-bar" role="alert"><span>网络有点慢，你刚才填选的内容都在，再点一次即可</span></div>`;
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const topId = maskStack.length > 0
+      ? maskStack[maskStack.length - 1].id
+      : ([...document.querySelectorAll(".wx-pop-mask.open, .wx-sys-mask.open, .wx-scan-overlay.open")].pop()?.id || "");
+    if (topId) {
+      closeMask(topId);
+      return;
+    }
+    if (state.yarnBasketOpen) {
+      state.yarnBasketOpen = false;
+      render("none");
+      document.getElementById("yarnBasketToggleBtn")?.focus();
+    }
+    return;
+  }
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    const tab = e.target && e.target.closest ? e.target.closest('[role="tab"]') : null;
+    const list = tab ? tab.closest('[role="tablist"]') : null;
+    if (!tab || !list) return;
+    const tabs = [...list.querySelectorAll('[role="tab"]')];
+    const idx = tabs.indexOf(tab);
+    if (idx < 0) return;
+    e.preventDefault();
+    const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    tabs[nextIdx].click();
+    const refreshedList = document.querySelector(`[aria-label="${list.getAttribute("aria-label")}"]`);
+    const nextTabs = refreshedList ? [...refreshedList.querySelectorAll('[role="tab"]')] : [];
+    if (nextTabs[nextIdx]) nextTabs[nextIdx].focus();
+  }
+});
+
+function navigate(nextView, dir = "fwd") {
+  clearAsyncTransient();
+  if (nextView !== state.view) {
+    if (ROOT_TABS.has(nextView)) {
+      state.backStack = [];
+    } else if (dir === "fwd") {
+      state.backStack.push(state.view);
+    }
+    state.view = nextView;
+  }
+  render(dir);
+}
+function switchTab(tabId) {
+  clearAsyncTransient();
+  if (tabId !== "tab_yarn") state.yarnBasketOpen = false;
+  state.backStack = [];
+  state.view = tabId;
+  render("none");
+}
+function goBack() {
+  clearAsyncTransient();
+  if (state.backStack.length > 0) {
+    const prev = state.backStack.pop();
+    state.view = prev;
+    render("back");
+    return;
+  }
+  state.view = "tab_work";
+  render("back");
+}
+
+function getActiveOrder() { return state.activeOrder; }
+function unfinishedCount() { return (state.activeOrder ? 1 : 0) + state.queuedOrders.length; }
+function promoteNextOrderIfNeeded() {
+  if (state.activeOrder || state.queuedOrders.length === 0) return false;
+  const next = state.queuedOrders.shift();
+  state.activeOrder = {
+    ...next,
+    step: next.isReadyStock ? "awaiting_seal" : "making",
+    roundIdx: 0,
+    totalRounds: STITCHES.length,
+    acceptedHoursAgo: 1,
+    stalled24h: false,
+    buyerCancelledKeep: false,
+    shipMode: "pickup",
+    pickupSlot: state.pickupSlot,
+    trackingNo: ""
+  };
+  state.stitchIdx = 0;
+  state.photos = [false, false, false];
+  state.photoState = "waiting";
+  state.bagScanned = false;
+  state.sealPhotoDone = false;
+  return true;
+}
+function sumYarnMap(mapObj) {
+  return Object.values(mapObj || {}).reduce((s, n) => s + (n > 0 ? n : 0), 0);
+}
+function clampYarnMap(mapObj, maxQ) {
+  let left = Math.max(0, maxQ);
+  const out = {};
+  for (const [k, v] of Object.entries(mapObj || {})) {
+    const t = Math.min(left, v);
+    if (t > 0) {
+      out[k] = t;
+      left -= t;
+    }
+  }
+  return out;
+}
+function yarnMeta(code) {
+  return YARNS_12.find((y) => y.code === code) || YARNS_12[0];
+}
+function fmtYarnMap(mapObj) {
+  return Object.entries(mapObj || {})
+    .filter(([, v]) => v > 0)
+    .map(([k, v]) => `${yarnMeta(k).n}×${v}`)
+    .join("、");
+}
+function redeemableSkeins() {
+  return Math.floor(state._hiddenYarnCredit / SKEIN_HIDDEN_CREDIT);
+}
+function syncYarnAccountState() {
+  const totalAvail = redeemableSkeins();
+  const savedCnt = sumYarnMap(state.savedYarn);
+  if (savedCnt > 0 && totalAvail > savedCnt) {
+    for (const [k, v] of Object.entries(state.savedYarn)) {
+      if (v > 0) state.yarnCart[k] = (state.yarnCart[k] || 0) + v;
+    }
+    state.savedYarn = {};
+  } else if (savedCnt > totalAvail) {
+    state.savedYarn = clampYarnMap(state.savedYarn, totalAvail);
+  }
+  const activeSaved = sumYarnMap(state.savedYarn);
+  const pickBudget = activeSaved > 0 ? 0 : totalAvail;
+  state.yarnCart = clampYarnMap(state.yarnCart, pickBudget);
+  if (sumYarnMap(state.yarnCart) === 0) state.yarnBasketOpen = false;
+}
+function unallocatedYarnSkeins() {
+  return Math.max(0, redeemableSkeins() - sumYarnMap(state.savedYarn));
+}
+function shortCraftTag(rawName) {
+  const cleaned = String(rawName || "")
+    .replace(/（.*?）|\(.*?\)/g, "")
+    .replace(/(立体毛绒|加厚升级|双件礼盒装|手工定制|现货直发|礼盒款|钥匙扣|包挂件|桌面摆件|发圈|挂件|摆件|胸针)/g, "")
+    .trim();
+  const core = (cleaned || String(rawName || "").slice(0, 4)).slice(0, 4);
+  return `${core}在用`;
+}
+function getYarnColorSections() {
+  const tagByCode = new Map();
+  const inHandOrders = [state.activeOrder, ...state.queuedOrders].filter(Boolean);
+  for (const ord of inHandOrders) {
+    if (!ord.needColors) continue;
+    const tag = shortCraftTag(ord.name);
+    for (const part of ord.needColors.split("·")) {
+      const cname = part.trim();
+      const found = YARNS_12.find((y) => y.n === cname);
+      if (found && !tagByCode.has(found.code)) tagByCode.set(found.code, tag);
+    }
+  }
+  if (tagByCode.size === 0) {
+    tagByCode.set("milk", "常用色");
+    tagByCode.set("tan", "常用色");
+    tagByCode.set("red", "常用色");
+  }
+  const inOrder = [];
+  const others = [];
+  for (const y of YARNS_12) {
+    if (tagByCode.has(y.code)) inOrder.push({ ...y, useTag: tagByCode.get(y.code) });
+    else others.push({ ...y, useTag: "" });
+  }
+  return { inOrder, others, hasInHandOrders: inHandOrders.some((o) => Boolean(o.needColors)) };
+}
+
+/* ===== Actions ===== */
+function renderYarnColorDots(needColorsStr) {
+  if (!needColorsStr) return "";
+  return needColorsStr
+    .split("·")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((name) => {
+      const found = YARNS_12.find((y) => y.n === name);
+      return found ? `<span class="yarn-mini-dot" style="background:${found.c};" aria-hidden="true"></span>` : "";
+    })
+    .join("");
+}
+function toggleAcceptSwitch() {
+  if (!state.accepting) {
+    state.accepting = true;
+    state.pauseText = "";
+    render("none");
+    showToast("已恢复接单");
+    return;
+  }
+  openMask("pauseSheet");
+}
+function openLimitSheet(btnEl) {
+  const row = document.getElementById("limitChoiceRow");
+  row.innerHTML = [2, 3, 4].map((n) => `
+    <button type="button" class="pop-item ${state.maxKeepOrders === n ? "selected" : ""}" onclick="setMaxKeep(${n})">
+      <span>最多同时留 ${n} 单</span>
+      ${state.maxKeepOrders === n ? `<span>${ICO.check(14)}</span>` : ""}
+    </button>
+  `).join("");
+  openOriginPopover("limitPopover", "limitPopoverBox", btnEl || document.getElementById("limitPillBtn"), "top left");
+}
+function openPatternMore(btnEl) {
+  const st = document.getElementById("darkModeSheetStatus");
+  if (st) st.textContent = state.darkPattern ? "已开启" : "开启";
+  openOriginPopover("patternMenuPopover", "patternMenuPopoverBox", btnEl || document.getElementById("patternMoreBtn"), "top left");
+}
+function setMaxKeep(n) {
+  state.maxKeepOrders = n;
+  closeMask("limitPopover");
+  render("none");
+  showToast(`手里最多留 ${n} 单`);
+}
+function applyPause(txt) {
+  state.accepting = false;
+  state.pauseText = txt;
+  closeMask("pauseSheet");
+  render("none");
+  showToast("已暂停接单");
+}
+function pickBucket(b) {
+  state.workBucket = b;
+  render("none");
+}
+function moveOfferCursor(delta) {
+  if (state.offers.length <= 1) return;
+  state.offerCursor = Math.max(0, Math.min(state.offers.length - 1, state.offerCursor + delta));
+  render("none");
+}
+
+function acceptOrder(orderId, actionKey = "accept_order") {
+  const held = unfinishedCount();
+  if (held >= state.maxKeepOrders) {
+    showToast(`手里最多留 ${state.maxKeepOrders} 单，做完寄走再接`);
+    return;
+  }
+  runAsyncAction(actionKey, () => {
+    const idx = state.offers.findIndex((x) => x.id === orderId);
+    if (idx < 0) return;
+    const [o] = state.offers.splice(idx, 1);
+    state.offerCursor = Math.max(0, Math.min(state.offerCursor, state.offers.length - 1));
+
+    if (!state.activeOrder) {
+      state.activeOrder = {
+        ...o,
+        step: o.isReadyStock ? "awaiting_seal" : "making",
+        roundIdx: 0,
+        totalRounds: STITCHES.length,
+        acceptedHoursAgo: 1,
+        stalled24h: false,
+        buyerCancelledKeep: false,
+        shipMode: "pickup",
+        pickupSlot: state.pickupSlot,
+        trackingNo: ""
+      };
+      state.stitchIdx = 0;
+      state.photos = [false, false, false];
+      state.bagScanned = false;
+      state.sealPhotoDone = false;
+      state.workBucket = "active";
+      if (o.isReadyStock) {
+        navigate("pack_scan", "fwd");
+        showToast("已接下，直接装袋寄出");
+      } else {
+        navigate("pattern", "fwd");
+        showToast("已接单，开始看图解");
+      }
+      return;
+    }
+
+    state.queuedOrders.push(o);
+    render("none");
+    showToast("已接单，已放进「干活」页排队");
+  });
+}
+function keepStalledOrder() {
+  if (!state.activeOrder) return;
+  state.activeOrder.stalled24h = false;
+  render("none");
+  showToast("已为你留住这单");
+}
+function rejectOrder(orderId) {
+  if (state.exitingOfferId) return;
+  const idx = state.offers.findIndex((x) => x.id === orderId);
+  if (idx < 0) return;
+  const commitSkip = () => {
+    state.exitingOfferId = "";
+    const curIdx = state.offers.findIndex((x) => x.id === orderId);
+    if (curIdx < 0) return;
+    const [removed] = state.offers.splice(curIdx, 1);
+    state.lastSkippedOffer = { item: removed, index: curIdx };
+    state.offerCursor = Math.max(0, Math.min(state.offerCursor, state.offers.length - 1));
+    if (state.view === "offer_detail") {
+      state.backStack = [];
+      state.view = "tab_offers";
+      render("back");
+    } else {
+      render("fwd");
+    }
+    showUndoToast(`已跳过「${removed.name}」`);
+  };
+  const cardEl = state.view === "tab_offers" ? document.querySelector(`[data-offer-id="${orderId}"]`) : null;
+  const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (cardEl && !reduceMotion) {
+    state.exitingOfferId = orderId;
+    cardEl.classList.add("offer-card-exit");
+    setTimeout(commitSkip, 165);
+  } else {
+    commitSkip();
+  }
+}
+function undoSkipOrder() {
+  if (!state.lastSkippedOffer) return;
+  const { item, index } = state.lastSkippedOffer;
+  state.lastSkippedOffer = null;
+  hideUndoToast();
+  if (!state.offers.some((x) => x.id === item.id)) {
+    const pos = Math.max(0, Math.min(index, state.offers.length));
+    state.offers.splice(pos, 0, item);
+  }
+  render("back");
+  showToast("已为你找回这一单");
+}
+function openOrderDetail(orderId) {
+  state.selectedOfferId = orderId;
+  navigate("offer_detail", "fwd");
+}
+function openPattern() {
+  if (!state.activeOrder) return;
+  state.stitchIdx = state.activeOrder.roundIdx ?? 0;
+  navigate("pattern", "fwd");
+}
+
+function toggleDarkPattern() {
+  const phone = document.getElementById("phoneRoot");
+  phone.classList.add("no-theme-anim");
+  state.darkPattern = !state.darkPattern;
+  render("none");
+  requestAnimationFrame(() => phone.classList.remove("no-theme-anim"));
+}
+function stepPattern(delta) {
+  const next = Math.max(0, Math.min(STITCHES.length - 1, state.stitchIdx + delta));
+  state.stitchIdx = next;
+  const o = getActiveOrder();
+  if (o) o.roundIdx = next;
+  try { if (delta > 0 && navigator.vibrate) navigator.vibrate(15); } catch (_) {}
+  render("none");
+  const rip = document.getElementById("tapRipple");
+  if (rip) { rip.classList.remove("active"); void rip.offsetWidth; rip.classList.add("active"); }
+}
+function finishPatternToPhoto() {
+  state.retakeMode = false;
+  state.photos = [false, false, false];
+  navigate("photo_1", "fwd");
+}
+function openAbandonSheet() {
+  const o = getActiveOrder();
+  const within12h = (o?.acceptedHoursAgo ?? 4) <= 12;
+  const body = document.getElementById("abandonSheetBody");
+  if (within12h) {
+    body.innerHTML = `
+      <h2 class="wx-sheet-title">接单 12 小时内可免费退单</h2>
+      <p class="lead">临时有事可以放心退回。</p>
+      <div class="wx-btn-pair">
+        <button type="button" class="wx-btn-deny" onclick="closeMask('abandonSheet')">继续钩</button>
+        <button type="button" class="wx-btn-allow" style="background:var(--brand);" onclick="confirmFreeTransfer()">退回这一单</button>
+      </div>
+    `;
+  } else {
+    body.innerHTML = `
+      <h2 class="wx-sheet-title">已接单超过 12 小时</h2>
+      <p class="lead">现在退单会耽误买家收货，有急事请先找客服换人。</p>
+      <div class="wx-btn-pair">
+        <button type="button" class="wx-btn-deny" onclick="closeMask('abandonSheet')">回去继续钩</button>
+        <button type="button" class="wx-btn-allow" style="background:var(--brand);" onclick="closeMask('abandonSheet');showToast('已打开客服对话')">找客服帮忙</button>
+      </div>
+    `;
+  }
+  openMask("abandonSheet");
+}
+function confirmFreeTransfer() {
+  state.activeOrder = null;
+  const promoted = promoteNextOrderIfNeeded();
+  closeAllMasks();
+  state.workBucket = "active";
+  switchTab("tab_work");
+  showToast(promoted ? "已退回，下一单已自动开启" : "已退回");
+}
+
+function openMediaForPhoto(idx, hint) {
+  state.pendingMediaTarget = idx;
+  document.getElementById("wxMediaHint").textContent = hint;
+  openMask("wxMediaSheet");
+}
+function confirmPhoto() {
+  const target = state.pendingMediaTarget;
+  closeMask("wxMediaSheet");
+  if (target === "seal") {
+    state.sealPhotoDone = true;
+    state.packErr = false;
+    render("none");
+    showToast("封口照已拍好");
+    return;
+  }
+  state.photos[target] = true;
+  if (state.retakeMode) {
+    state.retakeMode = false;
+    state.photoState = "waiting";
+    navigate("photo_wait", "fwd");
+    return;
+  }
+  if (target === 0) navigate("photo_2", "fwd");
+  else if (target === 1) navigate("photo_3", "fwd");
+  else {
+    if (state.skipReview) {
+      if (state.activeOrder) state.activeOrder.step = "awaiting_seal";
+      state.bagScanned = false;
+      state.sealPhotoDone = false;
+      navigate("pack_scan", "fwd");
+      showToast("不用等看照片，直接装袋寄出");
+    } else {
+      if (state.activeOrder) state.activeOrder.step = "photo_wait";
+      state.photoState = "waiting";
+      navigate("photo_wait", "fwd");
+    }
+  }
+}
+function confirmSubscribe() {
+  state.subscribed = true;
+  closeMask("wxSubSheet");
+  render("none");
+  showToast("已开启微信消息提醒");
+}
+
+function openPackForActive() {
+  state.bagScanned = false;
+  state.sealPhotoDone = false;
+  state.packErr = false;
+  navigate("pack_scan", "fwd");
+}
+function openScan(purpose) {
+  state.scanPurpose = purpose;
+  document.getElementById("scanHintText").textContent = purpose === "bag" ? "对准包装袋上的二维码" : "对准快递单条形码";
+  openMask("wxScanOverlay");
+}
+function closeScan() { closeMask("wxScanOverlay"); }
+function confirmScan() {
+  closeScan();
+  if (state.scanPurpose === "bag") {
+    state.bagScanned = true;
+    state.packErr = false;
+    render("none");
+    showToast("二维码已扫好");
+  } else {
+    state.trackingNo = "SF1628901234561";
+    state.selfShipErr = "";
+    render("none");
+    showToast("已扫好快递单号");
+  }
+}
+function pickAddress(addr) {
+  state.pickupAddr = addr;
+  closeMask("wxAddrSheet");
+  render("none");
+}
+function pickSlot(slot) {
+  state.pickupSlot = slot;
+  render("none");
+}
+function submitPickup() {
+  runAsyncAction("submit_pickup", () => {
+    state.shipMode = "pickup";
+    if (state.activeOrder) {
+      state.activeOrder.step = "waiting_pickup";
+      state.activeOrder.shipMode = "pickup";
+      state.activeOrder.pickupSlot = state.pickupSlot;
+    }
+    state.workBucket = "active";
+    navigate("pack_done", "fwd");
+  });
+}
+function submitDouyinReport() {
+  runAsyncAction("submit_douyin", () => {
+    state.shipMode = "douyin_report";
+    if (state.activeOrder) {
+      state.activeOrder.step = "waiting_pickup";
+      state.activeOrder.shipMode = "douyin_report";
+      state.activeOrder.pickupSlot = state.pickupSlot;
+    }
+    state.workBucket = "active";
+    navigate("pack_done", "fwd");
+  });
+}
+function submitSelfShip() {
+  if (state.trackingNo.trim().length < 6) {
+    state.manualTrackingOpen = true;
+    state.selfShipErr = "请先扫一扫快递单，或在上方输入正确的快递单号";
+    render("none");
+    const inp = document.getElementById("trackingNoInput");
+    if (inp) inp.focus();
+    return;
+  }
+  state.selfShipErr = "";
+  runAsyncAction("submit_self_ship", () => {
+    state.shipMode = "self_ship";
+    if (state.activeOrder) {
+      state.activeOrder.step = "waiting_pickup";
+      state.activeOrder.shipMode = "self_ship";
+      state.activeOrder.trackingNo = state.trackingNo;
+    }
+    state.workBucket = "active";
+    navigate("pack_done", "fwd");
+  });
+}
+function copyShipAddr() {
+  state.addrCopied = true;
+  render("none");
+  showToast("已复制收件地址");
+  clearTimeout(copyShipAddr._t);
+  copyShipAddr._t = setTimeout(() => {
+    state.addrCopied = false;
+    if (state.view === "pack_self_ship") render("none");
+  }, 2000);
+}
+
+function onYarnScroll(el) {
+  state.yarnScrollTop = el.scrollTop;
+  const next = el.scrollTop > 46;
+  if (next !== state.yarnScrolled) {
+    state.yarnScrolled = next;
+    document.getElementById("yarnStickyBar")?.classList.toggle("visible", next);
+  }
+}
+function reopenSavedYarn() {
+  if (sumYarnMap(state.savedYarn) <= 0) return;
+  state.yarnCart = { ...state.savedYarn };
+  state.savedYarn = {};
+  render("none");
+  showToast("已打开修改，可增减或更换颜色");
+}
+function stepYarnColor(code, delta) {
+  syncYarnAccountState();
+  if (sumYarnMap(state.savedYarn) > 0) {
+    state.yarnCart = { ...state.savedYarn };
+    state.savedYarn = {};
+    render("none");
+    showToast("已打开修改，先点「−」减掉原颜色即可换色");
+    return;
+  }
+  const avail = redeemableSkeins();
+  const used = sumYarnMap(state.yarnCart);
+  const cur = state.yarnCart[code] || 0;
+  if (delta > 0) {
+    if (avail <= 0) {
+      showToast("暂时没有可领毛线，做完手里的单就会增加");
+      return;
+    }
+    if (used >= avail) {
+      showToast(`现在最多可领 ${avail} 团，先减掉其他颜色再换`);
+      return;
+    }
+    state.yarnCart[code] = cur + 1;
+  } else if (cur > 0) {
+    if (cur <= 1) delete state.yarnCart[code];
+    else state.yarnCart[code] = cur - 1;
+  }
+  if (sumYarnMap(state.yarnCart) === 0) state.yarnBasketOpen = false;
+  render("none");
+}
+function toggleYarnBasket() {
+  if (sumYarnMap(state.yarnCart) <= 0) {
+    state.yarnBasketOpen = false;
+    return;
+  }
+  state.yarnBasketOpen = !state.yarnBasketOpen;
+  render("none");
+}
+function clearYarnCart() {
+  state.yarnCart = {};
+  state.yarnBasketOpen = false;
+  render("none");
+  showToast("已清空已选颜色");
+}
+function renderYarnProgressBtnContent(key, normalText, pendingLabel, startInsetRightPct) {
+  return `
+    <span class="yarn-prog-base">
+      ${renderBtnContent(key, normalText, pendingLabel, "brand-spin")}
+    </span>
+    <span id="yarnProgFill" class="yarn-prog-fill" style="clip-path:inset(0 ${startInsetRightPct}% 0 0);" aria-hidden="true">
+      ${renderBtnContent(key, normalText, pendingLabel, "")}
+    </span>
+  `;
+}
+function submitYarnClaim() {
+  syncYarnAccountState();
+  const avail = redeemableSkeins();
+  const savedCnt = sumYarnMap(state.savedYarn);
+  const used = sumYarnMap(state.yarnCart);
+
+  if (savedCnt > 0 && avail < 3) {
+    showToast(`已记下 ${savedCnt} 团，再攒 ${3 - savedCnt} 团自动免费寄出`);
+    return;
+  }
+  if (avail <= 0) {
+    showToast("做完手里的单会自动累计，满三团寄出");
+    return;
+  }
+  if (used >= 3 && used <= avail) {
+    runAsyncAction("submit_yarn", () => {
+      const remainAfter = avail - used;
+      state._hiddenYarnCredit = Math.max(0, state._hiddenYarnCredit - used * SKEIN_HIDDEN_CREDIT);
+      state.yarnCart = {};
+      state.savedYarn = {};
+      state.yarnBasketOpen = false;
+      state.yarnScrollTop = 0;
+      state.yarnScrolled = false;
+      state.yarnInTransit = true;
+      state.lastShippedSkeins = used;
+      render("none");
+      showToast(remainAfter > 0 ? `已安排寄出 ${used} 团，余下 ${remainAfter} 团继续保留` : `已安排寄出 ${used} 团，周三免费发出`);
+    });
+    return;
+  }
+  if (avail >= 3 && used < 3) {
+    showToast(used === 0 ? "请点颜色右侧「+」号挑选，满三团寄出" : `再选 ${3 - used} 团即可免费寄出`);
+    return;
+  }
+  if (avail >= 1 && avail < 3 && used >= 1) {
+    runAsyncAction("submit_yarn", () => {
+      state.savedYarn = { ...state.yarnCart };
+      state.yarnCart = {};
+      state.yarnBasketOpen = false;
+      state.yarnScrollTop = 0;
+      state.yarnScrolled = false;
+      render("none");
+      showToast(`已先记下 ${fmtYarnMap(state.savedYarn)}，满三团寄出`);
+    });
+    return;
+  }
+  showToast("请先点颜色右侧「+」号挑选毛线");
+}
+function onTrackingInput(val) {
+  state.trackingNo = val;
+  if (val.trim().length >= 6 && state.selfShipErr) {
+    state.selfShipErr = "";
+    const errEl = document.getElementById("selfShipErrBox");
+    if (errEl) errEl.remove();
+  }
+  const btn = document.getElementById("selfShipSubmitBtn");
+  if (btn) btn.classList.toggle("muted-cta", val.trim().length < 6);
+}
+function onBankFieldInput() {
+  const ready = state.bankName.trim().length >= 2 && state.bankCardNo.trim().length >= 12;
+  if (ready && state.bankErr) {
+    state.bankErr = "";
+    const errEl = document.getElementById("bankInlineErr");
+    if (errEl) errEl.remove();
+  }
+  const btn = document.getElementById("saveBankCardBtn");
+  if (btn) btn.classList.toggle("muted-cta", !ready);
+}
+function saveBankCard() {
+  if (state.bankName.trim().length < 2) {
+    state.bankErr = "请填写持卡人本人的真实姓名";
+    render("none");
+    document.getElementById("bankNameInput")?.focus();
+    return;
+  }
+  if (state.bankCardNo.trim().replace(/\s+/g, "").length < 12) {
+    state.bankErr = "请填写完整的储蓄卡卡号（至少 12 位数字）";
+    render("none");
+    document.getElementById("bankCardInput")?.focus();
+    return;
+  }
+  state.bankErr = "";
+  runAsyncAction("save_bank", () => {
+    switchTab("tab_income");
+    showToast("收款银行卡已保存");
+  });
+}
+function submitHelpTicket() {
+  runAsyncAction("submit_ticket", () => {
+    switchTab("tab_income");
+    showToast("已发给客服");
+  });
+}
+function confirmYarnArrived() {
+  state.yarnInTransit = false;
+  render("none");
+  showToast("已确认收到毛线");
+}
+
+/* ===== Guide SVGs for 3-Angle Photos ===== */
+function svgPhotoGuide(kind, ok) {
+  if (kind === "front") {
+    return ok
+      ? `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#F9FAFB"/><rect x="18" y="14" width="124" height="84" rx="6" fill="#FFF" stroke="#CBD5E1" stroke-width="1.4"/><line x1="26" y1="84" x2="134" y2="84" stroke="#334155" stroke-width="1.6"/><path d="M32 84v-6M56 84v-6M80 84v-6M104 84v-6M128 84v-6" stroke="#334155" stroke-width="1.4"/><path d="M52 54c0-24 56-24 56 0z" fill="#B85542"/><rect x="67" y="54" width="26" height="22" rx="8" fill="#F4EDE2" stroke="#8C7B6B" stroke-width="1.2"/></svg>`
+      : `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#D5B278"/><g transform="translate(8,6) rotate(-14 80 56)"><path d="M54 54c0-22 52-22 52 0z" fill="#8C4227"/><rect x="68" y="54" width="24" height="20" rx="7" fill="#C2A370"/></g><rect x="26" y="88" width="108" height="19" rx="9.5" fill="rgba(17,24,39,0.76)"/><text x="80" y="101" text-anchor="middle" font-size="11" fill="#FFF">没放纸卡 / 太暗</text></svg>`;
+  }
+  if (kind === "back") {
+    return ok
+      ? `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#F9FAFB"/><ellipse cx="80" cy="56" rx="36" ry="29" fill="#B85542" stroke="#7A3124" stroke-width="1.5"/><rect x="46" y="56" width="68" height="27" rx="12" fill="#F4EDE2" stroke="#8C7B6B" stroke-width="1.4"/><line x1="48" y1="57" x2="112" y2="57" stroke="var(--ok)" stroke-width="2"/></svg>`
+      : `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#F9FAFB"/><ellipse cx="80" cy="56" rx="36" ry="29" fill="#B85542" stroke="#7A3124" stroke-width="1.5"/><path d="M46 56h68v22q-34 9-68 0z" fill="#F4EDE2" stroke="#8C7B6B" stroke-width="1.4"/><path d="M84 58c20-8 34 10 52-12" fill="none" stroke="#7A3124" stroke-width="2.4" stroke-linecap="round"/><circle cx="84" cy="58" r="4.5" fill="var(--bad)"/></svg>`;
+  }
+  return ok
+    ? `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#F9FAFB"/><path d="M50 56c0-28 60-28 60 0z" fill="#B85542"/><rect x="66" y="56" width="28" height="24" rx="9" fill="#F4EDE2" stroke="#8C7B6B" stroke-width="1.3"/><path d="M26 48h18m-4-4l4 4-4 4M134 48h-18m4-4l-4 4 4 4" stroke="var(--ok)" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>`
+    : `<svg class="guide-svg" viewBox="0 0 160 112" aria-hidden="true"><rect width="160" height="112" fill="#F9FAFB"/><path d="M48 58c9-14 23-3 34-15 11 14 21 3 32 15z" fill="#B85542"/><path d="M68 58l-5 24 34-2-6-22z" fill="#F4EDE2" stroke="#8C7B6B" stroke-width="1.3"/></svg>`;
+}
+
+function renderPhotoStep(opts) {
+  const dots = [0, 1, 2].map((i) => `<span class="s-dot ${state.photos[i] ? "done" : i === opts.idx ? "cur" : ""}"></span>`).join("");
+  return `
+    <div class="step-meta">
+      <div class="step-dots" aria-hidden="true">${dots}</div>
+      <span>第 ${opts.idx + 1} / 3 张</span>
+    </div>
+    <h1 class="h1">${opts.title}</h1>
+    <p class="lead">${opts.lead}</p>
+    <div class="guide-pair">
+      <div class="guide-box good">
+        <span class="guide-badge">${ICO.check(11)}<span>合格</span></span>
+        ${svgPhotoGuide(opts.guide, true)}
+      </div>
+      <div class="guide-box bad">
+        <span class="guide-badge">${ICO.cross(11)}<span>不合格</span></span>
+        ${svgPhotoGuide(opts.guide, false)}
+      </div>
+    </div>
+    <button type="button" class="upload-area ${opts.done ? "done" : ""}" onclick="openMediaForPhoto(${opts.idx}, '${opts.title}')">
+      <span class="upload-inner">
+        ${opts.done ? `<span style="width:34px;height:34px;border-radius:50%;background:var(--ok);display:flex;align-items:center;justify-content:center;color:#FFF;">${ICO.check(18)}</span>` : ICO.camera}
+        <span class="upload-title">${opts.done ? "已拍好，点这里重拍" : "点这里拍照"}</span>
+      </span>
+    </button>
+  `;
+}
+
+function renderTabBar() {
+  const bar = document.getElementById("tabBar");
+  const homeBar = document.getElementById("homeBar");
+  const isRoot = ROOT_TABS.has(state.view);
+  bar.classList.toggle("hidden", !isRoot);
+  homeBar.classList.toggle("sub-mode", !isRoot);
+  if (!isRoot) return;
+
+  const offerCnt = state.offers.length;
+  const hasActive = Boolean(state.activeOrder);
+  bar.innerHTML = `
+    <button type="button" role="tab" aria-selected="${state.view === "tab_offers"}" class="tab-btn ${state.view === "tab_offers" ? "active" : ""}" onclick="switchTab('tab_offers')">
+      <span class="tab-ico-wrap">${ICO.offerTab}${offerCnt > 0 ? `<span class="tab-badge">${offerCnt}</span>` : ""}</span>
+      <span>接单</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.view === "tab_work"}" class="tab-btn ${state.view === "tab_work" ? "active" : ""}" onclick="switchTab('tab_work')">
+      <span class="tab-ico-wrap">${ICO.workTab}${hasActive ? `<span class="tab-dot" style="background:var(--brand);"></span>` : ""}</span>
+      <span>干活</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.view === "tab_yarn"}" class="tab-btn ${state.view === "tab_yarn" ? "active" : ""}" onclick="switchTab('tab_yarn')">
+      <span class="tab-ico-wrap">${ICO.yarnTab}${unallocatedYarnSkeins() > 0 ? `<span class="tab-badge" style="background:var(--brand);">${unallocatedYarnSkeins()}</span>` : ""}</span>
+      <span>领毛线</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.view === "tab_income"}" class="tab-btn ${state.view === "tab_income" ? "active" : ""}" onclick="switchTab('tab_income')">
+      <span class="tab-ico-wrap">${ICO.incomeTab}</span>
+      <span>收入</span>
+    </button>
+  `;
+}
+
+function renderGlobalStatusBar() {
+  const host = document.getElementById("globalStatusBar");
+  if (!host) return;
+  if (state.view === "tab_offers") {
+    host.style.display = "";
+    host.innerHTML = `
+      <div class="status-banner ${state.accepting ? "" : "paused"}">
+        <div class="status-left">
+          <span class="status-dot" aria-hidden="true"></span>
+          <div class="status-line">
+            <span class="status-main">${state.accepting ? "接单中" : "已暂停"}</span>
+            ${state.accepting ? "" : `<span class="status-sub">· ${state.pauseText}</span>`}
+          </div>
+          <button id="limitPillBtn" type="button" class="limit-pill-btn" aria-label="修改手里最多留单数，当前最多留 ${state.maxKeepOrders} 单" onclick="openLimitSheet(this)">
+            <span class="limit-pill-inner"><span>最多留 ${state.maxKeepOrders} 单</span>${ICO.chevDown}</span>
+          </button>
+        </div>
+        <button type="button" role="switch" aria-checked="${state.accepting}" aria-label="${state.accepting ? "接单中，点击暂停接单" : "已暂停接单，点击恢复接单"}" class="wx-switch-btn" onclick="toggleAcceptSwitch()">
+          <span class="wx-switch-track" aria-hidden="true"><span class="wx-switch-thumb"></span></span>
+        </button>
+      </div>
+    `;
+    return;
+  }
+  if (state.view === "tab_work" && !state.accepting) {
+    host.style.display = "";
+    host.innerHTML = `
+      <div class="status-banner paused" style="min-height:44px;padding:2px 18px 4px;">
+        <div class="status-left">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-main">休息中</span>
+          <span class="status-sub">· ${state.pauseText}</span>
+        </div>
+        <button type="button" class="resume-text-btn" onclick="toggleAcceptSwitch()">恢复接单 ›</button>
+      </div>
+    `;
+    return;
+  }
+  host.style.display = "none";
+  host.innerHTML = "";
+}
+
+function render(dir = "none") {
+  const phone = document.getElementById("phoneRoot");
+  const isRoot = ROOT_TABS.has(state.view);
+  const hasTopStatusBand = state.view === "tab_offers" || (state.view === "tab_work" && !state.accepting);
+  phone.classList.toggle("dark-pattern", state.view === "pattern" && state.darkPattern);
+  phone.classList.toggle("root-mode", hasTopStatusBand);
+  phone.classList.toggle("is-paused", hasTopStatusBand && !state.accepting);
+  renderGlobalStatusBar();
+
+  document.getElementById("btnBack").classList.toggle("hidden", isRoot);
+
+  const titles = {
+    tab_offers: "接单",
+    tab_work: "干活",
+    tab_yarn: "领毛线",
+    tab_income: "我的收入",
+    offer_detail: "新单详情",
+    pattern: "边看边钩",
+    photo_1: "交成品照",
+    photo_2: "交成品照",
+    photo_3: "交成品照",
+    photo_wait: "看照片结果",
+    pack_scan: "装袋并扫码",
+    pack_pickup: "预约上门取件",
+    pack_report: "通知叫快递",
+    pack_self_ship: "自己去寄",
+    pack_done: "等快递拿走",
+    bank_card: "收款银行卡",
+    help_ticket: "找客服帮忙"
+  };
+  const pageTitle = titles[state.view] || "无限天真";
+  document.getElementById("navTitle").textContent = pageTitle;
+  document.title = `${pageTitle} · 无限天真`;
+  const themeMeta = document.getElementById("themeColorMeta");
+  if (themeMeta) {
+    themeMeta.setAttribute("content", (state.view === "pattern" && state.darkPattern) ? "#151922" : hasTopStatusBand ? (state.accepting ? "#FFFFFF" : "#FDF5E6") : "#F5F6F8");
+  }
+
+  const scr = document.getElementById("screen");
+  const prevYarnScrollEl = state.view === "tab_yarn" ? document.getElementById("yarnScrollArea") : null;
+  if (prevYarnScrollEl) state.yarnScrollTop = prevYarnScrollEl.scrollTop;
+  scr.classList.toggle("yarn-screen", state.view === "tab_yarn");
+  let nextYarnProgInsetRight = null;
+
+  if (state.view === "tab_offers") {
+    const offers = state.offers;
+    const atLimit = unfinishedCount() >= state.maxKeepOrders;
+    let bodyHtml = "";
+
+    if (!state.accepting) {
+      bodyHtml = `
+        <div class="focus-card" style="justify-content:center;align-items:center;text-align:center;gap:12px;">
+          <div style="width:52px;height:52px;border-radius:50%;background:var(--warn-soft);color:var(--warn);display:flex;align-items:center;justify-content:center;">${ICO.clock}</div>
+          <div style="font-size:var(--font-body);font-weight:600;">休息中，不会发新单打扰你</div>
+          <p class="lead" style="margin:0;">想继续接单时，点下方按钮或上方开关即可。</p>
+          <button type="button" class="screen-cta wx-cta" style="margin-top:4px;width:auto;padding:0 24px;" onclick="toggleAcceptSwitch()">恢复接单</button>
+        </div>
+      `;
+    } else if (offers.length === 0) {
+      bodyHtml = `
+        <div class="focus-card" style="justify-content:center;align-items:center;text-align:center;gap:10px;">
+          <div style="width:52px;height:52px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;">${ICO.check(24)}</div>
+          <div style="font-size:var(--font-body);font-weight:600;">暂时没有新单了</div>
+          <p class="lead" style="margin:0;">有合适的新单会发微信通知你。</p>
+        </div>
+      `;
+    } else {
+      const first = offers[0];
+      const rest = offers.slice(1, 3);
+      const heroYarnHtml = first.isReadyStock
+        ? `<span class="badge-pill ok">现成款式 · 直接装袋</span>`
+        : `<span class="yarn-dots-inline">${renderYarnColorDots(first.needColors)}<span>用线：${first.needColors || "常规基础色"}</span></span>`;
+
+      bodyHtml = `
+        <div class="offer-stack">
+          ${atLimit ? `
+            <div class="limit-notice-strip">
+              <span>已满 ${state.maxKeepOrders} 单，寄走 1 单后可继续接</span>
+              <span style="font-size:var(--font-cap);color:var(--brand);font-weight:600;flex-shrink:0;">可先看详情</span>
+            </div>
+          ` : ""}
+          <div class="offer-hero-card" data-offer-id="${first.id}">
+            <button type="button" class="offer-detail-hit" onclick="openOrderDetail('${first.id}')">
+              <div class="offer-row-top">
+                <div class="offer-name">${first.name}</div>
+                <div class="offer-fee">¥${Number(first.fee).toLocaleString("en-US")}</div>
+              </div>
+              <div class="offer-yarn-row">
+                ${heroYarnHtml}
+                <span style="font-size:var(--font-cap);color:var(--brand);font-weight:600;flex-shrink:0;">详情 ›</span>
+              </div>
+              <div style="font-size:var(--font-cap);color:var(--ink-mid);font-variant-numeric:tabular-nums;">${first.due}</div>
+            </button>
+            ${!atLimit ? `
+              ${renderNetRetryNotice("accept_order")}
+              <div class="offer-hero-actions">
+                <button type="button" class="offer-skip-btn" onclick="rejectOrder('${first.id}')">先不接</button>
+                <button type="button" class="offer-primary-btn" aria-busy="${state.pendingAction === "accept_order"}" onclick="acceptOrder('${first.id}')">${renderBtnContent("accept_order", first.isReadyStock ? "接下直接装袋" : "有线，接这单", "正在接单…")}</button>
+              </div>
+            ` : ""}
+          </div>
+          ${rest.map((o) => {
+            const subKey = `accept_sub_${o.id}`;
+            return `
+            ${renderNetRetryNotice(subKey)}
+            <div class="offer-sub-card" data-offer-id="${o.id}">
+              <button type="button" class="offer-sub-hit" onclick="openOrderDetail('${o.id}')">
+                <div class="offer-sub-title">
+                  <span class="offer-sub-name">${o.name}</span>
+                  <span class="offer-sub-fee">¥${Number(o.fee).toLocaleString("en-US")}</span>
+                </div>
+                <div class="offer-sub-meta">${o.isReadyStock ? "现成款式直接装袋" : `用线：${o.needColors || "常规色"}`} · ${o.due}</div>
+              </button>
+              ${atLimit
+                ? `<button type="button" class="text-link-btn" style="color:var(--brand);padding:0 6px;" onclick="openOrderDetail('${o.id}')">详情 ›</button>`
+                : `<button type="button" class="offer-outline-btn" aria-busy="${state.pendingAction === subKey}" onclick="acceptOrder('${o.id}', '${subKey}')">${renderBtnContent(subKey, "接单", "", "brand-spin")}</button>`}
+            </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    scr.innerHTML = bodyHtml;
+  } else if (state.view === "tab_work") {
+    const active = state.activeOrder;
+    const offers = state.offers;
+    const queued = state.queuedOrders;
+    const renderWorkRail = (stageIdx) => {
+      const steps = ["钩织", "拍成品", "装袋寄走"];
+      return `<div class="work-steps" aria-label="当前订单步骤">${steps.map((lbl, i) => {
+        const cls = i < stageIdx ? "done" : i === stageIdx ? "cur" : "";
+        const dot = i < stageIdx ? ICO.check(10) : String(i + 1);
+        return `<div class="work-step ${cls}"><span class="work-step-dot" aria-hidden="true">${dot}</span><span>${lbl}</span></div>`;
+      }).join("")}</div>`;
+    };
+
+    let cardHtml = "";
+    if (!active) {
+      cardHtml = `
+        <div class="focus-card" style="justify-content:center;align-items:center;text-align:center;gap:12px;">
+          <div style="width:52px;height:52px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;">${ICO.check(24)}</div>
+          <div style="font-size:var(--font-body);font-weight:600;">当前没有正在做的单</div>
+          ${offers.length ? `<button type="button" class="screen-cta" style="margin-top:4px;width:auto;padding:0 24px;" onclick="switchTab('tab_offers')">去接新单（${offers.length}）</button>` : ""}
+        </div>
+      `;
+    } else if (active.step === "making") {
+      const rIdx = active.roundIdx ?? 0;
+      const tot = active.totalRounds ?? STITCHES.length;
+      const pct = Math.round(((rIdx + 1) / tot) * 100);
+      cardHtml = `
+        <div class="focus-card">
+          <div>
+            <div class="focus-top">
+              <span class="badge-pill brand">正在做</span>
+              <span style="font-size:var(--font-desc);color:var(--ink-mid);">${active.due}</span>
+            </div>
+            <h2 class="focus-title">${active.name}</h2>
+            <div style="font-size:var(--font-sub);color:var(--ink-mid);margin-top:2px;font-variant-numeric:tabular-nums;">已钩到第 ${rIdx + 1} / ${tot} 步 · 到手 ¥${Number(active.fee).toLocaleString("en-US")}</div>
+            <div class="prog-track"><div class="prog-fill" style="width:${pct}%;"></div></div>
+            ${active.stalled24h ? `
+              <div class="stall-strip">
+                <span style="font-size:var(--font-desc);color:var(--warn);font-weight:600;">这单好久没动静啦，还在钩吗？</span>
+                <button type="button" class="stall-btn" onclick="keepStalledOrder()">还在钩</button>
+              </div>
+            ` : ""}
+            ${active.buyerCancelledKeep ? `
+              <div class="cancel-keep-strip">买家退单了，不用拆，继续做完留手里，下次同款优先发这件。</div>
+            ` : ""}
+            ${!(active.stalled24h && active.buyerCancelledKeep) ? renderWorkRail(0) : ""}
+          </div>
+          <button type="button" class="screen-cta" onclick="openPattern()">打开图解继续钩</button>
+        </div>
+      `;
+    } else if (active.step === "photo_wait") {
+      const isRej = state.photoState === "rejected";
+      cardHtml = `
+        <div class="focus-card">
+          <div>
+            <div class="focus-top">
+              <span class="badge-pill ${isRej ? "bad" : "brand"}">${isRej ? "照片要重拍" : "等待看照片"}</span>
+              <span style="font-size:var(--font-desc);color:var(--ink-mid);">${active.due}</span>
+            </div>
+            <h2 class="focus-title">${active.name}</h2>
+            <p class="lead" style="margin-top:6px;">${isRej ? "背面有一根线头露出来了，藏好重拍这一张就行。" : "照片已收到，看完就会通知你装袋寄出。"}</p>
+            ${renderWorkRail(1)}
+          </div>
+          <button type="button" class="screen-cta ${isRej ? "danger-cta" : ""}" onclick="${isRej ? "state.retakeMode=true;navigate('photo_2','fwd')" : "navigate('photo_wait','fwd')"}">${isRej ? "重拍背面这一张" : "查看照片进度"}</button>
+        </div>
+      `;
+    } else if (active.step === "awaiting_seal") {
+      cardHtml = `
+        <div class="focus-card">
+          <div>
+            <div class="focus-top">
+              <span class="badge-pill ok">可以装袋寄出啦</span>
+              <span style="font-size:var(--font-desc);color:var(--ink-mid);">${active.due}</span>
+            </div>
+            <h2 class="focus-title">${active.name}</h2>
+            <div style="font-size:var(--font-sub);color:var(--ink-mid);margin-top:4px;font-variant-numeric:tabular-nums;">装好袋子扫二维码寄走 · 到手 ¥${Number(active.fee).toLocaleString("en-US")}</div>
+            ${renderWorkRail(2)}
+          </div>
+          <button type="button" class="screen-cta" onclick="openPackForActive()">去装袋扫码</button>
+        </div>
+      `;
+    } else {
+      const mode = active.shipMode || (active.channel === "douyin_online" ? "douyin_report" : "pickup");
+      const slotHtml = mode === "self_ship"
+        ? `<span style="display:inline-flex;align-items:baseline;min-width:0;"><span style="flex-shrink:0;">单号 </span>${renderMidTrunc(active.trackingNo, "id")}</span>`
+        : mode === "douyin_report"
+          ? `<span>已通知 · 方便在家 ${escHtml(active.pickupSlot)}</span>`
+          : `<span>已预约上门 ${escHtml(active.pickupSlot)}</span>`;
+      cardHtml = `
+        <div class="focus-card">
+          <div>
+            <div class="focus-top">
+              <span class="badge-pill ok">${mode === "douyin_report" ? "正在安排快递上门" : "等快递员拿走"}</span>
+            </div>
+            <h2 class="focus-title">${active.name}</h2>
+            <div class="meta-row" style="margin-top:8px;">
+              <span class="meta-chip">${ICO.clock}${slotHtml}</span>
+            </div>
+            ${renderWorkRail(2)}
+          </div>
+          <button type="button" class="ghost-btn" onclick="navigate('pack_done', 'fwd')">查看寄件信息</button>
+        </div>
+      `;
+    }
+
+    const stackDepthCls = queued.length >= 2 ? "depth-2" : "depth-1";
+    const queueDockHtml = queued.length > 0 ? `
+      <div class="queued-stack ${stackDepthCls}" aria-label="排队中的订单">
+        <div class="queued-dock">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span class="lock-ico" style="width:28px;height:28px;">${ICO.lock}</span>
+            <span style="font-size:var(--font-desc);font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">后面排 ${queued.length} 单 · ${escHtml(queued[0].name)}</span>
+          </div>
+          <span style="font-size:var(--font-cap);color:var(--ink-mid);flex-shrink:0;">寄走自动开</span>
+        </div>
+      </div>
+    ` : "";
+
+    scr.innerHTML = `${cardHtml}${queueDockHtml}`;
+  } else if (state.view === "offer_detail") {
+    const o = state.offers.find((x) => x.id === state.selectedOfferId) || state.offers[0] || { id: "ord1", name: "奶油小熊发圈（2 个装）", spec: "高约 6 厘米", fee: 28, _hiddenYarnCredit: 182, due: "5 月 28 日前做好", area: "浙江省杭州市", remainMin: 42, needColors: "奶白 · 浅棕 · 粉色", isReadyStock: false };
+    const isStock = Boolean(o.isReadyStock);
+    const atLimit = unfinishedCount() >= state.maxKeepOrders;
+    scr.innerHTML = `
+      <h1 class="h1" style="margin-bottom:10px;">${o.name}</h1>
+      <div class="card" style="padding:15px 16px 10px;margin-bottom:12px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span style="font-size:var(--font-desc);color:var(--ink-mid);">这一单你到手</span>
+          <span class="badge-pill warn" style="font-variant-numeric:tabular-nums;">剩 ${o.remainMin || 42} 分钟确认</span>
+        </div>
+        <div class="pay-hero" style="margin:4px 0 0;">
+          <span class="pay-num">¥${Number(o.fee).toLocaleString("en-US")}</span>
+          ${isStock ? `<span class="yarn-gift">现成款式，直接装袋</span>` : `<span class="yarn-gift">毛线免费领</span>`}
+        </div>
+        <div class="hairline-sep" aria-hidden="true"></div>
+        <div class="kv-list">
+          <div class="kv-row"><span class="kv-key">最晚完成</span><span class="kv-val" style="font-variant-numeric:tabular-nums;">${escHtml(o.due)}</span></div>
+          <div class="kv-row"><span class="kv-key">成品尺寸</span><span class="kv-val">${escHtml(o.spec)}</span></div>
+          ${isStock
+            ? `<div class="kv-row"><span class="kv-key">发货方式</span><span class="kv-val">不用现钩，装袋直接寄</span></div>`
+            : `<div class="kv-row"><span class="kv-key">所需毛线</span><span class="kv-val" style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;">${renderYarnColorDots(o.needColors)}<span>${escHtml(o.needColors || "常规基础色")}</span></span></div>`}
+        </div>
+        <div class="hairline-sep" style="margin-bottom:4px;" aria-hidden="true"></div>
+        <button type="button" class="text-link-btn" style="color:var(--brand);padding:0;width:100%;justify-content:space-between;min-height:44px;" onclick="openMask('orderTermsSheet')"><span>本单接单保障说明</span><span aria-hidden="true">›</span></button>
+      </div>
+      <div style="margin-top:auto;display:flex;flex-direction:column;gap:8px;flex-shrink:0;">
+        ${renderNetRetryNotice("accept_order")}
+        ${atLimit ? `<p class="inline-hint" style="margin:0;">手里已满 ${state.maxKeepOrders} 单，寄走 1 单后可继续接</p>` : ""}
+        <button type="button" class="screen-cta" ${atLimit ? "disabled" : ""} aria-busy="${state.pendingAction === "accept_order"}" onclick="acceptOrder('${o.id}')">${atLimit ? `手里已满 ${state.maxKeepOrders} 单` : renderBtnContent("accept_order", isStock ? "接下这一单，直接装袋" : "手头有线，接下这一单", "正在接单…")}</button>
+        <button type="button" class="ghost-btn" onclick="rejectOrder('${o.id}')">先不接</button>
+      </div>
+    `;
+  } else if (state.view === "pattern") {
+    const o = getActiveOrder();
+    const cur = STITCHES[state.stitchIdx];
+    const prev = STITCHES[state.stitchIdx - 1];
+    const next = STITCHES[state.stitchIdx + 1];
+    const isLast = state.stitchIdx >= STITCHES.length - 1;
+    const pct = Math.round(((state.stitchIdx + 1) / STITCHES.length) * 100);
+    const wmText = Array.from({ length: 12 }, () => "<span>W0609</span>").join("");
+    scr.innerHTML = `
+      <div class="pip-safe-bar">
+        <button id="patternMoreBtn" type="button" class="pattern-more-btn" onclick="openPatternMore(this)">
+          ${ICO.sliders}
+          <span>${state.darkPattern ? "夜间黑底中 · 选项" : "护眼与退单"}</span>
+        </button>
+      </div>
+      ${o && o.buyerCancelledKeep ? `<div class="cancel-keep-strip" style="margin:0 0 6px;flex-shrink:0;">买家退单了，不用拆，做完留手里下次优先发。</div>` : ""}
+      <div class="pattern-stage">
+        <div class="wm-layer" aria-hidden="true">${wmText}</div>
+        <div class="pattern-top-meta">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
+            <span style="font-size:var(--font-sub);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${o ? o.name : "小蘑菇钥匙扣"}</span>
+            <span style="font-size:var(--font-cap);color:var(--ink-mid);font-variant-numeric:tabular-nums;flex-shrink:0;">第 ${state.stitchIdx + 1} / ${STITCHES.length} 步</span>
+          </div>
+          <div class="prog-track" style="height:6px;margin:6px 0 0;"><div class="prog-fill" style="width:${pct}%;"></div></div>
+        </div>
+        <div class="lyric-stack">
+          ${prev ? `<button type="button" class="lyric-row adj" onclick="stepPattern(-1)"><span class="lyric-r">${prev.r}</span><span class="lyric-t">${prev.t}</span></button>` : ""}
+          <div class="lyric-row cur" aria-current="step">
+            <span class="lyric-r">${cur.r} · 当前步</span>
+            <span class="lyric-t">${cur.t}</span>
+          </div>
+          ${next ? `<button type="button" class="lyric-row adj" onclick="stepPattern(1)"><span class="lyric-r">${next.r}</span><span class="lyric-t">${next.t}</span></button>` : ""}
+        </div>
+        <div class="pattern-controls">
+          <button type="button" class="prev-round-btn" ${state.stitchIdx === 0 ? "disabled" : ""} onclick="stepPattern(-1)">上一圈</button>
+          ${isLast
+            ? `<button type="button" class="next-round-btn done-btn" onclick="finishPatternToPhoto()"><span>钩好了，去拍成品照</span></button>`
+            : `<button type="button" class="next-round-btn" onclick="stepPattern(1)"><span id="tapRipple" class="tap-ripple"></span><span>下一圈</span></button>`}
+        </div>
+      </div>
+    `;
+  } else if (state.view === "photo_1") {
+    scr.innerHTML = renderPhotoStep({ idx: 0, title: "正面放纸卡拍一张", lead: "平放在纸卡片上，正上方拍清", guide: "front", done: state.photos[0] });
+  } else if (state.view === "photo_2") {
+    scr.innerHTML = renderPhotoStep({ idx: 1, title: "背面看线头拍一张", lead: "翻到背面，拍清收口有没有露线头", guide: "back", done: state.photos[1] });
+  } else if (state.view === "photo_3") {
+    scr.innerHTML = renderPhotoStep({ idx: 2, title: "侧面轻捏拍一张", lead: "轻捏侧面，看棉花塞得满不满、鼓不鼓", guide: "side", done: state.photos[2] });
+  } else if (state.view === "photo_wait") {
+    if (state.photoState === "approved") {
+      scr.innerHTML = `
+        <div class="center-block">
+          <div style="width:56px;height:56px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;">${ICO.check(26)}</div>
+          <h1 class="h1">照片已经通过啦</h1>
+          <p class="lead">现在可以装进袋子、贴上封口贴寄出了。</p>
+        </div>
+        <button type="button" class="screen-cta" onclick="navigate('pack_scan', 'fwd')">去装袋扫码</button>
+      `;
+    } else if (state.photoState === "rejected") {
+      scr.innerHTML = `
+        <div class="center-block">
+          <div style="width:56px;height:56px;border-radius:50%;background:var(--bad-soft);color:var(--bad);display:flex;align-items:center;justify-content:center;">${ICO.cross(26)}</div>
+          <h1 class="h1">背面线头还要藏好</h1>
+          <div class="calm-card">
+            <div class="calm-line"><span class="calm-dot bad"></span><span>背面收口有一根线头露出来了，用勾针藏进里面再拍这一张就行。</span></div>
+          </div>
+        </div>
+        <button type="button" class="screen-cta danger-cta" onclick="state.retakeMode=true;navigate('photo_2','fwd')">重拍背面这一张</button>
+      `;
+    } else {
+      scr.innerHTML = `
+        <div class="center-block">
+          <div style="width:56px;height:56px;border-radius:50%;background:var(--brand-soft);color:var(--brand);display:flex;align-items:center;justify-content:center;">${ICO.clock}</div>
+          <h1 class="h1">照片已收到</h1>
+          <p class="lead">${state.subscribed ? "出结果会发微信通知你，现在可以先歇会儿。" : "开启消息提醒后，看完照片第一时间微信通知你。"}</p>
+          ${state.subscribed ? `<span class="badge-pill ok">${ICO.check(12)}<span>已开启消息提醒</span></span>` : ""}
+        </div>
+        ${state.subscribed
+          ? `<button type="button" class="screen-cta" onclick="switchTab('tab_work')">回到「干活」页</button>`
+          : `<button type="button" class="screen-cta wx-cta" onclick="openMask('wxSubSheet')">${ICO.wxBubble}<span>开启消息提醒</span></button>`}
+      `;
+    }
+  } else if (state.view === "pack_scan") {
+    const ready = state.bagScanned && state.sealPhotoDone;
+    const o = getActiveOrder();
+    const isDirect = Boolean(state.skipReview || o?.isReadyStock);
+    const isDouyin = o?.channel === "douyin_online";
+    scr.innerHTML = `
+      <h1 class="h1">装袋并扫码</h1>
+      ${isDirect ? `<div class="cancel-keep-strip" style="margin:0 0 10px;flex-shrink:0;">不用等看照片，直接装袋贴封口贴寄出就行。</div>` : ""}
+      <button type="button" class="action-card ${state.bagScanned ? "done" : "active-step"}" onclick="openScan('bag')">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          ${state.bagScanned ? `<span style="width:32px;height:32px;border-radius:50%;background:var(--ok);color:#FFF;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${ICO.check(16)}</span>` : ICO.scan}
+          <div style="min-width:0;">
+            <div style="font-size:var(--font-body);font-weight:600;">${state.bagScanned ? "第 1 步：二维码已扫好" : "第 1 步：扫一扫包装袋"}</div>
+          </div>
+        </div>
+        <span style="font-size:var(--font-desc);color:${state.bagScanned ? "var(--ok)" : "var(--brand)"};font-weight:600;flex-shrink:0;">${state.bagScanned ? "已完成" : "去扫码 ›"}</span>
+      </button>
+      <button type="button" class="action-card ${state.sealPhotoDone ? "done" : state.bagScanned ? "active-step" : ""}" onclick="openMediaForPhoto('seal', '拍封好袋口的照片')">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          ${state.sealPhotoDone ? `<span style="width:32px;height:32px;border-radius:50%;background:var(--ok);color:#FFF;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${ICO.check(16)}</span>` : ICO.camera}
+          <div style="min-width:0;">
+            <div style="font-size:var(--font-body);font-weight:600;">${state.sealPhotoDone ? "第 2 步：封口照已拍好" : "第 2 步：拍封好的袋口"}</div>
+          </div>
+        </div>
+        <span style="font-size:var(--font-desc);color:${state.sealPhotoDone ? "var(--ok)" : "var(--brand)"};font-weight:600;flex-shrink:0;">${state.sealPhotoDone ? "已完成" : "去拍照 ›"}</span>
+      </button>
+      <div style="margin-top:auto;flex-shrink:0;">
+        ${!ready ? `<p class="${state.packErr ? "inline-err" : "inline-hint"}" ${state.packErr ? 'role="alert"' : ""} style="margin-bottom:8px;">${!state.bagScanned ? "请先完成第 1 步：扫包装袋上的二维码" : "请再完成第 2 步：拍一张封好袋口的照片"}</p>` : ""}
+        <button type="button" class="screen-cta ${ready ? "" : "muted-cta"}" onclick="readyPackNext()">${isDouyin ? "下一步，通知叫快递" : "下一步，预约上门取件"}</button>
+      </div>
+    `;
+  } else if (state.view === "pack_pickup") {
+    const slots = ["今天 14:00-16:00", "明天 09:00-11:00", "明天 14:00-16:00"];
+    scr.innerHTML = `
+      <h1 class="h1">预约上门取件</h1>
+      <p class="lead">不用你现付邮费。</p>
+      <button type="button" class="choice-row" style="margin-bottom:8px;" onclick="openMask('wxAddrSheet')">
+        <span style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <span style="color:var(--brand);flex-shrink:0;">${ICO.pin}</span>
+          <span style="font-size:var(--font-sub);min-width:0;flex:1;">${renderMidTrunc(state.pickupAddr, "addr")}</span>
+        </span>
+        <span style="font-size:var(--font-desc);color:var(--brand);flex-shrink:0;">修改地址</span>
+      </button>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
+        ${slots.map((sl) => `
+          <button type="button" class="choice-row ${state.pickupSlot === sl ? "selected" : ""}" style="padding:10px 14px;" onclick="pickSlot('${sl}')">
+            <span style="font-size:var(--font-sub);font-variant-numeric:tabular-nums;">${sl}</span>
+            <span class="radio-dot"></span>
+          </button>
+        `).join("")}
+      </div>
+      ${renderNetRetryNotice("submit_pickup")}
+      <button type="button" class="screen-cta" aria-busy="${state.pendingAction === "submit_pickup"}" onclick="submitPickup()">${renderBtnContent("submit_pickup", "立即预约", "正在预约…")}</button>
+      <button type="button" class="text-link-btn" style="width:100%;" onclick="navigate('pack_self_ship', 'fwd')">快递不上门？自己去驿站寄并填单号</button>
+    `;
+  } else if (state.view === "pack_report") {
+    const slots = ["今天 14:00-16:00", "明天 09:00-11:00", "明天 14:00-16:00"];
+    scr.innerHTML = `
+      <h1 class="h1">选方便在家交包裹的时间</h1>
+      <p class="lead">提交后会替你叫好快递上门拿，不用你写面单也不用付邮费。</p>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+        ${slots.map((sl) => `
+          <button type="button" class="choice-row ${state.pickupSlot === sl ? "selected" : ""}" onclick="pickSlot('${sl}')">
+            <span style="font-size:var(--font-sub);font-variant-numeric:tabular-nums;">${sl}</span>
+            <span class="radio-dot"></span>
+          </button>
+        `).join("")}
+      </div>
+      ${renderNetRetryNotice("submit_douyin")}
+      <button type="button" class="screen-cta" aria-busy="${state.pendingAction === "submit_douyin"}" onclick="submitDouyinReport()">${renderBtnContent("submit_douyin", "装好了，叫快递上门", "正在通知…")}</button>
+    `;
+  } else if (state.view === "pack_self_ship") {
+    const ready = state.trackingNo.trim().length >= 6;
+    const showManual = Boolean(state.manualTrackingOpen || state.trackingNo);
+    scr.innerHTML = `
+      <h1 class="h1">自己去驿站寄</h1>
+      <p class="lead">先付的邮费会跟着下一笔手工费一起打给你。</p>
+      <button type="button" class="ghost-btn" style="margin-bottom:10px;" onclick="copyShipAddr()">${state.addrCopied ? `<span style="color:var(--ok);display:inline-flex;">${ICO.check(16)}</span><span style="color:var(--ok);font-weight:600;">收件地址已复制</span>` : `${ICO.copy}<span>一键复制收件地址</span>`}</button>
+      <button type="button" class="action-card ${ready ? "done" : "active-step"}" onclick="openScan('waybill')">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          ${ready ? `<span style="width:32px;height:32px;border-radius:50%;background:var(--ok);color:#FFF;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${ICO.check(16)}</span>` : ICO.scan}
+          <div style="min-width:0;">
+            <div style="font-size:var(--font-body);font-weight:600;min-width:0;">${ready ? renderMidTrunc(state.trackingNo, "id") : "扫一扫快递单号"}</div>
+          </div>
+        </div>
+        <span style="font-size:var(--font-desc);color:${ready ? "var(--ok)" : "var(--brand)"};font-weight:600;flex-shrink:0;">${ready ? "重扫 ›" : "打开扫码 ›"}</span>
+      </button>
+      ${showManual ? `
+        <div style="margin-bottom:10px;">
+          <label for="trackingNoInput" style="display:block;font-size:var(--font-desc);color:var(--ink-mid);margin-bottom:5px;">手填快递单号</label>
+          <input id="trackingNoInput" class="big-input" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" enterkeyhint="done" placeholder="例如 788901234561" value="${state.trackingNo}" oninput="onTrackingInput(this.value)" />
+          ${state.selfShipErr ? `<div id="selfShipErrBox" class="inline-err" role="alert">${state.selfShipErr}</div>` : ""}
+        </div>
+      ` : `
+        <button type="button" class="text-link-btn" style="width:100%;color:var(--brand);" onclick="state.manualTrackingOpen=true;render('none');setTimeout(()=>document.getElementById('trackingNoInput')?.focus(),30)">条码扫不出？手动输入快递单号</button>
+      `}
+      ${renderNetRetryNotice("submit_self_ship")}
+      <button id="selfShipSubmitBtn" type="button" class="screen-cta ${ready ? "" : "muted-cta"}" aria-busy="${state.pendingAction === "submit_self_ship"}" onclick="submitSelfShip()">${renderBtnContent("submit_self_ship", "提交单号", "正在提交…")}</button>
+    `;
+  } else if (state.view === "pack_done") {
+    const mode = state.shipMode;
+    const h1 = mode === "self_ship" ? "快递单号已提交" : mode === "douyin_report" ? "已通知，正在叫快递" : "已预约上门取件";
+    const k1 = mode === "self_ship" ? "快递单号" : "上门时间";
+    const v1 = mode === "self_ship"
+      ? renderMidTrunc(state.trackingNo, "id")
+      : escHtml(state.pickupSlot);
+    scr.innerHTML = `
+      <div class="center-block">
+        <div style="width:56px;height:56px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;">${ICO.check(26)}</div>
+        <h1 class="h1">${h1}</h1>
+        <div class="calm-card" style="padding:14px 16px;">
+          <div class="kv-list">
+            <div class="kv-row"><span class="kv-key">${k1}</span><span class="kv-val" style="font-variant-numeric:tabular-nums;">${v1}</span></div>
+            <div class="kv-row"><span class="kv-key">后续安排</span><span class="kv-val">快递员拿走后，排队的下一单自动打开</span></div>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="screen-cta" onclick="switchTab('tab_work')">回到「干活」页</button>
+    `;
+  } else if (state.view === "tab_yarn") {
+    syncYarnAccountState();
+    const totalAvail = redeemableSkeins();
+    const savedCnt = sumYarnMap(state.savedYarn);
+    const avail = savedCnt > 0 ? 0 : totalAvail;
+    const used = sumYarnMap(state.yarnCart);
+    const remain = Math.max(0, avail - used);
+    const { inOrder, others, hasInHandOrders } = getYarnColorSections();
+
+    const renderColorRow = (y) => {
+      const qty = state.yarnCart[y.code] || 0;
+      const picked = qty > 0;
+      const atCap = remain <= 0;
+      return `
+        <div class="yarn-row ${picked ? "picked" : ""}" data-color="${y.code}">
+          <div class="yarn-row-left">
+            <span class="yarn-swatch" style="background:${y.c};" aria-hidden="true"></span>
+            <span class="yarn-color-name">${y.n}</span>
+            ${y.useTag ? `<span class="yarn-use-tag">${escHtml(y.useTag)}</span>` : ""}
+          </div>
+          ${!picked
+            ? `<button type="button" class="yarn-add-btn ${atCap ? "at-cap" : ""}" aria-label="添加一团${y.n}" onclick="stepYarnColor('${y.code}', 1)">${ICO.plus}</button>`
+            : `<div class="yarn-stepper" role="group" aria-label="${y.n}已选${qty}团">
+                 <button type="button" class="yarn-step-btn minus" aria-label="减少一团${y.n}" onclick="stepYarnColor('${y.code}', -1)">${ICO.minus}</button>
+                 <span class="yarn-step-qty">${qty}团</span>
+                 <button type="button" class="yarn-step-btn plus" aria-label="增加一团${y.n}" ${atCap ? "disabled" : ""} onclick="stepYarnColor('${y.code}', 1)">${ICO.plus}</button>
+               </div>`
+          }
+        </div>
+      `;
+    };
+
+    let bannerHtml = "";
+    if (avail >= 1) {
+      bannerHtml = `
+        <div class="yarn-claim-card">
+          <div class="yarn-claim-title">你有 <span class="yarn-claim-num">${avail} 团</span>免费毛线可领</div>
+        </div>
+      `;
+    } else if (savedCnt > 0) {
+      bannerHtml = `
+        <button type="button" class="yarn-claim-card saved-state" onclick="reopenSavedYarn()">
+          <div class="yarn-claim-title">已先记下 ${savedCnt} 团（${escHtml(fmtYarnMap(state.savedYarn))}）</div>
+          <span class="yarn-edit-link">改颜色 ›</span>
+        </button>
+      `;
+    } else {
+      bannerHtml = `
+        <div class="yarn-claim-card empty-state">
+          <div class="yarn-claim-title">暂时没有可领毛线</div>
+        </div>
+      `;
+    }
+
+    const stickyLeft = savedCnt > 0
+      ? `已记下 ${savedCnt} 团`
+      : `可领 ${avail} 团 · 已选 ${used} 团`;
+    const stickyRight = savedCnt > 0
+      ? `满三团寄出`
+      : avail > 0
+        ? (remain > 0 ? `还剩 ${remain} 团可选` : `已选满 ${avail} 团`)
+        : "满 1 团即提示";
+    const stickyRightCls = avail > 0 && remain === 0 ? "full" : "";
+
+    const pickedEntries = Object.entries(state.yarnCart).filter(([, v]) => v > 0);
+    const chipsHtml = pickedEntries.map(([code, cnt]) => {
+      const m = yarnMeta(code);
+      return `<span class="yarn-chip"><span class="yarn-chip-dot" style="background:${m.c};" aria-hidden="true"></span><span>${m.n}×${cnt}</span></span>`;
+    }).join("");
+
+    const progCount = savedCnt > 0 ? savedCnt : used;
+    const targetProgPct = Math.max(0, Math.min(100, (Math.min(progCount, 3) / 3) * 100));
+    const startProgPct = lastRenderedView === "tab_yarn" ? prevYarnProgPct : targetProgPct;
+    prevYarnProgPct = targetProgPct;
+    const startInsetRight = (100 - startProgPct).toFixed(2);
+    if (Math.abs(targetProgPct - startProgPct) > 0.01) {
+      nextYarnProgInsetRight = (100 - targetProgPct).toFixed(2);
+    }
+
+    const isFullGreen = progCount >= 3 && used >= 3 && used <= avail;
+    let ctaLabel = "满三团寄出";
+    let pendingLabel = "正在提交…";
+    if (isFullGreen) {
+      ctaLabel = remain > 0 ? `确认寄出 ${used} 团（留 ${remain} 团下次领）` : `确认寄出 ${used} 团`;
+      pendingLabel = "正在登记寄出…";
+    } else if (avail >= 1 && avail < 3 && used >= 1) {
+      ctaLabel = `先记下这 ${used} 团（满三团寄出）`;
+      pendingLabel = "正在记下颜色…";
+    } else if (savedCnt > 0) {
+      ctaLabel = `已记下 ${savedCnt} 团 · 满三团寄出`;
+    }
+
+    scr.innerHTML = `
+      <div class="yarn-body-wrap">
+        <div id="yarnStickyBar" class="yarn-sticky-bar ${state.yarnScrolled ? "visible" : ""}" role="status" aria-live="polite">
+          <span>${stickyLeft}</span>
+          <span class="yarn-sticky-right ${stickyRightCls}">${stickyRight}</span>
+        </div>
+
+        <div id="yarnScrollArea" class="yarn-scroll" onscroll="onYarnScroll(this)">
+          ${bannerHtml}
+          ${state.yarnInTransit ? `
+            <button type="button" class="arrive-strip" onclick="confirmYarnArrived()">
+              <span>上次寄出的 ${state.lastShippedSkeins || 3} 团毛线在路上</span>
+              <span>确认收货 ›</span>
+            </button>
+          ` : ""}
+
+          <div class="yarn-sec-head">
+            <span class="yarn-sec-title">${hasInHandOrders ? "手头订单在用的颜色" : "常用基础颜色"}</span>
+            <span class="yarn-sec-count">${inOrder.length} 色</span>
+          </div>
+          <div class="yarn-list">
+            ${inOrder.map(renderColorRow).join("")}
+          </div>
+
+          <div class="yarn-sec-head" style="margin-top:2px;">
+            <span class="yarn-sec-title">其余常备颜色</span>
+            <span class="yarn-sec-count">${others.length} 色</span>
+          </div>
+          <div class="yarn-list">
+            ${others.map(renderColorRow).join("")}
+          </div>
+        </div>
+
+        ${state.yarnBasketOpen && pickedEntries.length > 0 ? `
+          <div class="yarn-basket-scrim" onclick="toggleYarnBasket()"></div>
+          <div class="yarn-basket-drawer" role="region" aria-label="已选毛线明细">
+            <div class="yarn-basket-head">
+              <span>已选颜色（共 ${used} 团）</span>
+              <button type="button" class="yarn-clear-all-btn" onclick="clearYarnCart()">清空重选</button>
+            </div>
+            <div class="yarn-basket-list">
+              ${pickedEntries.map(([code, cnt]) => {
+                const m = yarnMeta(code);
+                return `
+                  <div class="yarn-basket-item">
+                    <span class="yarn-basket-item-left">
+                      <span class="yarn-swatch" style="width:20px;height:20px;background:${m.c};" aria-hidden="true"></span>
+                      <span class="yarn-basket-item-name">${m.n}</span>
+                    </span>
+                    <div class="yarn-stepper" role="group" aria-label="已选篮${m.n}${cnt}团">
+                      <button type="button" class="yarn-step-btn minus" aria-label="已选篮减少一团${m.n}" onclick="stepYarnColor('${code}', -1)">${ICO.minus}</button>
+                      <span class="yarn-step-qty">${cnt}团</span>
+                      <button type="button" class="yarn-step-btn plus" aria-label="已选篮增加一团${m.n}" ${remain <= 0 ? "disabled" : ""} onclick="stepYarnColor('${code}', 1)">${ICO.plus}</button>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        ` : ""}
+      </div>
+
+      <div class="yarn-footer">
+        ${pickedEntries.length > 0 ? `
+          <div class="yarn-footer-bar">
+            <div class="yarn-picked-pills" aria-label="已选毛线颜色">${chipsHtml}</div>
+            <button id="yarnBasketToggleBtn" type="button" class="yarn-basket-btn" aria-expanded="${state.yarnBasketOpen}" onclick="toggleYarnBasket()">
+              <span>${state.yarnBasketOpen ? "收起" : "展开改"}</span>
+              ${ICO.chevUp}
+            </button>
+          </div>
+        ` : ""}
+        ${renderNetRetryNotice("submit_yarn")}
+        <button id="yarnSubmitBtn" type="button" class="screen-cta yarn-prog-cta ${isFullGreen ? "is-full" : ""}" aria-busy="${state.pendingAction === "submit_yarn"}" onclick="submitYarnClaim()">
+          ${renderYarnProgressBtnContent("submit_yarn", ctaLabel, pendingLabel, startInsetRight)}
+        </button>
+      </div>
+    `;
+  } else if (state.view === "tab_income") {
+    const hasCard = state.bankCardNo.trim().replace(/\s+/g, "").length >= 12;
+    const tail = hasCard ? state.bankCardNo.trim().replace(/\s+/g, "").slice(-4) : "";
+    scr.innerHTML = `
+      <div class="income-hero">
+        <div style="font-size:var(--font-desc);opacity:0.88;">待打款手工费</div>
+        <div style="font-size:var(--font-hero);font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums;">¥186.00</div>
+        <div class="income-sub-grid">
+          <div>
+            <span style="opacity:0.82;">签收核对中（满 7 天入账）</span>
+            <span class="income-sub-val">¥42.00</span>
+          </div>
+          <div>
+            <span style="opacity:0.82;">这个月已赚手工费</span>
+            <span class="income-sub-val">¥462.00</span>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="bank-strip ${hasCard ? "bound" : "unbound"}" onclick="navigate('bank_card', 'fwd')">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:var(--font-desc);font-weight:600;min-width:0;">
+            ${hasCard
+              ? `<span class="mid-trunc"><span class="mid-trunc-head">收款卡 · ${escHtml(state.bankName)}</span><span class="mid-trunc-tail" style="font-variant-numeric:tabular-nums;">（尾号 ${escHtml(tail)}） · 5 月 29 日打款</span></span>`
+              : "还没绑收款银行卡"}
+          </div>
+          ${hasCard ? "" : `<div style="font-size:var(--font-cap);margin-top:1px;">绑好后 5 月 29 日自动打款到卡</div>`}
+        </div>
+        <span style="font-size:var(--font-desc);font-weight:600;flex-shrink:0;">${hasCard ? "修改 ›" : "去绑定 ›"}</span>
+      </button>
+      <div class="sec-kicker">最近收入明细</div>
+      <div class="cell-group">
+        <div class="cell-row">
+          <div>
+            <div style="font-size:var(--font-sub);font-weight:500;">草莓钥匙扣 · 7 件</div>
+            <div style="font-size:var(--font-cap);color:var(--ink-mid);">已满 7 天 · 计入 5 月 29 日打款</div>
+          </div>
+          <strong style="font-size:var(--font-sub);color:var(--brand);font-variant-numeric:tabular-nums;">+¥186</strong>
+        </div>
+        <div class="cell-row">
+          <div>
+            <div style="font-size:var(--font-sub);font-weight:500;">小羊桌面摆件 · 1 件</div>
+            <div style="font-size:var(--font-cap);color:var(--ink-mid);">买家已签收 · 满 7 天后打款</div>
+          </div>
+          <strong style="font-size:var(--font-sub);color:var(--ink-mid);font-variant-numeric:tabular-nums;">+¥42</strong>
+        </div>
+        <div class="cell-row">
+          <div>
+            <div style="font-size:var(--font-sub);font-weight:500;">奶油小熊发圈 · 2 件</div>
+            <div style="font-size:var(--font-cap);color:var(--ink-mid);">5 月 15 日已打款到卡</div>
+          </div>
+          <strong style="font-size:var(--font-sub);color:var(--ok);font-variant-numeric:tabular-nums;">+¥56</strong>
+        </div>
+      </div>
+      <button type="button" class="utility-link" onclick="navigate('help_ticket', 'fwd')">
+        <span style="font-size:var(--font-desc);">遇到少线、图解或快递问题？</span>
+        <span style="font-size:var(--font-desc);font-weight:600;color:var(--brand);flex-shrink:0;">找客服帮忙 ›</span>
+      </button>
+    `;
+  } else if (state.view === "bank_card") {
+    const ready = state.bankName.trim().length >= 2 && state.bankCardNo.trim().replace(/\s+/g, "").length >= 12;
+    scr.innerHTML = `
+      <h1 class="h1">填写收款银行卡</h1>
+      <p class="lead">只用来给你打手工费，姓名要和银行卡本人一样。</p>
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div>
+          <label for="bankNameInput" style="display:block;font-size:var(--font-desc);color:var(--ink-mid);margin-bottom:5px;">持卡人姓名</label>
+          <input id="bankNameInput" class="big-input" type="text" autocomplete="name" enterkeyhint="next" placeholder="例如 张桂芬" value="${state.bankName}" oninput="state.bankName=this.value;onBankFieldInput()" />
+        </div>
+        <div>
+          <label for="bankCardInput" style="display:block;font-size:var(--font-desc);color:var(--ink-mid);margin-bottom:5px;">银行卡号</label>
+          <input id="bankCardInput" class="big-input" type="tel" inputmode="numeric" autocomplete="off" enterkeyhint="done" placeholder="例如 6228 4804 0012 3456 789" value="${state.bankCardNo}" oninput="state.bankCardNo=this.value;onBankFieldInput()" />
+        </div>
+        ${state.bankErr ? `<div id="bankInlineErr" class="inline-err" role="alert">${state.bankErr}</div>` : ""}
+      </div>
+      ${renderNetRetryNotice("save_bank")}
+      <button id="saveBankCardBtn" type="button" class="screen-cta ${ready ? "" : "muted-cta"}" aria-busy="${state.pendingAction === "save_bank"}" onclick="saveBankCard()">${renderBtnContent("save_bank", "保存收款卡", "正在保存…")}</button>
+    `;
+  } else if (state.view === "help_ticket") {
+    const kinds = ["毛线少了或发错", "图解看不懂", "快递没上门", "其他问题"];
+    scr.innerHTML = `
+      <h1 class="h1">遇到什么问题了？</h1>
+      <div class="issue-grid">
+        ${kinds.map((k) => `
+          <button type="button" class="issue-opt ${state.ticketKind === k ? "selected" : ""}" onclick="state.ticketKind='${k}';render('none')">${k}</button>
+        `).join("")}
+      </div>
+      <div>
+        <label for="ticketNoteInput" style="display:block;font-size:var(--font-desc);color:var(--ink-mid);margin-bottom:5px;">补充说明（选填）</label>
+        <input id="ticketNoteInput" class="big-input" type="text" enterkeyhint="send" placeholder="例如 奶白线少了一团" value="${state.ticketNote}" oninput="state.ticketNote=this.value" />
+      </div>
+      ${renderNetRetryNotice("submit_ticket")}
+      <button type="button" class="screen-cta" aria-busy="${state.pendingAction === "submit_ticket"}" onclick="submitHelpTicket()">${renderBtnContent("submit_ticket", "联系客服", "正在发送…")}</button>
+    `;
+  }
+
+  if (state.view === "tab_yarn") {
+    const nextYarnScroll = document.getElementById("yarnScrollArea");
+    if (nextYarnScroll && state.yarnScrollTop > 0) {
+      nextYarnScroll.scrollTop = state.yarnScrollTop;
+    }
+    if (nextYarnProgInsetRight !== null) {
+      const fillEl = document.getElementById("yarnProgFill");
+      if (fillEl) {
+        void getComputedStyle(fillEl).clipPath;
+        fillEl.style.clipPath = `inset(0 ${nextYarnProgInsetRight}% 0 0)`;
+      }
+    }
+  }
+  lastRenderedView = state.view;
+  renderTabBar();
+  const sf = dir === "fwd" ? "dir-fwd" : dir === "back" ? "dir-back" : "";
+  scr.classList.remove("dir-fwd", "dir-back");
+  if (sf) { void scr.offsetWidth; scr.classList.add(sf); }
+  renderReviewer();
+  const wcBtn = document.getElementById("worstCaseBtn");
+  if (wcBtn) wcBtn.classList.toggle("active", state.worstCaseMode);
+  const s3gBtn = document.getElementById("slow3gBtn");
+  if (s3gBtn) s3gBtn.classList.toggle("active", state.netMode === "slow3g");
+  const fBtn = document.getElementById("failOnceBtn");
+  if (fBtn) fBtn.classList.toggle("active", state.netMode === "fail_once");
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set("s", state.view);
+    if (state.netMode === "slow3g") u.searchParams.set("net", "slow3g");
+    else u.searchParams.delete("net");
+    if (state.worstCaseMode) u.searchParams.set("wc", "1");
+    else u.searchParams.delete("wc");
+    history.replaceState(null, "", u.toString());
+  } catch (_) {}
+}
+
+function readyPackNext() {
+  if (!state.bagScanned || !state.sealPhotoDone) {
+    state.packErr = true;
+    render("none");
+    return;
+  }
+  state.packErr = false;
+  const isDouyin = state.activeOrder?.channel === "douyin_online";
+  navigate(isDouyin ? "pack_report" : "pack_pickup", "fwd");
+}
+
+function renderReviewer() {
+  document.getElementById("revList").innerHTML = SCREENS.map((s) => `
+    <button type="button" class="rev-btn ${state.view === s.id ? "active" : ""}" onclick="switchScreenFromRev('${s.id}')">
+      <span>${s.label}</span>
+      <span style="opacity:0.65;">${s.tag}</span>
+    </button>
+  `).join("");
+}
+function switchScreenFromRev(id) {
+  if (ROOT_TABS.has(id)) {
+    switchTab(id);
+    return;
+  }
+  state.backStack = ["tab_work"];
+  state.view = id;
+  render("none");
+}
+
+/* Reviewer Simulators */
+function simToggleChannel() {
+  if (!state.activeOrder) {
+    showToast("当前没有正在做的订单");
+    return;
+  }
+  state.activeOrder.channel = state.activeOrder.channel === "douyin_online" ? "mp_wechat" : "douyin_online";
+  const isDy = state.activeOrder.channel === "douyin_online";
+  if (state.view === "pack_pickup" && isDy) state.view = "pack_report";
+  else if (state.view === "pack_report" && !isDy) state.view = "pack_pickup";
+  render("none");
+  showToast(isDy ? "已切为抖店单：扫码后点做好了" : "已切为小程序单：扫码后约快递员上门");
+}
+function simCourierPickedUp() {
+  if (!state.activeOrder) {
+    showToast("当前没有待寄出的单");
+    return;
+  }
+  if (state.activeOrder._hiddenYarnCredit) {
+    state._hiddenYarnCredit += state.activeOrder._hiddenYarnCredit;
+  }
+  state.activeOrder = null;
+  const unlocked = promoteNextOrderIfNeeded();
+  state.workBucket = "active";
+  switchTab("tab_work");
+  showToast(unlocked ? "快递已拿走，下一单已自动打开" : "快递已拿走，全部做完啦");
+}
+function simPhotoApprove() {
+  state.photoState = "approved";
+  if (state.activeOrder) state.activeOrder.step = "awaiting_seal";
+  state.view = "photo_wait";
+  render("none");
+}
+function simPhotoReject() {
+  state.photoState = "rejected";
+  if (state.activeOrder) state.activeOrder.step = "photo_wait";
+  state.view = "photo_wait";
+  render("none");
+}
+function simToggleSkipReview() {
+  state.skipReview = !state.skipReview;
+  showToast(state.skipReview ? "已开启：拍完照免等直装袋" : "已切回：拍完照先等看照片");
+}
+function simStalled24h() {
+  if (!state.activeOrder || state.activeOrder.step !== "making") {
+    showToast("请先切到正在钩的订单");
+    return;
+  }
+  state.activeOrder.stalled24h = true;
+  state.workBucket = "active";
+  switchTab("tab_work");
+  showToast("已模拟 24 小时没动静保单提醒");
+}
+function simBuyerCancelledKeep() {
+  if (!state.activeOrder || state.activeOrder.step !== "making") {
+    showToast("请先切到正在钩的订单");
+    return;
+  }
+  state.activeOrder.buyerCancelledKeep = true;
+  state.workBucket = "active";
+  switchTab("tab_work");
+  showToast("已模拟买家退单留作手里现货");
+}
+function simToggleAbandonWindow() {
+  const o = getActiveOrder();
+  if (!o) return;
+  o.acceptedHoursAgo = o.acceptedHoursAgo <= 12 ? 18 : 4;
+  state.view = "pattern";
+  render("none");
+  openAbandonSheet();
+}
+function simSetYarnQuota(skeins, initCart = {}) {
+  const credits = { 0: 96, 1: 205, 2: 386, 3: 560, 6: 1090, 10: 1810 };
+  state._hiddenYarnCredit = credits[skeins] ?? 560;
+  state.savedYarn = {};
+  state.yarnCart = { ...initCart };
+  state.yarnBasketOpen = false;
+  state.yarnScrollTop = 0;
+  state.yarnScrolled = false;
+  switchTab("tab_yarn");
+  showToast(skeins > 0 ? `已切为可领 ${skeins} 团毛线` : "已切为 0 团状态");
+}
+function simToggleYarnTransit() {
+  state.yarnInTransit = !state.yarnInTransit;
+  switchTab("tab_yarn");
+  showToast(state.yarnInTransit ? "已显示上次寄出的在途毛线包裹" : "已隐藏在途毛线包裹");
+}
+function simToggleSlow3G() {
+  state.netMode = state.netMode === "slow3g" ? "normal" : "slow3g";
+  state.netRetryKey = "";
+  render("none");
+  showToast(state.netMode === "slow3g" ? "已开启弱网 3G 慢速：点提交按钮可体验防连点加载态" : "已恢复正常网速");
+}
+function simArmNetFailOnce() {
+  state.netMode = state.netMode === "fail_once" ? "normal" : "fail_once";
+  state.netRetryKey = "";
+  render("none");
+  showToast(state.netMode === "fail_once" ? "已设下一次提交模拟断网：可验证保留已填内容原地重试" : "已取消断网模拟");
+}
+function simToggleWorstCase() {
+  state.worstCaseMode = !state.worstCaseMode;
+  if (state.worstCaseMode) {
+    state.maxKeepOrders = 4;
+    state.activeOrder = {
+      id: "ord_wc",
+      channel: "mp_wechat",
+      name: "奶油小熊立体毛绒发圈（加厚升级双件礼盒装）",
+      spec: "共 28 圈",
+      fee: 1280,
+      _hiddenYarnCredit: 640,
+      due: "12 月 31 日 18:00 前做好",
+      area: "新疆维吾尔自治区乌鲁木齐市新市区街道",
+      needColors: "奶白 · 浅棕 · 粉色",
+      step: "making",
+      roundIdx: 4,
+      totalRounds: 6,
+      acceptedHoursAgo: 4,
+      stalled24h: false,
+      buyerCancelledKeep: false,
+      isReadyStock: false,
+      shipMode: "pickup",
+      pickupSlot: "今天 14:00-16:00",
+      trackingNo: ""
+    };
+    state.offers = [
+      { id: "wc1", channel: "mp_wechat", name: "奶油小熊立体毛绒发圈（加厚升级双件礼盒装）", spec: "高约 8 厘米", fee: 1280, _hiddenYarnCredit: 640, due: "12 月 31 日 18:00 前做好", area: "浙江省杭州市", needColors: "奶白 · 浅棕 · 粉色", isReadyStock: false },
+      { id: "wc2", channel: "douyin_online", name: "小羊软萌桌面摆件（手工定制现货直发双礼盒）", spec: "高约 12 厘米", fee: 420, _hiddenYarnCredit: 0, due: "今天 18:00 前装袋寄出", area: "上海市徐汇区", needColors: "", isReadyStock: true },
+      { id: "wc3", channel: "mp_wechat", name: "草莓牛奶甜心包挂件（带礼盒小卡片）", spec: "高约 6 厘米", fee: 95, _hiddenYarnCredit: 182, due: "1 月 2 日 12:00 前做好", area: "浙江省金华市", needColors: "大红 · 奶白 · 浅绿", isReadyStock: false }
+    ];
+    state._hiddenYarnCredit = 2140; // 可领 12 团毛线
+    state.savedYarn = {};
+    state.yarnCart = { milk: 3, tan: 2, pink: 2, red: 1, black: 2 };
+    state.yarnBasketOpen = false;
+    state.queuedOrders = [
+      { id: "wc_q1", channel: "douyin_online", name: "郁金香花束摆件（礼盒款）", fee: 180, due: "1 月 3 日前做好", needColors: "大红 · 浅绿" },
+      { id: "wc_q2", channel: "mp_wechat", name: "小熊挂件", fee: 35, due: "1 月 4 日前做好", needColors: "浅棕" },
+      { id: "wc_q3", channel: "mp_wechat", name: "向日葵胸针", fee: 28, due: "1 月 5 日前做好", needColors: "鹅黄" }
+    ];
+    state.pickupAddr = "新疆维吾尔自治区乌鲁木齐市新市区长春路桂花小区 18 幢 2 单元";
+    state.trackingNo = "SF1628901234561";
+    state.bankName = "阿依古丽·买买提";
+    state.bankCardNo = "6228480400123456789";
+    render("none");
+    showToast("已切为极限文案与长数值压力数据");
+  } else {
+    resetAll();
+    showToast("已恢复标准演示数据");
+  }
+}
+function resetAll() {
+  const s0 = createInitialSeed();
+  state.view = "tab_yarn";
+  state.backStack = [];
+  state.accepting = true;
+  state.pauseText = "";
+  state.maxKeepOrders = 3;
+  state.workBucket = "active";
+  state.offerCursor = 0;
+  state.activeOrder = s0.activeOrder;
+  state.offers = s0.offers;
+  state.queuedOrders = s0.queuedOrders;
+  state.darkPattern = false;
+  state.stitchIdx = 2;
+  state.photos = [false, false, false];
+  state.photoState = "waiting";
+  state.skipReview = false;
+  state.retakeMode = false;
+  state.subscribed = false;
+  state.bagScanned = false;
+  state.sealPhotoDone = false;
+  state.shipMode = "pickup";
+  state.trackingNo = "";
+  state.manualTrackingOpen = false;
+  state.selfShipErr = "";
+  state.packErr = false;
+  state._hiddenYarnCredit = 1090;
+  state.yarnCart = {};
+  state.savedYarn = {};
+  state.yarnBasketOpen = false;
+  state.yarnScrolled = false;
+  state.yarnScrollTop = 0;
+  state.yarnInTransit = false;
+  state.lastShippedSkeins = 3;
+  state.bankName = "";
+  state.bankCardNo = "";
+  state.bankErr = "";
+  state.ticketKind = "毛线少了或发错";
+  state.ticketNote = "";
+  state.netMode = "normal";
+  clearAsyncTransient();
+  state.pickupAddr = "浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元";
+  state.addrCopied = false;
+  state.lastSkippedOffer = null;
+  state.exitingOfferId = "";
+  hideUndoToast();
+  state.worstCaseMode = false;
+  closeAllMasks();
+  render("none");
+}
+
+function jump(id) { switchScreenFromRev(id); }
+(() => {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("wc") === "1") simToggleWorstCase();
+    if (sp.get("net") === "slow3g") state.netMode = "slow3g";
+    const s = sp.get("s");
+    if (s && SCREENS.some((x) => x.id === s)) {
+      if (!ROOT_TABS.has(s)) state.backStack = ["tab_work"];
+      state.view = s;
+    }
+  } catch (_) {}
+  render("none");
+})();
+</script>
+</body>
+</html>

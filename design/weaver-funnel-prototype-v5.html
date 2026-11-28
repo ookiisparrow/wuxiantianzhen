@@ -175,7 +175,7 @@
 
   /* Inline Action Buttons (Used ONLY where a page has no direct tap-to-advance options) */
   .screen-cta {
-    appearance: none; border: none; width: 100%; height: 48px; border-radius: var(--radius-btn);
+    appearance: none; border: none; width: 100%; min-height: 48px; height: 48px; flex-shrink: 0; border-radius: var(--radius-btn);
     background: var(--brand); color: #FFFFFF; font-size: var(--font-body); font-weight: 600;
     cursor: pointer; font-family: inherit; box-shadow: 0 4px 12px var(--btn-shadow);
     display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: auto;
@@ -709,7 +709,7 @@
   <aside class="reviewer" aria-label="v5 评审台">
     <div class="rev-head">
       <h2 class="rev-title">织女筛选 v5 · 点选直进版</h2>
-      <div class="ver-links"><a class="v-link" href="./weaver-funnel-prototype-v4.html">v4</a></div>
+      <div class="ver-links"><a class="v-link" href="./weaver-funnel-prototype-v6.html">v6(最新)</a><a class="v-link" href="./weaver-funnel-prototype-v4.html">v4</a></div>
     </div>
     <p class="rev-note">首页一次性串采<strong>微信登录 + 手机号 + 定位</strong>；全流程去掉底部「下一步」，所有选择题与拍照项<strong>点选即直进下一页</strong>，左上角全程保留「返回」。</p>
 

@@ -1,0 +1,932 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>领毛线 · 第 2 轮线框深化（基于已采纳「提示横幅 + 按需展开步进色行」的 6 种组合尝试）</title>
+<style>
+  :root {
+    --paper: #F6F6F4;
+    --card: #FFFFFF;
+    --ink: #18181B;
+    --mid: #52525B;
+    --muted: #A1A1AA;
+    --line: #27272A;
+    --line-soft: #D4D4D8;
+    --fill-soft: #F4F4F5;
+    --fill-sel: #E4E4E7;
+    --hatch: repeating-linear-gradient(-45deg, #F4F4F5, #F4F4F5 5px, #E4E4E7 5px, #E4E4E7 10px);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--paper); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  button {
+    font-family: inherit; cursor: pointer; color: var(--ink);
+    touch-action: manipulation; user-select: none;
+  }
+
+  /* ===== Top Pinboard Header ===== */
+  .pinbar {
+    position: sticky; top: 0; z-index: 60;
+    background: #FFFFFF; border-bottom: 2px solid var(--ink);
+    padding: 10px 18px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .pin-title { margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+  .pin-sub { font-size: 12px; color: var(--mid); margin-top: 2px; }
+  .pin-ctrls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    appearance: none; background: #FFF; border: 1.5px solid var(--ink);
+    padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 700;
+  }
+  .wf-pill.active { background: var(--ink); color: #FFF; }
+  .wf-link { font-size: 12px; font-weight: 700; color: var(--ink); text-decoration: underline; margin-left: 4px; }
+
+  /* ===== 6-Phone Grid (3x2 Overview or 6x1 Horizontal) ===== */
+  .board {
+    padding: 18px;
+    display: grid;
+    grid-template-columns: repeat(3, 352px);
+    gap: 22px 18px;
+    justify-content: center;
+    transform-origin: top center;
+  }
+  body.row-scroll .board {
+    grid-template-columns: repeat(6, 352px);
+    justify-content: flex-start;
+  }
+  body.row-scroll { overflow-x: auto; }
+
+  .wf-col { width: 352px; display: flex; flex-direction: column; gap: 8px; }
+  .wf-tag-box {
+    background: #FFF; border: 1.5px solid var(--ink); padding: 9px 11px;
+    box-shadow: 3px 3px 0 var(--ink);
+  }
+  .wf-kicker {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 700; color: var(--mid);
+    border-bottom: 1px dashed var(--line-soft); padding-bottom: 4px; margin-bottom: 4px;
+  }
+  .wf-h2 { margin: 0; font-size: 14.5px; font-weight: 800; }
+  .wf-axes { margin-top: 4px; font-size: 11.5px; color: var(--mid); line-height: 1.44; }
+  .wf-axes b { color: var(--ink); }
+
+  /* ===== Wireframe Phone ===== */
+  .wf-phone {
+    width: 352px; height: 620px;
+    background: #FFFFFF; border: 2px solid var(--ink); border-radius: 20px;
+    box-shadow: 4px 4px 0 rgba(24, 24, 27, 0.14);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .wf-topbar {
+    height: 40px; border-bottom: 1.5px solid var(--ink); padding: 0 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 800; background: var(--fill-soft); flex-shrink: 0;
+  }
+  .wf-body {
+    flex: 1; min-height: 0; padding: 12px;
+    display: flex; flex-direction: column; gap: 8px; overflow: hidden; position: relative;
+  }
+
+  /* ===== LOCKED-IN COMPONENT 1: Active Claim Banner Card ===== */
+  .c1-banner {
+    appearance: none; width: 100%; text-align: left;
+    border: 2px solid var(--ink); background: var(--fill-sel);
+    padding: 10px 11px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-shrink: 0;
+  }
+  .c1-banner.calm {
+    border-width: 1.5px; background: var(--fill-soft);
+  }
+  .c1-title { font-size: 15px; font-weight: 800; color: var(--ink); line-height: 1.25; }
+  .c1-sub { font-size: 11.5px; color: var(--mid); margin-top: 3px; line-height: 1.35; }
+  .c1-go {
+    padding: 7px 11px; border-radius: 5px; background: var(--ink); color: #FFF;
+    font-size: 12.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0;
+    border: 1.5px solid var(--ink);
+  }
+  .c1-banner.calm .c1-go {
+    background: #FFF; color: var(--ink);
+  }
+
+  /* ===== LOCKED-IN COMPONENT 2: Expandable Color Stepper Row ===== */
+  .c2-list { display: flex; flex-direction: column; gap: 6px; }
+  .c2-row {
+    border: 1.5px solid var(--ink); background: #FFFFFF;
+    padding: 6px 9px; min-height: 44px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .c2-row.picked { background: var(--fill-sel); border-width: 1.8px; }
+  .c2-left {
+    display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+    font-size: 14px; font-weight: 700;
+  }
+  .c2-tag {
+    font-size: 10.5px; font-weight: 600; color: var(--mid);
+    border: 1px solid var(--mid); border-radius: 3px; padding: 0 4px; white-space: nowrap;
+  }
+  .c2-add-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFFFFF;
+    min-height: 32px; padding: 0 11px; border-radius: 4px;
+    font-size: 12px; font-weight: 700; white-space: nowrap; flex-shrink: 0;
+  }
+  .c2-stepper { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .c2-step-minus, .c2-step-plus {
+    appearance: none; width: 32px; height: 32px; border-radius: 4px;
+    border: 1.5px solid var(--ink); font-size: 16px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  }
+  .c2-step-minus { background: #FFFFFF; color: var(--ink); }
+  .c2-step-plus { background: var(--ink); color: #FFFFFF; }
+  .c2-step-plus:disabled { opacity: 0.28; cursor: not-allowed; }
+  .c2-qty { min-width: 34px; text-align: center; font-size: 13.5px; font-weight: 800; }
+
+  /* Generic Wireframe Helpers */
+  .wf-box { border: 1.5px solid var(--ink); padding: 9px 10px; background: #FFF; }
+  .wf-dash { border: 1.5px dashed var(--mid); padding: 9px 10px; background: var(--fill-soft); }
+  .wf-dot {
+    width: 15px; height: 15px; border-radius: 50%; border: 1.5px solid var(--ink);
+    display: inline-block; flex-shrink: 0;
+  }
+  .wf-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFF;
+    padding: 5px 9px; border-radius: 4px; font-size: 12px; font-weight: 700;
+  }
+  .wf-btn.sel { background: var(--ink); color: #FFF; }
+  .wf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border: 1.5px solid var(--ink); border-radius: 999px; background: #FFF;
+    font-size: 11.5px; font-weight: 700;
+  }
+  .wf-cta {
+    appearance: none; width: 100%; min-height: 44px; margin-top: auto; flex-shrink: 0;
+    border: 2px solid var(--ink); background: var(--ink); color: #FFF;
+    font-size: 13.5px; font-weight: 800; border-radius: 5px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .wf-cta.secondary-cta { background: #FFF; color: var(--ink); }
+  .wf-cta.disabled { background: var(--hatch); color: var(--mid); border-style: dashed; border-color: var(--mid); }
+
+  /* Bottom Sheet Drawer for R2-01 */
+  .wf-sheet-mask {
+    position: absolute; inset: 0; background: rgba(24, 24, 27, 0.36); z-index: 25;
+    display: none; flex-direction: column; justify-content: flex-end;
+  }
+  .wf-sheet-mask.open { display: flex; }
+  .wf-sheet {
+    height: 84%; background: #FFF; border-top: 2px solid var(--ink);
+    border-radius: 16px 16px 0 0; padding: 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+
+  .wf-msg {
+    position: absolute; left: 12px; right: 12px; bottom: 60px; z-index: 35;
+    background: var(--ink); color: #FFF; padding: 7px 10px; font-size: 12px; font-weight: 700;
+    text-align: center; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
+  }
+  .wf-msg.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<header class="pinbar">
+  <div>
+    <h1 class="pin-title">领毛线 · 第 2 轮线框尝试（锁定「可领提示横幅」+「按需展开加减色行」后的 6 种组合架构）</h1>
+    <div class="pin-sub">聚焦验证：横幅放在哪、点「去领取」后 12 种颜色怎么排不显乱、1~2 团预领后横幅怎么变、6~10 团大数量怎么快选与留存</div>
+  </div>
+  <div class="pin-ctrls">
+    <span style="font-size:12px;font-weight:800;">同步切额度：</span>
+    <button type="button" class="wf-pill" data-q="1" onclick="setGlobalQuota(1)">有 1 团可领</button>
+    <button type="button" class="wf-pill" data-q="2" onclick="setGlobalQuota(2)">有 2 团可领</button>
+    <button type="button" class="wf-pill" data-q="3" onclick="setGlobalQuota(3)">有 3 团可领（满寄）</button>
+    <button type="button" class="wf-pill active" data-q="6" onclick="setGlobalQuota(6)">有 6 团可领（超3团）</button>
+    <button type="button" class="wf-pill" data-q="10" onclick="setGlobalQuota(10)">有 10 团可领</button>
+    <button type="button" class="wf-pill" data-q="0" onclick="setGlobalQuota(0)">0 团</button>
+    <button type="button" class="wf-pill" onclick="toggleBoardMode()">切：双排/单排</button>
+    <button type="button" class="wf-pill" onclick="resetAll()">重置</button>
+    <a class="wf-link" href="./weaver-yarn-wireframes-r3.html">去第3轮(R2-03滑动深化) →</a>
+    <a class="wf-link" href="./weaver-yarn-wireframes.html">回第1轮8稿</a>
+    <a class="wf-link" href="./weaver-workbench-v8.html?s=tab_yarn">回v8</a>
+  </div>
+</header>
+
+<main id="board" class="board">
+
+  <!-- ==================== R2-01: 干活页横幅直拉滚动抽屉（免独立复杂页） ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 01</span><span>免切 Tab · 抽屉顺滑滚 12 色</span></div>
+      <h2 class="wf-h2">干活页嵌入横幅 → 自底拉起 12 色滚动抽屉</h2>
+      <div class="wf-axes">
+        <b>衔接方式：</b>织女在干活页直接看到<b>横幅</b>，点「去领取 →」滑出半屏抽屉，抽屉内天然可上下滑完 12 行<b>色行</b>，领完收起横幅实时刷新状态！
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-01] 干活页横幅 + 滚动抽屉</span><span id="top1"></span></div>
+      <div id="body1" class="wf-body"></div>
+      <div id="sheet1" class="wf-sheet-mask" onclick="if(event.target===this){st.m1.open=false;render1();}"></div>
+      <div id="msg1" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R2-02: 三大色系分组（每组仅 4 大行，零滚动零翻页） ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 02</span><span>零滚动解决 12 色放不下</span></div>
+      <h2 class="wf-h2">顶部状态横幅 +「浅色 / 暖色 / 深色」三组各 4 行</h2>
+      <div class="wf-axes">
+        <b>颜色组织：</b>把 12 色按直觉分成 3 组，<b>每组只摆 4 行超大号色行</b>（不用翻页也不用滚动）；底部配已选色球条，切组不迷路。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-02] 三色系分组（各4行）</span><span id="top2"></span></div>
+      <div id="body2" class="wf-body"></div>
+      <div id="msg2" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R2-03: 在手订单用色自动置顶前 3 行 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 03</span><span>智能省脑 · 不用回图解查色</span></div>
+      <h2 class="wf-h2">点横幅进入 → 手头订单在用的颜色自动排前 3 行</h2>
+      <div class="wf-axes">
+        <b>选色提效：</b>列表前 3 行自动把她正在钩的《小熊》《小蘑菇》用色置顶（标出<b>在钩用色</b>），90% 情况在前 3 行点「+领这色」就选完了。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-03] 订单用色自动置顶</span><span id="top3"></span></div>
+      <div id="body3" class="wf-body"></div>
+      <div id="msg3" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R2-04: 已选行自动升顶展开 + 未选色紧凑双列托底 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 04</span><span>12色同屏全露 · 已选自动归拢</span></div>
+      <h2 class="wf-h2">已选色行置顶展开 `[− N团 +]` + 未选色双列平铺</h2>
+      <div class="wf-axes">
+        <b>空间魔法：</b>未选颜色在下半区双列排开（12 色一屏全看见！）；一旦点中「+领」，该色立刻<b>升到上半区变成完整单列加减行</b>，减到 0 自动退回！
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-04] 已选升顶 + 未选双列</span><span id="top4"></span></div>
+      <div id="body4" class="wf-body"></div>
+      <div id="msg4" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R2-05: 随有随领两阶段闭环（横幅主页 ⇄ 挑色子页） ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 05</span><span>把“1团先领、满3团寄”讲最透</span></div>
+      <h2 class="wf-h2">「新可领横幅 + 待寄袋已存清单」⇄ 挑色页闭环</h2>
+      <div class="wf-axes">
+        <b>跨天攒线：</b>主页上挂<b>新可领横幅</b>、下摆<b>待寄袋里已存的毛线</b>；有 1 团就点去领取锁进袋子，袋里攒满 ≥3 团随时点寄出！
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-05] 待寄袋主页 ⇄ 挑色页</span><span id="top5"></span></div>
+      <div id="body5" class="wf-body"></div>
+      <div id="msg5" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R2-06: 超 3 团大额增强行（展开即露“凑满3团 / 剩余全要”） ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>尝试 06</span><span>专为 6~10 团大额与分批优化</span></div>
+      <h2 class="wf-h2">色行展开附带「凑满3团 / 全领」胶囊 + 留存提示</h2>
+      <div class="wf-axes">
+        <b>大额手感：</b>点「+领这色」展开 `[− 1团 +]` 时，行内顺势多出一颗<b>`[直接3团]` / `[剩N团全要]`</b>小钮；选 3 留 3 时底栏写明余量不作废。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R2-06] 行内快捷满额 + 留存账</span><span id="top6"></span></div>
+      <div id="body6" class="wf-body"></div>
+      <div id="msg6" class="wf-msg"></div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const COLORS = [
+  { id: "milk",   n: "奶白", c: "#FAF7F0", grp: "light", inOrder: "小熊在用" },
+  { id: "cream",  n: "米黄", c: "#E8DCC8", grp: "light", inOrder: "" },
+  { id: "tan",    n: "浅棕", c: "#B87A4F", grp: "light", inOrder: "小熊在用" },
+  { id: "gray",   n: "浅灰", c: "#C8CACF", grp: "light", inOrder: "" },
+  { id: "red",    n: "大红", c: "#C45544", grp: "warm",  inOrder: "蘑菇在用" },
+  { id: "pink",   n: "粉色", c: "#ECB9C0", grp: "warm",  inOrder: "" },
+  { id: "yellow", n: "鹅黄", c: "#EFE397", grp: "warm",  inOrder: "" },
+  { id: "brown",  n: "深棕", c: "#614A3E", grp: "warm",  inOrder: "" },
+  { id: "green",  n: "浅绿", c: "#84A38E", grp: "cool",  inOrder: "" },
+  { id: "blue",   n: "浅蓝", c: "#8EA9BC", grp: "cool",  inOrder: "" },
+  { id: "purple", n: "浅紫", c: "#B4A6BE", grp: "cool",  inOrder: "" },
+  { id: "black",  n: "黑色", c: "#2D2F34", grp: "cool",  inOrder: "" }
+];
+
+function cMeta(id) { return COLORS.find((x) => x.id === id) || COLORS[0]; }
+function sumCart(cart) { return Object.values(cart).reduce((a, b) => a + b, 0); }
+function clampCart(cart, maxQ) {
+  let left = Math.max(0, maxQ);
+  const out = {};
+  for (const [k, v] of Object.entries(cart)) {
+    const t = Math.min(left, v);
+    if (t > 0) { out[k] = t; left -= t; }
+  }
+  return out;
+}
+function fmtCart(cart) {
+  const arr = Object.entries(cart).filter(([, v]) => v > 0).map(([k, v]) => `${cMeta(k).n}×${v}`);
+  return arr.length ? arr.join("、") : "";
+}
+
+let globalQuota = 6;
+let rowScrollMode = false;
+
+const st = {
+  // R2-01: Work screen with Banner -> opens 12-row scrollable sheet
+  m1: { open: false, avail: 6, savedBag: {}, draft: { milk: 2, red: 1 } },
+  // R2-02: Banner header + 3 color-family tabs (4 rows each)
+  m2: { avail: 6, grp: "light", cart: { milk: 2, red: 1 } },
+  // R2-03: Banner step -> Order-used colors pinned at top
+  m3: { step: "list", avail: 6, showOtherPage: false, cart: { milk: 2, tan: 1 } },
+  // R2-04: Picked rows pinned & expanded on top + unselected compact 2-col below
+  m4: { avail: 6, cart: { milk: 2, red: 1 } },
+  // R2-05: Hub (New Banner + Saved Holding Bag) <-> Picker Subpage
+  m5: { view: "hub", newAvail: 5, bag: { milk: 1 }, draft: { tan: 2 } },
+  // R2-06: Bulk-enhanced stepper rows (inline [凑满3团] / [剩N团全要] chip)
+  m6: { avail: 6, page: 0, cart: { milk: 1 } }
+};
+
+function flash(n, txt) {
+  const el = document.getElementById(`msg${n}`);
+  if (!el) return;
+  el.textContent = txt;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+/* ===== Reusable Renderer for Adopted Component 1 (Banner) ===== */
+function renderBannerC1({ avail, savedCnt = 0, savedText = "", onClickJs, btnLabel }) {
+  if (avail > 0) {
+    const canShip = (avail + savedCnt) >= 3;
+    const sub = canShip
+      ? (savedCnt > 0 ? `加上袋里已存 ${savedCnt} 团已满起寄线，选好直接寄` : `已满 3 团起寄线，选好颜色直接免费寄出`)
+      : `现在可先挑好这 ${avail} 团颜色，满 3 团就寄`;
+    return `
+      <button type="button" class="c1-banner" onclick="${onClickJs}">
+        <div>
+          <div class="c1-title">你有 ${avail} 团免费毛线可领！</div>
+          <div class="c1-sub">${sub}</div>
+        </div>
+        <span class="c1-go">${btnLabel || "去领取 →"}</span>
+      </button>
+    `;
+  }
+  if (savedCnt > 0) {
+    return `
+      <button type="button" class="c1-banner calm" onclick="${onClickJs}">
+        <div>
+          <div class="c1-title">已先挑好 ${savedCnt} 团（差 ${Math.max(1, 3 - savedCnt)} 团寄出）</div>
+          <div class="c1-sub">已记下：${savedText} · 满 3 团自动寄</div>
+        </div>
+        <span class="c1-go">${btnLabel || "改颜色 →"}</span>
+      </button>
+    `;
+  }
+  return `
+    <div class="wf-dash" style="font-size:12px;color:var(--mid);text-align:center;">
+      暂时没有可领毛线（做单满 1 团就会在这里提示你领取）
+    </div>
+  `;
+}
+
+/* ===== Reusable Renderer for Adopted Component 2 (Expandable Stepper Row) ===== */
+function renderStepperRowC2({ color, qty, remain, onInc, onDec, extraInlineHtml = "" }) {
+  const picked = qty > 0;
+  return `
+    <div class="c2-row ${picked ? "picked" : ""}">
+      <span class="c2-left">
+        <span class="wf-dot" style="background:${color.c};"></span>
+        <span>${color.n}</span>
+        ${extraInlineHtml}
+      </span>
+      ${!picked
+        ? `<button type="button" class="c2-add-btn" ${remain <= 0 ? 'style="opacity:0.35;"' : ""} onclick="${onInc}">+ 领这色</button>`
+        : `<span class="c2-stepper">
+             <button type="button" class="c2-step-minus" aria-label="减少${color.n}" onclick="${onDec}">−</button>
+             <span class="c2-qty">${qty}团</span>
+             <button type="button" class="c2-step-plus" aria-label="增加${color.n}" ${remain <= 0 ? "disabled" : ""} onclick="${onInc}">+</button>
+           </span>`
+      }
+    </div>
+  `;
+}
+
+/* ==================== R2-01: 干活页横幅 + 12色完整滚动抽屉 ==================== */
+function render1() {
+  const m = st.m1;
+  const totalPool = m.avail + sumCart(m.savedBag);
+  m.draft = clampCart(m.draft, totalPool);
+  const used = sumCart(m.draft);
+  const savedCnt = sumCart(m.savedBag);
+  document.getElementById("top1").textContent = m.open ? `抽屉选色 ${used}/${totalPool}` : `干活页视角`;
+
+  document.getElementById("body1").innerHTML = `
+    ${renderBannerC1({
+      avail: m.avail,
+      savedCnt,
+      savedText: fmtCart(m.savedBag),
+      onClickJs: totalPool > 0 ? "openDrawer1()" : "flash(1,'满 1 团即会出现去领取按钮')",
+      btnLabel: m.avail > 0 ? "去领取 →" : "改颜色 →"
+    })}
+
+    <div class="wf-box" style="flex:1;display:flex;flex-direction:column;justify-content:space-between;background:var(--fill-soft);">
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--mid);">
+          <span>[ 当前正在做的订单 ]</span><span>5月28日前</span>
+        </div>
+        <div style="font-size:18px;font-weight:800;margin:6px 0 4px;">奶油小熊发圈（2 个装）</div>
+        <div style="font-size:13px;color:var(--mid);">已钩到第 3 / 6 步 · 到手 ¥28</div>
+        <div style="height:8px;border:1.5px solid var(--ink);background:#FFF;margin-top:8px;">
+          <div style="width:50%;height:100%;background:var(--ink);"></div>
+        </div>
+      </div>
+      <div style="font-size:11.5px;color:var(--mid);border-top:1px dashed var(--mid);padding-top:8px;">
+        亮点：织女每天都在干活页，<b>满 1 团横幅直接出现在眼前</b>，点「去领取 →」滑出抽屉挑色，挑完收起继续钩织！
+      </div>
+      <button type="button" class="wf-cta secondary-cta" onclick="if(${totalPool}>0)openDrawer1();else flash(1,'当前 0 团可领');">模拟点击上方「去领取 →」</button>
+    </div>
+  `;
+
+  const mask = document.getElementById("sheet1");
+  mask.classList.toggle("open", m.open);
+  if (m.open) {
+    const remain = totalPool - used;
+    const canShip = used >= 3 && used <= totalPool;
+    mask.innerHTML = `
+      <div class="wf-sheet">
+        <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1.5px solid var(--ink);padding-bottom:7px;flex-shrink:0;">
+          <div>
+            <div style="font-size:15.5px;font-weight:800;">选毛线颜色（已选 ${used} / 可领 ${totalPool} 团）</div>
+            <div style="font-size:11.5px;color:var(--mid);">${totalPool >= 3 ? "满 3 团免费寄出 · 上下滑动看全部 12 色" : `先挑好这 ${totalPool} 团颜色记下，满 3 团自动寄`}</div>
+          </div>
+          <button type="button" class="wf-btn" onclick="st.m1.open=false;render1()">关闭 ×</button>
+        </div>
+        <div class="c2-list" style="flex:1;min-height:0;overflow-y:auto;padding-right:2px;">
+          ${COLORS.map((c) => renderStepperRowC2({
+            color: c,
+            qty: m.draft[c.id] || 0,
+            remain,
+            onInc: `stepCart('m1','draft','${c.id}',1,${totalPool},1,render1)`,
+            onDec: `stepCart('m1','draft','${c.id}',-1,${totalPool},1,render1)`
+          })).join("")}
+        </div>
+        <button type="button" class="wf-cta ${used === 0 || (totalPool >= 3 && used < 3) ? "disabled" : canShip ? "" : "secondary-cta"}" onclick="confirmSheet1(${totalPool}, ${used})">
+          ${canShip ? `确认寄出 ${used} 团${totalPool - used > 0 ? `（留 ${totalPool - used} 团下次领）` : ""}` : totalPool >= 3 ? `请至少选满 3 团（还差 ${Math.max(1, 3 - used)} 团）` : used > 0 ? `先领好这 ${used} 团（满 3 团就寄）` : "请点「+ 领这色」选择"}
+        </button>
+      </div>
+    `;
+  }
+}
+function openDrawer1() {
+  const m = st.m1;
+  if (sumCart(m.draft) === 0 && sumCart(m.savedBag) > 0) m.draft = { ...m.savedBag };
+  m.open = true;
+  render1();
+}
+function confirmSheet1(totalPool, used) {
+  const m = st.m1;
+  if (used === 0) { flash(1, "请至少点选 1 团颜色"); return; }
+  if (totalPool >= 3 && used < 3) { flash(1, `满 3 团才能寄出，请再选 ${3 - used} 团`); return; }
+  if (used >= 3) {
+    m.avail = Math.max(0, totalPool - used);
+    m.savedBag = {};
+    m.draft = {};
+    m.open = false;
+    render1();
+    flash(1, `✓ 已安排寄出 ${used} 团！${m.avail > 0 ? `余下 ${m.avail} 团仍在横幅可领` : ""}`);
+  } else {
+    m.savedBag = { ...m.draft };
+    m.avail = Math.max(0, totalPool - used);
+    m.open = false;
+    render1();
+    flash(1, `✓ 已记下 ${fmtCart(m.savedBag)}，看顶部横幅已更新！`);
+  }
+}
+
+/* ==================== R2-02: 三大色系分组（每组仅 4 行，零滚动零翻页） ==================== */
+function render2() {
+  const m = st.m2;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = m.avail - used;
+  document.getElementById("top2").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const groups = [
+    { id: "light", label: "常用浅色" },
+    { id: "warm",  label: "红粉黄棕" },
+    { id: "cool",  label: "绿蓝紫黑" }
+  ];
+  const grpCount = (gid) => COLORS.filter((c) => c.grp === gid).reduce((s, c) => s + (m.cart[c.id] || 0), 0);
+  const curColors = COLORS.filter((c) => c.grp === m.grp);
+
+  const pickedChips = Object.entries(m.cart).filter(([, v]) => v > 0).map(([cid, cnt]) => {
+    const c = cMeta(cid);
+    return `<span class="wf-chip"><span class="wf-dot" style="width:10px;height:10px;background:${c.c};"></span>${c.n}×${cnt}</span>`;
+  }).join("");
+
+  document.getElementById("body2").innerHTML = `
+    ${renderBannerC1({
+      avail: m.avail,
+      onClickJs: "flash(2,'下方直接点「+ 领这色」即可')",
+      btnLabel: `余 ${remain} 团可选`
+    })}
+
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;flex-shrink:0;">
+      ${groups.map((g) => {
+        const gc = grpCount(g.id);
+        return `
+          <button type="button" class="wf-btn ${m.grp === g.id ? "sel" : ""}" style="min-height:36px;padding:4px;" onclick="st.m2.grp='${g.id}';render2()">
+            ${g.label}${gc > 0 ? `(${gc})` : ""}
+          </button>
+        `;
+      }).join("")}
+    </div>
+
+    <div class="c2-list">
+      ${curColors.map((c) => renderStepperRowC2({
+        color: c,
+        qty: m.cart[c.id] || 0,
+        remain,
+        onInc: `stepCart('m2','cart','${c.id}',1,${m.avail},2,render2)`,
+        onDec: `stepCart('m2','cart','${c.id}',-1,${m.avail},2,render2)`
+      })).join("")}
+    </div>
+
+    <div class="wf-dash" style="padding:6px 9px;display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:36px;">
+      <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-width:0;">
+        <span style="font-size:11.5px;color:var(--mid);">已选：</span>
+        ${pickedChips || `<span style="font-size:11.5px;color:var(--mid);">暂未选色</span>`}
+      </div>
+      ${used > 0 ? `<button type="button" style="border:none;background:none;text-decoration:underline;font-size:11.5px;padding:0;flex-shrink:0;" onclick="st.m2.cart={};render2()">清空</button>` : ""}
+    </div>
+
+    ${renderBottomSubmit(2, m.avail, used, "m2")}
+  `;
+}
+
+/* ==================== R2-03: 在手订单用色自动置顶前 3 行 ==================== */
+function render3() {
+  const m = st.m3;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = m.avail - used;
+  document.getElementById("top3").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const inOrderList = COLORS.filter((c) => c.inOrder);
+  const otherList = COLORS.filter((c) => !c.inOrder);
+  const rowsToShow = m.showOtherPage ? otherList.slice(0, 6) : [...inOrderList, ...otherList.slice(0, 3)];
+
+  document.getElementById("body3").innerHTML = `
+    ${renderBannerC1({
+      avail: m.avail,
+      onClickJs: "st.m3.showOtherPage=false;render3();flash(3,'已为你置顶手头订单在用的 3 种颜色')",
+      btnLabel: `余 ${remain} 团可选`
+    })}
+
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:0 2px;">
+      <span style="font-size:12.5px;font-weight:800;">${m.showOtherPage ? "其他颜色" : "★ 优先排你手头订单在用的色"}</span>
+      <button type="button" class="wf-btn" style="padding:3px 8px;font-size:11.5px;" onclick="st.m3.showOtherPage=!st.m3.showOtherPage;render3()">
+        ${m.showOtherPage ? "← 回订单常用色" : "看另外 6 色 →"}
+      </button>
+    </div>
+
+    <div class="c2-list">
+      ${rowsToShow.map((c) => renderStepperRowC2({
+        color: c,
+        qty: m.cart[c.id] || 0,
+        remain,
+        onInc: `stepCart('m3','cart','${c.id}',1,${m.avail},3,render3)`,
+        onDec: `stepCart('m3','cart','${c.id}',-1,${m.avail},3,render3)`,
+        extraInlineHtml: c.inOrder ? `<span class="c2-tag">${c.inOrder}</span>` : ""
+      })).join("")}
+    </div>
+
+    ${renderBottomSubmit(3, m.avail, used, "m3")}
+  `;
+}
+
+/* ==================== R2-04: 已选色行置顶展开 + 未选色紧凑双列托底 ==================== */
+function render4() {
+  const m = st.m4;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = m.avail - used;
+  document.getElementById("top4").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const pickedColors = COLORS.filter((c) => (m.cart[c.id] || 0) > 0);
+  const unpickedColors = COLORS.filter((c) => !(m.cart[c.id] || 0));
+
+  document.getElementById("body4").innerHTML = `
+    ${renderBannerC1({
+      avail: m.avail,
+      onClickJs: "flash(4,'点下方未选色即升入上方加减区')",
+      btnLabel: `余 ${remain} 团`
+    })}
+
+    <div style="font-size:12px;font-weight:800;display:flex;justify-content:space-between;">
+      <span>已选颜色（点 − / + 调团数，减到 0 退回下方）</span>
+      <span>${used}/${m.avail} 团</span>
+    </div>
+
+    ${pickedColors.length === 0 ? `
+      <div class="wf-dash" style="text-align:center;font-size:12px;color:var(--mid);padding:12px;">
+        还没选颜色，点下面任意「+ 领」就会升到这里调数量
+      </div>
+    ` : `
+      <div class="c2-list" style="max-height:190px;overflow-y:auto;">
+        ${pickedColors.map((c) => renderStepperRowC2({
+          color: c,
+          qty: m.cart[c.id] || 0,
+          remain,
+          onInc: `stepCart('m4','cart','${c.id}',1,${m.avail},4,render4)`,
+          onDec: `stepCart('m4','cart','${c.id}',-1,${m.avail},4,render4)`
+        })).join("")}
+      </div>
+    `}
+
+    <div style="font-size:12px;font-weight:800;margin-top:2px;">点选添加其他颜色：</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;align-content:start;flex:1;overflow-y:auto;">
+      ${unpickedColors.map((c) => `
+        <button type="button" class="c2-row" style="min-height:36px;padding:4px 8px;cursor:pointer;" onclick="stepCart('m4','cart','${c.id}',1,${m.avail},4,render4)">
+          <span class="c2-left" style="font-size:13px;gap:6px;">
+            <span class="wf-dot" style="width:13px;height:13px;background:${c.c};"></span>
+            <span>${c.n}</span>
+          </span>
+          <span style="font-size:11.5px;font-weight:700;color:var(--mid);">+ 领</span>
+        </button>
+      `).join("")}
+    </div>
+
+    ${renderBottomSubmit(4, m.avail, used, "m4")}
+  `;
+}
+
+/* ==================== R2-05: 待寄袋主页 ⇄ 挑色子页闭环 ==================== */
+function render5() {
+  const m = st.m5;
+  const bagCnt = sumCart(m.bag);
+  document.getElementById("top5").textContent = `新:${m.newAvail} | 袋:${bagCnt}`;
+  const host = document.getElementById("body5");
+
+  if (m.view === "hub") {
+    const bagColors = COLORS.filter((c) => (m.bag[c.id] || 0) > 0);
+    const bagCanShip = bagCnt >= 3;
+    host.innerHTML = `
+      ${renderBannerC1({
+        avail: m.newAvail,
+        savedCnt: bagCnt,
+        savedText: fmtCart(m.bag),
+        onClickJs: (m.newAvail > 0 || bagCnt > 0) ? "openPicker5()" : "flash(5,'当前可领 0 团')",
+        btnLabel: m.newAvail > 0 ? "去领取 →" : "改颜色 →"
+      })}
+
+      <div class="wf-box" style="flex:1;display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;border-bottom:1.5px solid var(--ink);padding-bottom:6px;margin-bottom:8px;">
+            <span style="font-size:15px;font-weight:800;">我的待寄包裹袋</span>
+            <span style="font-size:12px;font-weight:700;">已存 ${bagCnt} 团（满 3 团寄出）</span>
+          </div>
+          ${bagColors.length === 0 ? `
+            <div class="wf-dash" style="text-align:center;padding:24px 10px;font-size:12px;color:var(--mid);">
+              待寄袋还是空的。<br/>只要上面有 1 团可领，就能挑好颜色先存进来！
+            </div>
+          ` : `
+            <div class="c2-list">
+              ${bagColors.map((c) => `
+                <div class="c2-row picked" style="min-height:40px;">
+                  <span class="c2-left"><span class="wf-dot" style="background:${c.c};"></span><span>${c.n}</span></span>
+                  <span style="font-size:13.5px;font-weight:800;">已存 ${m.bag[c.id]} 团</span>
+                </div>
+              `).join("")}
+            </div>
+          `}
+        </div>
+        <div style="font-size:11.5px;color:var(--mid);">
+          说明：平时做 1 单领 1 团存进袋子，一旦袋里满 3 团（或超 3 团）就能直接点下方免费寄走。
+        </div>
+      </div>
+
+      ${bagCanShip
+        ? `<button type="button" class="wf-cta" onclick="m5ShipBag()">待寄袋已满 ${bagCnt} 团 · 立即免费寄给我</button>`
+        : m.newAvail > 0
+          ? `<button type="button" class="wf-cta secondary-cta" onclick="openPicker5()">先把上面 ${m.newAvail} 团挑色领进袋子 →</button>`
+          : `<button type="button" class="wf-cta disabled">待寄袋还差 ${Math.max(1, 3 - bagCnt)} 团寄出</button>`
+      }
+    `;
+    return;
+  }
+
+  // Picker subpage
+  const pool = m.newAvail;
+  m.draft = clampCart(m.draft, pool);
+  const used = sumCart(m.draft);
+  const remain = pool - used;
+  const afterBag = bagCnt + used;
+  host.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1.5px solid var(--ink);padding-bottom:6px;">
+      <button type="button" class="wf-btn" onclick="st.m5.view='hub';render5()">← 返回待寄袋</button>
+      <span style="font-size:13px;font-weight:800;">本次可领 ${pool} 团（已挑 ${used}）</span>
+    </div>
+    <div class="c2-list" style="flex:1;min-height:0;overflow-y:auto;">
+      ${COLORS.map((c) => renderStepperRowC2({
+        color: c,
+        qty: m.draft[c.id] || 0,
+        remain,
+        onInc: `stepCart('m5','draft','${c.id}',1,${pool},5,render5)`,
+        onDec: `stepCart('m5','draft','${c.id}',-1,${pool},5,render5)`
+      })).join("")}
+    </div>
+    <button type="button" class="wf-cta ${used === 0 ? "disabled" : ""}" onclick="commitToBag5()">
+      ${used === 0 ? "请点「+ 领这色」挑选" : afterBag >= 3 ? `领进袋子（袋内共 ${afterBag} 团，可立即寄出！）` : `领进待寄袋保存（袋内将有 ${afterBag}/3 团）`}
+    </button>
+  `;
+}
+function openPicker5() {
+  const m = st.m5;
+  if (m.newAvail === 0 && sumCart(m.bag) > 0) {
+    // Allow re-picking already bagged skeins!
+    m.newAvail = sumCart(m.bag);
+    m.draft = { ...m.bag };
+    m.bag = {};
+  }
+  m.view = "picker";
+  render5();
+}
+function commitToBag5() {
+  const m = st.m5;
+  const used = sumCart(m.draft);
+  if (used <= 0) { flash(5, "请先选至少 1 团颜色"); return; }
+  for (const [k, v] of Object.entries(m.draft)) m.bag[k] = (m.bag[k] || 0) + v;
+  m.newAvail = Math.max(0, m.newAvail - used);
+  m.draft = {};
+  m.view = "hub";
+  render5();
+  flash(5, `✓ 已领入待寄袋！现在袋里共 ${sumCart(m.bag)} 团`);
+}
+function m5ShipBag() {
+  const cnt = sumCart(st.m5.bag);
+  st.m5.bag = {};
+  render5();
+  flash(5, `✓ 待寄袋 ${cnt} 团已提交免费寄出！`);
+}
+
+/* ==================== R2-06: 大额增强步进行（行内快捷“凑满3团 / 剩N团全要”） ==================== */
+function render6() {
+  const m = st.m6;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = m.avail - used;
+  document.getElementById("top6").textContent = `选 ${used} | 留 ${remain}`;
+
+  const slice = m.page === 0 ? COLORS.slice(0, 6) : COLORS.slice(6, 12);
+
+  document.getElementById("body6").innerHTML = `
+    ${renderBannerC1({
+      avail: m.avail,
+      onClickJs: "flash(6,'点开某色后，可一键点「全要」或「凑满3团」')",
+      btnLabel: `还剩 ${remain} 团`
+    })}
+
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <span style="font-size:12px;font-weight:800;">点「+ 领这色」后支持一键凑满/全包：</span>
+      <button type="button" class="wf-btn" style="padding:3px 8px;font-size:11.5px;" onclick="st.m6.page=st.m6.page?0:1;render6()">
+        ${m.page === 0 ? "其余6色 →" : "← 常用6色"}
+      </button>
+    </div>
+
+    <div class="c2-list" style="flex:1;">
+      ${slice.map((c) => {
+        const qty = m.cart[c.id] || 0;
+        let quickChip = "";
+        if (qty > 0 && remain > 0) {
+          if (used < 3 && m.avail >= 3) {
+            const need3 = 3 - used;
+            quickChip = `<button type="button" class="wf-btn" style="padding:1px 5px;font-size:10.5px;" onclick="st.m6.cart['${c.id}']=${qty + need3};render6()">+凑满3团</button>`;
+          } else {
+            quickChip = `<button type="button" class="wf-btn" style="padding:1px 5px;font-size:10.5px;" onclick="st.m6.cart['${c.id}']=${qty + remain};render6()">+剩${remain}团全要</button>`;
+          }
+        }
+        return renderStepperRowC2({
+          color: c,
+          qty,
+          remain,
+          onInc: `stepCart('m6','cart','${c.id}',1,${m.avail},6,render6)`,
+          onDec: `stepCart('m6','cart','${c.id}',-1,${m.avail},6,render6)`,
+          extraInlineHtml: quickChip
+        });
+      }).join("")}
+    </div>
+
+    ${renderBottomSubmit(6, m.avail, used, "m6")}
+  `;
+}
+
+/* ===== Shared Stepper & Bottom Action Helpers ===== */
+function stepCart(modelKey, field, cid, delta, maxPool, wfNum, rerender) {
+  const bag = st[modelKey][field];
+  const cur = bag[cid] || 0;
+  if (delta > 0) {
+    if (maxPool <= 0) { flash(wfNum, "暂时没有可领毛线"); return; }
+    if (sumCart(bag) >= maxPool) { flash(wfNum, `最多共可领 ${maxPool} 团，先减掉再换`); return; }
+    bag[cid] = cur + 1;
+  } else if (cur > 0) {
+    bag[cid] = cur - 1;
+    if (bag[cid] <= 0) delete bag[cid];
+  }
+  rerender();
+}
+
+function renderBottomSubmit(wfNum, avail, used, modelKey) {
+  const remain = Math.max(0, avail - used);
+  if (used >= 3 && used <= avail) {
+    return `<button type="button" class="wf-cta" onclick="commitDirect('${modelKey}', ${wfNum})">确认寄出 ${used} 团${remain > 0 ? `（留 ${remain} 团下次领）` : ""}</button>`;
+  }
+  if (avail >= 3 && used < 3) {
+    return `<button type="button" class="wf-cta disabled" onclick="flash(${wfNum},'满 3 团才能寄出，请再选 ${3 - used} 团')">再选 ${3 - used} 团即可寄出（共可领 ${avail} 团）</button>`;
+  }
+  if (avail >= 1 && used >= 1) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="flash(${wfNum},'✓ 已先领好这 ${used} 团记下颜色，满 3 团就给你寄！')">先领这 ${used} 团记下（满 3 团就寄）</button>`;
+  }
+  if (avail >= 1 && used === 0) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="flash(${wfNum},'请点「+ 领这色」选择颜色')">你有 ${avail} 团可领 · 点「+ 领这色」</button>`;
+  }
+  return `<button type="button" class="wf-cta disabled">满 1 团即提示可领 · 满 3 团寄出</button>`;
+}
+
+function commitDirect(modelKey, wfNum) {
+  const m = st[modelKey];
+  const used = sumCart(m.cart);
+  m.avail = Math.max(0, m.avail - used);
+  m.cart = {};
+  renderAll();
+  flash(wfNum, `✓ 已提交寄出 ${used} 团！${m.avail > 0 ? `剩余 ${m.avail} 团保留在上方横幅` : ""}`);
+}
+
+function renderAll() {
+  render1(); render2(); render3(); render4(); render5(); render6();
+}
+
+function setGlobalQuota(q) {
+  globalQuota = q;
+  document.querySelectorAll("[data-q]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.q) === q);
+  });
+  const initCart = q === 0 ? {} : q === 1 ? { milk: 1 } : q === 2 ? { milk: 1, red: 1 } : { milk: 2, red: 1 };
+
+  st.m1 = { open: false, avail: q, savedBag: {}, draft: { ...initCart } };
+  st.m2 = { avail: q, grp: "light", cart: { ...initCart } };
+  st.m3 = { step: "list", avail: q, showOtherPage: false, cart: q >= 3 ? { milk: 2, tan: 1 } : { ...initCart } };
+  st.m4 = { avail: q, cart: { ...initCart } };
+  st.m5 = { view: "hub", newAvail: q, bag: q === 2 ? { milk: 1 } : {}, draft: q >= 1 ? { milk: Math.min(2, q) } : {} };
+  if (q === 2) st.m5.newAvail = 1; // Show 1 in bag + 1 new!
+  st.m6 = { avail: q, page: 0, cart: q >= 1 ? { milk: 1 } : {} };
+
+  renderAll();
+}
+
+function resetAll() { setGlobalQuota(6); }
+
+function fitBoardScale() {
+  const board = document.getElementById("board");
+  if (!board) return;
+  if (rowScrollMode) {
+    board.style.zoom = "1";
+    return;
+  }
+  const targetW = 3 * 352 + 2 * 18 + 36;
+  const z = Math.min(1, Math.max(0.62, +((window.innerWidth - 16) / targetW).toFixed(3)));
+  board.style.zoom = String(z);
+}
+
+function toggleBoardMode() {
+  rowScrollMode = !rowScrollMode;
+  document.body.classList.toggle("row-scroll", rowScrollMode);
+  fitBoardScale();
+}
+
+window.addEventListener("resize", fitBoardScale);
+setGlobalQuota(6);
+fitBoardScale();
+</script>
+</body>
+</html>

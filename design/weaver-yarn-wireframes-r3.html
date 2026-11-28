@@ -1,0 +1,937 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>领毛线 · 第 3 轮线框深化（R2-03 基线 · 12 色全量上下滑动的 6 种细节探索）</title>
+<style>
+  :root {
+    --paper: #F6F6F4;
+    --card: #FFFFFF;
+    --ink: #18181B;
+    --mid: #52525B;
+    --muted: #A1A1AA;
+    --line: #27272A;
+    --line-soft: #D4D4D8;
+    --fill-soft: #F4F4F5;
+    --fill-sel: #E4E4E7;
+    --hatch: repeating-linear-gradient(-45deg, #F4F4F5, #F4F4F5 5px, #E4E4E7 5px, #E4E4E7 10px);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--paper); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  button {
+    font-family: inherit; cursor: pointer; color: var(--ink);
+    touch-action: manipulation; user-select: none;
+  }
+
+  /* ===== Top Pinboard Header ===== */
+  .pinbar {
+    position: sticky; top: 0; z-index: 60;
+    background: #FFFFFF; border-bottom: 2px solid var(--ink);
+    padding: 10px 18px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .pin-title { margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+  .pin-sub { font-size: 12px; color: var(--mid); margin-top: 2px; }
+  .pin-ctrls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    appearance: none; background: #FFF; border: 1.5px solid var(--ink);
+    padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 700;
+  }
+  .wf-pill.active { background: var(--ink); color: #FFF; }
+  .wf-link { font-size: 12px; font-weight: 700; color: var(--ink); text-decoration: underline; margin-left: 4px; }
+
+  /* ===== 6-Phone Grid ===== */
+  .board {
+    padding: 18px;
+    display: grid;
+    grid-template-columns: repeat(3, 354px);
+    gap: 22px 18px;
+    justify-content: center;
+    transform-origin: top center;
+  }
+  body.row-scroll .board {
+    grid-template-columns: repeat(6, 354px);
+    justify-content: flex-start;
+  }
+  body.row-scroll { overflow-x: auto; }
+
+  .wf-col { width: 354px; display: flex; flex-direction: column; gap: 8px; }
+  .wf-tag-box {
+    background: #FFF; border: 1.5px solid var(--ink); padding: 9px 11px;
+    box-shadow: 3px 3px 0 var(--ink);
+  }
+  .wf-kicker {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 700; color: var(--mid);
+    border-bottom: 1px dashed var(--line-soft); padding-bottom: 4px; margin-bottom: 4px;
+  }
+  .wf-h2 { margin: 0; font-size: 14.5px; font-weight: 800; }
+  .wf-axes { margin-top: 4px; font-size: 11.5px; color: var(--mid); line-height: 1.44; }
+  .wf-axes b { color: var(--ink); }
+
+  /* ===== Wireframe Phone (Scrollable Page Support) ===== */
+  .wf-phone {
+    width: 354px; height: 632px;
+    background: #FFFFFF; border: 2px solid var(--ink); border-radius: 20px;
+    box-shadow: 4px 4px 0 rgba(24, 24, 27, 0.14);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .wf-topbar {
+    height: 40px; border-bottom: 1.5px solid var(--ink); padding: 0 12px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 800; background: var(--fill-soft); flex-shrink: 0;
+  }
+  .wf-screen {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden;
+  }
+
+  /* Visible Subtle Scrollbar so older adults see scroll position clearly */
+  .wf-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 10px 12px 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .wf-scroll::-webkit-scrollbar { width: 5px; }
+  .wf-scroll::-webkit-scrollbar-thumb { background: #A1A1AA; border-radius: 99px; }
+  .wf-scroll::-webkit-scrollbar-track { background: #F4F4F5; }
+
+  .wf-footer {
+    flex-shrink: 0; border-top: 1.5px solid var(--ink); background: #FFFFFF;
+    padding: 9px 12px 11px; display: flex; flex-direction: column; gap: 7px; z-index: 15;
+  }
+
+  /* ===== Baseline Component 1: Active Claim Banner ===== */
+  .c1-banner {
+    appearance: none; width: 100%; text-align: left;
+    border: 2px solid var(--ink); background: var(--fill-sel);
+    padding: 10px 11px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-shrink: 0;
+  }
+  .c1-banner.calm { border-width: 1.5px; background: var(--fill-soft); }
+  .c1-title { font-size: 15px; font-weight: 800; color: var(--ink); line-height: 1.25; }
+  .c1-sub { font-size: 11.5px; color: var(--mid); margin-top: 3px; line-height: 1.35; }
+  .c1-go {
+    padding: 6px 10px; border-radius: 5px; background: var(--ink); color: #FFF;
+    font-size: 12px; font-weight: 700; white-space: nowrap; flex-shrink: 0;
+    border: 1.5px solid var(--ink);
+  }
+  .c1-banner.calm .c1-go { background: #FFF; color: var(--ink); }
+
+  /* ===== Baseline Component 2: Expandable 12-Color Stepper Row ===== */
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 800; color: var(--ink);
+    padding: 4px 2px 2px;
+  }
+  .sec-sub { font-size: 11px; font-weight: 600; color: var(--mid); }
+  .c2-list { display: flex; flex-direction: column; gap: 6px; }
+  .c2-row {
+    border: 1.5px solid var(--ink); background: #FFFFFF;
+    padding: 7px 10px; min-height: 46px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .c2-row.picked { background: var(--fill-sel); border-width: 2px; }
+  .c2-left {
+    display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap;
+    font-size: 14.5px; font-weight: 700;
+  }
+  .c2-tag {
+    font-size: 10.5px; font-weight: 700; color: var(--ink); background: #FFF;
+    border: 1px solid var(--ink); border-radius: 3px; padding: 1px 5px; white-space: nowrap;
+  }
+  .c2-add-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFFFFF;
+    min-height: 34px; padding: 0 12px; border-radius: 4px;
+    font-size: 12.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0;
+  }
+  .c2-stepper { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .c2-step-minus, .c2-step-plus {
+    appearance: none; width: 34px; height: 34px; border-radius: 4px;
+    border: 1.5px solid var(--ink); font-size: 16px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  }
+  .c2-step-minus { background: #FFFFFF; color: var(--ink); }
+  .c2-step-plus { background: var(--ink); color: #FFFFFF; }
+  .c2-step-plus:disabled { opacity: 0.28; cursor: not-allowed; }
+  .c2-qty { min-width: 36px; text-align: center; font-size: 14px; font-weight: 800; }
+
+  /* Generic Primitives */
+  .wf-dot {
+    width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--ink);
+    display: inline-block; flex-shrink: 0;
+  }
+  .wf-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFF;
+    padding: 4px 8px; border-radius: 4px; font-size: 11.5px; font-weight: 700;
+  }
+  .wf-btn.sel { background: var(--ink); color: #FFF; }
+  .wf-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border: 1.5px solid var(--ink); border-radius: 999px; background: #FFF;
+    font-size: 11.5px; font-weight: 700;
+  }
+  .wf-box { border: 1.5px solid var(--ink); padding: 9px 10px; background: #FFF; }
+  .wf-dash { border: 1.5px dashed var(--mid); padding: 8px 10px; background: var(--fill-soft); }
+
+  .wf-cta {
+    appearance: none; width: 100%; min-height: 44px; flex-shrink: 0;
+    border: 2px solid var(--ink); background: var(--ink); color: #FFF;
+    font-size: 13.5px; font-weight: 800; border-radius: 5px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .wf-cta.secondary-cta { background: #FFF; color: var(--ink); }
+  .wf-cta.disabled { background: var(--hatch); color: var(--mid); border-style: dashed; border-color: var(--mid); }
+
+  /* Collapsing Sticky Mini-Bar for R3-02 */
+  .sticky-mini {
+    position: sticky; top: -10px; z-index: 10;
+    margin: -4px -12px 2px; padding: 7px 12px;
+    background: #FFFFFF; border-bottom: 1.5px solid var(--ink);
+    display: none; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 800;
+  }
+  .wf-scroll.scrolled .sticky-mini { display: flex; }
+
+  /* Expandable Mini Cart Drawer inside Footer for R3-02 */
+  .cart-pop {
+    border: 1.5px solid var(--ink); background: var(--fill-soft);
+    padding: 8px; display: flex; flex-direction: column; gap: 5px;
+  }
+
+  /* Bottom Edge Scroll Cue for R3-06 */
+  .scroll-wrap-fade {
+    flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column;
+  }
+  .scroll-cue {
+    position: absolute; left: 0; right: 6px; bottom: 0; height: 26px; pointer-events: none;
+    background: linear-gradient(to bottom, rgba(255,255,255,0), rgba(255,255,255,0.95));
+    display: flex; align-items: flex-end; justify-content: center; padding-bottom: 2px;
+    font-size: 10.5px; font-weight: 700; color: var(--mid);
+  }
+
+  .wf-msg {
+    position: absolute; left: 12px; right: 12px; bottom: 72px; z-index: 35;
+    background: var(--ink); color: #FFF; padding: 7px 10px; font-size: 12px; font-weight: 700;
+    text-align: center; opacity: 0; pointer-events: none; transition: opacity 120ms ease;
+  }
+  .wf-msg.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<header class="pinbar">
+  <div>
+    <h1 class="pin-title">领毛线 · 第 3 轮线框深化（以 R2-03 为基线 · 开放 12 色全量上下滑动）</h1>
+    <div class="pin-sub">取消翻页按钮，全部 12 色单列顺滑上下滚；对比 6 种「顶部固定 vs 随滑吸顶」「订单分组颗粒度」「跨屏核对已选色」与「大额快选」细节</div>
+  </div>
+  <div class="pin-ctrls">
+    <span style="font-size:12px;font-weight:800;">同步切额度：</span>
+    <button type="button" class="wf-pill" data-q="1" onclick="setGlobalQuota(1)">有 1 团可领</button>
+    <button type="button" class="wf-pill" data-q="2" onclick="setGlobalQuota(2)">有 2 团可领</button>
+    <button type="button" class="wf-pill" data-q="3" onclick="setGlobalQuota(3)">有 3 团可领</button>
+    <button type="button" class="wf-pill active" data-q="6" onclick="setGlobalQuota(6)">有 6 团可领（超3团）</button>
+    <button type="button" class="wf-pill" data-q="10" onclick="setGlobalQuota(10)">有 10 团可领</button>
+    <button type="button" class="wf-pill" data-q="0" onclick="setGlobalQuota(0)">0 团</button>
+    <button type="button" class="wf-pill" onclick="toggleBoardMode()">切：双排/单排</button>
+    <button type="button" class="wf-pill" onclick="resetAll()">重置</button>
+    <a class="wf-link" href="./weaver-workbench-v9.html?s=tab_yarn">看R3-02规范细化版(v9) →</a>
+    <a class="wf-link" href="./weaver-yarn-wireframes-r2.html">回第2轮</a>
+    <a class="wf-link" href="./weaver-workbench-v8.html?s=tab_yarn">回v8</a>
+  </div>
+</header>
+
+<main id="board" class="board">
+
+  <!-- ==================== R3-01: 纯粹基线直滚版 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-01 · 标准基线</span><span>顶底固定 · 中间滚12色</span></div>
+      <h2 class="wf-h2">固定顶横幅 +「订单在用3色 + 其余9色」直滚</h2>
+      <div class="wf-axes">
+        <b>结构：</b>去掉了翻页钮的原汁原味 R2-03。顶部横幅与底部提交钮固定不动，中间区域上下滑动浏览全部 12 色（前 3 行置顶手头订单用色）。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-01] 标准固定头尾直滚</span><span id="top1"></span></div>
+      <div id="scr1" class="wf-screen"></div>
+      <div id="msg1" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R3-02: 随滑吸顶瘦身头 + 外卖式底篮 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-02 · 视野最大+底篮核对</span><span>整页滑动 · 像点外卖</span></div>
+      <h2 class="wf-h2">横幅随滑收成窄吸顶条 + 底部可展开「已选篮」</h2>
+      <div class="wf-axes">
+        <b>解决痛点：</b>往下滑时大横幅自动收成 1 行窄条让出视野；滑到第 12 色时，<b>点底栏「已选色球」就能就地核对/删改</b>，不用滑回顶上找！
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-02] 吸顶瘦身 + 底部已选篮</span><span id="top2"></span></div>
+      <div id="scr2" class="wf-screen"></div>
+      <div id="msg2" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R3-03: 入口横幅页 → 纯净 12 色挑色页 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-03 · 横幅做真入口</span><span>主页清爽 · 挑色满屏</span></div>
+      <h2 class="wf-h2">两步流：横幅当触发入口 → 点「去领取」进全屏12色</h2>
+      <div class="wf-axes">
+        <b>结构：</b>横幅里的「去领取 →」真正发挥跳转作用！平时主页只看横幅与待寄袋；点进去后全屏专注滑 12 色（一次露 8~9 行），呼吸感最好。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-03] 入口横幅 ⇄ 全屏12色页</span><span id="top3"></span></div>
+      <div id="scr3" class="wf-screen"></div>
+      <div id="msg3" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R3-04: 按具体订单分段落 + 一键补本单色 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-04 · 订单分组深化</span><span>多单在手更清晰</span></div>
+      <h2 class="wf-h2">按「正在钩的款 / 排队的款 / 其他色」分段滚</h2>
+      <div class="wf-axes">
+        <b>升级点：</b>不只贴小标签，直接按她手里的具体订单名分成小段落（还能点<b>「本单各领1团」</b>一键勾上），底下紧接其余 7 种常备色顺滑到底。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-04] 按具体订单分段 + 一键补</span><span id="top4"></span></div>
+      <div id="scr4" class="wf-screen"></div>
+      <div id="msg4" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R3-05: 已选自动浮到列表最顶段 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-05 · 防漏看防错选</span><span>已选集中排第一段</span></div>
+      <h2 class="wf-h2">「本次已选」自动置顶段 + 订单用色 + 其余色</h2>
+      <div class="wf-axes">
+        <b>解决痛点：</b>哪怕滑到最底下第 12 行挑了「黑色」，滑回顶部时「黑色」和「奶白」已自动集中排在第一段「本次已选」里，一眼核对总团数！
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-05] 已选自动置顶核对段</span><span id="top5"></span></div>
+      <div id="scr5" class="wf-screen"></div>
+      <div id="msg5" class="wf-msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== R3-06: 三格余额账头 + 行内大额快选 + 露半行提示 ==================== -->
+  <section class="wf-col">
+    <div class="wf-tag-box">
+      <div class="wf-kicker"><span>R3-06 · 适老细节拉满</span><span>大额快选 + 下滑暗示</span></div>
+      <h2 class="wf-h2">「可领/已选/留存」三格头 + 行内快凑 + 下滑渐隐</h2>
+      <div class="wf-axes">
+        <b>细节打磨：</b>① 顶头实时算清<b>留几团下次领</b>；② 展开加减时附带<b>`[+凑3团]`/`[+全要]`</b>免连按；③ 视口底沿渐隐提示“往下滑还有更多颜色”。
+      </div>
+    </div>
+    <div class="wf-phone">
+      <div class="wf-topbar"><span>[R3-06] 留存算账 + 快选 + 下滑提示</span><span id="top6"></span></div>
+      <div id="scr6" class="wf-screen"></div>
+      <div id="msg6" class="wf-msg"></div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const COLORS_12 = [
+  { id: "milk",   n: "奶白", c: "#FAF7F0", orderTag: "小熊在用", orderGroup: "active" },
+  { id: "tan",    n: "浅棕", c: "#B87A4F", orderTag: "小熊在用", orderGroup: "active" },
+  { id: "pink",   n: "粉色", c: "#ECB9C0", orderTag: "小熊在用", orderGroup: "active" },
+  { id: "red",    n: "大红", c: "#C45544", orderTag: "草莓在用", orderGroup: "queued" },
+  { id: "green",  n: "浅绿", c: "#84A38E", orderTag: "草莓在用", orderGroup: "queued" },
+  { id: "cream",  n: "米黄", c: "#E8DCC8", orderTag: "",         orderGroup: "other" },
+  { id: "yellow", n: "鹅黄", c: "#EFE397", orderTag: "",         orderGroup: "other" },
+  { id: "blue",   n: "浅蓝", c: "#8EA9BC", orderTag: "",         orderGroup: "other" },
+  { id: "purple", n: "浅紫", c: "#B4A6BE", orderTag: "",         orderGroup: "other" },
+  { id: "gray",   n: "浅灰", c: "#C8CACF", orderTag: "",         orderGroup: "other" },
+  { id: "brown",  n: "深棕", c: "#614A3E", orderTag: "",         orderGroup: "other" },
+  { id: "black",  n: "黑色", c: "#2D2F34", orderTag: "",         orderGroup: "other" }
+];
+
+// For R3-01 / 02 / 03 / 05 / 06: top 3 order-used colors + remaining 9 colors = 12 total
+const TOP3_IDS = new Set(["milk", "tan", "red"]);
+const IN_ORDER_3 = [
+  { ...COLORS_12[0], tag: "小熊在用" },
+  { ...COLORS_12[1], tag: "小熊在用" },
+  { ...COLORS_12[3], tag: "蘑菇在用" }
+];
+const OTHER_9 = COLORS_12.filter((c) => !TOP3_IDS.has(c.id)).map((c) => ({ ...c, tag: "" }));
+const ORDERED_12 = [...IN_ORDER_3, ...OTHER_9];
+
+function cMeta(id) { return COLORS_12.find((x) => x.id === id) || COLORS_12[0]; }
+function sumCart(cart) { return Object.values(cart).reduce((a, b) => a + b, 0); }
+function clampCart(cart, maxQ) {
+  let left = Math.max(0, maxQ);
+  const out = {};
+  for (const [k, v] of Object.entries(cart)) {
+    const t = Math.min(left, v);
+    if (t > 0) { out[k] = t; left -= t; }
+  }
+  return out;
+}
+function fmtCart(cart) {
+  return Object.entries(cart).filter(([, v]) => v > 0).map(([k, v]) => `${cMeta(k).n}×${v}`).join("、");
+}
+
+let globalQuota = 6;
+let rowScrollMode = false;
+
+const st = {
+  s1: { avail: 6, saved: {}, cart: { milk: 2, tan: 1 } },
+  s2: { avail: 6, saved: {}, cart: { milk: 2, tan: 1 }, cartOpen: false, scrolled: false },
+  s3: { avail: 6, saved: { milk: 1 }, view: "entry", cart: { milk: 2, tan: 1 } },
+  s4: { avail: 6, saved: {}, cart: { milk: 2, red: 1 } },
+  s5: { avail: 6, saved: {}, cart: { milk: 2, black: 1 } },
+  s6: { avail: 6, saved: {}, cart: { milk: 1 }, atBottom: false }
+};
+
+function flash(n, txt) {
+  const el = document.getElementById(`msg${n}`);
+  if (!el) return;
+  el.textContent = txt;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+/* ===== Shared Stepper Row Renderer (Component 2) ===== */
+function rowHtml(c, qty, remain, key, wfNum, extraTagHtml = "", quickBtnHtml = "") {
+  const picked = qty > 0;
+  return `
+    <div class="c2-row ${picked ? "picked" : ""}" data-cid="${c.id}">
+      <span class="c2-left">
+        <span class="wf-dot" style="background:${c.c};"></span>
+        <span>${c.n}</span>
+        ${extraTagHtml}
+        ${quickBtnHtml}
+      </span>
+      ${!picked
+        ? `<button type="button" class="c2-add-btn" ${remain <= 0 ? 'style="opacity:0.35;"' : ""} onclick="stepC('${key}','${c.id}',1,${wfNum})">+ 领这色</button>`
+        : `<span class="c2-stepper">
+             <button type="button" class="c2-step-minus" aria-label="减少${c.n}" onclick="stepC('${key}','${c.id}',-1,${wfNum})">−</button>
+             <span class="c2-qty">${qty}团</span>
+             <button type="button" class="c2-step-plus" aria-label="增加${c.n}" ${remain <= 0 ? "disabled" : ""} onclick="stepC('${key}','${c.id}',1,${wfNum})">+</button>
+           </span>`
+      }
+    </div>
+  `;
+}
+
+/* ===== Shared Banner Renderer (Component 1) ===== */
+function bannerHtml(m, onClickJs, rightText) {
+  const savedCnt = sumCart(m.saved || {});
+  if (m.avail > 0) {
+    const canShip = (m.avail + savedCnt) >= 3;
+    const sub = canShip
+      ? `已满 3 团起寄线，选好颜色直接免费寄给你`
+      : `现在可先挑好这 ${m.avail} 团颜色，满 3 团就寄`;
+    return `
+      <button type="button" class="c1-banner" onclick="${onClickJs}">
+        <div>
+          <div class="c1-title">你有 ${m.avail} 团免费毛线可领！</div>
+          <div class="c1-sub">${sub}</div>
+        </div>
+        <span class="c1-go">${rightText}</span>
+      </button>
+    `;
+  }
+  if (savedCnt > 0) {
+    return `
+      <button type="button" class="c1-banner calm" onclick="${onClickJs}">
+        <div>
+          <div class="c1-title">已先挑好 ${savedCnt} 团（差 ${Math.max(1, 3 - savedCnt)} 团寄出）</div>
+          <div class="c1-sub">已记下：${fmtCart(m.saved)} · 满 3 团自动寄</div>
+        </div>
+        <span class="c1-go">改颜色 →</span>
+      </button>
+    `;
+  }
+  return `
+    <div class="wf-dash" style="font-size:12px;color:var(--mid);text-align:center;">
+      暂时没有可领毛线（满 1 团就会提示你领取）
+    </div>
+  `;
+}
+
+function footerBtnHtml(key, wfNum) {
+  const m = st[key];
+  const avail = m.avail;
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, avail - used);
+  if (used >= 3 && used <= avail) {
+    return `<button type="button" class="wf-cta" onclick="submitClaim('${key}',${wfNum})">确认寄出 ${used} 团${remain > 0 ? `（留 ${remain} 团下次领）` : ""}</button>`;
+  }
+  if (avail >= 3 && used < 3) {
+    return `<button type="button" class="wf-cta disabled" onclick="flash(${wfNum},'满 3 团才能寄出，请再选 ${3 - used} 团')">再选 ${3 - used} 团即可寄出（共可领 ${avail} 团）</button>`;
+  }
+  if (avail >= 1 && used >= 1) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="preSaveClaim('${key}',${wfNum})">先领这 ${used} 团记下（满 3 团就寄）</button>`;
+  }
+  if (avail >= 1 && used === 0) {
+    return `<button type="button" class="wf-cta secondary-cta" onclick="flash(${wfNum},'请上下滑动列表，点「+ 领这色」')">你有 ${avail} 团可领 · 点上方「+ 领这色」</button>`;
+  }
+  return `<button type="button" class="wf-cta disabled">满 1 团即提示可领 · 满 3 团寄出</button>`;
+}
+
+function preserveScrollRender(scrId, fn) {
+  const sc = document.querySelector(`#${scrId} .wf-scroll`);
+  const prevTop = sc ? sc.scrollTop : 0;
+  fn();
+  const nextSc = document.querySelector(`#${scrId} .wf-scroll`);
+  if (nextSc) nextSc.scrollTop = prevTop;
+}
+
+function stepC(key, cid, delta, wfNum) {
+  const m = st[key];
+  const cur = m.cart[cid] || 0;
+  if (delta > 0) {
+    if (m.avail <= 0) { flash(wfNum, "暂时没有可领毛线"); return; }
+    if (sumCart(m.cart) >= m.avail) { flash(wfNum, `最多共可领 ${m.avail} 团，先减掉再换`); return; }
+    m.cart[cid] = cur + 1;
+  } else if (cur > 0) {
+    m.cart[cid] = cur - 1;
+    if (m.cart[cid] <= 0) delete m.cart[cid];
+  }
+  preserveScrollRender(`scr${wfNum}`, window[`render${wfNum}`]);
+}
+
+function submitClaim(key, wfNum) {
+  const m = st[key];
+  const used = sumCart(m.cart);
+  m.avail = Math.max(0, m.avail - used);
+  m.saved = {};
+  m.cart = {};
+  if (key === "s2") m.cartOpen = false;
+  if (key === "s3") m.view = "entry";
+  window[`render${wfNum}`]();
+  flash(wfNum, `✓ 已安排寄出 ${used} 团！${m.avail > 0 ? `余下 ${m.avail} 团继续保留` : ""}`);
+}
+
+function preSaveClaim(key, wfNum) {
+  const m = st[key];
+  const used = sumCart(m.cart);
+  for (const [k, v] of Object.entries(m.cart)) m.saved[k] = (m.saved[k] || 0) + v;
+  m.avail = Math.max(0, m.avail - used);
+  m.cart = {};
+  if (key === "s3") m.view = "entry";
+  window[`render${wfNum}`]();
+  flash(wfNum, `✓ 已先记下 ${fmtCart(m.saved)}，满 3 团就寄出！`);
+}
+
+/* ==================== R3-01: 标准固定头尾 + 12色直滚 ==================== */
+function render1() {
+  const m = st.s1;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("top1").textContent = `已选 ${used}/${m.avail} 团`;
+
+  document.getElementById("scr1").innerHTML = `
+    <div style="padding:10px 12px 0;flex-shrink:0;">
+      ${bannerHtml(m, "reEditSaved('s1',1)", `还剩 ${remain} 团`)}
+    </div>
+    <div class="wf-scroll">
+      <div class="sec-head"><span>★ 手头订单在用的颜色（3色）</span><span class="sec-sub">置顶</span></div>
+      <div class="c2-list">
+        ${IN_ORDER_3.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s1", 1, `<span class="c2-tag">${c.tag}</span>`)).join("")}
+      </div>
+      <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（9色 · 上下滑动）</span><span class="sec-sub">共12色</span></div>
+      <div class="c2-list">
+        ${OTHER_9.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s1", 1)).join("")}
+      </div>
+    </div>
+    <div class="wf-footer">
+      ${footerBtnHtml("s1", 1)}
+    </div>
+  `;
+}
+
+function reEditSaved(key, wfNum) {
+  const m = st[key];
+  if (m.avail === 0 && sumCart(m.saved) > 0) {
+    m.avail = sumCart(m.saved);
+    m.cart = { ...m.saved };
+    m.saved = {};
+    window[`render${wfNum}`]();
+  } else {
+    flash(wfNum, "直接在下方上下滑动点「+ 领这色」即可");
+  }
+}
+
+/* ==================== R3-02: 随滑吸顶瘦身头 + 外卖式可展开底篮 ==================== */
+function render2() {
+  const m = st.s2;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("top2").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const pickedEntries = Object.entries(m.cart).filter(([, v]) => v > 0);
+  const chipsHtml = pickedEntries.map(([cid, cnt]) => {
+    const c = cMeta(cid);
+    return `<span class="wf-chip"><span class="wf-dot" style="width:10px;height:10px;background:${c.c};"></span>${c.n}×${cnt}</span>`;
+  }).join("");
+
+  document.getElementById("scr2").innerHTML = `
+    <div class="wf-scroll ${m.scrolled ? "scrolled" : ""}" onscroll="onScroll2(this)">
+      <div class="sticky-mini">
+        <span>可领 ${m.avail} 团 · 已选 ${used} 团</span>
+        <span>还剩 ${remain} 团可选</span>
+      </div>
+      ${bannerHtml(m, "reEditSaved('s2',2)", `余 ${remain} 团`)}
+      <div class="sec-head"><span>★ 手头订单在用的颜色（3色）</span></div>
+      <div class="c2-list">
+        ${IN_ORDER_3.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s2", 2, `<span class="c2-tag">${c.tag}</span>`)).join("")}
+      </div>
+      <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（9色）</span></div>
+      <div class="c2-list">
+        ${OTHER_9.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s2", 2)).join("")}
+      </div>
+    </div>
+
+    <div class="wf-footer">
+      ${m.cartOpen && pickedEntries.length > 0 ? `
+        <div class="cart-pop">
+          <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:800;">
+            <span>已选明细（不用滑回顶上直接改）</span>
+            <button type="button" style="border:none;background:none;text-decoration:underline;font-size:11.5px;padding:0;" onclick="st.s2.cart={};st.s2.cartOpen=false;render2()">清空全部</button>
+          </div>
+          ${pickedEntries.map(([cid, cnt]) => {
+            const c = cMeta(cid);
+            return `
+              <div style="display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:700;background:#FFF;border:1px solid var(--ink);padding:4px 8px;">
+                <span style="display:inline-flex;align-items:center;gap:6px;"><span class="wf-dot" style="width:12px;height:12px;background:${c.c};"></span>${c.n}</span>
+                <span style="display:inline-flex;align-items:center;gap:6px;">
+                  <button type="button" class="wf-btn" style="padding:1px 7px;" onclick="stepC('s2','${cid}',-1,2)">−</button>
+                  <span>${cnt}团</span>
+                  <button type="button" class="wf-btn sel" style="padding:1px 7px;" ${remain<=0?"disabled":""} onclick="stepC('s2','${cid}',1,2)">+</button>
+                </span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      ` : ""}
+      ${pickedEntries.length > 0 ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <div style="display:flex;flex-wrap:wrap;gap:4px;min-width:0;align-items:center;">${chipsHtml}</div>
+          <button type="button" class="wf-btn" style="flex-shrink:0;" onclick="st.s2.cartOpen=!st.s2.cartOpen;preserveScrollRender('scr2',render2)">${m.cartOpen ? "收起 ▾" : "展开改 ▴"}</button>
+        </div>
+      ` : ""}
+      ${footerBtnHtml("s2", 2)}
+    </div>
+  `;
+}
+function onScroll2(el) {
+  const next = el.scrollTop > 48;
+  if (next !== st.s2.scrolled) {
+    st.s2.scrolled = next;
+    el.classList.toggle("scrolled", next);
+  }
+}
+
+/* ==================== R3-03: 入口横幅页 ⇄ 纯净全屏 12 色滚动页 ==================== */
+function render3() {
+  const m = st.s3;
+  const savedCnt = sumCart(m.saved);
+  document.getElementById("top3").textContent = m.view === "entry" ? `入口总览` : `挑色 ${sumCart(m.cart)}/${m.avail}`;
+
+  if (m.view === "entry") {
+    const savedList = Object.entries(m.saved).filter(([, v]) => v > 0);
+    document.getElementById("scr3").innerHTML = `
+      <div style="padding:12px;display:flex;flex-direction:column;gap:10px;flex:1;">
+        ${bannerHtml(m, (m.avail > 0 || savedCnt > 0) ? "openPicker3()" : "flash(3,'满 1 团即提示')", m.avail > 0 ? "去领取 →" : "改颜色 →")}
+
+        <div class="wf-box" style="flex:1;display:flex;flex-direction:column;justify-content:space-between;">
+          <div>
+            <div style="display:flex;justify-content:space-between;border-bottom:1.5px solid var(--ink);padding-bottom:6px;margin-bottom:8px;font-size:14px;font-weight:800;">
+              <span>待寄包裹袋（满 3 团免费寄）</span>
+              <span>已存 ${savedCnt} 团</span>
+            </div>
+            ${savedList.length === 0 ? `
+              <div class="wf-dash" style="text-align:center;padding:24px 8px;font-size:12px;color:var(--mid);">
+                袋里暂无暂存毛线。<br/>点上方横幅「去领取 →」即可挑 12 种颜色！
+              </div>
+            ` : `
+              <div class="c2-list">
+                ${savedList.map(([cid, cnt]) => {
+                  const c = cMeta(cid);
+                  return `<div class="c2-row picked" style="min-height:40px;"><span class="c2-left"><span class="wf-dot" style="background:${c.c};"></span>${c.n}</span><span style="font-weight:800;">${cnt}团</span></div>`;
+                }).join("")}
+              </div>
+            `}
+          </div>
+          <div style="font-size:11.5px;color:var(--mid);">
+            亮点：横幅上的「去领取 →」真正承担入口职责；点进去后没有大横幅挤占空间，12 色列表一屏能看 8~9 行！
+          </div>
+        </div>
+
+        ${savedCnt >= 3
+          ? `<button type="button" class="wf-cta" onclick="st.s3.saved={};render3();flash(3,'✓ 已寄出袋内 ${savedCnt} 团！')">待寄袋已满 ${savedCnt} 团 · 立即寄出</button>`
+          : m.avail > 0
+            ? `<button type="button" class="wf-cta" onclick="openPicker3()">去挑毛线颜色（可领 ${m.avail} 团） →</button>`
+            : `<button type="button" class="wf-cta disabled">满 3 团免费寄出</button>`
+        }
+      </div>
+    `;
+    return;
+  }
+
+  // Fullscreen 12-color picker view
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("scr3").innerHTML = `
+    <div style="padding:8px 12px;border-bottom:1.5px solid var(--ink);display:flex;align-items:center;justify-content:space-between;background:var(--fill-soft);flex-shrink:0;">
+      <button type="button" class="wf-btn" onclick="st.s3.view='entry';render3()">← 返回</button>
+      <span style="font-size:13.5px;font-weight:800;">可领 ${m.avail} 团 · 还剩 ${remain} 团可选</span>
+    </div>
+    <div class="wf-scroll">
+      <div class="sec-head"><span>★ 手头订单在用的颜色（3色）</span></div>
+      <div class="c2-list">
+        ${IN_ORDER_3.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s3", 3, `<span class="c2-tag">${c.tag}</span>`)).join("")}
+      </div>
+      <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（9色）</span></div>
+      <div class="c2-list">
+        ${OTHER_9.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s3", 3)).join("")}
+      </div>
+    </div>
+    <div class="wf-footer">
+      ${footerBtnHtml("s3", 3)}
+    </div>
+  `;
+}
+function openPicker3() {
+  const m = st.s3;
+  if (m.avail === 0 && sumCart(m.saved) > 0) {
+    m.avail = sumCart(m.saved);
+    m.cart = { ...m.saved };
+    m.saved = {};
+  }
+  m.view = "picker";
+  render3();
+}
+
+/* ==================== R3-04: 按具体订单分段落 + 一键补本单色 ==================== */
+function render4() {
+  const m = st.s4;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("top4").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const grpActive = COLORS_12.filter((c) => c.orderGroup === "active"); // 3 colors
+  const grpQueued = COLORS_12.filter((c) => c.orderGroup === "queued"); // 2 colors
+  const grpOther  = COLORS_12.filter((c) => c.orderGroup === "other");  // 7 colors
+
+  document.getElementById("scr4").innerHTML = `
+    <div style="padding:10px 12px 0;flex-shrink:0;">
+      ${bannerHtml(m, "reEditSaved('s4',4)", `还剩 ${remain} 团`)}
+    </div>
+    <div class="wf-scroll">
+      <div class="sec-head">
+        <span>正在钩：《奶油小熊发圈》用色</span>
+        ${m.avail >= 3 ? `<button type="button" class="wf-btn" style="padding:2px 6px;font-size:10.5px;" onclick="fillOrderGroup4('active')">这3色各领1团</button>` : ""}
+      </div>
+      <div class="c2-list">
+        ${grpActive.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s4", 4)).join("")}
+      </div>
+
+      <div class="sec-head" style="margin-top:4px;">
+        <span>排队中：《草莓钥匙扣》用色</span>
+        ${m.avail >= 2 ? `<button type="button" class="wf-btn" style="padding:2px 6px;font-size:10.5px;" onclick="fillOrderGroup4('queued')">这2色各领1团</button>` : ""}
+      </div>
+      <div class="c2-list">
+        ${grpQueued.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s4", 4)).join("")}
+      </div>
+
+      <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（7色）</span></div>
+      <div class="c2-list">
+        ${grpOther.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s4", 4)).join("")}
+      </div>
+    </div>
+    <div class="wf-footer">
+      ${footerBtnHtml("s4", 4)}
+    </div>
+  `;
+}
+function fillOrderGroup4(grp) {
+  const m = st.s4;
+  const targets = COLORS_12.filter((c) => c.orderGroup === grp);
+  let left = m.avail - sumCart(m.cart);
+  let added = 0;
+  for (const c of targets) {
+    if (!m.cart[c.id] && left > 0) {
+      m.cart[c.id] = 1;
+      left -= 1;
+      added += 1;
+    }
+  }
+  if (added === 0) flash(4, left <= 0 ? "可领团数已选满，先减掉再换" : "这单的颜色已经在已选里了");
+  preserveScrollRender("scr4", render4);
+}
+
+/* ==================== R3-05: 已选颜色自动浮到列表第一段 ==================== */
+function render5() {
+  const m = st.s5;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("top5").textContent = `已选 ${used}/${m.avail} 团`;
+
+  const pickedList = ORDERED_12.filter((c) => (m.cart[c.id] || 0) > 0);
+  const unpickedOrder = IN_ORDER_3.filter((c) => !(m.cart[c.id] || 0));
+  const unpickedOther = OTHER_9.filter((c) => !(m.cart[c.id] || 0));
+
+  document.getElementById("scr5").innerHTML = `
+    <div style="padding:10px 12px 0;flex-shrink:0;">
+      ${bannerHtml(m, "reEditSaved('s5',5)", `还剩 ${remain} 团`)}
+    </div>
+    <div class="wf-scroll">
+      ${pickedList.length > 0 ? `
+        <div class="sec-head">
+          <span>✓ 本次已选（共 ${used} 团 · 集中核对）</span>
+          <button type="button" style="border:none;background:none;text-decoration:underline;font-size:11px;padding:0;" onclick="st.s5.cart={};render5()">清空</button>
+        </div>
+        <div class="c2-list">
+          ${pickedList.map((c) => rowHtml(c, m.cart[c.id] || 0, remain, "s5", 5, c.tag ? `<span class="c2-tag">${c.tag}</span>` : "")).join("")}
+        </div>
+      ` : ""}
+
+      ${unpickedOrder.length > 0 ? `
+        <div class="sec-head" style="margin-top:2px;"><span>★ 手头订单在用（未选）</span></div>
+        <div class="c2-list">
+          ${unpickedOrder.map((c) => rowHtml(c, 0, remain, "s5", 5, `<span class="c2-tag">${c.tag}</span>`)).join("")}
+        </div>
+      ` : ""}
+
+      <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（点选后自动升到最上面）</span></div>
+      <div class="c2-list">
+        ${unpickedOther.map((c) => rowHtml(c, 0, remain, "s5", 5)).join("")}
+      </div>
+    </div>
+    <div class="wf-footer">
+      ${footerBtnHtml("s5", 5)}
+    </div>
+  `;
+}
+
+/* ==================== R3-06: 三格留存账头 + 行内大额快选 + 下滑渐隐暗示 ==================== */
+function render6() {
+  const m = st.s6;
+  m.cart = clampCart(m.cart, m.avail);
+  const used = sumCart(m.cart);
+  const remain = Math.max(0, m.avail - used);
+  document.getElementById("top6").textContent = `选 ${used} | 留 ${remain}`;
+
+  const renderRow6 = (c) => {
+    const qty = m.cart[c.id] || 0;
+    let quick = "";
+    if (qty > 0 && remain > 0) {
+      if (used < 3 && m.avail >= 3) {
+        const addN = 3 - used;
+        quick = `<button type="button" class="wf-btn" style="padding:1px 5px;font-size:10.5px;" onclick="st.s6.cart['${c.id}']=${qty + addN};preserveScrollRender('scr6',render6)">+凑满3团</button>`;
+      } else {
+        quick = `<button type="button" class="wf-btn" style="padding:1px 5px;font-size:10.5px;" onclick="st.s6.cart['${c.id}']=${qty + remain};preserveScrollRender('scr6',render6)">+剩${remain}团全要</button>`;
+      }
+    }
+    return rowHtml(c, qty, remain, "s6", 6, c.tag ? `<span class="c2-tag">${c.tag}</span>` : "", quick);
+  };
+
+  document.getElementById("scr6").innerHTML = `
+    <div style="padding:10px 12px 0;flex-shrink:0;">
+      ${bannerHtml(m, "reEditSaved('s6',6)", m.avail >= 3 ? "可寄出" : "先挑色")}
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);border:1.5px solid var(--ink);border-top:none;background:#FFF;text-align:center;font-size:11.5px;padding:5px 0;">
+        <div>共可领 <b>${m.avail}团</b></div>
+        <div style="border-left:1px dashed var(--mid);border-right:1px dashed var(--mid);">本次选 <b>${used}团</b></div>
+        <div>留下次 <b>${remain}团</b></div>
+      </div>
+    </div>
+    <div class="scroll-wrap-fade">
+      <div class="wf-scroll" onscroll="onScroll6(this)">
+        <div class="sec-head"><span>★ 手头订单在用的颜色（3色）</span></div>
+        <div class="c2-list">
+          ${IN_ORDER_3.map(renderRow6).join("")}
+        </div>
+        <div class="sec-head" style="margin-top:4px;"><span>其余常备颜色（9色）</span></div>
+        <div class="c2-list">
+          ${OTHER_9.map(renderRow6).join("")}
+        </div>
+      </div>
+      <div id="cue6" class="scroll-cue" style="${m.atBottom ? "display:none;" : ""}">▾ 往下滑还有更多颜色</div>
+    </div>
+    <div class="wf-footer">
+      ${footerBtnHtml("s6", 6)}
+    </div>
+  `;
+}
+function onScroll6(el) {
+  const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 16;
+  if (nearBottom !== st.s6.atBottom) {
+    st.s6.atBottom = nearBottom;
+    const cue = document.getElementById("cue6");
+    if (cue) cue.style.display = nearBottom ? "none" : "";
+  }
+}
+
+/* ==================== Global Controls ==================== */
+function renderAll() {
+  render1(); render2(); render3(); render4(); render5(); render6();
+}
+
+function setGlobalQuota(q) {
+  globalQuota = q;
+  document.querySelectorAll("[data-q]").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.q) === q);
+  });
+  const baseCart = q === 0 ? {} : q === 1 ? { milk: 1 } : q === 2 ? { milk: 1, tan: 1 } : { milk: 2, tan: 1 };
+
+  st.s1 = { avail: q, saved: {}, cart: { ...baseCart } };
+  st.s2 = { avail: q, saved: {}, cart: { ...baseCart }, cartOpen: false, scrolled: false };
+  st.s3 = { avail: q, saved: q === 2 ? { milk: 1 } : {}, view: "entry", cart: { ...baseCart } };
+  st.s4 = { avail: q, saved: {}, cart: q >= 3 ? { milk: 2, red: 1 } : { ...baseCart } };
+  st.s5 = { avail: q, saved: {}, cart: q >= 3 ? { milk: 2, black: 1 } : { ...baseCart } };
+  st.s6 = { avail: q, saved: {}, cart: q >= 1 ? { milk: 1 } : {}, atBottom: false };
+
+  renderAll();
+}
+
+function resetAll() { setGlobalQuota(6); }
+
+function fitBoardScale() {
+  const board = document.getElementById("board");
+  if (!board) return;
+  if (rowScrollMode) {
+    board.style.zoom = "1";
+    return;
+  }
+  const targetW = 3 * 354 + 2 * 18 + 36;
+  const z = Math.min(1, Math.max(0.62, +((window.innerWidth - 16) / targetW).toFixed(3)));
+  board.style.zoom = String(z);
+}
+
+function toggleBoardMode() {
+  rowScrollMode = !rowScrollMode;
+  document.body.classList.toggle("row-scroll", rowScrollMode);
+  fitBoardScale();
+}
+
+window.addEventListener("resize", fitBoardScale);
+setGlobalQuota(6);
+fitBoardScale();
+</script>
+</body>
+</html>
