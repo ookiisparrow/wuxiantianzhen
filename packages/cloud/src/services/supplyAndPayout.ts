@@ -130,11 +130,6 @@ export async function submitWeeklyYarnClaim(
   const weekKey = formatCstWeekKey(now);
   const claimId = yarnClaimId(params.weaverId, weekKey);
 
-  const existing = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, claimId);
-  if (existing && existing.status !== "cancelled") {
-    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 已提交过线材申领`);
-  }
-
   const addr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.sendAddrId);
   if (!addr || addr.ownerUserId !== params.weaverId) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效或不属于当前织女");
@@ -169,59 +164,70 @@ export async function submitWeeklyYarnClaim(
     });
   }
 
-  let effectiveShippingFen = asNonNegativeFen(params.shippingFeeFen);
-  if (params.skeinRedeemUnitFen !== undefined && !hasMaterialPack) {
-    const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
-    const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, params.skeinRedeemUnitFen);
-    if (totalQty > redeemable) {
-      throw new AppError(
-        ERROR_CODES.INSUFFICIENT_YARN_POOL,
-        `当前可领 ${redeemable} 团免费毛线，无法提交 ${totalQty} 团`,
-      );
+  // Atomic transaction: check existing claim + verify skein balance + debit yarn pool + persist claim + clear draft
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, claimId);
+    if (existing && existing.status !== "cancelled") {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 已提交过线材申领`);
     }
-    const targetPoolDebit = totalQty * params.skeinRedeemUnitFen;
-    if (targetPoolDebit >= materialsCost) {
-      effectiveShippingFen = asNonNegativeFen(targetPoolDebit - materialsCost);
+
+    let effectiveShippingFen = asNonNegativeFen(params.shippingFeeFen);
+    if (params.skeinRedeemUnitFen !== undefined && !hasMaterialPack) {
+      const acc = await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
+      const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, params.skeinRedeemUnitFen);
+      if (totalQty > redeemable) {
+        throw new AppError(
+          ERROR_CODES.INSUFFICIENT_YARN_POOL,
+          `当前可领 ${redeemable} 团免费毛线，无法提交 ${totalQty} 团`,
+        );
+      }
+      const targetPoolDebit = totalQty * params.skeinRedeemUnitFen;
+      if (targetPoolDebit >= materialsCost) {
+        effectiveShippingFen = asNonNegativeFen(targetPoolDebit - materialsCost);
+      }
     }
-  }
 
-  const nextAttemptVersion = (existing?.version ?? 0) + 1;
+    const nextAttemptVersion = (existing?.version ?? 0) + 1;
 
-  // Atomic yarn pool deduction (enforces >=3 skeins or pack, and zero overdraft!)
-  await debitYarnPoolAtomic(db, {
-    claimId,
-    weaverId: params.weaverId,
-    totalQty,
-    hasMaterialPack,
-    materialsCostFen: materialsCost,
-    shippingFeeFen: effectiveShippingFen,
-    attemptNo: nextAttemptVersion,
-    nowUtcMs: now,
+    // Atomic yarn pool deduction inside same transaction (rejects if already posted!)
+    const debitRes = await debitYarnPoolAtomic(tx, {
+      claimId,
+      weaverId: params.weaverId,
+      totalQty,
+      hasMaterialPack,
+      materialsCostFen: materialsCost,
+      shippingFeeFen: effectiveShippingFen,
+      attemptNo: nextAttemptVersion,
+      nowUtcMs: now,
+    });
+    if (!debitRes.posted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 线材申领重复提交`);
+    }
+
+    const doc: YarnClaimDoc = {
+      _id: claimId,
+      weaverId: params.weaverId,
+      weekKey,
+      sendAddrId: params.sendAddrId,
+      items: resolvedItems,
+      totalQty,
+      materialsCostFen: materialsCost,
+      shippingFeeFen: effectiveShippingFen,
+      status: "confirmed",
+      version: nextAttemptVersion,
+      createdAt: now,
+    };
+    await tx.put(COLLECTIONS.YARN_CLAIMS, doc);
+
+    await tx.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      params.weaverId,
+      () => true,
+      (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }),
+    );
+
+    return doc;
   });
-
-  const doc: YarnClaimDoc = {
-    _id: claimId,
-    weaverId: params.weaverId,
-    weekKey,
-    sendAddrId: params.sendAddrId,
-    items: resolvedItems,
-    totalQty,
-    materialsCostFen: materialsCost,
-    shippingFeeFen: effectiveShippingFen,
-    status: "confirmed",
-    version: nextAttemptVersion,
-    createdAt: now,
-  };
-  await db.put(COLLECTIONS.YARN_CLAIMS, doc);
-
-  await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    params.weaverId,
-    () => true,
-    (u) => ({ ...u, savedYarnDraft: {}, updatedAt: now }),
-  );
-
-  return doc;
 }
 
 /**
@@ -398,23 +404,29 @@ export interface SettlementBatchDoc {
  * 14-day batch payout exporter: generates corporate online-banking standard CSV
  * (招商银行 / 网商银行批量转账通用表头) for all weavers with `payableBalanceFen > 0`.
  */
+const SETTLEMENT_LOCK_ID = "settlementBatchLock";
+
 export async function createSettlementBatchAndExportBankCsv(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
 ): Promise<{ batchId: string; payeeCount: number; totalAmountFen: Fen; csvContent: string }> {
   const ymd = formatCstCompactYmd(nowUtcMs);
   const batchId = `batch_${ymd}`;
-  const existing = await db.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId);
-  if (existing) {
-    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `今日结款批次已生成：${batchId}`);
-  }
 
-  const accounts = await db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
-    payableBalanceFen: { $gt: 0 },
-  });
-  const readyPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    status: { $in: ["settled_ready", "lost_compensated"] },
-  });
+  // Query collections OUTSIDE transaction (CloudBase runTransaction forbids collection.where() queries!)
+  const [openBatches, accounts, readyPkgs] = await Promise.all([
+    db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: "exported" }),
+    db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["settled_ready", "lost_compensated"] },
+    }),
+  ]);
+  if (openBatches.length > 0) {
+    throw new AppError(
+      ERROR_CODES.CAS_CONFLICT,
+      `尚有未确认打款的结款批次 (${openBatches[0]!._id})，请先确认汇出完成后再生成新批次，严防重复打款`,
+    );
+  }
 
   const lines = ["收款户名,收款银行账号,金额(元),备注(附订单台账批次)"];
   const items: SettlementBatchDoc["items"] = [];
@@ -440,16 +452,51 @@ export async function createSettlementBatchAndExportBankCsv(
     });
   }
 
-  const batchDoc: SettlementBatchDoc = {
-    _id: batchId,
-    batchDate: ymd,
-    payeeCount: items.length,
-    totalAmountFen: totalFen,
-    items,
-    status: "exported",
-    createdAt: nowUtcMs,
-  };
-  await db.insert(COLLECTIONS.SETTLEMENT_BATCHES, batchDoc);
+  // Single-doc atomic lock + batch insert inside CloudBase-compatible transaction (zero findWhere inside tx!)
+  await db.transaction(async (tx) => {
+    const existing = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId);
+    if (existing) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `今日结款批次已生成：${batchId}`);
+    }
+    const lock = await tx.get<{ _id: string; activeBatchId?: string; updatedAt: number }>(
+      COLLECTIONS.CONFIG,
+      SETTLEMENT_LOCK_ID,
+    );
+    if (lock?.activeBatchId) {
+      const activeBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, lock.activeBatchId);
+      if (activeBatch && activeBatch.status === "exported") {
+        throw new AppError(
+          ERROR_CODES.CAS_CONFLICT,
+          `尚有未确认打款的结款批次 (${activeBatch._id})，请先确认汇出完成后再生成新批次，严防重复打款`,
+        );
+      }
+    }
+
+    // Empty 0-payee batch is immediately marked `paid` so it NEVER deadlocks subsequent days' exports!
+    const isEmpty = items.length === 0;
+    const batchDoc: SettlementBatchDoc = {
+      _id: batchId,
+      batchDate: ymd,
+      payeeCount: items.length,
+      totalAmountFen: totalFen,
+      items,
+      status: isEmpty ? "paid" : "exported",
+      createdAt: nowUtcMs,
+      ...(isEmpty ? { paidAt: nowUtcMs } : {}),
+    };
+    const ins = await tx.insert(COLLECTIONS.SETTLEMENT_BATCHES, batchDoc);
+    if (!ins.inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `今日结款批次已生成：${batchId}`);
+    }
+    if (!isEmpty) {
+      await tx.put(COLLECTIONS.CONFIG, {
+        _id: SETTLEMENT_LOCK_ID,
+        activeBatchId: batchId,
+        value: { activeBatchId: batchId },
+        updatedAt: nowUtcMs,
+      });
+    }
+  });
 
   return {
     batchId,
@@ -520,10 +567,21 @@ export async function confirmSettlementBatchPaid(
     }
   }
 
-  await db.put<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, {
-    ...batch,
-    status: "paid",
-    paidAt: nowUtcMs,
+  await db.transaction(async (tx) => {
+    await tx.put<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, {
+      ...batch,
+      status: "paid",
+      paidAt: nowUtcMs,
+    });
+    const lock = await tx.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, SETTLEMENT_LOCK_ID);
+    if (lock && lock.activeBatchId === batchId) {
+      await tx.put(COLLECTIONS.CONFIG, {
+        _id: SETTLEMENT_LOCK_ID,
+        activeBatchId: undefined,
+        value: { activeBatchId: null },
+        updatedAt: nowUtcMs,
+      });
+    }
   });
 
   return { paidPayees, settledPackages };

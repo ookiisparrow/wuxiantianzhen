@@ -1268,27 +1268,20 @@ export async function sweepUnscheduledMpPickups(
 export async function sweepSettleEligiblePackages(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
-): Promise<{ settledReadyCount: number }> {
+): Promise<{
+  settledReadyCount: number;
+  failedCount: number;
+  failedPackages: Array<{ packageId: string; error: string }>;
+}> {
   const due = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
     status: "signed",
     settleEligibleAt: { $lte: nowUtcMs },
   });
 
   let settledReadyCount = 0;
+  const failedPackages: Array<{ packageId: string; error: string }> = [];
   for (const pkg of due) {
     if (!pkg.assignedWeaverId) continue;
-    const tr = await transitionStatus(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "signed",
-      "settled_ready",
-      pkg.version,
-      undefined,
-      nowUtcMs,
-    );
-    if (!tr.moved) continue;
 
     let craftTotal = ZERO_FEN;
     let yarnAccrualTotal = ZERO_FEN;
@@ -1311,32 +1304,57 @@ export async function sweepSettleEligiblePackages(
       }
     }
 
-    await accrueSettledPackage(db, {
-      packageId: pkg._id,
-      weaverId: pkg.assignedWeaverId,
-      craftFeeFen: craftTotal,
-      weaverShipShareFen: shipShare,
-      yarnPoolAccrualFen: yarnAccrualTotal,
-      selfShipReimbFen: selfShipReimb,
-      nowUtcMs,
-    });
-
-    // Zero-rework completed package awards +1 creditScore (reaching 120 unlocks reviewMode='skip')
     const rejectedReviews = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
       scene: "shipment_qc",
       targetId: pkg._id,
       status: "rejected",
     });
-    if (rejectedReviews.length === 0) {
-      await db.atomicUpdate<UserDoc>(
-        COLLECTIONS.USERS,
-        pkg.assignedWeaverId,
-        () => true,
-        (u) => ({ ...u, creditScore: u.creditScore + 1, updatedAt: nowUtcMs }),
-      );
-    }
 
-    settledReadyCount++;
+    // Per-package error isolation + atomic rollback: one bad package rolls back cleanly without starving others!
+    try {
+      const moved = await db.transaction(async (tx) => {
+        const tr = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          pkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "signed",
+          "settled_ready",
+          pkg.version,
+          undefined,
+          nowUtcMs,
+        );
+        if (!tr.moved) return false;
+
+        await accrueSettledPackage(tx, {
+          packageId: pkg._id,
+          weaverId: pkg.assignedWeaverId!,
+          craftFeeFen: craftTotal,
+          weaverShipShareFen: shipShare,
+          yarnPoolAccrualFen: yarnAccrualTotal,
+          selfShipReimbFen: selfShipReimb,
+          nowUtcMs,
+        });
+
+        // Zero-rework completed package awards +1 creditScore (reaching 120 unlocks reviewMode='skip')
+        if (rejectedReviews.length === 0) {
+          await tx.atomicUpdate<UserDoc>(
+            COLLECTIONS.USERS,
+            pkg.assignedWeaverId!,
+            () => true,
+            (u) => ({ ...u, creditScore: u.creditScore + 1, updatedAt: nowUtcMs }),
+          );
+        }
+        return true;
+      });
+
+      if (moved) settledReadyCount++;
+    } catch (err: unknown) {
+      failedPackages.push({
+        packageId: pkg._id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
-  return { settledReadyCount };
+  return { settledReadyCount, failedCount: failedPackages.length, failedPackages };
 }

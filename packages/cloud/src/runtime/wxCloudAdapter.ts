@@ -63,9 +63,11 @@ function isDocNotFoundError(err: unknown): boolean {
  */
 export class WxCloudDbAdapter implements DbAdapter {
   private readonly db: WxCloudDatabase;
+  private readonly inTransaction: boolean;
 
-  constructor(db: WxCloudDatabase) {
+  constructor(db: WxCloudDatabase, inTransaction: boolean = false) {
     this.db = db;
+    this.inTransaction = inTransaction;
   }
 
   async get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
@@ -149,6 +151,12 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
 
   async find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
+    if (this.inTransaction) {
+      throw new AppError(
+        ERROR_CODES.FORBIDDEN,
+        "CloudBase 事务内禁止执行集合范围查询 find/findWhere，请仅使用单文档 get/insert/put/atomicUpdate",
+      );
+    }
     return this.paginateWhere<T>(col, {}, predicate);
   }
 
@@ -157,6 +165,12 @@ export class WxCloudDbAdapter implements DbAdapter {
     filter: DbFilter,
     refine?: (doc: T) => boolean,
   ): Promise<T[]> {
+    if (this.inTransaction) {
+      throw new AppError(
+        ERROR_CODES.FORBIDDEN,
+        "CloudBase 事务内禁止执行集合范围查询 find/findWhere，请仅使用单文档 get/insert/put/atomicUpdate",
+      );
+    }
     const cloudQuery = this.buildCloudQuery(filter);
     if (cloudQuery === null) return [];
     return this.paginateWhere<T>(
@@ -195,10 +209,10 @@ export class WxCloudDbAdapter implements DbAdapter {
     guard: (current: T) => boolean,
     mutate: (current: T) => T,
   ): Promise<{ updated: boolean; doc: T | null }> {
-    return this.db.runTransaction(async (tx) => {
+    const exec = async (txDb: WxCloudDatabase): Promise<{ updated: boolean; doc: T | null }> => {
       let current: T | null = null;
       try {
-        const snap = await tx.collection(col).doc(id).get();
+        const snap = await txDb.collection(col).doc(id).get();
         if (snap?.data) {
           current = { ...(snap.data as Record<string, unknown>), _id: id } as T;
         }
@@ -213,13 +227,24 @@ export class WxCloudDbAdapter implements DbAdapter {
       if (next._id !== id) {
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
       }
-      await tx.collection(col).doc(id).set({ data: stripId(next) });
+      await txDb.collection(col).doc(id).set({ data: stripId(next) });
       return { updated: true, doc: next };
-    });
+    };
+    if (this.inTransaction) {
+      return exec(this.db);
+    }
+    return this.db.runTransaction(exec);
   }
 
   async remove(col: CollectionName, id: string): Promise<boolean> {
     const res = await this.db.collection(col).doc(id).remove();
     return (res.stats?.removed ?? 0) > 0;
+  }
+
+  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+    if (this.inTransaction) {
+      return fn(this);
+    }
+    return this.db.runTransaction(async (cloudTx) => fn(new WxCloudDbAdapter(cloudTx, true)));
   }
 }

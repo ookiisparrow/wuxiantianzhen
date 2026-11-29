@@ -85,10 +85,10 @@ export async function ensureWeaverAccount(
 }
 
 async function applyWeaverAccountDeltas(
-  db: DbAdapter,
+  tx: DbAdapter,
   lines: readonly LedgerLine[],
   nowUtcMs: number,
-): Promise<Array<{ userId: string; d: { yarn: number; payable: number; deposit: number } }>> {
+): Promise<void> {
   // Liability accounts increase on credit and decrease on debit.
   const deltas = new Map<string, { yarn: number; payable: number; deposit: number }>();
 
@@ -105,62 +105,43 @@ async function applyWeaverAccountDeltas(
     else if (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) rec.deposit += netCredit;
   }
 
-  const applied: Array<{ userId: string; d: { yarn: number; payable: number; deposit: number } }> = [];
-  try {
-    for (const [userId, d] of deltas.entries()) {
-      if (d.yarn === 0 && d.payable === 0 && d.deposit === 0) continue;
-      await ensureWeaverAccount(db, userId, nowUtcMs);
-      const id = weaverAccountId(userId);
-      const res = await db.atomicUpdate<WeaverAccountDoc>(
-        COLLECTIONS.WEAVER_ACCOUNTS,
-        id,
-        (cur) =>
-          (cur.yarnPoolBalanceFen as number) + d.yarn >= 0 &&
-          (cur.payableBalanceFen as number) + d.payable >= 0 &&
-          (cur.depositFen as number) + d.deposit >= 0,
-        (cur) => ({
-          ...cur,
-          yarnPoolBalanceFen: asNonNegativeFen((cur.yarnPoolBalanceFen as number) + d.yarn),
-          payableBalanceFen: asNonNegativeFen((cur.payableBalanceFen as number) + d.payable),
-          depositFen: asNonNegativeFen((cur.depositFen as number) + d.deposit),
-          version: cur.version + 1,
-          updatedAt: nowUtcMs,
-        }),
-      );
-      if (!res.updated) {
-        throw new AppError(
-          ERROR_CODES.INSUFFICIENT_YARN_POOL,
-          `Weaver account ${userId} rejected negative balance delta`,
-          { userId, deltas: d },
-        );
-      }
-      applied.push({ userId, d });
-    }
-    return applied;
-  } catch (err) {
-    // Roll back any already-applied subaccount deltas on multi-user entry failure
-    for (const item of applied) {
-      await db.atomicUpdate<WeaverAccountDoc>(
-        COLLECTIONS.WEAVER_ACCOUNTS,
-        weaverAccountId(item.userId),
-        () => true,
-        (cur) => ({
-          ...cur,
-          yarnPoolBalanceFen: asNonNegativeFen((cur.yarnPoolBalanceFen as number) - item.d.yarn),
-          payableBalanceFen: asNonNegativeFen((cur.payableBalanceFen as number) - item.d.payable),
-          depositFen: asNonNegativeFen((cur.depositFen as number) - item.d.deposit),
-          version: cur.version + 1,
-          updatedAt: nowUtcMs,
-        }),
+  for (const [userId, d] of deltas.entries()) {
+    if (d.yarn === 0 && d.payable === 0 && d.deposit === 0) continue;
+    await ensureWeaverAccount(tx, userId, nowUtcMs);
+    const id = weaverAccountId(userId);
+    const res = await tx.atomicUpdate<WeaverAccountDoc>(
+      COLLECTIONS.WEAVER_ACCOUNTS,
+      id,
+      (cur) =>
+        (cur.yarnPoolBalanceFen as number) + d.yarn >= 0 &&
+        (cur.payableBalanceFen as number) + d.payable >= 0 &&
+        (cur.depositFen as number) + d.deposit >= 0,
+      (cur) => ({
+        ...cur,
+        yarnPoolBalanceFen: asNonNegativeFen((cur.yarnPoolBalanceFen as number) + d.yarn),
+        payableBalanceFen: asNonNegativeFen((cur.payableBalanceFen as number) + d.payable),
+        depositFen: asNonNegativeFen((cur.depositFen as number) + d.deposit),
+        version: cur.version + 1,
+        updatedAt: nowUtcMs,
+      }),
+    );
+    if (!res.updated) {
+      const yarnShort = res.doc ? (res.doc.yarnPoolBalanceFen as number) + d.yarn < 0 : d.yarn < 0;
+      throw new AppError(
+        ERROR_CODES.INSUFFICIENT_YARN_POOL,
+        yarnShort
+          ? `Insufficient yarn pool balance for weaver ${userId} (need ${-d.yarn} Fen)`
+          : `Weaver account ${userId} rejected negative balance delta`,
+        { userId, deltas: d },
       );
     }
-    throw err;
   }
 }
 
 /**
- * Posts an immutable double-entry ledger record. Idempotent via deterministic `_id`.
- * Overdraft gate runs BEFORE inserting `ledgerEntries` so rejected debits never orphan ledger rows.
+ * Posts an immutable double-entry ledger record atomically with weaver account balance updates
+ * inside a single `db.transaction()`. Idempotent via deterministic `_id`; any overdraft or insert
+ * failure rolls back the entire transaction with zero orphaned balance drift.
  */
 export async function postLedgerEntry(
   db: DbAdapter,
@@ -169,32 +150,23 @@ export async function postLedgerEntry(
 ): Promise<{ posted: boolean; alreadyExists: boolean }> {
   assertBalancedLines(entry.lines);
 
-  const existing = await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry._id);
-  if (existing) {
-    return { posted: false, alreadyExists: true };
-  }
-
-  const applied = skipAccountDelta ? [] : await applyWeaverAccountDeltas(db, entry.lines, entry.createdAt);
-  const ins = await db.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry);
-  if (!ins.inserted) {
-    for (const item of applied) {
-      await db.atomicUpdate<WeaverAccountDoc>(
-        COLLECTIONS.WEAVER_ACCOUNTS,
-        weaverAccountId(item.userId),
-        () => true,
-        (cur) => ({
-          ...cur,
-          yarnPoolBalanceFen: asNonNegativeFen((cur.yarnPoolBalanceFen as number) - item.d.yarn),
-          payableBalanceFen: asNonNegativeFen((cur.payableBalanceFen as number) - item.d.payable),
-          depositFen: asNonNegativeFen((cur.depositFen as number) - item.d.deposit),
-          version: cur.version + 1,
-          updatedAt: entry.createdAt,
-        }),
-      );
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry._id);
+    if (existing) {
+      return { posted: false, alreadyExists: true };
     }
-    return { posted: false, alreadyExists: true };
-  }
-  return { posted: true, alreadyExists: false };
+
+    if (!skipAccountDelta) {
+      await applyWeaverAccountDeltas(tx, entry.lines, entry.createdAt);
+    }
+
+    const ins = await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry);
+    if (!ins.inserted) {
+      // Throw inside transaction to roll back any account delta in case of external key collision
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `Duplicate ledger entry ${entry._id}`);
+    }
+    return { posted: true, alreadyExists: false };
+  });
 }
 
 /**
@@ -302,60 +274,28 @@ export async function debitYarnPoolAtomic(
   const baseKey = ledgerKeyYarnOut(params.claimId);
   const entryId = params.attemptNo && params.attemptNo > 1 ? `${baseKey}:v${params.attemptNo}` : baseKey;
 
-  // Idempotency short-circuit before touching balance lock
-  const existingEntry = await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId);
-  if (existingEntry) {
-    return { posted: false, alreadyExists: true };
-  }
-
-  // Step 1: Atomic balance lock on weaverAccounts (zero overdraft under concurrency)
-  await ensureWeaverAccount(db, params.weaverId, now);
-  const accRes = await db.atomicUpdate<WeaverAccountDoc>(
-    COLLECTIONS.WEAVER_ACCOUNTS,
-    weaverAccountId(params.weaverId),
-    (cur) => cur.yarnPoolBalanceFen >= totalCost,
-    (cur) => ({
-      ...cur,
-      yarnPoolBalanceFen: subFen(cur.yarnPoolBalanceFen, totalCost),
-      version: cur.version + 1,
-      updatedAt: now,
-    }),
-  );
-  if (!accRes.updated) {
-    throw new AppError(
-      ERROR_CODES.INSUFFICIENT_YARN_POOL,
-      `Insufficient yarn pool balance for weaver ${params.weaverId} (need ${totalCost} Fen)`,
-      { weaverId: params.weaverId, needFen: totalCost, availableFen: accRes.doc?.yarnPoolBalanceFen ?? 0 },
-    );
-  }
-
-  // Step 2: Record immutable ledger entry (skipAccountDelta=true since Step 1 already debited atomically)
-  const postRes = await postLedgerEntry(
-    db,
-    {
-      _id: entryId,
-      eventType: "yarn_out",
-      bizId: params.claimId,
-      payeeId: params.weaverId,
-      lines: [
-        {
-          accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
-          subAccountId: params.weaverId,
-          debitFen: totalCost,
-          creditFen: ZERO_FEN,
-        },
-        {
-          accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE,
-          debitFen: ZERO_FEN,
-          creditFen: totalCost,
-        },
-      ],
-      memo: `线材申领 ${params.claimId} 扣减个人线材池（含运费）`,
-      createdAt: now,
-    },
-    true,
-  );
-  return postRes;
+  // Single atomic transaction: idempotency check + overdraft-proof balance debit + ledger entry insert
+  return postLedgerEntry(db, {
+    _id: entryId,
+    eventType: "yarn_out",
+    bizId: params.claimId,
+    payeeId: params.weaverId,
+    lines: [
+      {
+        accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
+        subAccountId: params.weaverId,
+        debitFen: totalCost,
+        creditFen: ZERO_FEN,
+      },
+      {
+        accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE,
+        debitFen: ZERO_FEN,
+        creditFen: totalCost,
+      },
+    ],
+    memo: `线材申领 ${params.claimId} 扣减个人线材池（含运费）`,
+    createdAt: now,
+  });
 }
 
 /**
@@ -400,28 +340,40 @@ export async function refundWeaverDeposit(
   userId: string,
   cashAccount: typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH = LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH,
   nowUtcMs: number = Date.now(),
+  deterministicEntryId?: string,
 ): Promise<{ posted: boolean; alreadyExists: boolean }> {
-  const priorOuts = await db.find<LedgerEntryDoc>(
-    COLLECTIONS.LEDGER_ENTRIES,
-    (e) => e.payeeId === userId && e.eventType === "deposit_out",
-  );
-  const cycle = priorOuts.length + 1;
-  return postLedgerEntry(db, {
-    _id: ledgerKeyDepositOut(userId, cycle),
-    eventType: "deposit_out",
-    bizId: userId,
-    payeeId: userId,
-    lines: [
-      {
-        accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT,
-        subAccountId: userId,
-        debitFen: WEAVER_DEPOSIT_FEN,
-        creditFen: ZERO_FEN,
-      },
-      { accountCode: cashAccount, debitFen: ZERO_FEN, creditFen: WEAVER_DEPOSIT_FEN },
-    ],
-    memo: `织女 ${userId} 无违约退出原路全额退还 200 元合作履约保证金`,
-    createdAt: nowUtcMs,
+  let entryId = deterministicEntryId;
+  if (!entryId) {
+    const priorOuts = await db.find<LedgerEntryDoc>(
+      COLLECTIONS.LEDGER_ENTRIES,
+      (e) => e.payeeId === userId && e.eventType === "deposit_out",
+    );
+    const cycle = priorOuts.length + 1;
+    entryId = ledgerKeyDepositOut(userId, cycle);
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId);
+    if (existing) {
+      return { posted: false, alreadyExists: true };
+    }
+    return postLedgerEntry(tx, {
+      _id: entryId,
+      eventType: "deposit_out",
+      bizId: userId,
+      payeeId: userId,
+      lines: [
+        {
+          accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT,
+          subAccountId: userId,
+          debitFen: WEAVER_DEPOSIT_FEN,
+          creditFen: ZERO_FEN,
+        },
+        { accountCode: cashAccount, debitFen: ZERO_FEN, creditFen: WEAVER_DEPOSIT_FEN },
+      ],
+      memo: `织女 ${userId} 无违约退出原路全额退还 200 元合作履约保证金`,
+      createdAt: nowUtcMs,
+    });
   });
 }
 

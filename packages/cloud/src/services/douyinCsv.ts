@@ -432,26 +432,9 @@ export async function commitDouyinImport(
       continue;
     }
 
-    // Skip creating active package if already in today's refund table
+    // Atomic claim-first import per new externalOrderId so concurrent CSV commits NEVER build duplicate packages!
     const style = styleMap.get(r.skuCode.trim())!;
-    const ordId = newOrderId();
     const isAlreadyRefunded = refundedExtIds.has(extId);
-
-    const orderDoc: OrderDoc = {
-      _id: ordId,
-      channel: "douyin_online",
-      externalOrderId: extId,
-      skuCode: style._id,
-      qty: r.qty,
-      totalPaidFen: asNonNegativeFen(r.paidFen) as Fen,
-      buyerShipFeeFen: ZERO_FEN,
-      status: isAlreadyRefunded ? "refunded" : "paid",
-      paidAt: now,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await db.insert(COLLECTIONS.ORDERS, orderDoc);
-
     const itemMin = style.standardMin * r.qty;
     const snapItem: PackageItemSnapshot = {
       skuCode: style._id,
@@ -468,12 +451,112 @@ export async function commitDouyinImport(
       weaverShipShareFen: style.weaverShipShareFen,
       saleType: "made_to_order",
     };
-
     const mergeKey = buildCustomerMergeKey(r);
 
-    if (isAlreadyRefunded) {
+    // Query open merge candidates OUTSIDE transaction (CloudBase runTransaction forbids collection.where())
+    const mergeCandidateIds = isAlreadyRefunded
+      ? []
+      : (
+          await db.findWhere<OrderPackageDoc>(
+            COLLECTIONS.ORDER_PACKAGES,
+            {
+              channel: "douyin_online",
+              status: "confirming",
+              mergeKey,
+            },
+            (p) => now < p.dispatchableAt && p.totalMin + itemMin <= maxMin,
+          )
+        ).map((p) => p._id);
+
+    const rowOutcome = await db.transaction(async (tx): Promise<"skipped" | "cancelled_pre" | "merged" | "created"> => {
+      // 1. Claim deterministic externalOrderIndex FIRST inside transaction (single-doc only!)
+      const ordId = newOrderId();
+      const idxClaim = await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+        _id: idxKey,
+        orderId: ordId,
+        packageId: "",
+        createdAt: now,
+      });
+      if (!idxClaim.inserted) {
+        return "skipped";
+      }
+
+      const orderDoc: OrderDoc = {
+        _id: ordId,
+        channel: "douyin_online",
+        externalOrderId: extId,
+        skuCode: style._id,
+        qty: r.qty,
+        totalPaidFen: asNonNegativeFen(r.paidFen) as Fen,
+        buyerShipFeeFen: ZERO_FEN,
+        status: isAlreadyRefunded ? "refunded" : "paid",
+        paidAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await tx.insert(COLLECTIONS.ORDERS, orderDoc);
+
+      if (isAlreadyRefunded) {
+        const pkgId = newPackageId();
+        await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+          _id: pkgId,
+          channel: "douyin_online",
+          poolTarget: "live",
+          orderIds: [ordId],
+          externalOrderIds: [extId],
+          buyerProvince: r.province.trim(),
+          buyerCity: r.city.trim(),
+          mergeKey,
+          itemsSnapshot: [snapItem],
+          totalMin: itemMin,
+          status: "cancelled_full",
+          isReadyStockReuse: false,
+          attemptCount: 0,
+          reviewMode: "required",
+          dispatchableAt: params.dispatchableAtMs,
+          dueAt: now + 14 * DAY_MS,
+          version: 1,
+          updatedAt: now,
+        });
+        await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+          _id: idxKey,
+          orderId: ordId,
+          packageId: pkgId,
+          createdAt: now,
+        });
+        return "cancelled_pre";
+      }
+
+      // Try single-doc CAS merge into pre-fetched confirming package candidate
+      for (const candidateId of mergeCandidateIds) {
+        const upd = await tx.atomicUpdate<OrderPackageDoc>(
+          COLLECTIONS.ORDER_PACKAGES,
+          candidateId,
+          (cur) => cur.status === "confirming" && now < cur.dispatchableAt && cur.totalMin + itemMin <= maxMin,
+          (cur) => ({
+            ...cur,
+            orderIds: [...cur.orderIds, ordId],
+            externalOrderIds: [...cur.externalOrderIds, extId],
+            itemsSnapshot: [...cur.itemsSnapshot, snapItem],
+            totalMin: cur.totalMin + itemMin,
+            version: cur.version + 1,
+            updatedAt: now,
+          }),
+        );
+        if (upd.updated) {
+          await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+            _id: idxKey,
+            orderId: ordId,
+            packageId: candidateId,
+            createdAt: now,
+          });
+          return "merged";
+        }
+      }
+
+      // Otherwise create a fresh confirming package
       const pkgId = newPackageId();
-      await db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
         _id: pkgId,
         channel: "douyin_online",
         poolTarget: "live",
@@ -484,7 +567,7 @@ export async function commitDouyinImport(
         mergeKey,
         itemsSnapshot: [snapItem],
         totalMin: itemMin,
-        status: "cancelled_full",
+        status: "confirming",
         isReadyStockReuse: false,
         attemptCount: 0,
         reviewMode: "required",
@@ -493,84 +576,18 @@ export async function commitDouyinImport(
         version: 1,
         updatedAt: now,
       });
-      await db.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
         _id: idxKey,
         orderId: ordId,
         packageId: pkgId,
         createdAt: now,
       });
-      cancelledPreMake++;
-      continue;
-    }
-
-    // Try merging into an open `confirming` package for the same customer within工时 cap
-    const candidates = await db.findWhere<OrderPackageDoc>(
-      COLLECTIONS.ORDER_PACKAGES,
-      {
-        channel: "douyin_online",
-        status: "confirming",
-        mergeKey,
-      },
-      (p) => now < p.dispatchableAt && p.totalMin + itemMin <= maxMin,
-    );
-
-    if (candidates[0]) {
-      const target = candidates[0];
-      const upd = await db.atomicUpdate<OrderPackageDoc>(
-        COLLECTIONS.ORDER_PACKAGES,
-        target._id,
-        (cur) => cur.status === "confirming" && cur.version === target.version,
-        (cur) => ({
-          ...cur,
-          orderIds: [...cur.orderIds, ordId],
-          externalOrderIds: [...cur.externalOrderIds, extId],
-          itemsSnapshot: [...cur.itemsSnapshot, snapItem],
-          totalMin: cur.totalMin + itemMin,
-          version: cur.version + 1,
-          updatedAt: now,
-        }),
-      );
-      if (upd.updated) {
-        await db.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-          _id: idxKey,
-          orderId: ordId,
-          packageId: target._id,
-          createdAt: now,
-        });
-        mergedOrders++;
-        continue;
-      }
-    }
-
-    // Otherwise create a fresh confirming package
-    const pkgId = newPackageId();
-    await db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-      _id: pkgId,
-      channel: "douyin_online",
-      poolTarget: "live",
-      orderIds: [ordId],
-      externalOrderIds: [extId],
-      buyerProvince: r.province.trim(),
-      buyerCity: r.city.trim(),
-      mergeKey,
-      itemsSnapshot: [snapItem],
-      totalMin: itemMin,
-      status: "confirming",
-      isReadyStockReuse: false,
-      attemptCount: 0,
-      reviewMode: "required",
-      dispatchableAt: params.dispatchableAtMs,
-      dueAt: now + 14 * DAY_MS,
-      version: 1,
-      updatedAt: now,
+      return "created";
     });
-    await db.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-      _id: idxKey,
-      orderId: ordId,
-      packageId: pkgId,
-      createdAt: now,
-    });
-    createdPackages++;
+
+    if (rowOutcome === "cancelled_pre") cancelledPreMake++;
+    else if (rowOutcome === "merged") mergedOrders++;
+    else if (rowOutcome === "created") createdPackages++;
   }
 
   return {

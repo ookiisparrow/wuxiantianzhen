@@ -256,37 +256,48 @@ export async function requestWeaverExit(
     if (funnel?.depositRefId) {
       depPay = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(funnel.depositRefId));
     }
-    if (!depPay || depPay.status !== "paid") {
-      const paidDeps = await db.findWhere<PaymentDoc>(
+    if (!depPay || (depPay.status !== "paid" && depPay.status !== "closed")) {
+      // Include `closed` deposit payment so retry after gateway success still attributes ledger to ASSET_WXPAY_CASH!
+      const allDeps = await db.findWhere<PaymentDoc>(
         COLLECTIONS.PAYMENTS,
-        { buyerUserId: params.weaverId, status: "paid" },
-        (p) => p.orderId.startsWith("DEP_"),
+        { buyerUserId: params.weaverId },
+        (p) => p.orderId.startsWith("DEP_") && (p.status === "paid" || p.status === "closed"),
       );
-      paidDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0));
-      depPay = paidDeps[0] ?? null;
+      allDeps.sort((a, b) => (b.paidAt ?? 0) - (a.paidAt ?? 0));
+      depPay = allDeps[0] ?? null;
     }
 
-    if (depPay && depPay.status === "paid") {
+    if (depPay) {
       cashAccount = LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH;
-      if (params.paymentPort) {
+      // Only call WeChat Pay if still `paid`, always with deterministic outRefundNo (NO timestamp!)
+      if (depPay.status === "paid" && params.paymentPort) {
         const gw = await params.paymentPort.initiateRefund({
           mchId: depPay.mchId,
           outTradeNo: depPay.outTradeNo,
-          outRefundNo: `REF_DEP_${params.weaverId}_${now}`,
+          outRefundNo: `REF_DEP_${depPay._id}`,
           refundFen: WEAVER_DEPOSIT_FEN,
           totalFen: depPay.amountFen,
           reason: "历史试跑期保证金无违约原路退还",
         });
         wxRefundId = gw.wxRefundId;
       }
-      await db.put<PaymentDoc>(COLLECTIONS.PAYMENTS, {
-        ...depPay,
-        status: "closed",
+      // Atomically post deposit_out ledger AND close depPay in one transaction (idempotent under concurrency/retry!)
+      const depEntryId = `deposit_out:${depPay._id}`;
+      const depRes = await db.transaction(async (tx) => {
+        const res = await refundWeaverDeposit(tx, params.weaverId, cashAccount, now, depEntryId);
+        await tx.atomicUpdate<PaymentDoc>(
+          COLLECTIONS.PAYMENTS,
+          depPay!._id,
+          (p) => p.status === "paid",
+          (p) => ({ ...p, status: "closed" }),
+        );
+        return res;
       });
+      if (depRes.posted) refundedFen = WEAVER_DEPOSIT_FEN;
+    } else {
+      const depRes = await refundWeaverDeposit(db, params.weaverId, cashAccount, now);
+      if (depRes.posted) refundedFen = WEAVER_DEPOSIT_FEN;
     }
-
-    await refundWeaverDeposit(db, params.weaverId, cashAccount, now);
-    refundedFen = WEAVER_DEPOSIT_FEN;
   }
 
   await db.atomicUpdate<UserDoc>(

@@ -95,26 +95,34 @@ export async function reserveReadyStock(
   return { reserved: res.updated, doc: res.doc };
 }
 
-/**
- * Marks a 15-min reservation as paid and binds it to the created fulfillment `packageId`,
- * so `releaseExpiredReservations` never releases already-paid stock back to `availableQty`.
- */
-export async function commitPaidStockReservation(
+export async function findStockDocIdForOrderReservation(
   db: DbAdapter,
-  params: { orderId: string; packageId: string; nowUtcMs?: number },
+  orderId: string,
 ): Promise<string | undefined> {
-  const now = params.nowUtcMs ?? Date.now();
   const docs = await db.findWhere<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK,
     { reservedQty: { $gt: 0 } },
-    (d) => d.reservations.some((r) => r.orderId === params.orderId),
+    (d) => d.reservations.some((r) => r.orderId === orderId),
   );
-  const holder = docs[0];
-  if (!holder) return undefined;
+  return docs[0]?._id;
+}
 
-  await db.atomicUpdate<WeaverStockDoc>(
+/**
+ * Marks a 15-min reservation as paid and binds it to the created fulfillment `packageId`,
+ * so `releaseExpiredReservations` never releases already-paid stock back to `availableQty`.
+ * Pass `stockDocId` when calling inside a CloudBase `db.transaction()` to avoid `findWhere()`.
+ */
+export async function commitPaidStockReservation(
+  db: DbAdapter,
+  params: { orderId: string; packageId: string; stockDocId?: string; nowUtcMs?: number },
+): Promise<string | undefined> {
+  const now = params.nowUtcMs ?? Date.now();
+  const targetId = params.stockDocId ?? (await findStockDocIdForOrderReservation(db, params.orderId));
+  if (!targetId) return undefined;
+
+  const res = await db.atomicUpdate<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK,
-    holder._id,
+    targetId,
     (cur) => cur.reservations.some((r) => r.orderId === params.orderId),
     (cur) => ({
       ...cur,
@@ -125,7 +133,7 @@ export async function commitPaidStockReservation(
       updatedAt: now,
     }),
   );
-  return holder.weaverId;
+  return res.doc?.weaverId;
 }
 
 /**

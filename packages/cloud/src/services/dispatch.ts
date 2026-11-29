@@ -396,88 +396,104 @@ export async function respondDispatchOffer(
     return { status: tr.doc?.status ?? "waiting_dispatch" };
   }
 
-  // Accept path
-  await transitionStatus(
-    db,
-    COLLECTIONS.DISPATCH_OFFERS,
-    offer._id,
-    DISPATCH_OFFER_STATUS_SPEC,
-    "pending",
-    "accepted",
-    offer.version,
-    () => ({ respondedAt: now, yarnAvailabilityConfirmed: true }),
-    now,
-  );
-
-  // Reset consecutive timeouts on successful acceptance
-  await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    params.weaverId,
-    () => true,
-    (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }),
-  );
-
-  if (pkg.isReadyStockReuse) {
-    const only = pkg.itemsSnapshot[0]!;
-    const stockRes = await consumeReadyStockForAcceptedOffer(db, {
-      weaverId: params.weaverId,
-      skuCode: only.skuCode,
-      qty: only.qty,
-      orderIds: pkg.orderIds,
-      packageId: pkg._id,
-      nowUtcMs: now,
+  // Compute linear queueSeq outside transaction for MTO path (CloudBase tx forbids findWhere)
+  let nextSeq = 1;
+  if (!pkg.isReadyStockReuse) {
+    const existingQueue = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      assignedWeaverId: params.weaverId,
+      status: { $in: ["making", "photo_review", "awaiting_seal"] },
     });
-    if (!stockRes.consumed) {
-      // Stock was already consumed concurrently; return package cleanly to waiting_dispatch
-      const backTr = await transitionStatus(
-        db,
+    nextSeq = existingQueue.reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0) + 1;
+  }
+
+  // Atomic Accept path: claim offer + package (+ consume ready stock if ready_stock) inside ONE transaction!
+  return db.transaction(async (tx) => {
+    const offTr = await transitionStatus(
+      tx,
+      COLLECTIONS.DISPATCH_OFFERS,
+      offer._id,
+      DISPATCH_OFFER_STATUS_SPEC,
+      "pending",
+      "accepted",
+      offer.version,
+      () => ({ respondedAt: now, yarnAvailabilityConfirmed: true }),
+      now,
+    );
+    if (!offTr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+    }
+
+    if (pkg.isReadyStockReuse) {
+      // Claim package offered -> awaiting_seal FIRST; if buyer cancelled concurrently, throw & roll back offer!
+      const pkgTr = await transitionStatus(
+        tx,
         COLLECTIONS.ORDER_PACKAGES,
         pkg._id,
         ORDER_PACKAGE_STATUS_SPEC,
         "offered",
-        "waiting_dispatch",
+        "awaiting_seal",
         pkg.version,
-        () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
+        () => ({ acceptedAt: now, lastProgressAt: now }),
         now,
       );
-      return { status: backTr.doc?.status ?? "waiting_dispatch" };
+      if (!pkgTr.moved || !pkgTr.doc) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
+      }
+
+      const only = pkg.itemsSnapshot[0]!;
+      const stockRes = await consumeReadyStockForAcceptedOffer(tx, {
+        weaverId: params.weaverId,
+        skuCode: only.skuCode,
+        qty: only.qty,
+        orderIds: pkg.orderIds,
+        packageId: pkg._id,
+        nowUtcMs: now,
+      });
+      if (!stockRes.consumed) {
+        // Stock was already consumed concurrently; revert package to waiting_dispatch cleanly
+        await tx.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+          ...pkgTr.doc,
+          status: "waiting_dispatch",
+          assignedWeaverId: undefined,
+          isReadyStockReuse: false,
+          version: pkgTr.doc.version + 1,
+          updatedAt: now,
+        });
+        return { status: "waiting_dispatch" as OrderPackageDoc["status"] };
+      }
+
+      await tx.atomicUpdate<UserDoc>(
+        COLLECTIONS.USERS,
+        params.weaverId,
+        () => true,
+        (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }),
+      );
+      return { status: pkgTr.doc.status };
     }
 
     const tr = await transitionStatus(
-      db,
+      tx,
       COLLECTIONS.ORDER_PACKAGES,
       pkg._id,
       ORDER_PACKAGE_STATUS_SPEC,
       "offered",
-      "awaiting_seal",
+      "making",
       pkg.version,
-      () => ({ acceptedAt: now, lastProgressAt: now }),
+      () => ({ queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }),
       now,
     );
-    return { status: tr.doc!.status };
-  }
+    if (!tr.moved || !tr.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
+    }
 
-  // Compute linear queueSeq for this weaver
-  const existingQueue = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    assignedWeaverId: params.weaverId,
-    status: { $in: ["making", "photo_review", "awaiting_seal"] },
+    await tx.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      params.weaverId,
+      () => true,
+      (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }),
+    );
+    return { status: tr.doc.status, queueSeq: nextSeq };
   });
-  const maxSeq = existingQueue.reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0);
-  const nextSeq = maxSeq + 1;
-
-  const tr = await transitionStatus(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg._id,
-    ORDER_PACKAGE_STATUS_SPEC,
-    "offered",
-    "making",
-    pkg.version,
-    () => ({ queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }),
-    now,
-  );
-
-  return { status: tr.doc!.status, queueSeq: nextSeq };
 }
 
 /**

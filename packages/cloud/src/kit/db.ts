@@ -77,14 +77,124 @@ export interface DbAdapter {
     mutate: (current: T) => T,
   ): Promise<{ updated: boolean; doc: T | null }>;
   remove(col: CollectionName, id: string): Promise<boolean>;
+  /**
+   * Executes `fn` inside an atomic transaction (re-entrant if already inside one).
+   * Rolls back all writes if `fn` throws.
+   */
+  transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T>;
 }
 
 function deepClone<T>(val: T): T {
   return structuredClone(val);
 }
 
+const TX_QUERY_FORBIDDEN_MSG =
+  "CloudBase 事务内禁止执行集合范围查询 find/findWhere，请仅使用单文档 get/insert/put/atomicUpdate";
+
+class TxMemoryView implements DbAdapter {
+  private readonly parentStore: Map<CollectionName, Map<string, BaseDoc>>;
+  private readonly staged = new Map<CollectionName, Map<string, BaseDoc | null>>();
+
+  constructor(parentStore: Map<CollectionName, Map<string, BaseDoc>>) {
+    this.parentStore = parentStore;
+  }
+
+  private stagedBucket(col: CollectionName): Map<string, BaseDoc | null> {
+    let b = this.staged.get(col);
+    if (!b) {
+      b = new Map<string, BaseDoc | null>();
+      this.staged.set(col, b);
+    }
+    return b;
+  }
+
+  private readCurrent(col: CollectionName, id: string): BaseDoc | null {
+    const sb = this.staged.get(col);
+    if (sb && sb.has(id)) {
+      return sb.get(id) ?? null;
+    }
+    return this.parentStore.get(col)?.get(id) ?? null;
+  }
+
+  async get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
+    const doc = this.readCurrent(col, id);
+    return doc ? deepClone(doc as T) : null;
+  }
+
+  async find<T extends BaseDoc>(): Promise<T[]> {
+    throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+  }
+
+  async findWhere<T extends BaseDoc>(): Promise<T[]> {
+    throw new AppError(ERROR_CODES.FORBIDDEN, TX_QUERY_FORBIDDEN_MSG);
+  }
+
+  async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
+    if (!doc._id) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
+    }
+    if (this.readCurrent(col, doc._id) !== null) {
+      return { inserted: false };
+    }
+    this.stagedBucket(col).set(doc._id, deepClone(doc));
+    return { inserted: true };
+  }
+
+  async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
+    if (!doc._id) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Document in ${col} missing _id`);
+    }
+    this.stagedBucket(col).set(doc._id, deepClone(doc));
+  }
+
+  async atomicUpdate<T extends BaseDoc>(
+    col: CollectionName,
+    id: string,
+    guard: (current: T) => boolean,
+    mutate: (current: T) => T,
+  ): Promise<{ updated: boolean; doc: T | null }> {
+    const existing = this.readCurrent(col, id) as T | null;
+    if (!existing) return { updated: false, doc: null };
+    const snap = deepClone(existing);
+    if (!guard(snap)) {
+      return { updated: false, doc: snap };
+    }
+    const next = mutate(deepClone(existing));
+    if (next._id !== id) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot change _id during atomicUpdate (${id} -> ${next._id})`);
+    }
+    this.stagedBucket(col).set(id, deepClone(next));
+    return { updated: true, doc: deepClone(next) };
+  }
+
+  async remove(col: CollectionName, id: string): Promise<boolean> {
+    const existed = this.readCurrent(col, id) !== null;
+    this.stagedBucket(col).set(id, null);
+    return existed;
+  }
+
+  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+    return fn(this);
+  }
+
+  commitToParent(): void {
+    for (const [col, sb] of this.staged.entries()) {
+      let pb = this.parentStore.get(col);
+      if (!pb) {
+        pb = new Map<string, BaseDoc>();
+        this.parentStore.set(col, pb);
+      }
+      for (const [id, val] of sb.entries()) {
+        if (val === null) pb.delete(id);
+        else pb.set(id, deepClone(val));
+      }
+    }
+  }
+}
+
 export class InMemoryDb implements DbAdapter {
   private readonly store = new Map<CollectionName, Map<string, BaseDoc>>();
+  private txTail: Promise<void> = Promise.resolve();
 
   private bucket(col: CollectionName): Map<string, BaseDoc> {
     let b = this.store.get(col);
@@ -165,5 +275,22 @@ export class InMemoryDb implements DbAdapter {
 
   async remove(col: CollectionName, id: string): Promise<boolean> {
     return this.bucket(col).delete(id);
+  }
+
+  async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.txTail;
+    this.txTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    const txView = new TxMemoryView(this.store);
+    try {
+      const result = await fn(txView);
+      txView.commitToParent();
+      return result;
+    } finally {
+      release();
+    }
   }
 }
