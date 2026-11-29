@@ -253,7 +253,7 @@ test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return 
   );
   const orderId = (ordRes as any).data.order._id as string;
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId, wxTransactionId: "WX_F01" },
   );
@@ -277,13 +277,13 @@ test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return 
     },
   );
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", trackingNo: "ZT_F01", shippingCostFen: 600 },
   );
   const tSigned = t0 + DAY_MS;
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed", trackingNo: "ZT_F01" },
   );
@@ -340,7 +340,7 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F02" },
   );
@@ -364,14 +364,14 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
     },
   );
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", trackingNo: "ZT_F02", shippingCostFen: 600 },
   );
 
   // Kuaidi100 pushes an intermediate transit status ("in_transit" / "delivering")
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 5 * HOUR_MS },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 5 * HOUR_MS , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "in_transit", trackingNo: "ZT_F02" },
   );
@@ -385,7 +385,7 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
 
   // Subsequent real 'signed' callback transitions shipment cleanly to 'signed'
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed", trackingNo: "ZT_F02" },
   );
@@ -438,7 +438,7 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
   );
   const orderId = (ordRes as any).data.order._id as string;
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId, wxTransactionId: "WX_F03" },
   );
@@ -465,7 +465,7 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
   // 3x pickup_failed cancels shipment and escalates package to manual_hold -> reassigned to w2 (making)
   for (let i = 1; i <= 3; i++) {
     await dispatchCloudAction(
-      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 },
+      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 , invocationSource: "internal" },
       "webhook.kuaidi100",
       { packageId: pkgId, state: "pickup_failed" },
     );
@@ -483,12 +483,12 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
 
   // Stale Kuaidi100 webhooks arrive for cancelled package/taskId while pkg is in 'making' on w2
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 2000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 2000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", shippingCostFen: 600 },
   );
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 3000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 3000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed" },
   );
@@ -529,7 +529,7 @@ test("F04: sweepUnscheduledMpPickups retries transient Kuaidi100 scheduling erro
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F04" },
   );
@@ -603,7 +603,7 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F05" },
   );
@@ -628,7 +628,7 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
   );
   for (let i = 1; i <= 3; i++) {
     await dispatchCloudAction(
-      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 },
+      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 , invocationSource: "internal" },
       "webhook.kuaidi100",
       { packageId: pkgId, state: "pickup_failed" },
     );
@@ -718,7 +718,7 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
     { productId: readyStockProductId, receiverAddrId: addrId, qty: 1 },
   );
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F06" },
   );
@@ -772,7 +772,7 @@ test("F07: weaver.setAcceptingOrders never clears server-imposed 7-day timeout s
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ord1 as any).data.order._id, wxTransactionId: "WX_F07_1" },
   );

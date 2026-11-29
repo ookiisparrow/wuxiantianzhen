@@ -5,8 +5,10 @@ declare function Page(opts: Record<string, any>): void;
 
 Page({
   _timer: null as any,
+  _busy: false,
 
   data: {
+    submitting: false,
     isActiveVolunteer: false,
     points: 0,
     examAnswers: {
@@ -37,12 +39,20 @@ Page({
   },
 
   async onPassOnboardingExam() {
-    const vol = await callBuyerCloud("volunteer.passExam", { answers: this.data.examAnswers });
-    this.setData({
-      isActiveVolunteer: vol.status === "active",
-      points: vol.points ?? 10,
-    });
-    wx.showToast({ title: "5题找茬满分 · 荣任陪审员！", icon: "success" });
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const vol = await callBuyerCloud("volunteer.passExam", { answers: this.data.examAnswers });
+      this.setData({
+        isActiveVolunteer: vol.status === "active",
+        points: vol.points ?? 10,
+      });
+      wx.showToast({ title: "5题找茬满分 · 荣任陪审员！", icon: "success" });
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   onInputReviewId(e: any) {
@@ -85,22 +95,29 @@ Page({
   },
 
   async onSubmitVote() {
-    if (!this.data.card) return;
+    if (this._busy || !this.data.card) return;
     const dwellMs = Date.now() - this.data.cardOpenedAt;
     if (!this.data.minDwellReady || dwellMs < 2000) {
       wx.showToast({ title: "请先看完正侧两张照片再提交", icon: "none" });
       return;
     }
-    const res = await callBuyerCloud("volunteer.vote", {
-      reviewId: this.data.card._id,
-      score: this.data.selectedScore,
-      tags: this.data.selectedTags,
-      dwellMs,
-    });
-    this.setData({
-      card: null,
-      points: this.data.points + 2,
-    });
-    wx.showToast({ title: `投票已收录（状态：${res.reviewStatus}）`, icon: "success" });
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const res = await callBuyerCloud("volunteer.vote", {
+        reviewId: this.data.card._id,
+        score: this.data.selectedScore,
+        tags: this.data.selectedTags,
+        dwellMs,
+      });
+      this.setData({
+        card: null,
+        points: this.data.points + 2,
+      });
+      wx.showToast({ title: `投票已收录（状态：${res.reviewStatus}）`, icon: "success" });
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 });

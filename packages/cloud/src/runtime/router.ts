@@ -105,6 +105,21 @@ import {
   submitWeeklyYarnClaim,
 } from "../services/supplyAndPayout.ts";
 import { recordAdminAudit, verifyAdminJwt } from "./adminJwt.ts";
+import {
+  allowEmptyString,
+  optionalBoolean,
+  optionalFiniteNumber,
+  optionalInt,
+  optionalPositiveInt,
+  optionalString,
+  optionalStringArray,
+  requireBoolean,
+  requireFiniteNumber,
+  requireInt,
+  requirePlainObject,
+  requirePositiveInt,
+  requireString,
+} from "./parse.ts";
 
 export interface WebhookSecretsConfig {
   wxpayPlatformPublicKeyPem?: string;
@@ -122,6 +137,7 @@ export interface CloudRequestContext {
   adminJwtSecret: string;
   adminToken?: string;
   webhookSecrets?: WebhookSecretsConfig;
+  wxpayMchId?: string;
   nowUtcMs?: number;
 }
 
@@ -174,6 +190,16 @@ async function getServerSkeinRedeemUnitFen(db: DbAdapter): Promise<Fen> {
     : DEFAULT_SKEIN_REDEEM_UNIT_FEN;
 }
 
+async function getServerWxPayMchId(db: DbAdapter, envMchId?: string): Promise<string> {
+  const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, "payment");
+  const raw = cfg?.mchId ?? (cfg?.value as Record<string, unknown> | undefined)?.mchId;
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  if (typeof envMchId === "string" && envMchId.trim().length > 0) return envMchId.trim();
+  return "MCH_DEFAULT";
+}
+
+const FAKE_ADDRESS_LABELS = new Set(["默认收件人", "默认收货人", "默认详细地址", "默认收货地址"]);
+
 async function upsertUserAddress(
   db: DbAdapter,
   params: {
@@ -183,24 +209,34 @@ async function upsertUserAddress(
     nowUtcMs: number;
   },
 ): Promise<AddressDoc> {
-  const addrId = params.payload.addressId
-    ? String(params.payload.addressId)
-    : `addr_${newUserId().slice(4)}`;
+  const addrId = optionalString(params.payload.addressId, "addressId") ?? `addr_${newUserId().slice(4)}`;
   const existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, addrId);
   if (existing && existing.ownerUserId !== params.ownerUserId) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "无权修改他人地址");
+  }
+  const contactName = requireString(params.payload.contactName, "contactName");
+  const contactPhone = requireString(params.payload.contactPhone, "contactPhone");
+  const province = requireString(params.payload.province, "province");
+  const city = requireString(params.payload.city, "city");
+  const district = requireString(params.payload.district, "district");
+  const detail = requireString(params.payload.detail, "detail");
+  if (FAKE_ADDRESS_LABELS.has(contactName) || FAKE_ADDRESS_LABELS.has(detail)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写真实收货人姓名与详细地址");
+  }
+  if (!/^1\d{10}$/.test(contactPhone)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写有效的 11 位收件手机号");
   }
   const doc: AddressDoc = {
     _id: addrId,
     ownerUserId: params.ownerUserId,
     type: params.type,
-    contactName: String(params.payload.contactName ?? "默认收件人").trim(),
-    contactPhone: String(params.payload.contactPhone ?? "13800000000").trim(),
-    province: String(params.payload.province ?? "浙江省").trim(),
-    city: String(params.payload.city ?? "杭州市").trim(),
-    district: String(params.payload.district ?? "西湖区").trim(),
-    detail: String(params.payload.detail ?? "默认详细地址").trim(),
-    isDefault: Boolean(params.payload.isDefault ?? true),
+    contactName,
+    contactPhone,
+    province,
+    city,
+    district,
+    detail,
+    isDefault: optionalBoolean(params.payload.isDefault, "isDefault") ?? true,
     createdAt: existing?.createdAt ?? params.nowUtcMs,
     updatedAt: params.nowUtcMs,
   };
@@ -228,10 +264,10 @@ export async function dispatchCloudAction(
         const res = await loginOrMergeUser(ctx.db, {
           app: ctx.app,
           openid: ctx.openid,
-          phone: payload.phone,
+          phone: optionalString(payload.phone, "phone"),
           // Never trust client-supplied unionid; only accept server-verified ctx.unionid
           unionid: ctx.unionid,
-          nickname: payload.nickname,
+          nickname: optionalString(payload.nickname, "nickname"),
           allowOpenidRebind: false,
           nowUtcMs: now,
         });
@@ -292,10 +328,14 @@ export async function dispatchCloudAction(
       }
       case "weaver.respondOffer": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const decision = requireString(payload.decision, "decision");
+        if (decision !== "accept" && decision !== "reject") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 decision 必须为 accept 或 reject");
+        }
         const res = await respondDispatchOffer(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId: requireString(payload.packageId, "packageId"),
           weaverId: u._id,
-          action: payload.decision === "accept" ? "accept" : "reject",
+          action: decision,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -303,9 +343,9 @@ export async function dispatchCloudAction(
       case "weaver.getHeadPattern": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await getHeadPatternForWeaver(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId: requireString(payload.packageId, "packageId"),
           weaverId: u._id,
-          skuCode: payload.skuCode ? String(payload.skuCode) : undefined,
+          skuCode: optionalString(payload.skuCode, "skuCode"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -313,9 +353,9 @@ export async function dispatchCloudAction(
       case "weaver.getPatternSignedUrl": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const head = await getHeadPatternForWeaver(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId: requireString(payload.packageId, "packageId"),
           weaverId: u._id,
-          skuCode: payload.skuCode ? String(payload.skuCode) : undefined,
+          skuCode: optionalString(payload.skuCode, "skuCode"),
           nowUtcMs: now,
         });
         const signedUrls: Record<string, string> = {};
@@ -340,7 +380,7 @@ export async function dispatchCloudAction(
       case "weaver.releaseOrder": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await releaseMakingOrderVoluntarily(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId: requireString(payload.packageId, "packageId"),
           weaverId: u._id,
           nowUtcMs: now,
         });
@@ -348,28 +388,37 @@ export async function dispatchCloudAction(
       }
       case "weaver.submitFinishedWork": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const packageId = requireString(payload.packageId, "packageId");
+        const slotsObj = requirePlainObject(payload.photoSlots, "photoSlots");
+        const photoSlots = {
+          frontOnScaleCard: requireString(slotsObj.frontOnScaleCard, "photoSlots.frontOnScaleCard"),
+          sidePlumpness: requireString(slotsObj.sidePlumpness, "photoSlots.sidePlumpness"),
+        };
+        const bagStickerCode = optionalString(payload.bagStickerCode, "bagStickerCode");
+        const sealedPhotoFileId = optionalString(payload.sealedPhotoFileId, "sealedPhotoFileId");
+        const pickupWindow = optionalString(payload.pickupWindow, "pickupWindow");
+        const trackingNo = optionalString(payload.selfDropoffTrackingNo, "selfDropoffTrackingNo");
+        const imageHashes = optionalStringArray(payload.imageHashes, "imageHashes");
         const mediaIds = [
-          ...(Object.values(payload.photoSlots ?? {}) as string[]),
-          ...(payload.sealedPhotoFileId ? [String(payload.sealedPhotoFileId)] : []),
+          photoSlots.frontOnScaleCard,
+          photoSlots.sidePlumpness,
+          ...(sealedPhotoFileId ? [sealedPhotoFileId] : []),
         ];
         for (const fid of mediaIds) {
-          if (fid) {
-            await ctx.ports.contentSec.submitImageCheckAsync({
-              openid: ctx.openid ?? "",
-              mediaUrl: fid,
-              scene: 2,
-            });
-          }
+          await ctx.ports.contentSec.submitImageCheckAsync({
+            openid: ctx.openid ?? "",
+            mediaUrl: fid,
+            scene: 2,
+          });
         }
-        const trackingNo = payload.selfDropoffTrackingNo ? String(payload.selfDropoffTrackingNo).trim() : undefined;
         const res = await submitFinishedWork(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId,
           weaverId: u._id,
-          photoSlots: payload.photoSlots,
-          imageHashes: payload.imageHashes ?? [],
-          bagStickerCode: payload.bagStickerCode,
-          sealedPhotoFileId: payload.sealedPhotoFileId,
-          pickupWindow: payload.pickupWindow,
+          photoSlots,
+          imageHashes,
+          bagStickerCode,
+          sealedPhotoFileId,
+          pickupWindow,
           selfDropoffTrackingNo: trackingNo,
           standardSelfShipReimbFen:
             u.shippingMode === "self_dropoff" && trackingNo ? DEFAULT_SELF_SHIP_REIMB_FEN : undefined,
@@ -380,25 +429,26 @@ export async function dispatchCloudAction(
       }
       case "weaver.sealAndSubmit": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const sealedFileId = String(payload.sealedPhotoFileId);
-        if (sealedFileId) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            openid: ctx.openid ?? "",
-            mediaUrl: sealedFileId,
-            scene: 2,
-          });
-        }
-        const trackingNo = payload.selfDropoffTrackingNo ? String(payload.selfDropoffTrackingNo).trim() : undefined;
+        const packageId = requireString(payload.packageId, "packageId");
+        const bagStickerCode = requireString(payload.bagStickerCode, "bagStickerCode");
+        const sealedFileId = requireString(payload.sealedPhotoFileId, "sealedPhotoFileId");
+        await ctx.ports.contentSec.submitImageCheckAsync({
+          openid: ctx.openid ?? "",
+          mediaUrl: sealedFileId,
+          scene: 2,
+        });
+        const trackingNo = optionalString(payload.selfDropoffTrackingNo, "selfDropoffTrackingNo");
+        const pickupWindow = optionalString(payload.pickupWindow, "pickupWindow");
         // Standard self-ship subsidy is strictly determined server-side — never trust client Fen!
         const serverReimbFen =
           u.shippingMode === "self_dropoff" && trackingNo ? DEFAULT_SELF_SHIP_REIMB_FEN : undefined;
 
         const res = await sealAndSubmitShipment(ctx.db, {
-          packageId: String(payload.packageId),
+          packageId,
           weaverId: u._id,
-          bagStickerCode: String(payload.bagStickerCode),
+          bagStickerCode,
           sealedPhotoFileId: sealedFileId,
-          pickupWindow: payload.pickupWindow,
+          pickupWindow,
           selfDropoffTrackingNo: trackingNo,
           standardSelfShipReimbFen: serverReimbFen,
           logisticsPort: ctx.ports.logistics,
@@ -422,8 +472,8 @@ export async function dispatchCloudAction(
         const skeinRedeemUnitFen = await getServerSkeinRedeemUnitFen(ctx.db);
         const res = await submitWeeklyYarnClaim(ctx.db, {
           weaverId: u._id,
-          sendAddrId: String(payload.sendAddrId),
-          items: payload.items ?? [],
+          sendAddrId: requireString(payload.sendAddrId, "sendAddrId"),
+          items: Array.isArray(payload.items) ? payload.items : [],
           shippingFeeFen: DEFAULT_YARN_SHIP_FEE_FEN,
           skeinRedeemUnitFen,
           nowUtcMs: now,
@@ -435,7 +485,7 @@ export async function dispatchCloudAction(
       case "weaver.cancelYarnClaim": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await cancelWeeklyYarnClaim(ctx.db, {
-          claimId: String(payload.claimId),
+          claimId: requireString(payload.claimId, "claimId"),
           weaverId: u._id,
           nowUtcMs: now,
         });
@@ -444,35 +494,31 @@ export async function dispatchCloudAction(
       case "weaver.confirmYarnReceived": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await confirmYarnClaimReceived(ctx.db, {
-          claimId: String(payload.claimId),
+          claimId: requireString(payload.claimId, "claimId"),
           weaverId: u._id,
-          confirmPhotoFileId: payload.confirmPhotoFileId,
+          confirmPhotoFileId: optionalString(payload.confirmPhotoFileId, "confirmPhotoFileId"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "weaver.funnelStep1": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const photoIds: string[] = Array.isArray(payload.portfolioPhotoFileIds)
-          ? payload.portfolioPhotoFileIds.map(String)
-          : [];
+        const photoIds = optionalStringArray(payload.portfolioPhotoFileIds, "portfolioPhotoFileIds");
         for (const fid of photoIds) {
-          if (fid) {
-            await ctx.ports.contentSec.submitImageCheckAsync({
-              openid: ctx.openid ?? "",
-              mediaUrl: fid,
-              scene: 2,
-            });
-          }
+          await ctx.ports.contentSec.submitImageCheckAsync({
+            openid: ctx.openid ?? "",
+            mediaUrl: fid,
+            scene: 2,
+          });
         }
         const activeRegions = await getServerRecruitRegions(ctx.db);
         const res = await submitFunnelEntryStep1(ctx.db, {
           userId: u._id,
-          province: String(payload.province),
-          city: String(payload.city),
+          province: requireString(payload.province, "province"),
+          city: requireString(payload.city, "city"),
           activeRecruitRegions: activeRegions,
-          ageConfirmed: payload.ageConfirmed !== undefined ? Boolean(payload.ageConfirmed) : true,
-          quizCorrectCount: Number(payload.quizCorrectCount),
+          ageConfirmed: optionalBoolean(payload.ageConfirmed, "ageConfirmed") ?? true,
+          quizCorrectCount: requireInt(payload.quizCorrectCount, "quizCorrectCount"),
           portfolioPhotoFileIds: photoIds,
           nowUtcMs: now,
         });
@@ -491,8 +537,8 @@ export async function dispatchCloudAction(
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await signContractAndApproveWeaver(ctx.db, {
           userId: u._id,
-          contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
-          dailyCapacityMin: payload.dailyCapacityMin !== undefined ? Number(payload.dailyCapacityMin) : undefined,
+          contractVersion: optionalString(payload.contractVersion, "contractVersion"),
+          dailyCapacityMin: optionalPositiveInt(payload.dailyCapacityMin, "dailyCapacityMin"),
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -508,9 +554,9 @@ export async function dispatchCloudAction(
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const res = await setWeaverOrderAcceptance(ctx.db, {
           weaverId: u._id,
-          acceptingOrders: Boolean(payload.acceptingOrders),
-          pauseUntil: payload.pauseUntil !== undefined ? Number(payload.pauseUntil) : undefined,
-          restDays: payload.restDays,
+          acceptingOrders: requireBoolean(payload.acceptingOrders, "acceptingOrders"),
+          pauseUntil: optionalInt(payload.pauseUntil, "pauseUntil"),
+          restDays: payload.restDays !== undefined ? optionalStringArray(payload.restDays, "restDays") : undefined,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -526,19 +572,18 @@ export async function dispatchCloudAction(
       }
       case "weaver.submitTicket": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const photoIds: string[] = Array.isArray(payload.photoFileIds) ? payload.photoFileIds.map(String) : [];
+        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds");
+        const content = requireString(payload.content, "content");
         for (const fid of photoIds) {
-          if (fid) {
-            await ctx.ports.contentSec.submitImageCheckAsync({
-              openid: ctx.openid ?? "",
-              mediaUrl: fid,
-              scene: 2,
-            });
-          }
+          await ctx.ports.contentSec.submitImageCheckAsync({
+            openid: ctx.openid ?? "",
+            mediaUrl: fid,
+            scene: 2,
+          });
         }
         const safeText = await ctx.ports.contentSec.checkTextSafe({
           openid: ctx.openid ?? "",
-          content: String(payload.content ?? ""),
+          content,
         });
         if (!safeText.pass) {
           throw new AppError(ERROR_CODES.VALIDATION_ERROR, "反馈内容包含违规敏感信息");
@@ -547,8 +592,8 @@ export async function dispatchCloudAction(
           userId: u._id,
           role: "weaver",
           type: payload.type ?? "other",
-          relatedId: payload.relatedId,
-          content: String(payload.content ?? ""),
+          relatedId: optionalString(payload.relatedId, "relatedId"),
+          content,
           photoFileIds: photoIds,
           nowUtcMs: now,
         });
@@ -576,17 +621,17 @@ export async function dispatchCloudAction(
       }
       case "volunteer.getCard": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const card = await getBlindReviewCardForVolunteer(ctx.db, String(payload.reviewId), u._id);
+        const card = await getBlindReviewCardForVolunteer(ctx.db, requireString(payload.reviewId, "reviewId"), u._id);
         return { ok: true, data: card };
       }
       case "volunteer.vote": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
         const res = await castVolunteerVote(ctx.db, {
-          reviewId: String(payload.reviewId),
+          reviewId: requireString(payload.reviewId, "reviewId"),
           volunteerUserId: u._id,
-          score: Number(payload.score),
-          tags: payload.tags,
-          dwellMs: Number(payload.dwellMs),
+          score: requireInt(payload.score, "score"),
+          tags: payload.tags !== undefined ? optionalStringArray(payload.tags, "tags") : undefined,
+          dwellMs: requireFiniteNumber(payload.dwellMs, "dwellMs"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -618,22 +663,23 @@ export async function dispatchCloudAction(
       case "buyer.checkSellability": {
         const u = ctx.openid && ctx.app ? await requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : null;
         const res = await checkProductSellability(ctx.db, {
-          productId: String(payload.productId),
+          productId: requireString(payload.productId, "productId"),
           buyerUserId: u?._id,
-          qty: Number(payload.qty ?? 1),
+          qty: optionalPositiveInt(payload.qty, "qty") ?? 1,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "buyer.createOrder": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
+        const serverMchId = await getServerWxPayMchId(ctx.db, ctx.wxpayMchId);
         const res = await createMpBuyerOrder(ctx.db, {
           buyerUserId: u._id,
-          productId: String(payload.productId),
-          receiverAddrId: String(payload.receiverAddrId),
-          qty: Number(payload.qty ?? 1),
-          referrerCreatorId: payload.referrerCreatorId,
-          mchId: String(payload.mchId ?? "MCH_DEFAULT"),
+          productId: requireString(payload.productId, "productId"),
+          receiverAddrId: requireString(payload.receiverAddrId, "receiverAddrId"),
+          qty: optionalPositiveInt(payload.qty, "qty") ?? 1,
+          referrerCreatorId: optionalString(payload.referrerCreatorId, "referrerCreatorId"),
+          mchId: serverMchId,
           nowUtcMs: now,
         });
         const prepay = await ctx.ports.payment.createJsapiPrepay({
@@ -648,9 +694,9 @@ export async function dispatchCloudAction(
       case "buyer.requestRefund": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
         const res = await requestMpBuyerRefund(ctx.db, {
-          orderId: String(payload.orderId),
+          orderId: requireString(payload.orderId, "orderId"),
           buyerUserId: u._id,
-          reason: String(payload.reason ?? ""),
+          reason: allowEmptyString(payload.reason, "reason", ""),
           trigger: payload.trigger,
           paymentPort: ctx.ports.payment,
           nowUtcMs: now,
@@ -661,26 +707,25 @@ export async function dispatchCloudAction(
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
         const res = await subscribeProductRestockReminder(ctx.db, {
           userId: u._id,
-          productId: String(payload.productId),
+          productId: requireString(payload.productId, "productId"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "buyer.submitTicket": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const photoIds: string[] = Array.isArray(payload.photoFileIds) ? payload.photoFileIds.map(String) : [];
+        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds");
+        const content = requireString(payload.content, "content");
         for (const fid of photoIds) {
-          if (fid) {
-            await ctx.ports.contentSec.submitImageCheckAsync({
-              openid: ctx.openid ?? "",
-              mediaUrl: fid,
-              scene: 2,
-            });
-          }
+          await ctx.ports.contentSec.submitImageCheckAsync({
+            openid: ctx.openid ?? "",
+            mediaUrl: fid,
+            scene: 2,
+          });
         }
         const safeText = await ctx.ports.contentSec.checkTextSafe({
           openid: ctx.openid ?? "",
-          content: String(payload.content ?? ""),
+          content,
         });
         if (!safeText.pass) {
           throw new AppError(ERROR_CODES.VALIDATION_ERROR, "反馈内容包含违规敏感信息");
@@ -689,8 +734,8 @@ export async function dispatchCloudAction(
           userId: u._id,
           role: "buyer",
           type: payload.type ?? "after_sale",
-          relatedId: payload.relatedId,
-          content: String(payload.content ?? ""),
+          relatedId: optionalString(payload.relatedId, "relatedId"),
+          content,
           photoFileIds: photoIds,
           nowUtcMs: now,
         });
@@ -766,26 +811,26 @@ export async function dispatchCloudAction(
             shareWeight: weights[st._id] ?? Math.floor(100 / Math.max(1, styles.length)),
             availableReadyStock: stockBySku.get(st._id) ?? 0,
           })),
-          { nowUtcMs: now, horizonDays: Number(payload.horizonDays ?? 5) },
+          { nowUtcMs: now, horizonDays: optionalPositiveInt(payload.horizonDays, "horizonDays") ?? 5 },
         );
         return { ok: true, data: plan };
       }
       case "admin.previewDouyinCsv": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await previewDouyinImport(ctx.db, {
-          orderRows: payload.orderRows ?? [],
-          refundRows: payload.refundRows,
-          confirmZeroRefundsToday: Boolean(payload.confirmZeroRefundsToday),
+          orderRows: Array.isArray(payload.orderRows) ? payload.orderRows : [],
+          refundRows: Array.isArray(payload.refundRows) ? payload.refundRows : undefined,
+          confirmZeroRefundsToday: optionalBoolean(payload.confirmZeroRefundsToday, "confirmZeroRefundsToday") ?? false,
         });
         return { ok: true, data: res };
       }
       case "admin.commitDouyinCsv": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await commitDouyinImport(ctx.db, {
-          orderRows: payload.orderRows ?? [],
-          refundRows: payload.refundRows,
-          confirmZeroRefundsToday: Boolean(payload.confirmZeroRefundsToday),
-          dispatchableAtMs: Number(payload.dispatchableAtMs ?? now),
+          orderRows: Array.isArray(payload.orderRows) ? payload.orderRows : [],
+          refundRows: Array.isArray(payload.refundRows) ? payload.refundRows : undefined,
+          confirmZeroRefundsToday: optionalBoolean(payload.confirmZeroRefundsToday, "confirmZeroRefundsToday") ?? false,
+          dispatchableAtMs: optionalInt(payload.dispatchableAtMs, "dispatchableAtMs") ?? now,
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -799,7 +844,7 @@ export async function dispatchCloudAction(
       case "admin.exportSupplierYarnCsv": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await exportSupplierCsvAndMarkDispatched(ctx.db, {
-          weekKey: String(payload.weekKey),
+          weekKey: requireString(payload.weekKey, "weekKey"),
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -825,11 +870,12 @@ export async function dispatchCloudAction(
       }
       case "admin.confirmBankPayoutPaid": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await confirmSettlementBatchPaid(ctx.db, String(payload.batchId), now);
+        const batchId = requireString(payload.batchId, "batchId");
+        const res = await confirmSettlementBatchPaid(ctx.db, batchId, now);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "confirmBankPayoutPaid",
-          targetId: String(payload.batchId),
+          targetId: batchId,
           summary: `确认结款批次汇出完成：${res.paidPayees} 人 / ${res.settledPackages} 包`,
           nowUtcMs: now,
         });
@@ -838,9 +884,9 @@ export async function dispatchCloudAction(
       case "admin.resolveRefund": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await resolvePendingRefundByAdmin(ctx.db, {
-          refundId: String(payload.refundId),
+          refundId: requireString(payload.refundId, "refundId"),
           adminUserId: adm.sub,
-          approve: Boolean(payload.approve),
+          approve: requireBoolean(payload.approve, "approve"),
           paymentPort: ctx.ports.payment,
           nowUtcMs: now,
         });
@@ -848,7 +894,7 @@ export async function dispatchCloudAction(
       }
       case "admin.funnelPassPortfolio": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const fId = recruitFunnelId(String(payload.userId));
+        const fId = recruitFunnelId(requireString(payload.userId, "userId"));
         const reviews = await ctx.db.findWhere<PhotoReviewDoc>(
           COLLECTIONS.PHOTO_REVIEWS,
           { scene: "funnel_portfolio", targetId: fId },
@@ -874,10 +920,10 @@ export async function dispatchCloudAction(
       case "admin.funnelApproveContract": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await signContractAndApproveWeaver(ctx.db, {
-          userId: String(payload.userId),
-          weaverNo: payload.weaverNo ? String(payload.weaverNo) : undefined,
-          contractVersion: payload.contractVersion ? String(payload.contractVersion) : undefined,
-          dailyCapacityMin: Number(payload.dailyCapacityMin ?? 240),
+          userId: requireString(payload.userId, "userId"),
+          weaverNo: optionalString(payload.weaverNo, "weaverNo"),
+          contractVersion: optionalString(payload.contractVersion, "contractVersion"),
+          dailyCapacityMin: optionalPositiveInt(payload.dailyCapacityMin, "dailyCapacityMin") ?? 240,
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -891,10 +937,15 @@ export async function dispatchCloudAction(
       }
       case "admin.promoteWeaverPool": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const pool = payload.pool === "live" ? "live" : "mp";
+        const userId = requireString(payload.userId, "userId");
+        const poolRaw = requireString(payload.pool, "pool");
+        if (poolRaw !== "live" && poolRaw !== "mp") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 pool 必须为 live 或 mp");
+        }
+        const pool = poolRaw;
         const upd = await ctx.db.atomicUpdate<UserDoc>(
           COLLECTIONS.USERS,
-          String(payload.userId),
+          userId,
           (u) => u.funnelStage === "approved",
           (u) => ({ ...u, pool, updatedAt: now }),
         );
@@ -913,9 +964,9 @@ export async function dispatchCloudAction(
       case "admin.funnelSampleInspect": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await recordPhysicalSampleInspection(ctx.db, {
-          userId: String(payload.userId),
-          trackingNo: String(payload.trackingNo),
-          passed: Boolean(payload.passed),
+          userId: requireString(payload.userId, "userId"),
+          trackingNo: requireString(payload.trackingNo, "trackingNo"),
+          passed: requireBoolean(payload.passed, "passed"),
           shippingModeConfirmed: payload.shippingModeConfirmed,
           nowUtcMs: now,
         });
@@ -924,7 +975,7 @@ export async function dispatchCloudAction(
       case "admin.funnelReleaseWaitCapacity": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await releaseWaitCapacityToContract(ctx.db, {
-          userId: String(payload.userId),
+          userId: requireString(payload.userId, "userId"),
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -938,22 +989,23 @@ export async function dispatchCloudAction(
       }
       case "admin.funnelPassTrialPhotos": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await passTrialPhotosToSampleInspect(ctx.db, String(payload.userId), now);
+        const res = await passTrialPhotosToSampleInspect(ctx.db, requireString(payload.userId, "userId"), now);
         return { ok: true, data: res };
       }
       case "admin.arbitratePhotoReview": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const reviewId = requireString(payload.reviewId, "reviewId");
         const res = await adminArbitratePhotoReview(ctx.db, {
-          reviewId: String(payload.reviewId),
+          reviewId,
           adminUserId: adm.sub,
-          approve: Boolean(payload.approve),
+          approve: requireBoolean(payload.approve, "approve"),
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "arbitratePhotoReview",
-          targetId: String(payload.reviewId),
-          summary: `10秒仲裁审照单 ${payload.reviewId} -> ${res.reviewStatus}`,
+          targetId: reviewId,
+          summary: `10秒仲裁审照单 ${reviewId} -> ${res.reviewStatus}`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -1034,23 +1086,28 @@ export async function dispatchCloudAction(
       }
       case "admin.generateBagStickers": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const weaverId = requireString(payload.weaverId, "weaverId");
+        const batchId = requireString(payload.batchId, "batchId");
+        const codes = optionalStringArray(payload.codes, "codes");
         const res = await generateBagStickerBatch(ctx.db, {
-          weaverId: String(payload.weaverId),
-          batchId: String(payload.batchId),
-          codes: payload.codes ?? [],
+          weaverId,
+          batchId,
+          codes,
         });
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "generateBagStickers",
-          targetId: String(payload.batchId),
-          summary: `为织女 ${payload.weaverId} 生成封袋贴纸批次 ${payload.batchId} (${res.createdCount} 张)`,
+          targetId: batchId,
+          summary: `为织女 ${weaverId} 生成封袋贴纸批次 ${batchId} (${res.createdCount} 张)`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "admin.setConfig": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertSystemConfig(ctx.db, String(payload.key), payload.value ?? {}, adm.sub, now);
+        const key = requireString(payload.key, "key");
+        const value = requirePlainObject(payload.value, "value");
+        const res = await upsertSystemConfig(ctx.db, key, value, adm.sub, now);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "setConfig",
@@ -1062,22 +1119,23 @@ export async function dispatchCloudAction(
       }
       case "admin.getConfig": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await getSystemConfig(ctx.db, String(payload.key));
+        const res = await getSystemConfig(ctx.db, requireString(payload.key, "key"));
         return { ok: true, data: res };
       }
       case "admin.reassignManualHold": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const targetWeaverId = optionalString(payload.targetWeaverId, "targetWeaverId");
         const res = await reassignManualHoldPackage(ctx.db, {
-          packageId: String(payload.packageId),
-          targetWeaverId: payload.targetWeaverId ? String(payload.targetWeaverId) : undefined,
+          packageId: requireString(payload.packageId, "packageId"),
+          targetWeaverId,
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "reassignManualHold",
           targetId: res.package._id,
-          summary: payload.targetWeaverId
-            ? `异常包裹 ${res.package._id} 定向改派给织女 ${payload.targetWeaverId}`
+          summary: targetWeaverId
+            ? `异常包裹 ${res.package._id} 定向改派给织女 ${targetWeaverId}`
             : `异常包裹 ${res.package._id} 重置回公共派单池`,
           nowUtcMs: now,
         });
@@ -1087,7 +1145,7 @@ export async function dispatchCloudAction(
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await listTickets(ctx.db, {
           status: payload.status,
-          userId: payload.userId,
+          userId: optionalString(payload.userId, "userId"),
           role: payload.role,
         });
         return { ok: true, data: res };
@@ -1095,9 +1153,9 @@ export async function dispatchCloudAction(
       case "admin.resolveTicket": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await replyAndResolveTicket(ctx.db, {
-          ticketId: String(payload.ticketId),
+          ticketId: requireString(payload.ticketId, "ticketId"),
           handlerId: adm.sub,
-          reply: String(payload.reply ?? ""),
+          reply: allowEmptyString(payload.reply, "reply", ""),
           nextStatus: payload.nextStatus,
           nowUtcMs: now,
         });
@@ -1140,20 +1198,27 @@ export async function dispatchCloudAction(
       // ---------------- WEBHOOKS ----------------
       case "webhook.wxpay": {
         assertNotMiniProgramClient(ctx);
-        let orderId = payload.orderId ? String(payload.orderId) : "";
-        let wxTransactionId = payload.wxTransactionId ? String(payload.wxTransactionId) : "";
-
-        if (
-          ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ||
-          ctx.webhookSecrets?.wxpayApiV3Key ||
+        const isTrustedInternal = ctx.invocationSource === "internal";
+        const mustVerify =
+          !isTrustedInternal ||
+          Boolean(ctx.webhookSecrets?.wxpayPlatformPublicKeyPem) ||
+          Boolean(ctx.webhookSecrets?.wxpayApiV3Key) ||
           payload.rawBody !== undefined ||
-          payload.headers !== undefined
-        ) {
+          payload.headers !== undefined;
+
+        let orderId: string;
+        let wxTransactionId: string;
+        if (mustVerify) {
+          const pubPem = ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ?? "";
+          const apiV3Key = ctx.webhookSecrets?.wxpayApiV3Key ?? "";
+          if (!pubPem || !apiV3Key) {
+            throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调验签密钥未配置，拒绝未验签请求");
+          }
           const decrypted = verifyAndDecryptWxPayV3Notification({
             headers: (payload.headers as Record<string, string | undefined>) ?? {},
-            rawBody: String(payload.rawBody ?? ""),
-            platformPublicKeyPem: ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ?? "",
-            apiV3Key: ctx.webhookSecrets?.wxpayApiV3Key ?? "",
+            rawBody: typeof payload.rawBody === "string" ? payload.rawBody : "",
+            platformPublicKeyPem: pubPem,
+            apiV3Key,
             nowUtcMs: now,
           });
           if (decrypted.trade_state && decrypted.trade_state !== "SUCCESS") {
@@ -1161,6 +1226,9 @@ export async function dispatchCloudAction(
           }
           orderId = decrypted.out_trade_no.replace(/^WXTZ_/, "");
           wxTransactionId = decrypted.transaction_id;
+        } else {
+          orderId = requireString(payload.orderId, "orderId");
+          wxTransactionId = requireString(payload.wxTransactionId, "wxTransactionId");
         }
 
         const res = await handleWxPaySuccessWebhook(ctx.db, {
@@ -1172,8 +1240,19 @@ export async function dispatchCloudAction(
       }
       case "webhook.kuaidi100": {
         assertNotMiniProgramClient(ctx);
-        let effectivePayload = payload;
-        if (ctx.webhookSecrets?.kuaidi100Salt || payload.sign !== undefined || payload.paramRaw !== undefined) {
+        const isTrustedInternal = ctx.invocationSource === "internal";
+        const mustVerify =
+          !isTrustedInternal ||
+          Boolean(ctx.webhookSecrets?.kuaidi100Salt) ||
+          payload.sign !== undefined ||
+          payload.paramRaw !== undefined;
+
+        let effectivePayload: Record<string, unknown>;
+        if (mustVerify) {
+          const salt = ctx.webhookSecrets?.kuaidi100Salt ?? "";
+          if (!salt) {
+            throw new AppError(ERROR_CODES.FORBIDDEN, "快递100回调验签盐值未配置，拒绝未验签请求");
+          }
           const paramRaw =
             typeof payload.paramRaw === "string"
               ? payload.paramRaw
@@ -1182,24 +1261,28 @@ export async function dispatchCloudAction(
                 : "";
           verifyKuaidi100Signature({
             paramRaw,
-            sign: String(payload.sign ?? ""),
-            salt: ctx.webhookSecrets?.kuaidi100Salt ?? "",
+            sign: typeof payload.sign === "string" ? payload.sign : "",
+            salt,
           });
           try {
-            const parsed = JSON.parse(paramRaw) as Record<string, any>;
-            effectivePayload = { ...payload, ...parsed };
-          } catch {
+            const parsed = JSON.parse(paramRaw) as unknown;
+            // STRICT: NEVER merge unverified top-level payload fields into the signed body!
+            effectivePayload = requirePlainObject(parsed, "param");
+          } catch (err) {
+            if (err instanceof AppError) throw err;
             throw new AppError(ERROR_CODES.FORBIDDEN, "快递100回调报文 param 非法 JSON");
           }
+        } else {
+          effectivePayload = payload;
         }
+
         const res = await handleKuaidi100Webhook(ctx.db, {
-          packageId: effectivePayload.packageId ? String(effectivePayload.packageId) : undefined,
-          taskId: effectivePayload.taskId ? String(effectivePayload.taskId) : undefined,
-          state: effectivePayload.state,
-          trackingNo: effectivePayload.trackingNo ? String(effectivePayload.trackingNo) : undefined,
-          carrierCode: effectivePayload.carrierCode ? String(effectivePayload.carrierCode) : undefined,
-          shippingCostFen:
-            effectivePayload.shippingCostFen !== undefined ? Number(effectivePayload.shippingCostFen) : undefined,
+          packageId: optionalString(effectivePayload.packageId, "packageId"),
+          taskId: optionalString(effectivePayload.taskId, "taskId"),
+          state: requireString(effectivePayload.state, "state"),
+          trackingNo: optionalString(effectivePayload.trackingNo, "trackingNo"),
+          carrierCode: optionalString(effectivePayload.carrierCode, "carrierCode"),
+          shippingCostFen: optionalFiniteNumber(effectivePayload.shippingCostFen, "shippingCostFen"),
           logisticsPort: ctx.ports.logistics,
           nowUtcMs: now,
         });

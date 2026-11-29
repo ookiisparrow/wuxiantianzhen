@@ -1,8 +1,11 @@
 <view class="order-page">
   <view wx:if="{{productId}}" class="card">
     <view class="sec-title">🧾 结算款式：{{productId}}</view>
+    <view class="btn-ghost" bindtap="onChooseWechatAddress">
+      {{receiverAddrId ? ('📍 已选收货地址：' + province + city + detail) : '+ 选择微信收货地址'}}
+    </view>
     <view class="sec-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
-    <view class="btn-primary pay-btn" bindtap="onPayOrder">微信支付立即下单</view>
+    <view class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : '微信支付立即下单'}}</view>
   </view>
 
   <view wx:if="{{currentOrderId}}" class="card">

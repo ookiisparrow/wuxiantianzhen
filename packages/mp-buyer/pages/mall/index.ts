@@ -1,6 +1,7 @@
 import { callBuyerCloud, fenToYuanText } from "../../utils/cloud";
 
 declare const wx: any;
+declare function getApp(): any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
@@ -48,6 +49,11 @@ Page({
       wx.showToast({ title: "已为您登记手艺人空档到货提醒", icon: "none" });
       return;
     }
-    wx.navigateTo({ url: `/pages/order/index?productId=${encodeURIComponent(id)}` });
+    const app = typeof getApp === "function" ? getApp() : null;
+    if (app?.globalData) {
+      app.globalData.pendingCheckoutProductId = String(id);
+    }
+    // `pages/order/index` is a tabBar page; WeChat rejects `wx.navigateTo` on tabBar routes.
+    wx.switchTab({ url: "/pages/order/index" });
   },
 });

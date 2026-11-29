@@ -39,6 +39,7 @@ export function createCloudMainHandler(deps: {
   ports?: ExternalPorts;
   adminJwtSecret?: string;
   webhookSecrets?: WebhookSecretsConfig;
+  wxpayMchId?: string;
   appByAppId?: Record<string, MiniProgramApp>;
 }) {
   deps.wxCloud.init({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV });
@@ -65,9 +66,10 @@ export function createCloudMainHandler(deps: {
         : "http_gateway";
 
     const adminJwtSecret = deps.adminJwtSecret ?? process.env.WXTZ_ADMIN_JWT_SECRET ?? "";
+    const wxpayMchId = deps.wxpayMchId ?? process.env.WXTZ_WXPAY_MCH_ID;
     const webhookSecrets: WebhookSecretsConfig | undefined =
       deps.webhookSecrets ??
-      (process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM || process.env.WXTZ_KD100_SALT
+      (process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM || process.env.WXTZ_WXPAY_API_V3_KEY || process.env.WXTZ_KD100_SALT
         ? {
             wxpayPlatformPublicKeyPem: process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM,
             wxpayApiV3Key: process.env.WXTZ_WXPAY_API_V3_KEY,
@@ -86,6 +88,7 @@ export function createCloudMainHandler(deps: {
         adminJwtSecret,
         adminToken: event?.adminToken,
         webhookSecrets,
+        wxpayMchId,
       },
       resolvedAction,
       (event?.payload as Record<string, any>) ?? {},

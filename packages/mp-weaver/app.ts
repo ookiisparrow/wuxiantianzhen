@@ -2,12 +2,20 @@
 declare const wx: any;
 declare function App(opts: Record<string, unknown>): void;
 
+function isWeChatDevelopEnv(): boolean {
+  try {
+    return wx?.getAccountInfoSync?.()?.miniProgram?.envVersion === "develop";
+  } catch {
+    return false;
+  }
+}
+
 App({
   globalData: {
     cloudEnvId: "", // Leave empty to bind default CloudBase env configured in WeChat DevTools
-    // Local Mac full-stack dev switch (`npm run dev:local`). Set `enabled: false` before deploying to CloudBase.
+    // Local Mac full-stack dev switch (`npm run dev:local`). Only activated automatically in WeChat DevTools (`envVersion === "develop"`).
     localDev: {
-      enabled: true,
+      enabled: false,
       apiUrl: "http://127.0.0.1:3880/wxtz-api",
       openid: "oid_w_live_01", // Seeded primary weaver WV-JZH-001; switch to oid_w_mp_02 to test 2nd weaver
     },
@@ -21,6 +29,7 @@ App({
   },
 
   onLaunch() {
+    this.globalData.localDev.enabled = isWeChatDevelopEnv();
     if (!this.globalData.localDev.enabled && wx.cloud) {
       wx.cloud.init({
         traceUser: true,

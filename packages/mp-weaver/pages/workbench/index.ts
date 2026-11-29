@@ -4,8 +4,11 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
+  _busy: false,
+
   data: {
     loading: false,
+    submitting: false,
     weaverNo: "",
     payableYuan: "0.00",
     redeemableSkeins: 0,
@@ -38,11 +41,19 @@ Page({
   },
 
   async onRespondOffer(e: any) {
-    const { id, decision } = e.currentTarget.dataset;
-    await accumulateWeaverSubscribeQuota();
-    await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
-    wx.showToast({ title: decision === "accept" ? "已接单入列" : "已婉拒改派", icon: "success" });
-    this.refreshDashboard();
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const { id, decision } = e.currentTarget.dataset;
+      await accumulateWeaverSubscribeQuota();
+      await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
+      wx.showToast({ title: decision === "accept" ? "已接单入列" : "已婉拒改派", icon: "success" });
+      await this.refreshDashboard();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   onOpenHeadPattern(e: any) {
@@ -58,15 +69,23 @@ Page({
   },
 
   async onVoluntaryRelease(e: any) {
+    if (this._busy) return;
     const { id } = e.currentTarget.dataset;
     wx.showModal({
       title: "接单 12 小时内无责转单",
       content: "确认释放该包裹让系统改派给其他空档织女吗？不扣信用分。",
       success: async (m: any) => {
-        if (!m.confirm) return;
-        await callWeaverCloud("weaver.releaseOrder", { packageId: id });
-        wx.showToast({ title: "已无责释放", icon: "success" });
-        this.refreshDashboard();
+        if (!m.confirm || this._busy) return;
+        this._busy = true;
+        this.setData({ submitting: true });
+        try {
+          await callWeaverCloud("weaver.releaseOrder", { packageId: id });
+          wx.showToast({ title: "已无责释放", icon: "success" });
+          await this.refreshDashboard();
+        } finally {
+          this._busy = false;
+          this.setData({ submitting: false });
+        }
       },
     });
   },

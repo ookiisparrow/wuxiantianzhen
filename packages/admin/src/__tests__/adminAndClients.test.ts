@@ -261,12 +261,27 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   const pages: Record<string, any> = {};
   let loadingKey = "";
   let activeOpenid = "oid_b_r18";
+  const sharedGlobalData: Record<string, any> = {};
+  let lastSwitchedTab = "";
   (globalThis as any).Page = (opts: any) => {
     pages[loadingKey] = opts;
   };
-  (globalThis as any).getApp = () => ({ globalData: {} });
+  (globalThis as any).getApp = () => ({ globalData: sharedGlobalData });
   (globalThis as any).wx = {
     showToast() {},
+    switchTab(opts: any) {
+      lastSwitchedTab = opts?.url || "";
+    },
+    chooseAddress(opts: any) {
+      opts?.success?.({
+        userName: "陈真实",
+        telNumber: "13918181818",
+        provinceName: "浙江省",
+        cityName: "杭州市",
+        countyName: "西湖区",
+        detailInfo: "文三路 88 号 2 栋",
+      });
+    },
     requestPayment(opts: any) {
       if (opts?.success) opts.success();
     },
@@ -291,7 +306,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   loadingKey = "yarn";
   await import("../../../mp-weaver/pages/yarn/index.ts");
 
-  // 1. Mall page displays on-sale catalog & availableReadyUnits = 2
+  // 1. Mall page displays on-sale catalog & jumps to tabBar order page via switchTab (never navigateTo)
   const mall = {
     ...pages.mall,
     data: structuredClone(pages.mall.data),
@@ -300,13 +315,18 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   await mall.loadCatalog();
   assert.equal(mall.data.products.length, 1);
   assert.equal(mall.data.products[0].availableUnits, 2);
+  mall.onBuyProduct({ currentTarget: { dataset: { id: "prod_ready_1", sellable: true } } });
+  assert.equal(lastSwitchedTab, "/pages/order/index");
+  assert.equal(sharedGlobalData.pendingCheckoutProductId, "prod_ready_1");
 
-  // 2. Order page auto-creates buyer address and places order cleanly
+  // 2. Order page picks up pendingCheckoutProductId in onShow, chooses real WeChat address, and places order cleanly
   const ordPage = {
     ...pages.order,
-    data: { ...structuredClone(pages.order.data), productId: "prod_ready_1" },
+    data: structuredClone(pages.order.data),
     setData(p: any) { Object.assign(this.data, p); },
   };
+  ordPage.onShow();
+  assert.equal(ordPage.data.productId, "prod_ready_1");
   await ordPage.onPayOrder();
   assert.ok(ordPage.data.currentOrderId.startsWith("ord_"));
   assert.equal(ordPage.data.orderStatus, "paid_waiting_dispatch");
@@ -430,4 +450,110 @@ test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request a
   assert.equal(paidCalled, true);
   assert.equal(requests[2].url, "http://127.0.0.1:3880/__dev/simulate-wxpay");
   assert.equal(requests[2].data.orderId, "ord_local_test_1");
+});
+
+test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty address checkout, and prevent double-tap duplicate orders", async () => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(".") && !path.extname(specifier) && context.parentURL) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const candidateTs = path.resolve(parentDir, `${specifier}.ts`);
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  // #17: Both app.ts files MUST default localDev.enabled to false and enable ONLY when envVersion === 'develop'
+  const apps: Record<string, any> = {};
+  let appKey = "";
+  let envVersion = "release";
+  let cloudInitCount = 0;
+  (globalThis as any).App = (opts: any) => {
+    apps[appKey] = opts;
+  };
+  (globalThis as any).wx = {
+    getAccountInfoSync: () => ({ miniProgram: { envVersion } }),
+    cloud: {
+      init() {
+        cloudInitCount++;
+      },
+    },
+  };
+
+  appKey = "buyer";
+  await import(`../../../mp-buyer/app.ts?t=${Date.now()}`);
+  appKey = "weaver";
+  await import(`../../../mp-weaver/app.ts?t=${Date.now()}`);
+
+  assert.equal(apps.buyer.globalData.localDev.enabled, false);
+  assert.equal(apps.weaver.globalData.localDev.enabled, false);
+
+  // In release mode: localDev stays disabled and wx.cloud.init runs
+  apps.buyer.onLaunch({});
+  apps.weaver.onLaunch();
+  assert.equal(apps.buyer.globalData.localDev.enabled, false);
+  assert.equal(apps.weaver.globalData.localDev.enabled, false);
+  assert.equal(cloudInitCount, 2);
+
+  // In develop mode: localDev enables
+  envVersion = "develop";
+  apps.buyer.onLaunch({});
+  apps.weaver.onLaunch();
+  assert.equal(apps.buyer.globalData.localDev.enabled, true);
+  assert.equal(apps.weaver.globalData.localDev.enabled, true);
+
+  // #15 & #16: Empty address without chooseAddress blocks order creation; concurrent double-tap fires only 1 createOrder
+  let orderPageDef: any;
+  let createOrderCalls = 0;
+  let releaseOrderPromise!: () => void;
+  (globalThis as any).Page = (opts: any) => {
+    orderPageDef = opts;
+  };
+  (globalThis as any).getApp = () => ({ globalData: {} });
+  (globalThis as any).wx = {
+    showToast() {},
+    requestPayment() {},
+    cloud: {
+      async callFunction({ data }: any) {
+        if (data.action === "auth.login") return { result: { ok: true, data: { user: { _id: "usr_b_dt" } } } };
+        if (data.action === "buyer.createOrder") {
+          createOrderCalls++;
+          await new Promise<void>((resolve) => {
+            releaseOrderPromise = resolve;
+          });
+          return { result: { ok: true, data: { order: { _id: "ord_dt_1" }, prepay: {} } } };
+        }
+        return { result: { ok: true, data: {} } };
+      },
+    },
+  };
+  await import(`../../../mp-buyer/pages/order/index.ts?t=${Date.now()}`);
+
+  // No address & no wx.chooseAddress -> must NOT create order
+  const noAddrPage = {
+    ...orderPageDef,
+    data: { ...structuredClone(orderPageDef.data), productId: "prod_1" },
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await noAddrPage.onPayOrder();
+  assert.equal(createOrderCalls, 0);
+
+  // With valid saved receiverAddrId, concurrent double-tap fires only 1 createOrder
+  const dtPage = {
+    ...orderPageDef,
+    data: { ...structuredClone(orderPageDef.data), productId: "prod_1", receiverAddrId: "addr_real_1" },
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  const p1 = dtPage.onPayOrder();
+  const p2 = dtPage.onPayOrder();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(createOrderCalls, 1, "Double-tap onPayOrder MUST NOT fire duplicate buyer.createOrder calls");
+  releaseOrderPromise();
+  await Promise.all([p1, p2]);
+  assert.equal(dtPage.data.submitting, false);
 });

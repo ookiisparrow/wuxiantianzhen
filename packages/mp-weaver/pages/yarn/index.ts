@@ -4,7 +4,10 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
+  _busy: false,
+
   data: {
+    submitting: false,
     redeemableSkeins: 0,
     minShipSkeins: 3,
     defaultSendAddrId: "",
@@ -60,15 +63,24 @@ Page({
   },
 
   async onSaveDraft() {
-    const items = this.data.colorList
-      .filter((r) => r.claimQty > 0)
-      .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
-    await callWeaverCloud("weaver.saveYarnDraft", { items });
-    wx.showToast({ title: "已记下所选颜色", icon: "success" });
-    await this.loadYarnState();
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const items = this.data.colorList
+        .filter((r) => r.claimQty > 0)
+        .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
+      await callWeaverCloud("weaver.saveYarnDraft", { items });
+      wx.showToast({ title: "已记下所选颜色", icon: "success" });
+      await this.loadYarnState();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   async onSubmitWeeklyClaim() {
+    if (this._busy) return;
     const items = this.data.colorList
       .filter((r) => r.claimQty > 0)
       .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
@@ -77,33 +89,56 @@ Page({
       await this.onSaveDraft();
       return;
     }
-    await accumulateWeaverSubscribeQuota();
-    let sendAddrId = this.data.defaultSendAddrId;
-    if (!sendAddrId) {
-      const saved = await callWeaverCloud("weaver.saveAddress", {
-        contactName: "默认收货人",
-        contactPhone: "13800000000",
-        province: "浙江省",
-        city: "杭州市",
-        district: "西湖区",
-        detail: "默认收货地址",
-        isDefault: true,
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      await accumulateWeaverSubscribeQuota();
+      let sendAddrId = this.data.defaultSendAddrId;
+      if (!sendAddrId) {
+        if (wx.chooseAddress) {
+          const chosen: any = await new Promise((resolve, reject) => {
+            wx.chooseAddress({ success: resolve, fail: reject });
+          });
+          const saved = await callWeaverCloud("weaver.saveAddress", {
+            contactName: String(chosen.userName || "").trim(),
+            contactPhone: String(chosen.telNumber || "").trim(),
+            province: String(chosen.provinceName || "").trim(),
+            city: String(chosen.cityName || "").trim(),
+            district: String(chosen.countyName || "").trim(),
+            detail: String(chosen.detailInfo || "").trim(),
+            isDefault: true,
+          });
+          sendAddrId = saved._id;
+          this.setData({ defaultSendAddrId: sendAddrId });
+        } else {
+          wx.showToast({ title: "请先完善真实收货地址再领线", icon: "none" });
+          return;
+        }
+      }
+      await callWeaverCloud("weaver.submitYarnClaim", {
+        sendAddrId,
+        items,
       });
-      sendAddrId = saved._id;
-      this.setData({ defaultSendAddrId: sendAddrId });
+      wx.showToast({ title: "提交成功，满三团免费寄出", icon: "success" });
+      await this.loadYarnState();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
     }
-    await callWeaverCloud("weaver.submitYarnClaim", {
-      sendAddrId,
-      items,
-    });
-    wx.showToast({ title: "提交成功，满三团免费寄出", icon: "success" });
-    await this.loadYarnState();
   },
 
   async onConfirmReceived(e: any) {
-    const { id } = e.currentTarget.dataset;
-    await callWeaverCloud("weaver.confirmYarnReceived", { claimId: id });
-    wx.showToast({ title: "已确认收到毛线", icon: "success" });
-    await this.loadYarnState();
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const { id } = e.currentTarget.dataset;
+      await callWeaverCloud("weaver.confirmYarnReceived", { claimId: id });
+      wx.showToast({ title: "已确认收到毛线", icon: "success" });
+      await this.loadYarnState();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 });

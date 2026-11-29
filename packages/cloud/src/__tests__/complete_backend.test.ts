@@ -321,7 +321,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
   const ord1Id = (ord1Res as any).data.order._id as string;
 
   const pay1 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: ord1Id, wxTransactionId: "WX_KD_001" },
   );
@@ -388,7 +388,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
 
   // Real webhook.kuaidi100 picked_up -> moves to shipped, posts ship_fee ledger once, smooths speedFactor (1.0*0.9 + 1.3*0.1 = 1.03)
   const pickedWh = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tShip + 60_000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tShip + 60_000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     {
       taskId: `kd100_${pkg1Id}`,
@@ -404,7 +404,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
 
   // Duplicate picked_up delivery is idempotent
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tShip + 65_000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tShip + 65_000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { taskId: `kd100_${pkg1Id}`, state: "picked_up", trackingNo: "ZT9000111", shippingCostFen: 650 },
   );
@@ -421,7 +421,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
   // webhook.kuaidi100 signed -> sets 7d settleEligibleAt & marks OrderDoc fulfilled
   const tSign = tShip + DAY_MS;
   const signedWh = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign , invocationSource: "internal" },
     "webhook.kuaidi100",
     { taskId: `kd100_${pkg1Id}`, state: "signed" },
   );
@@ -440,7 +440,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
   );
   const ord2Id = (ord2Res as any).data.order._id as string;
   const pay2 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 200 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 200 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: ord2Id, wxTransactionId: "WX_KD_002" },
   );
@@ -466,7 +466,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
 
   // Fail 1 & Fail 2 auto-retry and stay in pickup_scheduled / ready_to_ship
   const f1 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3700_000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3700_000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkg2Id, state: "pickup_failed" },
   );
@@ -474,7 +474,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
   assert.equal((f1 as any).data.shipmentStatus, "pickup_scheduled");
 
   const f2 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3800_000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3800_000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkg2Id, state: "pickup_failed" },
   );
@@ -483,7 +483,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
 
   // Fail 3 (> 2 retries) cancels shipment & escalates package to manual_hold
   const f3 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3900_000 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSign + 3900_000 , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkg2Id, state: "pickup_failed" },
   );
@@ -875,7 +875,7 @@ test("4. Tickets, restock watch, order-acceptance toggle, and zero-deposit weave
     { productId, receiverAddrId: (addrRes as any).data._id, qty: 1 },
   );
   const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 800 },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 800 , invocationSource: "internal" },
     "webhook.wxpay",
     { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_EXIT_1" },
   );
@@ -900,7 +900,7 @@ test("4. Tickets, restock watch, order-acceptance toggle, and zero-deposit weave
   );
   const tSigned = t0 + DAY_MS;
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned , invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed", trackingNo: "ZT_EXIT_1" },
   );

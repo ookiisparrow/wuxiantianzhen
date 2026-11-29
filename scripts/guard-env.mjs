@@ -32,6 +32,15 @@ function scanFile(filePath) {
       hits.push({ file: rel, label: rule.label, token: rule.token });
     }
   }
+  if (/^packages\/mp-(buyer|weaver)\/app\.ts$/.test(rel)) {
+    if (/localDev\s*:\s*\{[\s\S]*?enabled\s*:\s*true/.test(content)) {
+      hits.push({
+        file: rel,
+        label: "Hardcoded localDev.enabled: true in MiniProgram app.ts (must gate via envVersion === 'develop')",
+        token: "localDev.enabled: true",
+      });
+    }
+  }
 }
 
 function walk(target) {

@@ -4,7 +4,10 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
+  _busy: false,
+
   data: {
+    submitting: false,
     funnelStage: "apply_entry",
     province: "浙江省",
     city: "杭州市",
@@ -53,38 +56,62 @@ Page({
   },
 
   async onSubmitStep1() {
+    if (this._busy) return;
     if (this.data.portfolioPhotoFileIds.length < 3) {
       wx.showToast({ title: "请上传至少 3 张历史钩织作品照", icon: "none" });
       return;
     }
-    const res = await callWeaverCloud("weaver.funnelStep1", {
-      province: this.data.province,
-      city: this.data.city,
-      ageConfirmed: this.data.ageConfirmed,
-      quizCorrectCount: this.data.quizCorrectCount,
-      portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
-    });
-    wx.showToast({
-      title: res.passedQuizAndRegion ? "初筛提交成功！" : res.reason || "暂未通过",
-      icon: "none",
-    });
-    this.syncStage();
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const res = await callWeaverCloud("weaver.funnelStep1", {
+        province: this.data.province,
+        city: this.data.city,
+        ageConfirmed: this.data.ageConfirmed,
+        quizCorrectCount: this.data.quizCorrectCount,
+        portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
+      });
+      wx.showToast({
+        title: res.passedQuizAndRegion ? "初筛提交成功！" : res.reason || "暂未通过",
+        icon: "none",
+      });
+      await this.syncStage();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   async onUnlockExamSample() {
-    const res = await callWeaverCloud("weaver.unlockExamSample", {});
-    this.setData({
-      funnelStage: res.stage,
-      examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01",
-    });
-    wx.showToast({ title: "已解锁非售卖考级小样", icon: "success" });
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const res = await callWeaverCloud("weaver.unlockExamSample", {});
+      this.setData({
+        funnelStage: res.stage,
+        examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01",
+      });
+      wx.showToast({ title: "已解锁非售卖考级小样", icon: "success" });
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   async onSignContract() {
-    const res = await callWeaverCloud("weaver.signContract", {
-      contractVersion: this.data.contractVersion,
-    });
-    this.setData({ funnelStage: res.funnelStage || "approved" });
-    wx.showToast({ title: "已签约开通接单", icon: "success" });
+    if (this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      const res = await callWeaverCloud("weaver.signContract", {
+        contractVersion: this.data.contractVersion,
+      });
+      this.setData({ funnelStage: res.funnelStage || "approved" });
+      wx.showToast({ title: "已签约开通接单", icon: "success" });
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 });

@@ -4,7 +4,10 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 Page({
+  _busy: false,
+
   data: {
+    submitting: false,
     packageId: "",
     status: "making", // 'making' | 'awaiting_seal'
     reviewMode: "required", // 'required' | 'sampled' | 'skip'
@@ -53,6 +56,7 @@ Page({
   },
 
   async onSubmitBareWorkOrMerged() {
+    if (this._busy) return;
     const {
       packageId,
       reviewMode,
@@ -73,37 +77,52 @@ Page({
       return;
     }
 
-    await accumulateWeaverSubscribeQuota();
-    await callWeaverCloud("weaver.submitFinishedWork", {
-      packageId,
-      photoSlots: { frontOnScaleCard, sidePlumpness },
-      bagStickerCode: reviewMode === "skip" ? bagStickerCode : undefined,
-      sealedPhotoFileId: reviewMode === "skip" ? sealedPhotoFileId : undefined,
-      pickupWindow,
-      selfDropoffTrackingNo: reviewMode === "skip" && selfDropoffTrackingNo ? selfDropoffTrackingNo : undefined,
-    });
-    wx.showToast({
-      title: reviewMode === "skip" ? "免审封袋直通待发！" : "已送审（2h极速通道）",
-      icon: "success",
-    });
-    setTimeout(() => wx.navigateBack(), 900);
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      await accumulateWeaverSubscribeQuota();
+      await callWeaverCloud("weaver.submitFinishedWork", {
+        packageId,
+        photoSlots: { frontOnScaleCard, sidePlumpness },
+        bagStickerCode: reviewMode === "skip" ? bagStickerCode : undefined,
+        sealedPhotoFileId: reviewMode === "skip" ? sealedPhotoFileId : undefined,
+        pickupWindow,
+        selfDropoffTrackingNo: reviewMode === "skip" && selfDropoffTrackingNo ? selfDropoffTrackingNo : undefined,
+      });
+      wx.showToast({
+        title: reviewMode === "skip" ? "免审封袋直通待发！" : "已送审（2h极速通道）",
+        icon: "success",
+      });
+      setTimeout(() => wx.navigateBack(), 900);
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   async onSealPostApproval() {
+    if (this._busy) return;
     const { packageId, bagStickerCode, sealedPhotoFileId, pickupWindow, selfDropoffTrackingNo } = this.data;
     if (!bagStickerCode || !sealedPhotoFileId) {
       wx.showToast({ title: "请扫八边封袋唯一码并上传封签照", icon: "none" });
       return;
     }
-    await accumulateWeaverSubscribeQuota();
-    await callWeaverCloud("weaver.sealAndSubmit", {
-      packageId,
-      bagStickerCode,
-      sealedPhotoFileId,
-      pickupWindow,
-      selfDropoffTrackingNo: selfDropoffTrackingNo || undefined,
-    });
-    wx.showToast({ title: "已进入待发货队列", icon: "success" });
-    setTimeout(() => wx.navigateBack(), 900);
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      await accumulateWeaverSubscribeQuota();
+      await callWeaverCloud("weaver.sealAndSubmit", {
+        packageId,
+        bagStickerCode,
+        sealedPhotoFileId,
+        pickupWindow,
+        selfDropoffTrackingNo: selfDropoffTrackingNo || undefined,
+      });
+      wx.showToast({ title: "已进入待发货队列", icon: "success" });
+      setTimeout(() => wx.navigateBack(), 900);
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 });
