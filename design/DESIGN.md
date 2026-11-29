@@ -4,7 +4,19 @@
 
 ## 1. 已保留的当前版本基线
 
-- **织女工作台原型 v9（领毛线 R3-02 设计规范精修最新基线）**：[weaver-workbench-v9.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v9.html)
+- **买家端商城与手作实况草稿 v1（ux-draft 对齐 30 条意图版）**：[buyer-mall-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-mall-prototype-v1.html)
+  - 6 屏完整可点闭环：商城首页区分「直播无利润引流专款（公开手工费/毛线池/包装运费/系统成本零毛利账单）」与常规毛利款（全端零「零抽佣/公益/慈善」误导表述），销售页内置消费者自选定制开关与非默认不可退勾选留痕，订单页提供双盲去身份手作实况时间轴与随袋工号完工日期纪念卡预览
+- **粉丝志愿者双盲快审草稿 v1（ux-draft 对齐 30 条意图版）**：[volunteer-review-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/volunteer-review-prototype-v1.html)
+  - 5 屏完整可点闭环：拦截手艺人账号互评，内置 5 道真次品找茬上岗测验；审照台精简为「正面刻度 + 侧面饱满」两张照，取消 8 秒生硬倒计时锁，改用正侧双图切换约 2 秒隐形防误触管控 + 零打字部位标签点选（自动联动手艺人端正误对比图）+ 5% 隐形校准样反馈与新品试玩/微瑕孤品福利兑换
+- **织女工作台原型 v10（全链路逻辑畅通与可用性收口基线）**：[weaver-workbench-v10.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v10.html)
+  - 基于双盲可用性审查与 2026-11-29 意图审定完成全路径收口（15 屏，手机框内 `15/15` 全可达零死锁，出货照精简为正面 + 侧面 2 张，新增特殊针法短视频讲解、部位对比图驳回、异地包装袋独立补领与工单语音录入）：
+  - **装袋约好取件即刻解锁下一单图解**：完成包装与预约上门（或提交自寄单号）后立即进入待取件池并解锁排队的下一单图解，释放晚间连续钩织产能，同时支持修改寄件方式或单号
+  - **全渠道寄件两页合一 + 候选单先看详情再接**：合并小程序单与抖店单寄件页，村镇自寄页显式展示收件人、电话与详细地址明文；接单页次级候选行改为「查看 ›」进详情确认用线后再接单，消除盲接与原地串单
+  - **新手包在途衔接 + 拍照返回不困人 + 领毛线防误触**：直连筛选 `v7` 新手首日态（支持白纸配尺子写编号临时接首单）；拍照页点返回后提供「继续拍下一张」主按钮且不清空已拍记录；排队单开放 12 小时免费退回抽屉；修复领毛线 2 团记 1 团回滚问题，补齐首屏下滑看 12 色提示、寄出前收货地址确认抽屉与在途收货二次确认；收入看板账目与未绑卡文案 100% 自洽
+- **织女筛选流程原型 v7（畅通闭环 + 免费新手包 + 全国静默分流基线）**：[weaver-funnel-prototype-v7.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-funnel-prototype-v7.html)
+  - 签约即免费安排寄送新手包（二维码包装袋、封口贴、纸卡片）并直跳 `weaver-workbench-v10.html?s=tab_offers&onboarding=new` 新手首日态
+  - 全国地区前台零拦截，仅在后台静默记录地区分流标签；把「有无接单经历」紧邻移至「接单截图」前并支持跳过截图，补齐拍照返回前进按钮、自寄明文收件地址、持久行内报错与完整合作约定阅读抽屉
+- **织女工作台原型 v9（领毛线 R3-02 设计规范精修对照基线）**：[weaver-workbench-v9.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v9.html)
   - 基于 3 轮线框比选胜出的 `R3-02`（[weaver-yarn-wireframes-r3.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-yarn-wireframes-r3.html)）按项目全套设计规范落版：
   - **极简单行顶卡 + 同位连点纯「+」按钮**：顶部卡片仅保留「你有 N 团免费毛线可领」单行标题（零副文案、零多余按钮），未选颜色行右侧采用 `44×44px` 无字纯 `+` 按钮，展开 `− N团 +` 后 `+` 键保持同一像素位方便拇指连点
   - **「满三团寄出」三段式绿色进度条动效主按钮**：底部主按钮初始为灰底「满三团寄出」，每加 1 团毛线以 `clip-path` 双层遮罩平滑推进 `1/3` → `2/3` → `3/3` 全绿（文字自动随绿底切换高对比度反白），满 3 团及超 3 团支持「确认寄出 X 团（留 Y 团下次领）」，1–2 团支持先记下颜色

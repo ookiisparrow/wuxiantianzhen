@@ -76,6 +76,13 @@ if (ctaBlocks && !/flex-shrink\s*:\s*0\b/i.test(ctaBlocks)) {
   );
 }
 
+const phoneBlocks = [...cssNoComments.matchAll(/\.phone\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+if (phoneBlocks && /translate(?:Y|3d)\([^)]*100%/i.test(cssNoComments) && !/overflow\s*:\s*clip\b/i.test(phoneBlocks)) {
+  failures.push(
+    "STATIC_PHONE_OVERFLOW_CLIP: '.phone' with off-screen bottom sheets (translateY(100%)) must declare 'overflow: clip' so programmatic focus() never scrolls #phoneRoot.scrollTop and clips the top half of the screen."
+  );
+}
+
 /* Rule 7 ("四不出现" Copy Leak Guard): scan weaver-facing UI surface only (exclude reviewer sidebar & reviewer script BEFORE stripping block comments) */
 const weaverFacingRaw = src
   .replace(/<!--[\s\S]*?-->/g, "")
@@ -292,6 +299,13 @@ for (const vp of viewports) {
     for (const s of SCREENS) {
       if (typeof jump === "function") jump(s.id, "instant");
       else if (typeof switchScreenFromRev === "function") switchScreenFromRev(s.id);
+      const phone = document.getElementById("phoneRoot");
+      if (phone) {
+        const pOv = Math.round(phone.scrollHeight - phone.clientHeight);
+        if (pOv > 0 || phone.scrollTop !== 0) {
+          overflows.push(\`\${vpLabel}:\${s.id}:phoneRoot(v=\${pOv},scrollTop=\${Math.round(phone.scrollTop)})\`);
+        }
+      }
       const scr = document.getElementById("screen");
       const vOv = Math.round(scr.scrollHeight - scr.clientHeight);
       const hOv = Math.round(scr.scrollWidth - scr.clientWidth);

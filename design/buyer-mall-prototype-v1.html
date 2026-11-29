@@ -1,0 +1,1489 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+<title>无限天真 · 买家端商城与手作实况原型 v1（ux-draft）</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #EAEDF2;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --wx-green-soft: #E9F9F0;
+    --focus-ring: #293B63;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --l0-bg: #FFFFFF;
+    --l0-line: rgba(17, 24, 39, 0.08);
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 6px 20px rgba(41, 59, 99, 0.07);
+    --l2-recess-bg: #EAEFF5;
+
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-enter: 190ms;
+    --dur-fade: 150ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  button, input, a, [role="tab"], [role="radio"], [role="checkbox"] {
+    touch-action: manipulation;
+  }
+  button, [role="tab"], [role="radio"], [role="checkbox"], .wx-top, .wx-tabbar {
+    -webkit-user-select: none; user-select: none;
+  }
+  button:focus-visible, input:focus-visible, a:focus-visible {
+    outline: 2px solid var(--focus-ring); outline-offset: 2px;
+  }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 667px;
+    background: var(--bg); color: var(--ink); border-radius: 46px;
+    box-shadow: 0 0 0 8px #1E222B, 0 0 0 9.5px rgba(255, 255, 255, 0.18), 0 24px 56px rgba(17, 24, 39, 0.20);
+    overflow: hidden; overflow: clip; position: relative;
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+
+  .wx-top { flex-shrink: 0; background: var(--l0-bg); border-bottom: 0.5px solid var(--l0-line); position: relative; z-index: 20; }
+  .wx-status {
+    height: 42px; padding: 12px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 104px; height: 24px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 9px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between; }
+  .wx-back {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    font-size: var(--font-sub); font-weight: 500; display: inline-flex; align-items: center; gap: 2px;
+    padding: 8px 6px 8px 0; min-height: 44px; min-width: 84px; cursor: pointer; font-family: inherit;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-back:active { opacity: 0.6; transform: translateX(-2px); }
+  .wx-back.hidden { visibility: hidden; pointer-events: none; }
+  .wx-title { font-size: var(--font-body); font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.82); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  @keyframes enterFwd  { from { opacity: 0; transform: translateX(8px); }  to { opacity: 1; transform: translateX(0); } }
+  @keyframes enterBack { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes fadeOnly  { from { opacity: 0; } to { opacity: 1; } }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .screen.dir-fwd  > * { animation: enterFwd var(--dur-enter) var(--ease-out) both; }
+    .screen.dir-back > * { animation: enterBack var(--dur-enter) var(--ease-out) both; }
+    .wx-native-sheet {
+      transform: translateY(100%);
+      transition: transform 160ms var(--ease-out);
+    }
+    .wx-sys-mask.open .wx-native-sheet {
+      transform: translateY(0);
+      transition: transform 230ms var(--ease-drawer);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .screen.dir-fwd > *, .screen.dir-back > * { animation: fadeOnly 110ms ease both; }
+    .wx-native-sheet { transform: none; transition: opacity 130ms ease; }
+  }
+
+  .screen {
+    flex: 1; min-height: 0; min-width: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    padding: 12px 16px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+
+  .bottom-bar {
+    flex-shrink: 0; background: var(--l0-bg);
+    border-top: 1px solid var(--l0-line);
+    padding: 8px 16px 6px; display: flex; align-items: center; gap: 10px;
+  }
+  .bottom-bar.hidden { display: none; }
+
+  .wx-tabbar {
+    flex-shrink: 0; height: 54px; background: #FFFFFF;
+    border-top: 0.5px solid rgba(17, 24, 39, 0.10);
+    display: flex; align-items: stretch; justify-content: space-around;
+    position: relative; z-index: 20;
+  }
+  .wx-tabbar.hidden { display: none; }
+  .tab-btn {
+    appearance: none; border: none; background: transparent; flex: 1; min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--ink-mid); font-size: var(--font-cap); font-weight: 500; font-family: inherit; cursor: pointer;
+    transition: color var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .tab-btn:active { transform: scale(0.96); }
+  .tab-btn.active { color: var(--brand); font-weight: 600; }
+  .tab-ico-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; }
+  .tab-badge {
+    position: absolute; top: -3px; right: -10px; min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 999px; background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-cap); font-weight: 600; line-height: 16px; text-align: center;
+    font-variant-numeric: tabular-nums; border: 1.5px solid #FFFFFF;
+  }
+
+  .home-bar { height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #FFFFFF; }
+  .home-bar span { width: 120px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  /* Components */
+  .brand-banner {
+    background: var(--brand); color: #FFFFFF; border-radius: 16px;
+    padding: 14px 15px; box-shadow: var(--l1-shadow); flex-shrink: 0;
+  }
+  .brand-kicker {
+    font-size: var(--font-cap); font-weight: 600; opacity: 0.82; letter-spacing: 0.02em;
+  }
+  .brand-headline {
+    margin: 4px 0 6px; font-size: var(--font-body); font-weight: 600; line-height: 1.35;
+  }
+  .brand-sub {
+    margin: 0; font-size: var(--font-cap); line-height: 1.45; color: rgba(255, 255, 255, 0.82);
+  }
+
+  .seg-bar {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    background: var(--l2-recess-bg); padding: 4px; border-radius: 12px; flex-shrink: 0;
+  }
+  .seg-btn {
+    appearance: none; border: none; border-radius: 9px; min-height: 44px; padding: 0 8px;
+    font-size: var(--font-desc); font-weight: 600; font-family: inherit; cursor: pointer;
+    background: transparent; color: var(--ink-mid);
+    transition: background-color var(--dur-fade) var(--ease-out), color var(--dur-fade) var(--ease-out);
+  }
+  .seg-btn.active { background: #FFFFFF; color: var(--brand); box-shadow: 0 1px 4px rgba(17, 24, 39, 0.08); }
+
+  .prod-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 12px; display: flex; gap: 12px; align-items: stretch; flex-shrink: 0;
+    box-shadow: 0 1px 4px rgba(17, 24, 39, 0.03);
+  }
+  .prod-card.featured {
+    border: 1.5px solid var(--brand-line); box-shadow: var(--l1-shadow);
+  }
+  .prod-thumb {
+    width: 88px; height: 88px; border-radius: 12px; background: var(--soft);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    border: 1px solid var(--line); position: relative; overflow: hidden;
+  }
+  .prod-body {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+  }
+  .prod-title {
+    font-size: var(--font-sub); font-weight: 600; color: var(--ink); line-height: 1.3;
+  }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 2px 7px; border-radius: 6px; font-size: var(--font-cap); font-weight: 600; white-space: nowrap;
+  }
+  .pill.brand { background: var(--brand-soft); color: var(--brand); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.neutral { background: var(--soft); color: var(--ink-mid); font-weight: 500; }
+
+  .prod-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .price-txt {
+    font-size: var(--font-h1); font-weight: 600; color: var(--brand); font-variant-numeric: tabular-nums;
+  }
+  .price-yen { font-size: var(--font-desc); margin-right: 1px; }
+  .mini-cta {
+    appearance: none; border: none; min-height: 44px; padding: 0 13px; border-radius: 10px;
+    background: var(--brand); color: #FFFFFF; font-size: var(--font-desc); font-weight: 600;
+    font-family: inherit; cursor: pointer; flex-shrink: 0;
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .mini-cta:active { transform: scale(0.96); }
+  .mini-cta.outline {
+    background: var(--brand-soft); color: var(--brand); border: 1px solid var(--brand-line);
+  }
+  .mini-cta.soldout {
+    background: var(--soft); color: var(--ink-mid); border: 1px solid var(--line-strong);
+  }
+
+  .volunteer-entry-card {
+    appearance: none; width: 100%; border: 1px solid var(--brand-line); background: var(--brand-soft);
+    border-radius: 13px; padding: 10px 13px; min-height: 50px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;
+    text-decoration: none; color: var(--ink); flex-shrink: 0;
+  }
+
+  .hero-art {
+    width: 100%; height: 158px; border-radius: 16px; background: #FFFFFF;
+    border: 1px solid var(--line); display: flex; align-items: center; justify-content: center;
+    position: relative; flex-shrink: 0; overflow: hidden;
+  }
+  .age-badge {
+    position: absolute; right: 10px; bottom: 10px;
+    padding: 3px 8px; border-radius: 999px; background: rgba(17, 24, 39, 0.72); color: #FFFFFF;
+    font-size: var(--font-cap); font-weight: 500;
+  }
+
+  .sec-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .sec-title {
+    font-size: var(--font-sub); font-weight: 600; color: var(--ink); margin: 0;
+  }
+
+  .cost-grid {
+    display: grid; grid-template-columns: 1fr auto; gap: 6px 10px;
+    font-size: var(--font-desc); padding-top: 4px; border-top: 1px dashed var(--line-strong);
+    font-variant-numeric: tabular-nums;
+  }
+  .cost-k { color: var(--ink-mid); }
+  .cost-v { font-weight: 600; color: var(--ink); text-align: right; }
+
+  .opt-row {
+    appearance: none; width: 100%; border: 1.5px solid var(--line); background: var(--bg);
+    border-radius: 12px; padding: 10px 12px; min-height: 48px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;
+    transition: border-color var(--dur-fade) var(--ease-out), background-color var(--dur-fade) var(--ease-out);
+  }
+  .opt-row.selected { border-color: var(--brand); background: var(--brand-soft); }
+  .radio-dot {
+    width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--line-strong); flex-shrink: 0; position: relative;
+  }
+  .selected .radio-dot { border-color: var(--brand); background: var(--brand); }
+  .selected .radio-dot::after {
+    content: ""; position: absolute; left: 6px; top: 3px; width: 5px; height: 9px;
+    border: solid #FFFFFF; border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+
+  .big-input {
+    width: 100%; height: 46px; padding: 0 12px; border-radius: 10px;
+    border: 1.5px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    font-size: var(--font-body); font-family: inherit; outline: none;
+  }
+  .big-input:focus { border-color: var(--brand); }
+
+  .consent-box {
+    appearance: none; width: 100%; border: 1.5px solid var(--warn-line); background: var(--warn-soft);
+    border-radius: 12px; padding: 10px 12px; min-height: 52px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: flex-start; gap: 10px; text-align: left; color: var(--ink);
+  }
+  .consent-box.err { border-color: var(--bad); background: var(--bad-soft); }
+  .chk-sq {
+    width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--warn); background: #FFFFFF;
+    flex-shrink: 0; margin-top: 2px; display: inline-flex; align-items: center; justify-content: center; color: #FFFFFF;
+  }
+  .chk-sq.on { background: var(--brand); border-color: var(--brand); }
+
+  .screen-cta {
+    appearance: none; border: none; width: 100%; min-height: 48px; height: 48px; flex-shrink: 0;
+    border-radius: 12px; background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-body); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    box-shadow: 0 4px 12px rgba(41, 59, 99, 0.20);
+    transition: transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .screen-cta:active:not(:disabled) { transform: scale(0.97); opacity: 0.92; }
+  .screen-cta.wx-cta { background: var(--wx-green-btn); box-shadow: 0 4px 14px rgba(20, 128, 72, 0.22); }
+  .screen-cta.danger-cta { background: var(--bad); box-shadow: 0 4px 12px rgba(196, 54, 38, 0.20); }
+
+  .ghost-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    width: 100%; min-height: 46px; flex-shrink: 0; border-radius: 12px;
+    font-size: var(--font-sub); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  .ghost-btn:active { transform: scale(0.98); }
+
+  .link-row-btn {
+    appearance: none; border: none; background: transparent; padding: 6px 0; min-height: 44px;
+    display: flex; align-items: center; justify-content: space-between; width: 100%;
+    font-size: var(--font-desc); font-weight: 600; color: var(--brand); font-family: inherit; cursor: pointer;
+  }
+
+  /* Timeline & Craft Card (#25) */
+  .tl-list { display: flex; flex-direction: column; gap: 0; padding-left: 4px; }
+  .tl-item {
+    display: grid; grid-template-columns: 20px 1fr; gap: 10px; position: relative; padding-bottom: 12px;
+  }
+  .tl-item:last-child { padding-bottom: 0; }
+  .tl-item:not(:last-child)::before {
+    content: ""; position: absolute; left: 8.5px; top: 18px; bottom: 0; width: 1.5px; background: var(--line-strong);
+  }
+  .tl-item.done:not(:last-child)::before { background: var(--ok); }
+  .tl-dot {
+    width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--line-strong); background: #FFFFFF;
+    margin-top: 2px; position: relative; z-index: 2;
+  }
+  .tl-item.done .tl-dot { border-color: var(--ok); background: var(--ok); }
+  .tl-item.cur .tl-dot { border-color: var(--brand); background: var(--brand); box-shadow: 0 0 0 3px rgba(41, 59, 99, 0.16); }
+  .tl-title { font-size: var(--font-sub); font-weight: 600; color: var(--ink); line-height: 1.3; }
+  .tl-desc { font-size: var(--font-desc); color: var(--ink-mid); line-height: 1.4; margin-top: 2px; }
+  .tl-time { font-size: var(--font-cap); color: var(--ink-sub); font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+  .craft-keepsake {
+    background: linear-gradient(180deg, #FAF8F4 0%, #F3EFE6 100%);
+    border: 1px solid #DFD7C8; border-radius: 14px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 6px; position: relative;
+  }
+  .keepsake-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; color: #5C4F3A; border-bottom: 1px dashed #D5CBB8; padding-bottom: 6px;
+  }
+  .keepsake-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: var(--font-desc); color: #3D3426;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .inline-err {
+    padding: 8px 10px; border-radius: 9px; background: var(--bad-soft); border: 1px solid var(--bad-line);
+    color: var(--bad); font-size: var(--font-desc); font-weight: 500; line-height: 1.35;
+  }
+
+  /* Masks & Bottom Sheets */
+  .wx-sys-mask {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.52);
+    overflow: hidden; overflow: clip;
+    display: flex; align-items: flex-end; justify-content: center; z-index: 40;
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 160ms var(--ease-out), visibility 0s linear 160ms;
+  }
+  .wx-sys-mask.open {
+    visibility: visible; opacity: 1; pointer-events: auto;
+    transition: opacity 160ms var(--ease-out), visibility 0s;
+  }
+  .wx-native-sheet {
+    width: 100%; max-height: 84%; overflow-y: auto; overscroll-behavior: contain;
+    background: #FFFFFF; border-radius: 18px 18px 0 0; padding: 16px 18px 24px; color: var(--ink);
+  }
+  .wx-sheet-title { font-size: var(--font-body); font-weight: 600; margin: 0 0 10px; }
+  .wx-btn-pair { display: flex; gap: 10px; margin-top: 14px; }
+  .wx-btn-deny, .wx-btn-allow {
+    appearance: none; border: none; flex: 1; min-height: 46px; border-radius: 10px;
+    font-size: var(--font-body); font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+  .wx-btn-deny { background: #F2F3F5; color: var(--ink); }
+  .wx-btn-allow { background: var(--wx-green-btn); color: #FFFFFF; }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 82px; transform: translateX(-50%) translateY(8px);
+    background: rgba(17, 24, 39, 0.90); color: #FFFFFF; padding: 8px 16px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; opacity: 0; pointer-events: none; white-space: nowrap; z-index: 55;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Reviewer Sidebar */
+  .reviewer {
+    width: 344px; height: min(812px, calc(100vh - 32px));
+    background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px;
+    box-shadow: 0 2px 12px rgba(17, 24, 39, 0.05); display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+  }
+  .rev-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .rev-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+  .ver-links { display: flex; gap: 4px; flex-wrap: wrap; }
+  .v-link {
+    font-size: 11px; font-weight: 600; color: var(--brand); text-decoration: none;
+    padding: 3px 7px; border-radius: 6px; background: var(--brand-soft); border: 1px solid var(--brand-line);
+  }
+  .rev-note {
+    margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-mid);
+    padding: 8px 9px; border-radius: 9px; background: var(--soft);
+  }
+  .rev-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .rev-btn {
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-mid);
+    padding: 6px 8px; border-radius: 8px; font-size: 12px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; text-align: left; min-height: 36px;
+  }
+  .rev-btn.active { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); font-weight: 600; }
+  .rev-sim-row { display: flex; flex-wrap: wrap; gap: 5px; }
+  .rev-sim {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink-mid);
+    padding: 5px 8px; border-radius: 7px; font-size: 11px; font-weight: 500; cursor: pointer; font-family: inherit;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .rev-btn:not(.active):hover, .rev-sim:hover { border-color: var(--brand); color: var(--brand); }
+    .v-link:hover { opacity: 0.85; }
+  }
+  @media (max-width: 780px) {
+    .stage { flex-direction: column; height: auto; min-height: 100vh; overflow-y: auto; padding: 12px 10px 20px; }
+    .phone { width: min(375px, calc(100vw - 24px)); height: 760px; }
+    .reviewer { width: min(375px, calc(100vw - 24px)); height: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div id="phoneRoot" class="phone">
+    <header class="wx-top">
+      <div class="wx-status">
+        <span>9:41</span>
+        <div class="wx-notch" aria-hidden="true"></div>
+        <span>5G 100%</span>
+      </div>
+      <div class="wx-nav">
+        <button id="btnBack" class="wx-back hidden" type="button" onclick="goBack()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>返回</span>
+        </button>
+        <div id="navTitle" class="wx-title">无限天真</div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg>
+          <span class="wx-cap-div"></span>
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <main id="screen" class="screen" tabindex="-1"></main>
+
+    <div id="bottomBar" class="bottom-bar hidden"></div>
+
+    <nav id="tabBar" class="wx-tabbar" role="tablist" aria-label="买家底部导航"></nav>
+    <div class="home-bar" aria-hidden="true"><span></span></div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <!-- 3-Tier Quality Standard Sheet (#26) -->
+    <div id="qualitySheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('qualitySheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="手作三级质量分级标准">
+        <h2 class="wx-sheet-title">手作三级质量分级标准（v2026.11）</h2>
+        <div style="display:flex;flex-direction:column;gap:10px;font-size:var(--font-desc);line-height:1.5;color:var(--ink-mid);margin-bottom:14px;">
+          <div style="padding:10px 12px;border-radius:11px;background:var(--ok-soft);border:1px solid var(--ok-line);color:var(--ink);">
+            <strong style="color:var(--ok);">A 级 · 合格直发标准</strong><br/>
+            五官对称端正、塞棉圆润饱满不漏白、收口紧实藏线干净；纯手工钩织存在 1 至 2 毫米自然手感微差属正常现象。
+          </div>
+          <div style="padding:10px 12px;border-radius:11px;background:var(--warn-soft);border:1px solid var(--warn-line);color:var(--ink);">
+            <strong style="color:var(--warn);">B 级 · 微瑕不出正价单</strong><br/>
+            轻微针目疏密不均或尺寸偏差 3 至 4 毫米，盲审拦截不发正价买家，仅作志愿者积分孤品兑换。
+          </div>
+          <div style="padding:10px 12px;border-radius:11px;background:var(--bad-soft);border:1px solid var(--bad-line);color:var(--ink);">
+            <strong style="color:var(--bad);">C 级 · 质量瑕疵全额包退</strong><br/>
+            明显歪眼、漏针露棉、污渍色差或尺寸偏差超 5 毫米（无论标准款或定制款），平台无条件全额退款并承担运费。
+          </div>
+        </div>
+        <button type="button" class="screen-cta" onclick="closeMask('qualitySheet')">我已了解</button>
+      </div>
+    </div>
+
+    <!-- Restock Subscribe Sheet (#28) -->
+    <div id="wxSubSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxSubSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="到货与进度消息提醒">
+        <h2 class="wx-sheet-title">开启微信消息提醒</h2>
+        <p style="margin:0 0 12px;font-size:var(--font-desc);color:var(--ink-mid);line-height:1.45;">当手艺人释放空闲工时补货、或你的专属作品完成盲审寄出时，第一时间微信通知你。</p>
+        <div style="padding:11px 12px;border-radius:10px;background:var(--bg);display:flex;align-items:center;gap:8px;font-size:var(--font-sub);">
+          <span style="width:18px;height:18px;border-radius:4px;background:var(--wx-green);color:#FFF;display:inline-flex;align-items:center;justify-content:center;font-size:12px;">✓</span>
+          <span>可售名额释放与手作实况通知</span>
+        </div>
+        <div class="wx-btn-pair">
+          <button type="button" class="wx-btn-deny" onclick="closeMask('wxSubSheet')">暂不开启</button>
+          <button type="button" class="wx-btn-allow" onclick="confirmRestockSub()">允许通知</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- WeChat Address Picker Sheet (#24) -->
+    <div id="wxAddrSheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxAddrSheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="选择收货地址">
+        <h2 class="wx-sheet-title">选择收货地址（隐私加密投递）</h2>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+          <button type="button" class="opt-row" onclick="pickBuyerAddr('苏晚晴 · 139****6621', '浙江省杭州市西湖区文三路星光公寓 5 幢 902')">
+            <div>
+              <div style="font-size:var(--font-sub);font-weight:600;">苏晚晴 · 139****6621</div>
+              <div style="font-size:var(--font-desc);color:var(--ink-mid);margin-top:2px;">浙江省杭州市西湖区文三路星光公寓 5 幢 902</div>
+            </div>
+          </button>
+          <button type="button" class="opt-row" onclick="pickBuyerAddr('苏晚晴 · 139****6621', '上海市静安区南京西路静安嘉里中心 18 楼')">
+            <div>
+              <div style="font-size:var(--font-sub);font-weight:600;">苏晚晴 · 139****6621</div>
+              <div style="font-size:var(--font-desc);color:var(--ink-mid);margin-top:2px;">上海市静安区南京西路静安嘉里中心 18 楼</div>
+            </div>
+          </button>
+        </div>
+        <button type="button" class="wx-btn-deny" style="width:100%;" onclick="closeMask('wxAddrSheet')">取消</button>
+      </div>
+    </div>
+
+    <!-- WeChat Pay Sheet -->
+    <div id="wxPaySheet" class="wx-sys-mask" onclick="if(event.target===this) closeMask('wxPaySheet')">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="微信支付确认">
+        <div style="text-align:center;padding:4px 0 14px;">
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);">无限天真手作自营</div>
+          <div id="wxPayAmount" style="font-size:var(--font-hero);font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums;margin:6px 0;">¥68.00</div>
+          <div style="font-size:var(--font-cap);color:var(--ink-sub);">支付成功后进入手艺人整点匹配队列</div>
+        </div>
+        <button type="button" class="screen-cta wx-cta" onclick="confirmWxPay()">确认微信支付</button>
+        <button type="button" class="ghost-btn" style="margin-top:8px;" onclick="closeMask('wxPaySheet')">暂不支付</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- External Reviewer Panel -->
+  <aside class="reviewer" aria-label="买家端原型草稿评审台">
+    <div class="rev-head">
+      <h2 class="rev-title">买家商城与实况 · v1 草稿</h2>
+      <div class="ver-links">
+        <a class="v-link" href="./volunteer-review-prototype-v1.html">志愿者盲审v1</a>
+        <a class="v-link" href="./weaver-workbench-v10.html">织女工作台v10</a>
+        <a class="v-link" href="./weaver-funnel-prototype-v7.html">织女筛选v7</a>
+      </div>
+    </div>
+    <p class="rev-note">
+      <strong>核心对齐意图</strong>：<b>#03 直播无利润专款透明账本 vs 常规毛利款（全端零公益/零抽佣误导词）</b>｜<b>#26 销售页买家自选定制开关 + 非默认不可退留痕</b>｜<b>#25 去身份手作温度时间轴 + 随袋工号纪念卡</b>｜<b>#28 净工时控量与 48h 现货闪发</b>。
+    </p>
+    <div id="revList" class="rev-list"></div>
+    <div class="rev-sim-row">
+      <button class="rev-sim" type="button" onclick="simQuickInspect('p_zero')">看：直播无利润专款账单</button>
+      <button class="rev-sim" type="button" onclick="simQuickInspect('p_sasa_custom')">看：自选定制勾选拦截</button>
+      <button class="rev-sim" type="button" onclick="simSelectOrder('ord_making')">看：钩织实况+纪念卡</button>
+      <button class="rev-sim" type="button" onclick="simSelectOrder('ord_signed_custom')">看：定制款售后边界</button>
+      <button class="rev-sim" type="button" onclick="simResetBuyer()">重置初始态</button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const PRODUCTS = [
+  {
+    id: "p_sasa",
+    skuCode: "TZ-SASA-01",
+    saleType: "made_to_order",
+    title: "天真宝宝 · sasa 奶油小熊包挂",
+    subtitle: "高约 6 厘米 · 12 色纯毛线钩绣五官（零塑料小零件）",
+    price: 68,
+    customFee: 8,
+    allowCustomOption: true,
+    isZeroProfitSku: false,
+    etaText: "下单后 3–5 天内由手艺人直发",
+    availableUnits: 12,
+    artKind: "bear"
+  },
+  {
+    id: "p_mushroom",
+    skuCode: "TZ-MUSH-LIVE",
+    saleType: "made_to_order",
+    title: "小蘑菇钥匙扣（直播间无利润专款）",
+    subtitle: "高约 5 厘米 · 直播间引流透明专款 · 公开每分钱去向",
+    price: 29,
+    customFee: 0,
+    allowCustomOption: false,
+    isZeroProfitSku: true,
+    costBreakdown: [
+      { k: "手艺人纯手工费（全额入卡）", v: "¥18.00" },
+      { k: "指定奶白/大红毛线补贴池", v: "¥4.50" },
+      { k: "防拆包装袋与全国直发运费", v: "¥5.60" },
+      { k: "微信支付通道与系统运维成本", v: "¥0.90" },
+      { k: "本款平台净毛利", v: "¥0.00" }
+    ],
+    etaText: "下单后 3–5 天内由手艺人直发",
+    availableUnits: 18,
+    artKind: "mushroom"
+  },
+  {
+    id: "p_papa_soldout",
+    skuCode: "TZ-PAPA-02",
+    saleType: "made_to_order",
+    title: "天真宝宝 · papa 垂耳兔桌面摆件",
+    subtitle: "高约 11 厘米 · 70% 安全工时水位已满自动停售防超卖",
+    price: 88,
+    customFee: 8,
+    allowCustomOption: true,
+    isZeroProfitSku: false,
+    etaText: "当前在库手艺人净空闲工时已排满",
+    availableUnits: 0,
+    artKind: "bunny"
+  },
+  {
+    id: "p_stock_sheep",
+    skuCode: "TZ-SHEEP-STK",
+    saleType: "ready_stock",
+    title: "软萌小羊桌面摆件（已验现货）",
+    subtitle: "高约 12 厘米 · 已过粉丝双盲验货 · 15 分钟锁库防超卖",
+    price: 76,
+    customFee: 0,
+    allowCustomOption: false,
+    isZeroProfitSku: false,
+    etaText: "手艺人家中现货 · 48 小时内闪电直发",
+    availableUnits: 2,
+    artKind: "sheep"
+  }
+];
+
+const SCREENS = [
+  { id: "tab_mall",    label: "1. 商城首页（无利润专款 + 现钩/现货）", tag: "Tab 1" },
+  { id: "prod_detail", label: "2. 商品销售页（透明账本 + 自选定制）", tag: "详情" },
+  { id: "checkout",    label: "3. 加密结算页（双向隐私面单确认）", tag: "结算" },
+  { id: "tab_orders",  label: "4. 我的订单（多阶段订单总览）", tag: "Tab 2" },
+  { id: "order_track", label: "5. 手作温度实况（匿名进度 + 纪念卡）", tag: "实况" },
+  { id: "after_sale",  label: "6. 退款与售后（7天无理由 vs 定制边界）", tag: "售后" }
+];
+
+const ROOT_TABS = new Set(["tab_mall", "tab_orders"]);
+
+function createInitialOrders() {
+  return [
+    {
+      id: "ord_20261129_01",
+      title: "天真宝宝 · sasa 奶油小熊包挂",
+      paid: 68,
+      isCustom: false,
+      customText: "",
+      consentAt: "",
+      stage: "making_qc",
+      statusBadge: "盲审已过 · 待揽收",
+      weaverAnon: "浙江嘉兴 · 工号 #W0205 手艺人",
+      finishDate: "2026.11.29",
+      bagCode: "STK-882910",
+      refundDone: false,
+      timeline: [
+        { s: "done", t: "订单支付成功，隐私地址已加密锁存", d: "手艺人端仅可见「浙江省杭州市」，真实手机号与门牌全程屏蔽。", time: "11-27 20:14" },
+        { s: "done", t: "浙江嘉兴 · 工号 #W0205 手艺人已接单开钩", d: "已完成奶白与浅棕毛线备料，正在按 17 圈标准图解一针一线钩织。", time: "11-28 09:00" },
+        { s: "done", t: "5 位匿名粉丝评委双盲审照全票通过", d: "正面刻度卡核验高 6.0 厘米，侧面轻捏圆润饱满无露棉。", time: "11-29 10:18" },
+        { s: "cur",  t: "已贴一次性防拆封条并装入纪念袋，等待快递揽收", d: "随袋附工号 #W0205 完工纪念小卡，预计今日下午发出。", time: "11-29 11:05" }
+      ]
+    },
+    {
+      id: "ord_20261129_02",
+      title: "小蘑菇钥匙扣（直播间无利润专款）",
+      paid: 29,
+      isCustom: false,
+      customText: "",
+      consentAt: "",
+      stage: "waiting_dispatch",
+      statusBadge: "待整点派单",
+      weaverAnon: "整点匹配同省手艺人中",
+      finishDate: "待完工",
+      bagCode: "待绑定",
+      refundDone: false,
+      timeline: [
+        { s: "cur", t: "已进入整点派单池（手艺人未接单前支持一键秒退）", d: "系统将于整点优先匹配同省手艺人，未接单前可随时秒退全款。", time: "11-29 11:20" }
+      ]
+    },
+    {
+      id: "ord_20261125_03",
+      title: "天真宝宝 · sasa 奶油小熊包挂",
+      paid: 68,
+      isCustom: false,
+      customText: "",
+      consentAt: "",
+      stage: "signed",
+      statusBadge: "已签收 · 7天可退期",
+      weaverAnon: "江苏苏州 · 工号 #W0118 手艺人",
+      finishDate: "2026.11.24",
+      bagCode: "STK-774102",
+      refundDone: false,
+      timeline: [
+        { s: "done", t: "江苏苏州 · 工号 #W0118 手艺人完工并通过盲审", d: "正侧双图核验合格，防拆封条完好寄出。", time: "11-24 16:30" },
+        { s: "done", t: "包裹已签收（标准款防拆封条完好享 7 天无理由）", d: "若防拆封条完好未拆毁，签收 7 天内支持无理由退货。", time: "11-26 14:12" }
+      ]
+    },
+    {
+      id: "ord_20261124_04",
+      title: "天真宝宝 · sasa 奶油小熊包挂（定制挂牌 SY）",
+      paid: 76,
+      isCustom: true,
+      customText: "挂牌钩绣字母：SY",
+      consentAt: "2026-11-22 21:06 本人主动勾选确认定制不可无理由退货",
+      stage: "signed",
+      statusBadge: "已签收 · 专属定制",
+      weaverAnon: "浙江宁波 · 工号 #W0086 手艺人",
+      finishDate: "2026.11.23",
+      bagCode: "STK-663019",
+      refundDone: false,
+      timeline: [
+        { s: "done", t: "按你的专属要求完成「SY」字母钩绣并通过盲审", d: "定制部位与主体均通过粉丝评委双图核验。", time: "11-23 17:40" },
+        { s: "done", t: "包裹已签收（定制款不支持无理由，质量瑕疵全额包退）", d: "依据消费者权益保护法及下单确认留痕执行。", time: "11-25 11:08" }
+      ]
+    }
+  ];
+}
+
+const state = {
+  view: "tab_mall",
+  backStack: [],
+  mallTab: "made_to_order",
+  selectedProdId: "p_sasa",
+  customEnabled: false,
+  customLetters: "SY",
+  customNonReturnAgreed: false,
+  customConsentErr: false,
+  restockSubscribedIds: {},
+  buyerContact: "苏晚晴 · 139****6621",
+  buyerAddr: "浙江省杭州市西湖区文三路星光公寓 5 幢 902",
+  orders: createInitialOrders(),
+  selectedOrderId: "ord_20261129_01",
+  afterSaleType: "7d_no_reason",
+  sealIntactConfirmed: true
+};
+
+function escHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+const maskStack = [];
+function setChromeInert(flag) {
+  ["#phoneRoot > .wx-top", "#screen", "#bottomBar", "#tabBar"].forEach((sel) => {
+    const n = document.querySelector(sel);
+    if (n) n.inert = Boolean(flag);
+  });
+}
+function openMask(id) {
+  const trigger = document.activeElement;
+  const idx = maskStack.findIndex((m) => m.id === id);
+  if (idx >= 0) maskStack.splice(idx, 1);
+  maskStack.push({ id, trigger });
+  setChromeInert(true);
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add("open");
+  void el.offsetWidth;
+  el.querySelector("button, input")?.focus({ preventScroll: true });
+}
+function closeMask(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.remove("open");
+  const idx = maskStack.findIndex((m) => m.id === id);
+  const closed = idx >= 0 ? maskStack.splice(idx, 1)[0] : null;
+  if (!document.querySelector(".wx-sys-mask.open")) setChromeInert(false);
+  if (closed && closed.trigger && typeof closed.trigger.focus === "function") {
+    closed.trigger.focus({ preventScroll: true });
+  }
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const top = maskStack.length > 0 ? maskStack[maskStack.length - 1].id : ([...document.querySelectorAll(".wx-sys-mask.open")].pop()?.id || "");
+    if (top) closeMask(top);
+  }
+});
+
+function artSvg(kind, size = 64) {
+  if (kind === "mushroom") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <path d="M16 42C16 24 27 14 40 14C53 14 64 24 64 42H16Z" fill="#C85A48" stroke="#293B63" stroke-width="2.2"/>
+      <circle cx="31" cy="28" r="4.5" fill="#FAF8F3"/><circle cx="48" cy="25" r="3.5" fill="#FAF8F3"/><circle cx="43" cy="35" r="4" fill="#FAF8F3"/>
+      <rect x="29" y="42" width="22" height="22" rx="9" fill="#FAF8F3" stroke="#293B63" stroke-width="2.2"/>
+      <circle cx="36" cy="51" r="2" fill="#293B63"/><circle cx="44" cy="51" r="2" fill="#293B63"/>
+      <path d="M37 56Q40 58.5 43 56" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+  }
+  if (kind === "bunny") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="26" cy="44" rx="7" ry="16" transform="rotate(14 26 44)" fill="#FAF8F3" stroke="#293B63" stroke-width="2.2"/>
+      <ellipse cx="54" cy="44" rx="7" ry="16" transform="rotate(-14 54 44)" fill="#FAF8F3" stroke="#293B63" stroke-width="2.2"/>
+      <circle cx="40" cy="44" r="19" fill="#FAF8F3" stroke="#293B63" stroke-width="2.2"/>
+      <circle cx="34" cy="42" r="2.2" fill="#293B63"/><circle cx="46" cy="42" r="2.2" fill="#293B63"/>
+      <circle cx="30" cy="47" r="3" fill="#EBB7BE" opacity="0.7"/><circle cx="50" cy="47" r="3" fill="#EBB7BE" opacity="0.7"/>
+      <path d="M38 47L40 49L42 47" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+  }
+  if (kind === "sheep") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <circle cx="40" cy="24" r="10" fill="#FAF8F3" stroke="#293B63" stroke-width="2"/>
+      <circle cx="26" cy="34" r="10" fill="#FAF8F3" stroke="#293B63" stroke-width="2"/>
+      <circle cx="54" cy="34" r="10" fill="#FAF8F3" stroke="#293B63" stroke-width="2"/>
+      <circle cx="40" cy="44" r="17" fill="#E6DAC7" stroke="#293B63" stroke-width="2.2"/>
+      <circle cx="34" cy="42" r="2.2" fill="#293B63"/><circle cx="46" cy="42" r="2.2" fill="#293B63"/>
+      <path d="M37 48Q40 51 43 48" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+  }
+  return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+    <circle cx="25" cy="25" r="9" fill="#B47449" stroke="#293B63" stroke-width="2.2"/>
+    <circle cx="55" cy="25" r="9" fill="#B47449" stroke="#293B63" stroke-width="2.2"/>
+    <circle cx="40" cy="43" r="21" fill="#FAF8F3" stroke="#293B63" stroke-width="2.2"/>
+    <ellipse cx="40" cy="48" rx="8" ry="6" fill="#E6DAC7"/>
+    <circle cx="33" cy="39" r="2.3" fill="#293B63"/><circle cx="47" cy="39" r="2.3" fill="#293B63"/>
+    <circle cx="40" cy="46" r="2.2" fill="#5A4438"/>
+    <circle cx="28" cy="45" r="3.2" fill="#EBB7BE" opacity="0.65"/><circle cx="52" cy="45" r="3.2" fill="#EBB7BE" opacity="0.65"/>
+  </svg>`;
+}
+
+function getSelectedProduct() {
+  return PRODUCTS.find((p) => p.id === state.selectedProdId) || PRODUCTS[0];
+}
+function getSelectedOrder() {
+  return state.orders.find((o) => o.id === state.selectedOrderId) || state.orders[0];
+}
+
+function defaultParentFor(v) {
+  if (v === "prod_detail" || v === "checkout") return "tab_mall";
+  return "tab_orders";
+}
+
+function navigate(next, dir = "fwd") {
+  if (next !== state.view) {
+    if (ROOT_TABS.has(next)) state.backStack = [];
+    else if (dir === "fwd") state.backStack.push(state.view);
+    state.view = next;
+  }
+  render(dir);
+}
+function switchTab(tabId) {
+  state.backStack = [];
+  state.view = tabId;
+  render("none");
+}
+function goBack() {
+  if (state.backStack.length > 0) {
+    state.view = state.backStack.pop();
+  } else {
+    state.view = defaultParentFor(state.view);
+  }
+  render("back");
+}
+
+function openProduct(prodId) {
+  state.selectedProdId = prodId;
+  state.customEnabled = false;
+  state.customNonReturnAgreed = false;
+  state.customConsentErr = false;
+  navigate("prod_detail", "fwd");
+}
+
+function toggleCustomMode(enable) {
+  state.customEnabled = enable;
+  if (!enable) state.customConsentErr = false;
+  render("none");
+}
+
+function toggleNonReturnConsent() {
+  state.customNonReturnAgreed = !state.customNonReturnAgreed;
+  if (state.customNonReturnAgreed) state.customConsentErr = false;
+  render("none");
+}
+
+function proceedToCheckout() {
+  const p = getSelectedProduct();
+  if (p.availableUnits <= 0) {
+    openMask("wxSubSheet");
+    return;
+  }
+  if (p.allowCustomOption && state.customEnabled && !state.customNonReturnAgreed) {
+    state.customConsentErr = true;
+    render("none");
+    showToast("请先勾选定制款不支持 7 天无理由确认");
+    return;
+  }
+  navigate("checkout", "fwd");
+}
+
+function confirmRestockSub() {
+  const p = getSelectedProduct();
+  state.restockSubscribedIds[p.id] = true;
+  closeMask("wxSubSheet");
+  render("none");
+  showToast("已开启到货与进度微信提醒");
+}
+
+function pickBuyerAddr(contact, addr) {
+  state.buyerContact = contact;
+  state.buyerAddr = addr;
+  closeMask("wxAddrSheet");
+  render("none");
+}
+
+function openWxPayConfirm() {
+  const p = getSelectedProduct();
+  const total = p.price + (p.allowCustomOption && state.customEnabled ? p.customFee : 0);
+  const el = document.getElementById("wxPayAmount");
+  if (el) el.textContent = `¥${total}.00`;
+  openMask("wxPaySheet");
+}
+
+function confirmWxPay() {
+  closeMask("wxPaySheet");
+  const p = getSelectedProduct();
+  const isCust = Boolean(p.allowCustomOption && state.customEnabled);
+  const letters = (state.customLetters || "SY").trim().toUpperCase().slice(0, 3) || "SY";
+  const total = p.price + (isCust ? p.customFee : 0);
+  const newId = `ord_new_${Date.now().toString().slice(-4)}`;
+  const newOrd = {
+    id: newId,
+    title: isCust ? `${p.title}（定制挂牌 ${letters}）` : p.title,
+    paid: total,
+    isCustom: isCust,
+    customText: isCust ? `挂牌钩绣字母：${letters}` : "",
+    consentAt: isCust ? "刚刚 本人主动勾选确认定制不可无理由退货" : "",
+    stage: p.saleType === "ready_stock" ? "making_qc" : "waiting_dispatch",
+    statusBadge: p.saleType === "ready_stock" ? "现货已锁 · 待揽收" : "待整点派单",
+    weaverAnon: p.saleType === "ready_stock" ? "浙江嘉兴 · 工号 #W0205 手艺人" : "整点匹配同省手艺人中",
+    finishDate: p.saleType === "ready_stock" ? "2026.11.29" : "待完工",
+    bagCode: p.saleType === "ready_stock" ? "STK-901244" : "待绑定",
+    refundDone: false,
+    timeline: p.saleType === "ready_stock"
+      ? [
+          { s: "done", t: "已锁定手艺人家中已验现货（15 分钟防超卖锁已生效）", d: "该作品已提前通过 5 位粉丝双盲审照。", time: "刚刚" },
+          { s: "cur",  t: "手艺人正在贴防拆封条并预约快递上门", d: "隐私面单加密直发，48 小时内发出。", time: "刚刚" }
+        ]
+      : [
+          { s: "cur", t: "支付成功，已进入整点派单池", d: "未匹配接单前支持一键原路秒退；接单后实时推送去身份手作进度。", time: "刚刚" }
+        ]
+  };
+  state.orders.unshift(newOrd);
+  state.selectedOrderId = newId;
+  state.backStack = ["tab_orders"];
+  state.view = "order_track";
+  render("fwd");
+  showToast("支付成功，已为你生成加密订单");
+}
+
+function openOrderDetail(ordId) {
+  state.selectedOrderId = ordId;
+  navigate("order_track", "fwd");
+}
+
+function openAfterSalePage() {
+  const o = getSelectedOrder();
+  state.afterSaleType = o.isCustom ? "quality_defect" : "7d_no_reason";
+  state.sealIntactConfirmed = true;
+  navigate("after_sale", "fwd");
+}
+
+function submitAfterSaleAction() {
+  const o = getSelectedOrder();
+  if (o.stage === "waiting_dispatch") {
+    o.refundDone = true;
+    o.statusBadge = "已全额秒退";
+    o.timeline.unshift({ s: "done", t: "派单前取消，微信支付已全额原路秒退", d: "未占用手艺人工时，0 手续费秒退完成。", time: "刚刚" });
+    goBack();
+    showToast("已全额原路秒退至微信零钱");
+    return;
+  }
+  if (!o.isCustom && state.afterSaleType === "7d_no_reason" && !state.sealIntactConfirmed) {
+    showToast("7 天无理由退货需确认防拆封条完好");
+    return;
+  }
+  o.refundDone = true;
+  o.statusBadge = state.afterSaleType === "quality_defect" ? "质量售后处理中" : "退货申请已提交";
+  o.timeline.unshift({
+    s: "cur",
+    t: state.afterSaleType === "quality_defect" ? "已提交质量瑕疵全额售后单" : "已提交防拆封条完好 7 天无理由退货申请",
+    d: "平台专员将在 2 小时内通过微信消息返回退回寄件码。",
+    time: "刚刚"
+  });
+  goBack();
+  showToast("售后申请已提交");
+}
+
+function renderTabBar() {
+  const bar = document.getElementById("tabBar");
+  const isRoot = ROOT_TABS.has(state.view);
+  bar.classList.toggle("hidden", !isRoot);
+  if (!isRoot) return;
+  const activeCount = state.orders.filter((o) => !o.refundDone).length;
+  bar.innerHTML = `
+    <button type="button" role="tab" aria-selected="${state.view === "tab_mall"}" class="tab-btn ${state.view === "tab_mall" ? "active" : ""}" onclick="switchTab('tab_mall')">
+      <span class="tab-ico-wrap">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 01-8 0"/></svg>
+      </span>
+      <span>选购手作</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.view === "tab_orders"}" class="tab-btn ${state.view === "tab_orders" ? "active" : ""}" onclick="switchTab('tab_orders')">
+      <span class="tab-ico-wrap">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+        <span class="tab-badge">${activeCount}</span>
+      </span>
+      <span>我的订单</span>
+    </button>
+  `;
+}
+
+function render(dir = "none") {
+  const scr = document.getElementById("screen");
+  const bottomBar = document.getElementById("bottomBar");
+  const isRoot = ROOT_TABS.has(state.view);
+  document.getElementById("btnBack").classList.toggle("hidden", isRoot);
+
+  const titles = {
+    tab_mall: "无限天真 · 云端手作",
+    prod_detail: "作品详情",
+    checkout: "确认订单",
+    tab_orders: "我的订单与手作实况",
+    order_track: "手作温度实况",
+    after_sale: "申请退款与售后"
+  };
+  document.getElementById("navTitle").textContent = titles[state.view] || "无限天真";
+  bottomBar.classList.add("hidden");
+  bottomBar.innerHTML = "";
+
+  if (state.view === "tab_mall") {
+    const list = PRODUCTS.filter((p) => p.saleType === state.mallTab);
+    scr.innerHTML = `
+      <div class="brand-banner">
+        <div class="brand-kicker">想让世界好一点点 · 原创无尺码手作挂件摆件</div>
+        <div class="brand-headline">各地手艺人在家一针一线钩成，盲审合格直寄到你手中</div>
+        <p class="brand-sub">直播间单设透明无利润引流专款公开账本；常规原创款保持合理自养毛利。全站双向隐私面单隔离。</p>
+      </div>
+
+      <div class="seg-bar" role="tablist" aria-label="售卖模式切换">
+        <button type="button" role="tab" aria-selected="${state.mallTab === "made_to_order"}" class="seg-btn ${state.mallTab === "made_to_order" ? "active" : ""}" onclick="state.mallTab='made_to_order';render('none')">手艺人现钩（3–5天发）</button>
+        <button type="button" role="tab" aria-selected="${state.mallTab === "ready_stock"}" class="seg-btn ${state.mallTab === "ready_stock" ? "active" : ""}" onclick="state.mallTab='ready_stock';render('none')">已验现货（48小时发）</button>
+      </div>
+
+      ${list.map((p, idx) => {
+        const soldOut = p.availableUnits <= 0;
+        const subbed = Boolean(state.restockSubscribedIds[p.id]);
+        return `
+          <div class="prod-card ${idx === 0 && !soldOut ? "featured" : ""}">
+            <div class="prod-thumb">${artSvg(p.artKind, 66)}</div>
+            <div class="prod-body">
+              <div>
+                <div class="prod-title">${escHtml(p.title)}</div>
+                <div class="pill-row" style="margin-top:5px;">
+                  ${p.isZeroProfitSku ? `<span class="pill ok">直播无利润专款 · 账目公开</span>` : ""}
+                  ${p.allowCustomOption ? `<span class="pill brand">支持自选钩绣字母</span>` : `<span class="pill neutral">7天无理由(封条完好)</span>`}
+                  <span class="pill ${soldOut ? "warn" : "neutral"}">${soldOut ? "当前工时已满" : `可接 ${p.availableUnits} 件`}</span>
+                </div>
+              </div>
+              <div class="prod-foot">
+                <span class="price-txt"><span class="price-yen">¥</span>${p.price}</span>
+                <button type="button" class="mini-cta ${soldOut ? "soldout" : idx === 0 ? "" : "outline"}" onclick="openProduct('${p.id}')">
+                  ${soldOut ? (subbed ? "已设提醒 · 查看" : "售罄 · 到货提醒") : "查看与选购"}
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("")}
+
+      <a class="volunteer-entry-card" href="./volunteer-review-prototype-v1.html">
+        <div>
+          <div style="font-size:var(--font-sub);font-weight:600;color:var(--brand);">加入匿名粉丝审照陪审团</div>
+          <div style="font-size:var(--font-cap);color:var(--ink-mid);margin-top:2px;">过 5 题找茬测验上岗 · 双图快审兑新品试玩与微瑕孤品</div>
+        </div>
+        <span style="font-size:var(--font-desc);font-weight:600;color:var(--brand);flex-shrink:0;">去审照 ›</span>
+      </a>
+    `;
+  } else if (state.view === "prod_detail") {
+    const p = getSelectedProduct();
+    const soldOut = p.availableUnits <= 0;
+    const subbed = Boolean(state.restockSubscribedIds[p.id]);
+    const totalPrice = p.price + (p.allowCustomOption && state.customEnabled ? p.customFee : 0);
+
+    scr.innerHTML = `
+      <div class="hero-art">
+        ${artSvg(p.artKind, 112)}
+        <span class="age-badge">14 周岁以上成人收藏摆件 · 非儿童玩具</span>
+      </div>
+
+      <div class="sec-card">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
+          <span class="price-txt" style="font-size:28px;"><span class="price-yen">¥</span>${totalPrice}</span>
+          <span class="pill ${soldOut ? "warn" : "ok"}">${soldOut ? "净空闲工时已满 · 暂停接单" : escHtml(p.etaText)}</span>
+        </div>
+        <div style="font-size:var(--font-body);font-weight:600;line-height:1.32;">${escHtml(p.title)}</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.45;">${escHtml(p.subtitle)}</div>
+      </div>
+
+      ${p.isZeroProfitSku && p.costBreakdown ? `
+        <div class="sec-card" style="border-color:var(--ok-line);background:var(--ok-soft);">
+          <div class="sec-head">
+            <h2 class="sec-title" style="color:var(--ok);">直播无利润引流专款 · 单件成本公开</h2>
+            <span class="pill ok">可核验账目</span>
+          </div>
+          <div style="font-size:var(--font-cap);color:var(--ink-mid);">仅限本直播专款按零毛利定价，常规款式保留合理运营与研发毛利：</div>
+          <div class="cost-grid">
+            ${p.costBreakdown.map((r) => `<span class="cost-k">${escHtml(r.k)}</span><span class="cost-v">${escHtml(r.v)}</span>`).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${p.allowCustomOption ? `
+        <div class="sec-card">
+          <div class="sec-head">
+            <h2 class="sec-title">选择版本（由你自主决定是否定制）</h2>
+            <span class="pill brand">退换边界透明</span>
+          </div>
+          <button type="button" role="radio" aria-checked="${!state.customEnabled}" class="opt-row ${!state.customEnabled ? "selected" : ""}" onclick="toggleCustomMode(false)">
+            <div>
+              <div style="font-size:var(--font-sub);font-weight:600;">标准常规款（不定制 · ¥${p.price}）</div>
+              <div style="font-size:var(--font-cap);color:var(--ok);margin-top:2px;">包装防拆封条完好，签收 7 天内支持无理由退货</div>
+            </div>
+            <span class="radio-dot"></span>
+          </button>
+          <button type="button" role="radio" aria-checked="${state.customEnabled}" class="opt-row ${state.customEnabled ? "selected" : ""}" onclick="toggleCustomMode(true)">
+            <div>
+              <div style="font-size:var(--font-sub);font-weight:600;">专属定制款（木牌钩绣字母 +¥${p.customFee}）</div>
+              <div style="font-size:var(--font-cap);color:var(--warn);margin-top:2px;">按你指定字母单独钩绣，开工及签收后不支持 7 天无理由</div>
+            </div>
+            <span class="radio-dot"></span>
+          </button>
+
+          ${state.customEnabled ? `
+            <div style="padding-top:4px;display:flex;flex-direction:column;gap:8px;">
+              <label for="customLetterInput" style="font-size:var(--font-desc);font-weight:600;color:var(--ink);">输入要钩绣的 1–3 位大写字母缩写</label>
+              <input id="customLetterInput" class="big-input" type="text" maxlength="3" value="${escHtml(state.customLetters)}" placeholder="例如 SY" oninput="state.customLetters=this.value.toUpperCase()" />
+              <button type="button" role="checkbox" aria-checked="${state.customNonReturnAgreed}" class="consent-box ${state.customConsentErr ? "err" : ""}" onclick="toggleNonReturnConsent()">
+                <span class="chk-sq ${state.customNonReturnAgreed ? "on" : ""}">${state.customNonReturnAgreed ? "✓" : ""}</span>
+                <span style="font-size:var(--font-desc);line-height:1.42;">
+                  <strong>本人确认定制退换规则：</strong>定制款按我填写的字母专属钩绣，手艺人开工后及签收后不支持 7 天无理由退货（若出现歪眼、尺寸超差等质量问题仍享全额包退）。
+                </span>
+              </button>
+            </div>
+          ` : ""}
+        </div>
+      ` : `
+        <div class="sec-card">
+          <div class="sec-head">
+            <h2 class="sec-title">退换与履约保障</h2>
+            <span class="pill ok">7天无理由</span>
+          </div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.45;">
+            本品为标准非定制款：手艺人未接单前可一键秒退；签收 7 天内保持包装袋一次性防拆封条完好，支持无理由退货。
+          </div>
+        </div>
+      `}
+
+      <div class="sec-card" style="padding:6px 14px;">
+        <button type="button" class="link-row-btn" onclick="openMask('qualitySheet')">
+          <span>查看《手作三级质量分级标准》与合规说明</span>
+          <span>展开 ›</span>
+        </button>
+      </div>
+    `;
+
+    bottomBar.classList.remove("hidden");
+    bottomBar.innerHTML = soldOut
+      ? `<button type="button" class="screen-cta ${subbed ? "" : "wx-cta"}" onclick="openMask('wxSubSheet')">${subbed ? "已开启补货微信提醒（点此重设）" : "当前工时已满 · 开启补货微信提醒"}</button>`
+      : `<button type="button" class="screen-cta" onclick="proceedToCheckout()">${state.customEnabled ? `确认定制并去结算（¥${totalPrice}）` : `立即购买（¥${totalPrice}）`}</button>`;
+  } else if (state.view === "checkout") {
+    const p = getSelectedProduct();
+    const isCust = Boolean(p.allowCustomOption && state.customEnabled);
+    const total = p.price + (isCust ? p.customFee : 0);
+    const letters = (state.customLetters || "SY").trim().toUpperCase().slice(0, 3) || "SY";
+
+    scr.innerHTML = `
+      <div class="sec-card">
+        <div class="sec-head">
+          <h2 class="sec-title">加密收货地址</h2>
+          <button type="button" style="appearance:none;border:none;background:transparent;color:var(--brand);font-size:var(--font-desc);font-weight:600;min-height:44px;cursor:pointer;" onclick="openMask('wxAddrSheet')">更换地址 ›</button>
+        </div>
+        <div style="font-size:var(--font-sub);font-weight:600;">${escHtml(state.buyerContact)}</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.4;">${escHtml(state.buyerAddr)}</div>
+        <div style="padding:8px 10px;border-radius:9px;background:var(--brand-soft);font-size:var(--font-cap);color:var(--brand);line-height:1.4;">
+          双向隐私隔离保护：手艺人端仅显示收货省市以估算物流时效，你的姓名、电话与门牌号全程由平台加密电子面单直打。
+        </div>
+      </div>
+
+      <div class="sec-card">
+        <h2 class="sec-title">商品与履约清单</h2>
+        <div style="display:flex;gap:10px;align-items:center;padding-top:4px;">
+          <div class="prod-thumb" style="width:64px;height:64px;">${artSvg(p.artKind, 48)}</div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:var(--font-sub);font-weight:600;">${escHtml(p.title)}</div>
+            <div style="font-size:var(--font-desc);color:var(--ink-mid);margin-top:2px;">
+              ${isCust ? `专属定制：挂牌钩绣字母「${escHtml(letters)}」` : "标准常规款（含防拆封条与纪念卡）"}
+            </div>
+            <div style="font-size:var(--font-cap);color:var(--ink-sub);margin-top:2px;">${escHtml(p.etaText)} · 全国包邮</div>
+          </div>
+          <div style="font-size:var(--font-body);font-weight:600;font-variant-numeric:tabular-nums;">¥${total}</div>
+        </div>
+        ${isCust ? `
+          <div style="padding:8px 10px;border-radius:9px;background:var(--warn-soft);border:1px solid var(--warn-line);font-size:var(--font-cap);color:var(--warn);">
+            已勾选留痕：定制款开工及签收后不支持 7 天无理由退货；出现质量瑕疵平台全额包退。
+          </div>
+        ` : `
+          <div style="padding:8px 10px;border-radius:9px;background:var(--ok-soft);border:1px solid var(--ok-line);font-size:var(--font-cap);color:var(--ok);">
+            退换保障：未派单前一键秒退；签收 7 天内防拆封条完好支持无理由退货。
+          </div>
+        `}
+      </div>
+    `;
+
+    bottomBar.classList.remove("hidden");
+    bottomBar.innerHTML = `<button type="button" class="screen-cta wx-cta" onclick="openWxPayConfirm()">微信支付 ¥${total}.00</button>`;
+  } else if (state.view === "tab_orders") {
+    scr.innerHTML = `
+      <div style="font-size:var(--font-desc);color:var(--ink-mid);padding:0 2px;">
+        点击任意订单可查看去身份手作实况、随袋工号纪念卡与对应售后通道：
+      </div>
+      ${state.orders.map((o) => `
+        <div class="sec-card" style="gap:9px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span style="font-size:var(--font-cap);color:var(--ink-sub);font-variant-numeric:tabular-nums;">单号 ${escHtml(o.id)}</span>
+            <span class="pill ${o.refundDone ? "neutral" : o.isCustom ? "warn" : "brand"}">${escHtml(o.statusBadge)}</span>
+          </div>
+          <div style="font-size:var(--font-sub);font-weight:600;">${escHtml(o.title)}</div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);display:flex;justify-content:space-between;align-items:center;">
+            <span>${escHtml(o.weaverAnon)}</span>
+            <strong style="color:var(--ink);font-variant-numeric:tabular-nums;">实付 ¥${o.paid}</strong>
+          </div>
+          <div style="display:flex;gap:8px;padding-top:4px;border-top:1px solid var(--line);">
+            <button type="button" class="mini-cta" style="flex:1;" onclick="openOrderDetail('${o.id}')">查看手作实况与纪念卡</button>
+          </div>
+        </div>
+      `).join("")}
+    `;
+  } else if (state.view === "order_track") {
+    const o = getSelectedOrder();
+    scr.innerHTML = `
+      <div class="sec-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="pill ${o.refundDone ? "neutral" : "brand"}">${escHtml(o.statusBadge)}</span>
+          <span style="font-size:var(--font-cap);color:var(--ink-sub);font-variant-numeric:tabular-nums;">${escHtml(o.id)}</span>
+        </div>
+        <div style="font-size:var(--font-body);font-weight:600;">${escHtml(o.title)}</div>
+        ${o.isCustom ? `<div style="font-size:var(--font-cap);color:var(--warn);">${escHtml(o.customText)} · ${escHtml(o.consentAt)}</div>` : ""}
+      </div>
+
+      <div class="craft-keepsake" aria-label="随袋手作温度纪念卡预览">
+        <div class="keepsake-head">
+          <span>随袋附赠 · 手作温度纪念小卡预览</span>
+          <span>双向隐私保护</span>
+        </div>
+        <div class="keepsake-grid">
+          <div><span style="opacity:0.68;">创作者工号：</span><strong>${escHtml(o.weaverAnon.replace(/^.*工号\s*/, "") || "#W0205")}</strong></div>
+          <div><span style="opacity:0.68;">完工日期：</span><strong>${escHtml(o.finishDate)}</strong></div>
+          <div><span style="opacity:0.68;">防拆袋编码：</span><strong>${escHtml(o.bagCode)}</strong></div>
+          <div><span style="opacity:0.68;">安全标识：</span><strong>14+ 收藏摆件</strong></div>
+        </div>
+        <div style="font-size:var(--font-cap);color:#6B5D47;line-height:1.4;">
+          背面已印完整出品方、材质标准与「非儿童玩具」合规标识，无任何私人联系方式。
+        </div>
+      </div>
+
+      <div class="sec-card">
+        <h2 class="sec-title">去身份手作与验货实况</h2>
+        <div class="tl-list" style="margin-top:4px;">
+          ${o.timeline.map((item) => `
+            <div class="tl-item ${item.s}">
+              <span class="tl-dot" aria-hidden="true"></span>
+              <div>
+                <div class="tl-title">${escHtml(item.t)}</div>
+                <div class="tl-desc">${escHtml(item.d)}</div>
+                <div class="tl-time">${escHtml(item.time)}</div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    if (!o.refundDone) {
+      bottomBar.classList.remove("hidden");
+      bottomBar.innerHTML = o.stage === "waiting_dispatch"
+        ? `<button type="button" class="ghost-btn" onclick="openAfterSalePage()">手艺人未接单 · 一键秒退全款</button>`
+        : `<button type="button" class="ghost-btn" onclick="openAfterSalePage()">申请退款或售后保障</button>`;
+    }
+  } else if (state.view === "after_sale") {
+    const o = getSelectedOrder();
+    if (o.stage === "waiting_dispatch") {
+      scr.innerHTML = `
+        <div class="sec-card">
+          <span class="pill ok" style="align-self:flex-start;">未派单秒退通道</span>
+          <h2 class="sec-title" style="font-size:var(--font-body);">当前手艺人尚未接单，可立即全额原路秒退</h2>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.45;">
+            订单实付 <strong>¥${o.paid}.00</strong> 将在 1 分钟内原路退回你的微信支付账户，无需人工审核。
+          </div>
+        </div>
+      `;
+      bottomBar.classList.remove("hidden");
+      bottomBar.innerHTML = `<button type="button" class="screen-cta danger-cta" onclick="submitAfterSaleAction()">确认一键全额秒退（¥${o.paid}.00）</button>`;
+    } else {
+      scr.innerHTML = `
+        <div class="sec-card">
+          <div style="font-size:var(--font-sub);font-weight:600;">${escHtml(o.title)}</div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);">当前阶段：${escHtml(o.statusBadge)} · 实付 ¥${o.paid}.00</div>
+        </div>
+
+        <div class="sec-card">
+          <h2 class="sec-title">选择售后类型</h2>
+          ${o.isCustom ? `
+            <div style="padding:10px 12px;border-radius:11px;background:var(--soft);border:1px solid var(--line);color:var(--ink-mid);font-size:var(--font-desc);line-height:1.42;">
+              <strong style="color:var(--ink);">7 天无理由退货（定制款不适用）</strong><br/>
+              系统留痕：${escHtml(o.consentAt)}。专属钩绣定制商品不支持无理由退货。
+            </div>
+          ` : `
+            <button type="button" role="radio" aria-checked="${state.afterSaleType === "7d_no_reason"}" class="opt-row ${state.afterSaleType === "7d_no_reason" ? "selected" : ""}" onclick="state.afterSaleType='7d_no_reason';render('none')">
+              <div>
+                <div style="font-size:var(--font-sub);font-weight:600;">7 天无理由退货（标准款专享）</div>
+                <div style="font-size:var(--font-cap);color:var(--ink-mid);margin-top:2px;">需保持定制包装袋一次性防拆封条完好未撕毁</div>
+              </div>
+              <span class="radio-dot"></span>
+            </button>
+          `}
+
+          <button type="button" role="radio" aria-checked="${state.afterSaleType === "quality_defect"}" class="opt-row ${state.afterSaleType === "quality_defect" ? "selected" : ""}" onclick="state.afterSaleType='quality_defect';render('none')">
+            <div>
+              <div style="font-size:var(--font-sub);font-weight:600;">质量瑕疵问题 · 全额包退包运费</div>
+              <div style="font-size:var(--font-cap);color:var(--ok);margin-top:2px;">明显歪眼、漏针露棉、尺寸超差超 5 毫米（含定制款均全额退）</div>
+            </div>
+            <span class="radio-dot"></span>
+          </button>
+
+          ${!o.isCustom && state.afterSaleType === "7d_no_reason" ? `
+            <button type="button" role="checkbox" aria-checked="${state.sealIntactConfirmed}" class="consent-box" style="border-color:var(--brand-line);background:var(--brand-soft);" onclick="state.sealIntactConfirmed=!state.sealIntactConfirmed;render('none')">
+              <span class="chk-sq ${state.sealIntactConfirmed ? "on" : ""}" style="border-color:var(--brand);">${state.sealIntactConfirmed ? "✓" : ""}</span>
+              <span style="font-size:var(--font-desc);line-height:1.4;">我确认外包装袋上的一次性防拆封条完好未拆开</span>
+            </button>
+          ` : ""}
+        </div>
+      `;
+      bottomBar.classList.remove("hidden");
+      bottomBar.innerHTML = `<button type="button" class="screen-cta" onclick="submitAfterSaleAction()">提交售后申请</button>`;
+    }
+  }
+
+  renderTabBar();
+  scr.classList.remove("dir-fwd", "dir-back");
+  if (dir === "fwd" || dir === "back") {
+    void scr.offsetWidth;
+    scr.classList.add(dir === "fwd" ? "dir-fwd" : "dir-back");
+  }
+  renderReviewer();
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set("s", state.view);
+    history.replaceState(null, "", u.toString());
+  } catch (_) {}
+}
+
+function renderReviewer() {
+  const listEl = document.getElementById("revList");
+  if (!listEl) return;
+  listEl.innerHTML = SCREENS.map((s) => `
+    <button type="button" class="rev-btn ${state.view === s.id ? "active" : ""}" onclick="switchScreenFromRev('${s.id}')">
+      <span>${escHtml(s.label)}</span>
+      <span style="opacity:0.68;">${escHtml(s.tag)}</span>
+    </button>
+  `).join("");
+}
+
+function switchScreenFromRev(id) {
+  if (ROOT_TABS.has(id)) {
+    switchTab(id);
+    return;
+  }
+  state.backStack = [defaultParentFor(id)];
+  state.view = id;
+  render("none");
+}
+
+/* Reviewer Simulators */
+function simQuickInspect(mode) {
+  if (mode === "p_zero") {
+    state.selectedProdId = "p_mushroom";
+    state.customEnabled = false;
+    state.backStack = ["tab_mall"];
+    state.view = "prod_detail";
+    render("none");
+    showToast("已切至直播无利润引流专款（含公开成本账本）");
+    return;
+  }
+  if (mode === "p_sasa_custom") {
+    state.selectedProdId = "p_sasa";
+    state.customEnabled = true;
+    state.customNonReturnAgreed = false;
+    state.customConsentErr = true;
+    state.backStack = ["tab_mall"];
+    state.view = "prod_detail";
+    render("none");
+    showToast("已切至消费者自选定制态（未勾选不可退时拦截）");
+  }
+}
+function simSelectOrder(kind) {
+  if (kind === "ord_making") {
+    state.selectedOrderId = "ord_20261129_01";
+    state.backStack = ["tab_orders"];
+    state.view = "order_track";
+    render("none");
+    showToast("已打开去身份手作实况与纪念小卡");
+    return;
+  }
+  if (kind === "ord_signed_custom") {
+    state.selectedOrderId = "ord_20261124_04";
+    state.afterSaleType = "quality_defect";
+    state.backStack = ["order_track", "tab_orders"];
+    state.view = "after_sale";
+    render("none");
+    showToast("已打开定制款售后页：无理由已锁死，保留质量瑕疵全额退");
+  }
+}
+function simResetBuyer() {
+  state.view = "tab_mall";
+  state.backStack = [];
+  state.mallTab = "made_to_order";
+  state.selectedProdId = "p_sasa";
+  state.customEnabled = false;
+  state.customLetters = "SY";
+  state.customNonReturnAgreed = false;
+  state.customConsentErr = false;
+  state.restockSubscribedIds = {};
+  state.orders = createInitialOrders();
+  state.selectedOrderId = "ord_20261129_01";
+  render("none");
+  showToast("已恢复买家端初始状态");
+}
+
+(() => {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const s = sp.get("s");
+    if (s && SCREENS.some((x) => x.id === s)) {
+      if (!ROOT_TABS.has(s)) state.backStack = [defaultParentFor(s)];
+      state.view = s;
+    }
+  } catch (_) {}
+  render("none");
+})();
+</script>
+</body>
+</html>
