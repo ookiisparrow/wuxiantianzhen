@@ -1,7 +1,7 @@
 # 07 技术架构与全量 Schema 终稿（开发蓝图）
 
-> 版本：2026-11-27（整合第 1–9 轮定稿 + 架构总审修补 + 2026-11-27 律师专项咨询及通话定稿：取消 200 元保证金、明确领线补贴非代管资金、补齐个性化定制 7 天退货与一次性正式签约）
-> 定位：**研发开工唯一技术权威文档**。整合了 `03-项目设计.md` 前后章节及第 3–9 轮、架构总审与律师合规定稿变更，消除全部历史冲突与并发/账务/合规漏洞。业务背景与历史决策见 `01`、`03`、`04`；外部依赖闸门见 `05`。
+> 版本：2026-11-29（整合 30 条现行根本意图审定版：出货照精简为正侧 2 张、取消志愿者 8 秒硬读秒改约 2 秒隐形管控、产品源头去辅料化与供应商选型中、二维码袋与毛线异地独立补寄及背印防打假标识、考核期上门取件打标、直播间单设无利润款、销售页买家自选定制开关）
+> 定位：**研发开工唯一技术权威文档**。整合了 `01-项目意图.md`（30 条现行审定版）、`03-项目设计.md`、`04-决策日志.md` 及律师合规定稿变更，消除全部历史冲突。外部依赖闸门见 `05`。
 
 ---
 
@@ -10,8 +10,8 @@
 ### 1.1 主体与分期策略
 | 阶段 | 主体 | 范围与核心链路 |
 |---|---|---|
-| **阶段 0（验证，立即并行）** | 个体户 | 3–5 位熟人织女；固定款；抖店在线寄件 / 服务市场打单 ERP（首选 `service_id=50` 中通吉 / `10` 快递100）；运营审照；手工结款；主供应商表格一件代发验证。 |
-| **阶段 1（首版，≤6 个月）** | 个体户 | **双池并行 + 江浙沪圆心起盘**：①**地域策略**：主供应商落点江浙沪，全国划分为大区（`jzh` 江浙沪核心区、`north` 北方区域、`sw_ygc` 云贵川、`nw` 西北方向、`south_central` 华南华中等），**一期优先招募江浙沪及周边的织女**（实现材料 1–2 日极速达与低邮费），按阶段解锁新大区；②**小程序池（无上限，全自动）**：`mp-buyer` + 微信支付 + 快递100 上门取件 API；③**直播池（≤500）**：抖店 CSV 导入 + 服务市场打单 ERP 过渡；④**共同能力**：`mp-weaver`、四步准入漏斗（**零保证金** + `16+`/`18+` 年龄核验 + 一次性签署《织女订单承揽合作协议》）、**粉丝志愿者审核**（纯公益体验与活动激励分层）、每周线材+标准辅料包表格代发、复式账本、网银批量代发导出、分级实名。 |
+| **阶段 0（验证，立即并行）** | 个体户 | 3–5 位熟人织女；固定款（设计源头尽量不用额外辅料）；抖店在线寄件 / 服务市场打单 ERP（首选 `service_id=50` 中通吉 / `10` 快递100）；运营审照；手工结款；合作毛线供应商选型与表格一件代发验证。 |
+| **阶段 1（首版，≤6 个月）** | 个体户 | **双池并行 + 全国零拦截静默分流**：①**地域与供需阀门**：全国报名零前台拦截，后台静默分入江浙沪优先激活库与全国等候储备库，结合 `recruitGate` 按在库织女人均单量动态开闸放行签约；②**小程序池（无上限，全自动）**：`mp-buyer`（含自选定制开关、手作实况进度、直播无利润专款透明账单）+ 微信支付 + 快递100 上门取件 API；③**直播池（≤500）**：抖店 CSV 导入 + 服务市场打单 ERP 过渡；④**共同能力**：`mp-weaver`、五关准入考核（含快递上门取件能力摸底打标 + **零保证金** `18+` 在线签《织女订单承揽合作协议》+ 免费寄新手耗材包）、**粉丝志愿者双盲快审**（严禁织女兼任，约 2 秒隐形看图管控 + 一键标签快审 + 新品体验权/孤品激励，配合熟手零返工自动升免审直发）、12 色毛线周度代发与二维码袋异地独立补寄、复式账本、网银批量代发导出。 |
 | **阶段 2（放大迁移）** | 迁移有限公司 | 在织女/订单规模化及引入外部独立商家（二级/三级制多商家代收分账防二清合规）前提前完成有限公司升级；微信主体迁移（凭内部 `userId` + 手机号不断链）；启动软著与抖店开放平台 API（订单 + 电子面单）；外部创作者注册与独占授权分成、多独立商家持牌分账、团队（`orgId`）、区域点（`hubId`）、灵活用工/个税合规申报、B 端代钩。 |
 
 ### 1.2 Monorepo 结构与端职责
@@ -54,7 +54,7 @@ wuxiantianzhen/
 | **织女看不到买家明文信息** | `addresses` 集合仅云函数可读；`mp-weaver` 所有接口只返回 `buyerProvince`、`buyerCity`，绝不吐出姓名/手机/详细地址。抖店订单系统本身不落买家明文地址。 |
 | **禁止自买自接（防刷单）** | 派单候选过滤硬条件：`orderPackage.buyerUserId !== candidate.userId`（为空则不限制，抖店订单无 `buyerUserId`）。 |
 | **图解防外泄** | 仅队首订单包（`queueSeq === 1` 且 `status === 'making'`）可请求图解接口；图片下发 5 分钟短时效私有云存储 URL；前端叠全屏织女工号水印 + 开启 `wx.setVisualEffectOnCapture` 防截屏/录屏。 |
-| **粉丝志愿者盲审防串通** | 审核接口不下发 `weaverId`/`weaverNo`/昵称；按 `volunteerId !== weaverId` 排除自己，限制每日审单上限与同一织女回避窗口；前端强制每张审核卡停留 ≥8 秒才允许提交；随机混入约 5% 标准校准题检测准确率。 |
+| **粉丝志愿者盲审防串通与快审** | 严禁织女角色进入审照池（`!roles.includes('weaver')`）；审核接口不下发 `weaverId`/`weaverNo`/昵称；限制每日审单上限与同一织女回避窗口；取消生硬 8 秒倒计时，改用翻看正侧双图与加载过渡等隐形交互做约 2 秒防误触管控（`dwellMs >= 2000`）后即可快速点选分数与评价标签；随机混入约 5% 标准校准题检测准确率。 |
 | **UGC 图片内容安全与压缩** | 凡跨用户展示的上传图片（作品照、成品照、售后图等）强制接入微信 `security.mediaCheckAsync` 图片内容安全审核（防小程序提审拒审）；前端上传前统一压缩至 ≤500KB 控制云存储流量成本。 |
 
 ### 2.3 `admin` Web 后台鉴权方案
@@ -81,7 +81,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
   * 身份与跨端：`buyerOpenid?`, `weaverOpenid?`, `unionid?`, `phone`（唯一索引）, `nickname`, `avatarFileId`
   * 角色与标签：`roles: ('buyer'|'weaver'|'volunteer'|'creator'|'admin')[]`, `tags: string[]`
   * 分级实名：`verifyLevel: 'none' | 'phone' | 'payee' | 'full'`, `realName?`, `idCardHash?`, `bankCardEncrypted?`（仅云函数解密，供结款导出）
-  * 织女属性：`weaverNo?`（唯一短号，如 `W0012`）, `regionCode?: 'jzh' | 'north' | 'sw_ygc' | 'nw' | 'south_central'`（所属业务大区，一期优先开放 `jzh` 江浙沪圈）, `shippingMode: 'auto_pickup' | 'self_dropoff'`（默认系统自动上门取件；村镇不上门的好织女可切为驿站自寄+填单号按标准价补邮费）, `pool?: 'live' | 'mp'`, `poolRank?`, `cityQuotaKey?`（`省-市`）, `funnelStage: 'none'|'apply_entry'|'trial_make'|'sample_inspect'|'pending_contract'|'approved'|'rejected'`, `ageConfirmedAt?`, `contractSignedAt?`, `contractVersion?`, `acceptingOrders: boolean`, `acceptsTrial: boolean`（阶段 2）, `restDays: string[]`（`YYYY-MM-DD`）, `dailyCapacityMin: number`（自报每日可钩分钟数）, `speedFactor: number`（历史交货手速修正系数，初始 `1.0`，按近 10 单实际耗时在 `0.6 ~ 1.3` 平滑微调）, `stockQuota: Record<string, number>`（常青爆款淡季预做现货配额，如 `{ "TZ-SASA-01": 2 }`）, `savedYarnDraft?: Record<string, number>`（可领 `1–2` 团毛线时预先记下的色号与团数草稿；满 `3` 团提交寄出后自动清空，不统计织女家中余线克重）, `creditScore: number`, `consecutiveTimeouts: number`, `pauseUntil?: number`, `doudianAddressAlias?`, `defaultSendAddrId?`
+  * 织女属性：`weaverNo?`（唯一短号，如 `W0012`）, `regionCode?: 'jzh' | 'north' | 'sw_ygc' | 'nw' | 'south_central'`, `poolTier?: 'priority' | 'reserve' | 'silent_hold'`（全国零拦截报名后静默分流库位）, `shippingMode: 'auto_pickup' | 'self_dropoff'`（**在准入筛选寄回小样环节即摸底核验能否上门取件**：能上门标 `auto_pickup`，村镇不上门自动打标 `self_dropoff` 走驿站自寄+填单号按标准价补邮费）, `pool?: 'live' | 'mp'`, `poolRank?`, `cityQuotaKey?`（`省-市`）, `funnelStage: 'none'|'apply_entry'|'trial_make'|'sample_inspect'|'wait_capacity'|'pending_contract'|'approved'|'rejected'`, `ageConfirmedAt?`, `contractSignedAt?`, `contractVersion?`, `acceptingOrders: boolean`, `acceptsTrial: boolean`（阶段 2）, `restDays: string[]`（`YYYY-MM-DD`）, `dailyCapacityMin: number`, `speedFactor: number`（初始 `1.0`，按近 10 单实际耗时在 `0.6 ~ 1.3` 平滑微调）, `stockQuota: Record<string, number>`, `savedYarnDraft?: Record<string, number>`（可领 `1–2` 团毛线时预先记下的色号与团数草稿；满 `3` 团提交寄出后自动清空，不统计织女家中余线克重）, `unusedBagStickerCount?: number`（剩余可用袋码数，低于阈值触发独立补寄）, `creditScore: number`（初始 `100`，每合格零返工交付 1 单自动加分，满 `120` 自动升熟手免审直发并优先派优单）, `consecutiveTimeouts: number`, `pauseUntil?: number`, `doudianAddressAlias?`, `defaultSendAddrId?`
   * 预留字段：`orgId?: string`（二期团队）, `creatorLevel?: number`
 * 索引：`phone (unique)`, `buyerOpenid (sparse unique)`, `weaverOpenid (sparse unique)`, `unionid (sparse)`, `weaverNo (sparse unique)`, `(pool, acceptingOrders, funnelStage)`
 
@@ -90,21 +90,21 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 * 字段：`ownerUserId`, `type: 'buyer_recv' | 'weaver_send'`, `contactName`, `contactPhone`, `province`, `city`, `district`, `detail`, `isDefault: boolean`, `createdAt`, `updatedAt`
 * 索引：`(ownerUserId, type)`
 
-#### 3) `recruitFunnel`（四步准入漏斗，2026-11-27 按律师定稿更新）
+#### 3) `recruitFunnel`（五关准入与静默分流漏斗，2026-11-29 审定更新）
 * `_id`：`funnel_${userId}`（确定性主键）
 * 字段：
-  * `userId`, `stage: 'apply_entry' | 'trial_make' | 'sample_inspect' | 'pending_contract' | 'approved' | 'rejected'`
-  * 第 1 步（初筛报名页一次提交）：`regionCheckPassed: boolean`（校验在 `activeRecruitRegions` 如江浙沪内）, `ageConfirmed: boolean`（年满 16/18 周岁准入声明，禁未满 16 周岁）, `quizAttempts: number`（≤2，8 道常识自动判分）, `portfolioAttempts: number`（≤2，3 张旧作盲审）, `portfolioReviewId?`
-  * 第 2 步（专用非卖品考级小样拍照初验，**绝不外泄在售爆款商业图解**）：`examSampleCode: string`, `trialAttempts: number`（≤2）, `trialReviewId?`, `trialPassedAt?`
-  * 第 3 步（自费寄考级小样实物入库终验）：`sampleAttempts: number`（≤1，邮费织女自理不报销，属于签约前自愿筛选）, `sampleTrackingNo?`, `sampleReceivedAt?`, `sampleInspectResult?: 'pass'|'fail'`
-  * 第 4 步（签署正式《织女订单承揽合作协议》并按需选购首批材料，**2026-11-27 起取消 200 元保证金**）：`contractSignedAt?`, `contractVersion?`, `initialYarnOrderId?`（独立线材买卖，非押金）
-  * （历史保留字段）：`depositStatus?: 'unpaid' | 'paid' | 'refunded' | 'abolished'`
-  * `cooldownUntil?: number`（超次淘汰后 +30 天）, `firstOrderPkgId?`, `updatedAt`
-* 索引：`(stage, updatedAt)`
+  * `userId`, `stage: 'apply_entry' | 'trial_make' | 'sample_inspect' | 'wait_capacity' | 'pending_contract' | 'approved' | 'rejected'`, `silentPool: 'priority' | 'reserve' | 'silent_hold'`（前台零挫败感、全国报名零拦截，后台静默打标分池）
+  * 第 1 步（审美 10 题 + 图解实测 + 带手写日期纸条旧作防盗图）：`regionCode`, `ageConfirmed: boolean`（年满 18 周岁准入确认）, `aestheticScore: number`, `patternQuizScore: number`, `portfolioAttempts: number`（≤2）, `portfolioReviewId?`
+  * 第 2 步（专用非卖品考级小样正侧 2 张照初验，**绝不外泄在售爆款商业图解**）：`examSampleCode: string`, `trialAttempts: number`（≤2）, `trialReviewId?`, `trialPassedAt?`
+  * 第 3 步（自费寄考级小样实物终验 + **快递上门取件能力考核打标**）：`sampleAttempts: number`（≤1，邮费自理）, `sampleShippingMode?: 'auto_pickup' | 'self_dropoff'`（若考核寄样无法预约上门而走驿站自寄，自动打上 `self_dropoff` 标记继承至正式账号）, `sampleTrackingNo?`, `sampleReceivedAt?`, `sampleInspectResult?: 'pass'|'fail'`
+  * 第 4 步（供需阀门核验 + 零押金在线签署《织女订单承揽合作协议》）：读取 `config/recruitGate`（在库织女单量不足时先停留在 `wait_capacity` 等候池排号，单量充足开闸进 `pending_contract`）；`contractSignedAt?`, `contractVersion?`, `starterKitShipmentId?`（签约自动触发平台耗材点免费寄送新手开工信封包：背印合规标识二维码袋 + 防拆封签 + 刻度卡 + 工号纪念卡；在途期允许白纸尺子手写编号先接首单）
+  * （历史保留字段）：`depositStatus?: 'abolished'`
+  * `firstOrderPkgId?`, `updatedAt`
+* 索引：`(stage, updatedAt)`, `(silentPool, stage)`
 
-#### 4) `volunteers`（粉丝志愿者档案：纯体验荣誉积分 vs 激励审照活动分层）
+#### 4) `volunteers`（粉丝志愿者档案：严禁织女互评 + 点选快审与体验激励）
 * `_id`：`vol_${userId}`（确定性主键）
-* 字段：`userId`, `source: 'fan' | 'weaver' | 'staff'`, `status: 'examining' | 'active' | 'paused' | 'revoked'`（**上岗前必须连过 5 道含歪眼/漏针/缩水真次品的“找茬题”才激活 `active`**）, `onboardingExamPassedAt?`, `incentiveMode: 'pure_honor' | 'task_reward'`（纯体验不设强制日任务；若走「满 5 单评语 ≥30 字赠样品/商城代金券」活动则纳入有偿体验激励协议管理）, `dailyLimit: number`, `todayCount: number`, `todayDate: string`, `points: number`（荣誉积分或活动达标券核销计数，不直接发固定现金工资）, `calibrationTotal: number`, `calibrationCorrect: number`, `recentWeaverIds: string[]`（回避记录）, `joinedAt`
+* 字段：`userId`, `source: 'fan' | 'staff'`（严禁织女角色进入审照池）, `status: 'examining' | 'active' | 'paused' | 'revoked'`（**上岗前必须连过 5 道含歪眼/漏针/缩水真次品的“找茬题”才激活 `active`**）, `onboardingExamPassedAt?`, `incentiveMode: 'pure_honor' | 'experiential_perk'`（废除强制写 30 字长评要求，统一采用一键点选问题标签；不发固定现金工资，用社区徽章、新品内测优先体验权与微瑕孤品/代金券兑换维持长期热情）, `dailyLimit: number`, `todayCount: number`, `todayDate: string`, `points: number`, `calibrationTotal: number`, `calibrationCorrect: number`, `recentWeaverIds: string[]`（回避记录）, `joinedAt`
 * 索引：`(status, todayDate)`
 
 ---
@@ -115,20 +115,20 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 * `_id`：`<skuCode>`（如 `TZ-SASA-01`，与抖店商家编码一致）
 * 字段：
   * 基础与工时：`name`, `riskClass: 'core' | 'trial'`（阶段 1 仅 `core`）, `standardMin: number`（标准工时分钟）, `patternId`
-  * **线材克重 BOM（2026-11-24 新增）**：`yarnBom: Array<{ yarnCode: string, netWeightG: number }>`（每色实测净耗克重，整数克）, `wasteRateBp: number`（损耗冗余万分比，默认 `1000` 即 10%，应对手劲松紧与接线头损耗）, `extraAccessoryCostFen: number`（眼睛/填充棉/扣件等固定辅料费）
+  * **线材克重 BOM 与源头去辅料化原则（2026-11-29 更新）**：`yarnBom: Array<{ yarnCode: string, netWeightG: number }>`（每色实测净耗克重，整数克）, `wasteRateBp: number`（默认 `1000` 即 10%）, `extraAccessoryCostFen: number`（**产品研发源头尽可能减少直至不用额外辅料**，五官等优先用毛线钩绣完成，常规纯毛线款本项为 `0`）
   * **自动核算材料费与线材池计提**：
     * 单色含损耗克重：`consumedG = ceil(netWeightG * (10000 + wasteRateBp) / 10000)`
     * 单件材料费 `materialCostFen = sum( ceil(consumedG * yarn.unitCostFen / yarn.unitWeightG) ) + extraAccessoryCostFen`
     * `yarnPoolAccrualFen`（每单划入织女线材池，**≥ `materialCostFen` 且直接计入产品定价成本**，从数学上保证线材池永不亏空）
-  * 费用、博主把关与版权：`craftFeeFen`, `royaltyFen`（创作固定分成，自有款为 0）, `creatorQcFeeFen`（**预留接缝**：博主亲自审照把关分成，自有款为 0）, `trafficCommissionBp`（**预留接缝**：博主自带流量成交分成万分比）, `creatorUserId?`（原创手工博主 `userId`）, `tutorialVideoUrl?`（博主教学视频）, `qcOwner: 'volunteer_or_admin' | 'creator_led'`（开启 `creator_led` 时该款成品照与试做照直接推给原创博主把关，超时运营兜底）, `requiresEnrollment: boolean`（是否限量报名特色材料款）, `enrollmentQuota?: number`, `enrollmentMinOrderCount?: number`, `weaverShipShareFen`（织女分摊固定邮费，如 300 分）, `ownerType: 'platform' | 'creator'`, `licenseDocId`, `status: 'draft' | 'active' | 'archived'`
+  * 费用、无利润专款标识、博主把关与版权：`isZeroProfitSku: boolean`（**并非全店零抽佣**：仅直播间单独设计的无利润引流专款设为 `true` 并公开成本构成，常规商品为 `false` 保留合理平台毛利；全端禁用「零抽佣/公益/慈善」字眼）, `craftFeeFen`, `royaltyFen`（创作固定分成，自有款为 0）, `creatorQcFeeFen`（**预留接缝**：博主亲自审照把关分成，自有款为 0）, `trafficCommissionBp`（**预留接缝**：博主自带流量成交分成万分比）, `creatorUserId?`（原创手工博主 `userId`）, `tutorialVideoUrl?`（博主教学视频）, `qcOwner: 'volunteer_or_admin' | 'creator_led'`（开启 `creator_led` 时该款成品照与试做照直接推给原创博主把关，超时运营兜底）, `requiresEnrollment: boolean`（是否限量报名特色材料款）, `enrollmentQuota?: number`, `enrollmentMinOrderCount?: number`, `weaverShipShareFen`（织女分摊固定邮费，如 300 分）, `ownerType: 'platform' | 'creator'`, `licenseDocId`, `status: 'draft' | 'active' | 'archived'`
 
-#### 6) `products`（小程序买家端上架商品）
+#### 6) `products`（小程序买家端上架商品：支持消费者自选是否定制）
 * `_id`：`prod_<ulid>`
-* 字段：`skuCode`, `saleType: 'made_to_order' | 'ready_stock'`（定制排单 3–5 天发 / 成品余货专区 48h 发）, `isPersonalizedCustom: boolean`（**依法区分 7 天无理由**：常规固定款及仅选配件颜色设为 `false`，支持 7 天无理由；含绣买家姓名/拼音缩写等专属定制设为 `true`，下单前必须由买家主动勾选不可退确认并落库留痕）, `qualityGradeNoticeVersion: string`（公示《三级质量分级标准》版本）, `title`, `coverFileIds: string[]`, `detailFileIds: string[]`, `priceFen`, `buyerShipFeeFen`, `etaText: string`（默认“下单后 3–5 天内发出”或“现货 48 小时内发出”）, `sortOrder`, `isOnSale: boolean`, `updatedAt`
+* 字段：`skuCode`, `saleType: 'made_to_order' | 'ready_stock'`（定制排单 3–5 天发 / 成品余货专区 48h 发）, `allowCustomOption: boolean`（**销售页内置消费者自选定制开关**：买家不开启定制时按常规款支持防拆封签完好 7 天无理由退货；买家自主开启定制如绣姓名拼音缩写时，收取 `customFeeFen?` 且下单前必须由买家主动勾选非默认不可退确认框落库留痕）, `isZeroProfitDisplay: boolean`, `costBreakdownPublic?: { craftFeeFen: number, materialFeeFen: number, packAndShipFen: number, platformServiceFeeFen: number }`, `qualityGradeNoticeVersion: string`（公示《三级质量分级标准》版本）, `title`, `coverFileIds: string[]`, `detailFileIds: string[]`, `priceFen`, `buyerShipFeeFen`, `etaText: string`（默认“下单后 3–5 天内发出”或“现货 48 小时内发出”）, `sortOrder`, `isOnSale: boolean`, `updatedAt`
 * 索引：`(isOnSale, saleType, sortOrder)`, `skuCode`
 
 #### 7) `patterns`（歌词式图解）与 `patternModules`（可拼装图解部件库）
-* `patterns._id`：`pat_<ulid>`；字段：`skuCode`, `version`, `sourceModuleIds?: string[]`, `parts: Array<{ partName, moduleId?, steps: Array<{ rowNo, text, stitchCount?, note?, imageFileId? }> }>`, `authorUserId`, `copyrightDocId`, `status: 'draft' | 'approved'`, `updatedAt`
+* `patterns._id`：`pat_<ulid>`；字段：`skuCode`, `version`, `sourceModuleIds?: string[]`, `parts: Array<{ partName, moduleId?, steps: Array<{ rowNo, text, stitchCount?, note?, imageFileId?, tipVideoUrl?, tipLabel? }> }>`（**特殊钩织技巧行支持挂载 `tipVideoUrl` 短视频直观讲解**，织女点按才弹出播放，平时不自动发声抢音频焦点）, `authorUserId`, `copyrightDocId`, `status: 'draft' | 'approved'`, `updatedAt`
 * `patternModules._id`：`mod_<code>`；字段：`name`, `category: 'body' | 'head' | 'outfit' | 'accessory' | 'joint'`, `standardMin`, `yarnBom: Array<{ yarnCode, netWeightG, slotKey? }>`（支持按 `slotKey` 换色定制）, `extraAccessoryCostFen`, `steps`, `authorUserId`, `status`——由 `@wxtz/shared` 的 `composeModularPatternAndBom()` 自动合并局部工时、局部克重 BOM 与歌词步骤。
 
 #### 8) `weaverStock`（织女成品余货与淡季配额预备现货，带并发防超卖预占锁）
@@ -164,14 +164,14 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 * 字段：`packageId`, `attemptNo`, `weaverId`, `matchTier: 'stock' | 'repeat' | 'same_province' | 'same_region' | 'national'`, `status: 'pending' | 'accepted' | 'rejected' | 'timeout' | 'cancelled'`, `offeredAt`, `smsReminderSentAt?`（50 分钟补发短信标记）, `expireAt`（+60 分钟）, `respondedAt?`, `yarnAvailabilityConfirmed: boolean`（注：线团无条码可扫，色号归属由小程序领线记录掌控，接单仅确认手头有余量）
 * 索引：`(status, expireAt)`, `(weaverId, status)`
 
-#### 13) `photoReviews`（统一审照单：3 张固定标准机位 + 2 小时超时快审 SLA）
+#### 13) `photoReviews`（统一审照单：精简为「正面 + 侧面」2 张标准照 + 看图说话驳回 + 2 小时快审 SLA）
 * `_id`：`rev_<ulid>`
-* 字段：`scene: 'shipment_qc' | 'funnel_portfolio' | 'funnel_trial'`, `targetId`（`packageId` 或 `funnelId`）, `weaverId`（**仅后端校验用，严禁下发给志愿者**）, `skuCode?`, `photoSlots?: { frontOnScaleCard: string, backStitch: string, sidePlumpness: string }`（**出货成品照强制 3 机位：正面压标准刻度比对卡验尺寸 / 背面特写验藏线 / 侧面捏压验饱满度**；随袋码贴纸一并寄发纸质标准刻度比对卡）, `photoFileIds: string[]`, `imageHashes: string[]`（pHash 跨单/跨织女查重）, `duplicateFlag: boolean`, `exifMeta?: object`, `isCalibrationSample: boolean`, `requiredVotes: number`（默认 5）, `slaDeadlineAt: number`（**默认提交 +2 小时：超时未凑齐 5 票时，若已有 ≥2 位高准确率志愿者全给通过且无差评则自动放行，否则弹运营秒审**）, `voteCount: number`, `avgScore?: number`, `scoreSpread?: number`（极差 ≥3 转复议）, `status: 'pending' | 'needs_admin' | 'approved' | 'rejected'`, `rejectReason?`, `finalDecisionBy?`, `createdAt`, `decidedAt?`
+* 字段：`scene: 'shipment_qc' | 'funnel_portfolio' | 'funnel_trial'`, `targetId`（`packageId` 或 `funnelId`）, `weaverId`（**仅后端校验用，严禁下发给志愿者**）, `skuCode?`, `photoSlots?: { frontOnScaleCard: string, sidePlumpness: string }`（**2026-11-29 审定减负：砍掉单独背面照，出货与试钩照仅采集 2 个角度——正面压标准刻度卡验尺寸造型、侧面轻捏验立体饱满度与收口**）, `photoFileIds: string[]`, `imageHashes: string[]`（pHash 跨单/跨织女查重，免审单同样落库防老图复拍套用）, `duplicateFlag: boolean`, `exifMeta?: object`, `isCalibrationSample: boolean`, `requiredVotes: number`（默认 5）, `slaDeadlineAt: number`（**默认提交 +2 小时：超时未凑齐 5 票时，若已有 ≥2 位高准确率志愿者全给通过且无差评则自动放行，否则弹运营秒审**）, `voteCount: number`, `avgScore?: number`, `scoreSpread?: number`, `status: 'pending' | 'needs_admin' | 'approved' | 'rejected'`, `rejectPartTags?: string[]`（驳回必选部位问题标签，禁止纯抽象文字评语）, `comparisonPhotoPair?: { goodFileId: string, badFileId: string }`（「看图说话」正误实拍对比图）, `rejectReason?`, `finalDecisionBy?`, `createdAt`, `decidedAt?`
 * 索引：`(status, slaDeadlineAt)`, `(status, scene, createdAt)`, `imageHashes`, `(targetId, scene)`
 
-#### 14) `volunteerVotes`（粉丝志愿者匿名打分票）
+#### 14) `volunteerVotes`（粉丝志愿者匿名快速打分票）
 * `_id`：`vote_${reviewId}_${volunteerUserId}`（确定性主键，一人一票）
-* 字段：`reviewId`, `volunteerUserId`, `score: number`（1–5 或通过/不通过）, `tags: string[]`, `dwellMs: number`（强制校验 `>= 8000`）, `isCalibrationHit?: boolean`, `createdAt`
+* 字段：`reviewId`, `volunteerUserId`, `score: number`（1–5 或通过/不通过）, `tags: string[]`（一键点选评价标签）, `dwellMs: number`（通过双图浏览与过渡加载等隐形设计自然管控 `>= 2000`，取消生硬 8 秒倒计时限制）, `isCalibrationHit?: boolean`, `createdAt`
 * 索引：`(reviewId)`, `(volunteerUserId, createdAt)`
 
 #### 15) `shipments`（物流发货单，兼容村镇驿站自寄兜底）
@@ -190,30 +190,33 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 
 #### 17) `refunds`（退款单）
 * `_id`：`ref_${orderId}_${seq}`（确定性主键）
-* 字段：`orderId`, `packageId`, `channel`, `trigger: 'buyer_pre_dispatch' | 'buyer_in_making' | 'buyer_return_7d' | 'quality_defect' | 'logistics_loss'`, `autoApproved: boolean`, `amountFen`, `wxRefundId?`, `weaverCraftPolicy: 'none' | 'keep_as_stock' | 'keep_paid' | 'forfeit_craft_only'`, `status: 'pending_review' | 'refunding' | 'succeeded' | 'rejected' | 'failed'`, `operatorId?`, `reason`, `createdAt`, `completedAt?`（注：无客观质量瑕疵的 `buyer_return_7d` 7 天无理由退货，不得扣减织女对应工价）
+* 字段：`orderId`, `packageId`, `channel`, `trigger: 'buyer_pre_dispatch' | 'buyer_in_making' | 'buyer_return_7d' | 'quality_defect' | 'logistics_loss'`, `autoApproved: boolean`, `amountFen`, `wxRefundId?`, `weaverCraftPolicy: 'none' | 'keep_as_stock' | 'keep_paid' | 'forfeit_craft_only'`, `status: 'pending_review' | 'refunding' | 'succeeded' | 'rejected' | 'failed'`, `operatorId?`, `reason`, `createdAt`, `completedAt?`（注：`buyer_return_7d` 实物不在织女家中，严禁写入 `weaverStock`；关于退货与丢件的平台刚性工价兜底规则已于 2026-11-29 移入暂缓池，待小批量真实跑单数据后再定细则）
 * 索引：`(status, createdAt)`, `orderId`, `packageId`
 
-#### 18) `tickets`（织女工单 & 小程序售后单）
+#### 18) `tickets`（织女语音/点选工单 & 小程序售后单）
 * `_id`：`tkt_<ulid>`
-* 字段：`userId`, `role: 'buyer' | 'weaver'`, `type: 'order_issue' | 'after_sale' | 'yarn_issue' | 'pattern_bug' | 'other'`, `relatedId?`, `content`, `photoFileIds: string[]`, `status: 'open' | 'processing' | 'resolved'`, `reply?`, `handlerId?`, `createdAt`, `updatedAt`
+* 字段：`userId`, `role: 'buyer' | 'weaver'`, `type: 'order_issue' | 'after_sale' | 'yarn_issue' | 'pattern_bug' | 'bag_supply' | 'other'`, `relatedId?`, `content`, `voiceFileId?`（支持低识字织女按住发语音免打字）, `voiceDurationSec?`, `photoFileIds: string[]`, `status: 'open' | 'processing' | 'resolved'`, `reply?`, `handlerId?`, `createdAt`, `updatedAt`
 * 索引：`(status, role, createdAt)`, `userId`
 
 ---
 
-### 3.5 线材、袋码与复式账本（6 集合）
+### 3.5 线材、异地包装袋耗材与复式账本（6 集合）
 
-#### 19) `yarnCatalog`（线材与标准辅料包目录）
+#### 19) `yarnCatalog`（12 基础色指定毛线目录，合作供应商选型中）
 * `_id`：`<yarnCode>`
-* 字段：`name`, `brand`, `itemType: 'yarn' | 'accessory_kit' | 'material_pack'`（**将指定规格 PP 填充棉、安全眼、钥匙扣件、胶水套件化并入江浙沪主供应商同仓代发**，统一锁死辅料品质）, `isBase12: boolean`, `isMaterialPack: boolean`, `packItems?: Array<{ yarnCode, qty }>`, `unitWeightG: number`（每团标准克重，整数克，如 50g；辅料包可为 0）, `unitCostFen`, `supplierId`（默认江浙沪主供应商，后期支持按 `regionCode` 路由区域供应商）, `supplierSkuCode`（**严格对齐主供应商官方编码**）, `status: 'active' | 'out_of_stock' | 'archived'`
+* 字段：`name`, `brand`, `itemType: 'yarn' | 'accessory_kit' | 'material_pack'`（**2026-11-29 审定：合作毛线供应商仍在选型中，且产品设计源头主动减少直至不用额外辅料，日常聚焦 12 基础色毛线统管**）, `isBase12: boolean`, `isMaterialPack: boolean`, `packItems?: Array<{ yarnCode, qty }>`, `unitWeightG: number`（每团标准克重，整数克，如 50g）, `unitCostFen`, `supplierId`（待选定合作毛线供应商）, `supplierSkuCode`（对齐合作供应商官方编码）, `status: 'active' | 'out_of_stock' | 'archived'`
 
 #### 20) `yarnClaims`（每周线材申领，表格一件代发）
 * `_id`：`claim_${weaverId}_${weekKey}`（确定性主键，如 `claim_usr_xxx_2026W48`）
-* 字段：`weaverId`, `weekKey`, `sendAddrId`（引用织女地址）, `items: Array<{ yarnCode, supplierSkuCode, qty, unitWeightG, unitCostFen }>`, `totalQty: number`（校验 `>= 3` 团或含整包材料包；服务端将后台 `yarnPoolBalanceFen` 按 `skeinRedeemUnitFen` 折算为整数可领团数 `redeemableSkeins`，不向织女端暴露分值或金额；满 `1` 团即提示并可预记颜色，满 `3` 团支持部分支取如可领 6 团先寄 3 团留 3 团）, `materialsCostFen`, `shippingFeeFen`（含周度集单运费折算）, `status: 'reserved' | 'confirmed' | 'dispatched' | 'received' | 'cancelled'`（`exported` 与 `shipped` 合并为 `dispatched`，不强制回导几百条运单号）, `exportBatchId?`, `receivedConfirmedAt?`, `confirmPhotoFileId?`（织女收货点击确认流转至 `received`）, `createdAt`
+* 字段：`weaverId`, `weekKey`, `sendAddrId`（引用织女地址）, `items: Array<{ yarnCode, supplierSkuCode, qty, unitWeightG, unitCostFen }>`, `totalQty: number`（校验 `>= 3` 团；服务端将后台 `yarnPoolBalanceFen` 按 `skeinRedeemUnitFen` 折算为整数可领团数 `redeemableSkeins`，不向织女端暴露分值或金额；满 `1` 团即提示并可预记颜色，满 `3` 团支持部分支取）, `materialsCostFen`, `shippingFeeFen`, `status: 'reserved' | 'confirmed' | 'dispatched' | 'received' | 'cancelled'`, `exportBatchId?`, `receivedConfirmedAt?`, `confirmPhotoFileId?`, `createdAt`
 * 索引：`(status, weekKey)`, `exportBatchId (sparse)`
 
-#### 21) `bagStickers`（封袋贴纸袋码）
+#### 21) `bagStickers`（定制二维码包装袋与防拆封签：异地独立分仓补寄 + 背印防打假合规标识）
 * `_id`：`stk_<code>`
-* 字段：`code`, `weaverId`, `batchId`, `status: 'unused' | 'bound' | 'void'`, `boundPackageId?`, `boundAt?`
+* 字段：`code`, `weaverId`, `batchId`, `isTempHandwritten?: boolean`（新手包在途或耗材断档期允许拍手写编号并附合规说明小卡应急放行）, `status: 'unused' | 'bound' | 'void'`, `boundPackageId?`, `boundAt?`
+* **物理合规与异地补寄规则（2026-11-29 定）**：
+  1. **防三无与玩具打假背标**：平台定制二维码包装袋背面统一规范印刷品名、出品方名称与地址、材质、执行标准及「14 周岁以上成人收藏摆件挂件，非儿童玩具」警示；随袋配发仅印有织女工号与完工日期的手作温度小卡（零私联信息）。
+  2. **与毛线异地分仓独立补寄**：二维码包装袋与外部供应商毛线不在同一地点寄送，严禁假设混装塞入毛线包裹；系统监测织女剩余 `unused` 袋码 `< 10` 时自动生成平台耗材点独立补寄待办（同时开放织女端一键免费申领补充袋）。
 * 索引：`(weaverId, status)`
 
 #### 22) `ledgerAccounts`（复式账科目表，待会计终审口径）
@@ -294,23 +297,21 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 1. **入池与取消**：抖店订单经 CSV 导入进 `confirming`（次日 8:30 重导先处理退款）；小程序订单微信支付回调成功直接进 `waiting_dispatch`，派单前买家申请退款由云函数自动调微信退款并转 `cancelled_full`，开工后申请退款进 `refunds(pending_review)` 由运营审核通过后转 `cancelled_made` 并继续做完转入 `weaverStock`。
 2. **发货与签收**：`douyin_online` 在 `ready_to_ship` 进后台待发货清单，运营在中通吉 ERP / 在线寄件操作并回导运单/签收；`mp_wechat` 进入 `ready_to_ship` 时自动触发快递100 上门取件 API（失败自动重约 ≤2 次，仍失败进 `manual_hold`），由快递100 HTTPS 回调驱动 `shipped` 与 `signed`。
 
-### 4.2 四步准入漏斗状态机 `RECRUIT_FUNNEL_SPEC`（2026-11-27 按律师定稿修订）
+### 4.2 五关静默分流准入状态机 `RECRUIT_FUNNEL_SPEC`（2026-11-29 审定更新）
 ```text
-[apply_entry] (第1步·初筛报名页：校验江浙沪等开放大区 + 16+/18+年龄声明 + 8道常识 + 3张旧作盲审，≤2次)
-   │ 审查通过 ──► 告知将试做【专用非卖品考级小样】（零保证金）
+[apply_entry] (第1步·全国零拦截报名 + 18+年龄确认 + 10道审美暗测 + 图解实测 + 带日期纸条旧作)
+   │ 前台零失败提示，后台静默分入优先库 / 储备库 / 静默不派单库
    ▼
-[trial_make] (第2步·专用非卖品考级小样拍照初验：40分钟涵盖核心针法，零商业图解泄密风险，≤2次)
+[trial_make] (第2步·专用非卖品考级小样正侧 2 张照初验：零商业图解泄密风险，≤2次)
    │ 通过
    ▼
-[sample_inspect] (第3步·自费寄考级小样实物入库终验，签约前自愿筛选，允许重寄1次)
-   │ 终验通过
+[sample_inspect] (第3步·自费寄考级小样实物终验 + 考核标记快递能否上门取件 auto_pickup / self_dropoff)
+   │ 终验通过 ──► 读取 config/recruitGate（在库织女单量不足时先停在 [wait_capacity] 等候池排号）
    ▼
-[pending_contract] (第4步·在线一次性签署正式《织女订单承揽合作协议》，按需选购首批指定材料，不收保证金)
-   │ 签约完成
+[pending_contract] (第4步·单量充足开闸，零押金在线签署正式《织女订单承揽合作协议》)
+   │ 签约完成（同步触发平台耗材点独立免费寄送新手包，在途期可用白纸尺子编号先接首单）
    ▼
-[approved]（正式开通接单权限，自主开关接单；每单同步生成电子《订单确认单》）
-   │
-   └── 任一阶段超重提次数或未满年龄 ──► [rejected]（设置 cooldownUntil = now + 30天）
+[approved]（正式开通接单权限，继承考核期 shippingMode 标记，自主开关接单；每单同步生成电子《订单确认单》）
 ```
 
 ### 4.3 织女产能与安全可售库存算法 `CAPACITY_SPEC`（2026-11-28 更新：纯工时窗口 + 成品余货）
@@ -342,9 +343,9 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 | 云函数名 | 服务对象 | 核心 Action |
 |---|---|---|
 | `auth` | 双端 + Admin | 跨端登录归并（openid → phone → `userId`）、分级实名提交、角色查询 |
-| `buyer` | `mp-buyer` | 商品与余货列表（带实时剩余工时 70% 容量检查）、下单生成微信预支付单、地址管理、申请退款（派单前自动秒退 / 开工后转人工）、订单物流查询、到货提醒订阅 |
-| `weaver` | `mp-weaver` | 一键接单/拒单（余货复用直通装袋，接单生成《订单确认单》）、串行队列与歌词式图解获取（仅队首 `queueSeq=1` 解锁）、需审单裸拍送审 + 审过扫袋码装袋封签（免审单一步合二为一）、免费毛线按整数团展示与申领（1 团即提示并支持 `saveYarnDraft` 预记颜色、满 3 团起寄且支持部分支取，走 `weaverAccounts` 原子锁防透支）、电子签署《织女订单承揽合作协议》、收入账单、漏斗提交、工单、内部图解编辑器 |
-| `volunteer` | `mp-buyer`（角色入口） | 拉取盲审卡片（去织女身份、回避规则、混入 5% 校准题）、提交评分（校验停留 ≥8 秒）、荣誉积分与激励任务达标发放 |
+| `buyer` | `mp-buyer` | 商品与余货列表（带实时剩余工时 70% 容量检查、直播无利润专款成本公示、销售页买家自选定制开关）、下单生成微信预支付单（选定制须主动勾选不可退确认）、地址管理、去身份手作实况订单进度查询、申请退款（派单前自动秒退 / 开工后转人工）、到货提醒订阅 |
+| `weaver` | `mp-weaver` | 一键接单/拒单（余货复用直通装袋，接单生成《订单确认单》）、串行队列与歌词式图解获取（仅队首 `queueSeq=1` 解锁，支持特殊技巧短视频按需点看）、需审单正侧 2 张裸拍送审 + 审过扫袋码装袋封签（免审单一步合二为一，含看图说话式部位标签与对比图驳回）、免费毛线按整数团展示与申领（满 1 团可记、满 3 团起寄支持部分支取）、二维码包装袋异地独立免费补领与断档手写码应急、零押金电子签署《织女订单承揽合作协议》、收入账单、漏斗提交、语音/点选工单 |
+| `volunteer` | `mp-buyer`（角色入口） | 5 道真次品找茬上岗考核（严禁织女角色进入）、拉取盲审卡片（去织女身份、正侧 2 张图、混入 5% 校准题）、提交快速评分（约 2 秒隐形浏览防误触管控 + 一键标签点选，无强制 8 秒锁与 30 字长评）、荣誉徽章与新品体验权/微瑕孤品兑换 |
 | `admin` | `admin` Web | JWT/扫码鉴权；**首页实时计算今晚直播各款安全可售件数**；**抖店导单页双框防呆（未传售后退款表且未勾选确认“今日0退款”时锁死派单按钮）**；待发货清单与按织女分组导出、每周线材申领按主供应商模板一键导出 CSV 并标 `dispatched`、漏斗终审与样品入库验收、成品照复核、异常改派、14 天结款网银批量模板生成与打款确认、款式 BOM/商品/个性化定制属性/配置管理 |
 | `webhook-wxpay` | 微信支付回调 | 验签解密 → 幂等更新 `payments`/`refunds` → 写复式账 → 驱动 `orders`/`orderPackages` 状态 |
 | `webhook-kuaidi100` | 快递100 回调 | 验签 → 写运单号/实际运费 → 驱动 `shipments` 与 `orderPackages`（`shipped` / `signed` / 异常重试） |

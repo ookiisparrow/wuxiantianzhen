@@ -1,0 +1,1826 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>无限天真 · 32 条项目根本意图逐页审定</title>
+<style>
+:root {
+  --bg: #F5F6F8;
+  --card: #FFFFFF;
+  --soft: #EEF0F4;
+  --line: #DDE2EC;
+  --brand: #293B63;
+  --brand-deep: #1D2B4A;
+  --brand-soft: #F0F3F9;
+  --ok: #177245;
+  --ok-soft: #E7F4EE;
+  --warn: #945610;
+  --warn-soft: #FDF3E4;
+  --err: #C43626;
+  --err-soft: #FCECE9;
+  --ink: rgba(17, 24, 39, 0.92);
+  --ink-mid: rgba(17, 24, 39, 0.64);
+  --ink-weak: rgba(17, 24, 39, 0.46);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11151E;
+    --card: #1A202E;
+    --soft: #232B3D;
+    --line: #2F3A52;
+    --brand: #8BA6E8;
+    --brand-deep: #A6BCF2;
+    --brand-soft: #1F2A42;
+    --ok: #58C28D;
+    --ok-soft: #162E24;
+    --warn: #EAA956;
+    --warn-soft: #312516;
+    --err: #F08275;
+    --err-soft: #341D1B;
+    --ink: rgba(243, 246, 252, 0.94);
+    --ink-mid: rgba(243, 246, 252, 0.68);
+    --ink-weak: rgba(243, 246, 252, 0.48);
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.shell {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 18px 16px 64px;
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+/* Left Quick Directory */
+.sidebar {
+  position: sticky;
+  top: 16px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 12px;
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.side-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.side-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-mid);
+  background: var(--soft);
+  padding: 2px 8px;
+  border-radius: 99px;
+}
+
+.filter-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  background: var(--soft);
+  padding: 3px;
+  border-radius: 8px;
+}
+
+.fbtn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-mid);
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 2px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.fbtn.active {
+  background: var(--card);
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.nav-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-right: 2px;
+}
+
+.dim-header {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-weak);
+  padding: 8px 6px 3px;
+  margin-top: 2px;
+}
+
+.nav-item {
+  display: grid;
+  grid-template-columns: 26px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 120ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .nav-item:hover { background: var(--soft); }
+}
+
+.nav-item.cur {
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.nav-no {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-weak);
+}
+
+.nav-item.cur .nav-no { color: var(--brand); }
+
+.nav-txt {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--line);
+  flex-shrink: 0;
+}
+.dot.keep { background: var(--ok); }
+.dot.tweak { background: var(--brand); }
+.dot.defer { background: var(--warn); }
+.dot.drop { background: var(--err); }
+
+.side-foot {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  display: flex;
+  gap: 6px;
+}
+
+/* Main Stage */
+.stage {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.topbar {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toprow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.top-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink-mid);
+  font-variant-numeric: tabular-nums;
+}
+
+.strip {
+  display: grid;
+  grid-template-columns: repeat(32, 1fr);
+  gap: 3px;
+}
+
+.seg {
+  height: 8px;
+  border: 0;
+  padding: 0;
+  border-radius: 3px;
+  background: var(--soft);
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out), background 140ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .seg:hover { transform: scaleY(1.35); }
+}
+
+.seg.keep { background: var(--ok); }
+.seg.tweak { background: var(--brand); }
+.seg.defer { background: var(--warn); }
+.seg.drop { background: var(--err); }
+.seg.cur {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+/* Intent Page Card */
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  box-shadow: 0 2px 10px rgba(17, 24, 39, 0.03);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand);
+  font-variant-numeric: tabular-nums;
+}
+
+.dim-pill {
+  background: var(--brand-soft);
+  color: var(--brand);
+  padding: 2px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.audit-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 99px;
+}
+.audit-pill.aligned { background: var(--ok-soft); color: var(--ok); }
+.audit-pill.partial { background: var(--brand-soft); color: var(--brand); }
+.audit-pill.conflict { background: var(--err-soft); color: var(--err); }
+.audit-pill.missing { background: var(--warn-soft); color: var(--warn); }
+
+h1 {
+  font-size: 22px;
+  line-height: 1.4;
+  font-weight: 600;
+  margin: 0;
+  color: var(--ink);
+}
+
+.scene-box {
+  background: var(--warn-soft);
+  border-left: 4px solid var(--warn);
+  border-radius: 0 10px 10px 0;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.box-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warn);
+  letter-spacing: 0.02em;
+}
+
+.scene-box p, .mech-box p {
+  margin: 0;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.mech-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.mech-box {
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mech-box .box-label {
+  color: var(--ink-mid);
+}
+
+.mech-box p {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.divider {
+  height: 1px;
+  background: var(--line);
+  margin: 2px 0;
+}
+
+.sec-heading {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  margin: 0 0 8px;
+}
+
+/* Judgment Radio Grid */
+.opts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+.opt-card {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  cursor: pointer;
+  min-height: 50px;
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .opt-card:hover { border-color: var(--brand); }
+}
+
+.opt-card input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.opt-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-mid);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.opt-title {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.opt-desc {
+  display: block;
+  font-size: 13px;
+  color: var(--ink-mid);
+  margin-top: 2px;
+}
+
+.opt-card.sel-KEEP { border-color: var(--ok); background: var(--ok-soft); }
+.opt-card.sel-KEEP .opt-badge { background: var(--ok); border-color: var(--ok); color: #fff; }
+
+.opt-card.sel-TWEAK { border-color: var(--brand); background: var(--brand-soft); }
+.opt-card.sel-TWEAK .opt-badge { background: var(--brand); border-color: var(--brand); color: #fff; }
+
+.opt-card.sel-DEFER { border-color: var(--warn); background: var(--warn-soft); }
+.opt-card.sel-DEFER .opt-badge { background: var(--warn); border-color: var(--warn); color: #fff; }
+
+.opt-card.sel-DROP { border-color: var(--err); background: var(--err-soft); }
+.opt-card.sel-DROP .opt-badge { background: var(--err); border-color: var(--err); color: #fff; }
+
+/* Input Fields */
+.inputs-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--soft);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.field-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.field-label .req {
+  color: var(--brand);
+  margin-left: 4px;
+}
+
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--brand);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+@media (hover: hover) {
+  .link-btn:hover { background: var(--brand-soft); }
+}
+
+input[type="text"], textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 17px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1.5px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 13px;
+  line-height: 1.55;
+  transition: border-color 140ms var(--ease-out);
+}
+
+textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+
+input[type="text"]:focus, textarea:focus {
+  outline: none;
+  border-color: var(--brand);
+}
+
+input::placeholder, textarea::placeholder {
+  color: var(--ink-weak);
+  font-size: 14px;
+}
+
+/* Footer Nav */
+.foot-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.nav-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 9px;
+  border: 1.5px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), transform 100ms var(--ease-out);
+}
+
+.btn:active { transform: scale(0.985); }
+
+@media (hover: hover) {
+  .btn:hover { border-color: var(--brand); }
+}
+
+.btn.primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .btn.primary { color: #0E1420; }
+}
+
+.btn.keep-next {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.btn.small {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.btn.mobile-dir-btn {
+  display: none;
+}
+
+/* Cover & Summary */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.stat-card {
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.stat-num {
+  font-size: 28px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.stat-lab {
+  font-size: 12px;
+  color: var(--ink-mid);
+  margin-top: 3px;
+}
+
+.dim-overview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.dim-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--card);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: var(--ink);
+  transition: border-color 140ms var(--ease-out);
+}
+
+@media (hover: hover) {
+  .dim-card:hover { border-color: var(--brand); }
+}
+
+.dim-card b {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+
+.dim-card span {
+  font-size: 13px;
+  color: var(--ink-mid);
+}
+
+.sum-filter-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sum-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.sum-row {
+  display: grid;
+  grid-template-columns: 42px 1fr auto;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  align-items: start;
+}
+
+.sum-row:first-child { border-top: 0; }
+
+.sum-no {
+  font-weight: 600;
+  color: var(--ink-mid);
+  font-variant-numeric: tabular-nums;
+}
+
+.sum-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.sum-sub {
+  font-size: 14px;
+  margin-top: 4px;
+  color: var(--ink-mid);
+  white-space: pre-wrap;
+}
+
+.tag {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 99px;
+  margin-right: 6px;
+}
+.tag.keep { background: var(--ok-soft); color: var(--ok); }
+.tag.tweak { background: var(--brand-soft); color: var(--brand); }
+.tag.defer { background: var(--warn-soft); color: var(--warn); }
+.tag.drop { background: var(--err-soft); color: var(--err); }
+.tag.pend { border: 1px solid var(--line); color: var(--ink-mid); }
+
+.banner {
+  border-radius: 10px;
+  padding: 12px 15px;
+  font-size: 14px;
+}
+.banner.ok { background: var(--ok-soft); border: 1px solid var(--ok); color: var(--ok); }
+.banner.warn { background: var(--warn-soft); border: 1px solid var(--warn); color: var(--warn); }
+
+.copybox {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  min-height: 240px;
+}
+
+.kbd-hint {
+  font-size: 12px;
+  color: var(--ink-weak);
+}
+
+/* Mobile Drawer Support */
+.drawer-mask {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+  .btn.mobile-dir-btn {
+    display: inline-flex;
+  }
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(300px, 86vw);
+    max-height: none;
+    border-radius: 0 14px 14px 0;
+    z-index: 50;
+    transform: translateX(-104%);
+    transition: transform 200ms var(--ease-out);
+  }
+  .sidebar.open {
+    transform: translateX(0);
+  }
+  .drawer-mask.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(17, 24, 39, 0.42);
+    z-index: 40;
+  }
+  .strip {
+    grid-template-columns: repeat(16, 1fr);
+    gap: 4px;
+  }
+  .mech-grid, .opts-grid {
+    grid-template-columns: 1fr;
+  }
+  .card {
+    padding: 18px 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="drawer-mask" id="drawerMask"></div>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="32条意图目录">
+    <div class="side-head">
+      <span class="side-title">32 条意图目录</span>
+      <span class="side-count" id="sideDoneCount">0 / 32</span>
+    </div>
+    <div class="filter-bar" id="sideFilterBar">
+      <button type="button" class="fbtn active" data-filter="all">全部</button>
+      <button type="button" class="fbtn" data-filter="todo">未审</button>
+      <button type="button" class="fbtn" data-filter="conflict">冲突</button>
+      <button type="button" class="fbtn" data-filter="changed">有改动</button>
+    </div>
+    <div class="nav-list" id="navList"></div>
+    <div class="side-foot">
+      <button type="button" class="btn small" style="flex:1" data-act="gostart">封面</button>
+      <button type="button" class="btn small primary" style="flex:1.4" data-act="gosum">审定汇总与导出</button>
+    </div>
+  </aside>
+
+  <div class="stage">
+    <header class="topbar">
+      <div class="toprow">
+        <div style="display:flex;align-items:center;gap:8px">
+          <button type="button" class="btn small mobile-dir-btn" id="btnOpenDir">目录</button>
+          <span class="brand-name">无限天真 · 项目根本意图逐页审定</span>
+        </div>
+        <div class="top-meta">
+          <span id="progressText">准备开始</span>
+          <span id="saveStatus">本机实时自动保存</span>
+        </div>
+      </div>
+      <div class="strip" id="strip" aria-label="32页审定进度条"></div>
+    </header>
+
+    <main id="app"></main>
+  </div>
+</div>
+
+<script>
+(function () {
+  var STORAGE_KEY = "wxtz_intent_review_32_v1";
+  var INTENTS = [
+  {
+    "num": "01",
+    "dim": "商业底色",
+    "title": "织女在家直发买家，平台不设中心仓库",
+    "auditStatus": "partial",
+    "auditLabel": "已确认保留",
+    "auditNote": "审定补充：核心目的是尽可能降低平台自身的劳动人力成本，并降低全流程各项成本。后端已按无中心仓直发建模，v10 自寄页收件地址待同步。",
+    "scene": "【真实场景】如果先让织女把货寄回平台仓库，平台就得雇人拆包、核对、贴单、再寄给买家，不仅多花一趟快递费，更把平台拖进沉重的人工搬运与仓储管理泥潭。让织女在家验完照片、封好防拆袋直接寄给买家，平台只做线上分发、质检与结算，才能把平台劳动成本与全链路履约成本压到最低。",
+    "mechanism": "织女居家完工并通过照片审核后，装入平台统一二维码袋贴封签直寄买家，平台不设中心仓、不碰日常实物收发。",
+    "hint": "已审定保留：核心目标是极力压低平台劳动成本与全流程成本。"
+  },
+  {
+    "num": "02",
+    "dim": "商业底色",
+    "title": "现阶段聚焦无尺码原创摆件挂件与单爆款，开放探索更低成本方案",
+    "auditStatus": "aligned",
+    "auditLabel": "已确认保留",
+    "auditNote": "审定补充：这是围绕「满足消费者需求且降低全流程成本」得出的过程方案而非僵化终点，未来凡能兼顾需求与降本的新方案均可探索。",
+    "scene": "【真实场景】之所以一期选「无尺码原创 IP 摆件挂件 + 单爆款打透」，是因为它能同时省掉尺码退换成本、织女反复学新款的时间成本以及囤多色线的备料成本。但这只是现阶段算出来的最优解而非终点；只要能满足消费者需求并继续压低整个项目流程中的各项成本，后续完全可以探索更多产品与组织方案。",
+    "mechanism": "一期主推无尺码原创或独占授权摆件挂件单爆款；持续以「消费者需求 + 全链路总成本最低」为标尺评估新产品形态。",
+    "hint": "已审定保留：作为降本增效的过程优选方案，保持开放探索。"
+  },
+  {
+    "num": "03",
+    "dim": "商业底色",
+    "title": "直播间单独设计无利润款并公开账目，并非全店零抽佣，禁公益词",
+    "auditStatus": "conflict",
+    "auditLabel": "已确认保留·待清零抽佣词",
+    "auditNote": "审定纠偏：平台并非全店零抽佣，而是直播间会单独设计专门的「无利润款」售卖；需清理 mp-buyer 与 admin 现有的「零抽佣」表述。",
+    "scene": "【真实场景】平台要长期健康运转就不能全店白干，更不能打着「公益慈善」旗号踩合规红线。正确的商业结构是：在直播间单独设计专门的「无利润款」拿出来诚意售卖（该专款把工价、材料、包材运费账目摊开讲清，不赚差价立住信任），而常规商品与日常消耗品带货正常留存合理毛利，账目清白、商业可持续。",
+    "mechanism": "删除全端「零抽佣」误导文案，严禁使用「公益/慈善」字眼；商品体系支持标记「直播间无利润专款」并展示其透明成本构成，常规款按正常商业毛利定价。",
+    "hint": "已审定保留：区分「直播间单独设计的无利润款」与常规盈利款。"
+  },
+  {
+    "num": "04",
+    "dim": "人群体验",
+    "title": "织女含低文化低识字人群，持续打磨贴合直觉的低摩擦方案",
+    "auditStatus": "partial",
+    "auditLabel": "已确认保留",
+    "auditNote": "审定补充：织女端对 UX/UI/文案的易用性与易理解性要求极高，需持续探索更符合织女直觉的设计以减少使用摩擦。",
+    "scene": "【真实场景】针活好的主力织女里有很多低文化、低识字阿姨。哪怕界面上一个词稍微绕一点、一个按钮位置不顺手，都会造成她们犹豫和卡壳。织女端的交互与文案不能停留在「能用」，必须不断打磨测试，把每一次阅读和点击摩擦降到最低，让她们凭日常直觉就能顺畅走完。",
+    "mechanism": "全端禁用内部词与英文缩写，复用微信淘宝日常熟词，点选扫码代打字，并持续围绕「零理解摩擦、贴合直觉」迭代界面与文案。",
+    "hint": "已审定保留：持续探索更符合织女直觉的低摩擦 UX/UI 方案。"
+  },
+  {
+    "num": "05",
+    "dim": "人群体验",
+    "title": "织女含中老年老花眼人群，极力减少操作、跳页与信息量",
+    "auditStatus": "partial",
+    "auditLabel": "已确认保留",
+    "auditNote": "审定补充：核心是「三减一降」——减少操作、减少页面跳转、减少信息，降低认知负载。",
+    "scene": "【真实场景】中老年阿姨视力弱、短时记忆负担重。不仅小字和滚屏会让她们迷路，如果为了拆页面而让她们连跳七八个页面、点太多次按钮，同样会把人绕晕。适老化的核心是做彻底的减法：能 1 步干完的不拆 3 步，能合并在一屏看清的不来回跳页，能删掉的字坚决不留，把认知负载压到最低。",
+    "mechanism": "微信小程序免装，WeUI 大字高对比，精简操作步数、合并非必要页面跳转、砍掉多余同屏信息，非首页左上角全程保留「返回」。",
+    "hint": "已审定保留：减少操作、减少页面跳转、减少信息、降低认知负载。"
+  },
+  {
+    "num": "06",
+    "dim": "人群体验",
+    "title": "顺应居家女性碎片作息，自主开关接单且零考勤惩罚",
+    "auditStatus": "partial",
+    "auditLabel": "部分落地",
+    "auditNote": "v10 顶栏常驻接单开关与三档暂停已就绪，拒单零扣分已实现；但逐单电子《订单确认单》在 Schema 与界面中尚未生成。",
+    "scene": "【真实场景】宝妈周末要带娃、阿姨逢年过节要走亲戚。如果平台像工厂一样要求每天打卡、不接单就扣钱罚款，第一天就会把居家手艺人逼走，而且在法律上极易被认定为事实劳动雇佣关系。让织女随时在首页顶部一键暂停接单（支持只歇今天、歇周末自动恢复），推过来的单不想接点「先不接」零惩罚，既贴合真实生活又严守平等民事承揽红线。",
+    "mechanism": "工作台首页顶栏显眼常驻「接单中/休息中」主开关（支持定时自动恢复）；不设考勤、不设最低单量、拒单零扣分；每接下一单同步生成独立电子《订单确认单》留存承揽凭证。",
+    "hint": "例如：织女点「接这单」时，电子《订单确认单》是后台静默生成随时可查，还是要弹一层轻量确认条？"
+  },
+  {
+    "num": "07",
+    "dim": "准入供需",
+    "title": "织女必须经过层层严格考核才能接单，绝不放水",
+    "auditStatus": "partial",
+    "auditLabel": "原型已闭环·后端待对齐",
+    "auditNote": "准入原型 v7 已完整跑通五道关卡；后端 funnel.ts 仍停留在旧版 8 道题且未校验手写日期旧作与运单回填。",
+    "scene": "【真实场景】很多报名者自我感觉会钩织，但针目松紧不一、配色审美差、甚至去小红书盗别人的美图来蒙混过关。如果随便放进来直接做买家的单，发出去全是歪眼松垮的次品，买家差评退货，平台还要倒贴工费与运费。必须在签约前把审美、识图解、本人真实水平和实物细节一层层筛干净。",
+    "mechanism": "设立五道硬关卡：10 道中性标题审美对比测试、钩织图解识读实测、带当天手写日期纸条的 3 张旧作（防盗图）、非卖品小样试钩三机位拍照初验、自费寄送小样实物入库终验。",
+    "hint": "例如：审美 10 题和图解测试的合格线分别定在答对几题？自费寄样最多允许重寄几次？"
+  },
+  {
+    "num": "08",
+    "dim": "准入供需",
+    "title": "考核前台零失败打击感，全国报名零拦截、后台分流",
+    "auditStatus": "conflict",
+    "auditLabel": "后端代码冲突",
+    "auditNote": "v7 原型已实现零拦截静默分流；但后端 funnel.ts 对非江浙沪报名直接判 rejected 并封禁 30 天，违背本意图。",
+    "scene": "【真实场景】如果一位四川阿姨认真答完题传完照，屏幕啪地弹出红字「您不在江浙沪开放区，审核淘汰，封禁 30 天」，她不仅受挫还会去手工群吐槽平台地域歧视；等半年后我们要扩西南大区时，这批好手艺人早就不理我们了。前台让全国织女都能顺畅走完并温和告知「有合适订单会微信通知你」，后台静默分入优先库、储备库或不入库，既护住体面又攒下全国运力池。",
+    "mechanism": "前台取消一切「未通过/淘汰/地区不支持」红叉弹窗；按综合表现与所在大区在后台静默打标分入「江浙沪优先激活库」「全国地区储备库」或「静默不派单库」。",
+    "hint": "例如：非江浙沪但手艺极佳的顶尖织女，一期是否允许破格放入小程序池接单，还是严格留在储备库等扩区？"
+  },
+  {
+    "num": "09",
+    "dim": "准入供需",
+    "title": "零押金合规承揽签约，免费寄新手包且在途不卡首单",
+    "auditStatus": "partial",
+    "auditLabel": "原型已闭环·后端待补",
+    "auditNote": "200 元押金已全仓废止，v7/v10 已打通零押金签约与白纸尺子首单兜底；后端尚缺自动发新手袋码批次与手写码核验接口。",
+    "scene": "【真实场景】收 200 元入驻押金既有涉众资金监管风险，又会让刚考过五关的真手艺人怀疑遇到骗押金黑平台；而签约后平台寄出的「新手开工信封包」（二维码袋、防拆贴、刻度卡）在路上要走 2 至 3 天，如果这几天不让她接单，刚燃起来的干活热情就凉了。零押金签约即开通，等信封期间允许用家里白纸加尺子加手写 6 位编号先接首单，合规与留存双赢。",
+    "mechanism": "校验年满 18 周岁后在线签署《织女订单承揽合作协议》，零保证金开通接单；系统同步触发免费寄送新手耗材信封包，在途期开放白纸尺子拍照与临时手写编号通道。",
+    "hint": "例如：白纸尺子临时通道最多允许用在前几单（比如限首 2 单内），防止有人一直不用正规二维码袋？"
+  },
+  {
+    "num": "10",
+    "dim": "准入供需",
+    "title": "按在库单量控制新人放行节奏，按零返工表现给熟手升免审派优单",
+    "auditStatus": "conflict",
+    "auditLabel": "已重新拆解解释",
+    "auditNote": "本条其实管两件事：① 入口看单量放人（防招太多人没单接饿跑）；② 老手干得好自动免审、优先接好单（防干多干少一个样）。后端需补齐开闸读取与信用分累加。",
+    "scene": "【把两层意思拆开讲透】第一件事叫「看菜吃饭放新人」：假如现在平台每周只有 200 单，在库的 40 个阿姨每人每周做 5 单刚好饱满；如果这周突然有 100 个新人考过，全放进来变成 140 人抢 200 单，每人一周才分到 1 单，大家挣不到钱全跑光了。所以单子少时，先让新考过的人在「等候池」排号，等直播加场单量涨了再自动发通知放人进场。第二件事叫「老手做好了有甜头」：张阿姨连续钩了 20 单全都一次合格零退货，就不该再让她每单傻等审照片，系统自动把她升成「熟手」——拍完照直接装袋发货（后台只偶尔抽查），而且工价高、好钩的爆款单优先派给她。",
+    "mechanism": "① 入库阀门：每周算一次「在库织女人均单量」，低于温饱线时暂停放新人进正式池（先进等候池保鲜）；② 熟手阶梯：每合格交付 1 单自动加信用分，达标后自动切换为「免审直发（定期抽检）」并提高派单顺位。",
+    "hint": "已重写详细解释：把「新人放行水龙头」与「老手免审优单奖励」彻底拆清。"
+  },
+  {
+    "num": "11",
+    "dim": "线材耗材",
+    "title": "严禁织女自购杂牌线，统一指定 12 色毛线，产品设计源头少用辅料",
+    "auditStatus": "partial",
+    "auditLabel": "已按修订更新",
+    "auditNote": "审定修订：毛线合作供应商仍在寻找选型中；且从产品设计源头主动减少辅料使用（尽可能不用辅料），无需做复杂的辅料包申领台。",
+    "scene": "【真实场景】如果让织女自己乱买杂牌毛线，同款挂件会出现严重色差与掉色；而如果产品上用到大量塑料眼睛、胶水、金属配件等辅料，不仅采购、分拣、补发极烦，还容易脱落引发售后。最彻底的降本办法是：统一管控 12 色指定毛线（合作供应商选型中），同时在设计新款时就从源头做减法——眼睛腮红直接用毛线钩绣完成，尽可能不用额外辅料！",
+    "mechanism": "严禁织女自买杂牌线履约，12 色指定毛线待选定合作供应商后统一按周表格代发；产品研发阶段坚持「去辅料化」设计原则，砍掉非必要辅料管理成本。",
+    "hint": "已按你的修订更新：供应商选型中 + 产品设计源头尽量不用辅料。"
+  },
+  {
+    "num": "12",
+    "dim": "线材耗材",
+    "title": "材料费计入售价转入隐藏补贴池，织女只看免费领几团",
+    "auditStatus": "partial",
+    "auditLabel": "已确认保留",
+    "auditNote": "v10 与后端已打通整数团折算、1至2团预记与满3团部分支取；仅后端 dashboard 子字段仍带出底层分值待剔除。",
+    "scene": "【真实场景】手艺人对「扣钱」极其敏感。如果账单写「工价 25 元，扣除毛线费 4.2 元」，阿姨会觉得平台在卖高价毛线盘剥她；如果每钩几单就弹窗问她「家里奶白色还剩多少克、几整团」，她根本懒得称重核对。把材料损耗直接算进买家售价、转入后台隐藏的领线补贴池，对织女只展示「你有 6 团免费毛线可领，满 3 团免费寄出」，既合法合规（属平台优惠补贴非代管资金）又充满获得感。",
+    "mechanism": "每单结款时在纯工价之外按 BOM 足额计提领线补贴入 `LIAB_YARN_POOL`；织女端彻底隐藏人民币金额与克重且不盘点家中余线，满 1 团即显示并可预记颜色，满 3 团起寄（支持部分支取）。",
+    "hint": "已审定保留。"
+  },
+  {
+    "num": "13",
+    "dim": "线材耗材",
+    "title": "二维码包装袋与毛线异地分仓，袋码不足独立补寄并留应急口",
+    "auditStatus": "missing",
+    "auditLabel": "已按分仓现实修正",
+    "auditNote": "审定纠偏：二维码包装袋与毛线不在同一个地点寄送，无法混装顺道塞入；须改为监测袋码余量不足时由包装耗材点独立触发补寄。",
+    "scene": "【真实场景】定制二维码包装袋在平台自己或印刷耗材点手里，而毛线由外部毛线供应商仓库直接代发，两处根本不在同一个城市，没法往毛线包裹里塞包装袋。一旦织女手里的二维码袋用光，她做好的货就进不了寄件页。因此系统必须单独盯紧每位织女的剩余未用袋码数，快用完时自动提醒耗材点单独寄一包补充袋过去（或让织女一键点免费补领包装袋），并在快递路上留好手写编号临时放行口。",
+    "mechanism": "将毛线代发与包装耗材补寄彻底解耦；系统统计织女剩余可用 `bagStickers` 少于阈值（如 10 个）时，自动生成独立耗材补寄单，断档在途期支持手写编号应急放行。",
+    "hint": "已按你的补充更新：二维码包装与毛线异地分仓独立寄送。"
+  },
+  {
+    "num": "14",
+    "dim": "接单图解",
+    "title": "织女需边看短视频或听书边看图解，绝不打断娱乐",
+    "auditStatus": "aligned",
+    "auditLabel": "已闭环",
+    "auditNote": "mp-weaver 图解页已实现屏幕常亮、黑底护眼、右上角小窗避让与轻震动零音频抢占；v10 补上默认深色与常亮即可完全一致。",
+    "scene": "【真实场景】织女在家钩玩偶一坐就是三四个小时，几乎人人都会在后台放喜马拉雅有声小说，或者在屏幕右上角挂一个抖音、微信视频小窗边追剧边钩。如果小程序自动锁屏黑掉、翻一圈「叮」一声把后台听书掐断，或者把当前圈文字顶在右上角正好被追剧小窗挡住，织女宁可把图解抄在纸上也不愿用小程序。",
+    "mechanism": "做成歌词式逐圈高亮大字图解：进入自动开启屏幕常亮与 OLED 黑底省电护眼模式；核心圈数与步进大按钮排在屏幕中下部，预留右上角画中画追剧小窗安全区；翻圈仅用轻触震动，严禁抢占系统音频焦点。",
+    "hint": "例如：歌词图解页是否还需要加一个简易「记针数 +1」大圆钮（钩大圈怕忘针时随手点一下），还是只保留上一圈/下一圈最清爽？"
+  },
+  {
+    "num": "15",
+    "dim": "接单图解",
+    "title": "商业图解严防白嫖外泄，仅向当前在制单限时开放",
+    "auditStatus": "aligned",
+    "auditLabel": "已闭环",
+    "auditNote": "非卖品考级款、队首单解锁、5分钟短效链接、满屏工号暗水印与微信防截屏录屏在后端、原型与小程序均已就绪。",
+    "scene": "【真实场景】原创爆款钩织图解是平台最核心的商业机密。如果入驻考核直接拿在售爆款测验，或者织女接了 3 单就能把全部图解下载保存、截屏发进几百人的手工群甚至挂闲鱼卖 2 块钱一份，不出三天全网都是低价仿品。必须把考级款与在售款彻底物理隔离，且正式单只给正在钩的那 1 单临时开门、全程带工号水印。",
+    "mechanism": "准入考核专用「非卖品考级小样」；正式商业图解仅在订单处于制作态且排在队首（`queueSeq === 1`）时按需下发 5 分钟短效链接，铺满织女工号斜向暗水印，开启微信截屏录屏隐藏保护，交活即失效。",
+    "hint": "例如：安卓部分机型系统级录屏无法完全屏蔽时，协议违约金与暗水印溯源清退机制是否已足够震慑？"
+  },
+  {
+    "num": "16",
+    "dim": "接单图解",
+    "title": "单线串行制作防串货烂尾，前单封袋待发即开下一单",
+    "auditStatus": "partial",
+    "auditLabel": "核心已通·排队上限待锁",
+    "auditNote": "v10 与后端已实现「装袋待发即刻解锁下一单」与 12h 无责退单；后端派单尚需锁死在手排队总单数（2至3单）硬上限。",
+    "scene": "【真实场景】织女心理上喜欢手里留 2 至 3 单排着队才踏实不慌，但如果允许她同时拆开 3 单一起钩，极易把 A 单和 B 单配件搞混、或者挑简单的先钩把难的拖超时；反过来，如果非要等第二天下午快递员上门扫走包裹才给她开下一单图解，当天晚上黄金三小时她就只能干瞪眼等快递。所以「手里可留 3 单排队、同时只开 1 单图解、前单扫码封袋约好快递立刻解锁下一单」是最顺畅的节奏。",
+    "mechanism": "织女可自设手头保留单数上限（默认 2 至 3 单），队列中仅第 1 单开放图解制作；一旦第 1 单完成扫袋码、拍封口照并提交寄件进入 `ready_to_ship`，立即自动解锁第 2 单图解；接单 12 小时内突发急事可无责退回。",
+    "hint": "例如：织女手头同时保留排队单数的最高上限锁死在 3 单还是 4 单？超 24 小时未动针问询机制保持不变吗？"
+  },
+  {
+    "num": "17",
+    "dim": "接单图解",
+    "title": "特殊钩织技巧配短视频直观讲解，审照驳回采用「看图说话」",
+    "auditStatus": "missing",
+    "auditLabel": "已确认保留·升级短视频",
+    "auditNote": "审定补充：在特殊钩织技巧上增加短视频讲解（比静图或短 GIF 更直观），配合正误对比图驳回与语音工单。",
+    "scene": "【真实场景】遇到特殊针法或复杂连接技巧时，低识字或中老年织女光看文字容易卡壳；照片被打回如果只写一句抽象文字她也看不懂怎么修。直接在特殊钩织技巧那一行挂一个「看短视频示范」按钮（点开直观讲透手法，平时不自动外放），照片驳回直接标出部位配正误实拍对比图，阿姨一看就会，不用挨个去群里问人工。",
+    "mechanism": "图解特殊钩织技巧行支持挂载短视频讲解（按需点开观看）；审照驳回点选部位标签并附正误对比图；工单支持发语音。",
+    "hint": "已按你的补充更新：特殊钩织技巧增加短视频直观讲解。"
+  },
+  {
+    "num": "18",
+    "dim": "质检盲审",
+    "title": "不回仓仍须锁死品控，出货拍照精简为「正面 + 侧面」两角度",
+    "auditStatus": "partial",
+    "auditLabel": "已减负为正侧 2 张照",
+    "auditNote": "审定减负：减少照片采集，砍掉单独背面照，仅保留「正面 + 侧面」2 个角度，待同步精简原型 v10 与后端 photoSlots。",
+    "scene": "【真实场景】不回仓必须靠照片把住品质关，但如果每单逼织女连拍 3 张照、连跳 3 个页面，操作太重且拖慢交活节奏。精简为「1 张正面照（含刻度参照看造型与大小）+ 1 张侧面照（看立体饱满度与收口）」，2 张图既能把缩水变形和干瘪露馅一眼看清，又直接帮织女和审照志愿者省掉三分之一操作量。",
+    "mechanism": "出货仅采集「正面 + 侧面」2 张标准角度照片，服务端执行图像查重；高信用熟手可进入抽检免审。",
+    "hint": "已按你的补充更新：精简为正面、侧面仅两个角度。"
+  },
+  {
+    "num": "19",
+    "dim": "质检盲审",
+    "title": "粉丝志愿者去身份双盲审照，用约 2 秒隐形交互管控替代 8 秒硬锁",
+    "auditStatus": "conflict",
+    "auditLabel": "已取消 8 秒硬锁",
+    "auditNote": "审定优化：取消生硬的强制 8 秒倒计时，改为通过看图切换、加载过渡等隐形交互做约 2 秒自然管控，随后快速点选分数与评价。",
+    "scene": "【真实场景】不让织女互评、靠铁粉志愿者去身份双盲审是对的，但如果每张卡都硬锁一个 8 秒倒计时灰按钮，志愿者明明 2 秒钟看完正侧面两张图心里就有数了，却还得干瞪眼等读秒走完，审 5 单就会烦躁关掉。改成隐形设计（例如图片平滑加载切换、翻看正侧两张图自然耗时约 2 秒防闭眼连点），看完立刻就能点分数和评价按钮丝滑切下一单，效率与体验双升。",
+    "mechanism": "严禁织女互评，粉丝过找茬题上岗并隐去织女身份；废除 8 秒显式读秒锁，采用双图浏览与过渡动效做约 2 秒隐形防连点管控，支持点选分数与评价按钮极速打分。",
+    "hint": "已按你的补充更新：取消 8 秒硬限制，改用约 2 秒隐形交互管控 + 快速点选打分。"
+  },
+  {
+    "num": "20",
+    "dim": "质检盲审",
+    "title": "审照点选化与源头减负，防零薪志愿者新鲜感褪去断档",
+    "auditStatus": "partial",
+    "auditLabel": "待补激励与清旧文档",
+    "auditNote": "代码已改为一键点选标签，但 docs/07 第 107 行仍残留「评语 >=30 字」冲突描述，且尚无新品体验权与微瑕孤品兑换机制。",
+    "scene": "【真实场景】粉丝志愿者没有固定现金工资（发计件工资还会踩劳务税务红线）。如果每审一单除了看满 8 秒，还逼着人家手敲 30 个字评语，哪怕最铁的粉丝干三天也会觉得像免费打工而彻底弃审，最后所有审照压力全倒灌回创始人身上。必须让志愿者「动动手指点一下标签就能审完」，同时靠熟手免审砍掉大半重复审单，并用粉丝最稀罕的新品优先内测权和微瑕孤品兑换保持长久参与感。",
+    "mechanism": "废除强制手写 30 字长评要求，志愿者驳回只需一键点选部位问题标签；通过高信用织女抽检免审从源头削减约七成待审照片量；建立纯粹的社区荣誉徽章、新品内测优先权与积分兑微瑕样品或商城券激励体系。",
+    "hint": "例如：志愿者累计审满多少单（且校准题准确率达标）可兑换一只微瑕孤品或新品内测名额？"
+  },
+  {
+    "num": "21",
+    "dim": "封袋物流",
+    "title": "织女只有先扫包装袋二维码并拍封口照，才进寄件页",
+    "auditStatus": "partial",
+    "auditLabel": "原型已锁·后端漏验空照",
+    "auditNote": "v10 所有分支均强锁「扫袋码 + 拍封口照」后才开寄件页；后端 sealAndSubmit 需补上封口照非空校验（目前空值被转成字符串 undefined）。",
+    "scene": "【真实场景】一位织女下午做完两只不同配色的挂件准备一起寄走，装袋时一走神装反了，结果广州买家收到了沈阳买家的款；或者快递途中包裹破损、极个别恶意买家拆包调包后谎称寄错了。只要卡死「必须先扫包装袋上的唯一二维码与该订单包 1 对 1 绑死，再贴上一次性防拆封口贴拍张照，系统才给你开门进寄件页」，装错袋和售后扯皮就都有了铁证。",
+    "mechanism": "无论常规审过单、高信用免审单还是余货复用单，流转至寄件前均强制校验 `bagStickerCode` 唯一绑定成功且 `sealedPhotoFileId` 防拆封口实拍图非空，前置未完成时寄件接口与页面一律锁死。",
+    "hint": "例如：袋码贴纸与一次性防拆封口贴是印成「二合一封口二维码贴」，还是维持分开两张贴纸更稳妥？"
+  },
+  {
+    "num": "22",
+    "dim": "封袋物流",
+    "title": "直发包装袋自带合规商品标识，防三无产品与玩具打假",
+    "auditStatus": "missing",
+    "auditLabel": "待建设",
+    "auditNote": "全仓文档、Schema 与原型均尚未加入包装袋背面合规印字规范，且 v10 新手在途临时用普通空白袋寄件存在三无产品敞口。",
+    "scene": "【真实场景】职业打假人最喜欢在抖音直播间和小程序专挑手工店铺下手，一次买 10 个挂件，收到货一看外包装只有个二维码，没有产品名称、出品主体名称地址、执行标准，也没有「14 岁以上收藏摆件，非儿童玩具」警示语，立刻以销售三无产品或无 3C 儿童毛绒玩具发起「退一赔三」甚至市场监管投诉。因为货不经我们仓库贴吊牌，只要在平台统一印制的二维码包装袋背面直接把合规合格证信息印上去，阿姨正常装袋就天然合规。",
+    "mechanism": "平台定制的织女专用二维码包装袋背面，直接规范印刷产品名称、出品方名称与地址、材质成分、执行标准及「本品为 14 周岁以上成人收藏摆件挂件，非儿童玩具」醒目警示；新手包寄达前不派高风险公域单或要求放入手写合规说明卡。",
+    "hint": "例如：新手包还在路上的前 2 天，为了百分之百防职业打假，是否干脆等她收到正规印刷包装袋后再点发货（在途先钩着）？"
+  },
+  {
+    "num": "23",
+    "dim": "封袋物流",
+    "title": "考核阶段即摸底标记是否支持上门取件，日常免写免垫或自寄补邮",
+    "auditStatus": "partial",
+    "auditLabel": "已联动准入考核打标",
+    "auditNote": "审定补充：在织女筛选考核阶段就把「快递能否上门取件」作为考核点，做不到上门的在准入时直接打上标记分流。",
+    "scene": "【真实场景】与其等织女正式接了买家急单、呼叫快递员时才发现村里根本不上门导致卡单，不如在准入筛选阶段（例如填收货地址与寄回考级小样环节）就直接核实「你家地址支持快递员免费上门取件吗」。能上门的标为标准上门户，无法上门但手艺优秀的当时就打上「驿站自寄」标签，入驻第一天起系统就按对应通道顺畅流转。",
+    "mechanism": "在织女准入考核流程中采集并核验上门取件能力，无法上门户自动打上 `self_dropoff` 标记；日常上门户一键预约免费取件，自寄户扫码填单号并随工价自动补定额邮费。",
+    "hint": "已按你的补充更新：准入筛选时即考核并标记快递上门能力。"
+  },
+  {
+    "num": "24",
+    "dim": "封袋物流",
+    "title": "买卖双方全程隐私隔离，严禁织女自买自接刷单",
+    "auditStatus": "partial",
+    "auditLabel": "核心已通·抖店防自买待补",
+    "auditNote": "买家明文地址已全链路向织女隐藏且小程序已拦同号自买；抖店 CSV 导单尚需增加脱敏手机号与织女手机号尾号比对防自买。",
+    "scene": "【真实场景】一旦织女能看到买家的真实手机号和家庭住址，不仅违反个人信息保护法规，还可能出现私加微信绕开平台私下接单，或者遇到售后分歧直接打电话跟买家吵架；反过来，也不能让买家看到织女阿姨的家庭住址。同时如果织女用自己或家人账号下单指定派给自己套取平台补贴，会直接触犯电商平台《虚假交易细则》导致封店。",
+    "mechanism": "买家详细地址仅存于服务端受控集合，织女端全程只显示买家所在省市（用于同省优先派单），快递启用双向隐私面单；派单与下单引擎自动比对用户 ID、绑定手机号及脱敏号段，拦截自买自接。",
+    "hint": "例如：除了拦截同账号与同手机号，同省同区县且收件人姓氏与织女完全一致的异常单是否也自动避开派给本人？"
+  },
+  {
+    "num": "25",
+    "dim": "买家售后",
+    "title": "在双盲隔离前提下，把漫长等待转化为可感知的手作温度",
+    "auditStatus": "missing",
+    "auditLabel": "待建设",
+    "auditNote": "目前 mp-buyer 与后端尚无买家订单列表与实况节点推送接口，随袋工号纪念小卡也尚未写入规范与新手耗材包。",
+    "scene": "【真实场景】在拼多多买个义乌机器毛绒挂件明天就到，而在我们这里买一只手作挂件要等 3 至 14 天。如果买家付完钱后连续五天页面一动不动只显示「待发货」，她很容易失去耐心顺手点退款；但如果第 1 天收到提醒「一位江苏苏州的签约手艺人已开始为你起针」，第 3 天看到「作品已通过 3 位铁粉盲审并贴上防拆封签」，拆开包裹还有一张印着「手艺人编号 W028 · 完工日期」的小卡片，等待就变成了拆礼物的期待感，还不泄露任何私人联系方式。",
+    "mechanism": "买家小程序提供去身份手作进度时间轴与订阅消息推送（接单起针、盲审通过、封袋待揽收）；随新手包配发统一小巧纪念卡（仅填织女工号与日期，严禁写微信号），让手作温度可感知且零私联风险。",
+    "hint": "已审定保留。"
+  },
+  {
+    "num": "26",
+    "dim": "买家售后",
+    "title": "销售页设消费者自选定制开关，依法区分常规款 7 天无理由与定制不可退",
+    "auditStatus": "missing",
+    "auditLabel": "已明确销售页定制选项",
+    "auditNote": "审定补充：在商品销售页直接增加一个定制选项，由消费者自己决定买常规可退款还是买专属定制不可退款。",
+    "scene": "【真实场景】在商品销售页给消费者摆明选择权：默认不勾定制就是常规款，享受防拆封签完好 7 天无理由退货；如果消费者自己点选了「加定制（如绣名字缩写）」，页面清晰提示定作商品依法不支持 7 天无理由退货并由买家主动勾选确认。选择权在买家自己手里，规则透明，售后零扯皮。",
+    "mechanism": "销售页内置可选「定制服务」开关；未选定制按常规款支持未拆封签 7 天无理由，选定制则展开定制内容输入与非默认勾选的不可退确认框。",
+    "hint": "已按你的补充更新：销售页增加消费者自选定制开关。"
+  },
+  {
+    "num": "27",
+    "dim": "买家售后",
+    "title": "【已裁定删除】无中心仓模式下的退货代收、重售与低值瑕疵就地止损",
+    "auditStatus": "conflict",
+    "auditLabel": "已从现行意图移除",
+    "auditNote": "2026-11-29 审定结论：删除该意图，已从 docs/01-项目意图.md 现行 30 条总表中移除。",
+    "scene": "【已移除说明】本条原为针对逆向退货与低值瑕疵处置的预设方案，经审定已从项目根本意图中删除，不在一期预设额外逆向仓配机制。",
+    "mechanism": "已从现行项目根本意图总表中移除。",
+    "hint": "已按审定结论标为删除。"
+  },
+  {
+    "num": "28",
+    "dim": "结算保障",
+    "title": "【已裁定暂缓】规则偏向保护织女，合格寄出遇退货或丢件绝不白做",
+    "auditStatus": "missing",
+    "auditLabel": "已移入暂缓池",
+    "auditNote": "2026-11-29 审定结论：暂缓延后，一期暂不预设刚性平台兜底承诺，待小批量真实跑单数据出来后再定具体分担与结算细则。",
+    "scene": "【暂缓说明】本条关于合格寄出后遇无理由退货或物流丢件的刚性兜底承诺，经审定移入暂缓评估池，待跑通种子期真实订单、观察实际退货率与快递理赔情况后再敲定细则。",
+    "mechanism": "移入暂缓池，一期暂不固化刚性兜底规则。",
+    "hint": "已按审定结论标为暂缓延后。"
+  },
+  {
+    "num": "29",
+    "dim": "结算保障",
+    "title": "纯工价与材料费、邮费补贴分立科目，14 天打储蓄卡",
+    "auditStatus": "aligned",
+    "auditLabel": "账本已闭环·小程序待迁",
+    "auditNote": "后端复式账本、日对账、网银批量导出与 v10 收入储蓄卡页均已对齐；仅待将 v10 收入页迁入 mp-weaver。",
+    "scene": "【真实场景】织女最怕糊涂账。如果把工钱、毛线钱、村镇自寄补的邮费混成一个数，隔一两个月才想起来转一次账，织女算不清自己一单到底挣了多少，财务报税时也分不清哪笔是委托加工劳务、哪笔是材料与物流费用。全部用整数「分」写进不可篡改的复式账本，纯工价、材料补贴、运费补贴清清楚楚分立科目，买家签收满 7 天入待结，每 14 天准时打到织女本人储蓄卡。",
+    "mechanism": "全链金额采用整数 `Fen` 品牌类型，先过 `weaverAccounts` 防透支原子锁再写不可变 `ledgerEntries`，每日凌晨全量自动对账；纯工价（`EXP_CRAFT_COST`）、材料补贴（`EXP_MATERIAL_COST`）与运费补贴（`EXP_SHIPPING_PLATFORM`）严格分科；签收满 7 天入账，每 14 天导出招行/网商标准网银表批量打入本人银行卡。",
+    "hint": "例如：每 14 天发薪日是否固定为每月 1 号与 15 号（或隔周周五），让织女养成稳定的领钱生物钟？"
+  },
+  {
+    "num": "30",
+    "dim": "风控演进",
+    "title": "直播池与小程序池分治，按净空闲工时控量绝不超卖",
+    "auditStatus": "partial",
+    "auditLabel": "算法已通·前端小修",
+    "auditNote": "净空闲工时切分算法与抖店导单先核退款表已闭环；需补上直播池 500 人硬上限校验及修复 mp-buyer 到货提醒空按钮。",
+    "scene": "【真实场景】抖音直播间一晚上可能突然涌进 300 单，而抖店后台发货地址库最多只能建 500 个织女地址；如果开播前拍脑袋上架 500 件，结果织女手头可用工时只够钩 180 件，或者早上导单忘了先踢掉半夜退款的单，就会引发大面积超时违约罚款与织女白钩。把前 500 名精锐织女放进直播池专攻爆款，其余无上限织女放进小程序池承接日常排单与余货清仓，开播前由系统按真实净空闲工时乘手速系数算出安全件数照抄上架，卖完即止。",
+    "mechanism": "严格拆分直播池（不超 500 人，按表现动态进出）与小程序池（人数无上限，不允许跨池乱溢）；按窗口净可用工时（扣休息日与在途积压，乘手速系数与 70% 安全垫）加 `weaverStock` 精算可售库存，多款同播按比例切分工时防重复卖两次；抖店导单未传退款表锁死派单按钮。",
+    "hint": "例如：小程序池承诺 3 至 5 天内发货，抖店直播预售一般设几天发货（比如 7 天或 10 天内发货）最稳妥？"
+  },
+  {
+    "num": "31",
+    "dim": "风控演进",
+    "title": "人工只处理极少数异常，严禁引入随织女数线性膨胀的手工活",
+    "auditStatus": "partial",
+    "auditLabel": "待补齐运营台动作",
+    "auditNote": "后端自动派单与超时熔断已就绪；但运营台 console.js 仍有 17 个管理接口未连界面，且抖店满 20 人前需跑通批量切地址工具。",
+    "scene": "【真实场景】平台初期只有创始人加极少帮手。如果每来一位新织女都要创始人亲自拆快递验小样、每出一单抖店货都要在网页上手工切换该织女的发货地址点发货、每个工单都要挨个打字回复，那织女只有 10 个时还能撑住，涨到 150 个时创始人每天 16 小时全泡在杂活里连直播都开不了。任何日常正向流程都必须靠规则自动流转，只有卡单、争议等极少数异常才浮上人工台。",
+    "mechanism": "日常派单、超时改派、审照放行、周三导毛线表、每日对账与 14 天结款表全部规则自动化；运营后台只集中展示需人工拍板的异常单；织女满 20 人前必须跑通抖店打单软件批量切地址（迁公司后切开放平台 API），入驻实物验样支持后续分流给资深驻地评委。",
+    "hint": "例如：以你目前的日常精力，希望每天花在后台手工操作（导单、看异常、打单）的总时间死死压在多少分钟以内？"
+  },
+  {
+    "num": "32",
+    "dim": "风控演进",
+    "title": "个体户轻量起盘平滑迁有限公司，预留博主分成接缝",
+    "auditStatus": "aligned",
+    "auditLabel": "已闭环",
+    "auditNote": "全库已采用 usr_<id> 内部主键（零 openid 主键），积木化图解模块与手工博主质检、分成、限量报名三道接缝均已就位。",
+    "scene": "【真实场景】一开始还没验证跑通就去注册有限公司、请代账会计、办软著和 ICP 备案，一年大几千固定开销纯属浪费；但如果写代码时图省事直接拿微信 `openid` 当用户主键，等半年后单量大了迁移到有限公司新小程序 AppID，`openid` 全变了，老织女的账本、信用分和历史订单瞬间全部断链作废！现在零成本用个体户快跑，同时底层主键与手工博主版权分成、积木图解接缝一次留好，将来迁公司或接外部达人都是平滑切换。",
+    "mechanism": "阶段 0 与阶段 1 以个体户主体运行微信小程序，后台设月流水税务临界预警；全库 30 张表严禁将微信 `openid` 作为主键或外键，统一用内部 `usr_<id>` 加手机号归并保迁移不断链；底层已预留积木化图解合成器（`patternModules`）与原创博主质检、按件分成及特色材料限量报名表（`styleEnrollments`）。",
+    "hint": "例如：预计月流水达到多少万元、或签约织女达到多少人时，启动从个体户向有限公司的主体切换？"
+  }
+];
+
+  var CHOICES = [
+    { k: "KEEP", badge: "A", title: "确认保留", desc: "意图准确，作为全端硬约束执行（代码有偏差的按此纠偏）" },
+    { k: "TWEAK", badge: "B", title: "保留但微调", desc: "大方向成立，具体规则、数字门槛或做法按我下方输入调整" },
+    { k: "DEFER", badge: "C", title: "暂缓延后", desc: "一期冷启动先不做，仅保留数据接缝放到后续阶段" },
+    { k: "DROP", badge: "D", title: "删除该意图", desc: "不再坚持此意图，从项目意图总表与设计中移除" }
+  ];
+
+  var CHOICE_LABELS = {
+    KEEP: "确认保留",
+    TWEAK: "保留但微调",
+    DEFER: "暂缓延后",
+    DROP: "删除该意图"
+  };
+
+  var N = INTENTS.length;
+  var state = {
+    answers: {},
+    sideFilter: "all",
+    sumFilter: "all",
+    updatedAt: 0
+  };
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed.answers) {
+          state.answers = parsed.answers;
+          state.updatedAt = parsed.updatedAt || 0;
+        }
+      }
+    } catch (e) {}
+  }
+
+  function saveState() {
+    state.updatedAt = Date.now();
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        answers: state.answers,
+        updatedAt: state.updatedAt
+      }));
+      var el = document.getElementById("saveStatus");
+      if (el) {
+        var d = new Date(state.updatedAt);
+        var hh = String(d.getHours()).padStart(2, "0");
+        var mm = String(d.getMinutes()).padStart(2, "0");
+        var ss = String(d.getSeconds()).padStart(2, "0");
+        el.textContent = "已自动保存 " + hh + ":" + mm + ":" + ss;
+      }
+    } catch (e) {}
+  }
+
+  function getAns(num) {
+    return state.answers[num] || { choice: "", rewrite: "", note: "" };
+  }
+
+  function setAns(num, patch) {
+    var cur = getAns(num);
+    state.answers[num] = {
+      choice: patch.choice !== undefined ? patch.choice : cur.choice,
+      rewrite: patch.rewrite !== undefined ? patch.rewrite : cur.rewrite,
+      note: patch.note !== undefined ? patch.note : cur.note
+    };
+    saveState();
+  }
+
+  function isDone(item) {
+    var a = getAns(item.num);
+    return Boolean(a.choice);
+  }
+
+  function hasChangeOrNote(item) {
+    var a = getAns(item.num);
+    return (
+      a.choice === "TWEAK" ||
+      a.choice === "DEFER" ||
+      a.choice === "DROP" ||
+      Boolean((a.rewrite || "").trim()) ||
+      Boolean((a.note || "").trim())
+    );
+  }
+
+  function getStats() {
+    var s = { done: 0, KEEP: 0, TWEAK: 0, DEFER: 0, DROP: 0, noted: 0 };
+    for (var i = 0; i < N; i++) {
+      var a = getAns(INTENTS[i].num);
+      if (a.choice) {
+        s.done++;
+        if (s[a.choice] !== undefined) s[a.choice]++;
+      }
+      if ((a.rewrite || "").trim() || (a.note || "").trim()) s.noted++;
+    }
+    return s;
+  }
+
+  function esc(str) {
+    return String(str || "").replace(/[&<>"']/g, function (ch) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
+    });
+  }
+
+  function getRoute() {
+    var h = (location.hash || "").replace(/^#/, "");
+    if (!h || h === "start") return { view: "start", idx: -1 };
+    if (h === "summary") return { view: "summary", idx: N };
+    var m = /^i(\d{1,2})$/i.exec(h);
+    if (m) {
+      var idx = parseInt(m[1], 10) - 1;
+      if (idx >= 0 && idx < N) return { view: "intent", idx: idx };
+    }
+    return { view: "start", idx: -1 };
+  }
+
+  function go(hash) {
+    closeDrawer();
+    if (location.hash === "#" + hash) {
+      render();
+    } else {
+      location.hash = "#" + hash;
+    }
+  }
+
+  function openDrawer() {
+    document.getElementById("sidebar").classList.add("open");
+    document.getElementById("drawerMask").classList.add("open");
+  }
+
+  function closeDrawer() {
+    document.getElementById("sidebar").classList.remove("open");
+    document.getElementById("drawerMask").classList.remove("open");
+  }
+
+  function renderChrome(activeIdx) {
+    var stats = getStats();
+    document.getElementById("sideDoneCount").textContent = stats.done + " / " + N;
+
+    var pt = document.getElementById("progressText");
+    if (activeIdx >= 0 && activeIdx < N) {
+      pt.textContent = "第 " + (activeIdx + 1) + " / " + N + " 页 · 已审 " + stats.done + " 条";
+    } else if (activeIdx === N) {
+      pt.textContent = "汇总页 · 已审 " + stats.done + " / " + N + " 条";
+    } else {
+      pt.textContent = "共 " + N + " 条意图 · 已审 " + stats.done + " 条";
+    }
+
+    // Progress strip
+    var stripHtml = "";
+    for (var i = 0; i < N; i++) {
+      var it = INTENTS[i];
+      var a = getAns(it.num);
+      var cls = "seg";
+      if (a.choice) cls += " " + a.choice.toLowerCase();
+      if (i === activeIdx) cls += " cur";
+      stripHtml +=
+        '<button type="button" class="' + cls + '" data-act="goi" data-i="' + i + '" title="#' +
+        it.num + " " + esc(it.title) + '"></button>';
+    }
+    document.getElementById("strip").innerHTML = stripHtml;
+
+    // Filter buttons state
+    var fbtns = document.querySelectorAll("#sideFilterBar .fbtn");
+    for (var f = 0; f < fbtns.length; f++) {
+      fbtns[f].classList.toggle("active", fbtns[f].getAttribute("data-filter") === state.sideFilter);
+    }
+
+    // Sidebar directory
+    var listHtml = "";
+    var lastDim = "";
+    for (var j = 0; j < N; j++) {
+      var item = INTENTS[j];
+      var ans = getAns(item.num);
+      if (state.sideFilter === "todo" && ans.choice) continue;
+      if (state.sideFilter === "conflict" && item.auditStatus !== "conflict") continue;
+      if (state.sideFilter === "changed" && !hasChangeOrNote(item)) continue;
+
+      if (item.dim !== lastDim) {
+        lastDim = item.dim;
+        listHtml += '<div class="dim-header">' + esc(item.dim) + '</div>';
+      }
+      var dotCls = "dot" + (ans.choice ? " " + ans.choice.toLowerCase() : "");
+      listHtml +=
+        '<button type="button" class="nav-item' + (j === activeIdx ? " cur" : "") + '" data-act="goi" data-i="' + j + '">' +
+          '<span class="nav-no">#' + item.num + '</span>' +
+          '<span class="nav-txt">' + esc(item.title) + '</span>' +
+          '<span class="' + dotCls + '"></span>' +
+        '</button>';
+    }
+    if (!listHtml) {
+      listHtml = '<div style="padding:18px 8px;font-size:13px;color:var(--ink-weak);text-align:center">当前筛选下无条目</div>';
+    }
+    document.getElementById("navList").innerHTML = listHtml;
+  }
+
+  function renderStart() {
+    renderChrome(-1);
+    var stats = getStats();
+
+    // Group dimensions
+    var dims = [];
+    var dimMap = {};
+    for (var i = 0; i < N; i++) {
+      var it = INTENTS[i];
+      if (!dimMap[it.dim]) {
+        dimMap[it.dim] = { name: it.dim, firstIdx: i, nums: [], done: 0 };
+        dims.push(dimMap[it.dim]);
+      }
+      dimMap[it.dim].nums.push(it.num);
+      if (isDone(it)) dimMap[it.dim].done++;
+    }
+
+    var dimCards = "";
+    for (var d = 0; d < dims.length; d++) {
+      var g = dims[d];
+      var range = "#" + g.nums[0] + " 至 #" + g.nums[g.nums.length - 1];
+      dimCards +=
+        '<button type="button" class="dim-card" data-act="goi" data-i="' + g.firstIdx + '">' +
+          '<b><span>' + esc(g.name) + '</span><span style="font-size:12px;color:var(--brand)">' + g.done + '/' + g.nums.length + '</span></b>' +
+          '<span>' + range + ' · 点击从本组开始</span>' +
+        '</button>';
+    }
+
+    var firstTodo = 0;
+    for (var k = 0; k < N; k++) {
+      if (!isDone(INTENTS[k])) { firstTodo = k; break; }
+    }
+
+    document.getElementById("app").innerHTML =
+      '<section class="card">' +
+        '<div class="card-head">' +
+          '<span class="eyebrow"><span class="dim-pill">一页一意图</span> 共 32 页 · 场景带入 + 判断 + 输入批注</span>' +
+          '<span class="audit-pill partial">含当前仓库代码实测状态对照</span>' +
+        '</div>' +
+        '<h1>逐条审定「无限天真」32 条项目根本意图</h1>' +
+        '<p style="margin:0;color:var(--ink-mid)">每一页只聚焦 1 条根本意图，为你还原真实的业务翻车或受益场景、展示落地机制与刚才全仓审核的实测状态。你可以逐页点选<strong>保留、微调、暂缓或删除</strong>，也可以随时在输入框里直接改写意图原句或写下补充想法。所有输入实时保存在当前浏览器。</p>' +
+        '<div class="stats-grid">' +
+          '<div class="stat-card"><div class="stat-num">' + stats.done + '<span style="font-size:15px;color:var(--ink-weak)"> / ' + N + '</span></div><div class="stat-lab">已做判断</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--ok)">' + stats.KEEP + '</div><div class="stat-lab">确认保留</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--brand)">' + stats.TWEAK + '</div><div class="stat-lab">保留微调</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--warn)">' + stats.DEFER + '</div><div class="stat-lab">暂缓延后</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--err)">' + stats.DROP + '</div><div class="stat-lab">删除意图</div></div>' +
+        '</div>' +
+        '<div>' +
+          '<div class="sec-heading">按十大业务维度快速跳入</div>' +
+          '<div class="dim-overview">' + dimCards + '</div>' +
+        '</div>' +
+        '<div class="foot-nav">' +
+          '<span class="kbd-hint">支持键盘左右方向键 ← → 翻页</span>' +
+          '<div class="nav-right">' +
+            (stats.done > 0 ? '<button type="button" class="btn" data-act="gosum">直接看审定汇总</button>' : '') +
+            '<button type="button" class="btn primary" data-act="goi" data-i="' + (stats.done > 0 && stats.done < N ? firstTodo : 0) + '">' +
+              (stats.done > 0 && stats.done < N ? '继续审第 #' + INTENTS[firstTodo].num + ' 条 →' : '从第 #01 条开始审阅 →') +
+            '</button>' +
+          '</div>' +
+        '</div>' +
+      '</section>';
+  }
+
+  function renderIntentPage(idx) {
+    renderChrome(idx);
+    var item = INTENTS[idx];
+    var ans = getAns(item.num);
+
+    var optsHtml = "";
+    for (var i = 0; i < CHOICES.length; i++) {
+      var c = CHOICES[i];
+      var isSel = ans.choice === c.k;
+      var cls = "opt-card" + (isSel ? " sel-" + c.k : "");
+      optsHtml +=
+        '<label class="' + cls + '">' +
+          '<input type="radio" name="intentChoice" value="' + c.k + '"' + (isSel ? ' checked' : '') + '>' +
+          '<span class="opt-badge">' + c.badge + '</span>' +
+          '<span>' +
+            '<span class="opt-title">' + esc(c.title) + '</span>' +
+            '<span class="opt-desc">' + esc(c.desc) + '</span>' +
+          '</span>' +
+        '</label>';
+    }
+
+    var isTweak = ans.choice === "TWEAK";
+    var prevAct = idx === 0 ? 'data-act="gostart"' : 'data-act="goi" data-i="' + (idx - 1) + '"';
+    var prevTxt = idx === 0 ? "← 返回封面" : "← 上一条 (#" + INTENTS[idx - 1].num + ")";
+    var nextBtn = idx === N - 1
+      ? '<button type="button" class="btn primary" data-act="gosum">进入汇总导出页 →</button>'
+      : '<button type="button" class="btn primary" data-act="goi" data-i="' + (idx + 1) + '">下一条 (#' + INTENTS[idx + 1].num + ') →</button>';
+
+    document.getElementById("app").innerHTML =
+      '<section class="card">' +
+        '<div class="card-head">' +
+          '<span class="eyebrow"><span class="dim-pill">' + esc(item.dim) + '</span> 意图 #' + item.num + ' / ' + N + '</span>' +
+          '<span class="audit-pill ' + item.auditStatus + '" title="全仓代码与原型实测对齐状态">现状：' + esc(item.auditLabel) + '</span>' +
+        '</div>' +
+        '<h1>#' + item.num + '　' + esc(item.title) + '</h1>' +
+        '<div class="scene-box">' +
+          '<div class="box-label">意图场景还原（为什么要立这条规矩）</div>' +
+          '<p>' + esc(item.scene) + '</p>' +
+        '</div>' +
+        '<div class="mech-grid">' +
+          '<div class="mech-box">' +
+            '<div class="box-label">产品与运营落地机制</div>' +
+            '<p>' + esc(item.mechanism) + '</p>' +
+          '</div>' +
+          '<div class="mech-box">' +
+            '<div class="box-label">当前项目代码与原型实测现状</div>' +
+            '<p>' + esc(item.auditNote) + '</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="divider"></div>' +
+        '<div>' +
+          '<div class="sec-heading">你的判断选项（点选即自动保存）</div>' +
+          '<div class="opts-grid">' + optsHtml + '</div>' +
+        '</div>' +
+        '<div class="inputs-wrap">' +
+          '<div class="field">' +
+            '<div class="field-head">' +
+              '<label class="field-label" for="rewriteInput">改写意图原句' +
+                (isTweak ? '<span class="req">（已选微调，可直接改写或填下方说明）</span>' : '<span style="font-weight:400;color:var(--ink-mid)">（选填）</span>') +
+              '</label>' +
+              '<button type="button" class="link-btn" data-act="fillorig">填入当前原句直接改字</button>' +
+            '</div>' +
+            '<input type="text" id="rewriteInput" data-field="rewrite" value="' + esc(ans.rewrite) + '" placeholder="若想调整这句话的表述或数字门槛，可点右上角填入原句直接修改…">' +
+          '</div>' +
+          '<div class="field">' +
+            '<div class="field-head">' +
+              '<label class="field-label" for="noteInput">你的场景补充、边界调整或疑问输入框' +
+                '<span style="font-weight:400;color:var(--ink-mid)">（选填，随时输入自动保存）</span>' +
+              '</label>' +
+            '</div>' +
+            '<textarea id="noteInput" data-field="note" placeholder="' + esc(item.hint) + '">' + esc(ans.note) + '</textarea>' +
+          '</div>' +
+        '</div>' +
+        '<div class="foot-nav">' +
+          '<button type="button" class="btn" ' + prevAct + '>' + prevTxt + '</button>' +
+          '<div class="nav-right">' +
+            '<button type="button" class="btn keep-next" data-act="keepnext">确认保留并下一条 →</button>' +
+            nextBtn +
+          '</div>' +
+        '</div>' +
+      '</section>';
+  }
+
+  function buildExportText() {
+    var stats = getStats();
+    var lines = [
+      "【无限天真 · 32 条项目根本意图审定结果】",
+      "汇总：已审 " + stats.done + "/32（保留 " + stats.KEEP + "｜微调 " + stats.TWEAK + "｜暂缓 " + stats.DEFER + "｜删除 " + stats.DROP + "）",
+      ""
+    ];
+    for (var i = 0; i < N; i++) {
+      var it = INTENTS[i];
+      var a = getAns(it.num);
+      var status = a.choice ? CHOICE_LABELS[a.choice] : "未审";
+      lines.push("#" + it.num + " [" + it.dim + "] " + it.title + " —— 【" + status + "】");
+      if ((a.rewrite || "").trim()) {
+        lines.push("   修订原句：" + a.rewrite.trim());
+      }
+      if ((a.note || "").trim()) {
+        lines.push("   补充说明：" + a.note.trim());
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function renderSummary() {
+    renderChrome(N);
+    var stats = getStats();
+
+    var rowsHtml = "";
+    for (var i = 0; i < N; i++) {
+      var it = INTENTS[i];
+      var a = getAns(it.num);
+      if (state.sumFilter === "todo" && a.choice) continue;
+      if (state.sumFilter === "changed" && !hasChangeOrNote(it)) continue;
+
+      var tagHtml = '<span class="tag pend">未选</span>';
+      if (a.choice) {
+        tagHtml = '<span class="tag ' + a.choice.toLowerCase() + '">' + CHOICE_LABELS[a.choice] + '</span>';
+      }
+
+      var detailHtml = "";
+      if ((a.rewrite || "").trim()) {
+        detailHtml += '<div class="sum-sub"><b>修订为：</b>' + esc(a.rewrite.trim()) + '</div>';
+      }
+      if ((a.note || "").trim()) {
+        detailHtml += '<div class="sum-sub"><b>批注：</b>' + esc(a.note.trim()) + '</div>';
+      }
+
+      rowsHtml +=
+        '<div class="sum-row">' +
+          '<div class="sum-no">#' + it.num + '</div>' +
+          '<div>' +
+            '<div class="sum-title">' + tagHtml + '<span style="color:var(--ink-mid);font-weight:500">[' + esc(it.dim) + ']</span> ' + esc(it.title) + '</div>' +
+            detailHtml +
+          '</div>' +
+          '<div><button type="button" class="btn small" data-act="goi" data-i="' + i + '">去修改</button></div>' +
+        '</div>';
+    }
+
+    if (!rowsHtml) {
+      rowsHtml = '<div style="padding:24px 0;text-align:center;color:var(--ink-weak)">当前筛选条件下没有条目</div>';
+    }
+
+    document.getElementById("app").innerHTML =
+      '<section class="card">' +
+        '<div class="card-head">' +
+          '<span class="eyebrow"><span class="dim-pill">汇总与导出</span> 32 条意图审定总览</span>' +
+        '</div>' +
+        '<h1>确认并导出你的审定结论</h1>' +
+        (stats.done < N
+          ? '<div class="banner warn">还有 ' + (N - stats.done) + ' 条意图尚未点选判断。你可以逐条点右侧「去修改」，或点下方「将未审项全部设为确认保留」一键补齐。</div>'
+          : '<div class="banner ok">全部 32 条意图均已审定完毕！点下方「一键复制全部结果」粘贴发回对话，我即可按你的最新结论同步文档、原型与代码。</div>') +
+        '<div class="stats-grid">' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--ok)">' + stats.KEEP + '</div><div class="stat-lab">确认保留</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--brand)">' + stats.TWEAK + '</div><div class="stat-lab">保留微调</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--warn)">' + stats.DEFER + '</div><div class="stat-lab">暂缓延后</div></div>' +
+          '<div class="stat-card"><div class="stat-num" style="color:var(--err)">' + stats.DROP + '</div><div class="stat-lab">删除意图</div></div>' +
+          '<div class="stat-card"><div class="stat-num">' + stats.noted + '</div><div class="stat-lab">含改写或批注</div></div>' +
+        '</div>' +
+        '<div class="sum-filter-row">' +
+          '<button type="button" class="btn small' + (state.sumFilter === "all" ? " primary" : "") + '" data-sumf="all">全部 (' + N + ')</button>' +
+          '<button type="button" class="btn small' + (state.sumFilter === "changed" ? " primary" : "") + '" data-sumf="changed">仅看微调/暂缓/删除/有批注</button>' +
+          '<button type="button" class="btn small' + (state.sumFilter === "todo" ? " primary" : "") + '" data-sumf="todo">仅看未审 (' + (N - stats.done) + ')</button>' +
+        '</div>' +
+        '<div class="sum-list">' + rowsHtml + '</div>' +
+        '<div class="foot-nav">' +
+          '<button type="button" class="btn" data-act="goi" data-i="' + (N - 1) + '">← 返回第 #32 条</button>' +
+          '<div class="nav-right">' +
+            (stats.done < N ? '<button type="button" class="btn keep-next" data-act="fillkeep">将未审项全部设为确认保留</button>' : '') +
+            '<button type="button" class="btn" data-act="dljson">下载 JSON 备份</button>' +
+            '<button type="button" class="btn primary" data-act="copyall">一键复制全部结果</button>' +
+          '</div>' +
+        '</div>' +
+        '<div id="copyResultArea"></div>' +
+      '</section>';
+  }
+
+  function render() {
+    var r = getRoute();
+    if (r.view === "start") renderStart();
+    else if (r.view === "summary") renderSummary();
+    else renderIntentPage(r.idx);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  // Event delegation
+  document.getElementById("btnOpenDir").addEventListener("click", openDrawer);
+  document.getElementById("drawerMask").addEventListener("click", closeDrawer);
+
+  document.addEventListener("click", function (e) {
+    var fbtn = e.target.closest("[data-filter]");
+    if (fbtn) {
+      state.sideFilter = fbtn.getAttribute("data-filter");
+      var r0 = getRoute();
+      renderChrome(r0.view === "intent" ? r0.idx : (r0.view === "summary" ? N : -1));
+      return;
+    }
+
+    var sfbtn = e.target.closest("[data-sumf]");
+    if (sfbtn) {
+      state.sumFilter = sfbtn.getAttribute("data-sumf");
+      renderSummary();
+      return;
+    }
+
+    var btn = e.target.closest("[data-act]");
+    if (!btn) return;
+    var act = btn.getAttribute("data-act");
+
+    if (act === "goi") {
+      var idx = parseInt(btn.getAttribute("data-i"), 10);
+      var num = String(idx + 1).padStart(2, "0");
+      go("i" + num);
+    } else if (act === "gostart") {
+      go("start");
+    } else if (act === "gosum") {
+      go("summary");
+    } else if (act === "keepnext") {
+      var r = getRoute();
+      if (r.view === "intent") {
+        var it = INTENTS[r.idx];
+        setAns(it.num, { choice: "KEEP" });
+        if (r.idx === N - 1) go("summary");
+        else go("i" + String(r.idx + 2).padStart(2, "0"));
+      }
+    } else if (act === "fillorig") {
+      var r2 = getRoute();
+      if (r2.view === "intent") {
+        var it2 = INTENTS[r2.idx];
+        var inp = document.getElementById("rewriteInput");
+        if (inp) {
+          inp.value = it2.title;
+          setAns(it2.num, { rewrite: it2.title, choice: getAns(it2.num).choice || "TWEAK" });
+          renderIntentPage(r2.idx);
+          var inpAfter = document.getElementById("rewriteInput");
+          if (inpAfter) {
+            inpAfter.focus();
+            inpAfter.setSelectionRange(inpAfter.value.length, inpAfter.value.length);
+          }
+        }
+      }
+    } else if (act === "fillkeep") {
+      for (var i = 0; i < N; i++) {
+        var item = INTENTS[i];
+        if (!getAns(item.num).choice) {
+          setAns(item.num, { choice: "KEEP" });
+        }
+      }
+      renderSummary();
+    } else if (act === "dljson") {
+      var payload = {
+        exportedAt: new Date().toISOString(),
+        stats: getStats(),
+        items: INTENTS.map(function (it) {
+          var a = getAns(it.num);
+          return {
+            num: it.num,
+            dim: it.dim,
+            originalTitle: it.title,
+            choice: a.choice || "UNDECIDED",
+            rewrite: a.rewrite || "",
+            note: a.note || ""
+          };
+        })
+      };
+      var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement("a");
+      link.href = url;
+      link.download = "wxtz-intent-review-32.json";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } else if (act === "copyall") {
+      var txt = buildExportText();
+      var boxWrap = document.getElementById("copyResultArea");
+      function renderCopyBox(okMsg) {
+        boxWrap.innerHTML =
+          '<div class="banner ' + (okMsg ? "ok" : "warn") + '" style="margin-top:10px">' +
+            (okMsg || "当前环境限制自动复制，请全选下方文本框内容复制发回对话：") +
+          '</div>' +
+          '<div class="field" style="margin-top:8px"><textarea class="copybox" id="exportBox" readonly></textarea></div>';
+        var ta = document.getElementById("exportBox");
+        ta.value = txt;
+        if (!okMsg) {
+          ta.focus();
+          ta.select();
+        }
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () {
+          renderCopyBox("已成功复制到剪贴板！直接粘贴发回对话框即可。");
+        }, function () {
+          renderCopyBox("");
+        });
+      } else {
+        renderCopyBox("");
+      }
+    }
+  });
+
+  document.getElementById("app").addEventListener("change", function (e) {
+    var r = getRoute();
+    if (r.view !== "intent") return;
+    var it = INTENTS[r.idx];
+    if (e.target.name === "intentChoice") {
+      var val = e.target.value;
+      setAns(it.num, { choice: val });
+      renderIntentPage(r.idx);
+      if (val === "TWEAK") {
+        var noteEl = document.getElementById("noteInput");
+        if (noteEl) noteEl.focus();
+      }
+    }
+  });
+
+  document.getElementById("app").addEventListener("input", function (e) {
+    var r = getRoute();
+    if (r.view !== "intent") return;
+    var it = INTENTS[r.idx];
+    var f = e.target.getAttribute("data-field");
+    if (f === "rewrite") {
+      setAns(it.num, { rewrite: e.target.value });
+      renderChrome(r.idx);
+    } else if (f === "note") {
+      setAns(it.num, { note: e.target.value });
+      renderChrome(r.idx);
+    }
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") {
+      closeDrawer();
+      return;
+    }
+    var tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || e.metaKey || e.ctrlKey || e.altKey) return;
+    var r = getRoute();
+    if (r.view === "intent") {
+      if (e.key === "ArrowRight") {
+        go(r.idx === N - 1 ? "summary" : "i" + String(r.idx + 2).padStart(2, "0"));
+      } else if (e.key === "ArrowLeft") {
+        go(r.idx === 0 ? "start" : "i" + String(r.idx).padStart(2, "0"));
+      }
+    } else if (r.view === "start" && e.key === "ArrowRight") {
+      go("i01");
+    } else if (r.view === "summary" && e.key === "ArrowLeft") {
+      go("i" + String(N).padStart(2, "0"));
+    }
+  });
+
+  window.addEventListener("hashchange", render);
+  loadState();
+  render();
+})();
+</script>
+</body>
+</html>

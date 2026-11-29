@@ -19,7 +19,7 @@
 | 金额全链整数 `Fen`，先校验账户不透支再写不可变 `ledgerEntries`，纯工价与材料费及运费补贴分立科目 | `packages/shared/src/money.ts`, `packages/cloud/src/kit/ledger.ts` | `npm test` |
 | 状态流转只走 `transitionStatus()` CAS，单次副作用仅在 `moved === true` 时触发 | `packages/cloud/src/kit/transition.ts` | `npm test` |
 | 拦截小程序直调 `webhook.*` 与 `cron.*`，服务端核定运费补贴、招募大区与正整数数量 | `packages/cloud/src/main.ts`, `packages/cloud/src/runtime/router.ts`, `packages/cloud/src/__tests__/interrogate_regression.test.ts` | `npm test` |
-| 歌词式图解页保持屏幕常亮、轻触震动、防截屏且零音频焦点抢占；志愿者盲审强制满 8 秒 | `packages/admin/src/__tests__/adminAndClients.test.ts` | `npm test` |
+| 歌词式图解页保持屏幕常亮、轻触震动、防截屏且零音频焦点抢占；志愿者盲审采用约 2 秒隐形浏览防误触管控后快速点选打分（取消 8 秒生硬读秒锁） | `packages/admin/src/__tests__/adminAndClients.test.ts` | `npm test` |
 | 运营总控台六大工作区与 `wxtz-api` 真实 HTTP 联调取证 | `.agents/skills/verify-wxtz/SKILL.md` | `node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs` |
 
 ## 3. 本机运行环境
@@ -49,7 +49,7 @@
 
 ### 交互与视觉铁律
 1. **一屏一画面，禁止滑动**：默认不允许页面纵向滚动，手机屏幕可视高度即完整画面（实测内容不溢出 `scrollHeight <= clientHeight`）。
-2. **一页一重点**：每个页面只承载一个核心决策或动作；宁可拆成多页，也绝不把多项内容塞成长页。
+2. **一页一重点，减操作减跳页**：每个页面只承载一个核心决策或动作，同时极力减少非必要操作步数、减少页面跳转次数、减少同屏信息量（如出货与试钩拍照精简为「正面 + 侧面」仅 2 个角度），持续压低认知负载。
 3. **极简动作直进与全程可返回**：选择题与拍照项优先支持点选后直接进入下一屏，需显式确认的页面仅保留底部单个主按钮，非首页左上角全程保留「返回」按钮。
 4. **微信原生字号规范**：遵循微信 / WeUI 官方字阶（页面大标题 `22px` / `44rpx`、导航栏与主按钮及选项主文案 `17px` / `34rpx`、次要正文 `15px` / `30rpx`、辅助说明 `14px` / `28rpx`、次级标签 `12px` / `24rpx`），小程序端配合微信系统字号与关怀模式缩放，保持克制精致的字重（`400`–`600`）与留白。
 
