@@ -8,7 +8,6 @@ import {
   WEAVER_DEPOSIT_FEN,
   ZERO_FEN,
   asFen,
-  type DbAdapter,
   type LedgerEntryDoc,
   type OrderDoc,
   type OrderPackageDoc,
@@ -19,6 +18,7 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  type DbAdapter,
   accrueSettledPackage,
   commitDouyinImport,
   confirmSettlementBatchPaid,
@@ -49,10 +49,14 @@ async function seedStyleAndProduct(db: InMemoryDb, t0: number): Promise<void> {
     yarnBom: [],
     wasteRateBp: 0,
     materialCostFen: asFen(500),
+    extraAccessoryCostFen: ZERO_FEN,
     yarnPoolAccrualFen: asFen(600),
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
-    qcOwner: "platform",
+    ownerType: "platform",
+    royaltyFen: ZERO_FEN,
+    creatorQcFeeFen: ZERO_FEN,
+    qcOwner: "volunteer_or_admin",
     trafficCommissionBp: 0,
     requiresEnrollment: false,
     status: "active",
@@ -386,7 +390,7 @@ test("#9 & #10: Concurrent yarn claim debits exactly once and transactional ledg
           atomicUpdate: realTx.atomicUpdate.bind(realTx),
           remove: realTx.remove.bind(realTx),
           transaction: realTx.transaction.bind(realTx),
-          async insert(col, doc) {
+          async insert(col: any, doc: any) {
             if (col === COLLECTIONS.LEDGER_ENTRIES) {
               throw new Error("Simulated CloudBase timeout on ledger insert");
             }
@@ -489,10 +493,10 @@ test("#11: sweepSettleEligiblePackages rolls back settled_ready to signed if led
           put: realTx.put.bind(realTx),
           atomicUpdate: realTx.atomicUpdate.bind(realTx),
           remove: realTx.remove.bind(realTx),
-          async transaction(inner) {
+          async transaction<U>(inner: (tx: DbAdapter) => Promise<U>): Promise<U> {
             return inner(faultyTx);
           },
-          async insert(col, doc) {
+          async insert(col: any, doc: any) {
             if (col === COLLECTIONS.LEDGER_ENTRIES) {
               throw new Error("Transient ledger write error");
             }

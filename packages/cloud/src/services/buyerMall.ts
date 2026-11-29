@@ -459,17 +459,8 @@ export async function requestMpBuyerRefund(
       "该包裹已超签收后7天售后期并进入工价结算，请提交售后工单联系人工处理",
     );
   }
-  if (pkg.status === "settled_ready" || pkg.status === "settled") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹已满 7 天进入织女结款期，线上售后通道已关闭，请提交客服工单处理");
-  }
   if (params.trigger === "buyer_return_7d" && pkg.settleEligibleAt !== undefined && now >= pkg.settleEligibleAt) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后 7 天无理由退货窗口");
-  }
-  if (pkg.status === "settled_ready" || pkg.status === "settled") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹已过7天锁定期并进入工价结算，不可线上自助退单，请提交客服工单处理");
-  }
-  if (params.trigger === "buyer_return_7d" && pkg.settleEligibleAt !== undefined && now >= pkg.settleEligibleAt) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后7天无理由退货时效");
   }
 
   const existingRefunds = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: ord._id });

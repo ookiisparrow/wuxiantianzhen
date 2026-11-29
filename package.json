@@ -9,14 +9,19 @@
   "scripts": {
     "link:workspaces": "node scripts/link-workspaces.mjs",
     "guard:env": "node scripts/guard-env.mjs",
+    "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit",
     "check:indexes": "node scripts/link-workspaces.mjs && node scripts/ensure-indexes.mjs --check",
     "build:cloud": "node scripts/link-workspaces.mjs && node scripts/build-cloud.mjs",
     "dev:local": "node scripts/link-workspaces.mjs && node scripts/dev-server.ts",
     "dev:local:reset": "node scripts/link-workspaces.mjs && node scripts/dev-server.ts --reset",
     "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts",
-    "verify": "npm run guard:env && npm run check:indexes && npm run test"
+    "verify": "npm run guard:env && npm run typecheck && npm run check:indexes && npm run test"
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

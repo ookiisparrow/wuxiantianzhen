@@ -73,24 +73,31 @@ export interface ExternalPorts {
   contentSec: ContentSecurityPort;
 }
 
+export interface MockExternalPortLogs {
+  prepays: Parameters<PaymentPort["createJsapiPrepay"]>[0][];
+  refunds: Parameters<PaymentPort["initiateRefund"]>[0][];
+  pickups: Array<
+    Parameters<LogisticsPort["scheduleDoorstepPickup"]>[0] | { cancel: string; reason: string }
+  >;
+  notifications: Array<
+    ({ type: "subscribe" } & Parameters<NotificationPort["sendMiniProgramSubscribe"]>[0]) |
+    ({ type: "sms" } & Parameters<NotificationPort["sendUrgentSms"]>[0])
+  >;
+  imageChecks: Parameters<ContentSecurityPort["submitImageCheckAsync"]>[0][];
+}
+
 /**
  * Deterministic in-memory mock ports for local testing & dry-run environments.
  */
 export function createMockExternalPorts(): ExternalPorts & {
-  logs: {
-    prepays: unknown[];
-    refunds: unknown[];
-    pickups: unknown[];
-    notifications: unknown[];
-    imageChecks: unknown[];
-  };
+  logs: MockExternalPortLogs;
 } {
-  const logs = {
-    prepays: [] as unknown[],
-    refunds: [] as unknown[],
-    pickups: [] as unknown[],
-    notifications: [] as unknown[],
-    imageChecks: [] as unknown[],
+  const logs: MockExternalPortLogs = {
+    prepays: [],
+    refunds: [],
+    pickups: [],
+    notifications: [],
+    imageChecks: [],
   };
 
   return {

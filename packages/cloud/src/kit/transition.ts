@@ -1,4 +1,17 @@
-import { AppError, ERROR_CODES, canTransition, type CollectionName, type StateSpec } from "@wxtz/shared";
+import {
+  AppError,
+  ERROR_CODES,
+  canTransition,
+  type BagStickerDoc,
+  type DispatchOfferDoc,
+  type OrderPackageDoc,
+  type PhotoReviewDoc,
+  type RefundDoc,
+  type ShipmentDoc,
+  type StateSpec,
+  type TicketDoc,
+  type YarnClaimDoc,
+} from "@wxtz/shared";
 import type { BaseDoc, DbAdapter } from "./db.ts";
 
 export interface VersionedStatusDoc<S extends string> extends BaseDoc {
@@ -6,6 +19,19 @@ export interface VersionedStatusDoc<S extends string> extends BaseDoc {
   version: number;
   updatedAt?: number;
 }
+
+export interface StatusCollectionDocMap {
+  orderPackages: OrderPackageDoc;
+  dispatchOffers: DispatchOfferDoc;
+  photoReviews: PhotoReviewDoc;
+  shipments: ShipmentDoc;
+  refunds: RefundDoc;
+  tickets: TicketDoc;
+  yarnClaims: YarnClaimDoc;
+  bagStickers: BagStickerDoc;
+}
+
+export type StatusCollectionName = keyof StatusCollectionDocMap;
 
 export interface TransitionResult<T> {
   moved: boolean;
@@ -16,17 +42,19 @@ export interface TransitionResult<T> {
  * Single authoritative CAS state transition engine (docs/07 §1.3 #3).
  * All one-time side effects MUST be strictly gated on `result.moved === true`.
  */
-export async function transitionStatus<S extends string, T extends VersionedStatusDoc<S>>(
+export async function transitionStatus<C extends StatusCollectionName>(
   db: DbAdapter,
-  col: CollectionName,
+  col: C,
   id: string,
-  spec: StateSpec<S>,
-  from: S,
-  to: S,
+  spec: StateSpec<StatusCollectionDocMap[C]["status"]>,
+  from: StatusCollectionDocMap[C]["status"],
+  to: StatusCollectionDocMap[C]["status"],
   expectedVersion: number,
-  patch?: (current: T) => Partial<Omit<T, "_id" | "status" | "version">>,
+  patch?: (
+    current: StatusCollectionDocMap[C],
+  ) => Partial<Omit<StatusCollectionDocMap[C], "_id" | "status" | "version">>,
   nowUtcMs: number = Date.now(),
-): Promise<TransitionResult<T>> {
+): Promise<TransitionResult<StatusCollectionDocMap[C]>> {
   if (!canTransition(spec, from, to)) {
     throw new AppError(
       ERROR_CODES.INVALID_STATE_TRANSITION,
@@ -35,7 +63,7 @@ export async function transitionStatus<S extends string, T extends VersionedStat
     );
   }
 
-  const res = await db.atomicUpdate<T>(
+  const res = await db.atomicUpdate<StatusCollectionDocMap[C]>(
     col,
     id,
     (cur) => cur.status === from && cur.version === expectedVersion,

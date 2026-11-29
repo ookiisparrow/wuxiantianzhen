@@ -27,13 +27,27 @@ import {
 
 const SECRET = "wxtz-phase2-adversary-jwt-secret-2026";
 
+async function callOk<T = any>(
+  ctx: Parameters<typeof dispatchCloudAction>[0],
+  action: string,
+  payload: Record<string, unknown> = {},
+): Promise<T> {
+  const res = await dispatchCloudAction(ctx, action, payload);
+  assert.equal(
+    res.ok,
+    true,
+    `Expected ${action} to succeed, got ${res.ok ? "ok" : `${res.code}: ${res.message}`}`,
+  );
+  return (res as { ok: true; data: T }).data;
+}
+
 async function seedCatalog(
   db: InMemoryDb,
   ports: ReturnType<typeof createMockExternalPorts>,
   adminToken: string,
   nowUtcMs: number,
 ): Promise<{ mtoProductId: string; readyStockProductId: string }> {
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.upsertYarn",
     {
@@ -50,7 +64,7 @@ async function seedCatalog(
       status: "active",
     },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.upsertPattern",
     {
@@ -61,7 +75,7 @@ async function seedCatalog(
       status: "approved",
     },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.upsertStyle",
     {
@@ -77,7 +91,7 @@ async function seedCatalog(
       weaverShipShareFen: 300,
     },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.upsertProduct",
     {
@@ -90,7 +104,7 @@ async function seedCatalog(
       isOnSale: true,
     },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.upsertProduct",
     {
@@ -118,14 +132,14 @@ async function onboardWeaver(params: {
   nowUtcMs: number;
 }): Promise<string> {
   const { db, ports, adminToken, openid, phone, weaverNo, nowUtcMs } = params;
-  const login = await dispatchCloudAction(
+  const login = await callOk(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
     "auth.login",
     { phone, nickname: weaverNo },
   );
-  const weaverId = (login as any).data.user._id as string;
+  const weaverId = login.user._id as string;
 
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
     "weaver.saveAddress",
     {
@@ -138,32 +152,32 @@ async function onboardWeaver(params: {
       isDefault: true,
     },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
     "weaver.funnelStep1",
     { province: "浙江省", city: "杭州市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.funnelPassPortfolio",
     { userId: weaverId },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid, adminJwtSecret: SECRET, nowUtcMs },
     "weaver.unlockExamSample",
     {},
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.funnelPassTrialPhotos",
     { userId: weaverId },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.funnelSampleInspect",
     { userId: weaverId, trackingNo: `SF_${weaverNo}`, passed: true, shippingModeConfirmed: "auto_pickup" },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
     "admin.funnelApproveContract",
     {
@@ -186,7 +200,7 @@ async function onboardWeaver(params: {
     }),
   );
   if (params.pool === "live") {
-    await dispatchCloudAction(
+    await callOk(
       { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs },
       "admin.promoteWeaverPool",
       { userId: weaverId, pool: "live" },
@@ -202,13 +216,13 @@ async function createBuyerAndAddress(
   phone: string,
   nowUtcMs: number,
 ): Promise<{ buyerId: string; addrId: string }> {
-  const bLogin = await dispatchCloudAction(
+  const bLogin = await callOk(
     { db, ports, app: "mp-buyer", openid, adminJwtSecret: SECRET, nowUtcMs },
     "auth.login",
     { phone, nickname: "买家" },
   );
-  const buyerId = (bLogin as any).data.user._id as string;
-  const bAddr = await dispatchCloudAction(
+  const buyerId = bLogin.user._id as string;
+  const bAddr = await callOk(
     { db, ports, app: "mp-buyer", openid, adminJwtSecret: SECRET, nowUtcMs },
     "buyer.saveAddress",
     {
@@ -220,7 +234,7 @@ async function createBuyerAndAddress(
       detail: "安福路1号",
     },
   );
-  return { buyerId, addrId: (bAddr as any).data._id as string };
+  return { buyerId, addrId: bAddr._id as string };
 }
 
 test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return window while blocking post-7d settled refunds", async () => {
@@ -239,33 +253,33 @@ test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return 
     weaverNo: "WF01",
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: wId, batchId: "BF01", codes: ["BAG-F01"] },
   );
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f01", "13910000001", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f01", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const orderId = (ordRes as any).data.order._id as string;
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const orderId = ordData.order._id as string;
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
     { orderId, wxTransactionId: "WX_F01" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
-  await dispatchCloudAction(
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f01", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f01", adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS },
     "weaver.submitFinishedWork",
     {
@@ -276,32 +290,31 @@ test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return 
       sealedPhotoFileId: "seal_f01",
     },
   );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", trackingNo: "ZT_F01", shippingCostFen: 600 },
   );
   const tSigned = t0 + DAY_MS;
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: tSigned, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed", trackingNo: "ZT_F01" },
   );
 
   // Buyer requests 7-day return 1 day after signoff (within 7-day after-sale window per docs/07 §4.1)
-  const refundRes = await dispatchCloudAction(
+  const refundData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f01", adminJwtSecret: SECRET, nowUtcMs: tSigned + DAY_MS },
     "buyer.requestRefund",
     { orderId, trigger: "buyer_return_7d", reason: "签收后7天内无理由退货" },
   );
-  assert.equal(refundRes.ok, true, `Expected 7d post-signoff refund to succeed, got: ${JSON.stringify(refundRes)}`);
-  assert.equal((refundRes as any).data.status, "pending_review");
+  assert.equal(refundData.status, "pending_review");
 
   // Reject that refund, advance past 7d settlement window, and verify online refund is blocked once settled
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: tSigned + 2 * DAY_MS },
     "admin.resolveRefund",
-    { refundId: (refundRes as any).data._id, approve: false },
+    { refundId: refundData._id, approve: false },
   );
   const lateRefund = await dispatchCloudAction(
     { db, ports, app: "mp-buyer", openid: "oid_b_f01", adminJwtSecret: SECRET, nowUtcMs: tSigned + 8 * DAY_MS },
@@ -327,32 +340,32 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
     weaverNo: "WF02",
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: wId, batchId: "BF02", codes: ["BAG-F02"] },
   );
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f02", "13910000002", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f02", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
-    { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F02" },
+    { orderId: ordData.order._id, wxTransactionId: "WX_F02" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
-  await dispatchCloudAction(
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f02", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f02", adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS },
     "weaver.submitFinishedWork",
     {
@@ -363,15 +376,15 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
       sealedPhotoFileId: "seal_f02",
     },
   );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", trackingNo: "ZT_F02", shippingCostFen: 600 },
   );
 
   // Kuaidi100 pushes an intermediate transit status ("in_transit" / "delivering")
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 5 * HOUR_MS , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 5 * HOUR_MS, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "in_transit", trackingNo: "ZT_F02" },
   );
@@ -384,8 +397,8 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
   );
 
   // Subsequent real 'signed' callback transitions shipment cleanly to 'signed'
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed", trackingNo: "ZT_F02" },
   );
@@ -419,38 +432,38 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
     creditScore: 100,
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: w1Id, batchId: "BF03A", codes: ["BAG-F03A"] },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: w2Id, batchId: "BF03B", codes: ["BAG-F03B"] },
   );
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f03", "13910000003", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f03", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const orderId = (ordRes as any).data.order._id as string;
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const orderId = ordData.order._id as string;
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
     { orderId, wxTransactionId: "WX_F03" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
-  await dispatchCloudAction(
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f03", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f03", adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS },
     "weaver.submitFinishedWork",
     {
@@ -464,18 +477,18 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
 
   // 3x pickup_failed cancels shipment and escalates package to manual_hold -> reassigned to w2 (making)
   for (let i = 1; i <= 3; i++) {
-    await dispatchCloudAction(
-      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 , invocationSource: "internal" },
+    await callOk(
+      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000, invocationSource: "internal" },
       "webhook.kuaidi100",
       { packageId: pkgId, state: "pickup_failed" },
     );
   }
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 2 * HOUR_MS },
     "admin.reassignManualHold",
     { packageId: pkgId, targetWeaverId: w2Id },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w2_f03", adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 1000 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
@@ -483,12 +496,12 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
 
   // Stale Kuaidi100 webhooks arrive for cancelled package/taskId while pkg is in 'making' on w2
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 2000 , invocationSource: "internal" },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 2000, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "picked_up", shippingCostFen: 600 },
   );
   await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 3000 , invocationSource: "internal" },
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 3000, invocationSource: "internal" },
     "webhook.kuaidi100",
     { packageId: pkgId, state: "signed" },
   );
@@ -516,27 +529,27 @@ test("F04: sweepUnscheduledMpPickups retries transient Kuaidi100 scheduling erro
     weaverNo: "WF04",
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: wId, batchId: "BF04", codes: ["BAG-F04"] },
   );
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f04", "13910000005", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f04", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
-    { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F04" },
+    { orderId: ordData.order._id, wxTransactionId: "WX_F04" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
-  await dispatchCloudAction(
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f04", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
@@ -546,7 +559,7 @@ test("F04: sweepUnscheduledMpPickups retries transient Kuaidi100 scheduling erro
     throw new Error("KUAIDI100_HTTP_503");
   };
 
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f04", adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS },
     "weaver.submitFinishedWork",
     {
@@ -559,7 +572,7 @@ test("F04: sweepUnscheduledMpPickups retries transient Kuaidi100 scheduling erro
   );
 
   for (let m = 1; m <= 6; m++) {
-    await dispatchCloudAction(
+    await callOk(
       { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + m * 5 * MINUTE_MS },
       "cron.fiveMinuteWatchdog",
       {},
@@ -590,32 +603,32 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
     weaverNo: "WF05A",
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: w1Id, batchId: "BF05A", codes: ["BAG-F05A"] },
   );
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f05", "13910000006", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f05", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
-    { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F05" },
+    { orderId: ordData.order._id, wxTransactionId: "WX_F05" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
-  await dispatchCloudAction(
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f05", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.respondOffer",
     { packageId: pkgId, decision: "accept" },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f05", adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS },
     "weaver.submitFinishedWork",
     {
@@ -627,14 +640,14 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
     },
   );
   for (let i = 1; i <= 3; i++) {
-    await dispatchCloudAction(
-      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000 , invocationSource: "internal" },
+    await callOk(
+      { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + HOUR_MS + i * 1000, invocationSource: "internal" },
       "webhook.kuaidi100",
       { packageId: pkgId, state: "pickup_failed" },
     );
   }
 
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f05", adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS },
     "weaver.setAcceptingOrders",
     { acceptingOrders: false },
@@ -649,19 +662,18 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
     nowUtcMs: t0 + 2 * HOUR_MS,
   });
 
-  const resetRes = await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 2 * HOUR_MS + 100 },
     "admin.reassignManualHold",
     { packageId: pkgId },
   );
-  assert.equal(resetRes.ok, true);
 
-  const tickRes = await dispatchCloudAction(
+  const tickData = await callOk(
     { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 2 * HOUR_MS + 200 },
     "cron.dispatchTick",
     {},
   );
-  assert.equal((tickRes as any).data.dispatchedCount, 1, "Pool-reset package must dispatch on next dispatchTick");
+  assert.equal(tickData.dispatchedCount, 1, "Pool-reset package must dispatch on next dispatchTick");
   const pkgAfter = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
   assert.equal(pkgAfter?.status, "offered");
   assert.equal(pkgAfter?.assignedWeaverId, w2Id);
@@ -692,7 +704,7 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
     weaverNo: "WF06B",
     nowUtcMs: t0,
   });
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 },
     "admin.generateBagStickers",
     { weaverId: w2Id, batchId: "BF06B", codes: ["BAG-F06B"] },
@@ -712,17 +724,17 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
   });
 
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f06", "13910000008", t0);
-  const ordRes = await dispatchCloudAction(
+  const ordData = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f06", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: readyStockProductId, receiverAddrId: addrId, qty: 1 },
   );
-  const payRes = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  const payData = await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
-    { orderId: (ordRes as any).data.order._id, wxTransactionId: "WX_F06" },
+    { orderId: ordData.order._id, wxTransactionId: "WX_F06" },
   );
-  const pkgId = (payRes as any).data.packageId as string;
+  const pkgId = payData.packageId as string;
 
   await db.atomicUpdate<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
@@ -730,7 +742,7 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
     () => true,
     (p) => ({ ...p, status: "manual_hold", attemptCount: 5, version: p.version + 1 }),
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 300 },
     "admin.reassignManualHold",
     { packageId: pkgId, targetWeaverId: w2Id },
@@ -739,12 +751,11 @@ test("F06: reassignManualHoldPackage releases paid weaverStock reservation so or
   const w1StockAfterReassign = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w1Id, "TZ-SASA-01"));
   assert.equal(w1StockAfterReassign?.reservedQty, 0, "Reassigning with isReadyStockReuse=false must release w1's reserved stock");
 
-  const w1Exit = await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w1_f06", adminJwtSecret: SECRET, nowUtcMs: t0 + 400 },
     "weaver.requestExit",
     {},
   );
-  assert.equal(w1Exit.ok, true, `w1 exit should succeed, got: ${JSON.stringify(w1Exit)}`);
 });
 
 test("F07: weaver.setAcceptingOrders never clears server-imposed 7-day timeout suspension via client pauseUntil", async () => {
@@ -766,24 +777,24 @@ test("F07: weaver.setAcceptingOrders never clears server-imposed 7-day timeout s
 
   await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wId, () => true, (u) => ({ ...u, consecutiveTimeouts: 2 }));
   const { addrId } = await createBuyerAndAddress(db, ports, "oid_b_f07", "13910000010", t0);
-  const ord1 = await dispatchCloudAction(
+  const ord1 = await callOk(
     { db, ports, app: "mp-buyer", openid: "oid_b_f07", adminJwtSecret: SECRET, nowUtcMs: t0 + 100 },
     "buyer.createOrder",
     { productId: mtoProductId, receiverAddrId: addrId, qty: 1 },
   );
-  await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200 , invocationSource: "internal" },
+  await callOk(
+    { db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 200, invocationSource: "internal" },
     "webhook.wxpay",
-    { orderId: (ord1 as any).data.order._id, wxTransactionId: "WX_F07_1" },
+    { orderId: ord1.order._id, wxTransactionId: "WX_F07_1" },
   );
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: t0 + 300 }, "cron.dispatchTick", {});
 
   const tSweep = t0 + 2 * HOUR_MS;
-  await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, nowUtcMs: tSweep }, "cron.fiveMinuteWatchdog", {});
+  await callOk({ db, ports, adminJwtSecret: SECRET, nowUtcMs: tSweep }, "cron.fiveMinuteWatchdog", {});
   const wSuspended = await db.get<UserDoc>(COLLECTIONS.USERS, wId);
   assert.equal(wSuspended?.pauseUntil, tSweep + 7 * DAY_MS);
 
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f07", adminJwtSecret: SECRET, nowUtcMs: tSweep + MINUTE_MS },
     "weaver.setAcceptingOrders",
     { acceptingOrders: true, pauseUntil: 0 },
@@ -803,12 +814,12 @@ test("F08: requestWeaverExit refunds legacy pilot deposit via WeChat Pay when pr
   const { LEDGER_ACCOUNT_CODES } = await import("@wxtz/shared");
   const { paymentId, recordWeaverDeposit } = await import("../index.ts");
 
-  const wLogin = await dispatchCloudAction(
+  const wLogin = await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 },
     "auth.login",
     { phone: "13810000011", nickname: "织女F08" },
   );
-  const userId = (wLogin as any).data.user._id as string;
+  const userId = wLogin.user._id as string;
 
   // Seed legacy early-pilot paid deposit record (`docs/07` §6 #4 historical compatibility)
   const legacyOrderId = `DEP_${userId}_pilot`;
@@ -825,15 +836,14 @@ test("F08: requestWeaverExit refunds legacy pilot deposit via WeChat Pay when pr
   });
   await recordWeaverDeposit(db, userId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, t0 + 100);
 
-  const exitRes = await dispatchCloudAction(
+  const exitData = await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f08", adminJwtSecret: SECRET, nowUtcMs: t0 + 300 },
     "weaver.requestExit",
     {},
   );
-  assert.equal(exitRes.ok, true);
-  assert.equal((exitRes as any).data.refundedFen, 20000);
+  assert.equal(exitData.refundedFen, 20000);
   assert.equal(ports.logs.refunds.length, 1, "WeChat Pay initiateRefund must be called for legacy pilot deposit");
-  assert.ok((exitRes as any).data.wxRefundId);
+  assert.ok(exitData.wxRefundId);
 });
 
 test("F09: exited zero-deposit weaver re-onboarding via weaver.signContract resets quiz attempts and records 0 Fen deposit", async () => {
@@ -852,47 +862,44 @@ test("F09: exited zero-deposit weaver re-onboarding via weaver.signContract rese
     nowUtcMs: t0,
   });
 
-  const firstExit = await dispatchCloudAction(
+  const firstExit = await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + 1000 },
     "weaver.requestExit",
     {},
   );
-  assert.equal(firstExit.ok, true);
-  assert.equal((firstExit as any).data.refundedFen, 0);
+  assert.equal(firstExit.refundedFen, 0);
 
-  const step1Re = await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS },
     "weaver.funnelStep1",
     { province: "浙江省", city: "杭州市", quizCorrectCount: 8, portfolioPhotoFileIds: ["p1", "p2", "p3"] },
   );
-  assert.equal(step1Re.ok, true);
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 10 },
     "admin.funnelPassPortfolio",
     { userId },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS + 20 },
     "weaver.unlockExamSample",
     {},
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 30 },
     "admin.funnelPassTrialPhotos",
     { userId },
   );
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + DAY_MS + 40 },
     "admin.funnelSampleInspect",
     { userId, trackingNo: "SF_F09_2", passed: true },
   );
-  const signRes = await dispatchCloudAction(
+  const signData = await callOk(
     { db, ports, app: "mp-weaver", openid: "oid_w_f09", adminJwtSecret: SECRET, nowUtcMs: t0 + DAY_MS + 50 },
     "weaver.signContract",
     { contractVersion: "v2026.11", dailyCapacityMin: 300 },
   );
-  assert.equal(signRes.ok, true);
-  assert.equal((signRes as any).data.funnelStage, "approved");
+  assert.equal(signData.funnelStage, "approved");
   const accReonboarded = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId));
   assert.equal(accReonboarded?.depositFen ?? 0, 0, "Re-onboarded weaver must have 0 Fen deposit");
 });
@@ -904,7 +911,7 @@ test("F10: importDouyinLogisticsCsv never fabricates in_transit ShipmentDoc for 
   const adminToken = signAdminJwt({ sub: "usr_admin", role: "admin", exp: t0 + 30 * DAY_MS }, SECRET);
 
   await seedCatalog(db, ports, adminToken, t0);
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 100 },
     "admin.commitDouyinCsv",
     {
@@ -935,7 +942,7 @@ test("F10: importDouyinLogisticsCsv never fabricates in_transit ShipmentDoc for 
     },
   );
 
-  await dispatchCloudAction(
+  await callOk(
     { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: t0 + 200 },
     "admin.importDouyinLogistics",
     {

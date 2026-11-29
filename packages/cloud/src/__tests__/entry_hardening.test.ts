@@ -64,10 +64,13 @@ test("#1 & #2: webhook.wxpay and webhook.kuaidi100 fail closed when secrets are 
       {
         skuCode: "TZ-SASA-01",
         qty: 1,
+        standardMin: 90,
+        yarnBomSnapshot: [],
         craftFeeFen: asFen(2800),
         materialCostFen: asFen(500),
         yarnPoolAccrualFen: asFen(600),
         weaverShipShareFen: asFen(300),
+        saleType: "made_to_order",
       },
     ],
     totalMin: 90,

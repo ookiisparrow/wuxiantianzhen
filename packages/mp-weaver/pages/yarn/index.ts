@@ -67,7 +67,7 @@ Page({
     this._busy = true;
     this.setData({ submitting: true });
     try {
-      const items = this.data.colorList
+      const items = (this.data.colorList as Array<{ yarnCode: string; name: string; claimQty: number }>)
         .filter((r) => r.claimQty > 0)
         .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
       await callWeaverCloud("weaver.saveYarnDraft", { items });
@@ -81,7 +81,7 @@ Page({
 
   async onSubmitWeeklyClaim() {
     if (this._busy) return;
-    const items = this.data.colorList
+    const items = (this.data.colorList as Array<{ yarnCode: string; name: string; claimQty: number }>)
       .filter((r) => r.claimQty > 0)
       .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
     const totalSkeins = items.reduce((s, i) => s + i.qty, 0);

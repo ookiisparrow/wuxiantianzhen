@@ -1,5 +1,5 @@
 declare const wx: any;
-declare function App(opts: Record<string, unknown>): void;
+declare function App(opts: Record<string, any>): void;
 
 function isWeChatDevelopEnv(): boolean {
   try {

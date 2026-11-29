@@ -199,7 +199,7 @@ export async function setWeaverOrderAcceptance(
  */
 export async function requestWeaverExit(
   db: DbAdapter,
-  params: { weaverId: string; paymentPort?: PaymentPort; nowUtcMs?: number },
+  params: { weaverId: string; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
 ): Promise<{ refundedFen: Fen; wxRefundId?: string }> {
   const now = params.nowUtcMs ?? Date.now();
   const user = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);

@@ -297,14 +297,16 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     },
   };
 
+  const importMp = (rel: string): Promise<any> => import(rel);
+
   loadingKey = "mall";
-  await import("../../../mp-buyer/pages/mall/index.ts");
+  await importMp("../../../mp-buyer/pages/mall/index.ts");
   loadingKey = "order";
-  await import("../../../mp-buyer/pages/order/index.ts");
+  await importMp("../../../mp-buyer/pages/order/index.ts");
   loadingKey = "workbench";
-  await import("../../../mp-weaver/pages/workbench/index.ts");
+  await importMp("../../../mp-weaver/pages/workbench/index.ts");
   loadingKey = "yarn";
-  await import("../../../mp-weaver/pages/yarn/index.ts");
+  await importMp("../../../mp-weaver/pages/yarn/index.ts");
 
   // 1. Mall page displays on-sale catalog & jumps to tabBar order page via switchTab (never navigateTo)
   const mall = {
@@ -333,7 +335,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
 
   // 3. Funnel page signs online cooperation contract with zero deposit (`weaver.signContract`)
   loadingKey = "funnel";
-  await import("../../../mp-weaver/pages/funnel/index.ts");
+  await importMp("../../../mp-weaver/pages/funnel/index.ts");
   const candRes = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_cand_r18", adminJwtSecret: SECRET, nowUtcMs: now },
     "auth.login",
@@ -431,13 +433,13 @@ test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request a
 
   const wRes = await callWeaverCloud("weaver.dashboard", {});
   assert.equal(wRes.echoedAction, "weaver.dashboard");
-  assert.equal(requests[0].url, "http://127.0.0.1:3880/wxtz-api");
-  assert.equal(requests[0].data.app, "mp-weaver");
-  assert.equal(requests[0].data.openid, "oid_local_test");
+  assert.equal(requests[0]?.url, "http://127.0.0.1:3880/wxtz-api");
+  assert.equal(requests[0]?.data.app, "mp-weaver");
+  assert.equal(requests[0]?.data.openid, "oid_local_test");
 
   const bRes = await callBuyerCloud("buyer.catalog", {});
   assert.equal(bRes.echoedAction, "buyer.catalog");
-  assert.equal(requests[1].data.app, "mp-buyer");
+  assert.equal(requests[1]?.data.app, "mp-buyer");
 
   let paidCalled = false;
   requestBuyerPayment({
@@ -448,8 +450,8 @@ test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request a
   });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(paidCalled, true);
-  assert.equal(requests[2].url, "http://127.0.0.1:3880/__dev/simulate-wxpay");
-  assert.equal(requests[2].data.orderId, "ord_local_test_1");
+  assert.equal(requests[2]?.url, "http://127.0.0.1:3880/__dev/simulate-wxpay");
+  assert.equal(requests[2]?.data.orderId, "ord_local_test_1");
 });
 
 test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty address checkout, and prevent double-tap duplicate orders", async () => {
