@@ -125,12 +125,12 @@ async function seedCatalogAndStyle(db: InMemoryDb): Promise<void> {
   await db.insert(COLLECTIONS.STYLES, style);
 }
 
-test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatch -> head pattern -> 3-slot blind review (2h SLA) -> seal -> 7d accrue -> JZH yarn CSV -> 14d bank CSV", async () => {
+test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> dispatch -> head pattern -> 2-slot blind review (2h SLA) -> seal -> 7d accrue -> JZH yarn CSV -> 14d bank CSV", async () => {
   const db = new InMemoryDb();
   await seedCatalogAndStyle(db);
   const t0 = Date.UTC(2026, 10, 24, 0, 30, 0); // 2026-11-24 08:30 CST
 
-  // 1. Region gate rejects applicant outside active ['jzh'] region (e.g., 四川省)
+  // 1. National zero-intercept signup: applicant outside priority ['jzh'] region (e.g., 四川省) enters apply_entry silently in 'reserve' pool
   const outUser = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_sc", phone: "13500001111", nowUtcMs: t0 })).user;
   const scEntry = await submitFunnelEntryStep1(db, {
     userId: outUser._id,
@@ -141,8 +141,9 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
     portfolioPhotoFileIds: ["p1", "p2", "p3"],
     nowUtcMs: t0,
   });
-  assert.equal(scEntry.passedQuizAndRegion, false);
-  assert.equal(scEntry.stage, "rejected");
+  assert.equal(scEntry.passedQuizAndRegion, true);
+  assert.equal(scEntry.stage, "apply_entry");
+  assert.equal(scEntry.silentPool, "reserve");
 
   // 2. Jiang-Zhe-Hu weaver completes full 4-step zero-deposit funnel + online contract signing
   const wUser = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_hz", phone: "13600002222", nowUtcMs: t0 })).user;
@@ -316,32 +317,33 @@ test("End-to-end closed loop: 4-step funnel -> Douyin dual-CSV import -> dispatc
     /head-of-queue/,
   );
 
-  // 5. Submit 3-angle scale-card photos for pkg1 -> 2 fan volunteers pass 5-question exam & vote -> 2h SLA fast-pass!
+  // 5. Submit 2-angle scale-card photos for pkg1 -> 2 fan volunteers pass 5-question exam & vote -> 2h SLA fast-pass!
   const sub = await submitFinishedWork(db, {
     packageId: pkg1._id,
     weaverId: approvedWeaver._id,
-    photoSlots: { frontOnScaleCard: "f_front", backStitch: "f_back", sidePlumpness: "f_side" },
-    imageHashes: ["hash_pkg1_a", "hash_pkg1_b", "hash_pkg1_c"],
+    photoSlots: { frontOnScaleCard: "f_front", sidePlumpness: "f_side" },
+    imageHashes: ["hash_pkg1_a", "hash_pkg1_c"],
     nowUtcMs: dispatchAt + HOUR_MS,
   });
   assert.equal(sub.nextStatus, "photo_review");
 
+  const fullAnswers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
   for (const [idx, phone] of ["15000000001", "15000000002"].entries()) {
     const fan = (await loginOrMergeUser(db, { app: "mp-buyer", openid: `oid_fan_${idx}`, phone })).user;
-    await activateFanVolunteerAfterExam(db, { userId: fan._id, correctCount: 5 });
+    await activateFanVolunteerAfterExam(db, { userId: fan._id, answers: fullAnswers });
     const blindCard = await getBlindReviewCardForVolunteer(db, sub.reviewId!, fan._id);
     assert.equal("weaverId" in blindCard, false);
 
-    // Dwell < 8s must be rejected
+    // Dwell < 2s must be rejected
     await assert.rejects(
-      () => castVolunteerVote(db, { reviewId: sub.reviewId!, volunteerUserId: fan._id, score: 5, dwellMs: 3000 }),
-      /8 秒/,
+      () => castVolunteerVote(db, { reviewId: sub.reviewId!, volunteerUserId: fan._id, score: 5, dwellMs: 1200 }),
+      /2 秒/,
     );
     await castVolunteerVote(db, {
       reviewId: sub.reviewId!,
       volunteerUserId: fan._id,
       score: 5,
-      dwellMs: 9500,
+      dwellMs: 2500,
       nowUtcMs: dispatchAt + HOUR_MS + 10000,
     });
   }

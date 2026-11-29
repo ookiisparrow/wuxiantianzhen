@@ -335,14 +335,13 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit c
       packageId: pkgId,
       photoSlots: {
         frontOnScaleCard: "cloud://front.jpg",
-        backStitch: "cloud://back.jpg",
         sidePlumpness: "cloud://side.jpg",
       },
       imageHashes: ["h1", "h2", "h3"],
     },
   );
   assert.equal(subRes.ok, true);
-  assert.equal(ports.logs.imageChecks.length, 6); // 3 funnel portfolio photos + 3 finished-work QC photos checked!
+  assert.equal(ports.logs.imageChecks.length, 5); // 3 funnel portfolio photos + 2 finished-work QC photos checked!
   const reviewId = (subRes as any).data.reviewId as string;
 
   // 7. 5-minute watchdog after 2h SLA with 0 votes escalates to needs_admin -> admin arbitrates in 10s

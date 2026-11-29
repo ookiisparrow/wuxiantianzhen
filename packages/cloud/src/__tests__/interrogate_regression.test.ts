@@ -410,7 +410,7 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
     "weaver.submitFinishedWork",
     {
       packageId: "pkg_r04_skip",
-      photoSlots: { frontOnScaleCard: "f1", backStitch: "f2", sidePlumpness: "f3" },
+      photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f3" },
       bagStickerCode: "BAG_R04_B",
       sealedPhotoFileId: "cloud://seal_b.jpg",
       selfDropoffTrackingNo: "ZT_SKIP_2",
@@ -813,7 +813,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   await submitFinishedWork(db, {
     packageId: q1._id,
     weaverId: w1._id,
-    photoSlots: { frontOnScaleCard: "f1", backStitch: "f2", sidePlumpness: "f3" },
+    photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f3" },
     imageHashes: ["h_r14"],
     bagStickerCode: "BAG_R14",
     sealedPhotoFileId: "seal_r14",
@@ -917,13 +917,14 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
 
   // Volunteer 0%-accuracy / revoked blocked from 2h SLA fast-pass + recentWeaverIds/dailyLimit enforced
   const fan = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_fan_r16", phone: "15100001600", nowUtcMs: t0 })).user;
-  await activateFanVolunteerAfterExam(db, { userId: fan._id, correctCount: 5, nowUtcMs: t0 });
+  const fullAnswers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
+  await activateFanVolunteerAfterExam(db, { userId: fan._id, answers: fullAnswers, nowUtcMs: t0 });
   await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
     _id: "rev_r16",
     scene: "shipment_qc",
     targetId: "pkg_dummy",
     weaverId: (scLogin as any).data.user._id,
-    photoFileIds: ["f1", "f2", "f3"],
+    photoFileIds: ["f1", "f3"],
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
@@ -944,7 +945,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
     reviewId: "rev_r16",
     volunteerUserId: fan._id,
     score: 5,
-    dwellMs: 9000,
+    dwellMs: 2500,
     nowUtcMs: t0 + 100,
   });
   await assert.rejects(
@@ -953,7 +954,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
         reviewId: "rev_r16",
         volunteerUserId: fan._id,
         score: 5,
-        dwellMs: 9000,
+        dwellMs: 2500,
         nowUtcMs: t0 + 200,
       }),
     (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
@@ -963,7 +964,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
     scene: "shipment_qc",
     targetId: "pkg_dummy_2",
     weaverId: hzId,
-    photoFileIds: ["f1", "f2", "f3"],
+    photoFileIds: ["f1", "f3"],
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
@@ -980,7 +981,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
         reviewId: "rev_r16_other_weaver",
         volunteerUserId: fan._id,
         score: 5,
-        dwellMs: 9000,
+        dwellMs: 2500,
         nowUtcMs: t0 + 250,
       }),
     (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
@@ -988,7 +989,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
 
   // Add second 0%-accuracy volunteer vote and verify 2h SLA escalates to needs_admin rather than auto-approving
   const fan2 = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_fan2_r16", phone: "15100001609", nowUtcMs: t0 })).user;
-  await activateFanVolunteerAfterExam(db, { userId: fan2._id, correctCount: 5, nowUtcMs: t0 });
+  await activateFanVolunteerAfterExam(db, { userId: fan2._id, answers: fullAnswers, nowUtcMs: t0 });
   await db.atomicUpdate<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(fan2._id), () => true, (v) => ({
     ...v,
     calibrationTotal: 20,
@@ -998,12 +999,13 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
     reviewId: "rev_r16",
     volunteerUserId: fan2._id,
     score: 5,
-    dwellMs: 9000,
+    dwellMs: 2500,
     nowUtcMs: t0 + 300,
   });
   const sla = await sweepPhotoReviewSla(db, t0 + 2 * HOUR_MS + 1000);
   assert.equal(sla.autoApproved, 0);
-  assert.equal(sla.escalatedToAdmin, 2);
+  // rev_r16 + rev_r16_other_weaver + rev_portfolio of scLogin (silently admitted to reserve pool)
+  assert.equal(sla.escalatedToAdmin, 3);
 
   // R17: WxCloudDbAdapter paginates >1,000 docs via skip/limit and propagates transient get() errors
   const colData = new Map<string, Record<string, unknown>>();

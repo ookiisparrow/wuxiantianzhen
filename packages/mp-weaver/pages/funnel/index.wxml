@@ -1,7 +1,7 @@
 <view class="funnel-page">
   <view class="card">
     <view class="stage-bar">当前认证阶段：{{funnelStage}}</view>
-    <view class="stage-desc">首期面向【江浙沪同心圆大区】招募长期手作伙伴 · 平台零抽佣，作品净价归手艺人。</view>
+    <view class="stage-desc">全国开放报名 · 零押金在线签约，按单结算透明工价。</view>
   </view>
 
   <!-- Step 1: 海选与作品集 -->

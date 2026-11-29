@@ -768,7 +768,6 @@ export async function resolvePendingRefundByAdmin(
       undefined,
       now,
     );
-    await registerCancelledPackageToWeaverStock(db, pkg, now);
     await postLedgerEntry(db, {
       _id: `ret7d_ref:${ref._id}`,
       eventType: "quality_refund",
@@ -777,7 +776,7 @@ export async function resolvePendingRefundByAdmin(
         { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
         { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
       ],
-      memo: `签收7天无理由退货退款，固定款回收再售`,
+      memo: `签收7天无理由退货退款（寄回运营收件点验收，不计入织女居家现货）`,
       createdAt: now,
     });
   } else {

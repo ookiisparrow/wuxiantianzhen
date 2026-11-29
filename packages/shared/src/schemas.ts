@@ -16,6 +16,7 @@ export type VerifyLevel = "none" | "phone" | "payee" | "full";
 export type WeaverPool = "live" | "mp";
 export type OrderChannel = "douyin_online" | "mp_wechat";
 export type RegionCode = "jzh" | "north" | "sw_ygc" | "nw" | "south_central";
+export type SilentPoolTier = "priority" | "reserve" | "silent_hold";
 export type ShippingMode = "auto_pickup" | "self_dropoff";
 
 // 1) users — _id MUST be internal usr_<ulid>, NEVER openid
@@ -37,6 +38,7 @@ export interface UserDoc {
   // Weaver fields
   weaverNo?: string;
   regionCode?: RegionCode;
+  poolTier?: SilentPoolTier;
   shippingMode?: ShippingMode;
   pool?: WeaverPool;
   poolRank?: number;
@@ -82,11 +84,12 @@ export interface AddressDoc {
   updatedAt: number;
 }
 
-// 3) recruitFunnel — finalized 4-step zero-deposit funnel + online contract signing
+// 3) recruitFunnel — finalized zero-deposit funnel + silent pool + supply-demand capacity gate
 export interface RecruitFunnelDoc {
   _id: string; // funnel_${userId}
   userId: string;
   stage: RecruitFunnelStage;
+  silentPool?: SilentPoolTier;
   regionCheckPassed: boolean;
   ageConfirmed?: boolean;
   quizAttempts: number;
@@ -340,7 +343,6 @@ export interface PhotoReviewDoc {
   skuCode?: string;
   photoSlots?: {
     frontOnScaleCard: string;
-    backStitch: string;
     sidePlumpness: string;
   };
   photoFileIds: string[];

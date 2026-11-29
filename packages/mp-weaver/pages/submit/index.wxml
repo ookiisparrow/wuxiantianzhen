@@ -1,15 +1,12 @@
 <view class="submit-page">
-  <!-- 制作中：三视角比例尺卡裸拍 -->
+  <!-- 制作中：正侧 2 张照裸拍 -->
   <view wx:if="{{status === 'making'}}" class="card">
-    <view class="sec-title">📸 第一步：三视角压比例尺卡裸拍（严禁提前封袋）</view>
-    <view class="sec-sub">粉丝陪审团盲审仅展示图片，不暴露工号；2 小时内极速出结果。</view>
+    <view class="sec-title">📸 第一步：正面 + 侧面 2 张裸拍（先拍照再封袋）</view>
+    <view class="sec-sub">审照仅展示图片，不暴露工号；2 小时内出结果。</view>
 
     <view class="slot-grid">
       <view class="slot-box" data-slot="frontOnScaleCard" bindtap="onPickPhoto">
-        <text>{{frontOnScaleCard ? '✅ 已传正面尺卡照' : '+ 正面压比例尺卡'}}</text>
-      </view>
-      <view class="slot-box" data-slot="backStitch" bindtap="onPickPhoto">
-        <text>{{backStitch ? '✅ 已传背面收口照' : '+ 背面针目与收口'}}</text>
+        <text>{{frontOnScaleCard ? '✅ 已传正面尺卡照' : '+ 正面压刻度卡'}}</text>
       </view>
       <view class="slot-box" data-slot="sidePlumpness" bindtap="onPickPhoto">
         <text>{{sidePlumpness ? '✅ 已传侧面饱满照' : '+ 侧面塞棉饱满度'}}</text>

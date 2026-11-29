@@ -9,7 +9,6 @@ Page({
     status: "making", // 'making' | 'awaiting_seal'
     reviewMode: "required", // 'required' | 'sampled' | 'skip'
     frontOnScaleCard: "",
-    backStitch: "",
     sidePlumpness: "",
     bagStickerCode: "",
     sealedPhotoFileId: "",
@@ -58,7 +57,6 @@ Page({
       packageId,
       reviewMode,
       frontOnScaleCard,
-      backStitch,
       sidePlumpness,
       bagStickerCode,
       sealedPhotoFileId,
@@ -66,8 +64,8 @@ Page({
       selfDropoffTrackingNo,
     } = this.data;
 
-    if (!frontOnScaleCard || !backStitch || !sidePlumpness) {
-      wx.showToast({ title: "请补齐三视角比例尺卡裸拍图", icon: "none" });
+    if (!frontOnScaleCard || !sidePlumpness) {
+      wx.showToast({ title: "请补齐正面与侧面 2 张成品照片", icon: "none" });
       return;
     }
     if (reviewMode === "skip" && (!bagStickerCode || !sealedPhotoFileId)) {
@@ -78,7 +76,7 @@ Page({
     await accumulateWeaverSubscribeQuota();
     await callWeaverCloud("weaver.submitFinishedWork", {
       packageId,
-      photoSlots: { frontOnScaleCard, backStitch, sidePlumpness },
+      photoSlots: { frontOnScaleCard, sidePlumpness },
       bagStickerCode: reviewMode === "skip" ? bagStickerCode : undefined,
       sealedPhotoFileId: reviewMode === "skip" ? sealedPhotoFileId : undefined,
       pickupWindow,

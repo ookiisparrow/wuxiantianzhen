@@ -354,7 +354,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
     "weaver.submitFinishedWork",
     {
       packageId: pkg1Id,
-      photoSlots: { frontOnScaleCard: "f1", backStitch: "b1", sidePlumpness: "s1" },
+      photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "s1" },
       imageHashes: ["h1_a", "h1_b", "h1_c"],
       bagStickerCode: "BAG-W1-01",
       sealedPhotoFileId: "seal_1",
@@ -457,7 +457,7 @@ test("1. MP Kuaidi100 auto-pickup (privacyWaybill) -> picked_up (ship_fee + spee
     "weaver.submitFinishedWork",
     {
       packageId: pkg2Id,
-      photoSlots: { frontOnScaleCard: "f2", backStitch: "b2", sidePlumpness: "s2" },
+      photoSlots: { frontOnScaleCard: "f2", sidePlumpness: "s2" },
       imageHashes: ["h2_a", "h2_b", "h2_c"],
       bagStickerCode: "BAG-W1-02",
       sealedPhotoFileId: "seal_2",
@@ -633,7 +633,7 @@ test("2. Douyin admin.importDouyinLogistics advances ready_to_ship -> shipped ->
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hd1", "hd2", "hd3"],
       bagStickerCode: "BAG-DY-01",
       sealedPhotoFileId: "seal_dy",
@@ -892,7 +892,7 @@ test("4. Tickets, restock watch, order-acceptance toggle, and zero-deposit weave
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["he1", "he2", "he3"],
       bagStickerCode: "BAG-EXIT-01",
       sealedPhotoFileId: "seal_exit",

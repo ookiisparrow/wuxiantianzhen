@@ -33,10 +33,66 @@ import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { transitionStatus } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
+export const MIN_VOLUNTEER_DWELL_MS = 2000;
+
+export interface VolunteerExamQuestion {
+  id: string;
+  prompt: string;
+  options: readonly string[];
+}
+
+const VOLUNTEER_EXAM_BANK: ReadonlyArray<VolunteerExamQuestion & { answer: string }> = [
+  {
+    id: "q1",
+    prompt: "正面照中作品整体高度比刻度卡标准小超过 1 厘米，应如何判定？",
+    options: ["A. 合格放行", "B. 尺寸偏差，建议低分或返工"],
+    answer: "B",
+  },
+  {
+    id: "q2",
+    prompt: "侧面照可见明显漏棉或轮廓干瘪变形，应如何判定？",
+    options: ["A. 塞棉不饱满，判定不合格", "B. 属手工正常误差，直接满分"],
+    answer: "A",
+  },
+  {
+    id: "q3",
+    prompt: "发现正面与侧面两张图存在明显歪斜、五官错位，应如何判定？",
+    options: ["A. 判定瑕疵并勾选对应标签", "B. 忽略外观细节直接给 5 分"],
+    answer: "A",
+  },
+  {
+    id: "q4",
+    prompt: "若成品图未放在标准刻度比对卡上，无法核验尺寸，应如何处理？",
+    options: ["A. 凭感觉估算通过", "B. 按不合规范打低分驳回重拍"],
+    answer: "B",
+  },
+  {
+    id: "q5",
+    prompt: "针目匀称、刻度尺寸达标且侧面饱满圆润的成品，应给多少分？",
+    options: ["A. 4–5 分通过", "B. 1–2 分驳回"],
+    answer: "A",
+  },
+];
+
+export const VOLUNTEER_EXAM_ANSWER_KEY: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(VOLUNTEER_EXAM_BANK.map((q) => [q.id, q.answer])),
+);
+
+export function getVolunteerOnboardingExamQuestions(): VolunteerExamQuestion[] {
+  return VOLUNTEER_EXAM_BANK.map(({ id, prompt, options }) => ({ id, prompt, options }));
+}
+
+async function assertNotWeaverForVolunteer(db: DbAdapter, userId: string): Promise<void> {
+  const user = await db.get<UserDoc>(COLLECTIONS.USERS, userId);
+  if (user?.roles.includes("weaver")) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "织女账号不可参与志愿者双盲审照");
+  }
+}
+
 /**
  * Weaver submits finished work from `making`:
  *  - High-credit skip (`pkg.reviewMode === 'skip'`): 1-step merged submission (photos + bag sticker + seal photo) -> `ready_to_ship`.
- *  - Standard/new weaver (`required`/`sampled`): requires 3 fixed camera angles (frontOnScaleCard, backStitch, sidePlumpness),
+ *  - Standard/new weaver (`required`/`sampled`): requires 2 fixed camera angles (frontOnScaleCard, sidePlumpness),
  *    checks pHash duplicate fraud across orders, creates 2h SLA review -> `photo_review` (bag sticker NOT bound yet!).
  */
 export async function submitFinishedWork(
@@ -44,7 +100,7 @@ export async function submitFinishedWork(
   params: {
     packageId: string;
     weaverId: string;
-    photoSlots: { frontOnScaleCard: string; backStitch: string; sidePlumpness: string };
+    photoSlots: { frontOnScaleCard: string; sidePlumpness: string };
     imageHashes: string[];
     bagStickerCode?: string; // required only when reviewMode === 'skip'
     sealedPhotoFileId?: string; // required only when reviewMode === 'skip'
@@ -60,14 +116,10 @@ export async function submitFinishedWork(
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") {
     throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
   }
-  if (
-    !params.photoSlots.frontOnScaleCard ||
-    !params.photoSlots.backStitch ||
-    !params.photoSlots.sidePlumpness
-  ) {
+  if (!params.photoSlots?.frontOnScaleCard || !params.photoSlots?.sidePlumpness) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
-      "必须上传齐 3 张标准机位照（正面压标准刻度比对卡 / 背面藏线特写 / 侧面饱满度）",
+      "必须上传齐 2 张标准机位照（正面压刻度比对卡 / 侧面饱满度）",
     );
   }
 
@@ -144,7 +196,7 @@ export async function submitFinishedWork(
     return { nextStatus: finalStatus };
   }
 
-  // Standard 3-slot photo review path
+  // Standard 2-slot photo review path (front + side)
   const sku = pkg.itemsSnapshot[0]?.skuCode;
   const style = sku ? await db.get<StyleDoc>(COLLECTIONS.STYLES, sku) : null;
   const isCreatorLed = style?.qcOwner === "creator_led" && Boolean(style.creatorUserId);
@@ -156,10 +208,12 @@ export async function submitFinishedWork(
     targetId: pkg._id,
     weaverId: params.weaverId,
     skuCode: sku,
-    photoSlots: params.photoSlots,
+    photoSlots: {
+      frontOnScaleCard: params.photoSlots.frontOnScaleCard,
+      sidePlumpness: params.photoSlots.sidePlumpness,
+    },
     photoFileIds: [
       params.photoSlots.frontOnScaleCard,
-      params.photoSlots.backStitch,
       params.photoSlots.sidePlumpness,
     ],
     imageHashes: params.imageHashes,
@@ -190,15 +244,33 @@ export async function submitFinishedWork(
 }
 
 /**
- * Fan volunteer onboarding 5-question defect-spotting test (Round 9 Q4).
+ * Fan volunteer onboarding 5-question defect-spotting test (server-graded; weavers strictly forbidden).
  */
 export async function activateFanVolunteerAfterExam(
   db: DbAdapter,
-  params: { userId: string; correctCount: number; totalQuestions?: number; nowUtcMs?: number },
+  params: { userId: string; answers: Record<string, string> | readonly string[]; nowUtcMs?: number },
 ): Promise<VolunteerDoc> {
-  const reqTotal = params.totalQuestions ?? 5;
-  if (params.correctCount < reqTotal) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `次品找茬上岗考需全对 ${reqTotal} 题（当前答对 ${params.correctCount} 题）`);
+  await assertNotWeaverForVolunteer(db, params.userId);
+
+  const reqTotal = VOLUNTEER_EXAM_BANK.length;
+  let correctCount = 0;
+  if (Array.isArray(params.answers)) {
+    for (let i = 0; i < reqTotal; i++) {
+      const submitted = String(params.answers[i] ?? "").trim().toUpperCase();
+      if (submitted === VOLUNTEER_EXAM_BANK[i]!.answer) correctCount++;
+    }
+  } else if (params.answers && typeof params.answers === "object") {
+    const answerMap = params.answers as Record<string, string>;
+    for (const q of VOLUNTEER_EXAM_BANK) {
+      const submitted = String(answerMap[q.id] ?? "").trim().toUpperCase();
+      if (submitted === q.answer) correctCount++;
+    }
+  } else {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提交 5 道找茬上岗考答案由服务端核定");
+  }
+
+  if (correctCount < reqTotal) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `次品找茬上岗考需全对 ${reqTotal} 题（当前答对 ${correctCount} 题）`);
   }
   const now = params.nowUtcMs ?? Date.now();
   const vId = volunteerId(params.userId);
@@ -213,7 +285,7 @@ export async function activateFanVolunteerAfterExam(
     todayDate: "",
     points: 10,
     calibrationTotal: reqTotal,
-    calibrationCorrect: params.correctCount,
+    calibrationCorrect: correctCount,
     recentWeaverIds: [],
     joinedAt: now,
   };
@@ -239,6 +311,7 @@ export async function getBlindReviewCardForVolunteer(
   reviewId: string,
   volunteerUserId: string,
 ): Promise<Omit<PhotoReviewDoc, "weaverId">> {
+  await assertNotWeaverForVolunteer(db, volunteerUserId);
   const vol = await db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(volunteerUserId));
   if (!vol || vol.status !== "active") {
     throw new AppError(ERROR_CODES.FORBIDDEN, "Volunteer has not passed onboarding exam or is inactive");
@@ -253,7 +326,7 @@ export async function getBlindReviewCardForVolunteer(
 }
 
 /**
- * Casts an anonymous fan-volunteer vote (enforcing >= 8000ms dwell time & spread >= 3 escalation).
+ * Casts an anonymous fan-volunteer vote (enforcing >= 2000ms invisible browse guard & spread >= 3 escalation).
  */
 export async function castVolunteerVote(
   db: DbAdapter,
@@ -266,8 +339,9 @@ export async function castVolunteerVote(
     nowUtcMs?: number;
   },
 ): Promise<{ reviewStatus: PhotoReviewDoc["status"] }> {
-  if (params.dwellMs < 8000) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "每张审核卡需至少仔细查看 8 秒才可提交");
+  await assertNotWeaverForVolunteer(db, params.volunteerUserId);
+  if (!Number.isFinite(params.dwellMs) || params.dwellMs < MIN_VOLUNTEER_DWELL_MS) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请先浏览正侧两张成品图（约 2 秒）后再提交评分");
   }
   if (!Number.isInteger(params.score) || params.score < 1 || params.score > 5) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "评分须为 1–5 整数");
@@ -1246,6 +1320,22 @@ export async function sweepSettleEligiblePackages(
       selfShipReimbFen: selfShipReimb,
       nowUtcMs,
     });
+
+    // Zero-rework completed package awards +1 creditScore (reaching 120 unlocks reviewMode='skip')
+    const rejectedReviews = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+      scene: "shipment_qc",
+      targetId: pkg._id,
+      status: "rejected",
+    });
+    if (rejectedReviews.length === 0) {
+      await db.atomicUpdate<UserDoc>(
+        COLLECTIONS.USERS,
+        pkg.assignedWeaverId,
+        () => true,
+        (u) => ({ ...u, creditScore: u.creditScore + 1, updatedAt: nowUtcMs }),
+      );
+    }
+
     settledReadyCount++;
   }
   return { settledReadyCount };

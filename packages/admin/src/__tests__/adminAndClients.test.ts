@@ -70,7 +70,7 @@ test("Admin API client integrates end-to-end with CloudBase router JWT & error c
   assert.deepEqual(tickets, []);
 });
 
-test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s Blind Review specs", () => {
+test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s Blind Review & P0 copy rules", () => {
   // 1. Verify all registered pages in mp-weaver/app.json exist
   const weaverAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-weaver/app.json"), "utf8"),
@@ -121,11 +121,21 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion & 8s 
     path.join(ROOT, "packages/mp-buyer/pages/volunteer/index.ts"),
     "utf8",
   );
-  assert.match(volunteerTs, /countdownSec:\s*8/);
-  assert.match(volunteerTs, /Math\.max\(8000,/);
+  assert.doesNotMatch(volunteerTs, /countdownSec:\s*8/);
+  assert.doesNotMatch(volunteerTs, /Math\.max\(8000,/);
+  assert.match(volunteerTs, /minDwellReady/);
+  assert.match(volunteerTs, /dwellMs\s*<\s*2000/);
+  assert.match(volunteerTs, /volunteer\.passExam",\s*\{\s*answers:/);
+  assert.doesNotMatch(volunteerTs, /correctCount:/);
 
-  // 4. Verify Admin HTML console exists & default weekKey matches backend YYYY-Www format without hyphen
+  // 4. Verify Admin HTML console & mini-program pages contain no false "零抽佣" or outdated JZH-only recruit claims
   const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
+  const mallWxml = fs.readFileSync(path.join(ROOT, "packages/mp-buyer/pages/mall/index.wxml"), "utf8");
+  const funnelWxml = fs.readFileSync(path.join(ROOT, "packages/mp-weaver/pages/funnel/index.wxml"), "utf8");
+  assert.doesNotMatch(adminHtml, /零抽佣/);
+  assert.doesNotMatch(mallWxml, /零抽佣/);
+  assert.doesNotMatch(funnelWxml, /零抽佣/);
+  assert.doesNotMatch(funnelWxml, /首期面向【江浙沪/);
   assert.match(adminHtml, /id="yarnWeekKey"[^>]*value="2026W48"/);
   assert.ok(fs.existsSync(path.join(ROOT, "packages/admin/src/console.js")));
 });

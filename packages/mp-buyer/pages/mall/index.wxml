@@ -1,7 +1,7 @@
 <view class="mall-page">
   <view class="card hero-card">
     <view class="hero-title">无限天真 · 想让世界好一点点</view>
-    <view class="hero-sub">零抽佣云端手作工坊 · 每一件摆件/挂件背后都是一位从容创作的手艺人</view>
+    <view class="hero-sub">云端手作工坊 · 每一件摆件/挂件背后都是一位从容创作的手艺人</view>
   </view>
 
   <view class="tabs">

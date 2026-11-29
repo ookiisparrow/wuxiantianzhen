@@ -62,11 +62,12 @@ export const ORDER_PACKAGE_STATUS_SPEC: StateSpec<OrderPackageStatus> = {
   quality_refunded: [],
 };
 
-// 2. 四步准入漏斗状态机 (recruitFunnel) — 零保证金 + 在线签署合作协议
+// 2. 五关静默分流准入漏斗状态机 (recruitFunnel) — 全国零拦截 + 供需阀门 + 零押金在线签约
 export type RecruitFunnelStage =
   | "apply_entry"
   | "trial_make"
   | "sample_inspect"
+  | "wait_capacity"
   | "pending_contract"
   | "approved"
   | "rejected";
@@ -74,7 +75,8 @@ export type RecruitFunnelStage =
 export const RECRUIT_FUNNEL_SPEC: StateSpec<RecruitFunnelStage> = {
   apply_entry: ["apply_entry", "trial_make", "rejected"],
   trial_make: ["trial_make", "sample_inspect", "rejected"],
-  sample_inspect: ["sample_inspect", "pending_contract", "rejected"],
+  sample_inspect: ["sample_inspect", "wait_capacity", "pending_contract", "rejected"],
+  wait_capacity: ["pending_contract", "rejected"],
   pending_contract: ["approved", "rejected"],
   approved: [],
   rejected: ["apply_entry"], // 满 30 天冷却后可重申

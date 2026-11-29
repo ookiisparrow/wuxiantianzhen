@@ -16,7 +16,7 @@
   </view>
 
   <view wx:if="{{packages.length === 0}}" class="card empty-card">
-    <text>当前暂无派单包裹，保持「接单中」即可自动接收同城/江浙沪优先派单 ✨</text>
+    <text>当前暂无派单包裹，保持「接单中」即可自动接收同城优先派单 ✨</text>
   </view>
 
   <block wx:for="{{packages}}" wx:key="_id">

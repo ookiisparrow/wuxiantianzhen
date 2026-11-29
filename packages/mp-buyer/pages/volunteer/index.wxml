@@ -17,14 +17,13 @@
       value="{{reviewIdInput}}"
       bindinput="onInputReviewId"
     />
-    <view class="btn-primary" bindtap="onLoadBlindCard">抽取三视角比例尺盲审卡</view>
+    <view class="btn-primary" bindtap="onLoadBlindCard">抽取正侧双图盲审卡</view>
   </view>
 
   <view wx:if="{{card}}" class="card">
-    <view class="title">款式 {{card.skuCode || '标准款'}} · 三视角比例尺核验</view>
+    <view class="title">款式 {{card.skuCode || '标准款'}} · 正侧双图核验</view>
     <view class="photo-slots">
       <view class="slot-pill">正面尺卡：{{card.photoSlots.frontOnScaleCard}}</view>
-      <view class="slot-pill">背面收口：{{card.photoSlots.backStitch}}</view>
       <view class="slot-pill">侧面饱满：{{card.photoSlots.sidePlumpness}}</view>
     </view>
 
@@ -49,10 +48,10 @@
     </view>
 
     <view
-      class="{{countdownSec > 0 ? 'btn-disabled' : 'btn-primary'}} vote-btn"
+      class="btn-primary vote-btn"
       bindtap="onSubmitVote"
     >
-      {{countdownSec > 0 ? ('请仔细观察三视角细节（剩余 ' + countdownSec + ' 秒解锁提交）') : '提交匿名盲审评分（+2 荣誉分）'}}
+      提交匿名盲审评分（+2 荣誉分）
     </view>
   </view>
 </view>

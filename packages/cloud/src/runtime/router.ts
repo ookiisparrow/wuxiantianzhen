@@ -65,6 +65,7 @@ import {
   adminArbitratePhotoReview,
   castVolunteerVote,
   getBlindReviewCardForVolunteer,
+  getVolunteerOnboardingExamQuestions,
   handleKuaidi100Webhook,
   sealAndSubmitShipment,
   submitFinishedWork,
@@ -76,6 +77,7 @@ import {
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
   recordPhysicalSampleInspection,
+  releaseWaitCapacityToContract,
   signContractAndApproveWeaver,
   submitFunnelEntryStep1,
 } from "../services/funnel.ts";
@@ -559,11 +561,15 @@ export async function dispatchCloudAction(
       }
 
       // ---------------- VOLUNTEER (mp-buyer role entry) ----------------
+      case "volunteer.getExam": {
+        await requireMiniProgramUser(ctx, "mp-buyer");
+        return { ok: true, data: { questions: getVolunteerOnboardingExamQuestions() } };
+      }
       case "volunteer.passExam": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
         const res = await activateFanVolunteerAfterExam(ctx.db, {
           userId: u._id,
-          correctCount: Number(payload.correctCount),
+          answers: payload.answers,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -915,6 +921,21 @@ export async function dispatchCloudAction(
         });
         return { ok: true, data: res };
       }
+      case "admin.funnelReleaseWaitCapacity": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await releaseWaitCapacityToContract(ctx.db, {
+          userId: String(payload.userId),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "funnelReleaseWaitCapacity",
+          targetId: res._id,
+          summary: `放行供需等候池织女 ${res.userId} 进入待签约阶段`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
       case "admin.funnelPassTrialPhotos": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const res = await passTrialPhotosToSampleInspect(ctx.db, String(payload.userId), now);
@@ -1097,7 +1118,7 @@ export async function dispatchCloudAction(
             ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
             ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
             ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
-              stage: { $in: ["sample_inspect", "pending_contract"] },
+              stage: { $in: ["sample_inspect", "wait_capacity", "pending_contract"] },
             }),
             ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
             computeCurrentMonthSalesFen(ctx.db, now),

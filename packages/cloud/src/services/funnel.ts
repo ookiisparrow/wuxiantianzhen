@@ -11,16 +11,18 @@ import {
   type RecruitFunnelDoc,
   type RegionCode,
   type ShippingMode,
+  type SilentPoolTier,
+  type SystemConfigDoc,
   type UserDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
 
 /**
- * Finalized 4-step zero-deposit weaver onboarding funnel (docs/07 §4.2, 2026-11-27 Legal Spec):
- *   Step 1 (`apply_entry`): active region check (e.g. ['jzh']) + 18+ age declaration + 8-question quiz + 3 portfolio photos (<=2 tries)
+ * Finalized zero-deposit weaver onboarding funnel with national zero-intercept silent pooling (docs/07 §4.2):
+ *   Step 1 (`apply_entry`): national signup with silent pool assignment (`priority` vs `reserve`) + 18+ age declaration + quiz + 3 portfolio photos
  *   Step 2 (`trial_make`): non-commercial exam sample photo review (<=2 tries, zero deposit)
- *   Step 3 (`sample_inspect`): self-paid physical sample inspection (<=1 retry, no shipping reimbursement)
+ *   Step 3 (`sample_inspect`): self-paid physical sample inspection (<=1 retry) -> reads `config/recruitGate` -> `wait_capacity` or `pending_contract`
  *   Step 4 (`pending_contract` -> `approved`): sign online cooperation contract (`weaver.signContract` / `admin.funnelApproveContract`)
  */
 export async function submitFunnelEntryStep1(
@@ -29,13 +31,18 @@ export async function submitFunnelEntryStep1(
     userId: string;
     province: string;
     city: string;
-    activeRecruitRegions: readonly RegionCode[]; // default ['jzh'] in Stage 1
+    activeRecruitRegions: readonly RegionCode[]; // default ['jzh'] priority region
     ageConfirmed?: boolean;
     quizCorrectCount: number; // out of 8, pass >= 7
     portfolioPhotoFileIds: string[];
     nowUtcMs?: number;
   },
-): Promise<{ passedQuizAndRegion: boolean; stage: RecruitFunnelDoc["stage"]; reason?: string }> {
+): Promise<{
+  passedQuizAndRegion: boolean;
+  stage: RecruitFunnelDoc["stage"];
+  silentPool?: SilentPoolTier;
+  reason?: string;
+}> {
   const now = params.nowUtcMs ?? Date.now();
   if (params.ageConfirmed === false) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "报名接单须年满 18 周岁");
@@ -52,6 +59,7 @@ export async function submitFunnelEntryStep1(
 
   const region = inferRegionFromProvince(params.province);
   const regionOk = params.activeRecruitRegions.includes(region);
+  const silentPool: SilentPoolTier = regionOk ? "priority" : "reserve";
 
   const isReapplyingAfterExit = Boolean(existing?.exitedAt) || existing?.depositStatus === "refunded";
   const prevAttempts =
@@ -59,33 +67,14 @@ export async function submitFunnelEntryStep1(
   const nextAttempts = prevAttempts + 1;
   const quizOk = params.quizCorrectCount >= 7;
 
-  if (!regionOk) {
-    const rejDoc: RecruitFunnelDoc = {
-      _id: fId,
-      userId: params.userId,
-      stage: "rejected",
-      regionCheckPassed: false,
-      ageConfirmed: true,
-      quizAttempts: nextAttempts,
-      portfolioAttempts: existing?.portfolioAttempts ?? 0,
-      trialAttempts: 0,
-      sampleAttempts: 0,
-      depositStatus: "abolished",
-      cooldownUntil: now + 30 * DAY_MS,
-      version: (existing?.version ?? 0) + 1,
-      updatedAt: now,
-    };
-    await db.put(COLLECTIONS.RECRUIT_FUNNEL, rejDoc);
-    return { passedQuizAndRegion: false, stage: "rejected", reason: `当前批次暂未开放 ${region} 大区招募` };
-  }
-
   if (!quizOk) {
     const exceeded = nextAttempts > 2;
     const doc: RecruitFunnelDoc = {
       _id: fId,
       userId: params.userId,
       stage: exceeded ? "rejected" : "apply_entry",
-      regionCheckPassed: true,
+      silentPool,
+      regionCheckPassed: regionOk,
       ageConfirmed: true,
       quizAttempts: nextAttempts,
       portfolioAttempts: existing?.portfolioAttempts ?? 0,
@@ -100,11 +89,12 @@ export async function submitFunnelEntryStep1(
     return {
       passedQuizAndRegion: false,
       stage: doc.stage,
+      silentPool,
       reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答",
     };
   }
 
-  // Save region & city onto user doc, enter apply_entry awaiting portfolio review
+  // Save region, silent pool & city onto user doc, enter apply_entry awaiting portfolio review
   await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS,
     params.userId,
@@ -112,6 +102,7 @@ export async function submitFunnelEntryStep1(
     (u) => ({
       ...u,
       regionCode: region,
+      poolTier: silentPool,
       cityQuotaKey: `${params.province.trim()}-${params.city.trim()}`,
       ageConfirmedAt: u.ageConfirmedAt ?? now,
       funnelStage: "apply_entry",
@@ -124,7 +115,8 @@ export async function submitFunnelEntryStep1(
     _id: fId,
     userId: params.userId,
     stage: "apply_entry",
-    regionCheckPassed: true,
+    silentPool,
+    regionCheckPassed: regionOk,
     ageConfirmed: true,
     quizAttempts: nextAttempts,
     portfolioAttempts: portfolioAttemptNo,
@@ -155,7 +147,7 @@ export async function submitFunnelEntryStep1(
   };
   await db.put(COLLECTIONS.PHOTO_REVIEWS, reviewDoc);
 
-  return { passedQuizAndRegion: true, stage: "apply_entry" };
+  return { passedQuizAndRegion: true, stage: "apply_entry", silentPool };
 }
 
 /**
@@ -260,7 +252,13 @@ export async function recordPhysicalSampleInspection(
   let cooldownUntil: number | undefined;
 
   if (params.passed) {
-    nextStage = "pending_contract";
+    const gateCfg = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate");
+    const gateRecommendRaw =
+      gateCfg?.recommendOpenRecruitment ??
+      (gateCfg?.value as Record<string, unknown> | undefined)?.recommendOpenRecruitment;
+    const gateClosed = gateRecommendRaw === false;
+    const isReserveOrHold = cur.silentPool === "reserve" || cur.silentPool === "silent_hold";
+    nextStage = isReserveOrHold || gateClosed ? "wait_capacity" : "pending_contract";
   } else if (attempts >= 2) {
     // Initial + 1 retry exhausted -> rejected with 30-day cooldown
     nextStage = "rejected";
@@ -300,6 +298,38 @@ export async function recordPhysicalSampleInspection(
       shippingMode: confirmedMode ?? u.shippingMode ?? "auto_pickup",
       updatedAt: now,
     }),
+  );
+  return next;
+}
+
+/**
+ * Admin / capacity-gate release: moves a waiting weaver from `wait_capacity` -> `pending_contract`.
+ */
+export async function releaseWaitCapacityToContract(
+  db: DbAdapter,
+  params: {
+    userId: string;
+    nowUtcMs?: number;
+  },
+): Promise<RecruitFunnelDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const fId = recruitFunnelId(params.userId);
+  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "pending_contract") || cur.stage !== "wait_capacity") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
+  }
+  const next: RecruitFunnelDoc = {
+    ...cur,
+    stage: "pending_contract",
+    version: cur.version + 1,
+    updatedAt: now,
+  };
+  await db.put(COLLECTIONS.RECRUIT_FUNNEL, next);
+  await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    params.userId,
+    () => true,
+    (u) => ({ ...u, funnelStage: "pending_contract", updatedAt: now }),
   );
   return next;
 }

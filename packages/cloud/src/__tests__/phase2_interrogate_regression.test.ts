@@ -270,7 +270,7 @@ test("F01: handleKuaidi100Webhook('signed') preserves 7-day post-signoff return 
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hf01"],
       bagStickerCode: "BAG-F01",
       sealedPhotoFileId: "seal_f01",
@@ -357,7 +357,7 @@ test("F02: handleKuaidi100Webhook guards state==='lost' so intermediate transit 
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hf02"],
       bagStickerCode: "BAG-F02",
       sealedPhotoFileId: "seal_f02",
@@ -455,7 +455,7 @@ test("F03: handleKuaidi100Webhook gates ship_fee ledger & order fulfilled side e
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hf03"],
       bagStickerCode: "BAG-F03A",
       sealedPhotoFileId: "seal_f03a",
@@ -551,7 +551,7 @@ test("F04: sweepUnscheduledMpPickups retries transient Kuaidi100 scheduling erro
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hf04"],
       bagStickerCode: "BAG-F04",
       sealedPhotoFileId: "seal_f04",
@@ -620,7 +620,7 @@ test("F05: reassignManualHoldPackage without targetWeaverId preserves monotonic 
     "weaver.submitFinishedWork",
     {
       packageId: pkgId,
-      photoSlots: { frontOnScaleCard: "f", backStitch: "b", sidePlumpness: "s" },
+      photoSlots: { frontOnScaleCard: "f", sidePlumpness: "s" },
       imageHashes: ["hf05"],
       bagStickerCode: "BAG-F05A",
       sealedPhotoFileId: "seal_f05a",
