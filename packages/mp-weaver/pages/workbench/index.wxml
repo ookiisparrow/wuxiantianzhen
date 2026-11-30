@@ -1,101 +1,331 @@
-<view class="workbench">
-  <view wx:if="{{isLocalDev}}" class="card">
-    <view class="summary-header">
-      <text class="metric-label">本机联调角色切换（{{localOpenid}}）</text>
+<view class="wb-page">
+  <!-- L0 顶栏：仅「接单」视图常驻接单开关；「干活」视图仅在暂停时展示恢复条 -->
+  <view class="l0-bar {{acceptingOrders ? '' : 'l0-paused'}}" wx:if="{{activeSection === 'offers'}}">
+    <view class="l0-left">
+      <text class="t-body">{{acceptingOrders ? '正在接单' : '已暂停休息'}}</text>
+      <text class="t-cap" wx:if="{{weaverNo}}">工号 {{weaverNo}}</text>
     </view>
-    <view class="action-row" style="margin-top: 8rpx">
-      <view class="btn-ghost" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧(织女1)</view>
-      <view class="btn-ghost" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手(织女2)</view>
-      <view class="btn-ghost" data-openid="oid_w_cand_01" bindtap="onSwitchLocalRole">周新织女(待签约)</view>
+    <switch
+      checked="{{acceptingOrders}}"
+      color="#07C160"
+      disabled="{{submitting}}"
+      bindchange="onToggleAcceptSwitch"
+    />
+  </view>
+
+  <view class="l0-bar l0-paused" wx:if="{{activeSection === 'work' && !acceptingOrders}}">
+    <text class="t-sub">当前已暂停接新单</text>
+    <button class="btn-link" bindtap="onResumeAccepting" disabled="{{submitting}}">恢复接单</button>
+  </view>
+
+  <!-- 暂停休息时长选择器 -->
+  <view class="l2-card pause-box" wx:if="{{showPausePicker}}">
+    <text class="t-body">想休息多久？</text>
+    <view class="pause-grid">
+      <button
+        class="btn-ghost pause-opt"
+        wx:for="{{pauseOptions}}"
+        wx:key="days"
+        data-days="{{item.days}}"
+        bindtap="onPickPauseDays"
+      >{{item.label}}</button>
+    </view>
+    <button class="btn-link" bindtap="onCancelPausePicker">先不休息，继续接单</button>
+  </view>
+
+  <!-- 顶部三段导航（接单 / 干活 / 收入） -->
+  <view class="seg-bar">
+    <view
+      class="seg-item {{activeSection === 'offers' ? 'seg-active' : ''}}"
+      data-sec="offers"
+      bindtap="onSwitchSection"
+    >
+      <text class="t-sub">接单{{offerCount > 0 ? ' (' + offerCount + ')' : ''}}</text>
+    </view>
+    <view
+      class="seg-item {{activeSection === 'work' ? 'seg-active' : ''}}"
+      data-sec="work"
+      bindtap="onSwitchSection"
+    >
+      <text class="t-sub">干活{{workCount > 0 ? ' (' + workCount + ')' : ''}}</text>
+    </view>
+    <view
+      class="seg-item {{activeSection === 'income' ? 'seg-active' : ''}}"
+      data-sec="income"
+      bindtap="onSwitchSection"
+    >
+      <text class="t-sub">我的收入</text>
     </view>
   </view>
 
-  <view class="card summary-card">
-    <view class="summary-header">
-      <text class="weaver-no">工号：{{weaverNo}}</text>
-      <text class="deposit-tag">零押金合作</text>
+  <!-- 新手材料包寄达确认卡（待签收时置顶提醒） -->
+  <view class="l1-card" wx:if="{{starterKitStatus === 'shipped'}}">
+    <view class="row-between">
+      <text class="t-h1">新手材料包已寄出</text>
+      <text class="tag tag-warn">待签收</text>
     </view>
-    <view class="metrics-row">
-      <view class="metric">
-        <text class="metric-label">待结净工价（元）</text>
-        <text class="metric-val">¥{{payableYuan}}</text>
+    <text class="t-sub block-mt">快递单号：{{starterKitTrackingNo || '运送中'}}</text>
+    <button
+      class="btn-primary block-mt"
+      bindtap="onConfirmStarterKitReceived"
+      disabled="{{submitting}}"
+    >{{submitting ? '提交中...' : '我已收到新手包'}}</button>
+  </view>
+
+  <!-- ==================== 视图 1：接单 ==================== -->
+  <block wx:if="{{activeSection === 'offers'}}">
+    <!-- L1 首推新单主卡（唯一实心深蓝主按钮） -->
+    <view class="l1-card" wx:if="{{primaryOffer}}">
+      <view class="row-between">
+        <text class="tag tag-brand">新单来了</text>
+        <text class="tag tag-ok" wx:if="{{primaryOffer.isReadyStockReuse}}">有现货直接寄</text>
       </view>
-      <view class="metric" wx:if="{{redeemableSkeins >= 1}}">
-        <text class="metric-label">你有 {{redeemableSkeins}} 团免费毛线可领</text>
+      <view class="block-mt">
+        <text class="t-h1">{{primaryOffer.title}}</text>
+      </view>
+      <view class="meta-row">
+        <text class="t-sub">数量 {{primaryOffer.totalQty}} 件</text>
+        <text class="t-body price-ink">工费 ¥{{primaryOffer.craftYuan}}</text>
+      </view>
+      <button
+        class="btn-primary block-mt"
+        data-id="{{primaryOffer._id}}"
+        data-decision="accept"
+        bindtap="onRespondOffer"
+        disabled="{{submitting}}"
+      >{{submitting ? '接单中...' : '接下这单'}}</button>
+      <button
+        class="btn-link full-link"
+        data-id="{{primaryOffer._id}}"
+        data-decision="reject"
+        bindtap="onRespondOffer"
+        disabled="{{submitting}}"
+      >这单先不接</button>
+    </view>
+
+    <!-- L2 其余待确认单（描边次级按钮，不抢主焦点） -->
+    <view class="l2-card" wx:for="{{otherOffers}}" wx:key="_id">
+      <view class="row-between">
+        <text class="t-body">{{item.title}} × {{item.totalQty}}</text>
+        <text class="t-body price-ink">¥{{item.craftYuan}}</text>
+      </view>
+      <view class="row-gap block-mt">
+        <button
+          class="btn-outline"
+          data-id="{{item._id}}"
+          data-decision="accept"
+          bindtap="onRespondOffer"
+          disabled="{{submitting}}"
+        >接下</button>
+        <button
+          class="btn-ghost"
+          data-id="{{item._id}}"
+          data-decision="reject"
+          bindtap="onRespondOffer"
+          disabled="{{submitting}}"
+        >先不接</button>
       </view>
     </view>
-    <view class="action-row" style="margin-top: 12rpx">
-      <text wx:if="{{hasBankCard}}" class="metric-label">收款卡：{{bankName}} {{bankCardMasked}}</text>
-      <view class="btn-ghost" bindtap="onToggleBankForm">{{hasBankCard ? "修改收款卡" : "绑定收款银行卡"}}</view>
-    </view>
-    <view wx:if="{{showBankForm}}" class="bank-form" style="margin-top: 12rpx">
-      <input placeholder="收款人姓名" data-field="realName" value="{{bankRealNameInput}}" bindinput="onBankInput" />
-      <input placeholder="开户银行（如中国银行）" data-field="bankName" value="{{bankNameInput}}" bindinput="onBankInput" />
-      <input placeholder="银行卡号（16到19位数字）" type="number" data-field="bankCardNo" value="{{bankCardNoInput}}" bindinput="onBankInput" />
-      <view class="btn-primary" bindtap="onSaveBankCard">保存收款卡</view>
-    </view>
-  </view>
 
-  <view wx:if="{{starterKitStatus === 'shipped'}}" class="card">
-    <view class="pkg-top">
-      <text class="pkg-id">开工材料包已寄出</text>
-      <text class="badge badge-head">单号 {{starterKitTrackingNo}}</text>
+    <view class="l2-card empty-box" wx:if="{{!primaryOffer}}">
+      <text class="t-body">{{funnelStage === 'approved' ? '暂时没有新的待接订单' : '还没有开通接单资格'}}</text>
+      <text class="t-desc block-mt">
+        {{funnelStage === 'approved' ? '有合适的新单时会发微信消息提醒你。' : '完成报名并确认接单约定后即可开始接单。'}}
+      </text>
+      <button
+        wx:if="{{funnelStage !== 'approved'}}"
+        class="btn-primary block-mt"
+        bindtap="onGoFunnelTab"
+      >去报名接单</button>
+      <button
+        wx:elif="{{workCount > 0}}"
+        class="btn-outline block-mt"
+        data-sec="work"
+        bindtap="onSwitchSection"
+      >去看手里的单（{{workCount}}）</button>
     </view>
-    <view class="action-row">
-      <view class="btn-primary" bindtap="onConfirmStarterKitReceived">我已收到材料包</view>
-    </view>
-  </view>
+  </block>
 
-  <view wx:if="{{packages.length === 0}}" class="card empty-card">
-    <text>当前暂无派单包裹，保持「接单中」即可自动接收同城优先派单 ✨</text>
-  </view>
-
-  <block wx:for="{{packages}}" wx:key="_id">
-    <view class="card pkg-card">
-      <view class="pkg-top">
-        <text class="pkg-id">包裹 {{item._id}}</text>
-        <text wx:if="{{item.status === 'offered'}}" class="badge badge-warn">待接单邀约（1h有效）</text>
-        <text wx:elif="{{item.queueSeq === 1}}" class="badge badge-head">队首 #1 · 当前制作中</text>
-        <text wx:elif="{{item.queueSeq > 1}}" class="badge badge-queue">排队 #{{item.queueSeq}} · 顺位锁定</text>
-        <text wx:else class="badge badge-head">{{item.status}}</text>
+  <!-- ==================== 视图 2：干活 ==================== -->
+  <block wx:if="{{activeSection === 'work'}}">
+    <!-- L1 当前主任务卡 -->
+    <view class="l1-card" wx:if="{{headWork}}">
+      <view class="row-between">
+        <text class="tag {{headWork.status === 'awaiting_seal' ? 'tag-ok' : 'tag-brand'}}">{{headWork.statusText}}</text>
+        <text class="t-body price-ink">¥{{headWork.craftYuan}}</text>
       </view>
+      <view class="block-mt">
+        <text class="t-h1">{{headWork.title}}</text>
+      </view>
+      <text class="t-sub block-mt">共 {{headWork.totalQty}} 件</text>
 
-      <view class="pkg-items">
-        <view wx:for="{{item.itemsSnapshot}}" wx:for-item="sku" wx:key="skuCode" class="sku-row">
-          <text>{{sku.skuName || sku.skuCode}} × {{sku.qty}}</text>
-          <text class="sku-min">标准工时 {{sku.standardMin}} 分钟</text>
+      <!-- 正在钩且为队首：主按钮看图解，次按钮拍成品照 -->
+      <block wx:if="{{headWork.isHeadMaking}}">
+        <button
+          class="btn-primary block-mt"
+          data-id="{{headWork._id}}"
+          bindtap="onOpenHeadPattern"
+        >看图解边钩</button>
+        <view class="row-gap block-mt">
+          <button
+            class="btn-outline"
+            data-id="{{headWork._id}}"
+            data-status="{{headWork.status}}"
+            data-reviewmode="{{headWork.reviewMode}}"
+            bindtap="onOpenSubmit"
+          >钩好了，去拍照</button>
         </view>
-      </view>
+        <button
+          class="btn-link full-link"
+          data-id="{{headWork._id}}"
+          bindtap="onVoluntaryRelease"
+        >接单 12 小时内免费退回</button>
+      </block>
 
-      <!-- 待接单操作 -->
-      <view wx:if="{{item.status === 'offered'}}" class="action-row">
-        <view class="btn-ghost" data-id="{{item._id}}" data-decision="reject" bindtap="onRespondOffer">暂不接单</view>
-        <view class="btn-primary" data-id="{{item._id}}" data-decision="accept" bindtap="onRespondOffer">接单入列</view>
-      </view>
+      <!-- 审核通过待装袋寄出 -->
+      <block wx:elif="{{headWork.status === 'awaiting_seal'}}">
+        <button
+          class="btn-primary block-mt"
+          data-id="{{headWork._id}}"
+          data-status="{{headWork.status}}"
+          data-reviewmode="{{headWork.reviewMode}}"
+          bindtap="onOpenSubmit"
+        >去装袋并约快递</button>
+      </block>
 
-      <!-- 队首制作中操作：仅 queueSeq === 1 可打开歌词图解 -->
-      <view wx:elif="{{item.status === 'making' && item.queueSeq === 1}}" class="action-row">
-        <view class="btn-ghost" data-id="{{item._id}}" bindtap="onVoluntaryRelease">12h无责转单</view>
-        <view class="btn-ghost" data-id="{{item._id}}" bindtap="onOpenHeadPattern">打开歌词图解</view>
-        <view
-          class="btn-primary"
+      <!-- 照片查看中或待取件 -->
+      <block wx:else>
+        <view class="l2-recess inner-tip">
+          <text class="t-desc">
+            {{headWork.status === 'photo_review' ? '照片已收到，查看通过后会发消息提醒你装袋。' : '快递员会在约定的时间上门取件，请提前装好袋。'}}
+          </text>
+        </view>
+      </block>
+    </view>
+
+    <!-- L2 后面排队与其余手里的单 -->
+    <view class="section-title" wx:if="{{otherWork.length > 0}}">
+      <text class="t-sub">后面排队的单（{{otherWork.length}}）</text>
+    </view>
+    <view class="l2-card" wx:for="{{otherWork}}" wx:key="_id">
+      <view class="row-between">
+        <text class="t-body">{{item.title}} × {{item.totalQty}}</text>
+        <text class="tag {{item.status === 'awaiting_seal' ? 'tag-ok' : 'tag-brand'}}">{{item.statusText}}</text>
+      </view>
+      <view class="row-between block-mt">
+        <text class="t-desc">工费 ¥{{item.craftYuan}}</text>
+        <button
+          wx:if="{{item.status === 'awaiting_seal'}}"
+          class="btn-ghost mini-btn"
           data-id="{{item._id}}"
           data-status="{{item.status}}"
           data-reviewmode="{{item.reviewMode}}"
           bindtap="onOpenSubmit"
-        >完工交片</view>
+        >装袋寄出</button>
       </view>
+    </view>
 
-      <!-- 审照通过或余货直通：扫码装袋准备寄出 -->
-      <view wx:elif="{{item.status === 'awaiting_seal'}}" class="action-row">
-        <view
-          class="btn-primary"
-          data-id="{{item._id}}"
-          data-status="awaiting_seal"
-          data-reviewmode="{{item.reviewMode}}"
-          bindtap="onOpenSubmit"
-        >扫码装袋准备寄出</view>
+    <view class="l2-card empty-box" wx:if="{{!headWork}}">
+      <text class="t-body">手里暂时没有待钩的单</text>
+      <button class="btn-outline block-mt" data-sec="offers" bindtap="onSwitchSection">去看看有没有新单</button>
+    </view>
+  </block>
+
+  <!-- ==================== 视图 3：我的收入与设置 ==================== -->
+  <block wx:if="{{activeSection === 'income'}}">
+    <view class="l1-card">
+      <text class="t-sub">待打款工费（元）</text>
+      <view class="hero-wrap">
+        <text class="t-hero">{{payableYuan}}</text>
+      </view>
+      <view class="divider"></view>
+      <view class="row-between">
+        <view>
+          <text class="t-body" wx:if="{{hasBankCard}}">{{bankName}} {{bankCardMasked}}</text>
+          <text class="t-body" wx:else>还未绑定收款储蓄卡</text>
+          <text class="t-desc block-sm">
+            {{hasBankCard ? '签收满 7 天计入待打款，每 14 天统一打入此卡。' : '请先绑定本人储蓄卡，绑定后自动按期打款。'}}
+          </text>
+        </view>
+      </view>
+      <button class="{{hasBankCard ? 'btn-outline' : 'btn-primary'}} block-mt" bindtap="onToggleBankForm">
+        {{showBankForm ? '收起填卡' : (hasBankCard ? '更换储蓄卡' : '绑定收款储蓄卡')}}
+      </button>
+
+      <view class="bank-form" wx:if="{{showBankForm}}">
+        <view class="field-block">
+          <text class="field-label">姓名</text>
+          <input
+            class="field-input"
+            value="{{bankRealNameInput}}"
+            data-field="realName"
+            bindinput="onBankInput"
+            placeholder="请输入本人真实姓名"
+          />
+        </view>
+        <view class="field-block">
+          <text class="field-label">开户银行</text>
+          <input
+            class="field-input"
+            value="{{bankNameInput}}"
+            data-field="bankName"
+            bindinput="onBankInput"
+            placeholder="例如：招商银行杭州分行"
+          />
+        </view>
+        <view class="field-block">
+          <text class="field-label">储蓄卡号</text>
+          <input
+            class="field-input"
+            type="number"
+            value="{{bankCardNoInput}}"
+            data-field="bankCardNo"
+            bindinput="onBankInput"
+            placeholder="请输入 12 到 19 位卡号"
+          />
+        </view>
+        <view class="inline-alert" wx:if="{{bankInlineError}}">{{bankInlineError}}</view>
+        <button class="btn-primary block-mt" bindtap="onSaveBankCard" disabled="{{submitting}}">
+          {{submitting ? '正在保存...' : '保存储蓄卡'}}
+        </button>
+      </view>
+    </view>
+
+    <!-- L2 常用工具入口：免费毛线、收货地址、找客服 -->
+    <view class="l2-card tool-list">
+      <view class="tool-row" bindtap="onGoYarnTab">
+        <view>
+          <text class="t-body">免费毛线</text>
+          <text class="t-desc block-sm">当前可领 {{redeemableSkeins}} 团（满 3 团免费寄出）</text>
+        </view>
+        <text class="t-body arrow">›</text>
+      </view>
+      <view class="divider"></view>
+      <view class="tool-row" bindtap="onOpenAddress">
+        <view>
+          <text class="t-body">收货地址</text>
+          <text class="t-desc block-sm">{{defaultAddrSummary || '还没有填收货与取件地址'}}</text>
+        </view>
+        <text class="t-body arrow">›</text>
+      </view>
+      <view class="divider"></view>
+      <view class="tool-row" bindtap="onOpenTickets">
+        <view>
+          <text class="t-body">遇到问题找客服</text>
+          <text class="t-desc block-sm">图解疑问、快递问题或售后沟通</text>
+        </view>
+        <text class="t-body arrow">›</text>
       </view>
     </view>
   </block>
+
+  <!-- 仅开发者工具本机联调可见的测试账号切换条 -->
+  <view class="dev-strip" wx:if="{{isLocalDev}}">
+    <text class="t-cap">开发联调账号：{{localOpenid}}</text>
+    <view class="dev-btns">
+      <button class="dev-chip" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧</button>
+      <button class="dev-chip" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手</button>
+      <button class="dev-chip" data-openid="oid_w_cand_01" bindtap="onSwitchLocalRole">待签约</button>
+    </view>
+  </view>
 </view>

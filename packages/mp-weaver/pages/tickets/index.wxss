@@ -1,0 +1,52 @@
+.tkt-page {
+  min-height: 100vh;
+  padding-bottom: 48rpx;
+  background: #f5f6f8;
+}
+
+.type-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16rpx;
+  margin-top: 24rpx;
+}
+
+.type-item {
+  min-height: 92rpx;
+  border-radius: 18rpx;
+  border: 2rpx solid rgba(17, 24, 39, 0.12);
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.type-active {
+  border-color: #293b63;
+  background: #f0f3f9;
+}
+
+.type-active .t-sub {
+  color: #293b63;
+  font-weight: 600;
+}
+
+.block-mt {
+  margin-top: 24rpx;
+}
+
+.history-wrap {
+  padding-bottom: 24rpx;
+}
+
+.history-title {
+  display: block;
+  padding: 8rpx 28rpx 0;
+}
+
+.reply-box {
+  margin-top: 16rpx;
+  padding: 16rpx 20rpx;
+  border-radius: 14rpx;
+  background: #eaf5ee;
+}

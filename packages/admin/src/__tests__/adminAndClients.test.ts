@@ -74,14 +74,40 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
   // 1. Verify all registered pages in mp-weaver/app.json exist
   const weaverAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-weaver/app.json"), "utf8"),
-  ) as { pages: string[]; navigateToMiniProgramAppIdList: string[] };
-  assert.equal(weaverAppJson.pages.length, 5);
+  ) as { pages: string[]; window?: { backgroundColor?: string }; tabBar?: { selectedColor?: string } };
+  assert.equal(weaverAppJson.pages.length, 7);
+  assert.equal(weaverAppJson.window?.backgroundColor, "#F5F6F8");
+  assert.equal(weaverAppJson.tabBar?.selectedColor, "#293B63");
   for (const pg of weaverAppJson.pages) {
     for (const ext of [".ts", ".wxml", ".wxss", ".json"]) {
       assert.ok(
         fs.existsSync(path.join(ROOT, "packages/mp-weaver", `${pg}${ext}`)),
         `Missing mp-weaver file: ${pg}${ext}`,
       );
+    }
+  }
+
+  // 1b. Enforce weaver-ux-guard copy rules & zero pictographic emojis across ALL packages/mp-weaver files
+  const FORBIDDEN_WEAVER_COPY = [
+    "防盗图", "免拍身份证", "仓库扫码", "无需写纸条", "免纸条", "不设门槛", "无门槛",
+    "纳入织女库", "自动绑定", "排期评估", "开单排期", "已入档", "拉起", "手艺人档案",
+    "防损专户", "在途订单", "不计入平台收费", "证明本人作品", "防重号", "绝不丢件",
+    "织女入驻", "毛线周转保证金", "派单进度", "收线地址", "起步毛线", "质检组",
+    "挺括", "茜红", "免费配线", "随时退押", "正式开单", "新名额", "回报完成",
+    "袋码", "兜底", "封签", "比对卡", "不扣分", "保持常亮中", "识别码号",
+    "用现货发", "期望上门", "核对余线", "线材库", "准入认证",
+  ];
+  const weaverFiles: string[] = [
+    path.join(ROOT, "packages/mp-weaver/app.json"),
+    path.join(ROOT, "packages/mp-weaver/app.wxss"),
+    ...weaverAppJson.pages.flatMap((pg) => [".wxml", ".ts", ".json"].map((ext) => path.join(ROOT, "packages/mp-weaver", `${pg}${ext}`))),
+  ];
+  for (const absFile of weaverFiles) {
+    const raw = fs.readFileSync(absFile, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rel = path.relative(ROOT, absFile);
+    assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} must not contain pictographic emoji`);
+    for (const term of FORBIDDEN_WEAVER_COPY) {
+      assert.equal(raw.includes(term), false, `${rel} leaked forbidden weaver copy: ${term}`);
     }
   }
 
@@ -401,8 +427,50 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   await yp.loadYarnState();
   assert.equal(yp.data.redeemableSkeins, 6);
   yp.onAdjustClaimQty({ currentTarget: { dataset: { idx: 0, delta: 2 } } }); // 1 + 2 = 3 skeins
+  assert.equal(yp.data.progressPct, 100);
+  assert.equal(yp.data.readyToShip, true);
   await yp.onSubmitWeeklyClaim();
   assert.equal(yp.data.redeemableSkeins, 3);
+
+  // 5. PR-5 new mp-weaver flows: workbench pause switch, address page save + dashboard hydration, tickets page submit + list
+  await wb.onPickPauseDays({ currentTarget: { dataset: { days: 3 } } });
+  assert.equal(wb.data.acceptingOrders, false);
+  await wb.onResumeAccepting();
+  assert.equal(wb.data.acceptingOrders, true);
+
+  loadingKey = "address";
+  await importMp("../../../mp-weaver/pages/address/index.ts");
+  const addrPage = {
+    ...pages.address,
+    data: structuredClone(pages.address.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await addrPage.onSaveAddress(); // empty -> inline error
+  assert.ok(addrPage.data.inlineError.length > 0);
+  addrPage.onFieldInput({ currentTarget: { dataset: { field: "contactName" } }, detail: { value: "林阿姨" } });
+  addrPage.onFieldInput({ currentTarget: { dataset: { field: "contactPhone" } }, detail: { value: "13618181818" } });
+  addrPage.onFieldInput({ currentTarget: { dataset: { field: "detail" } }, detail: { value: "南湖大道 188 号" } });
+  await addrPage.onSaveAddress();
+  assert.equal(addrPage.data.inlineError, "");
+  assert.ok(addrPage.data.addressId.length > 0);
+  await wb.refreshDashboard();
+  assert.match(wb.data.defaultAddrSummary, /林阿姨/);
+
+  loadingKey = "tickets";
+  await importMp("../../../mp-weaver/pages/tickets/index.ts");
+  const tktPage = {
+    ...pages.tickets,
+    data: structuredClone(pages.tickets.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await tktPage.onSubmitTicket(); // empty -> inline error
+  assert.ok(tktPage.data.inlineError.length > 0);
+  tktPage.onPickType({ currentTarget: { dataset: { val: "pattern_help" } } });
+  tktPage.onContentInput({ detail: { value: "第 3 圈针数需要确认" } });
+  await tktPage.onSubmitTicket();
+  assert.equal(tktPage.data.inlineError, "");
+  assert.equal(tktPage.data.tickets.length, 1);
+  assert.equal(tktPage.data.tickets[0].content, "第 3 圈针数需要确认");
 });
 
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {

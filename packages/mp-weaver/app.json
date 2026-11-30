@@ -4,31 +4,33 @@
     "pages/pattern/index",
     "pages/submit/index",
     "pages/yarn/index",
-    "pages/funnel/index"
+    "pages/funnel/index",
+    "pages/address/index",
+    "pages/tickets/index"
   ],
   "window": {
-    "navigationBarTitleText": "无限天真·织女工坊",
-    "navigationBarBackgroundColor": "#FFFDF9",
+    "navigationBarTitleText": "无限天真",
+    "navigationBarBackgroundColor": "#F5F6F8",
     "navigationBarTextStyle": "black",
-    "backgroundColor": "#FFFDF9"
+    "backgroundColor": "#F5F6F8"
   },
   "tabBar": {
-    "color": "#7A746E",
-    "selectedColor": "#D96B43",
+    "color": "#5B6475",
+    "selectedColor": "#293B63",
     "backgroundColor": "#FFFFFF",
     "borderStyle": "black",
     "list": [
       {
         "pagePath": "pages/workbench/index",
-        "text": "接单台"
+        "text": "接单"
       },
       {
         "pagePath": "pages/yarn/index",
-        "text": "线材库"
+        "text": "领毛线"
       },
       {
         "pagePath": "pages/funnel/index",
-        "text": "准入认证"
+        "text": "报名"
       }
     ]
   },

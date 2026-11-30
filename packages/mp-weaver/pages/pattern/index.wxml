@@ -1,39 +1,60 @@
-<view class="lyric-page {{darkMode ? 'theme-oled' : 'theme-warm'}}">
-  <!-- 全屏斜向半透明防截屏水印层 -->
-  <view class="watermark-layer" aria-hidden="true">
-    <text wx:for="{{watermarks}}" wx:key="*this" class="watermark-item">{{watermarkText}}</text>
+<view class="pat-screen {{darkMode ? 'theme-dark' : 'theme-light'}}">
+  <!-- 防外传斜向水印 -->
+  <view class="wm-layer" pointer-events="none">
+    <text class="wm-item" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text>
   </view>
 
-  <!-- 上半屏留白避让区：专门避开右上角画中画悬浮视频小窗，仅在左上角放轻量信息与夜间切换 -->
-  <view class="top-pip-safe-zone">
-    <view class="part-pill">部件：{{currentPartName || '加载中'}}</view>
-    <view class="mode-toggle" bindtap="onToggleDarkMode">
-      {{darkMode ? '☀️ 暖白模式' : '🌙 OLED省电黑'}}
+  <!-- 顶部栏：右侧严格预留 >= 240rpx 画中画浮窗安全区，控件仅居左 -->
+  <view class="pat-top">
+    <view class="pat-top-left">
+      <text class="part-pill">{{currentPartName || '图解'}} · {{progressText}}</text>
+      <button class="more-btn" bindtap="onToggleDrawer">更多</button>
     </view>
-    <view class="companion-tip">🎧 屏幕常亮已开启 · 不抢有声书/播客后台音频</view>
+    <view class="pip-safe-zone"></view>
   </view>
 
-  <!-- 下半屏核心歌词滚动与大拇指盲按区（占屏幕下方 58%） -->
-  <view class="lower-lyric-stage">
-    <view class="lyric-prev">
-      <text wx:if="{{prevStep}}">R{{prevStep.rowNo}} · {{prevStep.text}}</text>
-      <text wx:else>— 起始行 —</text>
+  <!-- 错误态 -->
+  <view class="pat-center" wx:if="{{loadError}}">
+    <view class="inline-alert">{{loadError}}</view>
+  </view>
+
+  <!-- 中央三行高对比歌词区（严禁低透明度，全部实色 >= 4.5:1 对比度） -->
+  <view class="pat-center" wx:else>
+    <view class="lyric-adj" wx:if="{{prevStep}}">
+      <text class="adj-label">上一圈 R{{prevStep.rowNo}}</text>
+      <text class="adj-text">{{prevStep.text}}</text>
     </view>
 
-    <view class="lyric-current" data-delta="1" bindtap="onStepDelta">
-      <view class="row-badge">第 {{currStep.rowNo || 1}} 行</view>
-      <view class="row-formula">{{currStep.text || '暂无图解步骤'}}</view>
-      <view wx:if="{{currStep.stitchCount}}" class="row-stitches">本行结束共 {{currStep.stitchCount}} 针（轻点卡片进下一行）</view>
+    <view class="lyric-curr" wx:if="{{currStep}}">
+      <view class="curr-head">
+        <text class="curr-row">第 {{currStep.rowNo}} 圈</text>
+        <text class="curr-stitch" wx:if="{{currStep.stitchCount}}">共 {{currStep.stitchCount}} 针</text>
+      </view>
+      <text class="curr-text">{{currStep.text}}</text>
     </view>
 
-    <view class="lyric-next">
-      <text wx:if="{{nextStep}}">下一行 R{{nextStep.rowNo}} · {{nextStep.text}}</text>
-      <text wx:else>🎉 当前部件最后一行</text>
+    <view class="lyric-adj" wx:if="{{nextStep}}">
+      <text class="adj-label">下一圈 R{{nextStep.rowNo}}</text>
+      <text class="adj-text">{{nextStep.text}}</text>
     </view>
+  </view>
 
-    <view class="thumb-controls">
-      <view class="btn-prev" data-delta="-1" bindtap="onStepDelta">上一行 -1</view>
-      <view class="btn-next-giant" data-delta="1" bindtap="onStepDelta">完成本行 · 下一行 +1</view>
-    </view>
+  <!-- 下半屏单手大热区控制栏 -->
+  <view class="pat-bottom">
+    <button class="step-prev" data-delta="-1" bindtap="onStepDelta">上一圈</button>
+    <button wx:if="{{!isLastStep}}" class="step-next" data-delta="1" bindtap="onStepDelta">下一圈</button>
+    <button wx:else class="step-done" bindtap="onGoSubmit">钩好了，去拍照</button>
+  </view>
+
+  <!-- 轻量辅助抽屉（护眼切换 / 去拍照 / 问客服） -->
+  <view class="drawer-mask" wx:if="{{showDrawer}}" bindtap="onCloseDrawer"></view>
+  <view class="drawer-sheet" wx:if="{{showDrawer}}">
+    <text class="t-body drawer-title">常用操作</text>
+    <button class="btn-outline drawer-btn" bindtap="onToggleDarkMode">
+      {{darkMode ? '切换为浅色底' : '切换为深色护眼底'}}
+    </button>
+    <button class="btn-outline drawer-btn" bindtap="onGoSubmit">提前去拍成品照</button>
+    <button class="btn-ghost drawer-btn" bindtap="onGoTicket">图解有疑问，找客服</button>
+    <button class="btn-link drawer-cancel" bindtap="onCloseDrawer">关闭</button>
   </view>
 </view>

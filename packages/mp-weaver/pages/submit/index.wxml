@@ -1,72 +1,156 @@
-<view class="submit-page">
-  <!-- 制作中：正侧 2 张照裸拍 -->
-  <view wx:if="{{status === 'making'}}" class="card">
-    <view class="sec-title">📸 第一步：正面 + 侧面 2 张裸拍（先拍照再封袋）</view>
-    <view class="sec-sub">审照仅展示图片，不暴露工号；2 小时内出结果。</view>
+<view class="sub-screen">
+  <!-- 顶部返回栏 -->
+  <view class="sub-top">
+    <button class="back-btn" bindtap="onPrevStep">‹ 返回</button>
+    <text class="t-cap">
+      {{step === 'front' ? '第 1 / 2 步' : step === 'side' ? '第 2 / 2 步' : step === 'seal' ? '装袋封口' : '安排寄出'}}
+    </text>
+    <view class="top-spacer"></view>
+  </view>
 
-    <view class="slot-grid">
-      <view class="slot-box" data-slot="frontOnScaleCard" bindtap="onPickPhoto">
-        <text>{{frontOnScaleCard ? '✅ 已传正面尺卡照' : '+ 正面压刻度卡'}}</text>
+  <view class="sub-body">
+    <!-- 步骤 1：正面附尺照 -->
+    <view wx:if="{{step === 'front'}}">
+      <text class="t-h1">拍第 1 张：正面照</text>
+      <view class="l1-card sub-card">
+        <view class="guide-row">
+          <view class="guide-ok">
+            <text class="tag tag-ok">正确</text>
+            <text class="t-desc block-sm">放尺子旁边，拍清正面五官和高度</text>
+          </view>
+          <view class="guide-bad">
+            <text class="tag tag-bad">不要</text>
+            <text class="t-desc block-sm">太暗、太远或斜着拍</text>
+          </view>
+        </view>
+        <view
+          class="upload-box {{frontOnScaleCard ? 'upload-done' : ''}}"
+          data-slot="frontOnScaleCard"
+          bindtap="onPickPhoto"
+        >
+          <text class="t-body">{{frontOnScaleCard ? '已拍好正面照（点此重拍）' : '点这里拍正面照'}}</text>
+        </view>
       </view>
-      <view class="slot-box" data-slot="sidePlumpness" bindtap="onPickPhoto">
-        <text>{{sidePlumpness ? '✅ 已传侧面饱满照' : '+ 侧面塞棉饱满度'}}</text>
-      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
 
-    <!-- 高信用免审单一步合并封袋 -->
-    <view wx:if="{{reviewMode === 'skip'}}" class="skip-merge-box">
-      <view class="sec-title">⚡ 高信用免审直通：同步扫码封袋</view>
-      <view class="btn-ghost" bindtap="onScanBagQr">
-        {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫包装袋二维码'}}
+    <!-- 步骤 2：侧面饱满度照 -->
+    <view wx:if="{{step === 'side'}}">
+      <text class="t-h1">拍第 2 张：侧面照</text>
+      <view class="l1-card sub-card">
+        <view class="guide-row">
+          <view class="guide-ok">
+            <text class="tag tag-ok">正确</text>
+            <text class="t-desc block-sm">侧面圆圆鼓鼓的，针脚匀称不露棉</text>
+          </view>
+          <view class="guide-bad">
+            <text class="tag tag-bad">不要</text>
+            <text class="t-desc block-sm">扁扁的、发皱或露白棉</text>
+          </view>
+        </view>
+        <view
+          class="upload-box {{sidePlumpness ? 'upload-done' : ''}}"
+          data-slot="sidePlumpness"
+          bindtap="onPickPhoto"
+        >
+          <text class="t-body">{{sidePlumpness ? '已拍好侧面照（点此重拍）' : '点这里拍侧面照'}}</text>
+        </view>
       </view>
-      <input
-        class="text-input"
-        placeholder="或手动输入袋码（本机测试如 BAG-DEV-001）"
-        value="{{bagStickerCode}}"
-        bindinput="onInputBagCode"
-      />
-      <view wx:if="{{isLocalDev}}" class="btn-ghost" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">
-        本机测试：一键填入 BAG-DEV-001
-      </view>
-      <view class="slot-box single-slot" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
-        <text>{{sealedPhotoFileId ? '✅ 已传防拆封签照' : '+ 拍摄装袋封口贴码照'}}</text>
-      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
 
-    <view class="btn-primary submit-btn" bindtap="onSubmitBareWorkOrMerged">
-      {{reviewMode === 'skip' ? '一步提交 · 免审直通待发货' : '提交裸拍图 · 进入2h极速盲审'}}
+    <!-- 步骤 3：装袋扫码与贴封条照 -->
+    <view wx:if="{{step === 'seal'}}">
+      <text class="t-h1">装袋并贴好封条</text>
+      <view class="l1-card sub-card">
+        <button class="btn-wx" bindtap="onScanBagQr">扫一扫每袋贴码</button>
+        <view class="field-block" style="margin-top: 20rpx;">
+          <text class="field-label">每袋贴码编号（扫完自动填入，也可手输）</text>
+          <input
+            class="field-input"
+            value="{{bagStickerCode}}"
+            bindinput="onInputBagCode"
+            placeholder="例如：BAG-DEV-001"
+          />
+        </view>
+        <view class="demo-row" wx:if="{{isLocalDev}}">
+          <button class="btn-ghost demo-chip" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">BAG-DEV-001</button>
+          <button class="btn-ghost demo-chip" data-code="BAG-DEV-002" bindtap="onUseDemoBagCode">BAG-DEV-002</button>
+          <button class="btn-ghost demo-chip" data-code="BAG-DEV-004" bindtap="onUseDemoBagCode">BAG-DEV-004</button>
+        </view>
+        <view
+          class="upload-box {{sealedPhotoFileId ? 'upload-done' : ''}}"
+          style="margin-top: 20rpx;"
+          data-slot="sealedPhotoFileId"
+          bindtap="onPickPhoto"
+        >
+          <text class="t-body">{{sealedPhotoFileId ? '已拍好封条装袋照（点此重拍）' : '拍一张贴好封条的装袋照'}}</text>
+        </view>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+    </view>
+
+    <!-- 步骤 4：安排寄出（上门取件 / 驿站自寄） -->
+    <view wx:if="{{step === 'ship'}}">
+      <text class="t-h1">想要快递员哪天来？</text>
+      <view class="way-tabs">
+        <view class="way-tab {{shipWay === 'pickup' ? 'way-active' : ''}}" data-way="pickup" bindtap="onSelectShipWay">
+          <text class="t-body">预约上门取件</text>
+        </view>
+        <view class="way-tab {{shipWay === 'self' ? 'way-active' : ''}}" data-way="self" bindtap="onSelectShipWay">
+          <text class="t-body">自己去驿站寄</text>
+        </view>
+      </view>
+
+      <view class="l1-card sub-card" wx:if="{{shipWay === 'pickup'}}">
+        <view class="win-grid">
+          <view
+            class="win-item {{pickupWindow === item ? 'win-active' : ''}}"
+            wx:for="{{windowOptions}}"
+            wx:key="*this"
+            data-win="{{item}}"
+            bindtap="onSelectWindow"
+          >
+            <text class="t-sub">{{item}}</text>
+          </view>
+        </view>
+      </view>
+
+      <view class="l1-card sub-card" wx:else>
+        <view class="field-block" style="margin-bottom: 0;">
+          <text class="field-label">填写寄出的快递单号</text>
+          <input
+            class="field-input"
+            value="{{selfDropoffTrackingNo}}"
+            bindinput="onInputTracking"
+            placeholder="请输入完整快递单号"
+          />
+        </view>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
   </view>
 
-  <!-- 审照通过或余货复用直通：扫码装袋封签 -->
-  <view wx:if="{{status === 'awaiting_seal'}}" class="card">
-    <view class="sec-title">📦 审照已通过 / 余货复用：扫码贴袋待发</view>
-    <view class="btn-ghost scan-btn" bindtap="onScanBagQr">
-      {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫包装袋二维码贴纸'}}
-    </view>
-    <input
-      class="text-input"
-      placeholder="或手动输入袋码（本机测试如 BAG-DEV-001 / BAG-DEV-004）"
-      value="{{bagStickerCode}}"
-      bindinput="onInputBagCode"
-    />
-    <view wx:if="{{isLocalDev}}" class="btn-ghost" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">
-      本机测试：一键填入 BAG-DEV-001
-    </view>
-    <view class="slot-box single-slot" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
-      <text>{{sealedPhotoFileId ? '✅ 已传封口贴码照' : '+ 上传装袋封口贴码照'}}</text>
-    </view>
-
-    <view class="field-block">
-      <text class="field-label">乡镇驿站自寄运单号（上门揽收织女留空即可）：</text>
-      <input
-        class="text-input"
-        placeholder="仅乡镇自寄模式填写快递单号，系统免扣3元并补首重"
-        value="{{selfDropoffTrackingNo}}"
-        bindinput="onInputTracking"
-      />
-    </view>
-
-    <view class="btn-primary submit-btn" bindtap="onSealPostApproval">确认封袋 · 推送待发货</view>
+  <!-- 底部唯一主按钮 -->
+  <view class="screen-cta">
+    <button wx:if="{{step === 'front'}}" class="btn-primary" bindtap="onNextFromFront">下一步：拍侧面照</button>
+    <button
+      wx:elif="{{step === 'side' && reviewMode === 'skip'}}"
+      class="btn-primary"
+      bindtap="onNextToSealFromSide"
+    >下一步：装袋封口</button>
+    <button
+      wx:elif="{{step === 'side'}}"
+      class="btn-primary"
+      bindtap="onSubmitBareWorkOrMerged"
+      disabled="{{submitting}}"
+    >{{submitting ? '正在提交...' : '提交 2 张照片'}}</button>
+    <button wx:elif="{{step === 'seal'}}" class="btn-primary" bindtap="onNextToShip">下一步：预约上门取件</button>
+    <button
+      wx:else
+      class="btn-primary"
+      bindtap="onConfirmShipStep"
+      disabled="{{submitting}}"
+    >{{submitting ? '正在提交...' : (shipWay === 'self' ? '提交快递单号' : '立即预约')}}</button>
   </view>
 </view>

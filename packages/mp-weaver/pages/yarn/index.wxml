@@ -1,32 +1,75 @@
-<view class="yarn-page">
-  <view class="card" wx:if="{{redeemableSkeins >= 1}}">
-    <view class="pool-title">你有 {{redeemableSkeins}} 团免费毛线可领</view>
+<view class="yarn-screen">
+  <!-- 极简单行顶卡：零人民币、零内部余额，只显示可领整团数 -->
+  <view class="yarn-head">
+    <view class="row-between">
+      <text class="t-h1">你有 {{redeemableSkeins}} 团免费毛线可领</text>
+      <text class="tag tag-brand">满 3 团寄出</text>
+    </view>
+    <view class="addr-bar" bindtap="onOpenAddress">
+      <text class="t-desc addr-text">{{defaultAddrSummary || '还没有填收货地址，点这里填写'}}</text>
+      <text class="t-desc addr-act">修改 ›</text>
+    </view>
   </view>
 
-  <view class="card">
-    <view wx:for="{{colorList}}" wx:key="yarnCode" class="yarn-row">
-      <view class="yarn-info">
-        <text class="yarn-code">{{item.name}}</text>
+  <!-- 颜色选择区 + 寄件记录 -->
+  <scroll-view class="yarn-scroll" scroll-y="true">
+    <view class="inline-alert inline-pad" wx:if="{{inlineError}}">{{inlineError}}</view>
+
+    <view class="l2-card color-card">
+      <view class="color-row" wx:for="{{colorList}}" wx:key="yarnCode" wx:for-index="idx">
+        <view class="color-left">
+          <view class="swatch" style="background: {{item.swatchHex}};"></view>
+          <text class="t-body">{{item.name}}</text>
+        </view>
+        <view class="stepper">
+          <button
+            wx:if="{{item.claimQty > 0}}"
+            class="step-btn"
+            data-idx="{{idx}}"
+            data-delta="-1"
+            bindtap="onAdjustClaimQty"
+          >-</button>
+          <text class="step-num" wx:if="{{item.claimQty > 0}}">{{item.claimQty}}</text>
+          <button
+            class="step-btn step-add"
+            data-idx="{{idx}}"
+            data-delta="1"
+            bindtap="onAdjustClaimQty"
+          >+</button>
+        </view>
       </view>
-      <view class="claim-stepper">
-        <view wx:if="{{item.claimQty > 0}}" class="mini-btn" data-idx="{{index}}" data-delta="-1" bindtap="onAdjustClaimQty">-</view>
-        <text wx:if="{{item.claimQty > 0}}" class="claim-num">{{item.claimQty}}团</text>
-        <view class="mini-btn" data-idx="{{index}}" data-delta="1" bindtap="onAdjustClaimQty">+</view>
+      <view class="empty-yarn" wx:if="{{colorList.length === 0}}">
+        <text class="t-sub">暂时没有可选颜色，请稍后刷新。</text>
       </view>
     </view>
-    <view class="btn-primary claim-btn" bindtap="onSubmitWeeklyClaim">满三团寄出</view>
-  </view>
 
-  <view wx:if="{{claims.length > 0}}" class="card">
-    <view class="sec-title">寄送进度</view>
-    <view wx:for="{{claims}}" wx:key="_id" class="claim-item">
-      <text>{{item.weekKey}} · 共 {{item.totalQty}} 团 · {{item.status}}</text>
-      <view
-        wx:if="{{item.status === 'dispatched'}}"
-        class="btn-ghost"
-        data-id="{{item._id}}"
-        bindtap="onConfirmReceived"
-      >确认收到</view>
+    <!-- 寄件记录与签收确认 -->
+    <view class="claims-wrap" wx:if="{{claims.length > 0}}">
+      <text class="t-sub claims-title">毛线寄件记录</text>
+      <view class="l2-card" wx:for="{{claims}}" wx:key="_id">
+        <view class="row-between">
+          <text class="t-body">共 {{item.totalSkeins}} 团（{{item.weekKey}}）</text>
+          <text class="tag {{item.status === 'received' ? 'tag-ok' : 'tag-brand'}}">{{item.statusText}}</text>
+        </view>
+        <text class="t-desc block-sm" wx:if="{{item.trackingNo}}">快递单号：{{item.trackingNo}}</text>
+        <button
+          wx:if="{{item.status === 'dispatched'}}"
+          class="btn-outline block-mt"
+          data-id="{{item._id}}"
+          bindtap="onConfirmReceived"
+          disabled="{{submitting}}"
+        >这批毛线已收到</button>
+      </view>
+    </view>
+  </scroll-view>
+
+  <!-- 底部固定三段式进度主按钮（1/3 -> 2/3 -> 全绿寄出） -->
+  <view class="screen-cta">
+    <view class="progress-cta {{readyToShip ? 'cta-ready' : ''}}" bindtap="onSubmitWeeklyClaim">
+      <view class="progress-fill" style="width: {{progressPct}}%;"></view>
+      <text class="progress-label">
+        {{submitting ? '正在提交...' : selectedTotal === 0 ? '请点 + 选择毛线颜色' : selectedTotal < 3 ? '先记下这 ' + selectedTotal + ' 团（满 3 团免费寄出）' : '免费寄出这 ' + selectedTotal + ' 团'}}
+      </text>
     </view>
   </view>
 </view>

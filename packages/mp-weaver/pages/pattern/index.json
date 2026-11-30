@@ -1,5 +1,7 @@
 {
-  "navigationBarTitleText": "伴随歌词图解",
-  "navigationBarBackgroundColor": "#111111",
-  "navigationBarTextStyle": "white"
+  "navigationBarTitleText": "边看边钩",
+  "navigationBarBackgroundColor": "#000000",
+  "navigationBarTextStyle": "white",
+  "backgroundColor": "#000000",
+  "disableScroll": true
 }

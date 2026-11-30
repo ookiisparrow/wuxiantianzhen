@@ -4,26 +4,29 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 /**
- * Lyric Pattern Companion Page (docs/07 §2.4 Mandatory Rules):
- * 1. Auto screen-on (`wx.setKeepScreenOn({ keepScreenOn: true })`) while open; restored on hide/unload.
- * 2. ZERO background audio focus theft — never instantiate `InnerAudioContext` or `BackgroundAudioManager`
- *    so Ximalaya / Xiaoyuzhou / WeRead / Bilibili PiP keep playing uninterrupted!
- * 3. Tactile row step feedback via `wx.vibrateShort({ type: 'light' })`.
- * 4. OLED pure-black dark mode + lower-half primary controls avoiding top-right PiP floating video window.
- * 5. Anti-leak protection: `wx.setVisualEffectOnCapture({ visualEffect: 'hidden' })` + diagonal `weaverNo` watermark.
+ * Lyric Pattern Companion Page (docs/07 §2.4):
+ * - Keep screen on while visible; restore on hide/unload.
+ * - Zero audio focus theft (no InnerAudioContext / BackgroundAudioManager).
+ * - Light haptic feedback on step changes.
+ * - Anti-capture hidden visual effect + diagonal weaver watermark.
+ * - Top-right >= 112px PiP floating video safe zone + high-contrast adjacent rows.
  */
 Page({
   data: {
     packageId: "",
     darkMode: true,
+    showDrawer: false,
     watermarkText: "",
     parts: [] as Array<{ partName: string; steps: Array<{ rowNo: number; text: string; stitchCount?: number }> }>,
     partIdx: 0,
     stepIdx: 0,
     currentPartName: "",
+    progressText: "",
+    isLastStep: false,
     prevStep: null as any,
     currStep: null as any,
     nextStep: null as any,
+    loadError: "",
     watermarks: [1, 2, 3, 4, 5, 6],
   },
 
@@ -60,33 +63,56 @@ Page({
   },
 
   async loadHeadPattern(packageId: string) {
-    const res = await callWeaverCloud("weaver.getHeadPattern", { packageId });
-    const parts = res.pattern?.parts || [];
-    this.setData({
-      watermarkText: res.watermarkText || "无限天真防外流专用图解",
-      parts,
-      partIdx: 0,
-      stepIdx: 0,
-    });
-    this.syncLyricWindow(0, 0);
+    try {
+      const res = await callWeaverCloud("weaver.getHeadPattern", { packageId });
+      const parts = res.pattern?.parts || [];
+      this.setData({
+        watermarkText: res.watermarkText || "无限天真专用图解",
+        parts,
+        partIdx: 0,
+        stepIdx: 0,
+        loadError: "",
+      });
+      this.syncLyricWindow(0, 0);
+    } catch (err: any) {
+      this.setData({ loadError: err?.message || "暂时无法打开图解，请返回重试。" });
+    }
   },
 
   syncLyricWindow(partIdx: number, stepIdx: number) {
     const part = this.data.parts[partIdx];
     if (!part) return;
     const steps = part.steps || [];
+    const isLastStep = partIdx === this.data.parts.length - 1 && stepIdx === steps.length - 1;
     this.setData({
       partIdx,
       stepIdx,
       currentPartName: part.partName,
+      progressText: `第 ${stepIdx + 1} / ${steps.length} 圈`,
+      isLastStep,
       prevStep: stepIdx > 0 ? steps[stepIdx - 1] : null,
       currStep: steps[stepIdx] || null,
       nextStep: stepIdx + 1 < steps.length ? steps[stepIdx + 1] : null,
     });
   },
 
+  onToggleDrawer() {
+    this.setData({ showDrawer: !this.data.showDrawer });
+  },
+
+  onCloseDrawer() {
+    this.setData({ showDrawer: false });
+  },
+
   onToggleDarkMode() {
-    this.setData({ darkMode: !this.data.darkMode });
+    const darkMode = !this.data.darkMode;
+    this.setData({ darkMode, showDrawer: false });
+    if (wx.setNavigationBarColor) {
+      wx.setNavigationBarColor({
+        frontColor: darkMode ? "#ffffff" : "#000000",
+        backgroundColor: darkMode ? "#000000" : "#F5F6F8",
+      });
+    }
   },
 
   onStepDelta(e: any) {
@@ -114,10 +140,23 @@ Page({
       }
     }
 
-    // Pure tactile feedback — zero audio focus搶占!
     if (wx.vibrateShort) {
       wx.vibrateShort({ type: "light" });
     }
     this.syncLyricWindow(nextPartIdx, nextStepIdx);
+  },
+
+  onGoSubmit() {
+    this.setData({ showDrawer: false });
+    wx.redirectTo({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(this.data.packageId)}&status=making`,
+    });
+  },
+
+  onGoTicket() {
+    this.setData({ showDrawer: false });
+    wx.navigateTo({
+      url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}`,
+    });
   },
 });

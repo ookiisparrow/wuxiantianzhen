@@ -314,7 +314,7 @@ export async function dispatchCloudAction(
       // ---------------- WEAVER (mp-weaver) ----------------
       case "weaver.dashboard": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen] = await Promise.all([
+        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, defaultAddress] = await Promise.all([
           ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
           ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
@@ -324,6 +324,9 @@ export async function dispatchCloudAction(
           ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }),
           ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
           getServerSkeinRedeemUnitFen(ctx.db),
+          u.defaultSendAddrId
+            ? ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)
+            : Promise.resolve(null),
         ]);
         packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
         const redeemableSkeins = computeRedeemableSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen);
@@ -332,6 +335,13 @@ export async function dispatchCloudAction(
           data: {
             // Strip server-only bankCardEncrypted / idCardHash before sending to client
             user: sanitizeUserForClient(u),
+            defaultAddress: defaultAddress ?? null,
+            funnel: funnel
+              ? {
+                  stage: funnel.stage,
+                  examSampleCode: funnel.examSampleCode,
+                }
+              : null,
             // Never expose internal yarnPoolBalanceFen or depositFen to mp-weaver
             account: {
               payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN,

@@ -1,45 +1,236 @@
-<view class="funnel-page">
-  <view class="card">
-    <view class="stage-bar">当前认证阶段：{{funnelStage}}</view>
-    <view class="stage-desc">全国开放报名 · 零押金在线签约，按单结算透明工价。</view>
+<view class="funnel-screen">
+  <!-- 顶栏进度与返回（非首页保留左上角返回） -->
+  <view class="funnel-topbar" wx:if="{{funnelStage === 'apply_entry' || funnelStage === 'none'}}">
+    <view class="topbar-left">
+      <button wx:if="{{wizardStep !== 'welcome'}}" class="back-btn" bindtap="onBackStep">‹ 返回</button>
+    </view>
+    <text class="t-cap">第 {{stepNum}} / {{stepTotal}} 步</text>
+    <view class="topbar-right"></view>
   </view>
 
-  <!-- Step 1: 海选与作品集 -->
-  <view wx:if="{{funnelStage === 'apply_entry'}}" class="card">
-    <view class="sec-title">① 地区核验 + 8题常识测验 + 3张历史作品</view>
-    <picker mode="region" bindchange="onRegionChange">
-      <view class="picker-box">当前常住地：{{province}} · {{city}}（点击切换）</view>
-    </picker>
-    <view class="btn-ghost upload-btn" bindtap="onUploadPortfolio">
-      {{portfolioPhotoFileIds.length >= 3 ? ('✅ 已选 ' + portfolioPhotoFileIds.length + ' 张作品照') : '+ 上传 3 张个人代表作照片'}}
+  <!-- 阶段 A：首次报名向导（一屏一决策，禁止纵向滚动） -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'apply_entry' || funnelStage === 'none'}}">
+    <!-- 0. 欢迎首页 -->
+    <view class="step-pane" wx:if="{{wizardStep === 'welcome'}}">
+      <view class="step-head">
+        <text class="t-h1">在家钩织，自由接单</text>
+      </view>
+      <view class="l1-card compact-card">
+        <view class="bullet-row">
+          <text class="bullet-dot"></text>
+          <text class="t-body">免交押金，零成本报名</text>
+        </view>
+        <view class="bullet-row">
+          <text class="bullet-dot"></text>
+          <text class="t-body">时间自由，随时暂停休息</text>
+        </view>
+        <view class="bullet-row">
+          <text class="bullet-dot"></text>
+          <text class="t-body">毛线按单免费送，工费直达储蓄卡</text>
+        </view>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
-    <view class="btn-primary" bindtap="onSubmitStep1">提交海选与初筛</view>
 
-    <view class="divider"></view>
-    <view class="btn-ghost" bindtap="onUnlockExamSample">初筛通过后 · 解锁试做图解</view>
+    <!-- 1. 年满 18 周岁与免押金确认 -->
+    <view class="step-pane" wx:if="{{wizardStep === 'age'}}">
+      <view class="step-head">
+        <text class="t-h1">报名接单前请确认</text>
+      </view>
+      <view class="l1-card compact-card">
+        <text class="t-body">本人已年满 18 周岁，能独立完成钩织并按约定寄出成品。</text>
+        <view class="divider"></view>
+        <text class="t-sub">全程不收任何押金、会员费或培训费。</text>
+      </view>
+    </view>
+
+    <!-- 2. 选择所在城市 -->
+    <view class="step-pane" wx:if="{{wizardStep === 'region'}}">
+      <view class="step-head">
+        <text class="t-h1">你现在住在哪个城市？</text>
+      </view>
+      <view class="l1-card compact-card">
+        <text class="field-label">所在省市</text>
+        <picker mode="region" bindchange="onRegionChange">
+          <view class="picker-box">
+            <text class="t-body">{{province}} {{city}}</text>
+            <text class="t-sub">›</text>
+          </view>
+        </picker>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+    </view>
+
+    <!-- 3. 钩织年限（点选直进） -->
+    <view class="step-pane" wx:if="{{wizardStep === 'years'}}">
+      <view class="step-head">
+        <text class="t-h1">你钩织多久了？</text>
+      </view>
+      <view class="option-list">
+        <view
+          class="option-item {{crochetYears === item.value ? 'option-active' : ''}}"
+          wx:for="{{yearOptions}}"
+          wx:key="value"
+          data-val="{{item.value}}"
+          bindtap="onSelectYears"
+        >
+          <text class="t-body">{{item.label}}</text>
+          <text class="t-sub">›</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 4. 每天可钩时长（点选直进） -->
+    <view class="step-pane" wx:if="{{wizardStep === 'daily_time'}}">
+      <view class="step-head">
+        <text class="t-h1">每天能空出多久钩织？</text>
+      </view>
+      <view class="option-list">
+        <view
+          class="option-item {{dailyCapacityMin === item.min ? 'option-active' : ''}}"
+          wx:for="{{timeOptions}}"
+          wx:key="min"
+          data-min="{{item.min}}"
+          bindtap="onSelectDailyTime"
+        >
+          <text class="t-body">{{item.label}}</text>
+          <text class="t-sub">›</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 5. 上传 3 张作品照 -->
+    <view class="step-pane" wx:if="{{wizardStep === 'portfolio'}}">
+      <view class="step-head">
+        <text class="t-h1">拍 3 张你钩过的作品</text>
+        <text class="t-sub">正面（放当天日期纸条）、针脚近照、背面收口各 1 张</text>
+      </view>
+      <view class="l1-card compact-card">
+        <view class="photo-row">
+          <view class="photo-slot {{portfolioPhotoFileIds.length >= 1 ? 'slot-done' : ''}}">
+            <text class="t-desc">{{portfolioPhotoFileIds.length >= 1 ? '已传 1' : '正面照'}}</text>
+          </view>
+          <view class="photo-slot {{portfolioPhotoFileIds.length >= 2 ? 'slot-done' : ''}}">
+            <text class="t-desc">{{portfolioPhotoFileIds.length >= 2 ? '已传 2' : '针脚近照'}}</text>
+          </view>
+          <view class="photo-slot {{portfolioPhotoFileIds.length >= 3 ? 'slot-done' : ''}}">
+            <text class="t-desc">{{portfolioPhotoFileIds.length >= 3 ? '已传 3' : '背面收口'}}</text>
+          </view>
+        </view>
+        <view class="row-gap" style="margin-top: 24rpx;">
+          <button class="btn-outline" bindtap="onUploadPortfolio" disabled="{{submitting}}">
+            {{portfolioPhotoFileIds.length >= 3 ? '重新选照片' : '选择或拍照上传'}}
+          </button>
+        </view>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+    </view>
   </view>
 
-  <!-- Step 2 & 3: 试钩非售卖考级小样 & 自费寄样实检 -->
-  <view wx:elif="{{funnelStage === 'trial_make' || funnelStage === 'sample_inspect'}}" class="card">
-    <view class="sec-title">②/③ 指定试做小样：{{examSampleCode}}</view>
-    <view class="stage-desc">
-      请使用家常4股棉完成试做小样（非商品款，仅作针目与松紧度查看），拍照过审后自费寄至验收地址（最多1次重寄机会）。
-    </view>
+  <!-- 底部唯一主按钮（仅需显式确认的向导页展示） -->
+  <view class="screen-cta" wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && wizardStep === 'welcome'}}">
+    <button
+      wx:if="{{!loggedIn && !isLocalDev}}"
+      class="btn-wx"
+      open-type="getPhoneNumber"
+      bindgetphonenumber="onGetPhoneNumber"
+      disabled="{{submitting}}"
+    >微信一键登录</button>
+    <button wx:else class="btn-primary" bindtap="onQuickStart" disabled="{{submitting}}">
+      {{submitting ? '正在进入...' : '开始报名'}}
+    </button>
   </view>
 
-  <!-- Step 4: 在线阅读并签署合作约定（全程零押金） -->
-  <view wx:elif="{{funnelStage === 'pending_contract'}}" class="card">
-    <view class="sec-title">④ 实物小样已通过！确认合作约定后开通接单</view>
-    <view class="stage-desc">
-      全程不收押金；确认《织女订单承揽合作协议》后即可直接开启日常接单。
-    </view>
-    <view class="btn-primary pay-btn" bindtap="onSignContract">
-      同意约定，开通接单
-    </view>
+  <view class="screen-cta" wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && wizardStep === 'age'}}">
+    <button class="btn-primary" bindtap="onConfirmAge">我已满 18 周岁，继续</button>
   </view>
 
-  <view wx:elif="{{funnelStage === 'approved'}}" class="card">
-    <view class="sec-title">🎉 已正式认证通过！</view>
-    <view class="stage-desc">欢迎加入无限天真云端工坊，请前往「接单台」查看派单与常备12色线材库。</view>
+  <view class="screen-cta" wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && wizardStep === 'region'}}">
+    <button class="btn-primary" bindtap="onNextAfterRegion">下一步</button>
+  </view>
+
+  <view class="screen-cta" wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && wizardStep === 'portfolio'}}">
+    <button class="btn-primary" bindtap="onSubmitStep1" disabled="{{submitting}}">
+      {{submitting ? '正在提交...' : '提交作品（已传 ' + portfolioPhotoFileIds.length + '/3 张）'}}
+    </button>
+  </view>
+
+  <!-- 阶段 B：已过初审 / 试钩小样 -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'trial_make'}}">
+    <view class="step-pane">
+      <view class="step-head">
+        <text class="t-h1">作品通过，请钩一只小样</text>
+      </view>
+      <view class="l1-card compact-card">
+        <text class="t-body">试钩编号：{{examSampleCode}}</text>
+        <view class="divider"></view>
+        <text class="t-sub">钩完后拍正面和侧面两张照片发给我们查看。</text>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+    </view>
+  </view>
+  <view class="screen-cta" wx:if="{{funnelStage === 'trial_make'}}">
+    <button class="btn-primary" bindtap="onUnlockExamSample" disabled="{{submitting}}">查看试钩图解</button>
+  </view>
+
+  <!-- 阶段 C：等待查看 / 寄样审核 / 排队等候 -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'sample_inspect' || funnelStage === 'wait_capacity'}}">
+    <view class="step-pane">
+      <view class="step-head">
+        <text class="t-h1">资料已收到，请稍候</text>
+      </view>
+      <view class="l1-card compact-card">
+        <text class="t-body" wx:if="{{funnelStage === 'sample_inspect'}}">小样正在查看中，完成后会通过微信消息提醒你。</text>
+        <text class="t-body" wx:else>当前单量排得比较满，轮到你时会第一时间发微信消息通知你开始接单。</text>
+      </view>
+    </view>
+  </view>
+  <view class="screen-cta" wx:if="{{funnelStage === 'sample_inspect' || funnelStage === 'wait_capacity'}}">
+    <button class="btn-outline" bindtap="syncStage">刷新进度</button>
+  </view>
+
+  <!-- 阶段 D：最后一步确认接单约定（零押金，17px 清晰条款） -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'pending_contract'}}">
+    <view class="step-pane">
+      <view class="step-head">
+        <text class="t-h1">最后一步：确认接单约定</text>
+      </view>
+      <view class="l1-card compact-card">
+        <view class="clause-item">
+          <text class="t-body">1. 全程免交押金，新开通后免费寄送新手材料包。</text>
+        </view>
+        <view class="clause-item">
+          <text class="t-body">2. 按图解认真钩织，签收满 7 天后工费直达你的储蓄卡。</text>
+        </view>
+        <view class="clause-item">
+          <text class="t-body">3. 每单图解仅限本人制作，不得转发或外泄。</text>
+        </view>
+        <view class="divider"></view>
+        <text class="t-desc">约定版本：{{contractVersion}}</text>
+      </view>
+      <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+    </view>
+  </view>
+  <view class="screen-cta" wx:if="{{funnelStage === 'pending_contract'}}">
+    <button class="btn-primary" bindtap="onSignContract" disabled="{{submitting}}">
+      {{submitting ? '正在开通...' : '同意约定，开始接单'}}
+    </button>
+  </view>
+
+  <!-- 阶段 E：已正式开通 -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'approved'}}">
+    <view class="step-pane">
+      <view class="step-head">
+        <text class="t-h1">已开通，可以开始接单啦</text>
+      </view>
+      <view class="l1-card compact-card">
+        <view class="tag tag-ok">已开通接单</view>
+        <view class="divider"></view>
+        <text class="t-body">现在可以去接单页开启接单开关，并绑定你的收款储蓄卡。</text>
+      </view>
+    </view>
+  </view>
+  <view class="screen-cta" wx:if="{{funnelStage === 'approved'}}">
+    <button class="btn-primary" bindtap="onGoWorkbench">去接单</button>
   </view>
 </view>
