@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 3 · 有免费包装袋却没有指定毛线，第一单怎么钩？</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .loop-ring {
+      transform-origin: 360px 152px;
+      animation: spinSlow 11s linear infinite;
+    }
+    .mode-solved .loop-ring {
+      animation: none;
+      opacity: 0.18;
+    }
+    .starter-yarn {
+      transform: translateY(-90px);
+      opacity: 0;
+      transition: transform 0.7s cubic-bezier(0.34, 1.4, 0.64, 1), opacity 0.45s ease;
+    }
+    .mode-solved .starter-yarn {
+      transform: translateY(0px);
+      opacity: 1;
+    }
+    .stuck-bubble {
+      transition: opacity 0.4s ease;
+    }
+    .mode-solved .stuck-bubble {
+      opacity: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-02.html">← 上一个问题</a>
+      <span class="page-progress">第 3 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-04.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-gap">新手入门断点</span>
+        <span class="tag-badge tag-focus">先有鸡还是先有蛋</span>
+      </div>
+      <h1 class="story-title">有免费包装袋却没有毛线，第一单怎么钩？</h1>
+      <p class="story-lead">
+        新手阿姨刚签完约，平台免费寄了漂亮包装袋，但规定「不能用自己买的杂牌线」，而免费毛线又要等「寄出第 1 单」才会送，第一套指定毛线从哪来漏掉了！
+      </p>
+
+      <section class="stage-box mode-stuck" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 305" aria-label="新手先有鸡还是先有蛋毛线死循环动画">
+          <rect x="0" y="0" width="720" height="305" rx="14" fill="#fffdf8" />
+
+          <!-- 旋转死循环虚线圈 -->
+          <g class="loop-ring">
+            <circle cx="360" cy="152" r="94" fill="none" stroke="#d94a58" stroke-width="4" stroke-dasharray="14 10" />
+            <polygon points="454,148 442,164 466,164" fill="#d94a58" />
+            <polygon points="266,156 254,140 278,140" fill="#d94a58" />
+          </g>
+
+          <!-- 左边：收到了免费包装袋 -->
+          <g transform="translate(36, 92)">
+            <rect x="0" y="0" width="144" height="112" rx="16" fill="#e6f7f3" stroke="#24304a" stroke-width="3" />
+            <rect x="44" y="18" width="56" height="44" rx="8" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+            <rect x="58" y="28" width="28" height="24" rx="3" fill="#24304a" />
+            <rect x="64" y="34" width="16" height="12" fill="#ffffff" />
+            <text x="72" y="84" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">免费新手袋</text>
+            <text x="72" y="102" text-anchor="middle" font-size="13" font-weight="700" fill="#25967e">签约就寄到了</text>
+          </g>
+
+          <!-- 中间上：要寄出第 1 单 -->
+          <g transform="translate(274, 24)">
+            <rect x="0" y="0" width="172" height="52" rx="26" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+            <text x="86" y="32" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">要先钩完寄出第 1 单</text>
+          </g>
+
+          <!-- 中间下：手里没有指定 12 色毛线 -->
+          <g transform="translate(264, 224)">
+            <rect x="0" y="0" width="192" height="54" rx="27" fill="#fdecef" stroke="#24304a" stroke-width="2.5" />
+            <text id="bottomText" x="96" y="33" text-anchor="middle" font-size="15" font-weight="800" fill="#d94a58">可是篮子里没指定毛线！</text>
+          </g>
+
+          <!-- 中间核心：空毛线篮子 -->
+          <g transform="translate(306, 114)">
+            <path d="M 10 30 L 98 30 L 86 76 L 22 76 Z" fill="#f0d9b5" stroke="#24304a" stroke-width="3" stroke-linejoin="round" />
+            <line x1="28" y1="30" x2="34" y2="76" stroke="#24304a" stroke-width="2" />
+            <line x1="54" y1="30" x2="54" y2="76" stroke="#24304a" stroke-width="2" />
+            <line x1="80" y1="30" x2="74" y2="76" stroke="#24304a" stroke-width="2" />
+            <g class="stuck-bubble anim-pulse">
+              <text x="54" y="20" text-anchor="middle" font-size="22" font-weight="800" fill="#d94a58">空的 0 团</text>
+            </g>
+            <!-- 解开后的 12 色起步线团掉进篮子 -->
+            <g class="starter-yarn">
+              <circle cx="34" cy="22" r="15" fill="#e86f51" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="56" cy="14" r="16" fill="#f2a93b" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="76" cy="22" r="15" fill="#25967e" stroke="#24304a" stroke-width="2.5" />
+            </g>
+          </g>
+
+          <!-- 右边：杂牌线禁止 + 免费线门牌 -->
+          <g transform="translate(534, 92)">
+            <rect x="0" y="0" width="152" height="112" rx="16" fill="#fff0eb" stroke="#24304a" stroke-width="3" />
+            <circle cx="76" cy="40" r="22" fill="#ffffff" stroke="#d94a58" stroke-width="3" />
+            <line x1="60" y1="24" x2="92" y2="56" stroke="#d94a58" stroke-width="3.5" />
+            <text x="76" y="84" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">禁买杂牌线</text>
+            <text x="76" y="102" text-anchor="middle" font-size="13" font-weight="700" fill="#d94a58">免费线要寄出才给</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnStuck" type="button">现在卡住了：死循环</button>
+          <button class="stage-btn" id="btnBuy" type="button">解法 1：给官方 12 色包购买链接</button>
+          <button class="stage-btn" id="btnLoan" type="button">解法 2：先借 3 团起步线，做完抵掉</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          现在漏了这一步：取消 200 元押金后，流程里只写了「免费寄包装袋」，忘了告诉新手阿姨第一套 12 色指定毛线从哪拿！
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>为了不色差，不能自买杂牌线</h2>
+          <p>平台规定统一用指定 12 色毛线，不能自己去小店乱买，免得同一款玩偶颜色深一块浅一块。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>第一套 12 色线去哪了？</h2>
+          <p>取消 200 元押金后，签约页只寄了免费袋子，免费毛线又要等寄出第一单才入账，新阿姨手里没线，第一单动不了针。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>二选一补上首套毛线入口</h2>
+          <p>要么在签约成功页放主供应商的「12 色基础包」专属自购链接，要么由平台先借出首套起步线、从前几单免费线额度里慢慢抵平。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：光给新阿姨寄包装袋不够，必须把「第一团指定毛线怎么到她手上」补进签约流程里。
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-03" data-placeholder="写下你的选择：新阿姨第一套 12 色线是给官方链接自购，还是平台先预支起步线？"></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li><code>docs/04-决策日志.md</code> 第十四节曾约定「新织女入驻直接自购供应商 12 色基础包」，但取消押金后的 <code>design/weaver-funnel-prototype-v7.html</code> 与 <code>docs/01-项目意图.md</code> #09 均未保留该动作。</li>
+          <li>需要在主毛线供应商选定后，在签约通过页明确接入「官方 12 色入门包采购链接」或「首单预支毛线机制」。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-02.html">← 上一个：小粉丝看照片腻了</a>
+        <a class="nav-pill" href="./issue-04.html">看问题 4：第一天东西塞太多 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const btnStuck = document.getElementById("btnStuck");
+    const btnBuy = document.getElementById("btnBuy");
+    const btnLoan = document.getElementById("btnLoan");
+    const caption = document.getElementById("caption");
+    const bottomText = document.getElementById("bottomText");
+
+    function setView(kind) {
+      stage.classList.toggle("mode-solved", kind !== "stuck");
+      btnStuck.classList.toggle("active", kind === "stuck");
+      btnBuy.classList.toggle("active", kind === "buy");
+      btnLoan.classList.toggle("active", kind === "loan");
+      if (kind === "stuck") {
+        bottomText.textContent = "可是篮子里没指定毛线！";
+        bottomText.setAttribute("fill", "#d94a58");
+        caption.textContent = "现在漏了这一步：取消 200 元押金后，流程里只写了「免费寄包装袋」，忘了告诉新手阿姨第一套 12 色指定毛线从哪拿！";
+      } else if (kind === "buy") {
+        bottomText.textContent = "买到官方 12 色入门包，马上开钩！";
+        bottomText.setAttribute("fill", "#25967e");
+        caption.textContent = "解法 1（零垫资）：签约通过后弹出指定供应商「12 色基础包」专属平价链接，买完即开工，后续每寄一单免费补线。";
+      } else {
+        bottomText.textContent = "先借 3 团起步线，做完自动抵平！";
+        bottomText.setAttribute("fill", "#25967e");
+        caption.textContent = "解法 2（零门槛）：签约即随新手包寄 3 团起步线（记为 -3 团），阿姨寄出前 3 单后自动抵平，零掏钱开钩（需防领线跑单）。";
+      }
+    }
+    btnStuck.addEventListener("click", () => setView("stuck"));
+    btnBuy.addEventListener("click", () => setView("buy"));
+    btnLoan.addEventListener("click", () => setView("loan"));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 7 · 后厨修了 25 条规矩，可门口客流和单件账本还是空白</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .bar-fill {
+      transition: width 0.7s cubic-bezier(0.34, 1.3, 0.64, 1), fill 0.4s ease;
+    }
+    .gear-fast {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: spinSlow 6s linear infinite;
+    }
+    .gear-rev {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: spinSlow 8s linear infinite reverse;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-06.html">← 上一个问题</a>
+      <span class="page-progress">第 7 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-08.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-external">缺真实数字</span>
+        <span class="tag-badge tag-gap">重供给轻需求</span>
+      </div>
+      <h1 class="story-title">后厨修了 25 条规矩，可门口客流和单件账本还是空白</h1>
+      <p class="story-lead">
+        30 条意图里有 25 条都在精细地管后厨（管阿姨、管毛线、管袋子、管审照），但门口两张最重要的表还没填数字：小程序每天能来多少买家？一只 100 元的玩偶各项到底花掉几块几毛？
+      </p>
+
+      <section class="stage-box" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 310" aria-label="超大后厨与空白账本对比动画">
+          <rect x="0" y="0" width="720" height="310" rx="14" fill="#fffdf8" />
+
+          <!-- 左半边：超精密的后厨（25 条供给规矩） -->
+          <g transform="translate(22, 24)">
+            <rect x="0" y="0" width="268" height="260" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="3" />
+            <text x="134" y="34" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">超级后厨（25 条规矩）</text>
+            <text x="134" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="#25967e">管阿姨 · 管线 · 管审照 · 管袋码</text>
+
+            <!-- 两个转动的齿轮 -->
+            <g transform="translate(64, 92)">
+              <g class="gear-fast">
+                <circle cx="34" cy="34" r="28" fill="#ffffff" stroke="#25967e" stroke-width="6" stroke-dasharray="10 6" />
+                <circle cx="34" cy="34" r="12" fill="#25967e" />
+              </g>
+            </g>
+            <g transform="translate(132, 134)">
+              <g class="gear-rev">
+                <circle cx="28" cy="28" r="22" fill="#ffffff" stroke="#3d6cb9" stroke-width="6" stroke-dasharray="9 6" />
+                <circle cx="28" cy="28" r="9" fill="#3d6cb9" />
+              </g>
+            </g>
+            <rect x="26" y="210" width="216" height="32" rx="16" fill="#ffffff" stroke="#25967e" stroke-width="2" />
+            <text x="134" y="231" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">号称能装「无上限阿姨」</text>
+          </g>
+
+          <!-- 右半边：空白点菜本 + 100 元钱币拆解 -->
+          <g transform="translate(314, 24)">
+            <rect x="0" y="0" width="384" height="260" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="3" />
+            <text x="192" y="34" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">门口点菜本（只占 5 条，缺真实数字）</text>
+
+            <!-- 缺失 1：小程序每天几个买家 -->
+            <rect x="20" y="50" width="344" height="44" rx="12" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+            <text x="36" y="77" font-size="14" font-weight="800" fill="#24304a">小程序每天来几单？</text>
+            <text id="demandText" x="348" y="77" text-anchor="end" font-size="15" font-weight="800" fill="#d94a58">还没估算（怕阿姨空等）</text>
+
+            <!-- 缺失 2：一只 100 元玩偶怎么拆 -->
+            <text x="24" y="118" font-size="14" font-weight="800" fill="#24304a">一只 100 元玩偶的钱怎么分：</text>
+
+            <!-- 条形拆解 -->
+            <text x="24" y="144" font-size="13" font-weight="700" fill="#53607c">抖音 5% + 包装 + 3元邮费</text>
+            <rect x="194" y="130" width="166" height="18" rx="9" fill="#efe6d3" />
+            <rect id="barFixed" class="bar-fill" x="194" y="130" width="22" height="18" rx="9" fill="#d94a58" />
+            <text id="valFixed" x="366" y="144" text-anchor="end" font-size="12" font-weight="800" fill="#d94a58">?</text>
+
+            <text x="24" y="176" font-size="13" font-weight="700" fill="#53607c">平台运营（含毛线池+退款池）</text>
+            <rect x="194" y="162" width="166" height="18" rx="9" fill="#efe6d3" />
+            <rect id="barOps" class="bar-fill" x="194" y="162" width="22" height="18" rx="9" fill="#b0670a" />
+            <text id="valOps" x="366" y="176" text-anchor="end" font-size="12" font-weight="800" fill="#b0670a">?</text>
+
+            <text x="24" y="208" font-size="13" font-weight="700" fill="#53607c">阿姨 100% 净到手纯工钱</text>
+            <rect x="194" y="194" width="166" height="18" rx="9" fill="#efe6d3" />
+            <rect id="barCraft" class="bar-fill" x="194" y="194" width="22" height="18" rx="9" fill="#25967e" />
+            <text id="valCraft" x="366" y="208" text-anchor="end" font-size="12" font-weight="800" fill="#25967e">?</text>
+
+            <text id="footHint" x="192" y="242" text-anchor="middle" font-size="13" font-weight="800" fill="#d94a58">数字空白 → 定不了免费毛线折算价与公开账单！</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnEmpty" type="button">现状：仓库里全是问号（没填真实数）</button>
+          <button class="stage-btn" id="btnSample" type="button">点我试填一组示例数字看看效果</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          现在 100 元里每项真花多少钱、小程序靠老顾客每天能出几单，仓库里还没有一张真实的测算表。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>后厨修得比餐厅大厅还大</h2>
+          <p>我们把怎么管几百上千位阿姨想得特别细，但小程序池号称“无上限”，客源目前只写了一句「老玩家与社群复购」。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>没真实数字，三件事动不了</h2>
+          <p>没有真数字表，就定不出「无利润款」公开账单、算不准每团免费毛线折算价，也不知道小程序池该招 10 位还是 100 位阿姨。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>先用 3–5 位熟人填出第一张真账表</h2>
+          <p>拿首批 1 个爆款把售价、抽佣、包装、邮费、毛线实耗、退款率、阿姨工价写进一张真表格，再按真实日单量决定小程序池招多少人。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：盖大后厨前，先把「门口每天来几位客人」和「一只 100 元玩偶各项真花几块钱」填进表里！
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-07" data-placeholder="可以直接把首款的预计售价、毛线与包装成本、纯工价以及小程序日单预期填在这里..."></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应 <code>docs/05-待办与风险.md</code> 复盘项 <code>C1</code>（单位经济模型）与 <code>C4</code>（小程序池需求与供给匹配）。</li>
+          <li>本轮公式已明（<code>售价 100 − 5% 抽佣 − 包装 − 3元运费 − 运营费 = 织女实得</code>），缺的是用真实首款数据落成 <code>styles</code> 初始配置表。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-06.html">← 上一个：两个悬空的魔法桥墩</a>
+        <a class="nav-pill" href="./issue-08.html">看问题 8：毛线罐变成 -1 团 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const btnEmpty = document.getElementById("btnEmpty");
+    const btnSample = document.getElementById("btnSample");
+    const demandText = document.getElementById("demandText");
+    const barFixed = document.getElementById("barFixed");
+    const barOps = document.getElementById("barOps");
+    const barCraft = document.getElementById("barCraft");
+    const valFixed = document.getElementById("valFixed");
+    const valOps = document.getElementById("valOps");
+    const valCraft = document.getElementById("valCraft");
+    const footHint = document.getElementById("footHint");
+    const caption = document.getElementById("caption");
+
+    function setSample(filled) {
+      btnEmpty.classList.toggle("active", !filled);
+      btnSample.classList.toggle("active", filled);
+      if (filled) {
+        demandText.textContent = "例：20–30 单/天（养 15 位阿姨）";
+        demandText.setAttribute("fill", "#25967e");
+        barFixed.setAttribute("width", "38");
+        barOps.setAttribute("width", "54");
+        barCraft.setAttribute("width", "124");
+        valFixed.textContent = "¥12";
+        valOps.textContent = "¥23";
+        valCraft.textContent = "¥65";
+        footHint.textContent = "填上真实数字后，工价、毛线池与公开账单立刻全能算清！";
+        footHint.setAttribute("fill", "#25967e");
+        caption.textContent = "示例演示（仅作演示非真定价）：一旦填上真数字，就能倒推需要几位阿姨、每单存几元毛线池、公开账单怎么写！";
+      } else {
+        demandText.textContent = "还没估算（怕阿姨空等）";
+        demandText.setAttribute("fill", "#d94a58");
+        barFixed.setAttribute("width", "22");
+        barOps.setAttribute("width", "22");
+        barCraft.setAttribute("width", "22");
+        valFixed.textContent = "?";
+        valOps.textContent = "?";
+        valCraft.textContent = "?";
+        footHint.textContent = "数字空白 → 定不了免费毛线折算价与公开账单！";
+        footHint.setAttribute("fill", "#d94a58");
+        caption.textContent = "现在 100 元里每项真花多少钱、小程序靠老顾客每天能出几单，仓库里还没有一张真实的测算表。";
+      }
+    }
+    btnEmpty.addEventListener("click", () => setSample(false));
+    btnSample.addEventListener("click", () => setSample(true));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

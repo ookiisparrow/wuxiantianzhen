@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 4 · 第一天就想盖好游乐场，小木屋反而住不进去</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    @keyframes truckShake {
+      0%, 100% { transform: translate(0px, 0px) rotate(0deg); }
+      25% { transform: translate(-2px, 1px) rotate(-1.5deg); }
+      75% { transform: translate(2px, -1px) rotate(1.5deg); }
+    }
+    .truck-wrap {
+      transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .mode-heavy .truck-body {
+      transform-box: fill-box;
+      transform-origin: center bottom;
+      animation: truckShake 0.4s ease-in-out infinite;
+    }
+    .mode-light .truck-wrap {
+      transform: translateX(255px);
+    }
+    .extra-blocks {
+      transition: transform 0.8s cubic-bezier(0.34, 1.3, 0.64, 1), opacity 0.5s ease;
+    }
+    .mode-light .extra-blocks {
+      transform: translate(285px, -68px) scale(0.84);
+      opacity: 0.92;
+    }
+    .cloud-1b {
+      opacity: 0.16;
+      transition: opacity 0.5s ease;
+    }
+    .mode-light .cloud-1b {
+      opacity: 1;
+    }
+    .smoke-puff {
+      animation: floatUpFade 1.4s ease-out infinite;
+    }
+    .mode-light .smoke-puff {
+      opacity: 0;
+      animation: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-03.html">← 上一个问题</a>
+      <span class="page-progress">第 4 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-05.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-gap">阶段 1 范围超载</span>
+        <span class="tag-badge tag-ok">先轻量跑通再加码</span>
+      </div>
+      <h1 class="story-title">第一天就想盖整座游乐场，小木屋反而住不进去</h1>
+      <p class="story-lead">
+        刚起步本来只要一辆轻快小卡车，先把「下单 → 钩完 → 寄出 → 发工钱」跑通。但现在第一天把游乐场、电影院、自动排位全装上车，小车压得走不动啦！
+      </p>
+
+      <section class="stage-box mode-heavy" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 310" aria-label="超载小卡车减重拆分动画">
+          <rect x="0" y="0" width="720" height="310" rx="14" fill="#fffdf8" />
+
+          <!-- 地面马路 -->
+          <rect x="20" y="256" width="680" height="16" rx="8" fill="#e6dac4" />
+          <line x1="36" y1="264" x2="684" y2="264" stroke="#ffffff" stroke-width="3" stroke-dasharray="14 12" />
+
+          <!-- 终点小红旗：顺利开张 -->
+          <g transform="translate(612, 146)">
+            <line x1="16" y1="0" x2="16" y2="112" stroke="#24304a" stroke-width="4" stroke-linecap="round" />
+            <polygon points="18,4 88,24 18,44" fill="#25967e" stroke="#24304a" stroke-width="2.5" stroke-linejoin="round" />
+            <text x="45" y="29" text-anchor="middle" font-size="13" font-weight="800" fill="#ffffff">上线开张</text>
+          </g>
+
+          <!-- 右上角 阶段 1B 以后再加的云朵架 -->
+          <g class="cloud-1b" transform="translate(362, 16)">
+            <rect x="0" y="0" width="234" height="114" rx="22" fill="#ebf2ff" stroke="#3d6cb9" stroke-width="2.5" stroke-dasharray="8 6" />
+            <text x="117" y="24" text-anchor="middle" font-size="13" font-weight="800" fill="#3d6cb9">阶段 1B（破 50 位阿姨再加）</text>
+          </g>
+
+          <!-- 车上可先卸下的 4 块重积木（1B 以后再加） -->
+          <g class="extra-blocks">
+            <rect x="92" y="128" width="96" height="32" rx="8" fill="#f2edfb" stroke="#7a5ca8" stroke-width="2.5" />
+            <text x="140" y="149" text-anchor="middle" font-size="13" font-weight="800" fill="#7a5ca8">自动分位排位</text>
+            <rect x="192" y="128" width="96" height="32" rx="8" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" />
+            <text x="240" y="149" text-anchor="middle" font-size="13" font-weight="800" fill="#d94a58">纯毛线绣字母</text>
+            <rect x="92" y="92" width="96" height="32" rx="8" fill="#fff6e0" stroke="#b0670a" stroke-width="2.5" />
+            <text x="140" y="113" text-anchor="middle" font-size="13" font-weight="800" fill="#b0670a">单圈短视频</text>
+            <rect x="192" y="92" width="96" height="32" rx="8" fill="#fff0eb" stroke="#e86f51" stroke-width="2.5" />
+            <text x="240" y="113" text-anchor="middle" font-size="13" font-weight="800" fill="#e86f51">语音工单+校准题</text>
+          </g>
+
+          <!-- 小卡车主体 + 必须带上的核心小木屋积木（1A） -->
+          <g class="truck-wrap">
+            <g class="truck-body">
+              <!-- 排气管冒烟（超载时） -->
+              <g class="smoke-puff">
+                <circle cx="58" cy="212" r="10" fill="#d8d4cc" />
+                <circle cx="42" cy="198" r="14" fill="#e6e2da" />
+              </g>
+
+              <!-- 必须保留的核心积木（阶段 1A） -->
+              <rect x="92" y="164" width="196" height="34" rx="8" fill="#e6f7f3" stroke="#25967e" stroke-width="2.5" />
+              <text x="190" y="186" text-anchor="middle" font-size="14" font-weight="800" fill="#25967e">1A 核心：下单 + 接单 + 寄出 + 结款</text>
+
+              <!-- 车厢与车头 -->
+              <rect x="82" y="198" width="214" height="44" rx="10" fill="#f2a93b" stroke="#24304a" stroke-width="3" />
+              <path d="M 296 190 L 344 190 Q 358 190 362 204 L 368 242 L 296 242 Z" fill="#e86f51" stroke="#24304a" stroke-width="3" stroke-linejoin="round" />
+              <rect x="308" y="200" width="38" height="22" rx="5" fill="#ebf2ff" stroke="#24304a" stroke-width="2.2" />
+
+              <!-- 车轮 -->
+              <circle cx="132" cy="248" r="18" fill="#24304a" />
+              <circle cx="132" cy="248" r="7" fill="#ffffff" />
+              <circle cx="328" cy="248" r="18" fill="#24304a" />
+              <circle cx="328" cy="248" r="7" fill="#ffffff" />
+            </g>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnHeavy" type="button">现在状态：全部塞进第一天（太重跑不动）</button>
+          <button class="stage-btn" id="btnLight" type="button">点我减重：拆成 1A 先跑通 → 1B 慢慢加</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          现在 4 个外部接口（微信支付、快递100、消息通知、图片审核）都还是模拟的，双小程序和后台也还没迁完，一次塞 10 件事会把上线拖很久。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>好点子全想在首版做完</h2>
+          <p>自动分位、纯毛线直绣、单圈短视频、语音工单、5% 校准题都是好主意，但全堆进了首版清单。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>人少时做重功能不划算</h2>
+          <p>前 30 位阿姨时，前 30% 自动分位天天抖动；绣字母会拉高新手返工率；短视频和校准题维护很耗老板精力。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>表里留好格子，1A 先跑最薄闭环</h2>
+          <p>数据库字段照留，但 1A 首版先人工按分勾选放行、首款不绣字、用静态步骤图与社群客服，等活跃阿姨破 50 再开 1B。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：先把能遮风挡雨的小木屋盖好住进去（能买、能钩、能寄、能发钱），游乐场和电影院等客人多了再慢慢加！
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-04" data-placeholder="写下你的首版取舍：哪些功能一定要留在 1A 首版，哪些同意放到 1B 以后再开？"></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应 <code>docs/07-技术架构与全量Schema终稿.md</code> §1.1 阶段 1 范围与 <code>packages/cloud/src/ports/index.ts</code>（当前 4 个外部端口均为 Mock）。</li>
+          <li>建议拆为阶段 1A（修完 5 个后端 Bug + 真实支付/快递对接 + 双端核心页与绑卡 + 后台高频审批）与阶段 1B（自动分位、纯毛线直绣定制、单圈短视频、语音工单、5% 校准题）。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-03.html">← 上一个：有袋子没毛线</a>
+        <a class="nav-pill" href="./issue-05.html">看问题 5：门外 70% 阿姨等不到单 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const btnHeavy = document.getElementById("btnHeavy");
+    const btnLight = document.getElementById("btnLight");
+    const caption = document.getElementById("caption");
+
+    function setLoad(light) {
+      stage.classList.toggle("mode-heavy", !light);
+      stage.classList.toggle("mode-light", light);
+      btnHeavy.classList.toggle("active", !light);
+      btnLight.classList.toggle("active", light);
+      caption.textContent = light
+        ? "减重成功！先留好字段，把 4 个重功能放进 1B 云朵里，1A 小车轻装冲过终点，先把真实订单和结款跑顺！"
+        : "现在 4 个外部接口（微信支付、快递100、消息通知、图片审核）都还是模拟的，双小程序和后台也还没迁完，一次塞 10 件事会把上线拖很久。";
+    }
+    btnHeavy.addEventListener("click", () => setLoad(false));
+    btnLight.addEventListener("click", () => setLoad(true));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

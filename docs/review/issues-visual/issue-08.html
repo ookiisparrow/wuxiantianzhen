@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 8 · 领完免费毛线又退货，毛线罐变成了「-1 团」</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .yarn-ball {
+      transition: transform 0.6s cubic-bezier(0.34, 1.4, 0.64, 1), opacity 0.45s ease;
+    }
+    .step-1 .ball-1, .step-1 .ball-2, .step-1 .ball-3 {
+      transform: translateY(0px);
+      opacity: 1;
+    }
+    .step-2 .ball-1, .step-2 .ball-2, .step-2 .ball-3 {
+      transform: translate(195px, -20px) scale(0.8);
+      opacity: 1;
+    }
+    .step-3 .ball-1, .step-3 .ball-2, .step-3 .ball-3,
+    .step-4 .ball-1, .step-4 .ball-2, .step-4 .ball-3 {
+      transform: translate(195px, -20px) scale(0.8);
+      opacity: 0.45;
+    }
+    .alarm-box {
+      opacity: 0;
+      transition: opacity 0.4s ease;
+    }
+    .step-3 .alarm-box {
+      opacity: 1;
+    }
+    .iou-ticket {
+      opacity: 0;
+      transform: translateY(16px);
+      transition: opacity 0.45s ease, transform 0.45s ease;
+    }
+    .step-4 .iou-ticket {
+      opacity: 1;
+      transform: translateY(0px);
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-07.html">← 上一个问题</a>
+      <span class="page-progress">第 8 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-09.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-gap">新规则边界缝隙</span>
+        <span class="tag-badge tag-ok">很好修的小规则</span>
+      </div>
+      <h1 class="story-title">领完免费毛线又退货，毛线罐变成了「-1 团」</h1>
+      <p class="story-lead">
+        为了不让阿姨断线，我们刚定了「快递寄出就立刻送免费毛线」。但如果阿姨领走后，那一单出了质量退货要扣回 1 团，空罐子再减 1 就会变负数，旧代码会直接卡死！
+      </p>
+
+      <section class="stage-box step-1" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 305" aria-label="玻璃毛线罐变负一团演示动画">
+          <rect x="0" y="0" width="720" height="305" rx="14" fill="#fffdf8" />
+
+          <!-- 玻璃毛线罐 -->
+          <g transform="translate(226, 46)">
+            <rect x="34" y="0" width="112" height="18" rx="6" fill="#d8b98a" stroke="#24304a" stroke-width="3" />
+            <rect id="jarGlass" x="14" y="18" width="152" height="184" rx="24" fill="#ebf2ff" fill-opacity="0.45" stroke="#24304a" stroke-width="3.5" />
+            <text x="90" y="228" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">免费毛线罐</text>
+            <rect x="32" y="236" width="116" height="30" rx="15" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+            <text id="jarCount" x="90" y="256" text-anchor="middle" font-size="15" font-weight="800" fill="#25967e">现在：+3 团</text>
+
+            <!-- 3 团彩色毛线 -->
+            <g class="yarn-ball ball-1">
+              <circle cx="58" cy="166" r="24" fill="#e86f51" stroke="#24304a" stroke-width="2.5" />
+              <path d="M 40 160 Q 58 148 76 160" fill="none" stroke="#24304a" stroke-width="2" />
+            </g>
+            <g class="yarn-ball ball-2">
+              <circle cx="120" cy="166" r="24" fill="#f2a93b" stroke="#24304a" stroke-width="2.5" />
+              <path d="M 102 160 Q 120 148 138 160" fill="none" stroke="#24304a" stroke-width="2" />
+            </g>
+            <g class="yarn-ball ball-3">
+              <circle cx="90" cy="122" r="24" fill="#25967e" stroke="#24304a" stroke-width="2.5" />
+              <path d="M 72 116 Q 90 104 108 116" fill="none" stroke="#24304a" stroke-width="2" />
+            </g>
+
+            <!-- 步骤 3：警报弹窗 -->
+            <g class="alarm-box" transform="translate(-8, 66)">
+              <rect x="0" y="0" width="196" height="72" rx="14" fill="#d94a58" stroke="#24304a" stroke-width="3" />
+              <text x="98" y="30" text-anchor="middle" font-size="16" font-weight="800" fill="#ffffff">报错卡住啦！</text>
+              <text x="98" y="54" text-anchor="middle" font-size="13" font-weight="700" fill="#fdecef">旧代码禁止罐子 &lt; 0</text>
+            </g>
+
+            <!-- 步骤 4：绿色小欠条 -->
+            <g transform="translate(8, 72)">
+              <g class="iou-ticket">
+                <rect x="0" y="0" width="164" height="72" rx="14" fill="#fff6e0" stroke="#25967e" stroke-width="3" />
+                <text x="82" y="29" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">记一张小欠条：-1 团</text>
+                <text x="82" y="53" text-anchor="middle" font-size="13" font-weight="700" fill="#25967e">下次寄出自动补平！</text>
+              </g>
+            </g>
+          </g>
+
+          <!-- 右侧：阿姨家收到的 3 团线 -->
+          <g transform="translate(502, 86)">
+            <rect x="0" y="0" width="174" height="128" rx="16" fill="#ffffff" stroke="#24304a" stroke-width="2.5" stroke-dasharray="8 6" />
+            <text x="87" y="108" text-anchor="middle" font-size="14" font-weight="800" fill="#53607c">阿姨已领回家的 3 团</text>
+          </g>
+
+          <!-- 左侧说明标签 -->
+          <g transform="translate(26, 98)">
+            <rect x="0" y="0" width="166" height="96" rx="16" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+            <text x="83" y="34" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">故事按顺序点</text>
+            <text x="83" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">1 寄出 → 2 领走</text>
+            <text x="83" y="79" text-anchor="middle" font-size="13" font-weight="700" fill="#d94a58">→ 3 退货 → 4 修好</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" data-step="1" type="button">① 寄出 3 单（+3 团）</button>
+          <button class="stage-btn" data-step="2" type="button">② 阿姨领走（剩 0 团）</button>
+          <button class="stage-btn" data-step="3" type="button">③ 1 单质量退货（变 -1 报错！）</button>
+          <button class="stage-btn" data-step="4" type="button">④ 改新规则（允许退货记小欠条）</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          第 1 步：阿姨寄出 3 只玩偶，快递员一拿走，她的免费毛线罐立刻叮咚装满 3 团！
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>寄出即送线，阿姨很快就会领</h2>
+          <p>寄出 3 单就攒够 3 团，阿姨马上在周度申领里把 3 团毛线领回家，罐子归零。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>旧代码一刀切禁小于 0</h2>
+          <p>几天后如果其中 1 单因钩坏发生质量退货，系统要冲回那 1 团线，但旧代码死锁「余额绝不能小于 0」，退款冲回就会失败。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>把“自己领”和“退货扣”分开管</h2>
+          <p>阿姨自己点领毛线时，依然严禁透支（余额必须 ≥ 0）；唯独质量退款冲回时，允许暂时记为负欠额，等下一单寄出自动抵平，不倒扣现金工钱。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：阿姨自己领毛线不能赊账，但质量退货冲回时允许罐子先记「-1 团小欠条」，下回寄出自动补平！
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-08" data-placeholder="确认是否按「自己领禁透支、质量退货冲回允许暂时负余额由下几单抵平」落代码，或写你的调整..."></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应 <code>docs/07-技术架构与全量Schema终稿.md</code> §3.5 <code>weaverAccounts</code> 与 §6 第 2、6 项。</li>
+          <li>后端 <code>packages/cloud/src/kit/ledger.ts</code> 在实现 <code>accrue_yarn:${pkgId}</code> 前移至 <code>shipped</code> 时，需要让「申领扣池」保持 <code>yarnPoolBalanceFen >= costFen</code> 原子锁，而「质量退款冲回」走独立允许负余额的函数。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-07.html">← 上一个：账本与客流还没填数</a>
+        <a class="nav-pill" href="./issue-09.html">看问题 9：程序里的 5 只旧小虫 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const jarCount = document.getElementById("jarCount");
+    const caption = document.getElementById("caption");
+    const btns = Array.from(document.querySelectorAll(".stage-btn"));
+
+    const copy = {
+      1: { count: "现在：+3 团", color: "#25967e", text: "第 1 步：阿姨寄出 3 只玩偶，快递员一拿走，她的免费毛线罐立刻叮咚装满 3 团！" },
+      2: { count: "现在：0 团", color: "#53607c", text: "第 2 步：阿姨马上申请本周领毛线，3 团免费毛线顺利领回家，罐子清零。" },
+      3: { count: "现在：-1 团！", color: "#d94a58", text: "第 3 步：糟糕！其中 1 只没钩好被买家退货，要扣回 1 团线，可旧代码死锁「不能小于 0」，系统直接报错！" },
+      4: { count: "小欠条：-1 团", color: "#b0670a", text: "第 4 步：改好啦！阿姨自己领线仍不能透支，但质量退货冲回允许先记 -1 团欠条，下一单寄出自动补成 0！" }
+    };
+
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const s = Number(btn.dataset.step);
+        stage.classList.remove("step-1", "step-2", "step-3", "step-4");
+        stage.classList.add("step-" + s);
+        btns.forEach((b) => b.classList.toggle("active", b === btn));
+        jarCount.textContent = copy[s].count;
+        jarCount.setAttribute("fill", copy[s].color);
+        caption.textContent = copy[s].text;
+      });
+    });
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

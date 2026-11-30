@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 2 · 免费帮忙看照片的小粉丝，过两周腻了怎么办？</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    @keyframes beltMove {
+      from { stroke-dashoffset: 0; }
+      to { stroke-dashoffset: -36; }
+    }
+    .belt-track {
+      animation: beltMove 1.4s linear infinite;
+    }
+    .fan-group {
+      transition: transform 0.7s ease, opacity 0.6s ease;
+    }
+    .mode-w3 .fan-tired {
+      transform: translateY(28px);
+      opacity: 0.25;
+    }
+    .pile-group {
+      transform-origin: 585px 235px;
+      transition: transform 0.7s cubic-bezier(0.34, 1.4, 0.64, 1), opacity 0.45s ease;
+    }
+    .mode-w1 .pile-group {
+      transform: scaleY(0.18);
+      opacity: 0.25;
+    }
+    .mode-w3 .pile-group {
+      transform: scaleY(1);
+      opacity: 1;
+    }
+    .zzz-mark {
+      opacity: 0;
+      transition: opacity 0.5s ease;
+    }
+    .mode-w3 .zzz-mark {
+      opacity: 1;
+      animation: floatUpFade 2s ease-in-out infinite;
+    }
+    .stamp-ok {
+      transition: opacity 0.4s ease;
+    }
+    .mode-w3 .stamp-ok {
+      opacity: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-01.html">← 上一个问题</a>
+      <span class="page-progress">第 2 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-03.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-focus">重点待定 F-2</span>
+        <span class="tag-badge tag-gap">冷启动人力断档</span>
+      </div>
+      <h1 class="story-title">免费帮忙看照片的小粉丝，过两周腻了怎么办？</h1>
+      <p class="story-lead">
+        刚开张时大家都是新手，每只玩偶寄出前都要 5 位粉丝帮忙看照片。每天 100 只玩偶就要看 500 次！如果只靠热情没有好奖励，两周后照片就会堆成山。
+      </p>
+
+      <section class="stage-box mode-w1" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 300" aria-label="粉丝审照传送带动画">
+          <rect x="0" y="0" width="720" height="300" rx="14" fill="#fffdf8" />
+
+          <!-- 左侧：每天 100 单照片出口 -->
+          <g transform="translate(26, 78)">
+            <rect x="0" y="0" width="118" height="92" rx="14" fill="#ebf2ff" stroke="#24304a" stroke-width="3" />
+            <text x="59" y="34" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">每天 100 单</text>
+            <text x="59" y="58" text-anchor="middle" font-size="14" font-weight="700" fill="#3d6cb9">每单要 5 票</text>
+            <text x="59" y="79" text-anchor="middle" font-size="14" font-weight="800" fill="#d94a58">= 500 票/天</text>
+          </g>
+
+          <!-- 传送带 -->
+          <rect x="148" y="128" width="356" height="22" rx="11" fill="#e9dec8" stroke="#24304a" stroke-width="2.5" />
+          <line class="belt-track" x1="160" y1="139" x2="492" y2="139" stroke="#24304a" stroke-width="3" stroke-dasharray="10 8" />
+
+          <!-- 传送带上的玩偶照片卡 -->
+          <g transform="translate(185, 76)">
+            <g class="anim-bob">
+              <rect x="0" y="0" width="46" height="44" rx="8" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="23" cy="22" r="11" fill="#f2a93b" stroke="#24304a" stroke-width="2" />
+            </g>
+          </g>
+          <g transform="translate(275, 76)">
+            <g class="anim-bob" style="animation-delay: 0.4s;">
+              <rect x="0" y="0" width="46" height="44" rx="8" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="23" cy="22" r="11" fill="#e86f51" stroke="#24304a" stroke-width="2" />
+            </g>
+          </g>
+          <g transform="translate(365, 76)">
+            <g class="anim-bob" style="animation-delay: 0.8s;">
+              <rect x="0" y="0" width="46" height="44" rx="8" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="23" cy="22" r="11" fill="#25967e" stroke="#24304a" stroke-width="2" />
+            </g>
+          </g>
+
+          <!-- 5 位小粉丝志愿者 -->
+          <g transform="translate(175, 178)">
+            <!-- 留下来的 1 位铁粉 -->
+            <g class="fan-group">
+              <circle cx="28" cy="26" r="20" fill="#e6f7f3" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="22" cy="24" r="2.5" fill="#24304a" />
+              <circle cx="34" cy="24" r="2.5" fill="#24304a" />
+              <path d="M 22 32 Q 28 37 34 32" fill="none" stroke="#24304a" stroke-width="2" />
+              <text x="28" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#24304a">粉丝 1</text>
+            </g>
+            <!-- 容易玩腻走掉的 4 位 -->
+            <g transform="translate(66, 0)">
+              <g class="fan-group fan-tired">
+                <circle cx="28" cy="26" r="20" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="22" cy="24" r="2.5" fill="#24304a" />
+                <circle cx="34" cy="24" r="2.5" fill="#24304a" />
+                <path d="M 22 33 L 34 33" stroke="#24304a" stroke-width="2" />
+                <text x="28" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c">粉丝 2</text>
+              </g>
+            </g>
+            <g transform="translate(132, 0)">
+              <g class="fan-group fan-tired">
+                <circle cx="28" cy="26" r="20" fill="#fff0eb" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="22" cy="24" r="2.5" fill="#24304a" />
+                <circle cx="34" cy="24" r="2.5" fill="#24304a" />
+                <path d="M 22 33 L 34 33" stroke="#24304a" stroke-width="2" />
+                <text x="28" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c">粉丝 3</text>
+              </g>
+            </g>
+            <g transform="translate(198, 0)">
+              <g class="fan-group fan-tired">
+                <circle cx="28" cy="26" r="20" fill="#f2edfb" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="22" cy="24" r="2.5" fill="#24304a" />
+                <circle cx="34" cy="24" r="2.5" fill="#24304a" />
+                <path d="M 22 33 L 34 33" stroke="#24304a" stroke-width="2" />
+                <text x="28" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c">粉丝 4</text>
+              </g>
+            </g>
+            <g transform="translate(264, 0)">
+              <g class="fan-group fan-tired">
+                <circle cx="28" cy="26" r="20" fill="#ebf2ff" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="22" cy="24" r="2.5" fill="#24304a" />
+                <circle cx="34" cy="24" r="2.5" fill="#24304a" />
+                <path d="M 22 33 L 34 33" stroke="#24304a" stroke-width="2" />
+                <text x="28" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c">粉丝 5</text>
+              </g>
+            </g>
+            <text class="zzz-mark" x="196" y="8" text-anchor="middle" font-size="18" font-weight="800" fill="#7c879f">玩腻了，去刷别的啦 Zzz</text>
+          </g>
+
+          <!-- 盖章通过标记（第1周显示） -->
+          <g class="stamp-ok" transform="translate(290, 22)">
+            <rect x="0" y="0" width="136" height="36" rx="18" fill="#e6f7f3" stroke="#25967e" stroke-width="2.5" />
+            <text x="68" y="23" text-anchor="middle" font-size="14" font-weight="800" fill="#25967e">新鲜有趣，秒审完！</text>
+          </g>
+
+          <!-- 右侧：老板的桌子（超 2 小时没人审全堆这里） -->
+          <g transform="translate(524, 210)">
+            <rect x="0" y="24" width="166" height="16" rx="6" fill="#d8b98a" stroke="#24304a" stroke-width="2.5" />
+            <text x="83" y="62" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">老板的手机（兜底）</text>
+          </g>
+
+          <!-- 越堆越高的待审照片山 -->
+          <g class="pile-group">
+            <rect x="546" y="198" width="122" height="34" rx="8" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" />
+            <rect x="554" y="162" width="106" height="34" rx="8" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" />
+            <rect x="562" y="126" width="90" height="34" rx="8" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" />
+            <rect x="570" y="90" width="74" height="34" rx="8" fill="#d94a58" stroke="#24304a" stroke-width="2.5" />
+            <text x="607" y="112" text-anchor="middle" font-size="13" font-weight="800" fill="#ffffff">全超时啦!</text>
+            <text x="607" y="74" text-anchor="middle" font-size="14" font-weight="800" fill="#d94a58">超 2 小时全弹给老板</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnW1" type="button">第 1 周：刚上线觉得好玩</button>
+          <button class="stage-btn" id="btnW3" type="button">第 3 周：新鲜劲过了没人来</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          第 1 周：粉丝觉得帮玩偶把关很有意思，15 单一会儿就点完了，老板很轻松。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>开张初期每天要 500 票</h2>
+          <p>刚开张时阿姨都还没升成免审熟手，每天 100 单每单 5 票，至少要 34 位粉丝天天按时来审照。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>给什么奖励还没想好</h2>
+          <p>只给荣誉勋章两周就会腻；给微瑕盲盒但平台没仓库没实物；给代金券又还没写优惠券代码，还要注意法律别踩雇佣红线。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>冷启动先减票，再定好奖励</h2>
+          <p>前期先降到 2 至 3 票高准确率放行、让手艺稳的阿姨更快升抽检/免审；同时单独开会定清 F-2 志愿者激励方案。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：免费帮忙的小粉丝不会永远靠爱发电，既要少让他们干活，也要早点定好合规又持久的奖励办法。
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-02" data-placeholder="写下你对粉丝志愿者奖励和冷启动票数的想法，比如：先 2-3 票放行、给什么福利..."></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应重点待讨论项：<code>docs/05-待办与风险.md</code> §0 <code>F-2</code>，关联 <code>docs/01-项目意图.md</code> #19、#20 与 #29。</li>
+          <li>原型与后端差距：<code>design/volunteer-review-prototype-v1.html</code> 画了积分商城、B 级微瑕孤品盲盒与 ¥12 代金券，但 <code>packages/cloud</code> 尚无任何优惠券或实物兑换集合与接口。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-01.html">← 上一个：退货与丢件去哪</a>
+        <a class="nav-pill" href="./issue-03.html">看问题 3：有袋子没毛线怎么钩 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const btnW1 = document.getElementById("btnW1");
+    const btnW3 = document.getElementById("btnW3");
+    const caption = document.getElementById("caption");
+
+    function setWeek(w) {
+      stage.classList.remove("mode-w1", "mode-w3");
+      stage.classList.add(w === 1 ? "mode-w1" : "mode-w3");
+      btnW1.classList.toggle("active", w === 1);
+      btnW3.classList.toggle("active", w === 3);
+      caption.textContent = w === 1
+        ? "第 1 周：粉丝觉得帮玩偶把关很有意思，15 单一会儿就点完了，老板很轻松。"
+        : "第 3 周：新鲜感退了，大部分粉丝不来了！照片 2 小时凑不齐 5 票，全都堆到老板手机上自己审。";
+    }
+    btnW1.addEventListener("click", () => setWeek(1));
+    btnW3.addEventListener("click", () => setWeek(3));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

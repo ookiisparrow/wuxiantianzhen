@@ -351,6 +351,13 @@
     .phone { width: min(375px, calc(100vw - 24px)); height: 760px; }
     .reviewer { width: min(375px, calc(100vw - 24px)); height: auto; }
   }
+  @media (max-width: 460px) {
+    .stage { padding: 0; height: 100vh; height: 100dvh; overflow: hidden; }
+    .phone { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; border-radius: 0; box-shadow: none; }
+    .wx-top { padding-top: env(safe-area-inset-top, 0px); }
+    .wx-tabbar { padding-bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
+    .wx-status, .wx-notch, .reviewer { display: none; }
+  }
 </style>
 </head>
 <body>

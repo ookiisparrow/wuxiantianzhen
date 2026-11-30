@@ -14,6 +14,7 @@
     "build:cloud": "node scripts/link-workspaces.mjs && node scripts/build-cloud.mjs",
     "dev:local": "node scripts/link-workspaces.mjs && node scripts/dev-server.ts",
     "dev:local:reset": "node scripts/link-workspaces.mjs && node scripts/dev-server.ts --reset",
+    "preview:html": "node scripts/preview-html.mjs",
     "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts",
     "verify": "npm run guard:env && npm run typecheck && npm run check:indexes && npm run test"
   },

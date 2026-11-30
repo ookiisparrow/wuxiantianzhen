@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 6 · 两个还没打电话谈妥的“魔法桥墩”</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .pillar {
+      transition: fill 0.35s ease, stroke 0.35s ease;
+    }
+    .pillar.pending {
+      animation: wobble 1.8s ease-in-out infinite;
+    }
+    .bridge-car {
+      transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .all-ready .bridge-car {
+      transform: translateX(486px);
+    }
+    .one-ready .bridge-car {
+      transform: translateX(190px);
+    }
+    .bridge-deck {
+      transition: stroke 0.35s ease;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-05.html">← 上一个问题</a>
+      <span class="page-progress">第 6 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-07.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-external">现实前提未核实</span>
+        <span class="tag-badge tag-focus">不打电话谈定过不了河</span>
+      </div>
+      <h1 class="story-title">两个还没打电话谈妥的“魔法桥墩”</h1>
+      <p class="story-lead">
+        我们的图纸里画了两个超好用的魔法工具：一是村镇「隐私寄件码」，二是「12 色稳定毛线厂」。但这两件事目前还在纸上，还没跟快递100 和毛线厂真正谈妥落地！
+      </p>
+
+      <section class="stage-box" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 300" aria-label="两座桥墩未落地动画">
+          <rect x="0" y="0" width="720" height="300" rx="14" fill="#fffdf8" />
+
+          <!-- 小河 -->
+          <path d="M 110 248 Q 220 236 360 248 T 610 248 L 610 290 L 110 290 Z" fill="#dbeaff" />
+          <path d="M 140 268 Q 220 260 300 268 T 460 268 T 590 268" fill="none" stroke="#8bb5f0" stroke-width="3" stroke-linecap="round" />
+
+          <!-- 两岸 -->
+          <rect x="16" y="160" width="110" height="130" rx="10" fill="#d9ead3" stroke="#24304a" stroke-width="3" />
+          <rect x="594" y="160" width="110" height="130" rx="10" fill="#d9ead3" stroke="#24304a" stroke-width="3" />
+          <text x="71" y="216" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">画好的图纸</text>
+          <text x="649" y="216" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">顺利发货</text>
+
+          <!-- 桥面 -->
+          <line id="bridgeDeck" class="bridge-deck" x1="124" y1="162" x2="596" y2="162" stroke="#d94a58" stroke-width="10" stroke-dasharray="14 10" stroke-linecap="round" />
+
+          <!-- 桥墩 1：快递100 隐私寄件码 -->
+          <g transform="translate(198, 166)">
+            <g id="pillar1" class="pillar pending">
+              <rect id="p1Rect" x="0" y="0" width="136" height="96" rx="12" fill="#fdecef" stroke="#d94a58" stroke-width="3" stroke-dasharray="7 6" />
+              <text x="68" y="34" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">桥墩 1：快递100</text>
+              <text x="68" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="#d94a58" id="p1Sub">村镇隐私寄件码 ？</text>
+              <text x="68" y="80" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c" id="p1State">尚未商务确认</text>
+            </g>
+          </g>
+
+          <!-- 桥墩 2：12 色毛线主供应商 -->
+          <g transform="translate(388, 166)">
+            <g id="pillar2" class="pillar pending">
+              <rect id="p2Rect" x="0" y="0" width="136" height="96" rx="12" fill="#fff6e0" stroke="#b0670a" stroke-width="3" stroke-dasharray="7 6" />
+              <text x="68" y="34" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">桥墩 2：毛线厂</text>
+              <text x="68" y="56" text-anchor="middle" font-size="13" font-weight="700" fill="#b0670a" id="p2Sub">12 色稳定代发 ？</text>
+              <text x="68" y="80" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c" id="p2State">仍在选型中</text>
+            </g>
+          </g>
+
+          <!-- 过桥小包裹车 -->
+          <g transform="translate(46, 108)">
+            <g class="bridge-car">
+              <rect x="0" y="10" width="76" height="34" rx="10" fill="#e86f51" stroke="#24304a" stroke-width="3" />
+              <rect x="44" y="16" width="22" height="14" rx="4" fill="#ebf2ff" stroke="#24304a" stroke-width="2" />
+              <circle cx="18" cy="46" r="10" fill="#24304a" />
+              <circle cx="58" cy="46" r="10" fill="#24304a" />
+              <text x="38" y="2" text-anchor="middle" font-size="13" font-weight="800" fill="#24304a" id="carText">不敢过桥</text>
+            </g>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn" id="btnP1" type="button">点我测试：快递100 谈妥隐私码</button>
+          <button class="stage-btn" id="btnP2" type="button">点我测试：敲定第一家 12 色毛线厂</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          两座桥墩都还是晃动的虚线！点上面的按钮试试：只有两件事都真正谈妥，小货车才能稳稳开过去。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 桥墩 1 的真相</span>
+          <h2>只查了上门，没查驿站隐私码</h2>
+          <p>之前只核实了快递100「上门取件 API」，还没确认它有没有「阿姨报个码就能在村口驿站打单、完全不看买家地址」的功能。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 桥墩 2 的真相</span>
+          <h2>没定毛线厂，算不出毛线价</h2>
+          <p>第一家主供应商没定，就定不下 1 团线真实多少钱、多少克、偏远地区邮费表，连新手 12 色入门包链接也挂不上去。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>本周发出工单，试跑 1 家毛线厂</h2>
+          <p>把仓库里写好的快递100 商务问题单（加问隐私寄件码）直接发出去；同时挑 1 家江浙沪毛线厂先拿色卡和小批量试发。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：画在纸上的“魔法寄件码”和“统一毛线厂”不会自己变真，必须先打电话谈妥，再按真实能力写代码。
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-06" data-placeholder="写下快递100 隐私寄件码与 12 色毛线厂目前的进展、备选方案或待查问题..."></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>快递100 商务清单：<code>docs/research/outbound/kuaidi100-business-questions.md</code> 与 <code>docs/05-待办与风险.md</code> §1.5 第 5 项（新增核实「隐私寄件码」）。</li>
+          <li>毛线主供应商：<code>docs/01-项目意图.md</code> #11 与 <code>docs/05-待办与风险.md</code> §1.5 第 7 项（决定 <code>yarnCatalog</code> 实价、克重与 <code>skeinRedeemUnitFen</code>）。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-05.html">← 上一个：门外 70% 等不到单</a>
+        <a class="nav-pill" href="./issue-07.html">看问题 7：账本与客流还没填数 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    let p1Done = false;
+    let p2Done = false;
+    const stage = document.getElementById("stage");
+    const btnP1 = document.getElementById("btnP1");
+    const btnP2 = document.getElementById("btnP2");
+    const pillar1 = document.getElementById("pillar1");
+    const pillar2 = document.getElementById("pillar2");
+    const p1Rect = document.getElementById("p1Rect");
+    const p2Rect = document.getElementById("p2Rect");
+    const p1Sub = document.getElementById("p1Sub");
+    const p2Sub = document.getElementById("p2Sub");
+    const p1State = document.getElementById("p1State");
+    const p2State = document.getElementById("p2State");
+    const bridgeDeck = document.getElementById("bridgeDeck");
+    const carText = document.getElementById("carText");
+    const caption = document.getElementById("caption");
+
+    function render() {
+      pillar1.classList.toggle("pending", !p1Done);
+      pillar2.classList.toggle("pending", !p2Done);
+      btnP1.classList.toggle("active", p1Done);
+      btnP2.classList.toggle("active", p2Done);
+
+      p1Rect.setAttribute("fill", p1Done ? "#e6f7f3" : "#fdecef");
+      p1Rect.setAttribute("stroke", p1Done ? "#25967e" : "#d94a58");
+      p1Rect.setAttribute("stroke-dasharray", p1Done ? "none" : "7 6");
+      p1Sub.setAttribute("fill", p1Done ? "#25967e" : "#d94a58");
+      p1Sub.textContent = p1Done ? "隐私码已确认 ✓" : "村镇隐私寄件码 ？";
+      p1State.textContent = p1Done ? "稳固桥墩" : "尚未商务确认";
+
+      p2Rect.setAttribute("fill", p2Done ? "#e6f7f3" : "#fff6e0");
+      p2Rect.setAttribute("stroke", p2Done ? "#25967e" : "#b0670a");
+      p2Rect.setAttribute("stroke-dasharray", p2Done ? "none" : "7 6");
+      p2Sub.setAttribute("fill", p2Done ? "#25967e" : "#b0670a");
+      p2Sub.textContent = p2Done ? "12 色价格已锁 ✓" : "12 色稳定代发 ？";
+      p2State.textContent = p2Done ? "稳固桥墩" : "仍在选型中";
+
+      stage.classList.remove("all-ready", "one-ready");
+      if (p1Done && p2Done) {
+        stage.classList.add("all-ready");
+        bridgeDeck.setAttribute("stroke", "#25967e");
+        bridgeDeck.setAttribute("stroke-dasharray", "none");
+        carText.textContent = "稳稳过桥！";
+        caption.textContent = "两座桥墩都谈妥啦！小货车稳稳开过河，村镇发货和 12 色补线全都能按真价格、真接口落进系统。";
+      } else if (p1Done || p2Done) {
+        stage.classList.add("one-ready");
+        bridgeDeck.setAttribute("stroke", "#f2a93b");
+        bridgeDeck.setAttribute("stroke-dasharray", "12 8");
+        carText.textContent = "停在半路...";
+        caption.textContent = "只谈妥了一半！另一座桥墩还在晃，小货车走到河中间就得停下来等。";
+      } else {
+        bridgeDeck.setAttribute("stroke", "#d94a58");
+        bridgeDeck.setAttribute("stroke-dasharray", "14 10");
+        carText.textContent = "不敢过桥";
+        caption.textContent = "两座桥墩都还是晃动的虚线！点上面的按钮试试：只有两件事都真正谈妥，小货车才能稳稳开过去。";
+      }
+    }
+
+    btnP1.addEventListener("click", () => { p1Done = !p1Done; render(); });
+    btnP2.addEventListener("click", () => { p2Done = !p2Done; render(); });
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

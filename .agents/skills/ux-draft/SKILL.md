@@ -55,12 +55,14 @@ description: >-
 - **零死路由与零模拟泄漏**：`SCREENS` 声明的每个子页面必须能从手机真实界面点击到达（禁仅能从右侧评审台跳入），且手机内控件严禁绑定 `sim*` 评审模拟函数。
 - **URL 状态同步与栈顶浮层关闭**：切屏或多方案切换时通过 `history.replaceState` 同步 URL 查询参数（如 `?s=<screenId>`、`?v=<variant>`），保证刷新不丢当前评审页；多层浮层同时打开时，`Escape` 与遮罩点击取栈顶（最后 `.open`）元素逐层关闭。
 
-### Step 3 · 毫秒级静态自检即交付
+- **手机真机全屏预览必备**：新建或改版 `design/*.html` 必须包含 `viewport-fit=cover` 与 `@media (max-width: 460px)` 真机全屏样式（隐藏桌面假手机边框、状态栏、刘海与右侧 `.reviewer` 评审栏，并适配 `env(safe-area-inset-top/bottom)`），确保手机浏览器直开即原生满屏体验。
+
+### Step 3 · 毫秒级静态自检与手机预览链接交付
 - 若为织女端草稿，仅跑毫秒级静态规范检查（**不加 `--browser`**）：
   ```bash
   node .agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs design/<target>.html
   ```
-- 向用户交付文件链接、核心设计决策取舍表（`方案亮点 / 取舍代价`）及待拍板问题，**立即停手等待反馈**。
+- 确认全仓局域网预览服务 `npm run preview:html`（`0.0.0.0:3890`，涵盖 `design/` 与 `docs/`）已启动，向用户交付文件链接、**手机端局域网直达预览地址**（`http://<LAN_IP>:3890/design/<target>.html` 与总目录 `http://<LAN_IP>:3890/`）、核心设计决策取舍表（`方案亮点 / 取舍代价`）及待拍板问题，**立即停手等待反馈**。
 
 ## 4. 草稿阶段减负红线（严禁过度工程）
 

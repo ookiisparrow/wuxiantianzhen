@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 9 · 电脑程序里还藏着 5 只旧规矩留下的小虫子</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .bug-scene {
+      display: none;
+    }
+    .bug-scene.active {
+      display: block;
+    }
+    @keyframes coinSteal {
+      0%, 100% { transform: translate(0px, 0px); }
+      50% { transform: translate(55px, -18px); }
+    }
+    .coin-steal {
+      animation: coinSteal 1.9s ease-in-out infinite;
+    }
+    @keyframes photoDrop {
+      0% { transform: translate(0px, 0px) rotate(0deg); opacity: 1; }
+      75% { transform: translate(168px, 68px) rotate(24deg); opacity: 1; }
+      100% { transform: translate(168px, 84px) rotate(32deg); opacity: 0; }
+    }
+    .photo-drop {
+      animation: photoDrop 2.2s ease-in infinite;
+    }
+    @keyframes balloonGrow {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.26); }
+    }
+    .balloon-grow {
+      transform-box: fill-box;
+      transform-origin: center bottom;
+      animation: balloonGrow 2.1s ease-in-out infinite;
+    }
+    @keyframes turtleCreep {
+      0%, 100% { transform: translateX(0px); }
+      50% { transform: translateX(26px); }
+    }
+    .turtle-creep {
+      animation: turtleCreep 2.8s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-08.html">← 上一个问题</a>
+      <span class="page-progress">第 9 / 9 个问题</span>
+      <a class="nav-pill" href="./index.html">回总目录 ↺</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-bug">代码小虫子（5 只）</span>
+        <span class="tag-badge tag-ok">没有歧义，直接抓掉</span>
+      </div>
+      <h1 class="story-title">电脑程序里还藏着 5 只旧规矩留下的小虫子</h1>
+      <p class="story-lead">
+        新规矩已经全都定清楚写进文档了，但电脑代码和旧小程序还没来得及同步，里面还躲着 5 只会偷偷捣蛋的小虫子。点下面 5 个按钮，一只一只照出原形！
+      </p>
+
+      <section class="stage-box">
+        <svg class="stage-svg" viewBox="0 0 720 285" aria-label="5 只代码小虫子交互抓虫动画">
+          <rect x="0" y="0" width="720" height="285" rx="14" fill="#fffdf8" />
+
+          <!-- 小虫 1：偷偷多扣 3 块钱 -->
+          <g class="bug-scene active" id="bug1">
+            <rect x="52" y="64" width="166" height="148" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="3" />
+            <text x="135" y="106" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">阿姨的净工钱</text>
+            <text x="135" y="146" text-anchor="middle" font-size="28" font-weight="800" fill="#25967e">¥65</text>
+            <text x="135" y="182" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">定价时已经扣过 3 元</text>
+
+            <g class="coin-steal">
+              <circle cx="286" cy="136" r="28" fill="#f2a93b" stroke="#24304a" stroke-width="3" />
+              <text x="286" y="143" text-anchor="middle" font-size="18" font-weight="800" fill="#d94a58">-¥3</text>
+            </g>
+
+            <g transform="translate(462, 72)">
+              <rect x="0" y="0" width="206" height="134" rx="18" fill="#fdecef" stroke="#d94a58" stroke-width="3" />
+              <text x="103" y="42" text-anchor="middle" font-size="16" font-weight="800" fill="#d94a58">小虫 1：重复扣钱虫</text>
+              <text x="103" y="74" text-anchor="middle" font-size="14" font-weight="700" fill="#24304a">结算账本又扣一次 ¥3</text>
+              <text x="103" y="104" text-anchor="middle" font-size="14" font-weight="800" fill="#25967e">抓法：结算不再扣运费</text>
+            </g>
+          </g>
+
+          <!-- 小虫 2：把熟手免审照片扔进垃圾桶 -->
+          <g class="bug-scene" id="bug2">
+            <rect x="44" y="64" width="176" height="148" rx="18" fill="#ebf2ff" stroke="#24304a" stroke-width="3" />
+            <text x="132" y="104" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">熟手阿姨交照</text>
+            <text x="132" y="136" text-anchor="middle" font-size="14" font-weight="700" fill="#3d6cb9">乖乖拍了正面 + 侧面</text>
+            <text x="132" y="168" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">（免等审核直接装袋）</text>
+
+            <g class="photo-drop">
+              <rect x="242" y="86" width="66" height="54" rx="10" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="275" cy="113" r="14" fill="#e86f51" />
+            </g>
+
+            <g transform="translate(454, 152)">
+              <rect x="0" y="12" width="84" height="74" rx="10" fill="#e5e9f2" stroke="#24304a" stroke-width="3" />
+              <line x1="-6" y1="12" x2="90" y2="12" stroke="#24304a" stroke-width="4" stroke-linecap="round" />
+              <text x="42" y="56" text-anchor="middle" font-size="14" font-weight="800" fill="#d94a58">没存库!</text>
+            </g>
+
+            <g transform="translate(456, 36)">
+              <rect x="0" y="0" width="224" height="94" rx="16" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" />
+              <text x="112" y="34" text-anchor="middle" font-size="15" font-weight="800" fill="#d94a58">小虫 2：丢照片小虫</text>
+              <text x="112" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#24304a">免审没存照片和查重码</text>
+              <text x="112" y="80" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">抓法：免审也要存进相册</text>
+            </g>
+          </g>
+
+          <!-- 小虫 3：把欠毛线厂的账单吹成大气球 -->
+          <g class="bug-scene" id="bug3">
+            <g transform="translate(70, 74)">
+              <rect x="0" y="0" width="174" height="130" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="3" />
+              <text x="87" y="42" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">实际欠毛线厂</text>
+              <text x="87" y="82" text-anchor="middle" font-size="24" font-weight="800" fill="#25967e">¥42.50</text>
+              <text x="87" y="108" text-anchor="middle" font-size="12" font-weight="700" fill="#53607c">10 团×4 元 + 2.5 邮费</text>
+            </g>
+
+            <g transform="translate(324, 62)">
+              <g class="balloon-grow">
+                <ellipse cx="52" cy="56" rx="50" ry="56" fill="#fdecef" stroke="#d94a58" stroke-width="3" />
+                <text x="52" y="50" text-anchor="middle" font-size="14" font-weight="800" fill="#d94a58">账本吹成了</text>
+                <text x="52" y="74" text-anchor="middle" font-size="20" font-weight="800" fill="#d94a58">¥51.00!</text>
+              </g>
+            </g>
+
+            <g transform="translate(476, 74)">
+              <rect x="0" y="0" width="206" height="130" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="3" />
+              <text x="103" y="40" text-anchor="middle" font-size="15" font-weight="800" fill="#b0670a">小虫 3：吹气球记账虫</text>
+              <text x="103" y="72" text-anchor="middle" font-size="13" font-weight="700" fill="#24304a">把折算面额全记成应付</text>
+              <text x="103" y="102" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">抓法：只记真实料费+邮费</text>
+            </g>
+          </g>
+
+          <!-- 小虫 4：把睡觉和等快递也算进钩织速度 -->
+          <g class="bug-scene" id="bug4">
+            <g transform="translate(52, 68)">
+              <rect x="0" y="0" width="212" height="142" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="3" />
+              <text x="106" y="38" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">真实钩织：只用 2 小时</text>
+              <text x="106" y="68" text-anchor="middle" font-size="14" font-weight="700" fill="#d94a58">程序乱算：含睡觉+等快递</text>
+              <text x="106" y="96" text-anchor="middle" font-size="16" font-weight="800" fill="#d94a58">= 48 小时！</text>
+              <text x="106" y="124" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">所有阿姨都被压成 0.6 慢速</text>
+            </g>
+
+            <!-- 慢吞吞乌龟 -->
+            <g transform="translate(308, 128)">
+              <g class="turtle-creep">
+                <path d="M 10 40 Q 48 -6 86 40 Z" fill="#25967e" stroke="#24304a" stroke-width="3" />
+                <circle cx="94" cy="34" r="11" fill="#a8d5ba" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="98" cy="32" r="2" fill="#24304a" />
+                <rect x="18" y="40" width="14" height="12" rx="4" fill="#a8d5ba" stroke="#24304a" stroke-width="2" />
+                <rect x="64" y="40" width="14" height="12" rx="4" fill="#a8d5ba" stroke="#24304a" stroke-width="2" />
+                <text x="48" y="30" text-anchor="middle" font-size="13" font-weight="800" fill="#ffffff">0.6x</text>
+              </g>
+            </g>
+
+            <g transform="translate(466, 68)">
+              <rect x="0" y="0" width="212" height="142" rx="18" fill="#fdecef" stroke="#d94a58" stroke-width="3" />
+              <text x="106" y="40" text-anchor="middle" font-size="15" font-weight="800" fill="#d94a58">小虫 4：乌龟秒表虫</text>
+              <text x="106" y="72" text-anchor="middle" font-size="13" font-weight="700" fill="#24304a">产能直接白白缩水 40%</text>
+              <text x="106" y="106" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">抓法：按有效工作日重算</text>
+            </g>
+          </g>
+
+          <!-- 小虫 5：门锁没查微信凭证 + 小程序穿旧衣裳 -->
+          <g class="bug-scene" id="bug5">
+            <g transform="translate(52, 64)">
+              <rect x="0" y="0" width="286" height="150" rx="18" fill="#fdecef" stroke="#d94a58" stroke-width="3" />
+              <text x="143" y="40" text-anchor="middle" font-size="16" font-weight="800" fill="#d94a58">小虫 5A：不查凭证的门锁</text>
+              <text x="143" y="74" text-anchor="middle" font-size="14" font-weight="700" fill="#24304a">登录直接信前端传来的手机号</text>
+              <text x="143" y="100" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">坏人乱填别人手机号可能串号</text>
+              <text x="143" y="130" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">抓法：改用微信一次性 code 换号</text>
+            </g>
+
+            <g transform="translate(380, 64)">
+              <rect x="0" y="0" width="286" height="150" rx="18" fill="#fff0eb" stroke="#e86f51" stroke-width="3" />
+              <text x="143" y="40" text-anchor="middle" font-size="16" font-weight="800" fill="#e86f51">小虫 5B：穿着旧衣裳的小程序</text>
+              <text x="143" y="74" text-anchor="middle" font-size="14" font-weight="700" fill="#24304a">双小程序仍是旧赤陶色壳子</text>
+              <text x="143" y="100" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">还没搬进新蓝灰原型、缺绑卡与订单页</text>
+              <text x="143" y="130" text-anchor="middle" font-size="13" font-weight="800" fill="#25967e">抓法：PR-5 / PR-6 统一迁移</text>
+            </g>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" data-bug="1" type="button">虫 1：多扣 3 元</button>
+          <button class="stage-btn" data-bug="2" type="button">虫 2：丢免审照</button>
+          <button class="stage-btn" data-bug="3" type="button">虫 3：多算毛线账</button>
+          <button class="stage-btn" data-bug="4" type="button">虫 4：乌龟手速</button>
+          <button class="stage-btn" data-bug="5" type="button">虫 5：门锁与旧衣</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          虫 1（ledger.ts）：定价时已经减掉 3 元运费了，结算代码却再减一次 3 元，阿姨会少拿钱！
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>规矩升级太快，代码还没追上</h2>
+          <p>过去几天我们把商业规则越磨越准，但前几轮写好的后端函数和小程序壳子还停在旧规则上。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>5 只小虫都会直接伤钱或伤体验</h2>
+          <p>多扣工钱、丢证据照、多记应付账、把全员产能压掉 40%、登录串号风险，上线前一只都不能留。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>零歧义，直接开一个清理 PR 全抓掉</h2>
+          <p>这 5 项不需要再开会讨论，按最新 07 架构终稿一次性修完并补齐自动化回归测试即可。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：这 5 只小虫子我们已经拿放大镜全找出来啦，下一轮写代码时直接一次性全部清干净！
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-09" data-placeholder="对这 5 处代码修复有没有额外顺序要求或补充说明？"></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（5 处精准代码位置）</summary>
+        <ul>
+          <li>虫 1：<code>packages/cloud/src/kit/ledger.ts</code>（移除 <code>craftFeeFen − weaverShipShareFen</code> 二次扣减）。</li>
+          <li>虫 2：<code>packages/cloud/src/services/fulfillment.ts:138-197</code>（<code>reviewMode === "skip"</code> 时仍须落库 <code>PhotoReviewDoc</code> 与 <code>imageHashes</code>）。</li>
+          <li>虫 3：<code>packages/cloud/src/services/supplyAndPayout.ts:174-188</code>（<code>LIAB_SUPPLIER_PAYABLE</code> 应记实际 <code>materialsCostFen + shippingFeeFen</code>，非 <code>totalQty * 510</code>）。</li>
+          <li>虫 4：<code>packages/cloud/src/kit/speed.ts:18-28</code>（勿用 <code>shippedAt - acceptedAt</code> 墙钟总时长直接除以纯钩织工时）。</li>
+          <li>虫 5：<code>packages/cloud/src/kit/auth.ts:55-78</code>（改微信 <code>getPhoneNumber</code> 一次性 <code>code</code> 换号）与 <code>packages/mp-weaver</code> / <code>packages/mp-buyer</code>（旧赤陶色主题迁移 + 绑卡与订单列表页）。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-08.html">← 上一个：毛线罐变 -1 团</a>
+        <a class="nav-pill" href="./index.html">看完啦！返回 9 问题总目录 ↺</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const btns = Array.from(document.querySelectorAll(".stage-btn"));
+    const scenes = [1, 2, 3, 4, 5].map((n) => document.getElementById("bug" + n));
+    const caption = document.getElementById("caption");
+    const texts = {
+      1: "虫 1（ledger.ts）：定价时已经减掉 3 元运费了，结算代码却再减一次 3 元，阿姨会少拿钱！",
+      2: "虫 2（fulfillment.ts）：熟手免审交了 2 张照片，代码却没存进数据库，以后出纠纷没证照也防不了复拍旧图！",
+      3: "虫 3（supplyAndPayout.ts）：把 10 团毛线的折算额 ¥51 记成了应付供应商，实际只欠 ¥42.50，账本会多算 ¥8.50 欠款！",
+      4: "虫 4（speed.ts）：拿「发货减接单的 48 小时」除以「2 小时钩织工时」，几乎每位阿姨手速都被压成 0.6 乌龟档！",
+      5: "虫 5（auth.ts 与双小程序）：登录还没用微信一次性 code 换手机号，且双小程序还穿着旧赤陶色衣服、缺少绑卡与订单列表页！"
+    };
+
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.bug);
+        btns.forEach((b) => b.classList.toggle("active", b === btn));
+        scenes.forEach((sc, i) => sc.classList.toggle("active", i + 1 === idx));
+        caption.textContent = texts[idx];
+      });
+    });
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

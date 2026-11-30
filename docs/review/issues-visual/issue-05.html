@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 5 · 店里只有 1 款高标准爆款，门外 70% 阿姨其实等不到单</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    @keyframes dollSlide {
+      0% { transform: translateX(0px); opacity: 0; }
+      15% { opacity: 1; }
+      85% { opacity: 1; }
+      100% { transform: translateX(170px); opacity: 0; }
+    }
+    .gold-doll {
+      animation: dollSlide 2.6s linear infinite;
+    }
+    .cobweb {
+      transform-origin: 575px 98px;
+      animation: wobble 3.2s ease-in-out infinite;
+    }
+    .ladder-climber {
+      transition: transform 0.9s cubic-bezier(0.34, 1.4, 0.64, 1);
+    }
+    .mode-retake .ladder-climber {
+      transform: translate(-158px, -48px);
+    }
+    .ladder-glow {
+      opacity: 0.28;
+      transition: opacity 0.4s ease;
+    }
+    .mode-retake .ladder-glow {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./issue-04.html">← 上一个问题</a>
+      <span class="page-progress">第 5 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-06.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-gap">阶段错位</span>
+        <span class="tag-badge tag-ok">认清现状省开发</span>
+      </div>
+      <h1 class="story-title">店里只有 1 款高标准爆款，门外 70% 阿姨其实等不到单</h1>
+      <p class="story-lead">
+        考试排在前 30% 的阿姨进屋做精品爆款，剩下的 70% 我们在门外说「等有简单一点的单就叫你」。可是一期只卖 1 款高标准爆款，门外那扇“简单单小门”根本不开呀！
+      </p>
+
+      <section class="stage-box mode-wait" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 305" aria-label="前30%忙碌房间与后70%空等板凳动画">
+          <rect x="0" y="0" width="720" height="305" rx="14" fill="#fffdf8" />
+
+          <!-- 左房间：前 30% 精品单忙碌室 -->
+          <g>
+            <rect x="24" y="24" width="318" height="256" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="3" />
+            <rect x="44" y="38" width="166" height="32" rx="16" fill="#f2a93b" stroke="#24304a" stroke-width="2" />
+            <text x="127" y="59" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">前 30% · 高标准爆款屋</text>
+
+            <!-- 源源不断的金色爆款玩偶 -->
+            <line x1="54" y1="156" x2="310" y2="156" stroke="#24304a" stroke-width="3" stroke-dasharray="8 6" />
+            <g class="gold-doll">
+              <circle cx="80" cy="134" r="20" fill="#e86f51" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="74" cy="131" r="2.5" fill="#ffffff" />
+              <circle cx="86" cy="131" r="2.5" fill="#ffffff" />
+              <text x="80" y="106" text-anchor="middle" font-size="12" font-weight="800" fill="#b0670a">精品单</text>
+            </g>
+            <g class="gold-doll" style="animation-delay: 1.3s;">
+              <circle cx="80" cy="134" r="20" fill="#25967e" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="74" cy="131" r="2.5" fill="#ffffff" />
+              <circle cx="86" cy="131" r="2.5" fill="#ffffff" />
+              <text x="80" y="106" text-anchor="middle" font-size="12" font-weight="800" fill="#b0670a">精品单</text>
+            </g>
+            <text x="182" y="242" text-anchor="middle" font-size="15" font-weight="800" fill="#24304a">订单满满，忙着钩爆款！</text>
+          </g>
+
+          <!-- 右房间：后 70% 等候板凳屋 -->
+          <g>
+            <rect x="378" y="24" width="318" height="256" rx="18" fill="#f3f5fa" stroke="#24304a" stroke-width="3" />
+            <rect x="398" y="38" width="174" height="32" rx="16" fill="#ebf2ff" stroke="#3d6cb9" stroke-width="2" />
+            <text x="485" y="59" text-anchor="middle" font-size="14" font-weight="800" fill="#3d6cb9">后 70% · 等候小板凳</text>
+
+            <!-- 挂着蜘蛛网的「低门槛简单单」门 -->
+            <rect x="572" y="88" width="96" height="106" rx="10" fill="#e5e9f2" stroke="#7c879f" stroke-width="2.5" />
+            <text x="620" y="132" text-anchor="middle" font-size="13" font-weight="800" fill="#7c879f">简单款小门</text>
+            <text x="620" y="152" text-anchor="middle" font-size="12" font-weight="700" fill="#d94a58">一期 0 单</text>
+            <!-- 蜘蛛网 -->
+            <g class="cobweb">
+              <path d="M 572 90 L 608 90 M 572 90 L 600 116 M 572 90 L 572 126" stroke="#7c879f" stroke-width="1.5" />
+              <path d="M 588 90 Q 584 102 572 106 M 600 90 Q 594 108 572 118" fill="none" stroke="#7c879f" stroke-width="1.5" />
+            </g>
+
+            <!-- 板凳 -->
+            <rect x="404" y="204" width="144" height="14" rx="5" fill="#d8b98a" stroke="#24304a" stroke-width="2.5" />
+            <!-- 坐着等单的阿姨 -->
+            <g class="ladder-climber">
+              <circle cx="446" cy="176" r="19" fill="#ffe1d6" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="440" cy="174" r="2.3" fill="#24304a" />
+              <circle cx="452" cy="174" r="2.3" fill="#24304a" />
+              <path d="M 441 183 L 451 183" stroke="#24304a" stroke-width="2" />
+            </g>
+            <circle cx="508" cy="176" r="19" fill="#ffe1d6" stroke="#24304a" stroke-width="2.5" />
+            <circle cx="502" cy="174" r="2.3" fill="#24304a" />
+            <circle cx="514" cy="174" r="2.3" fill="#24304a" />
+            <path d="M 503 183 L 513 183" stroke="#24304a" stroke-width="2" />
+
+            <text x="536" y="252" text-anchor="middle" font-size="14" font-weight="700" fill="#53607c">如果只卖 1 款精品，这里会一直空等</text>
+          </g>
+
+          <!-- 跨墙的“重考提分小梯子” -->
+          <g class="ladder-glow">
+            <rect x="314" y="102" width="92" height="32" rx="16" fill="#25967e" stroke="#24304a" stroke-width="2.5" />
+            <text x="360" y="123" text-anchor="middle" font-size="13" font-weight="800" fill="#ffffff">重考提分 →</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnWait" type="button">现状：坐在门外等根本不存在的“简单单”</button>
+          <button class="stage-btn" id="btnRetake" type="button">更诚实的一期做法：主推「重考提分进屋」</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          一期主推 1 至 2 个高品控大爆款（意图 #02），并没有低端简单款。如果为“多级品质派单”提前写一堆代码，阶段 1 根本用不上。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>两条好思路碰在了一起</h2>
+          <p>一边想一期只推 1 个高标准爆款省成本（#02），另一边又希望后 70% 阿姨能接品质要求低一点的单（#07/#08）。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>没有低端单，代码就会白写</h2>
+          <p>只要一期不单独研发便宜低门槛款式，后 70% 阿姨实际上只能干等，或者通过重新答题与传新作品提分升级。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>一期只做留档与重考，二期再做多品级</h2>
+          <p>阶段 1 不写复杂的多品质分级派单引擎，只给后 70% 留好档案、开放「练习后重考提分」；等以后真的有低门槛产品线再开闸。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：一期先别给“不存在的低端单”建复杂分配机器，让门外的阿姨安心留档、练好手艺随时重考升级就够了。
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-05" data-placeholder="写下你的想法：一期后 70% 阿姨只保留留档加开放重考提分，还是打算同步做低门槛基础款？"></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应 <code>docs/01-项目意图.md</code> #02（单爆款低成本）与 #07/#08（分位储备与低门槛订单匹配）之间的阶段错位。</li>
+          <li>结论：<code>recruitFunnel</code> 保留 <code>wait_tier</code> 与 <code>retakeCount</code> 字段即可，不在阶段 1 开发“多品质等级订单匹配引擎”。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./issue-04.html">← 上一个：第一天东西塞太多</a>
+        <a class="nav-pill" href="./issue-06.html">看问题 6：两个悬空的魔法桥墩 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const btnWait = document.getElementById("btnWait");
+    const btnRetake = document.getElementById("btnRetake");
+    const caption = document.getElementById("caption");
+
+    function setRetake(on) {
+      stage.classList.toggle("mode-retake", on);
+      btnWait.classList.toggle("active", !on);
+      btnRetake.classList.toggle("active", on);
+      caption.textContent = on
+        ? "清晰了！一期只给后 70% 留档 + 开放重考提分通道，手艺进步了随时能爬梯子进屋；多品质派单等二期真有低门槛款再做。"
+        : "一期主推 1 至 2 个高品控大爆款（意图 #02），并没有低端简单款。如果为“多级品质派单”提前写一堆代码，阶段 1 根本用不上。";
+    }
+    btnWait.addEventListener("click", () => setRetake(false));
+    btnRetake.addEventListener("click", () => setRetake(true));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>

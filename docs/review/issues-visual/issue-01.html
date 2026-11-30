@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>问题 1 · 小玩偶被退回或弄丢了，钱和玩偶去哪？</title>
+  <link rel="stylesheet" href="./storybook.css" />
+  <style>
+    .parcel-return {
+      transition: transform 0.9s cubic-bezier(0.34, 1.4, 0.64, 1), opacity 0.5s ease;
+    }
+    .mode-return .parcel-return {
+      transform: translate(0px, 0px);
+      opacity: 1;
+    }
+    .mode-lost .parcel-return {
+      transform: translate(115px, -20px) scale(0.45) rotate(22deg);
+      opacity: 0.15;
+    }
+    .lost-cloud {
+      opacity: 0;
+      transition: opacity 0.45s ease;
+    }
+    .mode-lost .lost-cloud {
+      opacity: 1;
+    }
+    .return-arrow {
+      opacity: 1;
+      transition: opacity 0.4s ease;
+    }
+    .mode-lost .return-arrow {
+      opacity: 0.12;
+    }
+    @keyframes parcelBounce {
+      0%, 100% { transform: translate(0px, 0px); }
+      50% { transform: translate(-18px, -16px); }
+    }
+    .mode-return .parcel-bob {
+      animation: parcelBounce 2.2s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <nav class="top-nav">
+      <a class="nav-pill" href="./index.html">← 返回目录</a>
+      <span class="page-progress">第 1 / 9 个问题</span>
+      <a class="nav-pill" href="./issue-02.html">下一个问题 →</a>
+    </nav>
+
+    <article class="book-card">
+      <div class="badge-row">
+        <span class="tag-badge tag-focus">重点待定 F-1</span>
+        <span class="tag-badge tag-gap">规则打架</span>
+      </div>
+      <h1 class="story-title">小玩偶被退回或弄丢了，钱和玩偶去哪？</h1>
+      <p class="story-lead">
+        阿姨认认真真钩好一只小玩偶寄出去了。如果买家 7 天内不想要退回来，或者快递叔叔路上弄丢了，现在三本规矩书写的答案互相打架。
+      </p>
+
+      <section class="stage-box mode-return" id="stage">
+        <svg class="stage-svg" viewBox="0 0 720 310" aria-label="退货与丢件去向动画">
+          <rect x="0" y="0" width="720" height="310" rx="14" fill="#fffdf8" />
+
+          <!-- 阿姨的家 -->
+          <g transform="translate(34, 96)">
+            <polygon points="56,0 0,44 112,44" fill="#e86f51" stroke="#24304a" stroke-width="3" stroke-linejoin="round" />
+            <rect x="14" y="44" width="84" height="72" rx="10" fill="#ffffff" stroke="#24304a" stroke-width="3" />
+            <circle cx="56" cy="78" r="18" fill="#ffe1d6" stroke="#24304a" stroke-width="2.5" />
+            <circle cx="50" cy="76" r="2.5" fill="#24304a" />
+            <circle cx="62" cy="76" r="2.5" fill="#24304a" />
+            <path d="M 50 84 Q 56 89 62 84" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+            <text x="56" y="138" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">阿姨的家</text>
+            <rect x="-2" y="148" width="116" height="30" rx="15" fill="#fff6e0" stroke="#24304a" stroke-width="2" />
+            <text id="auntieBadge" x="56" y="168" text-anchor="middle" font-size="13" font-weight="800" fill="#b0670a">工钱：给还是不给？</text>
+          </g>
+
+          <!-- 中间没有仓库的虚线空屋 -->
+          <g transform="translate(296, 26)">
+            <rect x="0" y="0" width="128" height="92" rx="14" fill="#fdecef" stroke="#d94a58" stroke-width="2.5" stroke-dasharray="7 6" />
+            <text x="64" y="34" text-anchor="middle" font-size="15" font-weight="800" fill="#d94a58">平台没有仓库</text>
+            <text x="64" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">退回来的玩偶</text>
+            <text x="64" y="78" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">寄到谁家去？</text>
+          </g>
+
+          <!-- 退款小猪存钱罐 -->
+          <g transform="translate(296, 186)">
+            <rect x="0" y="0" width="128" height="82" rx="16" fill="#e6f7f3" stroke="#25967e" stroke-width="2.5" />
+            <circle cx="32" cy="40" r="18" fill="#f2a93b" stroke="#24304a" stroke-width="2.5" />
+            <text x="32" y="46" text-anchor="middle" font-size="17" font-weight="800" fill="#24304a">¥</text>
+            <text x="86" y="36" text-anchor="middle" font-size="14" font-weight="800" fill="#24304a">退款池</text>
+            <text x="86" y="58" text-anchor="middle" font-size="12" font-weight="700" fill="#25967e">定价里已预留</text>
+          </g>
+
+          <!-- 买家的家 -->
+          <g transform="translate(566, 96)">
+            <polygon points="56,0 0,44 112,44" fill="#3d6cb9" stroke="#24304a" stroke-width="3" stroke-linejoin="round" />
+            <rect x="14" y="44" width="84" height="72" rx="10" fill="#ffffff" stroke="#24304a" stroke-width="3" />
+            <circle cx="56" cy="78" r="18" fill="#ebf2ff" stroke="#24304a" stroke-width="2.5" />
+            <circle cx="50" cy="76" r="2.5" fill="#24304a" />
+            <circle cx="62" cy="76" r="2.5" fill="#24304a" />
+            <path d="M 50 85 Q 56 81 62 85" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+            <text x="56" y="138" text-anchor="middle" font-size="16" font-weight="800" fill="#24304a">买家的家</text>
+            <rect x="4" y="148" width="104" height="30" rx="15" fill="#ebf2ff" stroke="#24304a" stroke-width="2" />
+            <text id="buyerBadge" x="56" y="168" text-anchor="middle" font-size="13" font-weight="800" fill="#3d6cb9">7 天退回玩偶</text>
+          </g>
+
+          <!-- 退回虚线箭头 -->
+          <path class="return-arrow" d="M 560 130 Q 470 72 430 72" fill="none" stroke="#d94a58" stroke-width="3.5" stroke-dasharray="8 6" stroke-linecap="round" />
+
+          <!-- 飞舞的小包裹 -->
+          <g transform="translate(465, 118)">
+            <g class="parcel-return">
+              <g class="parcel-bob">
+                <rect x="0" y="0" width="58" height="46" rx="10" fill="#f2a93b" stroke="#24304a" stroke-width="3" />
+                <line x1="0" y1="22" x2="58" y2="22" stroke="#24304a" stroke-width="2.5" />
+                <line x1="29" y1="0" x2="29" y2="46" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="52" cy="-4" r="13" fill="#d94a58" stroke="#24304a" stroke-width="2" />
+                <text x="52" y="1" text-anchor="middle" font-size="15" font-weight="800" fill="#ffffff">?</text>
+              </g>
+            </g>
+          </g>
+
+          <!-- 丢件烟雾云 -->
+          <g class="lost-cloud" transform="translate(455, 108)">
+            <ellipse cx="42" cy="34" rx="44" ry="24" fill="#ebe7df" stroke="#7c879f" stroke-width="2.5" stroke-dasharray="5 5" />
+            <text x="42" y="39" text-anchor="middle" font-size="15" font-weight="800" fill="#53607c">噗，弄丢了！</text>
+          </g>
+        </svg>
+
+        <div class="stage-controls">
+          <button class="stage-btn active" id="btnReturn" type="button">情况 A：买家 7 天不喜欢退货</button>
+          <button class="stage-btn" id="btnLost" type="button">情况 B：快递路上弄丢了</button>
+        </div>
+        <div class="stage-caption" id="caption">
+          现在三处打架：律师合同说「不能扣阿姨工钱」，电脑代码却扣成了 0 元，而且平台没有仓库，退回来的玩偶不知道寄去哪。
+        </div>
+      </section>
+
+      <section class="comic-grid">
+        <div class="comic-panel step-what">
+          <span class="comic-step-num">第 1 格 · 怎么发生的</span>
+          <h2>买常规款可以 7 天退货</h2>
+          <p>只要买家没选绣名字定制，法律规定买家收到 7 天内不想要，可以把完好无损的玩偶退回来。</p>
+        </div>
+        <div class="comic-panel step-stuck">
+          <span class="comic-step-num">第 2 格 · 卡在哪了</span>
+          <h2>三本规矩书互相打架</h2>
+          <p>律师合同说照给阿姨工钱；旧代码却把阿姨工钱扣成 0；快递丢了旧代码又不等快递赔就先结钱；退回来的玩偶还没写寄谁家。</p>
+        </div>
+        <div class="comic-panel step-fix">
+          <span class="comic-step-num">第 3 格 · 怎么解最省心</span>
+          <h2>用退款池兜底，退货寄收件点</h2>
+          <p>定价里其实已经留了「退款资金池」。后续专题敲定：无质量问题退货用退款池照付阿姨，退货寄回老板指定地址攒批处理，不建重型仓库。</p>
+        </div>
+      </section>
+
+      <div class="kid-summary">
+        一句话记住：买偶人合法退货或快递弄丢时，必须提前写死「退回来的玩偶寄去哪」和「阿姨的工钱从哪笔钱里出」。
+      </div>
+
+      <section id="issueNoteMount" data-issue="issue-01" data-placeholder="写下你对 7 天退货与丢件的决定，比如：退货寄到哪里、工钱是否从退款池出..."></section>
+
+      <details class="adult-note">
+        <summary>展开：给大人的项目对照卡（关联文件与条款）</summary>
+        <ul>
+          <li>对应重点待讨论项：<code>docs/05-待办与风险.md</code> §0 <code>F-1</code>，以及 <code>docs/01-项目意图.md</code> 暂缓项（原 #28）与删除项（原 #27）。</li>
+          <li>现存代码冲突：<code>packages/cloud/src/services/buyerMall.ts</code> 对 <code>buyer_return_7d</code> 写死 <code>forfeit_craft_only</code>（0 工价），与 <code>docs/research/outbound/三份协议起草需求清单-2026-11-27.md</code> 第 24 行「无质量问题不得倒扣工费」矛盾；对 <code>logistics_loss</code> 又在理赔前无条件全额计提工价。</li>
+        </ul>
+      </details>
+
+      <nav class="bottom-nav">
+        <a class="nav-pill" href="./index.html">← 回到 9 问题目录</a>
+        <a class="nav-pill" href="./issue-02.html">看问题 2：小粉丝看照片腻了怎么办 →</a>
+      </nav>
+    </article>
+  </main>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const btnReturn = document.getElementById("btnReturn");
+    const btnLost = document.getElementById("btnLost");
+    const caption = document.getElementById("caption");
+    const auntieBadge = document.getElementById("auntieBadge");
+    const buyerBadge = document.getElementById("buyerBadge");
+
+    function setMode(mode) {
+      stage.classList.remove("mode-return", "mode-lost");
+      stage.classList.add(mode === "return" ? "mode-return" : "mode-lost");
+      btnReturn.classList.toggle("active", mode === "return");
+      btnLost.classList.toggle("active", mode === "lost");
+      if (mode === "return") {
+        auntieBadge.textContent = "工钱：合同给、代码扣0";
+        buyerBadge.textContent = "7 天退回玩偶";
+        caption.textContent = "现在三处打架：律师合同说「不能扣阿姨工钱」，电脑代码却扣成了 0 元，而且平台没有仓库，退回来的玩偶不知道寄去哪。";
+      } else {
+        auntieBadge.textContent = "工钱：不等理赔先给？";
+        buyerBadge.textContent = "没收到要退款";
+        caption.textContent = "快递路上弄丢了：买家要退款，现在代码在快递还没理赔前就直接给阿姨全额结钱，以后丢件多了谁扛账还没定。";
+      }
+    }
+    btnReturn.addEventListener("click", () => setMode("return"));
+    btnLost.addEventListener("click", () => setMode("lost"));
+  </script>
+  <script src="./notes.js"></script>
+</body>
+</html>
