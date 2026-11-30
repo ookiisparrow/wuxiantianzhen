@@ -22,7 +22,12 @@ function postLocalDev<T>(
         resolve((res?.data ?? {}) as CloudApiResult<T>);
       },
       fail(err: any) {
-        reject(new Error(err?.errMsg || "无法连接本机联调服务，请先运行 npm run dev"));
+        const rawMsg = String(err?.errMsg || "");
+        if (rawMsg.includes("url not in domain list")) {
+          reject(new Error("手机预览请先点右上角「···」选「打开调试」，重启后即可连上电脑联调服务"));
+          return;
+        }
+        reject(new Error(rawMsg || "无法连接本机联调服务，请确认手机和电脑在同一 Wi-Fi 并已运行 npm run dev"));
       },
     });
   });

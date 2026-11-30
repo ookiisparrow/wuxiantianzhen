@@ -10,15 +10,24 @@ function isWeChatDevelopEnv(): boolean {
   }
 }
 
+function isWeChatDevToolsSimulator(): boolean {
+  try {
+    const platform = wx?.getDeviceInfo?.()?.platform || wx?.getSystemInfoSync?.()?.platform;
+    return !platform || platform === "devtools";
+  } catch {
+    return true;
+  }
+}
+
 App({
   globalData: {
-    cloudEnvId: "", // Leave empty to bind default CloudBase env configured in WeChat DevTools
-    // Local Mac full-stack dev switch (`npm run dev`). Only activated automatically in WeChat DevTools (`envVersion === "develop"`).
+    cloudEnvId: "",
     localDev: {
       enabled: false,
       apiUrl: "http://127.0.0.1:3880/wxtz-api",
       devOrigin: "http://127.0.0.1:3880",
-      openid: "oid_w_live_01", // Seeded primary weaver WV-JZH-001; switch to oid_w_mp_02 or oid_w_cand_01
+      lanOrigin: "http://192.168.8.156:3880",
+      openid: "oid_w_live_01",
     },
     buyerCashierAppId: "wxtz-mp-buyer-placeholder",
     subscribeTemplates: {
@@ -31,6 +40,11 @@ App({
 
   onLaunch() {
     this.globalData.localDev.enabled = isWeChatDevelopEnv();
+    if (this.globalData.localDev.enabled && !isWeChatDevToolsSimulator() && this.globalData.localDev.lanOrigin) {
+      const origin = this.globalData.localDev.lanOrigin;
+      this.globalData.localDev.devOrigin = origin;
+      this.globalData.localDev.apiUrl = `${origin}/wxtz-api`;
+    }
     if (!this.globalData.localDev.enabled && wx.cloud) {
       wx.cloud.init({
         traceUser: true,
