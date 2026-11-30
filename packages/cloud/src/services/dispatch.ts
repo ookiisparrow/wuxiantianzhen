@@ -401,7 +401,7 @@ export async function respondDispatchOffer(
   if (!pkg.isReadyStockReuse) {
     const existingQueue = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
       assignedWeaverId: params.weaverId,
-      status: { $in: ["making", "photo_review", "awaiting_seal"] },
+      status: "making",
     });
     nextSeq = existingQueue.reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0) + 1;
   }

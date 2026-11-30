@@ -475,6 +475,7 @@ document.getElementById("btnApproveWeaver").addEventListener("click", async () =
       contractVersion: document.getElementById("funnelContractVer")?.value.trim() || "v2026.11",
     });
     box.textContent = `🎉 已确认协议 (${res.contractVersion || "v2026.11"}) 签署并正式开通织女 ${res.weaverNo}（零押金 · 初始排产池：${res.pool}）！`;
+    await refreshOverview();
   } catch (err) {
     box.textContent = err.message;
   }

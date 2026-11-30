@@ -18,6 +18,7 @@ import {
 import {
   InMemoryDb,
   activateFanVolunteerAfterExam,
+  adminArbitratePhotoReview,
   bagStickerId,
   castVolunteerVote,
   commitDouyinImport,
@@ -326,6 +327,14 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
     nowUtcMs: dispatchAt + HOUR_MS,
   });
   assert.equal(sub.nextStatus, "photo_review");
+
+  // Once pkg1 enters photo_review, pkg2 immediately promotes to queueSeq=1 so weaver does not wait idle for 2h review
+  const earlyPkg2Pat = await getHeadPatternForWeaver(db, {
+    packageId: pkg2._id,
+    weaverId: approvedWeaver._id,
+    nowUtcMs: dispatchAt + HOUR_MS + 1000,
+  });
+  assert.equal(earlyPkg2Pat.pattern._id, "pat_sasa_01");
 
   const fullAnswers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
   for (const [idx, phone] of ["15000000001", "15000000002"].entries()) {
@@ -732,4 +741,95 @@ test("Mini-Program pool: capacity sellability, anti-self-buy, pre-dispatch insta
   const afterQual = await reconcileWeaverAccount(db, w._id);
   assert.equal(afterQual.ok, true);
   assert.equal(afterQual.computed.payableBalanceFen, 2800); // Untouched! Zero clawback!
+});
+
+test("Submitting pkg1 to photo_review immediately unlocks pkg2 pattern, and QC rejection prioritizes rework back to queueSeq=1", async () => {
+  const db = new InMemoryDb();
+  await seedCatalogAndStyle(db);
+  const t0 = Date.UTC(2026, 10, 24, 2, 0, 0);
+  await db.put(COLLECTIONS.PRODUCTS, {
+    _id: "prod_sasa_mto",
+    skuCode: "TZ-SASA-01",
+    saleType: "made_to_order",
+    title: "天真宝宝·小萨萨",
+    coverFileIds: [],
+    detailFileIds: [],
+    priceFen: asFen(5800),
+    buyerShipFeeFen: ZERO_FEN,
+    etaText: "3-5天",
+    sortOrder: 1,
+    isOnSale: true,
+    updatedAt: t0,
+  });
+
+  const w = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_qpromo", phone: "13699990001", nowUtcMs: t0 })).user;
+  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, w._id, () => true, (u) => ({
+    ...u,
+    roles: ["weaver"],
+    funnelStage: "approved",
+    pool: "mp",
+    weaverNo: "WV-QPROMO",
+    acceptingOrders: true,
+    dailyCapacityMin: 300,
+    speedFactor: 1,
+    creditScore: 100,
+  }));
+
+  const buyer = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_b_qpromo", phone: "13999990002", nowUtcMs: t0 })).user;
+  await db.put(COLLECTIONS.ADDRESSES, {
+    _id: "addr_b_qpromo",
+    ownerUserId: buyer._id,
+    type: "buyer_recv",
+    contactName: "林买家",
+    contactPhone: "13999990002",
+    province: "浙江省",
+    city: "杭州市",
+    district: "西湖区",
+    detail: "文三路 2 号",
+    isDefault: true,
+    createdAt: t0,
+    updatedAt: t0,
+  });
+
+  const pkgIds: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const o = await createMpBuyerOrder(db, {
+      buyerUserId: buyer._id,
+      productId: "prod_sasa_mto",
+      receiverAddrId: "addr_b_qpromo",
+      mchId: "MCH_SOLE_PROP_01",
+      nowUtcMs: t0 + i * 1000,
+    });
+    const wh = await handleWxPaySuccessWebhook(db, { orderId: o.order._id, wxTransactionId: `WX_QP_${i}`, nowUtcMs: t0 + i * 1000 + 100 });
+    await dispatchPoolTick(db, { nowUtcMs: t0 + i * 1000 + 200 });
+    await respondDispatchOffer(db, { packageId: wh.packageId, weaverId: w._id, action: "accept", nowUtcMs: t0 + i * 1000 + 300 });
+    pkgIds.push(wh.packageId);
+  }
+  const [pkg1Id, pkg2Id] = pkgIds as [string, string];
+
+  // Before submit: pkg2 is locked at queueSeq=2
+  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2Id, weaverId: w._id, nowUtcMs: t0 + 5000 }), /head-of-queue/);
+
+  // Submit pkg1 -> photo_review: pkg2 immediately promotes to queueSeq=1 and unlocks pattern
+  const sub = await submitFinishedWork(db, {
+    packageId: pkg1Id,
+    weaverId: w._id,
+    photoSlots: { frontOnScaleCard: "f_qp_1", sidePlumpness: "f_qp_2" },
+    imageHashes: ["h_qp_1", "h_qp_2"],
+    nowUtcMs: t0 + 6000,
+  });
+  const pkg2Pat = await getHeadPatternForWeaver(db, { packageId: pkg2Id, weaverId: w._id, nowUtcMs: t0 + 7000 });
+  assert.equal(pkg2Pat.pattern._id, "pat_sasa_01");
+
+  // Escalate & reject pkg1 -> rework jumps back to queueSeq=1, shifting pkg2 back to queueSeq=2
+  await sweepPhotoReviewSla(db, t0 + 3 * HOUR_MS);
+  await adminArbitratePhotoReview(db, { reviewId: sub.reviewId!, adminUserId: "usr_admin", approve: false, nowUtcMs: t0 + 3 * HOUR_MS + 1000 });
+
+  const pkg1AfterReject = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg1Id);
+  const pkg2AfterReject = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg2Id);
+  assert.equal(pkg1AfterReject?.status, "making");
+  assert.equal(pkg1AfterReject?.queueSeq, 1);
+  assert.equal(pkg2AfterReject?.queueSeq, 2);
+  const reworkPat = await getHeadPatternForWeaver(db, { packageId: pkg1Id, weaverId: w._id, nowUtcMs: t0 + 3 * HOUR_MS + 2000 });
+  assert.equal(reworkPat.pattern._id, "pat_sasa_01");
 });

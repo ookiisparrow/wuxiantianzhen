@@ -260,7 +260,7 @@ export async function submitFinishedWork(
   };
   await db.insert(COLLECTIONS.PHOTO_REVIEWS, reviewDoc);
 
-  await transitionStatus(
+  const trReview = await transitionStatus(
     db,
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
@@ -268,9 +268,12 @@ export async function submitFinishedWork(
     "making",
     "photo_review",
     pkg.version,
-    () => ({ lastProgressAt: now }),
+    () => ({ queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }),
     now,
   );
+  if (trReview.moved) {
+    await compactWeaverQueue(db, params.weaverId, now);
+  }
 
   return { nextStatus: "photo_review", reviewId: revId, duplicateFlagged: duplicateFlag };
 }
@@ -594,7 +597,7 @@ async function applyShipmentQcDecision(
 ): Promise<void> {
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
   if (!pkg || pkg.status !== "photo_review") return;
-  await transitionStatus(
+  const tr = await transitionStatus(
     db,
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
@@ -602,9 +605,13 @@ async function applyShipmentQcDecision(
     "photo_review",
     approved ? "awaiting_seal" : "making",
     pkg.version,
-    () => ({ lastProgressAt: nowUtcMs }),
+    () => (approved ? { lastProgressAt: nowUtcMs } : { queueSeq: 0, stallPromptedAt: undefined, lastProgressAt: nowUtcMs }),
     nowUtcMs,
   );
+  if (tr.moved && !approved && pkg.assignedWeaverId) {
+    // Rejected rework jumps back to head of making queue (queueSeq=1) so weaver can view pattern immediately
+    await compactWeaverQueue(db, pkg.assignedWeaverId, nowUtcMs);
+  }
 }
 
 /**

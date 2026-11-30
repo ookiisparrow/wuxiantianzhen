@@ -2,15 +2,16 @@ import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 /**
- * Re-sequences a weaver's active queue (`making` / `photo_review` / `awaiting_seal`)
- * so the oldest remaining package always holds `queueSeq === 1` (unlocking its pattern).
+ * Re-sequences a weaver's active making queue (`making`) so the oldest remaining
+ * making package always holds `queueSeq === 1` (unlocking its pattern).
+ * Packages already submitted to `photo_review` or `awaiting_seal` do not block the next making order.
  */
 export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtcMs: number): Promise<void> {
   const remaining = await db.findWhere<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
     {
       assignedWeaverId: weaverId,
-      status: { $in: ["making", "photo_review", "awaiting_seal"] },
+      status: "making",
     },
     (p) => p.queueSeq !== undefined,
   );
