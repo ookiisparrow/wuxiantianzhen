@@ -91,6 +91,54 @@ export async function ensureWeaverLoggedIn(phone?: string, nickname?: string): P
   });
 }
 
+export function isWeaverLocalDev(): boolean {
+  const localDev = typeof getApp === "function" ? getApp()?.globalData?.localDev : undefined;
+  return Boolean(localDev?.enabled);
+}
+
+export function getWeaverLocalOpenid(): string {
+  const localDev = typeof getApp === "function" ? getApp()?.globalData?.localDev : undefined;
+  return String(localDev?.openid || "oid_w_live_01");
+}
+
+export function switchWeaverLocalOpenid(openid: string): void {
+  const app = typeof getApp === "function" ? getApp() : null;
+  if (app?.globalData?.localDev) {
+    app.globalData.localDev.openid = openid;
+  }
+}
+
+/**
+ * Uploads an image via local dev server (`/__dev/upload`) in WeChat DevTools `localDev` mode,
+ * or via `wx.cloud.uploadFile` in CloudBase production.
+ */
+export async function uploadWeaverImage(filePath: string, cloudPath: string): Promise<string> {
+  const localDev = typeof getApp === "function" ? getApp()?.globalData?.localDev : undefined;
+  if (localDev?.enabled && (localDev.devOrigin || localDev.apiUrl)) {
+    const devOrigin = localDev.devOrigin || String(localDev.apiUrl).replace(/\/wxtz-api\/?$/, "");
+    let base64 = "";
+    try {
+      const fsm = wx.getFileSystemManager?.();
+      if (fsm && filePath) {
+        base64 = String(fsm.readFileSync(filePath, "base64") || "");
+      }
+    } catch {
+      base64 = "";
+    }
+    const res = await postLocalDev<{ fileID?: string }>(`${devOrigin}/__dev/upload`, {
+      fileName: cloudPath.split("/").pop() || "photo.jpg",
+      base64,
+    });
+    const fileID = (res as any)?.fileID || (res as any)?.data?.fileID;
+    if (!res.ok || !fileID) {
+      throw new Error(res.message || "本地图片上传失败");
+    }
+    return String(fileID);
+  }
+  const up = await wx.cloud.uploadFile({ cloudPath, filePath });
+  return String(up.fileID);
+}
+
 export function fenToYuanText(fen: number | undefined | null): string {
   const n = typeof fen === "number" && Number.isFinite(fen) ? fen : 0;
   return (n / 100).toFixed(2);

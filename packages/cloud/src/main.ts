@@ -1,9 +1,18 @@
-import { createMockExternalPorts, type ExternalPorts } from "./ports/index.ts";
+import { ERROR_CODES } from "@wxtz/shared";
+import {
+  createKuaidi100LogisticsPort,
+  createMockExternalPorts,
+  formatKuaidi100Ack,
+  loadKuaidi100ConfigFromEnv,
+  parseKuaidi100FormBody,
+  type ExternalPorts,
+} from "./ports/index.ts";
 import { dispatchCloudAction, type ApiResponse, type WebhookSecretsConfig } from "./runtime/router.ts";
 import { WxCloudDbAdapter, type WxCloudDatabase } from "./runtime/wxCloudAdapter.ts";
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
+  httpMethod?: never;
   action?: string;
   payload?: Record<string, unknown>;
   app?: MiniProgramApp;
@@ -12,6 +21,27 @@ export interface CloudBaseEvent {
   Type?: string;
   TriggerName?: string;
   Time?: string;
+}
+
+export interface CloudBaseHttpEvent {
+  httpMethod: string;
+  path: string;
+  headers?: Record<string, string | undefined>;
+  queryStringParameters?: Record<string, string | undefined>;
+  body?: string;
+  isBase64Encoded?: boolean;
+}
+
+export interface CloudBaseHttpResponse {
+  isBase64Encoded: false;
+  statusCode: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export interface CloudMainHandler {
+  (event: CloudBaseEvent): Promise<ApiResponse>;
+  (event: CloudBaseHttpEvent): Promise<CloudBaseHttpResponse>;
 }
 
 export interface CloudBaseSdkLike {
@@ -33,49 +63,140 @@ const TIMER_TRIGGER_TO_ACTION: Record<string, string> = {
 /**
  * Factory creating the CloudBase `exports.main` handler without hardcoding any `envId` or `appid`.
  * Server-verified `wxCtx.APPID` and `wxCtx.UNIONID` always override untrusted client fields.
+ * Auto-wires the real Kuaidi100 HTTP LogisticsPort when `WXTZ_KD100_*` env vars are configured.
  */
 export function createCloudMainHandler(deps: {
   wxCloud: CloudBaseSdkLike;
   ports?: ExternalPorts;
   adminJwtSecret?: string;
+  bankCryptoSecret?: string;
   webhookSecrets?: WebhookSecretsConfig;
   wxpayMchId?: string;
   appByAppId?: Record<string, MiniProgramApp>;
-}) {
+  env?: Readonly<Record<string, string | undefined>>;
+  fetchImpl?: typeof fetch;
+}): CloudMainHandler {
+  const env = deps.env ?? process.env;
   deps.wxCloud.init({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV });
   const db = new WxCloudDbAdapter(deps.wxCloud.database({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV }));
-  const ports = deps.ports ?? createMockExternalPorts();
 
-  return async function main(event: CloudBaseEvent): Promise<ApiResponse> {
+  const kdConfig = deps.ports ? null : loadKuaidi100ConfigFromEnv(env);
+  let ports: ExternalPorts;
+  if (deps.ports) {
+    ports = deps.ports;
+  } else {
+    const defaults = createMockExternalPorts();
+    if (kdConfig) {
+      defaults.logistics = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
+    }
+    ports = defaults;
+  }
+
+  const main = async function main(
+    event: CloudBaseEvent | CloudBaseHttpEvent,
+  ): Promise<ApiResponse | CloudBaseHttpResponse> {
     const wxCtx = deps.wxCloud.getWXContext() ?? {};
-    const isRealTimer = !wxCtx.OPENID && event?.Type === "Timer" && Boolean(event.TriggerName);
+    const adminJwtSecret = deps.adminJwtSecret ?? env.WXTZ_ADMIN_JWT_SECRET ?? "";
+    const bankCryptoSecret = deps.bankCryptoSecret ?? env.WXTZ_BANK_CRYPTO_KEY;
+    const wxpayMchId = deps.wxpayMchId ?? env.WXTZ_WXPAY_MCH_ID;
+    const kdSalt = kdConfig?.webhookSalt ?? env.WXTZ_KD100_SALT;
+    const webhookSecrets: WebhookSecretsConfig | undefined =
+      deps.webhookSecrets ??
+      (env.WXTZ_WXPAY_PLATFORM_PUB_PEM || env.WXTZ_WXPAY_API_V3_KEY || kdSalt
+        ? {
+            wxpayPlatformPublicKeyPem: env.WXTZ_WXPAY_PLATFORM_PUB_PEM,
+            wxpayApiV3Key: env.WXTZ_WXPAY_API_V3_KEY,
+            kuaidi100Salt: kdSalt,
+          }
+        : undefined);
+
+    // Handle raw CloudBase HTTP trigger callbacks (e.g., Kuaidi100 form-urlencoded POST /webhook/kuaidi100)
+    const maybeHttp = event as Partial<CloudBaseHttpEvent>;
+    const maybeRpc = event as Partial<CloudBaseEvent>;
+    if (
+      !wxCtx.OPENID &&
+      typeof maybeHttp?.httpMethod === "string" &&
+      typeof maybeHttp?.path === "string" &&
+      !maybeRpc?.action
+    ) {
+      const cleanPath = maybeHttp.path.split("?")[0]!.replace(/\/+$/, "");
+      if (
+        maybeHttp.httpMethod.toUpperCase() === "POST" &&
+        (cleanPath === "/webhook/kuaidi100" || cleanPath.endsWith("/webhook/kuaidi100"))
+      ) {
+        const rawBody = maybeHttp.isBase64Encoded
+          ? Buffer.from(maybeHttp.body ?? "", "base64").toString("utf8")
+          : String(maybeHttp.body ?? "");
+        const form = parseKuaidi100FormBody(rawBody);
+        const paramRaw = form.paramRaw || maybeHttp.queryStringParameters?.param || "";
+        const sign = form.sign || maybeHttp.queryStringParameters?.sign || "";
+
+        const apiRes = await dispatchCloudAction(
+          {
+            db,
+            ports,
+            invocationSource: "http_gateway",
+            adminJwtSecret,
+            webhookSecrets,
+            wxpayMchId,
+          },
+          "webhook.kuaidi100",
+          { paramRaw, sign },
+        );
+
+        if (apiRes.ok) {
+          return {
+            isBase64Encoded: false,
+            statusCode: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify(formatKuaidi100Ack(true, "成功", "200")),
+          };
+        }
+
+        const statusCode =
+          apiRes.code === ERROR_CODES.FORBIDDEN
+            ? 403
+            : apiRes.code === ERROR_CODES.VALIDATION_ERROR
+              ? 400
+              : apiRes.code === ERROR_CODES.NOT_FOUND
+                ? 404
+                : 500;
+        return {
+          isBase64Encoded: false,
+          statusCode,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify(formatKuaidi100Ack(false, apiRes.message, String(statusCode))),
+        };
+      }
+
+      return {
+        isBase64Encoded: false,
+        statusCode: 404,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({
+          ok: false,
+          code: ERROR_CODES.NOT_FOUND,
+          message: `Unsupported HTTP route ${maybeHttp.httpMethod} ${maybeHttp.path}`,
+        }),
+      };
+    }
+
+    const isRealTimer = !wxCtx.OPENID && maybeRpc?.Type === "Timer" && Boolean(maybeRpc.TriggerName);
 
     const resolvedAction = isRealTimer
-      ? (TIMER_TRIGGER_TO_ACTION[event.TriggerName!] ?? `cron.${event.TriggerName}`)
-      : String(event?.action ?? "");
+      ? (TIMER_TRIGGER_TO_ACTION[maybeRpc.TriggerName!] ?? `cron.${maybeRpc.TriggerName}`)
+      : String(maybeRpc?.action ?? "");
 
     // Server-verified APPID strictly takes precedence over client-supplied `event.app`
     const resolvedApp: MiniProgramApp | undefined = wxCtx.APPID
       ? deps.appByAppId?.[wxCtx.APPID]
-      : event?.app;
+      : maybeRpc?.app;
 
     const invocationSource = isRealTimer
       ? "timer"
       : wxCtx.OPENID
         ? "mp_client"
         : "http_gateway";
-
-    const adminJwtSecret = deps.adminJwtSecret ?? process.env.WXTZ_ADMIN_JWT_SECRET ?? "";
-    const wxpayMchId = deps.wxpayMchId ?? process.env.WXTZ_WXPAY_MCH_ID;
-    const webhookSecrets: WebhookSecretsConfig | undefined =
-      deps.webhookSecrets ??
-      (process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM || process.env.WXTZ_WXPAY_API_V3_KEY || process.env.WXTZ_KD100_SALT
-        ? {
-            wxpayPlatformPublicKeyPem: process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM,
-            wxpayApiV3Key: process.env.WXTZ_WXPAY_API_V3_KEY,
-            kuaidi100Salt: process.env.WXTZ_KD100_SALT,
-          }
-        : undefined);
 
     return dispatchCloudAction(
       {
@@ -86,12 +207,15 @@ export function createCloudMainHandler(deps: {
         unionid: wxCtx.UNIONID,
         invocationSource,
         adminJwtSecret,
-        adminToken: event?.adminToken,
+        bankCryptoSecret,
+        adminToken: maybeRpc?.adminToken,
         webhookSecrets,
         wxpayMchId,
       },
       resolvedAction,
-      (event?.payload as Record<string, any>) ?? {},
+      (maybeRpc?.payload as Record<string, any>) ?? {},
     );
   };
+
+  return main as CloudMainHandler;
 }

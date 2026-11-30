@@ -55,18 +55,47 @@ export function createAdminApiClient(opts: AdminClientOptions) {
     }) => invoke("admin.commitDouyinCsv", params),
     arbitratePhotoReview: (params: { reviewId: string; approve: boolean }) =>
       invoke("admin.arbitratePhotoReview", params),
+    funnelPassPortfolio: (params: { userId: string; examSampleCode?: string }) =>
+      invoke("admin.funnelPassPortfolio", params),
+    funnelPassTrialPhotos: (params: { userId: string }) =>
+      invoke("admin.funnelPassTrialPhotos", params),
     funnelSampleInspect: (params: {
       userId: string;
       trackingNo: string;
       passed: boolean;
       shippingModeConfirmed?: "auto_pickup" | "self_dropoff" | "pickup";
     }) => invoke("admin.funnelSampleInspect", params),
+    funnelReleaseWaitCapacity: (params: { userId: string }) =>
+      invoke("admin.funnelReleaseWaitCapacity", params),
     funnelApproveContract: (params: {
       userId: string;
       weaverNo?: string;
       contractVersion?: string;
       dailyCapacityMin?: number;
     }) => invoke("admin.funnelApproveContract", params),
+    shipStarterKit: (params: { userId: string; trackingNo: string; carrier?: string; costFen?: number }) =>
+      invoke("admin.shipStarterKit", params),
+    resolveRefund: (params: { refundId: string; approve: boolean }) =>
+      invoke("admin.resolveRefund", params),
+    recordDouyinReturnAtStation: (params: {
+      packageId: string;
+      advanceRatioBp?: number;
+      advanceFen?: number;
+      reason?: string;
+    }) => invoke("admin.recordDouyinReturnAtStation", params),
+    completeReturnStationResale: (params: {
+      refundId: string;
+      resaleOrderId: string;
+      resalePriceFen?: number;
+    }) => invoke("admin.completeReturnStationResale", params),
+    recordPackageLogisticsLoss: (params: { packageId: string; buyerRefundFen?: number; reason?: string }) =>
+      invoke("admin.recordPackageLogisticsLoss", params),
+    recordCourierClaimRecovery: (params: {
+      refundId: string;
+      claimedFen?: number;
+      claimRefNo?: string;
+      writeOff?: boolean;
+    }) => invoke("admin.recordCourierClaimRecovery", params),
     promoteWeaverPool: (params: { userId: string; pool: "mp" | "live" }) =>
       invoke("admin.promoteWeaverPool", params),
     exportSupplierYarnCsv: (weekKey: string) => invoke("admin.exportSupplierYarnCsv", { weekKey }),

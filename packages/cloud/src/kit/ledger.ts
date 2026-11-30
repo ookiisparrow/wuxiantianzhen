@@ -170,9 +170,11 @@ export async function postLedgerEntry(
 }
 
 /**
- * Accrues weaver earnings upon 7-day post-signoff settlement eligibility (docs/07 §6 #2).
+ * Accrues weaver earnings upon 7-day post-signoff settlement eligibility (docs/07 §6 #3).
+ * `craftFeeFen` is already the weaver's 100% net take-home pure labor fee (pricing breakdown already
+ * absorbed shipping share), so settlement NEVER deducts `weaverShipShareFen` a second time.
  * Pure craft labor (`EXP_CRAFT_COST`), shipping subsidy (`EXP_SHIPPING_PLATFORM`), and BOM material cost
- * (`EXP_MATERIAL_COST`) are strictly separated on distinct expense accounts.
+ * (`EXP_MATERIAL_COST`) remain strictly separated on distinct expense accounts.
  */
 export async function accrueSettledPackage(
   db: DbAdapter,
@@ -180,7 +182,7 @@ export async function accrueSettledPackage(
     packageId: string;
     weaverId: string;
     craftFeeFen: Fen;
-    weaverShipShareFen: Fen;
+    weaverShipShareFen?: Fen;
     yarnPoolAccrualFen: Fen;
     selfShipReimbFen?: Fen;
     nowUtcMs?: number;
@@ -188,13 +190,9 @@ export async function accrueSettledPackage(
 ): Promise<{ posted: boolean; alreadyExists: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
   const craftFee = asPositiveFen(params.craftFeeFen);
-  const shipShare = asNonNegativeFen(params.weaverShipShareFen);
   const yarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
   const selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
-  if (shipShare > craftFee) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "weaverShipShareFen cannot exceed craftFeeFen");
-  }
-  const netPayable = addFen(subFen(craftFee, shipShare), selfShipReimb);
+  const netPayable = addFen(craftFee, selfShipReimb);
 
   const lines: LedgerLine[] = [
     { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: craftFee, creditFen: ZERO_FEN },
@@ -206,21 +204,12 @@ export async function accrueSettledPackage(
       creditFen: ZERO_FEN,
     });
   }
-  if (netPayable > 0) {
-    lines.push({
-      accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
-      subAccountId: params.weaverId,
-      debitFen: ZERO_FEN,
-      creditFen: netPayable,
-    });
-  }
-  if (shipShare > 0) {
-    lines.push({
-      accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM,
-      debitFen: ZERO_FEN,
-      creditFen: shipShare,
-    });
-  }
+  lines.push({
+    accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+    subAccountId: params.weaverId,
+    debitFen: ZERO_FEN,
+    creditFen: netPayable,
+  });
   if (yarnAccrual > 0) {
     lines.push(
       { accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, debitFen: yarnAccrual, creditFen: ZERO_FEN },
@@ -239,13 +228,15 @@ export async function accrueSettledPackage(
     bizId: params.packageId,
     payeeId: params.weaverId,
     lines,
-    memo: `订单包 ${params.packageId} 满7天计提纯工价与独立线材池额度`,
+    memo: `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
     createdAt: now,
   });
 }
 
 /**
- * Atomic overdraft-proof yarn pool deduction gated by `weaverAccounts` CAS lock (docs/07 §6 #3).
+ * Atomic overdraft-proof yarn pool deduction gated by `weaverAccounts` CAS lock (docs/07 §6 #4).
+ * `LIAB_SUPPLIER_PAYABLE` is ALWAYS credited with the true supplier bill (`materialsCostFen + shippingFeeFen`);
+ * any variance between `poolDebitFen` (skein redemption face value) and true supplier bill posts to `EXP_MATERIAL_COST`.
  */
 export async function debitYarnPoolAtomic(
   db: DbAdapter,
@@ -256,6 +247,7 @@ export async function debitYarnPoolAtomic(
     hasMaterialPack: boolean;
     materialsCostFen: Fen;
     shippingFeeFen: Fen;
+    poolDebitFen?: Fen;
     attemptNo?: number;
     minQty?: number;
     nowUtcMs?: number;
@@ -270,9 +262,37 @@ export async function debitYarnPoolAtomic(
   }
 
   const now = params.nowUtcMs ?? Date.now();
-  const totalCost = addFen(asPositiveFen(params.materialsCostFen), asNonNegativeFen(params.shippingFeeFen));
+  const supplierCost = addFen(asPositiveFen(params.materialsCostFen), asNonNegativeFen(params.shippingFeeFen));
+  const poolDebit = params.poolDebitFen !== undefined ? asPositiveFen(params.poolDebitFen) : supplierCost;
   const baseKey = ledgerKeyYarnOut(params.claimId);
   const entryId = params.attemptNo && params.attemptNo > 1 ? `${baseKey}:v${params.attemptNo}` : baseKey;
+
+  const lines: LedgerLine[] = [
+    {
+      accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
+      subAccountId: params.weaverId,
+      debitFen: poolDebit,
+      creditFen: ZERO_FEN,
+    },
+    {
+      accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE,
+      debitFen: ZERO_FEN,
+      creditFen: supplierCost,
+    },
+  ];
+  if (poolDebit > supplierCost) {
+    lines.push({
+      accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+      debitFen: ZERO_FEN,
+      creditFen: subFen(poolDebit, supplierCost),
+    });
+  } else if (poolDebit < supplierCost) {
+    lines.push({
+      accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+      debitFen: subFen(supplierCost, poolDebit),
+      creditFen: ZERO_FEN,
+    });
+  }
 
   // Single atomic transaction: idempotency check + overdraft-proof balance debit + ledger entry insert
   return postLedgerEntry(db, {
@@ -280,20 +300,8 @@ export async function debitYarnPoolAtomic(
     eventType: "yarn_out",
     bizId: params.claimId,
     payeeId: params.weaverId,
-    lines: [
-      {
-        accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
-        subAccountId: params.weaverId,
-        debitFen: totalCost,
-        creditFen: ZERO_FEN,
-      },
-      {
-        accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE,
-        debitFen: ZERO_FEN,
-        creditFen: totalCost,
-      },
-    ],
-    memo: `线材申领 ${params.claimId} 扣减个人线材池（含运费）`,
+    lines,
+    memo: `线材申领 ${params.claimId} 扣减个人线材池并按实价记应付供应商`,
     createdAt: now,
   });
 }

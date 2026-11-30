@@ -391,16 +391,14 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
     nowUtcMs: signTime,
   });
 
-  // 7 days after signoff: pkg1 has 2 items -> craft = 2*2800 - 300 = 5300 Fen; yarnPool = 2*400 = 800 Fen
-  // Add one more settled package credit or top up yarn pool by settling pkg2 too so she has 1200+ Fen for yarn claim
-  // Let's check pkg1 accrual first:
+  // 7 days after signoff: pkg1 has 2 items -> full net craft = 2*2800 = 5600 Fen (no double ship deduction); yarnPool = 2*400 = 800 Fen
   const settleTime = signTime + 7 * DAY_MS + 1000;
   const sweep = await sweepSettleEligiblePackages(db, settleTime);
   assert.equal(sweep.settledReadyCount, 1);
 
   const recAfterPkg1 = await reconcileWeaverAccount(db, approvedWeaver._id);
   assert.equal(recAfterPkg1.ok, true);
-  assert.equal(recAfterPkg1.computed.payableBalanceFen, 5300);
+  assert.equal(recAfterPkg1.computed.payableBalanceFen, 5600);
   assert.equal(recAfterPkg1.computed.yarnPoolBalanceFen, 800);
 
   // Settle pkg2 via high-credit skip mode to give her another 400 Fen in yarn pool (total 1200 -> let's make style accrual or test 3 items @ 200 Fen)
@@ -439,8 +437,8 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
   // 14-day corporate bank batch payout export & confirmation
   const bankBatch = await createSettlementBatchAndExportBankCsv(db, settleTime + 4000);
   assert.equal(bankBatch.payeeCount, 1);
-  assert.equal(bankBatch.totalAmountFen, 5300);
-  assert.match(bankBatch.csvContent, /林织女,6222021234567890,53\.00/);
+  assert.equal(bankBatch.totalAmountFen, 5600);
+  assert.match(bankBatch.csvContent, /林织女,6222021234567890,56\.00/);
 
   const paid = await confirmSettlementBatchPaid(db, bankBatch.batchId, settleTime + 5000);
   assert.equal(paid.paidPayees, 1);
@@ -701,10 +699,10 @@ test("Mini-Program pool: capacity sellability, anti-self-buy, pre-dispatch insta
 
   const afterLoss = await reconcileWeaverAccount(db, w._id);
   assert.equal(afterLoss.ok, true);
-  assert.equal(afterLoss.computed.payableBalanceFen, 2500);
+  assert.equal(afterLoss.computed.payableBalanceFen, 2800);
   assert.equal(afterLoss.computed.yarnPoolBalanceFen, 400);
 
-  // Order 3: Quality defect refund -> buyer refunded, weaver gets 0 for Order 3, and Order 2's 2500 is NEVER clawed back!
+  // Order 3: Quality defect refund -> buyer refunded, weaver gets 0 for Order 3, and Order 2's 2800 is NEVER clawed back!
   const o3 = await createMpBuyerOrder(db, {
     buyerUserId: buyer._id,
     productId: "prod_sasa_mto",
@@ -733,5 +731,5 @@ test("Mini-Program pool: capacity sellability, anti-self-buy, pre-dispatch insta
 
   const afterQual = await reconcileWeaverAccount(db, w._id);
   assert.equal(afterQual.ok, true);
-  assert.equal(afterQual.computed.payableBalanceFen, 2500); // Untouched! Zero clawback!
+  assert.equal(afterQual.computed.payableBalanceFen, 2800); // Untouched! Zero clawback!
 });

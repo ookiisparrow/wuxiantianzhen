@@ -5,8 +5,10 @@ import {
   AppError,
   ERROR_CODES,
   RECRUIT_FUNNEL_SPEC,
+  asNonNegativeFen,
   canTransition,
   inferRegionFromProvince,
+  type Fen,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
   type RegionCode,
@@ -376,6 +378,7 @@ export async function signContractAndApproveWeaver(
     stage: "approved",
     contractSignedAt: now,
     contractVersion,
+    starterKitStatus: cur.starterKitStatus ?? "pending_pack",
     depositStatus: "abolished",
     exitedAt: undefined,
     version: cur.version + 1,
@@ -402,5 +405,90 @@ export async function signContractAndApproveWeaver(
   );
 
   if (!upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
+  return upd.doc;
+}
+
+/**
+ * Records outbound shipment of the platform-prepared starter kit (initial yarn + QR bag stickers + tamper seals)
+ * for a newly contracted weaver (2026-11-30 Issue 3).
+ */
+export async function shipStarterKitToWeaver(
+  db: DbAdapter,
+  params: {
+    userId: string;
+    trackingNo: string;
+    carrier?: string;
+    costFen?: number;
+    nowUtcMs?: number;
+  },
+): Promise<RecruitFunnelDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const trackingNo = params.trackingNo.trim();
+  if (!trackingNo) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "寄出开工套装须填写快递单号 trackingNo");
+  }
+  const fId = recruitFunnelId(params.userId);
+  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  if (!cur || cur.stage !== "approved") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已签约开通的织女可寄发开工套装");
+  }
+  if (cur.starterKitStatus === "shipped" || cur.starterKitStatus === "received") {
+    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该织女开工套装已处于 ${cur.starterKitStatus} 状态`);
+  }
+
+  const costFen: Fen | undefined =
+    params.costFen !== undefined ? asNonNegativeFen(params.costFen) : cur.starterKitCostFen;
+  const upd = await db.atomicUpdate<RecruitFunnelDoc>(
+    COLLECTIONS.RECRUIT_FUNNEL,
+    fId,
+    (doc) => doc.version === cur.version && doc.stage === "approved",
+    (doc) => ({
+      ...doc,
+      starterKitStatus: "shipped",
+      starterKitTrackingNo: trackingNo,
+      starterKitCarrier: params.carrier?.trim() || "zhongtong",
+      starterKitCostFen: costFen,
+      starterKitShippedAt: now,
+      version: doc.version + 1,
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated || !upd.doc) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "开工套装发货状态冲突");
+  }
+  return upd.doc;
+}
+
+/**
+ * Weaver confirms receipt of the platform starter kit (`shipped -> received`).
+ */
+export async function confirmStarterKitReceived(
+  db: DbAdapter,
+  params: {
+    userId: string;
+    nowUtcMs?: number;
+  },
+): Promise<RecruitFunnelDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const fId = recruitFunnelId(params.userId);
+  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  if (!cur || cur.stage !== "approved" || cur.starterKitStatus !== "shipped") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
+  }
+  const upd = await db.atomicUpdate<RecruitFunnelDoc>(
+    COLLECTIONS.RECRUIT_FUNNEL,
+    fId,
+    (doc) => doc.version === cur.version && doc.starterKitStatus === "shipped",
+    (doc) => ({
+      ...doc,
+      starterKitStatus: "received",
+      starterKitReceivedAt: now,
+      version: doc.version + 1,
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated || !upd.doc) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "开工套装签收状态冲突");
+  }
   return upd.doc;
 }

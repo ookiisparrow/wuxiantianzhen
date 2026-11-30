@@ -83,13 +83,14 @@ export const RECRUIT_FUNNEL_SPEC: StateSpec<RecruitFunnelStage> = {
 };
 
 // 3. 统一审照状态机 (photoReviews)
-export type PhotoReviewStatus = "pending" | "needs_admin" | "approved" | "rejected";
+export type PhotoReviewStatus = "pending" | "needs_admin" | "approved" | "rejected" | "archived_skip";
 
 export const PHOTO_REVIEW_STATUS_SPEC: StateSpec<PhotoReviewStatus> = {
   pending: ["needs_admin", "approved", "rejected"],
   needs_admin: ["approved", "rejected"],
   approved: [],
   rejected: [],
+  archived_skip: [],
 };
 
 // 4. 每周线材申领状态机 (yarnClaims) — exported 与 shipped 已合并为 dispatched

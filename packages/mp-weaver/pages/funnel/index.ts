@@ -1,4 +1,4 @@
-import { callWeaverCloud } from "../../utils/cloud";
+import { callWeaverCloud, uploadWeaverImage } from "../../utils/cloud";
 
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
@@ -46,11 +46,9 @@ Page({
     const files = media?.tempFiles || [];
     const uploaded: string[] = [];
     for (const f of files) {
-      const up = await wx.cloud.uploadFile({
-        cloudPath: `funnel-portfolio/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
-        filePath: f.tempFilePath,
-      });
-      uploaded.push(up.fileID);
+      const cloudPath = `funnel-portfolio/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
+      const fileID = await uploadWeaverImage(f.tempFilePath, cloudPath);
+      uploaded.push(fileID);
     }
     this.setData({ portfolioPhotoFileIds: uploaded });
   },

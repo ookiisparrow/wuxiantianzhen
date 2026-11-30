@@ -7,6 +7,7 @@ import {
   addFen,
   asNonNegativeFen,
   asPositiveFen,
+  subFen,
   DISPATCH_OFFER_STATUS_SPEC,
   ORDER_PACKAGE_STATUS_SPEC,
   REFUND_STATUS_SPEC,
@@ -16,6 +17,7 @@ import {
   type DispatchOfferDoc,
   type Fen,
   type AddressDoc,
+  type LedgerLine,
   type OrderDoc,
   type OrderPackageDoc,
   type PaymentDoc,
@@ -24,15 +26,19 @@ import {
   type ShipmentDoc,
   type StyleDoc,
   type StyleEnrollmentDoc,
+  type SystemConfigDoc,
   type UserDoc,
   type WeaverStockDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import {
   dispatchOfferId,
+  ledgerKeyCourierClaim,
   ledgerKeyLossComp,
   ledgerKeyPay,
   ledgerKeyQualityRefund,
+  ledgerKeyReturnAdvance,
+  ledgerKeyReturnResaleBalance,
   newOrderId,
   newPackageId,
   paymentId,
@@ -888,25 +894,22 @@ export async function resolvePendingRefundByAdmin(
     if (pkg.assignedWeaverId) {
       let craftTotal = ZERO_FEN;
       let yarnAccrualTotal = ZERO_FEN;
-      let shipShare = ZERO_FEN;
       for (const item of pkg.itemsSnapshot) {
         for (let q = 0; q < item.qty; q++) {
           craftTotal = addFen(craftTotal, item.craftFeeFen);
           yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
         }
-        if (item.weaverShipShareFen > shipShare) shipShare = item.weaverShipShareFen;
       }
       const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
       let selfShipReimb = ZERO_FEN;
-      if (shipDoc?.fulfillMode === "weaver_self_ship") {
-        shipShare = ZERO_FEN;
-        if (shipDoc.selfShipReimbFen) selfShipReimb = shipDoc.selfShipReimbFen;
+      if (shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen) {
+        selfShipReimb = shipDoc.selfShipReimbFen;
       }
       await accrueSettledPackage(db, {
         packageId: pkg._id,
         weaverId: pkg.assignedWeaverId,
         craftFeeFen: craftTotal,
-        weaverShipShareFen: asNonNegativeFen(shipShare),
+        weaverShipShareFen: ZERO_FEN,
         yarnPoolAccrualFen: yarnAccrualTotal,
         selfShipReimbFen: selfShipReimb,
         nowUtcMs: now,
@@ -955,9 +958,464 @@ export async function resolvePendingRefundByAdmin(
     "refunding",
     "succeeded",
     tr1Doc.version,
-    () => ({ wxRefundId, completedAt: now }),
+    () => ({
+      wxRefundId,
+      completedAt: now,
+      ...(ref.trigger === "logistics_loss" ? { courierClaimStatus: "pending" as const } : {}),
+      ...(ref.trigger === "buyer_return_7d" ? { returnStationStatus: "received_at_station" as const } : {}),
+    }),
     now,
   );
 
   return tr2.doc!;
+}
+
+const DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000; // 50% default until F-3 locks final ratio
+
+/**
+ * Records a Douyin 7-day no-reason return received at the platform return station (2026-11-30 Issue 1).
+ * Transitions `signed -> returned`, pays Stage 1 partial craft advance + yarn pool accrual to the weaver,
+ * and records the remaining balance pending resale (NEVER registers returned goods into weaver home stock).
+ */
+export async function recordDouyinReturnAtStation(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    adminUserId: string;
+    advanceRatioBp?: number;
+    advanceFen?: number;
+    reason?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{
+  refund: RefundDoc;
+  advanceFen: Fen;
+  remainingBalanceFen: Fen;
+  yarnAccrualFen: Fen;
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+  }
+  if (pkg.channel !== "douyin_online") {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仅抖店渠道包裹适用退货站点二段结款登记");
+  }
+  if (pkg.status !== "signed") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkg.status}) 不可登记 7 天无理由退回站点`);
+  }
+  if (!pkg.assignedWeaverId) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹缺少承接织女记录");
+  }
+
+  let craftTotal = ZERO_FEN;
+  let yarnAccrualTotal = ZERO_FEN;
+  for (const item of pkg.itemsSnapshot) {
+    for (let q = 0; q < item.qty; q++) {
+      craftTotal = addFen(craftTotal, item.craftFeeFen);
+      yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
+    }
+  }
+  const safeCraftTotal = asPositiveFen(craftTotal);
+
+  let advanceFen: Fen;
+  if (params.advanceFen !== undefined) {
+    advanceFen = asPositiveFen(params.advanceFen);
+    if (advanceFen > safeCraftTotal) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退货首期先付金额不得超过该包纯工价总额");
+    }
+  } else {
+    let ratioBp = params.advanceRatioBp;
+    if (ratioBp === undefined) {
+      const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "settlementPolicy");
+      const rawCfgBp =
+        cfg?.douyinReturnAdvanceBp ??
+        (cfg?.value as Record<string, unknown> | undefined)?.douyinReturnAdvanceBp;
+      ratioBp =
+        typeof rawCfgBp === "number" && Number.isInteger(rawCfgBp) && rawCfgBp >= 1 && rawCfgBp <= 10000
+          ? rawCfgBp
+          : DEFAULT_DOUYIN_RETURN_ADVANCE_BP;
+    }
+    if (!Number.isInteger(ratioBp) || ratioBp < 1 || ratioBp > 10000) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "advanceRatioBp 须为 1-10000 之间的整数万分比");
+    }
+    const rawAdv = Math.floor((safeCraftTotal * ratioBp) / 10000);
+    advanceFen = asPositiveFen(Math.max(1, Math.min(safeCraftTotal, rawAdv)));
+  }
+
+  const remainingBalanceFen = subFen(safeCraftTotal, advanceFen);
+  const weaverId = pkg.assignedWeaverId;
+  const rId = refundId(pkg.orderIds[0] ?? pkg._id, 1);
+
+  const refDoc: RefundDoc = {
+    _id: rId,
+    orderId: pkg.orderIds[0] ?? pkg._id,
+    packageId: pkg._id,
+    channel: "douyin_online",
+    trigger: "buyer_return_7d",
+    autoApproved: false,
+    amountFen: safeCraftTotal,
+    weaverCraftPolicy: "keep_paid",
+    status: "succeeded",
+    operatorId: params.adminUserId,
+    reason: params.reason?.trim() || "抖店 7 天无理由退回平台退货站点",
+    returnStationStatus: "received_at_station",
+    returnAdvanceFen: advanceFen,
+    returnBalanceFen: remainingBalanceFen,
+    version: 1,
+    createdAt: now,
+    completedAt: now,
+  };
+
+  await db.transaction(async (tx) => {
+    const pTr = await transitionStatus(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg._id,
+      ORDER_PACKAGE_STATUS_SPEC,
+      "signed",
+      "returned",
+      pkg.version,
+      undefined,
+      now,
+    );
+    if (!pTr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，退货登记冲突");
+    }
+
+    const ins = await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc);
+    if (!ins.inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在退货单：${rId}`);
+    }
+
+    const lines: LedgerLine[] = [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: advanceFen, creditFen: ZERO_FEN },
+      {
+        accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+        subAccountId: weaverId,
+        debitFen: ZERO_FEN,
+        creditFen: advanceFen,
+      },
+    ];
+    if (yarnAccrualTotal > 0) {
+      lines.push(
+        { accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, debitFen: yarnAccrualTotal, creditFen: ZERO_FEN },
+        {
+          accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
+          subAccountId: weaverId,
+          debitFen: ZERO_FEN,
+          creditFen: yarnAccrualTotal,
+        },
+      );
+    }
+
+    await postLedgerEntry(tx, {
+      _id: ledgerKeyReturnAdvance(pkg._id),
+      eventType: "return_advance",
+      bizId: pkg._id,
+      payeeId: weaverId,
+      lines,
+      memo: `抖店7天退回平台站点 ${pkg._id} 先付织女部分工价与毛线额度`,
+      createdAt: now,
+    });
+  });
+
+  return {
+    refund: refDoc,
+    advanceFen,
+    remainingBalanceFen,
+    yarnAccrualFen: yarnAccrualTotal,
+  };
+}
+
+/**
+ * Completes Stage 2 payout when a returned item at the platform return station is resold:
+ * pays the remaining craft fee balance (`returnBalanceFen`) to the original weaver atomically and idempotently.
+ */
+export async function completeReturnStationResale(
+  db: DbAdapter,
+  params: {
+    refundId: string;
+    adminUserId: string;
+    resaleOrderId: string;
+    resalePriceFen?: number;
+    nowUtcMs?: number;
+  },
+): Promise<{ refund: RefundDoc; paidBalanceFen: Fen }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const resaleOrderId = params.resaleOrderId.trim();
+  if (!resaleOrderId) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "重售补付尾款须提供新订单号 resaleOrderId");
+  }
+  const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, params.refundId);
+  if (!ref) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `退货记录不存在：${params.refundId}`);
+  }
+  if (ref.trigger !== "buyer_return_7d" || ref.returnStationStatus !== "received_at_station") {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      `退货单当前状态 (${ref.returnStationStatus ?? "none"}) 不可执行重售补尾款`,
+    );
+  }
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
+  if (!pkg || !pkg.assignedWeaverId) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `关联订单包或织女不存在：${ref.packageId}`);
+  }
+
+  const resalePriceFen =
+    params.resalePriceFen !== undefined ? asNonNegativeFen(params.resalePriceFen) : undefined;
+  const balanceFen = ref.returnBalanceFen ? asNonNegativeFen(ref.returnBalanceFen) : ZERO_FEN;
+
+  const updatedRef = await db.transaction(async (tx) => {
+    const upd = await tx.atomicUpdate<RefundDoc>(
+      COLLECTIONS.REFUNDS,
+      ref._id,
+      (cur) => cur.version === ref.version && cur.returnStationStatus === "received_at_station",
+      (cur) => ({
+        ...cur,
+        returnStationStatus: "resold",
+        resaleOrderId,
+        resalePriceFen,
+        resoldAt: now,
+        operatorId: params.adminUserId,
+        version: cur.version + 1,
+      }),
+    );
+    if (!upd.updated || !upd.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "退货站点状态竞争冲突，请刷新重试");
+    }
+
+    if (balanceFen > 0) {
+      await postLedgerEntry(tx, {
+        _id: ledgerKeyReturnResaleBalance(pkg._id),
+        eventType: "return_resale_balance",
+        bizId: pkg._id,
+        payeeId: pkg.assignedWeaverId!,
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: balanceFen, creditFen: ZERO_FEN },
+          {
+            accountCode: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE,
+            subAccountId: pkg.assignedWeaverId!,
+            debitFen: ZERO_FEN,
+            creditFen: balanceFen,
+          },
+        ],
+        memo: `退货站点二次售出 (${resaleOrderId}) 补付织女剩余工价尾款`,
+        createdAt: now,
+      });
+    }
+    return upd.doc;
+  });
+
+  return { refund: updatedRef, paidBalanceFen: balanceFen };
+}
+
+/**
+ * Records courier loss on any shipped package (including Douyin channel):
+ * pays the weaver 100% craft fee + yarn pool immediately, and opens a `pending` courier compensation claim.
+ */
+export async function recordPackageLogisticsLoss(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    adminUserId: string;
+    buyerRefundFen?: number;
+    reason?: string;
+    nowUtcMs?: number;
+  },
+): Promise<RefundDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+  }
+  if (pkg.status !== "shipped") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅在途包裹 (shipped) 可登记快递丢件，当前为 ${pkg.status}`);
+  }
+  if (!pkg.assignedWeaverId) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹缺少承接织女记录");
+  }
+
+  let craftTotal = ZERO_FEN;
+  let yarnAccrualTotal = ZERO_FEN;
+  for (const item of pkg.itemsSnapshot) {
+    for (let q = 0; q < item.qty; q++) {
+      craftTotal = addFen(craftTotal, item.craftFeeFen);
+      yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
+    }
+  }
+
+  const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  const selfShipReimb =
+    shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen
+      ? shipDoc.selfShipReimbFen
+      : ZERO_FEN;
+
+  const ord = pkg.orderIds[0] ? await db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0]) : null;
+  const buyerRefundFen =
+    params.buyerRefundFen !== undefined
+      ? asNonNegativeFen(params.buyerRefundFen)
+      : ord
+        ? ord.totalPaidFen
+        : ZERO_FEN;
+
+  const rId = refundId(pkg.orderIds[0] ?? pkg._id, 1);
+  const refDoc: RefundDoc = {
+    _id: rId,
+    orderId: pkg.orderIds[0] ?? pkg._id,
+    packageId: pkg._id,
+    channel: pkg.channel,
+    trigger: "logistics_loss",
+    autoApproved: false,
+    amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal,
+    weaverCraftPolicy: "keep_paid",
+    status: "succeeded",
+    operatorId: params.adminUserId,
+    reason: params.reason?.trim() || "快递在途丢件：先结织女全额工价，平台向快递公司理赔",
+    courierClaimStatus: "pending",
+    version: 1,
+    createdAt: now,
+    completedAt: now,
+  };
+
+  await db.transaction(async (tx) => {
+    const pTr = await transitionStatus(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg._id,
+      ORDER_PACKAGE_STATUS_SPEC,
+      "shipped",
+      "lost_compensated",
+      pkg.version,
+      undefined,
+      now,
+    );
+    if (!pTr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突");
+    }
+
+    const ins = await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc);
+    if (!ins.inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `丢件理赔单已存在：${rId}`);
+    }
+
+    if (buyerRefundFen > 0) {
+      const creditAcc =
+        pkg.channel === "mp_wechat"
+          ? LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH
+          : LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR;
+      await postLedgerEntry(tx, {
+        _id: ledgerKeyLossComp(pkg._id),
+        eventType: "loss_comp",
+        bizId: pkg._id,
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: buyerRefundFen, creditFen: ZERO_FEN },
+          { accountCode: creditAcc, debitFen: ZERO_FEN, creditFen: buyerRefundFen },
+        ],
+        memo: `快递丢件赔付买家（照常给织女结全额工价，待快递理赔）`,
+        createdAt: now,
+      });
+    }
+
+    await accrueSettledPackage(tx, {
+      packageId: pkg._id,
+      weaverId: pkg.assignedWeaverId!,
+      craftFeeFen: craftTotal,
+      weaverShipShareFen: ZERO_FEN,
+      yarnPoolAccrualFen: yarnAccrualTotal,
+      selfShipReimbFen: selfShipReimb,
+      nowUtcMs: now,
+    });
+  });
+
+  return refDoc;
+}
+
+/**
+ * Records courier compensation received by the platform after a `logistics_loss` event
+ * (or writes off an unrecoverable claim), offsetting `EXP_LOSS_COMP` into `ASSET_BANK_CASH`.
+ */
+export async function recordCourierClaimRecovery(
+  db: DbAdapter,
+  params: {
+    refundId: string;
+    adminUserId: string;
+    claimedFen?: number;
+    claimRefNo?: string;
+    writeOff?: boolean;
+    nowUtcMs?: number;
+  },
+): Promise<RefundDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const ref = await db.get<RefundDoc>(COLLECTIONS.REFUNDS, params.refundId);
+  if (!ref) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `理赔关联退款单不存在：${params.refundId}`);
+  }
+  if (ref.trigger !== "logistics_loss" || ref.status !== "succeeded") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已生效的快递丢件单支持登记快递理赔");
+  }
+  if (ref.courierClaimStatus === "claimed" || ref.courierClaimStatus === "written_off") {
+    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该丢件单已完成快递理赔结案 (${ref.courierClaimStatus})`);
+  }
+
+  if (params.writeOff) {
+    const upd = await db.atomicUpdate<RefundDoc>(
+      COLLECTIONS.REFUNDS,
+      ref._id,
+      (cur) => cur.version === ref.version && cur.courierClaimStatus !== "claimed" && cur.courierClaimStatus !== "written_off",
+      (cur) => ({
+        ...cur,
+        courierClaimStatus: "written_off",
+        courierClaimedFen: ZERO_FEN,
+        courierClaimRefNo: params.claimRefNo?.trim() || "WRITTEN_OFF",
+        courierClaimUpdatedAt: now,
+        operatorId: params.adminUserId,
+        version: cur.version + 1,
+      }),
+    );
+    if (!upd.updated || !upd.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递理赔状态冲突");
+    }
+    return upd.doc;
+  }
+
+  const claimedFen = asPositiveFen(params.claimedFen ?? 0);
+  const claimRefNo = params.claimRefNo?.trim() ?? "";
+  if (!claimRefNo) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "登记快递理赔到账须填写理赔单号 claimRefNo");
+  }
+
+  return db.transaction(async (tx) => {
+    const upd = await tx.atomicUpdate<RefundDoc>(
+      COLLECTIONS.REFUNDS,
+      ref._id,
+      (cur) => cur.version === ref.version && cur.courierClaimStatus !== "claimed" && cur.courierClaimStatus !== "written_off",
+      (cur) => ({
+        ...cur,
+        courierClaimStatus: "claimed",
+        courierClaimedFen: claimedFen,
+        courierClaimRefNo: claimRefNo,
+        courierClaimUpdatedAt: now,
+        operatorId: params.adminUserId,
+        version: cur.version + 1,
+      }),
+    );
+    if (!upd.updated || !upd.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递理赔状态冲突");
+    }
+
+    await postLedgerEntry(tx, {
+      _id: ledgerKeyCourierClaim(ref._id),
+      eventType: "courier_claim",
+      bizId: ref._id,
+      lines: [
+        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: claimedFen, creditFen: ZERO_FEN },
+        { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: ZERO_FEN, creditFen: claimedFen },
+      ],
+      memo: `快递公司丢件理赔到账 (${claimRefNo}) 冲减平台丢件垫付`,
+      createdAt: now,
+    });
+
+    return upd.doc;
+  });
 }

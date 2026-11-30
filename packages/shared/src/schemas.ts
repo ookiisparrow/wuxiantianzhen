@@ -33,6 +33,8 @@ export interface UserDoc {
   verifyLevel: VerifyLevel;
   realName?: string;
   idCardHash?: string;
+  bankName?: string;
+  bankCardLast4?: string;
   bankCardEncrypted?: string;
 
   // Weaver fields
@@ -106,6 +108,12 @@ export interface RecruitFunnelDoc {
   contractSignedAt?: number;
   contractVersion?: string;
   initialYarnOrderId?: string;
+  starterKitStatus?: "pending_pack" | "shipped" | "received";
+  starterKitTrackingNo?: string;
+  starterKitCarrier?: string;
+  starterKitCostFen?: Fen;
+  starterKitShippedAt?: number;
+  starterKitReceivedAt?: number;
   exitedAt?: number;
   // Historical pilot compatibility fields (deposit abolished 2026-11-27)
   depositStatus?: "unpaid" | "paid" | "refunded" | "abolished";
@@ -388,6 +396,8 @@ export interface ShipmentDoc {
   senderAddrId?: string;
   receiverAddrId?: string;
   kuaidi100TaskId?: string;
+  kuaidi100OrderId?: string;
+  pickupCode?: string;
   carrierCode?: string;
   trackingNo?: string;
   shippingCostFen?: Fen;
@@ -428,6 +438,18 @@ export interface RefundDoc {
   status: RefundStatus;
   operatorId?: string;
   reason: string;
+  // Platform return station two-stage payout (Douyin 7-day no-reason return)
+  returnStationStatus?: "received_at_station" | "resold" | "scrapped";
+  returnAdvanceFen?: Fen;
+  returnBalanceFen?: Fen;
+  resaleOrderId?: string;
+  resalePriceFen?: Fen;
+  resoldAt?: number;
+  // Courier loss claim tracking after immediate weaver payout
+  courierClaimStatus?: "pending" | "claimed" | "written_off";
+  courierClaimedFen?: Fen;
+  courierClaimRefNo?: string;
+  courierClaimUpdatedAt?: number;
   version: number;
   createdAt: number;
   completedAt?: number;
@@ -482,6 +504,7 @@ export interface YarnClaimDoc {
   totalQty: number;
   materialsCostFen: Fen;
   shippingFeeFen: Fen;
+  poolDebitFen?: Fen;
   status: YarnClaimStatus;
   exportBatchId?: string;
   receivedConfirmedAt?: number;
@@ -550,6 +573,9 @@ export interface LedgerEntryDoc {
     | "deposit_out"
     | "quality_refund"
     | "loss_comp"
+    | "return_advance"
+    | "return_resale_balance"
+    | "courier_claim"
     | "payout"
     | "ship_fee"
     | "adjustment";

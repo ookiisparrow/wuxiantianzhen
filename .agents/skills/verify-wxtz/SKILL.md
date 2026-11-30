@@ -93,11 +93,11 @@ Exercise `mp-weaver`, `mp-buyer`, `volunteer`, `admin`, `webhook.wxpay`, and `cr
   .agents/skills/verify-wxtz/scripts/control-wxtz.mjs api \
   --run-id <RUN_ID> --role admin --action admin.overview
 
-# Buyer Mini-Program route
+# Buyer Mini-Program route (mp_client enforces server-verified WeChat phoneCode)
 /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node \
   .agents/skills/verify-wxtz/scripts/control-wxtz.mjs api \
   --run-id <RUN_ID> --role mp-buyer --openid oid_b_verify_01 \
-  --action auth.login --payload '{"phone":"13966668888"}'
+  --action auth.login --payload '{"phoneCode":"wx_phone_13966668888"}'
 
 # Internal webhook / cron trigger
 /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node \

@@ -11,9 +11,22 @@
   </view>
 
   <view wx:if="{{isActiveVolunteer && !card}}" class="card">
+    <view wx:if="{{pendingReviews.length > 0}}" style="margin-bottom: 16rpx">
+      <view class="sub">待盲审队列（点击直接抽取）：</view>
+      <view
+        wx:for="{{pendingReviews}}"
+        wx:key="_id"
+        class="btn-ghost"
+        style="margin-top: 8rpx"
+        data-id="{{item._id}}"
+        bindtap="onPickPendingReview"
+      >
+        {{item.skuCode || '成品盲审'}} · {{item._id}}（已收 {{item.voteCount}}/{{item.requiredVotes}} 票）
+      </view>
+    </view>
     <input
       class="rev-input"
-      placeholder="输入待审单号（如 rev_pkg_xxx_1）抽取盲审卡"
+      placeholder="或手动输入待审单号（如 rev_pkg_xxx_1）"
       value="{{reviewIdInput}}"
       bindinput="onInputReviewId"
     />

@@ -6,6 +6,7 @@ export * from "./kit/auth.ts";
 export * from "./kit/stockLock.ts";
 export * from "./kit/queue.ts";
 export * from "./kit/speed.ts";
+export * from "./kit/crypto.ts";
 
 export * from "./ports/index.ts";
 

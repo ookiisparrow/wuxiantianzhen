@@ -197,8 +197,13 @@ test("R01-R03: CloudBase trigger boundary, caller-app isolation, phone takeover 
     appByAppId: { wx_weaver_app: "mp-weaver", wx_buyer_app: "mp-buyer" },
   });
 
-  // Alice registers on mp-weaver
-  const alice = await main({ action: "auth.login", payload: { phone: "13800138000" } });
+  // Alice cannot bypass WeChat getPhoneNumber code with raw plaintext phone in mp_client
+  const rawPlain = await main({ action: "auth.login", payload: { phone: "13800138000" } });
+  assert.equal(rawPlain.ok, false);
+  if (!rawPlain.ok) assert.equal(rawPlain.code, "FORBIDDEN");
+
+  // Alice registers on mp-weaver via server-verified WeChat phoneCode
+  const alice = await main({ action: "auth.login", payload: { phoneCode: "wx_phone_13800138000" } });
   assert.equal(alice.ok, true);
 
   // MP caller cannot invoke webhook or cron
@@ -207,12 +212,12 @@ test("R01-R03: CloudBase trigger boundary, caller-app isolation, phone takeover 
   assert.equal(mpWebhook.ok, false);
   assert.equal(mpCron.ok, false);
 
-  // Attacker on mp-buyer spoofs app="mp-weaver" + Alice's phone + forged unionid -> blocked
+  // Attacker on mp-buyer spoofs app="mp-weaver" + Alice's phoneCode + forged unionid -> blocked
   wxCtx = { OPENID: "oid_attacker", UNIONID: "uid_attacker", APPID: "wx_buyer_app" };
   const takeover = await main({
     action: "auth.login",
     app: "mp-weaver",
-    payload: { phone: "13800138000", unionid: "uid_forged" },
+    payload: { phoneCode: "wx_phone_13800138000", unionid: "uid_forged" },
   });
   assert.equal(takeover.ok, false);
 
@@ -595,7 +600,7 @@ test("R08-R10: Paid ready-stock lock commit, stock CAS guard, duplicate/7d/loss 
     nowUtcMs: t0 + 3 * HOUR_MS + 500,
   });
   const recLoss = await reconcileWeaverAccount(db, w._id);
-  assert.equal(recLoss.computed.payableBalanceFen, 8100); // 3 * 2800 - 300
+  assert.equal(recLoss.computed.payableBalanceFen, 8400); // 3 * 2800 (net take-home, no double ship deduction)
   assert.equal(recLoss.computed.yarnPoolBalanceFen, 1200); // 3 * 400
 
   const batch = await createSettlementBatchAndExportBankCsv(db, t0 + 4 * HOUR_MS);

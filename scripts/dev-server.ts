@@ -2,10 +2,12 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { handleHtmlPreviewRequest } from "./preview-html.mjs";
 import {
   ALL_COLLECTION_NAMES,
   COLLECTIONS,
   DAY_MS,
+  ERROR_CODES,
   HOUR_MS,
   ZERO_FEN,
   asFen,
@@ -29,8 +31,12 @@ import {
   InMemoryDb,
   accrueSettledPackage,
   bagStickerId,
+  createKuaidi100LogisticsPort,
   createMockExternalPorts,
   dispatchCloudAction,
+  formatKuaidi100Ack,
+  loadKuaidi100ConfigFromEnv,
+  parseKuaidi100FormBody,
   recruitFunnelId,
   signAdminJwt,
   weaverStockId,
@@ -40,6 +46,7 @@ import {
 const REPO_ROOT = process.cwd();
 const ADMIN_DIR = path.join(REPO_ROOT, "packages/admin");
 const DATA_DIR = path.join(REPO_ROOT, ".local-dev");
+const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const DB_FILE = path.join(DATA_DIR, "db.json");
 
 function parseArgs(argv: string[]): { port: number; reset: boolean; host: string } {
@@ -62,8 +69,19 @@ function parseArgs(argv: string[]): { port: number; reset: boolean; host: string
 const { port: PORT, reset: FORCE_RESET, host: HOST } = parseArgs(process.argv.slice(2));
 const JWT_SECRET = "wxtz-local-dev-jwt-secret-2026-min32chars";
 
+const KD100_CONFIG = loadKuaidi100ConfigFromEnv(process.env);
+const KD100_SALT = KD100_CONFIG?.webhookSalt ?? process.env.WXTZ_KD100_SALT?.trim();
+
+function createDevPorts() {
+  const p = createMockExternalPorts();
+  if (KD100_CONFIG) {
+    p.logistics = createKuaidi100LogisticsPort(KD100_CONFIG);
+  }
+  return p;
+}
+
 let db = new InMemoryDb();
-let ports = createMockExternalPorts();
+let ports = createDevPorts();
 let adminToken = "";
 
 const MIME: Record<string, string> = {
@@ -73,6 +91,9 @@ const MIME: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
 };
 
 function getLanIpv4(): string | null {
@@ -140,7 +161,7 @@ async function hydrateDbFromDisk(): Promise<boolean> {
 async function seedLocalDevBaseline(): Promise<void> {
   const now = Date.now();
   db = new InMemoryDb();
-  ports = createMockExternalPorts();
+  ports = createDevPorts();
 
   await db.put<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, {
     _id: "recruit",
@@ -333,12 +354,17 @@ async function seedLocalDevBaseline(): Promise<void> {
       regionCode: "jzh",
       cityQuotaKey: "浙江省-嘉兴市",
       acceptingOrders: true,
+      acceptsTrial: false,
+      restDays: [],
+      tags: [],
+      stockQuota: {},
       dailyCapacityMin: 360,
       speedFactor: 1.0,
       creditScore: 120,
       consecutiveTimeouts: 0,
       shippingMode: "auto_pickup",
       doudianAddressAlias: "嘉兴林织巧",
+      defaultSendAddrId: "addr_w_live_01",
       verifyLevel: "payee",
       realName: "林织巧",
       bankCardEncrypted: "6214830012348821",
@@ -358,12 +384,17 @@ async function seedLocalDevBaseline(): Promise<void> {
       regionCode: "jzh",
       cityQuotaKey: "江苏省-苏州市",
       acceptingOrders: true,
+      acceptsTrial: false,
+      restDays: [],
+      tags: [],
+      stockQuota: {},
       dailyCapacityMin: 300,
       speedFactor: 1.0,
       creditScore: 105,
       consecutiveTimeouts: 0,
       shippingMode: "auto_pickup",
       doudianAddressAlias: "苏州沈巧手",
+      defaultSendAddrId: "addr_w_mp_02",
       verifyLevel: "payee",
       realName: "沈巧手",
       bankCardEncrypted: "6214830099990002",
@@ -378,6 +409,10 @@ async function seedLocalDevBaseline(): Promise<void> {
       roles: ["buyer", "volunteer"],
       funnelStage: "none",
       acceptingOrders: false,
+      acceptsTrial: false,
+      restDays: [],
+      tags: [],
+      stockQuota: {},
       dailyCapacityMin: 0,
       speedFactor: 1.0,
       creditScore: 100,
@@ -396,6 +431,10 @@ async function seedLocalDevBaseline(): Promise<void> {
       regionCode: "jzh",
       cityQuotaKey: "浙江省-杭州市",
       acceptingOrders: false,
+      acceptsTrial: false,
+      restDays: [],
+      tags: [],
+      stockQuota: {},
       dailyCapacityMin: 240,
       speedFactor: 1.0,
       creditScore: 100,
@@ -411,7 +450,7 @@ async function seedLocalDevBaseline(): Promise<void> {
     {
       _id: "addr_w_live_01",
       ownerUserId: "usr_w_live_01",
-      type: "weaver_ship",
+      type: "weaver_send",
       contactName: "林织巧",
       contactPhone: "13800001111",
       province: "浙江省",
@@ -419,12 +458,13 @@ async function seedLocalDevBaseline(): Promise<void> {
       district: "南湖区",
       detail: "凌公塘路 88 号",
       isDefault: true,
+      createdAt: now,
       updatedAt: now,
     },
     {
       _id: "addr_w_mp_02",
       ownerUserId: "usr_w_mp_02",
-      type: "weaver_ship",
+      type: "weaver_send",
       contactName: "沈巧手",
       contactPhone: "13800002222",
       province: "江苏省",
@@ -432,6 +472,7 @@ async function seedLocalDevBaseline(): Promise<void> {
       district: "吴中区",
       detail: "东吴北路 66 号",
       isDefault: true,
+      createdAt: now,
       updatedAt: now,
     },
     {
@@ -445,6 +486,7 @@ async function seedLocalDevBaseline(): Promise<void> {
       district: "西湖区",
       detail: "文三路 99 号",
       isDefault: true,
+      createdAt: now,
       updatedAt: now,
     },
   ];
@@ -496,10 +538,10 @@ async function seedLocalDevBaseline(): Promise<void> {
   });
 
   const stickers: BagStickerDoc[] = [
-    { _id: bagStickerId("BAG-DEV-001"), weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", createdAt: now },
-    { _id: bagStickerId("BAG-DEV-002"), weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", createdAt: now },
-    { _id: bagStickerId("BAG-DEV-003"), weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", createdAt: now },
-    { _id: bagStickerId("BAG-DEV-004"), weaverId: "usr_w_mp_02", batchId: "BATCH_DEV_01", status: "unused", createdAt: now },
+    { _id: bagStickerId("BAG-DEV-001"), code: "BAG-DEV-001", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
+    { _id: bagStickerId("BAG-DEV-002"), code: "BAG-DEV-002", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
+    { _id: bagStickerId("BAG-DEV-003"), code: "BAG-DEV-003", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
+    { _id: bagStickerId("BAG-DEV-004"), code: "BAG-DEV-004", weaverId: "usr_w_mp_02", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
   ];
   for (const stk of stickers) await db.put(COLLECTIONS.BAG_STICKERS, stk);
 
@@ -686,38 +728,34 @@ async function seedLocalDevBaseline(): Promise<void> {
     _id: yarnClaimId("usr_w_live_01", "2026W48"),
     weaverId: "usr_w_live_01",
     weekKey: "2026W48",
+    sendAddrId: "addr_w_live_01",
     items: [
-      { yarnCode: "YARN-WHITE-01", supplierSkuCode: "JZH-4P-001", qty: 3, unitCostFen: asFen(400) },
+      { yarnCode: "YARN-WHITE-01", supplierSkuCode: "JZH-4P-001", qty: 3, unitWeightG: 50, unitCostFen: asFen(400) },
     ],
-    totalSkeins: 3,
+    totalQty: 3,
     materialsCostFen: asFen(1200),
     shippingFeeFen: asFen(250),
-    totalDeductionFen: asFen(1450),
-    receiverAddressId: "addr_w_live_01",
+    poolDebitFen: asFen(1450),
     status: "confirmed",
     version: 2,
     createdAt: now - DAY_MS,
-    updatedAt: now,
+  });
+}
+
+function readRawBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(Buffer.from(c)));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
   });
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(Buffer.from(c)));
-    req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(raw));
-      } catch (e) {
-        reject(e);
-      }
-    });
-    req.on("error", reject);
+  return readRawBody(req).then((raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    return JSON.parse(trimmed);
   });
 }
 
@@ -887,15 +925,14 @@ async function main(): Promise<void> {
       }
     }
 
-    if (req.method === "GET" && url.pathname.startsWith("/design/")) {
-      const safeName = path.basename(url.pathname);
-      const ext = path.extname(safeName) || ".html";
-      const candidate = path.join(REPO_ROOT, "design", path.extname(safeName) ? safeName : `${safeName}.html`);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        res.writeHead(200, { "Content-Type": MIME[ext] ?? "text/html; charset=utf-8" });
-        fs.createReadStream(candidate).pipe(res);
-        return;
-      }
+    if (
+      handleHtmlPreviewRequest(req, res, {
+        repoRoot: REPO_ROOT,
+        port: PORT,
+        indexPaths: ["/preview", "/preview/"],
+      })
+    ) {
+      return;
     }
 
     if (req.method === "GET" && url.pathname === "/__dev/bootstrap") {
@@ -1006,11 +1043,84 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/__dev/upload") {
+      try {
+        const body = await readJsonBody(req);
+        const rawName = String(body.fileName || "photo.jpg").replace(/[^a-zA-Z0-9._-]/g, "_");
+        const ext = path.extname(rawName).toLowerCase() || ".jpg";
+        const safeExt = [".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg";
+        const outName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safeExt}`;
+        fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+        const b64 = String(body.base64 || "").replace(/^data:[^;]+;base64,/, "");
+        const buf = b64 ? Buffer.from(b64, "base64") : Buffer.from("wxtz-local-dev-placeholder");
+        fs.writeFileSync(path.join(UPLOAD_DIR, outName), buf);
+        const hostHeader = req.headers.host || `127.0.0.1:${PORT}`;
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, fileID: `http://${hostHeader}/__dev/uploads/${outName}` }));
+      } catch (err: any) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, message: err?.message ?? String(err) }));
+      }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/__dev/uploads/")) {
+      const base = path.basename(url.pathname);
+      const target = path.resolve(UPLOAD_DIR, base);
+      if (target.startsWith(UPLOAD_DIR) && fs.existsSync(target) && fs.statSync(target).isFile()) {
+        const ext = path.extname(target).toLowerCase();
+        res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
+        fs.createReadStream(target).pipe(res);
+        return;
+      }
+    }
+
     if (req.method === "POST" && url.pathname === "/__dev/reset") {
       await seedLocalDevBaseline();
       const counts = await persistDbAtomic();
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: true, reset: true, counts }));
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/webhook/kuaidi100") {
+      try {
+        const rawBody = await readRawBody(req);
+        const form = parseKuaidi100FormBody(rawBody);
+        const paramRaw = form.paramRaw || url.searchParams.get("param") || "";
+        const sign = form.sign || url.searchParams.get("sign") || "";
+        const apiRes = await dispatchCloudAction(
+          {
+            db,
+            ports,
+            invocationSource: "http_gateway",
+            adminJwtSecret: JWT_SECRET,
+            webhookSecrets: KD100_SALT ? { kuaidi100Salt: KD100_SALT } : undefined,
+            nowUtcMs: Date.now(),
+          },
+          "webhook.kuaidi100",
+          { paramRaw, sign },
+        );
+        if (apiRes.ok) {
+          await persistDbAtomic();
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(formatKuaidi100Ack(true, "成功", "200")));
+          return;
+        }
+        const statusCode =
+          apiRes.code === ERROR_CODES.FORBIDDEN
+            ? 403
+            : apiRes.code === ERROR_CODES.VALIDATION_ERROR
+              ? 400
+              : apiRes.code === ERROR_CODES.NOT_FOUND
+                ? 404
+                : 500;
+        res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(formatKuaidi100Ack(false, apiRes.message, String(statusCode))));
+      } catch (err: any) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(formatKuaidi100Ack(false, err?.message ?? String(err), "500")));
+      }
       return;
     }
 
@@ -1030,6 +1140,7 @@ async function main(): Promise<void> {
             openid: body.openid,
             unionid: body.unionid,
             invocationSource: body.openid ? "mp_client" : "http_gateway",
+            allowPlaintextPhoneLogin: true,
             adminJwtSecret: JWT_SECRET,
             adminToken: token,
             nowUtcMs: typeof body.nowUtcMs === "number" ? body.nowUtcMs : Date.now(),
@@ -1074,6 +1185,7 @@ async function main(): Promise<void> {
       console.log(`  小程序局域网 API (手机真机): http://${lanIp}:${actualPort}/wxtz-api`);
     }
     console.log(`  持久化数据库文件          : ${DB_FILE} (${hydrated ? "已加载历史数据" : "已初始化演示种子"})`);
+    console.log(`  快递100物流端口           : ${KD100_CONFIG ? `已连真实接口 (${KD100_CONFIG.borderUrl})` : "本地 Mock 模式"}`);
     console.log("");
   });
 

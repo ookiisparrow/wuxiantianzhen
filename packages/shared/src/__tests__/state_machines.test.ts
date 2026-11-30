@@ -63,12 +63,13 @@ const ALL_MACHINES = [
   {
     name: "PHOTO_REVIEW_STATUS_SPEC",
     spec: PHOTO_REVIEW_STATUS_SPEC,
-    terminals: ["approved", "rejected"],
+    terminals: ["approved", "rejected", "archived_skip"],
     expectedEdges: {
       pending: ["needs_admin", "approved", "rejected"],
       needs_admin: ["approved", "rejected"],
       approved: [],
       rejected: [],
+      archived_skip: [],
     },
   },
   {

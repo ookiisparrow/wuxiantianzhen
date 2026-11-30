@@ -4,9 +4,10 @@ Shipping overview, 10s arbitration, and funnel approval let operations view live
 
 ## Sub-features
 
-- `ship-live-overview` renders live `ready_to_ship` (`pkg_ready_seed_01`) and `manual_hold` (`pkg_hold_seed_01`) packages from `admin.overview`.
+- `ship-live-overview` renders live `ready_to_ship` (`pkg_ready_seed_01`), `manual_hold` (`pkg_hold_seed_01`) with inline `admin.reassignManualHold`, pending platform starter kits (`#starterKitList` -> `admin.shipStarterKit`), and Douyin logistics JSON back-import (`#douyinLogisticsJson` -> `admin.importDouyinLogistics`).
 - `funnel-10s-arbitrate` approves escalated review `rev_sla_seed_01`, moving `pkg_review_seed_01` from `photo_review` to `awaiting_seal`.
-- `funnel-approve-contract` confirms cooperation contract signing (`v2026.11`) with zero deposit and activates `usr_hz_candidate_01` as `WV-JZH-018` in the `mp` pool.
+- `funnel-approve-contract` confirms cooperation contract signing (`v2026.11`) with zero deposit, activates `usr_hz_candidate_01` as `WV-JZH-018` in the `mp` pool, and queues `starterKitStatus: "pending_pack"` in `#starterKitList`.
+- `after-sale-and-return-station` surfaces pending refunds, Douyin 7-day return-station two-stage payout (`#retPkgId` / `#btnRecordDouyinReturn` / `#afterSaleList`), and courier loss claim recovery in Workspace ④.
 
 ## How to get to it (user POV)
 

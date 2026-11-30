@@ -12,32 +12,41 @@ import {
   type PhotoReviewDoc,
   type ProductDoc,
   type RecruitFunnelDoc,
+  type RefundDoc,
   type RegionCode,
   type StyleDoc,
   type StyleEnrollmentDoc,
   type SystemConfigDoc,
   type TicketDoc,
   type UserDoc,
+  type VolunteerDoc,
+  type VolunteerVoteDoc,
   type WeaverAccountDoc,
   type WeaverStockDoc,
   type YarnCatalogDoc,
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import { loginOrMergeUser, type MiniProgramApp } from "../kit/auth.ts";
+import { sanitizeUserForClient } from "../kit/crypto.ts";
 import type { DbAdapter } from "../kit/db.ts";
-import { newUserId, recruitFunnelId, weaverAccountId } from "../kit/ids.ts";
+import { newUserId, recruitFunnelId, volunteerId, volunteerVoteId, weaverAccountId } from "../kit/ids.ts";
 import { reconcileWeaverAccount } from "../kit/ledger.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
 import {
   type ExternalPorts,
+  normalizeKuaidi100WebhookPayload,
   verifyAndDecryptWxPayV3Notification,
   verifyKuaidi100Signature,
 } from "../ports/index.ts";
 import {
   checkProductSellability,
+  completeReturnStationResale,
   createMpBuyerOrder,
   handleWxPaySuccessWebhook,
+  recordCourierClaimRecovery,
+  recordDouyinReturnAtStation,
+  recordPackageLogisticsLoss,
   requestMpBuyerRefund,
   resolvePendingRefundByAdmin,
 } from "../services/buyerMall.ts";
@@ -74,10 +83,12 @@ import {
   sweepUnscheduledMpPickups,
 } from "../services/fulfillment.ts";
 import {
+  confirmStarterKitReceived,
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
   recordPhysicalSampleInspection,
   releaseWaitCapacityToContract,
+  shipStarterKitToWeaver,
   signContractAndApproveWeaver,
   submitFunnelEntryStep1,
 } from "../services/funnel.ts";
@@ -95,6 +106,7 @@ import {
 } from "../services/governance.ts";
 import {
   DEFAULT_SKEIN_REDEEM_UNIT_FEN,
+  bindWeaverBankCard,
   cancelWeeklyYarnClaim,
   computeRedeemableSkeins,
   confirmSettlementBatchPaid,
@@ -134,7 +146,9 @@ export interface CloudRequestContext {
   openid?: string;
   unionid?: string;
   invocationSource?: "mp_client" | "timer" | "http_gateway" | "internal";
+  allowPlaintextPhoneLogin?: boolean;
   adminJwtSecret: string;
+  bankCryptoSecret?: string;
   adminToken?: string;
   webhookSecrets?: WebhookSecretsConfig;
   wxpayMchId?: string;
@@ -254,6 +268,7 @@ export async function dispatchCloudAction(
   payload: Record<string, any> = {},
 ): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
+  const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY ?? ctx.adminJwtSecret;
   try {
     switch (action) {
       // ---------------- AUTH ----------------
@@ -261,10 +276,32 @@ export async function dispatchCloudAction(
         if (!ctx.app || !ctx.openid) {
           throw new AppError(ERROR_CODES.FORBIDDEN, "Missing MiniProgram context");
         }
+        const phoneCode = optionalString(payload.phoneCode, "phoneCode");
+        const rawPhone = optionalString(payload.phone, "phone");
+        let verifiedPhone: string | undefined;
+        if (phoneCode) {
+          if (!ctx.ports.identity) {
+            throw new AppError(ERROR_CODES.FORBIDDEN, "未配置微信手机号换取通道，无法完成登录");
+          }
+          try {
+            const resolved = await ctx.ports.identity.resolvePhoneByCode({ app: ctx.app, code: phoneCode });
+            verifiedPhone = resolved.phone;
+          } catch {
+            throw new AppError(ERROR_CODES.FORBIDDEN, "微信手机号授权凭证无效或已过期，请重新授权");
+          }
+        } else if (rawPhone) {
+          if (ctx.invocationSource === "mp_client" && ctx.allowPlaintextPhoneLogin !== true) {
+            throw new AppError(
+              ERROR_CODES.FORBIDDEN,
+              "生产登录必须使用微信 getPhoneNumber 授权 code 换取手机号，禁止直接提交明文手机号",
+            );
+          }
+          verifiedPhone = rawPhone;
+        }
         const res = await loginOrMergeUser(ctx.db, {
           app: ctx.app,
           openid: ctx.openid,
-          phone: optionalString(payload.phone, "phone"),
+          phone: verifiedPhone,
           // Never trust client-supplied unionid; only accept server-verified ctx.unionid
           unionid: ctx.unionid,
           nickname: optionalString(payload.nickname, "nickname"),
@@ -277,8 +314,9 @@ export async function dispatchCloudAction(
       // ---------------- WEAVER (mp-weaver) ----------------
       case "weaver.dashboard": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const [account, packages, yarnClaims, baseYarns, skeinUnitFen] = await Promise.all([
+        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen] = await Promise.all([
           ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
+          ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
             assignedWeaverId: u._id,
             status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
@@ -292,11 +330,21 @@ export async function dispatchCloudAction(
         return {
           ok: true,
           data: {
-            user: u,
+            // Strip server-only bankCardEncrypted / idCardHash before sending to client
+            user: sanitizeUserForClient(u),
             // Never expose internal yarnPoolBalanceFen or depositFen to mp-weaver
             account: {
               payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN,
             },
+            starterKit: funnel?.starterKitStatus
+              ? {
+                  status: funnel.starterKitStatus,
+                  trackingNo: funnel.starterKitTrackingNo,
+                  carrier: funnel.starterKitCarrier,
+                  shippedAt: funnel.starterKitShippedAt,
+                  receivedAt: funnel.starterKitReceivedAt,
+                }
+              : null,
             yarnSummary: {
               redeemableSkeins,
               minShipSkeins: 3,
@@ -307,6 +355,26 @@ export async function dispatchCloudAction(
             yarnClaims,
           },
         };
+      }
+      case "weaver.saveBankCard": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const res = await bindWeaverBankCard(ctx.db, {
+          weaverId: u._id,
+          realName: requireString(payload.realName, "realName"),
+          bankName: requireString(payload.bankName, "bankName"),
+          bankCardNo: requireString(payload.bankCardNo, "bankCardNo"),
+          bankCryptoSecret,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "weaver.confirmStarterKitReceived": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const res = await confirmStarterKitReceived(ctx.db, {
+          userId: u._id,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
       }
       case "weaver.saveAddress": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -619,6 +687,54 @@ export async function dispatchCloudAction(
         });
         return { ok: true, data: res };
       }
+      case "volunteer.listPending": {
+        const u = await requireMiniProgramUser(ctx, "mp-buyer");
+        if (u.roles.includes("weaver")) {
+          throw new AppError(ERROR_CODES.FORBIDDEN, "织女角色严禁参与陪审团盲审，防止同行互评");
+        }
+        const vol = await ctx.db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(u._id));
+        if (!vol || vol.status !== "active") {
+          return {
+            ok: true,
+            data: { isActive: false, points: vol?.points ?? 0, pendingReviews: [] },
+          };
+        }
+        const allPending = await ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" });
+        const recentSet = new Set(vol.recentWeaverIds ?? []);
+        const eligible: Array<{
+          _id: string;
+          scene: PhotoReviewDoc["scene"];
+          skuCode?: string;
+          voteCount: number;
+          requiredVotes: number;
+          createdAt: number;
+        }> = [];
+        for (const rev of allPending) {
+          if (rev.weaverId === u._id || recentSet.has(rev.weaverId)) continue;
+          const voted = await ctx.db.get<VolunteerVoteDoc>(
+            COLLECTIONS.VOLUNTEER_VOTES,
+            volunteerVoteId(rev._id, u._id),
+          );
+          if (voted) continue;
+          eligible.push({
+            _id: rev._id,
+            scene: rev.scene,
+            skuCode: rev.skuCode,
+            voteCount: rev.voteCount,
+            requiredVotes: rev.requiredVotes,
+            createdAt: rev.createdAt,
+          });
+        }
+        eligible.sort((a, b) => a.createdAt - b.createdAt);
+        return {
+          ok: true,
+          data: {
+            isActive: true,
+            points: vol.points ?? 0,
+            pendingReviews: eligible.slice(0, 20),
+          },
+        };
+      }
       case "volunteer.getCard": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
         const card = await getBlindReviewCardForVolunteer(ctx.db, requireString(payload.reviewId, "reviewId"), u._id);
@@ -795,7 +911,7 @@ export async function dispatchCloudAction(
             userId: w._id,
             acceptingOrders: w.acceptingOrders,
             pauseUntil: w.pauseUntil,
-            restDays: w.restDays,
+            restDays: w.restDays ?? [],
             dailyCapacityMin: w.dailyCapacityMin,
             speedFactor: w.speedFactor,
             backlogMin: backlogMap.get(w._id) ?? 0,
@@ -858,7 +974,7 @@ export async function dispatchCloudAction(
       }
       case "admin.exportBankPayoutCsv": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await createSettlementBatchAndExportBankCsv(ctx.db, now);
+        const res = await createSettlementBatchAndExportBankCsv(ctx.db, now, bankCryptoSecret);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "exportBankPayoutCsv",
@@ -883,11 +999,112 @@ export async function dispatchCloudAction(
       }
       case "admin.resolveRefund": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const refundIdArg = requireString(payload.refundId, "refundId");
+        const approve = requireBoolean(payload.approve, "approve");
         const res = await resolvePendingRefundByAdmin(ctx.db, {
+          refundId: refundIdArg,
+          adminUserId: adm.sub,
+          approve,
+          paymentPort: ctx.ports.payment,
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "resolveRefund",
+          targetId: res._id,
+          summary: `${approve ? "同意" : "驳回"}退款单 ${res._id} (${res.trigger}) -> ${res.status}`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.recordDouyinReturnAtStation": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await recordDouyinReturnAtStation(ctx.db, {
+          packageId: requireString(payload.packageId, "packageId"),
+          adminUserId: adm.sub,
+          advanceRatioBp: optionalInt(payload.advanceRatioBp, "advanceRatioBp"),
+          advanceFen: optionalPositiveInt(payload.advanceFen, "advanceFen"),
+          reason: optionalString(payload.reason, "reason"),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "recordDouyinReturnAtStation",
+          targetId: res.refund._id,
+          summary: `抖店7天退回平台站点 ${res.refund.packageId}，先付织女 ${res.advanceFen} 分，待重售尾款 ${res.remainingBalanceFen} 分`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.completeReturnStationResale": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await completeReturnStationResale(ctx.db, {
           refundId: requireString(payload.refundId, "refundId"),
           adminUserId: adm.sub,
-          approve: requireBoolean(payload.approve, "approve"),
-          paymentPort: ctx.ports.payment,
+          resaleOrderId: requireString(payload.resaleOrderId, "resaleOrderId"),
+          resalePriceFen: optionalInt(payload.resalePriceFen, "resalePriceFen"),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "completeReturnStationResale",
+          targetId: res.refund._id,
+          summary: `退货站点重售 (${res.refund.resaleOrderId})，补付织女尾款 ${res.paidBalanceFen} 分`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.recordPackageLogisticsLoss": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await recordPackageLogisticsLoss(ctx.db, {
+          packageId: requireString(payload.packageId, "packageId"),
+          adminUserId: adm.sub,
+          buyerRefundFen: optionalInt(payload.buyerRefundFen, "buyerRefundFen"),
+          reason: optionalString(payload.reason, "reason"),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "recordPackageLogisticsLoss",
+          targetId: res._id,
+          summary: `包裹 ${res.packageId} 快递丢件先结织女全额工价，立项快递理赔`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.recordCourierClaimRecovery": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await recordCourierClaimRecovery(ctx.db, {
+          refundId: requireString(payload.refundId, "refundId"),
+          adminUserId: adm.sub,
+          claimedFen: optionalPositiveInt(payload.claimedFen, "claimedFen"),
+          claimRefNo: optionalString(payload.claimRefNo, "claimRefNo"),
+          writeOff: optionalBoolean(payload.writeOff, "writeOff"),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "recordCourierClaimRecovery",
+          targetId: res._id,
+          summary: `快递丢件理赔结案 ${res._id} -> ${res.courierClaimStatus} (${res.courierClaimedFen ?? 0} 分)`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.shipStarterKit": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await shipStarterKitToWeaver(ctx.db, {
+          userId: requireString(payload.userId, "userId"),
+          trackingNo: requireString(payload.trackingNo, "trackingNo"),
+          carrier: optionalString(payload.carrier, "carrier"),
+          costFen: optionalInt(payload.costFen, "costFen"),
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "shipStarterKit",
+          targetId: res._id,
+          summary: `寄发平台自备开工套装给 ${res.userId}，单号 ${res.starterKitTrackingNo}`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -1170,17 +1387,40 @@ export async function dispatchCloudAction(
       }
       case "admin.overview": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const [readyPkgs, holdPkgs, escalatedReviews, funnelCandidates, openTickets, currentMonthSalesFen] =
-          await Promise.all([
-            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
-            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
-            ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
-            ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
-              stage: { $in: ["sample_inspect", "wait_capacity", "pending_contract"] },
-            }),
-            ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
-            computeCurrentMonthSalesFen(ctx.db, now),
-          ]);
+        const [
+          readyPkgs,
+          holdPkgs,
+          escalatedReviews,
+          funnelCandidates,
+          approvedFunnels,
+          pendingRefunds,
+          returnStationItems,
+          pendingCourierClaims,
+          openTickets,
+          currentMonthSalesFen,
+        ] = await Promise.all([
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
+          ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
+          ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
+            stage: { $in: ["apply_entry", "trial_make", "sample_inspect", "wait_capacity", "pending_contract"] },
+          }),
+          ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, { stage: "approved" }),
+          ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "failed"] } }),
+          ctx.db.findWhere<RefundDoc>(
+            COLLECTIONS.REFUNDS,
+            { status: "succeeded" },
+            (r) => r.returnStationStatus === "received_at_station",
+          ),
+          ctx.db.findWhere<RefundDoc>(
+            COLLECTIONS.REFUNDS,
+            { status: "succeeded" },
+            (r) => r.courierClaimStatus === "pending",
+          ),
+          ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
+          computeCurrentMonthSalesFen(ctx.db, now),
+        ]);
+        const pendingStarterKits = approvedFunnels.filter((f) => f.starterKitStatus === "pending_pack");
         return {
           ok: true,
           data: {
@@ -1189,6 +1429,10 @@ export async function dispatchCloudAction(
             manualHoldPackages: holdPkgs,
             escalatedReviews,
             funnelCandidates,
+            pendingStarterKits,
+            pendingRefunds,
+            returnStationItems,
+            pendingCourierClaims,
             openTicketsCount: openTickets.length,
             currentMonthSalesFen,
           },
@@ -1276,13 +1520,15 @@ export async function dispatchCloudAction(
           effectivePayload = payload;
         }
 
+        const normalized = normalizeKuaidi100WebhookPayload(effectivePayload);
         const res = await handleKuaidi100Webhook(ctx.db, {
-          packageId: optionalString(effectivePayload.packageId, "packageId"),
-          taskId: optionalString(effectivePayload.taskId, "taskId"),
-          state: requireString(effectivePayload.state, "state"),
-          trackingNo: optionalString(effectivePayload.trackingNo, "trackingNo"),
-          carrierCode: optionalString(effectivePayload.carrierCode, "carrierCode"),
-          shippingCostFen: optionalFiniteNumber(effectivePayload.shippingCostFen, "shippingCostFen"),
+          packageId: normalized.packageId,
+          taskId: normalized.taskId,
+          orderId: normalized.orderId,
+          state: normalized.state,
+          trackingNo: normalized.trackingNo,
+          carrierCode: normalized.carrierCode,
+          shippingCostFen: normalized.shippingCostFen,
           logisticsPort: ctx.ports.logistics,
           nowUtcMs: now,
         });

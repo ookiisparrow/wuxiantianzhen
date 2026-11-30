@@ -1,4 +1,4 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud } from "../../utils/cloud";
+import { accumulateWeaverSubscribeQuota, callWeaverCloud, isWeaverLocalDev, uploadWeaverImage } from "../../utils/cloud";
 
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
@@ -8,6 +8,7 @@ Page({
 
   data: {
     submitting: false,
+    isLocalDev: false,
     packageId: "",
     status: "making", // 'making' | 'awaiting_seal'
     reviewMode: "required", // 'required' | 'sampled' | 'skip'
@@ -21,6 +22,7 @@ Page({
 
   onLoad(query: Record<string, string>) {
     this.setData({
+      isLocalDev: isWeaverLocalDev(),
       packageId: query.packageId || "",
       status: query.status || "making",
       reviewMode: query.reviewMode || "required",
@@ -33,8 +35,8 @@ Page({
     if (!tempPath) return;
 
     const cloudPath = `weaver-qc/${this.data.packageId}/${slotKey}-${Date.now()}.jpg`;
-    const up = await wx.cloud.uploadFile({ cloudPath, filePath: tempPath });
-    this.setData({ [slotKey]: up.fileID });
+    const fileID = await uploadWeaverImage(tempPath, cloudPath);
+    this.setData({ [slotKey]: fileID });
   },
 
   onPickPhoto(e: any) {
@@ -48,7 +50,22 @@ Page({
       success: (res: any) => {
         this.setData({ bagStickerCode: res.result || "" });
       },
+      fail: () => {
+        if (this.data.isLocalDev) {
+          wx.showToast({ title: "电脑模拟器可直接输入或点用演示袋码", icon: "none" });
+        }
+      },
     });
+  },
+
+  onInputBagCode(e: any) {
+    this.setData({ bagStickerCode: String(e.detail?.value || "").trim() });
+  },
+
+  onUseDemoBagCode(e: any) {
+    const code = String(e.currentTarget?.dataset?.code || "BAG-DEV-001");
+    this.setData({ bagStickerCode: code });
+    wx.showToast({ title: `已填入 ${code}`, icon: "none" });
   },
 
   onInputTracking(e: any) {

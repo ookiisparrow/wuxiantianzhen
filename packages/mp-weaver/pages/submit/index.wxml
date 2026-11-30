@@ -17,7 +17,16 @@
     <view wx:if="{{reviewMode === 'skip'}}" class="skip-merge-box">
       <view class="sec-title">⚡ 高信用免审直通：同步扫码封袋</view>
       <view class="btn-ghost" bindtap="onScanBagQr">
-        {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫八边封袋唯一二维码'}}
+        {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫包装袋二维码'}}
+      </view>
+      <input
+        class="text-input"
+        placeholder="或手动输入袋码（本机测试如 BAG-DEV-001）"
+        value="{{bagStickerCode}}"
+        bindinput="onInputBagCode"
+      />
+      <view wx:if="{{isLocalDev}}" class="btn-ghost" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">
+        本机测试：一键填入 BAG-DEV-001
       </view>
       <view class="slot-box single-slot" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
         <text>{{sealedPhotoFileId ? '✅ 已传防拆封签照' : '+ 拍摄装袋封口贴码照'}}</text>
@@ -33,7 +42,16 @@
   <view wx:if="{{status === 'awaiting_seal'}}" class="card">
     <view class="sec-title">📦 审照已通过 / 余货复用：扫码贴袋待发</view>
     <view class="btn-ghost scan-btn" bindtap="onScanBagQr">
-      {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫半透明八边封袋二维码贴纸'}}
+      {{bagStickerCode ? ('已绑袋码：' + bagStickerCode) : '📷 扫包装袋二维码贴纸'}}
+    </view>
+    <input
+      class="text-input"
+      placeholder="或手动输入袋码（本机测试如 BAG-DEV-001 / BAG-DEV-004）"
+      value="{{bagStickerCode}}"
+      bindinput="onInputBagCode"
+    />
+    <view wx:if="{{isLocalDev}}" class="btn-ghost" data-code="BAG-DEV-001" bindtap="onUseDemoBagCode">
+      本机测试：一键填入 BAG-DEV-001
     </view>
     <view class="slot-box single-slot" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
       <text>{{sealedPhotoFileId ? '✅ 已传封口贴码照' : '+ 上传装袋封口贴码照'}}</text>

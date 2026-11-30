@@ -17,7 +17,8 @@ App({
     localDev: {
       enabled: false,
       apiUrl: "http://127.0.0.1:3880/wxtz-api",
-      openid: "oid_w_live_01", // Seeded primary weaver WV-JZH-001; switch to oid_w_mp_02 to test 2nd weaver
+      devOrigin: "http://127.0.0.1:3880",
+      openid: "oid_w_live_01", // Seeded primary weaver WV-JZH-001; switch to oid_w_mp_02 or oid_w_cand_01
     },
     buyerCashierAppId: "wxtz-mp-buyer-placeholder",
     subscribeTemplates: {

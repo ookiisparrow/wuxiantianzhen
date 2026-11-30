@@ -52,5 +52,8 @@ export const ledgerKeyDepositOut = (userId: string, cycle = 1): string =>
   cycle <= 1 ? `deposit_out:${userId}` : `deposit_out:${userId}:c${cycle}`;
 export const ledgerKeyQualityRefund = (refId: string): string => `qual_ref:${refId}`;
 export const ledgerKeyLossComp = (pkgId: string): string => `loss_comp:${pkgId}`;
+export const ledgerKeyReturnAdvance = (pkgId: string): string => `ret_adv:${pkgId}`;
+export const ledgerKeyReturnResaleBalance = (pkgId: string): string => `ret_bal:${pkgId}`;
+export const ledgerKeyCourierClaim = (refId: string): string => `courier_claim:${refId}`;
 export const ledgerKeyPayout = (batchId: string, payeeId: string): string => `payout:${batchId}:${payeeId}`;
 export const ledgerKeyShipFee = (pkgId: string): string => `ship_fee:${pkgId}`;

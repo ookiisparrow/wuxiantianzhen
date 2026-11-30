@@ -9,11 +9,13 @@ import {
   asFen,
   asNonNegativeFen,
   asPositiveFen,
+  subFen,
   ORDER_PACKAGE_STATUS_SPEC,
   YARN_CLAIM_STATUS_SPEC,
   LEDGER_ACCOUNT_CODES,
   type Fen,
   type AddressDoc,
+  type LedgerLine,
   type OrderPackageDoc,
   type UserDoc,
   type WeaverAccountDoc,
@@ -21,6 +23,7 @@ import {
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
+import { decryptBankCard, encryptBankCard, maskBankCard } from "../kit/crypto.ts";
 import { ledgerKeyPayout, ledgerKeyYarnRefund, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry } from "../kit/ledger.ts";
 import { transitionStatus } from "../kit/transition.ts";
@@ -171,7 +174,8 @@ export async function submitWeeklyYarnClaim(
       throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `本周 (${weekKey}) 已提交过线材申领`);
     }
 
-    let effectiveShippingFen = asNonNegativeFen(params.shippingFeeFen);
+    const actualShippingFen = asNonNegativeFen(params.shippingFeeFen);
+    let poolDebitFen: Fen = addFen(materialsCost, actualShippingFen);
     if (params.skeinRedeemUnitFen !== undefined && !hasMaterialPack) {
       const acc = await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
       const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, params.skeinRedeemUnitFen);
@@ -181,22 +185,20 @@ export async function submitWeeklyYarnClaim(
           `当前可领 ${redeemable} 团免费毛线，无法提交 ${totalQty} 团`,
         );
       }
-      const targetPoolDebit = totalQty * params.skeinRedeemUnitFen;
-      if (targetPoolDebit >= materialsCost) {
-        effectiveShippingFen = asNonNegativeFen(targetPoolDebit - materialsCost);
-      }
+      poolDebitFen = asPositiveFen(totalQty * params.skeinRedeemUnitFen);
     }
 
     const nextAttemptVersion = (existing?.version ?? 0) + 1;
 
-    // Atomic yarn pool deduction inside same transaction (rejects if already posted!)
+    // Atomic yarn pool deduction inside same transaction (LIAB_SUPPLIER_PAYABLE strictly reflects actual cost!)
     const debitRes = await debitYarnPoolAtomic(tx, {
       claimId,
       weaverId: params.weaverId,
       totalQty,
       hasMaterialPack,
       materialsCostFen: materialsCost,
-      shippingFeeFen: effectiveShippingFen,
+      shippingFeeFen: actualShippingFen,
+      poolDebitFen,
       attemptNo: nextAttemptVersion,
       nowUtcMs: now,
     });
@@ -212,7 +214,8 @@ export async function submitWeeklyYarnClaim(
       items: resolvedItems,
       totalQty,
       materialsCostFen: materialsCost,
-      shippingFeeFen: effectiveShippingFen,
+      shippingFeeFen: actualShippingFen,
+      poolDebitFen,
       status: "confirmed",
       version: nextAttemptVersion,
       createdAt: now,
@@ -257,23 +260,38 @@ export async function cancelWeeklyYarnClaim(
     now,
   );
   if (tr.moved && tr.doc) {
-    const totalRefund = addFen(claim.materialsCostFen, claim.shippingFeeFen);
+    const supplierCost = addFen(claim.materialsCostFen, claim.shippingFeeFen);
+    const poolRefund = claim.poolDebitFen ?? supplierCost;
     const refundKey =
       claim.version > 1 ? `${ledgerKeyYarnRefund(claim._id)}:v${claim.version}` : ledgerKeyYarnRefund(claim._id);
+    const lines: LedgerLine[] = [
+      { accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE, debitFen: supplierCost, creditFen: ZERO_FEN },
+      {
+        accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
+        subAccountId: claim.weaverId,
+        debitFen: ZERO_FEN,
+        creditFen: poolRefund,
+      },
+    ];
+    if (poolRefund > supplierCost) {
+      lines.push({
+        accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+        debitFen: subFen(poolRefund, supplierCost),
+        creditFen: ZERO_FEN,
+      });
+    } else if (poolRefund < supplierCost) {
+      lines.push({
+        accountCode: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+        debitFen: ZERO_FEN,
+        creditFen: subFen(supplierCost, poolRefund),
+      });
+    }
     await postLedgerEntry(db, {
       _id: refundKey,
       eventType: "yarn_refund",
       bizId: claim._id,
       payeeId: claim.weaverId,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.LIAB_SUPPLIER_PAYABLE, debitFen: totalRefund, creditFen: ZERO_FEN },
-        {
-          accountCode: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
-          subAccountId: claim.weaverId,
-          debitFen: ZERO_FEN,
-          creditFen: totalRefund,
-        },
-      ],
+      lines,
       memo: `取消周度线材申领 ${claim._id} 退回个人线材池`,
       createdAt: now,
     });
@@ -389,6 +407,73 @@ export async function confirmYarnClaimReceived(
   return tr.doc;
 }
 
+export interface BindWeaverBankCardResult {
+  weaverId: string;
+  realName: string;
+  bankName: string;
+  bankCardLast4: string;
+  bankCardMasked: string;
+  verifyLevel: UserDoc["verifyLevel"];
+}
+
+/**
+ * Binds or updates a weaver's bank payout card (`verifyLevel -> 'payee'`).
+ * Stores AES-256-GCM ciphertext (`enc:v1:...`) in `users.bankCardEncrypted` and returns only masked digits.
+ */
+export async function bindWeaverBankCard(
+  db: DbAdapter,
+  params: {
+    weaverId: string;
+    realName: string;
+    bankName: string;
+    bankCardNo: string;
+    bankCryptoSecret: string;
+    nowUtcMs?: number;
+  },
+): Promise<BindWeaverBankCardResult> {
+  const now = params.nowUtcMs ?? Date.now();
+  const realName = params.realName.trim();
+  const bankName = params.bankName.trim();
+
+  if (realName.length < 2 || realName.length > 20 || /\d/.test(realName)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "收款人真实姓名格式不正确（须为 2-20 位不含数字的姓名）");
+  }
+  if (["默认收款人", "测试用户", "未填写", "未知"].includes(realName)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写真实银行开户姓名");
+  }
+  if (bankName.length < 2 || bankName.length > 40) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "开户行名称须为 2-40 个字符");
+  }
+
+  const { encrypted, last4 } = encryptBankCard(params.bankCardNo, params.bankCryptoSecret);
+  const upd = await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    params.weaverId,
+    () => true,
+    (u) => ({
+      ...u,
+      realName,
+      bankName,
+      bankCardLast4: last4,
+      bankCardEncrypted: encrypted,
+      verifyLevel: u.verifyLevel === "full" ? "full" : "payee",
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated || !upd.doc) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, "未找到织女账号");
+  }
+
+  return {
+    weaverId: upd.doc._id,
+    realName,
+    bankName,
+    bankCardLast4: last4,
+    bankCardMasked: maskBankCard(last4),
+    verifyLevel: upd.doc.verifyLevel,
+  };
+}
+
 export interface SettlementBatchDoc {
   _id: string; // batch_YYYYMMDD
   batchDate: string;
@@ -403,12 +488,14 @@ export interface SettlementBatchDoc {
 /**
  * 14-day batch payout exporter: generates corporate online-banking standard CSV
  * (招商银行 / 网商银行批量转账通用表头) for all weavers with `payableBalanceFen > 0`.
+ * Decrypts AES-256-GCM bank cards only into the transient CSV output and persists only masked tails in `settlementBatches`.
  */
 const SETTLEMENT_LOCK_ID = "settlementBatchLock";
 
 export async function createSettlementBatchAndExportBankCsv(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
+  bankCryptoSecret?: string,
 ): Promise<{ batchId: string; payeeCount: number; totalAmountFen: Fen; csvContent: string }> {
   const ymd = formatCstCompactYmd(nowUtcMs);
   const batchId = `batch_${ymd}`;
@@ -436,17 +523,20 @@ export async function createSettlementBatchAndExportBankCsv(
     const user = await db.get<UserDoc>(COLLECTIONS.USERS, acc.userId);
     if (!user || !user.realName || !user.bankCardEncrypted) continue;
 
+    const plainBankCard = decryptBankCard(user.bankCardEncrypted, bankCryptoSecret);
+    const maskedCard = maskBankCard(user.bankCardLast4 ?? plainBankCard);
     const myPkgs = readyPkgs.filter((p) => p.assignedWeaverId === acc.userId).map((p) => p._id);
     totalFen = addFen(totalFen, acc.payableBalanceFen);
     const yuanStr = (acc.payableBalanceFen / 100).toFixed(2);
-    const memo = `无限天真委托加工费·${batchId}·共${myPkgs.length}包`;
+    const bankSuffix = user.bankName ? `·${user.bankName}` : "";
+    const memo = `无限天真委托加工费·${batchId}·共${myPkgs.length}包${bankSuffix}`;
 
-    lines.push([user.realName, user.bankCardEncrypted, yuanStr, memo].map(csvEscape).join(","));
+    lines.push([user.realName, plainBankCard, yuanStr, memo].map(csvEscape).join(","));
     items.push({
       weaverId: acc.userId,
       weaverNo: user.weaverNo,
       realName: user.realName,
-      bankCard: user.bankCardEncrypted,
+      bankCard: maskedCard,
       amountFen: acc.payableBalanceFen,
       packageIds: myPkgs,
     });

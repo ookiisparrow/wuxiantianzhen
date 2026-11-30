@@ -163,6 +163,38 @@ export async function submitFinishedWork(
       now,
     );
     let finalStatus: OrderPackageDoc["status"] = "ready_to_ship";
+    let archivedReviewId: string | undefined;
+    if (tr.moved) {
+      const sku = pkg.itemsSnapshot[0]?.skuCode;
+      archivedReviewId = newReviewId();
+      const archivedReview: PhotoReviewDoc = {
+        _id: archivedReviewId,
+        scene: "shipment_qc",
+        targetId: pkg._id,
+        weaverId: params.weaverId,
+        skuCode: sku,
+        photoSlots: {
+          frontOnScaleCard: params.photoSlots.frontOnScaleCard,
+          sidePlumpness: params.photoSlots.sidePlumpness,
+        },
+        photoFileIds: [
+          params.photoSlots.frontOnScaleCard,
+          params.photoSlots.sidePlumpness,
+        ],
+        imageHashes: params.imageHashes,
+        duplicateFlag: false,
+        isCalibrationSample: false,
+        requiredVotes: 0,
+        slaDeadlineAt: now,
+        voteCount: 0,
+        status: "archived_skip",
+        finalDecisionBy: "system_skip_archive",
+        version: 1,
+        createdAt: now,
+        decidedAt: now,
+      };
+      await db.insert(COLLECTIONS.PHOTO_REVIEWS, archivedReview);
+    }
     if (tr.moved && tr.doc && shipDoc.fulfillMode === "weaver_self_ship" && params.selfDropoffTrackingNo) {
       const trShip = await transitionStatus(
         db,
@@ -193,7 +225,7 @@ export async function submitFinishedWork(
     if (tr.moved) {
       await compactWeaverQueue(db, params.weaverId, now);
     }
-    return { nextStatus: finalStatus };
+    return { reviewId: archivedReviewId, nextStatus: finalStatus };
   }
 
   // Standard 2-slot photo review path (front + side)
@@ -767,7 +799,10 @@ export async function scheduleMpPickupForShipment(
 ): Promise<{
   scheduled: boolean;
   taskId?: string;
+  orderId?: string;
+  pickupCode?: string;
   carrierCode?: string;
+  trackingNo?: string;
   retries?: number;
   movedToManualHold?: boolean;
 }> {
@@ -820,6 +855,7 @@ export async function scheduleMpPickupForShipment(
       },
       pickupWindow: ship.pickupWindow,
       privacyWaybill: true,
+      billingMode: "platform_prepaid",
     });
 
     const tr = await transitionStatus(
@@ -834,14 +870,20 @@ export async function scheduleMpPickupForShipment(
         senderAddrId: senderAddr._id,
         receiverAddrId: receiverAddr._id,
         kuaidi100TaskId: gw.taskId,
+        kuaidi100OrderId: gw.orderId,
+        pickupCode: gw.pickupCode,
         carrierCode: gw.carrierCode,
+        trackingNo: gw.trackingNo ?? ship.trackingNo,
       }),
       nowUtcMs,
     );
     return {
       scheduled: tr.moved,
       taskId: gw.taskId,
+      orderId: gw.orderId,
+      pickupCode: gw.pickupCode,
       carrierCode: gw.carrierCode,
+      trackingNo: gw.trackingNo,
       retries: ship.pickupRetryCount,
       movedToManualHold: false,
     };
@@ -856,7 +898,7 @@ export async function scheduleMpPickupForShipment(
         "ready_to_ship",
         "cancelled",
         ship.version,
-        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined }),
+        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
         nowUtcMs,
       );
       let movedHold = false;
@@ -896,6 +938,7 @@ export async function handleKuaidi100Webhook(
   params: {
     packageId?: string;
     taskId?: string;
+    orderId?: string;
     state: "picked_up" | "signed" | "pickup_failed" | "lost" | (string & {});
     trackingNo?: string;
     carrierCode?: string;
@@ -917,6 +960,10 @@ export async function handleKuaidi100Webhook(
   }
   if (!ship && params.taskId) {
     const found = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { kuaidi100TaskId: params.taskId });
+    ship = found[0] ?? null;
+  }
+  if (!ship && params.orderId) {
+    const found = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { kuaidi100OrderId: params.orderId });
     ship = found[0] ?? null;
   }
   if (!ship) {
@@ -993,7 +1040,7 @@ export async function handleKuaidi100Webhook(
         ship.status,
         "cancelled",
         ship.version,
-        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined }),
+        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
         now,
       );
     }
@@ -1106,6 +1153,9 @@ export async function handleKuaidi100Webhook(
       };
     }
 
+    const costFen =
+      params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
+
     let curShip = ship;
     if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
       const sTr1 = await transitionStatus(
@@ -1119,6 +1169,7 @@ export async function handleKuaidi100Webhook(
         () => ({
           trackingNo: params.trackingNo ?? curShip.trackingNo,
           carrierCode: params.carrierCode ?? curShip.carrierCode,
+          shippingCostFen: costFen,
         }),
         now,
       );
@@ -1134,13 +1185,18 @@ export async function handleKuaidi100Webhook(
         "in_transit",
         "signed",
         curShip.version,
-        () => ({ trackingNo: params.trackingNo ?? curShip.trackingNo }),
+        () => ({
+          trackingNo: params.trackingNo ?? curShip.trackingNo,
+          carrierCode: params.carrierCode ?? curShip.carrierCode,
+          shippingCostFen: costFen,
+        }),
         now,
       );
       shipSignedMoved = sTr2.moved;
     }
 
     let curPkg = pkg;
+    let pkgShippedMoved = false;
     if (shipSignedMoved && curPkg.status === "ready_to_ship") {
       const pTr1 = await transitionStatus(
         db,
@@ -1153,6 +1209,7 @@ export async function handleKuaidi100Webhook(
         () => ({ shippedAt: now }),
         now,
       );
+      pkgShippedMoved = pTr1.moved;
       if (pTr1.moved) {
         await updateWeaverSpeedFactorOnShipped(db, curPkg, now);
       }
@@ -1174,6 +1231,21 @@ export async function handleKuaidi100Webhook(
       pkgSignedMoved = pTr2.moved;
     }
 
+    // If picked_up webhook was skipped and freight arrived with signed, post ship_fee idempotently (gated on moved)
+    if ((pkgShippedMoved || pkgSignedMoved) && costFen && costFen > 0) {
+      await postLedgerEntry(db, {
+        _id: ledgerKeyShipFee(pkg._id),
+        eventType: "ship_fee",
+        bizId: pkg._id,
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
+        ],
+        memo: `小程序包裹 ${pkg._id} 快递100签收补记运费扣减预充`,
+        createdAt: now,
+      });
+    }
+
     if (pkgSignedMoved) {
       for (const ordId of curPkg.orderIds) {
         await db.atomicUpdate<OrderDoc>(
@@ -1185,6 +1257,45 @@ export async function handleKuaidi100Webhook(
       }
     }
 
+    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
+    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+    return {
+      packageId: pkg._id,
+      shipmentStatus: latestShip.status,
+      packageStatus: latestPkg.status,
+    };
+  }
+
+  if (params.state === "settled_fee") {
+    const costFen =
+      params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
+    const eligibleShip = ship.status === "in_transit" || ship.status === "signed";
+    if (eligibleShip && costFen && costFen > 0) {
+      await db.atomicUpdate<ShipmentDoc>(
+        COLLECTIONS.SHIPMENTS,
+        ship._id,
+        (cur) => cur.version === ship!.version,
+        (cur) => ({
+          ...cur,
+          shippingCostFen: costFen,
+          trackingNo: params.trackingNo ?? cur.trackingNo,
+          carrierCode: params.carrierCode ?? cur.carrierCode,
+          version: cur.version + 1,
+          updatedAt: now,
+        }),
+      );
+      await postLedgerEntry(db, {
+        _id: ledgerKeyShipFee(pkg._id),
+        eventType: "ship_fee",
+        bizId: pkg._id,
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
+        ],
+        memo: `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`,
+        createdAt: now,
+      });
+    }
     const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
     const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
     return {
@@ -1217,13 +1328,20 @@ export async function handleKuaidi100Webhook(
     };
   }
 
-  // Intermediate carrier trajectory push (e.g., "in_transit", "delivering") -> harmless metadata refresh only
-  if (params.trackingNo && ship.status !== "cancelled" && !ship.trackingNo) {
+  // Intermediate carrier trajectory push (e.g., "in_progress", "in_transit", "delivering") -> harmless metadata refresh only
+  const needsTrack = Boolean(params.trackingNo && !ship.trackingNo);
+  const needsCarrier = Boolean(params.carrierCode && !ship.carrierCode);
+  if (ship.status !== "cancelled" && (needsTrack || needsCarrier)) {
     await db.atomicUpdate<ShipmentDoc>(
       COLLECTIONS.SHIPMENTS,
       ship._id,
       (cur) => cur.version === ship!.version,
-      (cur) => ({ ...cur, trackingNo: params.trackingNo, updatedAt: now }),
+      (cur) => ({
+        ...cur,
+        trackingNo: params.trackingNo ?? cur.trackingNo,
+        carrierCode: params.carrierCode ?? cur.carrierCode,
+        updatedAt: now,
+      }),
     );
   }
   return {
@@ -1285,23 +1403,17 @@ export async function sweepSettleEligiblePackages(
 
     let craftTotal = ZERO_FEN;
     let yarnAccrualTotal = ZERO_FEN;
-    let shipShare = ZERO_FEN;
     for (const item of pkg.itemsSnapshot) {
       for (let q = 0; q < item.qty; q++) {
         craftTotal = addFen(craftTotal, item.craftFeeFen);
         yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
       }
-      if (item.weaverShipShareFen > shipShare) shipShare = item.weaverShipShareFen;
     }
 
-    // If township weaver self-shipped at station, waive weaverShipShareFen and pass standard reimbursement separately (EXP_SHIPPING_PLATFORM)
     const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
     let selfShipReimb = ZERO_FEN;
-    if (shipDoc?.fulfillMode === "weaver_self_ship") {
-      shipShare = ZERO_FEN;
-      if (shipDoc.selfShipReimbFen) {
-        selfShipReimb = shipDoc.selfShipReimbFen;
-      }
+    if (shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen) {
+      selfShipReimb = shipDoc.selfShipReimbFen;
     }
 
     const rejectedReviews = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
@@ -1330,7 +1442,7 @@ export async function sweepSettleEligiblePackages(
           packageId: pkg._id,
           weaverId: pkg.assignedWeaverId!,
           craftFeeFen: craftTotal,
-          weaverShipShareFen: shipShare,
+          weaverShipShareFen: ZERO_FEN,
           yarnPoolAccrualFen: yarnAccrualTotal,
           selfShipReimbFen: selfShipReimb,
           nowUtcMs,

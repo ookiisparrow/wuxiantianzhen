@@ -316,10 +316,10 @@ test("#8: Bank payout export blocks next-day duplicate batch while an exported b
     nowUtcMs: t0,
   });
 
-  // Day 1 export succeeds
+  // Day 1 export succeeds (full 3000 net craft fee, no double deduction)
   const b1 = await createSettlementBatchAndExportBankCsv(db, t0);
   assert.equal(b1.payeeCount, 1);
-  assert.equal(b1.totalAmountFen, asFen(2700));
+  assert.equal(b1.totalAmountFen, asFen(3000));
 
   // Day 2 export BEFORE confirming Day 1 paid MUST be blocked (prevents double payout!)
   await assert.rejects(
@@ -524,7 +524,7 @@ test("#11: sweepSettleEligiblePackages rolls back settled_ready to signed if led
   const pkgAfterOk = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_r11_tx"))!;
   assert.equal(pkgAfterOk.status, "settled_ready");
   const acc = (await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(weaver._id)))!;
-  assert.equal(acc.payableBalanceFen, asFen(2500));
+  assert.equal(acc.payableBalanceFen, asFen(2800));
 });
 
 test("#12: Concurrent Douyin CSV commits claim externalOrderIndex first and NEVER create duplicate packages", async () => {
@@ -670,7 +670,7 @@ test("Blast-radius proof: WxCloudDbAdapter.transaction runs re-entrant postLedge
 
   assert.equal(runTxCalls, 1, "Nested postLedgerEntry + atomicUpdate MUST execute inside a single CloudBase runTransaction");
   const acc = await adapter.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId("usr_wx_1"));
-  assert.equal(acc?.payableBalanceFen, asFen(2500));
+  assert.equal(acc?.payableBalanceFen, asFen(2800));
   assert.equal(acc?.yarnPoolBalanceFen, asFen(600));
 });
 

@@ -1,5 +1,6 @@
 import type { AddressDoc, Fen } from "@wxtz/shared";
 export * from "./webhooks.ts";
+export * from "./kuaidi100.ts";
 
 /**
  * Hexagonal Ports & Adapters layer for all external 3rd-party gateways.
@@ -35,9 +36,18 @@ export interface LogisticsPort {
     pickupWindow?: string;
     privacyWaybill: boolean; // MUST be true to hide buyer plaintext phone/name from weaver
     insuredValueFen?: Fen;
-  }): Promise<{ taskId: string; carrierCode: string }>;
+    billingMode?: "platform_prepaid" | "sender_cod";
+    carrierCode?: string;
+    cargoName?: string;
+    weightKg?: string;
+  }): Promise<{ taskId: string; orderId?: string; carrierCode: string; trackingNo?: string; pickupCode?: string }>;
 
-  cancelPickup(taskId: string, reason: string): Promise<void>;
+  cancelPickup(
+    taskId: string,
+    reason: string,
+    orderId?: string,
+    billingMode?: "platform_prepaid" | "sender_cod",
+  ): Promise<void>;
 }
 
 export interface NotificationPort {
@@ -66,24 +76,34 @@ export interface ContentSecurityPort {
   checkTextSafe(params: { openid: string; content: string }): Promise<{ pass: boolean }>;
 }
 
+export interface WeChatIdentityPort {
+  /** Exchanges WeChat `<button open-type="getPhoneNumber">` one-time code for server-verified phone */
+  resolvePhoneByCode(params: {
+    app: "mp-buyer" | "mp-weaver";
+    code: string;
+  }): Promise<{ phone: string }>;
+}
+
 export interface ExternalPorts {
   payment: PaymentPort;
   logistics: LogisticsPort;
   notify: NotificationPort;
   contentSec: ContentSecurityPort;
+  identity?: WeChatIdentityPort;
 }
 
 export interface MockExternalPortLogs {
   prepays: Parameters<PaymentPort["createJsapiPrepay"]>[0][];
   refunds: Parameters<PaymentPort["initiateRefund"]>[0][];
   pickups: Array<
-    Parameters<LogisticsPort["scheduleDoorstepPickup"]>[0] | { cancel: string; reason: string }
+    Parameters<LogisticsPort["scheduleDoorstepPickup"]>[0] | { cancel: string; reason: string; orderId?: string }
   >;
   notifications: Array<
     ({ type: "subscribe" } & Parameters<NotificationPort["sendMiniProgramSubscribe"]>[0]) |
     ({ type: "sms" } & Parameters<NotificationPort["sendUrgentSms"]>[0])
   >;
   imageChecks: Parameters<ContentSecurityPort["submitImageCheckAsync"]>[0][];
+  phoneResolves: Parameters<WeChatIdentityPort["resolvePhoneByCode"]>[0][];
 }
 
 /**
@@ -98,10 +118,21 @@ export function createMockExternalPorts(): ExternalPorts & {
     pickups: [],
     notifications: [],
     imageChecks: [],
+    phoneResolves: [],
   };
 
   return {
     logs,
+    identity: {
+      async resolvePhoneByCode(p) {
+        logs.phoneResolves.push(p);
+        const stripped = p.code.replace(/^wx_phone_/, "").trim();
+        if (!/^1\d{10}$/.test(stripped)) {
+          throw new Error(`Invalid mock WeChat phone code: ${p.code}`);
+        }
+        return { phone: stripped };
+      },
+    },
     payment: {
       async createJsapiPrepay(p) {
         logs.prepays.push(p);
@@ -115,10 +146,15 @@ export function createMockExternalPorts(): ExternalPorts & {
     logistics: {
       async scheduleDoorstepPickup(p) {
         logs.pickups.push(p);
-        return { taskId: `kd100_${p.packageId}`, carrierCode: "zhongtong" };
+        return {
+          taskId: `kd100_${p.packageId}`,
+          orderId: `kd100_ord_${p.packageId}`,
+          carrierCode: p.carrierCode ?? "zhongtong",
+          pickupCode: "2241",
+        };
       },
-      async cancelPickup(taskId, reason) {
-        logs.pickups.push({ cancel: taskId, reason });
+      async cancelPickup(taskId, reason, orderId) {
+        logs.pickups.push({ cancel: taskId, reason, orderId });
       },
     },
     notify: {

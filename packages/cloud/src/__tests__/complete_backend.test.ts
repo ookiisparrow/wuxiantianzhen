@@ -626,8 +626,8 @@ test("2. Douyin admin.importDouyinLogistics advances ready_to_ship -> shipped ->
     { packageId: pkgId, decision: "accept" },
   );
 
-  // Weaver takes 10 hours (600 min vs 90 standardMin -> raw 0.15 clamped to floor 0.6; 1.0*0.9 + 0.6*0.1 = 0.96)
-  const tSeal = tAccept + 10 * HOUR_MS;
+  // Weaver takes 24 hours (1440 min vs 432 min expected wall-clock at 300 min/day -> raw 0.30 clamped to floor 0.6; 1.0*0.9 + 0.6*0.1 = 0.96)
+  const tSeal = tAccept + 24 * HOUR_MS;
   await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_w_dy", adminJwtSecret: SECRET, nowUtcMs: tSeal },
     "weaver.submitFinishedWork",

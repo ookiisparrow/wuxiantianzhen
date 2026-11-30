@@ -138,7 +138,7 @@ test("WxCloudDbAdapter + createCloudMainHandler mock CloudBase SDK integration",
 
   const loginRes = await main({
     action: "auth.login",
-    payload: { phone: "13900008888", nickname: "测试买家" },
+    payload: { phoneCode: "wx_phone_13900008888", nickname: "测试买家" },
   });
   assert.equal(loginRes.ok, true);
 });

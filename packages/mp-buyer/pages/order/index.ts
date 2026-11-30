@@ -9,6 +9,7 @@ Page({
 
   data: {
     submitting: false,
+    isLocalDev: false,
     productId: "",
     receiverAddrId: "",
     contactName: "",
@@ -30,11 +31,30 @@ Page({
 
   onShow() {
     const app = typeof getApp === "function" ? getApp() : null;
+    this.setData({ isLocalDev: Boolean(app?.globalData?.localDev?.enabled) });
     const pendingId = app?.globalData?.pendingCheckoutProductId;
     if (pendingId) {
       app.globalData.pendingCheckoutProductId = "";
       this.setData({ productId: String(pendingId) });
     }
+  },
+
+  async onFillLocalDemoAddress() {
+    if (!this.data.isLocalDev) return;
+    const demo = {
+      contactName: "陈买家",
+      contactPhone: "13955556666",
+      province: "浙江省",
+      city: "杭州市",
+      district: "西湖区",
+      detail: "文三路 99 号",
+      isDefault: true,
+    };
+    this.setData(demo);
+    await ensureBuyerLoggedIn(demo.contactPhone);
+    const saved = await callBuyerCloud("buyer.saveAddress", demo);
+    this.setData({ receiverAddrId: saved._id });
+    wx.showToast({ title: "已填入演示收货地址", icon: "success" });
   },
 
   async onChooseWechatAddress() {

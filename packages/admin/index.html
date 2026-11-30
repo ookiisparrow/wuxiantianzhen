@@ -93,7 +93,7 @@
         </div>
       </section>
 
-      <!-- ③ 中通吉快递管家分组待打单 + 停工卡单干预 -->
+      <!-- ③ 中通吉快递管家分组待打单 + 停工卡单干预 + 开工套装寄发 + 抖店运单回导 -->
       <section class="panel" id="ws-ship">
         <div class="grid-2">
           <div class="card">
@@ -103,13 +103,34 @@
           </div>
           <div class="card">
             <h2>🚨 停工熔断 / 人工挂起包裹 (manual_hold)</h2>
-            <p class="muted">队首超 24h+6h 清醒时间未动工已自动收回；以下为多次改派未接或需人工改期包裹。</p>
+            <p class="muted">队首超 24h+6h 清醒时间未动工已自动收回；可直接指派织女 ID 或留空回池重派。</p>
             <div id="manualHoldList" class="list-stack"></div>
+            <div id="manualHoldResult" class="result-box"></div>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top: 16px">
+          <div class="card">
+            <h2>🎁 平台自备开工套装待发清单（起步线材 + 二维码袋 + 封签）</h2>
+            <p class="muted">新签约织女自动进入待发队列，填写发出单号后织女端可见并确认签收。</p>
+            <div id="starterKitList" class="list-stack"></div>
+            <div id="starterKitResult" class="result-box"></div>
+          </div>
+          <div class="card">
+            <h2>🚚 抖店发货单号 / 签收状态批量回导</h2>
+            <p class="muted">导入中通吉或抖店导出的物流 JSON 行，推进 <code>ready_to_ship -> shipped -> signed</code>。</p>
+            <label class="textarea-label">
+              抖店物流回导 JSON
+              <textarea id="douyinLogisticsJson" rows="4">[{"externalOrderId":"DY20261124001","trackingNo":"ZT7580000112233","carrierCode":"zhongtong"}]</textarea>
+            </label>
+            <div class="btn-group" style="margin-top: 8px">
+              <button class="btn-primary" id="btnImportDouyinLogistics">批量回导抖店物流单号</button>
+            </div>
+            <div id="douyinLogisticsResult" class="result-box"></div>
           </div>
         </div>
       </section>
 
-      <!-- ④ 四步漏斗实物考级终验/签约开通 + 2h超时10秒仲裁 -->
+      <!-- ④ 四步漏斗实物考级终验/签约开通 + 2h超时10秒仲裁 + 退货站点与丢件理赔 -->
       <section class="panel" id="ws-funnel">
         <div class="grid-2">
           <div class="card">
@@ -126,6 +147,25 @@
               <button class="btn-primary" id="btnApproveWeaver">确认协议签署 · 正式开通织女（零押金）</button>
             </div>
             <div id="funnelResult" class="result-box"></div>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top: 16px">
+          <div class="card">
+            <h2>🧭 漏斗待审队列（作品 / 试钩 / 实物终验 / 供需等候池）</h2>
+            <p class="muted">按当前订单增速控制放行节奏，支持一键流转下一环节或释放 <code>wait_capacity</code>。</p>
+            <div id="funnelQueueList" class="list-stack"></div>
+            <div id="funnelQueueResult" class="result-box"></div>
+          </div>
+          <div class="card">
+            <h2>🔄 平台退货站点（二段结款）与丢件快递理赔</h2>
+            <p class="muted">抖店 7 天无理由退回站点先付部分工价、重售补尾款；快递丢件先结织女后向快递理赔。</p>
+            <div class="form-row">
+              <input id="retPkgId" placeholder="抖店已签收 packageId" />
+              <input id="retAdvanceBp" type="number" value="5000" min="100" max="10000" placeholder="先付万分比(5000=50%)" />
+              <button class="btn-ghost" id="btnRecordDouyinReturn">登记退回站点并先付</button>
+            </div>
+            <div id="afterSaleList" class="list-stack" style="margin-top: 10px"></div>
+            <div id="afterSaleResult" class="result-box"></div>
           </div>
         </div>
       </section>

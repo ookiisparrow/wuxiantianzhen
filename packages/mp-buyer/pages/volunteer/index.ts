@@ -19,6 +19,7 @@ Page({
       q5: "A",
     } as Record<string, string>,
     reviewIdInput: "",
+    pendingReviews: [] as any[],
     card: null as any,
     cardOpenedAt: 0,
     minDwellReady: false,
@@ -27,8 +28,25 @@ Page({
     availableTags: ["针目匀称", "塞棉饱满", "尺寸达标", "收口微露棉", "尺寸偏小"],
   },
 
+  onShow() {
+    this.loadPendingList();
+  },
+
   onUnload() {
     if (this._timer) clearTimeout(this._timer);
+  },
+
+  async loadPendingList() {
+    try {
+      const res = await callBuyerCloud("volunteer.listPending", {});
+      this.setData({
+        isActiveVolunteer: Boolean(res?.isActive),
+        points: Number(res?.points || 0),
+        pendingReviews: Array.isArray(res?.pendingReviews) ? res.pendingReviews : [],
+      });
+    } catch {
+      // Ignore if not logged in or user is a weaver
+    }
   },
 
   onSelectExamAnswer(e: any) {
@@ -49,6 +67,7 @@ Page({
         points: vol.points ?? 10,
       });
       wx.showToast({ title: "5题找茬满分 · 荣任陪审员！", icon: "success" });
+      await this.loadPendingList();
     } finally {
       this._busy = false;
       this.setData({ submitting: false });
@@ -57,6 +76,13 @@ Page({
 
   onInputReviewId(e: any) {
     this.setData({ reviewIdInput: e.detail.value || "" });
+  },
+
+  onPickPendingReview(e: any) {
+    const id = String(e.currentTarget?.dataset?.id || "");
+    if (!id) return;
+    this.setData({ reviewIdInput: id });
+    this.onLoadBlindCard();
   },
 
   async onLoadBlindCard() {
@@ -115,6 +141,7 @@ Page({
         points: this.data.points + 2,
       });
       wx.showToast({ title: `投票已收录（状态：${res.reviewStatus}）`, icon: "success" });
+      await this.loadPendingList();
     } finally {
       this._busy = false;
       this.setData({ submitting: false });

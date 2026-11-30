@@ -37,11 +37,11 @@ export function clampSpeedFactor(v: number): number {
 }
 
 export function countRestDaysInHorizon(
-  restDays: readonly string[],
+  restDays: readonly string[] | undefined,
   nowUtcMs: number,
   horizonDays: number,
 ): number {
-  if (horizonDays <= 0 || restDays.length === 0) return 0;
+  if (horizonDays <= 0 || !restDays || restDays.length === 0) return 0;
   const set = new Set(restDays);
   let count = 0;
   for (let d = 0; d < horizonDays; d++) {

@@ -230,6 +230,7 @@ export const CLOUD_INDEX_SPEC = {
     },
     { name: "idx_trackingNo", keys: [{ field: "trackingNo", direction: 1 }], sparse: true },
     { name: "idx_kuaidi100TaskId", keys: [{ field: "kuaidi100TaskId", direction: 1 }], sparse: true },
+    { name: "idx_kuaidi100OrderId", keys: [{ field: "kuaidi100OrderId", direction: 1 }], sparse: true },
   ],
   [COLLECTIONS.PAYMENTS]: [
     { name: "uk_wxTransactionId", keys: [{ field: "wxTransactionId", direction: 1 }], unique: true, sparse: true },

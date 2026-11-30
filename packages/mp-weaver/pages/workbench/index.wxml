@@ -1,4 +1,15 @@
 <view class="workbench">
+  <view wx:if="{{isLocalDev}}" class="card">
+    <view class="summary-header">
+      <text class="metric-label">本机联调角色切换（{{localOpenid}}）</text>
+    </view>
+    <view class="action-row" style="margin-top: 8rpx">
+      <view class="btn-ghost" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧(织女1)</view>
+      <view class="btn-ghost" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手(织女2)</view>
+      <view class="btn-ghost" data-openid="oid_w_cand_01" bindtap="onSwitchLocalRole">周新织女(待签约)</view>
+    </view>
+  </view>
+
   <view class="card summary-card">
     <view class="summary-header">
       <text class="weaver-no">工号：{{weaverNo}}</text>
@@ -12,6 +23,26 @@
       <view class="metric" wx:if="{{redeemableSkeins >= 1}}">
         <text class="metric-label">你有 {{redeemableSkeins}} 团免费毛线可领</text>
       </view>
+    </view>
+    <view class="action-row" style="margin-top: 12rpx">
+      <text wx:if="{{hasBankCard}}" class="metric-label">收款卡：{{bankName}} {{bankCardMasked}}</text>
+      <view class="btn-ghost" bindtap="onToggleBankForm">{{hasBankCard ? "修改收款卡" : "绑定收款银行卡"}}</view>
+    </view>
+    <view wx:if="{{showBankForm}}" class="bank-form" style="margin-top: 12rpx">
+      <input placeholder="收款人姓名" data-field="realName" value="{{bankRealNameInput}}" bindinput="onBankInput" />
+      <input placeholder="开户银行（如中国银行）" data-field="bankName" value="{{bankNameInput}}" bindinput="onBankInput" />
+      <input placeholder="银行卡号（16到19位数字）" type="number" data-field="bankCardNo" value="{{bankCardNoInput}}" bindinput="onBankInput" />
+      <view class="btn-primary" bindtap="onSaveBankCard">保存收款卡</view>
+    </view>
+  </view>
+
+  <view wx:if="{{starterKitStatus === 'shipped'}}" class="card">
+    <view class="pkg-top">
+      <text class="pkg-id">开工材料包已寄出</text>
+      <text class="badge badge-head">单号 {{starterKitTrackingNo}}</text>
+    </view>
+    <view class="action-row">
+      <view class="btn-primary" bindtap="onConfirmStarterKitReceived">我已收到材料包</view>
     </view>
   </view>
 
@@ -55,7 +86,7 @@
         >完工交片</view>
       </view>
 
-      <!-- 审照通过或余货直通：扫码贴袋封签 -->
+      <!-- 审照通过或余货直通：扫码装袋准备寄出 -->
       <view wx:elif="{{item.status === 'awaiting_seal'}}" class="action-row">
         <view
           class="btn-primary"
@@ -63,7 +94,7 @@
           data-status="awaiting_seal"
           data-reviewmode="{{item.reviewMode}}"
           bindtap="onOpenSubmit"
-        >扫码贴袋 · 封签待发</view>
+        >扫码装袋准备寄出</view>
       </view>
     </view>
   </block>

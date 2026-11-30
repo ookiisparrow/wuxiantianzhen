@@ -95,8 +95,8 @@ test("Double-entry ledger separates pure craft fee from material cost, blocks ov
   const dep = await recordWeaverDeposit(db, weaverId, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, 1000);
   assert.equal(dep.posted, true);
 
-  // 2. Accrue 3 settled packages: pure craft ¥28 (2800), ship share ¥3 (300), material BOM ¥6 (600)
-  // Weaver payable = 2800 - 300 = 2500/pkg (material 600 NEVER deducted from pure craft fee!)
+  // 2. Accrue 3 settled packages: net take-home pure craft ¥28 (2800), metadata ship share ¥3 (300, NEVER double-deducted), material BOM ¥6 (600)
+  // Weaver payable = 2800/pkg (full net take-home; material 600 & shipShare 300 NEVER deducted from pure craft fee!)
   for (const pkgId of ["pkg_a", "pkg_b", "pkg_c"]) {
     const res = await accrueSettledPackage(db, {
       packageId: pkgId,
@@ -120,10 +120,10 @@ test("Double-entry ledger separates pure craft fee from material cost, blocks ov
   assert.equal(dup.posted, false);
   assert.equal(dup.alreadyExists, true);
 
-  // Check balances: payable = 7500, yarnPool = 1800, deposit = 20000
+  // Check balances: payable = 8400 (3 * 2800), yarnPool = 1800, deposit = 20000
   const rec1 = await reconcileWeaverAccount(db, weaverId);
   assert.equal(rec1.ok, true);
-  assert.equal(rec1.computed.payableBalanceFen, 7500);
+  assert.equal(rec1.computed.payableBalanceFen, 8400);
   assert.equal(rec1.computed.yarnPoolBalanceFen, 1800);
   assert.equal(rec1.computed.depositFen, 20000);
 
@@ -175,7 +175,7 @@ test("Double-entry ledger separates pure craft fee from material cost, blocks ov
   assert.equal(rec2.ok, true);
   assert.equal(rec2.computed.yarnPoolBalanceFen, 0);
   assert.equal(rec2.computed.depositFen, 0);
-  assert.equal(rec2.computed.payableBalanceFen, 7500);
+  assert.equal(rec2.computed.payableBalanceFen, 8400);
 });
 
 test("Cross-MP unified identity merges by phone, survives company openid reset, and blocks self-orders", async () => {
