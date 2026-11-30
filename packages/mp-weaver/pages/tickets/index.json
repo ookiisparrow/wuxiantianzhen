@@ -1,3 +1,5 @@
 {
-  "navigationBarTitleText": "遇到问题找客服"
+  "navigationBarTitleText": "找客服帮忙",
+  "navigationBarBackgroundColor": "#F5F6F8",
+  "navigationBarTextStyle": "black"
 }

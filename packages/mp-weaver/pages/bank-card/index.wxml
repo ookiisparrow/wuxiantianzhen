@@ -1,47 +1,39 @@
-<view class="bc-page">
-  <view class="l1-card">
-    <text class="t-h1">填写收款储蓄卡</text>
-    <text class="t-desc block-sm" wx:if="{{currentMasked}}">当前已绑卡号：{{currentMasked}}</text>
-    <text class="t-desc block-sm" wx:else>仅支持本人名下储蓄卡，卡号加密保存。</text>
+<view class="v10-screen">
+  <text class="v10-h1">填写收款储蓄卡</text>
+  <text class="v10-lead">仅支持本人名下储蓄卡（不支持信用卡），用于发放手工费。</text>
 
-    <view class="field-block" style="margin-top: 28rpx;">
-      <text class="field-label">姓名</text>
+  <view class="bc-form">
+    <view>
+      <text class="field-label">持卡人姓名</text>
       <input
-        class="field-input"
+        class="big-input"
         value="{{realName}}"
         data-field="realName"
         bindinput="onFieldInput"
-        placeholder="请填写本人真实姓名"
+        placeholder="例如 张桂芬"
       />
     </view>
 
-    <view class="field-block">
-      <text class="field-label">储蓄卡号</text>
+    <view>
+      <text class="field-label">储蓄卡卡号</text>
       <input
-        class="field-input"
+        class="big-input"
         type="number"
         value="{{bankCardNo}}"
         data-field="bankCardNo"
         bindinput="onFieldInput"
-        placeholder="请输入 12 到 19 位卡号"
+        placeholder="例如 6228 4804 0012 3456 789"
       />
+      <text class="bin-hint">{{bankHint}}</text>
     </view>
 
-    <view class="field-block" style="margin-bottom: 0;">
-      <text class="field-label">开户银行</text>
-      <input
-        class="field-input"
-        value="{{bankName}}"
-        data-field="bankName"
-        bindinput="onFieldInput"
-        placeholder="输入卡号自动识别，可补充支行"
-      />
-    </view>
-
-    <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
-
-    <button class="btn-primary block-mt" bindtap="onSaveBankCard" disabled="{{submitting}}">
-      {{submitting ? '正在保存...' : '保存储蓄卡'}}
-    </button>
+    <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
   </view>
+
+  <button
+    class="v10-cta {{ready ? '' : 'muted-cta'}}"
+    style="margin-top: auto;"
+    bindtap="onSaveBankCard"
+    disabled="{{submitting}}"
+  >{{submitting ? '正在保存...' : '保存收款卡'}}</button>
 </view>

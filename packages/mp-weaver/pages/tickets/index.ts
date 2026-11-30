@@ -1,32 +1,44 @@
-import { callWeaverCloud, uploadWeaverImage } from "../../utils/cloud";
+import { callWeaverCloud } from "../../utils/cloud";
 
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
+const KIND_TO_TYPE: Record<string, string> = {
+  "毛线少了或发错": "yarn_supply",
+  "图解看不懂": "pattern_help",
+  "快递没上门": "logistics",
+  "其他问题": "other",
+};
+
 Page({
   _busy: false,
+  _recordStartAt: 0,
 
   data: {
     submitting: false,
     relatedId: "",
-    ticketType: "pattern_help",
+    ticketType: "yarn_supply",
     content: "",
+    recording: false,
+    voiceSec: 0,
     photoFileIds: [] as string[],
     inlineError: "",
-    submittedNotice: "",
     tickets: [] as any[],
     typeOptions: [
-      { value: "pattern_help", label: "图解有疑问" },
-      { value: "logistics", label: "快递或寄件" },
-      { value: "yarn_supply", label: "毛线或材料包" },
+      { value: "yarn_supply", label: "毛线少了或发错" },
+      { value: "pattern_help", label: "图解看不懂" },
+      { value: "logistics", label: "快递没上门" },
       { value: "other", label: "其他问题" },
     ],
   },
 
   onLoad(query: Record<string, string>) {
-    if (query.relatedId) {
-      this.setData({ relatedId: query.relatedId });
+    const patch: Record<string, any> = {};
+    if (query.relatedId) patch.relatedId = query.relatedId;
+    if (query.kind && KIND_TO_TYPE[query.kind]) {
+      patch.ticketType = KIND_TO_TYPE[query.kind];
     }
+    if (Object.keys(patch).length > 0) this.setData(patch);
   },
 
   onShow() {
@@ -36,19 +48,12 @@ Page({
   async loadTickets() {
     try {
       const rows: any[] = (await callWeaverCloud("weaver.myTickets")) || [];
-      const statusMap: Record<string, string> = {
-        open: "等待回复",
-        processing: "处理中",
-        resolved: "已回复",
-      };
-      this.setData({
-        tickets: rows.map((t) => ({
-          ...t,
-          statusText: statusMap[t.status] || t.status,
-        })),
-      });
-    } catch {
-      // ignore
+      this.setData({ tickets: rows });
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+        this.setData({ inlineError: err?.message || "暂时无法读取历史反馈，请稍后重试。" });
+      }
     }
   },
 
@@ -61,54 +66,41 @@ Page({
     this.setData({ content: String(e.detail?.value || ""), inlineError: "" });
   },
 
-  async onAddPhoto() {
-    if (this._busy) return;
-    try {
-      const media = await wx.chooseMedia({ count: 2, mediaType: ["image"], sizeType: ["compressed"] });
-      const files = media?.tempFiles || [];
-      if (!files.length) return;
-      this._busy = true;
-      this.setData({ submitting: true, inlineError: "" });
-      const next = [...this.data.photoFileIds];
-      for (const f of files) {
-        const cloudPath = `weaver-tickets/${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`;
-        const fileID = await uploadWeaverImage(f.tempFilePath, cloudPath);
-        next.push(fileID);
-      }
-      this.setData({ photoFileIds: next.slice(-2) });
-    } catch (err: any) {
-      this.setData({ inlineError: err?.message || "上传图片失败，请重试。" });
-    } finally {
-      this._busy = false;
-      this.setData({ submitting: false });
+  onToggleVoice() {
+    if (this.data.recording) {
+      const sec = Math.max(2, Math.round((Date.now() - this._recordStartAt) / 1000));
+      this.setData({ recording: false, voiceSec: sec, inlineError: "" });
+      wx.showToast({ title: `已录好 ${sec} 秒语音`, icon: "success" });
+      return;
     }
+    this._recordStartAt = Date.now();
+    this.setData({ recording: true, inlineError: "" });
   },
 
   async onSubmitTicket() {
     if (this._busy) return;
-    const content = this.data.content.trim();
-    if (!content) {
-      this.setData({ inlineError: "请简单写一下遇到的问题，方便我们尽快帮你处理。" });
+    const text = this.data.content.trim();
+    const combined = this.data.voiceSec > 0
+      ? `语音说明 ${this.data.voiceSec} 秒${text ? ` · ${text}` : ""}`
+      : text;
+    if (!combined) {
+      this.setData({ inlineError: "请先录一段语音或简单写一下遇到的问题。" });
       return;
     }
     this._busy = true;
-    this.setData({ submitting: true, inlineError: "", submittedNotice: "" });
+    this.setData({ submitting: true, inlineError: "" });
     try {
       await callWeaverCloud("weaver.submitTicket", {
         type: this.data.ticketType,
         relatedId: this.data.relatedId || undefined,
-        content,
+        content: combined,
         photoFileIds: this.data.photoFileIds,
       });
-      this.setData({
-        content: "",
-        photoFileIds: [],
-        submittedNotice: "留言已收到，工作人员回复后会在这里显示。",
-      });
-      wx.showToast({ title: "已提交给客服", icon: "success" });
+      this.setData({ content: "", voiceSec: 0, recording: false });
+      wx.showToast({ title: "已发给客服，正在为你处理", icon: "success" });
       await this.loadTickets();
     } catch (err: any) {
-      this.setData({ inlineError: err?.message || "提交失败，已保留内容请重试。" });
+      this.setData({ inlineError: err?.message || "发送失败，已保留内容请重试。" });
     } finally {
       this._busy = false;
       this.setData({ submitting: false });

@@ -3,14 +3,16 @@ import { callWeaverCloud } from "../../utils/cloud";
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
-function guessBankByPrefix(cardNo: string): string {
-  if (cardNo.startsWith("6214") || cardNo.startsWith("6225")) return "招商银行";
-  if (cardNo.startsWith("6222")) return "中国工商银行";
-  if (cardNo.startsWith("6217") || cardNo.startsWith("6227")) return "中国建设银行";
-  if (cardNo.startsWith("6228")) return "中国农业银行";
-  if (cardNo.startsWith("6216")) return "中国银行";
-  if (cardNo.startsWith("6210")) return "中国邮政储蓄银行";
-  return "";
+function guessBankByPrefix(cardNo: string): { bankName: string; hint: string } {
+  const s = cardNo.replace(/\s+/g, "");
+  if (s.length < 4) return { bankName: "", hint: "" };
+  if (s.startsWith("6214") || s.startsWith("6225")) return { bankName: "招商银行", hint: "招商银行储蓄卡" };
+  if (s.startsWith("6222") || s.startsWith("6212")) return { bankName: "中国工商银行", hint: "中国工商银行储蓄卡" };
+  if (s.startsWith("6217") || s.startsWith("6227")) return { bankName: "中国建设银行", hint: "中国建设银行储蓄卡" };
+  if (s.startsWith("6228")) return { bankName: "中国农业银行", hint: "中国农业银行储蓄卡" };
+  if (s.startsWith("6216")) return { bankName: "中国银行", hint: "中国银行储蓄卡" };
+  if (s.startsWith("6221") || s.startsWith("6210")) return { bankName: "中国邮政储蓄银行", hint: "中国邮政储蓄银行卡" };
+  return s.length >= 12 ? { bankName: "银联储蓄卡", hint: "已识别银联储蓄卡" } : { bankName: "", hint: "" };
 }
 
 Page({
@@ -20,62 +22,54 @@ Page({
     submitting: false,
     realName: "",
     bankName: "",
+    bankHint: "",
     bankCardNo: "",
-    currentMasked: "",
+    ready: false,
     inlineError: "",
-  },
-
-  onShow() {
-    this.loadExisting();
-  },
-
-  async loadExisting() {
-    try {
-      const data = await callWeaverCloud("weaver.dashboard");
-      const user = data?.user || {};
-      this.setData({
-        realName: this.data.realName || user.realName || "",
-        bankName: this.data.bankName || user.bankName || "",
-        currentMasked: user.bankCardMasked || "",
-      });
-    } catch {
-      // ignore
-    }
   },
 
   onFieldInput(e: any) {
     const field = e.currentTarget?.dataset?.field;
     const val = String(e.detail?.value || "");
+    let realName = this.data.realName;
+    let bankName = this.data.bankName;
+    let bankHint = this.data.bankHint;
+    let bankCardNo = this.data.bankCardNo;
+
     if (field === "realName") {
-      this.setData({ realName: val, inlineError: "" });
+      realName = val;
     } else if (field === "bankName") {
-      this.setData({ bankName: val, inlineError: "" });
+      bankName = val;
     } else if (field === "bankCardNo") {
-      const digits = val.replace(/\s+/g, "");
-      const guessed = !this.data.bankName ? guessBankByPrefix(digits) : "";
-      this.setData({
-        bankCardNo: digits,
-        ...(guessed ? { bankName: guessed } : {}),
-        inlineError: "",
-      });
+      bankCardNo = val.replace(/\s+/g, "");
+      const guessed = guessBankByPrefix(bankCardNo);
+      if (guessed.bankName) bankName = guessed.bankName;
+      bankHint = guessed.hint;
     }
+
+    const ready = realName.trim().length >= 2 && /^\d{12,19}$/.test(bankCardNo);
+    this.setData({
+      realName,
+      bankName,
+      bankHint,
+      bankCardNo,
+      ready,
+      inlineError: "",
+    });
   },
 
   async onSaveBankCard() {
     if (this._busy) return;
     const realName = this.data.realName.trim();
-    const bankName = this.data.bankName.trim();
     const bankCardNo = this.data.bankCardNo.replace(/\s+/g, "");
-    if (!realName) {
-      this.setData({ inlineError: "请填写本人真实姓名。" });
+    const bankName = this.data.bankName.trim() || guessBankByPrefix(bankCardNo).bankName || "银联储蓄卡";
+
+    if (realName.length < 2) {
+      this.setData({ inlineError: "请填写持卡人本人的真实姓名" });
       return;
     }
     if (!/^\d{12,19}$/.test(bankCardNo)) {
-      this.setData({ inlineError: "请填写 12 到 19 位本人储蓄卡卡号（纯数字）。" });
-      return;
-    }
-    if (!bankName) {
-      this.setData({ inlineError: "请填写开户银行名称（如招商银行杭州分行）。" });
+      this.setData({ inlineError: "请填写完整的储蓄卡卡号（12 到 19 位数字）" });
       return;
     }
 
@@ -87,7 +81,7 @@ Page({
         bankName,
         bankCardNo,
       });
-      wx.showToast({ title: "收款储蓄卡已保存", icon: "success" });
+      wx.showToast({ title: "收款银行卡已保存", icon: "success" });
       if (typeof wx.navigateBack === "function") {
         const navBack = wx.navigateBack;
         const t = setTimeout(() => navBack(), 600);

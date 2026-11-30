@@ -11,10 +11,12 @@ Page({
     pendingConfirmYuan: "0.00",
     monthEarnedYuan: "0.00",
     hasBankCard: false,
+    realName: "",
     bankName: "",
     bankCardMasked: "",
-    defaultAddrSummary: "",
+    cardTail: "",
     entries: [] as any[],
+    loadError: "",
   },
 
   onShow() {
@@ -27,7 +29,6 @@ Page({
       const data = await callWeaverCloud("weaver.dashboard");
       const user = data.user || {};
       const acc = data.account || {};
-      const addr = data.defaultAddress || null;
       const rawEntries: any[] = data.incomeEntries || [];
 
       const entries = rawEntries.map((e) => {
@@ -35,32 +36,42 @@ Page({
           e.status === "signed"
             ? "买家已签收 · 满 7 天计入待打款"
             : e.status === "settled_paid"
-              ? "已打入你的收款储蓄卡"
+              ? "已打款到你的收款储蓄卡"
               : user.hasBankCard
                 ? "已满 7 天 · 等待下个打款日自动打款"
                 : "已满 7 天 · 绑卡后一并打款";
+        const valClass = e.status === "signed" ? "val-mid" : e.status === "settled_paid" ? "val-ok" : "val-brand";
         return {
           ...e,
           craftYuanShort: formatShortYuan(Number(e.craftFeeFen || 0)),
           subText: sub,
+          valClass,
         };
       });
 
       const offers = (data.packages || []).filter((p: any) => p.status === "offered").length;
       syncWeaverTabBadges(offers, Number(data.yarnSummary?.redeemableSkeins || 0));
 
+      const masked = String(user.bankCardMasked || "");
+      const tailMatch = masked.match(/(\d{4})$/);
+
       this.setData({
         payableYuan: fenToYuanText(acc.payableBalanceFen),
         pendingConfirmYuan: fenToYuanText(acc.pendingConfirmFen),
         monthEarnedYuan: fenToYuanText(acc.monthEarnedFen ?? acc.payableBalanceFen),
         hasBankCard: Boolean(user.hasBankCard),
+        realName: user.realName || "",
         bankName: user.bankName || "",
-        bankCardMasked: user.bankCardMasked || "",
-        defaultAddrSummary: addr ? `${addr.contactName} · ${addr.province}${addr.city}${addr.district}` : "",
+        bankCardMasked: masked,
+        cardTail: tailMatch ? tailMatch[1] : "",
         entries,
+        loadError: "",
       });
-    } catch {
-      // ignore
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+        this.setData({ loadError: err?.message || "暂时无法加载收入明细，请稍后重试。" });
+      }
     } finally {
       this.setData({ loading: false });
     }
@@ -68,10 +79,6 @@ Page({
 
   onOpenBankCard() {
     wx.navigateTo({ url: "/pages/bank-card/index" });
-  },
-
-  onOpenAddress() {
-    wx.navigateTo({ url: "/pages/address/index" });
   },
 
   onOpenTickets() {

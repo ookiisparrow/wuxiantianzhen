@@ -145,3 +145,10 @@
 .clause-item {
   padding: 12rpx 0;
 }
+
+.screen-cta {
+  flex-shrink: 0;
+  padding: 20rpx 24rpx calc(20rpx + env(safe-area-inset-bottom));
+  background: #ffffff;
+  border-top: 1rpx solid rgba(17, 24, 39, 0.08);
+}

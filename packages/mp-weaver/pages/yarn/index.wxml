@@ -1,113 +1,202 @@
 <view class="yarn-screen">
-  <!-- 极简单行边框顶卡（1:1 复刻 v10-tab-yarn） -->
-  <view class="yarn-top">
-    <view class="quota-box">
-      <text class="quota-text">你有 {{redeemableSkeins}} 团免费毛线可领</text>
+  <view class="yarn-body-wrap">
+    <view class="yarn-sticky-bar" wx:if="{{yarnScrolled}}">
+      <text>可领 {{redeemableSkeins}} 团 · 已选 {{selectedTotal}} 团</text>
+      <text class="sticky-right {{remainingSkeins === 0 && redeemableSkeins > 0 ? 'full' : ''}}">{{redeemableSkeins > 0 ? (remainingSkeins > 0 ? '还剩 ' + remainingSkeins + ' 团可选' : '已选满 ' + redeemableSkeins + ' 团') : '满三团寄出'}}</text>
+    </view>
+
+    <scroll-view class="yarn-scroll" scroll-y="true" bindscroll="onYarnScroll">
+      <view class="yarn-scroll-inner">
+        <view class="yarn-claim-card" wx:if="{{redeemableSkeins >= 1}}">
+          <view class="yarn-claim-title">
+            <text>你有 </text>
+            <text class="yarn-claim-num">{{redeemableSkeins}} 团</text>
+            <text>免费毛线可领</text>
+          </view>
+        </view>
+        <view class="yarn-claim-card empty-state" wx:else>
+          <text class="yarn-claim-title empty-title">暂时没有可领毛线</text>
+          <text class="empty-sub">每寄出一单自动攒免费毛线，满三团寄出</text>
+        </view>
+
+        <view class="arrive-strip" wx:if="{{inTransitClaim}}" bindtap="onOpenArriveSheet">
+          <text>上次寄出的 {{inTransitClaim.totalSkeins}} 团毛线在路上</text>
+          <text>确认收货 ›</text>
+        </view>
+
+        <view class="yarn-sec-head" wx:if="{{inUseList.length > 0}}">
+          <text class="yarn-sec-title">手头订单在用的颜色</text>
+          <text class="yarn-sec-count">{{inUseList.length}} 色</text>
+        </view>
+        <view class="yarn-list" wx:if="{{inUseList.length > 0}}">
+          <view class="yarn-row {{item.claimQty > 0 ? 'picked' : ''}}" wx:for="{{inUseList}}" wx:key="yarnCode">
+            <view class="yarn-row-left">
+              <view class="yarn-swatch" style="background: {{item.swatchHex}};"></view>
+              <text class="yarn-color-name">{{item.name}}</text>
+              <text class="yarn-use-tag">{{item.inUseBy}}在用</text>
+            </view>
+            <view
+              wx:if="{{item.claimQty === 0}}"
+              class="yarn-add-btn {{remainingSkeins <= 0 ? 'at-cap' : ''}}"
+              data-idx="{{item.idx}}"
+              data-delta="1"
+              bindtap="onAdjustClaimQty"
+            >
+              <image class="step-ico" src="/assets/icons/{{remainingSkeins <= 0 ? 'plus-muted' : 'plus-brand'}}.png" mode="aspectFit" />
+            </view>
+            <view wx:else class="yarn-stepper">
+              <view class="yarn-step-btn minus" data-idx="{{item.idx}}" data-delta="-1" bindtap="onAdjustClaimQty">
+                <image class="step-ico" src="/assets/icons/minus-ink.png" mode="aspectFit" />
+              </view>
+              <text class="yarn-step-qty">{{item.claimQty}}团</text>
+              <view
+                class="yarn-step-btn plus {{remainingSkeins <= 0 ? 'disabled' : ''}}"
+                data-idx="{{item.idx}}"
+                data-delta="1"
+                bindtap="onAdjustClaimQty"
+              >
+                <image class="step-ico" src="/assets/icons/{{remainingSkeins <= 0 ? 'plus-muted' : 'plus-white'}}.png" mode="aspectFit" />
+              </view>
+            </view>
+          </view>
+        </view>
+
+        <view class="yarn-sec-head" style="margin-top: 4rpx;" wx:if="{{otherList.length > 0}}">
+          <text class="yarn-sec-title">{{inUseList.length > 0 ? '其余常备颜色' : '全部基础颜色'}}</text>
+          <text class="yarn-sec-count">{{otherList.length}} 色</text>
+        </view>
+        <view class="yarn-list" wx:if="{{otherList.length > 0}}">
+          <view class="yarn-row {{item.claimQty > 0 ? 'picked' : ''}}" wx:for="{{otherList}}" wx:key="yarnCode">
+            <view class="yarn-row-left">
+              <view class="yarn-swatch" style="background: {{item.swatchHex}};"></view>
+              <text class="yarn-color-name">{{item.name}}</text>
+            </view>
+            <view
+              wx:if="{{item.claimQty === 0}}"
+              class="yarn-add-btn {{remainingSkeins <= 0 ? 'at-cap' : ''}}"
+              data-idx="{{item.idx}}"
+              data-delta="1"
+              bindtap="onAdjustClaimQty"
+            >
+              <image class="step-ico" src="/assets/icons/{{remainingSkeins <= 0 ? 'plus-muted' : 'plus-brand'}}.png" mode="aspectFit" />
+            </view>
+            <view wx:else class="yarn-stepper">
+              <view class="yarn-step-btn minus" data-idx="{{item.idx}}" data-delta="-1" bindtap="onAdjustClaimQty">
+                <image class="step-ico" src="/assets/icons/minus-ink.png" mode="aspectFit" />
+              </view>
+              <text class="yarn-step-qty">{{item.claimQty}}团</text>
+              <view
+                class="yarn-step-btn plus {{remainingSkeins <= 0 ? 'disabled' : ''}}"
+                data-idx="{{item.idx}}"
+                data-delta="1"
+                bindtap="onAdjustClaimQty"
+              >
+                <image class="step-ico" src="/assets/icons/{{remainingSkeins <= 0 ? 'plus-muted' : 'plus-white'}}.png" mode="aspectFit" />
+              </view>
+            </view>
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <view class="yarn-scroll-cue" wx:if="{{!yarnScrolled && !basketOpen}}">
+      <text class="yarn-scroll-cue-pill">下滑看全部 12 种颜色 ↓</text>
+    </view>
+
+    <view class="yarn-basket-scrim" wx:if="{{basketOpen && pickedList.length > 0}}" bindtap="onToggleBasket"></view>
+    <view class="yarn-basket-drawer" wx:if="{{basketOpen && pickedList.length > 0}}">
+      <view class="yarn-basket-head">
+        <text>已选颜色（共 {{selectedTotal}} 团）</text>
+        <text class="yarn-clear-btn" bindtap="onClearCart">清空重选</text>
+      </view>
+      <scroll-view class="yarn-basket-list" scroll-y="true">
+        <view class="yarn-basket-item" wx:for="{{pickedList}}" wx:key="yarnCode">
+          <view class="yarn-row-left">
+            <view class="yarn-swatch sm" style="background: {{item.swatchHex}};"></view>
+            <text class="yarn-color-name">{{item.name}}</text>
+          </view>
+          <view class="yarn-stepper">
+            <view class="yarn-step-btn minus" data-idx="{{item.idx}}" data-delta="-1" bindtap="onAdjustClaimQty">
+              <image class="step-ico" src="/assets/icons/minus-ink.png" mode="aspectFit" />
+            </view>
+            <text class="yarn-step-qty">{{item.claimQty}}团</text>
+            <view
+              class="yarn-step-btn plus {{remainingSkeins <= 0 ? 'disabled' : ''}}"
+              data-idx="{{item.idx}}"
+              data-delta="1"
+              bindtap="onAdjustClaimQty"
+            >
+              <image class="step-ico" src="/assets/icons/{{remainingSkeins <= 0 ? 'plus-muted' : 'plus-white'}}.png" mode="aspectFit" />
+            </view>
+          </view>
+        </view>
+      </scroll-view>
     </view>
   </view>
 
-  <!-- 12 色分组滚动区 -->
-  <scroll-view class="yarn-scroll" scroll-y="true">
-    <view class="inline-alert inline-pad" wx:if="{{inlineError}}">{{inlineError}}</view>
+  <view class="yarn-footer">
+    <view class="inline-err" wx:if="{{inlineError}}" style="margin: 0;">{{inlineError}}</view>
 
-    <!-- 分组 1：手头订单在用的颜色 -->
-    <view wx:if="{{inUseList.length > 0}}">
-      <view class="group-head">
-        <text class="group-title">手头订单在用的颜色</text>
-        <text class="group-count">{{inUseList.length}} 色</text>
-      </view>
-      <view class="yarn-row-card" wx:for="{{inUseList}}" wx:key="yarnCode">
-        <view class="row-left">
-          <view class="swatch" style="background: {{item.swatchHex}};"></view>
-          <text class="yarn-name">{{item.name}}</text>
-          <text class="use-pill">{{item.inUseBy}}在用</text>
+    <view class="yarn-footer-bar" wx:if="{{pickedList.length > 0}}">
+      <scroll-view class="yarn-picked-pills" scroll-x="true">
+        <view class="pills-row">
+          <view class="yarn-chip" wx:for="{{pickedList}}" wx:key="yarnCode">
+            <view class="yarn-chip-dot" style="background: {{item.swatchHex}};"></view>
+            <text>{{item.name}}×{{item.claimQty}}</text>
+          </view>
         </view>
-        <view class="stepper">
-          <button
-            wx:if="{{item.claimQty > 0}}"
-            class="sq-btn"
-            data-idx="{{item.idx}}"
-            data-delta="-1"
-            bindtap="onAdjustClaimQty"
-          >-</button>
-          <text class="sq-num" wx:if="{{item.claimQty > 0}}">{{item.claimQty}}</text>
-          <button
-            class="sq-btn sq-add"
-            data-idx="{{item.idx}}"
-            data-delta="1"
-            bindtap="onAdjustClaimQty"
-          >+</button>
-        </view>
+      </scroll-view>
+      <view class="yarn-basket-btn" bindtap="onToggleBasket">
+        <text>{{basketOpen ? '收起' : '展开改'}}</text>
+        <image class="chev-up {{basketOpen ? 'flip' : ''}}" src="/assets/icons/chev-up.png" mode="aspectFit" />
       </view>
     </view>
 
-    <!-- 分组 2：其余常备颜色 -->
-    <view wx:if="{{otherList.length > 0}}">
-      <view class="group-head">
-        <text class="group-title">{{inUseList.length > 0 ? '其余常备颜色' : '全部基础颜色'}}</text>
-        <text class="group-count">{{otherList.length}} 色</text>
+    <view class="yarn-prog-cta {{readyToShip ? 'is-full' : ''}}" bindtap="onTapYarnCta">
+      <view class="yarn-prog-base">
+        <text>{{ctaLabel}}</text>
       </view>
-      <view class="yarn-row-card" wx:for="{{otherList}}" wx:key="yarnCode">
-        <view class="row-left">
-          <view class="swatch" style="background: {{item.swatchHex}};"></view>
-          <text class="yarn-name">{{item.name}}</text>
-        </view>
-        <view class="stepper">
-          <button
-            wx:if="{{item.claimQty > 0}}"
-            class="sq-btn"
-            data-idx="{{item.idx}}"
-            data-delta="-1"
-            bindtap="onAdjustClaimQty"
-          >-</button>
-          <text class="sq-num" wx:if="{{item.claimQty > 0}}">{{item.claimQty}}</text>
-          <button
-            class="sq-btn sq-add"
-            data-idx="{{item.idx}}"
-            data-delta="1"
-            bindtap="onAdjustClaimQty"
-          >+</button>
-        </view>
+      <view class="yarn-prog-fill" style="clip-path: inset(0 {{100 - progressPct}}% 0 0);">
+        <text>{{ctaLabel}}</text>
       </view>
     </view>
+  </view>
 
-    <!-- 收货地址确认行与寄件记录 -->
-    <view class="addr-row-card" bindtap="onOpenAddress">
-      <text class="t-desc addr-main">寄到：{{defaultAddrSummary || '还没有填收货地址'}}</text>
-      <text class="addr-edit">修改 ›</text>
-    </view>
-
-    <view class="claims-wrap" wx:if="{{claims.length > 0}}">
-      <view class="group-head">
-        <text class="group-title">毛线寄件记录</text>
-      </view>
-      <view class="yarn-row-card claim-card" wx:for="{{claims}}" wx:key="_id">
-        <view class="row-between" style="width: 100%;">
-          <text class="t-body">共 {{item.totalSkeins}} 团（{{item.weekKey}}）</text>
-          <text class="tag {{item.status === 'received' ? 'tag-ok' : 'tag-brand'}}">{{item.statusText}}</text>
+  <view class="sheet-mask" wx:if="{{showConfirmSheet}}" bindtap="onCloseSheets">
+    <view class="sheet-box" catchtap="onNoop">
+      <text class="sheet-title">核对毛线收货地址</text>
+      <view class="calm-card" style="margin-bottom: 24rpx;">
+        <view class="kv-list">
+          <view class="kv-row">
+            <text class="kv-key">本次寄出</text>
+            <text class="kv-val">{{pickedSummaryText}}（共 {{selectedTotal}} 团）</text>
+          </view>
+          <view class="kv-row">
+            <text class="kv-key">寄到地址</text>
+            <text class="kv-val">{{defaultAddrSummary || '将使用微信收货地址'}}</text>
+          </view>
         </view>
-        <text class="t-desc block-sm" wx:if="{{item.trackingNo}}">快递单号：{{item.trackingNo}}</text>
-        <button
-          wx:if="{{item.status === 'dispatched'}}"
-          class="btn-outline block-mt"
-          data-id="{{item._id}}"
-          bindtap="onConfirmReceived"
-          disabled="{{submitting}}"
-        >这批毛线已经收到</button>
+      </view>
+      <view class="v10-link-btn full brand" bindtap="onOpenAddress">修改收货地址 ›</view>
+      <view class="sheet-btn-pair">
+        <button class="sheet-btn-deny" bindtap="onCloseSheets">再看看</button>
+        <button class="sheet-btn-allow" bindtap="onSubmitWeeklyClaim" disabled="{{submitting}}">
+          {{submitting ? '提交中...' : '确认免费寄出'}}
+        </button>
       </view>
     </view>
-  </scroll-view>
+  </view>
 
-  <!-- 底部固定三段式进度主按钮（1:1 复刻 v10 满三团寄出） -->
-  <view class="screen-cta yarn-cta-wrap">
-    <view
-      class="progress-cta {{selectedTotal === 0 ? 'cta-idle' : readyToShip ? 'cta-ready' : 'cta-part'}}"
-      bindtap="onSubmitWeeklyClaim"
-    >
-      <view class="progress-fill" style="width: {{progressPct}}%;"></view>
-      <text class="progress-label {{selectedTotal === 0 ? 'label-idle' : ''}}">
-        {{submitting ? '正在提交...' : selectedTotal === 0 ? '满三团寄出' : selectedTotal < 3 ? '先记下这 ' + selectedTotal + ' 团（满三团寄出）' : '满三团寄出（共 ' + selectedTotal + ' 团）'}}
-      </text>
+  <view class="sheet-mask" wx:if="{{showArriveSheet}}" bindtap="onCloseSheets">
+    <view class="sheet-box" catchtap="onNoop">
+      <text class="sheet-title">这批毛线已经寄到你手里了吗？</text>
+      <text class="v10-lead" style="margin-bottom: 24rpx;">请收到包裹清点无误后再点已收到。</text>
+      <view class="sheet-btn-pair">
+        <button class="sheet-btn-deny" bindtap="onCloseSheets">还没收到</button>
+        <button class="sheet-btn-allow" data-id="{{inTransitClaim._id}}" bindtap="onConfirmReceived" disabled="{{submitting}}">
+          已收到毛线
+        </button>
+      </view>
     </view>
   </view>
 </view>

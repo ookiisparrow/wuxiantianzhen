@@ -1,14 +1,14 @@
-.bc-page {
-  min-height: 100vh;
-  padding-bottom: 48rpx;
-  background: #f5f6f8;
+.bc-form {
+  display: flex;
+  flex-direction: column;
+  gap: 24rpx;
 }
 
-.block-sm {
+.bin-hint {
   display: block;
+  min-height: 36rpx;
   margin-top: 8rpx;
-}
-
-.block-mt {
-  margin-top: 28rpx;
+  font-size: 24rpx;
+  color: #177245;
+  font-weight: 600;
 }

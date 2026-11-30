@@ -1,4 +1,5 @@
 {
   "navigationBarTitleText": "新单详情",
-  "disableScroll": true
+  "navigationBarBackgroundColor": "#F5F6F8",
+  "navigationBarTextStyle": "black"
 }

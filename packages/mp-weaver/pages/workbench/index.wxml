@@ -1,150 +1,162 @@
-<view class="offers-page">
-  <!-- L0 顶部状态栏：绿点接单中 + 独立留单上限胶囊 + 右侧微信绿开关（1:1 对齐 v10） -->
-  <view class="l0-status {{acceptingOrders ? '' : 'l0-paused'}}">
-    <view class="l0-left">
-      <view class="status-dot {{acceptingOrders ? 'dot-on' : 'dot-off'}}"></view>
-      <text class="status-text">{{acceptingOrders ? '接单中' : '已暂停'}}</text>
-      <view class="keep-pill" bindtap="onToggleKeepPicker">
-        <text class="keep-text">最多留 {{maxKeepOrders}} 单 ▾</text>
+<view class="offers-screen">
+  <view class="l0-wrap {{acceptingOrders ? '' : 'paused'}}">
+    <view class="status-banner {{acceptingOrders ? '' : 'paused'}}">
+      <view class="status-left">
+        <view class="status-dot {{acceptingOrders ? '' : 'paused'}}" bindtap="onTapStatusDot"></view>
+        <text class="status-main">{{acceptingOrders ? '接单中' : '已暂停'}}</text>
+        <text class="status-sub" wx:if="{{!acceptingOrders && pauseLabel}}">· {{pauseLabel}}</text>
+        <view class="limit-pill-btn" bindtap="onToggleKeepPicker">
+          <view class="limit-pill-inner">
+            <text>最多留 {{maxKeepOrders}} 单</text>
+            <image class="chev-ico" src="/assets/icons/chev-down.png" mode="aspectFit" />
+          </view>
+        </view>
+      </view>
+      <view class="wx-switch-hit" bindtap="onTapAcceptSwitch">
+        <view class="wx-switch-track {{acceptingOrders ? 'on' : ''}}">
+          <view class="wx-switch-thumb {{acceptingOrders ? 'on' : ''}}"></view>
+        </view>
       </view>
     </view>
-    <switch
-      checked="{{acceptingOrders}}"
-      color="#07C160"
-      disabled="{{submitting}}"
-      bindchange="onToggleAcceptSwitch"
-    />
   </view>
 
-  <!-- 留单上限轻量弹层 -->
-  <view class="l2-card pop-card" wx:if="{{showKeepPicker}}">
-    <text class="t-sub">手头最多同时留几单？</text>
-    <view class="opt-grid">
-      <button
-        class="opt-btn {{maxKeepOrders === item ? 'opt-active' : ''}}"
+  <view class="offers-body">
+    <view class="inline-err" wx:if="{{loadError}}" style="margin: 0 0 16rpx;">{{loadError}}</view>
+    <view class="paused-card" wx:if="{{!acceptingOrders}}">
+      <view class="circle-ico warn-circle">
+        <image class="circle-img" src="/assets/icons/clock-warn.png" mode="aspectFit" />
+      </view>
+      <text class="t-body">休息中，不会发新单打扰你</text>
+      <text class="t-desc paused-lead">想继续接单时，点下方按钮或上方开关即可。</text>
+      <button class="v10-cta wx-cta resume-btn" bindtap="onResumeAccepting" disabled="{{submitting}}">
+        恢复接单
+      </button>
+    </view>
+
+    <view class="offer-stack" wx:else>
+      <view class="kit-strip" wx:if="{{starterKitStatus === 'shipped'}}" bindtap="onConfirmStarterKitReceived">
+        <text class="kit-strip-txt">新手材料包已寄出（{{starterKitTrackingNo || '运送中'}}）</text>
+        <text class="kit-strip-act">确认收到 ›</text>
+      </view>
+
+      <view class="limit-notice-strip" wx:if="{{atKeepLimit && primaryOffer}}">
+        <text>已满 {{maxKeepOrders}} 单，寄走 1 单后可继续接</text>
+        <text class="limit-notice-act">可先看详情</text>
+      </view>
+
+      <view class="offer-hero-card" wx:if="{{primaryOffer}}">
+        <view class="offer-detail-hit" data-id="{{primaryOffer._id}}" bindtap="onOpenOfferDetail">
+          <view class="offer-row-top">
+            <text class="offer-name">{{primaryOffer.title}}{{primaryOffer.totalQty > 1 ? '（' + primaryOffer.totalQty + ' 个装）' : ''}}</text>
+            <text class="offer-fee">¥{{primaryOffer.craftYuanShort}}</text>
+          </view>
+          <view class="offer-yarn-row">
+            <view class="yarn-dots-inline" wx:if="{{primaryOffer.colorDots.length > 0 && !primaryOffer.isReadyStockReuse}}">
+              <view
+                class="yarn-mini-dot"
+                wx:for="{{primaryOffer.colorDots}}"
+                wx:key="code"
+                style="background: {{item.hex}};"
+              ></view>
+              <text class="yarn-inline-txt">用线：{{primaryOffer.yarnNamesText}}</text>
+            </view>
+            <text class="badge-pill ok" wx:else>现成款式 · 直接装袋</text>
+            <text class="detail-link">详情 ›</text>
+          </view>
+          <text class="offer-due">{{primaryOffer.dueText}}</text>
+        </view>
+
+        <view class="offer-hero-actions" wx:if="{{!atKeepLimit}}">
+          <button
+            class="offer-skip-btn"
+            data-id="{{primaryOffer._id}}"
+            data-decision="reject"
+            bindtap="onRespondOffer"
+            disabled="{{submitting}}"
+          >先不接</button>
+          <button
+            class="offer-primary-btn"
+            data-id="{{primaryOffer._id}}"
+            data-decision="accept"
+            bindtap="onRespondOffer"
+            disabled="{{submitting}}"
+          >{{submitting ? '正在接单...' : (primaryOffer.isReadyStockReuse ? '接下直接装袋' : '有线，接这单')}}</button>
+        </view>
+      </view>
+
+      <view
+        class="offer-sub-card"
+        wx:for="{{otherOffers}}"
+        wx:key="_id"
+        data-id="{{item._id}}"
+        bindtap="onOpenOfferDetail"
+      >
+        <view class="offer-sub-hit">
+          <view class="offer-sub-title">
+            <text class="offer-sub-name">{{item.title}}</text>
+            <text class="offer-sub-fee">¥{{item.craftYuanShort}}</text>
+          </view>
+          <text class="offer-sub-meta" wx:if="{{item.isReadyStockReuse}}">现成款式直接装袋 · 今天内装袋寄出</text>
+          <text class="offer-sub-meta" wx:else>用线：{{item.yarnNamesText}} · {{item.dueText}}</text>
+        </view>
+        <view class="offer-outline-btn">
+          <text>查看 ›</text>
+        </view>
+      </view>
+
+      <view class="paused-card" wx:if="{{!primaryOffer}}">
+        <view class="circle-ico ok-circle">
+          <image class="circle-img" src="/assets/icons/check-ok.png" mode="aspectFit" />
+        </view>
+        <text class="t-body">{{funnelStage === 'approved' ? '暂时没有新单了' : '还没有开通接单资格'}}</text>
+        <text class="t-desc paused-lead">
+          {{funnelStage === 'approved' ? '有合适的新单会发微信通知你。' : '完成报名并确认接单约定后即可开始接单。'}}
+        </text>
+        <button wx:if="{{funnelStage !== 'approved'}}" class="v10-cta resume-btn" bindtap="onGoFunnel">
+          去报名接单
+        </button>
+      </view>
+    </view>
+  </view>
+
+  <view class="pop-mask" wx:if="{{showKeepPicker}}" bindtap="onClosePopovers">
+    <view class="origin-popover" catchtap="onNoop">
+      <text class="pop-head">手里最多同时留几单？</text>
+      <view
+        class="pop-item {{maxKeepOrders === item ? 'selected' : ''}}"
         wx:for="{{keepOptions}}"
         wx:key="*this"
         data-count="{{item}}"
         bindtap="onPickKeepMax"
-      >最多 {{item}} 单</button>
+      >
+        <text>最多同时留 {{item}} 单</text>
+        <image wx:if="{{maxKeepOrders === item}}" class="pop-chk" src="/assets/icons/check-brand.png" mode="aspectFit" />
+      </view>
     </view>
   </view>
 
-  <!-- 暂停休息时长选择 -->
-  <view class="l2-card pop-card" wx:if="{{showPausePicker}}">
-    <text class="t-body">想休息多久？</text>
-    <view class="opt-grid">
+  <view class="sheet-mask" wx:if="{{showPausePicker}}" bindtap="onCancelPausePicker">
+    <view class="sheet-box" catchtap="onNoop">
+      <text class="sheet-title">想休息多久？</text>
       <button
-        class="opt-btn"
+        class="sheet-opt"
         wx:for="{{pauseOptions}}"
         wx:key="days"
         data-days="{{item.days}}"
+        data-label="{{item.shortLabel}}"
         bindtap="onPickPauseDays"
       >{{item.label}}</button>
-    </view>
-    <button class="btn-link" bindtap="onCancelPausePicker">先不休息，继续接单</button>
-  </view>
-
-  <!-- 新手包寄达确认卡 -->
-  <view class="l1-card kit-card" wx:if="{{starterKitStatus === 'shipped'}}">
-    <view class="row-between">
-      <text class="t-body kit-title">新手材料包已寄出</text>
-      <text class="tag tag-warn">待签收</text>
-    </view>
-    <text class="t-desc block-sm">快递单号：{{starterKitTrackingNo || '运送中'}}</text>
-    <button class="btn-primary block-mt" bindtap="onConfirmStarterKitReceived" disabled="{{submitting}}">
-      我已收到新手包
-    </button>
-  </view>
-
-  <!-- L1 首推新单主卡（1:1 复刻 v10：标题+价格 / 用线色点+详情 / 截止时间 / 先不接 + 有线接这单） -->
-  <view class="l1-card offer-l1" wx:if="{{primaryOffer}}">
-    <view class="offer-top">
-      <text class="offer-title">{{primaryOffer.title}}{{primaryOffer.totalQty > 1 ? '（' + primaryOffer.totalQty + ' 个装）' : ''}}</text>
-      <text class="offer-price">¥{{primaryOffer.craftYuanShort}}</text>
-    </view>
-
-    <view class="offer-yarn-row">
-      <view class="yarn-dots-wrap" wx:if="{{primaryOffer.colorDots.length > 0 && !primaryOffer.isReadyStockReuse}}">
-        <view
-          class="yarn-dot"
-          wx:for="{{primaryOffer.colorDots}}"
-          wx:key="code"
-          style="background: {{item.hex}};"
-        ></view>
-        <text class="t-desc yarn-names">用线：{{primaryOffer.yarnNamesText}}</text>
-      </view>
-      <text class="t-desc" wx:else>现成款式直接装袋</text>
-      <view class="detail-hit" data-id="{{primaryOffer._id}}" bindtap="onOpenOfferDetail">
-        <text class="detail-link">详情 ›</text>
-      </view>
-    </view>
-
-    <text class="offer-due">{{primaryOffer.dueText}}</text>
-
-    <view class="offer-actions">
-      <button
-        class="btn-reject"
-        data-id="{{primaryOffer._id}}"
-        data-decision="reject"
-        bindtap="onRespondOffer"
-        disabled="{{submitting}}"
-      >先不接</button>
-      <button
-        class="btn-accept"
-        data-id="{{primaryOffer._id}}"
-        data-decision="accept"
-        bindtap="onRespondOffer"
-        disabled="{{submitting}}"
-      >{{submitting ? '接单中...' : (primaryOffer.isReadyStockReuse ? '有现货，接这单' : '有线，接这单')}}</button>
+      <button class="v10-ghost" style="margin-top: 12rpx;" bindtap="onCancelPausePicker">先不关</button>
     </view>
   </view>
 
-  <!-- L2 其余待接单（紧凑扁平行 + 淡蓝底「查看 ›」胶囊，不抢主焦点） -->
-  <view
-    class="l2-offer"
-    wx:for="{{otherOffers}}"
-    wx:key="_id"
-    data-id="{{item._id}}"
-    bindtap="onOpenOfferDetail"
-  >
-    <view class="l2-main">
-      <text class="l2-title">{{item.title}}</text>
-      <text class="l2-sub" wx:if="{{item.isReadyStockReuse}}">现成款式直接装袋 · 今天内装袋寄出</text>
-      <text class="l2-sub" wx:else>用线：{{item.yarnNamesText}} · {{item.dueText}}</text>
-    </view>
-    <view class="l2-right">
-      <text class="l2-price">¥{{item.craftYuanShort}}</text>
-      <view class="view-pill">
-        <text class="view-pill-text">查看 ›</text>
-      </view>
-    </view>
-  </view>
-
-  <!-- 空态 -->
-  <view class="l2-card empty-state" wx:if="{{!primaryOffer}}">
-    <text class="t-body">{{funnelStage === 'approved' ? '暂时没有新的待接订单' : '还没有开通接单资格'}}</text>
-    <text class="t-desc block-sm">
-      {{funnelStage === 'approved' ? '保持接单开启，有合适的新单时会第一时间通知你。' : '完成报名并确认接单约定后即可开始接单。'}}
-    </text>
-    <button wx:if="{{funnelStage !== 'approved'}}" class="btn-primary block-mt" bindtap="onGoFunnel">
-      去报名接单
-    </button>
-    <button wx:elif="{{workCount > 0}}" class="btn-outline block-mt" bindtap="onGoWorkTab">
-      去干活页继续钩（{{workCount}} 单）
-    </button>
-  </view>
-
-  <!-- 仅本机开发联调模式可见的测试切换条 -->
-  <view class="dev-strip" wx:if="{{isLocalDev}}">
-    <view class="row-between">
-      <text class="t-cap">开发联调：{{localOpenid}}</text>
-      <text class="t-cap dev-link" bindtap="onGoFunnel">看报名页 ›</text>
-    </view>
-    <view class="dev-btns">
-      <button class="dev-chip" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧</button>
-      <button class="dev-chip" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手</button>
-      <button class="dev-chip" data-openid="oid_w_cand_01" bindtap="onSwitchLocalRole">待签约</button>
+  <view class="sheet-mask" wx:if="{{showDevSheet}}" bindtap="onClosePopovers">
+    <view class="sheet-box" catchtap="onNoop">
+      <text class="sheet-title">本机联调账号（{{localOpenid}}）</text>
+      <button class="sheet-opt" data-openid="oid_w_live_01" bindtap="onSwitchLocalRole">林织巧（主力接单）</button>
+      <button class="sheet-opt" data-openid="oid_w_mp_02" bindtap="onSwitchLocalRole">沈巧手（在制）</button>
+      <button class="sheet-opt" data-openid="oid_w_cand_01" bindtap="onSwitchLocalRole">待签约新人</button>
+      <button class="v10-ghost" bindtap="onGoFunnel">打开新人报名页</button>
     </view>
   </view>
 </view>

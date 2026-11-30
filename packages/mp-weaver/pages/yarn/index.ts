@@ -13,17 +13,36 @@ interface YarnRow {
   claimQty: number;
 }
 
-function computeSummary(list: YarnRow[], minShip: number) {
+function buildCtaLabel(selectedTotal: number, redeemable: number, minShip: number, submitting: boolean): string {
+  if (submitting) return "正在提交...";
+  if (selectedTotal >= minShip && selectedTotal <= redeemable) {
+    const remain = redeemable - selectedTotal;
+    return remain > 0 ? `确认寄出 ${selectedTotal} 团（留 ${remain} 团下次领）` : `确认寄出 ${selectedTotal} 团`;
+  }
+  if (redeemable >= 1 && redeemable < minShip && selectedTotal >= 1) {
+    return `先记下这 ${selectedTotal} 团（满三团寄出）`;
+  }
+  return "满三团寄出";
+}
+
+function computeSummary(list: YarnRow[], minShip: number, redeemable: number, submitting: boolean) {
   const selectedTotal = list.reduce((s, r) => s + Number(r.claimQty || 0), 0);
-  const progressPct = Math.min(100, Math.round((selectedTotal / Math.max(1, minShip)) * 100));
+  const remainingSkeins = Math.max(0, redeemable - selectedTotal);
+  const progressPct = Math.min(100, Math.round((Math.min(selectedTotal, minShip) / Math.max(1, minShip)) * 100));
   const inUseList = list.filter((r) => Boolean(r.inUseBy));
   const otherList = list.filter((r) => !r.inUseBy);
+  const pickedList = list.filter((r) => r.claimQty > 0);
+  const pickedSummaryText = pickedList.map((r) => `${r.name}×${r.claimQty}`).join("、");
   return {
     selectedTotal,
+    remainingSkeins,
     progressPct,
-    readyToShip: selectedTotal >= minShip,
+    readyToShip: selectedTotal >= minShip && selectedTotal <= redeemable,
     inUseList,
     otherList,
+    pickedList,
+    pickedSummaryText,
+    ctaLabel: buildCtaLabel(selectedTotal, redeemable, minShip, submitting),
   };
 }
 
@@ -35,19 +54,62 @@ Page({
     redeemableSkeins: 0,
     minShipSkeins: 3,
     selectedTotal: 0,
+    remainingSkeins: 0,
     progressPct: 0,
     readyToShip: false,
+    ctaLabel: "满三团寄出",
+    yarnScrolled: false,
+    basketOpen: false,
+    showConfirmSheet: false,
+    showArriveSheet: false,
     defaultSendAddrId: "",
     defaultAddrSummary: "",
     inlineError: "",
     colorList: [] as YarnRow[],
     inUseList: [] as YarnRow[],
     otherList: [] as YarnRow[],
+    pickedList: [] as YarnRow[],
+    pickedSummaryText: "",
+    inTransitClaim: null as any,
     claims: [] as any[],
   },
 
+  onNoop() {},
+
   onShow() {
     this.loadYarnState();
+  },
+
+  onYarnScroll(e: any) {
+    const top = Number(e?.detail?.scrollTop || 0);
+    const nextScrolled = top > 52;
+    if (nextScrolled !== this.data.yarnScrolled) {
+      this.setData({ yarnScrolled: nextScrolled });
+    }
+  },
+
+  onToggleBasket() {
+    if (this.data.pickedList.length === 0) return;
+    this.setData({ basketOpen: !this.data.basketOpen });
+  },
+
+  onClearCart() {
+    const list: YarnRow[] = this.data.colorList.map((r: YarnRow) => ({ ...r, claimQty: 0 }));
+    this.setData({
+      colorList: list,
+      basketOpen: false,
+      inlineError: "",
+      ...computeSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting),
+    });
+  },
+
+  onOpenArriveSheet() {
+    if (!this.data.inTransitClaim) return;
+    this.setData({ showArriveSheet: true });
+  },
+
+  onCloseSheets() {
+    this.setData({ showConfirmSheet: false, showArriveSheet: false });
   },
 
   async loadYarnState() {
@@ -62,15 +124,18 @@ Page({
       const minShip = Number(summary.minShipSkeins || 3);
       const addr = data.defaultAddress || null;
 
-      // Map yarns currently used by active in-hand packages so they pin to the top just like v10
       const inUseTagByCode = new Map<string, string>();
       for (const p of packages) {
         if (p.status !== "making" && p.status !== "offered") continue;
         for (const it of p.itemsSnapshot || []) {
-          const shortTitle = String(it.skuName || it.skuCode || "在钩款").replace(/^天真宝宝·/, "").slice(0, 6);
+          const cleaned = String(it.skuName || it.skuCode || "在钩款")
+            .replace(/^天真宝宝·/, "")
+            .replace(/(挂件|桌面摆件|钥匙扣|发圈)/g, "")
+            .trim()
+            .slice(0, 4);
           for (const bom of it.yarnBomSnapshot || []) {
             if (bom.yarnCode && !inUseTagByCode.has(bom.yarnCode)) {
-              inUseTagByCode.set(bom.yarnCode, shortTitle);
+              inUseTagByCode.set(bom.yarnCode, cleaned || "在钩");
             }
           }
         }
@@ -87,21 +152,14 @@ Page({
           claimQty: Number(draft[y._id] || 0),
         };
       });
-      // Pin in-use colors first while assigning stable 0..N-1 indices
       rawList.sort((a, b) => Number(Boolean(b.inUseBy)) - Number(Boolean(a.inUseBy)));
       const colorList: YarnRow[] = rawList.map((r, idx) => ({ ...r, idx }));
 
-      const claimStatusText: Record<string, string> = {
-        submitted: "等待寄出",
-        dispatched: "已寄出，运送中",
-        received: "已收到",
-        cancelled: "已取消",
-      };
       const claims = (data.yarnClaims || []).map((c: any) => ({
         ...c,
-        statusText: claimStatusText[c.status] || c.status,
         totalSkeins: (c.items || []).reduce((s: number, it: any) => s + Number(it.qty || 0), 0),
       }));
+      const inTransitClaim = claims.find((c: any) => c.status === "dispatched") || null;
 
       const offerCount = packages.filter((p) => p.status === "offered").length;
       syncWeaverTabBadges(offerCount, redeemable);
@@ -110,14 +168,18 @@ Page({
         redeemableSkeins: redeemable,
         minShipSkeins: minShip,
         defaultSendAddrId: user.defaultSendAddrId || "",
-        defaultAddrSummary: addr ? `${addr.contactName} · ${addr.province}${addr.city}${addr.district}` : "",
+        defaultAddrSummary: addr ? `${addr.province || ""}${addr.city || ""}${addr.district || ""}${addr.detail || ""}` : "",
         colorList,
-        ...computeSummary(colorList, minShip),
+        ...computeSummary(colorList, minShip, redeemable, false),
+        inTransitClaim,
         claims,
         inlineError: "",
       });
-    } catch {
-      // ignore if not logged in
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+        this.setData({ inlineError: err?.message || "暂时无法加载毛线额度，请稍后重试。" });
+      }
     }
   },
 
@@ -130,15 +192,39 @@ Page({
     const maxForRow = Math.max(0, this.data.redeemableSkeins - otherTotal);
     const step = Number(delta);
     row.claimQty = Math.min(maxForRow, Math.max(0, row.claimQty + step));
+    const summary = computeSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting);
     this.setData({
       colorList: list,
-      ...computeSummary(list, this.data.minShipSkeins),
+      ...summary,
+      ...(summary.pickedList.length === 0 ? { basketOpen: false } : {}),
       inlineError: "",
     });
   },
 
   onOpenAddress() {
+    this.setData({ showConfirmSheet: false });
     wx.navigateTo({ url: "/pages/address/index" });
+  },
+
+  onTapYarnCta() {
+    const { selectedTotal, redeemableSkeins, minShipSkeins } = this.data;
+    if (redeemableSkeins <= 0) {
+      this.setData({ inlineError: "每寄出一单自动攒免费毛线，满三团即可寄出" });
+      return;
+    }
+    if (selectedTotal === 0) {
+      this.setData({ inlineError: "请点颜色右侧「+」号挑选，满三团免费寄出" });
+      return;
+    }
+    if (redeemableSkeins >= minShipSkeins && selectedTotal < minShipSkeins) {
+      this.setData({ inlineError: `还差 ${minShipSkeins - selectedTotal} 团满三团，请继续点「+」号挑选` });
+      return;
+    }
+    if (selectedTotal >= minShipSkeins) {
+      this.setData({ showConfirmSheet: true, basketOpen: false, inlineError: "" });
+      return;
+    }
+    this.onSaveDraft();
   },
 
   async onSaveDraft() {
@@ -167,7 +253,7 @@ Page({
       .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
     const totalSkeins = items.reduce((s, i) => s + i.qty, 0);
     if (totalSkeins === 0) {
-      this.setData({ inlineError: "请先点右侧 + 号选需要的颜色。" });
+      this.setData({ inlineError: "请点颜色右侧「+」号挑选毛线" });
       return;
     }
     if (totalSkeins < 3) {
@@ -175,7 +261,7 @@ Page({
       return;
     }
     this._busy = true;
-    this.setData({ submitting: true, inlineError: "" });
+    this.setData({ submitting: true, showConfirmSheet: false, inlineError: "" });
     try {
       await accumulateWeaverSubscribeQuota();
       let sendAddrId = this.data.defaultSendAddrId;
@@ -204,7 +290,8 @@ Page({
         sendAddrId,
         items,
       });
-      wx.showToast({ title: "提交成功，满三团免费寄出", icon: "success" });
+      wx.showToast({ title: "已安排寄出，免费发出", icon: "success" });
+      this.setData({ basketOpen: false });
       await this.loadYarnState();
     } catch (err: any) {
       this.setData({ inlineError: err?.message || "提交失败，已保留所选颜色请重试。" });
@@ -217,7 +304,7 @@ Page({
   async onConfirmReceived(e: any) {
     if (this._busy) return;
     this._busy = true;
-    this.setData({ submitting: true, inlineError: "" });
+    this.setData({ submitting: true, showArriveSheet: false, inlineError: "" });
     try {
       const { id } = e.currentTarget.dataset;
       await callWeaverCloud("weaver.confirmYarnReceived", { claimId: id });

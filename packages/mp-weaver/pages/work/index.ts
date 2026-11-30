@@ -14,11 +14,16 @@ Page({
     headWork: null as any,
     otherWork: [] as any[],
     showQueueDrawer: false,
+    showAbandonSheet: false,
+    abandonPackageId: "",
+    loadError: "",
   },
 
   onShow() {
     this.loadWork();
   },
+
+  onNoop() {},
 
   async loadWork() {
     this.setData({ loading: true });
@@ -29,7 +34,6 @@ Page({
       const offers = pkgs.filter((p: any) => p.status === "offered");
       const workItems = pkgs.filter((p: any) => p.status !== "offered");
 
-      // Priority order: awaiting_seal -> head making (queueSeq=1) -> photo_review -> ready_to_ship
       const headWork =
         workItems.find((p: any) => p.status === "awaiting_seal") ||
         workItems.find((p: any) => p.isHeadMaking) ||
@@ -44,9 +48,13 @@ Page({
         acceptingOrders: user.acceptingOrders !== false,
         headWork,
         otherWork,
+        loadError: "",
       });
-    } catch {
-      // ignore
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+        this.setData({ loadError: err?.message || "暂时无法加载订单，请稍后重试。" });
+      }
     } finally {
       this.setData({ loading: false });
     }
@@ -71,25 +79,32 @@ Page({
   },
 
   onOpenSubmit(e: any) {
-    const pkg = e?.currentTarget?.dataset?.id
-      ? [this.data.headWork, ...this.data.otherWork].find((p: any) => p && p._id === e.currentTarget.dataset.id)
+    const targetId = e?.currentTarget?.dataset?.id;
+    const pkg = targetId
+      ? [this.data.headWork, ...this.data.otherWork].find((p: any) => p && p._id === targetId)
       : this.data.headWork;
     if (!pkg) return;
+    this.setData({ showQueueDrawer: false });
+    const step = pkg.status === "awaiting_seal" ? "seal" : pkg.status === "photo_review" ? "photo_wait" : "front";
     wx.navigateTo({
-      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=${pkg.status}&reviewMode=${pkg.reviewMode || "required"}`,
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=${pkg.status}&reviewMode=${pkg.reviewMode || "required"}&step=${step}`,
     });
   },
 
-  onPrimaryAction() {
+  onOpenPhotoWait() {
     const pkg = this.data.headWork;
     if (!pkg) return;
-    if (pkg.isHeadMaking) {
-      this.onOpenPattern();
-    } else if (pkg.status === "awaiting_seal") {
-      this.onOpenSubmit({});
-    } else {
-      this.loadWork();
-    }
+    wx.navigateTo({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=photo_review&step=photo_wait`,
+    });
+  },
+
+  onOpenDoneView() {
+    const pkg = this.data.headWork;
+    if (!pkg) return;
+    wx.navigateTo({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=ready_to_ship&step=done`,
+    });
   },
 
   onToggleQueueDrawer() {
@@ -100,29 +115,30 @@ Page({
     this.setData({ showQueueDrawer: false });
   },
 
-  onVoluntaryRelease(e: any) {
-    if (this._busy) return;
+  onOpenAbandon(e: any) {
     const id = String(e?.currentTarget?.dataset?.id || this.data.headWork?._id || "");
     if (!id) return;
-    wx.showModal({
-      title: "接单 12 小时内可免费退回",
-      content: "有急事的话可以退回这单，我们会转给其他有空的姐妹。",
-      confirmText: "确认退回",
-      success: async (m: any) => {
-        if (!m.confirm || this._busy) return;
-        this._busy = true;
-        this.setData({ submitting: true });
-        try {
-          await callWeaverCloud("weaver.releaseOrder", { packageId: id });
-          wx.showToast({ title: "已退回这单", icon: "success" });
-          this.setData({ showQueueDrawer: false });
-          await this.loadWork();
-        } finally {
-          this._busy = false;
-          this.setData({ submitting: false });
-        }
-      },
-    });
+    this.setData({ showQueueDrawer: false, showAbandonSheet: true, abandonPackageId: id });
+  },
+
+  onCloseAbandon() {
+    this.setData({ showAbandonSheet: false, abandonPackageId: "" });
+  },
+
+  async onConfirmRelease() {
+    const id = this.data.abandonPackageId;
+    if (!id || this._busy) return;
+    this._busy = true;
+    this.setData({ submitting: true });
+    try {
+      await callWeaverCloud("weaver.releaseOrder", { packageId: id });
+      wx.showToast({ title: "已退回这单", icon: "success" });
+      this.setData({ showAbandonSheet: false, abandonPackageId: "" });
+      await this.loadWork();
+    } finally {
+      this._busy = false;
+      this.setData({ submitting: false });
+    }
   },
 
   onGoOffers() {

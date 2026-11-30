@@ -1,3 +1,5 @@
 {
-  "navigationBarTitleText": "接单"
+  "navigationBarTitleText": "接单",
+  "navigationBarBackgroundColor": "#FFFFFF",
+  "navigationBarTextStyle": "black"
 }

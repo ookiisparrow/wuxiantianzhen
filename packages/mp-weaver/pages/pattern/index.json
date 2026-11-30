@@ -1,7 +1,5 @@
 {
   "navigationBarTitleText": "边看边钩",
-  "navigationBarBackgroundColor": "#1E2430",
-  "navigationBarTextStyle": "white",
-  "backgroundColor": "#1E2430",
-  "disableScroll": true
+  "navigationBarBackgroundColor": "#151922",
+  "navigationBarTextStyle": "white"
 }

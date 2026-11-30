@@ -41,6 +41,8 @@ Page({
     }
   },
 
+  onNoop() {},
+
   onToggleGuarantee() {
     this.setData({ showGuarantee: !this.data.showGuarantee });
   },

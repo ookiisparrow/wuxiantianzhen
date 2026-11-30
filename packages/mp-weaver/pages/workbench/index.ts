@@ -13,9 +13,12 @@ declare function Page(opts: Record<string, any>): void;
 declare function getApp(): any;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const KEEP_LIMIT_BLOCKING_STATUSES = new Set(["making", "photo_review", "awaiting_seal"]);
 
 Page({
   _busy: false,
+  _devTapCount: 0,
+  _devTapAt: 0,
 
   data: {
     loading: false,
@@ -25,9 +28,12 @@ Page({
     weaverNo: "",
     funnelStage: "none",
     acceptingOrders: true,
+    pauseLabel: "",
     maxKeepOrders: 3,
+    atKeepLimit: false,
     showKeepPicker: false,
     showPausePicker: false,
+    showDevSheet: false,
     payableYuan: "0.00",
     redeemableSkeins: 0,
     defaultAddrSummary: "",
@@ -37,12 +43,12 @@ Page({
     primaryOffer: null as any,
     otherOffers: [] as any[],
     workCount: 0,
-    keepOptions: [1, 2, 3, 5],
+    loadError: "",
+    keepOptions: [2, 3, 4],
     pauseOptions: [
-      { days: 1, label: "休息 1 天" },
-      { days: 3, label: "休息 3 天" },
-      { days: 7, label: "休息 7 天" },
-      { days: 0, label: "先一直休息" },
+      { days: 1, label: "只歇今天（明早 8 点自动开）", shortLabel: "明早 8 点自动恢复" },
+      { days: 3, label: "歇这个周末（周一自动开）", shortLabel: "周一自动恢复" },
+      { days: 0, label: "一直休息（想接时再手动打开）", shortLabel: "手动恢复前暂停" },
     ],
   },
 
@@ -54,12 +60,39 @@ Page({
     this.refreshDashboard();
   },
 
+  onNoop() {},
+
+  onTapStatusDot() {
+    if (!this.data.isLocalDev) return;
+    const now = Date.now();
+    if (now - this._devTapAt > 1200) this._devTapCount = 0;
+    this._devTapAt = now;
+    this._devTapCount++;
+    if (this._devTapCount >= 3) {
+      this._devTapCount = 0;
+      this.setData({ showDevSheet: true, showKeepPicker: false, showPausePicker: false });
+    }
+  },
+
+  onClosePopovers() {
+    this.setData({ showKeepPicker: false, showPausePicker: false, showDevSheet: false });
+  },
+
   onSwitchLocalRole(e: any) {
     const openid = String(e.currentTarget?.dataset?.openid || "oid_w_live_01");
     switchWeaverLocalOpenid(openid);
-    this.setData({ localOpenid: openid });
-    wx.showToast({ title: `已切换测试账号`, icon: "none" });
+    this.setData({ localOpenid: openid, showDevSheet: false });
+    wx.showToast({ title: "已切换测试账号", icon: "none" });
     this.refreshDashboard();
+  },
+
+  syncNavChrome(accepting: boolean) {
+    if (wx?.setNavigationBarColor) {
+      wx.setNavigationBarColor({
+        frontColor: "#000000",
+        backgroundColor: accepting ? "#FFFFFF" : "#FDF5E6",
+      });
+    }
   },
 
   async refreshDashboard() {
@@ -75,7 +108,9 @@ Page({
 
       const offers = pkgs.filter((p: any) => p.status === "offered");
       const workItems = pkgs.filter((p: any) => p.status !== "offered");
+      const blockingOrderCount = workItems.filter((p: any) => KEEP_LIMIT_BLOCKING_STATUSES.has(p.status)).length;
       const redeemableSkeins = Number(yarnSummary.redeemableSkeins || 0);
+      const acceptingOrders = user.acceptingOrders !== false;
 
       const app = typeof getApp === "function" ? getApp() : null;
       if (app?.globalData) {
@@ -83,11 +118,13 @@ Page({
       }
 
       syncWeaverTabBadges(offers.length, redeemableSkeins);
+      this.syncNavChrome(acceptingOrders);
 
       this.setData({
         weaverNo: user.weaverNo || "",
         funnelStage: user.funnelStage || "none",
-        acceptingOrders: user.acceptingOrders !== false,
+        acceptingOrders,
+        atKeepLimit: blockingOrderCount >= this.data.maxKeepOrders,
         payableYuan: fenToYuanText(acc.payableBalanceFen),
         redeemableSkeins,
         defaultAddrSummary: addr ? `${addr.contactName} · ${addr.province}${addr.city}${addr.district}` : "",
@@ -95,11 +132,15 @@ Page({
         starterKitTrackingNo: kit.trackingNo || "",
         packages: pkgs,
         primaryOffer: offers[0] || null,
-        otherOffers: offers.slice(1),
-        workCount: workItems.length,
+        otherOffers: offers.slice(1, 3),
+        workCount: blockingOrderCount,
+        loadError: "",
       });
-    } catch {
-      // Unbound users can open signup
+    } catch (err: any) {
+      const code = String(err?.code || "");
+      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+        this.setData({ loadError: err?.message || "暂时无法刷新订单，请稍后重试。" });
+      }
     } finally {
       this.setData({ loading: false });
     }
@@ -111,13 +152,17 @@ Page({
 
   onPickKeepMax(e: any) {
     const count = Number(e.currentTarget?.dataset?.count || 3);
-    this.setData({ maxKeepOrders: count, showKeepPicker: false });
-    wx.showToast({ title: `手头最多留 ${count} 单`, icon: "none" });
+    this.setData({
+      maxKeepOrders: count,
+      atKeepLimit: this.data.workCount >= count,
+      showKeepPicker: false,
+    });
+    wx.showToast({ title: `手里最多留 ${count} 单`, icon: "none" });
   },
 
-  async onToggleAcceptSwitch(e: any) {
-    const wantOn = Boolean(e?.detail?.value);
-    if (wantOn) {
+  async onTapAcceptSwitch() {
+    if (this.data.submitting) return;
+    if (!this.data.acceptingOrders) {
       await this.applyAcceptance(true);
     } else {
       this.setData({ showPausePicker: true, showKeepPicker: false });
@@ -125,20 +170,21 @@ Page({
   },
 
   onCancelPausePicker() {
-    this.setData({ showPausePicker: false, acceptingOrders: true });
+    this.setData({ showPausePicker: false });
   },
 
   async onPickPauseDays(e: any) {
     const days = Number(e.currentTarget?.dataset?.days || 0);
+    const shortLabel = String(e.currentTarget?.dataset?.label || "");
     const pauseUntil = days > 0 ? Date.now() + days * DAY_MS : undefined;
-    await this.applyAcceptance(false, pauseUntil);
+    await this.applyAcceptance(false, pauseUntil, shortLabel);
   },
 
   async onResumeAccepting() {
     await this.applyAcceptance(true);
   },
 
-  async applyAcceptance(acceptingOrders: boolean, pauseUntil?: number) {
+  async applyAcceptance(acceptingOrders: boolean, pauseUntil?: number, pauseLabel = "") {
     if (this._busy) return;
     this._busy = true;
     this.setData({ submitting: true });
@@ -147,8 +193,13 @@ Page({
         acceptingOrders,
         ...(pauseUntil ? { pauseUntil } : {}),
       });
-      this.setData({ acceptingOrders, showPausePicker: false });
-      wx.showToast({ title: acceptingOrders ? "已开启接单" : "已暂停接单", icon: "success" });
+      this.syncNavChrome(acceptingOrders);
+      this.setData({
+        acceptingOrders,
+        pauseLabel: acceptingOrders ? "" : pauseLabel,
+        showPausePicker: false,
+      });
+      wx.showToast({ title: acceptingOrders ? "已恢复接单" : "已暂停接单", icon: "success" });
     } finally {
       this._busy = false;
       this.setData({ submitting: false });
@@ -177,7 +228,7 @@ Page({
       const { id, decision } = e.currentTarget.dataset;
       await accumulateWeaverSubscribeQuota();
       await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
-      wx.showToast({ title: decision === "accept" ? "已接下这单" : "已退回这单", icon: "success" });
+      wx.showToast({ title: decision === "accept" ? "已接单" : "已跳过这单", icon: "success" });
       await this.refreshDashboard();
       if (decision === "accept") {
         wx.switchTab({ url: "/pages/work/index" });
@@ -199,6 +250,7 @@ Page({
   },
 
   onGoFunnel() {
+    this.setData({ showDevSheet: false });
     wx.navigateTo({ url: "/pages/funnel/index" });
   },
 });
