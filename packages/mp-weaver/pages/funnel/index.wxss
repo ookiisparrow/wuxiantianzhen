@@ -365,3 +365,100 @@
   border-radius: 32rpx 32rpx 0 0;
   padding: 36rpx 32rpx calc(32rpx + env(safe-area-inset-bottom));
 }
+
+.stitch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14rpx;
+}
+
+.stitch-row {
+  display: flex;
+  align-items: center;
+  gap: 16rpx;
+}
+
+.stitch-tag {
+  min-width: 64rpx;
+  padding: 4rpx 12rpx;
+  border-radius: 10rpx;
+  background: #f0f3f9;
+  color: #293b63;
+  font-size: 24rpx;
+  font-weight: 600;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.stitch-txt {
+  color: rgba(17, 24, 39, 0.9);
+}
+
+.trial-photo-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 20rpx;
+}
+
+.trial-slot {
+  min-height: 176rpx;
+  padding: 28rpx;
+  border-radius: 24rpx;
+  border: 2rpx dashed #8590a6;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8rpx;
+}
+
+.sample-addr-empty {
+  margin-bottom: 14rpx;
+}
+
+.slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14rpx;
+}
+
+.slot-item {
+  min-height: 92rpx;
+  padding: 0 28rpx;
+  border-radius: 20rpx;
+  background: #ffffff;
+  border: 2rpx solid rgba(17, 24, 39, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.slot-txt {
+  color: rgba(17, 24, 39, 0.92);
+  font-variant-numeric: tabular-nums;
+}
+
+.slot-mark {
+  color: #293b63;
+  font-size: 32rpx;
+  font-weight: 700;
+}
+
+.wh-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12rpx;
+}
+
+.copy-pill {
+  padding: 10rpx 20rpx;
+  border-radius: 12rpx;
+  background: #f0f3f9;
+  border: 2rpx solid #cfd7e8;
+  color: #293b63;
+  font-size: 24rpx;
+  font-weight: 600;
+  flex-shrink: 0;
+}

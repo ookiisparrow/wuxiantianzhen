@@ -8,6 +8,7 @@ import {
   asNonNegativeFen,
   canTransition,
   inferRegionFromProvince,
+  type AddressDoc,
   type Fen,
   type PhotoReviewDoc,
   type RecruitFunnelDoc,
@@ -19,6 +20,7 @@ import {
 } from "@wxtz/shared";
 import type { DbAdapter } from "../kit/db.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
+import type { LogisticsPort } from "../ports/index.ts";
 
 /**
  * Finalized zero-deposit weaver onboarding funnel with national zero-intercept silent pooling (docs/07 §4.2):
@@ -113,6 +115,7 @@ export async function submitFunnelEntryStep1(
   );
 
   const portfolioAttemptNo = (existing?.portfolioAttempts ?? 0) + 1;
+  const reviewId = `rev_portfolio_${params.userId}_${portfolioAttemptNo}`;
   const doc: RecruitFunnelDoc = {
     _id: fId,
     userId: params.userId,
@@ -122,6 +125,7 @@ export async function submitFunnelEntryStep1(
     ageConfirmed: true,
     quizAttempts: nextAttempts,
     portfolioAttempts: portfolioAttemptNo,
+    portfolioReviewId: reviewId,
     trialAttempts: 0,
     sampleAttempts: 0,
     depositStatus: "abolished",
@@ -130,7 +134,6 @@ export async function submitFunnelEntryStep1(
   };
   await db.put(COLLECTIONS.RECRUIT_FUNNEL, doc);
 
-  const reviewId = `rev_portfolio_${params.userId}_${portfolioAttemptNo}`;
   const reviewDoc: PhotoReviewDoc = {
     _id: reviewId,
     scene: "funnel_portfolio",
@@ -199,6 +202,161 @@ export async function passPortfolioAndUnlockExamSample(
     (u) => ({ ...u, funnelStage: "trial_make", updatedAt: now }),
   );
   return next;
+}
+
+export async function submitFunnelTrialPhotos(
+  db: DbAdapter,
+  params: {
+    userId: string;
+    frontPhotoFileId: string;
+    sidePhotoFileId: string;
+    nowUtcMs?: number;
+  },
+): Promise<{ funnel: RecruitFunnelDoc; reviewId: string }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const front = params.frontPhotoFileId.trim();
+  const side = params.sidePhotoFileId.trim();
+  if (!front || !side) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请上传小样正面与侧面共 2 张照片");
+  }
+  const fId = recruitFunnelId(params.userId);
+  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  if (!cur || cur.stage !== "trial_make") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在考级小样试钩阶段");
+  }
+  if (cur.trialAttempts >= 2) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
+  }
+  const attemptNo = cur.trialAttempts + 1;
+  const reviewId = `rev_trial_${params.userId}_${attemptNo}`;
+
+  const reviewDoc: PhotoReviewDoc = {
+    _id: reviewId,
+    scene: "funnel_trial",
+    targetId: fId,
+    weaverId: params.userId,
+    photoSlots: { frontOnScaleCard: front, sidePlumpness: side },
+    photoFileIds: [front, side],
+    imageHashes: [],
+    duplicateFlag: false,
+    isCalibrationSample: false,
+    requiredVotes: 3,
+    slaDeadlineAt: now + 2 * HOUR_MS,
+    voteCount: 0,
+    status: "pending",
+    version: 1,
+    createdAt: now,
+  };
+  await db.put(COLLECTIONS.PHOTO_REVIEWS, reviewDoc);
+
+  const next: RecruitFunnelDoc = {
+    ...cur,
+    trialAttempts: attemptNo,
+    trialReviewId: reviewId,
+    version: cur.version + 1,
+    updatedAt: now,
+  };
+  await db.put(COLLECTIONS.RECRUIT_FUNNEL, next);
+  return { funnel: next, reviewId };
+}
+
+export async function scheduleFunnelSampleShipment(
+  db: DbAdapter,
+  logistics: LogisticsPort,
+  params: {
+    userId: string;
+    mode: ShippingMode;
+    senderAddress?: AddressDoc;
+    receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">;
+    pickupWindow?: string;
+    trackingNo?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{
+  funnel: RecruitFunnelDoc;
+  trackingNo?: string;
+  pickupCode?: string;
+  taskId?: string;
+  carrierCode?: string;
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const fId = recruitFunnelId(params.userId);
+  const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
+  if (!cur || cur.stage !== "sample_inspect") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
+  }
+
+  if (params.mode === "auto_pickup") {
+    if (!params.senderAddress) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件须先填写取件家庭住址");
+    }
+    if (!params.receiverAddress) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "未配置实物样品收件仓地址");
+    }
+    const pickupWindow = params.pickupWindow?.trim() || "今天 14:00-16:00";
+    const pickup = await logistics.scheduleDoorstepPickup({
+      packageId: `${fId}_sample`,
+      sender: params.senderAddress,
+      receiver: params.receiverAddress,
+      pickupWindow,
+      privacyWaybill: false,
+      billingMode: "sender_cod",
+      cargoName: "手工钩织考级小样",
+      weightKg: "0.2",
+    });
+
+    const next: RecruitFunnelDoc = {
+      ...cur,
+      sampleShippingMode: "auto_pickup",
+      sampleTrackingNo: pickup.trackingNo ?? cur.sampleTrackingNo,
+      samplePickupWindow: pickupWindow,
+      samplePickupTaskId: pickup.taskId,
+      samplePickupCode: pickup.pickupCode,
+      sampleShippedAt: now,
+      version: cur.version + 1,
+      updatedAt: now,
+    };
+    await db.put(COLLECTIONS.RECRUIT_FUNNEL, next);
+    await db.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      params.userId,
+      () => true,
+      (u) => ({
+        ...u,
+        shippingMode: "auto_pickup",
+        defaultSendAddrId: params.senderAddress!._id,
+        updatedAt: now,
+      }),
+    );
+    return {
+      funnel: next,
+      trackingNo: pickup.trackingNo,
+      pickupCode: pickup.pickupCode,
+      taskId: pickup.taskId,
+      carrierCode: pickup.carrierCode,
+    };
+  }
+
+  const trackingNo = String(params.trackingNo ?? "").trim();
+  if (trackingNo.length < 6) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写完整的快递单号（至少 6 位）");
+  }
+  const next: RecruitFunnelDoc = {
+    ...cur,
+    sampleShippingMode: "self_dropoff",
+    sampleTrackingNo: trackingNo,
+    sampleShippedAt: now,
+    version: cur.version + 1,
+    updatedAt: now,
+  };
+  await db.put(COLLECTIONS.RECRUIT_FUNNEL, next);
+  await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    params.userId,
+    () => true,
+    (u) => ({ ...u, shippingMode: "self_dropoff", updatedAt: now }),
+  );
+  return { funnel: next, trackingNo };
 }
 
 export async function passTrialPhotosToSampleInspect(

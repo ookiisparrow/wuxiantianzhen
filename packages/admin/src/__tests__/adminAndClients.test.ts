@@ -908,3 +908,184 @@ test("mp-weaver deduplicates subscribe prompts, reuses address/phone/name across
   assert.equal(bcPage.data.payableFen, 8600);
   assert.equal(bcPage.data.payableYuan, "86.00");
 });
+
+test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrder sample pickup (saves address) -> 1-screen contract -> approved", async () => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(".") && !path.extname(specifier) && context.parentURL) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const candidateTs = path.resolve(parentDir, `${specifier}.ts`);
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const now = Date.UTC(2026, 10, 30, 13, 0, 0);
+  const adminToken = signAdminJwt({ sub: "usr_admin_closure", role: "admin", exp: now + 600_000 }, SECRET);
+
+  // Login candidate weaver
+  const loginRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_loop_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "auth.login",
+    { phone: "13805738821" },
+  );
+  const weaverId = (loginRes as any).data.user._id as string;
+
+  let funnelDef: any;
+  const mockStorage: Record<string, any> = {};
+  (globalThis as any).Page = (opts: any) => {
+    funnelDef = opts;
+  };
+  (globalThis as any).getApp = () => ({ globalData: { subscribeTemplates: { dispatchOffer: "T1" } } });
+  (globalThis as any).wx = {
+    showToast() {},
+    switchTab() {},
+    navigateTo() {},
+    getStorageSync: (k: string) => mockStorage[k],
+    setStorageSync: (k: string, v: any) => { mockStorage[k] = v; },
+    requestSubscribeMessage: (o: any) => o?.complete?.(),
+    chooseAddress(opts: any) {
+      opts?.success?.({
+        userName: "张桂芬",
+        telNumber: "13805738821",
+        provinceName: "浙江省",
+        cityName: "嘉兴市",
+        countyName: "桐乡市",
+        detailInfo: "乌镇镇植材路 12 幢",
+      });
+    },
+    cloud: {
+      async callFunction({ data }: any) {
+        const result = await dispatchCloudAction(
+          { db, ports, app: data.app, openid: "oid_w_loop_1", adminJwtSecret: SECRET, nowUtcMs: now },
+          data.action,
+          data.payload,
+        );
+        return { result };
+      },
+    },
+  };
+
+  await import(`../../../mp-weaver/pages/funnel/index.ts?t=${Date.now()}`);
+  const fp = {
+    ...funnelDef,
+    data: structuredClone(funnelDef.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+
+  // Step 1: submit signup portfolio
+  fp.setData({ province: "浙江省", city: "嘉兴市", portfolioPhotoFileIds: ["f1", "f2", "f3"] });
+  await fp.onSubmitStep1();
+  assert.equal(fp.data.funnelStage, "apply_entry");
+  assert.equal(fp.data.portfolioSubmitted, true);
+
+  // Admin passes portfolio -> weaver sees portfolioApproved=true and unlocks trial_make
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelPassPortfolio",
+    { userId: weaverId, examSampleCode: "EXAM-MUSHROOM-01" },
+  );
+  await fp.syncStage();
+  assert.equal(fp.data.funnelStage, "apply_entry");
+  assert.equal(fp.data.portfolioApproved, true);
+  await fp.onUnlockExamSample();
+  assert.equal(fp.data.funnelStage, "trial_make");
+  assert.equal(fp.data.trialSubmitted, false);
+
+  // Step 2: submit 2 trial photos (front + side)
+  fp.setData({ trialFrontPhoto: "trial_front_1", trialSidePhoto: "trial_side_1" });
+  await fp.onSubmitTrialPhotos();
+  assert.equal(fp.data.trialSubmitted, true);
+
+  // Admin passes trial photos -> sample_inspect
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelPassTrialPhotos",
+    { userId: weaverId },
+  );
+  await fp.syncStage();
+  assert.equal(fp.data.funnelStage, "sample_inspect");
+  assert.equal(fp.data.sampleShippedAt, 0);
+
+  // Step 3: pick WeChat address + schedule Kuaidi100 cOrder pickup (saves defaultAddress automatically!)
+  await fp.onChooseWeChatAddressForSample();
+  await fp.onSubmitSamplePickup();
+  assert.ok(fp.data.sampleShippedAt > 0);
+  assert.equal(fp.data.sampleShippingMode, "auto_pickup");
+  assert.equal(fp.data.samplePickupCode, "2241");
+  const lastPickup = ports.logs.pickups.at(-1) as any;
+  assert.equal(lastPickup?.billingMode, "sender_cod");
+  assert.equal(lastPickup?.sender?.detail, "乌镇镇植材路 12 幢");
+
+  // Admin passes physical sample -> pending_contract
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelSampleInspect",
+    { userId: weaverId, trackingNo: "ZT100001", passed: true, shippingModeConfirmed: "auto_pickup" },
+  );
+  await fp.syncStage();
+  // Because sample pickup already saved defaultAddress, onboarding lands directly on 1-screen contract!
+  assert.equal(fp.data.funnelStage, "pending_contract");
+  assert.equal(fp.data.startedWithoutAddress, false);
+  assert.equal(fp.data.onboardStep, "contract");
+  assert.equal(fp.data.hasSavedAddress, true);
+
+  // Step 4: check agreement & sign contract -> approved
+  fp.onToggleContractAgree();
+  await fp.onTapSignContract();
+  assert.equal(fp.data.funnelStage, "approved");
+
+  // Bonus check: self_dropoff weaver without address gets automatic 2-step address fill in pending_contract
+  const loginSelf = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_self_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "auth.login",
+    { phone: "13805739999" },
+  );
+  const selfId = (loginSelf as any).data.user._id as string;
+  await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_self_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "weaver.funnelStep1",
+    { province: "浙江省", city: "嘉兴市", ageConfirmed: true, quizCorrectCount: 8, portfolioPhotoFileIds: ["a", "b", "c"] },
+  );
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelPassPortfolio",
+    { userId: selfId },
+  );
+  await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_self_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "weaver.unlockExamSample",
+    {},
+  );
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelPassTrialPhotos",
+    { userId: selfId },
+  );
+  const selfShipRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_self_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "weaver.scheduleSampleShipment",
+    { mode: "self_dropoff", trackingNo: "ZT8899001122" },
+  );
+  assert.equal((selfShipRes as any).ok, true);
+  assert.equal((selfShipRes as any).data.funnel.sampleShippingMode, "self_dropoff");
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: now },
+    "admin.funnelSampleInspect",
+    { userId: selfId, trackingNo: "ZT8899001122", passed: true, shippingModeConfirmed: "self_dropoff" },
+  );
+  const dashSelf = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_self_1", adminJwtSecret: SECRET, nowUtcMs: now },
+    "weaver.dashboard",
+    {},
+  );
+  assert.equal((dashSelf as any).data.funnel.stage, "pending_contract");
+  assert.equal((dashSelf as any).data.defaultAddress, null);
+});

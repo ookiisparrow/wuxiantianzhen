@@ -88,9 +88,11 @@ import {
   passTrialPhotosToSampleInspect,
   recordPhysicalSampleInspection,
   releaseWaitCapacityToContract,
+  scheduleFunnelSampleShipment,
   shipStarterKitToWeaver,
   signContractAndApproveWeaver,
   submitFunnelEntryStep1,
+  submitFunnelTrialPhotos,
 } from "../services/funnel.ts";
 import {
   computeCurrentMonthSalesFen,
@@ -161,6 +163,14 @@ export type ApiResponse<T = unknown> =
 
 const DEFAULT_SELF_SHIP_REIMB_FEN = asFen(500); // ¥5.00 standard township station first-weight subsidy
 const DEFAULT_YARN_SHIP_FEE_FEN = asFen(250); // ¥2.50 weekly JZH yarn shipping fee
+const DEFAULT_SAMPLE_WAREHOUSE_ADDRESS = {
+  contactName: "无限天真收件处",
+  contactPhone: "13805718899",
+  province: "浙江省",
+  city: "杭州市",
+  district: "滨江区",
+  detail: "江南大道 3 号楼 204",
+} as const;
 
 async function requireMiniProgramUser(ctx: CloudRequestContext, expectedApp?: MiniProgramApp): Promise<UserDoc> {
   if (!ctx.openid || !ctx.app) {
@@ -352,6 +362,15 @@ export async function dispatchCloudAction(
             updatedAt: p.updatedAt,
           };
         });
+        const portfolioApproved =
+          funnel?.stage === "apply_entry" && funnel.portfolioAttempts > 0
+            ? (
+                await ctx.db.get<PhotoReviewDoc>(
+                  COLLECTIONS.PHOTO_REVIEWS,
+                  funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`,
+                )
+              )?.status === "approved"
+            : false;
         const redeemableSkeins = computeRedeemableSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen);
         return {
           ok: true,
@@ -362,7 +381,17 @@ export async function dispatchCloudAction(
             funnel: funnel
               ? {
                   stage: funnel.stage,
+                  portfolioSubmitted: Boolean(funnel.portfolioReviewId || funnel.portfolioAttempts > 0),
+                  portfolioApproved,
                   examSampleCode: funnel.examSampleCode,
+                  trialSubmitted: Boolean(funnel.trialReviewId),
+                  trialAttempts: funnel.trialAttempts,
+                  sampleShippingMode: funnel.sampleShippingMode,
+                  sampleTrackingNo: funnel.sampleTrackingNo,
+                  samplePickupWindow: funnel.samplePickupWindow,
+                  samplePickupCode: funnel.samplePickupCode,
+                  sampleShippedAt: funnel.sampleShippedAt,
+                  sampleWarehouse: DEFAULT_SAMPLE_WAREHOUSE_ADDRESS,
                 }
               : null,
             // Never expose internal yarnPoolBalanceFen or depositFen to mp-weaver
@@ -636,6 +665,65 @@ export async function dispatchCloudAction(
         const res = await passPortfolioAndUnlockExamSample(ctx.db, {
           userId: u._id,
           requireApprovedPortfolio: true,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "weaver.submitTrialPhotos": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const frontPhotoFileId = requireString(payload.frontPhotoFileId, "frontPhotoFileId");
+        const sidePhotoFileId = requireString(payload.sidePhotoFileId, "sidePhotoFileId");
+        for (const fid of [frontPhotoFileId, sidePhotoFileId]) {
+          await ctx.ports.contentSec.submitImageCheckAsync({
+            app: ctx.app,
+            openid: ctx.openid ?? "",
+            mediaUrl: fid,
+            scene: 2,
+          });
+        }
+        const res = await submitFunnelTrialPhotos(ctx.db, {
+          userId: u._id,
+          frontPhotoFileId,
+          sidePhotoFileId,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "weaver.scheduleSampleShipment": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const modeRaw = requireString(payload.mode, "mode");
+        if (modeRaw !== "auto_pickup" && modeRaw !== "self_dropoff") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, `不支持的寄样方式：${modeRaw}`);
+        }
+        let senderAddress: AddressDoc | undefined;
+        if (modeRaw === "auto_pickup") {
+          const hasInlineAddr =
+            typeof payload.detail === "string" && payload.detail.trim().length > 0;
+          if (hasInlineAddr) {
+            senderAddress = await upsertUserAddress(ctx.db, {
+              ownerUserId: u._id,
+              type: "weaver_send",
+              payload: {
+                ...payload,
+                contactPhone: optionalString(payload.contactPhone, "contactPhone") ?? u.phone,
+                isDefault: true,
+              },
+              nowUtcMs: now,
+            });
+          } else if (u.defaultSendAddrId) {
+            senderAddress = (await ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)) ?? undefined;
+          }
+          if (!senderAddress) {
+            throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件须先填写取件家庭住址");
+          }
+        }
+        const res = await scheduleFunnelSampleShipment(ctx.db, ctx.ports.logistics, {
+          userId: u._id,
+          mode: modeRaw,
+          senderAddress,
+          receiverAddress: DEFAULT_SAMPLE_WAREHOUSE_ADDRESS,
+          pickupWindow: optionalString(payload.pickupWindow, "pickupWindow"),
+          trackingNo: optionalString(payload.trackingNo, "trackingNo"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };

@@ -102,7 +102,12 @@ export interface RecruitFunnelDoc {
   trialReviewId?: string;
   trialPassedAt?: number;
   sampleAttempts: number;
+  sampleShippingMode?: ShippingMode;
   sampleTrackingNo?: string;
+  samplePickupWindow?: string;
+  samplePickupTaskId?: string;
+  samplePickupCode?: string;
+  sampleShippedAt?: number;
   sampleReceivedAt?: number;
   sampleInspectResult?: "pass" | "fail";
   contractSignedAt?: number;
