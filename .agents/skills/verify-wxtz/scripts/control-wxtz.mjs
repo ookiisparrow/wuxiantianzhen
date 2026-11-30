@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../../../..");
-const SERVER_SCRIPT = path.join(HERE, "verify-server.ts");
+// Verify instances run the same server as `npm run dev`, isolated by data dir and port.
+const SERVER_SCRIPT = path.join(REPO_ROOT, "scripts/dev-server.ts");
+const INTERNAL_KEY = "wxtz-dev-internal";
 
 function parseArgs(argv) {
   const out = { _: [] };
@@ -89,7 +91,16 @@ async function cmdLaunch(args) {
   const outFd = fs.openSync(paths.logFile, "a");
   const child = spawn(
     process.execPath,
-    [SERVER_SCRIPT, "--run-id", runId, "--port", String(port), "--data-dir", paths.dataDir],
+    [
+      SERVER_SCRIPT,
+      "--run-id", runId,
+      "--port", String(port),
+      "--host", "127.0.0.1",
+      "--data-dir", paths.dataDir,
+      "--reset",
+      "--strict-auth",
+      "--mock-ports",
+    ],
     {
       cwd: REPO_ROOT,
       detached: true,
@@ -135,7 +146,7 @@ async function cmdLaunch(args) {
   }
 
   const logs = fs.existsSync(paths.logFile) ? fs.readFileSync(paths.logFile, "utf8") : "";
-  throw new Error(`Timed out waiting for verify-server (${runId}) to become ready.\n${logs}`);
+  throw new Error(`Timed out waiting for dev-server (${runId}) to become ready.\n${logs}`);
 }
 
 async function cmdDoctor(args) {
@@ -151,8 +162,8 @@ async function cmdDoctor(args) {
 
   const docRes = await fetch(`${meta.baseUrl}/__doctor`);
   const docJson = await docRes.json();
-  if (!docJson.ok || docJson.service !== "wxtz-verify-server") {
-    throw new Error(`Port ${meta.port} is NOT owned by wxtz-verify-server.`);
+  if (!docJson.ok || docJson.service !== "wxtz-dev-server" || docJson.runId !== runId) {
+    throw new Error(`Port ${meta.port} is NOT owned by wxtz-dev-server run ${runId}.`);
   }
   if (docJson.dataDir !== paths.dataDir) {
     throw new Error(`DataDir mismatch: expected ${paths.dataDir}, got ${docJson.dataDir}`);
@@ -208,7 +219,7 @@ async function cmdApi(args) {
     reqBody.openid = args.openid ?? (role === "mp-weaver" ? "oid_w_live_01" : "oid_b_verify_01");
     if (args.unionid) reqBody.unionid = args.unionid;
   } else if (role === "internal") {
-    reqBody.internalKey = "wxtz-verify-internal";
+    reqBody.internalKey = INTERNAL_KEY;
   }
   if (args["now-ms"]) {
     reqBody.nowUtcMs = Number(args["now-ms"]);

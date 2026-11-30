@@ -1,7 +1,7 @@
 {
   "version": "2.0",
   "envId": "wxtz-env-replace-before-deploy",
-  "functionRoot": "./packages/cloud",
+  "functionRoot": "./dist/cloud",
   "functions": [
     {
       "name": "wxtz-api",
@@ -13,9 +13,9 @@
       "installDependency": true,
       "triggers": [
         {
-          "name": "dispatchTickEveryMinute",
+          "name": "dispatchHourly",
           "type": "timer",
-          "config": "0 0 8-21 * * *"
+          "config": "0 0 8-21 * * * *"
         },
         {
           "name": "fiveMinWatchdog",
@@ -30,12 +30,12 @@
         {
           "name": "dueAndStockAlertDaily9am",
           "type": "timer",
-          "config": "0 0 9 * * *"
+          "config": "0 0 9 * * * *"
         },
         {
           "name": "weeklyGovernanceMonday9am",
           "type": "timer",
-          "config": "0 0 9 * * 1"
+          "config": "0 0 9 * * 1 *"
         }
       ]
     }

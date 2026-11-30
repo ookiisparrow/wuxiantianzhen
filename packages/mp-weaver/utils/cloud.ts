@@ -22,7 +22,7 @@ function postLocalDev<T>(
         resolve((res?.data ?? {}) as CloudApiResult<T>);
       },
       fail(err: any) {
-        reject(new Error(err?.errMsg || "无法连接本机联调服务，请先运行 npm run dev:local"));
+        reject(new Error(err?.errMsg || "无法连接本机联调服务，请先运行 npm run dev"));
       },
     });
   });

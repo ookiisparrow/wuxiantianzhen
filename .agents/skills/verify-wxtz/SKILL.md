@@ -23,7 +23,7 @@ Start an isolated verification instance with its own disposable data directory (
   .agents/skills/verify-wxtz/scripts/control-wxtz.mjs launch --run-id <RUN_ID>
 ```
 
-`launch` links workspace packages, starts [verify-server.ts](./scripts/verify-server.ts) in the background, waits until both `GET /__doctor` and an authenticated `POST /wxtz-api` (`admin.overview`) succeed, and prints JSON containing `pid`, `baseUrl`, `apiUrl`, `adminToken`, `dataDir`, and `artifactsDir`. Multiple runs with distinct `--run-id` values run side by side without port or state collisions.
+`launch` links workspace packages, starts the shared dev server [scripts/dev-server.ts](../../../scripts/dev-server.ts) in the background with `--data-dir /tmp/wxtz-verify-<RUN_ID> --port 0 --reset --strict-auth --mock-ports`, waits until both `GET /__doctor` and an authenticated `POST /wxtz-api` (`admin.overview`) succeed, and prints JSON containing `pid`, `baseUrl`, `apiUrl`, `adminToken`, `dataDir`, and `artifactsDir`. Multiple runs with distinct `--run-id` values run side by side without port or state collisions.
 
 ## Doctor
 
@@ -36,7 +36,7 @@ Before driving an instance (or whenever behavior looks unexpected), run the read
 
 `doctor` verifies four invariants:
 1. The recorded `pid` in `/tmp/wxtz-verify-<RUN_ID>/instance.json` is alive.
-2. `GET /__doctor` answers with `service: "wxtz-verify-server"` and the exact expected `dataDir`.
+2. `GET /__doctor` answers with `service: "wxtz-dev-server"`, the matching `runId`, and the exact expected `dataDir`.
 3. `gitHead` on the running server matches `git rev-parse --short HEAD` of the checkout.
 4. `POST /wxtz-api` (`admin.overview`) succeeds with the instance's `adminToken`.
 
@@ -126,7 +126,7 @@ Store all proof artifacts under `/Users/sparrow/wuxiantianzhen/.verify-artifacts
 - **UI proof**: Save both a semantic accessibility snapshot (`<feature>.snapshot.txt`) and a visual PNG screenshot (`<feature>.png` via `page.screenshot({ path: "/Users/sparrow/wuxiantianzhen/.verify-artifacts/<RUN_ID>/<feature>.png" })`) showing `#modeBadge` (`已连 CloudBase 生产接口`) and the resulting state.
 - **Download proof**: When testing CSV export buttons (`#btnExportYarnCsv`, `#btnExportBankCsv`), arm `page.waitForEvent("download")` before clicking and call `await download.saveAs(...)` into `.verify-artifacts/<RUN_ID>/`.
 - **Mutation proof**: Pair every mutating UI or API action with `control-wxtz.mjs inspect --run-id <RUN_ID> --collection <col>` saved to `.verify-artifacts/<RUN_ID>/<feature>.db.json` confirming actual stored rows (`orderPackages`, `photoReviews`, `recruitFunnel`, `weaverAccounts`, `ledgerEntries`, `yarnClaims`, `settlementBatches`, `auditLog`).
-- **Stand-in boundaries**: `verify-server.ts` executes the real `@wxtz/shared` + `@wxtz/cloud` TypeScript code and serves the real `packages/admin` frontend over local HTTP using `InMemoryDb` and `createMockExternalPorts()`. It does NOT verify live Tencent CloudBase collection indexes/permissions, real WeChat Mini-Program WebView rendering, live WeChat Pay V3 RSA signatures, Kuaidi100 webhooks, or ZTO Ji (`service_id=50`) production credentials.
+- **Stand-in boundaries**: the verify instance (`scripts/dev-server.ts` with `--mock-ports`) executes the real `@wxtz/shared` + `@wxtz/cloud` TypeScript code and serves the real `packages/admin` frontend over local HTTP using `InMemoryDb` and `createMockExternalPorts()`. It does NOT verify live Tencent CloudBase collection indexes/permissions, real WeChat Mini-Program WebView rendering, live WeChat Pay V3 RSA signatures, Kuaidi100 webhooks, or ZTO Ji (`service_id=50`) production credentials.
 
 ## Cleanup
 
@@ -142,5 +142,5 @@ Always tear down the instance after verification (including after failed iterati
 ## Helpers
 
 - [control-wxtz.mjs](./scripts/control-wxtz.mjs): Lifecycle & inspection CLI (`launch`, `doctor`, `api`, `inspect`, `cleanup`).
-- [verify-server.ts](./scripts/verify-server.ts): Disposable local HTTP server hosting `packages/admin` static assets, `POST /wxtz-api` (`dispatchCloudAction`), `GET /__doctor`, and atomic `db.json` state snapshots.
+- [scripts/dev-server.ts](../../../scripts/dev-server.ts): The single local server (also used by `npm run dev`) hosting `packages/admin`, `POST /wxtz-api`, `GET /__doctor`, `/dev` time fast-forward, and atomic `db.json` snapshots. Seed data lives in [scripts/dev/seed.ts](../../../scripts/dev/seed.ts).
 - [features/README.md](./features/README.md): Maintained index of user-facing journeys across all 6 Admin Console workspaces and `wxtz-api` cross-end flows.

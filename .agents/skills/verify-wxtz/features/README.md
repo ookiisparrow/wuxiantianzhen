@@ -6,12 +6,13 @@ This directory is the maintained source for verifying user-facing and operator-f
 
 - Launch an isolated instance with `control-wxtz.mjs launch --run-id <RUN_ID>` so `/tmp/wxtz-verify-<RUN_ID>` holds disposable seeded state and `.verify-artifacts/<RUN_ID>` holds persistent proof artifacts.
 - Run `control-wxtz.mjs doctor --run-id <RUN_ID>` and require `ok: true` with matching `gitHead` and `dataDir`.
-- Baseline seeded entities created by `verify-server.ts`:
+- Baseline seeded entities created by `scripts/dev/seed.ts` (shared with `npm run dev`; IDs exported as `SEED`):
   - Yarns: `YARN-WHITE-01` (`JZH-4P-001`, 50g, ¥4.00) and `YARN-PINK-02` (`JZH-4P-002`, 50g, ¥4.20).
   - Styles & Products: `TZ-SASA-01` (90 min, `prod_sasa_ready` + `prod_sasa_mto`) and `TZ-PAPA-01` (110 min, `prod_papa_mto`).
-  - Active weavers: `usr_w_live_01` (`WV-JZH-001`, `live` pool, 2 units `TZ-SASA-01` ready stock, ¥25.00 net payable accrued, confirmed `2026W48` yarn claim) and `usr_w_mp_02` (`WV-JZH-002`, `mp` pool, 1 unit `TZ-SASA-01` ready stock).
-  - Funnel candidate: `usr_hz_candidate_01` at `pending_contract` (ready for Step 4 zero-deposit contract signing approval as `WV-JZH-018`).
-  - Operational queue: `pkg_ready_seed_01` (`ready_to_ship`), `pkg_hold_seed_01` (`manual_hold`), and `rev_sla_seed_01` (`needs_admin` for `pkg_review_seed_01`).
+  - Active weavers: `usr_w_live_01` (`oid_w_live_01`, `WV-JZH-001`, `live` pool, 2 units `TZ-SASA-01` ready stock, ¥28.00 net payable accrued, confirmed `2026W48` yarn claim, head-of-queue `pkg_making_demo_01`, bags `BAG-DEV-001..003`) and `usr_w_mp_02` (`oid_w_mp_02`, `WV-JZH-002`, `mp` pool, 1 unit ready stock, bag `BAG-DEV-004`). Both bank cards are AES-256-GCM encrypted.
+  - Buyer: `usr_b_demo_01` (`oid_b_demo_01`, phone `13955556666`).
+  - Funnel candidate: `usr_hz_candidate_01` (`oid_w_cand_01`) at `pending_contract` (ready for Step 4 zero-deposit contract signing approval as `WV-JZH-018`).
+  - Operational queue: `pkg_ready_seed_01` (`ready_to_ship`), `pkg_hold_seed_01` (`manual_hold`), `rev_sla_seed_01` (`needs_admin` for `pkg_review_seed_01`), and `rev_vol_demo_01` (`pending` volunteer review for `pkg_vol_demo_01`).
 - In `ego-browser`, always fill `#endpointInput` and `#jwtInput` first and confirm `#modeBadge` reads `已连 CloudBase 生产接口`. Never verify backend behavior while `#modeBadge` reads `本地交互沙盒模式`.
 
 ## Driving conventions

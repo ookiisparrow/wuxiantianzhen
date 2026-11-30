@@ -1,7 +1,19 @@
+/**
+ * The one local server for wuxiantianzhen.
+ *
+ *   npm run dev                 -> persistent dev server on :3880 (loads .env.local if present)
+ *   control-wxtz.mjs launch     -> isolated verify instance (--data-dir /tmp/... --port 0 --strict-auth --mock-ports)
+ *
+ * Serves the admin console, mini-program API (/wxtz-api), Kuaidi100 form webhook,
+ * local uploads, repo-wide HTML preview, a /dev control panel with time fast-forward,
+ * and /__doctor for health checks. Seed data lives in ./dev/seed.ts.
+ */
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { handleHtmlPreviewRequest } from "./preview-html.mjs";
 import {
   ALL_COLLECTION_NAMES,
@@ -9,73 +21,110 @@ import {
   DAY_MS,
   ERROR_CODES,
   HOUR_MS,
-  ZERO_FEN,
-  asFen,
-  type AddressDoc,
-  type BagStickerDoc,
   type CollectionName,
   type OrderDoc,
   type OrderPackageDoc,
-  type PatternDoc,
   type PhotoReviewDoc,
-  type ProductDoc,
-  type RecruitFunnelDoc,
-  type StyleDoc,
-  type SystemConfigDoc,
-  type UserDoc,
-  type WeaverStockDoc,
-  type YarnCatalogDoc,
-  type YarnClaimDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb,
-  accrueSettledPackage,
-  bagStickerId,
   createKuaidi100LogisticsPort,
   createMockExternalPorts,
+  createWeChatOpenApiPorts,
+  createWxPayV3PaymentPort,
   dispatchCloudAction,
   formatKuaidi100Ack,
+  formatWxPayV3Ack,
   loadKuaidi100ConfigFromEnv,
+  loadWeChatMiniAppConfigFromEnv,
+  loadWxPayV3ConfigFromEnv,
+  normalizePemEnv,
   parseKuaidi100FormBody,
-  recruitFunnelId,
   signAdminJwt,
-  weaverStockId,
-  yarnClaimId,
+  type ApiResponse,
+  type CloudRequestContext,
+  type WebhookSecretsConfig,
 } from "@wxtz/cloud";
+import { seedDevBaseline } from "./dev/seed.ts";
 
-const REPO_ROOT = process.cwd();
-const ADMIN_DIR = path.join(REPO_ROOT, "packages/admin");
-const DATA_DIR = path.join(REPO_ROOT, ".local-dev");
-const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
-const DB_FILE = path.join(DATA_DIR, "db.json");
+// ---------- configuration ----------
 
-function parseArgs(argv: string[]): { port: number; reset: boolean; host: string } {
-  let port = Number(process.env.WXTZ_DEV_PORT ?? 3880);
-  let reset = false;
-  let host = process.env.WXTZ_DEV_HOST ?? "0.0.0.0";
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--reset") {
-      reset = true;
-    } else if (a === "--port" && argv[i + 1]) {
-      port = Number(argv[++i]);
-    } else if (a === "--host" && argv[i + 1]) {
-      host = argv[++i];
-    }
-  }
-  return { port, reset, host };
+interface DevArgs {
+  port: number;
+  host: string;
+  dataDir: string;
+  runId: string;
+  reset: boolean;
+  strictAuth: boolean;
+  mockPorts: boolean;
+  autoCron: boolean;
 }
 
-const { port: PORT, reset: FORCE_RESET, host: HOST } = parseArgs(process.argv.slice(2));
-const JWT_SECRET = "wxtz-local-dev-jwt-secret-2026-min32chars";
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const KD100_CONFIG = loadKuaidi100ConfigFromEnv(process.env);
+function parseArgs(argv: string[]): DevArgs {
+  const flags = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!a.startsWith("--")) continue;
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith("--")) {
+      flags.set(a.slice(2), next);
+      i++;
+    } else {
+      flags.set(a.slice(2), "true");
+    }
+  }
+  return {
+    port: Number(flags.get("port") ?? process.env.WXTZ_DEV_PORT ?? 3880),
+    host: flags.get("host") ?? process.env.WXTZ_DEV_HOST ?? "0.0.0.0",
+    dataDir: path.resolve(flags.get("data-dir") ?? path.join(REPO_ROOT, ".local-dev")),
+    runId: flags.get("run-id") ?? "local",
+    reset: flags.get("reset") === "true",
+    strictAuth: flags.get("strict-auth") === "true",
+    mockPorts: flags.get("mock-ports") === "true",
+    autoCron: flags.get("auto-cron") === "true" || process.env.WXTZ_DEV_AUTO_CRON === "1",
+  };
+}
+
+const ARGS = parseArgs(process.argv.slice(2));
+const ADMIN_DIR = path.join(REPO_ROOT, "packages/admin");
+const UPLOAD_DIR = path.join(ARGS.dataDir, "uploads");
+const DB_FILE = path.join(ARGS.dataDir, "db.json");
+const INSTANCE_FILE = path.join(ARGS.dataDir, "instance.json");
+
+/** Local-only secrets. Production values come from CloudBase env vars, never from here. */
+const JWT_SECRET = process.env.WXTZ_ADMIN_JWT_SECRET ?? `wxtz-local-dev-jwt-secret-${ARGS.runId}-min32chars`;
+const BANK_CRYPTO_SECRET = process.env.WXTZ_BANK_CRYPTO_KEY ?? "wxtz-local-dev-bank-aes-key-2026-min32chars";
+/** Lets control-wxtz call webhook.* / cron.* as a trusted internal caller. Loopback use only. */
+const INTERNAL_KEY = "wxtz-dev-internal";
+
+const KD100_CONFIG = ARGS.mockPorts ? null : loadKuaidi100ConfigFromEnv(process.env);
 const KD100_SALT = KD100_CONFIG?.webhookSalt ?? process.env.WXTZ_KD100_SALT?.trim();
+const WXPAY_CONFIG = ARGS.mockPorts ? null : loadWxPayV3ConfigFromEnv(process.env);
+const WX_OPEN_CONFIG = ARGS.mockPorts ? null : loadWeChatMiniAppConfigFromEnv(process.env);
+const WXPAY_PLATFORM_PUB_PEM = normalizePemEnv(process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM);
+const WXPAY_API_V3_KEY = process.env.WXTZ_WXPAY_API_V3_KEY?.trim() || undefined;
+const WXPAY_MCH_ID = WXPAY_CONFIG?.mchId ?? process.env.WXTZ_WXPAY_MCH_ID?.trim() ?? undefined;
+
+let GIT_HEAD = "unknown";
+try {
+  GIT_HEAD = execSync("git rev-parse --short HEAD", { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+} catch {
+  // git unavailable
+}
+
+// ---------- state ----------
 
 function createDevPorts() {
   const p = createMockExternalPorts();
-  if (KD100_CONFIG) {
-    p.logistics = createKuaidi100LogisticsPort(KD100_CONFIG);
+  if (KD100_CONFIG) p.logistics = createKuaidi100LogisticsPort(KD100_CONFIG);
+  if (WXPAY_CONFIG) p.payment = createWxPayV3PaymentPort(WXPAY_CONFIG);
+  if (WX_OPEN_CONFIG) {
+    const wx = createWeChatOpenApiPorts(WX_OPEN_CONFIG, { smsFallback: p.notify.sendUrgentSms });
+    p.identity = wx.identity;
+    p.contentSec = wx.contentSec;
+    p.notify = wx.notify;
   }
   return p;
 }
@@ -83,38 +132,56 @@ function createDevPorts() {
 let db = new InMemoryDb();
 let ports = createDevPorts();
 let adminToken = "";
+/** Simulated clock offset for time fast-forward (ms). */
+let timeOffsetMs = 0;
+const clock = (): number => Date.now() + timeOffsetMs;
 
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-};
-
-function getLanIpv4(): string | null {
-  const ifaces = os.networkInterfaces();
-  for (const entries of Object.values(ifaces)) {
-    if (!entries) continue;
-    for (const info of entries) {
-      if (info.family === "IPv4" && !info.internal) {
-        return info.address;
-      }
-    }
-  }
-  return null;
+function portModes(): Record<string, string> {
+  const wxApps = WX_OPEN_CONFIG
+    ? [WX_OPEN_CONFIG.buyer ? "buyer" : null, WX_OPEN_CONFIG.weaver ? "weaver" : null].filter(Boolean).join("+")
+    : "";
+  return {
+    logistics: KD100_CONFIG ? `kuaidi100 (${KD100_CONFIG.borderUrl})` : "mock",
+    payment: WXPAY_CONFIG ? `wxpay v3 (${WXPAY_CONFIG.baseUrl})` : "mock (simulate via /dev)",
+    identity: WX_OPEN_CONFIG
+      ? `wechat openapi (${wxApps})${ARGS.strictAuth ? "" : " + plaintext phone allowed"}`
+      : ARGS.strictAuth
+        ? "mock phoneCode only"
+        : "mock + plaintext phone allowed",
+    notify: WX_OPEN_CONFIG ? `wechat subscribe (${wxApps}) + mock sms` : "mock",
+    contentSec: WX_OPEN_CONFIG ? `wechat secCheck (${wxApps})` : "mock",
+  };
 }
 
+function configuredWebhookSecrets(): WebhookSecretsConfig | undefined {
+  if (!KD100_SALT && !WXPAY_PLATFORM_PUB_PEM && !WXPAY_API_V3_KEY) return undefined;
+  return {
+    kuaidi100Salt: KD100_SALT,
+    wxpayPlatformPublicKeyPem: WXPAY_PLATFORM_PUB_PEM || undefined,
+    wxpayApiV3Key: WXPAY_API_V3_KEY,
+  };
+}
+
+function baseCtx(): Omit<CloudRequestContext, "invocationSource"> {
+  return {
+    db,
+    ports,
+    adminJwtSecret: JWT_SECRET,
+    bankCryptoSecret: BANK_CRYPTO_SECRET,
+    webhookSecrets: configuredWebhookSecrets(),
+    wxpayMchId: WXPAY_MCH_ID,
+    nowUtcMs: clock(),
+  };
+}
+
+// ---------- persistence ----------
+
 async function persistDbAtomic(): Promise<Record<string, number>> {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(ARGS.dataDir, { recursive: true });
   const collections: Record<string, unknown[]> = {};
   const counts: Record<string, number> = {};
   for (const col of ALL_COLLECTION_NAMES) {
-    const docs = await db.find(col as CollectionName, () => true);
+    const docs = await db.find(col, () => true);
     collections[col] = docs;
     counts[col] = docs.length;
   }
@@ -122,11 +189,7 @@ async function persistDbAtomic(): Promise<Record<string, number>> {
   fs.writeFileSync(
     tmpFile,
     JSON.stringify(
-      {
-        updatedAt: new Date().toISOString(),
-        counts,
-        collections,
-      },
+      { updatedAt: new Date().toISOString(), runId: ARGS.runId, gitHead: GIT_HEAD, timeOffsetMs, counts, collections, portLogs: ports.logs },
       null,
       2,
     ),
@@ -141,605 +204,76 @@ async function hydrateDbFromDisk(): Promise<boolean> {
   try {
     const raw = JSON.parse(fs.readFileSync(DB_FILE, "utf8")) as {
       collections?: Record<string, Array<{ _id: string }>>;
+      timeOffsetMs?: number;
     };
     if (!raw?.collections || typeof raw.collections !== "object") return false;
     db = new InMemoryDb();
     for (const col of ALL_COLLECTION_NAMES) {
-      const docs = raw.collections[col] ?? [];
-      for (const doc of docs) {
-        if (doc && typeof doc._id === "string") {
-          await db.put(col as CollectionName, doc as any);
-        }
+      for (const doc of raw.collections[col] ?? []) {
+        if (doc && typeof doc._id === "string") await db.put(col as CollectionName, doc);
       }
     }
+    timeOffsetMs = Number(raw.timeOffsetMs ?? 0) || 0;
     return true;
   } catch {
     return false;
   }
 }
 
-async function seedLocalDevBaseline(): Promise<void> {
-  const now = Date.now();
+async function resetToSeed(): Promise<void> {
   db = new InMemoryDb();
   ports = createDevPorts();
+  timeOffsetMs = 0;
+  await seedDevBaseline(db, { nowUtcMs: clock(), bankCryptoSecret: BANK_CRYPTO_SECRET });
+}
 
-  await db.put<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, {
-    _id: "recruit",
-    activeRecruitRegions: ["jzh"],
-    updatedAt: now,
-  });
+// ---------- cron & time ----------
 
-  const yarns: YarnCatalogDoc[] = [
-    {
-      _id: "YARN-WHITE-01",
-      name: "奶白4股棉",
-      brand: "江南线厂",
-      itemType: "yarn",
-      isBase12: true,
-      isMaterialPack: false,
-      unitWeightG: 50,
-      unitCostFen: asFen(400),
-      supplierId: "SUP_JZH_01",
-      supplierSkuCode: "JZH-4P-001",
-      status: "active",
-    },
-    {
-      _id: "YARN-PINK-02",
-      name: "樱花粉4股棉",
-      brand: "江南线厂",
-      itemType: "yarn",
-      isBase12: true,
-      isMaterialPack: false,
-      unitWeightG: 50,
-      unitCostFen: asFen(420),
-      supplierId: "SUP_JZH_01",
-      supplierSkuCode: "JZH-4P-002",
-      status: "active",
-    },
-  ];
-  for (const y of yarns) await db.put(COLLECTIONS.YARN_CATALOG, y);
+const CRON_ACTIONS = [
+  "cron.dispatchTick",
+  "cron.fiveMinuteWatchdog",
+  "cron.dailySettleAndReconcile",
+  "cron.dailyDueAndStockAlert",
+  "cron.weeklyGovernance",
+] as const;
 
-  const patterns: PatternDoc[] = [
-    {
-      _id: "pat_sasa_01",
-      skuCode: "TZ-SASA-01",
-      version: 1,
-      parts: [
-        {
-          partName: "主体",
-          steps: [
-            { rowNo: 1, text: "奶白 环起 6X", stitchCount: 6 },
-            { rowNo: 2, text: "6V（共 12 针）", stitchCount: 12 },
-            { rowNo: 3, text: "隔一加一（X, V）×6（共 18 针）", stitchCount: 18 },
-            { rowNo: 4, text: "不加不减 18X，塞棉收口留长线", stitchCount: 18 },
-          ],
-        },
-        {
-          partName: "腮红与挂绳",
-          steps: [
-            { rowNo: 1, text: "樱花粉 锁针 18CH 做顶部挂绳", stitchCount: 18 },
-            { rowNo: 2, text: "缝合双耳并粘贴安全豆豆眼", stitchCount: 4 },
-          ],
-        },
-      ],
-      authorUserId: "usr_admin_local",
-      status: "approved",
-      updatedAt: now,
-    },
-    {
-      _id: "pat_papa_01",
-      skuCode: "TZ-PAPA-01",
-      version: 1,
-      parts: [
-        {
-          partName: "主体",
-          steps: [
-            { rowNo: 1, text: "樱花粉 环起 6X", stitchCount: 6 },
-            { rowNo: 2, text: "6V（共 12 针）", stitchCount: 12 },
-          ],
-        },
-      ],
-      authorUserId: "usr_admin_local",
-      status: "approved",
-      updatedAt: now,
-    },
-  ];
-  for (const p of patterns) await db.put(COLLECTIONS.PATTERNS, p);
+async function runCron(action: string): Promise<ApiResponse> {
+  return dispatchCloudAction({ ...baseCtx(), invocationSource: "timer" }, action, {});
+}
 
-  const styles: StyleDoc[] = [
-    {
-      _id: "TZ-SASA-01",
-      name: "天真宝宝·sasa 挂件",
-      riskClass: "core",
-      standardMin: 90,
-      patternId: "pat_sasa_01",
-      yarnBom: [
-        { yarnCode: "YARN-WHITE-01", netWeightG: 20 },
-        { yarnCode: "YARN-PINK-02", netWeightG: 10 },
-      ],
-      wasteRateBp: 1000,
-      extraAccessoryCostFen: asFen(50),
-      materialCostFen: asFen(319),
-      yarnPoolAccrualFen: asFen(400),
-      craftFeeFen: asFen(2800),
-      weaverShipShareFen: asFen(300),
-      ownerType: "platform",
-      qcOwner: "volunteer_or_admin",
-      royaltyFen: ZERO_FEN,
-      creatorQcFeeFen: ZERO_FEN,
-      trafficCommissionBp: 0,
-      requiresEnrollment: false,
-      status: "active",
-    },
-    {
-      _id: "TZ-PAPA-01",
-      name: "天真宝宝·papa 桌面摆件",
-      riskClass: "core",
-      standardMin: 110,
-      patternId: "pat_papa_01",
-      yarnBom: [{ yarnCode: "YARN-PINK-02", netWeightG: 25 }],
-      wasteRateBp: 1000,
-      extraAccessoryCostFen: asFen(50),
-      materialCostFen: asFen(281),
-      yarnPoolAccrualFen: asFen(350),
-      craftFeeFen: asFen(3200),
-      weaverShipShareFen: asFen(300),
-      ownerType: "platform",
-      qcOwner: "volunteer_or_admin",
-      royaltyFen: ZERO_FEN,
-      creatorQcFeeFen: ZERO_FEN,
-      trafficCommissionBp: 0,
-      requiresEnrollment: false,
-      status: "active",
-    },
-  ];
-  for (const s of styles) await db.put(COLLECTIONS.STYLES, s);
+/** Advance the simulated clock, then run the crons a real deployment would have fired in between. */
+async function advanceTime(ms: number): Promise<Record<string, ApiResponse>> {
+  timeOffsetMs += ms;
+  const ran: Record<string, ApiResponse> = {};
+  ran["cron.dispatchTick"] = await runCron("cron.dispatchTick");
+  ran["cron.fiveMinuteWatchdog"] = await runCron("cron.fiveMinuteWatchdog");
+  if (ms >= HOUR_MS) ran["cron.dailyDueAndStockAlert"] = await runCron("cron.dailyDueAndStockAlert");
+  if (ms >= DAY_MS) ran["cron.dailySettleAndReconcile"] = await runCron("cron.dailySettleAndReconcile");
+  if (ms >= 7 * DAY_MS) ran["cron.weeklyGovernance"] = await runCron("cron.weeklyGovernance");
+  return ran;
+}
 
-  const products: ProductDoc[] = [
-    {
-      _id: "prod_sasa_ready",
-      skuCode: "TZ-SASA-01",
-      saleType: "ready_stock",
-      title: "天真宝宝·sasa（48h现货闪发）",
-      coverFileIds: ["cloud://local/sasa_cover.jpg"],
-      detailFileIds: ["cloud://local/sasa_detail.jpg"],
-      priceFen: asFen(5800),
-      buyerShipFeeFen: ZERO_FEN,
-      etaText: "48小时内闪发",
-      sortOrder: 1,
-      isOnSale: true,
-      updatedAt: now,
-    },
-    {
-      _id: "prod_sasa_mto",
-      skuCode: "TZ-SASA-01",
-      saleType: "made_to_order",
-      title: "天真宝宝·sasa（手艺人现钩）",
-      coverFileIds: ["cloud://local/sasa_cover.jpg"],
-      detailFileIds: ["cloud://local/sasa_detail.jpg"],
-      priceFen: asFen(5800),
-      buyerShipFeeFen: ZERO_FEN,
-      etaText: "3-5天发出",
-      sortOrder: 2,
-      isOnSale: true,
-      updatedAt: now,
-    },
-    {
-      _id: "prod_papa_mto",
-      skuCode: "TZ-PAPA-01",
-      saleType: "made_to_order",
-      title: "天真宝宝·papa（桌面摆件）",
-      coverFileIds: ["cloud://local/papa_cover.jpg"],
-      detailFileIds: ["cloud://local/papa_detail.jpg"],
-      priceFen: asFen(6800),
-      buyerShipFeeFen: ZERO_FEN,
-      etaText: "3-5天发出",
-      sortOrder: 3,
-      isOnSale: true,
-      updatedAt: now,
-    },
-  ];
-  for (const p of products) await db.put(COLLECTIONS.PRODUCTS, p);
+// ---------- http helpers ----------
 
-  const users: UserDoc[] = [
-    {
-      _id: "usr_w_live_01",
-      phone: "13800001111",
-      weaverOpenid: "oid_w_live_01",
-      nickname: "林织巧（演示织女）",
-      roles: ["weaver"],
-      pool: "live",
-      weaverNo: "WV-JZH-001",
-      funnelStage: "approved",
-      regionCode: "jzh",
-      cityQuotaKey: "浙江省-嘉兴市",
-      acceptingOrders: true,
-      acceptsTrial: false,
-      restDays: [],
-      tags: [],
-      stockQuota: {},
-      dailyCapacityMin: 360,
-      speedFactor: 1.0,
-      creditScore: 120,
-      consecutiveTimeouts: 0,
-      shippingMode: "auto_pickup",
-      doudianAddressAlias: "嘉兴林织巧",
-      defaultSendAddrId: "addr_w_live_01",
-      verifyLevel: "payee",
-      realName: "林织巧",
-      bankCardEncrypted: "6214830012348821",
-      savedYarnDraft: { "YARN-WHITE-01": 1 },
-      createdAt: now - 30 * DAY_MS,
-      updatedAt: now,
-    },
-    {
-      _id: "usr_w_mp_02",
-      phone: "13800002222",
-      weaverOpenid: "oid_w_mp_02",
-      nickname: "沈巧手（演示织女2）",
-      roles: ["weaver"],
-      pool: "mp",
-      weaverNo: "WV-JZH-002",
-      funnelStage: "approved",
-      regionCode: "jzh",
-      cityQuotaKey: "江苏省-苏州市",
-      acceptingOrders: true,
-      acceptsTrial: false,
-      restDays: [],
-      tags: [],
-      stockQuota: {},
-      dailyCapacityMin: 300,
-      speedFactor: 1.0,
-      creditScore: 105,
-      consecutiveTimeouts: 0,
-      shippingMode: "auto_pickup",
-      doudianAddressAlias: "苏州沈巧手",
-      defaultSendAddrId: "addr_w_mp_02",
-      verifyLevel: "payee",
-      realName: "沈巧手",
-      bankCardEncrypted: "6214830099990002",
-      createdAt: now - 20 * DAY_MS,
-      updatedAt: now,
-    },
-    {
-      _id: "usr_b_demo_01",
-      phone: "13955556666",
-      buyerOpenid: "oid_b_demo_01",
-      nickname: "陈买家（演示买家与志愿者）",
-      roles: ["buyer", "volunteer"],
-      funnelStage: "none",
-      acceptingOrders: false,
-      acceptsTrial: false,
-      restDays: [],
-      tags: [],
-      stockQuota: {},
-      dailyCapacityMin: 0,
-      speedFactor: 1.0,
-      creditScore: 100,
-      consecutiveTimeouts: 0,
-      verifyLevel: "none",
-      createdAt: now - 10 * DAY_MS,
-      updatedAt: now,
-    },
-    {
-      _id: "usr_hz_candidate_01",
-      phone: "13900008888",
-      weaverOpenid: "oid_w_cand_01",
-      nickname: "周新织女",
-      roles: ["weaver"],
-      funnelStage: "pending_contract",
-      regionCode: "jzh",
-      cityQuotaKey: "浙江省-杭州市",
-      acceptingOrders: false,
-      acceptsTrial: false,
-      restDays: [],
-      tags: [],
-      stockQuota: {},
-      dailyCapacityMin: 240,
-      speedFactor: 1.0,
-      creditScore: 100,
-      consecutiveTimeouts: 0,
-      verifyLevel: "none",
-      createdAt: now - 3 * DAY_MS,
-      updatedAt: now,
-    },
-  ];
-  for (const u of users) await db.put(COLLECTIONS.USERS, u);
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
 
-  const addresses: AddressDoc[] = [
-    {
-      _id: "addr_w_live_01",
-      ownerUserId: "usr_w_live_01",
-      type: "weaver_send",
-      contactName: "林织巧",
-      contactPhone: "13800001111",
-      province: "浙江省",
-      city: "嘉兴市",
-      district: "南湖区",
-      detail: "凌公塘路 88 号",
-      isDefault: true,
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      _id: "addr_w_mp_02",
-      ownerUserId: "usr_w_mp_02",
-      type: "weaver_send",
-      contactName: "沈巧手",
-      contactPhone: "13800002222",
-      province: "江苏省",
-      city: "苏州市",
-      district: "吴中区",
-      detail: "东吴北路 66 号",
-      isDefault: true,
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      _id: "addr_b_demo_01",
-      ownerUserId: "usr_b_demo_01",
-      type: "buyer_recv",
-      contactName: "陈买家",
-      contactPhone: "13955556666",
-      province: "浙江省",
-      city: "杭州市",
-      district: "西湖区",
-      detail: "文三路 99 号",
-      isDefault: true,
-      createdAt: now,
-      updatedAt: now,
-    },
-  ];
-  for (const a of addresses) await db.put(COLLECTIONS.ADDRESSES, a);
-
-  await db.put<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
-    _id: recruitFunnelId("usr_hz_candidate_01"),
-    userId: "usr_hz_candidate_01",
-    stage: "pending_contract",
-    regionCheckPassed: true,
-    ageConfirmed: true,
-    quizAttempts: 1,
-    portfolioAttempts: 1,
-    trialAttempts: 1,
-    sampleAttempts: 1,
-    sampleInspectResult: "pass",
-    sampleReceivedAt: now - DAY_MS,
-    depositStatus: "abolished",
-    version: 4,
-    updatedAt: now,
-  });
-
-  await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    _id: weaverStockId("usr_w_live_01", "TZ-SASA-01"),
-    weaverId: "usr_w_live_01",
-    skuCode: "TZ-SASA-01",
-    availableQty: 2,
-    reservedQty: 0,
-    reservations: [],
-    items: [
-      { sourceType: "cancelled_order", createdAt: now - 2 * DAY_MS },
-      { sourceType: "cancelled_order", createdAt: now - DAY_MS },
-    ],
-    oldestCreatedAt: now - 2 * DAY_MS,
-    version: 1,
-    updatedAt: now,
-  });
-  await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    _id: weaverStockId("usr_w_mp_02", "TZ-SASA-01"),
-    weaverId: "usr_w_mp_02",
-    skuCode: "TZ-SASA-01",
-    availableQty: 1,
-    reservedQty: 0,
-    reservations: [],
-    items: [{ sourceType: "cancelled_order", createdAt: now - DAY_MS }],
-    oldestCreatedAt: now - DAY_MS,
-    version: 1,
-    updatedAt: now,
-  });
-
-  const stickers: BagStickerDoc[] = [
-    { _id: bagStickerId("BAG-DEV-001"), code: "BAG-DEV-001", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
-    { _id: bagStickerId("BAG-DEV-002"), code: "BAG-DEV-002", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
-    { _id: bagStickerId("BAG-DEV-003"), code: "BAG-DEV-003", weaverId: "usr_w_live_01", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
-    { _id: bagStickerId("BAG-DEV-004"), code: "BAG-DEV-004", weaverId: "usr_w_mp_02", batchId: "BATCH_DEV_01", status: "unused", version: 1 },
-  ];
-  for (const stk of stickers) await db.put(COLLECTIONS.BAG_STICKERS, stk);
-
-  const sasaSnap = [
-    {
-      skuCode: "TZ-SASA-01",
-      skuName: "天真宝宝·sasa 挂件",
-      qty: 1,
-      standardMin: 90,
-      yarnBomSnapshot: [
-        { yarnCode: "YARN-WHITE-01", consumedG: 22 },
-        { yarnCode: "YARN-PINK-02", consumedG: 11 },
-      ],
-      materialCostFen: asFen(319),
-      craftFeeFen: asFen(2800),
-      yarnPoolAccrualFen: asFen(400),
-      weaverShipShareFen: asFen(300),
-      saleType: "made_to_order" as const,
-    },
-  ];
-
-  // Give weaver usr_w_live_01 one active head-of-queue making package so Lyric Pattern Companion works immediately!
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_making_demo_01",
-    channel: "mp_wechat",
-    poolTarget: "mp",
-    orderIds: ["ord_making_demo_01"],
-    externalOrderIds: [],
-    buyerUserId: "usr_b_demo_01",
-    buyerProvince: "浙江省",
-    buyerCity: "杭州市",
-    itemsSnapshot: sasaSnap,
-    totalMin: 90,
-    status: "making",
-    assignedWeaverId: "usr_w_live_01",
-    queueSeq: 1,
-    isReadyStockReuse: false,
-    attemptCount: 1,
-    reviewMode: "required",
-    dispatchableAt: now - 3 * HOUR_MS,
-    acceptedAt: now - 2 * HOUR_MS,
-    lastProgressAt: now - HOUR_MS,
-    dueAt: now + 3 * DAY_MS,
-    version: 2,
-    updatedAt: now,
-  });
-
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_ready_seed_01",
-    channel: "douyin_online",
-    poolTarget: "live",
-    orderIds: ["ord_seed_ready_01"],
-    externalOrderIds: ["DY_SEED_READY_01"],
-    buyerProvince: "浙江省",
-    buyerCity: "杭州市",
-    itemsSnapshot: sasaSnap,
-    totalMin: 90,
-    status: "ready_to_ship",
-    assignedWeaverId: "usr_w_live_01",
-    isReadyStockReuse: false,
-    attemptCount: 1,
-    reviewMode: "required",
-    bagQrCode: "BAG-SEED-READY-01",
-    dispatchableAt: now - 6 * HOUR_MS,
-    version: 3,
-    updatedAt: now,
-  });
-
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_hold_seed_01",
-    channel: "douyin_online",
-    poolTarget: "live",
-    orderIds: ["ord_seed_hold_01"],
-    externalOrderIds: ["DY_SEED_HOLD_01"],
-    buyerProvince: "上海市",
-    buyerCity: "上海市",
-    itemsSnapshot: sasaSnap,
-    totalMin: 90,
-    status: "manual_hold",
-    isReadyStockReuse: false,
-    attemptCount: 3,
-    reviewMode: "required",
-    dispatchableAt: now - 2 * DAY_MS,
-    version: 4,
-    updatedAt: now,
-  });
-
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_review_seed_01",
-    channel: "mp_wechat",
-    poolTarget: "mp",
-    orderIds: ["ord_seed_rev_01"],
-    externalOrderIds: [],
-    buyerProvince: "江苏省",
-    buyerCity: "南京市",
-    itemsSnapshot: sasaSnap,
-    totalMin: 90,
-    status: "photo_review",
-    assignedWeaverId: "usr_w_mp_02",
-    queueSeq: 1,
-    isReadyStockReuse: false,
-    attemptCount: 1,
-    reviewMode: "required",
-    dispatchableAt: now - DAY_MS,
-    version: 2,
-    updatedAt: now,
-  });
-
-  await db.put<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
-    _id: "rev_sla_seed_01",
-    scene: "order_finish",
-    targetId: "pkg_review_seed_01",
-    weaverId: "usr_w_mp_02",
-    photoFileIds: [
-      "cloud://local/front.jpg",
-      "cloud://local/back.jpg",
-      "cloud://local/side.jpg",
-    ],
-    imageHashes: ["hash_dev_01"],
-    duplicateFlag: false,
-    isCalibrationSample: false,
-    requiredVotes: 5,
-    slaDeadlineAt: now - HOUR_MS,
-    voteCount: 1,
-    status: "needs_admin",
-    version: 2,
-    createdAt: now - 3 * HOUR_MS,
-  });
-
-  // Also seed a pending volunteer blind review card so mp-buyer volunteer page can test 8s review!
-  await db.put<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
-    _id: "rev_vol_demo_01",
-    scene: "order_finish",
-    targetId: "pkg_making_demo_01",
-    weaverId: "usr_w_live_01",
-    photoFileIds: [
-      "cloud://local/vol_front.jpg",
-      "cloud://local/vol_back.jpg",
-      "cloud://local/vol_side.jpg",
-    ],
-    imageHashes: ["hash_vol_01"],
-    duplicateFlag: false,
-    isCalibrationSample: false,
-    requiredVotes: 5,
-    slaDeadlineAt: now + 2 * HOUR_MS,
-    voteCount: 0,
-    status: "pending",
-    version: 1,
-    createdAt: now - 5 * 60_000,
-  });
-
-  await db.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    _id: "pkg_settled_seed_01",
-    channel: "mp_wechat",
-    poolTarget: "live",
-    orderIds: ["ord_seed_settled_01"],
-    externalOrderIds: [],
-    buyerProvince: "浙江省",
-    buyerCity: "宁波市",
-    itemsSnapshot: sasaSnap,
-    totalMin: 90,
-    status: "settled_ready",
-    assignedWeaverId: "usr_w_live_01",
-    isReadyStockReuse: false,
-    attemptCount: 1,
-    reviewMode: "required",
-    dispatchableAt: now - 10 * DAY_MS,
-    signedAt: now - 8 * DAY_MS,
-    settleEligibleAt: now - DAY_MS,
-    version: 5,
-    updatedAt: now - DAY_MS,
-  });
-
-  await accrueSettledPackage(db, {
-    packageId: "pkg_settled_seed_01",
-    weaverId: "usr_w_live_01",
-    craftFeeFen: asFen(2800),
-    weaverShipShareFen: asFen(300),
-    yarnPoolAccrualFen: asFen(400),
-    nowUtcMs: now - DAY_MS,
-  });
-
-  await db.put<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
-    _id: yarnClaimId("usr_w_live_01", "2026W48"),
-    weaverId: "usr_w_live_01",
-    weekKey: "2026W48",
-    sendAddrId: "addr_w_live_01",
-    items: [
-      { yarnCode: "YARN-WHITE-01", supplierSkuCode: "JZH-4P-001", qty: 3, unitWeightG: 50, unitCostFen: asFen(400) },
-    ],
-    totalQty: 3,
-    materialsCostFen: asFen(1200),
-    shippingFeeFen: asFen(250),
-    poolDebitFen: asFen(1450),
-    status: "confirmed",
-    version: 2,
-    createdAt: now - DAY_MS,
-  });
+function getLanIpv4(): string | null {
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const info of entries ?? []) {
+      if (info.family === "IPv4" && !info.internal) return info.address;
+    }
+  }
+  return null;
 }
 
 function readRawBody(req: http.IncomingMessage): Promise<string> {
@@ -751,97 +285,129 @@ function readRawBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
-function readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
-  return readRawBody(req).then((raw) => {
-    const trimmed = raw.trim();
-    if (!trimmed) return {};
-    return JSON.parse(trimmed);
-  });
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
+  const raw = (await readRawBody(req)).trim();
+  return raw ? JSON.parse(raw) : {};
 }
 
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(body));
+}
+
+function sendFile(res: http.ServerResponse, file: string): void {
+  res.writeHead(200, { "Content-Type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream" });
+  fs.createReadStream(file).pipe(res);
+}
+
+function httpStatusForCode(code: string): number {
+  if (code === ERROR_CODES.FORBIDDEN) return 403;
+  if (code === ERROR_CODES.VALIDATION_ERROR) return 400;
+  if (code === ERROR_CODES.NOT_FOUND) return 404;
+  return 500;
+}
+
+/** Old prototype aliases referenced in docs. Everything else under /design/* is served by the preview handler. */
+const DESIGN_ALIASES: Record<string, string> = {
+  "/design/weaver-funnel": "design/weaver-funnel-prototype.html",
+  "/design/weaver-funnel-v2": "design/weaver-funnel-prototype-v2.html",
+  "/design/weaver-funnel-v3": "design/weaver-funnel-prototype-v3.html",
+};
+
+// ---------- /dev panel ----------
+
 function renderDevPanelHtml(lanIp: string | null): string {
-  const lanHint = lanIp ? `http://${lanIp}:${PORT}/wxtz-api` : "未检测到局域网 IP";
+  const lanHint = lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : "未检测到局域网 IP";
+  const modes = Object.entries(portModes())
+    .map(([k, v]) => `<span><code>${k}</code> ${v}</span>`)
+    .join("");
+  const cronButtons = CRON_ACTIONS.map((a) => `<button onclick="runCron('${a}')">${a.replace("cron.", "")}</button>`).join("");
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>无限天真 · 本机三端联调控制台</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>无限天真 · 本机联调控制台</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #faf7f2; color: #2b2520; margin: 0; padding: 24px; }
-    .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 16px; }
-    .card { background: #fff; border: 1px solid #e7dfd5; border-radius: 12px; padding: 18px; }
-    h1 { margin: 0 0 6px; font-size: 20px; }
-    h2 { margin: 0 0 12px; font-size: 16px; }
-    .muted { color: #756b62; font-size: 13px; margin: 0 0 12px; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    button { background: #c96846; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
-    button.ghost { background: #f2ebe1; color: #3c342d; }
-    button.danger { background: #b53a32; }
-    input, select { border: 1px solid #d9cfc3; border-radius: 8px; padding: 7px 10px; font-size: 13px; }
-    pre { background: #1e1b18; color: #f1ebe3; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 280px; }
-    code { background: #f2ebe1; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
-    a { color: #c96846; text-decoration: none; font-weight: 600; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #f5f6f8; color: #1f2633; margin: 0; padding: 20px; }
+    .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 14px; }
+    .card { background: #fff; border: 1px solid #e3e6ec; border-radius: 12px; padding: 16px; }
+    h1 { margin: 0 0 6px; font-size: 20px; } h2 { margin: 0 0 10px; font-size: 16px; }
+    .muted { color: #5e6675; font-size: 13px; margin: 0 0 10px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .modes { display: grid; gap: 4px; font-size: 13px; }
+    button { min-height: 44px; touch-action: manipulation; background: #293b63; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+    button.ghost { background: #e9ecf2; color: #293b63; } button.danger { background: #a33a32; }
+    input, select { min-height: 44px; box-sizing: border-box; border: 1px solid #cfd4dd; border-radius: 8px; padding: 7px 10px; font-size: 14px; }
+    pre { background: #151a24; color: #e8ebf1; padding: 12px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 320px; }
+    code { background: #eef0f4; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    a { color: #293b63; font-weight: 600; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>无限天真 · 本机三端联调模拟器</h1>
-      <p class="muted">持久化数据文件：<code>.local-dev/db.json</code> | <a href="/">运营总控台 (packages/admin)</a> | <a href="/design/weaver-funnel">织女筛选原型 (Arena 终版)</a></p>
+      <h1>本机联调控制台</h1>
+      <p class="muted">数据文件 <code>${path.relative(REPO_ROOT, DB_FILE) || DB_FILE}</code> · <a href="/">运营总控台</a> · <a href="/preview">HTML 预览目录</a></p>
+      <div class="row"><span>本机 API <code>http://127.0.0.1:${ARGS.port}/wxtz-api</code></span><span>真机 API <code>${lanHint}</code></span></div>
+      <h2 style="margin-top:12px">外部接口</h2>
+      <div class="modes">${modes}</div>
+    </div>
+    <div class="card">
+      <h2>时间快进 <span id="clock" class="muted"></span></h2>
+      <p class="muted">快进后自动补跑期间应触发的定时任务（派单、巡检、每日结款与对账等）。</p>
       <div class="row">
-        <span>本机 API：<code>http://127.0.0.1:${PORT}/wxtz-api</code></span>
-        <span>手机真机局域网 API：<code>${lanHint}</code></span>
+        <button onclick="advance(2*3600e3)">+2 小时</button>
+        <button onclick="advance(30*3600e3)">+30 小时</button>
+        <button onclick="advance(7*86400e3)">+7 天</button>
+        <button onclick="advance(14*86400e3)">+14 天</button>
+        <button class="ghost" onclick="resetClock()">回到真实时间</button>
       </div>
     </div>
-
     <div class="card">
-      <h2>1. 手动触发定时任务（Cron）</h2>
-      <div class="row">
-        <button onclick="runCron('cron.dispatchTick')">整点派单 (dispatchTick)</button>
-        <button onclick="runCron('cron.fiveMinuteWatchdog')">5分钟巡检 (watchdog)</button>
-        <button onclick="runCron('cron.dailySettleAndReconcile')">每日结款与账本对账</button>
-        <button onclick="runCron('cron.dailyDueAndStockAlert')">09:00 临期与免税预警</button>
-        <button onclick="runCron('cron.weeklyGovernance')">周一招募阀门与现金流</button>
-      </div>
+      <h2>定时任务</h2>
+      <div class="row">${cronButtons}</div>
     </div>
-
     <div class="card">
-      <h2>2. 模拟外部回调（微信支付 / 快递100）</h2>
-      <div class="row" style="margin-bottom:10px">
-        <input id="wxOrderId" placeholder="输入待支付 orderId" style="width:260px" />
-        <button onclick="simWxPay()">模拟微信支付成功 (webhook.wxpay)</button>
+      <h2>模拟外部回调</h2>
+      <div class="row" style="margin-bottom:8px">
+        <input id="wxOrderId" placeholder="待支付 orderId" style="width:260px" />
+        <button onclick="simWxPay()">模拟微信支付成功</button>
       </div>
       <div class="row">
-        <input id="kdPkgId" placeholder="输入待发货/已发货 packageId" style="width:220px" />
+        <input id="kdPkgId" placeholder="packageId" style="width:220px" />
         <select id="kdState">
-          <option value="picked_up">picked_up (已揽收)</option>
-          <option value="signed">signed (已签收)</option>
-          <option value="pickup_failed">pickup_failed (取件失败)</option>
-          <option value="lost">lost (丢件)</option>
+          <option value="picked_up">picked_up 已取件</option>
+          <option value="settled_fee">settled_fee 已结算</option>
+          <option value="signed">signed 已签收</option>
+          <option value="pickup_failed">pickup_failed 揽货失败</option>
+          <option value="lost">lost 丢件</option>
         </select>
         <button onclick="simKd100()">触发快递100回调</button>
       </div>
     </div>
-
     <div class="card">
-      <h2>3. 实时库状态与一键重置</h2>
-      <div class="row" style="margin-bottom:10px">
-        <button class="ghost" onclick="refreshState()">刷新数据库摘要</button>
-        <button class="danger" onclick="resetDb()">重置全部测试种子数据</button>
+      <h2>数据</h2>
+      <div class="row" style="margin-bottom:8px">
+        <button class="ghost" onclick="refreshState()">刷新摘要</button>
+        <button class="danger" onclick="resetDb()">重置为种子数据</button>
       </div>
-      <pre id="out">点击上方按钮开始本机联调...</pre>
+      <pre id="out">…</pre>
     </div>
   </div>
   <script>
     const out = document.getElementById("out");
     async function postJson(url, body) {
       const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-      const j = await r.json();
-      out.textContent = JSON.stringify(j, null, 2);
-      return j;
+      const j = await r.json(); out.textContent = JSON.stringify(j, null, 2); showClock(); return j;
     }
-    async function runCron(action) { await postJson("/__dev/cron", { action }); }
+    async function showClock() {
+      const j = await (await fetch("/__dev/time")).json();
+      document.getElementById("clock").textContent = "模拟时间 " + new Date(j.nowUtcMs).toLocaleString("zh-CN") + (j.offsetMs ? "（已快进 " + Math.round(j.offsetMs / 3600e3) + " 小时）" : "");
+    }
+    const runCron = (action) => postJson("/__dev/cron", { action });
+    const advance = (advanceMs) => postJson("/__dev/time", { advanceMs });
+    const resetClock = () => postJson("/__dev/time", { reset: true });
     async function simWxPay() {
       const orderId = document.getElementById("wxOrderId").value.trim();
       if (!orderId) { out.textContent = "请先填写 orderId"; return; }
@@ -849,38 +415,233 @@ function renderDevPanelHtml(lanIp: string | null): string {
     }
     async function simKd100() {
       const packageId = document.getElementById("kdPkgId").value.trim();
-      const state = document.getElementById("kdState").value;
       if (!packageId) { out.textContent = "请先填写 packageId"; return; }
-      await postJson("/__dev/simulate-kuaidi100", { packageId, state });
+      await postJson("/__dev/simulate-kuaidi100", { packageId, state: document.getElementById("kdState").value });
     }
-    async function refreshState() {
-      const r = await fetch("/__dev/state");
-      out.textContent = JSON.stringify(await r.json(), null, 2);
-    }
-    async function resetDb() {
-      if (!confirm("确认清空并重建本机测试种子数据？")) return;
-      await postJson("/__dev/reset", {});
-    }
+    async function refreshState() { out.textContent = JSON.stringify(await (await fetch("/__dev/state")).json(), null, 2); showClock(); }
+    async function resetDb() { if (confirm("确认清空并重建种子数据？")) await postJson("/__dev/reset", {}); }
     refreshState();
   </script>
 </body>
 </html>`;
 }
 
-async function main(): Promise<void> {
-  const hydrated = !FORCE_RESET && (await hydrateDbFromDisk());
-  if (!hydrated) {
-    await seedLocalDevBaseline();
+// ---------- routes ----------
+
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp: string | null): Promise<void> {
+  const url = new URL(req.url ?? "/", `http://127.0.0.1:${ARGS.port}`);
+  const p = url.pathname;
+
+  if (req.method === "GET" && p === "/dev") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(renderDevPanelHtml(lanIp));
+    return;
   }
+
+  if (req.method === "GET" && DESIGN_ALIASES[p]) {
+    const file = path.join(REPO_ROOT, DESIGN_ALIASES[p]!);
+    if (fs.existsSync(file)) return sendFile(res, file);
+  }
+
+  if (handleHtmlPreviewRequest(req, res, { repoRoot: REPO_ROOT, port: ARGS.port, indexPaths: ["/preview", "/preview/"] })) {
+    return;
+  }
+
+  if (req.method === "GET" && p === "/__doctor") {
+    const counts = await persistDbAtomic();
+    return sendJson(res, 200, {
+      ok: true,
+      service: "wxtz-dev-server",
+      runId: ARGS.runId,
+      pid: process.pid,
+      port: ARGS.port,
+      dataDir: ARGS.dataDir,
+      gitHead: GIT_HEAD,
+      strictAuth: ARGS.strictAuth,
+      ports: portModes(),
+      timeOffsetMs,
+      counts,
+    });
+  }
+
+  if (req.method === "GET" && p === "/__dev/bootstrap") {
+    const counts = await persistDbAtomic();
+    return sendJson(res, 200, {
+      ok: true,
+      mode: "local-dev",
+      apiUrl: `http://127.0.0.1:${ARGS.port}/wxtz-api`,
+      lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
+      devPanelUrl: `http://127.0.0.1:${ARGS.port}/dev`,
+      adminToken,
+      ports: portModes(),
+      counts,
+    });
+  }
+
+  if (req.method === "GET" && p === "/__dev/state") {
+    const [orders, pkgs, reviews, counts] = await Promise.all([
+      db.find<OrderDoc>(COLLECTIONS.ORDERS, () => true),
+      db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true),
+      db.find<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, () => true),
+      persistDbAtomic(),
+    ]);
+    return sendJson(res, 200, {
+      ok: true,
+      nowUtcMs: clock(),
+      timeOffsetMs,
+      counts,
+      recentOrders: orders.slice(-10).map((o) => ({ _id: o._id, status: o.status, totalPaidFen: o.totalPaidFen })),
+      packages: pkgs.map((x) => ({ _id: x._id, status: x.status, assignedWeaverId: x.assignedWeaverId, queueSeq: x.queueSeq })),
+      reviews: reviews.map((r) => ({ _id: r._id, targetId: r.targetId, status: r.status, voteCount: r.voteCount })),
+    });
+  }
+
+  if (p === "/__dev/time") {
+    if (req.method === "GET") return sendJson(res, 200, { ok: true, nowUtcMs: clock(), offsetMs: timeOffsetMs });
+    if (req.method === "POST") {
+      const body = await readJsonBody(req);
+      if (body.reset) {
+        timeOffsetMs = 0;
+        await persistDbAtomic();
+        return sendJson(res, 200, { ok: true, nowUtcMs: clock(), offsetMs: 0 });
+      }
+      const ms = Number(body.advanceMs);
+      if (!Number.isFinite(ms) || ms <= 0 || ms > 60 * DAY_MS) {
+        return sendJson(res, 400, { ok: false, message: "advanceMs 须为 1 到 60 天之间的毫秒数" });
+      }
+      const crons = await advanceTime(ms);
+      await persistDbAtomic();
+      return sendJson(res, 200, { ok: true, nowUtcMs: clock(), offsetMs: timeOffsetMs, crons });
+    }
+  }
+
+  if (req.method === "POST" && p === "/__dev/simulate-wxpay") {
+    const body = await readJsonBody(req);
+    const ctx = { ...baseCtx(), invocationSource: "internal" as const, webhookSecrets: undefined };
+    const apiRes = await dispatchCloudAction(ctx, "webhook.wxpay", {
+      orderId: String(body.orderId ?? "").trim(),
+      wxTransactionId: `WX_LOCAL_${Date.now()}`,
+    });
+    await persistDbAtomic();
+    return sendJson(res, 200, apiRes);
+  }
+
+  if (req.method === "POST" && p === "/__dev/simulate-kuaidi100") {
+    const body = await readJsonBody(req);
+    // Internal path without signature; real form-signed callbacks go to /webhook/kuaidi100.
+    const ctx = { ...baseCtx(), invocationSource: "internal" as const, webhookSecrets: undefined };
+    const apiRes = await dispatchCloudAction(ctx, "webhook.kuaidi100", {
+      packageId: String(body.packageId ?? "").trim(),
+      state: String(body.state ?? "picked_up"),
+      trackingNo: body.trackingNo ? String(body.trackingNo) : `ZT_LOCAL_${Date.now()}`,
+      shippingCostFen: body.shippingCostFen !== undefined ? Number(body.shippingCostFen) : 550,
+    });
+    await persistDbAtomic();
+    return sendJson(res, 200, apiRes);
+  }
+
+  if (req.method === "POST" && p === "/__dev/cron") {
+    const body = await readJsonBody(req);
+    const apiRes = await runCron(String(body.action ?? ""));
+    await persistDbAtomic();
+    return sendJson(res, 200, apiRes);
+  }
+
+  if (req.method === "POST" && p === "/__dev/reset") {
+    await resetToSeed();
+    return sendJson(res, 200, { ok: true, reset: true, counts: await persistDbAtomic() });
+  }
+
+  if (req.method === "POST" && p === "/__dev/upload") {
+    const body = await readJsonBody(req);
+    const ext = path.extname(String(body.fileName || "photo.jpg")).toLowerCase();
+    const safeExt = [".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg";
+    const outName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safeExt}`;
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    const b64 = String(body.base64 || "").replace(/^data:[^;]+;base64,/, "");
+    fs.writeFileSync(path.join(UPLOAD_DIR, outName), b64 ? Buffer.from(b64, "base64") : Buffer.from("wxtz-placeholder"));
+    return sendJson(res, 200, { ok: true, fileID: `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}/__dev/uploads/${outName}` });
+  }
+
+  if (req.method === "GET" && p.startsWith("/__dev/uploads/")) {
+    const target = path.resolve(UPLOAD_DIR, path.basename(p));
+    if (target.startsWith(UPLOAD_DIR) && fs.existsSync(target)) return sendFile(res, target);
+  }
+
+  if (req.method === "POST" && p === "/webhook/kuaidi100") {
+    const form = parseKuaidi100FormBody(await readRawBody(req));
+    const apiRes = await dispatchCloudAction({ ...baseCtx(), invocationSource: "http_gateway" }, "webhook.kuaidi100", {
+      paramRaw: form.paramRaw || url.searchParams.get("param") || "",
+      sign: form.sign || url.searchParams.get("sign") || "",
+    });
+    if (apiRes.ok) {
+      await persistDbAtomic();
+      return sendJson(res, 200, formatKuaidi100Ack(true, "成功", "200"));
+    }
+    const status = httpStatusForCode(apiRes.code);
+    return sendJson(res, status, formatKuaidi100Ack(false, apiRes.message, String(status)));
+  }
+
+  if (req.method === "POST" && p === "/webhook/wxpay") {
+    const rawBody = await readRawBody(req);
+    const headers: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      headers[k] = Array.isArray(v) ? v.join(",") : v;
+    }
+    const apiRes = await dispatchCloudAction({ ...baseCtx(), invocationSource: "http_gateway" }, "webhook.wxpay", {
+      headers,
+      rawBody,
+    });
+    if (apiRes.ok) {
+      await persistDbAtomic();
+      return sendJson(res, 200, formatWxPayV3Ack(true));
+    }
+    const status = httpStatusForCode(apiRes.code);
+    return sendJson(res, status, formatWxPayV3Ack(false, apiRes.message));
+  }
+
+  if (req.method === "POST" && p === "/wxtz-api") {
+    const body = await readJsonBody(req);
+    const bearer = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.slice(7).trim() : undefined;
+    const isInternal = body.internalKey === INTERNAL_KEY && !body.openid;
+    const apiRes = await dispatchCloudAction(
+      {
+        ...baseCtx(),
+        app: body.app,
+        openid: body.openid,
+        unionid: body.unionid,
+        invocationSource: isInternal ? "internal" : body.openid ? "mp_client" : "http_gateway",
+        allowPlaintextPhoneLogin: !ARGS.strictAuth,
+        adminToken: body.adminToken ?? bearer,
+        nowUtcMs: typeof body.nowUtcMs === "number" ? body.nowUtcMs : clock(),
+      },
+      String(body.action ?? ""),
+      body.payload ?? {},
+    );
+    await persistDbAtomic();
+    return sendJson(res, 200, apiRes);
+  }
+
+  if (req.method === "GET") {
+    const rel = p === "/" ? "index.html" : p.replace(/^\/+/, "");
+    const target = path.resolve(ADMIN_DIR, rel);
+    if (target.startsWith(ADMIN_DIR) && fs.existsSync(target) && fs.statSync(target).isFile()) return sendFile(res, target);
+  }
+
+  sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: `Unknown route ${req.method} ${p}` });
+}
+
+// ---------- main ----------
+
+async function main(): Promise<void> {
+  const hydrated = !ARGS.reset && (await hydrateDbFromDisk());
+  if (!hydrated) await resetToSeed();
   await persistDbAtomic();
 
-  adminToken = signAdminJwt(
-    { sub: "usr_admin_local", role: "admin", exp: Date.now() + 30 * DAY_MS },
-    JWT_SECRET,
-  );
+  adminToken = signAdminJwt({ sub: "usr_admin_local", role: "admin", exp: Date.now() + 30 * DAY_MS }, JWT_SECRET);
   const lanIp = getLanIpv4();
 
-  const server = http.createServer(async (req, res) => {
+  const server = http.createServer((req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
@@ -889,314 +650,63 @@ async function main(): Promise<void> {
       res.end();
       return;
     }
-
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${PORT}`);
-
-    if (req.method === "GET" && url.pathname === "/dev") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderDevPanelHtml(lanIp));
-      return;
-    }
-
-    if (req.method === "GET" && (url.pathname === "/design/weaver-funnel" || url.pathname === "/design/weaver-funnel-prototype.html")) {
-      const protoFile = path.join(REPO_ROOT, "design/weaver-funnel-prototype.html");
-      if (fs.existsSync(protoFile)) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        fs.createReadStream(protoFile).pipe(res);
-        return;
-      }
-    }
-
-    if (req.method === "GET" && (url.pathname === "/design/weaver-funnel-v2" || url.pathname === "/design/weaver-funnel-prototype-v2.html")) {
-      const protoV2File = path.join(REPO_ROOT, "design/weaver-funnel-prototype-v2.html");
-      if (fs.existsSync(protoV2File)) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        fs.createReadStream(protoV2File).pipe(res);
-        return;
-      }
-    }
-
-    if (req.method === "GET" && (url.pathname === "/design/weaver-funnel-v3" || url.pathname === "/design/weaver-funnel-prototype-v3.html")) {
-      const protoV3File = path.join(REPO_ROOT, "design/weaver-funnel-prototype-v3.html");
-      if (fs.existsSync(protoV3File)) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        fs.createReadStream(protoV3File).pipe(res);
-        return;
-      }
-    }
-
-    if (
-      handleHtmlPreviewRequest(req, res, {
-        repoRoot: REPO_ROOT,
-        port: PORT,
-        indexPaths: ["/preview", "/preview/"],
-      })
-    ) {
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/__dev/bootstrap") {
-      const counts = await persistDbAtomic();
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          mode: "local-dev",
-          apiUrl: `http://127.0.0.1:${PORT}/wxtz-api`,
-          lanApiUrl: lanIp ? `http://${lanIp}:${PORT}/wxtz-api` : null,
-          devPanelUrl: `http://127.0.0.1:${PORT}/dev`,
-          adminToken,
-          demoAccounts: {
-            weaverPrimary: { userId: "usr_w_live_01", openid: "oid_w_live_01", weaverNo: "WV-JZH-001" },
-            weaverSecond: { userId: "usr_w_mp_02", openid: "oid_w_mp_02", weaverNo: "WV-JZH-002" },
-            buyerAndVolunteer: { userId: "usr_b_demo_01", openid: "oid_b_demo_01", phone: "13955556666" },
-          },
-          counts,
-        }),
-      );
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/__dev/state") {
-      const [orders, pkgs, reviews, counts] = await Promise.all([
-        db.find<OrderDoc>(COLLECTIONS.ORDERS, () => true),
-        db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true),
-        db.find<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, () => true),
-        persistDbAtomic(),
-      ]);
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          counts,
-          recentOrders: orders.slice(-10).map((o) => ({ _id: o._id, status: o.status, totalPaidFen: o.totalPaidFen })),
-          packages: pkgs.map((p) => ({
-            _id: p._id,
-            status: p.status,
-            assignedWeaverId: p.assignedWeaverId,
-            queueSeq: p.queueSeq,
-          })),
-          reviews: reviews.map((r) => ({ _id: r._id, targetId: r.targetId, status: r.status, voteCount: r.voteCount })),
-        }),
-      );
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/__dev/simulate-wxpay") {
-      try {
-        const body = await readJsonBody(req);
-        const orderId = String(body.orderId ?? "").trim();
-        const apiRes = await dispatchCloudAction(
-          { db, ports, invocationSource: "internal", adminJwtSecret: JWT_SECRET, nowUtcMs: Date.now() },
-          "webhook.wxpay",
-          { orderId, wxTransactionId: `WX_LOCAL_${Date.now()}` },
-        );
-        await persistDbAtomic();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(apiRes));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/__dev/simulate-kuaidi100") {
-      try {
-        const body = await readJsonBody(req);
-        const apiRes = await dispatchCloudAction(
-          { db, ports, invocationSource: "internal", adminJwtSecret: JWT_SECRET, nowUtcMs: Date.now() },
-          "webhook.kuaidi100",
-          {
-            packageId: String(body.packageId ?? "").trim(),
-            state: String(body.state ?? "picked_up"),
-            trackingNo: body.trackingNo ? String(body.trackingNo) : `ZT_LOCAL_${Date.now()}`,
-            shippingCostFen: body.shippingCostFen !== undefined ? Number(body.shippingCostFen) : 550,
-          },
-        );
-        await persistDbAtomic();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(apiRes));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/__dev/cron") {
-      try {
-        const body = await readJsonBody(req);
-        const action = String(body.action ?? "");
-        const apiRes = await dispatchCloudAction(
-          { db, ports, invocationSource: "timer", adminJwtSecret: JWT_SECRET, nowUtcMs: Date.now() },
-          action,
-          body.payload ?? {},
-        );
-        await persistDbAtomic();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(apiRes));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/__dev/upload") {
-      try {
-        const body = await readJsonBody(req);
-        const rawName = String(body.fileName || "photo.jpg").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const ext = path.extname(rawName).toLowerCase() || ".jpg";
-        const safeExt = [".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg";
-        const outName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safeExt}`;
-        fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-        const b64 = String(body.base64 || "").replace(/^data:[^;]+;base64,/, "");
-        const buf = b64 ? Buffer.from(b64, "base64") : Buffer.from("wxtz-local-dev-placeholder");
-        fs.writeFileSync(path.join(UPLOAD_DIR, outName), buf);
-        const hostHeader = req.headers.host || `127.0.0.1:${PORT}`;
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, fileID: `http://${hostHeader}/__dev/uploads/${outName}` }));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname.startsWith("/__dev/uploads/")) {
-      const base = path.basename(url.pathname);
-      const target = path.resolve(UPLOAD_DIR, base);
-      if (target.startsWith(UPLOAD_DIR) && fs.existsSync(target) && fs.statSync(target).isFile()) {
-        const ext = path.extname(target).toLowerCase();
-        res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
-        fs.createReadStream(target).pipe(res);
-        return;
-      }
-    }
-
-    if (req.method === "POST" && url.pathname === "/__dev/reset") {
-      await seedLocalDevBaseline();
-      const counts = await persistDbAtomic();
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true, reset: true, counts }));
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/webhook/kuaidi100") {
-      try {
-        const rawBody = await readRawBody(req);
-        const form = parseKuaidi100FormBody(rawBody);
-        const paramRaw = form.paramRaw || url.searchParams.get("param") || "";
-        const sign = form.sign || url.searchParams.get("sign") || "";
-        const apiRes = await dispatchCloudAction(
-          {
-            db,
-            ports,
-            invocationSource: "http_gateway",
-            adminJwtSecret: JWT_SECRET,
-            webhookSecrets: KD100_SALT ? { kuaidi100Salt: KD100_SALT } : undefined,
-            nowUtcMs: Date.now(),
-          },
-          "webhook.kuaidi100",
-          { paramRaw, sign },
-        );
-        if (apiRes.ok) {
-          await persistDbAtomic();
-          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify(formatKuaidi100Ack(true, "成功", "200")));
-          return;
-        }
-        const statusCode =
-          apiRes.code === ERROR_CODES.FORBIDDEN
-            ? 403
-            : apiRes.code === ERROR_CODES.VALIDATION_ERROR
-              ? 400
-              : apiRes.code === ERROR_CODES.NOT_FOUND
-                ? 404
-                : 500;
-        res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(formatKuaidi100Ack(false, apiRes.message, String(statusCode))));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(formatKuaidi100Ack(false, err?.message ?? String(err), "500")));
-      }
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/wxtz-api") {
-      try {
-        const body = await readJsonBody(req);
-        const action = String(body.action ?? "");
-        const authHeader = req.headers.authorization;
-        const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
-        const token = body.adminToken ?? bearer;
-
-        const apiRes = await dispatchCloudAction(
-          {
-            db,
-            ports,
-            app: body.app,
-            openid: body.openid,
-            unionid: body.unionid,
-            invocationSource: body.openid ? "mp_client" : "http_gateway",
-            allowPlaintextPhoneLogin: true,
-            adminJwtSecret: JWT_SECRET,
-            adminToken: token,
-            nowUtcMs: typeof body.nowUtcMs === "number" ? body.nowUtcMs : Date.now(),
-          },
-          action,
-          body.payload ?? {},
-        );
-        await persistDbAtomic();
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(apiRes));
-      } catch (err: any) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, code: "LOCAL_DEV_ERROR", message: err?.message ?? String(err) }));
-      }
-      return;
-    }
-
-    if (req.method === "GET") {
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
-      const target = path.resolve(ADMIN_DIR, rel);
-      if (target.startsWith(ADMIN_DIR) && fs.existsSync(target) && fs.statSync(target).isFile()) {
-        const ext = path.extname(target);
-        res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
-        fs.createReadStream(target).pipe(res);
-        return;
-      }
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: false, code: "NOT_FOUND", message: `Unknown route ${req.method} ${url.pathname}` }));
+    handle(req, res, lanIp).catch((err: unknown) => {
+      sendJson(res, 500, { ok: false, code: "LOCAL_DEV_ERROR", message: err instanceof Error ? err.message : String(err) });
+    });
   });
 
-  server.listen(PORT, HOST, () => {
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(`[wxtz-dev] 端口 ${ARGS.port} 已被占用。查看占用进程：lsof -nP -iTCP:${ARGS.port} -sTCP:LISTEN`);
+    } else {
+      console.error("[wxtz-dev] 启动失败：", err);
+    }
+    process.exit(1);
+  });
+
+  server.listen(ARGS.port, ARGS.host, () => {
     const addr = server.address();
-    const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+    if (typeof addr === "object" && addr) ARGS.port = addr.port;
+    const baseUrl = `http://127.0.0.1:${ARGS.port}`;
+    fs.writeFileSync(
+      INSTANCE_FILE,
+      JSON.stringify(
+        { runId: ARGS.runId, pid: process.pid, port: ARGS.port, baseUrl, apiUrl: `${baseUrl}/wxtz-api`, dataDir: ARGS.dataDir, adminToken, gitHead: GIT_HEAD, startedAt: Date.now() },
+        null,
+        2,
+      ),
+    );
     console.log("");
-    console.log("[wxtz-local-dev] 本机三端持久联调服务已启动");
-    console.log(`  运营总控台 (浏览器打开) : http://127.0.0.1:${actualPort}/`);
-    console.log(`  本机模拟控制台 (Cron/回调): http://127.0.0.1:${actualPort}/dev`);
-    console.log(`  小程序本地 API (电脑模拟器): http://127.0.0.1:${actualPort}/wxtz-api`);
-    if (lanIp) {
-      console.log(`  小程序局域网 API (手机真机): http://${lanIp}:${actualPort}/wxtz-api`);
-    }
-    console.log(`  持久化数据库文件          : ${DB_FILE} (${hydrated ? "已加载历史数据" : "已初始化演示种子"})`);
-    console.log(`  快递100物流端口           : ${KD100_CONFIG ? `已连真实接口 (${KD100_CONFIG.borderUrl})` : "本地 Mock 模式"}`);
-    console.log("");
+    console.log(`[wxtz-dev] 已启动（run ${ARGS.runId}，数据 ${hydrated ? "已加载" : "已重置为种子"}）`);
+    console.log(`  运营总控台   ${baseUrl}/`);
+    console.log(`  联调控制台   ${baseUrl}/dev`);
+    console.log(`  HTML 预览    ${baseUrl}/preview`);
+    console.log(`  小程序 API   ${baseUrl}/wxtz-api${lanIp ? `   真机 http://${lanIp}:${ARGS.port}/wxtz-api` : ""}`);
+    for (const [k, v] of Object.entries(portModes())) console.log(`  ${k.padEnd(11)} ${v}`);
+    console.log(`[wxtz-dev] READY ${baseUrl}`);
   });
+
+  let cronTimer: NodeJS.Timeout | undefined;
+  if (ARGS.autoCron) {
+    cronTimer = setInterval(() => {
+      void (async () => {
+        await runCron("cron.dispatchTick");
+        await runCron("cron.fiveMinuteWatchdog");
+        await persistDbAtomic();
+      })();
+    }, 60_000);
+  }
 
   const shutdown = () => {
+    if (cronTimer) clearInterval(cronTimer);
     server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
 
 main().catch((err) => {
-  console.error("[wxtz-local-dev] Fatal:", err);
+  console.error("[wxtz-dev] Fatal:", err);
   process.exit(1);
 });

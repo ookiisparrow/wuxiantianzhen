@@ -35,5 +35,5 @@ Verifies the 2026-11-29 finalized contract across `mp-weaver`, `mp-buyer` (volun
 
 ## Gotchas
 
-- `verify-server.ts` seeds `usr_w_live_01` and `usr_w_mp_02` with `creditScore: 100` (or check `reviewMode: "required"` on new MTO packages so `weaver.submitFinishedWork` enters `photo_review` instead of `skip`).
+- `scripts/dev/seed.ts` seeds `usr_w_live_01` and `usr_w_mp_02` with `creditScore: 100` (or check `reviewMode: "required"` on new MTO packages so `weaver.submitFinishedWork` enters `photo_review` instead of `skip`).
 - Volunteer `getCard` and `vote` require `mp-buyer` app context (`--role mp-buyer`), whereas `weaver.submitFinishedWork` requires `--role mp-weaver`.

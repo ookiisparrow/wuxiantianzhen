@@ -1,10 +1,14 @@
+import { decodeCsvBytes, mapDouyinOrderRows, mapDouyinRefundRows, parseCsvText } from "./douyinCsvParse.js";
+
 const endpointInput = document.getElementById("endpointInput");
 const jwtInput = document.getElementById("jwtInput");
 const modeBadge = document.getElementById("modeBadge");
 
 function updateModeBadge() {
-  const live = Boolean(endpointInput.value.trim());
-  modeBadge.textContent = live ? "已连 CloudBase 生产接口" : "本地交互沙盒模式";
+  const url = endpointInput.value.trim();
+  const live = Boolean(url);
+  const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
+  modeBadge.textContent = !live ? "本地交互沙盒模式" : isLocal ? "已连本机联调服务" : "已连 CloudBase 生产接口";
   modeBadge.className = `badge ${live ? "badge-live" : "badge-demo"}`;
   if (live && jwtInput.value.trim()) {
     refreshOverview().catch(() => {});
@@ -175,6 +179,27 @@ async function runCsvFlow(action) {
 }
 document.getElementById("btnPreviewCsv").addEventListener("click", () => runCsvFlow("admin.previewDouyinCsv"));
 document.getElementById("btnCommitCsv").addEventListener("click", () => runCsvFlow("admin.commitDouyinCsv"));
+
+async function loadCsvFile(inputId, targetId, mapper, label) {
+  const input = document.getElementById(inputId);
+  const hint = document.getElementById("csvFileHint");
+  const file = input?.files?.[0];
+  if (!file) return;
+  const table = parseCsvText(decodeCsvBytes(new Uint8Array(await file.arrayBuffer())));
+  const { rows, errors } = mapper(table);
+  if (errors.length) {
+    hint.textContent = `⛔ ${label}解析失败：${errors.slice(0, 5).join("；")}`;
+    return;
+  }
+  document.getElementById(targetId).value = JSON.stringify(rows, null, 2);
+  hint.textContent = `✅ ${label}已解析 ${rows.length} 行（${file.name}），请先预检再导入。`;
+}
+document
+  .getElementById("orderCsvFile")
+  ?.addEventListener("change", () => loadCsvFile("orderCsvFile", "orderCsvJson", mapDouyinOrderRows, "订单表"));
+document
+  .getElementById("refundCsvFile")
+  ?.addEventListener("change", () => loadCsvFile("refundCsvFile", "refundCsvJson", mapDouyinRefundRows, "售后表"));
 
 // ③ Seed Grouped Ready-to-Ship & Arbitrate Demos (and live refresh when connected)
 function renderFunnelQueueAction(f) {
@@ -493,7 +518,7 @@ document.getElementById("btnConfirmBankPaid").addEventListener("click", async ()
   }
 });
 
-// Auto-bind to local persistent dev server when opened from `npm run dev:local`
+// Auto-bind to local persistent dev server when opened from `npm run dev`
 (async function bootstrapLocalDev() {
   if (location.protocol !== "http:" || endpointInput.value.trim()) return;
   try {
@@ -506,6 +531,6 @@ document.getElementById("btnConfirmBankPaid").addEventListener("click", async ()
       updateModeBadge();
     }
   } catch {
-    // Ignore when running standalone static HTML or verify-server.ts
+    // Ignore when running standalone static HTML
   }
 })();

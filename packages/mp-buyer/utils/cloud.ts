@@ -12,7 +12,7 @@ function postLocalJson(url: string, data: Record<string, unknown>): Promise<any>
         resolve(res?.data ?? {});
       },
       fail(err: any) {
-        reject(new Error(err?.errMsg || "无法连接本机联调服务，请先运行 npm run dev:local"));
+        reject(new Error(err?.errMsg || "无法连接本机联调服务，请先运行 npm run dev"));
       },
     });
   });

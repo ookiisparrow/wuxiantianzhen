@@ -13,7 +13,7 @@ function isWeChatDevelopEnv(): boolean {
 App({
   globalData: {
     cloudEnvId: "", // Leave empty to bind default CloudBase env configured in WeChat DevTools
-    // Local Mac full-stack dev switch (`npm run dev:local`). Only activated automatically in WeChat DevTools (`envVersion === "develop"`).
+    // Local Mac full-stack dev switch (`npm run dev`). Only activated automatically in WeChat DevTools (`envVersion === "develop"`).
     localDev: {
       enabled: false,
       apiUrl: "http://127.0.0.1:3880/wxtz-api",

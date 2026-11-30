@@ -1,9 +1,16 @@
 import { ERROR_CODES } from "@wxtz/shared";
 import {
+  buildAppByAppIdFromEnv,
   createKuaidi100LogisticsPort,
   createMockExternalPorts,
+  createWeChatOpenApiPorts,
+  createWxPayV3PaymentPort,
   formatKuaidi100Ack,
+  formatWxPayV3Ack,
   loadKuaidi100ConfigFromEnv,
+  loadWeChatMiniAppConfigFromEnv,
+  loadWxPayV3ConfigFromEnv,
+  normalizePemEnv,
   parseKuaidi100FormBody,
   type ExternalPorts,
 } from "./ports/index.ts";
@@ -52,6 +59,7 @@ export interface CloudBaseSdkLike {
 }
 
 const TIMER_TRIGGER_TO_ACTION: Record<string, string> = {
+  // Legacy trigger name kept so old deployments keep working; cloudbaserc.json now uses dispatchHourly.
   dispatchTickEveryMinute: "cron.dispatchTick",
   dispatchHourly: "cron.dispatchTick",
   fiveMinWatchdog: "cron.fiveMinuteWatchdog",
@@ -81,6 +89,13 @@ export function createCloudMainHandler(deps: {
   const db = new WxCloudDbAdapter(deps.wxCloud.database({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV }));
 
   const kdConfig = deps.ports ? null : loadKuaidi100ConfigFromEnv(env);
+  const wxpayConfig = deps.ports ? null : loadWxPayV3ConfigFromEnv(env);
+  const wxOpenConfig = deps.ports ? null : loadWeChatMiniAppConfigFromEnv(env);
+  const resolvedAppByAppId: Record<string, MiniProgramApp> = {
+    ...buildAppByAppIdFromEnv(env),
+    ...(deps.appByAppId ?? {}),
+  };
+
   let ports: ExternalPorts;
   if (deps.ports) {
     ports = deps.ports;
@@ -88,6 +103,18 @@ export function createCloudMainHandler(deps: {
     const defaults = createMockExternalPorts();
     if (kdConfig) {
       defaults.logistics = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
+    }
+    if (wxpayConfig) {
+      defaults.payment = createWxPayV3PaymentPort(wxpayConfig, { fetchImpl: deps.fetchImpl });
+    }
+    if (wxOpenConfig) {
+      const wxPorts = createWeChatOpenApiPorts(wxOpenConfig, {
+        fetchImpl: deps.fetchImpl,
+        smsFallback: defaults.notify.sendUrgentSms,
+      });
+      defaults.identity = wxPorts.identity;
+      defaults.contentSec = wxPorts.contentSec;
+      defaults.notify = wxPorts.notify;
     }
     ports = defaults;
   }
@@ -98,14 +125,16 @@ export function createCloudMainHandler(deps: {
     const wxCtx = deps.wxCloud.getWXContext() ?? {};
     const adminJwtSecret = deps.adminJwtSecret ?? env.WXTZ_ADMIN_JWT_SECRET ?? "";
     const bankCryptoSecret = deps.bankCryptoSecret ?? env.WXTZ_BANK_CRYPTO_KEY;
-    const wxpayMchId = deps.wxpayMchId ?? env.WXTZ_WXPAY_MCH_ID;
+    const wxpayMchId = deps.wxpayMchId ?? wxpayConfig?.mchId ?? env.WXTZ_WXPAY_MCH_ID;
     const kdSalt = kdConfig?.webhookSalt ?? env.WXTZ_KD100_SALT;
+    const wxpayPlatformPubPem = normalizePemEnv(env.WXTZ_WXPAY_PLATFORM_PUB_PEM);
+    const wxpayApiV3Key = env.WXTZ_WXPAY_API_V3_KEY?.trim() || undefined;
     const webhookSecrets: WebhookSecretsConfig | undefined =
       deps.webhookSecrets ??
-      (env.WXTZ_WXPAY_PLATFORM_PUB_PEM || env.WXTZ_WXPAY_API_V3_KEY || kdSalt
+      (wxpayPlatformPubPem || wxpayApiV3Key || kdSalt
         ? {
-            wxpayPlatformPublicKeyPem: env.WXTZ_WXPAY_PLATFORM_PUB_PEM,
-            wxpayApiV3Key: env.WXTZ_WXPAY_API_V3_KEY,
+            wxpayPlatformPublicKeyPem: wxpayPlatformPubPem || undefined,
+            wxpayApiV3Key,
             kuaidi100Salt: kdSalt,
           }
         : undefined);
@@ -169,6 +198,52 @@ export function createCloudMainHandler(deps: {
         };
       }
 
+      if (
+        maybeHttp.httpMethod.toUpperCase() === "POST" &&
+        (cleanPath === "/webhook/wxpay" || cleanPath.endsWith("/webhook/wxpay"))
+      ) {
+        const rawBody = maybeHttp.isBase64Encoded
+          ? Buffer.from(maybeHttp.body ?? "", "base64").toString("utf8")
+          : String(maybeHttp.body ?? "");
+
+        const apiRes = await dispatchCloudAction(
+          {
+            db,
+            ports,
+            invocationSource: "http_gateway",
+            adminJwtSecret,
+            webhookSecrets,
+            wxpayMchId,
+          },
+          "webhook.wxpay",
+          { headers: maybeHttp.headers ?? {}, rawBody },
+        );
+
+        if (apiRes.ok) {
+          return {
+            isBase64Encoded: false,
+            statusCode: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify(formatWxPayV3Ack(true)),
+          };
+        }
+
+        const statusCode =
+          apiRes.code === ERROR_CODES.FORBIDDEN
+            ? 403
+            : apiRes.code === ERROR_CODES.VALIDATION_ERROR
+              ? 400
+              : apiRes.code === ERROR_CODES.NOT_FOUND
+                ? 404
+                : 500;
+        return {
+          isBase64Encoded: false,
+          statusCode,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify(formatWxPayV3Ack(false, apiRes.message)),
+        };
+      }
+
       return {
         isBase64Encoded: false,
         statusCode: 404,
@@ -189,7 +264,7 @@ export function createCloudMainHandler(deps: {
 
     // Server-verified APPID strictly takes precedence over client-supplied `event.app`
     const resolvedApp: MiniProgramApp | undefined = wxCtx.APPID
-      ? deps.appByAppId?.[wxCtx.APPID]
+      ? resolvedAppByAppId[wxCtx.APPID]
       : maybeRpc?.app;
 
     const invocationSource = isRealTimer

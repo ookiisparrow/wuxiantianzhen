@@ -27,7 +27,7 @@
 - 本机 Node v22 路径为 `/Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node`。若默认沙盒拦截该路径、本地端口监听或 Git 锁文件写入，按最小权限原则单独对受阻命令申请宿主机执行权限。
 - 浏览器自动化工具路径为 `/Users/sparrow/.local/bin/ego-browser`。首次在会话中操作浏览器前，先运行 `/Users/sparrow/.local/bin/ego-browser skill` 读取当前版本接口说明。
 - 新增或移动跨包文件后，先运行 `node scripts/link-workspaces.mjs` 刷新工作区软链，再执行测试套件。
-- **全仓 HTML 手机端统一预览（铁律）**：本仓全部 `design/**` 与 `docs/**` 下的 `.html` 文件均必须支持手机端直接打开预览。统一预览服务命令为 `npm run preview:html`（[scripts/preview-html.mjs](file:///Users/sparrow/wuxiantianzhen/scripts/preview-html.mjs)，默认监听 `0.0.0.0:3890`，自动收录并按最近更新时间置顶全部 HTML；`npm run dev:local` 的 `/preview`、`/design/*`、`/docs/*` 共用同一路由）。每次新增或更新任意 `.html` 文件时：
+- **全仓 HTML 手机端统一预览（铁律）**：本仓全部 `design/**` 与 `docs/**` 下的 `.html` 文件均必须支持手机端直接打开预览。统一预览服务命令为 `npm run preview:html`（[scripts/preview-html.mjs](file:///Users/sparrow/wuxiantianzhen/scripts/preview-html.mjs)，默认监听 `0.0.0.0:3890`，自动收录并按最近更新时间置顶全部 HTML；`npm run dev` 的 `/preview`、`/design/*`、`/docs/*` 共用同一路由）。每次新增或更新任意 `.html` 文件时：
   1. 页面本身必须带 `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />`、可点控件 `>= 44px` 与 `touch-action: manipulation`；手机壳原型（`design/*.html`）须包含 `@media (max-width: 460px)` 全屏去壳去评审栏适配；图文/图表类页面须适配竖屏小屏阅读且无页面级横向溢出。
   2. 交付前确认 `0.0.0.0:3890`（或 `:3880`）预览服务在线且实测局域网地址返回 `200 OK`，在回复中同时给出文件链接与手机局域网直达 URL（`http://<LAN_IP>:3890/<relPath>` 与总目录 `http://<LAN_IP>:3890/`）。
 

@@ -268,7 +268,7 @@ export async function dispatchCloudAction(
   payload: Record<string, any> = {},
 ): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
-  const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY ?? ctx.adminJwtSecret;
+  const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY;
   try {
     switch (action) {
       // ---------------- AUTH ----------------
@@ -363,7 +363,7 @@ export async function dispatchCloudAction(
           realName: requireString(payload.realName, "realName"),
           bankName: requireString(payload.bankName, "bankName"),
           bankCardNo: requireString(payload.bankCardNo, "bankCardNo"),
-          bankCryptoSecret,
+          bankCryptoSecret: bankCryptoSecret ?? "",
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -474,6 +474,7 @@ export async function dispatchCloudAction(
         ];
         for (const fid of mediaIds) {
           await ctx.ports.contentSec.submitImageCheckAsync({
+            app: ctx.app,
             openid: ctx.openid ?? "",
             mediaUrl: fid,
             scene: 2,
@@ -501,6 +502,7 @@ export async function dispatchCloudAction(
         const bagStickerCode = requireString(payload.bagStickerCode, "bagStickerCode");
         const sealedFileId = requireString(payload.sealedPhotoFileId, "sealedPhotoFileId");
         await ctx.ports.contentSec.submitImageCheckAsync({
+          app: ctx.app,
           openid: ctx.openid ?? "",
           mediaUrl: sealedFileId,
           scene: 2,
@@ -574,6 +576,7 @@ export async function dispatchCloudAction(
         const photoIds = optionalStringArray(payload.portfolioPhotoFileIds, "portfolioPhotoFileIds");
         for (const fid of photoIds) {
           await ctx.ports.contentSec.submitImageCheckAsync({
+            app: ctx.app,
             openid: ctx.openid ?? "",
             mediaUrl: fid,
             scene: 2,
@@ -644,12 +647,14 @@ export async function dispatchCloudAction(
         const content = requireString(payload.content, "content");
         for (const fid of photoIds) {
           await ctx.ports.contentSec.submitImageCheckAsync({
+            app: ctx.app,
             openid: ctx.openid ?? "",
             mediaUrl: fid,
             scene: 2,
           });
         }
         const safeText = await ctx.ports.contentSec.checkTextSafe({
+          app: ctx.app,
           openid: ctx.openid ?? "",
           content,
         });
@@ -834,12 +839,14 @@ export async function dispatchCloudAction(
         const content = requireString(payload.content, "content");
         for (const fid of photoIds) {
           await ctx.ports.contentSec.submitImageCheckAsync({
+            app: ctx.app,
             openid: ctx.openid ?? "",
             mediaUrl: fid,
             scene: 2,
           });
         }
         const safeText = await ctx.ports.contentSec.checkTextSafe({
+          app: ctx.app,
           openid: ctx.openid ?? "",
           content,
         });

@@ -6,6 +6,7 @@
   "include": [
     "packages/shared/src/**/*.ts",
     "packages/cloud/src/**/*.ts",
-    "packages/admin/src/**/*.ts"
+    "packages/admin/src/**/*.ts",
+    "scripts/**/*.ts"
   ]
 }

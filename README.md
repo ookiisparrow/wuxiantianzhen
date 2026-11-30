@@ -31,9 +31,11 @@
 |---|---|---|
 | `packages/shared` | `@wxtz/shared` | 30 个集合 Schema、整数金额 `Fen`、状态机定义、北京时间日历、双桶产能与模块化图解拼装 |
 | `packages/cloud` | `@wxtz/cloud` | 复式账本、现货 15 分钟原子锁、双粒度毛线库存、八大领域服务、六边形端口与 `wxtz-api` 统一路由 |
-| `packages/mp-weaver` | `@wxtz/mp-weaver` | 织女与创作者工作台小程序：四步准入漏斗、接单队列、防截屏歌词式图解、三机位交片封签、周度领线 |
-| `packages/mp-buyer` | `@wxtz/mp-buyer` | 买家商城与粉丝陪审团小程序：产能实时控量市集、下单锁库、8 秒盲审投票、200 元保证金收银台 |
-| `packages/admin` | `@wxtz/admin` | 运营 Web 总控台：开播安全库存试算、抖店双 CSV 强校验导单、待打单与卡单、10 秒仲裁、线材与网银结款 CSV 导出 |
+| `packages/mp-weaver` | `@wxtz/mp-weaver` | 织女端小程序：四步准入漏斗、接单队列、防截屏歌词式图解、正侧 2 张成品照交片、扫码装袋、周度领线、收款银行卡 |
+| `packages/mp-buyer` | `@wxtz/mp-buyer` | 买家商城与粉丝志愿者小程序：产能控量市集、下单锁库、约 2 秒防误触盲审 |
+| `packages/admin` | `@wxtz/admin` | 运营 Web 总控台：开播安全库存、抖店双 CSV 导单（支持直接上传原始 CSV）、待打单与卡单、开工套装、10 秒仲裁、退货站点与丢件理赔、线材与网银结款 CSV |
+| `scripts/dev-server.ts` | 本地联调服务 | 唯一的本地服务：总控台、小程序 API、快递100 回调、时间快进、HTML 预览，验收技能也复用它 |
+| `scripts/dev/seed.ts` | 种子数据 | 本地与验收共用的唯一种子，受类型检查约束 |
 | `.agents/skills/verify-wxtz` | `verify-wxtz` | 项目级实操验收技能：本地仿真 `wxtz-api` 服务、`control-wxtz.mjs` 控制脚本与五条端到端特性地图 |
 | `AGENTS.md` | 项目代理规则 | AI 代理进入本仓库时自动加载的工程红线、门禁命令与技能路由指南 |
 
@@ -46,21 +48,36 @@ Git 历史中的早期原型已隔离在本地分支 `legacy-prototype-2026-10`�
 - **状态与边界**：所有状态变更只走 `transitionStatus()` 乐观锁。费率、补贴、准入大区、定时任务与支付回调全部在服务端收口校验。
 - **真实调研原则**：外部规则只信官方来源并标注证据等级，严禁自买测试或刷单。遇到旧文档与新方案不一致时，以 `docs/07-技术架构与全量Schema终稿.md` 为准。
 
-## 验证与技能用法
+## 本地开发
 
-运行环境隔离检查与全量 44 项单元及对抗回归测试：
-
-```bash
-	npm run verify
-```
-
-当修改涉及 `packages/admin` 界面或 `wxtz-api` 跨端路由时，按 `.agents/skills/verify-wxtz/SKILL.md` 启动本地隔离实例并用 `ego-browser` 实操取证：
+一次性准备（需要 Node 22.9+，版本见 `.nvmrc`；依赖用 `pnpm install` 安装）：
 
 ```bash
-	node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs launch --run-id dev01
-	node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs doctor --run-id dev01
-	node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs cleanup --run-id dev01
+cp .env.example .env.local   # 可选：不填则所有外部接口走本地模拟
+npm run doctor               # 检查 Node、依赖、配置、端口、快递100 连通与微信开发者工具
 ```
+
+日常：
+
+```bash
+npm run dev          # 启动本地联调服务 http://127.0.0.1:3880（总控台 /、控制台 /dev、预览 /preview）
+npm run dev:reset    # 清空数据并重新灌入种子
+npm run verify       # 环境隔离检查 + 三套类型检查 + 索引校验 + 全量测试
+```
+
+- 小程序：微信开发者工具打开 `packages/mp-weaver` 或 `packages/mp-buyer`，开发版自动连本机服务；织女端顶部可切换测试账号。
+- 时间相关流程（审照超时、停工收回、签收满 7 天结款）：在 `/dev` 点「时间快进」，会自动补跑期间应触发的定时任务。
+- 快递100 沙箱公网回调：`npm run tunnel`（Tailscale Funnel）拿到公网 https 地址，填入 `.env.local` 的 `WXTZ_KD100_CALLBACK_URL` 后重启。
+
+修改 `packages/admin` 或 `wxtz-api` 路由后，按 `.agents/skills/verify-wxtz/SKILL.md` 起隔离实例实操取证：
+
+```bash
+node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs launch --run-id dev01
+node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs doctor --run-id dev01
+node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs cleanup --run-id dev01
+```
+
+部署：`npm run build:cloud` 生成 `dist/cloud/wxtz-api`，`cloudbaserc.json` 指向该目录（部署前替换 `envId`）。
 
 在 Antigravity 中协作开发时，可结合全局安装的 `pstack` 插件与项目级技能：
 

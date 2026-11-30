@@ -1,6 +1,8 @@
 import type { AddressDoc, Fen } from "@wxtz/shared";
 export * from "./webhooks.ts";
 export * from "./kuaidi100.ts";
+export * from "./wxpay.ts";
+export * from "./wechat.ts";
 
 /**
  * Hexagonal Ports & Adapters layer for all external 3rd-party gateways.
@@ -52,6 +54,7 @@ export interface LogisticsPort {
 
 export interface NotificationPort {
   sendMiniProgramSubscribe(params: {
+    app?: "mp-buyer" | "mp-weaver";
     openid: string;
     templateId: string;
     page: string;
@@ -68,12 +71,18 @@ export interface NotificationPort {
 export interface ContentSecurityPort {
   /** Mirrors WeChat `security.mediaCheckAsync` mandatory UGC image review */
   submitImageCheckAsync(params: {
+    app?: "mp-buyer" | "mp-weaver";
     openid: string;
     mediaUrl: string;
     scene: 1 | 2 | 3 | 4;
   }): Promise<{ traceId: string }>;
 
-  checkTextSafe(params: { openid: string; content: string }): Promise<{ pass: boolean }>;
+  checkTextSafe(params: {
+    app?: "mp-buyer" | "mp-weaver";
+    openid: string;
+    content: string;
+    scene?: 1 | 2 | 3 | 4;
+  }): Promise<{ pass: boolean }>;
 }
 
 export interface WeChatIdentityPort {

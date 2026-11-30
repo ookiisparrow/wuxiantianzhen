@@ -68,6 +68,11 @@
         <div class="card">
           <h2>📥 抖店订单表 + 售后退单表双 CSV 强校验导入</h2>
           <p class="muted">未同时上传退单表且未勾选「今日确认 0 退单」时，系统硬性阻断导入，防止已退订单误派给织女。</p>
+          <div class="form-row">
+            <label>上传抖店订单 CSV<input id="orderCsvFile" type="file" accept=".csv,text/csv" /></label>
+            <label>上传抖店售后 CSV<input id="refundCsvFile" type="file" accept=".csv,text/csv" /></label>
+          </div>
+          <p class="muted" id="csvFileHint">支持 UTF-8 与 GBK 编码，上传后自动解析到下方预览行。</p>
           <div class="grid-2">
             <label class="textarea-label">
               抖店订单 CSV JSON 预览行
