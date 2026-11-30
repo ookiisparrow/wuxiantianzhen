@@ -1,3 +1,5 @@
+import { refreshWeaverSubscribeState } from "./utils/cloud";
+
 // Global ambient typing shim for WeChat Mini-Program runtime (`wx`, `App`, `Page`)
 declare const wx: any;
 declare function App(opts: Record<string, any>): void;
@@ -50,5 +52,10 @@ App({
         traceUser: true,
       });
     }
+    refreshWeaverSubscribeState();
+  },
+
+  onShow() {
+    refreshWeaverSubscribeState();
   },
 });

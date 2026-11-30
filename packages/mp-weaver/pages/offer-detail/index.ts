@@ -53,7 +53,9 @@ Page({
     this._busy = true;
     this.setData({ submitting: true, inlineError: "" });
     try {
-      await accumulateWeaverSubscribeQuota();
+      if (decision === "accept") {
+        await accumulateWeaverSubscribeQuota();
+      }
       await callWeaverCloud("weaver.respondOffer", {
         packageId: this.data.pkg._id,
         decision,

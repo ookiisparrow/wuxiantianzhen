@@ -710,3 +710,201 @@ test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty
   await Promise.all([p1, p2]);
   assert.equal(dtPage.data.submitting, false);
 });
+
+test("mp-weaver deduplicates subscribe prompts, reuses address/phone/name across pages, and runs v3 onboarding cleanly", async () => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(".") && !path.extname(specifier) && context.parentURL) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const candidateTs = path.resolve(parentDir, `${specifier}.ts`);
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const { accumulateWeaverSubscribeQuota, refreshWeaverSubscribeState } = await import(
+    "../../../mp-weaver/utils/cloud.ts"
+  );
+
+  let subscribePromptCalls = 0;
+  let lastSubscribedIds: string[] = [];
+  let openSettingCalls = 0;
+  const mockStorage: Record<string, any> = {};
+  let mockSubSetting: { mainSwitch?: boolean; itemSettings?: Record<string, string> } = {
+    mainSwitch: true,
+    itemSettings: {},
+  };
+  const appState: Record<string, any> = {
+    subscribeTemplates: {
+      dispatchOffer: "TPL_OFFER",
+      reviewResult: "TPL_REVIEW",
+      yarnDispatched: "TPL_YARN",
+    },
+  };
+  (globalThis as any).getApp = () => ({ globalData: appState });
+  (globalThis as any).wx = {
+    showToast() {},
+    switchTab() {},
+    navigateTo() {},
+    navigateBack() {},
+    setTabBarBadge() {},
+    removeTabBarBadge() {},
+    setNavigationBarColor() {},
+    getStorageSync(key: string) {
+      return mockStorage[key];
+    },
+    setStorageSync(key: string, val: any) {
+      mockStorage[key] = val;
+    },
+    getSetting(opts: any) {
+      opts?.success?.({ subscriptionsSetting: mockSubSetting });
+    },
+    openSetting(opts: any) {
+      openSettingCalls++;
+      opts?.complete?.();
+    },
+    requestSubscribeMessage(opts: any) {
+      subscribePromptCalls++;
+      lastSubscribedIds = [...(opts?.tmplIds || [])];
+      opts?.complete?.();
+    },
+    cloud: {
+      async callFunction({ data }: any) {
+        if (data.action === "weaver.dashboard") {
+          return {
+            result: {
+              ok: true,
+              data: {
+                user: { _id: "usr_w_perm", phone: "13805738821", funnelStage: "pending_contract", acceptingOrders: true },
+                funnel: { stage: "pending_contract" },
+                account: { payableBalanceFen: 8600 },
+                defaultAddress: {
+                  _id: "addr_reused_1",
+                  contactName: "张桂芬",
+                  contactPhone: "13805738821",
+                  province: "浙江省",
+                  city: "嘉兴市",
+                  district: "桐乡市",
+                  detail: "乌镇镇植材路 12 幢",
+                },
+                packages: [],
+              },
+            },
+          };
+        }
+        if (data.action === "weaver.signContract") {
+          return { result: { ok: true, data: { funnelStage: "approved" } } };
+        }
+        return { result: { ok: true, data: {} } };
+      },
+    },
+  };
+
+  // 1a. Unpersisted templates -> 24h cooldown persists across cold restarts via storage; `{ force: true }` overrides
+  await refreshWeaverSubscribeState();
+  const firstPrompt = await accumulateWeaverSubscribeQuota();
+  delete appState._lastSubscribePromptAt; // simulate app cold restart (memory cleared, storage kept)
+  const secondPrompt = await accumulateWeaverSubscribeQuota();
+  const forcedPrompt = await accumulateWeaverSubscribeQuota({ force: true });
+  assert.equal(firstPrompt, true);
+  assert.equal(secondPrompt, false);
+  assert.equal(forcedPrompt, true);
+  assert.equal(subscribePromptCalls, 2);
+
+  // 1b. Always-accept ("总是保持") -> zero cooldown, silent +1 top-up on every positive tap
+  mockSubSetting = {
+    mainSwitch: true,
+    itemSettings: { TPL_OFFER: "accept", TPL_REVIEW: "accept", TPL_YARN: "accept" },
+  };
+  await refreshWeaverSubscribeState();
+  subscribePromptCalls = 0;
+  assert.equal(await accumulateWeaverSubscribeQuota(), true);
+  assert.equal(await accumulateWeaverSubscribeQuota(), true);
+  assert.equal(subscribePromptCalls, 2);
+
+  // 1c. Mixed (accept + reject) -> filters out rejected ID and silently tops up accepted IDs with zero cooldown
+  mockSubSetting = {
+    mainSwitch: true,
+    itemSettings: { TPL_OFFER: "accept", TPL_REVIEW: "accept", TPL_YARN: "reject" },
+  };
+  await refreshWeaverSubscribeState();
+  subscribePromptCalls = 0;
+  assert.equal(await accumulateWeaverSubscribeQuota(), true);
+  assert.deepEqual(lastSubscribedIds, ["TPL_OFFER", "TPL_REVIEW"]);
+  assert.equal(await accumulateWeaverSubscribeQuota(), true);
+  assert.equal(subscribePromptCalls, 2);
+
+  // 1d. Always-reject / mainSwitch off -> passive tap skips completely; explicit `{ force: true }` opens settings
+  mockSubSetting = { mainSwitch: false, itemSettings: {} };
+  await refreshWeaverSubscribeState();
+  subscribePromptCalls = 0;
+  openSettingCalls = 0;
+  assert.equal(await accumulateWeaverSubscribeQuota(), false);
+  assert.equal(subscribePromptCalls, 0);
+  assert.equal(openSettingCalls, 0);
+  assert.equal(await accumulateWeaverSubscribeQuota({ force: true }), false);
+  assert.equal(openSettingCalls, 1);
+
+  // Reset subscribe mock for downstream page checks
+  mockSubSetting = { mainSwitch: true, itemSettings: {} };
+  delete mockStorage["wxtz_weaver_last_sub_prompt_at"];
+  await refreshWeaverSubscribeState();
+
+  // 2. Declining an offer in workbench MUST NOT trigger subscribe permission popup
+  const loadedPages: Record<string, any> = {};
+  let loadName = "";
+  (globalThis as any).Page = (opts: any) => {
+    loadedPages[loadName] = opts;
+  };
+  const cacheBust = Date.now();
+  loadName = "workbench";
+  await import(`../../../mp-weaver/pages/workbench/index.ts?t=${cacheBust}`);
+  loadName = "funnel";
+  await import(`../../../mp-weaver/pages/funnel/index.ts?t=${cacheBust}`);
+  loadName = "bank-card";
+  await import(`../../../mp-weaver/pages/bank-card/index.ts?t=${cacheBust}`);
+
+  appState._lastSubscribePromptAt = 0;
+  subscribePromptCalls = 0;
+  const wbPage = {
+    ...loadedPages.workbench,
+    data: structuredClone(loadedPages.workbench.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await wbPage.onRespondOffer({ currentTarget: { dataset: { id: "pkg_1", decision: "decline" } } });
+  assert.equal(subscribePromptCalls, 0, "Declining an offer must not trigger wx.requestSubscribeMessage");
+
+  // 3. Funnel `pending_contract` auto-skips address step when defaultAddress already exists, and enforces checkbox before signing
+  const fnPage = {
+    ...loadedPages.funnel,
+    data: structuredClone(loadedPages.funnel.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await fnPage.syncStage();
+  assert.equal(fnPage.data.funnelStage, "pending_contract");
+  assert.equal(fnPage.data.onboardStep, "contract");
+  assert.equal(fnPage.data.hasSavedAddress, true);
+  await fnPage.onTapSignContract();
+  assert.match(fnPage.data.inlineError, /勾选同意/);
+  assert.equal(fnPage.data.funnelStage, "pending_contract");
+  fnPage.onToggleContractAgree();
+  await fnPage.onTapSignContract();
+  assert.equal(fnPage.data.funnelStage, "approved");
+  assert.equal(subscribePromptCalls, 1);
+
+  // 4. Bank-card page auto-prefills holder name from defaultAddress & hydrates pending payout banner
+  const bcPage = {
+    ...loadedPages["bank-card"],
+    data: structuredClone(loadedPages["bank-card"].data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await bcPage.loadBankContext();
+  assert.equal(bcPage.data.realName, "张桂芬");
+  assert.equal(bcPage.data.payableFen, 8600);
+  assert.equal(bcPage.data.payableYuan, "86.00");
+});

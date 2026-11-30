@@ -69,22 +69,145 @@ export async function callWeaverCloud<T = any>(
   return body.data as T;
 }
 
+const SUBSCRIBE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const SUBSCRIBE_LAST_PROMPT_STORAGE_KEY = "wxtz_weaver_last_sub_prompt_at";
+
+function readLastSubscribePromptAt(app: any): number {
+  const memVal = Number(app?.globalData?._lastSubscribePromptAt || 0);
+  if (memVal > 0) return memVal;
+  try {
+    const stored = Number(wx?.getStorageSync?.(SUBSCRIBE_LAST_PROMPT_STORAGE_KEY) || 0);
+    if (stored > 0 && app?.globalData) {
+      app.globalData._lastSubscribePromptAt = stored;
+    }
+    return stored;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLastSubscribePromptAt(app: any, ts: number): void {
+  if (app?.globalData) {
+    app.globalData._lastSubscribePromptAt = ts;
+  }
+  try {
+    wx?.setStorageSync?.(SUBSCRIBE_LAST_PROMPT_STORAGE_KEY, ts);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface WeaverSubscribeState {
+  synced: boolean;
+  mainSwitch: boolean;
+  itemSettings: Record<string, string>;
+}
+
 /**
- * Piggybacks `wx.requestSubscribeMessage` onto high-frequency weaver button taps
- * (accepting offers, submitting photos, claiming yarn) so subscribe message quota never runs dry.
+ * Pre-fetches `wx.getSetting({ withSubscriptions: true })` into `app.globalData._subscribeState`
+ * so `accumulateWeaverSubscribeQuota()` can branch synchronously inside a user TAP gesture
+ * without losing WeChat's TAP call stack.
  */
-export function accumulateWeaverSubscribeQuota(): Promise<void> {
+export function refreshWeaverSubscribeState(): Promise<WeaverSubscribeState> {
   return new Promise((resolve) => {
-    const app = getApp();
-    const tpls = app?.globalData?.subscribeTemplates ?? {};
-    const tmplIds = [tpls.dispatchOffer, tpls.reviewResult, tpls.yarnDispatched].filter(Boolean);
-    if (!tmplIds.length || !wx.requestSubscribeMessage) {
-      resolve();
+    const app = typeof getApp === "function" ? getApp() : null;
+    const fallback: WeaverSubscribeState = app?.globalData?._subscribeState ?? {
+      synced: false,
+      mainSwitch: true,
+      itemSettings: {},
+    };
+    if (!wx?.getSetting) {
+      resolve(fallback);
       return;
     }
+    wx.getSetting({
+      withSubscriptions: true,
+      success(res: any) {
+        const sub = res?.subscriptionsSetting ?? {};
+        const next: WeaverSubscribeState = {
+          synced: true,
+          mainSwitch: sub.mainSwitch !== false,
+          itemSettings:
+            sub.itemSettings && typeof sub.itemSettings === "object"
+              ? { ...sub.itemSettings }
+              : {},
+        };
+        if (app?.globalData) {
+          app.globalData._subscribeState = next;
+        }
+        resolve(next);
+      },
+      fail() {
+        resolve(fallback);
+      },
+    });
+  });
+}
+
+/**
+ * Piggybacks `wx.requestSubscribeMessage` synchronously inside user TAP handlers:
+ * - Always-accept templates (`itemSettings[id] === 'accept'`): top up +1 silently on every tap (0 popup, no cooldown).
+ * - Unpersisted templates (user did not check "always keep"): persist 24h cooldown across restarts unless `{ force: true }`.
+ * - Always-reject templates / `mainSwitch === false`: skip on passive taps; guide to `wx.openSetting` on `{ force: true }`.
+ */
+export function accumulateWeaverSubscribeQuota(
+  options: { force?: boolean; cooldownMs?: number } = {},
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const app = typeof getApp === "function" ? getApp() : null;
+    const tpls = app?.globalData?.subscribeTemplates ?? {};
+    const allTmplIds = [tpls.dispatchOffer, tpls.reviewResult, tpls.yarnDispatched].filter(Boolean);
+    if (!allTmplIds.length || !wx?.requestSubscribeMessage) {
+      resolve(false);
+      return;
+    }
+
+    const cache: WeaverSubscribeState | undefined = app?.globalData?._subscribeState;
+    const itemSettings = cache?.itemSettings ?? {};
+    const mainSwitchOff = cache?.synced === true && cache.mainSwitch === false;
+
+    const nonRejectedIds = allTmplIds.filter((id) => {
+      const st = itemSettings[id];
+      return st !== "reject" && st !== "ban";
+    });
+
+    if (mainSwitchOff || nonRejectedIds.length === 0) {
+      if (options.force && wx?.openSetting) {
+        wx.openSetting({
+          withSubscriptions: true,
+          complete: () => {
+            refreshWeaverSubscribeState();
+            resolve(false);
+          },
+        });
+        return;
+      }
+      resolve(false);
+      return;
+    }
+
+    const allSilentAccept =
+      cache?.synced === true &&
+      nonRejectedIds.every((id) => itemSettings[id] === "accept");
+
+    if (!allSilentAccept) {
+      const now = Date.now();
+      const cooldownMs = options.cooldownMs ?? SUBSCRIBE_COOLDOWN_MS;
+      const lastPromptAt = readLastSubscribePromptAt(app);
+      if (!options.force && lastPromptAt > 0 && now - lastPromptAt < cooldownMs) {
+        resolve(false);
+        return;
+      }
+      writeLastSubscribePromptAt(app, now);
+    }
+
+    // Must be called synchronously before any await to preserve WeChat's TAP gesture token.
     wx.requestSubscribeMessage({
-      tmplIds,
-      complete: () => resolve(),
+      tmplIds: nonRejectedIds,
+      complete: () => {
+        refreshWeaverSubscribeState();
+        resolve(true);
+      },
     });
   });
 }

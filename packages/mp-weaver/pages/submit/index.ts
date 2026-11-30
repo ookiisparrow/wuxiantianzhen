@@ -188,9 +188,11 @@ Page({
   },
 
   async onSubscribeRemind() {
-    await accumulateWeaverSubscribeQuota();
-    this.setData({ subscribed: true });
-    wx.showToast({ title: "已开启消息提醒", icon: "success" });
+    const subscribed = await accumulateWeaverSubscribeQuota({ force: true });
+    if (subscribed) {
+      this.setData({ subscribed: true });
+      wx.showToast({ title: "已开启消息提醒", icon: "success" });
+    }
   },
 
   async onRefreshPhotoStatus() {

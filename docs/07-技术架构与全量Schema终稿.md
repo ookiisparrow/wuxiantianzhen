@@ -97,8 +97,8 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
   * `userId`, `stage: 'apply_entry' | 'wait_tier' | 'trial_make' | 'sample_inspect' | 'wait_capacity' | 'pending_contract' | 'approved' | 'rejected'`, `silentPool: 'priority' | 'reserve' | 'disqualified'`（前台零挫败感、全国报名零拦截；命中硬淘汰标记进 `disqualified`，未淘汰但低于当前放行分位进 `reserve` / `wait_tier`）
   * 第 1 步（标记类题 + 打分类题 + 带手写日期纸条旧作，无固定及格线）：`regionCode`, `ageConfirmed: boolean`（年满 18 周岁准入确认）, `tagFlags: string[]`（标记类结果，含硬淘汰标记与地域/上门属性标记）, `isDisqualified: boolean`（命中任一硬淘汰标记即完全拒绝）, `aestheticScore: number`, `patternQuizScore: number`, `compositeScore: number`（内部综合排序分，不设死分数线）, `percentileRank?: number`（全池相对分位，如 `0.22` 表示前 22%；高品控常规单默认放行前 30%，其余 70% 进 `wait_tier` 等候匹配低品质门槛单或继续重考提分）, `retakeCount: number`, `portfolioAttempts: number`（≤2）, `portfolioReviewId?`
   * 第 2 步（**仅达当前优先放行分位如前 30% 可进入**，专用非卖品考级小样正侧 2 张照初验，绝不外泄在售爆款商业图解）：`examSampleCode: string`, `trialAttempts: number`（≤2）, `trialReviewId?`, `trialPassedAt?`
-  * 第 3 步（**最后一道真实履约核验关**：自费寄考级小样实物终验 + 快递上门取件能力摸底打标）：`sampleAttempts: number`（≤1，邮费自理）, `sampleShippingMode?: 'auto_pickup' | 'self_dropoff'`, `sampleTrackingNo?`, `sampleReceivedAt?`, `sampleInspectResult?: 'pass'|'fail'`（**实物未通过不拉黑，退回 `wait_tier` 优先放行标准之下**继续等候低门槛单或重考）
-  * 第 4 步（供需阀门核验 + 零押金在线签署《织女订单承揽合作协议》）：读取 `config/recruitGate`（严守「吸纳织女速度不超过获取订单速度」，单量不足先停在 `wait_capacity` 等候池排号，单量充足开闸进 `pending_contract`）；`contractSignedAt?`, `contractVersion?`, `starterKitShipmentId?`（签约自动触发平台寄送**自备开工套装**：起步线材 + 背印合规标识二维码包装袋 + 防拆封签 + 刻度卡 + 工号纪念卡，彻底解决新手有袋无线断点，套装成本纳入 `F-3` 核算；在途期允许白纸尺子手写编号过渡）
+  * 第 3 步（**最后一道真实履约核验关**：自费寄考级小样实物终验 + 快递上门取件能力摸底打标 + **同步落库家庭住址**）：`sampleAttempts: number`（≤1，邮费自理）, `sampleShippingMode?: 'auto_pickup' | 'self_dropoff'`, `sampleTrackingNo?`, `sampleReceivedAt?`, `sampleInspectResult?: 'pass'|'fail'`（**实物未通过不拉黑，退回 `wait_tier` 优先放行标准之下**继续等候低门槛单或重考）。预约快递上门寄样时直接写入织女 `addresses` 默认取件/收货地址（`defaultSendAddrId`），供后续寄送新手包、领毛线与正式单上门取件全链复用。
+  * 第 4 步（供需阀门核验 + **确认接单前必签零押金电子合同《织女订单承揽合作协议》**）：读取 `config/recruitGate`（严守「吸纳织女速度不超过获取订单速度」，单量不足先停在 `wait_capacity` 等候池排号，单量充足开闸进 `pending_contract`）；**签署合同后即刻进入接单工作台**。因为手机号（登录时已授权）与家庭住址（寄样预约快递上门时已落库）均已齐备，90%+ 织女只需 **1 屏核对寄送地址并勾选年满 18 周岁签署合同**即可开通（仅村镇自寄未留地址时自动前置 1 步 `wx.chooseAddress` 补填地址）；**开工前不采集身份证号，收款储蓄卡延后至首次有待发手工费时再绑定（姓名自动带出收货人）**。字段：`contractSignedAt?`, `contractVersion?`, `starterKitShipmentId?`（签约自动触发平台寄送**自备开工套装**：起步线材 + 背印合规标识二维码包装袋 + 防拆封签 + 刻度卡 + 工号纪念卡，彻底解决新手有袋无线断点，套装成本纳入 `F-3` 核算；在途期允许白纸尺子手写编号过渡）
   * （历史保留字段）：`depositStatus?: 'abolished'`
   * `firstOrderPkgId?`, `updatedAt`
 * 索引：`(stage, updatedAt)`, `(silentPool, stage)`, `(isDisqualified, compositeScore)`
@@ -242,7 +242,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 
 #### 系统支撑集合（4 个）
 * `settlementBatches`（`_id: batch_${YYYYMMDD}`）：14 天批量结款批次、人数、总金额、**网银标准批量代发模板（招行/网商银行格式）Excel 导出记录**、打款回执一键核销态。
-* `notifications`（`_id: ntf_<ulid>`）：订阅消息授权余量池（在织女端开关接单、交成品照、确认收货、看收入、核对余线等高频按钮顺手挂载订阅授权蓄水，大幅节省短信费）、触达结果、超时前 10 分钟短信补发记录。
+* `notifications`（`_id: ntf_<ulid>`）：订阅消息授权余量池、触达结果、超时前 10 分钟短信补发记录。**小程序权限去重与合规规则（2026-11-30 定）**：① 仅在提交作品、签署开通、接单（拒单不触发）、交成品与领毛线等正向动作同步触发 `wx.requestSubscribeMessage`（单次打包 3 个核心模板）；② `App.onLaunch/onShow` 预拉 `wx.getSetting({ withSubscriptions: true })` 缓存，保留 TAP 点击态：已勾「总是保持并允许」则 0 弹窗静默续额 `+1`，未勾「总是保持」按本地持久化存储执行 **24 小时冷却**，严禁在系统窗上方叠加遮罩/箭头诱导勾选；③ 后续单量放大后可平滑切换至**微信认证服务号模板消息**（凭 `unionid` 关注一次终身零弹窗）。
 * `auditLog`（`_id: aud_<ulid>`）：运营关键动作审计（改派、强制审过、修改配置、导出结款）。
 * `config`（`_id: <key>`）：动态配置项，含 `regions` 与 `activeRecruitRegions`（一期 `['jzh']`）、`recruitGate`、`dispatchWindow`（8–21 整点）、**`queueHorizonDays`（按渠道分开锁排队工时上限：`mp_wechat: 3` 天可用工时，匹配“3–5 天内发出”承诺；`douyin_online` 按预售天数单独配）**、**`stallGuard`（中途停工快速熔断：接单 `12h` 内无责主动转单；队首超 `24h` 无动静自动询问，`6h` 不回自动收回改派，夜间睡眠时段顺延）**、`reviewSlaHours`（`2`，盲审超 2 小时满 2 票全优自动放行否则弹运营）、`monthlyRevenueTaxAlertFen`（个体户月流水免税临界预警线）、`yarnShippingRates`、`yarnMinQty`（3 团）、`skeinRedeemUnitFen`（每 1 团免费毛线对应的后台补贴池折算分值）、`payoutChannel`、`wxpayActiveMch`、`kuaidi100Config`、`stockClearDays`（7 天）。
 
@@ -307,14 +307,14 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 [trial_make] (第2步·专用非卖品考级小样正侧 2 张照初验：零商业图解泄密风险，≤2次)
    │ 通过
    ▼
-[sample_inspect] (第3步·最后一道核验关：自费寄考级小样实物终验 + 摸底标记上门取件能力)
+[sample_inspect] (第3步·最后一道核验关：自费寄考级小样实物终验 + 预约上门取件同步采集落库家庭住址 + 摸底打标)
    ├── 实物未通过 ──► 回落至 [wait_tier]（不拉黑，退回优先放行标准之下继续等候低门槛单或重考）
    │ 终验通过 ──► 读取 config/recruitGate（在库织女单量不足时先停在 [wait_capacity] 等候池排号）
    ▼
-[pending_contract] (第4步·单量充足开闸，零押金在线签署正式《织女订单承揽合作协议》)
-   │ 签约完成（同步触发平台耗材点独立免费寄送新手包，在途期可用白纸尺子编号先接首单）
+[pending_contract] (第4步·单量充足开闸，确认接单前必签零押金《织女订单承揽合作协议》；沿用寄样地址 1 屏签约，村镇自寄缺地址才补 1 步；不收身份证，储蓄卡延后至首次发手工费前再绑)
+   │ 合同签署完成（同步触发平台耗材点独立免费寄送新手包，在途期可用白纸尺子编号先接首单）
    ▼
-[approved]（正式开通接单权限，自主开关接单，按活跃度动态分配确认窗口；每单同步生成电子《订单确认单》）
+[approved]（签署完成即刻进入接单工作台，自主开关接单，按活跃度动态分配确认窗口；每单同步生成电子《订单确认单》）
 ```
 
 ### 4.3 织女产能与安全可售库存算法 `CAPACITY_SPEC`（2026-11-28 更新：纯工时窗口 + 成品余货）
@@ -399,7 +399,7 @@ Web 端无微信 `OPENID`，严禁前端暴露任何云开发密钥。`admin` �
 ## 7. 开工前最后 4 项外部核对（不阻塞写框架代码）
 
 以下 4 项推进同时，即可按本文 §1–§6 搭建 Monorepo、数据库集合、状态机与核心云函数骨架：
-1. **三份协议起草定稿与财税落地**：律师咨询初稿与通话定稿已完成（取消 200 元保证金、明确领线补贴非代管资金、划清承揽与 7 天无理由边界），下一步按 `docs/research/outbound/三份协议起草需求清单-2026-11-27.md` 完成三份协议正式文本起草，并与会计敲定个税扣缴申报与复式账科目表。
+1. **三份协议起草定稿与财税落地**：律师咨询初稿与通话定稿已完成（取消 200 元保证金、明确领线补贴非代管资金、划清承揽与 7 天无理由边界），下一步按 `docs/research/outbound/三份协议起草需求清单-2026-11-30.md` 完成三份协议正式文本起草，并与会计敲定个税扣缴申报与复式账科目表。
 2. **微信主体与资质**：核实个体户注册 `mp-buyer`（电商类目）与 `mp-weaver`（工具类目）备案时长、微信支付商户号、订阅消息额度与短信服务商。
 3. **快递100 商务确认**：住宅上门取件覆盖、隐私面单隐藏规则、HTTPS 回调与预充对账。
 4. **首家线材供应商 + 抖店 ERP 7 天试用**：拿到主供应商打单 Excel 模板/官方色号表/偏远运费表；用熟人织女真实订单实测 `service_id=50`（中通吉快递管家）或 `service_id=10`（快递100 快递管家）。

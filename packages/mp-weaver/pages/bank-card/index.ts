@@ -1,4 +1,4 @@
-import { callWeaverCloud } from "../../utils/cloud";
+import { callWeaverCloud, fenToYuanText } from "../../utils/cloud";
 
 declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
@@ -24,8 +24,35 @@ Page({
     bankName: "",
     bankHint: "",
     bankCardNo: "",
+    payableFen: 0,
+    payableYuan: "0.00",
+    existingCardMasked: "",
     ready: false,
     inlineError: "",
+  },
+
+  onShow() {
+    this.loadBankContext();
+  },
+
+  async loadBankContext() {
+    try {
+      const data = await callWeaverCloud("weaver.dashboard");
+      const user = data?.user || {};
+      const addr = data?.defaultAddress || null;
+      const payableFen = Number(data?.account?.payableBalanceFen || 0);
+      const suggestedName = this.data.realName || user.realName || addr?.contactName || "";
+      const ready = suggestedName.trim().length >= 2 && /^\d{12,19}$/.test(this.data.bankCardNo);
+      this.setData({
+        realName: suggestedName,
+        payableFen,
+        payableYuan: fenToYuanText(payableFen),
+        existingCardMasked: user.bankCardMasked || "",
+        ready,
+      });
+    } catch {
+      // ignore hydration error
+    }
   },
 
   onFieldInput(e: any) {

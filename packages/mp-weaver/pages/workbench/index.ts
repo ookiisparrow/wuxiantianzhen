@@ -226,7 +226,9 @@ Page({
     this.setData({ submitting: true });
     try {
       const { id, decision } = e.currentTarget.dataset;
-      await accumulateWeaverSubscribeQuota();
+      if (decision === "accept") {
+        await accumulateWeaverSubscribeQuota();
+      }
       await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
       wx.showToast({ title: decision === "accept" ? "已接单" : "已跳过这单", icon: "success" });
       await this.refreshDashboard();

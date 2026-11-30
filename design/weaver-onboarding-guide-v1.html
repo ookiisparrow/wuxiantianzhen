@@ -1,0 +1,1231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>无限天真 · 考核通过后开工引导（草稿 v1）</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #EAEDF2;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 6px 20px rgba(41, 59, 99, 0.07);
+    --l2-recess-bg: #EAEFF5;
+    --radius-card: 16px;
+    --radius-btn: 12px;
+
+    /* WeUI Official Font Scale */
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-enter: 200ms;
+    --dur-fade: 150ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  button, [role="checkbox"], [role="radio"], .wx-top {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  button, input, a, [role="checkbox"], [role="radio"] { touch-action: manipulation; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+
+  /* 375x812 WeChat Mini-Program Viewport */
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 667px;
+    background: var(--bg); color: var(--ink); border-radius: 46px;
+    box-shadow: 0 0 0 8px #1E222B, 0 0 0 9.5px rgba(255, 255, 255, 0.18), 0 24px 56px rgba(17, 24, 39, 0.20);
+    overflow: hidden; overflow: clip; position: relative;
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+
+  .wx-top { flex-shrink: 0; background: var(--bg); position: relative; z-index: 20; }
+  .wx-status {
+    height: 42px; padding: 12px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 104px; height: 24px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 9px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 16px; display: flex; align-items: center; justify-content: space-between; }
+  .wx-back {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    font-size: var(--font-sub); font-weight: 500; display: inline-flex; align-items: center; gap: 2px;
+    padding: 8px 6px 8px 0; min-height: 44px; min-width: 84px; cursor: pointer; font-family: inherit;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-back:active { opacity: 0.55; transform: translateX(-2px); }
+  .wx-back.hidden { visibility: hidden; pointer-events: none; }
+  .wx-title { font-size: var(--font-body); font-weight: 500; color: var(--ink); white-space: nowrap; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.68); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  /* Main Zero-Scroll Screen */
+  .screen {
+    flex: 1; min-height: 0; min-width: 0; overflow: hidden;
+    padding: 6px 18px 12px;
+    display: flex; flex-direction: column; justify-content: flex-start; position: relative;
+  }
+  .home-bar { height: 18px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: var(--bg); }
+  .home-bar span { width: 120px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  @keyframes enterFwd  { from { opacity: 0; transform: translateX(8px); }  to { opacity: 1; transform: translateX(0); } }
+  @keyframes enterBack { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes fadeOnly  { from { opacity: 0; } to { opacity: 1; } }
+  @media (prefers-reduced-motion: no-preference) {
+    .screen.dir-fwd  > * { animation: enterFwd var(--dur-enter) var(--ease-out) both; }
+    .screen.dir-back > * { animation: enterBack var(--dur-enter) var(--ease-out) both; }
+    .wx-native-sheet, .wx-action-sheet {
+      transform: translateY(100%);
+      transition: transform 160ms var(--ease-out);
+    }
+    .wx-sys-mask.open .wx-native-sheet,
+    .wx-sys-mask.open .wx-action-sheet {
+      transform: translateY(0);
+      transition: transform 240ms var(--ease-drawer);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .screen.dir-fwd > *, .screen.dir-back > * { animation: fadeOnly 120ms ease both; }
+    .wx-native-sheet, .wx-action-sheet { transform: none; transition: opacity 140ms ease; }
+  }
+
+  /* Step Progress Bar */
+  .step-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 12px; font-size: var(--font-desc); color: var(--ink-mid); font-weight: 500; flex-shrink: 0;
+  }
+  .step-dots { display: flex; gap: 5px; flex: 1; max-width: 176px; }
+  .s-dot { flex: 1; height: 5px; border-radius: 999px; background: #DDE2EC; transition: background-color 180ms var(--ease-out); }
+  .s-dot.done { background: var(--ok); }
+  .s-dot.cur  { background: var(--brand); }
+  .step-num { font-variant-numeric: tabular-nums; flex-shrink: 0; }
+
+  /* Typography */
+  .h1 { margin: 0 0 6px; font-size: var(--font-h1); font-weight: 600; line-height: 1.32; color: var(--ink); text-wrap: balance; }
+  .lead { margin: 0 0 14px; font-size: var(--font-desc); font-weight: 400; line-height: 1.48; color: var(--ink-mid); }
+
+  /* L1 & L2 Surfaces */
+  .l1-card {
+    background: var(--card); border: 1px solid rgba(17, 24, 39, 0.06);
+    border-radius: var(--radius-card); box-shadow: var(--l1-shadow); padding: 16px;
+  }
+  .calm-card {
+    width: 100%; background: var(--l2-recess-bg); border: 1px solid rgba(17, 24, 39, 0.08);
+    border-radius: 12px; padding: 12px 14px;
+  }
+  .badge-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 999px;
+    font-size: var(--font-cap); font-weight: 600; white-space: nowrap; flex-shrink: 0;
+  }
+  .badge-pill.ok    { background: var(--ok-soft); color: var(--ok); }
+  .badge-pill.brand { background: var(--brand-soft); color: var(--brand); }
+
+  /* Primary & Secondary Actions */
+  .screen-cta {
+    appearance: none; border: none; width: 100%; min-height: 48px; height: 48px; flex-shrink: 0;
+    border-radius: var(--radius-btn); background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-body); font-weight: 600; font-family: inherit; cursor: pointer;
+    box-shadow: 0 4px 12px rgba(41, 59, 99, 0.22);
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .screen-cta:active:not(:disabled) { transform: scale(0.97); opacity: 0.92; }
+  .screen-cta.wx-cta { background: var(--wx-green-btn); box-shadow: 0 4px 14px rgba(20, 128, 72, 0.24); }
+  .screen-cta.muted-cta { background: #E4E8F0; color: #424D63; box-shadow: none; }
+
+  .ghost-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    width: 100%; min-height: 44px; height: 44px; flex-shrink: 0; border-radius: var(--radius-btn);
+    font-size: var(--font-sub); font-weight: 500; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .ghost-btn:active { transform: scale(0.97); opacity: 0.85; }
+
+  .text-link-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; padding: 0 8px; font-size: var(--font-desc); font-weight: 500;
+    font-family: inherit; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    flex-shrink: 0;
+  }
+  .text-link-btn.brand { color: var(--brand); font-weight: 600; }
+  .text-link-btn:active { opacity: 0.65; }
+
+  .cta-dock { margin-top: auto; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+
+  /* 免打字优先动作卡（微信授权 / 拍照识别） */
+  .assist-card {
+    width: 100%; appearance: none; background: var(--card);
+    border: 1.5px solid var(--brand-line); border-radius: 14px;
+    padding: 13px 14px; min-height: 58px; margin-bottom: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    cursor: pointer; font-family: inherit; text-align: left;
+    box-shadow: 0 2px 8px rgba(41, 59, 99, 0.06);
+    transition: transform var(--dur-press) var(--ease-out), border-color 140ms var(--ease-out);
+  }
+  .assist-card.wx-card { border-color: rgba(7, 193, 96, 0.42); background: #F2FBF6; }
+  .assist-card.done { border-color: var(--ok); background: var(--ok-soft); box-shadow: none; }
+  .assist-card:active { transform: scale(0.985); }
+  .assist-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .assist-ico {
+    width: 36px; height: 36px; border-radius: 10px; background: var(--brand-soft); color: var(--brand);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .assist-card.wx-card .assist-ico { background: rgba(7, 193, 96, 0.14); color: var(--wx-green-btn); }
+  .assist-card.done .assist-ico { background: var(--ok); color: #FFFFFF; }
+  .assist-title { font-size: var(--font-body); font-weight: 600; color: var(--ink); line-height: 1.25; }
+  .assist-act { font-size: var(--font-desc); font-weight: 600; color: var(--brand); flex-shrink: 0; }
+  .assist-card.wx-card .assist-act { color: var(--wx-green-btn); }
+  .assist-card.done .assist-act { color: var(--ok); }
+
+  /* Persistent-Label Form Fields */
+  .field-stack { display: flex; flex-direction: column; gap: 12px; }
+  .field-label { display: block; font-size: var(--font-desc); font-weight: 500; color: var(--ink-mid); margin-bottom: 5px; }
+  .big-input {
+    width: 100%; height: 48px; padding: 0 14px; border-radius: 12px;
+    border: 1.5px solid var(--line-strong); background: var(--card); color: var(--ink);
+    font-size: var(--font-body); font-family: inherit; outline: none; font-variant-numeric: tabular-nums;
+  }
+  .big-input:focus { border-color: var(--brand); }
+  .big-input[readonly] { background: var(--soft); color: var(--ink-mid); border-color: var(--line); }
+
+  .bin-hint {
+    min-height: 20px; margin-top: 5px; font-size: var(--font-cap); font-weight: 600;
+    color: var(--ok); display: flex; align-items: center; gap: 4px;
+  }
+  .inline-err {
+    margin-top: 8px; padding: 8px 12px; border-radius: 10px;
+    background: var(--bad-soft); border: 1px solid var(--bad-line);
+    color: var(--bad); font-size: var(--font-desc); font-weight: 500; line-height: 1.38;
+  }
+
+  /* Summary & Checklist */
+  .center-hero {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; gap: 10px; padding: 0 2px;
+  }
+  .hero-circle {
+    width: 60px; height: 60px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    background: var(--ok-soft); color: var(--ok);
+  }
+  .hero-circle.brand { background: var(--brand-soft); color: var(--brand); }
+
+  .step-preview-list {
+    width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 4px 14px; text-align: left; margin-top: 6px;
+  }
+  .sp-row {
+    display: flex; align-items: center; gap: 10px; padding: 11px 0;
+    border-bottom: 1px solid var(--line); font-size: var(--font-sub); color: var(--ink);
+  }
+  .sp-row:last-child { border-bottom: none; }
+  .sp-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--brand); flex-shrink: 0;
+  }
+
+  /* Contract Terms (17px readable body) */
+  .terms-list { display: flex; flex-direction: column; gap: 11px; margin: 4px 0 10px; }
+  .terms-item { display: flex; align-items: flex-start; gap: 10px; font-size: var(--font-body); line-height: 1.5; color: var(--ink); }
+  .terms-num {
+    width: 22px; height: 22px; border-radius: 50%; background: var(--brand-soft); color: var(--brand);
+    font-size: var(--font-cap); font-weight: 600; display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 3px;
+  }
+  .agree-row {
+    width: 100%; appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 12px;
+    padding: 11px 12px; min-height: 48px; display: flex; align-items: center; gap: 10px;
+    cursor: pointer; font-family: inherit; text-align: left; font-size: var(--font-sub); color: var(--ink); font-weight: 500;
+  }
+  .agree-row.checked { border-color: var(--brand); background: var(--brand-soft); }
+  .chk-box {
+    width: 22px; height: 22px; border-radius: 6px; border: 1.5px solid var(--line-strong);
+    background: #FFFFFF; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .agree-row.checked .chk-box { border-color: var(--brand); background: var(--brand); color: #FFFFFF; }
+
+  /* Review Summary List */
+  .rev-card-group {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+  }
+  .rev-item-btn {
+    width: 100%; appearance: none; border: none; border-bottom: 1px solid var(--line);
+    background: var(--card); padding: 11px 14px; min-height: 54px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    cursor: pointer; font-family: inherit; text-align: left;
+  }
+  .rev-item-btn:last-child { border-bottom: none; }
+  .rev-item-btn:active { background: var(--soft); }
+  .rev-k { font-size: var(--font-cap); color: var(--ink-mid); display: block; margin-bottom: 2px; }
+  .rev-v { font-size: var(--font-sub); font-weight: 600; color: var(--ink); line-height: 1.32; font-variant-numeric: tabular-nums; }
+  .rev-edit { font-size: var(--font-desc); font-weight: 600; color: var(--brand); flex-shrink: 0; }
+
+  /* Saved Info Pill Card */
+  .filled-box {
+    background: var(--ok-soft); border: 1.5px solid var(--ok-line); border-radius: 14px;
+    padding: 13px 14px; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px;
+  }
+  .filled-val { font-size: var(--font-body); font-weight: 600; color: var(--ink); line-height: 1.38; font-variant-numeric: tabular-nums; }
+  .filled-sub { font-size: var(--font-cap); color: var(--ok); font-weight: 600; margin-top: 2px; }
+
+  /* Native WeChat Bottom Sheets */
+  .wx-sys-mask {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.52);
+    overflow: hidden; overflow: clip;
+    display: flex; align-items: flex-end; justify-content: center; z-index: 40;
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 150ms var(--ease-out), visibility 0s linear 150ms;
+  }
+  .wx-sys-mask.open { visibility: visible; opacity: 1; pointer-events: auto; transition: opacity 150ms var(--ease-out), visibility 0s; }
+  .wx-native-sheet, .wx-action-sheet {
+    width: 100%; max-height: 84%; overflow-y: auto; overscroll-behavior: contain;
+    background: #FFFFFF; border-radius: 18px 18px 0 0;
+    padding: 16px 20px 24px; color: rgba(0, 0, 0, 0.9);
+  }
+  .wx-action-sheet { background: #F7F7F7; padding: 8px 0 18px; }
+  .wx-as-head { padding: 10px 20px; text-align: center; font-size: var(--font-cap); color: rgba(0, 0, 0, 0.48); background: #FFF; border-bottom: 1px solid rgba(0, 0, 0, 0.06); }
+  .wx-as-item, .wx-as-cancel {
+    appearance: none; border: none; width: 100%; background: #FFFFFF; color: rgba(0, 0, 0, 0.9);
+    font-size: var(--font-body); min-height: 52px; font-family: inherit; cursor: pointer;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  }
+  .wx-as-cancel { border-bottom: none; margin-top: 8px; font-weight: 500; }
+  .wx-auth-app { display: flex; align-items: center; gap: 8px; font-size: var(--font-desc); font-weight: 500; margin-bottom: 10px; }
+  .wx-app-dot { width: 22px; height: 22px; border-radius: 50%; background: var(--brand); color: #FFF; font-size: var(--font-cap); font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+  .wx-sheet-title { font-size: var(--font-body); font-weight: 600; margin: 0 0 10px; color: var(--ink); }
+  .wx-sheet-opt {
+    appearance: none; border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+    width: 100%; min-height: 48px; padding: 10px 14px; border-radius: 12px;
+    font-size: var(--font-sub); font-weight: 500; font-family: inherit; text-align: left;
+    display: flex; align-items: center; justify-content: space-between; cursor: pointer; margin-bottom: 8px; line-height: 1.38;
+  }
+  .wx-btn-pair { display: flex; gap: 12px; margin-top: 12px; }
+  .wx-btn-deny, .wx-btn-allow {
+    appearance: none; border: none; flex: 1; height: 46px; border-radius: 10px;
+    font-size: var(--font-body); font-weight: 600; cursor: pointer; font-family: inherit;
+  }
+  .wx-btn-deny { background: #F2F2F2; color: rgba(0, 0, 0, 0.85); }
+  .wx-btn-allow { background: var(--wx-green-btn); color: #FFFFFF; }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 30px; transform: translateX(-50%) translateY(8px);
+    background: rgba(17, 24, 39, 0.88); color: #FFF; padding: 8px 16px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; opacity: 0; pointer-events: none; white-space: nowrap; z-index: 55;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Right Reviewer Panel */
+  .reviewer {
+    width: 340px; height: min(812px, calc(100vh - 32px));
+    background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px;
+    box-shadow: 0 2px 12px rgba(17, 24, 39, 0.045); display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+  }
+  .rev-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .rev-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
+  .ver-links { display: flex; gap: 4px; flex-wrap: wrap; }
+  .v-link {
+    font-size: 11px; font-weight: 600; color: var(--brand); text-decoration: none;
+    padding: 3px 7px; border-radius: 6px; background: var(--brand-soft); border: 1px solid var(--brand-line);
+  }
+  .rev-note { margin: 0; font-size: 12px; line-height: 1.48; color: var(--ink-mid); padding: 8px 10px; border-radius: 9px; background: var(--soft); }
+  .rev-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  .rev-btn {
+    appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-mid);
+    padding: 7px 9px; border-radius: 8px; font-size: 12px; cursor: pointer; font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; text-align: left;
+  }
+  .rev-btn.active { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); font-weight: 600; }
+  .rev-sim-row { display: flex; flex-wrap: wrap; gap: 5px; }
+  .rev-sim {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink-mid);
+    padding: 5px 9px; border-radius: 7px; font-size: 11.5px; font-weight: 500; cursor: pointer; font-family: inherit;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .rev-btn:not(.active):hover, .rev-sim:hover { border-color: var(--brand); color: var(--brand); }
+    .v-link:hover { opacity: 0.85; }
+    .assist-card:hover { border-color: var(--brand); }
+  }
+  @media (max-width: 780px) {
+    .stage { flex-direction: column; height: auto; min-height: 100vh; overflow-y: auto; padding: 12px 10px 20px; }
+    .phone { width: min(375px, calc(100vw - 24px)); height: auto; min-height: 0; aspect-ratio: 375 / 812; }
+    .reviewer { width: min(375px, calc(100vw - 24px)); max-width: 100%; height: auto; max-height: none; }
+  }
+  @media (max-width: 460px) {
+    .stage { padding: 0; height: 100vh; height: 100dvh; overflow: hidden; }
+    .phone { width: 100vw; height: 100vh; height: 100dvh; min-height: 0; aspect-ratio: auto; border-radius: 0; box-shadow: none; }
+    .wx-top { padding-top: env(safe-area-inset-top, 0px); }
+    .home-bar { height: max(12px, env(safe-area-inset-bottom, 0px)); }
+    .wx-status, .wx-notch, .reviewer { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div id="phoneRoot" class="phone">
+    <header class="wx-top">
+      <div class="wx-status">
+        <span>9:41</span>
+        <div class="wx-notch" aria-hidden="true"></div>
+        <span>5G 100%</span>
+      </div>
+      <div class="wx-nav">
+        <button id="btnBack" class="wx-back hidden" type="button" onclick="goBack()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>返回</span>
+        </button>
+        <div id="navTitle" class="wx-title">开工准备</div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="20" height="10" viewBox="0 0 22 10" fill="currentColor"><circle cx="4" cy="5" r="1.6"/><circle cx="11" cy="5" r="2.1"/><circle cx="18" cy="5" r="1.6"/></svg>
+          <span class="wx-cap-div"></span>
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5.2" stroke="currentColor" stroke-width="1.3"/><circle cx="7" cy="7" r="2" fill="currentColor"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <main id="screen" class="screen" tabindex="-1"></main>
+    <div class="home-bar" aria-hidden="true"><span></span></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <!-- 微信原生手机号授权半屏窗 -->
+    <div id="wxPhoneSheet" class="wx-sys-mask" onclick="if(event.target===this) closeTopMask()">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="微信手机号授权">
+        <div class="wx-auth-app"><span class="wx-app-dot">天</span><span>无限天真</span><span style="color:rgba(0,0,0,0.5);font-weight:400;">申请使用</span></div>
+        <h2 class="wx-sheet-title">你的手机号码</h2>
+        <div style="padding:12px 14px;border-radius:10px;background:var(--bg);font-size:var(--font-body);font-weight:600;margin-bottom:8px;font-variant-numeric:tabular-nums;">138 0573 8821</div>
+        <div class="wx-btn-pair">
+          <button type="button" class="wx-btn-deny" onclick="closeTopMask()">取消</button>
+          <button type="button" class="wx-btn-allow" onclick="confirmWxPhone()">允许</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 微信原生收货地址选择半屏窗 -->
+    <div id="wxAddrSheet" class="wx-sys-mask" onclick="if(event.target===this) closeTopMask()">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="选择微信收货地址">
+        <h2 class="wx-sheet-title">选择微信收货地址</h2>
+        <button type="button" class="wx-sheet-opt" onclick="pickWxAddress('张桂芬','浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元')">
+          <span><strong>张桂芬</strong><br/>浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元</span>
+        </button>
+        <button type="button" class="wx-sheet-opt" onclick="pickWxAddress('张桂芬','浙江省杭州市余杭区仓前街道桂花城 8 幢 202 室')">
+          <span><strong>张桂芬</strong><br/>浙江省杭州市余杭区仓前街道桂花城 8 幢 202 室</span>
+        </button>
+        <button type="button" class="wx-btn-deny" style="width:100%;" onclick="closeTopMask()">取消</button>
+      </div>
+    </div>
+
+    <!-- 微信原生拍摄/相册识别 ActionSheet（身份证 / 储蓄卡免打字） -->
+    <div id="wxOcrSheet" class="wx-sys-mask" onclick="if(event.target===this) closeTopMask()">
+      <div class="wx-action-sheet" role="dialog" aria-modal="true" aria-label="拍照识别">
+        <div id="wxOcrHead" class="wx-as-head">拍照自动识别填写</div>
+        <button type="button" class="wx-as-item" onclick="confirmOcrScan()">拍摄</button>
+        <button type="button" class="wx-as-item" onclick="confirmOcrScan()">从手机相册选择</button>
+        <button type="button" class="wx-as-cancel" onclick="closeTopMask()">取消</button>
+      </div>
+    </div>
+
+    <!-- 微信原生订阅消息授权半屏窗 -->
+    <div id="wxSubSheet" class="wx-sys-mask" onclick="if(event.target===this) closeTopMask()">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="微信消息提醒">
+        <div class="wx-auth-app"><span class="wx-app-dot">天</span><span>无限天真</span><span style="color:rgba(0,0,0,0.5);font-weight:400;">申请</span></div>
+        <h2 class="wx-sheet-title">发送以下通知</h2>
+        <div style="padding:12px;border-radius:10px;background:var(--bg);display:flex;align-items:center;gap:10px;font-size:var(--font-sub);margin-bottom:8px;">
+          <span style="width:18px;height:18px;border-radius:4px;background:var(--wx-green);color:#FFF;display:inline-flex;align-items:center;justify-content:center;font-size:12px;">✓</span>
+          <span>新订单提醒、照片结果与打款通知</span>
+        </div>
+        <div class="wx-btn-pair">
+          <button type="button" class="wx-btn-deny" onclick="closeTopMask()">取消</button>
+          <button type="button" class="wx-btn-allow" onclick="confirmWxSub()">允许</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 完整合作约定 17px 适老阅读抽屉 -->
+    <div id="contractFullSheet" class="wx-sys-mask" onclick="if(event.target===this) closeTopMask()">
+      <div class="wx-native-sheet" role="dialog" aria-modal="true" aria-label="完整合作约定">
+        <h2 class="wx-sheet-title">无限天真手工合作约定</h2>
+        <div class="terms-list" style="margin:12px 0 16px;">
+          <div class="terms-item"><span class="terms-num">1</span><span>不收任何押金与会员费，按完成的合格件数足额结算手工费。</span></div>
+          <div class="terms-item"><span class="terms-num">2</span><span>新手包与后续做单用线均免费申领寄出，不从手工费里扣钱。</span></div>
+          <div class="terms-item"><span class="terms-num">3</span><span>买家签收满 7 天无售后自动计入待打款，每两周打到你本人的储蓄卡。</span></div>
+          <div class="terms-item"><span class="terms-num">4</span><span>接单 12 小时内家里有急事可免费退回，所提供的图解仅供本单钩织，不对外转发。</span></div>
+        </div>
+        <button type="button" class="screen-cta" onclick="closeTopMask()">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 评审侧边栏（手机端自动隐藏） -->
+  <aside class="reviewer" aria-label="开工引导草稿评审台">
+    <div class="rev-head">
+      <h2 class="rev-title">开工资料引导 · 草稿 v1</h2>
+      <div class="ver-links">
+        <a class="v-link" href="./weaver-funnel-prototype-v7.html">筛选v7</a>
+        <a class="v-link" href="./weaver-workbench-v10.html?s=tab_offers&onboarding=new">工作台v10</a>
+      </div>
+    </div>
+    <p class="rev-note"><strong>核心提案（一页一步免打字优先）</strong>：把考核通过后的开工准备拆成 <strong>6 步单件事</strong>（手机号 → 收货地址 → 实名身份证 → 本人储蓄卡 → 消息提醒 → 确认约定）+ 核对页直改。微信授权/拍照识别优先，手填仅作备选。</p>
+    <div id="revList" class="rev-list"></div>
+    <div class="rev-sim-row">
+      <button class="rev-sim" type="button" onclick="simPrefillAll()">快捷：一键填齐去核对</button>
+      <button class="rev-sim" type="button" onclick="simResetEmpty()">重置为空态重走</button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const SCREENS = [
+  { id: "pass_welcome",  label: "0. 考核通过恭喜页",       step: 0, title: "开工准备" },
+  { id: "step_phone",    label: "1. 联系手机号（微信一键）", step: 1, title: "填写手机号" },
+  { id: "step_addr",     label: "2. 收货与取件地址",       step: 2, title: "填写收货地址" },
+  { id: "step_identity", label: "3. 真实姓名与身份证号",   step: 3, title: "实名信息" },
+  { id: "step_bank",     label: "4. 本人收款储蓄卡",       step: 4, title: "收款储蓄卡" },
+  { id: "step_notify",   label: "5. 开启微信消息提醒",     step: 5, title: "消息提醒" },
+  { id: "step_contract", label: "6. 确认接单约定",         step: 6, title: "接单约定" },
+  { id: "step_review",   label: "7. 核对开工信息（可直改）", step: 7, title: "核对信息" },
+  { id: "ready_done",    label: "8. 开通完成（衔接工作台）", step: 8, title: "准备完成" }
+];
+
+const FLOW_ORDER = SCREENS.map((s) => s.id);
+const TOTAL_STEPS = 6;
+
+const ICO = {
+  check: (s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`,
+  wx: `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.5 4C5.3 4 2 6.8 2 10.3c0 2 1.1 3.7 2.8 4.9l-.7 2.2 2.4-1.2c.9.3 2 .4 3 .4h.5c-.2-.5-.3-1.1-.3-1.7 0-3 2.9-5.4 6.5-5.4h.7C16.2 6.4 13.1 4 9.5 4z"/><path d="M16.2 10.5c-3.1 0-5.6 2.1-5.6 4.7s2.5 4.7 5.6 4.7c.7 0 1.4-.1 2-.3l1.9 1-.5-1.8c1.3-.9 2-2.2 2-3.6 0-2.6-2.4-4.7-5.4-4.7z"/></svg>`,
+  phone: `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><line x1="10" y1="18" x2="14" y2="18"/></svg>`,
+  pin: `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s7-5.6 7-11a7 7 0 10-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>`,
+  camera: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="M8.5 6L10 3.5h4L15.5 6"/><circle cx="12" cy="13" r="3.2"/></svg>`,
+  bell: `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 10-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>`
+};
+
+const state = {
+  view: "pass_welcome",
+  returnToReview: false,
+  phone: "",
+  phoneSource: "",
+  manualPhoneOpen: false,
+  addrName: "",
+  addrFull: "",
+  manualAddrOpen: false,
+  realName: "",
+  idCardNo: "",
+  idScanned: false,
+  bankCardNo: "",
+  bankScanned: false,
+  notifyOn: false,
+  contractAgreed: false,
+  ocrTarget: "id",
+  errMsg: ""
+};
+
+const maskStack = [];
+
+function openMask(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const idx = maskStack.indexOf(id);
+  if (idx >= 0) maskStack.splice(idx, 1);
+  maskStack.push(id);
+  el.classList.add("open");
+}
+
+function closeTopMask() {
+  const topId = maskStack.pop();
+  if (!topId) return;
+  document.getElementById(topId)?.classList.remove("open");
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && maskStack.length > 0) {
+    e.preventDefault();
+    closeTopMask();
+  }
+});
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+function escHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function fmtPhone(raw) {
+  const d = String(raw || "").replace(/\D+/g, "").slice(0, 11);
+  if (d.length <= 3) return d;
+  if (d.length <= 7) return `${d.slice(0, 3)} ${d.slice(3)}`;
+  return `${d.slice(0, 3)} ${d.slice(3, 7)} ${d.slice(7)}`;
+}
+
+function fmtIdCard(raw) {
+  const c = String(raw || "").toUpperCase().replace(/[^0-9X]/g, "").slice(0, 18);
+  if (c.length <= 6) return c;
+  if (c.length <= 14) return `${c.slice(0, 6)} ${c.slice(6)}`;
+  return `${c.slice(0, 6)} ${c.slice(6, 14)} ${c.slice(14)}`;
+}
+
+function fmtBankCard(raw) {
+  const d = String(raw || "").replace(/\D+/g, "").slice(0, 19);
+  return d.replace(/(\d{4})(?=\d)/g, "$1 ");
+}
+
+function detectBankName(rawNo) {
+  const s = String(rawNo || "").replace(/\D+/g, "");
+  if (s.length < 4) return "";
+  if (s.startsWith("6228")) return "中国农业银行储蓄卡";
+  if (s.startsWith("6217") || s.startsWith("6227")) return "中国建设银行储蓄卡";
+  if (s.startsWith("6221") || s.startsWith("6210")) return "中国邮政储蓄银行卡";
+  if (s.startsWith("6222") || s.startsWith("6212")) return "中国工商银行储蓄卡";
+  if (s.startsWith("6214") || s.startsWith("6225")) return "招商银行储蓄卡";
+  if (s.startsWith("6216")) return "中国银行储蓄卡";
+  return s.length >= 12 ? "已识别银联储蓄卡" : "";
+}
+
+function maskIdCard(raw) {
+  const c = String(raw || "").replace(/\s+/g, "");
+  if (c.length < 10) return c || "未填写";
+  return `${c.slice(0, 4)} ********** ${c.slice(-4)}`;
+}
+
+function checkAdultById(raw) {
+  const c = String(raw || "").replace(/\s+/g, "").toUpperCase();
+  if (!/^\d{17}[0-9X]$/.test(c)) return { valid: false, msg: "请填写完整的 18 位身份证号" };
+  const y = Number(c.slice(6, 10));
+  const m = Number(c.slice(10, 12));
+  const d = Number(c.slice(12, 14));
+  if (y < 1945 || y > 2015 || m < 1 || m > 12 || d < 1 || d > 31) {
+    return { valid: false, msg: "身份证号里的出生日期不对，请再核对一下" };
+  }
+  const age = 2026 - y;
+  if (age < 18) return { valid: false, msg: "接单需要年满 18 周岁" };
+  return { valid: true, msg: "" };
+}
+
+function go(nextView, dir = "fwd") {
+  state.errMsg = "";
+  state.view = nextView;
+  render(dir);
+}
+
+function goBack() {
+  state.errMsg = "";
+  if (state.returnToReview && state.view !== "step_review") {
+    state.returnToReview = false;
+    state.view = "step_review";
+    render("back");
+    return;
+  }
+  const idx = FLOW_ORDER.indexOf(state.view);
+  if (idx > 0) {
+    state.view = FLOW_ORDER[idx - 1];
+    render("back");
+  }
+}
+
+function editFromReview(targetView) {
+  state.returnToReview = true;
+  go(targetView, "fwd");
+}
+
+function finishCurrentStep(defaultNext) {
+  if (state.returnToReview) {
+    state.returnToReview = false;
+    go("step_review", "back");
+    return;
+  }
+  go(defaultNext, "fwd");
+}
+
+/* Native Sheet Confirmations */
+function confirmWxPhone() {
+  closeTopMask();
+  state.phone = "13805738821";
+  state.phoneSource = "微信手机号";
+  state.manualPhoneOpen = false;
+  state.errMsg = "";
+  showToast("已获取微信手机号");
+  finishCurrentStep("step_addr");
+}
+
+function pickWxAddress(name, full) {
+  closeTopMask();
+  state.addrName = name;
+  state.addrFull = full;
+  state.manualAddrOpen = false;
+  state.errMsg = "";
+  if (!state.realName) state.realName = name;
+  showToast("已选好收货地址");
+  finishCurrentStep("step_identity");
+}
+
+function openOcr(target) {
+  state.ocrTarget = target;
+  const head = document.getElementById("wxOcrHead");
+  if (head) head.textContent = target === "id" ? "拍身份证人像面自动填写" : "拍本人储蓄卡正面自动填写";
+  openMask("wxOcrSheet");
+}
+
+function confirmOcrScan() {
+  closeTopMask();
+  state.errMsg = "";
+  if (state.ocrTarget === "id") {
+    state.realName = "张桂芬";
+    state.idCardNo = "330483197806152428";
+    state.idScanned = true;
+    showToast("已识别姓名和身份证号，请核对");
+  } else {
+    state.bankCardNo = "6228480400123456789";
+    state.bankScanned = true;
+    showToast("已识别储蓄卡号，请核对");
+  }
+  render("none");
+}
+
+function confirmWxSub() {
+  closeTopMask();
+  state.notifyOn = true;
+  showToast("已开启微信消息提醒");
+  finishCurrentStep("step_contract");
+}
+
+/* Step Validators */
+function submitPhoneStep() {
+  const digits = state.phone.replace(/\D+/g, "");
+  if (!/^1\d{10}$/.test(digits)) {
+    state.errMsg = "请填写 11 位有效手机号，或直接点上方使用微信手机号";
+    render("none");
+    return;
+  }
+  state.phone = digits;
+  finishCurrentStep("step_addr");
+}
+
+function submitAddrStep() {
+  if (state.addrFull.trim().length < 8) {
+    state.errMsg = "请填写完整的省市区、街道和门牌号";
+    render("none");
+    return;
+  }
+  finishCurrentStep("step_identity");
+}
+
+function submitIdentityStep() {
+  if (state.realName.trim().length < 2) {
+    state.errMsg = "请填写真实姓名（至少 2 个字）";
+    render("none");
+    return;
+  }
+  const chk = checkAdultById(state.idCardNo);
+  if (!chk.valid) {
+    state.errMsg = chk.msg;
+    render("none");
+    return;
+  }
+  finishCurrentStep("step_bank");
+}
+
+function submitBankStep() {
+  const digits = state.bankCardNo.replace(/\D+/g, "");
+  if (digits.length < 12 || digits.length > 19) {
+    state.errMsg = "请填写 12 到 19 位本人储蓄卡卡号";
+    render("none");
+    return;
+  }
+  state.bankCardNo = digits;
+  finishCurrentStep("step_notify");
+}
+
+function submitContractStep() {
+  if (!state.contractAgreed) {
+    state.errMsg = "请先勾选同意以上接单约定";
+    render("none");
+    return;
+  }
+  finishCurrentStep("step_review");
+}
+
+function submitAllOnboarding() {
+  if (!/^1\d{10}$/.test(state.phone.replace(/\D+/g, ""))) {
+    state.errMsg = "请先补充联系手机号";
+    render("none");
+    return;
+  }
+  if (!state.addrFull.trim()) {
+    state.errMsg = "请先补充收货与取件地址";
+    render("none");
+    return;
+  }
+  if (!checkAdultById(state.idCardNo).valid || state.realName.trim().length < 2) {
+    state.errMsg = "请先补充真实姓名与身份证号";
+    render("none");
+    return;
+  }
+  if (state.bankCardNo.replace(/\D+/g, "").length < 12) {
+    state.errMsg = "请先补充本人收款储蓄卡";
+    render("none");
+    return;
+  }
+  go("ready_done", "fwd");
+}
+
+function renderStepHeader(stepNo) {
+  const dots = Array.from({ length: TOTAL_STEPS }, (_, i) => {
+    const cls = i + 1 < stepNo ? "done" : i + 1 === stepNo ? "cur" : "";
+    return `<span class="s-dot ${cls}"></span>`;
+  }).join("");
+  return `
+    <div class="step-meta">
+      <div class="step-dots" aria-hidden="true">${dots}</div>
+      <span class="step-num">第 ${stepNo} / ${TOTAL_STEPS} 步</span>
+    </div>
+  `;
+}
+
+function syncCtaState() {
+  const btn = document.getElementById("primaryStepCta");
+  if (!btn) return;
+  let ready = true;
+  if (state.view === "step_phone") {
+    ready = /^1\d{10}$/.test(state.phone.replace(/\D+/g, ""));
+  } else if (state.view === "step_addr") {
+    ready = state.addrFull.trim().length >= 8;
+  } else if (state.view === "step_identity") {
+    ready = state.realName.trim().length >= 2 && checkAdultById(state.idCardNo).valid;
+  } else if (state.view === "step_bank") {
+    const len = state.bankCardNo.replace(/\D+/g, "").length;
+    ready = len >= 12 && len <= 19;
+  }
+  btn.classList.toggle("muted-cta", !ready);
+}
+
+function render(dir = "none") {
+  const meta = SCREENS.find((s) => s.id === state.view) || SCREENS[0];
+  document.getElementById("navTitle").textContent = meta.title;
+  document.getElementById("btnBack").classList.toggle("hidden", state.view === "pass_welcome" || state.view === "ready_done");
+
+  const scr = document.getElementById("screen");
+  const nextLabel = state.returnToReview ? "保存并返回核对" : "下一步";
+
+  if (state.view === "pass_welcome") {
+    scr.innerHTML = `
+      <div class="center-hero">
+        <div class="hero-circle">${ICO.check(28)}</div>
+        <h1 class="h1" style="margin-bottom:2px;">考核通过，可以接单啦</h1>
+        <p class="lead" style="margin-bottom:4px;">请提前准备好下面 4 样信息，填完立刻寄出免费新手包。</p>
+        <div class="step-preview-list">
+          <div class="sp-row"><span class="sp-dot" aria-hidden="true"></span><span>常用手机号（支持微信一键填）</span></div>
+          <div class="sp-row"><span class="sp-dot" aria-hidden="true"></span><span>收货与取件家庭住址</span></div>
+          <div class="sp-row"><span class="sp-dot" aria-hidden="true"></span><span>本人身份证（可拍照免打字）</span></div>
+          <div class="sp-row"><span class="sp-dot" aria-hidden="true"></span><span>本人收款储蓄卡（可拍照免打字）</span></div>
+        </div>
+      </div>
+      <div class="cta-dock">
+        <button type="button" class="screen-cta" onclick="go('step_phone','fwd')">开始准备开工</button>
+      </div>
+    `;
+  } else if (state.view === "step_phone") {
+    const hasPhone = /^1\d{10}$/.test(state.phone.replace(/\D+/g, ""));
+    if (!hasPhone && !state.manualPhoneOpen) {
+      scr.innerHTML = `
+        ${renderStepHeader(1)}
+        <div class="center-hero">
+          <div class="hero-circle brand">${ICO.phone}</div>
+          <h1 class="h1" style="margin-bottom:2px;">确认你的联系手机号</h1>
+          <p class="lead" style="margin-bottom:0;">用来接收快递员上门电话和订单提醒。</p>
+        </div>
+        <div class="cta-dock">
+          <button type="button" class="screen-cta wx-cta" onclick="openMask('wxPhoneSheet')">${ICO.wx}<span>使用微信手机号</span></button>
+          <button type="button" class="text-link-btn" style="width:100%;" onclick="state.manualPhoneOpen=true;render('none')">手动输入手机号</button>
+        </div>
+      `;
+    } else if (hasPhone && !state.manualPhoneOpen) {
+      scr.innerHTML = `
+        ${renderStepHeader(1)}
+        <h1 class="h1">确认你的联系手机号</h1>
+        <p class="lead">用来接收快递员上门电话和订单提醒。</p>
+        <div class="filled-box">
+          <div>
+            <div class="filled-val">${escHtml(fmtPhone(state.phone))}</div>
+            <div class="filled-sub">已填写${state.phoneSource ? ` · ${escHtml(state.phoneSource)}` : ""}</div>
+          </div>
+          <button type="button" class="text-link-btn brand" style="min-height:44px;padding:0 4px;" onclick="state.manualPhoneOpen=true;render('none')">更换</button>
+        </div>
+        <div class="cta-dock">
+          <button type="button" class="screen-cta" onclick="submitPhoneStep()">${nextLabel}</button>
+        </div>
+      `;
+    } else {
+      scr.innerHTML = `
+        ${renderStepHeader(1)}
+        <h1 class="h1">填写你的联系手机号</h1>
+        <p class="lead">用来接收快递员上门电话和订单提醒。</p>
+        <div class="field-stack">
+          <div>
+            <label for="phoneInput" class="field-label">常用手机号</label>
+            <input id="phoneInput" class="big-input" type="tel" inputmode="numeric" placeholder="请输入 11 位手机号" value="${escHtml(fmtPhone(state.phone))}" oninput="state.phone=this.value.replace(/\\D+/g,'').slice(0,11);state.phoneSource='手动填写';state.errMsg='';syncCtaState();" />
+          </div>
+        </div>
+        <button type="button" class="text-link-btn brand" style="width:100%;margin-top:6px;" onclick="openMask('wxPhoneSheet')">改用微信手机号一键填写 ›</button>
+        ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+        <div class="cta-dock">
+          <button id="primaryStepCta" type="button" class="screen-cta ${hasPhone ? "" : "muted-cta"}" onclick="submitPhoneStep()">${nextLabel}</button>
+        </div>
+      `;
+    }
+  } else if (state.view === "step_addr") {
+    const hasAddr = state.addrFull.trim().length >= 8;
+    if (!hasAddr && !state.manualAddrOpen) {
+      scr.innerHTML = `
+        ${renderStepHeader(2)}
+        <div class="center-hero">
+          <div class="hero-circle brand">${ICO.pin}</div>
+          <h1 class="h1" style="margin-bottom:2px;">填收货与取件地址</h1>
+          <p class="lead" style="margin-bottom:0;">用来寄免费新手包、毛线，以及快递员上门取件。</p>
+        </div>
+        <div class="cta-dock">
+          <button type="button" class="screen-cta wx-cta" onclick="openMask('wxAddrSheet')">${ICO.wx}<span>选择微信收货地址</span></button>
+          <button type="button" class="text-link-btn" style="width:100%;" onclick="state.manualAddrOpen=true;render('none')">没有微信地址？手动填写</button>
+        </div>
+      `;
+    } else if (hasAddr && !state.manualAddrOpen) {
+      scr.innerHTML = `
+        ${renderStepHeader(2)}
+        <h1 class="h1">填收货与取件地址</h1>
+        <p class="lead">用来寄免费新手包、毛线，以及快递员上门取件。</p>
+        <div class="filled-box">
+          <div style="min-width:0;flex:1;">
+            <div class="filled-val">${escHtml(state.addrFull)}</div>
+            <div class="filled-sub">已选好收货与取件地址</div>
+          </div>
+          <button type="button" class="text-link-btn brand" style="min-height:44px;padding:0 4px;" onclick="openMask('wxAddrSheet')">重选</button>
+        </div>
+        <button type="button" class="text-link-btn brand" style="width:100%;" onclick="state.manualAddrOpen=true;render('none')">手动修改门牌号 ›</button>
+        <div class="cta-dock">
+          <button type="button" class="screen-cta" onclick="submitAddrStep()">${nextLabel}</button>
+        </div>
+      `;
+    } else {
+      scr.innerHTML = `
+        ${renderStepHeader(2)}
+        <h1 class="h1">填收货与取件地址</h1>
+        <p class="lead">用来寄免费新手包、毛线，以及快递员上门取件。</p>
+        <div class="field-stack">
+          <div>
+            <label for="addrInput" class="field-label">详细家庭住址（省市区 + 街道门牌号）</label>
+            <input id="addrInput" class="big-input" type="text" placeholder="例如 浙江省嘉兴市桐乡市乌镇镇桂花新村 12 幢" value="${escHtml(state.addrFull)}" oninput="state.addrFull=this.value;state.errMsg='';syncCtaState();" />
+          </div>
+        </div>
+        <button type="button" class="text-link-btn brand" style="width:100%;margin-top:6px;" onclick="openMask('wxAddrSheet')">改用微信收货地址一键导入 ›</button>
+        ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+        <div class="cta-dock">
+          <button id="primaryStepCta" type="button" class="screen-cta ${hasAddr ? "" : "muted-cta"}" onclick="submitAddrStep()">${nextLabel}</button>
+        </div>
+      `;
+    }
+  } else if (state.view === "step_identity") {
+    const ready = state.realName.trim().length >= 2 && checkAdultById(state.idCardNo).valid;
+    scr.innerHTML = `
+      ${renderStepHeader(3)}
+      <h1 class="h1">填写真实姓名与身份证号</h1>
+      <p class="lead">仅用于核对本人身份和发放手工费，全程加密保存。</p>
+
+      <button type="button" class="assist-card ${state.idScanned ? "done" : ""}" onclick="openOcr('id')">
+        <div class="assist-left">
+          <span class="assist-ico">${state.idScanned ? ICO.check(18) : ICO.camera}</span>
+          <span class="assist-title">${state.idScanned ? "已拍照识别，可下方核对" : "拍身份证正面自动填（免打字）"}</span>
+        </div>
+        <span class="assist-act">${state.idScanned ? "重拍 ›" : "去拍照 ›"}</span>
+      </button>
+
+      <div class="field-stack">
+        <div>
+          <label for="realNameInput" class="field-label">真实姓名</label>
+          <input id="realNameInput" class="big-input" type="text" autocomplete="name" placeholder="例如 张桂芬" value="${escHtml(state.realName)}" oninput="state.realName=this.value;state.errMsg='';syncCtaState();" />
+        </div>
+        <div>
+          <label for="idCardInput" class="field-label">18 位身份证号</label>
+          <input id="idCardInput" class="big-input" type="text" autocomplete="off" placeholder="例如 330483 19780615 2428" value="${escHtml(fmtIdCard(state.idCardNo))}" oninput="state.idCardNo=this.value.toUpperCase().replace(/[^0-9X]/g,'').slice(0,18);state.errMsg='';syncCtaState();" />
+        </div>
+      </div>
+
+      ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+
+      <div class="cta-dock">
+        <button id="primaryStepCta" type="button" class="screen-cta ${ready ? "" : "muted-cta"}" onclick="submitIdentityStep()">${nextLabel}</button>
+      </div>
+    `;
+  } else if (state.view === "step_bank") {
+    const digits = state.bankCardNo.replace(/\D+/g, "");
+    const ready = digits.length >= 12 && digits.length <= 19;
+    const detected = detectBankName(digits);
+    const holderName = state.realName.trim() || "本人";
+    scr.innerHTML = `
+      ${renderStepHeader(4)}
+      <h1 class="h1">绑定本人收款储蓄卡</h1>
+      <p class="lead">手工费每两周自动打入这张卡，仅支持本人储蓄卡（不支持信用卡）。</p>
+
+      <button type="button" class="assist-card ${state.bankScanned ? "done" : ""}" onclick="openOcr('bank')">
+        <div class="assist-left">
+          <span class="assist-ico">${state.bankScanned ? ICO.check(18) : ICO.camera}</span>
+          <span class="assist-title">${state.bankScanned ? "已拍照识别卡号，可下方核对" : "拍储蓄卡自动填卡号（免打字）"}</span>
+        </div>
+        <span class="assist-act">${state.bankScanned ? "重拍 ›" : "去拍照 ›"}</span>
+      </button>
+
+      <div class="field-stack">
+        <div>
+          <label class="field-label">持卡人姓名（需与身份证一致）</label>
+          <input class="big-input" type="text" readonly value="${escHtml(holderName)}" />
+        </div>
+        <div>
+          <label for="bankCardInput" class="field-label">储蓄卡卡号</label>
+          <input id="bankCardInput" class="big-input" type="tel" inputmode="numeric" placeholder="例如 6228 4804 0012 3456 789" value="${escHtml(fmtBankCard(state.bankCardNo))}" oninput="state.bankCardNo=this.value.replace(/\\D+/g,'').slice(0,19);state.errMsg='';const h=document.getElementById('bankHint');if(h)h.textContent=detectBankName(state.bankCardNo);syncCtaState();" />
+          <div id="bankHint" class="bin-hint">${escHtml(detected)}</div>
+        </div>
+      </div>
+
+      ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+
+      <div class="cta-dock">
+        <button id="primaryStepCta" type="button" class="screen-cta ${ready ? "" : "muted-cta"}" onclick="submitBankStep()">${nextLabel}</button>
+      </div>
+    `;
+  } else if (state.view === "step_notify") {
+    scr.innerHTML = `
+      ${renderStepHeader(5)}
+      <div class="center-hero">
+        <div class="hero-circle brand">${ICO.bell}</div>
+        <h1 class="h1" style="margin-bottom:2px;">开启新单和打款提醒</h1>
+        <p class="lead" style="margin-bottom:6px;">有适合你的新单、照片看完或手工费打款时，微信会第一时间通知你。</p>
+        ${state.notifyOn ? `<span class="badge-pill ok">${ICO.check(13)}<span>已开启微信消息提醒</span></span>` : ""}
+      </div>
+      <div class="cta-dock">
+        ${state.notifyOn
+          ? `<button type="button" class="screen-cta" onclick="finishCurrentStep('step_contract')">${nextLabel}</button>`
+          : `<button type="button" class="screen-cta wx-cta" onclick="openMask('wxSubSheet')">${ICO.wx}<span>开启消息提醒</span></button>
+             <button type="button" class="text-link-btn" style="width:100%;" onclick="finishCurrentStep('step_contract')">先跳过，以后再开</button>`}
+      </div>
+    `;
+  } else if (state.view === "step_contract") {
+    scr.innerHTML = `
+      ${renderStepHeader(6)}
+      <h1 class="h1">确认接单约定</h1>
+      <div class="l1-card" style="padding:14px 16px 10px;margin-bottom:10px;">
+        <div class="terms-list">
+          <div class="terms-item"><span class="terms-num">1</span><span>不收押金，手工费按件足额打到你本人的储蓄卡。</span></div>
+          <div class="terms-item"><span class="terms-num">2</span><span>免费领新手包和做单毛线，不从手工费里扣钱。</span></div>
+          <div class="terms-item"><span class="terms-num">3</span><span>接单 12 小时内家里有急事，点一下就能免费退回。</span></div>
+        </div>
+        <button type="button" class="text-link-btn brand" style="padding:0;justify-content:flex-start;" onclick="openMask('contractFullSheet')">查看完整合作约定 ›</button>
+      </div>
+
+      <button type="button" role="checkbox" aria-checked="${state.contractAgreed}" class="agree-row ${state.contractAgreed ? "checked" : ""}" onclick="state.contractAgreed=!state.contractAgreed;state.errMsg='';render('none')">
+        <span class="chk-box" aria-hidden="true">${state.contractAgreed ? ICO.check(14) : ""}</span>
+        <span>我已年满 18 周岁，同意以上接单约定</span>
+      </button>
+
+      ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+
+      <div class="cta-dock">
+        <button type="button" class="screen-cta ${state.contractAgreed ? "" : "muted-cta"}" onclick="submitContractStep()">${state.returnToReview ? "保存并返回核对" : "下一步，核对开工信息"}</button>
+      </div>
+    `;
+  } else if (state.view === "step_review") {
+    const bankLabel = detectBankName(state.bankCardNo) || "储蓄卡";
+    const bankTail = state.bankCardNo.replace(/\D+/g, "").slice(-4);
+    scr.innerHTML = `
+      <h1 class="h1">核对开工信息</h1>
+      <p class="lead" style="margin-bottom:10px;">点任意一行可直接修改，确认后立即寄出免费新手包。</p>
+
+      <div class="rev-card-group">
+        <button type="button" class="rev-item-btn" onclick="editFromReview('step_phone')">
+          <div style="min-width:0;flex:1;">
+            <span class="rev-k">联系手机号</span>
+            <span class="rev-v">${escHtml(state.phone ? fmtPhone(state.phone) : "未填写")}</span>
+          </div>
+          <span class="rev-edit">修改 ›</span>
+        </button>
+        <button type="button" class="rev-item-btn" onclick="editFromReview('step_addr')">
+          <div style="min-width:0;flex:1;">
+            <span class="rev-k">收货与取件地址</span>
+            <span class="rev-v">${escHtml(state.addrFull || "未填写")}</span>
+          </div>
+          <span class="rev-edit">修改 ›</span>
+        </button>
+        <button type="button" class="rev-item-btn" onclick="editFromReview('step_identity')">
+          <div style="min-width:0;flex:1;">
+            <span class="rev-k">实名信息</span>
+            <span class="rev-v">${escHtml(state.realName || "未填写")} · ${escHtml(maskIdCard(state.idCardNo))}</span>
+          </div>
+          <span class="rev-edit">修改 ›</span>
+        </button>
+        <button type="button" class="rev-item-btn" onclick="editFromReview('step_bank')">
+          <div style="min-width:0;flex:1;">
+            <span class="rev-k">收款储蓄卡</span>
+            <span class="rev-v">${bankTail ? `${escHtml(bankLabel)}（尾号 ${escHtml(bankTail)}）` : "未填写"}</span>
+          </div>
+          <span class="rev-edit">修改 ›</span>
+        </button>
+        <button type="button" class="rev-item-btn" onclick="editFromReview('step_notify')">
+          <div style="min-width:0;flex:1;">
+            <span class="rev-k">微信消息提醒</span>
+            <span class="rev-v">${state.notifyOn ? "已开启" : "未开启（可随时开启）"}</span>
+          </div>
+          <span class="rev-edit">${state.notifyOn ? "查看 ›" : "去开启 ›"}</span>
+        </button>
+      </div>
+
+      ${state.errMsg ? `<div class="inline-err" role="alert">${escHtml(state.errMsg)}</div>` : ""}
+
+      <div class="cta-dock">
+        <button type="button" class="screen-cta" onclick="submitAllOnboarding()">确认开通并寄出新手包</button>
+      </div>
+    `;
+  } else {
+    scr.innerHTML = `
+      <div class="center-hero">
+        <div class="hero-circle">${ICO.check(28)}</div>
+        <h1 class="h1" style="margin-bottom:2px;">开工准备完成啦</h1>
+        <p class="lead" style="margin-bottom:8px;">你的接单资格已正式开通，现在就能看新单。</p>
+        <div class="calm-card" style="text-align:left;display:flex;flex-direction:column;gap:8px;font-size:var(--font-sub);">
+          <div><strong>免费新手包已安排寄出</strong></div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.45;">内含纸卡片、包装袋和封条，寄到 ${escHtml(state.addrFull || "你的收货地址")}。收到前可先用白纸和直尺接首单。</div>
+        </div>
+      </div>
+      <div class="cta-dock">
+        <button type="button" class="screen-cta" onclick="window.location.href='./weaver-workbench-v10.html?s=tab_offers&onboarding=new'">进入接单工作台</button>
+      </div>
+    `;
+  }
+
+  const sf = dir === "fwd" ? "dir-fwd" : dir === "back" ? "dir-back" : "";
+  scr.classList.remove("dir-fwd", "dir-back");
+  if (sf) { void scr.offsetWidth; scr.classList.add(sf); }
+  renderReviewer();
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set("s", state.view);
+    history.replaceState(null, "", u.toString());
+  } catch (_) {}
+}
+
+function renderReviewer() {
+  document.getElementById("revList").innerHTML = SCREENS.map((s) => `
+    <button type="button" class="rev-btn ${state.view === s.id ? "active" : ""}" onclick="switchScreenFromRev('${s.id}')">
+      <span>${s.label}</span>
+    </button>
+  `).join("");
+}
+
+function switchScreenFromRev(id) {
+  while (maskStack.length > 0) closeTopMask();
+  state.returnToReview = false;
+  state.errMsg = "";
+  state.view = id;
+  render("none");
+}
+
+/* Reviewer Simulators */
+function simPrefillAll() {
+  state.phone = "13805738821";
+  state.phoneSource = "微信手机号";
+  state.addrName = "张桂芬";
+  state.addrFull = "浙江省嘉兴市桐乡市乌镇镇植材路桂花新村 12 幢 1 单元";
+  state.realName = "张桂芬";
+  state.idCardNo = "330483197806152428";
+  state.idScanned = true;
+  state.bankCardNo = "6228480400123456789";
+  state.bankScanned = true;
+  state.notifyOn = true;
+  state.contractAgreed = true;
+  state.returnToReview = false;
+  state.errMsg = "";
+  state.view = "step_review";
+  render("none");
+}
+
+function simResetEmpty() {
+  state.phone = "";
+  state.phoneSource = "";
+  state.manualPhoneOpen = false;
+  state.addrName = "";
+  state.addrFull = "";
+  state.manualAddrOpen = false;
+  state.realName = "";
+  state.idCardNo = "";
+  state.idScanned = false;
+  state.bankCardNo = "";
+  state.bankScanned = false;
+  state.notifyOn = false;
+  state.contractAgreed = false;
+  state.returnToReview = false;
+  state.errMsg = "";
+  state.view = "pass_welcome";
+  render("none");
+}
+
+(function init() {
+  try {
+    const s = new URLSearchParams(window.location.search).get("s");
+    if (s && SCREENS.some((x) => x.id === s)) state.view = s;
+  } catch (_) {}
+  render("none");
+})();
+</script>
+</body>
+</html>

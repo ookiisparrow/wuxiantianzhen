@@ -27,15 +27,21 @@ Page({
     try {
       const data = await callWeaverCloud("weaver.dashboard");
       const addr = data?.defaultAddress;
+      const user = data?.user || {};
       if (addr) {
         this.setData({
           addressId: addr._id || "",
-          contactName: addr.contactName || "",
-          contactPhone: addr.contactPhone || "",
+          contactName: addr.contactName || user.realName || "",
+          contactPhone: addr.contactPhone || user.phone || "",
           province: addr.province || "浙江省",
           city: addr.city || "杭州市",
           district: addr.district || "西湖区",
           detail: addr.detail || "",
+        });
+      } else {
+        this.setData({
+          contactName: this.data.contactName || user.realName || "",
+          contactPhone: this.data.contactPhone || user.phone || "",
         });
       }
     } catch {
