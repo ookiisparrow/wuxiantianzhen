@@ -1,0 +1,58 @@
+<view class="inc-page">
+  <!-- 深靛蓝收入主卡（1:1 复刻 v10-tab-income） -->
+  <view class="hero-card">
+    <text class="hero-label">待打款手工费（每两周自动打款）</text>
+    <text class="hero-amount">¥{{payableYuan}}</text>
+    <view class="hero-divider"></view>
+    <view class="hero-grid">
+      <view class="hero-col">
+        <text class="hero-sub-label">签收核对中（满 7 天入账）</text>
+        <text class="hero-sub-val">¥{{pendingConfirmYuan}}</text>
+      </view>
+      <view class="hero-col">
+        <text class="hero-sub-label">这个月已赚手工费</text>
+        <text class="hero-sub-val">¥{{monthEarnedYuan}}</text>
+      </view>
+    </view>
+  </view>
+
+  <!-- 储蓄卡状态条（未绑卡暖黄强提示，已绑卡干净展示） -->
+  <view class="bank-banner {{hasBankCard ? 'bank-bound' : 'bank-warn'}}" bindtap="onOpenBankCard">
+    <view class="bank-left">
+      <text class="bank-title" wx:if="{{!hasBankCard}}">还没绑收款储蓄卡</text>
+      <text class="bank-title" wx:else>{{bankName}} {{bankCardMasked}}</text>
+      <text class="bank-sub">
+        {{hasBankCard ? '已绑定本人储蓄卡，到打款日自动入账' : '绑好本人储蓄卡后，到打款日自动入账'}}
+      </text>
+    </view>
+    <text class="bank-act {{hasBankCard ? 'act-bound' : 'act-warn'}}">{{hasBankCard ? '更换 ›' : '去绑定 ›'}}</text>
+  </view>
+
+  <!-- 最近收入明细 -->
+  <text class="sec-label">最近收入明细</text>
+  <view class="entries-card">
+    <view class="entry-row" wx:for="{{entries}}" wx:key="packageId">
+      <view class="entry-left">
+        <text class="entry-title">{{item.title}} · {{item.qty}} 件</text>
+        <text class="entry-sub">{{item.subText}}</text>
+      </view>
+      <text class="entry-val">+¥{{item.craftYuanShort}}</text>
+    </view>
+    <view class="entry-empty" wx:if="{{entries.length === 0}}">
+      <text class="t-desc">签收满 7 天的订单手工费会显示在这里。</text>
+    </view>
+  </view>
+
+  <!-- 底部收货地址与客服帮忙入口 -->
+  <view class="footer-links">
+    <view class="footer-row" bindtap="onOpenAddress">
+      <text class="t-desc">收货与取件地址</text>
+      <text class="footer-act">{{defaultAddrSummary || '去填写'}} ›</text>
+    </view>
+    <view class="footer-divider"></view>
+    <view class="footer-row" bindtap="onOpenTickets">
+      <text class="t-desc">遇到少线、图解或快递问题？</text>
+      <text class="footer-act">找客服帮忙 ›</text>
+    </view>
+  </view>
+</view>

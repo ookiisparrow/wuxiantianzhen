@@ -12,6 +12,7 @@ import {
   asFen,
   type AddressDoc,
   type BagStickerDoc,
+  type DispatchOfferDoc,
   type OrderPackageDoc,
   type PackageItemSnapshot,
   type PatternDoc,
@@ -27,6 +28,7 @@ import {
 import {
   accrueSettledPackage,
   bagStickerId,
+  dispatchOfferId,
   encryptBankCard,
   recruitFunnelId,
   submitWeeklyYarnClaim,
@@ -88,34 +90,33 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     updatedAt: now,
   });
 
-  const yarns: YarnCatalogDoc[] = [
-    {
-      _id: "YARN-WHITE-01",
-      name: "奶白4股棉",
-      brand: "江南线厂",
-      itemType: "yarn",
-      isBase12: true,
-      isMaterialPack: false,
-      unitWeightG: 50,
-      unitCostFen: asFen(400),
-      supplierId: "SUP_JZH_01",
-      supplierSkuCode: "JZH-4P-001",
-      status: "active",
-    },
-    {
-      _id: "YARN-PINK-02",
-      name: "樱花粉4股棉",
-      brand: "江南线厂",
-      itemType: "yarn",
-      isBase12: true,
-      isMaterialPack: false,
-      unitWeightG: 50,
-      unitCostFen: asFen(420),
-      supplierId: "SUP_JZH_01",
-      supplierSkuCode: "JZH-4P-002",
-      status: "active",
-    },
+  const baseColorSpecs: Array<[string, string, string, number]> = [
+    ["YARN-WHITE-01", "奶白", "JZH-4P-001", 400],
+    ["YARN-PINK-02", "粉色", "JZH-4P-002", 420],
+    ["YARN-CREAM-03", "米黄", "JZH-4P-003", 400],
+    ["YARN-TAN-04", "浅棕", "JZH-4P-004", 400],
+    ["YARN-RED-05", "大红", "JZH-4P-005", 420],
+    ["YARN-YELLOW-06", "鹅黄", "JZH-4P-006", 400],
+    ["YARN-GREEN-07", "浅绿", "JZH-4P-007", 400],
+    ["YARN-BLUE-08", "浅蓝", "JZH-4P-008", 400],
+    ["YARN-PURPLE-09", "浅紫", "JZH-4P-009", 400],
+    ["YARN-GRAY-10", "浅灰", "JZH-4P-010", 400],
+    ["YARN-BROWN-11", "深棕", "JZH-4P-011", 400],
+    ["YARN-BLACK-12", "黑色", "JZH-4P-012", 400],
   ];
+  const yarns: YarnCatalogDoc[] = baseColorSpecs.map(([id, name, sku, cost]) => ({
+    _id: id,
+    name,
+    brand: "江南线厂",
+    itemType: "yarn",
+    isBase12: true,
+    isMaterialPack: false,
+    unitWeightG: 50,
+    unitCostFen: asFen(cost),
+    supplierId: "SUP_JZH_01",
+    supplierSkuCode: sku,
+    status: "active",
+  }));
   for (const y of yarns) await db.put(COLLECTIONS.YARN_CATALOG, y);
 
   const patterns: PatternDoc[] = [
@@ -476,6 +477,25 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     },
   ];
 
+  const papaSnap: PackageItemSnapshot[] = [
+    {
+      skuCode: "TZ-PAPA-01",
+      skuName: "天真宝宝·papa 桌面摆件",
+      qty: 1,
+      standardMin: 110,
+      yarnBomSnapshot: [
+        { yarnCode: "YARN-WHITE-01", consumedG: 16 },
+        { yarnCode: "YARN-TAN-04", consumedG: 14 },
+        { yarnCode: "YARN-PINK-02", consumedG: 12 },
+      ],
+      materialCostFen: asFen(231),
+      craftFeeFen: asFen(3200),
+      yarnPoolAccrualFen: asFen(350),
+      weaverShipShareFen: asFen(300),
+      saleType: "made_to_order",
+    },
+  ];
+
   const pkgBase = {
     itemsSnapshot: sasaSnap,
     totalMin: 90,
@@ -486,6 +506,41 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   } satisfies Partial<OrderPackageDoc>;
 
   const packages: OrderPackageDoc[] = [
+    {
+      ...pkgBase,
+      _id: "pkg_offer_demo_01",
+      channel: "mp_wechat",
+      poolTarget: "mp",
+      orderIds: ["ord_offer_demo_01"],
+      externalOrderIds: [],
+      buyerUserId: SEED.buyer.userId,
+      buyerProvince: "浙江省",
+      buyerCity: "杭州市",
+      itemsSnapshot: papaSnap,
+      totalMin: 110,
+      status: "offered",
+      assignedWeaverId: SEED.weaverLive.userId,
+      dispatchableAt: now - 20 * 60_000,
+      dueAt: now + 4 * DAY_MS,
+      version: 2,
+    },
+    {
+      ...pkgBase,
+      _id: "pkg_offer_demo_02",
+      channel: "mp_wechat",
+      poolTarget: "mp",
+      orderIds: ["ord_offer_demo_02"],
+      externalOrderIds: [],
+      buyerUserId: SEED.buyer.userId,
+      buyerProvince: "上海市",
+      buyerCity: "上海市",
+      isReadyStockReuse: true,
+      status: "offered",
+      assignedWeaverId: SEED.weaverLive.userId,
+      dispatchableAt: now - 10 * 60_000,
+      dueAt: now + DAY_MS,
+      version: 2,
+    },
     {
       ...pkgBase,
       _id: SEED.packages.making,
@@ -503,6 +558,26 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       acceptedAt: now - 2 * HOUR_MS,
       lastProgressAt: now - HOUR_MS,
       dueAt: now + 3 * DAY_MS,
+      version: 2,
+    },
+    {
+      ...pkgBase,
+      _id: "pkg_queue_demo_02",
+      channel: "douyin_online",
+      poolTarget: "live",
+      orderIds: ["ord_queue_demo_02"],
+      externalOrderIds: ["DY_QUEUE_DEMO_02"],
+      buyerProvince: "江苏省",
+      buyerCity: "苏州市",
+      itemsSnapshot: papaSnap,
+      totalMin: 110,
+      status: "making",
+      assignedWeaverId: SEED.weaverLive.userId,
+      queueSeq: 2,
+      dispatchableAt: now - 2 * HOUR_MS,
+      acceptedAt: now - HOUR_MS,
+      lastProgressAt: now - HOUR_MS,
+      dueAt: now + 5 * DAY_MS,
       version: 2,
     },
     {
@@ -581,6 +656,34 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     },
   ];
   for (const p of packages) await db.put(COLLECTIONS.ORDER_PACKAGES, p);
+
+  const seedOffers: DispatchOfferDoc[] = [
+    {
+      _id: dispatchOfferId("pkg_offer_demo_01", 1),
+      packageId: "pkg_offer_demo_01",
+      attemptNo: 1,
+      weaverId: SEED.weaverLive.userId,
+      matchTier: "same_province",
+      status: "pending",
+      offeredAt: now - 18 * 60_000,
+      expireAt: now + 42 * 60_000,
+      yarnAvailabilityConfirmed: false,
+      version: 1,
+    },
+    {
+      _id: dispatchOfferId("pkg_offer_demo_02", 1),
+      packageId: "pkg_offer_demo_02",
+      attemptNo: 1,
+      weaverId: SEED.weaverLive.userId,
+      matchTier: "stock",
+      status: "pending",
+      offeredAt: now - 5 * 60_000,
+      expireAt: now + 55 * 60_000,
+      yarnAvailabilityConfirmed: false,
+      version: 1,
+    },
+  ];
+  for (const off of seedOffers) await db.put(COLLECTIONS.DISPATCH_OFFERS, off);
 
   const reviews: PhotoReviewDoc[] = [
     {

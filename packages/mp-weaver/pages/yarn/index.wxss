@@ -6,131 +6,165 @@
   background: #f5f6f8;
 }
 
-.yarn-head {
+.yarn-top {
   flex-shrink: 0;
-  padding: 24rpx 24rpx 18rpx;
-  background: #ffffff;
-  border-bottom: 1rpx solid rgba(17, 24, 39, 0.08);
-}
-
-.addr-bar {
-  margin-top: 16rpx;
-  min-height: 76rpx;
-  padding: 12rpx 20rpx;
-  border-radius: 16rpx;
+  padding: 16rpx 24rpx 14rpx;
   background: #f5f6f8;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16rpx;
 }
 
-.addr-text {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.quota-box {
+  padding: 22rpx 28rpx;
+  border-radius: 24rpx;
+  background: #ffffff;
+  border: 3rpx solid #293b63;
 }
 
-.addr-act {
-  color: #293b63;
-  font-weight: 500;
-  flex-shrink: 0;
+.quota-text {
+  font-size: 38rpx;
+  font-weight: 600;
+  color: rgba(17, 24, 39, 0.94);
+  font-variant-numeric: tabular-nums;
 }
 
 .yarn-scroll {
   flex: 1;
   min-height: 0;
+  padding-bottom: 16rpx;
 }
 
 .inline-pad {
-  margin: 16rpx 24rpx 0;
+  margin: 0 24rpx 16rpx;
 }
 
-.color-card {
-  padding-top: 8rpx;
-  padding-bottom: 8rpx;
-}
-
-.color-row {
+.group-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 112rpx;
-  padding: 12rpx 0;
-  border-bottom: 1rpx solid rgba(17, 24, 39, 0.07);
+  padding: 16rpx 28rpx 12rpx;
 }
 
-.color-row:last-child {
-  border-bottom: none;
+.group-title {
+  font-size: 26rpx;
+  font-weight: 500;
+  color: rgba(17, 24, 39, 0.62);
 }
 
-.color-left {
+.group-count {
+  font-size: 24rpx;
+  color: rgba(17, 24, 39, 0.48);
+}
+
+.yarn-row-card {
+  margin: 0 24rpx 14rpx;
+  padding: 16rpx 20rpx 16rpx 24rpx;
+  background: #ffffff;
+  border-radius: 24rpx;
+  border: 1rpx solid rgba(17, 24, 39, 0.07);
   display: flex;
   align-items: center;
-  gap: 20rpx;
+  justify-content: space-between;
+}
+
+.row-left {
+  display: flex;
+  align-items: center;
+  gap: 18rpx;
+  flex: 1;
+  min-width: 0;
 }
 
 .swatch {
-  width: 56rpx;
-  height: 56rpx;
+  width: 48rpx;
+  height: 48rpx;
   border-radius: 50%;
   border: 2rpx solid rgba(17, 24, 39, 0.14);
   flex-shrink: 0;
 }
 
+.yarn-name {
+  font-size: 34rpx;
+  font-weight: 600;
+  color: rgba(17, 24, 39, 0.92);
+}
+
+.use-pill {
+  padding: 4rpx 14rpx;
+  border-radius: 10rpx;
+  background: #f0f3f9;
+  color: #293b63;
+  font-size: 22rpx;
+  font-weight: 500;
+}
+
 .stepper {
   display: flex;
   align-items: center;
-  gap: 16rpx;
+  gap: 12rpx;
 }
 
-.step-btn {
+.sq-btn {
   width: 88rpx;
   height: 88rpx;
   min-height: 88rpx;
   padding: 0;
   margin: 0;
-  border-radius: 50%;
-  background: #eef0f4;
+  border-radius: 20rpx;
+  background: #f0f3f9;
   color: #293b63;
   font-size: 40rpx;
-  font-weight: 600;
+  font-weight: 500;
   display: flex;
   align-items: center;
   justify-content: center;
+  border: 1rpx solid #dde4f0;
+}
+
+.sq-btn::after {
   border: none;
 }
 
-.step-btn::after {
-  border: none;
-}
-
-.step-add {
-  background: #293b63;
-  color: #ffffff;
-}
-
-.step-num {
-  min-width: 44rpx;
+.sq-num {
+  min-width: 40rpx;
   text-align: center;
   font-size: 34rpx;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
-.empty-yarn {
-  padding: 36rpx 0;
-  text-align: center;
+.addr-row-card {
+  margin: 18rpx 24rpx 16rpx;
+  padding: 22rpx 24rpx;
+  background: #ffffff;
+  border-radius: 20rpx;
+  border: 1rpx solid rgba(17, 24, 39, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16rpx;
+}
+
+.addr-main {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addr-edit {
+  font-size: 28rpx;
+  font-weight: 600;
+  color: #293b63;
+  flex-shrink: 0;
 }
 
 .claims-wrap {
   padding-bottom: 24rpx;
 }
 
-.claims-title {
-  display: block;
-  padding: 8rpx 28rpx 0;
+.claim-card {
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 22rpx 24rpx;
 }
 
 .block-sm {
@@ -139,20 +173,32 @@
 }
 
 .block-mt {
-  margin-top: 20rpx;
+  margin-top: 18rpx;
 }
 
-/* 三段式绿色进度主按钮 */
+.yarn-cta-wrap {
+  background: #f5f6f8;
+  border-top: 1rpx solid rgba(17, 24, 39, 0.06);
+}
+
 .progress-cta {
   position: relative;
   width: 100%;
   min-height: 96rpx;
   border-radius: 24rpx;
-  background: #293b63;
+  background: #dde3ee;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.cta-part {
+  background: #293b63;
+}
+
+.cta-ready {
+  background: #148048;
 }
 
 .progress-fill {
@@ -172,4 +218,8 @@
   color: #ffffff;
   padding: 0 24rpx;
   text-align: center;
+}
+
+.label-idle {
+  color: #293b63;
 }

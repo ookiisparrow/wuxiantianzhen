@@ -71,13 +71,34 @@ test("Admin API client integrates end-to-end with CloudBase router JWT & error c
 });
 
 test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s Blind Review & P0 copy rules", () => {
-  // 1. Verify all registered pages in mp-weaver/app.json exist
+  // 1. Verify all registered pages in mp-weaver/app.json exist (1:1 v10 4-tab layout + 11 pages + native icons & photo guides)
   const weaverAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-weaver/app.json"), "utf8"),
-  ) as { pages: string[]; window?: { backgroundColor?: string }; tabBar?: { selectedColor?: string } };
-  assert.equal(weaverAppJson.pages.length, 7);
+  ) as {
+    pages: string[];
+    window?: { backgroundColor?: string };
+    tabBar?: {
+      selectedColor?: string;
+      list?: Array<{ pagePath: string; text: string; iconPath?: string; selectedIconPath?: string }>;
+    };
+  };
+  assert.equal(weaverAppJson.pages.length, 11);
   assert.equal(weaverAppJson.window?.backgroundColor, "#F5F6F8");
   assert.equal(weaverAppJson.tabBar?.selectedColor, "#293B63");
+  assert.equal(weaverAppJson.tabBar?.list?.length, 4);
+  for (const tab of weaverAppJson.tabBar?.list ?? []) {
+    assert.ok(tab.iconPath && fs.existsSync(path.join(ROOT, "packages/mp-weaver", tab.iconPath)), `Missing tab icon: ${tab.iconPath}`);
+    assert.ok(
+      tab.selectedIconPath && fs.existsSync(path.join(ROOT, "packages/mp-weaver", tab.selectedIconPath)),
+      `Missing tab selected icon: ${tab.selectedIconPath}`,
+    );
+  }
+  for (const guide of ["front-ok.png", "front-bad.png", "side-ok.png", "side-bad.png"]) {
+    assert.ok(
+      fs.existsSync(path.join(ROOT, "packages/mp-weaver/assets/guides", guide)),
+      `Missing photo comparison guide: ${guide}`,
+    );
+  }
   for (const pg of weaverAppJson.pages) {
     for (const ext of [".ts", ".wxml", ".wxss", ".json"]) {
       assert.ok(
@@ -100,6 +121,8 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
   const weaverFiles: string[] = [
     path.join(ROOT, "packages/mp-weaver/app.json"),
     path.join(ROOT, "packages/mp-weaver/app.wxss"),
+    path.join(ROOT, "packages/mp-weaver/utils/cloud.ts"),
+    path.join(ROOT, "packages/mp-weaver/utils/format.ts"),
     ...weaverAppJson.pages.flatMap((pg) => [".wxml", ".ts", ".json"].map((ext) => path.join(ROOT, "packages/mp-weaver", `${pg}${ext}`))),
   ];
   for (const absFile of weaverFiles) {
@@ -295,6 +318,10 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   (globalThis as any).getApp = () => ({ globalData: sharedGlobalData });
   (globalThis as any).wx = {
     showToast() {},
+    navigateBack() {},
+    navigateTo() {},
+    setTabBarBadge() {},
+    removeTabBarBadge() {},
     switchTab(opts: any) {
       lastSwitchedTab = opts?.url || "";
     },
@@ -314,7 +341,15 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     cloud: {
       async callFunction({ data }: any) {
         const result = await dispatchCloudAction(
-          { db, ports, app: data.app, openid: activeOpenid, adminJwtSecret: SECRET, nowUtcMs: now },
+          {
+            db,
+            ports,
+            app: data.app,
+            openid: activeOpenid,
+            adminJwtSecret: SECRET,
+            bankCryptoSecret: "wxtz-r18-bank-card-encryption-key-32b",
+            nowUtcMs: now,
+          },
           data.action,
           data.payload,
         );
@@ -471,6 +506,54 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   assert.equal(tktPage.data.inlineError, "");
   assert.equal(tktPage.data.tickets.length, 1);
   assert.equal(tktPage.data.tickets[0].content, "第 3 圈针数需要确认");
+
+  // 6. v10 4-tab parity pages: bank-card BIN detection & save -> income dashboard hydration -> work & offer-detail pages
+  loadingKey = "bank-card";
+  await importMp("../../../mp-weaver/pages/bank-card/index.ts");
+  const bankPage = {
+    ...pages["bank-card"],
+    data: structuredClone(pages["bank-card"].data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await bankPage.onSaveBankCard(); // empty -> inline error
+  assert.ok(bankPage.data.inlineError.length > 0);
+  bankPage.onFieldInput({ currentTarget: { dataset: { field: "realName" } }, detail: { value: "林阿姨" } });
+  bankPage.onFieldInput({ currentTarget: { dataset: { field: "bankCardNo" } }, detail: { value: "6214830012345678" } });
+  assert.equal(bankPage.data.bankName, "招商银行");
+  await bankPage.onSaveBankCard();
+  assert.equal(bankPage.data.inlineError, "");
+
+  loadingKey = "income";
+  await importMp("../../../mp-weaver/pages/income/index.ts");
+  const incPage = {
+    ...pages.income,
+    data: structuredClone(pages.income.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await incPage.loadIncome();
+  assert.equal(incPage.data.hasBankCard, true);
+  assert.equal(incPage.data.bankName, "招商银行");
+  assert.equal(incPage.data.payableYuan, "168.00");
+
+  loadingKey = "work";
+  await importMp("../../../mp-weaver/pages/work/index.ts");
+  const workPage = {
+    ...pages.work,
+    data: structuredClone(pages.work.data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  await workPage.loadWork();
+  assert.equal(workPage.data.acceptingOrders, true);
+
+  loadingKey = "offer-detail";
+  await importMp("../../../mp-weaver/pages/offer-detail/index.ts");
+  const offerDetailPage = {
+    ...pages["offer-detail"],
+    data: structuredClone(pages["offer-detail"].data),
+    setData(p: any) { Object.assign(this.data, p); },
+  };
+  offerDetailPage.onToggleGuarantee();
+  assert.equal(offerDetailPage.data.showGuarantee, true);
 });
 
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {

@@ -1,60 +1,73 @@
 <view class="pat-screen {{darkMode ? 'theme-dark' : 'theme-light'}}">
-  <!-- 防外传斜向水印 -->
-  <view class="wm-layer" pointer-events="none">
+  <view class="wm-layer">
     <text class="wm-item" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text>
   </view>
 
-  <!-- 顶部栏：右侧严格预留 >= 240rpx 画中画浮窗安全区，控件仅居左 -->
+  <!-- 顶部左侧双工具胶囊（右侧严格留给画中画浮窗，1:1 对齐 v10） -->
   <view class="pat-top">
-    <view class="pat-top-left">
-      <text class="part-pill">{{currentPartName || '图解'}} · {{progressText}}</text>
-      <button class="more-btn" bindtap="onToggleDrawer">更多</button>
+    <view class="pat-pills">
+      <button class="top-pill" bindtap="onToggleDarkMode">{{darkMode ? '白底显示' : '深底护眼'}}</button>
+      <button class="top-pill" bindtap="onToggleDrawer">退单/客服</button>
     </view>
     <view class="pip-safe-zone"></view>
   </view>
 
+  <!-- 款式名与细进度条 -->
+  <view class="pat-meta">
+    <view class="row-between">
+      <text class="meta-title">{{currentPartName || styleTitle}}</text>
+      <text class="meta-prog">{{progressText}}</text>
+    </view>
+    <view class="meta-track">
+      <view class="meta-fill" style="width: {{progressPct}}%;"></view>
+    </view>
+  </view>
+
   <!-- 错误态 -->
-  <view class="pat-center" wx:if="{{loadError}}">
+  <view class="pat-stage" wx:if="{{loadError}}">
     <view class="inline-alert">{{loadError}}</view>
   </view>
 
-  <!-- 中央三行高对比歌词区（严禁低透明度，全部实色 >= 4.5:1 对比度） -->
-  <view class="pat-center" wx:else>
+  <!-- 下半屏高对比三行歌词区（1:1 复刻 v10） -->
+  <view class="pat-stage" wx:else>
     <view class="lyric-adj" wx:if="{{prevStep}}">
-      <text class="adj-label">上一圈 R{{prevStep.rowNo}}</text>
-      <text class="adj-text">{{prevStep.text}}</text>
+      <text class="adj-text">第 {{prevStep.rowNo}} 圈  {{prevStep.text}}</text>
     </view>
 
     <view class="lyric-curr" wx:if="{{currStep}}">
       <view class="curr-head">
-        <text class="curr-row">第 {{currStep.rowNo}} 圈</text>
-        <text class="curr-stitch" wx:if="{{currStep.stitchCount}}">共 {{currStep.stitchCount}} 针</text>
+        <text class="curr-row">第 {{currStep.rowNo}} 圈 · 当前圈</text>
+        <view class="tip-pill" bindtap="onOpenTipSheet">
+          <text class="tip-pill-text">针法提示</text>
+        </view>
       </view>
       <text class="curr-text">{{currStep.text}}</text>
+      <text class="curr-stitch" wx:if="{{currStep.stitchCount}}">本圈共 {{currStep.stitchCount}} 针</text>
     </view>
 
     <view class="lyric-adj" wx:if="{{nextStep}}">
-      <text class="adj-label">下一圈 R{{nextStep.rowNo}}</text>
-      <text class="adj-text">{{nextStep.text}}</text>
+      <text class="adj-text">第 {{nextStep.rowNo}} 圈  {{nextStep.text}}</text>
     </view>
   </view>
 
-  <!-- 下半屏单手大热区控制栏 -->
+  <!-- 底部单手控制栏（1/3 上一圈 + 2/3 亮靛蓝下一圈） -->
   <view class="pat-bottom">
     <button class="step-prev" data-delta="-1" bindtap="onStepDelta">上一圈</button>
     <button wx:if="{{!isLastStep}}" class="step-next" data-delta="1" bindtap="onStepDelta">下一圈</button>
-    <button wx:else class="step-done" bindtap="onGoSubmit">钩好了，去拍照</button>
+    <button wx:else class="step-done" bindtap="onGoSubmit">钩好了，拍成品</button>
   </view>
 
-  <!-- 轻量辅助抽屉（护眼切换 / 去拍照 / 问客服） -->
-  <view class="drawer-mask" wx:if="{{showDrawer}}" bindtap="onCloseDrawer"></view>
+  <!-- 退单/客服轻量抽屉 -->
+  <view class="drawer-mask" wx:if="{{showDrawer || showTipSheet}}" bindtap="onCloseDrawer"></view>
   <view class="drawer-sheet" wx:if="{{showDrawer}}">
     <text class="t-body drawer-title">常用操作</text>
-    <button class="btn-outline drawer-btn" bindtap="onToggleDarkMode">
-      {{darkMode ? '切换为浅色底' : '切换为深色护眼底'}}
-    </button>
-    <button class="btn-outline drawer-btn" bindtap="onGoSubmit">提前去拍成品照</button>
+    <button class="btn-outline drawer-btn" bindtap="onGoSubmit">钩好了，去拍成品照</button>
     <button class="btn-ghost drawer-btn" bindtap="onGoTicket">图解有疑问，找客服</button>
     <button class="btn-link drawer-cancel" bindtap="onCloseDrawer">关闭</button>
+  </view>
+  <view class="drawer-sheet" wx:if="{{showTipSheet}}">
+    <text class="t-body drawer-title">针法小提示</text>
+    <text class="t-sub">换色时在上一针最后一拉带入新线，表面平滑无台阶；减针只挑外半针拉紧，塞棉均匀不漏白。</text>
+    <button class="btn-primary drawer-btn" bindtap="onCloseDrawer">知道了</button>
   </view>
 </view>

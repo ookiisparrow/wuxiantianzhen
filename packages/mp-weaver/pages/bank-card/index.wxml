@@ -1,0 +1,47 @@
+<view class="bc-page">
+  <view class="l1-card">
+    <text class="t-h1">填写收款储蓄卡</text>
+    <text class="t-desc block-sm" wx:if="{{currentMasked}}">当前已绑卡号：{{currentMasked}}</text>
+    <text class="t-desc block-sm" wx:else>仅支持本人名下储蓄卡，卡号加密保存。</text>
+
+    <view class="field-block" style="margin-top: 28rpx;">
+      <text class="field-label">姓名</text>
+      <input
+        class="field-input"
+        value="{{realName}}"
+        data-field="realName"
+        bindinput="onFieldInput"
+        placeholder="请填写本人真实姓名"
+      />
+    </view>
+
+    <view class="field-block">
+      <text class="field-label">储蓄卡号</text>
+      <input
+        class="field-input"
+        type="number"
+        value="{{bankCardNo}}"
+        data-field="bankCardNo"
+        bindinput="onFieldInput"
+        placeholder="请输入 12 到 19 位卡号"
+      />
+    </view>
+
+    <view class="field-block" style="margin-bottom: 0;">
+      <text class="field-label">开户银行</text>
+      <input
+        class="field-input"
+        value="{{bankName}}"
+        data-field="bankName"
+        bindinput="onFieldInput"
+        placeholder="输入卡号自动识别，可补充支行"
+      />
+    </view>
+
+    <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+
+    <button class="btn-primary block-mt" bindtap="onSaveBankCard" disabled="{{submitting}}">
+      {{submitting ? '正在保存...' : '保存储蓄卡'}}
+    </button>
+  </view>
+</view>

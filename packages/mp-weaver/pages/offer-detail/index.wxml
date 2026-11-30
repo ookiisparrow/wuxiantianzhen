@@ -1,0 +1,65 @@
+<view class="od-screen">
+  <view class="od-body" wx:if="{{pkg}}">
+    <text class="od-h1">{{pkg.title}}{{pkg.totalQty > 1 ? '（' + pkg.totalQty + ' 个装）' : ''}}</text>
+
+    <view class="l1-card od-card">
+      <view class="row-between">
+        <text class="t-desc">这一单你到手</text>
+        <text class="tag tag-warn">剩 {{remainMin}} 分钟确认</text>
+      </view>
+
+      <view class="price-row">
+        <text class="big-price">¥{{pkg.craftYuanShort}}</text>
+        <text class="tag tag-ok" wx:if="{{!pkg.isReadyStockReuse}}">毛线免费领</text>
+        <text class="tag tag-ok" wx:else>现成款式直接装袋</text>
+      </view>
+
+      <view class="od-divider"></view>
+
+      <view class="spec-row">
+        <text class="spec-k">最晚完成</text>
+        <text class="spec-v">{{pkg.dueText}}</text>
+      </view>
+      <view class="spec-row">
+        <text class="spec-k">成品尺寸</text>
+        <text class="spec-v">高约 6 厘米</text>
+      </view>
+      <view class="spec-row" wx:if="{{pkg.colorDots.length > 0 && !pkg.isReadyStockReuse}}">
+        <text class="spec-k">所需毛线</text>
+        <view class="spec-dots">
+          <view class="dot" wx:for="{{pkg.colorDots}}" wx:key="code" style="background: {{item.hex}};"></view>
+          <text class="spec-v">{{pkg.yarnNamesText}}</text>
+        </view>
+      </view>
+
+      <view class="od-divider"></view>
+
+      <view class="guarantee-row" bindtap="onToggleGuarantee">
+        <text class="t-sub guarantee-title">本单接单保障说明</text>
+        <text class="t-sub">{{showGuarantee ? '收起' : '›'}}</text>
+      </view>
+      <view class="guarantee-box" wx:if="{{showGuarantee}}">
+        <text class="t-desc">1. 接单 12 小时内家里有事可免费退回。</text>
+        <text class="t-desc block-sm">2. 寄出后若快递丢件，手工费照常按期打入储蓄卡。</text>
+        <text class="t-desc block-sm">3. 签收满 7 天计入待打款，每两周统一自动打款。</text>
+      </view>
+    </view>
+
+    <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+  </view>
+
+  <view class="screen-cta od-cta" wx:if="{{pkg}}">
+    <button
+      class="btn-primary"
+      data-decision="accept"
+      bindtap="onRespond"
+      disabled="{{submitting}}"
+    >{{submitting ? '正在接单...' : (pkg.isReadyStockReuse ? '有现货，接下这一单' : '手头有线，接下这一单')}}</button>
+    <button
+      class="btn-reject-full"
+      data-decision="reject"
+      bindtap="onRespond"
+      disabled="{{submitting}}"
+    >先不接</button>
+  </view>
+</view>

@@ -314,7 +314,7 @@ export async function dispatchCloudAction(
       // ---------------- WEAVER (mp-weaver) ----------------
       case "weaver.dashboard": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, defaultAddress] = await Promise.all([
+        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, defaultAddress, incomePkgs] = await Promise.all([
           ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
           ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
@@ -327,8 +327,31 @@ export async function dispatchCloudAction(
           u.defaultSendAddrId
             ? ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)
             : Promise.resolve(null),
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+            assignedWeaverId: u._id,
+            status: { $in: ["signed", "settled_ready", "settled_paid"] },
+          }),
         ]);
         packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
+        incomePkgs.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+        const payableBalanceFen = account?.payableBalanceFen ?? ZERO_FEN;
+        let pendingConfirmFen = 0;
+        const recentEntries = incomePkgs.slice(0, 12).map((p) => {
+          const first = p.itemsSnapshot[0];
+          const qty = p.itemsSnapshot.reduce((s, it) => s + it.qty, 0);
+          const craftFen = p.itemsSnapshot.reduce((s, it) => s + Number(it.craftFeeFen) * it.qty, 0);
+          if (p.status === "signed") pendingConfirmFen += craftFen;
+          return {
+            packageId: p._id,
+            title: first?.skuName || first?.skuCode || "手工挂件",
+            qty,
+            craftFeeFen: craftFen,
+            status: p.status,
+            signedAt: p.signedAt,
+            settleEligibleAt: p.settleEligibleAt,
+            updatedAt: p.updatedAt,
+          };
+        });
         const redeemableSkeins = computeRedeemableSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen);
         return {
           ok: true,
@@ -344,8 +367,11 @@ export async function dispatchCloudAction(
               : null,
             // Never expose internal yarnPoolBalanceFen or depositFen to mp-weaver
             account: {
-              payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN,
+              payableBalanceFen,
+              pendingConfirmFen,
+              monthEarnedFen: Number(payableBalanceFen) + pendingConfirmFen,
             },
+            incomeEntries: recentEntries,
             starterKit: funnel?.starterKitStatus
               ? {
                   status: funnel.starterKitStatus,

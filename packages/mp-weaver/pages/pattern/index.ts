@@ -4,24 +4,27 @@ declare const wx: any;
 declare function Page(opts: Record<string, any>): void;
 
 /**
- * Lyric Pattern Companion Page (docs/07 §2.4):
+ * Lyric Pattern Companion Page (v10 + docs/07 §2.4):
  * - Keep screen on while visible; restore on hide/unload.
  * - Zero audio focus theft (no InnerAudioContext / BackgroundAudioManager).
  * - Light haptic feedback on step changes.
  * - Anti-capture hidden visual effect + diagonal weaver watermark.
- * - Top-right >= 112px PiP floating video safe zone + high-contrast adjacent rows.
+ * - Top-right PiP floating video safe zone + high-contrast adjacent rows.
  */
 Page({
   data: {
     packageId: "",
     darkMode: true,
     showDrawer: false,
+    showTipSheet: false,
     watermarkText: "",
+    styleTitle: "当前图解",
     parts: [] as Array<{ partName: string; steps: Array<{ rowNo: number; text: string; stitchCount?: number }> }>,
     partIdx: 0,
     stepIdx: 0,
     currentPartName: "",
     progressText: "",
+    progressPct: 10,
     isLastStep: false,
     prevStep: null as any,
     currStep: null as any,
@@ -68,6 +71,7 @@ Page({
       const parts = res.pattern?.parts || [];
       this.setData({
         watermarkText: res.watermarkText || "无限天真专用图解",
+        styleTitle: res.pattern?.skuCode || "当前图解",
         parts,
         partIdx: 0,
         stepIdx: 0,
@@ -83,12 +87,14 @@ Page({
     const part = this.data.parts[partIdx];
     if (!part) return;
     const steps = part.steps || [];
+    const total = Math.max(1, steps.length);
     const isLastStep = partIdx === this.data.parts.length - 1 && stepIdx === steps.length - 1;
     this.setData({
       partIdx,
       stepIdx,
       currentPartName: part.partName,
-      progressText: `第 ${stepIdx + 1} / ${steps.length} 圈`,
+      progressText: `第 ${stepIdx + 1} 圈 / 共 ${steps.length} 圈`,
+      progressPct: Math.round(((stepIdx + 1) / total) * 100),
       isLastStep,
       prevStep: stepIdx > 0 ? steps[stepIdx - 1] : null,
       currStep: steps[stepIdx] || null,
@@ -101,7 +107,11 @@ Page({
   },
 
   onCloseDrawer() {
-    this.setData({ showDrawer: false });
+    this.setData({ showDrawer: false, showTipSheet: false });
+  },
+
+  onOpenTipSheet() {
+    this.setData({ showTipSheet: true });
   },
 
   onToggleDarkMode() {
@@ -110,7 +120,7 @@ Page({
     if (wx.setNavigationBarColor) {
       wx.setNavigationBarColor({
         frontColor: darkMode ? "#ffffff" : "#000000",
-        backgroundColor: darkMode ? "#000000" : "#F5F6F8",
+        backgroundColor: darkMode ? "#1E2430" : "#F5F6F8",
       });
     }
   },

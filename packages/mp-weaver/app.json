@@ -1,16 +1,20 @@
 {
   "pages": [
     "pages/workbench/index",
+    "pages/work/index",
+    "pages/yarn/index",
+    "pages/income/index",
+    "pages/offer-detail/index",
     "pages/pattern/index",
     "pages/submit/index",
-    "pages/yarn/index",
+    "pages/bank-card/index",
     "pages/funnel/index",
     "pages/address/index",
     "pages/tickets/index"
   ],
   "window": {
     "navigationBarTitleText": "无限天真",
-    "navigationBarBackgroundColor": "#F5F6F8",
+    "navigationBarBackgroundColor": "#FFFFFF",
     "navigationBarTextStyle": "black",
     "backgroundColor": "#F5F6F8"
   },
@@ -22,15 +26,27 @@
     "list": [
       {
         "pagePath": "pages/workbench/index",
-        "text": "接单"
+        "text": "接单",
+        "iconPath": "assets/tabs/offers.png",
+        "selectedIconPath": "assets/tabs/offers-active.png"
+      },
+      {
+        "pagePath": "pages/work/index",
+        "text": "干活",
+        "iconPath": "assets/tabs/work.png",
+        "selectedIconPath": "assets/tabs/work-active.png"
       },
       {
         "pagePath": "pages/yarn/index",
-        "text": "领毛线"
+        "text": "领毛线",
+        "iconPath": "assets/tabs/yarn.png",
+        "selectedIconPath": "assets/tabs/yarn-active.png"
       },
       {
-        "pagePath": "pages/funnel/index",
-        "text": "报名"
+        "pagePath": "pages/income/index",
+        "text": "收入",
+        "iconPath": "assets/tabs/income.png",
+        "selectedIconPath": "assets/tabs/income-active.png"
       }
     ]
   },

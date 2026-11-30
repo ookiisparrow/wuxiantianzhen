@@ -1,67 +1,75 @@
 <view class="sub-screen">
-  <!-- 顶部返回栏 -->
+  <!-- 顶部两段进度条（1:1 对齐 v10-photo1） -->
   <view class="sub-top">
-    <button class="back-btn" bindtap="onPrevStep">‹ 返回</button>
-    <text class="t-cap">
-      {{step === 'front' ? '第 1 / 2 步' : step === 'side' ? '第 2 / 2 步' : step === 'seal' ? '装袋封口' : '安排寄出'}}
+    <button wx:if="{{step === 'side' || step === 'seal' || step === 'ship'}}" class="back-btn" bindtap="onPrevStep">‹ 返回</button>
+    <view class="seg-track" wx:if="{{step === 'front' || step === 'side'}}">
+      <view class="seg-bar-item seg-on"></view>
+      <view class="seg-bar-item {{step === 'side' ? 'seg-on' : ''}}"></view>
+    </view>
+    <text class="t-desc">
+      {{step === 'front' ? '第 1 / 2 张' : step === 'side' ? '第 2 / 2 张' : step === 'seal' ? '装袋并封口' : '安排寄出'}}
     </text>
-    <view class="top-spacer"></view>
   </view>
 
   <view class="sub-body">
-    <!-- 步骤 1：正面附尺照 -->
+    <!-- 5-1 正面照（带正误对比图示，1:1 对齐 v10） -->
     <view wx:if="{{step === 'front'}}">
-      <text class="t-h1">拍第 1 张：正面照</text>
-      <view class="l1-card sub-card">
-        <view class="guide-row">
-          <view class="guide-ok">
-            <text class="tag tag-ok">正确</text>
-            <text class="t-desc block-sm">放尺子旁边，拍清正面五官和高度</text>
-          </view>
-          <view class="guide-bad">
-            <text class="tag tag-bad">不要</text>
-            <text class="t-desc block-sm">太暗、太远或斜着拍</text>
-          </view>
+      <text class="t-h1">正面放纸卡片拍一张</text>
+      <text class="t-sub block-sm">平放在纸卡片上，正上方拍清</text>
+
+      <view class="cmp-grid">
+        <view class="cmp-card cmp-ok">
+          <text class="cmp-badge badge-ok">✓ 合格</text>
+          <image class="cmp-img" src="/assets/guides/front-ok.png" mode="aspectFit" />
         </view>
-        <view
-          class="upload-box {{frontOnScaleCard ? 'upload-done' : ''}}"
-          data-slot="frontOnScaleCard"
-          bindtap="onPickPhoto"
-        >
-          <text class="t-body">{{frontOnScaleCard ? '已拍好正面照（点此重拍）' : '点这里拍正面照'}}</text>
+        <view class="cmp-card cmp-bad">
+          <text class="cmp-badge badge-bad">× 不合格</text>
+          <image class="cmp-img" src="/assets/guides/front-bad.png" mode="aspectFit" />
+          <text class="cmp-cap-bad">没放纸卡 / 太暗</text>
         </view>
       </view>
+
+      <view
+        class="cam-box {{frontOnScaleCard ? 'cam-done' : ''}}"
+        data-slot="frontOnScaleCard"
+        bindtap="onPickPhoto"
+      >
+        <text class="cam-title">{{frontOnScaleCard ? '已拍好正面照（点此重拍）' : '点这里拍照'}}</text>
+      </view>
+      <text class="ruler-hint">新手包还没寄到？改用白纸和直尺放旁边拍即可</text>
       <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
 
-    <!-- 步骤 2：侧面饱满度照 -->
+    <!-- 5-2 侧面照（带正误对比图示） -->
     <view wx:if="{{step === 'side'}}">
-      <text class="t-h1">拍第 2 张：侧面照</text>
-      <view class="l1-card sub-card">
-        <view class="guide-row">
-          <view class="guide-ok">
-            <text class="tag tag-ok">正确</text>
-            <text class="t-desc block-sm">侧面圆圆鼓鼓的，针脚匀称不露棉</text>
-          </view>
-          <view class="guide-bad">
-            <text class="tag tag-bad">不要</text>
-            <text class="t-desc block-sm">扁扁的、发皱或露白棉</text>
-          </view>
+      <text class="t-h1">侧面拍一张，看饱满度</text>
+      <text class="t-sub block-sm">展示圆圆鼓鼓的轮廓，不发皱、不露白棉</text>
+
+      <view class="cmp-grid">
+        <view class="cmp-card cmp-ok">
+          <text class="cmp-badge badge-ok">✓ 合格</text>
+          <image class="cmp-img" src="/assets/guides/side-ok.png" mode="aspectFit" />
         </view>
-        <view
-          class="upload-box {{sidePlumpness ? 'upload-done' : ''}}"
-          data-slot="sidePlumpness"
-          bindtap="onPickPhoto"
-        >
-          <text class="t-body">{{sidePlumpness ? '已拍好侧面照（点此重拍）' : '点这里拍侧面照'}}</text>
+        <view class="cmp-card cmp-bad">
+          <text class="cmp-badge badge-bad">× 不合格</text>
+          <image class="cmp-img" src="/assets/guides/side-bad.png" mode="aspectFit" />
+          <text class="cmp-cap-bad">扁扁发皱 / 露白棉</text>
         </view>
+      </view>
+
+      <view
+        class="cam-box {{sidePlumpness ? 'cam-done' : ''}}"
+        data-slot="sidePlumpness"
+        bindtap="onPickPhoto"
+      >
+        <text class="cam-title">{{sidePlumpness ? '已拍好侧面照（点此重拍）' : '点这里拍侧面照'}}</text>
       </view>
       <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
 
-    <!-- 步骤 3：装袋扫码与贴封条照 -->
+    <!-- 6-1 装袋并扫码 -->
     <view wx:if="{{step === 'seal'}}">
-      <text class="t-h1">装袋并贴好封条</text>
+      <text class="t-h1">装袋并封口</text>
       <view class="l1-card sub-card">
         <button class="btn-wx" bindtap="onScanBagQr">扫一扫每袋贴码</button>
         <view class="field-block" style="margin-top: 20rpx;">
@@ -79,18 +87,18 @@
           <button class="btn-ghost demo-chip" data-code="BAG-DEV-004" bindtap="onUseDemoBagCode">BAG-DEV-004</button>
         </view>
         <view
-          class="upload-box {{sealedPhotoFileId ? 'upload-done' : ''}}"
-          style="margin-top: 20rpx;"
+          class="cam-box {{sealedPhotoFileId ? 'cam-done' : ''}}"
+          style="margin-top: 20rpx; min-height: 168rpx;"
           data-slot="sealedPhotoFileId"
           bindtap="onPickPhoto"
         >
-          <text class="t-body">{{sealedPhotoFileId ? '已拍好封条装袋照（点此重拍）' : '拍一张贴好封条的装袋照'}}</text>
+          <text class="cam-title">{{sealedPhotoFileId ? '已拍好封条装袋照（点此重拍）' : '拍一张贴好封条的装袋照'}}</text>
         </view>
       </view>
       <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
 
-    <!-- 步骤 4：安排寄出（上门取件 / 驿站自寄） -->
+    <!-- 6-2 / 6-3 预约上门取件 / 自己去驿站寄 -->
     <view wx:if="{{step === 'ship'}}">
       <text class="t-h1">想要快递员哪天来？</text>
       <view class="way-tabs">
@@ -131,7 +139,6 @@
     </view>
   </view>
 
-  <!-- 底部唯一主按钮 -->
   <view class="screen-cta">
     <button wx:if="{{step === 'front'}}" class="btn-primary" bindtap="onNextFromFront">下一步：拍侧面照</button>
     <button
@@ -144,7 +151,7 @@
       class="btn-primary"
       bindtap="onSubmitBareWorkOrMerged"
       disabled="{{submitting}}"
-    >{{submitting ? '正在提交...' : '提交 2 张照片'}}</button>
+    >{{submitting ? '正在提交...' : '提交 2 张成品照'}}</button>
     <button wx:elif="{{step === 'seal'}}" class="btn-primary" bindtap="onNextToShip">下一步：预约上门取件</button>
     <button
       wx:else
