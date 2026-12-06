@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>无限天真 · 无人发件引擎</title>
+    <link rel="stylesheet" href="./sidepanel.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand-row">
+        <div class="brand-copy">
+          <h1 class="brand-title">无限天真 · 无人发件引擎</h1>
+          <div class="brand-sub" id="engineSubLabel">正在连接后台…</div>
+        </div>
+        <div class="topbar-actions">
+          <span class="pill pill-muted" id="engineStatusPill">未登录</span>
+          <button class="btn-icon" id="btnRefreshAll" type="button" title="刷新后台队列与引擎状态">刷新</button>
+          <button class="btn-icon" id="btnOpenSettings" type="button" title="模型接口、定时与快递设置">设置</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main">
+      <div id="globalToast" class="toast hidden" role="status"></div>
+
+      <!-- 主界面：极简双态驾驶舱（异常收件箱 + 自动驾驶仪） -->
+      <section class="panel active" id="view-cockpit">
+        <!-- 1. 异常收件箱（平时 0 异常 = 极简绿条；出异常时自动置顶，1 句话 + 1~2 颗大按钮） -->
+        <div class="card card-calm" id="exceptionEmptyBar">
+          <div class="calm-row">
+            <span class="calm-dot"></span>
+            <div>
+              <div class="calm-title">当前 0 项需要人工处理</div>
+              <div class="calm-sub">后台按计划自动滤废单、发件、回传运单与对账，遇异常会自动推送提醒。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-danger hidden" id="exceptionInboxCard">
+          <div class="card-head">
+            <h2 class="danger-title" id="exceptionInboxTitle">需要你处理（0 件）</h2>
+            <span class="pill pill-danger">人工拍板</span>
+          </div>
+          <div id="exceptionList" class="stack"></div>
+        </div>
+
+        <!-- 2. 确认发件卡（仅在「确认后发」或「仅填单」档位 5 锁全绿时出现） -->
+        <div class="card card-confirm hidden" id="pendingConfirmCard">
+          <div class="card-head">
+            <h2 class="ok-title">5 重安全锁全绿 · 等待确认</h2>
+            <span class="pill pill-ok">0 退单 · 可发</span>
+          </div>
+          <div id="pendingConfirmMeta" class="confirm-meta"></div>
+          <div class="stack" style="margin-top: 8px">
+            <button class="btn-ok btn-block" id="btnConfirmSubmit" type="button">立即发出并继续下一位</button>
+            <div class="btn-row">
+              <button class="btn-ghost btn-sm flex-1" id="btnConfirmSkip" type="button">先跳过这位</button>
+              <button class="btn-danger btn-sm flex-1" id="btnConfirmAbort" type="button">急停本波</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. 自动驾驶仪（3 档切换 + 今日战绩 4 数字 + 1 颗应急主按钮） -->
+        <div class="card">
+          <div class="card-head">
+            <h2>发件自动驾驶档位</h2>
+            <label class="switch-inline" title="开启后按设定时间自动同步新单、对账与发件">
+              <input type="checkbox" id="chkAutopilotSchedule" checked />
+              <span>定时守护</span>
+            </label>
+          </div>
+          <div class="seg-group" id="modeSelector" role="radiogroup">
+            <button class="seg-btn active" data-mode="assist_fill" type="button">仅填单</button>
+            <button class="seg-btn" data-mode="confirm_countdown" type="button">确认后发</button>
+            <button class="seg-btn" data-mode="full_auto" type="button">全自动无人</button>
+          </div>
+          <div class="mode-desc" id="modeDescText">自动跳页填单并过 5 重硬锁（含零退单校验），全绿后由你在左侧点下单。</div>
+
+          <div class="metric-grid">
+            <div class="metric-box">
+              <div class="metric-label">待发织女 / 包裹</div>
+              <div class="metric-val" id="metricPending">0 人 / 0 包</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">今日有效单 / 拦退</div>
+              <div class="metric-val" id="metricOrders">0 / 0</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">自动回传运单</div>
+              <div class="metric-val" id="metricWaybills">0 个</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">早盘揽收与运费</div>
+              <div class="metric-val" id="metricReconcile">待 09:30</div>
+            </div>
+          </div>
+
+          <div class="live-status" id="liveRunLine">待命中 · 定时每 30 分钟滤废单，15:30 自动发件</div>
+
+          <div class="btn-row" style="margin-top: 8px">
+            <button class="btn-primary flex-1" id="btnRunWaveNow" type="button">立即跑一轮自动发件</button>
+            <button class="btn-danger hidden" id="btnStopWaveNow" type="button">紧急停止</button>
+          </div>
+        </div>
+
+        <!-- 4. 折叠抽屉 A：自治决策日志（L0 / L1 / L2 / L3 可审计） -->
+        <details class="drawer-card">
+          <summary id="logsDrawerSummary">查看运行日志（0 条）</summary>
+          <div id="autopilotLogList" class="log-list">
+            <div class="empty">暂无运行记录。</div>
+          </div>
+        </details>
+
+        <!-- 5. 折叠抽屉 B：应急手动工具与表格兜底（零功能阉割，平时零干扰） -->
+        <details class="drawer-card">
+          <summary>应急手动工具与表格兜底（平时不用点）</summary>
+          <div class="drawer-body">
+            <div class="sub-label">手动触发单步自动任务</div>
+            <div class="btn-grid-2">
+              <button class="btn-ghost btn-sm" id="btnManualSyncOrders" type="button">同步今日有效单</button>
+              <button class="btn-ghost btn-sm" id="btnManualReconcile" type="button">同步包裹与运费</button>
+              <button class="btn-ghost btn-sm" id="btnManualAudit" type="button">体检开关与库存</button>
+              <button class="btn-ghost btn-sm" id="btnManualCaptureShipped" type="button">抓已寄件运单</button>
+            </div>
+            <div id="manualToolResult" class="result-box"></div>
+
+            <div class="divider"></div>
+            <div class="sub-label">删旧地址前查 3 把安全锁</div>
+            <div class="inline-form">
+              <input id="deleteLockWeaverNo" type="text" placeholder="输入待删织女短码（如 ZJ26108）" />
+              <button class="btn-primary btn-sm" id="btnCheckDeleteLocks" type="button">查能不能删</button>
+            </div>
+            <div id="deleteLockReport" class="stack" style="margin-top: 6px"></div>
+
+            <div class="divider"></div>
+            <div class="sub-label">按单号查进度与无敏举证</div>
+            <div class="inline-form">
+              <input id="manualOrderIdInput" type="text" placeholder="粘贴 19 位抖店订单号" />
+              <button class="btn-ghost btn-sm" id="btnLookupOrder" type="button">秒查</button>
+            </div>
+            <div id="singleOrderResult" class="stack" style="margin-top: 6px"></div>
+
+            <div class="divider"></div>
+            <div class="sub-label">表格兜底导入（跨多页时直接传 CSV / .xlsx）</div>
+            <div class="file-grid">
+              <label class="file-label">订单 CSV<input id="fileOrders" type="file" accept=".csv,text/csv" /></label>
+              <label class="file-label">售后 CSV<input id="fileAftersales" type="file" accept=".csv,text/csv" /></label>
+            </div>
+            <label class="check-row">
+              <input type="checkbox" id="chkZeroRefund" />
+              <span>已核实今日确实 0 退单</span>
+            </label>
+            <button class="btn-ghost btn-sm btn-block" id="btnCommitCsvFallback" type="button">确认导入上方订单/售后表</button>
+
+            <div class="file-grid" style="margin-top: 8px">
+              <label class="file-label">包裹中心 .xlsx<input id="fileParcelXlsx" type="file" accept=".xlsx,.csv,text/csv" /></label>
+              <label class="file-label">寄件账单 .xlsx<input id="fileBillXlsx" type="file" accept=".xlsx,.csv,text/csv" /></label>
+            </div>
+            <div class="btn-row">
+              <button class="btn-ghost btn-sm flex-1" id="btnPushLogistics" type="button">上传包裹表</button>
+              <button class="btn-ghost btn-sm flex-1" id="btnPushBills" type="button">上传账单表</button>
+            </div>
+            <div id="fallbackResult" class="result-box"></div>
+          </div>
+        </details>
+      </section>
+
+      <!-- 设置视图（首次登录 + 模型端点与风控参数） -->
+      <section class="panel" id="view-settings">
+        <div class="card">
+          <div class="card-head">
+            <h2>后台连接与登录</h2>
+            <button class="btn-ghost btn-sm" id="btnBackFromSettings" type="button">返回驾驶舱</button>
+          </div>
+          <label class="field">
+            <span>后台服务地址</span>
+            <input id="setEndpoint" type="url" placeholder="http://127.0.0.1:3880/wxtz-api" />
+          </label>
+          <div class="inline-form" style="margin-top: 8px">
+            <input id="setPasscode" type="password" placeholder="输入运营口令即可自动登录" />
+            <button class="btn-primary btn-sm" id="btnPasscodeLogin" type="button">口令登录</button>
+          </div>
+          <details class="drawer-inline">
+            <summary>高级：手动查看或粘贴登录令牌</summary>
+            <textarea id="setJwt" rows="3" spellcheck="false" placeholder="口令登录会自动填入"></textarea>
+          </details>
+        </div>
+
+        <div class="card">
+          <h2>发件规则、节拍与定时计划</h2>
+          <div class="grid-2">
+            <label class="field">
+              <span>抖店店铺号</span>
+              <input id="setShopId" type="text" value="D1" />
+            </label>
+            <label class="field">
+              <span>单单运费上限（元）</span>
+              <input id="setMaxFreightYuan" type="number" step="0.5" min="1" value="6.00" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>主选快递商</span>
+              <input id="setPrimaryCarrier" type="text" value="中通快递" />
+            </label>
+            <label class="field">
+              <span>乡镇兜底快递</span>
+              <input id="setFallbackCarrier" type="text" value="韵达快递" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>每日自动发件时间</span>
+              <input id="setDispatchTime" type="text" value="15:30" placeholder="15:30" />
+            </label>
+            <label class="field">
+              <span>每日早盘收尾时间</span>
+              <input id="setReconcileTime" type="text" value="09:30" placeholder="09:30" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>静默拉新单间隔（分）</span>
+              <input id="setSyncInterval" type="number" min="5" max="180" value="30" />
+            </label>
+            <label class="field">
+              <span>连续失败熔断次数</span>
+              <input id="setFailLimit" type="number" min="1" max="10" value="2" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>拟人最小间隔（秒）</span>
+              <input id="setMinPaceSec" type="number" min="2" max="30" value="4" />
+            </label>
+            <label class="field">
+              <span>拟人最大间隔（秒）</span>
+              <input id="setMaxPaceSec" type="number" min="3" max="60" value="9" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>L1 快模型（Jev）/ L2 慢系统 &amp; 手机提醒</h2>
+          <p class="hint">仅在确定性硬引擎遇陌生弹窗或微改版时脱敏调用；AI 无权跳过 5 重数学硬锁。留空则直接转异常收件箱。</p>
+          <label class="field">
+            <span>L1 快模型接口（Jev 风格决策端点，选填）</span>
+            <input id="setL1Url" type="url" placeholder="http://127.0.0.1:8000/v1/jev-decide" />
+          </label>
+          <div class="grid-2">
+            <label class="field">
+              <span>L1 密钥（选填）</span>
+              <input id="setL1Key" type="password" placeholder="可选 Bearer Key" />
+            </label>
+            <label class="field">
+              <span>L1 最低置信度</span>
+              <input id="setL1Conf" type="number" step="0.01" min="0.8" max="1" value="0.95" />
+            </label>
+          </div>
+          <label class="field" style="margin-top: 8px">
+            <span>L2 慢系统模型接口（疑难策略端点，选填）</span>
+            <input id="setL2Url" type="url" placeholder="https://.../v1/slow-decide" />
+          </label>
+          <label class="field" style="margin-top: 8px">
+            <span>L2 密钥（选填）</span>
+            <input id="setL2Key" type="password" placeholder="可选 Bearer Key" />
+          </label>
+          <label class="field" style="margin-top: 8px">
+            <span>异常手机推送 Webhook（企微 / 飞书机器人，选填）</span>
+            <input id="setWebhookUrl" type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+          </label>
+
+          <div class="btn-row" style="margin-top: 10px">
+            <button class="btn-primary flex-1" id="btnSaveSettings" type="button">保存全部设置</button>
+            <button class="btn-ghost flex-1" id="btnTestConnection" type="button">测一下连接</button>
+          </div>
+          <div id="settingsResult" class="result-box"></div>
+        </div>
+
+        <div class="card">
+          <h2>不可突破的安全铁律</h2>
+          <ul class="rules-list">
+            <li>发件前必扫抖店实时退单并过「5 重数学硬锁 + 500ms 二次快照一致校验」，已退货/退款订单绝不发出。</li>
+            <li>仅限 <code>fxg.jinritemai.com</code>，零网银权限、零飞鸽客服，滑块/验证码/删址/短信码一律转人工拍板。</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./sidepanel.js"></script>
+  </body>
+</html>
