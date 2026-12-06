@@ -1,0 +1,2591 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>无限天真 · 买家端草稿 v1（零售主舞台 + 多渠道认领 + 创作者代钩分舱 · ux-draft）</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #E5E9F0;
+    --craft-bg: #F8F5EE;
+    --craft-line: #E4DCCB;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.08);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --l0-bg: #FFFFFF;
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 8px 24px rgba(41, 59, 99, 0.08);
+
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-enter: 185ms;
+    --dur-fade: 140ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+  button, input, textarea, a, [role="tab"], [role="switch"] { touch-action: manipulation; }
+  button, [role="tab"], .wx-top, .wx-tabbar { -webkit-user-select: none; user-select: none; }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 660px;
+    background: var(--bg); color: var(--ink); border-radius: 46px;
+    box-shadow: 0 0 0 8px #1E222B, 0 0 0 9.5px rgba(255, 255, 255, 0.18), 0 24px 56px rgba(17, 24, 39, 0.22);
+    overflow: hidden; overflow: clip; position: relative;
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+
+  /* ===== L0 System Chrome ===== */
+  .wx-top { flex-shrink: 0; background: var(--l0-bg); border-bottom: 0.5px solid var(--line); position: relative; z-index: 20; }
+  .wx-top.creator-mode { background: var(--brand-dark); border-bottom-color: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
+  .wx-top.creator-mode .wx-back,
+  .wx-top.creator-mode .wx-title { color: #FFFFFF; }
+  .wx-top.creator-mode .wx-capsule { background: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); color: #FFFFFF; }
+  .wx-top.creator-mode .wx-cap-div { background: rgba(255, 255, 255, 0.28); }
+  .wx-top.creator-mode .wx-status { color: rgba(255, 255, 255, 0.9); }
+
+  .wx-status {
+    height: 42px; padding: 12px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 104px; height: 24px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 9px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 14px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .wx-back {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    font-size: var(--font-sub); font-weight: 500; display: inline-flex; align-items: center; gap: 2px;
+    padding: 8px 6px 8px 0; min-height: 44px; min-width: 84px; cursor: pointer; font-family: inherit;
+    white-space: nowrap;
+    transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .wx-back:active { opacity: 0.6; transform: translateX(-2px); }
+  .wx-back.hidden { visibility: hidden; pointer-events: none; }
+  .wx-title { font-size: var(--font-body); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.85); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  .creator-mode-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 14px 8px; background: var(--brand); color: rgba(255, 255, 255, 0.9);
+    font-size: var(--font-cap); font-weight: 500;
+  }
+  .creator-mode-strip.hidden { display: none; }
+  .strip-switch-btn {
+    appearance: none; border: 1px solid rgba(255, 255, 255, 0.34); background: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF; border-radius: 999px; padding: 4px 10px; min-height: 28px;
+    font-size: var(--font-cap); font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+
+  @keyframes enterFwd  { from { opacity: 0; transform: translateX(8px); }  to { opacity: 1; transform: translateX(0); } }
+  @keyframes enterBack { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes fadeOnly  { from { opacity: 0; } to { opacity: 1; } }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .screen.dir-fwd > * { animation: enterFwd var(--dur-enter) var(--ease-out) both; }
+    .screen.dir-back > * { animation: enterBack var(--dur-enter) var(--ease-out) both; }
+    .sheet { transform: translateY(100%); transition: transform 160ms var(--ease-out); }
+    .mask.open .sheet { transform: translateY(0); transition: transform 230ms var(--ease-drawer); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .screen.dir-fwd > *, .screen.dir-back > * { animation: fadeOnly 110ms ease both; }
+    .sheet { transform: none; transition: opacity 120ms ease; }
+  }
+
+  .screen {
+    flex: 1; min-height: 0; min-width: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    padding: 12px 16px 20px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .screen::-webkit-scrollbar { width: 0; height: 0; }
+
+  .bottom-bar {
+    flex-shrink: 0; background: var(--l0-bg); border-top: 1px solid var(--line);
+    padding: 10px 16px; display: flex; align-items: center; gap: 10px; min-height: 66px;
+  }
+  .bottom-bar.hidden { display: none; }
+
+  .wx-tabbar {
+    flex-shrink: 0; height: 56px; background: #FFFFFF; border-top: 0.5px solid rgba(17, 24, 39, 0.10);
+    display: flex; align-items: stretch; justify-content: space-around; position: relative; z-index: 20;
+  }
+  .wx-tabbar.hidden { display: none; }
+  .tab-btn {
+    appearance: none; border: none; background: transparent; flex: 1; min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--ink-mid); font-size: var(--font-cap); font-weight: 500; font-family: inherit; cursor: pointer;
+    transition: color var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out);
+  }
+  .tab-btn:active { transform: scale(0.96); }
+  .tab-btn.active { color: var(--brand); font-weight: 600; }
+  .tab-ico-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; }
+  .tab-badge {
+    position: absolute; top: -3px; right: -10px; min-width: 17px; height: 17px; padding: 0 4px;
+    border-radius: 999px; background: var(--brand); color: #FFFFFF;
+    font-size: 11px; font-weight: 600; line-height: 17px; text-align: center;
+    font-variant-numeric: tabular-nums; border: 1.5px solid #FFFFFF;
+  }
+  .home-bar { height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #FFFFFF; }
+  .home-bar span { width: 120px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  /* ===== Primitives (L1 / L2 / L3) ===== */
+  .l1-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    box-shadow: var(--l1-shadow); overflow: hidden; flex-shrink: 0;
+  }
+  .l1-brand {
+    background: var(--brand); color: #FFFFFF; border-radius: 16px;
+    padding: 16px; box-shadow: var(--l1-shadow); flex-shrink: 0;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .l2-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 13px 14px; display: flex; flex-direction: column; gap: 10px; flex-shrink: 0;
+  }
+  .l2-recess {
+    background: #EAEFF5; border-radius: 12px; padding: 11px 12px;
+    display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .notice-bar {
+    border-left: 3px solid var(--brand); background: var(--brand-soft);
+    border-radius: 0 10px 10px 0; padding: 9px 12px;
+    font-size: var(--font-desc); color: var(--ink); line-height: 1.48; flex-shrink: 0;
+  }
+  .notice-bar.warn { border-left-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+  .notice-bar.ok { border-left-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+  .sec-title { margin: 0; font-size: var(--font-sub); font-weight: 600; color: var(--ink); }
+  .sec-link {
+    appearance: none; border: none; background: transparent; color: var(--brand);
+    font-size: var(--font-desc); font-weight: 500; padding: 6px 2px; min-height: 44px;
+    display: inline-flex; align-items: center; gap: 2px; cursor: pointer; font-family: inherit;
+  }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 999px; font-size: var(--font-cap); font-weight: 600; white-space: nowrap;
+  }
+  .pill.brand { background: var(--brand-soft); color: var(--brand); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.neutral { background: var(--soft); color: var(--ink-mid); font-weight: 500; }
+  .pill.inv { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; }
+
+  .btn {
+    appearance: none; border: 1.5px solid transparent; border-radius: 12px;
+    min-height: 48px; padding: 0 16px; font-family: inherit;
+    font-size: var(--font-body); font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background var(--dur-fade) var(--ease-out), transform var(--dur-press) var(--ease-out), opacity var(--dur-fade) var(--ease-out);
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn.primary { background: var(--brand); color: #FFFFFF; }
+  .btn.wx { background: var(--wx-green); color: #FFFFFF; }
+  .btn.outline { background: #FFFFFF; border-color: var(--line-strong); color: var(--ink); font-size: var(--font-sub); }
+  .btn.soft { background: var(--brand-soft); color: var(--brand); font-size: var(--font-sub); }
+  .btn.danger { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad); font-size: var(--font-sub); }
+  .btn.sm { min-height: 44px; padding: 0 12px; font-size: var(--font-desc); border-radius: 10px; }
+  .btn.full { width: 100%; }
+  .btn[disabled] { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+  /* ===== Filter Row ===== */
+  .filter-row {
+    display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; flex-shrink: 0;
+    scrollbar-width: none;
+  }
+  .filter-row::-webkit-scrollbar { display: none; }
+  .fchip {
+    appearance: none; border: 1px solid var(--line); background: #FFFFFF; color: var(--ink-mid);
+    min-height: 44px; padding: 0 13px; border-radius: 999px; font-size: var(--font-desc); font-weight: 500;
+    white-space: nowrap; cursor: pointer; font-family: inherit; flex-shrink: 0;
+  }
+  .fchip.active { background: var(--brand); border-color: var(--brand); color: #FFFFFF; font-weight: 600; }
+
+  /* ===== Product Cards ===== */
+  .hero-art {
+    background: var(--craft-bg); border-bottom: 1px solid var(--craft-line);
+    height: 184px; position: relative; display: flex; align-items: center; justify-content: center;
+  }
+  .art-tag-tl { position: absolute; top: 10px; left: 10px; display: flex; gap: 6px; }
+  .art-tag-br {
+    position: absolute; bottom: 10px; right: 10px;
+    background: rgba(255, 255, 255, 0.92); border: 1px solid var(--craft-line);
+    border-radius: 999px; padding: 3px 9px; font-size: var(--font-cap); font-weight: 600; color: var(--ink-mid);
+  }
+  .hero-body { padding: 14px 15px 15px; display: flex; flex-direction: column; gap: 8px; }
+  .price-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .price-big { font-size: var(--font-h1); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .price-sub { font-size: var(--font-desc); color: var(--ink-mid); }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; flex-shrink: 0; }
+  .prod-tile {
+    appearance: none; border: 1px solid var(--line); background: #FFFFFF; border-radius: 14px;
+    padding: 0; overflow: hidden; text-align: left; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column;
+  }
+  .prod-tile:active { transform: scale(0.985); }
+  .tile-art {
+    height: 118px; background: var(--craft-bg); border-bottom: 1px solid var(--craft-line);
+    display: flex; align-items: center; justify-content: center; position: relative;
+  }
+  .tile-body { padding: 10px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  .tile-name { font-size: var(--font-desc); font-weight: 600; color: var(--ink); line-height: 1.32; }
+  .tile-meta { font-size: var(--font-cap); color: var(--ink-mid); }
+  .tile-price { font-size: var(--font-body); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; margin-top: auto; padding-top: 2px; }
+
+  /* ===== Zero-Profit Transparent Anchor ===== */
+  .ledger-anchor {
+    background: #FFFFFF; border: 1px solid var(--brand-line); border-radius: 14px;
+    padding: 12px 14px; display: flex; align-items: center; gap: 12px; cursor: pointer;
+    text-align: left; width: 100%; font-family: inherit; flex-shrink: 0;
+  }
+  .ledger-thumb {
+    width: 66px; height: 66px; border-radius: 12px; background: var(--craft-bg);
+    border: 1px solid var(--craft-line); display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .cost-table { display: flex; flex-direction: column; gap: 7px; }
+  .cost-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: var(--font-desc); color: var(--ink-mid);
+  }
+  .cost-row strong { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .cost-row.total { border-top: 1px dashed var(--line-strong); padding-top: 8px; color: var(--ok); font-weight: 600; }
+  .cost-row.total strong { color: var(--ok); }
+
+  /* ===== Creator Row & Cards ===== */
+  .creator-chip-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; border-radius: 12px; background: var(--brand-soft);
+    border: 1px solid var(--brand-line); cursor: pointer; width: 100%;
+    text-align: left; font-family: inherit;
+  }
+  .avatar-dot {
+    width: 38px; height: 38px; border-radius: 999px; background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-desc); font-weight: 600; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .avatar-dot.warm { background: #8A4F34; }
+  .avatar-dot.moss { background: #2F5D4E; }
+
+  /* ===== Swatches & Custom Embroidery ===== */
+  .swatch-row { display: flex; flex-wrap: wrap; gap: 7px; }
+  .swatch-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+    border-radius: 999px; border: 1px solid var(--line); background: #FFFFFF;
+    font-size: var(--font-cap); color: var(--ink-mid); min-height: 32px;
+  }
+  .swatch-pill.pickable { min-height: 44px; padding: 0 12px; cursor: pointer; font-family: inherit; font-size: var(--font-desc); }
+  .swatch-pill.picked { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .sdot { width: 12px; height: 12px; border-radius: 999px; border: 1px solid rgba(17, 24, 39, 0.16); flex-shrink: 0; }
+
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-height: 48px;
+  }
+  .wx-switch {
+    appearance: none; border: none; width: 50px; height: 30px; border-radius: 999px;
+    background: #D5DAE3; position: relative; cursor: pointer; flex-shrink: 0;
+    transition: background 180ms var(--ease-out);
+  }
+  .wx-switch::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px;
+    border-radius: 999px; background: #FFFFFF; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    transition: transform 180ms var(--ease-out);
+  }
+  .wx-switch[aria-checked="true"] { background: var(--brand); }
+  .wx-switch[aria-checked="true"]::after { transform: translateX(20px); }
+
+  /* ===== Form Controls ===== */
+  .field-label { display: block; font-size: var(--font-desc); font-weight: 600; color: var(--ink); margin-bottom: 6px; }
+  .field-input, .field-textarea {
+    width: 100%; min-height: 48px; padding: 10px 12px; border-radius: 11px;
+    border: 1.5px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    font-size: var(--font-body); font-family: inherit; font-weight: 500;
+  }
+  .field-textarea { min-height: 82px; resize: none; line-height: 1.45; }
+  .field-input:focus, .field-textarea:focus { border-color: var(--brand); outline: none; }
+  .inline-err {
+    padding: 9px 11px; border-radius: 10px; background: var(--bad-soft);
+    border: 1px solid var(--bad-line); color: var(--bad); font-size: var(--font-desc); font-weight: 500;
+  }
+
+  .check-row {
+    appearance: none; width: 100%; border: 1.5px solid var(--line-strong); background: #FFFFFF;
+    border-radius: 12px; padding: 11px 12px; min-height: 50px; text-align: left;
+    display: flex; align-items: flex-start; gap: 10px; cursor: pointer; font-family: inherit;
+    font-size: var(--font-desc); color: var(--ink); line-height: 1.48;
+  }
+  .check-row.checked { border-color: var(--brand); background: var(--brand-soft); }
+  .check-row.err { border-color: var(--bad); background: var(--bad-soft); }
+  .check-box {
+    width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line-strong);
+    background: #FFFFFF; display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 1px;
+  }
+  .check-row.checked .check-box { background: var(--brand); border-color: var(--brand); color: #FFFFFF; }
+
+  .radio-card {
+    appearance: none; width: 100%; border: 1.5px solid var(--line); background: #FFFFFF;
+    border-radius: 13px; padding: 12px 13px; text-align: left; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .radio-card.active { border-color: var(--brand); background: var(--brand-soft); }
+  .radio-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--font-sub); font-weight: 600; color: var(--ink); }
+  .radio-desc { font-size: var(--font-desc); color: var(--ink-mid); line-height: 1.45; }
+
+  /* ===== Cells & Lists ===== */
+  .cell-group {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    overflow: hidden; flex-shrink: 0;
+  }
+  .cell-btn {
+    appearance: none; width: 100%; border: none; border-bottom: 0.5px solid var(--line);
+    background: var(--card); padding: 13px 14px; min-height: 52px; text-align: left;
+    font-family: inherit; color: var(--ink); cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .cell-btn:last-child { border-bottom: none; }
+  .cell-btn:active { background: var(--bg); }
+
+  /* ===== Postcard & Timeline ===== */
+  .postcard {
+    background: var(--craft-bg); border: 1.5px solid var(--craft-line); border-radius: 16px;
+    padding: 15px; display: flex; flex-direction: column; gap: 10px; position: relative;
+    box-shadow: var(--l1-shadow); flex-shrink: 0;
+  }
+  .timeline { display: flex; flex-direction: column; gap: 0; }
+  .tl-item { display: flex; gap: 10px; padding-bottom: 12px; position: relative; }
+  .tl-item:last-child { padding-bottom: 0; }
+  .tl-rail { display: flex; flex-direction: column; align-items: center; width: 16px; flex-shrink: 0; }
+  .tl-dot { width: 10px; height: 10px; border-radius: 999px; background: var(--line-strong); margin-top: 5px; }
+  .tl-dot.done { background: var(--ok); }
+  .tl-dot.now { background: var(--brand); box-shadow: 0 0 0 4px var(--brand-soft); }
+  .tl-line { width: 1.5px; flex: 1; background: var(--line-strong); margin-top: 4px; }
+  .tl-item:last-child .tl-line { display: none; }
+  .tl-text { font-size: var(--font-desc); color: var(--ink); line-height: 1.46; }
+  .tl-sub { font-size: var(--font-cap); color: var(--ink-mid); margin-top: 2px; }
+
+  /* ===== Creator KPI & QC Photo Slots ===== */
+  .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kpi-box {
+    background: rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 10px 9px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .kpi-num { font-size: 20px; font-weight: 600; color: #FFFFFF; font-variant-numeric: tabular-nums; }
+  .kpi-lbl { font-size: 11px; color: rgba(255, 255, 255, 0.78); }
+
+  .photo-slot-btn {
+    appearance: none; width: 100%; height: 146px; border-radius: 12px;
+    border: 1.5px solid var(--craft-line); background: var(--craft-bg);
+    padding: 0; cursor: pointer; position: relative; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .slot-badge {
+    position: absolute; top: 8px; left: 8px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(17, 24, 39, 0.76); color: #FFFFFF; font-size: var(--font-cap); font-weight: 600;
+  }
+  .part-tags { display: flex; flex-wrap: wrap; gap: 7px; }
+  .ptag {
+    appearance: none; border: 1.5px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: var(--font-desc); font-weight: 500;
+    cursor: pointer; font-family: inherit;
+  }
+  .ptag.on { border-color: var(--bad); background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+
+  /* ===== Overlays & Toast ===== */
+  .mask {
+    position: absolute; inset: 0; background: rgba(17, 24, 39, 0.48);
+    display: flex; align-items: flex-end; justify-content: center;
+    opacity: 0; pointer-events: none; z-index: 60;
+    transition: opacity 160ms var(--ease-out);
+  }
+  .mask.open { opacity: 1; pointer-events: auto; }
+  .sheet {
+    width: 100%; max-height: 82%; overflow-y: auto; background: #FFFFFF;
+    border-radius: 20px 20px 0 0; padding: 14px 16px 20px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .sheet-handle { width: 38px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.16); margin: 0 auto 2px; }
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sheet-title { margin: 0; font-size: var(--font-body); font-weight: 600; }
+  .sheet-close {
+    appearance: none; border: none; background: var(--soft); color: var(--ink);
+    width: 36px; height: 36px; border-radius: 999px; font-size: 18px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 82px; transform: translateX(-50%) translateY(8px);
+    background: rgba(17, 24, 39, 0.88); color: #FFFFFF; padding: 9px 15px; border-radius: 999px;
+    font-size: var(--font-desc); font-weight: 500; white-space: nowrap; max-width: 90%;
+    overflow: hidden; text-overflow: ellipsis; opacity: 0; pointer-events: none; z-index: 90;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ===== Desktop Reviewer Sidebar ===== */
+  .reviewer {
+    width: 372px; max-height: min(812px, calc(100vh - 32px)); overflow-y: auto;
+    background: #FFFFFF; border: 1px solid var(--line); border-radius: 22px;
+    padding: 18px; box-shadow: 0 12px 32px rgba(17, 24, 39, 0.08);
+    display: flex; flex-direction: column; gap: 14px; flex-shrink: 0;
+  }
+  .rev-h1 { margin: 0; font-size: 18px; font-weight: 600; color: var(--ink); }
+  .rev-sub { margin: 4px 0 0; font-size: 13px; color: var(--ink-mid); line-height: 1.5; }
+  .rev-group { display: flex; flex-direction: column; gap: 7px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .rev-lbl { font-size: 12px; font-weight: 600; color: var(--ink-mid); letter-spacing: 0.02em; }
+  .rev-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .rev-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    border-radius: 10px; padding: 8px 10px; min-height: 40px; text-align: left;
+    font-size: 12.5px; font-weight: 500; font-family: inherit; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .rev-btn.active { background: var(--brand); border-color: var(--brand); color: #FFFFFF; font-weight: 600; }
+  .rev-note {
+    background: var(--brand-soft); border: 1px solid var(--brand-line); border-radius: 12px;
+    padding: 10px 12px; font-size: 12.5px; color: var(--ink); line-height: 1.52;
+  }
+
+  @media (hover: hover) {
+    .cell-btn:hover { background: #FAFBFD; }
+    .rev-btn:not(.active):hover { border-color: var(--brand); }
+    .prod-tile:hover { border-color: var(--brand-line); }
+  }
+
+  @media (max-width: 820px) {
+    .reviewer { display: none; }
+  }
+  @media (max-width: 460px) {
+    html, body { background: var(--bg); }
+    .stage { padding: 0; gap: 0; height: 100dvh; }
+    .reviewer { display: none !important; }
+    .phone { width: 100%; height: 100dvh; min-height: 0; border-radius: 0; box-shadow: none; }
+    .wx-status, .wx-notch, .home-bar { display: none; }
+    .wx-top { padding-top: env(safe-area-inset-top, 0px); }
+    .wx-tabbar { height: calc(56px + env(safe-area-inset-bottom, 0px)); padding-bottom: env(safe-area-inset-bottom, 0px); }
+    .bottom-bar { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="phone" id="phoneRoot">
+    <header class="wx-top" id="wxTop">
+      <div class="wx-notch" aria-hidden="true"></div>
+      <div class="wx-status" aria-hidden="true"><span>09:41</span><span>5G · 96%</span></div>
+      <div class="wx-nav">
+        <button id="btnBack" class="wx-back hidden" type="button" onclick="goBack()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>返回</span>
+        </button>
+        <div id="navTitle" class="wx-title">无限天真</div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="2"/><circle cx="12" cy="12" r="2.4"/><circle cx="18" cy="12" r="2"/></svg>
+          <span class="wx-cap-div"></span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.8" fill="currentColor"/></svg>
+        </div>
+      </div>
+      <div id="creatorModeStrip" class="creator-mode-strip hidden">
+        <span>创作者代钩工作台 · 织女匿名履约</span>
+        <button type="button" class="strip-switch-btn" onclick="exitCreatorSpace()">回零售市集</button>
+      </div>
+    </header>
+
+    <main id="screen" class="screen"></main>
+    <div id="bottomBar" class="bottom-bar hidden"></div>
+    <nav id="tabBar" class="wx-tabbar" role="tablist" aria-label="主导航"></nav>
+    <div class="home-bar" aria-hidden="true"><span></span></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <!-- Overlay 1: WeChat Pay Sheet -->
+    <div class="mask" id="paySheet" onclick="onMaskClick(event, 'paySheet')">
+      <div class="sheet" role="dialog" aria-label="微信支付确认">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 class="sheet-title">微信支付</h3>
+          <button type="button" class="sheet-close" aria-label="关闭" onclick="closeMask('paySheet')">×</button>
+        </div>
+        <div id="paySheetBody"></div>
+      </div>
+    </div>
+
+    <!-- Overlay 2: After-sale / Refund Sheet -->
+    <div class="mask" id="afterSaleSheet" onclick="onMaskClick(event, 'afterSaleSheet')">
+      <div class="sheet" role="dialog" aria-label="售后与退款">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 class="sheet-title">退款与售后</h3>
+          <button type="button" class="sheet-close" aria-label="关闭" onclick="closeMask('afterSaleSheet')">×</button>
+        </div>
+        <div id="afterSaleBody"></div>
+      </div>
+    </div>
+
+    <!-- Overlay 3: QC Photo Lightbox -->
+    <div class="mask" id="qcLightbox" onclick="onMaskClick(event, 'qcLightbox')">
+      <div class="sheet" role="dialog" aria-label="发货前质检实拍">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 class="sheet-title" id="qcLightTitle">发货前正侧质检实拍</h3>
+          <button type="button" class="sheet-close" aria-label="关闭" onclick="closeMask('qcLightbox')">×</button>
+        </div>
+        <div id="qcLightBody"></div>
+      </div>
+    </div>
+
+    <!-- Overlay 4: Creator Share Code Sheet -->
+    <div class="mask" id="shareCodeSheet" onclick="onMaskClick(event, 'shareCodeSheet')">
+      <div class="sheet" role="dialog" aria-label="粉丝下单专属码">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 class="sheet-title">粉丝下单专属码</h3>
+          <button type="button" class="sheet-close" aria-label="关闭" onclick="closeMask('shareCodeSheet')">×</button>
+        </div>
+        <div id="shareCodeBody"></div>
+      </div>
+    </div>
+
+    <!-- Overlay 5: Zero-Profit Ledger Sheet -->
+    <div class="mask" id="ledgerSheet" onclick="onMaskClick(event, 'ledgerSheet')">
+      <div class="sheet" role="dialog" aria-label="无利润专款费用构成">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 class="sheet-title">¥29 小蘑菇费用构成公示</h3>
+          <button type="button" class="sheet-close" aria-label="关闭" onclick="closeMask('ledgerSheet')">×</button>
+        </div>
+        <div id="ledgerSheetBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Desktop Reviewer Panel -->
+  <aside class="reviewer" aria-label="设计提案与跳页评审台">
+    <div>
+      <h1 class="rev-h1">买家端草稿 v1（零售 + 创作者代钩）</h1>
+      <p class="rev-sub">纯零售消费者主舞台 + 多渠道包裹扫码认领 + 博主/创作者找云端织女代钩独立分舱。手机浏览器打开自动隐藏本栏全屏体验。</p>
+    </div>
+
+    <div class="rev-group">
+      <div class="rev-lbl">信息架构双方案比选（真实结构差异）</div>
+      <div class="rev-grid">
+        <button type="button" class="rev-btn" id="var-isolated" onclick="setVariant('isolated')">
+          <span>A · 双舱隔离（推荐）</span>
+        </button>
+        <button type="button" class="rev-btn" id="var-three_tab" onclick="setVariant('three_tab')">
+          <span>B · 三栏共显对比</span>
+        </button>
+      </div>
+      <div class="rev-note" id="variantNote"></div>
+    </div>
+
+    <div class="rev-group">
+      <div class="rev-lbl">一、C 端零售与多渠道认领（8 屏）</div>
+      <div class="rev-grid" id="navRetail"></div>
+    </div>
+
+    <div class="rev-group">
+      <div class="rev-lbl">二、创作者代钩独立分舱（5 屏）</div>
+      <div class="rev-grid" id="navCreator"></div>
+    </div>
+
+    <div class="rev-group">
+      <div class="rev-lbl">本稿关键防踩坑设计点</div>
+      <div class="rev-note">
+        1. <b>C 端零“代钩/批发”出戏</b>：市集里博主作品以「原创创作者联名 · 签约手艺人现钩」呈现，保护情绪溢价。<br/>
+        2. <b>多渠道不强导流</b>：抖店/小红书成交后，凭随袋卡片码来小程序认领手作护照与质检实拍，自然沉淀复购。<br/>
+        3. <b>创作者不碰织女隐私</b>：企划内只见匿名工号与省份（如 <code>浙江 · #W0205</code>），图解加密限时开放，既防跳单又防盗图解。
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script>
+const YARN_12 = [
+  { code: "Y01", name: "奶白", hex: "#F7F3E9" },
+  { code: "Y02", name: "浅棕", hex: "#C89B73" },
+  { code: "Y03", name: "焦糖", hex: "#8F5834" },
+  { code: "Y04", name: "大红", hex: "#C84B3E" },
+  { code: "Y05", name: "樱粉", hex: "#ECB6BE" },
+  { code: "Y06", name: "鹅黄", hex: "#F2CF66" },
+  { code: "Y07", name: "嫩绿", hex: "#8AB67D" },
+  { code: "Y08", name: "雾蓝", hex: "#7698B8" },
+  { code: "Y09", name: "香芋", hex: "#B59EC9" },
+  { code: "Y10", name: "橘橙", hex: "#E38B4F" },
+  { code: "Y11", name: "炭灰", hex: "#545B66" },
+  { code: "Y12", name: "墨黑", hex: "#23262B" }
+];
+
+const CREATORS = [
+  {
+    id: "cr_lin",
+    name: "林小葵手作",
+    handle: "@林小葵手作",
+    platform: "小红书 12.4 万粉",
+    avatarText: "葵",
+    avatarClass: "warm",
+    bio: "专注植物与猫咪原创钩织设计，全部联名款由无限天真签约手艺人按原版图解现钩直发。",
+    qcModeLabel: "创作者亲自审照把关",
+    deliveredCount: 386,
+    followed: false
+  },
+  {
+    id: "cr_ju",
+    name: "阿橘慢钩",
+    handle: "@阿橘慢钩",
+    platform: "抖音 8.9 万粉",
+    avatarText: "橘",
+    avatarClass: "moss",
+    bio: "喜欢把水果做成软乎乎的桌面小摆件，通过云端手艺人产能把每期手作送到粉丝手里。",
+    qcModeLabel: "平台标准正侧双图验货",
+    deliveredCount: 214,
+    followed: true
+  }
+];
+
+const PRODUCTS = [
+  {
+    id: "p_sunflower",
+    skuCode: "CR-KUI-01",
+    art: "sunflower",
+    title: "晴日向日葵猫爪包挂",
+    subtitle: "林小葵原创 · 现钩 3–5 天发",
+    price: 78,
+    customFee: 8,
+    allowCustom: true,
+    isZero: false,
+    saleType: "mto",
+    category: "creator",
+    creatorId: "cr_lin",
+    creatorBadge: "林小葵原创 · 亲把关",
+    size: "高约 7 厘米",
+    eta: "现钩 3–5 天内直发",
+    avail: 14,
+    yarns: ["Y06", "Y03", "Y01", "Y05"],
+    desc: "由原创设计师 @林小葵手作 提供正版图解，平台统一 12 色棉线发给签约手艺人现钩，每只发货前经正侧双图核验并由创作者抽查把关。"
+  },
+  {
+    id: "p_sasa",
+    skuCode: "TZ-SASA-01",
+    art: "bear",
+    title: "sasa 奶油小熊包挂",
+    subtitle: "天真宝宝原创 · 现钩 3–5 天发",
+    price: 68,
+    customFee: 8,
+    allowCustom: true,
+    isZero: false,
+    saleType: "mto",
+    category: "official",
+    creatorId: "",
+    creatorBadge: "平台原创主打",
+    size: "高约 6 厘米",
+    eta: "现钩 3–5 天内直发",
+    avail: 12,
+    yarns: ["Y01", "Y02", "Y05"],
+    desc: "无限天真自有原创 IP「天真宝宝」常驻爆款，全身纯毛线钩绣无小配件，手感圆润饱满。"
+  },
+  {
+    id: "p_mush",
+    skuCode: "TZ-MUSH-01",
+    art: "mushroom",
+    title: "小红帽蘑菇钥匙扣",
+    subtitle: "直播间同步 · 无利润公开账本",
+    price: 29,
+    customFee: 0,
+    allowCustom: false,
+    isZero: true,
+    saleType: "mto",
+    category: "zero",
+    creatorId: "",
+    creatorBadge: "无利润透明专款",
+    size: "高约 5 厘米",
+    eta: "现钩 3–5 天内直发",
+    avail: 18,
+    yarns: ["Y04", "Y01"],
+    desc: "与抖音直播间同款同价的无利润透明专款，完整公开手工费、毛线补贴与快递成本，让每一分去向可核验。",
+    cost: [
+      ["手艺人纯手工费（全额入卡）", "¥18.00"],
+      ["指定毛线补贴池", "¥4.50"],
+      ["防拆袋与全国直发运费", "¥5.60"],
+      ["微信支付与系统运维", "¥0.90"],
+      ["本款平台净利", "¥0.00"]
+    ]
+  },
+  {
+    id: "p_orange",
+    skuCode: "CR-AJU-02",
+    art: "orange",
+    title: "大吉胖橘桌面摆件",
+    subtitle: "阿橘慢钩原创 · 现钩 3–5 天发",
+    price: 82,
+    customFee: 8,
+    allowCustom: true,
+    isZero: false,
+    saleType: "mto",
+    category: "creator",
+    creatorId: "cr_ju",
+    creatorBadge: "阿橘慢钩原创",
+    size: "高约 9 厘米",
+    eta: "现钩 3–5 天内直发",
+    avail: 9,
+    yarns: ["Y10", "Y07", "Y01"],
+    desc: "抖音 8.9 万粉手工博主 @阿橘慢钩 爆款视频同款，委托无限天真签约手艺人按标准图解现钩直发。"
+  },
+  {
+    id: "p_sheep",
+    skuCode: "TZ-SHEEP-01",
+    art: "sheep",
+    title: "软萌小羊桌面摆件",
+    subtitle: "已验成品 · 48 小时现货直发",
+    price: 76,
+    customFee: 0,
+    allowCustom: false,
+    isZero: false,
+    saleType: "stock",
+    category: "stock",
+    creatorId: "",
+    creatorBadge: "48h 已验现货",
+    size: "高约 11 厘米",
+    eta: "现货 48 小时内发出",
+    avail: 3,
+    yarns: ["Y01", "Y02"],
+    desc: "已通过平台正侧双图验货并贴好一次性防拆封条的在手成品，适合急用送礼、不想等待现钩排期的买家。"
+  },
+  {
+    id: "p_papa",
+    skuCode: "TZ-PAPA-01",
+    art: "bunny",
+    title: "papa 垂耳兔摆件",
+    subtitle: "本期排期已满 · 可订到货提醒",
+    price: 88,
+    customFee: 8,
+    allowCustom: true,
+    isZero: false,
+    saleType: "mto",
+    category: "official",
+    creatorId: "",
+    creatorBadge: "本期已满",
+    size: "高约 11 厘米",
+    eta: "预计下周二开放排单",
+    avail: 0,
+    yarns: ["Y01", "Y05"],
+    desc: "为守住每只手作的工时质量，单期按手艺人可用工时限量开放，排满即止绝不赶工。"
+  }
+];
+
+const ORDERS = [
+  {
+    id: "ord_261204_01",
+    productId: "p_sunflower",
+    art: "sunflower",
+    title: "晴日向日葵猫爪包挂",
+    creatorLabel: "林小葵原创联名",
+    channel: "微信小程序",
+    paid: 86,
+    customText: "SY",
+    status: "品控通过 · 待寄出",
+    stage: "qc_done",
+    prov: "浙江",
+    weaverCode: "#W0205",
+    bagCode: "STK-882910",
+    date: "2026.12.04",
+    qcBy: "创作者 @林小葵手作 已确认",
+    steps: [
+      { t: "加密下单（收件门牌与手机号全程隐去）", s: "12-01 20:14", state: "done" },
+      { t: "浙江 · 工号 #W0205 手艺人按原版图解完工并直绣 SY", s: "12-03 18:40", state: "done" },
+      { t: "正侧双图验货通过（尺寸饱满度达标，直绣字母核对无误）", s: "12-04 09:15", state: "done" },
+      { t: "已贴一次性防拆封条装袋，快递员今日上门揽收", s: "预计 2 小时内更新单号", state: "now" }
+    ]
+  },
+  {
+    id: "ord_261204_02",
+    productId: "p_mush",
+    art: "mushroom",
+    title: "小红帽蘑菇钥匙扣（透明专款）",
+    creatorLabel: "直播间同款无利润",
+    channel: "微信小程序",
+    paid: 29,
+    customText: "",
+    status: "等待手艺人接单",
+    stage: "waiting",
+    prov: "待匹配",
+    weaverCode: "待分配",
+    bagCode: "待贴码",
+    date: "排单中",
+    qcBy: "完工后正侧双图验货",
+    steps: [
+      { t: "加密下单支付成功", s: "12-04 14:20", state: "done" },
+      { t: "正在按省份与空闲工时匹配手艺人（接单前支持一键全额秒退）", s: "当前进度", state: "now" }
+    ]
+  },
+  {
+    id: "ord_261129_03",
+    productId: "p_sasa",
+    art: "bear",
+    title: "sasa 奶油小熊包挂",
+    creatorLabel: "平台原创主打",
+    channel: "抖音小店 · 已扫码认领",
+    paid: 68,
+    customText: "",
+    status: "已签收 · 常规可退",
+    stage: "signed",
+    prov: "江苏",
+    weaverCode: "#W0118",
+    bagCode: "STK-774102",
+    date: "2026.11.29",
+    qcBy: "平台审核人员验货评定：很精致",
+    steps: [
+      { t: "抖音小店成交，订单已通过随袋卡片码认领至本护照", s: "11-24 21:05", state: "done" },
+      { t: "江苏 · 工号 #W0118 手艺人现钩完成并过审", s: "11-27 11:32", state: "done" },
+      { t: "已签收（外袋防拆封条完好可 7 天无理由退回平台退货点，抖店售后保障不受影响）", s: "11-29 16:10", state: "done" }
+    ]
+  }
+];
+
+const CREATOR_PROJECTS = [
+  {
+    id: "prj_kui_01",
+    title: "晴日向日葵猫爪包挂",
+    skuCode: "CR-KUI-01",
+    art: "sunflower",
+    mode: "dropship",
+    modeLabel: "粉丝开团 · 织女一件代发",
+    qcOwner: "creator_led",
+    qcLabel: "创作者亲自审照把关",
+    status: "active",
+    statusLabel: "开团代钩中",
+    retailPrice: 78,
+    royaltyPerUnit: 12,
+    trafficBonusPerUnit: 6,
+    qcFeePerUnit: 2,
+    quotaTotal: 40,
+    quotaDone: 26,
+    quotaMaking: 8,
+    paused: false,
+    weavers: [
+      { prov: "浙江", code: "#W0205", tier: "熟手", status: "正制第 3 只 · 预计今晚传图" },
+      { prov: "江苏", code: "#W0118", tier: "熟手", status: "已过验 6 只 · 零返工" },
+      { prov: "安徽", code: "#W0312", tier: "签约手艺人", status: "已交图待你审照把关" }
+    ]
+  },
+  {
+    id: "prj_kui_02",
+    title: "小雏菊耳机保护套",
+    skuCode: "CR-KUI-02",
+    art: "sheep",
+    mode: "batch_self",
+    modeLabel: "小批代钩 · 寄给创作者自用",
+    qcOwner: "creator_led",
+    qcLabel: "创作者亲自定版",
+    status: "sampling",
+    statusLabel: "打样试钩中（1/2）",
+    retailPrice: 0,
+    royaltyPerUnit: 0,
+    trafficBonusPerUnit: 0,
+    qcFeePerUnit: 0,
+    quotaTotal: 25,
+    quotaDone: 1,
+    quotaMaking: 1,
+    paused: false,
+    weavers: [
+      { prov: "浙江", code: "#W0089", tier: "打样熟手", status: "首件试钩样已寄出核对" }
+    ]
+  }
+];
+
+const CREATOR_QC_QUEUE = [
+  {
+    id: "cqc_01",
+    projectId: "prj_kui_01",
+    projectTitle: "晴日向日葵猫爪包挂",
+    art: "sunflower",
+    prov: "安徽",
+    weaverCode: "#W0312",
+    customText: "MK",
+    submittedAt: "18 分钟前",
+    note: "花瓣按原版 12 针长针收边，背面纯毛线直绣 MK。"
+  },
+  {
+    id: "cqc_02",
+    projectId: "prj_kui_01",
+    projectTitle: "晴日向日葵猫爪包挂",
+    art: "sunflower",
+    prov: "浙江",
+    weaverCode: "#W0205",
+    customText: "",
+    submittedAt: "41 分钟前",
+    note: "标准无绣字款，正面配 6 厘米刻度卡、侧面轻捏验饱满。"
+  }
+];
+
+const REJECT_TAGS = ["尺寸超差", "五官/花瓣歪斜", "瘪塌露棉", "收口线头", "颜色有误", "直绣字母有误"];
+
+const CREATOR_LEDGER = [
+  { id: "cl_1", title: "晴日向日葵猫爪（粉丝专属码成交）", date: "12-03", status: "已入可提现", breakdown: "创作 ¥12 + 引流 ¥6 + 把关 ¥2", amount: 20 },
+  { id: "cl_2", title: "晴日向日葵猫爪（市集自然成交）", date: "12-02", status: "已入可提现", breakdown: "创作 ¥12 + 把关 ¥2", amount: 14 },
+  { id: "cl_3", title: "晴日向日葵猫爪（签收满 7 天结算中）", date: "12-04", status: "待签收满 7 天", breakdown: "创作 ¥12 + 引流 ¥6 + 把关 ¥2", amount: 20 }
+];
+
+const SCREENS = {
+  mall:            { title: "无限天真",      root: true,  creator: false, label: "天真市集（零售首页）" },
+  creator_dir:     { title: "原创创作者",    root: false, creator: false, label: "创作者馆总览" },
+  creator_shop:    { title: "林小葵手作",    root: false, creator: false, label: "创作者专属落地馆" },
+  detail:          { title: "手作详情",      root: false, creator: false, label: "作品详情与直绣定制" },
+  checkout:        { title: "确认下单",      root: false, creator: false, label: "加密下单与微信支付" },
+  mine:            { title: "我的",          root: true,  creator: false, label: "我的订单与多渠道入口" },
+  claim:           { title: "认领手作护照",  root: false, creator: false, label: "公域包裹扫码认领" },
+  order_track:     { title: "手作实况",      root: false, creator: false, label: "订单实况与翻转纪念卡" },
+  creator_hub:     { title: "创作者工作台",  root: false, creator: true,  label: "创作者工作台（含未入驻态）" },
+  creator_new:     { title: "发起代钩企划",  root: false, creator: true,  label: "发起新代钩企划" },
+  creator_project: { title: "企划排期管理",  root: false, creator: true,  label: "企划进度与粉丝专属码" },
+  creator_qc:      { title: "创作者把关审照",root: false, creator: true,  label: "创作者亲自把关审照" },
+  creator_earnings:{ title: "创作分成账单",  root: false, creator: true,  label: "创作分成与结算明细" }
+};
+
+const state = {
+  variant: "isolated", // isolated | three_tab
+  screen: "mall",
+  history: [],
+  dir: "fwd",
+  mallFilter: "all",
+  selectedProductId: "p_sunflower",
+  selectedCreatorId: "cr_lin",
+  selectedOrderId: "ord_261204_01",
+  selectedProjectId: "prj_kui_01",
+  customOn: false,
+  customLetters: "SY",
+  agreedNoReturn: false,
+  agreeErr: false,
+  postcardBack: false,
+  claimCodeInput: "STK-904215",
+  claimResult: null,
+  creatorAuthed: true,
+  // New project form
+  newTitle: "",
+  newMode: "dropship", // dropship | batch_self
+  newQcOwner: "creator_led", // creator_led | platform
+  newQty: "30",
+  newYarns: ["Y01", "Y06", "Y03"],
+  newPatternAttached: false,
+  newCopyrightAgreed: false,
+  newFormErr: "",
+  // Creator QC
+  qcIdx: 0,
+  qcRejectOpen: false,
+  qcSelectedTags: [],
+  qcOpenedAt: Date.now(),
+  qcDoneIds: [],
+  // Mask stack
+  maskStack: []
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 2000);
+}
+
+function syncUrl() {
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set("v", state.variant);
+    u.searchParams.set("s", state.screen);
+    window.history.replaceState(null, "", u.toString());
+  } catch (_) {}
+}
+
+function artSvg(kind, size = 104, embText = "") {
+  const emb = embText
+    ? `<rect x="27" y="55" width="26" height="12" rx="4" fill="#293B63" opacity="0.92"/><text x="40" y="64" text-anchor="middle" font-size="8" font-weight="700" fill="#FAF5EC" letter-spacing="0.8">${esc(embText)}</text>`
+    : "";
+  if (kind === "sunflower") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="40" cy="70" rx="20" ry="4" fill="#E3DAC8"/>
+      <circle cx="40" cy="18" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="56" cy="24" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="62" cy="40" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="56" cy="56" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="40" cy="61" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="24" cy="56" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="18" cy="40" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="24" cy="24" r="8" fill="#F2CF66" stroke="#293B63" stroke-width="1.9"/>
+      <circle cx="40" cy="40" r="19" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <circle cx="32" cy="34" r="4" fill="#EBB7BE"/>
+      <circle cx="40" cy="30" r="4" fill="#EBB7BE"/>
+      <circle cx="48" cy="34" r="4" fill="#EBB7BE"/>
+      <ellipse cx="40" cy="45" rx="9" ry="6.5" fill="#EBB7BE"/>
+      ${emb}
+    </svg>`;
+  }
+  if (kind === "orange") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="40" cy="69" rx="21" ry="4" fill="#E3DAC8"/>
+      <path d="M40 20C43 12 52 12 55 18C49 22 44 23 40 20Z" fill="#7CA86F" stroke="#293B63" stroke-width="1.9"/>
+      <path d="M40 21V15" stroke="#5A4438" stroke-width="2.4" stroke-linecap="round"/>
+      <ellipse cx="40" cy="45" rx="23" ry="20" fill="#E38B4F" stroke="#293B63" stroke-width="2.1"/>
+      <ellipse cx="40" cy="45" rx="18" ry="15" stroke="#FAF5EC" stroke-width="1" stroke-dasharray="2.5 3" opacity="0.55"/>
+      <circle cx="33" cy="42" r="2.2" fill="#293B63"/><circle cx="47" cy="42" r="2.2" fill="#293B63"/>
+      <path d="M37 48Q40 50.5 43 48" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+      ${emb}
+    </svg>`;
+  }
+  if (kind === "mushroom") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="40" cy="68" rx="18" ry="4" fill="#E3DAC8"/>
+      <path d="M14 42C14 22 26 12 40 12C54 12 66 22 66 42H14Z" fill="#C85A48" stroke="#293B63" stroke-width="2.1"/>
+      <path d="M18 37H62" stroke="#FAF5EC" stroke-width="1" stroke-dasharray="2.5 3" opacity="0.55"/>
+      <circle cx="30" cy="27" r="4.5" fill="#FAF5EC"/><circle cx="49" cy="24" r="3.5" fill="#FAF5EC"/><circle cx="43" cy="34" r="4" fill="#FAF5EC"/>
+      <rect x="28" y="42" width="24" height="23" rx="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <circle cx="36" cy="51" r="2.1" fill="#293B63"/><circle cx="44" cy="51" r="2.1" fill="#293B63"/>
+      <path d="M37 56Q40 58.5 43 56" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+  }
+  if (kind === "bunny") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="40" cy="70" rx="20" ry="4" fill="#E3DAC8"/>
+      <ellipse cx="23" cy="43" rx="7" ry="17" transform="rotate(14 23 43)" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <ellipse cx="57" cy="43" rx="7" ry="17" transform="rotate(-14 57 43)" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <ellipse cx="23" cy="45" rx="3.2" ry="10" transform="rotate(14 23 45)" fill="#F1CCD3"/>
+      <ellipse cx="57" cy="45" rx="3.2" ry="10" transform="rotate(-14 57 45)" fill="#F1CCD3"/>
+      <circle cx="40" cy="43" r="20" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <circle cx="34" cy="41" r="2.2" fill="#293B63"/><circle cx="46" cy="41" r="2.2" fill="#293B63"/>
+      <circle cx="29" cy="46" r="3" fill="#EBB7BE" opacity="0.72"/><circle cx="51" cy="46" r="3" fill="#EBB7BE" opacity="0.72"/>
+      <path d="M38 46L40 48L42 46" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+      ${emb}
+    </svg>`;
+  }
+  if (kind === "sheep") {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <ellipse cx="40" cy="69" rx="20" ry="4" fill="#E3DAC8"/>
+      <circle cx="40" cy="22" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>
+      <circle cx="25" cy="33" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>
+      <circle cx="55" cy="33" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>
+      <circle cx="28" cy="50" r="9" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>
+      <circle cx="52" cy="50" r="9" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>
+      <circle cx="40" cy="44" r="17" fill="#E6DAC7" stroke="#293B63" stroke-width="2.1"/>
+      <circle cx="34" cy="42" r="2.2" fill="#293B63"/><circle cx="46" cy="42" r="2.2" fill="#293B63"/>
+      <path d="M37 48Q40 51 43 48" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>
+    </svg>`;
+  }
+  return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+    <ellipse cx="40" cy="69" rx="21" ry="4" fill="#E3DAC8"/>
+    <circle cx="24" cy="24" r="9.5" fill="#B47449" stroke="#293B63" stroke-width="2.1"/>
+    <circle cx="56" cy="24" r="9.5" fill="#B47449" stroke="#293B63" stroke-width="2.1"/>
+    <circle cx="24" cy="24" r="4.5" fill="#DFB89A"/><circle cx="56" cy="24" r="4.5" fill="#DFB89A"/>
+    <circle cx="40" cy="43" r="21" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+    <circle cx="40" cy="43" r="17" stroke="#DFD5C3" stroke-width="1" stroke-dasharray="2.2 3"/>
+    <ellipse cx="40" cy="47" rx="8.5" ry="6.2" fill="#E6DAC7"/>
+    <circle cx="33" cy="39" r="2.3" fill="#293B63"/><circle cx="47" cy="39" r="2.3" fill="#293B63"/>
+    <circle cx="40" cy="45" r="2.1" fill="#5A4438"/>
+    <circle cx="27" cy="45" r="3.3" fill="#EBB7BE" opacity="0.68"/><circle cx="53" cy="45" r="3.3" fill="#EBB7BE" opacity="0.68"/>
+    ${emb}
+  </svg>`;
+}
+
+function qcPhotoSvg(kind, angle, embText = "") {
+  const ruler = `<rect x="16" y="16" width="16" height="106" rx="3" fill="#EEF0F4" stroke="#293B63" stroke-width="1.4"/>
+    <path d="M16 34H26M16 52H23M16 70H26M16 88H23M16 106H26" stroke="#293B63" stroke-width="1.3"/>
+    <text x="36" y="37" font-size="10" fill="#293B63" font-weight="600">7 厘米标准线</text>
+    <line x1="32" y1="34" x2="210" y2="34" stroke="#177245" stroke-width="1.2" stroke-dasharray="3 3"/>`;
+  if (angle === "side") {
+    return `<svg width="260" height="132" viewBox="0 0 260 132" fill="none" aria-hidden="true">
+      <rect x="8" y="8" width="244" height="116" rx="10" fill="#F8F5EE"/>
+      <ellipse cx="130" cy="110" rx="54" ry="8" fill="#E4DCCB"/>
+      <ellipse cx="130" cy="68" rx="44" ry="38" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/>
+      <path d="M108 66C116 58 144 58 152 66" stroke="#C89B73" stroke-width="1.8" stroke-dasharray="3 3"/>
+      <circle cx="130" cy="68" r="10" stroke="#177245" stroke-width="1.6" stroke-dasharray="2.5 2.5"/>
+      <text x="130" y="25" text-anchor="middle" font-size="11" fill="#177245" font-weight="600">侧面饱满无瘪塌 · 收口齐整</text>
+    </svg>`;
+  }
+  return `<svg width="260" height="132" viewBox="0 0 260 132" fill="none" aria-hidden="true">
+    <rect x="8" y="8" width="244" height="116" rx="10" fill="#F8F5EE"/>
+    ${ruler}
+    <g transform="translate(96, 26)">${artSvg(kind, 92, embText)}</g>
+  </svg>`;
+}
+
+function getProd(id) { return PRODUCTS.find(p => p.id === id) || PRODUCTS[0]; }
+function getCreator(id) { return CREATORS.find(c => c.id === id) || CREATORS[0]; }
+function getOrder(id) { return ORDERS.find(o => o.id === id) || ORDERS[0]; }
+function getProject(id) { return CREATOR_PROJECTS.find(p => p.id === id) || CREATOR_PROJECTS[0]; }
+
+function isRootScreen(id) {
+  if (id === "mall" || id === "mine") return true;
+  if (state.variant === "three_tab" && id === "creator_dir") return true;
+  return false;
+}
+
+function navigate(screenId, opts = {}) {
+  if (!SCREENS[screenId]) return;
+  if (!opts.replace && state.screen !== screenId) {
+    if (isRootScreen(screenId)) {
+      state.history = [];
+    } else {
+      state.history.push(state.screen);
+    }
+  }
+  state.dir = opts.dir || "fwd";
+  state.screen = screenId;
+  if (screenId === "creator_qc") {
+    state.qcOpenedAt = Date.now();
+    state.qcRejectOpen = false;
+    state.qcSelectedTags = [];
+  }
+  render();
+  syncUrl();
+}
+
+function goBack() {
+  if (state.history.length > 0) {
+    const prev = state.history.pop();
+    state.dir = "back";
+    state.screen = prev;
+  } else {
+    state.dir = "back";
+    state.screen = SCREENS[state.screen].creator ? "mine" : "mall";
+  }
+  render();
+  syncUrl();
+}
+
+function exitCreatorSpace() {
+  state.history = [];
+  state.dir = "back";
+  state.screen = "mall";
+  render();
+  syncUrl();
+  showToast("已切换回零售市集");
+}
+
+function setVariant(v) {
+  state.variant = v;
+  if (v === "isolated" && state.screen === "creator_dir") {
+    state.history = ["mall"];
+  }
+  render();
+  syncUrl();
+}
+
+function openProduct(prodId) {
+  state.selectedProductId = prodId;
+  state.customOn = false;
+  state.agreedNoReturn = false;
+  state.agreeErr = false;
+  navigate("detail");
+}
+
+function openCreatorShop(creatorId) {
+  state.selectedCreatorId = creatorId;
+  navigate("creator_shop");
+}
+
+function openOrder(orderId) {
+  state.selectedOrderId = orderId;
+  state.postcardBack = false;
+  navigate("order_track");
+}
+
+function openProject(projectId) {
+  state.selectedProjectId = projectId;
+  navigate("creator_project");
+}
+
+/* ===== LIFO Mask Stack ===== */
+function openMask(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add("open");
+  state.maskStack = state.maskStack.filter(x => x !== id);
+  state.maskStack.push(id);
+}
+
+function closeMask(id) {
+  const target = id || state.maskStack[state.maskStack.length - 1];
+  if (!target) return;
+  const el = document.getElementById(target);
+  if (el) el.classList.remove("open");
+  state.maskStack = state.maskStack.filter(x => x !== target);
+}
+
+function onMaskClick(e, id) {
+  if (e.target === e.currentTarget) closeMask(id);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.maskStack.length > 0) {
+    closeMask();
+  }
+});
+
+/* ===== Actions ===== */
+function openLedgerSheet() {
+  const mush = getProd("p_mush");
+  document.getElementById("ledgerSheetBody").innerHTML = `
+    <div class="notice-bar ok">与抖音直播间同款同价 ¥29。仅无利润专款公开费用明细，常规原创款保留合理毛利维持平台运转。</div>
+    <div class="l2-card">
+      <div class="cost-table">
+        ${mush.cost.map((row, idx) => `<div class="cost-row ${idx === mush.cost.length - 1 ? "total" : ""}"><span>${esc(row[0])}</span><strong>${esc(row[1])}</strong></div>`).join("")}
+      </div>
+    </div>
+    <button type="button" class="btn primary full" onclick="closeMask('ledgerSheet'); openProduct('p_mush');">去看看 ¥29 小蘑菇</button>
+  `;
+  openMask("ledgerSheet");
+}
+
+function toggleCustom() {
+  state.customOn = !state.customOn;
+  state.agreedNoReturn = false;
+  state.agreeErr = false;
+  render();
+}
+
+function updateLetters(val) {
+  const clean = val.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 3);
+  state.customLetters = clean;
+  render();
+  const inp = document.getElementById("embInput");
+  if (inp) { inp.focus(); inp.setSelectionRange(clean.length, clean.length); }
+}
+
+function startWechatPay() {
+  const p = getProd(state.selectedProductId);
+  if (state.customOn && !state.agreedNoReturn) {
+    state.agreeErr = true;
+    render();
+    showToast("请先勾选直绣定制退换说明");
+    return;
+  }
+  const total = p.price + (state.customOn ? p.customFee : 0);
+  document.getElementById("paySheetBody").innerHTML = `
+    <div style="text-align:center;padding:6px 0 4px;">
+      <div style="font-size:14px;color:var(--ink-mid);">无限天真手作商城</div>
+      <div style="font-size:34px;font-weight:600;font-variant-numeric:tabular-nums;margin-top:4px;">¥${total}.00</div>
+    </div>
+    <div class="l2-recess">
+      <div class="cost-row"><span>付款方式</span><strong>零钱（微信支付）</strong></div>
+      <div class="cost-row"><span>隐私保护</span><strong>手艺人不可见门牌与手机号</strong></div>
+    </div>
+    <button type="button" class="btn wx full" onclick="confirmWechatPay()">确认支付 ¥${total}.00</button>
+  `;
+  openMask("paySheet");
+}
+
+function confirmWechatPay() {
+  const p = getProd(state.selectedProductId);
+  const total = p.price + (state.customOn ? p.customFee : 0);
+  const emb = state.customOn ? (state.customLetters || "SY") : "";
+  const newOrd = {
+    id: "ord_new_" + Date.now(),
+    productId: p.id,
+    art: p.art,
+    title: p.title,
+    creatorLabel: p.creatorBadge,
+    channel: "微信小程序",
+    paid: total,
+    customText: emb,
+    status: p.saleType === "stock" ? "现货已锁定 · 48h 内发出" : "等待手艺人接单",
+    stage: "waiting",
+    prov: "待匹配",
+    weaverCode: "待分配",
+    bagCode: "待贴码",
+    date: "刚刚下单",
+    qcBy: "完工后正侧双图验货",
+    steps: [
+      { t: "微信加密下单成功（收件门牌与手机号已脱敏）", s: "刚刚", state: "done" },
+      { t: p.saleType === "stock" ? "手艺人正在核对防拆封条准备寄出" : "等待匹配签约手艺人接单（接单前可一键全额秒退）", s: "进行中", state: "now" }
+    ]
+  };
+  ORDERS.unshift(newOrd);
+  state.selectedOrderId = newOrd.id;
+  state.postcardBack = false;
+  closeMask("paySheet");
+  state.history = ["mine"];
+  navigate("order_track", { replace: true });
+  showToast("支付成功，已生成加密手作实况");
+}
+
+function openQcLightbox(art, title, subText, embText) {
+  document.getElementById("qcLightTitle").textContent = title || "发货前正侧质检实拍";
+  document.getElementById("qcLightBody").innerHTML = `
+    <div class="notice-bar">${esc(subText)}</div>
+    <div class="l2-card" style="padding:10px;">
+      <div style="font-size:13px;font-weight:600;color:var(--ink-mid);">1. 正面压 7 厘米刻度卡</div>
+      <div style="display:flex;justify-content:center;background:var(--craft-bg);border-radius:10px;padding:6px;">${qcPhotoSvg(art, "front", embText)}</div>
+      <div style="font-size:13px;font-weight:600;color:var(--ink-mid);margin-top:4px;">2. 侧面饱满度与收口细节</div>
+      <div style="display:flex;justify-content:center;background:var(--craft-bg);border-radius:10px;padding:6px;">${qcPhotoSvg(art, "side", embText)}</div>
+    </div>
+    <button type="button" class="btn primary full" onclick="closeMask('qcLightbox')">看完了</button>
+  `;
+  openMask("qcLightbox");
+}
+
+function openAfterSaleSheet() {
+  const o = getOrder(state.selectedOrderId);
+  let body = "";
+  if (o.channel.includes("抖音")) {
+    body = `
+      <div class="notice-bar">本单在抖音小店成交，原平台资金担保与 7 天无理由售后权全程有效。请直接前往抖音订单页发起售后，平台退货站点统一验封签处理。</div>
+      <button type="button" class="btn primary full" onclick="closeMask('afterSaleSheet'); showToast('已复制抖店订单号，可直接去原平台售后');">一键复制原平台订单号</button>
+    `;
+  } else if (o.stage === "waiting") {
+    body = `
+      <div class="notice-bar ok">手艺人尚未接单开工，现在申请可由系统自动全额原路退回微信零钱。</div>
+      <button type="button" class="btn danger full" onclick="cancelWaitingOrder()">立即全额秒退 ¥${o.paid}.00</button>
+    `;
+  } else if (o.customText) {
+    body = `
+      <div class="notice-bar warn">本单含纯毛线直绣「${esc(o.customText)}」定制，开工后不支持 7 天无理由退货；如收到存在工艺瑕疵或绣字有误，平台全额包退并承担运费。</div>
+      <button type="button" class="btn primary full" onclick="closeMask('afterSaleSheet'); showToast('已登记质量问题售后，客服 2 小时内联系');">提交质量问题凭证</button>
+    `;
+  } else {
+    body = `
+      <div class="notice-bar">常规款签收后保持外袋一次性防拆封条完好，支持 7 天无理由退回平台退货站点，验袋无误后全额原路退回。</div>
+      <button type="button" class="btn primary full" onclick="closeMask('afterSaleSheet'); showToast('已申请退货，平台退货点地址已发送');">申请 7 天无理由退回站点</button>
+    `;
+  }
+  document.getElementById("afterSaleBody").innerHTML = body;
+  openMask("afterSaleSheet");
+}
+
+function cancelWaitingOrder() {
+  const o = getOrder(state.selectedOrderId);
+  o.status = "已全额原路退款";
+  o.stage = "refunded";
+  o.steps.push({ t: "派单前买家申请取消，系统已全额原路退回微信", s: "刚刚", state: "done" });
+  closeMask("afterSaleSheet");
+  render();
+  showToast("已全额原路退款");
+}
+
+function claimExternalOrder() {
+  const code = (state.claimCodeInput || "").trim().toUpperCase();
+  if (!code || code.length < 5) {
+    showToast("请输入包裹卡片上的袋码");
+    return;
+  }
+  const existing = ORDERS.find(o => o.bagCode === code);
+  if (existing) {
+    state.selectedOrderId = existing.id;
+    navigate("order_track");
+    showToast("已找到你认领过的手作护照");
+    return;
+  }
+  const claimed = {
+    id: "ord_claim_" + Date.now(),
+    productId: "p_orange",
+    art: "orange",
+    title: "大吉胖橘桌面摆件",
+    creatorLabel: "阿橘慢钩原创",
+    channel: "小红书店铺 · 已扫码认领",
+    paid: 82,
+    customText: "",
+    status: "已认领 · 手作护照生效",
+    stage: "signed",
+    prov: "福建",
+    weaverCode: "#W0164",
+    bagCode: code,
+    date: "2026.12.03",
+    qcBy: "平台审核人员验货评定：很精致",
+    steps: [
+      { t: "小红书店铺成交，已凭袋码认领电子手作护照", s: "刚刚", state: "done" },
+      { t: "福建 · 工号 #W0164 手艺人现钩完工并通过正侧双图验货", s: "12-01 15:22", state: "done" },
+      { t: "已贴一次性防拆封条发出（原平台售后担保全程保留）", s: "12-03 10:08", state: "done" }
+    ]
+  };
+  ORDERS.unshift(claimed);
+  state.selectedOrderId = claimed.id;
+  navigate("order_track");
+  showToast("认领成功，已加入你的手作护照");
+}
+
+function toggleYarnPick(code) {
+  if (state.newYarns.includes(code)) {
+    if (state.newYarns.length > 1) state.newYarns = state.newYarns.filter(x => x !== code);
+  } else {
+    state.newYarns.push(code);
+  }
+  render();
+}
+
+function submitCreatorProject() {
+  const title = (state.newTitle || "").trim() || "云朵小熊杯垫";
+  if (!state.newPatternAttached) {
+    state.newFormErr = "请先上传原创图解（平台自动转为防截屏水印歌词版，绝不向织女外泄原文件）。";
+    render();
+    return;
+  }
+  if (!state.newCopyrightAgreed) {
+    state.newFormErr = "请先勾选确认作品为本人原创或已获合法授权。";
+    render();
+    return;
+  }
+  state.newFormErr = "";
+  const qty = Math.max(5, Math.min(100, parseInt(state.newQty, 10) || 30));
+  const prj = {
+    id: "prj_new_" + Date.now(),
+    title,
+    skuCode: "CR-NEW-03",
+    art: "bear",
+    mode: state.newMode,
+    modeLabel: state.newMode === "dropship" ? "粉丝开团 · 织女一件代发" : "小批代钩 · 寄给创作者自用",
+    qcOwner: state.newQcOwner,
+    qcLabel: state.newQcOwner === "creator_led" ? "创作者亲自审照把关" : "平台审核人员把关",
+    status: "sampling",
+    statusLabel: "待平台核价与打样",
+    retailPrice: state.newMode === "dropship" ? 76 : 0,
+    royaltyPerUnit: state.newMode === "dropship" ? 12 : 0,
+    trafficBonusPerUnit: state.newMode === "dropship" ? 6 : 0,
+    qcFeePerUnit: state.newQcOwner === "creator_led" ? 2 : 0,
+    quotaTotal: qty,
+    quotaDone: 0,
+    quotaMaking: 1,
+    paused: false,
+    weavers: [
+      { prov: "浙江", code: "#W0104", tier: "打样熟手", status: "已匹配打样手艺人，24h 内确认工时与毛线用量" }
+    ]
+  };
+  CREATOR_PROJECTS.unshift(prj);
+  state.selectedProjectId = prj.id;
+  state.newTitle = "";
+  state.newPatternAttached = false;
+  state.newCopyrightAgreed = false;
+  state.creatorAuthed = true;
+  navigate("creator_project", { replace: true });
+  showToast("企划已提交，进入核价打样阶段");
+}
+
+function openShareCodeSheet(prjId) {
+  const prj = getProject(prjId || state.selectedProjectId);
+  document.getElementById("shareCodeBody").innerHTML = `
+    <div class="l1-brand" style="gap:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <span class="pill inv">粉丝专属归因码</span>
+        <span style="font-size:12px;opacity:0.82;">${esc(prj.skuCode)}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <div style="width:68px;height:68px;border-radius:12px;background:#FFFFFF;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+          ${artSvg(prj.art, 58)}
+        </div>
+        <div>
+          <div style="font-size:17px;font-weight:600;">${esc(prj.title)}</div>
+          <div style="font-size:13px;opacity:0.86;margin-top:3px;">粉丝扫码直达你的作品馆 · 成交自动归因引流分成 ¥${prj.trafficBonusPerUnit}/件</div>
+        </div>
+      </div>
+    </div>
+    <div class="l2-recess">
+      <div style="font-size:13px;color:var(--ink-mid);">适合贴在小红书/抖音评论区置顶、粉丝群或主页简介。粉丝看到的是纯粹设计师联名页，全程不露代钩后台。</div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn outline" style="flex:1;" onclick="closeMask('shareCodeSheet'); showToast('专属码图片已保存到相册');">保存海报码</button>
+      <button type="button" class="btn primary" style="flex:1;" onclick="closeMask('shareCodeSheet'); openCreatorShop('cr_lin');">预览粉丝落地页</button>
+    </div>
+  `;
+  openMask("shareCodeSheet");
+}
+
+function submitCreatorQc(verdict) {
+  const item = getPendingQcItem();
+  if (!item) return;
+  const elapsed = Date.now() - state.qcOpenedAt;
+  if (elapsed < 1800) {
+    showToast("请先核对正侧两张实拍细节再判定");
+    return;
+  }
+  if (verdict === "reject") {
+    if (!state.qcRejectOpen) {
+      state.qcRejectOpen = true;
+      render();
+      return;
+    }
+    if (state.qcSelectedTags.length === 0) {
+      showToast("请至少点选 1 个需调整的部位标签");
+      return;
+    }
+  }
+  state.qcDoneIds.push(item.id);
+  state.qcRejectOpen = false;
+  state.qcSelectedTags = [];
+  state.qcOpenedAt = Date.now();
+  render();
+  const label = verdict === "exquisite" ? "已评定「很精致」，放行装袋直发" : verdict === "pass" ? "已评定「合格可发」，放行装袋" : "已退回手艺人按部位微调（看图说话）";
+  showToast(label);
+}
+
+function getPendingQcItem() {
+  return CREATOR_QC_QUEUE.find(x => !state.qcDoneIds.includes(x.id)) || null;
+}
+
+/* ===== Screen Renderers ===== */
+function renderMall() {
+  const filtered = PRODUCTS.filter(p => {
+    if (state.mallFilter === "all") return true;
+    if (state.mallFilter === "creator") return p.category === "creator";
+    if (state.mallFilter === "stock") return p.saleType === "stock";
+    if (state.mallFilter === "zero") return p.isZero;
+    return true;
+  });
+  const hero = filtered[0] || PRODUCTS[0];
+  const rest = filtered.slice(1);
+  const heroCreator = hero.creatorId ? getCreator(hero.creatorId) : null;
+
+  return `
+    <div class="filter-row" role="tablist" aria-label="市集分类">
+      ${[
+        ["all", "全部手作"],
+        ["creator", "创作者原创"],
+        ["stock", "48h 现货"],
+        ["zero", "¥29 透明专款"]
+      ].map(([k, lbl]) => `<button type="button" class="fchip ${state.mallFilter === k ? "active" : ""}" onclick="state.mallFilter='${k}'; render();">${lbl}</button>`).join("")}
+    </div>
+
+    <!-- L1 Hero Featured Work -->
+    <section class="l1-card">
+      <div class="hero-art" onclick="openProduct('${hero.id}')" style="cursor:pointer;">
+        <div class="art-tag-tl">
+          <span class="pill brand">${esc(hero.creatorBadge)}</span>
+          ${hero.avail > 0 ? `<span class="pill ok">本期余 ${hero.avail} 件</span>` : `<span class="pill neutral">本期已满</span>`}
+        </div>
+        ${artSvg(hero.art, 128)}
+        <span class="art-tag-br">${esc(hero.size)} · 12 色统一棉线</span>
+      </div>
+      <div class="hero-body">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
+          <div>
+            <div style="font-size:18px;font-weight:600;color:var(--ink);">${esc(hero.title)}</div>
+            <div style="font-size:14px;color:var(--ink-mid);margin-top:2px;">${esc(hero.subtitle)}</div>
+          </div>
+          <div class="price-big">¥${hero.price}</div>
+        </div>
+        ${heroCreator ? `
+          <button type="button" class="creator-chip-bar" onclick="openCreatorShop('${heroCreator.id}')">
+            <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+              <div class="avatar-dot ${heroCreator.avatarClass}">${heroCreator.avatarText}</div>
+              <div style="min-width:0;">
+                <div style="font-size:14px;font-weight:600;color:var(--ink);">原创设计 · ${esc(heroCreator.handle)}</div>
+                <div style="font-size:12px;color:var(--ink-mid);">${esc(heroCreator.qcModeLabel)} · 签约手艺人现钩直发</div>
+              </div>
+            </div>
+            <span style="font-size:13px;font-weight:600;color:var(--brand);white-space:nowrap;">进馆 ›</span>
+          </button>
+        ` : ""}
+        <button type="button" class="btn primary full" onclick="openProduct('${hero.id}')">${hero.avail > 0 ? "查看实拍与选购" : "查看作品与订阅上新"}</button>
+      </div>
+    </section>
+
+    <!-- Live-Sync Zero-Profit Transparent Anchor -->
+    ${state.mallFilter === "all" ? `
+      <button type="button" class="ledger-anchor" onclick="openLedgerSheet()">
+        <div class="ledger-thumb">${artSvg("mushroom", 56)}</div>
+        <div style="flex:1;min-width:0;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pill ok">直播间同步</span>
+            <span style="font-size:15px;font-weight:600;color:var(--ink);">¥29 无利润公开账本专款</span>
+          </div>
+          <div style="font-size:13px;color:var(--ink-mid);margin-top:3px;">¥18 纯手工费全额入卡 · 平台净利 ¥0 · 点看明细 ›</div>
+        </div>
+      </button>
+    ` : ""}
+
+    <!-- 2-Column Gallery -->
+    ${rest.length ? `
+      <div class="sec-head" style="margin-top:2px;">
+        <h2 class="sec-title">${state.mallFilter === "creator" ? "更多创作者联名款" : "在售手作与现货"}</h2>
+        ${state.variant === "isolated" ? `<button type="button" class="sec-link" onclick="navigate('creator_dir')">全部创作者 ›</button>` : ""}
+      </div>
+      <div class="grid-2">
+        ${rest.map(p => `
+          <button type="button" class="prod-tile" onclick="openProduct('${p.id}')">
+            <div class="tile-art">
+              <span class="pill ${p.saleType === "stock" ? "ok" : p.isZero ? "brand" : "neutral"}" style="position:absolute;top:7px;left:7px;">${esc(p.creatorBadge)}</span>
+              ${artSvg(p.art, 86)}
+            </div>
+            <div class="tile-body">
+              <div class="tile-name">${esc(p.title)}</div>
+              <div class="tile-meta">${esc(p.eta)}</div>
+              <div style="display:flex;align-items:baseline;justify-content:space-between;margin-top:auto;padding-top:4px;">
+                <span class="tile-price">¥${p.price}</span>
+                <span style="font-size:12px;color:${p.avail > 0 ? "var(--ink-mid)" : "var(--bad)"};">${p.avail > 0 ? `余 ${p.avail} 件` : "已满"}</span>
+              </div>
+            </div>
+          </button>
+        `).join("")}
+      </div>
+    ` : ""}
+
+    <!-- Trust Strip -->
+    <div class="l2-recess" style="margin-top:2px;">
+      <div style="font-size:13px;font-weight:600;color:var(--ink);">每只手作的 3 项承诺</div>
+      <div style="font-size:12.5px;color:var(--ink-mid);line-height:1.52;">
+        正侧双图验货过审才装袋 · 一次性防拆封条直发 · 仅展示手艺人省份与工号，买卖双方地址严格隔离
+      </div>
+    </div>
+  `;
+}
+
+function renderCreatorDir() {
+  return `
+    ${state.variant === "three_tab" ? `
+      <section class="l1-brand">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span class="pill inv">方案 B 对比：创作者显性曝光位</span>
+          <span style="font-size:12px;opacity:0.82;">云端签约织女产能</span>
+        </div>
+        <div style="font-size:20px;font-weight:600;line-height:1.3;">视频爆了钩不过来？交给云端签约手艺人代钩</div>
+        <div style="font-size:13.5px;opacity:0.88;line-height:1.48;">原创图解防截屏水印保护 · 12 色统一棉线 · 支持粉丝开团一件代发或小批打样自用。</div>
+        <button type="button" class="btn" style="background:#FFFFFF;color:var(--brand);" onclick="navigate('creator_hub')">进入创作者代钩工作台</button>
+      </section>
+    ` : `
+      <div class="notice-bar">精选原创手工创作者企划。全部联名作品均采用正版授权图解，由无限天真签约手艺人统一线材现钩直发。</div>
+    `}
+
+    <div class="sec-head">
+      <h2 class="sec-title">已入驻原创创作者</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">${CREATORS.length} 位合作中</span>
+    </div>
+
+    ${CREATORS.map(c => {
+      const works = PRODUCTS.filter(p => p.creatorId === c.id);
+      return `
+        <section class="l2-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div class="avatar-dot ${c.avatarClass}">${c.avatarText}</div>
+              <div>
+                <div style="font-size:16px;font-weight:600;">${esc(c.name)}</div>
+                <div style="font-size:12px;color:var(--ink-mid);">${esc(c.platform)} · 累计交付 ${c.deliveredCount} 件</div>
+              </div>
+            </div>
+            <button type="button" class="btn soft sm" onclick="openCreatorShop('${c.id}')">进馆逛逛</button>
+          </div>
+          <div style="font-size:13.5px;color:var(--ink-mid);line-height:1.48;">${esc(c.bio)}</div>
+          <div style="display:flex;gap:8px;">
+            ${works.map(w => `
+              <button type="button" class="prod-tile" style="flex:1;" onclick="openProduct('${w.id}')">
+                <div class="tile-art" style="height:88px;">${artSvg(w.art, 72)}</div>
+                <div class="tile-body" style="padding:8px;">
+                  <div class="tile-name" style="font-size:13px;">${esc(w.title)}</div>
+                  <div class="tile-price" style="font-size:15px;">¥${w.price}</div>
+                </div>
+              </button>
+            `).join("")}
+          </div>
+        </section>
+      `;
+    }).join("")}
+
+    ${state.variant === "isolated" ? `
+      <button type="button" class="cell-btn" style="border:1px solid var(--line);border-radius:14px;" onclick="navigate('creator_hub')">
+        <div>
+          <div style="font-size:15px;font-weight:600;color:var(--ink);">我是原创博主 / 手工创作者</div>
+          <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">了解签约手艺人代钩与一件代发合作</div>
+        </div>
+        <span style="color:var(--brand);font-size:14px;font-weight:600;">进入 ›</span>
+      </button>
+    ` : ""}
+  `;
+}
+
+function renderCreatorShop() {
+  const c = getCreator(state.selectedCreatorId);
+  const works = PRODUCTS.filter(p => p.creatorId === c.id);
+  return `
+    <section class="l1-brand">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="display:flex;align-items:center;gap:11px;">
+          <div class="avatar-dot ${c.avatarClass}" style="width:46px;height:46px;font-size:17px;border:2px solid rgba(255,255,255,0.4);">${c.avatarText}</div>
+          <div>
+            <div style="font-size:18px;font-weight:600;">${esc(c.name)}</div>
+            <div style="font-size:12.5px;opacity:0.86;">${esc(c.platform)} · 专属粉丝直达馆</div>
+          </div>
+        </div>
+        <button type="button" class="strip-switch-btn" style="min-height:36px;padding:0 12px;" onclick="const cr=getCreator('${c.id}'); cr.followed=!cr.followed; render(); showToast(cr.followed?'已开启她的新品上新提醒':'已取消上新提醒');">
+          ${c.followed ? "已订上新" : "+ 订上新"}
+        </button>
+      </div>
+      <div style="font-size:13.5px;opacity:0.9;line-height:1.5;">${esc(c.bio)}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <span class="pill inv">${esc(c.qcModeLabel)}</span>
+        <span class="pill inv">已安全交付 ${c.deliveredCount} 只</span>
+      </div>
+    </section>
+
+    <div class="sec-head">
+      <h2 class="sec-title">当前可约原创作品</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">下单自动计入创作者支持</span>
+    </div>
+
+    ${works.map(w => `
+      <section class="l1-card">
+        <div class="hero-art" style="height:156px;cursor:pointer;" onclick="openProduct('${w.id}')">
+          <div class="art-tag-tl">
+            <span class="pill brand">${esc(w.creatorBadge)}</span>
+            <span class="pill ok">本期余 ${w.avail} 件</span>
+          </div>
+          ${artSvg(w.art, 114)}
+        </div>
+        <div class="hero-body">
+          <div class="price-row">
+            <div style="font-size:17px;font-weight:600;">${esc(w.title)}</div>
+            <div class="price-big">¥${w.price}</div>
+          </div>
+          <div style="font-size:13.5px;color:var(--ink-mid);line-height:1.45;">${esc(w.eta)} · ${esc(w.size)}${w.allowCustom ? " · 支持纯毛线直绣 1–3 位字母" : ""}</div>
+          <button type="button" class="btn primary full" onclick="openProduct('${w.id}')">立即选购</button>
+        </div>
+      </section>
+    `).join("")}
+
+    <div class="l2-recess">
+      <div style="font-size:13px;font-weight:600;">在小红书/抖音买过她的往期联名？</div>
+      <div style="font-size:12.5px;color:var(--ink-mid);line-height:1.48;">收到包裹后扫描随袋纪念卡片码，即可认领这只娃的电子手作护照与发货前质检高清实拍。</div>
+      <button type="button" class="btn outline sm" style="align-self:flex-start;margin-top:2px;" onclick="navigate('claim')">去扫码认领护照</button>
+    </div>
+  `;
+}
+
+function renderDetail() {
+  const p = getProd(state.selectedProductId);
+  const c = p.creatorId ? getCreator(p.creatorId) : null;
+  const embPreview = state.customOn ? (state.customLetters || "SY") : "";
+
+  return `
+    <section class="l1-card">
+      <div class="hero-art" style="height:210px;">
+        <div class="art-tag-tl">
+          <span class="pill ${p.isZero ? "ok" : "brand"}">${esc(p.creatorBadge)}</span>
+          ${p.avail > 0 ? `<span class="pill ok">可约 ${p.avail} 件</span>` : `<span class="pill bad">本期已满</span>`}
+        </div>
+        ${artSvg(p.art, 146, embPreview)}
+        <span class="art-tag-br">${esc(p.size)} · ${esc(p.eta)}</span>
+      </div>
+      <div class="hero-body">
+        <div class="price-row">
+          <div class="price-big">¥${p.price + (state.customOn ? p.customFee : 0)}</div>
+          <span class="price-sub">${state.customOn ? `含纯毛线直绣 +¥${p.customFee}` : "全国包邮 · 防拆袋直发"}</span>
+        </div>
+        <div style="font-size:19px;font-weight:600;color:var(--ink);">${esc(p.title)}</div>
+        <div style="font-size:14px;color:var(--ink-mid);line-height:1.52;">${esc(p.desc)}</div>
+      </div>
+    </section>
+
+    ${c ? `
+      <button type="button" class="creator-chip-bar" onclick="openCreatorShop('${c.id}')">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <div class="avatar-dot ${c.avatarClass}">${c.avatarText}</div>
+          <div>
+            <div style="font-size:14px;font-weight:600;color:var(--ink);">正版授权 · ${esc(c.handle)}</div>
+            <div style="font-size:12px;color:var(--ink-mid);">${esc(c.qcModeLabel)} · 进入创作者作品馆</div>
+          </div>
+        </div>
+        <span style="color:var(--brand);font-size:14px;font-weight:600;">›</span>
+      </button>
+    ` : ""}
+
+    ${p.isZero && p.cost ? `
+      <section class="l2-card" style="border-color:var(--ok-line);">
+        <div class="sec-head">
+          <h3 class="sec-title">无利润专款费用构成公开</h3>
+          <span class="pill ok">与直播间同价</span>
+        </div>
+        <div class="cost-table">
+          ${p.cost.map((r, i) => `<div class="cost-row ${i === p.cost.length - 1 ? "total" : ""}"><span>${esc(r[0])}</span><strong>${esc(r[1])}</strong></div>`).join("")}
+        </div>
+      </section>
+    ` : ""}
+
+    <!-- Unified 12-Color Yarn Palette -->
+    <section class="l2-card">
+      <div class="sec-head">
+        <h3 class="sec-title">统一指定棉线用色</h3>
+        <span style="font-size:12px;color:var(--ink-mid);">拒绝杂牌色差</span>
+      </div>
+      <div class="swatch-row">
+        ${p.yarns.map(code => {
+          const y = YARN_12.find(x => x.code === code) || YARN_12[0];
+          return `<span class="swatch-pill"><span class="sdot" style="background:${y.hex};"></span>${esc(y.name)}</span>`;
+        }).join("")}
+      </div>
+    </section>
+
+    <!-- Pure-Yarn Direct Embroidery Option -->
+    ${p.allowCustom ? `
+      <section class="l2-card">
+        <div class="switch-row">
+          <div>
+            <div style="font-size:15px;font-weight:600;color:var(--ink);">加购纯毛线直绣字母（+¥${p.customFee}）</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">纯毛线手绣 1–3 位字母/数字，零多余木牌配件</div>
+          </div>
+          <button type="button" class="wx-switch" role="switch" aria-checked="${state.customOn}" aria-label="开启纯毛线直绣定制" onclick="toggleCustom()"></button>
+        </div>
+        ${state.customOn ? `
+          <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--line);">
+            <label class="field-label" for="embInput">填写直绣内容（1–3 位字母或数字）</label>
+            <input id="embInput" class="field-input" value="${esc(state.customLetters)}" maxlength="3" placeholder="例如 SY 或 520" oninput="updateLetters(this.value)" />
+            <div class="notice-bar warn">定制直绣属于个人专属制作，手艺人开工后不支持 7 天无理由退货（质量或绣错全额包退）。</div>
+          </div>
+        ` : `
+          <div style="font-size:13px;color:var(--ok);">当前为标准款：签收后外袋一次性防拆封条完好，支持 7 天无理由退回平台退货点。</div>
+        `}
+      </section>
+    ` : ""}
+
+    <section class="l2-recess">
+      <div style="font-size:13px;font-weight:600;color:var(--ink);">手作实况与隐私保障</div>
+      <div style="font-size:12.5px;color:var(--ink-mid);line-height:1.5;">
+        下单后可实时查看制作进度、发货前正侧质检实拍及手艺人省份工号（如 浙江 · #W0205）。你的姓名、手机号与详细门牌全程对手艺人保密。
+      </div>
+    </section>
+  `;
+}
+
+function renderCheckout() {
+  const p = getProd(state.selectedProductId);
+  const total = p.price + (state.customOn ? p.customFee : 0);
+  const emb = state.customOn ? (state.customLetters || "SY") : "";
+
+  return `
+    <section class="l2-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div>
+          <div style="font-size:15px;font-weight:600;">林知夏 · 138****6029</div>
+          <div style="font-size:13.5px;color:var(--ink-mid);margin-top:3px;">上海市 静安区 南京西路 1266 号 2208 室</div>
+        </div>
+        <button type="button" class="btn outline sm" onclick="showToast('已拉起微信收货地址簿')">更换</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--ok);padding-top:6px;border-top:0.5px solid var(--line);">
+        隐私直发加密：手艺人端仅见收件省市，绝不见你的姓名、电话与门牌号
+      </div>
+    </section>
+
+    <section class="l2-card">
+      <div style="display:flex;gap:12px;align-items:center;">
+        <div class="ledger-thumb" style="width:74px;height:74px;">${artSvg(p.art, 64, emb)}</div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:16px;font-weight:600;">${esc(p.title)}</div>
+          <div style="font-size:13px;color:var(--ink-mid);margin-top:3px;">${state.customOn ? `纯毛线直绣：${esc(emb)}（+¥${p.customFee}）` : "标准款 · 支持封条完好 7 天无理由"}</div>
+          <div style="font-size:13px;color:var(--brand);margin-top:3px;">${esc(p.eta)}</div>
+        </div>
+      </div>
+      <div class="cost-table" style="padding-top:8px;border-top:0.5px solid var(--line);">
+        <div class="cost-row"><span>作品售价</span><strong>¥${p.price}.00</strong></div>
+        ${state.customOn ? `<div class="cost-row"><span>纯毛线直绣手工加项</span><strong>¥${p.customFee}.00</strong></div>` : ""}
+        <div class="cost-row"><span>全国直发运费与防拆袋</span><strong>¥0.00（已含）</strong></div>
+        <div class="cost-row" style="border-top:1px dashed var(--line-strong);padding-top:8px;color:var(--ink);font-weight:600;"><span>实付合计</span><strong style="font-size:18px;">¥${total}.00</strong></div>
+      </div>
+    </section>
+
+    ${state.customOn ? `
+      <button type="button" class="check-row ${state.agreedNoReturn ? "checked" : ""} ${state.agreeErr ? "err" : ""}" onclick="state.agreedNoReturn=!state.agreedNoReturn; state.agreeErr=false; render();">
+        <span class="check-box">${state.agreedNoReturn ? "✓" : ""}</span>
+        <span>我已知晓并确认：本单包含纯毛线直绣「${esc(emb)}」专属定制，手艺人接单开工后不支持 7 天无理由退货（质量或绣错仍全额包退）。</span>
+      </button>
+      ${state.agreeErr ? `<div class="inline-err">请先勾选上方定制退换确认框再发起微信支付。</div>` : ""}
+    ` : ""}
+
+    <div class="l2-recess">
+      <div style="font-size:12.5px;color:var(--ink-mid);line-height:1.5;">
+        派单前支持在「我的订单」一键全额秒退；成品质检通过后自动通过微信服务通知推送实拍图与纪念卡。
+      </div>
+    </div>
+  `;
+}
+
+function renderMine() {
+  const latest = ORDERS[0];
+  return `
+    <!-- L1 Active Order Spotlight -->
+    <section class="l1-brand" onclick="openOrder('${latest.id}')" style="cursor:pointer;">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <span class="pill inv">最新手作实况</span>
+        <span style="font-size:12px;opacity:0.84;">${esc(latest.channel)}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <div style="width:62px;height:62px;border-radius:12px;background:#FFFFFF;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+          ${artSvg(latest.art, 54, latest.customText)}
+        </div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:16px;font-weight:600;">${esc(latest.title)}</div>
+          <div style="font-size:13px;opacity:0.9;margin-top:3px;">${esc(latest.status)}</div>
+          <div style="font-size:12px;opacity:0.78;margin-top:2px;">手艺人：${esc(latest.prov)} · ${esc(latest.weaverCode)}</div>
+        </div>
+        <span style="font-size:18px;opacity:0.85;">›</span>
+      </div>
+    </section>
+
+    <!-- Multi-channel Parcel Claim Entry -->
+    <button type="button" class="ledger-anchor" onclick="navigate('claim')">
+      <div style="width:46px;height:46px;border-radius:12px;background:var(--brand-soft);color:var(--brand);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 012-2h2"/><path d="M17 3h2a2 2 0 012 2v2"/><path d="M21 17v2a2 2 0 01-2 2h-2"/><path d="M7 21H5a2 2 0 01-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+      </div>
+      <div style="flex:1;min-width:0;">
+        <div style="font-size:15px;font-weight:600;color:var(--ink);">抖音 / 小红书包裹扫码认领</div>
+        <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">扫随袋卡片码，看发货前质检实拍与手作护照 ›</div>
+      </div>
+    </button>
+
+    <!-- Orders List -->
+    <div class="sec-head">
+      <h2 class="sec-title">全部订单与手作护照</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">共 ${ORDERS.length} 单</span>
+    </div>
+
+    <div class="cell-group">
+      ${ORDERS.map(o => `
+        <button type="button" class="cell-btn" onclick="openOrder('${o.id}')">
+          <div style="display:flex;align-items:center;gap:11px;min-width:0;">
+            <div class="ledger-thumb" style="width:50px;height:50px;border-radius:10px;">${artSvg(o.art, 42, o.customText)}</div>
+            <div style="min-width:0;">
+              <div style="font-size:15px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(o.title)}</div>
+              <div style="font-size:12.5px;color:var(--ink-mid);margin-top:2px;">${esc(o.channel)} · ¥${o.paid}</div>
+              <div style="margin-top:4px;">
+                <span class="pill ${o.stage === "qc_done" ? "ok" : o.stage === "waiting" ? "warn" : o.stage === "refunded" ? "neutral" : "brand"}">${esc(o.status)}</span>
+              </div>
+            </div>
+          </div>
+          <span style="color:var(--ink-sub);font-size:18px;">›</span>
+        </button>
+      `).join("")}
+    </div>
+
+    <!-- Subtle L3 Creator Cooperation Gateway (Zero retail distraction!) -->
+    <div class="sec-head" style="margin-top:4px;">
+      <h2 class="sec-title">创作者与达人合作</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">独立工作台</span>
+    </div>
+    <div class="cell-group">
+      <button type="button" class="cell-btn" onclick="navigate('creator_hub')">
+        <div>
+          <div style="font-size:15px;font-weight:600;color:var(--brand);">我是手工博主 / 原创创作者</div>
+          <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">找云端签约手艺人代钩 · 一件代发或小批打样</div>
+        </div>
+        <span class="pill brand">进入 ›</span>
+      </button>
+      <button type="button" class="cell-btn" onclick="showToast('已打开收货地址管理')">
+        <div style="font-size:15px;color:var(--ink);">收货地址与隐私设置</div>
+        <span style="color:var(--ink-sub);font-size:18px;">›</span>
+      </button>
+      <button type="button" class="cell-btn" onclick="showToast('已接通微信官方客服')">
+        <div style="font-size:15px;color:var(--ink);">联系平台客服</div>
+        <span style="color:var(--ink-sub);font-size:18px;">›</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderClaim() {
+  return `
+    <section class="l1-card" style="padding:16px;display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="pill brand">全渠道包裹通用</span>
+        <span class="pill ok">不抢原平台售后</span>
+      </div>
+      <div style="font-size:20px;font-weight:600;line-height:1.3;">认领你的电子手作护照</div>
+      <div style="font-size:14px;color:var(--ink-mid);line-height:1.52;">
+        无论你在抖音直播间、小红书还是达人团购下单，每只出货的娃袋内都附带专属袋码。扫码即可查看是哪位手艺人做的，以及发货前通过审核的正侧高清实拍图。
+      </div>
+
+      <button type="button" class="btn primary full" onclick="state.claimCodeInput='STK-904215'; claimExternalOrder();">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 012-2h2"/><path d="M17 3h2a2 2 0 012 2v2"/><path d="M21 17v2a2 2 0 01-2 2h-2"/><path d="M7 21H5a2 2 0 01-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+        <span>扫一扫随袋卡片二维码</span>
+      </button>
+
+      <div style="border-top:1px solid var(--line);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <label class="field-label" for="claimInp">或手动输入随袋卡片上的袋码</label>
+        <div style="display:flex;gap:8px;">
+          <input id="claimInp" class="field-input" value="${esc(state.claimCodeInput)}" placeholder="例如 STK-904215" oninput="state.claimCodeInput=this.value" />
+          <button type="button" class="btn soft" style="flex-shrink:0;" onclick="claimExternalOrder()">认领</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="l2-recess">
+      <div style="font-size:13px;font-weight:600;">为什么不在抖音直接看，要来扫码？</div>
+      <div style="font-size:12.5px;color:var(--ink-mid);line-height:1.52;">
+        公域平台仅能看快递物流；扫码认领后，可永久收藏这只娃的质检原图、创作者手写寄语、电子纪念卡，并在原创作者下次上新时收到微信优先提醒。
+      </div>
+    </div>
+  `;
+}
+
+function renderOrderTrack() {
+  const o = getOrder(state.selectedOrderId);
+  return `
+    <!-- Flippable Handmade Commemorative Postcard (Province + Weaver Code ONLY) -->
+    <section class="postcard">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <span class="pill brand">随袋电子手作纪念卡</span>
+        <button type="button" class="btn outline sm" style="min-height:34px;padding:0 10px;font-size:12px;" onclick="state.postcardBack=!state.postcardBack; render();">
+          ${state.postcardBack ? "翻看正面" : "翻看背面"}
+        </button>
+      </div>
+      ${!state.postcardBack ? `
+        <div style="display:flex;align-items:center;gap:14px;padding:4px 0;">
+          <div style="width:86px;height:86px;border-radius:14px;background:#FFFFFF;border:1px solid var(--craft-line);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+            ${artSvg(o.art, 74, o.customText)}
+          </div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:17px;font-weight:600;color:var(--ink);">${esc(o.title)}</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:4px;">制作手艺人：${esc(o.prov)} · ${esc(o.weaverCode)}</div>
+            <div style="font-size:12.5px;color:var(--ink-mid);margin-top:2px;">袋码编号：${esc(o.bagCode)}</div>
+            ${o.customText ? `<div style="margin-top:5px;"><span class="pill warn">纯毛线直绣：${esc(o.customText)}</span></div>` : ""}
+          </div>
+        </div>
+      ` : `
+        <div style="background:#FFFFFF;border:1px dashed var(--craft-line);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:14px;font-weight:600;color:var(--brand);">致这只手作的新主人</div>
+          <div style="font-size:13.5px;color:var(--ink-mid);line-height:1.58;">
+            这只小家伙由位于「${esc(o.prov)}」的签约手艺人 ${esc(o.weaverCode)} 在家中一针一线钩织完成，全程使用平台统一棉线。感谢你支持原创设计与手艺人的专注时间。
+          </div>
+          <div style="font-size:12px;color:var(--ink-sub);text-align:right;margin-top:2px;">无限天真 · ${esc(o.date)}</div>
+        </div>
+      `}
+      ${o.stage !== "waiting" && o.stage !== "refunded" ? `
+        <button type="button" class="btn soft sm full" onclick="openQcLightbox('${o.art}', '这只娃发货前的质检实拍', '${esc(o.qcBy)}（袋码 ${esc(o.bagCode)}）', '${esc(o.customText)}')">
+          查看发货前正侧质检高清原图
+        </button>
+      ` : ""}
+    </section>
+
+    <section class="l2-card">
+      <div class="sec-head">
+        <h3 class="sec-title">制作与履约实况</h3>
+        <span class="pill ${o.stage === "qc_done" ? "ok" : o.stage === "waiting" ? "warn" : "brand"}">${esc(o.status)}</span>
+      </div>
+      <div class="timeline">
+        ${o.steps.map(st => `
+          <div class="tl-item">
+            <div class="tl-rail"><span class="tl-dot ${st.state}"></span><span class="tl-line"></span></div>
+            <div style="flex:1;min-width:0;">
+              <div class="tl-text">${esc(st.t)}</div>
+              <div class="tl-sub">${esc(st.s)}</div>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </section>
+
+    <section class="l2-card">
+      <div class="cost-table">
+        <div class="cost-row"><span>成交渠道</span><strong>${esc(o.channel)}</strong></div>
+        <div class="cost-row"><span>订单金额</span><strong>¥${o.paid}.00</strong></div>
+        <div class="cost-row"><span>品控结论</span><strong>${esc(o.qcBy)}</strong></div>
+      </div>
+      <div style="display:flex;gap:8px;padding-top:4px;">
+        <button type="button" class="btn outline sm" style="flex:1;" onclick="openAfterSaleSheet()">退款与售后</button>
+        <button type="button" class="btn primary sm" style="flex:1;" onclick="openProduct('${o.productId}')">再买一只 / 看同款</button>
+      </div>
+    </section>
+  `;
+}
+
+/* ===== Creator Proxy-Crochet Isolated Compartment ===== */
+function renderCreatorHub() {
+  const pendingQc = CREATOR_QC_QUEUE.filter(x => !state.qcDoneIds.includes(x.id)).length;
+  if (!state.creatorAuthed) {
+    return `
+      <section class="l1-brand">
+        <span class="pill inv" style="align-self:flex-start;">面向原创钩织博主 · 达人 · 设计师</span>
+        <div style="font-size:22px;font-weight:600;line-height:1.3;">爆款视频接不住单？<br/>云端签约织女帮你现钩直发</div>
+        <div style="font-size:14px;opacity:0.9;line-height:1.52;">
+          不用自己找散户、不用囤毛线发快递、不怕图解外泄。你专注设计和内容种草，无限天真提供统一 12 色棉线、防泄密图解分发、正侧质检与一件代发。
+        </div>
+        <button type="button" class="btn" style="background:#FFFFFF;color:var(--brand);" onclick="state.creatorAuthed=true; render(); showToast('已开通创作者试体验工作台');">一键开通创作者工作台</button>
+      </section>
+
+      <section class="l2-card">
+        <h3 class="sec-title">为什么创作者放心交给无限天真？</h3>
+        <div class="cost-table" style="gap:10px;">
+          <div>
+            <div style="font-size:14px;font-weight:600;">1. 原创图解限时水印加密，绝不外泄原文件</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">仅向当前排单在制手艺人逐圈开放歌词版图解，满屏工号防截屏水印。</div>
+          </div>
+          <div>
+            <div style="font-size:14px;font-weight:600;">2. 两种代钩模式，零库存压力</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">首选「粉丝开团 · 织女一件代发」按单分账；也支持「小批代钩自用」打样定版后寄给你本人。</div>
+          </div>
+          <div>
+            <div style="font-size:14px;font-weight:600;">3. 可选创作者亲自把关审照</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">每只成品发出前可推给你验收正侧双图，按部位一键放行或微调，守住你的品牌审美。</div>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  return `
+    <section class="l1-brand">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <div style="display:flex;align-items:center;gap:9px;">
+          <div class="avatar-dot warm" style="border:2px solid rgba(255,255,255,0.4);">葵</div>
+          <div>
+            <div style="font-size:16px;font-weight:600;">林小葵手作</div>
+            <div style="font-size:12px;opacity:0.82;">已认证原创创作者 · 独立产能配额</div>
+          </div>
+        </div>
+        <button type="button" class="strip-switch-btn" onclick="state.creatorAuthed=false; render();">看入驻介绍</button>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-box"><span class="kpi-num">34</span><span class="kpi-lbl">本月已代钩(件)</span></div>
+        <div class="kpi-box"><span class="kpi-num">${pendingQc}</span><span class="kpi-lbl">待我把关审照</span></div>
+        <div class="kpi-box"><span class="kpi-num">¥680</span><span class="kpi-lbl">本月预计分成</span></div>
+      </div>
+      <button type="button" class="btn" style="background:#FFFFFF;color:var(--brand);" onclick="navigate('creator_new')">+ 发起新的代钩企划</button>
+    </section>
+
+    <!-- Quick Action Strip -->
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;flex-shrink:0;">
+      <button type="button" class="l2-card" style="cursor:pointer;text-align:left;gap:4px;border-color:${pendingQc > 0 ? "var(--warn-line)" : "var(--line)"};" onclick="navigate('creator_qc')">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span style="font-size:15px;font-weight:600;color:var(--ink);">亲自把关审照</span>
+          <span class="pill ${pendingQc > 0 ? "warn" : "ok"}">${pendingQc > 0 ? `${pendingQc} 待验` : "已清空"}</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--ink-mid);">核对试钩与成品双图</div>
+      </button>
+      <button type="button" class="l2-card" style="cursor:pointer;text-align:left;gap:4px;" onclick="navigate('creator_earnings')">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span style="font-size:15px;font-weight:600;color:var(--ink);">分成与结算</span>
+          <span class="pill brand">¥34 可提</span>
+        </div>
+        <div style="font-size:12.5px;color:var(--ink-mid);">创作 + 引流 + 把关账单</div>
+      </button>
+    </div>
+
+    <div class="sec-head">
+      <h2 class="sec-title">我的代钩企划</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">共 ${CREATOR_PROJECTS.length} 个</span>
+    </div>
+
+    ${CREATOR_PROJECTS.map(prj => `
+      <section class="l2-card">
+        <div style="display:flex;gap:11px;align-items:center;cursor:pointer;" onclick="openProject('${prj.id}')">
+          <div class="ledger-thumb">${artSvg(prj.art, 56)}</div>
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <div style="font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(prj.title)}</div>
+              <span class="pill ${prj.status === "active" ? "ok" : "warn"}">${esc(prj.statusLabel)}</span>
+            </div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:3px;">${esc(prj.modeLabel)}</div>
+            <div style="font-size:12.5px;color:var(--brand);margin-top:3px;">已完工 ${prj.quotaDone}/${prj.quotaTotal} 件 · 在制 ${prj.quotaMaking} 件</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;padding-top:4px;border-top:0.5px solid var(--line);">
+          <button type="button" class="btn outline sm" style="flex:1;" onclick="openProject('${prj.id}')">排期与手艺人进度</button>
+          ${prj.mode === "dropship" ? `<button type="button" class="btn soft sm" style="flex:1;" onclick="openShareCodeSheet('${prj.id}')">粉丝专属码</button>` : `<button type="button" class="btn soft sm" style="flex:1;" onclick="openProject('${prj.id}')">查看打样单</button>`}
+        </div>
+      </section>
+    `).join("")}
+  `;
+}
+
+function renderCreatorNew() {
+  return `
+    <div class="notice-bar">提交后由平台 24 小时内核算工时与毛线用量，并先安排 1 位熟手打样确认品质，定版后再按配额正式放单。</div>
+
+    <section class="l2-card">
+      <div>
+        <label class="field-label" for="newTitleInp">1. 作品名称</label>
+        <input id="newTitleInp" class="field-input" value="${esc(state.newTitle)}" placeholder="例如：云朵小熊杯垫 / 奶酪猫咪包挂" oninput="state.newTitle=this.value" />
+      </div>
+
+      <div>
+        <span class="field-label">2. 上传原创成品照与文字图解</span>
+        <button type="button" class="check-row ${state.newPatternAttached ? "checked" : ""}" onclick="state.newPatternAttached=!state.newPatternAttached; state.newFormErr=''; render();">
+          <span class="check-box">${state.newPatternAttached ? "✓" : ""}</span>
+          <span>
+            <b>${state.newPatternAttached ? "已上传《原版图解 + 3 张正侧实拍》" : "点击上传原版图解与成品参考图"}</b><br/>
+            <span style="font-size:12.5px;color:var(--ink-mid);">平台自动转成防截屏歌词水印版，仅向在制织女限时开放，绝不发原始 PDF。</span>
+          </span>
+        </button>
+      </div>
+
+      <div>
+        <span class="field-label">3. 从平台统一 12 色棉线挑选用色（已选 ${state.newYarns.length} 色）</span>
+        <div class="swatch-row">
+          ${YARN_12.map(y => {
+            const on = state.newYarns.includes(y.code);
+            return `<button type="button" class="swatch-pill pickable ${on ? "picked" : ""}" onclick="toggleYarnPick('${y.code}')"><span class="sdot" style="background:${y.hex};"></span>${esc(y.name)}</button>`;
+          }).join("")}
+        </div>
+      </div>
+    </section>
+
+    <section class="l2-card">
+      <span class="field-label" style="margin-bottom:0;">4. 选择代钩履约方式</span>
+      <button type="button" class="radio-card ${state.newMode === "dropship" ? "active" : ""}" onclick="state.newMode='dropship'; render();">
+        <div class="radio-head">
+          <span>粉丝开团 · 织女一件代发</span>
+          <span class="pill ok">推荐 · 零囤货</span>
+        </div>
+        <div class="radio-desc">生成你的专属作品馆与下单码；粉丝下单后由织女现钩直发粉丝，每单自动结算「原创分成 + 引流分成」。</div>
+      </button>
+      <button type="button" class="radio-card ${state.newMode === "batch_self" ? "active" : ""}" onclick="state.newMode='batch_self'; render();">
+        <div class="radio-head">
+          <span>小批代钩 · 寄给创作者本人</span>
+          <span class="pill neutral">市集 / 活动用</span>
+        </div>
+        <div class="radio-desc">先打样 1–2 件确认手劲一致，再按上限排单（单批最多 50 件，不挤占日常零售池），验收后统一寄往你的指定地址。</div>
+      </button>
+
+      <div style="margin-top:2px;">
+        <label class="field-label" for="newQtyInp">本期目标排单上限（件）</label>
+        <input id="newQtyInp" class="field-input" type="number" min="5" max="100" value="${esc(state.newQty)}" oninput="state.newQty=this.value" />
+      </div>
+    </section>
+
+    <section class="l2-card">
+      <span class="field-label" style="margin-bottom:0;">5. 成品发货前由谁把关审照？</span>
+      <button type="button" class="radio-card ${state.newQcOwner === "creator_led" ? "active" : ""}" onclick="state.newQcOwner='creator_led'; render();">
+        <div class="radio-head"><span>创作者本人亲自把关</span><span class="pill brand">额外 +¥2/件</span></div>
+        <div class="radio-desc">每只成品的正侧双图推送到你的工作台亲自放行，超 2 小时未审由平台兜底不耽误发货。</div>
+      </button>
+      <button type="button" class="radio-card ${state.newQcOwner === "platform" ? "active" : ""}" onclick="state.newQcOwner='platform'; render();">
+        <div class="radio-head"><span>托管给平台专职审核人员</span><span class="pill neutral">更省心</span></div>
+        <div class="radio-desc">按打样定版后的标准正侧照，由平台审核人员全天候把关放行。</div>
+      </button>
+    </section>
+
+    <button type="button" class="check-row ${state.newCopyrightAgreed ? "checked" : ""}" onclick="state.newCopyrightAgreed=!state.newCopyrightAgreed; state.newFormErr=''; render();">
+      <span class="check-box">${state.newCopyrightAgreed ? "✓" : ""}</span>
+      <span>我确认该作品形象与图解为本人原创或已取得合法商用授权，未盗用他人收费图解。</span>
+    </button>
+
+    ${state.newFormErr ? `<div class="inline-err">${esc(state.newFormErr)}</div>` : ""}
+  `;
+}
+
+function renderCreatorProject() {
+  const prj = getProject(state.selectedProjectId);
+  const pct = Math.min(100, Math.round((prj.quotaDone / Math.max(1, prj.quotaTotal)) * 100));
+  return `
+    <section class="l1-card" style="padding:15px;display:flex;flex-direction:column;gap:11px;">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <div class="ledger-thumb" style="width:68px;height:68px;">${artSvg(prj.art, 58)}</div>
+        <div style="flex:1;min-width:0;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pill ${prj.status === "active" ? "ok" : "warn"}">${esc(prj.statusLabel)}</span>
+            <span style="font-size:12px;color:var(--ink-mid);">${esc(prj.skuCode)}</span>
+          </div>
+          <div style="font-size:17px;font-weight:600;margin-top:4px;">${esc(prj.title)}</div>
+          <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">${esc(prj.modeLabel)}</div>
+        </div>
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--ink-mid);margin-bottom:5px;">
+          <span>本期排单进度</span>
+          <strong style="color:var(--ink);font-variant-numeric:tabular-nums;">已完工 ${prj.quotaDone} / ${prj.quotaTotal} 件（${pct}%）</strong>
+        </div>
+        <div style="height:8px;border-radius:999px;background:var(--soft);overflow:hidden;">
+          <div style="height:100%;width:${pct}%;background:var(--brand);border-radius:999px;"></div>
+        </div>
+      </div>
+
+      ${prj.mode === "dropship" ? `
+        <div class="cost-table" style="padding-top:6px;border-top:0.5px solid var(--line);">
+          <div class="cost-row"><span>粉丝零售价</span><strong>¥${prj.retailPrice}.00 / 件</strong></div>
+          <div class="cost-row"><span>你的单件分成结构</span><strong>创作 ¥${prj.royaltyPerUnit} + 引流 ¥${prj.trafficBonusPerUnit}${prj.qcFeePerUnit ? ` + 把关 ¥${prj.qcFeePerUnit}` : ""}</strong></div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn primary sm" style="flex:1;" onclick="openShareCodeSheet('${prj.id}')">生成粉丝专属码</button>
+          <button type="button" class="btn outline sm" style="flex:1;" onclick="const p=getProject('${prj.id}'); p.paused=!p.paused; render(); showToast(p.paused?'已暂停粉丝新下单，在制单不受影响':'已恢复开放粉丝下单');">
+            ${prj.paused ? "恢复开团" : "暂停接新单"}
+          </button>
+        </div>
+      ` : `
+        <div class="notice-bar">小批自用单正在由打样熟手制作首件实样，你收到实样确认满意后才放开剩余 ${prj.quotaTotal - 1} 件排产。</div>
+      `}
+    </section>
+
+    <section class="l2-card">
+      <div class="sec-head">
+        <h3 class="sec-title">已分配的匿名签约手艺人</h3>
+        <span class="pill brand">防跳单隔离</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--ink-mid);margin-top:-4px;">仅展示省份、工号与履约进度，所有沟通与品控均在平台内闭环留痕。</div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        ${prj.weavers.map(w => `
+          <div class="l2-recess" style="flex-direction:row;align-items:center;justify-content:space-between;gap:8px;">
+            <div>
+              <div style="font-size:14px;font-weight:600;color:var(--ink);">${esc(w.prov)} · ${esc(w.code)} <span class="pill neutral" style="margin-left:4px;">${esc(w.tier)}</span></div>
+              <div style="font-size:12.5px;color:var(--ink-mid);margin-top:3px;">${esc(w.status)}</div>
+            </div>
+            ${w.status.includes("审照") ? `<button type="button" class="btn soft sm" onclick="navigate('creator_qc')">去把关</button>` : ""}
+          </div>
+        `).join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderCreatorQc() {
+  const item = getPendingQcItem();
+  if (!item) {
+    return `
+      <section class="l1-card" style="padding:26px 18px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">
+        <div style="width:56px;height:56px;border-radius:999px;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:600;">✓</div>
+        <div style="font-size:18px;font-weight:600;">当前待把关成品已全部审完</div>
+        <div style="font-size:14px;color:var(--ink-mid);line-height:1.5;">下一只手艺人交图时会通过微信通知提醒你。超时未审将自动由平台审核人员兜底，不会延误粉丝发货。</div>
+        <button type="button" class="btn primary full" style="margin-top:6px;" onclick="navigate('creator_hub')">返回创作者工作台</button>
+      </section>
+    `;
+  }
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-radius:11px;background:#EAEFF5;font-size:12.5px;color:var(--ink-mid);flex-shrink:0;">
+      <span>${esc(item.projectTitle)} · ${esc(item.prov)} ${esc(item.weaverCode)}</span>
+      <span>${esc(item.submittedAt)}提交</span>
+    </div>
+
+    ${item.customText ? `
+      <div class="notice-bar warn"><b>粉丝定制核对：</b>背面须纯毛线直绣「${esc(item.customText)}」，请核对字母清晰无拼错。</div>
+    ` : ""}
+
+    <section class="l1-card" style="padding:10px;display:flex;flex-direction:column;gap:8px;">
+      <button type="button" class="photo-slot-btn" onclick="openQcLightbox('${item.art}', '放大核对 · 正面刻度卡', '${esc(item.note)}', '${esc(item.customText)}')">
+        <span class="slot-badge">正面 · 7 厘米刻度卡（点图放大）</span>
+        ${qcPhotoSvg(item.art, "front", item.customText)}
+      </button>
+      <button type="button" class="photo-slot-btn" onclick="openQcLightbox('${item.art}', '放大核对 · 侧面饱满度', '${esc(item.note)}', '${esc(item.customText)}')">
+        <span class="slot-badge">侧面 · 饱满度与收口（点图放大）</span>
+        ${qcPhotoSvg(item.art, "side", item.customText)}
+      </button>
+      <div style="font-size:13px;color:var(--ink-mid);padding:2px 4px;">手艺人说明：${esc(item.note)}</div>
+    </section>
+
+    ${state.qcRejectOpen ? `
+      <section class="l2-card" style="border-color:var(--bad-line);">
+        <div class="sec-head">
+          <h3 class="sec-title" style="color:var(--bad);">请点选需要调整的部位（必选，看图说话）</h3>
+        </div>
+        <div class="part-tags">
+          ${REJECT_TAGS.map(tag => {
+            const on = state.qcSelectedTags.includes(tag);
+            return `<button type="button" class="ptag ${on ? "on" : ""}" onclick="if(state.qcSelectedTags.includes('${tag}')){state.qcSelectedTags=state.qcSelectedTags.filter(x=>x!=='${tag}')}else{state.qcSelectedTags.push('${tag}')} render();">${esc(tag)}</button>`;
+          }).join("")}
+        </div>
+        <button type="button" class="btn danger full" onclick="submitCreatorQc('reject')">确认退回手艺人微调</button>
+      </section>
+    ` : ""}
+  `;
+}
+
+function renderCreatorEarnings() {
+  return `
+    <section class="l1-brand">
+      <div style="font-size:13px;opacity:0.84;">当前可提现原创分成（元）</div>
+      <div style="font-size:34px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1;">¥34.00</div>
+      <div style="font-size:13px;opacity:0.84;">另有 ¥20.00 等待粉丝签收满 7 天后自动入账</div>
+      <button type="button" class="btn" style="background:#FFFFFF;color:var(--brand);" onclick="showToast('已发起提现 ¥34.00 至已绑本人储蓄卡')">提现到本人储蓄卡</button>
+    </section>
+
+    <div class="sec-head">
+      <h2 class="sec-title">逐单分账流水</h2>
+      <span style="font-size:12px;color:var(--ink-mid);">与织女纯手工费完全分账</span>
+    </div>
+
+    <div class="cell-group">
+      ${CREATOR_LEDGER.map(r => `
+        <div class="cell-btn" style="cursor:default;">
+          <div style="min-width:0;">
+            <div style="font-size:14.5px;font-weight:600;color:var(--ink);">${esc(r.title)}</div>
+            <div style="font-size:12.5px;color:var(--ink-mid);margin-top:2px;">${esc(r.breakdown)}</div>
+            <div style="font-size:12px;color:var(--ink-sub);margin-top:2px;">${esc(r.date)} · ${esc(r.status)}</div>
+          </div>
+          <div style="font-size:17px;font-weight:600;color:var(--ok);font-variant-numeric:tabular-nums;">+¥${r.amount}</div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+/* ===== Bottom Bar & TabBar ===== */
+function renderBottomBar() {
+  const bar = document.getElementById("bottomBar");
+  if (state.screen === "detail") {
+    const p = getProd(state.selectedProductId);
+    const total = p.price + (state.customOn ? p.customFee : 0);
+    bar.classList.remove("hidden");
+    if (p.avail <= 0) {
+      bar.innerHTML = `<button type="button" class="btn outline full" onclick="showToast('已订阅下期开放排单微信提醒')">订阅到货开团提醒</button>`;
+    } else {
+      bar.innerHTML = `
+        <div style="display:flex;flex-direction:column;min-width:86px;">
+          <span style="font-size:12px;color:var(--ink-mid);">实付价</span>
+          <span style="font-size:20px;font-weight:600;color:var(--ink);font-variant-numeric:tabular-nums;">¥${total}</span>
+        </div>
+        <button type="button" class="btn primary" style="flex:1;" onclick="navigate('checkout')">立即选购</button>
+      `;
+    }
+    return;
+  }
+  if (state.screen === "checkout") {
+    const p = getProd(state.selectedProductId);
+    const total = p.price + (state.customOn ? p.customFee : 0);
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<button type="button" class="btn wx full" onclick="startWechatPay()">微信支付 ¥${total}.00</button>`;
+    return;
+  }
+  if (state.screen === "creator_new") {
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<button type="button" class="btn primary full" onclick="submitCreatorProject()">提交审核并安排打样</button>`;
+    return;
+  }
+  if (state.screen === "creator_qc" && getPendingQcItem()) {
+    bar.classList.remove("hidden");
+    bar.innerHTML = `
+      <button type="button" class="btn danger sm" style="flex:0.9;" onclick="submitCreatorQc('reject')">需微调</button>
+      <button type="button" class="btn outline sm" style="flex:1;" onclick="submitCreatorQc('pass')">合格可发</button>
+      <button type="button" class="btn primary sm" style="flex:1.1;" onclick="submitCreatorQc('exquisite')">很精致</button>
+    `;
+    return;
+  }
+  bar.classList.add("hidden");
+  bar.innerHTML = "";
+}
+
+function renderTabBar() {
+  const nav = document.getElementById("tabBar");
+  const show = isRootScreen(state.screen);
+  if (!show) {
+    nav.classList.add("hidden");
+    return;
+  }
+  nav.classList.remove("hidden");
+  const tabs = state.variant === "three_tab"
+    ? [
+        { id: "mall", label: "市集", icon: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 01-8 0"/></svg>` },
+        { id: "creator_dir", label: "创作者/代钩", icon: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>` },
+        { id: "mine", label: "我的", badge: ORDERS.length, icon: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>` }
+      ]
+    : [
+        { id: "mall", label: "市集", icon: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2L3 6v14a2 2 0 002 2h14a2 2 0 002-2V6l-3-4z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 01-8 0"/></svg>` },
+        { id: "mine", label: "我的", badge: ORDERS.length, icon: `<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>` }
+      ];
+  nav.innerHTML = tabs.map(t => `
+    <button type="button" class="tab-btn ${state.screen === t.id ? "active" : ""}" role="tab" aria-selected="${state.screen === t.id}" onclick="navigate('${t.id}')">
+      <span class="tab-ico-wrap">${t.icon}${t.badge ? `<span class="tab-badge">${t.badge}</span>` : ""}</span>
+      <span>${t.label}</span>
+    </button>
+  `).join("");
+}
+
+function renderReviewerPanel() {
+  document.getElementById("var-isolated").classList.toggle("active", state.variant === "isolated");
+  document.getElementById("var-three_tab").classList.toggle("active", state.variant === "three_tab");
+  document.getElementById("variantNote").innerHTML = state.variant === "isolated"
+    ? "<b>提案 A（推荐）：</b>底栏仅「市集 / 我的」2 项，普通买家零批发与代钩出戏感；创作者从「我的」底部进入独立深蓝顶栏工作台，心智彻底分舱。"
+    : "<b>提案 B（对比）：</b>底栏增加中间「创作者/代钩」Tab，给博主更显眼的发起入口；代价是普通零售散客会在主导航看到“代钩”字眼，可能削弱原创溢价感。";
+
+  const retailKeys = ["mall", "creator_dir", "creator_shop", "detail", "checkout", "mine", "claim", "order_track"];
+  const creatorKeys = ["creator_hub", "creator_new", "creator_project", "creator_qc", "creator_earnings"];
+
+  document.getElementById("navRetail").innerHTML = retailKeys.map(k => `
+    <button type="button" class="rev-btn ${state.screen === k ? "active" : ""}" onclick="navigate('${k}')"><span>${esc(SCREENS[k].label)}</span></button>
+  `).join("");
+  document.getElementById("navCreator").innerHTML = creatorKeys.map(k => `
+    <button type="button" class="rev-btn ${state.screen === k ? "active" : ""}" onclick="navigate('${k}')"><span>${esc(SCREENS[k].label)}</span></button>
+  `).join("");
+}
+
+function render() {
+  const meta = SCREENS[state.screen] || SCREENS.mall;
+  const top = document.getElementById("wxTop");
+  top.classList.toggle("creator-mode", !!meta.creator);
+  document.getElementById("creatorModeStrip").classList.toggle("hidden", !meta.creator);
+
+  const btnBack = document.getElementById("btnBack");
+  btnBack.classList.toggle("hidden", isRootScreen(state.screen));
+
+  let title = meta.title;
+  if (state.screen === "creator_shop") title = getCreator(state.selectedCreatorId).name;
+  document.getElementById("navTitle").textContent = title;
+
+  const sc = document.getElementById("screen");
+  sc.className = `screen dir-${state.dir}`;
+  const map = {
+    mall: renderMall,
+    creator_dir: renderCreatorDir,
+    creator_shop: renderCreatorShop,
+    detail: renderDetail,
+    checkout: renderCheckout,
+    mine: renderMine,
+    claim: renderClaim,
+    order_track: renderOrderTrack,
+    creator_hub: renderCreatorHub,
+    creator_new: renderCreatorNew,
+    creator_project: renderCreatorProject,
+    creator_qc: renderCreatorQc,
+    creator_earnings: renderCreatorEarnings
+  };
+  sc.innerHTML = (map[state.screen] || renderMall)();
+  sc.scrollTop = 0;
+
+  renderBottomBar();
+  renderTabBar();
+  renderReviewerPanel();
+}
+
+(function init() {
+  try {
+    const p = new URLSearchParams(window.location.search);
+    const v = p.get("v");
+    const s = p.get("s");
+    if (v === "isolated" || v === "three_tab") state.variant = v;
+    if (s && SCREENS[s]) state.screen = s;
+  } catch (_) {}
+  render();
+})();
+</script>
+</body>
+</html>

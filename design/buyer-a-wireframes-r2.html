@@ -1,0 +1,1057 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>纯净买家端 · 方案 A 第 2 轮 6 套交互线框草图（零审核入口）</title>
+<style>
+  :root {
+    --paper: #F6F6F4;
+    --card: #FFFFFF;
+    --ink: #18181B;
+    --mid: #52525B;
+    --muted: #A1A1AA;
+    --line: #27272A;
+    --line-soft: #D4D4D8;
+    --fill-soft: #F4F4F5;
+    --fill-sel: #E4E4E7;
+    --hatch: repeating-linear-gradient(-45deg, #F4F4F5, #F4F4F5 5px, #E4E4E7 5px, #E4E4E7 10px);
+    --hatch-dark: repeating-linear-gradient(-45deg, #ECECEF, #ECECEF 5px, #DEDEE3 5px, #DEDEE3 10px);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--paper); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  button, input, a { font-family: inherit; color: var(--ink); touch-action: manipulation; }
+  button { cursor: pointer; user-select: none; -webkit-user-select: none; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+  .pinbar {
+    position: sticky; top: 0; z-index: 60;
+    background: #FFFFFF; border-bottom: 2px solid var(--ink);
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .pin-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .pin-title { margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -0.01em; }
+  .pin-sub { font-size: 12px; color: var(--mid); line-height: 1.4; }
+  .pin-ctrls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    appearance: none; background: #FFF; border: 1.5px solid var(--ink);
+    min-height: 36px; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 700;
+  }
+  .wf-pill.active { background: var(--ink); color: #FFF; }
+  .wf-link { font-size: 12px; font-weight: 700; color: var(--ink); text-decoration: underline; padding: 6px 4px; white-space: nowrap; }
+
+  .board {
+    padding: 18px 16px calc(36px + env(safe-area-inset-bottom, 0px));
+    display: grid; grid-template-columns: repeat(3, 352px); gap: 24px 18px; justify-content: center;
+  }
+  body.row-scroll .board { grid-template-columns: repeat(6, 352px); justify-content: flex-start; }
+  body.row-scroll { overflow-x: auto; }
+
+  .wf-col { width: 352px; display: flex; flex-direction: column; gap: 9px; }
+  .wf-tag-box { background: #FFF; border: 1.5px solid var(--ink); padding: 9px 11px; box-shadow: 3px 3px 0 var(--ink); }
+  .wf-kicker {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 11px; font-weight: 700; color: var(--mid);
+    border-bottom: 1px dashed var(--line-soft); padding-bottom: 4px; margin-bottom: 5px;
+  }
+  .wf-h2 { margin: 0; font-size: 14.5px; font-weight: 800; line-height: 1.3; }
+  .wf-axes { margin-top: 5px; font-size: 11.5px; color: var(--mid); line-height: 1.46; }
+  .wf-axes b { color: var(--ink); }
+
+  .wf-phone {
+    width: 352px; height: 660px; background: #FFFFFF; border: 2px solid var(--ink); border-radius: 20px;
+    box-shadow: 4px 4px 0 rgba(24, 24, 27, 0.14);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .wf-topbar {
+    height: 44px; border-bottom: 1.5px solid var(--ink); padding: 0 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 13px; font-weight: 800; background: var(--fill-soft); flex-shrink: 0;
+  }
+  .wf-back {
+    appearance: none; border: 1px solid var(--ink); background: #FFF;
+    min-height: 30px; min-width: 52px; padding: 0 8px; border-radius: 4px; font-size: 11.5px; font-weight: 700;
+  }
+  .wf-back.hidden { visibility: hidden; pointer-events: none; }
+  .wf-cap-pill { border: 1px solid var(--ink); border-radius: 999px; padding: 2px 8px; font-size: 10.5px; font-weight: 700; background: #FFF; color: var(--mid); }
+
+  .wf-screen { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+  .wf-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 10px 11px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .wf-scroll::-webkit-scrollbar { width: 4px; }
+  .wf-scroll::-webkit-scrollbar-thumb { background: #A1A1AA; border-radius: 99px; }
+
+  .wf-footer {
+    flex-shrink: 0; border-top: 1.5px solid var(--ink); background: #FFF;
+    padding: 8px 11px; display: flex; align-items: center; gap: 7px; z-index: 12;
+  }
+  .wf-footer.hidden { display: none; }
+
+  .wf-tabbar {
+    flex-shrink: 0; height: 48px; border-top: 1.5px solid var(--ink); background: #FFF;
+    display: grid; grid-template-columns: 1fr 1fr; z-index: 15;
+  }
+  .wf-tabbar.hidden { display: none; }
+  .wf-tab {
+    appearance: none; border: none; background: #FFF; border-right: 1px solid var(--line-soft);
+    font-size: 12.5px; font-weight: 700; color: var(--mid); min-height: 44px;
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+  }
+  .wf-tab:last-child { border-right: none; }
+  .wf-tab.active { background: var(--ink); color: #FFF; }
+
+  .wf-box { border: 1.5px solid var(--ink); background: #FFF; padding: 8px 9px; border-radius: 4px; }
+  .wf-box.soft { background: var(--fill-soft); }
+  .wf-box.sel { background: var(--fill-sel); border-width: 2px; }
+  .wf-box.dark { background: var(--ink); color: #FFF; }
+  .wf-dash { border: 1.5px dashed var(--ink); background: var(--fill-soft); padding: 8px 9px; border-radius: 4px; }
+
+  .wf-img {
+    background: var(--hatch); border: 1.5px solid var(--ink); border-radius: 4px;
+    position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; color: var(--ink); font-size: 11.5px; font-weight: 700; overflow: hidden;
+  }
+  .wf-img::before, .wf-img::after {
+    content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+    background: rgba(24, 24, 27, 0.14); pointer-events: none;
+  }
+  .wf-img::before { transform: rotate(20deg) scaleX(1.3); }
+  .wf-img::after { transform: rotate(-20deg) scaleX(1.3); }
+  .wf-img-lbl {
+    position: relative; z-index: 2; background: rgba(255, 255, 255, 0.92);
+    border: 1px solid var(--ink); padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: 800;
+  }
+  .wf-img-tag {
+    position: absolute; top: 5px; left: 5px; z-index: 3; background: #FFF;
+    border: 1px solid var(--ink); padding: 1px 5px; font-size: 10px; font-weight: 800;
+  }
+  .wf-img-tag.tr { left: auto; right: 5px; background: var(--ink); color: #FFF; }
+  .wf-img-tag.bl { top: auto; bottom: 5px; left: 5px; font-weight: 600; color: var(--mid); border-style: dashed; }
+
+  .wf-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .wf-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .wf-grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .wf-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .wf-col-flex { display: flex; flex-direction: column; gap: 6px; }
+
+  .wf-tag {
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 3px;
+    border: 1px solid var(--ink); font-size: 10.5px; font-weight: 700; background: #FFF; white-space: nowrap;
+  }
+  .wf-tag.fill { background: var(--ink); color: #FFF; }
+  .wf-tag.dash { border-style: dashed; background: var(--fill-soft); color: var(--mid); }
+
+  .wf-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFF; color: var(--ink);
+    min-height: 36px; padding: 4px 9px; border-radius: 4px; font-size: 12px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  .wf-btn.dark { background: var(--ink); color: #FFF; }
+  .wf-btn.dash { border-style: dashed; background: var(--fill-soft); }
+  .wf-btn.sm { min-height: 30px; padding: 2px 7px; font-size: 11px; }
+  .wf-btn.full { width: 100%; min-height: 44px; font-size: 13px; font-weight: 800; }
+
+  .wf-card-btn {
+    appearance: none; width: 100%; text-align: left; padding: 0; border: 1.5px solid var(--ink);
+    background: #FFF; border-radius: 4px; overflow: hidden; display: flex; flex-direction: column;
+  }
+  .wf-card-btn:active { background: var(--fill-soft); }
+
+  .wf-input {
+    width: 100%; min-height: 40px; padding: 6px 9px; border: 1.5px solid var(--ink); border-radius: 4px;
+    font-size: 15px; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; background: #FFF;
+  }
+  .wf-check {
+    appearance: none; width: 100%; border: 1.5px dashed var(--ink); background: var(--fill-soft);
+    padding: 7px 8px; border-radius: 4px; text-align: left; display: flex; align-items: flex-start; gap: 7px;
+    font-size: 11.5px; line-height: 1.4; min-height: 44px;
+  }
+  .wf-check.err { border-style: solid; background: var(--hatch-dark); }
+  .wf-chk-sq {
+    width: 16px; height: 16px; border: 1.5px solid var(--ink); background: #FFF; flex-shrink: 0;
+    margin-top: 1px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 900;
+  }
+  .wf-chk-sq.on { background: var(--ink); color: #FFF; }
+
+  .wf-seg { display: flex; border: 1.5px solid var(--ink); border-radius: 4px; overflow: hidden; flex-shrink: 0; }
+  .wf-seg button {
+    flex: 1; appearance: none; border: none; border-right: 1px solid var(--ink); background: #FFF;
+    min-height: 34px; font-size: 11.5px; font-weight: 700; padding: 0 4px;
+  }
+  .wf-seg button:last-child { border-right: none; }
+  .wf-seg button.active { background: var(--ink); color: #FFF; }
+
+  .wf-receipt {
+    border: 1.5px dashed var(--ink); background: #FFF; padding: 8px 9px;
+    display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
+  }
+  .wf-receipt-line { display: flex; justify-content: space-between; border-bottom: 1px dotted var(--line-soft); padding-bottom: 3px; }
+  .wf-receipt-line:last-child { border-bottom: none; padding-bottom: 0; }
+
+  .wf-keepsake {
+    border: 2px solid var(--ink); background: var(--fill-soft); padding: 9px 10px;
+    box-shadow: 3px 3px 0 var(--ink); display: flex; flex-direction: column; gap: 6px;
+  }
+
+  .wf-sheet-mask {
+    position: absolute; inset: 0; background: rgba(24, 24, 27, 0.42); z-index: 30;
+    display: none; align-items: flex-end;
+  }
+  .wf-sheet-mask.open { display: flex; }
+  .wf-sheet-body {
+    width: 100%; background: #FFF; border-top: 2px solid var(--ink);
+    padding: 12px; display: flex; flex-direction: column; gap: 8px; max-height: 82%; overflow-y: auto;
+  }
+
+  .wf-toast {
+    position: absolute; left: 10px; right: 10px; bottom: 58px; z-index: 40;
+    background: var(--ink); color: #FFF; padding: 7px 10px; font-size: 11.5px; font-weight: 700;
+    text-align: center; opacity: 0; pointer-events: none; transition: opacity 130ms ease; border-radius: 4px;
+  }
+  .wf-toast.show { opacity: 1; }
+
+  .summary-wrap { max-width: 1100px; margin: 0 auto 36px; padding: 0 16px; }
+  .summary-box { background: #FFF; border: 2px solid var(--ink); box-shadow: 4px 4px 0 var(--ink); padding: 14px 16px; overflow-x: auto; }
+  .summary-box h2 { margin: 0 0 10px; font-size: 15px; font-weight: 800; }
+  table { width: 100%; border-collapse: collapse; min-width: 640px; font-size: 12px; }
+  th, td { border: 1px solid var(--ink); padding: 7px 9px; text-align: left; vertical-align: top; line-height: 1.45; }
+  th { background: var(--fill-soft); font-weight: 800; }
+
+  @media (max-width: 1120px) { .board { grid-template-columns: repeat(2, 352px); } }
+  @media (max-width: 750px) {
+    body.row-scroll .board, .board { grid-template-columns: minmax(0, 360px); justify-content: center; padding: 14px 12px 28px; }
+    body.row-scroll { overflow-x: hidden; }
+    .wf-col, .wf-phone { width: 100%; max-width: 360px; }
+    .wf-phone { height: 640px; }
+    .hide-mobile { display: none; }
+    .wf-pill { min-height: 44px; padding: 6px 10px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="pinbar">
+  <div class="pin-head">
+    <h1 class="pin-title">纯净买家端 · 方案 A 第 2 轮 6 套线框草图（彻底剥离审核模块）</h1>
+    <div class="pin-sub">买家端仅保留「市集 / 我的」2 底栏与纯粹逛买、无利润透明账本、纯毛线直绣、隐私结算、手作纪念卡与售后（审核人员入口已迁至织女端）</div>
+  </div>
+  <div class="pin-ctrls">
+    <span style="font-size:12px;font-weight:800;">6 屏同步看：</span>
+    <button type="button" class="wf-pill active" data-sync="mall" onclick="syncAll('mall')">1. 市集首页</button>
+    <button type="button" class="wf-pill" data-sync="zero" onclick="syncAll('zero')">2. 无利润账本</button>
+    <button type="button" class="wf-pill" data-sync="custom" onclick="syncAll('custom')">3. 纯毛线直绣</button>
+    <button type="button" class="wf-pill" data-sync="checkout" onclick="syncAll('checkout')">4. 加密结算</button>
+    <button type="button" class="wf-pill" data-sync="mine" onclick="syncAll('mine')">5. 我的订单</button>
+    <button type="button" class="wf-pill" data-sync="track" onclick="syncAll('track')">6. 实况与售后</button>
+    <button type="button" class="wf-pill hide-mobile" onclick="document.body.classList.toggle('row-scroll')">切：双排/单排</button>
+    <button type="button" class="wf-pill" onclick="resetAll()">重置</button>
+    <a class="wf-link" href="./weaver-reviewer-wireframes.html">看织女端·审核人员线框 →</a>
+  </div>
+</header>
+
+<main id="board" class="board"></main>
+
+<section class="summary-wrap">
+  <div class="summary-box">
+    <h2>纯净买家端 · 6 套方案 A 线框结构对照（B-01 至 B-06）</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>编号与主张</th>
+          <th>市集首页陈列</th>
+          <th>详情与纯毛线直绣</th>
+          <th>无利润专款透明账本</th>
+          <th>我的与手作实况</th>
+          <th>最适合的场景</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>B-01 画廊基线</b></td>
+          <td>1 横向主卡 + 3 筛选 + 2 列网格</td>
+          <td>页内直选标准 / 直绣 + 实时预览</td>
+          <td>详情页纸质成本小票</td>
+          <td>简洁订单卡 + 顶部暖纸纪念卡</td>
+          <td>最稳妥克制，零学习成本</td>
+        </tr>
+        <tr>
+          <td><b>B-02 杂志大图 + 抽屉</b></td>
+          <td>单列 4:3 超大画报（零压图标签）</td>
+          <td>详情纯净看图，点底部拉起规格直绣抽屉</td>
+          <td>画报底部虚线小票入口 + 详情小票</td>
+          <td>首单在途大卡置顶 + 全部订单</td>
+          <td>强调实拍质感与精品呼吸感</td>
+        </tr>
+        <tr>
+          <td><b>B-03 直播无利润首屏锚点</b></td>
+          <td>首屏先露 ¥29 一行成本 + 下接 2 列画廊</td>
+          <td>3 保障胶囊 + 页内切「版本 / 账本」</td>
+          <td>首页直出拆解数字 + 详情完整小票</td>
+          <td>顶部订单状态统计双卡 + 订单列表</td>
+          <td>抖音直播间新客进店建立信任最快</td>
+        </tr>
+        <tr>
+          <td><b>B-04 清单画廊（多款扩展）</b></td>
+          <td>吸顶现钩/现货切 + 左大方图右信息行</td>
+          <td>主图旁竖向色卡与尺寸标尺 + 直绣区</td>
+          <td>商品行带「账本公开」标 + 详情小票</td>
+          <td>按「进行中 / 已签收」清晰分组</td>
+          <td>未来扩到 10+ 款依然扫视高效</td>
+        </tr>
+        <tr>
+          <td><b>B-05 一屏一爆款展台</b></td>
+          <td>首屏 1 张完整单品大卡 + 底部 4 缩略切换</td>
+          <td>点主卡直接进定制/结算，少一层列表</td>
+          <td>展卡附可展开「折页成本签」</td>
+          <td><b>可翻转正背双面手作明信片</b></td>
+          <td>现阶段个位数单爆款 IP 感最强</td>
+        </tr>
+        <tr>
+          <td><b>B-06 现货快通 + 纪念卡轮播</b></td>
+          <td>顶栏挂「48h 现货直发」快通道 + 2 列画廊</td>
+          <td>主图正下方直切标准/直绣，实时看绣字</td>
+          <td>详情页比例条 + 逐项小票对照</td>
+          <td>「我的」顶栏<b>实物纪念卡左右轮播</b></td>
+          <td>高频复购老客，一进「我的」即看进度</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<script>
+const PRODUCTS = [
+  { id: "p_sasa", short: "sasa 小熊", title: "sasa 奶油小熊包挂", full: "天真宝宝 · sasa 奶油小熊", price: 68, customFee: 8, allowCustom: true, isZero: false, eta: "现钩 3–5 天", avail: 12, sale: "mto", size: "高 6 厘米", swatches: "奶白 / 浅棕 / 腮红" },
+  { id: "p_mush", short: "小蘑菇专款", title: "小蘑菇（无利润专款）", full: "小蘑菇钥匙扣（直播间无利润专款）", price: 29, customFee: 0, allowCustom: false, isZero: true, eta: "现钩 3–5 天", avail: 18, sale: "mto", size: "高 5 厘米", swatches: "大红 / 奶白",
+    cost: [
+      ["手艺人纯手工费（全额入卡）", "¥18.00"],
+      ["指定毛线补贴池", "¥4.50"],
+      ["防拆袋与全国直发运费", "¥5.60"],
+      ["微信支付与系统运维", "¥0.90"],
+      ["本款平台净利", "¥0.00"]
+    ]
+  },
+  { id: "p_papa", short: "papa 兔", title: "papa 垂耳兔摆件", full: "天真宝宝 · papa 垂耳兔摆件", price: 88, customFee: 8, allowCustom: true, isZero: false, eta: "本期排期已满", avail: 0, sale: "mto", size: "高 11 厘米", swatches: "奶白 / 淡粉" },
+  { id: "p_sheep", short: "小羊现货", title: "软萌小羊（48h 现货）", full: "软萌小羊桌面摆件（已验现货）", price: 76, customFee: 0, allowCustom: false, isZero: false, eta: "48h 现货直发", avail: 2, sale: "stock", size: "高 12 厘米", swatches: "奶白 / 米黄" }
+];
+
+const ORDERS = [
+  { id: "ord_01", title: "天真宝宝 · sasa 奶油小熊", paid: 68, status: "已过品控 · 待寄出", prov: "浙江", code: "#W0205", date: "2026.12.02", bag: "STK-882910", custom: "", stage: "making", steps: ["加密下单（隐去姓名电话门牌）✓", "浙江 · 工号 #W0205 手艺人钩织完成 ✓", "平台审核人员正侧双图验货通过 ✓", "已贴一次性防拆封条装袋，待揽收 ●"] },
+  { id: "ord_02", title: "小蘑菇钥匙扣（无利润专款）", paid: 29, status: "等待手艺人接单", prov: "待匹配", code: "待分配", date: "待完工", bag: "待贴码", custom: "", stage: "wait", steps: ["加密下单 ✓", "等待手艺人接单（接单前支持一键全额秒退）●"] },
+  { id: "ord_03", title: "sasa 小熊（直绣 SY）", paid: 76, status: "已签收 · 定制款", prov: "江苏", code: "#W0118", date: "2026.11.27", bag: "STK-774102", custom: "纯毛线直绣：SY", stage: "signed", steps: ["纯毛线直绣 SY 过验寄出 ✓", "已签收（定制不支持无理由，质量问题全额包退）✓"] }
+];
+
+const VARIANTS = [
+  { id: "b1", code: "B-01 · 纯净画廊基线", badge: "1大主卡 + 2列", title: "方案 A 纯净基线（1 主角大卡 + 筛选 + 2 列画廊）", axes: "<b>结构：</b>去掉全部审核入口后的最简画廊；详情页页内直选标准/直绣；「我的」直接呈现全部订单与纪念卡。" },
+  { id: "b2", code: "B-02 · 杂志大图 + 抽屉", badge: "4:3大画报 + 规格抽屉", title: "单列 4:3 零压图画报流 + 底部抽屉选纯毛线直绣", axes: "<b>结构：</b>首页不给图片压任何营销角标；详情主屏纯净看实拍，点底部拉起<b>半屏规格直绣抽屉</b>；「我的」首单在途卡置顶。" },
+  { id: "b3", code: "B-03 · 直播无利润锚点", badge: "¥29首屏账本 + 2列", title: "直播间 ¥29 透明款首屏锚定 + 2 列常规原创画廊", axes: "<b>结构：</b>承接抖音直播来客，首屏一眼核对 ¥29 费用去向；详情页用 3 保障胶囊 + 「版本 / 账本」页内切换。" },
+  { id: "b4", code: "B-04 · 清单画廊（扩展型）", badge: "吸顶现钩/现货 + 左方图", title: "左大方图右信息清单 + 色卡标尺侧栏详情", axes: "<b>结构：</b>面向未来 10+ 款扩展，顶栏吸顶切现钩/现货；详情主图右侧直列尺寸与 12 色用线色标；「我的」按状态分组。" },
+  { id: "b5", code: "B-05 · 单爆款展台 + 明信片", badge: "一屏一作品 + 翻转明信片", title: "一屏一爆款工坊展卡 + 底部缩略切换 + 翻转明信片", axes: "<b>结构：</b>深度契合个位数原创 IP 单爆款；无利润款带就地折页成本签；订单实况做成<b>可翻转正背双面纪念明信片</b>。" },
+  { id: "b6", code: "B-06 · 现货快通 + 卡片轮播", badge: "48h快通道 + 纪念卡轮播", title: "顶部 48h 现货直发带 + 看图直改绣字 + 纪念卡轮播", axes: "<b>结构：</b>给不想等 3–5 天的买家设顶部 48h 现货入口；详情主图正下直接改绣字；「我的」顶栏左右轮播随袋纪念卡。" }
+];
+
+const S = {};
+function initState() {
+  for (const v of VARIANTS) {
+    S[v.id] = {
+      view: "mall", // mall | detail | checkout | mine | track
+      filter: "all",
+      prodId: "p_sasa",
+      b5Idx: 0,
+      b5CostOpen: false,
+      customOn: false,
+      letters: "SY",
+      agreed: false,
+      agreeErr: false,
+      sheetOpen: false,
+      detailTab: "spec",
+      orderIdx: 0,
+      cardBack: false,
+      afterSaleOpen: false,
+      sealOk: true
+    };
+  }
+}
+
+function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function toast(vid, text) {
+  const el = document.getElementById(`msg-${vid}`); if (!el) return;
+  el.textContent = text; el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 1900);
+}
+function getProd(st) { return PRODUCTS.find((p) => p.id === st.prodId) || PRODUCTS[0]; }
+function getOrd(st) { return ORDERS[st.orderIdx] || ORDERS[0]; }
+
+function buildBoard() {
+  document.getElementById("board").innerHTML = VARIANTS.map((v) => `
+    <section class="wf-col">
+      <div class="wf-tag-box">
+        <div class="wf-kicker"><span>${esc(v.code)}</span><span>${esc(v.badge)}</span></div>
+        <h2 class="wf-h2">${esc(v.title)}</h2>
+        <div class="wf-axes">${v.axes}</div>
+      </div>
+      <div class="wf-phone">
+        <div class="wf-topbar">
+          <button type="button" class="wf-back hidden" id="back-${v.id}" onclick="goBack('${v.id}')">‹ 返回</button>
+          <span id="title-${v.id}">无限天真</span>
+          <span class="wf-cap-pill">● ○</span>
+        </div>
+        <div class="wf-screen">
+          <div class="wf-scroll" id="scroll-${v.id}"></div>
+          <div class="wf-footer hidden" id="foot-${v.id}"></div>
+          <div class="wf-sheet-mask" id="sheet-${v.id}" onclick="if(event.target===this){S.${v.id}.sheetOpen=false;S.${v.id}.afterSaleOpen=false;renderOne('${v.id}')}"></div>
+        </div>
+        <div class="wf-tabbar" id="tabs-${v.id}"></div>
+        <div class="wf-toast" id="msg-${v.id}"></div>
+      </div>
+    </section>
+  `).join("");
+}
+
+function goView(vid, next) {
+  const st = S[vid];
+  st.sheetOpen = false;
+  st.afterSaleOpen = false;
+  st.view = next;
+  renderOne(vid);
+}
+function goBack(vid) {
+  const st = S[vid];
+  if (st.view === "checkout") goView(vid, "detail");
+  else if (st.view === "detail") goView(vid, "mall");
+  else if (st.view === "track") goView(vid, "mine");
+  else goView(vid, "mall");
+}
+function openProd(vid, pid, forceCustom = false) {
+  const st = S[vid];
+  st.prodId = pid;
+  st.customOn = forceCustom;
+  st.agreed = false;
+  st.agreeErr = false;
+  st.detailTab = pid === "p_mush" ? "cost" : "spec";
+  st.view = "detail";
+  st.sheetOpen = (vid === "b2" && forceCustom);
+  renderOne(vid);
+}
+function openOrder(vid, idx) {
+  S[vid].orderIdx = idx;
+  S[vid].cardBack = false;
+  S[vid].afterSaleOpen = false;
+  S[vid].view = "track";
+  renderOne(vid);
+}
+function proceedBuy(vid) {
+  const st = S[vid]; const p = getProd(st);
+  if (p.avail <= 0) { toast(vid, "已开启补货微信通知"); return; }
+  if (vid === "b2" && !st.sheetOpen && p.allowCustom) { st.sheetOpen = true; renderOne(vid); return; }
+  if (p.allowCustom && st.customOn && !st.agreed) {
+    st.agreeErr = true; renderOne(vid);
+    toast(vid, "请先勾选定制不可 7 天无理由确认");
+    return;
+  }
+  st.sheetOpen = false;
+  st.view = "checkout";
+  renderOne(vid);
+}
+function confirmPay(vid) {
+  const st = S[vid]; const p = getProd(st);
+  const total = p.price + (p.allowCustom && st.customOn ? p.customFee : 0);
+  toast(vid, `微信支付 ¥${total} 成功 · 已生成隐私面单订单`);
+  st.orderIdx = 1;
+  st.view = "track";
+  renderOne(vid);
+}
+
+function renderReceipt(p) {
+  if (!p.isZero) return "";
+  return `
+    <div class="wf-receipt">
+      <div class="wf-row" style="margin-bottom:2px;"><b>直播间同款无利润专款 · 成本小票</b><span class="wf-tag fill">净利 ¥0</span></div>
+      ${p.cost.map(([k, v]) => `<div class="wf-receipt-line"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("")}
+    </div>
+  `;
+}
+function renderCustomBlock(vid, st, p) {
+  if (!p.allowCustom) {
+    return `<div class="wf-box soft" style="font-size:11.5px;line-height:1.45;">标准非定制款：手艺人未接单前支持一键秒退；签收 7 天内保持防拆封条完好可退回平台退货站点。</div>`;
+  }
+  return `
+    <div class="wf-box wf-col-flex">
+      <div class="wf-row"><b style="font-size:12.5px;">选择版本（纯毛线直绣 · 零新增辅料）</b></div>
+      <div class="wf-grid2">
+        <button type="button" class="wf-btn ${!st.customOn?'dark':''}" style="min-height:46px;flex-direction:column;" onclick="S.${vid}.customOn=false;S.${vid}.agreeErr=false;renderOne('${vid}')">
+          <span>标准款 ¥${p.price}</span><span style="font-size:10px;font-weight:500;">7天无理由</span>
+        </button>
+        <button type="button" class="wf-btn ${st.customOn?'dark':''}" style="min-height:46px;flex-direction:column;" onclick="S.${vid}.customOn=true;renderOne('${vid}')">
+          <span>纯毛线直绣 +¥${p.customFee}</span><span style="font-size:10px;font-weight:500;">不支持无理由</span>
+        </button>
+      </div>
+      ${st.customOn ? `
+        <input class="wf-input" maxlength="3" value="${esc(st.letters)}" placeholder="1–3位字母或数字" oninput="S.${vid}.letters=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'');renderOne('${vid}')" />
+        <button type="button" class="wf-check ${st.agreeErr?'err':''}" onclick="S.${vid}.agreed=!S.${vid}.agreed;S.${vid}.agreeErr=false;renderOne('${vid}')">
+          <span class="wf-chk-sq ${st.agreed?'on':''}">${st.agreed?'✓':''}</span>
+          <span>本人确认：按我填写内容纯毛线直绣，开工及签收后不支持 7 天无理由退货（质量瑕疵全额包退）。</span>
+        </button>
+      ` : ""}
+    </div>
+  `;
+}
+
+function renderMall(vid, st) {
+  const filtered = PRODUCTS.filter((p) => st.filter === "all" ? true : p.sale === st.filter);
+
+  if (vid === "b1") {
+    const hero = PRODUCTS[0];
+    const rest = filtered.filter((p) => p.id !== hero.id);
+    return `
+      <div style="padding:2px 0;">
+        <b style="font-size:16px;">无限天真手作</b>
+        <div style="font-size:11px;color:var(--mid);">各地手艺人一针一线钩成 · 平台验货隐私直发</div>
+      </div>
+      ${st.filter !== "stock" ? `
+        <button type="button" class="wf-card-btn" onclick="openProd('b1','p_sasa')">
+          <div class="wf-img" style="height:132px;border:none;border-bottom:1.5px solid var(--ink);">
+            <span class="wf-img-tag">主推 · 可直绣字母</span><span class="wf-img-tag tr">可接 12</span>
+            <span class="wf-img-lbl">[主展大图：sasa 奶油小熊]</span>
+          </div>
+          <div style="padding:8px 9px;" class="wf-row">
+            <div><b style="font-size:13.5px;">${esc(hero.full)}</b><div style="font-size:11px;color:var(--mid);">${esc(hero.size)} · ${esc(hero.eta)}</div></div>
+            <b style="font-size:17px;">¥${hero.price}</b>
+          </div>
+        </button>
+      ` : ""}
+      <div class="wf-seg">
+        <button type="button" class="${st.filter==='all'?'active':''}" onclick="S.b1.filter='all';renderOne('b1')">全部作品</button>
+        <button type="button" class="${st.filter==='mto'?'active':''}" onclick="S.b1.filter='mto';renderOne('b1')">手艺人现钩</button>
+        <button type="button" class="${st.filter==='stock'?'active':''}" onclick="S.b1.filter='stock';renderOne('b1')">48h 现货</button>
+      </div>
+      <div class="wf-grid2">
+        ${rest.map((p) => `
+          <button type="button" class="wf-card-btn" onclick="openProd('b1','${p.id}')">
+            <div class="wf-img" style="height:88px;border:none;border-bottom:1px solid var(--ink);">
+              ${p.isZero ? `<span class="wf-img-tag">无利润账本</span>` : p.avail===0 ? `<span class="wf-img-tag">排满</span>` : `<span class="wf-img-tag">48h现货</span>`}
+              <span class="wf-img-lbl">[${esc(p.short)}]</span>
+            </div>
+            <div style="padding:7px;">
+              <div style="font-size:12px;font-weight:800;line-height:1.25;">${esc(p.title)}</div>
+              <div class="wf-row" style="margin-top:4px;"><b style="font-size:14px;">¥${p.price}</b><span style="font-size:10.5px;color:var(--mid);">${p.avail?`余 ${p.avail}`:'提醒'}</span></div>
+            </div>
+          </button>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  if (vid === "b2") {
+    return `
+      <div class="wf-seg">
+        <button type="button" class="${st.filter==='all'?'active':''}" onclick="S.b2.filter='all';renderOne('b2')">全部手作画报</button>
+        <button type="button" class="${st.filter==='stock'?'active':''}" onclick="S.b2.filter='stock';renderOne('b2')">48h 已验现货</button>
+      </div>
+      ${filtered.map((p) => `
+        <button type="button" class="wf-card-btn" onclick="openProd('b2','${p.id}')">
+          <div class="wf-img" style="height:176px;border:none;border-bottom:1.5px solid var(--ink);">
+            <span class="wf-img-lbl">[4:3 杂志实拍：${esc(p.title)} · 零角标压图]</span>
+          </div>
+          <div style="padding:9px 10px;" class="wf-col-flex">
+            <div class="wf-row"><b style="font-size:14px;">${esc(p.full)}</b><b style="font-size:17px;">¥${p.price}</b></div>
+            <div class="wf-row" style="font-size:11px;color:var(--mid);">
+              <span>${esc(p.size)} · ${esc(p.eta)}</span>
+              <span>${p.isZero ? "[看 ¥29 透明小票 ›]" : p.allowCustom ? "[可直绣定制 ›]" : p.avail ? "[立即选购 ›]" : "[到货提醒 ›]"}</span>
+            </div>
+          </div>
+        </button>
+      `).join("")}
+    `;
+  }
+
+  if (vid === "b3") {
+    const rest = PRODUCTS.filter((p) => !p.isZero);
+    return `
+      <button type="button" class="wf-card-btn" style="border-width:2px;" onclick="openProd('b3','p_mush')">
+        <div style="padding:7px 9px;background:var(--fill-sel);border-bottom:1px dashed var(--ink);" class="wf-row">
+          <b style="font-size:12px;">直播间同款 · 无利润公开账本专款</b>
+          <span class="wf-tag fill">净利 ¥0</span>
+        </div>
+        <div style="padding:9px;display:flex;gap:9px;align-items:center;">
+          <div class="wf-img" style="width:72px;height:72px;flex-shrink:0;"><span class="wf-img-lbl">[小蘑菇]</span></div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:13.5px;font-weight:800;">小蘑菇钥匙扣 · ¥29</div>
+            <div style="font-size:11px;color:var(--mid);margin-top:3px;line-height:1.4;">手工费 ¥18 + 毛线 ¥4.5 + 袋运费 ¥5.6 + 支付 ¥0.9</div>
+            <div style="font-size:11px;font-weight:800;margin-top:3px;text-decoration:underline;">点此核对小票并下单 ›</div>
+          </div>
+        </div>
+      </button>
+      <div class="wf-row" style="padding:3px 0 0;">
+        <b style="font-size:12.5px;">原创天真系列（常规毛利款）</b>
+        <span style="font-size:11px;color:var(--mid);">正侧验货直发</span>
+      </div>
+      <div class="wf-grid2">
+        ${rest.map((p) => `
+          <button type="button" class="wf-card-btn" onclick="openProd('b3','${p.id}')">
+            <div class="wf-img" style="height:96px;border:none;border-bottom:1px solid var(--ink);">
+              <span class="wf-img-tag">${p.sale==='stock'?'48h现货':p.avail?'可直绣':'已满'}</span>
+              <span class="wf-img-lbl">[${esc(p.short)}]</span>
+            </div>
+            <div style="padding:7px;">
+              <div style="font-size:12px;font-weight:800;">${esc(p.title)}</div>
+              <div class="wf-row" style="margin-top:4px;"><b style="font-size:14px;">¥${p.price}</b><span style="font-size:10.5px;color:var(--mid);">${p.avail?`余 ${p.avail}`:'提醒'}</span></div>
+            </div>
+          </button>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  if (vid === "b4") {
+    const list = PRODUCTS.filter((p) => st.filter === "stock" ? p.sale === "stock" : p.sale === "mto");
+    return `
+      <div class="wf-seg">
+        <button type="button" class="${st.filter!=='stock'?'active':''}" onclick="S.b4.filter='mto';renderOne('b4')">手艺人现钩（3–5天发）</button>
+        <button type="button" class="${st.filter==='stock'?'active':''}" onclick="S.b4.filter='stock';renderOne('b4')">已验现货（48小时发）</button>
+      </div>
+      ${list.map((p) => `
+        <button type="button" class="wf-card-btn" style="flex-direction:row;padding:8px;gap:9px;align-items:stretch;" onclick="openProd('b4','${p.id}')">
+          <div class="wf-img" style="width:90px;height:90px;flex-shrink:0;"><span class="wf-img-lbl">[方图]</span></div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;">
+            <div>
+              <div style="font-size:13px;font-weight:800;line-height:1.28;">${esc(p.full)}</div>
+              <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;">
+                ${p.isZero ? `<span class="wf-tag fill">无利润账本</span>` : ""}
+                ${p.allowCustom ? `<span class="wf-tag">纯毛线直绣</span>` : `<span class="wf-tag dash">7天可退</span>`}
+                <span class="wf-tag dash">${esc(p.size)}</span>
+              </div>
+            </div>
+            <div class="wf-row" style="margin-top:5px;">
+              <b style="font-size:16px;">¥${p.price}</b>
+              <span style="font-size:11px;font-weight:700;">${p.avail ? `余 ${p.avail} 件 ›` : "排期满·设提醒 ›"}</span>
+            </div>
+          </div>
+        </button>
+      `).join("")}
+    `;
+  }
+
+  if (vid === "b5") {
+    const p = PRODUCTS[st.b5Idx] || PRODUCTS[0];
+    return `
+      <div class="wf-box wf-col-flex" style="padding:0;overflow:hidden;border-width:2px;">
+        <div class="wf-img" style="height:210px;border:none;border-bottom:1.5px solid var(--ink);">
+          <span class="wf-img-tag">${esc(p.size)} · ${esc(p.eta)}</span>
+          <span class="wf-img-tag tr">${p.avail ? `可接 ${p.avail}` : "排满"}</span>
+          <span class="wf-img-lbl">[单爆款展台：${esc(p.full)}]</span>
+          <span class="wf-img-tag bl">用线色：${esc(p.swatches)}</span>
+        </div>
+        <div style="padding:10px;" class="wf-col-flex">
+          <div class="wf-row"><b style="font-size:14.5px;">${esc(p.full)}</b><b style="font-size:19px;">¥${p.price}</b></div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            ${p.isZero ? `<span class="wf-tag fill">直播无利润专款</span>` : ""}
+            ${p.allowCustom ? `<span class="wf-tag">支持纯毛线直绣 +¥8</span>` : `<span class="wf-tag dash">封条完好 7 天可退</span>`}
+          </div>
+          ${p.isZero ? `
+            <button type="button" class="wf-dash wf-col-flex" style="width:100%;text-align:left;" onclick="S.b5.b5CostOpen=!S.b5.b5CostOpen;renderOne('b5')">
+              <div class="wf-row" style="width:100%;font-size:11.5px;"><b>透明成本折页签（平台净利 ¥0）</b><span>${st.b5CostOpen?'折起 ▴':'翻开 ▾'}</span></div>
+              ${st.b5CostOpen ? p.cost.map(([k,v])=>`<div class="wf-row" style="width:100%;font-size:11px;"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("") : ""}
+            </button>
+          ` : ""}
+          <button type="button" class="wf-btn dark full" onclick="openProd('b5','${p.id}')">${p.avail ? (p.allowCustom ? "选标准款 / 纯毛线直绣" : `立即选购 ¥${p.price}`) : "排期已满 · 开启补货提醒"}</button>
+        </div>
+      </div>
+      <div class="wf-grid4">
+        ${PRODUCTS.map((it, i) => `
+          <button type="button" class="wf-btn sm ${i===st.b5Idx?'dark':''}" style="flex-direction:column;min-height:54px;padding:4px 2px;" onclick="S.b5.b5Idx=${i};S.b5.b5CostOpen=false;renderOne('b5')">
+            <span style="font-size:10px;">[${i+1}]</span>
+            <span style="font-size:10.5px;">${esc(it.short)}</span>
+          </button>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  // b6: Ready-stock fast strip + 2-col gallery with swatch tags
+  return `
+    <button type="button" class="wf-box sel wf-row" style="width:100%;min-height:46px;text-align:left;" onclick="openProd('b6','p_sheep')">
+      <div><b style="font-size:12.5px;">48h 已验现货直发（不用等钩织）</b><div style="font-size:11px;color:var(--mid);">软萌小羊桌面摆件 · 仅余 2 件</div></div>
+      <span class="wf-tag fill">¥76 ›</span>
+    </button>
+    <div class="wf-row" style="padding-top:2px;"><b style="font-size:13px;">手艺人现钩展柜（3–5 天发）</b><span style="font-size:11px;color:var(--mid);">全站包邮</span></div>
+    <div class="wf-grid2">
+      ${PRODUCTS.map((p) => `
+        <button type="button" class="wf-card-btn" onclick="openProd('b6','${p.id}')">
+          <div class="wf-img" style="height:102px;border:none;border-bottom:1px solid var(--ink);">
+            ${p.isZero ? `<span class="wf-img-tag">¥29 透明款</span>` : p.allowCustom ? `<span class="wf-img-tag">可直绣</span>` : `<span class="wf-img-tag">48h现货</span>`}
+            <span class="wf-img-lbl">[${esc(p.short)}]</span>
+            <span class="wf-img-tag bl">${esc(p.swatches)}</span>
+          </div>
+          <div style="padding:7px;">
+            <div style="font-size:12px;font-weight:800;line-height:1.25;">${esc(p.title)}</div>
+            <div class="wf-row" style="margin-top:4px;"><b style="font-size:14px;">¥${p.price}</b><span style="font-size:10.5px;color:var(--mid);">${p.avail?`余 ${p.avail}`:'排满'}</span></div>
+          </div>
+        </button>
+      `).join("")}
+    </div>
+  `;
+}
+
+function renderDetail(vid, st) {
+  const p = getProd(st);
+  const total = p.price + (p.allowCustom && st.customOn ? p.customFee : 0);
+  const embTag = p.allowCustom && st.customOn ? ` · 预览直绣[${st.letters || "SY"}]` : "";
+
+  if (vid === "b2") {
+    return `
+      <div class="wf-img" style="height:242px;">
+        <span class="wf-img-tag">1/3 实拍大图</span>
+        <span class="wf-img-lbl">[1:1 大图舞台：${esc(p.title)}${esc(embTag)}]</span>
+        <span class="wf-img-tag bl">14周岁以上成人收藏摆件 · 非儿童玩具</span>
+      </div>
+      <div class="wf-box wf-col-flex">
+        <div class="wf-row"><b style="font-size:19px;">¥${total}</b><span class="wf-tag">${esc(p.eta)}</span></div>
+        <b style="font-size:14px;">${esc(p.full)}</b>
+        <div style="font-size:11.5px;color:var(--mid);">${esc(p.size)} · 12 色纯毛线手作 · 全国包邮</div>
+      </div>
+      ${renderReceipt(p)}
+      <div class="wf-dash" style="font-size:11.5px;">详情主屏零表单干扰；点底部按钮拉起「规格与纯毛线直绣抽屉」。</div>
+    `;
+  }
+  if (vid === "b3") {
+    return `
+      <div class="wf-img" style="height:142px;">
+        <span class="wf-img-lbl">[实拍图：${esc(p.title)}${esc(embTag)}]</span>
+        <span class="wf-img-tag bl">14+ 成人收藏摆件 · 非儿童玩具</span>
+      </div>
+      <div class="wf-box wf-row"><div><b style="font-size:18px;">¥${total}</b> <b style="font-size:13px;">${esc(p.title)}</b></div><span class="wf-tag">${esc(p.eta)}</span></div>
+      <div class="wf-grid3">
+        <div class="wf-box soft" style="font-size:10.5px;text-align:center;"><b>省份+工号</b><br/>隐私溯源</div>
+        <div class="wf-box soft" style="font-size:10.5px;text-align:center;"><b>正侧验货</b><br/>专人品控</div>
+        <div class="wf-box soft" style="font-size:10.5px;text-align:center;"><b>退换清晰</b><br/>退货站点</div>
+      </div>
+      <div class="wf-seg">
+        <button type="button" class="${st.detailTab==='spec'?'active':''}" onclick="S.b3.detailTab='spec';renderOne('b3')">版本与直绣</button>
+        <button type="button" class="${st.detailTab==='cost'?'active':''}" onclick="S.b3.detailTab='cost';renderOne('b3')">${p.isZero?'透明账本':'验货与退换'}</button>
+      </div>
+      ${st.detailTab === "cost"
+        ? (p.isZero ? renderReceipt(p) : `<div class="wf-box soft" style="font-size:11.5px;line-height:1.5;">常规毛利款不展示成本拆解。出货前由审核人员正侧双图验货并贴一次性防拆封条。</div>`)
+        : renderCustomBlock(vid, st, p)}
+    `;
+  }
+  if (vid === "b4") {
+    return `
+      <div style="display:flex;gap:8px;">
+        <div class="wf-img" style="flex:1;height:152px;"><span class="wf-img-lbl">[实拍：${esc(p.title)}${esc(embTag)}]</span></div>
+        <div class="wf-box soft" style="width:82px;display:flex;flex-direction:column;justify-content:space-between;font-size:10.5px;text-align:center;">
+          <div><b>尺寸标</b><br/>${esc(p.size)}</div>
+          <div style="border-top:1px dashed var(--line-soft);padding-top:4px;"><b>用线色</b><br/>${esc(p.swatches)}</div>
+          <div style="border-top:1px dashed var(--line-soft);padding-top:4px;">14+摆件</div>
+        </div>
+      </div>
+      <div class="wf-box wf-row"><b>${esc(p.full)}</b><b style="font-size:17px;">¥${total}</b></div>
+      ${renderReceipt(p)}
+      ${renderCustomBlock(vid, st, p)}
+    `;
+  }
+  if (vid === "b6") {
+    return `
+      <div class="wf-img" style="height:160px;">
+        <span class="wf-img-tag">${p.allowCustom && st.customOn ? "直绣实时预览" : "标准实拍"}</span>
+        <span class="wf-img-lbl">[联动主图：${esc(p.title)}${esc(embTag)}]</span>
+        <span class="wf-img-tag bl">14+ 成人收藏摆件 · 非儿童玩具</span>
+      </div>
+      ${renderCustomBlock(vid, st, p)}
+      ${p.isZero ? `
+        <div class="wf-box wf-col-flex">
+          <div class="wf-row"><b style="font-size:12px;">¥29 成本占比条（净利 ¥0）</b></div>
+          <div style="height:10px;border:1px solid var(--ink);display:flex;">
+            <span style="width:62%;background:var(--ink);"></span>
+            <span style="width:16%;background:var(--mid);"></span>
+            <span style="width:19%;background:var(--muted);"></span>
+            <span style="width:3%;background:#FFF;"></span>
+          </div>
+          <div style="font-size:10.5px;color:var(--mid);">黑 62% 纯工费 · 深灰 16% 毛线 · 浅灰 19% 袋运费 · 白 3% 支付</div>
+        </div>
+      ` : ""}
+      ${renderReceipt(p)}
+    `;
+  }
+  // b1 & b5
+  return `
+    <div class="wf-img" style="height:164px;">
+      <span class="wf-img-lbl">[作品实拍：${esc(p.title)}${esc(embTag)}]</span>
+      <span class="wf-img-tag bl">14 周岁以上成人收藏摆件 · 非儿童玩具</span>
+    </div>
+    <div class="wf-box wf-col-flex">
+      <div class="wf-row"><b style="font-size:18px;">¥${total}</b><span class="wf-tag">${esc(p.eta)}</span></div>
+      <b style="font-size:14px;">${esc(p.full)}</b>
+      <div style="font-size:11.5px;color:var(--mid);">${esc(p.size)} · 12 色纯毛线手作 · 全国包邮</div>
+    </div>
+    ${renderReceipt(p)}
+    ${renderCustomBlock(vid, st, p)}
+  `;
+}
+
+function renderCheckout(vid, st) {
+  const p = getProd(st);
+  const isCust = Boolean(p.allowCustom && st.customOn);
+  const total = p.price + (isCust ? p.customFee : 0);
+  return `
+    <div class="wf-box wf-col-flex">
+      <div class="wf-row"><b style="font-size:13px;">微信收货地址</b><button type="button" class="wf-btn sm" onclick="toast('${vid}','拉起微信原生收货地址簿')">更换 ›</button></div>
+      <div style="font-size:12.5px;font-weight:700;">苏晚晴 · 139****6621</div>
+      <div style="font-size:11.5px;color:var(--mid);">浙江省杭州市西湖区文三路星光公寓 5 幢 902</div>
+      <div class="wf-dash" style="font-size:11px;padding:6px 8px;">隐私面单保护：手艺人看不到你的姓名、手机与详细门牌。</div>
+    </div>
+    <div class="wf-box wf-col-flex">
+      <div style="display:flex;gap:9px;align-items:center;">
+        <div class="wf-img" style="width:58px;height:58px;flex-shrink:0;"><span class="wf-img-lbl">[图]</span></div>
+        <div style="flex:1;min-width:0;">
+          <b style="font-size:12.5px;">${esc(p.full)}</b>
+          <div style="font-size:11px;color:var(--mid);margin-top:2px;">${isCust ? `纯毛线直绣「${esc(st.letters || 'SY')}」` : "标准款 · 含随袋纪念卡"}</div>
+        </div>
+        <b style="font-size:15px;">¥${total}</b>
+      </div>
+      <div style="border-top:1px dashed var(--line-soft);padding-top:6px;font-size:11px;color:var(--mid);">
+        ${isCust ? "已确认留痕：定制款开工及签收后不支持 7 天无理由（质量问题全额包退）。" : "未接单前支持一键秒退；签收 7 天内防拆封条完好可退回平台退货站点。"}
+      </div>
+    </div>
+  `;
+}
+
+function renderMine(vid, st) {
+  const listHtml = ORDERS.map((o, i) => `
+    <button type="button" class="wf-card-btn" style="padding:8px 9px;gap:4px;" onclick="openOrder('${vid}',${i})">
+      <div class="wf-row" style="width:100%;"><span class="wf-tag ${o.stage==='making'?'fill':''}">${esc(o.status)}</span><b>¥${o.paid}</b></div>
+      <div style="font-size:12.5px;font-weight:800;">${esc(o.title)}</div>
+      <div class="wf-row" style="width:100%;font-size:11px;color:var(--mid);"><span>${esc(o.prov)} · ${esc(o.code)}</span><span>看实况与售后 ›</span></div>
+    </button>
+  `).join("");
+
+  if (vid === "b2") {
+    const o = ORDERS[0];
+    return `
+      <button type="button" class="wf-keepsake" style="text-align:left;width:100%;" onclick="openOrder('b2',0)">
+        <div class="wf-row" style="font-size:11px;"><b>最近在途手作</b><span>${esc(o.status)} ›</span></div>
+        <b style="font-size:14px;">${esc(o.title)}</b>
+        <div style="font-size:11.5px;color:var(--mid);">创作者：${esc(o.prov)} · ${esc(o.code)}（仅露省份+工号）</div>
+      </button>
+      <div style="font-size:12px;font-weight:800;margin-top:2px;">全部订单（${ORDERS.length}）</div>
+      ${listHtml}
+      <div class="wf-box soft wf-row" style="font-size:11.5px;"><span>收货地址簿 · 联系微信客服</span><span>›</span></div>
+    `;
+  }
+  if (vid === "b3") {
+    return `
+      <div class="wf-grid2">
+        <div class="wf-box soft wf-col-flex"><span style="font-size:11px;color:var(--mid);">进行中订单</span><b style="font-size:18px;">2 件</b></div>
+        <div class="wf-box soft wf-col-flex"><span style="font-size:11px;color:var(--mid);">已收藏手作</span><b style="font-size:18px;">3 件</b></div>
+      </div>
+      <div style="font-size:12px;font-weight:800;">我的订单</div>
+      ${listHtml}
+    `;
+  }
+  if (vid === "b4") {
+    return `
+      <div style="font-size:11.5px;font-weight:800;color:var(--mid);">进行中（2）</div>
+      ${ORDERS.slice(0,2).map((o, i) => `
+        <button type="button" class="wf-card-btn" style="padding:8px 9px;gap:3px;" onclick="openOrder('b4',${i})">
+          <div class="wf-row" style="width:100%;"><b>${esc(o.title)}</b><span class="wf-tag">${esc(o.status)}</span></div>
+          <div class="wf-row" style="width:100%;font-size:11px;color:var(--mid);"><span>${esc(o.prov)} · ${esc(o.code)}</span><span>¥${o.paid} ›</span></div>
+        </button>
+      `).join("")}
+      <div style="font-size:11.5px;font-weight:800;color:var(--mid);margin-top:4px;">已签收（1）</div>
+      <button type="button" class="wf-card-btn" style="padding:8px 9px;gap:3px;" onclick="openOrder('b4',2)">
+        <div class="wf-row" style="width:100%;"><b>${esc(ORDERS[2].title)}</b><span class="wf-tag dash">定制款</span></div>
+        <div class="wf-row" style="width:100%;font-size:11px;color:var(--mid);"><span>江苏 · #W0118</span><span>¥76 ›</span></div>
+      </button>
+    `;
+  }
+  if (vid === "b6") {
+    const o = getOrd(st);
+    return `
+      <div class="wf-keepsake">
+        <div class="wf-row" style="font-size:11px;">
+          <b>随袋纪念卡轮播 (${st.orderIdx+1}/${ORDERS.length})</b>
+          <div class="wf-row">
+            <button type="button" class="wf-btn sm" onclick="S.b6.orderIdx=(S.b6.orderIdx+2)%3;renderOne('b6')">‹</button>
+            <button type="button" class="wf-btn sm" onclick="S.b6.orderIdx=(S.b6.orderIdx+1)%3;renderOne('b6')">›</button>
+          </div>
+        </div>
+        <b style="font-size:14px;">${esc(o.title)}</b>
+        <div class="wf-grid2" style="font-size:11.5px;">
+          <div>省份工号：<b>${esc(o.prov)} · ${esc(o.code)}</b></div>
+          <div>状态：<b>${esc(o.status)}</b></div>
+        </div>
+        <button type="button" class="wf-btn sm dark" onclick="openOrder('b6',S.b6.orderIdx)">查看完整实况与售后 ›</button>
+      </div>
+      <div class="wf-box soft wf-row" style="font-size:12px;"><span>收货地址管理</span><span>›</span></div>
+      <div class="wf-box soft wf-row" style="font-size:12px;"><span>售后与退货站点说明</span><span>›</span></div>
+    `;
+  }
+  // b1 & b5
+  return `
+    <div class="wf-box soft wf-row">
+      <div><b style="font-size:14px;">苏晚晴</b><div style="font-size:11px;color:var(--mid);">已收藏 ${ORDERS.length} 件手工摆件</div></div>
+      <button type="button" class="wf-btn sm" onclick="toast('${vid}','管理微信收货地址')">收货地址</button>
+    </div>
+    <div style="font-size:12px;font-weight:800;">我的订单</div>
+    ${listHtml}
+  `;
+}
+
+function renderTrack(vid, st) {
+  const o = getOrd(st);
+  if (vid === "b5") {
+    return `
+      <div class="wf-keepsake">
+        ${!st.cardBack ? `
+          <div class="wf-row" style="font-size:11px;border-bottom:1px dashed var(--ink);padding-bottom:4px;">
+            <b>手作明信片 · 正面</b><span class="wf-tag fill">品控已过</span>
+          </div>
+          <b style="font-size:14px;">${esc(o.title)}</b>
+          <div style="font-size:11.5px;color:var(--mid);line-height:1.45;">来自 <b>${esc(o.prov)} · 工号 ${esc(o.code)}</b> 手艺人手工完成，平台专人正侧双图验货通过。</div>
+          <div style="display:flex;flex-direction:column;gap:4px;padding-top:2px;">
+            ${o.steps.map((s)=>`<div style="font-size:11px;padding-left:6px;border-left:2px solid var(--ink);">${esc(s)}</div>`).join("")}
+          </div>
+        ` : `
+          <div class="wf-row" style="font-size:11px;border-bottom:1px dashed var(--ink);padding-bottom:4px;">
+            <b>手作明信片 · 背面合规档案</b><span>${esc(o.bag)}</span>
+          </div>
+          <div class="wf-grid2" style="font-size:11.5px;">
+            <div>省份工号：<b>${esc(o.prov)} · ${esc(o.code)}</b></div>
+            <div>完工日期：<b>${esc(o.date)}</b></div>
+            <div>合规标识：<b>14+ 收藏摆件</b></div>
+            <div>退换属性：<b>${o.custom?'专属定制':'7天可退'}</b></div>
+          </div>
+          <div style="font-size:11px;color:var(--mid);">外袋印完整品名、材质与非儿童玩具警示，不含任何私人联系方式。</div>
+        `}
+        <button type="button" class="wf-btn sm" onclick="S.b5.cardBack=!S.b5.cardBack;renderOne('b5')">${st.cardBack?'翻回正面看进度 ↻':'翻转背面看防拆码与合规 ↻'}</button>
+      </div>
+      <div class="wf-box soft" style="font-size:11px;color:var(--mid);line-height:1.45;">
+        ${o.stage==="wait" ? "未接单前支持一键全额秒退。" : o.custom ? "定制款不支持 7 天无理由，质量问题全额包退。" : "签收 7 天内防拆封条完好可退回平台退货站点。"}
+      </div>
+    `;
+  }
+  return `
+    <div class="wf-keepsake">
+      <div class="wf-row" style="font-size:11px;border-bottom:1px dashed var(--ink);padding-bottom:4px;">
+        <b>随袋纪念卡预览（仅省份+工号）</b><span>${esc(o.status)}</span>
+      </div>
+      <b style="font-size:13.5px;">${esc(o.title)}</b>
+      <div class="wf-grid2" style="font-size:11.5px;">
+        <div>省份工号：<b>${esc(o.prov)} · ${esc(o.code)}</b></div>
+        <div>完工日期：<b>${esc(o.date)}</b></div>
+        <div>防拆袋码：<b>${esc(o.bag)}</b></div>
+        <div>安全标识：<b>14+ 收藏摆件</b></div>
+      </div>
+      ${o.custom ? `<span class="wf-tag fill" style="align-self:flex-start;">${esc(o.custom)}</span>` : ""}
+    </div>
+    <div class="wf-box wf-col-flex">
+      <b style="font-size:12.5px;">手作与验货进度</b>
+      ${o.steps.map((s) => `<div style="font-size:11.5px;padding-left:6px;border-left:2px solid var(--ink);">${esc(s)}</div>`).join("")}
+    </div>
+  `;
+}
+
+function renderOne(vid) {
+  const st = S[vid];
+  const scroll = document.getElementById(`scroll-${vid}`);
+  const foot = document.getElementById(`foot-${vid}`);
+  const tabs = document.getElementById(`tabs-${vid}`);
+  const back = document.getElementById(`back-${vid}`);
+  const title = document.getElementById(`title-${vid}`);
+  const sheet = document.getElementById(`sheet-${vid}`);
+
+  const isRoot = st.view === "mall" || st.view === "mine";
+  back.classList.toggle("hidden", isRoot);
+  tabs.classList.toggle("hidden", !isRoot);
+
+  const tMap = { mall: "市集", detail: "作品详情", checkout: "确认订单", mine: "我的", track: "手作实况" };
+  title.textContent = `[${vid.replace("b","B-0")}] ${tMap[st.view] || ""}`;
+
+  foot.classList.add("hidden"); foot.innerHTML = "";
+  sheet.classList.remove("open"); sheet.innerHTML = "";
+
+  if (st.view === "mall") {
+    scroll.innerHTML = renderMall(vid, st);
+  } else if (st.view === "detail") {
+    const p = getProd(st);
+    const total = p.price + (p.allowCustom && st.customOn ? p.customFee : 0);
+    scroll.innerHTML = renderDetail(vid, st);
+    foot.classList.remove("hidden");
+    foot.innerHTML = `<button type="button" class="wf-btn dark full" onclick="proceedBuy('${vid}')">${p.avail ? (vid==='b2' && p.allowCustom ? `选标准款 / 纯毛线直绣（¥${total}）` : st.customOn ? `确认直绣并购买 ¥${total}` : `立即购买 ¥${total}`) : "排期已满 · 开启补货提醒"}</button>`;
+    if (vid === "b2" && st.sheetOpen) {
+      sheet.classList.add("open");
+      sheet.innerHTML = `
+        <div class="wf-sheet-body">
+          <div class="wf-row"><b style="font-size:14px;">选规格与纯毛线直绣</b><button type="button" class="wf-btn sm" onclick="S.b2.sheetOpen=false;renderOne('b2')">关闭</button></div>
+          ${renderCustomBlock("b2", st, p)}
+          <button type="button" class="wf-btn dark full" onclick="proceedBuy('b2')">确认并去结算 ¥${total}</button>
+        </div>
+      `;
+    }
+  } else if (st.view === "checkout") {
+    const p = getProd(st);
+    const total = p.price + (p.allowCustom && st.customOn ? p.customFee : 0);
+    scroll.innerHTML = renderCheckout(vid, st);
+    foot.classList.remove("hidden");
+    foot.innerHTML = `<button type="button" class="wf-btn dark full" onclick="confirmPay('${vid}')">微信支付 ¥${total}.00</button>`;
+  } else if (st.view === "mine") {
+    scroll.innerHTML = renderMine(vid, st);
+  } else if (st.view === "track") {
+    const o = getOrd(st);
+    scroll.innerHTML = renderTrack(vid, st);
+    foot.classList.remove("hidden");
+    foot.innerHTML = `<button type="button" class="wf-btn full" onclick="S.${vid}.afterSaleOpen=true;renderOne('${vid}')">${o.stage==="wait" ? "未接单 · 一键全额秒退" : "申请退款或售后"}</button>`;
+    if (st.afterSaleOpen) {
+      sheet.classList.add("open");
+      sheet.innerHTML = `
+        <div class="wf-sheet-body">
+          <div class="wf-row"><b style="font-size:14px;">申请退款与售后</b><button type="button" class="wf-btn sm" onclick="S.${vid}.afterSaleOpen=false;renderOne('${vid}')">关闭</button></div>
+          ${o.stage === "wait"
+            ? `<div class="wf-box soft" style="font-size:12px;">手艺人尚未接单，点击立即全额原路秒退 ¥${o.paid}.00。</div><button type="button" class="wf-btn dark full" onclick="S.${vid}.afterSaleOpen=false;renderOne('${vid}');toast('${vid}','已原路全额秒退')">确认全额秒退</button>`
+            : `${o.custom ? `<div class="wf-box soft" style="font-size:11.5px;"><b>定制款不支持 7 天无理由</b>，保留质量瑕疵全额包退。</div>` : `<button type="button" class="wf-check" onclick="S.${vid}.sealOk=!S.${vid}.sealOk;renderOne('${vid}')"><span class="wf-chk-sq ${st.sealOk?'on':''}">${st.sealOk?'✓':''}</span><span>7 天无理由退货：确认防拆封条完好，退回平台退货站点</span></button>`}
+               <div class="wf-box soft" style="font-size:11.5px;">质量瑕疵（歪眼 / 露棉 / 超差）：全额包退包运费</div>
+               <button type="button" class="wf-btn dark full" onclick="S.${vid}.afterSaleOpen=false;renderOne('${vid}');toast('${vid}','售后申请已提交')">提交售后申请</button>`}
+        </div>
+      `;
+    }
+  }
+
+  tabs.innerHTML = `
+    <button type="button" class="wf-tab ${st.view==='mall'?'active':''}" onclick="goView('${vid}','mall')">市集</button>
+    <button type="button" class="wf-tab ${st.view==='mine'?'active':''}" onclick="goView('${vid}','mine')">我的</button>
+  `;
+}
+
+function renderAll() { for (const v of VARIANTS) renderOne(v.id); }
+function syncAll(mode) {
+  document.querySelectorAll(".wf-pill[data-sync]").forEach((b) => b.classList.toggle("active", b.dataset.sync === mode));
+  for (const v of VARIANTS) {
+    if (mode === "mall") { S[v.id].filter = "all"; goView(v.id, "mall"); }
+    else if (mode === "zero") { openProd(v.id, "p_mush", false); }
+    else if (mode === "custom") { openProd(v.id, "p_sasa", true); }
+    else if (mode === "checkout") { S[v.id].prodId = "p_sasa"; S[v.id].customOn = true; S[v.id].agreed = true; goView(v.id, "checkout"); }
+    else if (mode === "mine") { goView(v.id, "mine"); }
+    else if (mode === "track") { openOrder(v.id, 0); }
+  }
+}
+function resetAll() {
+  initState();
+  document.querySelectorAll(".wf-pill[data-sync]").forEach((b) => b.classList.toggle("active", b.dataset.sync === "mall"));
+  renderAll();
+}
+
+initState();
+buildBoard();
+renderAll();
+</script>
+</body>
+</html>

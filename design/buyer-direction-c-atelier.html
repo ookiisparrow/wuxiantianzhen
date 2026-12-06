@@ -1,0 +1,1257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>方向 C · 手账工坊（顶栏双模式伴随）— 无限天真买家与评委端草稿</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #E5E9F0;
+    --craft-paper: #FAF7F0;
+    --craft-line: #E3DAC8;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.08);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --l0-bg: #FFFFFF;
+    --l1-shadow: 0 2px 4px rgba(17, 24, 39, 0.04), 0 10px 26px rgba(41, 59, 99, 0.09);
+
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --dur-press: 120ms;
+    --dur-enter: 190ms;
+    --dur-fade: 140ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+  button, input, a, [role="tab"], [role="radio"], [role="checkbox"] { touch-action: manipulation; }
+  button, [role="tab"], [role="radio"], [role="checkbox"], .wx-top, .wx-tabbar { -webkit-user-select: none; user-select: none; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 660px;
+    background: var(--bg); color: var(--ink); border-radius: 46px;
+    box-shadow: 0 0 0 8px #1E222B, 0 0 0 9.5px rgba(255, 255, 255, 0.18), 0 24px 56px rgba(17, 24, 39, 0.22);
+    overflow: hidden; overflow: clip; position: relative;
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  body.embed-mode { background: var(--bg); }
+  body.embed-mode .stage { padding: 0; gap: 0; height: 100%; }
+  body.embed-mode .reviewer { display: none; }
+  body.embed-mode .phone { width: 100%; height: 100%; min-height: 0; border-radius: 0; box-shadow: none; }
+
+  .wx-top { flex-shrink: 0; background: var(--l0-bg); border-bottom: 0.5px solid var(--line); position: relative; z-index: 20; }
+  .wx-status {
+    height: 42px; padding: 12px 24px 0;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: var(--font-cap); font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .wx-notch {
+    width: 104px; height: 24px; background: #14171F; border-radius: 999px;
+    position: absolute; top: 9px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  }
+  .wx-nav { height: 44px; padding: 0 12px 0 14px; display: flex; align-items: center; justify-content: space-between; }
+  .wx-back {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    font-size: var(--font-sub); font-weight: 500; display: inline-flex; align-items: center; gap: 2px;
+    padding: 8px 6px 8px 0; min-height: 44px; min-width: 84px; cursor: pointer; font-family: inherit;
+  }
+  .wx-back.hidden { visibility: hidden; pointer-events: none; }
+  .wx-title { font-size: var(--font-body); font-weight: 600; white-space: nowrap; }
+  .wx-capsule {
+    width: 84px; height: 30px; border-radius: 999px; border: 0.5px solid rgba(17, 24, 39, 0.12);
+    background: rgba(255, 255, 255, 0.85); display: flex; align-items: center; justify-content: space-evenly; flex-shrink: 0;
+  }
+  .wx-cap-div { width: 0.5px; height: 16px; background: rgba(17, 24, 39, 0.14); }
+
+  /* Dual-Mode Top Capsule Bar (Signature of Direction C) */
+  .mode-bar-wrap {
+    flex-shrink: 0; background: #FFFFFF; padding: 8px 16px 10px; border-bottom: 0.5px solid var(--line);
+  }
+  .mode-bar-wrap.hidden { display: none; }
+  .mode-pill {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    background: #EAEFF5; padding: 3px; border-radius: 999px;
+  }
+  .mode-btn {
+    appearance: none; border: none; min-height: 40px; border-radius: 999px; background: transparent;
+    color: var(--ink-mid); font-size: var(--font-desc); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background-color var(--dur-fade) var(--ease-out), color var(--dur-fade) var(--ease-out);
+  }
+  .mode-btn.active { background: var(--brand); color: #FFFFFF; box-shadow: 0 2px 6px rgba(41, 59, 99, 0.22); }
+  .mode-dot {
+    padding: 0 6px; height: 18px; line-height: 18px; border-radius: 999px; font-size: 11px;
+    background: rgba(255, 255, 255, 0.22); color: inherit; font-variant-numeric: tabular-nums;
+  }
+  .mode-btn:not(.active) .mode-dot { background: var(--brand-soft); color: var(--brand); }
+
+  @keyframes enterFwd  { from { opacity: 0; transform: translateX(8px); }  to { opacity: 1; transform: translateX(0); } }
+  @keyframes enterBack { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: translateX(0); } }
+  @keyframes deckPop   { from { opacity: 0.4; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
+  @media (prefers-reduced-motion: no-preference) {
+    .screen.dir-fwd > * { animation: enterFwd var(--dur-enter) var(--ease-out) both; }
+    .screen.dir-back > * { animation: enterBack var(--dur-enter) var(--ease-out) both; }
+    .deck-top-anim { animation: deckPop 210ms var(--ease-out) both; }
+    .wx-native-sheet { transform: translateY(100%); transition: transform 160ms var(--ease-out); }
+    .wx-sys-mask.open .wx-native-sheet { transform: translateY(0); transition: transform 230ms var(--ease-drawer); }
+  }
+
+  .screen {
+    flex: 1; min-height: 0; min-width: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    padding: 12px 16px 18px;
+    display: flex; flex-direction: column; gap: 11px;
+  }
+  .screen::-webkit-scrollbar { width: 0; height: 0; }
+
+  .bottom-bar {
+    flex-shrink: 0; background: var(--l0-bg); border-top: 1px solid var(--line);
+    padding: 8px 16px 8px; display: flex; align-items: center; gap: 8px; min-height: 62px;
+  }
+  .bottom-bar.hidden { display: none; }
+
+  .wx-tabbar {
+    flex-shrink: 0; height: 54px; background: #FFFFFF; border-top: 0.5px solid rgba(17, 24, 39, 0.10);
+    display: flex; align-items: stretch; justify-content: space-around; position: relative; z-index: 20;
+  }
+  .wx-tabbar.hidden { display: none; }
+  .tab-btn {
+    appearance: none; border: none; background: transparent; flex: 1; min-height: 48px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--ink-mid); font-size: var(--font-cap); font-weight: 500; font-family: inherit; cursor: pointer;
+  }
+  .tab-btn.active { color: var(--brand); font-weight: 600; }
+  .home-bar { height: 16px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #FFFFFF; }
+  .home-bar span { width: 120px; height: 4px; border-radius: 999px; background: rgba(17, 24, 39, 0.18); }
+
+  /* ===== Atelier Editorial Showcase ===== */
+  .atelier-stage {
+    background: var(--card); border: 1px solid var(--line); border-radius: 22px;
+    overflow: hidden; box-shadow: var(--l1-shadow); display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .atelier-pedestal {
+    height: 222px; background: radial-gradient(circle at 50% 42%, #FFFDF8 0%, #F4EFE3 100%);
+    position: relative; display: flex; align-items: center; justify-content: center;
+    border-bottom: 1px solid var(--craft-line);
+  }
+  .ruler-tag {
+    position: absolute; left: 12px; top: 12px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.92); border: 1px solid var(--craft-line);
+    font-size: 11.5px; font-weight: 600; color: #5C4E3C;
+  }
+  .yarn-palette {
+    position: absolute; right: 12px; top: 12px; display: flex; gap: 5px;
+    padding: 4px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.9); border: 1px solid var(--craft-line);
+  }
+  .yarn-dot { width: 11px; height: 11px; border-radius: 50%; border: 1px solid rgba(0, 0, 0, 0.14); }
+  .atelier-body { padding: 14px 16px 15px; display: flex; flex-direction: column; gap: 9px; }
+
+  .folded-cost-tag {
+    appearance: none; width: 100%; border: 1px dashed #B8DCC5; background: #F5FBF7;
+    border-radius: 12px; padding: 9px 12px; text-align: left; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+
+  /* Thumbnail Switcher Strip */
+  .thumb-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; flex-shrink: 0; }
+  .thumb-btn {
+    appearance: none; border: 1.5px solid var(--line); background: var(--card); border-radius: 13px;
+    padding: 7px 4px 6px; cursor: pointer; font-family: inherit; color: var(--ink);
+    display: flex; flex-direction: column; align-items: center; gap: 3px; min-height: 76px;
+    transition: border-color var(--dur-fade) var(--ease-out), background-color var(--dur-fade) var(--ease-out);
+  }
+  .thumb-btn.active { border-color: var(--brand); background: var(--brand-soft); }
+  .thumb-name { font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+  /* Stacked Card Deck for Volunteer Blind Review */
+  .deck-wrap { position: relative; padding-bottom: 14px; flex-shrink: 0; }
+  .deck-back-2 {
+    position: absolute; left: 16px; right: 16px; bottom: 0; height: 28px;
+    background: #E2E7F0; border-radius: 18px; border: 1px solid var(--brand-line);
+  }
+  .deck-back-1 {
+    position: absolute; left: 8px; right: 8px; bottom: 7px; height: 32px;
+    background: #F1F4FA; border-radius: 18px; border: 1px solid var(--brand-line);
+  }
+  .deck-front {
+    position: relative; z-index: 2; background: var(--card); border: 1.5px solid var(--brand-line);
+    border-radius: 20px; padding: 12px; box-shadow: var(--l1-shadow);
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .deck-photo {
+    height: 214px; border-radius: 14px; background: var(--craft-paper); border: 1px solid var(--craft-line);
+    position: relative; display: flex; align-items: center; justify-content: center; cursor: pointer;
+    overflow: hidden;
+  }
+  .deck-angle-bar {
+    position: absolute; bottom: 9px; left: 50%; transform: translateX(-50%);
+    display: inline-flex; gap: 4px; padding: 3px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.94); border: 1px solid var(--line-strong);
+    box-shadow: 0 2px 8px rgba(17, 24, 39, 0.10);
+  }
+  .deck-angle-chip {
+    appearance: none; border: none; min-height: 32px; padding: 0 11px; border-radius: 999px;
+    background: transparent; color: var(--ink-mid); font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+  .deck-angle-chip.active { background: var(--brand); color: #FFFFFF; }
+
+  /* Two-Sided Keepsake Postcard */
+  .postcard {
+    background: linear-gradient(150deg, #FCF9F2 0%, #F3ECDC 100%);
+    border: 1.5px solid #DDD0B5; border-radius: 18px; padding: 15px;
+    box-shadow: var(--l1-shadow); display: flex; flex-direction: column; gap: 11px; flex-shrink: 0;
+    position: relative; overflow: hidden;
+  }
+  .stamp-badge {
+    width: 60px; height: 60px; border-radius: 50%; border: 1.8px dashed var(--ok);
+    color: var(--ok); display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; line-height: 1.2; transform: rotate(-10deg); flex-shrink: 0;
+    background: rgba(234, 245, 238, 0.72);
+  }
+  .flip-btn {
+    appearance: none; border: 1px solid #CDBEA1; background: rgba(255, 255, 255, 0.78);
+    color: #5C4C35; min-height: 40px; border-radius: 10px; padding: 0 12px;
+    font-size: var(--font-cap); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  }
+
+  /* Shared UI */
+  .sec-card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+    padding: 13px 14px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sec-title { margin: 0; font-size: var(--font-sub); font-weight: 600; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; font-size: var(--font-cap); font-weight: 600; white-space: nowrap;
+  }
+  .pill.brand { background: var(--brand-soft); color: var(--brand); }
+  .pill.ok { background: var(--ok-soft); color: var(--ok); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .pill.neutral { background: var(--soft); color: var(--ink-mid); font-weight: 500; }
+
+  .choice-box {
+    appearance: none; border: 1.5px solid var(--line-strong); background: var(--card); border-radius: 12px;
+    padding: 10px 11px; text-align: left; cursor: pointer; font-family: inherit; color: var(--ink);
+    display: flex; flex-direction: column; gap: 3px; min-height: 54px; width: 100%;
+  }
+  .choice-box.active { border-color: var(--brand); background: var(--brand-soft); }
+  .big-input {
+    width: 100%; min-height: 46px; padding: 10px 12px; border-radius: 11px;
+    border: 1.5px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    font-size: var(--font-body); font-family: inherit; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase;
+  }
+  .consent-row {
+    appearance: none; width: 100%; border: 1.5px solid var(--warn-line); background: var(--warn-soft);
+    border-radius: 12px; padding: 10px 11px; display: flex; align-items: flex-start; gap: 9px;
+    text-align: left; cursor: pointer; font-family: inherit; color: var(--ink); min-height: 48px;
+  }
+  .consent-row.err { border-color: var(--bad); background: var(--bad-soft); }
+  .chk-box {
+    width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--warn); background: #FFFFFF;
+    flex-shrink: 0; margin-top: 2px; display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; color: #FFFFFF;
+  }
+  .chk-box.on { background: var(--brand); border-color: var(--brand); }
+
+  .verdict-3 { display: grid; grid-template-columns: 1fr 1.1fr 1.1fr; gap: 8px; width: 100%; }
+  .v-btn {
+    appearance: none; border: none; min-height: 50px; border-radius: 14px; padding: 0 6px;
+    font-size: var(--font-desc); font-weight: 600; font-family: inherit; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.2;
+  }
+  .v-btn.rej { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-line); }
+  .v-btn.ok { background: var(--brand-soft); color: var(--brand); border: 1px solid var(--brand-line); }
+  .v-btn.exq { background: var(--brand); color: #FFFFFF; }
+  .v-btn.wait { background: var(--soft); color: var(--ink-mid); border: 1px solid var(--line-strong); }
+
+  .tag-grid { display: flex; flex-wrap: wrap; gap: 7px; }
+  .tag-chip {
+    appearance: none; border: 1px solid var(--line-strong); background: #FFFFFF; color: var(--ink);
+    min-height: 44px; padding: 0 11px; border-radius: 10px; font-size: var(--font-desc); font-weight: 500;
+    font-family: inherit; cursor: pointer;
+  }
+  .tag-chip.on { border-color: var(--bad); background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+
+  .cta-primary {
+    appearance: none; border: none; width: 100%; min-height: 48px; border-radius: 12px;
+    background: var(--brand); color: #FFFFFF; font-size: var(--font-body); font-weight: 600;
+    font-family: inherit; cursor: pointer;
+  }
+  .cta-primary.wx { background: var(--wx-green); }
+  .cta-primary.danger { background: var(--bad); }
+  .cta-ghost {
+    appearance: none; border: 1px solid var(--line-strong); width: 100%; min-height: 46px; border-radius: 12px;
+    background: #FFFFFF; color: var(--ink); font-size: var(--font-sub); font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+
+  .quiz-dots { display: flex; gap: 5px; }
+  .q-dot { flex: 1; height: 5px; border-radius: 999px; background: var(--soft); }
+  .q-dot.done { background: var(--ok); }
+  .q-dot.cur { background: var(--brand); }
+  .quiz-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .quiz-card {
+    appearance: none; border: 1.5px solid var(--line-strong); background: #FFFFFF; border-radius: 14px;
+    padding: 10px 8px; min-height: 170px; cursor: pointer; font-family: inherit;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .quiz-card.wrong { border-color: var(--bad); background: var(--bad-soft); }
+
+  .wx-sys-mask {
+    position: absolute; inset: 0; z-index: 60; background: rgba(17, 24, 39, 0.48);
+    display: flex; align-items: flex-end; opacity: 0; pointer-events: none; transition: opacity 150ms var(--ease-out);
+  }
+  .wx-sys-mask.open { opacity: 1; pointer-events: auto; }
+  .wx-native-sheet {
+    width: 100%; background: #FFFFFF; border-radius: 18px 18px 0 0;
+    padding: 16px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 10px; max-height: 78%; overflow-y: auto;
+  }
+  .sheet-title { margin: 0; font-size: var(--font-body); font-weight: 600; }
+  .toast {
+    position: absolute; left: 50%; bottom: 84px; transform: translateX(-50%) translateY(6px);
+    background: rgba(17, 24, 39, 0.90); color: #FFFFFF; padding: 9px 14px; border-radius: 10px;
+    font-size: var(--font-desc); font-weight: 500; white-space: nowrap; max-width: 90%;
+    overflow: hidden; text-overflow: ellipsis; opacity: 0; pointer-events: none; z-index: 80;
+    transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .reviewer {
+    width: 344px; max-height: min(812px, calc(100vh - 32px)); overflow-y: auto;
+    background: #FFFFFF; border: 1px solid var(--line-strong); border-radius: 20px;
+    padding: 16px; display: flex; flex-direction: column; gap: 11px;
+    box-shadow: 0 10px 30px rgba(17, 24, 39, 0.08);
+  }
+  .rev-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .rev-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--brand); }
+  .rev-links { display: flex; gap: 5px; flex-wrap: wrap; }
+  .rev-link {
+    font-size: 12px; font-weight: 600; color: var(--brand); text-decoration: none;
+    padding: 4px 8px; border-radius: 7px; background: var(--brand-soft); border: 1px solid var(--brand-line);
+  }
+  .rev-note { margin: 0; padding: 10px 11px; border-radius: 11px; background: var(--bg); font-size: 12.5px; line-height: 1.5; color: var(--ink-mid); }
+  .rev-list { display: flex; flex-direction: column; gap: 5px; }
+  .rev-btn {
+    appearance: none; border: 1px solid var(--line); background: #FFFFFF; color: var(--ink);
+    min-height: 36px; padding: 6px 10px; border-radius: 9px; font-size: 12.5px; font-weight: 500;
+    font-family: inherit; cursor: pointer; display: flex; align-items: center; justify-content: space-between; text-align: left;
+  }
+  .rev-btn.active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .rev-sims { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .rev-sim {
+    appearance: none; border: 1px solid var(--brand-line); background: #FFFFFF; color: var(--brand);
+    padding: 5px 9px; border-radius: 8px; font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer;
+  }
+  .rev-sim.on { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+
+  @media (max-width: 460px) {
+    html, body { background: var(--bg); }
+    .stage { padding: 0; gap: 0; height: 100dvh; }
+    .reviewer { display: none !important; }
+    .phone { width: 100%; height: 100dvh; min-height: 0; border-radius: 0; box-shadow: none; }
+    .wx-status, .wx-notch, .home-bar { display: none; }
+    .wx-top { padding-top: env(safe-area-inset-top, 0px); }
+    .wx-tabbar { height: calc(54px + env(safe-area-inset-bottom, 0px)); padding-bottom: env(safe-area-inset-bottom, 0px); }
+    .bottom-bar { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="phone" id="phoneRoot">
+    <header class="wx-top">
+      <div class="wx-notch" aria-hidden="true"></div>
+      <div class="wx-status" aria-hidden="true"><span>09:41</span><span>5G · 96%</span></div>
+      <div class="wx-nav">
+        <button id="btnBack" class="wx-back hidden" type="button" onclick="goBack()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>返回</span>
+        </button>
+        <div id="navTitle" class="wx-title">无限天真</div>
+        <div class="wx-capsule" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="2"/><circle cx="12" cy="12" r="2.4"/><circle cx="18" cy="12" r="2"/></svg>
+          <span class="wx-cap-div"></span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.8" fill="currentColor"/></svg>
+        </div>
+      </div>
+    </header>
+
+    <div id="modeBarWrap" class="mode-bar-wrap"></div>
+    <main id="screen" class="screen"></main>
+    <div id="bottomBar" class="bottom-bar hidden"></div>
+    <nav id="tabBar" class="wx-tabbar" role="tablist" aria-label="主导航"></nav>
+    <div class="home-bar" aria-hidden="true"><span></span></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <div id="wxAddrSheet" class="wx-sys-mask" onclick="if(event.target===this)closeMask('wxAddrSheet')">
+      <div class="wx-native-sheet">
+        <h3 class="sheet-title">选择微信收货地址</h3>
+        <button type="button" class="choice-box active" onclick="pickAddr('苏晚晴 · 139****6621','浙江省杭州市西湖区文三路星光公寓 5 幢 902')">
+          <strong style="font-size:var(--font-sub);">苏晚晴 · 139****6621</strong>
+          <span style="font-size:var(--font-desc);color:var(--ink-mid);">浙江省杭州市西湖区文三路星光公寓 5 幢 902</span>
+        </button>
+        <button type="button" class="choice-box" onclick="pickAddr('苏晚晴 · 139****6621','上海市徐汇区漕溪北路 88 号 1402 室')">
+          <strong style="font-size:var(--font-sub);">苏晚晴 · 139****6621</strong>
+          <span style="font-size:var(--font-desc);color:var(--ink-mid);">上海市徐汇区漕溪北路 88 号 1402 室</span>
+        </button>
+        <button type="button" class="cta-ghost" onclick="closeMask('wxAddrSheet')">取消</button>
+      </div>
+    </div>
+
+    <div id="wxPaySheet" class="wx-sys-mask" onclick="if(event.target===this)closeMask('wxPaySheet')">
+      <div class="wx-native-sheet">
+        <h3 class="sheet-title" style="text-align:center;">微信支付</h3>
+        <div style="text-align:center;font-size:var(--font-hero);font-weight:600;font-variant-numeric:tabular-nums;" id="payAmountText">¥68.00</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);text-align:center;">无限天真手作 · 全国包邮直发</div>
+        <button type="button" class="cta-primary wx" onclick="confirmPay()">确认支付</button>
+        <button type="button" class="cta-ghost" onclick="closeMask('wxPaySheet')">取消</button>
+      </div>
+    </div>
+
+    <div id="wxSubSheet" class="wx-sys-mask" onclick="if(event.target===this)closeMask('wxSubSheet')">
+      <div class="wx-native-sheet">
+        <h3 class="sheet-title">开启补货微信提醒</h3>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.5;">排期释放或有新现货时，通过微信服务通知提醒你。</div>
+        <button type="button" class="cta-primary wx" onclick="confirmSub()">允许通知</button>
+        <button type="button" class="cta-ghost" onclick="closeMask('wxSubSheet')">先不用</button>
+      </div>
+    </div>
+  </div>
+
+  <aside class="reviewer" aria-label="方向 C 评审目录">
+    <div class="rev-head">
+      <h2 class="rev-title">方向 C · 手账工坊</h2>
+      <div class="rev-links">
+        <a class="rev-link" href="./buyer-directions-hub.html">对比总台</a>
+        <a class="rev-link" href="./buyer-direction-a-gallery.html">方向A</a>
+        <a class="rev-link" href="./buyer-direction-b-community.html">方向B</a>
+      </div>
+    </div>
+    <p class="rev-note">
+      <strong>设计主张（顶栏双模式 + 温暖伴随）</strong>：顶栏胶囊一键切 <code>逛展柜 ⇄ 评委台</code>，各自独享纯净画布；展柜采用<strong>一屏一作品单爆款大卡 + 折页成本签</strong>；订单做成<strong>可翻转正背双面「手作明信片」</strong>；评委台采用<strong>景深叠卡堆叠 + 三档快审</strong>。
+    </p>
+    <div id="revList" class="rev-list"></div>
+    <div class="rev-sims">
+      <button type="button" class="rev-sim" onclick="simOpenZero()">看：无利润折页成本签</button>
+      <button type="button" class="rev-sim" onclick="simOpenCustom()">看：纯毛线直绣定制</button>
+      <button type="button" class="rev-sim" onclick="simOpenPostcard()">看：可翻转手作明信片</button>
+      <button type="button" class="rev-sim" onclick="simOpenDeck()">看：景深叠卡三档快审</button>
+      <button type="button" class="rev-sim" id="simWeaverBtn" onclick="simToggleWeaver()">切换手艺人拦截</button>
+      <button type="button" class="rev-sim" onclick="simReset()">重置</button>
+    </div>
+  </aside>
+</div>
+
+<script>
+const PRODUCTS = [
+  {
+    id: "p_sasa", saleType: "made_to_order", short: "sasa 小熊",
+    title: "天真宝宝 · sasa 奶油小熊包挂", height: "高约 6 厘米",
+    story: "12 色纯毛线一针一线钩出圆润脸颊，零塑料小零件，手艺人完工直寄。",
+    price: 68, customFee: 8, allowCustom: true, isZeroProfit: false,
+    eta: "现钩 3–5 天发", available: 12, art: "bear",
+    swatches: ["#FAF5EC", "#B47449", "#EBB7BE"]
+  },
+  {
+    id: "p_mushroom", saleType: "made_to_order", short: "小蘑菇专款",
+    title: "小蘑菇钥匙扣（直播间无利润专款）", height: "高约 5 厘米",
+    story: "直播间与小程序同款同价，专为透明验货而生，每笔成本逐项公开。",
+    price: 29, customFee: 0, allowCustom: false, isZeroProfit: true,
+    eta: "现钩 3–5 天发", available: 18, art: "mushroom",
+    swatches: ["#C85A48", "#FAF5EC", "#293B63"],
+    breakdown: [
+      { k: "手艺人纯手工费", v: "¥18.00" },
+      { k: "指定毛线补贴池", v: "¥4.50" },
+      { k: "防拆包装袋与全国运费", v: "¥5.60" },
+      { k: "微信支付与系统运维", v: "¥0.90" },
+      { k: "本款平台净利", v: "¥0.00" }
+    ]
+  },
+  {
+    id: "p_papa", saleType: "made_to_order", short: "papa 兔",
+    title: "天真宝宝 · papa 垂耳兔摆件", height: "高约 11 厘米",
+    story: "长垂耳立体塑形桌面摆件，本期手艺人空闲工时已排满，支持到货提醒。",
+    price: 88, customFee: 8, allowCustom: true, isZeroProfit: false,
+    eta: "本期排期已满", available: 0, art: "bunny",
+    swatches: ["#FAF5EC", "#F1CCD3", "#A99B8E"]
+  },
+  {
+    id: "p_sheep", saleType: "ready_stock", short: "小羊现货",
+    title: "软萌小羊桌面摆件（已验现货）", height: "高约 12 厘米",
+    story: "已通过粉丝双盲验货，存放于手艺人家中洁净封袋内，48 小时内闪电寄出。",
+    price: 76, customFee: 0, allowCustom: false, isZeroProfit: false,
+    eta: "48h 现货直发", available: 2, art: "sheep",
+    swatches: ["#FAF5EC", "#E6DAC7", "#9CA9B8"]
+  }
+];
+
+const QUIZ = [
+  { prompt: "1/5 · 哪一张高度缩水超差？", std: "对照左侧刻度，标准高 6 厘米", kind: "scale", bad: "right", hint: "右图明显低于 6 厘米标准线。" },
+  { prompt: "2/5 · 哪一张五官歪斜？", std: "双眼应对称齐平", kind: "eyes", bad: "left", hint: "左图右眼偏高。" },
+  { prompt: "3/5 · 哪一张侧面凹陷露棉？", std: "轻捏应圆润饱满不露白棉", kind: "plump", bad: "right", hint: "右图中间扁塌且露出白棉。" },
+  { prompt: "4/5 · 哪一张收口有外露线头？", std: "收口需藏线牢固", kind: "close", bad: "left", hint: "左图拉出长线头。" },
+  { prompt: "5/5 · 哪一张表面有脏污？", std: "表面应洁净无灰渍", kind: "stain", bad: "right", hint: "右图脸侧有灰渍。" }
+];
+
+const QC_QUEUE = [
+  { id: "rev_301", sku: "天真宝宝 · sasa 奶油小熊", spec: "高 6 厘米 · 正面刻度与侧面饱满", customLetters: "SY", defect: "none" },
+  { id: "rev_302", sku: "小蘑菇钥匙扣", spec: "高 5 厘米 · 伞盖圆润饱满", customLetters: "", defect: "flat_side" },
+  { id: "rev_303", sku: "天真宝宝 · papa 垂耳兔", spec: "高 11 厘米 · 双耳对称自然", customLetters: "", defect: "none" }
+];
+
+const REJECT_TAGS = [
+  { id: "size", label: "尺寸超差", hint: "自动配刻度正误图提示重钩" },
+  { id: "eyes", label: "五官歪斜", hint: "自动标出五官对齐参考线" },
+  { id: "cotton", label: "瘪塌露棉", hint: "自动配侧面饱满对比图提示补棉" },
+  { id: "tail", label: "收口线头", hint: "提示藏线紧实重拍" },
+  { id: "stain", label: "脏污杂色", hint: "提示清洁或更换线材" },
+  { id: "emb", label: "直绣字母有误", hint: "提示核对买家指定字母重绣" }
+];
+
+const SCREENS = [
+  { id: "home_showcase", label: "1. 逛展柜（一屏一作品 + 成本折页）", tag: "展柜" },
+  { id: "home_deck",     label: "2. 评委台（景深叠卡 + 三档快审）", tag: "评委" },
+  { id: "prod_detail",   label: "3. 定制与选购（纯毛线直绣实时预览）", tag: "定制" },
+  { id: "checkout",      label: "4. 加密结算（隐私面单）", tag: "结算" },
+  { id: "tab_journal",   label: "5. 我的手账（订单明信片列表）", tag: "手账" },
+  { id: "order_track",   label: "6. 可翻转手作明信片（仅省份+工号）", tag: "明信片" },
+  { id: "after_sale",    label: "7. 退款与售后（秒退 / 退货站点 / 定制）", tag: "售后" },
+  { id: "vol_exam",      label: "8. 5 题双图找茬上岗测验", tag: "测验" },
+  { id: "vol_rules",     label: "9. 正侧双图核验图鉴", tag: "图鉴" }
+];
+const ROOT_VIEWS = new Set(["home_showcase", "home_deck", "tab_journal"]);
+
+function seedOrders() {
+  return [
+    {
+      id: "ord_261202_01", title: "天真宝宝 · sasa 奶油小熊包挂", art: "bear", paid: 68, isCustom: false, customText: "", consentAt: "",
+      stage: "making_qc", status: "验货已过 · 待揽收", province: "浙江", weaverCode: "#W0205", finishDate: "2026.12.02", bagCode: "STK-882910", refundDone: false,
+      note: "这只奶油小熊已由浙江 · 工号 #W0205 手艺人一针一线钩成，正侧双图验货通过，即将装入防拆纪念袋寄向你。",
+      steps: ["加密下单", "手艺人开钩", "双盲验货通过", "装袋待寄出"]
+    },
+    {
+      id: "ord_261202_02", title: "小蘑菇钥匙扣（无利润专款）", art: "mushroom", paid: 29, isCustom: false, customText: "", consentAt: "",
+      stage: "waiting_dispatch", status: "等待手艺人接单", province: "待匹配", weaverCode: "待分配", finishDate: "待完工", bagCode: "待贴码", refundDone: false,
+      note: "已进入排单队列。在手艺人接单开钩前，随时可一键全额原路秒退。",
+      steps: ["加密下单", "等待接单"]
+    },
+    {
+      id: "ord_261128_03", title: "天真宝宝 · sasa 奶油小熊（直绣 SY）", art: "bear", paid: 76, isCustom: true, customText: "纯毛线直绣：SY",
+      consentAt: "2026-11-26 21:08 本人主动确认定制不支持 7 天无理由",
+      stage: "signed", status: "已签收 · 专属定制", province: "江苏", weaverCode: "#W0118", finishDate: "2026.11.27", bagCode: "STK-774102", refundDone: false,
+      note: "由江苏 · 工号 #W0118 手艺人按你的专属字母「SY」用纯毛线直绣完成并已签收。",
+      steps: ["加密下单", "直绣完工", "双盲过验", "已签收"]
+    }
+  ];
+}
+
+const state = {
+  view: "home_showcase", backStack: [],
+  activeIdx: 0, costTagOpen: false,
+  selectedProdId: "p_sasa", customOn: false, customLetters: "SY", customAgreed: false, customErr: false,
+  subbed: {}, buyerContact: "苏晚晴 · 139****6621", buyerAddr: "浙江省杭州市西湖区文三路星光公寓 5 幢 902",
+  orders: seedOrders(), selectedOrderId: "ord_261202_01", postcardBack: false, afterSaleKind: "7d", sealOk: true,
+  isWeaverBlocked: false, isCertified: true, quizIdx: 0, quizErr: "",
+  qcIdx: 0, qcAngle: "front", seenSide: false, dwellReady: false, sideNudge: false,
+  rejectOpen: false, pickedTags: [], todayDone: 4, dailyCap: 15, points: 48
+};
+let dwellTimer = null;
+
+function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function toast(msg) {
+  const el = document.getElementById("toast"); if (!el) return;
+  el.textContent = msg; el.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+const maskStack = [];
+function openMask(id) {
+  const i = maskStack.indexOf(id); if (i >= 0) maskStack.splice(i, 1);
+  maskStack.push(id); document.getElementById(id)?.classList.add("open");
+}
+function closeMask(id) {
+  document.getElementById(id)?.classList.remove("open");
+  const i = maskStack.indexOf(id); if (i >= 0) maskStack.splice(i, 1);
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && maskStack.length) closeMask(maskStack[maskStack.length - 1]);
+});
+
+function artSvg(kind, size = 132, embText = "") {
+  const emb = embText ? `<rect x="28" y="54" width="24" height="12" rx="4" fill="#293B63"/><text x="40" y="63" text-anchor="middle" font-size="8" font-weight="700" fill="#FAF5EC">${esc(embText)}</text>` : "";
+  if (kind === "mushroom") return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none"><ellipse cx="40" cy="68" rx="18" ry="4" fill="#E3DAC8"/><path d="M14 42C14 22 26 12 40 12C54 12 66 22 66 42H14Z" fill="#C85A48" stroke="#293B63" stroke-width="2.1"/><circle cx="30" cy="27" r="4.5" fill="#FAF5EC"/><circle cx="49" cy="24" r="3.5" fill="#FAF5EC"/><circle cx="43" cy="34" r="4" fill="#FAF5EC"/><rect x="28" y="42" width="24" height="23" rx="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/><circle cx="36" cy="51" r="2.1" fill="#293B63"/><circle cx="44" cy="51" r="2.1" fill="#293B63"/><path d="M37 56Q40 58.5 43 56" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+  if (kind === "bunny") return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none"><ellipse cx="40" cy="70" rx="20" ry="4" fill="#E3DAC8"/><ellipse cx="23" cy="43" rx="7" ry="17" transform="rotate(14 23 43)" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/><ellipse cx="57" cy="43" rx="7" ry="17" transform="rotate(-14 57 43)" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/><circle cx="40" cy="43" r="20" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/><circle cx="34" cy="41" r="2.2" fill="#293B63"/><circle cx="46" cy="41" r="2.2" fill="#293B63"/><circle cx="29" cy="46" r="3" fill="#EBB7BE" opacity="0.72"/><circle cx="51" cy="46" r="3" fill="#EBB7BE" opacity="0.72"/><path d="M38 46L40 48L42 46" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/>${emb}</svg>`;
+  if (kind === "sheep") return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none"><ellipse cx="40" cy="69" rx="20" ry="4" fill="#E3DAC8"/><circle cx="40" cy="22" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="25" cy="33" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="55" cy="33" r="10" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="28" cy="50" r="9" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="52" cy="50" r="9" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="40" cy="44" r="17" fill="#E6DAC7" stroke="#293B63" stroke-width="2.1"/><circle cx="34" cy="42" r="2.2" fill="#293B63"/><circle cx="46" cy="42" r="2.2" fill="#293B63"/><path d="M37 48Q40 51 43 48" stroke="#293B63" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 80 80" fill="none"><ellipse cx="40" cy="69" rx="21" ry="4" fill="#E3DAC8"/><circle cx="24" cy="24" r="9.5" fill="#B47449" stroke="#293B63" stroke-width="2.1"/><circle cx="56" cy="24" r="9.5" fill="#B47449" stroke="#293B63" stroke-width="2.1"/><circle cx="40" cy="43" r="21" fill="#FAF5EC" stroke="#293B63" stroke-width="2.1"/><circle cx="40" cy="43" r="17" stroke="#DFD5C3" stroke-width="1" stroke-dasharray="2.2 3"/><ellipse cx="40" cy="47" rx="8.5" ry="6.2" fill="#E6DAC7"/><circle cx="33" cy="39" r="2.3" fill="#293B63"/><circle cx="47" cy="39" r="2.3" fill="#293B63"/><circle cx="40" cy="45" r="2.1" fill="#5A4438"/><circle cx="27" cy="45" r="3.3" fill="#EBB7BE" opacity="0.68"/><circle cx="53" cy="45" r="3.3" fill="#EBB7BE" opacity="0.68"/>${emb}</svg>`;
+}
+
+function qcPhotoSvg(card, angle) {
+  if (angle === "front") {
+    const emb = card.customLetters ? `<rect x="130" y="102" width="44" height="19" rx="5" fill="#293B63"/><text x="152" y="115" text-anchor="middle" font-size="11" font-weight="700" fill="#FAF5EC">${esc(card.customLetters)}</text>` : "";
+    return `<svg width="284" height="168" viewBox="0 0 284 168" fill="none"><rect x="24" y="14" width="24" height="136" rx="5" fill="#FFF" stroke="#293B63" stroke-width="1.5"/><path d="M24 36H40M24 62H36M24 88H40M24 114H36" stroke="#293B63" stroke-width="1.4"/><line x1="48" y1="36" x2="236" y2="36" stroke="#177245" stroke-width="1.4" stroke-dasharray="4 3"/><text x="54" y="31" font-size="11" fill="#177245" font-weight="600">标准高度线</text><circle cx="128" cy="50" r="14" fill="#B47449" stroke="#293B63" stroke-width="2.2"/><circle cx="176" cy="50" r="14" fill="#B47449" stroke="#293B63" stroke-width="2.2"/><circle cx="152" cy="88" r="45" fill="#FAF5EC" stroke="#293B63" stroke-width="2.4"/><circle cx="136" cy="80" r="3.4" fill="#293B63"/><circle cx="168" cy="80" r="3.4" fill="#293B63"/><path d="M145 94Q152 99 159 94" stroke="#293B63" stroke-width="2" stroke-linecap="round"/>${emb}</svg>`;
+  }
+  const flat = card.defect === "flat_side";
+  return `<svg width="284" height="168" viewBox="0 0 284 168" fill="none">${flat ? `<path d="M130 22C170 22 184 48 158 80C134 108 176 132 134 136C100 136 100 102 112 80C122 58 100 22 130 22Z" fill="#FAF5EC" stroke="#C43626" stroke-width="2.4"/><circle cx="148" cy="81" r="8" fill="#FFF" stroke="#C43626" stroke-width="1.7" stroke-dasharray="3 2"/><text x="166" y="85" font-size="12" fill="#C43626" font-weight="700">凹陷露白棉</text>` : `<ellipse cx="142" cy="82" rx="40" ry="52" fill="#FAF5EC" stroke="#177245" stroke-width="2.4"/><text x="192" y="86" font-size="12" fill="#177245" font-weight="700">圆润回弹</text>`}</svg>`;
+}
+
+function quizSvg(kind, isBad) {
+  if (kind === "scale") { const h = isBad ? 44 : 68, y = 96 - h; return `<svg width="118" height="106" viewBox="0 0 118 106" fill="none"><rect x="12" y="10" width="12" height="86" rx="3" fill="#EEF0F4" stroke="#293B63" stroke-width="1.4"/><ellipse cx="70" cy="${y+h/2}" rx="22" ry="${h/2}" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><line x1="24" y1="${y}" x2="98" y2="${y}" stroke="${isBad?"#C43626":"#177245"}" stroke-width="1.5" stroke-dasharray="3 2"/></svg>`; }
+  if (kind === "eyes") return `<svg width="118" height="106" viewBox="0 0 118 106" fill="none"><circle cx="59" cy="55" r="30" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="48" cy="52" r="2.8" fill="#293B63"/><circle cx="70" cy="${isBad?40:52}" r="2.8" fill="#293B63"/></svg>`;
+  if (kind === "plump") return `<svg width="118" height="106" viewBox="0 0 118 106" fill="none">${isBad ? `<path d="M44 20C66 20 76 34 62 52C49 68 72 84 46 86C28 86 28 64 35 52C41 40 28 20 44 20Z" fill="#FAF5EC" stroke="#C43626" stroke-width="2"/><circle cx="55" cy="52" r="4" fill="#FFF" stroke="#C43626" stroke-dasharray="2 2"/>` : `<ellipse cx="58" cy="54" rx="25" ry="33" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/>`}</svg>`;
+  if (kind === "close") return `<svg width="118" height="106" viewBox="0 0 118 106" fill="none"><circle cx="59" cy="53" r="29" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="59" cy="53" r="6" stroke="#293B63" stroke-width="1.6"/>${isBad ? `<path d="M59 59C63 72 52 80 68 92M56 57L42 78" stroke="#C43626" stroke-width="2.2" stroke-linecap="round"/>` : ""}</svg>`;
+  return `<svg width="118" height="106" viewBox="0 0 118 106" fill="none"><circle cx="59" cy="54" r="29" fill="#FAF5EC" stroke="#293B63" stroke-width="2"/><circle cx="49" cy="49" r="2.5" fill="#293B63"/><circle cx="69" cy="49" r="2.5" fill="#293B63"/>${isBad ? `<ellipse cx="72" cy="62" rx="8" ry="5" fill="#6B7280" opacity="0.65"/>` : ""}</svg>`;
+}
+
+function getProd() { return PRODUCTS.find((p) => p.id === state.selectedProdId) || PRODUCTS[0]; }
+function getOrder() { return state.orders.find((o) => o.id === state.selectedOrderId) || state.orders[0]; }
+function defaultParent(v) {
+  if (v === "prod_detail" || v === "checkout") return "home_showcase";
+  if (v === "vol_exam" || v === "vol_rules") return "home_deck";
+  return "tab_journal";
+}
+function armDwell() {
+  clearTimeout(dwellTimer);
+  state.qcAngle = "front"; state.seenSide = false; state.dwellReady = false;
+  state.sideNudge = false; state.rejectOpen = false; state.pickedTags = [];
+  dwellTimer = setTimeout(() => { state.dwellReady = true; if (state.view === "home_deck" && state.seenSide) render("none"); }, 1800);
+}
+function navigate(next, dir = "fwd") {
+  if (next === "home_deck" && state.view !== "home_deck") armDwell();
+  if (next !== state.view) {
+    if (ROOT_VIEWS.has(next)) state.backStack = [];
+    else if (dir === "fwd") state.backStack.push(state.view);
+    state.view = next;
+  }
+  render(dir);
+}
+function switchRoot(v) {
+  if (v === "home_deck") armDwell();
+  state.backStack = []; state.view = v; render("none");
+}
+function goBack() {
+  if (state.view === "vol_exam" && state.quizIdx > 0) { state.quizIdx--; state.quizErr = ""; render("back"); return; }
+  state.view = state.backStack.length ? state.backStack.pop() : defaultParent(state.view);
+  render("back");
+}
+function openProduct(id) {
+  state.selectedProdId = id; state.customOn = false; state.customAgreed = false; state.customErr = false;
+  navigate("prod_detail", "fwd");
+}
+function startCheckout() {
+  const p = getProd();
+  if (p.available <= 0) { openMask("wxSubSheet"); return; }
+  if (p.allowCustom && state.customOn && !state.customAgreed) {
+    state.customErr = true; render("none"); toast("请先勾选定制不可无理由确认"); return;
+  }
+  navigate("checkout", "fwd");
+}
+function confirmSub() { state.subbed[getProd().id] = true; closeMask("wxSubSheet"); render("none"); toast("已开启微信补货提醒"); }
+function pickAddr(c, a) { state.buyerContact = c; state.buyerAddr = a; closeMask("wxAddrSheet"); render("none"); }
+function openPay() {
+  const p = getProd(); const t = p.price + (p.allowCustom && state.customOn ? p.customFee : 0);
+  document.getElementById("payAmountText").textContent = `¥${t}.00`;
+  openMask("wxPaySheet");
+}
+function confirmPay() {
+  closeMask("wxPaySheet");
+  const p = getProd(); const isCust = Boolean(p.allowCustom && state.customOn);
+  const letters = (state.customLetters || "SY").slice(0, 3);
+  const total = p.price + (isCust ? p.customFee : 0);
+  const id = `ord_261202_${String(Date.now()).slice(-2)}`;
+  state.orders.unshift({
+    id, title: isCust ? `${p.title}（直绣 ${letters}）` : p.title, art: p.art, paid: total, isCustom: isCust,
+    customText: isCust ? `纯毛线直绣：${letters}` : "",
+    consentAt: isCust ? "刚刚 本人主动确认定制不支持 7 天无理由" : "",
+    stage: p.saleType === "ready_stock" ? "making_qc" : "waiting_dispatch",
+    status: p.saleType === "ready_stock" ? "现货已锁 · 待寄出" : "等待手艺人接单",
+    province: p.saleType === "ready_stock" ? "浙江" : "待匹配",
+    weaverCode: p.saleType === "ready_stock" ? "#W0205" : "待分配",
+    finishDate: p.saleType === "ready_stock" ? "2026.12.02" : "待完工",
+    bagCode: p.saleType === "ready_stock" ? "STK-901244" : "待贴码",
+    refundDone: false,
+    note: "订单已加密生成，未接单前随时可一键全额原路秒退。",
+    steps: ["加密下单", "等待接单"]
+  });
+  state.selectedOrderId = id; state.postcardBack = false; state.backStack = ["tab_journal"]; state.view = "order_track";
+  render("fwd"); toast("支付成功，已为你生成手作明信片");
+}
+function openOrder(id) { state.selectedOrderId = id; state.postcardBack = false; navigate("order_track", "fwd"); }
+function openAfterSale() {
+  const o = getOrder(); state.afterSaleKind = o.isCustom ? "defect" : "7d"; state.sealOk = true;
+  navigate("after_sale", "fwd");
+}
+function submitAfterSale() {
+  const o = getOrder();
+  if (o.stage === "waiting_dispatch") {
+    o.refundDone = true; o.status = "已全额秒退";
+    goBack(); toast("已原路全额秒退"); return;
+  }
+  if (!o.isCustom && state.afterSaleKind === "7d" && !state.sealOk) { toast("请确认防拆封条完好"); return; }
+  o.refundDone = true;
+  o.status = state.afterSaleKind === "defect" ? "质量售后审核中" : "退货申请已受理";
+  goBack(); toast("售后申请已提交");
+}
+
+function setQcAngle(a) {
+  state.qcAngle = a;
+  if (a === "side") {
+    state.seenSide = true; state.sideNudge = false;
+    if (!state.dwellReady) {
+      clearTimeout(dwellTimer);
+      dwellTimer = setTimeout(() => { state.dwellReady = true; if (state.view === "home_deck") render("none"); }, 600);
+    }
+  }
+  render("none");
+}
+function verdictPass(tier) {
+  if (!state.seenSide) {
+    state.qcAngle = "side"; state.seenSide = true; state.sideNudge = true;
+    clearTimeout(dwellTimer);
+    dwellTimer = setTimeout(() => { state.dwellReady = true; if (state.view === "home_deck") render("none"); }, 650);
+    render("none"); return;
+  }
+  const cur = QC_QUEUE[state.qcIdx];
+  if (cur && cur.defect === "flat_side") {
+    state.rejectOpen = true; render("none");
+    toast("侧面有凹陷露棉，请点「瘪塌露棉」退回"); return;
+  }
+  nextQc(tier === "exq" ? "已记「很精致」· 下一张" : "已记「合格可发」· 下一张");
+}
+function toggleTag(id) {
+  const i = state.pickedTags.indexOf(id);
+  if (i >= 0) state.pickedTags.splice(i, 1); else state.pickedTags.push(id);
+  render("none");
+}
+function submitReject() {
+  if (!state.pickedTags.length) { toast("请点选问题部位"); return; }
+  nextQc("已退回修整 · 下一张");
+}
+function nextQc(msg) {
+  state.todayDone++; state.points += 2; state.qcIdx++;
+  if (state.qcIdx < QC_QUEUE.length) armDwell();
+  render("fwd"); toast(msg);
+}
+function answerQuiz(side) {
+  const q = QUIZ[state.quizIdx];
+  if (side !== q.bad) { state.quizErr = q.hint; render("none"); return; }
+  state.quizErr = "";
+  if (state.quizIdx + 1 < QUIZ.length) { state.quizIdx++; render("fwd"); return; }
+  state.isCertified = true; state.qcIdx = 0; switchRoot("home_deck"); toast("5 题全过，已开启评委台");
+}
+
+function renderChrome() {
+  const modeWrap = document.getElementById("modeBarWrap");
+  const showMode = state.view === "home_showcase" || state.view === "home_deck";
+  modeWrap.classList.toggle("hidden", !showMode);
+  if (showMode) {
+    const wait = Math.max(0, QC_QUEUE.length - state.qcIdx);
+    modeWrap.innerHTML = `
+      <div class="mode-pill" role="tablist" aria-label="场景切换">
+        <button type="button" role="tab" aria-selected="${state.view==="home_showcase"}" class="mode-btn ${state.view==="home_showcase"?"active":""}" onclick="switchRoot('home_showcase')">
+          <span>逛展柜</span>
+        </button>
+        <button type="button" role="tab" aria-selected="${state.view==="home_deck"}" class="mode-btn ${state.view==="home_deck"?"active":""}" onclick="switchRoot('home_deck')">
+          <span>评委台</span>
+          ${wait > 0 && !state.isWeaverBlocked ? `<span class="mode-dot">${wait}</span>` : ""}
+        </button>
+      </div>
+    `;
+  }
+
+  const bar = document.getElementById("tabBar");
+  const isRoot = ROOT_VIEWS.has(state.view);
+  bar.classList.toggle("hidden", !isRoot);
+  if (!isRoot) return;
+  const inAtelier = state.view === "home_showcase" || state.view === "home_deck";
+  bar.innerHTML = `
+    <button type="button" role="tab" aria-selected="${inAtelier}" class="tab-btn ${inAtelier?"active":""}" onclick="switchRoot('home_showcase')">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+      <span>工坊</span>
+    </button>
+    <button type="button" role="tab" aria-selected="${state.view==="tab_journal"}" class="tab-btn ${state.view==="tab_journal"?"active":""}" onclick="switchRoot('tab_journal')">
+      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18M8 14h4"/></svg>
+      <span>手作手账 (${state.orders.length})</span>
+    </button>
+  `;
+}
+
+function render(dir = "none") {
+  const scr = document.getElementById("screen");
+  const bar = document.getElementById("bottomBar");
+  const isRoot = ROOT_VIEWS.has(state.view);
+  document.getElementById("btnBack").classList.toggle("hidden", isRoot);
+
+  const titles = {
+    home_showcase: "无限天真 · 工坊", home_deck: "无限天真 · 评委台",
+    prod_detail: "定制与选购", checkout: "确认订单",
+    tab_journal: "我的手作手账", order_track: "手作明信片", after_sale: "退款与售后",
+    vol_exam: "5 题找茬测验", vol_rules: "核验图鉴"
+  };
+  document.getElementById("navTitle").textContent = titles[state.view] || "无限天真";
+  bar.classList.add("hidden"); bar.innerHTML = "";
+
+  if (state.view === "home_showcase") {
+    const p = PRODUCTS[state.activeIdx] || PRODUCTS[0];
+    const sold = p.available <= 0;
+    scr.innerHTML = `
+      <div class="atelier-stage">
+        <div class="atelier-pedestal">
+          <span class="ruler-tag">${esc(p.height)} · ${esc(p.eta)}</span>
+          <div class="yarn-palette">${p.swatches.map((c)=>`<span class="yarn-dot" style="background:${c};"></span>`).join("")}</div>
+          ${artSvg(p.art, 152)}
+          <span style="position:absolute;bottom:10px;left:12px;font-size:11px;color:#7C6B53;">14+ 成人收藏摆件 · 纯毛线手作</span>
+        </div>
+
+        <div class="atelier-body">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;">
+            <strong style="font-size:var(--font-body);line-height:1.3;">${esc(p.title)}</strong>
+            <strong style="font-size:24px;color:var(--brand);font-variant-numeric:tabular-nums;flex-shrink:0;">¥${p.price}</strong>
+          </div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.48;">${esc(p.story)}</div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            ${p.isZeroProfit ? `<span class="pill ok">直播间无利润专款 · 成本公开</span>` : ""}
+            ${p.allowCustom ? `<span class="pill brand">支持纯毛线直绣字母 +¥8</span>` : `<span class="pill neutral">7天无理由（封条完好）</span>`}
+            <span class="pill ${sold?"warn":"neutral"}">${sold ? "本期排期已满" : `本期可接 ${p.available} 件`}</span>
+          </div>
+
+          ${p.isZeroProfit ? `
+            <button type="button" class="folded-cost-tag" onclick="state.costTagOpen=!state.costTagOpen;render('none')">
+              <div style="display:flex;justify-content:space-between;width:100%;font-size:var(--font-cap);font-weight:600;color:var(--ok);">
+                <span>透明成本折页签 · 平台净利 ¥0.00</span>
+                <span>${state.costTagOpen ? "折起 ▴" : "翻开 ▾"}</span>
+              </div>
+              ${state.costTagOpen ? `
+                <div style="width:100%;border-top:1px dashed var(--ok-line);padding-top:6px;display:flex;flex-direction:column;gap:4px;">
+                  ${p.breakdown.map((r)=>`<div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--ink-mid);">${esc(r.k)}</span><strong style="font-variant-numeric:tabular-nums;">${esc(r.v)}</strong></div>`).join("")}
+                </div>
+              ` : ""}
+            </button>
+          ` : ""}
+
+          <button type="button" class="cta-primary ${sold?"wx":""}" onclick="openProduct('${p.id}')">
+            ${sold ? (state.subbed[p.id] ? "已设补货提醒 · 查看" : "排期已满 · 开启补货提醒") : p.allowCustom ? "选标准款 / 纯毛线直绣" : `带它回家（¥${p.price}）`}
+          </button>
+        </div>
+      </div>
+
+      <div class="thumb-strip" role="tablist" aria-label="切换款式">
+        ${PRODUCTS.map((item, i) => `
+          <button type="button" role="tab" aria-selected="${i===state.activeIdx}" class="thumb-btn ${i===state.activeIdx?"active":""}" onclick="state.activeIdx=${i};state.costTagOpen=false;render('none')">
+            ${artSvg(item.art, 42)}
+            <span class="thumb-name">${esc(item.short)}</span>
+          </button>
+        `).join("")}
+      </div>
+    `;
+  } else if (state.view === "home_deck") {
+    if (state.isWeaverBlocked) {
+      scr.innerHTML = `
+        <div class="sec-card" style="background:var(--warn-soft);border-color:var(--warn-line);">
+          <span class="pill warn" style="align-self:flex-start;">手艺人回避规则</span>
+          <div style="font-size:var(--font-body);font-weight:600;">当前账号已认证为手艺人，暂不开放评委台</div>
+          <div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.5;">你可以点击顶部切回「逛展柜」，正常选购作品。</div>
+        </div>
+      `;
+    } else if (!state.isCertified) {
+      scr.innerHTML = `
+        <div class="sec-card" style="background:var(--brand);color:#FFFFFF;">
+          <div style="font-size:var(--font-cap);opacity:0.84;">评委值班室</div>
+          <div style="font-size:var(--font-h1);font-weight:600;line-height:1.3;">帮下一位收货的朋友把把关</div>
+          <div style="font-size:var(--font-desc);color:rgba(255,255,255,0.85);line-height:1.5;">通过 5 题双图找茬后即可开始叠卡快审，每天上限 15 张，轻松无压力。</div>
+        </div>
+        <button type="button" class="cta-primary" onclick="state.quizIdx=0;state.quizErr='';navigate('vol_exam','fwd')">开始 5 题双图找茬</button>
+      `;
+    } else {
+      const cur = QC_QUEUE[state.qcIdx];
+      const rem = Math.max(0, QC_QUEUE.length - state.qcIdx);
+      if (!cur) {
+        scr.innerHTML = `
+          <div class="sec-card" style="align-items:center;text-align:center;padding:30px 16px;">
+            <div style="width:52px;height:52px;border-radius:50%;background:var(--ok-soft);color:var(--ok);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;">✓</div>
+            <div style="font-size:var(--font-h1);font-weight:600;">桌上待审卡片已全部看完</div>
+            <div style="font-size:var(--font-desc);color:var(--ink-mid);">今日 ${state.todayDone}/${state.dailyCap} · 累计荣誉 ${state.points}</div>
+            <button type="button" class="cta-primary" style="margin-top:8px;" onclick="switchRoot('home_showcase')">切回展柜逛逛</button>
+          </div>
+        `;
+      } else {
+        const selTag = REJECT_TAGS.find((t) => state.pickedTags.includes(t.id));
+        scr.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;font-size:var(--font-cap);color:var(--ink-mid);">
+            <span>待看 ${rem} 张 · 今日 ${state.todayDone}/${state.dailyCap} · 荣誉 ${state.points}</span>
+            <button type="button" style="appearance:none;border:none;background:transparent;color:var(--brand);font-size:var(--font-cap);font-weight:600;cursor:pointer;min-height:34px;" onclick="navigate('vol_rules','fwd')">核验图鉴 ›</button>
+          </div>
+
+          <div class="deck-wrap">
+            ${rem > 2 ? `<div class="deck-back-2" aria-hidden="true"></div>` : ""}
+            ${rem > 1 ? `<div class="deck-back-1" aria-hidden="true"></div>` : ""}
+            <div class="deck-front deck-top-anim">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div>
+                  <div style="font-size:var(--font-sub);font-weight:600;">${esc(cur.sku)}</div>
+                  <div style="font-size:12px;color:var(--ink-mid);">${esc(cur.spec)}</div>
+                </div>
+                <span class="pill neutral">双盲去身份</span>
+              </div>
+
+              ${cur.customLetters ? `
+                <div style="padding:8px 10px;border-radius:10px;background:var(--warn-soft);border:1px solid var(--warn-line);color:var(--warn);font-size:var(--font-desc);font-weight:600;">
+                  定制核对：请确认纯毛线直绣「${esc(cur.customLetters)}」
+                </div>
+              ` : ""}
+
+              <div class="deck-photo" onclick="setQcAngle(state.qcAngle==='front'?'side':'front')" role="button" tabindex="0" aria-label="轻点切换正面与侧面">
+                ${qcPhotoSvg(cur, state.qcAngle)}
+                <div class="deck-angle-bar" onclick="event.stopPropagation()">
+                  <button type="button" class="deck-angle-chip ${state.qcAngle==='front'?'active':''}" onclick="setQcAngle('front')">正面 ✓</button>
+                  <button type="button" class="deck-angle-chip ${state.qcAngle==='side'?'active':''}" onclick="setQcAngle('side')">侧面 ${state.seenSide?"✓":"·"}</button>
+                </div>
+              </div>
+
+              <div style="font-size:12px;color:${state.sideNudge?"var(--brand)":"var(--ink-mid)"};text-align:center;font-weight:${state.sideNudge?"600":"400"};">
+                ${state.sideNudge ? "已切至侧面，确认圆润不露棉后再点底部判定" : "轻点照片即可在正侧两角度之间切换"}
+              </div>
+            </div>
+          </div>
+
+          ${state.rejectOpen ? `
+            <div class="sec-card" style="background:var(--bad-soft);border-color:var(--bad-line);">
+              <div class="sec-head">
+                <h2 class="sec-title" style="color:var(--bad);">选择问题部位（免打字）</h2>
+                <button type="button" style="appearance:none;border:none;background:transparent;color:var(--ink-mid);font-size:var(--font-cap);cursor:pointer;" onclick="state.rejectOpen=false;render('none')">收起</button>
+              </div>
+              <div class="tag-grid">
+                ${REJECT_TAGS.map((t) => `<button type="button" class="tag-chip ${state.pickedTags.includes(t.id)?"on":""}" onclick="toggleTag('${t.id}')">${state.pickedTags.includes(t.id)?"✓ ":""}${esc(t.label)}</button>`).join("")}
+              </div>
+              ${selTag ? `<div style="font-size:12px;background:#FFF;padding:7px 10px;border-radius:8px;border:1px solid var(--bad-line);">${esc(selTag.hint)}</div>` : ""}
+            </div>
+          ` : ""}
+        `;
+        bar.classList.remove("hidden");
+        if (state.rejectOpen) {
+          bar.innerHTML = `<button type="button" class="cta-primary danger" onclick="submitReject()">确认退回修整</button>`;
+        } else {
+          const ready = state.seenSide;
+          bar.innerHTML = `
+            <div class="verdict-3">
+              <button type="button" class="v-btn rej" onclick="state.seenSide=true;state.rejectOpen=true;render('none')">需返工</button>
+              <button type="button" class="v-btn ${ready?"ok":"wait"}" onclick="verdictPass('ok')">${ready?"合格可发":"先看侧面"}</button>
+              <button type="button" class="v-btn ${ready?"exq":"wait"}" onclick="verdictPass('exq')">${ready?"很精致":"看侧面后判"}</button>
+            </div>
+          `;
+        }
+      }
+    }
+  } else if (state.view === "prod_detail") {
+    const p = getProd(); const sold = p.available <= 0;
+    const total = p.price + (p.allowCustom && state.customOn ? p.customFee : 0);
+    const previewLetters = p.allowCustom && state.customOn ? (state.customLetters || "SY").slice(0, 3) : "";
+
+    scr.innerHTML = `
+      <div style="height:178px;border-radius:18px;background:var(--craft-paper);border:1px solid var(--craft-line);position:relative;display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+        ${artSvg(p.art, 130, previewLetters)}
+        <span style="position:absolute;bottom:9px;left:10px;font-size:11px;color:#7C6B53;">14 周岁以上收藏摆件 · 非儿童玩具</span>
+      </div>
+      <div class="sec-card">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;">
+          <strong style="font-size:26px;color:var(--brand);font-variant-numeric:tabular-nums;">¥${total}</strong>
+          <span class="pill ${sold?"warn":"ok"}">${esc(p.eta)}</span>
+        </div>
+        <div style="font-size:var(--font-body);font-weight:600;">${esc(p.title)}</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);">${esc(p.story)}</div>
+      </div>
+
+      ${p.isZeroProfit ? `
+        <div class="sec-card" style="background:#F6FBF8;border-color:var(--ok-line);">
+          <div class="sec-head"><h2 class="sec-title" style="color:var(--ok);">无利润专款 · 成本拆解</h2><span class="pill ok">净利 ¥0</span></div>
+          ${p.breakdown.map((r)=>`<div style="display:flex;justify-content:space-between;font-size:var(--font-desc);"><span style="color:var(--ink-mid);">${esc(r.k)}</span><strong style="font-variant-numeric:tabular-nums;">${esc(r.v)}</strong></div>`).join("")}
+        </div>
+      ` : ""}
+
+      ${p.allowCustom ? `
+        <div class="sec-card">
+          <div class="sec-head"><h2 class="sec-title">选择版本</h2><span class="pill neutral">纯毛线直绣 · 无新增辅料</span></div>
+          <button type="button" role="radio" aria-checked="${!state.customOn}" class="choice-box ${!state.customOn?"active":""}" onclick="state.customOn=false;state.customErr=false;render('none')">
+            <strong style="font-size:var(--font-sub);">标准常规款 · ¥${p.price}</strong>
+            <span style="font-size:12px;color:var(--ok);">防拆封条完好享 7 天无理由</span>
+          </button>
+          <button type="button" role="radio" aria-checked="${state.customOn}" class="choice-box ${state.customOn?"active":""}" onclick="state.customOn=true;render('none')">
+            <strong style="font-size:var(--font-sub);">纯毛线直绣定制 · +¥${p.customFee}</strong>
+            <span style="font-size:12px;color:var(--warn);">绣 1–3 位字母/数字 · 不支持 7 天无理由</span>
+          </button>
+          ${state.customOn ? `
+            <input class="big-input" maxlength="3" value="${esc(state.customLetters)}" placeholder="如 SY" oninput="state.customLetters=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'');render('none')" />
+            <button type="button" role="checkbox" aria-checked="${state.customAgreed}" class="consent-row ${state.customErr?"err":""}" onclick="state.customAgreed=!state.customAgreed;state.customErr=false;render('none')">
+              <span class="chk-box ${state.customAgreed?"on":""}">${state.customAgreed?"✓":""}</span>
+              <span style="font-size:var(--font-desc);line-height:1.42;">我已知晓定制款按我填写内容钩绣，开工及签收后不支持 7 天无理由（质量问题全额包退）。</span>
+            </button>
+          ` : ""}
+        </div>
+      ` : ""}
+    `;
+    bar.classList.remove("hidden");
+    bar.innerHTML = sold
+      ? `<button type="button" class="cta-primary wx" onclick="openMask('wxSubSheet')">${state.subbed[p.id]?"已开启补货提醒":"开启补货微信提醒"}</button>`
+      : `<button type="button" class="cta-primary" onclick="startCheckout()">${state.customOn?`确认直绣并结算（¥${total}）`:`确认购买（¥${total}）`}</button>`;
+  } else if (state.view === "checkout") {
+    const p = getProd(); const isCust = Boolean(p.allowCustom && state.customOn);
+    const letters = (state.customLetters || "SY").slice(0, 3);
+    const total = p.price + (isCust ? p.customFee : 0);
+    scr.innerHTML = `
+      <div class="sec-card">
+        <div class="sec-head"><h2 class="sec-title">收货地址</h2><button type="button" style="appearance:none;border:none;background:transparent;color:var(--brand);font-size:var(--font-desc);font-weight:600;min-height:44px;cursor:pointer;" onclick="openMask('wxAddrSheet')">更换 ›</button></div>
+        <div style="font-size:var(--font-sub);font-weight:600;">${esc(state.buyerContact)}</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);">${esc(state.buyerAddr)}</div>
+        <div style="font-size:12px;color:var(--brand);background:var(--brand-soft);padding:8px 10px;border-radius:9px;">隐私面单保护：手艺人看不到你的姓名、手机与详细地址。</div>
+      </div>
+      <div class="sec-card">
+        <div style="display:flex;gap:10px;align-items:center;">
+          <div style="width:64px;height:64px;border-radius:12px;background:var(--craft-paper);border:1px solid var(--craft-line);display:flex;align-items:center;justify-content:center;flex-shrink:0;">${artSvg(p.art, 50, isCust ? letters : "")}</div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:var(--font-sub);font-weight:600;">${esc(p.title)}</div>
+            <div style="font-size:13px;color:var(--ink-mid);margin-top:2px;">${isCust?`纯毛线直绣「${esc(letters)}」`:"标准款 · 附随袋纪念卡"}</div>
+          </div>
+          <strong style="font-size:var(--font-body);font-variant-numeric:tabular-nums;">¥${total}</strong>
+        </div>
+      </div>
+    `;
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<button type="button" class="cta-primary wx" onclick="openPay()">微信支付 ¥${total}.00</button>`;
+  } else if (state.view === "tab_journal") {
+    scr.innerHTML = `
+      <div class="sec-card" style="background:var(--craft-paper);border-color:var(--craft-line);">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <div>
+            <div style="font-size:12px;color:#7C6B53;font-weight:600;">我的手作手账</div>
+            <div style="font-size:var(--font-sub);font-weight:600;color:#2C2418;margin-top:2px;">已收藏 ${state.orders.length} 件手作 · 评委荣誉 ${state.points}</div>
+          </div>
+          <button type="button" class="flip-btn" onclick="switchRoot('home_deck')">去评委台 ›</button>
+        </div>
+      </div>
+
+      ${state.orders.map((o) => `
+        <button type="button" class="sec-card" style="text-align:left;cursor:pointer;font-family:inherit;width:100%;" onclick="openOrder('${o.id}')">
+          <div style="display:flex;gap:11px;align-items:center;width:100%;">
+            <div style="width:58px;height:58px;border-radius:12px;background:var(--craft-paper);border:1px solid var(--craft-line);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+              ${artSvg(o.art, 46)}
+            </div>
+            <div style="flex:1;min-width:0;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span class="pill ${o.refundDone?"neutral":o.isCustom?"warn":"brand"}">${esc(o.status)}</span>
+                <strong style="font-size:14px;font-variant-numeric:tabular-nums;">¥${o.paid}</strong>
+              </div>
+              <div style="font-size:var(--font-sub);font-weight:600;margin-top:4px;">${esc(o.title)}</div>
+              <div style="font-size:12.5px;color:var(--ink-mid);margin-top:2px;">来自 ${esc(o.province)} · 工号 ${esc(o.weaverCode)} · 打开明信片 ›</div>
+            </div>
+          </div>
+        </button>
+      `).join("")}
+    `;
+  } else if (state.view === "order_track") {
+    const o = getOrder();
+    scr.innerHTML = `
+      <div class="postcard">
+        ${!state.postcardBack ? `
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
+            <div>
+              <span style="font-size:11.5px;font-weight:600;color:#7C6B53;letter-spacing:0.06em;">HANDMADE POSTCARD · 正面</span>
+              <div style="font-size:var(--font-body);font-weight:600;color:#2C2418;margin-top:3px;">${esc(o.title)}</div>
+              <div style="font-size:13px;color:#5C4C35;margin-top:3px;">创作者：<strong>${esc(o.province)} · ${esc(o.weaverCode)}</strong></div>
+            </div>
+            <div class="stamp-badge"><span>双盲</span><span>已过验</span></div>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:12px;background:rgba(255,255,255,0.65);border-radius:13px;padding:10px 12px;border:1px solid #E5DAC2;">
+            ${artSvg(o.art, 60)}
+            <div style="font-size:var(--font-desc);color:#4A3E2D;line-height:1.5;">${esc(o.note)}</div>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;gap:4px;padding-top:4px;">
+            ${o.steps.map((st, idx) => `
+              <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
+                <span style="width:10px;height:10px;border-radius:50%;background:${idx===o.steps.length-1?"var(--brand)":"var(--ok)"};"></span>
+                <span style="font-size:11px;color:#5C4C35;text-align:center;">${esc(st)}</span>
+              </div>
+            `).join("")}
+          </div>
+        ` : `
+          <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px dashed #CDBEA1;padding-bottom:8px;">
+            <span style="font-size:12px;font-weight:600;color:#7C6B53;">HANDMADE POSTCARD · 背面档案</span>
+            <span class="pill neutral">${esc(o.bagCode)}</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;font-size:var(--font-desc);color:#3D3324;">
+            <div><span style="display:block;font-size:11px;color:#7C6B53;">制作省份与工号</span><strong>${esc(o.province)} · ${esc(o.weaverCode)}</strong></div>
+            <div><span style="display:block;font-size:11px;color:#7C6B53;">完工日期</span><strong>${esc(o.finishDate)}</strong></div>
+            <div><span style="display:block;font-size:11px;color:#7C6B53;">适用年龄</span><strong>14+ 成人收藏摆件</strong></div>
+            <div><span style="display:block;font-size:11px;color:#7C6B53;">退换属性</span><strong>${o.isCustom ? "专属定制" : "标准 7 天可退"}</strong></div>
+          </div>
+          <div style="font-size:12.5px;color:#6B5A42;line-height:1.5;background:rgba(255,255,255,0.62);padding:9px 10px;border-radius:10px;">
+            包装袋背面印有完整品名、材质与非儿童玩具警示标识，不含任何私人联系方式。${o.isCustom ? ` ${o.consentAt}。` : ""}
+          </div>
+        `}
+
+        <button type="button" class="flip-btn" onclick="state.postcardBack=!state.postcardBack;render('none')">
+          ${state.postcardBack ? "翻回正面看手作进度 ↻" : "翻转背面看防拆码与合规标识 ↻"}
+        </button>
+      </div>
+    `;
+    if (!o.refundDone) {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `<button type="button" class="cta-ghost" onclick="openAfterSale()">${o.stage==="waiting_dispatch"?"未接单 · 一键秒退全款":"申请退款或售后"}</button>`;
+    }
+  } else if (state.view === "after_sale") {
+    const o = getOrder();
+    if (o.stage === "waiting_dispatch") {
+      scr.innerHTML = `<div class="sec-card"><span class="pill ok" style="align-self:flex-start;">未接单秒退</span><div style="font-size:var(--font-body);font-weight:600;">手艺人尚未接单，立即全额秒退 ¥${o.paid}.00</div></div>`;
+      bar.classList.remove("hidden");
+      bar.innerHTML = `<button type="button" class="cta-primary danger" onclick="submitAfterSale()">确认全额秒退</button>`;
+    } else {
+      scr.innerHTML = `
+        <div class="sec-card">
+          <h2 class="sec-title">选择售后方式</h2>
+          ${o.isCustom ? `
+            <div style="padding:10px;border-radius:10px;background:var(--soft);font-size:var(--font-desc);color:var(--ink-mid);">
+              <strong style="color:var(--ink);">7 天无理由（定制款不适用）</strong><br/>${esc(o.consentAt)}
+            </div>
+          ` : `
+            <button type="button" role="radio" aria-checked="${state.afterSaleKind==="7d"}" class="choice-box ${state.afterSaleKind==="7d"?"active":""}" onclick="state.afterSaleKind='7d';render('none')">
+              <strong style="font-size:var(--font-sub);">7 天无理由退货</strong>
+              <span style="font-size:12px;color:var(--ink-mid);">防拆封条完好未拆，退回平台退货站点</span>
+            </button>
+          `}
+          <button type="button" role="radio" aria-checked="${state.afterSaleKind==="defect"}" class="choice-box ${state.afterSaleKind==="defect"?"active":""}" onclick="state.afterSaleKind='defect';render('none')">
+            <strong style="font-size:var(--font-sub);">质量瑕疵全额包退</strong>
+            <span style="font-size:12px;color:var(--ok);">明显歪眼、露棉或尺寸超差（定制款同样包退）</span>
+          </button>
+          ${!o.isCustom && state.afterSaleKind==="7d" ? `
+            <button type="button" role="checkbox" aria-checked="${state.sealOk}" class="consent-row" style="border-color:var(--brand-line);background:var(--brand-soft);" onclick="state.sealOk=!state.sealOk;render('none')">
+              <span class="chk-box ${state.sealOk?"on":""}" style="border-color:var(--brand);">${state.sealOk?"✓":""}</span>
+              <span style="font-size:var(--font-desc);">确认防拆封条完好未撕开</span>
+            </button>
+          ` : ""}
+        </div>
+      `;
+      bar.classList.remove("hidden");
+      bar.innerHTML = `<button type="button" class="cta-primary" onclick="submitAfterSale()">提交售后申请</button>`;
+    }
+  } else if (state.view === "vol_exam") {
+    const q = QUIZ[state.quizIdx]; const leftBad = q.bad === "left";
+    scr.innerHTML = `
+      <div class="sec-card">
+        <div class="quiz-dots">${QUIZ.map((_, i) => `<span class="q-dot ${i<state.quizIdx?"done":i===state.quizIdx?"cur":""}"></span>`).join("")}</div>
+        <div style="font-size:var(--font-body);font-weight:600;margin-top:4px;">${esc(q.prompt)}</div>
+        <div style="font-size:var(--font-desc);color:var(--ink-mid);">${esc(q.std)}</div>
+      </div>
+      <div class="quiz-pair">
+        <button type="button" class="quiz-card ${state.quizErr && !leftBad?"wrong":""}" onclick="answerQuiz('left')">${quizSvg(q.kind, leftBad)}<span style="font-size:var(--font-sub);font-weight:600;color:var(--brand);">选左图</span></button>
+        <button type="button" class="quiz-card ${state.quizErr && leftBad?"wrong":""}" onclick="answerQuiz('right')">${quizSvg(q.kind, !leftBad)}<span style="font-size:var(--font-sub);font-weight:600;color:var(--brand);">选右图</span></button>
+      </div>
+      ${state.quizErr ? `<div style="padding:10px 12px;border-radius:11px;background:var(--bad-soft);color:var(--bad);font-size:var(--font-desc);">${esc(state.quizErr)}</div>` : ""}
+    `;
+  } else if (state.view === "vol_rules") {
+    scr.innerHTML = `
+      <div class="sec-card"><span class="pill brand" style="align-self:flex-start;">正面刻度照</span><div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.5;">高度偏差超 5 毫米、五官歪斜或直绣字母拼错请选「需返工」。</div></div>
+      <div class="sec-card"><span class="pill brand" style="align-self:flex-start;">侧面饱满照</span><div style="font-size:var(--font-desc);color:var(--ink-mid);line-height:1.5;">轻捏凹陷露白棉或收口外露线头请选「需返工」。</div></div>
+    `;
+    bar.classList.remove("hidden");
+    bar.innerHTML = `<button type="button" class="cta-primary" onclick="goBack()">返回评委台</button>`;
+  }
+
+  renderChrome();
+  scr.classList.remove("dir-fwd", "dir-back");
+  if (dir === "fwd" || dir === "back") { void scr.offsetWidth; scr.classList.add(dir === "fwd" ? "dir-fwd" : "dir-back"); }
+  renderReviewer();
+  try {
+    const u = new URL(window.location.href); u.searchParams.set("s", state.view);
+    history.replaceState(null, "", u.toString());
+  } catch (_) {}
+}
+
+function renderReviewer() {
+  const el = document.getElementById("revList"); if (!el) return;
+  el.innerHTML = SCREENS.map((s) => `<button type="button" class="rev-btn ${state.view===s.id?"active":""}" onclick="jumpRev('${s.id}')"><span>${esc(s.label)}</span><span style="opacity:0.62;">${esc(s.tag)}</span></button>`).join("");
+  const wb = document.getElementById("simWeaverBtn"); if (wb) wb.classList.toggle("on", state.isWeaverBlocked);
+}
+function jumpRev(id) {
+  if (id === "home_deck") { state.isWeaverBlocked = false; state.isCertified = true; if (state.qcIdx >= QC_QUEUE.length) state.qcIdx = 0; switchRoot("home_deck"); return; }
+  if (ROOT_VIEWS.has(id)) { switchRoot(id); return; }
+  state.backStack = [defaultParent(id)]; state.view = id; render("none");
+}
+function simOpenZero() { state.activeIdx = 1; state.costTagOpen = true; switchRoot("home_showcase"); }
+function simOpenCustom() { state.selectedProdId = "p_sasa"; state.customOn = true; state.customAgreed = false; state.backStack = ["home_showcase"]; state.view = "prod_detail"; render("none"); }
+function simOpenPostcard() { state.selectedOrderId = "ord_261202_01"; state.postcardBack = false; state.backStack = ["tab_journal"]; state.view = "order_track"; render("none"); }
+function simOpenDeck() { state.isWeaverBlocked = false; state.isCertified = true; state.qcIdx = 0; switchRoot("home_deck"); }
+function simToggleWeaver() { state.isWeaverBlocked = !state.isWeaverBlocked; switchRoot("home_deck"); }
+function simReset() {
+  state.view = "home_showcase"; state.backStack = []; state.activeIdx = 0; state.costTagOpen = false;
+  state.customOn = false; state.customAgreed = false; state.orders = seedOrders();
+  state.isWeaverBlocked = false; state.isCertified = true; state.qcIdx = 0; state.todayDone = 4; state.points = 48;
+  render("none"); toast("已重置方向 C");
+}
+
+window.addEventListener("message", (ev) => {
+  if (ev.data && ev.data.type === "SYNC_SCENARIO") {
+    const map = { home: "home_showcase", detail: "detail", zero: "zero", order: "order_track", exam: "vol_exam", review: "home_deck" };
+    const k = map[ev.data.scenario];
+    if (k === "zero") { simOpenZero(); return; }
+    if (k === "detail") { simOpenCustom(); return; }
+    if (k === "order_track") { simOpenPostcard(); return; }
+    if (k === "home_deck") { simOpenDeck(); return; }
+    if (k) jumpRev(k);
+  }
+});
+
+(() => {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("embed") === "1") document.body.classList.add("embed-mode");
+    const s = sp.get("s");
+    if (s && SCREENS.some((x) => x.id === s)) jumpRev(s);
+    else render("none");
+  } catch (_) { render("none"); }
+})();
+</script>
+</body>
+</html>

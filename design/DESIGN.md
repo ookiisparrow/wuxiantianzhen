@@ -7,12 +7,16 @@
 - **织女考核通过后开工引导与发钱绑卡定稿 v3（已采纳并落包 `packages/mp-weaver`）**：[weaver-onboarding-guide-v3.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v3.html)（对比演进稿：[v1](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v1.html) · [v2](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v2.html)）
   - 90%+ 织女已在报名登录留手机号、寄送实物测试小样预约快递上门时留好家庭住址与姓名，因此考核通过后默认只需 **1 屏核对寄送地址并在线签署《织女订单承揽合作协议》**即可进入接单（村镇自寄缺地址才自动前置 1 步 `wx.chooseAddress` 补填）。
   - **零身份证前置、发钱再绑卡**：开工前不收集身份证号；本人收款储蓄卡延后至首次赚到待发手工费时再 1 屏绑定（自动带出收货姓名），减少心理戒备与跳页。
-- **买家端商城与手作实况草稿 v1（ux-draft 对齐 30 条意图版，待按 11-29 歧义排查微调）**：[buyer-mall-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-mall-prototype-v1.html)
-  - 6 屏完整可点闭环：一级底栏 2 Tab（`选购手作` / `我的订单`，志愿者入口置首页横幅与「我的」页），商城同步售卖直播同款同价「无利润公开账目专款」与常规毛利款（全端零「零抽佣/公益/慈善」表述）。
-  - 11-29 落包前待同步项：自选定制由「木牌钩绣字母」改为**纯毛线直绣 1–3 位字母/数字**（零新增辅料），手作实况与纪念卡仅展示**省份 + 织女工号**（去除地级市），并清理原「2 小时返退回寄件码」等与重点待讨论项 `F-1` 冲突的承诺文案。
-- **粉丝志愿者双盲快审草稿 v1（ux-draft 对齐 30 条意图版，待按 11-29 歧义排查微调）**：[volunteer-review-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/volunteer-review-prototype-v1.html)
-  - 5 屏完整可点闭环：拦截手艺人账号互评，内置 5 道双图找茬上岗测验；审照台精简为「正面刻度 + 侧面饱满」2 张照，采用正侧双图切换约 2 秒隐形防误触管控。
-  - 11-29 落包前待同步项：打分机制升级为**三档快审**（`很精致` / `合格可发` / `需返工 + 必选问题部位标签`），每日上限 15–20 单，支持醒目展示买家纯毛线直绣定制要求；激励兑换页暂按重点专题 `F-2` 待定稿，同时清理界面中「无生硬 8 秒倒计时」等触犯四不出现原则的旧文案。
+- **织女端与审核端合一原型 v11（2026-12-04 合并 v10 + W-03 定稿 · ux-draft）**：[weaver-workbench-v11.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v11.html)（独立审核草稿：[weaver-reviewer-v1.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-reviewer-v1.html) · 比选线框：[weaver-reviewer-wireframes.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-reviewer-wireframes.html)）
+  - 21 屏完整可点闭环：保留织女端全部 15 屏工作流（4 Tab：`接单 / 干活 / 领毛线 / 我的`），并在「我的」页零隐藏元素的前提下，通过二级「关于与协议说明」及未报名「报名欢迎页」底部版本号 5 连击进入审核人员独立账号登录，切换为专职 2-Tab 审照台（`待审队列 / 审核记录`，顶栏左上角常驻「退出审核」一键切回织女端），采用上下双图竖排对照、点击放大、定制直绣醒目提示与三档快判（`很精致 / 合格可发 / 需返工 + 必选问题部位标签`）。
+- **买家端 · 创作者引流一屏闪电直付草稿 v2（2026-12-04 最新 · ux-draft）**：[buyer-creator-v2.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-creator-v2.html)（双架构对照基线 v1：[buyer-creator-v1.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-creator-v1.html)）
+  - 确立「C 端零售消费者为主 + 独立分舱连接原创创作者找织女代钩」（否定公开低折批发）与「创作者引流优先变现、成交后再解锁市集」两大核心机制：
+  - **最快转化双通道**：公域（抖音/小红书）走平台官方店定向高佣站内 3 秒挂链成交 + 随袋护照码扫码认领回流；微信生态/口令（如 `葵01`）直达**「创作者一屏闪电直付页」**（隐藏底部 TabBar 零分流、免前置登录、版本/直绣/微信地址/绿色微信支付合一 1–2 点成交，满单自动切换下批补货微信排号蓄水态，支付成功页才温和解锁天真市集并锁 30 天破圈拉新分润）。
+  - **创作者独立分舱（深蓝顶栏区隔）**：由「我的」底部低位入口进入，覆盖发起防泄密水印图解代钩企划、双通道分发页（公域选品 ID + 微信闪电码/口令）、匿名省份+工号防跳单进度、创作者亲自审照把关与含破圈拉新奖的分账账单。
+- **纯净买家端 · 方案 A 线框草图第 2 轮（纯零售线框参考）**：[buyer-a-wireframes-r2.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-a-wireframes-r2.html)
+  - 2026-12-02 架构拍板：**取消审核志愿者，改为平台分配的「审核人员」（入口落定 W-03）；买家端（`packages/mp-buyer`）回归 100% 纯粹买家端**（仅保留 `市集` / `我的` 2 个一级底栏，零审核入口）。
+  - 保留已确认的 11-29 细则：直播间与小程序同款同价无利润公开账本专款、纯毛线直绣 1–3 位字母/数字定制（零新增辅料 + 非默认不可退确认）、手作实况与随袋纪念卡仅展示**省份 + 织女工号**（无地级市）、标准款 7 天无理由退回平台退货站点。
+- **历史探索存档（买家与志愿者同端阶段，已替代）**：[buyer-directions-hub.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-directions-hub.html) · [buyer-a-wireframes.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-a-wireframes.html) · [buyer-mall-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/buyer-mall-prototype-v1.html) · [volunteer-review-prototype-v1.html](file:///Users/sparrow/wuxiantianzhen/design/volunteer-review-prototype-v1.html)
 - **织女工作台原型 v10（全链路逻辑畅通与可用性收口基线，待按 11-29 歧义排查微调）**：[weaver-workbench-v10.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-workbench-v10.html)
   - 基于双盲可用性审查与 2026-11-29 意图审定完成全路径收口（15 屏，手机框内 `15/15` 全可达零死锁，出货照精简为正面 + 侧面 2 张，新增特殊针法短视频讲解、部位对比图驳回、异地包装袋独立补领与工单语音录入）：
   - **装袋约好取件即刻解锁下一单图解**：完成包装与发货准备后立即解锁排队的下一单图解，释放晚间连续钩织产能。

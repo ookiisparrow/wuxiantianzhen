@@ -1,0 +1,3095 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>无限天真 · 业务根本问题与全层级公式交互地图</title>
+<style>
+:root {
+  --bg: #F5F6F8;
+  --card: #FFFFFF;
+  --soft: #EEF0F4;
+  --line: #DDE2EC;
+  --brand: #293B63;
+  --brand-deep: #1D2B4A;
+  --brand-soft: #F0F3F9;
+  --ok: #177245;
+  --ok-soft: #E7F4EE;
+  --warn: #945610;
+  --warn-soft: #FDF3E4;
+  --err: #C43626;
+  --err-soft: #FCECE9;
+  --purple: #5B3E96;
+  --purple-soft: #F2EEFA;
+  --ink: rgba(17, 24, 39, 0.92);
+  --ink-mid: rgba(17, 24, 39, 0.66);
+  --ink-weak: rgba(17, 24, 39, 0.46);
+  --shadow-card: 0 2px 10px rgba(20, 30, 52, 0.05);
+  --shadow-lift: 0 8px 24px rgba(20, 30, 52, 0.09);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  --bg: #0F141E;
+  --card: #171E2C;
+  --soft: #20293B;
+  --line: #2C374E;
+  --brand: #7E9DE6;
+  --brand-deep: #A2BBF2;
+  --brand-soft: #1D2840;
+  --ok: #4DC489;
+  --ok-soft: #142D22;
+  --warn: #E8A654;
+  --warn-soft: #312516;
+  --err: #F07B6D;
+  --err-soft: #351C1A;
+  --purple: #B59CF0;
+  --purple-soft: #251E38;
+  --ink: rgba(242, 246, 252, 0.94);
+  --ink-mid: rgba(242, 246, 252, 0.68);
+  --ink-weak: rgba(242, 246, 252, 0.46);
+  --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --shadow-lift: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-text-size-adjust: 100%;
+  overflow-x: hidden;
+}
+
+button, a, select, input, textarea {
+  font-family: inherit;
+  touch-action: manipulation;
+}
+
+/* Top bar */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+}
+
+.topbar-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--brand);
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+:root[data-theme="dark"] .brand-mark {
+  color: #0F141E;
+}
+
+.brand-text {
+  min-width: 0;
+}
+
+.brand-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: var(--ink-mid);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease-out), border-color 0.15s var(--ease-out), transform 0.12s var(--ease-out);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.btn:active {
+  transform: scale(0.98);
+}
+
+@media (hover: hover) {
+  .btn:hover {
+    background: var(--soft);
+  }
+}
+
+.btn.primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+}
+
+:root[data-theme="dark"] .btn.primary {
+  color: #0F141E;
+}
+
+@media (hover: hover) {
+  .btn.primary:hover {
+    background: var(--brand-deep);
+    border-color: var(--brand-deep);
+  }
+}
+
+.btn.danger-soft {
+  background: var(--err-soft);
+  border-color: rgba(196, 54, 38, 0.28);
+  color: var(--err);
+}
+
+.btn.sm {
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+.btn.icon-only {
+  min-width: 44px;
+  padding: 0 10px;
+}
+
+.mobile-dir-btn {
+  display: none;
+}
+
+/* Main Layout */
+.layout {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 18px 16px calc(72px + env(safe-area-inset-bottom, 0px));
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+/* Sidebar */
+.sidebar {
+  position: sticky;
+  top: 76px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 12px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--shadow-card);
+}
+
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+}
+
+.side-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.side-progress {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand);
+  background: var(--brand-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.side-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+}
+
+.side-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-weak);
+  letter-spacing: 0.03em;
+  padding: 8px 6px 2px;
+}
+
+.side-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 0.14s var(--ease-out);
+}
+
+@media (hover: hover) {
+  .side-item:hover {
+    background: var(--soft);
+  }
+}
+
+.side-item.active {
+  background: var(--brand-soft);
+  border-color: rgba(41, 59, 99, 0.24);
+  font-weight: 600;
+}
+
+.side-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--ink-mid);
+  flex-shrink: 0;
+}
+
+.side-item.crit .side-code {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.side-item.warn .side-code {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.side-item.ok .side-code {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.side-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-note-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.side-item.has-note .side-note-dot {
+  opacity: 1;
+}
+
+/* Main column */
+.main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* Hero & Formula Ribbon */
+.hero-card {
+  background: linear-gradient(135deg, #293B63 0%, #1D2B4A 100%);
+  color: #FFFFFF;
+  border-radius: 16px;
+  padding: 22px 22px 20px;
+  box-shadow: var(--shadow-lift);
+}
+
+:root[data-theme="dark"] .hero-card {
+  background: linear-gradient(135deg, #1E2C4D 0%, #152038 100%);
+  border: 1px solid var(--line);
+}
+
+.hero-eyebrow {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.76);
+  margin-bottom: 6px;
+}
+
+.hero-card h1 {
+  margin: 0 0 8px;
+  font-size: 22px;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+.hero-desc {
+  margin: 0 0 16px;
+  font-size: 14px;
+  color: rgba(255, 255, 255, 0.86);
+  max-width: 820px;
+}
+
+.formula-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.f-step {
+  flex: 1 1 130px;
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 11px;
+  padding: 10px 12px;
+}
+
+.f-step-num {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  font-weight: 600;
+}
+
+.f-step-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #FFFFFF;
+  margin-top: 2px;
+}
+
+.f-step-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+  margin-top: 2px;
+}
+
+.hero-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.stat-pill {
+  background: rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.stat-val {
+  font-size: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.stat-lab {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.78);
+  margin-top: 2px;
+}
+
+/* Critical Callout Banner */
+.critical-panel {
+  background: var(--card);
+  border: 1.5px solid rgba(196, 54, 38, 0.32);
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.critical-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.critical-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--err);
+  margin: 0;
+}
+
+.critical-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.crit-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  background: var(--err-soft);
+  border: 1px solid rgba(196, 54, 38, 0.22);
+  border-radius: 12px;
+  padding: 12px;
+  cursor: pointer;
+  min-height: 44px;
+  color: var(--ink);
+  transition: transform 0.14s var(--ease-out), border-color 0.14s;
+}
+
+@media (hover: hover) {
+  .crit-chip:hover {
+    transform: translateY(-1px);
+    border-color: var(--err);
+  }
+}
+
+.crit-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--err);
+}
+
+.crit-chip-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.crit-chip-desc {
+  font-size: 12px;
+  color: var(--ink-mid);
+  line-height: 1.45;
+}
+
+/* Mermaid Studio */
+.mermaid-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px 18px 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.section-sub {
+  font-size: 13px;
+  color: var(--ink-mid);
+  margin: 2px 0 0;
+}
+
+.diag-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.diag-tab {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--ink-mid);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s var(--ease-out);
+}
+
+.diag-tab.active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .diag-tab.active {
+  color: #0F141E;
+}
+
+.diag-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: var(--soft);
+  border-radius: 10px;
+}
+
+.diag-hint {
+  font-size: 12px;
+  color: var(--ink-mid);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.engine-badge.fallback {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.zoom-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.diag-viewport {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  min-height: 300px;
+  max-height: 560px;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 16px;
+}
+
+.diag-stage {
+  transform-origin: top left;
+  transition: transform 0.16s var(--ease-out);
+  display: inline-block;
+  min-width: 100%;
+}
+
+.diag-stage svg {
+  display: block;
+  margin: 0 auto;
+  max-width: none;
+  height: auto;
+}
+
+.diag-stage svg g.node,
+.diag-stage svg [data-jump-node] {
+  cursor: pointer;
+}
+
+.diag-stage svg g.node:hover rect,
+.diag-stage svg g.node:hover polygon,
+.diag-stage svg [data-jump-node]:hover rect {
+  filter: brightness(0.96);
+  stroke-width: 2.8px !important;
+}
+
+.diag-explain {
+  margin-top: 12px;
+  background: var(--brand-soft);
+  border-left: 3px solid var(--brand);
+  border-radius: 0 10px 10px 0;
+  padding: 12px 14px;
+}
+
+.diag-explain-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--brand);
+  margin-bottom: 6px;
+}
+
+.diag-explain ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.diag-explain li {
+  margin-bottom: 4px;
+}
+
+.mermaid-src-box {
+  margin-top: 10px;
+  display: none;
+}
+
+.mermaid-src-box.open {
+  display: block;
+}
+
+.mermaid-src-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #141B29;
+  color: #E2E8F0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* Filter bar */
+.filter-bar {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.filter-pills {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fpill {
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink-mid);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.fpill.active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .fpill.active {
+  color: #0F141E;
+}
+
+.search-input {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 16px;
+  min-width: 210px;
+  flex: 1 1 210px;
+  max-width: 300px;
+}
+
+/* Node Cards */
+.nodes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.node-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+  scroll-margin-top: 84px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.node-card.status-crit {
+  border-left: 4px solid var(--err);
+}
+
+.node-card.status-warn {
+  border-left: 4px solid var(--warn);
+}
+
+.node-card.status-ok {
+  border-left: 4px solid var(--ok);
+}
+
+.node-card.flash {
+  box-shadow: 0 0 0 3px var(--brand), var(--shadow-lift);
+}
+
+.node-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.node-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.node-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.badge.code {
+  font-family: var(--font-mono);
+  background: var(--brand);
+  color: #FFFFFF;
+}
+
+:root[data-theme="dark"] .badge.code {
+  color: #0F141E;
+}
+
+.badge.layer {
+  background: var(--soft);
+  color: var(--ink-mid);
+}
+
+.badge.crit {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.badge.strat {
+  background: var(--purple-soft);
+  color: var(--purple);
+}
+
+.node-title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.38;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.crit-alert {
+  background: var(--err-soft);
+  border: 1px solid rgba(196, 54, 38, 0.24);
+  border-radius: 11px;
+  padding: 11px 13px;
+  margin-bottom: 14px;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.crit-alert strong {
+  color: var(--err);
+}
+
+/* 5-Step Formula Grid inside each card */
+.formula-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.fg-cell {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fg-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--brand);
+  letter-spacing: 0.02em;
+}
+
+.fg-body {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.fg-meta {
+  margin-top: auto;
+  padding-top: 6px;
+  font-size: 11.5px;
+  color: var(--ink-mid);
+  font-family: var(--font-mono);
+}
+
+/* Better Solutions Section */
+.better-box {
+  background: var(--brand-soft);
+  border: 1px solid rgba(41, 59, 99, 0.18);
+  border-radius: 12px;
+  padding: 13px 14px;
+  margin-bottom: 14px;
+}
+
+.better-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  min-height: 36px;
+}
+
+.better-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--brand);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.better-toggle {
+  font-size: 12px;
+  color: var(--brand);
+  font-weight: 500;
+}
+
+.better-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.better-list.collapsed {
+  display: none;
+}
+
+.sol-item {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+
+.sol-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.sol-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.sol-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.sol-desc {
+  font-size: 13.5px;
+  color: var(--ink);
+  margin: 0 0 6px;
+}
+
+.sol-tradeoff {
+  font-size: 12.5px;
+  color: var(--ink-mid);
+  background: var(--soft);
+  border-radius: 8px;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+}
+
+.sol-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Input Box per Node */
+.note-panel {
+  background: var(--bg);
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  padding: 13px 14px;
+}
+
+.note-panel.filled {
+  border-style: solid;
+  border-color: rgba(23, 114, 69, 0.35);
+}
+
+.note-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.note-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.save-state {
+  font-size: 12px;
+  color: var(--ink-weak);
+}
+
+.save-state.saved {
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.stance-row {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 9px;
+}
+
+.stance-btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink-mid);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.stance-btn.active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .stance-btn.active {
+  color: #0F141E;
+}
+
+.note-input {
+  width: 100%;
+  min-height: 84px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.note-input:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(41, 59, 99, 0.14);
+}
+
+.note-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.note-tip {
+  font-size: 12px;
+  color: var(--ink-weak);
+}
+
+/* Summary Card */
+.summary-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.summary-pre {
+  margin: 12px 0 0;
+  padding: 14px;
+  border-radius: 11px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 360px;
+  overflow-y: auto;
+  color: var(--ink);
+}
+
+/* Mobile Drawer */
+.drawer-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 20, 30, 0.45);
+  z-index: 60;
+  display: none;
+}
+
+.drawer-mask.open {
+  display: block;
+}
+
+.mobile-drawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: min(86vw, 320px);
+  background: var(--card);
+  z-index: 61;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 12px calc(20px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transform: translateX(-105%);
+  transition: transform 0.22s var(--ease-out);
+  box-shadow: var(--shadow-lift);
+}
+
+.mobile-drawer.open {
+  transform: translateX(0);
+}
+
+/* Toast */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%) translateY(20px);
+  background: #1D2B4A;
+  color: #FFFFFF;
+  padding: 10px 18px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 500;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 80;
+  transition: opacity 0.18s var(--ease-out), transform 0.18s var(--ease-out);
+  box-shadow: var(--shadow-lift);
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* Responsive */
+@media (max-width: 1040px) {
+  .formula-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .fg-cell:last-child {
+    grid-column: span 2;
+  }
+}
+
+@media (max-width: 860px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 12px calc(70px + env(safe-area-inset-bottom, 0px));
+  }
+  .sidebar {
+    display: none;
+  }
+  .mobile-dir-btn {
+    display: inline-flex;
+  }
+  .hero-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .formula-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fg-cell:last-child {
+    grid-column: span 1;
+  }
+  .hero-card {
+    padding: 16px;
+  }
+  .hero-card h1 {
+    font-size: 20px;
+  }
+  .node-card, .mermaid-card, .critical-panel, .summary-card {
+    padding: 14px;
+  }
+  .search-input {
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-group">
+      <div class="brand-mark">无限</div>
+      <div class="brand-text">
+        <div class="brand-title">无限天真 · 业务根本问题与全层级公式地图</div>
+        <div class="brand-sub">问题 → 平衡策略 → 需求 → 功能 → 形式 · 交互式推演台</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn sm mobile-dir-btn" id="btnOpenDrawer">目录 (18)</button>
+      <button type="button" class="btn sm danger-soft" id="btnQuickCrit">只看重点问题</button>
+      <button type="button" class="btn sm" id="btnTheme">深色</button>
+      <button type="button" class="btn sm primary" id="btnGoSummary">汇总笔记</button>
+    </div>
+  </div>
+</header>
+
+<div class="drawer-mask" id="drawerMask"></div>
+<aside class="mobile-drawer" id="mobileDrawer" aria-label="移动端节点目录">
+  <div class="side-head">
+    <h2>18 个全链路节点</h2>
+    <button type="button" class="btn sm" id="btnCloseDrawer">关闭</button>
+  </div>
+  <div class="side-list" id="mobileSideList"></div>
+</aside>
+
+<div class="layout">
+  <aside class="sidebar" aria-label="节点导航目录">
+    <div class="side-head">
+      <h2>全链路节点目录</h2>
+      <span class="side-progress" id="sideProgress">0 / 18</span>
+    </div>
+    <div class="side-list" id="desktopSideList"></div>
+  </aside>
+
+  <main class="main">
+    <!-- Hero -->
+    <section class="hero-card">
+      <div class="hero-eyebrow">最终实现标准 · 第一性原理业务复盘</div>
+      <h1>把「现实业务问题」平衡掉，才算真正实现</h1>
+      <p class="hero-desc">
+        问题未必靠正面硬解，而是综合运用<strong>直接解决、间接消解、缓解、转移矛盾</strong>，在现实允许且不引爆其他问题的前提下取得平衡。下方 4 张交互式 Mermaid 关系图与 18 个层级节点均支持点击直达、对照更好方案，并在每个节点写下你的拍板思路。
+      </p>
+      <div class="formula-strip">
+        <div class="f-step">
+          <div class="f-step-num">STEP 1 · 起点</div>
+          <div class="f-step-name">现实业务问题</div>
+          <div class="f-step-sub">找根因与刚性约束</div>
+        </div>
+        <div class="f-step">
+          <div class="f-step-num">STEP 2 · 平衡</div>
+          <div class="f-step-name">四大化解手段</div>
+          <div class="f-step-sub">直接 / 间接 / 缓解 / 转移</div>
+        </div>
+        <div class="f-step">
+          <div class="f-step-num">STEP 3 · 转化</div>
+          <div class="f-step-name">产生需求</div>
+          <div class="f-step-sub">可验证的业务目标</div>
+        </div>
+        <div class="f-step">
+          <div class="f-step-num">STEP 4 · 机制</div>
+          <div class="f-step-name">决定功能</div>
+          <div class="f-step-sub">规则、算法与系统能力</div>
+        </div>
+        <div class="f-step">
+          <div class="f-step-num">STEP 5 · 载体</div>
+          <div class="f-step-name">决定形式</div>
+          <div class="f-step-sub">界面、文案、合同与流程</div>
+        </div>
+      </div>
+      <div class="hero-stats">
+        <div class="stat-pill">
+          <div class="stat-val">18</div>
+          <div class="stat-lab">全业务层级节点</div>
+        </div>
+        <div class="stat-pill">
+          <div class="stat-val" id="statCrit">6</div>
+          <div class="stat-lab">红灯关键问题</div>
+        </div>
+        <div class="stat-pill">
+          <div class="stat-val" id="statWarn">5</div>
+          <div class="stat-lab">待演进 / 形式滞后</div>
+        </div>
+        <div class="stat-pill">
+          <div class="stat-val" id="statNoted">0 / 18</div>
+          <div class="stat-lab">你已批注节点</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Critical Spotlight -->
+    <section class="critical-panel" aria-label="重点关键问题速览">
+      <div class="critical-head">
+        <h2 class="critical-title">重点红灯：决定生死或尚未达成平衡的 6 个关键节点</h2>
+        <span style="font-size:12px;color:var(--ink-mid)">点击卡片直达详解、更好方案与输入框</span>
+      </div>
+      <div class="critical-grid" id="criticalGrid"></div>
+    </section>
+
+    <!-- Mermaid Interactive Studio -->
+    <section class="mermaid-card" id="mermaidSection">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">交互式 Mermaid 关系图讲解（点击图中节点直达下方卡片）</h2>
+          <p class="section-sub">4 个视角切开业务：根问题牵制网 → 平衡化解拓扑 → 六层级公式传导 → 单笔订单资金与风险流</p>
+        </div>
+      </div>
+
+      <div class="diag-tabs" id="diagTabs" role="tablist"></div>
+
+      <div class="diag-toolbar">
+        <div class="diag-hint">
+          <span class="engine-badge" id="engineBadge">正在加载 Mermaid...</span>
+          <span>点击图中任意方框可直接跳到该节点写批注；手机端支持框内双指/拖动浏览</span>
+        </div>
+        <div class="zoom-group">
+          <button type="button" class="btn sm icon-only" id="btnZoomOut" aria-label="缩小">−</button>
+          <button type="button" class="btn sm" id="btnZoomFit">适配宽度</button>
+          <button type="button" class="btn sm" id="btnZoomReset">100%</button>
+          <button type="button" class="btn sm icon-only" id="btnZoomIn" aria-label="放大">+</button>
+          <button type="button" class="btn sm" id="btnToggleSrc">Mermaid 源码</button>
+        </div>
+      </div>
+
+      <div class="diag-viewport" id="diagViewport">
+        <div class="diag-stage" id="diagStage"></div>
+      </div>
+
+      <div class="diag-explain" id="diagExplain"></div>
+
+      <div class="mermaid-src-box" id="mermaidSrcBox">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;flex-wrap:wrap">
+          <span style="font-size:12px;color:var(--ink-mid)">当前图表的标准 Mermaid 源码（可直接复制到 Markdown / 飞书 / Notion）</span>
+          <button type="button" class="btn sm" id="btnCopyMermaid">复制 Mermaid 代码</button>
+        </div>
+        <pre class="mermaid-src-pre" id="mermaidSrcPre"></pre>
+      </div>
+    </section>
+
+    <!-- Filters -->
+    <section class="filter-bar" aria-label="筛选节点">
+      <div class="filter-pills" id="filterPills">
+        <button type="button" class="fpill active" data-filter="all">全部节点 (18)</button>
+        <button type="button" class="fpill" data-filter="crit">红灯关键 (6)</button>
+        <button type="button" class="fpill" data-filter="warn">待演进/滞后 (5)</button>
+        <button type="button" class="fpill" data-filter="ok">已达成平衡 (7)</button>
+        <button type="button" class="fpill" data-filter="noted">我已批注</button>
+      </div>
+      <input type="search" class="search-input" id="searchInput" placeholder="搜索问题、字段、模块、方案..." />
+    </section>
+
+    <!-- All Node Cards -->
+    <section class="nodes-wrap" id="nodesWrap"></section>
+
+    <!-- Summary & Export -->
+    <section class="summary-card" id="summarySection">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">我的全节点批注汇总与导出</h2>
+          <p class="section-sub">所有输入框实时自动保存在本地浏览器；写完后一键复制发回对话即可同步修订文档与代码。</p>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="btn sm" id="btnExportJson">导出 JSON</button>
+          <button type="button" class="btn sm" id="btnImportJson">导入 JSON</button>
+          <input type="file" id="importFileInput" accept="application/json" style="display:none" />
+          <button type="button" class="btn sm danger-soft" id="btnClearAll">清空全部</button>
+          <button type="button" class="btn sm primary" id="btnCopyAll">一键复制全部批注</button>
+        </div>
+      </div>
+      <pre class="summary-pre" id="summaryPre"></pre>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  const STORAGE_KEY = "wxtz_formula_map_notes_v1";
+  const THEME_KEY = "wxtz_formula_map_theme_v1";
+
+  const STANCES = [
+    { key: "keep", label: "维持现状平衡" },
+    { key: "adopt_better", label: "采纳更好方案" },
+    { key: "custom", label: "我有新思路" },
+    { key: "defer", label: "暂缓待议" }
+  ];
+
+  const STANCE_LABEL = {
+    keep: "维持现状平衡",
+    adopt_better: "采纳更好方案",
+    custom: "我有新思路",
+    defer: "暂缓待议"
+  };
+
+  /* 18 个业务与项目全层级节点（与 Mermaid 节点 ID 严格 1:1 对应） */
+  const NODES = [
+    {
+      id: "ROOT",
+      group: "一、元矛盾与六大根本问题",
+      layer: "总纲 · 元矛盾",
+      status: "crit",
+      statusText: "唯一总根问题",
+      title: "极度非标分散的个人居家手工 vs 规模化标准化低成本确定性电商交付",
+      strategyTags: ["全局平衡", "矛盾转移", "源头减法"],
+      criticalReason: "整门生意的所有设计取舍、反复推翻与妥协，全部是从这一根总矛盾里裂变出来的。不能孤立优化任何单一节点，否则必在另一端引爆人力、成本、信任或合规事故。",
+      formula: {
+        problem: "手艺人是分散在家的个人（手劲不一、作息碎片、低数字门槛、不能用雇佣管控）；电商买家与平台要求稳定品质、确定交期、低价、隐私合规与 7 天无理由；且创始人人力与单件毛利极薄。",
+        balance: "不靠重资产中心仓硬扛，也不靠压榨手艺人换利润；而是通过「产品源头去尺码去辅料 + 轻中台规则化 + 矛盾按可控处转移 + 1A 纯 MVP 克制」找到现实约束下的平衡态。",
+        need: "用一套极薄的线上分发、质检、物料与账本体系，把零散居家手艺稳定转化为可复制的电商履约能力。",
+        feature: "双池分治、工时安全库存、非卖品严筛漏斗、粉丝三档快审、隐藏补贴领线池、不可变复式账与三端极简交互。",
+        form: "3 端轻形态（mp-weaver + mp-buyer + admin Web）+ 30 张云集合 + 3 份合规协议 + 96 项工程防错单测。",
+        anchor: "docs/01-项目意图.md · docs/07-技术架构与全量Schema终稿.md"
+      },
+      betterSolutions: [
+        {
+          name: "反向利用「非标」：结构标准化 + 叙事个体化",
+          tag: "高杠杆平衡",
+          desc: "当前思路主要在把手工压向工业标准品，导致轻微误差就面临退货压力。更优解是「核心轮廓/尺寸/色号死守标准，同时用随袋工号纪念卡 + 作品唯一编号把合理手工微差异转化为温度溢价」。",
+          tradeoff: "收益：显著降低主观挑刺型退货，放大品牌护城河；注意：不能拿“手工感”掩盖五官歪斜、散线、松垮等真实次品。"
+        },
+        {
+          name: "严守「现实倒逼代码」节奏，先用真钱真货跑通 10 单",
+          tag: "立即执行",
+          desc: "当前代码能力已大幅超前于线下验证（协议、供应商、ERP 实测、小程序备案）。接下来 2 周先冻结 1B 功能开发，用 3–5 位熟人织女跑通真实收款—发货—签收—结款闭环。",
+          tradeoff: "收益：避免为想象中的问题过度设计；注意：试跑期必须把每一笔真实运费、耗时、返工原因记入表格反哺 F-3。"
+        }
+      ],
+      placeholder: "你如何看待这个总根矛盾？当前“无仓直发 + 轻中台”的大平衡有没有你想重新定义的地方？"
+    },
+    {
+      id: "P0",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P0 · 商业底盘",
+      status: "crit",
+      statusText: "红灯 · 商业生死线",
+      title: "订单不够分、单位经济未落数（F-3）与双池流量割裂（R18/C4）",
+      strategyTags: ["转移矛盾", "以销定招", "待填真实数"],
+      criticalReason: "你已亲自点破「订单不够分是根本问题」。目前 F-3 单位经济数字表（售价拆解、开工套装成本、退货先付比例）尚未填数，且小程序池无上限供给缺少稳定获客抓手。",
+      formula: {
+        problem: "获单速度跟不上招人速度会导致优质织女饿单流失；全店零利润无法自养；抖店爆发强却限 500 发货地址；小程序无上限却缺公域自然流量。",
+        balance: "拆分「直播池 ≤500（吃抖店爆发）」与「小程序池无上限（老粉复购）」；单设「无利润公开账目专款」立信任，常规款与带货保自养；用 recruitGate 锁死吸纳速度 ≤ 获单速度。",
+        need: "每一单算清真实毛利不亏损；招募节奏严格跟随订单量；为小程序池建立不违规的持续订单来源。",
+        feature: "styles.isZeroProfitSku 公开账目开关；config/recruitGate 周度人均单量控闸；双池分治与直播池富余向下溢出。",
+        form: "直播间 + mp-buyer 同步售卖无利润专款；待补齐首款 F-3 单位经济测算表与开工套装单套成本。",
+        anchor: "docs/05-待办与风险.md (F-3, R18, C4) · docs/review/issues-visual/notes.json"
+      },
+      betterSolutions: [
+        {
+          name: "小程序不做「同款第二货架」，改做「老粉专属差异化货盘」",
+          tag: "破 R18 流量局",
+          desc: "如果小程序只卖抖店同款同价，买家没有动力跨端下单。建议直播间只推 1–2 个常青大爆款承接公域，小程序专承「现货 48h 抢购 / 限量季节配色 / 粉丝共创投票款 / 1B 纯毛线直绣字母」，并通过包裹内合规「手作档案卡」（查制作进度、领下批新品预约，严禁好评返现）自然沉淀老粉。",
+          tradeoff: "收益：给小程序池一个不可替代的复购理由，且绕开抖音公域硬引流违规；代价：需要少量上新节奏（靠模块化素体换色降成本）。"
+        },
+        {
+          name: "开工套装「轻起步 + 达标返额」，堵死白嫖毛线漏洞",
+          tag: "控 F-3 现金流",
+          desc: "签约若直接白送整套 12 色起步毛线（¥30–¥60+），一旦新手拿完不干或只干 1 单，平台净亏且易招薅羊毛党。改为：① 签约免费寄「单爆款 2–3 色体验毛线 + 10 个二维码袋」（成本压至 ¥10–¥15）；或 ② 12 色基础包由织女按主供应商团购价自备，完成前 5 单合格后系统自动返还等额 12 团免费毛线额度。",
+          tradeoff: "收益：零押金（无涉众风险）同时防白嫖、大幅压缩启动现金流；代价：比“全套白送”略增一点新人首单心理门槛，但能二次筛出真想干活的人。"
+        },
+        {
+          name: "淡季引入 1–2 个小批达人/品牌代钩单做产能蓄水池",
+          tag: "稳织女留存",
+          desc: "阶段 1 虽不开发完整 B 端系统，但直播淡季时可线下承接垂类博主或文创品牌 100–300 件定制挂件单，以手工导入订单包的方式喂给头部熟手，避免淡季织女断收入流失。",
+          tradeoff: "收益：平滑产能波谷、保住最难培养的熟手梯队；代价：需提前把好版权与工期验收关。"
+        }
+      ],
+      placeholder: "记录你对 F-3 首款真实售价/开工套装成本的初算数字，以及小程序池怎么稳定拿订单的想法..."
+    },
+    {
+      id: "P1",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P1 · 无仓直发代价链",
+      status: "crit",
+      statusText: "红灯 · 直发连锁风险",
+      title: "放弃中心仓换极低人力成本，但必须接住 5 个直发次生矛盾",
+      strategyTags: ["转移矛盾", "平衡分担", "物理防呆"],
+      criticalReason: "省掉中心仓是本模式成立的前提，但随之而来的「品控盲盒、隐私隔离、三无与3C打假、夹带异物举证、抖店退货去向」任何一条失守都会引发封店或批量索赔。",
+      formula: {
+        problem: "建中心仓会导致房租、二次物流与分拣人工吞噬毛利；但不建仓直发，平台碰不到货，隐私、合规标、退货与举证全部悬空。",
+        balance: "坚持织女直发不回仓，但把 5 个次生问题分别拆解转移：包装袋背印合规标防打假、扫码封口照锁责任人、双渠道脱敏面单隔隐私、仅设轻量「退货站点」接抖店退货。",
+        need: "既维持零中心仓轻资产，又在直发链路上锁死合规标识、隐私隔离、责任溯源与退货承接。",
+        feature: "bagStickers 一包一码强绑；addresses 仅云函数可读；退货站点二段结款（recordDouyinReturnAtStation）；丢件先结后理赔。",
+        form: "定制背印 14+ 成人摆件警示的二维码包装袋 + 一次性防拆封签 + 平台退货站点 + 后台理赔核销台。",
+        anchor: "docs/01-项目意图.md (#01,#21-#24) · packages/cloud/src/services/buyerMall.ts"
+      },
+      betterSolutions: [
+        {
+          name: "抖店退货二段结款增加「30 天封顶结清 + 退货件最高优先级顶单」",
+          tag: "防 Q1 法律争议",
+          desc: "现有方案“退回站点先付一部分，卖出再补尾款”若迟迟卖不出，尾款无限挂账易被认定显失公平（律师 Q1）。更优解：验收完好先付 50%–60%，该退货件立刻以全站最高优先级顶替下一笔同款常规订单（24h 极速发货）；若满 30 天仍未售出，平台按约定折价（如再补 20%）一次性买断清结，实物转作志愿者盲盒奖品。",
+          tradeoff: "收益：法律条款极稳、后台零死账、织女心里有明确盼头；代价：滞销款平台需承担小额买断底价。"
+        },
+        {
+          name: "低客单严重瑕疵退货走「剪毁视频仅退款」免倒贴逆向邮费",
+          tag: "压减逆向成本",
+          desc: "对于确认存在严重瑕疵（变形、散线、错色）且客单低于回程运费+站点重检人工的单子，无需让买家退回站点，审核开箱/剪毁视频后直接仅退款。",
+          tradeoff: "收益：直接省去往返物流与人工分拣；代价：需严审照片/视频防买家恶意白嫖。"
+        }
+      ],
+      placeholder: "退货站点二段结款的「先付比例」和「封顶天数」你倾向定多少？对直发 5 条防线还有哪些担心？"
+    },
+    {
+      id: "P2",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P2 · 人的非标与脆弱",
+      status: "ok",
+      statusText: "已初步平衡 · 可更顺人性",
+      title: "适老/低识字/碎片作息手艺人 vs 严品控与零雇佣红线",
+      strategyTags: ["间接解决", "缓解问题", "顺应习惯"],
+      criticalReason: "",
+      formula: {
+        problem: "手艺人水平差距大、中老年老花眼怕复杂、居家宝妈作息碎片、边听书追剧边干活、极怕“白做”和“被克扣”；强管控又触碰劳动关系与押金红线。",
+        balance: "取消 200 元押金与前置身份证，用「自费寄样 + 签收 7 天再结 + 合同高额违约金」间接控风险；取消 7 天停单惩罚改「动态缩短确认窗」；界面极致减法与伴随听书设计。",
+        need: "低摩擦高信任的承揽关系，既能筛出稳手艺人，又不吓退好织女、不触碰雇佣认定。",
+        feature: "1 屏在线签约（复用登录手机与寄样地址）、发钱前再绑卡、动态 offerWindowMin、常亮防抢音歌词图解、一屏零滚动 4-Tab。",
+        form: "mp-weaver v10 15 屏零滚动界面 + 46 条禁用词自动化门禁 + 《织女订单承揽合作协议》。",
+        anchor: "docs/08-织女日常习惯与体验推敲（待讨论）.md · .agents/rules/design-copy-rules.md"
+      },
+      betterSolutions: [
+        {
+          name: "用「每日 2–3 个黄金放单钟点」取代「8:00–21:00 每小时碎派」",
+          tag: "提接单率 + 省短信",
+          desc: "把派单收敛为 9:30 / 14:00 / 20:00 三个固定钟点，让居家织女养成固定时间看一眼手机接满 2–3 单的习惯，干活时无需频频放针看微信。",
+          tradeoff: "收益：接单响应率更高、订阅消息消耗与超时短信费骤降；代价：小程序新单最长多等 4–5 小时才派（对 3–5 天交期几乎无感）。"
+        },
+        {
+          name: "发钱绑卡环节用「银行卡三/四要素静默核验」补齐 Q2 身份防线",
+          tag: "兼顾零摩擦与合规",
+          desc: "开工前继续坚持不拍身份证，但在首次发手工费绑本人储蓄卡时调用银行卡四要素接口核验姓名与卡号实名归属（织女仍零拍证操作），同时自然满足律师 Q2 防未成年人与极端违约追责要求。",
+          tradeoff: "收益：不增加织女心理防备与操作步数；代价：每名新织女约 ¥0.1–0.3 接口调用费（极低）。"
+        },
+        {
+          name: "为未过优先线的潜力织女提供「1 分钟避坑短视频 + 30 天重考」",
+          tag: "低成本育苗",
+          desc: "无需专门开发低端单系统，只把高频扣分点（充棉圆润、藏线平整、对称度）录成 3 条 30 秒短视频挂在等候页，让手艺差一口气的人练熟后重考转化。",
+          tradeoff: "收益：把沉没的招新流量二次变现，降低获客成本；代价：几乎零额外开发成本。"
+        }
+      ],
+      placeholder: "黄金放单钟点、暂停自动恢复、同款连钩优先这几个顺人性改动，你想在阶段 0 试跑时先验哪几个？"
+    },
+    {
+      id: "P3",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P3 · 物料物理现实",
+      status: "crit",
+      statusText: "红灯 · 含 F-4 未封口",
+      title: "毛线无条码、袋线异地分仓与「揽收即送线」负余额边界（F-4）",
+      strategyTags: ["转移矛盾", "隐藏复杂性", "待定 F-4 边界"],
+      criticalReason: "已定「快递揽收即入账免费毛线」解决断线痛点，但质量退款冲回时可能撞上织女已领走毛线的负余额边界（F-4），且当前 ledger.ts 强拦截负值导致需求与代码冲突；同时包装袋与毛线分仓发运存在双份运费损耗。",
+      formula: {
+        problem: "自买杂牌线必出色差；物理线团无色号条码；散线克重盘不清；从工价扣线钱引反感；签收 14 天后送线会断料；包装袋与外部毛线商不在同一地点。",
+        balance: "产品源头去辅料 + 12 基础色统管；材料费按 BOM 计入售价走独立科目，织女前台隐藏金额克重只看「免费领几团」；揽收即入账、满 3 团每周 1 批直连供应商表格代发。",
+        need: "保证色号零色差、财务不亏空、织女零心算不断线，同时封死领完线后质量退款的漏洞并压低耗材邮费。",
+        feature: "styles.yarnBom 自动核算；shipped 态计提 LIAB_YARN_POOL；redeemableSkeins 整团折算 + savedYarnDraft；周度供应商 CSV 导出；袋码余量独立补寄。",
+        form: "织女端 R3-02 三段式绿条「满三团寄出」页 + 运营台周度集单 CSV + 耗材补寄待办。",
+        anchor: "docs/05-待办与风险.md (F-4) · packages/cloud/src/kit/ledger.ts#L112-L127"
+      },
+      betterSolutions: [
+        {
+          name: "F-4 终极平衡：新手前 3 单签收入账 + 老手允许「封顶 -3 团」质量冲回欠额",
+          tag: "精准解 F-4",
+          desc: "① 新手前 3 单有开工套装兜底，暂按签收/审过入账（防刚来就薅线跑路）；② 满 3 单解锁「揽收即入账」；③ ledger.ts 区分两类扣减：织女主动申领 yarn_out 严禁透支（>=0），系统质量退款冲回允许记入负欠额（上限 -3 团），由后续新单自动填平且绝不扣现金工价。",
+          tradeoff: "收益：100% 对齐协议 1.20，兼顾不断线与防薅羊毛；代价：需给 ledger.ts 增加约 15 行分场景校验与测试。"
+        },
+        {
+          name: "把空白二维码包装袋寄存至江浙沪主毛线商仓库，实现「单包裹合发」",
+          tag: "直接省二次邮费",
+          desc: "选定主毛线供应商后，将印好合规背标的空白序列二维码袋成箱寄存在供应商处（每批给极低代塞费）。后台导出周度毛线 CSV 时，对余袋 <10 的织女在备注列自动加「随包塞 20 个袋码包」。袋码无需提前绑人，织女首次扫码即自动绑定！",
+          tradeoff: "收益：把“毛线+袋子”两笔快递合并为一笔，彻底消解异地分仓痛点；代价：需等主毛线供应商选定并谈妥小额代操。"
+        }
+      ],
+      placeholder: "F-4 负余额上限（例如封顶 -3 团由后续单抵扣）以及包装袋寄存供应商随线塞入，你觉得可行吗？"
+    },
+    {
+      id: "P4",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P4 · 资产与人力瓶颈",
+      status: "crit",
+      statusText: "红灯 · 含 F-2 激励未定",
+      title: "零薪粉丝志愿者可持续留存（F-2）、图解防盗与 1 人运营瓶颈",
+      strategyTags: ["众包转移", "三阶缩量", "待定 F-2 激励"],
+      criticalReason: "审照交互已压到极简，但零薪志愿者两周新鲜感褪去后的留存激励（F-2）与防劳务红线（Q3）尚未封口；若志愿者池断档，审照压力会瞬间反噬压垮 1 人运营。",
+      formula: {
+        problem: "不回仓必须看图审货，但审照、验样、抖店逐人切地址打单全随规模线性爆炸；织女互评会拉低标准；零薪志愿者流程太重必弃审；商业图解一外泄就被抄死。",
+        balance: "审照转移给粉丝志愿者（去身份 + 2 图 + 约 2 秒隐形防误触 + 三档点选）；靠「新手必审→抽检→熟手免审」砍掉约七成待审量；图解队首限时水印防截屏；异常才进人工台。",
+        need: "把日常审照量压到极低、让志愿者长期有动力又不触碰劳务红线、保证爆款图解不外泄。",
+        feature: "photoReviews + volunteerVotes（严禁织女角色、2h SLA 自动放行/弹运营 10 秒仲裁）；qcTier 三阶自动跃迁；队首短链水印 + pHash 查重。",
+        form: "志愿者三档快审台 + 运营台 10 秒仲裁台 + 防截屏歌词图解页。",
+        anchor: "docs/05-待办与风险.md (F-2) · docs/06-人力成本节点台账.md"
+      },
+      betterSolutions: [
+        {
+          name: "F-2 非计件激励闭环：「限量验货官勋章 + 退货/考级孤品月度盲盒抽签」",
+          tag: "零现金 + 过 Q3 红线",
+          desc: "严禁按「每审 1 单给 X 元券」计件发酬（防劳务定性 + 防刷单）。改走「身份稀缺 + 体验回馈」：① 每季限量招募编号验货官；② 审过作品被买家好评时给志愿者发暖心通知；③ 月度达标（准确率高且活跃 ≥3 天，非计件）自动进「新品内测优先购 + 考级合格小样/退货微瑕孤品 0 元盲盒抽签」。",
+          tradeoff: "收益：用现有考级小样与轻微瑕疵退货变废为宝，几乎零额外成本，法律上稳属粉丝回馈活动；代价：需要设计简单的抽签与荣誉展示。"
+        },
+        {
+          name: "冷启动期动态下调票数门槛（2–3 票一致即放行）+ 便宜多模态 AI 做第 0 关",
+          tag: "防卡单 + 提爽感",
+          desc: "冷启动志愿者少时，把 requiredVotes 从 5 票改为「2 票全优/全合格即秒过，仅出现分歧或返工票时补第 3 票或弹运营」；单量上来后前置极低成本视觉 AI 自动打回糊图/缺刻度卡/明显错色，让志愿者只审高质量真图。",
+          tradeoff: "收益：志愿者消耗直降 50% 以上、审照提速、减少垃圾图消耗热情；代价：需配 5% 校准题防双人同时放水。"
+        }
+      ],
+      placeholder: "关于 F-2 志愿者激励（孤品盲盒抽签/荣誉感/优先购）和冷启动降为 2 票一致即放行，你怎么看？"
+    },
+    {
+      id: "P5",
+      group: "一、元矛盾与六大根本问题",
+      layer: "根问题 P5 · 外部制度硬约束",
+      status: "warn",
+      statusText: "黄灯 · 外部闸门待闭环",
+      title: "寄生于强规则平台（抖店/微信）与法律财税红线下的轻启动",
+      strategyTags: ["合规隔离", "接缝预留", "阶段跃迁"],
+      criticalReason: "",
+      formula: {
+        problem: "个体户不能开抖店开放平台 API、在线寄件无 API、地址库限 500；微信订阅消息发 1 耗 1 且禁遮罩诱导、迁主体换 openid；法律有二清、劳动关系、个税与 3C 玩具红线。",
+        balance: "先个体户轻装起盘（零公司固定成本）+ 抖店走中通吉 ERP 过渡 + 全库用 usr_<ulid> 与手机号解耦保迁主体不断链 + 微信订阅静默续额与 24h 冷却 + 1A 纯 MVP 克制。",
+        need: "在不触碰任何平台与法律红线的前提下，以最低固定成本完成 0→1 验证，并随时能无痛升级公司与官方 API。",
+        feature: "auth 跨端手机号归并；monthlyRevenueTaxAlertFen 免税红线预警；withSubscriptions 预缓存分流 + 短信兜底；六边形 ports 可插拔。",
+        form: "三份律师协议需求清单 + 个体户免税监控看板 + 沙箱/生产一键切换端口。",
+        anchor: "docs/02-调研记录.md · docs/research/outbound/三份协议起草需求清单-2026-11-30.md"
+      },
+      betterSolutions: [
+        {
+          name: "尽早花 ¥300/年 挂载同主体「微信认证服务号」打通零弹窗通知",
+          tag: "根治发 1 耗 1",
+          desc: "小程序订阅消息天然限制「发 1 耗 1」且不能诱导勾选，高频接单场景补发短信累积成本可观。挂载同主体服务号并绑开放平台 unionid 后，织女签约时自愿关注一次，派单/审照/发钱消息走服务号模板消息，终身零弹窗、触达率高且几乎零短信费。",
+          tradeoff: "收益：彻底解决通知焦虑、省短信费、同时可承接复购内容；代价：需多完成一次服务号注册与 ¥300 年审认证（待确认个体户服务号权限，迁公司后必上）。"
+        },
+        {
+          name: "把 4 项线下外部核对排成「2 周攻坚清单」，先跑通再写新代码",
+          tag: "去伪存真",
+          desc: "按阻塞优先级推进：① 发三份协议清单给律师定稿 + 会计核定个税与复式账；② 真实抖店单实测中通吉 ERP 与快递100 村镇隐私码；③ 定主毛线商拿色卡运费表；④ 办个体户小程序备案与微信支付商户号。",
+          tradeoff: "收益：一次性扫清全部“纸面假设”，避免代码与现实脱节；代价：需要投入少量线下商务沟通时间。"
+        }
+      ],
+      placeholder: "4 个外部闸门（律师/会计、主毛线商、ERP/快递100商务、小程序备案与支付）目前卡在哪一步最紧？"
+    },
+
+    /* L1 - L6 六层级公式映射节点 */
+    {
+      id: "L1-A",
+      group: "二、L1–L2 商业、产品与物料层",
+      layer: "L1 商业与信任层",
+      status: "warn",
+      statusText: "待 F-3 填数落地",
+      title: "无利润公开账目专款 vs 常规毛利自养与去公益化口径",
+      strategyTags: ["转移矛盾", "信任拆解"],
+      criticalReason: "",
+      formula: {
+        problem: "对外说“不赚织女钱”需要可核验，但全店零抽佣必亏损，提“公益/慈善”会招致监管与广告法重罚。",
+        balance: "将「立信任」与「赚毛利」物理拆成两类商品：专设无利润专款在抖店与小程序同款同价公开成本拆解，常规商品保留正常毛利且不公开拆解。",
+        need: "账目可核、全端零违禁词、常规款与带货撑起商业自养。",
+        feature: "styles.isZeroProfitSku、products.isZeroProfitDisplay、costBreakdownPublic 结构化费用展示字段。",
+        form: "透明款商品页展示估算成本卡片（手工费/毛线/包装物流/运营费）；全仓禁「零抽佣/公益/慈善」。",
+        anchor: "docs/01-项目意图.md (#03) · packages/shared/src/schemas.ts"
+      },
+      betterSolutions: [
+        {
+          name: "无利润专款采用「季度口径估算拆解 + 搭配常规款组合购」",
+          tag: "防广告法风险 + 提客单",
+          desc: "公示账目明确标注为「按季度平均运费与损耗核算的参考构成」（避免单笔实际快递费差 5 毛被职业打假人投诉虚假宣传），并在无利润款详情底部自然关联 1–2 个常规毛利配饰/日耗品提高整单毛利。",
+          tradeoff: "收益：合规零硬伤且直接把信任流量变现；代价：需避免过度推销破坏透明款的真诚感。"
+        }
+      ],
+      placeholder: "无利润专款打算选哪 1 款打头阵？你希望它占整店销量的什么比例？"
+    },
+    {
+      id: "L1-B",
+      group: "二、L1–L2 商业、产品与物料层",
+      layer: "L1 供需与双池层",
+      status: "ok",
+      statusText: "架构已平衡",
+      title: "双池分治（直播池 ≤500 + 小程序池无上限）与以销定招阀门",
+      strategyTags: ["转移矛盾", "动态控闸"],
+      criticalReason: "",
+      formula: {
+        problem: "抖店发货地址库硬限 500 个；织女增速一旦超过获单增速，池内人均单量暴跌导致全员流失。",
+        balance: "把 500 上限转化为「直播池高产席位动态排名 + 城市配额」，超额织女全入无上限小程序池；每周自动核算人均单量动态开关招新阀门。",
+        need: "直播池保高周转不超 500 席，小程序池能弹性扩充且绝不盲招饿单。",
+        feature: "users.pool ('live'|'mp') + poolRank + cityQuotaKey；直播池富余可接小程序单（禁反向）；weeklyGovernance 算 recruitGate。",
+        form: "运营台一键升降池（promoteWeaverPool）+ 供需等候池（wait_capacity）排队放行。",
+        anchor: "packages/cloud/src/services/governance.ts · docs/04-决策日志.md (第十节)"
+      },
+      betterSolutions: [
+        {
+          name: "给直播池引入「季末保级线 + 淡季预做现货配额」稳定核心 500 人",
+          tag: "防头部熟手流失",
+          desc: "如果直播池只按单月单量淘汰，淡季或织女家里偶发急事很容易把最稳的熟手误踢出去。改为「按季度滚动质量+响应率保级」，并在直播淡季给高信用直播池织女发限量常青款现货配额，做完直进小程序 48h 现货专区。",
+          tradeoff: "收益：削峰填谷、大幅提升熟手安全感；代价：需严格控制预做配额总数防压货。"
+        }
+      ],
+      placeholder: "对双池切换门槛（什么条件下把小程序池优秀织女升进直播池）有没有具体标准？"
+    },
+    {
+      id: "L2-A",
+      group: "二、L1–L2 商业、产品与物料层",
+      layer: "L2 产品与供应链层",
+      status: "ok",
+      statusText: "平衡度极高",
+      title: "无尺码去辅料爆款 + 12 基础色统管 + 隐藏毛线池按团免费领",
+      strategyTags: ["间接解决", "转移矛盾"],
+      criticalReason: "",
+      formula: {
+        problem: "服装尺码退换高、配件多易漏发、自购杂牌线色差大、余线克重算不清、从工价扣线钱引抵触。",
+        balance: "产品源头只做纯毛线摆件挂件单爆款；12 色统管 + BOM 含 10% 损耗算入售价；织女端彻底隐藏金额克重，只看「免费领 N 团」，满 3 团每周 1 批直连江浙沪主商代发。",
+        need: "从产品源头砍掉尺码/辅料/色差复杂度，账面永不亏空，织女零心算。",
+        feature: "yarnCatalog 12 色主数据；styles.yarnBom 自动计价；redeemableSkeins 折算 + savedYarnDraft 预记；admin.exportSupplierYarnCsv。",
+        form: "mp-weaver「领毛线」R3-02 三段式绿条页（在手订单用色自动置顶、同位连点 + 键）+ 江浙沪主商周度表格代发。",
+        anchor: "packages/mp-weaver/pages/yarn · packages/cloud/src/services/supplyAndPayout.ts"
+      },
+      betterSolutions: [
+        {
+          name: "选主供应商时把「锁缸号批次 + 12 色标准包 SKU + 非偏远一口价」写进合作备忘",
+          tag: "供应链源头锁死",
+          desc: "选型毛线商时不要只比单团便宜 1 毛钱，核心锁死 3 件事：① 同一色号跨月缸差控制标准与换缸提前通知；② 官方统一 SKU 编码（杜绝口语色名发错）；③ 明确偏远地区运费附加表并留 1 家同品牌备选店防放假断货。",
+          tradeoff: "收益：杜绝规模化后最隐蔽的“换批色差退货潮”；代价：前期试单样品质检需多花几天时间。"
+        }
+      ],
+      placeholder: "毛线供应商选型目前看中了哪类线（如 4 股/5 股牛奶棉、雪尼尔、纯棉）？单团成本大致区间是多少？"
+    },
+    {
+      id: "L2-B",
+      group: "二、L1–L2 商业、产品与物料层",
+      layer: "L2 耗材与冷启动层",
+      status: "warn",
+      statusText: "待成本核算与防薅",
+      title: "平台自备开工套装 + 背印合规标识二维码袋（与毛线异地分仓）",
+      strategyTags: ["直接解决", "物理防打假"],
+      criticalReason: "",
+      formula: {
+        problem: "新签约织女“有袋无线”卡死首单；裸袋直发遭三无与 3C 职业打假；包装袋与外部毛线商分仓无法混发。",
+        balance: "签约自动触发平台发「自备开工套装」（起步线材+背印合规标二维码袋+封签+刻度卡），在途支持白纸尺子应急过渡；袋码低库存独立补寄。",
+        need: "打通新人首单零卡顿，物理包装自带全套防打假合规信息，不断袋。",
+        feature: "admin.shipStarterKit / weaver.confirmStarterKitReceived；bagStickers 余量监测 + isTempHandwritten 手写应急口。",
+        form: "运营台工作区 ③「开工套装待发清单」；定制包装袋背面直印品名/出品方/执行标准/14+非儿童玩具警示。",
+        anchor: "docs/01-项目意图.md (#09,#13,#22) · packages/cloud/src/services/funnel.ts"
+      },
+      betterSolutions: [
+        {
+          name: "把包装袋上的「执行标准 + 材质 + 14+ 警示」同步复核国家市场监管目录",
+          tag: "绝不留打假口子",
+          desc: "印首批定制袋之前，把袋背完整印刷稿一并给赵老师过目，重点确认：标注「14 周岁以上成人收藏摆件/挂件，非儿童玩具」是否同时配齐产品名称、执行标准号、出品方主体名与地址、材质成分、合格证标记（缺一项都可能被职业打假人钻空子）。",
+          tradeoff: "收益：一次性花几百元排版确认，省去后续动辄上千元的单笔职业打假赔付；代价：首批印刷前多 2 天审核。"
+        }
+      ],
+      placeholder: "开工套装打算配哪几团起步毛线、多少个二维码袋？预计单套含运费成本能压到多少元？"
+    },
+    {
+      id: "L3-A",
+      group: "三、L3–L4 准入、派单、质检与售后层",
+      layer: "L3 准入筛选层",
+      status: "ok",
+      statusText: "1A 极简闭环已完成",
+      title: "标记淘汰 + 非卖品实物终验 + 零押金零证件 1 屏签约",
+      strategyTags: ["直接解决", "间接消解", "心理缓解"],
+      criticalReason: "",
+      formula: {
+        problem: "手艺参差不齐必须严筛，但发在售图解考级怕泄密、收押金身份证吓跑好织女、冰冷淘汰分伤自尊、不摸底快递上门会卡死后续履约。",
+        balance: "用非卖品考级小样 + 自费寄实物终验把关；寄样预约上门顺手摸底快递并落库地址；前台零打击感分流；考核过即 1 屏零押金零证件签约开工，储蓄卡延后至发钱前再绑。",
+        need: "高标准筛人 + 零商业图解泄密 + 零押金证件摩擦 + 全链复用手机号与地址。",
+        feature: "RECRUIT_FUNNEL_SPEC 四步漏斗（1A 运营按分放行，1B 开自动分位）；funnelStep1/submitTrialPhotos/scheduleSampleShipment/signContract。",
+        form: "mp-weaver 5 步零滚动报名向导 + 1 屏极简签约页（v3）+ 运营台漏斗待审队列。",
+        anchor: "design/weaver-onboarding-guide-v3.html · packages/mp-weaver/pages/funnel"
+      },
+      betterSolutions: [
+        {
+          name: "运营台漏斗初审页加「标准样图并排对比 + 一键快捷键放行/回落」",
+          tag: "防招新人力爆炸",
+          desc: "根据 06 人力成本台账，织女准入的作品审和试钩审随报名人数线性增长。哪怕 1A 暂不上 AI，只要在后台把标准参考图与织女投稿正侧 2 图左右并排，配键盘 1/2 快捷键秒判，单人审 100 位报名者只需 20 分钟。",
+          tradeoff: "收益：极低开发量把高人力节点压成轻量批处理；代价：仅增加后台一个小视图组件。"
+        }
+      ],
+      placeholder: "目前 5 步报名 + 实物终验 + 1 屏签约的节奏，你觉得还需不需要再减或加哪一道确认？"
+    },
+    {
+      id: "L3-B",
+      group: "三、L3–L4 准入、派单、质检与售后层",
+      layer: "L3 产能控量与派单层",
+      status: "ok",
+      statusText: "算法已闭环 · 可小步提效",
+      title: "窗口净工时安全库存 + 串行队列锁 + 活跃度动态响应窗",
+      strategyTags: ["直接解决", "缓解问题"],
+      criticalReason: "",
+      formula: {
+        problem: "直播间易超卖违约、多款同播易把同一织女工时卖两次、多单齐开易串色烂尾、低活跃占单拖垮交期又不能搞 7 天惩罚停单。",
+        balance: "纯工时窗口按比例切分算出开播安全库存 + 抖店双 CSV 强校验防派退款单；排 2–3 单但队首串行锁、交片即解锁下 1 单；低活跃缩短确认窗 + 队首 24h+6h 停工自动收回。",
+        need: "绝不超卖、不派死单、不串单烂尾、无惩罚又能快速流转订单。",
+        feature: "computeSafeLiveStockPlan()；douyinCsv 双表防呆；dispatchOffers 5 级匹配；compactWeaverQueue；fiveMinuteWatchdog 停工熔断。",
+        form: "运营台工作区 ① 安全库存试算 & ② 双框导单；织女端「接单」L1 主卡 +「干活」大舞台与排队抽屉。",
+        anchor: "packages/shared/src/capacity.ts · packages/cloud/src/services/dispatch.ts"
+      },
+      betterSolutions: [
+        {
+          name: "在派单排序中立刻加上「同款连钩肌肉记忆加权」与「暂停定时自动恢复」",
+          tag: "5 行代码换 30% 提效",
+          desc: "如果织女手里在制或刚交完 A 款，系统再派下一单时给 A 款织女加同款优先级权重——不换线、不重读图解，钩第 2、3 件速度提 30%–50% 且品质更稳；同时给「暂停接单」加「只歇今天 / 歇周末」自动恢复选项。",
+          tradeoff: "收益：改动极小（仅派单打分权重 + 1 个 resumeAt 字段），织女爽感与人效双升；代价：需防单一爆款全集中给少数人导致新人接不到（与新人保护权重平衡）。"
+        }
+      ],
+      placeholder: "对派单优先级（余货 → 回头客 → 同省 → 同大区 → 全国），要不要把「同款连钩」提进靠前权重？"
+    },
+    {
+      id: "L4-A",
+      group: "三、L3–L4 准入、派单、质检与售后层",
+      layer: "L4 质检与防作弊层",
+      status: "crit",
+      statusText: "红灯 · 待 F-2 与 PR-6 落包",
+      title: "正侧 2 图留档查重 + 粉丝三档快审（2 秒防误触）+ 三阶免审",
+      strategyTags: ["众包转移", "缓解减负", "纵深防作弊"],
+      criticalReason: "质检体系设计本身极强，但两端仍待收口：① 粉丝志愿者的长期留存激励（F-2）未拍板；② mp-buyer 里的志愿者前端页面尚未按最新三档快审与 2 秒隐形防误触完成 PR-6 落包。",
+      formula: {
+        problem: "不回仓必须线上验货；3 张照太重、8 秒硬锁太煎熬、织女互评拉低标准、运营全审必压垮、熟手百单还苦等审照会被逼走、旧图复拍难防。",
+        balance: "减为「正面刻度 + 侧面饱满」2 图且全量留档 pHash 查重；粉丝过 5 道双图找茬上岗，约 2 秒隐形浏览后点选三档（很精致/合格/需返工+部位标签）；连续 10 单进 20% 抽检、20 单且高精致升熟手免审直发。",
+        need: "不降品控的前提下，把织女拍照、志愿者审图、运营仲裁三方负担全部压到最低。",
+        feature: "photoReviews（2h SLA 超时兜底）+ volunteerVotes（禁织女角色、回避同织女、日限 15–20 单）；qcTier 自动跃迁与差评回退；admin 10 秒仲裁。",
+        form: "织女端正误对比拍照页 + 看图说话驳回；志愿者三档快审台（待 PR-6 对齐）；运营台 10 秒仲裁台。",
+        anchor: "packages/cloud/src/services/fulfillment.ts · design/volunteer-review-prototype-v1.html"
+      },
+      betterSolutions: [
+        {
+          name: "驳回返修时自动推送「针对该部位的 10 秒微调图示」，减少返工挫败感",
+          tag: "降织女流失",
+          desc: "审照驳回是最容易伤织女自尊、导致直接弃单的节点。既然已经强制选「问题部位标签（如耳朵歪/充棉扁/收口松）」，直接按标签自动匹配对应的「怎么微调补救 1 张图/2 句话」（无需整只拆掉重钩的优先教微调）。",
+          tradeoff: "收益：把“挨骂返工”变成“手把手帮过关”，极大保住新织女留存；代价：只需运营提前整理 5–6 张常见部位修正图。"
+        }
+      ],
+      placeholder: "冷启动期粉丝志愿者还没招满之前，打算先由运营直审过渡，还是先拉 5–10 位铁粉试跑三档快审？"
+    },
+    {
+      id: "L4-B",
+      group: "三、L3–L4 准入、派单、质检与售后层",
+      layer: "L4 物流隐私与售后层",
+      status: "ok",
+      statusText: "快递100 沙箱真回调已通",
+      title: "双渠道脱敏直发 + 退货站点二段结款 + 快递丢件先结后理赔",
+      strategyTags: ["直接隔离", "双通道分流", "平衡分担"],
+      criticalReason: "",
+      formula: {
+        problem: "织女绝不能看买家明文地址；抖店密文单与小程序自营单发运通道不同；快递丢件或无理由退货不能让织女白做。",
+        balance: "addresses 仅云函数可读；抖店单封袋点「已装好」进运营 ERP 批量叫件，小程序单调快递100 API 上门（村镇仅支持隐私寄件码才开）；退货进站点二段结款，丢件先全额结织女再理赔。",
+        need: "全程隐私零泄露、双渠道无缝履约、退货丢件账目清晰且保护善意织女。",
+        feature: "ports/kuaidi100.ts（已通沙箱公网 MD5 真回调）；admin 中通吉分组待打单；recordDouyinReturnAtStation / recordPackageLogisticsLoss。",
+        form: "织女端仅见收件省市；买家实况页与纪念卡仅露「省份 + 织女工号」；运营台退货理赔核销板。",
+        anchor: "packages/cloud/src/ports/kuaidi100.ts · packages/admin/index.html"
+      },
+      betterSolutions: [
+        {
+          name: "给当日多件完工的熟手开放「攒批合叫一次上门取件」开关",
+          tag: "顺手艺人习惯",
+          desc: "一天出 2–4 单的熟手不希望一天被快递员敲 3 次门，快递员也更喜欢一次揽走多件。小程序单可在「封袋提交」时提供「马上叫快递 / 等我今天都包好一起叫（最晚 17 点自动叫）」两个选项。",
+          tradeoff: "收益：极度贴合熟手居家节奏、降低快递员爽约率；代价：只需在 shipments 加轻量攒批定时触发，可在 1B 落地。"
+        }
+      ],
+      placeholder: "抖店 ERP（中通吉 service_id=50）和快递100 正式商户签约，你计划什么时候实测真实首单？"
+    },
+    {
+      id: "L5-A",
+      group: "四、L5–L6 法务、架构、界面与门禁层",
+      layer: "L5 法务与主体演进层",
+      status: "warn",
+      statusText: "待三份协议定稿 + 会计核定",
+      title: "三份合规协议 + 个体户轻起盘与 `usr_<ulid>` 无痛迁公司接缝",
+      strategyTags: ["合规筑底", "间接解耦"],
+      criticalReason: "",
+      formula: {
+        problem: "早期注册公司固定成本高，后期规模化与多商家分账必升有限公司；迁主体微信 openid 全变；二清、承揽、7 天无理由、个税与版权缺书面合同必埋大雷。",
+        balance: "先以个体户运行，全库以内部 usr_<ulid> + phone 唯一索引彻底脱离 openid；协议写明主体升级自动承继；监控月流水免税红线提前切公司。",
+        need: "合规可举证、主体升级不断链、个体户不误踩税负突变线。",
+        feature: "auth.ts 跨端手机号归并自愈；payments.mchId 隔离；monthlyRevenueTaxAlertFen 红线监控；电子签约版本号与时间戳留证。",
+        form: "三份协议起草需求清单（织女承揽 / 创作者独占 / 买家须知与定制确认）+ 运营台免税红线面板。",
+        anchor: "docs/research/outbound/三份协议起草需求清单-2026-11-30.md · packages/cloud/src/kit/auth.ts"
+      },
+      betterSolutions: [
+        {
+          name: "发赵老师起草时，直接把 Q1–Q4 的「推荐平衡条款」随清单一起定稿",
+          tag: "一次过稿提速",
+          desc: "清单末尾 Q1–Q4 是最关键的 4 个合规边界（退货二段结款封顶期、免身份证配合发薪四要素核验、非计件盲盒志愿者回馈、完好退货再售告知）。建议直接附带我们的倾向口径发给律师一轮落纸，避免来回拉扯拖慢开工。",
+          tradeoff: "收益：把法律阻塞期压缩到最短；代价：需先拍板退货先付比例与封顶天数。"
+        }
+      ],
+      placeholder: "三份协议需求清单和会计 6 题（个税扣缴与复式账科目），预计什么时候发出确认？"
+    },
+    {
+      id: "L5-B",
+      group: "四、L5–L6 法务、架构、界面与门禁层",
+      layer: "L5 系统架构与数据层",
+      status: "warn",
+      statusText: "底座极稳 · 待补 F-4 负余额口径",
+      title: "整数分不可变复式账 + CAS 唯一状态机 + 六边形端口与 1A/1B 边界",
+      strategyTags: ["工程铁律", "零成本留接缝"],
+      criticalReason: "",
+      formula: {
+        problem: "手工算账与并发重试必出现双付、漏扣、账实不符与状态脏写；外部接口耦合会让开发测试举步维艰。",
+        balance: "用 6 条不可违背的工程不变量锁死底层正确性；用六边形 ports 隔离微信/快递100 实现本机零成本联调；1B/二期只留 Schema 字段不提前写重代码。",
+        need: "账是唯一事实、任何重试幂等、模块零横向互引、本地与上云无缝切换。",
+        feature: "Fen 整数分 + 不可变 ledgerEntries + weaverAccounts 原子锁 + 每日 02:00 恒等对账；transitionStatus() CAS；30 集合 62 条索引；16ms 冷启动云构建。",
+        form: "@wxtz/shared + @wxtz/cloud（8 大零互引领域服务）+ scripts/dev-server.ts + 96 项自动化回归测试。",
+        anchor: "packages/cloud/src/kit/ledger.ts · packages/cloud/src/kit/transition.ts"
+      },
+      betterSolutions: [
+        {
+          name: "阶段 1A 上云前仅补「F-4 分场景账本锁」与「CloudBase 真库烟雾测试」",
+          tag: "精准加固不画蛇添足",
+          desc: "后端架构已经足够扎实，无需再大改架构。真正缺的是两件小而关键的事：① 定完 F-4 后在 ledger.ts 放开质量冲回封顶负欠额；② 在拿到正式 CloudBase 免费环境后跑一遍 30 集合索引脚本与真库 CRUD 烟雾验证。",
+          tradeoff: "收益：确保代码在真云环境与本地仿真 100% 行为一致；代价：工作量极小（半天内可完）。"
+        }
+      ],
+      placeholder: "对当前技术架构与 1A/1B 边界切割（哪些留字段、哪些先不写），有没有要调整的项？"
+    },
+    {
+      id: "L6",
+      group: "四、L5–L6 法务、架构、界面与门禁层",
+      layer: "L6 三端形态与门禁层",
+      status: "crit",
+      statusText: "红灯 · mp-buyer 形式滞后于需求",
+      title: "织女端 v10 已 1:1 落包，但买家端 `mp-buyer` 仍停在旧版 3-Tab 橙色形态",
+      strategyTags: ["形式对齐需求", "MVP 精简落包"],
+      criticalReason: "公式要求「需求决定功能，功能决定形式」。织女端（mp-weaver）与后台（admin）已完成对齐，但 packages/mp-buyer 仍是旧版 3 Tab（天真市集/我的订单/粉丝陪审）+ 旧橙色 #D96B43，与最新终稿（2 Tab 靛青灰 + 省份工号实况 + 三档快审）明显脱节。",
+      formula: {
+        problem: "织女端怕字多跳页、听书被打断；买家端若把志愿者并列放底栏会干扰普通顾客购物，且老橙色与全端靛青灰割裂；人工写代码容易把内部禁用词漏进界面。",
+        balance: "织女端定型 4-Tab 零滚动 + 质检靛青灰 + 五条文案铁律 + 46 禁用词自动单测拦截；买家端收敛为 2 个一级 Tab（选购手作 / 我的订单），志愿者收进首页横幅与我的页。",
+        need: "三端视觉语言统一、认知负担压至最低、所有合规与文案红线靠测试而非人脑记住。",
+        feature: "mp-weaver 15 屏 1:1 落包 + check-weaver-ux.mjs + 46 禁用词守卫；admin 6 大工作区；mp-buyer 待 PR-6 按 1A 范围重构。",
+        form: "packages/mp-weaver（已齐）、packages/admin（已齐）、packages/mp-buyer（待 PR-6 对齐）。",
+        anchor: "packages/mp-buyer/app.json · packages/mp-weaver/app.json · design/DESIGN.md"
+      },
+      betterSolutions: [
+        {
+          name: "PR-6 严格按「1A 纯 MVP」轻量重建 mp-buyer，2 天内收口不贪大",
+          tag: "以最小形式闭环",
+          desc: "把 mp-buyer 切为 2 Tab 质检靛青灰（选购手作 / 我的订单），仅落 4 个核心真闭环页面：① 单爆款+无利润专款商品页（暂不上 1B 直绣输入框）；② 微信支付下单与售后；③ 仅露「省份+工号」手作实况进度页；④ 首页横幅进入的「5 题找茬 + 三档快审」志愿者页（暂不上复杂积分兑换商城）。",
+          tradeoff: "收益：极快消除“需求已变、形式滞后”的断层，立刻具备小程序池真机提审形态；代价：1B 定制交互延后到真实订单跑顺后开启。"
+        }
+      ],
+      placeholder: "下一步你是想先做 PR-6 把 mp-buyer 对齐 1A MVP，还是先停下代码、集中跑通线下 4 项外部闸门？"
+    }
+  ];
+
+  /* 4 张交互式 Mermaid 图表定义 + 读图讲解 + 离线 SVG 兜底结构 */
+  const DIAGRAMS = [
+    {
+      id: "d1",
+      tab: "图 1 · 根问题与矛盾牵制网",
+      explainTitle: "读图讲解：为什么这门生意处处是「平衡」，而不是单点打补丁？",
+      bullets: [
+        "顶部深蓝块【ROOT】是唯一总根问题：分散非标的个人居家手工，必须交付出标准化、低成本、合规的确定性电商商品。",
+        "为了省掉中心仓人力成本（P1），选择了「织女直发」，但立刻引爆品控盲盒、隐私隔离、三无打假与退货去向（虚线直指 P4 质检人力与 P5 法律红线）。",
+        "红色虚线代表「互相制约的死结」：比如严筛防差评（P1）与低门槛防吓跑手艺人（P2）拉扯；抖店 500 上限（P5）倒逼开小程序池，却立刻撞上「订单不够分」（P0）。"
+      ],
+      mermaid: `flowchart TD
+    ROOT["ROOT 总根问题<br/>极度非标分散个人手工 vs 规模化低成本确定性电商"]
+
+    P0["P0 商业底盘 🔴<br/>订单不够分 · F-3单位经济未填数 · 双池流量割裂"]
+    P1["P1 无仓直发代价 🔴<br/>省掉中心仓 · 但失去实物控制/隐私/标识/退货地"]
+    P2["P2 人的非标与脆弱<br/>手艺鸿沟 · 适老低识字 · 碎片作息 · 零雇佣红线"]
+    P3["P3 物料物理现实 🔴<br/>毛线无条码 · 袋线分仓 · F-4揽收送线负余额"]
+    P4["P4 资产与人力瓶颈 🔴<br/>图解防盗 · 审照/打单线性爆炸 · F-2志愿者留存"]
+    P5["P5 外部制度硬约束 🟡<br/>抖店500上限无API · 微信订阅限额 · 法律财税3C"]
+
+    ROOT --> P0
+    ROOT --> P1
+    ROOT --> P2
+    ROOT --> P3
+    ROOT --> P4
+    ROOT --> P5
+
+    P1 -.->|"不回仓倒逼线上审照"| P4
+    P1 -.->|"直发暴露隐私/3C/7天退货"| P5
+    P2 -.->|"严筛防差评 vs 低摩擦防流失"| P1
+    P3 -.->|"自备色差/断料毁交付"| P1
+    P0 -.->|"吸纳织女快于获单必饿单流失"| P2
+    P5 -.->|"个体户无API与500上限倒逼双池"| P0
+
+    classDef root fill:#293B63,stroke:#1D2B4A,color:#ffffff,stroke-width:2px
+    classDef crit fill:#FCECE9,stroke:#C43626,color:#7F1D1D,stroke-width:2px
+    classDef warn fill:#FDF3E4,stroke:#945610,color:#78350F,stroke-width:1.8px
+    classDef ok fill:#E7F4EE,stroke:#177245,color:#14532D,stroke-width:1.8px
+
+    class ROOT root
+    class P0,P1,P3,P4 crit
+    class P5 warn
+    class P2 ok`,
+      fallbackNodes: [
+        { id: "ROOT", x: 250, y: 18, w: 380, h: 56, cls: "root", t1: "ROOT · 唯一总根问题", t2: "非标分散居家手工 vs 规模化确定性电商" },
+        { id: "P0", x: 20, y: 120, w: 260, h: 66, cls: "crit", t1: "P0 商业底盘 🔴", t2: "订单不够分 · F-3 未填数 · 双池" },
+        { id: "P1", x: 310, y: 120, w: 260, h: 66, cls: "crit", t1: "P1 无仓直发代价 🔴", t2: "省仓却失实物/隐私/标识/退货" },
+        { id: "P2", x: 600, y: 120, w: 260, h: 66, cls: "ok", t1: "P2 人的非标与脆弱", t2: "适老低识字 · 零雇佣 · 伴随体验" },
+        { id: "P3", x: 20, y: 245, w: 260, h: 66, cls: "crit", t1: "P3 物料物理现实 🔴", t2: "无条码 · 分仓 · F-4 负余额" },
+        { id: "P4", x: 310, y: 245, w: 260, h: 66, cls: "crit", t1: "P4 资产与人力瓶颈 🔴", t2: "图解防盗 · 1人运营 · F-2 留存" },
+        { id: "P5", x: 600, y: 245, w: 260, h: 66, cls: "warn", t1: "P5 外部制度硬约束 🟡", t2: "抖店500/无API · 微信 · 法税3C" }
+      ],
+      fallbackEdges: [
+        { from: "ROOT", to: "P0" }, { from: "ROOT", to: "P1" }, { from: "ROOT", to: "P2" },
+        { from: "ROOT", to: "P3" }, { from: "ROOT", to: "P4" }, { from: "ROOT", to: "P5" },
+        { from: "P1", to: "P4", dashed: true }, { from: "P3", to: "P1", dashed: true }, { from: "P5", to: "P0", dashed: true }
+      ]
+    },
+    {
+      id: "d2",
+      tab: "图 2 · 四大化解手段与悬空红点",
+      explainTitle: "读图讲解：怎么通过「间接/转移/缓解/分担」让问题不再是问题？",
+      bullets: [
+        "【间接解决】最省力：把品类锁死在「无尺码、去辅料、14+ 成人收藏摆件」，一口气让尺码退换、3C 玩具、辅料分拣 5 个问题同时消失（L2-A）。",
+        "【转移矛盾】解死结：把抖店 500 上限转成双池席位（L1-B）；把工价扣线钱的抵触转成售价预提隐藏补贴池（L2-A）；把审照人力转给粉丝志愿者（L4-A）。",
+        "图中 4 个带 🔴 的节点是「还没完全平衡掉的悬空红点」：点击 P0 / P3 / P4 / L6 可直接看为你拆解的更优替代方案并写拍板意见。"
+      ],
+      mermaid: `flowchart LR
+    subgraph S1["① 间接消解（换维度让问题消失）"]
+      L2-A["L2-A 源头极简产品<br/>无尺码 · 去辅料 · 14+成人摆件"]
+      L3-A["L3-A 零押金零证件签约<br/>自费寄样 + 签收7天兜底"]
+      L5-A["L5-A 主体解耦<br/>usr_ulid+手机保迁公司不断链"]
+    end
+
+    subgraph S2["② 转移矛盾（移到可控处）"]
+      L1-B["L1-B 双池分治<br/>抖店≤500席 · 小程序无上限"]
+      P3["P3 隐藏补贴毛线池 🔴<br/>前台只看团数 · 待封F-4负余额"]
+      L4-A["L4-A 粉丝双盲快审 🔴<br/>2图2秒三档 · 待封F-2激励"]
+    end
+
+    subgraph S3["③ 缓解与平衡分担（压低伤害）"]
+      L3-B["L3-B 净工时控量与动态窗<br/>串行锁 · 取消7天罚改缩窗"]
+      L4-B["L4-B 轻量站点与先结理赔<br/>7天退货二段结 · 丢件先结织女"]
+      P0["P0 商业底盘待填数 🔴<br/>F-3单位经济 · 开工套装控漏"]
+      L6["L6 终端形态对齐 🔴<br/>mp-weaver已齐 · mp-buyer待PR-6"]
+    end
+
+    L2-A --> L3-A
+    L3-A --> L3-B
+    L1-B --> L3-B
+    P3 --> L4-A
+    L4-A --> L4-B
+    L4-B --> L5-A
+    P0 -.->|"缺真实数字与小程序客流"| L1-B
+    L4-A -.->|"待 PR-6 落包三档快审"| L6
+
+    classDef crit fill:#FCECE9,stroke:#C43626,color:#7F1D1D,stroke-width:2px
+    classDef warn fill:#FDF3E4,stroke:#945610,color:#78350F,stroke-width:1.8px
+    classDef ok fill:#E7F4EE,stroke:#177245,color:#14532D,stroke-width:1.8px
+
+    class P0,P3,L4-A,L6 crit
+    class L5-A warn
+    class L2-A,L3-A,L1-B,L3-B,L4-B ok`,
+      fallbackNodes: [
+        { id: "L2-A", x: 20, y: 30, w: 250, h: 64, cls: "ok", t1: "间接 · L2-A 源头极简产品", t2: "无尺码/去辅料/14+摆件" },
+        { id: "L3-A", x: 20, y: 120, w: 250, h: 64, cls: "ok", t1: "间接 · L3-A 零押金签约", t2: "自费寄样 + 签收7天兜底" },
+        { id: "L5-A", x: 20, y: 210, w: 250, h: 64, cls: "warn", t1: "间接 · L5-A 主体解耦", t2: "usr_ulid 迁公司不断链" },
+        { id: "L1-B", x: 315, y: 30, w: 250, h: 64, cls: "ok", t1: "转移 · L1-B 双池分治", t2: "直播≤500 · 小程序无上限" },
+        { id: "P3", x: 315, y: 120, w: 250, h: 64, cls: "crit", t1: "转移 · P3 隐藏毛线池 🔴", t2: "只看团数 · 待解 F-4" },
+        { id: "L4-A", x: 315, y: 210, w: 250, h: 64, cls: "crit", t1: "转移 · L4-A 粉丝快审 🔴", t2: "2图2秒三档 · 待解 F-2" },
+        { id: "L3-B", x: 610, y: 30, w: 250, h: 64, cls: "ok", t1: "缓解 · L3-B 工时动态窗", t2: "串行锁 · 缩窗代惩罚" },
+        { id: "L4-B", x: 610, y: 120, w: 250, h: 64, cls: "ok", t1: "分担 · L4-B 退货与理赔", t2: "站点二段结 · 丢件先结" },
+        { id: "P0", x: 610, y: 210, w: 250, h: 64, cls: "crit", t1: "悬空 · P0 单位经济 🔴", t2: "F-3 填数 + 小程序客流" },
+        { id: "L6", x: 315, y: 300, w: 250, h: 64, cls: "crit", t1: "断层 · L6 形式滞后 🔴", t2: "mp-buyer 待 PR-6 对齐" }
+      ],
+      fallbackEdges: [
+        { from: "L2-A", to: "L1-B" }, { from: "L3-A", to: "L3-B" }, { from: "P3", to: "L4-A" },
+        { from: "L4-A", to: "L4-B" }, { from: "P0", to: "L1-B", dashed: true }, { from: "L4-A", to: "L6", dashed: true }
+      ]
+    },
+    {
+      id: "d3",
+      tab: "图 3 · 六层级公式传导总图",
+      explainTitle: "读图讲解：商业问题如何一层层决定架构、Schema、代码与最终界面？",
+      bullets: [
+        "严格遵循自顶向下的因果流：L1 商业供需 → L2 产品物料 → L3 准入派单 → L4 质检物流售后 → L5 法务架构账本 → L6 三端界面与防错门禁。",
+        "颜色即健康度体检：🟢 绿色代表公式已自洽闭环；🟡 黄色代表策略已定但缺线下验证或数字；🔴 红色代表存在根本缺口或形式滞后（重点关注 L4-A 与 L6）。",
+        "点击任意层级节点，即可查看该层精确对应的「问题 / 平衡 / 需求 / 功能 / 形式」五列映射。"
+      ],
+      mermaid: `flowchart TD
+    L1-A["L1-A 无利润公开专款与商业自养 🟡<br/>信任与毛利分载 · 待补F-3数字"]
+    L1-B["L1-B 双池架构与以销定招 🟢<br/>直播≤500 + 小程序无上限 + recruitGate"]
+
+    L2-A["L2-A 无尺码去辅料 + 12色隐藏毛线池 🟢<br/>BOM自动算价 · 满3团周度代发"]
+    L2-B["L2-B 平台自备开工套装 + 防打假背标 🟡<br/>打通首单无线 · 待控白嫖成本"]
+
+    L3-A["L3-A 标记淘汰 + 实物终验 + 1屏签约 🟢<br/>零押金零证件 · 地址全链复用"]
+    L3-B["L3-B 窗口净工时控量 + 串行动态窗 🟢<br/>多款切分防超卖 · 24h+6h熔断"]
+
+    L4-A["L4-A 正侧2图 + 粉丝三档快审 + 免审 🔴<br/>三阶砍七成审量 · 待定F-2激励"]
+    L4-B["L4-B 双渠道脱敏发运 + 退货站点二段结 🟢<br/>快递100沙箱真回调已通"]
+
+    L5-A["L5-A 三份协议 + 个体户迁公司接缝 🟡<br/>usr_ulid主键 · 免税红线预警"]
+    L5-B["L5-B 整数分复式账 + CAS + 六边形端口 🟡<br/>96单测全绿 · 待补F-4负余额口径"]
+
+    L6["L6 三端交互形态与工程门禁 🔴<br/>mp-weaver/admin已齐 · mp-buyer待PR-6"]
+
+    L1-A --> L2-A
+    L1-B --> L3-A
+    L1-B --> L3-B
+    L2-A --> L2-B
+    L2-B --> L3-A
+    L2-A --> L5-B
+    L3-A --> L3-B
+    L3-B --> L4-A
+    L4-A --> L4-B
+    L4-B --> L5-A
+    L4-B --> L5-B
+    L5-A --> L6
+    L5-B --> L6
+    L4-A --> L6
+
+    classDef crit fill:#FCECE9,stroke:#C43626,color:#7F1D1D,stroke-width:2px
+    classDef warn fill:#FDF3E4,stroke:#945610,color:#78350F,stroke-width:1.8px
+    classDef ok fill:#E7F4EE,stroke:#177245,color:#14532D,stroke-width:1.8px
+
+    class L4-A,L6 crit
+    class L1-A,L2-B,L5-A,L5-B warn
+    class L1-B,L2-A,L3-A,L3-B,L4-B ok`,
+      fallbackNodes: [
+        { id: "L1-A", x: 90, y: 18, w: 320, h: 56, cls: "warn", t1: "L1-A 透明专款与自养 🟡", t2: "信任与毛利分载" },
+        { id: "L1-B", x: 460, y: 18, w: 320, h: 56, cls: "ok", t1: "L1-B 双池与以销定招 🟢", t2: "直播≤500 + 小程序无上限" },
+        { id: "L2-A", x: 90, y: 100, w: 320, h: 56, cls: "ok", t1: "L2-A 极简爆款 + 隐藏毛线池 🟢", t2: "BOM入价 · 满3团代发" },
+        { id: "L2-B", x: 460, y: 100, w: 320, h: 56, cls: "warn", t1: "L2-B 开工套装与背标 🟡", t2: "防打假 · 控白嫖成本" },
+        { id: "L3-A", x: 90, y: 182, w: 320, h: 56, cls: "ok", t1: "L3-A 四步漏斗与1屏签约 🟢", t2: "零押金零证件" },
+        { id: "L3-B", x: 460, y: 182, w: 320, h: 56, cls: "ok", t1: "L3-B 工时控量与串行锁 🟢", t2: "防超卖 · 动态响应窗" },
+        { id: "L4-A", x: 90, y: 264, w: 320, h: 56, cls: "crit", t1: "L4-A 三档快审与免审 🔴", t2: "待定 F-2 志愿者激励" },
+        { id: "L4-B", x: 460, y: 264, w: 320, h: 56, cls: "ok", t1: "L4-B 脱敏直发与退货站点 🟢", t2: "快递100真回调已通" },
+        { id: "L5-A", x: 90, y: 346, w: 320, h: 56, cls: "warn", t1: "L5-A 三协议与主体解耦 🟡", t2: "usr_ulid 迁公司" },
+        { id: "L5-B", x: 460, y: 346, w: 320, h: 56, cls: "warn", t1: "L5-B 复式账与 CAS 🟡", t2: "待补 F-4 负余额口径" },
+        { id: "L6", x: 265, y: 428, w: 340, h: 58, cls: "crit", t1: "L6 三端形态与门禁 🔴", t2: "mp-buyer 待 PR-6 对齐" }
+      ],
+      fallbackEdges: [
+        { from: "L1-A", to: "L2-A" }, { from: "L1-B", to: "L3-B" }, { from: "L2-A", to: "L3-A" },
+        { from: "L3-A", to: "L4-A" }, { from: "L3-B", to: "L4-B" }, { from: "L4-A", to: "L5-A" },
+        { from: "L4-B", to: "L5-B" }, { from: "L5-A", to: "L6" }, { from: "L5-B", to: "L6" }
+      ]
+    },
+    {
+      id: "d4",
+      tab: "图 4 · 单笔订单的平衡流转图",
+      explainTitle: "读图讲解：一笔订单走完 7 站，每一站都在悄悄平衡一对现实冲突",
+      bullets: [
+        "【进单控量】靠净工时安全库存 + 8:30 售后重导，把“超卖违约”和“派死单”掐死在派单之前（L3-B）。",
+        "【制做与质检】交片进审照即解锁下一单消除 2 小时干等；熟手直跳审照但仍拍 2 图防旧图复拍（L4-A）。",
+        "【揽收与结款分时】毛线额度在「揽收」就提前入账（防断线，引发 F-4 待定），纯工价在「签收满 7 天」才计提 100% 净到手价、每 14 天批量打本人卡（L5-B），退货走站点二段结、丢件先结后理赔（P1）。"
+      ],
+      mermaid: `flowchart TD
+    subgraph G1["前半段：控量接单 → 制作质检 → 脱敏直发"]
+      direction LR
+      L3-B["1. 下单与控量<br/>净工时70%防超卖 · 8:30核售后"]
+      L3-A["2. 接单串行锁<br/>队首解锁水印图解 · 12h免费退"]
+      L4-A["3. 正侧2图交片 🔴<br/>交片即解下1单 · 三档快审/免审"]
+      L4-B["4. 扫袋封签直发<br/>抖店ERP / 快递100脱敏面单"]
+      L3-B --> L3-A --> L4-A --> L4-B
+    end
+
+    subgraph G2["后半段：分时结算与风险平衡（毛线、退货、丢件、纯工价）"]
+      direction LR
+      P3["5. 揽收即送毛线 🔴<br/>入隐藏补贴池 · 满3团周代发"]
+      P1["6. 签收/退货/丢件 🔴<br/>7天退回站点二段结 · 丢件先结"]
+      L5-B["7. 满7天计提纯工价 🟡<br/>100%净到手 · 14天网银打本人卡"]
+      P3 --> P1
+      P1 -->|"正常签收满7天"| L5-B
+      P1 -.->|"质量退款冲回(F-4)"| P3
+    end
+
+    L4-B --> P3
+    P1 -.->|"开工后取消审过转现货"| L3-B
+
+    classDef crit fill:#FCECE9,stroke:#C43626,color:#7F1D1D,stroke-width:2px
+    classDef warn fill:#FDF3E4,stroke:#945610,color:#78350F,stroke-width:1.8px
+    classDef ok fill:#E7F4EE,stroke:#177245,color:#14532D,stroke-width:1.8px
+
+    class L4-A,P3,P1 crit
+    class L5-B warn
+    class L3-B,L3-A,L4-B ok`,
+      fallbackNodes: [
+        { id: "L3-B", x: 18, y: 50, w: 190, h: 66, cls: "ok", t1: "1. 控量与派单", t2: "净工时防超卖" },
+        { id: "L3-A", x: 230, y: 50, w: 190, h: 66, cls: "ok", t1: "2. 串行锁制作", t2: "队首水印图解" },
+        { id: "L4-A", x: 442, y: 50, w: 190, h: 66, cls: "crit", t1: "3. 2图交片盲审 🔴", t2: "三档快审/免审" },
+        { id: "L4-B", x: 654, y: 50, w: 190, h: 66, cls: "ok", t1: "4. 扫袋脱敏直发", t2: "ERP / 快递100" },
+        { id: "P3", x: 110, y: 180, w: 205, h: 66, cls: "crit", t1: "5. 揽收送毛线 🔴", t2: "满3团周代发(F-4)" },
+        { id: "P1", x: 345, y: 180, w: 205, h: 66, cls: "crit", t1: "6. 退货与丢件 🔴", t2: "站点二段结/丢件先结" },
+        { id: "L5-B", x: 580, y: 180, w: 225, h: 66, cls: "warn", t1: "7. 14天纯工价打款 🟡", t2: "100%净到手复式账" }
+      ],
+      fallbackEdges: [
+        { from: "L3-B", to: "L3-A" }, { from: "L3-A", to: "L4-A" }, { from: "L4-A", to: "L4-B" },
+        { from: "L4-B", to: "P3" }, { from: "P3", to: "P1" }, { from: "P1", to: "L5-B" },
+        { from: "P1", to: "P3", dashed: true }
+      ]
+    }
+  ];
+
+  const NODE_MAP = {};
+  NODES.forEach((n) => { NODE_MAP[n.id] = n; });
+
+  const state = {
+    activeDiag: "d1",
+    zoom: 1,
+    filter: "all",
+    query: "",
+    activeNodeId: "ROOT",
+    mermaidReady: false,
+    notes: loadNotes()
+  };
+
+  function loadNotes() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveNotes() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.notes));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  function hasNote(nodeId) {
+    const n = state.notes[nodeId];
+    return Boolean(n && ((n.text && n.text.trim()) || n.stance));
+  }
+
+  function countNoted() {
+    return NODES.filter((n) => hasNote(n.id)).length;
+  }
+
+  function updateStatsUI() {
+    const noted = countNoted();
+    const total = NODES.length;
+    document.getElementById("statNoted").textContent = `${noted} / ${total}`;
+    document.getElementById("sideProgress").textContent = `${noted} / ${total}`;
+    const notedBtn = document.querySelector('[data-filter="noted"]');
+    if (notedBtn) notedBtn.textContent = `我已批注 (${noted})`;
+    renderSideLists();
+    renderSummary();
+  }
+
+  /* Sidebar lists (Desktop + Mobile Drawer) */
+  function renderSideLists() {
+    let html = "";
+    let lastGroup = "";
+    NODES.forEach((n) => {
+      if (n.group !== lastGroup) {
+        html += `<div class="side-group-label">${esc(n.group)}</div>`;
+        lastGroup = n.group;
+      }
+      const cls = [
+        "side-item",
+        n.status,
+        state.activeNodeId === n.id ? "active" : "",
+        hasNote(n.id) ? "has-note" : ""
+      ].filter(Boolean).join(" ");
+      html += `
+        <button type="button" class="${cls}" data-jump="${esc(n.id)}">
+          <span class="side-code">${esc(n.id)}</span>
+          <span class="side-name">${esc(n.title)}</span>
+          <span class="side-note-dot" title="已填写批注"></span>
+        </button>`;
+    });
+    document.getElementById("desktopSideList").innerHTML = html;
+    document.getElementById("mobileSideList").innerHTML = html;
+  }
+
+  /* Critical Spotlight Grid */
+  function renderCriticalGrid() {
+    const crits = NODES.filter((n) => n.status === "crit");
+    document.getElementById("statCrit").textContent = String(crits.length);
+    document.getElementById("statWarn").textContent = String(NODES.filter((n) => n.status === "warn").length);
+    document.getElementById("criticalGrid").innerHTML = crits.map((n) => `
+      <button type="button" class="crit-chip" data-jump="${esc(n.id)}">
+        <div class="crit-chip-top">
+          <span>${esc(n.id)} · ${esc(n.layer)}</span>
+          <span>直达 →</span>
+        </div>
+        <div class="crit-chip-name">${esc(n.title)}</div>
+        <div class="crit-chip-desc">${esc(n.criticalReason || n.formula.problem)}</div>
+      </button>
+    `).join("");
+  }
+
+  /* Render All Node Cards */
+  function matchesFilter(node) {
+    if (state.filter === "crit" && node.status !== "crit") return false;
+    if (state.filter === "warn" && node.status !== "warn") return false;
+    if (state.filter === "ok" && node.status !== "ok") return false;
+    if (state.filter === "noted" && !hasNote(node.id)) return false;
+    if (state.query.trim()) {
+      const q = state.query.trim().toLowerCase();
+      const hay = [
+        node.id, node.layer, node.title, node.criticalReason,
+        node.formula.problem, node.formula.balance, node.formula.need, node.formula.feature, node.formula.form,
+        ...(node.betterSolutions || []).map((s) => s.name + " " + s.desc),
+        (state.notes[node.id]?.text || "")
+      ].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderNodes() {
+    const wrap = document.getElementById("nodesWrap");
+    const visible = NODES.filter(matchesFilter);
+    if (!visible.length) {
+      wrap.innerHTML = `
+        <div class="node-card" style="text-align:center;padding:34px 16px;color:var(--ink-mid)">
+          当前筛选条件下暂无节点，点击上方「全部节点」重置筛选。
+        </div>`;
+      return;
+    }
+
+    wrap.innerHTML = visible.map((n) => {
+      const note = state.notes[n.id] || { stance: "", text: "" };
+      const filled = hasNote(n.id);
+      const betterOpenByDefault = n.status === "crit" || n.status === "warn";
+
+      const solsHtml = (n.betterSolutions || []).map((s, idx) => `
+        <div class="sol-item">
+          <div class="sol-top">
+            <span class="sol-name">方案 ${idx + 1}：${esc(s.name)}</span>
+            <span class="sol-tag">${esc(s.tag)}</span>
+          </div>
+          <p class="sol-desc">${esc(s.desc)}</p>
+          <div class="sol-tradeoff"><strong>平衡与代价：</strong>${esc(s.tradeoff)}</div>
+          <div class="sol-actions">
+            <button type="button" class="btn sm" data-apply-sol="${esc(n.id)}" data-sol-idx="${idx}">一键填入下方输入框</button>
+          </div>
+        </div>
+      `).join("");
+
+      const stanceHtml = STANCES.map((st) => `
+        <button type="button" class="stance-btn ${note.stance === st.key ? "active" : ""}" data-stance-node="${esc(n.id)}" data-stance-key="${st.key}">
+          ${esc(st.label)}
+        </button>
+      `).join("");
+
+      return `
+        <article class="node-card status-${n.status}" id="node-${esc(n.id)}" data-node-card="${esc(n.id)}">
+          <div class="node-head">
+            <div class="node-head-left">
+              <div class="node-badges">
+                <span class="badge code">${esc(n.id)}</span>
+                <span class="badge layer">${esc(n.layer)}</span>
+                <span class="badge ${n.status}">${esc(n.statusText)}</span>
+                ${n.strategyTags.map((t) => `<span class="badge strat">${esc(t)}</span>`).join("")}
+              </div>
+              <h3 class="node-title">${esc(n.title)}</h3>
+            </div>
+            <button type="button" class="btn sm" data-copy-node="${esc(n.id)}">复制本节点</button>
+          </div>
+
+          ${n.criticalReason ? `<div class="crit-alert"><strong>为什么是关键问题：</strong>${esc(n.criticalReason)}</div>` : ""}
+
+          <div class="formula-grid">
+            <div class="fg-cell">
+              <div class="fg-label">① 现实业务问题</div>
+              <div class="fg-body">${esc(n.formula.problem)}</div>
+            </div>
+            <div class="fg-cell">
+              <div class="fg-label">② 化解策略与平衡</div>
+              <div class="fg-body">${esc(n.formula.balance)}</div>
+            </div>
+            <div class="fg-cell">
+              <div class="fg-label">③ 产生需求</div>
+              <div class="fg-body">${esc(n.formula.need)}</div>
+            </div>
+            <div class="fg-cell">
+              <div class="fg-label">④ 决定功能</div>
+              <div class="fg-body">${esc(n.formula.feature)}</div>
+            </div>
+            <div class="fg-cell">
+              <div class="fg-label">⑤ 决定形式</div>
+              <div class="fg-body">${esc(n.formula.form)}</div>
+              <div class="fg-meta">${esc(n.formula.anchor)}</div>
+            </div>
+          </div>
+
+          <div class="better-box">
+            <div class="better-head" data-toggle-better="${esc(n.id)}" role="button" tabindex="0">
+              <span class="better-title">有可能的更好解决方案（${n.betterSolutions.length} 条备选分析）</span>
+              <span class="better-toggle">${betterOpenByDefault ? "收起 ▴" : "展开查看 ▾"}</span>
+            </div>
+            <div class="better-list ${betterOpenByDefault ? "" : "collapsed"}" id="better-${esc(n.id)}">
+              ${solsHtml}
+            </div>
+          </div>
+
+          <div class="note-panel ${filled ? "filled" : ""}" id="note-panel-${esc(n.id)}">
+            <div class="note-top">
+              <span class="note-label">我的节点批注 / 拍板输入框（${esc(n.id)}）</span>
+              <span class="save-state ${filled ? "saved" : ""}" id="save-state-${esc(n.id)}">${filled ? "已自动保存 ✓" : "输入即自动保存"}</span>
+            </div>
+            <div class="stance-row" role="group" aria-label="快捷表态">${stanceHtml}</div>
+            <textarea
+              class="note-input"
+              id="input-${esc(n.id)}"
+              data-note-input="${esc(n.id)}"
+              rows="3"
+              placeholder="${esc(n.placeholder)}"
+            >${esc(note.text || "")}</textarea>
+            <div class="note-foot">
+              <span class="note-tip">支持直接修改或点击上方方案一键填入，自动缓存在当前浏览器。</span>
+            </div>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  /* Summary Markdown Builder */
+  function buildMarkdownSummary() {
+    const lines = [
+      "# 无限天真 · 业务根本问题与全层级公式批注汇总",
+      `导出时间：${new Date().toLocaleString("zh-CN")}`,
+      ""
+    ];
+    let count = 0;
+    NODES.forEach((n) => {
+      if (!hasNote(n.id)) return;
+      count += 1;
+      const entry = state.notes[n.id];
+      lines.push(`## [${n.id}] ${n.title}`);
+      lines.push(`- 所属层级：${n.layer}（${n.statusText}）`);
+      if (entry.stance) {
+        lines.push(`- 我的态度：${STANCE_LABEL[entry.stance] || entry.stance}`);
+      }
+      if (entry.text && entry.text.trim()) {
+        lines.push(`- 我的思路与拍板：\n${entry.text.trim()}`);
+      }
+      lines.push("");
+    });
+    if (count === 0) {
+      return "当前还没有在任何节点写下批注。\n你可以在上方 Mermaid 图中点击任意节点，或直接在任意卡片的输入框里写下思路与决定。";
+    }
+    return lines.join("\n").trim();
+  }
+
+  function renderSummary() {
+    document.getElementById("summaryPre").textContent = buildMarkdownSummary();
+  }
+
+  /* Jump to node smoothly */
+  function jumpToNode(nodeId) {
+    if (!NODE_MAP[nodeId]) return;
+    state.activeNodeId = nodeId;
+    if (!matchesFilter(NODE_MAP[nodeId])) {
+      state.filter = "all";
+      state.query = "";
+      document.getElementById("searchInput").value = "";
+      document.querySelectorAll("#filterPills .fpill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.filter === "all");
+      });
+      renderNodes();
+    }
+    closeDrawer();
+    renderSideLists();
+    const card = document.getElementById("node-" + nodeId);
+    if (card) {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+      card.classList.remove("flash");
+      void card.offsetWidth;
+      card.classList.add("flash");
+      setTimeout(() => card.classList.remove("flash"), 1400);
+    }
+  }
+
+  /* Mermaid Diagram Tabs & Renderer (with Offline Interactive SVG Fallback) */
+  function renderDiagTabs() {
+    const host = document.getElementById("diagTabs");
+    if (!host.children.length) {
+      host.innerHTML = DIAGRAMS.map((d) => `
+        <button type="button" class="diag-tab" data-diag="${d.id}" role="tab">
+          ${esc(d.tab)}
+        </button>
+      `).join("");
+    }
+    Array.from(host.children).forEach((btn) => {
+      const isAct = btn.getAttribute("data-diag") === state.activeDiag;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+  }
+
+  function renderFallbackSvg(diag) {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    const palette = {
+      root: { fill: isDark ? "#293B63" : "#293B63", stroke: isDark ? "#7E9DE6" : "#1D2B4A", text: "#FFFFFF", sub: "rgba(255,255,255,0.82)" },
+      crit: { fill: isDark ? "#351C1A" : "#FCECE9", stroke: isDark ? "#F07B6D" : "#C43626", text: isDark ? "#FFD6D0" : "#7F1D1D", sub: isDark ? "#F5ABA2" : "#991B1B" },
+      warn: { fill: isDark ? "#312516" : "#FDF3E4", stroke: isDark ? "#E8A654" : "#945610", text: isDark ? "#FCE0B8" : "#78350F", sub: isDark ? "#E8B978" : "#92400E" },
+      ok:   { fill: isDark ? "#142D22" : "#E7F4EE", stroke: isDark ? "#4DC489" : "#177245", text: isDark ? "#C6F3DC" : "#14532D", sub: isDark ? "#86D9AE" : "#166534" }
+    };
+    const pos = {};
+    let maxW = 880, maxH = 360;
+    diag.fallbackNodes.forEach((n) => {
+      pos[n.id] = n;
+      maxW = Math.max(maxW, n.x + n.w + 24);
+      maxH = Math.max(maxH, n.y + n.h + 24);
+    });
+    const edgeColor = isDark ? "#64748B" : "#7B8A9E";
+    const edgesSvg = (diag.fallbackEdges || []).map((e) => {
+      const a = pos[e.from], b = pos[e.to];
+      if (!a || !b) return "";
+      const x1 = a.x + a.w / 2, y1 = a.y + a.h;
+      const x2 = b.x + b.w / 2, y2 = b.y;
+      const my = (y1 + y2) / 2;
+      const d = Math.abs(a.y - b.y) < 10
+        ? `M ${a.x + a.w} ${a.y + a.h / 2} L ${b.x} ${b.y + b.h / 2}`
+        : `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
+      return `<path d="${d}" fill="none" stroke="${e.dashed ? "#C43626" : edgeColor}" stroke-width="1.8" ${e.dashed ? 'stroke-dasharray="5 4"' : ""} marker-end="url(#arrowHead)" />`;
+    }).join("");
+
+    const nodesSvg = diag.fallbackNodes.map((n) => {
+      const p = palette[n.cls] || palette.ok;
+      return `
+        <g data-jump-node="${esc(n.id)}">
+          <rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12" fill="${p.fill}" stroke="${p.stroke}" stroke-width="1.8" />
+          <text x="${n.x + n.w / 2}" y="${n.y + 26}" text-anchor="middle" font-size="13.5" font-weight="600" fill="${p.text}">${esc(n.t1)}</text>
+          <text x="${n.x + n.w / 2}" y="${n.y + 46}" text-anchor="middle" font-size="11.5" fill="${p.sub}">${esc(n.t2)}</text>
+        </g>`;
+    }).join("");
+
+    return `
+      <svg xmlns="http://www.w3.org/2000/svg" width="${maxW}" height="${maxH}" viewBox="0 0 ${maxW} ${maxH}">
+        <defs>
+          <marker id="arrowHead" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <path d="M0,1 L7,4 L0,7 Z" fill="${edgeColor}" />
+          </marker>
+        </defs>
+        ${edgesSvg}
+        ${nodesSvg}
+      </svg>`;
+  }
+
+  function extractNodeIdFromMermaidEl(gEl) {
+    const rawId = gEl.id || "";
+    const keys = Object.keys(NODE_MAP).sort((a, b) => b.length - a.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (rawId.includes("-" + k + "-") || rawId.endsWith("-" + k) || rawId === k) {
+        return k;
+      }
+    }
+    const text = (gEl.textContent || "").trim();
+    for (let i = 0; i < keys.length; i++) {
+      if (text.startsWith(keys[i])) return keys[i];
+    }
+    return null;
+  }
+
+  let renderSeq = 0;
+  async function renderActiveDiagram() {
+    const diag = DIAGRAMS.find((d) => d.id === state.activeDiag) || DIAGRAMS[0];
+    const stage = document.getElementById("diagStage");
+    const badge = document.getElementById("engineBadge");
+    document.getElementById("mermaidSrcPre").textContent = diag.mermaid;
+    document.getElementById("diagExplain").innerHTML = `
+      <div class="diag-explain-title">${esc(diag.explainTitle)}</div>
+      <ul>${diag.bullets.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>
+    `;
+
+    renderDiagTabs();
+    applyZoom();
+
+    if (state.mermaidReady && window.mermaid) {
+      try {
+        const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+        window.mermaid.initialize({
+          startOnLoad: false,
+          theme: isDark ? "dark" : "base",
+          securityLevel: "loose",
+          flowchart: {
+            useMaxWidth: false,
+            htmlLabels: true,
+            curve: "basis",
+            nodeSpacing: 34,
+            rankSpacing: 46
+          },
+          themeVariables: isDark
+            ? { fontFamily: "PingFang SC, Microsoft YaHei, sans-serif", fontSize: "13px", lineColor: "#8BA6E8" }
+            : { fontFamily: "PingFang SC, Microsoft YaHei, sans-serif", fontSize: "13px", lineColor: "#64748B", clusterBkg: "#F5F6F8", clusterBorder: "#CBD5E1" }
+        });
+        renderSeq += 1;
+        const out = await window.mermaid.render("mmdSvg_" + diag.id + "_" + renderSeq, diag.mermaid);
+        stage.innerHTML = out.svg;
+        badge.textContent = "Mermaid 实时渲染 ✓";
+        badge.className = "engine-badge";
+
+        stage.querySelectorAll("g.node").forEach((g) => {
+          const nid = extractNodeIdFromMermaidEl(g);
+          if (nid) {
+            g.setAttribute("data-jump-node", nid);
+            g.setAttribute("title", "点击跳转至 " + nid);
+          }
+        });
+        fitDiagramToViewport(true);
+        return;
+      } catch (err) {
+        console.warn("Mermaid render failed, switching to fallback SVG:", err);
+      }
+    }
+
+    stage.innerHTML = renderFallbackSvg(diag);
+    badge.textContent = "内置交互矢量图（可查 Mermaid 源码）";
+    badge.className = "engine-badge fallback";
+    fitDiagramToViewport(true);
+  }
+
+  function fitDiagramToViewport(isAuto) {
+    const vp = document.getElementById("diagViewport");
+    const svg = document.querySelector("#diagStage svg");
+    if (!vp || !svg) return;
+    const availW = Math.max(280, vp.clientWidth - 36);
+    const naturalW = svg.viewBox && svg.viewBox.baseVal && svg.viewBox.baseVal.width
+      ? svg.viewBox.baseVal.width
+      : svg.getBoundingClientRect().width / Math.max(0.1, state.zoom);
+    if (naturalW > 0) {
+      // On narrow mobile screens keep minimum readable scale 0.62 so user can pan comfortably
+      const minScale = window.innerWidth <= 520 ? 0.62 : 0.55;
+      const fitted = Math.min(1, Math.max(minScale, +(availW / naturalW).toFixed(2)));
+      state.zoom = isAuto ? fitted : fitted;
+      applyZoom();
+    }
+  }
+
+  function applyZoom() {
+    const stage = document.getElementById("diagStage");
+    stage.style.transform = `scale(${state.zoom})`;
+    document.getElementById("btnZoomReset").textContent = Math.round(state.zoom * 100) + "%";
+  }
+
+  /* Sequential fast CDN loader for Mermaid v11 */
+  function loadMermaidCdn() {
+    const urls = [
+      "https://registry.npmmirror.com/mermaid/11.4.1/files/dist/mermaid.min.js",
+      "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js",
+      "https://unpkg.com/mermaid@11/dist/mermaid.min.js"
+    ];
+    let idx = 0;
+
+    function tryNext() {
+      if (window.mermaid) {
+        state.mermaidReady = true;
+        renderActiveDiagram();
+        return;
+      }
+      if (idx >= urls.length) {
+        state.mermaidReady = false;
+        renderActiveDiagram();
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = urls[idx++];
+      script.async = true;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          script.remove();
+          tryNext();
+        }
+      }, 3500);
+      script.onload = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (window.mermaid) {
+          state.mermaidReady = true;
+          renderActiveDiagram();
+        } else {
+          tryNext();
+        }
+      };
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        tryNext();
+      };
+      document.head.appendChild(script);
+    }
+
+    // Immediately show fallback SVG so page is never blank while CDN loads
+    renderActiveDiagram();
+    tryNext();
+  }
+
+  /* Copy helper */
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).then(() => true).catch(() => legacyCopy(text));
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  function legacyCopy(text) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /* Drawer & Theme */
+  function openDrawer() {
+    document.getElementById("drawerMask").classList.add("open");
+    document.getElementById("mobileDrawer").classList.add("open");
+  }
+  function closeDrawer() {
+    document.getElementById("drawerMask").classList.remove("open");
+    document.getElementById("mobileDrawer").classList.remove("open");
+  }
+
+  function initTheme() {
+    let saved = "";
+    try { saved = localStorage.getItem(THEME_KEY) || ""; } catch {}
+    if (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      saved = "dark";
+    }
+    applyTheme(saved === "dark" ? "dark" : "light");
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.getElementById("btnTheme").textContent = theme === "dark" ? "浅色" : "深色";
+    try { localStorage.setItem(THEME_KEY, theme); } catch {}
+  }
+
+  /* Event Delegation */
+  document.addEventListener("click", async (e) => {
+    const jumpBtn = e.target.closest("[data-jump]");
+    if (jumpBtn) {
+      jumpToNode(jumpBtn.getAttribute("data-jump"));
+      return;
+    }
+
+    const svgNode = e.target.closest("[data-jump-node]");
+    if (svgNode) {
+      jumpToNode(svgNode.getAttribute("data-jump-node"));
+      return;
+    }
+
+    const diagTab = e.target.closest("[data-diag]");
+    if (diagTab) {
+      state.activeDiag = diagTab.getAttribute("data-diag");
+      state.zoom = 1;
+      renderActiveDiagram();
+      return;
+    }
+
+    const fpill = e.target.closest("[data-filter]");
+    if (fpill) {
+      state.filter = fpill.getAttribute("data-filter");
+      document.querySelectorAll("#filterPills .fpill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.filter === state.filter);
+      });
+      renderNodes();
+      return;
+    }
+
+    const toggleBetter = e.target.closest("[data-toggle-better]");
+    if (toggleBetter) {
+      const nid = toggleBetter.getAttribute("data-toggle-better");
+      const list = document.getElementById("better-" + nid);
+      if (list) {
+        const isCollapsed = list.classList.toggle("collapsed");
+        const span = toggleBetter.querySelector(".better-toggle");
+        if (span) span.textContent = isCollapsed ? "展开查看 ▾" : "收起 ▴";
+      }
+      return;
+    }
+
+    const applySol = e.target.closest("[data-apply-sol]");
+    if (applySol) {
+      const nid = applySol.getAttribute("data-apply-sol");
+      const idx = parseInt(applySol.getAttribute("data-sol-idx"), 10);
+      const node = NODE_MAP[nid];
+      const sol = node && node.betterSolutions[idx];
+      if (sol) {
+        const ta = document.getElementById("input-" + nid);
+        const cur = state.notes[nid] || { stance: "", text: "" };
+        const snippet = `【参考方案：${sol.name}】\n${sol.desc}\n我的调整：`;
+        const nextText = cur.text && cur.text.trim() ? cur.text.trim() + "\n\n" + snippet : snippet;
+        state.notes[nid] = { stance: "adopt_better", text: nextText, updatedAt: Date.now() };
+        saveNotes();
+        if (ta) {
+          ta.value = nextText;
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+        syncNodeNoteUI(nid);
+        updateStatsUI();
+        showToast("已填入输入框，可继续修改");
+      }
+      return;
+    }
+
+    const stanceBtn = e.target.closest("[data-stance-node]");
+    if (stanceBtn) {
+      const nid = stanceBtn.getAttribute("data-stance-node");
+      const key = stanceBtn.getAttribute("data-stance-key");
+      const cur = state.notes[nid] || { stance: "", text: "" };
+      const nextStance = cur.stance === key ? "" : key;
+      if (!nextStance && !(cur.text && cur.text.trim())) {
+        delete state.notes[nid];
+      } else {
+        state.notes[nid] = { stance: nextStance, text: cur.text || "", updatedAt: Date.now() };
+      }
+      saveNotes();
+      syncNodeNoteUI(nid);
+      updateStatsUI();
+      return;
+    }
+
+    const copyNodeBtn = e.target.closest("[data-copy-node]");
+    if (copyNodeBtn) {
+      const nid = copyNodeBtn.getAttribute("data-copy-node");
+      const n = NODE_MAP[nid];
+      const entry = state.notes[nid] || {};
+      const txt = `[${n.id}] ${n.title}\n状态：${n.statusText}\n态度：${STANCE_LABEL[entry.stance] || "未选"}\n我的批注：${(entry.text || "（暂未填写）").trim()}`;
+      const ok = await copyText(txt);
+      showToast(ok ? `已复制 ${nid} 节点内容` : "复制失败，请手动选中复制");
+      return;
+    }
+  });
+
+  function syncNodeNoteUI(nid) {
+    const entry = state.notes[nid] || { stance: "", text: "" };
+    const filled = hasNote(nid);
+    const panel = document.getElementById("note-panel-" + nid);
+    if (panel) panel.classList.toggle("filled", filled);
+    const st = document.getElementById("save-state-" + nid);
+    if (st) {
+      st.textContent = filled ? "已自动保存 ✓" : "输入即自动保存";
+      st.classList.toggle("saved", filled);
+    }
+    document.querySelectorAll(`[data-stance-node="${nid}"]`).forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-stance-key") === entry.stance);
+    });
+  }
+
+  document.addEventListener("input", (e) => {
+    const ta = e.target.closest("[data-note-input]");
+    if (ta) {
+      const nid = ta.getAttribute("data-note-input");
+      const text = ta.value;
+      const cur = state.notes[nid] || { stance: "", text: "" };
+      if (!text.trim() && !cur.stance) {
+        delete state.notes[nid];
+      } else {
+        state.notes[nid] = { stance: cur.stance || "", text, updatedAt: Date.now() };
+      }
+      saveNotes();
+      syncNodeNoteUI(nid);
+      updateStatsUI();
+    }
+  });
+
+  document.getElementById("searchInput").addEventListener("input", (e) => {
+    state.query = e.target.value;
+    renderNodes();
+  });
+
+  document.getElementById("btnOpenDrawer").addEventListener("click", openDrawer);
+  document.getElementById("btnCloseDrawer").addEventListener("click", closeDrawer);
+  document.getElementById("drawerMask").addEventListener("click", closeDrawer);
+
+  document.getElementById("btnQuickCrit").addEventListener("click", () => {
+    state.filter = state.filter === "crit" ? "all" : "crit";
+    document.querySelectorAll("#filterPills .fpill").forEach((p) => {
+      p.classList.toggle("active", p.dataset.filter === state.filter);
+    });
+    renderNodes();
+    document.getElementById("nodesWrap").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  document.getElementById("btnTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    applyTheme(cur === "dark" ? "light" : "dark");
+    renderActiveDiagram();
+  });
+
+  document.getElementById("btnGoSummary").addEventListener("click", () => {
+    document.getElementById("summarySection").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  document.getElementById("btnZoomIn").addEventListener("click", () => {
+    state.zoom = Math.min(1.8, +(state.zoom + 0.15).toFixed(2));
+    applyZoom();
+  });
+  document.getElementById("btnZoomFit").addEventListener("click", () => {
+    fitDiagramToViewport(false);
+  });
+  document.getElementById("btnZoomOut").addEventListener("click", () => {
+    state.zoom = Math.max(0.55, +(state.zoom - 0.15).toFixed(2));
+    applyZoom();
+  });
+  document.getElementById("btnZoomReset").addEventListener("click", () => {
+    state.zoom = 1;
+    applyZoom();
+  });
+  document.getElementById("btnToggleSrc").addEventListener("click", () => {
+    document.getElementById("mermaidSrcBox").classList.toggle("open");
+  });
+  document.getElementById("btnCopyMermaid").addEventListener("click", async () => {
+    const txt = document.getElementById("mermaidSrcPre").textContent;
+    const ok = await copyText("```mermaid\n" + txt + "\n```");
+    showToast(ok ? "已复制 Mermaid 代码" : "请手动复制下方代码");
+  });
+
+  document.getElementById("btnCopyAll").addEventListener("click", async () => {
+    const ok = await copyText(buildMarkdownSummary());
+    showToast(ok ? "已复制全部批注（可直接发回对话）" : "请长按下方汇总文本复制");
+  });
+
+  document.getElementById("btnExportJson").addEventListener("click", () => {
+    const payload = { exportedAt: new Date().toISOString(), notes: state.notes };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "wxtz-formula-map-notes.json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast("已导出 JSON 备份");
+  });
+
+  document.getElementById("btnImportJson").addEventListener("click", () => {
+    document.getElementById("importFileInput").click();
+  });
+
+  document.getElementById("importFileInput").addEventListener("change", (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || "{}"));
+        const imported = parsed.notes && typeof parsed.notes === "object" ? parsed.notes : parsed;
+        if (imported && typeof imported === "object") {
+          state.notes = Object.assign({}, state.notes, imported);
+          saveNotes();
+          renderNodes();
+          updateStatsUI();
+          showToast("已成功导入批注");
+        }
+      } catch {
+        showToast("JSON 格式无效，导入失败");
+      }
+      e.target.value = "";
+    };
+    reader.readAsText(file, "utf8");
+  });
+
+  document.getElementById("btnClearAll").addEventListener("click", () => {
+    if (countNoted() === 0) {
+      showToast("当前没有需要清空的批注");
+      return;
+    }
+    if (!window.confirm("确定清空所有 18 个节点的批注与选择吗？建议先导出 JSON 备份。")) return;
+    state.notes = {};
+    saveNotes();
+    renderNodes();
+    updateStatsUI();
+    showToast("已清空全部批注");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDrawer();
+  });
+
+  /* Boot */
+  initTheme();
+  renderCriticalGrid();
+  renderNodes();
+  updateStatsUI();
+  loadMermaidCdn();
+})();
+</script>
+</body>
+</html>

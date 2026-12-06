@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>无限天真 · 买家与志愿者同端 3 套设计方向对比研究台</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #E6EAF0;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+  }
+  button, a { touch-action: manipulation; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+  /* Sticky Studio Header */
+  .studio-bar {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line-strong);
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 20px 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .studio-brand { display: flex; flex-direction: column; gap: 2px; }
+  .studio-brand h1 { margin: 0; font-size: 17px; font-weight: 600; color: var(--brand); }
+  .studio-brand p { margin: 0; font-size: 12.5px; color: var(--ink-mid); }
+
+  .sync-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sync-lbl { font-size: 12px; font-weight: 600; color: var(--ink-mid); margin-right: 2px; }
+  .sync-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 36px; padding: 0 11px; border-radius: 9px; font-size: 12.5px; font-weight: 500;
+    font-family: inherit; cursor: pointer;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+  }
+  .sync-btn.active { background: var(--brand); border-color: var(--brand); color: #FFFFFF; font-weight: 600; }
+
+  .container {
+    max-width: 1320px; margin: 0 auto;
+    padding: 18px 20px calc(36px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 20px;
+  }
+
+  /* 3-Column Live Board */
+  .board-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; align-items: start;
+  }
+  .dir-col {
+    display: flex; flex-direction: column; gap: 12px; align-items: center; min-width: 0;
+  }
+  .dir-meta {
+    width: 100%; background: var(--card); border: 1px solid var(--line-strong); border-radius: 18px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+    box-shadow: 0 2px 10px rgba(17, 24, 39, 0.04);
+  }
+  .dir-meta-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dir-tag {
+    display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+    background: var(--brand-soft); color: var(--brand); font-size: 12px; font-weight: 600;
+  }
+  .dir-open-link {
+    display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 12px;
+    border-radius: 9px; background: var(--brand); color: #FFFFFF; text-decoration: none;
+    font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  }
+  .dir-name { margin: 0; font-size: 17px; font-weight: 600; color: var(--ink); }
+  .dir-thesis { margin: 0; font-size: 13.5px; color: var(--ink-mid); line-height: 1.5; }
+  .dir-bullets {
+    margin: 0; padding-left: 17px; font-size: 12.5px; color: var(--ink-mid); line-height: 1.55;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .dir-tradeoff {
+    font-size: 12px; color: var(--warn); background: var(--warn-soft);
+    padding: 7px 10px; border-radius: 9px; line-height: 1.45;
+  }
+
+  /* Live Phone Frame Wrapper */
+  .frame-shell {
+    width: 375px; max-width: 100%; height: 748px;
+    background: var(--bg); border-radius: 42px;
+    box-shadow: 0 0 0 7px #1E222B, 0 0 0 8.5px rgba(255, 255, 255, 0.18), 0 18px 44px rgba(17, 24, 39, 0.18);
+    overflow: hidden; position: relative;
+  }
+  .frame-shell iframe {
+    width: 100%; height: 100%; border: 0; display: block; background: var(--bg);
+  }
+
+  /* Comparison Matrix */
+  .matrix-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 18px;
+    padding: 18px; overflow: hidden; box-shadow: 0 2px 10px rgba(17, 24, 39, 0.04);
+  }
+  .matrix-title { margin: 0 0 12px; font-size: 17px; font-weight: 600; color: var(--brand); }
+  .matrix-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; min-width: 680px; font-size: 13.5px; }
+  th, td {
+    text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line);
+    vertical-align: top; line-height: 1.5;
+  }
+  th { background: var(--bg); color: var(--brand); font-weight: 600; }
+  td:first-child { font-weight: 600; color: var(--ink); width: 150px; }
+  tr:last-child td { border-bottom: none; }
+
+  .mobile-cta { display: none; }
+
+  /* Responsive: Tablet / Phone */
+  @media (max-width: 1180px) {
+    .board-grid { grid-template-columns: 1fr; max-width: 520px; margin: 0 auto; width: 100%; }
+    .frame-shell { display: none; }
+    .sync-bar { display: none; }
+    .mobile-cta {
+      display: flex; align-items: center; justify-content: center;
+      width: 100%; min-height: 48px; border-radius: 12px;
+      background: var(--brand); color: #FFFFFF; text-decoration: none;
+      font-size: 16px; font-weight: 600; margin-top: 4px;
+    }
+    .dir-open-link { display: none; }
+    .container { padding: 14px 14px calc(28px + env(safe-area-inset-bottom, 0px)); }
+    .matrix-card { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+  <header class="studio-bar">
+    <div class="studio-brand">
+      <h1>无限天真 · 买家与志愿者同端 3 套设计方向研究台</h1>
+      <p>同一微信小程序承载「逛手作 + 下单实况 + 粉丝双盲三档快审」，已同步 11-29 纯毛线直绣、仅露省份与工号及三档快审规范</p>
+    </div>
+    <div class="sync-bar" role="group" aria-label="同步切屏对比">
+      <span class="sync-lbl">三屏同步看：</span>
+      <button type="button" class="sync-btn active" onclick="syncAll('home', this)">1. 首页与入口</button>
+      <button type="button" class="sync-btn" onclick="syncAll('zero', this)">2. 无利润账本</button>
+      <button type="button" class="sync-btn" onclick="syncAll('detail', this)">3. 纯毛线直绣</button>
+      <button type="button" class="sync-btn" onclick="syncAll('order', this)">4. 实况与纪念卡</button>
+      <button type="button" class="sync-btn" onclick="syncAll('exam', this)">5. 5题找茬测验</button>
+      <button type="button" class="sync-btn" onclick="syncAll('review', this)">6. 三档快审台</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="board-grid">
+      <!-- Direction A -->
+      <article class="dir-col">
+        <div class="dir-meta">
+          <div class="dir-meta-top">
+            <span class="dir-tag">方向 A · 2底栏轻量合一</span>
+            <a class="dir-open-link" href="./buyer-direction-a-gallery.html">单独打开 ›</a>
+          </div>
+          <h2 class="dir-name">手作画廊 · 克制逛展流</h2>
+          <p class="dir-thesis">买手作像逛独立精选展，帮审照像随手点个赞。2 个一级底栏（市集 / 我的），志愿者收在顶栏胶囊与「我的」页内。</p>
+          <ul class="dir-bullets">
+            <li>首页：1 主角展卡 + 2 列画廊网格，低噪高呼吸感</li>
+            <li>账本：无利润专款以「纸质成本小票」呈现</li>
+            <li>审照：上下分屏大图翻面卡 + 三档快审按钮</li>
+          </ul>
+          <div class="dir-tradeoff">取舍：品牌质感最克制稳妥；志愿者入口较轻，需靠顶栏胶囊与等单场景引导转化。</div>
+          <a class="mobile-cta" href="./buyer-direction-a-gallery.html">手机全屏体验方向 A ›</a>
+        </div>
+        <div class="frame-shell">
+          <iframe id="frameA" title="方向 A 手作画廊交互预览" src="./buyer-direction-a-gallery.html?embed=1"></iframe>
+        </div>
+      </article>
+
+      <!-- Direction B -->
+      <article class="dir-col">
+        <div class="dir-meta">
+          <div class="dir-meta-top">
+            <span class="dir-tag">方向 B · 3底栏买审平权</span>
+            <a class="dir-open-link" href="./buyer-direction-b-community.html">单独打开 ›</a>
+          </div>
+          <h2 class="dir-name">市集共治 · 买审自循环</h2>
+          <p class="dir-thesis">买家就是品控官，买与审平权共存。3 个一级底栏（选购 / 帮把关 / 我的），订单等货页直接衔接「顺手帮把关」。</p>
+          <ul class="dir-bullets">
+            <li>首页：在线手艺人脉冲条 + 单列排单水位条 + 内联成本比例条</li>
+            <li>审照：<strong>正侧双图同屏并排对照</strong> + 点图放大 + 三档速审</li>
+            <li>闭环：等货转评委、审完可逛同款 SKU（严格双盲不露手艺人）</li>
+          </ul>
+          <div class="dir-tradeoff">取舍：直播间老粉社群转化志愿者效率最高；新客首屏需 1 秒理解「帮把关」含义。</div>
+          <a class="mobile-cta" href="./buyer-direction-b-community.html">手机全屏体验方向 B ›</a>
+        </div>
+        <div class="frame-shell">
+          <iframe id="frameB" title="方向 B 市集共治交互预览" src="./buyer-direction-b-community.html?embed=1"></iframe>
+        </div>
+      </article>
+
+      <!-- Direction C -->
+      <article class="dir-col">
+        <div class="dir-meta">
+          <div class="dir-meta-top">
+            <span class="dir-tag">方向 C · 顶栏双模式伴随</span>
+            <a class="dir-open-link" href="./buyer-direction-c-atelier.html">单独打开 ›</a>
+          </div>
+          <h2 class="dir-name">手账工坊 · 温暖伴随单流</h2>
+          <p class="dir-thesis">按当次打开意图顶栏一键切换「逛展柜 ⇄ 评委台」，各自独享零干扰纯画布，深度契合「少款单爆款 + 手作温度」。</p>
+          <ul class="dir-bullets">
+            <li>展柜：一屏一作品单爆款大卡 + 毛线色点 + 折页成本签</li>
+            <li>订单：<strong>可翻转正背双面「手作明信片」</strong>（仅省份+工号）</li>
+            <li>审照：<strong>景深叠卡堆叠</strong> + 卡内切换正侧 + 三档快审</li>
+          </ul>
+          <div class="dir-tradeoff">取舍：IP 故事感与晒单传播力最强；若未来扩到 20+ SKU，展柜需补品类筛查视图。</div>
+          <a class="mobile-cta" href="./buyer-direction-c-atelier.html">手机全屏体验方向 C ›</a>
+        </div>
+        <div class="frame-shell">
+          <iframe id="frameC" title="方向 C 手账工坊交互预览" src="./buyer-direction-c-atelier.html?embed=1"></iframe>
+        </div>
+      </article>
+    </section>
+
+    <section class="matrix-card">
+      <h2 class="matrix-title">关键设计轴线对比矩阵（供方向拍板）</h2>
+      <div class="matrix-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>决策轴线</th>
+              <th>方向 A · 手作画廊</th>
+              <th>方向 B · 市集共治</th>
+              <th>方向 C · 手账工坊</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>买家 + 评委同端架构</td>
+              <td>2 底栏（市集 / 我的），评委置顶栏胶囊与「我的」</td>
+              <td>3 底栏平权（选购 / 帮把关 / 我的），订单页直连帮审</td>
+              <td>顶栏双模式胶囊（逛展柜 ⇄ 评委台）+ 2 极简底栏</td>
+            </tr>
+            <tr>
+              <td>商品陈列密度</td>
+              <td>1 主角大卡 + 2 列画廊网格（中密度、偏精选展）</td>
+              <td>单列信息卡 + 排单进度条（高效率、偏实用透明）</td>
+              <td>一屏一作品大卡 + 缩略切换条（低密度、强 IP 单爆款）</td>
+            </tr>
+            <tr>
+              <td>无利润专款透明账本</td>
+              <td>详情页「纸质成本小票」逐项核对</td>
+              <td>首页内联展开 + 详情页可视化比例堆叠条</td>
+              <td>展卡附「透明成本折页签」就地翻开</td>
+            </tr>
+            <tr>
+              <td>双盲三档快审形态</td>
+              <td>大图单面翻看（正面 ⇄ 侧面），切完侧面再三档判定</td>
+              <td>正侧双图同屏并排对照，点任意图可放大检视</td>
+              <td>景深卡片堆叠，卡底胶囊切正侧，审完自然出卡</td>
+            </tr>
+            <tr>
+              <td>订单手作温度呈现</td>
+              <td>顶部暖纸纪念卡 + 4 步进度时间轴</td>
+              <td>纪念卡 + 时间轴 + 「等货顺手帮把关」联动卡</td>
+              <td>正背双面可翻转「手作明信片」+ 过验圆戳</td>
+            </tr>
+            <tr>
+              <td>共同坚守红线</td>
+              <td colspan="3">同端零跳外链 · 纯毛线直绣 1–3 位（无木牌辅料）+ 非默认不可退留痕 · 纪念卡仅露「省份 + 织女工号」· 禁织女互评 · 三档快审（很精致 / 合格可发 / 需返工 + 必选部位标签）· 定制单审照醒目核对直绣内容 · 全端零「零抽佣/公益/慈善」表述</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+<script>
+function syncAll(scenario, btn) {
+  document.querySelectorAll(".sync-btn").forEach((b) => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  ["frameA", "frameB", "frameC"].forEach((id) => {
+    const f = document.getElementById(id);
+    if (f && f.contentWindow) {
+      f.contentWindow.postMessage({ type: "SYNC_SCENARIO", scenario }, "*");
+    }
+  });
+}
+</script>
+</body>
+</html>

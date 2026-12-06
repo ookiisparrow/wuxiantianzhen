@@ -1,0 +1,1549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>无限天真 · 钱从哪里来？（绘本图解版）</title>
+  <style>
+    :root {
+      --paper: #fffbf2;
+      --paper-dot: #efe3cb;
+      --card: #ffffff;
+      --ink: #24304a;
+      --ink-soft: #53607c;
+      --ink-muted: #7c879f;
+      --line: #24304a;
+      --line-soft: #e6dcc8;
+      --coral: #e86f51;
+      --coral-soft: #fff0eb;
+      --amber: #f2a93b;
+      --amber-soft: #fff6e0;
+      --mint: #25967e;
+      --mint-soft: #e6f7f3;
+      --sky: #3d6cb9;
+      --sky-soft: #ebf2ff;
+      --rose: #d94a58;
+      --rose-soft: #fdecef;
+      --plum: #7a5ca8;
+      --plum-soft: #f2edfb;
+      --gold: #f5b82e;
+      --shadow-book: 0 7px 0 #e7dbc2, 0 14px 28px rgba(36, 48, 74, 0.08);
+      --shadow-sm: 0 4px 0 #e3d6bc;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--paper);
+      background-image: radial-gradient(var(--paper-dot) 1.3px, transparent 1.3px);
+      background-size: 22px 22px;
+      color: var(--ink);
+      font-family: "PingFang SC", "Hiragino Maru Gothic ProN", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      -webkit-text-size-adjust: 100%;
+      overflow-x: hidden;
+    }
+
+    a, button, summary {
+      touch-action: manipulation;
+      font-family: inherit;
+    }
+
+    .shell {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: calc(18px + env(safe-area-inset-top, 0px)) 16px calc(56px + env(safe-area-inset-bottom, 0px));
+    }
+
+    /* 顶部小返回条 */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .pill-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 44px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 2px solid var(--line);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+      box-shadow: 0 3px 0 #dfd3bc;
+      transition: transform 0.14s ease, background-color 0.14s ease;
+    }
+
+    .pill-link:hover {
+      transform: translateY(-1px);
+      background: var(--amber-soft);
+    }
+
+    .pill-link:active {
+      transform: translateY(1px);
+    }
+
+    .book-tag {
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--amber-soft);
+      border: 1.5px solid var(--amber);
+      color: #9e5d06;
+      font-size: 14px;
+      font-weight: 800;
+    }
+
+    /* 通用绘本大卡 */
+    .book-card {
+      background: var(--card);
+      border: 2.5px solid var(--line);
+      border-radius: 26px;
+      box-shadow: var(--shadow-book);
+      padding: 24px 24px 26px;
+      margin-bottom: 24px;
+    }
+
+    /* 封面主视觉 */
+    .hero-head {
+      text-align: center;
+      margin-bottom: 16px;
+    }
+
+    .hero-title {
+      margin: 0 0 8px;
+      font-size: clamp(26px, 5vw, 38px);
+      font-weight: 900;
+      line-height: 1.25;
+      letter-spacing: -0.01em;
+    }
+
+    .hero-sub {
+      margin: 0;
+      font-size: clamp(16px, 2.6vw, 19px);
+      font-weight: 700;
+      color: var(--ink-soft);
+    }
+
+    .hero-sub b {
+      color: var(--coral);
+      background: var(--coral-soft);
+      padding: 2px 8px;
+      border-radius: 8px;
+    }
+
+    /* 互动舞台 */
+    .stage-box {
+      background: linear-gradient(180deg, #fffdf8 0%, #f9f1df 100%);
+      border: 2.2px solid var(--line);
+      border-radius: 22px;
+      padding: 14px 14px 16px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .stage-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .stage-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 2px dashed var(--line-soft);
+    }
+
+    .stage-btn {
+      appearance: none;
+      min-height: 44px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      border: 2px solid var(--line);
+      background: var(--card);
+      color: var(--ink);
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 3px 0 #d8ccb4;
+      transition: transform 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+    }
+
+    .stage-btn:hover {
+      transform: translateY(-1px);
+      background: var(--amber-soft);
+    }
+
+    .stage-btn.active {
+      background: var(--ink);
+      color: #ffffff;
+      box-shadow: 0 3px 0 #0e1422;
+    }
+
+    .stage-bubble {
+      margin-top: 12px;
+      background: #ffffff;
+      border: 2px solid var(--line-soft);
+      border-radius: 16px;
+      padding: 12px 16px;
+      text-align: center;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    /* 过滤导航条 */
+    .filter-bar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 251, 242, 0.94);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      padding: 10px 0 12px;
+      margin-bottom: 16px;
+      border-bottom: 1.5px dashed var(--line-soft);
+    }
+
+    .filter-row {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 2px 2px 6px;
+      scrollbar-width: none;
+    }
+
+    .filter-row::-webkit-scrollbar {
+      display: none;
+    }
+
+    .filter-chip {
+      flex: 0 0 auto;
+      appearance: none;
+      min-height: 44px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: 2px solid var(--line);
+      background: var(--card);
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 3px 0 #dfd3bc;
+      transition: transform 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+      white-space: nowrap;
+    }
+
+    .filter-chip.active {
+      background: var(--ink);
+      color: #fff;
+      box-shadow: 0 3px 0 #0e1422;
+    }
+
+    /* 章节头 */
+    .chapter {
+      margin-bottom: 28px;
+    }
+
+    .chapter.hidden {
+      display: none;
+    }
+
+    .chapter-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 0 0 14px 4px;
+      flex-wrap: wrap;
+    }
+
+    .chapter-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 14px;
+      border: 2.2px solid var(--line);
+      font-size: 18px;
+      font-weight: 900;
+      color: #fff;
+      flex-shrink: 0;
+      box-shadow: 0 3px 0 rgba(36, 48, 74, 0.18);
+    }
+
+    .ch-coral .chapter-num { background: var(--coral); }
+    .ch-sky .chapter-num { background: var(--sky); }
+    .ch-mint .chapter-num { background: var(--mint); }
+    .ch-amber .chapter-num { background: var(--amber); color: var(--ink); }
+    .ch-plum .chapter-num { background: var(--plum); }
+
+    .chapter-title {
+      margin: 0;
+      font-size: clamp(20px, 3.6vw, 25px);
+      font-weight: 900;
+      line-height: 1.25;
+    }
+
+    .chapter-hint {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 800;
+      border: 1.5px solid var(--line-soft);
+      background: var(--card);
+      color: var(--ink-soft);
+    }
+
+    /* 插图卡片网格 */
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .pic-card {
+      background: var(--card);
+      border: 2.3px solid var(--line);
+      border-radius: 22px;
+      box-shadow: var(--shadow-sm);
+      padding: 16px 16px 18px;
+      display: flex;
+      flex-direction: column;
+      transition: transform 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .pic-card:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 7px 0 #dfd3bc, 0 12px 22px rgba(36, 48, 74, 0.08);
+    }
+
+    .pic-card.hidden {
+      display: none;
+    }
+
+    .pic-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .pic-no {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 30px;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 10px;
+      background: var(--ink);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 900;
+    }
+
+    .when-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 800;
+      border: 1.5px solid currentColor;
+    }
+
+    .when-now { color: var(--mint); background: var(--mint-soft); }
+    .when-mid { color: #b0670a; background: var(--amber-soft); }
+    .when-big { color: var(--plum); background: var(--plum-soft); }
+
+    .art-frame {
+      border-radius: 16px;
+      border: 2px solid var(--line-soft);
+      overflow: hidden;
+      margin-bottom: 12px;
+      background: #fffdf8;
+    }
+
+    .art-frame svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .pic-title {
+      margin: 0 0 6px;
+      font-size: 19px;
+      font-weight: 900;
+      line-height: 1.3;
+      color: var(--ink);
+    }
+
+    .pic-desc {
+      margin: 0 0 12px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink-soft);
+      flex: 1;
+    }
+
+    .pic-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1.5px dashed var(--line-soft);
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .who-tag {
+      color: var(--sky);
+      background: var(--sky-soft);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .status-tag {
+      color: var(--ink-muted);
+    }
+
+    /* 3 步成长阶梯 */
+    .stairs-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .stair-card {
+      border: 2.2px solid var(--line);
+      border-radius: 20px;
+      padding: 16px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .stair-1 { background: var(--mint-soft); }
+    .stair-2 { background: var(--amber-soft); }
+    .stair-3 { background: var(--plum-soft); }
+
+    .stair-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .stair-step {
+      font-size: 13px;
+      font-weight: 900;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #fff;
+      border: 1.8px solid var(--line);
+    }
+
+    .stair-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 900;
+    }
+
+    .stair-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .stair-chip {
+      background: #fff;
+      border: 1.6px solid var(--line);
+      border-radius: 12px;
+      padding: 6px 10px;
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    /* 红线禁止卡 */
+    .rule-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .rule-card {
+      background: var(--rose-soft);
+      border: 2.2px solid var(--rose);
+      border-radius: 20px;
+      padding: 16px 14px;
+      text-align: center;
+    }
+
+    .rule-card svg {
+      width: 100%;
+      max-width: 170px;
+      height: auto;
+      display: block;
+      margin: 0 auto 10px;
+    }
+
+    .rule-title {
+      margin: 0 0 6px;
+      font-size: 18px;
+      font-weight: 900;
+      color: #a6202e;
+    }
+
+    .rule-desc {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    /* 一句话口诀 */
+    .motto-box {
+      background: var(--ink);
+      color: #ffffff;
+      border-radius: 24px;
+      padding: 22px 22px;
+      text-align: center;
+      box-shadow: var(--shadow-book);
+      margin-bottom: 18px;
+    }
+
+    .motto-kicker {
+      display: inline-block;
+      background: var(--gold);
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 900;
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+
+    .motto-text {
+      margin: 0;
+      font-size: clamp(18px, 3.2vw, 22px);
+      font-weight: 800;
+      line-height: 1.5;
+    }
+
+    /* 可折叠大人对照卡 */
+    .adult-details {
+      background: var(--card);
+      border: 2px dashed var(--line-soft);
+      border-radius: 18px;
+      padding: 6px 16px;
+    }
+
+    .adult-details summary {
+      min-height: 46px;
+      display: flex;
+      align-items: center;
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--ink-soft);
+      cursor: pointer;
+      list-style: none;
+    }
+
+    .adult-details summary::before {
+      content: "▸";
+      margin-right: 8px;
+      transition: transform 0.16s ease;
+    }
+
+    .adult-details[open] summary::before {
+      transform: rotate(90deg);
+    }
+
+    .adult-list {
+      margin: 4px 0 14px;
+      padding-left: 20px;
+      font-size: 14px;
+      color: var(--ink-soft);
+    }
+
+    .adult-list li {
+      margin-bottom: 6px;
+    }
+
+    /* 柔和动画 */
+    @keyframes floatSoft {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-6px); }
+    }
+
+    @keyframes coinMoveA {
+      0% { transform: translate(0px, 0px); opacity: 0; }
+      15% { opacity: 1; }
+      85% { opacity: 1; }
+      100% { transform: translate(98px, 36px); opacity: 0; }
+    }
+
+    @keyframes coinMoveB {
+      0% { transform: translate(0px, 0px); opacity: 0; }
+      15% { opacity: 1; }
+      85% { opacity: 1; }
+      100% { transform: translate(-98px, 36px); opacity: 0; }
+    }
+
+    .anim-float { animation: floatSoft 2.8s ease-in-out infinite; }
+    .anim-coin-a { animation: coinMoveA 2.4s ease-in-out infinite; }
+    .anim-coin-b { animation: coinMoveB 2.6s ease-in-out infinite; }
+
+    /* 舞台模式切换显示 */
+    .scene-group { transition: opacity 0.2s ease; }
+    .mode-secret .scene-secret { opacity: 1; visibility: visible; pointer-events: auto; }
+    .mode-secret .scene-town { opacity: 0; visibility: hidden; pointer-events: none; }
+    .mode-town .scene-town { opacity: 1; visibility: visible; pointer-events: auto; }
+    .mode-town .scene-secret { opacity: 0; visibility: hidden; pointer-events: none; }
+
+    @media (max-width: 720px) {
+      .book-card { padding: 18px 14px 20px; border-radius: 22px; }
+      .card-grid { grid-template-columns: 1fr; }
+      .stairs-grid { grid-template-columns: 1fr; }
+      .rule-grid { grid-template-columns: 1fr; }
+      .stage-btn { width: 100%; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .anim-float, .anim-coin-a, .anim-coin-b { animation: none !important; }
+      html { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="top-bar">
+      <a class="pill-link" href="/">← 预览总目录</a>
+      <span class="book-tag">少字多图 · 1 分钟看懂版</span>
+    </header>
+
+    <!-- 封面 + 互动主舞台 -->
+    <section class="book-card">
+      <div class="hero-head">
+        <h1 class="hero-title">无限天真 · 钱从哪里来？</h1>
+        <p class="hero-sub">不坑织女阿姨，靠 <b>5 条路、13 个小钱包</b> 把钱稳稳赚回来</p>
+      </div>
+
+      <div class="stage-box mode-town" id="heroStage">
+        <svg class="stage-svg" viewBox="0 0 760 350" role="img" aria-label="毛线小镇五条赚钱路与透明交朋友秘密图解">
+          <rect x="0" y="0" width="760" height="350" rx="16" fill="#fffdf8" />
+
+          <!-- 场景 1：毛线小镇 5 条赚钱路总览 -->
+          <g class="scene-group scene-town">
+            <!-- 连接虚线 -->
+            <path d="M 155 108 Q 250 130 330 165" fill="none" stroke="#e86f51" stroke-width="4" stroke-dasharray="8 7" stroke-linecap="round" />
+            <path d="M 605 108 Q 510 130 430 165" fill="none" stroke="#3d6cb9" stroke-width="4" stroke-dasharray="8 7" stroke-linecap="round" />
+            <path d="M 145 256 Q 245 235 330 198" fill="none" stroke="#25967e" stroke-width="4" stroke-dasharray="8 7" stroke-linecap="round" />
+            <path d="M 615 256 Q 515 235 430 198" fill="none" stroke="#f2a93b" stroke-width="4" stroke-dasharray="8 7" stroke-linecap="round" />
+            <path d="M 380 288 L 380 232" fill="none" stroke="#7a5ca8" stroke-width="4" stroke-dasharray="8 7" stroke-linecap="round" />
+
+            <!-- 中央小猪存钱罐（小镇金库） -->
+            <g transform="translate(310, 118)">
+              <g class="anim-float">
+                <rect x="0" y="0" width="140" height="114" rx="28" fill="#fff6e0" stroke="#24304a" stroke-width="3" />
+                <!-- 存钱罐小猪 -->
+                <ellipse cx="70" cy="54" rx="34" ry="26" fill="#ffcfbf" stroke="#24304a" stroke-width="2.6" />
+                <circle cx="54" cy="34" r="8" fill="#ffcfbf" stroke="#24304a" stroke-width="2.4" />
+                <circle cx="86" cy="34" r="8" fill="#ffcfbf" stroke="#24304a" stroke-width="2.4" />
+                <ellipse cx="70" cy="58" rx="11" ry="8" fill="#f79f8b" stroke="#24304a" stroke-width="2.2" />
+                <circle cx="66" cy="58" r="1.8" fill="#24304a" />
+                <circle cx="74" cy="58" r="1.8" fill="#24304a" />
+                <circle cx="57" cy="48" r="2.6" fill="#24304a" />
+                <circle cx="83" cy="48" r="2.6" fill="#24304a" />
+                <!-- 投币口 + 金币 -->
+                <rect x="61" y="29" width="18" height="4" rx="2" fill="#24304a" />
+                <circle cx="70" cy="18" r="9" fill="#f5b82e" stroke="#24304a" stroke-width="2.2" />
+                <text x="70" y="22" text-anchor="middle" font-size="11" font-weight="900" fill="#24304a">¥</text>
+                <text x="70" y="99" text-anchor="middle" font-size="15" font-weight="900" fill="#24304a">无限天真金库</text>
+              </g>
+            </g>
+
+            <!-- 1号站：左上 开店卖货 -->
+            <g transform="translate(26, 26)">
+              <rect x="0" y="0" width="170" height="92" rx="18" fill="#fff0eb" stroke="#24304a" stroke-width="2.6" />
+              <rect x="14" y="18" width="46" height="42" rx="10" fill="#e86f51" stroke="#24304a" stroke-width="2.4" />
+              <path d="M 12 24 L 62 24 L 56 14 L 18 14 Z" fill="#fff6e0" stroke="#24304a" stroke-width="2.2" />
+              <rect x="28" y="34" width="18" height="26" rx="4" fill="#fff" stroke="#24304a" stroke-width="2" />
+              <text x="114" y="38" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">1. 开店卖货</text>
+              <text x="114" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">日用品 · 换装</text>
+              <text x="114" y="78" text-anchor="middle" font-size="13" font-weight="700" fill="#e86f51">绣名字 · 现货</text>
+            </g>
+
+            <!-- 2号站：右上 帮别人做 -->
+            <g transform="translate(564, 26)">
+              <rect x="0" y="0" width="170" height="92" rx="18" fill="#ebf2ff" stroke="#24304a" stroke-width="2.6" />
+              <rect x="14" y="18" width="46" height="46" rx="12" fill="#3d6cb9" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="37" cy="34" r="9" fill="#ffe1d6" stroke="#24304a" stroke-width="2" />
+              <path d="M 24 56 Q 37 45 50 56" fill="#fff" stroke="#24304a" stroke-width="2" />
+              <text x="114" y="38" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">2. 帮别人做</text>
+              <text x="114" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">网红爆款代工</text>
+              <text x="114" y="78" text-anchor="middle" font-size="13" font-weight="700" fill="#3d6cb9">公司景区礼物</text>
+            </g>
+
+            <!-- 3号站：左下 卖给爱钩的人 -->
+            <g transform="translate(26, 224)">
+              <rect x="0" y="0" width="170" height="92" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="2.6" />
+              <circle cx="37" cy="44" r="22" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+              <path d="M 22 36 Q 37 48 52 34 M 21 50 Q 37 60 53 46" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" />
+              <text x="114" y="38" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">3. 自己动手</text>
+              <text x="114" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">毛线材料包</text>
+              <text x="114" y="78" text-anchor="middle" font-size="13" font-weight="700" fill="#25967e">跟着钩图纸</text>
+            </g>
+
+            <!-- 4号站：右下 团购省钱 -->
+            <g transform="translate(564, 224)">
+              <rect x="0" y="0" width="170" height="92" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="2.6" />
+              <rect x="14" y="24" width="44" height="36" rx="8" fill="#f2a93b" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="24" cy="64" r="6" fill="#24304a" />
+              <circle cx="48" cy="64" r="6" fill="#24304a" />
+              <text x="114" y="38" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">4. 买多省钱</text>
+              <text x="114" y="60" text-anchor="middle" font-size="13" font-weight="700" fill="#53607c">团购 12 色线</text>
+              <text x="114" y="78" text-anchor="middle" font-size="13" font-weight="700" fill="#b0670a">快递越寄越省</text>
+            </g>
+
+            <!-- 5号站：正下 爆款变大 -->
+            <g transform="translate(278, 266)">
+              <rect x="0" y="0" width="204" height="68" rx="18" fill="#f2edfb" stroke="#24304a" stroke-width="2.6" />
+              <circle cx="34" cy="34" r="18" fill="#7a5ca8" stroke="#24304a" stroke-width="2.2" />
+              <text x="34" y="40" text-anchor="middle" font-size="16" font-weight="900" fill="#fff">★</text>
+              <text x="124" y="30" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">5. 小偶变大</text>
+              <text x="124" y="52" text-anchor="middle" font-size="13" font-weight="700" fill="#7a5ca8">印周边 · 每月小惊喜</text>
+            </g>
+
+            <!-- 流动小金币（置顶层不被卡片边角遮挡） -->
+            <g transform="translate(204, 122)">
+              <g class="anim-coin-a">
+                <circle cx="0" cy="0" r="11" fill="#f5b82e" stroke="#24304a" stroke-width="2.4" />
+                <text x="0" y="5" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">¥</text>
+              </g>
+            </g>
+            <g transform="translate(556, 122)">
+              <g class="anim-coin-b">
+                <circle cx="0" cy="0" r="11" fill="#f5b82e" stroke="#24304a" stroke-width="2.4" />
+                <text x="0" y="5" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">¥</text>
+              </g>
+            </g>
+          </g>
+
+          <!-- 场景 2：为什么「不赚钱的透明款」反而最能帮我们赚钱？ -->
+          <g class="scene-group scene-secret">
+            <!-- 步骤 1：透明交朋友款 -->
+            <g transform="translate(28, 70)">
+              <rect x="0" y="0" width="194" height="210" rx="20" fill="#e6f7f3" stroke="#24304a" stroke-width="2.8" />
+              <text x="97" y="34" text-anchor="middle" font-size="16" font-weight="900" fill="#25967e">① 交朋友透明款</text>
+              <!-- 小玩偶 + 透明账单 -->
+              <circle cx="64" cy="100" r="24" fill="#ffe1d6" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="56" cy="96" r="2.8" fill="#24304a" />
+              <circle cx="72" cy="96" r="2.8" fill="#24304a" />
+              <path d="M 58 106 Q 64 112 70 106" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              <rect x="102" y="66" width="72" height="72" rx="10" fill="#ffffff" stroke="#24304a" stroke-width="2.4" />
+              <line x1="114" y1="86" x2="162" y2="86" stroke="#25967e" stroke-width="4" stroke-linecap="round" />
+              <line x1="114" y1="102" x2="152" y2="102" stroke="#53607c" stroke-width="3.5" stroke-linecap="round" />
+              <line x1="114" y1="118" x2="158" y2="118" stroke="#f2a93b" stroke-width="3.5" stroke-linecap="round" />
+              <rect x="20" y="156" width="154" height="36" rx="12" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+              <text x="97" y="179" text-anchor="middle" font-size="14" font-weight="900" fill="#24304a">账单摊开 · 不赚差价</text>
+            </g>
+
+            <!-- 箭头 1 -->
+            <path d="M 232 175 L 274 175" stroke="#24304a" stroke-width="4" stroke-linecap="round" />
+            <polygon points="274,166 288,175 274,184" fill="#24304a" />
+
+            <!-- 步骤 2：大家超信任 -->
+            <g transform="translate(294, 70)">
+              <rect x="0" y="0" width="174" height="210" rx="20" fill="#fff0eb" stroke="#24304a" stroke-width="2.8" />
+              <text x="87" y="34" text-anchor="middle" font-size="16" font-weight="900" fill="#e86f51">② 大家超信任</text>
+              <!-- 三颗爱心 + 笑脸 -->
+              <circle cx="87" cy="106" r="34" fill="#ffffff" stroke="#24304a" stroke-width="2.6" />
+              <circle cx="75" cy="100" r="3.2" fill="#24304a" />
+              <circle cx="99" cy="100" r="3.2" fill="#24304a" />
+              <path d="M 75 114 Q 87 125 99 114" fill="none" stroke="#e86f51" stroke-width="3" stroke-linecap="round" />
+              <circle cx="48" cy="70" r="14" fill="#fdecef" stroke="#d94a58" stroke-width="2.2" />
+              <text x="48" y="76" text-anchor="middle" font-size="15" fill="#d94a58">♥</text>
+              <circle cx="128" cy="74" r="12" fill="#fdecef" stroke="#d94a58" stroke-width="2.2" />
+              <text x="128" y="79" text-anchor="middle" font-size="13" fill="#d94a58">♥</text>
+              <rect x="18" y="156" width="138" height="36" rx="12" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+              <text x="87" y="179" text-anchor="middle" font-size="14" font-weight="900" fill="#24304a">天天来看直播！</text>
+            </g>
+
+            <!-- 箭头 2 -->
+            <path d="M 478 175 L 520 175" stroke="#24304a" stroke-width="4" stroke-linecap="round" />
+            <polygon points="520,166 534,175 520,184" fill="#24304a" />
+
+            <!-- 步骤 3：顺手买赚钱货 -->
+            <g transform="translate(540, 70)">
+              <rect x="0" y="0" width="192" height="210" rx="20" fill="#fff6e0" stroke="#24304a" stroke-width="2.8" />
+              <text x="96" y="34" text-anchor="middle" font-size="16" font-weight="900" fill="#b0670a">③ 顺手买其他好货</text>
+              <!-- 纸巾盒 + 礼盒 + 金币 -->
+              <rect x="26" y="76" width="56" height="44" rx="10" fill="#ebf2ff" stroke="#24304a" stroke-width="2.4" />
+              <path d="M 42 76 Q 54 54 66 76" fill="#ffffff" stroke="#24304a" stroke-width="2.2" />
+              <text x="54" y="103" text-anchor="middle" font-size="13" font-weight="900" fill="#3d6cb9">纸巾</text>
+              <rect x="104" y="74" width="58" height="46" rx="10" fill="#ffcfbf" stroke="#24304a" stroke-width="2.4" />
+              <line x1="133" y1="74" x2="133" y2="120" stroke="#e86f51" stroke-width="5" />
+              <line x1="104" y1="97" x2="162" y2="97" stroke="#e86f51" stroke-width="5" />
+              <circle cx="95" cy="136" r="14" fill="#f5b82e" stroke="#24304a" stroke-width="2.4" />
+              <text x="95" y="142" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">¥</text>
+              <rect x="18" y="156" width="156" height="36" rx="12" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+              <text x="96" y="179" text-anchor="middle" font-size="14" font-weight="900" fill="#24304a">堂堂正正把钱赚！</text>
+            </g>
+          </g>
+        </svg>
+
+        <div class="stage-tabs">
+          <button class="stage-btn active" id="btnTown" type="button">看全景：5 条赚钱路</button>
+          <button class="stage-btn" id="btnSecret" type="button">看秘密：透明款怎么帮赚钱？</button>
+        </div>
+        <div class="stage-bubble" id="stageBubble">
+          小镇不用租大仓库，全国各地的阿姨在家钩好直寄买家，5 条路一起往金库里装钱！
+        </div>
+      </div>
+    </section>
+
+    <!-- 筛选条 -->
+    <nav class="filter-bar" aria-label="按时间筛选赚钱点">
+      <div class="filter-row">
+        <button class="filter-chip active" data-filter="all" type="button">全部 13 个钱包</button>
+        <button class="filter-chip" data-filter="now" type="button">🌱 现在就能赚 (3)</button>
+        <button class="filter-chip" data-filter="mid" type="button">🌿 人多一点赚 (5)</button>
+        <button class="filter-chip" data-filter="big" type="button">🌳 长大以后赚 (5)</button>
+      </div>
+    </nav>
+
+    <!-- 第 1 站：开店卖货赚 -->
+    <section class="chapter ch-coral" data-chapter>
+      <div class="chapter-head">
+        <span class="chapter-num">1</span>
+        <h2 class="chapter-title">开店卖货赚</h2>
+        <span class="chapter-hint">最快拿到现金</span>
+      </div>
+
+      <div class="card-grid">
+        <!-- 01 卖日用品 -->
+        <article class="pic-card" data-stage="now">
+          <div class="pic-top">
+            <span class="pic-no">01</span>
+            <span class="when-pill when-now">🌱 现在就能赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="直播间卖纸巾和洗衣液">
+              <rect width="360" height="185" fill="#fff8f5" />
+              <!-- 手机直播框 -->
+              <rect x="26" y="20" width="96" height="145" rx="18" fill="#ffffff" stroke="#24304a" stroke-width="2.6" />
+              <rect x="36" y="34" width="76" height="98" rx="10" fill="#fdecef" stroke="#24304a" stroke-width="2" />
+              <rect x="44" y="42" width="38" height="18" rx="9" fill="#d94a58" />
+              <text x="63" y="55" text-anchor="middle" font-size="10" font-weight="900" fill="#fff">LIVE</text>
+              <circle cx="74" cy="92" r="20" fill="#ffe1d6" stroke="#24304a" stroke-width="2.2" />
+              <circle cx="67" cy="89" r="2.4" fill="#24304a" />
+              <circle cx="81" cy="89" r="2.4" fill="#24304a" />
+              <path d="M 68 98 Q 74 103 80 98" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              <!-- 箭头 -->
+              <path d="M 134 92 L 166 92" stroke="#e86f51" stroke-width="4" stroke-linecap="round" />
+              <polygon points="164,84 176,92 164,100" fill="#e86f51" />
+              <!-- 抽纸盒 -->
+              <rect x="188" y="96" width="70" height="48" rx="10" fill="#ebf2ff" stroke="#24304a" stroke-width="2.6" />
+              <path d="M 206 96 Q 223 66 240 96" fill="#ffffff" stroke="#24304a" stroke-width="2.4" />
+              <text x="223" y="126" text-anchor="middle" font-size="14" font-weight="900" fill="#3d6cb9">抽纸</text>
+              <!-- 洗衣液瓶 -->
+              <rect x="272" y="68" width="54" height="76" rx="14" fill="#e6f7f3" stroke="#24304a" stroke-width="2.6" />
+              <rect x="288" y="50" width="22" height="18" rx="5" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+              <path d="M 326 84 C 340 84 340 116 326 116" fill="none" stroke="#24304a" stroke-width="3" />
+              <text x="299" y="114" text-anchor="middle" font-size="13" font-weight="900" fill="#25967e">洗衣液</text>
+              <!-- 小金币 -->
+              <circle cx="256" cy="46" r="14" fill="#f5b82e" stroke="#24304a" stroke-width="2.4" />
+              <text x="256" y="52" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">¥</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">顺手卖日用好东西</h3>
+          <p class="pic-desc">透明小偶交朋友，大家信得过，顺手买走天天用的纸巾和洗衣液。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚买家日常的钱</span>
+            <span class="status-tag">已定主收入</span>
+          </div>
+        </article>
+
+        <!-- 02 常规款 + 换新衣 -->
+        <article class="pic-card" data-stage="now">
+          <div class="pic-top">
+            <span class="pic-no">02</span>
+            <span class="when-pill when-now">🌱 现在就能赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="三只戴不同帽子的小玩偶排队">
+              <rect width="360" height="185" fill="#fffdf6" />
+              <!-- 货架木板 -->
+              <rect x="26" y="142" width="308" height="14" rx="7" fill="#f2a93b" stroke="#24304a" stroke-width="2.4" />
+              <!-- 小偶 1：小红帽 -->
+              <g transform="translate(52, 46)">
+                <rect x="14" y="54" width="44" height="42" rx="16" fill="#ffcfbf" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="36" cy="38" r="24" fill="#ffe9dc" stroke="#24304a" stroke-width="2.5" />
+                <path d="M 14 28 Q 36 -2 58 28 Z" fill="#e86f51" stroke="#24304a" stroke-width="2.4" />
+                <circle cx="28" cy="38" r="2.6" fill="#24304a" />
+                <circle cx="44" cy="38" r="2.6" fill="#24304a" />
+                <path d="M 31 46 Q 36 50 41 46" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+              <!-- 小偶 2：小青蛙帽 -->
+              <g transform="translate(144, 46)">
+                <rect x="14" y="54" width="44" height="42" rx="16" fill="#c9efe4" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="36" cy="38" r="24" fill="#ffe9dc" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="20" cy="16" r="8" fill="#25967e" stroke="#24304a" stroke-width="2.2" />
+                <circle cx="52" cy="16" r="8" fill="#25967e" stroke="#24304a" stroke-width="2.2" />
+                <path d="M 13 28 Q 36 8 59 28 Z" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+                <circle cx="28" cy="38" r="2.6" fill="#24304a" />
+                <circle cx="44" cy="38" r="2.6" fill="#24304a" />
+                <path d="M 31 46 Q 36 50 41 46" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+              <!-- 小偶 3：小皇冠 -->
+              <g transform="translate(236, 46)">
+                <rect x="14" y="54" width="44" height="42" rx="16" fill="#e4dbf8" stroke="#24304a" stroke-width="2.5" />
+                <circle cx="36" cy="38" r="24" fill="#ffe9dc" stroke="#24304a" stroke-width="2.5" />
+                <polygon points="20,20 26,4 36,16 46,4 52,20" fill="#f5b82e" stroke="#24304a" stroke-width="2.3" stroke-linejoin="round" />
+                <circle cx="28" cy="38" r="2.6" fill="#24304a" />
+                <circle cx="44" cy="38" r="2.6" fill="#24304a" />
+                <path d="M 31 46 Q 36 50 41 46" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+              <rect x="116" y="14" width="128" height="24" rx="12" fill="#fff0eb" stroke="#e86f51" stroke-width="1.8" />
+              <text x="180" y="30" text-anchor="middle" font-size="12" font-weight="900" fill="#e86f51">想把一整套全集齐！</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">给小偶换新衣服卖系列</h3>
+          <p class="pic-desc">除了透明款，常规小偶正常赚毛利；换顶帽子、换件裙子，大家爱集齐一套。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚喜欢收藏的钱</span>
+            <span class="status-tag">已放开常规毛利</span>
+          </div>
+        </article>
+
+        <!-- 03 加几针绣名字 -->
+        <article class="pic-card" data-stage="mid">
+          <div class="pic-top">
+            <span class="pic-no">03</span>
+            <span class="when-pill when-mid">🌿 人多一点赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="在小玩偶肚子上绣字母和爱心">
+              <rect width="360" height="185" fill="#fff9fb" />
+              <!-- 放大版玩偶肚子 -->
+              <circle cx="132" cy="96" r="64" fill="#ffe1d6" stroke="#24304a" stroke-width="2.8" />
+              <rect x="86" y="72" width="92" height="48" rx="14" fill="#ffffff" stroke="#e86f51" stroke-width="2.4" stroke-dasharray="6 4" />
+              <text x="132" y="104" text-anchor="middle" font-size="24" font-weight="900" fill="#e86f51">A ♥ B</text>
+              <!-- 毛线针 -->
+              <line x1="176" y1="68" x2="226" y2="30" stroke="#24304a" stroke-width="4" stroke-linecap="round" />
+              <path d="M 224 32 Q 250 18 242 54 Q 236 80 262 84" fill="none" stroke="#e86f51" stroke-width="3.2" stroke-linecap="round" />
+              <!-- 右侧标签 -->
+              <rect x="218" y="96" width="122" height="32" rx="16" fill="#fff6e0" stroke="#24304a" stroke-width="2.2" />
+              <text x="279" y="117" text-anchor="middle" font-size="13" font-weight="900" fill="#b0670a">+20元 绣字费</text>
+              <rect x="218" y="138" width="122" height="30" rx="15" fill="#e6f7f3" stroke="#25967e" stroke-width="2" />
+              <text x="279" y="158" text-anchor="middle" font-size="12" font-weight="900" fill="#25967e">定制不怕随便退</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">多绣 3 个字，多赚一笔礼钱</h3>
+          <p class="pic-desc">用现成毛线绣名字缩写，送礼超特别；多收的钱阿姨分一份、平台留一份。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚送礼与定制的钱</span>
+            <span class="status-tag">已留接口</span>
+          </div>
+        </article>
+
+        <!-- 04 精装款与现货 -->
+        <article class="pic-card" data-stage="mid">
+          <div class="pic-top">
+            <span class="pic-no">04</span>
+            <span class="when-pill when-mid">🌿 人多一点赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="皇冠精装礼盒与闪电现货包裹">
+              <rect width="360" height="185" fill="#f7fbff" />
+              <!-- 左：精装版 -->
+              <rect x="24" y="34" width="144" height="122" rx="18" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+              <polygon points="74,66 82,46 96,60 110,46 118,66" fill="#f5b82e" stroke="#24304a" stroke-width="2.4" stroke-linejoin="round" />
+              <circle cx="96" cy="96" r="24" fill="#ffe1d6" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="88" cy="94" r="2.5" fill="#24304a" />
+              <circle cx="104" cy="94" r="2.5" fill="#24304a" />
+              <path d="M 90 103 Q 96 108 102 103" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              <text x="96" y="142" text-anchor="middle" font-size="14" font-weight="900" fill="#b0670a">顶尖手艺精装版</text>
+              <!-- 右：现货快发 -->
+              <rect x="192" y="34" width="144" height="122" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="2.5" />
+              <rect x="234" y="64" width="60" height="48" rx="10" fill="#f2a93b" stroke="#24304a" stroke-width="2.5" />
+              <line x1="234" y1="88" x2="294" y2="88" stroke="#24304a" stroke-width="2.4" />
+              <line x1="264" y1="64" x2="264" y2="112" stroke="#24304a" stroke-width="2.4" />
+              <polygon points="300,44 282,72 296,72 286,96 312,64 297,64" fill="#e86f51" stroke="#24304a" stroke-width="2" stroke-linejoin="round" />
+              <text x="264" y="142" text-anchor="middle" font-size="14" font-weight="900" fill="#25967e">不用等 · 48小时发</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">手艺顶好款 &amp; 现成快发</h3>
+          <p class="pic-desc">把最精致的作品卖高一档价；家里已钩好的现货马上能发，专接急着送礼的单。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚挑品质与赶时间的钱</span>
+            <span class="status-tag">可新增玩法</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第 2 站：帮别人把货做出来 -->
+    <section class="chapter ch-sky" data-chapter>
+      <div class="chapter-head">
+        <span class="chapter-num">2</span>
+        <h2 class="chapter-title">帮别人把货做出来</h2>
+        <span class="chapter-hint">长大后赚大钱</span>
+      </div>
+
+      <div class="card-grid">
+        <!-- 05 帮网红姐姐做爆款 -->
+        <article class="pic-card" data-stage="big">
+          <div class="pic-top">
+            <span class="pic-no">05</span>
+            <span class="when-pill when-big">🌳 长大以后赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="网红视频爆火交给阿姨们一起做">
+              <rect width="360" height="185" fill="#f5f9ff" />
+              <!-- 左：爆火博主 -->
+              <rect x="22" y="26" width="112" height="132" rx="18" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="78" cy="70" r="24" fill="#ffe1d6" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="70" cy="68" r="2.6" fill="#24304a" />
+              <circle cx="86" cy="68" r="2.6" fill="#24304a" />
+              <path d="M 72 78 Q 78 83 84 78" fill="none" stroke="#24304a" stroke-width="2.2" stroke-linecap="round" />
+              <rect x="34" y="106" width="88" height="24" rx="12" fill="#fdecef" stroke="#d94a58" stroke-width="1.8" />
+              <text x="78" y="122" text-anchor="middle" font-size="12" font-weight="900" fill="#d94a58">♥ 10万赞爆了!</text>
+              <text x="78" y="148" text-anchor="middle" font-size="12" font-weight="800" fill="#53607c">一双手钩不完</text>
+              <!-- 箭头 -->
+              <path d="M 142 92 L 182 92" stroke="#3d6cb9" stroke-width="4" stroke-linecap="round" />
+              <polygon points="180,84 192,92 180,100" fill="#3d6cb9" />
+              <!-- 右：云端阿姨小队 -->
+              <rect x="200" y="26" width="138" height="132" rx="18" fill="#ebf2ff" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="242" cy="72" r="18" fill="#ffcfbf" stroke="#24304a" stroke-width="2.2" />
+              <circle cx="296" cy="72" r="18" fill="#fff6e0" stroke="#24304a" stroke-width="2.2" />
+              <circle cx="269" cy="108" r="18" fill="#c9efe4" stroke="#24304a" stroke-width="2.2" />
+              <text x="242" y="77" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">姨</text>
+              <text x="296" y="77" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">姨</text>
+              <text x="269" y="113" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">姨</text>
+              <text x="269" y="146" text-anchor="middle" font-size="13" font-weight="900" fill="#3d6cb9">大家一起做 · 分成</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">帮网红姐姐把爆款做出来</h3>
+          <p class="pic-desc">手工博主视频火了做不过来，我们包办毛线、品控和发货，每卖一只收服务费。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚帮博主代工的钱</span>
+            <span class="status-tag">已留博主接口</span>
+          </div>
+        </article>
+
+        <!-- 06 帮公司和景区做礼物 -->
+        <article class="pic-card" data-stage="big">
+          <div class="pic-top">
+            <span class="pic-no">06</span>
+            <span class="when-pill when-big">🌳 长大以后赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="公司大楼和旅游景区定制大礼盒">
+              <rect width="360" height="185" fill="#f6faff" />
+              <!-- 左：写字楼 + 景区小山 -->
+              <rect x="28" y="42" width="56" height="106" rx="8" fill="#d9e7ff" stroke="#24304a" stroke-width="2.5" />
+              <rect x="40" y="56" width="12" height="12" rx="2" fill="#fff" stroke="#24304a" stroke-width="1.8" />
+              <rect x="60" y="56" width="12" height="12" rx="2" fill="#fff" stroke="#24304a" stroke-width="1.8" />
+              <rect x="40" y="78" width="12" height="12" rx="2" fill="#fff" stroke="#24304a" stroke-width="1.8" />
+              <rect x="60" y="78" width="12" height="12" rx="2" fill="#fff" stroke="#24304a" stroke-width="1.8" />
+              <polygon points="86,148 122,78 158,148" fill="#c9efe4" stroke="#24304a" stroke-width="2.5" stroke-linejoin="round" />
+              <text x="92" y="169" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">公司 · 景区</text>
+              <!-- 箭头 -->
+              <path d="M 166 96 L 198 96" stroke="#3d6cb9" stroke-width="4" stroke-linecap="round" />
+              <polygon points="196,88 208,96 196,104" fill="#3d6cb9" />
+              <!-- 右：成箱大礼盒 -->
+              <rect x="218" y="48" width="114" height="96" rx="16" fill="#fff6e0" stroke="#24304a" stroke-width="2.6" />
+              <line x1="275" y1="48" x2="275" y2="144" stroke="#e86f51" stroke-width="8" />
+              <line x1="218" y1="96" x2="332" y2="96" stroke="#e86f51" stroke-width="8" />
+              <rect x="234" y="24" width="82" height="26" rx="13" fill="#3d6cb9" stroke="#24304a" stroke-width="2.2" />
+              <text x="275" y="42" text-anchor="middle" font-size="13" font-weight="900" fill="#ffffff">一次订 500 只</text>
+              <text x="275" y="169" text-anchor="middle" font-size="13" font-weight="900" fill="#b0670a">不退货 · 淡季喂饱阿姨</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">帮公司和景区做纪念礼物</h3>
+          <p class="pic-desc">景区挂件、公司周年礼只要几百只真手工，大厂不接我们接，大单超稳不退货。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚大客户批量单</span>
+            <span class="status-tag">升公司后可开票</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第 3 站：卖给爱自己动手的人 -->
+    <section class="chapter ch-mint" data-chapter>
+      <div class="chapter-head">
+        <span class="chapter-num">3</span>
+        <h2 class="chapter-title">卖给爱自己动手的人</h2>
+        <span class="chapter-hint">不占阿姨时间 · 毛利高</span>
+      </div>
+
+      <div class="card-grid">
+        <!-- 07 DIY 毛线材料包 + 跟着钩 -->
+        <article class="pic-card" data-stage="mid">
+          <div class="pic-top">
+            <span class="pic-no">07</span>
+            <span class="when-pill when-mid">🌿 人多一点赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="彩色毛线袋加手机歌词式跟着钩图纸">
+              <rect width="360" height="185" fill="#f3fcf9" />
+              <!-- 左：毛线材料袋 -->
+              <rect x="30" y="44" width="118" height="114" rx="18" fill="#ffffff" stroke="#24304a" stroke-width="2.6" />
+              <path d="M 56 44 Q 89 16 122 44" fill="none" stroke="#24304a" stroke-width="3" />
+              <circle cx="66" cy="96" r="20" fill="#e86f51" stroke="#24304a" stroke-width="2.2" />
+              <path d="M 52 92 Q 66 102 80 90 M 54 103 Q 66 111 78 101" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" />
+              <circle cx="106" cy="96" r="20" fill="#f2a93b" stroke="#24304a" stroke-width="2.2" />
+              <path d="M 92 92 Q 106 102 120 90 M 94 103 Q 106 111 118 101" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" />
+              <circle cx="86" cy="122" r="20" fill="#25967e" stroke="#24304a" stroke-width="2.2" />
+              <path d="M 72 118 Q 86 128 100 116 M 74 129 Q 86 137 98 127" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" />
+              <text x="89" y="68" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">配好毛线包</text>
+              <!-- 加号 -->
+              <circle cx="178" cy="100" r="16" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+              <text x="178" y="106" text-anchor="middle" font-size="20" font-weight="900" fill="#ffffff">+</text>
+              <!-- 右：歌词式跟着钩手机 -->
+              <rect x="214" y="22" width="114" height="142" rx="18" fill="#24304a" stroke="#24304a" stroke-width="2.6" />
+              <rect x="224" y="36" width="94" height="114" rx="10" fill="#1b2438" />
+              <text x="271" y="62" text-anchor="middle" font-size="11" font-weight="700" fill="#7c879f">第 2 圈 12 针</text>
+              <rect x="230" y="72" width="82" height="32" rx="8" fill="#f5b82e" />
+              <text x="271" y="93" text-anchor="middle" font-size="14" font-weight="900" fill="#24304a">第 3 圈 18 针</text>
+              <text x="271" y="124" text-anchor="middle" font-size="11" font-weight="700" fill="#7c879f">第 4 圈 24 针</text>
+              <text x="271" y="144" text-anchor="middle" font-size="10" font-weight="800" fill="#4dc489">不抢听书 · 屏幕常亮</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">卖毛线包 + 跟着钩图纸</h3>
+          <p class="pic-desc">拿老款或教学款配好毛线，加会亮屏的跟着钩图纸，卖给爱自己动手的粉丝。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚手工爱好者的钱</span>
+            <span class="status-tag">超级大增量</span>
+          </div>
+        </article>
+
+        <!-- 08 帮画图纸 + 精品教程 -->
+        <article class="pic-card" data-stage="mid">
+          <div class="pic-top">
+            <span class="pic-no">08</span>
+            <span class="when-pill when-mid">🌿 人多一点赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="画笔整理图纸与教学播放按钮">
+              <rect width="360" height="185" fill="#f6fcfb" />
+              <!-- 左：笔记本画图纸 -->
+              <rect x="34" y="28" width="124" height="130" rx="16" fill="#ffffff" stroke="#24304a" stroke-width="2.5" />
+              <rect x="50" y="48" width="92" height="14" rx="7" fill="#e6f7f3" />
+              <rect x="50" y="72" width="76" height="12" rx="6" fill="#fff6e0" />
+              <rect x="50" y="94" width="84" height="12" rx="6" fill="#fff0eb" />
+              <text x="96" y="140" text-anchor="middle" font-size="14" font-weight="900" fill="#24304a">代写标准图纸</text>
+              <!-- 铅笔 -->
+              <path d="M 150 56 L 188 26 L 198 38 L 160 68 Z" fill="#f2a93b" stroke="#24304a" stroke-width="2.4" stroke-linejoin="round" />
+              <!-- 右：教学视频卡 -->
+              <rect x="196" y="42" width="136" height="104" rx="18" fill="#e6f7f3" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="264" cy="84" r="24" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+              <polygon points="258,74 276,84 258,94" fill="#ffffff" />
+              <text x="264" y="132" text-anchor="middle" font-size="14" font-weight="900" fill="#25967e">新手精品视频课</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">帮人画图纸 &amp; 卖教程</h3>
+          <p class="pic-desc">有人想出款但不会写规范图纸，收费帮她编排拍照；顺便卖入门小视频课。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚创作者与新手的钱</span>
+            <span class="status-tag">已写入规划</span>
+          </div>
+        </article>
+
+        <!-- 09 防偷图纸小书摊 -->
+        <article class="pic-card" data-stage="big">
+          <div class="pic-top">
+            <span class="pic-no">09</span>
+            <span class="when-pill when-big">🌳 长大以后赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="带锁和盾牌保护的图纸小书摊">
+              <rect width="360" height="185" fill="#f5fbf9" />
+              <!-- 小书摊棚顶 -->
+              <path d="M 46 56 L 314 56 L 298 28 L 62 28 Z" fill="#25967e" stroke="#24304a" stroke-width="2.6" stroke-linejoin="round" />
+              <rect x="64" y="56" width="232" height="104" rx="14" fill="#ffffff" stroke="#24304a" stroke-width="2.6" />
+              <!-- 3 本图纸 -->
+              <rect x="86" y="76" width="44" height="58" rx="8" fill="#fff6e0" stroke="#24304a" stroke-width="2.2" />
+              <rect x="142" y="76" width="44" height="58" rx="8" fill="#ebf2ff" stroke="#24304a" stroke-width="2.2" />
+              <text x="108" y="110" text-anchor="middle" font-size="13" font-weight="900" fill="#b0670a">图解</text>
+              <text x="164" y="110" text-anchor="middle" font-size="13" font-weight="900" fill="#3d6cb9">图解</text>
+              <!-- 防盗大盾牌 -->
+              <path d="M 244 70 L 278 82 L 274 118 Q 244 138 244 138 Q 244 138 214 118 L 210 82 Z" fill="#e6f7f3" stroke="#24304a" stroke-width="2.5" stroke-linejoin="round" />
+              <text x="244" y="109" text-anchor="middle" font-size="13" font-weight="900" fill="#25967e">防盗印</text>
+              <text x="180" y="150" text-anchor="middle" font-size="13" font-weight="900" fill="#53607c">别的作者来卖图纸 · 收一点摊位费</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">开防偷图纸小书摊</h3>
+          <p class="pic-desc">别的作者怕图纸被 1 元盗卖，把我们的防截屏看图工具借她们卖图解，收少量服务费。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚工具摊位费</span>
+            <span class="status-tag">靠好工具变现</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第 4 站：买多寄多省出钱 -->
+    <section class="chapter ch-amber" data-chapter>
+      <div class="chapter-head">
+        <span class="chapter-num">4</span>
+        <h2 class="chapter-title">买多寄多省出钱</h2>
+        <span class="chapter-hint">规模一大自然多出利润</span>
+      </div>
+
+      <div class="card-grid">
+        <!-- 10 团购 12 色毛线 & 卖自家好线 -->
+        <article class="pic-card" data-stage="big">
+          <div class="pic-top">
+            <span class="pic-no">10</span>
+            <span class="when-pill when-big">🌳 长大以后赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="12色毛线团大团购变便宜还出自家品牌">
+              <rect width="360" height="185" fill="#fffdf5" />
+              <!-- 堆成金字塔的彩色毛线团 -->
+              <circle cx="72" cy="126" r="24" fill="#e86f51" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="118" cy="126" r="24" fill="#f2a93b" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="164" cy="126" r="24" fill="#25967e" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="95" cy="84" r="24" fill="#3d6cb9" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="141" cy="84" r="24" fill="#7a5ca8" stroke="#24304a" stroke-width="2.4" />
+              <circle cx="118" cy="46" r="22" fill="#d94a58" stroke="#24304a" stroke-width="2.4" />
+              <!-- 价格下降牌 -->
+              <rect x="210" y="34" width="124" height="54" rx="14" fill="#fff6e0" stroke="#24304a" stroke-width="2.4" />
+              <text x="272" y="57" text-anchor="middle" font-size="14" font-weight="900" fill="#b0670a">买得超多 ↓↓↓</text>
+              <text x="272" y="77" text-anchor="middle" font-size="13" font-weight="800" fill="#24304a">厂家给底价返点</text>
+              <!-- 自家品牌牌 -->
+              <rect x="210" y="102" width="124" height="54" rx="14" fill="#fff0eb" stroke="#24304a" stroke-width="2.4" />
+              <text x="272" y="126" text-anchor="middle" font-size="14" font-weight="900" fill="#e86f51">无限天真好毛线</text>
+              <text x="272" y="146" text-anchor="middle" font-size="12" font-weight="800" fill="#53607c">直接卖给全网织友</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">团购 12 色毛线 &amp; 卖自家线</h3>
+          <p class="pic-desc">全平台只用 12 种颜色，买成千上万团拿厂价返点；以后还能直接卖自家牌子好毛线。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚大团购和卖好线的钱</span>
+            <span class="status-tag">阶段 2 规划</span>
+          </div>
+        </article>
+
+        <!-- 11 快递寄多了变便宜 -->
+        <article class="pic-card" data-stage="mid">
+          <div class="pic-top">
+            <span class="pic-no">11</span>
+            <span class="when-pill when-mid">🌿 人多一点赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="满载包裹的小快递车省下运费">
+              <rect width="360" height="185" fill="#fffcf3" />
+              <!-- 地面虚线 -->
+              <line x1="24" y1="146" x2="336" y2="146" stroke="#d8ccb4" stroke-width="3" stroke-dasharray="10 8" />
+              <!-- 快递小货车 -->
+              <rect x="44" y="66" width="136" height="66" rx="14" fill="#f2a93b" stroke="#24304a" stroke-width="2.6" />
+              <path d="M 180 86 L 222 86 L 236 106 L 236 132 L 180 132 Z" fill="#ebf2ff" stroke="#24304a" stroke-width="2.6" stroke-linejoin="round" />
+              <circle cx="84" cy="136" r="14" fill="#24304a" />
+              <circle cx="84" cy="136" r="6" fill="#ffffff" />
+              <circle cx="206" cy="136" r="14" fill="#24304a" />
+              <circle cx="206" cy="136" r="6" fill="#ffffff" />
+              <text x="112" y="104" text-anchor="middle" font-size="16" font-weight="900" fill="#24304a">天天寄几百包</text>
+              <!-- 省钱气泡 -->
+              <rect x="248" y="38" width="90" height="64" rx="16" fill="#e6f7f3" stroke="#24304a" stroke-width="2.4" />
+              <text x="293" y="66" text-anchor="middle" font-size="15" font-weight="900" fill="#25967e">团购低价</text>
+              <text x="293" y="88" text-anchor="middle" font-size="13" font-weight="800" fill="#24304a">省下=赚到</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">快递寄多了运费变便宜</h3>
+          <p class="pic-desc">全国包裹合在一起谈协议底价，每单省下几毛到 1 块钱，一年省出一大笔。</p>
+          <div class="pic-foot">
+            <span class="who-tag">向物流规模要利润</span>
+            <span class="status-tag">越做越省</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第 5 站：把爆款小偶变大 -->
+    <section class="chapter ch-plum" data-chapter>
+      <div class="chapter-head">
+        <span class="chapter-num">5</span>
+        <h2 class="chapter-title">把爆款小偶变大</h2>
+        <span class="chapter-hint">不再被双手速度卡住</span>
+      </div>
+
+      <div class="card-grid">
+        <!-- 12 爆款小偶印成小周边 -->
+        <article class="pic-card" data-stage="big">
+          <div class="pic-top">
+            <span class="pic-no">12</span>
+            <span class="when-pill when-big">🌳 长大以后赚</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="爆款小偶变成手机壳帆布包和贴纸">
+              <rect width="360" height="185" fill="#faf7ff" />
+              <!-- 左：爆火手作小偶 -->
+              <circle cx="72" cy="94" r="36" fill="#ffe1d6" stroke="#24304a" stroke-width="2.6" />
+              <polygon points="50,62 58,44 72,56 86,44 94,62" fill="#f5b82e" stroke="#24304a" stroke-width="2.2" />
+              <circle cx="62" cy="92" r="3" fill="#24304a" />
+              <circle cx="82" cy="92" r="3" fill="#24304a" />
+              <path d="M 65 103 Q 72 109 79 103" fill="none" stroke="#24304a" stroke-width="2.4" stroke-linecap="round" />
+              <text x="72" y="152" text-anchor="middle" font-size="13" font-weight="900" fill="#7a5ca8">当家小明星</text>
+              <!-- 箭头 -->
+              <path d="M 122 94 L 154 94" stroke="#7a5ca8" stroke-width="4" stroke-linecap="round" />
+              <polygon points="152,86 164,94 152,102" fill="#7a5ca8" />
+              <!-- 手机壳 -->
+              <rect x="176" y="42" width="54" height="94" rx="12" fill="#fff0eb" stroke="#24304a" stroke-width="2.5" />
+              <circle cx="203" cy="88" r="14" fill="#ffe1d6" stroke="#24304a" stroke-width="2" />
+              <text x="203" y="156" text-anchor="middle" font-size="12" font-weight="900" fill="#24304a">手机壳</text>
+              <!-- 帆布包 -->
+              <rect x="246" y="64" width="68" height="72" rx="10" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+              <path d="M 262 64 Q 280 34 298 64" fill="none" stroke="#24304a" stroke-width="2.6" />
+              <circle cx="280" cy="100" r="15" fill="#ffe1d6" stroke="#24304a" stroke-width="2" />
+              <text x="280" y="156" text-anchor="middle" font-size="12" font-weight="900" fill="#24304a">帆布包 · 贴纸</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">爆款小偶印成小周边</h3>
+          <p class="pic-desc">手钩产能有限，但小偶火了以后，让工厂印成手机壳、帆布包、冰箱贴，想卖多少有多少。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚小明星周边的钱</span>
+            <span class="status-tag">突破手工上限</span>
+          </div>
+        </article>
+
+        <!-- 13 每月寄一只小惊喜 -->
+        <article class="pic-card" data-stage="now">
+          <div class="pic-top">
+            <span class="pic-no">13</span>
+            <span class="when-pill when-now">🌱 早期就可试</span>
+          </div>
+          <div class="art-frame">
+            <svg viewBox="0 0 360 185" role="img" aria-label="日历每月寄出一只惊喜盲盒">
+              <rect width="360" height="185" fill="#fbf8ff" />
+              <!-- 三个月的小盒子排队 -->
+              <g transform="translate(28, 42)">
+                <rect x="0" y="0" width="84" height="96" rx="16" fill="#fff0eb" stroke="#24304a" stroke-width="2.4" />
+                <rect x="0" y="0" width="84" height="28" rx="14" fill="#e86f51" stroke="#24304a" stroke-width="2.4" />
+                <text x="42" y="20" text-anchor="middle" font-size="13" font-weight="900" fill="#fff">第 1 个月</text>
+                <text x="42" y="74" text-anchor="middle" font-size="30" font-weight="900" fill="#e86f51">?</text>
+              </g>
+              <g transform="translate(138, 42)">
+                <rect x="0" y="0" width="84" height="96" rx="16" fill="#fff6e0" stroke="#24304a" stroke-width="2.4" />
+                <rect x="0" y="0" width="84" height="28" rx="14" fill="#f2a93b" stroke="#24304a" stroke-width="2.4" />
+                <text x="42" y="20" text-anchor="middle" font-size="13" font-weight="900" fill="#24304a">第 2 个月</text>
+                <text x="42" y="74" text-anchor="middle" font-size="30" font-weight="900" fill="#b0670a">?</text>
+              </g>
+              <g transform="translate(248, 42)">
+                <rect x="0" y="0" width="84" height="96" rx="16" fill="#f2edfb" stroke="#24304a" stroke-width="2.4" />
+                <rect x="0" y="0" width="84" height="28" rx="14" fill="#7a5ca8" stroke="#24304a" stroke-width="2.4" />
+                <text x="42" y="20" text-anchor="middle" font-size="13" font-weight="900" fill="#fff">第 3 个月</text>
+                <text x="42" y="74" text-anchor="middle" font-size="30" font-weight="900" fill="#7a5ca8">?</text>
+              </g>
+              <text x="180" y="166" text-anchor="middle" font-size="14" font-weight="900" fill="#7a5ca8">提前付钱订一季 · 阿姨月月有活干</text>
+            </svg>
+          </div>
+          <h3 class="pic-title">每月寄一只小惊喜</h3>
+          <p class="pic-desc">老粉包季订盲盒，每月收一只新款；既提前收钱，又让小程序里的阿姨不断单。</p>
+          <div class="pic-foot">
+            <span class="who-tag">赚铁粉包月/包季钱</span>
+            <span class="status-tag">喂饱小程序池</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 3 步走台阶：先赚啥、后赚啥 -->
+    <section class="book-card">
+      <h2 class="chapter-title" style="margin:0 0 6px;">先赚哪几笔？按 3 步爬台阶</h2>
+      <p style="margin:0; font-size:15px; font-weight:700; color:var(--ink-soft);">不用一口气全做完，长大一步就多开几个钱包：</p>
+
+      <div class="stairs-grid">
+        <div class="stair-card stair-1">
+          <div class="stair-head">
+            <span class="stair-step">第 1 步</span>
+            <h3 class="stair-title">🌱 刚起步</h3>
+          </div>
+          <div class="stair-chips">
+            <span class="stair-chip">01 卖日用品</span>
+            <span class="stair-chip">02 小偶常规款</span>
+            <span class="stair-chip">13 老粉小惊喜</span>
+          </div>
+        </div>
+
+        <div class="stair-card stair-2">
+          <div class="stair-head">
+            <span class="stair-step">第 2 步</span>
+            <h3 class="stair-title">🌿 50 位阿姨</h3>
+          </div>
+          <div class="stair-chips">
+            <span class="stair-chip">03 绣名字费</span>
+            <span class="stair-chip">07 毛线材料包</span>
+            <span class="stair-chip">04 精装与现货</span>
+            <span class="stair-chip">08 图纸与视频课</span>
+            <span class="stair-chip">11 快递省钱</span>
+          </div>
+        </div>
+
+        <div class="stair-card stair-3">
+          <div class="stair-head">
+            <span class="stair-step">第 3 步</span>
+            <h3 class="stair-title">🌳 升级成公司</h3>
+          </div>
+          <div class="stair-chips">
+            <span class="stair-chip">05 帮网红代工</span>
+            <span class="stair-chip">06 公司景区礼物</span>
+            <span class="stair-chip">10 团购/自家毛线</span>
+            <span class="stair-chip">12 小偶印周边</span>
+            <span class="stair-chip">09 防偷图纸摊</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 条红线：绝不赚的钱 -->
+    <section class="book-card">
+      <h2 class="chapter-title" style="margin:0 0 6px; color:#a6202e;">3 种钱，给再多也不赚！</h2>
+      <p style="margin:0; font-size:15px; font-weight:700; color:var(--ink-soft);">守住这 3 条红线，无限天真才能越做越稳：</p>
+
+      <div class="rule-grid">
+        <div class="rule-card">
+          <svg viewBox="0 0 180 120" role="img" aria-label="禁止向织女阿姨收押金和坑人学费">
+            <rect width="180" height="120" rx="14" fill="#ffffff" />
+            <circle cx="90" cy="60" r="34" fill="#ffe1d6" stroke="#24304a" stroke-width="2.5" />
+            <circle cx="80" cy="56" r="2.8" fill="#24304a" />
+            <circle cx="100" cy="56" r="2.8" fill="#24304a" />
+            <path d="M 82 68 Q 90 74 98 68" fill="none" stroke="#24304a" stroke-width="2.4" stroke-linecap="round" />
+            <circle cx="132" cy="34" r="18" fill="#fdecef" stroke="#d94a58" stroke-width="3" />
+            <line x1="122" y1="24" x2="142" y2="44" stroke="#d94a58" stroke-width="3.5" stroke-linecap="round" />
+            <line x1="142" y1="24" x2="122" y2="44" stroke="#d94a58" stroke-width="3.5" stroke-linecap="round" />
+          </svg>
+          <h3 class="rule-title">不坑织女阿姨</h3>
+          <p class="rule-desc">不收押金、不收加盟费、不卖高价坑人课。</p>
+        </div>
+
+        <div class="rule-card">
+          <svg viewBox="0 0 180 120" role="img" aria-label="透明账本绝不掺假">
+            <rect width="180" height="120" rx="14" fill="#ffffff" />
+            <rect x="48" y="22" width="84" height="76" rx="12" fill="#e6f7f3" stroke="#24304a" stroke-width="2.5" />
+            <line x1="64" y1="46" x2="116" y2="46" stroke="#25967e" stroke-width="4" stroke-linecap="round" />
+            <line x1="64" y1="64" x2="108" y2="64" stroke="#24304a" stroke-width="3.5" stroke-linecap="round" />
+            <line x1="64" y1="80" x2="100" y2="80" stroke="#f2a93b" stroke-width="3.5" stroke-linecap="round" />
+            <text x="90" y="112" text-anchor="middle" font-size="11" font-weight="900" fill="#a6202e">不喊“公益” · 账单真透明</text>
+          </svg>
+          <h3 class="rule-title">透明款不掺假</h3>
+          <p class="rule-desc">透明款账单真公开，绝不乱喊慈善、不挂羊头卖狗肉。</p>
+        </div>
+
+        <div class="rule-card">
+          <svg viewBox="0 0 180 120" role="img" aria-label="先用计算器算清账再猛跑">
+            <rect width="180" height="120" rx="14" fill="#ffffff" />
+            <rect x="52" y="18" width="76" height="84" rx="14" fill="#fff6e0" stroke="#24304a" stroke-width="2.5" />
+            <rect x="64" y="30" width="52" height="22" rx="6" fill="#ffffff" stroke="#24304a" stroke-width="2" />
+            <text x="90" y="46" text-anchor="middle" font-size="13" font-weight="900" fill="#25967e">不亏本!</text>
+            <circle cx="72" cy="68" r="6" fill="#24304a" />
+            <circle cx="90" cy="68" r="6" fill="#24304a" />
+            <circle cx="108" cy="68" r="6" fill="#e86f51" />
+            <circle cx="72" cy="86" r="6" fill="#24304a" />
+            <circle cx="90" cy="86" r="6" fill="#24304a" />
+            <circle cx="108" cy="86" r="6" fill="#25967e" />
+          </svg>
+          <h3 class="rule-title">绝不卖一单亏一单</h3>
+          <p class="rule-desc">先把新手包、退货、运费全算清，自己不流血再放大。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 一句话口诀 -->
+    <section class="motto-box">
+      <span class="motto-kicker">小学生一句话记住</span>
+      <p class="motto-text">
+        透明小偶交朋友 → 卖日用品和换装款先赚钱 → 卖毛线包给爱自己钩的人 → 长大后帮网红和公司代做、印周边、团购省大钱！
+      </p>
+    </section>
+
+    <!-- 默认折叠的大人项目对照小纸条 -->
+    <details class="adult-details">
+      <summary>给大人的项目对照纸条（关联文档与待办）</summary>
+      <ul class="adult-list">
+        <li><b>止血前提（F-3）</b>：先补齐 <code>docs/05-待办与风险.md</code> 中的 <code>F-3</code>（单件毛利拆解、自备开工套装成本、抖店退货二段结款先付比例）与 <code>F-4</code>（免费毛线退款冲回边界）。</li>
+        <li><b>知识产权（R17）</b>：做「换装系列」「小偶周边」「DIY 材料包」前，提前完成自有形象著作权登记与商标检索。</li>
+        <li><b>主体升级（个体户 → 有限公司）</b>：开启「05 网红代工分账」「06 公司景区开专票」「10 品牌线材」前，先切有限公司主体并对接持牌分账防二清。</li>
+        <li><b>小程序缺单破局（R18）</b>：通过「02 系列复购」「05 博主引流」「06 B 端淡季大单」「13 季度盲盒订阅」四路喂饱小程序池织女。</li>
+      </ul>
+    </details>
+  </main>
+
+  <script>
+    const heroStage = document.getElementById("heroStage");
+    const btnTown = document.getElementById("btnTown");
+    const btnSecret = document.getElementById("btnSecret");
+    const stageBubble = document.getElementById("stageBubble");
+
+    function setHeroMode(mode) {
+      const isTown = mode === "town";
+      heroStage.classList.toggle("mode-town", isTown);
+      heroStage.classList.toggle("mode-secret", !isTown);
+      btnTown.classList.toggle("active", isTown);
+      btnSecret.classList.toggle("active", !isTown);
+      stageBubble.textContent = isTown
+        ? "小镇不用租大仓库，全国各地的阿姨在家钩好直寄买家，5 条路一起往金库里装钱！"
+        : "透明款不赚差价，但能换来超高信任——大家天天来看直播，顺手买日用品和常规小偶，平台就稳稳赚钱了！";
+    }
+
+    btnTown.addEventListener("click", () => setHeroMode("town"));
+    btnSecret.addEventListener("click", () => setHeroMode("secret"));
+
+    // 阶段筛选
+    const chips = document.querySelectorAll(".filter-chip");
+    const cards = document.querySelectorAll(".pic-card");
+    const chapters = document.querySelectorAll("[data-chapter]");
+
+    chips.forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const target = chip.dataset.filter;
+        chips.forEach((c) => c.classList.toggle("active", c === chip));
+        cards.forEach((card) => {
+          const hit = target === "all" || card.dataset.stage === target;
+          card.classList.toggle("hidden", !hit);
+        });
+        chapters.forEach((ch) => {
+          const visibleCount = ch.querySelectorAll(".pic-card:not(.hidden)").length;
+          ch.classList.toggle("hidden", visibleCount === 0);
+        });
+      });
+    });
+  </script>
+</body>
+</html>

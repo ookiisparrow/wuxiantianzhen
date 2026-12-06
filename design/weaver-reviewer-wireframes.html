@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>织女端 · 「我的」页隐藏入口 + 审核人员账号登录 4 套线框草图</title>
+<style>
+  :root {
+    --paper: #F6F6F4;
+    --card: #FFFFFF;
+    --ink: #18181B;
+    --mid: #52525B;
+    --muted: #A1A1AA;
+    --line-soft: #D4D4D8;
+    --fill-soft: #F4F4F5;
+    --fill-sel: #E4E4E7;
+    --hatch: repeating-linear-gradient(-45deg, #F4F4F5, #F4F4F5 5px, #E4E4E7 5px, #E4E4E7 10px);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--paper); color: var(--ink);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  button, input, a { font-family: inherit; color: var(--ink); touch-action: manipulation; }
+  button { cursor: pointer; user-select: none; -webkit-user-select: none; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+  .pinbar {
+    position: sticky; top: 0; z-index: 60;
+    background: #FFFFFF; border-bottom: 2px solid var(--ink);
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .pin-title { margin: 0; font-size: 16px; font-weight: 800; }
+  .pin-sub { font-size: 12px; color: var(--mid); margin-top: 2px; line-height: 1.4; }
+  .pin-ctrls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    appearance: none; background: #FFF; border: 1.5px solid var(--ink);
+    min-height: 36px; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 700;
+  }
+  .wf-pill.active { background: var(--ink); color: #FFF; }
+  .wf-link { font-size: 12px; font-weight: 700; color: var(--ink); text-decoration: underline; padding: 6px 4px; white-space: nowrap; }
+
+  .board {
+    padding: 18px 16px calc(36px + env(safe-area-inset-bottom, 0px));
+    display: grid; grid-template-columns: repeat(2, 360px); gap: 24px 20px; justify-content: center;
+  }
+  @media (min-width: 1520px) { .board { grid-template-columns: repeat(4, 352px); } }
+
+  .wf-col { width: 100%; max-width: 360px; display: flex; flex-direction: column; gap: 9px; }
+  .wf-tag-box { background: #FFF; border: 1.5px solid var(--ink); padding: 9px 11px; box-shadow: 3px 3px 0 var(--ink); }
+  .wf-kicker {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 11px; font-weight: 700; color: var(--mid);
+    border-bottom: 1px dashed var(--line-soft); padding-bottom: 4px; margin-bottom: 5px;
+  }
+  .wf-h2 { margin: 0; font-size: 14.5px; font-weight: 800; line-height: 1.3; }
+  .wf-axes { margin-top: 5px; font-size: 11.5px; color: var(--mid); line-height: 1.46; }
+  .wf-axes b { color: var(--ink); }
+
+  .wf-phone {
+    width: 100%; height: 656px; background: #FFFFFF; border: 2px solid var(--ink); border-radius: 20px;
+    box-shadow: 4px 4px 0 rgba(24, 24, 27, 0.14);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .wf-topbar {
+    height: 44px; border-bottom: 1.5px solid var(--ink); padding: 0 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 13px; font-weight: 800; background: var(--fill-soft); flex-shrink: 0;
+  }
+  .wf-back {
+    appearance: none; border: 1px solid var(--ink); background: #FFF;
+    min-height: 30px; min-width: 50px; padding: 0 7px; border-radius: 4px; font-size: 11.5px; font-weight: 700;
+  }
+  .wf-back.hidden { visibility: hidden; pointer-events: none; }
+
+  .wf-screen { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
+  .wf-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 10px 11px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .wf-footer {
+    flex-shrink: 0; border-top: 1.5px solid var(--ink); background: #FFF;
+    padding: 8px 11px; display: flex; align-items: center; gap: 7px;
+  }
+  .wf-footer.hidden { display: none; }
+
+  .wf-tabbar {
+    flex-shrink: 0; height: 48px; border-top: 1.5px solid var(--ink); background: #FFF;
+    display: flex;
+  }
+  .wf-tabbar.hidden { display: none; }
+  .wf-tab {
+    flex: 1; appearance: none; border: none; border-right: 1px solid var(--line-soft); background: #FFF;
+    font-size: 11.5px; font-weight: 700; color: var(--mid); min-height: 44px; padding: 0 2px;
+    display: flex; align-items: center; justify-content: center; gap: 3px;
+  }
+  .wf-tab:last-child { border-right: none; }
+  .wf-tab.active { background: var(--ink); color: #FFF; }
+
+  .wf-box { border: 1.5px solid var(--ink); background: #FFF; padding: 8px 9px; border-radius: 4px; }
+  .wf-box.soft { background: var(--fill-soft); }
+  .wf-box.sel { background: var(--fill-sel); border-width: 2px; }
+  .wf-box.dark { background: var(--ink); color: #FFF; }
+  .wf-dash { border: 1.5px dashed var(--ink); background: var(--fill-soft); padding: 8px 9px; border-radius: 4px; }
+
+  /* Subtle Hidden Trigger Footer */
+  .hidden-trigger {
+    appearance: none; border: 1px dashed var(--line-soft); background: transparent;
+    width: 100%; min-height: 44px; padding: 8px 6px; border-radius: 4px;
+    color: var(--muted); font-size: 11px; font-weight: 600;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    margin-top: auto;
+  }
+  .hidden-trigger:active { background: var(--fill-soft); color: var(--ink); }
+  .hidden-trigger .hint-note { font-size: 10px; color: var(--mid); border: 1px dotted var(--muted); padding: 1px 5px; border-radius: 3px; }
+
+  .wf-img {
+    background: var(--hatch); border: 1.5px solid var(--ink); border-radius: 4px;
+    position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; font-size: 11px; font-weight: 700; overflow: hidden;
+  }
+  .wf-img-lbl {
+    position: relative; z-index: 2; background: rgba(255,255,255,0.92);
+    border: 1px solid var(--ink); padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: 800;
+  }
+  .wf-img-tag {
+    position: absolute; top: 5px; left: 5px; z-index: 3; background: #FFF;
+    border: 1px solid var(--ink); padding: 1px 5px; font-size: 10px; font-weight: 800;
+  }
+  .wf-img-tag.tr { left: auto; right: 5px; background: var(--ink); color: #FFF; }
+
+  .wf-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .wf-col-flex { display: flex; flex-direction: column; gap: 6px; }
+  .wf-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+  .wf-grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+
+  .wf-tag {
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 3px;
+    border: 1px solid var(--ink); font-size: 10.5px; font-weight: 700; background: #FFF; white-space: nowrap;
+  }
+  .wf-tag.fill { background: var(--ink); color: #FFF; }
+  .wf-tag.dash { border-style: dashed; background: var(--fill-soft); color: var(--mid); }
+
+  .wf-btn {
+    appearance: none; border: 1.5px solid var(--ink); background: #FFF; color: var(--ink);
+    min-height: 36px; padding: 4px 8px; border-radius: 4px; font-size: 12px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  }
+  .wf-btn.dark { background: var(--ink); color: #FFF; }
+  .wf-btn.dash { border-style: dashed; background: var(--fill-soft); }
+  .wf-btn.sm { min-height: 30px; padding: 2px 7px; font-size: 11px; }
+  .wf-btn.full { width: 100%; min-height: 44px; font-size: 13px; font-weight: 800; }
+
+  .wf-input {
+    width: 100%; min-height: 42px; padding: 6px 10px; border: 1.5px solid var(--ink); border-radius: 4px;
+    font-size: 14px; font-weight: 700; background: #FFF;
+  }
+  .wf-seg { display: flex; border: 1.5px solid var(--ink); border-radius: 4px; overflow: hidden; flex-shrink: 0; }
+  .wf-seg button {
+    flex: 1; appearance: none; border: none; border-right: 1px solid var(--ink); background: #FFF;
+    min-height: 32px; font-size: 11.5px; font-weight: 700;
+  }
+  .wf-seg button:last-child { border-right: none; }
+  .wf-seg button.active { background: var(--ink); color: #FFF; }
+
+  .wf-sheet-mask {
+    position: absolute; inset: 0; background: rgba(24, 24, 27, 0.45); z-index: 30;
+    display: none; align-items: flex-end;
+  }
+  .wf-sheet-mask.open { display: flex; }
+  .wf-sheet-body {
+    width: 100%; background: #FFF; border-top: 2px solid var(--ink);
+    padding: 13px 12px; display: flex; flex-direction: column; gap: 9px;
+  }
+
+  .wf-toast {
+    position: absolute; left: 10px; right: 10px; bottom: 56px; z-index: 40;
+    background: var(--ink); color: #FFF; padding: 7px 10px; font-size: 11.5px; font-weight: 700;
+    text-align: center; opacity: 0; pointer-events: none; transition: opacity 130ms ease; border-radius: 4px;
+  }
+  .wf-toast.show { opacity: 1; }
+
+  .note-wrap { max-width: 1140px; margin: 0 auto 32px; padding: 0 16px; }
+  .note-box { background: #FFF; border: 2px solid var(--ink); box-shadow: 4px 4px 0 var(--ink); padding: 12px 15px; font-size: 12.5px; line-height: 1.6; }
+
+  @media (max-width: 780px) {
+    .board { grid-template-columns: minmax(0, 360px); padding: 14px 12px 28px; }
+    .wf-pill { min-height: 44px; padding: 6px 10px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="pinbar">
+  <div>
+    <h1 class="pin-title">织女端 · 「我的」页审核人员隐藏入口 + 账号登录 4 套线框草图</h1>
+    <div class="pin-sub">普通织女 0 感知；审核人员在「我的」页触发隐藏入口 → 输入独立审核账号密码登录 → 进入全屏审照台（测试账号已预填 <code>rev_01 / 123456</code>，可直接点进体验）</div>
+  </div>
+  <div class="pin-ctrls">
+    <span style="font-size:12px;font-weight:800;">4 屏同步看：</span>
+    <button type="button" class="wf-pill active" data-sync="mine" onclick="syncAll('mine')">1. 我的页(隐藏入口)</button>
+    <button type="button" class="wf-pill" data-sync="login" onclick="syncAll('login')">2. 审核账号登录</button>
+    <button type="button" class="wf-pill" data-sync="custom" onclick="syncAll('custom')">3. 审照·定制直绣</button>
+    <button type="button" class="wf-pill" data-sync="defect" onclick="syncAll('defect')">4. 审照·露棉驳回</button>
+    <button type="button" class="wf-pill" data-sync="history" onclick="syncAll('history')">5. 审核记录与退出</button>
+    <a class="wf-link" href="./buyer-a-wireframes-r2.html">← 回纯净买家端线框</a>
+  </div>
+</header>
+
+<main id="board" class="board"></main>
+
+<section class="note-wrap">
+  <div class="note-box">
+    <b>边界兜底设计提示（非织女身份的专职审核人员）：</b><br/>
+    1. 若专职审核人员本身未报名过织女，首次打开织女端小程序可能停在「报名欢迎页」，建议在<b>「我的」页与「报名欢迎页」最底部版本号均挂载同一隐藏入口</b>，确保任何微信打开织女端都能直达审核账号登录。<br/>
+    2. 后端按审核人员账号密码校验并签发短期会话令牌（与普通织女会话彻底隔离），审照列表自动排除同手机/同微信号本人作品，且支持随时「退出审核账号」恢复普通织女界面。
+  </div>
+</section>
+
+<script>
+const QUEUE = [
+  { id: "QC-261202-01", sku: "天真宝宝 · sasa 奶油小熊", custom: "SY", defect: false, front: "正面刻度 6.0 厘米 · 直绣 SY 居中", side: "侧面饱满回弹 · 无露棉" },
+  { id: "QC-261202-02", sku: "小蘑菇钥匙扣", custom: "", defect: true, front: "正面高度 5.0 厘米 · 斑点均匀", side: "[瑕疵] 轻捏明显凹陷 · 露出白棉" },
+  { id: "QC-261202-03", sku: "天真宝宝 · papa 垂耳兔", custom: "", defect: false, front: "正面双耳对称 · 洁净", side: "侧面圆润 · 收口藏线整齐" }
+];
+const REJ_TAGS = ["尺寸超差", "五官歪斜", "瘪塌露棉", "收口线头", "脏污杂色", "直绣字母有误"];
+
+const VARIANTS = [
+  {
+    id: "w1", code: "W-01 · 版本号连点 5 下", badge: "最防误触 · 独立登录页",
+    title: "「我的」页底版本号连点 5 下 → 审核登录页 → 并排双图快审",
+    axes: "<b>隐藏触发：</b>底部极淡 <code>无限天真 · v1.0.2</code> 连点 5 下（第 3 下轻提示），跳独立账号密码登录页。<br/><b>审照台：</b>登录后进入全屏<b>正侧双图同屏并排</b>三档快审。"
+  },
+  {
+    id: "w2", code: "W-02 · 品牌名长按 2 秒", badge: "省手不连点 · 半屏登录抽屉",
+    title: "「我的」页底长按 2 秒 → 半屏审核登录抽屉 → 大图翻面审",
+    axes: "<b>隐藏触发：</b>底部 <code>无限天真</code> 区域长按 2 秒（线框中可长按或点演示），底部直接弹登录抽屉。<br/><b>审照台：</b>大图点击翻面（正面 ⇄ 侧面）+ 底部三档。"
+  },
+  {
+    id: "w3", code: "W-03 · 二级「关于页」暗口", badge: "一级页零痕迹 · 专职 2 Tab",
+    title: "「我的」→「关于与说明」二级页内藏入口 → 专职 2 Tab 审核端",
+    axes: "<b>隐藏触发：</b>「我的」一级页零特殊元素，点进「关于与说明」再连点版本号或点底角暗口登录。<br/><b>审照台：</b>登录后切换为专职 <b>2 Tab（待审 / 记录）+ 上下双图竖排</b>。"
+  },
+  {
+    id: "w4", code: "W-04 · 底角浅灰口 + 记住会话", badge: "高频复进最省事 · 3要点连审",
+    title: "「我的」最底浅灰入口登录，本机记住会话免反复触发（退出即隐藏）",
+    axes: "<b>隐藏触发：</b>最底角极淡 11px 无框字入口，无账号密码进不去；登录成功后本机记住入口，下次直进，点退出即彻底隐回。<br/><b>审照台：</b>顶部 3 要点核对 + 连续流审照。"
+  }
+];
+
+const S = {};
+function initState() {
+  for (const v of VARIANTS) {
+    S[v.id] = {
+      view: "mine", // mine | about (w3) | login | review | history
+      tapCount: 0,
+      sheetLogin: false, // w2 bottom drawer login
+      loggedIn: false,
+      remembered: false, // w4 remembered session on mine page
+      acc: "rev_01",
+      pwd: "123456",
+      err: "",
+      qIdx: 0,
+      angle: "front",
+      seenSide: (v.id === "w1" || v.id === "w3"),
+      rejOpen: false,
+      rejTags: [],
+      done: 14,
+      hist: [
+        { id: "QC-261202-00", sku: "sasa 奶油小熊", res: "很精致", time: "19:12" },
+        { id: "QC-261201-88", sku: "小蘑菇钥匙扣", res: "需返工（瘪塌露棉）", time: "19:08" }
+      ]
+    };
+  }
+}
+
+function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function toast(vid, msg) {
+  const el = document.getElementById(`msg-${vid}`); if (!el) return;
+  el.textContent = msg; el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 1900);
+}
+
+function buildBoard() {
+  document.getElementById("board").innerHTML = VARIANTS.map((v) => `
+    <section class="wf-col">
+      <div class="wf-tag-box">
+        <div class="wf-kicker"><span>${esc(v.code)}</span><span>${esc(v.badge)}</span></div>
+        <h2 class="wf-h2">${esc(v.title)}</h2>
+        <div class="wf-axes">${v.axes}</div>
+      </div>
+      <div class="wf-phone">
+        <div class="wf-topbar">
+          <button type="button" class="wf-back hidden" id="back-${v.id}" onclick="goBack('${v.id}')">‹ 返回</button>
+          <span id="title-${v.id}">我的</span>
+          <span id="topRight-${v.id}"></span>
+        </div>
+        <div class="wf-screen">
+          <div class="wf-scroll" id="scroll-${v.id}"></div>
+          <div class="wf-footer hidden" id="foot-${v.id}"></div>
+          <div class="wf-sheet-mask" id="sheet-${v.id}" onclick="if(event.target===this){S.${v.id}.sheetLogin=false;renderOne('${v.id}')}"></div>
+        </div>
+        <div class="wf-tabbar" id="tabs-${v.id}"></div>
+        <div class="wf-toast" id="msg-${v.id}"></div>
+      </div>
+    </section>
+  `).join("");
+}
+
+function tapVersion(vid) {
+  const st = S[vid];
+  st.tapCount++;
+  const left = 5 - st.tapCount;
+  if (left > 0) {
+    if (st.tapCount >= 2) toast(vid, `再连点 ${left} 下进入审核人员登录`);
+    renderOne(vid);
+    return;
+  }
+  st.tapCount = 0;
+  st.view = "login";
+  st.err = "";
+  renderOne(vid);
+}
+
+let holdTimer = null;
+function startHold(vid) {
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(() => {
+    S[vid].sheetLogin = true;
+    S[vid].err = "";
+    renderOne(vid);
+    toast(vid, "长按触发审核人员登录抽屉");
+  }, 650);
+}
+function cancelHold() { clearTimeout(holdTimer); }
+
+function doLogin(vid) {
+  const st = S[vid];
+  if (!st.acc.trim() || !st.pwd.trim()) {
+    st.err = "请输入审核人员账号和密码";
+    renderOne(vid);
+    return;
+  }
+  st.loggedIn = true;
+  if (vid === "w4") st.remembered = true;
+  st.sheetLogin = false;
+  st.err = "";
+  st.view = "review";
+  st.angle = "front";
+  st.seenSide = (vid === "w1" || vid === "w3");
+  st.rejOpen = false;
+  st.rejTags = [];
+  renderOne(vid);
+  toast(vid, `审核账号 ${st.acc} 登录成功`);
+}
+
+function doLogout(vid) {
+  const st = S[vid];
+  st.loggedIn = false;
+  st.remembered = false;
+  st.view = "mine";
+  st.tapCount = 0;
+  renderOne(vid);
+  toast(vid, "已退出审核账号，恢复织女「我的」页");
+}
+
+function goBack(vid) {
+  const st = S[vid];
+  if (st.view === "about" || st.view === "login") st.view = "mine";
+  else if (st.view === "history" && vid !== "w3") st.view = "review";
+  else if (st.view === "review") st.view = "mine";
+  renderOne(vid);
+}
+
+function judge(vid, tier) {
+  const st = S[vid];
+  if (!st.seenSide) {
+    st.angle = "side"; st.seenSide = true; renderOne(vid);
+    toast(vid, "已切到侧面照，看清再点判定");
+    return;
+  }
+  const c = QUEUE[st.qIdx];
+  if (c.defect) {
+    st.rejOpen = true; renderOne(vid);
+    toast(vid, "侧面凹陷露棉，请点选问题部位退回");
+    return;
+  }
+  finishCard(vid, tier === "exq" ? "很精致" : "合格可发");
+}
+function toggleTag(vid, t) {
+  const arr = S[vid].rejTags;
+  const i = arr.indexOf(t);
+  if (i >= 0) arr.splice(i, 1); else arr.push(t);
+  renderOne(vid);
+}
+function submitRej(vid) {
+  if (!S[vid].rejTags.length) { toast(vid, "请至少勾选 1 个问题部位"); return; }
+  finishCard(vid, `需返工（${S[vid].rejTags.join("、")}）`);
+}
+function finishCard(vid, label) {
+  const st = S[vid]; const c = QUEUE[st.qIdx];
+  st.done++;
+  st.hist.unshift({ id: c.id, sku: c.sku, res: label, time: "刚刚" });
+  st.qIdx = (st.qIdx + 1) % QUEUE.length;
+  st.angle = "front";
+  st.seenSide = (vid === "w1" || vid === "w3");
+  st.rejOpen = false; st.rejTags = [];
+  renderOne(vid);
+  toast(vid, `已提交「${label}」· 切下一单`);
+}
+
+function renderMineBase(vid, st) {
+  const commonTop = `
+    <div class="wf-box dark wf-col-flex">
+      <div style="font-size:11px;opacity:0.8;">待打款手工费（每两周自动打款）</div>
+      <div style="font-size:24px;font-weight:800;">¥280.00</div>
+      <div class="wf-row" style="font-size:11px;opacity:0.85;"><span>核对中 ¥84.00</span><span>本月已赚 ¥364.00</span></div>
+    </div>
+    <div class="wf-box wf-row" style="font-size:12px;">
+      <div><b>收款储蓄卡 · 尾号 8821</b><div style="font-size:10.5px;color:var(--mid);">到打款日自动入账</div></div>
+      <span>修改 ›</span>
+    </div>
+    <div class="wf-box soft wf-row" style="font-size:12px;"><span>收货与取件地址</span><span>›</span></div>
+    <div class="wf-box soft wf-row" style="font-size:12px;"><span>最近收入明细（4 笔）</span><span>›</span></div>
+    <div class="wf-box soft wf-row" style="font-size:12px;"><span>找客服帮忙（少线 / 图解 / 快递）</span><span>›</span></div>
+  `;
+
+  if (vid === "w1") {
+    return `
+      ${commonTop}
+      <button type="button" class="hidden-trigger" onclick="tapVersion('w1')">
+        <span>无限天真 · v1.0.2 ${st.tapCount ? `(已点 ${st.tapCount}/5)` : ""}</span>
+        <span class="hint-note">线框标注：连点此处 5 下触发审核登录</span>
+      </button>
+    `;
+  }
+  if (vid === "w2") {
+    return `
+      ${commonTop}
+      <button type="button" class="hidden-trigger"
+        onpointerdown="startHold('w2')" onpointerup="cancelHold()" onpointerleave="cancelHold()"
+        onclick="S.w2.sheetLogin=true;renderOne('w2')">
+        <span>无限天真 · 手艺人服务</span>
+        <span class="hint-note">线框标注：长按 2 秒弹登录抽屉（线框内轻点也可体验）</span>
+      </button>
+    `;
+  }
+  if (vid === "w3") {
+    return `
+      ${commonTop}
+      <button type="button" class="wf-box wf-row" style="width:100%;font-size:12px;text-align:left;" onclick="S.w3.view='about';S.w3.tapCount=0;renderOne('w3')">
+        <span><b>关于与承揽协议说明</b> <span style="font-size:10.5px;color:var(--mid);">（暗口藏在此二级页）</span></span>
+        <span>›</span>
+      </button>
+      <div style="margin-top:auto;text-align:center;font-size:11px;color:var(--muted);padding:6px 0;">「我的」一级页零隐藏元素</div>
+    `;
+  }
+  // w4
+  return `
+    ${commonTop}
+    ${st.remembered ? `
+      <button type="button" class="wf-dash wf-row" style="width:100%;min-height:44px;" onclick="S.w4.view='review';renderOne('w4')">
+        <b style="font-size:12px;">审核通道已登录（${esc(st.acc)} · 待审 ${QUEUE.length}）</b>
+        <span class="wf-tag fill">进入 ›</span>
+      </button>
+    ` : ""}
+    <div style="margin-top:auto;display:flex;justify-content:space-between;align-items:center;padding:8px 2px 2px;font-size:11px;color:var(--muted);">
+      <span>无限天真 · v1.0.2</span>
+      <button type="button" style="appearance:none;border:none;background:transparent;color:var(--muted);font-size:11px;min-height:36px;padding:0 4px;text-decoration:underline dotted;" onclick="S.w4.view='login';renderOne('w4')">审核入口</button>
+    </div>
+  `;
+}
+
+function renderLoginForm(vid, st) {
+  return `
+    <div class="wf-box dark wf-col-flex">
+      <div style="font-size:11px;opacity:0.8;">内部品质核验通道</div>
+      <b style="font-size:16px;">审核人员账号登录</b>
+      <div style="font-size:11px;opacity:0.82;">仅限平台分配的审核账号登录，与普通织女接单数据隔离</div>
+    </div>
+    <div class="wf-box wf-col-flex">
+      <label style="font-size:12px;font-weight:800;">审核人员账号</label>
+      <input class="wf-input" value="${esc(st.acc)}" placeholder="输入审核人员账号" oninput="S.${vid}.acc=this.value" />
+      <label style="font-size:12px;font-weight:800;margin-top:4px;">登录密码</label>
+      <input class="wf-input" type="password" value="${esc(st.pwd)}" placeholder="输入密码" oninput="S.${vid}.pwd=this.value" />
+      ${st.err ? `<div style="font-size:11.5px;font-weight:700;padding:6px 8px;border:1px solid var(--ink);background:var(--fill-sel);">${esc(st.err)}</div>` : ""}
+      <button type="button" class="wf-btn dark full" style="margin-top:4px;" onclick="doLogin('${vid}')">登录进入审照台</button>
+    </div>
+    <div class="wf-dash" style="font-size:11px;color:var(--mid);line-height:1.45;">
+      注：登录校验通过后下发审核会话令牌，进入审照台自动隐去织女姓名电话并过滤同账号本人作品。
+    </div>
+  `;
+}
+
+function renderReviewBody(vid, st) {
+  const c = QUEUE[st.qIdx];
+  const customBar = c.custom ? `<div class="wf-box sel wf-row" style="padding:6px 8px;"><b style="font-size:11.5px;">★ 定制必核：纯毛线直绣「${esc(c.custom)}」</b><span class="wf-tag fill">必核</span></div>` : "";
+  const rejBox = st.rejOpen ? `
+    <div class="wf-dash wf-col-flex">
+      <div class="wf-row"><b style="font-size:12px;">必选问题部位（自动配对比图退回织女）</b><button type="button" class="wf-btn sm" onclick="S.${vid}.rejOpen=false;renderOne('${vid}')">收起</button></div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;">
+        ${REJ_TAGS.map((t) => `<button type="button" class="wf-btn sm ${st.rejTags.includes(t)?'dark':''}" onclick="toggleTag('${vid}','${t}')">${st.rejTags.includes(t)?'✓ ':''}${esc(t)}</button>`).join("")}
+      </div>
+    </div>
+  ` : "";
+
+  const metaLine = `<div class="wf-row" style="font-size:11px;"><b>审核员 ${esc(st.acc)} · 今日 ${st.done} 单</b><span class="wf-tag dash">匿名防自审</span></div>`;
+
+  if (vid === "w1") {
+    return `
+      ${metaLine}${customBar}
+      <div class="wf-box wf-col-flex">
+        <div class="wf-row"><b style="font-size:13px;">${esc(c.sku)}</b><span style="font-size:10.5px;color:var(--mid);">${esc(c.id)}</span></div>
+        <div class="wf-grid2">
+          <div class="wf-img" style="height:152px;"><span class="wf-img-tag">1.正面刻度</span><span class="wf-img-lbl">${esc(c.front)}</span></div>
+          <div class="wf-img" style="height:152px;${c.defect?'border-width:2.5px;':''}"><span class="wf-img-tag">2.侧面饱满</span><span class="wf-img-lbl">${esc(c.side)}</span></div>
+        </div>
+        <div style="font-size:11px;color:var(--mid);">正侧双图同屏对照，自然浏览约 2 秒即可三档快判</div>
+      </div>
+      ${rejBox}
+    `;
+  }
+  if (vid === "w3") {
+    return `
+      ${metaLine}${customBar}
+      <div class="wf-row" style="font-size:12px;"><b>${esc(c.sku)}</b><span style="font-size:10.5px;color:var(--mid);">${esc(c.id)}</span></div>
+      <div class="wf-img" style="height:132px;"><span class="wf-img-tag">上：正面刻度照</span><span class="wf-img-lbl">${esc(c.front)}</span></div>
+      <div class="wf-img" style="height:132px;${c.defect?'border-width:2.5px;':''}"><span class="wf-img-tag">下：侧面饱满照</span><span class="wf-img-lbl">${esc(c.side)}</span></div>
+      ${rejBox}
+    `;
+  }
+  return `
+    ${metaLine}
+    ${vid === "w4" ? `<div class="wf-box soft" style="font-size:11px;line-height:1.45;"><b>核对 3 要点：</b>① 正面齐平刻度线 · ② 侧面饱满无露棉 ${c.custom ? `· ③ <b>直绣「${esc(c.custom)}」</b>` : "· ③ 收口无线头"}</div>` : ""}
+    ${customBar}
+    <div class="wf-box wf-col-flex">
+      <div class="wf-row"><b style="font-size:13px;">${esc(c.sku)}</b><span style="font-size:10.5px;color:var(--mid);">${esc(c.id)}</span></div>
+      <button type="button" class="wf-img" style="height:176px;width:100%;" onclick="S.${vid}.angle=S.${vid}.angle==='front'?'side':'front';if(S.${vid}.angle==='side')S.${vid}.seenSide=true;renderOne('${vid}')">
+        <span class="wf-img-tag">${st.angle==='front'?'1. 正面刻度':'2. 侧面饱满'}</span>
+        <span class="wf-img-lbl">${esc(st.angle==='front'?c.front:c.side)}</span>
+        <span class="wf-img-tag tr">${st.angle==='front'?'点看侧面 ›':'‹ 回正面'}</span>
+      </button>
+      <div class="wf-seg">
+        <button type="button" class="${st.angle==='front'?'active':''}" onclick="S.${vid}.angle='front';renderOne('${vid}')">正面 ✓</button>
+        <button type="button" class="${st.angle==='side'?'active':''}" onclick="S.${vid}.angle='side';S.${vid}.seenSide=true;renderOne('${vid}')">侧面 ${st.seenSide?'✓':'待看'}</button>
+      </div>
+    </div>
+    ${rejBox}
+  `;
+}
+
+function renderOne(vid) {
+  const st = S[vid];
+  const scroll = document.getElementById(`scroll-${vid}`);
+  const foot = document.getElementById(`foot-${vid}`);
+  const tabs = document.getElementById(`tabs-${vid}`);
+  const back = document.getElementById(`back-${vid}`);
+  const title = document.getElementById(`title-${vid}`);
+  const topRight = document.getElementById(`topRight-${vid}`);
+  const sheet = document.getElementById(`sheet-${vid}`);
+
+  foot.classList.add("hidden"); foot.innerHTML = "";
+  sheet.classList.remove("open"); sheet.innerHTML = "";
+  topRight.innerHTML = "";
+
+  const isW3Dedicated = (vid === "w3" && (st.view === "review" || st.view === "history"));
+  const showWeaverTabs = (st.view === "mine");
+  const showBack = (!showWeaverTabs && !isW3Dedicated);
+
+  back.classList.toggle("hidden", !showBack);
+  tabs.classList.toggle("hidden", !showWeaverTabs && !isW3Dedicated);
+
+  const labelMap = { mine: "我的", about: "关于与说明", login: "审核人员登录", review: "审核工作台", history: "审核记录" };
+  title.textContent = `[${vid.toUpperCase().replace("W","W-0")}] ${labelMap[st.view] || ""}`;
+
+  if (st.view === "review") {
+    topRight.innerHTML = vid === "w3"
+      ? `<button type="button" class="wf-btn sm" onclick="doLogout('w3')">退出</button>`
+      : `<button type="button" class="wf-btn sm" onclick="S.${vid}.view='history';renderOne('${vid}')">记录</button>`;
+  } else if (st.view === "history") {
+    topRight.innerHTML = `<button type="button" class="wf-btn sm" onclick="doLogout('${vid}')">退出审核</button>`;
+  } else {
+    topRight.innerHTML = `<span class="wf-tag dash">织女端</span>`;
+  }
+
+  if (st.view === "mine") {
+    scroll.innerHTML = renderMineBase(vid, st);
+    if (vid === "w2" && st.sheetLogin) {
+      sheet.classList.add("open");
+      sheet.innerHTML = `
+        <div class="wf-sheet-body">
+          <div class="wf-row"><b style="font-size:14px;">审核人员账号登录</b><button type="button" class="wf-btn sm" onclick="S.w2.sheetLogin=false;renderOne('w2')">取消</button></div>
+          <input class="wf-input" value="${esc(st.acc)}" placeholder="审核人员账号" oninput="S.w2.acc=this.value" />
+          <input class="wf-input" type="password" value="${esc(st.pwd)}" placeholder="登录密码" oninput="S.w2.pwd=this.value" />
+          <button type="button" class="wf-btn dark full" onclick="doLogin('w2')">登录进入审照台</button>
+        </div>
+      `;
+    }
+  } else if (st.view === "about") {
+    scroll.innerHTML = `
+      <div class="wf-box wf-col-flex" style="font-size:12px;line-height:1.5;">
+        <b>《织女订单承揽合作协议》</b>
+        <span style="color:var(--mid);">已于 2026-11-30 在线确认签署</span>
+      </div>
+      <div class="wf-box soft wf-row" style="font-size:12px;"><span>隐私保护声明</span><span>›</span></div>
+      <button type="button" class="hidden-trigger" onclick="tapVersion('w3')">
+        <span>无限天真 · v1.0.2 ${st.tapCount ? `(已点 ${st.tapCount}/5)` : ""}</span>
+        <span class="hint-note">线框标注：二级页内连点版本号 5 下触发登录</span>
+      </button>
+    `;
+  } else if (st.view === "login") {
+    scroll.innerHTML = renderLoginForm(vid, st);
+  } else if (st.view === "review") {
+    scroll.innerHTML = renderReviewBody(vid, st);
+    foot.classList.remove("hidden");
+    if (st.rejOpen) {
+      foot.innerHTML = `<button type="button" class="wf-btn dark full" onclick="submitRej('${vid}')">确认问题部位并退回织女</button>`;
+    } else {
+      foot.innerHTML = `
+        <div class="wf-grid3" style="width:100%;">
+          <button type="button" class="wf-btn dash" style="min-height:44px;" onclick="S.${vid}.seenSide=true;S.${vid}.rejOpen=true;renderOne('${vid}')">需返工</button>
+          <button type="button" class="wf-btn" style="min-height:44px;" onclick="judge('${vid}','ok')">${st.seenSide?'合格可发':'先看侧面'}</button>
+          <button type="button" class="wf-btn dark" style="min-height:44px;" onclick="judge('${vid}','exq')">${st.seenSide?'很精致':'看侧面'}</button>
+        </div>
+      `;
+    }
+  } else if (st.view === "history") {
+    scroll.innerHTML = `
+      <div class="wf-box dark wf-row">
+        <div><div style="font-size:10.5px;opacity:0.8;">审核员 ${esc(st.acc)}</div><b style="font-size:15px;">今日已完成 ${st.done} 单</b></div>
+        <button type="button" class="wf-btn sm" onclick="S.${vid}.view='review';renderOne('${vid}')">继续审照 ›</button>
+      </div>
+      ${st.hist.map((h) => `
+        <div class="wf-box wf-row">
+          <div><b style="font-size:12.5px;">${esc(h.sku)}</b><div style="font-size:11px;color:var(--mid);">${esc(h.id)} · ${esc(h.time)}</div></div>
+          <span class="wf-tag ${h.res.includes('返工')?'dash':'fill'}">${esc(h.res)}</span>
+        </div>
+      `).join("")}
+      <button type="button" class="wf-btn full" style="margin-top:auto;" onclick="doLogout('${vid}')">退出审核账号 · 返回织女端</button>
+    `;
+  }
+
+  if (isW3Dedicated) {
+    tabs.innerHTML = `
+      <button type="button" class="wf-tab ${st.view==='review'?'active':''}" onclick="S.w3.view='review';renderOne('w3')">待审队列 (${QUEUE.length})</button>
+      <button type="button" class="wf-tab ${st.view==='history'?'active':''}" onclick="S.w3.view='history';renderOne('w3')">审核记录</button>
+    `;
+  } else if (showWeaverTabs) {
+    tabs.innerHTML = `
+      <button type="button" class="wf-tab" onclick="toast('${vid}','织女「接单」Tab')">接单</button>
+      <button type="button" class="wf-tab" onclick="toast('${vid}','织女「干活」Tab')">干活</button>
+      <button type="button" class="wf-tab" onclick="toast('${vid}','织女「领毛线」Tab')">领毛线</button>
+      <button type="button" class="wf-tab active" onclick="S.${vid}.view='mine';renderOne('${vid}')">我的</button>
+    `;
+  }
+}
+
+function renderAll() { for (const v of VARIANTS) renderOne(v.id); }
+function syncAll(mode) {
+  document.querySelectorAll(".wf-pill[data-sync]").forEach((b) => b.classList.toggle("active", b.dataset.sync === mode));
+  for (const v of VARIANTS) {
+    const st = S[v.id];
+    st.sheetLogin = false;
+    if (mode === "mine") { st.view = "mine"; st.tapCount = 0; }
+    else if (mode === "login") {
+      if (v.id === "w2") { st.view = "mine"; st.sheetLogin = true; }
+      else { st.view = "login"; }
+    } else if (mode === "custom") {
+      st.loggedIn = true; st.view = "review"; st.qIdx = 0; st.angle = "front";
+      st.seenSide = (v.id === "w1" || v.id === "w3"); st.rejOpen = false;
+    } else if (mode === "defect") {
+      st.loggedIn = true; st.view = "review"; st.qIdx = 1; st.angle = "side";
+      st.seenSide = true; st.rejOpen = true;
+    } else if (mode === "history") {
+      st.loggedIn = true; st.view = "history";
+    }
+    renderOne(v.id);
+  }
+}
+
+initState();
+buildBoard();
+renderAll();
+</script>
+</body>
+</html>
