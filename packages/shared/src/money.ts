@@ -47,9 +47,19 @@ export function sumFen(values: readonly Fen[]): Fen {
   return asFen(acc);
 }
 
+/** O(1) safe-integer multiplication of a Fen unit amount by an integer quantity. */
+export function mulFen(unitFen: Fen, qty: number): Fen {
+  const unit = asFen(unitFen);
+  if (!Number.isSafeInteger(qty)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Quantity must be a safe integer, got: ${qty}`);
+  }
+  return asFen((unit as number) * qty);
+}
+
 export function formatYuan(fen: Fen): string {
-  const sign = fen < 0 ? "-" : "";
-  const abs = Math.abs(fen);
+  const safe = asFen(fen);
+  const sign = safe < 0 ? "-" : "";
+  const abs = Math.abs(safe);
   const yuan = Math.floor(abs / 100);
   const cents = String(abs % 100).padStart(2, "0");
   return `${sign}¥${yuan}.${cents}`;
@@ -102,9 +112,10 @@ export function calculateBomMaterialCost(
     if (!Number.isInteger(spec.unitWeightG) || spec.unitWeightG <= 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Invalid unitWeightG for ${entry.yarnCode}: ${spec.unitWeightG}`);
     }
+    const unitCostFen = asNonNegativeFen(spec.unitCostFen);
 
     const consumedG = Math.ceil((entry.netWeightG * (10000 + wasteRateBp)) / 10000);
-    const costFen = asNonNegativeFen(Math.ceil((consumedG * spec.unitCostFen) / spec.unitWeightG));
+    const costFen = asNonNegativeFen(Math.ceil((consumedG * unitCostFen) / spec.unitWeightG));
     yarnCost += costFen;
     items.push({ yarnCode: entry.yarnCode, netWeightG: entry.netWeightG, consumedG, costFen });
   }

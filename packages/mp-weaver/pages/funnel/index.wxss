@@ -54,6 +54,34 @@
   flex-direction: column;
 }
 
+.welcome-pane {
+  flex: 1;
+  min-height: 0;
+}
+
+.version-footer {
+  margin-top: auto;
+  min-height: 88rpx;
+  padding: 16rpx 12rpx 4rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6rpx;
+}
+
+.version-footer-text {
+  font-size: 24rpx;
+  font-weight: 500;
+  color: rgba(17, 24, 39, 0.64);
+}
+
+.version-footer-hint {
+  font-size: 24rpx;
+  font-weight: 500;
+  color: #293b63;
+}
+
 .onboard-flex {
   flex: 1;
   min-height: 0;
@@ -80,8 +108,13 @@
   border-radius: 999rpx;
   background: #eaf5ee;
   color: #177245;
-  font-size: 26rpx;
+  font-size: 24rpx;
   font-weight: 600;
+}
+
+.pass-pill.warn-pill {
+  background: #fcf4e6;
+  color: #945610;
 }
 
 .step-head {
@@ -113,12 +146,6 @@
   border-radius: 50%;
   background: #293b63;
   flex-shrink: 0;
-}
-
-.divider {
-  height: 1rpx;
-  background: rgba(17, 24, 39, 0.09);
-  margin: 20rpx 0;
 }
 
 .picker-box {
@@ -189,7 +216,7 @@
 .full-left {
   justify-content: flex-start;
   padding-left: 0;
-  min-height: 76rpx;
+  min-height: 88rpx;
 }
 
 .filled-addr-card {
@@ -221,7 +248,7 @@
 }
 
 .addr-act {
-  min-height: 72rpx;
+  min-height: 88rpx;
   display: inline-flex;
   align-items: center;
   font-size: 28rpx;
@@ -350,7 +377,10 @@
 
 .sheet-mask {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
   background: rgba(0, 0, 0, 0.5);
   display: flex;
   align-items: flex-end;
@@ -441,7 +471,7 @@
 
 .slot-mark {
   color: #293b63;
-  font-size: 32rpx;
+  font-size: 34rpx;
   font-weight: 700;
 }
 
@@ -453,8 +483,12 @@
 }
 
 .copy-pill {
-  padding: 10rpx 20rpx;
-  border-radius: 12rpx;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 88rpx;
+  padding: 0 24rpx;
+  border-radius: 14rpx;
   background: #f0f3f9;
   border: 2rpx solid #cfd7e8;
   color: #293b63;

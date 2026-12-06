@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, type UserDoc } from "@wxtz/shared";
+import { AppError, ERROR_CODES, type ReviewerAccountDoc, type UserDoc } from "@wxtz/shared";
 
 const ENC_PREFIX = "enc:v1:";
 
@@ -66,7 +66,10 @@ export function decryptBankCard(stored: string, secret?: string): string {
     const iv = Buffer.from(parts[0]!, "base64");
     const tag = Buffer.from(parts[1]!, "base64");
     const ciphertext = Buffer.from(parts[2]!, "base64");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    if (iv.length !== 12 || tag.length !== 16) {
+      throw new Error("invalid gcm iv/tag length");
+    }
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   } catch {
@@ -93,4 +96,61 @@ export function sanitizeUserForClient(user: UserDoc): ClientSafeUserDoc {
     hasBankCard,
     bankCardMasked: hasBankCard && last4 ? maskBankCard(last4) : undefined,
   };
+}
+
+const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1 } as const;
+
+export function hashReviewerPassword(password: string): string {
+  if (typeof password !== "string" || password.trim().length < 6) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员密码须为至少 6 位非空字符");
+  }
+  const saltHex = crypto.randomBytes(16).toString("hex");
+  const hashHex = crypto.scryptSync(password, saltHex, 64, SCRYPT_OPTIONS).toString("hex");
+  return `scrypt$${saltHex}$${hashHex}`;
+}
+
+function parseScryptHash(storedHash: string): { saltHex: string; expectedBuf: Buffer } | null {
+  if (typeof storedHash !== "string") return null;
+  const parts = storedHash.split("$");
+  const [scheme, saltHex, expectedHex] = parts;
+  if (parts.length !== 3 || scheme !== "scrypt" || !saltHex || !expectedHex || !/^[0-9a-f]{128}$/i.test(expectedHex)) {
+    return null;
+  }
+  return { saltHex, expectedBuf: Buffer.from(expectedHex, "hex") };
+}
+
+export function verifyReviewerPassword(password: string, storedHash: string): boolean {
+  if (typeof password !== "string" || !password) return false;
+  const parsed = parseScryptHash(storedHash);
+  if (!parsed) return false;
+  try {
+    const actualBuf = crypto.scryptSync(password, parsed.saltHex, 64, SCRYPT_OPTIONS);
+    return actualBuf.length === parsed.expectedBuf.length && crypto.timingSafeEqual(actualBuf, parsed.expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyReviewerPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (typeof password !== "string" || !password) return false;
+  const parsed = parseScryptHash(storedHash);
+  if (!parsed) return false;
+  try {
+    const actualBuf = await new Promise<Buffer>((resolve, reject) => {
+      crypto.scrypt(password, parsed.saltHex, 64, SCRYPT_OPTIONS, (err, derivedKey) => {
+        if (err) reject(err);
+        else resolve(derivedKey);
+      });
+    });
+    return actualBuf.length === parsed.expectedBuf.length && crypto.timingSafeEqual(actualBuf, parsed.expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+export type ClientSafeReviewerDoc = Omit<ReviewerAccountDoc, "passwordHash">;
+
+export function sanitizeReviewerForClient(doc: ReviewerAccountDoc): ClientSafeReviewerDoc {
+  const { passwordHash: _passwordHash, ...rest } = doc;
+  return rest;
 }

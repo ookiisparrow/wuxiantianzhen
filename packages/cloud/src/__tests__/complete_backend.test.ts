@@ -649,15 +649,38 @@ test("2. Douyin admin.importDouyinLogistics advances ready_to_ship -> shipped ->
   assert.equal(badCsv.ok, false);
   if (!badCsv.ok) assert.equal(badCsv.code, "VALIDATION_ERROR");
 
-  // Step 1: Import waybill trackingNo -> ready_to_ship -> shipped
+  // Step 1a: Import waybill trackingNo WITHOUT pickedUpAtMs -> shipment enters `pickup_scheduled`, package STAYS `ready_to_ship`
   const tShip = tSeal + 30 * MINUTE_MS;
-  const log1 = await dispatchCloudAction(
-    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: tShip },
+  const logSched = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: tShip - 5 * MINUTE_MS },
     "admin.importDouyinLogistics",
     {
       rows: [
         { externalOrderId: "6912345678901234567", trackingNo: "ZT777888999", carrierCode: "zhongtong" },
         { externalOrderId: "6999999999999999999", trackingNo: "ZT000" },
+      ],
+    },
+  );
+  assert.equal(logSched.ok, true);
+  assert.equal((logSched as any).data.pickupScheduledUpdated, 1);
+  assert.equal((logSched as any).data.shippedUpdated, 0);
+  assert.deepEqual((logSched as any).data.notFoundIds, ["6999999999999999999"]);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.status, "ready_to_ship");
+  assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId)))?.status, "pickup_scheduled");
+
+  // Step 1b: Import real courier pickup (`pickedUpAtMs` from 揽件时间) -> ready_to_ship -> shipped + clamps speedFactor
+  const log1 = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: SECRET, adminToken, nowUtcMs: tShip },
+    "admin.importDouyinLogistics",
+    {
+      rows: [
+        {
+          externalOrderId: "6912345678901234567",
+          trackingNo: "ZT777888999",
+          carrierCode: "zhongtong",
+          pickedUpAtMs: tShip,
+        },
+        { externalOrderId: "6999999999999999999", trackingNo: "ZT000", pickedUpAtMs: tShip },
       ],
     },
   );

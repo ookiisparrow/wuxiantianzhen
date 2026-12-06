@@ -77,18 +77,56 @@ test("Dev seed drives every admin workspace and the core mini-program flows with
   assert.equal(dash.user.bankCardEncrypted, undefined);
   assert.equal(dash.user.bankCardMasked, "**** **** **** 8821");
 
-  // Seeded volunteer review is reachable and closes with 3 unanimous votes.
-  const answers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
-  for (let i = 0; i < 3; i++) {
-    const openid = i === 0 ? SEED.buyer.openid : `oid_seed_vol_${i}`;
-    if (i > 0) await mp("mp-buyer", openid, "auth.login", { phone: `1397000000${i}` });
-    await mp("mp-buyer", openid, "volunteer.passExam", { answers });
-    const pending = await mp("mp-buyer", openid, "volunteer.listPending");
-    assert.ok(pending.pendingReviews.some((r: { _id: string }) => r._id === SEED.reviews.volunteerPending));
-    await mp("mp-buyer", openid, "volunteer.vote", { reviewId: SEED.reviews.volunteerPending, score: 5, tags: [], dwellMs: 2500 });
-  }
-  const volPkg = await db.get<{ _id: string; status: string }>(COLLECTIONS.ORDER_PACKAGES, SEED.packages.volunteerReview);
-  assert.equal(volPkg?.status, "awaiting_seal");
+  // Seeded reviewer account logs in on mp-weaver (no users record needed) and approves pending review in 1 decision.
+  const revLogin = await mp("mp-weaver", "oid_seed_reviewer_guest", "reviewer.login", {
+    username: SEED.reviewer.username,
+    password: SEED.reviewer.password,
+  });
+  const reviewerToken = revLogin.token as string;
+  assert.equal("passwordHash" in revLogin.reviewer, false);
+
+  const pendingRes = await dispatchCloudAction(
+    ctx({ app: "mp-weaver", openid: "oid_seed_reviewer_guest", invocationSource: "mp_client", reviewerToken }),
+    "reviewer.listPending",
+    {},
+  );
+  assert.equal(pendingRes.ok, true);
+  const pendingData = (pendingRes as { data: any }).data;
+  assert.ok(pendingData.pendingReviews.length >= 3);
+  const seededItem = pendingData.pendingReviews.find((r: { _id: string }) => r._id === SEED.reviews.reviewerPending);
+  assert.ok(seededItem);
+  assert.equal("weaverId" in seededItem, false);
+  assert.equal(seededItem.customEmbroideryText, "L.M");
+  assert.equal(seededItem.skuName, "天真宝宝·sasa 挂件");
+
+  const cardRes = await dispatchCloudAction(
+    ctx({ app: "mp-weaver", openid: "oid_seed_reviewer_guest", invocationSource: "mp_client", reviewerToken }),
+    "reviewer.getCard",
+    { reviewId: SEED.reviews.reviewerPending },
+  );
+  assert.equal(cardRes.ok, true);
+  assert.equal("weaverId" in (cardRes as { data: any }).data, false);
+
+  const decideRes = await dispatchCloudAction(
+    ctx({ app: "mp-weaver", openid: "oid_seed_reviewer_guest", invocationSource: "mp_client", reviewerToken }),
+    "reviewer.decide",
+    { reviewId: SEED.reviews.reviewerPending, verdict: "exquisite", dwellMs: 2500 },
+  );
+  assert.equal(decideRes.ok, true);
+  assert.equal((decideRes as { data: any }).data.reviewStatus, "approved");
+
+  const revPkg = await db.get<{ _id: string; status: string }>(COLLECTIONS.ORDER_PACKAGES, SEED.packages.reviewerPending);
+  assert.equal(revPkg?.status, "awaiting_seal");
+
+  const histRes = await dispatchCloudAction(
+    ctx({ app: "mp-weaver", openid: "oid_seed_reviewer_guest", invocationSource: "mp_client", reviewerToken }),
+    "reviewer.listHistory",
+    {},
+  );
+  assert.equal(histRes.ok, true);
+  assert.equal((histRes as { data: any }).data.decisions.length, 3);
+  assert.equal((histRes as { data: any }).data.stats.todayDone, 3);
+  assert.equal((histRes as { data: any }).data.stats.exquisiteCount, 11);
 
   // Buyer order -> pay -> dispatch lands on a seeded weaver.
   const order = await mp("mp-buyer", SEED.buyer.openid, "buyer.createOrder", {

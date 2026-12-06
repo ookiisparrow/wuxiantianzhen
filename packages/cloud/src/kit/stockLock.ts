@@ -11,6 +11,15 @@ import { weaverStockId } from "./ids.ts";
 
 export const STOCK_RESERVE_TTL_MS = 15 * MINUTE_MS;
 
+function computeOldestCreatedAt(items: readonly WeaverStockDoc["items"][number][], fallbackMs: number): number {
+  if (items.length === 0) return fallbackMs;
+  let minTs = items[0]!.createdAt;
+  for (let i = 1; i < items.length; i++) {
+    if (items[i]!.createdAt < minTs) minTs = items[i]!.createdAt;
+  }
+  return minTs;
+}
+
 /**
  * Registers items from a mid-making cancelled core package into `weaverStock` for priority reuse.
  */
@@ -21,35 +30,48 @@ export async function registerCancelledPackageToWeaverStock(
 ): Promise<void> {
   if (!pkg.assignedWeaverId) return;
   for (const item of pkg.itemsSnapshot) {
+    if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
     const id = weaverStockId(pkg.assignedWeaverId, item.skuCode);
+    const newItems: WeaverStockDoc["items"] = Array.from({ length: item.qty }, () => ({
+      sourceType: "cancelled_order" as const,
+      sourcePkgId: pkg._id,
+      createdAt: nowUtcMs,
+    }));
+
     const existing = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id);
     if (!existing) {
-      await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+      const ins = await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
         _id: id,
         weaverId: pkg.assignedWeaverId,
         skuCode: item.skuCode,
         availableQty: item.qty,
         reservedQty: 0,
         reservations: [],
-        items: [{ sourceType: "cancelled_order", sourcePkgId: pkg._id, createdAt: nowUtcMs }],
+        items: newItems,
         oldestCreatedAt: nowUtcMs,
         version: 1,
         updatedAt: nowUtcMs,
       });
-    } else {
-      await db.atomicUpdate<WeaverStockDoc>(
-        COLLECTIONS.WEAVER_STOCK,
-        id,
-        () => true,
-        (cur) => ({
+      if (ins.inserted) continue;
+    }
+
+    await db.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK,
+      id,
+      () => true,
+      (cur) => {
+        const mergedItems = [...cur.items, ...newItems];
+        const wasEmpty = cur.availableQty + cur.reservedQty === 0 || cur.items.length === 0;
+        return {
           ...cur,
           availableQty: cur.availableQty + item.qty,
-          items: [...cur.items, { sourceType: "cancelled_order", sourcePkgId: pkg._id, createdAt: nowUtcMs }],
+          items: mergedItems,
+          oldestCreatedAt: wasEmpty ? nowUtcMs : computeOldestCreatedAt(mergedItems, nowUtcMs),
           version: cur.version + 1,
           updatedAt: nowUtcMs,
-        }),
-      );
-    }
+        };
+      },
+    );
   }
 }
 
@@ -133,7 +155,7 @@ export async function commitPaidStockReservation(
       updatedAt: now,
     }),
   );
-  return res.doc?.weaverId;
+  return res.updated ? res.doc?.weaverId : undefined;
 }
 
 /**
@@ -212,17 +234,23 @@ export async function consumeReadyStockForAcceptedOffer(
     id,
     (cur) => {
       const reservedForUs = cur.reservations.filter(isOurs).reduce((s, r) => s + r.qty, 0);
-      return reservedForUs >= params.qty || cur.availableQty >= params.qty;
+      return reservedForUs + cur.availableQty >= params.qty;
     },
     (cur) => {
       const reservedForUs = cur.reservations.filter(isOurs).reduce((s, r) => s + r.qty, 0);
-      if (reservedForUs >= params.qty) {
+      const remainingItems = cur.items.slice(params.qty);
+      const nextOldest = computeOldestCreatedAt(remainingItems, now);
+      if (reservedForUs > 0) {
+        const fromReserved = Math.min(reservedForUs, params.qty);
+        const excessReserved = reservedForUs - fromReserved;
+        const fromAvailable = params.qty - fromReserved;
         return {
           ...cur,
           reservedQty: Math.max(0, cur.reservedQty - reservedForUs),
-          availableQty: cur.availableQty + (reservedForUs - params.qty),
+          availableQty: cur.availableQty + excessReserved - fromAvailable,
           reservations: cur.reservations.filter((r) => !isOurs(r)),
-          items: cur.items.slice(params.qty),
+          items: remainingItems,
+          oldestCreatedAt: nextOldest,
           version: cur.version + 1,
           updatedAt: now,
         };
@@ -230,7 +258,8 @@ export async function consumeReadyStockForAcceptedOffer(
       return {
         ...cur,
         availableQty: cur.availableQty - params.qty,
-        items: cur.items.slice(params.qty),
+        items: remainingItems,
+        oldestCreatedAt: nextOldest,
         version: cur.version + 1,
         updatedAt: now,
       };

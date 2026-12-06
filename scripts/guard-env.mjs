@@ -5,8 +5,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = process.cwd();
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".zip"]);
 const FORBIDDEN = [
   { label: "Legacy CloudBase envId", token: "cloudbase-d4gcssqbv06865479" },
   { label: "Legacy MiniProgram appId", token: "wxcbd2fb68b81bcfb1" },
@@ -19,8 +21,9 @@ const IGNORE_DIRS = new Set(["node_modules", "dist", ".git", "docs", "archive"])
 const hits = [];
 
 function scanFile(filePath) {
-  const rel = path.relative(ROOT, filePath);
+  const rel = path.relative(ROOT, filePath).replace(/\\/g, "/");
   if (rel === "scripts/guard-env.mjs") return;
+  if (BINARY_EXTS.has(path.extname(filePath).toLowerCase())) return;
   let content;
   try {
     content = fs.readFileSync(filePath, "utf8");
@@ -33,7 +36,7 @@ function scanFile(filePath) {
     }
   }
   if (/^packages\/mp-(buyer|weaver)\/app\.ts$/.test(rel)) {
-    if (/localDev\s*:\s*\{[\s\S]*?enabled\s*:\s*true/.test(content)) {
+    if (/localDev\s*:\s*\{[^}]*enabled\s*:\s*true/.test(content)) {
       hits.push({
         file: rel,
         label: "Hardcoded localDev.enabled: true in MiniProgram app.ts (must gate via envVersion === 'develop')",

@@ -15,6 +15,8 @@ import {
   createMockExternalPorts,
   dispatchCloudAction,
   loginOrMergeUser,
+  signReviewerJwt,
+  upsertReviewerAccount,
 } from "../index.ts";
 
 const SECRET = "wxtz-entry-hardening-secret-2026";
@@ -143,14 +145,33 @@ test("#3: Router boundary parsers reject undefined/malformed inputs instead of c
   if (!badSeal.ok) assert.equal(badSeal.code, ERROR_CODES.VALIDATION_ERROR);
   assert.equal(ports.logs.imageChecks.length, 0, "Missing sealedPhotoFileId must fail before calling contentSec");
 
-  // Missing score / dwellMs in volunteer.vote MUST fail validation (not coerce to NaN)
-  const badVote = await dispatchCloudAction(
+  // Missing verdict / dwellMs in reviewer.decide MUST fail validation (not coerce to NaN)
+  const revAcc = await upsertReviewerAccount(db, {
+    username: "rev_parse_01",
+    displayName: "解析测试审照员",
+    password: "password123",
+    nowUtcMs: t0,
+  });
+  const reviewerToken = signReviewerJwt(
+    { sub: revAcc._id, username: revAcc.username, displayName: revAcc.displayName, role: "reviewer", exp: t0 + DAY_MS },
+    SECRET,
+  );
+  const badDecide = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_rev_parse", adminJwtSecret: SECRET, reviewerToken, nowUtcMs: t0 },
+    "reviewer.decide",
+    { reviewId: "rev_1" },
+  );
+  assert.equal(badDecide.ok, false);
+  if (!badDecide.ok) assert.equal(badDecide.code, ERROR_CODES.VALIDATION_ERROR);
+
+  // Legacy volunteer.vote route is removed and returns NOT_FOUND
+  const legacyVote = await dispatchCloudAction(
     { db, ports, app: "mp-buyer", openid: "oid_b_parse", adminJwtSecret: SECRET, nowUtcMs: t0 },
     "volunteer.vote",
     { reviewId: "rev_1" },
   );
-  assert.equal(badVote.ok, false);
-  if (!badVote.ok) assert.equal(badVote.code, ERROR_CODES.VALIDATION_ERROR);
+  assert.equal(legacyVote.ok, false);
+  if (!legacyVote.ok) assert.equal(legacyVote.code, ERROR_CODES.NOT_FOUND);
 
   // Missing decision or invalid decision in weaver.respondOffer MUST fail validation
   const badOffer = await dispatchCloudAction(
@@ -188,7 +209,7 @@ test("#4 & #15: mchId is strictly server-determined and fake/incomplete addresse
     yarnPoolAccrualFen: asFen(600),
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
-    qcOwner: "platform",
+    qcOwner: "reviewer_or_admin",
     trafficCommissionBp: 0,
     requiresEnrollment: false,
     status: "active",

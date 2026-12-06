@@ -24,15 +24,15 @@ export const newPatternId = (): string => prefixedId("pat");
 
 // Deterministic primary / idempotency keys (docs/07 §3 & §6)
 export const recruitFunnelId = (userId: string): string => `funnel_${userId}`;
-export const volunteerId = (userId: string): string => `vol_${userId}`;
+export const reviewerAccountId = (username: string): string => `revacc_${username.trim().toLowerCase()}`;
 export const weaverAccountId = (userId: string): string => `acc_${userId}`;
 export const weaverStockId = (weaverId: string, skuCode: string): string => `stock_${weaverId}_${skuCode}`;
 export const styleEnrollmentId = (skuCode: string, weaverId: string): string => `enroll_${skuCode}_${weaverId}`;
 export const externalOrderIndexId = (channel: OrderChannel, externalOrderId: string): string =>
   `${channel}:${externalOrderId}`;
 export const dispatchOfferId = (packageId: string, attemptNo: number): string => `offer_${packageId}_${attemptNo}`;
-export const volunteerVoteId = (reviewId: string, volunteerUserId: string): string =>
-  `vote_${reviewId}_${volunteerUserId}`;
+export const reviewDecisionId = (reviewId: string, reviewerId: string): string =>
+  `dec_${reviewId}_${reviewerId}`;
 export const shipmentId = (packageId: string): string => `ship_${packageId}`;
 export const paymentId = (orderId: string): string => `pay_${orderId}`;
 export const refundId = (orderId: string, seq: number): string => `ref_${orderId}_${seq}`;

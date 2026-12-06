@@ -1,5 +1,4 @@
-declare const wx: any;
-declare function App(opts: Record<string, any>): void;
+import { initBuyerCloudRuntime } from "./utils/cloud";
 
 function isWeChatDevelopEnv(): boolean {
   try {
@@ -20,6 +19,10 @@ function isWeChatDevToolsSimulator(): boolean {
 
 App({
   globalData: {
+    cloudEnvId: "",
+    cloudResourceAppid: "", // Host MiniProgram AppID when sharing another same-entity CloudBase env; keep empty on host app
+    _cloudInstance: null as any,
+    _cloudInitPromise: null as Promise<any> | null,
     referrerCreatorId: "",
     pendingCheckoutProductId: "",
     localDev: {
@@ -38,7 +41,7 @@ App({
       this.globalData.localDev.apiUrl = `${origin}/wxtz-api`;
     }
     if (!this.globalData.localDev.enabled && wx.cloud) {
-      wx.cloud.init({ traceUser: true });
+      initBuyerCloudRuntime(this.globalData);
     }
     if (opts?.query?.ref) {
       this.globalData.referrerCreatorId = String(opts.query.ref);

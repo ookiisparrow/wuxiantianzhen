@@ -16,7 +16,7 @@
           <text class="badge-pill {{headWork.status === 'awaiting_seal' ? 'ok' : headWork.status === 'ready_to_ship' ? 'ok' : 'brand'}}">{{headWork.status === 'awaiting_seal' ? '可以装袋寄出啦' : headWork.status === 'photo_review' ? '等待看照片' : headWork.status === 'ready_to_ship' ? '等快递员拿走' : '正在做'}}</text>
           <text
             class="ret-link"
-            wx:if="{{headWork.status === 'making' || headWork.status === 'awaiting_seal'}}"
+            wx:if="{{headWork.status === 'making'}}"
             data-id="{{headWork._id}}"
             bindtap="onOpenAbandon"
           >有急事退回 ›</text>
@@ -27,7 +27,7 @@
         <text class="focus-sub" wx:if="{{headWork.status === 'making'}}">正在钩 第 1 圈 · {{headWork.dueText}} · 到手 ¥{{headWork.craftYuanShort}}</text>
         <text class="focus-sub" wx:elif="{{headWork.status === 'awaiting_seal'}}">装好袋子预约取件即解锁下一单 · 到手 ¥{{headWork.craftYuanShort}}</text>
         <text class="focus-sub" wx:elif="{{headWork.status === 'photo_review'}}">照片已收到，一般 2 小时内看完并通知你装袋寄出。</text>
-        <text class="focus-sub" wx:else>已预约上门取件 · 到手 ¥{{headWork.craftYuanShort}}</text>
+        <text class="focus-sub" wx:else>{{headWork.channel === 'douyin_online' ? (headWork.labelVerified ? '快递面单已核对 · 到手 ¥' + headWork.craftYuanShort : '快递上门时扫面单核对 · 到手 ¥' + headWork.craftYuanShort) : '已预约上门取件 · 到手 ¥' + headWork.craftYuanShort}}</text>
 
         <view class="prog-track" wx:if="{{headWork.status === 'making'}}">
           <view class="prog-fill" style="width: 38%;"></view>
@@ -78,7 +78,7 @@
         查看照片结果
       </button>
       <button wx:else class="v10-cta" bindtap="onOpenDoneView">
-        查看寄件进度
+        {{headWork.channel === 'douyin_online' && !headWork.labelVerified ? '扫快递面单核对' : '查看寄件进度'}}
       </button>
     </view>
 
@@ -129,6 +129,12 @@
               data-id="{{item._id}}"
               bindtap="onOpenSubmit"
             >去装袋</button>
+            <button
+              wx:elif="{{item.status === 'ready_to_ship' && item.channel === 'douyin_online'}}"
+              class="q-ret-btn brand-btn"
+              data-id="{{item._id}}"
+              bindtap="onOpenSubmit"
+            >{{item.labelVerified ? '查看面单' : '扫面单核对'}}</button>
           </view>
         </view>
       </view>

@@ -5,7 +5,7 @@ import { AppError, ERROR_CODES } from "@wxtz/shared";
  * Eliminates silent `String(undefined) === "undefined"` and `Number(undefined) === NaN` coercion bugs.
  */
 
-export function requireString(value: unknown, field: string): string {
+export function requireString(value: unknown, field: string, maxLen?: number): string {
   if (typeof value !== "string") {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为非空字符串`);
   }
@@ -13,24 +13,56 @@ export function requireString(value: unknown, field: string): string {
   if (!trimmed) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 不能为空`);
   }
+  if (maxLen !== undefined && trimmed.length > maxLen) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 长度不能超过 ${maxLen} 字符`);
+  }
   return trimmed;
 }
 
-export function optionalString(value: unknown, field: string): string | undefined {
+export function optionalString(value: unknown, field: string, maxLen?: number): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为字符串`);
   }
   const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  if (trimmed.length === 0) return undefined;
+  if (maxLen !== undefined && trimmed.length > maxLen) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 长度不能超过 ${maxLen} 字符`);
+  }
+  return trimmed;
 }
 
-export function allowEmptyString(value: unknown, field: string, fallback = ""): string {
+export function allowEmptyString(value: unknown, field: string, fallback = "", maxLen?: number): string {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== "string") {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为字符串`);
   }
-  return value.trim();
+  const trimmed = value.trim();
+  if (maxLen !== undefined && trimmed.length > maxLen) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 长度不能超过 ${maxLen} 字符`);
+  }
+  return trimmed;
+}
+
+export function requireEnum<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
+  const s = requireString(value, field);
+  if (!(allowed as readonly string[]).includes(s)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为 ${allowed.join("、")} 之一`);
+  }
+  return s as T;
+}
+
+export function optionalEnum<T extends string>(
+  value: unknown,
+  field: string,
+  allowed: readonly T[],
+): T | undefined {
+  const s = optionalString(value, field);
+  if (s === undefined) return undefined;
+  if (!(allowed as readonly string[]).includes(s)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为 ${allowed.join("、")} 之一`);
+  }
+  return s as T;
 }
 
 export function requireInt(value: unknown, field: string): number {
@@ -82,10 +114,13 @@ export function optionalBoolean(value: unknown, field: string): boolean | undefi
   return requireBoolean(value, field);
 }
 
-export function optionalStringArray(value: unknown, field: string): string[] {
+export function optionalStringArray(value: unknown, field: string, maxItems?: number): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 必须为字符串数组`);
+  }
+  if (maxItems !== undefined && value.length > maxItems) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 ${field} 最多允许 ${maxItems} 项`);
   }
   return value.map((item, idx) => requireString(item, `${field}[${idx}]`));
 }

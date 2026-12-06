@@ -231,7 +231,8 @@
       <button
         class="v10-cta {{bagStickerCode && sealedPhotoFileId ? '' : 'muted-cta'}}"
         bindtap="onNextToShip"
-      >下一步，预约上门取件</button>
+        disabled="{{submitting}}"
+      >{{channel === 'douyin_online' ? (submitting ? '正在提交...' : '封好了，等快递上门') : '下一步，预约上门取件'}}</button>
     </view>
   </block>
 
@@ -322,6 +323,74 @@
         bindtap="onConfirmSelfShip"
         disabled="{{submitting}}"
       >{{submitting ? '正在提交...' : '提交单号'}}</button>
+    </view>
+  </block>
+
+  <block wx:elif="{{step === 'douyin_wait'}}">
+    <view class="row-between seal-head">
+      <text class="v10-h1" style="margin: 0;">{{labelVerified ? '这袋已核对好' : '快递上门时扫面单'}}</text>
+      <text class="badge-pill {{labelVerified ? 'ok' : 'brand'}}">{{labelVerified ? '已核对一致' : '等快递上门'}}</text>
+    </view>
+    <text class="v10-lead lead-tight">{{labelVerified ? '请把这张快递单贴在这袋上，快递员拿走后就会记进收入。' : '不用写地址也不用出邮费，快递员打出面单后扫一下条码防贴错。'}}</text>
+
+    <view class="douyin-bag-card">
+      <text class="douyin-bag-label">这袋包装袋编号</text>
+      <text class="douyin-bag-num">{{bagShortDisplay}}</text>
+      <view class="kv-list" style="margin-top: 16rpx;">
+        <view class="kv-row">
+          <text class="kv-key">里面款式</text>
+          <text class="kv-val">{{packageTitle}}</text>
+        </view>
+        <view class="kv-row">
+          <text class="kv-key">寄往地区</text>
+          <text class="kv-val">{{destArea}}</text>
+        </view>
+        <view class="kv-row">
+          <text class="kv-key">快递单号</text>
+          <text class="kv-val">{{boundTrackingNo || '等平台安排快递员'}}</text>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{!labelVerified && showManualDouyinTrack}}" class="manual-track-box">
+      <text class="field-label">手动输入快递单号</text>
+      <input
+        class="big-input"
+        style="height: 88rpx; min-height: 88rpx;"
+        value="{{douyinScanInput}}"
+        bindinput="onInputDouyinTrack"
+        placeholder="输入面单上的快递单号"
+      />
+    </view>
+
+    <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
+
+    <view class="bottom-auto">
+      <block wx:if="{{labelVerified}}">
+        <button class="v10-cta" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
+        <view class="v10-link-btn full" bindtap="onOpenCourierHelp">
+          <text>快递没来？找客服</text>
+        </view>
+      </block>
+      <block wx:elif="{{showManualDouyinTrack}}">
+        <button
+          class="v10-cta {{douyinScanInput.length >= 6 ? '' : 'muted-cta'}}"
+          bindtap="onSubmitManualDouyinTrack"
+          disabled="{{submitting}}"
+        >{{submitting ? '正在核对...' : '确认核对单号'}}</button>
+        <view class="v10-link-btn full" bindtap="onToggleManualDouyinTrack">
+          <text>返回扫码核对</text>
+        </view>
+      </block>
+      <block wx:else>
+        <button class="v10-cta" bindtap="onScanDouyinWaybill" disabled="{{submitting}}">
+          {{submitting ? '正在核对...' : '扫一扫快递面单'}}
+        </button>
+        <view class="row-between">
+          <view class="v10-link-btn brand" bindtap="onToggleManualDouyinTrack">扫不出？手填单号</view>
+          <view class="v10-link-btn" bindtap="onOpenCourierHelp">快递没来？找客服</view>
+        </view>
+      </block>
     </view>
   </block>
 

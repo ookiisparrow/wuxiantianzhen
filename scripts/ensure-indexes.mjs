@@ -3,6 +3,7 @@
  * Authoritative 30-collection index specification for Tencent CloudBase (`docs/07` §3).
  * Zero hardcoded legacy `envId` — target `envId` is supplied via `WXTZ_TCB_ENV_ID` only when deploying.
  */
+import { execFileSync } from "node:child_process";
 import { ALL_COLLECTION_NAMES, COLLECTIONS } from "@wxtz/shared";
 
 /**
@@ -51,8 +52,17 @@ export const CLOUD_INDEX_SPEC = {
         { field: "updatedAt", direction: -1 },
       ],
     },
+    {
+      name: "idx_stage_starterKitStatus",
+      keys: [
+        { field: "stage", direction: 1 },
+        { field: "starterKitStatus", direction: 1 },
+      ],
+      sparse: true,
+    },
   ],
-  [COLLECTIONS.VOLUNTEERS]: [
+  [COLLECTIONS.REVIEWERS]: [
+    { name: "uk_username", keys: [{ field: "username", direction: 1 }], unique: true },
     {
       name: "idx_status_todayDate",
       keys: [
@@ -60,6 +70,7 @@ export const CLOUD_INDEX_SPEC = {
         { field: "todayDate", direction: 1 },
       ],
     },
+    { name: "idx_boundUserId", keys: [{ field: "boundUserId", direction: 1 }], sparse: true },
   ],
   [COLLECTIONS.STYLES]: [{ name: "idx_status", keys: [{ field: "status", direction: 1 }] }],
   [COLLECTIONS.PRODUCTS]: [
@@ -113,6 +124,7 @@ export const CLOUD_INDEX_SPEC = {
         { field: "reservedQty", direction: 1 },
       ],
     },
+    { name: "idx_reservedQty", keys: [{ field: "reservedQty", direction: 1 }] },
   ],
   [COLLECTIONS.ORDERS]: [
     {
@@ -130,6 +142,21 @@ export const CLOUD_INDEX_SPEC = {
         { field: "createdAt", direction: -1 },
       ],
     },
+    {
+      name: "idx_status_paidAt_createdAt",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "paidAt", direction: -1 },
+        { field: "createdAt", direction: -1 },
+      ],
+    },
+    {
+      name: "idx_status_createdAt",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "createdAt", direction: -1 },
+      ],
+    },
   ],
   [COLLECTIONS.ORDER_PACKAGES]: [
     {
@@ -141,11 +168,48 @@ export const CLOUD_INDEX_SPEC = {
       ],
     },
     {
+      name: "idx_status_dispatchableAt",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "dispatchableAt", direction: 1 },
+      ],
+    },
+    {
+      name: "idx_status_queueSeq",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "queueSeq", direction: 1 },
+      ],
+    },
+    {
+      name: "idx_status_updatedAt",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "updatedAt", direction: -1 },
+      ],
+    },
+    {
+      name: "idx_status_dueAt",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "dueAt", direction: 1 },
+      ],
+      sparse: true,
+    },
+    {
       name: "idx_weaver_status_queueSeq",
       keys: [
         { field: "assignedWeaverId", direction: 1 },
         { field: "status", direction: 1 },
         { field: "queueSeq", direction: 1 },
+      ],
+    },
+    {
+      name: "idx_weaver_status_updatedAt",
+      keys: [
+        { field: "assignedWeaverId", direction: 1 },
+        { field: "status", direction: 1 },
+        { field: "updatedAt", direction: -1 },
       ],
     },
     {
@@ -207,15 +271,16 @@ export const CLOUD_INDEX_SPEC = {
       keys: [
         { field: "targetId", direction: 1 },
         { field: "scene", direction: 1 },
+        { field: "status", direction: 1 },
       ],
     },
   ],
-  [COLLECTIONS.VOLUNTEER_VOTES]: [
+  [COLLECTIONS.REVIEW_DECISIONS]: [
     { name: "idx_reviewId", keys: [{ field: "reviewId", direction: 1 }] },
     {
-      name: "idx_volunteer_createdAt",
+      name: "idx_reviewer_createdAt",
       keys: [
-        { field: "volunteerUserId", direction: 1 },
+        { field: "reviewerId", direction: 1 },
         { field: "createdAt", direction: -1 },
       ],
     },
@@ -231,6 +296,14 @@ export const CLOUD_INDEX_SPEC = {
     { name: "idx_trackingNo", keys: [{ field: "trackingNo", direction: 1 }], sparse: true },
     { name: "idx_kuaidi100TaskId", keys: [{ field: "kuaidi100TaskId", direction: 1 }], sparse: true },
     { name: "idx_kuaidi100OrderId", keys: [{ field: "kuaidi100OrderId", direction: 1 }], sparse: true },
+    {
+      name: "idx_wxShippingSyncStatus_status",
+      keys: [
+        { field: "wxShippingSyncStatus", direction: 1 },
+        { field: "status", direction: 1 },
+      ],
+      sparse: true,
+    },
   ],
   [COLLECTIONS.PAYMENTS]: [
     { name: "uk_wxTransactionId", keys: [{ field: "wxTransactionId", direction: 1 }], unique: true, sparse: true },
@@ -253,6 +326,22 @@ export const CLOUD_INDEX_SPEC = {
     },
     { name: "idx_orderId", keys: [{ field: "orderId", direction: 1 }] },
     { name: "idx_packageId", keys: [{ field: "packageId", direction: 1 }] },
+    {
+      name: "idx_status_returnStationStatus",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "returnStationStatus", direction: 1 },
+      ],
+      sparse: true,
+    },
+    {
+      name: "idx_status_courierClaimStatus",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "courierClaimStatus", direction: 1 },
+      ],
+      sparse: true,
+    },
   ],
   [COLLECTIONS.TICKETS]: [
     {
@@ -282,7 +371,13 @@ export const CLOUD_INDEX_SPEC = {
         { field: "weekKey", direction: 1 },
       ],
     },
-    { name: "idx_weaverId", keys: [{ field: "weaverId", direction: 1 }] },
+    {
+      name: "idx_weaverId_status",
+      keys: [
+        { field: "weaverId", direction: 1 },
+        { field: "status", direction: 1 },
+      ],
+    },
     { name: "idx_exportBatchId", keys: [{ field: "exportBatchId", direction: 1 }], sparse: true },
   ],
   [COLLECTIONS.BAG_STICKERS]: [
@@ -324,6 +419,13 @@ export const CLOUD_INDEX_SPEC = {
       ],
     },
     { name: "idx_weaverId_status", keys: [{ field: "weaverId", direction: 1 }, { field: "status", direction: 1 }] },
+    {
+      name: "idx_status_weaverId",
+      keys: [
+        { field: "status", direction: 1 },
+        { field: "weaverId", direction: 1 },
+      ],
+    },
   ],
   [COLLECTIONS.SETTLEMENT_BATCHES]: [
     {
@@ -392,8 +494,94 @@ export function validateIndexSpec() {
   };
 }
 
+/**
+ * Provisions all 30 collections and their indexes on a live CloudBase environment via `tcb api`.
+ * Safe to re-run: ignores "already exists" responses on both tables and indexes.
+ * @param {{ envId: string; tcbBin?: string; includeSparseUnique?: boolean }} opts
+ */
+export function applyIndexesToCloudBase(opts) {
+  const envId = String(opts.envId || "").trim();
+  if (!envId) throw new Error("Missing --env-id <envId>");
+  const tcbBin = opts.tcbBin || process.env.WXTZ_TCB_BIN || "tcb";
+  const summary = validateIndexSpec();
+
+  let createdTables = 0;
+  let existingTables = 0;
+  let createdIndexes = 0;
+  let existingIndexes = 0;
+
+  const callTcbApi = (action, bodyObj) => {
+    try {
+      const out = execFileSync(
+        tcbBin,
+        ["api", "tcb", action, "--api-version", "2018-06-08", "--body", JSON.stringify(bodyObj)],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      return { ok: true, out };
+    } catch (err) {
+      const combined = `${err?.stdout ?? ""}\n${err?.stderr ?? ""}\n${err?.message ?? ""}`;
+      return { ok: false, out: combined };
+    }
+  };
+
+  for (const [tableName, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
+    const createRes = callTcbApi("CreateTable", { EnvId: envId, TableName: tableName });
+    if (createRes.ok) {
+      createdTables++;
+    } else if (/already exists|ResourceInUse|TableExist|exist/i.test(createRes.out)) {
+      existingTables++;
+    } else {
+      throw new Error(`CreateTable(${tableName}) failed: ${createRes.out}`);
+    }
+
+    for (const idx of indexes) {
+      // Sparse unique indexes on pgdoc/FlexDB can reject multiple documents lacking an optional field
+      // unless sparse uniqueness is supported; default to non-unique index when `sparse: true` unless opted in.
+      const isUnique = Boolean(idx.unique && (!idx.sparse || opts.includeSparseUnique));
+      const idxRes = callTcbApi("UpdateTable", {
+        EnvId: envId,
+        TableName: tableName,
+        CreateIndexes: [
+          {
+            IndexName: idx.name,
+            MgoKeySchema: {
+              MgoIsUnique: isUnique,
+              MgoIndexKeys: idx.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })),
+            },
+          },
+        ],
+      });
+      if (idxRes.ok) {
+        createdIndexes++;
+      } else if (/already exists|IndexExist|exist|duplicate/i.test(idxRes.out)) {
+        existingIndexes++;
+      } else {
+        throw new Error(`UpdateTable(${tableName}.${idx.name}) failed: ${idxRes.out}`);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    envId,
+    collectionCount: summary.collectionCount,
+    totalIndexes: summary.totalIndexes,
+    createdTables,
+    existingTables,
+    createdIndexes,
+    existingIndexes,
+  };
+}
+
 const isCli = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
 if (isCli || process.argv.includes("--check")) {
-  const summary = validateIndexSpec();
-  console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);
+  if (process.argv.includes("--apply")) {
+    const idxFlag = process.argv.indexOf("--env-id");
+    const envId = (idxFlag >= 0 ? process.argv[idxFlag + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
+    const result = applyIndexesToCloudBase({ envId });
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const summary = validateIndexSpec();
+    console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);
+  }
 }

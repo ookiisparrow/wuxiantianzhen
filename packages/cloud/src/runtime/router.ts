@@ -1,42 +1,50 @@
+import crypto from "node:crypto";
 import {
   AppError,
   COLLECTIONS,
   ERROR_CODES,
+  HOUR_MS,
   PHOTO_REVIEW_STATUS_SPEC,
   ZERO_FEN,
   asFen,
   computeSafeLiveStockPlan,
+  formatDoudianAddressAlias,
+  isDoudianDispatchEligibleWeaver,
   type AddressDoc,
+  type DoudianAddrSyncState,
   type Fen,
   type OrderPackageDoc,
+  type PaymentDoc,
   type PhotoReviewDoc,
   type ProductDoc,
   type RecruitFunnelDoc,
   type RefundDoc,
   type RegionCode,
+  type ReviewerAccountDoc,
+  type ReviewVerdict,
+  type ShipmentDoc,
   type StyleDoc,
   type StyleEnrollmentDoc,
   type SystemConfigDoc,
   type TicketDoc,
   type UserDoc,
-  type VolunteerDoc,
-  type VolunteerVoteDoc,
   type WeaverAccountDoc,
   type WeaverStockDoc,
   type YarnCatalogDoc,
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import { loginOrMergeUser, type MiniProgramApp } from "../kit/auth.ts";
-import { sanitizeUserForClient } from "../kit/crypto.ts";
+import { sanitizeReviewerForClient, sanitizeUserForClient } from "../kit/crypto.ts";
 import type { DbAdapter } from "../kit/db.ts";
-import { newUserId, recruitFunnelId, volunteerId, volunteerVoteId, weaverAccountId } from "../kit/ids.ts";
-import { reconcileWeaverAccount } from "../kit/ledger.ts";
+import { newAddressId, paymentId, recruitFunnelId, shipmentId, weaverAccountId } from "../kit/ids.ts";
+import { reconcileAllWeaverAccounts } from "../kit/ledger.ts";
 import { releaseExpiredReservations } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
 import {
   type ExternalPorts,
+  type WxPayWebhookVerifierKey,
   normalizeKuaidi100WebhookPayload,
-  verifyAndDecryptWxPayV3Notification,
+  verifyAndDecryptWxPayV3NotificationWithKeys,
   verifyKuaidi100Signature,
 } from "../ports/index.ts";
 import {
@@ -68,19 +76,30 @@ import {
   respondDispatchOffer,
   sweepOffersAndStalledPackages,
 } from "../services/dispatch.ts";
-import { commitDouyinImport, importDouyinLogisticsCsv, previewDouyinImport } from "../services/douyinCsv.ts";
 import {
-  activateFanVolunteerAfterExam,
+  buildDoudianDispatchQueue,
+  commitDouyinImport,
+  importDouyinLogisticsCsv,
+  lookupDoudianOrderFulfillmentCard,
+  previewDouyinImport,
+  reconcileDouyinShippingBills,
+} from "../services/douyinCsv.ts";
+import {
   adminArbitratePhotoReview,
-  castVolunteerVote,
-  getBlindReviewCardForVolunteer,
-  getVolunteerOnboardingExamQuestions,
+  authenticateReviewerAccount,
+  getBlindReviewCardForReviewer,
   handleKuaidi100Webhook,
+  listPendingReviewsForReviewer,
+  listReviewerHistory,
   sealAndSubmitShipment,
   submitFinishedWork,
+  submitReviewerDecision,
+  sweepPendingWeChatShippingUploads,
   sweepPhotoReviewSla,
   sweepSettleEligiblePackages,
   sweepUnscheduledMpPickups,
+  upsertReviewerAccount,
+  weaverReportTrackingNo,
 } from "../services/fulfillment.ts";
 import {
   confirmStarterKitReceived,
@@ -118,16 +137,25 @@ import {
   saveWeaverYarnDraft,
   submitWeeklyYarnClaim,
 } from "../services/supplyAndPayout.ts";
-import { recordAdminAudit, verifyAdminJwt } from "./adminJwt.ts";
+import {
+  recordAdminAudit,
+  signAdminJwt,
+  signReviewerJwt,
+  verifyAdminJwt,
+  verifyReviewerJwt,
+  type ReviewerTokenPayload,
+} from "./adminJwt.ts";
 import {
   allowEmptyString,
   optionalBoolean,
+  optionalEnum,
   optionalFiniteNumber,
   optionalInt,
   optionalPositiveInt,
   optionalString,
   optionalStringArray,
   requireBoolean,
+  requireEnum,
   requireFiniteNumber,
   requireInt,
   requirePlainObject,
@@ -138,6 +166,7 @@ import {
 export interface WebhookSecretsConfig {
   wxpayPlatformPublicKeyPem?: string;
   wxpayApiV3Key?: string;
+  wxpayLegacyKeys?: readonly WxPayWebhookVerifierKey[];
   kuaidi100Salt?: string;
 }
 
@@ -150,10 +179,15 @@ export interface CloudRequestContext {
   invocationSource?: "mp_client" | "timer" | "http_gateway" | "internal";
   allowPlaintextPhoneLogin?: boolean;
   adminJwtSecret: string;
+  adminPasscode?: string;
   bankCryptoSecret?: string;
   adminToken?: string;
+  reviewerToken?: string;
   webhookSecrets?: WebhookSecretsConfig;
   wxpayMchId?: string;
+  legalEntityId?: string;
+  resolveMediaUrl?: (fileId: string) => Promise<string>;
+  resolveMediaUrls?: (fileIds: readonly string[]) => Promise<Record<string, string>>;
   nowUtcMs?: number;
 }
 
@@ -180,11 +214,79 @@ async function requireMiniProgramUser(ctx: CloudRequestContext, expectedApp?: Mi
     throw new AppError(ERROR_CODES.FORBIDDEN, "当前小程序端无权调用该接口");
   }
   const field = ctx.app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid";
-  const found = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { [field]: ctx.openid });
+  const found = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { [field]: ctx.openid }, undefined, { limit: 1 });
   if (!found[0]) {
     throw new AppError(ERROR_CODES.PHONE_REQUIRED, "请先完成手机号绑定登录");
   }
   return found[0];
+}
+
+async function requireReviewerSession(
+  ctx: CloudRequestContext,
+  payload: Record<string, unknown>,
+  nowUtcMs: number,
+): Promise<{ reviewerId: string; claims: ReviewerTokenPayload; callerWeaverUserId?: string }> {
+  if (ctx.app !== "mp-weaver") {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "审核工作台仅支持在织女端小程序进入");
+  }
+  const token = ctx.reviewerToken ?? optionalString(payload.reviewerToken, "reviewerToken");
+  const claims = verifyReviewerJwt(token, ctx.adminJwtSecret, nowUtcMs);
+  const callerWeaverUserId = ctx.openid
+    ? (await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverOpenid: ctx.openid }, undefined, { limit: 1 }))[0]?._id
+    : undefined;
+  return { reviewerId: claims.sub, claims, callerWeaverUserId };
+}
+
+const MAX_UGC_IMAGES_PER_REQUEST = 9;
+
+async function resolveMediaUrlBatch(
+  ctx: CloudRequestContext,
+  fileIds: readonly string[],
+): Promise<Record<string, string>> {
+  const uniqueIds = Array.from(new Set(fileIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return {};
+  if (ctx.resolveMediaUrls) {
+    return ctx.resolveMediaUrls(uniqueIds);
+  }
+  const out: Record<string, string> = {};
+  if (ctx.resolveMediaUrl) {
+    const resolved = await Promise.all(
+      uniqueIds.map(async (fid) => [fid, fid.startsWith("cloud://") ? await ctx.resolveMediaUrl!(fid) : fid] as const),
+    );
+    for (const [fid, url] of resolved) out[fid] = url;
+    return out;
+  }
+  for (const fid of uniqueIds) out[fid] = fid;
+  return out;
+}
+
+async function submitImageChecksBatch(
+  ctx: CloudRequestContext,
+  fileIds: readonly string[],
+  scene: 1 | 2 | 3 | 4 = 2,
+  maxCount: number = MAX_UGC_IMAGES_PER_REQUEST,
+): Promise<void> {
+  if (fileIds.length === 0) return;
+  if (fileIds.length > maxCount) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `单次最多上传 ${maxCount} 张图片`);
+  }
+  const urlMap = await resolveMediaUrlBatch(ctx, fileIds);
+  await Promise.all(
+    fileIds.map((fid) =>
+      ctx.ports.contentSec.submitImageCheckAsync({
+        app: ctx.app,
+        openid: ctx.openid ?? "",
+        mediaUrl: urlMap[fid] ?? fid,
+        scene,
+      }),
+    ),
+  );
+}
+
+function constantTimePasscodeMatch(input: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(input, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function assertNotMiniProgramClient(ctx: CloudRequestContext): void {
@@ -222,6 +324,25 @@ async function getServerWxPayMchId(db: DbAdapter, envMchId?: string): Promise<st
   return "MCH_DEFAULT";
 }
 
+async function getServerLegalEntityId(db: DbAdapter, envEntityId?: string): Promise<string | undefined> {
+  const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, "finance");
+  const raw = cfg?.legalEntityId ?? (cfg?.value as Record<string, unknown> | undefined)?.legalEntityId;
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  if (typeof envEntityId === "string" && envEntityId.trim().length > 0) return envEntityId.trim();
+  return undefined;
+}
+
+async function getServerAuthMigrationFlags(db: DbAdapter): Promise<{
+  allowOpenidRebind: boolean;
+  allowUnionidRebind: boolean;
+}> {
+  const cfg = await db.get<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, "authMigration");
+  const val = (cfg?.value as Record<string, unknown> | undefined) ?? undefined;
+  const allowOpenidRebind = (cfg?.allowOpenidRebind ?? val?.allowOpenidRebind) === true;
+  const allowUnionidRebind = (cfg?.allowUnionidRebind ?? val?.allowUnionidRebind) === true;
+  return { allowOpenidRebind, allowUnionidRebind };
+}
+
 const FAKE_ADDRESS_LABELS = new Set(["默认收件人", "默认收货人", "默认详细地址", "默认收货地址"]);
 
 async function upsertUserAddress(
@@ -233,10 +354,13 @@ async function upsertUserAddress(
     nowUtcMs: number;
   },
 ): Promise<AddressDoc> {
-  const addrId = optionalString(params.payload.addressId, "addressId") ?? `addr_${newUserId().slice(4)}`;
+  const addrId = optionalString(params.payload.addressId, "addressId", 80) ?? newAddressId();
   const existing = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, addrId);
   if (existing && existing.ownerUserId !== params.ownerUserId) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "无权修改他人地址");
+  }
+  if (existing && existing.type !== params.type) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "无权跨类型覆盖地址");
   }
   const contactName = requireString(params.payload.contactName, "contactName");
   const contactPhone = requireString(params.payload.contactPhone, "contactPhone");
@@ -270,7 +394,7 @@ async function upsertUserAddress(
 
 /**
  * Unified CloudBase entrypoint router dispatching actions across all domains
- * (`auth.*`, `weaver.*`, `volunteer.*`, `buyer.*`, `admin.*`, `webhook.*`, `cron.*`).
+ * (`auth.*`, `weaver.*`, `reviewer.*`, `buyer.*`, `admin.*`, `webhook.*`, `cron.*`).
  */
 export async function dispatchCloudAction(
   ctx: CloudRequestContext,
@@ -289,6 +413,7 @@ export async function dispatchCloudAction(
         const phoneCode = optionalString(payload.phoneCode, "phoneCode");
         const rawPhone = optionalString(payload.phone, "phone");
         let verifiedPhone: string | undefined;
+        let phoneVerifiedByWeChat = false;
         if (phoneCode) {
           if (!ctx.ports.identity) {
             throw new AppError(ERROR_CODES.FORBIDDEN, "未配置微信手机号换取通道，无法完成登录");
@@ -296,6 +421,7 @@ export async function dispatchCloudAction(
           try {
             const resolved = await ctx.ports.identity.resolvePhoneByCode({ app: ctx.app, code: phoneCode });
             verifiedPhone = resolved.phone;
+            phoneVerifiedByWeChat = true;
           } catch {
             throw new AppError(ERROR_CODES.FORBIDDEN, "微信手机号授权凭证无效或已过期，请重新授权");
           }
@@ -308,6 +434,8 @@ export async function dispatchCloudAction(
           }
           verifiedPhone = rawPhone;
         }
+        const migrationFlags = await getServerAuthMigrationFlags(ctx.db);
+        const trustedForRebind = phoneVerifiedByWeChat || ctx.invocationSource !== "mp_client";
         const res = await loginOrMergeUser(ctx.db, {
           app: ctx.app,
           openid: ctx.openid,
@@ -315,42 +443,86 @@ export async function dispatchCloudAction(
           // Never trust client-supplied unionid; only accept server-verified ctx.unionid
           unionid: ctx.unionid,
           nickname: optionalString(payload.nickname, "nickname"),
-          allowOpenidRebind: false,
+          allowOpenidRebind: trustedForRebind && migrationFlags.allowOpenidRebind,
+          allowUnionidRebind: trustedForRebind && migrationFlags.allowUnionidRebind,
           nowUtcMs: now,
         });
-        return { ok: true, data: res };
+        return {
+          ok: true,
+          data: {
+            ...res,
+            user: sanitizeUserForClient(res.user),
+          },
+        };
       }
 
       // ---------------- WEAVER (mp-weaver) ----------------
       case "weaver.dashboard": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, defaultAddress, incomePkgs] = await Promise.all([
-          ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
-          ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
-          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-            assignedWeaverId: u._id,
-            status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
-          }),
-          ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }),
-          ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
-          getServerSkeinRedeemUnitFen(ctx.db),
-          u.defaultSendAddrId
-            ? ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)
-            : Promise.resolve(null),
-          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-            assignedWeaverId: u._id,
-            status: { $in: ["signed", "settled_ready", "settled_paid"] },
-          }),
-        ]);
+        const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, defaultAddress, signedPkgs, recentIncomePkgs] =
+          await Promise.all([
+            ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
+            ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
+            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+              assignedWeaverId: u._id,
+              status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+            }),
+            ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }),
+            ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
+            getServerSkeinRedeemUnitFen(ctx.db),
+            u.defaultSendAddrId
+              ? ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)
+              : Promise.resolve(null),
+            ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+              assignedWeaverId: u._id,
+              status: "signed",
+            }),
+            ctx.db.findWhere<OrderPackageDoc>(
+              COLLECTIONS.ORDER_PACKAGES,
+              {
+                assignedWeaverId: u._id,
+                status: { $in: ["signed", "settled_ready", "settled"] },
+              },
+              undefined,
+              { orderBy: { field: "updatedAt", direction: "desc" }, limit: 12 },
+            ),
+          ]);
         packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
-        incomePkgs.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+        const readyPkgs = packages.filter((p) => p.status === "ready_to_ship");
+        const readyShipments =
+          readyPkgs.length > 0
+            ? await Promise.all(
+                readyPkgs.map((p) => ctx.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(p._id))),
+              )
+            : [];
+        const shipByPkgId = new Map<string, ShipmentDoc>();
+        for (const s of readyShipments) {
+          if (s) shipByPkgId.set(s.packageId, s);
+        }
+        const packagesForClient = packages.map((p) => {
+          const s = shipByPkgId.get(p._id);
+          if (!s) return p;
+          return {
+            ...p,
+            shipmentPreview: {
+              status: s.status,
+              ...(s.trackingNo ? { trackingNo: s.trackingNo } : {}),
+              ...(s.carrierCode ? { carrierCode: s.carrierCode } : {}),
+              ...(s.labelVerifiedAt ? { labelVerifiedAt: s.labelVerifiedAt } : {}),
+            },
+          };
+        });
         const payableBalanceFen = account?.payableBalanceFen ?? ZERO_FEN;
         let pendingConfirmFen = 0;
-        const recentEntries = incomePkgs.slice(0, 12).map((p) => {
+        for (const p of signedPkgs) {
+          for (const it of p.itemsSnapshot) {
+            pendingConfirmFen += Number(it.craftFeeFen) * it.qty;
+          }
+        }
+        const recentEntries = recentIncomePkgs.map((p) => {
           const first = p.itemsSnapshot[0];
           const qty = p.itemsSnapshot.reduce((s, it) => s + it.qty, 0);
           const craftFen = p.itemsSnapshot.reduce((s, it) => s + Number(it.craftFeeFen) * it.qty, 0);
-          if (p.status === "signed") pendingConfirmFen += craftFen;
           return {
             packageId: p._id,
             title: first?.skuName || first?.skuCode || "手工挂件",
@@ -362,15 +534,20 @@ export async function dispatchCloudAction(
             updatedAt: p.updatedAt,
           };
         });
-        const portfolioApproved =
+        const [portfolioRev, trialRev] = await Promise.all([
           funnel?.stage === "apply_entry" && funnel.portfolioAttempts > 0
-            ? (
-                await ctx.db.get<PhotoReviewDoc>(
-                  COLLECTIONS.PHOTO_REVIEWS,
-                  funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`,
-                )
-              )?.status === "approved"
-            : false;
+            ? ctx.db.get<PhotoReviewDoc>(
+                COLLECTIONS.PHOTO_REVIEWS,
+                funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`,
+              )
+            : Promise.resolve(null),
+          funnel?.trialReviewId
+            ? ctx.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, funnel.trialReviewId)
+            : Promise.resolve(null),
+        ]);
+        const portfolioApproved = portfolioRev?.status === "approved";
+        const trialReviewStatus = trialRev?.status ?? null;
+        const trialRejected = trialReviewStatus === "rejected";
         const redeemableSkeins = computeRedeemableSkeins(account?.yarnPoolBalanceFen ?? 0, skeinUnitFen);
         return {
           ok: true,
@@ -386,6 +563,9 @@ export async function dispatchCloudAction(
                   examSampleCode: funnel.examSampleCode,
                   trialSubmitted: Boolean(funnel.trialReviewId),
                   trialAttempts: funnel.trialAttempts,
+                  trialReviewStatus,
+                  trialRejected,
+                  ...(trialRejected && trialRev?.rejectReason ? { trialRejectReason: trialRev.rejectReason } : {}),
                   sampleShippingMode: funnel.sampleShippingMode,
                   sampleTrackingNo: funnel.sampleTrackingNo,
                   samplePickupWindow: funnel.samplePickupWindow,
@@ -416,7 +596,7 @@ export async function dispatchCloudAction(
               savedYarnDraft: u.savedYarnDraft ?? {},
             },
             baseYarns,
-            packages,
+            packages: packagesForClient,
             yarnClaims,
           },
         };
@@ -443,6 +623,9 @@ export async function dispatchCloudAction(
       }
       case "weaver.saveAddress": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const prevDefaultAddr = u.defaultSendAddrId
+          ? await ctx.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, u.defaultSendAddrId)
+          : null;
         const addr = await upsertUserAddress(ctx.db, {
           ownerUserId: u._id,
           type: "weaver_send",
@@ -450,14 +633,51 @@ export async function dispatchCloudAction(
           nowUtcMs: now,
         });
         if (addr.isDefault) {
+          const addressChanged =
+            !prevDefaultAddr ||
+            prevDefaultAddr.contactName !== addr.contactName ||
+            prevDefaultAddr.contactPhone !== addr.contactPhone ||
+            prevDefaultAddr.province !== addr.province ||
+            prevDefaultAddr.city !== addr.city ||
+            prevDefaultAddr.district !== addr.district ||
+            prevDefaultAddr.detail !== addr.detail;
           await ctx.db.atomicUpdate<UserDoc>(
             COLLECTIONS.USERS,
             u._id,
             () => true,
-            (cur) => ({ ...cur, defaultSendAddrId: addr._id, updatedAt: now }),
+            (cur) => {
+              const shouldTripDirty =
+                addressChanged && cur.pool === "live" && cur.doudianAddrSyncState === "synced";
+              const refreshedAlias =
+                cur.pool === "live" && cur.weaverNo
+                  ? formatDoudianAddressAlias({
+                      shopId: cur.doudianShopId ?? "D1",
+                      weaverNo: cur.weaverNo,
+                      realName: cur.realName || addr.contactName,
+                    })
+                  : cur.doudianAddressAlias;
+              return {
+                ...cur,
+                defaultSendAddrId: addr._id,
+                ...(shouldTripDirty ? { doudianAddrSyncState: "dirty_addr_changed" as const } : {}),
+                ...(refreshedAlias ? { doudianAddressAlias: refreshedAlias } : {}),
+                updatedAt: now,
+              };
+            },
           );
         }
         return { ok: true, data: addr };
+      }
+      case "weaver.reportTrackingNo": {
+        const u = await requireMiniProgramUser(ctx, "mp-weaver");
+        const res = await weaverReportTrackingNo(ctx.db, {
+          packageId: requireString(payload.packageId, "packageId"),
+          weaverId: u._id,
+          trackingNo: requireString(payload.trackingNo, "trackingNo"),
+          carrierCode: optionalString(payload.carrierCode, "carrierCode"),
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
       }
       case "weaver.respondOffer": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -491,15 +711,24 @@ export async function dispatchCloudAction(
           skuCode: optionalString(payload.skuCode, "skuCode"),
           nowUtcMs: now,
         });
-        const signedUrls: Record<string, string> = {};
+        const imageIds: string[] = [];
         for (const pat of head.patterns) {
           for (const part of pat.parts) {
             for (const step of part.steps) {
-              if (step.imageFileId) {
-                signedUrls[step.imageFileId] =
-                  `https://tcb-ephemeral.wxtz.local/${encodeURIComponent(step.imageFileId)}?exp=${head.urlExpiresAt}&wm=${encodeURIComponent(head.watermarkText)}`;
-              }
+              if (step.imageFileId) imageIds.push(step.imageFileId);
             }
+          }
+        }
+        const signedUrls: Record<string, string> = {};
+        if (ctx.resolveMediaUrls || ctx.resolveMediaUrl) {
+          const resolvedMap = await resolveMediaUrlBatch(ctx, imageIds);
+          for (const fid of imageIds) {
+            signedUrls[fid] = resolvedMap[fid] ?? fid;
+          }
+        } else {
+          for (const fid of imageIds) {
+            signedUrls[fid] =
+              `https://tcb-ephemeral.wxtz.local/${encodeURIComponent(fid)}?exp=${head.urlExpiresAt}&wm=${encodeURIComponent(head.watermarkText)}`;
           }
         }
         return {
@@ -537,14 +766,7 @@ export async function dispatchCloudAction(
           photoSlots.sidePlumpness,
           ...(sealedPhotoFileId ? [sealedPhotoFileId] : []),
         ];
-        for (const fid of mediaIds) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            app: ctx.app,
-            openid: ctx.openid ?? "",
-            mediaUrl: fid,
-            scene: 2,
-          });
-        }
+        await submitImageChecksBatch(ctx, mediaIds, 2, 3);
         const res = await submitFinishedWork(ctx.db, {
           packageId,
           weaverId: u._id,
@@ -566,12 +788,7 @@ export async function dispatchCloudAction(
         const packageId = requireString(payload.packageId, "packageId");
         const bagStickerCode = requireString(payload.bagStickerCode, "bagStickerCode");
         const sealedFileId = requireString(payload.sealedPhotoFileId, "sealedPhotoFileId");
-        await ctx.ports.contentSec.submitImageCheckAsync({
-          app: ctx.app,
-          openid: ctx.openid ?? "",
-          mediaUrl: sealedFileId,
-          scene: 2,
-        });
+        await submitImageChecksBatch(ctx, [sealedFileId], 2, 1);
         const trackingNo = optionalString(payload.selfDropoffTrackingNo, "selfDropoffTrackingNo");
         const pickupWindow = optionalString(payload.pickupWindow, "pickupWindow");
         // Standard self-ship subsidy is strictly determined server-side — never trust client Fen!
@@ -638,15 +855,8 @@ export async function dispatchCloudAction(
       }
       case "weaver.funnelStep1": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const photoIds = optionalStringArray(payload.portfolioPhotoFileIds, "portfolioPhotoFileIds");
-        for (const fid of photoIds) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            app: ctx.app,
-            openid: ctx.openid ?? "",
-            mediaUrl: fid,
-            scene: 2,
-          });
-        }
+        const photoIds = optionalStringArray(payload.portfolioPhotoFileIds, "portfolioPhotoFileIds", MAX_UGC_IMAGES_PER_REQUEST);
+        await submitImageChecksBatch(ctx, photoIds, 2);
         const activeRegions = await getServerRecruitRegions(ctx.db);
         const res = await submitFunnelEntryStep1(ctx.db, {
           userId: u._id,
@@ -673,14 +883,7 @@ export async function dispatchCloudAction(
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
         const frontPhotoFileId = requireString(payload.frontPhotoFileId, "frontPhotoFileId");
         const sidePhotoFileId = requireString(payload.sidePhotoFileId, "sidePhotoFileId");
-        for (const fid of [frontPhotoFileId, sidePhotoFileId]) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            app: ctx.app,
-            openid: ctx.openid ?? "",
-            mediaUrl: fid,
-            scene: 2,
-          });
-        }
+        await submitImageChecksBatch(ctx, [frontPhotoFileId, sidePhotoFileId], 2, 2);
         const res = await submitFunnelTrialPhotos(ctx.db, {
           userId: u._id,
           frontPhotoFileId,
@@ -743,7 +946,7 @@ export async function dispatchCloudAction(
           summary: `织女在线签署合作协议 (${res.contractVersion}) 并正式开通接单 ${res.weaverNo}`,
           nowUtcMs: now,
         });
-        return { ok: true, data: res };
+        return { ok: true, data: sanitizeUserForClient(res) };
       }
       case "weaver.setAcceptingOrders": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -751,10 +954,10 @@ export async function dispatchCloudAction(
           weaverId: u._id,
           acceptingOrders: requireBoolean(payload.acceptingOrders, "acceptingOrders"),
           pauseUntil: optionalInt(payload.pauseUntil, "pauseUntil"),
-          restDays: payload.restDays !== undefined ? optionalStringArray(payload.restDays, "restDays") : undefined,
+          restDays: payload.restDays !== undefined ? optionalStringArray(payload.restDays, "restDays", 90) : undefined,
           nowUtcMs: now,
         });
-        return { ok: true, data: res };
+        return { ok: true, data: sanitizeUserForClient(res) };
       }
       case "weaver.requestExit": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
@@ -767,16 +970,10 @@ export async function dispatchCloudAction(
       }
       case "weaver.submitTicket": {
         const u = await requireMiniProgramUser(ctx, "mp-weaver");
-        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds");
-        const content = requireString(payload.content, "content");
-        for (const fid of photoIds) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            app: ctx.app,
-            openid: ctx.openid ?? "",
-            mediaUrl: fid,
-            scene: 2,
-          });
-        }
+        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds", MAX_UGC_IMAGES_PER_REQUEST);
+        const content = requireString(payload.content, "content", 2000);
+        const ticketType = (optionalString(payload.type, "type", 40) ?? "other") as TicketDoc["type"];
+        await submitImageChecksBatch(ctx, photoIds, 2);
         const safeText = await ctx.ports.contentSec.checkTextSafe({
           app: ctx.app,
           openid: ctx.openid ?? "",
@@ -788,7 +985,7 @@ export async function dispatchCloudAction(
         const res = await submitTicket(ctx.db, {
           userId: u._id,
           role: "weaver",
-          type: payload.type ?? "other",
+          type: ticketType,
           relatedId: optionalString(payload.relatedId, "relatedId"),
           content,
           photoFileIds: photoIds,
@@ -802,81 +999,75 @@ export async function dispatchCloudAction(
         return { ok: true, data: res };
       }
 
-      // ---------------- VOLUNTEER (mp-buyer role entry) ----------------
-      case "volunteer.getExam": {
-        await requireMiniProgramUser(ctx, "mp-buyer");
-        return { ok: true, data: { questions: getVolunteerOnboardingExamQuestions() } };
+      // ---------------- REVIEWER (mp-weaver hidden reviewer workbench) ----------------
+      case "reviewer.login": {
+        if (ctx.app !== "mp-weaver") {
+          throw new AppError(ERROR_CODES.FORBIDDEN, "审核工作台仅支持在织女端小程序进入");
+        }
+        const username = requireString(payload.username, "username");
+        const password = requireString(payload.password, "password");
+        const acc = await authenticateReviewerAccount(ctx.db, { username, password });
+        const expiresAt = now + 7 * 24 * HOUR_MS;
+        const token = signReviewerJwt(
+          {
+            sub: acc._id,
+            username: acc.username,
+            displayName: acc.displayName,
+            role: "reviewer",
+            exp: expiresAt,
+          },
+          ctx.adminJwtSecret,
+        );
+        return {
+          ok: true,
+          data: {
+            token,
+            expiresAt,
+            reviewer: sanitizeReviewerForClient(acc),
+          },
+        };
       }
-      case "volunteer.passExam": {
-        const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const res = await activateFanVolunteerAfterExam(ctx.db, {
-          userId: u._id,
-          answers: payload.answers,
+      case "reviewer.listPending": {
+        const sess = await requireReviewerSession(ctx, payload, now);
+        const res = await listPendingReviewsForReviewer(ctx.db, {
+          reviewerId: sess.reviewerId,
+          callerWeaverUserId: sess.callerWeaverUserId,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
-      case "volunteer.listPending": {
-        const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        if (u.roles.includes("weaver")) {
-          throw new AppError(ERROR_CODES.FORBIDDEN, "织女角色严禁参与陪审团盲审，防止同行互评");
-        }
-        const vol = await ctx.db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(u._id));
-        if (!vol || vol.status !== "active") {
-          return {
-            ok: true,
-            data: { isActive: false, points: vol?.points ?? 0, pendingReviews: [] },
-          };
-        }
-        const allPending = await ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" });
-        const recentSet = new Set(vol.recentWeaverIds ?? []);
-        const eligible: Array<{
-          _id: string;
-          scene: PhotoReviewDoc["scene"];
-          skuCode?: string;
-          voteCount: number;
-          requiredVotes: number;
-          createdAt: number;
-        }> = [];
-        for (const rev of allPending) {
-          if (rev.weaverId === u._id || recentSet.has(rev.weaverId)) continue;
-          const voted = await ctx.db.get<VolunteerVoteDoc>(
-            COLLECTIONS.VOLUNTEER_VOTES,
-            volunteerVoteId(rev._id, u._id),
-          );
-          if (voted) continue;
-          eligible.push({
-            _id: rev._id,
-            scene: rev.scene,
-            skuCode: rev.skuCode,
-            voteCount: rev.voteCount,
-            requiredVotes: rev.requiredVotes,
-            createdAt: rev.createdAt,
-          });
-        }
-        eligible.sort((a, b) => a.createdAt - b.createdAt);
-        return {
-          ok: true,
-          data: {
-            isActive: true,
-            points: vol.points ?? 0,
-            pendingReviews: eligible.slice(0, 20),
-          },
-        };
-      }
-      case "volunteer.getCard": {
-        const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const card = await getBlindReviewCardForVolunteer(ctx.db, requireString(payload.reviewId, "reviewId"), u._id);
+      case "reviewer.getCard": {
+        const sess = await requireReviewerSession(ctx, payload, now);
+        const card = await getBlindReviewCardForReviewer(ctx.db, {
+          reviewId: requireString(payload.reviewId, "reviewId"),
+          reviewerId: sess.reviewerId,
+          callerWeaverUserId: sess.callerWeaverUserId,
+        });
         return { ok: true, data: card };
       }
-      case "volunteer.vote": {
-        const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const res = await castVolunteerVote(ctx.db, {
+      case "reviewer.decide": {
+        const sess = await requireReviewerSession(ctx, payload, now);
+        const verdictRaw = requireString(payload.verdict, "verdict");
+        if (verdictRaw !== "exquisite" && verdictRaw !== "pass" && verdictRaw !== "reject") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 verdict 必须为 exquisite、pass 或 reject");
+        }
+        const verdict: ReviewVerdict = verdictRaw;
+        const res = await submitReviewerDecision(ctx.db, {
           reviewId: requireString(payload.reviewId, "reviewId"),
-          volunteerUserId: u._id,
-          score: requireInt(payload.score, "score"),
-          tags: payload.tags !== undefined ? optionalStringArray(payload.tags, "tags") : undefined,
+          reviewerId: sess.reviewerId,
+          callerWeaverUserId: sess.callerWeaverUserId,
+          verdict,
+          partTags: payload.partTags !== undefined ? optionalStringArray(payload.partTags, "partTags") : undefined,
           dwellMs: requireFiniteNumber(payload.dwellMs, "dwellMs"),
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "reviewer.listHistory": {
+        const sess = await requireReviewerSession(ctx, payload, now);
+        const res = await listReviewerHistory(ctx.db, {
+          reviewerId: sess.reviewerId,
+          limit: optionalPositiveInt(payload.limit, "limit"),
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -917,13 +1108,17 @@ export async function dispatchCloudAction(
       }
       case "buyer.createOrder": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const serverMchId = await getServerWxPayMchId(ctx.db, ctx.wxpayMchId);
+        const [serverMchId, legalEntityId] = await Promise.all([
+          getServerWxPayMchId(ctx.db, ctx.wxpayMchId),
+          getServerLegalEntityId(ctx.db, ctx.legalEntityId),
+        ]);
         const res = await createMpBuyerOrder(ctx.db, {
           buyerUserId: u._id,
           productId: requireString(payload.productId, "productId"),
           receiverAddrId: requireString(payload.receiverAddrId, "receiverAddrId"),
           qty: optionalPositiveInt(payload.qty, "qty") ?? 1,
           referrerCreatorId: optionalString(payload.referrerCreatorId, "referrerCreatorId"),
+          legalEntityId,
           mchId: serverMchId,
           nowUtcMs: now,
         });
@@ -938,11 +1133,18 @@ export async function dispatchCloudAction(
       }
       case "buyer.requestRefund": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
+        const trigger = optionalEnum(payload.trigger, "trigger", [
+          "buyer_pre_dispatch",
+          "buyer_in_making",
+          "buyer_return_7d",
+          "quality_defect",
+          "logistics_loss",
+        ] as const);
         const res = await requestMpBuyerRefund(ctx.db, {
           orderId: requireString(payload.orderId, "orderId"),
           buyerUserId: u._id,
-          reason: allowEmptyString(payload.reason, "reason", ""),
-          trigger: payload.trigger,
+          reason: allowEmptyString(payload.reason, "reason", "", 500),
+          trigger,
           paymentPort: ctx.ports.payment,
           nowUtcMs: now,
         });
@@ -959,16 +1161,10 @@ export async function dispatchCloudAction(
       }
       case "buyer.submitTicket": {
         const u = await requireMiniProgramUser(ctx, "mp-buyer");
-        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds");
-        const content = requireString(payload.content, "content");
-        for (const fid of photoIds) {
-          await ctx.ports.contentSec.submitImageCheckAsync({
-            app: ctx.app,
-            openid: ctx.openid ?? "",
-            mediaUrl: fid,
-            scene: 2,
-          });
-        }
+        const photoIds = optionalStringArray(payload.photoFileIds, "photoFileIds", MAX_UGC_IMAGES_PER_REQUEST);
+        const content = requireString(payload.content, "content", 2000);
+        const ticketType = (optionalString(payload.type, "type", 40) ?? "after_sale") as TicketDoc["type"];
+        await submitImageChecksBatch(ctx, photoIds, 2);
         const safeText = await ctx.ports.contentSec.checkTextSafe({
           app: ctx.app,
           openid: ctx.openid ?? "",
@@ -980,7 +1176,7 @@ export async function dispatchCloudAction(
         const res = await submitTicket(ctx.db, {
           userId: u._id,
           role: "buyer",
-          type: payload.type ?? "after_sale",
+          type: ticketType,
           relatedId: optionalString(payload.relatedId, "relatedId"),
           content,
           photoFileIds: photoIds,
@@ -995,21 +1191,67 @@ export async function dispatchCloudAction(
       }
 
       // ---------------- ADMIN (Web Console, JWT Protected) ----------------
+      case "admin.login": {
+        assertNotMiniProgramClient(ctx);
+        const expectedPasscode = (ctx.adminPasscode ?? process.env.WXTZ_ADMIN_PASSCODE ?? "").trim();
+        if (expectedPasscode.length < 8) {
+          throw new AppError(
+            ERROR_CODES.FORBIDDEN,
+            "未配置运营登录口令（WXTZ_ADMIN_PASSCODE 需至少 8 位），禁止签发管理凭证",
+          );
+        }
+        const supplied = requireString(payload.passcode, "passcode");
+        if (!constantTimePasscodeMatch(supplied, expectedPasscode)) {
+          throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令错误");
+        }
+        const operatorSub = optionalString(payload.operatorId, "operatorId") ?? "usr_admin_01";
+        const exp = now + 12 * HOUR_MS;
+        const token = signAdminJwt({ sub: operatorSub, role: "admin", exp }, ctx.adminJwtSecret);
+        await recordAdminAudit(ctx.db, {
+          actorUserId: operatorSub,
+          action: "admin.login",
+          targetId: operatorSub,
+          summary: `运营后台口令登录签发 12 小时短效凭证`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: { token, expiresAt: exp, sub: operatorSub } };
+      }
       case "admin.liveSafeStockPlan": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const [styles, liveWeavers, activePkgs, stocks, enrollments] = await Promise.all([
+        const rawWeightsObj =
+          payload.shareWeights !== undefined && payload.shareWeights !== null
+            ? requirePlainObject(payload.shareWeights, "shareWeights")
+            : {};
+        const weights: Record<string, number> = {};
+        for (const [k, v] of Object.entries(rawWeightsObj)) {
+          const num = requireFiniteNumber(v, `shareWeights.${k}`);
+          if (num < 0) {
+            throw new AppError(ERROR_CODES.VALIDATION_ERROR, `参数 shareWeights.${k} 不能为负数`);
+          }
+          weights[k] = num;
+        }
+        const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments] = await Promise.all([
           ctx.db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
           ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, {
             pool: "live",
             funnelStage: "approved",
             acceptingOrders: true,
           }),
+          // Assigned in-flight statuses contribute to per-weaver backlog & stalled-head detection
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-            status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
+            status: { $in: ["offered", "making", "photo_review"] },
+          }),
+          // Unassigned Doudian backlog (`confirming` / `waiting_dispatch`) must also be deducted from commodity card stock
+          ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+            channel: "douyin_online",
+            status: { $in: ["confirming", "waiting_dispatch"] },
           }),
           ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
           ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
         ]);
+
+        const shopFilter = optionalString(payload.doudianShopId, "doudianShopId");
+        const liveWeavers = rawLiveWeavers.filter((w) => isDoudianDispatchEligibleWeaver(w, shopFilter));
 
         const certifiedByWeaver = new Map<string, string[]>();
         for (const e of enrollments) {
@@ -1031,12 +1273,22 @@ export async function dispatchCloudAction(
           }
         }
 
+        // Deduct unassigned Doudian backlog minutes evenly across eligible synced live weavers
+        const unassignedMinTotal = unassignedBacklogPkgs
+          .filter((p) => !shopFilter || !p.doudianShopId || p.doudianShopId === shopFilter)
+          .reduce((acc, p) => acc + p.totalMin, 0);
+        if (unassignedMinTotal > 0 && liveWeavers.length > 0) {
+          const perWeaverShare = Math.ceil(unassignedMinTotal / liveWeavers.length);
+          for (const w of liveWeavers) {
+            backlogMap.set(w._id, (backlogMap.get(w._id) ?? 0) + perWeaverShare);
+          }
+        }
+
         const stockBySku = new Map<string, number>();
         for (const s of stocks) {
           stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
         }
 
-        const weights: Record<string, number> = payload.shareWeights ?? {};
         const plan = computeSafeLiveStockPlan(
           liveWeavers.map((w) => ({
             userId: w._id,
@@ -1073,10 +1325,13 @@ export async function dispatchCloudAction(
       }
       case "admin.commitDouyinCsv": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const legalEntityId = await getServerLegalEntityId(ctx.db, ctx.legalEntityId);
         const res = await commitDouyinImport(ctx.db, {
           orderRows: Array.isArray(payload.orderRows) ? payload.orderRows : [],
           refundRows: Array.isArray(payload.refundRows) ? payload.refundRows : undefined,
           confirmZeroRefundsToday: optionalBoolean(payload.confirmZeroRefundsToday, "confirmZeroRefundsToday") ?? false,
+          legalEntityId,
+          doudianShopId: optionalString(payload.doudianShopId, "doudianShopId"),
           dispatchableAtMs: optionalInt(payload.dispatchableAtMs, "dispatchableAtMs") ?? now,
           nowUtcMs: now,
         });
@@ -1105,7 +1360,8 @@ export async function dispatchCloudAction(
       }
       case "admin.exportBankPayoutCsv": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await createSettlementBatchAndExportBankCsv(ctx.db, now, bankCryptoSecret);
+        const legalEntityId = await getServerLegalEntityId(ctx.db, ctx.legalEntityId);
+        const res = await createSettlementBatchAndExportBankCsv(ctx.db, now, bankCryptoSecret, legalEntityId);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "exportBankPayoutCsv",
@@ -1242,15 +1498,17 @@ export async function dispatchCloudAction(
       }
       case "admin.funnelPassPortfolio": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const fId = recruitFunnelId(requireString(payload.userId, "userId"));
+        const userId = requireString(payload.userId, "userId");
+        const fId = recruitFunnelId(userId);
         const reviews = await ctx.db.findWhere<PhotoReviewDoc>(
           COLLECTIONS.PHOTO_REVIEWS,
           { scene: "funnel_portfolio", targetId: fId },
-          (r) => r.status !== "approved",
+          (r) => r.status === "pending" || r.status === "needs_admin",
         );
+        let approvedCount = 0;
         for (const rev of reviews) {
           if (rev.status === "pending" || rev.status === "needs_admin") {
-            await transitionStatus(
+            const tr = await transitionStatus(
               ctx.db,
               COLLECTIONS.PHOTO_REVIEWS,
               rev._id,
@@ -1261,9 +1519,10 @@ export async function dispatchCloudAction(
               () => ({ finalDecisionBy: adm.sub, decidedAt: now }),
               now,
             );
+            if (tr.moved) approvedCount++;
           }
         }
-        return { ok: true, data: { approvedCount: reviews.length } };
+        return { ok: true, data: { approvedCount } };
       }
       case "admin.funnelApproveContract": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
@@ -1281,21 +1540,35 @@ export async function dispatchCloudAction(
           summary: `确认实物考级终验与合作协议签署 (${res.contractVersion})，正式开通织女 ${res.weaverNo}`,
           nowUtcMs: now,
         });
-        return { ok: true, data: res };
+        return { ok: true, data: sanitizeUserForClient(res) };
       }
       case "admin.promoteWeaverPool": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const userId = requireString(payload.userId, "userId");
-        const poolRaw = requireString(payload.pool, "pool");
-        if (poolRaw !== "live" && poolRaw !== "mp") {
-          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 pool 必须为 live 或 mp");
-        }
-        const pool = poolRaw;
+        const pool = requireEnum(payload.pool, "pool", ["live", "mp"] as const);
+        const shopId = optionalString(payload.doudianShopId, "doudianShopId") ?? "D1";
         const upd = await ctx.db.atomicUpdate<UserDoc>(
           COLLECTIONS.USERS,
           userId,
           (u) => u.funnelStage === "approved",
-          (u) => ({ ...u, pool, updatedAt: now }),
+          (u) => ({
+            ...u,
+            pool,
+            ...(pool === "live"
+              ? {
+                  doudianShopId: u.doudianShopId ?? shopId,
+                  doudianAddrSyncState: "synced" as const,
+                  doudianAddressAlias:
+                    u.doudianAddressAlias ??
+                    formatDoudianAddressAlias({
+                      shopId: u.doudianShopId ?? shopId,
+                      weaverNo: u.weaverNo ?? u._id,
+                      realName: u.realName || u.nickname || "织女",
+                    }),
+                }
+              : {}),
+            updatedAt: now,
+          }),
         );
         if (!upd.updated || !upd.doc) {
           throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女尚未通过准入漏斗，不可切换排产池");
@@ -1307,15 +1580,247 @@ export async function dispatchCloudAction(
           summary: `切换织女 ${upd.doc.weaverNo ?? upd.doc._id} 至 ${pool} 排产池`,
           nowUtcMs: now,
         });
-        return { ok: true, data: upd.doc };
+        return { ok: true, data: sanitizeUserForClient(upd.doc) };
+      }
+      case "admin.syncWeaverDoudianAddress": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const userId = requireString(payload.userId, "userId");
+        const nextState = requireEnum(payload.state, "state", [
+          "pending_sync",
+          "synced",
+          "dirty_addr_changed",
+          "cold_evicted",
+          "retired",
+        ] as const) as DoudianAddrSyncState;
+        const shopId = optionalString(payload.doudianShopId, "doudianShopId");
+        const fallbackCarrierTag = optionalString(payload.fallbackCarrierTag, "fallbackCarrierTag");
+
+        // Lock 1 (docs/05 R20 & docs/06 §1.6 P1-5): atomic zero-in-flight-order guard before cold_evicted/retired
+        if (nextState === "cold_evicted" || nextState === "retired") {
+          const inFlight = await ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+            assignedWeaverId: userId,
+            channel: "douyin_online",
+            status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+          });
+          if (inFlight.length > 0) {
+            throw new AppError(
+              ERROR_CODES.INVALID_STATE_TRANSITION,
+              `锁 1 拦截：该织女仍有 ${inFlight.length} 笔在途抖店包裹，严禁删除抖店地址或冷降级`,
+              { inFlightPackageIds: inFlight.map((p) => p._id) },
+            );
+          }
+        }
+
+        const existingUser = await ctx.db.get<UserDoc>(COLLECTIONS.USERS, userId);
+        if (!existingUser || existingUser.funnelStage !== "approved") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女尚未通过准入漏斗，无法同步抖店地址态");
+        }
+        const sendAddrs = await ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, {
+          ownerUserId: userId,
+          type: "weaver_send",
+        });
+        sendAddrs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+        const realName = existingUser.realName || sendAddrs[0]?.contactName || existingUser.nickname || "织女";
+        const resolvedShop = shopId ?? existingUser.doudianShopId ?? "D1";
+        const alias = formatDoudianAddressAlias({
+          shopId: resolvedShop,
+          weaverNo: existingUser.weaverNo ?? userId,
+          realName,
+          fallbackCarrierTag,
+        });
+
+        const upd = await ctx.db.atomicUpdate<UserDoc>(
+          COLLECTIONS.USERS,
+          userId,
+          (u) => u.funnelStage === "approved",
+          (u) => ({
+            ...u,
+            pool: nextState === "synced" ? "live" : u.pool,
+            doudianShopId: resolvedShop,
+            doudianAddrSyncState: nextState,
+            doudianAddressAlias: alias,
+            updatedAt: now,
+          }),
+        );
+        if (!upd.updated || !upd.doc) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "抖店地址态更新冲突，请重试");
+        }
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "syncWeaverDoudianAddress",
+          targetId: upd.doc._id,
+          summary: `抖店地址态更新 ${upd.doc.weaverNo ?? upd.doc._id} (${alias}) -> ${nextState}`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: sanitizeUserForClient(upd.doc) };
+      }
+      case "admin.listDoudianDispatchQueue": {
+        verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const shopId = optionalString(payload.doudianShopId, "doudianShopId");
+        const [groups, liveWeavers] = await Promise.all([
+          buildDoudianDispatchQueue(ctx.db, { shopId }),
+          ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }),
+        ]);
+        const todoWeavers = liveWeavers.filter(
+          (w) =>
+            (!shopId || (w.doudianShopId ?? "D1") === shopId) &&
+            (w.doudianAddrSyncState === "pending_sync" ||
+              w.doudianAddrSyncState === "dirty_addr_changed" ||
+              w.doudianAddrSyncState === "cold_evicted"),
+        );
+        const addressTodos = await Promise.all(
+          todoWeavers.map(async (w) => {
+            const addrs = await ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, {
+              ownerUserId: w._id,
+              type: "weaver_send",
+            });
+            addrs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+            const a = addrs[0];
+            const alias =
+              w.doudianAddressAlias ??
+              formatDoudianAddressAlias({
+                shopId: w.doudianShopId ?? "D1",
+                weaverNo: w.weaverNo ?? w._id,
+                realName: w.realName || a?.contactName || "织女",
+              });
+            return {
+              userId: w._id,
+              weaverNo: w.weaverNo ?? w._id,
+              doudianShopId: w.doudianShopId ?? "D1",
+              doudianAddressAlias: alias,
+              doudianAddrSyncState: w.doudianAddrSyncState ?? "pending_sync",
+              smartFillLine: a
+                ? `${alias} ${a.contactPhone} ${a.province}${a.city}${a.district}${a.detail}`
+                : `${alias}（尚未登记家庭发件地址）`,
+              ...(a
+                ? {
+                    address: {
+                      contactName: a.contactName,
+                      contactPhone: a.contactPhone,
+                      province: a.province,
+                      city: a.city,
+                      district: a.district,
+                      detail: a.detail,
+                    },
+                  }
+                : {}),
+            };
+          }),
+        );
+        return { ok: true, data: { groups, addressTodos } };
+      }
+      case "admin.reconcileDouyinShippingBills": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await reconcileDouyinShippingBills(ctx.db, {
+          bills: Array.isArray(payload.bills) ? payload.bills : [],
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "reconcileDouyinShippingBills",
+          summary: `对账回填抖店在线寄件运费 ${res.updatedCount} 单（未命中 ${res.notFoundTrackingNos.length} 单）`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.lookupOrderFulfillmentCard": {
+        verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const res = await lookupDoudianOrderFulfillmentCard(ctx.db, {
+          externalOrderId: requireString(payload.externalOrderId, "externalOrderId"),
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.reportDoudianAnomalies": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const rawItems = Array.isArray(payload.items) ? payload.items : [];
+        if (rawItems.length === 0) {
+          return { ok: true, data: { ticketsCreated: 0, ticketsSkippedExisting: 0, logisticsSynced: 0 } };
+        }
+        if (rawItems.length > 200) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "单次异常上报不得超过 200 条");
+        }
+        const normalized = rawItems.map((it: any, idx: number) => {
+          if (!it || typeof it !== "object") {
+            throw new AppError(ERROR_CODES.VALIDATION_ERROR, `异常项第 ${idx + 1} 条格式非法`);
+          }
+          const externalOrderId = requireString(it.externalOrderId, "externalOrderId", 64);
+          const trackingNo = optionalString(it.trackingNo, "trackingNo", 64);
+          const carrierCode = optionalString(it.carrierCode, "carrierCode", 32);
+          const anomalyTypes = optionalStringArray(it.anomalyTypes, "anomalyTypes", 10);
+          const anomalyDesc = optionalString(it.anomalyDesc, "anomalyDesc", 300);
+          if (anomalyTypes.length === 0) {
+            throw new AppError(ERROR_CODES.VALIDATION_ERROR, `异常项第 ${idx + 1} 条缺少 anomalyTypes`);
+          }
+          return { externalOrderId, trackingNo, carrierCode, anomalyTypes, anomalyDesc };
+        });
+
+        const logisticsRes = await importDouyinLogisticsCsv(ctx.db, {
+          rows: normalized.map((n) => ({
+            externalOrderId: n.externalOrderId,
+            trackingNo: n.trackingNo,
+            carrierCode: n.carrierCode,
+            anomalyTypes: n.anomalyTypes,
+          })),
+          nowUtcMs: now,
+        });
+
+        const existingOpen = await listTickets(ctx.db, { status: "open" });
+        const openRelated = new Set(existingOpen.map((t) => t.relatedId).filter(Boolean));
+        let ticketsCreated = 0;
+        let ticketsSkippedExisting = 0;
+
+        for (const item of normalized) {
+          const relatedKey = item.trackingNo || item.externalOrderId;
+          if (openRelated.has(relatedKey)) {
+            ticketsSkippedExisting++;
+            continue;
+          }
+          const summary = [
+            `[抖店包裹异常] 订单 ${item.externalOrderId}`,
+            item.trackingNo ? `运单 ${item.trackingNo}` : "",
+            `异常：${item.anomalyTypes.join(" / ")}`,
+            item.anomalyDesc ? `说明：${item.anomalyDesc}` : "",
+          ]
+            .filter(Boolean)
+            .join(" | ");
+          await submitTicket(ctx.db, {
+            userId: adm.sub,
+            role: "weaver",
+            type: "order_issue",
+            relatedId: relatedKey,
+            content: summary,
+            nowUtcMs: now,
+          });
+          openRelated.add(relatedKey);
+          ticketsCreated++;
+        }
+
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "reportDoudianAnomalies",
+          summary: `包裹中心异常推送：新建工单 ${ticketsCreated} 条，跳过已开 ${ticketsSkippedExisting} 条`,
+          nowUtcMs: now,
+        });
+        return {
+          ok: true,
+          data: {
+            ticketsCreated,
+            ticketsSkippedExisting,
+            logisticsSynced: logisticsRes.pickupScheduledUpdated + logisticsRes.shippedUpdated,
+          },
+        };
       }
       case "admin.funnelSampleInspect": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const shippingModeConfirmed = optionalEnum(payload.shippingModeConfirmed, "shippingModeConfirmed", [
+          "auto_pickup",
+          "self_dropoff",
+        ] as const);
         const res = await recordPhysicalSampleInspection(ctx.db, {
           userId: requireString(payload.userId, "userId"),
           trackingNo: requireString(payload.trackingNo, "trackingNo"),
           passed: requireBoolean(payload.passed, "passed"),
-          shippingModeConfirmed: payload.shippingModeConfirmed,
+          shippingModeConfirmed,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -1358,8 +1863,43 @@ export async function dispatchCloudAction(
         });
         return { ok: true, data: res };
       }
+      case "admin.upsertReviewer": {
+        const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const statusRaw = optionalString(payload.status, "status");
+        if (statusRaw !== undefined && statusRaw !== "active" && statusRaw !== "disabled") {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 status 必须为 active 或 disabled");
+        }
+        const status: "active" | "disabled" | undefined = statusRaw;
+        const boundUserId =
+          payload.boundUserId !== undefined ? allowEmptyString(payload.boundUserId, "boundUserId", "") : undefined;
+        const res = await upsertReviewerAccount(ctx.db, {
+          username: requireString(payload.username, "username"),
+          displayName: requireString(payload.displayName, "displayName"),
+          password: optionalString(payload.password, "password"),
+          status,
+          boundUserId,
+          nowUtcMs: now,
+        });
+        await recordAdminAudit(ctx.db, {
+          actorUserId: adm.sub,
+          action: "upsertReviewer",
+          targetId: res._id,
+          summary: `维护审核员账号 ${res.username} (${res.displayName}) [${res.status}]`,
+          nowUtcMs: now,
+        });
+        return { ok: true, data: res };
+      }
+      case "admin.listReviewers": {
+        verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const reviewers = await ctx.db.find<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, () => true);
+        reviewers.sort((a, b) => a.createdAt - b.createdAt);
+        return { ok: true, data: reviewers.map(sanitizeReviewerForClient) };
+      }
       case "admin.importDouyinLogistics": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        if (payload.rows !== undefined && !Array.isArray(payload.rows)) {
+          throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 rows 必须为数组");
+        }
         const res = await importDouyinLogisticsCsv(ctx.db, {
           rows: payload.rows ?? [],
           nowUtcMs: now,
@@ -1367,14 +1907,15 @@ export async function dispatchCloudAction(
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "importDouyinLogistics",
-          summary: `回导抖店ERP物流运单：发货更新 ${res.shippedUpdated} 单，签收更新 ${res.signedUpdated} 单`,
+          summary: `回导抖店物流：待揽收单号 ${res.pickupScheduledUpdated} 单，实揽发货 ${res.shippedUpdated} 单，签收 ${res.signedUpdated} 单（去重 ${res.mergedDuplicatesCount} 行）`,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
       }
       case "admin.upsertYarn": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertYarnCatalogItem(ctx.db, payload as YarnCatalogDoc);
+        const body = requirePlainObject(payload, "payload");
+        const res = await upsertYarnCatalogItem(ctx.db, body as unknown as YarnCatalogDoc);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "upsertYarn",
@@ -1386,7 +1927,8 @@ export async function dispatchCloudAction(
       }
       case "admin.upsertPatternModule": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertPatternModule(ctx.db, payload as any, now);
+        const body = requirePlainObject(payload, "payload");
+        const res = await upsertPatternModule(ctx.db, body as unknown as Parameters<typeof upsertPatternModule>[1], now);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "upsertPatternModule",
@@ -1398,7 +1940,8 @@ export async function dispatchCloudAction(
       }
       case "admin.upsertPattern": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertPattern(ctx.db, payload as any, now);
+        const body = requirePlainObject(payload, "payload");
+        const res = await upsertPattern(ctx.db, body as unknown as Parameters<typeof upsertPattern>[1], now);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "upsertPattern",
@@ -1410,7 +1953,8 @@ export async function dispatchCloudAction(
       }
       case "admin.upsertStyle": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertStyleWithBom(ctx.db, payload as any);
+        const body = requirePlainObject(payload, "payload");
+        const res = await upsertStyleWithBom(ctx.db, body as unknown as Parameters<typeof upsertStyleWithBom>[1]);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "upsertStyle",
@@ -1422,7 +1966,8 @@ export async function dispatchCloudAction(
       }
       case "admin.upsertProduct": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
-        const res = await upsertProduct(ctx.db, payload as any, now);
+        const body = requirePlainObject(payload, "payload");
+        const res = await upsertProduct(ctx.db, body as unknown as Parameters<typeof upsertProduct>[1], now);
         await recordAdminAudit(ctx.db, {
           actorUserId: adm.sub,
           action: "upsertProduct",
@@ -1491,20 +2036,23 @@ export async function dispatchCloudAction(
       }
       case "admin.listTickets": {
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const status = optionalEnum(payload.status, "status", ["open", "processing", "resolved"] as const);
+        const role = optionalEnum(payload.role, "role", ["buyer", "weaver"] as const);
         const res = await listTickets(ctx.db, {
-          status: payload.status,
+          status,
           userId: optionalString(payload.userId, "userId"),
-          role: payload.role,
+          role,
         });
         return { ok: true, data: res };
       }
       case "admin.resolveTicket": {
         const adm = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
+        const nextStatus = optionalEnum(payload.nextStatus, "nextStatus", ["processing", "resolved"] as const);
         const res = await replyAndResolveTicket(ctx.db, {
           ticketId: requireString(payload.ticketId, "ticketId"),
           handlerId: adm.sub,
-          reply: allowEmptyString(payload.reply, "reply", ""),
-          nextStatus: payload.nextStatus,
+          reply: allowEmptyString(payload.reply, "reply", "", 2000),
+          nextStatus,
           nowUtcMs: now,
         });
         await recordAdminAudit(ctx.db, {
@@ -1520,10 +2068,12 @@ export async function dispatchCloudAction(
         verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, now);
         const [
           readyPkgs,
+          doudianDispatchGroups,
+          liveWeaversForAddrTodo,
           holdPkgs,
           escalatedReviews,
           funnelCandidates,
-          approvedFunnels,
+          pendingStarterKits,
           pendingRefunds,
           returnStationItems,
           pendingCourierClaims,
@@ -1531,32 +2081,58 @@ export async function dispatchCloudAction(
           currentMonthSalesFen,
         ] = await Promise.all([
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
+          buildDoudianDispatchQueue(ctx.db),
+          ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }),
           ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
           ctx.db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
           ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
             stage: { $in: ["apply_entry", "trial_make", "sample_inspect", "wait_capacity", "pending_contract"] },
           }),
-          ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, { stage: "approved" }),
+          ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
+            stage: "approved",
+            starterKitStatus: "pending_pack",
+          }),
           ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "failed"] } }),
-          ctx.db.findWhere<RefundDoc>(
-            COLLECTIONS.REFUNDS,
-            { status: "succeeded" },
-            (r) => r.returnStationStatus === "received_at_station",
-          ),
-          ctx.db.findWhere<RefundDoc>(
-            COLLECTIONS.REFUNDS,
-            { status: "succeeded" },
-            (r) => r.courierClaimStatus === "pending",
-          ),
+          ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, {
+            status: "succeeded",
+            returnStationStatus: "received_at_station",
+          }),
+          ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, {
+            status: "succeeded",
+            courierClaimStatus: "pending",
+          }),
           ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
-          computeCurrentMonthSalesFen(ctx.db, now),
+          getServerLegalEntityId(ctx.db, ctx.legalEntityId).then((eid) =>
+            computeCurrentMonthSalesFen(ctx.db, now, eid),
+          ),
         ]);
-        const pendingStarterKits = approvedFunnels.filter((f) => f.starterKitStatus === "pending_pack");
+        const doudianAddressTodos = liveWeaversForAddrTodo
+          .filter(
+            (w) =>
+              w.doudianAddrSyncState === "pending_sync" ||
+              w.doudianAddrSyncState === "dirty_addr_changed" ||
+              w.doudianAddrSyncState === "cold_evicted",
+          )
+          .map((w) => ({
+            userId: w._id,
+            weaverNo: w.weaverNo ?? w._id,
+            doudianShopId: w.doudianShopId ?? "D1",
+            doudianAddressAlias:
+              w.doudianAddressAlias ??
+              formatDoudianAddressAlias({
+                shopId: w.doudianShopId ?? "D1",
+                weaverNo: w.weaverNo ?? w._id,
+                realName: w.realName || w.nickname || "织女",
+              }),
+            doudianAddrSyncState: w.doudianAddrSyncState ?? "pending_sync",
+          }));
         return {
           ok: true,
           data: {
             readyToShipCount: readyPkgs.length,
             readyPackages: readyPkgs,
+            doudianDispatchGroups,
+            doudianAddressTodos,
             manualHoldPackages: holdPkgs,
             escalatedReviews,
             funnelCandidates,
@@ -1574,10 +2150,12 @@ export async function dispatchCloudAction(
       case "webhook.wxpay": {
         assertNotMiniProgramClient(ctx);
         const isTrustedInternal = ctx.invocationSource === "internal";
+        const legacyKeys = ctx.webhookSecrets?.wxpayLegacyKeys ?? [];
         const mustVerify =
           !isTrustedInternal ||
           Boolean(ctx.webhookSecrets?.wxpayPlatformPublicKeyPem) ||
           Boolean(ctx.webhookSecrets?.wxpayApiV3Key) ||
+          legacyKeys.length > 0 ||
           payload.rawBody !== undefined ||
           payload.headers !== undefined;
 
@@ -1586,21 +2164,56 @@ export async function dispatchCloudAction(
         if (mustVerify) {
           const pubPem = ctx.webhookSecrets?.wxpayPlatformPublicKeyPem ?? "";
           const apiV3Key = ctx.webhookSecrets?.wxpayApiV3Key ?? "";
-          if (!pubPem || !apiV3Key) {
+          const verifierKeys: WxPayWebhookVerifierKey[] = [];
+          if (pubPem && apiV3Key) {
+            verifierKeys.push({
+              ...(ctx.wxpayMchId ? { mchId: ctx.wxpayMchId } : {}),
+              platformPublicKeyPem: pubPem,
+              apiV3Key,
+            });
+          }
+          for (const lk of legacyKeys) {
+            if (lk.platformPublicKeyPem && lk.apiV3Key) {
+              verifierKeys.push(lk);
+            }
+          }
+          if (verifierKeys.length === 0) {
             throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调验签密钥未配置，拒绝未验签请求");
           }
-          const decrypted = verifyAndDecryptWxPayV3Notification({
+          const decrypted = verifyAndDecryptWxPayV3NotificationWithKeys({
             headers: (payload.headers as Record<string, string | undefined>) ?? {},
             rawBody: typeof payload.rawBody === "string" ? payload.rawBody : "",
-            platformPublicKeyPem: pubPem,
-            apiV3Key,
+            keys: verifierKeys,
             nowUtcMs: now,
           });
-          if (decrypted.trade_state && decrypted.trade_state !== "SUCCESS") {
-            return { ok: true, data: { ignoredTradeState: decrypted.trade_state } };
+          if (decrypted.event_type && decrypted.event_type !== "TRANSACTION.SUCCESS") {
+            return { ok: true, data: { ignoredEventType: decrypted.event_type } };
+          }
+          if (decrypted.trade_state !== "SUCCESS") {
+            return { ok: true, data: { ignoredTradeState: decrypted.trade_state ?? "UNKNOWN" } };
           }
           orderId = decrypted.out_trade_no.replace(/^WXTZ_/, "");
           wxTransactionId = decrypted.transaction_id;
+          const payDoc = await ctx.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(orderId));
+          if (payDoc) {
+            if (decrypted.amount?.total !== undefined && decrypted.amount.total !== payDoc.amountFen) {
+              throw new AppError(
+                ERROR_CODES.FORBIDDEN,
+                `微信支付回调实付金额不匹配 (回调 ${decrypted.amount.total} 分 != 订单 ${payDoc.amountFen} 分)`,
+              );
+            }
+            if (
+              decrypted.mchid &&
+              payDoc.mchId &&
+              payDoc.mchId !== "MCH_DEFAULT" &&
+              decrypted.mchid !== payDoc.mchId
+            ) {
+              throw new AppError(
+                ERROR_CODES.FORBIDDEN,
+                `微信支付回调商户号与支付单不匹配 (${decrypted.mchid} != ${payDoc.mchId})`,
+              );
+            }
+          }
         } else {
           orderId = requireString(payload.orderId, "orderId");
           wxTransactionId = requireString(payload.wxTransactionId, "wxTransactionId");
@@ -1661,6 +2274,7 @@ export async function dispatchCloudAction(
           carrierCode: normalized.carrierCode,
           shippingCostFen: normalized.shippingCostFen,
           logisticsPort: ctx.ports.logistics,
+          shippingPort: ctx.ports.shipping,
           nowUtcMs: now,
         });
         return { ok: true, data: res };
@@ -1674,25 +2288,25 @@ export async function dispatchCloudAction(
       }
       case "cron.fiveMinuteWatchdog": {
         assertCronCaller(ctx, now);
-        const [offers, stock, sla, smsReminders, pickupRetries] = await Promise.all([
+        const [offers, stock, sla, smsReminders, pickupRetries, wxShippingRetries] = await Promise.all([
           sweepOffersAndStalledPackages(ctx.db, now),
           releaseExpiredReservations(ctx.db, now),
           sweepPhotoReviewSla(ctx.db, now),
           sweepOfferPreExpirySmsReminders(ctx.db, ctx.ports.notify, now),
           sweepUnscheduledMpPickups(ctx.db, ctx.ports.logistics, now),
+          sweepPendingWeChatShippingUploads(ctx.db, ctx.ports.shipping, now),
         ]);
-        return { ok: true, data: { offers, stock, sla, smsReminders, pickupRetries } };
+        return { ok: true, data: { offers, stock, sla, smsReminders, pickupRetries, wxShippingRetries } };
       }
       case "cron.dailySettleAndReconcile": {
         assertCronCaller(ctx, now);
         const settle = await sweepSettleEligiblePackages(ctx.db, now);
         const weavers = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver" });
-        const mismatches: string[] = [];
-        for (const w of weavers) {
-          const r = await reconcileWeaverAccount(ctx.db, w._id);
-          if (!r.ok) mismatches.push(w._id);
-        }
-        return { ok: true, data: { ...settle, reconciledWeavers: weavers.length, mismatches } };
+        const rec = await reconcileAllWeaverAccounts(
+          ctx.db,
+          weavers.map((w) => w._id),
+        );
+        return { ok: true, data: { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches } };
       }
       case "cron.dailyDueAndStockAlert": {
         assertCronCaller(ctx, now);

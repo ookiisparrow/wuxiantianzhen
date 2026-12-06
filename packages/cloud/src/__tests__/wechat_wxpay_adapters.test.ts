@@ -448,7 +448,7 @@ test("createCloudMainHandler auto-wires WeChat env ports, derives appByAppId, an
     craftFeeFen: asFen(2800),
     weaverShipShareFen: ZERO_FEN,
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,

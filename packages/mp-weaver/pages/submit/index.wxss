@@ -406,3 +406,30 @@
 .manual-track-box {
   margin-bottom: 16rpx;
 }
+
+.douyin-bag-card {
+  background: #ffffff;
+  border: 2rpx solid rgba(17, 24, 39, 0.09);
+  border-radius: 28rpx;
+  padding: 24rpx 28rpx;
+  margin-bottom: 16rpx;
+  box-shadow: 0 4rpx 24rpx rgba(17, 24, 39, 0.045);
+  flex-shrink: 0;
+}
+
+.douyin-bag-label {
+  display: block;
+  font-size: 28rpx;
+  color: rgba(17, 24, 39, 0.64);
+  font-weight: 500;
+}
+
+.douyin-bag-num {
+  display: block;
+  font-size: 68rpx;
+  font-weight: 600;
+  color: #293b63;
+  line-height: 1.12;
+  margin-top: 6rpx;
+  font-variant-numeric: tabular-nums;
+}

@@ -61,6 +61,7 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 input,
@@ -75,6 +76,7 @@ textarea {
 
 .auth-box input {
   width: 240px;
+  max-width: 100%;
 }
 
 .badge {
@@ -107,12 +109,14 @@ textarea {
   border: none;
   background: transparent;
   padding: 9px 16px;
+  min-height: 44px;
   border-radius: 999px;
   font-size: 13px;
   font-weight: 600;
   color: var(--muted);
   cursor: pointer;
   white-space: nowrap;
+  touch-action: manipulation;
 }
 
 .nav-tab.active {
@@ -137,7 +141,7 @@ textarea {
 
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr));
   gap: 20px;
 }
 
@@ -205,9 +209,11 @@ textarea {
   border: none;
   border-radius: 999px;
   padding: 10px 20px;
+  min-height: 44px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 .btn-ghost {
@@ -216,9 +222,17 @@ textarea {
   border: none;
   border-radius: 999px;
   padding: 10px 20px;
+  min-height: 44px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
+}
+
+.btn-primary:disabled,
+.btn-ghost:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .result-box {
@@ -262,7 +276,14 @@ textarea {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+.list-error {
+  width: 100%;
+  font-size: 12px;
+  color: #b84a22;
 }
 
 .code-preview {

@@ -430,6 +430,7 @@ export function createKuaidi100LogisticsPort(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
+    let rawText: string;
     try {
       response = await fetchImpl(endpointUrl, {
         method: "POST",
@@ -439,6 +440,7 @@ export function createKuaidi100LogisticsPort(
         body: form.toString(),
         signal: controller.signal,
       });
+      rawText = await response.text();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new AppError(
@@ -450,7 +452,6 @@ export function createKuaidi100LogisticsPort(
       clearTimeout(timer);
     }
 
-    const rawText = await response.text();
     if (!response.ok) {
       throw new AppError(
         ERROR_CODES.EXTERNAL_GATEWAY_ERROR,

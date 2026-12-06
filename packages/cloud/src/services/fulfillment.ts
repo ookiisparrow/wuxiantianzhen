@@ -5,10 +5,12 @@ import {
   AppError,
   ERROR_CODES,
   LEDGER_ACCOUNT_CODES,
+  REVIEW_REJECT_PART_TAGS,
   ZERO_FEN,
   addFen,
   asNonNegativeFen,
   formatCstYmd,
+  mulFen,
   BAG_STICKER_STATUS_SPEC,
   ORDER_PACKAGE_STATUS_SPEC,
   PHOTO_REVIEW_STATUS_SPEC,
@@ -18,75 +20,120 @@ import {
   type BagStickerDoc,
   type OrderDoc,
   type OrderPackageDoc,
+  type PaymentDoc,
   type PhotoReviewDoc,
+  type ReviewDecisionDoc,
+  type ReviewerAccountDoc,
+  type ReviewVerdict,
   type ShipmentDoc,
   type StyleDoc,
   type UserDoc,
-  type VolunteerDoc,
-  type VolunteerVoteDoc,
 } from "@wxtz/shared";
-import type { DbAdapter } from "../kit/db.ts";
-import { bagStickerId, ledgerKeyShipFee, newReviewId, shipmentId, volunteerId, volunteerVoteId } from "../kit/ids.ts";
+import {
+  hashReviewerPassword,
+  sanitizeReviewerForClient,
+  verifyReviewerPasswordAsync,
+  type ClientSafeReviewerDoc,
+} from "../kit/crypto.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import {
+  bagStickerId,
+  ledgerKeyShipFee,
+  newReviewId,
+  paymentId,
+  reviewDecisionId,
+  reviewerAccountId,
+  shipmentId,
+} from "../kit/ids.ts";
 import { accrueSettledPackage, postLedgerEntry } from "../kit/ledger.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { transitionStatus } from "../kit/transition.ts";
-import type { LogisticsPort } from "../ports/index.ts";
+import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
 
-export const MIN_VOLUNTEER_DWELL_MS = 2000;
+export const MIN_REVIEWER_DWELL_MS = 2000;
 
-export interface VolunteerExamQuestion {
-  id: string;
-  prompt: string;
-  options: readonly string[];
+const REVIEWER_USERNAME_RE = /^[a-z0-9_-]{3,32}$/;
+const ALLOWED_REVIEW_VERDICTS: ReadonlySet<string> = new Set<ReviewVerdict>(["exquisite", "pass", "reject"]);
+const ALLOWED_REJECT_PART_TAGS: ReadonlySet<string> = new Set<string>(REVIEW_REJECT_PART_TAGS);
+const BATCH_CONCURRENCY = 16;
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const limit = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        await worker(items[idx]!);
+      }
+    }),
+  );
 }
 
-const VOLUNTEER_EXAM_BANK: ReadonlyArray<VolunteerExamQuestion & { answer: string }> = [
-  {
-    id: "q1",
-    prompt: "正面照中作品整体高度比刻度卡标准小超过 1 厘米，应如何判定？",
-    options: ["A. 合格放行", "B. 尺寸偏差，建议低分或返工"],
-    answer: "B",
-  },
-  {
-    id: "q2",
-    prompt: "侧面照可见明显漏棉或轮廓干瘪变形，应如何判定？",
-    options: ["A. 塞棉不饱满，判定不合格", "B. 属手工正常误差，直接满分"],
-    answer: "A",
-  },
-  {
-    id: "q3",
-    prompt: "发现正面与侧面两张图存在明显歪斜、五官错位，应如何判定？",
-    options: ["A. 判定瑕疵并勾选对应标签", "B. 忽略外观细节直接给 5 分"],
-    answer: "A",
-  },
-  {
-    id: "q4",
-    prompt: "若成品图未放在标准刻度比对卡上，无法核验尺寸，应如何处理？",
-    options: ["A. 凭感觉估算通过", "B. 按不合规范打低分驳回重拍"],
-    answer: "B",
-  },
-  {
-    id: "q5",
-    prompt: "针目匀称、刻度尺寸达标且侧面饱满圆润的成品，应给多少分？",
-    options: ["A. 4–5 分通过", "B. 1–2 分驳回"],
-    answer: "A",
-  },
-];
+async function prepareReadyShipmentDoc(
+  db: DbAdapter,
+  pkg: OrderPackageDoc,
+  weaverId: string,
+  sealedPhotoFileId: string,
+  pickupWindow: string | undefined,
+  nowUtcMs: number,
+  selfDropoffTrackingNo?: string,
+  standardSelfShipReimbFen?: Fen,
+): Promise<{ shipDoc: ShipmentDoc; isSelfShipped: boolean }> {
+  const [weaver, primaryOrder] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, weaverId),
+    pkg.channel === "mp_wechat" && pkg.orderIds[0]
+      ? db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0])
+      : Promise.resolve(null),
+  ]);
 
-export const VOLUNTEER_EXAM_ANSWER_KEY: Readonly<Record<string, string>> = Object.freeze(
-  Object.fromEntries(VOLUNTEER_EXAM_BANK.map((q) => [q.id, q.answer])),
-);
-
-export function getVolunteerOnboardingExamQuestions(): VolunteerExamQuestion[] {
-  return VOLUNTEER_EXAM_BANK.map(({ id, prompt, options }) => ({ id, prompt, options }));
-}
-
-async function assertNotWeaverForVolunteer(db: DbAdapter, userId: string): Promise<void> {
-  const user = await db.get<UserDoc>(COLLECTIONS.USERS, userId);
-  if (user?.roles.includes("weaver")) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "织女账号不可参与志愿者双盲审照");
+  // Douyin orders MUST NEVER downgrade to weaver_self_ship (`docs/07` §3.3 #15)
+  let fulfillMode: ShipmentDoc["fulfillMode"] =
+    pkg.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup";
+  if (pkg.channel === "mp_wechat" && weaver?.shippingMode === "self_dropoff") {
+    fulfillMode = "weaver_self_ship";
   }
+
+  let senderAddrId = weaver?.defaultSendAddrId;
+  if (!senderAddrId) {
+    // Indexed lookup via idx_owner_type (eliminates full-table ADDRESSES scan)
+    const addrs = await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, {
+      ownerUserId: weaverId,
+      type: "weaver_send",
+    });
+    addrs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    senderAddrId = addrs[0]?._id;
+  }
+
+  const receiverAddrId = pkg.channel === "mp_wechat" ? primaryOrder?.receiverAddrId : undefined;
+  const cleanSelfTrack = selfDropoffTrackingNo?.trim() || undefined;
+  // Only honor selfDropoffTrackingNo / in_transit when fulfillMode is actually weaver_self_ship
+  const isSelfShipped = fulfillMode === "weaver_self_ship" && Boolean(cleanSelfTrack);
+
+  const shipDoc: ShipmentDoc = {
+    _id: shipmentId(pkg._id),
+    packageId: pkg._id,
+    fulfillMode,
+    pickupWindow,
+    sealedPhotoFileId,
+    doudianAddressAlias: weaver?.doudianAddressAlias,
+    senderAddrId,
+    receiverAddrId,
+    trackingNo: isSelfShipped ? cleanSelfTrack : undefined,
+    selfShipReimbFen: fulfillMode === "weaver_self_ship" ? standardSelfShipReimbFen : undefined,
+    pickupRetryCount: 0,
+    ...(pkg.channel === "mp_wechat" && isSelfShipped ? { wxShippingSyncStatus: "pending" as const } : {}),
+    status: isSelfShipped ? "in_transit" : "ready_to_ship",
+    version: 1,
+    updatedAt: nowUtcMs,
+  };
+  return { shipDoc, isSelfShipped };
 }
 
 /**
@@ -123,12 +170,16 @@ export async function submitFinishedWork(
     );
   }
 
-  // pHash cross-package duplicate check
+  const cleanHashes = (Array.isArray(params.imageHashes) ? params.imageHashes : [])
+    .map((h) => String(h ?? "").trim())
+    .filter(Boolean);
+
+  // pHash cross-package duplicate check (uses idx_imageHashes)
   const priorReviews =
-    params.imageHashes.length > 0
+    cleanHashes.length > 0
       ? await db.findWhere<PhotoReviewDoc>(
           COLLECTIONS.PHOTO_REVIEWS,
-          { imageHashes: { $in: params.imageHashes } },
+          { imageHashes: { $in: cleanHashes } },
           (r) => r.targetId !== pkg._id,
         )
       : [];
@@ -139,8 +190,9 @@ export async function submitFinishedWork(
     if (!params.bagStickerCode || !params.sealedPhotoFileId) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "免审直发需同时扫袋码贴纸并上传封签留底照");
     }
-    await bindBagStickerToPackage(db, params.weaverId, params.bagStickerCode, pkg._id, now);
-    const shipDoc = await createReadyShipment(
+
+    // Pre-read weaver/addresses/order outside transaction (CloudBase tx forbids findWhere)
+    const { shipDoc, isSelfShipped } = await prepareReadyShipmentDoc(
       db,
       pkg,
       params.weaverId,
@@ -151,68 +203,73 @@ export async function submitFinishedWork(
       params.standardSelfShipReimbFen,
     );
 
-    const tr = await transitionStatus(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "making",
-      "ready_to_ship",
-      pkg.version,
-      () => ({ bagQrCode: params.bagStickerCode, queueSeq: undefined, lastProgressAt: now }),
-      now,
-    );
-    let finalStatus: OrderPackageDoc["status"] = "ready_to_ship";
-    let archivedReviewId: string | undefined;
-    if (tr.moved) {
-      const sku = pkg.itemsSnapshot[0]?.skuCode;
-      archivedReviewId = newReviewId();
-      const archivedReview: PhotoReviewDoc = {
-        _id: archivedReviewId,
-        scene: "shipment_qc",
-        targetId: pkg._id,
-        weaverId: params.weaverId,
-        skuCode: sku,
-        photoSlots: {
-          frontOnScaleCard: params.photoSlots.frontOnScaleCard,
-          sidePlumpness: params.photoSlots.sidePlumpness,
-        },
-        photoFileIds: [
-          params.photoSlots.frontOnScaleCard,
-          params.photoSlots.sidePlumpness,
-        ],
-        imageHashes: params.imageHashes,
-        duplicateFlag: false,
-        isCalibrationSample: false,
-        requiredVotes: 0,
-        slaDeadlineAt: now,
-        voteCount: 0,
-        status: "archived_skip",
-        finalDecisionBy: "system_skip_archive",
-        version: 1,
-        createdAt: now,
-        decidedAt: now,
-      };
-      await db.insert(COLLECTIONS.PHOTO_REVIEWS, archivedReview);
-    }
-    if (tr.moved && tr.doc && shipDoc.fulfillMode === "weaver_self_ship" && params.selfDropoffTrackingNo) {
-      const trShip = await transitionStatus(
-        db,
+    const sku = pkg.itemsSnapshot[0]?.skuCode;
+    const archivedReviewId = newReviewId();
+    const archivedReview: PhotoReviewDoc = {
+      _id: archivedReviewId,
+      scene: "shipment_qc",
+      targetId: pkg._id,
+      weaverId: params.weaverId,
+      skuCode: sku,
+      photoSlots: {
+        frontOnScaleCard: params.photoSlots.frontOnScaleCard,
+        sidePlumpness: params.photoSlots.sidePlumpness,
+      },
+      photoFileIds: [params.photoSlots.frontOnScaleCard, params.photoSlots.sidePlumpness],
+      imageHashes: cleanHashes,
+      duplicateFlag: false,
+      isCalibrationSample: false,
+      requiredVotes: 0,
+      slaDeadlineAt: now,
+      voteCount: 0,
+      status: "archived_skip",
+      finalDecisionBy: "system_skip_archive",
+      version: 1,
+      createdAt: now,
+      decidedAt: now,
+    };
+
+    // Atomic transaction: package CAS + bag sticker bind + shipment write + archived review (zero sticker burn on CAS loss!)
+    let finalStatus: OrderPackageDoc["status"] = await db.transaction(async (tx) => {
+      const tr = await transitionStatus(
+        tx,
         COLLECTIONS.ORDER_PACKAGES,
         pkg._id,
         ORDER_PACKAGE_STATUS_SPEC,
+        "making",
         "ready_to_ship",
-        "shipped",
-        tr.doc.version,
-        () => ({ shippedAt: now }),
+        pkg.version,
+        () => ({ bagQrCode: params.bagStickerCode, queueSeq: undefined, lastProgressAt: now }),
         now,
       );
-      if (trShip.moved) {
-        finalStatus = "shipped";
-        await updateWeaverSpeedFactorOnShipped(db, pkg, now);
+      if (!tr.moved || !tr.doc) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复提交成品");
       }
+
+      await bindBagStickerToPackage(tx, params.weaverId, params.bagStickerCode!, pkg._id, now);
+      await tx.put(COLLECTIONS.SHIPMENTS, shipDoc);
+      await tx.insert(COLLECTIONS.PHOTO_REVIEWS, archivedReview);
+
+      if (isSelfShipped) {
+        const trShip = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          pkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "ready_to_ship",
+          "shipped",
+          tr.doc.version,
+          () => ({ shippedAt: now }),
+          now,
+        );
+        if (trShip.moved) return "shipped";
+      }
+      return "ready_to_ship";
+    });
+
+    if (finalStatus === "shipped") {
+      await updateWeaverSpeedFactorOnShipped(db, pkg, now);
     } else if (
-      tr.moved &&
       pkg.channel === "mp_wechat" &&
       shipDoc.fulfillMode === "kuaidi100_pickup" &&
       params.logisticsPort
@@ -222,17 +279,12 @@ export async function submitFinishedWork(
         finalStatus = "manual_hold";
       }
     }
-    if (tr.moved) {
-      await compactWeaverQueue(db, params.weaverId, now);
-    }
+    await compactWeaverQueue(db, params.weaverId, now);
     return { reviewId: archivedReviewId, nextStatus: finalStatus };
   }
 
-  // Standard 2-slot photo review path (front + side)
+  // Standard 2-slot photo review path (front + side); single trusted platform reviewer decides
   const sku = pkg.itemsSnapshot[0]?.skuCode;
-  const style = sku ? await db.get<StyleDoc>(COLLECTIONS.STYLES, sku) : null;
-  const isCreatorLed = style?.qcOwner === "creator_led" && Boolean(style.creatorUserId);
-
   const revId = newReviewId();
   const reviewDoc: PhotoReviewDoc = {
     _id: revId,
@@ -244,254 +296,439 @@ export async function submitFinishedWork(
       frontOnScaleCard: params.photoSlots.frontOnScaleCard,
       sidePlumpness: params.photoSlots.sidePlumpness,
     },
-    photoFileIds: [
-      params.photoSlots.frontOnScaleCard,
-      params.photoSlots.sidePlumpness,
-    ],
-    imageHashes: params.imageHashes,
+    photoFileIds: [params.photoSlots.frontOnScaleCard, params.photoSlots.sidePlumpness],
+    imageHashes: cleanHashes,
     duplicateFlag,
     isCalibrationSample: false,
-    requiredVotes: isCreatorLed ? 1 : 5,
+    requiredVotes: 1,
     slaDeadlineAt: now + 2 * HOUR_MS,
     voteCount: 0,
     status: duplicateFlag ? "needs_admin" : "pending",
     version: 1,
     createdAt: now,
   };
-  await db.insert(COLLECTIONS.PHOTO_REVIEWS, reviewDoc);
 
-  const trReview = await transitionStatus(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg._id,
-    ORDER_PACKAGE_STATUS_SPEC,
-    "making",
-    "photo_review",
-    pkg.version,
-    () => ({ queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }),
-    now,
-  );
-  if (trReview.moved) {
-    await compactWeaverQueue(db, params.weaverId, now);
-  }
+  // Atomic transaction: package CAS + photo review insert (zero orphan duplicate review on double-tap!)
+  await db.transaction(async (tx) => {
+    const trReview = await transitionStatus(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg._id,
+      ORDER_PACKAGE_STATUS_SPEC,
+      "making",
+      "photo_review",
+      pkg.version,
+      () => ({ queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }),
+      now,
+    );
+    if (!trReview.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，请勿重复提交审核");
+    }
+    await tx.insert(COLLECTIONS.PHOTO_REVIEWS, reviewDoc);
+  });
 
+  await compactWeaverQueue(db, params.weaverId, now);
   return { nextStatus: "photo_review", reviewId: revId, duplicateFlagged: duplicateFlag };
 }
 
-/**
- * Fan volunteer onboarding 5-question defect-spotting test (server-graded; weavers strictly forbidden).
- */
-export async function activateFanVolunteerAfterExam(
+function isSelfReview(
+  reviewer: ReviewerAccountDoc,
+  targetWeaverId: string | undefined,
+  callerWeaverUserId?: string,
+): boolean {
+  if (!targetWeaverId) return false;
+  if (callerWeaverUserId && targetWeaverId === callerWeaverUserId) return true;
+  if (reviewer.boundUserId && targetWeaverId === reviewer.boundUserId) return true;
+  return false;
+}
+
+async function assertReviewerActiveAndNoSelfReview(
   db: DbAdapter,
-  params: { userId: string; answers: Record<string, string> | readonly string[]; nowUtcMs?: number },
-): Promise<VolunteerDoc> {
-  await assertNotWeaverForVolunteer(db, params.userId);
-
-  const reqTotal = VOLUNTEER_EXAM_BANK.length;
-  let correctCount = 0;
-  if (Array.isArray(params.answers)) {
-    for (let i = 0; i < reqTotal; i++) {
-      const submitted = String(params.answers[i] ?? "").trim().toUpperCase();
-      if (submitted === VOLUNTEER_EXAM_BANK[i]!.answer) correctCount++;
-    }
-  } else if (params.answers && typeof params.answers === "object") {
-    const answerMap = params.answers as Record<string, string>;
-    for (const q of VOLUNTEER_EXAM_BANK) {
-      const submitted = String(answerMap[q.id] ?? "").trim().toUpperCase();
-      if (submitted === q.answer) correctCount++;
-    }
-  } else {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提交 5 道找茬上岗考答案由服务端核定");
+  reviewerId: string,
+  targetWeaverId?: string,
+  callerWeaverUserId?: string,
+): Promise<ReviewerAccountDoc> {
+  const reviewer = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewerId);
+  if (!reviewer || reviewer.status !== "active") {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号无效或已停用");
   }
-
-  if (correctCount < reqTotal) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `次品找茬上岗考需全对 ${reqTotal} 题（当前答对 ${correctCount} 题）`);
+  if (isSelfReview(reviewer, targetWeaverId, callerWeaverUserId)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
   }
-  const now = params.nowUtcMs ?? Date.now();
-  const vId = volunteerId(params.userId);
-  const vol: VolunteerDoc = {
-    _id: vId,
-    userId: params.userId,
-    source: "fan",
-    status: "active",
-    onboardingExamPassedAt: now,
-    dailyLimit: 30,
-    todayCount: 0,
-    todayDate: "",
-    points: 10,
-    calibrationTotal: reqTotal,
-    calibrationCorrect: correctCount,
-    recentWeaverIds: [],
-    joinedAt: now,
+  return reviewer;
+}
+
+function buildReviewerStats(reviewer: ReviewerAccountDoc, nowUtcMs: number): {
+  todayDone: number;
+  totalDone: number;
+  exquisiteCount: number;
+  passCount: number;
+  rejectCount: number;
+} {
+  const todayYmd = formatCstYmd(nowUtcMs);
+  return {
+    todayDone: reviewer.todayDate === todayYmd ? reviewer.todayCount : 0,
+    totalDone: reviewer.totalCount,
+    exquisiteCount: reviewer.exquisiteCount,
+    passCount: reviewer.passCount,
+    rejectCount: reviewer.rejectCount,
   };
-  await db.put(COLLECTIONS.VOLUNTEERS, vol);
-  await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    params.userId,
+}
+
+/**
+ * Admin creates or updates a platform reviewer account (`COLLECTIONS.REVIEWERS`).
+ * Preserves cumulative verdict counters atomically on update and strips `passwordHash` from the returned doc.
+ */
+export async function upsertReviewerAccount(
+  db: DbAdapter,
+  params: {
+    username: string;
+    displayName: string;
+    password?: string;
+    status?: "active" | "disabled";
+    boundUserId?: string;
+    nowUtcMs?: number;
+  },
+): Promise<ClientSafeReviewerDoc> {
+  const username = String(params.username ?? "").trim().toLowerCase();
+  if (!REVIEWER_USERNAME_RE.test(username)) {
+    throw new AppError(
+      ERROR_CODES.VALIDATION_ERROR,
+      "审核员账号须为 3–32 位小写字母、数字、下划线或短横线",
+    );
+  }
+  const displayName = String(params.displayName ?? "").trim();
+  if (!displayName) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员显示名称不能为空");
+  }
+  if (params.status !== undefined && params.status !== "active" && params.status !== "disabled") {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员状态须为 active 或 disabled");
+  }
+
+  const now = params.nowUtcMs ?? Date.now();
+  const id = reviewerAccountId(username);
+  const existing = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, id);
+  if (!existing && !params.password) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新建审核员账号须设置至少 6 位密码");
+  }
+
+  const nextPasswordHash = params.password !== undefined ? hashReviewerPassword(params.password) : undefined;
+  const hasBoundOverride = params.boundUserId !== undefined;
+  const nextBoundUserId = hasBoundOverride ? params.boundUserId!.trim() || undefined : undefined;
+
+  if (!existing) {
+    const freshDoc: ReviewerAccountDoc = {
+      _id: id,
+      username,
+      displayName,
+      passwordHash: nextPasswordHash!,
+      status: params.status ?? "active",
+      boundUserId: nextBoundUserId,
+      todayCount: 0,
+      todayDate: "",
+      totalCount: 0,
+      exquisiteCount: 0,
+      passCount: 0,
+      rejectCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ins = await db.insert(COLLECTIONS.REVIEWERS, freshDoc);
+    if (ins.inserted) {
+      return sanitizeReviewerForClient(freshDoc);
+    }
+  }
+
+  // Atomic update preserves live decision counters incremented concurrently by submitReviewerDecision
+  const upd = await db.atomicUpdate<ReviewerAccountDoc>(
+    COLLECTIONS.REVIEWERS,
+    id,
     () => true,
-    (u) => ({
-      ...u,
-      roles: u.roles.includes("volunteer") ? u.roles : [...u.roles, "volunteer"],
+    (cur) => ({
+      ...cur,
+      username,
+      displayName,
+      passwordHash: nextPasswordHash ?? cur.passwordHash,
+      status: params.status ?? cur.status,
+      boundUserId: hasBoundOverride ? nextBoundUserId : cur.boundUserId,
       updatedAt: now,
     }),
   );
-  return vol;
+  if (!upd.updated || !upd.doc) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "审核员账号并发更新失败");
+  }
+  return sanitizeReviewerForClient(upd.doc);
 }
 
 /**
- * Fetches blind review card stripped of ALL weaver identity fields (`weaverId` removed).
+ * Verifies reviewer credentials against `COLLECTIONS.REVIEWERS` and ensures the account is active.
  */
-export async function getBlindReviewCardForVolunteer(
+export async function authenticateReviewerAccount(
   db: DbAdapter,
-  reviewId: string,
-  volunteerUserId: string,
-): Promise<Omit<PhotoReviewDoc, "weaverId">> {
-  await assertNotWeaverForVolunteer(db, volunteerUserId);
-  const vol = await db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(volunteerUserId));
-  if (!vol || vol.status !== "active") {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "Volunteer has not passed onboarding exam or is inactive");
+  params: { username: string; password: string },
+): Promise<ReviewerAccountDoc> {
+  const username = String(params.username ?? "").trim().toLowerCase();
+  const doc = username ? await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewerAccountId(username)) : null;
+  if (!doc || !(await verifyReviewerPasswordAsync(params.password, doc.passwordHash))) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号或密码错误");
   }
-  const rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, reviewId);
-  if (!rev) throw new AppError(ERROR_CODES.NOT_FOUND, "Review not found");
-  if (rev.weaverId === volunteerUserId || vol.recentWeaverIds.includes(rev.weaverId)) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "Blind review conflict-of-interest avoidance");
+  if (doc.status !== "active") {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "该审核账号已停用");
   }
-  const { weaverId: _redacted, ...safeCard } = rev;
-  return safeCard;
+  return doc;
+}
+
+export interface BlindPendingReviewItem {
+  _id: string;
+  scene: PhotoReviewDoc["scene"];
+  skuCode?: string;
+  skuName?: string;
+  customEmbroideryText?: string;
+  photoSlots?: PhotoReviewDoc["photoSlots"];
+  photoFileIds: string[];
+  createdAt: number;
+  slaDeadlineAt: number;
 }
 
 /**
- * Casts an anonymous fan-volunteer vote (enforcing >= 2000ms invisible browse guard & spread >= 3 escalation).
+ * Lists all pending blind photo reviews eligible for the active reviewer (redacting `weaverId`
+ * and excluding any submission made by the reviewer themselves).
  */
-export async function castVolunteerVote(
+export async function listPendingReviewsForReviewer(
+  db: DbAdapter,
+  params: { reviewerId: string; callerWeaverUserId?: string; nowUtcMs?: number },
+): Promise<{
+  reviewer: ClientSafeReviewerDoc;
+  stats: {
+    pendingCount: number;
+    todayDone: number;
+    totalDone: number;
+    exquisiteCount: number;
+    passCount: number;
+    rejectCount: number;
+  };
+  pendingReviews: BlindPendingReviewItem[];
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const [reviewer, allPending] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId),
+    db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" }),
+  ]);
+  const eligible = allPending
+    .filter((rev) => !isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId))
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  // Batch-load all distinct style names in ONE chunked query (eliminates N+1 db.get(STYLES))
+  const skuCodes: string[] = [];
+  for (const rev of eligible) {
+    if (rev.skuCode) skuCodes.push(rev.skuCode);
+  }
+  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, skuCodes);
+
+  const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => ({
+    _id: rev._id,
+    scene: rev.scene,
+    skuCode: rev.skuCode,
+    skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
+    customEmbroideryText: rev.customEmbroideryText,
+    photoSlots: rev.photoSlots,
+    photoFileIds: rev.photoFileIds,
+    createdAt: rev.createdAt,
+    slaDeadlineAt: rev.slaDeadlineAt,
+  }));
+
+  return {
+    reviewer: sanitizeReviewerForClient(reviewer),
+    stats: {
+      pendingCount: pendingReviews.length,
+      ...buildReviewerStats(reviewer, now),
+    },
+    pendingReviews,
+  };
+}
+
+/**
+ * Fetches a single blind review card stripped of `weaverId` with optional `skuName` enrichment.
+ */
+export async function getBlindReviewCardForReviewer(
+  db: DbAdapter,
+  params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string },
+): Promise<Omit<PhotoReviewDoc, "weaverId"> & { skuName?: string }> {
+  const [reviewer, rev] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId),
+    db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId),
+  ]);
+  if (!rev) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, "Review not found");
+  }
+  if (isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
+  }
+  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : null;
+  const { weaverId: _redacted, ...safeCard } = rev;
+  return { ...safeCard, skuName: style?.name };
+}
+
+/**
+ * Records a single trusted platform reviewer decision (`exquisite` | `pass` | `reject`),
+ * enforcing the >= 2000ms invisible browse guard, mandatory part tags on reject, and self-review isolation.
+ */
+export async function submitReviewerDecision(
   db: DbAdapter,
   params: {
     reviewId: string;
-    volunteerUserId: string;
-    score: number; // 1..5
-    tags?: string[];
+    reviewerId: string;
+    callerWeaverUserId?: string;
+    verdict: ReviewVerdict;
+    partTags?: string[];
     dwellMs: number;
     nowUtcMs?: number;
   },
-): Promise<{ reviewStatus: PhotoReviewDoc["status"] }> {
-  await assertNotWeaverForVolunteer(db, params.volunteerUserId);
-  if (!Number.isFinite(params.dwellMs) || params.dwellMs < MIN_VOLUNTEER_DWELL_MS) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请先浏览正侧两张成品图（约 2 秒）后再提交评分");
+): Promise<{ reviewStatus: PhotoReviewDoc["status"]; verdict: ReviewVerdict; decisionId: string }> {
+  if (!Number.isFinite(params.dwellMs) || params.dwellMs < MIN_REVIEWER_DWELL_MS) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请先查看正侧两张成品图（约 2 秒）后再提交");
   }
-  if (!Number.isInteger(params.score) || params.score < 1 || params.score > 5) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "评分须为 1–5 整数");
+  if (!ALLOWED_REVIEW_VERDICTS.has(params.verdict)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核结论须为 exquisite、pass 或 reject");
   }
+
+  let validTags: string[] = [];
+  if (params.verdict === "reject") {
+    if (
+      !Array.isArray(params.partTags) ||
+      params.partTags.length === 0 ||
+      !params.partTags.every((t) => typeof t === "string" && ALLOWED_REJECT_PART_TAGS.has(t))
+    ) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退回返工请至少勾选 1 项问题部位");
+    }
+    validTags = [...new Set(params.partTags)];
+  }
+
   const now = params.nowUtcMs ?? Date.now();
-  const vol = await db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(params.volunteerUserId));
-  if (!vol || vol.status !== "active") {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "Volunteer not active");
-  }
-  const rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId);
+  const [reviewer, rev] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId),
+    db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId),
+  ]);
   if (!rev || rev.status !== "pending") {
     throw new AppError(ERROR_CODES.CAS_CONFLICT, "Review is no longer pending");
   }
-  if (rev.weaverId === params.volunteerUserId || vol.recentWeaverIds.includes(rev.weaverId)) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "Blind review conflict-of-interest avoidance");
+  if (isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
   }
 
+  const decisionId = reviewDecisionId(rev._id, reviewer._id);
+  const nextStatus: PhotoReviewDoc["status"] = params.verdict === "reject" ? "rejected" : "approved";
   const todayYmd = formatCstYmd(now);
-  const curTodayCount = vol.todayDate === todayYmd ? vol.todayCount : 0;
-  if (curTodayCount >= vol.dailyLimit) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "今日盲审张数已达上限，明天再来吧");
-  }
 
-  const voteKey = volunteerVoteId(rev._id, params.volunteerUserId);
-  const ins = await db.insert<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, {
-    _id: voteKey,
-    reviewId: rev._id,
-    volunteerUserId: params.volunteerUserId,
-    score: params.score,
-    tags: params.tags ?? [],
-    dwellMs: params.dwellMs,
-    createdAt: now,
-  });
-  if (!ins.inserted) {
-    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "Already voted on this review");
-  }
-
-  // Update volunteer points, daily counter & avoidance window
-  await db.atomicUpdate<VolunteerDoc>(
-    COLLECTIONS.VOLUNTEERS,
-    vol._id,
-    () => true,
-    (v) => {
-      const baseCount = v.todayDate === todayYmd ? v.todayCount : 0;
-      return {
-        ...v,
-        todayDate: todayYmd,
-        todayCount: baseCount + 1,
-        points: v.points + 2,
-        recentWeaverIds: [...v.recentWeaverIds.slice(-9), rev.weaverId],
-      };
-    },
-  );
-
-  const allVotes = await db.findWhere<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, { reviewId: rev._id });
-  const scores = allVotes.map((v) => v.score).sort((a, b) => a - b);
-  const spread = scores.length > 0 ? scores[scores.length - 1]! - scores[0]! : 0;
-
-  let avg = 0;
-  if (scores.length >= 5) {
-    const trimmed = scores.slice(1, -1);
-    avg = trimmed.reduce((a, b) => a + b, 0) / trimmed.length;
-  } else if (scores.length > 0) {
-    avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-  }
-
-  if (scores.length < rev.requiredVotes) {
-    await db.atomicUpdate<PhotoReviewDoc>(
-      COLLECTIONS.PHOTO_REVIEWS,
-      rev._id,
-      () => true,
-      (cur) => ({ ...cur, voteCount: scores.length, avgScore: avg, scoreSpread: spread }),
-    );
-    return { reviewStatus: "pending" };
-  }
-
-  // Enough votes collected
-  if (spread >= 3) {
-    await transitionStatus(
-      db,
+  // Atomic 4-doc transaction: PHOTO_REVIEWS CAS + REVIEW_DECISIONS + REVIEWERS counters + ORDER_PACKAGES QC transition
+  const compactWeaverId = await db.transaction(async (tx): Promise<string | undefined> => {
+    const tr = await transitionStatus(
+      tx,
       COLLECTIONS.PHOTO_REVIEWS,
       rev._id,
       PHOTO_REVIEW_STATUS_SPEC,
       "pending",
-      "needs_admin",
+      nextStatus,
       rev.version,
-      () => ({ voteCount: scores.length, avgScore: avg, scoreSpread: spread }),
+      () => ({
+        voteCount: 1,
+        verdict: params.verdict,
+        rejectPartTags: params.verdict === "reject" ? validTags : undefined,
+        rejectReason: params.verdict === "reject" ? validTags.join("、") : undefined,
+        finalDecisionBy: reviewer._id,
+        decidedAt: now,
+      }),
       now,
     );
-    return { reviewStatus: "needs_admin" };
+    if (!tr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单已被其他审核员处理");
+    }
+
+    await tx.insert<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, {
+      _id: decisionId,
+      reviewId: rev._id,
+      reviewerId: reviewer._id,
+      reviewerName: reviewer.displayName,
+      skuCode: rev.skuCode,
+      verdict: params.verdict,
+      partTags: validTags,
+      dwellMs: params.dwellMs,
+      createdAt: now,
+    });
+
+    await tx.atomicUpdate<ReviewerAccountDoc>(
+      COLLECTIONS.REVIEWERS,
+      reviewer._id,
+      () => true,
+      (cur) => {
+        const baseToday = cur.todayDate === todayYmd ? cur.todayCount : 0;
+        return {
+          ...cur,
+          todayDate: todayYmd,
+          todayCount: baseToday + 1,
+          totalCount: cur.totalCount + 1,
+          exquisiteCount: cur.exquisiteCount + (params.verdict === "exquisite" ? 1 : 0),
+          passCount: cur.passCount + (params.verdict === "pass" ? 1 : 0),
+          rejectCount: cur.rejectCount + (params.verdict === "reject" ? 1 : 0),
+          updatedAt: now,
+        };
+      },
+    );
+
+    if (rev.scene === "shipment_qc") {
+      return applyShipmentQcDecisionTx(tx, rev.targetId, nextStatus === "approved", now);
+    }
+    return undefined;
+  });
+
+  if (compactWeaverId) {
+    // Rejected rework jumps back to head of making queue (queueSeq=1) so weaver can view pattern immediately
+    await compactWeaverQueue(db, compactWeaverId, now);
   }
 
-  const nextStatus: PhotoReviewDoc["status"] = avg >= 4.0 ? "approved" : "rejected";
-  const tr = await transitionStatus(
-    db,
-    COLLECTIONS.PHOTO_REVIEWS,
-    rev._id,
-    PHOTO_REVIEW_STATUS_SPEC,
-    "pending",
-    nextStatus,
-    rev.version,
-    () => ({ voteCount: scores.length, avgScore: avg, scoreSpread: spread, decidedAt: now }),
-    now,
-  );
-  if (tr.moved && rev.scene === "shipment_qc") {
-    await applyShipmentQcDecision(db, rev.targetId, nextStatus === "approved", now);
-  }
-  return { reviewStatus: nextStatus };
+  return { reviewStatus: nextStatus, verdict: params.verdict, decisionId };
 }
 
 /**
- * 2-hour SLA watchdog (Round 9 Q4):
- * If `now >= slaDeadlineAt` and review is still `pending`:
- *   - >=2 votes all >=4 from high-accuracy volunteers -> auto-approve so same-day courier isn't missed!
- *   - otherwise -> escalate to `needs_admin` for 10-second admin decision.
+ * Lists recent immutable decisions submitted by the active reviewer along with counter stats.
+ */
+export async function listReviewerHistory(
+  db: DbAdapter,
+  params: { reviewerId: string; limit?: number; nowUtcMs?: number },
+): Promise<{
+  reviewer: ClientSafeReviewerDoc;
+  stats: {
+    todayDone: number;
+    totalDone: number;
+    exquisiteCount: number;
+    passCount: number;
+    rejectCount: number;
+  };
+  decisions: ReviewDecisionDoc[];
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const maxItems = Math.min(Math.max(Math.trunc(params.limit ?? 30), 1), 100);
+  // Push orderBy + limit directly to idx_reviewer_createdAt to avoid pulling full decision history
+  const [reviewer, decisions] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId),
+    db.findWhere<ReviewDecisionDoc>(
+      COLLECTIONS.REVIEW_DECISIONS,
+      { reviewerId: params.reviewerId },
+      undefined,
+      { orderBy: { field: "createdAt", direction: "desc" }, limit: maxItems },
+    ),
+  ]);
+  return {
+    reviewer: sanitizeReviewerForClient(reviewer),
+    stats: buildReviewerStats(reviewer, now),
+    decisions,
+  };
+}
+
+/**
+ * 2-hour SLA watchdog:
+ * If `now >= slaDeadlineAt` and review is still `pending`, escalate via CAS to `needs_admin`
+ * for 10-second admin decision so same-day dispatch isn't delayed.
  */
 export async function sweepPhotoReviewSla(
   db: DbAdapter,
@@ -501,57 +738,23 @@ export async function sweepPhotoReviewSla(
     status: "pending",
     slaDeadlineAt: { $lte: nowUtcMs },
   });
-  let autoApproved = 0;
   let escalatedToAdmin = 0;
 
-  for (const rev of overdue) {
-    const votes = await db.findWhere<VolunteerVoteDoc>(COLLECTIONS.VOLUNTEER_VOTES, { reviewId: rev._id });
-    let allHighAndTrusted = votes.length >= 2 && votes.every((v) => v.score >= 4);
-    if (allHighAndTrusted) {
-      for (const v of votes) {
-        const vDoc = await db.get<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(v.volunteerUserId));
-        const acc = vDoc && vDoc.calibrationTotal > 0 ? vDoc.calibrationCorrect / vDoc.calibrationTotal : 0;
-        if (!vDoc || vDoc.status !== "active" || acc < 0.8) {
-          allHighAndTrusted = false;
-          break;
-        }
-      }
-    }
-
-    if (allHighAndTrusted) {
-      const tr = await transitionStatus(
-        db,
-        COLLECTIONS.PHOTO_REVIEWS,
-        rev._id,
-        PHOTO_REVIEW_STATUS_SPEC,
-        "pending",
-        "approved",
-        rev.version,
-        () => ({ finalDecisionBy: "sla_2h_fast_pass", decidedAt: nowUtcMs }),
-        nowUtcMs,
-      );
-      if (tr.moved) {
-        autoApproved++;
-        if (rev.scene === "shipment_qc") {
-          await applyShipmentQcDecision(db, rev.targetId, true, nowUtcMs);
-        }
-      }
-    } else {
-      const tr = await transitionStatus(
-        db,
-        COLLECTIONS.PHOTO_REVIEWS,
-        rev._id,
-        PHOTO_REVIEW_STATUS_SPEC,
-        "pending",
-        "needs_admin",
-        rev.version,
-        undefined,
-        nowUtcMs,
-      );
-      if (tr.moved) escalatedToAdmin++;
-    }
-  }
-  return { autoApproved, escalatedToAdmin };
+  await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
+    const tr = await transitionStatus(
+      db,
+      COLLECTIONS.PHOTO_REVIEWS,
+      rev._id,
+      PHOTO_REVIEW_STATUS_SPEC,
+      "pending",
+      "needs_admin",
+      rev.version,
+      undefined,
+      nowUtcMs,
+    );
+    if (tr.moved) escalatedToAdmin++;
+  });
+  return { autoApproved: 0, escalatedToAdmin };
 }
 
 /**
@@ -572,33 +775,44 @@ export async function adminArbitratePhotoReview(
     throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单不在待仲裁状态");
   }
   const nextStatus: PhotoReviewDoc["status"] = params.approve ? "approved" : "rejected";
-  const tr = await transitionStatus(
-    db,
-    COLLECTIONS.PHOTO_REVIEWS,
-    rev._id,
-    PHOTO_REVIEW_STATUS_SPEC,
-    "needs_admin",
-    nextStatus,
-    rev.version,
-    () => ({ finalDecisionBy: params.adminUserId, decidedAt: now }),
-    now,
-  );
-  if (tr.moved && rev.scene === "shipment_qc") {
-    await applyShipmentQcDecision(db, rev.targetId, params.approve, now);
+
+  const compactWeaverId = await db.transaction(async (tx): Promise<string | undefined> => {
+    const tr = await transitionStatus(
+      tx,
+      COLLECTIONS.PHOTO_REVIEWS,
+      rev._id,
+      PHOTO_REVIEW_STATUS_SPEC,
+      "needs_admin",
+      nextStatus,
+      rev.version,
+      () => ({ finalDecisionBy: params.adminUserId, decidedAt: now }),
+      now,
+    );
+    if (!tr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单已被其他运营人员仲裁");
+    }
+    if (rev.scene === "shipment_qc") {
+      return applyShipmentQcDecisionTx(tx, rev.targetId, params.approve, now);
+    }
+    return undefined;
+  });
+
+  if (compactWeaverId) {
+    await compactWeaverQueue(db, compactWeaverId, now);
   }
   return { reviewStatus: nextStatus };
 }
 
-async function applyShipmentQcDecision(
-  db: DbAdapter,
+async function applyShipmentQcDecisionTx(
+  tx: DbAdapter,
   packageId: string,
   approved: boolean,
   nowUtcMs: number,
-): Promise<void> {
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
-  if (!pkg || pkg.status !== "photo_review") return;
+): Promise<string | undefined> {
+  const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+  if (!pkg || pkg.status !== "photo_review") return undefined;
   const tr = await transitionStatus(
-    db,
+    tx,
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
     ORDER_PACKAGE_STATUS_SPEC,
@@ -609,9 +823,9 @@ async function applyShipmentQcDecision(
     nowUtcMs,
   );
   if (tr.moved && !approved && pkg.assignedWeaverId) {
-    // Rejected rework jumps back to head of making queue (queueSeq=1) so weaver can view pattern immediately
-    await compactWeaverQueue(db, pkg.assignedWeaverId, nowUtcMs);
+    return pkg.assignedWeaverId;
   }
+  return undefined;
 }
 
 /**
@@ -639,8 +853,7 @@ export async function sealAndSubmitShipment(
     throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not awaiting seal for this weaver");
   }
 
-  await bindBagStickerToPackage(db, params.weaverId, params.bagStickerCode, pkg._id, now);
-  const shipDoc = await createReadyShipment(
+  const { shipDoc, isSelfShipped } = await prepareReadyShipmentDoc(
     db,
     pkg,
     params.weaverId,
@@ -651,13 +864,9 @@ export async function sealAndSubmitShipment(
     params.standardSelfShipReimbFen,
   );
 
-  let finalStatus: OrderPackageDoc["status"] =
-    shipDoc.fulfillMode === "weaver_self_ship" && params.selfDropoffTrackingNo ? "shipped" : "ready_to_ship";
-
-  if (finalStatus === "shipped") {
-    // Move awaiting_seal -> ready_to_ship -> shipped cleanly
+  let finalStatus: OrderPackageDoc["status"] = await db.transaction(async (tx) => {
     const tr1 = await transitionStatus(
-      db,
+      tx,
       COLLECTIONS.ORDER_PACKAGES,
       pkg._id,
       ORDER_PACKAGE_STATUS_SPEC,
@@ -667,9 +876,16 @@ export async function sealAndSubmitShipment(
       () => ({ bagQrCode: params.bagStickerCode, queueSeq: undefined }),
       now,
     );
-    if (tr1.moved && tr1.doc) {
+    if (!tr1.moved || !tr1.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复封袋提交");
+    }
+
+    await bindBagStickerToPackage(tx, params.weaverId, params.bagStickerCode, pkg._id, now);
+    await tx.put(COLLECTIONS.SHIPMENTS, shipDoc);
+
+    if (isSelfShipped) {
       const tr2 = await transitionStatus(
-        db,
+        tx,
         COLLECTIONS.ORDER_PACKAGES,
         pkg._id,
         ORDER_PACKAGE_STATUS_SPEC,
@@ -679,32 +895,21 @@ export async function sealAndSubmitShipment(
         () => ({ shippedAt: now }),
         now,
       );
-      if (tr2.moved) {
-        await updateWeaverSpeedFactorOnShipped(db, pkg, now);
-      }
+      if (tr2.moved) return "shipped";
     }
-  } else {
-    const tr = await transitionStatus(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "awaiting_seal",
-      "ready_to_ship",
-      pkg.version,
-      () => ({ bagQrCode: params.bagStickerCode, queueSeq: undefined }),
-      now,
-    );
-    if (
-      tr.moved &&
-      pkg.channel === "mp_wechat" &&
-      shipDoc.fulfillMode === "kuaidi100_pickup" &&
-      params.logisticsPort
-    ) {
-      const sched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now);
-      if (sched.movedToManualHold) {
-        finalStatus = "manual_hold";
-      }
+    return "ready_to_ship";
+  });
+
+  if (finalStatus === "shipped") {
+    await updateWeaverSpeedFactorOnShipped(db, pkg, now);
+  } else if (
+    pkg.channel === "mp_wechat" &&
+    shipDoc.fulfillMode === "kuaidi100_pickup" &&
+    params.logisticsPort
+  ) {
+    const sched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now);
+    if (sched.movedToManualHold) {
+      finalStatus = "manual_hold";
     }
   }
 
@@ -740,57 +945,25 @@ async function bindBagStickerToPackage(
   }
 }
 
-async function createReadyShipment(
-  db: DbAdapter,
+async function postShipFeeTx(
+  tx: DbAdapter,
   pkg: OrderPackageDoc,
-  weaverId: string,
-  sealedPhotoFileId: string,
-  pickupWindow: string | undefined,
+  costFen: Fen,
+  memo: string,
   nowUtcMs: number,
-  selfDropoffTrackingNo?: string,
-  standardSelfShipReimbFen?: Fen,
-): Promise<ShipmentDoc> {
-  const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
-  let fulfillMode: ShipmentDoc["fulfillMode"] =
-    pkg.channel === "douyin_online" ? "douyin_erp" : "kuaidi100_pickup";
-  if (weaver?.shippingMode === "self_dropoff") {
-    fulfillMode = "weaver_self_ship";
-  }
-
-  let senderAddrId = weaver?.defaultSendAddrId;
-  if (!senderAddrId) {
-    const addrs = await db.find<AddressDoc>(
-      COLLECTIONS.ADDRESSES,
-      (a) => a.ownerUserId === weaverId && a.type === "weaver_send",
-    );
-    addrs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
-    senderAddrId = addrs[0]?._id;
-  }
-
-  let receiverAddrId: string | undefined;
-  if (pkg.channel === "mp_wechat" && pkg.orderIds[0]) {
-    const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0]);
-    receiverAddrId = ord?.receiverAddrId;
-  }
-
-  const doc: ShipmentDoc = {
-    _id: shipmentId(pkg._id),
-    packageId: pkg._id,
-    fulfillMode,
-    pickupWindow,
-    sealedPhotoFileId,
-    doudianAddressAlias: weaver?.doudianAddressAlias,
-    senderAddrId,
-    receiverAddrId,
-    trackingNo: selfDropoffTrackingNo,
-    selfShipReimbFen: fulfillMode === "weaver_self_ship" ? standardSelfShipReimbFen : undefined,
-    pickupRetryCount: 0,
-    status: selfDropoffTrackingNo ? "in_transit" : "ready_to_ship",
-    version: 1,
-    updatedAt: nowUtcMs,
-  };
-  await db.put(COLLECTIONS.SHIPMENTS, doc);
-  return doc;
+): Promise<void> {
+  await postLedgerEntry(tx, {
+    _id: ledgerKeyShipFee(pkg._id),
+    eventType: "ship_fee",
+    bizId: pkg._id,
+    ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+    lines: [
+      { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
+      { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
+    ],
+    memo,
+    createdAt: nowUtcMs,
+  });
 }
 
 /**
@@ -803,6 +976,7 @@ export async function scheduleMpPickupForShipment(
   packageId: string,
   logisticsPort: LogisticsPort,
   nowUtcMs: number = Date.now(),
+  hints?: { pkg?: OrderPackageDoc; ship?: ShipmentDoc },
 ): Promise<{
   scheduled: boolean;
   taskId?: string;
@@ -813,23 +987,29 @@ export async function scheduleMpPickupForShipment(
   retries?: number;
   movedToManualHold?: boolean;
 }> {
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
-  const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(packageId));
+  const [pkg, ship] = await Promise.all([
+    hints?.pkg ? Promise.resolve(hints.pkg) : db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId),
+    hints?.ship ? Promise.resolve(hints.ship) : db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(packageId)),
+  ]);
   if (!pkg || !ship || ship.status !== "ready_to_ship") {
     return { scheduled: false };
   }
 
-  let senderAddr = ship.senderAddrId ? await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.senderAddrId) : null;
+  let [senderAddr, receiverAddr] = await Promise.all([
+    ship.senderAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.senderAddrId) : Promise.resolve(null),
+    ship.receiverAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.receiverAddrId) : Promise.resolve(null),
+  ]);
+
   if (!senderAddr && pkg.assignedWeaverId) {
-    const addrs = await db.find<AddressDoc>(
-      COLLECTIONS.ADDRESSES,
-      (a) => a.ownerUserId === pkg.assignedWeaverId && a.type === "weaver_send",
-    );
+    // Indexed lookup via idx_owner_type (eliminates full-table ADDRESSES scan)
+    const addrs = await db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, {
+      ownerUserId: pkg.assignedWeaverId,
+      type: "weaver_send",
+    });
     addrs.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
     senderAddr = addrs[0] ?? null;
   }
 
-  let receiverAddr = ship.receiverAddrId ? await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.receiverAddrId) : null;
   if (!receiverAddr && pkg.orderIds[0]) {
     const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0]);
     if (ord?.receiverAddrId) {
@@ -874,8 +1054,8 @@ export async function scheduleMpPickupForShipment(
       "pickup_scheduled",
       ship.version,
       () => ({
-        senderAddrId: senderAddr._id,
-        receiverAddrId: receiverAddr._id,
+        senderAddrId: senderAddr!._id,
+        receiverAddrId: receiverAddr!._id,
         kuaidi100TaskId: gw.taskId,
         kuaidi100OrderId: gw.orderId,
         pickupCode: gw.pickupCode,
@@ -884,6 +1064,12 @@ export async function scheduleMpPickupForShipment(
       }),
       nowUtcMs,
     );
+    if (!tr.moved) {
+      // Best-effort cancel duplicate booking if another worker/cron concurrently scheduled this shipment
+      await logisticsPort
+        .cancelPickup(gw.taskId, "duplicate_concurrent_pickup", gw.orderId, "platform_prepaid")
+        .catch(() => {});
+    }
     return {
       scheduled: tr.moved,
       taskId: gw.taskId,
@@ -897,33 +1083,36 @@ export async function scheduleMpPickupForShipment(
   } catch {
     const nextRetry = ship.pickupRetryCount + 1;
     if (nextRetry > 2) {
-      await transitionStatus(
-        db,
-        COLLECTIONS.SHIPMENTS,
-        ship._id,
-        SHIPMENT_STATUS_SPEC,
-        "ready_to_ship",
-        "cancelled",
-        ship.version,
-        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
-        nowUtcMs,
-      );
-      let movedHold = false;
-      const curPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-      if (curPkg && curPkg.status === "ready_to_ship") {
-        const pTr = await transitionStatus(
-          db,
-          COLLECTIONS.ORDER_PACKAGES,
-          curPkg._id,
-          ORDER_PACKAGE_STATUS_SPEC,
+      const movedHold = await db.transaction(async (tx) => {
+        const sTr = await transitionStatus(
+          tx,
+          COLLECTIONS.SHIPMENTS,
+          ship._id,
+          SHIPMENT_STATUS_SPEC,
           "ready_to_ship",
-          "manual_hold",
-          curPkg.version,
-          undefined,
+          "cancelled",
+          ship.version,
+          () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
           nowUtcMs,
         );
-        movedHold = pTr.moved;
-      }
+        if (!sTr.moved) return false;
+        const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+        if (curPkg && curPkg.status === "ready_to_ship") {
+          const pTr = await transitionStatus(
+            tx,
+            COLLECTIONS.ORDER_PACKAGES,
+            curPkg._id,
+            ORDER_PACKAGE_STATUS_SPEC,
+            "ready_to_ship",
+            "manual_hold",
+            curPkg.version,
+            undefined,
+            nowUtcMs,
+          );
+          return pTr.moved;
+        }
+        return false;
+      });
       return { scheduled: false, retries: nextRetry, movedToManualHold: movedHold };
     }
 
@@ -938,7 +1127,113 @@ export async function scheduleMpPickupForShipment(
 }
 
 /**
- * Handles Kuaidi100 webhook state callbacks (`picked_up`, `signed`, `pickup_failed`, `lost`).
+ * Best-effort idempotent upload to WeChat Mini-Program Shipping Info Management API
+ * (`POST /wxa/sec/order/upload_shipping_info`) when an `mp_wechat` package enters `shipped`.
+ * Never throws so Kuaidi100 webhook acknowledgement and state transitions are never rolled back.
+ */
+async function syncWeChatShippingInfoBestEffort(
+  db: DbAdapter,
+  params: {
+    pkg: OrderPackageDoc;
+    ship: ShipmentDoc;
+    shippingPort?: WeChatShippingPort;
+    nowUtcMs: number;
+  },
+): Promise<"uploaded" | "skipped" | "failed"> {
+  const { pkg, ship, shippingPort, nowUtcMs } = params;
+  if (!shippingPort || pkg.channel !== "mp_wechat" || ship.wxShippingSyncStatus === "uploaded") {
+    return "skipped";
+  }
+  const trackingNo = ship.trackingNo?.trim() ?? "";
+  if (!trackingNo) {
+    await db.atomicUpdate<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      (cur) => cur.wxShippingSyncStatus !== "uploaded",
+      (cur) => ({ ...cur, wxShippingSyncStatus: "pending", updatedAt: nowUtcMs }),
+    );
+    return "skipped";
+  }
+
+  const primaryOrderId = pkg.orderIds[0];
+  const [payDoc, buyerDoc, recvAddr, sendAddr] = await Promise.all([
+    primaryOrderId ? db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(primaryOrderId)) : Promise.resolve(null),
+    pkg.buyerUserId ? db.get<UserDoc>(COLLECTIONS.USERS, pkg.buyerUserId) : Promise.resolve(null),
+    ship.receiverAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.receiverAddrId) : Promise.resolve(null),
+    ship.senderAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.senderAddrId) : Promise.resolve(null),
+  ]);
+
+  const buyerOpenid = buyerDoc?.buyerOpenid?.trim() ?? "";
+  const hasOrderKey = Boolean(
+    payDoc?.wxTransactionId?.trim() || (payDoc?.mchId?.trim() && payDoc?.outTradeNo?.trim()),
+  );
+  if (!buyerOpenid || !hasOrderKey || !payDoc) {
+    await db.atomicUpdate<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      (cur) => cur.wxShippingSyncStatus !== "uploaded",
+      (cur) => ({
+        ...cur,
+        wxShippingSyncStatus: "skipped",
+        wxShippingLastError: !buyerOpenid ? "缺少买家 buyerOpenid" : "缺少微信支付单号或商户订单号",
+        updatedAt: nowUtcMs,
+      }),
+    );
+    return "skipped";
+  }
+
+  const itemDesc =
+    pkg.itemsSnapshot
+      .map((i) => `${i.skuName || i.skuCode}×${i.qty}`)
+      .join("、")
+      .slice(0, 120) || "手工钩织作品";
+
+  try {
+    await shippingPort.uploadMiniProgramShippingInfo({
+      app: "mp-buyer",
+      wxTransactionId: payDoc.wxTransactionId,
+      mchId: payDoc.mchId,
+      outTradeNo: payDoc.outTradeNo,
+      trackingNo,
+      carrierCode: ship.carrierCode,
+      itemDesc,
+      buyerOpenid,
+      receiverContactPhone: recvAddr?.contactPhone,
+      consignorContactPhone: sendAddr?.contactPhone,
+      uploadTimeMs: nowUtcMs,
+    });
+    await db.atomicUpdate<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      () => true,
+      (cur) => ({
+        ...cur,
+        wxShippingSyncStatus: "uploaded",
+        wxShippingUploadedAt: nowUtcMs,
+        wxShippingLastError: undefined,
+        updatedAt: nowUtcMs,
+      }),
+    );
+    return "uploaded";
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await db.atomicUpdate<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      (cur) => cur.wxShippingSyncStatus !== "uploaded",
+      (cur) => ({
+        ...cur,
+        wxShippingSyncStatus: "failed",
+        wxShippingLastError: msg.slice(0, 240),
+        updatedAt: nowUtcMs,
+      }),
+    );
+    return "failed";
+  }
+}
+
+/**
+ * Handles Kuaidi100 webhook state callbacks (`picked_up`, `signed`, `pickup_failed`, `lost`, `settled_fee`).
  */
 export async function handleKuaidi100Webhook(
   db: DbAdapter,
@@ -951,6 +1246,7 @@ export async function handleKuaidi100Webhook(
     carrierCode?: string;
     shippingCostFen?: number;
     logisticsPort?: LogisticsPort;
+    shippingPort?: WeChatShippingPort;
     nowUtcMs?: number;
   },
 ): Promise<{
@@ -959,6 +1255,7 @@ export async function handleKuaidi100Webhook(
   packageStatus: OrderPackageDoc["status"];
   retries?: number;
   movedToManualHold?: boolean;
+  wxShippingSyncStatus?: ShipmentDoc["wxShippingSyncStatus"];
 }> {
   const now = params.nowUtcMs ?? Date.now();
   let ship: ShipmentDoc | null = null;
@@ -966,11 +1263,21 @@ export async function handleKuaidi100Webhook(
     ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId));
   }
   if (!ship && params.taskId) {
-    const found = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { kuaidi100TaskId: params.taskId });
+    const found = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { kuaidi100TaskId: params.taskId },
+      undefined,
+      { limit: 1 },
+    );
     ship = found[0] ?? null;
   }
   if (!ship && params.orderId) {
-    const found = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { kuaidi100OrderId: params.orderId });
+    const found = await db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { kuaidi100OrderId: params.orderId },
+      undefined,
+      { limit: 1 },
+    );
     ship = found[0] ?? null;
   }
   if (!ship) {
@@ -995,8 +1302,10 @@ export async function handleKuaidi100Webhook(
 
     const nextRetry = ship.pickupRetryCount + 1;
     if (nextRetry <= 2) {
+      let claimedShip: ShipmentDoc | null = null;
+      let claimed = false;
       if (ship.status === "pickup_scheduled") {
-        await transitionStatus(
+        const sTr = await transitionStatus(
           db,
           COLLECTIONS.SHIPMENTS,
           ship._id,
@@ -1007,73 +1316,87 @@ export async function handleKuaidi100Webhook(
           () => ({ pickupRetryCount: nextRetry }),
           now,
         );
+        claimed = sTr.moved;
+        claimedShip = sTr.doc;
       } else {
-        await db.atomicUpdate<ShipmentDoc>(
+        const upd = await db.atomicUpdate<ShipmentDoc>(
           COLLECTIONS.SHIPMENTS,
           ship._id,
           (cur) => cur.version === ship!.version,
           (cur) => ({ ...cur, pickupRetryCount: nextRetry, version: cur.version + 1, updatedAt: now }),
         );
+        claimed = upd.updated;
+        claimedShip = upd.doc;
       }
-      if (params.logisticsPort) {
-        const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now);
-        const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-        const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+      if (claimed && params.logisticsPort) {
+        const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, {
+          pkg,
+          ship: claimedShip ?? undefined,
+        });
+        const [latestShip, latestPkg] = await Promise.all([
+          db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
+          db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+        ]);
         return {
           packageId: pkg._id,
-          shipmentStatus: latestShip.status,
-          packageStatus: latestPkg.status,
-          retries: latestShip.pickupRetryCount,
+          shipmentStatus: latestShip?.status ?? ship.status,
+          packageStatus: latestPkg?.status ?? pkg.status,
+          retries: latestShip?.pickupRetryCount ?? nextRetry,
           movedToManualHold: Boolean(reSched.movedToManualHold),
         };
       }
-      const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
+      const latestShip = claimedShip ?? (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
       return {
         packageId: pkg._id,
         shipmentStatus: latestShip.status,
         packageStatus: pkg.status,
-        retries: nextRetry,
+        retries: latestShip.pickupRetryCount,
         movedToManualHold: false,
       };
     }
 
-    // Retries exhausted (nextRetry > 2) -> cancel shipment & move package to manual_hold
-    if (ship.status === "pickup_scheduled" || ship.status === "ready_to_ship") {
-      await transitionStatus(
-        db,
-        COLLECTIONS.SHIPMENTS,
-        ship._id,
-        SHIPMENT_STATUS_SPEC,
-        ship.status,
-        "cancelled",
-        ship.version,
-        () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
-        now,
-      );
-    }
-    let movedHold = false;
-    if (pkg.status === "ready_to_ship") {
-      const pTr = await transitionStatus(
-        db,
-        COLLECTIONS.ORDER_PACKAGES,
-        pkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "ready_to_ship",
-        "manual_hold",
-        pkg.version,
-        undefined,
-        now,
-      );
-      movedHold = pTr.moved;
-    }
-    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
+    // Retries exhausted (nextRetry > 2) -> atomically cancel shipment & escalate package to manual_hold
+    const holdRes = await db.transaction(async (tx) => {
+      let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id)) ?? ship!;
+      let curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)) ?? pkg;
+      if (curShip.status === "pickup_scheduled" || curShip.status === "ready_to_ship") {
+        const sTr = await transitionStatus(
+          tx,
+          COLLECTIONS.SHIPMENTS,
+          curShip._id,
+          SHIPMENT_STATUS_SPEC,
+          curShip.status,
+          "cancelled",
+          curShip.version,
+          () => ({ pickupRetryCount: nextRetry, kuaidi100TaskId: undefined, kuaidi100OrderId: undefined }),
+          now,
+        );
+        if (sTr.doc) curShip = sTr.doc;
+      }
+      let movedHold = false;
+      if (curPkg.status === "ready_to_ship") {
+        const pTr = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          curPkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "ready_to_ship",
+          "manual_hold",
+          curPkg.version,
+          undefined,
+          now,
+        );
+        movedHold = pTr.moved;
+        if (pTr.doc) curPkg = pTr.doc;
+      }
+      return { latestShip: curShip, latestPkg: curPkg, movedHold };
+    });
     return {
       packageId: pkg._id,
-      shipmentStatus: latestShip.status,
-      packageStatus: latestPkg.status,
+      shipmentStatus: holdRes.latestShip.status,
+      packageStatus: holdRes.latestPkg.status,
       retries: nextRetry,
-      movedToManualHold: movedHold,
+      movedToManualHold: holdRes.movedHold,
     };
   }
 
@@ -1089,65 +1412,79 @@ export async function handleKuaidi100Webhook(
     const costFen =
       params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
 
-    let shipMoved = false;
-    if (ship.status === "ready_to_ship" || ship.status === "pickup_scheduled") {
-      const sTr = await transitionStatus(
-        db,
-        COLLECTIONS.SHIPMENTS,
-        ship._id,
-        SHIPMENT_STATUS_SPEC,
-        ship.status,
-        "in_transit",
-        ship.version,
-        () => ({
-          trackingNo: params.trackingNo ?? ship!.trackingNo,
-          carrierCode: params.carrierCode ?? ship!.carrierCode,
-          shippingCostFen: costFen,
-        }),
-        now,
-      );
-      shipMoved = sTr.moved;
-    }
+    // Atomic transaction: SHIPMENT -> in_transit + PACKAGE -> shipped + ship_fee ledger
+    const pickRes = await db.transaction(async (tx) => {
+      let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id)) ?? ship!;
+      let curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)) ?? pkg;
+      let shipMoved = false;
 
-    let pkgMoved = false;
-    if (shipMoved && pkg.status === "ready_to_ship") {
-      const pTr = await transitionStatus(
-        db,
-        COLLECTIONS.ORDER_PACKAGES,
-        pkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "ready_to_ship",
-        "shipped",
-        pkg.version,
-        () => ({ shippedAt: now }),
-        now,
-      );
-      pkgMoved = pTr.moved;
-      if (pTr.moved) {
-        await updateWeaverSpeedFactorOnShipped(db, pkg, now);
+      if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
+        const sTr = await transitionStatus(
+          tx,
+          COLLECTIONS.SHIPMENTS,
+          curShip._id,
+          SHIPMENT_STATUS_SPEC,
+          curShip.status,
+          "in_transit",
+          curShip.version,
+          () => ({
+            trackingNo: params.trackingNo ?? curShip.trackingNo,
+            carrierCode: params.carrierCode ?? curShip.carrierCode,
+            shippingCostFen: costFen,
+          }),
+          now,
+        );
+        shipMoved = sTr.moved;
+        if (sTr.doc) curShip = sTr.doc;
+      }
+
+      let pkgMoved = false;
+      if ((shipMoved || curShip.status === "in_transit") && curPkg.status === "ready_to_ship") {
+        const pTr = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          curPkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "ready_to_ship",
+          "shipped",
+          curPkg.version,
+          () => ({ shippedAt: now }),
+          now,
+        );
+        pkgMoved = pTr.moved;
+        if (pTr.doc) curPkg = pTr.doc;
+      }
+
+      if (pkgMoved && costFen && costFen > 0) {
+        await postShipFeeTx(tx, curPkg, costFen, `小程序包裹 ${curPkg._id} 快递100取件运费扣减预充`, now);
+      }
+
+      return { latestShip: curShip, latestPkg: curPkg, pkgMoved };
+    });
+
+    let wxStatus = pickRes.latestShip.wxShippingSyncStatus;
+    if (pickRes.pkgMoved) {
+      await updateWeaverSpeedFactorOnShipped(db, pickRes.latestPkg, now);
+      if (params.shippingPort && pickRes.latestPkg.channel === "mp_wechat") {
+        const syncOutcome = await syncWeChatShippingInfoBestEffort(db, {
+          pkg: pickRes.latestPkg,
+          ship: pickRes.latestShip,
+          shippingPort: params.shippingPort,
+          nowUtcMs: now,
+        });
+        if (syncOutcome === "uploaded" || syncOutcome === "failed") {
+          wxStatus = syncOutcome;
+        } else {
+          wxStatus = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))?.wxShippingSyncStatus;
+        }
       }
     }
 
-    if (pkgMoved && costFen && costFen > 0) {
-      await postLedgerEntry(db, {
-        _id: ledgerKeyShipFee(pkg._id),
-        eventType: "ship_fee",
-        bizId: pkg._id,
-        lines: [
-          { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
-          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
-        ],
-        memo: `小程序包裹 ${pkg._id} 快递100取件运费扣减预充`,
-        createdAt: now,
-      });
-    }
-
-    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
     return {
       packageId: pkg._id,
-      shipmentStatus: latestShip.status,
-      packageStatus: latestPkg.status,
+      shipmentStatus: pickRes.latestShip.status,
+      packageStatus: pickRes.latestPkg.status,
+      ...(wxStatus ? { wxShippingSyncStatus: wxStatus } : {}),
     };
   }
 
@@ -1163,113 +1500,126 @@ export async function handleKuaidi100Webhook(
     const costFen =
       params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
 
-    let curShip = ship;
-    if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
-      const sTr1 = await transitionStatus(
-        db,
-        COLLECTIONS.SHIPMENTS,
-        curShip._id,
-        SHIPMENT_STATUS_SPEC,
-        curShip.status,
-        "in_transit",
-        curShip.version,
-        () => ({
-          trackingNo: params.trackingNo ?? curShip.trackingNo,
-          carrierCode: params.carrierCode ?? curShip.carrierCode,
-          shippingCostFen: costFen,
-        }),
-        now,
-      );
-      if (sTr1.doc) curShip = sTr1.doc;
-    }
-    let shipSignedMoved = false;
-    if (curShip.status === "in_transit") {
-      const sTr2 = await transitionStatus(
-        db,
-        COLLECTIONS.SHIPMENTS,
-        curShip._id,
-        SHIPMENT_STATUS_SPEC,
-        "in_transit",
-        "signed",
-        curShip.version,
-        () => ({
-          trackingNo: params.trackingNo ?? curShip.trackingNo,
-          carrierCode: params.carrierCode ?? curShip.carrierCode,
-          shippingCostFen: costFen,
-        }),
-        now,
-      );
-      shipSignedMoved = sTr2.moved;
-    }
+    // Atomic transaction: SHIPMENT (-> in_transit) -> signed + PACKAGE (-> shipped) -> signed + ship_fee + ORDERS fulfilled
+    const signRes = await db.transaction(async (tx) => {
+      let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id)) ?? ship!;
+      let curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)) ?? pkg;
 
-    let curPkg = pkg;
-    let pkgShippedMoved = false;
-    if (shipSignedMoved && curPkg.status === "ready_to_ship") {
-      const pTr1 = await transitionStatus(
-        db,
-        COLLECTIONS.ORDER_PACKAGES,
-        curPkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "ready_to_ship",
-        "shipped",
-        curPkg.version,
-        () => ({ shippedAt: now }),
-        now,
-      );
-      pkgShippedMoved = pTr1.moved;
-      if (pTr1.moved) {
-        await updateWeaverSpeedFactorOnShipped(db, curPkg, now);
-      }
-      if (pTr1.doc) curPkg = pTr1.doc;
-    }
-    let pkgSignedMoved = false;
-    if (curPkg.status === "shipped") {
-      const pTr2 = await transitionStatus(
-        db,
-        COLLECTIONS.ORDER_PACKAGES,
-        curPkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "shipped",
-        "signed",
-        curPkg.version,
-        () => ({ signedAt: now, settleEligibleAt: now + 7 * DAY_MS }),
-        now,
-      );
-      pkgSignedMoved = pTr2.moved;
-    }
-
-    // If picked_up webhook was skipped and freight arrived with signed, post ship_fee idempotently (gated on moved)
-    if ((pkgShippedMoved || pkgSignedMoved) && costFen && costFen > 0) {
-      await postLedgerEntry(db, {
-        _id: ledgerKeyShipFee(pkg._id),
-        eventType: "ship_fee",
-        bizId: pkg._id,
-        lines: [
-          { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
-          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
-        ],
-        memo: `小程序包裹 ${pkg._id} 快递100签收补记运费扣减预充`,
-        createdAt: now,
-      });
-    }
-
-    if (pkgSignedMoved) {
-      for (const ordId of curPkg.orderIds) {
-        await db.atomicUpdate<OrderDoc>(
-          COLLECTIONS.ORDERS,
-          ordId,
-          (o) => o.status === "paid",
-          (o) => ({ ...o, status: "fulfilled", updatedAt: now }),
+      if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
+        const sTr1 = await transitionStatus(
+          tx,
+          COLLECTIONS.SHIPMENTS,
+          curShip._id,
+          SHIPMENT_STATUS_SPEC,
+          curShip.status,
+          "in_transit",
+          curShip.version,
+          () => ({
+            trackingNo: params.trackingNo ?? curShip.trackingNo,
+            carrierCode: params.carrierCode ?? curShip.carrierCode,
+            shippingCostFen: costFen,
+          }),
+          now,
         );
+        if (sTr1.doc) curShip = sTr1.doc;
+      }
+
+      let shipSignedMoved = false;
+      if (curShip.status === "in_transit") {
+        const sTr2 = await transitionStatus(
+          tx,
+          COLLECTIONS.SHIPMENTS,
+          curShip._id,
+          SHIPMENT_STATUS_SPEC,
+          "in_transit",
+          "signed",
+          curShip.version,
+          () => ({
+            trackingNo: params.trackingNo ?? curShip.trackingNo,
+            carrierCode: params.carrierCode ?? curShip.carrierCode,
+            shippingCostFen: costFen,
+          }),
+          now,
+        );
+        shipSignedMoved = sTr2.moved;
+        if (sTr2.doc) curShip = sTr2.doc;
+      }
+
+      let pkgShippedMoved = false;
+      if ((shipSignedMoved || curShip.status === "signed") && curPkg.status === "ready_to_ship") {
+        const pTr1 = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          curPkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "ready_to_ship",
+          "shipped",
+          curPkg.version,
+          () => ({ shippedAt: now }),
+          now,
+        );
+        pkgShippedMoved = pTr1.moved;
+        if (pTr1.doc) curPkg = pTr1.doc;
+      }
+
+      let pkgSignedMoved = false;
+      if (curPkg.status === "shipped") {
+        const pTr2 = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          curPkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "shipped",
+          "signed",
+          curPkg.version,
+          () => ({ signedAt: now, settleEligibleAt: now + 7 * DAY_MS }),
+          now,
+        );
+        pkgSignedMoved = pTr2.moved;
+        if (pTr2.doc) curPkg = pTr2.doc;
+      }
+
+      if ((pkgShippedMoved || pkgSignedMoved) && costFen && costFen > 0) {
+        await postShipFeeTx(tx, curPkg, costFen, `小程序包裹 ${curPkg._id} 快递100签收补记运费扣减预充`, now);
+      }
+
+      if (pkgSignedMoved) {
+        for (const ordId of curPkg.orderIds) {
+          await tx.atomicUpdate<OrderDoc>(
+            COLLECTIONS.ORDERS,
+            ordId,
+            (o) => o.status === "paid",
+            (o) => ({ ...o, status: "fulfilled", updatedAt: now }),
+          );
+        }
+      }
+
+      return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved };
+    });
+
+    let wxStatus = signRes.latestShip.wxShippingSyncStatus;
+    if (signRes.pkgShippedMoved) {
+      await updateWeaverSpeedFactorOnShipped(db, signRes.latestPkg, now);
+      if (params.shippingPort && signRes.latestPkg.channel === "mp_wechat") {
+        const syncOutcome = await syncWeChatShippingInfoBestEffort(db, {
+          pkg: signRes.latestPkg,
+          ship: signRes.latestShip,
+          shippingPort: params.shippingPort,
+          nowUtcMs: now,
+        });
+        if (syncOutcome === "uploaded" || syncOutcome === "failed") {
+          wxStatus = syncOutcome;
+        } else {
+          wxStatus = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))?.wxShippingSyncStatus;
+        }
       }
     }
 
-    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
     return {
       packageId: pkg._id,
-      shipmentStatus: latestShip.status,
-      packageStatus: latestPkg.status,
+      shipmentStatus: signRes.latestShip.status,
+      packageStatus: signRes.latestPkg.status,
+      ...(wxStatus ? { wxShippingSyncStatus: wxStatus } : {}),
     };
   }
 
@@ -1277,44 +1627,37 @@ export async function handleKuaidi100Webhook(
     const costFen =
       params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
     const eligibleShip = ship.status === "in_transit" || ship.status === "signed";
+    let latestShip = ship;
     if (eligibleShip && costFen && costFen > 0) {
-      await db.atomicUpdate<ShipmentDoc>(
-        COLLECTIONS.SHIPMENTS,
-        ship._id,
-        (cur) => cur.version === ship!.version,
-        (cur) => ({
-          ...cur,
-          shippingCostFen: costFen,
-          trackingNo: params.trackingNo ?? cur.trackingNo,
-          carrierCode: params.carrierCode ?? cur.carrierCode,
-          version: cur.version + 1,
-          updatedAt: now,
-        }),
-      );
-      await postLedgerEntry(db, {
-        _id: ledgerKeyShipFee(pkg._id),
-        eventType: "ship_fee",
-        bizId: pkg._id,
-        lines: [
-          { accountCode: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, debitFen: costFen, creditFen: ZERO_FEN },
-          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID, debitFen: ZERO_FEN, creditFen: costFen },
-        ],
-        memo: `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`,
-        createdAt: now,
+      latestShip = await db.transaction(async (tx) => {
+        const upd = await tx.atomicUpdate<ShipmentDoc>(
+          COLLECTIONS.SHIPMENTS,
+          ship!._id,
+          (cur) => cur.version === ship!.version,
+          (cur) => ({
+            ...cur,
+            shippingCostFen: costFen,
+            trackingNo: params.trackingNo ?? cur.trackingNo,
+            carrierCode: params.carrierCode ?? cur.carrierCode,
+            version: cur.version + 1,
+            updatedAt: now,
+          }),
+        );
+        await postShipFeeTx(tx, pkg, costFen, `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`, now);
+        return upd.doc ?? ship!;
       });
     }
-    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
     return {
       packageId: pkg._id,
       shipmentStatus: latestShip.status,
-      packageStatus: latestPkg.status,
+      packageStatus: pkg.status,
     };
   }
 
   if (params.state === "lost") {
+    let latestShip = ship;
     if (ship.status === "in_transit") {
-      await transitionStatus(
+      const sTr = await transitionStatus(
         db,
         COLLECTIONS.SHIPMENTS,
         ship._id,
@@ -1325,17 +1668,16 @@ export async function handleKuaidi100Webhook(
         undefined,
         now,
       );
+      if (sTr.doc) latestShip = sTr.doc;
     }
-    const latestShip = (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id))!;
-    const latestPkg = (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id))!;
     return {
       packageId: pkg._id,
       shipmentStatus: latestShip.status,
-      packageStatus: latestPkg.status,
+      packageStatus: pkg.status,
     };
   }
 
-  // Intermediate carrier trajectory push (e.g., "in_progress", "in_transit", "delivering") -> harmless metadata refresh only
+  // Intermediate carrier trajectory push (e.g., "in_progress", "in_transit", "delivering") -> harmless metadata refresh
   const needsTrack = Boolean(params.trackingNo && !ship.trackingNo);
   const needsCarrier = Boolean(params.carrierCode && !ship.carrierCode);
   if (ship.status !== "cancelled" && (needsTrack || needsCarrier)) {
@@ -1347,6 +1689,7 @@ export async function handleKuaidi100Webhook(
         ...cur,
         trackingNo: params.trackingNo ?? cur.trackingNo,
         carrierCode: params.carrierCode ?? cur.carrierCode,
+        version: cur.version + 1,
         updatedAt: now,
       }),
     );
@@ -1372,18 +1715,78 @@ export async function sweepUnscheduledMpPickups(
     { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship" },
     (s) => !s.kuaidi100TaskId,
   );
+  if (pendingShips.length === 0) {
+    return { retriedCount: 0, scheduledCount: 0, escalatedToManualHold: 0 };
+  }
+
+  const pkgMap = await getManyByIds<OrderPackageDoc>(
+    db,
+    COLLECTIONS.ORDER_PACKAGES,
+    pendingShips.map((s) => s.packageId),
+  );
+
   let retriedCount = 0;
   let scheduledCount = 0;
   let escalatedToManualHold = 0;
   for (const s of pendingShips) {
-    const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, s.packageId);
+    const pkg = pkgMap.get(s.packageId);
     if (!pkg || pkg.status !== "ready_to_ship") continue;
     retriedCount++;
-    const res = await scheduleMpPickupForShipment(db, s.packageId, logisticsPort, nowUtcMs);
+    const res = await scheduleMpPickupForShipment(db, s.packageId, logisticsPort, nowUtcMs, { pkg, ship: s });
     if (res.scheduled) scheduledCount++;
     if (res.movedToManualHold) escalatedToManualHold++;
   }
   return { retriedCount, scheduledCount, escalatedToManualHold };
+}
+
+/**
+ * 5-minute watchdog retry sweep for `mp_wechat` shipments whose WeChat `upload_shipping_info`
+ * sync previously failed or waited on trackingNo.
+ */
+export async function sweepPendingWeChatShippingUploads(
+  db: DbAdapter,
+  shippingPort?: WeChatShippingPort,
+  nowUtcMs: number = Date.now(),
+): Promise<{ checkedCount: number; uploadedCount: number; failedCount: number }> {
+  if (!shippingPort) {
+    return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
+  }
+  // Uses sparse compound index idx_wxShippingSyncStatus_status (0 historical signed shipments scanned!)
+  const candidates = await db.findWhere<ShipmentDoc>(
+    COLLECTIONS.SHIPMENTS,
+    {
+      wxShippingSyncStatus: { $in: ["pending", "failed"] },
+      status: { $in: ["in_transit", "signed"] },
+    },
+    (s) => Boolean(s.trackingNo),
+  );
+  if (candidates.length === 0) {
+    return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
+  }
+
+  const pkgMap = await getManyByIds<OrderPackageDoc>(
+    db,
+    COLLECTIONS.ORDER_PACKAGES,
+    candidates.map((s) => s.packageId),
+  );
+
+  let checkedCount = 0;
+  let uploadedCount = 0;
+  let failedCount = 0;
+  for (const s of candidates) {
+    const pkg = pkgMap.get(s.packageId);
+    if (!pkg || pkg.channel !== "mp_wechat") continue;
+    checkedCount++;
+    const res = await syncWeChatShippingInfoBestEffort(db, {
+      pkg,
+      ship: s,
+      shippingPort,
+      nowUtcMs,
+    });
+    if (res === "uploaded") uploadedCount++;
+    else if (res === "failed") failedCount++;
+  }
+  return { checkedCount, uploadedCount, failedCount };
 }
 
 /**
@@ -1402,32 +1805,42 @@ export async function sweepSettleEligiblePackages(
     status: "signed",
     settleEligibleAt: { $lte: nowUtcMs },
   });
+  const eligible = due.filter((p) => Boolean(p.assignedWeaverId));
+  if (eligible.length === 0) {
+    return { settledReadyCount: 0, failedCount: 0, failedPackages: [] };
+  }
+
+  // Batch-preload all shipments & rejected QC reviews upfront (collapses 2N sequential queries to 2!)
+  const eligiblePkgIds = eligible.map((p) => p._id);
+  const [shipMap, rejectedReviews] = await Promise.all([
+    getManyByIds<ShipmentDoc>(
+      db,
+      COLLECTIONS.SHIPMENTS,
+      eligiblePkgIds.map((id) => shipmentId(id)),
+    ),
+    findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", eligiblePkgIds, {
+      scene: "shipment_qc",
+      status: "rejected",
+    }),
+  ]);
+  const reworkedPkgIds = new Set(rejectedReviews.map((r) => r.targetId));
 
   let settledReadyCount = 0;
   const failedPackages: Array<{ packageId: string; error: string }> = [];
-  for (const pkg of due) {
-    if (!pkg.assignedWeaverId) continue;
-
+  for (const pkg of eligible) {
     let craftTotal = ZERO_FEN;
     let yarnAccrualTotal = ZERO_FEN;
     for (const item of pkg.itemsSnapshot) {
-      for (let q = 0; q < item.qty; q++) {
-        craftTotal = addFen(craftTotal, item.craftFeeFen);
-        yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
-      }
+      craftTotal = addFen(craftTotal, mulFen(item.craftFeeFen, item.qty));
+      yarnAccrualTotal = addFen(yarnAccrualTotal, mulFen(item.yarnPoolAccrualFen, item.qty));
     }
 
-    const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    const shipDoc = shipMap.get(shipmentId(pkg._id));
     let selfShipReimb = ZERO_FEN;
     if (shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen) {
       selfShipReimb = shipDoc.selfShipReimbFen;
     }
-
-    const rejectedReviews = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
-      scene: "shipment_qc",
-      targetId: pkg._id,
-      status: "rejected",
-    });
+    const hadRework = reworkedPkgIds.has(pkg._id);
 
     // Per-package error isolation + atomic rollback: one bad package rolls back cleanly without starving others!
     try {
@@ -1448,6 +1861,7 @@ export async function sweepSettleEligiblePackages(
         await accrueSettledPackage(tx, {
           packageId: pkg._id,
           weaverId: pkg.assignedWeaverId!,
+          ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
           craftFeeFen: craftTotal,
           weaverShipShareFen: ZERO_FEN,
           yarnPoolAccrualFen: yarnAccrualTotal,
@@ -1456,7 +1870,7 @@ export async function sweepSettleEligiblePackages(
         });
 
         // Zero-rework completed package awards +1 creditScore (reaching 120 unlocks reviewMode='skip')
-        if (rejectedReviews.length === 0) {
+        if (!hadRework) {
           await tx.atomicUpdate<UserDoc>(
             COLLECTIONS.USERS,
             pkg.assignedWeaverId!,
@@ -1476,4 +1890,105 @@ export async function sweepSettleEligiblePackages(
     }
   }
   return { settledReadyCount, failedCount: failedPackages.length, failedPackages };
+}
+
+/**
+ * Plan 1 zero-downtime fallback (`docs/06` §1.5 & `docs/07` §3.3 #15):
+ * Weaver scans the courier's on-site printed waybill barcode to bind `trackingNo` back to `shipments`
+ * as `pickup_scheduled` (recording `labelVerifiedAt`) without prematurely transitioning `orderPackages`
+ * to `shipped` before real pickup confirmation.
+ */
+export async function weaverReportTrackingNo(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    weaverId: string;
+    trackingNo: string;
+    carrierCode?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{ shipment: ShipmentDoc; labelVerifiedAt: number }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const cleanTrack = String(params.trackingNo ?? "").trim();
+  if (cleanTrack.length < 6 || cleanTrack.length > 40) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递单号格式非法（长度须为 6-40 位）");
+  }
+  const cleanCarrier = params.carrierCode?.trim() || undefined;
+
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg || pkg.assignedWeaverId !== params.weaverId) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹运单号");
+  }
+  if (pkg.status !== "ready_to_ship") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
+  }
+
+  const sId = shipmentId(pkg._id);
+  const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+  if (!ship) {
+    const fresh: ShipmentDoc = {
+      _id: sId,
+      packageId: pkg._id,
+      fulfillMode: pkg.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup",
+      trackingNo: cleanTrack,
+      carrierCode: cleanCarrier,
+      labelVerifiedAt: now,
+      pickupRetryCount: 0,
+      status: "pickup_scheduled",
+      version: 1,
+      updatedAt: now,
+    };
+    await db.insert(COLLECTIONS.SHIPMENTS, fresh);
+    return { shipment: fresh, labelVerifiedAt: now };
+  }
+
+  if (ship.status === "ready_to_ship") {
+    const tr = await transitionStatus(
+      db,
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      SHIPMENT_STATUS_SPEC,
+      "ready_to_ship",
+      "pickup_scheduled",
+      ship.version,
+      () => ({
+        trackingNo: cleanTrack,
+        carrierCode: cleanCarrier ?? ship.carrierCode,
+        labelVerifiedAt: now,
+      }),
+      now,
+    );
+    if (!tr.moved || !tr.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单号绑定状态冲突，请重试");
+    }
+    return { shipment: tr.doc, labelVerifiedAt: now };
+  }
+
+  if (ship.status === "pickup_scheduled") {
+    if (ship.trackingNo && ship.trackingNo !== cleanTrack) {
+      throw new AppError(
+        ERROR_CODES.VALIDATION_ERROR,
+        `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`,
+      );
+    }
+    const upd = await db.atomicUpdate<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      ship._id,
+      (s) => s.version === ship.version,
+      (s) => ({
+        ...s,
+        trackingNo: s.trackingNo ?? cleanTrack,
+        carrierCode: cleanCarrier ?? s.carrierCode,
+        labelVerifiedAt: now,
+        version: s.version + 1,
+        updatedAt: now,
+      }),
+    );
+    if (!upd.updated || !upd.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单核验写入冲突，请重试");
+    }
+    return { shipment: upd.doc, labelVerifiedAt: now };
+  }
+
+  throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
 }

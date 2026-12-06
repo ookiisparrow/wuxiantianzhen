@@ -93,12 +93,35 @@ export interface WeChatIdentityPort {
   }): Promise<{ phone: string }>;
 }
 
+export interface WeChatShippingUploadParams {
+  app?: "mp-buyer" | "mp-weaver";
+  wxTransactionId?: string;
+  mchId?: string;
+  outTradeNo?: string;
+  trackingNo: string;
+  carrierCode?: string;
+  itemDesc: string;
+  buyerOpenid: string;
+  receiverContactPhone?: string;
+  consignorContactPhone?: string;
+  uploadTimeMs?: number;
+}
+
+export interface WeChatShippingPort {
+  /**
+   * Calls official WeChat Mini-Program Shipping Info Management API
+   * (`POST /wxa/sec/order/upload_shipping_info`) so WeChat Pay settles funds without 10-15 day holds.
+   */
+  uploadMiniProgramShippingInfo(params: WeChatShippingUploadParams): Promise<{ uploaded: boolean }>;
+}
+
 export interface ExternalPorts {
   payment: PaymentPort;
   logistics: LogisticsPort;
   notify: NotificationPort;
   contentSec: ContentSecurityPort;
   identity?: WeChatIdentityPort;
+  shipping?: WeChatShippingPort;
 }
 
 export interface MockExternalPortLogs {
@@ -113,6 +136,7 @@ export interface MockExternalPortLogs {
   >;
   imageChecks: Parameters<ContentSecurityPort["submitImageCheckAsync"]>[0][];
   phoneResolves: Parameters<WeChatIdentityPort["resolvePhoneByCode"]>[0][];
+  shippingUploads: WeChatShippingUploadParams[];
 }
 
 /**
@@ -128,6 +152,7 @@ export function createMockExternalPorts(): ExternalPorts & {
     notifications: [],
     imageChecks: [],
     phoneResolves: [],
+    shippingUploads: [],
   };
 
   return {
@@ -183,6 +208,12 @@ export function createMockExternalPorts(): ExternalPorts & {
       },
       async checkTextSafe() {
         return { pass: true };
+      },
+    },
+    shipping: {
+      async uploadMiniProgramShippingInfo(p) {
+        logs.shippingUploads.push(p);
+        return { uploaded: true };
       },
     },
   };

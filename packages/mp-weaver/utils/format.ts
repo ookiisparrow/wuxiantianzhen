@@ -1,11 +1,39 @@
-import { fenToYuanText } from "./cloud";
+import { fenToYuanText, type WeaverPackageRaw } from "./cloud";
 
-declare const wx: any;
+export const WEAVER_APP_VERSION_TEXT = "无限天真 · v1.0.2";
+export const REVIEWER_ENTRY_TAP_WINDOW_MS = 1800;
+export const REVIEWER_ENTRY_REQUIRED_TAPS = 5;
 
 export interface YarnColorMeta {
   code: string;
   name: string;
   hex: string;
+}
+
+export interface FormattedPackage {
+  _id: string;
+  channel: "mp_wechat" | "douyin_online";
+  status: string;
+  queueSeq?: number;
+  reviewMode: string;
+  isReadyStockReuse: boolean;
+  bagQrCode: string;
+  bagShortDisplay: string;
+  boundTrackingNo: string;
+  labelVerified: boolean;
+  buyerProvince: string;
+  buyerCity: string;
+  title: string;
+  totalQty: number;
+  craftFen: number;
+  craftYuan: string;
+  craftYuanShort: string;
+  colorDots: YarnColorMeta[];
+  yarnNamesText: string;
+  dueText: string;
+  stepIndex: number;
+  statusText: string;
+  isHeadMaking: boolean;
 }
 
 export const YARN_SWATCH_MAP: Readonly<Record<string, { name: string; hex: string }>> = {
@@ -54,16 +82,42 @@ export function formatShortYuan(fen: number): string {
   return n % 100 === 0 ? String(Math.round(n / 100)) : fenToYuanText(n);
 }
 
-export function formatPackageForV10(p: any) {
-  const firstItem = (p.itemsSnapshot && p.itemsSnapshot[0]) || {};
-  const totalQty = (p.itemsSnapshot || []).reduce((s: number, it: any) => s + Number(it.qty || 1), 0);
-  const craftFen = (p.itemsSnapshot || []).reduce(
-    (s: number, it: any) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1),
+export function formatPauseUntilLabel(pauseUntil?: number, nowMs = Date.now()): string {
+  if (!pauseUntil || !Number.isFinite(pauseUntil) || pauseUntil <= nowMs) {
+    return "手动恢复前暂停";
+  }
+  const diffHours = (pauseUntil - nowMs) / (60 * 60 * 1000);
+  if (diffHours <= 30) return "明早 8 点自动恢复";
+  const d = new Date(pauseUntil);
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日自动恢复`;
+}
+
+export function safeDecodeQueryParam(raw: unknown): string {
+  const str = typeof raw === "string" ? raw : "";
+  if (!str) return "";
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+export function shouldShowLoadError(err: unknown): boolean {
+  const code = String((err as any)?.code || "");
+  return code !== "UNAUTHORIZED" && code !== "FORBIDDEN" && code !== "PHONE_REQUIRED";
+}
+
+export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
+  const items = Array.isArray(p.itemsSnapshot) ? p.itemsSnapshot : [];
+  const firstItem = items[0] || {};
+  const totalQty = items.reduce((s, it) => s + Number(it.qty || 1), 0);
+  const craftFen = items.reduce(
+    (s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1),
     0,
   );
   const seen = new Set<string>();
   const colorDots: YarnColorMeta[] = [];
-  for (const it of p.itemsSnapshot || []) {
+  for (const it of items) {
     for (const bom of it.yarnBomSnapshot || []) {
       const code = String(bom.yarnCode || "");
       if (!code || seen.has(code)) continue;
@@ -74,16 +128,39 @@ export function formatPackageForV10(p: any) {
   const yarnNamesText = colorDots.map((c) => c.name).join(" · ");
   const dueText = formatDueDateText(p.dueAt, p.isReadyStockReuse);
   const stepIndex =
-    p.status === "making" ? 1 : p.status === "photo_review" ? 2 : p.status === "awaiting_seal" || p.status === "ready_to_ship" ? 3 : 1;
+    p.status === "making"
+      ? 1
+      : p.status === "photo_review"
+        ? 2
+        : p.status === "awaiting_seal" || p.status === "ready_to_ship"
+          ? 3
+          : 1;
+  const channel: "mp_wechat" | "douyin_online" = p.channel === "douyin_online" ? "douyin_online" : "mp_wechat";
+  const bagQrCode = String(p.bagQrCode || "").trim();
+  const tailDigits = /(\d{3})$/.exec(bagQrCode)?.[1];
+  const bagShortDisplay = tailDigits || bagQrCode || "待贴号";
+  const boundTrackingNo = String(p.shipmentPreview?.trackingNo || "").trim();
+  const labelVerified = Boolean(p.shipmentPreview?.labelVerifiedAt);
   const statusMap: Record<string, string> = {
     offered: "待确认",
     making: p.queueSeq === 1 ? "正在做" : `排在第 ${p.queueSeq || 2} 位`,
     photo_review: "照片查看中",
     awaiting_seal: "照片已通过",
-    ready_to_ship: "已约上门取件",
+    ready_to_ship: channel === "douyin_online" ? (labelVerified ? "面单已核对" : "等快递上门") : "已约上门取件",
   };
   return {
-    ...p,
+    _id: p._id,
+    channel,
+    status: p.status,
+    ...(p.queueSeq !== undefined ? { queueSeq: p.queueSeq } : {}),
+    reviewMode: p.reviewMode || "required",
+    isReadyStockReuse: Boolean(p.isReadyStockReuse),
+    bagQrCode,
+    bagShortDisplay,
+    boundTrackingNo,
+    labelVerified,
+    buyerProvince: p.buyerProvince || "",
+    buyerCity: p.buyerCity || "",
     title: firstItem.skuName || firstItem.skuCode || "手工挂件",
     totalQty,
     craftFen,

@@ -65,7 +65,15 @@ const MIME_MAP = {
   ".woff2": "font/woff2",
 };
 
+const LAN_IP_CACHE_TTL_MS = 10_000;
+let cachedLanIps = null;
+let cachedLanIpsAt = 0;
+
 export function collectLanIps() {
+  const now = Date.now();
+  if (cachedLanIps && now - cachedLanIpsAt < LAN_IP_CACHE_TTL_MS) {
+    return cachedLanIps;
+  }
   const ifaces = os.networkInterfaces();
   const wifi = [];
   const vpn = [];
@@ -84,7 +92,9 @@ export function collectLanIps() {
       }
     }
   }
-  return { primary: wifi[0] ?? vpn[0] ?? other[0] ?? null, wifi, vpn, other };
+  cachedLanIps = { primary: wifi[0] ?? vpn[0] ?? other[0] ?? null, wifi, vpn, other };
+  cachedLanIpsAt = now;
+  return cachedLanIps;
 }
 
 function escapeHtml(text) {
@@ -92,24 +102,41 @@ function escapeHtml(text) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-function readTitleFromHtml(filePath, fallback) {
+const titleCache = new Map();
+
+function readTitleFromHtml(filePath, fallback, mtimeMs, size) {
+  const cached = titleCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.title;
+  }
+  let title = fallback;
+  let fd;
   try {
-    const fd = fs.openSync(filePath, "r");
+    fd = fs.openSync(filePath, "r");
     const buf = Buffer.alloc(4096);
     const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
     const head = buf.subarray(0, bytes).toString("utf8");
     const m = head.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     if (m && m[1].trim()) {
-      return m[1].replace(/\s+/g, " ").trim();
+      title = m[1].replace(/\s+/g, " ").trim();
     }
   } catch {
     // ignore read failure and fall back to filename
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
   }
-  return fallback;
+  titleCache.set(filePath, { mtimeMs, size, title });
+  return title;
 }
 
 function scanHtmlFiles(repoRoot) {
@@ -131,14 +158,19 @@ function scanHtmlFiles(repoRoot) {
       if (entry.isDirectory()) {
         walk(absPath, relPath);
       } else if (entry.isFile() && /\.html?$/i.test(entry.name)) {
-        const st = fs.statSync(absPath);
+        let st;
+        try {
+          st = fs.statSync(absPath);
+        } catch {
+          continue;
+        }
         results.push({
           relPath,
           urlPath: "/" + relPath.split("/").map(encodeURIComponent).join("/"),
           root: relPath.split("/")[0],
           folder: path.posix.dirname(relPath),
           name: entry.name,
-          title: readTitleFromHtml(absPath, entry.name),
+          title: readTitleFromHtml(absPath, entry.name, st.mtimeMs, st.size),
           mtimeMs: st.mtimeMs,
         });
       }
@@ -307,17 +339,24 @@ export function renderHtmlPreviewIndex(repoRoot, port) {
   </main>
   <script>
     const input = document.getElementById("filterInput");
+    const indexedGroups = Array.from(document.querySelectorAll("[data-group]")).map((group) => ({
+      group,
+      items: Array.from(group.querySelectorAll(".item")).map((el) => ({
+        el,
+        text: (el.textContent || "").toLowerCase(),
+      })),
+    }));
     input.addEventListener("input", () => {
       const q = input.value.trim().toLowerCase();
-      document.querySelectorAll("[data-group]").forEach((group) => {
+      for (const { group, items } of indexedGroups) {
         let visible = 0;
-        group.querySelectorAll(".item").forEach((el) => {
-          const hit = !q || el.textContent.toLowerCase().includes(q);
-          el.classList.toggle("hidden", !hit);
+        for (const item of items) {
+          const hit = !q || item.text.includes(q);
+          item.el.classList.toggle("hidden", !hit);
           if (hit) visible += 1;
-        });
+        }
         group.classList.toggle("hidden", visible === 0);
-      });
+      }
     });
   </script>
 </body>
@@ -325,8 +364,8 @@ export function renderHtmlPreviewIndex(repoRoot, port) {
 }
 
 /**
- * Resolve a URL pathname strictly inside `design/` or `docs/`.
- * Returns null if outside allowed roots or missing.
+ * Resolve a URL pathname strictly inside `design/` or `docs/` (including symlink containment).
+ * Returns `{ filePath, stat }` or null if outside allowed roots or missing.
  */
 function resolveSafePreviewAsset(repoRoot, rawPathname) {
   let decoded;
@@ -335,6 +374,7 @@ function resolveSafePreviewAsset(repoRoot, rawPathname) {
   } catch {
     return null;
   }
+  if (decoded.includes("\0")) return null;
   const cleanRel = decoded.replace(/^\/+/, "");
   const topSeg = cleanRel.split("/")[0];
   if (!ALLOWED_ROOTS.includes(topSeg)) return null;
@@ -345,22 +385,40 @@ function resolveSafePreviewAsset(repoRoot, rawPathname) {
     return null;
   }
   if (!fs.existsSync(targetAbs)) {
-    if (!path.extname(targetAbs) && fs.existsSync(`${targetAbs}.html`)) {
+    // Only try `.html` fallback for paths strictly inside `rootAbs` (never `/design` -> `design.html`)
+    if (targetAbs !== rootAbs && !path.extname(targetAbs) && fs.existsSync(`${targetAbs}.html`)) {
       targetAbs = `${targetAbs}.html`;
     } else {
       return null;
     }
   }
-  const st = fs.statSync(targetAbs);
-  if (st.isDirectory()) {
-    const idx = path.join(targetAbs, "index.html");
-    if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
-      return idx;
-    }
+  if (targetAbs !== rootAbs && !targetAbs.startsWith(rootAbs + path.sep)) {
     return null;
   }
-  if (!st.isFile()) return null;
-  return targetAbs;
+  let realRoot;
+  let realTarget;
+  let st;
+  try {
+    realRoot = fs.realpathSync(rootAbs);
+    realTarget = fs.realpathSync(targetAbs);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    st = fs.statSync(realTarget);
+    if (st.isDirectory()) {
+      const idx = path.join(realTarget, "index.html");
+      if (!fs.existsSync(idx)) return null;
+      const realIdx = fs.realpathSync(idx);
+      if (!realIdx.startsWith(realRoot + path.sep)) return null;
+      const idxStat = fs.statSync(realIdx);
+      if (!idxStat.isFile()) return null;
+      return { filePath: realIdx, stat: idxStat };
+    }
+    if (!st.isFile()) return null;
+    return { filePath: realTarget, stat: st };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -368,7 +426,14 @@ function resolveSafePreviewAsset(repoRoot, rawPathname) {
  * Returns true if the request was handled.
  */
 export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths = ["/", "/preview"] }) {
-  const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+  let url;
+  try {
+    url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+  } catch {
+    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Bad Request");
+    return true;
+  }
   const pathname = url.pathname;
 
   if (pathname === "/api/issues-notes") {
@@ -382,21 +447,38 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
       return true;
     }
     if (req.method === "POST") {
-      let body = "";
+      const chunks = [];
+      let totalBytes = 0;
       let tooLarge = false;
+      let ended = false;
       req.on("data", (chunk) => {
-        body += chunk;
-        if (body.length > 65536) {
+        if (tooLarge || ended) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > 65536) {
           tooLarge = true;
+          chunks.length = 0;
+          if (!res.headersSent) {
+            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
+          }
+          req.resume();
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on("error", () => {
+        ended = true;
+        if (!res.headersSent) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Request stream error" }));
         }
       });
       req.on("end", () => {
-        if (tooLarge) {
-          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "Payload too large" }));
-          return;
-        }
+        ended = true;
+        if (tooLarge || res.headersSent) return;
         try {
+          const body = Buffer.concat(chunks).toString("utf8");
           const payload = JSON.parse(body || "{}");
           const issueId = String(payload.issueId ?? "");
           if (!ISSUE_NOTE_IDS.has(issueId)) {
@@ -446,23 +528,42 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
     const html = renderHtmlPreviewIndex(repoRoot, port);
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
+      "Content-Length": String(Buffer.byteLength(html, "utf8")),
       "Cache-Control": "no-store",
     });
     res.end(req.method === "HEAD" ? undefined : html);
     return true;
   }
 
-  const assetPath = resolveSafePreviewAsset(repoRoot, pathname);
-  if (assetPath) {
-    const ext = path.extname(assetPath).toLowerCase();
+  const asset = resolveSafePreviewAsset(repoRoot, pathname);
+  if (asset) {
+    const { filePath, stat } = asset;
+    const ext = path.extname(filePath).toLowerCase();
+    const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { ETag: etag, "Cache-Control": "no-cache" });
+      res.end();
+      return true;
+    }
     res.writeHead(200, {
       "Content-Type": MIME_MAP[ext] ?? "application/octet-stream",
-      "Cache-Control": "no-store",
+      "Content-Length": String(stat.size),
+      ETag: etag,
+      "Cache-Control": "no-cache",
     });
     if (req.method === "HEAD") {
       res.end();
     } else {
-      fs.createReadStream(assetPath).pipe(res);
+      const stream = fs.createReadStream(filePath);
+      stream.on("error", (err) => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("File Read Error");
+        } else {
+          res.destroy(err);
+        }
+      });
+      stream.pipe(res);
     }
     return true;
   }
@@ -485,6 +586,15 @@ if (isMain) {
     }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not Found");
+  });
+
+  server.on("error", (err) => {
+    if (err && err.code === "EADDRINUSE") {
+      console.error(`[preview:html] 端口 ${port} 已被占用。查看占用进程：lsof -nP -iTCP:${port} -sTCP:LISTEN`);
+    } else {
+      console.error("[preview:html] 启动失败：", err);
+    }
+    process.exit(1);
   });
 
   server.listen(port, host, () => {

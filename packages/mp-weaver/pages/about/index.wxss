@@ -1,0 +1,81 @@
+.intro-card {
+  padding: 28rpx 30rpx;
+  margin-bottom: 24rpx;
+  flex-shrink: 0;
+}
+
+.intro-head {
+  margin-bottom: 14rpx;
+}
+
+.intro-body {
+  display: block;
+  line-height: 1.55;
+}
+
+.cell-group {
+  background: #ffffff;
+  border: 2rpx solid rgba(17, 24, 39, 0.08);
+  border-radius: 24rpx;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.cell-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20rpx;
+  padding: 24rpx 28rpx;
+  min-height: 96rpx;
+  border-bottom: 2rpx solid rgba(17, 24, 39, 0.08);
+}
+
+.cell-row:last-child {
+  border-bottom: none;
+}
+
+.cell-title {
+  font-size: 30rpx;
+  font-weight: 500;
+  color: rgba(17, 24, 39, 0.92);
+}
+
+.cell-arrow {
+  font-size: 30rpx;
+  color: rgba(17, 24, 39, 0.64);
+  flex-shrink: 0;
+}
+
+.version-footer {
+  width: 100%;
+  margin-top: auto;
+  min-height: 88rpx;
+  padding: 20rpx 12rpx 8rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6rpx;
+  flex-shrink: 0;
+}
+
+.version-text {
+  font-size: 24rpx;
+  font-weight: 500;
+  color: rgba(17, 24, 39, 0.64);
+}
+
+.version-hint {
+  font-size: 24rpx;
+  font-weight: 500;
+  color: #293b63;
+}
+
+.doc-item {
+  display: block;
+  font-size: 30rpx;
+  line-height: 1.55;
+  color: rgba(17, 24, 39, 0.84);
+  margin-bottom: 16rpx;
+}

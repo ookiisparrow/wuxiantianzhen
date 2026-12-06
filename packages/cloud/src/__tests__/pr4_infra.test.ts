@@ -17,13 +17,17 @@ import {
   InMemoryDb,
   WxCloudDbAdapter,
   computeKuaidi100Signature,
+  createCloudMainHandler,
   createMockExternalPorts,
   dispatchCloudAction,
   matchesDbFilter,
   paymentId,
   shipmentId,
   signAdminJwt,
+  type CloudBaseSdkLike,
   type DbFilter,
+  type TcbCloudCollection,
+  type TcbCloudDatabase,
   type WxCloudCollection,
   type WxCloudDatabase,
 } from "../index.ts";
@@ -247,7 +251,7 @@ test("PR-4 Webhook verifiers enforce RSA-SHA256 + AES-256-GCM on WeChat Pay v3 a
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,
@@ -402,4 +406,243 @@ test("PR-4 30-collection index spec validates 100% and cloud bundle cold-starts 
   assert.equal(bundleRes.collections, 30);
   assert.ok(bundleRes.totalBytes < 1.5 * 1024 * 1024);
   assert.ok(bundleRes.coldStartMs < 150);
+});
+
+test("CloudBase TCB flavor adapter, HTTP Gateway /wxtz-api + admin.login, and cloud:// media URL exchange work end-to-end", async () => {
+  // Simulate @cloudbase/node-sdk (tcb flavor): plain add(doc)/set(doc), array doc().get()={data:[doc]}, remove()={deleted:1}
+  const tables = new Map<string, Map<string, Record<string, unknown>>>();
+  const bucket = (name: string) => {
+    let b = tables.get(name);
+    if (!b) {
+      b = new Map();
+      tables.set(name, b);
+    }
+    return b;
+  };
+  const fakeTcbDb: TcbCloudDatabase = {
+    collection(name: string): TcbCloudCollection {
+      const b = bucket(name);
+      return {
+        doc(id: string) {
+          return {
+            async get() {
+              const found = b.get(id);
+              if (!found) {
+                const err = new Error("Document not found") as Error & { code?: string };
+                err.code = "DOCUMENT_NOT_FOUND";
+                throw err;
+              }
+              if (Object.prototype.hasOwnProperty.call(found, "code") && found.code) {
+                // Mirror @cloudbase/js-sdk v3 gateway bug: top-level doc.code triggers createCloudbaseError
+                const err = new Error("") as Error & { code?: string };
+                err.code = String(found.code);
+                throw err;
+              }
+              return { data: [structuredClone(found)] };
+            },
+            async set(doc: Record<string, unknown>) {
+              assert.equal("data" in doc && Object.keys(doc).length === 1, false, "tcb flavor must pass plain doc, not { data }");
+              b.set(id, { ...structuredClone(doc), _id: id });
+              return { updated: 1 };
+            },
+            async remove() {
+              const existed = b.delete(id);
+              return { deleted: existed ? 1 : 0 };
+            },
+          };
+        },
+        async add(doc: Record<string, unknown>) {
+          const id = String(doc._id || "");
+          if (b.has(id)) {
+            throw new Error("ERROR: duplicate key value violates unique constraint (23505)");
+          }
+          b.set(id, structuredClone(doc));
+          return { id };
+        },
+        where(query: Record<string, unknown>) {
+          const run = () => [...b.values()].filter((d) => matchesDbFilter(d, query as DbFilter)).map((d) => structuredClone(d));
+          return {
+            skip(offset: number) {
+              return {
+                limit(n: number) {
+                  return { async get() { return { data: run().slice(offset, offset + n) }; } };
+                },
+              };
+            },
+            limit(n: number) {
+              return { async get() { return { data: run().slice(0, n) }; } };
+            },
+          };
+        },
+      };
+    },
+    async runTransaction<T>(fn: (tx: TcbCloudDatabase) => Promise<T>): Promise<T> {
+      return fn(fakeTcbDb);
+    },
+  };
+
+  // 1. Direct WxCloudDbAdapter(tcb) CRUD + duplicate 23505 + atomicUpdate + remove
+  const tcbAdapter = new WxCloudDbAdapter(fakeTcbDb, false, "tcb");
+  const ins1 = await tcbAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_1", value: { a: 1 }, updatedBy: "test", updatedAt: 1 });
+  const ins2 = await tcbAdapter.insert(COLLECTIONS.CONFIG, { _id: "cfg_1", value: { a: 2 }, updatedBy: "test", updatedAt: 2 });
+  assert.equal(ins1.inserted, true);
+  assert.equal(ins2.inserted, false);
+  const got = await tcbAdapter.get<{ _id: string; value: { a: number } }>(COLLECTIONS.CONFIG, "cfg_1");
+  assert.equal(got?.value.a, 1);
+  const upd = await tcbAdapter.atomicUpdate<{ _id: string; value: { a: number } }>(
+    COLLECTIONS.CONFIG,
+    "cfg_1",
+    (c) => c.value.a === 1,
+    (c) => ({ ...c, value: { a: 9 } }),
+  );
+  assert.equal(upd.updated, true);
+  assert.equal(upd.doc?.value.a, 9);
+  assert.equal(await tcbAdapter.remove(COLLECTIONS.CONFIG, "cfg_1"), true);
+  assert.equal(await tcbAdapter.get(COLLECTIONS.CONFIG, "cfg_1"), null);
+  const missingUpd = await tcbAdapter.atomicUpdate<{ _id: string }>(
+    COLLECTIONS.CONFIG,
+    "cfg_missing",
+    () => true,
+    (c) => c,
+  );
+  assert.deepEqual(missingUpd, { updated: false, doc: null });
+
+  // Regression: documents with a top-level `code` field (e.g. BagStickerDoc) survive @cloudbase/node-sdk v4 doc.get/atomicUpdate
+  await tcbAdapter.insert(COLLECTIONS.BAG_STICKERS, {
+    _id: "stk_BAG-TCB-01",
+    code: "BAG-TCB-01",
+    weaverId: "usr_w1",
+    batchId: "B1",
+    status: "unused",
+    version: 1,
+  });
+  const stkGot = await tcbAdapter.get<{ _id: string; code: string; status: string }>(COLLECTIONS.BAG_STICKERS, "stk_BAG-TCB-01");
+  assert.equal(stkGot?.code, "BAG-TCB-01");
+  const stkWhere = await tcbAdapter.findWhere<{ _id: string; code: string }>(COLLECTIONS.BAG_STICKERS, { code: "BAG-TCB-01" });
+  assert.equal(stkWhere.length, 1);
+  assert.equal(stkWhere[0]?.code, "BAG-TCB-01");
+  const stkUpd = await tcbAdapter.atomicUpdate<{ _id: string; code: string; status: string; version: number }>(
+    COLLECTIONS.BAG_STICKERS,
+    "stk_BAG-TCB-01",
+    (c) => c.status === "unused",
+    (c) => ({ ...c, status: "bound", version: c.version + 1 }),
+  );
+  assert.equal(stkUpd.updated, true);
+  assert.equal(stkUpd.doc?.code, "BAG-TCB-01");
+  assert.equal(stkUpd.doc?.status, "bound");
+
+  // 2. CloudBase HTTP Gateway: OPTIONS (no duplicate CORS), GET /health, POST /wxtz-api admin.login & Bearer auth
+  const ports = createMockExternalPorts();
+  const fakeWxCloud: CloudBaseSdkLike = {
+    DYNAMIC_CURRENT_ENV: "gengduomi-test",
+    init() {},
+    database() {
+      return fakeTcbDb;
+    },
+    getWXContext() {
+      return {};
+    },
+    async getTempFileURL({ fileList }) {
+      return {
+        fileList: fileList.map((fileID) => ({
+          fileID,
+          tempFileURL: `https://cdn.example.com/${encodeURIComponent(fileID)}`,
+        })),
+      };
+    },
+  };
+  const main = createCloudMainHandler({
+    wxCloud: fakeWxCloud,
+    sdkFlavor: "tcb",
+    ports,
+    adminJwtSecret: SECRET,
+    adminPasscode: "WxtzTestPass2026!",
+  });
+
+  const optRes = await main({ httpMethod: "OPTIONS", path: "/wxtz-api" });
+  assert.equal(optRes.statusCode, 204);
+  assert.equal("Access-Control-Allow-Origin" in optRes.headers, false);
+
+  const healthRes = await main({ httpMethod: "GET", path: "/wxtz-api/health" });
+  assert.equal(healthRes.statusCode, 200);
+  assert.deepEqual(JSON.parse(healthRes.body), { ok: true, service: "wxtz-api" });
+
+  // Wrong passcode fails closed
+  const badLogin = await main({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    body: JSON.stringify({ action: "admin.login", payload: { passcode: "wrong-pass" } }),
+  });
+  assert.equal(badLogin.statusCode, 200);
+  assert.equal(JSON.parse(badLogin.body).ok, false);
+  assert.equal(JSON.parse(badLogin.body).code, "FORBIDDEN");
+
+  // Correct passcode issues signed JWT usable via Authorization: Bearer
+  const okLogin = await main({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    body: JSON.stringify({ action: "admin.login", payload: { passcode: "WxtzTestPass2026!" } }),
+  });
+  const loginJson = JSON.parse(okLogin.body) as { ok: boolean; data: { token: string } };
+  assert.equal(loginJson.ok, true);
+  assert.ok(loginJson.data.token.split(".").length === 3);
+
+  const overviewRes = await main({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    headers: { Authorization: `Bearer ${loginJson.data.token}` },
+    body: JSON.stringify({ action: "admin.overview", payload: {} }),
+  });
+  const ovJson = JSON.parse(overviewRes.body) as { ok: boolean; data: { readyToShipCount: number } };
+  assert.equal(ovJson.ok, true);
+  assert.equal(ovJson.data.readyToShipCount, 0);
+
+  // 3. cloud:// fileID is exchanged to HTTPS tempFileURL before WeChat media_check_async
+  const mpMain = createCloudMainHandler({
+    wxCloud: {
+      ...fakeWxCloud,
+      getWXContext() {
+        return { OPENID: "oid_w_cloud_url" };
+      },
+    },
+    sdkFlavor: "tcb",
+    ports,
+    adminJwtSecret: SECRET,
+  });
+  await tcbAdapter.insert<UserDoc>(COLLECTIONS.USERS, {
+    _id: "usr_w_cloud_url",
+    weaverOpenid: "oid_w_cloud_url",
+    phone: "13800009999",
+    roles: ["weaver"],
+    tags: [],
+    verifyLevel: "phone",
+    funnelStage: "apply_entry",
+    acceptingOrders: false,
+    acceptsTrial: false,
+    restDays: [],
+    dailyCapacityMin: 0,
+    speedFactor: 1.0,
+    stockQuota: {},
+    creditScore: 100,
+    consecutiveTimeouts: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  const step1 = await mpMain({
+    action: "weaver.funnelStep1",
+    app: "mp-weaver",
+    payload: {
+      province: "浙江省",
+      city: "杭州市",
+      quizCorrectCount: 8,
+      portfolioPhotoFileIds: [
+        "cloud://gengduomi-test/weaver-qc/demo1.jpg",
+        "cloud://gengduomi-test/weaver-qc/demo2.jpg",
+        "cloud://gengduomi-test/weaver-qc/demo3.jpg",
+      ],
+    },
+  });
+  assert.equal(step1.ok, true);
+  assert.equal(ports.logs.imageChecks.length, 3);
+  assert.ok(ports.logs.imageChecks.every((c) => c.mediaUrl.startsWith("https://cdn.example.com/")));
 });

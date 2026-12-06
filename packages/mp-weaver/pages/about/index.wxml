@@ -1,0 +1,47 @@
+<view class="v10-screen">
+  <view class="l1-card intro-card">
+    <view class="row-between intro-head">
+      <text class="t-body">无限天真手工合作说明</text>
+      <text class="badge-pill ok">零押金</text>
+    </view>
+    <text class="t-desc intro-body">按件承揽手工钩织，时间自由、随时开关接单，毛线按单免费申领，每两周自动打款到本人储蓄卡。</text>
+  </view>
+
+  <view class="cell-group">
+    <view class="cell-row" data-doc="contract" bindtap="onOpenDoc">
+      <text class="cell-title">合作协议要点</text>
+      <text class="cell-arrow">›</text>
+    </view>
+    <view class="cell-row" data-doc="privacy" bindtap="onOpenDoc">
+      <text class="cell-title">隐私与地址保护说明</text>
+      <text class="cell-arrow">›</text>
+    </view>
+    <view class="cell-row" bindtap="onOpenTickets">
+      <text class="cell-title">联系客服协助</text>
+      <text class="cell-arrow">›</text>
+    </view>
+  </view>
+
+  <view class="version-footer" bindtap="onTapVersionFooter">
+    <text class="version-text">{{versionText}}</text>
+    <text class="version-hint" wx:if="{{tapHint}}">{{tapHint}}</text>
+  </view>
+
+  <view class="sheet-mask" wx:if="{{activeDoc}}" bindtap="onCloseDoc">
+    <view class="sheet-box" catchtap="onNoop">
+      <block wx:if="{{activeDoc === 'contract'}}">
+        <text class="sheet-title">手工合作协议要点</text>
+        <text class="doc-item">1. 全程不收押金与会员费，按合格完工数量足额结算手工费。</text>
+        <text class="doc-item">2. 所需毛线按单免费申领寄出，不从手工费里扣款。</text>
+        <text class="doc-item">3. 接单 12 小时内家里有急事可一键退回，不收任何费用。</text>
+      </block>
+      <block wx:else>
+        <text class="sheet-title">隐私与地址保护说明</text>
+        <text class="doc-item">1. 你的手机号、收货地址和银行卡号加密保存，仅用于寄送毛线、上门取件和打款。</text>
+        <text class="doc-item">2. 寄给买家的快递均使用隐私面单，不会展示你的真实手机号。</text>
+        <text class="doc-item">3. 如需更正收货地址或银行卡信息，可在“我的”页面随时修改。</text>
+      </block>
+      <button class="v10-cta" style="margin-top: 24rpx;" bindtap="onCloseDoc">我知道了</button>
+    </view>
+  </view>
+</view>

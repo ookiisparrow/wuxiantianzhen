@@ -1,8 +1,11 @@
-import { accumulateWeaverSubscribeQuota, callWeaverCloud } from "../../utils/cloud";
-import { resolveYarnSwatch, syncWeaverTabBadges } from "../../utils/format";
-
-declare const wx: any;
-declare function Page(opts: Record<string, any>): void;
+import {
+  accumulateWeaverSubscribeQuota,
+  callWeaverCloud,
+  chooseWeChatAddressNormalized,
+  fetchWeaverDashboard,
+  isWeChatCancelError,
+} from "../../utils/cloud";
+import { resolveYarnSwatch, shouldShowLoadError, syncWeaverTabBadges } from "../../utils/format";
 
 interface YarnRow {
   idx: number;
@@ -11,6 +14,11 @@ interface YarnRow {
   swatchHex: string;
   inUseBy: string;
   claimQty: number;
+}
+
+interface InTransitClaimView {
+  _id: string;
+  totalSkeins: number;
 }
 
 function buildCtaLabel(selectedTotal: number, redeemable: number, minShip: number, submitting: boolean): string {
@@ -25,29 +33,47 @@ function buildCtaLabel(selectedTotal: number, redeemable: number, minShip: numbe
   return "满三团寄出";
 }
 
-function computeSummary(list: YarnRow[], minShip: number, redeemable: number, submitting: boolean) {
-  const selectedTotal = list.reduce((s, r) => s + Number(r.claimQty || 0), 0);
+function computeScalarSummary(list: YarnRow[], minShip: number, redeemable: number, submitting: boolean) {
+  let selectedTotal = 0;
+  const pickedList: YarnRow[] = [];
+  for (const r of list) {
+    const qty = Number(r.claimQty || 0);
+    if (qty > 0) {
+      selectedTotal += qty;
+      pickedList.push({ ...r, claimQty: qty });
+    }
+  }
   const remainingSkeins = Math.max(0, redeemable - selectedTotal);
   const progressPct = Math.min(100, Math.round((Math.min(selectedTotal, minShip) / Math.max(1, minShip)) * 100));
-  const inUseList = list.filter((r) => Boolean(r.inUseBy));
-  const otherList = list.filter((r) => !r.inUseBy);
-  const pickedList = list.filter((r) => r.claimQty > 0);
   const pickedSummaryText = pickedList.map((r) => `${r.name}×${r.claimQty}`).join("、");
   return {
     selectedTotal,
     remainingSkeins,
     progressPct,
     readyToShip: selectedTotal >= minShip && selectedTotal <= redeemable,
-    inUseList,
-    otherList,
     pickedList,
     pickedSummaryText,
     ctaLabel: buildCtaLabel(selectedTotal, redeemable, minShip, submitting),
   };
 }
 
+function computeFullSummary(list: YarnRow[], minShip: number, redeemable: number, submitting: boolean) {
+  const inUseList = list.filter((r) => Boolean(r.inUseBy));
+  const otherList = list.filter((r) => !r.inUseBy);
+  return {
+    inUseList,
+    otherList,
+    ...computeScalarSummary(list, minShip, redeemable, submitting),
+  };
+}
+
 Page({
   _busy: false,
+  _unloaded: false,
+  _reqSeq: 0,
+  _inNativePicker: false,
+  _suppressNextOnShow: false,
+  _dirtyDraft: false,
 
   data: {
     submitting: false,
@@ -70,17 +96,31 @@ Page({
     otherList: [] as YarnRow[],
     pickedList: [] as YarnRow[],
     pickedSummaryText: "",
-    inTransitClaim: null as any,
-    claims: [] as any[],
+    inTransitClaim: null as InTransitClaimView | null,
   },
 
   onNoop() {},
 
   onShow() {
-    this.loadYarnState();
+    this._unloaded = false;
+    if (this._suppressNextOnShow) {
+      this._suppressNextOnShow = false;
+      return;
+    }
+    this.loadYarnState({ useCache: true, preserveDraft: this._dirtyDraft });
   },
 
-  onYarnScroll(e: any) {
+  onHide() {
+    if (this._inNativePicker) {
+      this._suppressNextOnShow = true;
+    }
+  },
+
+  onUnload() {
+    this._unloaded = true;
+  },
+
+  onYarnScroll(e: WxEvent<{ scrollTop?: number }>) {
     const top = Number(e?.detail?.scrollTop || 0);
     const nextScrolled = top > 52;
     if (nextScrolled !== this.data.yarnScrolled) {
@@ -94,12 +134,14 @@ Page({
   },
 
   onClearCart() {
-    const list: YarnRow[] = this.data.colorList.map((r: YarnRow) => ({ ...r, claimQty: 0 }));
+    if (this._busy) return;
+    this._dirtyDraft = true;
+    const list: YarnRow[] = (this.data.colorList as YarnRow[]).map((r) => ({ ...r, claimQty: 0 }));
     this.setData({
       colorList: list,
       basketOpen: false,
       inlineError: "",
-      ...computeSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting),
+      ...computeFullSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting),
     });
   },
 
@@ -112,17 +154,31 @@ Page({
     this.setData({ showConfirmSheet: false, showArriveSheet: false });
   },
 
-  async loadYarnState() {
+  async loadYarnState(opts: { useCache?: boolean; preserveDraft?: boolean } = {}) {
+    const seq = ++this._reqSeq;
     try {
-      const data = await callWeaverCloud("weaver.dashboard");
+      const data = await fetchWeaverDashboard({ useCache: opts.useCache, silent: true });
+      if (this._unloaded || seq !== this._reqSeq) return;
       const user = data.user || {};
       const summary = data.yarnSummary || {};
-      const draft: Record<string, number> = summary.savedYarnDraft || {};
-      const baseYarns: any[] = data.baseYarns || [];
-      const packages: any[] = data.packages || [];
+      const serverDraft: Record<string, number> = summary.savedYarnDraft || {};
+      const baseYarns = data.baseYarns || [];
+      const packages = data.packages || [];
       const redeemable = Number(summary.redeemableSkeins || 0);
       const minShip = Number(summary.minShipSkeins || 3);
       const addr = data.defaultAddress || null;
+
+      const localDraftMap = new Map<string, number>();
+      if (opts.preserveDraft) {
+        let budget = redeemable;
+        for (const r of this.data.colorList as YarnRow[]) {
+          if (r.claimQty > 0 && budget > 0) {
+            const clamped = Math.min(r.claimQty, budget);
+            localDraftMap.set(r.yarnCode, clamped);
+            budget -= clamped;
+          }
+        }
+      }
 
       const inUseTagByCode = new Map<string, string>();
       for (const p of packages) {
@@ -143,23 +199,28 @@ Page({
 
       const rawList = baseYarns.map((y) => {
         const sw = resolveYarnSwatch(String(y._id || ""), String(y.name || ""));
+        const claimQty = opts.preserveDraft
+          ? Number(localDraftMap.get(y._id) || 0)
+          : Number(serverDraft[y._id] || 0);
         return {
           idx: 0,
           yarnCode: y._id,
           name: sw.name,
           swatchHex: sw.hex,
           inUseBy: inUseTagByCode.get(y._id) || "",
-          claimQty: Number(draft[y._id] || 0),
+          claimQty,
         };
       });
       rawList.sort((a, b) => Number(Boolean(b.inUseBy)) - Number(Boolean(a.inUseBy)));
       const colorList: YarnRow[] = rawList.map((r, idx) => ({ ...r, idx }));
 
-      const claims = (data.yarnClaims || []).map((c: any) => ({
-        ...c,
-        totalSkeins: (c.items || []).reduce((s: number, it: any) => s + Number(it.qty || 0), 0),
-      }));
-      const inTransitClaim = claims.find((c: any) => c.status === "dispatched") || null;
+      const dispatchedClaim = (data.yarnClaims || []).find((c) => c.status === "dispatched");
+      const inTransitClaim: InTransitClaimView | null = dispatchedClaim
+        ? {
+            _id: dispatchedClaim._id,
+            totalSkeins: (dispatchedClaim.items || []).reduce((s, it) => s + Number(it.qty || 0), 0),
+          }
+        : null;
 
       const offerCount = packages.filter((p) => p.status === "offered").length;
       syncWeaverTabBadges(offerCount, redeemable);
@@ -170,43 +231,76 @@ Page({
         defaultSendAddrId: user.defaultSendAddrId || "",
         defaultAddrSummary: addr ? `${addr.province || ""}${addr.city || ""}${addr.district || ""}${addr.detail || ""}` : "",
         colorList,
-        ...computeSummary(colorList, minShip, redeemable, false),
+        ...computeFullSummary(colorList, minShip, redeemable, false),
         inTransitClaim,
-        claims,
         inlineError: "",
       });
     } catch (err: any) {
-      const code = String(err?.code || "");
-      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
+      if (this._unloaded || seq !== this._reqSeq) return;
+      if (shouldShowLoadError(err)) {
         this.setData({ inlineError: err?.message || "暂时无法加载毛线额度，请稍后重试。" });
       }
     }
   },
 
-  onAdjustClaimQty(e: any) {
-    const { idx, delta } = e.currentTarget.dataset;
-    const list: YarnRow[] = this.data.colorList.map((r: YarnRow) => ({ ...r }));
-    const row = list[Number(idx)];
+  onAdjustClaimQty(e: WxEvent) {
+    if (this._busy) return;
+    const ds = e?.currentTarget?.dataset;
+    const rowIdx = Number(ds?.idx);
+    const step = Number(ds?.delta);
+    if (!Number.isInteger(rowIdx) || !Number.isFinite(step) || step === 0) return;
+
+    const list = this.data.colorList as YarnRow[];
+    const row = list[rowIdx];
     if (!row) return;
-    const otherTotal = list.reduce((s, r, i) => (i === Number(idx) ? s : s + r.claimQty), 0);
+
+    let otherTotal = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (i !== rowIdx) otherTotal += Number(list[i]!.claimQty || 0);
+    }
     const maxForRow = Math.max(0, this.data.redeemableSkeins - otherTotal);
-    const step = Number(delta);
-    row.claimQty = Math.min(maxForRow, Math.max(0, row.claimQty + step));
-    const summary = computeSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting);
-    this.setData({
-      colorList: list,
-      ...summary,
-      ...(summary.pickedList.length === 0 ? { basketOpen: false } : {}),
-      inlineError: "",
-    });
+    const nextQty = Math.min(maxForRow, Math.max(0, row.claimQty + step));
+    if (nextQty === row.claimQty) return;
+
+    this._dirtyDraft = true;
+    row.claimQty = nextQty;
+
+    const patch: Record<string, any> = {
+      [`colorList[${rowIdx}].claimQty`]: nextQty,
+    };
+
+    const inUseList = this.data.inUseList as YarnRow[];
+    const inUseIdx = inUseList.findIndex((r) => r.idx === rowIdx);
+    if (inUseIdx >= 0) {
+      inUseList[inUseIdx]!.claimQty = nextQty;
+      patch[`inUseList[${inUseIdx}].claimQty`] = nextQty;
+    } else {
+      const otherList = this.data.otherList as YarnRow[];
+      const otherIdx = otherList.findIndex((r) => r.idx === rowIdx);
+      if (otherIdx >= 0) {
+        otherList[otherIdx]!.claimQty = nextQty;
+        patch[`otherList[${otherIdx}].claimQty`] = nextQty;
+      }
+    }
+
+    const summary = computeScalarSummary(list, this.data.minShipSkeins, this.data.redeemableSkeins, this.data.submitting);
+    Object.assign(patch, summary);
+    if (summary.pickedList.length === 0 && this.data.basketOpen) {
+      patch.basketOpen = false;
+    }
+    if (this.data.inlineError) {
+      patch.inlineError = "";
+    }
+    this.setData(patch);
   },
 
   onOpenAddress() {
     this.setData({ showConfirmSheet: false });
-    wx.navigateTo({ url: "/pages/address/index" });
+    wx?.navigateTo?.({ url: "/pages/address/index" });
   },
 
   onTapYarnCta() {
+    if (this._busy) return;
     const { selectedTotal, redeemableSkeins, minShipSkeins } = this.data;
     if (redeemableSkeins <= 0) {
       this.setData({ inlineError: "每寄出一单自动攒免费毛线，满三团即可寄出" });
@@ -236,13 +330,17 @@ Page({
         .filter((r) => r.claimQty > 0)
         .map((r) => ({ yarnCode: r.yarnCode, qty: r.claimQty }));
       await callWeaverCloud("weaver.saveYarnDraft", { items });
-      wx.showToast({ title: "已记下所选颜色", icon: "success" });
+      this._dirtyDraft = false;
+      if (this._unloaded) return;
+      wx?.showToast?.({ title: "已记下所选颜色", icon: "success" });
       await this.loadYarnState();
     } catch (err: any) {
-      this.setData({ inlineError: err?.message || "保存失败，请重试。" });
+      if (!this._unloaded) {
+        this.setData({ inlineError: err?.message || "保存失败，请重试。" });
+      }
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -266,23 +364,34 @@ Page({
       await accumulateWeaverSubscribeQuota();
       let sendAddrId = this.data.defaultSendAddrId;
       if (!sendAddrId) {
-        if (wx.chooseAddress) {
-          const chosen: any = await new Promise((resolve, reject) => {
-            wx.chooseAddress({ success: resolve, fail: reject });
-          });
-          const saved = await callWeaverCloud("weaver.saveAddress", {
-            contactName: String(chosen.userName || "").trim(),
-            contactPhone: String(chosen.telNumber || "").trim(),
-            province: String(chosen.provinceName || "").trim(),
-            city: String(chosen.cityName || "").trim(),
-            district: String(chosen.countyName || "").trim(),
-            detail: String(chosen.detailInfo || "").trim(),
+        if (wx?.chooseAddress) {
+          this._inNativePicker = true;
+          let chosen;
+          try {
+            chosen = await chooseWeChatAddressNormalized();
+          } catch (addrErr) {
+            if (isWeChatCancelError(addrErr)) {
+              return;
+            }
+            throw new Error("未能读取微信收货地址，请先点「修改收货地址」手动填写。");
+          } finally {
+            this._inNativePicker = false;
+          }
+          const saved = await callWeaverCloud<{ _id: string }>("weaver.saveAddress", {
+            ...chosen,
             isDefault: true,
           });
           sendAddrId = saved._id;
-          this.setData({ defaultSendAddrId: sendAddrId });
+          if (!this._unloaded) {
+            this.setData({
+              defaultSendAddrId: sendAddrId,
+              defaultAddrSummary: `${chosen.province}${chosen.city}${chosen.district}${chosen.detail}`,
+            });
+          }
         } else {
-          this.setData({ inlineError: "请先填写收货地址再提交寄出。" });
+          if (!this._unloaded) {
+            this.setData({ inlineError: "请先填写收货地址再提交寄出。" });
+          }
           return;
         }
       }
@@ -290,31 +399,39 @@ Page({
         sendAddrId,
         items,
       });
-      wx.showToast({ title: "已安排寄出，免费发出", icon: "success" });
+      this._dirtyDraft = false;
+      if (this._unloaded) return;
+      wx?.showToast?.({ title: "已安排寄出，免费发出", icon: "success" });
       this.setData({ basketOpen: false });
       await this.loadYarnState();
     } catch (err: any) {
-      this.setData({ inlineError: err?.message || "提交失败，已保留所选颜色请重试。" });
+      if (!this._unloaded && !isWeChatCancelError(err)) {
+        this.setData({ inlineError: err?.message || "提交失败，已保留所选颜色请重试。" });
+      }
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
-  async onConfirmReceived(e: any) {
+  async onConfirmReceived(e: WxEvent) {
     if (this._busy) return;
+    const id = String(e?.currentTarget?.dataset?.id || "");
+    if (!id) return;
     this._busy = true;
     this.setData({ submitting: true, showArriveSheet: false, inlineError: "" });
     try {
-      const { id } = e.currentTarget.dataset;
       await callWeaverCloud("weaver.confirmYarnReceived", { claimId: id });
-      wx.showToast({ title: "已确认收到毛线", icon: "success" });
-      await this.loadYarnState();
+      if (this._unloaded) return;
+      wx?.showToast?.({ title: "已确认收到毛线", icon: "success" });
+      await this.loadYarnState({ preserveDraft: this._dirtyDraft });
     } catch (err: any) {
-      this.setData({ inlineError: err?.message || "操作失败，请重试。" });
+      if (!this._unloaded) {
+        this.setData({ inlineError: err?.message || "操作失败，请重试。" });
+      }
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 });

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { AppError, ERROR_CODES } from "@wxtz/shared";
 
 export interface WxPayV3DecryptedTransaction {
+  event_type?: string;
   out_trade_no: string;
   transaction_id: string;
   trade_state?: string;
@@ -12,6 +13,21 @@ export interface WxPayV3DecryptedTransaction {
     payer_total?: number;
     currency?: string;
   };
+}
+
+const MAX_PUBLIC_KEY_CACHE = 32;
+const publicKeyCache = new Map<string, crypto.KeyObject>();
+
+function getCachedPublicKey(pem: string): crypto.KeyObject {
+  const existing = publicKeyCache.get(pem);
+  if (existing) return existing;
+  const keyObj = crypto.createPublicKey(pem);
+  if (publicKeyCache.size >= MAX_PUBLIC_KEY_CACHE) {
+    const oldestKey = publicKeyCache.keys().next().value;
+    if (oldestKey !== undefined) publicKeyCache.delete(oldestKey);
+  }
+  publicKeyCache.set(pem, keyObj);
+  return keyObj;
 }
 
 function getHeaderCaseInsensitive(
@@ -61,7 +77,7 @@ export function verifyAndDecryptWxPayV3Notification(params: {
     const verifier = crypto.createVerify("RSA-SHA256");
     verifier.update(signMessage, "utf8");
     verifier.end();
-    sigOk = verifier.verify(params.platformPublicKeyPem, Buffer.from(signatureB64, "base64"));
+    sigOk = verifier.verify(getCachedPublicKey(params.platformPublicKeyPem), Buffer.from(signatureB64, "base64"));
   } catch {
     sigOk = false;
   }
@@ -75,6 +91,7 @@ export function verifyAndDecryptWxPayV3Notification(params: {
   }
 
   let envelope: {
+    event_type?: unknown;
     resource?: {
       algorithm?: string;
       ciphertext?: string;
@@ -100,7 +117,9 @@ export function verifyAndDecryptWxPayV3Notification(params: {
     }
     const encrypted = rawCipher.subarray(0, rawCipher.length - 16);
     const authTag = rawCipher.subarray(rawCipher.length - 16);
-    const decipher = crypto.createDecipheriv("aes-256-gcm", keyBuf, Buffer.from(res.nonce, "utf8"));
+    const decipher = crypto.createDecipheriv("aes-256-gcm", keyBuf, Buffer.from(res.nonce, "utf8"), {
+      authTagLength: 16,
+    });
     decipher.setAAD(Buffer.from(res.associated_data ?? "", "utf8"));
     decipher.setAuthTag(authTag);
     const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
@@ -108,10 +127,59 @@ export function verifyAndDecryptWxPayV3Notification(params: {
     if (!parsed.out_trade_no || !parsed.transaction_id) {
       throw new Error("missing transaction identifiers");
     }
+    if (typeof envelope.event_type === "string" && envelope.event_type.trim()) {
+      return { ...parsed, event_type: envelope.event_type.trim() };
+    }
     return parsed;
   } catch {
     throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调 AEAD_AES_256_GCM 解密或认证标签校验失败");
   }
+}
+
+export interface WxPayWebhookVerifierKey {
+  mchId?: string;
+  platformPublicKeyPem: string;
+  apiV3Key: string;
+}
+
+/**
+ * Verifies & decrypts a WeChat Pay v3 webhook against one or more merchant key pairs (primary + legacy
+ * transition merchants). Fails closed (`FORBIDDEN`) if no configured key pair validates both the
+ * RSA-SHA256 signature and the AEAD_AES_256_GCM payload.
+ */
+export function verifyAndDecryptWxPayV3NotificationWithKeys(params: {
+  headers: Readonly<Record<string, string | undefined>>;
+  rawBody: string;
+  keys: readonly WxPayWebhookVerifierKey[];
+  nowUtcMs?: number;
+  maxSkewSec?: number;
+}): WxPayV3DecryptedTransaction {
+  const usable = params.keys.filter((k) => k.platformPublicKeyPem.trim() && k.apiV3Key.trim());
+  if (usable.length === 0) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调验签密钥未配置，拒绝未验签请求");
+  }
+  let lastErr: unknown;
+  for (const key of usable) {
+    try {
+      const tx = verifyAndDecryptWxPayV3Notification({
+        headers: params.headers,
+        rawBody: params.rawBody,
+        platformPublicKeyPem: key.platformPublicKeyPem,
+        apiV3Key: key.apiV3Key,
+        nowUtcMs: params.nowUtcMs,
+        maxSkewSec: params.maxSkewSec,
+      });
+      if (key.mchId && tx.mchid && tx.mchid !== key.mchId) {
+        lastErr = new AppError(ERROR_CODES.FORBIDDEN, `微信支付回调商户号不匹配 (${tx.mchid})`);
+        continue;
+      }
+      return tx;
+    } catch (err: unknown) {
+      lastErr = err;
+    }
+  }
+  if (lastErr instanceof AppError) throw lastErr;
+  throw new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调验签或解密失败");
 }
 
 /**

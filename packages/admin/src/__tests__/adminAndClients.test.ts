@@ -70,8 +70,8 @@ test("Admin API client integrates end-to-end with CloudBase router JWT & error c
   assert.deepEqual(tickets, []);
 });
 
-test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s Blind Review & P0 copy rules", () => {
-  // 1. Verify all registered pages in mp-weaver/app.json exist (1:1 v10 4-tab layout + 11 pages + native icons & photo guides)
+test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s Reviewer Dwell Guard & P0 copy rules", () => {
+  // 1. Verify all registered pages in mp-weaver/app.json exist (4-tab layout with "我的" + 14 pages incl. about & reviewer)
   const weaverAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-weaver/app.json"), "utf8"),
   ) as {
@@ -82,10 +82,14 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
       list?: Array<{ pagePath: string; text: string; iconPath?: string; selectedIconPath?: string }>;
     };
   };
-  assert.equal(weaverAppJson.pages.length, 11);
+  assert.equal(weaverAppJson.pages.length, 14);
   assert.equal(weaverAppJson.window?.backgroundColor, "#F5F6F8");
   assert.equal(weaverAppJson.tabBar?.selectedColor, "#293B63");
   assert.equal(weaverAppJson.tabBar?.list?.length, 4);
+  assert.equal(weaverAppJson.tabBar?.list?.[3]?.text, "我的");
+  assert.ok(weaverAppJson.pages.includes("pages/about/index"));
+  assert.ok(weaverAppJson.pages.includes("pages/reviewer-login/index"));
+  assert.ok(weaverAppJson.pages.includes("pages/reviewer/index"));
   for (const tab of weaverAppJson.tabBar?.list ?? []) {
     assert.ok(tab.iconPath && fs.existsSync(path.join(ROOT, "packages/mp-weaver", tab.iconPath)), `Missing tab icon: ${tab.iconPath}`);
     assert.ok(
@@ -123,7 +127,9 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
     path.join(ROOT, "packages/mp-weaver/app.wxss"),
     path.join(ROOT, "packages/mp-weaver/utils/cloud.ts"),
     path.join(ROOT, "packages/mp-weaver/utils/format.ts"),
-    ...weaverAppJson.pages.flatMap((pg) => [".wxml", ".ts", ".json"].map((ext) => path.join(ROOT, "packages/mp-weaver", `${pg}${ext}`))),
+    ...weaverAppJson.pages.flatMap((pg) =>
+      [".wxml", ".ts", ".wxss", ".json"].map((ext) => path.join(ROOT, "packages/mp-weaver", `${pg}${ext}`)),
+    ),
   ];
   for (const absFile of weaverFiles) {
     const raw = fs.readFileSync(absFile, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -147,11 +153,15 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
   assert.match(cleanCode, /setVisualEffectOnCapture/);
   assert.doesNotMatch(cleanCode, /createInnerAudioContext|getBackgroundAudioManager/);
 
-  // 3. Verify all registered pages in mp-buyer/app.json exist + 8s volunteer countdown + zero deposit cashier
+  // 3. Verify pure-buyer mp-buyer/app.json (2 pages, 2 tabs, volunteer & deposit-cashier deleted)
   const buyerAppJson = JSON.parse(
     fs.readFileSync(path.join(ROOT, "packages/mp-buyer/app.json"), "utf8"),
-  ) as { pages: string[] };
-  assert.equal(buyerAppJson.pages.length, 3);
+  ) as {
+    pages: string[];
+    tabBar?: { list?: Array<{ pagePath: string; text: string }> };
+  };
+  assert.equal(buyerAppJson.pages.length, 2);
+  assert.equal(buyerAppJson.tabBar?.list?.length, 2);
   for (const pg of buyerAppJson.pages) {
     for (const ext of [".ts", ".wxml", ".wxss", ".json"]) {
       assert.ok(
@@ -165,17 +175,24 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, ~2s 
     false,
     "deposit-cashier page directory must be deleted",
   );
+  assert.equal(
+    fs.existsSync(path.join(ROOT, "packages/mp-buyer/pages/volunteer")),
+    false,
+    "volunteer page directory must be deleted from pure buyer mp-buyer",
+  );
 
-  const volunteerTs = fs.readFileSync(
-    path.join(ROOT, "packages/mp-buyer/pages/volunteer/index.ts"),
+  // 3b. Verify W-03 dedicated reviewer workbench in mp-weaver enforces ~2s invisible dwell guard & clean exit
+  const reviewerTs = fs.readFileSync(
+    path.join(ROOT, "packages/mp-weaver/pages/reviewer/index.ts"),
     "utf8",
   );
-  assert.doesNotMatch(volunteerTs, /countdownSec:\s*8/);
-  assert.doesNotMatch(volunteerTs, /Math\.max\(8000,/);
-  assert.match(volunteerTs, /minDwellReady/);
-  assert.match(volunteerTs, /dwellMs\s*<\s*2000/);
-  assert.match(volunteerTs, /volunteer\.passExam",\s*\{\s*answers:/);
-  assert.doesNotMatch(volunteerTs, /correctCount:/);
+  assert.doesNotMatch(reviewerTs, /countdownSec:\s*8/);
+  assert.doesNotMatch(reviewerTs, /Math\.max\(8000,/);
+  assert.match(reviewerTs, /minDwellReady/);
+  assert.match(reviewerTs, /dwellMs\s*<\s*2000/);
+  assert.match(reviewerTs, /onExitReviewer/);
+  assert.match(reviewerTs, /clearReviewerSession/);
+  assert.match(reviewerTs, /reviewer\.decide/);
 
   // 4. Verify Admin HTML console & mini-program pages contain no false "零抽佣" or outdated JZH-only recruit claims
   const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
@@ -243,7 +260,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,
@@ -1088,4 +1105,451 @@ test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrde
   );
   assert.equal((dashSelf as any).data.funnel.stage, "pending_contract");
   assert.equal((dashSelf as any).data.defaultAddress, null);
+});
+
+test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwell & reject-tag guard, and exit modal cleanup", async () => {
+  const { registerHooks } = await import("node:module");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith(".") && !path.extname(specifier) && context.parentURL) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const candidateTs = path.resolve(parentDir, `${specifier}.ts`);
+        if (fs.existsSync(candidateTs)) {
+          return nextResolve(pathToFileURL(candidateTs).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const { getReviewerSession, callReviewerCloud } = await import("../../../mp-weaver/utils/cloud.ts");
+
+  const loaded: Record<string, any> = {};
+  let loadKey = "";
+  const mockStorage: Record<string, any> = {};
+  const appState: Record<string, any> = {};
+  const navLog: Array<{ fn: string; url: string }> = [];
+  const toastLog: string[] = [];
+  const cloudCalls: Array<{ action: string; app: string; reviewerToken?: string; payload: any }> = [];
+  const httpCalls: Array<{ url: string; data: any }> = [];
+  let failNextSwitchTab = false;
+  let pendingQueue = [
+    {
+      _id: "rev_w03_1",
+      scene: "shipment_qc",
+      targetId: "pkg_w03_1",
+      skuCode: "TZ-SASA-01",
+      skuName: "天真宝宝·奶油小熊",
+      customEmbroideryText: "SY",
+      photoSlots: {
+        frontOnScaleCard: "cloud://front_1.jpg",
+        sidePlumpness: "cloud://side_1.jpg",
+      },
+      photoFileIds: ["cloud://front_1.jpg", "cloud://side_1.jpg"],
+      status: "pending",
+      createdAt: 1_764_000_000_000,
+      slaDeadlineAt: 1_764_007_200_000,
+    },
+  ];
+  const decisionHistory: any[] = [];
+
+  (globalThis as any).Page = (opts: any) => {
+    loaded[loadKey] = opts;
+  };
+  (globalThis as any).getApp = () => ({ globalData: appState });
+  (globalThis as any).wx = {
+    getStorageSync: (k: string) => mockStorage[k],
+    setStorageSync: (k: string, v: any) => {
+      mockStorage[k] = v;
+    },
+    removeStorageSync: (k: string) => {
+      delete mockStorage[k];
+    },
+    showToast: (opts: any) => {
+      if (opts?.title) toastLog.push(String(opts.title));
+    },
+    navigateTo: (opts: any) => navLog.push({ fn: "navigateTo", url: String(opts?.url || "") }),
+    redirectTo: (opts: any) => navLog.push({ fn: "redirectTo", url: String(opts?.url || "") }),
+    reLaunch: (opts: any) => navLog.push({ fn: "reLaunch", url: String(opts?.url || "") }),
+    switchTab: (opts: any) => {
+      if (failNextSwitchTab) {
+        opts?.fail?.({ errMsg: "switchTab:fail" });
+        return;
+      }
+      navLog.push({ fn: "switchTab", url: String(opts?.url || "") });
+    },
+    showModal: (opts: any) => {
+      opts?.success?.({ confirm: true, cancel: false });
+    },
+    previewImage: () => {},
+    request: (opts: any) => {
+      httpCalls.push({ url: opts.url, data: opts.data });
+      opts?.success?.({ data: { ok: true, data: { echoed: opts.data } } });
+    },
+    cloud: {
+      async callFunction({ data }: any) {
+        cloudCalls.push({
+          action: data.action,
+          app: data.app,
+          reviewerToken: data.reviewerToken,
+          payload: data.payload,
+        });
+        if (data.action === "reviewer.login") {
+          return {
+            result: {
+              ok: true,
+              data: {
+                token: "rev_tok_w03_secret",
+                expiresAt: Date.now() + 3600_000,
+                reviewer: {
+                  _id: "rev_acc_01",
+                  username: data.payload.username,
+                  displayName: "林审核",
+                  todayCount: 2,
+                  totalCount: 15,
+                  exquisiteCount: 5,
+                  passCount: 8,
+                  rejectCount: 2,
+                },
+              },
+            },
+          };
+        }
+        if (data.action === "reviewer.listPending") {
+          return {
+            result: {
+              ok: true,
+              data: {
+                reviewer: { _id: "rev_acc_01", username: "rev_01", displayName: "林审核" },
+                stats: {
+                  pendingCount: pendingQueue.length,
+                  todayDone: 2 + decisionHistory.length,
+                  totalDone: 15 + decisionHistory.length,
+                  exquisiteCount: 5,
+                  passCount: 8,
+                  rejectCount: 2 + decisionHistory.length,
+                },
+                pendingReviews: pendingQueue,
+              },
+            },
+          };
+        }
+        if (data.action === "reviewer.getCard") {
+          const hit = pendingQueue.find((r) => r._id === data.payload.reviewId) || null;
+          return { result: { ok: true, data: hit } };
+        }
+        if (data.action === "reviewer.decide") {
+          pendingQueue = pendingQueue.filter((r) => r._id !== data.payload.reviewId);
+          decisionHistory.unshift({
+            _id: "dec_w03_1",
+            reviewId: data.payload.reviewId,
+            reviewerId: "rev_acc_01",
+            reviewerName: "林审核",
+            skuCode: "TZ-SASA-01",
+            verdict: data.payload.verdict,
+            partTags: data.payload.partTags || [],
+            dwellMs: data.payload.dwellMs,
+            createdAt: 1_764_000_500_000,
+          });
+          return {
+            result: {
+              ok: true,
+              data: { reviewStatus: "rejected", verdict: data.payload.verdict, decisionId: "dec_w03_1" },
+            },
+          };
+        }
+        if (data.action === "reviewer.listHistory") {
+          return {
+            result: {
+              ok: true,
+              data: {
+                reviewer: { _id: "rev_acc_01", username: "rev_01", displayName: "林审核" },
+                stats: {
+                  todayDone: 2 + decisionHistory.length,
+                  totalDone: 15 + decisionHistory.length,
+                  exquisiteCount: 5,
+                  passCount: 8,
+                  rejectCount: 2 + decisionHistory.length,
+                },
+                decisions: decisionHistory,
+              },
+            },
+          };
+        }
+        return { result: { ok: true, data: {} } };
+      },
+    },
+  };
+
+  const t = Date.now();
+  loadKey = "about";
+  await import(`../../../mp-weaver/pages/about/index.ts?t=${t}`);
+  loadKey = "funnel";
+  await import(`../../../mp-weaver/pages/funnel/index.ts?t=${t}`);
+  loadKey = "reviewer-login";
+  await import(`../../../mp-weaver/pages/reviewer-login/index.ts?t=${t}`);
+  loadKey = "reviewer";
+  await import(`../../../mp-weaver/pages/reviewer/index.ts?t=${t}`);
+
+  // 1. About page 5-tap version footer navigates to /pages/reviewer-login/index
+  const aboutPage = {
+    ...loaded.about,
+    data: structuredClone(loaded.about.data),
+    setData(p: any) {
+      Object.assign(this.data, p);
+    },
+  };
+  aboutPage.onShow();
+  aboutPage.onTapVersionFooter();
+  aboutPage.onTapVersionFooter();
+  assert.equal(aboutPage.data.tapHint, "");
+  aboutPage.onTapVersionFooter();
+  assert.match(aboutPage.data.tapHint, /再点 2 次/);
+  aboutPage.onTapVersionFooter();
+  assert.match(aboutPage.data.tapHint, /再点 1 次/);
+  aboutPage.onTapVersionFooter();
+  assert.equal(aboutPage.data.tapHint, "");
+  assert.deepEqual(navLog.at(-1), { fn: "navigateTo", url: "/pages/reviewer-login/index" });
+
+  // 1b. Funnel welcome footer also supports the same 5-tap entry for non-weaver reviewers
+  const funnelPage = {
+    ...loaded.funnel,
+    data: structuredClone(loaded.funnel.data),
+    setData(p: any) {
+      Object.assign(this.data, p);
+    },
+  };
+  for (let i = 0; i < 5; i++) funnelPage.onTapVersionFooter();
+  assert.deepEqual(navLog.at(-1), { fn: "navigateTo", url: "/pages/reviewer-login/index" });
+
+  // 2. Reviewer login validates empty input, then logs in and saves session
+  const loginPage = {
+    ...loaded["reviewer-login"],
+    data: structuredClone(loaded["reviewer-login"].data),
+    setData(p: any) {
+      Object.assign(this.data, p);
+    },
+  };
+  await loginPage.onSubmitLogin();
+  assert.ok(loginPage.data.inlineError.length > 0);
+  assert.equal(cloudCalls.length, 0);
+
+  loginPage.onFieldInput({ currentTarget: { dataset: { field: "username" } }, detail: { value: "rev_01" } });
+  loginPage.onFieldInput({ currentTarget: { dataset: { field: "password" } }, detail: { value: "pass1234" } });
+  await loginPage.onSubmitLogin();
+  assert.equal(loginPage.data.inlineError, "");
+  assert.equal(getReviewerSession()?.token, "rev_tok_w03_secret");
+  assert.equal(mockStorage["wxtz_reviewer_session"]?.reviewer?.displayName, "林审核");
+  assert.deepEqual(navLog.at(-1), { fn: "redirectTo", url: "/pages/reviewer/index" });
+
+  // Verify localDev transport also sends reviewerToken both top-level and inside payload
+  appState.localDev = { enabled: true, apiUrl: "http://127.0.0.1:3880/wxtz-api", openid: "oid_rev_test" };
+  await callReviewerCloud("reviewer.listPending", {});
+  assert.equal(httpCalls[0]?.data.reviewerToken, "rev_tok_w03_secret");
+  assert.equal(httpCalls[0]?.data.payload?.reviewerToken, "rev_tok_w03_secret");
+  delete appState.localDev;
+
+  // 3. Reviewer workbench: loadPending, openCard, ~2s dwell guard, reject-tag validation, history & exit cleanup
+  const revPage = {
+    ...loaded.reviewer,
+    data: structuredClone(loaded.reviewer.data),
+    setData(p: any) {
+      Object.assign(this.data, p);
+    },
+  };
+  revPage.onShow();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(revPage.data.pendingReviews.length, 1);
+  const listCall = cloudCalls.find((c) => c.action === "reviewer.listPending");
+  assert.equal(listCall?.app, "mp-weaver");
+  assert.equal(listCall?.reviewerToken, "rev_tok_w03_secret");
+  assert.equal(listCall?.payload?.reviewerToken, "rev_tok_w03_secret");
+
+  await revPage.onOpenCard({ currentTarget: { dataset: { id: "rev_w03_1" } } });
+  assert.equal(revPage.data.activeCard?._id, "rev_w03_1");
+  assert.equal(revPage.data.minDwellReady, false);
+
+  // Submitting before 2s is blocked cleanly
+  await revPage.onSubmitVerdict({ currentTarget: { dataset: { verdict: "pass" } } });
+  assert.equal(cloudCalls.filter((c) => c.action === "reviewer.decide").length, 0);
+  assert.ok(toastLog.includes("请先看清正侧两张成品图"));
+
+  // Rejecting with 0 selected part tags is blocked with inline error
+  revPage.onOpenRejectPanel();
+  await revPage.onConfirmReject();
+  assert.match(revPage.data.inlineError, /至少选择 1 个/);
+  assert.equal(cloudCalls.filter((c) => c.action === "reviewer.decide").length, 0);
+
+  // After >= 2s dwell and picking a defect part tag, reject submits cleanly
+  revPage.setData({ cardOpenedAt: Date.now() - 2500, minDwellReady: true });
+  revPage.onTogglePartTag({ currentTarget: { dataset: { tag: "瘪塌露棉" } } });
+  await revPage.onConfirmReject();
+  const decideCall = cloudCalls.find((c) => c.action === "reviewer.decide");
+  assert.ok(decideCall);
+  assert.equal(decideCall.reviewerToken, "rev_tok_w03_secret");
+  assert.equal(decideCall.payload.reviewerToken, "rev_tok_w03_secret");
+  assert.equal(decideCall.payload.verdict, "reject");
+  assert.deepEqual(decideCall.payload.partTags, ["瘪塌露棉"]);
+  assert.ok(decideCall.payload.dwellMs >= 2000);
+  assert.equal(revPage.data.pendingReviews.length, 0);
+  assert.equal(revPage.data.activeCard, null);
+
+  // Switch to history tab
+  revPage.onSwitchTab({ currentTarget: { dataset: { tab: "history" } } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(revPage.data.decisions.length, 1);
+  assert.equal(revPage.data.decisions[0].verdictText, "需返工");
+
+  // Exit reviewer confirms modal -> clears session & switches tab (and falls back to funnel when switchTab fails)
+  revPage.onExitReviewer();
+  assert.equal(getReviewerSession(), null);
+  assert.equal(mockStorage["wxtz_reviewer_session"], undefined);
+  assert.deepEqual(navLog.at(-1), { fn: "switchTab", url: "/pages/income/index" });
+
+  failNextSwitchTab = true;
+  revPage.onExitReviewer();
+  assert.deepEqual(navLog.at(-1), { fn: "reLaunch", url: "/pages/funnel/index" });
+
+  revPage.onUnload();
+});
+
+test("Admin API client handles reviewer CRUD, Bearer auth, non-JSON 502 errors, and hardened console/preview contracts", async () => {
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const now = 1_764_000_000_000;
+  const adminToken = signAdminJwt({ sub: "usr_admin_hardening", role: "admin", exp: now + 600_000 }, SECRET);
+  let lastAuthHeader = "";
+
+  const liveClient = createAdminApiClient({
+    endpointUrl: "https://wxtz.example.com/wxtz-api",
+    getToken: () => adminToken,
+    fetchImpl: (async (_url: any, init: any) => {
+      lastAuthHeader = String(init?.headers?.Authorization ?? "");
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const result = await dispatchCloudAction(
+        { db, ports, adminJwtSecret: SECRET, adminToken: body.adminToken, nowUtcMs: now },
+        body.action,
+        body.payload ?? {},
+      );
+      const serialized = JSON.stringify(result);
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return serialized;
+        },
+        async json() {
+          return result;
+        },
+      } as Response;
+    }) as typeof fetch,
+  });
+
+  // Reviewer management methods wired in api.ts + Authorization Bearer header sent
+  const createdRev = await liveClient.upsertReviewer({
+    username: "rev_admin_test",
+    displayName: "测试审照员",
+    password: "password123",
+    status: "active",
+  });
+  assert.equal(createdRev.username, "rev_admin_test");
+  assert.equal("passwordHash" in createdRev, false);
+  assert.equal(lastAuthHeader, `Bearer ${adminToken}`);
+
+  const revList = await liveClient.listReviewers();
+  assert.equal(revList.length, 1);
+  assert.equal(revList[0].username, "rev_admin_test");
+
+  // Non-JSON 502 HTML gateway error surfaces clear [HTTP_502] error instead of raw SyntaxError
+  const htmlErrClient = createAdminApiClient({
+    endpointUrl: "https://wxtz.example.com/wxtz-api",
+    getToken: () => adminToken,
+    fetchImpl: (async () =>
+      ({
+        ok: false,
+        status: 502,
+        async text() {
+          return "<html><body>502 Bad Gateway</body></html>";
+        },
+      }) as Response) as typeof fetch,
+  });
+  await assert.rejects(() => htmlErrClient.getOverview(), /\[HTTP_502\].*非 JSON/);
+
+  // Console hardening invariants: escapeHtml, logistics contract alignment, passcode-leak JWT guard, Blob URL cleanup
+  const { execFileSync } = await import("node:child_process");
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "packages/admin/src/console.js")], { stdio: "pipe" });
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "packages/admin/src/douyinCsvParse.js")], { stdio: "pipe" });
+  const consoleJs = fs.readFileSync(path.join(ROOT, "packages/admin/src/console.js"), "utf8");
+  assert.match(consoleJs, /function escapeHtml\(/);
+  assert.match(consoleJs, /res\.pickupScheduledUpdated/);
+  assert.match(consoleJs, /res\.shippedUpdated/);
+  assert.match(consoleJs, /res\.signedUpdated/);
+  assert.match(consoleJs, /res\.notFoundIds/);
+  assert.match(consoleJs, /looksLikeJwt/);
+  assert.match(consoleJs, /URL\.revokeObjectURL/);
+  assert.match(consoleJs, /AbortController/);
+  assert.doesNotMatch(consoleJs, /document\.querySelector\(`input\[data-/);
+
+  // Preview server hardening: ETag/304, traversal containment, and 413 body limit + split UTF-8 safety
+  const { EventEmitter } = await import("node:events");
+  const { handleHtmlPreviewRequest, collectLanIps } = await import("../../../../scripts/preview-html.mjs");
+  const lan = collectLanIps();
+  assert.ok(Array.isArray(lan.wifi) && Array.isArray(lan.vpn));
+
+  const runPreviewReq = (method: string, reqUrl: string, headers: Record<string, string> = {}, chunks: Buffer[] = []) =>
+    new Promise<{ status: number; headers: Record<string, string>; body: string }>((resolve) => {
+      const req = new EventEmitter() as any;
+      req.method = method;
+      req.url = reqUrl;
+      req.headers = headers;
+      req.resume = () => {};
+      const outHeaders: Record<string, string> = {};
+      let status = 200;
+      const bodyParts: Buffer[] = [];
+      const res = new EventEmitter() as any;
+      res.headersSent = false;
+      res.writeHead = (code: number, hdrs: Record<string, string> = {}) => {
+        status = code;
+        res.headersSent = true;
+        for (const [k, v] of Object.entries(hdrs)) outHeaders[k.toLowerCase()] = String(v);
+      };
+      res.write = (chunk: any) => {
+        bodyParts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        return true;
+      };
+      res.end = (chunk?: any) => {
+        if (chunk !== undefined) bodyParts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        resolve({ status, headers: outHeaders, body: Buffer.concat(bodyParts).toString("utf8") });
+      };
+      const handled = handleHtmlPreviewRequest(req, res, { repoRoot: ROOT, port: 3890, indexPaths: ["/", "/preview"] });
+      if (!handled) {
+        resolve({ status: 404, headers: {}, body: "" });
+        return;
+      }
+      if (method === "POST") {
+        queueMicrotask(() => {
+          for (const c of chunks) req.emit("data", c);
+          req.emit("end");
+        });
+      }
+    });
+
+  // Path traversal blocked
+  const trav = await runPreviewReq("GET", "/design/../../package.json");
+  assert.equal(trav.status, 404);
+  const rootLeak = await runPreviewReq("GET", "/design");
+  assert.equal(rootLeak.status, 404);
+
+  // Valid preview file returns ETag & Content-Length, and 304 on matching If-None-Match
+  const ok1 = await runPreviewReq("HEAD", "/design/weaver-workbench-v10.html");
+  assert.equal(ok1.status, 200);
+  assert.ok(ok1.headers.etag?.startsWith('W/"'));
+  assert.ok(Number(ok1.headers["content-length"]) > 0);
+  const ok304 = await runPreviewReq("GET", "/design/weaver-workbench-v10.html", { "if-none-match": ok1.headers.etag! });
+  assert.equal(ok304.status, 304);
+
+  // Oversized POST to /api/issues-notes rejected cleanly with 413
+  const big = await runPreviewReq("POST", "/api/issues-notes", {}, [Buffer.alloc(70_000, 0x41)]);
+  assert.equal(big.status, 413);
 });

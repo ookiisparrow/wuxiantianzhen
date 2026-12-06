@@ -1,3 +1,5 @@
+import { AppError, ERROR_CODES } from "./errors.ts";
+
 /**
  * China Standard Time (UTC+8) business calendar helpers.
  * All timestamps in DB are UTC ms; business dates & week keys use CST.
@@ -39,6 +41,10 @@ export function formatCstWeekKey(utcMs: number): string {
  * Used by docs/07 §5.2 stall guard (6h no-reply timeout excluding overnight sleep).
  */
 export function addAwakeHoursCst(startUtcMs: number, awakeHours: number): number {
+  if (!Number.isFinite(startUtcMs) || !Number.isFinite(awakeHours)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "addAwakeHoursCst requires finite startUtcMs and awakeHours");
+  }
+  if (awakeHours <= 0) return startUtcMs;
   let remainingMs = awakeHours * HOUR_MS;
   let cursor = startUtcMs;
 

@@ -3,9 +3,9 @@ name: verify-wxtz
 description: >-
   Drive and verify the wuxiantianzhen (无限天真 / 织女平台) Admin Web Console
   (packages/admin, 6 operational workspaces) and unified wxtz-api cloud router
-  (@wxtz/cloud across admin, mp-weaver, mp-buyer, volunteer, webhook, and cron).
+  (@wxtz/cloud across admin, mp-weaver including reviewer desk, mp-buyer, webhook, and cron).
   Use this skill whenever proving UI, API, dispatch, CSV import/export, funnel,
-  or double-entry ledger behavior in this repository.
+  reviewer QC, or double-entry ledger behavior in this repository.
 ---
 
 # Verify wuxiantianzhen (`verify-wxtz`)
@@ -58,7 +58,7 @@ await page.goto(meta.baseUrl);
 await page.fill("#endpointInput", meta.apiUrl);
 await page.fill("#jwtInput", meta.adminToken);
 await page.waitForFunction(
-  () => document.querySelector("#modeBadge")?.textContent?.includes("已连 CloudBase 生产接口"),
+  () => document.querySelector("#modeBadge")?.classList.contains("badge-live"),
   undefined,
   { timeout: 5000 },
 );
@@ -68,11 +68,11 @@ EOF
 ```
 
 Stable handles in `packages/admin/index.html`:
-- Topbar auth: `#endpointInput`, `#jwtInput`, `#modeBadge` (must read `已连 CloudBase 生产接口`; if left blank, the page runs local static demo data instead of hitting `@wxtz/cloud`!).
+- Topbar auth: `#endpointInput`, `#jwtInput`, `#modeBadge` (must carry `.badge-live`, displaying `已连本机联调服务` on loopback or `已连 CloudBase 生产接口` remotely; if left blank, the page runs local static demo data instead of hitting `@wxtz/cloud`!).
 - Workspace tabs (`#workspaceNav`):
-  - `button[data-panel="ws-stock"]` — ① 开播安全库存 & 免税水位 (`#horizonDays`, `#weightSasa`, `#weightPapa`, `#btnCalcStock`, `#stockResult`, `#taxCurrentText`)
+  - `button[data-panel="ws-stock"]` — ① 抖店商品卡水位 & 免税红线 (`#horizonDays`, `#weightSasa`, `#weightPapa`, `#btnCalcStock`, `#stockResult`, `#taxCurrentText`)
   - `button[data-panel="ws-csv"]` — ② 抖店双CSV强校验导单 (`#orderCsvJson`, `#refundCsvJson`, `#chkZeroRefund`, `#btnPreviewCsv`, `#btnCommitCsv`, `#csvResult`)
-  - `button[data-panel="ws-ship"]` — ③ 中通吉分组待打单 & 卡单 (`#readyShipGroups`, `#manualHoldList`)
+  - `button[data-panel="ws-ship"]` — ③ 抖店在线寄件台 & 物流回流 (`#readyShipGroups`, `#doudianAddressTodoList`, `#douyinParcelFile`, `#douyinBillFile`, `#douyinLogisticsJson`, `#btnImportDouyinLogistics`, `#btnReconcileBills`, `#manualHoldList`, `#starterKitList`)
   - `button[data-panel="ws-funnel"]` — ④ 漏斗终验/签约 & 10s仲裁 (`#arbitrateList`, `button[data-approve="true"]`, `#funnelUserId`, `#funnelWeaverNo`, `#funnelContractVer`, `#btnApproveWeaver`, `#funnelResult`)
   - `button[data-panel="ws-yarn"]` — ⑤ 江浙沪周度线材ERP导出 (`#yarnWeekKey`, `#btnExportYarnCsv`, `#yarnCsvPreview`)
   - `button[data-panel="ws-payout"]` — ⑥ 14天网银结款 & 账本对账 (`#btnExportBankCsv`, `#btnConfirmBankPaid`, `#bankCsvPreview`, `#reconcileBanner`)
@@ -85,13 +85,19 @@ When finished with browser actions in a reply, close the `taskSpace` cleanly in 
 
 ### 2. Cloud API & Mini-Program surface (`control-wxtz.mjs api`)
 
-Exercise `mp-weaver`, `mp-buyer`, `volunteer`, `admin`, `webhook.wxpay`, and `cron.*` routes against the exact same live server state:
+Exercise `mp-weaver` (including `reviewer.*` desk routes), `mp-buyer`, `admin`, `webhook.wxpay`, and `cron.*` routes against the exact same live server state:
 
 ```bash
 # Admin route
 /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node \
   .agents/skills/verify-wxtz/scripts/control-wxtz.mjs api \
   --run-id <RUN_ID> --role admin --action admin.overview
+
+# Reviewer login inside mp-weaver (works for non-weaver openids; mp-buyer is rejected)
+/Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node \
+  .agents/skills/verify-wxtz/scripts/control-wxtz.mjs api \
+  --run-id <RUN_ID> --role mp-weaver --openid oid_staff_rev_01 \
+  --action reviewer.login --payload '{"username":"rev_01","password":"123456"}'
 
 # Buyer Mini-Program route (mp_client enforces server-verified WeChat phoneCode)
 /Users/sparrow/.local/share/pi-node/node-v22.23.1-darwin-arm64/bin/node \
@@ -125,7 +131,7 @@ Verify persisted mutations directly from `/tmp/wxtz-verify-<RUN_ID>/db.json`:
 Store all proof artifacts under `/Users/sparrow/wuxiantianzhen/.verify-artifacts/<RUN_ID>/` (gitignored so proofs survive teardown without dirtying `git status`):
 - **UI proof**: Save both a semantic accessibility snapshot (`<feature>.snapshot.txt`) and a visual PNG screenshot (`<feature>.png` via `page.screenshot({ path: "/Users/sparrow/wuxiantianzhen/.verify-artifacts/<RUN_ID>/<feature>.png" })`) showing `#modeBadge` (`已连 CloudBase 生产接口`) and the resulting state.
 - **Download proof**: When testing CSV export buttons (`#btnExportYarnCsv`, `#btnExportBankCsv`), arm `page.waitForEvent("download")` before clicking and call `await download.saveAs(...)` into `.verify-artifacts/<RUN_ID>/`.
-- **Mutation proof**: Pair every mutating UI or API action with `control-wxtz.mjs inspect --run-id <RUN_ID> --collection <col>` saved to `.verify-artifacts/<RUN_ID>/<feature>.db.json` confirming actual stored rows (`orderPackages`, `photoReviews`, `recruitFunnel`, `weaverAccounts`, `ledgerEntries`, `yarnClaims`, `settlementBatches`, `auditLog`).
+- **Mutation proof**: Pair every mutating UI or API action with `control-wxtz.mjs inspect --run-id <RUN_ID> --collection <col>` saved to `.verify-artifacts/<RUN_ID>/<feature>.db.json` confirming actual stored rows (`orderPackages`, `photoReviews`, `reviewers`, `reviewDecisions`, `recruitFunnel`, `weaverAccounts`, `ledgerEntries`, `yarnClaims`, `settlementBatches`, `auditLog`).
 - **Stand-in boundaries**: the verify instance (`scripts/dev-server.ts` with `--mock-ports`) executes the real `@wxtz/shared` + `@wxtz/cloud` TypeScript code and serves the real `packages/admin` frontend over local HTTP using `InMemoryDb` and `createMockExternalPorts()`. It does NOT verify live Tencent CloudBase collection indexes/permissions, real WeChat Mini-Program WebView rendering, live WeChat Pay V3 RSA signatures, Kuaidi100 webhooks, or ZTO Ji (`service_id=50`) production credentials.
 
 ## Cleanup

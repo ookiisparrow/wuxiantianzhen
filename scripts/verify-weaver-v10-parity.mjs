@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const ROOT = process.cwd();
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, ".verify-artifacts", "v10-parity");
 const BASELINE_DIR = path.join(OUT_DIR, "baseline");
 const ACTUAL_DIR = path.join(OUT_DIR, "actual");
 const COMPARE_DIR = path.join(OUT_DIR, "compare");
 
-const EGO_BROWSER = "/Users/sparrow/.local/bin/ego-browser";
+const EGO_BROWSER = process.env.EGO_BROWSER || path.join(os.homedir(), ".local/bin/ego-browser");
 const WX_CLI = "/Applications/wechatwebdevtools.app/Contents/MacOS/cli";
 const AUTO_PORT = Number(process.env.WXTZ_WX_AUTO_PORT || 9421);
 const DEV_ORIGIN = process.env.WXTZ_DEV_ORIGIN || "http://127.0.0.1:3880";
@@ -167,7 +169,7 @@ function encodePng(width, height, rgba) {
     const srcOff = y * width * 4;
     raw.set(rgba.subarray(srcOff, srcOff + width * 4), rowOff + 1);
   }
-  const idat = zlib.deflateSync(raw, { level: 6 });
+  const idat = zlib.deflateSync(raw, { level: 1 });
   return Buffer.concat([
     sig,
     makeChunk("IHDR", ihdr),
@@ -179,27 +181,45 @@ function encodePng(width, height, rgba) {
 function resizeRgba(img, dstW, dstH) {
   if (img.width === dstW && img.height === dstH) return img;
   const out = new Uint8Array(dstW * dstH * 4);
-  const sx = img.width / dstW;
-  const sy = img.height / dstH;
+  const src = img.rgba;
+  const srcW = img.width;
+  const srcH = img.height;
+  const sx = srcW / dstW;
+  const sy = srcH / dstH;
+  // Precompute horizontal sampling indices & weights once (O(W) instead of O(W*H))
+  const x0Lut = new Int32Array(dstW);
+  const x1Lut = new Int32Array(dstW);
+  const wxLut = new Float32Array(dstW);
+  for (let x = 0; x < dstW; x++) {
+    const fx = (x + 0.5) * sx - 0.5;
+    const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(fx)));
+    x0Lut[x] = x0;
+    x1Lut[x] = Math.min(srcW - 1, x0 + 1);
+    wxLut[x] = Math.max(0, Math.min(1, fx - x0));
+  }
   for (let y = 0; y < dstH; y++) {
     const fy = (y + 0.5) * sy - 0.5;
-    const y0 = Math.max(0, Math.min(img.height - 1, Math.floor(fy)));
-    const y1 = Math.max(0, Math.min(img.height - 1, y0 + 1));
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(fy)));
+    const y1 = Math.min(srcH - 1, y0 + 1);
     const wy = Math.max(0, Math.min(1, fy - y0));
+    const oneMinusWy = 1 - wy;
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = y * dstW;
     for (let x = 0; x < dstW; x++) {
-      const fx = (x + 0.5) * sx - 0.5;
-      const x0 = Math.max(0, Math.min(img.width - 1, Math.floor(fx)));
-      const x1 = Math.max(0, Math.min(img.width - 1, x0 + 1));
-      const wx = Math.max(0, Math.min(1, fx - x0));
-      const i00 = (y0 * img.width + x0) * 4;
-      const i10 = (y0 * img.width + x1) * 4;
-      const i01 = (y1 * img.width + x0) * 4;
-      const i11 = (y1 * img.width + x1) * 4;
-      const o = (y * dstW + x) * 4;
+      const x0 = x0Lut[x];
+      const x1 = x1Lut[x];
+      const wx = wxLut[x];
+      const oneMinusWx = 1 - wx;
+      const i00 = (row0 + x0) * 4;
+      const i10 = (row0 + x1) * 4;
+      const i01 = (row1 + x0) * 4;
+      const i11 = (row1 + x1) * 4;
+      const o = (dstRow + x) * 4;
       for (let c = 0; c < 4; c++) {
-        const top = img.rgba[i00 + c] * (1 - wx) + img.rgba[i10 + c] * wx;
-        const bot = img.rgba[i01 + c] * (1 - wx) + img.rgba[i11 + c] * wx;
-        out[o + c] = Math.round(top * (1 - wy) + bot * wy);
+        const top = src[i00 + c] * oneMinusWx + src[i10 + c] * wx;
+        const bot = src[i01 + c] * oneMinusWx + src[i11 + c] * wx;
+        out[o + c] = Math.round(top * oneMinusWy + bot * wy);
       }
     }
   }
@@ -309,19 +329,33 @@ async function captureActual(screens) {
   const ws = await connectWxAuto();
   let seq = 1;
   const pending = new Map();
+  const rejectAllPending = (reason) => {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      entry.rej(reason);
+      pending.delete(id);
+    }
+  };
   ws.onmessage = (e) => {
     const msg = JSON.parse(String(e.data));
     if (msg.id && pending.has(msg.id)) {
-      const { res, rej } = pending.get(msg.id);
+      const { res, rej, timer } = pending.get(msg.id);
+      clearTimeout(timer);
       pending.delete(msg.id);
       if (msg.error) rej(new Error(JSON.stringify(msg.error)));
       else res(msg.result);
     }
   };
+  ws.onerror = () => rejectAllPending(new Error("WeChat DevTools WebSocket error"));
+  ws.onclose = () => rejectAllPending(new Error("WeChat DevTools WebSocket closed unexpectedly"));
   const send = (method, params = {}) =>
     new Promise((res, rej) => {
       const id = String(seq++);
-      pending.set(id, { res, rej });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        rej(new Error(`WeChat DevTools WS timeout for ${method}`));
+      }, 20_000);
+      pending.set(id, { res, rej, timer });
       ws.send(JSON.stringify({ id, method, params }));
     });
 

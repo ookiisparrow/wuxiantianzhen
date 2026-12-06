@@ -1,13 +1,21 @@
 import {
   accumulateWeaverSubscribeQuota,
   callWeaverCloud,
+  chooseWeChatAddressNormalized,
   ensureWeaverLoggedIn,
+  fetchWeaverDashboard,
+  getWeaverLocalOpenid,
+  isWeChatCancelError,
   isWeaverLocalDev,
+  normalizePhoneDigits,
   uploadWeaverImage,
 } from "../../utils/cloud";
-
-declare const wx: any;
-declare function Page(opts: Record<string, any>): void;
+import {
+  REVIEWER_ENTRY_REQUIRED_TAPS,
+  REVIEWER_ENTRY_TAP_WINDOW_MS,
+  WEAVER_APP_VERSION_TEXT,
+  shouldShowLoadError,
+} from "../../utils/format";
 
 const STEP_ORDER = ["welcome", "region", "years", "daily_time", "portfolio"] as const;
 type WizardStep = (typeof STEP_ORDER)[number];
@@ -51,10 +59,19 @@ function buildAddrSummary(addr: {
 
 Page({
   _busy: false,
+  _unloaded: false,
+  _reqSeq: 0,
+  _inNativePicker: false,
+  _suppressNextOnShow: false,
+  _versionTapCount: 0,
+  _versionLastTapAt: 0,
+  _hintTimer: null as ReturnType<typeof setTimeout> | null,
 
   data: {
     submitting: false,
     isLocalDev: false,
+    versionText: WEAVER_APP_VERSION_TEXT,
+    versionTapHint: "",
     funnelStage: "apply_entry",
     wizardStep: "welcome" as WizardStep,
     stepNum: 1,
@@ -72,6 +89,8 @@ Page({
     portfolioPhotoFileIds: [] as string[],
     examSampleCode: "EXAM-SAMPLE-NON-SALE-01",
     trialSubmitted: false,
+    trialRejected: false,
+    trialRejectReason: "",
     trialSubStep: "guide" as TrialSubStep,
     trialFrontPhoto: "",
     trialSidePhoto: "",
@@ -98,7 +117,7 @@ Page({
     addressId: "",
     contactName: "",
     contactPhone: "",
-    phoneTail4: "8821",
+    phoneTail4: "",
     addrDetail: "",
     addrFullText: "",
     addrSummaryLine: "请补充收货地址和联系电话",
@@ -118,21 +137,99 @@ Page({
 
   onNoop() {},
 
-  onShow() {
-    this.setData({ isLocalDev: isWeaverLocalDev() });
-    this.syncStage();
+  _clearVersionHintTimer() {
+    if (this._hintTimer) {
+      clearTimeout(this._hintTimer);
+      this._hintTimer = null;
+    }
   },
 
-  async syncStage() {
+  onLoad() {
+    this._unloaded = false;
+  },
+
+  onShow() {
+    this._unloaded = false;
+    this._clearVersionHintTimer();
+    this._versionTapCount = 0;
+    this._versionLastTapAt = 0;
+    if (this._suppressNextOnShow) {
+      this._suppressNextOnShow = false;
+      return;
+    }
+    const localDev = isWeaverLocalDev();
+    if (this.data.isLocalDev !== localDev || this.data.versionTapHint) {
+      this.setData({ isLocalDev: localDev, versionTapHint: "" });
+    }
+    void this.syncStage({ useCache: true });
+  },
+
+  onHide() {
+    if (this._inNativePicker) {
+      this._suppressNextOnShow = true;
+    }
+    this._clearVersionHintTimer();
+    this._versionTapCount = 0;
+    this._versionLastTapAt = 0;
+    if (this.data.versionTapHint) {
+      this.setData({ versionTapHint: "" });
+    }
+  },
+
+  onUnload() {
+    this._unloaded = true;
+    this._clearVersionHintTimer();
+  },
+
+  onTapVersionFooter() {
+    const now = Date.now();
+    if (now - this._versionLastTapAt > REVIEWER_ENTRY_TAP_WINDOW_MS) {
+      this._versionTapCount = 0;
+    }
+    this._versionLastTapAt = now;
+    this._versionTapCount += 1;
+    const left = REVIEWER_ENTRY_REQUIRED_TAPS - this._versionTapCount;
+    this._clearVersionHintTimer();
+    if (left > 0) {
+      const hint = this._versionTapCount >= 3 ? `再点 ${left} 次进入审核登录` : "";
+      if (hint || this.data.versionTapHint) {
+        this.setData({ versionTapHint: hint });
+      }
+      if (hint) {
+        const timer = setTimeout(() => {
+          this._hintTimer = null;
+          this._versionTapCount = 0;
+          this._versionLastTapAt = 0;
+          if (!this._unloaded && this.data.versionTapHint) {
+            this.setData({ versionTapHint: "" });
+          }
+        }, REVIEWER_ENTRY_TAP_WINDOW_MS);
+        if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+        this._hintTimer = timer;
+      }
+      return;
+    }
+    this._versionTapCount = 0;
+    this._versionLastTapAt = 0;
+    if (this.data.versionTapHint) {
+      this.setData({ versionTapHint: "" });
+    }
+    wx?.navigateTo?.({ url: "/pages/reviewer-login/index" });
+  },
+
+  async syncStage(opts?: { useCache?: boolean } | any) {
+    const seq = ++this._reqSeq;
+    const useCache = Boolean(opts && typeof opts === "object" && opts.useCache === true);
     try {
-      const res = await callWeaverCloud("weaver.dashboard");
+      const res = await fetchWeaverDashboard({ useCache, silent: true });
+      if (this._unloaded || seq !== this._reqSeq) return;
       const user = res?.user || {};
       const funnel = res?.funnel || null;
       const stage = funnel?.stage || user.funnelStage || "apply_entry";
       const addr = res?.defaultAddress || null;
       const hasAddr = Boolean(addr && addr.detail && addr.contactPhone);
       const contactName = addr?.contactName || user.realName || this.data.contactName || "";
-      const contactPhone = addr?.contactPhone || user.phone || this.data.contactPhone || "";
+      const contactPhone = normalizePhoneDigits(addr?.contactPhone || user.phone || this.data.contactPhone || "");
       const province = addr?.province || this.data.province || "浙江省";
       const city = addr?.city || this.data.city || "杭州市";
       const district = addr?.district || this.data.district || "西湖区";
@@ -146,7 +243,10 @@ Page({
         detail: addrDetail,
       });
       const wh = funnel?.sampleWarehouse;
-      const digits = String(contactPhone || "").replace(/\D+/g, "");
+      const trialRejected = Boolean(
+        funnel?.trialRejected || funnel?.trialReviewStatus === "rejected",
+      );
+      const trialSubmitted = Boolean(funnel?.trialSubmitted) && !trialRejected;
 
       this.setData({
         loggedIn: true,
@@ -154,7 +254,9 @@ Page({
         portfolioSubmitted: Boolean(funnel?.portfolioSubmitted),
         portfolioApproved: Boolean(funnel?.portfolioApproved),
         examSampleCode: funnel?.examSampleCode || this.data.examSampleCode,
-        trialSubmitted: Boolean(funnel?.trialSubmitted),
+        trialSubmitted,
+        trialRejected,
+        trialRejectReason: trialRejected ? String(funnel?.trialRejectReason || "").trim() : "",
         sampleShippingMode: funnel?.sampleShippingMode || "",
         sampleTrackingNo: funnel?.sampleTrackingNo || "",
         samplePickupWindow: funnel?.samplePickupWindow || this.data.samplePickupWindow,
@@ -171,7 +273,7 @@ Page({
         addressId: addr?._id || this.data.addressId,
         contactName,
         contactPhone,
-        phoneTail4: digits.length >= 4 ? digits.slice(-4) : this.data.phoneTail4,
+        phoneTail4: contactPhone.length >= 4 ? contactPhone.slice(-4) : this.data.phoneTail4,
         province,
         city,
         district,
@@ -186,14 +288,21 @@ Page({
           : {}),
         inlineError: "",
       });
-    } catch {
-      this.setData({ loggedIn: false });
+    } catch (err: any) {
+      if (this._unloaded || seq !== this._reqSeq) return;
+      const code = String(err?.code || "");
+      if (code === "PHONE_REQUIRED" || code === "UNAUTHORIZED") {
+        this.setData({ loggedIn: false });
+      } else if (shouldShowLoadError(err)) {
+        this.setData({ inlineError: err?.message || "暂时无法获取进度，请稍后重试。" });
+      }
     }
   },
 
-  goStep(step: WizardStep) {
+  goStep(step: WizardStep, extra: Record<string, any> = {}) {
     const idx = STEP_ORDER.indexOf(step);
     this.setData({
+      ...extra,
       wizardStep: step,
       stepNum: idx >= 0 ? idx + 1 : 1,
       inlineError: "",
@@ -218,16 +327,19 @@ Page({
     this.setData({ submitting: true, inlineError: "" });
     try {
       await callWeaverCloud("auth.login", { phoneCode: code });
+      if (this._unloaded) return;
       this.setData({ loggedIn: true, ageConfirmed: true });
       await this.syncStage();
+      if (this._unloaded) return;
       if ((this.data.funnelStage === "apply_entry" || this.data.funnelStage === "none") && !this.data.portfolioSubmitted) {
         this.goStep("region");
       }
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "登录失败，请稍后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -237,19 +349,29 @@ Page({
     this.setData({ submitting: true, inlineError: "" });
     try {
       if (!this.data.loggedIn && this.data.isLocalDev) {
-        await ensureWeaverLoggedIn("13900008888", "本地测试报名");
+        const oid = getWeaverLocalOpenid();
+        let demoPhone = "13900008888";
+        if (oid && oid !== "oid_w_new_01") {
+          let h = 0;
+          for (let i = 0; i < oid.length; i++) h = (h * 31 + oid.charCodeAt(i)) >>> 0;
+          demoPhone = `139${String(h % 100000000).padStart(8, "0")}`;
+        }
+        await ensureWeaverLoggedIn(demoPhone, "本地测试报名");
+        if (this._unloaded) return;
         this.setData({ loggedIn: true });
         await this.syncStage();
+        if (this._unloaded) return;
       }
       this.setData({ ageConfirmed: true });
       if ((this.data.funnelStage === "apply_entry" || this.data.funnelStage === "none") && !this.data.portfolioSubmitted) {
         this.goStep("region");
       }
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "请先完成微信一键登录。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -273,42 +395,46 @@ Page({
 
   onSelectYears(e: any) {
     const val = String(e.currentTarget?.dataset?.val || "");
-    this.setData({ crochetYears: val, inlineError: "" });
-    this.goStep("daily_time");
+    this.goStep("daily_time", { crochetYears: val });
   },
 
   onSelectDailyTime(e: any) {
     const min = Number(e.currentTarget?.dataset?.min || 240);
-    this.setData({ dailyCapacityMin: min, inlineError: "" });
-    this.goStep("portfolio");
+    this.goStep("portfolio", { dailyCapacityMin: min });
   },
 
   async onUploadPortfolio() {
     if (this._busy) return;
-    this.setData({ inlineError: "" });
+    if (!wx?.chooseMedia) {
+      this.setData({ inlineError: "当前环境暂不支持拍照上传，请升级微信后重试。" });
+      return;
+    }
+    if (this.data.inlineError) this.setData({ inlineError: "" });
+    this._inNativePicker = true;
     try {
       const media = await wx.chooseMedia({ count: 3, mediaType: ["image"], sizeType: ["compressed"] });
       const files = media?.tempFiles || [];
-      if (!files.length) return;
+      if (!files.length || this._unloaded) return;
       this._busy = true;
       this.setData({ submitting: true });
-      const uploaded: string[] = [...this.data.portfolioPhotoFileIds];
-      for (const f of files) {
-        const cloudPath = `funnel-portfolio/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
-        const fileID = await uploadWeaverImage(f.tempFilePath, cloudPath);
-        uploaded.push(fileID);
-      }
+      const batchTs = Date.now();
+      const newIds = await Promise.all(
+        files.map((f: any, idx: number) => {
+          const cloudPath = `funnel-portfolio/${batchTs}-${idx}-${Math.random().toString(36).slice(2, 7)}.jpg`;
+          return uploadWeaverImage(f.tempFilePath, cloudPath);
+        }),
+      );
+      if (this._unloaded) return;
+      const uploaded = [...this.data.portfolioPhotoFileIds, ...newIds];
       this.setData({ portfolioPhotoFileIds: uploaded.slice(-3) });
     } catch (err: any) {
+      if (this._unloaded || isWeChatCancelError(err)) return;
       this.setData({ inlineError: err?.message || "上传照片失败，请重试。" });
     } finally {
+      this._inNativePicker = false;
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
-  },
-
-  onClearPortfolio() {
-    this.setData({ portfolioPhotoFileIds: [], inlineError: "" });
   },
 
   async onSubmitStep1() {
@@ -328,17 +454,19 @@ Page({
         quizCorrectCount: this.data.quizCorrectCount,
         portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
       });
+      if (this._unloaded) return;
       if (!res?.passedQuizAndRegion && res?.reason) {
         this.setData({ inlineError: res.reason });
       } else {
-        wx.showToast({ title: "作品已收到", icon: "success" });
+        wx?.showToast?.({ title: "作品已收到", icon: "success" });
       }
       await this.syncStage();
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "提交失败，已保留照片请重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -353,26 +481,34 @@ Page({
 
   async onPickTrialPhoto(e: any) {
     if (this._busy) return;
+    if (!wx?.chooseMedia) {
+      this.setData({ inlineError: "当前环境暂不支持拍照上传，请升级微信后重试。" });
+      return;
+    }
     const slot = String(e.currentTarget?.dataset?.slot || "front");
-    this.setData({ inlineError: "" });
+    if (this.data.inlineError) this.setData({ inlineError: "" });
+    this._inNativePicker = true;
     try {
       const media = await wx.chooseMedia({ count: 1, mediaType: ["image"], sizeType: ["compressed"] });
       const tempPath = media?.tempFiles?.[0]?.tempFilePath;
-      if (!tempPath) return;
+      if (!tempPath || this._unloaded) return;
       this._busy = true;
       this.setData({ submitting: true });
       const cloudPath = `funnel-trial/${slot}-${Date.now()}.jpg`;
       const fileID = await uploadWeaverImage(tempPath, cloudPath);
+      if (this._unloaded) return;
       if (slot === "front") {
         this.setData({ trialFrontPhoto: fileID });
       } else {
         this.setData({ trialSidePhoto: fileID });
       }
     } catch (err: any) {
+      if (this._unloaded || isWeChatCancelError(err)) return;
       this.setData({ inlineError: err?.message || "上传照片失败，请重试。" });
     } finally {
+      this._inNativePicker = false;
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -391,13 +527,15 @@ Page({
         frontPhotoFileId: trialFrontPhoto,
         sidePhotoFileId: trialSidePhoto,
       });
-      this.setData({ trialSubmitted: true });
-      wx.showToast({ title: "小蘑菇照片已提交", icon: "success" });
+      if (this._unloaded) return;
+      this.setData({ trialSubmitted: true, trialRejected: false, trialRejectReason: "" });
+      wx?.showToast?.({ title: "小蘑菇照片已提交", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "提交失败，已保留照片请重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -407,16 +545,18 @@ Page({
     this.setData({ submitting: true, inlineError: "" });
     try {
       const res = await callWeaverCloud("weaver.unlockExamSample", {});
+      if (this._unloaded) return;
       this.setData({
         funnelStage: res.stage,
         examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01",
       });
-      wx.showToast({ title: "试钩图解已打开", icon: "success" });
+      wx?.showToast?.({ title: "试钩图解已打开", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "暂时还不能进入试钩，请等待查看完成。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -480,39 +620,41 @@ Page({
       this.setData({ sampleSubStep: "manual_addr", inlineError: "当前环境暂不支持微信地址簿，请在下方填写。" });
       return;
     }
-    this.setData({ inlineError: "" });
+    if (this.data.inlineError) this.setData({ inlineError: "" });
+    this._inNativePicker = true;
     try {
-      const chosen: any = await new Promise((resolve, reject) => {
-        wx.chooseAddress({ success: resolve, fail: reject });
+      const chosen = await chooseWeChatAddressNormalized({
+        province: this.data.province,
+        city: this.data.city,
+        district: this.data.district,
       });
-      const contactName = String(chosen.userName || "").trim();
-      const contactPhone = String(chosen.telNumber || "").replace(/\D+/g, "").slice(0, 11);
-      const province = String(chosen.provinceName || this.data.province).trim();
-      const city = String(chosen.cityName || this.data.city).trim();
-      const district = String(chosen.countyName || this.data.district).trim();
-      const detail = String(chosen.detailInfo || "").trim();
-      const summary = buildAddrSummary({ contactName, contactPhone, province, city, district, detail });
+      if (this._unloaded) return;
+      const summary = buildAddrSummary(chosen);
       this.setData({
-        contactName,
-        contactPhone,
-        province,
-        city,
-        district,
-        addrDetail: detail,
-        hasSavedAddress: Boolean(contactName && contactPhone && detail),
+        contactName: chosen.contactName,
+        contactPhone: chosen.contactPhone,
+        phoneTail4: chosen.contactPhone.length >= 4 ? chosen.contactPhone.slice(-4) : this.data.phoneTail4,
+        province: chosen.province,
+        city: chosen.city,
+        district: chosen.district,
+        addrDetail: chosen.detail,
+        hasSavedAddress: Boolean(chosen.contactName && chosen.contactPhone && chosen.detail),
         addrFullText: summary.addrFullText,
         addrSummaryLine: summary.addrSummaryLine,
         sampleSubStep: "pickup",
       });
-    } catch {
-      // User cancelled picker
+    } catch (err: any) {
+      if (this._unloaded || isWeChatCancelError(err)) return;
+      this.setData({ inlineError: "未能读取微信地址，请检查微信授权或改用手动填写。" });
+    } finally {
+      this._inNativePicker = false;
     }
   },
 
   async onSubmitSamplePickup() {
     if (this._busy) return;
     const contactName = this.data.contactName.trim();
-    const contactPhone = this.data.contactPhone.replace(/\D+/g, "");
+    const contactPhone = normalizePhoneDigits(this.data.contactPhone);
     const detail = this.data.addrDetail.trim();
     if (!contactName || !/^1\d{10}$/.test(contactPhone) || detail.length < 4) {
       this.setData({ inlineError: "请先选择或填写完整的取件家庭地址" });
@@ -533,19 +675,22 @@ Page({
         district: this.data.district,
         detail,
       });
+      if (this._unloaded) return;
       this.setData({
+        ...(res?.addressId ? { addressId: String(res.addressId) } : {}),
         sampleShippingMode: "auto_pickup",
         sampleTrackingNo: res?.trackingNo || res?.funnel?.sampleTrackingNo || "",
         samplePickupCode: res?.pickupCode || res?.funnel?.samplePickupCode || "",
         sampleShippedAt: Number(res?.funnel?.sampleShippedAt || Date.now()),
         hasSavedAddress: true,
       });
-      wx.showToast({ title: "已预约快递上门取件", icon: "success" });
+      wx?.showToast?.({ title: "已预约快递上门取件", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "预约失败，请重试或改用自己去寄。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -555,19 +700,24 @@ Page({
       wx.setClipboardData({ data: full });
     }
     this.setData({ sampleAddrCopied: true });
-    wx.showToast({ title: "已复制收件地址", icon: "success" });
+    wx?.showToast?.({ title: "已复制收件地址", icon: "success" });
   },
 
   onScanSampleWaybill() {
-    this.setData({ inlineError: "" });
+    if (this.data.inlineError) this.setData({ inlineError: "" });
     if (!wx.scanCode) {
       this.setData({ inlineError: "当前环境不支持扫码，请在下方输入快递单号" });
       return;
     }
+    this._inNativePicker = true;
     wx.scanCode({
       onlyFromCamera: true,
       success: (res: any) => {
+        if (this._unloaded) return;
         this.setData({ selfTrackingInput: String(res?.result || "").trim(), inlineError: "" });
+      },
+      complete: () => {
+        this._inNativePicker = false;
       },
     });
   },
@@ -591,17 +741,19 @@ Page({
         mode: "self_dropoff",
         trackingNo,
       });
+      if (this._unloaded) return;
       this.setData({
         sampleShippingMode: "self_dropoff",
         sampleTrackingNo: trackingNo,
         sampleShippedAt: Number(res?.funnel?.sampleShippedAt || Date.now()),
       });
-      wx.showToast({ title: "快递单号已提交", icon: "success" });
+      wx?.showToast?.({ title: "快递单号已提交", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "提交单号失败，请检查后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -645,29 +797,36 @@ Page({
       this.setData({ manualAddrMode: true, inlineError: "当前环境暂不支持微信地址簿，请在下方手动填写。" });
       return;
     }
-    this.setData({ inlineError: "" });
+    if (this.data.inlineError) this.setData({ inlineError: "" });
+    this._inNativePicker = true;
     try {
-      const chosen: any = await new Promise((resolve, reject) => {
-        wx.chooseAddress({ success: resolve, fail: reject });
+      const chosen = await chooseWeChatAddressNormalized({
+        province: this.data.province,
+        city: this.data.city,
+        district: this.data.district,
       });
+      if (this._unloaded) return;
       this.setData({
-        contactName: String(chosen.userName || "").trim(),
-        contactPhone: String(chosen.telNumber || "").replace(/\D+/g, "").slice(0, 11),
-        province: String(chosen.provinceName || this.data.province).trim(),
-        city: String(chosen.cityName || this.data.city).trim(),
-        district: String(chosen.countyName || this.data.district).trim(),
-        addrDetail: String(chosen.detailInfo || "").trim(),
+        contactName: chosen.contactName,
+        contactPhone: chosen.contactPhone,
+        province: chosen.province,
+        city: chosen.city,
+        district: chosen.district,
+        addrDetail: chosen.detail,
       });
       await this.onSaveOnboardAddress();
-    } catch {
-      // User cancelled picker
+    } catch (err: any) {
+      if (this._unloaded || isWeChatCancelError(err)) return;
+      this.setData({ inlineError: "未能读取微信地址，请检查微信授权或改用手动填写。" });
+    } finally {
+      this._inNativePicker = false;
     }
   },
 
   async onSaveOnboardAddress() {
     if (this._busy) return;
     const contactName = this.data.contactName.trim();
-    const contactPhone = this.data.contactPhone.replace(/\D+/g, "");
+    const contactPhone = normalizePhoneDigits(this.data.contactPhone);
     const detail = this.data.addrDetail.trim();
     if (contactName.length < 2) {
       this.setData({ inlineError: "请填写收件人姓名（至少 2 个字）" });
@@ -694,6 +853,7 @@ Page({
         detail,
         isDefault: true,
       });
+      if (this._unloaded) return;
       const summary = buildAddrSummary({
         contactName,
         contactPhone,
@@ -710,12 +870,13 @@ Page({
         addrSummaryLine: summary.addrSummaryLine,
         onboardStep: "contract",
       });
-      wx.showToast({ title: "地址已保存", icon: "success" });
+      wx?.showToast?.({ title: "地址已保存", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "地址保存失败，请检查后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
@@ -753,21 +914,23 @@ Page({
         contractVersion: this.data.contractVersion,
         dailyCapacityMin: this.data.dailyCapacityMin,
       });
+      if (this._unloaded) return;
       this.setData({ funnelStage: res.funnelStage || "approved" });
-      wx.showToast({ title: "开通成功，可以接单啦", icon: "success" });
+      wx?.showToast?.({ title: "开通成功，可以接单啦", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "确认失败，请稍后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
   onGoWorkbench() {
-    wx.switchTab({ url: "/pages/workbench/index" });
+    wx?.switchTab?.({ url: "/pages/workbench/index" });
   },
 
   onOpenBankCard() {
-    wx.navigateTo({ url: "/pages/bank-card/index" });
+    wx?.navigateTo?.({ url: "/pages/bank-card/index" });
   },
 });

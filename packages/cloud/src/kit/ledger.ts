@@ -80,8 +80,13 @@ export async function ensureWeaverAccount(
     version: 1,
     updatedAt: nowUtcMs,
   };
-  await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh);
-  return (await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id))!;
+  const ins = await db.insert(COLLECTIONS.WEAVER_ACCOUNTS, fresh);
+  if (ins.inserted) return fresh;
+  const existingAfter = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, id);
+  if (!existingAfter) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, `Concurrent creation conflict on weaver account ${userId}`);
+  }
+  return existingAfter;
 }
 
 async function applyWeaverAccountDeltas(
@@ -150,20 +155,38 @@ export async function postLedgerEntry(
 ): Promise<{ posted: boolean; alreadyExists: boolean }> {
   assertBalancedLines(entry.lines);
 
+  // Ensure payeeId is populated whenever all subAccountId lines refer to one payee (keeps idx_payeeId_createdAt complete)
+  let entryToInsert = entry;
+  if (!entry.payeeId) {
+    let singleSub: string | undefined;
+    let multiple = false;
+    for (const l of entry.lines) {
+      if (!l.subAccountId) continue;
+      if (singleSub === undefined) singleSub = l.subAccountId;
+      else if (singleSub !== l.subAccountId) {
+        multiple = true;
+        break;
+      }
+    }
+    if (singleSub && !multiple) {
+      entryToInsert = { ...entry, payeeId: singleSub };
+    }
+  }
+
   return db.transaction(async (tx) => {
-    const existing = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry._id);
+    const existing = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert._id);
     if (existing) {
       return { posted: false, alreadyExists: true };
     }
 
     if (!skipAccountDelta) {
-      await applyWeaverAccountDeltas(tx, entry.lines, entry.createdAt);
+      await applyWeaverAccountDeltas(tx, entryToInsert.lines, entryToInsert.createdAt);
     }
 
-    const ins = await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entry);
+    const ins = await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryToInsert);
     if (!ins.inserted) {
       // Throw inside transaction to roll back any account delta in case of external key collision
-      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `Duplicate ledger entry ${entry._id}`);
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `Duplicate ledger entry ${entryToInsert._id}`);
     }
     return { posted: true, alreadyExists: false };
   });
@@ -181,6 +204,7 @@ export async function accrueSettledPackage(
   params: {
     packageId: string;
     weaverId: string;
+    legalEntityId?: string;
     craftFeeFen: Fen;
     weaverShipShareFen?: Fen;
     yarnPoolAccrualFen: Fen;
@@ -226,6 +250,7 @@ export async function accrueSettledPackage(
     _id: ledgerKeyAccrue(params.packageId),
     eventType: "pkg_accrue",
     bizId: params.packageId,
+    ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}),
     payeeId: params.weaverId,
     lines,
     memo: `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
@@ -319,9 +344,10 @@ export async function recordWeaverDeposit(
   if (acc && acc.depositFen >= WEAVER_DEPOSIT_FEN) {
     return { posted: false, alreadyExists: true };
   }
-  const priorExits = await db.find<LedgerEntryDoc>(
+  const priorExits = await db.findWhere<LedgerEntryDoc>(
     COLLECTIONS.LEDGER_ENTRIES,
-    (e) => e.payeeId === userId && e.eventType === "deposit_out",
+    { bizId: userId, eventType: "deposit_out" },
+    (e) => e.payeeId === userId,
   );
   const cycle = priorExits.length + 1;
   return postLedgerEntry(db, {
@@ -352,9 +378,10 @@ export async function refundWeaverDeposit(
 ): Promise<{ posted: boolean; alreadyExists: boolean }> {
   let entryId = deterministicEntryId;
   if (!entryId) {
-    const priorOuts = await db.find<LedgerEntryDoc>(
+    const priorOuts = await db.findWhere<LedgerEntryDoc>(
       COLLECTIONS.LEDGER_ENTRIES,
-      (e) => e.payeeId === userId && e.eventType === "deposit_out",
+      { bizId: userId, eventType: "deposit_out" },
+      (e) => e.payeeId === userId,
     );
     const cycle = priorOuts.length + 1;
     entryId = ledgerKeyDepositOut(userId, cycle);
@@ -385,21 +412,37 @@ export async function refundWeaverDeposit(
   });
 }
 
+export interface WeaverAccountBalanceTriple {
+  yarnPoolBalanceFen: Fen;
+  payableBalanceFen: Fen;
+  depositFen: Fen;
+}
+
+export interface WeaverReconciliationResult {
+  ok: boolean;
+  snapshot: WeaverAccountBalanceTriple;
+  computed: WeaverAccountBalanceTriple;
+}
+
+export interface BatchReconciliationSummary {
+  ok: boolean;
+  reconciledWeavers: number;
+  mismatches: string[];
+  details: Record<string, WeaverReconciliationResult>;
+}
+
 /**
- * Full daily reconciliation check: verifies `weaverAccounts` matches exact sum of `ledgerEntries`.
+ * Single-weaver reconciliation check using indexed `payeeId` lookup (`idx_payeeId_createdAt`):
+ * verifies `weaverAccounts` matches exact sum of `ledgerEntries`.
  */
 export async function reconcileWeaverAccount(
   db: DbAdapter,
   userId: string,
-): Promise<{
-  ok: boolean;
-  snapshot: { yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen };
-  computed: { yarnPoolBalanceFen: Fen; payableBalanceFen: Fen; depositFen: Fen };
-}> {
-  const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId));
-  const entries = await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) =>
-    e.lines.some((l) => l.subAccountId === userId),
-  );
+): Promise<WeaverReconciliationResult> {
+  const [acc, entries] = await Promise.all([
+    db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(userId)),
+    db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { payeeId: userId }),
+  ]);
 
   let yarn = 0;
   let payable = 0;
@@ -414,12 +457,12 @@ export async function reconcileWeaverAccount(
     }
   }
 
-  const computed = {
+  const computed: WeaverAccountBalanceTriple = {
     yarnPoolBalanceFen: asFen(yarn),
     payableBalanceFen: asFen(payable),
     depositFen: asFen(deposit),
   };
-  const snapshot = {
+  const snapshot: WeaverAccountBalanceTriple = {
     yarnPoolBalanceFen: acc?.yarnPoolBalanceFen ?? ZERO_FEN,
     payableBalanceFen: acc?.payableBalanceFen ?? ZERO_FEN,
     depositFen: acc?.depositFen ?? ZERO_FEN,
@@ -431,4 +474,79 @@ export async function reconcileWeaverAccount(
     snapshot.depositFen === computed.depositFen;
 
   return { ok, snapshot, computed };
+}
+
+/**
+ * Single-pass O(L + W) full reconciliation across all weavers (replaces O(W * L) full-table scans):
+ * scans `ledgerEntries` once and `weaverAccounts` once, aggregating every `subAccountId` in memory.
+ */
+export async function reconcileAllWeaverAccounts(
+  db: DbAdapter,
+  weaverIds?: readonly string[],
+): Promise<BatchReconciliationSummary> {
+  const [allEntries, allAccounts] = await Promise.all([
+    db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true),
+    db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, () => true),
+  ]);
+
+  const computedMap = new Map<string, { yarn: number; payable: number; deposit: number }>();
+  for (const e of allEntries) {
+    for (const l of e.lines) {
+      const subId = l.subAccountId;
+      if (!subId) continue;
+      const netCredit = (l.creditFen as number) - (l.debitFen as number);
+      let rec = computedMap.get(subId);
+      if (!rec) {
+        rec = { yarn: 0, payable: 0, deposit: 0 };
+        computedMap.set(subId, rec);
+      }
+      if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) rec.yarn += netCredit;
+      else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) rec.payable += netCredit;
+      else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) rec.deposit += netCredit;
+    }
+  }
+
+  const accountMap = new Map<string, WeaverAccountDoc>();
+  for (const acc of allAccounts) {
+    accountMap.set(acc.userId, acc);
+  }
+
+  const targetSet = new Set<string>();
+  if (weaverIds) {
+    for (const id of weaverIds) targetSet.add(id);
+  } else {
+    for (const acc of allAccounts) targetSet.add(acc.userId);
+    for (const subId of computedMap.keys()) targetSet.add(subId);
+  }
+
+  const mismatches: string[] = [];
+  const details: Record<string, WeaverReconciliationResult> = {};
+
+  for (const userId of targetSet) {
+    const acc = accountMap.get(userId);
+    const agg = computedMap.get(userId);
+    const computed: WeaverAccountBalanceTriple = {
+      yarnPoolBalanceFen: asFen(agg?.yarn ?? 0),
+      payableBalanceFen: asFen(agg?.payable ?? 0),
+      depositFen: asFen(agg?.deposit ?? 0),
+    };
+    const snapshot: WeaverAccountBalanceTriple = {
+      yarnPoolBalanceFen: acc?.yarnPoolBalanceFen ?? ZERO_FEN,
+      payableBalanceFen: acc?.payableBalanceFen ?? ZERO_FEN,
+      depositFen: acc?.depositFen ?? ZERO_FEN,
+    };
+    const ok =
+      snapshot.yarnPoolBalanceFen === computed.yarnPoolBalanceFen &&
+      snapshot.payableBalanceFen === computed.payableBalanceFen &&
+      snapshot.depositFen === computed.depositFen;
+    details[userId] = { ok, snapshot, computed };
+    if (!ok) mismatches.push(userId);
+  }
+
+  return {
+    ok: mismatches.length === 0,
+    reconciledWeavers: targetSet.size,
+    mismatches,
+    details,
+  };
 }

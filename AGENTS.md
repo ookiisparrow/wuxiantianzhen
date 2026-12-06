@@ -5,7 +5,7 @@
 ## 1. 权威设计与业务范围
 
 - **唯一技术基准**：以 `docs/07-技术架构与全量Schema终稿.md` 为最高优先级技术规范。`archive/` 为只读历史存档，不得参考或修改。
-- **终端形态边界**：全平台仅包含织女端微信小程序 `packages/mp-weaver`、买家与志愿者端微信小程序 `packages/mp-buyer` 以及运营 Web 总控台 `packages/admin`，不构建原生 iOS 或 Android 客户端。
+- **终端形态边界**：全平台仅包含织女端微信小程序 `packages/mp-weaver`（内置审核人员隐藏入口）、买家端微信小程序 `packages/mp-buyer` 以及运营 Web 总控台 `packages/admin`，不构建原生 iOS 或 Android 客户端。
 - **主体迁移解耦**：阶段 0 与阶段 1 以个体户主体运行，后续迁移至有限公司。所有集合主键必须使用内部 ID，例如 `usr_<id>`、`ord_<id>`、`pkg_<id>`，严禁将微信 `openid` 作为集合主键或外键。
 
 ## 2. 结构化防错门禁表
@@ -19,7 +19,7 @@
 | 金额全链整数 `Fen`，先校验账户不透支再写不可变 `ledgerEntries`，纯工价与材料费及运费补贴分立科目 | `packages/shared/src/money.ts`, `packages/cloud/src/kit/ledger.ts` | `npm test` |
 | 状态流转只走 `transitionStatus()` CAS，单次副作用仅在 `moved === true` 时触发 | `packages/cloud/src/kit/transition.ts` | `npm test` |
 | 拦截小程序直调 `webhook.*` 与 `cron.*`，服务端核定运费补贴、招募大区与正整数数量 | `packages/cloud/src/main.ts`, `packages/cloud/src/runtime/router.ts`, `packages/cloud/src/__tests__/interrogate_regression.test.ts` | `npm test` |
-| 歌词式图解页保持屏幕常亮、轻触震动、防截屏且零音频焦点抢占；志愿者盲审采用约 2 秒隐形浏览防误触管控后快速点选打分（取消 8 秒生硬读秒锁） | `packages/admin/src/__tests__/adminAndClients.test.ts` | `npm test` |
+| 歌词式图解页保持屏幕常亮、轻触震动、防截屏且零音频焦点抢占；审核人员盲审采用约 2 秒隐形浏览防误触管控后三档快审（取消 8 秒生硬读秒锁） | `packages/admin/src/__tests__/adminAndClients.test.ts` | `npm test` |
 | 运营总控台六大工作区与 `wxtz-api` 真实 HTTP 联调取证 | `.agents/skills/verify-wxtz/SKILL.md` | `node .agents/skills/verify-wxtz/scripts/control-wxtz.mjs` |
 
 ## 3. 本机运行环境

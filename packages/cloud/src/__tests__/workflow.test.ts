@@ -17,18 +17,17 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
-  activateFanVolunteerAfterExam,
   adminArbitratePhotoReview,
   bagStickerId,
-  castVolunteerVote,
   commitDouyinImport,
   confirmSettlementBatchPaid,
   confirmYarnClaimReceived,
   createSettlementBatchAndExportBankCsv,
   dispatchPoolTick,
   exportSupplierCsvAndMarkDispatched,
-  getBlindReviewCardForVolunteer,
+  getBlindReviewCardForReviewer,
   getHeadPatternForWeaver,
+  listReviewerHistory,
   loginOrMergeUser,
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
@@ -43,10 +42,12 @@ import {
   signContractAndApproveWeaver,
   submitFinishedWork,
   submitFunnelEntryStep1,
+  submitReviewerDecision,
   submitWeeklyYarnClaim,
   sweepOffersAndStalledPackages,
   sweepPhotoReviewSla,
   sweepSettleEligiblePackages,
+  upsertReviewerAccount,
   checkProductSellability,
   createMpBuyerOrder,
   handleWxPaySuccessWebhook,
@@ -116,7 +117,7 @@ async function seedCatalogAndStyle(db: InMemoryDb): Promise<void> {
     craftFeeFen: asFen(2800), // pure labor ¥28.00
     weaverShipShareFen: asFen(300), // ¥3.00 fixed share
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,
@@ -193,9 +194,10 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
     (u) => ({
       ...u,
       pool: "live",
+      doudianAddrSyncState: "synced",
       realName: "林织女",
       bankCardEncrypted: "6222021234567890",
-      doudianAddressAlias: "W0001-林织女",
+      doudianAddressAlias: "D1-W0001-林织女",
     }),
   );
   const addrDoc: AddressDoc = {
@@ -318,7 +320,7 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
     /head-of-queue/,
   );
 
-  // 5. Submit 2-angle scale-card photos for pkg1 -> 2 fan volunteers pass 5-question exam & vote -> 2h SLA fast-pass!
+  // 5. Submit 2-angle scale-card photos for pkg1 -> single platform reviewer blind decision -> awaiting_seal!
   const sub = await submitFinishedWork(db, {
     packageId: pkg1._id,
     weaverId: approvedWeaver._id,
@@ -328,7 +330,7 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
   });
   assert.equal(sub.nextStatus, "photo_review");
 
-  // Once pkg1 enters photo_review, pkg2 immediately promotes to queueSeq=1 so weaver does not wait idle for 2h review
+  // Once pkg1 enters photo_review, pkg2 immediately promotes to queueSeq=1 so weaver does not wait idle for review
   const earlyPkg2Pat = await getHeadPatternForWeaver(db, {
     packageId: pkg2._id,
     weaverId: approvedWeaver._id,
@@ -336,30 +338,47 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV import -> di
   });
   assert.equal(earlyPkg2Pat.pattern._id, "pat_sasa_01");
 
-  const fullAnswers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
-  for (const [idx, phone] of ["15000000001", "15000000002"].entries()) {
-    const fan = (await loginOrMergeUser(db, { app: "mp-buyer", openid: `oid_fan_${idx}`, phone })).user;
-    await activateFanVolunteerAfterExam(db, { userId: fan._id, answers: fullAnswers });
-    const blindCard = await getBlindReviewCardForVolunteer(db, sub.reviewId!, fan._id);
-    assert.equal("weaverId" in blindCard, false);
+  const reviewer = await upsertReviewerAccount(db, {
+    username: "rev_wf_01",
+    displayName: "流程审照员",
+    password: "password123",
+    nowUtcMs: dispatchAt,
+  });
+  const blindCard = await getBlindReviewCardForReviewer(db, {
+    reviewId: sub.reviewId!,
+    reviewerId: reviewer._id,
+  });
+  assert.equal("weaverId" in blindCard, false);
+  assert.equal(blindCard.skuName, "天真宝宝·sasa挂件");
 
-    // Dwell < 2s must be rejected
-    await assert.rejects(
-      () => castVolunteerVote(db, { reviewId: sub.reviewId!, volunteerUserId: fan._id, score: 5, dwellMs: 1200 }),
-      /2 秒/,
-    );
-    await castVolunteerVote(db, {
-      reviewId: sub.reviewId!,
-      volunteerUserId: fan._id,
-      score: 5,
-      dwellMs: 2500,
-      nowUtcMs: dispatchAt + HOUR_MS + 10000,
-    });
-  }
+  // Dwell < 2s must be rejected
+  await assert.rejects(
+    () =>
+      submitReviewerDecision(db, {
+        reviewId: sub.reviewId!,
+        reviewerId: reviewer._id,
+        verdict: "exquisite",
+        dwellMs: 1200,
+      }),
+    /2 秒/,
+  );
 
-  // 2 hours later, only 2 votes collected (both 5/5) -> SLA fast-pass auto-approves!
-  const slaRes = await sweepPhotoReviewSla(db, dispatchAt + 3 * HOUR_MS + 1000);
-  assert.equal(slaRes.autoApproved, 1);
+  const decision = await submitReviewerDecision(db, {
+    reviewId: sub.reviewId!,
+    reviewerId: reviewer._id,
+    verdict: "exquisite",
+    dwellMs: 2500,
+    nowUtcMs: dispatchAt + HOUR_MS + 10000,
+  });
+  assert.equal(decision.reviewStatus, "approved");
+
+  const hist = await listReviewerHistory(db, {
+    reviewerId: reviewer._id,
+    nowUtcMs: dispatchAt + HOUR_MS + 11000,
+  });
+  assert.equal(hist.decisions.length, 1);
+  assert.equal(hist.stats.exquisiteCount, 1);
+  assert.equal(hist.stats.todayDone, 1);
 
   // 6. Weaver binds BAG001 + seal photo -> pkg1 enters ready_to_ship AND pkg2 automatically promotes to queueSeq=1!
   const sealRes = await sealAndSubmitShipment(db, {
@@ -474,6 +493,7 @@ test("Ready-stock reuse jumps offered -> awaiting_seal without deducting yarn, a
     (u) => ({
       ...u,
       pool: "live",
+      doudianAddrSyncState: "synced",
       funnelStage: "approved",
       acceptingOrders: true,
       dailyCapacityMin: 300,

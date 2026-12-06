@@ -117,13 +117,17 @@
   flex-shrink: 0;
 }
 
+.entries-scroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  margin-bottom: 12rpx;
+}
+
 .cell-group {
   background: #ffffff;
   border: 2rpx solid rgba(17, 24, 39, 0.08);
   border-radius: 24rpx;
   overflow: hidden;
-  margin-bottom: 12rpx;
-  flex-shrink: 0;
 }
 
 .cell-row {
@@ -178,16 +182,28 @@
   color: #177245;
 }
 
+.utility-group {
+  width: 100%;
+  margin-top: auto;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .utility-link {
   width: 100%;
-  padding: 16rpx 8rpx;
+  padding: 12rpx 8rpx;
   min-height: 88rpx;
-  margin-top: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16rpx;
   flex-shrink: 0;
+  border-top: 2rpx solid rgba(17, 24, 39, 0.08);
+}
+
+.utility-link:first-child {
+  border-top: none;
 }
 
 .util-act {

@@ -11,8 +11,9 @@ This directory is the maintained source for verifying user-facing and operator-f
   - Styles & Products: `TZ-SASA-01` (90 min, `prod_sasa_ready` + `prod_sasa_mto`) and `TZ-PAPA-01` (110 min, `prod_papa_mto`).
   - Active weavers: `usr_w_live_01` (`oid_w_live_01`, `WV-JZH-001`, `live` pool, 2 units `TZ-SASA-01` ready stock, ¥28.00 net payable accrued, confirmed `2026W48` yarn claim, head-of-queue `pkg_making_demo_01`, bags `BAG-DEV-001..003`) and `usr_w_mp_02` (`oid_w_mp_02`, `WV-JZH-002`, `mp` pool, 1 unit ready stock, bag `BAG-DEV-004`). Both bank cards are AES-256-GCM encrypted.
   - Buyer: `usr_b_demo_01` (`oid_b_demo_01`, phone `13955556666`).
+  - Staff reviewer: `rev_01` / `123456` (`revacc_rev_01`, `status: "active"`, authenticated through `mp-weaver` `reviewer.login`).
   - Funnel candidate: `usr_hz_candidate_01` (`oid_w_cand_01`) at `pending_contract` (ready for Step 4 zero-deposit contract signing approval as `WV-JZH-018`).
-  - Operational queue: `pkg_ready_seed_01` (`ready_to_ship`), `pkg_hold_seed_01` (`manual_hold`), `rev_sla_seed_01` (`needs_admin` for `pkg_review_seed_01`), and `rev_vol_demo_01` (`pending` volunteer review for `pkg_vol_demo_01`).
+  - Operational queue: `pkg_ready_seed_01` (`ready_to_ship`), `pkg_hold_seed_01` (`manual_hold`), `rev_sla_seed_01` (`needs_admin` for `pkg_review_seed_01`), and `rev_demo_01` (`pending` staff review for `pkg_rev_demo_01`).
 - In `ego-browser`, always fill `#endpointInput` and `#jwtInput` first and confirm `#modeBadge` reads `已连 CloudBase 生产接口`. Never verify backend behavior while `#modeBadge` reads `本地交互沙盒模式`.
 
 ## Driving conventions
@@ -45,4 +46,4 @@ Each feature file starts with an H1 title and one paragraph describing user-visi
 - [Shipping overview, 10s arbitration, and funnel approval](./funnel-and-arbitration.md) covers Workspaces ③ (`ws-ship`) and ④ (`ws-funnel`) live overview rendering, 2h SLA photo arbitration, and zero-deposit contract weaver activation.
 - [Weekly JZH yarn CSV and 14-day bank payout](./yarn-and-payout-csv.md) covers Workspaces ⑤ (`ws-yarn`) and ⑥ (`ws-payout`) supplier CSV download, corporate bank payout batch export, and remittance confirmation.
 - [Mini-Program to cloud full lifecycle](./mp-and-cloud-lifecycle.md) covers `mp-buyer` order & ready-stock lock, `webhook.wxpay`, `cron.dispatchTick`, `mp-weaver` offer acceptance & seal, and `cron.dailySettleAndReconcile` zero-diff ledger check.
-- [2-photo shipment QC, ~2s volunteer blind review, and silent capacity gate](./photo-qc-and-volunteer-review.md) covers `weaver.submitFinishedWork` (2 photos), server-graded `volunteer.passExam` + weaver exclusion, ~2s `volunteer.vote`, and national silent reserve / `wait_capacity` release.
+- [2-photo shipment QC, staff reviewer blind desk, and silent capacity gate](./photo-qc-and-reviewer.md) covers `weaver.submitFinishedWork` (2 photos), `mp-weaver` `reviewer.*` blind decisions (`rev_01` / `123456`, 2s dwell guard, 3-tier verdicts, self-review block, `mp-buyer` `FORBIDDEN`), retired legacy route `NOT_FOUND` checks, and national silent reserve / `wait_capacity` release.

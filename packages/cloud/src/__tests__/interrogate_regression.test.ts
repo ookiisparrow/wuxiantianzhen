@@ -24,7 +24,6 @@ import {
   type StyleDoc,
   type StyleEnrollmentDoc,
   type UserDoc,
-  type VolunteerDoc,
   type WeaverStockDoc,
   type YarnCatalogDoc,
 } from "@wxtz/shared";
@@ -32,10 +31,8 @@ import {
   InMemoryDb,
   WxCloudDbAdapter,
   accrueSettledPackage,
-  activateFanVolunteerAfterExam,
   bagStickerId,
   cancelWeeklyYarnClaim,
-  castVolunteerVote,
   checkProductSellability,
   commitDouyinImport,
   confirmSettlementBatchPaid,
@@ -47,6 +44,7 @@ import {
   dispatchCloudAction,
   dispatchPoolTick,
   exportSupplierCsvAndMarkDispatched,
+  getBlindReviewCardForReviewer,
   getHeadPatternForWeaver,
   handleWxPaySuccessWebhook,
   loginOrMergeUser,
@@ -64,12 +62,13 @@ import {
   signAdminJwt,
   styleEnrollmentId,
   submitFinishedWork,
+  submitReviewerDecision,
   submitWeeklyYarnClaim,
   sweepOffersAndStalledPackages,
   sweepPhotoReviewSla,
   sweepSettleEligiblePackages,
+  upsertReviewerAccount,
   verifyAdminJwt,
-  volunteerId,
   weaverStockId,
   type WxCloudCollection,
   type WxCloudDatabase,
@@ -114,7 +113,7 @@ async function seedBaseCatalog(db: InMemoryDb, t0: number): Promise<void> {
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,
@@ -618,6 +617,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   await db.put<UserDoc>(COLLECTIONS.USERS, {
     ...w1,
     pool: "live",
+    doudianAddrSyncState: "synced",
     regionCode: "jzh",
     cityQuotaKey: "浙江省-杭州市",
     funnelStage: "approved",
@@ -628,6 +628,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   await db.put<UserDoc>(COLLECTIONS.USERS, {
     ...w2,
     pool: "live",
+    doudianAddrSyncState: "synced",
     regionCode: "jzh",
     cityQuotaKey: "浙江省-宁波市",
     funnelStage: "approved",
@@ -830,7 +831,7 @@ test("R11-R14: Material-pack claim receipt, cross-style time capacity slicing, d
   assert.equal(headPat.patterns.length, 1);
 });
 
-test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoidance/funnel gate, and WxCloudDbAdapter >1000 pagination", async () => {
+test("R15-R17: Douyin partial-merge & ready_to_ship refunds, reviewer SLA/self-review/funnel gate, and WxCloudDbAdapter >1000 pagination", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 27, 1, 0, 0);
@@ -865,7 +866,7 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
   assert.equal(kept.length, 1);
   assert.equal(kept[0]!.itemsSnapshot[0]!.qty, 1);
 
-  // R16: Funnel Step 1 blocks non-JZH client spoof, creates funnel_portfolio review for JZH, blocks self-unlock until approved, and enforces volunteer SLA/avoidance
+  // R16: Funnel Step 1 blocks non-JZH client spoof, creates funnel_portfolio review for JZH, blocks self-unlock until approved, and enforces reviewer SLA/self-review isolation
   const scLogin = await dispatchCloudAction(
     { db, ports, app: "mp-weaver", openid: "oid_sc", adminJwtSecret: SECRET, nowUtcMs: t0 },
     "auth.login",
@@ -920,50 +921,39 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
   );
   assert.equal(okUnlock.ok, true);
 
-  // Volunteer 0%-accuracy / revoked blocked from 2h SLA fast-pass + recentWeaverIds/dailyLimit enforced
-  const fan = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_fan_r16", phone: "15100001600", nowUtcMs: t0 })).user;
-  const fullAnswers = { q1: "B", q2: "A", q3: "A", q4: "B", q5: "A" };
-  await activateFanVolunteerAfterExam(db, { userId: fan._id, answers: fullAnswers, nowUtcMs: t0 });
+  // Reviewer self-review isolation, disabled account block, duplicate decision conflict, and 2h SLA escalation to needs_admin
+  const scUserId = (scLogin as any).data.user._id as string;
+  const boundRev = await upsertReviewerAccount(db, {
+    username: "rev_r16_bound",
+    displayName: "绑定审照员",
+    password: "password123",
+    boundUserId: scUserId,
+    nowUtcMs: t0,
+  });
+  const disabledRev = await upsertReviewerAccount(db, {
+    username: "rev_r16_disabled",
+    displayName: "停用审照员",
+    password: "password123",
+    status: "disabled",
+    nowUtcMs: t0,
+  });
+
   await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
     _id: "rev_r16",
     scene: "shipment_qc",
     targetId: "pkg_dummy",
-    weaverId: (scLogin as any).data.user._id,
+    weaverId: scUserId,
     photoFileIds: ["f1", "f3"],
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
-    requiredVotes: 5,
+    requiredVotes: 1,
     slaDeadlineAt: t0 + 2 * HOUR_MS,
     voteCount: 0,
     status: "pending",
     version: 1,
     createdAt: t0,
   });
-  await db.atomicUpdate<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(fan._id), () => true, (v) => ({
-    ...v,
-    calibrationTotal: 20,
-    calibrationCorrect: 0,
-    dailyLimit: 1,
-  }));
-  await castVolunteerVote(db, {
-    reviewId: "rev_r16",
-    volunteerUserId: fan._id,
-    score: 5,
-    dwellMs: 2500,
-    nowUtcMs: t0 + 100,
-  });
-  await assert.rejects(
-    () =>
-      castVolunteerVote(db, {
-        reviewId: "rev_r16",
-        volunteerUserId: fan._id,
-        score: 5,
-        dwellMs: 2500,
-        nowUtcMs: t0 + 200,
-      }),
-    (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
-  );
   await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
     _id: "rev_r16_other_weaver",
     scene: "shipment_qc",
@@ -973,40 +963,45 @@ test("R15-R17: Douyin partial-merge & ready_to_ship refunds, volunteer SLA/avoid
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
-    requiredVotes: 5,
+    requiredVotes: 1,
     slaDeadlineAt: t0 + 2 * HOUR_MS,
     voteCount: 0,
     status: "pending",
     version: 1,
     createdAt: t0,
   });
+
+  // Self-review blocked via boundUserId
+  await assert.rejects(
+    () => getBlindReviewCardForReviewer(db, { reviewId: "rev_r16", reviewerId: boundRev._id }),
+    (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
+  );
   await assert.rejects(
     () =>
-      castVolunteerVote(db, {
-        reviewId: "rev_r16_other_weaver",
-        volunteerUserId: fan._id,
-        score: 5,
+      submitReviewerDecision(db, {
+        reviewId: "rev_r16",
+        reviewerId: boundRev._id,
+        verdict: "pass",
         dwellMs: 2500,
-        nowUtcMs: t0 + 250,
+        nowUtcMs: t0 + 100,
       }),
     (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
   );
 
-  // Add second 0%-accuracy volunteer vote and verify 2h SLA escalates to needs_admin rather than auto-approving
-  const fan2 = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_fan2_r16", phone: "15100001609", nowUtcMs: t0 })).user;
-  await activateFanVolunteerAfterExam(db, { userId: fan2._id, answers: fullAnswers, nowUtcMs: t0 });
-  await db.atomicUpdate<VolunteerDoc>(COLLECTIONS.VOLUNTEERS, volunteerId(fan2._id), () => true, (v) => ({
-    ...v,
-    calibrationTotal: 20,
-    calibrationCorrect: 0,
-  }));
-  await castVolunteerVote(db, {
-    reviewId: "rev_r16",
-    volunteerUserId: fan2._id,
-    score: 5,
-    dwellMs: 2500,
-    nowUtcMs: t0 + 300,
-  });
+  // Disabled reviewer blocked
+  await assert.rejects(
+    () =>
+      submitReviewerDecision(db, {
+        reviewId: "rev_r16_other_weaver",
+        reviewerId: disabledRev._id,
+        verdict: "pass",
+        dwellMs: 2500,
+        nowUtcMs: t0 + 150,
+      }),
+    (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
+  );
+
+  // 2h SLA sweep escalates ALL overdue pending reviews to needs_admin (never auto-approves)
   const sla = await sweepPhotoReviewSla(db, t0 + 2 * HOUR_MS + 1000);
   assert.equal(sla.autoApproved, 0);
   // rev_r16 + rev_r16_other_weaver + rev_portfolio of scLogin (silently admitted to reserve pool)

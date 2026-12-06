@@ -1,10 +1,13 @@
-import { callWeaverCloud, fenToYuanText } from "../../utils/cloud";
+import { callWeaverCloud, fetchWeaverDashboard, fenToYuanText } from "../../utils/cloud";
 
-declare const wx: any;
-declare function Page(opts: Record<string, any>): void;
+const BANK_CARD_REGEX = /^\d{16,19}$/;
+
+function normalizeBankCardNo(raw: string): string {
+  return String(raw || "").replace(/[\s-]+/g, "");
+}
 
 function guessBankByPrefix(cardNo: string): { bankName: string; hint: string } {
-  const s = cardNo.replace(/\s+/g, "");
+  const s = normalizeBankCardNo(cardNo);
   if (s.length < 4) return { bankName: "", hint: "" };
   if (s.startsWith("6214") || s.startsWith("6225")) return { bankName: "招商银行", hint: "招商银行储蓄卡" };
   if (s.startsWith("6222") || s.startsWith("6212")) return { bankName: "中国工商银行", hint: "中国工商银行储蓄卡" };
@@ -12,11 +15,14 @@ function guessBankByPrefix(cardNo: string): { bankName: string; hint: string } {
   if (s.startsWith("6228")) return { bankName: "中国农业银行", hint: "中国农业银行储蓄卡" };
   if (s.startsWith("6216")) return { bankName: "中国银行", hint: "中国银行储蓄卡" };
   if (s.startsWith("6221") || s.startsWith("6210")) return { bankName: "中国邮政储蓄银行", hint: "中国邮政储蓄银行卡" };
-  return s.length >= 12 ? { bankName: "银联储蓄卡", hint: "已识别银联储蓄卡" } : { bankName: "", hint: "" };
+  return s.length >= 16 ? { bankName: "银联储蓄卡", hint: "已识别银联储蓄卡" } : { bankName: "", hint: "" };
 }
 
 Page({
   _busy: false,
+  _unloaded: false,
+  _reqSeq: 0,
+  _navTimer: null as ReturnType<typeof setTimeout> | null,
 
   data: {
     submitting: false,
@@ -31,18 +37,33 @@ Page({
     inlineError: "",
   },
 
-  onShow() {
-    this.loadBankContext();
+  onLoad() {
+    this._unloaded = false;
   },
 
-  async loadBankContext() {
+  onShow() {
+    this._unloaded = false;
+    void this.loadBankContext({ useCache: true });
+  },
+
+  onUnload() {
+    this._unloaded = true;
+    if (this._navTimer) {
+      clearTimeout(this._navTimer);
+      this._navTimer = null;
+    }
+  },
+
+  async loadBankContext(opts: { useCache?: boolean } = {}) {
+    const seq = ++this._reqSeq;
     try {
-      const data = await callWeaverCloud("weaver.dashboard");
+      const data = await fetchWeaverDashboard({ useCache: Boolean(opts.useCache), silent: true });
+      if (this._unloaded || seq !== this._reqSeq) return;
       const user = data?.user || {};
       const addr = data?.defaultAddress || null;
       const payableFen = Number(data?.account?.payableBalanceFen || 0);
       const suggestedName = this.data.realName || user.realName || addr?.contactName || "";
-      const ready = suggestedName.trim().length >= 2 && /^\d{12,19}$/.test(this.data.bankCardNo);
+      const ready = suggestedName.trim().length >= 2 && BANK_CARD_REGEX.test(this.data.bankCardNo);
       this.setData({
         realName: suggestedName,
         payableFen,
@@ -58,45 +79,47 @@ Page({
   onFieldInput(e: any) {
     const field = e.currentTarget?.dataset?.field;
     const val = String(e.detail?.value || "");
+    const patch: Record<string, any> = {};
     let realName = this.data.realName;
-    let bankName = this.data.bankName;
-    let bankHint = this.data.bankHint;
     let bankCardNo = this.data.bankCardNo;
 
     if (field === "realName") {
       realName = val;
-    } else if (field === "bankName") {
-      bankName = val;
+      patch.realName = val;
     } else if (field === "bankCardNo") {
-      bankCardNo = val.replace(/\s+/g, "");
+      bankCardNo = normalizeBankCardNo(val);
+      patch.bankCardNo = bankCardNo;
       const guessed = guessBankByPrefix(bankCardNo);
-      if (guessed.bankName) bankName = guessed.bankName;
-      bankHint = guessed.hint;
+      if (guessed.bankName && guessed.bankName !== this.data.bankName) {
+        patch.bankName = guessed.bankName;
+      } else if (!guessed.bankName && this.data.bankName) {
+        patch.bankName = "";
+      }
+      if (guessed.hint !== this.data.bankHint) {
+        patch.bankHint = guessed.hint;
+      }
+    } else {
+      return;
     }
 
-    const ready = realName.trim().length >= 2 && /^\d{12,19}$/.test(bankCardNo);
-    this.setData({
-      realName,
-      bankName,
-      bankHint,
-      bankCardNo,
-      ready,
-      inlineError: "",
-    });
+    const ready = realName.trim().length >= 2 && BANK_CARD_REGEX.test(bankCardNo);
+    if (ready !== this.data.ready) patch.ready = ready;
+    if (this.data.inlineError) patch.inlineError = "";
+    this.setData(patch);
   },
 
   async onSaveBankCard() {
     if (this._busy) return;
     const realName = this.data.realName.trim();
-    const bankCardNo = this.data.bankCardNo.replace(/\s+/g, "");
+    const bankCardNo = normalizeBankCardNo(this.data.bankCardNo);
     const bankName = this.data.bankName.trim() || guessBankByPrefix(bankCardNo).bankName || "银联储蓄卡";
 
     if (realName.length < 2) {
       this.setData({ inlineError: "请填写持卡人本人的真实姓名" });
       return;
     }
-    if (!/^\d{12,19}$/.test(bankCardNo)) {
-      this.setData({ inlineError: "请填写完整的储蓄卡卡号（12 到 19 位数字）" });
+    if (!BANK_CARD_REGEX.test(bankCardNo)) {
+      this.setData({ inlineError: "请填写完整的储蓄卡卡号（16 到 19 位数字）" });
       return;
     }
 
@@ -108,17 +131,24 @@ Page({
         bankName,
         bankCardNo,
       });
-      wx.showToast({ title: "收款银行卡已保存", icon: "success" });
+      if (this._unloaded) return;
+      wx?.showToast?.({ title: "收款银行卡已保存", icon: "success" });
       if (typeof wx.navigateBack === "function") {
         const navBack = wx.navigateBack;
-        const t = setTimeout(() => navBack(), 600);
+        if (this._navTimer) clearTimeout(this._navTimer);
+        const t = setTimeout(() => {
+          this._navTimer = null;
+          if (!this._unloaded) navBack();
+        }, 600);
         if (typeof (t as any)?.unref === "function") (t as any).unref();
+        this._navTimer = t;
       }
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "保存失败，请核对卡号后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 });

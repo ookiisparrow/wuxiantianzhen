@@ -67,14 +67,6 @@ button::after {
   color: rgba(17, 24, 39, 0.64);
 }
 
-.t-hero {
-  font-size: 68rpx;
-  line-height: 1.05;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: rgba(17, 24, 39, 0.92);
-}
-
 .t-body {
   font-size: 34rpx;
   line-height: 1.45;
@@ -202,20 +194,6 @@ button.btn-outline:not([size="mini"]),
   justify-content: center;
   gap: 12rpx;
   text-align: center;
-}
-
-.btn-ghost {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 88rpx;
-  padding: 0 28rpx;
-  background: #f5f6f8;
-  color: rgba(17, 24, 39, 0.64);
-  border: 2rpx solid rgba(17, 24, 39, 0.16);
-  border-radius: 20rpx;
-  font-size: 28rpx;
-  font-weight: 500;
 }
 
 .v10-link-btn,
@@ -536,7 +514,11 @@ button.btn-outline:not([size="mini"]),
   flex-shrink: 0;
 }
 
-.tap-hover {
-  opacity: 0.86;
-  transform: scale(0.98);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }

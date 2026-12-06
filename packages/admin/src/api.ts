@@ -23,6 +23,7 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
       },
       body: JSON.stringify({
         action,
@@ -30,7 +31,20 @@ export function createAdminApiClient(opts: AdminClientOptions) {
         payload,
       }),
     });
-    const body = (await res.json()) as { ok: boolean; data?: T; code?: string; message?: string };
+    let body: { ok?: boolean; data?: T; code?: string; message?: string };
+    if (typeof res.text === "function") {
+      const raw = await res.text();
+      try {
+        body = raw ? (JSON.parse(raw) as { ok?: boolean; data?: T; code?: string; message?: string }) : {};
+      } catch {
+        throw new Error(`[HTTP_${res.status ?? "ERROR"}] 后台返回非 JSON 响应：${raw.slice(0, 160)}`);
+      }
+    } else {
+      body = (await res.json()) as { ok?: boolean; data?: T; code?: string; message?: string };
+    }
+    if (res.ok === false && !body?.code) {
+      throw new Error(`[HTTP_${res.status}] ${body?.message ?? "后台请求失败"}`);
+    }
     if (!body.ok) {
       throw new Error(`[${body.code ?? "ERROR"}] ${body.message ?? "后台请求失败"}`);
     }
@@ -39,6 +53,11 @@ export function createAdminApiClient(opts: AdminClientOptions) {
 
   return {
     invoke,
+    login: (passcode: string, operatorId?: string) =>
+      invoke<{ token: string; expiresAt: number; sub: string }>("admin.login", {
+        passcode,
+        ...(operatorId ? { operatorId } : {}),
+      }),
     getOverview: () => invoke("admin.overview"),
     getLiveSafeStockPlan: (params: { horizonDays?: number; shareWeights?: Record<string, number> }) =>
       invoke<Record<string, SafeStockEntry>>("admin.liveSafeStockPlan", params),
@@ -51,10 +70,19 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       orderRows: unknown[];
       refundRows?: unknown[];
       confirmZeroRefundsToday?: boolean;
+      doudianShopId?: string;
       dispatchableAtMs?: number;
     }) => invoke("admin.commitDouyinCsv", params),
     arbitratePhotoReview: (params: { reviewId: string; approve: boolean }) =>
       invoke("admin.arbitratePhotoReview", params),
+    upsertReviewer: (params: {
+      username: string;
+      displayName: string;
+      password?: string;
+      status?: "active" | "disabled";
+      boundUserId?: string;
+    }) => invoke("admin.upsertReviewer", params),
+    listReviewers: () => invoke("admin.listReviewers"),
     funnelPassPortfolio: (params: { userId: string; examSampleCode?: string }) =>
       invoke("admin.funnelPassPortfolio", params),
     funnelPassTrialPhotos: (params: { userId: string }) =>
@@ -96,14 +124,44 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       claimRefNo?: string;
       writeOff?: boolean;
     }) => invoke("admin.recordCourierClaimRecovery", params),
-    promoteWeaverPool: (params: { userId: string; pool: "mp" | "live" }) =>
+    promoteWeaverPool: (params: { userId: string; pool: "mp" | "live"; doudianShopId?: string }) =>
       invoke("admin.promoteWeaverPool", params),
+    syncWeaverDoudianAddress: (params: {
+      userId: string;
+      state: "pending_sync" | "synced" | "dirty_addr_changed" | "cold_evicted" | "retired";
+      doudianShopId?: string;
+      fallbackCarrierTag?: string;
+    }) => invoke("admin.syncWeaverDoudianAddress", params),
+    listDoudianDispatchQueue: (params: { doudianShopId?: string } = {}) =>
+      invoke("admin.listDoudianDispatchQueue", params),
     exportSupplierYarnCsv: (weekKey: string) => invoke("admin.exportSupplierYarnCsv", { weekKey }),
     exportBankPayoutCsv: () => invoke("admin.exportBankPayoutCsv"),
     confirmBankPayoutPaid: (batchId: string) => invoke("admin.confirmBankPayoutPaid", { batchId }),
     importDouyinLogistics: (params: {
-      rows: Array<{ externalOrderId: string; trackingNo?: string; carrierCode?: string; signedAtMs?: number }>;
+      rows: Array<{
+        externalOrderId: string;
+        trackingNo?: string;
+        carrierCode?: string;
+        pickedUpAtMs?: number;
+        signedAtMs?: number;
+        anomalyTypes?: string[];
+        shippingCostFen?: number;
+      }>;
     }) => invoke("admin.importDouyinLogistics", params),
+    reconcileDouyinShippingBills: (params: {
+      bills: Array<{ trackingNo: string; totalCostFen: number }>;
+    }) => invoke("admin.reconcileDouyinShippingBills", params),
+    lookupOrderFulfillmentCard: (params: { externalOrderId: string }) =>
+      invoke("admin.lookupOrderFulfillmentCard", params),
+    reportDoudianAnomalies: (params: {
+      items: Array<{
+        externalOrderId: string;
+        trackingNo?: string;
+        carrierCode?: string;
+        anomalyTypes: string[];
+        anomalyDesc?: string;
+      }>;
+    }) => invoke("admin.reportDoudianAnomalies", params),
     upsertYarn: (params: Record<string, unknown>) => invoke("admin.upsertYarn", params),
     upsertPatternModule: (params: Record<string, unknown>) => invoke("admin.upsertPatternModule", params),
     upsertPattern: (params: Record<string, unknown>) => invoke("admin.upsertPattern", params),

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const ROOT = process.cwd();
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ASSETS_DIR = path.join(ROOT, "packages/mp-weaver/assets");
-const EGO_BROWSER = "/Users/sparrow/.local/bin/ego-browser";
+const EGO_BROWSER = process.env.EGO_BROWSER || path.join(os.homedir(), ".local/bin/ego-browser");
 
 const WECHAT_TABBAR_ICON_PX = 81;
 const PHOTO_GUIDE_W = 320;

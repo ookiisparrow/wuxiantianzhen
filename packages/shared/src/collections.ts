@@ -1,13 +1,13 @@
 /**
  * Single source of truth for all CloudBase collection names.
- * Mirrors docs/07 §3 (25 core collections + 4 system collections).
+ * Mirrors docs/07 §3 (26 core collections + 4 system collections = 30 total).
  */
 const BASE_COLLECTIONS = {
-  // 3.1 账号、地址、准入漏斗与志愿者 (4)
+  // 3.1 账号、地址、准入漏斗与审核员 (4)
   USERS: "users",
   ADDRESSES: "addresses",
   RECRUIT_FUNNEL: "recruitFunnel",
-  VOLUNTEERS: "volunteers",
+  REVIEWERS: "reviewers",
 
   // 3.2 款式、商品、图解、可拼装部件与余货 (5)
   STYLES: "styles",
@@ -22,7 +22,7 @@ const BASE_COLLECTIONS = {
   EXTERNAL_ORDER_INDEX: "externalOrderIndex",
   DISPATCH_OFFERS: "dispatchOffers",
   PHOTO_REVIEWS: "photoReviews",
-  VOLUNTEER_VOTES: "volunteerVotes",
+  REVIEW_DECISIONS: "reviewDecisions",
   SHIPMENTS: "shipments",
 
   // 3.4 支付、退款与工单 (3)

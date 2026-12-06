@@ -25,21 +25,29 @@
   </view>
 
   <text class="sec-kicker">最近收入明细</text>
-  <view class="cell-group">
-    <view class="cell-row" wx:for="{{entries}}" wx:key="packageId">
-      <view class="cell-left">
-        <text class="cell-title">{{item.title}} · {{item.qty}} 件</text>
-        <text class="cell-sub">{{item.subText}}</text>
+  <scroll-view class="entries-scroll" scroll-y="{{true}}">
+    <view class="cell-group">
+      <view class="cell-row" wx:for="{{entries}}" wx:key="packageId">
+        <view class="cell-left">
+          <text class="cell-title">{{item.title}} · {{item.qty}} 件</text>
+          <text class="cell-sub">{{item.subText}}</text>
+        </view>
+        <text class="cell-val {{item.valClass}}">+¥{{item.craftYuanShort}}</text>
       </view>
-      <text class="cell-val {{item.valClass}}">+¥{{item.craftYuanShort}}</text>
+      <view class="cell-row" wx:if="{{entries.length === 0}}">
+        <text class="t-desc">寄出第 1 单并由买家签收满 7 天后，手工费会自动计入待打款。</text>
+      </view>
     </view>
-    <view class="cell-row" wx:if="{{entries.length === 0}}">
-      <text class="t-desc">寄出第 1 单并由买家签收满 7 天后，手工费会自动计入待打款。</text>
-    </view>
-  </view>
+  </scroll-view>
 
-  <view class="utility-link" bindtap="onOpenTickets">
-    <text class="t-desc">遇到少线、图解或快递问题？</text>
-    <text class="util-act">找客服帮忙 ›</text>
+  <view class="utility-group">
+    <view class="utility-link" bindtap="onOpenTickets">
+      <text class="t-desc">遇到少线、图解或快递问题？</text>
+      <text class="util-act">找客服帮忙 ›</text>
+    </view>
+    <view class="utility-link" bindtap="onOpenAbout">
+      <text class="t-desc">合作协议与隐私说明</text>
+      <text class="util-act">关于与说明 ›</text>
+    </view>
   </view>
 </view>

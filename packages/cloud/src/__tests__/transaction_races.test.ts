@@ -56,7 +56,7 @@ async function seedStyleAndProduct(db: InMemoryDb, t0: number): Promise<void> {
     ownerType: "platform",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     trafficCommissionBp: 0,
     requiresEnrollment: false,
     status: "active",

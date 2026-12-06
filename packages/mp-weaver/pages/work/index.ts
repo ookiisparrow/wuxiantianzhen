@@ -1,18 +1,29 @@
-import { callWeaverCloud } from "../../utils/cloud";
-import { formatPackageForV10, syncWeaverTabBadges } from "../../utils/format";
+import { callWeaverCloud, fetchWeaverDashboard } from "../../utils/cloud";
+import {
+  formatPackageForV10,
+  shouldShowLoadError,
+  syncWeaverTabBadges,
+  type FormattedPackage,
+} from "../../utils/format";
 
-declare const wx: any;
-declare function Page(opts: Record<string, any>): void;
+function resolveSubmitStepForStatus(status: string, channel?: string): string {
+  if (status === "awaiting_seal") return "seal";
+  if (status === "photo_review") return "photo_wait";
+  if (status === "ready_to_ship") return channel === "douyin_online" ? "douyin_wait" : "done";
+  return "front";
+}
 
 Page({
   _busy: false,
+  _unloaded: false,
+  _reqSeq: 0,
 
   data: {
     loading: false,
     submitting: false,
     acceptingOrders: true,
-    headWork: null as any,
-    otherWork: [] as any[],
+    headWork: null as FormattedPackage | null,
+    otherWork: [] as FormattedPackage[],
     showQueueDrawer: false,
     showAbandonSheet: false,
     abandonPackageId: "",
@@ -20,27 +31,36 @@ Page({
   },
 
   onShow() {
-    this.loadWork();
+    this._unloaded = false;
+    this.loadWork({ useCache: true });
+  },
+
+  onUnload() {
+    this._unloaded = true;
   },
 
   onNoop() {},
 
-  async loadWork() {
-    this.setData({ loading: true });
+  async loadWork(opts: { useCache?: boolean } = {}) {
+    const seq = ++this._reqSeq;
+    if (!opts.useCache) {
+      this.setData({ loading: true });
+    }
     try {
-      const data = await callWeaverCloud("weaver.dashboard");
+      const data = await fetchWeaverDashboard({ useCache: opts.useCache, silent: true });
+      if (this._unloaded || seq !== this._reqSeq) return;
       const user = data.user || {};
       const pkgs = (data.packages || []).map(formatPackageForV10);
-      const offers = pkgs.filter((p: any) => p.status === "offered");
-      const workItems = pkgs.filter((p: any) => p.status !== "offered");
+      const offers = pkgs.filter((p) => p.status === "offered");
+      const workItems = pkgs.filter((p) => p.status !== "offered");
 
       const headWork =
-        workItems.find((p: any) => p.status === "awaiting_seal") ||
-        workItems.find((p: any) => p.isHeadMaking) ||
-        workItems.find((p: any) => p.status === "photo_review") ||
+        workItems.find((p) => p.status === "awaiting_seal") ||
+        workItems.find((p) => p.isHeadMaking) ||
+        workItems.find((p) => p.status === "photo_review") ||
         workItems[0] ||
         null;
-      const otherWork = headWork ? workItems.filter((p: any) => p._id !== headWork._id) : [];
+      const otherWork = headWork ? workItems.filter((p) => p._id !== headWork._id) : [];
 
       syncWeaverTabBadges(offers.length, Number(data.yarnSummary?.redeemableSkeins || 0));
 
@@ -49,61 +69,71 @@ Page({
         headWork,
         otherWork,
         loadError: "",
+        loading: false,
       });
     } catch (err: any) {
-      const code = String(err?.code || "");
-      if (code !== "UNAUTHORIZED" && code !== "FORBIDDEN") {
-        this.setData({ loadError: err?.message || "暂时无法加载订单，请稍后重试。" });
+      if (this._unloaded || seq !== this._reqSeq) return;
+      if (shouldShowLoadError(err)) {
+        this.setData({ loadError: err?.message || "暂时无法加载订单，请稍后重试。", loading: false });
+      } else {
+        this.setData({ loading: false });
       }
-    } finally {
-      this.setData({ loading: false });
     }
   },
 
   async onResumeAccepting() {
     if (this._busy) return;
     this._busy = true;
+    this.setData({ submitting: true });
     try {
       await callWeaverCloud("weaver.setAcceptingOrders", { acceptingOrders: true });
-      this.setData({ acceptingOrders: true });
-      wx.showToast({ title: "已恢复接单", icon: "success" });
+      if (this._unloaded) return;
+      this.setData({ acceptingOrders: true, loadError: "" });
+      wx?.showToast?.({ title: "已恢复接单", icon: "success" });
+    } catch (err: any) {
+      if (!this._unloaded) {
+        this.setData({ loadError: err?.message || "恢复接单失败，请重试。" });
+      }
     } finally {
       this._busy = false;
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
   onOpenPattern() {
-    const pkg = this.data.headWork;
-    if (!pkg) return;
-    wx.navigateTo({ url: `/pages/pattern/index?packageId=${encodeURIComponent(pkg._id)}` });
+    const pkg = this.data.headWork as FormattedPackage | null;
+    if (!pkg || !pkg.isHeadMaking) return;
+    wx?.navigateTo?.({ url: `/pages/pattern/index?packageId=${encodeURIComponent(pkg._id)}` });
   },
 
-  onOpenSubmit(e: any) {
-    const targetId = e?.currentTarget?.dataset?.id;
-    const pkg = targetId
-      ? [this.data.headWork, ...this.data.otherWork].find((p: any) => p && p._id === targetId)
-      : this.data.headWork;
+  onOpenSubmit(e?: WxEvent) {
+    const targetId = String(e?.currentTarget?.dataset?.id || "");
+    const allWork = [this.data.headWork, ...this.data.otherWork].filter(Boolean) as FormattedPackage[];
+    const pkg = targetId ? allWork.find((p) => p._id === targetId) : (this.data.headWork as FormattedPackage | null);
     if (!pkg) return;
-    this.setData({ showQueueDrawer: false });
-    const step = pkg.status === "awaiting_seal" ? "seal" : pkg.status === "photo_review" ? "photo_wait" : "front";
-    wx.navigateTo({
-      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=${pkg.status}&reviewMode=${pkg.reviewMode || "required"}&step=${step}`,
+    if (this.data.showQueueDrawer) {
+      this.setData({ showQueueDrawer: false });
+    }
+    const step = resolveSubmitStepForStatus(pkg.status, pkg.channel);
+    wx?.navigateTo?.({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=${encodeURIComponent(pkg.status)}&channel=${encodeURIComponent(pkg.channel)}&reviewMode=${encodeURIComponent(pkg.reviewMode || "required")}&step=${step}`,
     });
   },
 
   onOpenPhotoWait() {
-    const pkg = this.data.headWork;
+    const pkg = this.data.headWork as FormattedPackage | null;
     if (!pkg) return;
-    wx.navigateTo({
-      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=photo_review&step=photo_wait`,
+    wx?.navigateTo?.({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=photo_review&channel=${encodeURIComponent(pkg.channel)}&step=photo_wait`,
     });
   },
 
   onOpenDoneView() {
-    const pkg = this.data.headWork;
+    const pkg = this.data.headWork as FormattedPackage | null;
     if (!pkg) return;
-    wx.navigateTo({
-      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=ready_to_ship&step=done`,
+    const step = pkg.channel === "douyin_online" ? "douyin_wait" : "done";
+    wx?.navigateTo?.({
+      url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=ready_to_ship&channel=${encodeURIComponent(pkg.channel)}&step=${step}`,
     });
   },
 
@@ -115,7 +145,7 @@ Page({
     this.setData({ showQueueDrawer: false });
   },
 
-  onOpenAbandon(e: any) {
+  onOpenAbandon(e: WxEvent) {
     const id = String(e?.currentTarget?.dataset?.id || this.data.headWork?._id || "");
     if (!id) return;
     this.setData({ showQueueDrawer: false, showAbandonSheet: true, abandonPackageId: id });
@@ -132,16 +162,25 @@ Page({
     this.setData({ submitting: true });
     try {
       await callWeaverCloud("weaver.releaseOrder", { packageId: id });
-      wx.showToast({ title: "已退回这单", icon: "success" });
-      this.setData({ showAbandonSheet: false, abandonPackageId: "" });
+      if (this._unloaded) return;
+      wx?.showToast?.({ title: "已退回这单", icon: "success" });
+      this.setData({ showAbandonSheet: false, abandonPackageId: "", loadError: "" });
       await this.loadWork();
+    } catch (err: any) {
+      if (!this._unloaded) {
+        this.setData({
+          showAbandonSheet: false,
+          abandonPackageId: "",
+          loadError: err?.message || "退回失败，请稍后重试。",
+        });
+      }
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 
   onGoOffers() {
-    wx.switchTab({ url: "/pages/workbench/index" });
+    wx?.switchTab?.({ url: "/pages/workbench/index" });
   },
 });

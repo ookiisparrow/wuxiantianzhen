@@ -1,6 +1,7 @@
 import {
   AppError,
   COLLECTIONS,
+  CST_OFFSET_MS,
   DAY_MS,
   ERROR_CODES,
   HOUR_MS,
@@ -12,7 +13,8 @@ import {
   addFen,
   asFen,
   asNonNegativeFen,
-  formatCstYmd,
+  mulFen,
+  toCstDate,
   type DispatchOfferDoc,
   type Fen,
   type NotificationDoc,
@@ -29,7 +31,7 @@ import {
   type WeaverStockDoc,
   type YarnClaimDoc,
 } from "@wxtz/shared";
-import type { DbAdapter } from "../kit/db.ts";
+import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import {
   newNotificationId,
   newTicketId,
@@ -49,6 +51,12 @@ const VALID_TICKET_TYPES: ReadonlySet<TicketDoc["type"]> = new Set([
   "pattern_bug",
   "other",
 ]);
+const VALID_TICKET_STATUSES: ReadonlySet<TicketStatus> = new Set(["open", "processing", "resolved"]);
+const VALID_TICKET_ROLES: ReadonlySet<"buyer" | "weaver"> = new Set(["buyer", "weaver"]);
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_TICKET_CONTENT_LEN = 5000;
+const MAX_TICKET_PHOTOS = 20;
+const MAX_REST_DAYS = 366;
 
 const UNSETTLED_PACKAGE_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set([
   "offered",
@@ -80,6 +88,15 @@ export async function submitTicket(
   if (!content) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "工单反馈内容不能为空");
   }
+  if (content.length > MAX_TICKET_CONTENT_LEN) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `工单反馈内容不得超过 ${MAX_TICKET_CONTENT_LEN} 字`);
+  }
+  const photos = Array.isArray(params.photoFileIds)
+    ? params.photoFileIds.map((p) => String(p ?? "").trim()).filter(Boolean)
+    : [];
+  if (photos.length > MAX_TICKET_PHOTOS) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `工单凭证图片不得超过 ${MAX_TICKET_PHOTOS} 张`);
+  }
   const type: TicketDoc["type"] = VALID_TICKET_TYPES.has(params.type) ? params.type : "other";
 
   const doc: TicketDoc = {
@@ -89,7 +106,7 @@ export async function submitTicket(
     type,
     relatedId: params.relatedId ? String(params.relatedId).trim() : undefined,
     content,
-    photoFileIds: Array.isArray(params.photoFileIds) ? params.photoFileIds.map(String) : [],
+    photoFileIds: photos,
     status: "open",
     version: 1,
     createdAt: now,
@@ -101,15 +118,33 @@ export async function submitTicket(
 
 export async function listTickets(
   db: DbAdapter,
-  filter: { userId?: string; status?: TicketStatus; role?: "buyer" | "weaver" } = {},
+  filter: { userId?: string; status?: TicketStatus; role?: "buyer" | "weaver"; limit?: number } = {},
 ): Promise<TicketDoc[]> {
-  const tickets = await db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, {
-    userId: filter.userId,
-    status: filter.status,
-    role: filter.role,
-  });
-  tickets.sort((a, b) => b.createdAt - a.createdAt);
-  return tickets;
+  if (filter.status !== undefined && (typeof filter.status !== "string" || !VALID_TICKET_STATUSES.has(filter.status))) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法的工单状态筛选值：${String(filter.status)}`);
+  }
+  if (filter.role !== undefined && (typeof filter.role !== "string" || !VALID_TICKET_ROLES.has(filter.role))) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法的工单角色筛选值：${String(filter.role)}`);
+  }
+  if (filter.userId !== undefined && typeof filter.userId !== "string") {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 userId 须为字符串");
+  }
+
+  const opts =
+    filter.limit !== undefined && Number.isInteger(filter.limit) && filter.limit > 0
+      ? { orderBy: { field: "createdAt", direction: "desc" as const }, limit: Math.min(filter.limit, 500) }
+      : { orderBy: { field: "createdAt", direction: "desc" as const } };
+
+  return db.findWhere<TicketDoc>(
+    COLLECTIONS.TICKETS,
+    {
+      userId: filter.userId,
+      status: filter.status,
+      role: filter.role,
+    },
+    undefined,
+    opts,
+  );
 }
 
 export async function replyAndResolveTicket(
@@ -161,6 +196,26 @@ export async function setWeaverOrderAcceptance(
   },
 ): Promise<UserDoc> {
   const now = params.nowUtcMs ?? Date.now();
+
+  let cleanRestDays: string[] | undefined;
+  if (params.restDays !== undefined) {
+    if (!Array.isArray(params.restDays)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "休息日列表 restDays 须为日期字符串数组");
+    }
+    const deduped = new Set<string>();
+    for (const raw of params.restDays) {
+      const ymd = typeof raw === "string" ? raw.trim() : "";
+      if (!YMD_RE.test(ymd)) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法休息日日期格式（须为 YYYY-MM-DD）：${String(raw)}`);
+      }
+      deduped.add(ymd);
+    }
+    if (deduped.size > MAX_REST_DAYS) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `休息日设置不得超过 ${MAX_REST_DAYS} 天`);
+    }
+    cleanRestDays = [...deduped];
+  }
+
   const upd = await db.atomicUpdate<UserDoc>(
     COLLECTIONS.USERS,
     params.weaverId,
@@ -179,7 +234,7 @@ export async function setWeaverOrderAcceptance(
         ...u,
         acceptingOrders: Boolean(params.acceptingOrders),
         pauseUntil: nextPause,
-        restDays: Array.isArray(params.restDays) ? params.restDays.map(String) : u.restDays,
+        restDays: cleanRestDays ?? u.restDays,
         updatedAt: now,
       };
     },
@@ -202,15 +257,35 @@ export async function requestWeaverExit(
   params: { weaverId: string; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
 ): Promise<{ refundedFen: Fen; wxRefundId?: string }> {
   const now = params.nowUtcMs ?? Date.now();
-  const user = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);
+  const fId = recruitFunnelId(params.weaverId);
+
+  // Run all precondition & snapshot reads in parallel (1 round-trip vs 6 sequential)
+  const [user, blocking, lockedStocks, inFlightClaims, acc, funnel, availableStocks] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      assignedWeaverId: params.weaverId,
+      status: { $in: [...UNSETTLED_PACKAGE_STATUSES] },
+    }),
+    db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+      weaverId: params.weaverId,
+      reservedQty: { $gt: 0 },
+    }),
+    db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
+      weaverId: params.weaverId,
+      status: { $in: ["reserved", "confirmed", "dispatched"] },
+    }),
+    db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId)),
+    db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId),
+    db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+      weaverId: params.weaverId,
+      availableQty: { $gt: 0 },
+      reservedQty: 0,
+    }),
+  ]);
+
   if (!user) {
     throw new AppError(ERROR_CODES.NOT_FOUND, "织女账号不存在");
   }
-
-  const blocking = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    assignedWeaverId: params.weaverId,
-    status: { $in: [...UNSETTLED_PACKAGE_STATUSES] },
-  });
   if (blocking.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
@@ -218,33 +293,19 @@ export async function requestWeaverExit(
       { blockingPackageIds: blocking.map((p) => p._id) },
     );
   }
-
-  const lockedStocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    weaverId: params.weaverId,
-    reservedQty: { $gt: 0 },
-  });
   if (lockedStocks.length > 0) {
     throw new AppError(
       ERROR_CODES.VALIDATION_ERROR,
       "仍有买家已锁定的在售余货待发，请发完并结清后再申请退出",
     );
   }
-
-  const inFlightClaims = await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
-    weaverId: params.weaverId,
-    status: { $in: ["reserved", "confirmed", "dispatched"] },
-  });
   if (inFlightClaims.length > 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有在途周度领线单未完结，请先确认收货或取消后再申请退出");
   }
-
-  const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
   if (acc && acc.payableBalanceFen > 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
   }
 
-  const fId = recruitFunnelId(params.weaverId);
-  const funnel = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
   let refundedFen: Fen = ZERO_FEN;
   let wxRefundId: string | undefined;
 
@@ -300,46 +361,52 @@ export async function requestWeaverExit(
     }
   }
 
-  await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    params.weaverId,
-    () => true,
-    (u) => ({
-      ...u,
-      acceptingOrders: false,
-      funnelStage: "none",
-      updatedAt: now,
-    }),
-  );
+  // Atomic exit transaction: disable weaver + record funnel exit + zero unreserved stock (rejecting concurrent stock locks!)
+  await db.transaction(async (tx) => {
+    const liveAcc = await tx.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
+    if (liveAcc && liveAcc.payableBalanceFen > 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
+    }
 
-  if (funnel) {
-    await db.atomicUpdate<RecruitFunnelDoc>(
-      COLLECTIONS.RECRUIT_FUNNEL,
-      fId,
+    for (const st of availableStocks) {
+      const upd = await tx.atomicUpdate<WeaverStockDoc>(
+        COLLECTIONS.WEAVER_STOCK,
+        st._id,
+        (cur) => cur.reservedQty === 0,
+        (cur) => ({ ...cur, availableQty: 0, version: cur.version + 1, updatedAt: now }),
+      );
+      if (!upd.updated) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "退出期间有买家刚刚锁定了在售余货，请刷新状态后重试");
+      }
+    }
+
+    await tx.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      params.weaverId,
       () => true,
-      (f) => ({
-        ...f,
-        exitedAt: now,
-        depositStatus: refundedFen > 0 ? "refunded" : (f.depositStatus ?? "abolished"),
-        version: f.version + 1,
+      (u) => ({
+        ...u,
+        acceptingOrders: false,
+        funnelStage: "none",
         updatedAt: now,
       }),
     );
-  }
 
-  const stocks = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-    weaverId: params.weaverId,
-    availableQty: { $gt: 0 },
-    reservedQty: 0,
+    if (funnel) {
+      await tx.atomicUpdate<RecruitFunnelDoc>(
+        COLLECTIONS.RECRUIT_FUNNEL,
+        fId,
+        () => true,
+        (f) => ({
+          ...f,
+          exitedAt: now,
+          depositStatus: refundedFen > 0 ? "refunded" : (f.depositStatus ?? "abolished"),
+          version: f.version + 1,
+          updatedAt: now,
+        }),
+      );
+    }
   });
-  for (const st of stocks) {
-    await db.atomicUpdate<WeaverStockDoc>(
-      COLLECTIONS.WEAVER_STOCK,
-      st._id,
-      (cur) => cur.reservedQty === 0,
-      (cur) => ({ ...cur, availableQty: 0, version: cur.version + 1, updatedAt: now }),
-    );
-  }
 
   return { refundedFen, wxRefundId };
 }
@@ -387,49 +454,104 @@ export async function sweepOfferPreExpirySmsReminders(
     },
     (o) => !o.smsReminderSentAt,
   );
+  if (expiringSoon.length === 0) {
+    return { smsSentCount: 0 };
+  }
+
+  // Batch-preload weavers & packages to eliminate N+1 db.get and skip already-cancelled packages!
+  const [weaverMap, pkgMap] = await Promise.all([
+    getManyByIds<UserDoc>(
+      db,
+      COLLECTIONS.USERS,
+      expiringSoon.map((o) => o.weaverId),
+    ),
+    getManyByIds<OrderPackageDoc>(
+      db,
+      COLLECTIONS.ORDER_PACKAGES,
+      expiringSoon.map((o) => o.packageId),
+    ),
+  ]);
 
   let smsSentCount = 0;
   for (const off of expiringSoon) {
+    const pkg = pkgMap.get(off.packageId);
+    // Do not send urgent SMS for an offer whose package is already cancelled or moved out of `offered`
+    if (pkg && (pkg.status !== "offered" || pkg.assignedWeaverId !== off.weaverId)) {
+      continue;
+    }
+
+    const weaver = weaverMap.get(off.weaverId);
+    if (!weaver?.phone) continue;
+
     const claimed = await db.atomicUpdate<DispatchOfferDoc>(
       COLLECTIONS.DISPATCH_OFFERS,
       off._id,
       (cur) => cur.status === "pending" && !cur.smsReminderSentAt,
       (cur) => ({ ...cur, smsReminderSentAt: nowUtcMs, version: cur.version + 1 }),
     );
-    if (!claimed.updated) continue;
-
-    const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, off.weaverId);
-    if (!weaver?.phone) continue;
+    if (!claimed.updated || !claimed.doc) continue;
 
     const minutesLeft = String(Math.max(1, Math.ceil((off.expireAt - nowUtcMs) / MINUTE_MS)));
-    await notifyPort.sendUrgentSms({
-      phone: weaver.phone,
-      templateCode: "SMS_OFFER_EXPIRING_10M",
-      params: { packageId: off.packageId, minutesLeft },
-    });
+    try {
+      await notifyPort.sendUrgentSms({
+        phone: weaver.phone,
+        templateCode: "SMS_OFFER_EXPIRING_10M",
+        params: { packageId: off.packageId, minutesLeft },
+      });
 
-    await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
-      _id: newNotificationId(),
-      userId: off.weaverId,
-      channel: "sms",
-      scene: "offer_10m_reminder",
-      status: "sent",
-      payload: { offerId: off._id, packageId: off.packageId, minutesLeft },
-      createdAt: nowUtcMs,
-      updatedAt: nowUtcMs,
-    });
-    smsSentCount++;
+      await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+        _id: newNotificationId(),
+        userId: off.weaverId,
+        channel: "sms",
+        scene: "offer_10m_reminder",
+        status: "sent",
+        payload: { offerId: off._id, packageId: off.packageId, minutesLeft },
+        createdAt: nowUtcMs,
+        updatedAt: nowUtcMs,
+      });
+      smsSentCount++;
+    } catch {
+      // Revert smsReminderSentAt on transient SMS gateway failure so next tick can retry cleanly without aborting other offers
+      await db.atomicUpdate<DispatchOfferDoc>(
+        COLLECTIONS.DISPATCH_OFFERS,
+        off._id,
+        (cur) => cur.version === claimed.doc!.version && cur.smsReminderSentAt === nowUtcMs,
+        (cur) => ({ ...cur, smsReminderSentAt: undefined, version: cur.version + 1 }),
+      );
+    }
   }
 
   return { smsSentCount };
 }
 
-export async function computeCurrentMonthSalesFen(db: DbAdapter, nowUtcMs: number = Date.now()): Promise<Fen> {
-  const currentYm = formatCstYmd(nowUtcMs).slice(0, 7);
+export async function computeCurrentMonthSalesFen(
+  db: DbAdapter,
+  nowUtcMs: number = Date.now(),
+  legalEntityId?: string,
+): Promise<Fen> {
+  const cst = toCstDate(nowUtcMs);
+  const year = cst.getUTCFullYear();
+  const month = cst.getUTCMonth();
+  const monthStartUtcMs = Date.UTC(year, month, 1, 0, 0, 0, 0) - CST_OFFSET_MS;
+  const nextMonthStartUtcMs = Date.UTC(year, month + 1, 1, 0, 0, 0, 0) - CST_OFFSET_MS;
+
+  const scopeEntity = legalEntityId?.trim() || undefined;
+  // Bounded query using idx_status_createdAt (avoids full-history ORDERS scan on every admin.overview!)
   const paidOrders = await db.findWhere<OrderDoc>(
     COLLECTIONS.ORDERS,
-    { status: { $in: ["paid", "fulfilled"] } },
-    (o) => formatCstYmd(o.paidAt ?? o.createdAt).slice(0, 7) === currentYm,
+    {
+      status: { $in: ["paid", "fulfilled"] },
+      createdAt: { $gte: monthStartUtcMs - 7 * DAY_MS, $lt: nextMonthStartUtcMs },
+    },
+    (o) => {
+      const ts = o.paidAt ?? o.createdAt;
+      if (ts < monthStartUtcMs || ts >= nextMonthStartUtcMs) return false;
+      if (!scopeEntity) return true;
+      if (scopeEntity === "sole_prop") {
+        return o.legalEntityId === "sole_prop" || o.legalEntityId === undefined;
+      }
+      return o.legalEntityId === scopeEntity;
+    },
   );
   let total = ZERO_FEN;
   for (const ord of paidOrders) {
@@ -451,23 +573,26 @@ export async function runDailyDueAndStockAlerts(
   nearDuePackageIds: string[];
   staleStockDocIds: string[];
   currentMonthSalesFen: Fen;
+  legalEntityId?: string;
   taxAlertThresholdFen: Fen;
   solePropMonthlyCeilingFen: Fen;
   taxAlertTriggered: boolean;
 }> {
-  const [nearDuePkgs, staleStocks, currentMonthSalesFen, finCfg] = await Promise.all([
-    db.findWhere<OrderPackageDoc>(
-      COLLECTIONS.ORDER_PACKAGES,
-      { status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] } },
-      (p) => p.dueAt !== undefined && p.dueAt - nowUtcMs <= 48 * HOUR_MS,
-    ),
+  const [nearDuePkgs, staleStocks, finCfg] = await Promise.all([
+    // Push dueAt upper bound directly into DbFilter (uses idx_status_dueAt)
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+      dueAt: { $lte: nowUtcMs + 48 * HOUR_MS },
+    }),
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
       availableQty: { $gt: 0 },
       oldestCreatedAt: { $lte: nowUtcMs - 7 * DAY_MS },
     }),
-    computeCurrentMonthSalesFen(db, nowUtcMs),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance"),
   ]);
+  const rawEntity = finCfg?.legalEntityId ?? (finCfg?.value as Record<string, unknown> | undefined)?.legalEntityId;
+  const activeEntityId = typeof rawEntity === "string" && rawEntity.trim() ? rawEntity.trim() : undefined;
+  const currentMonthSalesFen = await computeCurrentMonthSalesFen(db, nowUtcMs, activeEntityId);
 
   const rawThreshold =
     finCfg?.monthlyRevenueTaxAlertFen ??
@@ -483,6 +608,7 @@ export async function runDailyDueAndStockAlerts(
     nearDuePackageIds: nearDuePkgs.map((p) => p._id),
     staleStockDocIds: staleStocks.map((s) => s._id),
     currentMonthSalesFen,
+    ...(activeEntityId ? { legalEntityId: activeEntityId } : {}),
     taxAlertThresholdFen,
     solePropMonthlyCeilingFen,
     taxAlertTriggered,
@@ -508,43 +634,46 @@ export async function runWeeklyGovernance(
   projected14dCashOutflowFen: Fen;
 }> {
   const windowStart = nowUtcMs - 28 * DAY_MS;
-  const [activeWeavers, allPkgs, accounts, existingGateCfg] = await Promise.all([
-    db.find<UserDoc>(
-      COLLECTIONS.USERS,
-      (u) => u.roles.includes("weaver") && u.funnelStage === "approved" && u.acceptingOrders,
-    ),
-    db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true),
-    db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, () => true),
+  // Zero full-table db.find() scans: all 4 queries hit dedicated indexes!
+  const [activeWeavers, inFlightPkgs, recentSettledPkgs, accounts, existingGateCfg] = await Promise.all([
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, {
+      roles: "weaver",
+      funnelStage: "approved",
+      acceptingOrders: true,
+    }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed"] },
+    }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["settled_ready", "settled"] },
+      updatedAt: { $gte: windowStart },
+    }),
+    db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, {
+      payableBalanceFen: { $gt: 0 },
+    }),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"),
   ]);
 
   const activeWeaverCount = activeWeavers.length;
-  const completedStatuses = new Set(["shipped", "signed", "settled_ready", "settled"]);
-  const inFlightCraftStatuses = new Set([
-    "making",
-    "photo_review",
-    "awaiting_seal",
-    "ready_to_ship",
-    "shipped",
-    "signed",
-  ]);
-
   let recent4WeekPackages = 0;
   let unaccruedInFlightCraftFen = ZERO_FEN;
 
-  for (const p of allPkgs) {
-    if (completedStatuses.has(p.status)) {
+  for (const p of inFlightPkgs) {
+    if (p.status === "shipped" || p.status === "signed") {
       const completedTs = p.shippedAt ?? p.signedAt ?? p.updatedAt;
       if (completedTs >= windowStart) {
         recent4WeekPackages++;
       }
     }
-    if (inFlightCraftStatuses.has(p.status)) {
-      for (const item of p.itemsSnapshot) {
-        for (let q = 0; q < item.qty; q++) {
-          unaccruedInFlightCraftFen = addFen(unaccruedInFlightCraftFen, item.craftFeeFen);
-        }
-      }
+    for (const item of p.itemsSnapshot) {
+      unaccruedInFlightCraftFen = addFen(unaccruedInFlightCraftFen, mulFen(item.craftFeeFen, item.qty));
+    }
+  }
+
+  for (const p of recentSettledPkgs) {
+    const completedTs = p.shippedAt ?? p.signedAt ?? p.updatedAt;
+    if (completedTs >= windowStart) {
+      recent4WeekPackages++;
     }
   }
 

@@ -10,7 +10,10 @@
     "pages/bank-card/index",
     "pages/funnel/index",
     "pages/address/index",
-    "pages/tickets/index"
+    "pages/tickets/index",
+    "pages/about/index",
+    "pages/reviewer-login/index",
+    "pages/reviewer/index"
   ],
   "window": {
     "navigationBarTitleText": "无限天真",
@@ -44,7 +47,7 @@
       },
       {
         "pagePath": "pages/income/index",
-        "text": "收入",
+        "text": "我的",
         "iconPath": "assets/tabs/income.png",
         "selectedIconPath": "assets/tabs/income-active.png"
       }

@@ -1,9 +1,64 @@
-import { AppError, ERROR_CODES } from "@wxtz/shared";
+import { AppError, ERROR_CODES, toCstDate } from "@wxtz/shared";
 import type {
   ContentSecurityPort,
   NotificationPort,
   WeChatIdentityPort,
+  WeChatShippingPort,
 } from "./index.ts";
+
+const CARRIER_TO_WECHAT_EXPRESS_COMPANY: Readonly<Record<string, string>> = {
+  zhongtong: "ZTO",
+  zto: "ZTO",
+  yuantong: "YTO",
+  yto: "YTO",
+  shentong: "STO",
+  sto: "STO",
+  yunda: "YD",
+  yd: "YD",
+  jtexpress: "JTSD",
+  jtsd: "JTSD",
+  shunfeng: "SF",
+  sf: "SF",
+  jd: "JD",
+  jingdong: "JD",
+  ems: "EMS",
+  youzhengguonei: "EMS",
+};
+
+/**
+ * Maps Kuaidi100 carrier codes to WeChat Shipping Info Management standard `express_company` IDs.
+ */
+export function mapCarrierToWeChatExpressCompany(carrierCode?: string): string {
+  const clean = carrierCode?.trim() ?? "";
+  if (!clean) return "ZTO";
+  const mapped = CARRIER_TO_WECHAT_EXPRESS_COMPANY[clean.toLowerCase()];
+  return mapped ?? clean.toUpperCase();
+}
+
+/**
+ * Masks a 11-digit Chinese mobile number for WeChat Shipping Info `contact` (required by SF Express).
+ */
+export function maskPhoneForWeChatShipping(phone?: string): string | undefined {
+  const digits = (phone ?? "").replace(/\D/g, "");
+  if (digits.length === 11) {
+    return `${digits.slice(0, 3)}****${digits.slice(7)}`;
+  }
+  return undefined;
+}
+
+/**
+ * Formats a UTC millisecond timestamp as RFC 3339 in CST (`+08:00`) required by WeChat `upload_time`.
+ */
+export function formatRfc3339Cst(utcMs: number): string {
+  const cst = toCstDate(utcMs);
+  const yyyy = cst.getUTCFullYear();
+  const mm = String(cst.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(cst.getUTCDate()).padStart(2, "0");
+  const hh = String(cst.getUTCHours()).padStart(2, "0");
+  const mi = String(cst.getUTCMinutes()).padStart(2, "0");
+  const ss = String(cst.getUTCSeconds()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}+08:00`;
+}
 
 export const WECHAT_API_DEFAULT_BASE_URL = "https://api.weixin.qq.com";
 export const WECHAT_API_DEFAULT_TIMEOUT_MS = 8000;
@@ -142,6 +197,7 @@ export function createWeChatOpenApiPorts(
   identity: WeChatIdentityPort;
   contentSec: ContentSecurityPort;
   notify: NotificationPort;
+  shipping: WeChatShippingPort;
 } {
   if (!config.buyer && !config.weaver) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信开放接口适配器至少需要配置一个小程序 AppID/AppSecret");
@@ -158,6 +214,7 @@ export function createWeChatOpenApiPorts(
 
   const tokenCache = new Map<WeChatMiniAppKey, CachedToken>();
   const inflightToken = new Map<WeChatMiniAppKey, Promise<string>>();
+  const inflightForceRefresh = new Map<WeChatMiniAppKey, Promise<string>>();
 
   function resolveCredential(app?: WeChatMiniAppKey): { key: WeChatMiniAppKey; cred: WeChatAppCredential } {
     if (app === "mp-buyer") {
@@ -180,6 +237,7 @@ export function createWeChatOpenApiPorts(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response: Response;
+    let rawText: string;
     try {
       response = await fetchImpl(url, {
         method: "POST",
@@ -187,6 +245,7 @@ export function createWeChatOpenApiPorts(
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      rawText = await response.text();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信接口请求失败 (${label}): ${msg}`, {
@@ -197,7 +256,6 @@ export function createWeChatOpenApiPorts(
       clearTimeout(timer);
     }
 
-    const rawText = await response.text();
     if (!response.ok) {
       throw new AppError(
         ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
@@ -231,8 +289,13 @@ export function createWeChatOpenApiPorts(
       if (cached && cached.expiresAtMs > now) {
         return cached.accessToken;
       }
+      const pendingForce = inflightForceRefresh.get(appKey);
+      if (pendingForce) return pendingForce;
       const pending = inflightToken.get(appKey);
       if (pending) return pending;
+    } else {
+      const pendingForce = inflightForceRefresh.get(appKey);
+      if (pendingForce) return pendingForce;
     }
 
     const promise = (async () => {
@@ -263,16 +326,34 @@ export function createWeChatOpenApiPorts(
       return accessToken;
     })();
 
-    if (!forceRefresh) {
-      inflightToken.set(appKey, promise);
-    }
+    const tracker = forceRefresh ? inflightForceRefresh : inflightToken;
+    tracker.set(appKey, promise);
     try {
       return await promise;
     } finally {
-      if (inflightToken.get(appKey) === promise) {
-        inflightToken.delete(appKey);
+      if (tracker.get(appKey) === promise) {
+        tracker.delete(appKey);
       }
     }
+  }
+
+  async function refreshInvalidToken(
+    appKey: WeChatMiniAppKey,
+    cred: WeChatAppCredential,
+    failedToken: string,
+  ): Promise<string> {
+    const cached = tokenCache.get(appKey);
+    if (cached && cached.accessToken !== failedToken && cached.expiresAtMs > nowUtcMs()) {
+      return cached.accessToken;
+    }
+    const pendingForce = inflightForceRefresh.get(appKey);
+    if (pendingForce) {
+      return pendingForce;
+    }
+    if (cached && cached.accessToken === failedToken) {
+      tokenCache.delete(appKey);
+    }
+    return fetchStableToken(appKey, cred, true);
   }
 
   async function callWithToken(
@@ -289,8 +370,7 @@ export function createWeChatOpenApiPorts(
     );
     const errcode = typeof data.errcode === "number" ? data.errcode : 0;
     if (INVALID_TOKEN_ERRCODES.has(errcode)) {
-      tokenCache.delete(key);
-      token = await fetchStableToken(key, cred, true);
+      token = await refreshInvalidToken(key, cred, token);
       data = await postJson(
         `${baseUrl}${endpointPath}?access_token=${encodeURIComponent(token)}`,
         body,
@@ -434,5 +514,62 @@ export function createWeChatOpenApiPorts(
     },
   };
 
-  return { identity, contentSec, notify };
+  const shipping: WeChatShippingPort = {
+    async uploadMiniProgramShippingInfo(params) {
+      const trackingNo = params.trackingNo.trim();
+      const buyerOpenid = params.buyerOpenid.trim();
+      const itemDesc = params.itemDesc.trim().slice(0, 120) || "手工钩织作品";
+      const wxTransactionId = params.wxTransactionId?.trim() ?? "";
+      const mchId = params.mchId?.trim() ?? "";
+      const outTradeNo = params.outTradeNo?.trim() ?? "";
+      if (!trackingNo || !buyerOpenid) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信发货信息回传缺少 trackingNo 或 buyerOpenid");
+      }
+      if (!wxTransactionId && (!mchId || !outTradeNo)) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          "微信发货信息回传需提供 wxTransactionId 或 (mchId + outTradeNo)",
+        );
+      }
+
+      const orderKey = wxTransactionId
+        ? { order_number_type: 2, transaction_id: wxTransactionId }
+        : { order_number_type: 1, mchid: mchId, out_trade_no: outTradeNo };
+
+      const receiverContact = maskPhoneForWeChatShipping(params.receiverContactPhone);
+      const consignorContact = maskPhoneForWeChatShipping(params.consignorContactPhone);
+      const contact: Record<string, string> = {};
+      if (consignorContact) contact.consignor_contact = consignorContact;
+      if (receiverContact) contact.receiver_contact = receiverContact;
+
+      const shippingItem: Record<string, unknown> = {
+        tracking_no: trackingNo,
+        express_company: mapCarrierToWeChatExpressCompany(params.carrierCode),
+        item_desc: itemDesc,
+      };
+      if (Object.keys(contact).length > 0) {
+        shippingItem.contact = contact;
+      }
+
+      const data = await callWithToken(params.app ?? "mp-buyer", "/wxa/sec/order/upload_shipping_info", {
+        order_key: orderKey,
+        logistics_type: 1,
+        delivery_mode: 1,
+        shipping_list: [shippingItem],
+        upload_time: formatRfc3339Cst(params.uploadTimeMs ?? nowUtcMs()),
+        payer: { openid: buyerOpenid },
+      });
+      const errcode = typeof data.errcode === "number" ? data.errcode : 0;
+      if (errcode === 0) {
+        return { uploaded: true };
+      }
+      throw new AppError(
+        ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+        `微信发货信息回传失败 (errcode=${errcode}): ${String(data.errmsg ?? "未知错误")}`,
+        { provider: "wechat_openapi", api: "upload_shipping_info", errcode },
+      );
+    },
+  };
+
+  return { identity, contentSec, notify, shipping };
 }

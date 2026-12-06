@@ -55,6 +55,12 @@ export function composeModularPatternAndBom(
     extraAccessoryCostFen = addFen(extraAccessoryCostFen, mod.extraAccessoryCostFen);
 
     for (const entry of mod.yarnBom) {
+      if (!Number.isInteger(entry.netWeightG) || entry.netWeightG <= 0) {
+        throw new AppError(
+          ERROR_CODES.VALIDATION_ERROR,
+          `Module ${mod._id} yarn ${entry.yarnCode} must have positive integer netWeightG, got: ${entry.netWeightG}`,
+        );
+      }
       const resolvedYarnCode =
         (entry.slotKey && sel.colorSlotOverrides?.[entry.slotKey]) || entry.yarnCode;
       netWeightByYarn.set(resolvedYarnCode, (netWeightByYarn.get(resolvedYarnCode) ?? 0) + entry.netWeightG);

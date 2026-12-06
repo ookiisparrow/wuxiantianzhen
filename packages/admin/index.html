@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>无限天真 · 云端工坊运营总控台</title>
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
@@ -16,16 +16,17 @@
         </div>
       </div>
       <div class="auth-box">
-        <input id="endpointInput" type="url" placeholder="CloudBase HTTP 触发地址 (留空使用本地沙盒演示)" />
-        <input id="jwtInput" type="password" placeholder="Admin 短效 JWT 凭证" />
+        <input id="endpointInput" type="url" autocomplete="off" placeholder="CloudBase HTTP 触发地址 (留空使用本地沙盒演示)" />
+        <input id="jwtInput" type="password" autocomplete="off" placeholder="Admin 短效 JWT 或登录口令" />
+        <button class="btn-ghost" id="btnAdminLogin" type="button" title="用口令向 CloudBase 换取 12 小时短效 JWT">口令登录</button>
         <span id="modeBadge" class="badge badge-demo">本地交互沙盒模式</span>
       </div>
     </header>
 
     <nav class="workspace-nav" id="workspaceNav">
-      <button class="nav-tab active" data-panel="ws-stock">① 开播安全库存 &amp; 免税水位</button>
+      <button class="nav-tab active" data-panel="ws-stock">① 抖店商品卡水位 &amp; 免税红线</button>
       <button class="nav-tab" data-panel="ws-csv">② 抖店双CSV强校验导单</button>
-      <button class="nav-tab" data-panel="ws-ship">③ 中通吉分组待打单 &amp; 卡单</button>
+      <button class="nav-tab" data-panel="ws-ship">③ 抖店在线寄件台 &amp; 物流回流</button>
       <button class="nav-tab" data-panel="ws-funnel">④ 漏斗终验/签约 &amp; 10s仲裁</button>
       <button class="nav-tab" data-panel="ws-yarn">⑤ 江浙沪周度线材ERP导出</button>
       <button class="nav-tab" data-panel="ws-payout">⑥ 14天网银结款 &amp; 账本对账</button>
@@ -76,14 +77,14 @@
           <div class="grid-2">
             <label class="textarea-label">
               抖店订单 CSV JSON 预览行
-              <textarea id="orderCsvJson" rows="6">[
+              <textarea id="orderCsvJson" rows="6" spellcheck="false">[
   {"externalOrderId":"DY20261124001","skuCode":"TZ-SASA-01","qty":1,"paidFen":4900,"province":"浙江省","city":"杭州市","maskedName":"周*","maskedPhone":"138****6611"},
   {"externalOrderId":"DY20261124002","skuCode":"TZ-SASA-01","qty":1,"paidFen":4900,"province":"江苏省","city":"苏州市","maskedName":"沈*","maskedPhone":"139****2233"}
 ]</textarea>
             </label>
             <label class="textarea-label">
               抖店售后退单 CSV JSON 预览行（留空表示未上传退单表，测试强拦截）
-              <textarea id="refundCsvJson" rows="6"></textarea>
+              <textarea id="refundCsvJson" rows="6" spellcheck="false"></textarea>
             </label>
           </div>
           <label class="checkbox-row">
@@ -98,39 +99,49 @@
         </div>
       </section>
 
-      <!-- ③ 中通吉快递管家分组待打单 + 停工卡单干预 + 开工套装寄发 + 抖店运单回导 -->
+      <!-- ③ 抖店PC在线寄件分组工作台 + 500地址同步 + 停工卡单 + 开工套装 + 包裹中心XLSX/账单回流 -->
       <section class="panel" id="ws-ship">
         <div class="grid-2">
           <div class="card">
-            <h2>📦 中通吉快递管家（service_id=50）按织女别名分组待打单</h2>
-            <p class="muted">织女已扫八边封袋唯一码并上传封口照，运营按 <code>doudianAddressAlias</code> 批量筛选一键打单。</p>
+            <h2>📦 抖店 PC 在线寄件 · 按织女短码分组待发台</h2>
+            <p class="muted">按 7 位永久短码（如 <code>ZJ26108</code>）与多包混发风险标色；一键复制逗号订单号串与短码搜索词。</p>
             <div id="readyShipGroups" class="list-stack"></div>
+          </div>
+          <div class="card">
+            <h2>📍 抖店 500 地址库待同步 / 改址熔断清单</h2>
+            <p class="muted">仅 <code>synced</code> 织女可接抖店单；改址自动熔断为 <code>dirty_addr_changed</code>；冷降级须过零在途单硬锁。</p>
+            <div id="doudianAddressTodoList" class="list-stack"></div>
+            <div id="doudianAddressTodoResult" class="result-box"></div>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top: 16px">
+          <div class="card">
+            <h2>🚚 抖店「包裹中心 .xlsx」与「在线寄件账单」回流</h2>
+            <p class="muted">自动去重一包多异常行，严格按 <code>揽件时间</code> 拆清 <code>pickup_scheduled</code>（防贴错）与 <code>shipped</code>（真揽收）。</p>
+            <div class="form-row">
+              <label>上传包裹中心导出 (.xlsx/.csv)<input id="douyinParcelFile" type="file" accept=".xlsx,.csv,text/csv" /></label>
+              <label>上传在线寄件账单 (.xlsx/.csv)<input id="douyinBillFile" type="file" accept=".xlsx,.csv,text/csv" /></label>
+            </div>
+            <p class="muted" id="douyinLogisticsFileHint">直接上传抖店「包裹中心」导出的 .xlsx 原文件（免转 CSV），解析后自动填入下方。</p>
+            <label class="textarea-label">
+              抖店物流回导 JSON
+              <textarea id="douyinLogisticsJson" rows="4" spellcheck="false">[{"externalOrderId":"DY20261124001","trackingNo":"ZT7580000112233","carrierCode":"zhongtong","pickedUpAtMs":1764000000000}]</textarea>
+            </label>
+            <div class="btn-group" style="margin-top: 8px">
+              <button class="btn-primary" id="btnImportDouyinLogistics">批量回导抖店物流（拆清待揽/实揽/签收）</button>
+              <button class="btn-ghost" id="btnReconcileBills">回填在线寄件两笔运费账单</button>
+            </div>
+            <div id="douyinLogisticsResult" class="result-box"></div>
           </div>
           <div class="card">
             <h2>🚨 停工熔断 / 人工挂起包裹 (manual_hold)</h2>
             <p class="muted">队首超 24h+6h 清醒时间未动工已自动收回；可直接指派织女 ID 或留空回池重派。</p>
             <div id="manualHoldList" class="list-stack"></div>
             <div id="manualHoldResult" class="result-box"></div>
-          </div>
-        </div>
-        <div class="grid-2" style="margin-top: 16px">
-          <div class="card">
-            <h2>🎁 平台自备开工套装待发清单（起步线材 + 二维码袋 + 封签）</h2>
+            <h2 style="margin-top: 18px">🎁 平台自备开工套装待发清单</h2>
             <p class="muted">新签约织女自动进入待发队列，填写发出单号后织女端可见并确认签收。</p>
             <div id="starterKitList" class="list-stack"></div>
             <div id="starterKitResult" class="result-box"></div>
-          </div>
-          <div class="card">
-            <h2>🚚 抖店发货单号 / 签收状态批量回导</h2>
-            <p class="muted">导入中通吉或抖店导出的物流 JSON 行，推进 <code>ready_to_ship -> shipped -> signed</code>。</p>
-            <label class="textarea-label">
-              抖店物流回导 JSON
-              <textarea id="douyinLogisticsJson" rows="4">[{"externalOrderId":"DY20261124001","trackingNo":"ZT7580000112233","carrierCode":"zhongtong"}]</textarea>
-            </label>
-            <div class="btn-group" style="margin-top: 8px">
-              <button class="btn-primary" id="btnImportDouyinLogistics">批量回导抖店物流单号</button>
-            </div>
-            <div id="douyinLogisticsResult" class="result-box"></div>
           </div>
         </div>
       </section>
@@ -140,14 +151,14 @@
         <div class="grid-2">
           <div class="card">
             <h2>⚡ 2小时 SLA 升级审照单 · 10秒极速仲裁台</h2>
-            <p class="muted">陪审团分差 ≥3 分或满 2h 不足 2 票高分时自动推入此处，绝不耽误当日下午揽收。</p>
+            <p class="muted">审核员满 2 小时未审结或疑似重复图自动推入此处，绝不耽误当日下午揽收。</p>
             <div id="arbitrateList" class="list-stack"></div>
           </div>
           <div class="card">
             <h2>🪪 四步准入漏斗：实物考级终验 &amp; 零押金签约开通</h2>
             <div class="form-col">
               <input id="funnelUserId" placeholder="候选人 userId (如 usr_hz_01)" value="usr_hz_candidate_01" />
-              <input id="funnelWeaverNo" placeholder="授予正式工号 (如 WV-JZH-018)" value="WV-JZH-018" />
+              <input id="funnelWeaverNo" placeholder="授予 7 位省码永久短码 (留空自动生成，如 ZJ26108)" value="ZJ26108" />
               <input id="funnelContractVer" placeholder="合作协议版本号" value="v2026.11" />
               <button class="btn-primary" id="btnApproveWeaver">确认协议签署 · 正式开通织女（零押金）</button>
             </div>

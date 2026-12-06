@@ -14,12 +14,10 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
-  VOLUNTEER_EXAM_ANSWER_KEY,
-  activateFanVolunteerAfterExam,
-  castVolunteerVote,
   createMockExternalPorts,
   dispatchCloudAction,
-  getBlindReviewCardForVolunteer,
+  getBlindReviewCardForReviewer,
+  listPendingReviewsForReviewer,
   loginOrMergeUser,
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
@@ -30,7 +28,9 @@ import {
   signAdminJwt,
   submitFinishedWork,
   submitFunnelEntryStep1,
+  submitReviewerDecision,
   sweepSettleEligiblePackages,
+  upsertReviewerAccount,
 } from "../index.ts";
 
 const SECRET = "wxtz-pr5a-regression-secret-2026";
@@ -116,118 +116,150 @@ test("P0-1: 7-day no-reason return (buyer_return_7d) NEVER registers returned go
   assert.equal(stocks.length, 0, "7d return ships back to ops hub, MUST NOT create weaverStock");
 });
 
-test("P0-2 & P0-3: weavers are strictly barred from volunteer blind review; exam is server-graded", async () => {
+test("P0-2 & P0-3: blind reviewer redacts weaverId and blocks self-review via both weaverOpenid and boundUserId", async () => {
   const db = new InMemoryDb();
   const ports = createMockExternalPorts();
   const t0 = Date.UTC(2026, 10, 29, 3, 0, 0);
 
-  // Create a user who has both mp-buyer openid and weaver role
-  const weaverLogin = await loginOrMergeUser(db, {
-    app: "mp-buyer",
-    openid: "oid_dual_weaver",
-    phone: "13900000010",
+  const weaver = (
+    await loginOrMergeUser(db, {
+      app: "mp-weaver",
+      openid: "oid_weaver_self",
+      phone: "13900000010",
+      nowUtcMs: t0,
+    })
+  ).user;
+
+  const otherWeaver = (
+    await loginOrMergeUser(db, {
+      app: "mp-weaver",
+      openid: "oid_weaver_other",
+      phone: "13900000011",
+      nowUtcMs: t0,
+    })
+  ).user;
+
+  const boundRev = await upsertReviewerAccount(db, {
+    username: "rev_bound_01",
+    displayName: "绑定审照员",
+    password: "password123",
+    boundUserId: weaver._id,
     nowUtcMs: t0,
   });
-  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, weaverLogin.user._id, () => true, (u) => ({
-    ...u,
-    roles: [...u.roles, "weaver"],
-  }));
+  const unboundRev = await upsertReviewerAccount(db, {
+    username: "rev_unbound_02",
+    displayName: "独立审照员",
+    password: "password456",
+    nowUtcMs: t0,
+  });
 
-  // Weaver cannot pass volunteer exam even with 100% correct answers
-  await assert.rejects(
-    () =>
-      activateFanVolunteerAfterExam(db, {
-        userId: weaverLogin.user._id,
-        answers: VOLUNTEER_EXAM_ANSWER_KEY,
-        nowUtcMs: t0,
-      }),
-    (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
-  );
-
-  // Fan user calls volunteer.getExam (no answers leaked)
-  const fanLogin = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_fan_p03", adminJwtSecret: SECRET, nowUtcMs: t0 },
-    "auth.login",
-    { phone: "13900000011" },
-  );
-  assert.equal(fanLogin.ok, true);
-  const examRes = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_fan_p03", adminJwtSecret: SECRET, nowUtcMs: t0 },
-    "volunteer.getExam",
-    {},
-  );
-  assert.equal(examRes.ok, true);
-  assert.equal((examRes as any).data.questions.length, 5);
-  assert.equal("answer" in (examRes as any).data.questions[0], false);
-
-  // Forged client `correctCount: 5` without answers MUST fail
-  const forged = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_fan_p03", adminJwtSecret: SECRET, nowUtcMs: t0 },
-    "volunteer.passExam",
-    { correctCount: 5 },
-  );
-  assert.equal(forged.ok, false);
-
-  // Wrong answers MUST fail
-  const wrong = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_fan_p03", adminJwtSecret: SECRET, nowUtcMs: t0 },
-    "volunteer.passExam",
-    { answers: { q1: "A", q2: "A", q3: "A", q4: "B", q5: "A" } },
-  );
-  assert.equal(wrong.ok, false);
-
-  // Full correct answers succeed
-  const okExam = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_fan_p03", adminJwtSecret: SECRET, nowUtcMs: t0 },
-    "volunteer.passExam",
-    { answers: VOLUNTEER_EXAM_ANSWER_KEY },
-  );
-  assert.equal(okExam.ok, true);
-  assert.equal((okExam as any).data.status, "active");
-
-  // If this volunteer later becomes a weaver, getCard and vote are immediately blocked
-  const fanUserId = (fanLogin as any).data.user._id as string;
   await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
-    _id: "rev_p02_guard",
+    _id: "rev_self_guard",
     scene: "shipment_qc",
-    targetId: "pkg_other",
-    weaverId: "usr_someone_else",
+    targetId: "pkg_self_guard",
+    weaverId: weaver._id,
     photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "s1" },
     photoFileIds: ["f1", "s1"],
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
-    requiredVotes: 5,
+    requiredVotes: 1,
     slaDeadlineAt: t0 + 2 * HOUR_MS,
     voteCount: 0,
     status: "pending",
     version: 1,
     createdAt: t0,
   });
+  await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+    _id: "rev_other_guard",
+    scene: "shipment_qc",
+    targetId: "pkg_other_guard",
+    weaverId: otherWeaver._id,
+    photoSlots: { frontOnScaleCard: "f2", sidePlumpness: "s2" },
+    photoFileIds: ["f2", "s2"],
+    imageHashes: [],
+    duplicateFlag: false,
+    isCalibrationSample: false,
+    requiredVotes: 1,
+    slaDeadlineAt: t0 + 2 * HOUR_MS,
+    voteCount: 0,
+    status: "pending",
+    version: 1,
+    createdAt: t0 + 100,
+  });
 
-  await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, fanUserId, () => true, (u) => ({
-    ...u,
-    roles: [...u.roles, "weaver"],
-  }));
-
+  // 1. Self-review blocked via boundUserId (even from a completely different guest openid!)
+  const boundPending = await listPendingReviewsForReviewer(db, {
+    reviewerId: boundRev._id,
+    nowUtcMs: t0 + 1000,
+  });
+  assert.deepEqual(
+    boundPending.pendingReviews.map((r) => r._id),
+    ["rev_other_guard"],
+  );
   await assert.rejects(
-    () => getBlindReviewCardForVolunteer(db, "rev_p02_guard", fanUserId),
+    () => getBlindReviewCardForReviewer(db, { reviewId: "rev_self_guard", reviewerId: boundRev._id }),
     (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
   );
   await assert.rejects(
     () =>
-      castVolunteerVote(db, {
-        reviewId: "rev_p02_guard",
-        volunteerUserId: fanUserId,
-        score: 5,
+      submitReviewerDecision(db, {
+        reviewId: "rev_self_guard",
+        reviewerId: boundRev._id,
+        verdict: "pass",
         dwellMs: 2500,
-        nowUtcMs: t0 + 5000,
+        nowUtcMs: t0 + 2000,
       }),
     (err: any) => err?.code === ERROR_CODES.FORBIDDEN,
   );
+
+  // 2. Self-review blocked via callerWeaverUserId (when weaver logs into an unbound reviewer account on her own mp-weaver openid)
+  const loginAsWeaverDevice = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_weaver_self", adminJwtSecret: SECRET, nowUtcMs: t0 + 2000 },
+    "reviewer.login",
+    { username: unboundRev.username, password: "password456" },
+  );
+  assert.equal(loginAsWeaverDevice.ok, true);
+  const revToken = (loginAsWeaverDevice as any).data.token as string;
+
+  const listViaWeaverDevice = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_weaver_self", adminJwtSecret: SECRET, reviewerToken: revToken, nowUtcMs: t0 + 2100 },
+    "reviewer.listPending",
+    {},
+  );
+  assert.equal(listViaWeaverDevice.ok, true);
+  assert.deepEqual(
+    (listViaWeaverDevice as any).data.pendingReviews.map((r: { _id: string }) => r._id),
+    ["rev_other_guard"],
+  );
+
+  const selfCardViaRouter = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_weaver_self", adminJwtSecret: SECRET, reviewerToken: revToken, nowUtcMs: t0 + 2200 },
+    "reviewer.getCard",
+    { reviewId: "rev_self_guard" },
+  );
+  assert.equal(selfCardViaRouter.ok, false);
+  if (!selfCardViaRouter.ok) assert.equal(selfCardViaRouter.code, ERROR_CODES.FORBIDDEN);
+
+  const selfDecideViaRouter = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_weaver_self", adminJwtSecret: SECRET, reviewerToken: revToken, nowUtcMs: t0 + 2300 },
+    "reviewer.decide",
+    { reviewId: "rev_self_guard", verdict: "pass", dwellMs: 2500 },
+  );
+  assert.equal(selfDecideViaRouter.ok, false);
+  if (!selfDecideViaRouter.ok) assert.equal(selfDecideViaRouter.code, ERROR_CODES.FORBIDDEN);
+
+  // 3. Blind card redacts weaverId for eligible review
+  const otherCard = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_weaver_self", adminJwtSecret: SECRET, reviewerToken: revToken, nowUtcMs: t0 + 2400 },
+    "reviewer.getCard",
+    { reviewId: "rev_other_guard" },
+  );
+  assert.equal(otherCard.ok, true);
+  assert.equal("weaverId" in (otherCard as any).data, false);
 });
 
-test("#18 & #19: 2-photo shipment QC submission & ~2s invisible volunteer dwell guard", async () => {
+test("#18 & #19: 2-photo shipment QC submission, ~2s reviewer dwell guard, reject partTags validation & rework queueSeq=1", async () => {
   const db = new InMemoryDb();
   const t0 = Date.UTC(2026, 10, 29, 4, 0, 0);
 
@@ -278,7 +310,7 @@ test("#18 & #19: 2-photo shipment QC submission & ~2s invisible volunteer dwell 
     (err: any) => err?.code === ERROR_CODES.VALIDATION_ERROR,
   );
 
-  // 2 photos succeed
+  // 2 photos succeed with requiredVotes = 1
   const sub = await submitFinishedWork(db, {
     packageId: "pkg_2p",
     weaverId: weaver._id,
@@ -289,30 +321,87 @@ test("#18 & #19: 2-photo shipment QC submission & ~2s invisible volunteer dwell 
   assert.equal(sub.nextStatus, "photo_review");
   const rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, sub.reviewId!);
   assert.deepEqual(rev?.photoFileIds, ["f_front", "f_side"]);
+  assert.equal(rev?.requiredVotes, 1);
 
-  // Fan volunteer: dwellMs < 2000 rejected; dwellMs = 2200 accepted (no 8s lock!)
-  const fan = (await loginOrMergeUser(db, { app: "mp-buyer", openid: "oid_fan_2s", phone: "13900000021", nowUtcMs: t0 })).user;
-  await activateFanVolunteerAfterExam(db, { userId: fan._id, answers: VOLUNTEER_EXAM_ANSWER_KEY, nowUtcMs: t0 });
+  const reviewer = await upsertReviewerAccount(db, {
+    username: "rev_2s_guard",
+    displayName: "两秒防误触审照员",
+    password: "password123",
+    nowUtcMs: t0,
+  });
 
+  // dwellMs < 2000 rejected
   await assert.rejects(
     () =>
-      castVolunteerVote(db, {
+      submitReviewerDecision(db, {
         reviewId: sub.reviewId!,
-        volunteerUserId: fan._id,
-        score: 5,
+        reviewerId: reviewer._id,
+        verdict: "pass",
         dwellMs: 1500,
         nowUtcMs: t0 + 3000,
       }),
     (err: any) => err?.code === ERROR_CODES.VALIDATION_ERROR,
   );
-  const voted = await castVolunteerVote(db, {
+
+  // reject without partTags or with invalid tag -> rejected
+  await assert.rejects(
+    () =>
+      submitReviewerDecision(db, {
+        reviewId: sub.reviewId!,
+        reviewerId: reviewer._id,
+        verdict: "reject",
+        partTags: [],
+        dwellMs: 2200,
+        nowUtcMs: t0 + 3500,
+      }),
+    (err: any) => err?.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+  await assert.rejects(
+    () =>
+      submitReviewerDecision(db, {
+        reviewId: sub.reviewId!,
+        reviewerId: reviewer._id,
+        verdict: "reject",
+        partTags: ["随意瞎编的标签"],
+        dwellMs: 2200,
+        nowUtcMs: t0 + 3600,
+      }),
+    (err: any) => err?.code === ERROR_CODES.VALIDATION_ERROR,
+  );
+
+  // reject with valid partTags at dwellMs = 2200 (no 8s lock!) moves package back to making at queueSeq = 1
+  const rejected = await submitReviewerDecision(db, {
     reviewId: sub.reviewId!,
-    volunteerUserId: fan._id,
-    score: 5,
+    reviewerId: reviewer._id,
+    verdict: "reject",
+    partTags: ["尺寸超差", "收口线头"],
     dwellMs: 2200,
     nowUtcMs: t0 + 4000,
   });
-  assert.equal(voted.reviewStatus, "pending");
+  assert.equal(rejected.reviewStatus, "rejected");
+  assert.equal(rejected.verdict, "reject");
+  const pkgAfterReject = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_2p");
+  assert.equal(pkgAfterReject?.status, "making");
+  assert.equal(pkgAfterReject?.queueSeq, 1);
+
+  // Re-submit and pass at dwellMs = 2200 -> awaiting_seal
+  const sub2 = await submitFinishedWork(db, {
+    packageId: "pkg_2p",
+    weaverId: weaver._id,
+    photoSlots: { frontOnScaleCard: "f_front_2", sidePlumpness: "f_side_2" },
+    imageHashes: ["h3", "h4"],
+    nowUtcMs: t0 + 5000,
+  });
+  const approved = await submitReviewerDecision(db, {
+    reviewId: sub2.reviewId!,
+    reviewerId: reviewer._id,
+    verdict: "pass",
+    dwellMs: 2200,
+    nowUtcMs: t0 + 7500,
+  });
+  assert.equal(approved.reviewStatus, "approved");
+  const pkgAfterApprove = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_2p");
+  assert.equal(pkgAfterApprove?.status, "awaiting_seal");
 });
 
 test("#10 Supply-demand gate: national silent reserve pool & closed recruitGate route to wait_capacity, admin releases to pending_contract", async () => {
@@ -442,9 +531,9 @@ test("#10 Veteran skip-review progression: zero-rework settled package awards +1
     imageHashes: [],
     duplicateFlag: false,
     isCalibrationSample: false,
-    requiredVotes: 5,
+    requiredVotes: 1,
     slaDeadlineAt: t0 - 9 * DAY_MS,
-    voteCount: 5,
+    voteCount: 1,
     status: "rejected",
     version: 2,
     createdAt: t0 - 10 * DAY_MS,

@@ -31,9 +31,12 @@ function walkSourceTs(srcRoot) {
 function rewriteImports(jsCode, depthFromOutRoot) {
   const sharedPrefix = depthFromOutRoot === 0 ? "./shared/index.mjs" : `${"../".repeat(depthFromOutRoot)}shared/index.mjs`;
   return jsCode
-    // Remove pure type-only empty import remnants if any
+    // Remove pure whitespace lines emitted by stripTypeScriptTypes (~10% smaller bundle)
+    .replace(/^[ \t]+$/gm, "")
     .replace(/(from\s+["'])@wxtz\/shared(["'])/g, `$1${sharedPrefix}$2`)
+    .replace(/(import\s*\(\s*["'])@wxtz\/shared(["']\s*\))/g, `$1${sharedPrefix}$2`)
     .replace(/(from\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/g, "$1.mjs$2")
+    .replace(/(^\s*import\s+["'](?:\.\.?\/[^"']+))\.ts(["'])/gm, "$1.mjs$2")
     .replace(/(import\s*\(\s*["'](?:\.\.?\/[^"']+))\.ts(["']\s*\))/g, "$1.mjs$2");
 }
 
@@ -72,11 +75,11 @@ export function buildCloudArtifact() {
   compileTree(path.join(ROOT, "packages/shared/src"), "shared");
   compileTree(path.join(ROOT, "packages/cloud/src"), "cloud");
 
-  // ESM entry wrapper with built-in `doctor` self-check & lazy CloudBase `wx-server-sdk` loader
+  // ESM entry wrapper with built-in `doctor` self-check & lazy SDK loader (`wx-server-sdk` or `@cloudbase/node-sdk`)
   const entryMjs = `import { ALL_COLLECTION_NAMES } from "./shared/index.mjs";
 import { InMemoryDb, createCloudMainHandler, createMockExternalPorts, dispatchCloudAction } from "./cloud/index.mjs";
 
-let cachedHandler = null;
+let cachedHandlerPromise = null;
 
 export async function doctor() {
   const db = new InMemoryDb();
@@ -93,16 +96,58 @@ export async function doctor() {
   };
 }
 
+async function createTcbCloudAdapter() {
+  const mod = await import("@cloudbase/node-sdk");
+  const tcb = mod.default ?? mod;
+  let app = null;
+  const resolvedEnv = process.env.WXTZ_TCB_ENV_ID || process.env.TCB_ENV || process.env.SCF_NAMESPACE || tcb.SYMBOL_CURRENT_ENV;
+  return {
+    DYNAMIC_CURRENT_ENV: resolvedEnv,
+    init(opts) {
+      const env = opts?.env || resolvedEnv;
+      const accessKey = String(process.env.WXTZ_CLOUDBASE_APIKEY || process.env.CLOUDBASE_APIKEY || "").trim() || undefined;
+      app = tcb.init({ env, ...(accessKey ? { accessKey } : {}) });
+    },
+    database() {
+      return app.database();
+    },
+    getWXContext() {
+      return {};
+    },
+    async getTempFileURL(opts) {
+      if (typeof app?.getTempFileURL === "function") {
+        return app.getTempFileURL(opts);
+      }
+      return { fileList: [] };
+    },
+  };
+}
+
+function getOrInitHandler() {
+  if (!cachedHandlerPromise) {
+    cachedHandlerPromise = (async () => {
+      const useTcbSdk = String(process.env.WXTZ_CLOUD_SDK || "").trim().toLowerCase() === "tcb";
+      if (useTcbSdk) {
+        const tcbAdapter = await createTcbCloudAdapter();
+        return createCloudMainHandler({ wxCloud: tcbAdapter, sdkFlavor: "tcb" });
+      }
+      const mod = await import("wx-server-sdk");
+      const wxCloud = mod.default ?? mod;
+      return createCloudMainHandler({ wxCloud, sdkFlavor: "wx" });
+    })().catch((err) => {
+      cachedHandlerPromise = null;
+      throw err;
+    });
+  }
+  return cachedHandlerPromise;
+}
+
 export async function main(event = {}, _context = {}) {
   if (event?.action === "__doctor") {
     return { ok: true, data: await doctor() };
   }
-  if (!cachedHandler) {
-    const mod = await import("wx-server-sdk");
-    const wxCloud = mod.default ?? mod;
-    cachedHandler = createCloudMainHandler({ wxCloud });
-  }
-  return cachedHandler(event);
+  const handler = await getOrInitHandler();
+  return handler(event);
 }
 `;
   fs.writeFileSync(path.join(OUT_DIR, "entry.mjs"), entryMjs, "utf8");
@@ -112,7 +157,10 @@ export async function main(event = {}, _context = {}) {
 let entryPromise = null;
 function loadEntry() {
   if (!entryPromise) {
-    entryPromise = import("./entry.mjs");
+    entryPromise = import("./entry.mjs").catch((err) => {
+      entryPromise = null;
+      throw err;
+    });
   }
   return entryPromise;
 }
@@ -134,6 +182,7 @@ exports.main = async function main(event, context) {
     main: "index.js",
     engines: { node: ">=18.0.0" },
     dependencies: {
+      "@cloudbase/node-sdk": "^4.2.1",
       "wx-server-sdk": "~2.6.3",
     },
   };
@@ -150,7 +199,7 @@ exports.main = async function main(event, context) {
     process.execPath,
     [
       "-e",
-      `const t0 = performance.now(); const fn = require(${JSON.stringify(path.join(OUT_DIR, "index.js"))}); fn.main({ action: "__doctor" }).then((res) => { const coldMs = Number((performance.now() - t0).toFixed(2)); if (!res.ok || !res.data.ok) process.exit(1); console.log(JSON.stringify({ ok: true, coldMs, data: res.data })); });`,
+      `const t0 = performance.now(); const fn = require(${JSON.stringify(path.join(OUT_DIR, "index.js"))}); fn.main({ action: "__doctor" }).then((res) => { const coldMs = Number((performance.now() - t0).toFixed(2)); if (!res.ok || !res.data.ok) process.exit(1); console.log(JSON.stringify({ ok: true, coldMs, data: res.data })); }).catch((err) => { console.error(err); process.exit(1); });`,
     ],
     { encoding: "utf8" },
   );
@@ -169,7 +218,8 @@ exports.main = async function main(event, context) {
   };
 }
 
-const isCli = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
+const isCli =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isCli) {
   const res = buildCloudArtifact();
   console.log(JSON.stringify(res, null, 2));

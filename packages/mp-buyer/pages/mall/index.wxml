@@ -17,8 +17,8 @@
     >48小时闪发余货专区</view>
   </view>
 
-  <block wx:for="{{products}}" wx:key="_id">
-    <view wx:if="{{item.saleType === tab}}" class="card prod-card">
+  <block wx:for="{{visibleProducts}}" wx:key="_id">
+    <view class="card prod-card">
       <view class="prod-header">
         <text class="prod-name">{{item.title || item.skuCode}}</text>
         <text wx:if="{{item.saleType === 'ready_stock'}}" class="pill-fast">现货 48 小时内发出</text>
@@ -28,7 +28,7 @@
       <view class="prod-footer">
         <view>
           <text class="prod-price">¥{{item.priceYuan}}</text>
-          <text class="prod-cap"> · 当前可接 {{item.availableUnits}} 件</text>
+          <text class="prod-cap"> · {{item.capacityLabel}}</text>
         </view>
         <view
           class="{{item.sellable ? 'btn-primary' : 'btn-disabled'}}"

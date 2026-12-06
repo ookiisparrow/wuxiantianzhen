@@ -89,6 +89,7 @@ function parseArgs(argv: string[]): DevArgs {
 
 const ARGS = parseArgs(process.argv.slice(2));
 const ADMIN_DIR = path.join(REPO_ROOT, "packages/admin");
+const DEMO_GUIDES_DIR = path.join(REPO_ROOT, "packages/mp-weaver/assets/guides");
 const UPLOAD_DIR = path.join(ARGS.dataDir, "uploads");
 const DB_FILE = path.join(ARGS.dataDir, "db.json");
 const INSTANCE_FILE = path.join(ARGS.dataDir, "instance.json");
@@ -106,6 +107,20 @@ const WX_OPEN_CONFIG = ARGS.mockPorts ? null : loadWeChatMiniAppConfigFromEnv(pr
 const WXPAY_PLATFORM_PUB_PEM = normalizePemEnv(process.env.WXTZ_WXPAY_PLATFORM_PUB_PEM);
 const WXPAY_API_V3_KEY = process.env.WXTZ_WXPAY_API_V3_KEY?.trim() || undefined;
 const WXPAY_MCH_ID = WXPAY_CONFIG?.mchId ?? process.env.WXTZ_WXPAY_MCH_ID?.trim() ?? undefined;
+const LEGAL_ENTITY_ID = process.env.WXTZ_LEGAL_ENTITY_ID?.trim() || undefined;
+const ADMIN_PASSCODE = process.env.WXTZ_ADMIN_PASSCODE;
+
+const MAX_BODY_BYTES = 20 * 1024 * 1024;
+
+class HttpRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
 let GIT_HEAD = "unknown";
 try {
@@ -125,16 +140,75 @@ function createDevPorts() {
     p.identity = wx.identity;
     p.contentSec = wx.contentSec;
     p.notify = wx.notify;
+    p.shipping = wx.shipping;
   }
   return p;
 }
 
-let db = new InMemoryDb();
+const MUTATING_DB_METHODS = new Set(["insert", "put", "atomicUpdate", "remove"]);
+
+interface TrackedDbState {
+  db: InMemoryDb;
+  rawDb: InMemoryDb;
+  dirtyAll: boolean;
+  dirtyCols: Set<string>;
+}
+
+function wrapDirtyTrackingDb(rawDb: InMemoryDb): TrackedDbState {
+  const state: TrackedDbState = {
+    db: rawDb,
+    rawDb,
+    dirtyAll: true,
+    dirtyCols: new Set(),
+  };
+
+  function makeProxy<T extends object>(target: T): T {
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        const val = Reflect.get(obj, prop, receiver);
+        if (typeof val !== "function") return val;
+        if (typeof prop === "string" && MUTATING_DB_METHODS.has(prop)) {
+          return function (this: unknown, col: string, ...rest: unknown[]) {
+            if (typeof col === "string") state.dirtyCols.add(col);
+            else state.dirtyAll = true;
+            return val.apply(obj, [col, ...rest]);
+          };
+        }
+        if (prop === "transaction") {
+          return function (this: unknown, fn: (tx: unknown) => Promise<unknown>) {
+            return val.call(obj, (tx: object) => fn(makeProxy(tx)));
+          };
+        }
+        return val.bind(obj);
+      },
+    });
+  }
+
+  state.db = makeProxy(rawDb);
+  return state;
+}
+
+let dbState = wrapDirtyTrackingDb(new InMemoryDb());
+let db = dbState.db;
 let ports = createDevPorts();
 let adminToken = "";
 /** Simulated clock offset for time fast-forward (ms). */
 let timeOffsetMs = 0;
 const clock = (): number => Date.now() + timeOffsetMs;
+
+const cachedCollections: Record<string, unknown[]> = {};
+const cachedCounts: Record<string, number> = {};
+let lastPersistedPortLogsTotal = -1;
+let persistSeq = 0;
+let persistChain: Promise<Record<string, number>> = Promise.resolve({});
+
+function countPortLogs(): number {
+  let n = 0;
+  for (const v of Object.values(ports.logs)) {
+    if (Array.isArray(v)) n += v.length;
+  }
+  return n;
+}
 
 function portModes(): Record<string, string> {
   const wxApps = WX_OPEN_CONFIG
@@ -167,36 +241,91 @@ function baseCtx(): Omit<CloudRequestContext, "invocationSource"> {
     db,
     ports,
     adminJwtSecret: JWT_SECRET,
+    adminPasscode: ADMIN_PASSCODE,
     bankCryptoSecret: BANK_CRYPTO_SECRET,
     webhookSecrets: configuredWebhookSecrets(),
     wxpayMchId: WXPAY_MCH_ID,
+    legalEntityId: LEGAL_ENTITY_ID,
     nowUtcMs: clock(),
   };
 }
 
 // ---------- persistence ----------
 
-async function persistDbAtomic(): Promise<Record<string, number>> {
-  fs.mkdirSync(ARGS.dataDir, { recursive: true });
-  const collections: Record<string, unknown[]> = {};
-  const counts: Record<string, number> = {};
-  for (const col of ALL_COLLECTION_NAMES) {
-    const docs = await db.find(col, () => true);
-    collections[col] = docs;
-    counts[col] = docs.length;
+function getCurrentCounts(): Record<string, number> {
+  return { ...cachedCounts };
+}
+
+/**
+ * Serialized dirty-aware atomic persistence:
+ *  - Skips full-DB clones and sync disk writes on pure read requests when nothing changed;
+ *  - On mutations, refreshes ONLY dirty collections, serializes via promise queue with unique temp paths
+ *    so concurrent requests never collide on `renameSync`, and flushes before HTTP response returns.
+ */
+async function persistDbAtomic(opts: { force?: boolean } = {}): Promise<Record<string, number>> {
+  const force = Boolean(opts.force);
+  const logsTotal = countPortLogs();
+  const hasDirtyData =
+    force ||
+    dbState.dirtyAll ||
+    dbState.dirtyCols.size > 0 ||
+    logsTotal !== lastPersistedPortLogsTotal ||
+    !fs.existsSync(DB_FILE);
+
+  if (!hasDirtyData) {
+    return getCurrentCounts();
   }
-  const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(
-    tmpFile,
-    JSON.stringify(
-      { updatedAt: new Date().toISOString(), runId: ARGS.runId, gitHead: GIT_HEAD, timeOffsetMs, counts, collections, portLogs: ports.logs },
-      null,
-      2,
-    ),
-    "utf8",
-  );
-  fs.renameSync(tmpFile, DB_FILE);
-  return counts;
+
+  const run = async (): Promise<Record<string, number>> => {
+    const curLogsTotal = countPortLogs();
+    const needFull = force || dbState.dirtyAll || !fs.existsSync(DB_FILE);
+    const colsToRefresh = needFull ? [...ALL_COLLECTION_NAMES] : [...dbState.dirtyCols];
+    if (!needFull && colsToRefresh.length === 0 && curLogsTotal === lastPersistedPortLogsTotal) {
+      return getCurrentCounts();
+    }
+
+    // Clear dirty flags BEFORE snapshotting so concurrent mutations arriving mid-await re-dirty cleanly
+    dbState.dirtyAll = false;
+    dbState.dirtyCols.clear();
+
+    fs.mkdirSync(ARGS.dataDir, { recursive: true });
+    for (const col of colsToRefresh) {
+      const docs = await dbState.rawDb.find(col as CollectionName, () => true);
+      cachedCollections[col] = docs;
+      cachedCounts[col] = docs.length;
+    }
+    for (const col of ALL_COLLECTION_NAMES) {
+      if (!(col in cachedCollections)) {
+        cachedCollections[col] = [];
+        cachedCounts[col] = 0;
+      }
+    }
+
+    lastPersistedPortLogsTotal = curLogsTotal;
+    const tmpFile = `${DB_FILE}.${process.pid}.${++persistSeq}.tmp`;
+    fs.writeFileSync(
+      tmpFile,
+      JSON.stringify(
+        {
+          updatedAt: new Date().toISOString(),
+          runId: ARGS.runId,
+          gitHead: GIT_HEAD,
+          timeOffsetMs,
+          counts: cachedCounts,
+          collections: cachedCollections,
+          portLogs: ports.logs,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    fs.renameSync(tmpFile, DB_FILE);
+    return getCurrentCounts();
+  };
+
+  persistChain = persistChain.then(run, run);
+  return persistChain;
 }
 
 async function hydrateDbFromDisk(): Promise<boolean> {
@@ -207,13 +336,15 @@ async function hydrateDbFromDisk(): Promise<boolean> {
       timeOffsetMs?: number;
     };
     if (!raw?.collections || typeof raw.collections !== "object") return false;
-    db = new InMemoryDb();
+    dbState = wrapDirtyTrackingDb(new InMemoryDb());
+    db = dbState.db;
     for (const col of ALL_COLLECTION_NAMES) {
       for (const doc of raw.collections[col] ?? []) {
-        if (doc && typeof doc._id === "string") await db.put(col as CollectionName, doc);
+        if (doc && typeof doc._id === "string") await dbState.rawDb.put(col as CollectionName, doc);
       }
     }
     timeOffsetMs = Number(raw.timeOffsetMs ?? 0) || 0;
+    dbState.dirtyAll = true;
     return true;
   } catch {
     return false;
@@ -221,10 +352,13 @@ async function hydrateDbFromDisk(): Promise<boolean> {
 }
 
 async function resetToSeed(): Promise<void> {
-  db = new InMemoryDb();
+  dbState = wrapDirtyTrackingDb(new InMemoryDb());
+  db = dbState.db;
   ports = createDevPorts();
   timeOffsetMs = 0;
-  await seedDevBaseline(db, { nowUtcMs: clock(), bankCryptoSecret: BANK_CRYPTO_SECRET });
+  lastPersistedPortLogsTotal = -1;
+  await seedDevBaseline(dbState.rawDb, { nowUtcMs: clock(), bankCryptoSecret: BANK_CRYPTO_SECRET });
+  dbState.dirtyAll = true;
 }
 
 // ---------- cron & time ----------
@@ -276,28 +410,168 @@ function getLanIpv4(): string | null {
   return null;
 }
 
-function readRawBody(req: http.IncomingMessage): Promise<string> {
+function escapeHtml(text: string): string {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function readRawBody(req: http.IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(Buffer.from(c)));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    let total = 0;
+    let settled = false;
+    req.on("data", (c: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new HttpRequestError(413, ERROR_CODES.VALIDATION_ERROR, `请求体超过大小限制（最大 ${Math.round(maxBytes / 1024 / 1024)}MB）`));
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
   const raw = (await readRawBody(req)).trim();
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HttpRequestError(400, ERROR_CODES.VALIDATION_ERROR, "请求体必须是合法 JSON 对象");
+    }
+    return parsed as Record<string, any>;
+  } catch (err) {
+    if (err instanceof HttpRequestError) throw err;
+    throw new HttpRequestError(400, ERROR_CODES.VALIDATION_ERROR, "请求体必须是合法 JSON 对象");
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent || res.writableEnded) return;
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(body));
 }
 
-function sendFile(res: http.ServerResponse, file: string): void {
-  res.writeHead(200, { "Content-Type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream" });
-  fs.createReadStream(file).pipe(res);
+function resolveLocalDemoAssetPath(rawName: string): string {
+  const lower = path.basename(rawName).toLowerCase();
+  const isBad = lower.includes("bad");
+  const isSide = lower.includes("side");
+  const fileName = isSide ? (isBad ? "side-bad.png" : "side-ok.png") : isBad ? "front-bad.png" : "front-ok.png";
+  return path.join(DEMO_GUIDES_DIR, fileName);
+}
+
+/** Copy-on-write recursive URL rewriter: allocates zero clones when no `cloud://local/` string is present. */
+function rewriteLocalCloudUrls<T>(value: T, origin: string): T {
+  if (typeof value === "string") {
+    if (value.startsWith("cloud://local/")) {
+      const name = value.slice("cloud://local/".length).replace(/^\/+/, "");
+      return `${origin}/__dev/demo/${encodeURIComponent(name)}` as unknown as T;
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    let copy: unknown[] | null = null;
+    for (let i = 0; i < value.length; i++) {
+      const orig = value[i];
+      const next = rewriteLocalCloudUrls(orig, origin);
+      if (next !== orig) {
+        if (copy === null) copy = value.slice();
+        copy[i] = next;
+      }
+    }
+    return (copy ?? value) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    let copy: Record<string, unknown> | null = null;
+    for (const [k, orig] of Object.entries(rec)) {
+      const next = rewriteLocalCloudUrls(orig, origin);
+      if (next !== orig) {
+        if (copy === null) copy = { ...rec };
+        copy[k] = next;
+      }
+    }
+    return (copy ?? value) as T;
+  }
+  return value;
+}
+
+function resolveSafeFileInside(rootDir: string, relPath: string): string | null {
+  if (!relPath || relPath.includes("\0")) return null;
+  const rootAbs = path.resolve(rootDir);
+  const candidate = path.resolve(rootAbs, relPath);
+  if (candidate !== rootAbs && !candidate.startsWith(rootAbs + path.sep)) {
+    return null;
+  }
+  try {
+    const realRoot = fs.realpathSync(rootAbs);
+    const realTarget = fs.realpathSync(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    const st = fs.statSync(realTarget);
+    if (!st.isFile()) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+function sendFile(req: http.IncomingMessage, res: http.ServerResponse, file: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(file);
+    if (!st.isFile()) {
+      sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: "File not found" });
+      return;
+    }
+  } catch {
+    sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: "File not found" });
+    return;
+  }
+  const etag = `W/"${st.size}-${Math.floor(st.mtimeMs)}"`;
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag, "Cache-Control": "no-cache" });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": MIME[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+    "Content-Length": String(st.size),
+    ETag: etag,
+    "Cache-Control": "no-cache",
+  });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(file);
+  stream.on("error", (err) => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, code: "FILE_READ_ERROR", message: err.message });
+    } else {
+      res.destroy(err);
+    }
+  });
+  stream.pipe(res);
 }
 
 function httpStatusForCode(code: string): number {
@@ -319,9 +593,10 @@ const DESIGN_ALIASES: Record<string, string> = {
 function renderDevPanelHtml(lanIp: string | null): string {
   const lanHint = lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : "未检测到局域网 IP";
   const modes = Object.entries(portModes())
-    .map(([k, v]) => `<span><code>${k}</code> ${v}</span>`)
+    .map(([k, v]) => `<span><code>${escapeHtml(k)}</code> ${escapeHtml(v)}</span>`)
     .join("");
-  const cronButtons = CRON_ACTIONS.map((a) => `<button onclick="runCron('${a}')">${a.replace("cron.", "")}</button>`).join("");
+  const cronButtons = CRON_ACTIONS.map((a) => `<button onclick="runCron('${a}')">${escapeHtml(a.replace("cron.", ""))}</button>`).join("");
+  const dbRelDisplay = escapeHtml(path.relative(REPO_ROOT, DB_FILE) || DB_FILE);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -348,8 +623,8 @@ function renderDevPanelHtml(lanIp: string | null): string {
   <div class="wrap">
     <div class="card">
       <h1>本机联调控制台</h1>
-      <p class="muted">数据文件 <code>${path.relative(REPO_ROOT, DB_FILE) || DB_FILE}</code> · <a href="/">运营总控台</a> · <a href="/preview">HTML 预览目录</a></p>
-      <div class="row"><span>本机 API <code>http://127.0.0.1:${ARGS.port}/wxtz-api</code></span><span>真机 API <code>${lanHint}</code></span></div>
+      <p class="muted">数据文件 <code>${dbRelDisplay}</code> · <a href="/">运营总控台</a> · <a href="/preview">HTML 预览目录</a></p>
+      <div class="row"><span>本机 API <code>http://127.0.0.1:${ARGS.port}/wxtz-api</code></span><span>真机 API <code>${escapeHtml(lanHint)}</code></span></div>
       <h2 style="margin-top:12px">外部接口</h2>
       <div class="modes">${modes}</div>
     </div>
@@ -429,7 +704,12 @@ function renderDevPanelHtml(lanIp: string | null): string {
 // ---------- routes ----------
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp: string | null): Promise<void> {
-  const url = new URL(req.url ?? "/", `http://127.0.0.1:${ARGS.port}`);
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", `http://127.0.0.1:${ARGS.port}`);
+  } catch {
+    return sendJson(res, 400, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "Malformed request URL" });
+  }
   const p = url.pathname;
 
   if (req.method === "GET" && p === "/dev") {
@@ -438,9 +718,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
     return;
   }
 
-  if (req.method === "GET" && DESIGN_ALIASES[p]) {
-    const file = path.join(REPO_ROOT, DESIGN_ALIASES[p]!);
-    if (fs.existsSync(file)) return sendFile(res, file);
+  if ((req.method === "GET" || req.method === "HEAD") && DESIGN_ALIASES[p]) {
+    const file = resolveSafeFileInside(REPO_ROOT, DESIGN_ALIASES[p]!);
+    if (file) return sendFile(req, res, file);
   }
 
   if (handleHtmlPreviewRequest(req, res, { repoRoot: REPO_ROOT, port: ARGS.port, indexPaths: ["/preview", "/preview/"] })) {
@@ -466,12 +746,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 
   if (req.method === "GET" && p === "/__dev/bootstrap") {
     const counts = await persistDbAtomic();
+    const reqHost = req.headers.host || `127.0.0.1:${ARGS.port}`;
+    const isLoopbackReq = /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(reqHost);
+    const origin = isLoopbackReq ? `http://127.0.0.1:${ARGS.port}` : `http://${reqHost}`;
     return sendJson(res, 200, {
       ok: true,
       mode: "local-dev",
-      apiUrl: `http://127.0.0.1:${ARGS.port}/wxtz-api`,
+      apiUrl: `${origin}/wxtz-api`,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
-      devPanelUrl: `http://127.0.0.1:${ARGS.port}/dev`,
+      devPanelUrl: `${origin}/dev`,
       adminToken,
       ports: portModes(),
       counts,
@@ -479,12 +762,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
   }
 
   if (req.method === "GET" && p === "/__dev/state") {
-    const [orders, pkgs, reviews, counts] = await Promise.all([
-      db.find<OrderDoc>(COLLECTIONS.ORDERS, () => true),
-      db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true),
-      db.find<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, () => true),
-      persistDbAtomic(),
-    ]);
+    const counts = await persistDbAtomic();
+    const orders = (cachedCollections[COLLECTIONS.ORDERS] ?? []) as OrderDoc[];
+    const pkgs = (cachedCollections[COLLECTIONS.ORDER_PACKAGES] ?? []) as OrderPackageDoc[];
+    const reviews = (cachedCollections[COLLECTIONS.PHOTO_REVIEWS] ?? []) as PhotoReviewDoc[];
     return sendJson(res, 200, {
       ok: true,
       nowUtcMs: clock(),
@@ -502,7 +783,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       const body = await readJsonBody(req);
       if (body.reset) {
         timeOffsetMs = 0;
-        await persistDbAtomic();
+        await persistDbAtomic({ force: true });
         return sendJson(res, 200, { ok: true, nowUtcMs: clock(), offsetMs: 0 });
       }
       const ms = Number(body.advanceMs);
@@ -510,7 +791,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
         return sendJson(res, 400, { ok: false, message: "advanceMs 须为 1 到 60 天之间的毫秒数" });
       }
       const crons = await advanceTime(ms);
-      await persistDbAtomic();
+      await persistDbAtomic({ force: true });
       return sendJson(res, 200, { ok: true, nowUtcMs: clock(), offsetMs: timeOffsetMs, crons });
     }
   }
@@ -523,7 +804,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       wxTransactionId: `WX_LOCAL_${Date.now()}`,
     });
     await persistDbAtomic();
-    return sendJson(res, 200, apiRes);
+    const origin = `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}`;
+    return sendJson(res, 200, rewriteLocalCloudUrls(apiRes, origin));
   }
 
   if (req.method === "POST" && p === "/__dev/simulate-kuaidi100") {
@@ -537,14 +819,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       shippingCostFen: body.shippingCostFen !== undefined ? Number(body.shippingCostFen) : 550,
     });
     await persistDbAtomic();
-    return sendJson(res, 200, apiRes);
+    const origin = `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}`;
+    return sendJson(res, 200, rewriteLocalCloudUrls(apiRes, origin));
   }
 
   if (req.method === "POST" && p === "/__dev/cron") {
     const body = await readJsonBody(req);
     const apiRes = await runCron(String(body.action ?? ""));
     await persistDbAtomic();
-    return sendJson(res, 200, apiRes);
+    const origin = `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}`;
+    return sendJson(res, 200, rewriteLocalCloudUrls(apiRes, origin));
   }
 
   if (req.method === "POST" && p === "/__dev/reset") {
@@ -563,9 +847,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
     return sendJson(res, 200, { ok: true, fileID: `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}/__dev/uploads/${outName}` });
   }
 
-  if (req.method === "GET" && p.startsWith("/__dev/uploads/")) {
-    const target = path.resolve(UPLOAD_DIR, path.basename(p));
-    if (target.startsWith(UPLOAD_DIR) && fs.existsSync(target)) return sendFile(res, target);
+  if ((req.method === "GET" || req.method === "HEAD") && p.startsWith("/__dev/uploads/")) {
+    let rawSeg: string;
+    try {
+      rawSeg = decodeURIComponent(p.slice("/__dev/uploads/".length));
+    } catch {
+      return sendJson(res, 400, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "Malformed upload path" });
+    }
+    const base = path.basename(rawSeg);
+    if (base && base !== "." && base !== "..") {
+      const target = resolveSafeFileInside(UPLOAD_DIR, base);
+      if (target) return sendFile(req, res, target);
+    }
+  }
+
+  if ((req.method === "GET" || req.method === "HEAD") && p.startsWith("/__dev/demo/")) {
+    let decodedName: string;
+    try {
+      decodedName = decodeURIComponent(p.slice("/__dev/demo/".length));
+    } catch {
+      return sendJson(res, 400, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "Malformed demo asset path" });
+    }
+    const target = resolveLocalDemoAssetPath(decodedName);
+    if (fs.existsSync(target) && fs.statSync(target).isFile()) return sendFile(req, res, target);
   }
 
   if (req.method === "POST" && p === "/webhook/kuaidi100") {
@@ -613,19 +917,30 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
         invocationSource: isInternal ? "internal" : body.openid ? "mp_client" : "http_gateway",
         allowPlaintextPhoneLogin: !ARGS.strictAuth,
         adminToken: body.adminToken ?? bearer,
+        reviewerToken:
+          typeof body.reviewerToken === "string" && body.reviewerToken.trim()
+            ? body.reviewerToken.trim()
+            : undefined,
         nowUtcMs: typeof body.nowUtcMs === "number" ? body.nowUtcMs : clock(),
       },
       String(body.action ?? ""),
       body.payload ?? {},
     );
     await persistDbAtomic();
-    return sendJson(res, 200, apiRes);
+    const origin = `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}`;
+    return sendJson(res, 200, rewriteLocalCloudUrls(apiRes, origin));
   }
 
-  if (req.method === "GET") {
-    const rel = p === "/" ? "index.html" : p.replace(/^\/+/, "");
-    const target = path.resolve(ADMIN_DIR, rel);
-    if (target.startsWith(ADMIN_DIR) && fs.existsSync(target) && fs.statSync(target).isFile()) return sendFile(res, target);
+  if (req.method === "GET" || req.method === "HEAD") {
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(p);
+    } catch {
+      return sendJson(res, 400, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "Malformed URL path" });
+    }
+    const rel = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+    const target = resolveSafeFileInside(ADMIN_DIR, rel);
+    if (target) return sendFile(req, res, target);
   }
 
   sendJson(res, 404, { ok: false, code: "NOT_FOUND", message: `Unknown route ${req.method} ${p}` });
@@ -636,7 +951,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 async function main(): Promise<void> {
   const hydrated = !ARGS.reset && (await hydrateDbFromDisk());
   if (!hydrated) await resetToSeed();
-  await persistDbAtomic();
+  await persistDbAtomic({ force: true });
 
   adminToken = signAdminJwt({ sub: "usr_admin_local", role: "admin", exp: Date.now() + 30 * DAY_MS }, JWT_SECRET);
   const lanIp = getLanIpv4();
@@ -651,6 +966,14 @@ async function main(): Promise<void> {
       return;
     }
     handle(req, res, lanIp).catch((err: unknown) => {
+      if (res.headersSent || res.writableEnded) {
+        res.destroy();
+        return;
+      }
+      if (err instanceof HttpRequestError) {
+        sendJson(res, err.status, { ok: false, code: err.code, message: err.message });
+        return;
+      }
       sendJson(res, 500, { ok: false, code: "LOCAL_DEV_ERROR", message: err instanceof Error ? err.message : String(err) });
     });
   });
@@ -687,12 +1010,21 @@ async function main(): Promise<void> {
   });
 
   let cronTimer: NodeJS.Timeout | undefined;
+  let cronRunning = false;
   if (ARGS.autoCron) {
     cronTimer = setInterval(() => {
+      if (cronRunning) return;
+      cronRunning = true;
       void (async () => {
-        await runCron("cron.dispatchTick");
-        await runCron("cron.fiveMinuteWatchdog");
-        await persistDbAtomic();
+        try {
+          await runCron("cron.dispatchTick");
+          await runCron("cron.fiveMinuteWatchdog");
+          await persistDbAtomic();
+        } catch (err) {
+          console.error("[wxtz-dev] autoCron tick failed:", err instanceof Error ? err.message : String(err));
+        } finally {
+          cronRunning = false;
+        }
       })();
     }, 60_000);
   }

@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COLLECTIONS,
+  ERROR_CODES,
   HOUR_MS,
   ZERO_FEN,
   asFen,
   type PatternDoc,
+  type PhotoReviewDoc,
   type StyleDoc,
   type YarnCatalogDoc,
 } from "@wxtz/shared";
@@ -16,7 +18,9 @@ import {
   createMockExternalPorts,
   dispatchCloudAction,
   signAdminJwt,
+  signReviewerJwt,
   verifyAdminJwt,
+  verifyReviewerJwt,
   type AuditLogDoc,
   type WxCloudCollection,
   type WxCloudDatabase,
@@ -185,7 +189,7 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit c
     craftFeeFen: asFen(2800),
     weaverShipShareFen: asFen(300),
     ownerType: "platform",
-    qcOwner: "volunteer_or_admin",
+    qcOwner: "reviewer_or_admin",
     royaltyFen: ZERO_FEN,
     creatorQcFeeFen: ZERO_FEN,
     trafficCommissionBp: 0,
@@ -360,4 +364,264 @@ test("Unified router dispatchCloudAction: auth, weaver UGC check, zero-deposit c
   );
   assert.equal(arbRes.ok, true);
   assert.equal((arbRes as any).data.reviewStatus, "approved");
+});
+
+test("Reviewer router contract: admin.upsertReviewer/listReviewers, cross-role JWT isolation, mp-weaver-only login, and legacy volunteer.* removal", async () => {
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const t0 = Date.UTC(2026, 10, 28, 2, 0, 0);
+  const adminToken = signAdminJwt({ sub: "usr_admin_rev", role: "admin", exp: t0 + 12 * HOUR_MS }, TEST_SECRET);
+
+  // Admin creates reviewer account & passwordHash is never returned
+  const created = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 },
+    "admin.upsertReviewer",
+    { username: "Rev_Staff_01", displayName: "审照员A", password: "secret_01" },
+  );
+  assert.equal(created.ok, true);
+  assert.equal((created as any).data._id, "revacc_rev_staff_01");
+  assert.equal((created as any).data.username, "rev_staff_01");
+  assert.equal("passwordHash" in (created as any).data, false);
+
+  const list = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 10 },
+    "admin.listReviewers",
+    {},
+  );
+  assert.equal(list.ok, true);
+  assert.equal((list as any).data.length, 1);
+  assert.equal("passwordHash" in (list as any).data[0], false);
+
+  // Reviewer login succeeds on mp-weaver even with an unregistered openid (no users record)
+  const loginRes = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 100 },
+    "reviewer.login",
+    { username: "REV_STAFF_01", password: "secret_01" },
+  );
+  assert.equal(loginRes.ok, true);
+  const reviewerToken = (loginRes as any).data.token as string;
+  const parsedClaims = verifyReviewerJwt(reviewerToken, TEST_SECRET, t0 + 200);
+  assert.equal(parsedClaims.sub, "revacc_rev_staff_01");
+  assert.equal(parsedClaims.role, "reviewer");
+
+  // Reviewer login rejected on mp-buyer & rejected on wrong password
+  const buyerLogin = await dispatchCloudAction(
+    { db, ports, app: "mp-buyer", openid: "oid_buyer_try", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 100 },
+    "reviewer.login",
+    { username: "rev_staff_01", password: "secret_01" },
+  );
+  assert.equal(buyerLogin.ok, false);
+  if (!buyerLogin.ok) assert.equal(buyerLogin.code, ERROR_CODES.FORBIDDEN);
+
+  const wrongPwd = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 100 },
+    "reviewer.login",
+    { username: "rev_staff_01", password: "wrong_pwd" },
+  );
+  assert.equal(wrongPwd.ok, false);
+  if (!wrongPwd.ok) assert.equal(wrongPwd.code, ERROR_CODES.FORBIDDEN);
+
+  // Cross-role JWT isolation: admin JWT rejected by reviewer.*, reviewer JWT rejected by admin.*
+  const adminOnReviewer = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, reviewerToken: adminToken, nowUtcMs: t0 + 200 },
+    "reviewer.listPending",
+    {},
+  );
+  assert.equal(adminOnReviewer.ok, false);
+  if (!adminOnReviewer.ok) assert.equal(adminOnReviewer.code, ERROR_CODES.FORBIDDEN);
+
+  const reviewerOnAdmin = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: TEST_SECRET, adminToken: reviewerToken, nowUtcMs: t0 + 200 },
+    "admin.listReviewers",
+    {},
+  );
+  assert.equal(reviewerOnAdmin.ok, false);
+  if (!reviewerOnAdmin.ok) assert.equal(reviewerOnAdmin.code, ERROR_CODES.FORBIDDEN);
+
+  // Pending review -> decide -> update displayName without password preserves counters and passwordHash
+  await db.insert<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+    _id: "rev_rt_01",
+    scene: "funnel_portfolio",
+    targetId: "funnel_usr_x",
+    weaverId: "usr_x",
+    skuCode: "TZ-SASA-01",
+    photoFileIds: ["f1", "f2"],
+    imageHashes: [],
+    duplicateFlag: false,
+    isCalibrationSample: false,
+    requiredVotes: 1,
+    slaDeadlineAt: t0 + 2 * HOUR_MS,
+    voteCount: 0,
+    status: "pending",
+    version: 1,
+    createdAt: t0,
+  });
+
+  const dec = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, reviewerToken, nowUtcMs: t0 + 500 },
+    "reviewer.decide",
+    { reviewId: "rev_rt_01", verdict: "pass", dwellMs: 2100 },
+  );
+  assert.equal(dec.ok, true);
+
+  // Updating displayName without password preserves counters & existing password
+  const updated = await dispatchCloudAction(
+    { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 600 },
+    "admin.upsertReviewer",
+    { username: "rev_staff_01", displayName: "审照员A-改名" },
+  );
+  assert.equal(updated.ok, true);
+  assert.equal((updated as any).data.totalCount, 1);
+  assert.equal((updated as any).data.passCount, 1);
+  const reLogin = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 700 },
+    "reviewer.login",
+    { username: "rev_staff_01", password: "secret_01" },
+  );
+  assert.equal(reLogin.ok, true);
+
+  // Disabling reviewer immediately blocks both login and existing JWT calls
+  await dispatchCloudAction(
+    { db, ports, adminJwtSecret: TEST_SECRET, adminToken, nowUtcMs: t0 + 800 },
+    "admin.upsertReviewer",
+    { username: "rev_staff_01", displayName: "审照员A-改名", status: "disabled" },
+  );
+  const disabledLogin = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 900 },
+    "reviewer.login",
+    { username: "rev_staff_01", password: "secret_01" },
+  );
+  assert.equal(disabledLogin.ok, false);
+  if (!disabledLogin.ok) assert.equal(disabledLogin.code, ERROR_CODES.FORBIDDEN);
+
+  const disabledCall = await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_unregistered_staff", adminJwtSecret: TEST_SECRET, reviewerToken, nowUtcMs: t0 + 900 },
+    "reviewer.listPending",
+    {},
+  );
+  assert.equal(disabledCall.ok, false);
+  if (!disabledCall.ok) assert.equal(disabledCall.code, ERROR_CODES.FORBIDDEN);
+
+  // All legacy volunteer.* actions return NOT_FOUND
+  for (const legacyAction of [
+    "volunteer.getExam",
+    "volunteer.passExam",
+    "volunteer.listPending",
+    "volunteer.getCard",
+    "volunteer.vote",
+  ]) {
+    const res = await dispatchCloudAction(
+      { db, ports, app: "mp-buyer", openid: "oid_buyer_try", adminJwtSecret: TEST_SECRET, nowUtcMs: t0 + 900 },
+      legacyAction,
+      {},
+    );
+    assert.equal(res.ok, false, `Expected ${legacyAction} to fail`);
+    if (!res.ok) assert.equal(res.code, ERROR_CODES.NOT_FOUND);
+  }
+});
+
+test("createCloudMainHandler forwards reviewerToken on RPC invocations", async () => {
+  const store = new Map<string, Map<string, Record<string, unknown>>>();
+  const getColMap = (name: string) => {
+    let m = store.get(name);
+    if (!m) {
+      m = new Map();
+      store.set(name, m);
+    }
+    return m;
+  };
+  const mockDb: WxCloudDatabase = {
+    collection(name: string): WxCloudCollection {
+      const col = getColMap(name);
+      return {
+        doc(id: string) {
+          return {
+            async get() {
+              const found = col.get(id);
+              return found ? { data: structuredClone(found) } : {};
+            },
+            async set({ data }) {
+              col.set(id, structuredClone(data));
+            },
+            async remove() {
+              return { stats: { removed: col.delete(id) ? 1 : 0 } };
+            },
+          };
+        },
+        async add({ data }) {
+          const id = String(data._id ?? "");
+          if (col.has(id)) throw new Error("errCode: -502001 duplicate key error");
+          const copy = structuredClone(data);
+          delete copy._id;
+          col.set(id, copy);
+        },
+        where() {
+          return {
+            limit(n: number) {
+              return {
+                async get() {
+                  const arr: unknown[] = [];
+                  for (const [id, doc] of col.entries()) {
+                    if (arr.length >= n) break;
+                    arr.push({ ...structuredClone(doc), _id: id });
+                  }
+                  return { data: arr };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+    async runTransaction<T>(fn: (tx: WxCloudDatabase) => Promise<T>): Promise<T> {
+      return fn(mockDb);
+    },
+  };
+
+  let curOpenid: string | undefined;
+  let curAppId: string | undefined;
+  const main = createCloudMainHandler({
+    wxCloud: {
+      DYNAMIC_CURRENT_ENV: "DYNAMIC",
+      init() {},
+      database() {
+        return mockDb;
+      },
+      getWXContext() {
+        return { OPENID: curOpenid, APPID: curAppId };
+      },
+    },
+    adminJwtSecret: TEST_SECRET,
+    appByAppId: { "wxtz-mp-weaver-placeholder": "mp-weaver" },
+  });
+
+  const adminToken = signAdminJwt({ sub: "usr_admin_rpc", role: "admin", exp: Date.now() + HOUR_MS }, TEST_SECRET);
+  const up = await main({
+    action: "admin.upsertReviewer",
+    adminToken,
+    payload: { username: "rev_rpc_01", displayName: "RPC审照员", password: "password123" },
+  });
+  assert.equal(up.ok, true);
+
+  curOpenid = "oid_rpc_staff";
+  curAppId = "wxtz-mp-weaver-placeholder";
+  const login = await main({
+    action: "reviewer.login",
+    payload: { username: "rev_rpc_01", password: "password123" },
+  });
+  assert.equal(login.ok, true);
+  const reviewerToken = (login as any).data.token as string;
+  const signCheck = signReviewerJwt(
+    { sub: "revacc_rev_rpc_01", username: "rev_rpc_01", displayName: "RPC审照员", role: "reviewer", exp: Date.now() + HOUR_MS },
+    TEST_SECRET,
+  );
+  assert.equal(typeof signCheck, "string");
+
+  const pending = await main({
+    action: "reviewer.listPending",
+    reviewerToken,
+    payload: {},
+  });
+  assert.equal(pending.ok, true);
+  assert.equal((pending as any).data.stats.pendingCount, 0);
 });

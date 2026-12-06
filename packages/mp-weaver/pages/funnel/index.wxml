@@ -42,7 +42,7 @@
 
   <!-- ===== 阶段 A：首次报名向导（5 步）与提交后等待 ===== -->
   <view class="funnel-body" wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && !portfolioSubmitted}}">
-    <view class="step-pane" wx:if="{{wizardStep === 'welcome'}}">
+    <view class="step-pane welcome-pane" wx:if="{{wizardStep === 'welcome'}}">
       <view class="step-head">
         <text class="t-h1">在家钩织，自由接单</text>
       </view>
@@ -61,6 +61,10 @@
         </view>
       </view>
       <view class="inline-alert" wx:if="{{inlineError}}">{{inlineError}}</view>
+      <view class="version-footer" bindtap="onTapVersionFooter">
+        <text class="version-footer-text">{{versionText}}</text>
+        <text class="version-footer-hint" wx:if="{{versionTapHint}}">{{versionTapHint}}</text>
+      </view>
     </view>
 
     <view class="step-pane" wx:if="{{wizardStep === 'region'}}">
@@ -183,7 +187,7 @@
     <view class="step-pane">
       <view class="step-head compact-head">
         <text class="t-h1">钩一只小蘑菇</text>
-        <text class="t-desc">用家里的 4 股棉线钩（约 40 分钟），留好小蘑菇别拆。</text>
+        <text class="t-desc">{{trialRejected ? (trialRejectReason || '上次照片不够清楚，调整后再拍一次（共 2 次机会）。') : '用家里的 4 股棉线钩（约 40 分钟），留好小蘑菇别拆。'}}</text>
       </view>
       <view class="l1-card compact-card stitch-card">
         <view class="stitch-row" wx:for="{{mushroomStitches}}" wx:key="r">
@@ -202,7 +206,7 @@
     <view class="step-pane">
       <view class="step-head compact-head">
         <text class="t-h1">拍小蘑菇正面和侧面</text>
-        <text class="t-desc">正面放白纸上配把尺子一起拍，侧面轻捏拍清圆鼓和收口。</text>
+        <text class="t-desc">{{trialRejected ? '请把小蘑菇对焦拍清，正面配直尺、侧面拍清收口后再交一次。' : '正面放白纸上配把尺子一起拍，侧面轻捏拍清圆鼓和收口。'}}</text>
       </view>
       <view class="trial-photo-grid">
         <view
@@ -331,7 +335,7 @@
     <view class="step-pane">
       <view class="step-head compact-head">
         <text class="t-h1">自己去驿站寄</text>
-        <text class="t-desc">包裹里放张纸写你手机号后 4 位 {{phoneTail4}}（寄出后不退实物不报邮费）。</text>
+        <text class="t-desc">包裹里放张纸{{phoneTail4 ? '写你手机号后 4 位 ' + phoneTail4 : '写你手机号后 4 位'}}（寄出后不退实物不报邮费）。</text>
       </view>
       <view class="l1-card compact-card" style="margin-bottom: 18rpx;">
         <view class="wh-head">
@@ -523,6 +527,20 @@
   <view class="screen-cta cta-col" wx:if="{{funnelStage === 'approved'}}">
     <button class="btn-primary" bindtap="onGoWorkbench">进入接单工作台</button>
     <view class="v10-link-btn full" bindtap="onOpenBankCard">先绑好收款储蓄卡（也可领钱时再绑）</view>
+  </view>
+
+  <!-- ===== 阶段 F：暂未通过冷却期 ===== -->
+  <view class="funnel-body" wx:if="{{funnelStage === 'rejected'}}">
+    <view class="step-pane onboard-flex">
+      <view class="onboard-center">
+        <view class="pass-pill warn-pill">本次暂未通过</view>
+        <text class="t-h1 center-txt">先歇一阵子，30 天后可重新报名</text>
+        <text class="t-desc center-txt">感谢认真试钩，多练熟常见针法后欢迎下次再来。</text>
+      </view>
+    </view>
+  </view>
+  <view class="screen-cta" wx:if="{{funnelStage === 'rejected'}}">
+    <button class="btn-outline" bindtap="syncStage">刷新状态</button>
   </view>
 
   <!-- 完整合作协议 17px 适老阅读抽屉 -->

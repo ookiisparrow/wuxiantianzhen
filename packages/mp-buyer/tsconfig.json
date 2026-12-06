@@ -5,5 +5,5 @@
     "moduleResolution": "Bundler",
     "types": []
   },
-  "include": ["app.ts", "utils/**/*.ts", "pages/**/*.ts"]
+  "include": ["typings/**/*.d.ts", "app.ts", "utils/**/*.ts", "pages/**/*.ts"]
 }

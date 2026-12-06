@@ -15,24 +15,41 @@ export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtc
     },
     (p) => p.queueSeq !== undefined,
   );
-  remaining.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
+  remaining.sort(
+    (a, b) =>
+      (a.queueSeq ?? 999) - (b.queueSeq ?? 999) ||
+      (a.acceptedAt ?? 0) - (b.acceptedAt ?? 0) ||
+      a._id.localeCompare(b._id),
+  );
+
+  const updates: Promise<unknown>[] = [];
   for (let i = 0; i < remaining.length; i++) {
     const targetSeq = i + 1;
     const item = remaining[i]!;
     if (item.queueSeq !== targetSeq) {
-      await db.atomicUpdate<OrderPackageDoc>(
-        COLLECTIONS.ORDER_PACKAGES,
-        item._id,
-        () => true,
-        (cur) => ({
-          ...cur,
-          queueSeq: targetSeq,
-          // Reset progress clock when newly promoted to head (#1) so prior wait time never triggers a false stall
-          lastProgressAt: targetSeq === 1 ? nowUtcMs : cur.lastProgressAt,
-          stallPromptedAt: targetSeq === 1 ? undefined : cur.stallPromptedAt,
-          updatedAt: nowUtcMs,
-        }),
+      updates.push(
+        db.atomicUpdate<OrderPackageDoc>(
+          COLLECTIONS.ORDER_PACKAGES,
+          item._id,
+          (cur) => cur.status === "making" && cur.assignedWeaverId === weaverId && cur.queueSeq !== targetSeq,
+          (cur) => {
+            const next: OrderPackageDoc = {
+              ...cur,
+              queueSeq: targetSeq,
+              // Reset progress clock when newly promoted to head (#1) so prior wait time never triggers a false stall
+              lastProgressAt: targetSeq === 1 ? nowUtcMs : cur.lastProgressAt,
+              updatedAt: nowUtcMs,
+            };
+            if (targetSeq === 1) {
+              delete next.stallPromptedAt;
+            }
+            return next;
+          },
+        ),
       );
     }
+  }
+  if (updates.length > 0) {
+    await Promise.all(updates);
   }
 }

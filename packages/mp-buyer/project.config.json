@@ -1,5 +1,5 @@
 {
-  "description": "无限天真·买家商城与陪审团小程序配置（部署前替换为真实 AppID）",
+  "description": "无限天真·买家商城小程序配置（部署前替换为真实 AppID）",
   "miniprogramRoot": "./",
   "compileType": "miniprogram",
   "appid": "wx41dd81830eafbaaa",

@@ -7,11 +7,13 @@ import {
   addFen,
   asNonNegativeFen,
   asPositiveFen,
+  mulFen,
   subFen,
   DISPATCH_OFFER_STATUS_SPEC,
   ORDER_PACKAGE_STATUS_SPEC,
   REFUND_STATUS_SPEC,
   LEDGER_ACCOUNT_CODES,
+  buildHorizonDateSet,
   computeWeaverFreeMin,
   computeWeaverStyleUnits,
   type DispatchOfferDoc,
@@ -30,7 +32,7 @@ import {
   type UserDoc,
   type WeaverStockDoc,
 } from "@wxtz/shared";
-import type { DbAdapter } from "../kit/db.ts";
+import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import {
   dispatchOfferId,
   ledgerKeyCourierClaim,
@@ -40,7 +42,6 @@ import {
   ledgerKeyReturnAdvance,
   ledgerKeyReturnResaleBalance,
   newOrderId,
-  newPackageId,
   paymentId,
   refundId,
   shipmentId,
@@ -56,6 +57,145 @@ import {
 } from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
 import type { PaymentPort } from "../ports/index.ts";
+
+function sumPackageCraftAndYarn(pkg: OrderPackageDoc): { craftTotal: Fen; yarnAccrualTotal: Fen } {
+  let craftTotal = ZERO_FEN;
+  let yarnAccrualTotal = ZERO_FEN;
+  for (const item of pkg.itemsSnapshot) {
+    craftTotal = addFen(craftTotal, mulFen(item.craftFeeFen, item.qty));
+    yarnAccrualTotal = addFen(yarnAccrualTotal, mulFen(item.yarnPoolAccrualFen, item.qty));
+  }
+  return { craftTotal, yarnAccrualTotal };
+}
+
+async function evaluateProductSellability(
+  db: DbAdapter,
+  prod: ProductDoc,
+  params: {
+    buyerUserId?: string;
+    qty: number;
+    mpHorizonDays?: number;
+    nowUtcMs: number;
+  },
+): Promise<{
+  sellable: boolean;
+  availableReadyUnits: number;
+  reason?: "temporarily_sold_out" | "off_sale";
+  stocks: WeaverStockDoc[];
+}> {
+  const { qty, nowUtcMs: now } = params;
+  const stocks = await db.findWhere<WeaverStockDoc>(
+    COLLECTIONS.WEAVER_STOCK,
+    { skuCode: prod.skuCode, availableQty: { $gt: 0 } },
+    (s) => s.weaverId !== params.buyerUserId,
+  );
+  let availableReadyUnits = 0;
+  let maxSingleWeaverReady = 0;
+  for (const s of stocks) {
+    availableReadyUnits += s.availableQty;
+    if (s.availableQty > maxSingleWeaverReady) maxSingleWeaverReady = s.availableQty;
+  }
+
+  if (prod.saleType === "ready_stock") {
+    return maxSingleWeaverReady >= qty
+      ? { sellable: true, availableReadyUnits, stocks }
+      : { sellable: false, availableReadyUnits, reason: "temporarily_sold_out", stocks };
+  }
+
+  // Made-to-order: if a single weaver's ready stock already covers `qty`, immediately sellable!
+  if (maxSingleWeaverReady >= qty) {
+    return { sellable: true, availableReadyUnits, stocks };
+  }
+
+  const style = await db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode);
+  if (!style || style.status !== "active") {
+    return { sellable: false, availableReadyUnits, reason: "off_sale", stocks };
+  }
+  const requiredMin = style.standardMin * qty;
+  if (!Number.isSafeInteger(requiredMin) || requiredMin <= 0) {
+    return { sellable: false, availableReadyUnits, reason: "temporarily_sold_out", stocks };
+  }
+
+  // Skip STYLE_ENROLLMENTS entirely when style does not require enrollment; otherwise hit idx_skuCode_status!
+  const [weavers, inFlightPkgs, enrollments] = await Promise.all([
+    db.findWhere<UserDoc>(
+      COLLECTIONS.USERS,
+      { roles: "weaver", funnelStage: "approved", acceptingOrders: true },
+      (u) => u._id !== params.buyerUserId,
+    ),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
+    }),
+    style.requiresEnrollment
+      ? db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, {
+          skuCode: style._id,
+          status: "certified",
+        })
+      : Promise.resolve([] as StyleEnrollmentDoc[]),
+  ]);
+
+  const certifiedWeaverIds = style.requiresEnrollment ? new Set(enrollments.map((e) => e.weaverId)) : null;
+
+  const backlogMap = new Map<string, number>();
+  const stalledWeavers = new Set<string>();
+  let unassignedWaitingMin = 0;
+
+  for (const p of inFlightPkgs) {
+    if (p.assignedWeaverId) {
+      if (!p.isReadyStockReuse) {
+        backlogMap.set(p.assignedWeaverId, (backlogMap.get(p.assignedWeaverId) ?? 0) + p.totalMin);
+      }
+      if (p.status === "making" && p.queueSeq === 1 && p.stallPromptedAt) {
+        stalledWeavers.add(p.assignedWeaverId);
+      }
+    } else if ((p.status === "waiting_dispatch" || p.status === "confirming") && !p.isReadyStockReuse) {
+      unassignedWaitingMin += p.totalMin;
+    }
+  }
+
+  const horizonDays = params.mpHorizonDays ?? 3;
+  const horizonDates = buildHorizonDateSet(now, horizonDays);
+  const sharedOpts = { nowUtcMs: now, horizonDays, precomputedHorizonDates: horizonDates };
+  const styleCapInput = {
+    skuCode: style._id,
+    standardMin: style.standardMin,
+    requiresEnrollment: style.requiresEnrollment,
+  };
+  const certifiedSingleton = style.requiresEnrollment ? new Set([style._id]) : undefined;
+
+  let maxSingleUnits = 0;
+  let totalPoolFreeMin = 0;
+
+  for (const w of weavers) {
+    if (certifiedWeaverIds && !certifiedWeaverIds.has(w._id)) continue;
+
+    const weaverInput = {
+      userId: w._id,
+      acceptingOrders: w.acceptingOrders,
+      pauseUntil: w.pauseUntil,
+      restDays: w.restDays,
+      dailyCapacityMin: w.dailyCapacityMin,
+      speedFactor: w.speedFactor,
+      backlogMin: backlogMap.get(w._id) ?? 0,
+      isStalledHead: stalledWeavers.has(w._id),
+      certifiedStyleCodes: certifiedSingleton,
+    };
+    const freeMin = computeWeaverFreeMin(weaverInput, sharedOpts);
+    if (freeMin <= 0) continue;
+    const cap = computeWeaverStyleUnits(weaverInput, styleCapInput, freeMin);
+    if (cap.units > maxSingleUnits) maxSingleUnits = cap.units;
+    if (cap.units > 0) {
+      totalPoolFreeMin += freeMin;
+    }
+  }
+
+  const netPoolMin = totalPoolFreeMin - unassignedWaitingMin;
+  if (maxSingleUnits >= qty && netPoolMin >= requiredMin) {
+    return { sellable: true, availableReadyUnits, stocks };
+  }
+
+  return { sellable: false, availableReadyUnits, reason: "temporarily_sold_out", stocks };
+}
 
 /**
  * Checks real-time sellability of a product on `mp-buyer` (docs/07 §4.3):
@@ -84,110 +224,20 @@ export async function checkProductSellability(
     return { sellable: false, availableReadyUnits: 0, reason: "off_sale" };
   }
 
-  const stocks = await db.findWhere<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK,
-    { skuCode: prod.skuCode, availableQty: { $gt: 0 } },
-    (s) => s.weaverId !== params.buyerUserId,
-  );
-  const availableReadyUnits = stocks.reduce((sum, s) => sum + s.availableQty, 0);
-  const maxSingleWeaverReady = stocks.reduce((m, s) => Math.max(m, s.availableQty), 0);
-
-  if (prod.saleType === "ready_stock") {
-    return maxSingleWeaverReady >= qty
-      ? { sellable: true, availableReadyUnits }
-      : { sellable: false, availableReadyUnits, reason: "temporarily_sold_out" };
-  }
-
-  // Made-to-order: if a single weaver's ready stock already covers `qty`, immediately sellable!
-  if (maxSingleWeaverReady >= qty) {
-    return { sellable: true, availableReadyUnits };
-  }
-
-  const style = await db.get<StyleDoc>(COLLECTIONS.STYLES, prod.skuCode);
-  if (!style || style.status !== "active") {
-    return { sellable: false, availableReadyUnits, reason: "off_sale" };
-  }
-
-  const [weavers, inFlightPkgs, enrollments] = await Promise.all([
-    db.findWhere<UserDoc>(
-      COLLECTIONS.USERS,
-      { roles: "weaver", funnelStage: "approved", acceptingOrders: true },
-      (u) => u._id !== params.buyerUserId,
-    ),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-      status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
-    }),
-    db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
-  ]);
-
-  const certifiedByWeaver = new Map<string, string[]>();
-  for (const e of enrollments) {
-    const list = certifiedByWeaver.get(e.weaverId) ?? [];
-    list.push(e.skuCode);
-    certifiedByWeaver.set(e.weaverId, list);
-  }
-
-  const backlogMap = new Map<string, number>();
-  const stalledWeavers = new Set<string>();
-  let unassignedWaitingMin = 0;
-
-  for (const p of inFlightPkgs) {
-    if (p.assignedWeaverId) {
-      if (!p.isReadyStockReuse) {
-        backlogMap.set(p.assignedWeaverId, (backlogMap.get(p.assignedWeaverId) ?? 0) + p.totalMin);
-      }
-      if (p.status === "making" && p.queueSeq === 1 && p.stallPromptedAt) {
-        stalledWeavers.add(p.assignedWeaverId);
-      }
-    } else if ((p.status === "waiting_dispatch" || p.status === "confirming") && !p.isReadyStockReuse) {
-      unassignedWaitingMin += p.totalMin;
-    }
-  }
-
-  const horizonDays = params.mpHorizonDays ?? 3;
-
-  let maxSingleUnits = 0;
-  let totalPoolFreeMin = 0;
-
-  for (const w of weavers) {
-    const weaverInput = {
-      userId: w._id,
-      acceptingOrders: w.acceptingOrders,
-      pauseUntil: w.pauseUntil,
-      restDays: w.restDays,
-      dailyCapacityMin: w.dailyCapacityMin,
-      speedFactor: w.speedFactor,
-      backlogMin: backlogMap.get(w._id) ?? 0,
-      isStalledHead: stalledWeavers.has(w._id),
-      certifiedStyleCodes: certifiedByWeaver.get(w._id) ?? [],
-    };
-    const cap = computeWeaverStyleUnits(
-      weaverInput,
-      {
-        skuCode: style._id,
-        standardMin: style.standardMin,
-        requiresEnrollment: style.requiresEnrollment,
-      },
-      undefined,
-      { nowUtcMs: now, horizonDays },
-    );
-    if (cap.units > maxSingleUnits) maxSingleUnits = cap.units;
-    if (cap.units > 0) {
-      totalPoolFreeMin += computeWeaverFreeMin(weaverInput, { nowUtcMs: now, horizonDays });
-    }
-  }
-
-  const netPoolMin = totalPoolFreeMin - unassignedWaitingMin;
-  if (maxSingleUnits >= qty && netPoolMin >= style.standardMin * qty) {
-    return { sellable: true, availableReadyUnits };
-  }
-
-  return { sellable: false, availableReadyUnits, reason: "temporarily_sold_out" };
+  const res = await evaluateProductSellability(db, prod, {
+    buyerUserId: params.buyerUserId,
+    qty,
+    mpHorizonDays: params.mpHorizonDays,
+    nowUtcMs: now,
+  });
+  return res.reason
+    ? { sellable: res.sellable, availableReadyUnits: res.availableReadyUnits, reason: res.reason }
+    : { sellable: res.sellable, availableReadyUnits: res.availableReadyUnits };
 }
 
 /**
  * Creates a Mini-Program buyer order (1 order = 1 style in Stage 1).
- * If `saleType === 'ready_stock'`, acquires an atomic 15-min lock on `weaverStock`!
+ * If `saleType === 'ready_stock'`, acquires an atomic 15-min lock on `weaverStock` in the same transaction as order/payment insert!
  */
 export async function createMpBuyerOrder(
   db: DbAdapter,
@@ -197,6 +247,7 @@ export async function createMpBuyerOrder(
     receiverAddrId: string;
     qty?: number;
     referrerCreatorId?: string;
+    legalEntityId?: string;
     mchId: string;
     nowUtcMs?: number;
   },
@@ -206,17 +257,20 @@ export async function createMpBuyerOrder(
   if (!Number.isInteger(qty) || qty <= 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "购买数量须为正整数");
   }
-  const prod = await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, params.productId);
+
+  const [prod, addr] = await Promise.all([
+    db.get<ProductDoc>(COLLECTIONS.PRODUCTS, params.productId),
+    db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.receiverAddrId),
+  ]);
   if (!prod || !prod.isOnSale) {
     throw new AppError(ERROR_CODES.NOT_FOUND, "商品不存在或已下架");
   }
-  const addr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.receiverAddrId);
   if (!addr || addr.ownerUserId !== params.buyerUserId || addr.type !== "buyer_recv") {
     throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效");
   }
 
-  const check = await checkProductSellability(db, {
-    productId: prod._id,
+  // Reuse already-fetched `prod` and capture `stocks` in a single pass (zero redundant DB reads!)
+  const check = await evaluateProductSellability(db, prod, {
     buyerUserId: params.buyerUserId,
     qty,
     nowUtcMs: now,
@@ -226,42 +280,12 @@ export async function createMpBuyerOrder(
   }
 
   const ordId = newOrderId();
-  let reservedStockWeaverId: string | undefined;
-
-  if (prod.saleType === "ready_stock") {
-    const stocks = await db.findWhere<WeaverStockDoc>(
-      COLLECTIONS.WEAVER_STOCK,
-      { skuCode: prod.skuCode, availableQty: { $gte: qty } },
-      (s) => s.weaverId !== params.buyerUserId,
-    );
-    stocks.sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt);
-    let locked = false;
-    for (const candidate of stocks) {
-      const r = await reserveReadyStock(db, {
-        weaverId: candidate.weaverId,
-        skuCode: prod.skuCode,
-        orderId: ordId,
-        qty,
-        nowUtcMs: now,
-      });
-      if (r.reserved) {
-        locked = true;
-        reservedStockWeaverId = candidate.weaverId;
-        break;
-      }
-    }
-    if (!locked) {
-      throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
-    }
-  }
-
-  let totalPaid = prod.buyerShipFeeFen;
-  for (let i = 0; i < qty; i++) totalPaid = addFen(totalPaid, prod.priceFen);
-
+  const totalPaid = addFen(prod.buyerShipFeeFen, mulFen(prod.priceFen, qty));
   const payId = paymentId(ordId);
   const orderDoc: OrderDoc = {
     _id: ordId,
     channel: "mp_wechat",
+    ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}),
     buyerUserId: params.buyerUserId,
     referrerCreatorId: params.referrerCreatorId,
     receiverAddrId: addr._id,
@@ -279,14 +303,45 @@ export async function createMpBuyerOrder(
     _id: payId,
     orderId: ordId,
     buyerUserId: params.buyerUserId,
+    ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}),
     mchId: params.mchId,
     outTradeNo: `WXTZ_${ordId}`,
     amountFen: totalPaid,
     status: "init",
   };
 
-  await db.insert(COLLECTIONS.ORDERS, orderDoc);
-  await db.insert(COLLECTIONS.PAYMENTS, paymentDoc);
+  const stockCandidates =
+    prod.saleType === "ready_stock"
+      ? check.stocks.filter((s) => s.availableQty >= qty).sort((a, b) => a.oldestCreatedAt - b.oldestCreatedAt)
+      : [];
+
+  // Atomic transaction: reserve ready stock (if applicable) + insert OrderDoc + insert PaymentDoc
+  const reservedStockWeaverId = await db.transaction(async (tx): Promise<string | undefined> => {
+    let chosenWeaverId: string | undefined;
+    if (prod.saleType === "ready_stock") {
+      for (const candidate of stockCandidates) {
+        const r = await reserveReadyStock(tx, {
+          weaverId: candidate.weaverId,
+          skuCode: prod.skuCode,
+          orderId: ordId,
+          qty,
+          nowUtcMs: now,
+        });
+        if (r.reserved) {
+          chosenWeaverId = candidate.weaverId;
+          break;
+        }
+      }
+      if (!chosenWeaverId) {
+        throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
+      }
+    }
+
+    await tx.insert(COLLECTIONS.ORDERS, orderDoc);
+    await tx.insert(COLLECTIONS.PAYMENTS, paymentDoc);
+    return chosenWeaverId;
+  });
+
   return { order: orderDoc, payment: paymentDoc, reservedStockWeaverId };
 }
 
@@ -306,8 +361,32 @@ export async function handleWxPaySuccessWebhook(
   const now = params.nowUtcMs ?? Date.now();
   const deterministicPkgId = `pkg_mp_${params.orderId}`;
 
-  // Resolve ready-stock holder doc ID OUTSIDE transaction (CloudBase runTransaction forbids collection.where())
-  const preStockDocId = await findStockDocIdForOrderReservation(db, params.orderId);
+  // Pre-check order & product so MTO orders and duplicate webhook retries skip scanning WEAVER_STOCK!
+  const preOrd = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
+  if (!preOrd) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, "Order not found");
+  }
+  if (preOrd.status !== "unpaid") {
+    const existingByDet = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, deterministicPkgId);
+    if (existingByDet) {
+      return { packageId: existingByDet._id, alreadyProcessed: true };
+    }
+    const existingPkgs = await db.findWhere<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES,
+      { orderIds: params.orderId },
+      undefined,
+      { limit: 1 },
+    );
+    if (existingPkgs[0]) {
+      return { packageId: existingPkgs[0]._id, alreadyProcessed: true };
+    }
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, `订单 ${params.orderId} 已非待支付状态，无法重复入账建包`);
+  }
+
+  const preProd = preOrd.productId ? await db.get<ProductDoc>(COLLECTIONS.PRODUCTS, preOrd.productId) : null;
+  // Resolve ready-stock holder doc ID OUTSIDE transaction ONLY for ready_stock orders
+  const preStockDocId =
+    preProd?.saleType === "ready_stock" ? await findStockDocIdForOrderReservation(db, params.orderId) : undefined;
 
   const txResult = await db.transaction(async (tx): Promise<{ packageId: string; alreadyProcessed: boolean } | null> => {
     const ord = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
@@ -348,6 +427,7 @@ export async function handleWxPaySuccessWebhook(
       _id: ledgerKeyPay(ord._id),
       eventType: "mp_pay",
       bizId: ord._id,
+      ...(ord.legalEntityId ? { legalEntityId: ord.legalEntityId } : {}),
       lines: [
         { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ord.totalPaidFen, creditFen: ZERO_FEN },
         { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ZERO_FEN, creditFen: ord.totalPaidFen },
@@ -356,9 +436,14 @@ export async function handleWxPaySuccessWebhook(
       createdAt: now,
     });
 
-    const style = (await tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode))!;
-    const prod = ord.productId ? await tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, ord.productId) : null;
-    const addr = ord.receiverAddrId ? await tx.get<AddressDoc>(COLLECTIONS.ADDRESSES, ord.receiverAddrId) : null;
+    const [style, prod, addr] = await Promise.all([
+      tx.get<StyleDoc>(COLLECTIONS.STYLES, ord.skuCode),
+      ord.productId ? tx.get<ProductDoc>(COLLECTIONS.PRODUCTS, ord.productId) : Promise.resolve(null),
+      ord.receiverAddrId ? tx.get<AddressDoc>(COLLECTIONS.ADDRESSES, ord.receiverAddrId) : Promise.resolve(null),
+    ]);
+    if (!style) {
+      throw new AppError(ERROR_CODES.NOT_FOUND, `款式主数据不存在：${ord.skuCode}`);
+    }
 
     const isReadyStock = prod?.saleType === "ready_stock";
     if (isReadyStock && preStockDocId) {
@@ -373,6 +458,7 @@ export async function handleWxPaySuccessWebhook(
     const pkgDoc: OrderPackageDoc = {
       _id: deterministicPkgId,
       channel: "mp_wechat",
+      ...(ord.legalEntityId ? { legalEntityId: ord.legalEntityId } : {}),
       poolTarget: "mp",
       orderIds: [ord._id],
       externalOrderIds: [],
@@ -414,9 +500,12 @@ export async function handleWxPaySuccessWebhook(
   if (txResult) return txResult;
 
   // Legacy/non-deterministic fallback outside transaction
-  const existingPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    orderIds: params.orderId,
-  });
+  const existingPkgs = await db.findWhere<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    { orderIds: params.orderId },
+    undefined,
+    { limit: 1 },
+  );
   if (existingPkgs[0]) {
     return { packageId: existingPkgs[0]._id, alreadyProcessed: true };
   }
@@ -451,7 +540,10 @@ export async function requestMpBuyerRefund(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "当前订单未支付，不可发起退款");
   }
 
-  const pkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { orderIds: ord._id });
+  const [pkgs, existingRefunds] = await Promise.all([
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { orderIds: ord._id }, undefined, { limit: 1 }),
+    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: ord._id }),
+  ]);
   const pkg = pkgs[0];
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到关联履约包裹");
 
@@ -469,8 +561,7 @@ export async function requestMpBuyerRefund(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "已超过签收后 7 天无理由退货窗口");
   }
 
-  const existingRefunds = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: ord._id });
-  if (existingRefunds.some((r) => ["pending_review", "refunding", "succeeded"].includes(r.status))) {
+  if (existingRefunds.some((r) => r.status === "pending_review" || r.status === "refunding" || r.status === "succeeded")) {
     throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中或已完成的退款单");
   }
 
@@ -539,16 +630,17 @@ export async function requestMpBuyerRefund(
       return initRefDoc;
     });
 
-    await releaseStockReservationForOrderOrPackage(db, {
-      orderIds: [ord._id],
-      packageId: pkg._id,
-      nowUtcMs: now,
-    });
-
+    // Release ready-stock reservation (best-effort fail-safe so a transient error never strands refunding)
     let wxRefundId: string | undefined;
-    if (params.paymentPort) {
-      const payDoc = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(ord._id));
-      try {
+    try {
+      await releaseStockReservationForOrderOrPackage(db, {
+        orderIds: [ord._id],
+        packageId: pkg._id,
+        nowUtcMs: now,
+      });
+
+      if (params.paymentPort) {
+        const payDoc = await db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(ord._id));
         const gw = await params.paymentPort.initiateRefund({
           mchId: payDoc?.mchId ?? "MCH_DEFAULT",
           outTradeNo: payDoc?.outTradeNo ?? `WXTZ_${ord._id}`,
@@ -558,47 +650,59 @@ export async function requestMpBuyerRefund(
           reason: params.reason || "派单前买家秒退",
         });
         wxRefundId = gw.wxRefundId;
-      } catch (gwErr) {
-        // Transition refunding -> failed so admin/ops can cleanly retry with the exact same outRefundNo = rId!
-        await transitionStatus(
-          db,
-          COLLECTIONS.REFUNDS,
-          claimedRef._id,
-          REFUND_STATUS_SPEC,
-          "refunding",
-          "failed",
-          claimedRef.version,
-          undefined,
-          now,
-        );
-        throw gwErr;
       }
+    } catch (gwErr) {
+      // Transition refunding -> failed so admin/ops can cleanly retry with the exact same outRefundNo = rId!
+      await transitionStatus(
+        db,
+        COLLECTIONS.REFUNDS,
+        claimedRef._id,
+        REFUND_STATUS_SPEC,
+        "refunding",
+        "failed",
+        claimedRef.version,
+        undefined,
+        now,
+      );
+      throw gwErr;
     }
 
-    await db.put<OrderDoc>(COLLECTIONS.ORDERS, { ...ord, status: "refunded", updatedAt: now });
-    await postLedgerEntry(db, {
-      _id: `pre_ref:${rId}`,
-      eventType: "quality_refund",
-      bizId: rId,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ord.totalPaidFen, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: ord.totalPaidFen },
-      ],
-      memo: `派单前顾客自动秒退 ${ord._id}`,
-      createdAt: now,
+    // Atomic post-gateway completion: ORDERS -> refunded + ledger entry + REFUNDS -> succeeded in ONE transaction!
+    return db.transaction(async (tx) => {
+      await tx.atomicUpdate<OrderDoc>(
+        COLLECTIONS.ORDERS,
+        ord._id,
+        () => true,
+        (cur) => ({ ...cur, status: "refunded", updatedAt: now }),
+      );
+      await postLedgerEntry(tx, {
+        _id: `pre_ref:${rId}`,
+        eventType: "quality_refund",
+        bizId: rId,
+        ...(ord.legalEntityId ? { legalEntityId: ord.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: ord.totalPaidFen, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: ord.totalPaidFen },
+        ],
+        memo: `派单前顾客自动秒退 ${ord._id}`,
+        createdAt: now,
+      });
+      const doneTr = await transitionStatus(
+        tx,
+        COLLECTIONS.REFUNDS,
+        claimedRef._id,
+        REFUND_STATUS_SPEC,
+        "refunding",
+        "succeeded",
+        claimedRef.version,
+        () => ({ wxRefundId, completedAt: now }),
+        now,
+      );
+      if (!doneTr.moved || !doneTr.doc) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "退款单状态竞争冲突");
+      }
+      return doneTr.doc;
     });
-    const doneTr = await transitionStatus(
-      db,
-      COLLECTIONS.REFUNDS,
-      claimedRef._id,
-      REFUND_STATUS_SPEC,
-      "refunding",
-      "succeeded",
-      claimedRef.version,
-      () => ({ wxRefundId, completedAt: now }),
-      now,
-    );
-    return doneTr.doc!;
   }
 
   const inferredTrigger: RefundDoc["trigger"] =
@@ -641,7 +745,10 @@ export async function requestMpBuyerRefund(
     version: 1,
     createdAt: now,
   };
-  await db.insert(COLLECTIONS.REFUNDS, refDoc);
+  const ins = await db.insert(COLLECTIONS.REFUNDS, refDoc);
+  if (!ins.inserted) {
+    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "该订单已有处理中的退款单，请勿重复提交");
+  }
   return refDoc;
 }
 
@@ -684,15 +791,19 @@ export async function resolvePendingRefundByAdmin(
       () => ({ operatorId: params.adminUserId, completedAt: now }),
       now,
     );
-    return tr.doc!;
+    if (!tr.moved || !tr.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "退款单状态竞争冲突");
+    }
+    return tr.doc;
   }
 
-  const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, ref.orderId);
+  const [ord, pkg] = await Promise.all([
+    db.get<OrderDoc>(COLLECTIONS.ORDERS, ref.orderId),
+    db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId),
+  ]);
   if (ord?.status === "refunded") {
     throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "关联订单已退款");
   }
-
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
   if (!pkg) {
     throw new AppError(ERROR_CODES.NOT_FOUND, `关联包裹不存在：${ref.packageId}`);
   }
@@ -847,127 +958,138 @@ export async function resolvePendingRefundByAdmin(
     }
   }
 
-  if (ref.trigger === "buyer_pre_dispatch") {
-    await postLedgerEntry(db, {
-      _id: `pre_ref:${ref._id}`,
-      eventType: "quality_refund",
-      bizId: ref._id,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
-      ],
-      memo: `派单前顾客自动秒退重试完成 ${ref.orderId}`,
-      createdAt: now,
-    });
-  } else if (ref.trigger === "quality_defect") {
-    await postLedgerEntry(db, {
-      _id: ledgerKeyQualityRefund(ref._id),
-      eventType: "quality_refund",
-      bizId: ref._id,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: amt, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
-      ],
-      memo: `质量瑕疵全额退买家（不结该单工价，不倒扣织女其他应得）`,
-      createdAt: now,
-    });
-    if (pkg.assignedWeaverId) {
-      await db.atomicUpdate<UserDoc>(
-        COLLECTIONS.USERS,
-        pkg.assignedWeaverId,
-        () => true,
-        (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - 15), updatedAt: now }),
-      );
-    }
-  } else if (ref.trigger === "logistics_loss") {
-    await postLedgerEntry(db, {
-      _id: ledgerKeyLossComp(pkg._id),
-      eventType: "loss_comp",
-      bizId: pkg._id,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: amt, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
-      ],
-      memo: `快递丢损平台兜底赔买家（照常给织女结全量工价）`,
-      createdAt: now,
-    });
-    if (pkg.assignedWeaverId) {
-      let craftTotal = ZERO_FEN;
-      let yarnAccrualTotal = ZERO_FEN;
-      for (const item of pkg.itemsSnapshot) {
-        for (let q = 0; q < item.qty; q++) {
-          craftTotal = addFen(craftTotal, item.craftFeeFen);
-          yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
+  // Atomic post-gateway accounting, stock/credit side effects, order status update, and refund completion!
+  const completedRef = await db.transaction(async (tx) => {
+    if (ref.trigger === "buyer_pre_dispatch") {
+      await postLedgerEntry(tx, {
+        _id: `pre_ref:${ref._id}`,
+        eventType: "quality_refund",
+        bizId: ref._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
+        ],
+        memo: `派单前顾客自动秒退重试完成 ${ref.orderId}`,
+        createdAt: now,
+      });
+    } else if (ref.trigger === "quality_defect") {
+      await postLedgerEntry(tx, {
+        _id: ledgerKeyQualityRefund(ref._id),
+        eventType: "quality_refund",
+        bizId: ref._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: amt, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
+        ],
+        memo: `质量瑕疵全额退买家（不结该单工价，不倒扣织女其他应得）`,
+        createdAt: now,
+      });
+      if (pkg.assignedWeaverId) {
+        await tx.atomicUpdate<UserDoc>(
+          COLLECTIONS.USERS,
+          pkg.assignedWeaverId,
+          () => true,
+          (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - 15), updatedAt: now }),
+        );
+      }
+    } else if (ref.trigger === "logistics_loss") {
+      await postLedgerEntry(tx, {
+        _id: ledgerKeyLossComp(pkg._id),
+        eventType: "loss_comp",
+        bizId: pkg._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: amt, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
+        ],
+        memo: `快递丢损平台兜底赔买家（照常给织女结全量工价）`,
+        createdAt: now,
+      });
+      if (pkg.assignedWeaverId) {
+        const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
+        const shipDoc = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+        let selfShipReimb = ZERO_FEN;
+        if (shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen) {
+          selfShipReimb = shipDoc.selfShipReimbFen;
         }
+        await accrueSettledPackage(tx, {
+          packageId: pkg._id,
+          weaverId: pkg.assignedWeaverId,
+          ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+          craftFeeFen: craftTotal,
+          weaverShipShareFen: ZERO_FEN,
+          yarnPoolAccrualFen: yarnAccrualTotal,
+          selfShipReimbFen: selfShipReimb,
+          nowUtcMs: now,
+        });
       }
-      const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
-      let selfShipReimb = ZERO_FEN;
-      if (shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen) {
-        selfShipReimb = shipDoc.selfShipReimbFen;
-      }
-      await accrueSettledPackage(db, {
-        packageId: pkg._id,
-        weaverId: pkg.assignedWeaverId,
-        craftFeeFen: craftTotal,
-        weaverShipShareFen: ZERO_FEN,
-        yarnPoolAccrualFen: yarnAccrualTotal,
-        selfShipReimbFen: selfShipReimb,
-        nowUtcMs: now,
+    } else if (ref.trigger === "buyer_in_making") {
+      await registerCancelledPackageToWeaverStock(tx, pkg, now);
+      await postLedgerEntry(tx, {
+        _id: `cancel_made_ref:${ref._id}`,
+        eventType: "quality_refund",
+        bizId: ref._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
+        ],
+        memo: `开工后买家取消退款，成品转入余货专区`,
+        createdAt: now,
+      });
+    } else if (ref.trigger === "buyer_return_7d") {
+      await postLedgerEntry(tx, {
+        _id: `ret7d_ref:${ref._id}`,
+        eventType: "quality_refund",
+        bizId: ref._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+        lines: [
+          { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
+          { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
+        ],
+        memo: `签收7天无理由退货退款（寄回运营收件点验收，不计入织女居家现货）`,
+        createdAt: now,
       });
     }
-  } else if (ref.trigger === "buyer_in_making") {
-    const weaverId = pkg.assignedWeaverId;
-    if (weaverId) {
-      await compactWeaverQueue(db, weaverId, now);
+
+    if (ord) {
+      await tx.atomicUpdate<OrderDoc>(
+        COLLECTIONS.ORDERS,
+        ord._id,
+        () => true,
+        (cur) => ({ ...cur, status: "refunded", updatedAt: now }),
+      );
     }
-    await registerCancelledPackageToWeaverStock(db, pkg, now);
-    await postLedgerEntry(db, {
-      _id: `cancel_made_ref:${ref._id}`,
-      eventType: "quality_refund",
-      bizId: ref._id,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
-      ],
-      memo: `开工后买家取消退款，成品转入余货专区`,
-      createdAt: now,
-    });
-  } else if (ref.trigger === "buyer_return_7d") {
-    await postLedgerEntry(db, {
-      _id: `ret7d_ref:${ref._id}`,
-      eventType: "quality_refund",
-      bizId: ref._id,
-      lines: [
-        { accountCode: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, debitFen: amt, creditFen: ZERO_FEN },
-        { accountCode: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, debitFen: ZERO_FEN, creditFen: amt },
-      ],
-      memo: `签收7天无理由退货退款（寄回运营收件点验收，不计入织女居家现货）`,
-      createdAt: now,
-    });
+
+    const tr2 = await transitionStatus(
+      tx,
+      COLLECTIONS.REFUNDS,
+      ref._id,
+      REFUND_STATUS_SPEC,
+      "refunding",
+      "succeeded",
+      tr1Doc.version,
+      () => ({
+        wxRefundId,
+        completedAt: now,
+        ...(ref.trigger === "logistics_loss" ? { courierClaimStatus: "pending" as const } : {}),
+        ...(ref.trigger === "buyer_return_7d" ? { returnStationStatus: "received_at_station" as const } : {}),
+      }),
+      now,
+    );
+    if (!tr2.moved || !tr2.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "退款单状态竞争冲突");
+    }
+    return tr2.doc;
+  });
+
+  if (ref.trigger === "buyer_in_making" && pkg.assignedWeaverId) {
+    await compactWeaverQueue(db, pkg.assignedWeaverId, now);
   }
 
-  if (ord) {
-    await db.put<OrderDoc>(COLLECTIONS.ORDERS, { ...ord, status: "refunded", updatedAt: now });
-  }
-
-  const tr2 = await transitionStatus(
-    db,
-    COLLECTIONS.REFUNDS,
-    ref._id,
-    REFUND_STATUS_SPEC,
-    "refunding",
-    "succeeded",
-    tr1Doc.version,
-    () => ({
-      wxRefundId,
-      completedAt: now,
-      ...(ref.trigger === "logistics_loss" ? { courierClaimStatus: "pending" as const } : {}),
-      ...(ref.trigger === "buyer_return_7d" ? { returnStationStatus: "received_at_station" as const } : {}),
-    }),
-    now,
-  );
-
-  return tr2.doc!;
+  return completedRef;
 }
 
 const DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000; // 50% default until F-3 locks final ratio
@@ -1008,14 +1130,7 @@ export async function recordDouyinReturnAtStation(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹缺少承接织女记录");
   }
 
-  let craftTotal = ZERO_FEN;
-  let yarnAccrualTotal = ZERO_FEN;
-  for (const item of pkg.itemsSnapshot) {
-    for (let q = 0; q < item.qty; q++) {
-      craftTotal = addFen(craftTotal, item.craftFeeFen);
-      yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
-    }
-  }
+  const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
   const safeCraftTotal = asPositiveFen(craftTotal);
 
   let advanceFen: Fen;
@@ -1045,11 +1160,13 @@ export async function recordDouyinReturnAtStation(
 
   const remainingBalanceFen = subFen(safeCraftTotal, advanceFen);
   const weaverId = pkg.assignedWeaverId;
-  const rId = refundId(pkg.orderIds[0] ?? pkg._id, 1);
+  const primaryOrderId = pkg.orderIds[0] ?? pkg._id;
+  const priorRefs = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId });
+  const rId = refundId(primaryOrderId, priorRefs.length + 1);
 
   const refDoc: RefundDoc = {
     _id: rId,
-    orderId: pkg.orderIds[0] ?? pkg._id,
+    orderId: primaryOrderId,
     packageId: pkg._id,
     channel: "douyin_online",
     trigger: "buyer_return_7d",
@@ -1113,6 +1230,7 @@ export async function recordDouyinReturnAtStation(
       _id: ledgerKeyReturnAdvance(pkg._id),
       eventType: "return_advance",
       bizId: pkg._id,
+      ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
       payeeId: weaverId,
       lines,
       memo: `抖店7天退回平台站点 ${pkg._id} 先付织女部分工价与毛线额度`,
@@ -1190,6 +1308,7 @@ export async function completeReturnStationResale(
         _id: ledgerKeyReturnResaleBalance(pkg._id),
         eventType: "return_resale_balance",
         bizId: pkg._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
         payeeId: pkg.assignedWeaverId!,
         lines: [
           { accountCode: LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, debitFen: balanceFen, creditFen: ZERO_FEN },
@@ -1236,33 +1355,37 @@ export async function recordPackageLogisticsLoss(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹缺少承接织女记录");
   }
 
-  let craftTotal = ZERO_FEN;
-  let yarnAccrualTotal = ZERO_FEN;
-  for (const item of pkg.itemsSnapshot) {
-    for (let q = 0; q < item.qty; q++) {
-      craftTotal = addFen(craftTotal, item.craftFeeFen);
-      yarnAccrualTotal = addFen(yarnAccrualTotal, item.yarnPoolAccrualFen);
-    }
-  }
+  const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
+  const primaryOrderId = pkg.orderIds[0] ?? pkg._id;
 
-  const shipDoc = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  const [shipDoc, orderMap, priorRefs] = await Promise.all([
+    db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
+    params.buyerRefundFen === undefined && pkg.orderIds.length > 0
+      ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds)
+      : Promise.resolve(new Map<string, OrderDoc>()),
+    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
+  ]);
   const selfShipReimb =
     shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen
       ? shipDoc.selfShipReimbFen
       : ZERO_FEN;
 
-  const ord = pkg.orderIds[0] ? await db.get<OrderDoc>(COLLECTIONS.ORDERS, pkg.orderIds[0]) : null;
-  const buyerRefundFen =
-    params.buyerRefundFen !== undefined
-      ? asNonNegativeFen(params.buyerRefundFen)
-      : ord
-        ? ord.totalPaidFen
-        : ZERO_FEN;
+  let buyerRefundFen: Fen;
+  if (params.buyerRefundFen !== undefined) {
+    buyerRefundFen = asNonNegativeFen(params.buyerRefundFen);
+  } else {
+    let summed = ZERO_FEN;
+    for (const ordId of pkg.orderIds) {
+      const ord = orderMap.get(ordId);
+      if (ord) summed = addFen(summed, ord.totalPaidFen);
+    }
+    buyerRefundFen = summed;
+  }
 
-  const rId = refundId(pkg.orderIds[0] ?? pkg._id, 1);
+  const rId = refundId(primaryOrderId, priorRefs.length + 1);
   const refDoc: RefundDoc = {
     _id: rId,
-    orderId: pkg.orderIds[0] ?? pkg._id,
+    orderId: primaryOrderId,
     packageId: pkg._id,
     channel: pkg.channel,
     trigger: "logistics_loss",
@@ -1308,6 +1431,7 @@ export async function recordPackageLogisticsLoss(
         _id: ledgerKeyLossComp(pkg._id),
         eventType: "loss_comp",
         bizId: pkg._id,
+        ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
         lines: [
           { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: buyerRefundFen, creditFen: ZERO_FEN },
           { accountCode: creditAcc, debitFen: ZERO_FEN, creditFen: buyerRefundFen },
@@ -1320,6 +1444,7 @@ export async function recordPackageLogisticsLoss(
     await accrueSettledPackage(tx, {
       packageId: pkg._id,
       weaverId: pkg.assignedWeaverId!,
+      ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
       craftFeeFen: craftTotal,
       weaverShipShareFen: ZERO_FEN,
       yarnPoolAccrualFen: yarnAccrualTotal,
@@ -1386,6 +1511,7 @@ export async function recordCourierClaimRecovery(
   }
 
   return db.transaction(async (tx) => {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, ref.packageId);
     const upd = await tx.atomicUpdate<RefundDoc>(
       COLLECTIONS.REFUNDS,
       ref._id,
@@ -1408,6 +1534,7 @@ export async function recordCourierClaimRecovery(
       _id: ledgerKeyCourierClaim(ref._id),
       eventType: "courier_claim",
       bizId: ref._id,
+      ...(pkg?.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
       lines: [
         { accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: claimedFen, creditFen: ZERO_FEN },
         { accountCode: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, debitFen: ZERO_FEN, creditFen: claimedFen },

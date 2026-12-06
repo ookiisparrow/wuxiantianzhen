@@ -4,11 +4,19 @@
     <view class="btn-ghost" bindtap="onChooseWechatAddress">
       {{receiverAddrId ? ('📍 已选收货地址：' + province + city + detail) : '+ 选择微信收货地址'}}
     </view>
-    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost" style="margin-top: 8rpx" bindtap="onFillLocalDemoAddress">
+    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" style="margin-top: 8rpx" bindtap="onFillLocalDemoAddress">
       本机测试：一键填入演示收货地址
     </view>
     <view class="sec-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
-    <view class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : '微信支付立即下单'}}</view>
+    <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
+    <button
+      wx:if="{{needsPhoneAuth && !isLocalDev}}"
+      class="btn-primary pay-btn"
+      open-type="getPhoneNumber"
+      bindgetphonenumber="onGetPhoneNumber"
+      disabled="{{submitting}}"
+    >{{submitting ? '正在授权…' : '微信一键授权手机号'}}</button>
+    <view wx:else class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : '微信支付立即下单'}}</view>
   </view>
 
   <view wx:if="{{currentOrderId}}" class="card">

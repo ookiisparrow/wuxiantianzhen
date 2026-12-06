@@ -9,6 +9,7 @@ import {
   asFen,
   asNonNegativeFen,
   asPositiveFen,
+  mulFen,
   subFen,
   ORDER_PACKAGE_STATUS_SPEC,
   YARN_CLAIM_STATUS_SPEC,
@@ -22,11 +23,36 @@ import {
   type YarnCatalogDoc,
   type YarnClaimDoc,
 } from "@wxtz/shared";
-import type { DbAdapter } from "../kit/db.ts";
+import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { decryptBankCard, encryptBankCard, maskBankCard } from "../kit/crypto.ts";
 import { ledgerKeyPayout, ledgerKeyYarnRefund, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry } from "../kit/ledger.ts";
 import { transitionStatus } from "../kit/transition.ts";
+
+const MAX_YARN_ITEMS = 200;
+const BATCH_CONCURRENCY = 16;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers: Promise<void>[] = [];
+  for (let w = 0; w < workerCount; w++) {
+    workers.push(
+      (async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          await fn(items[idx]!, idx);
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+}
 
 /**
  * Default hidden redemption rate per 1 skein (`510 Fen` = ¥5.10, non-integer RMB ratio
@@ -43,12 +69,24 @@ export function computeRedeemableSkeins(
   return Math.floor(yarnPoolBalanceFen / skeinRedeemUnitFen);
 }
 
+function formatFenAsYuan(fen: Fen): string {
+  const safe = asFen(fen);
+  const sign = safe < 0 ? "-" : "";
+  const abs = Math.abs(safe);
+  const yuan = Math.floor(abs / 100);
+  const cents = String(abs % 100).padStart(2, "0");
+  return `${sign}${yuan}.${cents}`;
+}
+
 function csvEscape(val: string | number): string {
-  const s = String(val ?? "");
-  if (/[",\n\r]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
+  if (typeof val === "number") return String(val);
+  const raw = String(val ?? "");
+  // Neutralize Excel/WPS/LibreOffice formula injection on untrusted text fields
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return s;
+  return safe;
 }
 
 /**
@@ -64,25 +102,44 @@ export async function saveWeaverYarnDraft(
     nowUtcMs?: number;
   },
 ): Promise<{ redeemableSkeins: number; savedYarnDraft: Record<string, number> }> {
+  if (!Array.isArray(params.items) || params.items.length > MAX_YARN_ITEMS) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `预选明细格式非法或超过上限 (${MAX_YARN_ITEMS})`);
+  }
+
   const now = params.nowUtcMs ?? Date.now();
   const unitFen = params.skeinRedeemUnitFen ?? DEFAULT_SKEIN_REDEEM_UNIT_FEN;
-  const acc = await db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId));
+
+  const positiveItems: Array<{ code: string; qty: number }> = [];
+  for (const item of params.items) {
+    if (!item || typeof item !== "object") {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预选明细项格式非法");
+    }
+    if (!Number.isInteger(item.qty) || item.qty < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法预选团数：${item.qty}`);
+    }
+    if (item.qty === 0) continue;
+    positiveItems.push({ code: String(item.yarnCode ?? "").trim(), qty: item.qty });
+  }
+
+  const [acc, catMap] = await Promise.all([
+    db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(params.weaverId)),
+    getManyByIds<YarnCatalogDoc>(
+      db,
+      COLLECTIONS.YARN_CATALOG,
+      positiveItems.map((i) => i.code).filter(Boolean),
+    ),
+  ]);
   const redeemableSkeins = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, unitFen);
 
   const nextDraft: Record<string, number> = {};
   let totalDraftQty = 0;
 
-  for (const item of params.items) {
-    if (!Number.isInteger(item.qty) || item.qty < 0) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法预选团数：${item.qty}`);
-    }
-    if (item.qty === 0) continue;
-    const code = String(item.yarnCode ?? "").trim();
-    const cat = await db.get<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, code);
+  for (const item of positiveItems) {
+    const cat = item.code ? catMap.get(item.code) : undefined;
     if (!cat || cat.status !== "active") {
-      throw new AppError(ERROR_CODES.NOT_FOUND, `毛线色号不可选：${code}`);
+      throw new AppError(ERROR_CODES.NOT_FOUND, `毛线色号不可选：${item.code}`);
     }
-    nextDraft[code] = (nextDraft[code] ?? 0) + item.qty;
+    nextDraft[item.code] = (nextDraft[item.code] ?? 0) + item.qty;
     totalDraftQty += item.qty;
   }
 
@@ -126,14 +183,27 @@ export async function submitWeeklyYarnClaim(
     nowUtcMs?: number;
   },
 ): Promise<YarnClaimDoc> {
-  if (params.items.length === 0) {
+  if (!Array.isArray(params.items) || params.items.length === 0) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "申领明细不能为空");
+  }
+  if (params.items.length > MAX_YARN_ITEMS) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `单次申领明细不能超过 ${MAX_YARN_ITEMS} 项`);
   }
   const now = params.nowUtcMs ?? Date.now();
   const weekKey = formatCstWeekKey(now);
   const claimId = yarnClaimId(params.weaverId, weekKey);
 
-  const addr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.sendAddrId);
+  const requestedCodes: string[] = [];
+  for (const req of params.items) {
+    if (req && typeof req === "object" && typeof req.yarnCode === "string" && req.yarnCode) {
+      requestedCodes.push(req.yarnCode);
+    }
+  }
+
+  const [addr, catMap] = await Promise.all([
+    db.get<AddressDoc>(COLLECTIONS.ADDRESSES, params.sendAddrId),
+    getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, requestedCodes),
+  ]);
   if (!addr || addr.ownerUserId !== params.weaverId) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "收货地址无效或不属于当前织女");
   }
@@ -144,10 +214,16 @@ export async function submitWeeklyYarnClaim(
   const resolvedItems: YarnClaimDoc["items"] = [];
 
   for (const req of params.items) {
+    if (!req || typeof req !== "object") {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "申领明细项格式非法");
+    }
     if (!Number.isInteger(req.qty) || req.qty <= 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法申领数量：${req.qty}`);
     }
-    const cat = await db.get<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, req.yarnCode);
+    if (typeof req.yarnCode !== "string" || req.yarnCode.trim().length === 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "线材编码不能为空");
+    }
+    const cat = catMap.get(req.yarnCode);
     if (!cat || cat.status !== "active") {
       throw new AppError(ERROR_CODES.NOT_FOUND, `线材或辅料包不可申领：${req.yarnCode}`);
     }
@@ -155,9 +231,10 @@ export async function submitWeeklyYarnClaim(
       hasMaterialPack = true;
     }
     totalQty += req.qty;
-    for (let i = 0; i < req.qty; i++) {
-      materialsCost = addFen(materialsCost, cat.unitCostFen);
+    if (!Number.isSafeInteger(totalQty)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "申领总数量溢出");
     }
+    materialsCost = addFen(materialsCost, mulFen(cat.unitCostFen, req.qty));
     resolvedItems.push({
       yarnCode: cat._id,
       supplierSkuCode: cat.supplierSkuCode,
@@ -185,7 +262,7 @@ export async function submitWeeklyYarnClaim(
           `当前可领 ${redeemable} 团免费毛线，无法提交 ${totalQty} 团`,
         );
       }
-      poolDebitFen = asPositiveFen(totalQty * params.skeinRedeemUnitFen);
+      poolDebitFen = asPositiveFen(mulFen(params.skeinRedeemUnitFen, totalQty));
     }
 
     const nextAttemptVersion = (existing?.version ?? 0) + 1;
@@ -241,25 +318,29 @@ export async function cancelWeeklyYarnClaim(
   params: { claimId: string; weaverId: string; nowUtcMs?: number },
 ): Promise<YarnClaimDoc> {
   const now = params.nowUtcMs ?? Date.now();
-  const claim = await db.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, params.claimId);
-  if (!claim || claim.weaverId !== params.weaverId) {
-    throw new AppError(ERROR_CODES.FORBIDDEN, "线材申领单不存在或无权操作");
-  }
-  if (claim.status !== "confirmed" && claim.status !== "reserved") {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "已导出直发的申领单不可取消");
-  }
-  const tr = await transitionStatus(
-    db,
-    COLLECTIONS.YARN_CLAIMS,
-    claim._id,
-    YARN_CLAIM_STATUS_SPEC,
-    claim.status,
-    "cancelled",
-    claim.version,
-    undefined,
-    now,
-  );
-  if (tr.moved && tr.doc) {
+  return db.transaction(async (tx) => {
+    const claim = await tx.get<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, params.claimId);
+    if (!claim || claim.weaverId !== params.weaverId) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "线材申领单不存在或无权操作");
+    }
+    if (claim.status !== "confirmed" && claim.status !== "reserved") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "已导出直发的申领单不可取消");
+    }
+    const tr = await transitionStatus(
+      tx,
+      COLLECTIONS.YARN_CLAIMS,
+      claim._id,
+      YARN_CLAIM_STATUS_SPEC,
+      claim.status,
+      "cancelled",
+      claim.version,
+      undefined,
+      now,
+    );
+    if (!tr.moved || !tr.doc) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "线材申领单状态已变更，请刷新后重试");
+    }
+
     const supplierCost = addFen(claim.materialsCostFen, claim.shippingFeeFen);
     const poolRefund = claim.poolDebitFen ?? supplierCost;
     const refundKey =
@@ -286,7 +367,7 @@ export async function cancelWeeklyYarnClaim(
         creditFen: subFen(supplierCost, poolRefund),
       });
     }
-    await postLedgerEntry(db, {
+    await postLedgerEntry(tx, {
       _id: refundKey,
       eventType: "yarn_refund",
       bizId: claim._id,
@@ -296,8 +377,7 @@ export async function cancelWeeklyYarnClaim(
       createdAt: now,
     });
     return tr.doc;
-  }
-  return claim;
+  });
 }
 
 /**
@@ -310,25 +390,56 @@ export async function exportSupplierCsvAndMarkDispatched(
   params: { weekKey: string; nowUtcMs?: number },
 ): Promise<{ exportBatchId: string; exportedClaimCount: number; csvContent: string }> {
   const now = params.nowUtcMs ?? Date.now();
-  const normalizedWeekKey = params.weekKey.replace(/-/g, "").trim();
+  const rawTrimmed = String(params.weekKey ?? "").trim();
+  const normalizedWeekKey = rawTrimmed.replace(/-/g, "");
+  if (!normalizedWeekKey) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "weekKey 不能为空");
+  }
   const exportBatchId = `YARN_${normalizedWeekKey}_${formatCstCompactYmd(now)}`;
 
-  const claims = await db.findWhere<YarnClaimDoc>(
-    COLLECTIONS.YARN_CLAIMS,
-    { status: "confirmed" },
-    (c) => c.weekKey.replace(/-/g, "") === normalizedWeekKey,
-  );
+  const wkMatch = /^(\d{4})W(\d{2})$/.exec(normalizedWeekKey);
+  const claims = wkMatch
+    ? await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, {
+        status: "confirmed",
+        weekKey: {
+          $in: Array.from(new Set([normalizedWeekKey, `${wkMatch[1]}-W${wkMatch[2]}`, rawTrimmed])),
+        },
+      })
+    : await db.findWhere<YarnClaimDoc>(
+        COLLECTIONS.YARN_CLAIMS,
+        { status: "confirmed" },
+        (c) => c.weekKey.replace(/-/g, "") === normalizedWeekKey,
+      );
 
   const lines: string[] = [
     "批次号,申领单号,收件人,手机号,省份,城市,区县,详细地址,供应商标准编码,数量,备注",
   ];
 
-  let exportedClaimCount = 0;
-  for (const claim of claims) {
-    const addr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, claim.sendAddrId);
-    const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, claim.weaverId);
-    if (!addr) continue;
+  if (claims.length === 0) {
+    return {
+      exportBatchId,
+      exportedClaimCount: 0,
+      csvContent: lines.join("\n"),
+    };
+  }
 
+  const [addrMap, weaverMap] = await Promise.all([
+    getManyByIds<AddressDoc>(
+      db,
+      COLLECTIONS.ADDRESSES,
+      claims.map((c) => c.sendAddrId),
+    ),
+    getManyByIds<UserDoc>(
+      db,
+      COLLECTIONS.USERS,
+      claims.map((c) => c.weaverId),
+    ),
+  ]);
+
+  const eligibleClaims = claims.filter((c) => addrMap.has(c.sendAddrId));
+  const movedFlags = new Array<boolean>(eligibleClaims.length).fill(false);
+
+  await runWithConcurrency(eligibleClaims, BATCH_CONCURRENCY, async (claim, idx) => {
     const tr = await transitionStatus(
       db,
       COLLECTIONS.YARN_CLAIMS,
@@ -340,7 +451,15 @@ export async function exportSupplierCsvAndMarkDispatched(
       () => ({ exportBatchId }),
       now,
     );
-    if (!tr.moved) continue;
+    movedFlags[idx] = tr.moved;
+  });
+
+  let exportedClaimCount = 0;
+  for (let idx = 0; idx < eligibleClaims.length; idx++) {
+    if (!movedFlags[idx]) continue;
+    const claim = eligibleClaims[idx]!;
+    const addr = addrMap.get(claim.sendAddrId)!;
+    const weaver = weaverMap.get(claim.weaverId);
     exportedClaimCount++;
 
     for (const item of claim.items) {
@@ -432,8 +551,8 @@ export async function bindWeaverBankCard(
   },
 ): Promise<BindWeaverBankCardResult> {
   const now = params.nowUtcMs ?? Date.now();
-  const realName = params.realName.trim();
-  const bankName = params.bankName.trim();
+  const realName = typeof params.realName === "string" ? params.realName.trim() : "";
+  const bankName = typeof params.bankName === "string" ? params.bankName.trim() : "";
 
   if (realName.length < 2 || realName.length > 20 || /\d/.test(realName)) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "收款人真实姓名格式不正确（须为 2-20 位不含数字的姓名）");
@@ -477,6 +596,7 @@ export async function bindWeaverBankCard(
 export interface SettlementBatchDoc {
   _id: string; // batch_YYYYMMDD
   batchDate: string;
+  legalEntityId?: string;
   payeeCount: number;
   totalAmountFen: Fen;
   items: Array<{ weaverId: string; weaverNo?: string; realName: string; bankCard: string; amountFen: Fen; packageIds: string[] }>;
@@ -496,13 +616,14 @@ export async function createSettlementBatchAndExportBankCsv(
   db: DbAdapter,
   nowUtcMs: number = Date.now(),
   bankCryptoSecret?: string,
+  legalEntityId?: string,
 ): Promise<{ batchId: string; payeeCount: number; totalAmountFen: Fen; csvContent: string }> {
   const ymd = formatCstCompactYmd(nowUtcMs);
   const batchId = `batch_${ymd}`;
 
   // Query collections OUTSIDE transaction (CloudBase runTransaction forbids collection.where() queries!)
   const [openBatches, accounts, readyPkgs] = await Promise.all([
-    db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: "exported" }),
+    db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: "exported" }, undefined, { limit: 1 }),
     db.findWhere<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { payableBalanceFen: { $gt: 0 } }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
       status: { $in: ["settled_ready", "lost_compensated"] },
@@ -515,19 +636,35 @@ export async function createSettlementBatchAndExportBankCsv(
     );
   }
 
+  const userMap = await getManyByIds<UserDoc>(
+    db,
+    COLLECTIONS.USERS,
+    accounts.map((a) => a.userId),
+  );
+  const pkgIdsByWeaver = new Map<string, string[]>();
+  for (const p of readyPkgs) {
+    if (!p.assignedWeaverId) continue;
+    let list = pkgIdsByWeaver.get(p.assignedWeaverId);
+    if (!list) {
+      list = [];
+      pkgIdsByWeaver.set(p.assignedWeaverId, list);
+    }
+    list.push(p._id);
+  }
+
   const lines = ["收款户名,收款银行账号,金额(元),备注(附订单台账批次)"];
   const items: SettlementBatchDoc["items"] = [];
   let totalFen = ZERO_FEN;
 
   for (const acc of accounts) {
-    const user = await db.get<UserDoc>(COLLECTIONS.USERS, acc.userId);
+    const user = userMap.get(acc.userId);
     if (!user || !user.realName || !user.bankCardEncrypted) continue;
 
     const plainBankCard = decryptBankCard(user.bankCardEncrypted, bankCryptoSecret);
     const maskedCard = maskBankCard(user.bankCardLast4 ?? plainBankCard);
-    const myPkgs = readyPkgs.filter((p) => p.assignedWeaverId === acc.userId).map((p) => p._id);
+    const myPkgs = pkgIdsByWeaver.get(acc.userId) ?? [];
     totalFen = addFen(totalFen, acc.payableBalanceFen);
-    const yuanStr = (acc.payableBalanceFen / 100).toFixed(2);
+    const yuanStr = formatFenAsYuan(acc.payableBalanceFen);
     const bankSuffix = user.bankName ? `·${user.bankName}` : "";
     const memo = `无限天真委托加工费·${batchId}·共${myPkgs.length}包${bankSuffix}`;
 
@@ -567,6 +704,7 @@ export async function createSettlementBatchAndExportBankCsv(
     const batchDoc: SettlementBatchDoc = {
       _id: batchId,
       batchDate: ymd,
+      ...(legalEntityId ? { legalEntityId } : {}),
       payeeCount: items.length,
       totalAmountFen: totalFen,
       items,
@@ -609,15 +747,22 @@ export async function confirmSettlementBatchPaid(
   if (!batch) throw new AppError(ERROR_CODES.NOT_FOUND, `结款批次不存在：${batchId}`);
   if (batch.status === "paid") return { paidPayees: 0, settledPackages: 0 };
 
+  const allPkgIds: string[] = [];
+  for (const item of batch.items) {
+    for (const pkgId of item.packageIds) allPkgIds.push(pkgId);
+  }
+  const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, allPkgIds);
+
   let paidPayees = 0;
   let settledPackages = 0;
 
-  for (const item of batch.items) {
+  await runWithConcurrency(batch.items, BATCH_CONCURRENCY, async (item) => {
     const amt = asPositiveFen(item.amountFen);
     const postRes = await postLedgerEntry(db, {
       _id: ledgerKeyPayout(batchId, item.weaverId),
       eventType: "payout",
       bizId: batchId,
+      ...(batch.legalEntityId ? { legalEntityId: batch.legalEntityId } : {}),
       payeeId: item.weaverId,
       settlementBatchId: batchId,
       lines: [
@@ -638,9 +783,15 @@ export async function confirmSettlementBatchPaid(
     });
     if (postRes.posted) paidPayees++;
 
+    const eligiblePkgs: OrderPackageDoc[] = [];
     for (const pkgId of item.packageIds) {
-      const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+      const pkg = pkgMap.get(pkgId);
       if (pkg && (pkg.status === "settled_ready" || pkg.status === "lost_compensated")) {
+        eligiblePkgs.push(pkg);
+      }
+    }
+    if (eligiblePkgs.length > 0) {
+      await runWithConcurrency(eligiblePkgs, 8, async (pkg) => {
         const tr = await transitionStatus(
           db,
           COLLECTIONS.ORDER_PACKAGES,
@@ -653,16 +804,19 @@ export async function confirmSettlementBatchPaid(
           nowUtcMs,
         );
         if (tr.moved) settledPackages++;
-      }
+      });
     }
-  }
+  });
 
   await db.transaction(async (tx) => {
-    await tx.put<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, {
-      ...batch,
-      status: "paid",
-      paidAt: nowUtcMs,
-    });
+    const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId);
+    if (curBatch && curBatch.status !== "paid") {
+      await tx.put<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, {
+        ...curBatch,
+        status: "paid",
+        paidAt: nowUtcMs,
+      });
+    }
     const lock = await tx.get<{ _id: string; activeBatchId?: string }>(COLLECTIONS.CONFIG, SETTLEMENT_LOCK_ID);
     if (lock && lock.activeBatchId === batchId) {
       await tx.put(COLLECTIONS.CONFIG, {

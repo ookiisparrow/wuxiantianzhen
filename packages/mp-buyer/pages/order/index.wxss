@@ -7,6 +7,14 @@
   font-size: 24rpx;
   color: #7a746e;
 }
+.err-note {
+  margin-top: 16rpx;
+  padding: 12rpx 18rpx;
+  border-radius: 14rpx;
+  background: #fde8df;
+  color: #b43c1c;
+  font-size: 24rpx;
+}
 .pay-btn {
   margin-top: 28rpx;
 }

@@ -1,10 +1,18 @@
-import { callWeaverCloud } from "../../utils/cloud";
-
-declare const wx: any;
-declare function Page(opts: Record<string, any>): void;
+import {
+  callWeaverCloud,
+  chooseWeChatAddressNormalized,
+  fetchWeaverDashboard,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+} from "../../utils/cloud";
 
 Page({
   _busy: false,
+  _unloaded: false,
+  _reqSeq: 0,
+  _inNativePicker: false,
+  _suppressNextOnShow: false,
+  _userEdited: false,
 
   data: {
     submitting: false,
@@ -19,20 +27,42 @@ Page({
     savedNotice: "",
   },
 
-  onShow() {
-    this.loadCurrentAddress();
+  onLoad() {
+    this._unloaded = false;
   },
 
-  async loadCurrentAddress() {
+  onShow() {
+    this._unloaded = false;
+    if (this._suppressNextOnShow) {
+      this._suppressNextOnShow = false;
+      return;
+    }
+    void this.loadCurrentAddress({ useCache: true });
+  },
+
+  onHide() {
+    if (this._inNativePicker) {
+      this._suppressNextOnShow = true;
+    }
+  },
+
+  onUnload() {
+    this._unloaded = true;
+  },
+
+  async loadCurrentAddress(opts: { useCache?: boolean } = {}) {
+    if (this._userEdited) return;
+    const seq = ++this._reqSeq;
     try {
-      const data = await callWeaverCloud("weaver.dashboard");
+      const data = await fetchWeaverDashboard({ useCache: Boolean(opts.useCache), silent: true });
+      if (this._unloaded || seq !== this._reqSeq || this._userEdited) return;
       const addr = data?.defaultAddress;
       const user = data?.user || {};
       if (addr) {
         this.setData({
           addressId: addr._id || "",
           contactName: addr.contactName || user.realName || "",
-          contactPhone: addr.contactPhone || user.phone || "",
+          contactPhone: normalizePhoneDigits(addr.contactPhone || user.phone || ""),
           province: addr.province || "浙江省",
           city: addr.city || "杭州市",
           district: addr.district || "西湖区",
@@ -41,7 +71,7 @@ Page({
       } else {
         this.setData({
           contactName: this.data.contactName || user.realName || "",
-          contactPhone: this.data.contactPhone || user.phone || "",
+          contactPhone: normalizePhoneDigits(this.data.contactPhone || user.phone || ""),
         });
       }
     } catch {
@@ -55,47 +85,63 @@ Page({
       this.setData({ inlineError: "当前环境暂不支持微信地址簿，请直接在下方填写。" });
       return;
     }
-    this.setData({ inlineError: "", savedNotice: "" });
+    if (this.data.inlineError || this.data.savedNotice) {
+      this.setData({ inlineError: "", savedNotice: "" });
+    }
+    this._inNativePicker = true;
     try {
-      const chosen: any = await new Promise((resolve, reject) => {
-        wx.chooseAddress({ success: resolve, fail: reject });
+      const chosen = await chooseWeChatAddressNormalized({
+        province: this.data.province,
+        city: this.data.city,
+        district: this.data.district,
       });
+      if (this._unloaded) return;
+      this._userEdited = true;
       this.setData({
-        contactName: String(chosen.userName || "").trim(),
-        contactPhone: String(chosen.telNumber || "").trim(),
-        province: String(chosen.provinceName || "").trim(),
-        city: String(chosen.cityName || "").trim(),
-        district: String(chosen.countyName || "").trim(),
-        detail: String(chosen.detailInfo || "").trim(),
+        contactName: chosen.contactName,
+        contactPhone: chosen.contactPhone,
+        province: chosen.province,
+        city: chosen.city,
+        district: chosen.district,
+        detail: chosen.detail,
       });
       await this.onSaveAddress();
-    } catch {
-      // User cancelled picker
+    } catch (err: any) {
+      if (this._unloaded || isWeChatCancelError(err)) return;
+      this.setData({ inlineError: "未能读取微信地址，请检查微信授权或直接在下方填写。" });
+    } finally {
+      this._inNativePicker = false;
     }
   },
 
   onRegionChange(e: any) {
     const val = e.detail?.value || [];
+    this._userEdited = true;
     this.setData({
       province: val[0] || this.data.province,
       city: val[1] || this.data.city,
       district: val[2] || this.data.district,
-      inlineError: "",
+      ...(this.data.inlineError ? { inlineError: "" } : {}),
     });
   },
 
   onFieldInput(e: any) {
     const field = e.currentTarget?.dataset?.field;
     const val = String(e.detail?.value || "");
-    if (field === "contactName") this.setData({ contactName: val, inlineError: "" });
-    else if (field === "contactPhone") this.setData({ contactPhone: val, inlineError: "" });
-    else if (field === "detail") this.setData({ detail: val, inlineError: "" });
+    const patch: Record<string, any> = {};
+    if (field === "contactName") patch.contactName = val;
+    else if (field === "contactPhone") patch.contactPhone = val;
+    else if (field === "detail") patch.detail = val;
+    else return;
+    this._userEdited = true;
+    if (this.data.inlineError) patch.inlineError = "";
+    this.setData(patch);
   },
 
   async onSaveAddress() {
     if (this._busy) return;
     const contactName = this.data.contactName.trim();
-    const contactPhone = this.data.contactPhone.trim();
+    const contactPhone = normalizePhoneDigits(this.data.contactPhone);
     const detail = this.data.detail.trim();
     if (!contactName) {
       this.setData({ inlineError: "请填写收件人姓名。" });
@@ -123,16 +169,20 @@ Page({
         detail,
         isDefault: true,
       });
+      if (this._unloaded) return;
+      this._userEdited = false;
       this.setData({
         addressId: saved._id || this.data.addressId,
+        contactPhone,
         savedNotice: "收货与取件地址已保存。",
       });
-      wx.showToast({ title: "地址已保存", icon: "success" });
+      wx?.showToast?.({ title: "地址已保存", icon: "success" });
     } catch (err: any) {
+      if (this._unloaded) return;
       this.setData({ inlineError: err?.message || "保存失败，请核对后重试。" });
     } finally {
       this._busy = false;
-      this.setData({ submitting: false });
+      if (!this._unloaded) this.setData({ submitting: false });
     }
   },
 });

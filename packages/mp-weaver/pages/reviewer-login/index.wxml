@@ -1,0 +1,43 @@
+<view class="v10-screen">
+  <view class="login-hero">
+    <text class="hero-kicker">无限天真 · 成品核验通道</text>
+    <text class="hero-title">审核人员登录</text>
+    <text class="hero-sub">仅限平台分配的审核账号使用，登录后进入专职审照台。</text>
+  </view>
+
+  <view class="l1-card form-card">
+    <view class="field-group">
+      <text class="field-label">审核账号</text>
+      <input
+        class="big-input"
+        value="{{username}}"
+        data-field="username"
+        bindinput="onFieldInput"
+        placeholder="请输入审核账号"
+      />
+    </view>
+
+    <view class="field-group">
+      <text class="field-label">登录密码</text>
+      <input
+        class="big-input"
+        password="{{true}}"
+        value="{{password}}"
+        data-field="password"
+        confirm-type="done"
+        bindinput="onFieldInput"
+        bindconfirm="onSubmitLogin"
+        placeholder="请输入登录密码"
+      />
+    </view>
+
+    <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
+  </view>
+
+  <button
+    class="v10-cta"
+    style="margin-top: auto;"
+    bindtap="onSubmitLogin"
+    disabled="{{submitting}}"
+  >{{submitting ? '正在登录...' : '登录审照台'}}</button>
+</view>

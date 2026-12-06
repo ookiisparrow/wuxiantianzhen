@@ -11,13 +11,30 @@ import type {
   YarnClaimStatus,
 } from "./status.ts";
 
-export type UserRole = "buyer" | "weaver" | "volunteer" | "creator" | "admin";
+export type UserRole = "buyer" | "weaver" | "reviewer" | "creator" | "admin";
 export type VerifyLevel = "none" | "phone" | "payee" | "full";
 export type WeaverPool = "live" | "mp";
 export type OrderChannel = "douyin_online" | "mp_wechat";
 export type RegionCode = "jzh" | "north" | "sw_ygc" | "nw" | "south_central";
 export type SilentPoolTier = "priority" | "reserve" | "silent_hold";
 export type ShippingMode = "auto_pickup" | "self_dropoff";
+export type DoudianAddrSyncState =
+  | "pending_sync"
+  | "synced"
+  | "dirty_addr_changed"
+  | "cold_evicted"
+  | "retired";
+
+export type ReviewVerdict = "exquisite" | "pass" | "reject";
+export const REVIEW_REJECT_PART_TAGS = [
+  "尺寸超差",
+  "五官歪斜",
+  "瘪塌露棉",
+  "收口线头",
+  "脏污杂色",
+  "直绣字母有误",
+] as const;
+export type ReviewRejectPartTag = (typeof REVIEW_REJECT_PART_TAGS)[number];
 
 // 1) users — _id MUST be internal usr_<ulid>, NEVER openid
 export interface UserDoc {
@@ -25,6 +42,9 @@ export interface UserDoc {
   buyerOpenid?: string;
   weaverOpenid?: string;
   unionid?: string;
+  legacyBuyerOpenids?: string[];
+  legacyWeaverOpenids?: string[];
+  legacyUnionids?: string[];
   phone: string;
   nickname?: string;
   avatarFileId?: string;
@@ -59,7 +79,9 @@ export interface UserDoc {
   creditScore: number;
   consecutiveTimeouts: number;
   pauseUntil?: number;
+  doudianShopId?: string;
   doudianAddressAlias?: string;
+  doudianAddrSyncState?: DoudianAddrSyncState;
   defaultSendAddrId?: string;
 
   // Reserved seams
@@ -130,21 +152,22 @@ export interface RecruitFunnelDoc {
   updatedAt: number;
 }
 
-// 4) volunteers — fan volunteers ready pre-launch
-export interface VolunteerDoc {
-  _id: string; // vol_${userId}
-  userId: string;
-  source: "fan" | "weaver" | "staff";
-  status: "examining" | "active" | "paused" | "revoked";
-  onboardingExamPassedAt?: number;
-  dailyLimit: number;
+// 4) reviewers — platform-assigned reviewer accounts
+export interface ReviewerAccountDoc {
+  _id: string; // revacc_${username}
+  username: string;
+  displayName: string;
+  passwordHash: string; // scrypt$<saltHex>$<hashHex>
+  status: "active" | "disabled";
+  boundUserId?: string;
   todayCount: number;
   todayDate: string;
-  points: number;
-  calibrationTotal: number;
-  calibrationCorrect: number;
-  recentWeaverIds: string[];
-  joinedAt: number;
+  totalCount: number;
+  exquisiteCount: number;
+  passCount: number;
+  rejectCount: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 // 5) styles — BOM + Craft-KOL seams
@@ -165,7 +188,7 @@ export interface StyleDoc {
   ownerType: "platform" | "creator";
   creatorUserId?: string;
   tutorialVideoUrl?: string;
-  qcOwner: "volunteer_or_admin" | "creator_led";
+  qcOwner: "reviewer_or_admin" | "creator_led";
   royaltyFen: Fen;
   creatorQcFeeFen: Fen;
   trafficCommissionBp: number;
@@ -192,7 +215,7 @@ export interface ProductDoc {
   updatedAt: number;
 }
 
-  // 7) patterns & patternModules (composable Lego pattern blocks)
+// 7) patterns & patternModules (composable Lego pattern blocks)
 export interface PatternStep {
   rowNo: number;
   text: string;
@@ -260,6 +283,8 @@ export interface WeaverStockDoc {
 export interface OrderDoc {
   _id: string;
   channel: OrderChannel;
+  legalEntityId?: string;
+  doudianShopId?: string;
   externalOrderId?: string;
   buyerUserId?: string;
   referrerCreatorId?: string; // Craft-KOL traffic attribution seam
@@ -293,6 +318,8 @@ export interface PackageItemSnapshot {
 export interface OrderPackageDoc {
   _id: string;
   channel: OrderChannel;
+  legalEntityId?: string;
+  doudianShopId?: string;
   poolTarget: WeaverPool;
   orderIds: string[];
   externalOrderIds: string[];
@@ -354,6 +381,7 @@ export interface PhotoReviewDoc {
   targetId: string;
   weaverId: string;
   skuCode?: string;
+  customEmbroideryText?: string;
   photoSlots?: {
     frontOnScaleCard: string;
     sidePlumpness: string;
@@ -370,6 +398,8 @@ export interface PhotoReviewDoc {
   avgScore?: number;
   scoreSpread?: number;
   status: PhotoReviewStatus;
+  verdict?: ReviewVerdict;
+  rejectPartTags?: string[];
   rejectReason?: string;
   finalDecisionBy?: string;
   version: number;
@@ -377,15 +407,16 @@ export interface PhotoReviewDoc {
   decidedAt?: number;
 }
 
-// 14) volunteerVotes
-export interface VolunteerVoteDoc {
-  _id: string; // vote_${reviewId}_${volunteerUserId}
+// 14) reviewDecisions
+export interface ReviewDecisionDoc {
+  _id: string; // dec_${reviewId}_${reviewerId}
   reviewId: string;
-  volunteerUserId: string;
-  score: number;
-  tags: string[];
+  reviewerId: string;
+  reviewerName: string;
+  skuCode?: string;
+  verdict: ReviewVerdict;
+  partTags: string[];
   dwellMs: number;
-  isCalibrationHit?: boolean;
   createdAt: number;
 }
 
@@ -405,10 +436,16 @@ export interface ShipmentDoc {
   pickupCode?: string;
   carrierCode?: string;
   trackingNo?: string;
+  pickedUpAt?: number;
+  labelVerifiedAt?: number;
+  anomalyTypes?: string[];
   shippingCostFen?: Fen;
   selfShipReimbFen?: Fen;
   insuredFeeFen?: Fen;
   pickupRetryCount: number;
+  wxShippingUploadedAt?: number;
+  wxShippingSyncStatus?: "pending" | "uploaded" | "skipped" | "failed";
+  wxShippingLastError?: string;
   status: ShipmentStatus;
   version: number;
   updatedAt: number;
@@ -419,6 +456,7 @@ export interface PaymentDoc {
   _id: string; // pay_${orderId}
   orderId: string;
   buyerUserId: string;
+  legalEntityId?: string;
   mchId: string;
   outTradeNo: string;
   wxTransactionId?: string;
@@ -585,6 +623,7 @@ export interface LedgerEntryDoc {
     | "ship_fee"
     | "adjustment";
   bizId: string;
+  legalEntityId?: string;
   payeeId?: string;
   settlementBatchId?: string;
   lines: LedgerLine[];

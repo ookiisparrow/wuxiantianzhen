@@ -315,7 +315,13 @@ button.prev-round-btn:not([size="mini"]) {
 }
 
 button.prev-round-btn.is-dim:not([size="mini"]) {
-  opacity: 0.4;
+  color: rgba(255, 255, 255, 0.56);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.theme-light button.prev-round-btn.is-dim:not([size="mini"]) {
+  color: rgba(17, 24, 39, 0.48);
+  border-color: rgba(17, 24, 39, 0.1);
 }
 
 button.next-round-btn:not([size="mini"]) {

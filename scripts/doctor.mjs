@@ -26,7 +26,8 @@ function sh(cmd) {
 
 // 1. Node
 const [major, minor] = process.versions.node.split(".").map(Number);
-const wanted = fs.readFileSync(path.join(ROOT, ".nvmrc"), "utf8").trim();
+const nvmrcPath = path.join(ROOT, ".nvmrc");
+const wanted = fs.existsSync(nvmrcPath) ? fs.readFileSync(nvmrcPath, "utf8").trim() : "22.9+";
 record(
   major > 22 || (major === 22 && minor >= 9),
   "Node",

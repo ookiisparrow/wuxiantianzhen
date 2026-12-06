@@ -7,8 +7,10 @@ import {
   ERROR_CODES,
   DISPATCH_OFFER_STATUS_SPEC,
   ORDER_PACKAGE_STATUS_SPEC,
+  buildHorizonDateSet,
   computeWeaverFreeMin,
   inferRegionFromProvince,
+  isDoudianDispatchEligibleWeaver,
   type DispatchOfferDoc,
   type OrderPackageDoc,
   type PatternDoc,
@@ -18,11 +20,40 @@ import {
   type WeaverStockDoc,
 } from "@wxtz/shared";
 import { assertNotSelfOrder } from "../kit/auth.ts";
-import type { DbAdapter } from "../kit/db.ts";
-import { dispatchOfferId, weaverStockId } from "../kit/ids.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { dispatchOfferId } from "../kit/ids.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
-import { consumeReadyStockForAcceptedOffer } from "../kit/stockLock.ts";
+import {
+  consumeReadyStockForAcceptedOffer,
+  releaseStockReservationForOrderOrPackage,
+} from "../kit/stockLock.ts";
 import { transitionStatus } from "../kit/transition.ts";
+
+const BATCH_CONCURRENCY = 16;
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let cursor = 0;
+  const limit = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        await worker(items[idx]!);
+      }
+    }),
+  );
+}
+
+class TxAbortSentinel extends Error {
+  constructor() {
+    super("TX_ABORT_SENTINEL");
+  }
+}
 
 function normProvince(p: string): string {
   return p.trim().replace(/(壮族自治区|回族自治区|维吾尔自治区|自治区|省|市)$/, "");
@@ -55,12 +86,12 @@ export async function dispatchPoolTick(
   let dispatchedCount = 0;
   let movedToManualHold = 0;
 
-  // 1. Promote matured confirming packages
+  // 1. Promote matured confirming packages (uses idx_status_dispatchableAt)
   const confirming = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
     status: "confirming",
     dispatchableAt: { $lte: now },
   });
-  for (const pkg of confirming) {
+  await runBounded(confirming, BATCH_CONCURRENCY, async (pkg) => {
     const tr = await transitionStatus(
       db,
       COLLECTIONS.ORDER_PACKAGES,
@@ -73,76 +104,30 @@ export async function dispatchPoolTick(
       now,
     );
     if (tr.moved) promotedConfirming++;
-  }
-
-  // 2. Load weavers, active packages (for backlog & pending offer counts), styles, enrollments
-  const weavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, {
-    roles: "weaver",
-    funnelStage: "approved",
-    acceptingOrders: true,
   });
-  const activePkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] },
-  });
-  const styles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: { $in: ["draft", "active", "archived"] } });
-  const styleMap = new Map(styles.map((s) => [s._id, s]));
-  const enrollments = await db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, {
-    status: "certified",
-  });
-  const certifiedByWeaver = new Map<string, string[]>();
-  for (const e of enrollments) {
-    const arr = certifiedByWeaver.get(e.weaverId) ?? [];
-    arr.push(e.skuCode);
-    certifiedByWeaver.set(e.weaverId, arr);
-  }
 
-  const backlogByWeaver = new Map<string, number>();
-  const pendingOfferCountByWeaver = new Map<string, number>();
-  const stalledWeavers = new Set<string>();
-
-  for (const ap of activePkgs) {
-    if (!ap.assignedWeaverId) continue;
-    if (ap.status === "offered") {
-      pendingOfferCountByWeaver.set(ap.assignedWeaverId, (pendingOfferCountByWeaver.get(ap.assignedWeaverId) ?? 0) + 1);
-    }
-    if (["offered", "making", "photo_review"].includes(ap.status) && !ap.isReadyStockReuse) {
-      backlogByWeaver.set(ap.assignedWeaverId, (backlogByWeaver.get(ap.assignedWeaverId) ?? 0) + ap.totalMin);
-    }
-    if (ap.status === "making" && ap.queueSeq === 1 && ap.stallPromptedAt) {
-      stalledWeavers.add(ap.assignedWeaverId);
-    }
-  }
-
+  // 2. Query waiting packages FIRST so idle ticks skip all heavy weaver/backlog/stock loads
   const waiting = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
     status: "waiting_dispatch",
     dispatchableAt: { $lte: now },
   });
-  waiting.sort((a, b) => a.dispatchableAt - b.dispatchableAt);
-
-  // Preload prior offers & ready stock ONLY for packages waiting in this tick (zero full-history scan)
-  const waitingIds = waiting.map((p) => p._id);
-  const waitingSkus = [...new Set(waiting.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
-  const [relevantOffers, relevantStocks] = await Promise.all([
-    waitingIds.length > 0
-      ? db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: { $in: waitingIds } })
-      : Promise.resolve([] as DispatchOfferDoc[]),
-    waitingSkus.length > 0
-      ? db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { skuCode: { $in: waitingSkus } })
-      : Promise.resolve([] as WeaverStockDoc[]),
-  ]);
-  const offersByPkg = new Map<string, DispatchOfferDoc[]>();
-  for (const off of relevantOffers) {
-    const list = offersByPkg.get(off.packageId) ?? [];
-    list.push(off);
-    offersByPkg.set(off.packageId, list);
+  if (waiting.length === 0) {
+    return { promotedConfirming, dispatchedCount: 0, movedToManualHold: 0 };
   }
 
-  const stockDocById = new Map(relevantStocks.map((s) => [s._id, s]));
-  const freeStockByDocId = new Map(relevantStocks.map((s) => [s._id, s.availableQty]));
-
+  const exhausted: OrderPackageDoc[] = [];
+  const dispatchable: OrderPackageDoc[] = [];
   for (const pkg of waiting) {
     const resetBaseline = pkg.lastManualResetAttempt ?? 0;
     if (pkg.attemptCount - resetBaseline >= maxAttempts) {
+      exhausted.push(pkg);
+    } else {
+      dispatchable.push(pkg);
+    }
+  }
+
+  if (exhausted.length > 0) {
+    await runBounded(exhausted, BATCH_CONCURRENCY, async (pkg) => {
       const tr = await transitionStatus(
         db,
         COLLECTIONS.ORDER_PACKAGES,
@@ -155,12 +140,165 @@ export async function dispatchPoolTick(
         now,
       );
       if (tr.moved) movedToManualHold++;
-      continue;
-    }
+    });
+  }
 
-    const horizonDays = pkg.channel === "mp_wechat" ? mpHorizon : liveHorizon;
+  if (dispatchable.length === 0) {
+    return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
+  }
+
+  dispatchable.sort((a, b) => a.dispatchableAt - b.dispatchableAt);
+
+  const waitingIds = dispatchable.map((p) => p._id);
+  const waitingSkus = [...new Set(dispatchable.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
+
+  // 3. Load weavers, active packages, waiting styles, prior offers, and waiting ready stock in parallel
+  const [weavers, activePkgs, styleMap, relevantOffers, relevantStocks] = await Promise.all([
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, {
+      roles: "weaver",
+      funnelStage: "approved",
+      acceptingOrders: true,
+    }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] },
+    }),
+    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, waitingSkus),
+    findWhereChunked<DispatchOfferDoc>(db, COLLECTIONS.DISPATCH_OFFERS, "packageId", waitingIds),
+    findWhereChunked<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, "skuCode", waitingSkus),
+  ]);
+
+  if (weavers.length === 0) {
+    return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
+  }
+
+  // Only query certified enrollments for SKUs in this tick that actually require enrollment (uses idx_skuCode_status)
+  const enrollmentSkus = waitingSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
+  const certifiedByWeaver = new Map<string, Set<string>>();
+  if (enrollmentSkus.length > 0) {
+    const enrollments = await findWhereChunked<StyleEnrollmentDoc>(
+      db,
+      COLLECTIONS.STYLE_ENROLLMENTS,
+      "skuCode",
+      enrollmentSkus,
+      { status: "certified" },
+    );
+    for (const e of enrollments) {
+      let set = certifiedByWeaver.get(e.weaverId);
+      if (!set) {
+        set = new Set<string>();
+        certifiedByWeaver.set(e.weaverId, set);
+      }
+      set.add(e.skuCode);
+    }
+  }
+
+  const backlogByWeaver = new Map<string, number>();
+  const pendingOfferCountByWeaver = new Map<string, number>();
+  const stalledWeavers = new Set<string>();
+
+  for (const ap of activePkgs) {
+    if (!ap.assignedWeaverId) continue;
+    if (ap.status === "offered") {
+      pendingOfferCountByWeaver.set(ap.assignedWeaverId, (pendingOfferCountByWeaver.get(ap.assignedWeaverId) ?? 0) + 1);
+    }
+    if ((ap.status === "offered" || ap.status === "making" || ap.status === "photo_review") && !ap.isReadyStockReuse) {
+      backlogByWeaver.set(ap.assignedWeaverId, (backlogByWeaver.get(ap.assignedWeaverId) ?? 0) + ap.totalMin);
+    }
+    if (ap.status === "making" && ap.queueSeq === 1 && ap.stallPromptedAt) {
+      stalledWeavers.add(ap.assignedWeaverId);
+    }
+  }
+
+  const offersByPkg = new Map<string, DispatchOfferDoc[]>();
+  for (const off of relevantOffers) {
+    let list = offersByPkg.get(off.packageId);
+    if (!list) {
+      list = [];
+      offersByPkg.set(off.packageId, list);
+    }
+    list.push(off);
+  }
+
+  const stockBySkuAndWeaver = new Map<string, Map<string, WeaverStockDoc>>();
+  const freeStockByDocId = new Map<string, number>();
+  const paidReservedStocksBySku = new Map<string, WeaverStockDoc[]>();
+  for (const s of relevantStocks) {
+    let byWeaver = stockBySkuAndWeaver.get(s.skuCode);
+    if (!byWeaver) {
+      byWeaver = new Map<string, WeaverStockDoc>();
+      stockBySkuAndWeaver.set(s.skuCode, byWeaver);
+    }
+    byWeaver.set(s.weaverId, s);
+    freeStockByDocId.set(s._id, s.availableQty);
+    if (s.reservedQty > 0 && s.reservations.some((r) => r.paid)) {
+      let list = paidReservedStocksBySku.get(s.skuCode);
+      if (!list) {
+        list = [];
+        paidReservedStocksBySku.set(s.skuCode, list);
+      }
+      list.push(s);
+    }
+  }
+
+  // 4. Precompute weaver capacity budgets & normalized provinces ONCE in O(W) instead of O(P * W)
+  const mpHorizonDates = buildHorizonDateSet(now, mpHorizon);
+  const liveHorizonDates = mpHorizon === liveHorizon ? mpHorizonDates : buildHorizonDateSet(now, liveHorizon);
+
+  interface PreparedWeaver {
+    weaver: UserDoc;
+    provinceNorm: string;
+    grossBudgetMp: number;
+    grossBudgetLive: number;
+    certifiedSet?: ReadonlySet<string>;
+  }
+
+  const allPrepared: PreparedWeaver[] = [];
+  const livePrepared: PreparedWeaver[] = [];
+  for (const w of weavers) {
+    if (w.pauseUntil && w.pauseUntil > now) continue;
+    if (stalledWeavers.has(w._id)) continue;
+
+    const baseInput = {
+      userId: w._id,
+      acceptingOrders: w.acceptingOrders,
+      pauseUntil: w.pauseUntil,
+      restDays: w.restDays,
+      dailyCapacityMin: w.dailyCapacityMin,
+      speedFactor: w.speedFactor,
+      backlogMin: 0,
+    };
+    const grossBudgetMp = computeWeaverFreeMin(baseInput, {
+      nowUtcMs: now,
+      horizonDays: mpHorizon,
+      precomputedHorizonDates: mpHorizonDates,
+    });
+    const grossBudgetLive =
+      mpHorizon === liveHorizon
+        ? grossBudgetMp
+        : computeWeaverFreeMin(baseInput, {
+            nowUtcMs: now,
+            horizonDays: liveHorizon,
+            precomputedHorizonDates: liveHorizonDates,
+          });
+
+    const prepared: PreparedWeaver = {
+      weaver: w,
+      provinceNorm: normProvince(w.cityQuotaKey?.split("-")[0] ?? ""),
+      grossBudgetMp,
+      grossBudgetLive,
+      certifiedSet: certifiedByWeaver.get(w._id),
+    };
+    allPrepared.push(prepared);
+    // Doudian primary pool hard gate (docs/07 §3.1): requires pool==='live' && auto_pickup && doudianAddrSyncState==='synced'
+    if (isDoudianDispatchEligibleWeaver(w)) livePrepared.push(prepared);
+  }
+
+  for (const pkg of dispatchable) {
+    const resetBaseline = pkg.lastManualResetAttempt ?? 0;
+    const isMp = pkg.channel === "mp_wechat";
     const buyerRegion = inferRegionFromProvince(pkg.buyerProvince);
     const buyerProvNorm = normProvince(pkg.buyerProvince);
+
     const rejectedOrExpired = new Set<string>();
     const priorAccepted = new Set<string>();
     for (const off of offersByPkg.get(pkg._id) ?? []) {
@@ -173,16 +311,19 @@ export async function dispatchPoolTick(
     }
     const pkgOrderSet = new Set(pkg.orderIds);
 
+    // Pre-identify required-enrollment SKUs for this package once
+    let requiredEnrollmentSkus: string[] | null = null;
+    for (const item of pkg.itemsSnapshot) {
+      if (styleMap.get(item.skuCode)?.requiresEnrollment) {
+        if (!requiredEnrollmentSkus) requiredEnrollmentSkus = [];
+        requiredEnrollmentSkus.push(item.skuCode);
+      }
+    }
+    const singleItem = pkg.itemsSnapshot.length === 1 ? pkg.itemsSnapshot[0]! : null;
+    const skuStockByWeaver = singleItem ? stockBySkuAndWeaver.get(singleItem.skuCode) : undefined;
+
     // Candidate pool rule (docs/07 §16): douyin_online ONLY live pool; mp_wechat allows mp (priority) + live (overflow)
-    const eligibleWeavers = weavers.filter((w) => {
-      if (pkg.channel === "douyin_online" && w.pool !== "live") return false;
-      if (pkg.buyerUserId && pkg.buyerUserId === w._id) return false; // Hard anti-self-order
-      if (rejectedOrExpired?.has(w._id)) return false; // Never re-offer to weaver who rejected or timed out
-      if (w.pauseUntil && w.pauseUntil > now) return false;
-      if (stalledWeavers.has(w._id)) return false;
-      if ((pendingOfferCountByWeaver.get(w._id) ?? 0) >= maxOffersPerWeaver) return false;
-      return true;
-    });
+    const poolCandidates = isMp ? allPrepared : livePrepared;
 
     type ScoredCandidate = {
       weaver: UserDoc;
@@ -192,94 +333,97 @@ export async function dispatchPoolTick(
       usesPaidReservation: boolean;
       stockDocId?: string;
     };
-    const scored: ScoredCandidate[] = [];
+    let chosen: ScoredCandidate | null = null;
 
-    for (const w of eligibleWeavers) {
+    for (let i = 0; i < poolCandidates.length; i++) {
+      const cand = poolCandidates[i]!;
+      const w = cand.weaver;
+      if (pkg.buyerUserId && pkg.buyerUserId === w._id) continue; // Hard anti-self-order
+      if (!isMp && pkg.doudianShopId && w.doudianShopId && w.doudianShopId !== pkg.doudianShopId) continue; // Multi-shop isolation
+      if (rejectedOrExpired.size > 0 && rejectedOrExpired.has(w._id)) continue;
+      if ((pendingOfferCountByWeaver.get(w._id) ?? 0) >= maxOffersPerWeaver) continue;
+
       let holdsReadyStock = false;
       let usesPaidReservation = false;
       let stockDocId: string | undefined;
 
-      if (pkg.itemsSnapshot.length === 1) {
-        const only = pkg.itemsSnapshot[0]!;
-        const sId = weaverStockId(w._id, only.skuCode);
-        const st = stockDocById.get(sId);
+      if (skuStockByWeaver) {
+        const st = skuStockByWeaver.get(w._id);
         if (st) {
-          const reservedForPkg = st.reservations
-            .filter((r) => pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)
-            .reduce((sum, r) => sum + r.qty, 0);
-          if (reservedForPkg >= only.qty) {
+          let reservedForPkg = 0;
+          if (st.reservedQty > 0 && st.reservations.length > 0) {
+            for (const r of st.reservations) {
+              if (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id) {
+                reservedForPkg += r.qty;
+              }
+            }
+          }
+          if (reservedForPkg >= singleItem!.qty) {
             holdsReadyStock = true;
             usesPaidReservation = true;
-            stockDocId = sId;
-          } else if ((freeStockByDocId.get(sId) ?? 0) >= only.qty) {
+            stockDocId = st._id;
+          } else if ((freeStockByDocId.get(st._id) ?? 0) >= singleItem!.qty) {
             holdsReadyStock = true;
-            stockDocId = sId;
+            stockDocId = st._id;
           }
         }
       }
 
       if (!holdsReadyStock) {
-        // If package came from an explicit ready_stock SKU and this weaver has no ready stock, cannot make to order unless weaver has MTO capacity; check aggregate time + enrollment + yarn
-        const certified = certifiedByWeaver.get(w._id) ?? [];
-        let enrolledAll = true;
-        for (const item of pkg.itemsSnapshot) {
-          const styleDoc = styleMap.get(item.skuCode);
-          if (styleDoc?.requiresEnrollment && !certified.includes(item.skuCode)) {
-            enrolledAll = false;
-            break;
+        if (requiredEnrollmentSkus) {
+          const certs = cand.certifiedSet;
+          if (!certs) continue;
+          let enrolledAll = true;
+          for (let j = 0; j < requiredEnrollmentSkus.length; j++) {
+            if (!certs.has(requiredEnrollmentSkus[j]!)) {
+              enrolledAll = false;
+              break;
+            }
           }
+          if (!enrolledAll) continue;
         }
-        if (!enrolledAll) continue;
 
+        const gross = isMp ? cand.grossBudgetMp : cand.grossBudgetLive;
         const backlog = backlogByWeaver.get(w._id) ?? 0;
-        const freeMin = computeWeaverFreeMin(
-          {
-            userId: w._id,
-            acceptingOrders: w.acceptingOrders,
-            pauseUntil: w.pauseUntil,
-            restDays: w.restDays,
-            dailyCapacityMin: w.dailyCapacityMin,
-            speedFactor: w.speedFactor,
-            backlogMin: backlog,
-            certifiedStyleCodes: certified,
-          },
-          { nowUtcMs: now, horizonDays },
-        );
+        const freeMin = Math.max(0, gross - backlog);
         if (pkg.totalMin <= 0 || freeMin < pkg.totalMin) continue;
       }
 
-      const wProvince = normProvince(w.cityQuotaKey?.split("-")[0] ?? "");
       let tier: DispatchOfferDoc["matchTier"] = "national";
       let tierRank = 4;
       if (holdsReadyStock) {
         tier = "stock";
         tierRank = 0;
-      } else if (wProvince && buyerProvNorm && buyerProvNorm === wProvince) {
+      } else if (cand.provinceNorm && buyerProvNorm && buyerProvNorm === cand.provinceNorm) {
         tier = "same_province";
         tierRank = 1;
       } else if (w.regionCode === buyerRegion) {
         tier = "same_region";
         tierRank = 2;
       }
-      if (pkg.channel === "mp_wechat" && w.pool === "live" && !holdsReadyStock) {
+      if (isMp && w.pool === "live" && !holdsReadyStock) {
         tierRank += 0.5;
       }
-      if (priorAccepted?.has(w._id)) {
+      if (priorAccepted.size > 0 && priorAccepted.has(w._id)) {
         tierRank += 10; // Prefer any untried weaver before falling back to a prior releaser
       }
 
-      scored.push({
-        weaver: w,
-        tier,
-        tierRank,
-        isStockReuse: holdsReadyStock,
-        usesPaidReservation,
-        stockDocId,
-      });
+      if (
+        chosen === null ||
+        tierRank < chosen.tierRank ||
+        (tierRank === chosen.tierRank && w.creditScore > chosen.weaver.creditScore)
+      ) {
+        chosen = {
+          weaver: w,
+          tier,
+          tierRank,
+          isStockReuse: holdsReadyStock,
+          usesPaidReservation,
+          stockDocId,
+        };
+      }
     }
 
-    scored.sort((a, b) => a.tierRank - b.tierRank || b.weaver.creditScore - a.weaver.creditScore);
-    const chosen = scored[0];
     if (!chosen) continue;
 
     assertNotSelfOrder(pkg.buyerUserId, chosen.weaver._id);
@@ -296,46 +440,77 @@ export async function dispatchPoolTick(
       yarnAvailabilityConfirmed: false,
       version: 1,
     };
-
-    const ins = await db.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc);
-    if (!ins.inserted) continue;
-
     const reviewMode: OrderPackageDoc["reviewMode"] =
       chosen.weaver.creditScore >= 120 ? "skip" : "required";
 
-    const tr = await transitionStatus(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "waiting_dispatch",
-      "offered",
-      pkg.version,
-      () => ({
-        assignedWeaverId: chosen.weaver._id,
-        attemptCount: nextAttempt,
-        isReadyStockReuse: chosen.isStockReuse,
-        reviewMode,
-      }),
-      now,
-    );
+    // Atomic package CAS + offer insert inside ONE transaction so CAS loss NEVER creates orphan offers / ghost SMS!
+    let moved = false;
+    try {
+      moved = await db.transaction(async (tx) => {
+        const tr = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          pkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "waiting_dispatch",
+          "offered",
+          pkg.version,
+          () => ({
+            assignedWeaverId: chosen!.weaver._id,
+            attemptCount: nextAttempt,
+            isReadyStockReuse: chosen!.isStockReuse,
+            reviewMode,
+          }),
+          now,
+        );
+        if (!tr.moved) return false;
 
-    if (tr.moved) {
+        const ins = await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc);
+        if (!ins.inserted) {
+          throw new TxAbortSentinel();
+        }
+        return true;
+      });
+    } catch (err: unknown) {
+      if (!(err instanceof TxAbortSentinel) && !(err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT)) {
+        throw err;
+      }
+      moved = false;
+    }
+
+    if (moved) {
       dispatchedCount++;
       pendingOfferCountByWeaver.set(
         chosen.weaver._id,
         (pendingOfferCountByWeaver.get(chosen.weaver._id) ?? 0) + 1,
       );
       if (chosen.isStockReuse) {
-        if (!chosen.usesPaidReservation && chosen.stockDocId) {
-          const only = pkg.itemsSnapshot[0]!;
+        if (!chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
           freeStockByDocId.set(
             chosen.stockDocId,
-            Math.max(0, (freeStockByDocId.get(chosen.stockDocId) ?? 0) - only.qty),
+            Math.max(0, (freeStockByDocId.get(chosen.stockDocId) ?? 0) - singleItem.qty),
           );
         }
       } else {
         backlogByWeaver.set(chosen.weaver._id, (backlogByWeaver.get(chosen.weaver._id) ?? 0) + pkg.totalMin);
+        // If package switched away from a paid ready-stock holder (e.g. holder paused/stalled), release stranded reservation
+        if (singleItem) {
+          const skuReserved = paidReservedStocksBySku.get(singleItem.skuCode);
+          if (
+            skuReserved &&
+            skuReserved.some(
+              (s) =>
+                s.weaverId !== chosen!.weaver._id &&
+                s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)),
+            )
+          ) {
+            await releaseStockReservationForOrderOrPackage(db, {
+              orderIds: pkg.orderIds,
+              packageId: pkg._id,
+              nowUtcMs: now,
+            });
+          }
+        }
       }
     }
   }
@@ -371,29 +546,37 @@ export async function respondDispatchOffer(
   }
 
   if (params.action === "reject") {
-    await transitionStatus(
-      db,
-      COLLECTIONS.DISPATCH_OFFERS,
-      offer._id,
-      DISPATCH_OFFER_STATUS_SPEC,
-      "pending",
-      "rejected",
-      offer.version,
-      () => ({ respondedAt: now }),
-      now,
-    );
-    const tr = await transitionStatus(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "offered",
-      "waiting_dispatch",
-      pkg.version,
-      () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
-      now,
-    );
-    return { status: tr.doc?.status ?? "waiting_dispatch" };
+    return db.transaction(async (tx) => {
+      const offTr = await transitionStatus(
+        tx,
+        COLLECTIONS.DISPATCH_OFFERS,
+        offer._id,
+        DISPATCH_OFFER_STATUS_SPEC,
+        "pending",
+        "rejected",
+        offer.version,
+        () => ({ respondedAt: now }),
+        now,
+      );
+      if (!offTr.moved) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+      }
+      const tr = await transitionStatus(
+        tx,
+        COLLECTIONS.ORDER_PACKAGES,
+        pkg._id,
+        ORDER_PACKAGE_STATUS_SPEC,
+        "offered",
+        "waiting_dispatch",
+        pkg.version,
+        () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
+        now,
+      );
+      if (!tr.moved || !tr.doc) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化，无法拒单");
+      }
+      return { status: tr.doc.status };
+    });
   }
 
   // Compute linear queueSeq outside transaction for MTO path (CloudBase tx forbids findWhere)
@@ -407,24 +590,68 @@ export async function respondDispatchOffer(
   }
 
   // Atomic Accept path: claim offer + package (+ consume ready stock if ready_stock) inside ONE transaction!
-  return db.transaction(async (tx) => {
-    const offTr = await transitionStatus(
-      tx,
-      COLLECTIONS.DISPATCH_OFFERS,
-      offer._id,
-      DISPATCH_OFFER_STATUS_SPEC,
-      "pending",
-      "accepted",
-      offer.version,
-      () => ({ respondedAt: now, yarnAvailabilityConfirmed: true }),
-      now,
-    );
-    if (!offTr.moved) {
-      throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
-    }
-
+  const result = await db.transaction(async (tx) => {
     if (pkg.isReadyStockReuse) {
-      // Claim package offered -> awaiting_seal FIRST; if buyer cancelled concurrently, throw & roll back offer!
+      const only = pkg.itemsSnapshot[0];
+      const stockRes = only
+        ? await consumeReadyStockForAcceptedOffer(tx, {
+            weaverId: params.weaverId,
+            skuCode: only.skuCode,
+            qty: only.qty,
+            orderIds: pkg.orderIds,
+            packageId: pkg._id,
+            nowUtcMs: now,
+          })
+        : { consumed: false };
+
+      if (!stockRes.consumed) {
+        // Stock was consumed concurrently: cleanly cancel offer & return package to waiting_dispatch via transitionStatus()
+        const offCancel = await transitionStatus(
+          tx,
+          COLLECTIONS.DISPATCH_OFFERS,
+          offer._id,
+          DISPATCH_OFFER_STATUS_SPEC,
+          "pending",
+          "cancelled",
+          offer.version,
+          () => ({ respondedAt: now }),
+          now,
+        );
+        if (!offCancel.moved) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+        }
+        const pkgBack = await transitionStatus(
+          tx,
+          COLLECTIONS.ORDER_PACKAGES,
+          pkg._id,
+          ORDER_PACKAGE_STATUS_SPEC,
+          "offered",
+          "waiting_dispatch",
+          pkg.version,
+          () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
+          now,
+        );
+        if (!pkgBack.moved) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
+        }
+        return { status: "waiting_dispatch" as OrderPackageDoc["status"] };
+      }
+
+      const offTr = await transitionStatus(
+        tx,
+        COLLECTIONS.DISPATCH_OFFERS,
+        offer._id,
+        DISPATCH_OFFER_STATUS_SPEC,
+        "pending",
+        "accepted",
+        offer.version,
+        () => ({ respondedAt: now, yarnAvailabilityConfirmed: true }),
+        now,
+      );
+      if (!offTr.moved) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
+      }
+
       const pkgTr = await transitionStatus(
         tx,
         COLLECTIONS.ORDER_PACKAGES,
@@ -440,28 +667,6 @@ export async function respondDispatchOffer(
         throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
       }
 
-      const only = pkg.itemsSnapshot[0]!;
-      const stockRes = await consumeReadyStockForAcceptedOffer(tx, {
-        weaverId: params.weaverId,
-        skuCode: only.skuCode,
-        qty: only.qty,
-        orderIds: pkg.orderIds,
-        packageId: pkg._id,
-        nowUtcMs: now,
-      });
-      if (!stockRes.consumed) {
-        // Stock was already consumed concurrently; revert package to waiting_dispatch cleanly
-        await tx.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-          ...pkgTr.doc,
-          status: "waiting_dispatch",
-          assignedWeaverId: undefined,
-          isReadyStockReuse: false,
-          version: pkgTr.doc.version + 1,
-          updatedAt: now,
-        });
-        return { status: "waiting_dispatch" as OrderPackageDoc["status"] };
-      }
-
       await tx.atomicUpdate<UserDoc>(
         COLLECTIONS.USERS,
         params.weaverId,
@@ -469,6 +674,21 @@ export async function respondDispatchOffer(
         (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }),
       );
       return { status: pkgTr.doc.status };
+    }
+
+    const offTr = await transitionStatus(
+      tx,
+      COLLECTIONS.DISPATCH_OFFERS,
+      offer._id,
+      DISPATCH_OFFER_STATUS_SPEC,
+      "pending",
+      "accepted",
+      offer.version,
+      () => ({ respondedAt: now, yarnAvailabilityConfirmed: true }),
+      now,
+    );
+    if (!offTr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约已被处理或取消");
     }
 
     const tr = await transitionStatus(
@@ -494,6 +714,16 @@ export async function respondDispatchOffer(
     );
     return { status: tr.doc.status, queueSeq: nextSeq };
   });
+
+  // Heal duplicate queueSeq if two MTO offers were accepted concurrently by the same weaver
+  if (result.status === "making") {
+    await compactWeaverQueue(db, params.weaverId, now);
+    const updatedPkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (updatedPkg?.queueSeq !== undefined) {
+      return { status: result.status, queueSeq: updatedPkg.queueSeq };
+    }
+  }
+  return result;
 }
 
 /**
@@ -520,13 +750,28 @@ export async function getHeadPatternForWeaver(
     );
   }
 
-  const patterns: PatternDoc[] = [];
+  const uniqueSkus: string[] = [];
   const seenSku = new Set<string>();
   for (const item of pkg.itemsSnapshot) {
-    if (seenSku.has(item.skuCode)) continue;
-    seenSku.add(item.skuCode);
-    const st = await db.get<StyleDoc>(COLLECTIONS.STYLES, item.skuCode);
-    const pat = st ? await db.get<PatternDoc>(COLLECTIONS.PATTERNS, st.patternId) : null;
+    if (!seenSku.has(item.skuCode)) {
+      seenSku.add(item.skuCode);
+      uniqueSkus.push(item.skuCode);
+    }
+  }
+
+  const [styleMap, weaver] = await Promise.all([
+    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus),
+    db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId),
+  ]);
+  const patternIds = uniqueSkus
+    .map((sku) => styleMap.get(sku)?.patternId)
+    .filter((id): id is string => Boolean(id));
+  const patternMap = await getManyByIds<PatternDoc>(db, COLLECTIONS.PATTERNS, patternIds);
+
+  const patterns: PatternDoc[] = [];
+  for (const sku of uniqueSkus) {
+    const st = styleMap.get(sku);
+    const pat = st ? patternMap.get(st.patternId) : undefined;
     if (pat) patterns.push(pat);
   }
   const primary = params.skuCode
@@ -536,11 +781,10 @@ export async function getHeadPatternForWeaver(
     throw new AppError(ERROR_CODES.NOT_FOUND, "Pattern not found for style");
   }
 
-  const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);
   await db.atomicUpdate<OrderPackageDoc>(
     COLLECTIONS.ORDER_PACKAGES,
     pkg._id,
-    () => true,
+    (cur) => cur.status === "making" && cur.assignedWeaverId === params.weaverId && cur.queueSeq === 1,
     (cur) => ({ ...cur, lastProgressAt: now, stallPromptedAt: undefined }),
   );
 
@@ -570,29 +814,32 @@ export async function releaseMakingOrderVoluntarily(
   const elapsedMs = now - (pkg.acceptedAt ?? now);
   const penalty = elapsedMs <= 12 * HOUR_MS ? 0 : 5;
 
-  const tr = await transitionStatus(
-    db,
-    COLLECTIONS.ORDER_PACKAGES,
-    pkg._id,
-    ORDER_PACKAGE_STATUS_SPEC,
-    "making",
-    "waiting_dispatch",
-    pkg.version,
-    () => ({ assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined }),
-    now,
-  );
-
-  if (tr.moved) {
-    await compactWeaverQueue(db, params.weaverId, now);
+  await db.transaction(async (tx) => {
+    const tr = await transitionStatus(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg._id,
+      ORDER_PACKAGE_STATUS_SPEC,
+      "making",
+      "waiting_dispatch",
+      pkg.version,
+      () => ({ assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined }),
+      now,
+    );
+    if (!tr.moved) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复转单");
+    }
     if (penalty > 0) {
-      await db.atomicUpdate<UserDoc>(
+      await tx.atomicUpdate<UserDoc>(
         COLLECTIONS.USERS,
         params.weaverId,
         () => true,
         (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - penalty), updatedAt: now }),
       );
     }
-  }
+  });
+
+  await compactWeaverQueue(db, params.weaverId, now);
   return { penaltyApplied: penalty };
 }
 
@@ -604,78 +851,119 @@ export async function sweepOffersAndStalledPackages(
   let promptedStalls = 0;
   let reclaimedStalls = 0;
 
-  // 1. Expired 1h dispatch offers
-  const expiredOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
-    status: "pending",
-    expireAt: { $lte: nowUtcMs },
-  });
-  for (const off of expiredOffers) {
-    const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
-    // If buyer already cancelled the package before offer expiry, cancel the offer cleanly without penalizing weaver!
-    if (!pkg || pkg.status !== "offered") {
-      await transitionStatus(
-        db,
-        COLLECTIONS.DISPATCH_OFFERS,
-        off._id,
-        DISPATCH_OFFER_STATUS_SPEC,
-        "pending",
-        "cancelled",
-        off.version,
-        () => ({ respondedAt: nowUtcMs }),
-        nowUtcMs,
-      );
-      continue;
-    }
+  // 1. Expired 1h dispatch offers + head-of-queue making packages fetched in parallel
+  const [expiredOffers, headMaking] = await Promise.all([
+    db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, {
+      status: "pending",
+      expireAt: { $lte: nowUtcMs },
+    }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      status: "making",
+      queueSeq: 1,
+    }),
+  ]);
 
-    const oTr = await transitionStatus(
-      db,
-      COLLECTIONS.DISPATCH_OFFERS,
-      off._id,
-      DISPATCH_OFFER_STATUS_SPEC,
-      "pending",
-      "timeout",
-      off.version,
-      () => ({ respondedAt: nowUtcMs }),
-      nowUtcMs,
-    );
-    if (!oTr.moved) continue;
-    timedOutOffers++;
-
-    await transitionStatus(
+  if (expiredOffers.length > 0) {
+    // Batch-preload packages to fast-path cancelled packages without per-offer sequential db.get
+    const pkgMap = await getManyByIds<OrderPackageDoc>(
       db,
       COLLECTIONS.ORDER_PACKAGES,
-      pkg._id,
-      ORDER_PACKAGE_STATUS_SPEC,
-      "offered",
-      "waiting_dispatch",
-      pkg.version,
-      () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
-      nowUtcMs,
+      expiredOffers.map((o) => o.packageId),
     );
 
-    // 3 consecutive timeouts -> pause weaver for 7 days
-    await db.atomicUpdate<UserDoc>(
-      COLLECTIONS.USERS,
-      off.weaverId,
-      () => true,
-      (u) => {
-        const nextTo = u.consecutiveTimeouts + 1;
-        return {
-          ...u,
-          consecutiveTimeouts: nextTo,
-          pauseUntil: nextTo >= 3 ? nowUtcMs + 7 * DAY_MS : u.pauseUntil,
-          updatedAt: nowUtcMs,
-        };
-      },
-    );
+    for (const off of expiredOffers) {
+      const prePkg = pkgMap.get(off.packageId);
+      if (!prePkg || prePkg.status !== "offered" || prePkg.assignedWeaverId !== off.weaverId) {
+        // Buyer already cancelled or offer superseded -> cancel offer cleanly without penalizing weaver
+        await transitionStatus(
+          db,
+          COLLECTIONS.DISPATCH_OFFERS,
+          off._id,
+          DISPATCH_OFFER_STATUS_SPEC,
+          "pending",
+          "cancelled",
+          off.version,
+          () => ({ respondedAt: nowUtcMs }),
+          nowUtcMs,
+        );
+        continue;
+      }
+
+      // Atomic timeout: offer->timeout + package->waiting_dispatch + weaver timeout penalty inside ONE transaction
+      try {
+        const timedOut = await db.transaction(async (tx) => {
+          const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
+          if (!curPkg || curPkg.status !== "offered" || curPkg.assignedWeaverId !== off.weaverId) {
+            await transitionStatus(
+              tx,
+              COLLECTIONS.DISPATCH_OFFERS,
+              off._id,
+              DISPATCH_OFFER_STATUS_SPEC,
+              "pending",
+              "cancelled",
+              off.version,
+              () => ({ respondedAt: nowUtcMs }),
+              nowUtcMs,
+            );
+            return false;
+          }
+
+          const oTr = await transitionStatus(
+            tx,
+            COLLECTIONS.DISPATCH_OFFERS,
+            off._id,
+            DISPATCH_OFFER_STATUS_SPEC,
+            "pending",
+            "timeout",
+            off.version,
+            () => ({ respondedAt: nowUtcMs }),
+            nowUtcMs,
+          );
+          if (!oTr.moved) return false;
+
+          const pTr = await transitionStatus(
+            tx,
+            COLLECTIONS.ORDER_PACKAGES,
+            curPkg._id,
+            ORDER_PACKAGE_STATUS_SPEC,
+            "offered",
+            "waiting_dispatch",
+            curPkg.version,
+            () => ({ assignedWeaverId: undefined, isReadyStockReuse: false }),
+            nowUtcMs,
+          );
+          if (!pTr.moved) {
+            throw new TxAbortSentinel();
+          }
+
+          // 3 consecutive timeouts -> pause weaver for 7 days
+          await tx.atomicUpdate<UserDoc>(
+            COLLECTIONS.USERS,
+            off.weaverId,
+            () => true,
+            (u) => {
+              const nextTo = u.consecutiveTimeouts + 1;
+              return {
+                ...u,
+                consecutiveTimeouts: nextTo,
+                pauseUntil: nextTo >= 3 ? nowUtcMs + 7 * DAY_MS : u.pauseUntil,
+                updatedAt: nowUtcMs,
+              };
+            },
+          );
+          return true;
+        });
+        if (timedOut) timedOutOffers++;
+      } catch (err: unknown) {
+        if (!(err instanceof TxAbortSentinel) && !(err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT)) {
+          throw err;
+        }
+      }
+    }
   }
 
   // 2. Head-of-queue stall guard (24h prompt -> 6 awake hours reclaim)
-  const headMaking = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    status: "making",
-    queueSeq: 1,
-  });
-  for (const pkg of headMaking) {
+  await runBounded(headMaking, BATCH_CONCURRENCY, async (pkg) => {
     const lastActive = pkg.lastProgressAt ?? pkg.acceptedAt ?? pkg.updatedAt;
     if (!pkg.stallPromptedAt && nowUtcMs - lastActive >= 24 * HOUR_MS) {
       const upd = await db.atomicUpdate<OrderPackageDoc>(
@@ -708,7 +996,7 @@ export async function sweepOffersAndStalledPackages(
         }
       }
     }
-  }
+  });
 
   return { timedOutOffers, promptedStalls, reclaimedStalls };
 }
