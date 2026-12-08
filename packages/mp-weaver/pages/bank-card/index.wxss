@@ -1,19 +1,7 @@
 .payout-banner {
-  background: #eaf5ee;
-  border: 2rpx solid #b8dcc5;
   border-radius: 24rpx;
   padding: 20rpx 28rpx;
   margin-bottom: 24rpx;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20rpx;
-}
-
-.pb-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4rpx;
 }
 
 .pb-label {
@@ -22,27 +10,13 @@
   color: #177245;
 }
 
-.pb-sub {
-  font-size: 24rpx;
-  color: rgba(17, 24, 39, 0.64);
-}
-
 .pb-amt {
   font-size: 44rpx;
   font-weight: 600;
   color: #177245;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.bc-form {
-  display: flex;
-  flex-direction: column;
-  gap: 24rpx;
 }
 
 .bin-hint {
-  display: block;
   min-height: 36rpx;
   margin-top: 8rpx;
   font-size: 24rpx;

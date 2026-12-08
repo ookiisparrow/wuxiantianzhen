@@ -1,0 +1,10 @@
+{
+  "name": "@wxtz/workstation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "无限天真 · 本机一体化运营守护引擎（ego-browser 隐身 CDP 旁路读 JSON + 母版克隆建品 + 5 锁发件 + OpenAPI 双驱动槽位）",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

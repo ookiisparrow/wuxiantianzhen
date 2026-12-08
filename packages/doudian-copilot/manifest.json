@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "无限天真 · 抖店无人发件引擎",
-  "version": "0.3.12",
-  "description": "抖店 PC 自治发件与履约引擎：定时滤废单、5 重数学硬锁（含零退货防发锁）、L0-L3 异常自愈收件箱与运单秒回流",
-  "permissions": ["sidePanel", "storage", "activeTab", "alarms", "notifications"],
+  "version": "0.4.8",
+  "description": "抖店 PC 零干预无感发件引擎：打开自动跳抖店、总控台 1 键直连、单页差值自愈、自动补列折叠筛选与防泄漏后台同步",
+  "permissions": ["sidePanel", "storage", "activeTab", "alarms", "notifications", "clipboardRead"],
   "host_permissions": [
     "https://fxg.jinritemai.com/*",
     "http://127.0.0.1/*",
@@ -39,6 +39,15 @@
         "https://fxg.jinritemai.com/*"
       ],
       "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.tcloudbaseapp.com/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": ["adminBridge.js"],
       "run_at": "document_idle"
     }
   ]

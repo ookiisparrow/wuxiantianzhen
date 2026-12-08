@@ -1,10 +1,6 @@
-interface WxDataset {
-  [key: string]: any;
-}
-
 interface WxEvent<Detail = Record<string, any>> {
-  currentTarget?: { dataset?: WxDataset };
-  target?: { dataset?: WxDataset };
+  currentTarget?: { dataset?: Record<string, any> };
+  target?: { dataset?: Record<string, any> };
   detail?: Detail;
 }
 
@@ -15,10 +11,6 @@ interface WxChooseAddressSuccess {
   cityName?: string;
   countyName?: string;
   detailInfo?: string;
-}
-
-interface WxChooseMediaResult {
-  tempFiles?: Array<{ tempFilePath?: string; size?: number }>;
 }
 
 interface WxCloudClient {
@@ -51,35 +43,12 @@ interface WxApi {
     success?: (res: { confirm?: boolean; cancel?: boolean }) => void;
     fail?: (err: any) => void;
   }): void;
-  chooseAddress?(opts: {
-    success?: (res: WxChooseAddressSuccess) => void;
-    fail?: (err: { errMsg?: string }) => void;
-  }): void;
-  chooseMedia?(opts: {
-    count?: number;
-    mediaType?: string[];
-    sizeType?: string[];
-  }): Promise<WxChooseMediaResult>;
-  requestPayment?(opts: {
-    [key: string]: any;
-    success?: (res: any) => void;
-    fail?: (err: { errMsg?: string }) => void;
-    complete?: () => void;
-  }): void;
-  scanCode?(opts: {
-    onlyFromCamera?: boolean;
-    success?: (res: { result?: string }) => void;
-    fail?: (err: { errMsg?: string }) => void;
-    complete?: () => void;
-  }): void;
-  previewImage?(opts: {
-    current?: string;
-    urls: string[];
-    success?: () => void;
-    fail?: (err: any) => void;
-    complete?: () => void;
-  }): void;
+  chooseAddress?(opts: { success?: (res: WxChooseAddressSuccess) => void; fail?: (err: { errMsg?: string }) => void }): void;
+  chooseMedia?(opts: { count?: number; mediaType?: string[]; sizeType?: string[] }): Promise<{ tempFiles?: Array<{ tempFilePath?: string; size?: number }> }>;
+  scanCode?(opts: { onlyFromCamera?: boolean; success?: (res: { result?: string }) => void; fail?: (err: { errMsg?: string }) => void; complete?: () => void }): void;
+  previewImage?(opts: { current?: string; urls: string[]; success?: () => void; fail?: (err: any) => void; complete?: () => void }): void;
   setClipboardData?(opts: { data: string; success?: () => void }): void;
+  makePhoneCall?(opts: { phoneNumber: string; success?: () => void; fail?: (err: any) => void }): void;
   setNavigationBarTitle?(opts: { title: string }): void;
   setNavigationBarColor?(opts: { frontColor: string; backgroundColor: string }): void;
   setTabBarBadge?(opts: { index: number; text: string }): void;
@@ -92,21 +61,19 @@ interface WxApi {
   removeStorageSync?(key: string): void;
   getSetting?(opts: {
     withSubscriptions?: boolean;
-    success?: (res: {
-      subscriptionsSetting?: { mainSwitch?: boolean; itemSettings?: Record<string, string> };
-    }) => void;
+    success?: (res: { subscriptionsSetting?: { mainSwitch?: boolean; itemSettings?: Record<string, string> } }) => void;
     fail?: () => void;
   }): void;
   openSetting?(opts: { withSubscriptions?: boolean; complete?: () => void }): void;
-  requestSubscribeMessage?(opts: { tmplIds: string[]; complete?: () => void; fail?: () => void }): void;
+  requestSubscribeMessage?(opts: {
+    tmplIds: string[];
+    success?: (res: Record<string, any>) => void;
+    fail?: (err?: any) => void;
+    complete?: (res?: any) => void;
+  }): void;
   getFileSystemManager?(): {
     readFileSync(filePath: string, encoding: string): string;
-    getFileInfo?(opts: {
-      filePath: string;
-      digestAlgorithm?: string;
-      success?: (res: { digest?: string }) => void;
-      fail?: () => void;
-    }): void;
+    getFileInfo?(opts: { filePath: string; digestAlgorithm?: string; success?: (res: { digest?: string }) => void; fail?: () => void }): void;
   };
   switchTab?(opts: { url: string; fail?: (err: any) => void }): void;
   navigateTo?(opts: { url: string; fail?: (err: any) => void }): void;
@@ -120,5 +87,7 @@ interface WxApi {
 
 declare var wx: WxApi;
 declare function App(opts: Record<string, any>): void;
-declare function Page(opts: Record<string, any>): void;
+declare function Page<T extends Record<string, any> = Record<string, any>>(
+  opts: T & ThisType<T & { data: Record<string, any>; setData(patch: Record<string, any>, cb?: () => void): void }>,
+): void;
 declare function getApp<T = { globalData?: Record<string, any> }>(): T;

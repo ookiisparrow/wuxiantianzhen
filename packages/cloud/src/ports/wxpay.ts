@@ -1,77 +1,40 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, asPositiveFen } from "@wxtz/shared";
-import type { PaymentPort } from "./index.ts";
+import { AppError, ERROR_CODES, asNonNegativeFen, asPositiveFen, type Fen } from "@wxtz/shared";
+import type { PaymentPort, PaymentRefundStatus } from "./index.ts";
+import {
+  assertRequiredEnvs, fetchJsonChecked, isPlainRecord, normalizePemEnv,
+  parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl, truncateUtf8Bytes,
+} from "./http.ts";
 
+export { normalizePemEnv } from "./http.ts";
 export const WXPAY_V3_DEFAULT_BASE_URL = "https://api.mch.weixin.qq.com";
 export const WXPAY_V3_DEFAULT_TIMEOUT_MS = 8000;
 
 export interface WxPayV3LegacyMerchantCredential {
-  /** Legacy Merchant ID (e.g., sole-proprietor mchId kept active for 7-15 day post-upgrade refunds) */
-  mchId: string;
-  /** Legacy Merchant API certificate serial number */
-  serialNo: string;
-  /** Legacy Merchant API RSA private key PEM (supports escaped `\n`) */
-  privateKeyPem: string;
-  /** Optional AppID override for this legacy merchant */
-  appId?: string;
-  /** Optional webhook platform public key PEM for verifying legacy merchant notifications */
-  platformPublicKeyPem?: string;
-  /** Optional 32-byte APIv3 key for decrypting legacy merchant notifications */
-  apiV3Key?: string;
+  mchId: string; serialNo: string; privateKeyPem: string;
+  appId?: string; platformPublicKeyPem?: string; serial?: string; apiV3Key?: string;
 }
 
 export interface WxPayV3Config {
-  /** Primary active Merchant ID (`WXTZ_WXPAY_MCH_ID`) */
-  mchId: string;
-  /** Buyer MiniProgram AppID (`WXTZ_WXPAY_APP_ID`, fallback `WXTZ_WX_BUYER_APP_ID`) */
-  appId: string;
-  /** Merchant API certificate serial number (`WXTZ_WXPAY_CERT_SERIAL_NO`) */
-  serialNo: string;
-  /** Merchant API RSA private key PEM (`WXTZ_WXPAY_PRIVATE_KEY_PEM`, supports escaped `\n`) */
-  privateKeyPem: string;
-  /** Public HTTPS callback URL (`WXTZ_WXPAY_NOTIFY_URL`, ending in `/webhook/wxpay`) */
-  notifyUrl: string;
-  /** Optional legacy merchants routed by `params.mchId` during sole-prop -> company refund transitions */
-  legacyMerchants?: readonly WxPayV3LegacyMerchantCredential[];
-  /** Optional API base URL override for sandbox/proxy (`WXTZ_WXPAY_BASE_URL`) */
-  baseUrl?: string;
-  /** Outbound HTTP timeout in ms (default: 8000, range 500-30000) */
-  timeoutMs?: number;
+  mchId: string; appId: string; serialNo: string; privateKeyPem: string; notifyUrl: string;
+  refundNotifyUrl?: string; legacyMerchants?: readonly WxPayV3LegacyMerchantCredential[];
+  baseUrl?: string; timeoutMs?: number;
 }
 
-export interface WxPayV3AckResponse {
-  code: "SUCCESS" | "FAIL";
-  message: string;
+export interface WxPayV3AckResponse { code: "SUCCESS" | "FAIL"; message: string }
+
+const VALID_REFUND_STATUSES: ReadonlySet<PaymentRefundStatus> = new Set(["SUCCESS", "PROCESSING", "CLOSED", "ABNORMAL"]);
+
+function parseRefundStatus(raw: unknown): PaymentRefundStatus | undefined {
+  const clean = pickNonEmptyString(raw) as PaymentRefundStatus | undefined;
+  return clean && VALID_REFUND_STATUSES.has(clean) ? clean : undefined;
 }
 
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-/**
- * Normalizes PEM secrets passed via single-line env vars where newlines are escaped as `\n`.
- */
-export function normalizePemEnv(raw: string | undefined): string {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) return "";
-  return (trimmed.includes("\\n") ? trimmed.replace(/\\n/g, "\n") : trimmed).trim();
-}
-
-/**
- * Formats the JSON acknowledgement envelope required by WeChat Pay v3 webhook notifications.
- */
 export function formatWxPayV3Ack(ok: boolean, message?: string): WxPayV3AckResponse {
-  return {
-    code: ok ? "SUCCESS" : "FAIL",
-    message: message ?? (ok ? "成功" : "失败"),
-  };
+  return { code: ok ? "SUCCESS" : "FAIL", message: message ?? (ok ? "成功" : "失败") };
 }
 
-/**
- * Parses `WXTZ_WXPAY_LEGACY_MCHS_JSON` (optional JSON array of legacy merchant credentials used
- * during sole-proprietor -> company upgrade transitions so refunds on historical orders still route
- * to the original merchant ID without downtime). Fails closed on malformed JSON or missing fields.
- */
+/** Parses `WXTZ_WXPAY_LEGACY_MCHS_JSON` for historical merchant refunds during entity transitions. */
 export function loadWxPayV3LegacyMerchantsFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): WxPayV3LegacyMerchantCredential[] {
@@ -83,111 +46,69 @@ export function loadWxPayV3LegacyMerchantsFromEnv(
   } catch {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_LEGACY_MCHS_JSON 不是合法 JSON 数组");
   }
-  if (!Array.isArray(parsed)) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_LEGACY_MCHS_JSON 必须为 JSON 数组");
-  }
+  if (!Array.isArray(parsed)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_LEGACY_MCHS_JSON 必须为 JSON 数组");
+
   const out: WxPayV3LegacyMerchantCredential[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < parsed.length; i++) {
     const item = parsed[i];
-    if (!isPlainRecord(item)) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON[${i}] 必须为对象`);
-    }
-    const mchId = typeof item.mchId === "string" ? item.mchId.trim() : "";
-    const serialNo = typeof item.serialNo === "string" ? item.serialNo.trim() : "";
+    if (!isPlainRecord(item)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON[${i}] 必须为对象`);
+    const mchId = pickNonEmptyString(item.mchId) ?? "";
+    const serialNo = pickNonEmptyString(item.serialNo) ?? "";
     const privateKeyPem = typeof item.privateKeyPem === "string" ? normalizePemEnv(item.privateKeyPem) : "";
-    const appId = typeof item.appId === "string" ? item.appId.trim() || undefined : undefined;
-    const platformPublicKeyPem =
-      typeof item.platformPublicKeyPem === "string"
-        ? normalizePemEnv(item.platformPublicKeyPem) || undefined
-        : undefined;
-    const apiV3Key = typeof item.apiV3Key === "string" ? item.apiV3Key.trim() || undefined : undefined;
     if (!mchId || !serialNo || !privateKeyPem) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `WXTZ_WXPAY_LEGACY_MCHS_JSON[${i}] 缺少必填字段 mchId/serialNo/privateKeyPem`,
-      );
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON[${i}] 缺少必填字段 mchId/serialNo/privateKeyPem`);
     }
-    out.push({ mchId, serialNo, privateKeyPem, appId, platformPublicKeyPem, apiV3Key });
+    if (seen.has(mchId)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON 存在重复的商户号 mchId: ${mchId}`);
+    seen.add(mchId);
+    const serial = pickNonEmptyString(item.serial, item.platformCertSerial);
+    out.push({
+      mchId, serialNo, privateKeyPem,
+      appId: pickNonEmptyString(item.appId),
+      platformPublicKeyPem: typeof item.platformPublicKeyPem === "string" ? normalizePemEnv(item.platformPublicKeyPem) || undefined : undefined,
+      ...(serial ? { serial } : {}),
+      apiV3Key: pickNonEmptyString(item.apiV3Key),
+    });
   }
   return out;
 }
 
-/**
- * Loads WeChat Pay v3 outbound adapter config from environment variables.
- * Returns `null` when no outbound payment variables are set (allowing local mock fallback).
- * Fails closed (`VALIDATION_ERROR`) if outbound credentials are partially configured.
- */
-export function loadWxPayV3ConfigFromEnv(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): WxPayV3Config | null {
+/** Loads WeChat Pay v3 outbound config from env; returns `null` if unconfigured, throws if partial. */
+export function loadWxPayV3ConfigFromEnv(env: Readonly<Record<string, string | undefined>> = process.env): WxPayV3Config | null {
   const mchId = env.WXTZ_WXPAY_MCH_ID?.trim() ?? "";
   const explicitAppId = env.WXTZ_WXPAY_APP_ID?.trim() ?? "";
   const appId = explicitAppId || (env.WXTZ_WX_BUYER_APP_ID?.trim() ?? "");
   const serialNo = env.WXTZ_WXPAY_CERT_SERIAL_NO?.trim() ?? "";
   const privateKeyPem = normalizePemEnv(env.WXTZ_WXPAY_PRIVATE_KEY_PEM);
   const notifyUrl = env.WXTZ_WXPAY_NOTIFY_URL?.trim() ?? "";
+  const refundNotifyUrl = env.WXTZ_WXPAY_REFUND_NOTIFY_URL?.trim() || undefined;
+  const legacyMchsRaw = env.WXTZ_WXPAY_LEGACY_MCHS_JSON?.trim() ?? "";
+  const rawBaseUrl = env.WXTZ_WXPAY_BASE_URL?.trim() ?? "";
+  const rawTimeout = env.WXTZ_WXPAY_TIMEOUT_MS?.trim() ?? "";
+  const apiV3Key = env.WXTZ_WXPAY_API_V3_KEY?.trim() ?? "";
+  const platformPubPem = env.WXTZ_WXPAY_PLATFORM_PUB_PEM?.trim() ?? "";
 
-  // Webhook-only setups may set WXTZ_WXPAY_MCH_ID alone; trigger outbound config only when an outbound key is present.
-  const hasAnyOutbound = Boolean(explicitAppId || serialNo || privateKeyPem || notifyUrl);
-  if (!hasAnyOutbound) {
+  if (!(explicitAppId || serialNo || privateKeyPem || notifyUrl || refundNotifyUrl || legacyMchsRaw || rawBaseUrl || rawTimeout || (apiV3Key && !platformPubPem))) {
     return null;
   }
-
-  const missing: string[] = [];
-  if (!mchId) missing.push("WXTZ_WXPAY_MCH_ID");
-  if (!appId) missing.push("WXTZ_WXPAY_APP_ID");
-  if (!serialNo) missing.push("WXTZ_WXPAY_CERT_SERIAL_NO");
-  if (!privateKeyPem) missing.push("WXTZ_WXPAY_PRIVATE_KEY_PEM");
-  if (!notifyUrl) missing.push("WXTZ_WXPAY_NOTIFY_URL");
-  if (missing.length > 0) {
-    throw new AppError(
-      ERROR_CODES.VALIDATION_ERROR,
-      `微信支付 v3 出站配置不完整，缺少环境变量: ${missing.join(", ")}`,
-      { missing },
-    );
-  }
-
-  let parsedNotify: URL;
-  try {
-    parsedNotify = new URL(notifyUrl);
-  } catch {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_NOTIFY_URL 必须是合法的 HTTP(S) URL");
-  }
-  if (parsedNotify.protocol !== "https:" && parsedNotify.protocol !== "http:") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_NOTIFY_URL 仅支持 http/https 协议");
-  }
-
-  const baseUrl = (env.WXTZ_WXPAY_BASE_URL?.trim() || WXPAY_V3_DEFAULT_BASE_URL).replace(/\/+$/, "");
-  let parsedBase: URL;
-  try {
-    parsedBase = new URL(baseUrl);
-  } catch {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_BASE_URL 必须是合法的 HTTP(S) URL");
-  }
-  if (parsedBase.protocol !== "https:" && parsedBase.protocol !== "http:") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_BASE_URL 仅支持 http/https 协议");
-  }
-
-  let timeoutMs = WXPAY_V3_DEFAULT_TIMEOUT_MS;
-  const rawTimeout = env.WXTZ_WXPAY_TIMEOUT_MS?.trim();
-  if (rawTimeout) {
-    const n = Number(rawTimeout);
-    if (!Number.isInteger(n) || n < 500 || n > 30000) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "WXTZ_WXPAY_TIMEOUT_MS 必须是 500-30000 的整数");
-    }
-    timeoutMs = n;
-  }
+  assertRequiredEnvs(
+    [["WXTZ_WXPAY_MCH_ID", mchId], ["WXTZ_WXPAY_APP_ID", appId], ["WXTZ_WXPAY_CERT_SERIAL_NO", serialNo],
+     ["WXTZ_WXPAY_PRIVATE_KEY_PEM", privateKeyPem], ["WXTZ_WXPAY_NOTIFY_URL", notifyUrl]],
+    "微信支付 v3 出站配置不完整，缺少环境变量",
+  );
+  parseHttpUrl(notifyUrl, "WXTZ_WXPAY_NOTIFY_URL");
+  if (refundNotifyUrl) parseHttpUrl(refundNotifyUrl, "WXTZ_WXPAY_REFUND_NOTIFY_URL");
+  const baseUrl = parseHttpUrl((rawBaseUrl || WXPAY_V3_DEFAULT_BASE_URL).replace(/\/+$/, ""), "WXTZ_WXPAY_BASE_URL");
+  const timeoutMs = parseTimeoutEnv(rawTimeout, "WXTZ_WXPAY_TIMEOUT_MS", WXPAY_V3_DEFAULT_TIMEOUT_MS);
 
   const legacyMerchants = loadWxPayV3LegacyMerchantsFromEnv(env);
+  if (legacyMerchants.some((lm) => lm.mchId === mchId)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WXTZ_WXPAY_LEGACY_MCHS_JSON 中的历史商户号不得与主商户号重复: ${mchId}`);
+  }
   return {
-    mchId,
-    appId,
-    serialNo,
-    privateKeyPem,
-    notifyUrl,
+    mchId, appId, serialNo, privateKeyPem, notifyUrl, baseUrl, timeoutMs,
+    ...(refundNotifyUrl ? { refundNotifyUrl } : {}),
     ...(legacyMerchants.length > 0 ? { legacyMerchants } : {}),
-    baseUrl,
-    timeoutMs,
   };
 }
 
@@ -198,123 +119,70 @@ function signRsaSha256Base64(message: string, privateKey: string | crypto.KeyObj
     signer.end();
     return signer.sign(privateKey, "base64");
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付私钥 RSA-SHA256 签名失败: ${msg}`);
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付私钥 RSA-SHA256 签名失败: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-/**
- * Builds the official WeChat Pay API v3 `Authorization` header (`WECHATPAY2-SHA256-RSA2048`).
- */
-export function computeWxPayV3AuthHeader(params: {
-  method: "GET" | "POST";
-  canonicalPath: string;
-  timestampSec: string;
-  nonceStr: string;
-  bodyText: string;
-  mchId: string;
-  serialNo: string;
-  privateKeyPem: string | crypto.KeyObject;
+export function computeWxPayV3AuthHeader(p: {
+  method: "GET" | "POST"; canonicalPath: string; timestampSec: string; nonceStr: string;
+  bodyText: string; mchId: string; serialNo: string; privateKeyPem: string | crypto.KeyObject;
 }): string {
-  const message = `${params.method}\n${params.canonicalPath}\n${params.timestampSec}\n${params.nonceStr}\n${params.bodyText}\n`;
-  const signature = signRsaSha256Base64(message, params.privateKeyPem);
-  return `WECHATPAY2-SHA256-RSA2048 mchid="${params.mchId}",nonce_str="${params.nonceStr}",signature="${signature}",timestamp="${params.timestampSec}",serial_no="${params.serialNo}"`;
+  const sig = signRsaSha256Base64(`${p.method}\n${p.canonicalPath}\n${p.timestampSec}\n${p.nonceStr}\n${p.bodyText}\n`, p.privateKeyPem);
+  return `WECHATPAY2-SHA256-RSA2048 mchid="${p.mchId}",nonce_str="${p.nonceStr}",signature="${sig}",timestamp="${p.timestampSec}",serial_no="${p.serialNo}"`;
 }
 
-/**
- * Builds signed `wx.requestPayment` parameters for WeChat MiniProgram JSAPI v3.
- */
-export function buildWxPayMiniProgramPayParams(params: {
-  appId: string;
-  prepayId: string;
-  timestampSec: string;
-  nonceStr: string;
-  privateKeyPem: string | crypto.KeyObject;
+export function buildWxPayMiniProgramPayParams(p: {
+  appId: string; prepayId: string; timestampSec: string; nonceStr: string; privateKeyPem: string | crypto.KeyObject;
 }): Record<string, string> {
-  const pkg = `prepay_id=${params.prepayId}`;
-  const message = `${params.appId}\n${params.timestampSec}\n${params.nonceStr}\n${pkg}\n`;
-  const paySign = signRsaSha256Base64(message, params.privateKeyPem);
+  const pkg = `prepay_id=${p.prepayId}`;
   return {
-    timeStamp: params.timestampSec,
-    nonceStr: params.nonceStr,
-    package: pkg,
-    signType: "RSA",
-    paySign,
+    timeStamp: p.timestampSec, nonceStr: p.nonceStr, package: pkg, signType: "RSA",
+    paySign: signRsaSha256Base64(`${p.appId}\n${p.timestampSec}\n${p.nonceStr}\n${pkg}\n`, p.privateKeyPem),
   };
 }
 
-/**
- * Real zero-dependency WeChat Pay API v3 PaymentPort adapter (`JSAPI` prepay + domestic refunds).
- */
+interface ResolvedMerchantCred { mchId: string; appId: string; serialNo: string; privateKeyObj: crypto.KeyObject; isPrimary: boolean }
+
+function parseMerchantSigningKey(pem: string, mchIdLabel: string): crypto.KeyObject {
+  try {
+    return crypto.createPrivateKey(pem);
+  } catch (err: unknown) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付私钥 RSA-SHA256 解析失败 (${mchIdLabel}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 export function createWxPayV3PaymentPort(
   config: WxPayV3Config,
-  deps?: {
-    fetchImpl?: typeof fetch;
-    nowUtcMs?: () => number;
-    nonceGenerator?: () => string;
-  },
+  deps?: { fetchImpl?: typeof fetch; nowUtcMs?: () => number; nonceGenerator?: () => string },
 ): PaymentPort {
   const privateKeyPem = normalizePemEnv(config.privateKeyPem);
   if (!config.mchId?.trim() || !config.appId?.trim() || !config.serialNo?.trim() || !privateKeyPem || !config.notifyUrl?.trim()) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付 v3 适配器缺少 mchId/appId/serialNo/privateKeyPem/notifyUrl");
   }
-
-  const fetchImpl = deps?.fetchImpl ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "当前运行环境不支持全局 fetch");
-  }
-  const nowUtcMs = deps?.nowUtcMs ?? (() => Date.now());
+  const fetchImpl = resolveFetchImpl(deps?.fetchImpl);
+  const nowUtcMs = deps?.nowUtcMs ?? Date.now;
   const nonceGenerator = deps?.nonceGenerator ?? (() => crypto.randomBytes(16).toString("hex"));
   const baseUrl = (config.baseUrl || WXPAY_V3_DEFAULT_BASE_URL).replace(/\/+$/, "");
   const timeoutMs = config.timeoutMs ?? WXPAY_V3_DEFAULT_TIMEOUT_MS;
 
-  interface ResolvedMerchantCred {
-    mchId: string;
-    appId: string;
-    serialNo: string;
-    privateKeyPem: string;
-    privateKeyObj?: crypto.KeyObject;
-    isPrimary: boolean;
-  }
-
-  function getMerchantSigningKey(merchant: ResolvedMerchantCred): crypto.KeyObject {
-    if (!merchant.privateKeyObj) {
-      try {
-        merchant.privateKeyObj = crypto.createPrivateKey(merchant.privateKeyPem);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付私钥 RSA-SHA256 解析失败: ${msg}`);
-      }
-    }
-    return merchant.privateKeyObj;
-  }
-
   const merchantMap = new Map<string, ResolvedMerchantCred>();
-  const primaryMerchant: ResolvedMerchantCred = {
-    mchId: config.mchId.trim(),
-    appId: config.appId.trim(),
-    serialNo: config.serialNo.trim(),
-    privateKeyPem,
-    isPrimary: true,
+  const registerMerchant = (m: { mchId: string; appId: string; serialNo: string; pem: string; isPrimary: boolean }) => {
+    if (merchantMap.has(m.mchId)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付商户号配置重复: ${m.mchId}`);
+    const cred: ResolvedMerchantCred = {
+      mchId: m.mchId, appId: m.appId, serialNo: m.serialNo,
+      privateKeyObj: parseMerchantSigningKey(m.pem, m.mchId), isPrimary: m.isPrimary,
+    };
+    merchantMap.set(m.mchId, cred);
+    return cred;
   };
-  merchantMap.set(primaryMerchant.mchId, primaryMerchant);
 
+  const primaryMerchant = registerMerchant({
+    mchId: config.mchId.trim(), appId: config.appId.trim(), serialNo: config.serialNo.trim(), pem: privateKeyPem, isPrimary: true,
+  });
   for (const legacy of config.legacyMerchants ?? []) {
-    const lmch = legacy.mchId?.trim() ?? "";
-    const lser = legacy.serialNo?.trim() ?? "";
-    const lkey = normalizePemEnv(legacy.privateKeyPem);
-    if (!lmch || !lser || !lkey) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付历史商户凭证缺少 mchId/serialNo/privateKeyPem");
-    }
-    if (!merchantMap.has(lmch)) {
-      merchantMap.set(lmch, {
-        mchId: lmch,
-        appId: legacy.appId?.trim() || primaryMerchant.appId,
-        serialNo: lser,
-        privateKeyPem: lkey,
-        isPrimary: false,
-      });
-    }
+    const [lmch, lser, lkey] = [legacy.mchId?.trim() ?? "", legacy.serialNo?.trim() ?? "", normalizePemEnv(legacy.privateKeyPem)];
+    if (!lmch || !lser || !lkey) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付历史商户凭证缺少 mchId/serialNo/privateKeyPem");
+    registerMerchant({ mchId: lmch, appId: legacy.appId?.trim() || primaryMerchant.appId, serialNo: lser, pem: lkey, isPrimary: false });
   }
 
   function resolveMerchant(requestedMchId: string, allowLegacy: boolean): ResolvedMerchantCred {
@@ -322,94 +190,59 @@ export function createWxPayV3PaymentPort(
     if (!clean || clean === "MCH_DEFAULT") return primaryMerchant;
     const found = merchantMap.get(clean);
     if (!found || (!allowLegacy && !found.isPrimary)) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `微信支付商户号不匹配: 请求 ${clean}，当前证书商户号 ${primaryMerchant.mchId}`,
-      );
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `微信支付商户号不匹配: 请求 ${clean}，当前证书商户号 ${primaryMerchant.mchId}`);
     }
     return found;
   }
 
-  async function postV3Json(
+  function requestV3Json(
     merchant: ResolvedMerchantCred,
+    method: "GET" | "POST",
     endpointPath: string,
-    payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> {
+    payload?: Record<string, unknown>,
+    opts?: { allowNotFound?: boolean },
+  ): Promise<Record<string, unknown> | null> {
     const fullUrl = `${baseUrl}${endpointPath}`;
     const parsedUrl = new URL(fullUrl);
-    const canonicalPath = `${parsedUrl.pathname}${parsedUrl.search}`;
-    const bodyText = JSON.stringify(payload);
-    const timestampSec = String(Math.floor(nowUtcMs() / 1000));
-    const nonceStr = nonceGenerator();
-    const authorization = computeWxPayV3AuthHeader({
-      method: "POST",
-      canonicalPath,
-      timestampSec,
-      nonceStr,
-      bodyText,
-      mchId: merchant.mchId,
-      serialNo: merchant.serialNo,
-      privateKeyPem: getMerchantSigningKey(merchant),
-    });
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let response: Response;
-    let rawText: string;
-    try {
-      response = await fetchImpl(fullUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          Accept: "application/json",
-          Authorization: authorization,
-          "User-Agent": "wuxiantianzhen-wxtz-api/1.0",
+    const bodyText = method === "POST" ? JSON.stringify(payload ?? {}) : "";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      Authorization: computeWxPayV3AuthHeader({
+        method, canonicalPath: `${parsedUrl.pathname}${parsedUrl.search}`,
+        timestampSec: String(Math.floor(nowUtcMs() / 1000)), nonceStr: nonceGenerator(), bodyText,
+        mchId: merchant.mchId, serialNo: merchant.serialNo, privateKeyPem: merchant.privateKeyObj,
+      }),
+      "User-Agent": "wuxiantianzhen-wxtz-api/1.0",
+      ...(method === "POST" ? { "Content-Type": "application/json; charset=utf-8" } : {}),
+    };
+    return fetchJsonChecked(
+      fetchImpl,
+      fullUrl,
+      { method, headers, ...(method === "POST" ? { body: bodyText } : {}) },
+      {
+        provider: "wxpay_v3", label: endpointPath, errorPrefix: "微信支付接口", detailKey: "endpointPath",
+        timeoutMs, idempotent: true, allowEmptyBody: true,
+        onNonOk: (status, rawText) => {
+          let errBody: unknown;
+          try {
+            errBody = rawText ? JSON.parse(rawText) : {};
+          } catch {
+            if (opts?.allowNotFound && status === 404) return null;
+            throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付接口响应非合法 JSON (${endpointPath}, HTTP ${status})`, {
+              provider: "wxpay_v3", endpointPath, httpStatus: status,
+            });
+          }
+          const errRec = isPlainRecord(errBody) ? errBody : {};
+          const wxCode = typeof errRec.code === "string" ? errRec.code : String(status);
+          if (opts?.allowNotFound && (status === 404 || wxCode === "RESOURCE_NOT_EXISTS")) return null;
+          throw new AppError(
+            ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+            `微信支付接口失败 (${endpointPath}, code=${wxCode}): ${typeof errRec.message === "string" ? errRec.message : "未知错误"}`,
+            { provider: "wxpay_v3", endpointPath, httpStatus: status, wxCode },
+          );
         },
-        body: bodyText,
-        signal: controller.signal,
-      });
-      rawText = await response.text();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new AppError(
-        ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
-        `微信支付接口请求失败 (${endpointPath}): ${msg}`,
-        { provider: "wxpay_v3", endpointPath },
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      throw new AppError(
-        ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
-        `微信支付接口响应非合法 JSON (${endpointPath}, HTTP ${response.status})`,
-        { provider: "wxpay_v3", endpointPath, httpStatus: response.status },
-      );
-    }
-
-    if (!response.ok) {
-      const errRec = isPlainRecord(parsed) ? parsed : {};
-      const errCode = typeof errRec.code === "string" ? errRec.code : String(response.status);
-      const errMsg = typeof errRec.message === "string" ? errRec.message : "未知错误";
-      throw new AppError(
-        ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
-        `微信支付接口失败 (${endpointPath}, code=${errCode}): ${errMsg}`,
-        { provider: "wxpay_v3", endpointPath, httpStatus: response.status, wxCode: errCode },
-      );
-    }
-
-    if (!isPlainRecord(parsed)) {
-      throw new AppError(
-        ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
-        `微信支付接口响应结构非法 (${endpointPath})`,
-        { provider: "wxpay_v3", endpointPath },
-      );
-    }
-    return parsed;
+      },
+    );
   }
 
   return {
@@ -418,87 +251,75 @@ export function createWxPayV3PaymentPort(
       const totalFen = asPositiveFen(params.amountFen);
       const outTradeNo = params.outTradeNo.trim();
       const buyerOpenid = params.buyerOpenid.trim();
-      const description = params.description.trim();
+      const description = truncateUtf8Bytes(params.description.trim(), 127);
       if (!outTradeNo || !buyerOpenid || !description) {
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付统一下单缺少 outTradeNo/buyerOpenid/description");
       }
-
-      const data = await postV3Json(merchant, "/v3/pay/transactions/jsapi", {
-        appid: merchant.appId,
-        mchid: merchant.mchId,
-        description: description.slice(0, 127),
-        out_trade_no: outTradeNo,
-        notify_url: config.notifyUrl,
-        amount: {
-          total: totalFen,
-          currency: "CNY",
-        },
-        payer: {
-          openid: buyerOpenid,
-        },
-      });
-
-      const prepayId = typeof data.prepay_id === "string" ? data.prepay_id.trim() : "";
-      if (!prepayId) {
-        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付统一下单响应缺少 prepay_id", {
-          provider: "wxpay_v3",
-        });
-      }
-
-      const payParams = buildWxPayMiniProgramPayParams({
-        appId: merchant.appId,
+      const timeExpire = params.timeExpireIso?.trim();
+      const data = (await requestV3Json(merchant, "POST", "/v3/pay/transactions/jsapi", {
+        appid: merchant.appId, mchid: merchant.mchId, description, out_trade_no: outTradeNo, notify_url: config.notifyUrl,
+        amount: { total: totalFen, currency: "CNY" }, payer: { openid: buyerOpenid },
+        ...(timeExpire ? { time_expire: timeExpire } : {}),
+      }))!;
+      const prepayId = pickNonEmptyString(data.prepay_id);
+      if (!prepayId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付统一下单响应缺少 prepay_id", { provider: "wxpay_v3" });
+      return {
         prepayId,
-        timestampSec: String(Math.floor(nowUtcMs() / 1000)),
-        nonceStr: nonceGenerator(),
-        privateKeyPem: getMerchantSigningKey(merchant),
-      });
-
-      return { prepayId, payParams };
+        payParams: buildWxPayMiniProgramPayParams({
+          appId: merchant.appId, prepayId, timestampSec: String(Math.floor(nowUtcMs() / 1000)),
+          nonceStr: nonceGenerator(), privateKeyPem: merchant.privateKeyObj,
+        }),
+      };
     },
 
     async initiateRefund(params) {
       const merchant = resolveMerchant(params.mchId, true);
       const refundFen = asPositiveFen(params.refundFen);
       const totalFen = asPositiveFen(params.totalFen);
-      if (refundFen > totalFen) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退款金额不得超过原支付总额");
-      }
+      if (refundFen > totalFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退款金额不得超过原支付总额");
       const outTradeNo = params.outTradeNo.trim();
       const outRefundNo = params.outRefundNo.trim();
-      if (!outTradeNo || !outRefundNo) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付退款缺少 outTradeNo 或 outRefundNo");
-      }
+      if (!outTradeNo || !outRefundNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付退款缺少 outTradeNo 或 outRefundNo");
 
-      const payload: Record<string, unknown> = {
-        out_trade_no: outTradeNo,
-        out_refund_no: outRefundNo,
-        amount: {
-          refund: refundFen,
-          total: totalFen,
-          currency: "CNY",
-        },
-      };
+      const refundNotifyUrl = params.notifyUrl?.trim() || config.refundNotifyUrl?.trim() || config.notifyUrl.trim();
       const reason = params.reason.trim();
-      if (reason) {
-        payload.reason = reason.slice(0, 80);
+      const data = (await requestV3Json(merchant, "POST", "/v3/refund/domestic/refunds", {
+        out_trade_no: outTradeNo, out_refund_no: outRefundNo,
+        ...(refundNotifyUrl ? { notify_url: refundNotifyUrl } : {}),
+        amount: { refund: refundFen, total: totalFen, currency: "CNY" },
+        ...(reason ? { reason: reason.slice(0, 80) } : {}),
+      }))!;
+      const rawStatus = pickNonEmptyString(data.status) ?? "";
+      if (rawStatus === "ABNORMAL" || rawStatus === "CLOSED") {
+        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款状态异常 (${rawStatus})`, { provider: "wxpay_v3", status: rawStatus });
       }
+      const wxRefundId = pickNonEmptyString(data.refund_id);
+      if (!wxRefundId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付退款响应缺少 refund_id", { provider: "wxpay_v3" });
+      const status = parseRefundStatus(rawStatus);
+      return { wxRefundId, refundId: wxRefundId, ...(status ? { status } : {}) };
+    },
 
-      const data = await postV3Json(merchant, "/v3/refund/domestic/refunds", payload);
-      const status = typeof data.status === "string" ? data.status.trim() : "";
-      if (status === "ABNORMAL" || status === "CLOSED") {
-        throw new AppError(
-          ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
-          `微信支付退款状态异常 (${status})`,
-          { provider: "wxpay_v3", status },
-        );
-      }
-      const wxRefundId = typeof data.refund_id === "string" ? data.refund_id.trim() : "";
-      if (!wxRefundId) {
-        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付退款响应缺少 refund_id", {
-          provider: "wxpay_v3",
+    async queryRefund(params) {
+      const outRefundNo = params.outRefundNo.trim();
+      if (!outRefundNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "查询微信退款缺少 outRefundNo");
+      const data = await requestV3Json(
+        resolveMerchant(params.mchId ?? "", true), "GET", `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`,
+        undefined, { allowNotFound: true },
+      );
+      if (!data) return { status: "NOT_FOUND" };
+      const status = parseRefundStatus(data.status);
+      if (!status) {
+        throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款查询响应状态非法 (${String(data.status ?? "")})`, {
+          provider: "wxpay_v3", outRefundNo,
         });
       }
-      return { wxRefundId };
+      const refundId = pickNonEmptyString(data.refund_id);
+      const amountObj = isPlainRecord(data.amount) ? data.amount : undefined;
+      const amountFen =
+        typeof amountObj?.refund === "number" && Number.isSafeInteger(amountObj.refund) && amountObj.refund >= 0
+          ? asNonNegativeFen(amountObj.refund)
+          : undefined;
+      return { ...(refundId ? { refundId, wxRefundId: refundId } : {}), status, ...(amountFen !== undefined ? { amountFen } : {}) };
     },
   };
 }

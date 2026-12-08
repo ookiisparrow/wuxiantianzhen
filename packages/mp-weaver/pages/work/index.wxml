@@ -1,155 +1,137 @@
-<view class="work-root">
-  <view class="paused-band" wx:if="{{!acceptingOrders}}">
-    <view class="paused-left">
+<view class="screen-col">
+  <view class="row-between paused-band shrink-0" wx:if="{{!acceptingOrders}}">
+    <view class="row-center gap-12 flex-1-w">
       <view class="paused-dot"></view>
-      <text class="paused-main">休息中</text>
-      <text class="paused-sub">· 不会发新单打扰你</text>
+      <text class="t-md">休息中</text>
+      <text class="t-cap">· 不会发新单打扰你</text>
     </view>
-    <text class="resume-link" bindtap="onResumeAccepting">恢复接单 ›</text>
+    <text class="t-sm c-warn shrink-0" bindtap="onResumeAccepting">恢复接单 ›</text>
   </view>
 
-  <view class="v10-screen is-tab work-body">
+  <view class="v10-screen is-tab flex-1 work-body">
     <view class="inline-err" wx:if="{{loadError}}" style="margin: 0 0 16rpx;">{{loadError}}</view>
-    <view class="focus-card" wx:if="{{headWork}}">
-      <view class="focus-upper">
-        <view class="focus-top">
-          <text class="badge-pill {{headWork.status === 'awaiting_seal' ? 'ok' : headWork.status === 'ready_to_ship' ? 'ok' : 'brand'}}">{{headWork.status === 'awaiting_seal' ? '可以装袋寄出啦' : headWork.status === 'photo_review' ? '等待看照片' : headWork.status === 'ready_to_ship' ? '等快递员拿走' : '正在做'}}</text>
-          <text
-            class="ret-link"
-            wx:if="{{headWork.status === 'making'}}"
-            data-id="{{headWork._id}}"
-            bindtap="onOpenAbandon"
-          >有急事退回 ›</text>
+    <view class="strip-bar strip-warn mb-16" wx:if="{{earlyRefundPkg && !showEarlyRefundSheet}}" bindtap="onOpenEarlyRefundSheet">
+      <text class="t-sm flex-1-w">「{{earlyRefundPkg.title}}」买家刚退单，请选处理方式</text>
+      <text class="t-sm fw-600 shrink-0">去选择 ›</text>
+    </view>
+    <view class="focus-card card-elev col-stack flex-1" wx:if="{{headWork}}">
+      <view>
+        <view class="row-between">
+          <text class="badge-pill {{headWork.status === 'awaiting_seal' || headWork.status === 'ready_to_ship' ? 'ok' : 'brand'}}">{{headWork.status === 'awaiting_seal' ? '可以装袋寄出啦' : headWork.status === 'photo_review' ? '等待看照片' : headWork.status === 'ready_to_ship' ? '等快递员拿走' : '正在做'}}</text>
+          <text class="t-cap ret-link" wx:if="{{headWork.status === 'making'}}" data-id="{{headWork._id}}" bindtap="onOpenAbandon">有急事退回 ›</text>
         </view>
 
-        <text class="focus-title">{{headWork.title}}</text>
+        <text class="focus-title block">{{headWork.title}}</text>
 
-        <text class="focus-sub" wx:if="{{headWork.status === 'making'}}">正在钩 第 1 圈 · {{headWork.dueText}} · 到手 ¥{{headWork.craftYuanShort}}</text>
-        <text class="focus-sub" wx:elif="{{headWork.status === 'awaiting_seal'}}">装好袋子预约取件即解锁下一单 · 到手 ¥{{headWork.craftYuanShort}}</text>
-        <text class="focus-sub" wx:elif="{{headWork.status === 'photo_review'}}">照片已收到，一般 2 小时内看完并通知你装袋寄出。</text>
-        <text class="focus-sub" wx:else>{{headWork.channel === 'douyin_online' ? (headWork.labelVerified ? '快递面单已核对 · 到手 ¥' + headWork.craftYuanShort : '快递上门时扫面单核对 · 到手 ¥' + headWork.craftYuanShort) : '已预约上门取件 · 到手 ¥' + headWork.craftYuanShort}}</text>
+        <text class="t-sub block tnum" wx:if="{{headWork.status === 'making'}}">正在钩 第 1 圈 · {{headWork.dueText}} · 到手 ¥{{headWork.craftYuanShort}}</text>
+        <text class="t-sub block tnum" wx:elif="{{headWork.status === 'awaiting_seal'}}">装好袋子预约取件即解锁下一单 · 到手 ¥{{headWork.craftYuanShort}}</text>
+        <text class="t-sub block" wx:elif="{{headWork.status === 'photo_review'}}">照片已收到，一般 2 小时内看完并通知你装袋寄出。</text>
+        <text class="t-sub block tnum" wx:else>{{headWork.channel === 'douyin_online' ? (headWork.expectedPickupText ? headWork.expectedPickupText + ' · 到手 ¥' + headWork.craftYuanShort : (headWork.labelVerified ? '快递面单已核对 · 到手 ¥' + headWork.craftYuanShort : '快递上门时扫面单核对 · 到手 ¥' + headWork.craftYuanShort)) : '已预约上门取件 · 到手 ¥' + headWork.craftYuanShort}}</text>
 
         <view class="prog-track" wx:if="{{headWork.status === 'making'}}">
           <view class="prog-fill" style="width: 38%;"></view>
         </view>
 
         <view class="work-steps">
-          <view
-            class="work-step {{headWork.stepIndex > 1 ? 'done' : headWork.stepIndex === 1 ? 'cur' : ''}}"
-            bindtap="onOpenPattern"
-          >
-            <view class="work-step-dot">
+          <view class="work-step flex-center {{headWork.stepIndex > 1 ? 'done' : headWork.stepIndex === 1 ? 'cur' : ''}}" bindtap="onOpenPattern">
+            <view class="work-step-dot inline-center">
               <image wx:if="{{headWork.stepIndex > 1}}" class="dot-chk" src="/assets/icons/check-white.png" mode="aspectFit" />
               <text wx:else>1</text>
             </view>
             <text>钩织</text>
           </view>
-          <view
-            class="work-step {{headWork.stepIndex > 2 ? 'done' : headWork.stepIndex === 2 ? 'cur' : ''}}"
-            data-id="{{headWork._id}}"
-            bindtap="onOpenSubmit"
-          >
-            <view class="work-step-dot">
+          <view class="work-step flex-center {{headWork.stepIndex > 2 ? 'done' : headWork.stepIndex === 2 ? 'cur' : ''}}" data-id="{{headWork._id}}" bindtap="onOpenSubmit">
+            <view class="work-step-dot inline-center">
               <image wx:if="{{headWork.stepIndex > 2}}" class="dot-chk" src="/assets/icons/check-white.png" mode="aspectFit" />
               <text wx:else>2</text>
             </view>
             <text>拍成品</text>
           </view>
-          <view
-            class="work-step {{headWork.stepIndex === 3 ? 'cur' : ''}}"
-            data-id="{{headWork._id}}"
-            bindtap="onOpenSubmit"
-          >
-            <view class="work-step-dot">
-              <text>3</text>
-            </view>
+          <view class="work-step flex-center {{headWork.stepIndex === 3 ? 'cur' : ''}}" data-id="{{headWork._id}}" bindtap="onOpenSubmit">
+            <view class="work-step-dot inline-center"><text>3</text></view>
             <text>装袋寄走</text>
           </view>
         </view>
       </view>
 
-      <button wx:if="{{headWork.isHeadMaking}}" class="v10-cta" bindtap="onOpenPattern">
-        打开图解继续钩
-      </button>
-      <button wx:elif="{{headWork.status === 'awaiting_seal'}}" class="v10-cta" bindtap="onOpenSubmit">
-        去装袋寄出
-      </button>
-      <button wx:elif="{{headWork.status === 'photo_review'}}" class="v10-cta" bindtap="onOpenPhotoWait">
-        查看照片结果
-      </button>
-      <button wx:else class="v10-cta" bindtap="onOpenDoneView">
+      <button wx:if="{{headWork.isHeadMaking}}" class="v10-cta" bindtap="onOpenPattern">打开图解继续钩</button>
+      <button wx:elif="{{headWork.status === 'awaiting_seal'}}" class="v10-cta" bindtap="onOpenSubmit">去装袋寄出</button>
+      <button wx:elif="{{headWork.status === 'photo_review'}}" class="v10-cta" data-status="photo_review" data-step="photo_wait" bindtap="onOpenSubmit">查看照片结果</button>
+      <button wx:else class="v10-cta" data-status="ready_to_ship" bindtap="onOpenSubmit">
         {{headWork.channel === 'douyin_online' && !headWork.labelVerified ? '扫快递面单核对' : '查看寄件进度'}}
       </button>
     </view>
 
-    <view class="focus-card empty-card" wx:else>
-      <view class="ok-circle">
-        <image class="ok-img" src="/assets/icons/check-ok.png" mode="aspectFit" />
+    <view class="empty-card flex-1" wx:else>
+      <view class="circle-ico ok-bg">
+        <image class="ico-48" src="/assets/icons/check-ok.png" mode="aspectFit" />
       </view>
       <text class="t-body">当前没有正在做的单</text>
       <button class="v10-cta empty-cta" bindtap="onGoOffers">去接新单</button>
     </view>
 
-    <view class="queued-stack {{otherWork.length >= 2 ? 'depth-2' : 'depth-1'}}" wx:if="{{otherWork.length > 0}}">
+    <view class="queued-stack shrink-0 {{otherWork.length >= 2 ? 'depth-2' : 'depth-1'}}" wx:if="{{otherWork.length > 0}}">
       <view class="deck-back-2" wx:if="{{otherWork.length >= 2}}"></view>
       <view class="deck-back-1"></view>
-      <view class="queued-dock" bindtap="onToggleQueueDrawer">
-        <view class="dock-left">
-          <view class="lock-ico">
-            <image class="lock-img" src="/assets/icons/lock.png" mode="aspectFit" />
+      <view class="row-between queued-dock" bindtap="onToggleQueueDrawer">
+        <view class="row-center flex-1-w">
+          <view class="lock-ico inline-center">
+            <image class="ico-32" src="/assets/icons/lock.png" mode="aspectFit" />
           </view>
-          <text class="dock-txt">后面排 {{otherWork.length}} 单 · {{otherWork[0].title}}</text>
+          <text class="t-sm ellipsis flex-1-w">后面排 {{otherWork.length}} 单 · {{otherWork[0].title}}</text>
         </view>
-        <text class="dock-act">查看/退回 ›</text>
+        <text class="t-cap fw-600 c-brand shrink-0">查看/退回 ›</text>
       </view>
     </view>
   </view>
 
-  <view class="sheet-mask" wx:if="{{showQueueDrawer}}" bindtap="onCloseQueueDrawer">
+  <view class="sheet-mask" wx:if="{{showQueueDrawer}}" bindtap="onCloseSheets">
     <view class="sheet-box" catchtap="onNoop">
       <text class="sheet-title">后面排队的订单</text>
       <text class="v10-lead" style="margin-bottom: 20rpx;">前 1 单交完照片或装袋约好快递后，下一单立即自动解锁；接单 12 小时内有急事可免费退回。</text>
-      <view class="q-list">
-        <view class="q-card" wx:for="{{otherWork}}" wx:key="_id">
+      <view class="col-stack gap-16 mb-24">
+        <view class="col-stack gap-12 q-card" wx:for="{{otherWork}}" wx:key="_id">
           <view class="row-between">
-            <text class="q-name">排队 {{index + 1}} · {{item.title}}</text>
-            <text class="q-fee">¥{{item.craftYuanShort}}</text>
+            <text class="t-md">排队 {{index + 1}} · {{item.title}}</text>
+            <text class="t-md c-brand tnum">¥{{item.craftYuanShort}}</text>
           </view>
-          <view class="row-between q-meta-row">
+          <view class="row-between">
             <text class="t-desc">{{item.dueText}}</text>
-            <button
-              wx:if="{{item.status === 'making'}}"
-              class="q-ret-btn"
-              data-id="{{item._id}}"
-              bindtap="onOpenAbandon"
-            >12小时内退回</button>
-            <button
-              wx:elif="{{item.status === 'awaiting_seal'}}"
-              class="q-ret-btn brand-btn"
-              data-id="{{item._id}}"
-              bindtap="onOpenSubmit"
-            >去装袋</button>
-            <button
-              wx:elif="{{item.status === 'ready_to_ship' && item.channel === 'douyin_online'}}"
-              class="q-ret-btn brand-btn"
-              data-id="{{item._id}}"
-              bindtap="onOpenSubmit"
-            >{{item.labelVerified ? '查看面单' : '扫面单核对'}}</button>
+            <button wx:if="{{item.status === 'making'}}" class="q-ret-btn inline-center" data-id="{{item._id}}" bindtap="onOpenAbandon">12小时内退回</button>
+            <button wx:elif="{{item.status === 'awaiting_seal'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" bindtap="onOpenSubmit">去装袋</button>
+            <button wx:elif="{{item.status === 'ready_to_ship' && item.channel === 'douyin_online'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" bindtap="onOpenSubmit">
+              {{item.labelVerified ? '查看面单' : '扫面单核对'}}
+            </button>
           </view>
         </view>
       </view>
-      <button class="v10-ghost" bindtap="onCloseQueueDrawer">关闭</button>
+      <button class="v10-ghost" bindtap="onCloseSheets">关闭</button>
     </view>
   </view>
 
-  <view class="sheet-mask" wx:if="{{showAbandonSheet}}" bindtap="onCloseAbandon">
+  <view class="sheet-mask" wx:if="{{showAbandonSheet}}" bindtap="onCloseSheets">
     <view class="sheet-box" catchtap="onNoop">
       <text class="sheet-title">临时有事退回这一单？</text>
       <text class="v10-lead" style="margin-bottom: 20rpx;">接单 12 小时内退回完全免费，系统会立即转给其他有空的姐妹。</text>
       <view class="sheet-btn-pair">
-        <button class="sheet-btn-deny" bindtap="onCloseAbandon">我继续做</button>
+        <button class="sheet-btn-deny" bindtap="onCloseSheets">我继续做</button>
         <button class="sheet-btn-allow danger-allow" bindtap="onConfirmRelease" disabled="{{submitting}}">
           {{submitting ? '退回中...' : '确认退回'}}
+        </button>
+      </view>
+    </view>
+  </view>
+
+  <view class="sheet-mask" wx:if="{{showEarlyRefundSheet && earlyRefundPkg}}" bindtap="onCloseSheets">
+    <view class="sheet-box" catchtap="onNoop">
+      <text class="sheet-title">这单买家刚退单了</text>
+      <text class="v10-lead" style="margin-bottom: 24rpx;">「{{earlyRefundPkg.title}}」你刚接单不久，可以选直接换新单；如果已经开工，也可以继续做好，后续有买家下单时优先寄出。</text>
+      <view class="col-stack gap-16">
+        <button class="v10-cta" data-choice="release_new" bindtap="onResolveEarlyRefund" disabled="{{submitting}}">
+          {{submitting ? '处理中...' : '还没钩，直接换新单'}}
+        </button>
+        <button class="v10-ghost" data-choice="keep_as_stock" bindtap="onResolveEarlyRefund" disabled="{{submitting}}">
+          已开工，做完留着卖
         </button>
       </view>
     </view>

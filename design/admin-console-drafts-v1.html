@@ -1,0 +1,1947 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>无限天真 · 网页运营端功能蓝图与 3 套前端设计草稿</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --soft-2: #E6EAF0;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #BCE0C9;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #ECD2A8;
+    --err: #C43626;
+    --err-soft: #FDF0EE;
+    --err-line: #F2C5BF;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --shadow-sm: 0 1px 3px rgba(17, 24, 39, 0.05);
+    --shadow-md: 0 6px 20px rgba(29, 43, 74, 0.08);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+    overflow-x: hidden;
+  }
+  button, a, input, select, textarea { font-family: inherit; touch-action: manipulation; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--brand); outline-offset: 2px;
+  }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+  /* ==================== Studio Switcher Bar ==================== */
+  .studio-bar {
+    position: sticky; top: 0; z-index: 60;
+    background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line-strong);
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 20px 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .studio-id { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .studio-mark {
+    width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: #FFF;
+    display: grid; place-items: center; flex-shrink: 0;
+  }
+  .studio-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--brand); line-height: 1.25; }
+  .studio-sub { margin: 0; font-size: 12px; color: var(--ink-mid); }
+
+  .variant-tabs {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    background: var(--soft); padding: 4px; border-radius: 12px;
+  }
+  .v-tab {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; padding: 0 14px; border-radius: 9px;
+    font-size: 13.5px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+    transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+  }
+  .v-tab .kbd {
+    font-size: 11px; padding: 1px 5px; border-radius: 4px;
+    background: rgba(17, 24, 39, 0.07); color: var(--ink-sub); font-weight: 600;
+  }
+  .v-tab.active {
+    background: var(--card); color: var(--brand); font-weight: 600;
+    box-shadow: 0 1px 4px rgba(17, 24, 39, 0.08);
+  }
+  .v-tab.active .kbd { background: var(--brand-soft); color: var(--brand); }
+  @media (hover: hover) {
+    .v-tab:not(.active):hover { color: var(--ink); background: rgba(255,255,255,0.55); }
+  }
+
+  .studio-legend {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .role-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .role-chip .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .role-human { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); }
+  .role-human .dot { background: var(--warn); }
+  .role-board { background: var(--soft); color: var(--ink-mid); border-color: var(--line-strong); }
+  .role-board .dot { background: #64748B; }
+  .role-auto { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-line); }
+  .role-auto .dot { background: var(--brand); }
+
+  /* ==================== Shared Badges & Buttons ==================== */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-err { background: var(--err-soft); color: var(--err); }
+  .b-brand { background: var(--brand-soft); color: var(--brand); }
+  .b-muted { background: var(--soft); color: var(--ink-mid); }
+
+  .btn {
+    appearance: none; border: 1px solid transparent; border-radius: 10px;
+    min-height: 44px; padding: 0 15px; font-size: 14px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out);
+    white-space: nowrap;
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn-primary { background: var(--brand); color: #FFF; }
+  .btn-ok { background: var(--ok); color: #FFF; }
+  .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); }
+  .btn-err { background: var(--err-soft); color: var(--err); border-color: var(--err-line); }
+  .btn-ghost { background: var(--card); color: var(--ink); border-color: var(--line-strong); }
+  .btn-soft { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-line); }
+  .btn-sm { min-height: 44px; padding: 0 12px; font-size: 13px; border-radius: 9px; }
+  @media (hover: hover) {
+    .btn-primary:hover { background: var(--brand-dark); }
+    .btn-ghost:hover { background: var(--soft); }
+    .btn-soft:hover { background: #E3EAF6; }
+  }
+
+  /* ==================== Toast ==================== */
+  .toast {
+    position: fixed; bottom: calc(20px + env(safe-area-inset-bottom, 0px)); left: 50%;
+    transform: translate(-50%, 16px); opacity: 0; pointer-events: none; z-index: 90;
+    background: var(--brand-dark); color: #FFF; padding: 11px 18px; border-radius: 12px;
+    font-size: 14px; font-weight: 500; box-shadow: 0 10px 30px rgba(17, 24, 39, 0.22);
+    transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+    max-width: calc(100vw - 32px);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  /* ==================== Variant Viewport Shell ==================== */
+  .variant-panel { display: none; animation: fadeIn 140ms var(--ease-out); }
+  .variant-panel.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Pitch Banner inside each draft */
+  .pitch-strip {
+    background: var(--card); border-bottom: 1px solid var(--line);
+    padding: 12px 20px; display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap;
+  }
+  .pitch-left { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .pitch-tag {
+    font-size: 12px; font-weight: 600; color: var(--brand); background: var(--brand-soft);
+    padding: 3px 9px; border-radius: 999px;
+  }
+  .pitch-desc { font-size: 13.5px; color: var(--ink); font-weight: 500; }
+  .pitch-tradeoff { font-size: 12.5px; color: var(--ink-mid); }
+
+  /* ==================== VIEW 0: FUNCTIONAL 3-WAY MATRIX ==================== */
+  .map-wrap {
+    max-width: 1360px; margin: 0 auto; padding: 20px 20px 56px;
+    display: flex; flex-direction: column; gap: 18px;
+  }
+  .map-hero {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius-lg);
+    padding: 20px 22px; display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 20px; flex-wrap: wrap;
+  }
+  .map-hero h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; color: var(--ink); }
+  .map-hero p { margin: 0; font-size: 14px; color: var(--ink-mid); line-height: 1.6; max-width: 780px; }
+  .map-stats { display: flex; gap: 10px; flex-wrap: wrap; }
+  .stat-box {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 14px; min-width: 124px;
+  }
+  .stat-box .num { font-size: 24px; font-weight: 600; color: var(--brand); line-height: 1.2; }
+  .stat-box .lbl { font-size: 12px; color: var(--ink-mid); margin-top: 2px; }
+
+  .filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .filter-pill {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink-mid);
+    min-height: 44px; padding: 0 14px; border-radius: 999px; font-size: 13.5px; font-weight: 500; cursor: pointer;
+  }
+  .filter-pill.active { background: var(--brand); border-color: var(--brand); color: #FFF; font-weight: 600; }
+
+  .three-cols {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start;
+  }
+  .pillar {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius-lg);
+    overflow: hidden; box-shadow: var(--shadow-sm);
+  }
+  .pillar-head {
+    padding: 16px 18px; border-bottom: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .pillar-head.h-human { background: #FFFBF4; border-top: 3px solid var(--warn); }
+  .pillar-head.h-board { background: #F8FAFC; border-top: 3px solid #64748B; }
+  .pillar-head.h-auto { background: var(--brand-soft); border-top: 3px solid var(--brand); }
+  .pillar-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .pillar-title { margin: 0; font-size: 17px; font-weight: 600; }
+  .pillar-sub { margin: 0; font-size: 13px; color: var(--ink-mid); line-height: 1.5; }
+  .pillar-list { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+
+  .fn-item {
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 13px; background: var(--card);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .fn-item.is-missing { border-style: dashed; border-color: var(--brand-line); background: #FAFBFD; }
+  .fn-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .fn-name { font-size: 14.5px; font-weight: 600; color: var(--ink); }
+  .fn-desc { font-size: 13px; color: var(--ink-mid); line-height: 1.5; }
+  .fn-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .api-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    background: var(--soft); color: var(--ink-mid); padding: 2px 6px; border-radius: 5px;
+  }
+
+  .compare-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: var(--radius-lg);
+    padding: 18px 20px; overflow-x: auto;
+  }
+  .compare-card h2 { margin: 0 0 12px; font-size: 17px; font-weight: 600; }
+  .cmp-table { width: 100%; border-collapse: collapse; font-size: 13.5px; min-width: 680px; }
+  .cmp-table th, .cmp-table td {
+    text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top;
+  }
+  .cmp-table th { color: var(--ink-mid); font-weight: 600; background: var(--bg); }
+  .cmp-table tr:last-child td { border-bottom: none; }
+
+  /* ==================== DRAFT A: TRI-PARTITION WORKSPACE ==================== */
+  .a-shell {
+    display: grid; grid-template-columns: 236px minmax(0, 1fr);
+    min-height: calc(100vh - 118px);
+  }
+  .a-side {
+    background: var(--card); border-right: 1px solid var(--line-strong);
+    padding: 14px 12px 24px; display: flex; flex-direction: column; gap: 16px;
+  }
+  .a-nav-group { display: flex; flex-direction: column; gap: 4px; }
+  .a-group-lbl {
+    font-size: 11.5px; font-weight: 600; letter-spacing: 0.03em; color: var(--ink-sub);
+    padding: 4px 10px; display: flex; align-items: center; gap: 6px;
+  }
+  .a-group-lbl .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .a-nav-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink);
+    min-height: 44px; padding: 0 10px; border-radius: 10px; width: 100%;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 13.5px; font-weight: 500; cursor: pointer; text-align: left;
+    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+  }
+  .a-nav-btn.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+  .a-cnt {
+    font-size: 11.5px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+    background: var(--warn-soft); color: var(--warn);
+  }
+  .a-cnt.zero { background: var(--soft); color: var(--ink-sub); }
+  .a-main { display: flex; flex-direction: column; min-width: 0; }
+  .a-hud {
+    background: var(--card); border-bottom: 1px solid var(--line);
+    padding: 12px 20px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+  }
+  .hud-tile {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 11px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .hud-k { font-size: 12px; color: var(--ink-mid); display: flex; align-items: center; justify-content: space-between; }
+  .hud-v { font-size: 18px; font-weight: 600; color: var(--ink); line-height: 1.25; }
+  .mini-bar { height: 6px; border-radius: 999px; background: var(--soft-2); overflow: hidden; margin-top: 2px; }
+  .mini-bar-fill { height: 100%; border-radius: 999px; background: var(--brand); transition: width 200ms var(--ease-out); }
+
+  .a-body { padding: 18px 20px 44px; display: flex; flex-direction: column; gap: 16px; }
+  .a-pane { display: none; flex-direction: column; gap: 16px; }
+  .a-pane.active { display: flex; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 14px;
+    padding: 16px 18px; box-shadow: var(--shadow-sm);
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .card-title { margin: 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .card-sub { margin: 3px 0 0; font-size: 13px; color: var(--ink-mid); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+
+  .row-list { display: flex; flex-direction: column; gap: 10px; }
+  .row-item {
+    border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: var(--card);
+  }
+  .row-item.is-done { opacity: 0.62; background: var(--bg); }
+  .row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+  .row-title { font-size: 14.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-sub { font-size: 13px; color: var(--ink-mid); }
+  .row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* ==================== DRAFT B: EXCEPTION INBOX + AUTOPILOT ==================== */
+  .b-shell {
+    display: grid; grid-template-columns: 68px minmax(0, 1fr);
+    min-height: calc(100vh - 118px);
+  }
+  .b-rail {
+    background: var(--brand-dark); color: rgba(255,255,255,0.72);
+    padding: 14px 8px; display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .rail-btn {
+    appearance: none; border: none; background: transparent; color: rgba(255,255,255,0.72);
+    width: 52px; min-height: 52px; border-radius: 12px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    font-size: 11px; font-weight: 500; position: relative;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .rail-btn.active { background: rgba(255,255,255,0.16); color: #FFF; font-weight: 600; }
+  .rail-badge {
+    position: absolute; top: 5px; right: 5px; min-width: 17px; height: 17px; padding: 0 4px;
+    border-radius: 999px; background: #E05242; color: #FFF; font-size: 10.5px; font-weight: 700;
+    display: grid; place-items: center;
+  }
+
+  .b-main { display: flex; flex-direction: column; min-width: 0; }
+  .b-autopilot-strip {
+    background: var(--card); border-bottom: 1px solid var(--line-strong);
+    padding: 10px 18px; display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+  }
+  .ap-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pulse-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 0 4px var(--ok-soft); flex-shrink: 0;
+  }
+  .seg-ctrl {
+    display: inline-flex; background: var(--soft); padding: 3px; border-radius: 9px; gap: 2px;
+  }
+  .seg-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 36px; padding: 0 10px; border-radius: 7px; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  }
+  .seg-btn.active { background: var(--card); color: var(--brand); font-weight: 600; box-shadow: var(--shadow-sm); }
+
+  .b-pane { display: none; flex: 1; min-height: 0; }
+  .b-pane.active { display: flex; flex-direction: column; }
+
+  .b-split {
+    display: grid; grid-template-columns: 360px minmax(0, 1fr); flex: 1; min-height: 620px;
+  }
+  .b-inbox-list {
+    background: var(--card); border-right: 1px solid var(--line-strong);
+    display: flex; flex-direction: column;
+  }
+  .b-inbox-head {
+    padding: 14px 16px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .b-inbox-scroll { padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .inbox-row {
+    appearance: none; border: 1px solid transparent; background: transparent; width: 100%;
+    text-align: left; padding: 12px; border-radius: 12px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 5px;
+    transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+  }
+  .inbox-row.active { background: var(--brand-soft); border-color: var(--brand-line); }
+  .inbox-row.resolved { opacity: 0.48; }
+  .inbox-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .inbox-row-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+  .inbox-row-sub { font-size: 12.5px; color: var(--ink-mid); }
+
+  .b-detail {
+    padding: 20px 24px 40px; background: var(--bg);
+    display: flex; flex-direction: column; gap: 16px; min-width: 0;
+  }
+  .decision-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 16px;
+    padding: 20px 22px; box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: 16px;
+  }
+  .photo-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .photo-mock {
+    aspect-ratio: 16 / 10; max-height: 220px; border-radius: 12px; background: linear-gradient(145deg, #EEF2F7, #DFE6F2);
+    border: 1px solid var(--line); display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 8px; padding: 14px; position: relative;
+  }
+  .photo-tag {
+    position: absolute; top: 10px; left: 10px; background: rgba(29,43,74,0.82); color: #FFF;
+    font-size: 11.5px; font-weight: 600; padding: 3px 8px; border-radius: 6px;
+  }
+  .chip-group { display: flex; flex-wrap: wrap; gap: 8px; }
+  .reason-chip {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 44px; padding: 0 13px; border-radius: 999px; font-size: 13px; font-weight: 500; cursor: pointer;
+  }
+  .reason-chip.selected { background: var(--err-soft); border-color: var(--err); color: var(--err); font-weight: 600; }
+
+  /* ==================== DRAFT C: DAILY WAVE COMMAND CENTER ==================== */
+  .c-wrap {
+    max-width: 1380px; margin: 0 auto; padding: 18px 20px 56px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .c-board-strip {
+    background: var(--brand-dark); color: #FFF; border-radius: 16px; padding: 16px 20px;
+    display: grid; grid-template-columns: 1.5fr 1fr 1fr 1fr; gap: 16px; align-items: center;
+  }
+  .c-kpi-k { font-size: 12px; color: rgba(255,255,255,0.68); }
+  .c-kpi-v { font-size: 22px; font-weight: 600; margin-top: 3px; }
+  .c-kpi-sub { font-size: 12px; color: rgba(255,255,255,0.78); margin-top: 3px; }
+  .dark-bar { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.18); overflow: hidden; margin-top: 8px; }
+  .dark-bar-fill { height: 100%; background: #5CD693; border-radius: 999px; }
+
+  .wave-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .wave-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 14px;
+    padding: 14px 15px; display: flex; flex-direction: column; gap: 10px; position: relative;
+  }
+  .wave-card.is-now { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-soft); }
+  .wave-time { font-size: 12.5px; font-weight: 600; color: var(--brand); display: flex; align-items: center; justify-content: space-between; }
+  .wave-title { margin: 0; font-size: 15.5px; font-weight: 600; }
+  .wave-desc { margin: 0; font-size: 12.5px; color: var(--ink-mid); line-height: 1.45; flex: 1; }
+
+  .c-body-grid { display: grid; grid-template-columns: 1.65fr 1fr; gap: 16px; align-items: start; }
+  .tool-tile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .tool-tile {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card);
+    border-radius: 12px; padding: 12px; text-align: left; cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px; min-height: 82px;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  @media (hover: hover) {
+    .tool-tile:hover { border-color: var(--brand); background: var(--brand-soft); }
+  }
+  .tool-tile strong { font-size: 14px; color: var(--ink); }
+  .tool-tile span { font-size: 12px; color: var(--ink-mid); line-height: 1.4; }
+
+  /* ==================== Modal Drawer for On-Demand Tools ==================== */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 80; background: rgba(17, 24, 39, 0.42);
+    display: none; align-items: center; justify-content: flex-end;
+  }
+  .modal-backdrop.open { display: flex; }
+  .drawer-box {
+    width: min(520px, 100vw); height: 100%; background: var(--card);
+    box-shadow: -8px 0 32px rgba(17, 24, 39, 0.18);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--line-strong);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .drawer-head h3 { margin: 0; font-size: 17px; font-weight: 600; }
+  .drawer-body { padding: 18px 20px 32px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; flex: 1; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 13px; font-weight: 600; color: var(--ink-mid); }
+  .field input, .field select, .field textarea {
+    width: 100%; min-height: 44px; padding: 9px 12px; border-radius: 10px;
+    border: 1px solid var(--line-strong); font-size: 14.5px; color: var(--ink); background: var(--card);
+  }
+
+  /* ==================== Responsive / Mobile Adaptation ==================== */
+  @media (max-width: 1060px) {
+    .three-cols { grid-template-columns: 1fr; }
+    .a-shell { grid-template-columns: 1fr; }
+    .a-side { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--line-strong); padding: 10px 12px; }
+    .a-nav-group { flex-direction: row; align-items: center; flex-shrink: 0; }
+    .a-group-lbl { display: none; }
+    .a-nav-btn { width: auto; white-space: nowrap; }
+    .a-hud { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .b-shell { grid-template-columns: 1fr; }
+    .b-rail { flex-direction: row; justify-content: flex-start; overflow-x: auto; padding: 8px 12px; }
+    .b-split { grid-template-columns: 1fr; }
+    .b-inbox-list { border-right: none; border-bottom: 1px solid var(--line-strong); }
+    .c-board-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .wave-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .c-body-grid { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 560px) {
+    .studio-bar { padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px; gap: 8px; }
+    .studio-legend { display: none; }
+    .v-tab .kbd { display: none; }
+    .v-tab { padding: 0 11px; font-size: 13px; }
+    .pitch-strip { padding: 10px 14px; }
+    .map-wrap, .a-body, .b-detail, .c-wrap { padding: 14px 12px 44px; }
+    .a-hud, .grid-2, .grid-3, .c-board-strip, .wave-grid, .photo-pair, .tool-tile-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<header class="studio-bar">
+  <div class="studio-id">
+    <div class="studio-mark" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+        <path d="M12 12l8-4.5" /><path d="M12 12v9" /><path d="M12 12L4 7.5" />
+      </svg>
+    </div>
+    <div>
+      <h1 class="studio-title">无限天真 · 网页运营端前端设计比选台</h1>
+      <p class="studio-sub">功能三分类蓝图 + 3 套结构迥异的可交互草稿（按键盘 0 / 1 / 2 / 3 切换）</p>
+    </div>
+  </div>
+
+  <nav class="variant-tabs" aria-label="切换视图">
+    <button class="v-tab active" data-view="map" type="button"><span class="kbd">0</span>功能三分类蓝图</button>
+    <button class="v-tab" data-view="a" type="button"><span class="kbd">1</span>方案 A · 三分治工作台</button>
+    <button class="v-tab" data-view="b" type="button"><span class="kbd">2</span>方案 B · 异常收件箱</button>
+    <button class="v-tab" data-view="c" type="button"><span class="kbd">3</span>方案 C · 波次指挥台</button>
+  </nav>
+
+  <div class="studio-legend" aria-label="功能类型图例">
+    <span class="role-chip role-human"><span class="dot"></span>人工把关</span>
+    <span class="role-chip role-board"><span class="dot"></span>只读看板</span>
+    <span class="role-chip role-auto"><span class="dot"></span>一键自动化</span>
+  </div>
+</header>
+
+<!-- ====================================================================== -->
+<!-- VIEW 0: FUNCTIONAL 3-WAY BLUEPRINT                                     -->
+<!-- ====================================================================== -->
+<section class="variant-panel active" id="view-map">
+  <div class="map-wrap">
+    <div class="map-hero">
+      <div>
+        <h1>第一步：先把网页运营端全部 54 个后端接口 + 8 项工作站能力分清三类</h1>
+        <p>现有 <code>packages/admin</code> 将所有待办压进单卡轮播，且只接了 54 个云端 <code>admin.*</code> 接口中的 29 个（25 个已落库的后台能力没有界面入口）。先按「谁来做、需不需要拍板」切清三条线，再选最顺手的前端骨架。</p>
+      </div>
+      <div class="map-stats tabular">
+        <div class="stat-box"><div class="num">13</div><div class="lbl">人工把关功能</div></div>
+        <div class="stat-box"><div class="num">8</div><div class="lbl">纯只读看板</div></div>
+        <div class="stat-box"><div class="num">11</div><div class="lbl">一键/定时自动</div></div>
+        <div class="stat-box"><div class="num">25</div><div class="lbl">当前未接 UI 接口</div></div>
+      </div>
+    </div>
+
+    <div class="filter-bar">
+      <button class="filter-pill active" data-map-filter="all" type="button">全部功能（32 项）</button>
+      <button class="filter-pill" data-map-filter="missing" type="button">仅看目前缺失 UI 的后台能力</button>
+      <button class="filter-pill" data-map-filter="daily" type="button">仅看每日高频</button>
+      <button class="filter-pill" data-map-filter="periodic" type="button">仅看周/双周/按需低频</button>
+    </div>
+
+    <div class="three-cols" id="mapPillars"></div>
+
+    <div class="compare-card">
+      <h2>三套前端设计草稿的结构对比（共用质检靛青灰规范，只比架构与效率）</h2>
+      <table class="cmp-table">
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>方案 A · 三分治业务工作台</th>
+            <th>方案 B · 异常收件箱 + 自动驾驶</th>
+            <th>方案 C · 每日波次指挥台</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>核心心智模型</strong></td>
+            <td>按「看 / 自动 / 人工」三组导航彻底分家，顶部常驻只读状态带</td>
+            <td>99% 交给自动驾驶条，主舞台是左右分栏「人工异常收件箱」</td>
+            <td>按一天 09:30 / 巡航 / 15:30 / 开播 4 个波次轨道展开，首屏全览</td>
+          </tr>
+          <tr>
+            <td><strong>最适合的运营方式</strong></td>
+            <td>多人分工、既要经常查数又要维护商品/人员/配置的标准后台</td>
+            <td>单人或极少运营，打开只清红点异常，键盘流追求最快清零</td>
+            <td>按固定日 SOP 跑单的店长/运营，进门一眼看全局、顺着波次点</td>
+          </tr>
+          <tr>
+            <td><strong>25 个缺失能力归宿</strong></td>
+            <td>直接挂进对应分组菜单（审核员、工单、织女池、主数据全平铺）</td>
+            <td>高频异常进收件箱，低频管理收进左侧 60px 图标 Rail</td>
+            <td>高频动作在波次下方清单，低频工具收在右侧「按需工具箱」抽屉</td>
+          </tr>
+          <tr>
+            <td><strong>主要取舍代价</strong></td>
+            <td>侧边栏条目约 10 项，需要运营自己判断先点哪一项</td>
+            <td>老板进门想直接看经营大盘与全天波次时，需多点一次「看板」</td>
+            <td>首屏信息密度最高，偏小屏幕（13 寸以下）会显得较满</td>
+          </tr>
+          <tr>
+            <td><strong>快速体验</strong></td>
+            <td><button class="btn btn-soft btn-sm" data-jump-view="a" type="button">打开方案 A →</button></td>
+            <td><button class="btn btn-soft btn-sm" data-jump-view="b" type="button">打开方案 B →</button></td>
+            <td><button class="btn btn-soft btn-sm" data-jump-view="c" type="button">打开方案 C →</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- DRAFT A: TRI-PARTITION WORKSPACE                                       -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="view-a">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">方案 A · 三分治工作台</span>
+      <span class="pitch-desc">左导航严格切分「只读看板 / 一键自动 / 人工把关」，顶部常驻零按钮只读状态带。</span>
+    </div>
+    <span class="pitch-tradeoff">取舍：边界最清晰、全部 54 个接口无死角收纳；但左侧菜单较多，需自己决定处理顺序。</span>
+  </div>
+
+  <div class="a-shell">
+    <aside class="a-side" aria-label="方案 A 侧边栏">
+      <div class="a-nav-group">
+        <div class="a-group-lbl"><span class="dot" style="background:#64748B"></span>只读看板（只看不改）</div>
+        <button class="a-nav-btn active" data-a-pane="a-board" type="button"><span>经营与健康大盘</span><span class="a-cnt zero">只读</span></button>
+        <button class="a-nav-btn" data-a-pane="a-lookup" type="button"><span>单号溯源与举证</span><span class="a-cnt zero">只读</span></button>
+      </div>
+      <div class="a-nav-group">
+        <div class="a-group-lbl"><span class="dot" style="background:var(--brand)"></span>一键自动化（引擎/批处理）</div>
+        <button class="a-nav-btn" data-a-pane="a-auto-ops" type="button"><span>抖店波次与发件</span><span class="a-cnt" style="background:var(--brand-soft);color:var(--brand)">12包</span></button>
+        <button class="a-nav-btn" data-a-pane="a-auto-stock" type="button"><span>算库存与一键上新</span></button>
+        <button class="a-nav-btn" data-a-pane="a-auto-batch" type="button"><span>周毛线与工资表</span></button>
+      </div>
+      <div class="a-nav-group">
+        <div class="a-group-lbl"><span class="dot" style="background:var(--warn)"></span>人工把关（必须人拍板）</div>
+        <button class="a-nav-btn" data-a-pane="a-human-qc" type="button"><span>审照与停滞仲裁</span><span class="a-cnt" data-cnt="qc">3</span></button>
+        <button class="a-nav-btn" data-a-pane="a-human-funnel" type="button"><span>新织女验收与套装</span><span class="a-cnt" data-cnt="funnel">3</span></button>
+        <button class="a-nav-btn" data-a-pane="a-human-aftersale" type="button"><span>售后退款与工单</span><span class="a-cnt" data-cnt="aftersale">2</span></button>
+        <button class="a-nav-btn" data-a-pane="a-human-people" type="button"><span>织女池 / 审核员 / 配置</span></button>
+      </div>
+    </aside>
+
+    <div class="a-main">
+      <!-- Read-Only HUD Strip -->
+      <div class="a-hud tabular" aria-label="全局只读健康状态带">
+        <div class="hud-tile">
+          <div class="hud-k"><span>本月免税水位（只读）</span><span class="badge b-ok">安全区</span></div>
+          <div class="hud-v">¥48,600 <span style="font-size:13px;font-weight:400;color:var(--ink-mid)">/ ¥100,000</span></div>
+          <div class="mini-bar"><div class="mini-bar-fill" style="width:48.6%;background:var(--ok)"></div></div>
+        </div>
+        <div class="hud-tile">
+          <div class="hud-k"><span>日终复式账本（只读）</span><span class="badge b-ok">0 分误差</span></div>
+          <div class="hud-v">42 账户平衡</div>
+          <div style="font-size:12px;color:var(--ink-mid)">今日 04:00 自动核账通过</div>
+        </div>
+        <div class="hud-tile">
+          <div class="hud-k"><span>自动驾驶引擎（只读）</span><span class="badge b-brand">在线 · 确认后发</span></div>
+          <div class="hud-v" id="aAutoHeartbeat">14:00 已巡航</div>
+          <div style="font-size:12px;color:var(--ink-mid)">30 分钟静默滤退单 · 0 熔断</div>
+        </div>
+        <div class="hud-tile">
+          <div class="hud-k"><span>此刻需人工拍板</span><span class="badge b-warn">人操作</span></div>
+          <div class="hud-v" id="aPendingTotal">8 项待处理</div>
+          <div style="font-size:12px;color:var(--ink-mid)">含 2 条 2h 超时审照 SLA</div>
+        </div>
+      </div>
+
+      <div class="a-body">
+        <!-- Pane: Read-Only Board -->
+        <div class="a-pane active" id="a-board">
+          <div class="grid-3">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">今日履约管道 <span class="role-chip role-board">只读看板</span></h2>
+              </div>
+              <div class="row-list tabular">
+                <div class="row-item"><span class="row-sub">待派单（已滤退单）</span><strong>6 包</strong></div>
+                <div class="row-item"><span class="row-sub">织女钩织中</span><strong>38 包</strong></div>
+                <div class="row-item"><span class="row-sub">盲审中 / 升级仲裁</span><strong>9 / 2 包</strong></div>
+                <div class="row-item"><span class="row-sub">已封袋待 15:30 发件</span><strong style="color:var(--brand)">12 包（5 位织女）</strong></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">织女产能池分布 <span class="role-chip role-board">只读看板</span></h2>
+              </div>
+              <div class="row-list tabular">
+                <div class="row-item"><span class="row-sub">江浙沪直播核心池（live）</span><strong>18 人 · 今日可承接 27 件</strong></div>
+                <div class="row-item"><span class="row-sub">小程序普通池（mp）</span><strong>14 人 · 现货余货 6 件</strong></div>
+                <div class="row-item"><span class="row-sub">全国静默候补池（reserve）</span><strong>64 人（满员静默排队）</strong></div>
+                <div class="row-item"><span class="row-sub">专职审核员在线</span><strong>3 人 · 今日已审 41 单</strong></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">云端定时任务健康 <span class="role-chip role-board">只读看板</span></h2>
+              </div>
+              <div class="row-list tabular">
+                <div class="row-item"><span class="row-sub">cron.dispatchTick（派单）</span><span class="badge b-ok">2 分钟前正常</span></div>
+                <div class="row-item"><span class="row-sub">cron.fiveMinuteWatchdog</span><span class="badge b-ok">正常 · 0 僵死</span></div>
+                <div class="row-item"><span class="row-sub">cron.dailySettleAndReconcile</span><span class="badge b-ok">04:00 平衡</span></div>
+                <div class="row-item"><span class="row-sub">webhook.wxpay / kuaidi100</span><span class="badge b-ok">验签正常</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">最近自动化执行流水（纯只读审计）</h2>
+                <p class="card-sub">不需要人工干预的常规流转全部记录于此，出异常才会升级到左侧「人工把关」。</p>
+              </div>
+            </div>
+            <div class="row-list" id="aAuditLogList"></div>
+          </div>
+        </div>
+
+        <!-- Pane: Lookup -->
+        <div class="a-pane" id="a-lookup">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">单号秒查与无敏举证 <span class="role-chip role-board">只读查询</span></h2>
+                <p class="card-sub">对应已实现但当前无 UI 的 <code>admin.lookupOrderFulfillmentCard</code>，供抖店售后快速复制举证。</p>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+              <input id="aLookupInput" value="DY202612080019" style="flex:1;min-width:220px;min-height:44px;padding:0 12px;border:1px solid var(--line-strong);border-radius:10px;font-size:14px" />
+              <button class="btn btn-primary" data-act="lookup" type="button">查履约卡片</button>
+              <button class="btn btn-ghost" data-act="copy-proof" type="button">一键复制无敏举证话术</button>
+            </div>
+            <div class="row-item" id="aLookupResult">
+              <div class="row-info">
+                <div class="row-title">订单 DY202612080019 · 天真宝宝 sasa 挂件（纯毛线直绣「M」） <span class="badge b-warn">已开工钩织中</span></div>
+                <div class="row-sub">承接织女：江苏省 · ZJ26101（无敏） · 派单 12-07 20:14 · 预计交期 12-10 18:00 · 袋码 BAG-2026-0819</div>
+              </div>
+              <span class="badge b-err">高危定制单：禁止手滑同意秒退</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane: Auto Ops -->
+        <div class="a-pane" id="a-auto-ops">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">抖店 3 大一键自动波次 <span class="role-chip role-auto">一键自动化</span></h2>
+                  <p class="card-sub">底层运行 L0 5 重数学硬锁（含第 5 锁：发件前实时扫退单，已退绝不发）。</p>
+                </div>
+              </div>
+              <div class="row-list">
+                <div class="row-item">
+                  <div class="row-info">
+                    <div class="row-title">波次 ① · 静默进新单 & 实时滤退单</div>
+                    <div class="row-sub">默认每 30 分钟自动巡航；也可随时手动点一次，自动跳过未开工退单。</div>
+                  </div>
+                  <button class="btn btn-soft" data-act="auto-sync-orders" type="button">立即同步</button>
+                </div>
+                <div class="row-item">
+                  <div class="row-info">
+                    <div class="row-title">波次 ② · 15:30 按织女短码 5 锁批量发件</div>
+                    <div class="row-sub">当前就绪：5 位织女 / 12 个包裹（含 1 组同城异款自动扫面单核验）。</div>
+                  </div>
+                  <button class="btn btn-primary" data-act="auto-dispatch-wave" type="button">一键发件（12包）</button>
+                </div>
+                <div class="row-item">
+                  <div class="row-info">
+                    <div class="row-title">波次 ③ · 早盘揽收、签收与双笔运费对账</div>
+                    <div class="row-sub">合算预扣运费 + 尾差账单回填复式账本，超时未揽收自动转工单。</div>
+                  </div>
+                  <button class="btn btn-soft" data-act="auto-reconcile" type="button">一键同步物流运费</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">应急手动 CSV 兜底 & 袋码批次 <span class="role-chip role-auto">一键批处理</span></h2>
+                  <p class="card-sub">插件不可用时的双 CSV 强校验防退单导入 + 袋码批量生成（补齐 <code>generateBagStickers</code>）。</p>
+                </div>
+              </div>
+              <div class="row-list">
+                <div class="row-item">
+                  <div class="row-info">
+                    <div class="row-title">抖店双 CSV 一键预检并入库</div>
+                    <div class="row-sub">零退单防呆强锁：必须上传退单表或显式勾选「今日零退单」方可写库。</div>
+                  </div>
+                  <button class="btn btn-ghost" data-open-drawer="csv" type="button">打开 CSV 导入</button>
+                </div>
+                <div class="row-item">
+                  <div class="row-info">
+                    <div class="row-title">批量生成二维码包装袋贴纸码</div>
+                    <div class="row-sub">对应 <code>admin.generateBagStickers</code>，按 500 枚一批导出印刷文件。</div>
+                  </div>
+                  <button class="btn btn-ghost" data-act="gen-stickers" type="button">生成 500 枚袋码</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane: Auto Stock & Catalog -->
+        <div class="a-pane" id="a-auto-stock">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">开播安全库存试算 + 同步抖店 <span class="role-chip role-auto">一键自动化</span></h2>
+                  <p class="card-sub">按未来 5 天织女空闲工时 + 现货余货 + 8 万/9.5 万免税刹车线自动封顶。</p>
+                </div>
+              </div>
+              <div class="row-list tabular">
+                <div class="row-item"><span>TZ-SASA-01（70% 权重 · 90分）</span><strong>安全可售 28 件（含现货 4）</strong></div>
+                <div class="row-item"><span>TZ-PAPA-01（30% 权重 · 110分）</span><strong>安全可售 10 件（含现货 2）</strong></div>
+              </div>
+              <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap">
+                <button class="btn btn-primary" data-act="calc-push-stock" type="button">重算并一键推送抖店库存</button>
+                <button class="btn btn-ghost" data-act="toast-dl" data-msg="已导出 Excel 安全库存备查表" type="button">导出 Excel 备用</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">上新工作室（云端 + 小程序 + 抖店草稿） <span class="role-chip role-human">人工定价</span> <span class="role-chip role-auto">一键三端分发</span></h2>
+                  <p class="card-sub">人只填图解、标题与售价，系统自动校验字节数/毛利并一键落云端、小程序与抖店草稿。</p>
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-primary" data-open-drawer="catalog" type="button">打开上新工作室</button>
+                <button class="btn btn-ghost" data-open-drawer="masterdata" type="button">线材 / 图解 / 款式主数据（补齐 5 个接口）</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane: Auto Batch Yarn & Payout -->
+        <div class="a-pane" id="a-auto-batch">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">每周发毛线 · 供应商发货表 <span class="role-chip role-auto">一键导出</span></h2>
+                  <p class="card-sub">汇总已满 3 团申请的织女，生成江浙沪 ERP 直发 CSV（含历史批次重下）。</p>
+                </div>
+              </div>
+              <div class="row-item tabular" style="margin-bottom:12px">
+                <div class="row-info">
+                  <div class="row-title">2026W49 周期 · 9 位织女 · 共 34 团毛线</div>
+                  <div class="row-sub">YARN-WHITE-01 × 16 团 · YARN-PINK-02 × 11 团 · YARN-CREAM-03 × 7 团</div>
+                </div>
+              </div>
+              <button class="btn btn-primary" data-act="toast-dl" data-msg="已导出 2026W49 江浙沪毛线 ERP 发货表（9 位织女，34 团）" type="button">一键导出本周毛线 CSV</button>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">每 14 天发工资 · 银行打款与核销 <span class="role-chip role-auto">自动出表</span> <span class="role-chip role-human">人工网银核销</span></h2>
+                  <p class="card-sub">系统解密银行卡生成网银代发 CSV；人去网银打完钱后回来点「确认已汇出」写平复式账本。</p>
+                </div>
+              </div>
+              <div class="row-list" id="aPayoutList"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane: Human QC -->
+        <div class="a-pane" id="a-human-qc">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">2h 超时审照终审 & 停滞包裹换人 <span class="role-chip role-human">人工把关</span></h2>
+                <p class="card-sub">审核员 2 小时未处理或意见分歧的成品照，以及快递连约 3 次失败/停工滞留的包裹，由运营最终拍板。</p>
+              </div>
+            </div>
+            <div class="row-list" id="aQcList"></div>
+          </div>
+        </div>
+
+        <!-- Pane: Human Funnel -->
+        <div class="a-pane" id="a-human-funnel">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">新织女筛选、实物验收与开工套装 <span class="role-chip role-human">人工把关</span></h2>
+                <p class="card-sub">涵盖作品集、试钩照、实物小样验收、候补池开闸、零押金签约开通与新手包寄出。</p>
+              </div>
+            </div>
+            <div class="row-list" id="aFunnelList"></div>
+          </div>
+        </div>
+
+        <!-- Pane: Human Aftersale & Tickets -->
+        <div class="a-pane" id="a-human-aftersale">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">售后退款、退货站点二段结款与跨端工单 <span class="role-chip role-human">人工把关</span></h2>
+                <p class="card-sub">补齐当前缺失的 <code>admin.listTickets / resolveTicket</code> 与 <code>recordPackageLogisticsLoss</code>。</p>
+              </div>
+            </div>
+            <div class="row-list" id="aAftersaleList"></div>
+          </div>
+        </div>
+
+        <!-- Pane: Human People & Config -->
+        <div class="a-pane" id="a-human-people">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">审核员账号管理（补齐 UI） <span class="role-chip role-human">人工管理</span></h2>
+                  <p class="card-sub">对应 <code>admin.listReviewers / upsertReviewer</code>，管理 <code>mp-weaver</code> 隐藏入口专职审核员。</p>
+                </div>
+                <button class="btn btn-soft btn-sm" data-act="toast-dl" data-msg="已打开新增审核员表单（演示）" type="button">+ 新增审核员</button>
+              </div>
+              <div class="row-list">
+                <div class="row-item">
+                  <div class="row-info"><div class="row-title">林敏（rev_01） <span class="badge b-ok">启用中</span></div><div class="row-sub">今日审 23 单 · 驳回率 8.7% · 已防自审绑定</div></div>
+                  <button class="btn btn-ghost btn-sm" data-act="toast-dl" data-msg="已切换审核员 rev_01 状态" type="button">停用/重置密码</button>
+                </div>
+                <div class="row-item">
+                  <div class="row-info"><div class="row-title">陈晓（rev_02） <span class="badge b-ok">启用中</span></div><div class="row-sub">今日审 18 单 · 驳回率 5.5%</div></div>
+                  <button class="btn btn-ghost btn-sm" data-act="toast-dl" data-msg="已切换审核员 rev_02 状态" type="button">停用/重置密码</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">织女分池、冻结与删址 3 把锁（补齐 UI） <span class="role-chip role-human">高危人工</span></h2>
+                  <p class="card-sub">对应 <code>promoteWeaverPool / manageWeaverStatus / checkWeaverAddressDeletePreflight / setConfig</code>。</p>
+                </div>
+              </div>
+              <div class="row-list">
+                <div class="row-item">
+                  <div class="row-info"><div class="row-title">WV-JZH-002 · 江浙沪小程序池</div><div class="row-sub">累计 28 单 0 客诉 · 符合晋升直播核心池条件</div></div>
+                  <button class="btn btn-soft btn-sm" data-act="toast-dl" data-msg="已将 WV-JZH-002 晋升至直播核心池" type="button">晋升直播池</button>
+                </div>
+                <div class="row-item">
+                  <div class="row-info"><div class="row-title">WV-JZH-009 · 申请退库删址</div><div class="row-sub">删址 3 锁自检：0 在途包裹 · 0 待发件 · 账本已结清</div></div>
+                  <button class="btn btn-err btn-sm" data-act="toast-dl" data-msg="3 把安全锁全绿，已放行抖店地址库删除指引" type="button">3 锁预检删址</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- DRAFT B: EXCEPTION INBOX + AUTOPILOT                                   -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="view-b">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">方案 B · 异常收件箱 + 自动驾驶</span>
+      <span class="pitch-desc">常规流程收进顶部自动驾驶条，主舞台专注左右分栏「人工拍板收件箱」，支持键鼠极速清零。</span>
+    </div>
+    <span class="pitch-tradeoff">取舍：人工操作效率最高、噪音最低；想看完整全局经营看板时需点左侧图标栏切换。</span>
+  </div>
+
+  <div class="b-shell">
+    <aside class="b-rail" aria-label="方案 B 功能栏">
+      <button class="rail-btn active" data-b-pane="b-inbox" type="button">
+        <span class="rail-badge" id="bRailCnt">7</span>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+        <span>待拍板</span>
+      </button>
+      <button class="rail-btn" data-b-pane="b-auto" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        <span>自动流</span>
+      </button>
+      <button class="rail-btn" data-b-pane="b-board" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <span>看板</span>
+      </button>
+      <button class="rail-btn" data-open-drawer="catalog" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+        <span>上新</span>
+      </button>
+      <button class="rail-btn" data-open-drawer="people" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>人员</span>
+      </button>
+    </aside>
+
+    <div class="b-main">
+      <!-- Global Autopilot Strip -->
+      <div class="b-autopilot-strip">
+        <div class="ap-left">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <strong style="font-size:13.5px">自动驾驶在线</strong>
+          <div class="seg-ctrl" role="group" aria-label="自动驾驶档位">
+            <button class="seg-btn" data-ap-mode="assist" type="button">仅填单</button>
+            <button class="seg-btn active" data-ap-mode="confirm" type="button">确认后发</button>
+            <button class="seg-btn" data-ap-mode="full" type="button">全自动</button>
+          </div>
+          <button class="btn btn-primary btn-sm" data-act="auto-dispatch-wave" type="button">一键发 15:30 波次（12包）</button>
+          <button class="btn btn-soft btn-sm" data-act="auto-sync-orders" type="button">同步新单与退单</button>
+          <button class="btn btn-ghost btn-sm" data-act="calc-push-stock" type="button">算并推库存</button>
+        </div>
+        <div class="ap-left tabular" style="font-size:12.5px;color:var(--ink-mid)">
+          <span>免税线 <strong style="color:var(--ok)">¥48.6k / 100k</strong></span>
+          <span>·</span>
+          <span>账本 <strong style="color:var(--ok)">0 误差</strong></span>
+        </div>
+      </div>
+
+      <!-- B Pane 1: Split Inbox -->
+      <div class="b-pane active" id="b-inbox">
+        <div class="b-split">
+          <div class="b-inbox-list">
+            <div class="b-inbox-head">
+              <strong style="font-size:15px">人工拍板收件箱</strong>
+              <span class="badge b-warn tabular" id="bPendingBadge">7 项待人处理</span>
+            </div>
+            <div class="b-inbox-scroll" id="bInboxRows"></div>
+          </div>
+          <div class="b-detail" id="bDetailStage"></div>
+        </div>
+      </div>
+
+      <!-- B Pane 2: Automation Center -->
+      <div class="b-pane" id="b-auto">
+        <div class="a-body">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">全部一键自动化流程与批处理 <span class="role-chip role-auto">一键自动化</span></h2>
+                <p class="card-sub">平时自动巡航或 1 键触发，仅在命中 5 锁红线、验证码或高危退单时转进「待拍板」收件箱。</p>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">每 30 分钟进新单 + 滤退单</div><div class="row-sub">上次 14:00 · 入库 4 单，静默拦退单 1 单</div></div>
+                <button class="btn btn-soft btn-sm" data-act="auto-sync-orders" type="button">立即执行</button>
+              </div>
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">15:30 5 锁批量发件 + 回传运单</div><div class="row-sub">5 位织女 · 12 个已封袋包裹就绪</div></div>
+                <button class="btn btn-primary btn-sm" data-act="auto-dispatch-wave" type="button">一键发件</button>
+              </div>
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">09:30 揽收签收 + 双笔运费对账</div><div class="row-sub">今日 09:32 已完成 · 19 笔运费入账</div></div>
+                <button class="btn btn-ghost btn-sm" data-act="auto-reconcile" type="button">补跑一次</button>
+              </div>
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">安全库存试算 + 同步抖店</div><div class="row-sub">sasa 28 件 / papa 10 件（未触 8 万提醒线）</div></div>
+                <button class="btn btn-soft btn-sm" data-act="calc-push-stock" type="button">重算并同步</button>
+              </div>
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">每周导出江浙沪毛线发货表</div><div class="row-sub">2026W49 · 9 位织女 · 34 团</div></div>
+                <button class="btn btn-ghost btn-sm" data-act="toast-dl" data-msg="已导出 2026W49 毛线发货表" type="button">一键导出</button>
+              </div>
+              <div class="row-item">
+                <div class="row-info"><div class="row-title">每 14 天生成工资代发 CSV</div><div class="row-sub">本期可结算 14 位织女 · 合计 ¥6,842.00</div></div>
+                <button class="btn btn-ghost btn-sm" data-act="toast-dl" data-msg="已生成银行代发 CSV（网银打款后将在收件箱出现核销确认卡）" type="button">一键生成</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- B Pane 3: Read-Only Board -->
+      <div class="b-pane" id="b-board">
+        <div class="a-body">
+          <div class="a-hud tabular" style="border:1px solid var(--line-strong);border-radius:14px">
+            <div class="hud-tile"><div class="hud-k">本月免税额度</div><div class="hud-v">¥48,600 / ¥100,000</div><div class="mini-bar"><div class="mini-bar-fill" style="width:48.6%;background:var(--ok)"></div></div></div>
+            <div class="hud-tile"><div class="hud-k">复式账本核对</div><div class="hud-v" style="color:var(--ok)">0 分误差</div><div style="font-size:12px;color:var(--ink-mid)">42 织女账户平衡</div></div>
+            <div class="hud-tile"><div class="hud-k">在岗织女产能</div><div class="hud-v">32 人在线</div><div style="font-size:12px;color:var(--ink-mid)">直播池 18 · 小程序池 14</div></div>
+            <div class="hud-tile"><div class="hud-k">今日自动率</div><div class="hud-v">94.2%</div><div style="font-size:12px;color:var(--ink-mid)">114 次自动动作 vs 7 次人工</div></div>
+          </div>
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:10px">单号无敏溯源（只读查询）</h2>
+            <div style="display:flex;gap:10px;flex-wrap:wrap">
+              <input value="DY202612080019" style="flex:1;min-width:220px;min-height:44px;padding:0 12px;border:1px solid var(--line-strong);border-radius:10px;font-size:14px" />
+              <button class="btn btn-primary" data-act="copy-proof" type="button">查询并复制无敏举证</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- DRAFT C: DAILY WAVE COMMAND CENTER                                     -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="view-c">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">方案 C · 每日波次指挥台</span>
+      <span class="pitch-desc">顶栏看大盘（只读）+ 中部 4 大日波次轨道（一键自动）+ 底部左清红点（人操作）右开工具箱。</span>
+    </div>
+    <span class="pitch-tradeoff">取舍：最贴合日常运营时间节拍、首屏一次全览；但单屏信息密度最高，小屏笔记本略满。</span>
+  </div>
+
+  <div class="c-wrap">
+    <!-- Layer 1: Read-Only Health Banner -->
+    <section class="c-board-strip tabular" aria-label="纯只读经营大盘">
+      <div>
+        <div class="c-kpi-k">本月免税额度水位（纯只读 · 8 万提醒 / 9.5 万自动刹车）</div>
+        <div class="c-kpi-v">¥48,600 <span style="font-size:14px;font-weight:400;opacity:0.75">/ ¥100,000（48.6%）</span></div>
+        <div class="dark-bar"><div class="dark-bar-fill" style="width:48.6%"></div></div>
+      </div>
+      <div>
+        <div class="c-kpi-k">今日订单履约漏斗（只读）</div>
+        <div class="c-kpi-v">进 24 · 钩 38 · 待发 12</div>
+        <div class="c-kpi-sub">已静默拦截未开工退单 3 笔</div>
+      </div>
+      <div>
+        <div class="c-kpi-k">织女与审核池（只读）</div>
+        <div class="c-kpi-v">32 织女 · 3 审核员</div>
+        <div class="c-kpi-sub">直播池 18 · 小程序池 14 · 候补 64</div>
+      </div>
+      <div>
+        <div class="c-kpi-k">系统与账本健康（只读）</div>
+        <div class="c-kpi-v" style="color:#7CE4AA">复式账本 0 误差</div>
+        <div class="c-kpi-sub">5 定时任务正常 · 电脑助手在线</div>
+      </div>
+    </section>
+
+    <!-- Layer 2: 4 Daily Automation Waves -->
+    <section aria-label="今日四大自动化波次">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px">
+          <h2 style="margin:0;font-size:16px;font-weight:600">今日四大固定波次</h2>
+          <span class="role-chip role-auto">一键 / 定时自动化</span>
+        </div>
+        <span style="font-size:12.5px;color:var(--ink-mid)">按一天运营节拍从左到右推进，正常情况下无需人工逐单处理</span>
+      </div>
+      <div class="wave-grid">
+        <div class="wave-card">
+          <div class="wave-time"><span>09:30 · 波次 ①</span><span class="badge b-ok">已自动完成</span></div>
+          <h3 class="wave-title">早盘揽收与双笔运费</h3>
+          <p class="wave-desc">09:32 自动同步 19 笔真实揽收/签收与预扣+尾差运费，0 笔超时异常。</p>
+          <button class="btn btn-ghost btn-sm" data-act="auto-reconcile" type="button">再同步一次</button>
+        </div>
+        <div class="wave-card">
+          <div class="wave-time"><span>每 30 分钟 · 波次 ②</span><span class="badge b-ok">静默巡航中</span></div>
+          <h3 class="wave-title">进新单 & 实时滤退单</h3>
+          <p class="wave-desc">上次 14:00 入库 4 单，拦截 1 笔未开工退单；命中 1 笔已开工退单已推下方人工处理。</p>
+          <button class="btn btn-soft btn-sm" data-act="auto-sync-orders" type="button">立即拉取新单</button>
+        </div>
+        <div class="wave-card is-now">
+          <div class="wave-time"><span>15:30 · 波次 ③（当前焦点）</span><span class="badge b-brand">12 包就绪</span></div>
+          <h3 class="wave-title">5 锁批量发件 & 回传运单</h3>
+          <p class="wave-desc">5 位织女已封袋待叫快递；先实时扫退单再过 5 锁填单，完成后自动回传运单号。</p>
+          <button class="btn btn-primary btn-sm" data-act="auto-dispatch-wave" type="button">一键执行发件波次</button>
+        </div>
+        <div class="wave-card">
+          <div class="wave-time"><span>19:00 开播前 · 波次 ④</span><span class="badge b-muted">待执行</span></div>
+          <h3 class="wave-title">安全库存试算 & 推抖店</h3>
+          <p class="wave-desc">按未来 5 天工时与 8 万免税线自动算出今晚安全可卖件数（预计 sasa 28 / papa 10）。</p>
+          <button class="btn btn-soft btn-sm" data-act="calc-push-stock" type="button">一键算并同步库存</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Layer 3: Left Human Decisions + Right Periodic & On-Demand Toolbox -->
+    <section class="c-body-grid">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">此刻需要你亲自拍板 <span class="role-chip role-human">人工把关</span></h2>
+            <p class="card-sub">只列出机器不能代做的决策项，就地完成不跳页。</p>
+          </div>
+          <div class="filter-bar" id="cHumanFilter">
+            <button class="filter-pill active" data-c-cat="all" type="button" style="min-height:36px;padding:0 11px;font-size:12.5px">全部</button>
+            <button class="filter-pill" data-c-cat="qc" type="button" style="min-height:36px;padding:0 11px;font-size:12.5px">审照/停滞</button>
+            <button class="filter-pill" data-c-cat="funnel" type="button" style="min-height:36px;padding:0 11px;font-size:12.5px">新织女</button>
+            <button class="filter-pill" data-c-cat="aftersale" type="button" style="min-height:36px;padding:0 11px;font-size:12.5px">售后/打款</button>
+          </div>
+        </div>
+        <div class="row-list" id="cHumanList"></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">周期结算与补货 <span class="role-chip role-auto">一键批处理</span></h2>
+          </div>
+          <div class="row-list">
+            <div class="row-item">
+              <div class="row-info"><div class="row-title">每周发毛线（2026W49）</div><div class="row-sub">9 位织女 · 34 团待导出 ERP 表</div></div>
+              <button class="btn btn-soft btn-sm" data-act="toast-dl" data-msg="已导出 2026W49 毛线发货 CSV" type="button">导出 CSV</button>
+            </div>
+            <div class="row-item">
+              <div class="row-info"><div class="row-title">14 天工资表（待核销 1 批）</div><div class="row-sub">batch_20261201 · ¥6,842.00 · 14 人</div></div>
+              <button class="btn btn-primary btn-sm" data-act="toast-dl" data-msg="已确认 batch_20261201 网银已汇出，账本已结平" type="button">确认已汇出</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">按需工具箱 & 后台管理</h2>
+          </div>
+          <div class="tool-tile-grid">
+            <button class="tool-tile" data-open-drawer="catalog" type="button">
+              <strong>上新工作室</strong>
+              <span>图解定价 + 一键同步小程序与抖店草稿</span>
+            </button>
+            <button class="tool-tile" data-open-drawer="csv" type="button">
+              <strong>应急双 CSV 导单</strong>
+              <span>插件停用时手传订单表与退单表兜底</span>
+            </button>
+            <button class="tool-tile" data-open-drawer="people" type="button">
+              <strong>织女 / 审核员 / 3 锁删址</strong>
+              <span>审核员建号、晋升直播池与删址预检</span>
+            </button>
+            <button class="tool-tile" data-open-drawer="masterdata" type="button">
+              <strong>主数据 / 袋码 / 系统配置</strong>
+              <span>线材图解建档、生成袋码与免税阈值</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- Shared Side Drawer for On-Demand Tools -->
+<div class="modal-backdrop" id="toolDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+  <div class="drawer-box">
+    <div class="drawer-head">
+      <h3 id="drawerTitle">工具面板</h3>
+      <button class="btn btn-ghost btn-sm" id="btnCloseDrawer" type="button">关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const FEATURE_CATALOG = [
+  // ===== 1. HUMAN-IN-THE-LOOP (13) =====
+  {
+    pillar: "human", freq: "daily", wired: true,
+    name: "2h 超时 / 争议成品照终审仲裁",
+    desc: "审核员超时未判或驳回争议时，运营看正侧双图做最终通过或指定部位返工。",
+    apis: ["admin.arbitratePhotoReview"]
+  },
+  {
+    pillar: "human", freq: "daily", wired: true,
+    name: "停滞 / 快递 3 次爽约包裹改派",
+    desc: "包裹进入 manual_hold 后，决定改派给下一位空闲织女并作废旧袋码。",
+    apis: ["admin.reassignManualHold"]
+  },
+  {
+    pillar: "human", freq: "daily", wired: true,
+    name: "高危已开工退单拦截与售后裁决",
+    desc: "定制或已开工订单买家申请退款时，复制无敏举证去抖店协商或审定小程序退款。",
+    apis: ["admin.resolveRefund", "admin.reportDoudianAnomalies"]
+  },
+  {
+    pillar: "human", freq: "daily", wired: true,
+    name: "新织女漏斗审核与实物小样验收",
+    desc: "作品集初筛、试钩照审核、收到实物小样后实物验收及确认上门/自寄方式。",
+    apis: ["admin.funnelPassPortfolio", "admin.funnelPassTrialPhotos", "admin.funnelSampleInspect"]
+  },
+  {
+    pillar: "human", freq: "daily", wired: true,
+    name: "候补池开闸、零押金签约开通与寄新手包",
+    desc: "按产能手动释放全国候补织女、确认正式开通并填写新手包快递单号。",
+    apis: ["admin.funnelReleaseWaitCapacity", "admin.funnelApproveContract", "admin.shipStarterKit"]
+  },
+  {
+    pillar: "human", freq: "daily", wired: false,
+    name: "织女与买家跨端工单回复结案",
+    desc: "处理织女报缺线/包装袋补领与买家咨询工单（后端已有接口，现 UI 缺失）。",
+    apis: ["admin.listTickets", "admin.resolveTicket"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: true,
+    name: "退货站点二段结款、重售补尾款与丢件理赔",
+    desc: "抖店 7 天退货入站先付 50%、重售补尾款、快递丢件先全额结织女再登记理赔。",
+    apis: ["admin.recordDouyinReturnAtStation", "admin.completeReturnStationResale", "admin.recordPackageLogisticsLoss", "admin.recordCourierClaimRecovery"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: true,
+    name: "网银打款完成后的最终核销 / 作废批次",
+    desc: "真实网银转出工资后手动确认已汇出（写平复式账本），严禁自动化代点网银。",
+    apis: ["admin.confirmBankPayoutPaid", "admin.voidSettlementBatch"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: true,
+    name: "新织女抖店录址短信码确认与改址回标",
+    desc: "涉及手机短信验证码与抖店地址库保存，由插件预填表单、人工填码后标已同步。",
+    apis: ["admin.syncWeaverDoudianAddress"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: false,
+    name: "专职审核员账号创建、启停与改密",
+    desc: "管理 mp-weaver 隐藏入口的平台审核员及防自审账号绑定（现 UI 缺失）。",
+    apis: ["admin.listReviewers", "admin.upsertReviewer"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: false,
+    name: "织女分池晋升、状态管控与 3 锁删址",
+    desc: "小程序池晋升直播核心池、停单/退出处理、以及删除抖店旧地址前 3 把安全锁预检（现 UI 缺失）。",
+    apis: ["admin.promoteWeaverPool", "admin.manageWeaverStatus", "admin.checkWeaverAddressDeletePreflight"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: false,
+    name: "线材 / 图解 / 款式 BOM 建档与定价决策",
+    desc: "确定新品定价、工价、毛线配方与定制加价规则（现 UI 仅接了联合发布，底表维护缺失）。",
+    apis: ["admin.upsertYarn", "admin.upsertPatternModule", "admin.upsertPattern", "admin.upsertStyle", "admin.upsertProduct"]
+  },
+  {
+    pillar: "human", freq: "periodic", wired: false,
+    name: "系统全局参数与异常手工签收兜底",
+    desc: "维护免税提醒阈值、经营主体切换、快递 webhook 丢失时的手工确认签收（现 UI 缺失）。",
+    apis: ["admin.getConfig", "admin.setConfig", "admin.confirmPackageSigned", "admin.revokeDeviceSession"]
+  },
+
+  // ===== 2. READ-ONLY DASHBOARDS (8) =====
+  {
+    pillar: "board", freq: "daily", wired: true,
+    name: "本月 ¥10 万免税额度进度仪",
+    desc: "实时展示本月已确认销售额与 8 万提醒线 / 9.5 万硬刹车线距离，纯只读预警。",
+    apis: ["admin.overview (currentMonthSalesFen)"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: true,
+    name: "日终复式账本 0 误差对账状态",
+    desc: "查看每日 04:00 全账户复式账本核对结果（差额是否为 0 分），无操作按钮。",
+    apis: ["admin.overview (latestReconcileStatus)"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: true,
+    name: "当日履约管道与待发包裹汇总",
+    desc: "一览待派单、钩织中、盲审中、已封袋按织女分组待发件的数量与风险标（同城异款）。",
+    apis: ["admin.overview", "admin.listDoudianDispatchQueue"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: false,
+    name: "单号秒查履约卡片（无敏举证视图）",
+    desc: "输入抖店或小程序单号即刻查看制作阶段、匿名省份+工号与预计交期（现 UI 缺失）。",
+    apis: ["admin.lookupOrderFulfillmentCard"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: false,
+    name: "自动驾驶引擎心跳、波次日志与熔断状态",
+    desc: "查看本地电脑助手是否在线、30 分钟巡航结果、上次发件波次与是否触发熔断（现 UI 简略）。",
+    apis: ["admin.getCopilotStateSnapshot", "workstation /ws"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: true,
+    name: "开播安全库存与工时产能试算表",
+    desc: "查看各款按 5 天空闲工时、现货余货与免税上限算出的安全可售上限。",
+    apis: ["admin.liveSafeStockPlan"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: true,
+    name: "在岗织女池与审核员负荷总览",
+    desc: "查看直播池 / 小程序池 / 全国候补池人数及待处理工单数。",
+    apis: ["admin.overview", "admin.listCatalogStudioAssets"]
+  },
+  {
+    pillar: "board", freq: "daily", wired: false,
+    name: "云端 5 大定时任务与回调健康灯",
+    desc: "只读查看派单、5 分钟看门狗、日终核账、微信支付与快递100 回调状态。",
+    apis: ["cron.*", "webhook.wxpay", "webhook.kuaidi100"]
+  },
+
+  // ===== 3. ONE-CLICK / SCHEDULED AUTOMATIONS (11) =====
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "每 30 分钟静默进抖店新单 + 实时滤退单",
+    desc: "自动翻页抓取待发货与售后列表，未开工退单秒撤不派织女，已开工退单才抛红卡。",
+    apis: ["workstation.runOrdersAndStockCruise", "admin.commitDouyinCsv"]
+  },
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "15:30 5 重硬锁批量发件 + 自动回传运单",
+    desc: "发件前现扫实时退单，逐位织女 5 锁填单选短码地址、双快照提交并回传运单号。",
+    apis: ["workstation.executeDispatchWave", "admin.importDouyinLogistics"]
+  },
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "09:30 早盘自动同步揽收/签收 + 双笔运费对账",
+    desc: "抓取包裹中心真实揽收与签收时间，合算预扣+尾差两笔运费回填账本，超时自动建工单。",
+    apis: ["workstation.reconcileParcelsAndBills", "admin.reconcileDouyinShippingBills"]
+  },
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "开播安全库存一键算完直推抖店",
+    desc: "按免税刹车线与空闲工时算完安全库存后，直接同步改写抖店商品库存。",
+    apis: ["admin.liveSafeStockPlan", "workstation.runSafeStockCruise"]
+  },
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "应急双 CSV 一键预检 + 幂等入库",
+    desc: "上传订单表与退单表后一键跑完字段映射、零退单硬锁校验与幂等落库。",
+    apis: ["admin.previewDouyinCsv", "admin.commitDouyinCsv"]
+  },
+  {
+    pillar: "auto", freq: "periodic", wired: true,
+    name: "新品一键同步云端 + 小程序 + 抖店母版克隆草稿",
+    desc: "一份商品表单自动校验字节数与毛利，同步发布至云端数据库、小程序市集并克隆抖店草稿。",
+    apis: ["admin.publishUnifiedCatalogItem", "workstation.createProductFromTemplate"]
+  },
+  {
+    pillar: "auto", freq: "periodic", wired: true,
+    name: "每周一键导出江浙沪毛线 ERP 发货表",
+    desc: "自动汇总满 3 团已确认申领的织女，生成可直接发给毛线供应商的 CSV（含历史重下）。",
+    apis: ["admin.exportSupplierYarnCsv", "admin.redownloadSupplierYarnCsv"]
+  },
+  {
+    pillar: "auto", freq: "periodic", wired: true,
+    name: "每 14 天一键生成银行工资代发 CSV",
+    desc: "自动锁定本期可结清余额、服务端解密银行卡号，导出对公网银批量代发文件。",
+    apis: ["admin.exportBankPayoutCsv", "admin.redownloadBankPayoutCsv"]
+  },
+  {
+    pillar: "auto", freq: "periodic", wired: true,
+    name: "新织女抖店地址库一键打开弹窗并预填表单",
+    desc: "工作站自动跳转抖店地址库、点新建、填 7 位短码与收发货地址、清空售后备注，人只输短信码。",
+    apis: ["workstation.prepareWeaverAddressSync"]
+  },
+  {
+    pillar: "auto", freq: "periodic", wired: false,
+    name: "批量一键生成二维码包装袋贴纸码",
+    desc: "按批次号自动生成防伪二维码袋码 CSV 交付印刷厂，同步登记入库（现 UI 缺失）。",
+    apis: ["admin.generateBagStickers"]
+  },
+  {
+    pillar: "auto", freq: "daily", wired: true,
+    name: "云端 5 大无人值守后台定时任务",
+    desc: "自动派单、5 分钟看门狗与超时退单回收、日终 7 天结款与复式核账、周度治理与预警。",
+    apis: ["cron.dispatchTick", "cron.fiveMinuteWatchdog", "cron.dailySettleAndReconcile", "cron.dailyDueAndStockAlert", "cron.weeklyGovernance"]
+  }
+];
+
+const STATE = {
+  view: "map",
+  mapFilter: "all",
+  aPane: "a-board",
+  bPane: "b-inbox",
+  cHumanCat: "all",
+  apMode: "confirm",
+  selectedInboxId: "inc_1",
+  selectedRejectReason: "",
+  auditLogs: [
+    { t: "14:00", kind: "波次 ② 巡航", text: "扫描抖店待发货 4 单 + 售后 2 单：3 单自动入库，1 笔未开工退单已静默拦截，1 笔已开工退单转入人工把关。" },
+    { t: "11:20", kind: "云端派单", text: "cron.dispatchTick 自动将 3 个新包裹派给 WV-JZH-001 / WV-JZH-004，队首图解已就绪。" },
+    { t: "09:32", kind: "波次 ③ 对账", text: "同步昨日 19 笔真实揽收/签收，合算两笔运费 ¥114.80 回填账本，0 笔超时工单。" },
+    { t: "04:00", kind: "复式核账", text: "cron.dailySettleAndReconcile 完成 42 个织女账户校验，差额 0 分。" }
+  ],
+  humanTasks: [
+    {
+      id: "inc_1", cat: "qc", urgency: "高 · SLA 超时", badgeClass: "b-err",
+      kicker: "2h 超时审照终审", title: "包裹 pkg_rev_0812 · 天真宝宝 sasa（直绣「M」）",
+      sub: "江苏织女 ZJ26101 · 2 位审核员 2h 未判，升级运营终审 · 预计今日 15:30 赶发件波次",
+      photos: ["正面实拍：表情对称、直绣 M 清晰", "侧面实拍：底部收口圆润、无明显露棉"],
+      primaryLabel: "合格放行（进入 15:30 发件）", secondaryLabel: "退回重钩",
+      rejectChips: ["有明显线头", "尺寸偏小", "填充不够饱满", "直绣字母错位", "照片发糊重拍"],
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_2", cat: "aftersale", urgency: "高 · 已开工退单", badgeClass: "b-err",
+      kicker: "高危退单拦截", title: "抖店单 DY202612080019 · 买家申请退款（已开工 65%）",
+      sub: "纯毛线直绣「M」定制单，ZJ26101 正在钩第 14 圈；系统已自动拦停发件，请复制无敏举证去抖店协商。",
+      proof: "【定制进度说明】您好，您的手作挂件（纯毛线直绣 M）已由江苏手艺人（工号 ZJ26101）开始手工钩织，预计 12 月 10 日前发出。因属专属字母定制，烦请确认是否继续制作。",
+      primaryLabel: "复制无敏举证并标记已跟进", secondaryLabel: "同意拦截退单（转余货）",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_3", cat: "qc", urgency: "中 · 停滞换人", badgeClass: "b-warn",
+      kicker: "包裹改派", title: "包裹 pkg_hold_0109 · 快递连续 3 次未揽收（manual_hold）",
+      sub: "原织女 WV-JZH-006 临时请假，已自动停单；需一键换给下一位空闲织女并作废旧袋码 BAG-DEV-091。",
+      primaryLabel: "一键改派给空闲织女", secondaryLabel: "暂缓挂起",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_4", cat: "funnel", urgency: "中 · 新织女", badgeClass: "b-brand",
+      kicker: "实物小样终验", title: "候选织女 usr_hz_092 · 实物样件已签收（中通 ZT75890122）",
+      sub: "浙江杭州 · 作品集与试钩照已过 · 上门取件验证正常；验收通过即可发零押金签约邀请。",
+      primaryLabel: "实物合格，放行签约", secondaryLabel: "未达标，转入候补池",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_5", cat: "funnel", urgency: "中 · 新织女", badgeClass: "b-brand",
+      kicker: "寄新手包", title: "已签约新织女 ZJ26108 · 待寄开工套装（袋码 + 封条 + 卡片）",
+      sub: "收件地：江苏苏州昆山 · 填好运单号后织女端即同步在途物流。",
+      inputPlaceholder: "输入新手包快递单号（如 ZT7580098877）", inputDefault: "ZT7580098877",
+      primaryLabel: "录入单号并标记寄出", secondaryLabel: "稍后处理",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_6", cat: "funnel", urgency: "中 · 地址同步", badgeClass: "b-warn",
+      kicker: "新织女录址", title: "ZJ26108 抖店地址库待录入（需人工填短信验证码）",
+      sub: "点左侧按钮让工作站自动打开抖店地址库并填好短码与地址，你只需填短信码保存后点右侧确认。",
+      primaryLabel: "确认抖店已保存可用", secondaryLabel: "工作站自动预填表单",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_7", cat: "aftersale", urgency: "周期 · 财务核销", badgeClass: "b-warn",
+      kicker: "14 天工资核销", title: "结算批次 batch_20261201 · ¥6,842.00（14 位织女）待确认已汇出",
+      sub: "已导出对公网银代发 CSV；在银行完成打款后点此结清，系统自动写入不可变复式账本。",
+      primaryLabel: "银行已打款，确认结清", secondaryLabel: "重新下载打款 CSV",
+      done: false, doneText: ""
+    },
+    {
+      id: "inc_8", cat: "aftersale", urgency: "低 · 跨端工单", badgeClass: "b-muted",
+      kicker: "织女工单", title: "工单 tkt_204 · WV-JZH-003 反馈「二维码包装袋只剩 2 个」",
+      sub: "来自小程序织女端语音转文字工单（补齐 admin.listTickets / resolveTicket）。",
+      primaryLabel: "标记补发 20 个并结案", secondaryLabel: "稍后回访",
+      done: false, doneText: ""
+    }
+  ]
+};
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
+}
+
+function addAudit(kind, text) {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  STATE.auditLogs.unshift({ t: `${hh}:${mm}`, kind, text });
+  renderAll();
+}
+
+function setView(v) {
+  if (!["map", "a", "b", "c"].includes(v)) v = "map";
+  STATE.view = v;
+  document.querySelectorAll(".v-tab").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+  document.querySelectorAll(".variant-panel").forEach((p) => p.classList.toggle("active", p.id === `view-${v}`));
+  const url = new URL(location.href);
+  url.searchParams.set("v", v);
+  history.replaceState(null, "", url);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function renderMap() {
+  const wrap = document.getElementById("mapPillars");
+  const meta = [
+    { key: "human", cls: "h-human", title: "A. 必须人判断与操作（人工把关）", sub: "涉及审美判断、金钱出账、高危售后、人员准入与验证码，严禁全自动越权。" },
+    { key: "board", cls: "h-board", title: "B. 只查看不操作（纯只读看板）", sub: "只负责一眼看穿风险、水位、账本与单号进度，不混杂任何写库按钮。" },
+    { key: "auto", cls: "h-auto", title: "C. 帮人一键或定时自动化（引擎/批处理）", sub: "把多步重复操作收进 1 颗按钮或后台定时巡航，平时静默、出异常才抛给 A。" }
+  ];
+  wrap.innerHTML = meta.map((m) => {
+    const items = FEATURE_CATALOG.filter((f) => {
+      if (f.pillar !== m.key) return false;
+      if (STATE.mapFilter === "missing") return !f.wired;
+      if (STATE.mapFilter === "daily") return f.freq === "daily";
+      if (STATE.mapFilter === "periodic") return f.freq === "periodic";
+      return true;
+    });
+    return `<section class="pillar">
+      <div class="pillar-head ${m.cls}">
+        <div class="pillar-title-row">
+          <h2 class="pillar-title">${m.title}</h2>
+          <span class="badge b-muted tabular">${items.length} 项</span>
+        </div>
+        <p class="pillar-sub">${m.sub}</p>
+      </div>
+      <div class="pillar-list">
+        ${items.length ? items.map((f) => `
+          <div class="fn-item${f.wired ? "" : " is-missing"}">
+            <div class="fn-top">
+              <span class="fn-name">${f.name}</span>
+              <span class="badge ${f.wired ? "b-ok" : "b-brand"}">${f.wired ? "已有入口" : "后端已就绪 · 待补 UI"}</span>
+            </div>
+            <div class="fn-desc">${f.desc}</div>
+            <div class="fn-meta">
+              <span class="badge b-muted">${f.freq === "daily" ? "每日高频" : "周期 / 按需"}</span>
+              ${f.apis.map((a) => `<span class="api-code">${a}</span>`).join("")}
+            </div>
+          </div>
+        `).join("") : `<div class="fn-desc" style="padding:12px">当前筛选条件下无匹配项。</div>`}
+      </div>
+    </section>`;
+  }).join("");
+}
+
+function resolveTask(id, label) {
+  const t = STATE.humanTasks.find((x) => x.id === id);
+  if (!t || t.done) return;
+  t.done = true;
+  t.doneText = label;
+  addAudit("人工把关", `${t.kicker}：${t.title} → ${label}`);
+  showToast(`已处理：${label}`);
+  const next = STATE.humanTasks.find((x) => !x.done);
+  if (next) STATE.selectedInboxId = next.id;
+  renderAll();
+}
+
+function renderHumanRows(tasks) {
+  if (!tasks.length) return `<div class="row-item"><span class="row-sub">当前分类已全部清零。</span></div>`;
+  return tasks.map((t) => `
+    <div class="row-item${t.done ? " is-done" : ""}">
+      <div class="row-info">
+        <div class="row-title">
+          <span class="badge ${t.done ? "b-ok" : t.badgeClass}">${t.done ? "已处理" : t.kicker}</span>
+          <span>${t.title}</span>
+        </div>
+        <div class="row-sub">${t.done ? `处理结果：${t.doneText}` : t.sub}</div>
+      </div>
+      ${t.done ? "" : `<div class="row-actions">
+        <button class="btn btn-primary btn-sm" data-resolve="${t.id}" data-label="${t.primaryLabel}" type="button">${t.primaryLabel}</button>
+        <button class="btn btn-ghost btn-sm" data-secondary="${t.id}" type="button">${t.secondaryLabel}</button>
+      </div>`}
+    </div>
+  `).join("");
+}
+
+function renderDraftA() {
+  const open = STATE.humanTasks.filter((t) => !t.done);
+  document.getElementById("aPendingTotal").textContent = `${open.length} 项待处理`;
+  const counts = {
+    qc: open.filter((t) => t.cat === "qc").length,
+    funnel: open.filter((t) => t.cat === "funnel").length,
+    aftersale: open.filter((t) => t.cat === "aftersale").length
+  };
+  document.querySelectorAll("[data-cnt]").forEach((el) => {
+    const n = counts[el.dataset.cnt] || 0;
+    el.textContent = String(n);
+    el.classList.toggle("zero", n === 0);
+  });
+
+  document.getElementById("aAuditLogList").innerHTML = STATE.auditLogs.map((l) => `
+    <div class="row-item">
+      <div class="row-info">
+        <div class="row-title"><span class="badge b-brand tabular">${l.t}</span><span>${l.kind}</span></div>
+        <div class="row-sub">${l.text}</div>
+      </div>
+    </div>
+  `).join("");
+
+  document.getElementById("aQcList").innerHTML = renderHumanRows(STATE.humanTasks.filter((t) => t.cat === "qc"));
+  document.getElementById("aFunnelList").innerHTML = renderHumanRows(STATE.humanTasks.filter((t) => t.cat === "funnel"));
+  document.getElementById("aAftersaleList").innerHTML = renderHumanRows(STATE.humanTasks.filter((t) => t.cat === "aftersale" && t.id !== "inc_7"));
+  document.getElementById("aPayoutList").innerHTML = renderHumanRows(STATE.humanTasks.filter((t) => t.id === "inc_7"));
+}
+
+function renderDraftB() {
+  const open = STATE.humanTasks.filter((t) => !t.done);
+  document.getElementById("bRailCnt").textContent = String(open.length);
+  document.getElementById("bPendingBadge").textContent = open.length ? `${open.length} 项待人处理` : "今日已清零";
+  document.getElementById("bPendingBadge").className = `badge tabular ${open.length ? "b-warn" : "b-ok"}`;
+
+  const listEl = document.getElementById("bInboxRows");
+  listEl.innerHTML = STATE.humanTasks.map((t) => `
+    <button class="inbox-row${STATE.selectedInboxId === t.id ? " active" : ""}${t.done ? " resolved" : ""}" data-select-inbox="${t.id}" type="button">
+      <div class="inbox-row-top">
+        <span class="badge ${t.done ? "b-ok" : t.badgeClass}">${t.done ? "已完成" : t.urgency}</span>
+        <span style="font-size:11.5px;color:var(--ink-sub)">${t.kicker}</span>
+      </div>
+      <div class="inbox-row-title">${t.title}</div>
+      <div class="inbox-row-sub">${t.done ? t.doneText : t.sub.slice(0, 44)}…</div>
+    </button>
+  `).join("");
+
+  const cur = STATE.humanTasks.find((t) => t.id === STATE.selectedInboxId) || STATE.humanTasks[0];
+  const detailEl = document.getElementById("bDetailStage");
+  if (!cur) return;
+
+  const photosHtml = cur.photos ? `
+    <div class="photo-pair">
+      ${cur.photos.map((cap, idx) => `
+        <div class="photo-mock">
+          <span class="photo-tag">${idx === 0 ? "正面照" : "侧面照"}</span>
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#293B63" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+          <span style="font-size:12.5px;color:var(--brand-dark);font-weight:500;text-align:center">${cap}</span>
+        </div>
+      `).join("")}
+    </div>
+  ` : "";
+
+  const proofHtml = cur.proof ? `
+    <div style="background:var(--warn-soft);border:1px solid var(--warn-line);border-radius:12px;padding:12px 14px;font-size:13.5px;line-height:1.6;color:var(--ink)">
+      <div style="font-size:12px;font-weight:600;color:var(--warn);margin-bottom:4px">无敏举证话术（自动隐去织女姓名、地址与手机号）</div>
+      ${cur.proof}
+    </div>
+  ` : "";
+
+  const inputHtml = cur.inputPlaceholder ? `
+    <div class="field">
+      <label>快递运单号</label>
+      <input id="bKitTrack" value="${cur.inputDefault || ""}" placeholder="${cur.inputPlaceholder}" />
+    </div>
+  ` : "";
+
+  const chipsHtml = cur.rejectChips ? `
+    <div>
+      <div style="font-size:12.5px;font-weight:600;color:var(--ink-mid);margin-bottom:8px">若需退回重钩，点选问题部位标签（直接同步织女端）：</div>
+      <div class="chip-group">
+        ${cur.rejectChips.map((r) => `<button class="reason-chip${STATE.selectedRejectReason === r ? " selected" : ""}" data-chip="${r}" type="button">${r}</button>`).join("")}
+      </div>
+    </div>
+  ` : "";
+
+  detailEl.innerHTML = `
+    <div class="decision-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="role-chip role-human"><span class="dot"></span>人工把关</span>
+          <span class="badge ${cur.done ? "b-ok" : cur.badgeClass}">${cur.done ? "已处理" : cur.urgency}</span>
+        </div>
+        <span style="font-size:12px;color:var(--ink-sub)">编号 ${cur.id} · 仅需 1 次拍板</span>
+      </div>
+      <div>
+        <h2 style="margin:0 0 6px;font-size:20px;font-weight:600">${cur.title}</h2>
+        <p style="margin:0;font-size:14px;color:var(--ink-mid);line-height:1.55">${cur.sub}</p>
+      </div>
+      ${photosHtml}
+      ${proofHtml}
+      ${inputHtml}
+      ${chipsHtml}
+      ${cur.done
+        ? `<div class="badge b-ok" style="padding:10px 14px;font-size:14px">已处理完成：${cur.doneText}</div>`
+        : `<div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)">
+            <button class="btn btn-primary" data-resolve="${cur.id}" data-label="${cur.primaryLabel}" type="button">${cur.primaryLabel}</button>
+            <button class="btn btn-ghost" data-secondary="${cur.id}" type="button">${cur.secondaryLabel}</button>
+          </div>`
+      }
+    </div>
+  `;
+}
+
+function renderDraftC() {
+  const list = STATE.humanTasks.filter((t) => STATE.cHumanCat === "all" || t.cat === STATE.cHumanCat);
+  document.getElementById("cHumanList").innerHTML = renderHumanRows(list);
+}
+
+function renderAll() {
+  renderMap();
+  renderDraftA();
+  renderDraftB();
+  renderDraftC();
+}
+
+const DRAWERS = {
+  catalog: {
+    title: "上新工作室（人工定价 + 一键三端同步）",
+    html: `
+      <div class="field"><label>1. 选择图解（自动带入标准工时与毛线配方）</label>
+        <select><option>pat_sasa_01 · 天真宝宝 sasa 挂件（90 分钟）</option><option>pat_papa_01 · 天真宝宝 papa 挂件（110 分钟）</option></select>
+      </div>
+      <div class="field"><label>2. 商品标题（自动校验抖店 16–60 字节）</label>
+        <input value="原创手工钩织毛线sasa挂件包包挂饰" />
+      </div>
+      <div class="grid-2">
+        <div class="field"><label>3. 零售价（元）</label><input type="number" value="58" /></div>
+        <div class="field"><label>织女纯工价（元）</label><input type="number" value="28" /></div>
+      </div>
+      <div class="badge b-ok" style="padding:8px 12px">自动核算：毛线预留 ¥4.00 · 预估毛利 ¥20.00（34.5%）</div>
+      <button class="btn btn-primary" data-act="toast-dl" data-msg="已同步云端与小程序，并调用电脑助手存为抖店草稿" type="button">一键上架（云端 + 小程序 + 抖店草稿）</button>
+      <button class="btn btn-ghost" data-act="toast-dl" data-msg="已仅保存到云端与小程序市集" type="button">只存到云端与小程序</button>
+    `
+  },
+  csv: {
+    title: "应急双 CSV 导入（零退单强锁）",
+    html: `
+      <p style="margin:0;font-size:13.5px;color:var(--ink-mid);line-height:1.5">当本地自动驾驶助手未开启时，用于手工上传抖店订单表与退单表，自动防已退单误派。</p>
+      <div class="field"><label>① 抖店订单表 (.csv)</label><input type="file" accept=".csv" /></div>
+      <div class="field"><label>② 抖店退单表 (.csv)</label><input type="file" accept=".csv" /></div>
+      <label style="display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px"><input type="checkbox" /> 今日确认零退单（未传退单表时必勾）</label>
+      <button class="btn btn-primary" data-act="toast-dl" data-msg="双 CSV 预检通过：新增 2 单，0 退单冲突，已幂等落库" type="button">一键检查并导入</button>
+    `
+  },
+  people: {
+    title: "织女分池 / 审核员账号 / 3 锁删址",
+    html: `
+      <div class="row-item"><div class="row-info"><div class="row-title">审核员 rev_01（林敏）</div><div class="row-sub">启用中 · 今日已审 23 单 · 绑定防自审</div></div><span class="badge b-ok">正常</span></div>
+      <div class="row-item"><div class="row-info"><div class="row-title">审核员 rev_02（陈晓）</div><div class="row-sub">启用中 · 今日已审 18 单</div></div><span class="badge b-ok">正常</span></div>
+      <div class="row-item"><div class="row-info"><div class="row-title">WV-JZH-002 · 晋升直播核心池</div><div class="row-sub">累计 28 单 0 客诉</div></div><button class="btn btn-soft btn-sm" data-act="toast-dl" data-msg="已晋升 WV-JZH-002 至直播核心池" type="button">晋升</button></div>
+      <div class="row-item"><div class="row-info"><div class="row-title">WV-JZH-009 · 退库删址 3 锁预检</div><div class="row-sub">0 在途 · 0 待发 · 账本结清</div></div><button class="btn btn-err btn-sm" data-act="toast-dl" data-msg="3 把安全锁全绿，允许删除旧地址" type="button">预检放行</button></div>
+    `
+  },
+  masterdata: {
+    title: "主数据建档 / 袋码生成 / 系统配置",
+    html: `
+      <div class="row-item"><div class="row-info"><div class="row-title">线材与图解主数据</div><div class="row-sub">维护 12 色线材克重、图解模块与款式 BOM（upsertYarn / upsertPattern / upsertStyle）</div></div><button class="btn btn-ghost btn-sm" data-act="toast-dl" data-msg="已打开线材与图解主数据表" type="button">编辑</button></div>
+      <div class="row-item"><div class="row-info"><div class="row-title">批量生成二维码袋码</div><div class="row-sub">每批 500 枚，导出印刷 CSV 并写库</div></div><button class="btn btn-soft btn-sm" data-act="gen-stickers" type="button">生成 500 枚</button></div>
+      <div class="field"><label>免税提醒线（元）</label><input type="number" value="80000" /></div>
+      <div class="field"><label>免税硬刹车线（元）</label><input type="number" value="95000" /></div>
+      <button class="btn btn-primary" data-act="toast-dl" data-msg="系统配置已保存到 CloudBase config 集合" type="button">保存系统配置</button>
+    `
+  }
+};
+
+function openDrawer(key) {
+  const d = DRAWERS[key];
+  if (!d) return;
+  document.getElementById("drawerTitle").textContent = d.title;
+  document.getElementById("drawerBody").innerHTML = d.html;
+  document.getElementById("toolDrawer").classList.add("open");
+}
+
+function closeDrawer() {
+  document.getElementById("toolDrawer").classList.remove("open");
+}
+
+document.addEventListener("click", (e) => {
+  const vTab = e.target.closest("[data-view], [data-jump-view]");
+  if (vTab) { setView(vTab.dataset.view || vTab.dataset.jumpView); return; }
+
+  const mFilter = e.target.closest("[data-map-filter]");
+  if (mFilter) {
+    STATE.mapFilter = mFilter.dataset.mapFilter;
+    document.querySelectorAll("[data-map-filter]").forEach((b) => b.classList.toggle("active", b === mFilter));
+    renderMap();
+    return;
+  }
+
+  const aNav = e.target.closest("[data-a-pane]");
+  if (aNav) {
+    STATE.aPane = aNav.dataset.aPane;
+    document.querySelectorAll("[data-a-pane]").forEach((b) => b.classList.toggle("active", b === aNav));
+    document.querySelectorAll(".a-pane").forEach((p) => p.classList.toggle("active", p.id === STATE.aPane));
+    return;
+  }
+
+  const bNav = e.target.closest("[data-b-pane]");
+  if (bNav) {
+    STATE.bPane = bNav.dataset.bPane;
+    document.querySelectorAll("[data-b-pane]").forEach((b) => b.classList.toggle("active", b === bNav));
+    document.querySelectorAll(".b-pane").forEach((p) => p.classList.toggle("active", p.id === STATE.bPane));
+    return;
+  }
+
+  const apBtn = e.target.closest("[data-ap-mode]");
+  if (apBtn) {
+    STATE.apMode = apBtn.dataset.apMode;
+    document.querySelectorAll("[data-ap-mode]").forEach((b) => b.classList.toggle("active", b === apBtn));
+    showToast(`自动驾驶已切换为「${apBtn.textContent}」模式`);
+    return;
+  }
+
+  const inboxSel = e.target.closest("[data-select-inbox]");
+  if (inboxSel) {
+    STATE.selectedInboxId = inboxSel.dataset.selectInbox;
+    STATE.selectedRejectReason = "";
+    renderDraftB();
+    return;
+  }
+
+  const chip = e.target.closest("[data-chip]");
+  if (chip) {
+    STATE.selectedRejectReason = STATE.selectedRejectReason === chip.dataset.chip ? "" : chip.dataset.chip;
+    renderDraftB();
+    return;
+  }
+
+  const cCat = e.target.closest("[data-c-cat]");
+  if (cCat) {
+    STATE.cHumanCat = cCat.dataset.cCat;
+    document.querySelectorAll("[data-c-cat]").forEach((b) => b.classList.toggle("active", b === cCat));
+    renderDraftC();
+    return;
+  }
+
+  const drawerBtn = e.target.closest("[data-open-drawer]");
+  if (drawerBtn) { openDrawer(drawerBtn.dataset.openDrawer); return; }
+
+  if (e.target.id === "btnCloseDrawer" || e.target.id === "toolDrawer") { closeDrawer(); return; }
+
+  const resBtn = e.target.closest("[data-resolve]");
+  if (resBtn) { resolveTask(resBtn.dataset.resolve, resBtn.dataset.label); return; }
+
+  const secBtn = e.target.closest("[data-secondary]");
+  if (secBtn) {
+    const t = STATE.humanTasks.find((x) => x.id === secBtn.dataset.secondary);
+    if (!t) return;
+    if (t.rejectChips && !STATE.selectedRejectReason && STATE.view === "b") {
+      showToast("请先点选至少 1 个问题部位标签，再点击退回重钩");
+      return;
+    }
+    if (t.id === "inc_6") {
+      showToast("已唤起工作站：正在抖店地址库自动填好 ZJ26108 表单，请填入短信码后保存");
+      return;
+    }
+    if (t.id === "inc_7") {
+      showToast("正在重新下载 batch_20261201 对公网银打款 CSV");
+      return;
+    }
+    const lbl = STATE.selectedRejectReason ? `${t.secondaryLabel}（${STATE.selectedRejectReason}）` : t.secondaryLabel;
+    resolveTask(t.id, lbl);
+    return;
+  }
+
+  const actBtn = e.target.closest("[data-act]");
+  if (actBtn) {
+    const act = actBtn.dataset.act;
+    if (act === "auto-sync-orders") {
+      addAudit("波次 ② 巡航", "手动触发完成：拉取 2 笔新单入库，实时拦截 1 笔未开工退单。");
+      showToast("新单与退单已同步完成（已拦截 1 笔未开工退单）");
+    } else if (act === "auto-dispatch-wave") {
+      addAudit("波次 ③ 发件", "15:30 5 锁发件波次已启动：实时扫退单全绿，5 位织女 12 包已填单等待确认。");
+      showToast("已启动 5 锁批量发件（12 包），零退单冲突");
+    } else if (act === "auto-reconcile") {
+      addAudit("波次 ① 对账", "补跑完成：最新 6 笔揽收与运费账单已回填账本，0 误差。");
+      showToast("揽收时间与双笔运费已同步到账本");
+    } else if (act === "calc-push-stock") {
+      addAudit("波次 ④ 库存", "安全库存重算完成（sasa 28 / papa 10），已一键推送至抖店商品库存。");
+      showToast("安全库存已重算并推送到抖店");
+    } else if (act === "gen-stickers") {
+      addAudit("批量袋码", "已生成 500 枚二维码包装袋贴纸（BAG-2026-1001..1500）并导出 CSV。");
+      showToast("已生成 500 枚二维码袋码并开始下载");
+    } else if (act === "lookup") {
+      showToast("已查询最新履约状态：已开工钩织中（江苏 · ZJ26101）");
+    } else if (act === "copy-proof") {
+      showToast("已复制无敏举证话术，可直接粘贴到抖店售后沟通");
+    } else if (act === "toast-dl") {
+      showToast(actBtn.dataset.msg || "操作完成");
+    }
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { closeDrawer(); return; }
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+  if (e.key === "0") setView("map");
+  if (e.key === "1") setView("a");
+  if (e.key === "2") setView("b");
+  if (e.key === "3") setView("c");
+});
+
+const initView = new URLSearchParams(location.search).get("v");
+renderAll();
+setView(initView || "map");
+</script>
+</body>
+</html>

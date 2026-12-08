@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-/**
- * Guard against accidentally connecting to the legacy "小棉鸭" production environment.
- * Mirrors docs/07 §1.2 (3 mandatory checks: envId, appid, @ldrw/* scope).
- */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

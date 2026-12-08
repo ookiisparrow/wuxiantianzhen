@@ -7,3 +7,5 @@ export * from "./schemas.ts";
 export * from "./regions.ts";
 export * from "./capacity.ts";
 export * from "./patternComposer.ts";
+export * from "./shippingSchedule.ts";
+export * from "./channelPort.ts";

@@ -1,31 +1,35 @@
 <view class="mall-page">
   <view class="card hero-card">
     <view class="hero-title">无限天真 · 想让世界好一点点</view>
-    <view class="hero-sub">云端手作工坊 · 每一件摆件/挂件背后都是一位从容创作的手艺人</view>
+    <view class="muted-note hero-sub">云端手作工坊 · 每一件摆件/挂件背后都是一位从容创作的手艺人</view>
   </view>
 
   <view class="tabs">
-    <view
-      class="tab-item {{tab === 'made_to_order' ? 'tab-active' : ''}}"
-      data-tab="made_to_order"
-      bindtap="onSwitchTab"
-    >手艺人现钩（3–5天发）</view>
-    <view
-      class="tab-item {{tab === 'ready_stock' ? 'tab-active' : ''}}"
-      data-tab="ready_stock"
-      bindtap="onSwitchTab"
-    >48小时闪发余货专区</view>
+    <view class="tab-item {{tab === 'made_to_order' ? 'tab-active' : ''}}" data-tab="made_to_order" bindtap="onSwitchTab">
+      手艺人现钩（3–5天发）
+    </view>
+    <view class="tab-item {{tab === 'ready_stock' ? 'tab-active' : ''}}" data-tab="ready_stock" bindtap="onSwitchTab">
+      48小时闪发余货专区
+    </view>
+  </view>
+
+  <view wx:if="{{loadError}}" class="card err-card">
+    <view class="err-msg">{{loadError}}</view>
+    <view class="btn-primary retry-btn" bindtap="onRetryLoad">重试</view>
+  </view>
+
+  <view wx:if="{{loading && visibleProducts.length === 0}}" class="card empty-card">
+    <text class="empty-txt">正在加载手作款式…</text>
   </view>
 
   <block wx:for="{{visibleProducts}}" wx:key="_id">
-    <view class="card prod-card">
-      <view class="prod-header">
+    <view class="card">
+      <view class="flex-between prod-header">
         <text class="prod-name">{{item.title || item.skuCode}}</text>
         <text wx:if="{{item.saleType === 'ready_stock'}}" class="pill-fast">现货 48 小时内发出</text>
         <text wx:else class="pill-craft">下单后 3–5 天内发出</text>
       </view>
-
-      <view class="prod-footer">
+      <view class="flex-between">
         <view>
           <text class="prod-price">¥{{item.priceYuan}}</text>
           <text class="prod-cap"> · {{item.capacityLabel}}</text>
@@ -39,4 +43,8 @@
       </view>
     </view>
   </block>
+
+  <view wx:if="{{!loading && !loadError && visibleProducts.length === 0}}" class="card empty-card">
+    <text class="empty-txt">当前专区暂无在售款式，可切换另一专区看看</text>
+  </view>
 </view>

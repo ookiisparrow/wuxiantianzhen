@@ -1,0 +1,140 @@
+import {
+  AppError, COLLECTIONS, ERROR_CODES,
+  type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
+  type ProductDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc,
+} from "@wxtz/shared";
+import { pickDefaultAddress } from "../../kit/address.ts";
+import { evaluateStyleSellabilityBatch } from "../../kit/capacity.ts";
+import { getManyByIds } from "../../kit/db.ts";
+import { allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalString, requireString } from "../../kit/parse.ts";
+import { releaseStockReservationForOrderOrPackage } from "../../kit/stockLock.ts";
+import * as mall from "../../services/buyerMall.ts";
+import { confirmPackageSigned } from "../../services/fulfillment.ts";
+import { subscribeProductRestockReminder } from "../../services/governance.ts";
+import { requireMiniProgramUser } from "./guards.ts";
+import { getConfigInt, getConfigString, handleTicketList, handleTicketSubmit, upsertUserAddress } from "./helpers.ts";
+import type { RouteContext, RouteHandler, RouteMap } from "./types.ts";
+
+const withBuyer = (fn: (rc: RouteContext, p: Record<string, unknown>, u: UserDoc) => Promise<unknown>): RouteHandler =>
+  async (rc, p) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-buyer"));
+
+export const routes: RouteMap = {
+  "buyer.listCatalog": async ({ ctx, now }, p) => {
+    const includeSellability = optionalBoolean(p.includeSellability, "includeSellability") ?? false;
+    const [products, stocks] = await Promise.all([
+      ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true }, undefined, { limit: 200 }),
+      ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }, undefined, { limit: 500 }),
+    ]);
+    products.sort((a, b) => a.sortOrder - b.sortOrder);
+    const readyStockBySku: Record<string, number> = {};
+    for (const s of stocks) readyStockBySku[s.skuCode] = (readyStockBySku[s.skuCode] ?? 0) + s.availableQty;
+    if (!includeSellability) return { products, readyStockBySku };
+
+    const buyer = ctx.openid && ctx.app === "mp-buyer" ? await requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : null;
+    const skuCodes = Array.from(new Set(products.map((prod) => prod.skuCode).filter(Boolean)));
+    const [styleMap, weavers, inFlightPkgs, enrollments, mpHorizonDays] = await Promise.all([
+      getManyByIds<StyleDoc>(ctx.db, COLLECTIONS.STYLES, skuCodes),
+      ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+        status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
+      }),
+      ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
+      getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
+    ]);
+    const batch = evaluateStyleSellabilityBatch({
+      products, styleMap, weavers, inFlightPkgs, stocks, enrollments, buyerUserId: buyer?._id, qty: 1, horizonDays: mpHorizonDays, nowUtcMs: now,
+    });
+    const sellabilityByProductId = Object.fromEntries(
+      Object.entries(batch).map(([id, r]) => [id, { sellable: r.sellable, availableReadyUnits: r.availableReadyUnits, ...(r.reason ? { reason: r.reason } : {}) }]),
+    );
+    return { products, readyStockBySku, sellabilityByProductId };
+  },
+
+  "buyer.saveAddress": withBuyer(async ({ ctx, now }, p, u) =>
+    (await upsertUserAddress(ctx.db, { ownerUserId: u._id, type: "buyer_recv", payload: p, nowUtcMs: now })).address,
+  ),
+
+  "buyer.checkSellability": async ({ ctx, now }, p) => {
+    const [u, mpHorizonDays] = await Promise.all([
+      ctx.openid && ctx.app ? requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : Promise.resolve(null),
+      getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
+    ]);
+    return mall.checkProductSellability(ctx.db, {
+      productId: requireString(p.productId, "productId", 80),
+      buyerUserId: u?._id,
+      qty: optionalBoundedInt(p.qty, "qty", 1, 20) ?? 1,
+      mpHorizonDays,
+      nowUtcMs: now,
+    });
+  },
+
+  "buyer.createOrder": withBuyer(async ({ ctx, now }, p, u) => {
+    const productId = requireString(p.productId, "productId", 80);
+    const receiverAddrId = requireString(p.receiverAddrId, "receiverAddrId", 80);
+    const qty = optionalBoundedInt(p.qty, "qty", 1, 20) ?? 1;
+    const referrerCreatorId = optionalString(p.referrerCreatorId, "referrerCreatorId", 64);
+    if (referrerCreatorId && referrerCreatorId === u._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "不能填写本人作为推荐人");
+
+    const [cfgMchId, legalEntityId, mpHorizonDays] = await Promise.all([
+      getConfigString(ctx.db, "payment", "mchId", ctx.wxpayMchId),
+      getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId),
+      getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
+    ]);
+    const res = await mall.createMpBuyerOrder(ctx.db, {
+      buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId, legalEntityId,
+      mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now,
+    });
+    try {
+      const prepay = await ctx.ports.payment.createJsapiPrepay({
+        mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: ctx.openid!,
+        amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso,
+      });
+      return { ...res, prepay };
+    } catch (prepayErr: unknown) {
+      await Promise.allSettled([
+        releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }),
+        ctx.db.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now })),
+        ctx.db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
+      ]);
+      throw prepayErr;
+    }
+  }),
+
+  "buyer.listOrders": withBuyer(async ({ ctx }, p, u) => {
+    const [orders, buyerAddrs] = await Promise.all([
+      mall.listBuyerOrders(ctx.db, u._id, optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50),
+      ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: u._id, type: "buyer_recv" }, undefined, { limit: 20 }),
+    ]);
+    return { orders, defaultAddress: pickDefaultAddress(buyerAddrs) };
+  }),
+
+  "buyer.confirmReceipt": withBuyer(async ({ ctx, now }, p, u) => {
+    const packageId = requireString(p.packageId, "packageId", 80);
+    const pkg = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+    if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
+    let owns = pkg.buyerUserId === u._id;
+    if (!owns && pkg.orderIds.length > 0) {
+      owns = Array.from((await getManyByIds<OrderDoc>(ctx.db, COLLECTIONS.ORDERS, pkg.orderIds)).values()).some((o) => o.buyerUserId === u._id);
+    }
+    if (!owns) throw new AppError(ERROR_CODES.FORBIDDEN, "无权确认他人订单收货");
+    return confirmPackageSigned(ctx.db, { packageId, operatorId: u._id, now });
+  }),
+
+  "buyer.requestRefund": withBuyer(({ ctx, now }, p, u) =>
+    mall.requestMpBuyerRefund(ctx.db, {
+      orderId: requireString(p.orderId, "orderId", 80),
+      buyerUserId: u._id,
+      reason: allowEmptyString(p.reason, "reason", "", 500),
+      trigger: optionalEnum(p.trigger, "trigger", ["buyer_pre_dispatch", "buyer_in_making", "buyer_return_7d", "quality_defect", "logistics_loss"] as const),
+      paymentPort: ctx.ports.payment,
+      nowUtcMs: now,
+    }),
+  ),
+
+  "buyer.subscribeRestock": withBuyer(({ ctx, now }, p, u) =>
+    subscribeProductRestockReminder(ctx.db, { userId: u._id, productId: requireString(p.productId, "productId", 80), nowUtcMs: now }),
+  ),
+
+  "buyer.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "buyer", "after_sale"),
+  "buyer.myTickets": (rc, p) => handleTicketList(rc, p, "buyer"),
+};

@@ -36,7 +36,6 @@ export const REVIEW_REJECT_PART_TAGS = [
 ] as const;
 export type ReviewRejectPartTag = (typeof REVIEW_REJECT_PART_TAGS)[number];
 
-// 1) users — _id MUST be internal usr_<ulid>, NEVER openid
 export interface UserDoc {
   _id: string;
   buyerOpenid?: string;
@@ -57,7 +56,6 @@ export interface UserDoc {
   bankCardLast4?: string;
   bankCardEncrypted?: string;
 
-  // Weaver fields
   weaverNo?: string;
   regionCode?: RegionCode;
   poolTier?: SilentPoolTier;
@@ -73,18 +71,22 @@ export interface UserDoc {
   acceptsTrial: boolean;
   restDays: string[];
   dailyCapacityMin: number;
-  speedFactor: number; // default 1.0, range [0.6, 1.3]
+  speedFactor: number;
   stockQuota: Record<string, number>;
   savedYarnDraft?: Record<string, number>;
   creditScore: number;
   consecutiveTimeouts: number;
   pauseUntil?: number;
+  penaltyPauseUntil?: number;
+  exitStatus?: "active" | "exiting" | "exited";
   doudianShopId?: string;
   doudianAddressAlias?: string;
+  fallbackCarrierTag?: string;
+  blockedCarriers?: string[];
+  carrierNoShowCounts?: Record<string, number>;
   doudianAddrSyncState?: DoudianAddrSyncState;
   defaultSendAddrId?: string;
 
-  // Reserved seams
   orgId?: string;
   creatorLevel?: number;
 
@@ -92,7 +94,6 @@ export interface UserDoc {
   updatedAt: number;
 }
 
-// 2) addresses — cloud-function-only access
 export interface AddressDoc {
   _id: string;
   ownerUserId: string;
@@ -108,9 +109,8 @@ export interface AddressDoc {
   updatedAt: number;
 }
 
-// 3) recruitFunnel — finalized zero-deposit funnel + silent pool + supply-demand capacity gate
 export interface RecruitFunnelDoc {
-  _id: string; // funnel_${userId}
+  _id: string;
   userId: string;
   stage: RecruitFunnelStage;
   silentPool?: SilentPoolTier;
@@ -119,6 +119,8 @@ export interface RecruitFunnelDoc {
   quizAttempts: number;
   portfolioAttempts: number;
   portfolioReviewId?: string;
+  portfolioRejected?: boolean;
+  portfolioRejectReason?: string;
   examSampleCode?: string;
   trialAttempts: number;
   trialReviewId?: string;
@@ -128,6 +130,7 @@ export interface RecruitFunnelDoc {
   sampleTrackingNo?: string;
   samplePickupWindow?: string;
   samplePickupTaskId?: string;
+  samplePickupOrderId?: string;
   samplePickupCode?: string;
   sampleShippedAt?: number;
   sampleReceivedAt?: number;
@@ -142,7 +145,7 @@ export interface RecruitFunnelDoc {
   starterKitShippedAt?: number;
   starterKitReceivedAt?: number;
   exitedAt?: number;
-  // Historical pilot compatibility fields (deposit abolished 2026-11-27)
+  cycleNo?: number;
   depositStatus?: "unpaid" | "paid" | "refunded" | "abolished";
   depositAmountFen?: Fen;
   depositRefId?: string;
@@ -152,13 +155,13 @@ export interface RecruitFunnelDoc {
   updatedAt: number;
 }
 
-// 4) reviewers — platform-assigned reviewer accounts
 export interface ReviewerAccountDoc {
-  _id: string; // revacc_${username}
+  _id: string;
   username: string;
   displayName: string;
-  passwordHash: string; // scrypt$<saltHex>$<hashHex>
+  passwordHash: string;
   status: "active" | "disabled";
+  tokenVersion?: number;
   boundUserId?: string;
   todayCount: number;
   todayDate: string;
@@ -170,9 +173,8 @@ export interface ReviewerAccountDoc {
   updatedAt: number;
 }
 
-// 5) styles — BOM + Craft-KOL seams
 export interface StyleDoc {
-  _id: string; // skuCode
+  _id: string;
   name: string;
   riskClass: "core" | "trial";
   standardMin: number;
@@ -181,10 +183,9 @@ export interface StyleDoc {
   wasteRateBp: number;
   extraAccessoryCostFen: Fen;
   materialCostFen: Fen;
-  yarnPoolAccrualFen: Fen; // >= materialCostFen, baked into product price
-  craftFeeFen: Fen; // pure labor fee
+  yarnPoolAccrualFen: Fen;
+  craftFeeFen: Fen;
   weaverShipShareFen: Fen;
-  // Craft-KOL & copyright seams
   ownerType: "platform" | "creator";
   creatorUserId?: string;
   tutorialVideoUrl?: string;
@@ -199,7 +200,6 @@ export interface StyleDoc {
   status: "draft" | "active" | "archived";
 }
 
-// 6) products
 export interface ProductDoc {
   _id: string;
   skuCode: string;
@@ -215,7 +215,6 @@ export interface ProductDoc {
   updatedAt: number;
 }
 
-// 7) patterns & patternModules (composable Lego pattern blocks)
 export interface PatternStep {
   rowNo: number;
   text: string;
@@ -225,7 +224,7 @@ export interface PatternStep {
 }
 
 export interface PatternModuleDoc {
-  _id: string; // mod_<code>
+  _id: string;
   name: string;
   category: "body" | "head" | "outfit" | "accessory" | "joint";
   standardMin: number;
@@ -253,9 +252,8 @@ export interface PatternDoc {
   updatedAt: number;
 }
 
-// 8) weaverStock — ready stock with atomic 15-min reservation lock
 export interface WeaverStockDoc {
-  _id: string; // stock_${weaverId}_${skuCode}
+  _id: string;
   weaverId: string;
   skuCode: string;
   availableQty: number;
@@ -279,7 +277,6 @@ export interface WeaverStockDoc {
   updatedAt: number;
 }
 
-// 9) orders
 export interface OrderDoc {
   _id: string;
   channel: OrderChannel;
@@ -287,7 +284,7 @@ export interface OrderDoc {
   doudianShopId?: string;
   externalOrderId?: string;
   buyerUserId?: string;
-  referrerCreatorId?: string; // Craft-KOL traffic attribution seam
+  referrerCreatorId?: string;
   receiverAddrId?: string;
   productId?: string;
   skuCode: string;
@@ -295,6 +292,7 @@ export interface OrderDoc {
   totalPaidFen: Fen;
   buyerShipFeeFen: Fen;
   paymentId?: string;
+  reservedStockDocId?: string;
   status: "unpaid" | "paid" | "fulfilled" | "refunding" | "refunded" | "closed";
   paidAt?: number;
   createdAt: number;
@@ -314,7 +312,6 @@ export interface PackageItemSnapshot {
   saleType: "made_to_order" | "ready_stock";
 }
 
-// 10) orderPackages
 export interface OrderPackageDoc {
   _id: string;
   channel: OrderChannel;
@@ -333,11 +330,18 @@ export interface OrderPackageDoc {
   assignedWeaverId?: string;
   queueSeq?: number;
   isReadyStockReuse: boolean;
+  reservedStockDocId?: string;
   attemptCount: number;
   lastManualResetAttempt?: number;
   reviewMode: "required" | "sampled" | "skip";
   bagQrCode?: string;
   dispatchableAt: number;
+  promisedShipDeadlineAt?: number;
+  doudianRiskTags?: string[];
+  buyerNote?: string;
+  regionProtectUntilAt?: number;
+  earlyRefundPendingAt?: number;
+  syncedDoudianFlagColor?: "none" | "yellow" | "red" | "green";
   acceptedAt?: number;
   lastProgressAt?: number;
   stallPromptedAt?: number;
@@ -350,17 +354,15 @@ export interface OrderPackageDoc {
   updatedAt: number;
 }
 
-// 11) externalOrderIndex
 export interface ExternalOrderIndexDoc {
-  _id: string; // ${channel}:${externalOrderId}
+  _id: string;
   orderId: string;
   packageId: string;
   createdAt: number;
 }
 
-// 12) dispatchOffers
 export interface DispatchOfferDoc {
-  _id: string; // offer_${packageId}_${attemptNo}
+  _id: string;
   packageId: string;
   attemptNo: number;
   weaverId: string;
@@ -374,7 +376,6 @@ export interface DispatchOfferDoc {
   version: number;
 }
 
-// 13) photoReviews
 export interface PhotoReviewDoc {
   _id: string;
   scene: "shipment_qc" | "funnel_portfolio" | "funnel_trial";
@@ -402,14 +403,16 @@ export interface PhotoReviewDoc {
   rejectPartTags?: string[];
   rejectReason?: string;
   finalDecisionBy?: string;
+  claimedBy?: string;
+  claimedAt?: number;
+  claimExpireAt?: number;
   version: number;
   createdAt: number;
   decidedAt?: number;
 }
 
-// 14) reviewDecisions
 export interface ReviewDecisionDoc {
-  _id: string; // dec_${reviewId}_${reviewerId}
+  _id: string;
   reviewId: string;
   reviewerId: string;
   reviewerName: string;
@@ -420,9 +423,8 @@ export interface ReviewDecisionDoc {
   createdAt: number;
 }
 
-// 15) shipments
 export interface ShipmentDoc {
-  _id: string; // ship_${packageId}
+  _id: string;
   packageId: string;
   fulfillMode: "douyin_online" | "douyin_erp" | "kuaidi100_pickup" | "weaver_self_ship";
   hubId?: string;
@@ -436,6 +438,17 @@ export interface ShipmentDoc {
   pickupCode?: string;
   carrierCode?: string;
   trackingNo?: string;
+  courierName?: string;
+  courierPhone?: string;
+  stationPhone?: string;
+  expectedPickupText?: string;
+  dispatchEligibleAt?: number;
+  preferJdUrgentRelay?: boolean;
+  reshipRequestedAt?: number;
+  reshipReason?: string;
+  autoReshipCount?: number;
+  excludedCarriers?: string[];
+  doudianFlagColor?: "none" | "yellow" | "red" | "green";
   pickedUpAt?: number;
   labelVerifiedAt?: number;
   anomalyTypes?: string[];
@@ -443,17 +456,19 @@ export interface ShipmentDoc {
   selfShipReimbFen?: Fen;
   insuredFeeFen?: Fen;
   pickupRetryCount: number;
+  pickupSchedulingLockAt?: number;
+  reconciledBillKeys?: string[];
   wxShippingUploadedAt?: number;
   wxShippingSyncStatus?: "pending" | "uploaded" | "skipped" | "failed";
   wxShippingLastError?: string;
+  wxShippingRetryCount?: number;
   status: ShipmentStatus;
   version: number;
   updatedAt: number;
 }
 
-// 16) payments
 export interface PaymentDoc {
-  _id: string; // pay_${orderId}
+  _id: string;
   orderId: string;
   buyerUserId: string;
   legalEntityId?: string;
@@ -467,9 +482,8 @@ export interface PaymentDoc {
   rawNotifyAt?: number;
 }
 
-// 17) refunds
 export interface RefundDoc {
-  _id: string; // ref_${orderId}_${seq}
+  _id: string;
   orderId: string;
   packageId: string;
   channel: OrderChannel;
@@ -481,14 +495,12 @@ export interface RefundDoc {
   status: RefundStatus;
   operatorId?: string;
   reason: string;
-  // Platform return station two-stage payout (Douyin 7-day no-reason return)
   returnStationStatus?: "received_at_station" | "resold" | "scrapped";
   returnAdvanceFen?: Fen;
   returnBalanceFen?: Fen;
   resaleOrderId?: string;
   resalePriceFen?: Fen;
   resoldAt?: number;
-  // Courier loss claim tracking after immediate weaver payout
   courierClaimStatus?: "pending" | "claimed" | "written_off";
   courierClaimedFen?: Fen;
   courierClaimRefNo?: string;
@@ -498,7 +510,6 @@ export interface RefundDoc {
   completedAt?: number;
 }
 
-// 18) tickets
 export interface TicketDoc {
   _id: string;
   userId: string;
@@ -515,9 +526,8 @@ export interface TicketDoc {
   updatedAt: number;
 }
 
-// 19) yarnCatalog
 export interface YarnCatalogDoc {
-  _id: string; // yarnCode
+  _id: string;
   name: string;
   brand: string;
   itemType: "yarn" | "accessory_kit" | "material_pack";
@@ -531,9 +541,8 @@ export interface YarnCatalogDoc {
   status: "active" | "out_of_stock" | "archived";
 }
 
-// 20) yarnClaims
 export interface YarnClaimDoc {
-  _id: string; // claim_${weaverId}_${weekKey}
+  _id: string;
   weaverId: string;
   weekKey: string;
   sendAddrId: string;
@@ -556,9 +565,8 @@ export interface YarnClaimDoc {
   createdAt: number;
 }
 
-// 21) bagStickers
 export interface BagStickerDoc {
-  _id: string; // stk_<code>
+  _id: string;
   code: string;
   weaverId: string;
   batchId: string;
@@ -568,7 +576,6 @@ export interface BagStickerDoc {
   version: number;
 }
 
-// 22) ledgerAccounts
 export const LEDGER_ACCOUNT_CODES = {
   ASSET_WXPAY_CASH: "ASSET_WXPAY_CASH",
   ASSET_DOUYIN_AR: "ASSET_DOUYIN_AR",
@@ -598,14 +605,13 @@ export interface LedgerAccountDoc {
 
 export interface LedgerLine {
   accountCode: LedgerAccountCode;
-  subAccountId?: string; // e.g., weaverId for LIAB_YARN_POOL / LIAB_WEAVER_PAYABLE / LIAB_WEAVER_DEPOSIT
+  subAccountId?: string;
   debitFen: Fen;
   creditFen: Fen;
 }
 
-// 23) ledgerEntries — immutable double-entry fact table
 export interface LedgerEntryDoc {
-  _id: string; // deterministic idempotency key
+  _id: string;
   eventType:
     | "mp_pay"
     | "pay_fee"
@@ -625,15 +631,15 @@ export interface LedgerEntryDoc {
   bizId: string;
   legalEntityId?: string;
   payeeId?: string;
+  subAccountIds?: string[];
   settlementBatchId?: string;
   lines: LedgerLine[];
   memo: string;
   createdAt: number;
 }
 
-// 24) weaverAccounts — atomic balance concurrency gatekeeper
 export interface WeaverAccountDoc {
-  _id: string; // acc_${userId}
+  _id: string;
   userId: string;
   yarnPoolBalanceFen: Fen;
   payableBalanceFen: Fen;
@@ -642,9 +648,8 @@ export interface WeaverAccountDoc {
   updatedAt: number;
 }
 
-// 25) styleEnrollments — Craft-KOL special-material limited enrollment seam
 export interface StyleEnrollmentDoc {
-  _id: string; // enroll_${skuCode}_${weaverId}
+  _id: string;
   skuCode: string;
   weaverId: string;
   creatorUserId: string;
@@ -654,7 +659,33 @@ export interface StyleEnrollmentDoc {
   createdAt: number;
 }
 
-// System collections
+export interface SettlementBatchItem {
+  weaverId: string;
+  weaverNo?: string;
+  realName: string;
+  bankCard: string;
+  amountFen: Fen;
+  packageIds: string[];
+  status?: "pending" | "paid" | "failed";
+  failReason?: string;
+  paidAt?: number;
+}
+
+export interface SettlementBatchDoc {
+  _id: string;
+  batchDate: string;
+  legalEntityId?: string;
+  payeeCount: number;
+  totalAmountFen: Fen;
+  items: SettlementBatchItem[];
+  status: "exported" | "confirming" | "paid" | "voided";
+  createdAt: number;
+  confirmingAt?: number;
+  paidAt?: number;
+  voidedAt?: number;
+  voidReason?: string;
+}
+
 export interface NotificationDoc {
   _id: string;
   userId: string;

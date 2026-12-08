@@ -1,10 +1,10 @@
 <view class="v10-screen">
-  <view class="l1-card intro-card">
+  <view class="l1-card intro-card shrink-0">
     <view class="row-between intro-head">
       <text class="t-body">无限天真手工合作说明</text>
       <text class="badge-pill ok">零押金</text>
     </view>
-    <text class="t-desc intro-body">按件承揽手工钩织，时间自由、随时开关接单，毛线按单免费申领，每两周自动打款到本人储蓄卡。</text>
+    <text class="t-desc block intro-body">按件承揽手工钩织，时间自由、随时开关接单，毛线按单免费申领，每两周自动打款到本人储蓄卡。</text>
   </view>
 
   <view class="cell-group">

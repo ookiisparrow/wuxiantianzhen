@@ -4,6 +4,10 @@
 
 ## 1. 已保留的当前版本基线
 
+- **网页运营总控台定稿（2026-12-08 · F3-B3 紧凑高吞吐专版 · 全平铺零折叠顶栏）**：[admin-f3b3-pro-final.html](file:///Users/sparrow/wuxiantianzhen/design/admin-f3b3-pro-final.html)（比选演进稿：[功能三分类与 A/B/C](file:///Users/sparrow/wuxiantianzhen/design/admin-console-drafts-v1.html) · [B1–B3](file:///Users/sparrow/wuxiantianzhen/design/admin-b-variants-v1.html) · [B2-1–B2-4](file:///Users/sparrow/wuxiantianzhen/design/admin-b2-studio-v1.html) · [F1–F4](file:///Users/sparrow/wuxiantianzhen/design/admin-b2-fusion-v1.html) · [F3-A–F3-D](file:///Users/sparrow/wuxiantianzhen/design/admin-f3-polish-v1.html) · [F3-B0–F3-B3](file:///Users/sparrow/wuxiantianzhen/design/admin-f3b-final-v1.html) · [三风格比选](file:///Users/sparrow/wuxiantianzhen/design/admin-f3b3-complete-v1.html)）
+  - **纯鼠标零快捷键 + 48px 全平铺单顶栏（零下拉折叠，按业务流程分组排序）**：左侧按「日常接单异常处理（`拍板 / 客服 / 导单 CSV`）｜商品筹备（`媒体色库 / 产品图解`）｜织女供给（`筛选招募 / 人员`）｜结算复盘（`财税毛线 / 经营复盘`）｜`系统配置`」平铺全部 10 个一级页签，右侧常驻只读 KPI 胶囊（`免税水位 / 2h冷静期弹窗 / 待发包数 / 复式账本0差 / Win11助手在线态`）。
+  - **三类权责彻底隔离**：左栏分组折叠+常规项批量勾选「人工拍板」，右栏可一键收起「自动驾驶与双波次（10:30+15:30）/临期先发/按人单发/5·15·30分随机抖动巡航/实时流水」（切入产品图解与客服三栏重页面时自动收起为 52px 快捷条，随时可一键展开）。
+  - **全业务核心重模块**：① 三栏「产品图解」工作台（左锚点 + 中 5 区编辑含主图/质检正侧标准图、12 色配色与材料 BOM、歌词式图解模块复用与针法短视频、价格工价与创作者联名净毛利实时计算、三端发布 + 右实时「织女歌词图解 / 买家商品卡」手机预览）；② 三栏「客服」工作台（左统一队列按织女工单/微信客服/飞鸽联动筛选 + 中对话与快捷话术 + 右只读无敏履约透视卡，飞鸽坚持只填草稿人工点发送）；③ 媒体与 12 色断色开关、10 题筛选与动态分位放行、经营复盘/余货清仓/审计日志、2h 冷静期/收件地址/协议版本/耗材预警。
 - **织女考核通过后开工引导与发钱绑卡定稿 v3（已采纳并落包 `packages/mp-weaver`）**：[weaver-onboarding-guide-v3.html](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v3.html)（对比演进稿：[v1](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v1.html) · [v2](file:///Users/sparrow/wuxiantianzhen/design/weaver-onboarding-guide-v2.html)）
   - 90%+ 织女已在报名登录留手机号、寄送实物测试小样预约快递上门时留好家庭住址与姓名，因此考核通过后默认只需 **1 屏核对寄送地址并在线签署《织女订单承揽合作协议》**即可进入接单（村镇自寄缺地址才自动前置 1 步 `wx.chooseAddress` 补填）。
   - **零身份证前置、发钱再绑卡**：开工前不收集身份证号；本人收款储蓄卡延后至首次赚到待发手工费时再 1 屏绑定（自动带出收货姓名），减少心理戒备与跳页。

@@ -1,0 +1,88 @@
+{
+  "version": "2026.12.07-v1",
+  "goldenTemplate": {
+    "templateProductId": "3858030749064233873",
+    "leafCategoryId": "1000005698",
+    "markerTag": "[母版勿删]"
+  },
+  "passiveJsonEndpoints": {
+    "goodsList": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/g/list",
+      "urlPatterns": ["/product/tproduct/list"]
+    },
+    "orderList": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up",
+      "urlPatterns": ["/api/order/searchlist", "/api/order/tabcnt"]
+    },
+    "aftersaleList": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list",
+      "urlPatterns": ["/after_sale/pc/list", "/shopuser/aftersale/counts"]
+    },
+    "parcelCenter": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
+      "urlPatterns": ["/shopuser/power/getPackageList"]
+    },
+    "addressList": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/address-list",
+      "urlPatterns": ["/shopuser/tshopuser/getAfterSaleList", "shopAddressPreCheck"]
+    },
+    "shippingBill": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping",
+      "urlPatterns": ["/api/sc/onlinedeliver/settlement/QuerySettlementList"]
+    }
+  },
+  "writers": {
+    "productClone": {
+      "cloneUrlTemplate": "https://fxg.jinritemai.com/ffa/g/create?copyid={templateProductId}&cid={leafCategoryId}&entrance=copy",
+      "titleInput": "#pg-title-input",
+      "mainImageFileInput": "input[type=\"file\"][accept*=\"image\"]",
+      "smartCrop34ButtonText": "从1:1主图智能裁剪",
+      "detailFromMainButtonText": "从主图填入",
+      "stockInput": "input[placeholder=\"请输入库存\"]",
+      "erpCodeInput": "input[placeholder=\"请输入erp编码\"]",
+      "priceInput": "input.ecom-g-input-number-input[placeholder=\"请输入\"], input[placeholder*=\"价格\"], input[placeholder*=\"售价\"]",
+      "shipSpotText": "现货",
+      "shipPresaleText": "全款预售",
+      "checkFormButtonText": "填写检查",
+      "saveDraftButtonText": "保存草稿",
+      "publishButtonText": "发布商品",
+      "xlsxToolsUrl": "https://fxg.jinritemai.com/ffa/menu_tools/goods_tools"
+    },
+    "stockDrawer": {
+      "goodsListUrl": "https://fxg.jinritemai.com/ffa/g/list",
+      "searchInput": "input[placeholder*=\"商家编码\"], input[placeholder*=\"商品名称\"], input[placeholder*=\"商品ID\"]",
+      "openTriggerTexts": ["补充库存", "编辑库存"],
+      "drawerContainer": ".auxo-drawer-content, .auxo-drawer-content-wrapper, .ant-drawer-content",
+      "stockNumberInput": "tbody input.optimus_fems-input-number-input, input.optimus_fems-input-number-input, input[type=\"number\"]",
+      "saveButtonRegex": "^保\\s*存$",
+      "cancelButtonRegex": "^取\\s*消$",
+      "xlsxStockUrl": "https://fxg.jinritemai.com/ffa/morder/stock-manage/list"
+    },
+    "onlinePost": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/online-post",
+      "orderIdInput": "#order_id",
+      "orderSearchTextarea": "#order_id, textarea[placeholder*=\"订单\"], input[placeholder*=\"订单号\"], input[placeholder*=\"单号\"]",
+      "aftersaleStatusInput": "#aftersale_status",
+      "searchButtonText": "查询",
+      "openDrawerButtonText": "发起寄件",
+      "drawerContainer": ".aurora-drawer-section, [class*=\"drawer-content\"], [class*=\"drawer-wrapper\"], [role=\"dialog\"]",
+      "senderAddressTrigger": ".aurora-select, [class*=\"address\"] .auxo-select, [class*=\"sender\"] .auxo-select, input.aurora-select-input",
+      "carrierCardSelector": "[class*=\"expressCard__\"], [class*=\"express-card\"], [class*=\"carrier\"], [class*=\"logistics-item\"]",
+      "submitButtonText": "寄件并发货",
+      "submitButtonRegex": "^(?:寄件并发货|确认寄件并发货|立即下单)(?:[（(]\\d+[）)])?$",
+      "shippedTabText": "已寄件"
+    },
+    "addressModal": {
+      "pageUrl": "https://fxg.jinritemai.com/ffa/morder/logistics/address-list",
+      "newAddressButtonText": "新建地址",
+      "drawerContainer": ".aurora-drawer-section, .auxo-modal-content, .ant-modal-content, [role=\"dialog\"]",
+      "smartFillTextarea": "textarea[placeholder*=\"粘贴\"], textarea[placeholder*=\"智能\"]",
+      "smartFillActionText": "智能识别",
+      "contactNameInput": "input[placeholder=\"请输入联系人\"], input[placeholder*=\"联系人\"], input[placeholder*=\"姓名\"]",
+      "contactPhoneInput": "input[placeholder=\"请输入手机号\"], input[placeholder*=\"手机\"], input[placeholder*=\"电话\"]",
+      "smsCodeInput": "input[placeholder*=\"验证码\"]",
+      "detailAddressInput": "textarea[placeholder=\"请输入详细地址\"], textarea[placeholder*=\"详细地址\"], input[placeholder*=\"详细地址\"]",
+      "aftersaleRemarkInput": "textarea[placeholder*=\"售后备注\"], input[placeholder*=\"售后备注\"]"
+    }
+  }
+}

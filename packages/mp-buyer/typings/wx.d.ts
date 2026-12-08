@@ -17,14 +17,9 @@ interface WxChooseAddressSuccess {
   detailInfo?: string;
 }
 
-interface WxChooseMediaResult {
-  tempFiles?: Array<{ tempFilePath?: string; size?: number }>;
-}
-
 interface WxCloudClient {
   init(opts?: { env?: string; traceUser?: boolean }): Promise<void> | void;
   callFunction(opts: { name: string; data?: Record<string, any> }): Promise<{ result?: any }>;
-  uploadFile?(opts: { cloudPath: string; filePath: string }): Promise<{ fileID?: string }>;
 }
 
 interface WxCloudApi extends WxCloudClient {
@@ -55,64 +50,13 @@ interface WxApi {
     success?: (res: WxChooseAddressSuccess) => void;
     fail?: (err: { errMsg?: string }) => void;
   }): void;
-  chooseMedia?(opts: {
-    count?: number;
-    mediaType?: string[];
-    sizeType?: string[];
-  }): Promise<WxChooseMediaResult>;
   requestPayment?(opts: {
     [key: string]: any;
     success?: (res: any) => void;
     fail?: (err: { errMsg?: string }) => void;
     complete?: () => void;
   }): void;
-  scanCode?(opts: {
-    onlyFromCamera?: boolean;
-    success?: (res: { result?: string }) => void;
-    fail?: (err: { errMsg?: string }) => void;
-    complete?: () => void;
-  }): void;
-  previewImage?(opts: {
-    current?: string;
-    urls: string[];
-    success?: () => void;
-    fail?: (err: any) => void;
-    complete?: () => void;
-  }): void;
-  setClipboardData?(opts: { data: string; success?: () => void }): void;
-  setNavigationBarTitle?(opts: { title: string }): void;
-  setNavigationBarColor?(opts: { frontColor: string; backgroundColor: string }): void;
-  setTabBarBadge?(opts: { index: number; text: string }): void;
-  removeTabBarBadge?(opts: { index: number }): void;
-  setKeepScreenOn?(opts: { keepScreenOn: boolean }): void;
-  setVisualEffectOnCapture?(opts: { visualEffect: "none" | "hidden" }): void;
-  vibrateShort?(opts: { type: "heavy" | "medium" | "light" }): void;
-  getStorageSync?(key: string): any;
-  setStorageSync?(key: string, data: any): void;
-  removeStorageSync?(key: string): void;
-  getSetting?(opts: {
-    withSubscriptions?: boolean;
-    success?: (res: {
-      subscriptionsSetting?: { mainSwitch?: boolean; itemSettings?: Record<string, string> };
-    }) => void;
-    fail?: () => void;
-  }): void;
-  openSetting?(opts: { withSubscriptions?: boolean; complete?: () => void }): void;
-  requestSubscribeMessage?(opts: { tmplIds: string[]; complete?: () => void; fail?: () => void }): void;
-  getFileSystemManager?(): {
-    readFileSync(filePath: string, encoding: string): string;
-    getFileInfo?(opts: {
-      filePath: string;
-      digestAlgorithm?: string;
-      success?: (res: { digest?: string }) => void;
-      fail?: () => void;
-    }): void;
-  };
   switchTab?(opts: { url: string; fail?: (err: any) => void }): void;
-  navigateTo?(opts: { url: string; fail?: (err: any) => void }): void;
-  redirectTo?(opts: { url: string; fail?: (err: any) => void }): void;
-  reLaunch?(opts: { url: string }): void;
-  navigateBack?(opts?: { delta?: number }): void;
   getAccountInfoSync?(): { miniProgram?: { envVersion?: "develop" | "trial" | "release" } };
   getDeviceInfo?(): { platform?: string };
   getSystemInfoSync?(): { platform?: string };

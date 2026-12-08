@@ -1,5 +1,6 @@
 export * from "./kit/db.ts";
 export * from "./kit/ids.ts";
+export * from "./kit/parse.ts";
 export * from "./kit/transition.ts";
 export * from "./kit/ledger.ts";
 export * from "./kit/auth.ts";
@@ -7,6 +8,15 @@ export * from "./kit/stockLock.ts";
 export * from "./kit/queue.ts";
 export * from "./kit/speed.ts";
 export * from "./kit/crypto.ts";
+export * from "./kit/concurrency.ts";
+export * from "./kit/config.ts";
+export * from "./kit/address.ts";
+export * from "./kit/eligibility.ts";
+export * from "./kit/funnelTransition.ts";
+export * from "./kit/orderLifecycle.ts";
+export * from "./kit/capacity.ts";
+export * from "./kit/alerts.ts";
+export * from "./kit/doudian.ts";
 
 export * from "./ports/index.ts";
 
@@ -23,3 +33,4 @@ export * from "./runtime/wxCloudAdapter.ts";
 export * from "./runtime/adminJwt.ts";
 export * from "./runtime/router.ts";
 export * from "./main.ts";
+export * from "./cloudEntry.ts";

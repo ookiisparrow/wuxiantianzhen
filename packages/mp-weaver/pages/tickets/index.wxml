@@ -9,38 +9,30 @@
       data-val="{{item.value}}"
       bindtap="onPickType"
     >
-      <image wx:if="{{ticketType === item.value}}" class="opt-chk" src="/assets/icons/check-brand.png" mode="aspectFit" />
+      <image wx:if="{{ticketType === item.value}}" class="ico-28" src="/assets/icons/check-brand.png" mode="aspectFit" />
       <text>{{item.label}}</text>
     </view>
   </view>
 
   <view class="action-card voice-card {{voiceSec > 0 ? 'done' : 'active-step'}}" bindtap="onToggleVoice">
-    <view class="voice-left">
-      <view wx:if="{{voiceSec > 0}}" class="done-circle">
-        <image class="done-chk" src="/assets/icons/check-white.png" mode="aspectFit" />
+    <view class="row-center gap-20 flex-1-w">
+      <view wx:if="{{voiceSec > 0}}" class="done-circle sm">
+        <image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" />
       </view>
-      <image wx:else class="mic-ico" src="/assets/icons/mic.png" mode="aspectFit" />
-      <text class="voice-title">{{recording ? '正在录音，再点停止...' : voiceSec > 0 ? '已录好 ' + voiceSec + ' 秒语音' : '点此录一段语音（不用打字）'}}</text>
+      <image wx:else class="ico-36" src="/assets/icons/mic.png" mode="aspectFit" />
+      <text class="t-body">{{recording ? '正在录音，再点停止...' : voiceSec > 0 ? '已录好 ' + voiceSec + ' 秒语音' : '点此录一段语音（不用打字）'}}</text>
     </view>
-    <text class="voice-act {{voiceSec > 0 ? 'is-ok' : ''}}">{{recording ? '停止' : voiceSec > 0 ? '重录' : '录音 ›'}}</text>
+    <text class="brand-act {{voiceSec > 0 ? 'is-ok' : ''}}">{{recording ? '停止' : voiceSec > 0 ? '重录' : '录音 ›'}}</text>
   </view>
 
   <view>
     <text class="field-label">或打字补充（选填）</text>
-    <input
-      class="big-input"
-      value="{{content}}"
-      bindinput="onContentInput"
-      placeholder="例如 奶白线少了一团"
-    />
+    <input class="big-input" value="{{content}}" bindinput="onContentInput" placeholder="例如 奶白线少了一团" />
   </view>
 
   <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
 
-  <button
-    class="v10-cta"
-    style="margin-top: auto;"
-    bindtap="onSubmitTicket"
-    disabled="{{submitting}}"
-  >{{submitting ? '正在发送...' : '发给客服处理'}}</button>
+  <button class="v10-cta mt-auto" bindtap="onSubmitTicket" disabled="{{submitting}}">
+    {{submitting ? '正在发送...' : '发给客服处理'}}
+  </button>
 </view>

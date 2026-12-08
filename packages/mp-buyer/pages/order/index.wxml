@@ -1,34 +1,68 @@
+<template name="orderActions">
+  <view class="refund-actions {{compact ? 'actions-compact' : ''}}">
+    <view wx:if="{{canRetryPay}}" class="btn-primary" data-order-id="{{orderId}}" bindtap="onRetryUnpaidOrder">继续支付</view>
+    <view wx:if="{{canConfirmReceipt}}" class="btn-primary" data-package-id="{{packageId}}" data-order-id="{{orderId}}" bindtap="onConfirmReceipt">确认收货</view>
+    <view wx:if="{{canPreDispatchCancel}}" class="btn-ghost" data-order-id="{{orderId}}" bindtap="onInstantCancelPreDispatch">{{compact ? '一键秒退' : '未接单前 · 一键秒退'}}</view>
+    <view wx:if="{{canInMakingRefund}}" class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_in_making" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '申请售后' : '制作中协商售后'}}</view>
+    <block wx:if="{{canPostShipAfterSale}}">
+      <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="quality_defect" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '质量问题' : '质量问题售后'}}</view>
+      <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_return_7d" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">7天无理由退货</view>
+    </block>
+  </view>
+</template>
+
 <view class="order-page">
+  <view wx:if="{{needsPhoneAuth && !isLocalDev}}" class="card">
+    <view class="sec-title">📱 授权手机号查看订单与到货提醒</view>
+    <view class="muted-note">绑定微信手机号后可同步订单进度、下单结缘及登记到货提醒。</view>
+    <button class="btn-primary pay-btn" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber" disabled="{{submitting}}">
+      {{submitting ? '正在授权…' : '微信一键授权手机号'}}
+    </button>
+  </view>
+
   <view wx:if="{{productId}}" class="card">
     <view class="sec-title">🧾 结算款式：{{productId}}</view>
     <view class="btn-ghost" bindtap="onChooseWechatAddress">
-      {{receiverAddrId ? ('📍 已选收货地址：' + province + city + detail) : '+ 选择微信收货地址'}}
+      {{receiverAddrId ? ('📍 已选收货地址：' + (addr.province || '') + (addr.city || '') + (addr.detail || '')) : '+ 选择微信收货地址'}}
     </view>
-    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" style="margin-top: 8rpx" bindtap="onFillLocalDemoAddress">
+    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" bindtap="onFillLocalDemoAddress">
       本机测试：一键填入演示收货地址
     </view>
-    <view class="sec-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
+    <view class="muted-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
     <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
-    <button
-      wx:if="{{needsPhoneAuth && !isLocalDev}}"
-      class="btn-primary pay-btn"
-      open-type="getPhoneNumber"
-      bindgetphonenumber="onGetPhoneNumber"
-      disabled="{{submitting}}"
-    >{{submitting ? '正在授权…' : '微信一键授权手机号'}}</button>
-    <view wx:else class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : '微信支付立即下单'}}</view>
+    <view wx:if="{{!needsPhoneAuth || isLocalDev}}" class="btn-primary pay-btn" bindtap="onPayOrder">
+      {{submitting ? '提交中…' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}
+    </view>
   </view>
 
-  <view wx:if="{{currentOrderId}}" class="card">
-    <view class="sec-title">订单号：{{currentOrderId}}（{{orderStatus}}）</view>
-    <view class="refund-actions">
-      <view class="btn-ghost" bindtap="onInstantCancelPreDispatch">未接单前 · 一键秒退</view>
-      <view class="btn-ghost" bindtap="onAfterSaleApply">开工后 / 收货后申请售后</view>
+  <view wx:elif="{{inlineError}}" class="card">
+    <view class="err-note err-flat">{{inlineError}}</view>
+  </view>
+
+  <view wx:if="{{currentOrderId && activeOrder}}" class="card">
+    <view class="sec-title">当前订单：{{currentOrderId}}（{{activeOrder.orderStatusLabel || orderStatus}}）</view>
+    <view class="muted-note" wx:if="{{activeOrder.packageStatusLabel}}">履约进度：{{activeOrder.packageStatusLabel}}</view>
+    <view class="muted-note" wx:if="{{activeOrder.trackingNo}}">快递单号：{{activeOrder.trackingNo}}{{activeOrder.carrierCode ? ('（' + activeOrder.carrierCode + '）') : ''}}</view>
+    <template is="orderActions" data="{{...activeOrder, canRetryPay: false, compact: false}}" />
+  </view>
+
+  <view wx:if="{{orders.length > 0}}" class="card">
+    <view class="sec-title">📦 我的历史订单（{{orders.length}}）</view>
+    <view class="order-list">
+      <view class="order-item" wx:for="{{orders}}" wx:key="orderId">
+        <view class="flex-between order-item-head">
+          <text class="order-sku">{{item.skuCode}} × {{item.qty}}</text>
+          <text class="order-amt">¥{{item.totalYuan}}</text>
+        </view>
+        <view class="muted-note">单号：{{item.orderId}} · {{item.orderStatusLabel}}{{item.packageStatusLabel ? (' / ' + item.packageStatusLabel) : ''}}</view>
+        <view class="muted-note" wx:if="{{item.trackingNo}}">物流单号：{{item.trackingNo}}</view>
+        <template is="orderActions" data="{{...item, compact: true}}" />
+      </view>
     </view>
   </view>
 
   <view class="card cs-card">
-    <view class="sec-note">遇到物流异常、线头修补或定制咨询？</view>
-    <button class="contact-btn" open-type="contact">💬 联系无限天真微信人工客服</button>
+    <view class="muted-note">遇到物流异常、线头修补或定制咨询？</view>
+    <button class="btn-ghost contact-btn" open-type="contact">💬 联系无限天真微信人工客服</button>
   </view>
 </view>

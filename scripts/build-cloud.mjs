@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-/**
- * Builds the standalone deployable CloudBase function artifact (`dist/cloud/wxtz-api/`).
- * Uses Node v22 native `module.stripTypeScriptTypes` (zero offline npm dependencies required)
- * to emit self-contained standard JavaScript modules + CJS `exports.main` / `exports.doctor` entrypoint,
- * and verifies bundle size (< 1.5 MB) and child-process cold start (< 150 ms).
- */
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -75,80 +69,7 @@ export function buildCloudArtifact() {
   compileTree(path.join(ROOT, "packages/shared/src"), "shared");
   compileTree(path.join(ROOT, "packages/cloud/src"), "cloud");
 
-  // ESM entry wrapper with built-in `doctor` self-check & lazy SDK loader (`wx-server-sdk` or `@cloudbase/node-sdk`)
-  const entryMjs = `import { ALL_COLLECTION_NAMES } from "./shared/index.mjs";
-import { InMemoryDb, createCloudMainHandler, createMockExternalPorts, dispatchCloudAction } from "./cloud/index.mjs";
-
-let cachedHandlerPromise = null;
-
-export async function doctor() {
-  const db = new InMemoryDb();
-  const ports = createMockExternalPorts();
-  const probe = await dispatchCloudAction(
-    { db, ports, app: "mp-buyer", openid: "oid_doctor", adminJwtSecret: "wxtz-doctor-ephemeral-secret-2026" },
-    "buyer.listCatalog",
-    {},
-  );
-  return {
-    ok: probe.ok === true,
-    collections: ALL_COLLECTION_NAMES.length,
-    catalogOk: probe.ok,
-  };
-}
-
-async function createTcbCloudAdapter() {
-  const mod = await import("@cloudbase/node-sdk");
-  const tcb = mod.default ?? mod;
-  let app = null;
-  const resolvedEnv = process.env.WXTZ_TCB_ENV_ID || process.env.TCB_ENV || process.env.SCF_NAMESPACE || tcb.SYMBOL_CURRENT_ENV;
-  return {
-    DYNAMIC_CURRENT_ENV: resolvedEnv,
-    init(opts) {
-      const env = opts?.env || resolvedEnv;
-      const accessKey = String(process.env.WXTZ_CLOUDBASE_APIKEY || process.env.CLOUDBASE_APIKEY || "").trim() || undefined;
-      app = tcb.init({ env, ...(accessKey ? { accessKey } : {}) });
-    },
-    database() {
-      return app.database();
-    },
-    getWXContext() {
-      return {};
-    },
-    async getTempFileURL(opts) {
-      if (typeof app?.getTempFileURL === "function") {
-        return app.getTempFileURL(opts);
-      }
-      return { fileList: [] };
-    },
-  };
-}
-
-function getOrInitHandler() {
-  if (!cachedHandlerPromise) {
-    cachedHandlerPromise = (async () => {
-      const useTcbSdk = String(process.env.WXTZ_CLOUD_SDK || "").trim().toLowerCase() === "tcb";
-      if (useTcbSdk) {
-        const tcbAdapter = await createTcbCloudAdapter();
-        return createCloudMainHandler({ wxCloud: tcbAdapter, sdkFlavor: "tcb" });
-      }
-      const mod = await import("wx-server-sdk");
-      const wxCloud = mod.default ?? mod;
-      return createCloudMainHandler({ wxCloud, sdkFlavor: "wx" });
-    })().catch((err) => {
-      cachedHandlerPromise = null;
-      throw err;
-    });
-  }
-  return cachedHandlerPromise;
-}
-
-export async function main(event = {}, _context = {}) {
-  if (event?.action === "__doctor") {
-    return { ok: true, data: await doctor() };
-  }
-  const handler = await getOrInitHandler();
-  return handler(event);
-}
+  const entryMjs = `export { doctor, main } from "./cloud/cloudEntry.mjs";
 `;
   fs.writeFileSync(path.join(OUT_DIR, "entry.mjs"), entryMjs, "utf8");
 
@@ -194,14 +115,17 @@ exports.main = async function main(event, context) {
     throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
   }
 
-  // Child-process cold-start verification against built CJS entrypoint
+  const probeEnv = {
+    ...process.env,
+    NODE_ENV: process.env.NODE_ENV === "production" ? "test" : (process.env.NODE_ENV ?? "test"),
+  };
   const coldProbe = execFileSync(
     process.execPath,
     [
       "-e",
       `const t0 = performance.now(); const fn = require(${JSON.stringify(path.join(OUT_DIR, "index.js"))}); fn.main({ action: "__doctor" }).then((res) => { const coldMs = Number((performance.now() - t0).toFixed(2)); if (!res.ok || !res.data.ok) process.exit(1); console.log(JSON.stringify({ ok: true, coldMs, data: res.data })); }).catch((err) => { console.error(err); process.exit(1); });`,
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", env: probeEnv },
   );
   const probeResult = JSON.parse(coldProbe.trim());
   if (probeResult.coldMs > 150) {

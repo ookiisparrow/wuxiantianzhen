@@ -27,61 +27,8 @@
   font-weight: 600;
 }
 
-.opt-chk {
-  width: 26rpx;
-  height: 26rpx;
-  flex-shrink: 0;
-}
-
 .voice-card {
   padding: 22rpx 28rpx;
   min-height: 104rpx;
   margin-bottom: 16rpx;
-}
-
-.voice-left {
-  display: flex;
-  align-items: center;
-  gap: 20rpx;
-  min-width: 0;
-  flex: 1;
-}
-
-.mic-ico {
-  width: 40rpx;
-  height: 40rpx;
-  flex-shrink: 0;
-}
-
-.done-circle {
-  width: 56rpx;
-  height: 56rpx;
-  border-radius: 50%;
-  background: #177245;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.done-chk {
-  width: 28rpx;
-  height: 28rpx;
-}
-
-.voice-title {
-  font-size: 34rpx;
-  font-weight: 600;
-  color: rgba(17, 24, 39, 0.92);
-}
-
-.voice-act {
-  font-size: 28rpx;
-  font-weight: 600;
-  color: #293b63;
-  flex-shrink: 0;
-}
-
-.voice-act.is-ok {
-  color: #177245;
 }

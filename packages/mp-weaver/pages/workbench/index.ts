@@ -6,25 +6,27 @@ import {
   isWeaverLocalDev,
   switchWeaverLocalOpenid,
 } from "../../utils/cloud";
-import {
-  formatPackageForV10,
-  formatPauseUntilLabel,
-  shouldShowLoadError,
-  syncWeaverTabBadges,
-  type FormattedPackage,
-} from "../../utils/format";
+import { formatPackageForV10, formatPauseUntilLabel, shouldShowLoadError, syncWeaverTabBadges, type FormattedPackage } from "../../utils/format";
+import { nextReqSeq, runBusy } from "../../utils/pageKit";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const KEEP_LIMIT_BLOCKING_STATUSES = new Set(["making", "photo_review", "awaiting_seal"]);
-const MAX_KEEP_STORAGE_KEY = "wxtz_weaver_max_keep_orders";
+const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+const BLOCKING_STATUSES = new Set(["making", "photo_review", "awaiting_seal"]);
+const MAX_KEEP_KEY = "wxtz_weaver_max_keep_orders";
 
-function readStoredMaxKeepOrders(): number {
+function computePauseUntilCst(days: number, nowMs = Date.now()): number | undefined {
+  if (days <= 0) return undefined;
+  const cst = new Date(nowMs + CST_OFFSET_MS);
+  const [y, m, d] = [cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()];
+  if (days === 1) return Date.UTC(y, m, d + 1, 0, 0, 0);
+  const dow = cst.getUTCDay();
+  return Date.UTC(y, m, d + (dow === 0 ? 1 : 8 - dow), 0, 0, 0);
+}
+
+function readMaxKeep(): number {
   try {
-    const raw = Number(wx?.getStorageSync?.(MAX_KEEP_STORAGE_KEY));
-    if (raw === 2 || raw === 3 || raw === 4) return raw;
-  } catch {
-    // ignore storage read error
-  }
+    const n = Number(wx?.getStorageSync?.(MAX_KEEP_KEY));
+    if (n === 2 || n === 3 || n === 4) return n;
+  } catch {}
   return 3;
 }
 
@@ -64,31 +66,18 @@ Page({
     ],
   },
 
-  onLoad() {
-    this._unloaded = false;
-    const savedMax = readStoredMaxKeepOrders();
-    if (savedMax !== this.data.maxKeepOrders) {
-      this.setData({ maxKeepOrders: savedMax });
-    }
-  },
-
   onShow() {
     this._unloaded = false;
-    const nextLocalDev = isWeaverLocalDev();
-    const nextOpenid = getWeaverLocalOpenid();
-    const savedMax = readStoredMaxKeepOrders();
-    const patch: Record<string, any> = {};
-    if (nextLocalDev !== this.data.isLocalDev) patch.isLocalDev = nextLocalDev;
-    if (nextOpenid !== this.data.localOpenid) patch.localOpenid = nextOpenid;
-    if (savedMax !== this.data.maxKeepOrders) patch.maxKeepOrders = savedMax;
-    if (Object.keys(patch).length > 0) this.setData(patch);
+    const dev = isWeaverLocalDev();
+    const oid = getWeaverLocalOpenid();
+    const saved = readMaxKeep();
+    if (dev !== this.data.isLocalDev || oid !== this.data.localOpenid || saved !== this.data.maxKeepOrders) {
+      this.setData({ isLocalDev: dev, localOpenid: oid, maxKeepOrders: saved });
+    }
     this.refreshDashboard({ useCache: true });
   },
 
-  onUnload() {
-    this._unloaded = true;
-  },
-
+  onUnload() { this._unloaded = true; },
   onNoop() {},
 
   onTapStatusDot() {
@@ -96,16 +85,13 @@ Page({
     const now = Date.now();
     if (now - this._devTapAt > 1200) this._devTapCount = 0;
     this._devTapAt = now;
-    this._devTapCount++;
-    if (this._devTapCount >= 3) {
+    if (++this._devTapCount >= 3) {
       this._devTapCount = 0;
       this.setData({ showDevSheet: true, showKeepPicker: false, showPausePicker: false });
     }
   },
 
-  onClosePopovers() {
-    this.setData({ showKeepPicker: false, showPausePicker: false, showDevSheet: false });
-  },
+  onClosePopovers() { this.setData({ showKeepPicker: false, showPausePicker: false, showDevSheet: false }); },
 
   onSwitchLocalRole(e: WxEvent) {
     const openid = String(e?.currentTarget?.dataset?.openid || "oid_w_live_01");
@@ -116,125 +102,75 @@ Page({
   },
 
   syncNavChrome(accepting: boolean) {
-    if (wx?.setNavigationBarColor) {
-      wx.setNavigationBarColor({
-        frontColor: "#000000",
-        backgroundColor: accepting ? "#FFFFFF" : "#FDF5E6",
-      });
-    }
+    wx?.setNavigationBarColor?.({ frontColor: "#000000", backgroundColor: accepting ? "#FFFFFF" : "#FDF5E6" });
   },
 
   async refreshDashboard(opts: { useCache?: boolean } = {}) {
-    const seq = ++this._reqSeq;
-    if (!opts.useCache) {
-      this.setData({ loading: true });
-    }
+    const isStale = nextReqSeq(this);
+    if (!opts.useCache) this.setData({ loading: true });
     try {
       const data = await fetchWeaverDashboard({ useCache: opts.useCache, silent: true });
-      if (this._unloaded || seq !== this._reqSeq) return;
-      const user = data.user || {};
-      const yarnSummary = data.yarnSummary || {};
-      const kit = data.starterKit || {};
+      if (isStale()) return;
+      const user = data.user;
       const addr = data.defaultAddress || null;
       const pkgs = (data.packages || []).map(formatPackageForV10);
-
       const offers = pkgs.filter((p) => p.status === "offered");
-      const workItems = pkgs.filter((p) => p.status !== "offered");
-      const blockingOrderCount = workItems.filter((p) => KEEP_LIMIT_BLOCKING_STATUSES.has(p.status)).length;
-      const redeemableSkeins = Number(yarnSummary.redeemableSkeins || 0);
-      const acceptingOrders = user.acceptingOrders !== false;
-      const pauseLabel = acceptingOrders
-        ? ""
-        : this.data.pauseLabel || formatPauseUntilLabel(user.pauseUntil);
+      const workCount = pkgs.filter((p) => BLOCKING_STATUSES.has(p.status)).length;
+      const redeemableSkeins = Number(data.yarnSummary?.redeemableSkeins || 0);
+      const acceptingOrders = user?.acceptingOrders !== false;
 
-      const app = typeof getApp === "function" ? getApp() : null;
-      if (app?.globalData) {
-        app.globalData.cachedPackages = pkgs;
-        app.globalData.cachedPackagesAt = Date.now();
-      }
-
+      const gd = typeof getApp === "function" ? getApp()?.globalData : undefined;
+      if (gd) Object.assign(gd, { cachedPackages: pkgs, cachedPackagesAt: Date.now() });
       syncWeaverTabBadges(offers.length, redeemableSkeins);
       this.syncNavChrome(acceptingOrders);
 
       this.setData({
-        funnelStage: user.funnelStage || "none",
+        funnelStage: user?.funnelStage || "none",
         acceptingOrders,
-        pauseLabel,
-        atKeepLimit: blockingOrderCount >= this.data.maxKeepOrders,
+        pauseLabel: acceptingOrders ? "" : formatPauseUntilLabel(user?.pauseUntil),
+        atKeepLimit: workCount >= this.data.maxKeepOrders,
         redeemableSkeins,
         defaultAddrSummary: addr ? `${addr.contactName} · ${addr.province}${addr.city}${addr.district}` : "",
-        starterKitStatus: kit.status || "",
-        starterKitTrackingNo: kit.trackingNo || "",
+        starterKitStatus: data.starterKit?.status || "",
+        starterKitTrackingNo: data.starterKit?.trackingNo || "",
         primaryOffer: offers[0] || null,
         otherOffers: offers.slice(1, 3),
-        workCount: blockingOrderCount,
+        workCount,
         loadError: "",
         loading: false,
       });
     } catch (err: any) {
-      if (this._unloaded || seq !== this._reqSeq) return;
-      if (shouldShowLoadError(err)) {
-        this.setData({ loadError: err?.message || "暂时无法刷新订单，请稍后重试。", loading: false });
-      } else {
-        this.setData({ loading: false });
-      }
+      if (!isStale()) this.setData({ loading: false, ...(shouldShowLoadError(err) ? { loadError: err?.message || "暂时无法刷新订单，请稍后重试。" } : {}) });
     }
   },
 
-  onToggleKeepPicker() {
-    this.setData({ showKeepPicker: !this.data.showKeepPicker, showPausePicker: false });
-  },
+  onToggleKeepPicker() { this.setData({ showKeepPicker: !this.data.showKeepPicker, showPausePicker: false }); },
 
   onPickKeepMax(e: WxEvent) {
     const raw = Number(e?.currentTarget?.dataset?.count || 3);
     const count = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
-    try {
-      wx?.setStorageSync?.(MAX_KEEP_STORAGE_KEY, count);
-    } catch {
-      // ignore storage quota errors
-    }
-    this.setData({
-      maxKeepOrders: count,
-      atKeepLimit: this.data.workCount >= count,
-      showKeepPicker: false,
-    });
+    try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch {}
+    this.setData({ maxKeepOrders: count, atKeepLimit: this.data.workCount >= count, showKeepPicker: false });
     wx?.showToast?.({ title: `手里最多留 ${count} 单`, icon: "none" });
   },
 
   async onTapAcceptSwitch() {
     if (this._busy || this.data.submitting) return;
-    if (!this.data.acceptingOrders) {
-      await this.applyAcceptance(true);
-    } else {
-      this.setData({ showPausePicker: true, showKeepPicker: false });
-    }
-  },
-
-  onCancelPausePicker() {
-    this.setData({ showPausePicker: false });
+    if (!this.data.acceptingOrders) await this.applyAcceptance(true);
+    else this.setData({ showPausePicker: true, showKeepPicker: false });
   },
 
   async onPickPauseDays(e: WxEvent) {
     if (this._busy) return;
-    const days = Number(e?.currentTarget?.dataset?.days || 0);
-    const shortLabel = String(e?.currentTarget?.dataset?.label || "");
-    const pauseUntil = days > 0 ? Date.now() + days * DAY_MS : undefined;
-    await this.applyAcceptance(false, pauseUntil, shortLabel);
+    const ds = e?.currentTarget?.dataset;
+    await this.applyAcceptance(false, computePauseUntilCst(Number(ds?.days || 0)), String(ds?.label || ""));
   },
 
-  async onResumeAccepting() {
-    await this.applyAcceptance(true);
-  },
+  async onResumeAccepting() { await this.applyAcceptance(true); },
 
   async applyAcceptance(acceptingOrders: boolean, pauseUntil?: number, pauseLabel = "") {
-    if (this._busy) return;
-    this._busy = true;
-    this.setData({ submitting: true });
-    try {
-      await callWeaverCloud("weaver.setAcceptingOrders", {
-        acceptingOrders,
-        ...(pauseUntil ? { pauseUntil } : {}),
-      });
+    await runBusy(this, async () => {
+      await callWeaverCloud("weaver.setAcceptingOrders", { acceptingOrders, ...(pauseUntil ? { pauseUntil } : {}) });
       if (this._unloaded) return;
       this.syncNavChrome(acceptingOrders);
       this.setData({
@@ -244,52 +180,26 @@ Page({
         loadError: "",
       });
       wx?.showToast?.({ title: acceptingOrders ? "已恢复接单" : "已暂停接单", icon: "success" });
-    } catch (err: any) {
-      if (!this._unloaded) {
-        this.setData({ loadError: err?.message || "切换接单状态失败，请重试。" });
-      }
-    } finally {
-      this._busy = false;
-      if (!this._unloaded) this.setData({ submitting: false });
-    }
+    }, { errKey: "loadError", clearError: false, fallbackErr: "切换接单状态失败，请重试。" });
   },
 
   async onConfirmStarterKitReceived() {
-    if (this._busy) return;
-    this._busy = true;
-    this.setData({ submitting: true });
-    try {
+    await runBusy(this, async () => {
       await callWeaverCloud("weaver.confirmStarterKitReceived", {});
       if (this._unloaded) return;
       this.setData({ starterKitStatus: "received", loadError: "" });
       wx?.showToast?.({ title: "已确认收到新手包", icon: "success" });
-    } catch (err: any) {
-      if (!this._unloaded) {
-        this.setData({ loadError: err?.message || "确认收货失败，请重试。" });
-      }
-    } finally {
-      this._busy = false;
-      if (!this._unloaded) this.setData({ submitting: false });
-    }
+    }, { errKey: "loadError", clearError: false, fallbackErr: "确认收货失败，请重试。" });
   },
 
   async onRespondOffer(e: WxEvent) {
-    if (this._busy) return;
     const ds = e?.currentTarget?.dataset;
     const id = String(ds?.id || "");
     const decision = String(ds?.decision || "");
     if (!id || !decision) return;
-
-    this._busy = true;
-    this.setData({ submitting: true, loadError: "" });
-    try {
-      if (decision === "accept") {
-        await accumulateWeaverSubscribeQuota();
-      }
-      const res = await callWeaverCloud<{ status?: string }>("weaver.respondOffer", {
-        packageId: id,
-        decision,
-      });
+    await runBusy(this, async () => {
+      if (decision === "accept") await accumulateWeaverSubscribeQuota();
+      const res = await callWeaverCloud<{ status?: string }>("weaver.respondOffer", { packageId: id, decision });
       if (this._unloaded) return;
       if (decision === "accept" && res?.status === "waiting_dispatch") {
         wx?.showToast?.({ title: "这单已被其他姐妹领走啦", icon: "none" });
@@ -298,23 +208,13 @@ Page({
       }
       wx?.showToast?.({ title: decision === "accept" ? "已接单" : "已跳过这单", icon: "success" });
       await this.refreshDashboard();
-      if (decision === "accept" && !this._unloaded) {
-        wx?.switchTab?.({ url: "/pages/work/index" });
-      }
-    } catch (err: any) {
-      if (!this._unloaded) {
-        this.setData({ loadError: err?.message || "操作失败，请稍后重试。" });
-      }
-    } finally {
-      this._busy = false;
-      if (!this._unloaded) this.setData({ submitting: false });
-    }
+      if (decision === "accept" && !this._unloaded) wx?.switchTab?.({ url: "/pages/work/index" });
+    }, { errKey: "loadError", fallbackErr: "操作失败，请稍后重试。" });
   },
 
   onOpenOfferDetail(e: WxEvent) {
     const id = String(e?.currentTarget?.dataset?.id || "");
-    if (!id) return;
-    wx?.navigateTo?.({ url: `/pages/offer-detail/index?packageId=${encodeURIComponent(id)}` });
+    if (id) wx?.navigateTo?.({ url: `/pages/offer-detail/index?packageId=${encodeURIComponent(id)}` });
   },
 
   onGoFunnel() {

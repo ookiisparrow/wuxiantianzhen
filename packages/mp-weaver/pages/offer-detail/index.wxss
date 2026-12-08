@@ -1,105 +1,22 @@
-.od-main {
-  flex: 1;
-  min-height: 0;
-}
-
-.od-h1 {
-  margin-bottom: 20rpx;
-}
-
-.od-card {
-  padding: 30rpx 32rpx 20rpx;
-  margin-bottom: 24rpx;
-}
-
-.pay-hero {
-  display: flex;
-  align-items: baseline;
-  gap: 20rpx;
-  flex-wrap: wrap;
-  margin-top: 8rpx;
-}
-
-.pay-num {
-  font-size: 68rpx;
-  font-weight: 600;
-  color: rgba(17, 24, 39, 0.92);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.05;
-}
-
-.yarn-gift {
-  display: inline-flex;
-  align-items: center;
-  padding: 8rpx 20rpx;
-  border-radius: 999rpx;
-  background: #eaf5ee;
-  color: #177245;
-  font-size: 28rpx;
-  font-weight: 600;
-}
-
-.yarn-val {
-  display: inline-flex;
-  align-items: center;
-  gap: 10rpx;
-  flex-wrap: wrap;
-}
-
-.sep-bottom {
-  margin-bottom: 8rpx;
-}
-
-.terms-link {
-  width: 100%;
-  min-height: 88rpx;
-  color: #293b63;
-  font-size: 28rpx;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.od-actions {
-  margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 16rpx;
-  flex-shrink: 0;
-}
-
-.terms-list {
-  display: flex;
-  flex-direction: column;
-  gap: 24rpx;
-  margin: 24rpx 0 32rpx;
-}
-
-.terms-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 20rpx;
-}
+.od-h1 { margin-bottom: 20rpx; }
+.od-card { padding: 30rpx 32rpx 20rpx; }
+.pay-hero { display: flex; align-items: baseline; gap: 20rpx; flex-wrap: wrap; margin-top: 8rpx; }
+.pay-num { font-size: 68rpx; font-weight: 600; line-height: 1.05; }
+.yarn-gift { padding: 8rpx 20rpx; font-size: 28rpx; }
+.yarn-val { display: inline-flex; align-items: center; gap: 10rpx; flex-wrap: wrap; }
+.sep-bottom { margin-bottom: 8rpx; }
+.terms-link { width: 100%; min-height: 88rpx; font-size: 28rpx; font-weight: 500; }
+.terms-list { margin: 24rpx 0 32rpx; }
+.terms-item { display: flex; align-items: flex-start; gap: 20rpx; }
 
 .terms-num {
   width: 44rpx;
   height: 44rpx;
   border-radius: 50%;
   background: #f0f3f9;
-  color: #293b63;
   font-size: 24rpx;
   font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
   margin-top: 6rpx;
 }
 
-.terms-txt {
-  flex: 1;
-  font-size: 34rpx;
-  line-height: 1.55;
-  color: rgba(17, 24, 39, 0.92);
-}
+.terms-txt { flex: 1; font-size: 34rpx; line-height: 1.55; }

@@ -20,6 +20,12 @@ export interface FormattedPackage {
   bagQrCode: string;
   bagShortDisplay: string;
   boundTrackingNo: string;
+  trackingLast4: string;
+  expectedPickupText: string;
+  courierName: string;
+  courierPhone: string;
+  reshipRequested: boolean;
+  earlyRefundPending: boolean;
   labelVerified: boolean;
   buyerProvince: string;
   buyerCity: string;
@@ -31,43 +37,46 @@ export interface FormattedPackage {
   colorDots: YarnColorMeta[];
   yarnNamesText: string;
   dueText: string;
+  offerExpireAt?: number;
   stepIndex: number;
   statusText: string;
   isHeadMaking: boolean;
 }
 
-export const YARN_SWATCH_MAP: Readonly<Record<string, { name: string; hex: string }>> = {
-  "YARN-WHITE-01": { name: "奶白", hex: "#FAF8F3" },
-  "YARN-PINK-02": { name: "粉色", hex: "#EBB7BE" },
-  "YARN-CREAM-03": { name: "米黄", hex: "#E6DAC7" },
-  "YARN-TAN-04": { name: "浅棕", hex: "#B47449" },
-  "YARN-RED-05": { name: "大红", hex: "#B85542" },
-  "YARN-YELLOW-06": { name: "鹅黄", hex: "#EED27E" },
-  "YARN-GREEN-07": { name: "浅绿", hex: "#7B9C87" },
-  "YARN-BLUE-08": { name: "浅蓝", hex: "#88A4B8" },
-  "YARN-PURPLE-09": { name: "浅紫", hex: "#AEA0B8" },
-  "YARN-GRAY-10": { name: "浅灰", hex: "#C5C7CC" },
-  "YARN-BROWN-11": { name: "深棕", hex: "#5A4438" },
-  "YARN-BLACK-12": { name: "黑色", hex: "#2B2D33" },
-};
+const SWATCH_ROWS: ReadonlyArray<readonly [string, string, string, string]> = [
+  ["YARN-WHITE-01", "白", "奶白", "#FAF8F3"],
+  ["YARN-PINK-02", "粉", "粉色", "#EBB7BE"],
+  ["YARN-CREAM-03", "米", "米黄", "#E6DAC7"],
+  ["YARN-TAN-04", "浅棕", "浅棕", "#B47449"],
+  ["YARN-RED-05", "红", "大红", "#B85542"],
+  ["YARN-YELLOW-06", "黄", "鹅黄", "#EED27E"],
+  ["YARN-GREEN-07", "绿", "浅绿", "#7B9C87"],
+  ["YARN-BLUE-08", "蓝", "浅蓝", "#88A4B8"],
+  ["YARN-PURPLE-09", "紫", "浅紫", "#AEA0B8"],
+  ["YARN-GRAY-10", "灰", "浅灰", "#C5C7CC"],
+  ["YARN-BROWN-11", "深棕", "深棕", "#5A4438"],
+  ["YARN-BLACK-12", "黑", "黑色", "#2B2D33"],
+];
+
+export const YARN_SWATCH_MAP: Readonly<Record<string, { name: string; hex: string }>> = Object.fromEntries(
+  SWATCH_ROWS.map(([code, , name, hex]) => [code, { name, hex }]),
+);
 
 export function resolveYarnSwatch(code: string, fallbackName?: string): YarnColorMeta {
   const hit = YARN_SWATCH_MAP[code];
-  if (hit) return { code, name: hit.name, hex: hit.hex };
+  if (hit) return { code, ...hit };
   const key = `${code} ${fallbackName || ""}`.toLowerCase();
-  if (key.includes("白")) return { code, name: fallbackName || "奶白", hex: "#FAF8F3" };
-  if (key.includes("粉")) return { code, name: fallbackName || "粉色", hex: "#EBB7BE" };
-  if (key.includes("米")) return { code, name: fallbackName || "米黄", hex: "#E6DAC7" };
-  if (key.includes("浅棕")) return { code, name: fallbackName || "浅棕", hex: "#B47449" };
-  if (key.includes("红")) return { code, name: fallbackName || "大红", hex: "#B85542" };
-  if (key.includes("黄")) return { code, name: fallbackName || "鹅黄", hex: "#EED27E" };
-  if (key.includes("绿")) return { code, name: fallbackName || "浅绿", hex: "#7B9C87" };
-  if (key.includes("蓝")) return { code, name: fallbackName || "浅蓝", hex: "#88A4B8" };
-  if (key.includes("紫")) return { code, name: fallbackName || "浅紫", hex: "#AEA0B8" };
-  if (key.includes("灰")) return { code, name: fallbackName || "浅灰", hex: "#C5C7CC" };
-  if (key.includes("深棕")) return { code, name: fallbackName || "深棕", hex: "#5A4438" };
-  if (key.includes("黑")) return { code, name: fallbackName || "黑色", hex: "#2B2D33" };
-  return { code, name: fallbackName || code, hex: "#D4DCE8" };
+  const row = SWATCH_ROWS.find(([, kw]) => key.includes(kw));
+  return row ? { code, name: fallbackName || row[2], hex: row[3] } : { code, name: fallbackName || code, hex: "#D4DCE8" };
+}
+
+export function computeLocalDouyinPickupEtaText(nowMs = Date.now()): string {
+  const CST_MS = 8 * 60 * 60 * 1000;
+  const cst = new Date(nowMs + CST_MS);
+  const minuteOfDay = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  if (minuteOfDay < 8 * 60 + 30) return "预计今天上午 9 点后上门取件";
+  if (minuteOfDay <= 16 * 60 + 45) return "预计今天下午 5 点前上门取件";
+  return "已过今天取件时间，明天上午上门取件";
 }
 
 export function formatDueDateText(dueAt?: number, isReadyStockReuse?: boolean): string {
@@ -77,19 +86,24 @@ export function formatDueDateText(dueAt?: number, isReadyStockReuse?: boolean): 
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日前做好`;
 }
 
-export function formatShortYuan(fen: number): string {
+export const formatShortYuan = (fen: number): string => {
   const n = Number.isFinite(fen) ? fen : 0;
   return n % 100 === 0 ? String(Math.round(n / 100)) : fenToYuanText(n);
-}
+};
 
 export function formatPauseUntilLabel(pauseUntil?: number, nowMs = Date.now()): string {
-  if (!pauseUntil || !Number.isFinite(pauseUntil) || pauseUntil <= nowMs) {
-    return "手动恢复前暂停";
+  if (!pauseUntil || !Number.isFinite(pauseUntil) || pauseUntil <= nowMs) return "手动恢复前暂停";
+  const CST_MS = 8 * 60 * 60 * 1000;
+  const target = new Date(pauseUntil + CST_MS);
+  const tomorrow = new Date(nowMs + CST_MS + 24 * 60 * 60 * 1000);
+  if (
+    target.getUTCFullYear() === tomorrow.getUTCFullYear() &&
+    target.getUTCMonth() === tomorrow.getUTCMonth() &&
+    target.getUTCDate() === tomorrow.getUTCDate()
+  ) {
+    return "明早 8 点自动恢复";
   }
-  const diffHours = (pauseUntil - nowMs) / (60 * 60 * 1000);
-  if (diffHours <= 30) return "明早 8 点自动恢复";
-  const d = new Date(pauseUntil);
-  return `${d.getMonth() + 1} 月 ${d.getDate()} 日自动恢复`;
+  return `${target.getUTCMonth() + 1} 月 ${target.getUTCDate()} 日自动恢复`;
 }
 
 export function safeDecodeQueryParam(raw: unknown): string {
@@ -109,36 +123,22 @@ export function shouldShowLoadError(err: unknown): boolean {
 
 export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const items = Array.isArray(p.itemsSnapshot) ? p.itemsSnapshot : [];
-  const firstItem = items[0] || {};
+  const first = items[0];
   const totalQty = items.reduce((s, it) => s + Number(it.qty || 1), 0);
-  const craftFen = items.reduce(
-    (s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1),
-    0,
-  );
+  const craftFen = items.reduce((s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1), 0);
   const seen = new Set<string>();
   const colorDots: YarnColorMeta[] = [];
   for (const it of items) {
     for (const bom of it.yarnBomSnapshot || []) {
       const code = String(bom.yarnCode || "");
-      if (!code || seen.has(code)) continue;
-      seen.add(code);
-      colorDots.push(resolveYarnSwatch(code));
+      if (code && !seen.has(code)) {
+        seen.add(code);
+        colorDots.push(resolveYarnSwatch(code));
+      }
     }
   }
-  const yarnNamesText = colorDots.map((c) => c.name).join(" · ");
-  const dueText = formatDueDateText(p.dueAt, p.isReadyStockReuse);
-  const stepIndex =
-    p.status === "making"
-      ? 1
-      : p.status === "photo_review"
-        ? 2
-        : p.status === "awaiting_seal" || p.status === "ready_to_ship"
-          ? 3
-          : 1;
   const channel: "mp_wechat" | "douyin_online" = p.channel === "douyin_online" ? "douyin_online" : "mp_wechat";
   const bagQrCode = String(p.bagQrCode || "").trim();
-  const tailDigits = /(\d{3})$/.exec(bagQrCode)?.[1];
-  const bagShortDisplay = tailDigits || bagQrCode || "待贴号";
   const boundTrackingNo = String(p.shipmentPreview?.trackingNo || "").trim();
   const labelVerified = Boolean(p.shipmentPreview?.labelVerifiedAt);
   const statusMap: Record<string, string> = {
@@ -156,20 +156,27 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     reviewMode: p.reviewMode || "required",
     isReadyStockReuse: Boolean(p.isReadyStockReuse),
     bagQrCode,
-    bagShortDisplay,
+    bagShortDisplay: /(\d{3})$/.exec(bagQrCode)?.[1] || bagQrCode || "待贴号",
     boundTrackingNo,
+    trackingLast4: boundTrackingNo.length >= 4 ? boundTrackingNo.slice(-4) : boundTrackingNo,
+    expectedPickupText: String(p.shipmentPreview?.expectedPickupText || "").trim() || (channel === "douyin_online" && p.status === "ready_to_ship" ? computeLocalDouyinPickupEtaText() : ""),
+    courierName: String(p.shipmentPreview?.courierName || "").trim(),
+    courierPhone: String(p.shipmentPreview?.courierPhone || p.shipmentPreview?.stationPhone || "").trim(),
+    reshipRequested: Boolean(p.shipmentPreview?.reshipRequestedAt),
+    earlyRefundPending: Boolean(p.earlyRefundPendingAt),
     labelVerified,
     buyerProvince: p.buyerProvince || "",
     buyerCity: p.buyerCity || "",
-    title: firstItem.skuName || firstItem.skuCode || "手工挂件",
+    title: first?.skuName || first?.skuCode || "手工挂件",
     totalQty,
     craftFen,
     craftYuan: fenToYuanText(craftFen),
     craftYuanShort: formatShortYuan(craftFen),
     colorDots,
-    yarnNamesText,
-    dueText,
-    stepIndex,
+    yarnNamesText: colorDots.map((c) => c.name).join(" · "),
+    dueText: formatDueDateText(p.dueAt, p.isReadyStockReuse),
+    ...(typeof p.offerExpireAt === "number" && Number.isFinite(p.offerExpireAt) ? { offerExpireAt: p.offerExpireAt } : {}),
+    stepIndex: p.status === "photo_review" ? 2 : p.status === "awaiting_seal" || p.status === "ready_to_ship" ? 3 : 1,
     statusText: statusMap[p.status] || p.status,
     isHeadMaking: p.status === "making" && p.queueSeq === 1,
   };
@@ -178,17 +185,9 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
 export function syncWeaverTabBadges(offerCount: number, redeemableSkeins: number): void {
   if (!wx?.setTabBarBadge || !wx?.removeTabBarBadge) return;
   try {
-    if (offerCount > 0) {
-      wx.setTabBarBadge({ index: 0, text: String(offerCount > 99 ? "99+" : offerCount) });
-    } else {
-      wx.removeTabBarBadge({ index: 0 });
+    for (const [index, count] of [[0, offerCount], [2, redeemableSkeins]] as const) {
+      if (count > 0) wx.setTabBarBadge({ index, text: String(count > 99 ? "99+" : count) });
+      else wx.removeTabBarBadge({ index });
     }
-    if (redeemableSkeins > 0) {
-      wx.setTabBarBadge({ index: 2, text: String(redeemableSkeins > 99 ? "99+" : redeemableSkeins) });
-    } else {
-      wx.removeTabBarBadge({ index: 2 });
-    }
-  } catch {
-    // Ignore when called outside tabBar pages
-  }
+  } catch {}
 }

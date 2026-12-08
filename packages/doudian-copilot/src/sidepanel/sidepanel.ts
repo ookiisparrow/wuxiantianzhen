@@ -1,108 +1,17 @@
 import {
-  deduplicateScrapedLogistics,
-  evaluateAddressDeleteLocks,
-  evaluateAftersaleGuard,
-  formatCstHm,
-  getCstDateKey,
-  validateNewAddressForm,
-} from "../core/extractors.ts";
-import {
-  DEFAULT_COPILOT_SETTINGS,
-  type ActivePageSnapshot,
-  type AutopilotMode,
-  type AutopilotRunState,
-  type BackgroundRequest,
-  type ContentCommand,
-  type CopilotSettings,
-  type DailyProgressRecord,
-  type DoudianAddressTodoItem,
-  type DoudianDispatchGroupItem,
-  type ExceptionInboxItem,
-  type OrderFulfillmentCard,
-  type ScrapedAddressRow,
-  type ScrapedShippedRow,
-  type SupportedDoudianPageKind,
+  decodeCsvBytes, mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows,
+  mapDouyinShippingBillRows, parseCsvText, parseSpreadsheetBytes,
+} from "../../../admin/src/douyinCsvParse.js";
+import { isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, stripInternalErrorPrefix } from "../core/autonomy.ts";
+import { deduplicateScrapedLogistics, evaluateAddressDeleteLocks, evaluateAftersaleGuard, validateNewAddressForm } from "../core/extractors.ts";
+import type {
+  AutopilotMode, AutopilotRunState, BackgroundRequest, ContentCommand, CopilotSettings,
+  DailyProgressRecord, DoudianAddressTodoItem, DoudianDispatchGroupItem, OrderFulfillmentCard,
+  ScrapedAddressRow, ScrapedShippedRow, SupportedDoudianPageKind,
 } from "../core/types.ts";
 import {
-  decodeCsvBytes,
-  mapDouyinOrderRows,
-  mapDouyinParcelCenterRows,
-  mapDouyinRefundRows,
-  mapDouyinShippingBillRows,
-  parseCsvText,
-  parseSpreadsheetBytes,
-} from "../../../admin/src/douyinCsvParse.js";
-
-const EXPECTED_SW_VERSION = "0.3.12";
-
-const MODE_DESCRIPTIONS: Record<AutopilotMode, string> = {
-  assist_fill: "仅填单档：自动跳页填单并过 5 重硬锁（含零退单防发锁），全绿后由你在左侧点下单。",
-  confirm_countdown: "确认后发档：自动过 5 重硬锁，全绿时你只需点 1 下「立即发出」，点完自动继续并回传运单。",
-  full_auto: "全自动无人档：4–9 秒拟人节拍 + 双快照 5 重硬锁全绿自动发件并回传运单，异常自动进上方收件箱。",
-};
-
-interface UiState {
-  showingSettings: boolean;
-  connected: boolean;
-  settings: CopilotSettings;
-  daily: DailyProgressRecord;
-  autopilot: AutopilotRunState;
-  activePage: ActivePageSnapshot | null;
-  dispatchGroups: DoudianDispatchGroupItem[];
-  addressTodos: DoudianAddressTodoItem[];
-  fallbackOrders: unknown[];
-  fallbackAftersales: unknown[];
-  fallbackLogistics: unknown[];
-  fallbackBills: Array<{ trackingNo: string; totalCostFen: number; lineCount: number }>;
-}
-
-const ui: UiState = {
-  showingSettings: false,
-  connected: false,
-  settings: { ...DEFAULT_COPILOT_SETTINGS },
-  daily: {
-    dateKey: getCstDateKey(),
-    ordersSyncedCount: 0,
-    refundsBlockedCount: 0,
-    shippedWaybillCount: 0,
-    shippedWeaverIds: [],
-  },
-  autopilot: {
-    running: false,
-    phase: "idle",
-    currentTaskText: "待命中",
-    waveTotalWeavers: 0,
-    waveCompletedWeavers: 0,
-    waveSkippedWeavers: 0,
-    consecutiveFailures: 0,
-    pendingConfirm: null,
-    exceptions: [],
-    recentLogs: [],
-    liveRefundedOrderIds: [],
-  },
-  activePage: null,
-  dispatchGroups: [],
-  addressTodos: [],
-  fallbackOrders: [],
-  fallbackAftersales: [],
-  fallbackLogistics: [],
-  fallbackBills: [],
-};
-
-function esc(v: unknown): string {
-  return String(v ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function byId<T extends HTMLElement>(id: string): T {
-  const el = document.getElementById(id);
-  if (!el) throw new Error(`Missing element #${id}`);
-  return el as T;
-}
+  byId, esc, fillSettingsForm, readSettingsFieldValue, renderAll, renderSettingsFields, ui,
+} from "./renderCockpit.ts";
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 function showToast(msg: string): void {
@@ -110,16 +19,7 @@ function showToast(msg: string): void {
   el.textContent = msg;
   el.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 3000);
-}
-
-async function copyText(text: string, label: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    showToast(`已复制${label}`);
-  } catch {
-    showToast(`请手动复制：${text.slice(0, 32)}`);
-  }
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
 }
 
 async function sendBg<T = any>(req: BackgroundRequest): Promise<T> {
@@ -129,29 +29,29 @@ async function sendBg<T = any>(req: BackgroundRequest): Promise<T> {
   return resp.data as T;
 }
 
-async function callAdmin<T = any>(action: string, params: Record<string, unknown> = {}): Promise<T> {
-  return sendBg<T>({ type: "BG_ADMIN_CALL", payload: { action, params } });
-}
+const callAdmin = <T = any>(action: string, params: Record<string, unknown> = {}) =>
+  sendBg<T>({ type: "BG_ADMIN_CALL", payload: { action, params } });
+const sendTab = <T = any>(command: ContentCommand, tabId?: number) =>
+  sendBg<T>({ type: "BG_SEND_TAB_COMMAND", payload: command, ...(tabId !== undefined ? { tabId } : {}) });
+const ensurePage = async (pageKind: SupportedDoudianPageKind, tabId?: number) =>
+  (await sendBg<{ tabId: number }>({ type: "BG_ENSURE_DOUDIAN_PAGE", payload: { pageKind, ...(tabId !== undefined ? { tabId } : {}) } })).tabId;
 
-async function sendTab<T = any>(command: ContentCommand): Promise<T> {
-  return sendBg<T>({ type: "BG_SEND_TAB_COMMAND", payload: command });
-}
-
-async function ensurePage(pageKind: SupportedDoudianPageKind): Promise<void> {
-  await sendBg({ type: "BG_ENSURE_DOUDIAN_PAGE", payload: { pageKind } });
-}
-
-async function withBusy(btn: HTMLButtonElement | null, fn: () => Promise<void>, busyText?: string): Promise<void> {
-  if (!btn) return fn();
-  const prevDisabled = btn.disabled;
-  const prevText = btn.textContent;
-  btn.disabled = true;
-  if (busyText) btn.textContent = busyText;
+async function runAction(
+  btn: HTMLButtonElement | null,
+  fn: () => Promise<void>,
+  opts?: { busyText?: string; resultEl?: HTMLElement | null; errorPrefix?: string },
+): Promise<void> {
+  const prevDisabled = btn?.disabled ?? false;
+  const prevText = btn?.textContent ?? null;
+  if (btn) { btn.disabled = true; if (opts?.busyText) btn.textContent = opts.busyText; }
   try {
     await fn();
+  } catch (err) {
+    const cleanErr = stripInternalErrorPrefix(err instanceof Error ? err.message : String(err));
+    const msg = `${opts?.errorPrefix ?? "⛔ "}${cleanErr}`;
+    if (opts?.resultEl) opts.resultEl.textContent = msg; else showToast(msg);
   } finally {
-    btn.disabled = prevDisabled;
-    if (busyText && prevText !== null) btn.textContent = prevText;
+    if (btn) { btn.disabled = prevDisabled; if (opts?.busyText && prevText !== null) btn.textContent = prevText; }
   }
 }
 
@@ -160,214 +60,37 @@ function setSettingsVisible(show: boolean): void {
   byId<HTMLElement>("view-cockpit").classList.toggle("active", !show);
   byId<HTMLElement>("view-settings").classList.toggle("active", show);
   byId<HTMLButtonElement>("btnOpenSettings").classList.toggle("is-active", show);
+  if (show) fillSettingsForm();
+  window.scrollTo(0, 0);
 }
 
-// ---------- Renderers ----------
-
-function renderExceptionCard(item: ExceptionInboxItem): string {
-  const cardCls = item.severity === "critical" ? "is-critical" : "is-warn";
-  let actionsHtml = "";
-
-  if (item.kind === "captcha") {
-    actionsHtml = `<button class="btn-primary btn-block" type="button" data-exc-resume="${esc(item.id)}">我已划完验证，继续自动跑</button>`;
-  } else if (item.kind === "refund_blocked") {
-    actionsHtml = `<button class="btn-ghost btn-sm btn-block" type="button" data-exc-dismiss="${esc(item.id)}">已知晓，移出提醒</button>`;
-  } else if (item.kind === "making_refund_alert") {
-    actionsHtml = `
-      <div class="btn-row">
-        ${item.evidenceCopy ? `<button class="btn-primary btn-sm flex-1" type="button" data-copy="${esc(item.evidenceCopy)}" data-copy-label="无敏举证">一键复制无敏举证</button>` : ""}
-        <button class="btn-ghost btn-sm flex-1" type="button" data-exc-dismiss="${esc(item.id)}">已处理，清除</button>
-      </div>`;
-  } else if (item.kind === "freight_over_limit" && item.weaverId && item.suggestedFreightFen) {
-    const yuan = (item.suggestedFreightFen / 100).toFixed(2);
-    actionsHtml = `
-      <div class="btn-row">
-        <button class="btn-ok btn-sm flex-1" type="button" data-exc-override-freight="${esc(item.id)}" data-weaver-id="${esc(item.weaverId)}" data-freight-fen="${item.suggestedFreightFen}">放行这单 ¥${yuan} 发出</button>
-        <button class="btn-ghost btn-sm flex-1" type="button" data-exc-dismiss="${esc(item.id)}">先跳过</button>
-      </div>`;
-  } else if (item.kind === "addr_onboarding" && item.addressTodo) {
-    actionsHtml = `
-      <div class="stack">
-        <button class="btn-primary btn-block" type="button" data-exc-fill-addr="${esc(item.id)}">1. 一键去地址库填好新址</button>
-        <button class="btn-ok btn-block" type="button" data-exc-mark-synced="${esc(item.id)}" data-user-id="${esc(item.addressTodo.userId)}">2. 填完短信码保存后，标可用</button>
-        <div class="btn-row">
-          <button class="btn-ghost btn-sm flex-1" type="button" data-exc-price="${esc(item.id)}">查乡镇快递价</button>
-          <button class="btn-ghost btn-sm flex-1" type="button" data-copy="${esc(item.addressTodo.smartFillLine)}" data-copy-label="地址整行">复制整行</button>
-        </div>
-      </div>`;
-  } else if (item.kind === "switch_violation" || item.kind === "oversell_risk") {
-    actionsHtml = `
-      <div class="btn-row">
-        ${item.targetPageKind ? `<button class="btn-primary btn-sm flex-1" type="button" data-exc-jump="${esc(item.targetPageKind)}">去抖店页面处理</button>` : ""}
-        <button class="btn-ghost btn-sm flex-1" type="button" data-exc-dismiss="${esc(item.id)}">已处理</button>
-      </div>`;
-  } else {
-    actionsHtml = `
-      <div class="btn-row">
-        ${item.weaverId ? `<button class="btn-primary btn-sm flex-1" type="button" data-exc-retry-weaver="${esc(item.id)}" data-weaver-id="${esc(item.weaverId)}">重试这位</button>` : `<button class="btn-primary btn-sm flex-1" type="button" data-exc-resume="${esc(item.id)}">恢复自动跑</button>`}
-        <button class="btn-ghost btn-sm flex-1" type="button" data-exc-dismiss="${esc(item.id)}">先跳过</button>
-      </div>`;
-  }
-
-  return `
-    <div class="row-card ${cardCls}">
-      <div class="row-head">
-        <span class="row-title">${esc(item.title)}</span>
-        <span class="pill ${item.severity === "critical" ? "pill-danger" : "pill-warn"}">${item.severity === "critical" ? "必处理" : "待拍板"}</span>
-      </div>
-      <div class="row-meta">${esc(item.detail)}</div>
-      ${actionsHtml}
-    </div>`;
-}
-
-function renderAll(): void {
-  const pill = byId<HTMLSpanElement>("engineStatusPill");
-  const sub = byId<HTMLDivElement>("engineSubLabel");
-  const excCount = ui.autopilot.exceptions.length;
-
-  if (!ui.connected) {
-    pill.textContent = "未登录";
-    pill.className = "pill pill-warn";
-    sub.textContent = "请点右上角「设置」输入运营口令连接后台";
-  } else if (ui.autopilot.phase === "paused_captcha" || ui.autopilot.phase === "paused_circuit_breaker") {
-    pill.textContent = "已暂停";
-    pill.className = "pill pill-danger";
-    sub.textContent = "遇异常已安全停机，请处理下方红色提醒";
-  } else if (ui.autopilot.running) {
-    pill.textContent = "执行中";
-    pill.className = "pill pill-ok";
-    sub.textContent = ui.autopilot.currentTaskText;
-  } else if (excCount > 0) {
-    pill.textContent = `${excCount} 项待处理`;
-    pill.className = "pill pill-warn";
-    sub.textContent = `自动守护中 · 下次定时发件 ${ui.settings.dispatchTimeCst}`;
-  } else {
-    pill.textContent = ui.settings.autopilotEnabled ? "自动运行中" : "已暂停定时";
-    pill.className = ui.settings.autopilotEnabled ? "pill pill-ok" : "pill pill-muted";
-    sub.textContent = `下次自动发件 ${ui.settings.dispatchTimeCst} · 每 ${ui.settings.orderSyncIntervalMin} 分钟静默滤废单`;
-  }
-
-  // 1. Exception Inbox vs Serene 0-exception bar
-  const emptyBar = byId<HTMLDivElement>("exceptionEmptyBar");
-  const excCard = byId<HTMLDivElement>("exceptionInboxCard");
-  if (excCount === 0) {
-    emptyBar.classList.remove("hidden");
-    excCard.classList.add("hidden");
-  } else {
-    emptyBar.classList.add("hidden");
-    excCard.classList.remove("hidden");
-    byId<HTMLHeadingElement>("exceptionInboxTitle").textContent = `需要你处理（${excCount} 件）`;
-    byId<HTMLDivElement>("exceptionList").innerHTML = ui.autopilot.exceptions.map(renderExceptionCard).join("");
-  }
-
-  // 2. Pending Confirm card (`assist_fill` or `confirm_countdown`)
-  const confirmCard = byId<HTMLDivElement>("pendingConfirmCard");
-  const pc = ui.autopilot.pendingConfirm;
-  if (pc) {
-    confirmCard.classList.remove("hidden");
-    const freightTxt = pc.estimatedFreightFen !== null ? `¥${(pc.estimatedFreightFen / 100).toFixed(2)}` : "未出价";
-    byId<HTMLDivElement>("pendingConfirmMeta").innerHTML =
-      `<div><strong>${esc(pc.alias)}</strong>（${pc.packageCount} 包 · 短码 <code>${esc(pc.weaverNo)}</code>）</div>` +
-      `<div class="row-meta">快递：${esc(pc.carrierText)} · 预估运费：<strong>${freightTxt}</strong> · 0 退货/退款</div>`;
-    byId<HTMLButtonElement>("btnConfirmSubmit").textContent =
-      ui.settings.autopilotMode === "assist_fill" ? "已在左侧点完下单，继续下一位 →" : "立即发出并继续下一位 →";
-  } else {
-    confirmCard.classList.add("hidden");
-  }
-
-  // 3. Mode switch & metrics
-  byId<HTMLInputElement>("chkAutopilotSchedule").checked = ui.settings.autopilotEnabled;
-  document.querySelectorAll<HTMLButtonElement>("#modeSelector .seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === ui.settings.autopilotMode);
-  });
-  byId<HTMLDivElement>("modeDescText").textContent = MODE_DESCRIPTIONS[ui.settings.autopilotMode];
-
-  const remainingGroups = ui.dispatchGroups;
-  const remainingPkgs = remainingGroups.reduce((s, g) => s + g.packageCount, 0);
-  byId<HTMLDivElement>("metricPending").textContent = `${remainingGroups.length} 人 / ${remainingPkgs} 包`;
-  byId<HTMLDivElement>("metricOrders").textContent = `${ui.daily.ordersSyncedCount} / 拦 ${ui.daily.refundsBlockedCount}`;
-  byId<HTMLDivElement>("metricWaybills").textContent = `${ui.daily.shippedWaybillCount} 个`;
-  byId<HTMLDivElement>("metricReconcile").textContent = ui.daily.parcelsAt
-    ? `${formatCstHm(ui.daily.parcelsAt)} 已同步 ✓`
-    : `待 ${ui.settings.reconcileTimeCst}`;
-
-  byId<HTMLDivElement>("liveRunLine").textContent = ui.autopilot.running
-    ? ui.autopilot.currentTaskText
-    : `待命中 · 实时锁定 ${ui.autopilot.liveRefundedOrderIds.length} 笔退单严禁发件 · 下次发件 ${ui.settings.dispatchTimeCst}`;
-
-  const runBtn = byId<HTMLButtonElement>("btnRunWaveNow");
-  const stopBtn = byId<HTMLButtonElement>("btnStopWaveNow");
-  runBtn.disabled = ui.autopilot.running || !ui.connected;
-  runBtn.textContent = ui.autopilot.running ? "正在执行自动发件…" : "立即跑一轮自动发件";
-  stopBtn.classList.toggle("hidden", !ui.autopilot.running);
-
-  // 4. Logs drawer
-  byId<HTMLElement>("logsDrawerSummary").textContent = `查看运行日志（${ui.autopilot.recentLogs.length} 条）`;
-  const logBox = byId<HTMLDivElement>("autopilotLogList");
-  logBox.innerHTML = ui.autopilot.recentLogs.length
-    ? ui.autopilot.recentLogs
-        .map(
-          (l) =>
-            `<div class="log-row lvl-${l.level}"><span class="log-tag">[${formatCstHm(l.ts)} ${l.layer}]</span><span>${esc(l.text)}</span></div>`,
-        )
-        .join("")
-    : `<div class="empty">暂无运行记录。</div>`;
-}
-
-// ---------- State Hydration ----------
-
-function fillSettingsForm(): void {
-  const s = ui.settings;
-  byId<HTMLInputElement>("setEndpoint").value = s.endpointUrl;
-  byId<HTMLTextAreaElement>("setJwt").value = s.adminToken;
-  byId<HTMLInputElement>("setShopId").value = s.doudianShopId;
-  byId<HTMLInputElement>("setMaxFreightYuan").value = (s.maxFreightFen / 100).toFixed(2);
-  byId<HTMLInputElement>("setPrimaryCarrier").value = s.primaryCarrier;
-  byId<HTMLInputElement>("setFallbackCarrier").value = s.fallbackCarrier;
-  byId<HTMLInputElement>("setDispatchTime").value = s.dispatchTimeCst;
-  byId<HTMLInputElement>("setReconcileTime").value = s.reconcileTimeCst;
-  byId<HTMLInputElement>("setSyncInterval").value = String(s.orderSyncIntervalMin);
-  byId<HTMLInputElement>("setFailLimit").value = String(s.consecutiveFailLimit);
-  byId<HTMLInputElement>("setMinPaceSec").value = String(Math.round(s.minPaceDelayMs / 1000));
-  byId<HTMLInputElement>("setMaxPaceSec").value = String(Math.round(s.maxPaceDelayMs / 1000));
-  byId<HTMLInputElement>("setL1Url").value = s.l1FastModelUrl;
-  byId<HTMLInputElement>("setL1Key").value = s.l1FastModelKey;
-  byId<HTMLInputElement>("setL1Conf").value = String(s.l1MinConfidence);
-  byId<HTMLInputElement>("setL2Url").value = s.l2SlowModelUrl;
-  byId<HTMLInputElement>("setL2Key").value = s.l2SlowModelKey;
-  byId<HTMLInputElement>("setWebhookUrl").value = s.alertWebhookUrl;
+function reloadOnceOnVersionMismatch(expectedVersion: string): boolean {
+  if (typeof chrome === "undefined" || !chrome.runtime?.reload) return false;
+  const guardKey = `wxtz_sw_reloaded_${expectedVersion}`;
+  if (sessionStorage.getItem(guardKey)) return false;
+  sessionStorage.setItem(guardKey, "1");
+  chrome.runtime.reload();
+  return true;
 }
 
 async function refreshAllState(pullBackendQueue = true): Promise<void> {
+  const expectedVersion = chrome?.runtime?.getManifest?.()?.version?.trim() || "0.4.2";
+  const wasRunning = ui.autopilot.running;
+  const prevShippedAt = ui.daily.shippedAt;
   ui.settings = await sendBg<CopilotSettings>({ type: "BG_GET_SETTINGS" });
   try {
     ui.daily = await sendBg<DailyProgressRecord>({ type: "BG_GET_DAILY_PROGRESS" });
     ui.autopilot = await sendBg<AutopilotRunState>({ type: "BG_GET_AUTOPILOT_STATE" });
-    if (ui.autopilot.swVersion !== EXPECTED_SW_VERSION && typeof chrome !== "undefined" && chrome.runtime?.reload) {
-      const guardKey = `wxtz_sw_reloaded_${EXPECTED_SW_VERSION}`;
-      if (!sessionStorage.getItem(guardKey)) {
-        sessionStorage.setItem(guardKey, "1");
-        chrome.runtime.reload();
-        return;
-      }
-    }
+    if (ui.autopilot.swVersion !== expectedVersion && reloadOnceOnVersionMismatch(expectedVersion)) return;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("未知后台指令") && typeof chrome !== "undefined" && chrome.runtime?.reload) {
-      const guardKey = `wxtz_sw_reloaded_${EXPECTED_SW_VERSION}`;
-      if (!sessionStorage.getItem(guardKey)) {
-        sessionStorage.setItem(guardKey, "1");
-        chrome.runtime.reload();
-        return;
-      }
-    }
+    if ((err instanceof Error ? err.message : String(err)).includes("未知后台指令") && reloadOnceOnVersionMismatch(expectedVersion)) return;
   }
 
-  if (pullBackendQueue) {
+  const shouldPullQueue = pullBackendQueue || (wasRunning && !ui.autopilot.running) || ui.daily.shippedAt !== prevShippedAt;
+  if (shouldPullQueue) {
     try {
       const q = await callAdmin<{ groups: DoudianDispatchGroupItem[]; addressTodos: DoudianAddressTodoItem[] }>(
-        "admin.listDoudianDispatchQueue",
-        { doudianShopId: ui.settings.doudianShopId },
+        "admin.listDoudianDispatchQueue", { doudianShopId: ui.settings.doudianShopId },
       );
       ui.connected = true;
       ui.dispatchGroups = q.groups ?? [];
@@ -379,218 +102,138 @@ async function refreshAllState(pullBackendQueue = true): Promise<void> {
       ui.addressTodos = [];
     }
   }
-
-  fillSettingsForm();
+  if (!ui.showingSettings) fillSettingsForm();
   renderAll();
 }
 
-// ---------- Events: Topbar & Mode ----------
+const onClick = (id: string, fn: (btn: HTMLButtonElement) => Promise<void>, opts?: Parameters<typeof runAction>[2]) =>
+  byId<HTMLButtonElement>(id).addEventListener("click", (e) => runAction(e.currentTarget as HTMLButtonElement, () => fn(e.currentTarget as HTMLButtonElement), opts));
 
 byId<HTMLButtonElement>("btnOpenSettings").addEventListener("click", () => setSettingsVisible(!ui.showingSettings));
 byId<HTMLButtonElement>("btnBackFromSettings").addEventListener("click", () => setSettingsVisible(false));
-byId<HTMLButtonElement>("btnRefreshAll").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    await refreshAllState(true);
-    showToast("已刷新最新待发与异常状态");
-  }),
-);
+onClick("btnRefreshAll", async () => { await refreshAllState(true); showToast("已刷新最新待发与异常状态"); });
+
+byId<HTMLButtonElement>("btnToggleAllLogs").addEventListener("click", () => {
+  ui.showAllLogs = !ui.showAllLogs;
+  renderAll();
+});
 
 byId<HTMLDivElement>("modeSelector").addEventListener("click", (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-mode]");
   const mode = btn?.dataset.mode as AutopilotMode | undefined;
-  if (!mode) return;
-  void (async () => {
+  if (!btn || !mode) return;
+  void runAction(btn, async () => {
     ui.settings = await sendBg<CopilotSettings>({ type: "BG_SAVE_SETTINGS", payload: { autopilotMode: mode } });
     renderAll();
-    showToast(mode === "full_auto" ? "已切换为「全自动无人」档（5 重硬锁 + 双快照保护）" : `已切换为「${btn!.textContent}」档`);
-  })();
+    showToast(mode === "full_auto" ? "已切换为「全自动无人」档（5 重硬锁 + 双快照保护）" : `已切换为「${btn.textContent}」档`);
+  });
 });
 
 byId<HTMLInputElement>("chkAutopilotSchedule").addEventListener("change", (e) => {
-  const enabled = (e.currentTarget as HTMLInputElement).checked;
-  void (async () => {
-    ui.settings = await sendBg<CopilotSettings>({ type: "BG_SAVE_SETTINGS", payload: { autopilotEnabled: enabled } });
+  const autopilotEnabled = (e.currentTarget as HTMLInputElement).checked;
+  void runAction(null, async () => {
+    ui.settings = await sendBg<CopilotSettings>({ type: "BG_SAVE_SETTINGS", payload: { autopilotEnabled } });
     renderAll();
-    showToast(enabled ? "已开启后台定时自动守护" : "已暂停定时守护（仍可手动触发）");
-  })();
+    showToast(autopilotEnabled ? "已开启后台定时自动守护" : "已暂停定时守护（仍可手动触发）");
+  });
 });
 
-// ---------- Events: Run Wave, Stop & Pending Confirm ----------
-
-byId<HTMLButtonElement>("btnRunWaveNow").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    try {
-      const res = await sendBg<{ ok: boolean; summary: string }>({ type: "BG_RUN_DISPATCH_WAVE" });
-      showToast(res.summary);
-      await refreshAllState(true);
-    } catch (err) {
-      showToast(`⛔ ${err instanceof Error ? err.message : String(err)}`);
-      await refreshAllState(false);
-    }
-  }),
-);
-
-byId<HTMLButtonElement>("btnStopWaveNow").addEventListener("click", () => {
-  void sendBg({ type: "BG_STOP_AUTOPILOT" }).then(() => refreshAllState(false));
+onClick("btnRunWaveNow", async () => {
+  try { showToast((await sendBg<{ summary: string }>({ type: "BG_RUN_DISPATCH_WAVE" })).summary); await refreshAllState(true); }
+  catch (err) { showToast(`⛔ ${stripInternalErrorPrefix(err instanceof Error ? err.message : String(err))}`); await refreshAllState(false); }
 });
 
-byId<HTMLButtonElement>("btnConfirmSubmit").addEventListener("click", () => {
-  void sendBg({ type: "BG_CONFIRM_PENDING_DISPATCH", payload: { decision: "submit" } });
-});
-byId<HTMLButtonElement>("btnConfirmSkip").addEventListener("click", () => {
-  void sendBg({ type: "BG_CONFIRM_PENDING_DISPATCH", payload: { decision: "skip" } });
-});
-byId<HTMLButtonElement>("btnConfirmAbort").addEventListener("click", () => {
-  void sendBg({ type: "BG_STOP_AUTOPILOT" });
-});
+const stopWave = async () => { await sendBg({ type: "BG_STOP_AUTOPILOT" }); await refreshAllState(false); };
+onClick("btnStopWaveNow", stopWave);
+onClick("btnConfirmAbort", stopWave);
 
-// ---------- Events: Exception Inbox (1-Click Human Resolution) ----------
+for (const [id, decision] of [["btnConfirmSubmit", "submit"], ["btnConfirmSkip", "skip"]] as const) {
+  onClick(id, async () => {
+    const res = await sendBg<{ summary?: string }>({ type: "BG_CONFIRM_PENDING_DISPATCH", payload: { decision } });
+    if (res?.summary) showToast(res.summary);
+    await refreshAllState(true);
+  });
+}
 
 document.addEventListener("click", (e) => {
-  const copyBtn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-copy]");
-  if (copyBtn?.dataset.copy !== undefined) {
-    void copyText(copyBtn.dataset.copy, copyBtn.dataset.copyLabel || "内容");
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-copy]");
+  if (btn?.dataset.copy !== undefined) {
+    navigator.clipboard.writeText(btn.dataset.copy).then(
+      () => showToast(`已复制${btn.dataset.copyLabel || "内容"}`),
+      () => showToast(`请手动复制：${btn.dataset.copy!.slice(0, 32)}`),
+    );
   }
 });
 
 byId<HTMLDivElement>("exceptionList").addEventListener("click", (e) => {
-  const target = e.target as HTMLElement;
-
-  const dismissBtn = target.closest<HTMLButtonElement>("[data-exc-dismiss]");
-  if (dismissBtn?.dataset.excDismiss) {
-    const id = dismissBtn.dataset.excDismiss;
-    void withBusy(dismissBtn, async () => {
-      await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id } });
-      await refreshAllState(false);
-    });
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-exc-act]");
+  if (!btn) return;
+  const { excAct: act, excId: id = "", weaverId, freightFen, userId, pageKind, subTab } = btn.dataset;
+  if (act === "open-settings") return setSettingsVisible(true);
+  if (act === "auto-connect") {
+    void runAction(btn, async () => {
+      const res = await sendBg<{ connected: boolean; method: string; reason?: string }>({ type: "BG_AUTO_CONNECT" });
+      if (res.connected) {
+        showToast(res.method === "local_bootstrap" ? "✅ 已自动免密接入本机后台" : "✅ 已自动无感续期并恢复守护");
+        await refreshAllState(true);
+      } else {
+        showToast(res.reason ? `⚠️ ${stripInternalErrorPrefix(res.reason)}` : "请在顶部输入一次口令或在总控台点「插件一键配对」");
+        setSettingsVisible(false);
+      }
+    }, { busyText: "正在重连…" });
     return;
   }
 
-  const resumeBtn = target.closest<HTMLButtonElement>("[data-exc-resume]");
-  if (resumeBtn?.dataset.excResume) {
-    const id = resumeBtn.dataset.excResume;
-    void withBusy(resumeBtn, async () => {
-      await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id, resumeWave: true } });
+  if (act === "dismiss" || act === "resume") {
+    void runAction(btn, async () => {
+      await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id, ...(act === "resume" ? { resumeWave: true } : {}) } });
       await refreshAllState(false);
     });
-    return;
-  }
-
-  const overrideBtn = target.closest<HTMLButtonElement>("[data-exc-override-freight]");
-  if (overrideBtn?.dataset.excOverrideFreight) {
-    const id = overrideBtn.dataset.excOverrideFreight;
-    const weaverId = overrideBtn.dataset.weaverId!;
-    const freightFen = Number(overrideBtn.dataset.freightFen);
-    void withBusy(overrideBtn, async () => {
+  } else if (act === "reverify-audit") {
+    void runAction(btn, async () => {
+      await sendBg<{ violations: number }>({ type: "BG_RUN_AUTO_AUDIT" });
+      await refreshAllState(false);
+      const stillPresent = ui.autopilot.exceptions.some((x) => x.id === id);
+      showToast(stillPresent ? "⚠️ 复检仍未通过，请确认抖店页面已点保存后再试" : "✅ 复检通过，风险已自动清除");
+    }, { busyText: "复检中…" });
+  } else if ((act === "override-freight" || act === "retry-weaver") && weaverId) {
+    void runAction(btn, async () => {
       await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id } });
       const res = await sendBg<{ summary: string }>({
         type: "BG_RUN_DISPATCH_WAVE",
-        payload: { singleWeaverId: weaverId, overrideMaxFreightFen: freightFen },
+        payload: { singleWeaverId: weaverId, ...(act === "override-freight" ? { overrideMaxFreightFen: Number(freightFen) } : {}) },
       });
       showToast(res.summary);
       await refreshAllState(true);
     });
-    return;
-  }
-
-  const retryBtn = target.closest<HTMLButtonElement>("[data-exc-retry-weaver]");
-  if (retryBtn?.dataset.excRetryWeaver) {
-    const id = retryBtn.dataset.excRetryWeaver;
-    const weaverId = retryBtn.dataset.weaverId!;
-    void withBusy(retryBtn, async () => {
-      await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id } });
-      const res = await sendBg<{ summary: string }>({
-        type: "BG_RUN_DISPATCH_WAVE",
-        payload: { singleWeaverId: weaverId },
-      });
-      showToast(res.summary);
-      await refreshAllState(true);
+  } else if (act === "jump" && pageKind) {
+    void runAction(btn, async () => {
+      const tabId = await ensurePage(pageKind as SupportedDoudianPageKind);
+      if (pageKind === "address_list" && (subTab === "发货地配置" || subTab === "地址列表")) {
+        await sendTab({ type: "P1_FOCUS_ADDRESS_SUBTAB", payload: { tabLabel: subTab } }, tabId).catch(() => {});
+      }
     });
-    return;
-  }
-
-  const jumpBtn = target.closest<HTMLButtonElement>("[data-exc-jump]");
-  if (jumpBtn?.dataset.excJump) {
-    const kind = jumpBtn.dataset.excJump as SupportedDoudianPageKind;
-    void withBusy(jumpBtn, () => ensurePage(kind));
-    return;
-  }
-
-  const fillAddrBtn = target.closest<HTMLButtonElement>("[data-exc-fill-addr]");
-  if (fillAddrBtn?.dataset.excFillAddr) {
-    const exc = ui.autopilot.exceptions.find((x) => x.id === fillAddrBtn.dataset.excFillAddr);
-    const todo = exc?.addressTodo;
-    if (!todo?.address) {
-      showToast("该织女尚未在小程序填写家庭地址");
-      return;
-    }
-    const check = validateNewAddressForm({
-      alias: todo.doudianAddressAlias,
-      contactPhone: todo.address.contactPhone,
-      province: todo.address.province,
-      city: todo.address.city,
-      district: todo.address.district,
-      detail: todo.address.detail,
-      aftersaleRemark: "",
-    });
-    if (!check.valid) {
-      showToast(`⛔ 格式不合规：${check.errors[0]}`);
-      return;
-    }
-    void withBusy(
-      fillAddrBtn,
-      async () => {
-        await ensurePage("address_list");
-        const res = await sendTab<{ filledFields: string[] }>({
-          type: "P1_FILL_NEW_ADDRESS_MODAL",
-          payload: {
-            alias: todo.doudianAddressAlias,
-            contactPhone: todo.address!.contactPhone,
-            province: todo.address!.province,
-            city: todo.address!.city,
-            district: todo.address!.district,
-            detail: todo.address!.detail,
-            smartFillLine: todo.smartFillLine,
-            autoOpenModal: true,
-          },
-        });
-        showToast(
-          res.filledFields.length
-            ? `✅ 已填好（${res.filledFields.join("、")}），请在左侧填短信码并保存！`
-            : "已打开地址库，请先点左侧「新建地址」再点一次自动填表",
-        );
-      },
-      "正在自动跳页填表…",
-    );
-    return;
-  }
-
-  const priceBtn = target.closest<HTMLButtonElement>("[data-exc-price]");
-  if (priceBtn?.dataset.excPrice) {
-    const exc = ui.autopilot.exceptions.find((x) => x.id === priceBtn.dataset.excPrice);
-    const addr = exc?.addressTodo?.address;
+  } else if (act === "fill-addr") {
+    const todo = ui.autopilot.exceptions.find((x) => x.id === id)?.addressTodo;
+    if (!todo?.address) return showToast("该织女尚未在小程序填写家庭地址");
+    const check = validateNewAddressForm({ alias: todo.doudianAddressAlias, ...todo.address, aftersaleRemark: "" });
+    if (!check.valid) return showToast(`⛔ 格式不合规：${check.errors[0]}`);
+    void runAction(btn, async () => {
+      const tabId = await ensurePage("address_list");
+      const res = await sendTab<{ filledFields: string[] }>({ type: "P1_FILL_NEW_ADDRESS_MODAL", payload: { alias: todo.doudianAddressAlias, ...todo.address!, smartFillLine: todo.smartFillLine, autoOpenModal: true } }, tabId);
+      showToast(res.filledFields.length ? `✅ 已填好（${res.filledFields.join("、")}），请在左侧填短信码并保存！` : "已打开地址库，请先点左侧「新建地址」再点一次自动填表");
+    }, { busyText: "正在自动跳页填表…" });
+  } else if (act === "price") {
+    const addr = ui.autopilot.exceptions.find((x) => x.id === id)?.addressTodo?.address;
     if (!addr) return;
-    void withBusy(priceBtn, async () => {
-      await ensurePage("price_inquiry");
-      const res = await sendTab<{ filled: boolean; queryText: string }>({
-        type: "P1_FILL_PRICE_INQUIRY",
-        payload: { province: addr.province, city: addr.city, district: addr.district },
-      });
+    void runAction(btn, async () => {
+      const tabId = await ensurePage("price_inquiry");
+      const res = await sendTab<{ filled: boolean; queryText: string }>({ type: "P1_FILL_PRICE_INQUIRY", payload: { province: addr.province, city: addr.city, district: addr.district } }, tabId);
       showToast(res.filled ? `已填入查询地区：${res.queryText}` : `已打开查价页，请查 ${res.queryText}`);
     });
-    return;
-  }
-
-  const syncBtn = target.closest<HTMLButtonElement>("[data-exc-mark-synced]");
-  if (syncBtn?.dataset.excMarkSynced) {
-    const id = syncBtn.dataset.excMarkSynced;
-    const userId = syncBtn.dataset.userId!;
-    void withBusy(syncBtn, async () => {
-      await callAdmin("admin.syncWeaverDoudianAddress", {
-        userId,
-        state: "synced",
-        doudianShopId: ui.settings.doudianShopId,
-      });
+  } else if (act === "mark-synced" && userId) {
+    void runAction(btn, async () => {
+      await callAdmin("admin.syncWeaverDoudianAddress", { userId, state: "synced", doudianShopId: ui.settings.doudianShopId });
       await sendBg({ type: "BG_RESOLVE_EXCEPTION", payload: { exceptionId: id } });
       showToast("✅ 已标记可用！该织女即刻可接抖店单");
       await refreshAllState(true);
@@ -598,316 +241,318 @@ byId<HTMLDivElement>("exceptionList").addEventListener("click", (e) => {
   }
 });
 
-// ---------- Events: Emergency Manual Tools & CSV/.xlsx Fallback ----------
+const manualOut = () => byId<HTMLDivElement>("manualToolResult");
+const fallbackOut = () => byId<HTMLDivElement>("fallbackResult");
 
-byId<HTMLButtonElement>("btnManualSyncOrders").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("manualToolResult");
-    try {
-      const res = await sendBg<{ summary: string }>({ type: "BG_RUN_AUTO_SYNC_ORDERS" });
-      out.textContent = res.summary;
-      await refreshAllState(true);
-    } catch (err) {
-      out.textContent = `⛔ ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
+onClick("btnManualFullSync", async () => {
+  const res = await sendBg<{ summary: string }>({ type: "BG_RUN_FULL_SYNC_AND_AUDIT" });
+  manualOut().textContent = `✅ ${res.summary}`;
+  await refreshAllState(true);
+}, { busyText: "同步与体检中…", resultEl: manualOut() });
 
-byId<HTMLButtonElement>("btnManualReconcile").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("manualToolResult");
-    try {
-      const res = await sendBg<{ summary: string }>({ type: "BG_RUN_AUTO_RECONCILE", payload: { includeBills: true } });
-      out.textContent = `✅ ${res.summary}`;
-      await refreshAllState(true);
-    } catch (err) {
-      out.textContent = `⛔ ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
+onClick("btnManualSyncOrders", async () => { manualOut().textContent = (await sendBg<{ summary: string }>({ type: "BG_RUN_AUTO_SYNC_ORDERS" })).summary; await refreshAllState(true); }, { resultEl: manualOut() });
+onClick("btnManualReconcile", async () => { manualOut().textContent = `✅ ${(await sendBg<{ summary: string }>({ type: "BG_RUN_AUTO_RECONCILE", payload: { includeBills: true } })).summary}`; await refreshAllState(true); }, { resultEl: manualOut() });
+onClick("btnManualAudit", async () => {
+  const { violations } = await sendBg<{ violations: number }>({ type: "BG_RUN_AUTO_AUDIT" });
+  manualOut().textContent = violations === 0 ? "✅ 开关与在架库存全部安全！" : `⚠️ 检出 ${violations} 项风险，已推送到上方异常收件箱。`;
+  await refreshAllState(false);
+}, { resultEl: manualOut() });
 
-byId<HTMLButtonElement>("btnManualAudit").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("manualToolResult");
-    try {
-      const res = await sendBg<{ violations: number }>({ type: "BG_RUN_AUTO_AUDIT" });
-      out.textContent = res.violations === 0 ? "✅ 开关与在架库存全部安全！" : `⚠️ 检出 ${res.violations} 项风险，已推送到上方异常收件箱。`;
-      await refreshAllState(false);
-    } catch (err) {
-      out.textContent = `⛔ ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
+onClick("btnManualCaptureShipped", async () => {
+  const tabId = await ensurePage("online_post");
+  await sendTab({ type: "P0_SWITCH_ONLINE_POST_TAB", payload: { tab: "shipped" } }, tabId);
+  const deduped = deduplicateScrapedLogistics((await sendTab<{ rows: ScrapedShippedRow[] }>({ type: "P0_SCRAPE_SHIPPED_WAYBILLS", payload: { maxPages: 5 } }, tabId)).rows);
+  if (deduped.rows.length === 0) { manualOut().textContent = "⚠️ 「已寄件」当前未读到运单号。"; return; }
+  const res = await callAdmin<{ pickupScheduledUpdated: number; shippedUpdated: number }>("admin.importDouyinLogistics", { rows: deduped.rows });
+  await sendBg({ type: "BG_RECORD_MANUAL_WAYBILLS", payload: { count: deduped.rows.length } });
+  manualOut().textContent = `✅ 已回传 ${deduped.rows.length} 个运单（待揽 ${res.pickupScheduledUpdated}、实揽 ${res.shippedUpdated}）。`;
+  await refreshAllState(true);
+}, { resultEl: manualOut() });
 
-byId<HTMLButtonElement>("btnManualCaptureShipped").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("manualToolResult");
+onClick("btnCheckDeleteLocks", async () => {
+  const reportEl = byId<HTMLDivElement>("deleteLockReport");
+  const targetWeaverNo = byId<HTMLInputElement>("deleteLockWeaverNo").value.trim().toUpperCase();
+  if (!targetWeaverNo) return showToast("请先输入织女短码");
+  try {
+    const tabId = await ensurePage("address_list");
+    const scraped = await sendTab<{ rows: ScrapedAddressRow[] }>({ type: "P1_SCRAPE_ADDRESS_BOOK", payload: { targetWeaverNo, maxPages: 10 } }, tabId);
+    const knownGroup = ui.dispatchGroups.find((g) => g.weaverNo.toUpperCase() === targetWeaverNo);
+    const knownUserId = knownGroup?.weaverId ?? ui.addressTodos.find((t) => t.weaverNo.toUpperCase() === targetWeaverNo)?.userId;
+    let inFlightPackageCount: number | null = null;
+    let lock1UnknownReason: string | undefined;
     try {
-      await ensurePage("online_post");
-      await sendTab({ type: "P0_SWITCH_ONLINE_POST_TAB", payload: { tab: "shipped" } });
-      const scraped = await sendTab<{ rows: ScrapedShippedRow[] }>({ type: "P0_SCRAPE_SHIPPED_WAYBILLS" });
-      const deduped = deduplicateScrapedLogistics(scraped.rows);
-      if (deduped.rows.length === 0) {
-        out.textContent = "⚠️ 「已寄件」当前未读到运单号。";
-        return;
-      }
-      const res = await callAdmin<{ pickupScheduledUpdated: number; shippedUpdated: number }>(
-        "admin.importDouyinLogistics",
-        { rows: deduped.rows },
+      const pre = await callAdmin<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>(
+        "admin.checkWeaverAddressDeletePreflight",
+        { weaverNo: targetWeaverNo, ...(knownUserId ? { userId: knownUserId } : {}), doudianShopId: ui.settings.doudianShopId },
       );
-      out.textContent = `✅ 已回传 ${deduped.rows.length} 个运单（待揽 ${res.pickupScheduledUpdated}、实揽 ${res.shippedUpdated}）。`;
-      await refreshAllState(true);
+      if (pre.userExists === false) lock1UnknownReason = `后台未找到短码 ${targetWeaverNo} 的织女档案，无法确认在途包裹数，禁止删除！`;
+      else if (Array.isArray(pre.inFlightPackageIds)) inFlightPackageCount = pre.inFlightPackageIds.length;
+      else if (typeof pre.canDelete === "boolean") inFlightPackageCount = pre.canDelete ? 0 : 1;
+      else lock1UnknownReason = "后台预检返回缺少在途包裹字段，按安全默认禁止删除！";
     } catch (err) {
-      out.textContent = `⛔ ${err instanceof Error ? err.message : String(err)}`;
+      if (knownGroup && knownGroup.packageCount > 0) inFlightPackageCount = knownGroup.packageCount;
+      else lock1UnknownReason = `后台在途包裹预检不可用（${(err instanceof Error ? err.message : String(err)).slice(0, 48)}），无法证明全链路零在途，禁止删除！`;
     }
-  }),
-);
-
-byId<HTMLButtonElement>("btnCheckDeleteLocks").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const reportEl = byId<HTMLDivElement>("deleteLockReport");
-    const targetWeaverNo = byId<HTMLInputElement>("deleteLockWeaverNo").value.trim().toUpperCase();
-    if (!targetWeaverNo) {
-      showToast("请先输入织女短码");
-      return;
-    }
-    try {
-      await ensurePage("address_list");
-      const scraped = await sendTab<{ rows: ScrapedAddressRow[] }>({ type: "P1_SCRAPE_ADDRESS_BOOK" });
-      const inFlight = ui.dispatchGroups.find((g) => g.weaverNo.toUpperCase() === targetWeaverNo)?.packageCount ?? 0;
-      const report = evaluateAddressDeleteLocks({
-        targetWeaverNo,
-        inFlightPackageCount: inFlight,
-        rows: scraped.rows,
-      });
-      const banner = report.safeToDelete
-        ? `<div class="alert-banner alert-ok">✅ 3 把安全锁全绿！可先去后台冷降级再手工删除。</div>`
-        : `<div class="alert-banner alert-danger">⛔ 禁止删除！触发安全锁拦截。</div>`;
-      reportEl.innerHTML =
-        banner +
-        report.locks
-          .map(
-            (l) =>
-              `<div class="row-card ${l.passed ? "is-ok-card" : "is-critical"}"><div class="row-head"><span class="row-title">${esc(l.label)}</span><span class="pill ${l.passed ? "pill-ok" : "pill-danger"}">${l.passed ? "安全" : "拦截"}</span></div><div class="row-meta">${esc(l.detail)}</div></div>`,
-          )
-          .join("");
-    } catch (err) {
-      reportEl.innerHTML = `<div class="alert-banner alert-danger">⛔ ${esc(err instanceof Error ? err.message : String(err))}</div>`;
-    }
-  }),
-);
-
-byId<HTMLButtonElement>("btnLookupOrder").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const id = byId<HTMLInputElement>("manualOrderIdInput").value.trim();
-    if (!id) return;
-    const box = byId<HTMLDivElement>("singleOrderResult");
-    try {
-      const card = await callAdmin<OrderFulfillmentCard>("admin.lookupOrderFulfillmentCard", { externalOrderId: id });
-      const guard = evaluateAftersaleGuard(card);
-      const copyStr = [
-        `订单号：${card.externalOrderId}`,
-        `包裹号：${card.packageId ?? "-"}`,
-        `状态：${card.packageStatus ?? "-"}`,
-        `织女短码：${card.weaverNo ?? "-"}`,
-        card.bagQrCode ? `唯一袋码：${card.bagQrCode}` : "",
-        card.trackingNo ? `运单号：${card.trackingNo}` : "",
-      ]
-        .filter(Boolean)
-        .join(" | ");
-      box.innerHTML =
-        `<div class="alert-banner ${guard.severity === "danger" ? "alert-danger" : guard.severity === "safe" ? "alert-ok" : "alert-warn"}">${esc(guard.headline)}</div>` +
-        `<div class="row-card">${guard.bullets.map((b) => `<div class="row-meta">• ${esc(b)}</div>`).join("")}${card.found ? `<button class="btn-ghost btn-sm" type="button" data-copy="${esc(copyStr)}" data-copy-label="无敏举证">复制无敏举证</button>` : ""}</div>`;
-    } catch (err) {
-      box.innerHTML = `<div class="alert-banner alert-danger">⛔ ${esc(err instanceof Error ? err.message : String(err))}</div>`;
-    }
-  }),
-);
-
-byId<HTMLInputElement>("fileOrders").addEventListener("change", async (e) => {
-  const file = (e.currentTarget as HTMLInputElement).files?.[0];
-  if (!file) return;
-  const out = byId<HTMLDivElement>("fallbackResult");
-  const mapped = mapDouyinOrderRows(parseCsvText(decodeCsvBytes(new Uint8Array(await file.arrayBuffer()))));
-  if (mapped.errors.length) {
-    out.textContent = `⛔ 订单表错误：${mapped.errors.slice(0, 3).join("；")}`;
-    return;
+    const report = evaluateAddressDeleteLocks({ targetWeaverNo, inFlightPackageCount, lock1UnknownReason, rows: scraped.rows });
+    reportEl.innerHTML =
+      (report.safeToDelete ? `<div class="alert-banner alert-ok">✅ 3 把安全锁全绿！可先去后台冷降级再手工删除。</div>` : `<div class="alert-banner alert-danger">⛔ 禁止删除！触发安全锁拦截。</div>`) +
+      report.locks.map((l) => `<div class="row-card ${l.passed ? "is-ok-card" : "is-critical"}"><div class="row-head"><span class="row-title">${esc(l.label)}</span><span class="pill ${l.passed ? "pill-ok" : "pill-danger"}">${l.passed ? "安全" : "拦截"}</span></div><div class="row-meta">${esc(l.detail)}</div></div>`).join("");
+  } catch (err) {
+    reportEl.innerHTML = `<div class="alert-banner alert-danger">⛔ ${esc(stripInternalErrorPrefix(err instanceof Error ? err.message : String(err)))}</div>`;
   }
-  ui.fallbackOrders = mapped.rows;
-  out.textContent = `✅ 已加载订单表：${mapped.rows.length} 条。`;
 });
 
-byId<HTMLInputElement>("fileAftersales").addEventListener("change", async (e) => {
-  const file = (e.currentTarget as HTMLInputElement).files?.[0];
-  if (!file) return;
-  const out = byId<HTMLDivElement>("fallbackResult");
-  const mapped = mapDouyinRefundRows(parseCsvText(decodeCsvBytes(new Uint8Array(await file.arrayBuffer()))));
-  if (mapped.errors.length) {
-    out.textContent = `⛔ 售后表错误：${mapped.errors.slice(0, 3).join("；")}`;
-    return;
+onClick("btnLookupOrder", async () => {
+  const id = byId<HTMLInputElement>("manualOrderIdInput").value.trim();
+  if (!id) return;
+  const box = byId<HTMLDivElement>("singleOrderResult");
+  try {
+    const card = await callAdmin<OrderFulfillmentCard>("admin.lookupOrderFulfillmentCard", { externalOrderId: id });
+    const guard = evaluateAftersaleGuard(card);
+    const copyStr = [`订单号：${card.externalOrderId}`, `包裹号：${card.packageId ?? "-"}`, `状态：${card.packageStatus ?? "-"}`, `织女短码：${card.weaverNo ?? "-"}`, card.bagQrCode ? `唯一袋码：${card.bagQrCode}` : "", card.trackingNo ? `运单号：${card.trackingNo}` : ""].filter(Boolean).join(" | ");
+    const cls = guard.severity === "danger" ? "alert-danger" : guard.severity === "safe" ? "alert-ok" : "alert-warn";
+    box.innerHTML =
+      `<div class="alert-banner ${cls}">${esc(guard.headline)}</div>` +
+      `<div class="row-card">${guard.bullets.map((b) => `<div class="row-meta">• ${esc(b)}</div>`).join("")}${card.found ? `<button class="btn-ghost btn-sm" type="button" data-copy="${esc(copyStr)}" data-copy-label="无敏举证">复制无敏举证</button>` : ""}</div>`;
+  } catch (err) {
+    box.innerHTML = `<div class="alert-banner alert-danger">⛔ ${esc(stripInternalErrorPrefix(err instanceof Error ? err.message : String(err)))}</div>`;
   }
-  ui.fallbackAftersales = mapped.rows;
-  out.textContent = `✅ 已加载售后表：${mapped.rows.length} 条。`;
 });
 
-byId<HTMLButtonElement>("btnCommitCsvFallback").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("fallbackResult");
-    try {
-      const res = await callAdmin<any>("admin.commitDouyinCsv", {
-        orderRows: ui.fallbackOrders,
-        ...(ui.fallbackAftersales.length > 0 ? { refundRows: ui.fallbackAftersales } : {}),
-        confirmZeroRefundsToday: byId<HTMLInputElement>("chkZeroRefund").checked,
-        doudianShopId: ui.settings.doudianShopId,
-      });
-      out.textContent = `✅ 表格入库完成：新增 ${res.createdPackages} 单，拦退 ${res.cancelledPreMake} 单。`;
-      await refreshAllState(true);
-    } catch (err) {
-      out.textContent = `⛔ ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
-
-byId<HTMLInputElement>("fileParcelXlsx").addEventListener("change", async (e) => {
-  const file = (e.currentTarget as HTMLInputElement).files?.[0];
-  if (!file) return;
-  const out = byId<HTMLDivElement>("fallbackResult");
-  const mapped = mapDouyinParcelCenterRows(await parseSpreadsheetBytes(await file.arrayBuffer()));
-  if (mapped.errors.length) {
-    out.textContent = `⛔ 包裹表错误：${mapped.errors.slice(0, 3).join("；")}`;
-    return;
-  }
-  ui.fallbackLogistics = mapped.rows;
-  out.textContent = `✅ 已解析包裹表：${mapped.rows.length} 单。`;
-});
-
-byId<HTMLInputElement>("fileBillXlsx").addEventListener("change", async (e) => {
-  const file = (e.currentTarget as HTMLInputElement).files?.[0];
-  if (!file) return;
-  const out = byId<HTMLDivElement>("fallbackResult");
-  const mapped = mapDouyinShippingBillRows(await parseSpreadsheetBytes(await file.arrayBuffer()));
-  if (mapped.errors.length) {
-    out.textContent = `⛔ 账单表错误：${mapped.errors.slice(0, 3).join("；")}`;
-    return;
-  }
-  ui.fallbackBills = mapped.bills;
-  out.textContent = `✅ 已解析账单表：${mapped.bills.length} 笔。`;
-});
-
-byId<HTMLButtonElement>("btnPushLogistics").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("fallbackResult");
-    if (ui.fallbackLogistics.length === 0) {
-      out.textContent = "⚠️ 请先选择包裹中心 .xlsx 文件。";
-      return;
-    }
-    const res = await callAdmin<any>("admin.importDouyinLogistics", { rows: ui.fallbackLogistics });
-    out.textContent = `✅ 表格回流：待揽 ${res.pickupScheduledUpdated}、实揽 ${res.shippedUpdated}、签收 ${res.signedUpdated}。`;
-    await refreshAllState(true);
-  }),
-);
-
-byId<HTMLButtonElement>("btnPushBills").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("fallbackResult");
-    if (ui.fallbackBills.length === 0) {
-      out.textContent = "⚠️ 请先选择寄件账单 .xlsx 文件。";
-      return;
-    }
-    const res = await callAdmin<{ updatedCount: number }>("admin.reconcileDouyinShippingBills", {
-      bills: ui.fallbackBills.map((b) => ({ trackingNo: b.trackingNo, totalCostFen: b.totalCostFen })),
-    });
-    out.textContent = `✅ 运费回填完成：更新 ${res.updatedCount} 笔。`;
-  }),
-);
-
-// ---------- Events: Settings ----------
-
-byId<HTMLButtonElement>("btnPasscodeLogin").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("settingsResult");
-    const endpointUrl = byId<HTMLInputElement>("setEndpoint").value.trim();
-    const passcode = byId<HTMLInputElement>("setPasscode").value.trim();
-    if (!endpointUrl || !passcode) {
-      out.textContent = "⚠️ 请填写后台地址与运营口令";
-      return;
-    }
-    try {
-      const res = await sendBg<{ token: string }>({
-        type: "BG_ADMIN_LOGIN",
-        payload: { endpointUrl, passcode },
-      });
-      byId<HTMLTextAreaElement>("setJwt").value = res.token;
-      byId<HTMLInputElement>("setPasscode").value = "";
-      out.textContent = "✅ 登录成功，正在返回驾驶舱…";
-      await refreshAllState(true);
-      setTimeout(() => setSettingsVisible(false), 500);
-    } catch (err) {
-      out.textContent = `⛔ 登录失败：${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
-
-byId<HTMLButtonElement>("btnSaveSettings").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("settingsResult");
-    const yuan = Number.parseFloat(byId<HTMLInputElement>("setMaxFreightYuan").value || "6");
-    const minSec = Number.parseFloat(byId<HTMLInputElement>("setMinPaceSec").value || "4");
-    const maxSec = Number.parseFloat(byId<HTMLInputElement>("setMaxPaceSec").value || "9");
-    ui.settings = await sendBg<CopilotSettings>({
-      type: "BG_SAVE_SETTINGS",
-      payload: {
-        endpointUrl: byId<HTMLInputElement>("setEndpoint").value.trim(),
-        adminToken: byId<HTMLTextAreaElement>("setJwt").value.trim(),
-        doudianShopId: byId<HTMLInputElement>("setShopId").value.trim() || "D1",
-        maxFreightFen: Number.isFinite(yuan) && yuan > 0 ? Math.round(yuan * 100) : 600,
-        primaryCarrier: byId<HTMLInputElement>("setPrimaryCarrier").value.trim(),
-        fallbackCarrier: byId<HTMLInputElement>("setFallbackCarrier").value.trim(),
-        dispatchTimeCst: byId<HTMLInputElement>("setDispatchTime").value.trim() || "15:30",
-        reconcileTimeCst: byId<HTMLInputElement>("setReconcileTime").value.trim() || "09:30",
-        orderSyncIntervalMin: Number.parseInt(byId<HTMLInputElement>("setSyncInterval").value || "30", 10),
-        consecutiveFailLimit: Number.parseInt(byId<HTMLInputElement>("setFailLimit").value || "2", 10),
-        minPaceDelayMs: Math.max(1500, Math.round(minSec * 1000)),
-        maxPaceDelayMs: Math.max(2500, Math.round(maxSec * 1000)),
-        l1FastModelUrl: byId<HTMLInputElement>("setL1Url").value.trim(),
-        l1FastModelKey: byId<HTMLInputElement>("setL1Key").value.trim(),
-        l1MinConfidence: Number.parseFloat(byId<HTMLInputElement>("setL1Conf").value || "0.95"),
-        l2SlowModelUrl: byId<HTMLInputElement>("setL2Url").value.trim(),
-        l2SlowModelKey: byId<HTMLInputElement>("setL2Key").value.trim(),
-        alertWebhookUrl: byId<HTMLInputElement>("setWebhookUrl").value.trim(),
-      },
-    });
-    out.textContent = "✅ 全部设置已保存并同步定时计划。";
-    await refreshAllState(true);
-  }),
-);
-
-byId<HTMLButtonElement>("btnTestConnection").addEventListener("click", (e) =>
-  withBusy(e.currentTarget as HTMLButtonElement, async () => {
-    const out = byId<HTMLDivElement>("settingsResult");
-    try {
-      const ov = await callAdmin<{ doudianDispatchGroups?: unknown[]; doudianAddressTodos?: unknown[] }>(
-        "admin.overview",
-      );
-      out.textContent = `✅ 连接正常：待发织女 ${ov.doudianDispatchGroups?.length ?? 0} 位，待录址 ${ov.doudianAddressTodos?.length ?? 0} 人。`;
-      await refreshAllState(true);
-    } catch (err) {
-      out.textContent = `⛔ 连接失败：${err instanceof Error ? err.message : String(err)}`;
-    }
-  }),
-);
-
-// Live background push updates
-if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-  chrome.runtime.onMessage.addListener((msg: { type?: string }) => {
-    if (msg?.type === "SP_STATE_UPDATED") {
-      void refreshAllState(false);
-    }
+function bindFileInput<T>(
+  id: string, label: string,
+  parse: (buf: ArrayBuffer) => Promise<{ data: T[]; errors: string[] }> | { data: T[]; errors: string[] },
+  assign: (rows: T[]) => void, unit: string,
+): void {
+  byId<HTMLInputElement>(id).addEventListener("change", (e) => {
+    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+    if (!file) return;
+    void runAction(null, async () => {
+      const res = await parse(await file.arrayBuffer());
+      if (res.errors.length) { fallbackOut().textContent = `⛔ ${label}错误：${res.errors.slice(0, 3).join("；")}`; return; }
+      assign(res.data);
+      fallbackOut().textContent = `✅ 已加载${label}：${res.data.length} ${unit}。`;
+    }, { resultEl: fallbackOut() });
   });
 }
 
-// ---------- Boot ----------
-void (async () => {
+bindFileInput("fileOrders", "订单表", (buf) => { const m = mapDouyinOrderRows(parseCsvText(decodeCsvBytes(new Uint8Array(buf)))); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackOrders = r; }, "条");
+bindFileInput("fileAftersales", "售后表", (buf) => { const m = mapDouyinRefundRows(parseCsvText(decodeCsvBytes(new Uint8Array(buf)))); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackAftersales = r; }, "条");
+bindFileInput("fileParcelXlsx", "包裹表", async (buf) => { const m = mapDouyinParcelCenterRows(await parseSpreadsheetBytes(buf)); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackLogistics = r; }, "单");
+bindFileInput("fileBillXlsx", "账单表", async (buf) => { const m = mapDouyinShippingBillRows(await parseSpreadsheetBytes(buf)); return { data: m.bills, errors: m.errors }; }, (r) => { ui.fallbackBills = r; }, "笔");
+
+onClick("btnCommitCsvFallback", async () => {
+  const res = await callAdmin<any>("admin.commitDouyinCsv", {
+    orderRows: ui.fallbackOrders,
+    ...(ui.fallbackAftersales.length > 0 ? { refundRows: ui.fallbackAftersales } : {}),
+    confirmZeroRefundsToday: byId<HTMLInputElement>("chkZeroRefund").checked,
+    doudianShopId: ui.settings.doudianShopId,
+  });
+  fallbackOut().textContent = `✅ 表格入库完成：新增 ${res.createdPackages} 单，拦退 ${res.cancelledPreMake} 单。`;
   await refreshAllState(true);
-  if (!ui.connected) setSettingsVisible(true);
-})();
+}, { resultEl: fallbackOut() });
+
+onClick("btnPushLogistics", async () => {
+  if (ui.fallbackLogistics.length === 0) { fallbackOut().textContent = "⚠️ 请先选择包裹中心 .xlsx 文件。"; return; }
+  const res = await callAdmin<any>("admin.importDouyinLogistics", { rows: ui.fallbackLogistics });
+  fallbackOut().textContent = `✅ 表格回流：待揽 ${res.pickupScheduledUpdated}、实揽 ${res.shippedUpdated}、签收 ${res.signedUpdated}。`;
+  await refreshAllState(true);
+}, { resultEl: fallbackOut() });
+
+onClick("btnPushBills", async () => {
+  if (ui.fallbackBills.length === 0) { fallbackOut().textContent = "⚠️ 请先选择寄件账单 .xlsx 文件。"; return; }
+  const res = await callAdmin<{ updatedCount: number }>("admin.reconcileDouyinShippingBills", {
+    bills: ui.fallbackBills.map((b) => ({ trackingNo: b.trackingNo, totalCostFen: b.totalCostFen })),
+  });
+  fallbackOut().textContent = `✅ 运费回填完成：更新 ${res.updatedCount} 笔。`;
+}, { resultEl: fallbackOut() });
+
+const settingsOut = () => byId<HTMLDivElement>("settingsResult");
+
+async function loginWithPasscode(endpointUrl: string, passcode: string): Promise<void> {
+  const cleanUrl = endpointUrl.trim();
+  const cleanPass = passcode.trim();
+  if (!cleanUrl || !cleanPass) { showToast("⚠️ 请填写后台地址与运营口令"); return; }
+  if (!isAllowedExternalEndpointUrl(cleanUrl)) { showToast("⛔ 后台地址仅允许 https:// 或本机地址"); return; }
+  const res = await sendBg<{ token: string }>({ type: "BG_ADMIN_LOGIN", payload: { endpointUrl: cleanUrl, passcode: cleanPass } });
+  byId<HTMLTextAreaElement>("setJwt").value = res.token;
+  byId<HTMLInputElement>("quickPasscode").value = "";
+  showToast("✅ 登录成功！已开启 30 天无感自动续期并开始同步");
+  await refreshAllState(true);
+}
+
+async function loginWithPairingCode(rawCode: string): Promise<void> {
+  const clean = rawCode.trim();
+  if (!clean) { showToast("⚠️ 未检测到配对码，请先在总控台点「插件一键配对」"); return; }
+  const res = await sendBg<{ token: string }>({ type: "BG_PAIR_LOGIN", payload: { pairingCode: clean } });
+  byId<HTMLTextAreaElement>("setJwt").value = res.token;
+  byId<HTMLInputElement>("pairCodeInput").value = "";
+  byId<HTMLDivElement>("pairManualRow").classList.add("hidden");
+  showToast("✅ 总控台一键配对成功，已自动开始同步");
+  await refreshAllState(true);
+}
+
+async function tryClipboardPairLogin(): Promise<void> {
+  let clip = "";
+  try { clip = (await navigator.clipboard.readText()).trim(); } catch { }
+  if (clip.startsWith("wxtz-pair:")) {
+    await loginWithPairingCode(clip);
+    return;
+  }
+  const row = byId<HTMLDivElement>("pairManualRow");
+  row.classList.remove("hidden");
+  byId<HTMLInputElement>("pairCodeInput").focus();
+  showToast("请粘贴总控台配对码后点「直连」");
+}
+
+async function applyEndpointChange(rawUrl: string, manualJwt?: string, resultEl?: HTMLElement | null): Promise<void> {
+  const cleanUrl = rawUrl.trim();
+  if (!isAllowedExternalEndpointUrl(cleanUrl)) {
+    const msg = "⛔ 后台地址仅允许 https:// 或本机 http://127.0.0.1 / http://localhost";
+    if (resultEl) resultEl.textContent = msg; else showToast(msg);
+    return;
+  }
+  const patch: Partial<CopilotSettings> = { endpointUrl: cleanUrl };
+  if (manualJwt !== undefined && manualJwt.trim()) patch.adminToken = manualJwt.trim();
+  ui.settings = await sendBg<CopilotSettings>({ type: "BG_SAVE_SETTINGS", payload: patch });
+  fillSettingsForm();
+  if (isLocalhostEndpointUrl(cleanUrl)) {
+    const auto = await sendBg<{ connected: boolean; method: string }>({ type: "BG_AUTO_CONNECT", payload: { endpointUrl: cleanUrl } });
+    if (auto.connected) {
+      const msg = "✅ 已切换并自动免密接入本机后台";
+      if (resultEl) resultEl.textContent = msg; else showToast(msg);
+      await refreshAllState(true);
+      if (ui.showingSettings) setTimeout(() => setSettingsVisible(false), 350);
+      return;
+    }
+  }
+  const msg = "✅ 后台地址已切换，旧环境缓存已自动清空";
+  if (resultEl) resultEl.textContent = msg; else showToast(msg);
+  await refreshAllState(true);
+}
+
+async function triggerAutoConnect(endpointOverride?: string, resultEl?: HTMLElement | null): Promise<void> {
+  const res = await sendBg<{ connected: boolean; method: string; reason?: string }>({
+    type: "BG_AUTO_CONNECT",
+    payload: endpointOverride ? { endpointUrl: endpointOverride } : undefined,
+  });
+  if (res.connected) {
+    const msg = res.method === "local_bootstrap" ? "✅ 已一键免密接入本机后台" : "✅ 已自动无感续期登录";
+    if (resultEl) resultEl.textContent = msg; else showToast(msg);
+    await refreshAllState(true);
+    if (ui.showingSettings) setTimeout(() => setSettingsVisible(false), 350);
+  } else {
+    const msg = res.reason ? `⚠️ ${stripInternalErrorPrefix(res.reason)}` : "⚠️ 未检测到可自动续期的会话，请返回驾驶舱登录或在总控台点「插件一键配对」";
+    if (resultEl) resultEl.textContent = msg; else showToast(msg);
+    if (ui.showingSettings) setSettingsVisible(false);
+  }
+}
+
+onClick("btnQuickPasscodeLogin", async () => {
+  await loginWithPasscode(ui.settings.endpointUrl, byId<HTMLInputElement>("quickPasscode").value);
+}, { busyText: "登录中…", errorPrefix: "⛔ 登录失败：" });
+
+onClick("btnQuickLocalLogin", async () => {
+  await triggerAutoConnect(ui.settings.endpointUrl);
+}, { busyText: "连接中…" });
+
+onClick("btnPastePairCode", async () => { await tryClipboardPairLogin(); }, { busyText: "配对中…", errorPrefix: "⛔ 配对失败：" });
+onClick("btnPairCodeSubmit", async () => {
+  await loginWithPairingCode(byId<HTMLInputElement>("pairCodeInput").value);
+}, { busyText: "直连中…", errorPrefix: "⛔ 配对失败：" });
+
+byId<HTMLButtonElement>("btnToggleQuickEndpoint").addEventListener("click", () => {
+  const row = byId<HTMLDivElement>("quickEndpointRow");
+  row.classList.toggle("hidden");
+  if (!row.classList.contains("hidden")) {
+    const inp = byId<HTMLInputElement>("quickEndpointInput");
+    inp.value = ui.settings.endpointUrl;
+    inp.focus();
+  }
+});
+onClick("btnApplyQuickEndpoint", async () => {
+  await applyEndpointChange(byId<HTMLInputElement>("quickEndpointInput").value);
+  byId<HTMLDivElement>("quickEndpointRow").classList.add("hidden");
+}, { busyText: "应用中…" });
+
+byId<HTMLButtonElement>("btnToggleSettingsEndpoint").addEventListener("click", () => {
+  const box = byId<HTMLDivElement>("settingsEndpointBox");
+  box.classList.toggle("hidden");
+  if (!box.classList.contains("hidden")) fillSettingsForm();
+});
+onClick("btnApplySettingsEndpoint", async () => {
+  const jwtVal = byId<HTMLTextAreaElement>("setJwt").value.trim();
+  const changedJwt = jwtVal !== (ui.settings.adminToken ?? "").trim() ? jwtVal : undefined;
+  await applyEndpointChange(byId<HTMLInputElement>("setEndpoint").value, changedJwt, settingsOut());
+}, { busyText: "切换中…", resultEl: settingsOut() });
+
+onClick("btnSettingsReconnect", async () => {
+  await triggerAutoConnect(ui.settings.endpointUrl, settingsOut());
+}, { busyText: "重连中…", resultEl: settingsOut() });
+
+onClick("btnTestConnection", async () => {
+  const ov = await callAdmin<{ doudianDispatchGroups?: unknown[]; doudianAddressTodos?: unknown[] }>("admin.overview");
+  settingsOut().textContent = `✅ 连接正常：待发织女 ${ov.doudianDispatchGroups?.length ?? 0} 位，待录址 ${ov.doudianAddressTodos?.length ?? 0} 人。`;
+  await refreshAllState(true);
+}, { resultEl: settingsOut(), errorPrefix: "⛔ 连接失败：" });
+
+byId<HTMLInputElement>("quickPasscode").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") byId<HTMLButtonElement>("btnQuickPasscodeLogin").click();
+});
+byId<HTMLInputElement>("pairCodeInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") byId<HTMLButtonElement>("btnPairCodeSubmit").click();
+});
+byId<HTMLInputElement>("quickEndpointInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") byId<HTMLButtonElement>("btnApplyQuickEndpoint").click();
+});
+
+// Auto-save every rule, toggle, and advanced setting immediately on change (zero buried Save button)
+let saveBadgeTimer: ReturnType<typeof setTimeout> | null = null;
+function flashAutoSaveBadge(text: string): void {
+  const el = document.getElementById("autoSaveBadge");
+  if (!el) return;
+  el.textContent = text;
+  if (saveBadgeTimer) clearTimeout(saveBadgeTimer);
+  saveBadgeTimer = setTimeout(() => { el.textContent = "修改自动保存"; }, 2200);
+}
+
+byId<HTMLElement>("view-settings").addEventListener("change", (e) => {
+  const target = e.target as HTMLInputElement | null;
+  if (!target?.id || !target.dataset.autosaveField) return;
+  const patch = readSettingsFieldValue(target.id);
+  if (!patch) return;
+  void runAction(null, async () => {
+    const maybeUrl = patch.alertWebhookUrl ?? patch.l1FastModelUrl ?? patch.l2SlowModelUrl;
+    if (typeof maybeUrl === "string" && maybeUrl.trim() && typeof chrome !== "undefined" && chrome.permissions?.request) {
+      try {
+        const u = new URL(maybeUrl.trim());
+        if (u.protocol === "https:") await chrome.permissions.request({ origins: [`${u.origin}/*`] });
+      } catch { }
+    }
+    ui.settings = await sendBg<CopilotSettings>({ type: "BG_SAVE_SETTINGS", payload: patch });
+    renderAll();
+    flashAutoSaveBadge("已自动保存 ✓");
+  }, { resultEl: settingsOut() });
+});
+
+renderSettingsFields();
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg: { type?: string }) => {
+    if (msg?.type === "SP_STATE_UPDATED") void refreshAllState(false);
+  });
+}
+
+// Automatically open or focus a Doudian tab whenever the sidepanel opens
+void sendBg({ type: "BG_ENSURE_DOUDIAN_OPEN" }).catch(() => {});
+
+void refreshAllState(true).then(async () => {
+  if (!ui.connected) {
+    try {
+      const auto = await sendBg<{ connected: boolean; method: string }>({ type: "BG_AUTO_CONNECT" });
+      if (auto?.connected) {
+        await refreshAllState(true);
+        showToast(auto.method === "local_bootstrap" ? "✅ 已自动免密连接本机后台" : "✅ 已自动无感续期连接后台");
+      }
+    } catch { }
+  }
+});

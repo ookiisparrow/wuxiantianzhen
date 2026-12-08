@@ -2,6 +2,7 @@ import { AppError, ERROR_CODES } from "./errors.ts";
 import {
   ZERO_FEN,
   addFen,
+  asNonNegativeFen,
   calculateBomMaterialCost,
   type BomCalculationResult,
   type Fen,
@@ -12,10 +13,6 @@ import type { PatternModuleDoc, PatternStep } from "./schemas.ts";
 
 export interface ModuleSelection {
   module: PatternModuleDoc;
-  /**
-   * Optional slot-to-yarnCode override for personalized customization
-   * (e.g., `{ "HAT_MAIN": "YARN-MINT-03" }` swaps default pink beret to mint).
-   */
   colorSlotOverrides?: Readonly<Record<string, string>>;
 }
 
@@ -27,11 +24,6 @@ export interface ComposedStyleBlueprint {
   assembledParts: Array<{ partName: string; moduleId: string; steps: PatternStep[] }>;
 }
 
-/**
- * Lego-style pattern & BOM composer:
- * Combines reusable `PatternModuleDoc` blocks (body + outfit + accessory) with optional
- * color overrides into a unified lyric pattern, summed工时 (`standardMin`), and exact `materialCostFen`.
- */
 export function composeModularPatternAndBom(
   selections: readonly ModuleSelection[],
   catalog: Readonly<Record<string, YarnPriceSpec>>,
@@ -46,45 +38,38 @@ export function composeModularPatternAndBom(
   const netWeightByYarn = new Map<string, number>();
   const assembledParts: ComposedStyleBlueprint["assembledParts"] = [];
 
-  for (const sel of selections) {
-    const mod = sel.module;
-    if (mod.standardMin <= 0) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Module ${mod._id} must have positive standardMin`);
+  for (const { module: mod, colorSlotOverrides } of selections) {
+    if (!Number.isFinite(mod.standardMin) || mod.standardMin <= 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Module ${mod._id} must have positive finite standardMin`);
     }
     standardMin += mod.standardMin;
-    extraAccessoryCostFen = addFen(extraAccessoryCostFen, mod.extraAccessoryCostFen);
+    if (!Number.isFinite(standardMin)) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Composed standardMin overflowed");
+    }
+    extraAccessoryCostFen = addFen(extraAccessoryCostFen, asNonNegativeFen(mod.extraAccessoryCostFen));
 
     for (const entry of mod.yarnBom) {
-      if (!Number.isInteger(entry.netWeightG) || entry.netWeightG <= 0) {
+      if (!Number.isSafeInteger(entry.netWeightG) || entry.netWeightG <= 0) {
         throw new AppError(
           ERROR_CODES.VALIDATION_ERROR,
           `Module ${mod._id} yarn ${entry.yarnCode} must have positive integer netWeightG, got: ${entry.netWeightG}`,
         );
       }
-      const resolvedYarnCode =
-        (entry.slotKey && sel.colorSlotOverrides?.[entry.slotKey]) || entry.yarnCode;
-      netWeightByYarn.set(resolvedYarnCode, (netWeightByYarn.get(resolvedYarnCode) ?? 0) + entry.netWeightG);
+      const code = (entry.slotKey && colorSlotOverrides?.[entry.slotKey]) || entry.yarnCode;
+      const next = (netWeightByYarn.get(code) ?? 0) + entry.netWeightG;
+      if (!Number.isSafeInteger(next)) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Merged netWeightG overflowed for yarn ${code}`);
+      }
+      netWeightByYarn.set(code, next);
     }
 
-    assembledParts.push({
-      partName: mod.name,
-      moduleId: mod._id,
-      steps: mod.steps.map((s) => ({ ...s })),
-    });
+    assembledParts.push({ partName: mod.name, moduleId: mod._id, steps: mod.steps.map((s) => ({ ...s })) });
   }
 
-  const mergedYarnBom: YarnBomEntry[] = Array.from(netWeightByYarn.entries()).map(([yarnCode, netWeightG]) => ({
+  const mergedYarnBom: YarnBomEntry[] = Array.from(netWeightByYarn, ([yarnCode, netWeightG]) => ({
     yarnCode,
     netWeightG,
   }));
-
   const bomCost = calculateBomMaterialCost(mergedYarnBom, catalog, wasteRateBp, extraAccessoryCostFen);
-
-  return {
-    standardMin,
-    mergedYarnBom,
-    extraAccessoryCostFen,
-    bomCost,
-    assembledParts,
-  };
+  return { standardMin, mergedYarnBom, extraAccessoryCostFen, bomCost, assembledParts };
 }

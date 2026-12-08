@@ -1,23 +1,9 @@
-/**
- * Shared protocol & domain contracts for `@wxtz/doudian-copilot` (Chrome MV3 Autopilot Engine).
- * Single source of truth consumed by `core/extractors.ts`, `core/autonomy.ts`,
- * `background/serviceWorker.ts`, `content/domBridge.ts`, and `sidepanel/sidepanel.ts`.
- */
-
 export type DoudianPageKind =
-  | "online_post"
-  | "parcel_center"
-  | "order_list"
-  | "aftersale_list"
-  | "shipping_bill"
-  | "address_list"
-  | "price_inquiry"
-  | "goods_list"
-  | "unsupported";
+  | "online_post" | "parcel_center" | "order_list" | "aftersale_list"
+  | "shipping_bill" | "address_list" | "price_inquiry" | "goods_list" | "unsupported";
 
 export type SupportedDoudianPageKind = Exclude<DoudianPageKind, "unsupported">;
 
-/** Strict allowlist of Doudian PC URLs the extension may navigate to. */
 export const DOUDIAN_PAGE_URLS: Record<SupportedDoudianPageKind, string> = {
   online_post: "https://fxg.jinritemai.com/ffa/morder/logistics/online-post",
   parcel_center: "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
@@ -29,17 +15,18 @@ export const DOUDIAN_PAGE_URLS: Record<SupportedDoudianPageKind, string> = {
   goods_list: "https://fxg.jinritemai.com/ffa/g/list",
 };
 
-/**
- * Three progressive levels of shipping autonomy:
- * - `assist_fill`: auto-fills & runs 5-gate locks, stops before clicking submit (safest onboarding default)
- * - `confirm_countdown`: auto-fills & runs 5-gate locks, pauses for 1-click confirmation in Exception/Confirm bar
- * - `full_auto`: unattended wave execution with 4–9s human pacing, L1/L2 recovery, and mandatory L0 5-gate double-snapshot lock before submit
- */
 export type AutopilotMode = "assist_fill" | "confirm_countdown" | "full_auto";
 
+export const CURRENT_SETTINGS_SCHEMA_VERSION = 2;
+
 export interface CopilotSettings {
+  settingsSchemaVersion?: number;
   endpointUrl: string;
   adminToken: string;
+  adminTokenExpiresAt?: number;
+  deviceId?: string;
+  refreshToken?: string;
+  refreshTokenExpiresAt?: number;
   doudianShopId: string;
   primaryCarrier: string;
   fallbackCarrier: string;
@@ -47,8 +34,12 @@ export interface CopilotSettings {
   autopilotEnabled: boolean;
   autopilotMode: AutopilotMode;
   orderSyncIntervalMin: number;
-  dispatchTimeCst: string; // e.g. "15:30"
-  reconcileTimeCst: string; // e.g. "09:30"
+  enableAutoStockCap: boolean;
+  enableInternalFlagSync: boolean;
+  enableZeroHumanAutoReship: boolean;
+  enableAutoGuardFix: boolean;
+  dispatchTimeCst: string;
+  reconcileTimeCst: string;
   minPaceDelayMs: number;
   maxPaceDelayMs: number;
   consecutiveFailLimit: number;
@@ -61,15 +52,20 @@ export interface CopilotSettings {
 }
 
 export const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
+  settingsSchemaVersion: CURRENT_SETTINGS_SCHEMA_VERSION,
   endpointUrl: "http://127.0.0.1:3880/wxtz-api",
   adminToken: "",
   doudianShopId: "D1",
-  primaryCarrier: "中通快递",
-  fallbackCarrier: "韵达快递",
+  primaryCarrier: "韵达快递",
+  fallbackCarrier: "中通快递",
   maxFreightFen: 600,
   autopilotEnabled: true,
-  autopilotMode: "assist_fill",
-  orderSyncIntervalMin: 30,
+  autopilotMode: "full_auto",
+  orderSyncIntervalMin: 3,
+  enableAutoStockCap: true,
+  enableInternalFlagSync: true,
+  enableZeroHumanAutoReship: true,
+  enableAutoGuardFix: true,
   dispatchTimeCst: "15:30",
   reconcileTimeCst: "09:30",
   minPaceDelayMs: 4000,
@@ -84,8 +80,9 @@ export const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
 };
 
 export interface DailyProgressRecord {
-  /** CST date key `YYYY-MM-DD`; resets automatically at CST midnight. */
   dateKey: string;
+  reconcileDateKey?: string;
+  dispatchAttemptedDateKey?: string;
   ordersSyncedAt?: number;
   ordersSyncedCount: number;
   ordersSummary?: string;
@@ -98,20 +95,13 @@ export interface DailyProgressRecord {
   billsAt?: number;
   billsSummary?: string;
   lastAuditAt?: number;
-  /** Weaver IDs successfully dispatched in today's wave. */
   shippedWeaverIds: string[];
 }
 
 export type ExceptionKind =
-  | "captcha"
-  | "refund_blocked"
-  | "making_refund_alert"
-  | "freight_over_limit"
-  | "dispatch_blocked"
-  | "addr_onboarding"
-  | "switch_violation"
-  | "oversell_risk"
-  | "system_error";
+  | "captcha" | "auth_expired" | "refund_blocked" | "making_refund_alert"
+  | "freight_over_limit" | "dispatch_blocked" | "addr_onboarding"
+  | "switch_violation" | "oversell_risk" | "system_error";
 
 export interface ExceptionInboxItem {
   id: string;
@@ -139,21 +129,19 @@ export interface PendingConfirmDispatch {
   targetOrderIds: string[];
   carrierText: string;
   estimatedFreightFen: number | null;
+  maxSinglePackageFreightFen?: number | null;
   maxFreightFen: number;
+  riskWarning?: string;
+  duplicateAddressDetected?: boolean;
+  verifiedUniqueAddressCount?: number;
+  matchedAddressOptions?: string[];
   createdAt: number;
 }
 
 export type AutopilotPhase =
-  | "idle"
-  | "sync_orders"
-  | "pre_dispatch_refund_check"
-  | "dispatching"
-  | "awaiting_confirm"
-  | "capturing_waybills"
-  | "reconciling"
-  | "auditing"
-  | "paused_captcha"
-  | "paused_circuit_breaker";
+  | "idle" | "sync_orders" | "pre_dispatch_refund_check" | "dispatching"
+  | "awaiting_confirm" | "capturing_waybills" | "reconciling" | "auditing"
+  | "paused_captcha" | "paused_circuit_breaker" | "paused_auth_expired";
 
 export interface AutopilotLogEntry {
   ts: number;
@@ -167,6 +155,17 @@ export interface AutopilotRunState {
   running: boolean;
   phase: AutopilotPhase;
   currentTaskText: string;
+  waveId?: string;
+  queue?: DoudianDispatchGroupItem[];
+  cursor?: number;
+  overrideMaxFreightFen?: number;
+  submittedAny?: boolean;
+  submittedOrderIds?: string[];
+  pinnedTabId?: number;
+  workerTabId?: number;
+  confirmWebhookSentWaveId?: string;
+  stopRequested?: boolean;
+  leaseUntilMs?: number;
   waveTotalWeavers: number;
   waveCompletedWeavers: number;
   waveSkippedWeavers: number;
@@ -175,12 +174,9 @@ export interface AutopilotRunState {
   pendingConfirm: PendingConfirmDispatch | null;
   exceptions: ExceptionInboxItem[];
   recentLogs: AutopilotLogEntry[];
-  /** Live refunded order IDs freshly captured from Doudian `aftersale/list` for zero-mistake pre-ship blocking. */
   liveRefundedOrderIds: string[];
   lastRefundCheckAt?: number;
 }
-
-export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
 
 export interface DoudianDispatchGroupItem {
   weaverId: string;
@@ -188,10 +184,17 @@ export interface DoudianDispatchGroupItem {
   doudianShopId: string;
   doudianAddressAlias: string;
   doudianAddrSyncState: string;
+  blockedReason?: "dirty_addr_changed" | "not_synced";
+  blockedCarriers?: string[];
+  preferJdUrgentRelay?: boolean;
+  earliestDeadlineAt?: number;
   packageCount: number;
   pickupScheduledCount: number;
-  riskLevel: MultiPackageRiskLevel;
+  unscheduledPackageCount?: number;
+  deferredPackageCount?: number;
+  riskLevel: "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
   commaOrderIds: string;
+  unscheduledCommaOrderIds?: string;
   packages: Array<{
     packageId: string;
     externalOrderIds: string[];
@@ -200,7 +203,46 @@ export interface DoudianDispatchGroupItem {
     buyerCity: string;
     trackingNo?: string;
     shipmentStatus?: string;
+    dispatchEligibleAt?: number;
+    expectedPickupText?: string;
+    preferJdUrgentRelay?: boolean;
+    excludedCarriers?: string[];
+    promisedShipDeadlineAt?: number;
+    buyerNote?: string;
+    doudianRiskTags?: string[];
   }>;
+}
+
+export interface CopilotStateDiffSnapshot {
+  knownActiveExternalOrderIds: string[];
+  readyDispatchGroups: DoudianDispatchGroupItem[];
+  deferredDispatchCount: number;
+  autoReshipTasks: Array<{
+    packageId: string;
+    externalOrderIds: string[];
+    weaverId: string;
+    weaverNo: string;
+    doudianAddressAlias: string;
+    trackingNo: string;
+    failedCarrierCode?: string;
+    excludedCarriers: string[];
+    blockedCarriers: string[];
+    preferJdUrgentRelay: boolean;
+    reason: string;
+  }>;
+  urgentCancelShipments: Array<{
+    packageId: string;
+    externalOrderIds: string[];
+    trackingNo: string;
+    reason: string;
+  }>;
+  flagSyncTasks: Array<{
+    packageId: string;
+    externalOrderIds: string[];
+    flagColor: "none" | "yellow" | "red" | "green";
+  }>;
+  pickupTrackingOrderIds: string[];
+  addressTodos?: DoudianAddressTodoItem[];
 }
 
 export interface DoudianAddressTodoItem {
@@ -210,14 +252,7 @@ export interface DoudianAddressTodoItem {
   doudianAddressAlias: string;
   doudianAddrSyncState: "pending_sync" | "dirty_addr_changed" | "cold_evicted" | string;
   smartFillLine: string;
-  address?: {
-    contactName: string;
-    contactPhone: string;
-    province: string;
-    city: string;
-    district: string;
-    detail: string;
-  };
+  address?: { contactName: string; contactPhone: string; province: string; city: string; district: string; detail: string };
 }
 
 export interface OrderFulfillmentCard {
@@ -254,8 +289,25 @@ export interface FourGateAssertionReport {
   matchedAddressText: string;
   selectedCarrierText: string;
   estimatedFreightFen: number | null;
+  perPackageFreightFen?: number[];
+  maxSinglePackageFreightFen?: number | null;
   blockingAlerts: string[];
   refundedOrderIds: string[];
+}
+
+export interface DispatchGatePayload {
+  targetOrderIds: string[];
+  weaverNo: string;
+  primaryCarrier: string;
+  fallbackCarrier: string;
+  blockedCarriers?: string[];
+  excludedCarriers?: string[];
+  preferJdUrgentRelay?: boolean;
+  maxFreightFen: number;
+  knownRefundedOrderIds?: string[];
+  duplicateAddressDetected?: boolean;
+  verifiedUniqueAddressCount?: number;
+  matchedAddressOptions?: string[];
 }
 
 export interface ScrapedShippedRow {
@@ -263,6 +315,9 @@ export interface ScrapedShippedRow {
   externalOrderIds: string[];
   carrierLabel?: string;
   carrierCode?: string;
+  courierName?: string;
+  courierPhone?: string;
+  stationPhone?: string;
   pickedUpAtText?: string;
   pickedUpAtMs?: number;
   signedAtText?: string;
@@ -281,6 +336,9 @@ export interface ScrapedOrderDomRow {
   city: string;
   maskedName: string;
   maskedPhone: string;
+  promisedShipDeadlineAt?: number;
+  doudianRiskTags?: string[];
+  buyerNote?: string;
   rawText?: string;
 }
 
@@ -299,6 +357,8 @@ export interface PageCompletenessSignals {
   activeFilterLabel?: string;
   pagesScraped?: number;
   truncatedByMaxPages?: boolean;
+  skippedClosedCount?: number;
+  unrecognizedStatusCount?: number;
 }
 
 export interface ScrapedBillDomRow {
@@ -306,6 +366,8 @@ export interface ScrapedBillDomRow {
   externalOrderId?: string;
   amountFen: number;
   feeType?: string;
+  settlementTimestamp?: string;
+  billId?: string;
 }
 
 export interface ScrapedAddressRow {
@@ -318,11 +380,7 @@ export interface ScrapedAddressRow {
   hasDeleteButton: boolean;
 }
 
-export interface ScrapedGoodsStockRow {
-  skuCode: string;
-  title: string;
-  shelfStock: number;
-}
+export interface ScrapedGoodsStockRow { skuCode: string; title: string; shelfStock: number }
 
 export interface ShopSwitchSnapshot {
   autoMergeVisible: boolean;
@@ -340,18 +398,8 @@ export interface ShopSwitchAuditItem {
   detail: string;
 }
 
-export interface ShopSwitchAuditReport {
-  hasViolation: boolean;
-  items: ShopSwitchAuditItem[];
-}
-
-export interface AddressDeleteLockItem {
-  lockNo: 1 | 2 | 3;
-  label: string;
-  passed: boolean;
-  detail: string;
-}
-
+export interface ShopSwitchAuditReport { hasViolation: boolean; items: ShopSwitchAuditItem[] }
+export interface AddressDeleteLockItem { lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }
 export interface AddressDeleteLockReport {
   safeToDelete: boolean;
   locks: AddressDeleteLockItem[];
@@ -359,114 +407,54 @@ export interface AddressDeleteLockReport {
   remoteNoRecordRows: ScrapedAddressRow[];
 }
 
-export interface ActivePageSnapshot {
-  url: string;
-  title: string;
-  pageKind: DoudianPageKind;
-  detectedOrderIds: string[];
-  visibleBlockingModals: string[];
-}
-
-/**
- * Strict, safe action proposals allowed from pluggable L1 (Jev fast model) or L2 (slow model).
- * Notice by type design: models can NEVER return `force_submit` or `bypass_gates` — every recovery
- * action MUST return to L0 and pass all 5 mathematical locks + double-snapshot re-verification!
- */
 export type SafeModelRecoveryProposal =
   | { action: "close_benign_popup"; buttonText: string; confidence: number; reason: string }
   | { action: "switch_carrier"; carrierName: string; confidence: number; reason: string }
-  | { action: "rebind_search_trigger"; buttonText: string; confidence: number; reason: string }
   | { action: "escalate_human"; kind: ExceptionKind; title: string; detail: string; confidence: number };
 
-/** Strict command union sent from Side-Panel/Background to Content DOM Bridge. */
 export type ContentCommand =
   | { type: "COPILOT_PING" }
-  | {
-      type: "COPILOT_WAIT_READY";
-      payload?: { expectedKind?: SupportedDoudianPageKind; timeoutMs?: number };
-    }
+  | { type: "COPILOT_WAIT_READY"; payload?: { expectedKind?: SupportedDoudianPageKind; timeoutMs?: number } }
   | { type: "P0_CLOSE_BENIGN_POPUPS" }
+  | { type: "P0_SELECT_CARRIER"; payload: { carrierName: string } }
+  | { type: "P0_SWITCH_ONLINE_POST_TAB"; payload: { tab: "pending" | "shipped" } }
+  | { type: "P0_PREPARE_DISPATCH_GROUP"; payload: DispatchGatePayload & { commaOrderIds: string; doudianAddressAlias: string } }
+  | { type: "P0_RUN_FOUR_GATES"; payload: DispatchGatePayload }
+  | { type: "P0_VERIFY_AND_SUBMIT_DISPATCH"; payload: DispatchGatePayload & { armedByMode: "confirm_countdown" | "full_auto" } }
+  | { type: "P0_SCRAPE_SHIPPED_WAYBILLS"; payload?: { maxPages?: number; orderIds?: string[] } }
+  | { type: "P0_SCRAPE_ONLINE_POST_PENDING"; payload?: { maxPages?: number } }
+  | { type: "P0_CANCEL_UNPICKED_WAYBILL"; payload: { externalOrderId: string; trackingNo: string } }
   | {
-      type: "P0_SELECT_CARRIER";
-      payload: { carrierName: string };
-    }
-  | {
-      type: "P0_SWITCH_ONLINE_POST_TAB";
-      payload: { tab: "pending" | "shipped" };
-    }
-  | {
-      type: "P0_PREPARE_DISPATCH_GROUP";
-      payload: {
-        targetOrderIds: string[];
-        commaOrderIds: string;
-        weaverNo: string;
+      type: "P0_CANCEL_AND_RESHIP_ORDER";
+      payload: DispatchGatePayload & {
+        externalOrderId: string;
+        trackingNo: string;
         doudianAddressAlias: string;
-        primaryCarrier: string;
-        fallbackCarrier: string;
-        maxFreightFen: number;
-        knownRefundedOrderIds?: string[];
-      };
-    }
-  | {
-      type: "P0_RUN_FOUR_GATES";
-      payload: {
-        targetOrderIds: string[];
-        weaverNo: string;
-        primaryCarrier: string;
-        fallbackCarrier: string;
-        maxFreightFen: number;
-        knownRefundedOrderIds?: string[];
-      };
-    }
-  | {
-      type: "P0_VERIFY_AND_SUBMIT_DISPATCH";
-      payload: {
         armedByMode: "confirm_countdown" | "full_auto";
-        targetOrderIds: string[];
-        weaverNo: string;
-        primaryCarrier: string;
-        fallbackCarrier: string;
-        maxFreightFen: number;
-        knownRefundedOrderIds?: string[];
       };
     }
-  | { type: "P0_SCRAPE_SHIPPED_WAYBILLS" }
+  | { type: "P1_APPLY_INTERNAL_FLAGS"; payload: { orderIds: string[]; flagColor: "yellow" | "red" | "green" } }
+  | { type: "P1_CAP_GOODS_STOCK_DOWNWARD"; payload: { skuCode: string; targetSafeStock: number } }
   | { type: "P0_SCRAPE_ORDERS_DOM"; payload?: { filterTab?: "pending_ship" | "all"; maxPages?: number } }
   | { type: "P0_SCRAPE_AFTERSALES_DOM"; payload?: { maxPages?: number; lookbackDays?: number } }
-  | { type: "P0_SCRAPE_PARCEL_CENTER_DOM"; payload?: { maxPages?: number; lookbackDays?: number } }
+  | { type: "P0_QUERY_AFTERSALES_BY_ORDERS"; payload: { orderIds: string[] } }
+  | { type: "P0_SCRAPE_PARCEL_CENTER_DOM"; payload?: { maxPages?: number; lookbackDays?: number; orderIds?: string[] } }
   | { type: "P0_SCRAPE_SHIPPING_BILLS_DOM"; payload?: { maxPages?: number; lookbackDays?: number } }
-  | { type: "P1_SCAN_CONTEXT_ORDER_IDS" }
   | { type: "P1_AUDIT_SHOP_SWITCHES" }
-  | { type: "P1_SCRAPE_GOODS_STOCK" }
-  | { type: "P1_SCRAPE_ADDRESS_BOOK" }
+  | { type: "P1_AUTO_FIX_SHOP_SWITCHES" }
+  | { type: "P1_FOCUS_ADDRESS_SUBTAB"; payload: { tabLabel: "发货地配置" | "地址列表" } }
+  | { type: "P1_SCRAPE_GOODS_STOCK"; payload?: { maxPages?: number } }
+  | { type: "P1_SCRAPE_ADDRESS_BOOK"; payload?: { targetWeaverNo?: string; maxPages?: number } }
   | {
       type: "P1_FILL_NEW_ADDRESS_MODAL";
-      payload: {
-        alias: string;
-        contactPhone: string;
-        province: string;
-        city: string;
-        district: string;
-        detail: string;
-        smartFillLine: string;
-        autoOpenModal?: boolean;
-      };
+      payload: { alias: string; contactPhone: string; province: string; city: string; district: string; detail: string; smartFillLine: string; autoOpenModal?: boolean };
     }
-  | {
-      type: "P1_FILL_PRICE_INQUIRY";
-      payload: {
-        province: string;
-        city: string;
-        district: string;
-      };
-    };
+  | { type: "P1_FILL_PRICE_INQUIRY"; payload: { province: string; city: string; district: string } };
 
-/** Background RPC requests from Side-Panel. */
 export type BackgroundRequest =
   | { type: "BG_GET_SETTINGS" }
   | { type: "BG_SAVE_SETTINGS"; payload: Partial<CopilotSettings> }
   | { type: "BG_GET_DAILY_PROGRESS" }
-  | { type: "BG_SAVE_DAILY_PROGRESS"; payload: Partial<DailyProgressRecord> }
   | { type: "BG_GET_AUTOPILOT_STATE" }
   | { type: "BG_RUN_DISPATCH_WAVE"; payload?: { singleWeaverId?: string; overrideMaxFreightFen?: number } }
   | { type: "BG_STOP_AUTOPILOT" }
@@ -474,12 +462,14 @@ export type BackgroundRequest =
   | { type: "BG_RUN_AUTO_SYNC_ORDERS" }
   | { type: "BG_RUN_AUTO_RECONCILE"; payload?: { includeBills?: boolean } }
   | { type: "BG_RUN_AUTO_AUDIT" }
+  | { type: "BG_RUN_FULL_SYNC_AND_AUDIT" }
+  | { type: "BG_RECORD_MANUAL_WAYBILLS"; payload: { count: number } }
   | { type: "BG_RESOLVE_EXCEPTION"; payload: { exceptionId: string; resumeWave?: boolean } }
   | { type: "BG_ADMIN_LOGIN"; payload: { endpointUrl: string; passcode: string; operatorId?: string } }
+  | { type: "BG_AUTO_CONNECT"; payload?: { endpointUrl?: string } }
+  | { type: "BG_PAIR_LOGIN"; payload: { pairingCode: string } }
+  | { type: "BG_ADMIN_BRIDGE_PAIR"; payload: { pairingCode: string } }
+  | { type: "BG_ENSURE_DOUDIAN_OPEN"; payload?: { forceFocus?: boolean } }
   | { type: "BG_ADMIN_CALL"; payload: { action: string; params?: Record<string, unknown> } }
-  | { type: "BG_GET_ACTIVE_TAB_SNAPSHOT" }
-  | {
-      type: "BG_ENSURE_DOUDIAN_PAGE";
-      payload: { pageKind: SupportedDoudianPageKind; waitReadyMs?: number };
-    }
-  | { type: "BG_SEND_TAB_COMMAND"; payload: ContentCommand };
+  | { type: "BG_ENSURE_DOUDIAN_PAGE"; payload: { pageKind: SupportedDoudianPageKind; waitReadyMs?: number; tabId?: number } }
+  | { type: "BG_SEND_TAB_COMMAND"; payload: ContentCommand; tabId?: number };

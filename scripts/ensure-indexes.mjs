@@ -1,498 +1,172 @@
 #!/usr/bin/env node
-/**
- * Authoritative 30-collection index specification for Tencent CloudBase (`docs/07` §3).
- * Zero hardcoded legacy `envId` — target `envId` is supplied via `WXTZ_TCB_ENV_ID` only when deploying.
- */
 import { execFileSync } from "node:child_process";
 import { ALL_COLLECTION_NAMES, COLLECTIONS } from "@wxtz/shared";
 
-/**
- * @typedef {{ name: string, keys: Array<{ field: string, direction: 1 | -1 }>, unique?: boolean, sparse?: boolean }} IndexSpec
- */
+const idx = (name, keys, opts) => ({
+  name,
+  keys: keys.map((k) => (k.startsWith("-") ? { field: k.slice(1), direction: -1 } : { field: k, direction: 1 })),
+  ...opts,
+});
 
-/** @type {Record<string, IndexSpec[]>} */
+const U = { unique: true };
+const S = { sparse: true };
+const US = { unique: true, sparse: true };
+
 export const CLOUD_INDEX_SPEC = {
   [COLLECTIONS.USERS]: [
-    { name: "uk_phone", keys: [{ field: "phone", direction: 1 }], unique: true },
-    { name: "uk_buyerOpenid", keys: [{ field: "buyerOpenid", direction: 1 }], unique: true, sparse: true },
-    { name: "uk_weaverOpenid", keys: [{ field: "weaverOpenid", direction: 1 }], unique: true, sparse: true },
-    { name: "idx_unionid", keys: [{ field: "unionid", direction: 1 }], sparse: true },
-    { name: "uk_weaverNo", keys: [{ field: "weaverNo", direction: 1 }], unique: true, sparse: true },
-    {
-      name: "idx_pool_accepting_funnel",
-      keys: [
-        { field: "pool", direction: 1 },
-        { field: "acceptingOrders", direction: 1 },
-        { field: "funnelStage", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_roles_funnel_accepting",
-      keys: [
-        { field: "roles", direction: 1 },
-        { field: "funnelStage", direction: 1 },
-        { field: "acceptingOrders", direction: 1 },
-      ],
-    },
+    idx("uk_phone", ["phone"], U),
+    idx("uk_buyerOpenid", ["buyerOpenid"], US),
+    idx("uk_weaverOpenid", ["weaverOpenid"], US),
+    idx("idx_unionid", ["unionid"], S),
+    idx("uk_weaverNo", ["weaverNo"], US),
+    idx("idx_pool_funnel_accepting", ["pool", "funnelStage", "acceptingOrders"]),
+    idx("idx_roles_funnel_accepting", ["roles", "funnelStage", "acceptingOrders"]),
   ],
-  [COLLECTIONS.ADDRESSES]: [
-    {
-      name: "idx_owner_type",
-      keys: [
-        { field: "ownerUserId", direction: 1 },
-        { field: "type", direction: 1 },
-      ],
-    },
-  ],
+  [COLLECTIONS.ADDRESSES]: [idx("idx_owner_type", ["ownerUserId", "type"])],
   [COLLECTIONS.RECRUIT_FUNNEL]: [
-    {
-      name: "idx_stage_updatedAt",
-      keys: [
-        { field: "stage", direction: 1 },
-        { field: "updatedAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_stage_starterKitStatus",
-      keys: [
-        { field: "stage", direction: 1 },
-        { field: "starterKitStatus", direction: 1 },
-      ],
-      sparse: true,
-    },
+    idx("idx_stage_updatedAt", ["stage", "-updatedAt"]),
+    idx("idx_stage_starterKitStatus", ["stage", "starterKitStatus"], S),
   ],
   [COLLECTIONS.REVIEWERS]: [
-    { name: "uk_username", keys: [{ field: "username", direction: 1 }], unique: true },
-    {
-      name: "idx_status_todayDate",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "todayDate", direction: 1 },
-      ],
-    },
-    { name: "idx_boundUserId", keys: [{ field: "boundUserId", direction: 1 }], sparse: true },
+    idx("uk_username", ["username"], U),
+    idx("idx_status_todayDate", ["status", "todayDate"]),
+    idx("idx_boundUserId", ["boundUserId"], S),
   ],
-  [COLLECTIONS.STYLES]: [{ name: "idx_status", keys: [{ field: "status", direction: 1 }] }],
+  [COLLECTIONS.STYLES]: [idx("idx_status", ["status"])],
   [COLLECTIONS.PRODUCTS]: [
-    {
-      name: "idx_onSale_saleType_sort",
-      keys: [
-        { field: "isOnSale", direction: 1 },
-        { field: "saleType", direction: 1 },
-        { field: "sortOrder", direction: 1 },
-      ],
-    },
-    { name: "idx_skuCode", keys: [{ field: "skuCode", direction: 1 }] },
+    idx("idx_onSale_saleType_sort", ["isOnSale", "saleType", "sortOrder"]),
+    idx("idx_skuCode", ["skuCode"]),
   ],
-  [COLLECTIONS.PATTERNS]: [
-    {
-      name: "idx_skuCode_status",
-      keys: [
-        { field: "skuCode", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-  ],
-  [COLLECTIONS.PATTERN_MODULES]: [
-    {
-      name: "idx_category_status",
-      keys: [
-        { field: "category", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-  ],
+  [COLLECTIONS.PATTERNS]: [idx("idx_skuCode_status", ["skuCode", "status"])],
+  [COLLECTIONS.PATTERN_MODULES]: [idx("idx_category_status", ["category", "status"])],
   [COLLECTIONS.WEAVER_STOCK]: [
-    {
-      name: "idx_skuCode_availableQty",
-      keys: [
-        { field: "skuCode", direction: 1 },
-        { field: "availableQty", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_availableQty_oldestCreatedAt",
-      keys: [
-        { field: "availableQty", direction: 1 },
-        { field: "oldestCreatedAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_weaverId_reservedQty",
-      keys: [
-        { field: "weaverId", direction: 1 },
-        { field: "reservedQty", direction: 1 },
-      ],
-    },
-    { name: "idx_reservedQty", keys: [{ field: "reservedQty", direction: 1 }] },
+    idx("idx_skuCode_availableQty", ["skuCode", "-availableQty"]),
+    idx("idx_availableQty_oldestCreatedAt", ["availableQty", "oldestCreatedAt"]),
+    idx("idx_weaverId_reservedQty", ["weaverId", "reservedQty"]),
+    idx("idx_reservedQty", ["reservedQty"]),
   ],
   [COLLECTIONS.ORDERS]: [
-    {
-      name: "idx_buyer_createdAt",
-      keys: [
-        { field: "buyerUserId", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_channel_status_createdAt",
-      keys: [
-        { field: "channel", direction: 1 },
-        { field: "status", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_status_paidAt_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "paidAt", direction: -1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_status_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
+    idx("idx_buyer_createdAt", ["buyerUserId", "-createdAt"]),
+    idx("idx_channel_status_createdAt", ["channel", "status", "-createdAt"]),
+    idx("idx_status_paidAt_createdAt", ["status", "-paidAt", "-createdAt"]),
+    idx("idx_status_createdAt", ["status", "-createdAt"]),
   ],
   [COLLECTIONS.ORDER_PACKAGES]: [
-    {
-      name: "idx_status_pool_dispatchableAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "poolTarget", direction: 1 },
-        { field: "dispatchableAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_status_dispatchableAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "dispatchableAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_status_queueSeq",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "queueSeq", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_status_updatedAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "updatedAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_status_dueAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "dueAt", direction: 1 },
-      ],
-      sparse: true,
-    },
-    {
-      name: "idx_weaver_status_queueSeq",
-      keys: [
-        { field: "assignedWeaverId", direction: 1 },
-        { field: "status", direction: 1 },
-        { field: "queueSeq", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_weaver_status_updatedAt",
-      keys: [
-        { field: "assignedWeaverId", direction: 1 },
-        { field: "status", direction: 1 },
-        { field: "updatedAt", direction: -1 },
-      ],
-    },
-    {
-      name: "idx_status_settleEligibleAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "settleEligibleAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_channel_mergeKey_status",
-      keys: [
-        { field: "channel", direction: 1 },
-        { field: "mergeKey", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-    { name: "idx_orderIds", keys: [{ field: "orderIds", direction: 1 }] },
+    idx("idx_status_pool_dispatchableAt", ["status", "poolTarget", "dispatchableAt"]),
+    idx("idx_status_dispatchableAt", ["status", "dispatchableAt"]),
+    idx("idx_status_queueSeq", ["status", "queueSeq"]),
+    idx("idx_status_updatedAt", ["status", "-updatedAt"]),
+    idx("idx_status_dueAt", ["status", "dueAt"], S),
+    idx("idx_weaver_status_queueSeq", ["assignedWeaverId", "status", "queueSeq"]),
+    idx("idx_weaver_status_updatedAt", ["assignedWeaverId", "status", "-updatedAt"]),
+    idx("idx_status_settleEligibleAt", ["status", "settleEligibleAt"]),
+    idx("idx_channel_mergeKey_status", ["channel", "mergeKey", "status"]),
+    idx("idx_channel_status_updatedAt", ["channel", "status", "-updatedAt"]),
+    idx("idx_orderIds", ["orderIds"]),
   ],
-  [COLLECTIONS.EXTERNAL_ORDER_INDEX]: [
-    { name: "idx_packageId", keys: [{ field: "packageId", direction: 1 }] },
-  ],
+  [COLLECTIONS.EXTERNAL_ORDER_INDEX]: [idx("idx_packageId", ["packageId"])],
   [COLLECTIONS.DISPATCH_OFFERS]: [
-    {
-      name: "idx_status_expireAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "expireAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_weaverId_status",
-      keys: [
-        { field: "weaverId", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-    { name: "idx_packageId", keys: [{ field: "packageId", direction: 1 }] },
+    idx("idx_status_expireAt", ["status", "expireAt"]),
+    idx("idx_weaverId_status", ["weaverId", "status"]),
+    idx("idx_packageId", ["packageId"]),
   ],
   [COLLECTIONS.PHOTO_REVIEWS]: [
-    {
-      name: "idx_status_slaDeadlineAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "slaDeadlineAt", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_status_scene_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "scene", direction: 1 },
-        { field: "createdAt", direction: 1 },
-      ],
-    },
-    { name: "idx_imageHashes", keys: [{ field: "imageHashes", direction: 1 }] },
-    {
-      name: "idx_targetId_scene",
-      keys: [
-        { field: "targetId", direction: 1 },
-        { field: "scene", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
+    idx("idx_status_slaDeadlineAt", ["status", "slaDeadlineAt"]),
+    idx("idx_status_scene_createdAt", ["status", "scene", "createdAt"]),
+    idx("idx_imageHashes", ["imageHashes"]),
+    idx("idx_targetId_scene", ["targetId", "scene", "status"]),
   ],
   [COLLECTIONS.REVIEW_DECISIONS]: [
-    { name: "idx_reviewId", keys: [{ field: "reviewId", direction: 1 }] },
-    {
-      name: "idx_reviewer_createdAt",
-      keys: [
-        { field: "reviewerId", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
+    idx("idx_reviewId", ["reviewId"]),
+    idx("idx_reviewer_createdAt", ["reviewerId", "-createdAt"]),
   ],
   [COLLECTIONS.SHIPMENTS]: [
-    {
-      name: "idx_status_fulfillMode",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "fulfillMode", direction: 1 },
-      ],
-    },
-    { name: "idx_trackingNo", keys: [{ field: "trackingNo", direction: 1 }], sparse: true },
-    { name: "idx_kuaidi100TaskId", keys: [{ field: "kuaidi100TaskId", direction: 1 }], sparse: true },
-    { name: "idx_kuaidi100OrderId", keys: [{ field: "kuaidi100OrderId", direction: 1 }], sparse: true },
-    {
-      name: "idx_wxShippingSyncStatus_status",
-      keys: [
-        { field: "wxShippingSyncStatus", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-      sparse: true,
-    },
+    idx("idx_status_fulfillMode", ["status", "fulfillMode"]),
+    idx("idx_trackingNo", ["trackingNo"], S),
+    idx("idx_kuaidi100TaskId", ["kuaidi100TaskId"], S),
+    idx("idx_kuaidi100OrderId", ["kuaidi100OrderId"], S),
+    idx("idx_wxShippingSyncStatus_status", ["wxShippingSyncStatus", "status"], S),
   ],
   [COLLECTIONS.PAYMENTS]: [
-    { name: "uk_wxTransactionId", keys: [{ field: "wxTransactionId", direction: 1 }], unique: true, sparse: true },
-    { name: "uk_outTradeNo", keys: [{ field: "outTradeNo", direction: 1 }], unique: true },
-    {
-      name: "idx_buyer_status",
-      keys: [
-        { field: "buyerUserId", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
+    idx("uk_wxTransactionId", ["wxTransactionId"], US),
+    idx("uk_outTradeNo", ["outTradeNo"], U),
+    idx("idx_buyer_status", ["buyerUserId", "status"]),
   ],
   [COLLECTIONS.REFUNDS]: [
-    {
-      name: "idx_status_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    { name: "idx_orderId", keys: [{ field: "orderId", direction: 1 }] },
-    { name: "idx_packageId", keys: [{ field: "packageId", direction: 1 }] },
-    {
-      name: "idx_status_returnStationStatus",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "returnStationStatus", direction: 1 },
-      ],
-      sparse: true,
-    },
-    {
-      name: "idx_status_courierClaimStatus",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "courierClaimStatus", direction: 1 },
-      ],
-      sparse: true,
-    },
+    idx("idx_status_createdAt", ["status", "-createdAt"]),
+    idx("idx_orderId", ["orderId"]),
+    idx("idx_packageId", ["packageId"]),
+    idx("idx_status_returnStationStatus", ["status", "returnStationStatus"], S),
+    idx("idx_status_courierClaimStatus", ["status", "courierClaimStatus"], S),
   ],
   [COLLECTIONS.TICKETS]: [
-    {
-      name: "idx_status_role_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "role", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    { name: "idx_userId", keys: [{ field: "userId", direction: 1 }] },
+    idx("idx_status_role_createdAt", ["status", "role", "-createdAt"]),
+    idx("idx_status_createdAt", ["status", "-createdAt"]),
+    idx("idx_userId_createdAt", ["userId", "-createdAt"]),
+    idx("idx_userId", ["userId"]),
   ],
-  [COLLECTIONS.YARN_CATALOG]: [
-    {
-      name: "idx_status_isBase12",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "isBase12", direction: 1 },
-      ],
-    },
-  ],
+  [COLLECTIONS.YARN_CATALOG]: [idx("idx_status_isBase12", ["status", "isBase12"])],
   [COLLECTIONS.YARN_CLAIMS]: [
-    {
-      name: "idx_status_weekKey",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "weekKey", direction: 1 },
-      ],
-    },
-    {
-      name: "idx_weaverId_status",
-      keys: [
-        { field: "weaverId", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-    { name: "idx_exportBatchId", keys: [{ field: "exportBatchId", direction: 1 }], sparse: true },
+    idx("idx_status_weekKey", ["status", "weekKey"]),
+    idx("idx_weaverId_status", ["weaverId", "status"]),
+    idx("idx_exportBatchId", ["exportBatchId"], S),
   ],
-  [COLLECTIONS.BAG_STICKERS]: [
-    {
-      name: "idx_weaverId_status",
-      keys: [
-        { field: "weaverId", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-  ],
-  [COLLECTIONS.LEDGER_ACCOUNTS]: [{ name: "idx_category", keys: [{ field: "category", direction: 1 }] }],
+  [COLLECTIONS.BAG_STICKERS]: [idx("idx_weaverId_status", ["weaverId", "status"])],
+  [COLLECTIONS.LEDGER_ACCOUNTS]: [idx("idx_category", ["category"])],
   [COLLECTIONS.LEDGER_ENTRIES]: [
-    {
-      name: "idx_payeeId_createdAt",
-      keys: [
-        { field: "payeeId", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-    { name: "idx_settlementBatchId", keys: [{ field: "settlementBatchId", direction: 1 }], sparse: true },
-    {
-      name: "idx_bizId_eventType",
-      keys: [
-        { field: "bizId", direction: 1 },
-        { field: "eventType", direction: 1 },
-      ],
-    },
+    idx("idx_payeeId_createdAt", ["payeeId", "-createdAt"]),
+    idx("idx_subAccountIds_createdAt", ["subAccountIds", "-createdAt"], S),
+    idx("idx_settlementBatchId", ["settlementBatchId"], S),
+    idx("idx_bizId_eventType", ["bizId", "eventType"]),
   ],
-  [COLLECTIONS.WEAVER_ACCOUNTS]: [
-    { name: "idx_payableBalanceFen", keys: [{ field: "payableBalanceFen", direction: -1 }] },
-  ],
+  [COLLECTIONS.WEAVER_ACCOUNTS]: [idx("idx_payableBalanceFen", ["-payableBalanceFen"])],
   [COLLECTIONS.STYLE_ENROLLMENTS]: [
-    {
-      name: "idx_skuCode_status",
-      keys: [
-        { field: "skuCode", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
-    { name: "idx_weaverId_status", keys: [{ field: "weaverId", direction: 1 }, { field: "status", direction: 1 }] },
-    {
-      name: "idx_status_weaverId",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "weaverId", direction: 1 },
-      ],
-    },
+    idx("idx_skuCode_status", ["skuCode", "status"]),
+    idx("idx_weaverId_status", ["weaverId", "status"]),
+    idx("idx_status_weaverId", ["status", "weaverId"]),
   ],
-  [COLLECTIONS.SETTLEMENT_BATCHES]: [
-    {
-      name: "idx_status_createdAt",
-      keys: [
-        { field: "status", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-  ],
+  [COLLECTIONS.SETTLEMENT_BATCHES]: [idx("idx_status_createdAt", ["status", "-createdAt"])],
   [COLLECTIONS.NOTIFICATIONS]: [
-    {
-      name: "idx_userId_channel_status",
-      keys: [
-        { field: "userId", direction: 1 },
-        { field: "channel", direction: 1 },
-        { field: "status", direction: 1 },
-      ],
-    },
+    idx("idx_userId_channel_status", ["userId", "channel", "status"]),
+    idx("idx_channel_skuCode_status", ["channel", "skuCode", "status"], S),
   ],
-  [COLLECTIONS.AUDIT_LOG]: [
-    {
-      name: "idx_action_createdAt",
-      keys: [
-        { field: "action", direction: 1 },
-        { field: "createdAt", direction: -1 },
-      ],
-    },
-  ],
-  [COLLECTIONS.CONFIG]: [{ name: "idx_updatedAt", keys: [{ field: "updatedAt", direction: -1 }] }],
+  [COLLECTIONS.AUDIT_LOG]: [idx("idx_action_createdAt", ["action", "-createdAt"])],
+  [COLLECTIONS.CONFIG]: [idx("idx_updatedAt", ["-updatedAt"])],
 };
 
 export function validateIndexSpec() {
-  const expected = new Set(ALL_COLLECTION_NAMES);
+  const expected = new Set(Array.from(ALL_COLLECTION_NAMES, String));
   const declared = Object.keys(CLOUD_INDEX_SPEC);
   const missing = [...expected].filter((c) => !(c in CLOUD_INDEX_SPEC));
-  const unknown = declared.filter((c) => !expected.has(/** @type {any} */ (c)));
+  const unknown = declared.filter((c) => !expected.has(c));
   if (missing.length > 0 || unknown.length > 0) {
     throw new Error(`Index spec mismatch: missing=[${missing.join(",")}] unknown=[${unknown.join(",")}]`);
   }
 
   let totalIndexes = 0;
   for (const [col, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
-    const seenNames = new Set();
-    for (const idx of indexes) {
-      if (!idx.name || seenNames.has(idx.name)) {
-        throw new Error(`Duplicate or empty index name in ${col}: ${idx.name}`);
-      }
-      seenNames.add(idx.name);
-      if (!Array.isArray(idx.keys) || idx.keys.length === 0) {
-        throw new Error(`Index ${col}.${idx.name} has empty keys`);
-      }
-      for (const k of idx.keys) {
+    const seen = new Set();
+    for (const spec of indexes) {
+      if (!spec.name || seen.has(spec.name)) throw new Error(`Duplicate or empty index name in ${col}: ${spec.name}`);
+      seen.add(spec.name);
+      if (!Array.isArray(spec.keys) || spec.keys.length === 0) throw new Error(`Index ${col}.${spec.name} has empty keys`);
+      for (const k of spec.keys) {
         if (!k.field || (k.direction !== 1 && k.direction !== -1)) {
-          throw new Error(`Invalid key in ${col}.${idx.name}: ${JSON.stringify(k)}`);
+          throw new Error(`Invalid key in ${col}.${spec.name}: ${JSON.stringify(k)}`);
         }
       }
       totalIndexes++;
     }
   }
-
-  return {
-    ok: true,
-    collectionCount: declared.length,
-    totalIndexes,
-  };
+  return { ok: true, collectionCount: declared.length, totalIndexes };
 }
+
+const NOT_EXIST_RE = /not exist|does not exist|not found|ResourceNotFound|TableNotFound/i;
+const isTableExistsErr = (out) => !NOT_EXIST_RE.test(out) && /already exists?|ResourceInUse|TableExist|TableAlreadyExist/i.test(out);
+const isIndexExistsErr = (out) =>
+  !NOT_EXIST_RE.test(out) &&
+  !/duplicate key|E11000|\b23505\b|unique constraint/i.test(out) &&
+  /already exists?|IndexExist|IndexAlreadyExist|IndexOptionsConflict/i.test(out);
 
 /**
  * Provisions all 30 collections and their indexes on a live CloudBase environment via `tcb api`.
@@ -505,59 +179,45 @@ export function applyIndexesToCloudBase(opts) {
   const tcbBin = opts.tcbBin || process.env.WXTZ_TCB_BIN || "tcb";
   const summary = validateIndexSpec();
 
-  let createdTables = 0;
-  let existingTables = 0;
-  let createdIndexes = 0;
-  let existingIndexes = 0;
+  let createdTables = 0, existingTables = 0, createdIndexes = 0, existingIndexes = 0;
 
-  const callTcbApi = (action, bodyObj) => {
+  const callTcb = (action, body) => {
     try {
       const out = execFileSync(
         tcbBin,
-        ["api", "tcb", action, "--api-version", "2018-06-08", "--body", JSON.stringify(bodyObj)],
+        ["api", "tcb", action, "--api-version", "2018-06-08", "--body", JSON.stringify(body)],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
       );
       return { ok: true, out };
     } catch (err) {
-      const combined = `${err?.stdout ?? ""}\n${err?.stderr ?? ""}\n${err?.message ?? ""}`;
-      return { ok: false, out: combined };
+      return { ok: false, out: `${err?.stdout ?? ""}\n${err?.stderr ?? ""}\n${err?.message ?? ""}` };
     }
   };
 
   for (const [tableName, indexes] of Object.entries(CLOUD_INDEX_SPEC)) {
-    const createRes = callTcbApi("CreateTable", { EnvId: envId, TableName: tableName });
-    if (createRes.ok) {
-      createdTables++;
-    } else if (/already exists|ResourceInUse|TableExist|exist/i.test(createRes.out)) {
-      existingTables++;
-    } else {
-      throw new Error(`CreateTable(${tableName}) failed: ${createRes.out}`);
-    }
+    const createRes = callTcb("CreateTable", { EnvId: envId, TableName: tableName });
+    if (createRes.ok) createdTables++;
+    else if (isTableExistsErr(createRes.out)) existingTables++;
+    else throw new Error(`CreateTable(${tableName}) failed: ${createRes.out}`);
 
-    for (const idx of indexes) {
-      // Sparse unique indexes on pgdoc/FlexDB can reject multiple documents lacking an optional field
-      // unless sparse uniqueness is supported; default to non-unique index when `sparse: true` unless opted in.
-      const isUnique = Boolean(idx.unique && (!idx.sparse || opts.includeSparseUnique));
-      const idxRes = callTcbApi("UpdateTable", {
+    for (const spec of indexes) {
+      // Sparse unique indexes on pgdoc/FlexDB can reject multiple docs lacking an optional field;
+      // default to non-unique when `sparse: true` unless explicitly opted in.
+      const isUnique = Boolean(spec.unique && (!spec.sparse || opts.includeSparseUnique));
+      const idxRes = callTcb("UpdateTable", {
         EnvId: envId,
         TableName: tableName,
-        CreateIndexes: [
-          {
-            IndexName: idx.name,
-            MgoKeySchema: {
-              MgoIsUnique: isUnique,
-              MgoIndexKeys: idx.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })),
-            },
+        CreateIndexes: [{
+          IndexName: spec.name,
+          MgoKeySchema: {
+            MgoIsUnique: isUnique,
+            MgoIndexKeys: spec.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })),
           },
-        ],
+        }],
       });
-      if (idxRes.ok) {
-        createdIndexes++;
-      } else if (/already exists|IndexExist|exist|duplicate/i.test(idxRes.out)) {
-        existingIndexes++;
-      } else {
-        throw new Error(`UpdateTable(${tableName}.${idx.name}) failed: ${idxRes.out}`);
-      }
+      if (idxRes.ok) createdIndexes++;
+      else if (isIndexExistsErr(idxRes.out)) existingIndexes++;
+      else throw new Error(`UpdateTable(${tableName}.${spec.name}) failed: ${idxRes.out}`);
     }
   }
 
@@ -576,10 +236,9 @@ export function applyIndexesToCloudBase(opts) {
 const isCli = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/"));
 if (isCli || process.argv.includes("--check")) {
   if (process.argv.includes("--apply")) {
-    const idxFlag = process.argv.indexOf("--env-id");
-    const envId = (idxFlag >= 0 ? process.argv[idxFlag + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
-    const result = applyIndexesToCloudBase({ envId });
-    console.log(JSON.stringify(result, null, 2));
+    const i = process.argv.indexOf("--env-id");
+    const envId = (i >= 0 ? process.argv[i + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
+    console.log(JSON.stringify(applyIndexesToCloudBase({ envId }), null, 2));
   } else {
     const summary = validateIndexSpec();
     console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);

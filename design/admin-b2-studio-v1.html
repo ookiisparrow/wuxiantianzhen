@@ -1,0 +1,1177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#F5F6F8" />
+<title>无限天真 · B2 三栏指挥台 4 套纯鼠标设计稿比选</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --soft-2: #E4E8F0;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #BCE0C9;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #ECD2A8;
+    --err: #C43626;
+    --err-soft: #FDF0EE;
+    --err-line: #F2C5BF;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.15);
+    --shadow-sm: 0 1px 3px rgba(17, 24, 39, 0.05);
+    --shadow-md: 0 8px 24px rgba(29, 43, 74, 0.08);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--bg);
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+    overflow-x: hidden;
+  }
+  button, a, input, select, textarea { font-family: inherit; touch-action: manipulation; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .tabular { font-variant-numeric: tabular-nums; }
+
+  /* ==================== Studio Switcher Bar ==================== */
+  .studio-bar {
+    position: sticky; top: 0; z-index: 60;
+    background: rgba(255, 255, 255, 0.96); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line-strong);
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 16px 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .studio-id { display: flex; align-items: center; gap: 9px; }
+  .studio-mark {
+    width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: #FFF;
+    display: grid; place-items: center; flex-shrink: 0;
+  }
+  .studio-title { margin: 0; font-size: 14.5px; font-weight: 600; color: var(--brand); }
+  .studio-sub { margin: 0; font-size: 11.5px; color: var(--ink-mid); }
+
+  .v-tabs {
+    display: flex; align-items: center; gap: 4px; background: var(--soft);
+    padding: 4px; border-radius: 12px; flex-wrap: wrap;
+  }
+  .v-tab {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 44px; padding: 0 13px; border-radius: 9px; font-size: 13px; font-weight: 500;
+    cursor: pointer; white-space: nowrap;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+  }
+  .v-tab.active {
+    background: var(--card); color: var(--brand); font-weight: 600;
+    box-shadow: 0 1px 4px rgba(17, 24, 39, 0.08);
+  }
+
+  .sim-toggle {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap;
+  }
+  .sim-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .sim-toggle.is-offline { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
+  .sim-toggle.is-offline .sim-dot { background: var(--warn); }
+
+  .offline-banner {
+    display: none; background: var(--warn-soft); border-bottom: 1px solid var(--warn-line);
+    padding: 9px 18px; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    font-size: 13px; color: var(--warn);
+  }
+  body.helper-offline .offline-banner { display: flex; }
+
+  .pitch-strip {
+    background: var(--card); border-bottom: 1px solid var(--line);
+    padding: 9px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .pitch-left { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .pitch-tag { font-size: 12px; font-weight: 600; color: var(--brand); background: var(--brand-soft); padding: 3px 9px; border-radius: 999px; }
+  .pitch-desc { font-size: 13px; font-weight: 500; color: var(--ink); }
+  .pitch-trade { font-size: 12px; color: var(--ink-mid); }
+
+  /* ==================== Common UI Primitives ==================== */
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-err { background: var(--err-soft); color: var(--err); }
+  .b-brand { background: var(--brand-soft); color: var(--brand); }
+  .b-muted { background: var(--soft); color: var(--ink-mid); }
+
+  .btn {
+    appearance: none; border: 1px solid transparent; border-radius: 10px;
+    min-height: 44px; padding: 0 14px; font-size: 13.5px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap; transition: background-color 140ms var(--ease-out), transform 110ms var(--ease-out);
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn-primary { background: var(--brand); color: #FFF; }
+  .btn-ok { background: var(--ok); color: #FFF; }
+  .btn-soft { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-line); }
+  .btn-ghost { background: var(--card); color: var(--ink); border-color: var(--line-strong); }
+  .btn-err { background: var(--err-soft); color: var(--err); border-color: var(--err-line); }
+  .btn-sm { min-height: 44px; padding: 0 11px; font-size: 12.5px; border-radius: 9px; }
+  @media (hover: hover) {
+    .btn-primary:hover { background: var(--brand-dark); }
+    .btn-soft:hover { background: #E3EAF6; }
+    .btn-ghost:hover { background: var(--soft); }
+  }
+
+  .seg-ctrl { display: inline-flex; background: var(--soft); padding: 3px; border-radius: 9px; gap: 2px; }
+  .seg-btn {
+    appearance: none; border: none; background: transparent; color: var(--ink-mid);
+    min-height: 36px; padding: 0 9px; border-radius: 7px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .seg-btn.active { background: var(--card); color: var(--brand); font-weight: 600; box-shadow: var(--shadow-sm); }
+
+  .mini-bar { height: 6px; border-radius: 999px; background: var(--soft-2); overflow: hidden; margin-top: 6px; }
+  .mini-bar-fill { height: 100%; border-radius: 999px; background: var(--ok); }
+
+  .variant-panel { display: none; }
+  .variant-panel.active { display: block; animation: fadeIn 130ms var(--ease-out); }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* ==================== Shared Queue & Decision Card ==================== */
+  .q-list { padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+  .q-row {
+    appearance: none; border: 1px solid transparent; background: transparent; width: 100%;
+    text-align: left; padding: 10px 11px; border-radius: 11px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px;
+    transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
+  }
+  .q-row.active { background: var(--brand-soft); border-color: var(--brand-line); }
+  .q-row.resolved { opacity: 0.45; }
+  @media (hover: hover) { .q-row:not(.active):hover { background: var(--bg); } }
+  .q-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .q-title { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.35; }
+  .q-sub { font-size: 12px; color: var(--ink-mid); line-height: 1.4; }
+
+  .decision-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 16px;
+    padding: 18px 20px; box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: 14px;
+  }
+  .photo-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .photo-mock {
+    aspect-ratio: 16 / 10; max-height: 200px; border-radius: 12px;
+    background: linear-gradient(145deg, #EEF2F7, #DDE5F2); border: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    padding: 12px; position: relative;
+  }
+  .photo-tag {
+    position: absolute; top: 8px; left: 8px; background: rgba(29, 43, 74, 0.85); color: #FFF;
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px;
+  }
+  .proof-box {
+    background: var(--warn-soft); border: 1px solid var(--warn-line); border-radius: 12px;
+    padding: 12px 14px; font-size: 13.5px; line-height: 1.55; color: var(--ink);
+  }
+  .chip-group { display: flex; flex-wrap: wrap; gap: 7px; }
+  .reason-chip {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 44px; padding: 0 12px; border-radius: 999px; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  }
+  .reason-chip.selected { background: var(--err-soft); border-color: var(--err); color: var(--err); font-weight: 600; }
+
+  .sec-lbl {
+    font-size: 11.5px; font-weight: 600; color: var(--ink-sub);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .wave-card {
+    border: 1px solid var(--line); border-radius: 11px; padding: 10px 11px;
+    display: flex; flex-direction: column; gap: 6px; background: var(--card);
+  }
+  .wave-card.is-now { border-color: var(--brand); background: var(--brand-soft); }
+  .wave-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12.5px; font-weight: 600; }
+  .wave-sub { font-size: 11.5px; color: var(--ink-mid); line-height: 1.4; }
+
+  /* ==================== D1: CLASSIC BALANCED 3-COL ==================== */
+  .d1-top {
+    background: var(--card); border-bottom: 1px solid var(--line-strong);
+    padding: 8px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .tool-pills { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .tool-pill {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: 13px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  @media (hover: hover) { .tool-pill:hover { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); } }
+  .d1-shell { display: grid; grid-template-columns: 304px minmax(0, 1fr) 316px; min-height: calc(100vh - 160px); }
+  .d1-left { background: var(--card); border-right: 1px solid var(--line-strong); display: flex; flex-direction: column; }
+  .filter-chips {
+    padding: 10px 10px 6px; border-bottom: 1px solid var(--line);
+    display: flex; gap: 5px; flex-wrap: wrap;
+  }
+  .f-chip {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink-mid);
+    min-height: 36px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .f-chip.active { background: var(--brand); border-color: var(--brand); color: #FFF; }
+  .d1-center { padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .d1-right {
+    background: var(--card); border-left: 1px solid var(--line-strong);
+    padding: 14px 14px 32px; display: flex; flex-direction: column; gap: 12px;
+  }
+
+  /* ==================== D2: DARK COMMAND HUD + PURE AUTOPILOT RIGHT ==================== */
+  .d2-hud {
+    background: var(--brand-dark); color: #FFF; padding: 12px 18px;
+    display: grid; grid-template-columns: 1.5fr 1fr 1fr 1fr auto; gap: 16px; align-items: center;
+  }
+  .d2-k { font-size: 11.5px; color: rgba(255,255,255,0.68); }
+  .d2-v { font-size: 18px; font-weight: 600; margin-top: 2px; }
+  .dark-bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.2); overflow: hidden; margin-top: 6px; }
+  .dark-bar-fill { height: 100%; background: #5CD693; border-radius: 999px; }
+  .d2-shell { display: grid; grid-template-columns: 292px minmax(0, 1fr) 326px; min-height: calc(100vh - 185px); }
+  .d2-left { background: var(--card); border-right: 1px solid var(--line-strong); display: flex; flex-direction: column; }
+  .d2-center { padding: 18px 22px 40px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .d2-right {
+    background: var(--card); border-left: 1px solid var(--line-strong);
+    padding: 14px 14px 30px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .log-box {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 11px;
+    padding: 10px 11px; display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--ink-mid);
+  }
+  .log-line { display: flex; gap: 7px; line-height: 1.4; }
+  .log-time { font-weight: 600; color: var(--brand); flex-shrink: 0; }
+
+  /* ==================== D3: CALM PAPER LOW-NOISE 3-COL ==================== */
+  .d3-shell {
+    display: grid; grid-template-columns: 280px minmax(0, 1fr) 296px;
+    min-height: calc(100vh - 115px); background: var(--card);
+  }
+  .d3-left {
+    background: var(--bg); padding: 14px 10px 24px;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+  }
+  .d3-center {
+    background: var(--card); padding: 24px 32px 44px;
+    display: flex; flex-direction: column; gap: 18px; min-width: 0;
+    border-left: 1px solid var(--line); border-right: 1px solid var(--line);
+  }
+  .d3-center .decision-card {
+    border: none; box-shadow: none; padding: 0; max-width: 780px;
+  }
+  .d3-center .photo-mock { max-height: 235px; }
+  .d3-right {
+    background: var(--bg); padding: 16px 14px 30px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .focus-wave-box {
+    background: var(--brand); color: #FFF; border-radius: 15px; padding: 15px;
+    display: flex; flex-direction: column; gap: 9px; box-shadow: var(--shadow-md);
+  }
+  .compact-wave-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 11px; border-radius: 10px; background: var(--card); border: 1px solid var(--line);
+    font-size: 12.5px;
+  }
+  .d3-tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .d3-tool-btn {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    min-height: 44px; border-radius: 10px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+
+  /* ==================== D4: GROUPED BATCH + WIDE CENTER WORKSPACE ==================== */
+  .d4-shell { display: grid; grid-template-columns: 336px minmax(0, 1fr) 304px; min-height: calc(100vh - 115px); }
+  .d4-left {
+    background: var(--card); border-right: 1px solid var(--line-strong);
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .grp-head {
+    padding: 8px 12px; background: var(--bg); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+    font-size: 12px; font-weight: 600; color: var(--ink-mid);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .d4-item {
+    display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px;
+    border-bottom: 1px solid var(--line); cursor: pointer; background: var(--card);
+  }
+  .d4-item.active { background: var(--brand-soft); }
+  .d4-item.resolved { opacity: 0.45; }
+  .d4-chk { width: 19px; height: 19px; margin-top: 2px; accent-color: var(--brand); cursor: pointer; flex-shrink: 0; }
+  .d4-batch-foot {
+    padding: 10px 12px; border-top: 1px solid var(--line-strong); background: var(--brand-dark); color: #FFF;
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .d4-batch-foot.show { display: flex; }
+
+  .d4-center { padding: 16px 20px 40px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .d4-modebar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 12px; padding: 8px 12px;
+  }
+  .d4-right {
+    background: var(--card); border-left: 1px solid var(--line-strong);
+    padding: 14px 14px 30px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .wide-tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .wide-tool-card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 14px; padding: 15px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+
+  /* ==================== Drawer & Toast ==================== */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 80; background: rgba(17, 24, 39, 0.4);
+    display: none; align-items: center; justify-content: flex-end;
+  }
+  .modal-backdrop.open { display: flex; }
+  .drawer-box {
+    width: min(520px, 100vw); height: 100%; background: var(--card);
+    box-shadow: -10px 0 36px rgba(17, 24, 39, 0.2);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head {
+    padding: 15px 18px; border-bottom: 1px solid var(--line-strong);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .drawer-head h3 { margin: 0; font-size: 16.5px; font-weight: 600; }
+  .drawer-body { padding: 16px 18px 32px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; flex: 1; }
+  .row-item {
+    border: 1px solid var(--line); border-radius: 11px; padding: 11px 13px; background: var(--card);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+
+  .toast {
+    position: fixed; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); left: 50%;
+    transform: translate(-50%, 16px); opacity: 0; pointer-events: none; z-index: 95;
+    background: var(--brand-dark); color: #FFF; padding: 10px 16px; border-radius: 12px;
+    font-size: 13.5px; font-weight: 500; box-shadow: 0 10px 30px rgba(17, 24, 39, 0.25);
+    display: inline-flex; align-items: center; gap: 12px; max-width: calc(100vw - 24px);
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+  .toast-undo {
+    appearance: none; border: 1px solid rgba(255,255,255,0.34); background: rgba(255,255,255,0.14);
+    color: #FFF; padding: 4px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  }
+
+  /* ==================== Responsive ==================== */
+  @media (max-width: 1140px) {
+    .d1-shell, .d2-shell, .d3-shell, .d4-shell { grid-template-columns: 290px minmax(0, 1fr); }
+    .d1-right, .d2-right, .d3-right, .d4-right { grid-column: 1 / -1; border-left: none; border-top: 1px solid var(--line-strong); }
+    .d2-hud { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 820px) {
+    .d1-shell, .d2-shell, .d3-shell, .d4-shell, .wide-tool-grid, .photo-pair { grid-template-columns: 1fr; }
+    .d1-left, .d2-left, .d4-left { border-right: none; border-bottom: 1px solid var(--line-strong); }
+    .d3-center { border-left: none; border-right: none; padding: 16px 14px 36px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<header class="studio-bar">
+  <div class="studio-id">
+    <div class="studio-mark" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/>
+      </svg>
+    </div>
+    <div>
+      <h1 class="studio-title">无限天真 · B2 三栏指挥台 4 套纯鼠标设计稿</h1>
+      <p class="studio-sub">零快捷键门槛，全部入口肉眼可见、鼠标直点 · 适配 Win11 桌面大屏</p>
+    </div>
+  </div>
+
+  <nav class="v-tabs" aria-label="切换 B2 设计稿">
+    <button class="v-tab active" data-v="d1" type="button">B2-1 · 经典均衡三栏</button>
+    <button class="v-tab" data-v="d2" type="button">B2-2 · 深蓝顶带指挥</button>
+    <button class="v-tab" data-v="d3" type="button">B2-3 · 低噪白纸护眼</button>
+    <button class="v-tab" data-v="d4" type="button">B2-4 · 批量分组宽中栏</button>
+  </nav>
+
+  <button class="sim-toggle" id="btnToggleHelper" type="button">
+    <span class="sim-dot"></span><span id="helperTxt">Win11 助手：已自启在线</span>
+  </button>
+</header>
+
+<div class="offline-banner" role="alert">
+  <div><strong>Win11 电脑助手未启动：</strong>自动巡航与抖店一键填单暂停，请双击桌面「无限天真助手」图标启动。纯网页审照、新织女、双 CSV 导单与发工资照常可用。</div>
+  <div style="display:flex;gap:8px">
+    <button class="btn btn-ghost btn-sm" data-tool="csv" type="button">打开双 CSV 兜底</button>
+    <button class="btn btn-primary btn-sm" id="btnRestoreHelper" type="button">模拟已双击启动</button>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- B2-1: CLASSIC BALANCED 3-COL + TOP VISIBLE TOOL PILLS                  -->
+<!-- ====================================================================== -->
+<section class="variant-panel active" id="panel-d1">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">B2-1 · 经典均衡三栏</span>
+      <span class="pitch-desc">顶栏直接摆出 5 个常用后台工具按钮，左栏按紧急度筛选待办，中栏看大图拍板，右栏常驻免税大盘与 4 大波次。</span>
+    </div>
+    <span class="pitch-trade">特点：结构最稳重直觉，零学习门槛，每块区域权责边界最清楚。</span>
+  </div>
+
+  <div class="d1-top">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong style="font-size:14px;color:var(--brand)">常用后台工具</strong>
+      <div class="tool-pills">
+        <button class="tool-pill" data-tool="catalog" type="button">上新商品</button>
+        <button class="tool-pill" data-tool="finance" type="button">周毛线与工资表</button>
+        <button class="tool-pill" data-tool="lookup" type="button">单号查举证</button>
+        <button class="tool-pill" data-tool="people" type="button">织女 / 审核员 / 3 锁删址</button>
+        <button class="tool-pill" data-tool="masterdata" type="button">主数据 / 袋码 / 配置</button>
+      </div>
+    </div>
+    <span class="badge b-warn tabular" data-open-pill>8 项待人拍板</span>
+  </div>
+
+  <div class="d1-shell">
+    <aside class="d1-left">
+      <div class="filter-chips" id="d1Filters">
+        <button class="f-chip active" data-d1-f="all" type="button">全部 (<span data-open-cnt>8</span>)</button>
+        <button class="f-chip" data-d1-f="urgent" type="button">紧急</button>
+        <button class="f-chip" data-d1-f="funnel" type="button">新织女</button>
+        <button class="f-chip" data-d1-f="finance" type="button">账务工单</button>
+      </div>
+      <div class="q-list" id="d1Queue"></div>
+    </aside>
+
+    <main class="d1-center" id="d1Center"></main>
+
+    <aside class="d1-right" id="d1Right"></aside>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- B2-2: DARK COMMAND HUD TOP + PURE AUTOPILOT & LIVE LOG RIGHT           -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="panel-d2">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">B2-2 · 深蓝顶带指挥版</span>
+      <span class="pitch-desc">把「只读看板」全部提成顶层深蓝横带，右栏 100% 腾给「自动驾驶波次 + 实时巡航流水」，看与做彻底分层。</span>
+    </div>
+    <span class="pitch-trade">特点：视觉层次最强，右侧带实时自动日志更有掌控感；顶部深蓝条会占约 72px 纵向高度。</span>
+  </div>
+
+  <div class="d2-hud tabular" aria-label="顶层只读经营横带">
+    <div>
+      <div class="d2-k">本月免税额度（只读 · 8 万提醒 / 9.5 万刹车）</div>
+      <div class="d2-v">¥48,600 <span style="font-size:13px;font-weight:400;opacity:0.75">/ ¥100,000（48.6%）</span></div>
+      <div class="dark-bar"><div class="dark-bar-fill" style="width:48.6%"></div></div>
+    </div>
+    <div>
+      <div class="d2-k">今日履约管道（只读）</div>
+      <div class="d2-v">进 24 · 钩 38 · 待发 12</div>
+    </div>
+    <div>
+      <div class="d2-k">织女与审核员（只读）</div>
+      <div class="d2-v">32 织女 · 3 审核员</div>
+    </div>
+    <div>
+      <div class="d2-k">复式账本与定时任务（只读）</div>
+      <div class="d2-v" style="color:#7CE4AA">0 分误差 · 5 任务全绿</div>
+    </div>
+    <div>
+      <button class="btn btn-soft btn-sm" data-tool="all" type="button" style="background:rgba(255,255,255,0.14);color:#FFF;border-color:rgba(255,255,255,0.24)">全部后台工具 ▾</button>
+    </div>
+  </div>
+
+  <div class="d2-shell">
+    <aside class="d2-left">
+      <div style="padding:11px 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between">
+        <strong style="font-size:14px">人工拍板队列</strong>
+        <span class="badge b-warn tabular" data-open-pill>8 项待清</span>
+      </div>
+      <div class="q-list" id="d2Queue"></div>
+    </aside>
+
+    <main class="d2-center" id="d2Center"></main>
+
+    <aside class="d2-right" id="d2Right"></aside>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- B2-3: CALM PAPER LOW-NOISE 3-COL + SINGLE FOCUS WAVE                   -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="panel-d3">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">B2-3 · 低噪白纸护眼版</span>
+      <span class="pitch-desc">砍掉多余边框与重复卡片，中栏纯白大留白放大成品双图；右栏只高亮「当前这一波 15:30 发件」，其余波次收成细条。</span>
+    </div>
+    <span class="pitch-trade">特点：长时间盯电脑最不累眼、审照大图最大；非当前时段的波次按钮默认收起不抢焦点。</span>
+  </div>
+
+  <div class="d3-shell">
+    <aside class="d3-left">
+      <div>
+        <div style="padding:4px 8px 10px;display:flex;align-items:center;justify-content:space-between">
+          <strong style="font-size:14.5px">待你拍板</strong>
+          <span class="badge b-warn tabular" data-open-cnt>8</span>
+        </div>
+        <div class="q-list" style="padding:0" id="d3Queue"></div>
+      </div>
+      <div style="border-top:1px solid var(--line);padding-top:12px">
+        <div class="sec-lbl" style="margin-bottom:8px;padding:0 4px">常用后台工具</div>
+        <div class="d3-tool-grid">
+          <button class="d3-tool-btn" data-tool="catalog" type="button">上新商品</button>
+          <button class="d3-tool-btn" data-tool="finance" type="button">毛线与工资</button>
+          <button class="d3-tool-btn" data-tool="people" type="button">织女审核员</button>
+          <button class="d3-tool-btn" data-tool="lookup" type="button">查单号/配置</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="d3-center" id="d3Center"></main>
+
+    <aside class="d3-right" id="d3Right"></aside>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- B2-4: GROUPED BATCH LEFT + WIDE CENTER WORKSPACE SWITCHER              -->
+<!-- ====================================================================== -->
+<section class="variant-panel" id="panel-d4">
+  <div class="pitch-strip">
+    <div class="pitch-left">
+      <span class="pitch-tag">B2-4 · 批量分组 + 宽中栏工具版</span>
+      <span class="pitch-desc">左栏按类型分组并支持鼠标勾选批量通过；中栏顶部带「上一件 / 下一件」翻页，还能一键原地展开宽屏版后台工具箱。</span>
+    </div>
+    <span class="pitch-trade">特点：单量变大最好用、填上新/维护审核员在宽中栏不挤窄抽屉；左栏略宽，信息密度稍高。</span>
+  </div>
+
+  <div class="d4-shell">
+    <aside class="d4-left">
+      <div style="overflow-y:auto" id="d4GroupedQueue"></div>
+      <div class="d4-batch-foot" id="d4BatchFoot">
+        <span style="font-size:13px">已选 <strong id="d4BatchNum">0</strong> 项</span>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-ok btn-sm" id="btnD4BatchRun" type="button">批量放行</button>
+          <button class="btn btn-ghost btn-sm" id="btnD4BatchClr" type="button">取消</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="d4-center">
+      <div class="d4-modebar">
+        <div class="seg-ctrl" role="tablist" aria-label="中栏视图切换">
+          <button class="seg-btn active" data-d4-mode="decision" type="button" style="min-height:38px;padding:0 13px;font-size:13px">当前人工拍板</button>
+          <button class="seg-btn" data-d4-mode="tools" type="button" style="min-height:38px;padding:0 13px;font-size:13px">全部后台工具与台账（宽屏展开）</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px" id="d4Pager">
+          <button class="btn btn-ghost btn-sm" id="btnD4Prev" type="button">← 上一件</button>
+          <span style="font-size:12.5px;color:var(--ink-mid)" class="tabular" id="d4PosText">1 / 8</span>
+          <button class="btn btn-ghost btn-sm" id="btnD4Next" type="button">下一件 →</button>
+        </div>
+      </div>
+      <div id="d4CenterBody"></div>
+    </main>
+
+    <aside class="d4-right" id="d4Right"></aside>
+  </div>
+</section>
+
+<!-- Slide-Over Drawer for Tools -->
+<div class="modal-backdrop" id="toolDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+  <div class="drawer-box">
+    <div class="drawer-head">
+      <h3 id="drawerTitle">后台工具</h3>
+      <button class="btn btn-ghost btn-sm" id="btnCloseDrawer" type="button">关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </div>
+</div>
+
+<!-- Undo Toast -->
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <span id="toastText"></span>
+  <button class="toast-undo" id="toastUndo" type="button" style="display:none">点错撤回</button>
+</div>
+
+<script>
+const TASKS = [
+  {
+    id: "inc_1", cat: "urgent", urgency: "高 · 2h 超时审照", badgeClass: "b-err",
+    kicker: "2h 超时审照终审", title: "包裹 pkg_rev_0812 · 天真宝宝 sasa（直绣「M」）",
+    sub: "江苏织女 ZJ26101 · 2 位审核员 2h 未判，升级运营终审 · 放行即进入今日 15:30 发件波次",
+    photos: ["正面实拍：表情对称、直绣 M 清晰", "侧面实拍：底部收口圆润、无露棉"],
+    rejectChips: ["有明显线头", "尺寸偏小", "填充不够饱满", "直绣字母错位", "照片发糊重拍"],
+    primaryLabel: "合格放行（进 15:30 发件）", secondaryLabel: "退回重钩",
+    batchable: false, done: false, doneText: ""
+  },
+  {
+    id: "inc_2", cat: "urgent", urgency: "高 · 已开工退单", badgeClass: "b-err",
+    kicker: "高危退单拦截", title: "抖店单 DY202612080019 · 买家申请退款（已钩 65%）",
+    sub: "纯毛线直绣「M」定制单，系统已拦停发件；点击下方按钮一键复制无敏举证去抖店协商。",
+    proof: "【定制进度说明】您好，您的手作挂件（纯毛线直绣 M）已由江苏手艺人（工号 ZJ26101）手工钩织完成约 65%，预计 12 月 10 日前发出。因属专属字母定制，烦请确认是否继续制作。",
+    primaryLabel: "复制无敏举证并标已跟进", secondaryLabel: "同意退单（转余货）",
+    batchable: false, done: false, doneText: ""
+  },
+  {
+    id: "inc_3", cat: "urgent", urgency: "中 · 停滞换人", badgeClass: "b-warn",
+    kicker: "包裹改派", title: "包裹 pkg_hold_0109 · 快递连续 3 次未揽收（manual_hold）",
+    sub: "原织女 WV-JZH-006 临时请假，改派给下一位空闲织女并自动作废旧袋码 BAG-DEV-091。",
+    primaryLabel: "一键改派空闲织女", secondaryLabel: "暂缓挂起",
+    batchable: true, done: false, doneText: ""
+  },
+  {
+    id: "inc_4", cat: "funnel", urgency: "中 · 实物终验", badgeClass: "b-brand",
+    kicker: "新织女实物验收", title: "候选织女 usr_hz_092 · 实物样件已签收（中通 ZT75890122）",
+    sub: "浙江杭州 · 作品集与试钩照已过 · 上门取件验证正常；验收合格即发零押金签约邀请。",
+    primaryLabel: "实物合格，放行签约", secondaryLabel: "转入候补池",
+    batchable: true, done: false, doneText: ""
+  },
+  {
+    id: "inc_5", cat: "funnel", urgency: "中 · 寄新手包", badgeClass: "b-brand",
+    kicker: "寄开工套装", title: "已签约新织女 ZJ26108 · 待寄袋码、封条与卡片",
+    sub: "江苏昆山 · 填好运单号后织女端即自动显示在途物流。",
+    inputDefault: "ZT7580098877",
+    primaryLabel: "录入单号并标记寄出", secondaryLabel: "稍后处理",
+    batchable: false, done: false, doneText: ""
+  },
+  {
+    id: "inc_6", cat: "funnel", urgency: "中 · 抖店录址", badgeClass: "b-warn",
+    kicker: "地址库同步", title: "ZJ26108 抖店地址库待录入（需人工填短信码）",
+    sub: "先点「自动预填表单」让 Win11 助手填好短码与地址，人工输入短信码保存后点确认。",
+    primaryLabel: "确认抖店已保存可用", secondaryLabel: "Win11 助手预填表单",
+    batchable: false, done: false, doneText: ""
+  },
+  {
+    id: "inc_7", cat: "finance", urgency: "周期 · 工资核销", badgeClass: "b-warn",
+    kicker: "14 天工资核销", title: "批次 batch_20261201 · ¥6,842.00（14 位织女）待确认汇出",
+    sub: "在对公网银完成转出后点此结清，写入不可变复式账本（严禁自动碰网银）。",
+    primaryLabel: "确认银行已汇出结清", secondaryLabel: "重下打款 CSV",
+    batchable: false, done: false, doneText: ""
+  },
+  {
+    id: "inc_8", cat: "finance", urgency: "低 · 跨端工单", badgeClass: "b-muted",
+    kicker: "织女工单", title: "工单 tkt_204 · WV-JZH-003 反馈「二维码包装袋只剩 2 个」",
+    sub: "来自小程序织女端（对应 admin.listTickets / resolveTicket）。",
+    primaryLabel: "标记补发 20 个并结案", secondaryLabel: "稍后回访",
+    batchable: true, done: false, doneText: ""
+  }
+];
+
+const STATE = {
+  v: "d1",
+  helperOnline: true,
+  cruiseOn: true,
+  mode: "confirm",
+  d1Filter: "all",
+  d4Mode: "decision",
+  selectedId: "inc_1",
+  rejectChip: "",
+  checkedIds: new Set(),
+  lastUndo: null,
+  logs: [
+    { t: "14:00", txt: "30m 巡航完成：入库 2 单，静默拦未开工退单 1 笔" },
+    { t: "11:20", txt: "云端自动派单 3 包，队首图解已解锁" },
+    { t: "09:32", txt: "早盘揽收与 19 笔双笔运费已回填，账本 0 差" }
+  ]
+};
+
+let toastTimer = null;
+function showToast(msg, undoTask = null) {
+  STATE.lastUndo = undoTask;
+  document.getElementById("toastText").textContent = msg;
+  document.getElementById("toastUndo").style.display = undoTask ? "inline-flex" : "none";
+  const el = document.getElementById("toast");
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.classList.remove("show"); STATE.lastUndo = null; }, 4500);
+}
+
+function addLog(txt) {
+  const d = new Date();
+  const t = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  STATE.logs.unshift({ t, txt });
+  if (STATE.logs.length > 5) STATE.logs.pop();
+}
+
+function resolveTask(id, label) {
+  const t = TASKS.find((x) => x.id === id);
+  if (!t || t.done) return;
+  t.done = true;
+  t.doneText = label;
+  STATE.checkedIds.delete(id);
+  STATE.rejectChip = "";
+  addLog(`人工拍板：${t.kicker} → ${label}`);
+  const next = TASKS.find((x) => !x.done);
+  if (next) STATE.selectedId = next.id;
+  showToast(`已处理：${t.kicker} → ${label}`, { id: t.id });
+  renderAll();
+}
+
+function decisionCardHtml(t, showSkipBtn = false) {
+  if (!t) {
+    return `<div class="decision-card" style="align-items:center;text-align:center;padding:40px 20px">
+      <span class="badge b-ok" style="padding:8px 14px;font-size:14px">今日人工拍板已全部清零</span>
+      <h2 style="margin:6px 0 0;font-size:20px">常规波次由 Win11 助手继续巡航</h2>
+      <p style="margin:0;font-size:13.5px;color:var(--ink-mid)">本月免税水位 ¥48,600 / ¥100,000 · 复式账本 0 分误差</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+        <button class="btn btn-soft" data-tool="catalog" type="button">上新商品</button>
+        <button class="btn btn-ghost" data-wave="stock" type="button">算今晚库存</button>
+        <button class="btn btn-ghost" data-reset-demo type="button">重置 8 条演示待办</button>
+      </div>
+    </div>`;
+  }
+  const photos = t.photos ? `<div class="photo-pair">
+    ${t.photos.map((cap, idx) => `<div class="photo-mock">
+      <span class="photo-tag">${idx === 0 ? "正面照" : "侧面照"}</span>
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#293B63" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+      <span style="font-size:12px;color:var(--brand-dark);font-weight:500;text-align:center">${cap}</span>
+    </div>`).join("")}
+  </div>` : "";
+  const proof = t.proof ? `<div class="proof-box">
+    <div style="font-size:12px;font-weight:600;color:var(--warn);margin-bottom:4px">无敏举证话术（自动隐去织女姓名、地址与手机号）</div>
+    ${t.proof}
+  </div>` : "";
+  const input = t.inputDefault ? `<div>
+    <label style="display:block;font-size:12.5px;font-weight:600;color:var(--ink-mid);margin-bottom:5px">快递运单号</label>
+    <input value="${t.inputDefault}" style="width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line-strong);border-radius:10px;font-size:14px" />
+  </div>` : "";
+  const chips = t.rejectChips ? `<div>
+    <div style="font-size:12px;font-weight:600;color:var(--ink-mid);margin-bottom:6px">如需退回重钩，先点选问题部位标签：</div>
+    <div class="chip-group">
+      ${t.rejectChips.map((r) => `<button class="reason-chip${STATE.rejectChip === r ? " selected" : ""}" data-chip="${r}" type="button">${r}</button>`).join("")}
+    </div>
+  </div>` : "";
+
+  return `<div class="decision-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+        <span class="badge ${t.done ? "b-ok" : t.badgeClass}">${t.done ? "已处理" : t.urgency}</span>
+        <span class="badge b-muted">${t.kicker}</span>
+      </div>
+      ${showSkipBtn ? `<button class="btn btn-ghost btn-sm" data-next-item type="button" style="min-height:36px">看下一条 →</button>` : `<span style="font-size:12px;color:var(--ink-sub)">${t.id}</span>`}
+    </div>
+    <div>
+      <h2 style="margin:0 0 5px;font-size:19px;font-weight:600">${t.title}</h2>
+      <p style="margin:0;font-size:13.5px;color:var(--ink-mid);line-height:1.5">${t.sub}</p>
+    </div>
+    ${photos}${proof}${input}${chips}
+    ${t.done
+      ? `<div class="badge b-ok" style="padding:10px 14px;font-size:13.5px">已完成：${t.doneText}</div>`
+      : `<div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--line)">
+          <button class="btn btn-primary" data-resolve="${t.id}" data-lbl="${t.primaryLabel}" type="button">${t.primaryLabel}</button>
+          <button class="btn btn-ghost" data-secondary="${t.id}" type="button">${t.secondaryLabel}</button>
+        </div>`
+    }
+  </div>`;
+}
+
+function queueHtml(list) {
+  return list.map((t) => `
+    <button class="q-row${STATE.selectedId === t.id ? " active" : ""}${t.done ? " resolved" : ""}" data-pick="${t.id}" type="button">
+      <div class="q-top">
+        <span class="badge ${t.done ? "b-ok" : t.badgeClass}">${t.done ? "已完成" : t.urgency}</span>
+        <span style="font-size:11px;color:var(--ink-sub)">${t.kicker}</span>
+      </div>
+      <div class="q-title">${t.title}</div>
+      <div class="q-sub">${t.done ? t.doneText : t.sub.slice(0, 36)}…</div>
+    </button>
+  `).join("");
+}
+
+function rightHealthAndWavesHtml(includeHealth = true, includeLogs = false) {
+  const health = includeHealth ? `
+    <div class="sec-lbl"><span>全局只读健康仪</span><span class="badge b-muted">只读</span></div>
+    <div style="background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:11px 12px" class="tabular">
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-mid)"><span>本月免税额度</span><strong style="color:var(--ok)">安全 48.6%</strong></div>
+      <div style="font-size:19px;font-weight:600;margin-top:2px">¥48,600 <span style="font-size:12px;font-weight:400;color:var(--ink-mid)">/ ¥100,000</span></div>
+      <div class="mini-bar"><div class="mini-bar-fill" style="width:48.6%"></div></div>
+      <div style="display:flex;justify-content:space-between;margin-top:7px;font-size:12px;color:var(--ink-mid)"><span>复式账本</span><strong style="color:var(--ok)">0 分误差</strong></div>
+      <div style="display:flex;justify-content:space-between;margin-top:3px;font-size:12px;color:var(--ink-mid)"><span>今日管道</span><strong>进24 · 钩38 · 待发12</strong></div>
+    </div>
+  ` : "";
+
+  const logs = includeLogs ? `
+    <div class="sec-lbl"><span>实时自动执行流水</span><span class="badge b-muted">只读</span></div>
+    <div class="log-box tabular">
+      ${STATE.logs.map((l) => `<div class="log-line"><span class="log-time">${l.t}</span><span>${l.txt}</span></div>`).join("")}
+    </div>
+  ` : "";
+
+  return `
+    ${health}
+    <div class="sec-lbl"><span>今日四大自动波次</span><span class="badge b-brand">一键自动</span></div>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <div class="wave-card">
+        <div class="wave-top"><span>09:30 早盘揽收与运费</span><span class="badge b-ok">已完成</span></div>
+        <div class="wave-sub">09:32 自动同步 19 笔双笔运费</div>
+        <button class="btn btn-ghost btn-sm" data-wave="reconcile" type="button">再跑一次</button>
+      </div>
+      <div class="wave-card">
+        <div class="wave-top"><span>每 30m 进单滤退单</span><span class="badge b-ok">${STATE.cruiseOn ? "巡航中" : "已暂停"}</span></div>
+        <div class="wave-sub">未开工退单静默拦截，高危推左栏</div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-soft btn-sm" style="flex:1" data-wave="sync" type="button">立即拉单</button>
+          <button class="btn btn-ghost btn-sm" data-toggle-cruise type="button">${STATE.cruiseOn ? "暂停" : "开启"}</button>
+        </div>
+      </div>
+      <div class="wave-card is-now">
+        <div class="wave-top"><span>15:30 5 锁批量发件</span><span class="badge b-brand">12 包就绪</span></div>
+        <div class="wave-sub">5 位织女已封袋，先扫退单再填单回传</div>
+        <button class="btn btn-primary btn-sm" data-wave="dispatch" type="button">一键发 12 包</button>
+      </div>
+      <div class="wave-card">
+        <div class="wave-top"><span>19:00 开播安全库存</span><span class="badge b-muted">待算</span></div>
+        <div class="wave-sub">预计可卖 sasa 28 / papa 10</div>
+        <button class="btn btn-soft btn-sm" data-wave="stock" type="button">算并推抖店</button>
+      </div>
+    </div>
+    <div class="sec-lbl"><span>发件自动档位</span></div>
+    <div class="seg-ctrl" style="width:100%">
+      <button class="seg-btn${STATE.mode === "assist" ? " active" : ""}" style="flex:1" data-mode="assist" type="button">仅填单</button>
+      <button class="seg-btn${STATE.mode === "confirm" ? " active" : ""}" style="flex:1" data-mode="confirm" type="button">确认后发</button>
+      <button class="seg-btn${STATE.mode === "full" ? " active" : ""}" style="flex:1" data-mode="full" type="button">全自动</button>
+    </div>
+    ${logs}
+  `;
+}
+
+function wideToolsHtml() {
+  return `<div class="wide-tool-grid">
+    <div class="wide-tool-card">
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>上新工作室（三端同步）</strong><span class="badge b-brand">人工定价 + 一键同步</span></div>
+      <div style="font-size:12.5px;color:var(--ink-mid)">pat_sasa_01 · 售价 ¥58 · 工价 ¥28 · 毛利 34.5%，一键落云端、小程序与抖店草稿。</div>
+      <button class="btn btn-primary btn-sm" data-tool="catalog" type="button">打开上新表单</button>
+    </div>
+    <div class="wide-tool-card">
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>周发毛线 & 14 天工资表</strong><span class="badge b-brand">一键导出 CSV</span></div>
+      <div style="font-size:12.5px;color:var(--ink-mid)">2026W49 毛线 9 位织女 34 团；本期工资 14 位织女 ¥6,842.00（含二段退货与丢件登记）。</div>
+      <button class="btn btn-soft btn-sm" data-tool="finance" type="button">打开毛线与财务</button>
+    </div>
+    <div class="wide-tool-card">
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>织女分池 / 审核员 / 3 锁删址</strong><span class="badge b-warn">人工管理（补齐 5 接口）</span></div>
+      <div style="font-size:12.5px;color:var(--ink-mid)">审核员建号停用、织女晋升直播核心池、退库前 3 把安全锁预检删抖店旧地址。</div>
+      <button class="btn btn-ghost btn-sm" data-tool="people" type="button">打开人员与风控</button>
+    </div>
+    <div class="wide-tool-card">
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>主数据 / 袋码 / 单号举证 / 双 CSV</strong><span class="badge b-muted">台账与兜底</span></div>
+      <div style="font-size:12.5px;color:var(--ink-mid)">线材图解 BOM 建档、生成 500 枚二维码袋码、单号无敏举证、免税线阈值配置与 CSV 兜底。</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn btn-ghost btn-sm" data-tool="masterdata" type="button">主数据与袋码</button>
+        <button class="btn btn-ghost btn-sm" data-tool="lookup" type="button">单号查举证</button>
+        <button class="btn btn-ghost btn-sm" data-tool="csv" type="button">双 CSV</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderAll() {
+  const open = TASKS.filter((t) => !t.done);
+  const cur = open.length ? (TASKS.find((t) => t.id === STATE.selectedId) || open[0]) : null;
+
+  document.querySelectorAll("[data-open-cnt]").forEach((el) => (el.textContent = String(open.length)));
+  document.querySelectorAll("[data-open-pill]").forEach((el) => {
+    el.textContent = open.length ? `${open.length} 项待人拍板` : "今日已清零";
+    el.className = `badge tabular ${open.length ? "b-warn" : "b-ok"}`;
+  });
+  document.body.classList.toggle("helper-offline", !STATE.helperOnline);
+  const ht = document.getElementById("btnToggleHelper");
+  ht.classList.toggle("is-offline", !STATE.helperOnline);
+  document.getElementById("helperTxt").textContent = STATE.helperOnline ? "Win11 助手：已自启在线" : "Win11 助手：离线（兜底态）";
+
+  // D1
+  const d1List = TASKS.filter((t) => STATE.d1Filter === "all" || t.cat === STATE.d1Filter);
+  document.getElementById("d1Queue").innerHTML = queueHtml(d1List);
+  document.getElementById("d1Center").innerHTML = decisionCardHtml(cur, true);
+  document.getElementById("d1Right").innerHTML = rightHealthAndWavesHtml(true, false);
+
+  // D2
+  document.getElementById("d2Queue").innerHTML = queueHtml(TASKS);
+  document.getElementById("d2Center").innerHTML = decisionCardHtml(cur, true);
+  document.getElementById("d2Right").innerHTML = rightHealthAndWavesHtml(false, true);
+
+  // D3
+  document.getElementById("d3Queue").innerHTML = queueHtml(TASKS);
+  document.getElementById("d3Center").innerHTML = decisionCardHtml(cur, true);
+  document.getElementById("d3Right").innerHTML = `
+    <div style="background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px" class="tabular">
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-mid)"><span>本月免税额度</span><strong style="color:var(--ok)">48.6% 安全</strong></div>
+      <div style="font-size:21px;font-weight:600;margin-top:3px">¥48,600 <span style="font-size:12px;font-weight:400;color:var(--ink-mid)">/ 10 万</span></div>
+      <div class="mini-bar"><div class="mini-bar-fill" style="width:48.6%"></div></div>
+      <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--ink-mid)"><span>复式账本 0 误差</span><span>在岗 32 织女</span></div>
+    </div>
+
+    <div class="focus-wave-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;opacity:0.86"><span>当前焦点波次 · 15:30</span><span class="badge" style="background:rgba(255,255,255,0.18);color:#FFF">12 包就绪</span></div>
+      <strong style="font-size:16px">5 锁批量发件 & 回传运单</strong>
+      <span style="font-size:12px;opacity:0.82;line-height:1.45">5 位织女已封袋，先扫实时退单再填单。</span>
+      <button class="btn" style="background:#FFF;color:var(--brand-dark);width:100%" data-wave="dispatch" type="button">一键执行发件（12 包）</button>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:7px">
+      <div class="sec-lbl" style="padding:0 3px">其余 3 个波次（平时自动跑）</div>
+      <div class="compact-wave-row"><span>09:30 揽收与运费</span><button class="btn btn-ghost btn-sm" style="min-height:34px;padding:0 9px;font-size:12px" data-wave="reconcile" type="button">已完成 · 补跑</button></div>
+      <div class="compact-wave-row"><span>每 30m 进单滤退单</span><button class="btn btn-soft btn-sm" style="min-height:34px;padding:0 9px;font-size:12px" data-wave="sync" type="button">巡航中 · 拉一次</button></div>
+      <div class="compact-wave-row"><span>19:00 开播安全库存</span><button class="btn btn-soft btn-sm" style="min-height:34px;padding:0 9px;font-size:12px" data-wave="stock" type="button">算并推抖店</button></div>
+    </div>
+
+    <div class="seg-ctrl" style="width:100%;background:var(--card);border:1px solid var(--line)">
+      <button class="seg-btn${STATE.mode === "assist" ? " active" : ""}" style="flex:1" data-mode="assist" type="button">仅填单</button>
+      <button class="seg-btn${STATE.mode === "confirm" ? " active" : ""}" style="flex:1" data-mode="confirm" type="button">确认后发</button>
+      <button class="seg-btn${STATE.mode === "full" ? " active" : ""}" style="flex:1" data-mode="full" type="button">全自动</button>
+    </div>
+  `;
+
+  // D4
+  const groups = [
+    { key: "urgent", label: "高危与紧急（审照 / 退单 / 改派）" },
+    { key: "funnel", label: "新织女（实物验收 / 新手包 / 录址）" },
+    { key: "finance", label: "账务与工单（打款核销 / 织女工单）" }
+  ];
+  document.getElementById("d4GroupedQueue").innerHTML = groups.map((g) => {
+    const items = TASKS.filter((t) => t.cat === g.key);
+    const rem = items.filter((t) => !t.done).length;
+    return `
+      <div class="grp-head"><span>${g.label}</span><span class="tabular">${rem} 项</span></div>
+      ${items.map((t) => `
+        <div class="d4-item${STATE.selectedId === t.id ? " active" : ""}${t.done ? " resolved" : ""}" data-pick="${t.id}">
+          ${t.batchable && !t.done
+            ? `<input class="d4-chk" type="checkbox" data-d4-chk="${t.id}" ${STATE.checkedIds.has(t.id) ? "checked" : ""} aria-label="勾选批量处理" />`
+            : `<span style="width:19px;text-align:center;color:var(--ink-sub);font-size:12px;margin-top:2px">${t.done ? "✓" : "·"}</span>`}
+          <div style="flex:1;min-width:0">
+            <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:3px">
+              <span class="badge ${t.done ? "b-ok" : t.badgeClass}">${t.done ? "已完成" : t.kicker}</span>
+            </div>
+            <div class="q-title">${t.title}</div>
+            <div class="q-sub">${t.done ? t.doneText : t.sub.slice(0, 32)}…</div>
+          </div>
+        </div>
+      `).join("")}
+    `;
+  }).join("");
+
+  const chkN = STATE.checkedIds.size;
+  document.getElementById("d4BatchNum").textContent = String(chkN);
+  document.getElementById("d4BatchFoot").classList.toggle("show", chkN > 0);
+  document.getElementById("d4Pager").style.display = STATE.d4Mode === "decision" ? "flex" : "none";
+  const idx = TASKS.findIndex((t) => t.id === (cur?.id || STATE.selectedId));
+  document.getElementById("d4PosText").textContent = `${Math.max(1, idx + 1)} / ${TASKS.length}`;
+  document.getElementById("d4CenterBody").innerHTML = STATE.d4Mode === "decision" ? decisionCardHtml(cur, false) : wideToolsHtml();
+  document.getElementById("d4Right").innerHTML = rightHealthAndWavesHtml(true, false);
+}
+
+function openTool(key) {
+  const map = {
+    catalog: ["上新工作室（三端一键同步）", `
+      <div class="row-item"><div><strong>图解：pat_sasa_01（90 分钟）</strong><div style="font-size:12px;color:var(--ink-mid)">售价 ¥58 · 工价 ¥28 · 毛线 ¥4 · 预估毛利 34.5%</div></div><span class="badge b-ok">字节合规</span></div>
+      <button class="btn btn-primary" data-say="已发布云端与小程序，并调用 Win11 助手存为抖店草稿" type="button">一键上架三端</button>
+      <button class="btn btn-ghost" data-say="已仅保存到云端与小程序市集" type="button">只存云端与小程序</button>`],
+    finance: ["每周发毛线 CSV & 每 14 天发工资", `
+      <div class="row-item"><div><strong>2026W49 江浙沪毛线发货表</strong><div style="font-size:12px;color:var(--ink-mid)">9 位织女 · 共 34 团毛线</div></div><button class="btn btn-soft btn-sm" data-say="已导出 2026W49 毛线 CSV" type="button">导出 CSV</button></div>
+      <div class="row-item"><div><strong>每 14 天对公银行工资代发 CSV</strong><div style="font-size:12px;color:var(--ink-mid)">导出后网银打款，回左侧待办点核销结清</div></div><button class="btn btn-primary btn-sm" data-say="已生成对公银行工资代发 CSV" type="button">生成打款表</button></div>
+      <div class="row-item"><div><strong>退货站点二段结款 & 丢件理赔登记</strong><div style="font-size:12px;color:var(--ink-mid)">先结织女 50% / 丢件全额结款并登记快递理赔</div></div><button class="btn btn-ghost btn-sm" data-say="已打开退货与丢件登记表单" type="button">登记</button></div>`],
+    lookup: ["单号秒查履约卡片（无敏举证）", `
+      <div style="display:flex;gap:8px"><input value="DY202612080019" style="flex:1;min-height:44px;padding:0 12px;border:1px solid var(--line-strong);border-radius:10px" /><button class="btn btn-primary btn-sm" data-say="已复制无敏举证话术" type="button">复制举证</button></div>
+      <div class="proof-box">订单 DY202612080019 · 天真宝宝 sasa（直绣 M）· 江苏手艺人 ZJ26101 · 已开工 65% · 预计 12-10 发出</div>`],
+    people: ["织女分池 / 审核员账号 / 3 锁删址", `
+      <div class="row-item"><div><strong>审核员 rev_01（林敏）</strong><div style="font-size:12px;color:var(--ink-mid)">启用中 · 今日审 23 单 · 已绑防自审</div></div><button class="btn btn-ghost btn-sm" data-say="已打开审核员编辑" type="button">管理</button></div>
+      <div class="row-item"><div><strong>WV-JZH-002 · 晋升直播核心池</strong><div style="font-size:12px;color:var(--ink-mid)">28 单 0 客诉</div></div><button class="btn btn-soft btn-sm" data-say="已晋升 WV-JZH-002 至直播核心池" type="button">晋升</button></div>
+      <div class="row-item"><div><strong>WV-JZH-009 · 退库删址 3 锁预检</strong><div style="font-size:12px;color:var(--ink-mid)">0 在途 · 0 待发 · 账本结清</div></div><button class="btn btn-err btn-sm" data-say="3 把安全锁全绿，放行删除旧地址" type="button">预检放行</button></div>`],
+    masterdata: ["主数据维护 / 批量袋码 / 系统配置", `
+      <div class="row-item"><div><strong>线材 / 图解 / 款式 BOM 维护</strong><div style="font-size:12px;color:var(--ink-mid)">upsertYarn / upsertPattern / upsertStyle</div></div><button class="btn btn-ghost btn-sm" data-say="已打开主数据维护表" type="button">维护</button></div>
+      <div class="row-item"><div><strong>批量生成 500 枚二维码袋码 CSV</strong><div style="font-size:12px;color:var(--ink-mid)">admin.generateBagStickers</div></div><button class="btn btn-soft btn-sm" data-say="已生成 500 枚二维码袋码 CSV" type="button">一键生成</button></div>
+      <div class="row-item"><div><strong>免税提醒线 / 刹车线与手工签收</strong><div style="font-size:12px;color:var(--ink-mid)">¥80,000 / ¥95,000（admin.setConfig）</div></div><button class="btn btn-ghost btn-sm" data-say="已保存系统阈值配置" type="button">设置</button></div>`],
+    csv: ["应急双 CSV 导入（助手离线兜底）", `
+      <p style="margin:0;font-size:13px;color:var(--ink-mid)">不依赖 Win11 本地助手，纯网页上传订单表与退单表，零退单强锁防误派。</p>
+      <input type="file" accept=".csv" /><input type="file" accept=".csv" />
+      <label style="display:flex;align-items:center;gap:8px;min-height:44px;font-size:13.5px"><input type="checkbox" /> 今日确认零退单</label>
+      <button class="btn btn-primary" data-say="双 CSV 预检通过并已幂等入库" type="button">一键检查并导入</button>`],
+    all: ["全部后台工具与台账", wideToolsHtml()]
+  };
+  const [title, body] = map[key] || map.all;
+  document.getElementById("drawerTitle").textContent = title;
+  document.getElementById("drawerBody").innerHTML = body;
+  document.getElementById("toolDrawer").classList.add("open");
+}
+
+function setVariant(v) {
+  if (!["d1", "d2", "d3", "d4"].includes(v)) v = "d1";
+  STATE.v = v;
+  document.querySelectorAll(".v-tab").forEach((b) => b.classList.toggle("active", b.dataset.v === v));
+  document.querySelectorAll(".variant-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${v}`));
+  const u = new URL(location.href);
+  u.searchParams.set("v", v);
+  history.replaceState(null, "", u);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function stepItem(delta) {
+  const idx = TASKS.findIndex((t) => t.id === STATE.selectedId);
+  STATE.selectedId = TASKS[(idx + delta + TASKS.length) % TASKS.length].id;
+  STATE.rejectChip = "";
+  renderAll();
+}
+
+document.addEventListener("click", (e) => {
+  const vBtn = e.target.closest("[data-v]");
+  if (vBtn) { setVariant(vBtn.dataset.v); return; }
+
+  if (e.target.closest("#btnToggleHelper") || e.target.id === "btnRestoreHelper") {
+    STATE.helperOnline = e.target.id === "btnRestoreHelper" ? true : !STATE.helperOnline;
+    renderAll();
+    showToast(STATE.helperOnline ? "Win11 助手已上线，一键波次与自动巡航正常" : "已切换离线兜底态：纯网页审照与双 CSV 照常可用");
+    return;
+  }
+
+  const d1f = e.target.closest("[data-d1-f]");
+  if (d1f) {
+    STATE.d1Filter = d1f.dataset.d1F;
+    document.querySelectorAll("[data-d1-f]").forEach((b) => b.classList.toggle("active", b === d1f));
+    renderAll();
+    return;
+  }
+
+  const d4m = e.target.closest("[data-d4-mode]");
+  if (d4m) {
+    STATE.d4Mode = d4m.dataset.d4Mode;
+    document.querySelectorAll("[data-d4-mode]").forEach((b) => b.classList.toggle("active", b === d4m));
+    renderAll();
+    return;
+  }
+
+  if (e.target.id === "btnD4Prev") { stepItem(-1); return; }
+  if (e.target.id === "btnD4Next" || e.target.closest("[data-next-item]")) { stepItem(1); return; }
+
+  const chk = e.target.closest("[data-d4-chk]");
+  if (chk) {
+    e.stopPropagation();
+    chk.checked ? STATE.checkedIds.add(chk.dataset.d4Chk) : STATE.checkedIds.delete(chk.dataset.d4Chk);
+    renderAll();
+    return;
+  }
+
+  if (e.target.id === "btnD4BatchRun") {
+    const ids = [...STATE.checkedIds];
+    ids.forEach((id) => {
+      const t = TASKS.find((x) => x.id === id);
+      if (t && !t.done) { t.done = true; t.doneText = `批量放行（${t.primaryLabel}）`; }
+    });
+    STATE.checkedIds.clear();
+    addLog(`批量放行 ${ids.length} 项常规待办`);
+    renderAll();
+    showToast(`已一键批量处理 ${ids.length} 项常规待办`);
+    return;
+  }
+
+  if (e.target.id === "btnD4BatchClr") { STATE.checkedIds.clear(); renderAll(); return; }
+
+  const pick = e.target.closest("[data-pick]");
+  if (pick) {
+    STATE.selectedId = pick.dataset.pick;
+    STATE.rejectChip = "";
+    STATE.d4Mode = "decision";
+    document.querySelectorAll("[data-d4-mode]").forEach((b) => b.classList.toggle("active", b.dataset.d4Mode === "decision"));
+    renderAll();
+    return;
+  }
+
+  const chip = e.target.closest("[data-chip]");
+  if (chip) {
+    STATE.rejectChip = STATE.rejectChip === chip.dataset.chip ? "" : chip.dataset.chip;
+    renderAll();
+    return;
+  }
+
+  const res = e.target.closest("[data-resolve]");
+  if (res) { resolveTask(res.dataset.resolve, res.dataset.lbl); return; }
+
+  const sec = e.target.closest("[data-secondary]");
+  if (sec) {
+    const t = TASKS.find((x) => x.id === sec.dataset.secondary);
+    if (!t) return;
+    if (t.rejectChips && !STATE.rejectChip) { showToast("请先点选 1 个问题部位标签再点退回重钩"); return; }
+    if (t.id === "inc_6") {
+      showToast(STATE.helperOnline ? "Win11 助手已在抖店地址库预填好 ZJ26108 表单，请输短信码保存" : "助手离线，请双击桌面图标或手动打开抖店地址库");
+      return;
+    }
+    if (t.id === "inc_7") { showToast("正在重新下载 batch_20261201 对公网银打款 CSV"); return; }
+    resolveTask(t.id, STATE.rejectChip ? `${t.secondaryLabel}（${STATE.rejectChip}）` : t.secondaryLabel);
+    return;
+  }
+
+  const modeBtn = e.target.closest("[data-mode]");
+  if (modeBtn) {
+    STATE.mode = modeBtn.dataset.mode;
+    renderAll();
+    showToast(`发件档位已切换为「${modeBtn.textContent}」`);
+    return;
+  }
+
+  if (e.target.closest("[data-toggle-cruise]")) {
+    STATE.cruiseOn = !STATE.cruiseOn;
+    addLog(STATE.cruiseOn ? "已开启每 30 分钟静默巡航" : "已暂停自动巡航");
+    renderAll();
+    showToast(STATE.cruiseOn ? "已开启每 30 分钟静默巡航" : "已暂停自动巡航");
+    return;
+  }
+
+  const waveBtn = e.target.closest("[data-wave]");
+  if (waveBtn) {
+    const w = waveBtn.dataset.wave;
+    if (!STATE.helperOnline && w !== "stock") {
+      showToast("Win11 助手离线：请先双击桌面图标，或点击顶部「打开双 CSV 兜底」");
+      return;
+    }
+    const msgs = {
+      dispatch: "15:30 5 锁批量发件已启动（5 位织女 · 12 包），实时扫退单全绿",
+      sync: "手动拉单完成：入库 2 笔新单，静默拦未开工退单 1 笔",
+      reconcile: "早盘补跑完成：6 笔最新揽收与运费已回填账本，0 误差",
+      stock: "安全库存重算完成（sasa 28 / papa 10），已推送抖店"
+    };
+    addLog(msgs[w]);
+    renderAll();
+    showToast(msgs[w]);
+    return;
+  }
+
+  const toolBtn = e.target.closest("[data-tool]");
+  if (toolBtn) { openTool(toolBtn.dataset.tool); return; }
+
+  if (e.target.id === "btnCloseDrawer" || e.target.id === "toolDrawer") {
+    document.getElementById("toolDrawer").classList.remove("open");
+    return;
+  }
+
+  const say = e.target.closest("[data-say]");
+  if (say) { showToast(say.dataset.say); return; }
+
+  if (e.target.id === "toastUndo" && STATE.lastUndo) {
+    const t = TASKS.find((x) => x.id === STATE.lastUndo.id);
+    if (t) { t.done = false; t.doneText = ""; STATE.selectedId = t.id; renderAll(); showToast(`已撤回：${t.kicker} 回到待办队列`); }
+    return;
+  }
+
+  if (e.target.closest("[data-reset-demo]")) {
+    TASKS.forEach((t) => { t.done = false; t.doneText = ""; });
+    STATE.selectedId = TASKS[0].id;
+    renderAll();
+    showToast("已重置 8 条演示待办");
+  }
+});
+
+renderAll();
+setVariant(new URLSearchParams(location.search).get("v") || "d1");
+</script>
+</body>
+</html>

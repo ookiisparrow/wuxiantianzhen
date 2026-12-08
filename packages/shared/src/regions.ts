@@ -1,10 +1,5 @@
 import type { RegionCode, UserDoc } from "./schemas.ts";
 
-/**
- * National regional concentric expansion mapping (docs/07 §1.1).
- * Phase 1 activates `['jzh']` (Jiang-Zhe-Hu hub around the main yarn supplier),
- * then progressively unlocks `north`, `sw_ygc`, `nw`, and `south_central`.
- */
 export const REGION_LABELS: Readonly<Record<RegionCode, string>> = {
   jzh: "江浙沪核心区",
   north: "北方区域",
@@ -13,50 +8,29 @@ export const REGION_LABELS: Readonly<Record<RegionCode, string>> = {
   south_central: "华南华中区",
 };
 
-/**
- * 31 Chinese mainland provincial 2-letter GB/T 2260 / ISO 3166-2:CN codes (docs/07 §3.1.1).
- * Guaranteed unique across all 31 provinces/municipalities/autonomous regions.
- */
 export const PROVINCE_SHORT_CODES = {
-  // 江浙沪核心区 (jzh)
-  上海: "SH",
-  江苏: "JS",
-  浙江: "ZJ",
-  安徽: "AH",
-  // 北方区域 (north)
-  北京: "BJ",
-  天津: "TJ",
-  河北: "HE",
-  山西: "SX",
-  内蒙古: "NM",
-  辽宁: "LN",
-  吉林: "JL",
-  黑龙江: "HL",
-  山东: "SD",
-  河南: "HA",
-  // 云贵川西南区 (sw_ygc)
-  重庆: "CQ",
-  四川: "SC",
-  贵州: "GZ",
-  云南: "YN",
-  // 西北方向 (nw)
-  西藏: "XZ",
-  陕西: "SN",
-  甘肃: "GS",
-  青海: "QH",
-  宁夏: "NX",
-  新疆: "XJ",
-  // 华南华中区 (south_central)
-  福建: "FJ",
-  江西: "JX",
-  湖北: "HB",
-  湖南: "HN",
-  广东: "GD",
-  广西: "GX",
-  海南: "HI",
+  上海: "SH", 江苏: "JS", 浙江: "ZJ", 安徽: "AH",
+  北京: "BJ", 天津: "TJ", 河北: "HE", 山西: "SX", 内蒙古: "NM",
+  辽宁: "LN", 吉林: "JL", 黑龙江: "HL", 山东: "SD", 河南: "HA",
+  重庆: "CQ", 四川: "SC", 贵州: "GZ", 云南: "YN",
+  西藏: "XZ", 陕西: "SN", 甘肃: "GS", 青海: "QH", 宁夏: "NX", 新疆: "XJ",
+  福建: "FJ", 江西: "JX", 湖北: "HB", 湖南: "HN", 广东: "GD", 广西: "GX", 海南: "HI",
 } as const;
 
 export type ProvinceShortCode = (typeof PROVINCE_SHORT_CODES)[keyof typeof PROVINCE_SHORT_CODES];
+
+const REGION_PROVINCES: Readonly<Record<RegionCode, readonly (keyof typeof PROVINCE_SHORT_CODES)[]>> = {
+  jzh: ["上海", "江苏", "浙江", "安徽"],
+  north: ["北京", "天津", "河北", "山西", "内蒙古", "辽宁", "吉林", "黑龙江", "山东", "河南"],
+  sw_ygc: ["重庆", "四川", "贵州", "云南"],
+  nw: ["西藏", "陕西", "甘肃", "青海", "宁夏", "新疆"],
+  south_central: ["福建", "江西", "湖北", "湖南", "广东", "广西", "海南"],
+};
+
+const PROVINCE_TO_REGION: Record<string, RegionCode> = {};
+for (const [region, provinces] of Object.entries(REGION_PROVINCES) as [RegionCode, readonly string[]][]) {
+  for (const p of provinces) PROVINCE_TO_REGION[p] = region;
+}
 
 const REGION_FALLBACK_PROVINCE_CODE: Readonly<Record<RegionCode, ProvinceShortCode>> = {
   jzh: "ZJ",
@@ -66,76 +40,25 @@ const REGION_FALLBACK_PROVINCE_CODE: Readonly<Record<RegionCode, ProvinceShortCo
   south_central: "GD",
 };
 
-/** 7-char permanent weaver short code format: 2 uppercase GB province letters + 2-digit year + 3 digits skipping '4' (e.g. ZJ26108). */
+export const VALID_PROVINCE_SHORT_CODES: ReadonlySet<string> = new Set(Object.values(PROVINCE_SHORT_CODES));
 export const WEAVER_SHORT_CODE_RE = /^[A-Z]{2}\d{2}[1-35-9][0-35-9]{2}$/;
-export const WEAVER_SHORT_CODE_INLINE_RE = /(?<![A-Z0-9])[A-Z]{2}\d{5}(?!\d)/;
-
-const PROVINCE_TO_REGION: Readonly<Record<string, RegionCode>> = {
-  上海市: "jzh",
-  上海: "jzh",
-  江苏省: "jzh",
-  江苏: "jzh",
-  浙江省: "jzh",
-  浙江: "jzh",
-  安徽省: "jzh",
-  安徽: "jzh",
-
-  北京市: "north",
-  北京: "north",
-  天津市: "north",
-  天津: "north",
-  河北省: "north",
-  河北: "north",
-  山西省: "north",
-  山西: "north",
-  内蒙古自治区: "north",
-  内蒙古: "north",
-  辽宁省: "north",
-  辽宁: "north",
-  吉林省: "north",
-  吉林: "north",
-  黑龙江省: "north",
-  黑龙江: "north",
-  山东省: "north",
-  山东: "north",
-  河南省: "north",
-  河南: "north",
-
-  云南省: "sw_ygc",
-  云南: "sw_ygc",
-  贵州省: "sw_ygc",
-  贵州: "sw_ygc",
-  四川省: "sw_ygc",
-  四川: "sw_ygc",
-  重庆市: "sw_ygc",
-  重庆: "sw_ygc",
-
-  陕西省: "nw",
-  陕西: "nw",
-  甘肃省: "nw",
-  甘肃: "nw",
-  青海省: "nw",
-  青海: "nw",
-  宁夏回族自治区: "nw",
-  宁夏: "nw",
-  新疆维吾尔自治区: "nw",
-  新疆: "nw",
-  西藏自治区: "nw",
-  西藏: "nw",
-};
-
 const PROVINCE_SUFFIX_RE = /(?:壮族自治区|回族自治区|维吾尔自治区|自治区|特别行政区|省|市)$/;
+
+export function isValidWeaverShortCode(code: string): boolean {
+  return WEAVER_SHORT_CODE_RE.test(code) && VALID_PROVINCE_SHORT_CODES.has(code.slice(0, 2)) && Number(code.slice(4)) >= 101;
+}
 
 export function normalizeProvinceBase(province: string): string {
   return String(province ?? "").trim().replace(PROVINCE_SUFFIX_RE, "");
 }
 
+export function tryInferRegionFromProvince(province: string): RegionCode | null {
+  const base = normalizeProvinceBase(province);
+  return base ? (PROVINCE_TO_REGION[base] ?? null) : null;
+}
+
 export function inferRegionFromProvince(province: string): RegionCode {
-  const trimmed = String(province ?? "").trim();
-  const direct = PROVINCE_TO_REGION[trimmed];
-  if (direct) return direct;
-  const stripped = normalizeProvinceBase(trimmed);
-  return PROVINCE_TO_REGION[stripped] ?? "south_central";
+  return tryInferRegionFromProvince(province) ?? "south_central";
 }
 
 export function inferProvinceShortCode(
@@ -143,26 +66,17 @@ export function inferProvinceShortCode(
   fallbackRegion: RegionCode = "jzh",
 ): ProvinceShortCode {
   const base = normalizeProvinceBase(province ?? "");
-  if (base && base in PROVINCE_SHORT_CODES) {
-    return PROVINCE_SHORT_CODES[base as keyof typeof PROVINCE_SHORT_CODES];
-  }
-  return REGION_FALLBACK_PROVINCE_CODE[fallbackRegion];
+  return base && base in PROVINCE_SHORT_CODES
+    ? PROVINCE_SHORT_CODES[base as keyof typeof PROVINCE_SHORT_CODES]
+    : REGION_FALLBACK_PROVINCE_CODE[fallbackRegion];
 }
 
-/**
- * Advances `seq` to the smallest integer >= max(101, seq) that contains no digit '4' (docs/07 §3.1.1).
- */
 export function nextNonFourShortSeq(seq: number): number {
   let n = Math.max(101, Math.trunc(seq));
-  while (n <= 999 && String(n).includes("4")) {
-    n++;
-  }
+  while (n <= 999 && String(n).includes("4")) n++;
   return n;
 }
 
-/**
- * Formats a 7-char permanent weaver short code (`ZJ26108`) avoiding digit '4' in the 3-digit sequence.
- */
 export function formatWeaverShortCode(
   provinceCode: ProvinceShortCode,
   yearTwoDigits: number,
@@ -176,11 +90,6 @@ export function formatWeaverShortCode(
   return `${provinceCode}${yy}${String(safeSeq).padStart(3, "0")}`;
 }
 
-/**
- * Formats the Doudian dynamic sender-address contact alias (`docs/07` §3.1.1):
- *   - Default main carrier: `D1-ZJ26108-王秀英`
- *   - Township fallback / custom carrier: `D1-ZJ26108-王秀英-邮`
- */
 export function formatDoudianAddressAlias(params: {
   shopId?: string;
   weaverNo: string;
@@ -194,11 +103,11 @@ export function formatDoudianAddressAlias(params: {
   return carrier ? `${shop}-${code}-${name}-${carrier}` : `${shop}-${code}-${name}`;
 }
 
-/**
- * Single source of truth for Doudian primary-pool dispatch & safe-stock eligibility (`docs/07` §3.1 & §4.1):
- * requires `pool === 'live'`, `shippingMode === 'auto_pickup'`, `doudianAddrSyncState === 'synced'`,
- * and matching `doudianShopId` when a specific shop is targeted.
- */
+export function normalizeDoudianShopId(shopId?: string): string {
+  const clean = typeof shopId === "string" ? shopId.trim() : "";
+  return clean || "D1";
+}
+
 export function isDoudianDispatchEligibleWeaver(
   w: Pick<
     UserDoc,
@@ -206,11 +115,17 @@ export function isDoudianDispatchEligibleWeaver(
   >,
   requiredShopId?: string,
 ): boolean {
-  if (w.pool !== "live") return false;
-  if (w.funnelStage !== "approved") return false;
-  if (!w.acceptingOrders) return false;
-  if ((w.shippingMode ?? "auto_pickup") !== "auto_pickup") return false;
-  if (w.doudianAddrSyncState !== "synced") return false;
-  if (requiredShopId && w.doudianShopId && w.doudianShopId !== requiredShopId) return false;
+  if (
+    w.pool !== "live" ||
+    w.funnelStage !== "approved" ||
+    !w.acceptingOrders ||
+    (w.shippingMode ?? "auto_pickup") !== "auto_pickup" ||
+    w.doudianAddrSyncState !== "synced"
+  ) {
+    return false;
+  }
+  if (requiredShopId !== undefined && requiredShopId.trim() !== "") {
+    return normalizeDoudianShopId(w.doudianShopId) === normalizeDoudianShopId(requiredShopId);
+  }
   return true;
 }

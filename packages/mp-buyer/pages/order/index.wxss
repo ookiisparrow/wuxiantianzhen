@@ -1,12 +1,5 @@
-.sec-title {
-  font-weight: 700;
-  font-size: 30rpx;
-  margin-bottom: 12rpx;
-}
-.sec-note {
-  font-size: 24rpx;
-  color: #7a746e;
-}
+.sec-title { font-weight: 700; font-size: 30rpx; margin-bottom: 12rpx; }
+
 .err-note {
   margin-top: 16rpx;
   padding: 12rpx 18rpx;
@@ -15,22 +8,17 @@
   color: #b43c1c;
   font-size: 24rpx;
 }
-.pay-btn {
-  margin-top: 28rpx;
-}
-.refund-actions {
-  display: flex;
-  gap: 16rpx;
-  margin-top: 24rpx;
-}
-.cs-card {
-  text-align: center;
-}
-.contact-btn {
-  margin-top: 20rpx;
-  background: #f6efe8;
-  color: #6d5a50;
-  border-radius: 999rpx;
-  font-size: 28rpx;
-  font-weight: 600;
-}
+
+.err-flat { margin-top: 0; }
+.demo-addr-btn { margin-top: 8rpx; }
+.pay-btn { margin-top: 28rpx; }
+.refund-actions { display: flex; flex-wrap: wrap; gap: 16rpx; margin-top: 24rpx; }
+.actions-compact { margin-top: 12rpx; }
+.order-list { display: flex; flex-direction: column; gap: 20rpx; margin-top: 12rpx; }
+.order-item { padding-top: 16rpx; border-top: 2rpx solid #f1eae3; }
+.order-item:first-child { padding-top: 0; border-top: none; }
+.order-item-head { margin-bottom: 6rpx; }
+.order-sku, .order-amt { font-size: 28rpx; font-weight: 700; }
+.order-amt { color: #d96b43; }
+.cs-card { text-align: center; }
+.contact-btn { margin-top: 20rpx; font-size: 28rpx; font-weight: 600; }

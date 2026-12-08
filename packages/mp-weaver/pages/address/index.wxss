@@ -2,9 +2,6 @@
   min-height: 100vh;
   padding: 20rpx 36rpx calc(48rpx + env(safe-area-inset-bottom));
   background: #f5f6f8;
-  display: flex;
-  flex-direction: column;
-  gap: 24rpx;
 }
 
 .addr-page .l1-card {
@@ -12,23 +9,11 @@
 }
 
 .block-sm {
-  display: block;
   margin-top: 8rpx;
 }
 
 .block-mt {
   margin-top: 24rpx;
-}
-
-.region-box {
-  min-height: 92rpx;
-  padding: 0 24rpx;
-  border-radius: 16rpx;
-  border: 2rpx solid #8590a6;
-  background: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
 }
 
 .field-textarea {

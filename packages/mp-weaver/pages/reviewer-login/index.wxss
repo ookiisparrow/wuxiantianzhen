@@ -1,30 +1,22 @@
 .login-hero {
-  background: #293b63;
-  color: #ffffff;
-  border-radius: 32rpx;
   padding: 32rpx 32rpx 30rpx;
   margin-bottom: 24rpx;
   box-shadow: 0 4rpx 24rpx rgba(41, 59, 99, 0.14);
-  flex-shrink: 0;
 }
 
 .hero-kicker {
-  display: block;
   font-size: 24rpx;
   color: rgba(255, 255, 255, 0.82);
 }
 
 .hero-title {
-  display: block;
   margin: 8rpx 0 10rpx;
   font-size: 44rpx;
   font-weight: 600;
   line-height: 1.3;
-  color: #ffffff;
 }
 
 .hero-sub {
-  display: block;
   font-size: 28rpx;
   line-height: 1.45;
   color: rgba(255, 255, 255, 0.86);
@@ -32,13 +24,4 @@
 
 .form-card {
   padding: 30rpx 28rpx;
-  display: flex;
-  flex-direction: column;
-  gap: 24rpx;
-  flex-shrink: 0;
-}
-
-.field-group {
-  display: flex;
-  flex-direction: column;
 }

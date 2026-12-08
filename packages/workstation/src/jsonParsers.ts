@@ -1,0 +1,671 @@
+import {
+  classifyAftersaleStatusText,
+  extractActiveParcelAnomalies,
+  extractSkuCodeFromOrderRowText,
+  extractWeaverShortCode,
+  matchesWeaverAddressOption,
+  normalizeCarrierCode,
+  normalizeProvinceName,
+  parseYuanTextToFen,
+} from "../../doudian-copilot/src/core/extractors.ts";
+import type {
+  DouyinLogisticsCsvRow,
+  DouyinOrderCsvRow,
+  DouyinRefundCsvRow,
+  DouyinShippingBillInputRow,
+} from "@wxtz/cloud";
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const asStr = (v: unknown): string => (typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
+
+const asInt = (v: unknown): number | undefined => {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.round(v);
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) {
+    const n = Number.parseInt(v.trim(), 10);
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+/** Normalizes Unix epoch seconds (10-digit) or milliseconds (13-digit) to epoch ms; returns undefined for 0/invalid. */
+export function normalizeDoudianEpochMs(raw: unknown): number | undefined {
+  const n = asInt(raw);
+  if (n === undefined || n <= 0) return undefined;
+  const ms = n < 1e12 ? n * 1000 : n;
+  return ms >= Date.UTC(2020, 0, 1) ? ms : undefined;
+}
+
+/** Converts yuan string/number or integer fen from Doudian JSON fields into integer Fen. */
+function parseDoudianMoneyToFen(raw: unknown, assumeFenIfInt = true): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (assumeFenIfInt && Number.isSafeInteger(raw)) return raw;
+    return Math.round(raw * 100);
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    if (!clean) return 0;
+    if (assumeFenIfInt && /^-?\d+$/.test(clean)) return Number.parseInt(clean, 10);
+    return parseYuanTextToFen(clean) ?? 0;
+  }
+  return 0;
+}
+
+// ============================================================================
+// 1. 商品列表 /product/tproduct/list
+// ============================================================================
+export interface ParsedDoudianProduct {
+  productId: string;
+  title: string;
+  skuCode: string;
+  img?: string;
+  marketPriceFen: number;
+  discountPriceFen: number;
+  stockNum: number;
+  presellType: number;
+  deliveryDelayDay: number;
+  firstCid?: string;
+  secondCid?: string;
+  thirdCid?: string;
+  leafCid?: string;
+  checkStatus: number;
+  status: number;
+}
+
+export function parseDoudianProductListJson(payload: unknown): ParsedDoudianProduct[] {
+  if (!isRecord(payload)) return [];
+  const rawList = Array.isArray(payload.data)
+    ? payload.data
+    : isRecord(payload.data) && Array.isArray(payload.data.list)
+      ? payload.data.list
+      : [];
+  const out: ParsedDoudianProduct[] = [];
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+    const productId = asStr(item.product_id ?? item.id);
+    if (!productId) continue;
+    const title = asStr(item.name ?? item.title);
+    const explicitSku =
+      asStr(item.out_product_id) ||
+      asStr(item.merchant_sku_code) ||
+      asStr(item.outer_product_id) ||
+      asStr(item.sku_code) ||
+      extractSkuCodeFromOrderRowText(title);
+    out.push({
+      productId,
+      title,
+      skuCode: explicitSku,
+      ...(asStr(item.img) ? { img: asStr(item.img) } : {}),
+      marketPriceFen: parseDoudianMoneyToFen(item.market_price, true),
+      discountPriceFen: parseDoudianMoneyToFen(item.discount_price ?? item.price, true),
+      stockNum: Math.max(0, asInt(item.stock_num ?? item.stock) ?? 0),
+      presellType: asInt(item.presell_type) ?? 0,
+      deliveryDelayDay: asInt(item.delivery_delay_day) ?? 0,
+      ...(asStr(item.first_cid) ? { firstCid: asStr(item.first_cid) } : {}),
+      ...(asStr(item.second_cid) ? { secondCid: asStr(item.second_cid) } : {}),
+      ...(asStr(item.third_cid) ? { thirdCid: asStr(item.third_cid) } : {}),
+      ...(asStr(item.leaf_cid ?? item.fourth_cid ?? item.third_cid)
+        ? { leafCid: asStr(item.leaf_cid ?? item.fourth_cid ?? item.third_cid) }
+        : {}),
+      checkStatus: asInt(item.check_status) ?? 0,
+      status: asInt(item.status) ?? 0,
+    });
+  }
+  return out;
+}
+
+// ============================================================================
+// 2. 订单列表 /api/order/searchlist (+ /api/order/tabcnt)
+// ============================================================================
+export interface ParsedOrderListResult {
+  rows: DouyinOrderCsvRow[];
+  totalCount?: number;
+  skippedMissingSkuCount: number;
+}
+
+function extractPostAddrPart(addr: unknown, key: "province" | "city"): string {
+  if (!isRecord(addr)) return "";
+  const val = addr[key];
+  if (typeof val === "string") return val.trim();
+  if (isRecord(val)) return asStr(val.name ?? val.text);
+  return "";
+}
+
+function extractCustomNote(item: Record<string, unknown>, buyerWords: string): string | undefined {
+  const custom = item.sku_customization_info;
+  const parts: string[] = [];
+  if (buyerWords) parts.push(buyerWords);
+  if (typeof custom === "string" && custom.trim()) {
+    parts.push(`定制:${custom.trim()}`);
+  } else if (Array.isArray(custom)) {
+    for (const c of custom) {
+      if (typeof c === "string" && c.trim()) parts.push(c.trim());
+      else if (isRecord(c)) {
+        const text = asStr(c.value ?? c.text ?? c.content ?? c.name);
+        if (text) parts.push(text);
+      }
+    }
+  } else if (isRecord(custom)) {
+    const text = asStr(custom.text ?? custom.content ?? custom.value);
+    if (text) parts.push(text);
+  }
+  return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderListResult {
+  if (!isRecord(payload)) return { rows: [], skippedMissingSkuCount: 0 };
+  const rawList = Array.isArray(payload.data)
+    ? payload.data
+    : isRecord(payload.data) && Array.isArray(payload.data.list)
+      ? payload.data.list
+      : [];
+  const totalCount = asInt(payload.total ?? (isRecord(payload.data) ? payload.data.total : undefined));
+  const rows: DouyinOrderCsvRow[] = [];
+  let skippedMissingSkuCount = 0;
+
+  for (const order of rawList) {
+    if (!isRecord(order)) continue;
+    const shopOrderId = asStr(order.shop_order_id ?? order.order_id);
+    if (!shopOrderId) continue;
+
+    // Order status 4 = cancelled/closed in Doudian searchlist
+    const orderStatus = asInt(order.order_status);
+    if (orderStatus === 4) continue;
+
+    const receiver = isRecord(order.receiver_info) ? order.receiver_info : {};
+    const postAddr = receiver.post_addr;
+    const rawProv = extractPostAddrPart(postAddr, "province") || asStr(receiver.province);
+    const province = rawProv.endsWith("省") || rawProv.endsWith("市") || rawProv.endsWith("自治区")
+      ? rawProv
+      : normalizeProvinceName(rawProv);
+    const city = extractPostAddrPart(postAddr, "city") || asStr(receiver.city) || province;
+    const maskedName = asStr(receiver.post_receiver ?? receiver.receiver_name) || `买家_${shopOrderId.slice(-6)}*`;
+    const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel) || "138****0000";
+    const buyerWords = asStr(order.buyer_words ?? order.seller_words);
+    const promisedShipDeadlineAt = normalizeDoudianEpochMs(
+      order.exp_ship_time ?? order.promise_ship_time ?? order.latest_ship_time,
+    );
+    const totalPayFen = Math.max(0, parseDoudianMoneyToFen(order.pay_amount, true));
+    const items = Array.isArray(order.product_item)
+      ? order.product_item.filter(isRecord)
+      : Array.isArray(order.sku_order_list)
+        ? order.sku_order_list.filter(isRecord)
+        : [order];
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx]!;
+      const title = asStr(it.product_name ?? it.name ?? it.title);
+      const skuCode =
+        asStr(it.merchant_sku_code) ||
+        asStr(it.code) ||
+        asStr(it.out_sku_id) ||
+        asStr(it.out_product_id) ||
+        extractSkuCodeFromOrderRowText(title);
+      if (!skuCode) {
+        skippedMissingSkuCount++;
+        continue;
+      }
+      const itemOrderId = items.length === 1 ? shopOrderId : asStr(it.sku_order_id ?? it.order_id) || `${shopOrderId}_${idx + 1}`;
+      const qty = Math.max(1, asInt(it.combo_num ?? it.item_num ?? it.qty) ?? 1);
+      const paidFen = Math.max(
+        0,
+        parseDoudianMoneyToFen(it.pay_amount ?? (items.length === 1 ? totalPayFen : Math.round(totalPayFen / items.length)), true),
+      );
+      const buyerNote = extractCustomNote(it, buyerWords);
+      const tagsRaw = Array.isArray(order.order_tag_list) ? order.order_tag_list : [];
+      const riskTags = tagsRaw
+        .map((t) => (typeof t === "string" ? t.trim() : isRecord(t) ? asStr(t.text ?? t.name) : ""))
+        .filter(Boolean);
+
+      rows.push({
+        externalOrderId: itemOrderId,
+        skuCode,
+        qty,
+        paidFen,
+        province: province || "浙江省",
+        city: city || province || "杭州市",
+        maskedName,
+        maskedPhone,
+        ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}),
+        ...(buyerNote ? { buyerNote } : {}),
+        ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}),
+      });
+    }
+  }
+  return { rows, ...(totalCount !== undefined ? { totalCount } : {}), skippedMissingSkuCount };
+}
+
+// ============================================================================
+// 3. 售后列表 /after_sale/pc/list (+ /shopuser/aftersale/counts)
+// ============================================================================
+export interface ParsedAftersaleListResult {
+  rows: DouyinRefundCsvRow[];
+  skippedClosedCount: number;
+  unrecognizedStatusCount: number;
+  totalCount?: number;
+}
+
+const NUMERIC_AFTERSALE_STATUS_MAP: Readonly<Record<number, "refunding" | "refunded" | "closed">> = {
+  6: "refunding",  // 待商家处理
+  7: "refunding",  // 待买家退货
+  11: "refunding", // 待商家收货
+  12: "refunded",  // 退款成功
+  14: "closed",    // 换货关闭/售后关闭
+  27: "closed",    // 商家拒绝
+  28: "closed",    // 售后关闭
+  29: "refunding", // 退货后待平台处理
+  39: "refunded",  // 售后完成
+};
+
+export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersaleListResult {
+  if (!isRecord(payload)) return { rows: [], skippedClosedCount: 0, unrecognizedStatusCount: 0 };
+  const data = isRecord(payload.data) ? payload.data : payload;
+  const items = Array.isArray(data.items)
+    ? data.items
+    : Array.isArray(data.list)
+      ? data.list
+      : Array.isArray(payload.data)
+        ? payload.data
+        : [];
+  const totalCount = asInt(data.total ?? data.count);
+  const byOrder = new Map<string, DouyinRefundCsvRow>();
+  let skippedClosedCount = 0;
+  let unrecognizedStatusCount = 0;
+
+  for (const raw of items) {
+    if (!isRecord(raw)) continue;
+    const asInfo = isRecord(raw.after_sale_info) ? raw.after_sale_info : raw;
+    const ordInfo = isRecord(raw.order_info) ? raw.order_info : raw;
+    const externalOrderId =
+      asStr(ordInfo.shop_order_id) ||
+      asStr(ordInfo.order_id) ||
+      asStr(asInfo.shop_order_id) ||
+      asStr(asInfo.order_id);
+    if (!externalOrderId) continue;
+
+    const statusText = asStr(asInfo.after_sale_status_desc ?? asInfo.status_desc ?? asInfo.status_text ?? asInfo.aftersale_status_text);
+    const statusCode = asInt(asInfo.after_sale_status ?? asInfo.status);
+    const reason = asStr(asInfo.reason ?? asInfo.reason_text ?? asInfo.refund_reason);
+
+    let mapped: "refunding" | "refunded" | "closed" | "unknown" = "unknown";
+    if (statusText) {
+      mapped = classifyAftersaleStatusText(statusText).status;
+    }
+    if (mapped === "unknown" && statusCode !== undefined && statusCode in NUMERIC_AFTERSALE_STATUS_MAP) {
+      mapped = NUMERIC_AFTERSALE_STATUS_MAP[statusCode]!;
+    }
+
+    if (mapped === "closed") {
+      skippedClosedCount++;
+      continue;
+    }
+    if (mapped === "unknown") {
+      unrecognizedStatusCount++;
+      continue;
+    }
+    const prev = byOrder.get(externalOrderId);
+    if (!prev || (prev.refundStatus === "refunding" && mapped === "refunded")) {
+      byOrder.set(externalOrderId, {
+        externalOrderId,
+        refundStatus: mapped,
+        ...(reason ? { reason } : {}),
+      });
+    }
+  }
+  return {
+    rows: [...byOrder.values()],
+    skippedClosedCount,
+    unrecognizedStatusCount,
+    ...(totalCount !== undefined ? { totalCount } : {}),
+  };
+}
+
+// ============================================================================
+// 4. 包裹中心 /shopuser/power/getPackageList
+// ============================================================================
+export interface ParsedParcelCenterResult {
+  logisticsRows: DouyinLogisticsCsvRow[];
+  anomalyItems: Array<{
+    externalOrderId: string;
+    trackingNo: string;
+    carrierCode?: string;
+    anomalyTypes: string[];
+    anomalyDesc?: string;
+  }>;
+  pickupScheduledOnlyCount: number;
+  pickedUpCount: number;
+  signedCount: number;
+}
+
+export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCenterResult {
+  if (!isRecord(payload)) {
+    return { logisticsRows: [], anomalyItems: [], pickupScheduledOnlyCount: 0, pickedUpCount: 0, signedCount: 0 };
+  }
+  const data = isRecord(payload.data) ? payload.data : payload;
+  const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
+  const logisticsRows: DouyinLogisticsCsvRow[] = [];
+  const anomalyItems: ParsedParcelCenterResult["anomalyItems"] = [];
+  let pickupScheduledOnlyCount = 0;
+  let pickedUpCount = 0;
+  let signedCount = 0;
+
+  for (const pkg of list) {
+    if (!isRecord(pkg)) continue;
+    const trackNo = asStr(pkg.trackNo ?? pkg.trackingNo ?? pkg.logistics_no);
+    if (!trackNo) continue;
+
+    const carrierCode = normalizeCarrierCode(asStr(pkg.express) || asStr(pkg.expressName));
+    // IRON RULE: collectTime === 0 means NOT YET PICKED UP (only pickup_scheduled, NEVER shipped!)
+    const pickedUpAtMs = normalizeDoudianEpochMs(pkg.collectTime);
+    const packageState = asInt(pkg.packageState);
+    const signedAtMs =
+      normalizeDoudianEpochMs(pkg.signTime ?? pkg.signedTime) ??
+      (packageState === 3 || packageState === 4 || /已签收/.test(asStr(pkg.packageStateDesc ?? pkg.stateDesc))
+        ? normalizeDoudianEpochMs(pkg.updateTime ?? pkg.deliveryTime)
+        : undefined);
+
+    const rawExceptions = Array.isArray(pkg.exceptionList) ? pkg.exceptionList : [];
+    const activeAnomalies = new Set<string>();
+    const descParts: string[] = [];
+    for (const ex of rawExceptions) {
+      if (typeof ex === "string") {
+        for (const a of extractActiveParcelAnomalies(ex)) activeAnomalies.add(a);
+      } else if (isRecord(ex)) {
+        const statusDesc = asStr(ex.statusDesc ?? ex.handleStatusDesc ?? ex.stateDesc);
+        if (/已完结|已处理|已忽略/.test(statusDesc)) continue;
+        const name = asStr(ex.exceptionName ?? ex.name ?? ex.typeName ?? ex.desc);
+        const detail = asStr(ex.exceptionDesc ?? ex.detail);
+        for (const a of extractActiveParcelAnomalies(name, detail)) activeAnomalies.add(a);
+        if (detail) descParts.push(detail);
+      }
+    }
+    const anomalyTypes = [...activeAnomalies];
+
+    const rawOrders = Array.isArray(pkg.orderList)
+      ? pkg.orderList
+      : pkg.orderId
+        ? [pkg.orderId]
+        : [];
+    const orderIds: string[] = [];
+    for (const o of rawOrders) {
+      const oid = typeof o === "string" || typeof o === "number"
+        ? asStr(o)
+        : isRecord(o)
+          ? asStr(o.orderId ?? o.shop_order_id ?? o.order_id)
+          : "";
+      if (oid) orderIds.push(oid);
+    }
+
+    const effectiveSignedMs =
+      signedAtMs !== undefined && pickedUpAtMs !== undefined && signedAtMs < pickedUpAtMs
+        ? pickedUpAtMs
+        : signedAtMs;
+
+    if (effectiveSignedMs !== undefined) signedCount++;
+    else if (pickedUpAtMs !== undefined) pickedUpCount++;
+    else pickupScheduledOnlyCount++;
+
+    for (const externalOrderId of new Set(orderIds)) {
+      logisticsRows.push({
+        externalOrderId,
+        trackingNo: trackNo,
+        ...(carrierCode ? { carrierCode } : {}),
+        ...(pickedUpAtMs !== undefined ? { pickedUpAtMs } : {}),
+        ...(effectiveSignedMs !== undefined ? { signedAtMs: effectiveSignedMs } : {}),
+        ...(anomalyTypes.length > 0 ? { anomalyTypes } : {}),
+      });
+      if (anomalyTypes.length > 0) {
+        anomalyItems.push({
+          externalOrderId,
+          trackingNo: trackNo,
+          ...(carrierCode ? { carrierCode } : {}),
+          anomalyTypes,
+          ...(descParts.length > 0 ? { anomalyDesc: descParts.join("；").slice(0, 280) } : {}),
+        });
+      }
+    }
+  }
+
+  return { logisticsRows, anomalyItems, pickupScheduledOnlyCount, pickedUpCount, signedCount };
+}
+
+// ============================================================================
+// 5. 地址库 /shopuser/tshopuser/getAfterSaleList + shopAddressPreCheck
+// ============================================================================
+export interface ParsedDoudianAddressEntry {
+  id: string;
+  userName: string;
+  weaverNo?: string;
+  mobile: string;
+  province: string;
+  city: string;
+  district: string;
+  detail: string;
+  isDefaultReturn: boolean;
+  isSendDefault: boolean;
+  afterSaleNote: string;
+  canDeleteByPlatform: boolean;
+}
+
+export interface ParsedDoudianAddressBook {
+  addAddressBlockedToday: boolean;
+  normalAddressCount: number;
+  addresses: ParsedDoudianAddressEntry[];
+}
+
+export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddressBook {
+  if (!isRecord(payload)) {
+    return { addAddressBlockedToday: false, normalAddressCount: 0, addresses: [] };
+  }
+  const data = isRecord(payload.data) ? payload.data : payload;
+  const rawList = Array.isArray(data.address_list)
+    ? data.address_list
+    : Array.isArray(data.list)
+      ? data.list
+      : [];
+  const addresses: ParsedDoudianAddressEntry[] = [];
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+    const id = asStr(item.id ?? item.address_id);
+    const userName = asStr(item.user_name ?? item.contact_name);
+    if (!id && !userName) continue;
+    const preCheck = isRecord(item.operation_pre_check_info) ? item.operation_pre_check_info : {};
+    const weaverNo = extractWeaverShortCode(userName);
+    addresses.push({
+      id,
+      userName,
+      ...(weaverNo ? { weaverNo } : {}),
+      mobile: asStr(item.mobile ?? item.phone),
+      province: asStr(item.province_name ?? item.province),
+      city: asStr(item.city_name ?? item.city),
+      district: asStr(item.town_name ?? item.district_name ?? item.district),
+      detail: asStr(item.detail_address ?? item.detail),
+      isDefaultReturn: asInt(item.is_default) === 1 || item.is_default === true,
+      isSendDefault: asInt(item.is_send_default) === 1 || item.is_send_default === true,
+      afterSaleNote: asStr(item.after_sale_note ?? item.remark),
+      canDeleteByPlatform: preCheck.can_delete !== false && preCheck.allow_delete !== false,
+    });
+  }
+  const addAddressBlockedToday = Boolean(data.add_address_block ?? payload.add_address_block);
+  const normalAddressCount = asInt(data.normal_address_count ?? payload.normal_address_count) ?? addresses.length;
+  return { addAddressBlockedToday, normalAddressCount, addresses };
+}
+
+export function mergeDoudianAddressBookResponses(
+  responses: ReadonlyArray<{ url: string; body: unknown }>,
+): ParsedDoudianAddressBook {
+  let addAddressBlockedToday = false;
+  let normalAddressCount = 0;
+  const byKey = new Map<string, ParsedDoudianAddressEntry>();
+
+  for (const res of responses) {
+    if (!res || !isRecord(res.body)) continue;
+    const data = isRecord(res.body.data) ? res.body.data : res.body;
+    if (Boolean(data.add_address_block ?? res.body.add_address_block)) {
+      addAddressBlockedToday = true;
+    }
+    if (res.url.includes("shopAddressPreCheck")) continue;
+    const parsed = parseDoudianAddressListJson(res.body);
+    if (parsed.addAddressBlockedToday) addAddressBlockedToday = true;
+    if (parsed.normalAddressCount > normalAddressCount) normalAddressCount = parsed.normalAddressCount;
+    for (const addr of parsed.addresses) {
+      const k = addr.id || `${addr.userName}|${addr.mobile}`;
+      byKey.set(k, addr);
+    }
+  }
+
+  const addresses = [...byKey.values()];
+  if (normalAddressCount === 0 && addresses.length > 0) normalAddressCount = addresses.length;
+  return { addAddressBlockedToday, normalAddressCount, addresses };
+}
+
+/**
+ * 基于原生 JSON 精确字段（is_default === 0 && is_send_default === 0）执行删址 3 重硬锁校验。
+ */
+export function evaluateJsonAddressDeleteLocks(input: {
+  targetWeaverNo: string;
+  inFlightPackageCount: number | null;
+  book: ParsedDoudianAddressBook;
+}): {
+  safeToDelete: boolean;
+  targetAddressId?: string;
+  locks: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }>;
+} {
+  const cleanNo = input.targetWeaverNo.trim().toUpperCase();
+  const matches = input.book.addresses.filter(
+    (a) =>
+      cleanNo.length > 0 &&
+      (a.weaverNo?.toUpperCase() === cleanNo ||
+        extractWeaverShortCode(a.userName) === cleanNo ||
+        matchesWeaverAddressOption(a.userName, input.targetWeaverNo.trim())),
+  );
+  const single = matches.length === 1 ? matches[0] : undefined;
+  const known = typeof input.inFlightPackageCount === "number" && Number.isSafeInteger(input.inFlightPackageCount) && input.inFlightPackageCount >= 0;
+  const lock1 = known && input.inFlightPackageCount === 0;
+  const lock2 = Boolean(single) && !single!.isDefaultReturn && !single!.isSendDefault;
+  const lock3 = matches.length === 1;
+
+  const locks: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }> = [
+    {
+      lockNo: 1,
+      label: "锁 1 · 后台零在途抖店包裹",
+      passed: lock1,
+      detail: !known
+        ? "⛔ 无法确认后台在途包裹数，按安全默认禁止删除"
+        : lock1
+          ? "✅ 后台核验全链路无在途抖店包裹"
+          : `⛔ 仍有 ${input.inFlightPackageCount} 笔在途抖店包裹，严禁删址`,
+    },
+    {
+      lockNo: 2,
+      label: "锁 2 · JSON 精确核验非默认发/退货地址 (is_default===0 && is_send_default===0)",
+      passed: lock2,
+      detail: !single
+        ? "等待锁 3 唯一命中目标记录后核验"
+        : lock2
+          ? "✅ is_default=0 且 is_send_default=0，确认非默认发/退货地址"
+          : `⛔ 危险：地址 ${single.id} 为默认${single.isDefaultReturn ? "退货" : ""}${single.isSendDefault ? "发货" : ""}地址，严禁删除`,
+    },
+    {
+      lockNo: 3,
+      label: "锁 3 · 短码唯一命中 1 条地址记录",
+      passed: lock3,
+      detail: lock3
+        ? `✅ 唯一命中 addressId=${single!.id}（${single!.userName}）`
+        : matches.length === 0
+          ? `未在地址库 JSON 中找到短码 ${cleanNo}`
+          : `⛔ 危险：短码 ${cleanNo} 命中 ${matches.length} 条重复记录，禁止删除`,
+    },
+  ];
+  return {
+    safeToDelete: locks.every((l) => l.passed),
+    ...(single ? { targetAddressId: single.id } : {}),
+    locks,
+  };
+}
+
+// ============================================================================
+// 6. 运费账单 /api/sc/onlinedeliver/settlement/QuerySettlementList
+// ============================================================================
+export interface ParsedShippingBillResult {
+  bills: DouyinShippingBillInputRow[];
+  rawLineCount: number;
+  duplicatesSkipped: number;
+  cancelledRefundRowsSkipped?: number;
+  errors: string[];
+}
+
+export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBillResult {
+  if (!isRecord(payload)) return { bills: [], rawLineCount: 0, duplicatesSkipped: 0, cancelledRefundRowsSkipped: 0, errors: [] };
+  const data = isRecord(payload.data) ? payload.data : payload;
+  const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
+  const byTrack = new Map<string, { trackingNo: string; totalCostFen: number; keys: string[]; hasPositive: boolean; allCanceledRefund: boolean }>();
+  const seen = new Set<string>();
+  const errors: string[] = [];
+  let duplicatesSkipped = 0;
+  let cancelledRefundRowsSkipped = 0;
+
+  for (const row of list) {
+    if (!isRecord(row)) continue;
+    const ext = isRecord(row.extendMap) ? row.extendMap : undefined;
+    const trackingNo = asStr(row.logisticsNo || row.trackNo || row.waybill_no || row.chargeNo || ext?.biz_no);
+    if (!trackingNo) continue;
+
+    const explicitYuan = asStr(row.settlementAmountYuan ?? row.settlementYuanAmount);
+    const rawAmt = row.settlementAmount ?? row.amount ?? row.feeAmount;
+    const amountFen = explicitYuan
+      ? (parseYuanTextToFen(explicitYuan) ?? 0)
+      : typeof rawAmt === "string"
+        ? (parseYuanTextToFen(rawAmt) ?? 0)
+        : typeof rawAmt === "number" && Number.isFinite(rawAmt)
+          ? (Number.isInteger(rawAmt) && (row.amountUnit === "fen" || row.settlementAmountYuan !== undefined || row.settlementYuanAmount !== undefined || row.chargeNo !== undefined)
+              ? rawAmt
+              : Math.round(rawAmt * 100))
+          : 0;
+
+    const feeCategoryId = asStr(row.feeCategoryId ?? row.feeName);
+    const billId = asStr(row.id ?? row.billId ?? row.settlementTime ?? row.settleTime ?? row.orderId);
+    const dedupKey = `${trackingNo}|${feeCategoryId}|${amountFen}|${billId}`;
+    if (seen.has(dedupKey)) {
+      duplicatesSkipped++;
+      continue;
+    }
+    seen.add(dedupKey);
+
+    const isCanceledRefundRow = amountFen < 0 && asStr(ext?.charge_node).includes("Order_Canceled");
+    const prev = byTrack.get(trackingNo);
+    if (prev) {
+      prev.totalCostFen += amountFen;
+      prev.keys.push(dedupKey);
+      if (amountFen > 0) prev.hasPositive = true;
+      if (!isCanceledRefundRow) prev.allCanceledRefund = false;
+    } else {
+      byTrack.set(trackingNo, {
+        trackingNo,
+        totalCostFen: amountFen,
+        keys: [dedupKey],
+        hasPositive: amountFen > 0,
+        allCanceledRefund: isCanceledRefundRow,
+      });
+    }
+  }
+
+  const bills: DouyinShippingBillInputRow[] = [];
+  for (const entry of byTrack.values()) {
+    if (entry.totalCostFen < 0) {
+      if (entry.allCanceledRefund && !entry.hasPositive) {
+        cancelledRefundRowsSkipped += entry.keys.length;
+        continue;
+      }
+      errors.push(`运单 ${entry.trackingNo} 汇总运费为负（${entry.totalCostFen} 分），请核查冲正行`);
+      continue;
+    }
+    bills.push({
+      trackingNo: entry.trackingNo,
+      totalCostFen: entry.totalCostFen,
+      billKey: entry.keys.sort().join(";").slice(0, 120),
+    });
+  }
+  return { bills, rawLineCount: list.length, duplicatesSkipped, cancelledRefundRowsSkipped, errors };
+}

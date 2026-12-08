@@ -1,114 +1,145 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS,
-  DAY_MS,
-  AppError,
-  ERROR_CODES,
-  ZERO_FEN,
-  asNonNegativeFen,
-  DISPATCH_OFFER_STATUS_SPEC,
-  ORDER_PACKAGE_STATUS_SPEC,
-  SHIPMENT_STATUS_SPEC,
-  canTransition,
-  type DispatchOfferDoc,
-  type Fen,
-  type ExternalOrderIndexDoc,
-  type OrderDoc,
-  type OrderPackageDoc,
-  type PackageItemSnapshot,
-  type PhotoReviewDoc,
-  type ShipmentDoc,
-  type StyleDoc,
-  type UserDoc,
+  AUTO_RESHIP_MAX_COUNT, CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS,
+  HOUR_MS, REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen,
+  SHIPMENT_STATUS_SPEC, canTransition, classifyDoudianPreDispatchAction, computeDesiredDoudianFlagColor,
+  isUrgentBreakRegionProtect, normalizeDoudianShopId,
+  type DoudianInternalFlagColor, type Fen, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc,
+  type PackageItemSnapshot, type PhotoReviewDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
 } from "@wxtz/shared";
+import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
+import { runBounded } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
-import { dispatchOfferId, externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
+import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
+import {
+  buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
+  cancelPendingDispatchOfferTx, closeOpenQcReviewsTx, markPackageOrdersFulfilledTx,
+} from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { registerCancelledPackageToWeaverStock } from "../kit/stockLock.ts";
-import { transitionStatus } from "../kit/transition.ts";
+import { transitionDoc } from "../kit/transition.ts";
 
 export interface DouyinOrderCsvRow {
-  externalOrderId: string;
-  skuCode: string;
-  qty: number;
-  paidFen: number;
-  province: string;
-  city: string;
-  maskedName: string;
-  maskedPhone: string;
-  doudianShopId?: string;
-  trackingNo?: string;
-  pickedUpAtMs?: number;
-  signedAtMs?: number;
-  anomalyTypes?: string[];
-  shippingCostFen?: number;
+  externalOrderId: string; skuCode: string; qty: number; paidFen: number;
+  province: string; city: string; maskedName: string; maskedPhone: string;
+  doudianShopId?: string; trackingNo?: string; pickedUpAtMs?: number; signedAtMs?: number;
+  anomalyTypes?: string[]; shippingCostFen?: number;
+  promisedShipDeadlineAt?: number; doudianRiskTags?: string[]; buyerNote?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string;
 }
 
-export interface DouyinRefundCsvRow {
-  externalOrderId: string;
-  refundStatus: "refunding" | "refunded";
-  reason?: string;
-}
+export interface DouyinRefundCsvRow { externalOrderId: string; refundStatus: "refunding" | "refunded"; reason?: string }
 
 export interface DouyinImportPreview {
-  valid: boolean;
-  blockingErrors: string[];
-  newOrderCount: number;
-  mergedIntoExistingPkgCount: number;
-  refundSignalsCount: number;
-  logisticsUpdatesCount: number;
+  valid: boolean; blockingErrors: string[]; newOrderCount: number;
+  mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number;
+}
+
+export interface DouyinLogisticsCsvRow {
+  externalOrderId: string; trackingNo?: string; carrierCode?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string;
+  pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[]; shippingCostFen?: number;
+}
+
+export interface DouyinShippingBillInputRow { trackingNo: string; totalCostFen: number; billKey?: string }
+
+export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
+
+export interface DoudianDispatchGroup {
+  weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string;
+  doudianAddrSyncState: UserDoc["doudianAddrSyncState"] | "pending_sync";
+  blockedReason?: "dirty_addr_changed" | "not_synced";
+  blockedCarriers?: string[];
+  preferJdUrgentRelay?: boolean;
+  earliestDeadlineAt?: number;
+  packageCount: number; pickupScheduledCount: number; unscheduledPackageCount: number;
+  deferredPackageCount?: number;
+  riskLevel: MultiPackageRiskLevel; commaOrderIds: string; unscheduledCommaOrderIds: string;
+  packages: Array<{
+    packageId: string; externalOrderIds: string[]; bagQrCode?: string; skuSummary: string;
+    buyerCity: string; trackingNo?: string; shipmentStatus?: ShipmentDoc["status"];
+    dispatchEligibleAt?: number; expectedPickupText?: string; preferJdUrgentRelay?: boolean;
+    excludedCarriers?: string[]; reshipRequestedAt?: number; promisedShipDeadlineAt?: number;
+    buyerNote?: string; doudianRiskTags?: string[]; courierName?: string; courierPhone?: string;
+  }>;
+}
+
+interface LogisticsUpdateCounts { pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number }
+interface ShipmentMetaInput {
+  shipId: string; packageId: string; trackingNo?: string; carrierCode?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string;
+  anomalyTypes?: readonly string[]; shippingCostFen?: Fen; now: number;
 }
 
 const SCIENTIFIC_NOTATION_RE = /^\d+(\.\d+)?e\+\d+$/i;
 const MAX_CSV_BATCH_ROWS = 10_000;
+const MIN_VALID_EPOCH_MS = Date.UTC(2020, 0, 1);
+const BILL_RECONCILE_CONCURRENCY = 16;
 
-function isPlainRowObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isPlainRowObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const safeTrimStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+const isInvalidExtId = (id: string): boolean => !id || SCIENTIFIC_NOTATION_RE.test(id) || /e\+/i.test(id);
+const isValidEpochMs = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= MIN_VALID_EPOCH_MS;
+const sameStringList = (a?: readonly string[], b?: readonly string[]): boolean =>
+  (a?.length ?? 0) === (b?.length ?? 0) && (a ?? []).every((v, i) => v === b?.[i]);
+
+function assertBatchArray<T>(rows: readonly T[], fieldLabel: string, countLabel: string): void {
+  if (!Array.isArray(rows)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `${fieldLabel} 必须为数组`);
+  if (rows.length > MAX_CSV_BATCH_ROWS) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `单次${countLabel}行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
 }
 
-function safeTrimStr(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
+function validateLogisticsTimestamps(r: Record<string, unknown>, label: string, errors: string[], stopOnFirst: boolean): boolean {
+  let ok = true;
+  if (r.pickedUpAtMs !== undefined && !isValidEpochMs(r.pickedUpAtMs)) {
+    errors.push(`${label}揽件时间戳非法（须为 2020 年后的毫秒时间戳）：${String(r.pickedUpAtMs)}`);
+    if (stopOnFirst) return false;
+    ok = false;
+  }
+  if (r.signedAtMs !== undefined && !isValidEpochMs(r.signedAtMs)) {
+    errors.push(`${label}签收时间戳非法（须为 2020 年后的毫秒时间戳）：${String(r.signedAtMs)}`);
+    if (stopOnFirst) return false;
+    ok = false;
+  }
+  if (typeof r.pickedUpAtMs === "number" && typeof r.signedAtMs === "number" && r.signedAtMs < r.pickedUpAtMs) {
+    errors.push(`${label}签收时间戳早于揽件时间戳：${r.signedAtMs} < ${r.pickedUpAtMs}`);
+    return false;
+  }
+  return ok;
 }
 
-export function buildCustomerMergeKey(
-  row: Pick<DouyinOrderCsvRow, "province" | "city" | "maskedName" | "maskedPhone">,
-): string {
+function mergeAnomalyTypes(existing?: readonly string[], incoming?: readonly string[]): string[] | undefined {
+  const merged = new Set<string>();
+  for (const a of [...(existing ?? []), ...(incoming ?? [])]) { const t = safeTrimStr(a); if (t) merged.add(t); }
+  return merged.size > 0 ? [...merged] : undefined;
+}
+
+const canMergeIntoConfirming = (p: OrderPackageDoc, now: number, itemMin: number, maxMin: number, shopId: string, entityId?: string): boolean =>
+  p.status === "confirming" && now < p.dispatchableAt && p.totalMin + itemMin <= maxMin &&
+  normalizeDoudianShopId(p.doudianShopId) === shopId && (p.legalEntityId ?? undefined) === entityId;
+
+export function buildCustomerMergeKey(row: Pick<DouyinOrderCsvRow, "province" | "city" | "maskedName" | "maskedPhone">): string {
   const raw = `${safeTrimStr(row.province)}|${safeTrimStr(row.city)}|${safeTrimStr(row.maskedName)}|${safeTrimStr(row.maskedPhone)}`;
   return crypto.createHash("sha256").update(raw).digest("hex");
 }
 
-interface ValidatedImportContext {
+async function validateAndPreloadDouyinImport(
+  db: DbAdapter,
+  params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
+): Promise<{
   preview: DouyinImportPreview;
   styleMap: Map<string, StyleDoc>;
   existingIdxMap: Map<string, ExternalOrderIndexDoc>;
   confirmingByMergeKey: Map<string, OrderPackageDoc[]>;
-}
-
-async function validateAndPreloadDouyinImport(
-  db: DbAdapter,
-  params: {
-    orderRows: readonly DouyinOrderCsvRow[];
-    refundRows?: readonly DouyinRefundCsvRow[];
-    confirmZeroRefundsToday?: boolean;
-  },
-): Promise<ValidatedImportContext> {
+}> {
   const blockingErrors: string[] = [];
-
-  if (!Array.isArray(params.orderRows)) {
-    blockingErrors.push("订单表 orderRows 必须为数组");
-  } else if (params.orderRows.length > MAX_CSV_BATCH_ROWS) {
-    blockingErrors.push(`单次导入订单行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
-  }
-  if (params.refundRows !== undefined && !Array.isArray(params.refundRows)) {
-    blockingErrors.push("售后退单表 refundRows 必须为数组");
-  } else if (Array.isArray(params.refundRows) && params.refundRows.length > MAX_CSV_BATCH_ROWS) {
-    blockingErrors.push(`单次导入退单行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
-  }
+  if (!Array.isArray(params.orderRows)) blockingErrors.push("订单表 orderRows 必须为数组");
+  else if (params.orderRows.length > MAX_CSV_BATCH_ROWS) blockingErrors.push(`单次导入订单行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
+  if (params.refundRows !== undefined && !Array.isArray(params.refundRows)) blockingErrors.push("售后退单表 refundRows 必须为数组");
+  else if (Array.isArray(params.refundRows) && params.refundRows.length > MAX_CSV_BATCH_ROWS) blockingErrors.push(`单次导入退单行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
 
   const orderRows = Array.isArray(params.orderRows) ? params.orderRows : [];
   const refundRows = Array.isArray(params.refundRows) ? params.refundRows : undefined;
-
   if (refundRows === undefined && !params.confirmZeroRefundsToday) {
     blockingErrors.push("尚未上传今日售后退款表（若今日确实 0 退款，请勾选“确认今日 0 退款”后再导入）");
   }
@@ -116,66 +147,31 @@ async function validateAndPreloadDouyinImport(
   const allIdxKeys: string[] = [];
   for (let i = 0; i < (refundRows ?? []).length; i++) {
     const rr = refundRows![i];
-    if (!isPlainRowObject(rr)) {
-      blockingErrors.push(`售后退单表第 ${i + 1} 行格式非法`);
-      continue;
-    }
+    if (!isPlainRowObject(rr)) { blockingErrors.push(`售后退单表第 ${i + 1} 行格式非法`); continue; }
     const rid = safeTrimStr(rr.externalOrderId);
-    if (!rid || SCIENTIFIC_NOTATION_RE.test(rid) || /e\+/i.test(rid)) {
-      blockingErrors.push(`售后退单表第 ${i + 1} 行订单号疑似被 Excel 转为科学计数法或为空：${String(rr.externalOrderId ?? "")}`);
-      continue;
-    }
+    if (isInvalidExtId(rid)) { blockingErrors.push(`售后退单表第 ${i + 1} 行订单号疑似被 Excel 转为科学计数法或为空：${String(rr.externalOrderId ?? "")}`); continue; }
     allIdxKeys.push(externalOrderIndexId("douyin_online", rid));
   }
 
-  // First pass: pure in-memory shape/field checks & collect keys for batched DB preloads
   const uniqueSkus: string[] = [];
-  const parsedRows: Array<{
-    idx: number;
-    row: DouyinOrderCsvRow;
-    extId: string;
-    idxKey: string;
-    skuCode: string;
-  }> = [];
+  const seenBatchExtIds = new Map<string, number>();
+  const parsedRows: Array<{ idx: number; row: DouyinOrderCsvRow; extId: string; idxKey: string; skuCode: string }> = [];
 
   for (let i = 0; i < orderRows.length; i++) {
     const r = orderRows[i];
-    if (!isPlainRowObject(r)) {
-      blockingErrors.push(`第 ${i + 1} 行订单格式非法`);
-      continue;
-    }
+    const rowLabel = `第 ${i + 1} 行`;
+    if (!isPlainRowObject(r)) { blockingErrors.push(`${rowLabel}订单格式非法`); continue; }
     const id = safeTrimStr(r.externalOrderId);
-    if (!id || SCIENTIFIC_NOTATION_RE.test(id) || /e\+/i.test(id)) {
-      blockingErrors.push(`第 ${i + 1} 行订单号疑似被 Excel 转为科学计数法或为空：${String(r.externalOrderId ?? "")}`);
-      continue;
-    }
+    if (isInvalidExtId(id)) { blockingErrors.push(`${rowLabel}订单号疑似被 Excel 转为科学计数法或为空：${String(r.externalOrderId ?? "")}`); continue; }
+    const firstBatchIdx = seenBatchExtIds.get(id);
+    if (firstBatchIdx !== undefined) { blockingErrors.push(`${rowLabel}订单号与第 ${firstBatchIdx + 1} 行重复：${id}`); continue; }
+    seenBatchExtIds.set(id, i);
+
     const skuCode = safeTrimStr(r.skuCode);
-    if (!skuCode) {
-      blockingErrors.push(`第 ${i + 1} 行未知或未上架的商家编码(款号)：${String(r.skuCode ?? "")}`);
-      continue;
-    }
-    if (typeof r.qty !== "number" || !Number.isInteger(r.qty) || r.qty <= 0) {
-      blockingErrors.push(`第 ${i + 1} 行数量非法：${String(r.qty)}`);
-      continue;
-    }
-    if (typeof r.paidFen !== "number" || !Number.isSafeInteger(r.paidFen) || r.paidFen < 0) {
-      blockingErrors.push(`第 ${i + 1} 行实付金额(分)须为非负整数：${String(r.paidFen)}`);
-      continue;
-    }
-    if (
-      r.pickedUpAtMs !== undefined &&
-      (typeof r.pickedUpAtMs !== "number" || !Number.isSafeInteger(r.pickedUpAtMs) || r.pickedUpAtMs <= 0)
-    ) {
-      blockingErrors.push(`第 ${i + 1} 行揽件时间戳非法：${String(r.pickedUpAtMs)}`);
-      continue;
-    }
-    if (
-      r.signedAtMs !== undefined &&
-      (typeof r.signedAtMs !== "number" || !Number.isSafeInteger(r.signedAtMs) || r.signedAtMs <= 0)
-    ) {
-      blockingErrors.push(`第 ${i + 1} 行签收时间戳非法：${String(r.signedAtMs)}`);
-      continue;
-    }
+    if (!skuCode) { blockingErrors.push(`${rowLabel}未知或未上架的商家编码(款号)：${String(r.skuCode ?? "")}`); continue; }
+    if (typeof r.qty !== "number" || !Number.isInteger(r.qty) || r.qty <= 0) { blockingErrors.push(`${rowLabel}数量非法：${String(r.qty)}`); continue; }
+    if (typeof r.paidFen !== "number" || !Number.isSafeInteger(r.paidFen) || r.paidFen < 0) { blockingErrors.push(`${rowLabel}实付金额(分)须为非负整数：${String(r.paidFen)}`); continue; }
+    if (!validateLogisticsTimestamps(r, rowLabel, blockingErrors, true)) continue;
 
     const idxKey = externalOrderIndexId("douyin_online", id);
     uniqueSkus.push(skuCode);
@@ -183,7 +179,6 @@ async function validateAndPreloadDouyinImport(
     parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, idxKey, skuCode });
   }
 
-  // Batch-load ONLY referenced styles + externalOrderIndex docs in parallel (2 chunked queries vs 2N+1)
   const [styleMap, existingIdxMap] = await Promise.all([
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus),
     getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, allIdxKeys),
@@ -192,403 +187,237 @@ async function validateAndPreloadDouyinImport(
   let newOrderCount = 0;
   let mergedIntoExistingPkgCount = 0;
   let logisticsUpdatesCount = 0;
-  const newMergeKeys: string[] = [];
   const newRowMergeKeys: string[] = [];
   const seenExtIds = new Set<string>();
 
   for (const item of parsedRows) {
     const style = styleMap.get(item.skuCode);
-    if (!style || style.status !== "active") {
-      blockingErrors.push(`第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`);
-      continue;
-    }
+    if (!style || style.status !== "active") { blockingErrors.push(`第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`); continue; }
     const exists = existingIdxMap.has(item.idxKey) || seenExtIds.has(item.extId);
     seenExtIds.add(item.extId);
     if (exists) {
       if (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs) logisticsUpdatesCount++;
     } else {
       newOrderCount++;
-      const mKey = buildCustomerMergeKey(item.row);
-      newMergeKeys.push(mKey);
-      newRowMergeKeys.push(mKey);
+      newRowMergeKeys.push(buildCustomerMergeKey(item.row));
     }
   }
 
-  // Batch-load ALL open confirming packages for new merge keys ONCE (uses idx_channel_mergeKey_status)
   const confirmingByMergeKey = new Map<string, OrderPackageDoc[]>();
-  if (newMergeKeys.length > 0) {
+  if (newRowMergeKeys.length > 0) {
     const confirmingPkgs = await findWhereChunked<OrderPackageDoc>(
-      db,
-      COLLECTIONS.ORDER_PACKAGES,
-      "mergeKey",
-      newMergeKeys,
-      { channel: "douyin_online", status: "confirming" },
+      db, COLLECTIONS.ORDER_PACKAGES, "mergeKey", newRowMergeKeys, { channel: "douyin_online", status: "confirming" },
     );
     for (const pkg of confirmingPkgs) {
-      if (!pkg.mergeKey) continue;
-      let list = confirmingByMergeKey.get(pkg.mergeKey);
-      if (!list) {
-        list = [];
-        confirmingByMergeKey.set(pkg.mergeKey, list);
-      }
-      list.push(pkg);
+      if (pkg.mergeKey) (confirmingByMergeKey.get(pkg.mergeKey) ?? confirmingByMergeKey.set(pkg.mergeKey, []).get(pkg.mergeKey)!).push(pkg);
     }
-    for (const mKey of newRowMergeKeys) {
-      const candidates = confirmingByMergeKey.get(mKey);
-      if (candidates && candidates.length > 0) {
-        mergedIntoExistingPkgCount++;
-      }
-    }
+    for (const mKey of newRowMergeKeys) if (confirmingByMergeKey.get(mKey)?.length) mergedIntoExistingPkgCount++;
   }
 
   return {
     preview: {
-      valid: blockingErrors.length === 0,
-      blockingErrors,
-      newOrderCount,
-      mergedIntoExistingPkgCount,
-      refundSignalsCount: refundRows?.length ?? 0,
-      logisticsUpdatesCount,
+      valid: blockingErrors.length === 0, blockingErrors, newOrderCount, mergedIntoExistingPkgCount,
+      refundSignalsCount: refundRows?.length ?? 0, logisticsUpdatesCount,
     },
-    styleMap,
-    existingIdxMap,
-    confirmingByMergeKey,
+    styleMap, existingIdxMap, confirmingByMergeKey,
   };
 }
 
-/**
- * Dry-run validator for Douyin order + refund CSV uploads.
- * Enforces the Round 9 Q7 dual-file guard: refund CSV must be uploaded OR `confirmZeroRefundsToday` explicitly checked.
- */
+/** Dry-run validator enforcing the dual-file guard (refund CSV required unless `confirmZeroRefundsToday`). */
 export async function previewDouyinImport(
   db: DbAdapter,
-  params: {
-    orderRows: readonly DouyinOrderCsvRow[];
-    refundRows?: readonly DouyinRefundCsvRow[];
-    confirmZeroRefundsToday?: boolean;
-  },
+  params: { orderRows: readonly DouyinOrderCsvRow[]; refundRows?: readonly DouyinRefundCsvRow[]; confirmZeroRefundsToday?: boolean },
 ): Promise<DouyinImportPreview> {
-  const { preview } = await validateAndPreloadDouyinImport(db, params);
-  return preview;
+  return (await validateAndPreloadDouyinImport(db, params)).preview;
 }
 
-function mergeAnomalyTypes(existing: readonly string[] | undefined, incoming: readonly string[] | undefined): string[] | undefined {
-  const merged = new Set<string>();
-  for (const a of existing ?? []) {
-    const t = safeTrimStr(a);
-    if (t) merged.add(t);
-  }
-  for (const a of incoming ?? []) {
-    const t = safeTrimStr(a);
-    if (t) merged.add(t);
-  }
-  return merged.size > 0 ? [...merged] : undefined;
-}
-
-/**
- * Shared atomic logistics sync helper (`docs/07` §3.3 #15 & 2026-12-06 `包裹中心` probe):
- *  - `trackingNo` WITHOUT `pickedUpAtMs` and WITHOUT `signedAtMs`: strictly advances `SHIPMENTS` to
- *    `pickup_scheduled` (enabling weaver barcode verification), keeping `ORDER_PACKAGES` in `ready_to_ship`
- *    so free yarn accrual & `speedFactor` NEVER fire prematurely.
- *  - Non-empty `pickedUpAtMs` (real `揽件时间`) or `signedAtMs`: advances `ORDER_PACKAGES` `ready_to_ship -> shipped`
- *    and `SHIPMENTS` -> `in_transit`.
- *  - Non-empty `signedAtMs` (real `签收时间`): advances `ORDER_PACKAGES` `shipped -> signed` (`+7d` settlement)
- *    and `ORDERS` -> `fulfilled`.
- */
-async function applyDouyinPackageLogistics(
-  db: DbAdapter,
-  params: {
-    packageId: string;
-    trackingNo?: string;
-    carrierCode?: string;
-    pickedUpAtMs?: number;
-    signedAtMs?: number;
-    anomalyTypes?: readonly string[];
-    shippingCostFen?: number;
-    nowUtcMs: number;
-    pkgHint?: OrderPackageDoc;
+async function upsertOrAdvanceShipmentTx(
+  tx: DbAdapter,
+  ship: ShipmentDoc | null,
+  meta: ShipmentMetaInput,
+  opts: {
+    targetStatus?: "pickup_scheduled" | "in_transit" | "signed";
+    createIfMissing?: boolean;
+    onlyFromStatus?: ShipmentDoc["status"];
+    patchIfAtTarget?: boolean;
+    overwriteTracking?: boolean;
+    pickedUpAt?: number;
+    preservePickedUpAt?: boolean;
   },
-): Promise<{
-  pickupScheduledMoved: boolean;
-  shippedMoved: boolean;
-  signedMoved: boolean;
-  latestPkg?: OrderPackageDoc;
-}> {
-  const cleanTracking = params.trackingNo?.trim() || undefined;
-  const cleanCarrier = params.carrierCode?.trim() || undefined;
-  const { pickedUpAtMs, signedAtMs, nowUtcMs: now } = params;
+): Promise<{ ship: ShipmentDoc | null; moved: boolean }> {
+  const mergedAnomalies = mergeAnomalyTypes(ship?.anomalyTypes, meta.anomalyTypes);
+  const trackingNo = opts.overwriteTracking ? meta.trackingNo ?? ship?.trackingNo : ship?.trackingNo ?? meta.trackingNo;
+  const carrierCode = opts.overwriteTracking ? meta.carrierCode ?? ship?.carrierCode : ship?.carrierCode ?? meta.carrierCode;
+  const courierName = meta.courierName || ship?.courierName;
+  const courierPhone = meta.courierPhone || ship?.courierPhone;
+  const stationPhone = meta.stationPhone || ship?.stationPhone;
+  const commonPatch = {
+    trackingNo, carrierCode,
+    ...(courierName ? { courierName } : {}),
+    ...(courierPhone ? { courierPhone } : {}),
+    ...(stationPhone ? { stationPhone } : {}),
+    ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
+    ...(meta.shippingCostFen !== undefined ? { shippingCostFen: meta.shippingCostFen } : {}),
+    ...(opts.targetStatus === "in_transit" || opts.targetStatus === "signed" ? { reshipRequestedAt: undefined, reshipReason: undefined } : {}),
+  };
+
+  if (!ship) {
+    if (!opts.createIfMissing || !opts.targetStatus) return { ship: null, moved: false };
+    const fresh: ShipmentDoc = {
+      _id: meta.shipId, packageId: meta.packageId, fulfillMode: "douyin_online", ...commonPatch,
+      ...(opts.pickedUpAt !== undefined ? { pickedUpAt: opts.pickedUpAt } : {}),
+      pickupRetryCount: 0, status: opts.targetStatus, version: 1, updatedAt: meta.now,
+    };
+    await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, fresh);
+    return { ship: fresh, moved: true };
+  }
+
+  if (opts.targetStatus && (!opts.onlyFromStatus || ship.status === opts.onlyFromStatus) && canTransition(SHIPMENT_STATUS_SPEC, ship.status, opts.targetStatus)) {
+    const setPickedUp = opts.pickedUpAt !== undefined && (!opts.preservePickedUpAt || !ship.pickedUpAt);
+    const sTr = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, ship, opts.targetStatus, { ...commonPatch, ...(setPickedUp ? { pickedUpAt: opts.pickedUpAt } : {}) }, meta.now);
+    return { ship: sTr.doc ?? ship, moved: Boolean(sTr.moved && sTr.doc) };
+  }
+
+  const allowPatch = !opts.targetStatus || (opts.patchIfAtTarget && ship.status === opts.targetStatus);
+  const changed =
+    trackingNo !== ship.trackingNo || carrierCode !== ship.carrierCode ||
+    courierName !== ship.courierName || courierPhone !== ship.courierPhone || stationPhone !== ship.stationPhone ||
+    (meta.shippingCostFen !== undefined && ship.shippingCostFen !== meta.shippingCostFen) ||
+    !sameStringList(mergedAnomalies, ship.anomalyTypes);
+  if (!allowPatch || !changed) return { ship, moved: false };
+
+  const upd = await tx.atomicUpdate<ShipmentDoc>(
+    COLLECTIONS.SHIPMENTS, ship._id, (s) => s.version === ship.version,
+    (s) => ({ ...s, ...commonPatch, version: s.version + 1, updatedAt: meta.now }),
+  );
+  return { ship: upd.doc ?? ship, moved: false };
+}
+
+async function syncDouyinPackageLogistics(
+  db: DbAdapter,
+  pkgCache: Map<string, OrderPackageDoc>,
+  packageId: string,
+  row: Pick<DouyinLogisticsCsvRow, "trackingNo" | "carrierCode" | "courierName" | "courierPhone" | "stationPhone" | "pickedUpAtMs" | "signedAtMs" | "anomalyTypes" | "shippingCostFen">,
+  now: number,
+  counts: LogisticsUpdateCounts,
+): Promise<void> {
+  const cleanTracking = row.trackingNo?.trim() || undefined;
+  const cleanCarrier = row.carrierCode?.trim() || undefined;
+  const cleanCourierName = row.courierName?.trim() || undefined;
+  const cleanCourierPhone = row.courierPhone?.trim() || undefined;
+  const cleanStationPhone = row.stationPhone?.trim() || undefined;
+  const { pickedUpAtMs, signedAtMs } = row;
   const hasRealPickup = Boolean(pickedUpAtMs || signedAtMs);
-  const cleanCostFen =
-    params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : undefined;
+  const cleanCostFen = row.shippingCostFen !== undefined ? asNonNegativeFen(row.shippingCostFen) : undefined;
+  const hasMeta =
+    cleanCostFen !== undefined || Boolean(row.anomalyTypes?.length) || Boolean(cleanTracking) ||
+    Boolean(cleanCarrier) || Boolean(cleanCourierName) || Boolean(cleanCourierPhone) || Boolean(cleanStationPhone);
+  if (!hasRealPickup && !hasMeta) return;
 
-  if (!cleanTracking && !hasRealPickup && cleanCostFen === undefined && !(params.anomalyTypes?.length)) {
-    return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: params.pkgHint };
+  const pkgHint = pkgCache.get(packageId);
+  if (pkgHint) {
+    const st = pkgHint.status;
+    const isActive = st === "ready_to_ship" || st === "shipped" || st === "signed";
+    const canAdvance = (st === "ready_to_ship" && (Boolean(cleanTracking) || hasRealPickup)) || (Boolean(signedAtMs) && st === "shipped");
+    if (!canAdvance && !(isActive && hasMeta)) return;
   }
 
-  // Fast-path skip if hint shows package cannot accept any further state/shipment mutation
-  if (params.pkgHint) {
-    const isReady = params.pkgHint.status === "ready_to_ship";
-    const isShipped = params.pkgHint.status === "shipped";
-    const isSigned = params.pkgHint.status === "signed";
-    const canSchedule = isReady && Boolean(cleanTracking) && !hasRealPickup;
-    const canShip = isReady && hasRealPickup;
-    const canSign = Boolean(signedAtMs) && (isShipped || canShip);
-    const canUpdateMeta =
-      (isReady || isShipped || isSigned) && (cleanCostFen !== undefined || Boolean(params.anomalyTypes?.length));
-    if (!canSchedule && !canShip && !canSign && !canUpdateMeta) {
-      return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: params.pkgHint };
-    }
-  }
+  const sId = shipmentId(packageId);
+  const meta: ShipmentMetaInput = {
+    shipId: sId, packageId, trackingNo: cleanTracking, carrierCode: cleanCarrier,
+    courierName: cleanCourierName, courierPhone: cleanCourierPhone, stationPhone: cleanStationPhone,
+    anomalyTypes: row.anomalyTypes, shippingCostFen: cleanCostFen, now,
+  };
 
-  const sId = shipmentId(params.packageId);
   const res = await db.transaction(async (tx) => {
-    let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-    if (!curPkg) {
-      return {
-        pickupScheduledMoved: false,
-        shippedMoved: false,
-        signedMoved: false,
-        latestPkg: undefined as OrderPackageDoc | undefined,
-      };
+    let curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+    if (!curPkg) return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: undefined as OrderPackageDoc | undefined };
+
+    let curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+    if (curShip && (curShip.status === "cancelled" || curShip.status === "lost_or_damaged")) {
+      return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg };
     }
 
     let pickupScheduledMoved = false;
     let shippedMoved = false;
     let signedMoved = false;
-    let curShip: ShipmentDoc | null = null;
-    let shipLoaded = false;
-    const loadShip = async (): Promise<ShipmentDoc | null> => {
-      if (!shipLoaded) {
-        curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
-        shipLoaded = true;
-      }
-      return curShip;
-    };
 
-    // Step 1: Waybill generated without real courier pickup (`揽件时间` empty) -> `pickup_scheduled` ONLY
     if (cleanTracking && !hasRealPickup && curPkg.status === "ready_to_ship") {
-      const ship = await loadShip();
-      if (!ship) {
-        const freshShip: ShipmentDoc = {
-          _id: sId,
-          packageId: curPkg._id,
-          fulfillMode: "douyin_online",
-          trackingNo: cleanTracking,
-          carrierCode: cleanCarrier,
-          ...(params.anomalyTypes?.length ? { anomalyTypes: mergeAnomalyTypes(undefined, params.anomalyTypes) } : {}),
-          ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-          pickupRetryCount: 0,
-          status: "pickup_scheduled",
-          version: 1,
-          updatedAt: now,
-        };
-        await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, freshShip);
-        curShip = freshShip;
-        pickupScheduledMoved = true;
-      } else if (ship.status === "ready_to_ship" && canTransition(SHIPMENT_STATUS_SPEC, ship.status, "pickup_scheduled")) {
-        const mergedAnomalies = mergeAnomalyTypes(ship.anomalyTypes, params.anomalyTypes);
-        const sTr = await transitionStatus(
-          tx,
-          COLLECTIONS.SHIPMENTS,
-          ship._id,
-          SHIPMENT_STATUS_SPEC,
-          ship.status,
-          "pickup_scheduled",
-          ship.version,
-          () => ({
-            trackingNo: cleanTracking,
-            carrierCode: cleanCarrier ?? ship.carrierCode,
-            ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
-            ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-          }),
-          now,
-        );
-        if (sTr.moved && sTr.doc) {
-          curShip = sTr.doc;
-          pickupScheduledMoved = true;
-        }
-      } else if (ship.status === "pickup_scheduled") {
-        const mergedAnomalies = mergeAnomalyTypes(ship.anomalyTypes, params.anomalyTypes);
-        const needsPatch =
-          ship.trackingNo !== cleanTracking ||
-          (cleanCarrier && ship.carrierCode !== cleanCarrier) ||
-          (cleanCostFen !== undefined && ship.shippingCostFen !== cleanCostFen) ||
-          JSON.stringify(mergedAnomalies ?? []) !== JSON.stringify(ship.anomalyTypes ?? []);
-        if (needsPatch) {
-          const upd = await tx.atomicUpdate<ShipmentDoc>(
-            COLLECTIONS.SHIPMENTS,
-            ship._id,
-            (s) => s.version === ship.version,
-            (s) => ({
-              ...s,
-              trackingNo: cleanTracking ?? s.trackingNo,
-              carrierCode: cleanCarrier ?? s.carrierCode,
-              ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
-              ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-              version: s.version + 1,
-              updatedAt: now,
-            }),
-          );
-          if (upd.doc) curShip = upd.doc;
-        }
-      }
+      const r = await upsertOrAdvanceShipmentTx(tx, curShip, meta, {
+        targetStatus: "pickup_scheduled", createIfMissing: true, onlyFromStatus: "ready_to_ship", patchIfAtTarget: true, overwriteTracking: true,
+      });
+      curShip = r.ship;
+      pickupScheduledMoved = r.moved;
     }
 
-    // Step 2: Real courier pickup (`揽件时间` non-empty) -> `ready_to_ship -> shipped` & `SHIPMENTS -> in_transit`
     if (hasRealPickup && curPkg.status === "ready_to_ship") {
       const effectivePickupMs = pickedUpAtMs ?? signedAtMs ?? now;
-      const tr = await transitionStatus(
-        tx,
-        COLLECTIONS.ORDER_PACKAGES,
-        curPkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "ready_to_ship",
-        "shipped",
-        curPkg.version,
-        () => ({ shippedAt: effectivePickupMs }),
-        now,
-      );
+      const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "shipped", { shippedAt: effectivePickupMs }, now);
       if (tr.moved && tr.doc) {
         shippedMoved = true;
         curPkg = tr.doc;
-        const ship = await loadShip();
-        if (!ship) {
-          const freshShip: ShipmentDoc = {
-            _id: sId,
-            packageId: curPkg._id,
-            fulfillMode: "douyin_online",
-            trackingNo: cleanTracking,
-            carrierCode: cleanCarrier,
-            pickedUpAt: effectivePickupMs,
-            ...(params.anomalyTypes?.length ? { anomalyTypes: mergeAnomalyTypes(undefined, params.anomalyTypes) } : {}),
-            ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-            pickupRetryCount: 0,
-            status: "in_transit",
-            version: 1,
-            updatedAt: now,
-          };
-          await tx.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, freshShip);
-          curShip = freshShip;
-        } else if (canTransition(SHIPMENT_STATUS_SPEC, ship.status, "in_transit")) {
-          const mergedAnomalies = mergeAnomalyTypes(ship.anomalyTypes, params.anomalyTypes);
-          const sTr = await transitionStatus(
-            tx,
-            COLLECTIONS.SHIPMENTS,
-            ship._id,
-            SHIPMENT_STATUS_SPEC,
-            ship.status,
-            "in_transit",
-            ship.version,
-            () => ({
-              trackingNo: cleanTracking ?? ship.trackingNo,
-              carrierCode: cleanCarrier ?? ship.carrierCode,
-              pickedUpAt: effectivePickupMs,
-              ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
-              ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-            }),
-            now,
-          );
-          if (sTr.doc) curShip = sTr.doc;
-        }
+        curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, {
+          targetStatus: "in_transit", createIfMissing: true, overwriteTracking: true, pickedUpAt: effectivePickupMs,
+        })).ship;
       }
     }
 
-    // Step 3: Signoff (`签收时间` non-empty) -> `shipped -> signed` + `ORDERS -> fulfilled`
     if (signedAtMs && curPkg.status === "shipped") {
-      const tr = await transitionStatus(
-        tx,
-        COLLECTIONS.ORDER_PACKAGES,
-        curPkg._id,
-        ORDER_PACKAGE_STATUS_SPEC,
-        "shipped",
-        "signed",
-        curPkg.version,
-        () => ({
-          signedAt: signedAtMs,
-          settleEligibleAt: signedAtMs + 7 * DAY_MS,
-        }),
-        now,
-      );
+      const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, curPkg, "signed", { signedAt: signedAtMs, settleEligibleAt: signedAtMs + 7 * DAY_MS }, now);
       if (tr.moved && tr.doc) {
         signedMoved = true;
         curPkg = tr.doc;
-        const ship = await loadShip();
-        if (ship && canTransition(SHIPMENT_STATUS_SPEC, ship.status, "signed")) {
-          const mergedAnomalies = mergeAnomalyTypes(ship.anomalyTypes, params.anomalyTypes);
-          const sTr = await transitionStatus(
-            tx,
-            COLLECTIONS.SHIPMENTS,
-            ship._id,
-            SHIPMENT_STATUS_SPEC,
-            ship.status,
-            "signed",
-            ship.version,
-            () => ({
-              trackingNo: cleanTracking ?? ship.trackingNo,
-              carrierCode: cleanCarrier ?? ship.carrierCode,
-              ...(pickedUpAtMs && !ship.pickedUpAt ? { pickedUpAt: pickedUpAtMs } : {}),
-              ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
-              ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-            }),
-            now,
-          );
-          if (sTr.doc) curShip = sTr.doc;
-        }
-        for (const ordId of curPkg.orderIds) {
-          await tx.atomicUpdate<OrderDoc>(
-            COLLECTIONS.ORDERS,
-            ordId,
-            (o) => o.status === "paid",
-            (o) => ({ ...o, status: "fulfilled", updatedAt: now }),
-          );
-        }
+        curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, {
+          targetStatus: "signed", overwriteTracking: true, pickedUpAt: pickedUpAtMs, preservePickedUpAt: true,
+        })).ship;
+        await markPackageOrdersFulfilledTx(tx, curPkg, now);
       }
     }
 
-    // Step 4: Metadata-only update (anomaly tags or freight bill cost on already shipped/signed shipment)
-    if (
-      !pickupScheduledMoved &&
-      !shippedMoved &&
-      !signedMoved &&
-      (cleanCostFen !== undefined || Boolean(params.anomalyTypes?.length)) &&
-      (curPkg.status === "ready_to_ship" || curPkg.status === "shipped" || curPkg.status === "signed")
-    ) {
-      const ship = await loadShip();
-      if (ship) {
-        const mergedAnomalies = mergeAnomalyTypes(ship.anomalyTypes, params.anomalyTypes);
-        const needsPatch =
-          (cleanCostFen !== undefined && ship.shippingCostFen !== cleanCostFen) ||
-          JSON.stringify(mergedAnomalies ?? []) !== JSON.stringify(ship.anomalyTypes ?? []);
-        if (needsPatch) {
-          const upd = await tx.atomicUpdate<ShipmentDoc>(
-            COLLECTIONS.SHIPMENTS,
-            ship._id,
-            (s) => s.version === ship.version,
-            (s) => ({
-              ...s,
-              ...(mergedAnomalies ? { anomalyTypes: mergedAnomalies } : {}),
-              ...(cleanCostFen !== undefined ? { shippingCostFen: cleanCostFen } : {}),
-              version: s.version + 1,
-              updatedAt: now,
-            }),
-          );
-          if (upd.doc) curShip = upd.doc;
-        }
-      }
+    if (!pickupScheduledMoved && !shippedMoved && !signedMoved && hasMeta && (curPkg.status === "ready_to_ship" || curPkg.status === "shipped" || curPkg.status === "signed")) {
+      curShip = (await upsertOrAdvanceShipmentTx(tx, curShip, meta, { overwriteTracking: false })).ship;
     }
-
     return { pickupScheduledMoved, shippedMoved, signedMoved, latestPkg: curPkg };
   });
 
   if (res.shippedMoved && res.latestPkg) {
     await updateWeaverSpeedFactorOnShipped(db, res.latestPkg, now);
+    if (res.latestPkg.assignedWeaverId && cleanCarrier) {
+      await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, res.latestPkg.assignedWeaverId, () => true, (u) => {
+        if (!u.carrierNoShowCounts?.[cleanCarrier]) return u;
+        return { ...u, carrierNoShowCounts: { ...u.carrierNoShowCounts, [cleanCarrier]: 0 }, updatedAt: now };
+      });
+    }
   }
-  return res;
+  if (res.latestPkg) pkgCache.set(packageId, res.latestPkg);
+  if (res.pickupScheduledMoved) counts.pickupScheduledUpdated++;
+  if (res.shippedMoved) counts.shippedUpdated++;
+  if (res.signedMoved) counts.signedUpdated++;
+}
+
+async function markOrderRefundedTx(tx: DbAdapter, ord: OrderDoc | null, now: number): Promise<void> {
+  if (ord) await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, ord._id, () => true, (cur) => ({ ...cur, status: "refunded", updatedAt: now }));
+}
+
+function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuCode: string, qtyToDeduct: number) {
+  let remaining = qtyToDeduct;
+  const nextItems: PackageItemSnapshot[] = [];
+  const detachedItems: PackageItemSnapshot[] = [];
+  for (const it of items) {
+    if (remaining > 0 && it.skuCode === skuCode) {
+      const take = Math.min(it.qty, remaining);
+      remaining -= take;
+      detachedItems.push({ ...it, qty: take });
+      if (it.qty - take > 0) nextItems.push({ ...it, qty: it.qty - take });
+    } else nextItems.push(it);
+  }
+  const sumMin = (arr: readonly PackageItemSnapshot[]) => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
+  return { nextItems, detachedItems, nextMin: sumMin(nextItems), detachedMin: sumMin(detachedItems) };
 }
 
 /**
  * Commits Douyin incremental import:
- *  1. Processes refunds FIRST (preventing wasted dispatch on overnight cancellations);
+ *  1. Processes refunds FIRST (partial split on merged packages, post-ship admin alert);
  *  2. Merges new orders within `confirming` window up to `maxSingleCustomerMin` cap;
  *  3. Updates tracking numbers & signoff timestamps (`settleEligibleAt = signedAt + 7d`).
  */
@@ -601,24 +430,17 @@ export async function commitDouyinImport(
     legalEntityId?: string;
     doudianShopId?: string;
     dispatchableAtMs: number;
-    maxSingleCustomerMin?: number; // default 1680 min (14d * 4h * 0.5)
+    maxSingleCustomerMin?: number;
+    enableEarlyMakeRefundChoice?: boolean;
     nowUtcMs?: number;
   },
 ): Promise<{
-  createdPackages: number;
-  mergedOrders: number;
-  cancelledPreMake: number;
-  cancelledInMake: number;
-  pickupScheduledUpdated: number;
-  shippedUpdated: number;
-  signedUpdated: number;
+  createdPackages: number; mergedOrders: number; cancelledPreMake: number; cancelledInMake: number;
+  earlyRefundChoiceQueued: number; heldForRiskReview: number;
+  pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
 }> {
   const { preview, styleMap, existingIdxMap, confirmingByMergeKey } = await validateAndPreloadDouyinImport(db, params);
-  if (!preview.valid) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), {
-      errors: preview.blockingErrors,
-    });
-  }
+  if (!preview.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), { errors: preview.blockingErrors });
 
   const now = params.nowUtcMs ?? Date.now();
   const maxMin = params.maxSingleCustomerMin ?? 1680;
@@ -626,211 +448,141 @@ export async function commitDouyinImport(
   let mergedOrders = 0;
   let cancelledPreMake = 0;
   let cancelledInMake = 0;
-  let pickupScheduledUpdated = 0;
-  let shippedUpdated = 0;
-  let signedUpdated = 0;
+  let earlyRefundChoiceQueued = 0;
+  let heldForRiskReview = 0;
+  const logCounts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };
+  const needsAdminRefundExternalIds: string[] = [];
 
-  // Step 1: Process refunds FIRST (atomic per-order tx, zero partial-failure corruption)
   const refundRows = params.refundRows ?? [];
+  const refundTargetPkgIds = refundRows
+    .map((ref) => existingIdxMap.get(externalOrderIndexId("douyin_online", ref.externalOrderId.trim()))?.packageId)
+    .filter((id): id is string => Boolean(id));
+  const openReviewsByPkg = new Map<string, string[]>();
+  if (refundTargetPkgIds.length > 0) {
+    const openRevs = await findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", refundTargetPkgIds, {
+      scene: "shipment_qc", status: { $in: ["pending", "needs_admin"] },
+    });
+    for (const rev of openRevs) (openReviewsByPkg.get(rev.targetId) ?? openReviewsByPkg.set(rev.targetId, []).get(rev.targetId)!).push(rev._id);
+  }
+
   for (const ref of refundRows) {
     const extId = ref.externalOrderId.trim();
     const idxKey = externalOrderIndexId("douyin_online", extId);
     const preIdx = existingIdxMap.get(idxKey);
     if (!preIdx) continue;
 
+    const preOpenRevIds = openReviewsByPkg.get(preIdx.packageId) ?? [];
     const refundOutcome = await db.transaction(
-      async (tx): Promise<{ kind: "none" | "pre" | "post"; compactWeaverId?: string }> => {
+      async (tx): Promise<{ kind: "none" | "pre" | "post" | "early_choice" | "needs_admin"; compactWeaverId?: string; pkgId?: string; pkgStatus?: OrderPackageDoc["status"]; weaverId?: string }> => {
         const idx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey);
-        if (!idx) return { kind: "none" };
-
-        const ord = await tx.get<OrderDoc>(COLLECTIONS.ORDERS, idx.orderId);
-        if (ord?.status === "refunded") return { kind: "none" };
-
+        const ord = idx ? await tx.get<OrderDoc>(COLLECTIONS.ORDERS, idx.orderId) : null;
+        if (!idx || ord?.status === "refunded") return { kind: "none" };
         const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId);
         if (!pkg) return { kind: "none" };
 
-        const isPreMake =
-          pkg.status === "confirming" || pkg.status === "waiting_dispatch" || pkg.status === "offered";
-        const isUnshippedPostMake =
-          pkg.status === "making" ||
-          pkg.status === "photo_review" ||
-          pkg.status === "awaiting_seal" ||
-          pkg.status === "ready_to_ship";
+        if (pkg.status === "shipped" || pkg.status === "signed" || pkg.status === "settled_ready" || pkg.status === "settled") {
+          return { kind: "needs_admin", pkgId: pkg._id, pkgStatus: pkg.status, weaverId: pkg.assignedWeaverId };
+        }
 
+        // Real-time early-make refund (<30 min after accept): let the weaver choose release_new vs keep_as_stock!
+        if (
+          params.enableEarlyMakeRefundChoice &&
+          pkg.status === "making" &&
+          pkg.orderIds.length === 1 &&
+          typeof pkg.acceptedAt === "number" &&
+          now - pkg.acceptedAt <= EARLY_MAKE_REFUND_WINDOW_MS &&
+          !pkg.earlyRefundPendingAt
+        ) {
+          const upd = await tx.atomicUpdate<OrderPackageDoc>(
+            COLLECTIONS.ORDER_PACKAGES, pkg._id,
+            (cur) => cur.version === pkg.version && cur.status === "making" && !cur.earlyRefundPendingAt,
+            (cur) => ({ ...cur, earlyRefundPendingAt: now, version: cur.version + 1, updatedAt: now }),
+          );
+          if (!upd.updated) return { kind: "none" };
+          await markOrderRefundedTx(tx, ord, now);
+          return { kind: "early_choice", pkgId: pkg._id, weaverId: pkg.assignedWeaverId };
+        }
+
+        const isManualHoldPostMake = pkg.status === "manual_hold" && Boolean(pkg.assignedWeaverId && pkg.acceptedAt);
+        const isPreMake = pkg.status === "confirming" || pkg.status === "waiting_dispatch" || pkg.status === "offered" || (pkg.status === "manual_hold" && !isManualHoldPostMake);
+        const isUnshippedPostMake = pkg.status === "making" || pkg.status === "photo_review" || pkg.status === "awaiting_seal" || pkg.status === "ready_to_ship" || isManualHoldPostMake;
         if (!isPreMake && !isUnshippedPostMake) return { kind: "none" };
 
-        // Partial refund on a merged package: atomically detach ONLY the refunded order, preserving sibling paid orders!
         if (pkg.orderIds.length > 1 && ord) {
-          let remainingDeduct = ord.qty;
-          const nextItems: PackageItemSnapshot[] = [];
-          const detachedItems: PackageItemSnapshot[] = [];
-
-          for (const it of pkg.itemsSnapshot) {
-            if (remainingDeduct > 0 && it.skuCode === ord.skuCode) {
-              const take = Math.min(it.qty, remainingDeduct);
-              remainingDeduct -= take;
-              detachedItems.push({ ...it, qty: take });
-              if (it.qty - take > 0) {
-                nextItems.push({ ...it, qty: it.qty - take });
-              }
-            } else {
-              nextItems.push(it);
-            }
-          }
-          const nextMin = nextItems.reduce((s, it) => s + it.standardMin * it.qty, 0);
-          const detachedMin = detachedItems.reduce((s, it) => s + it.standardMin * it.qty, 0);
-
+          const { nextItems, detachedItems, nextMin, detachedMin } = detachOrderFromItems(pkg.itemsSnapshot, ord.skuCode, ord.qty);
+          const breaksSealedBag = pkg.status === "ready_to_ship" || Boolean(pkg.bagQrCode);
           const upd = await tx.atomicUpdate<OrderPackageDoc>(
-            COLLECTIONS.ORDER_PACKAGES,
-            pkg._id,
+            COLLECTIONS.ORDER_PACKAGES, pkg._id,
             (cur) => cur.version === pkg.version && cur.status === pkg.status && cur.orderIds.includes(ord._id),
             (cur) => ({
-              ...cur,
+              ...cur, ...(breaksSealedBag ? { status: "manual_hold" as const, bagQrCode: undefined } : {}),
               orderIds: cur.orderIds.filter((id) => id !== ord._id),
               externalOrderIds: cur.externalOrderIds.filter((id) => id !== extId),
-              itemsSnapshot: nextItems,
-              totalMin: nextMin,
-              version: cur.version + 1,
-              updatedAt: now,
+              itemsSnapshot: nextItems, totalMin: nextMin, version: cur.version + 1, updatedAt: now,
             }),
           );
-          if (!upd.updated) {
-            return { kind: "none" };
-          }
+          if (!upd.updated) return { kind: "none" };
+          if (breaksSealedBag) await cancelPackageShipmentAndStickerTx(tx, pkg, now);
 
           const splitPkgId = newPackageId();
           const splitPkg: OrderPackageDoc = {
-            ...pkg,
-            _id: splitPkgId,
-            orderIds: [ord._id],
-            externalOrderIds: [extId],
-            itemsSnapshot: detachedItems,
-            totalMin: detachedMin,
-            status: isPreMake ? "cancelled_full" : "cancelled_made",
-            queueSeq: undefined,
-            stallPromptedAt: undefined,
-            version: 1,
-            updatedAt: now,
+            ...pkg, _id: splitPkgId, orderIds: [ord._id], externalOrderIds: [extId], itemsSnapshot: detachedItems,
+            totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made",
+            bagQrCode: undefined, queueSeq: undefined, stallPromptedAt: undefined, version: 1, updatedAt: now,
           };
           await tx.insert(COLLECTIONS.ORDER_PACKAGES, splitPkg);
-          await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-            ...idx,
-            packageId: splitPkgId,
-          });
-          await tx.atomicUpdate<OrderDoc>(
-            COLLECTIONS.ORDERS,
-            ord._id,
-            () => true,
-            (cur) => ({ ...cur, status: "refunded", updatedAt: now }),
-          );
-
-          if (isPreMake) {
-            return { kind: "pre" };
-          }
-          if (pkg.assignedWeaverId) {
-            await registerCancelledPackageToWeaverStock(tx, splitPkg, now);
-          }
-          return { kind: "post" };
+          await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkgId });
+          await markOrderRefundedTx(tx, ord, now);
+          if (!isPreMake && pkg.assignedWeaverId) await registerCancelledPackageToWeaverStock(tx, splitPkg, now);
+          return { kind: isPreMake ? "pre" : "post" };
         }
+
+        const targetStatus = isPreMake ? "cancelled_full" : "cancelled_made";
+        const pkgPatch = isPreMake ? { assignedWeaverId: undefined } : { queueSeq: undefined, stallPromptedAt: undefined };
+        if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, pkgPatch, now)).moved) return { kind: "none" };
 
         if (isPreMake) {
-          const tr = await transitionStatus(
-            tx,
-            COLLECTIONS.ORDER_PACKAGES,
-            pkg._id,
-            ORDER_PACKAGE_STATUS_SPEC,
-            pkg.status,
-            "cancelled_full",
-            pkg.version,
-            () => ({ assignedWeaverId: undefined }),
-            now,
-          );
-          if (!tr.moved) return { kind: "none" };
-
-          if (pkg.status === "offered" && pkg.attemptCount > 0) {
-            const offId = dispatchOfferId(pkg._id, pkg.attemptCount);
-            const off = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offId);
-            if (off && off.status === "pending") {
-              await transitionStatus(
-                tx,
-                COLLECTIONS.DISPATCH_OFFERS,
-                off._id,
-                DISPATCH_OFFER_STATUS_SPEC,
-                "pending",
-                "cancelled",
-                off.version,
-                () => ({ respondedAt: now }),
-                now,
-              );
-            }
+          if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) {
+            await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
           }
-          if (ord) {
-            await tx.atomicUpdate<OrderDoc>(
-              COLLECTIONS.ORDERS,
-              ord._id,
-              () => true,
-              (cur) => ({ ...cur, status: "refunded", updatedAt: now }),
-            );
+        } else {
+          await cancelPackageShipmentAndStickerTx(tx, pkg, now);
+          if (pkg.status === "photo_review" && preOpenRevIds.length > 0) {
+            await closeOpenQcReviewsTx(tx, preOpenRevIds, { decidedBy: "system_douyin_refund", rejectReason: "抖店退单取消", nowUtcMs: now });
           }
-          return { kind: "pre" };
+          if (pkg.assignedWeaverId) await registerCancelledPackageToWeaverStock(tx, pkg, now);
         }
-
-        const weaverId = pkg.assignedWeaverId;
-        const tr = await transitionStatus(
-          tx,
-          COLLECTIONS.ORDER_PACKAGES,
-          pkg._id,
-          ORDER_PACKAGE_STATUS_SPEC,
-          pkg.status,
-          "cancelled_made",
-          pkg.version,
-          () => ({ queueSeq: undefined, stallPromptedAt: undefined }),
-          now,
-        );
-        if (!tr.moved) return { kind: "none" };
-
-        if (ord) {
-          await tx.atomicUpdate<OrderDoc>(
-            COLLECTIONS.ORDERS,
-            ord._id,
-            () => true,
-            (cur) => ({ ...cur, status: "refunded", updatedAt: now }),
-          );
-        }
-        if (weaverId) {
-          await registerCancelledPackageToWeaverStock(tx, pkg, now);
-        }
-        return { kind: "post", compactWeaverId: weaverId };
+        await markOrderRefundedTx(tx, ord, now);
+        return { kind: isPreMake ? "pre" : "post", compactWeaverId: isPreMake ? undefined : pkg.assignedWeaverId };
       },
     );
 
-    if (refundOutcome.kind === "pre") {
-      cancelledPreMake++;
-    } else if (refundOutcome.kind === "post") {
+    if (refundOutcome.kind === "pre") cancelledPreMake++;
+    else if (refundOutcome.kind === "early_choice") earlyRefundChoiceQueued++;
+    else if (refundOutcome.kind === "post") {
       cancelledInMake++;
-      if (refundOutcome.compactWeaverId) {
-        await compactWeaverQueue(db, refundOutcome.compactWeaverId, now);
-      }
+      if (refundOutcome.compactWeaverId) await compactWeaverQueue(db, refundOutcome.compactWeaverId, now);
+    } else if (refundOutcome.kind === "needs_admin") {
+      needsAdminRefundExternalIds.push(extId);
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_dy_postship_ref_${extId}`, userId: refundOutcome.weaverId ?? "admin", role: "weaver", type: "after_sale",
+        relatedId: refundOutcome.pkgId ?? extId, nowUtcMs: now,
+        content: `抖店已发/已签收订单退单预警（订单 ${extId}，包裹 ${refundOutcome.pkgId ?? "未知"} 当前状态 ${refundOutcome.pkgStatus ?? "未知"}，请运营跟进退货站点或售后处理）`,
+      });
     }
   }
 
   const refundedExtIds = new Set(refundRows.map((r) => r.externalOrderId.trim()));
+  const logisticsPkgIds = params.orderRows
+    .map((r) => {
+      const idx = existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()));
+      return idx && (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) ? idx.packageId : undefined;
+    })
+    .filter((id): id is string => Boolean(id));
+  const logisticsPkgCache = logisticsPkgIds.length > 0
+    ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, logisticsPkgIds)
+    : new Map<string, OrderPackageDoc>();
 
-  // Preload packages for existing order rows that actually carry logistics/signoff updates (eliminates N+1 db.get)
-  const logisticsPkgIds: string[] = [];
-  for (const r of params.orderRows) {
-    const extId = r.externalOrderId.trim();
-    const existingIdx = existingIdxMap.get(externalOrderIndexId("douyin_online", extId));
-    if (existingIdx && (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs)) {
-      logisticsPkgIds.push(existingIdx.packageId);
-    }
-  }
-  const logisticsPkgCache =
-    logisticsPkgIds.length > 0
-      ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, logisticsPkgIds)
-      : new Map<string, OrderPackageDoc>();
-
-  // Step 2: Import new orders & update logistics on existing orders
   for (const r of params.orderRows) {
     const extId = r.externalOrderId.trim();
     const idxKey = externalOrderIndexId("douyin_online", extId);
@@ -838,240 +590,122 @@ export async function commitDouyinImport(
 
     if (existingIdx) {
       if (safeTrimStr(r.trackingNo) || r.pickedUpAtMs || r.signedAtMs) {
-        const logRes = await applyDouyinPackageLogistics(db, {
-          packageId: existingIdx.packageId,
-          trackingNo: r.trackingNo,
-          pickedUpAtMs: r.pickedUpAtMs,
-          signedAtMs: r.signedAtMs,
-          anomalyTypes: r.anomalyTypes,
-          shippingCostFen: r.shippingCostFen,
-          nowUtcMs: now,
-          pkgHint: logisticsPkgCache.get(existingIdx.packageId),
-        });
-        if (logRes.latestPkg) logisticsPkgCache.set(existingIdx.packageId, logRes.latestPkg);
-        if (logRes.pickupScheduledMoved) pickupScheduledUpdated++;
-        if (logRes.shippedMoved) shippedUpdated++;
-        if (logRes.signedMoved) signedUpdated++;
+        await syncDouyinPackageLogistics(db, logisticsPkgCache, existingIdx.packageId, r, now, logCounts);
       }
       continue;
     }
 
-    // Atomic claim-first import per new externalOrderId so concurrent CSV commits NEVER build duplicate packages!
     const style = styleMap.get(r.skuCode.trim())!;
     const isAlreadyRefunded = refundedExtIds.has(extId);
     const itemMin = style.standardMin * r.qty;
-    const snapItem: PackageItemSnapshot = {
-      skuCode: style._id,
-      skuName: style.name,
-      qty: r.qty,
-      standardMin: style.standardMin,
-      yarnBomSnapshot: style.yarnBom.map((b) => ({
-        yarnCode: b.yarnCode,
-        consumedG: Math.ceil((b.netWeightG * (10000 + style.wasteRateBp)) / 10000),
-      })),
-      materialCostFen: style.materialCostFen,
-      craftFeeFen: style.craftFeeFen,
-      yarnPoolAccrualFen: style.yarnPoolAccrualFen,
-      weaverShipShareFen: style.weaverShipShareFen,
-      saleType: "made_to_order",
-    };
+    const snapItem = buildPackageItemSnapshot(style, r.qty, "made_to_order");
     const mergeKey = buildCustomerMergeKey(r);
-    const rowShopId = r.doudianShopId?.trim() || params.doudianShopId?.trim() || undefined;
+    const rowShopId = normalizeDoudianShopId(r.doudianShopId?.trim() || params.doudianShopId?.trim());
     const rowEntityId = params.legalEntityId?.trim() || undefined;
+    const cleanBuyerNote = safeTrimStr(r.buyerNote) || undefined;
+    const cleanRiskTags = Array.isArray(r.doudianRiskTags) ? [...new Set(r.doudianRiskTags.map((t) => safeTrimStr(t)).filter(Boolean))] : undefined;
+    const preAction = classifyDoudianPreDispatchAction({ buyerNote: cleanBuyerNote, doudianRiskTags: cleanRiskTags });
+    const promisedDeadline = isValidEpochMs(r.promisedShipDeadlineAt) ? r.promisedShipDeadlineAt : undefined;
+    const effectiveDispatchableAt = preAction === "defer_dispatch" ? Math.max(params.dispatchableAtMs, now + 24 * HOUR_MS) : params.dispatchableAtMs;
+    const regionProtectUntilAt =
+      preAction === "dispatch_now" && !isUrgentBreakRegionProtect({ promisedShipDeadlineAt: promisedDeadline, doudianRiskTags: cleanRiskTags }, now)
+        ? now + REGION_PROTECT_WINDOW_MS
+        : undefined;
 
-    // Resolve merge candidates from the preloaded & incrementally maintained Map (0 extra findWhere per row!)
-    const mergeCandidateIds: string[] = [];
-    if (!isAlreadyRefunded) {
-      const bucket = confirmingByMergeKey.get(mergeKey);
-      if (bucket) {
-        for (const p of bucket) {
-          if (
-            p.status === "confirming" &&
-            now < p.dispatchableAt &&
-            p.totalMin + itemMin <= maxMin &&
-            (p.doudianShopId ?? undefined) === rowShopId &&
-            (p.legalEntityId ?? undefined) === rowEntityId
-          ) {
-            mergeCandidateIds.push(p._id);
-          }
-        }
-      }
-    }
+    const mergeCandidateIds = isAlreadyRefunded || preAction !== "dispatch_now"
+      ? []
+      : (confirmingByMergeKey.get(mergeKey) ?? [])
+          .filter((p) => canMergeIntoConfirming(p, now, itemMin, maxMin, rowShopId, rowEntityId))
+          .map((p) => p._id);
 
     const rowResult = await db.transaction(
-      async (
-        tx,
-      ): Promise<{
-        outcome: "skipped" | "cancelled_pre" | "merged" | "created";
-        idxDoc?: ExternalOrderIndexDoc;
-        pkgDoc?: OrderPackageDoc;
-      }> => {
-        // 1. Claim deterministic externalOrderIndex FIRST inside transaction (single-doc only!)
+      async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc }> => {
+        const existingTxIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey);
+        if (existingTxIdx) return { outcome: "skipped", idxDoc: existingTxIdx };
+
         const ordId = newOrderId();
-        const idxClaim = await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-          _id: idxKey,
-          orderId: ordId,
-          packageId: "",
-          createdAt: now,
-        });
-        if (!idxClaim.inserted) {
+        if (!(await tx.insert<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: idxKey, orderId: ordId, packageId: "", createdAt: now })).inserted) {
           return { outcome: "skipped" };
         }
+        await tx.insert<OrderDoc>(COLLECTIONS.ORDERS, {
+          _id: ordId, channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}),
+          doudianShopId: rowShopId, externalOrderId: extId, skuCode: style._id, qty: r.qty,
+          totalPaidFen: asNonNegativeFen(r.paidFen) as Fen, buyerShipFeeFen: ZERO_FEN,
+          status: isAlreadyRefunded ? "refunded" : "paid", paidAt: now, createdAt: now, updatedAt: now,
+        });
 
-        const orderDoc: OrderDoc = {
-          _id: ordId,
-          channel: "douyin_online",
-          ...(rowEntityId ? { legalEntityId: rowEntityId } : {}),
-          ...(rowShopId ? { doudianShopId: rowShopId } : {}),
-          externalOrderId: extId,
-          skuCode: style._id,
-          qty: r.qty,
-          totalPaidFen: asNonNegativeFen(r.paidFen) as Fen,
-          buyerShipFeeFen: ZERO_FEN,
-          status: isAlreadyRefunded ? "refunded" : "paid",
-          paidAt: now,
-          createdAt: now,
-          updatedAt: now,
-        };
-        await tx.insert(COLLECTIONS.ORDERS, orderDoc);
-
-        if (isAlreadyRefunded) {
-          const pkgId = newPackageId();
-          const cancelledPkg: OrderPackageDoc = {
-            _id: pkgId,
-            channel: "douyin_online",
-            ...(rowEntityId ? { legalEntityId: rowEntityId } : {}),
-            ...(rowShopId ? { doudianShopId: rowShopId } : {}),
-            poolTarget: "live",
-            orderIds: [ordId],
-            externalOrderIds: [extId],
-            buyerProvince: safeTrimStr(r.province),
-            buyerCity: safeTrimStr(r.city),
-            mergeKey,
-            itemsSnapshot: [snapItem],
-            totalMin: itemMin,
-            status: "cancelled_full",
-            isReadyStockReuse: false,
-            attemptCount: 0,
-            reviewMode: "required",
-            dispatchableAt: params.dispatchableAtMs,
-            dueAt: now + 14 * DAY_MS,
-            version: 1,
-            updatedAt: now,
-          };
-          await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, cancelledPkg);
-          const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId: pkgId, createdAt: now };
+        const linkIdx = async (packageId: string): Promise<ExternalOrderIndexDoc> => {
+          const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId, createdAt: now };
           await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc);
-          return { outcome: "cancelled_pre", idxDoc };
-        }
+          return idxDoc;
+        };
+        const insertFreshPkg = async (status: "cancelled_full" | "confirming" | "manual_hold") => {
+          const pkgDoc: OrderPackageDoc = {
+            _id: newPackageId(), channel: "douyin_online", ...(rowEntityId ? { legalEntityId: rowEntityId } : {}),
+            doudianShopId: rowShopId, poolTarget: "live", orderIds: [ordId], externalOrderIds: [extId],
+            buyerProvince: safeTrimStr(r.province), buyerCity: safeTrimStr(r.city), mergeKey,
+            itemsSnapshot: [snapItem], totalMin: itemMin, status, isReadyStockReuse: false, attemptCount: 0,
+            reviewMode: "required", dispatchableAt: effectiveDispatchableAt,
+            ...(promisedDeadline ? { promisedShipDeadlineAt: promisedDeadline } : {}),
+            ...(cleanRiskTags?.length ? { doudianRiskTags: cleanRiskTags } : {}),
+            ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}),
+            ...(regionProtectUntilAt ? { regionProtectUntilAt } : {}),
+            dueAt: promisedDeadline ?? (now + 14 * DAY_MS), version: 1, updatedAt: now,
+          };
+          await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgDoc);
+          return { idxDoc: await linkIdx(pkgDoc._id), pkgDoc };
+        };
 
-        // Try single-doc CAS merge into pre-fetched confirming package candidate
+        if (isAlreadyRefunded) return { outcome: "cancelled_pre", idxDoc: (await insertFreshPkg("cancelled_full")).idxDoc };
+        if (preAction === "hold_for_review") return { outcome: "held_risk", ...(await insertFreshPkg("manual_hold")) };
+
         for (const candidateId of mergeCandidateIds) {
           const upd = await tx.atomicUpdate<OrderPackageDoc>(
-            COLLECTIONS.ORDER_PACKAGES,
-            candidateId,
-            (cur) =>
-              cur.status === "confirming" &&
-              now < cur.dispatchableAt &&
-              cur.totalMin + itemMin <= maxMin &&
-              (cur.doudianShopId ?? undefined) === rowShopId &&
-              (cur.legalEntityId ?? undefined) === rowEntityId,
+            COLLECTIONS.ORDER_PACKAGES, candidateId,
+            (cur) => canMergeIntoConfirming(cur, now, itemMin, maxMin, rowShopId, rowEntityId),
             (cur) => ({
-              ...cur,
-              orderIds: [...cur.orderIds, ordId],
-              externalOrderIds: [...cur.externalOrderIds, extId],
-              itemsSnapshot: [...cur.itemsSnapshot, snapItem],
-              totalMin: cur.totalMin + itemMin,
-              version: cur.version + 1,
-              updatedAt: now,
+              ...cur, orderIds: [...cur.orderIds, ordId], externalOrderIds: [...cur.externalOrderIds, extId],
+              itemsSnapshot: [...cur.itemsSnapshot, snapItem], totalMin: cur.totalMin + itemMin,
+              ...(promisedDeadline && (!cur.promisedShipDeadlineAt || promisedDeadline < cur.promisedShipDeadlineAt)
+                ? { promisedShipDeadlineAt: promisedDeadline, dueAt: promisedDeadline }
+                : {}),
+              version: cur.version + 1, updatedAt: now,
             }),
           );
-          if (upd.updated && upd.doc) {
-            const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId: candidateId, createdAt: now };
-            await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc);
-            return { outcome: "merged", idxDoc, pkgDoc: upd.doc };
-          }
+          if (upd.updated && upd.doc) return { outcome: "merged", idxDoc: await linkIdx(candidateId), pkgDoc: upd.doc };
         }
-
-        // Otherwise create a fresh confirming package
-        const pkgId = newPackageId();
-        const createdPkg: OrderPackageDoc = {
-          _id: pkgId,
-          channel: "douyin_online",
-          ...(rowEntityId ? { legalEntityId: rowEntityId } : {}),
-          ...(rowShopId ? { doudianShopId: rowShopId } : {}),
-          poolTarget: "live",
-          orderIds: [ordId],
-          externalOrderIds: [extId],
-          buyerProvince: safeTrimStr(r.province),
-          buyerCity: safeTrimStr(r.city),
-          mergeKey,
-          itemsSnapshot: [snapItem],
-          totalMin: itemMin,
-          status: "confirming",
-          isReadyStockReuse: false,
-          attemptCount: 0,
-          reviewMode: "required",
-          dispatchableAt: params.dispatchableAtMs,
-          dueAt: now + 14 * DAY_MS,
-          version: 1,
-          updatedAt: now,
-        };
-        await tx.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, createdPkg);
-        const idxDoc: ExternalOrderIndexDoc = { _id: idxKey, orderId: ordId, packageId: pkgId, createdAt: now };
-        await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxDoc);
-        return { outcome: "created", idxDoc, pkgDoc: createdPkg };
+        return { outcome: "created", ...(await insertFreshPkg("confirming")) };
       },
     );
 
-    if (rowResult.idxDoc) {
-      existingIdxMap.set(idxKey, rowResult.idxDoc);
-    }
-    if (rowResult.pkgDoc) {
-      let bucket = confirmingByMergeKey.get(mergeKey);
-      if (!bucket) {
-        bucket = [];
-        confirmingByMergeKey.set(mergeKey, bucket);
-      }
-      const existingPos = bucket.findIndex((p) => p._id === rowResult.pkgDoc!._id);
-      if (existingPos >= 0) bucket[existingPos] = rowResult.pkgDoc;
+    if (rowResult.idxDoc) existingIdxMap.set(idxKey, rowResult.idxDoc);
+    if (rowResult.pkgDoc && rowResult.pkgDoc.status === "confirming") {
+      const bucket = confirmingByMergeKey.get(mergeKey) ?? confirmingByMergeKey.set(mergeKey, []).get(mergeKey)!;
+      const pos = bucket.findIndex((p) => p._id === rowResult.pkgDoc!._id);
+      if (pos >= 0) bucket[pos] = rowResult.pkgDoc;
       else bucket.push(rowResult.pkgDoc);
     }
-
     if (rowResult.outcome === "cancelled_pre") cancelledPreMake++;
     else if (rowResult.outcome === "merged") mergedOrders++;
     else if (rowResult.outcome === "created") createdPackages++;
+    else if (rowResult.outcome === "held_risk" && rowResult.pkgDoc) {
+      createdPackages++;
+      heldForRiskReview++;
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_dy_prehold_${extId}`, userId: "admin", role: "weaver", type: "order_issue",
+        relatedId: rowResult.pkgDoc._id, nowUtcMs: now,
+        content: `抖店新单前置风控挂起（订单 ${extId}）：${cleanBuyerNote ? `买家留言「${cleanBuyerNote}」` : ""}${cleanRiskTags?.length ? ` 标签：${cleanRiskTags.join("/")}` : ""}，请客服核实后再放行派单`,
+      });
+    }
   }
 
   return {
-    createdPackages,
-    mergedOrders,
-    cancelledPreMake,
-    cancelledInMake,
-    pickupScheduledUpdated,
-    shippedUpdated,
-    signedUpdated,
+    createdPackages, mergedOrders, cancelledPreMake, cancelledInMake, earlyRefundChoiceQueued,
+    heldForRiskReview, ...logCounts, needsAdminRefundExternalIds,
   };
 }
 
-export interface DouyinLogisticsCsvRow {
-  externalOrderId: string;
-  trackingNo?: string;
-  carrierCode?: string;
-  /** Real courier pickup timestamp (`包裹中心` column `揽件时间`). Required to transition `ready_to_ship -> shipped`. */
-  pickedUpAtMs?: number;
-  /** Real delivery signoff timestamp (`包裹中心` column `签收时间`). */
-  signedAtMs?: number;
-  /** Deduplicated anomaly alert tags from `包裹中心` (e.g. `即将揽收超时`, `即将发运超时`). */
-  anomalyTypes?: string[];
-  /** Optional reconciled total freight cost in Fen (pre-deducted + next-day weight diff). */
-  shippingCostFen?: number;
-}
-
-/**
- * Deduplicates `包裹中心导出-*.xlsx` rows where one parcel with multiple anomalies explodes into
- * multiple rows with identical `(externalOrderId, trackingNo)` (2026-12-06 live probe finding).
- */
+/** Deduplicates `包裹中心` rows where multi-anomaly parcels explode into duplicate `(externalOrderId, trackingNo)` rows. */
 export function deduplicateDouyinLogisticsRows(
   rows: readonly DouyinLogisticsCsvRow[],
 ): { rows: DouyinLogisticsCsvRow[]; mergedDuplicatesCount: number } {
@@ -1081,382 +715,521 @@ export function deduplicateDouyinLogisticsRows(
   for (const raw of rows) {
     const extId = safeTrimStr(raw.externalOrderId);
     const track = safeTrimStr(raw.trackingNo);
+    const carrier = safeTrimStr(raw.carrierCode);
+    const courierName = safeTrimStr(raw.courierName);
+    const courierPhone = safeTrimStr(raw.courierPhone);
+    const stationPhone = safeTrimStr(raw.stationPhone);
     const key = `${extId}::${track}`;
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, {
-        externalOrderId: extId,
-        ...(track ? { trackingNo: track } : {}),
-        ...(safeTrimStr(raw.carrierCode) ? { carrierCode: safeTrimStr(raw.carrierCode) } : {}),
+        externalOrderId: extId, ...(track ? { trackingNo: track } : {}), ...(carrier ? { carrierCode: carrier } : {}),
+        ...(courierName ? { courierName } : {}), ...(courierPhone ? { courierPhone } : {}), ...(stationPhone ? { stationPhone } : {}),
         ...(raw.pickedUpAtMs !== undefined ? { pickedUpAtMs: raw.pickedUpAtMs } : {}),
         ...(raw.signedAtMs !== undefined ? { signedAtMs: raw.signedAtMs } : {}),
         ...(raw.anomalyTypes?.length ? { anomalyTypes: mergeAnomalyTypes(undefined, raw.anomalyTypes) } : {}),
         ...(raw.shippingCostFen !== undefined ? { shippingCostFen: raw.shippingCostFen } : {}),
       });
-    } else {
-      mergedDuplicatesCount++;
-      existing.carrierCode = existing.carrierCode || safeTrimStr(raw.carrierCode) || undefined;
-      if (raw.pickedUpAtMs !== undefined) {
-        existing.pickedUpAtMs =
-          existing.pickedUpAtMs !== undefined ? Math.min(existing.pickedUpAtMs, raw.pickedUpAtMs) : raw.pickedUpAtMs;
-      }
-      if (raw.signedAtMs !== undefined) {
-        existing.signedAtMs =
-          existing.signedAtMs !== undefined ? Math.max(existing.signedAtMs, raw.signedAtMs) : raw.signedAtMs;
-      }
-      const merged = mergeAnomalyTypes(existing.anomalyTypes, raw.anomalyTypes);
-      if (merged) existing.anomalyTypes = merged;
-      if (raw.shippingCostFen !== undefined) {
-        existing.shippingCostFen = raw.shippingCostFen;
-      }
+      continue;
     }
+    mergedDuplicatesCount++;
+    existing.carrierCode = existing.carrierCode || carrier || undefined;
+    existing.courierName = existing.courierName || courierName || undefined;
+    existing.courierPhone = existing.courierPhone || courierPhone || undefined;
+    existing.stationPhone = existing.stationPhone || stationPhone || undefined;
+    if (raw.pickedUpAtMs !== undefined) existing.pickedUpAtMs = existing.pickedUpAtMs !== undefined ? Math.min(existing.pickedUpAtMs, raw.pickedUpAtMs) : raw.pickedUpAtMs;
+    if (raw.signedAtMs !== undefined) existing.signedAtMs = existing.signedAtMs !== undefined ? Math.max(existing.signedAtMs, raw.signedAtMs) : raw.signedAtMs;
+    const merged = mergeAnomalyTypes(existing.anomalyTypes, raw.anomalyTypes);
+    if (merged) existing.anomalyTypes = merged;
+    if (raw.shippingCostFen !== undefined) existing.shippingCostFen = existing.shippingCostFen !== undefined ? Math.max(existing.shippingCostFen, raw.shippingCostFen) : raw.shippingCostFen;
   }
-
   return { rows: [...byKey.values()], mergedDuplicatesCount };
 }
 
-/**
- * Dedicated Douyin `包裹中心` / online-shipping waybill, pickup & signoff back-import (`docs/07` §4.1 & §5.1).
- * Strictly separates:
- *  1) `trackingNo` only -> `shipments.status = 'pickup_scheduled'` (package stays `ready_to_ship`, no premature yarn accrual);
- *  2) non-empty `pickedUpAtMs` (`揽件时间`) -> `ready_to_ship -> shipped` (`speedFactor` updated);
- *  3) non-empty `signedAtMs` (`签收时间`) -> `shipped -> signed` (`+7d` settlement + `orders.status = 'fulfilled'`).
- */
 export async function importDouyinLogisticsCsv(
   db: DbAdapter,
-  params: {
-    rows: readonly DouyinLogisticsCsvRow[];
-    nowUtcMs?: number;
-  },
-): Promise<{
-  pickupScheduledUpdated: number;
-  shippedUpdated: number;
-  signedUpdated: number;
-  mergedDuplicatesCount: number;
-  notFoundIds: string[];
-}> {
-  if (!Array.isArray(params.rows)) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "物流回导表 rows 必须为数组");
-  }
-  if (params.rows.length > MAX_CSV_BATCH_ROWS) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `单次物流回导行数不得超过 ${MAX_CSV_BATCH_ROWS} 行`);
-  }
-
+  params: { rows: readonly DouyinLogisticsCsvRow[]; nowUtcMs?: number },
+): Promise<{ pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; mergedDuplicatesCount: number; notFoundIds: string[] }> {
+  assertBatchArray(params.rows, "物流回导表 rows", "物流回导");
   const now = params.nowUtcMs ?? Date.now();
   const blockingErrors: string[] = [];
 
   for (let i = 0; i < params.rows.length; i++) {
     const r = params.rows[i];
-    if (!isPlainRowObject(r)) {
-      blockingErrors.push(`物流回导表第 ${i + 1} 行格式非法`);
-      continue;
-    }
-    const extId = safeTrimStr(r.externalOrderId);
-    if (!extId || SCIENTIFIC_NOTATION_RE.test(extId) || /e\+/i.test(extId)) {
-      blockingErrors.push(`物流回导表第 ${i + 1} 行订单号疑似科学计数法或为空：${String(r.externalOrderId ?? "")}`);
-    }
-    if (
-      r.pickedUpAtMs !== undefined &&
-      (typeof r.pickedUpAtMs !== "number" || !Number.isSafeInteger(r.pickedUpAtMs) || r.pickedUpAtMs <= 0)
-    ) {
-      blockingErrors.push(`物流回导表第 ${i + 1} 行揽件时间戳非法：${String(r.pickedUpAtMs)}`);
-    }
-    if (
-      r.signedAtMs !== undefined &&
-      (typeof r.signedAtMs !== "number" || !Number.isSafeInteger(r.signedAtMs) || r.signedAtMs <= 0)
-    ) {
-      blockingErrors.push(`物流回导表第 ${i + 1} 行签收时间戳非法：${String(r.signedAtMs)}`);
-    }
-    if (
-      r.shippingCostFen !== undefined &&
-      (typeof r.shippingCostFen !== "number" || !Number.isSafeInteger(r.shippingCostFen) || r.shippingCostFen < 0)
-    ) {
-      blockingErrors.push(`物流回导表第 ${i + 1} 行运费金额非法：${String(r.shippingCostFen)}`);
+    const label = `物流回导表第 ${i + 1} 行`;
+    if (!isPlainRowObject(r)) { blockingErrors.push(`${label}格式非法`); continue; }
+    if (isInvalidExtId(safeTrimStr(r.externalOrderId))) blockingErrors.push(`${label}订单号疑似科学计数法或为空：${String(r.externalOrderId ?? "")}`);
+    validateLogisticsTimestamps(r, label, blockingErrors, false);
+    if (r.shippingCostFen !== undefined && (typeof r.shippingCostFen !== "number" || !Number.isSafeInteger(r.shippingCostFen) || r.shippingCostFen < 0)) {
+      blockingErrors.push(`${label}运费金额非法：${String(r.shippingCostFen)}`);
     }
   }
-  if (blockingErrors.length > 0) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, blockingErrors.join("；"), { errors: blockingErrors });
-  }
-
-  if (params.rows.length === 0) {
-    return {
-      pickupScheduledUpdated: 0,
-      shippedUpdated: 0,
-      signedUpdated: 0,
-      mergedDuplicatesCount: 0,
-      notFoundIds: [],
-    };
-  }
+  if (blockingErrors.length > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, blockingErrors.join("；"), { errors: blockingErrors });
+  if (params.rows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [] };
 
   const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(params.rows);
+  const idxMap = await getManyByIds<ExternalOrderIndexDoc>(
+    db, COLLECTIONS.EXTERNAL_ORDER_INDEX, dedupedRows.map((r) => externalOrderIndexId("douyin_online", r.externalOrderId)),
+  );
+  const pkgCache = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, [...idxMap.values()].map((idx) => idx.packageId));
 
-  // Batch-preload all ExternalOrderIndex docs and then all referenced OrderPackage docs
-  const idxKeys = dedupedRows.map((r) => externalOrderIndexId("douyin_online", r.externalOrderId));
-  const idxMap = await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKeys);
-  const pkgIds = [...idxMap.values()].map((idx) => idx.packageId);
-  const pkgCache = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, pkgIds);
-
-  let pickupScheduledUpdated = 0;
-  let shippedUpdated = 0;
-  let signedUpdated = 0;
+  const counts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };
   const notFoundIds: string[] = [];
-
   for (const r of dedupedRows) {
-    const extId = r.externalOrderId;
-    const idx = idxMap.get(externalOrderIndexId("douyin_online", extId));
-    if (!idx) {
-      notFoundIds.push(extId);
-      continue;
-    }
-
-    const pkgHint = pkgCache.get(idx.packageId);
-    if (!pkgHint) {
-      notFoundIds.push(extId);
-      continue;
-    }
-
-    const res = await applyDouyinPackageLogistics(db, {
-      packageId: idx.packageId,
-      trackingNo: r.trackingNo,
-      carrierCode: r.carrierCode,
-      pickedUpAtMs: r.pickedUpAtMs,
-      signedAtMs: r.signedAtMs,
-      anomalyTypes: r.anomalyTypes,
-      shippingCostFen: r.shippingCostFen,
-      nowUtcMs: now,
-      pkgHint,
-    });
-    if (res.latestPkg) pkgCache.set(idx.packageId, res.latestPkg);
-    if (res.pickupScheduledMoved) pickupScheduledUpdated++;
-    if (res.shippedMoved) shippedUpdated++;
-    if (res.signedMoved) signedUpdated++;
+    const idx = idxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId));
+    if (!idx || !pkgCache.has(idx.packageId)) { notFoundIds.push(r.externalOrderId); continue; }
+    await syncDouyinPackageLogistics(db, pkgCache, idx.packageId, r, now, counts);
   }
-
-  return {
-    pickupScheduledUpdated,
-    shippedUpdated,
-    signedUpdated,
-    mergedDuplicatesCount,
-    notFoundIds,
-  };
+  return { ...counts, mergedDuplicatesCount, notFoundIds };
 }
 
-export interface DouyinShippingBillInputRow {
-  trackingNo: string;
-  totalCostFen: number;
-}
-
-/**
- * Reconciles summed Doudian online-shipping freight bills (`配送费（预扣）` + next-day weight diff `配送费`)
- * grouped by `trackingNo` onto `SHIPMENTS.shippingCostFen` (`docs/02` §2 & `docs/06` §1.6 P0-3).
- */
+/** Idempotently reconciles Doudian online-shipping freight bills (`reconciledBillKeys`) onto `SHIPMENTS.shippingCostFen`. */
 export async function reconcileDouyinShippingBills(
   db: DbAdapter,
-  params: {
-    bills: readonly DouyinShippingBillInputRow[];
-    nowUtcMs?: number;
-  },
-): Promise<{ updatedCount: number; notFoundTrackingNos: string[] }> {
-  if (!Array.isArray(params.bills)) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "运费账单 bills 必须为数组");
-  }
+  params: { bills: readonly DouyinShippingBillInputRow[]; nowUtcMs?: number },
+): Promise<{ updatedCount: number; notFoundTrackingNos: string[]; casConflictTrackingNos: string[] }> {
+  assertBatchArray(params.bills, "运费账单 bills", "运费账单");
   const now = params.nowUtcMs ?? Date.now();
-  const summed = new Map<string, number>();
+
+  const billItemsByTrack = new Map<string, Array<{ key: string; costFen: number }>>();
+  const amtOccByTrack = new Map<string, Map<number, number>>();
+  const batchRunningSum = new Map<string, number>();
+
   for (let i = 0; i < params.bills.length; i++) {
     const row = params.bills[i];
-    if (!isPlainRowObject(row)) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行格式非法`);
-    }
+    if (!isPlainRowObject(row)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行格式非法`);
     const trackingNo = safeTrimStr(row.trackingNo);
-    if (!trackingNo) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行运单号不能为空`);
-    }
+    if (!trackingNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行运单号不能为空`);
     if (typeof row.totalCostFen !== "number" || !Number.isSafeInteger(row.totalCostFen) || row.totalCostFen < 0) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单第 ${i + 1} 行金额非法：${String(row.totalCostFen)}`);
     }
-    summed.set(trackingNo, (summed.get(trackingNo) ?? 0) + row.totalCostFen);
-  }
-  if (summed.size === 0) return { updatedCount: 0, notFoundTrackingNos: [] };
+    const nextRun = (batchRunningSum.get(trackingNo) ?? 0) + row.totalCostFen;
+    if (!Number.isSafeInteger(nextRun)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计金额溢出`);
+    batchRunningSum.set(trackingNo, nextRun);
 
-  const trackingList = [...summed.keys()];
-  const matchedShips = await findWhereChunked<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, "trackingNo", trackingList);
-  const shipByTrack = new Map<string, ShipmentDoc[]>();
-  for (const s of matchedShips) {
-    if (!s.trackingNo) continue;
-    const list = shipByTrack.get(s.trackingNo) ?? [];
-    list.push(s);
-    shipByTrack.set(s.trackingNo, list);
+    let billKey = safeTrimStr(row.billKey);
+    if (!billKey) {
+      const occMap = amtOccByTrack.get(trackingNo) ?? amtOccByTrack.set(trackingNo, new Map()).get(trackingNo)!;
+      const occ = (occMap.get(row.totalCostFen) ?? 0) + 1;
+      occMap.set(row.totalCostFen, occ);
+      billKey = `amt:${row.totalCostFen}#${occ}`;
+    }
+    (billItemsByTrack.get(trackingNo) ?? billItemsByTrack.set(trackingNo, []).get(trackingNo)!).push({ key: billKey, costFen: row.totalCostFen });
   }
+  if (billItemsByTrack.size === 0) return { updatedCount: 0, notFoundTrackingNos: [], casConflictTrackingNos: [] };
+
+  const matchedShips = await findWhereChunked<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, "trackingNo", [...billItemsByTrack.keys()], { fulfillMode: "douyin_online" });
+  const shipByTrack = new Map<string, ShipmentDoc[]>();
+  for (const s of matchedShips) if (s.trackingNo) (shipByTrack.get(s.trackingNo) ?? shipByTrack.set(s.trackingNo, []).get(s.trackingNo)!).push(s);
 
   let updatedCount = 0;
   const notFoundTrackingNos: string[] = [];
-  for (const [trackingNo, totalFen] of summed.entries()) {
+  const casConflictTrackingNos: string[] = [];
+
+  await runBounded([...billItemsByTrack.entries()], BILL_RECONCILE_CONCURRENCY, async ([trackingNo, billItems]) => {
     const ships = shipByTrack.get(trackingNo);
-    if (!ships || ships.length === 0) {
-      notFoundTrackingNos.push(trackingNo);
-      continue;
-    }
-    const costFen = asNonNegativeFen(totalFen);
+    if (!ships?.length) { notFoundTrackingNos.push(trackingNo); return; }
     for (const s of ships) {
-      const upd = await db.atomicUpdate<ShipmentDoc>(
-        COLLECTIONS.SHIPMENTS,
-        s._id,
-        (cur) => cur.version === s.version,
-        (cur) => ({ ...cur, shippingCostFen: costFen, version: cur.version + 1, updatedAt: now }),
-      );
+      const existingKeys = new Set(s.reconciledBillKeys ?? []);
+      const newKeys: string[] = [];
+      let addedFen = 0;
+      for (const item of billItems) {
+        if (existingKeys.has(item.key)) continue;
+        existingKeys.add(item.key);
+        newKeys.push(item.key);
+        addedFen += item.costFen;
+        if (!Number.isSafeInteger(addedFen)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 增量金额溢出`);
+      }
+      if (newKeys.length === 0) continue;
+
+      const nextTotal = (s.reconciledBillKeys?.length ? s.shippingCostFen ?? 0 : 0) + addedFen;
+      if (!Number.isSafeInteger(nextTotal)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计总运费溢出`);
+
+      const upd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s._id, (cur) => cur.version === s.version, (cur) => ({
+        ...cur, shippingCostFen: asNonNegativeFen(nextTotal),
+        reconciledBillKeys: [...(s.reconciledBillKeys ?? []), ...newKeys], version: cur.version + 1, updatedAt: now,
+      }));
       if (upd.updated) updatedCount++;
+      else casConflictTrackingNos.push(trackingNo);
     }
-  }
-  return { updatedCount, notFoundTrackingNos };
+  });
+  return { updatedCount, notFoundTrackingNos, casConflictTrackingNos };
 }
 
-export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
-
-export interface DoudianDispatchGroup {
-  weaverId: string;
-  weaverNo: string;
-  doudianShopId: string;
-  doudianAddressAlias: string;
-  doudianAddrSyncState: UserDoc["doudianAddrSyncState"] | "pending_sync";
-  packageCount: number;
-  pickupScheduledCount: number;
-  riskLevel: MultiPackageRiskLevel;
-  commaOrderIds: string;
-  packages: Array<{
-    packageId: string;
-    externalOrderIds: string[];
-    bagQrCode?: string;
-    skuSummary: string;
-    buyerCity: string;
-    trackingNo?: string;
-    shipmentStatus?: ShipmentDoc["status"];
-  }>;
-}
-
-/**
- * Builds the weaver-grouped Doudian PC online-shipping dispatch queue (`docs/06` §1.6 P0-1 & `docs/07` §4.1),
- * computing multi-package mislabeling risk badges (`single` / `same_sku` / `mixed_sku` / `collision_high_risk`).
- */
 export async function buildDoudianDispatchQueue(
   db: DbAdapter,
-  params: { shopId?: string } = {},
+  params: { shopId?: string; nowUtcMs?: number; onlyEligibleNow?: boolean } = {},
 ): Promise<DoudianDispatchGroup[]> {
-  const readyPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-    channel: "douyin_online",
-    status: "ready_to_ship",
-  });
-  const filtered = params.shopId
-    ? readyPkgs.filter((p) => !p.doudianShopId || p.doudianShopId === params.shopId)
-    : readyPkgs;
+  const now = params.nowUtcMs ?? Date.now();
+  const readyPkgs = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: "ready_to_ship" });
+  const targetShopId = params.shopId ? normalizeDoudianShopId(params.shopId) : undefined;
+  const filtered = targetShopId ? readyPkgs.filter((p) => normalizeDoudianShopId(p.doudianShopId) === targetShopId) : readyPkgs;
   if (filtered.length === 0) return [];
 
   const weaverIds = [...new Set(filtered.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
-  const shipIds = filtered.map((p) => shipmentId(p._id));
   const [weaverMap, shipMap] = await Promise.all([
     getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds),
-    getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, shipIds),
+    getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, filtered.map((p) => shipmentId(p._id))),
   ]);
 
   const byWeaver = new Map<string, OrderPackageDoc[]>();
   for (const pkg of filtered) {
     const wid = pkg.assignedWeaverId ?? "unassigned";
-    const list = byWeaver.get(wid) ?? [];
-    list.push(pkg);
-    byWeaver.set(wid, list);
+    (byWeaver.get(wid) ?? byWeaver.set(wid, []).get(wid)!).push(pkg);
   }
 
   const groups: DoudianDispatchGroup[] = [];
   for (const [weaverId, pkgs] of byWeaver.entries()) {
     const w = weaverMap.get(weaverId);
     const allExtIds: string[] = [];
+    const unscheduledExtIds: string[] = [];
     const skuSignatures = new Set<string>();
     const citySkuMap = new Map<string, Set<string>>();
     let pickupScheduledCount = 0;
+    let unscheduledPackageCount = 0;
+    let deferredPackageCount = 0;
+    let preferJdUrgentRelay = false;
+    let earliestDeadlineAt: number | undefined;
 
     const pkgRows = pkgs.map((p) => {
       const s = shipMap.get(shipmentId(p._id));
+      const isScheduled = s?.status === "pickup_scheduled" || Boolean(s?.trackingNo);
+      const isDeferred = !isScheduled && typeof s?.dispatchEligibleAt === "number" && s.dispatchEligibleAt > now;
       if (s?.status === "pickup_scheduled" && s.trackingNo) pickupScheduledCount++;
-      for (const eid of p.externalOrderIds) allExtIds.push(eid);
+      if (isDeferred) deferredPackageCount++;
+      if (!isScheduled && (!params.onlyEligibleNow || !isDeferred)) {
+        unscheduledPackageCount++;
+        unscheduledExtIds.push(...p.externalOrderIds);
+        if (s?.preferJdUrgentRelay) preferJdUrgentRelay = true;
+      }
+      if (typeof p.promisedShipDeadlineAt === "number" && (earliestDeadlineAt === undefined || p.promisedShipDeadlineAt < earliestDeadlineAt)) {
+        earliestDeadlineAt = p.promisedShipDeadlineAt;
+      }
+      allExtIds.push(...p.externalOrderIds);
       const sig = p.itemsSnapshot.map((i) => `${i.skuCode}x${i.qty}`).join("+");
       skuSignatures.add(sig);
       const cityKey = `${p.buyerProvince}-${p.buyerCity}`;
-      const citySkus = citySkuMap.get(cityKey) ?? new Set<string>();
-      citySkus.add(sig);
-      citySkuMap.set(cityKey, citySkus);
+      (citySkuMap.get(cityKey) ?? citySkuMap.set(cityKey, new Set()).get(cityKey)!).add(sig);
       return {
-        packageId: p._id,
-        externalOrderIds: p.externalOrderIds,
-        bagQrCode: p.bagQrCode,
-        skuSummary: sig,
-        buyerCity: `${p.buyerProvince}${p.buyerCity}`,
-        trackingNo: s?.trackingNo,
-        shipmentStatus: s?.status,
+        packageId: p._id, externalOrderIds: p.externalOrderIds, bagQrCode: p.bagQrCode, skuSummary: sig,
+        buyerCity: `${p.buyerProvince}${p.buyerCity}`, trackingNo: s?.trackingNo, shipmentStatus: s?.status,
+        ...(s?.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: s.dispatchEligibleAt } : {}),
+        ...(s?.expectedPickupText ? { expectedPickupText: s.expectedPickupText } : {}),
+        ...(s?.preferJdUrgentRelay ? { preferJdUrgentRelay: true } : {}),
+        ...(s?.excludedCarriers?.length ? { excludedCarriers: s.excludedCarriers } : {}),
+        ...(s?.reshipRequestedAt ? { reshipRequestedAt: s.reshipRequestedAt } : {}),
+        ...(p.promisedShipDeadlineAt ? { promisedShipDeadlineAt: p.promisedShipDeadlineAt } : {}),
+        ...(p.buyerNote ? { buyerNote: p.buyerNote } : {}),
+        ...(p.doudianRiskTags?.length ? { doudianRiskTags: p.doudianRiskTags } : {}),
+        ...(s?.courierName ? { courierName: s.courierName } : {}),
+        ...(s?.courierPhone ? { courierPhone: s.courierPhone } : {}),
       };
     });
 
-    let riskLevel: MultiPackageRiskLevel = "single";
-    if (pkgs.length > 1) {
-      const hasSameCityDifferentSku = [...citySkuMap.values()].some((set) => set.size > 1);
-      if (hasSameCityDifferentSku) riskLevel = "collision_high_risk";
-      else if (skuSignatures.size > 1) riskLevel = "mixed_sku";
-      else riskLevel = "same_sku";
-    }
+    if (params.onlyEligibleNow && unscheduledPackageCount === 0) continue;
+
+    const riskLevel: MultiPackageRiskLevel =
+      pkgs.length <= 1 ? "single"
+        : [...citySkuMap.values()].some((set) => set.size > 1) ? "collision_high_risk"
+          : skuSignatures.size > 1 ? "mixed_sku" : "same_sku";
+    const syncState = w?.doudianAddrSyncState ?? "pending_sync";
+    const blockedReason: DoudianDispatchGroup["blockedReason"] =
+      syncState === "dirty_addr_changed" ? "dirty_addr_changed" : syncState !== "synced" ? "not_synced" : undefined;
+    const groupShopId = normalizeDoudianShopId(w?.doudianShopId ?? pkgs[0]?.doudianShopId);
 
     groups.push({
-      weaverId,
-      weaverNo: w?.weaverNo ?? weaverId,
-      doudianShopId: w?.doudianShopId ?? "D1",
-      doudianAddressAlias: w?.doudianAddressAlias ?? `${w?.doudianShopId ?? "D1"}-${w?.weaverNo ?? weaverId}-${w?.realName ?? "织女"}`,
-      doudianAddrSyncState: w?.doudianAddrSyncState ?? "pending_sync",
-      packageCount: pkgs.length,
-      pickupScheduledCount,
-      riskLevel,
-      commaOrderIds: allExtIds.join(","),
-      packages: pkgRows,
+      weaverId, weaverNo: w?.weaverNo ?? weaverId, doudianShopId: groupShopId,
+      doudianAddressAlias: w?.doudianAddressAlias ?? `${groupShopId}-${w?.weaverNo ?? weaverId}-${w?.realName ?? "织女"}`,
+      doudianAddrSyncState: syncState, ...(blockedReason ? { blockedReason } : {}),
+      ...(w?.blockedCarriers?.length ? { blockedCarriers: w.blockedCarriers } : {}),
+      ...(preferJdUrgentRelay ? { preferJdUrgentRelay: true } : {}),
+      ...(earliestDeadlineAt !== undefined ? { earliestDeadlineAt } : {}),
+      packageCount: pkgs.length, pickupScheduledCount, unscheduledPackageCount, deferredPackageCount, riskLevel,
+      commaOrderIds: allExtIds.join(","), unscheduledCommaOrderIds: unscheduledExtIds.join(","), packages: pkgRows,
     });
   }
+  return groups.sort(
+    (a, b) =>
+      (a.earliestDeadlineAt ?? Number.MAX_SAFE_INTEGER) - (b.earliestDeadlineAt ?? Number.MAX_SAFE_INTEGER) ||
+      b.packageCount - a.packageCount ||
+      a.weaverNo.localeCompare(b.weaverNo),
+  );
+}
 
-  groups.sort((a, b) => b.packageCount - a.packageCount || a.weaverNo.localeCompare(b.weaverNo));
-  return groups;
+export interface AutoReshipTaskItem {
+  packageId: string;
+  externalOrderIds: string[];
+  weaverId: string;
+  weaverNo: string;
+  doudianAddressAlias: string;
+  trackingNo: string;
+  failedCarrierCode?: string;
+  excludedCarriers: string[];
+  blockedCarriers: string[];
+  preferJdUrgentRelay: boolean;
+  reason: string;
+}
+
+export interface UrgentCancelShipmentTaskItem {
+  packageId: string;
+  externalOrderIds: string[];
+  trackingNo: string;
+  reason: string;
+}
+
+export interface FlagSyncTaskItem {
+  packageId: string;
+  externalOrderIds: string[];
+  flagColor: DoudianInternalFlagColor;
 }
 
 /**
- * Privacy-safe fulfillment X-ray card for FeiGe customer service (`P1-1`) and After-Sales defense (`P1-2`).
- * Never exposes weaver personal phone/address or plaintext buyer PII.
+ * Desired-state snapshot for the single-page `online-post` 3-minute state-diff reconciler.
+ * Allows crash/restart convergence with zero missed events.
  */
+export async function getDoudianCopilotStateSnapshot(
+  db: DbAdapter,
+  params: { shopId?: string; nowUtcMs?: number } = {},
+): Promise<{
+  knownActiveExternalOrderIds: string[];
+  readyDispatchGroups: DoudianDispatchGroup[];
+  deferredDispatchCount: number;
+  autoReshipTasks: AutoReshipTaskItem[];
+  urgentCancelShipments: UrgentCancelShipmentTaskItem[];
+  flagSyncTasks: FlagSyncTaskItem[];
+  pickupTrackingOrderIds: string[];
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const targetShopId = params.shopId ? normalizeDoudianShopId(params.shopId) : undefined;
+  const matchShop = (p: OrderPackageDoc) => !targetShopId || normalizeDoudianShopId(p.doudianShopId) === targetShopId;
+
+  const [activePkgs, cancelledRecentPkgs, allReadyGroups] = await Promise.all([
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+      channel: "douyin_online",
+      status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+    }),
+    db.findWhere<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES,
+      { channel: "douyin_online", status: { $in: ["cancelled_full", "cancelled_made"] } },
+      undefined,
+      { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 },
+    ),
+    buildDoudianDispatchQueue(db, { shopId: targetShopId, nowUtcMs: now, onlyEligibleNow: false }),
+  ]);
+
+  const scopedActive = activePkgs.filter(matchShop);
+  const scopedCancelled = cancelledRecentPkgs.filter(matchShop);
+
+  const shipIds = [
+    ...scopedActive.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id)),
+    ...scopedCancelled.map((p) => shipmentId(p._id)),
+  ];
+  const weaverIds = [...new Set(scopedActive.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+
+  const [shipMap, weaverMap] = await Promise.all([
+    shipIds.length > 0 ? getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, shipIds) : Promise.resolve(new Map<string, ShipmentDoc>()),
+    weaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : Promise.resolve(new Map<string, UserDoc>()),
+  ]);
+
+  const knownActiveExternalOrderIds: string[] = [];
+  const pickupTrackingOrderIds: string[] = [];
+  const autoReshipTasks: AutoReshipTaskItem[] = [];
+  const urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [];
+  const flagSyncTasks: FlagSyncTaskItem[] = [];
+
+  for (const pkg of scopedActive) {
+    const s = pkg.status === "ready_to_ship" ? shipMap.get(shipmentId(pkg._id)) : undefined;
+    const isScheduled = s?.status === "pickup_scheduled" && Boolean(s.trackingNo);
+
+    if (!pkg.earlyRefundPendingAt && !isScheduled) {
+      knownActiveExternalOrderIds.push(...pkg.externalOrderIds);
+    }
+
+    if (isScheduled && s?.trackingNo) {
+      pickupTrackingOrderIds.push(...pkg.externalOrderIds);
+
+      if (pkg.earlyRefundPendingAt) {
+        urgentCancelShipments.push({
+          packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo,
+          reason: "买家退单需取消未揽收寄件退预扣",
+        });
+      } else if ((s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT && pkg.assignedWeaverId) {
+        const overdueSinceScheduled = now - s.updatedAt >= 6 * HOUR_MS;
+        const nearDeadline = typeof pkg.promisedShipDeadlineAt === "number" && pkg.promisedShipDeadlineAt - now <= 6 * HOUR_MS;
+        if (s.reshipRequestedAt || overdueSinceScheduled || nearDeadline) {
+          const w = weaverMap.get(pkg.assignedWeaverId);
+          autoReshipTasks.push({
+            packageId: pkg._id,
+            externalOrderIds: pkg.externalOrderIds,
+            weaverId: pkg.assignedWeaverId,
+            weaverNo: w?.weaverNo ?? pkg.assignedWeaverId,
+            doudianAddressAlias: w?.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId,
+            trackingNo: s.trackingNo,
+            failedCarrierCode: s.carrierCode,
+            excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])],
+            blockedCarriers: w?.blockedCarriers ?? [],
+            preferJdUrgentRelay: Boolean(nearDeadline),
+            reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : "超过 6 小时未揽收自动换快递"),
+          });
+        }
+      }
+    }
+
+    // Pure internal 4-color flag sync (never writes internal tags to buyer-visible text remarks!)
+    const desiredFlag = computeDesiredDoudianFlagColor(pkg);
+    if (desiredFlag !== (pkg.syncedDoudianFlagColor ?? "none") && pkg.externalOrderIds.length > 0 && !isScheduled) {
+      flagSyncTasks.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, flagColor: desiredFlag });
+    }
+  }
+
+  for (const pkg of scopedCancelled) {
+    const s = shipMap.get(shipmentId(pkg._id));
+    if (s && s.status === "pickup_scheduled" && s.trackingNo) {
+      urgentCancelShipments.push({
+        packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo,
+        reason: "包裹已取消但抖店运单仍处于待揽收，需取消寄件退回预扣",
+      });
+    }
+  }
+
+  const readyDispatchGroups = allReadyGroups
+    .map((g) => {
+      const eligiblePkgs = g.packages.filter((p) => {
+        const isScheduled = p.shipmentStatus === "pickup_scheduled" || Boolean(p.trackingNo);
+        const isDeferred = !isScheduled && typeof p.dispatchEligibleAt === "number" && p.dispatchEligibleAt > now;
+        return !isScheduled && !isDeferred;
+      });
+      const extIds = [...new Set(eligiblePkgs.flatMap((p) => p.externalOrderIds))];
+      return { ...g, unscheduledPackageCount: eligiblePkgs.length, unscheduledCommaOrderIds: extIds.join(","), packages: eligiblePkgs };
+    })
+    .filter((g) => g.unscheduledPackageCount > 0);
+
+  const deferredDispatchCount = allReadyGroups.reduce((sum, g) => sum + (g.deferredPackageCount ?? 0), 0);
+
+  return {
+    knownActiveExternalOrderIds: [...new Set(knownActiveExternalOrderIds)],
+    readyDispatchGroups,
+    deferredDispatchCount,
+    autoReshipTasks,
+    urgentCancelShipments,
+    flagSyncTasks,
+    pickupTrackingOrderIds: [...new Set(pickupTrackingOrderIds)],
+  };
+}
+
+/**
+ * Records zero-human auto cancel+reship completion and automatically blocks a carrier for this
+ * weaver's address once consecutive no-shows reach `CARRIER_AUTO_BLOCK_THRESHOLD` (2).
+ */
+export async function recordAutoReshipOutcome(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    failedCarrierCode?: string;
+    newTrackingNo: string;
+    newCarrierCode?: string;
+    courierName?: string;
+    courierPhone?: string;
+    stationPhone?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{ shipment: ShipmentDoc; carrierAutoBlocked?: string }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const cleanTrack = safeTrimStr(params.newTrackingNo);
+  if (cleanTrack.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新运单号格式非法");
+  const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined;
+  const nextCarrier = safeTrimStr(params.newCarrierCode) || undefined;
+
+  const [pkg, ship] = await Promise.all([
+    db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId),
+    db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId)),
+  ]);
+  if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
+
+  const nextExcluded = [...new Set([...(ship.excludedCarriers ?? []), ...(failedCarrier ? [failedCarrier] : [])])];
+  const nextEta = params.courierName
+    ? `已换发${nextCarrier || "快递"}，预计今日上门（${params.courierName}）`
+    : "已自动换发另一家快递，预计今日上门取件";
+
+  const updShip = await db.atomicUpdate<ShipmentDoc>(
+    COLLECTIONS.SHIPMENTS,
+    ship._id,
+    (cur) => cur.version === ship.version,
+    (cur) => ({
+      ...cur,
+      trackingNo: cleanTrack,
+      carrierCode: nextCarrier ?? cur.carrierCode,
+      courierName: safeTrimStr(params.courierName) || undefined,
+      courierPhone: safeTrimStr(params.courierPhone) || undefined,
+      stationPhone: safeTrimStr(params.stationPhone) || undefined,
+      expectedPickupText: nextEta,
+      excludedCarriers: nextExcluded,
+      autoReshipCount: (cur.autoReshipCount ?? 0) + 1,
+      reshipRequestedAt: undefined,
+      reshipReason: undefined,
+      status: "pickup_scheduled",
+      version: cur.version + 1,
+      updatedAt: now,
+    }),
+  );
+  if (!updShip.updated || !updShip.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "更新换发运单发生并发冲突");
+
+  let carrierAutoBlocked: string | undefined;
+  if (failedCarrier && pkg.assignedWeaverId) {
+    const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
+      const prevCount = u.carrierNoShowCounts?.[failedCarrier] ?? 0;
+      const nextCount = prevCount + 1;
+      const prevBlocked = u.blockedCarriers ?? [];
+      const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(failedCarrier);
+      if (shouldBlock) carrierAutoBlocked = failedCarrier;
+      return {
+        ...u,
+        carrierNoShowCounts: { ...(u.carrierNoShowCounts ?? {}), [failedCarrier]: nextCount },
+        ...(shouldBlock ? { blockedCarriers: [...prevBlocked, failedCarrier] } : {}),
+        updatedAt: now,
+      };
+    });
+    if (!updUser.updated) carrierAutoBlocked = undefined;
+  }
+
+  return { shipment: updShip.doc, ...(carrierAutoBlocked ? { carrierAutoBlocked } : {}) };
+}
+
+/** Persists synced pure internal 4-color Doudian flags so orders are not redundantly re-flagged. */
+export async function recordSyncedDoudianFlags(
+  db: DbAdapter,
+  params: { items: ReadonlyArray<{ packageId: string; flagColor: DoudianInternalFlagColor }>; nowUtcMs?: number },
+): Promise<{ updatedCount: number }> {
+  const now = params.nowUtcMs ?? Date.now();
+  let updatedCount = 0;
+  for (const it of params.items) {
+    const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, it.packageId);
+    if (!pkg || pkg.syncedDoudianFlagColor === it.flagColor) continue;
+    const upd = await db.atomicUpdate<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.version === pkg.version,
+      (cur) => ({ ...cur, syncedDoudianFlagColor: it.flagColor, version: cur.version + 1, updatedAt: now }),
+    );
+    if (upd.updated) updatedCount++;
+  }
+  return { updatedCount };
+}
+
+/** Privacy-safe fulfillment X-ray card for customer service and after-sales defense (no weaver/buyer PII). */
 export async function lookupDoudianOrderFulfillmentCard(
   db: DbAdapter,
   params: { externalOrderId: string },
 ): Promise<{
-  found: boolean;
-  externalOrderId: string;
-  packageId?: string;
-  packageStatus?: OrderPackageDoc["status"];
-  weaverNo?: string;
-  startedMakingAt?: number;
-  isMakingOrPast?: boolean;
-  skuSummary?: string;
-  bagQrCode?: string;
-  trackingNo?: string;
-  carrierCode?: string;
-  shipmentStatus?: ShipmentDoc["status"];
-  pickedUpAt?: number;
-  signedAt?: number;
-  sealedPhotoFileId?: string;
-  qcPhotos?: { frontOnScaleCard: string; sidePlumpness: string };
-  anomalyTypes?: string[];
+  found: boolean; externalOrderId: string; packageId?: string; packageStatus?: OrderPackageDoc["status"];
+  weaverNo?: string; startedMakingAt?: number; isMakingOrPast?: boolean; skuSummary?: string;
+  bagQrCode?: string; trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentDoc["status"];
+  pickedUpAt?: number; signedAt?: number; sealedPhotoFileId?: string;
+  qcPhotos?: { frontOnScaleCard: string; sidePlumpness: string }; anomalyTypes?: string[];
 }> {
   const extId = safeTrimStr(params.externalOrderId);
-  if (!extId) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "externalOrderId 不能为空");
-  }
-  const idx = await db.get<ExternalOrderIndexDoc>(
-    COLLECTIONS.EXTERNAL_ORDER_INDEX,
-    externalOrderIndexId("douyin_online", extId),
-  );
-  if (!idx) return { found: false, externalOrderId: extId };
+  if (!extId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "externalOrderId 不能为空");
 
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId);
+  const idx = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extId));
+  const pkg = idx ? await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, idx.packageId) : null;
   if (!pkg) return { found: false, externalOrderId: extId };
 
   const [ship, weaver, reviews] = await Promise.all([
@@ -1465,26 +1238,14 @@ export async function lookupDoudianOrderFulfillmentCard(
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc" }),
   ]);
   reviews.sort((a, b) => b.createdAt - a.createdAt);
-  const latestQc = reviews[0];
-  const isMakingOrPast = !["confirming", "waiting_dispatch", "offered", "cancelled_full"].includes(pkg.status);
 
   return {
-    found: true,
-    externalOrderId: extId,
-    packageId: pkg._id,
-    packageStatus: pkg.status,
-    weaverNo: weaver?.weaverNo,
-    startedMakingAt: pkg.acceptedAt,
-    isMakingOrPast,
+    found: true, externalOrderId: extId, packageId: pkg._id, packageStatus: pkg.status,
+    weaverNo: weaver?.weaverNo, startedMakingAt: pkg.acceptedAt,
+    isMakingOrPast: !["confirming", "waiting_dispatch", "offered", "cancelled_full"].includes(pkg.status),
     skuSummary: pkg.itemsSnapshot.map((i) => `${i.skuName || i.skuCode} ×${i.qty}`).join(" / "),
-    bagQrCode: pkg.bagQrCode,
-    trackingNo: ship?.trackingNo,
-    carrierCode: ship?.carrierCode,
-    shipmentStatus: ship?.status,
-    pickedUpAt: ship?.pickedUpAt,
-    signedAt: pkg.signedAt,
-    sealedPhotoFileId: ship?.sealedPhotoFileId,
-    qcPhotos: latestQc?.photoSlots,
-    anomalyTypes: ship?.anomalyTypes,
+    bagQrCode: pkg.bagQrCode, trackingNo: ship?.trackingNo, carrierCode: ship?.carrierCode,
+    shipmentStatus: ship?.status, pickedUpAt: ship?.pickedUpAt, signedAt: pkg.signedAt,
+    sealedPhotoFileId: ship?.sealedPhotoFileId, qcPhotos: reviews[0]?.photoSlots, anomalyTypes: ship?.anomalyTypes,
   };
 }

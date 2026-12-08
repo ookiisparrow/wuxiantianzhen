@@ -1,25 +1,19 @@
 <view class="v10-screen">
-  <view class="payout-banner" wx:if="{{payableFen > 0}}">
-    <view class="pb-left">
+  <view class="strip-bar strip-ok payout-banner" wx:if="{{payableFen > 0}}">
+    <view class="col-stack">
       <text class="pb-label">待发手工费</text>
-      <text class="pb-sub">绑好本人储蓄卡，每两周自动打款</text>
+      <text class="t-cap">绑好本人储蓄卡，每两周自动打款</text>
     </view>
-    <text class="pb-amt">¥{{payableYuan}}</text>
+    <text class="pb-amt tnum shrink-0">¥{{payableYuan}}</text>
   </view>
 
   <text class="v10-h1">绑定本人收款储蓄卡</text>
   <text class="v10-lead">仅支持本人名下储蓄卡（不支持信用卡），用于发放手工费。</text>
 
-  <view class="bc-form">
+  <view class="col-stack gap-24">
     <view>
       <text class="field-label">持卡人真实姓名（须与储蓄卡一致）</text>
-      <input
-        class="big-input"
-        value="{{realName}}"
-        data-field="realName"
-        bindinput="onFieldInput"
-        placeholder="例如 张桂芬"
-      />
+      <input class="big-input" value="{{realName}}" data-field="realName" bindinput="onFieldInput" placeholder="例如 张桂芬" />
     </view>
 
     <view>
@@ -32,16 +26,18 @@
         bindinput="onFieldInput"
         placeholder="{{existingCardMasked ? '当前已绑 ' + existingCardMasked + '，输入新卡号可更换' : '例如 6228 4804 0012 3456 789'}}"
       />
-      <text class="bin-hint">{{bankHint}}</text>
+      <text class="bin-hint block">{{bankHint}}</text>
+    </view>
+
+    <view>
+      <text class="field-label">开户银行（不对可直接修改）</text>
+      <input class="big-input" value="{{bankName}}" data-field="bankName" bindinput="onFieldInput" placeholder="例如 交通银行、浙江农信" />
     </view>
 
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
   </view>
 
-  <button
-    class="v10-cta {{ready ? '' : 'muted-cta'}}"
-    style="margin-top: auto;"
-    bindtap="onSaveBankCard"
-    disabled="{{submitting}}"
-  >{{submitting ? '正在保存...' : '确认绑定这张卡'}}</button>
+  <button class="v10-cta mt-auto {{ready ? '' : 'muted-cta'}}" bindtap="onSaveBankCard" disabled="{{submitting}}">
+    {{submitting ? '正在保存...' : '确认绑定这张卡'}}
+  </button>
 </view>

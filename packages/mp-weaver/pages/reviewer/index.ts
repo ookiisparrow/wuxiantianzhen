@@ -1,177 +1,92 @@
-import {
-  callReviewerCloud,
-  clearReviewerSession,
-  getReviewerSession,
-} from "../../utils/cloud";
+import { callReviewerCloud, clearReviewerSession, getReviewerSession } from "../../utils/cloud";
+import { clearTimer, nextReqSeq, runBusy, startTimer, type TimerHandle } from "../../utils/pageKit";
 
 export type ReviewVerdict = "exquisite" | "pass" | "reject";
 type ReviewerTab = "queue" | "history";
 
 const MIN_DWELL_MS = 2000;
-
-const REJECT_PART_TAGS = [
-  "尺寸超差",
-  "五官歪斜",
-  "瘪塌露棉",
-  "收口线头",
-  "脏污杂色",
-  "直绣字母有误",
-] as const;
+const REJECT_PART_TAGS = ["尺寸超差", "五官歪斜", "瘪塌露棉", "收口线头", "脏污杂色", "直绣字母有误"] as const;
+const SCENE_LABELS: Record<string, string> = { shipment_qc: "出货复核", funnel_trial: "试钩复核", funnel_portfolio: "作品复核" };
+const VERDICT_META: Record<ReviewVerdict, { text: string; pillClass: string }> = {
+  exquisite: { text: "很精致", pillClass: "ok" },
+  pass: { text: "合格可发", pillClass: "brand" },
+  reject: { text: "需返工", pillClass: "bad" },
+};
 
 interface RawReviewItem {
   _id: string;
   scene: string;
-  targetId?: string;
   skuCode?: string;
   skuName?: string;
   customEmbroideryText?: string;
-  photoSlots?: {
-    frontOnScaleCard?: string;
-    sidePlumpness?: string;
-  };
+  photoSlots?: { frontOnScaleCard?: string; sidePlumpness?: string };
   photoFileIds?: string[];
-  status?: string;
-  createdAt: number;
-  slaDeadlineAt: number;
-}
-
-interface RawDecisionItem {
-  _id: string;
-  reviewId: string;
-  reviewerId: string;
-  reviewerName: string;
-  skuCode?: string;
-  verdict: ReviewVerdict;
-  partTags?: string[];
-  dwellMs: number;
   createdAt: number;
 }
 
-interface ReviewerStats {
-  pendingCount: number;
-  todayDone: number;
-  totalDone: number;
-  exquisiteCount: number;
-  passCount: number;
-  rejectCount: number;
-}
-
-interface QueueReviewView {
+interface ActiveReviewCardView {
   _id: string;
+  scene: string;
   displayTitle: string;
   sceneLabel: string;
   createdText: string;
   customEmbroideryText: string;
+  photos: Array<{ key: string; label: string; url: string; emptyText: string; failText: string; lazy?: boolean }>;
 }
 
-interface ActiveReviewCardView extends QueueReviewView {
-  scene: string;
-  frontLabel: string;
-  sideLabel: string;
-  frontPhotoUrl: string;
-  sidePhotoUrl: string;
-  extraPhotoUrls: string[];
-}
+const EMPTY_STATS = { pendingCount: 0, todayDone: 0, totalDone: 0, exquisiteCount: 0, passCount: 0, rejectCount: 0 };
+const buildPartTagOptions = () => REJECT_PART_TAGS.map((label) => ({ label, selected: false }));
 
-interface DecisionView {
-  _id: string;
-  reviewId: string;
-  displayTitle: string;
-  verdictText: string;
-  verdictPillClass: string;
-  tagsText: string;
-  timeText: string;
-}
-
-function buildPartTagOptions(selected: readonly string[]) {
-  const picked = new Set(selected);
-  return REJECT_PART_TAGS.map((label) => ({
-    label,
-    selected: picked.has(label),
-  }));
-}
-
-function formatSceneLabel(scene: string): string {
-  if (scene === "shipment_qc") return "出货复核";
-  if (scene === "funnel_trial") return "试钩复核";
-  if (scene === "funnel_portfolio") return "作品复核";
-  return "成品复核";
-}
-
-function formatShortTime(ts: number): string {
+function fmtTime(ts: number): string {
   if (!Number.isFinite(ts) || ts <= 0) return "";
   const d = new Date(ts);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mi = String(d.getMinutes()).padStart(2, "0");
-  return `${mm}-${dd} ${hh}:${mi}`;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function formatVerdictMeta(verdict: ReviewVerdict): { text: string; pillClass: string } {
-  if (verdict === "exquisite") return { text: "很精致", pillClass: "ok" };
-  if (verdict === "reject") return { text: "需返工", pillClass: "bad" };
-  return { text: "合格可发", pillClass: "brand" };
-}
+const enrichQueue = (r: RawReviewItem) => ({
+  _id: r._id,
+  displayTitle: r.skuName || r.skuCode || r._id,
+  sceneLabel: SCENE_LABELS[r.scene] || "成品复核",
+  createdText: fmtTime(r.createdAt),
+  customEmbroideryText: r.customEmbroideryText || "",
+});
 
-function enrichQueueItem(raw: RawReviewItem): QueueReviewView {
+function enrichCard(r: RawReviewItem): ActiveReviewCardView {
+  const ids = Array.isArray(r.photoFileIds) ? r.photoFileIds.filter(Boolean) : [];
+  const isPort = r.scene === "funnel_portfolio";
+  const extras = !r.photoSlots && ids.length > 2 ? ids.slice(2) : [];
   return {
-    _id: raw._id,
-    displayTitle: raw.skuName || raw.skuCode || raw._id,
-    sceneLabel: formatSceneLabel(raw.scene),
-    createdText: formatShortTime(raw.createdAt),
-    customEmbroideryText: raw.customEmbroideryText || "",
+    ...enrichQueue(r),
+    scene: r.scene,
+    photos: [
+      { key: "front", label: isPort ? "图 1 · 作品正面" : "上 · 正面刻度卡照", url: r.photoSlots?.frontOnScaleCard || ids[0] || "", emptyText: "暂无正面照片", failText: "正面照片加载失败" },
+      { key: "side", label: isPort ? "图 2 · 针脚近照" : "下 · 侧面饱满度照", url: r.photoSlots?.sidePlumpness || ids[1] || "", emptyText: "暂无侧面照片", failText: "侧面照片加载失败" },
+      ...extras.map((url, idx) => ({ key: `extra_${idx}`, label: `图 ${idx + 3} · 作品补充照`, url, emptyText: "暂无补充照片", failText: "补充照片加载失败", lazy: true })),
+    ],
   };
 }
 
-function enrichReviewCard(raw: RawReviewItem): ActiveReviewCardView {
-  const photoFileIds = Array.isArray(raw.photoFileIds) ? raw.photoFileIds.filter(Boolean) : [];
-  const frontPhotoUrl = raw.photoSlots?.frontOnScaleCard || photoFileIds[0] || "";
-  const sidePhotoUrl = raw.photoSlots?.sidePlumpness || photoFileIds[1] || "";
-  const extraPhotoUrls = !raw.photoSlots && photoFileIds.length > 2 ? photoFileIds.slice(2) : [];
-  const isPortfolio = raw.scene === "funnel_portfolio";
-  return {
-    ...enrichQueueItem(raw),
-    scene: raw.scene,
-    frontLabel: isPortfolio ? "图 1 · 作品正面" : "上 · 正面刻度卡照",
-    sideLabel: isPortfolio ? "图 2 · 针脚近照" : "下 · 侧面饱满度照",
-    frontPhotoUrl,
-    sidePhotoUrl,
-    extraPhotoUrls,
-  };
-}
-
-function enrichDecisionItem(raw: RawDecisionItem): DecisionView {
-  const verdictMeta = formatVerdictMeta(raw.verdict);
-  const tags = Array.isArray(raw.partTags) ? raw.partTags : [];
-  return {
-    _id: raw._id,
-    reviewId: raw.reviewId,
-    displayTitle: raw.skuCode || raw.reviewId,
-    verdictText: verdictMeta.text,
-    verdictPillClass: verdictMeta.pillClass,
-    tagsText: tags.join("、"),
-    timeText: formatShortTime(raw.createdAt),
-  };
-}
-
-const EMPTY_STATS: ReviewerStats = {
-  pendingCount: 0,
-  todayDone: 0,
-  totalDone: 0,
-  exquisiteCount: 0,
-  passCount: 0,
-  rejectCount: 0,
-};
+const emptyCardPatch = (extra: Record<string, any> = {}) => ({
+  activeCard: null,
+  rejectPanelOpen: false,
+  selectedPartTags: [] as string[],
+  partTagOptions: buildPartTagOptions(),
+  photoFailed: {} as Record<string, boolean>,
+  hasPhotoError: false,
+  inlineError: "",
+  ...extra,
+});
 
 Page({
-  _timer: null as ReturnType<typeof setTimeout> | null,
+  _timer: null as TimerHandle,
   _busy: false,
   _openingCard: false,
   _previewing: false,
   _unloaded: false,
   _redirectingAuth: false,
   _reqSeq: 0,
+  _exitedCardSeq: 0,
 
   data: {
     activeTab: "queue" as ReviewerTab,
@@ -181,69 +96,56 @@ Page({
     loadError: "",
     inlineError: "",
     stats: { ...EMPTY_STATS },
-    pendingReviews: [] as QueueReviewView[],
+    pendingReviews: [] as ReturnType<typeof enrichQueue>[],
     activeCard: null as ActiveReviewCardView | null,
     cardOpenedAt: 0,
     minDwellReady: false,
     rejectPanelOpen: false,
     selectedPartTags: [] as string[],
-    partTagOptions: buildPartTagOptions([]),
-    decisions: [] as DecisionView[],
-  },
-
-  _clearDwellTimer() {
-    if (this._timer) {
-      clearTimeout(this._timer);
-      this._timer = null;
-    }
+    partTagOptions: buildPartTagOptions(),
+    photoFailed: {} as Record<string, boolean>,
+    hasPhotoError: false,
+    decisions: [] as Array<{ _id: string; reviewId: string; displayTitle: string; verdictText: string; verdictPillClass: string; tagsText: string; timeText: string }>,
   },
 
   _scheduleDwellReady(delayMs: number) {
-    this._clearDwellTimer();
+    this._timer = clearTimer(this._timer);
     if (delayMs <= 0) {
-      if (!this._unloaded && !this.data.minDwellReady) {
-        this.setData({ minDwellReady: true });
-      }
+      if (!this._unloaded && !this.data.minDwellReady) this.setData({ minDwellReady: true });
       return;
     }
-    this._timer = setTimeout(() => {
+    this._timer = startTimer(() => {
       this._timer = null;
-      if (!this._unloaded && this.data.activeCard) {
-        this.setData({ minDwellReady: true });
-      }
+      if (!this._unloaded && this.data.activeCard) this.setData({ minDwellReady: true });
     }, delayMs);
-    if (typeof (this._timer as any)?.unref === "function") {
-      (this._timer as any).unref();
-    }
-  },
-
-  _armDwellTimer(extraPatch: Record<string, any> = {}) {
-    this._clearDwellTimer();
-    this.setData({
-      ...extraPatch,
-      cardOpenedAt: Date.now(),
-      minDwellReady: false,
-      rejectPanelOpen: false,
-      selectedPartTags: [],
-      partTagOptions: buildPartTagOptions([]),
-      inlineError: "",
-    });
-    // ~2s invisible anti-misclick dwell guard before verdict submission
-    this._scheduleDwellReady(MIN_DWELL_MS);
   },
 
   _handleAuthFailure(err: any): boolean {
     const code = String(err?.code || "");
-    const msg = String(err?.message || "");
-    if (code === "UNAUTHORIZED" || (code === "FORBIDDEN" && !msg.includes("本人"))) {
+    if (code === "UNAUTHORIZED" || (code === "FORBIDDEN" && !String(err?.message || "").includes("本人"))) {
       if (this._redirectingAuth) return true;
       this._redirectingAuth = true;
-      this._clearDwellTimer();
+      this._timer = clearTimer(this._timer);
       clearReviewerSession();
       wx?.redirectTo?.({ url: "/pages/reviewer-login/index" });
       return true;
     }
     return false;
+  },
+
+  _metaFrom(res: any, pendingCount: number) {
+    const s = res?.stats || {};
+    return {
+      reviewerName: res?.reviewer?.displayName || res?.reviewer?.username || this.data.reviewerName,
+      stats: {
+        pendingCount,
+        todayDone: Number(s.todayDone ?? 0),
+        totalDone: Number(s.totalDone ?? 0),
+        exquisiteCount: Number(s.exquisiteCount ?? 0),
+        passCount: Number(s.passCount ?? 0),
+        rejectCount: Number(s.rejectCount ?? 0),
+      },
+    };
   },
 
   onShow() {
@@ -255,40 +157,23 @@ Page({
       wx?.redirectTo?.({ url: "/pages/reviewer-login/index" });
       return;
     }
-    const nextName = session.reviewer.displayName || session.reviewer.username;
-    if (nextName !== this.data.reviewerName) {
-      this.setData({ reviewerName: nextName });
+    const name = session.reviewer.displayName || session.reviewer.username;
+    if (name !== this.data.reviewerName) this.setData({ reviewerName: name });
+    if (this.data.activeCard && !this.data.minDwellReady) {
+      this._scheduleDwellReady(Math.max(0, MIN_DWELL_MS - (Date.now() - Number(this.data.cardOpenedAt || 0))));
     }
-
-    // Returning from wx.previewImage: resume remaining dwell guard without resetting or refetching queue
     if (this._previewing) {
       this._previewing = false;
-      if (this.data.activeCard && !this.data.minDwellReady) {
-        const remain = Math.max(0, MIN_DWELL_MS - (Date.now() - Number(this.data.cardOpenedAt || 0)));
-        this._scheduleDwellReady(remain);
-      }
       return;
     }
-
-    if (this.data.activeCard && !this.data.minDwellReady) {
-      const remain = Math.max(0, MIN_DWELL_MS - (Date.now() - Number(this.data.cardOpenedAt || 0)));
-      this._scheduleDwellReady(remain);
-    }
-
-    if (this.data.activeTab === "history") {
-      this.loadHistory();
-    } else {
-      this.loadPending();
-    }
+    if (this.data.activeTab === "history") this.loadHistory();
+    else this.loadPending();
   },
 
-  onHide() {
-    this._clearDwellTimer();
-  },
-
+  onHide() { this._timer = clearTimer(this._timer); },
   onUnload() {
     this._unloaded = true;
-    this._clearDwellTimer();
+    this._timer = clearTimer(this._timer);
   },
 
   onExitReviewer() {
@@ -299,235 +184,144 @@ Page({
       cancelText: "取消",
       success: (res: any) => {
         if (!res?.confirm) return;
-        this._clearDwellTimer();
+        this._timer = clearTimer(this._timer);
         clearReviewerSession();
-        wx?.switchTab?.({
-          url: "/pages/income/index",
-          fail: () => {
-            wx?.reLaunch?.({ url: "/pages/funnel/index" });
-          },
-        });
+        wx?.switchTab?.({ url: "/pages/income/index", fail: () => wx?.reLaunch?.({ url: "/pages/funnel/index" }) });
       },
     });
   },
 
   onSwitchTab(e: WxEvent) {
     const tab = String(e?.currentTarget?.dataset?.tab || "") as ReviewerTab;
-    if (tab !== "queue" && tab !== "history") return;
-    if (tab === this.data.activeTab) return;
+    if ((tab !== "queue" && tab !== "history") || tab === this.data.activeTab) return;
     if (tab === "history") {
-      this._clearDwellTimer();
-      this.setData({ activeTab: "history", loadError: "", inlineError: "" });
-      this.loadHistory();
-    } else {
-      this.setData({ activeTab: "queue", loadError: "", inlineError: "" });
-      this.loadPending();
+      this._exitedCardSeq++;
+      this._timer = clearTimer(this._timer);
     }
+    this.setData({ activeTab: tab, loadError: "", inlineError: "" });
+    if (tab === "history") this.loadHistory();
+    else this.loadPending();
   },
 
-  onRefreshPending() {
-    if (this.data.loading) return;
-    this.loadPending();
+  onRefreshPending() { if (!this.data.loading) this.loadPending(); },
+
+  async _fetchList(action: string, payload: Record<string, unknown>, errMsg: string, onData: (res: any) => Promise<void> | void, silentLoading = false) {
+    const isStale = nextReqSeq(this);
+    if (!silentLoading) this.setData({ loading: true, loadError: "" });
+    try {
+      const res = await callReviewerCloud<any>(action, payload, { silent: true });
+      if (!isStale()) await onData(res);
+    } catch (err: any) {
+      if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: err?.message || errMsg, loading: false });
+    }
   },
 
   async loadPending(opts: { autoOpenNext?: boolean; silentLoading?: boolean } = {}) {
-    const seq = ++this._reqSeq;
-    if (!opts.silentLoading) {
-      this.setData({ loading: true, loadError: "" });
-    }
-    try {
-      const res = await callReviewerCloud<any>("reviewer.listPending", {}, { silent: true });
-      if (this._unloaded || seq !== this._reqSeq) return;
-      const rawList: RawReviewItem[] = Array.isArray(res?.pendingReviews) ? res.pendingReviews : [];
-      const pendingReviews = rawList.map(enrichQueueItem);
-      const stats: ReviewerStats = {
-        pendingCount: Number(res?.stats?.pendingCount ?? pendingReviews.length),
-        todayDone: Number(res?.stats?.todayDone ?? 0),
-        totalDone: Number(res?.stats?.totalDone ?? 0),
-        exquisiteCount: Number(res?.stats?.exquisiteCount ?? 0),
-        passCount: Number(res?.stats?.passCount ?? 0),
-        rejectCount: Number(res?.stats?.rejectCount ?? 0),
-      };
-      const reviewerName =
-        res?.reviewer?.displayName || res?.reviewer?.username || this.data.reviewerName;
-
+    await this._fetchList("reviewer.listPending", {}, "加载待审列表失败，请重试", async (res) => {
+      const pendingReviews = (Array.isArray(res?.pendingReviews) ? res.pendingReviews : []).map(enrichQueue);
+      const meta = this._metaFrom(res, Number(res?.stats?.pendingCount ?? pendingReviews.length));
       if (opts.autoOpenNext) {
-        if (pendingReviews.length > 0 && pendingReviews[0]) {
-          this.setData({ reviewerName, stats, pendingReviews, loadError: "" });
-          await this.openReviewCard(pendingReviews[0]._id, { silentLoading: true });
+        const first = pendingReviews[0];
+        if (first) {
+          this.setData({ ...meta, pendingReviews, loadError: "" });
+          await this.openReviewCard(first._id, { silentLoading: true });
           return;
         }
-        this._clearDwellTimer();
-        this.setData({
-          reviewerName,
-          stats,
-          pendingReviews,
-          activeCard: null,
-          rejectPanelOpen: false,
-          selectedPartTags: [],
-          partTagOptions: buildPartTagOptions([]),
-          loadError: "",
-          loading: false,
-        });
+        this._timer = clearTimer(this._timer);
+        this.setData(emptyCardPatch({ ...meta, pendingReviews, loadError: "", loading: false }));
         return;
       }
-
-      this.setData({
-        reviewerName,
-        stats,
-        pendingReviews,
-        loadError: "",
-        loading: false,
-      });
-    } catch (err: any) {
-      if (this._unloaded || seq !== this._reqSeq) return;
-      if (this._handleAuthFailure(err)) return;
-      this.setData({
-        loadError: err?.message || "加载待审列表失败，请重试",
-        loading: false,
-      });
-    }
+      this.setData({ ...meta, pendingReviews, loadError: "", loading: false });
+    }, opts.silentLoading);
   },
 
   async loadHistory() {
-    const seq = ++this._reqSeq;
-    this.setData({ loading: true, loadError: "" });
-    try {
-      const res = await callReviewerCloud<any>("reviewer.listHistory", { limit: 30 }, { silent: true });
-      if (this._unloaded || seq !== this._reqSeq) return;
-      const rawDecisions: RawDecisionItem[] = Array.isArray(res?.decisions) ? res.decisions : [];
-      const decisions = rawDecisions.map(enrichDecisionItem);
-      const stats: ReviewerStats = {
-        pendingCount: this.data.stats.pendingCount,
-        todayDone: Number(res?.stats?.todayDone ?? 0),
-        totalDone: Number(res?.stats?.totalDone ?? 0),
-        exquisiteCount: Number(res?.stats?.exquisiteCount ?? 0),
-        passCount: Number(res?.stats?.passCount ?? 0),
-        rejectCount: Number(res?.stats?.rejectCount ?? 0),
-      };
-      const reviewerName =
-        res?.reviewer?.displayName || res?.reviewer?.username || this.data.reviewerName;
-
-      this.setData({
-        reviewerName,
-        stats,
-        decisions,
-        loadError: "",
-        loading: false,
+    await this._fetchList("reviewer.listHistory", { limit: 30 }, "加载审核记录失败，请重试", (res) => {
+      const decisions = (Array.isArray(res?.decisions) ? res.decisions : []).map((d: any) => {
+        const vm = VERDICT_META[d.verdict as ReviewVerdict] || VERDICT_META.pass;
+        return {
+          _id: d._id,
+          reviewId: d.reviewId,
+          displayTitle: d.skuCode || d.reviewId,
+          verdictText: vm.text,
+          verdictPillClass: vm.pillClass,
+          tagsText: (Array.isArray(d.partTags) ? d.partTags : []).join("、"),
+          timeText: fmtTime(d.createdAt),
+        };
       });
-    } catch (err: any) {
-      if (this._unloaded || seq !== this._reqSeq) return;
-      if (this._handleAuthFailure(err)) return;
-      this.setData({
-        loadError: err?.message || "加载审核记录失败，请重试",
-        loading: false,
-      });
-    }
+      this.setData({ ...this._metaFrom(res, this.data.stats.pendingCount), decisions, loadError: "", loading: false });
+    });
   },
 
   async onOpenCard(e: WxEvent) {
     const id = String(e?.currentTarget?.dataset?.id || "");
-    if (!id || this._openingCard) return;
-    await this.openReviewCard(id);
+    if (id && !this._openingCard) await this.openReviewCard(id);
   },
 
   async openReviewCard(reviewId: string, opts: { silentLoading?: boolean } = {}) {
     if (!reviewId || this._openingCard) return;
     this._openingCard = true;
-    const seq = ++this._reqSeq;
-    if (!opts.silentLoading) {
-      this.setData({ loading: true, loadError: "", inlineError: "" });
-    }
+    const isStale = nextReqSeq(this);
+    if (!opts.silentLoading) this.setData({ loading: true, loadError: "", inlineError: "" });
     try {
-      const rawCard = await callReviewerCloud<RawReviewItem>(
-        "reviewer.getCard",
-        { reviewId },
-        { silent: true },
-      );
-      if (this._unloaded || seq !== this._reqSeq) return;
-      if (!rawCard?._id) {
-        this.setData({ loadError: "未找到该待审卡片，请刷新列表", loading: false });
-        return;
-      }
-      this._armDwellTimer({
-        activeCard: enrichReviewCard(rawCard),
-        loading: false,
-      });
+      const raw = await callReviewerCloud<RawReviewItem>("reviewer.getCard", { reviewId }, { silent: true });
+      if (isStale()) return;
+      if (!raw?._id) return this.setData({ loadError: "未找到该待审卡片，请刷新列表", loading: false });
+      this._timer = clearTimer(this._timer);
+      this.setData(emptyCardPatch({ activeCard: enrichCard(raw), cardOpenedAt: Date.now(), minDwellReady: false, loading: false }));
+      this._scheduleDwellReady(MIN_DWELL_MS);
     } catch (err: any) {
-      if (this._unloaded || seq !== this._reqSeq) return;
-      if (this._handleAuthFailure(err)) return;
-      this.setData({
-        loadError: err?.message || "打开审核卡片失败，请重试",
-        loading: false,
-      });
+      if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: err?.message || "打开审核卡片失败，请重试", loading: false });
     } finally {
       this._openingCard = false;
     }
   },
 
   onBackToQueue() {
+    this._exitedCardSeq++;
     this._reqSeq++;
-    this._clearDwellTimer();
-    this.setData({
-      activeCard: null,
-      rejectPanelOpen: false,
-      selectedPartTags: [],
-      partTagOptions: buildPartTagOptions([]),
-      inlineError: "",
-      loading: false,
-    });
+    this._timer = clearTimer(this._timer);
+    this.setData(emptyCardPatch({ loading: false }));
+  },
+
+  onPhotoError(e: WxEvent) {
+    const key = String(e?.currentTarget?.dataset?.key || "");
+    if (key) this.setData({ [`photoFailed.${key}`]: true, hasPhotoError: true });
+  },
+
+  async onRetryCardPhotos() {
+    const card = this.data.activeCard as ActiveReviewCardView | null;
+    if (card && !this._openingCard) await this.openReviewCard(card._id);
   },
 
   onPreviewPhoto(e: WxEvent) {
     const card = this.data.activeCard as ActiveReviewCardView | null;
     if (!card || !wx?.previewImage) return;
-    const ds = e?.currentTarget?.dataset;
-    const slot = String(ds?.slot || "front");
-    const extraIdx = Number(ds?.index ?? 0);
-    const urls = [card.frontPhotoUrl, card.sidePhotoUrl, ...(card.extraPhotoUrls || [])].filter(Boolean);
+    const key = String(e?.currentTarget?.dataset?.key || "front");
+    const urls = card.photos.map((p) => p.url).filter(Boolean);
     if (!urls.length) return;
-    let current = card.frontPhotoUrl || urls[0]!;
-    if (slot === "side") {
-      current = card.sidePhotoUrl || urls[0]!;
-    } else if (slot === "extra") {
-      current = card.extraPhotoUrls?.[extraIdx] || urls[0]!;
-    }
     this._previewing = true;
-    wx.previewImage({ current, urls });
+    wx.previewImage({ current: card.photos.find((p) => p.key === key)?.url || urls[0]!, urls });
   },
 
-  onOpenRejectPanel() {
-    this.setData({ rejectPanelOpen: true, inlineError: "" });
-  },
-
-  onCloseRejectPanel() {
-    this.setData({ rejectPanelOpen: false, inlineError: "" });
-  },
+  onOpenRejectPanel() { this.setData({ rejectPanelOpen: true, inlineError: "" }); },
+  onCloseRejectPanel() { this.setData({ rejectPanelOpen: false, inlineError: "" }); },
 
   onTogglePartTag(e: WxEvent) {
     const tag = String(e?.currentTarget?.dataset?.tag || "");
-    if (!tag) return;
     const options = this.data.partTagOptions as Array<{ label: string; selected: boolean }>;
     const idx = options.findIndex((o) => o.label === tag);
     if (idx < 0) return;
-
-    const nextSelected = !options[idx]!.selected;
-    options[idx]!.selected = nextSelected;
+    const nextSel = !options[idx]!.selected;
+    options[idx]!.selected = nextSel;
     const next = new Set<string>(this.data.selectedPartTags);
-    if (nextSelected) next.add(tag);
+    if (nextSel) next.add(tag);
     else next.delete(tag);
-    this.setData({
-      [`partTagOptions[${idx}].selected`]: nextSelected,
-      selectedPartTags: [...next],
-      inlineError: "",
-    });
+    this.setData({ [`partTagOptions[${idx}].selected`]: nextSel, selectedPartTags: [...next], inlineError: "" });
   },
 
   async onConfirmReject() {
-    if (this.data.selectedPartTags.length === 0) {
-      this.setData({ inlineError: "请至少选择 1 个问题部位" });
-      return;
-    }
+    if (!this.data.selectedPartTags.length) return this.setData({ inlineError: "请至少选择 1 个问题部位" });
     await this.submitVerdict("reject", this.data.selectedPartTags);
   },
 
@@ -535,55 +329,41 @@ Page({
     const verdict = String(e?.currentTarget?.dataset?.verdict || "") as ReviewVerdict;
     if (verdict !== "exquisite" && verdict !== "pass" && verdict !== "reject") return;
     if (verdict === "reject") {
-      if (!this.data.rejectPanelOpen && this.data.selectedPartTags.length === 0) {
-        this.setData({ rejectPanelOpen: true, inlineError: "请至少选择 1 个问题部位" });
-        return;
+      if (!this.data.rejectPanelOpen && !this.data.selectedPartTags.length) {
+        return this.setData({ rejectPanelOpen: true, inlineError: "请至少选择 1 个问题部位" });
       }
-      await this.onConfirmReject();
-      return;
+      return this.onConfirmReject();
     }
     await this.submitVerdict(verdict, []);
   },
 
   async submitVerdict(verdict: ReviewVerdict, partTags: string[]) {
     if (this._busy || !this.data.activeCard) return;
-    if (verdict === "reject" && partTags.length === 0) {
-      this.setData({ inlineError: "请至少选择 1 个问题部位" });
-      return;
-    }
+    if (verdict === "reject" && !partTags.length) return this.setData({ inlineError: "请至少选择 1 个问题部位" });
     const dwellMs = Date.now() - this.data.cardOpenedAt;
     if (!this.data.minDwellReady || dwellMs < 2000) {
       wx?.showToast?.({ title: "请先看清正侧两张成品图", icon: "none" });
       return;
     }
-
-    this._busy = true;
-    this.setData({ submitting: true, inlineError: "" });
-    try {
-      await callReviewerCloud(
-        "reviewer.decide",
-        {
-          reviewId: this.data.activeCard._id,
-          verdict,
-          ...(verdict === "reject" ? { partTags } : {}),
-          dwellMs,
-        },
-        { silent: true },
-      );
+    const cardId = this.data.activeCard._id;
+    const exitedSeq = this._exitedCardSeq;
+    const advance = async (title: string, icon: "success" | "none") => {
+      this._timer = clearTimer(this._timer);
+      this.setData(emptyCardPatch());
+      wx?.showToast?.({ title, icon });
+      await this.loadPending({ autoOpenNext: this._exitedCardSeq === exitedSeq && this.data.activeTab === "queue", silentLoading: true });
+    };
+    await runBusy(this, async () => {
+      await callReviewerCloud("reviewer.decide", { reviewId: cardId, verdict, ...(verdict === "reject" ? { partTags } : {}), dwellMs }, { silent: true });
       if (this._unloaded) return;
-      this._clearDwellTimer();
-      const label = verdict === "exquisite" ? "已判很精致" : verdict === "pass" ? "已判合格可发" : "已退回返工";
-      wx?.showToast?.({ title: label, icon: "success" });
-      await this.loadPending({ autoOpenNext: true, silentLoading: true });
-    } catch (err: any) {
-      if (this._unloaded) return;
-      if (this._handleAuthFailure(err)) return;
-      this.setData({ inlineError: err?.message || "提交判定失败，请重试" });
-    } finally {
-      this._busy = false;
-      if (!this._unloaded && !this._redirectingAuth) {
-        this.setData({ submitting: false });
-      }
-    }
+      await advance(verdict === "exquisite" ? "已判很精致" : verdict === "pass" ? "已判合格可发" : "已退回返工", "success");
+    }, {
+      skipReset: () => this._redirectingAuth,
+      onError: (err) => {
+        if (this._handleAuthFailure(err)) return;
+        if (String(err?.code || "") === "CAS_CONFLICT") return void advance("该单已被其他审核员处理", "none");
+        this.setData({ inlineError: err?.message || "提交判定失败，请重试" });
+      },
+    });
   },
 });

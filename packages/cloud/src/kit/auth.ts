@@ -15,13 +15,79 @@ export interface LoginInput {
   nowUtcMs?: number;
 }
 
+const CN_MOBILE_RE = /^1[3-9]\d{9}$/;
+
+export function normalizeChinaMobilePhone(rawPhone: string): string {
+  const cleaned = String(rawPhone ?? "").trim().replace(/^(\+?86)[-\s]*/, "").replace(/[\s-]+/g, "");
+  if (!CN_MOBILE_RE.test(cleaned)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提供有效的 11 位中国大陆手机号");
+  }
+  return cleaned;
+}
+
+async function findOneUserBy(db: DbAdapter, field: string, value: string): Promise<UserDoc | undefined> {
+  return (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { [field]: value }, undefined, { limit: 1 }))[0];
+}
+
+async function mergeExistingUserByPhone(
+  db: DbAdapter,
+  existing: UserDoc,
+  input: LoginInput,
+  openidField: "buyerOpenid" | "weaverOpenid",
+  defaultRole: UserRole,
+  now: number,
+): Promise<{ user: UserDoc; created: boolean; mergedByPhone: boolean }> {
+  const legacyField = input.app === "mp-buyer" ? "legacyBuyerOpenids" : "legacyWeaverOpenids";
+  let rejectedReason: string | null = null;
+  const upd = await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    existing._id,
+    (cur) => {
+      const unionidChanged = Boolean(cur.unionid && input.unionid && cur.unionid !== input.unionid);
+      if (unionidChanged && input.allowUnionidRebind !== true) {
+        rejectedReason = "该手机号已绑定其他微信主体账号，禁止覆盖";
+        return false;
+      }
+      const alreadyBoundSameApp = Boolean(cur[openidField] && cur[openidField] !== input.openid);
+      const sameUnionId = Boolean(cur.unionid && input.unionid && cur.unionid === input.unionid);
+      if (alreadyBoundSameApp && input.allowOpenidRebind !== true && !sameUnionId) {
+        rejectedReason = "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移";
+        return false;
+      }
+      return true;
+    },
+    (cur) => {
+      const prevOpenid = cur[openidField];
+      const nextLegacyOpenids =
+        prevOpenid && prevOpenid !== input.openid
+          ? [...new Set([...(cur[legacyField] ?? []), prevOpenid])]
+          : cur[legacyField];
+      const nextLegacyUnionids =
+        cur.unionid && input.unionid && cur.unionid !== input.unionid
+          ? [...new Set([...(cur.legacyUnionids ?? []), cur.unionid])]
+          : cur.legacyUnionids;
+      const resolvedUnionid = input.unionid ?? cur.unionid;
+      return {
+        ...cur,
+        [openidField]: input.openid,
+        ...(nextLegacyOpenids ? { [legacyField]: nextLegacyOpenids } : {}),
+        ...(resolvedUnionid !== undefined ? { unionid: resolvedUnionid } : {}),
+        ...(nextLegacyUnionids ? { legacyUnionids: nextLegacyUnionids } : {}),
+        roles: cur.roles.includes(defaultRole) ? cur.roles : [...cur.roles, defaultRole],
+        verifyLevel: cur.verifyLevel === "none" ? "phone" : cur.verifyLevel,
+        updatedAt: now,
+      };
+    },
+  );
+  if (!upd.updated || !upd.doc) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, rejectedReason ?? "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移");
+  }
+  return { user: upd.doc, created: false, mergedByPhone: true };
+}
+
 /**
  * Cross-mini-program unified identity login & entity-migration healer (docs/07 §2.1).
  * `_id` is ALWAYS internal `usr_<id>`, NEVER `openid`.
- * Resolution order:
- *  1. Match by `buyerOpenid` or `weaverOpenid`;
- *  2. If not found, match by unique `phone` and attach the new openid (seamless cross-MP & company migration);
- *  3. If brand new, require `phone` and create internal `usr_<id>`.
  */
 export async function loginOrMergeUser(
   db: DbAdapter,
@@ -31,93 +97,29 @@ export async function loginOrMergeUser(
   const openidField = input.app === "mp-buyer" ? "buyerOpenid" : "weaverOpenid";
   const defaultRole: UserRole = input.app === "mp-buyer" ? "buyer" : "weaver";
 
-  // 1. Lookup by current app's openid
-  const byOpenid = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { [openidField]: input.openid }, undefined, {
-    limit: 1,
-  });
-  if (byOpenid[0]) {
-    const existing = byOpenid[0];
-    if (input.unionid && !existing.unionid) {
+  const byOpenid = await findOneUserBy(db, openidField, input.openid);
+  if (byOpenid) {
+    if (input.unionid && !byOpenid.unionid) {
       const upd = await db.atomicUpdate<UserDoc>(
         COLLECTIONS.USERS,
-        existing._id,
+        byOpenid._id,
         (cur) => !cur.unionid,
         (cur) => ({ ...cur, unionid: input.unionid, updatedAt: now }),
       );
-      return { user: upd.doc ?? existing, created: false, mergedByPhone: false };
+      return { user: upd.doc ?? byOpenid, created: false, mergedByPhone: false };
     }
-    return { user: existing, created: false, mergedByPhone: false };
+    return { user: byOpenid, created: false, mergedByPhone: false };
   }
 
-  // 2. Lookup by unique phone (handles cross-mini-program linking AND future 个体户->有限公司 openid reset!)
-  const normalizedPhone = input.phone?.trim();
-  if (!normalizedPhone) {
-    throw new AppError(
-      ERROR_CODES.PHONE_REQUIRED,
-      "Phone authorization is required to bind or create unified account",
-    );
+  const rawPhone = input.phone?.trim();
+  if (!rawPhone) {
+    throw new AppError(ERROR_CODES.PHONE_REQUIRED, "Phone authorization is required to bind or create unified account");
   }
+  const normalizedPhone = normalizeChinaMobilePhone(rawPhone);
 
-  const byPhone = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone: normalizedPhone }, undefined, { limit: 1 });
-  if (byPhone[0]) {
-    const existing = byPhone[0];
-    const legacyField = input.app === "mp-buyer" ? "legacyBuyerOpenids" : "legacyWeaverOpenids";
-    let rejectedReason: string | null = null;
-    const upd = await db.atomicUpdate<UserDoc>(
-      COLLECTIONS.USERS,
-      existing._id,
-      (cur) => {
-        const unionidChanged = Boolean(cur.unionid && input.unionid && cur.unionid !== input.unionid);
-        if (unionidChanged && input.allowUnionidRebind !== true) {
-          rejectedReason = "该手机号已绑定其他微信主体账号，禁止覆盖";
-          return false;
-        }
-        const alreadyBoundSameApp = Boolean(cur[openidField] && cur[openidField] !== input.openid);
-        const sameUnionIdVerified = Boolean(cur.unionid && input.unionid && cur.unionid === input.unionid);
-        if (alreadyBoundSameApp && input.allowOpenidRebind === false && !sameUnionIdVerified) {
-          rejectedReason = "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移";
-          return false;
-        }
-        return true;
-      },
-      (cur) => {
-        const unionidChanged = Boolean(cur.unionid && input.unionid && cur.unionid !== input.unionid);
-        const alreadyBoundSameApp = Boolean(cur[openidField] && cur[openidField] !== input.openid);
-        const prevOpenid = cur[openidField];
-        const nextLegacyOpenids =
-          alreadyBoundSameApp && prevOpenid
-            ? Array.from(new Set([...(cur[legacyField] ?? []), prevOpenid]))
-            : cur[legacyField];
-        const nextLegacyUnionids =
-          unionidChanged && cur.unionid
-            ? Array.from(new Set([...(cur.legacyUnionids ?? []), cur.unionid]))
-            : cur.legacyUnionids;
-        const nextRoles: UserRole[] = cur.roles.includes(defaultRole)
-          ? cur.roles
-          : [...cur.roles, defaultRole];
-        const resolvedUnionid = input.unionid ?? cur.unionid;
-        return {
-          ...cur,
-          [openidField]: input.openid,
-          ...(nextLegacyOpenids ? { [legacyField]: nextLegacyOpenids } : {}),
-          ...(resolvedUnionid !== undefined ? { unionid: resolvedUnionid } : {}),
-          ...(nextLegacyUnionids ? { legacyUnionids: nextLegacyUnionids } : {}),
-          roles: nextRoles,
-          verifyLevel: cur.verifyLevel === "none" ? "phone" : cur.verifyLevel,
-          updatedAt: now,
-        };
-      },
-    );
-    if (!upd.updated || !upd.doc) {
-      throw new AppError(
-        ERROR_CODES.FORBIDDEN,
-        rejectedReason ?? "该手机号已绑定其他微信账号，请使用原账号或联系运营迁移",
-      );
-    }
-    return { user: upd.doc, created: false, mergedByPhone: true };
-  }
+  const byPhone = await findOneUserBy(db, "phone", normalizedPhone);
+  if (byPhone) return mergeExistingUserByPhone(db, byPhone, input, openidField, defaultRole, now);
 
-  // 3. Brand new user with internal usr_<id>
   const created: UserDoc = {
     _id: newUserId(),
     [openidField]: input.openid,
@@ -139,29 +141,16 @@ export async function loginOrMergeUser(
     createdAt: now,
     updatedAt: now,
   };
-  const ins = await db.insert(COLLECTIONS.USERS, created);
-  if (!ins.inserted) {
-    // Concurrent signup race on unique openid/phone index: re-fetch the persisted canonical user
-    const racedByOpenid = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { [openidField]: input.openid }, undefined, {
-      limit: 1,
-    });
-    if (racedByOpenid[0]) {
-      return { user: racedByOpenid[0], created: false, mergedByPhone: false };
-    }
-    const racedByPhone = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone: normalizedPhone }, undefined, {
-      limit: 1,
-    });
-    if (racedByPhone[0]) {
-      return { user: racedByPhone[0], created: false, mergedByPhone: false };
-    }
-    throw new AppError(ERROR_CODES.CAS_CONFLICT, "账号注册并发冲突，请重试");
+  if ((await db.insert(COLLECTIONS.USERS, created)).inserted) {
+    return { user: created, created: true, mergedByPhone: false };
   }
-  return { user: created, created: true, mergedByPhone: false };
+  const racedByOpenid = await findOneUserBy(db, openidField, input.openid);
+  if (racedByOpenid) return { user: racedByOpenid, created: false, mergedByPhone: false };
+  const racedByPhone = await findOneUserBy(db, "phone", normalizedPhone);
+  if (racedByPhone) return mergeExistingUserByPhone(db, racedByPhone, input, openidField, defaultRole, now);
+  throw new AppError(ERROR_CODES.CAS_CONFLICT, "账号注册并发冲突，请重试");
 }
 
-/**
- * Hard anti-self-order check (docs/07 §2.2).
- */
 export function assertNotSelfOrder(buyerUserId: string | undefined, candidateWeaverId: string): void {
   if (buyerUserId && buyerUserId === candidateWeaverId) {
     throw new AppError(

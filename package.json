@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts",
     "dev:reset": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local scripts/dev-server.ts --reset",
+    "workstation": "node scripts/link-workspaces.mjs && node --env-file-if-exists=.env.local packages/workstation/src/server.ts",
     "doctor": "node --env-file-if-exists=.env.local scripts/doctor.mjs",
     "tunnel": "tailscale funnel --set-path=/webhook http://127.0.0.1:3880/webhook",
     "link:workspaces": "node scripts/link-workspaces.mjs",
@@ -19,7 +20,7 @@
     "build:cloud": "node scripts/link-workspaces.mjs && node scripts/build-cloud.mjs",
     "build:copilot": "node scripts/build-copilot.mjs",
     "preview:html": "node scripts/preview-html.mjs",
-    "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/doudian-copilot/src/__tests__/*.test.ts",
+    "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/doudian-copilot/src/__tests__/*.test.ts packages/workstation/src/__tests__/*.test.ts",
     "verify": "npm run guard:env && npm run typecheck && npm run check:indexes && npm run test"
   },
   "engines": {
