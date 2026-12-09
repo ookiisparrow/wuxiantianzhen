@@ -9,19 +9,19 @@ import {
   type StockSyncResult,
   type StockSyncTarget,
   type WeaverAddressSyncAction,
+  type DoudianDispatchGroupItem,
+  type OrderFulfillmentCard,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
-import type { DoudianDispatchGroupItem, OrderFulfillmentCard } from "../../../doudian-copilot/src/core/types.ts";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { EgoBrowserTransport, PassiveCaptureResult } from "../egoDriver.ts";
 import {
   mergeDoudianAddressBookResponses,
-  parseDoudianAddressListJson,
-  parseDoudianAftersaleListJson,
-  parseDoudianOrderSearchListJson,
-  parseDoudianParcelCenterJson,
-  parseDoudianProductListJson,
-  parseDoudianShippingBillJson,
+  mergeDoudianAftersaleResponses,
+  mergeDoudianOrderResponses,
+  mergeDoudianParcelResponses,
+  mergeDoudianProductResponses,
+  mergeDoudianShippingBillResponses,
   type ParsedDoudianAddressBook,
   type ParsedDoudianProduct,
 } from "../jsonParsers.ts";
@@ -42,9 +42,19 @@ export interface EgoCdpDriverOptions {
   primaryCarrier?: string;
   fallbackCarrier?: string;
   maxFreightFen?: number;
+  getLiveConfig?: () => {
+    doudianShopId?: string;
+    primaryCarrier?: string;
+    fallbackCarrier?: string;
+    maxFreightFen?: number;
+  };
   healerUrl?: string;
   healerApiKey?: string;
   overridePath?: string;
+  initialLearnedProductIds?: Record<string, string>;
+  onLearnedProductIds?: (map: Record<string, string>) => void;
+  /** Backoff delays (ms) when polling parcelCenter for async waybill generation after online-post submit. */
+  waybillRetryDelaysMs?: readonly number[];
 }
 
 export interface ReadonlyAuditSummary {
@@ -77,18 +87,64 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   readonly driverKind = "ego_cdp" as const;
   private readonly opts: EgoCdpDriverOptions;
   private readonly locators: DoudianLocatorsConfig;
+  private readonly learnedProductIdBySku = new Map<string, string>();
 
   constructor(opts: EgoCdpDriverOptions) {
     this.opts = opts;
     this.locators = opts.locators ?? loadEffectiveLocators(opts.overridePath);
+    if (opts.initialLearnedProductIds) {
+      for (const [k, v] of Object.entries(opts.initialLearnedProductIds)) {
+        const sku = k.trim().toUpperCase();
+        const pid = String(v ?? "").trim();
+        if (sku && pid) this.learnedProductIdBySku.set(sku, pid);
+      }
+    }
   }
 
-  private async captureEndpoint(key: keyof DoudianLocatorsConfig["passiveJsonEndpoints"], label: string) {
+  getLearnedProductIds(): Record<string, string> {
+    return Object.fromEntries(this.learnedProductIdBySku.entries());
+  }
+
+  private async rememberSkuProductIds(map?: Record<string, string>): Promise<void> {
+    if (!map) return;
+    const newlyBound: Array<{ skuCode: string; doudianProductId: string }> = [];
+    for (const [k, v] of Object.entries(map)) {
+      const sku = k.trim().toUpperCase();
+      const pid = String(v ?? "").trim();
+      if (!sku || !pid) continue;
+      if (this.learnedProductIdBySku.get(sku) !== pid) {
+        this.learnedProductIdBySku.set(sku, pid);
+        newlyBound.push({ skuCode: sku, doudianProductId: pid });
+      }
+    }
+    if (newlyBound.length === 0) return;
+    this.opts.onLearnedProductIds?.(this.getLearnedProductIds());
+    if (this.opts.cloud) {
+      for (const item of newlyBound) {
+        try {
+          await this.opts.cloud.invoke("admin.bindStyleDoudianProduct", {
+            skuCode: item.skuCode,
+            doudianProductId: item.doudianProductId,
+          });
+        } catch {
+          // Non-fatal: SKU may belong to a legacy/non-cloud product or older cloud endpoint
+        }
+      }
+    }
+  }
+
+  private async captureEndpoint(
+    key: keyof DoudianLocatorsConfig["passiveJsonEndpoints"],
+    label: string,
+    opts?: { paginate?: boolean; maxPages?: number },
+  ) {
     const ep = this.locators.passiveJsonEndpoints[key];
     if (!ep) throw new Error(`未配置抖店旁路采集端点：${String(key)}`);
     const cap = await this.opts.transport.capturePassiveJson({
       pageUrl: ep.pageUrl,
       urlPatterns: ep.urlPatterns,
+      paginate: opts?.paginate ?? true,
+      ...(opts?.maxPages !== undefined ? { maxPages: opts.maxPages } : {}),
     });
     assertCaptureHealthy(cap, label);
     return cap;
@@ -103,6 +159,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const cap = await this.opts.transport.capturePassiveJson({
         pageUrl: ep.pageUrl,
         urlPatterns: ep.urlPatterns,
+        paginate: true,
       });
       if (cap.authRedirected) authRedirectedPages.push(label);
       if (cap.captchaDetected) captchaPages.push(label);
@@ -116,24 +173,26 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const addrCap = await safeCapture("addressList", "地址库");
     const billCap = await safeCapture("shippingBill", "运费账单");
 
-    const products = goodsCap.responses.flatMap((r) => parseDoudianProductListJson(r.body));
-    const orders = orderCap.responses.flatMap((r) => parseDoudianOrderSearchListJson(r.body).rows);
-    const afterParts = afterCap.responses.map((r) => parseDoudianAftersaleListJson(r.body));
-    const aftersalesCount = afterParts.reduce((a, b) => a + b.rows.length, 0);
-    const skippedClosedAftersales = afterParts.reduce((a, b) => a + b.skippedClosedCount, 0);
-    const unrecognizedAftersales = afterParts.reduce((a, b) => a + b.unrecognizedStatusCount, 0);
+    const products = mergeDoudianProductResponses(goodsCap.responses);
+    const orderMerged = mergeDoudianOrderResponses(orderCap.responses);
+    await this.rememberSkuProductIds(orderMerged.skuProductIds);
+    const orders = orderMerged.rows;
+    const afterMerged = mergeDoudianAftersaleResponses(afterCap.responses);
+    const aftersalesCount = afterMerged.rows.length;
+    const skippedClosedAftersales = afterMerged.skippedClosedCount;
+    const unrecognizedAftersales = afterMerged.unrecognizedStatusCount;
 
-    const parcelParts = parcelCap.responses.map((r) => parseDoudianParcelCenterJson(r.body));
-    const parcelsCount = parcelParts.reduce((a, b) => a + b.logisticsRows.length, 0);
-    const pickupScheduledOnlyCount = parcelParts.reduce((a, b) => a + b.pickupScheduledOnlyCount, 0);
-    const pickedUpCount = parcelParts.reduce((a, b) => a + b.pickedUpCount, 0);
-    const signedCount = parcelParts.reduce((a, b) => a + b.signedCount, 0);
-    const anomaliesCount = parcelParts.reduce((a, b) => a + b.anomalyItems.length, 0);
+    const parcelMerged = mergeDoudianParcelResponses(parcelCap.responses);
+    const parcelsCount = parcelMerged.logisticsRows.length;
+    const pickupScheduledOnlyCount = parcelMerged.pickupScheduledOnlyCount;
+    const pickedUpCount = parcelMerged.pickedUpCount;
+    const signedCount = parcelMerged.signedCount;
+    const anomaliesCount = parcelMerged.anomalyItems.length;
 
     const addressBook = mergeDoudianAddressBookResponses(addrCap.responses);
 
-    const billParts = billCap.responses.map((r) => parseDoudianShippingBillJson(r.body));
-    const billsCount = billParts.reduce((a, b) => a + b.bills.length, 0);
+    const billMerged = mergeDoudianShippingBillResponses(billCap.responses);
+    const billsCount = billMerged.bills.length;
 
     return {
       products,
@@ -155,22 +214,31 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async fetchCurrentShelfProducts(): Promise<ParsedDoudianProduct[]> {
     const cap = await this.captureEndpoint("goodsList", "商品列表");
-    return cap.responses.flatMap((r) => parseDoudianProductListJson(r.body));
+    return mergeDoudianProductResponses(cap.responses);
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
-    return runProductCloneWriter(spec, {
+    const res = await runProductCloneWriter(spec, {
       transport: this.opts.transport,
       locators: this.locators,
       healerUrl: this.opts.healerUrl,
       healerApiKey: this.opts.healerApiKey,
       overridePath: this.opts.overridePath,
     });
+    if (res.productId && spec.skuCode) {
+      await this.rememberSkuProductIds({ [spec.skuCode]: res.productId });
+    }
+    return res;
   }
 
   async syncProductSafeStocks(targets: StockSyncTarget[]): Promise<StockSyncResult> {
     const products = await this.fetchCurrentShelfProducts();
-    return runStockDrawerSyncWriter(targets, {
+    const enrichedTargets = targets.map((t) => {
+      if (t.productId) return t;
+      const learned = this.learnedProductIdBySku.get(t.skuCode.trim().toUpperCase());
+      return learned ? { ...t, productId: learned } : t;
+    });
+    return runStockDrawerSyncWriter(enrichedTargets, {
       transport: this.opts.transport,
       locators: this.locators,
       currentProducts: products,
@@ -181,21 +249,22 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const orderCap = await this.captureEndpoint("orderList", "订单列表");
     const afterCap = await this.captureEndpoint("aftersaleList", "售后列表");
 
-    const orderRows = orderCap.responses
-      .filter((r) => r.url.includes("/api/order/searchlist"))
-      .flatMap((r) => parseDoudianOrderSearchListJson(r.body).rows);
+    const orderMerged = mergeDoudianOrderResponses(
+      orderCap.responses.filter((r) => r.url.includes("/api/order/searchlist")),
+    );
+    await this.rememberSkuProductIds(orderMerged.skuProductIds);
+    const orderRows = orderMerged.rows;
 
-    const afterParsed = afterCap.responses
-      .filter((r) => r.url.includes("/after_sale/pc/list"))
-      .map((r) => parseDoudianAftersaleListJson(r.body));
+    const afterMerged = mergeDoudianAftersaleResponses(
+      afterCap.responses.filter((r) => r.url.includes("/after_sale/pc/list")),
+    );
 
-    const unrecognized = afterParsed.reduce((a, b) => a + b.unrecognizedStatusCount, 0);
-    if (unrecognized > 0) {
-      throw new Error(`售后 JSON 含 ${unrecognized} 条未识别状态，按 Fail-Closed 中止自动入库防漏拦退单`);
+    if (afterMerged.unrecognizedStatusCount > 0) {
+      throw new Error(`售后 JSON 含 ${afterMerged.unrecognizedStatusCount} 条未识别状态，按 Fail-Closed 中止自动入库防漏拦退单`);
     }
 
-    const refundRows = afterParsed.flatMap((p) => p.rows);
-    const skippedClosedAftersales = afterParsed.reduce((a, b) => a + b.skippedClosedCount, 0);
+    const refundRows = afterMerged.rows;
+    const skippedClosedAftersales = afterMerged.skippedClosedCount;
     const highRiskMakingRefunds: string[] = [];
 
     let committedSummary: OrdersPullResult["committedSummary"];
@@ -244,15 +313,25 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     }
     // 发件前必须现扫最新售后退单 JSON，绝不使用陈旧缓存！
     const afterCap = await this.captureEndpoint("aftersaleList", "发前实时退单巡检");
-    const liveRefundedOrderIds = afterCap.responses
-      .filter((r) => r.url.includes("/after_sale/pc/list"))
-      .flatMap((r) => parseDoudianAftersaleListJson(r.body).rows.map((x) => x.externalOrderId));
+    const liveAfterMerged = mergeDoudianAftersaleResponses(
+      afterCap.responses.filter((r) => r.url.includes("/after_sale/pc/list")),
+    );
+    if (liveAfterMerged.unrecognizedStatusCount > 0) {
+      throw new Error(`发前退单巡检含 ${liveAfterMerged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止发件`);
+    }
+    const liveRefundedOrderIds = liveAfterMerged.rows.map((x) => x.externalOrderId);
+
+    const liveCfg = this.opts.getLiveConfig?.();
+    const doudianShopId = liveCfg?.doudianShopId ?? this.opts.doudianShopId;
+    const primaryCarrier = liveCfg?.primaryCarrier ?? this.opts.primaryCarrier ?? "韵达快递";
+    const fallbackCarrier = liveCfg?.fallbackCarrier ?? this.opts.fallbackCarrier ?? "中通快递";
+    const maxFreightFen = liveCfg?.maxFreightFen ?? this.opts.maxFreightFen ?? 600;
 
     const queueRes = await this.opts.cloud.invoke<{ groups: DoudianDispatchGroupItem[] }>(
       "admin.listDoudianDispatchQueue",
       {
-        ...(this.opts.doudianShopId ? { doudianShopId: this.opts.doudianShopId } : {}),
-        onlyEligibleNow: true,
+        ...(doudianShopId ? { doudianShopId } : {}),
+        onlyEligibleNow: !opts.singleWeaverId,
       },
     );
 
@@ -262,26 +341,76 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         locators: this.locators,
         groups: queueRes.groups ?? [],
         liveRefundedOrderIds,
-        primaryCarrier: this.opts.primaryCarrier ?? "韵达快递",
-        fallbackCarrier: this.opts.fallbackCarrier ?? "中通快递",
-        maxFreightFen: this.opts.maxFreightFen ?? 600,
+        primaryCarrier,
+        fallbackCarrier,
+        maxFreightFen,
       },
       opts,
     );
 
-    // 若有成功捕获的运单号，立刻回流至云端（落 pickup_scheduled）
+    // 1. 仅在单笔订单且明确捕获到唯一运单号时立即回流；多单批次绝不按数组下标盲拼，统一交由按 externalOrderId 精确匹配的 parcelCenter 回补
     const logisticsRows: Array<{ externalOrderId: string; trackingNo: string }> = [];
-    for (const d of res.details ?? []) {
-      if (d.outcome !== "submitted" || !d.trackingNos?.length) continue;
+    const pendingOrderToDetailIdx = new Map<string, number>();
+    const details = res.details ?? [];
+    for (let detailIdx = 0; detailIdx < details.length; detailIdx++) {
+      const d = details[detailIdx]!;
+      if (d.outcome !== "submitted") continue;
       const g = (queueRes.groups ?? []).find((x) => x.weaverId === d.weaverId);
       const oids = (g?.unscheduledCommaOrderIds || g?.commaOrderIds || "").split(",").map((s) => s.trim()).filter(Boolean);
-      for (let i = 0; i < Math.min(oids.length, d.trackingNos.length); i++) {
-        logisticsRows.push({ externalOrderId: oids[i]!, trackingNo: d.trackingNos[i]! });
+      const immediateTracks = [...new Set((d.trackingNos ?? []).map((t) => t.trim()).filter(Boolean))];
+      if (oids.length === 1 && immediateTracks.length === 1) {
+        logisticsRows.push({ externalOrderId: oids[0]!, trackingNo: immediateTracks[0]! });
+      } else {
+        d.trackingNos = [];
+        for (const oid of oids) pendingOrderToDetailIdx.set(oid, detailIdx);
       }
     }
+
     if (logisticsRows.length > 0) {
       await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: logisticsRows });
     }
+
+    // 2. 针对异步延迟出号的目标订单，按退避阶梯精准核对 parcelCenter（仅认 targetOrderIds 命中的真实运单号）
+    if (pendingOrderToDetailIdx.size > 0) {
+      const delays = this.opts.waybillRetryDelaysMs ?? [2500, 4000, 6000];
+      const recoveredRows: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> = [];
+      for (const delayMs of delays) {
+        if (pendingOrderToDetailIdx.size === 0) break;
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        try {
+          const parcelCap = await this.captureEndpoint("parcelCenter", "发后运单回补核对");
+          const parcelMerged = mergeDoudianParcelResponses(
+            parcelCap.responses.filter((r) => r.url.includes("/shopuser/power/getPackageList")),
+          );
+          for (const row of parcelMerged.logisticsRows) {
+            const detailIdx = pendingOrderToDetailIdx.get(row.externalOrderId);
+            const track = row.trackingNo?.trim();
+            if (detailIdx === undefined || !track) continue;
+            recoveredRows.push({ ...row, trackingNo: track });
+            const detail = details[detailIdx]!;
+            const nextTracks = new Set(detail.trackingNos ?? []);
+            nextTracks.add(track);
+            detail.trackingNos = [...nextTracks];
+            pendingOrderToDetailIdx.delete(row.externalOrderId);
+          }
+        } catch {
+          // Retry on next backoff step
+        }
+      }
+      if (recoveredRows.length > 0) {
+        await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: recoveredRows });
+      }
+    }
+
+    // 以本次波次实际核验到的唯一运单数作为 capturedWaybills，杜绝全局其他包裹误充数
+    const verifiedTracks = new Set<string>();
+    for (const d of details) {
+      if (d.outcome !== "submitted") continue;
+      for (const tn of d.trackingNos ?? []) {
+        if (tn.trim()) verifiedTracks.add(tn.trim());
+      }
+    }
+    res.capturedWaybills = verifiedTracks.size;
     return res;
   }
 
@@ -289,20 +418,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const parcelCap = await this.captureEndpoint("parcelCenter", "包裹中心");
     const billCap = await this.captureEndpoint("shippingBill", "运费账单");
 
-    const parcelResList = parcelCap.responses
-      .filter((r) => r.url.includes("/shopuser/power/getPackageList"))
-      .map((r) => parseDoudianParcelCenterJson(r.body));
-    const logisticsRows = parcelResList.flatMap((p) => p.logisticsRows);
-    const anomalyItems = parcelResList.flatMap((p) => p.anomalyItems);
-    const pickupScheduledOnly = parcelResList.reduce((a, b) => a + b.pickupScheduledOnlyCount, 0);
+    const parcelMerged = mergeDoudianParcelResponses(
+      parcelCap.responses.filter((r) => r.url.includes("/shopuser/power/getPackageList")),
+    );
+    const logisticsRows = parcelMerged.logisticsRows;
+    const anomalyItems = parcelMerged.anomalyItems;
+    const pickupScheduledOnly = parcelMerged.pickupScheduledOnlyCount;
 
-    const billParsed = billCap.responses
-      .filter((r) => r.url.includes("QuerySettlementList"))
-      .map((r) => parseDoudianShippingBillJson(r.body));
-    const bills = billParsed.flatMap((b) => b.bills);
+    const billMerged = mergeDoudianShippingBillResponses(
+      billCap.responses.filter((r) => r.url.includes("QuerySettlementList")),
+    );
+    const bills = billMerged.bills;
 
-    let newlyPickedUp = parcelResList.reduce((a, b) => a + b.pickedUpCount, 0);
-    let newlySigned = parcelResList.reduce((a, b) => a + b.signedCount, 0);
+    let newlyPickedUp = parcelMerged.pickedUpCount;
+    let newlySigned = parcelMerged.signedCount;
     let anomaliesReported = anomalyItems.length;
     let billsReconciled = bills.length;
     let billsNotFound = 0;

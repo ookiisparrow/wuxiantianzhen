@@ -12,11 +12,12 @@ import {
   type StockSyncResult,
   type StockSyncTarget,
   type WeaverAddressSyncAction,
+  evaluateAftersaleGuard,
+  isAuthExpiredError,
+  redactSensitiveText,
+  type OrderFulfillmentCard,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
-import { isAuthExpiredError, redactSensitiveText } from "../../doudian-copilot/src/core/autonomy.ts";
-import { evaluateAftersaleGuard } from "../../doudian-copilot/src/core/extractors.ts";
-import type { OrderFulfillmentCard } from "../../doudian-copilot/src/core/types.ts";
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import type { DoudianEgoCdpDriver, ReadonlyAuditSummary, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 
@@ -63,6 +64,8 @@ export interface WorkstationConfig {
   leafCategoryId: string;
   cloudEndpointUrl: string;
   cloudAdminToken: string;
+  deviceId?: string;
+  deviceRefreshToken?: string;
 }
 
 export interface CloudWorkstationSettings {
@@ -86,7 +89,10 @@ export interface WorkstationStateSnapshot {
   running: boolean;
   phase: "idle" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
   currentTaskText: string;
-  config: Omit<WorkstationConfig, "cloudAdminToken"> & { hasCloudToken: boolean };
+  config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken"> & {
+    hasCloudToken: boolean;
+    hasDeviceRefreshToken: boolean;
+  };
   cloudSettings?: CloudWorkstationSettings;
   lastReadonlySweepAt?: number;
   lastReadonlySweep?: ReadonlyAuditSummary;
@@ -116,8 +122,10 @@ export class WorkstationAutopilotEngine {
   private readonly egoDriver: DoudianEgoCdpDriver;
   private cloud?: WorkstationCloudClient;
   private readonly onStateChange?: (snap: WorkstationStateSnapshot) => void;
+  private readonly onConfigPersist?: (cfg: WorkstationConfig) => void;
 
   private running = false;
+  private abortRequested = false;
   private phase: WorkstationStateSnapshot["phase"] = "idle";
   private currentTaskText = "待命（随时响应总控台指令或定时巡航）";
   private cloudSettings?: CloudWorkstationSettings;
@@ -137,11 +145,13 @@ export class WorkstationAutopilotEngine {
     cloud?: WorkstationCloudClient;
     initialConfig?: Partial<WorkstationConfig>;
     onStateChange?: (snap: WorkstationStateSnapshot) => void;
+    onConfigPersist?: (cfg: WorkstationConfig) => void;
   }) {
     this.adapter = opts.adapter;
     this.egoDriver = opts.egoDriver;
     this.cloud = opts.cloud;
     this.onStateChange = opts.onStateChange;
+    this.onConfigPersist = opts.onConfigPersist;
     this.config = {
       channelDriver: opts.adapter.driverKind,
       autopilotEnabled: false,
@@ -158,19 +168,28 @@ export class WorkstationAutopilotEngine {
       cloudAdminToken: "",
       ...opts.initialConfig,
     };
+    this.restartScheduleIfNeeded();
   }
 
   setCloudClient(cloud: WorkstationCloudClient | undefined): void {
     this.cloud = cloud;
   }
 
+  getConfig(): WorkstationConfig {
+    return { ...this.config };
+  }
+
   getSnapshot(): WorkstationStateSnapshot {
-    const { cloudAdminToken, ...safeCfg } = this.config;
+    const { cloudAdminToken, deviceRefreshToken, ...safeCfg } = this.config;
     return {
       running: this.running,
       phase: this.phase,
       currentTaskText: this.currentTaskText,
-      config: { ...safeCfg, hasCloudToken: Boolean(cloudAdminToken.trim()) },
+      config: {
+        ...safeCfg,
+        hasCloudToken: Boolean(cloudAdminToken.trim()),
+        hasDeviceRefreshToken: Boolean((deviceRefreshToken ?? "").trim()),
+      },
       ...(this.cloudSettings ? { cloudSettings: this.cloudSettings } : {}),
       ...(this.lastReadonlySweepAt ? { lastReadonlySweepAt: this.lastReadonlySweepAt } : {}),
       ...(this.lastReadonlySweep ? { lastReadonlySweep: this.lastReadonlySweep } : {}),
@@ -188,6 +207,7 @@ export class WorkstationAutopilotEngine {
       this.adapter.setActiveDriver(patch.channelDriver);
     }
     this.config = { ...this.config, ...patch };
+    this.onConfigPersist?.(this.getConfig());
     this.restartScheduleIfNeeded();
     this.log("info", `工作站配置已更新（驱动：${this.config.channelDriver}，档位：${this.config.autopilotMode}）`);
     this.emit();
@@ -200,9 +220,11 @@ export class WorkstationAutopilotEngine {
       this.timer = undefined;
     }
     this.config.autopilotEnabled = false;
-    this.running = false;
-    this.phase = "idle";
-    this.currentTaskText = "已暂停自动巡航";
+    this.abortRequested = this.running;
+    if (!this.running) {
+      this.phase = "idle";
+    }
+    this.currentTaskText = this.running ? "正在安全中止当前任务..." : "已暂停自动巡航";
     this.log("warn", "运营手动停止自动驾驶");
     this.emit();
     return this.getSnapshot();
@@ -232,6 +254,7 @@ export class WorkstationAutopilotEngine {
       try {
         this.adapter.setActiveDriver(cloudDriver);
         this.config.channelDriver = cloudDriver;
+        this.onConfigPersist?.(this.getConfig());
         this.log("info", `已按云端系统设置切换渠道驱动至 ${cloudDriver}`);
       } catch (err) {
         if (cloudDriver === "doudian_openapi") {
@@ -322,6 +345,7 @@ export class WorkstationAutopilotEngine {
       throw err;
     } finally {
       this.running = false;
+      this.abortRequested = false;
       this.phase = "idle";
       this.currentTaskText = "待命";
       this.emit();
@@ -359,7 +383,7 @@ export class WorkstationAutopilotEngine {
   }
 
   /** M1+M3: 拉取订单/售后入库 + 高危制作中退单无敏举证 + 可选免审库存自动校准。 */
-  async runOrdersAndStockCruise(): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> {
+  async runOrdersAndStockCruise(opts?: { pullOnly?: boolean }): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> {
     const orders = await this.runExclusive("sync_orders", "正在旁路抓单与实时拦退...", async () => {
       const res = await this.adapter.pullOrdersAndAftersales();
       this.lastOrderPull = res;
@@ -386,7 +410,7 @@ export class WorkstationAutopilotEngine {
       return res;
     });
 
-    if (!this.config.enableAutoStockCruise || !this.cloud) {
+    if (opts?.pullOnly || !this.config.enableAutoStockCruise || !this.cloud) {
       return { orders };
     }
     const stock = await this.runSafeStockCruise();
@@ -419,13 +443,20 @@ export class WorkstationAutopilotEngine {
           },
         ),
         this.cloud.invoke<{ currentMonthSalesFen?: number }>("admin.overview", {}),
-        this.cloud.invoke<{ products?: Array<{ skuCode: string; priceFen: number }> }>("admin.listCatalogStudioAssets", {}),
+        this.cloud.invoke<{
+          styles?: Array<{ _id: string; doudianProductId?: string; autoSyncDoudianStock?: boolean }>;
+          products?: Array<{ skuCode: string; priceFen: number }>;
+        }>("admin.listCatalogStudioAssets", {}),
       ]);
 
       const currentMonthSalesFen = Number(overview?.currentMonthSalesFen ?? 0);
       const priceBySku = new Map<string, number>();
       for (const p of assets?.products ?? []) {
         if (p.skuCode && p.priceFen > 0) priceBySku.set(p.skuCode, p.priceFen);
+      }
+      const styleBySku = new Map<string, { doudianProductId?: string; autoSyncDoudianStock?: boolean }>();
+      for (const st of assets?.styles ?? []) {
+        if (st._id) styleBySku.set(st._id, st);
       }
 
       const targets: StockSyncTarget[] = [];
@@ -440,7 +471,16 @@ export class WorkstationAutopilotEngine {
           ...(hardStopFen !== undefined ? { hardStopFen } : {}),
         });
         if (brake.brakeLevel !== "normal" && brake.reason) brakeHitReason = brake.reason;
-        targets.push({ skuCode, targetStock: brake.adjustedSafeQty });
+        const styleMeta = styleBySku.get(skuCode);
+        const weightVal = opts?.shareWeights?.[skuCode];
+        // P0-4: Only auto-increase shelf stock when explicitly whitelisted (autoSyncDoudianStock === true) and weight > 0
+        const allowAutoIncrease = styleMeta?.autoSyncDoudianStock === true && (weightVal === undefined || weightVal > 0);
+        targets.push({
+          skuCode,
+          ...(styleMeta?.doudianProductId ? { productId: styleMeta.doudianProductId } : {}),
+          targetStock: brake.adjustedSafeQty,
+          allowAutoIncrease,
+        });
       }
       if (brakeHitReason) {
         this.pushException({

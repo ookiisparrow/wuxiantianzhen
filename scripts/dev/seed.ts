@@ -277,6 +277,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   const addrSpecs: ReadonlyArray<readonly [string, string, AddressDoc["type"], string, string, string, string, string, string]> = [
     ["addr_w_live_01", SEED.weaverLive.userId, "weaver_send", "林织巧", "13800001111", "浙江省", "嘉兴市", "南湖区", "凌公塘路 88 号"],
     ["addr_w_mp_02", SEED.weaverMp.userId, "weaver_send", "沈巧手", "13800002222", "江苏省", "苏州市", "吴中区", "东吴北路 66 号"],
+    ["addr_w_cand_01", SEED.candidate.userId, "weaver_send", "周新织女", "13900008888", "浙江省", "杭州市", "拱墅区", "湖墅南路 120 号"],
     ["addr_b_demo_01", SEED.buyer.userId, "buyer_recv", "陈买家", SEED.buyer.phone, "浙江省", "杭州市", "西湖区", "文三路 99 号"],
   ];
   await putAll<AddressDoc>(

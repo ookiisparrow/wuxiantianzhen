@@ -17,11 +17,13 @@ import {
   DoudianEgoCdpDriver,
   DoudianOpenApiDriver,
   SalesChannelAdapter,
+  WorkstationTaskQueue,
   attemptAriaSelectorHeal,
   createWorkstationServer,
   evaluateJsonAddressDeleteLocks,
   generateProductImportXlsx,
   generateStockUpdateXlsx,
+  isAllowedWorkstationOrigin,
   loadEffectiveLocators,
   mergeDoudianAddressBookResponses,
   parseDoudianAddressListJson,
@@ -893,5 +895,437 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
   } finally {
     withOpenApi.wsHub.closeAll();
     await new Promise<void>((resolve) => withOpenApi.server.close(() => resolve()));
+  }
+});
+
+test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-productId, stock whitelist, state persistence, exact async waybill verify)", async () => {
+  const db = new InMemoryDb();
+  const now = 1_764_200_000_000;
+  await seedDevBaseline(db, { nowUtcMs: now, bankCryptoSecret: BANK_KEY });
+  const cloud = makeCloudClient(db, now);
+
+  // Whitelist TZ-SASA-01 for auto-replenish, create a legacy non-whitelisted SKU-LEG-01
+  await cloud.invoke("admin.bindStyleDoudianProduct", { skuCode: "TZ-SASA-01", autoSyncDoudianStock: true });
+  await cloud.invoke("admin.upsertPattern", {
+    _id: "pat_leg_01",
+    skuCode: "SKU-LEG-01",
+    version: 1,
+    status: "approved",
+    parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "6X", stitchCount: 6 }] }],
+  });
+  await cloud.invoke("admin.upsertStyle", {
+    _id: "SKU-LEG-01",
+    name: "历史旧款",
+    riskClass: "core",
+    standardMin: 45,
+    patternId: "pat_leg_01",
+    yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 10 }],
+    wasteRateBp: 1000,
+    extraAccessoryCostFen: 0,
+    yarnPoolAccrualFen: 300,
+    craftFeeFen: 1200,
+    weaverShipShareFen: 300,
+    status: "active",
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ws-persist-"));
+  const statePath = path.join(tmpDir, "workstation-state.json");
+  const stockUpdates: Array<{ skuCode: string; productId?: string; targetStock: number }> = [];
+  let parcelPollAttempt = 0;
+
+  const makeTransport = (): EgoBrowserTransport => ({
+    async capturePassiveJson({ pageUrl, paginate }) {
+      assert.equal(paginate, true, "captureEndpoint must enable pagination");
+      if (pageUrl.includes("/ffa/g/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{
+            url: "https://fxg.jinritemai.com/product/tproduct/list",
+            status: 200,
+            body: {
+              data: [
+                // Real Doudian omits out_product_id on goodsList; only persisted doudianProductId links it
+                { product_id: "385800001111", name: "手工sasa", out_product_id: "", stock_num: 0 },
+                { product_id: "385800009999", name: "历史旧款", out_product_id: "SKU-LEG-01", stock_num: 0 },
+              ],
+            },
+          }],
+        };
+      }
+      if (pageUrl.includes("/morder/order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          pagesCaptured: 2,
+          responses: [
+            {
+              url: "https://fxg.jinritemai.com/api/order/searchlist?page=0",
+              status: 200,
+              body: {
+                total: 2,
+                data: [{
+                  shop_order_id: "69489990001",
+                  order_status: 2,
+                  pay_amount: 5800,
+                  product_item: [{ product_id: "385800001111", merchant_sku_code: "TZ-SASA-01", combo_num: 1, pay_amount: 5800 }],
+                }],
+              },
+            },
+            {
+              url: "https://fxg.jinritemai.com/api/order/searchlist?page=1",
+              status: 200,
+              body: {
+                total: 2,
+                data: [{
+                  shop_order_id: "69489990002",
+                  order_status: 2,
+                  pay_amount: 5800,
+                  product_item: [{ product_id: "385800001111", merchant_sku_code: "TZ-SASA-01", combo_num: 1, pay_amount: 5800 }],
+                }],
+              },
+            },
+          ],
+        };
+      }
+      if (pageUrl.includes("getAfterSaleList") || pageUrl.includes("address")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          pagesCaptured: 3,
+          responses: [
+            {
+              url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=1",
+              status: 200,
+              body: { data: { normal_address_count: 25, address_list: [{ id: "a_1", user_name: "熊熊", is_default: 1, is_send_default: 0 }] } },
+            },
+            {
+              url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=3",
+              status: 200,
+              body: { data: { normal_address_count: 25, address_list: [{ id: "a_25", user_name: "D1-ZJ26125-分页织女", is_default: 0, is_send_default: 0 }] } },
+            },
+          ],
+        };
+      }
+      if (pageUrl.includes("package") || pageUrl.includes("parcel") || pageUrl.includes("onlinepost")) {
+        parcelPollAttempt++;
+        // Attempt 1 only returns an UNRELATED order's parcel (must NOT falsely credit targetOrderId!)
+        // Attempt 2 returns the real target order's waybill
+        const list = parcelPollAttempt === 1
+          ? [{ trackNo: "YD_UNRELATED_999", express: "yunda", collectTime: 0, orderList: [{ orderId: "OTHER_ORDER_999" }] }]
+          : [
+              { trackNo: "YD_UNRELATED_999", express: "yunda", collectTime: 0, orderList: [{ orderId: "OTHER_ORDER_999" }] },
+              { trackNo: "YD_TARGET_777", express: "yunda", collectTime: 0, orderList: [{ orderId: "69489990001" }] },
+            ];
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/shopuser/power/getPackageList", status: 200, body: { data: { list } } }],
+        };
+      }
+      if (pageUrl.includes("settlement") || pageUrl.includes("bill")) {
+        // Cross-page split bill for the same waybill must aggregate into ONE bill (300 + 80 = 380 fen)
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          pagesCaptured: 2,
+          responses: [
+            {
+              url: "https://fxg.jinritemai.com/api/sc/onlinedeliver/settlement/QuerySettlementList?page=1",
+              status: 200,
+              body: { data: { list: [{ id: "b1", logisticsNo: "YD_TARGET_777", feeCategoryId: 601, settlementAmount: 300, settlementAmountYuan: "3" }] } },
+            },
+            {
+              url: "https://fxg.jinritemai.com/api/sc/onlinedeliver/settlement/QuerySettlementList?page=2",
+              status: 200,
+              body: { data: { list: [{ id: "b2", logisticsNo: "YD_TARGET_777", feeCategoryId: 602, settlementAmount: 80, settlementAmountYuan: "0.8" }] } },
+            },
+          ],
+        };
+      }
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async executeCloneListing() {
+      throw new Error("not used");
+    },
+    async executeStockDrawerUpdate({ skuCode, productId, targetStock }) {
+      stockUpdates.push({ skuCode, productId, targetStock });
+      return { ok: true, skuCode, productId, previousStock: 0, readbackStock: targetStock };
+    },
+    async executeOnlinePostGroup({ input }) {
+      const snap = {
+        selectedOrderIds: input.targetOrderIds,
+        matchedAddressOptions: [`D1-${input.weaverNo}-测试`],
+        duplicateAddressDetected: false,
+        verifiedUniqueAddressCount: 1,
+        selectedAddressText: `D1-${input.weaverNo}-测试`,
+        selectedCarrierText: "韵达快递",
+        estimatedFreightFen: 350,
+        perPackageFreightFen: [350],
+        blockingAlerts: [],
+        rowRefundedOrderIds: [],
+      };
+      return {
+        ok: true,
+        firstSnapshot: snap,
+        secondSnapshot: snap,
+        submitted: true,
+        capturedTrackingNos: [], // force async parcelCenter backoff verification!
+      };
+    },
+    async executeAddressModalPrefill() {
+      return { ok: true, readyForSmsInput: true };
+    },
+  });
+
+  try {
+    // 1. First workstation instance learns SKU->productId, updates config, and persists to statePath
+    const ws1 = createWorkstationServer({
+      transport: makeTransport(),
+      cloudClient: cloud,
+      statePath,
+      waybillRetryDelaysMs: [0, 0],
+    });
+    ws1.engine.updateConfig({
+      cloudEndpointUrl: "https://persisted.example.com/wxtz-api",
+      cloudAdminToken: "tok_persisted_123",
+      deviceRefreshToken: "ref_persisted_456",
+      autopilotMode: "full_auto",
+    });
+    const pullRes = await ws1.engine.runOrdersAndStockCruise({ pullOnly: true });
+    assert.equal(pullRes.orders.ordersCount, 2, "multi-page orders captured across 2 pages");
+
+    // Verify page-3 address delete passes 3-lock while default address 熊熊 is blocked
+    const delPage3 = await ws1.engine.prepareWeaverAddressSync({ kind: "verify_delete_3locks", weaverNo: "ZJ26125", inFlightPackageCount: 0 });
+    assert.equal(delPage3.safeToDelete, true);
+    const delDefault = await ws1.engine.prepareWeaverAddressSync({ kind: "verify_delete_3locks", weaverNo: "熊熊", inFlightPackageCount: 0 });
+    assert.equal(delDefault.safeToDelete, false);
+
+    // 2. Restart workstation (fresh instance reading the same statePath + cloud StyleDoc.doudianProductId)
+    const ws2 = createWorkstationServer({
+      transport: makeTransport(),
+      cloudClient: cloud,
+      statePath,
+      waybillRetryDelaysMs: [0, 0],
+    });
+    const snap2 = ws2.engine.getSnapshot();
+    assert.equal(snap2.config.cloudEndpointUrl, "https://persisted.example.com/wxtz-api");
+    assert.equal(snap2.config.hasCloudToken, true);
+    assert.equal(snap2.config.hasDeviceRefreshToken, true);
+    assert.equal(snap2.config.autopilotMode, "full_auto");
+
+    // 3. Stock cruise after restart: TZ-SASA-01 (whitelisted + persisted productId) updates, SKU-LEG-01 (not whitelisted, stock=0) is NOT restocked!
+    const stockRes = await ws2.engine.runSafeStockCruise();
+    assert.ok(stockUpdates.some((u) => u.skuCode === "TZ-SASA-01" && u.productId === "385800001111" && u.targetStock > 0));
+    assert.equal(stockUpdates.some((u) => u.skuCode === "SKU-LEG-01"), false, "non-whitelisted sold-out legacy SKU must NOT be restocked");
+    const legDetail = stockRes.details.find((d) => d.skuCode === "SKU-LEG-01");
+    assert.equal(legDetail?.action, "skipped_aligned");
+
+    // 4. Exact per-order async waybill verification (must wait past unrelated parcel on attempt 1 and capture YD_TARGET_777 on attempt 2)
+    const allPkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("69489990001"));
+    const targetPkg = allPkgs[0]!;
+    await db.put(COLLECTIONS.ORDER_PACKAGES, {
+      ...targetPkg,
+      status: "ready_to_ship",
+      assignedWeaverId: "usr_w_live_01",
+      updatedAt: now + 1000,
+    });
+    await db.put(COLLECTIONS.SHIPMENTS, {
+      _id: `ship_${targetPkg._id}`,
+      packageId: targetPkg._id,
+      fulfillMode: "douyin_online",
+      doudianAddressAlias: "D1-WV-JZH-001-林织巧",
+      dispatchEligibleAt: now - 1000,
+      pickupRetryCount: 0,
+      status: "ready_to_ship",
+      version: 1,
+      updatedAt: now + 1000,
+    } satisfies ShipmentDoc);
+
+    const waveRes = await ws2.engine.executeDispatchWave({ mode: "full_auto", singleWeaverId: "usr_w_live_01" });
+    assert.equal(parcelPollAttempt, 2, "must not falsely accept unrelated parcel on poll 1");
+    assert.equal(waveRes.capturedWaybills, 1);
+    assert.deepEqual(waveRes.details?.[0]?.trackingNos, ["YD_TARGET_777"]);
+
+    // 5. Cross-page split shipping bill merges 300 + 80 = 380 fen into single reconciled bill
+    const recRes = await ws2.engine.reconcileParcelsAndBills();
+    assert.equal(recRes.billsReconciled, 1);
+    const updatedShip = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, `ship_${targetPkg._id}`);
+    assert.equal(updatedShip?.shippingCostFen, 380);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// M7: Campaign 2 WAL TaskQueue durability, crash recovery, auth/captcha breaker & HTTP queue API
+// ============================================================================
+test("M7: WorkstationTaskQueue enforces idempotency, crash recovery, auth breaker, exponential backoff -> dead_letter, and HTTP queue controls", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ws-m7-"));
+  const queuePath = path.join(tmpDir, "queue.json");
+  try {
+    let clock = 1_764_300_000_000;
+    let mode: "ok" | "auth" | "transient" = "transient";
+    let calls = 0;
+
+    const q1 = new WorkstationTaskQueue({
+      queuePath,
+      retryBackoffMs: [1000, 3000],
+      maxAttempts: 3,
+      nowFn: () => clock,
+      executor: async (task) => {
+        calls++;
+        if (mode === "auth") throw new Error("AUTH_EXPIRED: 抖店登录已失效");
+        if (mode === "transient") throw new Error("network timeout");
+        return { handled: task.kind };
+      },
+    });
+
+    // 1) Idempotency dedup
+    const e1 = q1.enqueue({ kind: "sync_orders", idempotencyKey: "sync_wave_1" });
+    const e2 = q1.enqueue({ kind: "sync_orders", idempotencyKey: "sync_wave_1" });
+    assert.equal(e1.deduplicated, false);
+    assert.equal(e2.deduplicated, true);
+    assert.equal(e1.task.id, e2.task.id);
+
+    // 2) Exponential backoff -> dead_letter after 3 transient failures
+    await q1.drain();
+    assert.equal(q1.getSnapshot().counts.retrying, 1);
+    clock += 1001;
+    await q1.drain();
+    assert.equal(q1.getSnapshot().counts.retrying, 1);
+    clock += 3001;
+    await q1.drain();
+    assert.equal(q1.getSnapshot().counts.dead_letter, 1);
+    assert.equal(calls, 3);
+
+    // 3) Replay dead_letter -> trips auth breaker -> resume() -> succeeds
+    mode = "auth";
+    const resumedDlq = q1.resume(e1.task.id);
+    assert.equal(resumedDlq.resumedCount, 1);
+    await q1.drain();
+    assert.equal(q1.getSnapshot().breakerState, "paused_auth");
+    assert.equal(q1.getSnapshot().counts.paused_auth, 1);
+
+    mode = "ok";
+    q1.resume();
+    await q1.drain();
+    assert.equal(q1.getSnapshot().breakerState, "closed");
+    assert.equal(q1.getSnapshot().counts.succeeded, 1);
+
+    // 4) Crash recovery: simulate process killed mid-task (`status: "running"` persisted on disk)
+    const raw = JSON.parse(fs.readFileSync(queuePath, "utf8")) as { breakerState: string; tasks: Array<Record<string, unknown>> };
+    raw.tasks.unshift({
+      id: "tsk_crashed_01",
+      kind: "reconcile",
+      idempotencyKey: "rec_crash_1",
+      payload: {},
+      status: "running",
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: clock,
+      updatedAt: clock,
+    });
+    fs.writeFileSync(queuePath, JSON.stringify(raw), "utf8");
+
+    const q2 = new WorkstationTaskQueue({
+      queuePath,
+      nowFn: () => clock + 5000,
+      executor: async () => ({ recovered: true }),
+    });
+    assert.equal(q2.getSnapshot().counts.queued, 1, "stale running task must recover to queued on boot");
+    const drained = await q2.drain();
+    assert.equal(drained.succeeded, 1);
+    assert.equal(q2.getSnapshot().counts.queued, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// M8: Wave-1 P0 Workstation Security (Origin allowlist) & No Positional Waybill Zipping
+// ============================================================================
+test("M8: Workstation enforces Origin allowlist on HTTP/WS and never positionally zips multi-order waybills", async () => {
+  assert.equal(isAllowedWorkstationOrigin(undefined), true);
+  assert.equal(isAllowedWorkstationOrigin("http://127.0.0.1:3880"), true);
+  assert.equal(isAllowedWorkstationOrigin("http://localhost:3880"), true);
+  assert.equal(isAllowedWorkstationOrigin("https://demo.tcloudbaseapp.com"), true);
+  assert.equal(isAllowedWorkstationOrigin("https://evil.example.com"), false);
+  assert.equal(isAllowedWorkstationOrigin("null"), false);
+
+  // Live HTTP 403 check on untrusted Origin vs 200 on allowed localhost Origin
+  const ws = createWorkstationServer({ statePath: null, queuePath: null });
+  await new Promise<void>((resolve) => ws.server.listen(0, "127.0.0.1", resolve));
+  const addr = ws.server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  try {
+    const badRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: { Origin: "https://evil.example.com" } });
+    assert.equal(badRes.status, 403);
+    const okRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: { Origin: "http://127.0.0.1:3880" } });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("access-control-allow-origin"), "http://127.0.0.1:3880");
+    const healthJson = (await okRes.json()) as { ok: boolean; data?: { queue?: { breakerState?: string } } };
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.data?.queue?.breakerState, "closed");
+  } finally {
+    ws.closeTransport();
+    ws.wsHub.closeAll();
+    await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+  }
+});
+
+// ============================================================================
+// M9: Wave-2 WAL Queue retry timer auto-drain, paused_auth dedupe & active-task cap preservation
+// ============================================================================
+test("M9: WorkstationTaskQueue auto-drains retries via timer, deduplicates paused_auth, and never truncates active tasks", async () => {
+  let attempts = 0;
+  const q = new WorkstationTaskQueue({
+    queuePath: null,
+    retryBackoffMs: [25, 25],
+    maxAttempts: 3,
+    maxRetainedTasks: 3,
+    executor: async (task) => {
+      if (task.idempotencyKey === "auth_trip") throw new Error("AUTH_EXPIRED: 401");
+      attempts++;
+      if (attempts === 1) throw new Error("ECONNRESET transient");
+      return { ok: true, attempts };
+    },
+  });
+  try {
+    // 1) Auto-retry timer drains retrying task without manual second drain()
+    q.enqueue({ kind: "sync_orders", idempotencyKey: "auto_retry_1" });
+    await q.drain();
+    assert.equal(q.getSnapshot().counts.retrying, 1);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(q.getSnapshot().counts.succeeded, 1, "retry timer must auto-drain retrying task");
+    assert.equal(attempts, 2);
+
+    // 2) paused_auth deduplication prevents pileup while breaker is open
+    q.enqueue({ kind: "sync_orders", idempotencyKey: "auth_trip" });
+    await q.drain();
+    assert.equal(q.getSnapshot().breakerState, "paused_auth");
+    const dupPaused = q.enqueue({ kind: "sync_orders", idempotencyKey: "auth_trip" });
+    assert.equal(dupPaused.deduplicated, true, "enqueue while paused_auth must deduplicate");
+
+    // 3) Active tasks are NEVER truncated even when active count exceeds maxRetainedTasks (3)
+    for (let i = 0; i < 5; i++) {
+      q.enqueue({ kind: "reconcile", idempotencyKey: `keep_active_${i}` });
+    }
+    const snap = q.getSnapshot();
+    assert.equal(snap.counts.queued, 5, "all 5 queued active tasks must be preserved");
+    assert.equal(snap.counts.paused_auth, 1, "paused_auth task must also be preserved");
+    assert.equal(snap.counts.succeeded, 0, "succeeded history evicted first when over cap");
+  } finally {
+    q.dispose();
   }
 });

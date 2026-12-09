@@ -1,0 +1,384 @@
+import crypto from "node:crypto";
+import {
+  AppError,
+  COLLECTIONS,
+  ERROR_CODES,
+  HOUR_MS,
+  type NotificationDoc,
+  type OrderPackageDoc,
+  type PhotoReviewDoc,
+  type SystemConfigDoc,
+} from "@wxtz/shared";
+import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "./config.ts";
+import { countOccupiedDoudianShopSlots } from "./doudian.ts";
+import type { DbAdapter } from "./db.ts";
+
+export type CircuitState = "closed" | "open" | "half_open";
+
+export interface CircuitBreakerOptions {
+  name: string;
+  failureThreshold?: number;
+  cooldownMs?: number;
+  now?: () => number;
+}
+
+export interface CircuitBreakerSnapshot {
+  name: string;
+  state: CircuitState;
+  consecutiveFailures: number;
+  openedAt: number | null;
+  remainingCooldownMs: number;
+}
+
+/** Lightweight fail-fast circuit breaker protecting external gateways (WeChat Pay, Kuaidi100, Doudian). */
+export class CircuitBreaker {
+  private readonly name: string;
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
+  private readonly now: () => number;
+  private state: CircuitState = "closed";
+  private consecutiveFailures = 0;
+  private openedAt: number | null = null;
+
+  constructor(opts: CircuitBreakerOptions) {
+    this.name = opts.name;
+    this.failureThreshold = Math.max(1, opts.failureThreshold ?? 5);
+    this.cooldownMs = Math.max(100, opts.cooldownMs ?? 60_000);
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  getState(): CircuitBreakerSnapshot {
+    const t = this.now();
+    const remainingCooldownMs =
+      this.state === "open" && this.openedAt !== null ? Math.max(0, this.cooldownMs - (t - this.openedAt)) : 0;
+    return {
+      name: this.name,
+      state: this.state,
+      consecutiveFailures: this.consecutiveFailures,
+      openedAt: this.openedAt,
+      remainingCooldownMs,
+    };
+  }
+
+  reset(): void {
+    this.state = "closed";
+    this.consecutiveFailures = 0;
+    this.openedAt = null;
+  }
+
+  async execute<T>(fn: () => Promise<T>): Promise<T> {
+    const t = this.now();
+    if (this.state === "open") {
+      const elapsed = this.openedAt !== null ? t - this.openedAt : 0;
+      if (elapsed < this.cooldownMs) {
+        const remainingCooldownMs = this.cooldownMs - elapsed;
+        throw new AppError(
+          ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+          `外部通道 ${this.name} 熔断保护中，请 ${Math.ceil(remainingCooldownMs / 1000)} 秒后重试`,
+          { circuitName: this.name, state: "open", remainingCooldownMs },
+        );
+      }
+      this.state = "half_open";
+    }
+
+    try {
+      const res = await fn();
+      this.reset();
+      return res;
+    } catch (err) {
+      this.consecutiveFailures += 1;
+      if (this.state === "half_open" || this.consecutiveFailures >= this.failureThreshold) {
+        this.state = "open";
+        this.openedAt = this.now();
+      }
+      throw err;
+    }
+  }
+}
+
+export const DLQ_SCENE = "dlq_external_call";
+
+export interface DeadLetterRecord {
+  id: string;
+  service: string;
+  operation: string;
+  targetId?: string;
+  errorMessage: string;
+  retryCount: number;
+  status: "open" | "resolved";
+  payload?: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+  resolvedBy?: string;
+  resolvedAt?: number;
+  resolutionNote?: string;
+}
+
+function sanitizeIdPart(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
+}
+
+/**
+ * Records a failed external side-effect into the durable dead-letter queue (`notifications`, `scene: dlq_external_call`).
+ * Calling repeatedly with the same deterministic `(service, operation, targetId)` increments `retryCount` instead of duplicating rows.
+ */
+export async function recordDeadLetter(
+  db: DbAdapter,
+  p: {
+    id?: string;
+    service: string;
+    operation: string;
+    targetId?: string;
+    errorMessage: string;
+    payload?: Record<string, unknown>;
+    nowUtcMs?: number;
+  },
+): Promise<{ id: string; retryCount: number; created: boolean }> {
+  const now = p.nowUtcMs ?? Date.now();
+  const id =
+    p.id?.trim() ||
+    (p.targetId
+      ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}`
+      : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`);
+
+  const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
+  if (existing && existing.scene === DLQ_SCENE) {
+    const prevCount = typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1;
+    const retryCount = prevCount + 1;
+    await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+      ...existing,
+      status: "queued",
+      payload: {
+        ...(existing.payload ?? {}),
+        service: p.service,
+        operation: p.operation,
+        ...(p.targetId ? { targetId: p.targetId } : {}),
+        errorMessage: p.errorMessage.slice(0, 500),
+        retryCount,
+        ...(p.payload ? { meta: p.payload } : {}),
+      },
+      updatedAt: now,
+    });
+    return { id, retryCount, created: false };
+  }
+
+  await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: id,
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: DLQ_SCENE,
+    status: "queued",
+    payload: {
+      service: p.service,
+      operation: p.operation,
+      ...(p.targetId ? { targetId: p.targetId } : {}),
+      errorMessage: p.errorMessage.slice(0, 500),
+      retryCount: 1,
+      ...(p.payload ? { meta: p.payload } : {}),
+    },
+    createdAt: now,
+    updatedAt: now,
+  });
+  return { id, retryCount: 1, created: true };
+}
+
+function toDeadLetterRecord(doc: NotificationDoc): DeadLetterRecord {
+  const pl = (doc.payload ?? {}) as Record<string, unknown>;
+  return {
+    id: doc._id,
+    service: typeof pl.service === "string" ? pl.service : "unknown",
+    operation: typeof pl.operation === "string" ? pl.operation : "unknown",
+    ...(typeof pl.targetId === "string" ? { targetId: pl.targetId } : {}),
+    errorMessage: typeof pl.errorMessage === "string" ? pl.errorMessage : "",
+    retryCount: typeof pl.retryCount === "number" ? pl.retryCount : 1,
+    status: doc.status === "queued" ? "open" : "resolved",
+    ...(pl.meta && typeof pl.meta === "object" ? { payload: pl.meta as Record<string, unknown> } : {}),
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    ...(typeof pl.resolvedBy === "string" ? { resolvedBy: pl.resolvedBy } : {}),
+    ...(typeof pl.resolvedAt === "number" ? { resolvedAt: pl.resolvedAt } : {}),
+    ...(typeof pl.resolutionNote === "string" ? { resolutionNote: pl.resolutionNote } : {}),
+  };
+}
+
+export async function listOpenDeadLetters(db: DbAdapter, limit = 50): Promise<DeadLetterRecord[]> {
+  const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+  const docs = await db.findWhere<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    { channel: "system_alert", scene: DLQ_SCENE, status: "queued" },
+    undefined,
+    { orderBy: { field: "updatedAt", direction: "desc" }, limit: bounded },
+  );
+  return docs.map(toDeadLetterRecord);
+}
+
+export async function resolveDeadLetter(
+  db: DbAdapter,
+  p: { id: string; resolvedBy: string; note?: string; nowUtcMs?: number },
+): Promise<DeadLetterRecord> {
+  const now = p.nowUtcMs ?? Date.now();
+  const doc = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, p.id);
+  if (!doc || doc.scene !== DLQ_SCENE) {
+    throw new AppError(ERROR_CODES.NOT_FOUND, `死信记录不存在：${p.id}`);
+  }
+  const updated: NotificationDoc = {
+    ...doc,
+    status: "sent",
+    payload: {
+      ...(doc.payload ?? {}),
+      resolvedBy: p.resolvedBy,
+      resolvedAt: now,
+      ...(p.note ? { resolutionNote: p.note } : {}),
+    },
+    updatedAt: now,
+  };
+  await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, updated);
+  return toDeadLetterRecord(updated);
+}
+
+export type HealthSeverity = "green" | "yellow" | "red";
+
+export interface HealthCheckItem {
+  status: HealthSeverity;
+  summary: string;
+  metrics: Record<string, unknown>;
+}
+
+export interface SystemHealthReport {
+  healthy: boolean;
+  status: HealthSeverity;
+  checkedAt: number;
+  checks: {
+    ledgerReconcile: HealthCheckItem;
+    deadLetters: HealthCheckItem;
+    manualBacklog: HealthCheckItem;
+    analyticsFreshness: HealthCheckItem;
+    doudianSlots: HealthCheckItem;
+    taxHeadroom: HealthCheckItem;
+  };
+}
+
+const SEVERITY_RANK: Record<HealthSeverity, number> = { green: 0, yellow: 1, red: 2 };
+
+function worstSeverity(items: readonly HealthSeverity[]): HealthSeverity {
+  let worst: HealthSeverity = "green";
+  for (const s of items) {
+    if (SEVERITY_RANK[s] > SEVERITY_RANK[worst]) worst = s;
+  }
+  return worst;
+}
+
+/**
+ * Runs a bounded O(1)/indexed canary health probe across ledger parity, DLQ depth,
+ * manual queues, analytics snapshot freshness, Doudian 500-slot caps, and tax brake headroom.
+ */
+export async function runSystemHealthCheck(
+  db: DbAdapter,
+  opts: { nowUtcMs?: number; currentMonthSalesFen: number },
+): Promise<SystemHealthReport> {
+  const now = opts.nowUtcMs ?? Date.now();
+
+  const [reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, d1Used, d2Used] = await Promise.all([
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"),
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "analyticsSnapshot"),
+    listOpenDeadLetters(db, 50),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }, undefined, { limit: 100 }),
+    db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }, undefined, { limit: 100 }),
+    getTypedConfig(db, "finance"),
+    countOccupiedDoudianShopSlots(db, "D1"),
+    countOccupiedDoudianShopSlots(db, "D2"),
+  ]);
+
+  const recVal = (reconcileDoc?.value ?? {}) as Record<string, unknown>;
+  const recMismatch = typeof recVal.mismatchCount === "number" ? recVal.mismatchCount : 0;
+  const recOk = recVal.ok !== false && recMismatch === 0;
+  const recAt = typeof recVal.reconciledAt === "number" ? recVal.reconciledAt : null;
+  const recAgeHours = recAt !== null ? Number(((now - recAt) / HOUR_MS).toFixed(1)) : null;
+  const ledgerStatus: HealthSeverity = !recOk
+    ? "red"
+    : recAgeHours !== null && recAgeHours > 36
+      ? "yellow"
+      : "green";
+  const ledgerReconcile: HealthCheckItem = {
+    status: ledgerStatus,
+    summary: !recOk
+      ? `日终对账发现 ${recMismatch} 处账实差异`
+      : recAt === null
+        ? "尚未执行首次日终对账"
+        : recAgeHours !== null && recAgeHours > 36
+          ? `最近对账已超过 ${recAgeHours} 小时`
+          : "复式账本 0 差额",
+    metrics: { ok: recOk, mismatchCount: recMismatch, reconciledAt: recAt, ageHours: recAgeHours },
+  };
+
+  const dlqCount = openDlq.length;
+  const deadLetters: HealthCheckItem = {
+    status: dlqCount >= 10 ? "red" : dlqCount > 0 ? "yellow" : "green",
+    summary: dlqCount === 0 ? "外部调用死信队列为空" : `存在 ${dlqCount} 条待处理外部调用死信`,
+    metrics: { openCount: dlqCount },
+  };
+
+  const manualHoldCount = manualHoldPkgs.length;
+  const needsAdminCount = needsAdminReviews.length;
+  const backlogTotal = manualHoldCount + needsAdminCount;
+  const manualBacklog: HealthCheckItem = {
+    status: backlogTotal >= 20 ? "red" : backlogTotal >= 5 ? "yellow" : "green",
+    summary: backlogTotal === 0 ? "人工介入积压为 0" : `人工待处理 ${backlogTotal} 项（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}）`,
+    metrics: { manualHoldCount, needsAdminCount, total: backlogTotal },
+  };
+
+  const snapAt = typeof analyticsDoc?.value?.computedAt === "number" ? analyticsDoc.value.computedAt : null;
+  const snapAgeHours = snapAt !== null ? Number(((now - snapAt) / HOUR_MS).toFixed(1)) : null;
+  const analyticsFreshness: HealthCheckItem = {
+    status: snapAgeHours !== null && snapAgeHours > 24 ? "yellow" : "green",
+    summary:
+      snapAt === null
+        ? "看板快照按需首次生成"
+        : snapAgeHours !== null && snapAgeHours > 24
+          ? `经营快照已过时 ${snapAgeHours} 小时`
+          : "经营快照在新鲜窗口内",
+    metrics: {
+      computedAt: snapAt,
+      ageHours: snapAgeHours,
+      sampledPackages: typeof analyticsDoc?.value?.sampledPackages === "number" ? analyticsDoc.value.sampledPackages : 0,
+    },
+  };
+
+  const maxSlotsUsed = Math.max(d1Used, d2Used);
+  const doudianSlots: HealthCheckItem = {
+    status: maxSlotsUsed >= 495 ? "red" : maxSlotsUsed >= 450 ? "yellow" : "green",
+    summary: `抖店地址库槽位 D1=${d1Used}/500 · D2=${d2Used}/500`,
+    metrics: { d1Used, d2Used, limit: 500 },
+  };
+
+  const warnFen = Number(finCfg.monthlyRevenueTaxAlertFen ?? DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen);
+  const brakeFen = Number(finCfg.taxBrakeFen ?? DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
+  const ceilingFen = Number(finCfg.solePropMonthlyCeilingFen ?? DEFAULT_SETTINGS_VALUES.finance.solePropMonthlyCeilingFen);
+  const salesFen = opts.currentMonthSalesFen;
+  const taxStatus: HealthSeverity = salesFen >= brakeFen ? "red" : salesFen >= warnFen ? "yellow" : "green";
+  const taxHeadroom: HealthCheckItem = {
+    status: taxStatus,
+    summary:
+      taxStatus === "red"
+        ? `本月营收已触达刹车线（${Math.round(salesFen / 100)} 元）`
+        : taxStatus === "yellow"
+          ? `本月营收接近预警线（${Math.round(salesFen / 100)} 元）`
+          : `免税额度充裕（本月 ${Math.round(salesFen / 100)} 元）`,
+    metrics: {
+      currentMonthSalesFen: salesFen,
+      warnFen,
+      brakeFen,
+      ceilingFen,
+      remainingToBrakeFen: Math.max(0, brakeFen - salesFen),
+    },
+  };
+
+  const checks = { ledgerReconcile, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom };
+  const overall = worstSeverity(Object.values(checks).map((c) => c.status));
+  return {
+    healthy: overall !== "red",
+    status: overall,
+    checkedAt: now,
+    checks,
+  };
+}

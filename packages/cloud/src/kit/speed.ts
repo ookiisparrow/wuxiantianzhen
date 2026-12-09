@@ -9,29 +9,45 @@ const MAX_DAILY_CAPACITY_MIN = 720;
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
 /**
- * Exponentially smooths a weaver's delivery speed factor within [0.6, 1.3] upon shipment.
- * Skips ready-stock reuse packages; preserves existing speedFactor on non-positive elapsed duration.
+ * Exponentially smooths a weaver's delivery speed factor within [0.6, 1.3] upon shipment,
+ * and increments `completedOrderCount` atomically so admin queries never scan historical packages.
+ * Skips speedFactor smoothing on ready-stock reuse packages while still incrementing completedOrderCount.
  */
 export async function updateWeaverSpeedFactorOnShipped(
   db: DbAdapter,
   pkg: OrderPackageDoc,
   shippedAtMs: number,
 ): Promise<number | null> {
-  if (
-    pkg.isReadyStockReuse ||
-    !pkg.assignedWeaverId ||
-    !pkg.acceptedAt ||
-    !Number.isFinite(pkg.acceptedAt) ||
-    !Number.isFinite(shippedAtMs) ||
-    !Number.isFinite(pkg.totalMin) ||
-    pkg.totalMin <= 0
-  ) {
+  if (!pkg.assignedWeaverId || !Number.isFinite(shippedAtMs)) {
     return null;
   }
 
-  const rawElapsedMs = shippedAtMs - pkg.acceptedAt;
+  const canSmoothSpeed =
+    !pkg.isReadyStockReuse &&
+    Boolean(pkg.acceptedAt) &&
+    Number.isFinite(pkg.acceptedAt) &&
+    Number.isFinite(pkg.totalMin) &&
+    pkg.totalMin > 0;
+
+  if (!canSmoothSpeed) {
+    await db.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      pkg.assignedWeaverId,
+      () => true,
+      (u) => ({ ...u, completedOrderCount: (u.completedOrderCount ?? 0) + 1, updatedAt: shippedAtMs }),
+    );
+    return null;
+  }
+
+  const rawElapsedMs = shippedAtMs - pkg.acceptedAt!;
   if (!Number.isFinite(rawElapsedMs) || rawElapsedMs <= 0) {
-    const existing = await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId);
+    const upd = await db.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      pkg.assignedWeaverId,
+      () => true,
+      (u) => ({ ...u, completedOrderCount: (u.completedOrderCount ?? 0) + 1, updatedAt: shippedAtMs }),
+    );
+    const existing = upd.doc ?? (await db.get<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId));
     return !existing ? null : Number.isFinite(existing.speedFactor) && existing.speedFactor > 0 ? existing.speedFactor : 1.0;
   }
 
@@ -45,7 +61,12 @@ export async function updateWeaverSpeedFactorOnShipped(
       const expectedWallMin = Math.max(pkg.totalMin, Math.round((pkg.totalMin / dailyCapMin) * MINUTES_PER_DAY));
       const sampleFactor = clamp(expectedWallMin / elapsedMin, 0.6, 1.3);
       const blended = (u.speedFactor || 1.0) * 0.9 + sampleFactor * 0.1;
-      return { ...u, speedFactor: Math.round(clamp(blended, 0.6, 1.3) * 1000) / 1000, updatedAt: shippedAtMs };
+      return {
+        ...u,
+        speedFactor: Math.round(clamp(blended, 0.6, 1.3) * 1000) / 1000,
+        completedOrderCount: (u.completedOrderCount ?? 0) + 1,
+        updatedAt: shippedAtMs,
+      };
     },
   );
   return res.updated && res.doc ? res.doc.speedFactor : null;

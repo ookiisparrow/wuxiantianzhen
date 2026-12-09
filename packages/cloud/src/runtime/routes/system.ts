@@ -3,10 +3,12 @@ import {
   type PaymentDoc, type RefundDoc, type SystemConfigDoc, type UserDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../../kit/alerts.ts";
+import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
 import { getTypedConfig, mergeSystemConfig, readConfigValue } from "../../kit/config.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
-import { requirePlainObject, requireString } from "../../kit/parse.ts";
+import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
+import { recordDeadLetter } from "../../kit/resilience.ts";
 import { releaseExpiredReservations } from "../../kit/stockLock.ts";
 import { transitionDoc } from "../../kit/transition.ts";
 import {
@@ -61,7 +63,16 @@ export const routes: RouteMap = {
             const upd = await mall.resolvePendingRefundByAdmin(ctx.db, {
               refundId: refDoc._id, adminUserId: "wxpay_refund_webhook", approve: true,
               paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics, nowUtcMs: now,
-            }).catch(() => null);
+            }).catch(async (err: unknown) => {
+              await recordDeadLetter(ctx.db, {
+                service: "wxpay",
+                operation: "refund_webhook_resolve",
+                targetId: refDoc._id,
+                errorMessage: errMsgOf(err),
+                nowUtcMs: now,
+              }).catch(() => {});
+              return null;
+            });
             if (upd) handled = { refundId: upd._id, refundStatus: upd.status };
           } else if (eventType === "REFUND.ABNORMAL" || eventType === "REFUND.CLOSED" || refundStatus === "ABNORMAL" || refundStatus === "CLOSED") {
             const tr = await transitionDoc(ctx.db, COLLECTIONS.REFUNDS, refDoc, "failed", { completedAt: now }, now);
@@ -125,10 +136,11 @@ export const routes: RouteMap = {
     });
   },
 
-  "cron.dispatchTick": cronRoute(async ({ ctx, now }) => {
+  "cron.dispatchTick": cronRoute(async ({ ctx, now }, p) => {
     const dispCfg = await getTypedConfig(ctx.db, "dispatch");
     const mpHorizonDays = typeof dispCfg.miniappHorizonDays === "number" ? dispCfg.miniappHorizonDays : undefined;
     const liveHorizonDays = typeof dispCfg.douyinHorizonDays === "number" ? dispCfg.douyinHorizonDays : undefined;
+    const maxWaitingPerTick = optionalBoundedInt(p.maxWaitingPerTick, "maxWaitingPerTick", 1, 500);
     const dispatchWindow =
       typeof dispCfg.dispatchStart === "string" && dispCfg.dispatchStart && typeof dispCfg.dispatchEnd === "string" && dispCfg.dispatchEnd
         ? { start: dispCfg.dispatchStart, end: dispCfg.dispatchEnd }
@@ -137,6 +149,7 @@ export const routes: RouteMap = {
       nowUtcMs: now,
       ...(mpHorizonDays !== undefined ? { mpHorizonDays } : {}),
       ...(liveHorizonDays !== undefined ? { liveHorizonDays } : {}),
+      ...(maxWaitingPerTick !== undefined ? { maxWaitingPerTick } : {}),
       ...(dispatchWindow ? { dispatchWindow } : {}),
     });
   }),
@@ -176,10 +189,15 @@ export const routes: RouteMap = {
     return out;
   }),
 
-  "cron.dailySettleAndReconcile": cronRoute(async ({ ctx, now }) => {
+  "cron.dailySettleAndReconcile": cronRoute(async ({ ctx, now }, p) => {
     const settle = await fulfillment.sweepSettleEligiblePackages(ctx.db, now);
     const weavers = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver" });
-    const rec = await reconcileAllWeaverAccounts(ctx.db, weavers.map((w) => w._id));
+    const rec = await reconcileAllWeaverAccounts(
+      ctx.db,
+      weavers.map((w) => w._id),
+      { incremental: true, nowUtcMs: now, forceFullScan: p.forceFullScan === true },
+    );
+    await computeAndPersistAnalyticsSnapshot(ctx.db, now).catch(() => null);
     const ymd = formatCstCompactYmd(now);
 
     await mergeSystemConfig(ctx.db, "dailyReconcile", {

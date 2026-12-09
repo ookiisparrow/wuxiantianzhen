@@ -180,7 +180,7 @@ export async function markPackageOrdersFulfilledTx(
   nowUtcMs: number,
 ): Promise<number> {
   let updatedCount = 0;
-  for (const orderId of new Set(pkg.orderIds.filter(Boolean))) {
+  for (const orderId of new Set((pkg.orderIds ?? []).filter(Boolean))) {
     const upd = await tx.atomicUpdate<OrderDoc>(
       COLLECTIONS.ORDERS,
       orderId,

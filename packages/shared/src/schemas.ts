@@ -72,6 +72,8 @@ export interface UserDoc {
   restDays: string[];
   dailyCapacityMin: number;
   speedFactor: number;
+  /** Incrementally maintained shipped-package counter so admin.listWeavers avoids full-table orderPackages scans. */
+  completedOrderCount?: number;
   stockQuota: Record<string, number>;
   savedYarnDraft?: Record<string, number>;
   creditScore: number;
@@ -197,6 +199,14 @@ export interface StyleDoc {
   enrollmentQuota?: number;
   enrollmentMinOrderCount?: number;
   licenseDocId?: string;
+  /** Bound Doudian product_id (persisted from listing clone or order capture so stock sync survives restarts). */
+  doudianProductId?: string;
+  /** Explicit whitelist for automatic shelf-stock replenishment (default false: only emergency decreases run). */
+  autoSyncDoudianStock?: boolean;
+  /** True when SKU is a zero-profit traffic/entry SKU. */
+  isZeroProfitSku?: boolean;
+  /** Extra pure labor bonus (Fen) for custom-embroidery variant. */
+  customCraftBonusFen?: Fen;
   status: "draft" | "active" | "archived";
 }
 
@@ -221,6 +231,7 @@ export interface PatternStep {
   stitchCount?: number;
   note?: string;
   imageFileId?: string;
+  videoId?: string;
 }
 
 export interface PatternModuleDoc {

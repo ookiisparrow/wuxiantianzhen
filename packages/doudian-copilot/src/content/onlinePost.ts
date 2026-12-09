@@ -968,7 +968,7 @@ export async function handleScrapeOnlinePostPending(params?: { maxPages?: number
 export async function handleCancelUnpickedWaybill(params: {
   externalOrderId: string;
   trackingNo: string;
-}): Promise<{ cancelled: boolean; reason: string }> {
+}): Promise<{ cancelled: boolean; alreadyCancelled?: boolean; reason: string }> {
   await handleSwitchOnlinePostTab("shipped");
   const queryInp = [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea")].find(
     (el) => isVisible(el) && !el.disabled && !el.readOnly && /多个单号|订单号|运单号/.test((el.getAttribute("placeholder") ?? "").trim()),
@@ -990,7 +990,7 @@ export async function handleCancelUnpickedWaybill(params: {
   if (!targetRow) return { cancelled: false, reason: `未在「已寄件」找到订单 ${params.externalOrderId}` };
 
   const rowTxt = normText(targetRow);
-  if (isCancelledShippedWaybillText(rowTxt)) return { cancelled: true, reason: "该运单已处于商家取消状态" };
+  if (isCancelledShippedWaybillText(rowTxt)) return { cancelled: true, alreadyCancelled: true, reason: "该运单已处于商家取消状态" };
   if (/已揽收|运输中|派送中|已签收/.test(rowTxt)) {
     return { cancelled: false, reason: "快递员已扫描揽收，禁止自动取消寄件" };
   }
@@ -1042,6 +1042,23 @@ export async function handleCancelAndReshipOrder(
   const cancelRes = await handleCancelUnpickedWaybill({ externalOrderId: params.externalOrderId, trackingNo: params.trackingNo });
   if (!cancelRes.cancelled) return { reshipped: false, reason: `自动取消旧单失败：${cancelRes.reason}` };
 
+  // Guard against double-reship loop: if a live non-cancelled replacement waybill already exists for this order, return it instead of clicking 重新寄件 again
+  const preCheck = await handleScrapeShippedWaybills({ maxPages: 1, orderIds: [params.externalOrderId] });
+  const existingReplacement = preCheck.rows.find(
+    (r) => r.externalOrderIds.includes(params.externalOrderId) && r.trackingNo && r.trackingNo !== params.trackingNo,
+  );
+  if (existingReplacement) {
+    return {
+      reshipped: true,
+      reason: `检测到已有新有效运单 ${existingReplacement.trackingNo}，跳过重复点击重新寄件`,
+      newTrackingNo: existingReplacement.trackingNo,
+      newCarrierCode: existingReplacement.carrierCode,
+      courierName: existingReplacement.courierName,
+      courierPhone: existingReplacement.courierPhone,
+      stationPhone: existingReplacement.stationPhone,
+    };
+  }
+
   const targetRow = visibleRows().find((tr) => normText(tr).includes(params.externalOrderId));
   const reshipBtn = targetRow ? findClickableButtonByText([/^重新寄件$/], targetRow) : null;
   if (!reshipBtn) return { reshipped: false, reason: "旧单已取消，但未找到「重新寄件」按钮" };
@@ -1080,9 +1097,14 @@ export async function handleCancelAndReshipOrder(
     return { reshipped: false, reason: `重约提交未通过安全门禁：${submitRes.reason}` };
   }
 
-  await domSleep(1400);
-  const scraped = await handleScrapeShippedWaybills({ maxPages: 1, orderIds: [params.externalOrderId] });
-  const fresh = scraped.rows.find((r) => r.externalOrderIds.includes(params.externalOrderId) && r.trackingNo !== params.trackingNo);
+  // Poll 已寄件 up to 4x2.5s for async carrier waybill allocation before giving up
+  let fresh: ScrapedShippedRow | undefined;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await domSleep(attempt === 0 ? 1500 : 2500);
+    const scraped = await handleScrapeShippedWaybills({ maxPages: 1, orderIds: [params.externalOrderId] });
+    fresh = scraped.rows.find((r) => r.externalOrderIds.includes(params.externalOrderId) && r.trackingNo !== params.trackingNo);
+    if (fresh) break;
+  }
   if (!fresh) return { reshipped: true, reason: "重约已提交，新运单号将在下周期自动补回传" };
   return {
     reshipped: true,

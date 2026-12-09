@@ -6,6 +6,8 @@ export * from "./drivers/openApiDriver.ts";
 export * from "./egoDriver.ts";
 export * from "./jsonParsers.ts";
 export * from "./server.ts";
+export * from "./stateStore.ts";
+export * from "./taskQueue.ts";
 export * from "./wsServer.ts";
 export * from "./xlsxFallback.ts";
 export * from "./writers/addressPrefillWriter.ts";

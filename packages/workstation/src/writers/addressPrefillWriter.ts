@@ -1,4 +1,4 @@
-import { validateNewAddressForm } from "../../../doudian-copilot/src/core/extractors.ts";
+import { validateNewAddressForm } from "@wxtz/shared";
 import type { WeaverAddressSyncAction, WeaverAddressSyncResult } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";

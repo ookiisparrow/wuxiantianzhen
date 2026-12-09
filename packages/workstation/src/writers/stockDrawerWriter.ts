@@ -49,18 +49,22 @@ export async function runStockDrawerSyncWriter(
 
     const currentStock = target.currentShelfStock ?? matched!.stockNum;
     const productId = target.productId ?? matched?.productId;
+    const allowIncrease = target.allowAutoIncrease !== false;
     const needDown = currentStock > target.targetStock;
-    const needUp = currentStock < target.targetStock && (currentStock === 0 || target.targetStock - currentStock >= minInc);
+    const needUp = allowIncrease && currentStock < target.targetStock && (currentStock === 0 || target.targetStock - currentStock >= minInc);
 
     if (!needDown && !needUp) {
       skippedAligned++;
+      const blockedByWhitelist = !allowIncrease && currentStock < target.targetStock;
       details.push({
         skuCode: target.skuCode,
         ...(productId ? { productId } : {}),
         previousStock: currentStock,
         targetStock: target.targetStock,
         action: "skipped_aligned",
-        message: `当前在架 ${currentStock} 与安全水位 ${target.targetStock} 已对齐，免改`,
+        message: blockedByWhitelist
+          ? `非自动补库白名单款式，保持当前在架 ${currentStock}（安全水位 ${target.targetStock}，仅允许超卖应急下调）`
+          : `当前在架 ${currentStock} 与安全水位 ${target.targetStock} 已对齐，免改`,
       });
       continue;
     }

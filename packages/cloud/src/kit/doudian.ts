@@ -20,16 +20,26 @@ export interface DoudianAddressTodoDetailed extends DoudianAddressTodoItem {
   address?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">;
 }
 
-export async function countOccupiedDoudianShopSlots(db: DbAdapter, shopId: string, excludeUserId?: string): Promise<number> {
+export function countOccupiedSlotsFromWeavers(
+  weavers: readonly UserDoc[],
+  shopId: string,
+  excludeUserId?: string,
+): number {
   const normalizedShop = normalizeDoudianShopId(shopId);
-  const liveWeavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" });
-  return liveWeavers.filter(
+  return weavers.filter(
     (u) =>
       u._id !== excludeUserId &&
+      u.pool === "live" &&
+      u.funnelStage === "approved" &&
       normalizeDoudianShopId(u.doudianShopId) === normalizedShop &&
       u.doudianAddrSyncState !== "cold_evicted" &&
       u.doudianAddrSyncState !== "retired",
   ).length;
+}
+
+export async function countOccupiedDoudianShopSlots(db: DbAdapter, shopId: string, excludeUserId?: string): Promise<number> {
+  const liveWeavers = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" });
+  return countOccupiedSlotsFromWeavers(liveWeavers, shopId, excludeUserId);
 }
 
 function pendingSyncWeavers(liveWeavers: readonly UserDoc[], shopId?: string): UserDoc[] {

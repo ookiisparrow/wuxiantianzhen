@@ -795,10 +795,9 @@ export async function recordPackageLogisticsLoss(
 
   const { craftTotal } = sumPackageCraftAndYarn(pkg);
   const primaryOrderId = pkg.orderIds[0] ?? pkg._id;
-  const [shipDoc, orderMap, priorRefs] = await Promise.all([
+  const [shipDoc, orderMap] = await Promise.all([
     db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
     pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
-    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
   ]);
 
   const totalOrderPaidFen = sumOrdersPaidFen(pkg.orderIds, orderMap);
@@ -807,53 +806,92 @@ export async function recordPackageLogisticsLoss(
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, `丢件买家赔付金额 (${buyerRefundFen}) 不得超过关联订单实付总额 (${totalOrderPaidFen})`);
   }
 
-  const rId = refundId(primaryOrderId, priorRefs.length + 1);
-  let wxRefundId: string | undefined;
-  if (pkg.channel === "mp_wechat" && buyerRefundFen > 0) {
-    if (params.paymentPort) {
-      let remaining = buyerRefundFen as number;
-      const targets = pkg.orderIds.length > 0 ? pkg.orderIds : [primaryOrderId];
-      for (let idx = 0; idx < targets.length && remaining > 0; idx++) {
-        const oid = targets[idx]!;
-        const ord = orderMap.get(oid);
-        const sliceFen = asPositiveFen(Math.min(remaining, ord ? (ord.totalPaidFen as number) : remaining));
-        const gwId = await callWxInitiateRefund(db, params.paymentPort, {
-          orderId: oid, outRefundNo: idx === 0 ? rId : `${rId}_${idx}`, refundFen: sliceFen, totalFen: ord ? ord.totalPaidFen : sliceFen,
-          reason: params.reason?.trim() || "快递在途丢件全额赔付", errorPrefix: "微信丢件退款网关返回异常状态",
-        });
-        if (!wxRefundId) wxRefundId = gwId;
-        remaining -= sliceFen as number;
-      }
-    } else if (params.requirePaymentPort) {
-      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "小程序渠道丢件赔付必须配置微信支付网关 paymentPort");
-    }
+  const rId = `ref_loss_${pkg._id}`;
+  const needsWxRefund = pkg.channel === "mp_wechat" && buyerRefundFen > 0;
+  if (needsWxRefund && !params.paymentPort && params.requirePaymentPort) {
+    throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "小程序渠道丢件赔付必须配置微信支付网关 paymentPort");
   }
+  const shouldCallWxGateway = needsWxRefund && Boolean(params.paymentPort);
 
-  const refDoc: RefundDoc = {
+  const baseRefDoc: RefundDoc = {
     _id: rId, orderId: primaryOrderId, packageId: pkg._id, channel: pkg.channel, trigger: "logistics_loss", autoApproved: false,
-    amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal, ...(wxRefundId ? { wxRefundId } : {}),
-    weaverCraftPolicy: "keep_paid", status: "succeeded", operatorId: params.adminUserId,
+    amountFen: buyerRefundFen > 0 ? buyerRefundFen : craftTotal,
+    weaverCraftPolicy: "keep_paid", status: shouldCallWxGateway ? "refunding" : "succeeded", operatorId: params.adminUserId,
     reason: params.reason?.trim() || "快递在途丢件：先结织女全额工价，平台向快递公司理赔",
-    courierClaimStatus: "pending", version: 1, createdAt: now, completedAt: now,
+    courierClaimStatus: "pending", version: 1, createdAt: now, ...(shouldCallWxGateway ? {} : { completedAt: now }),
   };
 
+  // Phase 1 TX: Atomically claim package (`shipped -> lost_compensated`) and persist deterministic RefundDoc
+  // BEFORE any external WeChat Pay refund leaves the account (eliminating cash-out on CAS race).
   await db.transaction(async (tx) => {
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "lost_compensated", undefined, now, "包裹状态竞争冲突");
-    await markShipmentLostTx(tx, pkg._id, now);
+    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!freshPkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+    if (freshPkg.status !== "shipped") {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `包裹状态已变更 (${freshPkg.status})，拒绝重复丢件赔付`);
+    }
+    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "lost_compensated", undefined, now, "包裹状态竞争冲突");
+    await markShipmentLostTx(tx, freshPkg._id, now);
+    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, baseRefDoc)).inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `丢件理赔单已存在：${rId}`);
+    }
+    if (!shouldCallWxGateway) {
+      await markOrdersRefundedTx(tx, freshPkg.orderIds.filter((oid) => orderMap.has(oid)), now);
+      if (buyerRefundFen > 0) {
+        await postLedgerPair(tx, {
+          _id: ledgerKeyLossComp(freshPkg._id), eventType: "loss_comp", bizId: freshPkg._id, legalEntityId: freshPkg.legalEntityId,
+          debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP,
+          creditAccount: freshPkg.channel === "mp_wechat" ? LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH : LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
+          amountFen: buyerRefundFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now,
+        });
+      }
+      await accrueLostPackageForWeaverTx(tx, freshPkg, now, shipDoc);
+    }
+  });
+
+  if (!shouldCallWxGateway) return baseRefDoc;
+
+  // External WeChat Pay refund runs ONLY after Phase-1 CAS claim succeeded; failure reverts RefundDoc -> failed
+  const wxRefundId = await executeWxRefundWithRevert<string | undefined>(db, baseRefDoc, now, async () => {
+    let firstId: string | undefined;
+    let remaining = buyerRefundFen as number;
+    const targets = pkg.orderIds.length > 0 ? pkg.orderIds : [primaryOrderId];
+    for (let idx = 0; idx < targets.length && remaining > 0; idx++) {
+      const oid = targets[idx]!;
+      const ord = orderMap.get(oid);
+      const sliceFen = asPositiveFen(Math.min(remaining, ord ? (ord.totalPaidFen as number) : remaining));
+      const gwId = await callWxInitiateRefund(db, params.paymentPort!, {
+        orderId: oid, outRefundNo: idx === 0 ? rId : `${rId}_${idx}`, refundFen: sliceFen, totalFen: ord ? ord.totalPaidFen : sliceFen,
+        reason: params.reason?.trim() || "快递在途丢件全额赔付", errorPrefix: "微信丢件退款网关返回异常状态",
+      });
+      if (!firstId) firstId = gwId;
+      remaining -= sliceFen as number;
+    }
+    return firstId;
+  });
+
+  // Phase 2 TX: Finalize refunding -> succeeded, mark orders refunded, post loss_comp & accrue weaver labor
+  let finalizedDoc: RefundDoc = { ...baseRefDoc, status: "succeeded", ...(wxRefundId ? { wxRefundId } : {}), completedAt: now };
+  await db.transaction(async (tx) => {
+    const curRef = await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, rId);
+    if (!curRef) throw new AppError(ERROR_CODES.NOT_FOUND, `丢件理赔单不存在：${rId}`);
+    finalizedDoc = await mustTransitionDoc(
+      tx, COLLECTIONS.REFUNDS, curRef, "succeeded",
+      { ...(wxRefundId ? { wxRefundId } : {}), completedAt: now },
+      now, "丢件理赔单状态竞争冲突",
+    );
     await markOrdersRefundedTx(tx, pkg.orderIds.filter((oid) => orderMap.has(oid)), now);
-    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `丢件理赔单已存在：${rId}`);
     if (buyerRefundFen > 0) {
       await postLedgerPair(tx, {
         _id: ledgerKeyLossComp(pkg._id), eventType: "loss_comp", bizId: pkg._id, legalEntityId: pkg.legalEntityId,
         debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP,
-        creditAccount: pkg.channel === "mp_wechat" ? LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH : LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR,
+        creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH,
         amountFen: buyerRefundFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now,
       });
     }
     await accrueLostPackageForWeaverTx(tx, pkg, now, shipDoc);
   });
 
-  return refDoc;
+  return finalizedDoc;
 }
 
 export async function recordCourierClaimRecovery(

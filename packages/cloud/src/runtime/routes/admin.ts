@@ -2,18 +2,20 @@ import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, computeSafeLiveStockPlan, computeTaxBrakeSafeStock,
   isDoudianDispatchEligibleWeaver,
-  type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
-  type ReviewerAccountDoc, type SettlementBatchDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc,
+  type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
+  type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc,
   type TicketDoc, type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
+import { getAnalyticsSummaryFast } from "../../kit/analytics.ts";
 import { indexCertifiedEnrollments, summarizeWeaverBacklog, toCapacityWeaverInput } from "../../kit/capacity.ts";
+import { getManyByIds } from "../../kit/db.ts";
 import {
   DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, getTypedConfig, mergeSystemConfig,
   validateConfigPayload, type WarehouseAddressValue,
 } from "../../kit/config.ts";
 import { sanitizeReviewerForClient, sanitizeUserForClient } from "../../kit/crypto.ts";
-import { buildDoudianAddressTodos, buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots } from "../../kit/doudian.ts";
-import { recruitFunnelId } from "../../kit/ids.ts";
+import { buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers } from "../../kit/doudian.ts";
+import { recruitFunnelId, styleEnrollmentId } from "../../kit/ids.ts";
 import {
   allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalPositiveInt,
   optionalString, optionalStringArray, requireArray, requireBoolean, requireEnum, requireFiniteNumber,
@@ -29,6 +31,7 @@ import * as funnelSvc from "../../services/funnel.ts";
 import * as governance from "../../services/governance.ts";
 import * as supply from "../../services/supplyAndPayout.ts";
 import { recordAdminAudit, signAdminJwt } from "../adminJwt.ts";
+import { adminHealthRoutes } from "./adminHealth.ts";
 import {
   assertLoginNotRateLimited, assertNotMiniProgramClient, auditedAdmin, clearLoginFailures,
   constantTimePasscodeMatch, recordLoginFailure, requireAdmin,
@@ -154,7 +157,7 @@ async function persistNewDeviceSession(
 }
 
 async function listSanitizedDeviceSessions(db: CloudRequestContext["db"], now: number): Promise<SanitizedDeviceSession[]> {
-  const docs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX));
+  const docs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, { kind: "admin_device_session" }, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX));
   const out: SanitizedDeviceSession[] = [];
   for (const doc of docs) {
     const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length);
@@ -356,13 +359,15 @@ export const routes: RouteMap = {
     const rateKey = `refresh:${deviceId}`;
     assertLoginNotRateLimited(ctx, "admin", rateKey, now);
 
-    const doc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${DEVICE_SESSION_PREFIX}${deviceId}`);
+    const incomingHash = sha256Hex(refreshToken);
+    const key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
+    const doc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, key);
     const val = doc?.value as Partial<AdminDeviceSessionValue> | undefined;
     if (!val || val.revoked || typeof val.tokenHash !== "string" || typeof val.expiresAt !== "number" || val.expiresAt <= now) {
       recordLoginFailure(ctx, "admin", rateKey, now);
       throw new AppError(ERROR_CODES.FORBIDDEN, "设备免密续期凭证已过期或已吊销，请重新登录");
     }
-    if (!timingSafeHexEqual(sha256Hex(refreshToken), val.tokenHash)) {
+    if (!timingSafeHexEqual(incomingHash, val.tokenHash)) {
       recordLoginFailure(ctx, "admin", rateKey, now);
       throw new AppError(ERROR_CODES.FORBIDDEN, "设备续期凭证校验失败，请重新登录");
     }
@@ -370,31 +375,51 @@ export const routes: RouteMap = {
     if (val.passcodeFingerprint && expected.length >= 8 && !timingSafeHexEqual(sha256Hex(expected), val.passcodeFingerprint)) {
       throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令已变更，旧设备凭证已自动失效，请重新登录");
     }
-    clearLoginFailures("admin", rateKey);
 
     const nextRefreshToken = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
     const nextRefreshExpiresAt = now + DEVICE_SESSION_TTL_MS;
-    const nextVal: AdminDeviceSessionValue = {
-      sub: typeof val.sub === "string" && val.sub ? val.sub : "usr_admin_01",
-      tokenHash: sha256Hex(nextRefreshToken),
-      ...(val.passcodeFingerprint ? { passcodeFingerprint: val.passcodeFingerprint } : {}),
-      deviceLabel: typeof val.deviceLabel === "string" ? val.deviceLabel : "doudian-copilot",
-      deviceType: val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",
-      tokenPreview: maskRefreshToken(nextRefreshToken),
-      expiresAt: nextRefreshExpiresAt,
-      revoked: false,
-      createdAt: typeof val.createdAt === "number" ? val.createdAt : now,
-      lastRefreshedAt: now,
-    };
-    await ctx.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: `${DEVICE_SESSION_PREFIX}${deviceId}`,
-      kind: "admin_device_session",
-      value: { ...nextVal },
-      updatedAt: now,
-    });
+    const nextHash = sha256Hex(nextRefreshToken);
+    const nextPreview = maskRefreshToken(nextRefreshToken);
+    const rotated = await ctx.db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      key,
+      (cur) => {
+        const cv = cur.value as Partial<AdminDeviceSessionValue> | undefined;
+        return Boolean(
+          cv &&
+            cv.revoked !== true &&
+            typeof cv.tokenHash === "string" &&
+            timingSafeHexEqual(incomingHash, cv.tokenHash) &&
+            typeof cv.expiresAt === "number" &&
+            cv.expiresAt > now,
+        );
+      },
+      (cur) => {
+        const cv = cur.value as Partial<AdminDeviceSessionValue>;
+        const nextVal: AdminDeviceSessionValue = {
+          sub: typeof cv.sub === "string" && cv.sub ? cv.sub : "usr_admin_01",
+          tokenHash: nextHash,
+          ...(cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
+          deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "doudian-copilot",
+          deviceType: cv.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",
+          tokenPreview: nextPreview,
+          expiresAt: nextRefreshExpiresAt,
+          revoked: false,
+          createdAt: typeof cv.createdAt === "number" ? cv.createdAt : now,
+          lastRefreshedAt: now,
+        };
+        return { _id: key, kind: "admin_device_session", value: { ...nextVal }, updatedAt: now };
+      },
+    );
+    if (!rotated.updated || !rotated.doc) {
+      recordLoginFailure(ctx, "admin", rateKey, now);
+      throw new AppError(ERROR_CODES.FORBIDDEN, "设备凭证已吊销或已被并发刷新，请重新登录");
+    }
+    clearLoginFailures("admin", rateKey);
+    const finalSub = String((rotated.doc.value as Partial<AdminDeviceSessionValue>).sub || "usr_admin_01");
     const exp = now + ADMIN_JWT_TTL_MS;
-    const token = signAdminJwt({ sub: nextVal.sub, role: "admin", exp }, ctx.adminJwtSecret);
-    return { token, expiresAt: exp, sub: nextVal.sub, deviceId, refreshToken: nextRefreshToken, refreshExpiresAt: nextRefreshExpiresAt };
+    const token = signAdminJwt({ sub: finalSub, role: "admin", exp }, ctx.adminJwtSecret);
+    return { token, expiresAt: exp, sub: finalSub, deviceId, refreshToken: nextRefreshToken, refreshExpiresAt: nextRefreshExpiresAt };
   },
   "admin.issueDeviceSession": auditedAdmin("issueDeviceSession", async ({ ctx, now }, p, adm) => {
     const expected = resolveExpectedAdminPasscode(ctx);
@@ -413,14 +438,18 @@ export const routes: RouteMap = {
   "admin.revokeDeviceSession": auditedAdmin("revokeDeviceSession", async ({ ctx, now }, p) => {
     const deviceId = reqStr(p, "deviceId", 64);
     const key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
-    const doc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, key);
-    if (!doc) return { data: { revoked: false, deviceId }, targetId: deviceId, summary: `吊销设备凭证 ${deviceId}（未找到）` };
-    await ctx.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: key,
-      kind: "admin_device_session",
-      value: { ...(doc.value as Record<string, unknown>), revoked: true },
-      updatedAt: now,
-    });
+    const res = await ctx.db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      key,
+      () => true,
+      (cur) => ({
+        _id: key,
+        kind: "admin_device_session",
+        value: { ...(cur.value as Record<string, unknown>), revoked: true },
+        updatedAt: now,
+      }),
+    );
+    if (!res.updated) return { data: { revoked: false, deviceId }, targetId: deviceId, summary: `吊销设备凭证 ${deviceId}（未找到）` };
     return { data: { revoked: true, deviceId }, targetId: deviceId, summary: `已吊销插件设备凭证 ${deviceId}` };
   }),
   "admin.getSettingsSnapshot": adminRead(({ ctx, now }) => buildSettingsSnapshot(ctx, now)),
@@ -544,7 +573,8 @@ export const routes: RouteMap = {
     const [
       readyPackages, doudianDispatchGroups, liveWeavers, manualHoldPackages, escalatedReviews,
       funnelCandidates, pendingStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
-      openTickets, currentMonthSalesFen, openSettlementBatches, latestReconcileDoc,
+      openTickets, currentMonthSalesFen, openSettlementBatches, settledBatches, latestReconcileDoc,
+      coolingPackages, inTransitPackages,
     ] = await Promise.all([
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
       douyin.buildDoudianDispatchQueue(ctx.db),
@@ -556,22 +586,87 @@ export const routes: RouteMap = {
       ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "failed"] } }),
       ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: "succeeded", returnStationStatus: "received_at_station" }),
       ctx.db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: "succeeded", courierClaimStatus: "pending" }),
-      ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }),
+      ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
       governance.computeCurrentMonthSalesFen(ctx.db, now, entityId),
       ctx.db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["exported", "confirming"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 20 }),
+      ctx.db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["paid", "voided"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 10 }),
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming" }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
     ]);
+    const d1SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D1");
+    const d2SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D2");
     const taxPolicy = {
       monthlyRevenueTaxAlertFen: finCfg.monthlyRevenueTaxAlertFen ?? DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen,
       taxBrakeFen: finCfg.taxBrakeFen ?? DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen,
       solePropMonthlyCeilingFen: finCfg.solePropMonthlyCeilingFen ?? DEFAULT_SETTINGS_VALUES.finance.solePropMonthlyCeilingFen,
     };
+    const inTransitShipments = inTransitPackages.length > 0
+      ? await ctx.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: { $in: inTransitPackages.map((p) => p._id) } })
+      : [];
+    const shipByPkg = new Map<string, ShipmentDoc>();
+    for (const s of inTransitShipments) {
+      if (s.packageId && !shipByPkg.has(s.packageId)) shipByPkg.set(s.packageId, s);
+    }
+    const [doudianAddressTodos, starterKitUsers, starterKitAddrs] = await Promise.all([
+      buildDoudianAddressTodosDetailed(ctx.db, liveWeavers),
+      pendingStarterKits.length > 0
+        ? ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { _id: { $in: pendingStarterKits.map((k) => k.userId) } })
+        : Promise.resolve([] as UserDoc[]),
+      pendingStarterKits.length > 0
+        ? ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, {
+            ownerUserId: { $in: pendingStarterKits.map((k) => k.userId) },
+            type: "weaver_send",
+          })
+        : Promise.resolve([] as AddressDoc[]),
+    ]);
+    const kitUserById = new Map(starterKitUsers.map((u) => [u._id, u]));
+    const kitAddrByUser = new Map<string, AddressDoc>();
+    for (const a of starterKitAddrs) {
+      const prev = kitAddrByUser.get(a.ownerUserId);
+      if (!prev || (a.isDefault && !prev.isDefault) || a.updatedAt > prev.updatedAt) kitAddrByUser.set(a.ownerUserId, a);
+    }
+    const enrichedStarterKits = pendingStarterKits.map((k) => {
+      const u = kitUserById.get(k.userId);
+      const a = kitAddrByUser.get(k.userId);
+      const smartAddr = a
+        ? `${a.contactName} ${a.contactPhone} ${a.province}${a.city}${a.district}${a.detail}`.trim()
+        : "";
+      return {
+        ...k,
+        weaverNo: u?.weaverNo ?? k.userId,
+        realName: u?.realName || u?.nickname || u?.weaverNo || k.userId,
+        smartAddr,
+      };
+    });
     return {
       readyToShipCount: readyPackages.length, readyPackages, doudianDispatchGroups,
-      doudianAddressTodos: buildDoudianAddressTodos(liveWeavers),
+      doudianAddressTodos,
       manualHoldPackages, escalatedReviews: await resolveReviewPhotos(ctx, escalatedReviews),
-      funnelCandidates, pendingStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
-      openTicketsCount: openTickets.length, currentMonthSalesFen, taxPolicy, openSettlementBatches,
+      funnelCandidates, pendingStarterKits: enrichedStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
+      openTicketsCount: openTickets.length, openTickets,
+      currentMonthSalesFen, taxPolicy, d1SlotsUsed, d2SlotsUsed,
+      coolingOrders: coolingPackages.map((p) => ({
+        packageId: p._id,
+        channel: p.channel,
+        orderIds: p.orderIds,
+        externalOrderIds: p.externalOrderIds,
+        skuSummary: p.itemsSnapshot.map((it) => `${it.skuCode} × ${it.qty}`).join("、"),
+        dispatchableAt: p.dispatchableAt ?? now,
+        remainMin: Math.max(0, Math.ceil(((p.dispatchableAt ?? now) - now) / MINUTE_MS)),
+      })),
+      inTransitPackages: inTransitPackages.map((p) => {
+        const sh = shipByPkg.get(p._id);
+        return {
+          packageId: p._id,
+          orderId: p.externalOrderIds[0] ?? p.orderIds[0] ?? p._id,
+          weaverId: p.assignedWeaverId ?? "",
+          trackingNo: sh?.trackingNo ?? "",
+          pickedUpAt: sh?.pickedUpAt ?? p.shippedAt ?? p.updatedAt,
+          status: p.status,
+        };
+      }),
+      openSettlementBatches, settledBatches,
       latestReconcileStatus: latestReconcileDoc ? (latestReconcileDoc.value ?? latestReconcileDoc) : null,
     };
   }),
@@ -683,6 +778,19 @@ export const routes: RouteMap = {
     });
     return { data: res, targetId: res.packageId, summary: `运营确认包裹 ${res.packageId} 已签收（7天后自动进入待结款）` };
   }),
+  "admin.upsertWeaverProfile": auditedAdmin("upsertWeaverProfile", async ({ ctx, now }, p) => {
+    const res = await catalog.upsertWeaverProfileService(
+      ctx.db,
+      requirePlainObject(p, "payload") as unknown as catalog.UpsertWeaverProfileInput,
+      { bankCryptoSecret: ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY, now },
+    );
+    return {
+      data: { user: sanitizeUserForClient(res.user), address: res.address, stockCount: res.stockCount },
+      targetId: res.user._id,
+      summary: `维护织女档案 ${res.user.weaverNo ?? res.user._id}（${res.user.realName ?? res.user.nickname ?? ""} · ${res.user.pool ?? "mp"}）`,
+    };
+  }),
+
   "admin.manageWeaverStatus": auditedAdmin("manageWeaverStatus", async ({ ctx, now }, p) => {
     const res = await governance.adminManageWeaverStatus(ctx.db, {
       userId: reqStr(p, "userId"), clearPenaltyPause: optionalBoolean(p.clearPenaltyPause, "clearPenaltyPause"),
@@ -970,6 +1078,21 @@ export const routes: RouteMap = {
   "admin.upsertPatternModule": catalogUpsert("upsertPatternModule", (db, b, now) => catalog.upsertPatternModule(db, b as unknown as Parameters<typeof catalog.upsertPatternModule>[1], now), (r) => `维护可拼装图解部件 ${r._id} (${r.name})`),
   "admin.upsertPattern": catalogUpsert("upsertPattern", (db, b, now) => catalog.upsertPattern(db, b as unknown as Parameters<typeof catalog.upsertPattern>[1], now), (r) => `维护歌词式图解 ${r._id} (款号 ${r.skuCode})`),
   "admin.upsertStyle": catalogUpsert("upsertStyle", (db, b) => catalog.upsertStyleWithBom(db, b as unknown as Parameters<typeof catalog.upsertStyleWithBom>[1]), (r) => `维护款式与克重BOM ${r._id} (材料费 ${r.materialCostFen} 分 / 计提 ${r.yarnPoolAccrualFen} 分)`),
+  "admin.bindStyleDoudianProduct": auditedAdmin("bindStyleDoudianProduct", async ({ ctx }, p) => {
+    const skuCode = reqStr(p, "skuCode", 64);
+    const doudianProductId = p.doudianProductId !== undefined ? allowEmptyString(p.doudianProductId, "doudianProductId", "") : undefined;
+    const autoSyncDoudianStock = optionalBoolean(p.autoSyncDoudianStock, "autoSyncDoudianStock");
+    const doc = await catalog.bindStyleDoudianProduct(ctx.db, {
+      skuCode,
+      ...(doudianProductId !== undefined ? { doudianProductId } : {}),
+      ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}),
+    });
+    return {
+      data: doc,
+      targetId: doc._id,
+      summary: `绑定款式 ${doc._id} 抖店商品 (${doc.doudianProductId ?? "未绑定"}) · 自动补库=${doc.autoSyncDoudianStock === true ? "开" : "关"}`,
+    };
+  }),
   "admin.upsertProduct": catalogUpsert("upsertProduct", (db, b, now) => catalog.upsertProduct(db, b as unknown as Parameters<typeof catalog.upsertProduct>[1], now), (r) => `维护上架商品 ${r._id} (${r.title})`),
   "admin.listCatalogStudioAssets": adminRead(({ ctx }) => catalog.listCatalogStudioAssets(ctx.db)),
   "admin.publishUnifiedCatalogItem": auditedAdmin("publishUnifiedCatalogItem", async ({ ctx, now }, p) => {
@@ -1043,4 +1166,129 @@ export const routes: RouteMap = {
       summary: `一次建品三端同源落库 ${published.style._id} (${published.product._id})，安全初始库存 ${initialSafeStock} 件`,
     };
   }),
+
+  "admin.listWeavers": adminRead(async ({ ctx }) => {
+    const [users, enrollments, activePkgs, addrs] = await Promise.all([
+      ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { funnelStage: "approved" }),
+      ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+        status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] },
+      }),
+      ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { type: "weaver_send" }),
+    ]);
+    const d1SlotsUsed = countOccupiedSlotsFromWeavers(users, "D1");
+    const d2SlotsUsed = countOccupiedSlotsFromWeavers(users, "D2");
+    const stylesByWeaver = new Map<string, string[]>();
+    for (const e of enrollments) {
+      const arr = stylesByWeaver.get(e.weaverId) ?? [];
+      if (!arr.includes(e.skuCode)) arr.push(e.skuCode);
+      stylesByWeaver.set(e.weaverId, arr);
+    }
+    const inHandByWeaver = new Map<string, number>();
+    for (const p of activePkgs) {
+      if (!p.assignedWeaverId) continue;
+      inHandByWeaver.set(p.assignedWeaverId, (inHandByWeaver.get(p.assignedWeaverId) ?? 0) + 1);
+    }
+    const addrByUser = new Map<string, AddressDoc>();
+    for (const a of addrs) {
+      const prev = addrByUser.get(a.ownerUserId);
+      if (!prev || (a.isDefault && !prev.isDefault) || a.updatedAt > prev.updatedAt) addrByUser.set(a.ownerUserId, a);
+    }
+    const weavers = users
+      .map((u) => {
+        const clean = sanitizeUserForClient(u);
+        const addr = addrByUser.get(u._id);
+        const smartAddr = addr
+          ? `${addr.contactName} ${addr.contactPhone} ${addr.province}${addr.city}${addr.district}${addr.detail}`.trim()
+          : "";
+        return {
+          userId: clean._id,
+          weaverNo: clean.weaverNo ?? clean._id,
+          name: clean.realName || clean.nickname || clean.weaverNo || clean._id,
+          region: clean.cityQuotaKey || clean.regionCode || "未分区",
+          pool: clean.pool ?? "mp",
+          shippingMode: clean.shippingMode ?? "auto_pickup",
+          doudianShopId: clean.doudianShopId ?? "D1",
+          doudianAddrSyncState: clean.doudianAddrSyncState ?? "pending_sync",
+          doudianAddressAlias: clean.doudianAddressAlias ?? `${clean.doudianShopId ?? "D1"}-${clean.weaverNo ?? clean._id}-${clean.realName || clean.nickname || ""}`,
+          creditScore: clean.creditScore ?? 100,
+          acceptingOrders: Boolean(clean.acceptingOrders),
+          inHandCount: inHandByWeaver.get(clean._id) ?? 0,
+          completedCount: clean.completedOrderCount ?? 0,
+          certifiedStyles: stylesByWeaver.get(clean._id) ?? [],
+          smartAddr,
+        };
+      })
+      .sort((a, b) => a.weaverNo.localeCompare(b.weaverNo));
+    return { weavers, d1SlotsUsed, d2SlotsUsed, doudianSlotLimit: 500 };
+  }),
+
+  "admin.toggleStyleEnrollment": auditedAdmin("toggleStyleEnrollment", async ({ ctx, now }, p, adm) => {
+    const weaverId = reqStr(p, "weaverId", 80);
+    const skuCode = reqStr(p, "skuCode", 64);
+    const certified = requireBoolean(p.certified, "certified");
+    const docId = styleEnrollmentId(skuCode, weaverId);
+    const legacyId = `enr_${weaverId}_${skuCode}`;
+    const [existing, legacy] = await Promise.all([
+      ctx.db.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, docId),
+      ctx.db.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, legacyId),
+    ]);
+    const nextDoc: StyleEnrollmentDoc = {
+      _id: docId,
+      skuCode,
+      weaverId,
+      creatorUserId: existing?.creatorUserId ?? legacy?.creatorUserId ?? adm.sub,
+      status: certified ? "certified" : "revoked",
+      certifiedBy: adm.sub,
+      certifiedAt: now,
+      createdAt: existing?.createdAt ?? legacy?.createdAt ?? now,
+    };
+    await ctx.db.put(COLLECTIONS.STYLE_ENROLLMENTS, nextDoc);
+    if (legacy && legacy.status !== "revoked") {
+      await ctx.db.put(COLLECTIONS.STYLE_ENROLLMENTS, { ...legacy, status: "revoked", certifiedBy: adm.sub, certifiedAt: now });
+    }
+    return {
+      data: nextDoc,
+      targetId: docId,
+      summary: `${certified ? "开通" : "撤销"}织女 ${weaverId} 款式 ${skuCode} 认证`,
+    };
+  }),
+
+  "admin.getRecruitAdminState": adminRead(async ({ ctx }) => {
+    const [cfgDoc, waitFunnels] = await Promise.all([
+      ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitPolicy"),
+      ctx.db.findWhere<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, { stage: "wait_capacity" }),
+    ]);
+    const userById = waitFunnels.length > 0
+      ? await getManyByIds<UserDoc>(ctx.db, COLLECTIONS.USERS, waitFunnels.map((f) => f.userId))
+      : new Map<string, UserDoc>();
+    const waitingByRegion: Record<string, string[]> = { jzh: [], south_central: [], national: [] };
+    for (const f of waitFunnels) {
+      const r = userById.get(f.userId)?.regionCode ?? "national";
+      const bucket = r === "jzh" ? "jzh" : r === "south_central" ? "south_central" : "national";
+      waitingByRegion[bucket]!.push(f.userId);
+    }
+    const raw = (cfgDoc?.value ?? {}) as Record<string, unknown>;
+    return {
+      passPercentile: typeof raw.passPercentile === "number" ? raw.passPercentile : 30,
+      regionGates: Array.isArray(raw.regionGates) ? raw.regionGates : [
+        { key: "jzh", name: "江浙沪核心区（浙 / 苏 / 沪）", open: true },
+        { key: "south_central", name: "次圈省市（皖 / 鲁 / 闽 / 粤）", open: false },
+        { key: "national", name: "全国其余省份（候补静默排队）", open: false },
+      ],
+      quizBank: Array.isArray(raw.quizBank) ? raw.quizBank : [
+        { no: 1, title: "两张小熊挂件对比，你更愿意送闺蜜哪一只？", tag: "审美判断", weight: 15 },
+        { no: 2, title: "收到新图解遇到陌生针法，你平时怎么处理？", tag: "学习习惯", weight: 12 },
+        { no: 3, title: "家里每天大约有几小时安静的空闲时间？", tag: "工时稳定", weight: 10 },
+        { no: 4, title: "发现钩错两圈，通常会拆掉重来还是凑合藏线？", tag: "返工底线", weight: 18 },
+      ],
+      waitingByRegion,
+    };
+  }),
+
+  "admin.getAnalyticsSummary": adminRead(async ({ ctx, now }, p) =>
+    getAnalyticsSummaryFast(ctx.db, now, { forceRefresh: optionalBoolean(p.refresh, "refresh") ?? false }),
+  ),
+
+  ...adminHealthRoutes,
 };

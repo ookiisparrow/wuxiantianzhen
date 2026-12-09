@@ -432,10 +432,25 @@ export async function exportSupplierCsvAndMarkDispatched(
   return { ...buildSupplierYarnCsv(exportBatchId, movedClaims, addrMap, weaverMap), skippedMissingAddressClaimIds };
 }
 
-/** Deterministically rebuilds a previously exported supplier yarn CSV from its persisted manifest. */
+/** Deterministically rebuilds a previously exported supplier yarn CSV from its persisted manifest (supports batchId or weekKey). */
 export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: string): Promise<SupplierYarnCsvResult> {
-  const cleanBatchId = requireString(exportBatchId, "exportBatchId");
-  const manifest = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(cleanBatchId));
+  const cleanInput = requireString(exportBatchId, "exportBatchId");
+  let resolvedBatchId = cleanInput;
+  let manifest = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, yarnExportManifestId(cleanInput));
+
+  if (!manifest) {
+    const normWeek = cleanInput.toUpperCase().replace(/-/g, "");
+    const manifests = await db.findWhere<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      {},
+      (d) => d._id.startsWith("yarnExport_") && String(readConfigValue<string>(d, "weekKey", "")).toUpperCase().replace(/-/g, "") === normWeek,
+    );
+    if (manifests.length > 0) {
+      manifests.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      manifest = manifests[0]!;
+      resolvedBatchId = readConfigValue<string>(manifest, "exportBatchId", manifest._id.slice("yarnExport_".length));
+    }
+  }
   const manifestClaimIds = readConfigValue<unknown>(manifest, "claimIds", undefined);
 
   let orderedClaims: YarnClaimDoc[];
@@ -444,13 +459,13 @@ export async function redownloadSupplierYarnCsv(db: DbAdapter, exportBatchId: st
     const claimMap = await getManyByIds<YarnClaimDoc>(db, COLLECTIONS.YARN_CLAIMS, idList);
     orderedClaims = idList.map((id) => claimMap.get(id)).filter((c): c is YarnClaimDoc => Boolean(c));
   } else {
-    orderedClaims = (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: cleanBatchId }))
+    orderedClaims = (await db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { exportBatchId: resolvedBatchId }))
       .sort((a, b) => a._id.localeCompare(b._id));
   }
-  if (!manifest && orderedClaims.length === 0) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到线材导出批次：${cleanBatchId}`);
+  if (!manifest && orderedClaims.length === 0) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到线材导出批次：${cleanInput}`);
 
   const [addrMap, weaverMap] = await loadClaimAddressAndWeaverMaps(db, orderedClaims);
-  return buildSupplierYarnCsv(cleanBatchId, orderedClaims, addrMap, weaverMap);
+  return buildSupplierYarnCsv(resolvedBatchId, orderedClaims, addrMap, weaverMap);
 }
 
 export async function confirmYarnClaimReceived(

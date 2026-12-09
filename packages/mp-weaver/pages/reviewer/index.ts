@@ -1,5 +1,5 @@
 import { callReviewerCloud, clearReviewerSession, getReviewerSession } from "../../utils/cloud";
-import { clearTimer, nextReqSeq, runBusy, startTimer, type TimerHandle } from "../../utils/pageKit";
+import { clearTimer, runBusy, startTimer, type TimerHandle } from "../../utils/pageKit";
 
 export type ReviewVerdict = "exquisite" | "pass" | "reject";
 type ReviewerTab = "queue" | "history";
@@ -85,8 +85,19 @@ Page({
   _previewing: false,
   _unloaded: false,
   _redirectingAuth: false,
-  _reqSeq: 0,
+  _listReqSeq: 0,
+  _cardReqSeq: 0,
   _exitedCardSeq: 0,
+
+  _nextListSeq() {
+    const seq = ++this._listReqSeq;
+    return () => this._unloaded || seq !== this._listReqSeq;
+  },
+
+  _nextCardSeq() {
+    const seq = ++this._cardReqSeq;
+    return () => this._unloaded || seq !== this._cardReqSeq;
+  },
 
   data: {
     activeTab: "queue" as ReviewerTab,
@@ -166,6 +177,7 @@ Page({
       this._previewing = false;
       return;
     }
+    if (this.data.activeCard) return;
     if (this.data.activeTab === "history") this.loadHistory();
     else this.loadPending();
   },
@@ -206,7 +218,7 @@ Page({
   onRefreshPending() { if (!this.data.loading) this.loadPending(); },
 
   async _fetchList(action: string, payload: Record<string, unknown>, errMsg: string, onData: (res: any) => Promise<void> | void, silentLoading = false) {
-    const isStale = nextReqSeq(this);
+    const isStale = this._nextListSeq();
     if (!silentLoading) this.setData({ loading: true, loadError: "" });
     try {
       const res = await callReviewerCloud<any>(action, payload, { silent: true });
@@ -261,14 +273,16 @@ Page({
   async openReviewCard(reviewId: string, opts: { silentLoading?: boolean } = {}) {
     if (!reviewId || this._openingCard) return;
     this._openingCard = true;
-    const isStale = nextReqSeq(this);
+    const isStale = this._nextCardSeq();
     if (!opts.silentLoading) this.setData({ loading: true, loadError: "", inlineError: "" });
     try {
       const raw = await callReviewerCloud<RawReviewItem>("reviewer.getCard", { reviewId }, { silent: true });
       if (isStale()) return;
       if (!raw?._id) return this.setData({ loadError: "未找到该待审卡片，请刷新列表", loading: false });
       this._timer = clearTimer(this._timer);
-      this.setData(emptyCardPatch({ activeCard: enrichCard(raw), cardOpenedAt: Date.now(), minDwellReady: false, loading: false }));
+      const card = enrichCard(raw);
+      const missingRequiredPhoto = !card.photos.slice(0, 2).every((p) => Boolean(p.url));
+      this.setData(emptyCardPatch({ activeCard: card, hasPhotoError: missingRequiredPhoto, cardOpenedAt: Date.now(), minDwellReady: false, loading: false }));
       this._scheduleDwellReady(MIN_DWELL_MS);
     } catch (err: any) {
       if (!isStale() && !this._handleAuthFailure(err)) this.setData({ loadError: err?.message || "打开审核卡片失败，请重试", loading: false });
@@ -279,7 +293,7 @@ Page({
 
   onBackToQueue() {
     this._exitedCardSeq++;
-    this._reqSeq++;
+    this._cardReqSeq++;
     this._timer = clearTimer(this._timer);
     this.setData(emptyCardPatch({ loading: false }));
   },
@@ -339,6 +353,9 @@ Page({
 
   async submitVerdict(verdict: ReviewVerdict, partTags: string[]) {
     if (this._busy || !this.data.activeCard) return;
+    if ((verdict === "pass" || verdict === "exquisite") && this.data.hasPhotoError) {
+      return this.setData({ inlineError: "正侧两张成品图未完整加载，请先点重试加载后再判断。" });
+    }
     if (verdict === "reject" && !partTags.length) return this.setData({ inlineError: "请至少选择 1 个问题部位" });
     const dwellMs = Date.now() - this.data.cardOpenedAt;
     if (!this.data.minDwellReady || dwellMs < 2000) {

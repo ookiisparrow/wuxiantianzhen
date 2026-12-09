@@ -319,11 +319,18 @@ export async function mergeSystemConfig(
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "配置项 key 与对象 patch 不能为空");
-  if (
+  const isHardProtected =
     cleanKey === "settlementBatchLock" ||
+    cleanKey === "ledgerReconcileCheckpoint" ||
+    cleanKey === "analyticsSnapshot" ||
     cleanKey.startsWith("admin_device_session:") ||
-    cleanKey.startsWith("bag_sticker_replenish:")
-  ) {
+    cleanKey.startsWith("bag_sticker_replenish:") ||
+    cleanKey.startsWith("weaverNo_") ||
+    cleanKey.startsWith("weaverSeq_") ||
+    cleanKey.startsWith("yarnExport_") ||
+    cleanKey.startsWith("samplePickupResched_");
+  const isCronOnlyProtected = cleanKey === "dailyReconcile" && updatedBy !== "system_cron";
+  if (isHardProtected || isCronOnlyProtected) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");
   }
 

@@ -14,7 +14,7 @@
     </view>
   </view>
 
-  <view class="action-card voice-card {{voiceSec > 0 ? 'done' : 'active-step'}}" bindtap="onToggleVoice">
+  <view class="action-card voice-card {{voiceSec > 0 ? 'done' : 'active-step'}}" wx:if="{{voiceAvailable}}" bindtap="onToggleVoice">
     <view class="row-center gap-20 flex-1-w">
       <view wx:if="{{voiceSec > 0}}" class="done-circle sm">
         <image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" />
@@ -26,7 +26,7 @@
   </view>
 
   <view>
-    <text class="field-label">或打字补充（选填）</text>
+    <text class="field-label">{{voiceAvailable ? '或打字补充（选填）' : '写下遇到的问题'}}</text>
     <input class="big-input" value="{{content}}" bindinput="onContentInput" placeholder="例如 奶白线少了一团" />
   </view>
 

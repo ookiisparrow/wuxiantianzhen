@@ -8,7 +8,18 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PKG_DIR = path.join(ROOT, "packages/doudian-copilot");
+const SHARED_DOUDIAN_DIR = path.join(ROOT, "packages/shared/src/doudian");
 const OUT_DIR = path.join(ROOT, "dist/doudian-copilot");
+
+const SHARED_CORE_MAP = {
+  "src/core/types.ts": path.join(SHARED_DOUDIAN_DIR, "types.ts"),
+  "src/core/extractors.ts": path.join(SHARED_DOUDIAN_DIR, "extractors.ts"),
+  "src/core/autonomy.ts": path.join(SHARED_DOUDIAN_DIR, "autonomy.ts"),
+};
+
+function resolveSourceAbs(relTs) {
+  return SHARED_CORE_MAP[relTs] ?? path.join(PKG_DIR, relTs);
+}
 
 const CONTENT_IIFE_MODULES = [
   "src/core/extractors.ts",
@@ -95,9 +106,11 @@ export function buildCopilotExtension() {
   const esmJsAbsPaths = [path.join(OUT_DIR, "vendor/douyinCsvParse.js")];
   for (const subdir of ["core", "background", "sidepanel"]) {
     for (const srcAbs of walkFiles(path.join(PKG_DIR, "src", subdir), (f) => f.endsWith(".ts") && !f.endsWith(".d.ts"))) {
+      const relFromPkg = path.relative(PKG_DIR, srcAbs).split(path.sep).join("/");
+      const actualSrc = resolveSourceAbs(relFromPkg);
       const outAbs = path.join(OUT_DIR, path.relative(path.join(PKG_DIR, "src"), srcAbs).replace(/\.ts$/, ".js"));
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-      fs.writeFileSync(outAbs, rewriteEsmSpecifiers(stripTs(srcAbs), outAbs), "utf8");
+      fs.writeFileSync(outAbs, rewriteEsmSpecifiers(stripTs(actualSrc), outAbs), "utf8");
       esmJsAbsPaths.push(outAbs);
     }
   }
@@ -114,7 +127,7 @@ export function buildCopilotExtension() {
   fs.copyFileSync(path.join(PKG_DIR, "src/sidepanel/sidepanel.css"), path.join(OUT_DIR, "sidepanel.css"));
 
   const contentParts = CONTENT_IIFE_MODULES.map((relTs) => {
-    const abs = path.join(PKG_DIR, relTs);
+    const abs = resolveSourceAbs(relTs);
     if (!fs.existsSync(abs)) throw new Error(`Missing content IIFE module: ${relTs}`);
     return `// --- ${relTs} ---\n` + stripImportsAndExportsForIife(stripTs(abs));
   });

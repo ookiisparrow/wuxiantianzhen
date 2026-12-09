@@ -20,7 +20,7 @@ import { consumeReadyStockForAcceptedOffer, releaseStockReservationForOrderOrPac
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 
 const BATCH_CONCURRENCY = 16;
-const DEFAULT_MAX_WAITING_PER_TICK = 100;
+const DEFAULT_MAX_WAITING_PER_TICK = 300;
 const UNASSIGN_OFFERED_PATCH = { assignedWeaverId: undefined, isReadyStockReuse: false } as const;
 const RECLAIM_MAKING_PATCH = { assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined } as const;
 
@@ -143,14 +143,22 @@ export async function dispatchPoolTick(
     return a.dispatchableAt - b.dispatchableAt;
   });
   const waitingSkus = [...new Set(dispatchable.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
+  const retryPkgIds = dispatchable.filter((p) => p.attemptCount > 0).map((p) => p._id);
 
   const [weavers, activePkgs, styleMap, relevantOffers, relevantStocks, recentShipments] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] } }),
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, waitingSkus),
-    findWhereChunked<DispatchOfferDoc>(db, COLLECTIONS.DISPATCH_OFFERS, "packageId", dispatchable.map((p) => p._id)),
+    retryPkgIds.length > 0
+      ? findWhereChunked<DispatchOfferDoc>(db, COLLECTIONS.DISPATCH_OFFERS, "packageId", retryPkgIds)
+      : Promise.resolve([] as DispatchOfferDoc[]),
     findWhereChunked<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, "skuCode", waitingSkus),
-    db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "douyin_online" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 }),
+    db.findWhere<ShipmentDoc>(
+      COLLECTIONS.SHIPMENTS,
+      { fulfillMode: "douyin_online", shippingCostFen: { $gt: 0 } },
+      undefined,
+      { orderBy: { field: "updatedAt", direction: "desc" }, limit: 500 },
+    ),
   ]);
   if (weavers.length === 0) return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
 
@@ -224,6 +232,10 @@ export async function dispatchPoolTick(
   const liveHorizonDates = mpHorizon === liveHorizon ? mpHorizonDates : buildHorizonDateSet(now, liveHorizon);
   const allPrepared: PreparedWeaver[] = [];
   const livePrepared: PreparedWeaver[] = [];
+  const allProvSet = new Set<string>();
+  const allRegionSet = new Set<string>();
+  const liveProvSet = new Set<string>();
+  const liveRegionSet = new Set<string>();
 
   for (const w of weavers) {
     if (!isCapacityEligibleWeaver(w, now) || (w.pauseUntil && w.pauseUntil > now) || stalledWeavers.has(w._id)) continue;
@@ -233,15 +245,22 @@ export async function dispatchPoolTick(
       ? grossBudgetMp
       : computeWeaverFreeMin(capInput, { nowUtcMs: now, horizonDays: liveHorizon, precomputedHorizonDates: liveHorizonDates });
 
+    const provinceNorm = normalizeProvinceBase(w.cityQuotaKey?.split("-")[0] ?? "");
     const prepared: PreparedWeaver = {
       weaver: w,
-      provinceNorm: normalizeProvinceBase(w.cityQuotaKey?.split("-")[0] ?? ""),
+      provinceNorm,
       grossBudgetMp,
       grossBudgetLive,
       certifiedSet: certifiedByWeaver.get(w._id),
     };
     allPrepared.push(prepared);
-    if (isDoudianDispatchEligibleWeaver(w)) livePrepared.push(prepared);
+    if (provinceNorm) allProvSet.add(provinceNorm);
+    if (w.regionCode) allRegionSet.add(w.regionCode);
+    if (isDoudianDispatchEligibleWeaver(w)) {
+      livePrepared.push(prepared);
+      if (provinceNorm) liveProvSet.add(provinceNorm);
+      if (w.regionCode) liveRegionSet.add(w.regionCode);
+    }
   }
 
   for (const pkg of dispatchable) {
@@ -270,13 +289,11 @@ export async function dispatchPoolTick(
 
     // 2-hour local province/region protection window: hold from national expansion ONLY if at least one
     // eligible weaver in the pool lives in the buyer's province or region and the order is not urgent.
+    const provSet = isMp ? allProvSet : liveProvSet;
+    const regionSet = isMp ? allRegionSet : liveRegionSet;
     const inRegionProtectWindow =
       Boolean(pkg.regionProtectUntilAt && now < pkg.regionProtectUntilAt && !isUrgentBreakRegionProtect(pkg, now)) &&
-      candidates.some(
-        (c) =>
-          (c.provinceNorm && buyerProvNorm && c.provinceNorm === buyerProvNorm) ||
-          (c.weaver.regionCode && c.weaver.regionCode === buyerRegion),
-      );
+      (Boolean(buyerProvNorm && provSet.has(buyerProvNorm)) || regionSet.has(buyerRegion));
 
     let chosen: (ScoredCandidate & { freightTieBreak: number }) | null = null;
     for (const cand of candidates) {

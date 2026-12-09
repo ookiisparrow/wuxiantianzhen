@@ -1,21 +1,33 @@
 import { callWeaverCloud } from "../../utils/cloud";
 import { safeDecodeQueryParam } from "../../utils/format";
-import { nextReqSeq } from "../../utils/pageKit";
+import { nextReqSeq, runBusy } from "../../utils/pageKit";
 
-interface PatternStepItem { rowNo: number; text: string; stitchCount?: number }
+interface PatternStepItem { rowNo: number; text: string; stitchCount?: number; note?: string; videoId?: string }
 interface PatternPartItem { partName: string; steps: PatternStepItem[] }
+
+const VIDEO_TITLES: Record<string, string> = {
+  vid_magic_ring: "环形起针防松脱（12秒）",
+  vid_inv_color: "隐形换色无阶梯（15秒）",
+  vid_direct_emb: "纯毛线直绣字母居中法（24秒）",
+  vid_inv_dec: "6A 隐形减针无露棉（14秒）",
+  vid_seam_join: "头身无痕缝合技巧（20秒）",
+  vid_eye_lock: "安全眼对称定位法（18秒）",
+};
 
 Page({
   _parts: [] as PatternPartItem[],
   _unloaded: false,
+  _busy: false,
   _reqSeq: 0,
+  _initialStep: 0,
 
   data: {
     packageId: "",
+    submitting: false,
     darkMode: true,
     showDrawer: false,
     showTipSheet: false,
-    watermarkText: "W0609",
+    watermarkText: "",
     styleTitle: "当前图解",
     partIdx: 0,
     stepIdx: 0,
@@ -26,6 +38,9 @@ Page({
     prevStep: null as PatternStepItem | null,
     currStep: null as PatternStepItem | null,
     nextStep: null as PatternStepItem | null,
+    currTipTitle: "",
+    currTipNote: "",
+    hasCurrTip: false,
     loadError: "",
     watermarks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   },
@@ -37,6 +52,7 @@ Page({
     const packageId = safeDecodeQueryParam(query?.packageId);
     const parsedStep = Number(query?.stepIdx);
     const initialStep = Number.isInteger(parsedStep) && parsedStep >= 0 ? parsedStep : 0;
+    this._initialStep = initialStep;
     if (!packageId) return this.setData({ packageId: "", loadError: "未找到当前订单，请返回重试。" });
     this.setData({ packageId });
     this.loadHeadPattern(packageId, initialStep);
@@ -64,6 +80,8 @@ Page({
     if (!part) return null;
     const steps = part.steps || [];
     const cur = steps[stepIdx] || null;
+    const vidTitle = cur?.videoId ? (VIDEO_TITLES[cur.videoId] || "本圈针法说明") : "";
+    const tipNote = String(cur?.note || "").trim();
     return {
       partIdx,
       stepIdx,
@@ -74,6 +92,9 @@ Page({
       prevStep: stepIdx > 0 ? steps[stepIdx - 1] || null : null,
       currStep: cur,
       nextStep: stepIdx + 1 < steps.length ? steps[stepIdx + 1] || null : null,
+      currTipTitle: vidTitle || (tipNote ? "本圈提示" : ""),
+      currTipNote: tipNote,
+      hasCurrTip: Boolean(vidTitle || tipNote),
     };
   },
 
@@ -91,7 +112,7 @@ Page({
       if (!parts.length) return this.setData({ loadError: "暂未找到该款图解，请找客服协助。" });
       const initStep = Math.min(Math.max(0, initialStepIdx), Math.max(0, (parts[0]?.steps || []).length - 1));
       this.setData({
-        watermarkText: String(res?.watermarkText || "W0609").split(/\s+/)[0] || "W0609",
+        watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "",
         styleTitle: res?.pattern?.skuCode || "当前图解",
         loadError: "",
         ...(this._buildLyricPatch(0, initStep) || { partIdx: 0, stepIdx: initStep }),
@@ -103,7 +124,38 @@ Page({
 
   onToggleDrawer() { this.setData({ showDrawer: !this.data.showDrawer }); },
   onCloseDrawer() { this.setData({ showDrawer: false, showTipSheet: false }); },
-  onOpenTipSheet() { this.setData({ showTipSheet: true }); },
+  onRetryLoad() {
+    if (!this.data.packageId) {
+      wx?.navigateBack?.();
+      return;
+    }
+    this.setData({ loadError: "" });
+    void this.loadHeadPattern(this.data.packageId, this._initialStep);
+  },
+
+  onOpenTipSheet() {
+    if (this.data.hasCurrTip) this.setData({ showTipSheet: true });
+  },
+
+  onReleaseOrder() {
+    if (this._busy || !this.data.packageId) return;
+    this.setData({ showDrawer: false });
+    wx?.showModal?.({
+      title: "确认退回这一单？",
+      content: "退单后这一单会交回平台安排给其他织女，确定现在退单吗？",
+      confirmText: "确认退单",
+      cancelText: "再想想",
+      success: (res: any) => {
+        if (!res?.confirm) return;
+        void runBusy(this, async () => {
+          await callWeaverCloud("weaver.releaseOrder", { packageId: this.data.packageId, reason: "weaver_pattern_release" });
+          if (this._unloaded) return;
+          wx?.showToast?.({ title: "已退回订单", icon: "success" });
+          wx?.switchTab?.({ url: "/pages/orders/index", fail: () => wx?.navigateBack?.() });
+        }, { fallbackErr: "退单失败，请稍后重试或联系客服。" });
+      },
+    });
+  },
 
   onToggleDarkMode() {
     const darkMode = !this.data.darkMode;

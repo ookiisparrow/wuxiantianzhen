@@ -16,7 +16,9 @@ export * from "./kit/funnelTransition.ts";
 export * from "./kit/orderLifecycle.ts";
 export * from "./kit/capacity.ts";
 export * from "./kit/alerts.ts";
+export * from "./kit/analytics.ts";
 export * from "./kit/doudian.ts";
+export * from "./kit/resilience.ts";
 
 export * from "./ports/index.ts";
 

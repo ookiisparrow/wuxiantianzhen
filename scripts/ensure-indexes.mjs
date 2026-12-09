@@ -62,6 +62,7 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_status_settleEligibleAt", ["status", "settleEligibleAt"]),
     idx("idx_channel_mergeKey_status", ["channel", "mergeKey", "status"]),
     idx("idx_channel_status_updatedAt", ["channel", "status", "-updatedAt"]),
+    idx("idx_updatedAt", ["-updatedAt"]),
     idx("idx_orderIds", ["orderIds"]),
   ],
   [COLLECTIONS.EXTERNAL_ORDER_INDEX]: [idx("idx_packageId", ["packageId"])],
@@ -81,6 +82,7 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_reviewer_createdAt", ["reviewerId", "-createdAt"]),
   ],
   [COLLECTIONS.SHIPMENTS]: [
+    idx("idx_packageId", ["packageId"]),
     idx("idx_status_fulfillMode", ["status", "fulfillMode"]),
     idx("idx_trackingNo", ["trackingNo"], S),
     idx("idx_kuaidi100TaskId", ["kuaidi100TaskId"], S),
@@ -102,6 +104,7 @@ export const CLOUD_INDEX_SPEC = {
   [COLLECTIONS.TICKETS]: [
     idx("idx_status_role_createdAt", ["status", "role", "-createdAt"]),
     idx("idx_status_createdAt", ["status", "-createdAt"]),
+    idx("idx_status_updatedAt", ["status", "-updatedAt"]),
     idx("idx_userId_createdAt", ["userId", "-createdAt"]),
     idx("idx_userId", ["userId"]),
   ],
@@ -114,6 +117,7 @@ export const CLOUD_INDEX_SPEC = {
   [COLLECTIONS.BAG_STICKERS]: [idx("idx_weaverId_status", ["weaverId", "status"])],
   [COLLECTIONS.LEDGER_ACCOUNTS]: [idx("idx_category", ["category"])],
   [COLLECTIONS.LEDGER_ENTRIES]: [
+    idx("idx_createdAt", ["createdAt"]),
     idx("idx_payeeId_createdAt", ["payeeId", "-createdAt"]),
     idx("idx_subAccountIds_createdAt", ["subAccountIds", "-createdAt"], S),
     idx("idx_settlementBatchId", ["settlementBatchId"], S),
@@ -129,9 +133,16 @@ export const CLOUD_INDEX_SPEC = {
   [COLLECTIONS.NOTIFICATIONS]: [
     idx("idx_userId_channel_status", ["userId", "channel", "status"]),
     idx("idx_channel_skuCode_status", ["channel", "skuCode", "status"], S),
+    idx("idx_channel_scene_status_updatedAt", ["channel", "scene", "status", "-updatedAt"]),
   ],
-  [COLLECTIONS.AUDIT_LOG]: [idx("idx_action_createdAt", ["action", "-createdAt"])],
-  [COLLECTIONS.CONFIG]: [idx("idx_updatedAt", ["-updatedAt"])],
+  [COLLECTIONS.AUDIT_LOG]: [
+    idx("idx_createdAt", ["-createdAt"]),
+    idx("idx_action_createdAt", ["action", "-createdAt"]),
+  ],
+  [COLLECTIONS.CONFIG]: [
+    idx("idx_kind", ["kind"], S),
+    idx("idx_updatedAt", ["-updatedAt"]),
+  ],
 };
 
 export function validateIndexSpec() {
@@ -165,8 +176,8 @@ const NOT_EXIST_RE = /not exist|does not exist|not found|ResourceNotFound|TableN
 const isTableExistsErr = (out) => !NOT_EXIST_RE.test(out) && /already exists?|ResourceInUse|TableExist|TableAlreadyExist/i.test(out);
 const isIndexExistsErr = (out) =>
   !NOT_EXIST_RE.test(out) &&
-  !/duplicate key|E11000|\b23505\b|unique constraint/i.test(out) &&
-  /already exists?|IndexExist|IndexAlreadyExist|IndexOptionsConflict/i.test(out);
+  !/duplicate key|E11000|\b23505\b|unique constraint|IndexOptionsConflict/i.test(out) &&
+  /already exists?|IndexExist|IndexAlreadyExist/i.test(out);
 
 /**
  * Provisions all 30 collections and their indexes on a live CloudBase environment via `tcb api`.

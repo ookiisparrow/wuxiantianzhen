@@ -266,11 +266,17 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
 
   // Admin HTML & mini-program copy hygiene
   const adminHtml = read("packages/admin/index.html");
+  const adminViews = read("packages/admin/src/f3b3Views.js");
+  const adminCore = read("packages/admin/src/f3b3Core.js");
   assert.doesNotMatch(adminHtml, /零抽佣/);
+  assert.doesNotMatch(adminViews, /零抽佣/);
   assert.doesNotMatch(read("packages/mp-buyer/pages/mall/index.wxml"), /零抽佣/);
   assert.doesNotMatch(read("packages/mp-weaver/pages/funnel/index.wxml"), /零抽佣|首期面向【江浙沪/);
-  assert.match(adminHtml, /id="yarnWeekKey"[^>]*value="2026W48"/);
+  assert.match(adminCore, /yarnWeekKey:\s*"2026W48"/);
+  assert.match(adminViews, /id="yarnWeekKey"/);
   assert.ok(fs.existsSync(p("packages/admin/src/console.js")));
+  assert.ok(fs.existsSync(p("packages/admin/src/f3b3Core.js")));
+  assert.ok(fs.existsSync(p("packages/admin/src/f3b3Views.js")));
 });
 
 test("R18: Mini-Program pages execute end-to-end against router (catalog sellability, order auto-address, zero-deposit contract signing, integer skein pre-save & partial claim)", async () => {
@@ -746,18 +752,30 @@ test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwel
 });
 
 test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal, HEAD/ETag/304, and 413 limits", async () => {
-  execFileSync(process.execPath, ["--check", path.join(ROOT, "packages/admin/src/console.js")], { stdio: "pipe" });
-  execFileSync(process.execPath, ["--check", path.join(ROOT, "packages/admin/src/douyinCsvParse.js")], { stdio: "pipe" });
-  assert.doesNotMatch(fs.readFileSync(path.join(ROOT, "packages/admin/src/console.js"), "utf8"), /document\.querySelector\(`input\[data-/);
-  const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
-  assert.doesNotMatch(adminHtml, /id="funnelWeaverNo"[^>]*value="ZJ26108"/);
-  for (const requiredId of [
-    "ws-settings", "btnIssueDevice", "btnSaveAllCfg", "btnGenBagStickers",
-    "btnSaveEntityCfg", "btnSaveLegalCfg", "authorizedDevicesList", "bagLowStockList",
-    "workstationBar", "wsDot", "wsStatusTitle", "wsTaskText", "wsModeSelect", "wsDriverSelect",
-    "btnWsDispatchWave", "btnWsSyncOrders", "btnWsReconcile", "btnWsReadonlySweep", "btnWsStop", "btnShowAuthSettings",
+  for (const scriptRel of [
+    "packages/admin/src/console.js",
+    "packages/admin/src/f3b3Core.js",
+    "packages/admin/src/f3b3Views.js",
+    "packages/admin/src/douyinCsvParse.js",
   ]) {
-    assert.match(adminHtml, new RegExp(`id="${requiredId}"`), `packages/admin/index.html missing #${requiredId}`);
+    execFileSync(process.execPath, ["--check", path.join(ROOT, scriptRel)], { stdio: "pipe" });
+    assert.doesNotMatch(fs.readFileSync(path.join(ROOT, scriptRel), "utf8"), /document\.querySelector\(`input\[data-/);
+  }
+  const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
+  const adminViews = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Views.js"), "utf8");
+  for (const requiredShellId of [
+    "appRoot", "btnReconnectHelper", "lightbox", "coolingModal", "confirmModal", "moreNavModal",
+    "authModal", "safeStockModal", "offlineShipModal", "settlementModal", "reviewerModal",
+    "videoPickerModal", "toast",
+  ]) {
+    assert.match(adminHtml, new RegExp(`id="${requiredShellId}"`), `packages/admin/index.html missing #${requiredShellId}`);
+  }
+  for (const requiredViewId of [
+    "btnIssueDevice", "btnSaveAllCfg", "btnGenBagStickers", "btnSaveEntityCfg", "btnSaveLegalCfg",
+    "authorizedDevicesList", "bagLowStockList", "btnHelperStatus", "btnOpenAuth", "dispatchCard",
+    "btnProdPubMini", "btnProdPubAll", "btnCsSend", "yarnWeekKey", "btnExportBankPayout",
+  ]) {
+    assert.match(adminViews, new RegExp(`id="${requiredViewId}"`), `packages/admin/src/f3b3Views.js missing #${requiredViewId}`);
   }
 
   const { handleHtmlPreviewRequest, collectLanIps } = await import("../../../../scripts/preview-html.mjs");

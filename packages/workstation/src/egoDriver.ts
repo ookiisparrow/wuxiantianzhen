@@ -18,6 +18,8 @@ export interface PassiveCaptureResult {
   authRedirected: boolean;
   captchaDetected: boolean;
   responses: CapturedJsonResponse[];
+  pagesCaptured?: number;
+  truncated?: boolean;
 }
 
 export interface CloneListingExecutionResult {
@@ -115,6 +117,8 @@ export interface EgoBrowserTransport {
     pageUrl: string;
     urlPatterns: readonly string[];
     waitMs?: number;
+    paginate?: boolean;
+    maxPages?: number;
   }): Promise<PassiveCaptureResult>;
 
   /** Executes direct template-clone listing fill, image upload, 3-point readback, check & draft/publish action. */
@@ -144,9 +148,12 @@ export interface EgoBrowserTransport {
     input: AddressPrefillExecutionInput;
     locators: DoudianLocatorsConfig["writers"]["addressModal"];
   }): Promise<AddressPrefillExecutionResult>;
+
+  /** Optional graceful teardown for persistent browser worker sessions. */
+  close?(): Promise<void>;
 }
 
-const DEFAULT_EGO_BIN = "/Users/sparrow/.local/bin/ego-browser";
+const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
 
 function resolveEgoBin(explicit?: string): string {
   if (explicit && fs.existsSync(explicit)) return explicit;
@@ -156,55 +163,82 @@ function resolveEgoBin(explicit?: string): string {
   return fs.existsSync(DEFAULT_EGO_BIN) ? DEFAULT_EGO_BIN : "ego-browser";
 }
 
-function runEgoNodeScript<T>(buildScript: (outFile: string) => string, opts: { egoBin: string; timeoutMs?: number }): Promise<T> {
-  const outFile = path.join(os.tmpdir(), `wxtz-ego-res-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
-  const script = buildScript(outFile);
-  return new Promise((resolve, reject) => {
-    const child = spawn(opts.egoBin, ["nodejs"], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
-    });
-    let stdout = "";
-    let stderr = "";
-    const cleanup = () => {
-      try { fs.rmSync(outFile, { force: true }); } catch {}
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      cleanup();
-      reject(new Error(`ego-browser 脚本执行超时 (${opts.timeoutMs ?? 90_000}ms)`));
-    }, opts.timeoutMs ?? 90_000);
+function sanitizeSessionId(raw: string): string {
+  const clean = raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+  return /^[a-z0-9]/.test(clean) ? clean : `wxtz-${clean || "session"}`;
+}
 
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      cleanup();
-      reject(new Error(`无法启动 ego-browser (${opts.egoBin})：${err.message}`));
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      try {
-        if (fs.existsSync(outFile)) {
-          const raw = fs.readFileSync(outFile, "utf8");
+function runEgoNodeScript<T>(
+  buildScript: (outFile: string) => string,
+  opts: { egoBin: string; timeoutMs?: number; sessionId?: string },
+): Promise<T> {
+  const timeoutMs = Math.max(1000, Math.min(600_000, opts.timeoutMs ?? 90_000));
+  const invoke = (useSession: boolean): Promise<T> => {
+    const outFile = path.join(os.tmpdir(), `wxtz-ego-res-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
+    const body = buildScript(outFile);
+    // Wrap in a lexical block so top-level const/let/function bindings never collide across persistent `--session` runs
+    // while staying 100% compatible with one-shot `ego-browser nodejs` top-level await wrapping
+    const script = `;{\n${body}\n}\n`;
+    const args = useSession && opts.sessionId
+      ? ["nodejs", "--session", opts.sessionId, "--timeout-ms", String(timeoutMs)]
+      : ["nodejs"];
+    return new Promise((resolve, reject) => {
+      const child = spawn(opts.egoBin, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: process.env,
+      });
+      let stdout = "";
+      let stderr = "";
+      const cleanup = () => {
+        try { fs.rmSync(outFile, { force: true }); } catch {}
+      };
+      const timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        cleanup();
+        reject(new Error(`ego-browser 脚本执行超时 (${timeoutMs}ms)`));
+      }, timeoutMs + 5000);
+
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        cleanup();
+        reject(new Error(`无法启动 ego-browser (${opts.egoBin})：${err.message}`));
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        try {
+          if (fs.existsSync(outFile)) {
+            const raw = fs.readFileSync(outFile, "utf8");
+            cleanup();
+            resolve(JSON.parse(raw) as T);
+            return;
+          }
+        } catch (parseErr) {
           cleanup();
-          resolve(JSON.parse(raw) as T);
+          reject(new Error(`ego-browser 返回 JSON 解析失败：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`));
           return;
         }
-      } catch (parseErr) {
         cleanup();
-        reject(new Error(`ego-browser 返回 JSON 解析失败：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`));
-        return;
-      }
-      cleanup();
-      reject(new Error(`ego-browser 退出码 ${code ?? -1}：${(stderr || stdout).trim().slice(0, 400)}`));
+        reject(new Error(`ego-browser 退出码 ${code ?? -1}：${(stderr || stdout).trim().slice(0, 400)}`));
+      });
+      child.stdin.end(script, "utf8");
     });
-    child.stdin.end(script, "utf8");
+  };
+
+  if (!opts.sessionId) return invoke(false);
+  return invoke(true).catch((err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/unknown option|--session|unexpected argument/i.test(msg)) {
+      return invoke(false);
+    }
+    throw err;
   });
 }
 
-function buildOpenSpaceSnippet(spaceName: string): string {
-  return `
+function buildOpenSpaceSnippet(spaceName: string, persistentSession = true): string {
+  if (!persistentSession) {
+    return `
 const SPACE_NAME = ${JSON.stringify(spaceName)};
 const existingSpaces = await listTaskSpaces();
 const found = existingSpaces.find((s) => s.name === SPACE_NAME);
@@ -218,28 +252,89 @@ const task = !found
 const existingPages = await task.pages();
 const page = existingPages[0] ?? (await task.adopt((await task.tabs())[0].page));
 `;
+  }
+  return `
+const SPACE_NAME = ${JSON.stringify(spaceName)};
+globalThis.__wxtzSessions = globalThis.__wxtzSessions || {};
+let cached = globalThis.__wxtzSessions[SPACE_NAME];
+let task = cached?.task || null;
+let page = cached?.page || null;
+if (task && page) {
+  try {
+    await page.evaluate(() => 1);
+  } catch {
+    task = null;
+    page = null;
+  }
+}
+if (!task || !page) {
+  const existingSpaces = await listTaskSpaces();
+  const found = existingSpaces.find((s) => s.name === SPACE_NAME);
+  task = !found
+    ? await taskSpace(SPACE_NAME)
+    : found.ownership === "user"
+      ? await claimTaskSpace(found.id)
+      : found.ownership === "agentDelegatedToUser"
+        ? await takeOverTaskSpace(found.id)
+        : await taskSpace(found.id);
+  const existingPages = await task.pages();
+  page = existingPages[0] ?? (await task.adopt((await task.tabs())[0].page));
+  globalThis.__wxtzSessions[SPACE_NAME] = { task, page };
+}
+`;
 }
 
 /**
- * 真实 `ego lite`（`ego-browser nodejs`）内核隐身 CDP 驱动实现。
- * 窗口完全处于后台桌面（[off-screen]）时仍零冻结、零抢焦点，直接穿透字节 Garfish 沙箱读取明文 JSON。
+ * 真实 `ego lite`（`ego-browser nodejs --session`）常驻长连接 CDP 驱动实现。
+ * 复用同一热 VM 与任务空间页面（零冷启动与重复握手），窗口在后台桌面仍零冻结、零抢焦点，直接穿透字节 Garfish 沙箱读取明文 JSON。
  */
-export function createEgoCliTransport(opts: { egoBinPath?: string; spaceName?: string; keepSpaceOpen?: boolean } = {}): EgoBrowserTransport {
+export function createEgoCliTransport(opts: {
+  egoBinPath?: string;
+  spaceName?: string;
+  keepSpaceOpen?: boolean;
+  /** Keep persistent `ego-browser nodejs --session` runtime & tab warm across calls (default true). */
+  persistentSession?: boolean;
+} = {}): EgoBrowserTransport {
   const egoBin = resolveEgoBin(opts.egoBinPath);
   const spaceName = opts.spaceName ?? "wxtz-doudian-workstation";
-  const finishSnippet = opts.keepSpaceOpen
-    ? `await task.finish({ keep: [page.label] });`
-    : `await task.finish({ keep: [] });`;
+  const persistent = opts.persistentSession !== false;
+  const sessionId = persistent ? sanitizeSessionId(spaceName) : undefined;
+  const finishSnippet = persistent
+    ? `/* persistent session keeps tab warm */`
+    : opts.keepSpaceOpen
+      ? `await task.finish({ keep: [page.label] });`
+      : `await task.finish({ keep: [] });`;
 
   return {
-    async capturePassiveJson({ pageUrl, urlPatterns, waitMs = 5500 }) {
+    async close() {
+      if (!sessionId) return;
+      try {
+        await runEgoNodeScript<{ ok: boolean }>(
+          (outFile) => `
+const fs = await import("node:fs");
+const cached = globalThis.__wxtzSessions?.[${JSON.stringify(spaceName)}];
+if (cached?.task) {
+  try { await cached.task.finish({ keep: [] }); } catch {}
+  delete globalThis.__wxtzSessions[${JSON.stringify(spaceName)}];
+}
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8");
+`,
+          { egoBin, timeoutMs: 8000, sessionId },
+        );
+      } catch {}
+    },
+
+    async capturePassiveJson({ pageUrl, urlPatterns, waitMs = 5500, paginate = true, maxPages = 25 }) {
+      const clampedMaxPages = Math.max(1, Math.min(50, Math.floor(maxPages)));
       return runEgoNodeScript<PassiveCaptureResult>(
         (outFile) => `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName)}
+${buildOpenSpaceSnippet(spaceName, persistent)}
 const URL_PATTERNS = ${JSON.stringify([...urlPatterns])};
 const TARGET_URL = ${JSON.stringify(pageUrl)};
 const WAIT_MS = ${Math.max(2000, Math.min(20_000, waitMs))};
+const PAGINATE = ${Boolean(paginate)};
+const MAX_PAGES = ${clampedMaxPages};
 const matchesEndpoint = (rawUrl) => {
   try {
     const pathname = new URL(rawUrl).pathname;
@@ -251,35 +346,146 @@ const matchesEndpoint = (rawUrl) => {
     return false;
   }
 };
+const extractPageMeta = (body) => {
+  if (!body || typeof body !== "object") return { total: 0, count: 0 };
+  const d = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : body;
+  const list = Array.isArray(d.address_list)
+    ? d.address_list
+    : Array.isArray(d.items)
+      ? d.items
+      : Array.isArray(d.list)
+        ? d.list
+        : Array.isArray(body.data)
+          ? body.data
+          : [];
+  const rawTotal = Number(d.normal_address_count ?? d.total ?? d.count ?? body.total ?? body.count ?? 0);
+  return {
+    total: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0,
+    count: list.length,
+  };
+};
 await page.cdp("Network.enable", { maxTotalBufferSize: 33554432, maxResourceBufferSize: 8388608 });
 await page.events(); // clear stale events
 await page.goto(TARGET_URL, { timeout: 35000 });
-const matchedReqs = new Map();
-const deadline = Date.now() + WAIT_MS;
-while (Date.now() < deadline) {
-  await new Promise((r) => setTimeout(r, 450));
-  const evs = await page.events();
-  for (const ev of evs) {
-    if (ev && ev.method === "Network.responseReceived" && ev.params && ev.params.response) {
-      const u = String(ev.params.response.url || "");
-      const status = Number(ev.params.response.status || 0);
-      if (matchesEndpoint(u)) {
-        matchedReqs.set(String(ev.params.requestId), { url: u, status });
+const seenReqIds = new Set();
+const responses = [];
+const drainResponses = async (waitWindowMs, minNewReqs = 1) => {
+  const batchReqs = new Map();
+  const finishedReqIds = new Set();
+  const deadline = Date.now() + waitWindowMs;
+  let lastMatchedAt = 0;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    const evs = await page.events();
+    for (const ev of evs) {
+      if (ev && ev.method === "Network.loadingFinished" && ev.params?.requestId) {
+        finishedReqIds.add(String(ev.params.requestId));
+      } else if (ev && ev.method === "Network.responseReceived" && ev.params && ev.params.response) {
+        const reqId = String(ev.params.requestId);
+        if (seenReqIds.has(reqId)) continue;
+        const u = String(ev.params.response.url || "");
+        const status = Number(ev.params.response.status || 0);
+        if (matchesEndpoint(u)) {
+          seenReqIds.add(reqId);
+          batchReqs.set(reqId, { url: u, status });
+          lastMatchedAt = Date.now();
+        }
+      }
+    }
+    const allFinished = batchReqs.size > 0 && [...batchReqs.keys()].every((id) => finishedReqIds.has(id));
+    if (batchReqs.size >= minNewReqs && allFinished && lastMatchedAt > 0 && Date.now() - lastMatchedAt >= 500) break;
+  }
+  const added = [];
+  for (const [requestId, meta] of batchReqs.entries()) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await page.cdp("Network.getResponseBody", { requestId }, { timeout: 6000 });
+        const rawText = res && res.base64Encoded ? Buffer.from(res.body, "base64").toString("utf8") : String(res?.body ?? "");
+        let parsed = null;
+        try { parsed = JSON.parse(rawText); } catch { parsed = { raw: rawText.slice(0, 500) }; }
+        const entry = { url: meta.url, status: meta.status, body: parsed };
+        responses.push(entry);
+        added.push(entry);
+        break;
+      } catch {
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
       }
     }
   }
-  if (matchedReqs.size >= URL_PATTERNS.length && Date.now() > deadline - 2000) break;
+  return added;
+};
+
+const firstBatch = await drainResponses(WAIT_MS, URL_PATTERNS.length);
+let pagesCaptured = 1;
+let truncated = false;
+
+if (PAGINATE && MAX_PAGES > 1) {
+  let maxTotal = 0;
+  let accCount = 0;
+  for (const r of firstBatch) {
+    const m = extractPageMeta(r.body);
+    if (m.total > maxTotal) maxTotal = m.total;
+    if (m.count > accCount) accCount = m.count;
+  }
+  while (maxTotal > accCount && pagesCaptured < MAX_PAGES) {
+    const clickedNext = await page.evaluate(() => {
+      const isVis = (el) => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const s = window.getComputedStyle(el);
+        if (s.display === "none" || s.visibility === "hidden" || Number.parseFloat(s.opacity || "1") === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const isDisabled = (el) =>
+        Boolean(
+          el.disabled ||
+          el.getAttribute("aria-disabled") === "true" ||
+          /(?:^|[-_\\s])disabled(?:$|[-_\\s])/i.test(el.className || ""),
+        );
+      const selectors = [
+        "li.ecom-g-pagination-next",
+        "li.aurora-pagination-next",
+        "li.ant-pagination-next",
+        "button.btn-next",
+        "[class*='pagination-next']",
+        "button[aria-label*='下一页']",
+      ];
+      for (const sel of selectors) {
+        for (const el of document.querySelectorAll(sel)) {
+          if (!isVis(el) || isDisabled(el)) continue;
+          const innerBtn = el.querySelector("button, a");
+          if (innerBtn && isDisabled(innerBtn)) continue;
+          (innerBtn || el).click();
+          return true;
+        }
+      }
+      for (const el of document.querySelectorAll("button, li, a")) {
+        if (!isVis(el) || isDisabled(el)) continue;
+        const txt = (el.textContent || "").replace(/\\s+/g, "").trim();
+        if (txt === "下一页") {
+          el.click();
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!clickedNext) break;
+    await new Promise((r) => setTimeout(r, 350));
+    const nextBatch = await drainResponses(3600, 1);
+    if (nextBatch.length === 0) break;
+    pagesCaptured++;
+    let pageAdded = 0;
+    for (const r of nextBatch) {
+      const m = extractPageMeta(r.body);
+      if (m.total > maxTotal) maxTotal = m.total;
+      if (m.count > pageAdded) pageAdded = m.count;
+    }
+    if (pageAdded <= 0) break;
+    accCount += pageAdded;
+  }
+  if (maxTotal > accCount && pagesCaptured >= MAX_PAGES) truncated = true;
 }
-const responses = [];
-for (const [requestId, meta] of matchedReqs.entries()) {
-  try {
-    const res = await page.cdp("Network.getResponseBody", { requestId }, { timeout: 6000 });
-    const rawText = res && res.base64Encoded ? Buffer.from(res.body, "base64").toString("utf8") : String(res?.body ?? "");
-    let parsed = null;
-    try { parsed = JSON.parse(rawText); } catch { parsed = { raw: rawText.slice(0, 500) }; }
-    responses.push({ url: meta.url, status: meta.status, body: parsed });
-  } catch {}
-}
+
 const pageDiag = await page.evaluate(() => {
   const txt = (document.body?.innerText || "").slice(0, 2000);
   return {
@@ -289,9 +495,9 @@ const pageDiag = await page.evaluate(() => {
   };
 });
 ${finishSnippet}
-fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ pageUrl: TARGET_URL, ...pageDiag, responses }), "utf8");
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ pageUrl: TARGET_URL, ...pageDiag, responses, pagesCaptured, truncated }), "utf8");
 `,
-        { egoBin, timeoutMs: 75_000 },
+        { egoBin, timeoutMs: Math.max(75_000, clampedMaxPages * 5000), sessionId },
       );
     },
 
@@ -299,7 +505,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ pageUrl: TARGET_UR
       return runEgoNodeScript<CloneListingExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName)}
+${buildOpenSpaceSnippet(spaceName, persistent)}
 const SPEC = ${JSON.stringify(spec)};
 const LOC = ${JSON.stringify(locators)};
 const CLONE_URL = ${JSON.stringify(cloneUrl)};
@@ -422,7 +628,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   ...(savedShot ? { screenshotPath: savedShot } : {}),
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 110_000 },
+        { egoBin, timeoutMs: 110_000, sessionId },
       );
     },
 
@@ -430,7 +636,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
       return runEgoNodeScript<StockDrawerExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName)}
+${buildOpenSpaceSnippet(spaceName, persistent)}
 const SKU = ${JSON.stringify(skuCode)};
 const PROD_ID = ${JSON.stringify(productId ?? "")};
 const TARGET = ${Math.max(0, Math.floor(targetStock))};
@@ -438,7 +644,25 @@ const LOC = ${JSON.stringify(locators)};
 await page.cdp("Network.enable");
 await page.events();
 await page.goto(LOC.goodsListUrl, { timeout: 35000 });
-await new Promise((r) => setTimeout(r, 2500));
+await new Promise((r) => setTimeout(r, 2200));
+
+// Use search input when configured so page 2+ products are reliably located before opening stock drawer
+const queryTerm = PROD_ID || SKU;
+if (queryTerm && LOC.searchInput) {
+  await page.evaluate(({ sel, q }) => {
+    const inp = document.querySelector(sel);
+    if (!inp || !(inp instanceof HTMLInputElement)) return;
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+    if (proto && proto.set) proto.set.call(inp, q);
+    else inp.value = q;
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    inp.dispatchEvent(new Event("change", { bubbles: true }));
+    inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+    const searchBtn = [...document.querySelectorAll("button")].find((b) => /^(?:查询|搜索)$/.test((b.textContent || "").trim()));
+    if (searchBtn) searchBtn.click();
+  }, { sel: LOC.searchInput, q: queryTerm });
+  await new Promise((r) => setTimeout(r, 1400));
+}
 
 // Open stock drawer for matching row
 const opened = await page.evaluate(({ sku, prodId, triggers }) => {
@@ -467,13 +691,23 @@ if (!opened.clicked) {
 } else {
   await page.waitForSelector(LOC.drawerContainer, { state: "visible", timeout: 10000 });
   await new Promise((r) => setTimeout(r, 900));
-  const res = await page.evaluate(({ drawerSel, inputSel, saveRegexStr, target }) => {
+  await page.events(); // clear pre-save CDP events
+  const res = await page.evaluate(({ drawerSel, inputSel, saveRegexStr, target, sku }) => {
     const drawer = document.querySelector(drawerSel);
     if (!drawer) return { ok: false, error: "库存抽屉未渲染" };
-    // 避开顶部批量设置框：优先选 SKU 表格 tbody 内最后一项改后库存输入框
-    const tbodyNums = [...drawer.querySelectorAll("tbody input.optimus_fems-input-number-input, tbody input[type='text'], tbody input[type='number']")];
+    // Match the exact SKU row inside tbody when multi-SKU; only fall back to sole row when tbody has 1 row
+    const tbodyRows = [...drawer.querySelectorAll("tbody tr")];
+    const cleanSku = String(sku || "").trim().toUpperCase();
+    const matchedRow = cleanSku
+      ? tbodyRows.find((tr) => (tr.innerText || "").toUpperCase().includes(cleanSku))
+      : undefined;
+    if (tbodyRows.length > 1 && cleanSku && !matchedRow) {
+      return { ok: false, error: "多规格抽屉未精确定位目标商家编码 " + cleanSku + "，拒绝盲改最后一行" };
+    }
+    const scope = matchedRow || tbodyRows[0] || drawer;
+    const scopeNums = [...scope.querySelectorAll("input.optimus_fems-input-number-input, input[type='text'], input[type='number']")];
     const allNums = [...drawer.querySelectorAll(inputSel)];
-    const input = tbodyNums[tbodyNums.length - 1] || allNums[allNums.length - 1] || drawer.querySelector("input");
+    const input = scopeNums[scopeNums.length - 1] || (tbodyRows.length <= 1 ? allNums[allNums.length - 1] : null);
     if (!input) return { ok: false, error: "库存输入框未找到" };
     const prev = Number.parseInt(String(input.value || "").replace(/[^\\d]/g, ""), 10);
     const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
@@ -487,21 +721,71 @@ if (!opened.clicked) {
     if (!saveBtn) return { ok: false, error: "未匹配到「保 存」按钮" };
     saveBtn.click();
     return { ok: true, previousStock: Number.isFinite(prev) ? prev : undefined };
-  }, { drawerSel: LOC.drawerContainer, inputSel: LOC.stockNumberInput, saveRegexStr: LOC.saveButtonRegex, target: TARGET });
+  }, { drawerSel: LOC.drawerContainer, inputSel: LOC.stockNumberInput, saveRegexStr: LOC.saveButtonRegex, target: TARGET, sku: SKU });
 
-  await new Promise((r) => setTimeout(r, 1800));
+  let saveApiConfirmed = false;
+  let saveApiError = undefined;
+  let observedStock = undefined;
+  if (res.ok) {
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const evs = await page.events();
+      for (const ev of evs) {
+        if (ev?.method === "Network.responseReceived" && ev.params?.requestId) {
+          const u = String(ev.params.response?.url || "");
+          if (/stock|editStock|updateStock|sku/i.test(u)) {
+            try {
+              const rb = await page.cdp("Network.getResponseBody", { requestId: String(ev.params.requestId) }, { timeout: 4000 });
+              const raw = rb?.base64Encoded ? Buffer.from(rb.body, "base64").toString("utf8") : String(rb?.body ?? "");
+              const parsed = JSON.parse(raw);
+              const code = parsed?.code ?? parsed?.err_no ?? parsed?.status_code;
+              if (code === 0 || code === "0" || parsed?.st === 0) {
+                saveApiConfirmed = true;
+              } else if (code !== undefined) {
+                saveApiError = String(parsed?.msg || parsed?.message || "抖店库存保存返回错误码 " + code);
+              }
+            } catch {}
+          }
+        }
+      }
+      if (saveApiConfirmed || saveApiError) break;
+    }
+    // Read back live row stock from goods list DOM after drawer closes
+    const domRead = await page.evaluate(({ sku, prodId, drawerSel }) => {
+      const drawerStillOpen = Boolean(document.querySelector(drawerSel));
+      const errToast = [...document.querySelectorAll("[role='alert'], [class*='-message-error']")].map((e) => (e.textContent || "").trim()).find(Boolean);
+      const rows = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")];
+      const hit = rows.find((r) => {
+        const t = r.innerText || "";
+        return (prodId && t.includes(prodId)) || (sku && t.includes(sku));
+      });
+      const stockMatch = hit ? /(?:可售库存|库存)[：:\s]*(\d+)/.exec(hit.innerText || "") : null;
+      return {
+        drawerStillOpen,
+        errToast: errToast || undefined,
+        domStock: stockMatch ? Number.parseInt(stockMatch[1], 10) : undefined,
+      };
+    }, { sku: SKU, prodId: PROD_ID, drawerSel: LOC.drawerContainer });
+    if (domRead.errToast && !saveApiError) saveApiError = domRead.errToast;
+    if (typeof domRead.domStock === "number" && Number.isFinite(domRead.domStock)) {
+      observedStock = domRead.domStock;
+    } else if (saveApiConfirmed && !domRead.drawerStillOpen) {
+      observedStock = TARGET;
+    }
+  }
+  const finalOk = Boolean(res.ok) && !saveApiError && observedStock === TARGET;
   ${finishSnippet}
   fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
-    ok: Boolean(res.ok),
+    ok: finalOk,
     skuCode: SKU,
     ...(PROD_ID ? { productId: PROD_ID } : {}),
     ...(res.previousStock !== undefined ? { previousStock: res.previousStock } : {}),
-    ...(res.ok ? { readbackStock: TARGET } : {}),
-    ...(res.error ? { error: res.error } : {}),
+    ...(observedStock !== undefined ? { readbackStock: observedStock } : {}),
+    ...(!finalOk ? { error: saveApiError || res.error || "未观察到库存保存成功确认或读回值与目标不一致" } : {}),
   }), "utf8");
 }
 `,
-        { egoBin, timeoutMs: 75_000 },
+        { egoBin, timeoutMs: 75_000, sessionId },
       );
     },
 
@@ -509,7 +793,7 @@ if (!opened.clicked) {
       return runEgoNodeScript<DispatchGroupExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName)}
+${buildOpenSpaceSnippet(spaceName, persistent)}
 const INPUT = ${JSON.stringify(input)};
 const LOC = ${JSON.stringify(locators)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -814,7 +1098,7 @@ const prepDrawer = await page.evaluate(async ({ inp, loc, canFillDrawer }) => {
         const targetEl = uniqueMap.get(matchedOptionsText[0]);
         targetEl.scrollIntoView({ block: "nearest" });
         targetEl.click();
-        await sleepIn(450);
+        await sleepIn(700);
         localSteps.push("唯一命中并选中发件地址：" + matchedOptionsText[0].slice(0, 42));
       } else {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
@@ -823,23 +1107,33 @@ const prepDrawer = await page.evaluate(async ({ inp, loc, canFillDrawer }) => {
     }
   }
 
-  // Smart carrier selection inside drawer honoring preferJdUrgentRelay / blockedCarriers / primary / fallback
+  // Wait for Doudian to finish reloading carrier cards & quotes after sender address switch (up to 5s)
   const blockedCodes = new Set([...(inp.blockedCarriers || []), ...(inp.excludedCarriers || [])].map(normCarrier).filter(Boolean));
   const desiredCodes = [];
   if (inp.preferJdUrgentRelay) desiredCodes.push("jd");
   if (inp.primaryCarrier) desiredCodes.push(normCarrier(inp.primaryCarrier));
   if (inp.fallbackCarrier) desiredCodes.push(normCarrier(inp.fallbackCarrier));
-  const cardEls = [...drawer.querySelectorAll(loc.carrierCardSelector || "[class*='expressCard__'], [class*='express-card'], [class*='carrier'], [role='radio']")].filter(isVis);
-  const cards = [];
-  const seenCarrier = new Set();
-  for (const el of cardEls) {
-    const t = norm(el);
-    if (!t || t.length > 160) continue;
-    const code = normCarrier(t);
-    if (!code || seenCarrier.has(code)) continue;
-    seenCarrier.add(code);
-    const pm = /[¥￥]\\s*(\\d+(?:\\.\\d{1,2})?)/.exec(t);
-    cards.push({ el, code, text: t, priceFen: pm ? Math.round(Number.parseFloat(pm[1]) * 100) : 999999 });
+
+  const collectCards = () => {
+    const cardEls = [...drawer.querySelectorAll(loc.carrierCardSelector || "[class*='expressCard__'], [class*='express-card'], [class*='carrier'], [role='radio']")].filter((el) => isVis(el) && !/disabled/i.test(String(el.className || "")));
+    const list = [];
+    const seenCarrier = new Set();
+    for (const el of cardEls) {
+      const t = norm(el);
+      if (!t || t.length > 160) continue;
+      const code = normCarrier(t);
+      if (!code || seenCarrier.has(code)) continue;
+      seenCarrier.add(code);
+      const pm = /[¥￥]\\s*(\\d+(?:\\.\\d{1,2})?)/.exec(t);
+      list.push({ el, code, text: t, priceFen: pm ? Math.round(Number.parseFloat(pm[1]) * 100) : 999999 });
+    }
+    return list;
+  };
+
+  let cards = collectCards();
+  for (let w = 0; w < 20 && (cards.length === 0 || cards.every((c) => c.priceFen >= 999999)); w++) {
+    await sleepIn(250);
+    cards = collectCards();
   }
   const allowedCards = cards.filter((c) => !blockedCodes.has(c.code));
   let chosen = null;
@@ -852,8 +1146,16 @@ const prepDrawer = await page.evaluate(async ({ inp, loc, canFillDrawer }) => {
     chosen = [...allowedCards].sort((a, b) => a.priceFen - b.priceFen)[0];
   }
   if (chosen) {
+    chosen.el.scrollIntoView({ block: "nearest" });
     chosen.el.click();
-    await sleepIn(450);
+    // Wait until active class and freight quote settle
+    for (let w = 0; w < 14; w++) {
+      await sleepIn(250);
+      const activeEl = drawer.querySelector("[class*='expressCardActive' i], [class*='express'][class*='active' i], [class*='carrier'][class*='selected' i]");
+      const activeOk = activeEl && normCarrier(norm(activeEl)) === chosen.code;
+      const quoteOk = /(?:预估总报价|物流费共计|物流费)[：:\\s]*[¥￥]?\\s*\\d+/.test(norm(drawer));
+      if (activeOk && quoteOk) break;
+    }
     localSteps.push("已选择合规快递：" + chosen.text.slice(0, 32));
   }
 
@@ -970,21 +1272,30 @@ function normCarrierCode(raw) {
   if (/邮政|EMS/i.test(t)) return "ems";
   return "";
 }
+function matchesWeaverCodeBoundary(text, weaverNo) {
+  const clean = String(weaverNo || "").trim().toUpperCase();
+  if (!clean) return false;
+  const upper = String(text || "").toUpperCase();
+  const esc = clean.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+  return new RegExp("(?:^|[^A-Z0-9])" + esc + "(?=$|[^A-Z0-9])").test(upper);
+}
 function snapPassesInline(snap) {
   const targetSorted = [...TARGET_SET].sort().join(",");
   const selSorted = [...new Set(snap.selectedOrderIds || [])].sort().join(",");
   if (!targetSorted || targetSorted !== selSorted) return false;
   if (snap.duplicateAddressDetected || snap.verifiedUniqueAddressCount !== 1) return false;
-  const cleanNo = String(INPUT.weaverNo || "").trim().toUpperCase();
-  if (!cleanNo || !String(snap.selectedAddressText || "").toUpperCase().includes(cleanNo)) return false;
+  if (!matchesWeaverCodeBoundary(snap.selectedAddressText, INPUT.weaverNo)) return false;
   const cCode = normCarrierCode(snap.selectedCarrierText);
   const blocked = new Set([...(INPUT.blockedCarriers || []), ...(INPUT.excludedCarriers || [])].map(normCarrierCode).filter(Boolean));
   if (!cCode || blocked.has(cCode)) return false;
+  const allowed = new Set([normCarrierCode(INPUT.primaryCarrier), normCarrierCode(INPUT.fallbackCarrier), ...(INPUT.preferJdUrgentRelay ? ["jd"] : [])].filter(Boolean));
+  if (allowed.size > 0 && !allowed.has(cCode)) return false;
   if (snap.estimatedFreightFen === null || snap.estimatedFreightFen <= 0) return false;
+  const effectiveCapFen = INPUT.preferJdUrgentRelay && cCode === "jd" ? Math.max(INPUT.maxFreightFen, 950) : INPUT.maxFreightFen;
   const pkgCount = Math.max(1, (snap.selectedOrderIds || []).length);
   if (Array.isArray(snap.perPackageFreightFen) && snap.perPackageFreightFen.length > 0) {
-    if (snap.perPackageFreightFen.some((f) => f > INPUT.maxFreightFen)) return false;
-  } else if (snap.estimatedFreightFen > INPUT.maxFreightFen * pkgCount) {
+    if (snap.perPackageFreightFen.some((f) => f > effectiveCapFen)) return false;
+  } else if (snap.estimatedFreightFen > effectiveCapFen * pkgCount) {
     return false;
   }
   if ((snap.blockingAlerts || []).length > 0) return false;
@@ -1019,6 +1330,7 @@ if (readyToProceed && INPUT.mode === "confirm_once") {
     }
   }, { loc: LOC });
   steps.push("5 锁全绿，已高亮「寄件并发货」按钮并保留页面，等待运营点 1 下确认");
+  if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
   await task.finish({ keep: [page.label] });
 } else if (readyToProceed && INPUT.mode === "full_auto") {
   // Click submit inside drawer & wait for confirmation + waybills
@@ -1037,6 +1349,7 @@ if (readyToProceed && INPUT.mode === "confirm_once") {
 
   if (!clickRes.clicked) {
     submitError = "未找到可点击的抽屉下单按钮「寄件并发货」";
+    if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
     await task.finish({ keep: [page.label] });
   } else {
     steps.push("双快照 5 锁全绿，已点击「" + clickRes.label + "」提交下单");
@@ -1047,10 +1360,11 @@ if (readyToProceed && INPUT.mode === "confirm_once") {
       for (const ev of evts) {
         if (ev.method === "Network.responseReceived") {
           const rid = ev.params?.requestId;
+          const resUrl = String(ev.params?.response?.url || "");
           const mime = String(ev.params?.response?.mimeType || "");
-          if (rid && /json|javascript|text/i.test(mime)) {
+          if (rid && /json/i.test(mime) && /waybill|deliver|logistics|package|online|post|order/i.test(resUrl)) {
             try {
-              const rb = await page.cdp("Network.getResponseBody", { requestId: rid });
+              const rb = await page.cdp("Network.getResponseBody", { requestId: rid }, { timeout: 4000 });
               const raw = rb?.base64Encoded ? Buffer.from(rb.body, "base64").toString("utf8") : rb?.body;
               if (raw && raw.trim().startsWith("{")) harvestTrackNos(JSON.parse(raw));
             } catch {}
@@ -1121,6 +1435,7 @@ if (readyToProceed && INPUT.mode === "confirm_once") {
   }
 } else if (INPUT.mode === "assist_fill") {
   steps.push("assist_fill 模式：已保留填单页面供人工检查，未点击提交");
+  if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
   await task.finish({ keep: [page.label] });
 } else {
   ${finishSnippet}
@@ -1138,7 +1453,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   ...(submitError ? { error: submitError } : {}),
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 90_000 },
+        { egoBin, timeoutMs: 90_000, sessionId },
       );
     },
 
@@ -1146,7 +1461,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
       return runEgoNodeScript<AddressPrefillExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
-${buildOpenSpaceSnippet(spaceName)}
+${buildOpenSpaceSnippet(spaceName, persistent)}
 const INPUT = ${JSON.stringify(input)};
 const LOC = ${JSON.stringify(locators)};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1227,9 +1542,11 @@ const res = await page.evaluate(async ({ inp, loc }) => {
 }, { inp: INPUT, loc: LOC });
 
 if (INPUT.dryRunCloseModal) {
+  if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
   await task.finish({ keep: [] });
 } else {
   // 保留页面供人工输入短信验证码并点「确定」
+  if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
   await task.finish({ keep: [page.label] });
 }
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
@@ -1239,7 +1556,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   ...(!res.ok ? { error: "新建地址弹窗字段预填或读回校验未通过（售后备注必须为空）" } : {}),
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 75_000 },
+        { egoBin, timeoutMs: 75_000, sessionId },
       );
     },
   };

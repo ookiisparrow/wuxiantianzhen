@@ -90,8 +90,8 @@
         </button>
         <view wx:else class="verdict-grid">
           <button class="v-btn flex-center v-reject" bindtap="onOpenRejectPanel" disabled="{{submitting}}">需返工</button>
-          <button class="v-btn flex-center v-pass" data-verdict="pass" bindtap="onSubmitVerdict" disabled="{{submitting}}">合格可发</button>
-          <button class="v-btn flex-center v-exquisite" data-verdict="exquisite" bindtap="onSubmitVerdict" disabled="{{submitting}}">很精致</button>
+          <button class="v-btn flex-center v-pass" data-verdict="pass" bindtap="onSubmitVerdict" disabled="{{submitting || hasPhotoError}}">合格可发</button>
+          <button class="v-btn flex-center v-exquisite" data-verdict="exquisite" bindtap="onSubmitVerdict" disabled="{{submitting || hasPhotoError}}">很精致</button>
         </view>
       </view>
     </block>

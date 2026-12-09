@@ -11,7 +11,7 @@
   </view>
 
   <view class="pattern-stage col-stack flex-1">
-    <view class="wm-layer">
+    <view class="wm-layer" wx:if="{{watermarkText}}">
       <text class="wm-item t-md" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text>
     </view>
 
@@ -34,9 +34,9 @@
       <view class="lyric-row cur" wx:if="{{currStep}}">
         <view class="row-between">
           <text class="lyric-r t-sm tnum">第 {{currStep.rowNo}} 圈 · 当前圈</text>
-          <view class="video-pill inline-center shrink-0" bindtap="onOpenTipSheet">
+          <view class="video-pill inline-center shrink-0" wx:if="{{hasCurrTip}}" bindtap="onOpenTipSheet">
             <image class="ico-24" src="/assets/icons/play-blue.png" mode="aspectFit" />
-            <text>看短视频讲解</text>
+            <text>{{currStep.videoId ? '本圈讲解' : '本圈提示'}}</text>
           </view>
         </view>
         <text class="lyric-t">{{currStep.text}}</text>
@@ -50,9 +50,10 @@
 
     <view class="lyric-stack" wx:else>
       <view class="inline-err">{{loadError}}</view>
+      <button class="v10-cta" style="margin-top: 24rpx;" bindtap="onRetryLoad">重新加载</button>
     </view>
 
-    <view class="pattern-controls shrink-0">
+    <view class="pattern-controls shrink-0" wx:if="{{!loadError}}">
       <button class="prev-round-btn flex-center {{stepIdx === 0 && partIdx === 0 ? 'is-dim' : ''}}" data-delta="-1" bindtap="onStepDelta">上一圈</button>
       <button wx:if="{{!isLastStep}}" class="next-round-btn flex-center" data-delta="1" bindtap="onStepDelta">下一圈</button>
       <button wx:else class="next-round-btn flex-center done-btn" bindtap="onGoSubmit">钩好了，去拍成品照</button>
@@ -70,17 +71,19 @@
         <text>图解看不懂找客服</text>
         <text class="brand-act">求助 ›</text>
       </view>
+      <view class="pat-pop-div"></view>
+      <view class="pop-item" bindtap="onReleaseOrder">
+        <text>临时做不了，退回这一单</text>
+        <text class="t-desc">退单 ›</text>
+      </view>
     </view>
   </view>
 
   <view class="sheet-mask" wx:if="{{showTipSheet}}" bindtap="onCloseDrawer">
     <view class="sheet-box" catchtap="onNoop">
-      <text class="sheet-title">针法技巧讲解</text>
-      <view class="video-demo-box flex-center">
-        <text class="video-demo-txt">无痕换线与隐形减针演示</text>
-      </view>
-      <text class="v10-lead" style="margin: 20rpx 0 24rpx;">换色时在上一针最后一拉带入新线，表面平滑不留台阶；减针只挑连续两针外半针拉紧，塞棉均匀不漏白。</text>
-      <button class="v10-cta" bindtap="onCloseDrawer">学会了，继续钩</button>
+      <text class="sheet-title">{{currTipTitle || '本圈提示'}}</text>
+      <text class="v10-lead" style="margin: 20rpx 0 24rpx;">{{currTipNote || '按照当前圈文字说明勾织，拉紧线头、保持针目均匀即可。'}}</text>
+      <button class="v10-cta" bindtap="onCloseDrawer">知道了，继续钩</button>
     </view>
   </view>
 </view>

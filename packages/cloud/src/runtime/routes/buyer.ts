@@ -18,9 +18,17 @@ import type { RouteContext, RouteHandler, RouteMap } from "./types.ts";
 const withBuyer = (fn: (rc: RouteContext, p: Record<string, unknown>, u: UserDoc) => Promise<unknown>): RouteHandler =>
   async (rc, p) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-buyer"));
 
+const BUYER_CATALOG_CACHE_TTL_MS = 15_000;
+const anonCatalogCacheByDb = new WeakMap<object, { expiresAt: number; payload: unknown }>();
+
 export const routes: RouteMap = {
   "buyer.listCatalog": async ({ ctx, now }, p) => {
     const includeSellability = optionalBoolean(p.includeSellability, "includeSellability") ?? false;
+    const isAnonSellable = includeSellability && !(ctx.openid && ctx.app === "mp-buyer");
+    if (isAnonSellable) {
+      const hit = anonCatalogCacheByDb.get(ctx.db as object);
+      if (hit && hit.expiresAt > now) return hit.payload;
+    }
     const [products, stocks] = await Promise.all([
       ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true }, undefined, { limit: 200 }),
       ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }, undefined, { limit: 500 }),
@@ -32,22 +40,29 @@ export const routes: RouteMap = {
 
     const buyer = ctx.openid && ctx.app === "mp-buyer" ? await requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : null;
     const skuCodes = Array.from(new Set(products.map((prod) => prod.skuCode).filter(Boolean)));
-    const [styleMap, weavers, inFlightPkgs, enrollments, mpHorizonDays] = await Promise.all([
+    const [styleMap, weavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
       getManyByIds<StyleDoc>(ctx.db, COLLECTIONS.STYLES, skuCodes),
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
         status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review"] },
       }),
-      ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
+    const enrollRequiredSkus = skuCodes.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
+    const enrollments = enrollRequiredSkus.length > 0
+      ? await ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified", skuCode: { $in: enrollRequiredSkus } })
+      : [];
     const batch = evaluateStyleSellabilityBatch({
       products, styleMap, weavers, inFlightPkgs, stocks, enrollments, buyerUserId: buyer?._id, qty: 1, horizonDays: mpHorizonDays, nowUtcMs: now,
     });
     const sellabilityByProductId = Object.fromEntries(
       Object.entries(batch).map(([id, r]) => [id, { sellable: r.sellable, availableReadyUnits: r.availableReadyUnits, ...(r.reason ? { reason: r.reason } : {}) }]),
     );
-    return { products, readyStockBySku, sellabilityByProductId };
+    const out = { products, readyStockBySku, sellabilityByProductId };
+    if (isAnonSellable) {
+      anonCatalogCacheByDb.set(ctx.db as object, { expiresAt: now + BUYER_CATALOG_CACHE_TTL_MS, payload: out });
+    }
+    return out;
   },
 
   "buyer.saveAddress": withBuyer(async ({ ctx, now }, p, u) =>

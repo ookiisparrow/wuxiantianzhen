@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAllowedExternalEndpointUrl, redactSensitiveText } from "../../doudian-copilot/src/core/autonomy.ts";
+import { isAllowedExternalEndpointUrl, redactSensitiveText } from "@wxtz/shared";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASE_LOCATORS_PATH = path.join(HERE, "playbooks", "doudian-locators.json");

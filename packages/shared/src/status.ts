@@ -9,7 +9,7 @@ export const ORDER_PACKAGE_STATUS_SPEC = {
   confirming: ["waiting_dispatch", "cancelled_full"],
   waiting_dispatch: ["offered", "cancelled_full", "manual_hold"],
   offered: ["making", "awaiting_seal", "waiting_dispatch", "cancelled_full"],
-  making: ["photo_review", "ready_to_ship", "waiting_dispatch", "cancelled_made", "cancelled_full", "manual_hold"],
+  making: ["photo_review", "awaiting_seal", "ready_to_ship", "waiting_dispatch", "cancelled_made", "cancelled_full", "manual_hold"],
   photo_review: ["awaiting_seal", "making", "cancelled_made"],
   awaiting_seal: ["ready_to_ship", "manual_hold", "cancelled_made"],
   ready_to_ship: ["shipped", "manual_hold", "cancelled_made"],

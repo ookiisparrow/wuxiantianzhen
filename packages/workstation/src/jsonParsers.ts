@@ -7,7 +7,7 @@ import {
   normalizeCarrierCode,
   normalizeProvinceName,
   parseYuanTextToFen,
-} from "../../doudian-copilot/src/core/extractors.ts";
+} from "@wxtz/shared";
 import type {
   DouyinLogisticsCsvRow,
   DouyinOrderCsvRow,
@@ -122,6 +122,8 @@ export interface ParsedOrderListResult {
   rows: DouyinOrderCsvRow[];
   totalCount?: number;
   skippedMissingSkuCount: number;
+  /** Real SKU-to-productId mapping observed from `/api/order/searchlist` (fills the gap when `/product/tproduct/list` omits SKU-level ERP codes). */
+  skuProductIds?: Record<string, string>;
 }
 
 function extractPostAddrPart(addr: unknown, key: "province" | "city"): string {
@@ -162,6 +164,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       : [];
   const totalCount = asInt(payload.total ?? (isRecord(payload.data) ? payload.data.total : undefined));
   const rows: DouyinOrderCsvRow[] = [];
+  const skuProductIds: Record<string, string> = {};
   let skippedMissingSkuCount = 0;
 
   for (const order of rawList) {
@@ -206,6 +209,8 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
         skippedMissingSkuCount++;
         continue;
       }
+      const itemProductId = asStr(it.product_id ?? it.product_id_str);
+      if (itemProductId) skuProductIds[skuCode.trim().toUpperCase()] = itemProductId;
       const itemOrderId = items.length === 1 ? shopOrderId : asStr(it.sku_order_id ?? it.order_id) || `${shopOrderId}_${idx + 1}`;
       const qty = Math.max(1, asInt(it.combo_num ?? it.item_num ?? it.qty) ?? 1);
       const paidFen = Math.max(
@@ -233,7 +238,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       });
     }
   }
-  return { rows, ...(totalCount !== undefined ? { totalCount } : {}), skippedMissingSkuCount };
+  return { rows, ...(totalCount !== undefined ? { totalCount } : {}), skippedMissingSkuCount, skuProductIds };
 }
 
 // ============================================================================
@@ -488,7 +493,7 @@ export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddr
     });
   }
   const addAddressBlockedToday = Boolean(data.add_address_block ?? payload.add_address_block);
-  const normalAddressCount = asInt(data.normal_address_count ?? payload.normal_address_count) ?? addresses.length;
+  const normalAddressCount = asInt(data.normal_address_count ?? payload.normal_address_count ?? data.total ?? payload.total) ?? addresses.length;
   return { addAddressBlockedToday, normalAddressCount, addresses };
 }
 
@@ -516,7 +521,7 @@ export function mergeDoudianAddressBookResponses(
   }
 
   const addresses = [...byKey.values()];
-  if (normalAddressCount === 0 && addresses.length > 0) normalAddressCount = addresses.length;
+  if (addresses.length > normalAddressCount) normalAddressCount = addresses.length;
   return { addAddressBlockedToday, normalAddressCount, addresses };
 }
 
@@ -668,4 +673,158 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
     });
   }
   return { bills, rawLineCount: list.length, duplicatesSkipped, cancelledRefundRowsSkipped, errors };
+}
+
+// ============================================================================
+// Multi-page response mergers & deduplicators (P0-1)
+// ============================================================================
+
+export function mergeDoudianProductResponses(
+  responses: ReadonlyArray<{ url?: string; body: unknown }>,
+): ParsedDoudianProduct[] {
+  const byId = new Map<string, ParsedDoudianProduct>();
+  for (const r of responses) {
+    for (const p of parseDoudianProductListJson(r.body)) {
+      const prev = byId.get(p.productId);
+      if (!prev || (!prev.skuCode && p.skuCode)) byId.set(p.productId, p);
+      else byId.set(p.productId, { ...prev, ...p, skuCode: p.skuCode || prev.skuCode });
+    }
+  }
+  return [...byId.values()];
+}
+
+export function mergeDoudianOrderResponses(
+  responses: ReadonlyArray<{ url?: string; body: unknown }>,
+): ParsedOrderListResult {
+  const byOrderId = new Map<string, DouyinOrderCsvRow>();
+  const skuProductIds: Record<string, string> = {};
+  let skippedMissingSkuCount = 0;
+  let totalCount: number | undefined;
+  for (const r of responses) {
+    const parsed = parseDoudianOrderSearchListJson(r.body);
+    if (parsed.totalCount !== undefined) {
+      totalCount = totalCount === undefined ? parsed.totalCount : Math.max(totalCount, parsed.totalCount);
+    }
+    skippedMissingSkuCount += parsed.skippedMissingSkuCount;
+    if (parsed.skuProductIds) {
+      for (const [k, v] of Object.entries(parsed.skuProductIds)) {
+        if (k && v) skuProductIds[k] = v;
+      }
+    }
+    for (const row of parsed.rows) {
+      if (!byOrderId.has(row.externalOrderId)) byOrderId.set(row.externalOrderId, row);
+    }
+  }
+  return {
+    rows: [...byOrderId.values()],
+    ...(totalCount !== undefined ? { totalCount } : {}),
+    skippedMissingSkuCount,
+    skuProductIds,
+  };
+}
+
+export function mergeDoudianAftersaleResponses(
+  responses: ReadonlyArray<{ url?: string; body: unknown }>,
+): ParsedAftersaleListResult {
+  const byOrderId = new Map<string, DouyinRefundCsvRow>();
+  let skippedClosedCount = 0;
+  let unrecognizedStatusCount = 0;
+  let totalCount: number | undefined;
+  for (const r of responses) {
+    const parsed = parseDoudianAftersaleListJson(r.body);
+    if (parsed.totalCount !== undefined) {
+      totalCount = totalCount === undefined ? parsed.totalCount : Math.max(totalCount, parsed.totalCount);
+    }
+    skippedClosedCount += parsed.skippedClosedCount;
+    unrecognizedStatusCount += parsed.unrecognizedStatusCount;
+    for (const row of parsed.rows) {
+      const prev = byOrderId.get(row.externalOrderId);
+      if (!prev || (prev.refundStatus === "refunding" && row.refundStatus === "refunded")) {
+        byOrderId.set(row.externalOrderId, row);
+      }
+    }
+  }
+  return {
+    rows: [...byOrderId.values()],
+    skippedClosedCount,
+    unrecognizedStatusCount,
+    ...(totalCount !== undefined ? { totalCount } : {}),
+  };
+}
+
+export function mergeDoudianParcelResponses(
+  responses: ReadonlyArray<{ url?: string; body: unknown }>,
+): ParsedParcelCenterResult {
+  const byKey = new Map<string, DouyinLogisticsCsvRow>();
+  const anomalyByKey = new Map<string, ParsedParcelCenterResult["anomalyItems"][number]>();
+  for (const r of responses) {
+    const parsed = parseDoudianParcelCenterJson(r.body);
+    for (const row of parsed.logisticsRows) {
+      const key = `${row.externalOrderId}|${row.trackingNo}`;
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, row);
+      } else {
+        const mergedAnoms = [...new Set([...(prev.anomalyTypes ?? []), ...(row.anomalyTypes ?? [])])];
+        byKey.set(key, {
+          ...prev,
+          ...row,
+          pickedUpAtMs: row.pickedUpAtMs ?? prev.pickedUpAtMs,
+          signedAtMs: row.signedAtMs ?? prev.signedAtMs,
+          ...(mergedAnoms.length > 0 ? { anomalyTypes: mergedAnoms } : {}),
+        });
+      }
+    }
+    for (const anom of parsed.anomalyItems) {
+      const key = `${anom.externalOrderId}|${anom.trackingNo}`;
+      const prev = anomalyByKey.get(key);
+      if (!prev) {
+        anomalyByKey.set(key, anom);
+      } else {
+        anomalyByKey.set(key, {
+          ...prev,
+          ...anom,
+          anomalyTypes: [...new Set([...prev.anomalyTypes, ...anom.anomalyTypes])],
+        });
+      }
+    }
+  }
+  const logisticsRows = [...byKey.values()];
+  // Count distinct parcels by trackingNo so multi-order merged packages aren't double-counted
+  const parcelStateByTrack = new Map<string, "signed" | "picked_up" | "pickup_scheduled">();
+  for (const row of logisticsRows) {
+    const key = row.trackingNo ?? row.externalOrderId;
+    const curState = row.signedAtMs !== undefined ? "signed" : row.pickedUpAtMs !== undefined ? "picked_up" : "pickup_scheduled";
+    const prev = parcelStateByTrack.get(key);
+    const rank = { pickup_scheduled: 0, picked_up: 1, signed: 2 };
+    if (!prev || rank[curState] > rank[prev]) parcelStateByTrack.set(key, curState);
+  }
+  let pickupScheduledOnlyCount = 0;
+  let pickedUpCount = 0;
+  let signedCount = 0;
+  for (const st of parcelStateByTrack.values()) {
+    if (st === "signed") signedCount++;
+    else if (st === "picked_up") pickedUpCount++;
+    else pickupScheduledOnlyCount++;
+  }
+  return {
+    logisticsRows,
+    anomalyItems: [...anomalyByKey.values()],
+    pickupScheduledOnlyCount,
+    pickedUpCount,
+    signedCount,
+  };
+}
+
+export function mergeDoudianShippingBillResponses(
+  responses: ReadonlyArray<{ url?: string; body: unknown }>,
+): ParsedShippingBillResult {
+  const combinedRawLines: unknown[] = [];
+  for (const r of responses) {
+    if (!r || !isRecord(r.body)) continue;
+    const data = isRecord(r.body.data) ? r.body.data : r.body;
+    const list = Array.isArray(data.list) ? data.list : Array.isArray(r.body.data) ? r.body.data : [];
+    for (const item of list) combinedRawLines.push(item);
+  }
+  return parseDoudianShippingBillJson({ data: { list: combinedRawLines } });
 }

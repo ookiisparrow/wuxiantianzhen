@@ -2320,15 +2320,15 @@ test("33. [v0.4.2 Live Walkthrough Fixes] Auto-open Doudian tab, zero worker-tab
   assert.ok(manifest.content_scripts.some((c: { js: string[] }) => c.js.includes("adminBridge.js")));
 
   // 5. Custom Chinese weaver alias strict boundary matching (猫三的小花园 / 熊妈妈) without prefix collision
-  assert.equal(matchesWeaverAddressOption("猫三的小花园 18674156537 浙江省杭州市富阳区", "猫三的小花园"), true);
-  assert.equal(matchesWeaverAddressOption("猫三的小花园分店 18674156537 浙江省杭州市", "猫三的小花园"), false);
-  assert.equal(matchesWeaverAddressOption("熊妈妈 18674156537 浙江省杭州市", "熊妈"), false);
+  assert.equal(matchesWeaverAddressOption("猫三的小花园 13800138000 浙江省杭州市富阳区", "猫三的小花园"), true);
+  assert.equal(matchesWeaverAddressOption("猫三的小花园分店 13800138000 浙江省杭州市", "猫三的小花园"), false);
+  assert.equal(matchesWeaverAddressOption("熊妈妈 13800138000 浙江省杭州市", "熊妈"), false);
   assert.equal(matchesWeaverAddressOption("D1-ZJ261080-张某 13800001111", "ZJ26108"), false);
   assert.equal(matchesWeaverAddressOption("D1-ZJ26108-林织巧 13800001111", "ZJ26108"), true);
   const aliasGate = evaluateFourDispatchGates(mkGateInput({
     weaverNo: "猫三的小花园",
-    matchedAddressOptions: ["猫三的小花园 18674156537 浙江省杭州市富阳区"],
-    selectedAddressText: "猫三的小花园 18674156537 浙江省杭州市富阳区",
+    matchedAddressOptions: ["猫三的小花园 13800138000 浙江省杭州市富阳区"],
+    selectedAddressText: "猫三的小花园 13800138000 浙江省杭州市富阳区",
   }));
   assert.equal(aliasGate.allGreen, true);
   assert.equal(aliasGate.gates[1]!.passed, true);

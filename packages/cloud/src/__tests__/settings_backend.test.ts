@@ -454,3 +454,110 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   const ordRes = await h.buyer("oid_b_mch", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: bAddrId, qty: 1 });
   assert.equal(ordRes.payment.mchId, "MCH_LTD_99");
 });
+
+test("F3B3 admin endpoints: listWeavers, toggleStyleEnrollment, getRecruitAdminState, getAnalyticsSummary & overview extensions", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const { userId: wId } = await onboardWeaver(h, {
+    openid: "oid_f3b3_w1", phone: "13800990001", weaverNo: "ZJ26888", pool: "live", markSynced: true,
+  });
+
+  // 1. listWeavers & toggleStyleEnrollment
+  const wList1 = await h.admin("admin.listWeavers", {});
+  assert.equal(wList1.d1SlotsUsed, 1);
+  assert.equal(wList1.weavers.length, 1);
+  assert.deepEqual(wList1.weavers[0].certifiedStyles, []);
+
+  await h.admin("admin.toggleStyleEnrollment", { weaverId: wId, skuCode: "TZ-PAPA-01", certified: true });
+  const wList2 = await h.admin("admin.listWeavers", {});
+  assert.deepEqual(wList2.weavers[0].certifiedStyles, ["TZ-PAPA-01"]);
+
+  await h.admin("admin.toggleStyleEnrollment", { weaverId: wId, skuCode: "TZ-PAPA-01", certified: false });
+  const wList3 = await h.admin("admin.listWeavers", {});
+  assert.deepEqual(wList3.weavers[0].certifiedStyles, []);
+
+  // 2. getRecruitAdminState with wait_capacity user
+  const waitLogin = await h.weaver("oid_f3b3_wait", "auth.login", { phone: "13800990002", nickname: "候补织女" });
+  const waitUid = waitLogin.user._id as string;
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, waitUid, () => true, (u) => ({ ...u, regionCode: "jzh" }));
+  await h.db.put(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(waitUid, { stage: "wait_capacity" }));
+  const recruitState = await h.admin("admin.getRecruitAdminState", {});
+  assert.equal(recruitState.passPercentile, 30);
+  assert.deepEqual(recruitState.waitingByRegion.jzh, [waitUid]);
+
+  // 3. getAnalyticsSummary & enhanced admin.overview
+  await h.admin("admin.commitDouyinCsv", {
+    confirmZeroRefundsToday: true,
+    dispatchableAtMs: h.now + 3_600_000,
+    orderRows: [{ externalOrderId: "DY_F3B3_COOL_1", skuCode: "TZ-SASA-01", qty: 2, paidFen: 11600, province: "浙江省", city: "杭州市", maskedName: "王*", maskedPhone: "138****8888" }],
+  });
+  const ov = await h.admin("admin.overview", {});
+  assert.equal(ov.d1SlotsUsed, 1);
+  assert.equal(ov.coolingOrders.length, 1);
+  assert.equal(ov.coolingOrders[0].externalOrderIds[0], "DY_F3B3_COOL_1");
+  assert.ok(Array.isArray(ov.inTransitPackages));
+  assert.ok(Array.isArray(ov.settledBatches));
+
+  const analytics = await h.admin("admin.getAnalyticsSummary", {});
+  assert.ok(analytics.styleMetrics.some((m: { skuCode: string; soldQty: number }) => m.skuCode === "TZ-SASA-01" && m.soldQty === 2));
+  assert.ok(analytics.auditLogs.length >= 2);
+
+  // 4. Regression tests for CUA walkthrough findings:
+  // (a) out_of_stock yarn stays visible in listCatalogStudioAssets so operator can re-enable it
+  await h.admin("admin.upsertYarn", {
+    _id: "YARN-WHITE-01", name: "奶白", brand: "江南线厂", itemType: "yarn", isBase12: true,
+    isMaterialPack: false, unitWeightG: 50, unitCostFen: 400, supplierId: "SUP_JZH_01",
+    supplierSkuCode: "JZH-4P-001", status: "out_of_stock",
+  });
+  const studioAssets = await h.admin("admin.listCatalogStudioAssets", {});
+  assert.ok(studioAssets.yarns.some((y: { _id: string; status: string }) => y._id === "YARN-WHITE-01" && y.status === "out_of_stock"));
+
+  // (b) upsertPattern persists step videoId
+  const patWithVid = await h.admin("admin.upsertPattern", {
+    _id: "pat_vid_test", skuCode: "TZ-SASA-01", version: 1, status: "approved",
+    parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "环起6X", stitchCount: 6, videoId: "vid_magic_ring" }] }],
+  });
+  assert.equal(patWithVid.parts[0].steps[0].videoId, "vid_magic_ring");
+
+  // (c) paid settlement batches appear in admin.overview.settledBatches
+  await h.db.put(COLLECTIONS.SETTLEMENT_BATCHES, {
+    _id: "batch_paid_reg_01", batchDate: "2026-12-08", payeeCount: 1, totalAmountFen: asFen(2800),
+    items: [], status: "paid", createdAt: h.now, paidAt: h.now,
+  });
+  const ovPaid = await h.admin("admin.overview", {});
+  assert.ok(ovPaid.settledBatches.some((b: { _id: string; status: string }) => b._id === "batch_paid_reg_01" && b.status === "paid"));
+
+  // (d) upsertWeaverProfile creates weaver + address + stock, encrypts bank card, and enforces unique weaverNo
+  const upserted = await h.admin("admin.upsertWeaverProfile", {
+    userId: "usr_e2e_unit_01",
+    phone: "13900099001",
+    realName: "单测织女甲",
+    weaverNo: "ZJ26991",
+    pool: "live",
+    doudianShopId: "D1",
+    doudianAddrSyncState: "pending_sync",
+    bankName: "招商银行杭州分行",
+    bankCardNo: "6214830011229901",
+    sendAddress: {
+      contactName: "单测织女甲",
+      contactPhone: "13800138000",
+      province: "浙江省",
+      city: "杭州市",
+      district: "富阳区",
+      detail: "测试路88号1幢",
+    },
+    stockBySku: { "TZ-SASA-01": 2 },
+  });
+  assert.equal(upserted.user.weaverNo, "ZJ26991");
+  assert.equal(upserted.user.doudianAddressAlias, "D1-ZJ26991-单测织女甲");
+  assert.equal(upserted.user.bankCardLast4, "9901");
+  assert.equal("bankCardEncrypted" in upserted.user, false);
+  assert.equal(upserted.stockCount, 2);
+  await h.adminErr("admin.upsertWeaverProfile", {
+    userId: "usr_e2e_unit_02",
+    phone: "13900099002",
+    realName: "冲突织女",
+    weaverNo: "ZJ26991",
+    sendAddress: { province: "浙江省", city: "杭州市", district: "富阳区", detail: "测试路2号" },
+  });
+});

@@ -367,6 +367,12 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
       return true;
     }
     if (req.method === "POST") {
+      const remoteAddr = req.socket?.remoteAddress ?? "";
+      const isLoopback = !remoteAddr || remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+      if (!isLoopback) {
+        sendPreviewJson(res, 403, { ok: false, error: "Notes write endpoint is restricted to loopback" });
+        return true;
+      }
       readRequestBody(req, 65_536)
         .then((body) => {
           let payload;

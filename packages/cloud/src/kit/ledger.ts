@@ -1,7 +1,7 @@
 import {
   COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN,
   addFen, asFen, asNonNegativeFen, asPositiveFen, subFen, LEDGER_ACCOUNT_CODES,
-  type Fen, type LedgerEntryDoc, type LedgerLine, type WeaverAccountDoc,
+  type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc,
 } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import {
@@ -56,7 +56,19 @@ export interface BatchReconciliationSummary {
   reconciledWeavers: number;
   mismatches: string[];
   details: Record<string, WeaverReconciliationResult>;
+  mode?: "incremental_checkpoint" | "full_scan";
+  entriesScanned?: number;
 }
+
+interface LedgerReconcileCheckpointValue {
+  upToCreatedAt: number;
+  boundaryEntryIds: string[];
+  balancesByUser: Record<string, LiabilityDelta>;
+  totalEntriesVerified: number;
+  updatedAt: number;
+}
+
+const LEDGER_CHECKPOINT_DOC_ID = "ledgerReconcileCheckpoint";
 
 const mkLine = (
   accountCode: LedgerLine["accountCode"],
@@ -455,17 +467,64 @@ export async function reconcileWeaverAccount(db: DbAdapter, userId: string): Pro
   return compareAccountSnapshot(acc, computedMap.get(userId));
 }
 
-/** Single-pass O(L + W) reconciliation across weavers, with per-weaver recheck to rule out non-tx scan read-skew. */
+function parseLedgerCheckpoint(doc: SystemConfigDoc | null | undefined): LedgerReconcileCheckpointValue | null {
+  const v = doc?.value;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const raw = v as Record<string, unknown>;
+  if (typeof raw.upToCreatedAt !== "number" || !Number.isFinite(raw.upToCreatedAt)) return null;
+  if (!Array.isArray(raw.boundaryEntryIds)) return null;
+  if (!raw.balancesByUser || typeof raw.balancesByUser !== "object" || Array.isArray(raw.balancesByUser)) return null;
+  return {
+    upToCreatedAt: raw.upToCreatedAt,
+    boundaryEntryIds: raw.boundaryEntryIds.filter((s): s is string => typeof s === "string"),
+    balancesByUser: raw.balancesByUser as Record<string, LiabilityDelta>,
+    totalEntriesVerified: typeof raw.totalEntriesVerified === "number" ? raw.totalEntriesVerified : 0,
+    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+  };
+}
+
+/**
+ * Single-pass reconciliation across weavers with optional O(daily_delta) checkpointing.
+ * When `incremental: true`, scans only ledgerEntries created at/after the last verified checkpoint,
+ * falling back to per-weaver full recheck on any discrepancy so correctness is 100% identical to full scan.
+ */
 export async function reconcileAllWeaverAccounts(
   db: DbAdapter,
   weaverIds?: readonly string[],
+  opts?: { incremental?: boolean; nowUtcMs?: number; forceFullScan?: boolean },
 ): Promise<BatchReconciliationSummary> {
-  const [allEntries, allAccounts] = await Promise.all([
-    db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true),
+  const useIncremental = opts?.incremental === true && opts?.forceFullScan !== true;
+  const now = opts?.nowUtcMs ?? Date.now();
+
+  let checkpoint: LedgerReconcileCheckpointValue | null = null;
+  if (useIncremental) {
+    checkpoint = parseLedgerCheckpoint(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, LEDGER_CHECKPOINT_DOC_ID));
+  }
+
+  const [entriesToScan, allAccounts] = await Promise.all([
+    checkpoint
+      ? db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { createdAt: { $gte: checkpoint.upToCreatedAt } })
+      : db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true),
     db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, () => true),
   ]);
+
   const computedMap = new Map<string, LiabilityDelta>();
-  for (const e of allEntries) accumulateLiabilityDeltas(computedMap, e.lines);
+  if (checkpoint) {
+    for (const [uid, bal] of Object.entries(checkpoint.balancesByUser)) {
+      computedMap.set(uid, { yarn: bal.yarn, payable: bal.payable, deposit: bal.deposit });
+    }
+  }
+
+  const seenBoundary = new Set<string>(checkpoint?.boundaryEntryIds ?? []);
+  let maxCreatedAt = checkpoint?.upToCreatedAt ?? 0;
+  let newEntriesApplied = 0;
+
+  for (const e of entriesToScan) {
+    if (checkpoint && e.createdAt === checkpoint.upToCreatedAt && seenBoundary.has(e._id)) continue;
+    accumulateLiabilityDeltas(computedMap, e.lines);
+    newEntriesApplied++;
+    if (e.createdAt > maxCreatedAt) maxCreatedAt = e.createdAt;
+  }
 
   const accountMap = new Map(allAccounts.map((acc) => [acc.userId, acc]));
   const targetSet = new Set(weaverIds ?? [...allAccounts.map((a) => a.userId), ...computedMap.keys()]);
@@ -479,10 +538,57 @@ export async function reconcileAllWeaverAccounts(
   }
 
   const mismatches: string[] = [];
+  let selfHealedCount = 0;
   for (const userId of initialMismatches) {
     const rechecked = await reconcileWeaverAccount(db, userId);
     details[userId] = rechecked;
-    if (!rechecked.ok) mismatches.push(userId);
+    if (rechecked.ok) {
+      // Self-heal computedMap so an out-of-order historical entry never poisons the persisted checkpoint
+      computedMap.set(userId, {
+        yarn: rechecked.computed.yarnPoolBalanceFen as number,
+        payable: rechecked.computed.payableBalanceFen as number,
+        deposit: rechecked.computed.depositFen as number,
+      });
+      selfHealedCount++;
+    } else {
+      mismatches.push(userId);
+    }
   }
-  return { ok: mismatches.length === 0, reconciledWeavers: targetSet.size, mismatches, details };
+
+  // Persist checkpoint ONLY when 100% balanced (never poison checkpoint with mismatched state)
+  if (opts?.incremental === true && mismatches.length === 0 && (newEntriesApplied > 0 || selfHealedCount > 0 || !checkpoint)) {
+    const boundaryIds: string[] = [];
+    for (const e of entriesToScan) {
+      if (e.createdAt === maxCreatedAt) boundaryIds.push(e._id);
+    }
+    if (checkpoint && maxCreatedAt === checkpoint.upToCreatedAt) {
+      for (const id of checkpoint.boundaryEntryIds) {
+        if (!boundaryIds.includes(id)) boundaryIds.push(id);
+      }
+    }
+    const nextCheckpoint: LedgerReconcileCheckpointValue = {
+      upToCreatedAt: maxCreatedAt,
+      boundaryEntryIds: boundaryIds.slice(0, 500),
+      balancesByUser: Object.fromEntries(
+        [...computedMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0),
+      ),
+      totalEntriesVerified: (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied,
+      updatedAt: now,
+    };
+    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: LEDGER_CHECKPOINT_DOC_ID,
+      value: { ...nextCheckpoint },
+      updatedBy: "system_reconcile",
+      updatedAt: now,
+    });
+  }
+
+  return {
+    ok: mismatches.length === 0,
+    reconciledWeavers: targetSet.size,
+    mismatches,
+    details,
+    mode: checkpoint ? "incremental_checkpoint" : "full_scan",
+    entriesScanned: entriesToScan.length,
+  };
 }

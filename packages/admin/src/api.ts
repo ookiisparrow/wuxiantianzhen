@@ -81,5 +81,15 @@ export function createAdminApiClient(opts: AdminClientOptions) {
     listTickets: (params: TicketFilter = {}) => invoke("admin.listTickets", params),
     listCatalogStudioAssets: () => invoke("admin.listCatalogStudioAssets"),
     publishUnifiedCatalogItem: (params: Record<string, unknown>) => invoke("admin.publishUnifiedCatalogItem", params),
+    listWeavers: () => invoke("admin.listWeavers"),
+    toggleStyleEnrollment: (params: { weaverId: string; skuCode: string; certified: boolean }) =>
+      invoke("admin.toggleStyleEnrollment", params),
+    getRecruitAdminState: () => invoke("admin.getRecruitAdminState"),
+    getAnalyticsSummary: () => invoke("admin.getAnalyticsSummary"),
+    systemHealthCheck: () => invoke("admin.systemHealthCheck"),
+    listDeadLetters: (params: { status?: "open" | "resolved"; limit?: number } = {}) =>
+      invoke("admin.listDeadLetters", params),
+    resolveDeadLetter: (params: { id: string; note?: string }) =>
+      invoke("admin.resolveDeadLetter", params),
   };
 }

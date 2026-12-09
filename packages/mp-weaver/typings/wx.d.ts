@@ -75,6 +75,13 @@ interface WxApi {
     readFileSync(filePath: string, encoding: string): string;
     getFileInfo?(opts: { filePath: string; digestAlgorithm?: string; success?: (res: { digest?: string }) => void; fail?: () => void }): void;
   };
+  getRecorderManager?(): {
+    start(opts?: { duration?: number; sampleRate?: number; numberOfChannels?: number; encodeBitRate?: number; format?: string }): void;
+    stop(): void;
+    onStart?(cb: () => void): void;
+    onStop?(cb: (res: { tempFilePath?: string; duration?: number; fileSize?: number }) => void): void;
+    onError?(cb: (err: { errMsg?: string }) => void): void;
+  };
   switchTab?(opts: { url: string; fail?: (err: any) => void }): void;
   navigateTo?(opts: { url: string; fail?: (err: any) => void }): void;
   redirectTo?(opts: { url: string; fail?: (err: any) => void }): void;

@@ -7,16 +7,17 @@ import {
   type DoudianListingDraftSpec, type DoudianPublishAction, type DoudianShipMode, type Fen,
   type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type ProductDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc,
-  type YarnBomEntry, type YarnCatalogDoc, type YarnPriceSpec,
+  type YarnBomEntry, type YarnCatalogDoc, type YarnPriceSpec, type RegionCode,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { assertNotSelfOrder } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
+import { encryptBankCard } from "../kit/crypto.ts";
 import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
-import { bagStickerId, dispatchOfferId, newPatternId, newProductId, styleEnrollmentId } from "../kit/ids.ts";
+import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
 import { cancelPackageShipmentAndStickerTx } from "../kit/orderLifecycle.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalNonNegativeInt, optionalString, optionalStringArray,
@@ -89,12 +90,14 @@ function sanitizePatternSteps(steps: unknown, fieldPrefix: string): PatternStep[
     const stitchCount = optionalNonNegativeInt(s.stitchCount, `${p}.stitchCount`);
     const note = optRawString(s.note, `${p}.note`);
     const imageFileId = optRawString(s.imageFileId, `${p}.imageFileId`);
+    const videoId = optRawString(s.videoId, `${p}.videoId`);
     return {
       rowNo: requirePositiveInt(s.rowNo, `${p}.rowNo`),
       text: requireString(s.text, `${p}.text`),
       ...(stitchCount !== undefined ? { stitchCount } : {}),
       ...(note !== undefined ? { note } : {}),
       ...(imageFileId !== undefined ? { imageFileId } : {}),
+      ...(videoId ? { videoId } : {}),
     };
   });
 }
@@ -289,9 +292,10 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
   const enrollmentMinOrderCount = optionalNonNegativeInt(input.enrollmentMinOrderCount, "enrollmentMinOrderCount");
   const yarnCodes = yarnBom.map((b) => b.yarnCode);
 
-  const [patternDoc, yarnMap] = await Promise.all([
+  const [patternDoc, yarnMap, existingStyle] = await Promise.all([
     db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId),
     getManyByIds<YarnCatalogDoc>(db, COLLECTIONS.YARN_CATALOG, yarnCodes),
+    db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode),
   ]);
   if (!patternDoc) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
   if (patternDoc.skuCode !== skuCode) {
@@ -313,6 +317,15 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
   const weaverShipShareFen = optionalNonNegFen(input.weaverShipShareFen, "weaverShipShareFen");
   if (weaverShipShareFen > craftFeeFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女分摊邮费不得超过单件纯工价");
 
+  const doudianProductId =
+    input.doudianProductId !== undefined
+      ? optionalString(input.doudianProductId, "doudianProductId", 64)
+      : existingStyle?.doudianProductId;
+  const autoSyncDoudianStock =
+    input.autoSyncDoudianStock !== undefined
+      ? Boolean(input.autoSyncDoudianStock)
+      : existingStyle?.autoSyncDoudianStock;
+
   const doc: StyleDoc = {
     _id: skuCode, name, riskClass, standardMin, patternId, yarnBom, wasteRateBp,
     extraAccessoryCostFen, materialCostFen, yarnPoolAccrualFen, craftFeeFen, weaverShipShareFen,
@@ -320,10 +333,45 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
     qcOwner, royaltyFen: optionalNonNegFen(input.royaltyFen, "royaltyFen"),
     creatorQcFeeFen: optionalNonNegFen(input.creatorQcFeeFen, "creatorQcFeeFen"),
     trafficCommissionBp, requiresEnrollment: Boolean(input.requiresEnrollment),
-    enrollmentQuota, enrollmentMinOrderCount, licenseDocId: optionalString(input.licenseDocId, "licenseDocId"), status,
+    enrollmentQuota, enrollmentMinOrderCount, licenseDocId: optionalString(input.licenseDocId, "licenseDocId"),
+    ...(doudianProductId ? { doudianProductId } : {}),
+    ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}),
+    status,
   };
   await db.put(COLLECTIONS.STYLES, doc);
   return doc;
+}
+
+/** Atomically binds a Doudian product_id and/or autoSyncDoudianStock whitelist flag on an existing StyleDoc. */
+export async function bindStyleDoudianProduct(
+  db: DbAdapter,
+  params: { skuCode: string; doudianProductId?: string; autoSyncDoudianStock?: boolean },
+): Promise<StyleDoc> {
+  const skuCode = requireString(params.skuCode, "skuCode", 64);
+  const nextProductId =
+    params.doudianProductId !== undefined ? optionalString(params.doudianProductId, "doudianProductId", 64) : undefined;
+  const hasAutoSync = params.autoSyncDoudianStock !== undefined;
+  if (params.doudianProductId === undefined && !hasAutoSync) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "至少需要提供 doudianProductId 或 autoSyncDoudianStock 之一");
+  }
+  const existing = await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode);
+  if (!existing) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到款式主数据：${skuCode}`);
+  const upd = await db.atomicUpdate<StyleDoc>(
+    COLLECTIONS.STYLES,
+    skuCode,
+    () => true,
+    (cur) => {
+      const next: StyleDoc = { ...cur };
+      if (params.doudianProductId !== undefined) {
+        if (nextProductId) next.doudianProductId = nextProductId;
+        else delete next.doudianProductId;
+      }
+      if (hasAutoSync) next.autoSyncDoudianStock = Boolean(params.autoSyncDoudianStock);
+      return next;
+    },
+  );
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `款式 ${skuCode} 绑定抖店商品并发冲突`);
+  return upd.doc;
 }
 
 export interface UpsertProductInput
@@ -547,7 +595,7 @@ export async function listBagStickerInventoryAndLowStock(
   const [unusedStickers, approvedWeavers, replenishDocs] = await Promise.all([
     db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { status: "unused" }),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved" }),
-    db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => d._id.startsWith(BAG_REPLENISH_PREFIX)),
+    db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, { kind: "bag_sticker_replenish" }, (d) => d._id.startsWith(BAG_REPLENISH_PREFIX)),
   ]);
 
   const activeWeavers = approvedWeavers.filter((w) => w.exitStatus !== "exited");
@@ -981,7 +1029,7 @@ export async function listCatalogStudioAssets(db: DbAdapter): Promise<CatalogStu
     db.findWhere<PatternModuleDoc>(COLLECTIONS.PATTERN_MODULES, { status: "approved" }),
     db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: { $in: ["active", "draft"] } }),
     db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: { $in: [true, false] } }),
-    db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
+    db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: { $in: ["active", "out_of_stock"] } }),
   ]);
   return {
     patterns,
@@ -1025,6 +1073,14 @@ export interface PublishUnifiedCatalogItemInput {
   publishAction?: DoudianPublishAction;
   riskClass?: "core" | "trial";
   requiresEnrollment?: boolean;
+  doudianProductId?: string;
+  autoSyncDoudianStock?: boolean;
+  isZeroProfitSku?: boolean;
+  customCraftBonusFen?: number | Fen;
+  isCreatorCollab?: boolean;
+  creatorName?: string;
+  royaltyFen?: number | Fen;
+  trafficCommissionBp?: number;
 }
 
 export interface PublishUnifiedCatalogItemResult {
@@ -1198,17 +1254,48 @@ export async function publishUnifiedCatalogItem(
       yarnPoolAccrualFen,
       craftFeeFen,
       weaverShipShareFen,
-      ownerType: existingStyle?.ownerType ?? "platform",
-      ...(existingStyle?.creatorUserId ? { creatorUserId: existingStyle.creatorUserId } : {}),
+      ownerType:
+        input.isCreatorCollab !== undefined
+          ? (input.isCreatorCollab ? "creator" : "platform")
+          : (existingStyle?.ownerType ?? "platform"),
+      ...(input.isCreatorCollab === false
+        ? {}
+        : (optionalString(input.creatorName, "creatorName", 64) ?? existingStyle?.creatorUserId)
+          ? { creatorUserId: optionalString(input.creatorName, "creatorName", 64) ?? existingStyle?.creatorUserId }
+          : {}),
       ...(existingStyle?.tutorialVideoUrl ? { tutorialVideoUrl: existingStyle.tutorialVideoUrl } : {}),
       qcOwner: existingStyle?.qcOwner ?? "reviewer_or_admin",
-      royaltyFen: existingStyle?.royaltyFen ?? ZERO_FEN,
+      royaltyFen:
+        input.royaltyFen !== undefined
+          ? asNonNegativeFen(input.royaltyFen)
+          : (input.isCreatorCollab === false ? ZERO_FEN : (existingStyle?.royaltyFen ?? ZERO_FEN)),
       creatorQcFeeFen: existingStyle?.creatorQcFeeFen ?? ZERO_FEN,
-      trafficCommissionBp: existingStyle?.trafficCommissionBp ?? 0,
+      trafficCommissionBp:
+        input.trafficCommissionBp !== undefined
+          ? Math.max(0, Math.min(5000, Math.round(Number(input.trafficCommissionBp) || 0)))
+          : (input.isCreatorCollab === false ? 0 : (existingStyle?.trafficCommissionBp ?? 0)),
+      ...(input.isZeroProfitSku !== undefined
+        ? { isZeroProfitSku: Boolean(input.isZeroProfitSku) }
+        : existingStyle?.isZeroProfitSku !== undefined
+          ? { isZeroProfitSku: existingStyle.isZeroProfitSku }
+          : {}),
+      ...(input.customCraftBonusFen !== undefined
+        ? { customCraftBonusFen: asNonNegativeFen(input.customCraftBonusFen) }
+        : existingStyle?.customCraftBonusFen !== undefined
+          ? { customCraftBonusFen: existingStyle.customCraftBonusFen }
+          : {}),
       requiresEnrollment: input.requiresEnrollment ?? existingStyle?.requiresEnrollment ?? false,
       ...(existingStyle?.enrollmentQuota !== undefined ? { enrollmentQuota: existingStyle.enrollmentQuota } : {}),
       ...(existingStyle?.enrollmentMinOrderCount !== undefined ? { enrollmentMinOrderCount: existingStyle.enrollmentMinOrderCount } : {}),
       ...(existingStyle?.licenseDocId ? { licenseDocId: existingStyle.licenseDocId } : {}),
+      ...(optionalString(input.doudianProductId, "doudianProductId", 64) ?? existingStyle?.doudianProductId
+        ? { doudianProductId: optionalString(input.doudianProductId, "doudianProductId", 64) ?? existingStyle?.doudianProductId }
+        : {}),
+      ...(input.autoSyncDoudianStock !== undefined
+        ? { autoSyncDoudianStock: Boolean(input.autoSyncDoudianStock) }
+        : existingStyle?.autoSyncDoudianStock !== undefined
+          ? { autoSyncDoudianStock: existingStyle.autoSyncDoudianStock }
+          : {}),
       status: "active",
     };
     await tx.put(COLLECTIONS.STYLES, styleDoc);
@@ -1241,4 +1328,226 @@ export async function publishUnifiedCatalogItem(
     doudianDraftSpec,
     warnings: validation.warnings,
   };
+}
+
+export interface UpsertWeaverProfileInput {
+  userId?: string;
+  phone: string;
+  realName: string;
+  nickname?: string;
+  weaverNo: string;
+  regionCode?: RegionCode;
+  pool?: "live" | "mp";
+  doudianShopId?: string;
+  doudianAddrSyncState?: DoudianAddrSyncState;
+  shippingMode?: "auto_pickup" | "self_dropoff";
+  acceptingOrders?: boolean;
+  dailyCapacityMin?: number;
+  creditScore?: number;
+  bankName?: string;
+  bankCardNo?: string;
+  tags?: string[];
+  sendAddress: {
+    contactName?: string;
+    contactPhone?: string;
+    province: string;
+    city: string;
+    district?: string;
+    detail: string;
+  };
+  stockBySku?: Record<string, number>;
+}
+
+/** 运营建档/维护织女档案、默认发件地址及初始现货库存（幂等 upsert，校验编号与手机唯一性及 500 槽位硬上限）。 */
+export async function upsertWeaverProfileService(
+  db: DbAdapter,
+  input: UpsertWeaverProfileInput,
+  opts: { bankCryptoSecret?: string; now?: number } = {},
+): Promise<{ user: UserDoc; address: AddressDoc; stockCount: number }> {
+  const now = opts.now ?? Date.now();
+  const userId = optionalString(input.userId, "userId", 80) ?? newUserId();
+  const phone = requireString(input.phone, "phone", 32);
+  const realName = requireString(input.realName, "realName", 40);
+  const nickname = optionalString(input.nickname, "nickname", 60) ?? realName;
+  const weaverNo = requireString(input.weaverNo, "weaverNo", 32);
+  const regionCode = (optionalString(input.regionCode, "regionCode", 32) ?? "jzh") as RegionCode;
+  const pool = requireEnum(input.pool ?? "live", "pool", ["live", "mp"] as const);
+  const shippingMode = requireEnum(input.shippingMode ?? "auto_pickup", "shippingMode", ["auto_pickup", "self_dropoff"] as const);
+  const doudianShopId = pool === "live" ? normalizeDoudianShopId(input.doudianShopId) : undefined;
+  const doudianAddrSyncState: DoudianAddrSyncState | undefined =
+    pool === "live"
+      ? requireEnum(
+          input.doudianAddrSyncState ?? "pending_sync",
+          "doudianAddrSyncState",
+          ["pending_sync", "synced", "dirty_addr_changed", "cold_evicted", "retired"] as const,
+        )
+      : undefined;
+  const acceptingOrders = input.acceptingOrders ?? true;
+  const dailyCapacityMin = optionalBoundedInt(input.dailyCapacityMin, "dailyCapacityMin", 60, 960) ?? 360;
+  const creditScore = optionalBoundedInt(input.creditScore, "creditScore", 0, 130) ?? 110;
+  const tags = optionalStringArray(input.tags, "tags", 20);
+
+  const addrIn = requirePlainObject(input.sendAddress, "sendAddress");
+  const province = requireString(addrIn.province, "sendAddress.province", 32);
+  const city = requireString(addrIn.city, "sendAddress.city", 32);
+  const district = optionalString(addrIn.district, "sendAddress.district", 32) ?? "";
+  const detail = requireString(addrIn.detail, "sendAddress.detail", 160);
+  const contactName = optionalString(addrIn.contactName, "sendAddress.contactName", 40) ?? realName;
+  const contactPhone = optionalString(addrIn.contactPhone, "sendAddress.contactPhone", 32) ?? phone;
+
+  const [existing, phoneHits, noHits] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, userId),
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { phone }, undefined, { limit: 2 }),
+    db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo }, undefined, { limit: 2 }),
+  ]);
+  if (phoneHits.some((u) => u._id !== userId)) {
+    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `手机号 ${phone} 已被其他账号占用`);
+  }
+  if (noHits.some((u) => u._id !== userId)) {
+    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被其他账号占用`);
+  }
+
+  const addrId = existing?.defaultSendAddrId ?? `addr_${userId}`;
+  const addressDoc: AddressDoc = {
+    _id: addrId,
+    ownerUserId: userId,
+    type: "weaver_send",
+    contactName,
+    contactPhone,
+    province,
+    city,
+    district,
+    detail,
+    isDefault: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  if (pool === "live" && doudianShopId) {
+    const occupied = await countOccupiedDoudianShopSlots(db, doudianShopId, userId);
+    if (occupied >= MAX_DOUDIAN_SHOP_ACTIVE_SLOTS) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `抖店 ${doudianShopId} 活跃地址槽位已满（${occupied}/${MAX_DOUDIAN_SHOP_ACTIVE_SLOTS}）`);
+    }
+  }
+
+  let bankCardEncrypted = existing?.bankCardEncrypted;
+  let bankCardLast4 = existing?.bankCardLast4;
+  const bankName = optionalString(input.bankName, "bankName", 64) ?? existing?.bankName;
+  const plainCard = optionalString(input.bankCardNo, "bankCardNo", 32);
+  if (plainCard) {
+    const secret = (opts.bankCryptoSecret ?? "").trim();
+    if (!secret) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "未配置银行卡加密密钥，无法保存卡号");
+    const enc = encryptBankCard(plainCard, secret);
+    bankCardEncrypted = enc.encrypted;
+    bankCardLast4 = enc.last4;
+  }
+
+  const doudianAddressAlias =
+    pool === "live" && doudianShopId
+      ? formatDoudianAddressAlias({ shopId: doudianShopId, weaverNo, realName, fallbackCarrierTag: existing?.fallbackCarrierTag })
+      : existing?.doudianAddressAlias;
+
+  const roles = new Set(existing?.roles ?? []);
+  roles.add("weaver");
+  const userDoc: UserDoc = {
+    ...(existing ?? {}),
+    _id: userId,
+    phone,
+    nickname,
+    realName,
+    roles: [...roles],
+    verifyLevel: bankCardEncrypted ? "payee" : (existing?.verifyLevel ?? "phone"),
+    ...(bankName ? { bankName } : {}),
+    ...(bankCardLast4 ? { bankCardLast4 } : {}),
+    ...(bankCardEncrypted ? { bankCardEncrypted } : {}),
+    pool,
+    weaverNo,
+    funnelStage: "approved",
+    regionCode,
+    cityQuotaKey: `${province}-${city}`,
+    acceptingOrders,
+    dailyCapacityMin,
+    creditScore,
+    shippingMode,
+    ...(doudianShopId ? { doudianShopId } : {}),
+    ...(doudianAddrSyncState ? { doudianAddrSyncState } : {}),
+    ...(doudianAddressAlias ? { doudianAddressAlias } : {}),
+    defaultSendAddrId: addrId,
+    tags: tags.length > 0 ? tags : (existing?.tags ?? []),
+    acceptsTrial: existing?.acceptsTrial ?? false,
+    restDays: existing?.restDays ?? [],
+    stockQuota: existing?.stockQuota ?? {},
+    speedFactor: existing?.speedFactor ?? 1.0,
+    consecutiveTimeouts: existing?.consecutiveTimeouts ?? 0,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  await db.put(COLLECTIONS.ADDRESSES, addressDoc);
+  // Preserve concurrent runtime counters & openids via atomicUpdate when updating an existing weaver
+  const userUpd = await db.atomicUpdate<UserDoc>(
+    COLLECTIONS.USERS,
+    userId,
+    () => true,
+    (cur) => ({
+      ...cur,
+      ...userDoc,
+      ...(cur.buyerOpenid ? { buyerOpenid: cur.buyerOpenid } : {}),
+      ...(cur.weaverOpenid ? { weaverOpenid: cur.weaverOpenid } : {}),
+      ...(cur.unionid ? { unionid: cur.unionid } : {}),
+      completedOrderCount: cur.completedOrderCount ?? userDoc.completedOrderCount ?? 0,
+      consecutiveTimeouts: cur.consecutiveTimeouts ?? userDoc.consecutiveTimeouts ?? 0,
+      speedFactor: cur.speedFactor ?? userDoc.speedFactor ?? 1.0,
+      createdAt: cur.createdAt ?? userDoc.createdAt,
+      updatedAt: now,
+    }),
+  );
+  const finalUserDoc = userUpd.updated && userUpd.doc ? userUpd.doc : userDoc;
+  if (!userUpd.updated) await db.put(COLLECTIONS.USERS, userDoc);
+
+  let stockCount = 0;
+  if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
+    for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
+      const skuCode = rawSku.trim();
+      const qty = Number(rawQty);
+      if (!skuCode || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
+      const sid = weaverStockId(userId, skuCode);
+      const items = Array.from({ length: qty }, (_, i) => ({
+        sourceType: "premade_quota" as const,
+        createdAt: now - (i + 1) * DAY_MS,
+      }));
+      const oldestCreatedAt = items.length > 0 ? items[items.length - 1]!.createdAt : now;
+      // Atomically preserve live buyer stock reservations & reservedQty during concurrent edits
+      const stkUpd = await db.atomicUpdate<WeaverStockDoc>(
+        COLLECTIONS.WEAVER_STOCK,
+        sid,
+        () => true,
+        (cur) => ({
+          ...cur,
+          availableQty: qty,
+          items,
+          oldestCreatedAt,
+          version: cur.version + 1,
+          updatedAt: now,
+        }),
+      );
+      if (!stkUpd.updated) {
+        await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+          _id: sid,
+          weaverId: userId,
+          skuCode,
+          availableQty: qty,
+          reservedQty: 0,
+          reservations: [],
+          items,
+          oldestCreatedAt,
+          version: 1,
+          updatedAt: now,
+        });
+      }
+      stockCount += qty;
+    }
+  }
+
+  return { user: finalUserDoc, address: addressDoc, stockCount };
 }

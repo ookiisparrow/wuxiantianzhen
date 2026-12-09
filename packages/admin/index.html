@@ -1,863 +1,155 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="wxtz-tcb-region" content="ap-shanghai" />
-    <title>无限天真 · 今日待办</title>
-    <link rel="stylesheet" href="./src/styles.css" />
-  </head>
-  <body>
-    <div class="zen-app">
-      <!-- 极简单行顶栏：只有品牌点、剩余件数和「更多」按钮，0 噪音 -->
-      <header class="zen-bar">
-        <button class="zen-brand" type="button" data-jump-panel="ws-today" aria-label="回到今日待办">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
-              <path d="M12 12l8-4.5" />
-              <path d="M12 12v9" />
-              <path d="M12 12L4 7.5" />
-            </svg>
-          </span>
-          <span class="zen-brand-name">无限天真</span>
-          <span id="modeBadge" class="status-dot-only badge-demo" title="未连接后台"></span>
-        </button>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#EFF2F6" />
+<title>无限天真 · 网页运营总控台</title>
+<link rel="stylesheet" href="./src/styles.css" />
+</head>
+<body class="helper-offline">
 
-        <span class="zen-pill tabular" id="deckProgressPill">加载中…</span>
+<div class="offline-banner" role="alert">
+  <div><strong>本机电脑助手未启动：</strong>定时巡航与抖店一键填单暂不可用（在电脑终端运行 <span class="mono-code">npm run workstation</span> 即可连上）。纯网页拍板、客服、建品、4 跳离线导单与手工复制发件三件套 100% 正常可用。</div>
+  <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <button class="btn btn-ghost btn-xs" data-tab="csv" type="button">去 4 跳离线导单</button>
+    <button class="btn btn-primary btn-xs" id="btnReconnectHelper" type="button">重新连接助手</button>
+  </div>
+</div>
 
-        <button class="zen-menu-btn" id="btnOpenMenuSheet" type="button" aria-expanded="false" aria-controls="menuSheet">
-          更多
-        </button>
-      </header>
+<div id="appRoot"></div>
 
-      <!-- 未登录时自动出现的极简口令卡（已连上时完全隐藏） -->
-      <section class="zen-stage hidden" id="authDrawer" aria-label="输入口令登录">
-        <div class="zen-card">
-          <div class="zen-kicker">先登录一下</div>
-          <h2 class="zen-title">输入运营口令</h2>
-          <p class="zen-sub">登录一次就能直接开始处理今天的待办。</p>
-          <div class="zen-stack">
-            <span class="secret-field">
-              <input id="jwtInput" type="text" class="masked-secret zen-input" name="wxtz_admin_token_field" autocomplete="off" spellcheck="false" data-lpignore="true" placeholder="输入运营口令" />
-              <button class="secret-toggle" id="btnToggleJwtMask" type="button" aria-label="显示或隐藏口令">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
-                  <circle cx="12" cy="12" r="3" />
-                </svg>
-              </button>
-            </span>
-            <button class="btn-primary btn-xl" id="btnAdminLogin" type="button">登录</button>
-            <details class="advanced-fold">
-              <summary><span>后台地址设置（一般不用改）</span></summary>
-              <div class="fold-body zen-stack">
-                <input id="endpointInput" type="url" autocomplete="off" placeholder="后台服务地址" />
-                <button class="btn-ghost" id="btnCopyCopilotPair" type="button">配对旧插件</button>
-              </div>
-            </details>
-          </div>
-        </div>
-      </section>
-
-      <!-- 真正紧急的工作站人工确认 / 异常提醒（没事时 100% 隐藏） -->
-      <section class="zen-inbox hidden" id="wsExceptionInbox"></section>
-
-      <!-- 主舞台：始终只有 1 张居中卡片，一屏只做一件事 -->
-      <main class="zen-stage">
-        <!-- ==================== 默认主视图：一屏一卡待办流 (ws-today) ==================== -->
-        <section class="panel active" id="ws-today">
-          <div class="zen-card deck-card" id="focusDeckCard">
-            <div class="deck-loading">
-              <div class="zen-kicker">正在准备今天的待办</div>
-              <h1 class="zen-title">稍等一下…</h1>
-            </div>
-          </div>
-          <div id="deckFeedback" class="zen-feedback" aria-live="polite"></div>
-        </section>
-
-        <!-- ==================== 工具页：导订单 (ws-csv) ==================== -->
-        <section class="panel" id="ws-csv">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">导订单</span>
-          </div>
-          <div class="zen-card">
-            <div class="step-card compact" id="stepCsv">
-              <div class="step-card-header">
-                <span class="step-card-title">导订单进度</span>
-                <span class="step-card-count" data-step-count>1 of 3</span>
-              </div>
-              <ol class="step-track vertical">
-                <li class="step-item" data-step="1" data-state="current">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">放好订单表与退单表</span></span>
-                  <span class="step-state">进行中</span>
-                </li>
-                <li class="step-item" data-step="2" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">自动查错防退单</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-                <li class="step-item" data-step="3" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">导入完成</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-              </ol>
-            </div>
-
-            <div class="zen-stack">
-              <label class="file-dropzone" data-dropzone="orderCsvFile">
-                <span class="dropzone-icon" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                </span>
-                <span class="dropzone-body">
-                  <span class="dropzone-title">① 选「订单表」(.csv)</span>
-                  <span class="dropzone-sub" data-dropzone-name>点击选择文件</span>
-                </span>
-                <input id="orderCsvFile" type="file" accept=".csv,text/csv" />
-              </label>
-
-              <label class="file-dropzone" data-dropzone="refundCsvFile">
-                <span class="dropzone-icon" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
-                </span>
-                <span class="dropzone-body">
-                  <span class="dropzone-title">② 选「退单表」(.csv)</span>
-                  <span class="dropzone-sub" data-dropzone-name>没有退单就勾下面</span>
-                </span>
-                <input id="refundCsvFile" type="file" accept=".csv,text/csv" />
-              </label>
-
-              <p class="zen-hint" id="csvFileHint"></p>
-
-              <label class="checkbox-row big-check">
-                <input type="checkbox" id="chkZeroRefund" />
-                <span>今天没有退单</span>
-              </label>
-
-              <button class="btn-primary btn-xl" id="btnOneClickImportCsv" type="button">一键检查并导入</button>
-              <div id="csvResult" class="result-box"></div>
-
-              <details class="advanced-fold" id="foldCsvRaw">
-                <summary><span>高级：查看原始数据 / 分步操作</span></summary>
-                <div class="fold-body zen-stack">
-                  <label class="textarea-label">订单表数据
-                    <textarea id="orderCsvJson" rows="4" spellcheck="false">[
-  {"externalOrderId":"DY20261124001","skuCode":"TZ-SASA-01","qty":1,"paidFen":4900,"province":"浙江省","city":"杭州市","maskedName":"周*","maskedPhone":"138****6611"},
-  {"externalOrderId":"DY20261124002","skuCode":"TZ-SASA-01","qty":1,"paidFen":4900,"province":"江苏省","city":"苏州市","maskedName":"沈*","maskedPhone":"139****2233"}
-]</textarea>
-                  </label>
-                  <label class="textarea-label">退单表数据
-                    <textarea id="refundCsvJson" rows="3" spellcheck="false"></textarea>
-                  </label>
-                  <div class="btn-group">
-                    <button class="btn-ghost" id="btnPreviewCsv" type="button">只检查</button>
-                    <button class="btn-ghost" id="btnCommitCsv" type="button">直接导入</button>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </div>
-        </section>
-
-        <!-- ==================== 工具页：上新商品 (ws-catalog) ==================== -->
-        <section class="panel" id="ws-catalog">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">上新商品</span>
-          </div>
-          <div class="zen-card">
-            <div class="step-card compact" id="stepCatalog">
-              <div class="step-card-header">
-                <span class="step-card-title">上新进度</span>
-                <span class="step-card-count" data-step-count>1 of 3</span>
-              </div>
-              <ol class="step-track vertical">
-                <li class="step-item" data-step="1" data-state="current">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">选图解、写名字和售价</span></span>
-                  <span class="step-state">进行中</span>
-                </li>
-                <li class="step-item" data-step="2" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">保存到云端与小程序</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-                <li class="step-item" data-step="3" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">存为抖店草稿</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-              </ol>
-            </div>
-
-            <div class="zen-stack">
-              <div class="simple-field">
-                <label for="catPatternSelect">1. 选一款图解</label>
-                <select id="catPatternSelect">
-                  <option value="pat_sasa_01">pat_sasa_01（天真宝宝·sasa 挂件）</option>
-                </select>
-              </div>
-
-              <div class="simple-field">
-                <label for="catTitle">2. 商品名字（8 到 30 个字）</label>
-                <input id="catTitle" type="text" value="原创手工钩织毛线sasa挂件包包挂饰" placeholder="输入商品标题" />
-                <div class="studio-meter" id="catTitleByteHint">字数检查中…</div>
-              </div>
-
-              <div class="two-col">
-                <div class="simple-field">
-                  <label for="catPriceYuan">3. 卖多少钱 (元)</label>
-                  <input id="catPriceYuan" type="number" step="0.5" min="1" value="58" />
-                </div>
-                <div class="simple-field">
-                  <label for="catSkuCode">款号（自动填好）</label>
-                  <input id="catSkuCode" value="TZ-MOMO-01" />
-                </div>
-              </div>
-
-              <div class="studio-meter" id="catCostHint">成本自动核算中…</div>
-
-              <div class="simple-field">
-                <label for="catMainImagePaths">4. 主图路径（发抖店时填，只存小程序可留空）</label>
-                <textarea id="catMainImagePaths" rows="2" placeholder="可留空"></textarea>
-              </div>
-
-              <button class="btn-primary btn-xl" id="btnPublishUnifiedAndClone" type="button">一键上架</button>
-              <button class="btn-ghost btn-lg" id="btnPublishCloudOnly" type="button">只存到云端与小程序</button>
-              <div id="catPublishResult" class="result-box"></div>
-
-              <details class="advanced-fold" id="foldCatalogAdvanced">
-                <summary><span>高级参数（已自动配好，一般不用改）</span></summary>
-                <div class="fold-body zen-stack">
-                  <div class="two-col">
-                    <div class="simple-field">
-                      <label for="catShipMode">发货时间</label>
-                      <select id="catShipMode">
-                        <option value="presale_5">预售 5 天</option>
-                        <option value="presale_7">预售 7 天</option>
-                        <option value="spot_48">现货 48 小时</option>
-                        <option value="spot_24">现货 24 小时</option>
-                      </select>
-                    </div>
-                    <div class="simple-field">
-                      <label for="catStandardMin">标准工时(分)</label>
-                      <input id="catStandardMin" type="number" min="10" max="1200" value="90" />
-                    </div>
-                  </div>
-                  <div class="two-col">
-                    <div class="simple-field">
-                      <label for="catCraftFeeYuan">阿姨工价(元)</label>
-                      <input id="catCraftFeeYuan" type="number" step="0.5" min="1" value="28" />
-                    </div>
-                    <div class="simple-field">
-                      <label for="catYarnPoolYuan">毛线预留(元)</label>
-                      <input id="catYarnPoolYuan" type="number" step="0.5" min="0" value="4" />
-                    </div>
-                  </div>
-                  <label class="checkbox-row">
-                    <input type="checkbox" id="catEnableCustom" />开启定制规格（加价 <input id="catCustomExtraYuan" type="number" step="1" min="0" value="10" style="width:64px;min-height:32px;padding:4px 8px" /> 元）
-                  </label>
-                  <label class="textarea-label">毛线配方
-                    <textarea id="catYarnBomJson" rows="2" spellcheck="false">[{"yarnCode":"YARN-WHITE-01","netWeightG":20},{"yarnCode":"YARN-PINK-02","netWeightG":10}]</textarea>
-                  </label>
-                  <div class="two-col">
-                    <div class="simple-field">
-                      <label for="catTemplateProductId">抖店母版号</label>
-                      <input id="catTemplateProductId" value="3858030749064233873" />
-                    </div>
-                    <div class="simple-field">
-                      <label for="catLeafCategoryId">类目号</label>
-                      <input id="catLeafCategoryId" value="1000005698" />
-                    </div>
-                  </div>
-                  <div class="simple-field">
-                    <label for="catPublishAction">抖店收口方式</label>
-                    <select id="catPublishAction">
-                      <option value="save_draft" selected>自动存草稿（推荐）</option>
-                      <option value="pause_before_publish">停在发布前让我看一眼</option>
-                      <option value="submit_publish">直接提交审核</option>
-                    </select>
-                  </div>
-                  <label class="textarea-label">详情图路径（可留空）
-                    <textarea id="catDetailImagePaths" rows="2" placeholder="可留空"></textarea>
-                  </label>
-                  <button class="btn-ghost" id="btnDownloadProductXlsx" type="button">下载 Excel 模板（备用）</button>
-                </div>
-              </details>
-            </div>
-          </div>
-        </section>
-
-        <!-- ==================== 工具页：算库存与免税线 (ws-stock) ==================== -->
-        <section class="panel" id="ws-stock">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">算库存与免税线</span>
-          </div>
-          <div class="zen-card zen-stack">
-            <div>
-              <div class="zen-kicker">本月免税额度</div>
-              <div class="tax-stats">
-                <strong class="tax-hero-val" id="taxCurrentText">¥0.00</strong>
-                <span class="zen-sub tabular" id="taxCeilingText" style="margin:0">/ ¥100,000</span>
-              </div>
-              <div class="segmented-bar" aria-hidden="true">
-                <span class="seg-zone zone-safe"></span>
-                <span class="seg-zone zone-warn"></span>
-                <span class="seg-zone zone-stop"></span>
-              </div>
-              <div class="tax-bar-bg">
-                <div class="tax-bar-fill" id="taxBarFill" style="width: 0%"></div>
-              </div>
-              <p class="zen-sub mt-sm" id="taxPlainGuidance" style="margin-bottom:0">离 8 万提醒线还很安全。</p>
-            </div>
-
-            <hr class="zen-divider" />
-
-            <button class="btn-primary btn-xl" id="btnCalcStock" type="button">算算今晚能卖几件</button>
-            <button class="btn-ghost btn-lg" id="btnSyncStockToDoudian" type="button">同步库存到抖店</button>
-            <div id="stockResult" class="result-box"></div>
-            <div id="stockSyncResult" class="result-box"></div>
-
-            <details class="advanced-fold">
-              <summary><span>调整天数和比例（默认 5 天 · 70/30）</span></summary>
-              <div class="fold-body zen-stack">
-                <div class="form-row">
-                  <label>天数<input id="horizonDays" type="number" value="5" min="2" max="10" /></label>
-                  <label>sasa 比例%<input id="weightSasa" type="number" value="70" min="0" max="100" /></label>
-                  <label>papa 比例%<input id="weightPapa" type="number" value="30" min="0" max="100" /></label>
-                </div>
-                <button class="btn-ghost" id="btnDownloadStockXlsx" type="button">下载 Excel 库存表（备用）</button>
-              </div>
-            </details>
-          </div>
-        </section>
-
-        <!-- ==================== 工具页：每周发毛线 (ws-yarn) ==================== -->
-        <section class="panel" id="ws-yarn">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">每周发毛线</span>
-          </div>
-          <div class="zen-card zen-stack">
-            <div class="simple-field">
-              <label for="yarnWeekKey">哪一周的毛线</label>
-              <input id="yarnWeekKey" type="text" value="2026W48" />
-            </div>
-            <button class="btn-primary btn-xl" id="btnExportYarnCsv" type="button">导出本周毛线发货表</button>
-            <pre id="yarnCsvPreview" class="code-preview"></pre>
-          </div>
-        </section>
-
-        <!-- ==================== 工具页：发工资与对账 (ws-payout) ==================== -->
-        <section class="panel" id="ws-payout">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">发工资与对账</span>
-          </div>
-          <div class="zen-card zen-stack">
-            <div class="step-card compact" id="stepPayout">
-              <div class="step-card-header">
-                <span class="step-card-title">发工资进度</span>
-                <span class="step-card-count" data-step-count>1 of 3</span>
-              </div>
-              <ol class="step-track vertical">
-                <li class="step-item" data-step="1" data-state="current">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">生成银行打款表</span></span>
-                  <span class="step-state">进行中</span>
-                </li>
-                <li class="step-item" data-step="2" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">网银打款</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-                <li class="step-item" data-step="3" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">确认已汇出</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-              </ol>
-            </div>
-
-            <button class="btn-primary btn-xl" id="btnExportBankCsv" type="button">生成本期工资打款表</button>
-            <div id="openSettlementBatchesList" class="list-stack"></div>
-            <pre id="bankCsvPreview" class="code-preview"></pre>
-
-            <div class="reconcile-banner pending" id="reconcileBanner">正在同步自动对账结果…</div>
-
-            <details class="advanced-fold">
-              <summary><span>按批次号手动核销</span></summary>
-              <div class="fold-body zen-stack">
-                <input id="manualBatchIdInput" placeholder="批次号 (如 batch_20261124)" />
-                <button class="btn-ghost" id="btnConfirmBankPaid" type="button">确认该批次已汇出</button>
-              </div>
-            </details>
-          </div>
-        </section>
-
-        <!-- ==================== 列表视图：全部发快递与物流 (ws-ship，菜单按需进入) ==================== -->
-        <section class="panel" id="ws-ship">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">全部快递与物流</span>
-          </div>
-          <div class="zen-card zen-stack">
-            <div class="step-card compact" id="stepDispatch">
-              <div class="step-card-header">
-                <span class="step-card-title">发快递进度</span>
-                <span class="step-card-count" data-step-count>1 of 3</span>
-              </div>
-              <ol class="step-track vertical">
-                <li class="step-item" data-step="1" data-state="current">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">核对待发包裹</span></span>
-                  <span class="step-state">进行中</span>
-                </li>
-                <li class="step-item" data-step="2" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">5 锁填快递单</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-                <li class="step-item" data-step="3" data-state="upcoming">
-                  <span class="step-item-left"><span class="step-node"></span><span class="step-label">同步运单号</span></span>
-                  <span class="step-state">待执行</span>
-                </li>
-              </ol>
-            </div>
-            <div id="readyShipGroups" class="list-stack"></div>
-            <div id="readyShipResult" class="result-box"></div>
-            <div id="manualHoldList" class="list-stack"></div>
-            <div id="manualHoldResult" class="result-box"></div>
-
-            <details class="advanced-fold" id="foldAddressAndKit">
-              <summary><span>地址库与开工套装</span></summary>
-              <div class="fold-body zen-stack">
-                <div id="doudianAddressTodoList" class="list-stack"></div>
-                <div id="doudianAddressTodoResult" class="result-box"></div>
-                <div id="starterKitList" class="list-stack"></div>
-                <div id="starterKitResult" class="result-box"></div>
-              </div>
-            </details>
-
-            <details class="advanced-fold" id="foldManualLogistics">
-              <summary><span>手动上传包裹表与运费账单</span></summary>
-              <div class="fold-body zen-stack">
-                <label class="file-dropzone" data-dropzone="douyinParcelFile">
-                  <span class="dropzone-body">
-                    <span class="dropzone-title">包裹中心 (.xlsx)</span>
-                    <span class="dropzone-sub" data-dropzone-name>点击选择文件</span>
-                  </span>
-                  <input id="douyinParcelFile" type="file" accept=".xlsx,.csv,text/csv" />
-                </label>
-                <label class="file-dropzone" data-dropzone="douyinBillFile">
-                  <span class="dropzone-body">
-                    <span class="dropzone-title">运费账单 (.xlsx)</span>
-                    <span class="dropzone-sub" data-dropzone-name>点击选择文件</span>
-                  </span>
-                  <input id="douyinBillFile" type="file" accept=".xlsx,.csv,text/csv" />
-                </label>
-                <p class="zen-hint" id="douyinLogisticsFileHint"></p>
-                <textarea id="douyinLogisticsJson" rows="3" spellcheck="false">[{"externalOrderId":"DY20261124001","trackingNo":"ZT7580000112233","carrierCode":"zhongtong","pickedUpAtMs":1764000000000}]</textarea>
-                <div class="btn-group">
-                  <button class="btn-primary" id="btnImportDouyinLogistics" type="button">同步物流</button>
-                  <button class="btn-ghost" id="btnReconcileBills" type="button">同步运费</button>
-                </div>
-                <div id="douyinLogisticsResult" class="result-box"></div>
-              </div>
-            </details>
-          </div>
-        </section>
-
-        <!-- ==================== 列表视图：全部审照与新阿姨 (ws-funnel，菜单按需进入) ==================== -->
-        <section class="panel" id="ws-funnel">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">审照与新阿姨</span>
-          </div>
-          <div class="zen-card zen-stack">
-            <div id="arbitrateList" class="list-stack"></div>
-            <div id="funnelQueueList" class="list-stack"></div>
-            <div id="funnelQueueResult" class="result-box"></div>
-
-            <details class="advanced-fold" id="foldManualApprove">
-              <summary><span>手动开通阿姨 / 退货与理赔</span></summary>
-              <div class="fold-body zen-stack">
-                <input id="funnelUserId" placeholder="阿姨编号" value="usr_hz_candidate_01" />
-                <input id="funnelWeaverNo" placeholder="7位短码（留空自动生成）" value="" />
-                <input id="funnelContractVer" placeholder="协议版本" value="v2026.11" />
-                <button class="btn-primary" id="btnApproveWeaver" type="button">确认签约开通</button>
-                <div id="funnelResult" class="result-box"></div>
-                <hr class="zen-divider" />
-                <input id="retPkgId" placeholder="已签收包裹编号" />
-                <input id="retAdvanceBp" type="number" value="5000" min="100" max="10000" />
-                <button class="btn-ghost" id="btnRecordDouyinReturn" type="button">登记退货先付一半</button>
-                <div id="afterSaleList" class="list-stack"></div>
-                <div id="afterSaleResult" class="result-box"></div>
-              </div>
-            </details>
-          </div>
-        </section>
-
-        <!-- ==================== 系统配置与电脑助手 (ws-settings，菜单按需进入或 ?t=settings) ==================== -->
-        <section class="panel" id="ws-settings">
-          <div class="sub-nav-row">
-            <button class="zen-back" type="button" data-jump-panel="ws-today">← 返回待办</button>
-            <span class="sub-nav-title">系统配置</span>
-          </div>
-
-          <div class="settings-stack">
-            <!-- Card 1: 运营鉴权、设备 30 天免密配对与抖店接口驱动切换（P0） -->
-            <section class="zen-card settings-card tabular" id="settingsCardAuth">
-              <div class="settings-card-head">
-                <div>
-                  <h2 class="settings-card-title">1. 运营鉴权、设备 30 天免密配对与抖店接口驱动切换（P0）</h2>
-                  <p class="settings-card-sub">管理后台登录态、自动化通道驱动及 30 天可吊销设备凭证</p>
-                </div>
-                <div class="settings-head-actions">
-                  <span class="badge badge-demo" id="settingsAuthStatus">未登录</span>
-                  <button class="btn-ghost btn-sm" id="btnSettingsOpenAuth" type="button">登录 / 改地址</button>
-                  <button class="btn-ghost btn-sm btn-danger-ghost" id="btnSettingsLogout" type="button">退出登录</button>
-                </div>
-              </div>
-
-              <div class="settings-row">
-                <div class="settings-row-info">
-                  <strong>抖店自动化通道驱动（平滑升公司切换）</strong>
-                  <div class="row-sub">阶段 0/1 个体户使用本地浏览器通道（ego_cdp）；升级有限公司拿到官方授权后一键切官方接口（doudian_openapi）</div>
-                </div>
-                <div class="seg-ctrl" role="group" aria-label="抖店自动化通道驱动">
-                  <button class="seg-btn active" data-cfg-driver="ego_cdp" type="button">个体店浏览器 (ego_cdp)</button>
-                  <button class="seg-btn" data-cfg-driver="doudian_openapi" type="button">公司官方 API (doudian_openapi)</button>
-                </div>
-              </div>
-
-              <div class="settings-subpanel">
-                <div class="settings-kv-line">
-                  <strong>签发 30 天免密配对凭证（admin.issueDeviceSession）</strong>
-                  <span class="row-sub">供 Win11 助手 / Chrome 飞鸽伴侣插件免密配对</span>
-                </div>
-                <div class="settings-inline-bar">
-                  <select id="selDevType" aria-label="设备类型">
-                    <option value="win11_helper">Win11 电脑助手</option>
-                    <option value="chrome_ext">Chrome 飞鸽伴侣插件</option>
-                  </select>
-                  <input id="inpDevName" type="text" maxlength="64" placeholder="输入设备备注名（如：杭州运营机 #2）" aria-label="设备备注名" />
-                  <button class="btn-primary btn-sm" id="btnIssueDevice" type="button">签发 30 天配对码</button>
-                </div>
-                <div id="issuedDeviceBanner" class="settings-secret-banner hidden" aria-live="polite"></div>
-                <div id="authorizedDevicesList" class="list-stack"></div>
-              </div>
-
-              <div id="settingsAuthFeedback" class="result-box" aria-live="polite"></div>
-            </section>
-
-            <!-- Card 2: 冷静期、排产熔断（config 集合）与毛线退货策略（P1） -->
-            <section class="zen-card settings-card tabular" id="settingsCardPolicy">
-              <div class="settings-card-head">
-                <div>
-                  <h2 class="settings-card-title">2. 冷静期、排产熔断（config 集合）与毛线退货策略（P1）</h2>
-                  <p class="settings-card-sub">顶部冷静期与波次点选即存，底部排产熔断与毛线策略一次保存原子落库</p>
-                </div>
-                <button class="btn-primary btn-sm" id="btnSaveAllCfg" type="button">保存全部排产与熔断参数</button>
-              </div>
-
-              <div class="settings-row">
-                <div class="settings-row-info">
-                  <strong>预售定制冷静期（自动拦秒退 + 同买家合单）</strong>
-                  <div class="row-sub">支持 0 分钟立即入派或 1/2/3 小时冷静观察</div>
-                </div>
-                <div class="seg-ctrl" role="group" aria-label="预售定制冷静期">
-                  <button class="seg-btn" data-cfg-cool="0" type="button">0 冷静立即派</button>
-                  <button class="seg-btn" data-cfg-cool="60" type="button">1 小时</button>
-                  <button class="seg-btn active" data-cfg-cool="120" type="button">2 小时</button>
-                  <button class="seg-btn" data-cfg-cool="180" type="button">3 小时</button>
-                </div>
-              </div>
-
-              <div class="settings-row">
-                <div class="settings-row-info">
-                  <strong>现货直发冷静期（含 0 冷静单件直拍立即入派）</strong>
-                  <div class="row-sub" id="cfgSpotCoolHint">当前现货冷静期 30 分钟</div>
-                </div>
-                <div class="seg-ctrl" role="group" aria-label="现货直发冷静期">
-                  <button class="seg-btn" data-cfg-spot-cool="0" type="button">0 冷静直派</button>
-                  <button class="seg-btn" data-cfg-spot-cool="15" type="button">15 分钟</button>
-                  <button class="seg-btn active" data-cfg-spot-cool="30" type="button">30 分钟</button>
-                  <button class="seg-btn" data-cfg-spot-cool="60" type="button">60 分钟</button>
-                </div>
-              </div>
-
-              <div class="settings-row">
-                <div class="settings-row-info">
-                  <strong>抖店自动发件波次策略</strong>
-                  <div class="row-sub">临期（&lt;8h）与满 3 包织女始终支持随时手动单发</div>
-                </div>
-                <div class="seg-ctrl" role="group" aria-label="抖店自动发件波次策略">
-                  <button class="seg-btn active" data-cfg-ship-policy="dual" type="button">双波次 10:30+15:30</button>
-                  <button class="seg-btn" data-cfg-ship-policy="single" type="button">单波次 15:30</button>
-                  <button class="seg-btn" data-cfg-ship-policy="manual" type="button">纯手动随时发</button>
-                </div>
-              </div>
-
-              <div class="settings-grid-3">
-                <div class="simple-field">
-                  <label for="cfgDispStart">每日派单开始（dispatchWindow）</label>
-                  <input id="cfgDispStart" type="text" value="08:00" placeholder="08:00" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgDispEnd">每日派单截止（整点派单）</label>
-                  <input id="cfgDispEnd" type="text" value="21:00" placeholder="21:00" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgRevSla">审照超时升运营 reviewSlaHours（时）</label>
-                  <input id="cfgRevSla" type="number" min="1" max="12" step="1" value="2" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgHorMini">小程序排队上限 queueHorizonDays（天）</label>
-                  <input id="cfgHorMini" type="number" min="1" max="14" step="1" value="3" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgHorDy">抖店预售排队上限（天）</label>
-                  <input id="cfgHorDy" type="number" min="1" max="20" step="1" value="5" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgCancelFree">接单无责退单窗 stallGuard（时）</label>
-                  <input id="cfgCancelFree" type="number" min="1" max="48" step="1" value="12" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgStallPing">队首无动静询问（时）</label>
-                  <input id="cfgStallPing" type="number" min="6" max="72" step="1" value="24" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgStallReclaim">询问不回自动收回改派（时）</label>
-                  <input id="cfgStallReclaim" type="number" min="1" max="24" step="1" value="6" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgSkeinVal">每团免费毛线折算 skeinRedeemUnit（元）</label>
-                  <input id="cfgSkeinVal" type="number" min="0.01" step="0.1" value="5.1" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgMinSkein">免费毛线起发团数 minShipSkeins</label>
-                  <input id="cfgMinSkein" type="number" min="1" max="100" step="1" value="3" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgYarnIn">毛线运费基准（省内 / 跨省 元）</label>
-                  <div class="settings-split-inputs">
-                    <input id="cfgYarnIn" type="number" min="0" step="0.5" value="2.5" aria-label="省内运费（元）" placeholder="省内" />
-                    <input id="cfgYarnOut" type="number" min="0" step="0.5" value="4" aria-label="跨省运费（元）" placeholder="跨省" />
-                  </div>
-                </div>
-                <div class="simple-field">
-                  <label for="cfgRetAdv">抖店退货先付工价 % / 余货提醒（天）</label>
-                  <div class="settings-split-inputs">
-                    <input id="cfgRetAdv" type="number" min="1" max="100" step="1" value="50" aria-label="退货先付比例（%）" placeholder="%" />
-                    <input id="cfgClearDays" type="number" min="1" max="30" step="1" value="7" aria-label="余货提醒天数" placeholder="天" />
-                  </div>
-                </div>
-              </div>
-
-              <div id="settingsPolicyFeedback" class="result-box" aria-live="polite"></div>
-            </section>
-
-            <!-- Card 3: 袋码按织女工号定向印刷（防串袋代钩）与低库存 <10 自动补寄队列（P1） -->
-            <section class="zen-card settings-card tabular" id="settingsCardBags">
-              <div class="settings-card-head">
-                <div>
-                  <h2 class="settings-card-title">3. 袋码按织女工号定向印刷（防串袋代钩）与低库存 &lt;10 自动补寄队列（P1）</h2>
-                  <p class="settings-card-sub">每枚袋码与织女工号强绑定，杜绝代钩串袋并自动监测低库存预警</p>
-                </div>
-                <span class="badge badge-accent" id="cfgBagStockBadge">当前包材总余量 0 枚</span>
-              </div>
-
-              <div class="settings-subpanel">
-                <div class="settings-kv-line">
-                  <strong>按织女工号绑定生成袋码批次（admin.generateBagStickers）</strong>
-                  <span class="row-sub">生成后自动下载热敏打印 CSV</span>
-                </div>
-                <div class="settings-inline-bar">
-                  <select id="selBagWeaver" aria-label="选择织女">
-                    <option value="">请先登录加载织女列表</option>
-                  </select>
-                  <select id="selBagQty" aria-label="印刷数量">
-                    <option value="20">20 枚</option>
-                    <option value="50" selected>50 枚</option>
-                    <option value="100">100 枚</option>
-                  </select>
-                  <button class="btn-primary btn-sm" id="btnGenBagStickers" type="button">生成织女专属袋码 CSV</button>
-                </div>
-              </div>
-
-              <div class="settings-sec-lbl">织女袋码低库存 &lt;10 自动补寄待办队列</div>
-              <div id="bagLowStockList" class="list-stack"></div>
-              <div id="settingsBagFeedback" class="result-box" aria-live="polite"></div>
-            </section>
-
-            <!-- Card 4: 多主体迁移（mchId / 换绑开关）、退货收样址与多抖店 500 槽位（P2） -->
-            <section class="zen-card settings-card tabular" id="settingsCardEntity">
-              <div class="settings-card-head">
-                <div>
-                  <h2 class="settings-card-title">4. 多主体迁移（mchId / 换绑开关）、退货收样址与多抖店 500 槽位（P2）</h2>
-                  <p class="settings-card-sub">支持个体户平滑升级有限公司、双店铺地址槽位水位监控与合作协议版本留档</p>
-                </div>
-                <div class="settings-head-actions">
-                  <span class="badge badge-accent tabular" id="cfgTaxSummary">当月流水 ¥0.00 / 免税上限 ¥100,000</span>
-                  <button class="btn-primary btn-sm" id="btnSaveEntityCfg" type="button">保存主体与免税阈值</button>
-                </div>
-              </div>
-
-              <div class="settings-grid-3">
-                <div class="simple-field">
-                  <label for="cfgLegalEntity">当前运行主体 legalEntityId</label>
-                  <select id="cfgLegalEntity">
-                    <option value="sole_prop">个体工商户（sole_prop · 阶段 0/1）</option>
-                    <option value="ltd">有限责任公司（ltd · 升公司态）</option>
-                  </select>
-                </div>
-                <div class="simple-field">
-                  <label for="cfgOldMch">旧个体户微信支付 mchId</label>
-                  <input id="cfgOldMch" type="text" maxlength="64" placeholder="个体户微信支付商户号" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgNewMch">新有限公司微信支付 mchId（迁移用）</label>
-                  <input id="cfgNewMch" type="text" maxlength="64" placeholder="升公司后填入新商户号" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgSelfShip">村镇自寄邮费补贴 selfShipReimbFen（元）</label>
-                  <input id="cfgSelfShip" type="number" min="0" step="0.5" value="5" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgTaxWarn">免税提醒阈值（元）</label>
-                  <input id="cfgTaxWarn" type="number" min="1" step="1000" value="80000" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgTaxBrake">免税自动刹车线（元）</label>
-                  <input id="cfgTaxBrake" type="number" min="1" step="1000" value="95000" />
-                </div>
-              </div>
-
-              <div class="settings-kv-line">
-                <span class="badge badge-live" id="cfgActiveMchBadge">当前生效商户号：MCH_DEFAULT</span>
-                <label class="checkbox-row settings-inline-check">
-                  <input type="checkbox" id="cfgOpenidRebind" />
-                  <span>开启受控 openid / unionid 换绑开关（升公司迁移期间临时开启）</span>
-                </label>
-              </div>
-
-              <div class="settings-slot-grid">
-                <div class="settings-subpanel">
-                  <div class="settings-kv-line">
-                    <strong>抖店 D1（个体主店）</strong>
-                    <span class="tabular" id="cfgD1SlotsText">0 / 500 槽</span>
-                  </div>
-                  <div class="settings-meter"><div class="settings-meter-fill ok" id="cfgD1SlotsBar" style="width:0%"></div></div>
-                </div>
-                <div class="settings-subpanel">
-                  <div class="settings-kv-line">
-                    <strong>抖店 D2（有限公司备店）</strong>
-                    <span class="tabular" id="cfgD2SlotsText">0 / 500 槽</span>
-                  </div>
-                  <div class="settings-meter"><div class="settings-meter-fill" id="cfgD2SlotsBar" style="width:0%"></div></div>
-                </div>
-              </div>
-
-              <div class="simple-field">
-                <label for="cfgRetAddr">平台退货站点与考级收样真实收件地址（同步织女寄样页与抖店默认退货址）</label>
-                <input id="cfgRetAddr" type="text" maxlength="300" placeholder="浙江省杭州市滨江区江南大道 3 号楼 204" />
-              </div>
-
-              <div class="settings-row">
-                <div class="settings-row-info">
-                  <strong id="cfgContractTitle">法务协议版本（《织女订单承揽合作协议》v2026.12）</strong>
-                  <div class="row-sub" id="cfgContractSummary">含个体户升有限公司自动承继条款与零押金声明，主键全部使用内部 usr_/ord_/pkg_ ID</div>
-                </div>
-                <button class="btn-ghost btn-sm" id="btnToggleLegalEditor" type="button" aria-expanded="false" aria-controls="legalContractEditor">编辑协议版本</button>
-              </div>
-
-              <div id="legalContractEditor" class="settings-subpanel hidden">
-                <div class="two-col">
-                  <div class="simple-field">
-                    <label for="cfgLegalVersion">协议版本号</label>
-                    <input id="cfgLegalVersion" type="text" maxlength="64" value="v2026.12" />
-                  </div>
-                  <div class="simple-field">
-                    <label for="cfgLegalTitle">协议标题</label>
-                    <input id="cfgLegalTitle" type="text" maxlength="128" value="《织女订单承揽合作协议》" />
-                  </div>
-                </div>
-                <div class="simple-field">
-                  <label for="cfgLegalSummary">协议摘要（展示于织女签约确认页）</label>
-                  <input id="cfgLegalSummary" type="text" maxlength="500" />
-                </div>
-                <div class="simple-field">
-                  <label for="cfgLegalBody">协议正文（选填，留档备查）</label>
-                  <textarea id="cfgLegalBody" rows="4" placeholder="可粘贴或修订《织女订单承揽合作协议》完整正文"></textarea>
-                </div>
-                <div class="btn-group">
-                  <button class="btn-primary btn-sm" id="btnSaveLegalCfg" type="button">保存法务协议版本</button>
-                </div>
-              </div>
-
-              <div id="settingsEntityFeedback" class="result-box" aria-live="polite"></div>
-            </section>
-
-            <!-- Card 5: 本机电脑助手连接与快捷指令（保留全部原有 DOM ID） -->
-            <div class="zen-card zen-stack" id="workstationBar">
-              <div class="settings-card-head">
-                <div>
-                  <h2 class="settings-card-title">5. 本机电脑助手连接与快捷指令</h2>
-                  <p class="settings-card-sub">连接本机 <code>ws://127.0.0.1:3881</code> 自动操作抖店工作站</p>
-                </div>
-                <div class="autopilot-status">
-                  <span class="ws-dot offline" id="wsDot"></span>
-                  <strong id="wsStatusTitle">电脑助手未开</strong>
-                </div>
-              </div>
-              <p class="zen-sub" id="wsTaskText" style="margin:0">需要自动操作抖店时在电脑运行 <code>npm run workstation</code></p>
-              <div class="two-col">
-                <div class="simple-field">
-                  <label for="wsModeSelect">发快递方式</label>
-                  <select id="wsModeSelect">
-                    <option value="confirm_once">填好单停下来，等我点 1 下（推荐）</option>
-                    <option value="assist_fill">只填单，不发货</option>
-                    <option value="full_auto">检查通过后自动发货</option>
-                  </select>
-                </div>
-                <div class="simple-field">
-                  <label for="wsDriverSelect">接口通道</label>
-                  <select id="wsDriverSelect">
-                    <option value="ego_cdp">个体店自动通道</option>
-                    <option value="doudian_openapi">企业店官方接口</option>
-                  </select>
-                </div>
-              </div>
-              <div class="btn-group">
-                <button class="btn-primary" id="btnWsDispatchWave" type="button">一键帮所有阿姨填快递单</button>
-                <button class="btn-ghost" id="btnWsSyncOrders" type="button">同步新订单与退单</button>
-                <button class="btn-ghost" id="btnWsReconcile" type="button">同步运单号与运费</button>
-                <button class="btn-ghost" id="btnWsReadonlySweep" type="button">检查抖店后台</button>
-                <button class="btn-ghost" id="btnWsStop" type="button">暂停</button>
-              </div>
-              <hr class="zen-divider" />
-              <button class="btn-ghost" id="btnShowAuthSettings" type="button">修改登录口令 / 后台地址</button>
-            </div>
-          </div>
-        </section>
-      </main>
-    </div>
-
-    <!-- 极简弹出菜单抽屉（平时完全隐藏，点右上角「更多」才出现） -->
-    <div class="sheet-backdrop hidden" id="menuSheet" role="dialog" aria-modal="true" aria-label="更多功能">
-      <div class="sheet-panel">
-        <div class="sheet-head">
-          <strong>其他功能</strong>
-          <button class="sheet-close" id="btnCloseMenuSheet" type="button" aria-label="关闭">关闭</button>
-        </div>
-        <nav class="sheet-nav" id="workspaceNav">
-          <button class="nav-tab active" data-panel="ws-today" type="button">今日待办（一张一张做）</button>
-          <button class="nav-tab" data-panel="ws-csv" type="button">导订单（传表格）</button>
-          <button class="nav-tab" data-panel="ws-catalog" type="button">上新商品</button>
-          <button class="nav-tab" data-panel="ws-stock" type="button">算今晚库存与免税线</button>
-          <button class="nav-tab" data-panel="ws-yarn" type="button">每周发毛线</button>
-          <button class="nav-tab" data-panel="ws-payout" type="button">发工资与对账</button>
-          <button class="nav-tab" data-panel="ws-ship" type="button">查看全部快递列表</button>
-          <button class="nav-tab" data-panel="ws-funnel" type="button">查看全部审照与新阿姨</button>
-          <button class="nav-tab" data-panel="ws-settings" type="button">系统配置与电脑助手</button>
-        </nav>
+<dialog class="modal-dialog" id="lightbox" aria-labelledby="lbTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <strong id="lbTitle" style="font-size:var(--fs-lg)">成品实拍放大</strong>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <button class="btn btn-soft btn-xs" id="btnLbToggleRef" type="button">并排对照标准参考图</button>
+        <button class="btn btn-ghost btn-xs" id="btnLbPrev" type="button">← 上一张</button>
+        <button class="btn btn-ghost btn-xs" id="btnLbNext" type="button">下一张 →</button>
+        <button class="btn btn-ghost btn-xs" id="btnCloseLb" type="button">关闭</button>
       </div>
     </div>
+    <div class="lightbox-grid" id="lbBody"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px">
+      <span id="lbChecklist" style="font-size:var(--fs-xs);color:var(--ink-mid)">必检：五官对称度 · 针目紧实度 · 底部收口无露棉</span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-ghost btn-sm" id="btnLbBack" type="button">返回卡片</button>
+        <button class="btn btn-primary btn-sm" id="btnLbApprove" type="button">合格放行（入待发队列）</button>
+      </div>
+    </div>
+  </div>
+</dialog>
 
-    <script type="module" src="./src/console.js"></script>
-  </body>
+<dialog class="modal-dialog" id="coolingModal" aria-labelledby="coolTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div>
+        <strong id="coolTitle" style="font-size:var(--fs-lg)">新单冷静期队列</strong>
+        <div class="q-sub">冷静期满由云端自动派单，冷静期内秒退静默撤单，零打扰织女。</div>
+      </div>
+      <button class="btn btn-ghost btn-xs" id="btnCloseCool" type="button">关闭</button>
+    </div>
+    <div id="coolingList" style="display:flex;flex-direction:column;gap:7px" class="tabular"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="confirmModal" aria-labelledby="cfmTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="cfmTitle" style="font-size:var(--fs-lg)">确认操作</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseCfm" type="button">关闭</button>
+    </div>
+    <p id="cfmDesc" style="margin:0;font-size:var(--fs-sm);color:var(--ink-mid);line-height:1.55"></p>
+    <div id="cfmDetails" style="display:flex;flex-direction:column;gap:6px"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px">
+      <button class="btn btn-ghost btn-sm" id="btnCfmCancel" type="button">取消</button>
+      <button class="btn btn-primary btn-sm" id="btnCfmOk" type="button">确认执行</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="moreNavModal" aria-labelledby="moreNavTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="moreNavTitle" style="font-size:var(--fs-lg)">全部业务工作区（按流程顺序）</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseMoreNav" type="button">关闭</button>
+    </div>
+    <div id="moreNavBody" class="more-nav-grid"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="authModal" aria-labelledby="authTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="authTitle" style="font-size:var(--fs-lg)">运营口令鉴权（admin.login）</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseAuth" type="button">关闭</button>
+    </div>
+    <div id="authModalBody" style="display:flex;flex-direction:column;gap:10px"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog" id="safeStockModal" aria-labelledby="safeStockTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div>
+        <strong id="safeStockTitle" style="font-size:var(--fs-lg)">开播安全库存与免税红线刹车演算</strong>
+        <div class="q-sub">按多款工时分配权重与制作窗口 H 防透支，临近月免税红线自动压降推单上限。</div>
+      </div>
+      <button class="btn btn-ghost btn-xs" id="btnCloseSafeStock" type="button">关闭</button>
+    </div>
+    <div id="safeStockBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="offlineShipModal" aria-labelledby="offShipTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="offShipTitle" style="font-size:var(--fs-lg)">助手离线 · 手工寄件复制三件套</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseOffShip" type="button">关闭</button>
+    </div>
+    <div id="offlineShipBody" style="display:flex;flex-direction:column;gap:10px"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog" id="settlementModal" aria-labelledby="settleTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div>
+        <strong id="settleTitle" style="font-size:var(--fs-lg)">网银核销与单人退票剔除</strong>
+        <div class="q-sub">成功汇出人员写入不可变复式账本；勾选退票失败织女（failedWeaverIds）自动退回待结余额。</div>
+      </div>
+      <button class="btn btn-ghost btn-xs" id="btnCloseSettle" type="button">关闭</button>
+    </div>
+    <div id="settlementBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="reviewerModal" aria-labelledby="revModalTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="revModalTitle" style="font-size:var(--fs-lg)">专职审核员账号与防自审绑定</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseRevModal" type="button">关闭</button>
+    </div>
+    <div id="reviewerModalBody" style="display:flex;flex-direction:column;gap:10px"></div>
+  </div>
+</dialog>
+
+<dialog class="modal-dialog modal-sm" id="videoPickerModal" aria-labelledby="vidPickTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <strong id="vidPickTitle" style="font-size:var(--fs-lg)">为当前圈挂载针法短视频</strong>
+      <button class="btn btn-ghost btn-xs" id="btnCloseVidPick" type="button">关闭</button>
+    </div>
+    <div id="videoPickerBody" style="display:flex;flex-direction:column;gap:8px"></div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <span id="toastText"></span>
+  <button class="toast-undo" id="toastUndo" type="button" style="display:none">关闭</button>
+</div>
+
+<script type="module" src="./src/console.js"></script>
+</body>
 </html>

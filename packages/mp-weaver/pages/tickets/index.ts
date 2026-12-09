@@ -1,4 +1,4 @@
-import { callWeaverCloud } from "../../utils/cloud";
+import { callWeaverCloud, uploadWeaverImage } from "../../utils/cloud";
 import { safeDecodeQueryParam, shouldShowLoadError } from "../../utils/format";
 import { nextReqSeq, runBusy } from "../../utils/pageKit";
 
@@ -28,7 +28,8 @@ Page({
   _busy: false,
   _unloaded: false,
   _reqSeq: 0,
-  _recordStartAt: 0,
+  _recorder: null as ReturnType<NonNullable<WxApi["getRecorderManager"]>> | null,
+  _voiceTempPath: "",
 
   data: {
     submitting: false,
@@ -37,6 +38,7 @@ Page({
     content: "",
     recording: false,
     voiceSec: 0,
+    voiceAvailable: typeof wx !== "undefined" && typeof wx?.getRecorderManager === "function",
     photoFileIds: [] as string[],
     inlineError: "",
     tickets: [] as any[],
@@ -63,8 +65,18 @@ Page({
     this._unloaded = false;
     void this.loadTickets();
   },
-  onHide() { if (this.data.recording) this.setData({ recording: false }); },
-  onUnload() { this._unloaded = true; },
+  onHide() {
+    if (this.data.recording) {
+      try { this._recorder?.stop(); } catch {}
+      this.setData({ recording: false });
+    }
+  },
+  onUnload() {
+    this._unloaded = true;
+    if (this.data.recording) {
+      try { this._recorder?.stop(); } catch {}
+    }
+  },
 
   async loadTickets() {
     const isStale = nextReqSeq(this);
@@ -79,36 +91,79 @@ Page({
   onPickType(e: any) { this.setData({ ticketType: normalizeType(String(e.currentTarget?.dataset?.val || "other")), inlineError: "" }); },
   onContentInput(e: any) { this.setData({ content: String(e.detail?.value || ""), inlineError: "" }); },
 
-  onToggleVoice() {
-    if (this.data.recording) {
-      const sec = Math.max(2, Math.round((Date.now() - this._recordStartAt) / 1000));
+  _ensureRecorder() {
+    if (this._recorder) return this._recorder;
+    if (typeof wx === "undefined" || typeof wx.getRecorderManager !== "function") return null;
+    const rec = wx.getRecorderManager();
+    rec.onStart?.(() => {
+      if (!this._unloaded) this.setData({ recording: true, inlineError: "" });
+    });
+    rec.onStop?.((res) => {
+      if (this._unloaded) return;
+      const tempFilePath = String(res?.tempFilePath || "").trim();
+      const sec = Math.max(1, Math.round(Number(res?.duration || 0) / 1000));
+      if (!tempFilePath) {
+        this._voiceTempPath = "";
+        this.setData({ recording: false, voiceSec: 0, inlineError: "没有录到声音，请再试一次或直接打字。" });
+        return;
+      }
+      this._voiceTempPath = tempFilePath;
       this.setData({ recording: false, voiceSec: sec, inlineError: "" });
       wx?.showToast?.({ title: `已录好 ${sec} 秒语音`, icon: "success" });
+    });
+    rec.onError?.(() => {
+      if (!this._unloaded) {
+        this._voiceTempPath = "";
+        this.setData({ recording: false, voiceSec: 0, inlineError: "录音没成功，请检查麦克风权限或直接打字说明。" });
+      }
+    });
+    this._recorder = rec;
+    return rec;
+  },
+
+  onToggleVoice() {
+    const rec = this._ensureRecorder();
+    if (!rec) {
+      this.setData({ voiceAvailable: false, inlineError: "当前暂不支持录音，请直接打字写下遇到的问题。" });
       return;
     }
-    this._recordStartAt = Date.now();
-    this.setData({ recording: true, inlineError: "" });
+    if (this.data.recording) {
+      rec.stop();
+      return;
+    }
+    this._voiceTempPath = "";
+    this.setData({ voiceSec: 0, inlineError: "" });
+    rec.start({ duration: 60000, format: "mp3" });
   },
 
   async onSubmitTicket() {
     if (this._busy) return;
-    let voiceSec = this.data.voiceSec;
     if (this.data.recording) {
-      voiceSec = Math.max(2, Math.round((Date.now() - this._recordStartAt) / 1000));
-      this.setData({ recording: false, voiceSec });
+      return this.setData({ inlineError: "请先点停止结束录音，再发给客服。" });
     }
     const text = this.data.content.trim();
-    const combined = voiceSec > 0 ? `语音说明 ${voiceSec} 秒${text ? ` · ${text}` : ""}` : text;
-    if (!combined) return this.setData({ inlineError: "请先录一段语音或简单写一下遇到的问题。" });
+    const hasVoice = this.data.voiceSec > 0 && Boolean(this._voiceTempPath);
+    if (!hasVoice && !text) {
+      return this.setData({
+        inlineError: this.data.voiceAvailable ? "请先录一段语音，或简单写一下遇到的问题。" : "请简单写一下遇到的问题。",
+      });
+    }
 
     await runBusy(this, async () => {
+      const uploadedIds = [...(this.data.photoFileIds || [])];
+      if (hasVoice) {
+        const voiceFileId = await uploadWeaverImage(this._voiceTempPath, `tickets/voice/voice_${Date.now()}.mp3`);
+        uploadedIds.push(voiceFileId);
+      }
+      const combined = hasVoice ? `语音说明 ${this.data.voiceSec} 秒${text ? ` · ${text}` : ""}` : text;
       await callWeaverCloud("weaver.submitTicket", {
         type: normalizeType(this.data.ticketType),
         relatedId: this.data.relatedId || undefined,
         content: combined,
-        photoFileIds: this.data.photoFileIds,
+        photoFileIds: uploadedIds,
       });
       if (this._unloaded) return;
+      this._voiceTempPath = "";
       this.setData({ content: "", voiceSec: 0, recording: false });
       wx?.showToast?.({ title: "已发给客服，正在为你处理", icon: "success" });
       await this.loadTickets();

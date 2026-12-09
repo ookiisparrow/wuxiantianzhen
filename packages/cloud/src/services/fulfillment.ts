@@ -22,6 +22,7 @@ import {
 import { accrueSettledPackage, postLedgerPair } from "../kit/ledger.ts";
 import { markPackageOrdersFulfilledTx, sumPackageCraftAndYarn } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
+import { recordDeadLetter } from "../kit/resilience.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { registerCancelledPackageToWeaverStock } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
@@ -36,7 +37,7 @@ const BATCH_CONCURRENCY = 16;
 const PICKUP_SCHEDULING_LOCK_TTL_MS = 60_000;
 const MAX_WX_SHIPPING_RETRIES = 5;
 const MAX_WX_SHIPPING_SWEEP_BATCH = 30;
-const DEFAULT_SETTLE_SWEEP_LIMIT = 50;
+const DEFAULT_SETTLE_SWEEP_LIMIT = 500;
 const MAX_WEAVER_CREDIT_SCORE = 130;
 
 const CLEAR_PICKUP_TASK_PATCH = {
@@ -248,27 +249,42 @@ export async function submitFinishedWork(
   };
 
   if (pkg.reviewMode === "skip" && !duplicateFlag) {
-    if (!params.bagStickerCode || !params.sealedPhotoFileId) {
+    const hasSticker = Boolean(params.bagStickerCode);
+    const hasSealPhoto = Boolean(params.sealedPhotoFileId);
+    if (hasSticker !== hasSealPhoto) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "免审直发需同时扫袋码贴纸并上传封签留底照");
     }
     const archivedReviewId = newReviewId();
-    const res = await finalizeSealAndDispatchShipment(db, {
-      pkg, weaverId: params.weaverId, bagStickerCode: params.bagStickerCode, sealedPhotoFileId: params.sealedPhotoFileId,
-      pickupWindow: params.pickupWindow, selfDropoffTrackingNo: params.selfDropoffTrackingNo,
-      standardSelfShipReimbFen: params.standardSelfShipReimbFen, logisticsPort: params.logisticsPort,
-      extraPkgPatch: { stallPromptedAt: undefined, lastProgressAt: now }, conflictMsg: "包裹状态已变更，无法重复提交成品",
-      archivedReview: {
-        ...baseReview, _id: archivedReviewId, duplicateFlag: false, requiredVotes: 0, slaDeadlineAt: now,
-        status: "archived_skip", finalDecisionBy: "system_skip_archive", decidedAt: now,
-      },
-      now,
-    });
-    return {
-      reviewId: archivedReviewId,
-      nextStatus: res.status,
-      ...(res.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}),
-      ...(res.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: res.dispatchEligibleAt } : {}),
+    const archivedReview: PhotoReviewDoc = {
+      ...baseReview, _id: archivedReviewId, duplicateFlag: false, requiredVotes: 0, slaDeadlineAt: now,
+      status: "archived_skip", finalDecisionBy: "system_skip_archive", decidedAt: now,
     };
+    if (hasSticker && hasSealPhoto) {
+      const res = await finalizeSealAndDispatchShipment(db, {
+        pkg, weaverId: params.weaverId, bagStickerCode: params.bagStickerCode!, sealedPhotoFileId: params.sealedPhotoFileId!,
+        pickupWindow: params.pickupWindow, selfDropoffTrackingNo: params.selfDropoffTrackingNo,
+        standardSelfShipReimbFen: params.standardSelfShipReimbFen, logisticsPort: params.logisticsPort,
+        extraPkgPatch: { stallPromptedAt: undefined, lastProgressAt: now }, conflictMsg: "包裹状态已变更，无法重复提交成品",
+        archivedReview,
+        now,
+      });
+      return {
+        reviewId: archivedReviewId,
+        nextStatus: res.status,
+        ...(res.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}),
+        ...(res.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: res.dispatchEligibleAt } : {}),
+      };
+    }
+    // High-credit exempt weaver submitted 2-angle photos first without bag seal yet -> skip human QC directly to awaiting_seal
+    await db.transaction(async (tx) => {
+      await mustTransitionDoc(
+        tx, COLLECTIONS.ORDER_PACKAGES, pkg, "awaiting_seal",
+        { queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }, now, "包裹状态已变更，无法重复提交成品",
+      );
+      await tx.insert(COLLECTIONS.PHOTO_REVIEWS, archivedReview);
+    });
+    await compactWeaverQueue(db, params.weaverId, now);
+    return { reviewId: archivedReviewId, nextStatus: "awaiting_seal", duplicateFlagged: false };
   }
 
   const revId = newReviewId();
@@ -702,7 +718,16 @@ export async function scheduleMpPickupForShipment(
       nowUtcMs,
     );
   } catch (dbErr) {
-    await logisticsPort.cancelPickup(gw.taskId, "db_commit_failed_orphan_cleanup", gw.orderId, "platform_prepaid").catch(() => {});
+    await logisticsPort.cancelPickup(gw.taskId, "db_commit_failed_orphan_cleanup", gw.orderId, "platform_prepaid").catch(async (cancelErr: unknown) => {
+      await recordDeadLetter(db, {
+        service: "kuaidi100",
+        operation: "cancel_orphan_pickup",
+        targetId: gw.taskId,
+        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr),
+        payload: { packageId: pkg._id, orderId: gw.orderId },
+        nowUtcMs,
+      }).catch(() => {});
+    });
     throw dbErr;
   }
 
@@ -787,6 +812,14 @@ async function syncWeChatShippingInfoBestEffort(
           payload: { packageId: pkg._id, shipmentId: ship._id, trackingNo, error: msg }, createdAt: nowUtcMs, updatedAt: nowUtcMs,
         });
       }
+      await recordDeadLetter(db, {
+        service: "wechat_shipping",
+        operation: "upload_shipping_info",
+        targetId: pkg._id,
+        errorMessage: msg,
+        payload: { shipmentId: ship._id, trackingNo },
+        nowUtcMs,
+      }).catch(() => {});
     }
     return "failed";
   }

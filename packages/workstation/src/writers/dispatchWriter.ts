@@ -1,10 +1,11 @@
 import {
   decideDispatchRecovery,
+  evaluateFourDispatchGates,
   validateDoubleSnapshotEqual,
-} from "../../../doudian-copilot/src/core/autonomy.ts";
-import { evaluateFourDispatchGates } from "../../../doudian-copilot/src/core/extractors.ts";
-import type { DoudianDispatchGroupItem } from "../../../doudian-copilot/src/core/types.ts";
-import type { DispatchWaveOptions, DispatchWaveResult } from "@wxtz/shared";
+  type DispatchWaveOptions,
+  type DispatchWaveResult,
+  type DoudianDispatchGroupItem,
+} from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 
@@ -65,6 +66,8 @@ export async function runDispatchWaveWriter(
     const effectiveMode =
       mode === "full_auto" && group.riskLevel === "collision_high_risk" ? "confirm_once" : mode;
 
+    const groupExcludedCarriers = [...new Set((group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
+
     const exec = await opts.transport.executeOnlinePostGroup({
       input: {
         weaverId: group.weaverId,
@@ -74,6 +77,7 @@ export async function runDispatchWaveWriter(
         primaryCarrier: opts.primaryCarrier,
         fallbackCarrier: opts.fallbackCarrier,
         blockedCarriers: group.blockedCarriers,
+        ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
         preferJdUrgentRelay: group.preferJdUrgentRelay,
         maxFreightFen,
         knownRefundedOrderIds: [...opts.liveRefundedOrderIds],
@@ -94,6 +98,7 @@ export async function runDispatchWaveWriter(
       primaryCarrier: opts.primaryCarrier,
       fallbackCarrier: opts.fallbackCarrier,
       blockedCarriers: group.blockedCarriers,
+      ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
       preferJdUrgentRelay: group.preferJdUrgentRelay,
       estimatedFreightFen: exec.firstSnapshot.estimatedFreightFen,
       perPackageFreightFen: exec.firstSnapshot.perPackageFreightFen,
@@ -136,6 +141,7 @@ export async function runDispatchWaveWriter(
         primaryCarrier: opts.primaryCarrier,
         fallbackCarrier: opts.fallbackCarrier,
         blockedCarriers: group.blockedCarriers,
+        ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
         preferJdUrgentRelay: group.preferJdUrgentRelay,
         estimatedFreightFen: exec.secondSnapshot.estimatedFreightFen,
         perPackageFreightFen: exec.secondSnapshot.perPackageFreightFen,

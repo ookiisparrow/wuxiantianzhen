@@ -49,6 +49,8 @@ export interface StockSyncTarget {
   skuCode: string;
   targetStock: number;
   currentShelfStock?: number;
+  /** When false, never auto-increase shelf stock (only emergency decrease to prevent overselling). */
+  allowAutoIncrease?: boolean;
 }
 
 export interface StockSyncResult {

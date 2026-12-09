@@ -25,6 +25,7 @@ import {
   type WebhookSecretsConfig,
 } from "./runtime/router.ts";
 import { WxCloudDbAdapter, type CloudDatabaseLike, type CloudSdkFlavor } from "./runtime/wxCloudAdapter.ts";
+import { CircuitBreaker } from "./kit/resilience.ts";
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
@@ -178,12 +179,31 @@ export function createCloudMainHandler(deps: {
       isProd && !allowMockPortsInProd
         ? createFailClosedExternalPorts("生产环境未配置对应外部网关凭证")
         : createMockExternalPorts();
-    if (kdConfig) ports.logistics = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
-    if (wxpayConfig) ports.payment = createWxPayV3PaymentPort(wxpayConfig, { fetchImpl: deps.fetchImpl });
+    if (kdConfig) {
+      const rawKd = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
+      const kdBreaker = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 5, cooldownMs: 45_000 });
+      ports.logistics = {
+        ...rawKd,
+        scheduleDoorstepPickup: (req) => kdBreaker.execute(() => rawKd.scheduleDoorstepPickup(req)),
+        cancelPickup: (...args) => kdBreaker.execute(() => rawKd.cancelPickup(...args)),
+      };
+    }
+    if (wxpayConfig) {
+      const rawPay = createWxPayV3PaymentPort(wxpayConfig, { fetchImpl: deps.fetchImpl });
+      const payBreaker = new CircuitBreaker({ name: "wxpay_v3", failureThreshold: 5, cooldownMs: 45_000 });
+      ports.payment = {
+        ...rawPay,
+        createJsapiPrepay: (req) => payBreaker.execute(() => rawPay.createJsapiPrepay(req)),
+        initiateRefund: (req) => payBreaker.execute(() => rawPay.initiateRefund(req)),
+      };
+    }
     if (wxOpenConfig) {
+      const smsFallback = isProd && !allowMockPortsInProd
+        ? async () => ({ messageId: "", delivered: false })
+        : ports.notify.sendUrgentSms;
       Object.assign(
         ports,
-        createWeChatOpenApiPorts(wxOpenConfig, { fetchImpl: deps.fetchImpl, smsFallback: ports.notify.sendUrgentSms }),
+        createWeChatOpenApiPorts(wxOpenConfig, { fetchImpl: deps.fetchImpl, smsFallback }),
       );
     }
   }

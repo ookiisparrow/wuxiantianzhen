@@ -453,7 +453,14 @@ export async function advanceWaveStep(settings?: CopilotSettings): Promise<{ ok:
 
     const targetOrderIds = activeOrderIds;
     let report = prep.report;
-    const addrScan = { duplicateAddressDetected: Boolean(prep.duplicateAddressDetected), verifiedUniqueAddressCount: prep.verifiedUniqueAddressCount, matchedAddressOptions: prep.matchedAddressOptions };
+    const addrScan = {
+      duplicateAddressDetected: Boolean(prep.duplicateAddressDetected),
+      verifiedUniqueAddressCount: prep.verifiedUniqueAddressCount,
+      matchedAddressOptions: prep.matchedAddressOptions,
+      blockedCarriers: g.blockedCarriers,
+      excludedCarriers: groupExcludedCarriers.length > 0 ? groupExcludedCarriers : undefined,
+      preferJdUrgentRelay: g.preferJdUrgentRelay,
+    };
     const gatePayload = buildGatePayload(cfg, targetOrderIds, g.weaverNo, maxFreightFen, addrScan);
     const decide = (modelProposal?: Parameters<typeof decideDispatchRecovery>[0]["modelProposal"]) =>
       decideDispatchRecovery({ report, weaverAlias: g.doudianAddressAlias, primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier, maxFreightFen, l1MinConfidence: cfg.l1MinConfidence, modelProposal });
@@ -673,10 +680,14 @@ export async function handleConfirmPendingDispatch(decision: "submit" | "skip"):
       } else {
         const { tabId } = await ensureDoudianPage("online_post", 4200, state.pinnedTabId);
         state.pinnedTabId = tabId;
+        const confirmExcludedCarriers = [...new Set((g.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
         const gatePayload = buildGatePayload(settings, pc.targetOrderIds, g.weaverNo, pc.maxFreightFen, {
           duplicateAddressDetected: pc.duplicateAddressDetected,
           verifiedUniqueAddressCount: pc.verifiedUniqueAddressCount,
           matchedAddressOptions: pc.matchedAddressOptions,
+          blockedCarriers: g.blockedCarriers,
+          excludedCarriers: confirmExcludedCarriers.length > 0 ? confirmExcludedCarriers : undefined,
+          preferJdUrgentRelay: g.preferJdUrgentRelay,
         });
         const execRes = await executeVerifiedSubmitForGroup({ tabId, group: g, settings, gatePayload });
         if (execRes.circuitTripped) return { acknowledged: true, summary: "连续失败触发熔断，已安全停机" };
