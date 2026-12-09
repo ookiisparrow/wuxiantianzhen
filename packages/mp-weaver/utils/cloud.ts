@@ -27,6 +27,7 @@ export interface WeaverPackageRaw {
   latestRejectPartTags?: string[];
   latestRejectReason?: string;
   earlyRefundPendingAt?: number;
+  aftersaleState?: string;
   shipmentPreview?: {
     status?: string;
     trackingNo?: string;

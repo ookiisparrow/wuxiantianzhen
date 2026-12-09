@@ -462,6 +462,8 @@ function renderInboxView() {
              <button class="btn btn-primary" data-resolve="${escHtml(cur.id)}" ${primaryLocked ? "disabled" : ""} type="button">${escHtml(cur.primaryLabel)}</button>
              <button class="btn ${defectCount > 0 ? "btn-danger" : "btn-ghost"}" data-secondary="${escHtml(cur.id)}" type="button">${defectCount > 0 ? `${escHtml(cur.secondaryLabel)}（${defectCount} 项瑕疵）` : escHtml(cur.secondaryLabel)}</button>
              ${cur.hasRetakeBtn ? `<button class="btn btn-warn" data-retake="${escHtml(cur.id)}" type="button">仅退回重拍照片</button>` : ""}
+             ${cur.hasStationReturnBtn ? `<button class="btn btn-warn" data-as-station-inbox="${escHtml(cur.raw.packageId)}" type="button">改退平台站点（50%预付）</button>` : ""}
+             ${cur.kind === "aftersale" ? `<button class="btn btn-soft" data-open-aftersales type="button">去售后退货看板 →</button>` : ""}
              ${cur.kind === "address_sync" ? `<button class="btn btn-soft" data-tab="people" type="button">去人员页查 500 地址池 →</button>` : ""}
            </div>`}
     </div>`;
@@ -469,9 +471,152 @@ function renderInboxView() {
   return `<div class="inner-split">${leftHtml}<main class="col-center">${centerCard}</main></div>`;
 }
 
+function renderAftersaleKanbanView() {
+  const ov = STATE.overview || {};
+  const cases = Array.isArray(ov.aftersaleCases) ? ov.aftersaleCases : [];
+  const stationItems = Array.isArray(ov.returnStationItems) ? ov.returnStationItems : [];
+  const pendingRefunds = Array.isArray(ov.pendingRefunds) ? ov.pendingRefunds : [];
+  const filter = STATE.aftersaleFilter || "all";
+
+  const STAGE_META = {
+    pending_review: { label: "待审冻结", badge: "b-warn", hint: "冻结派单与寄件，买家撤回自动解冻" },
+    cancel_pickup_pending: { label: "待撤快递", badge: "b-err", hint: "助手自动取消在线寄件，或手动确认转余货" },
+    in_transit_intercept: { label: "在途拦截", badge: "b-err", hint: "已冻结7天结算，三路收口防人财两空" },
+    signed_return_pending: { label: "签收退货", badge: "b-warn", hint: "已冻结7天结算，等待退回站点验收" },
+  };
+  const counts = {
+    all: cases.length + stationItems.length + pendingRefunds.length,
+    pending_review: cases.filter((c) => c.aftersaleState === "pending_review").length,
+    cancel_pickup_pending: cases.filter((c) => c.aftersaleState === "cancel_pickup_pending").length,
+    in_transit_intercept: cases.filter((c) => c.aftersaleState === "in_transit_intercept").length,
+    signed_return_pending: cases.filter((c) => c.aftersaleState === "signed_return_pending").length,
+    station_and_mp: stationItems.length + pendingRefunds.length,
+  };
+  const visibleCases = filter === "station_and_mp"
+    ? []
+    : cases.filter((c) => filter === "all" || c.aftersaleState === filter);
+  const showStationAndMp = filter === "all" || filter === "station_and_mp";
+
+  return `<div class="secondary-wrap" style="padding:0">
+    <div class="card" style="gap:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div>
+          <strong style="font-size:var(--fs-md)">全阶段售后与退货看板</strong>
+          <div class="q-sub">覆盖未发货待审冻结、已预约待撤快递、已揽收在途拦截、签收7天退货与站点待重售</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${[
+            ["all", `全部 (${counts.all})`],
+            ["pending_review", `待审冻结 (${counts.pending_review})`],
+            ["cancel_pickup_pending", `待撤快递 (${counts.cancel_pickup_pending})`],
+            ["in_transit_intercept", `在途拦截 (${counts.in_transit_intercept})`],
+            ["signed_return_pending", `签收退货 (${counts.signed_return_pending})`],
+            ["station_and_mp", `站点与小程序 (${counts.station_and_mp})`],
+          ].map(([k, lbl]) => `<button class="seg-btn${filter === k ? " active" : ""}" style="border:1px solid var(--line);background:${filter === k ? "var(--brand-soft)" : "var(--bg)"}" data-as-filter="${k}" type="button">${lbl}</button>`).join("")}
+        </div>
+      </div>
+
+      ${visibleCases.length === 0 && (!showStationAndMp || (stationItems.length === 0 && pendingRefunds.length === 0)) ? `
+        <div style="padding:28px 16px;text-align:center;color:var(--ink-sub);font-size:var(--fs-sm)">当前筛选下没有待处理售后或退货案件。</div>
+      ` : ""}
+
+      ${visibleCases.map((c) => {
+        const meta = STAGE_META[c.aftersaleState] || { label: c.aftersaleState, badge: "b-muted", hint: "" };
+        const extList = (c.externalOrderIds || []).join(" / ") || c.packageId;
+        const contactParts = [
+          c.trackingNo ? `运单 ${c.trackingNo}` : "",
+          c.courierName ? `快递员 ${c.courierName}` : "",
+          c.courierPhone || "",
+          c.stationPhone ? `网点 ${c.stationPhone}` : "",
+        ].filter(Boolean);
+        return `<div class="sub-panel" style="display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="badge ${meta.badge}">${escHtml(meta.label)}</span>
+              <span class="badge b-muted">${escHtml(c.status)}</span>
+              <strong>${escHtml(c.skuSummary || c.packageId)}</strong>
+              <span class="q-sub mono-code">${escHtml(c.packageId)}</span>
+            </div>
+            <span class="q-sub">${c.weaverNo ? `织女 ${escHtml(c.weaverNo)}` : "未派织女"} · 工价 ¥${fenToYuan(c.craftFeeFen || 0)}</span>
+          </div>
+          <div class="q-sub">外部单号：${escHtml(extList)}${contactParts.length ? ` · ${escHtml(contactParts.join(" · "))}` : ""}</div>
+          ${c.aftersaleNote ? `<div class="q-sub" style="color:var(--ink-mid)">说明：${escHtml(c.aftersaleNote)}</div>` : ""}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <input id="asTrack_${escHtml(c.packageId)}" style="width:210px;padding:4px 8px;border:1px solid var(--line-strong);border-radius:6px;font-size:var(--fs-xs)" placeholder="登记买家退回运单号…" value="${escHtml(c.aftersaleReturnTrackingNo || "")}" />
+            <button class="btn btn-ghost btn-xs" data-as-save-track="${escHtml(c.packageId)}" type="button">保存退回单号</button>
+            ${c.safeProofText ? `<button class="btn btn-soft btn-xs" data-copy-txt="${escHtml(c.safeProofText)}" data-copy-lbl="无敏举证话术" type="button">复制无敏话术</button>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--line)">
+            ${c.aftersaleState === "pending_review" ? `
+              <button class="btn btn-primary btn-xs" data-as-confirm-refund="${escHtml(c.packageId)}" type="button">确认已退单（按阶段止损）</button>
+              <button class="btn btn-soft btn-xs" data-as-release="${escHtml(c.packageId)}" type="button">买家撤回 / 解除冻结</button>
+            ` : ""}
+            ${c.aftersaleState === "cancel_pickup_pending" ? `
+              <button class="btn btn-primary btn-xs" data-as-pickup-outcome="cancelled" data-as-pkg="${escHtml(c.packageId)}" type="button">确认已撤件（转余货）</button>
+              <button class="btn btn-danger btn-xs" data-as-pickup-outcome="already_picked_up" data-as-pkg="${escHtml(c.packageId)}" type="button">已被揽收 → 转在途拦截</button>
+            ` : ""}
+            ${c.aftersaleState === "in_transit_intercept" ? `
+              <button class="btn btn-primary btn-xs" data-as-transit-outcome="return_to_weaver_stock" data-as-pkg="${escHtml(c.packageId)}" type="button">拦截退回织女余货</button>
+              <button class="btn btn-warn btn-xs" data-as-transit-outcome="return_to_station" data-as-pkg="${escHtml(c.packageId)}" type="button">改退平台站点（50%预付）</button>
+              <button class="btn btn-ghost btn-xs" data-as-transit-outcome="failed_to_signed_return" data-as-pkg="${escHtml(c.packageId)}" type="button">拦截失败 → 签收退货</button>
+              <button class="btn btn-danger btn-xs" data-as-loss="${escHtml(c.packageId)}" type="button">快递丢件立项</button>
+            ` : ""}
+            ${c.aftersaleState === "signed_return_pending" ? `
+              <button class="btn btn-primary btn-xs" data-as-return-station="${escHtml(c.packageId)}" type="button">登记退货到站（50%预付）</button>
+              <button class="btn btn-danger btn-xs" data-as-loss="${escHtml(c.packageId)}" type="button">快递丢件立项</button>
+              <button class="btn btn-soft btn-xs" data-as-release="${escHtml(c.packageId)}" type="button">解除冻结（恢复结算）</button>
+            ` : ""}
+          </div>
+        </div>`;
+      }).join("")}
+
+      ${showStationAndMp && pendingRefunds.length > 0 ? `
+        <div class="sec-lbl" style="margin-top:4px"><span>小程序待审退款 (${pendingRefunds.length})</span><span class="badge b-err">待人工拍板</span></div>
+        ${pendingRefunds.map((rf) => `
+          <div class="row-item" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div>
+              <strong>${escHtml(rf._id)} · ¥${fenToYuan(rf.amountFen || 0)}</strong>
+              <div class="q-sub">订单 ${escHtml(rf.orderId)} · 包裹 ${escHtml(rf.packageId)} · ${escHtml(rf.trigger)} · ${escHtml(rf.reason || "")}</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-primary btn-xs" data-mp-refund-act="approve" data-mp-refund-id="${escHtml(rf._id)}" type="button">同意退款</button>
+              <button class="btn btn-danger btn-xs" data-mp-refund-act="reject" data-mp-refund-id="${escHtml(rf._id)}" type="button">驳回</button>
+            </div>
+          </div>
+        `).join("")}
+      ` : ""}
+
+      ${showStationAndMp && stationItems.length > 0 ? `
+        <div class="sec-lbl" style="margin-top:4px"><span>平台退货站点待重售 (${stationItems.length})</span><span class="badge b-brand">已付50% · 重售后补尾款</span></div>
+        ${stationItems.map((it) => `
+          <div class="row-item" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+            <div>
+              <strong>退款单 ${escHtml(it._id)} · 包裹 ${escHtml(it.packageId)}</strong>
+              <div class="q-sub">已预付 ¥${fenToYuan(it.advancePaidFen || 0)} · 待补尾款 ¥${fenToYuan(it.balancePendingFen || 0)} · 状态 ${escHtml(it.returnStationStatus || "pending_resale")}</div>
+            </div>
+            <button class="btn btn-soft btn-xs" data-tab="finance" type="button">去财务页核销重售尾款 →</button>
+          </div>
+        `).join("")}
+      ` : ""}
+    </div>
+  </div>`;
+}
+
 function renderCsView() {
   if (!isAdminAuthed()) return renderUnauthedCard();
   const tickets = STATE.tickets || [];
+  const ov = STATE.overview || {};
+  const aftersaleTotal = (ov.aftersaleCases?.length || 0) + (ov.returnStationItems?.length || 0) + (ov.pendingRefunds?.length || 0);
+  const modeBar = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+    <div style="display:flex;gap:6px">
+      <button class="seg-btn${STATE.csViewMode !== "aftersales" ? " active" : ""}" style="border:1px solid var(--line);background:${STATE.csViewMode !== "aftersales" ? "var(--brand-soft)" : "var(--bg)"}" data-cs-mode="tickets" type="button">工单沟通 (${tickets.length})</button>
+      <button class="seg-btn${STATE.csViewMode === "aftersales" ? " active" : ""}" style="border:1px solid var(--line);background:${STATE.csViewMode === "aftersales" ? "var(--brand-soft)" : "var(--bg)"}" data-cs-mode="aftersales" type="button">售后退货看板 (${aftersaleTotal})</button>
+    </div>
+    <button class="btn btn-ghost btn-xs" data-refresh-overview type="button">刷新售后状态</button>
+  </div>`;
+  if (STATE.csViewMode === "aftersales") {
+    return `<div style="display:flex;flex-direction:column;height:100%;overflow:auto">${modeBar}${renderAftersaleKanbanView()}</div>`;
+  }
   const TICKET_TYPE_LABELS = {
     order_issue: "订单异常",
     after_sale: "售后咨询",
@@ -493,7 +638,7 @@ function renderCsView() {
     { label: "已处理结案", text: "您反馈的问题已处理完毕，如有其他需要随时留言。" },
   ];
 
-  return `<div class="cs-grid">
+  return `<div style="display:flex;flex-direction:column;height:100%">${modeBar}<div class="cs-grid" style="flex:1;min-height:0">
     <aside class="pane-box" aria-label="客服会话列表">
       <div style="padding:8px 9px;border-bottom:1px solid var(--line);display:flex;gap:4px;flex-wrap:wrap">
         ${[["all", "全部"], ["weaver", "织女工单"], ["wechat", "微信买家"], ["douyin", "抖店联动"]].map(([k, lbl]) => `
@@ -566,7 +711,7 @@ function renderCsView() {
       ` : `<div class="q-sub">输入抖店单号可即时查询真实钩织进度与无敏飞鸽举证话术（admin.lookupOrderFulfillmentCard）。</div>`}
       <button class="btn btn-ghost btn-sm" data-tab="settings" type="button">去系统配置补印袋码 →</button>
     </aside>
-  </div>`;
+  </div></div>`;
 }
 
 function renderProductStudioView() {

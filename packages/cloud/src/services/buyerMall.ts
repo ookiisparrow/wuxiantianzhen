@@ -38,6 +38,7 @@ const REFUND_TRIGGER_RULES: Record<
 > = {
   quality_defect: { allowedFrom: ["signed"], toStatus: "quality_refunded" },
   logistics_loss: { allowedFrom: ["shipped"], toStatus: "lost_compensated" },
+  in_transit_intercept: { allowedFrom: ["shipped"], toStatus: "cancelled_made" },
   buyer_in_making: { allowedFrom: IN_MAKING_STATUSES, toStatus: "cancelled_made" },
   buyer_return_7d: { allowedFrom: ["signed"], toStatus: "returned" },
 };
@@ -590,6 +591,7 @@ export async function resolvePendingRefundByAdmin(
     logistics_loss: { _id: ledgerKeyLossComp(pkg._id), eventType: "loss_comp", bizId: pkg._id, debit: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, memo: "快递丢损平台兜底赔买家（照常给织女结全量工价）" },
     buyer_in_making: { _id: `cancel_made_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "开工后买家取消退款，已审固定款转入余货专区" },
     buyer_return_7d: { _id: `ret7d_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "签收7天无理由退货退款（寄回运营收件点验收，不计入织女居家现货）" },
+    in_transit_intercept: { _id: `intercept_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "在途包裹拦截退回退款" },
   };
 
   const completedRef = await db.transaction(async (tx) => {
@@ -671,7 +673,9 @@ export async function recordDouyinReturnAtStation(
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
   if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仅抖店渠道包裹适用退货站点二段结款登记");
-  if (pkg.status !== "signed") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkg.status}) 不可登记 7 天无理由退回站点`);
+  if (pkg.status !== "signed" && pkg.status !== "shipped") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkg.status}) 不可登记退回平台退货站点`);
+  }
   if (!pkg.assignedWeaverId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "包裹缺少承接织女记录");
 
   const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
@@ -710,7 +714,21 @@ export async function recordDouyinReturnAtStation(
   };
 
   await db.transaction(async (tx) => {
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", undefined, now, "包裹状态已变更，退货登记冲突");
+    await mustTransitionDoc(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg,
+      "returned",
+      { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已退回平台退货站点并先付预付工价" },
+      now,
+      "包裹状态已变更，退货登记冲突",
+    );
+    if (pkg.status === "shipped") {
+      const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+      if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, "cancelled")) {
+        await transitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, "cancelled", undefined, now);
+      }
+    }
     await markOrdersRefundedTx(tx, pkg.orderIds.filter((oid) => orderMap.has(oid)), now);
     if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在退货单：${rId}`);
 
@@ -772,6 +790,306 @@ export async function completeReturnStationResale(
   });
 
   return { refund: updatedRef, paidBalanceFen: balanceFen };
+}
+
+export async function releaseAftersaleHold(
+  db: DbAdapter,
+  params: { packageId: string; adminUserId: string; reason?: string; nowUtcMs?: number },
+): Promise<OrderPackageDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+  const upd = await db.atomicUpdate<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    pkg._id,
+    (cur) => cur.version === pkg.version,
+    (cur) => ({
+      ...cur,
+      aftersaleState: undefined,
+      aftersaleOrderIds: undefined,
+      aftersaleRequestedAt: undefined,
+      aftersaleNote: params.reason?.trim() || `已由 ${params.adminUserId} 解除售后冻结`,
+      version: cur.version + 1,
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突，请刷新重试");
+  return upd.doc;
+}
+
+export async function confirmDouyinPickupCancelled(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    outcome: "cancelled" | "already_picked_up" | "cancel_failed";
+    adminUserId: string;
+    reason?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{ package: OrderPackageDoc; outcome: "cancelled" | "already_picked_up" | "cancel_failed" }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+
+  if (params.outcome === "cancel_failed") {
+    const upd = await db.atomicUpdate<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES,
+      pkg._id,
+      (cur) => cur.version === pkg.version,
+      (cur) => ({
+        ...cur,
+        aftersaleState: "cancel_pickup_pending",
+        aftersaleNote: params.reason?.trim() || "自动取消抖店寄件单失败，请运营手动去抖店取消并提醒织女勿交快递员",
+        version: cur.version + 1,
+        updatedAt: now,
+      }),
+    );
+    if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突");
+    return { package: upd.doc, outcome: "cancel_failed" };
+  }
+
+  if (params.outcome === "already_picked_up") {
+    const updated = await db.transaction(async (tx) => {
+      const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+      if (!fresh) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+      if (fresh.status !== "ready_to_ship" && fresh.status !== "shipped") {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹已流转至 ${fresh.status}，无法升格在途拦截`);
+      }
+      if (fresh.status === "shipped" && fresh.aftersaleState === "in_transit_intercept") {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "该包裹已升格为在途拦截");
+      }
+      const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
+      if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, "in_transit")) {
+        await transitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, "in_transit", { pickedUpAt: sh.pickedUpAt ?? now }, now);
+      }
+      const patch = {
+        aftersaleState: "in_transit_intercept" as const,
+        aftersaleRequestedAt: fresh.aftersaleRequestedAt ?? now,
+        aftersaleNote: params.reason?.trim() || "取消寄件时发现快递已揽收，已自动升格为在途拦截",
+        shippedAt: fresh.shippedAt ?? now,
+      };
+      if (fresh.status === "ready_to_ship") {
+        return mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "shipped", patch, now, "包裹状态竞争冲突");
+      }
+      const upd = await tx.atomicUpdate<OrderPackageDoc>(
+        COLLECTIONS.ORDER_PACKAGES,
+        fresh._id,
+        (cur) => cur.version === fresh.version,
+        (cur) => ({ ...cur, ...patch, version: cur.version + 1, updatedAt: now }),
+      );
+      if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突");
+      return upd.doc;
+    });
+    return { package: updated, outcome: "already_picked_up" };
+  }
+
+  // outcome === "cancelled": cancel local shipment + sticker, transition to cancelled_made, register weaverStock
+  const orderMap = pkg.orderIds.length > 0
+    ? await getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds)
+    : new Map<string, OrderDoc>();
+  const updated = await db.transaction(async (tx) => {
+    const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!fresh) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+    if (fresh.status !== "ready_to_ship") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态已变为 ${fresh.status}，无法重复确认取消寄件`);
+    }
+    const moved = await mustTransitionDoc(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      fresh,
+      "cancelled_made",
+      {
+        queueSeq: undefined,
+        stallPromptedAt: undefined,
+        aftersaleState: "resolved",
+        aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，成品已转入织女现货余货池",
+      },
+      now,
+      "包裹状态竞争冲突",
+    );
+    await cancelPackageShipmentAndStickerTx(tx, fresh, now);
+    if (fresh.assignedWeaverId) await registerCancelledPackageToWeaverStock(tx, moved, now);
+    await markOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
+    return moved;
+  });
+  if (pkg.assignedWeaverId) await compactWeaverQueue(db, pkg.assignedWeaverId, now);
+  return { package: updated, outcome: "cancelled" };
+}
+
+/**
+ * Resolves an in-transit intercepted package (`shipped`):
+ * - `return_to_weaver_stock`: intercepted back to weaver home -> `cancelled_made` + `weaverStock` (100% craft fee on next match), platform pays intercept fee.
+ * - `return_to_station`: routed to platform return station -> delegates to `recordDouyinReturnAtStation` (50% advance + 50% resale balance).
+ * - `failed_to_signed_return`: interception failed & buyer signed -> transitions to `signed` with `aftersaleState: "signed_return_pending"` (7d settlement stays frozen).
+ */
+export async function resolveInTransitReturn(
+  db: DbAdapter,
+  params: {
+    packageId: string;
+    outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return";
+    adminUserId: string;
+    interceptFeeFen?: number;
+    returnTrackingNo?: string;
+    advanceRatioBp?: number;
+    advanceFen?: number;
+    reason?: string;
+    nowUtcMs?: number;
+  },
+): Promise<{
+  outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return";
+  packageId: string;
+  packageStatus: OrderPackageDoc["status"];
+  refund?: RefundDoc;
+  interceptFeeFen?: Fen;
+}> {
+  const now = params.nowUtcMs ?? Date.now();
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+  if (pkg.status !== "shipped") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅在途包裹 (shipped) 可执行在途拦截收口，当前为 ${pkg.status}`);
+  }
+
+  if (params.outcome === "return_to_station") {
+    const res = await recordDouyinReturnAtStation(db, {
+      packageId: pkg._id,
+      adminUserId: params.adminUserId,
+      advanceRatioBp: params.advanceRatioBp,
+      advanceFen: params.advanceFen,
+      reason: params.reason?.trim() || "在途拦截改退平台退货站点，先付部分工价待重售补尾款",
+      nowUtcMs: now,
+    });
+    return { outcome: "return_to_station", packageId: pkg._id, packageStatus: "returned", refund: res.refund };
+  }
+
+  const cleanRetTrack = params.returnTrackingNo?.trim() || undefined;
+  if (params.outcome === "failed_to_signed_return") {
+    const moved = await db.transaction(async (tx) => {
+      const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+      if (!fresh) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+      if (fresh.status !== "shipped") {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态已变为 ${fresh.status}，无法转签收退货`);
+      }
+      const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
+      if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, "signed")) {
+        await transitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, "signed", undefined, now);
+      }
+      return mustTransitionDoc(
+        tx,
+        COLLECTIONS.ORDER_PACKAGES,
+        fresh,
+        "signed",
+        {
+          signedAt: fresh.signedAt ?? now,
+          settleEligibleAt: (fresh.signedAt ?? now) + 7 * DAY_MS,
+          aftersaleState: "signed_return_pending",
+          ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}),
+          aftersaleNote: params.reason?.trim() || "在途拦截未成功已被买家签收，已转入签收 7 天退货跟进（7 天结算已冻结）",
+        },
+        now,
+        "包裹状态竞争冲突",
+      );
+    });
+    return { outcome: "failed_to_signed_return", packageId: moved._id, packageStatus: moved.status };
+  }
+
+  // outcome === "return_to_weaver_stock"
+  const interceptFeeFen = params.interceptFeeFen !== undefined ? asNonNegativeFen(params.interceptFeeFen) : ZERO_FEN;
+  const primaryOrderId = pkg.orderIds[0] ?? pkg._id;
+  const [priorRefs, orderMap] = await Promise.all([
+    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { orderId: primaryOrderId }),
+    pkg.orderIds.length > 0 ? getManyByIds<OrderDoc>(db, COLLECTIONS.ORDERS, pkg.orderIds) : Promise.resolve(new Map<string, OrderDoc>()),
+  ]);
+  const totalOrderPaidFen = sumOrdersPaidFen(pkg.orderIds, orderMap);
+  const { craftTotal } = sumPackageCraftAndYarn(pkg);
+  const rId = refundId(primaryOrderId, priorRefs.length + 1);
+  const refDoc: RefundDoc = {
+    _id: rId,
+    orderId: primaryOrderId,
+    packageId: pkg._id,
+    channel: pkg.channel,
+    trigger: "in_transit_intercept",
+    autoApproved: false,
+    amountFen: totalOrderPaidFen > 0 ? totalOrderPaidFen : craftTotal,
+    weaverCraftPolicy: "keep_as_stock",
+    status: "succeeded",
+    operatorId: params.adminUserId,
+    reason: params.reason?.trim() || "在途拦截原路退回织女家，成品转入现货余货池",
+    version: 1,
+    createdAt: now,
+    completedAt: now,
+  };
+
+  await db.transaction(async (tx) => {
+    const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!fresh) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${pkg._id}`);
+    if (fresh.status !== "shipped") {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态已变为 ${fresh.status}，无法重复执行在途拦截收口`);
+    }
+    const moved = await mustTransitionDoc(
+      tx,
+      COLLECTIONS.ORDER_PACKAGES,
+      fresh,
+      "cancelled_made",
+      {
+        queueSeq: undefined,
+        stallPromptedAt: undefined,
+        aftersaleState: "resolved",
+        ...(cleanRetTrack ? { aftersaleReturnTrackingNo: cleanRetTrack } : {}),
+        ...(interceptFeeFen > 0 ? { aftersaleInterceptFeeFen: interceptFeeFen } : {}),
+        aftersaleNote: refDoc.reason,
+      },
+      now,
+      "包裹状态竞争冲突",
+    );
+    const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
+    if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, "cancelled")) {
+      await transitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, "cancelled", undefined, now);
+    }
+    if (fresh.assignedWeaverId) await registerCancelledPackageToWeaverStock(tx, moved, now);
+    await markOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
+    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `在途拦截退单记录已存在：${rId}`);
+    }
+    if (interceptFeeFen > 0) {
+      await postLedgerPair(tx, {
+        _id: `intercept_fee:${pkg._id}`,
+        eventType: "ship_fee",
+        bizId: pkg._id,
+        legalEntityId: pkg.legalEntityId,
+        debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM,
+        creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH,
+        amountFen: interceptFeeFen,
+        memo: `在途包裹拦截退回运费 ${pkg._id}`,
+        createdAt: now,
+      });
+    }
+  });
+  return { outcome: "return_to_weaver_stock", packageId: pkg._id, packageStatus: "cancelled_made", refund: refDoc, interceptFeeFen };
+}
+
+export async function updateAftersaleReturnTracking(
+  db: DbAdapter,
+  params: { packageId: string; returnTrackingNo: string; note?: string; nowUtcMs?: number },
+): Promise<OrderPackageDoc> {
+  const now = params.nowUtcMs ?? Date.now();
+  const cleanTrack = params.returnTrackingNo.trim();
+  if (!cleanTrack) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退货物流单号不能为空");
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+  if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+  const upd = await db.atomicUpdate<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    pkg._id,
+    (cur) => cur.version === pkg.version,
+    (cur) => ({
+      ...cur,
+      aftersaleReturnTrackingNo: cleanTrack,
+      ...(params.note?.trim() ? { aftersaleNote: params.note.trim() } : {}),
+      version: cur.version + 1,
+      updatedAt: now,
+    }),
+  );
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态竞争冲突");
+  return upd.doc;
 }
 
 /** Records courier loss on any shipped package: immediately pays weaver 100% craft + yarn, opens pending courier claim. */

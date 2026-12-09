@@ -627,9 +627,9 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
     assert.ok(triggers.has(name), `Missing trigger ${name}`);
   }
 
-  // 3. All 116 REGISTERED_CLOUD_ACTIONS dispatch without Unknown action, horizonDays bound, and raw DB error sanitization
+  // 3. All 121 REGISTERED_CLOUD_ACTIONS dispatch without Unknown action, horizonDays bound, and raw DB error sanitization
   const h = createHarness();
-  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 116);
+  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 121);
   for (const action of REGISTERED_CLOUD_ACTIONS) {
     const res = await h.call(action, {}, { invocationSource: "http_gateway" });
     if (!res.ok) assert.equal(res.code === ERROR_CODES.NOT_FOUND && /Unknown cloud action/i.test(res.message), false, `Action ${action} fell through`);

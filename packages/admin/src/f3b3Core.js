@@ -337,6 +337,8 @@ export const STATE = {
   pickupChoices: new Map(),
 
   // CS desk state
+  csViewMode: "tickets",
+  aftersaleFilter: "all",
   csFilter: "all",
   csSelectedId: "",
   csDraft: "",
@@ -604,6 +606,96 @@ function collectReviewPhotoObjects(r) {
 export function buildInboxTasksFromOverview(ov) {
   if (!ov) return [];
   const tasks = [];
+
+  for (const c of ov.aftersaleCases || []) {
+    const extTxt = (c.externalOrderIds || []).slice(0, 2).join(" / ") || c.packageId;
+    const contactLine = [
+      c.trackingNo ? `单号 ${c.trackingNo}` : "",
+      c.courierName ? `快递员 ${c.courierName}` : "",
+      c.courierPhone || "",
+      c.stationPhone ? `网点 ${c.stationPhone}` : "",
+    ].filter(Boolean).join(" · ");
+    const stateSpec = {
+      pending_review: {
+        urgency: "高 · 待审退单冻结",
+        badgeClass: "b-warn",
+        kicker: "待审冻结",
+        title: `待审售后 ${extTxt} · ${c.skuSummary || c.packageId}`,
+        sub: `包裹当前 ${c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
+        addrLabel: "无敏飞鸽挽留/进度举证话术",
+        addrSmartText: c.safeProofText || `订单 ${extTxt} 正在手工制作中`,
+        primaryLabel: "确认已退单（按阶段止损）",
+        secondaryLabel: "买家已撤回 / 解除冻结",
+        hasStationReturnBtn: false,
+      },
+      cancel_pickup_pending: {
+        urgency: "高 · 待撤在线寄件",
+        badgeClass: "b-err",
+        kicker: "待撤快递",
+        title: `撤回预约寄件 ${extTxt} · ${c.skuSummary || c.packageId}`,
+        sub: `助手会自动前往抖店「已寄件」取消寄件；如已手动取消或确认未揽收，可直接点确认转余货。${c.aftersaleNote ? `备注：${c.aftersaleNote}` : ""}`,
+        addrLabel: "在线寄件单号与网点信息",
+        addrSmartText: contactLine || c.packageId,
+        primaryLabel: "确认已取消寄件（转余货）",
+        secondaryLabel: "已被揽收 → 升格在途拦截",
+        hasStationReturnBtn: false,
+      },
+      in_transit_intercept: {
+        urgency: "高 · 在途拦截止损",
+        badgeClass: "b-err",
+        kicker: "在途拦截",
+        title: `在途快递拦截 ${extTxt} · ${c.skuSummary || c.packageId}`,
+        sub: `7 天自动结算已立即冻结。请联系快递网点拦截原路退回织女家或改退平台站点，避免人财两空。${c.aftersaleNote ? `备注：${c.aftersaleNote}` : ""}`,
+        addrLabel: "在途运单号与快递联系方式",
+        addrSmartText: contactLine || c.packageId,
+        primaryLabel: "拦截退回织女余货（100%保留）",
+        secondaryLabel: "拦截失败 → 转签收退货",
+        hasStationReturnBtn: true,
+      },
+      signed_return_pending: {
+        urgency: "中 · 签收7天退货",
+        badgeClass: "b-warn",
+        kicker: "签收退货",
+        title: `签收退货跟进 ${extTxt} · ${c.skuSummary || c.packageId}`,
+        sub: `7 天自动结算已冻结。请等待买家寄回平台退货站点，验收到站后一键发 50% 预付工价并入库重售。${c.aftersaleNote ? `备注：${c.aftersaleNote}` : ""}`,
+        addrLabel: "退回物流单号 / 原运单信息",
+        addrSmartText: [c.aftersaleReturnTrackingNo ? `退回单号 ${c.aftersaleReturnTrackingNo}` : "", contactLine].filter(Boolean).join(" · ") || c.packageId,
+        primaryLabel: "退货已到站（先付 50% 工价）",
+        secondaryLabel: "稍后处理",
+        hasStationReturnBtn: false,
+      },
+    }[c.aftersaleState];
+    if (!stateSpec) continue;
+    tasks.push({
+      id: `as:${c.packageId}`,
+      kind: "aftersale",
+      cat: "urgent",
+      ...stateSpec,
+      batchable: false,
+      done: false,
+      doneText: "",
+      raw: c,
+    });
+  }
+
+  for (const rf of ov.pendingRefunds || []) {
+    tasks.push({
+      id: `mprf:${rf._id}`,
+      kind: "mp_refund",
+      cat: "urgent",
+      urgency: "高 · 小程序退款",
+      badgeClass: "b-err",
+      kicker: "小程序退款",
+      title: `退款申请 ${rf._id} · ¥${fenToYuan(rf.amountFen || 0)}`,
+      sub: `订单 ${rf.orderId} · 包裹 ${rf.packageId} · 触发原因：${rf.trigger} · ${rf.reason || "买家发起退款申请"}`,
+      primaryLabel: "同意退款并执行打款",
+      secondaryLabel: "驳回退款申请",
+      batchable: false,
+      done: false,
+      doneText: "",
+      raw: rf,
+    });
+  }
 
   for (const r of ov.escalatedReviews || []) {
     const skuText = [r.skuCode, r.skuName].filter(Boolean).join(" · ") || r.targetId || r._id;

@@ -1153,3 +1153,164 @@ test("Wave-2 P1 regression: upsertWeaverProfileService preserves live stock rese
   assert.equal(cat1.products.length, cat2.products.length);
   assert.equal(cat1.products.some((p) => p.skuCode === "TZ-W2-01"), true);
 });
+
+test("5-stage Aftersale & Return Closed Loop: pending_review freeze/unfreeze, pickup cancel/escalate, in-transit 3-way resolution, signed 7d freeze, and ledger parity", async () => {
+  const h = createHarness();
+  const callAdm = <T = Record<string, unknown>>(action: string, payload: Record<string, unknown> = {}, now = T0) =>
+    h.admin<T>(action, payload, now);
+
+  await h.db.insert(COLLECTIONS.YARN_CATALOG, mkYarn("YARN-AF-01", { unitCostFen: asFen(400) }));
+  await h.db.insert(COLLECTIONS.STYLES, mkStyle("SKU-AF-01", { patternId: "pat_af_01", standardMin: 60, craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400) }));
+  await h.db.insert(COLLECTIONS.USERS, mkWeaver("usr_w_af1", { weaverNo: "ZJ26701", pool: "live", doudianAddrSyncState: "synced", dailyCapacityMin: 360 }));
+  await h.db.insert(COLLECTIONS.ADDRESSES, mkAddr("addr_w_af1", "usr_w_af1", "weaver_send", { province: "浙江省", city: "杭州市" }));
+  await h.db.insert(COLLECTIONS.LEDGER_ACCOUNTS, {
+    _id: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH,
+    name: "对公银行户",
+    category: "asset",
+    balanceFen: asFen(500_000),
+    updatedAt: T0,
+  });
+
+  // Stage 1: pending_review freezes dispatch & shipping queue, then closedRefundExternalIds auto-unfreezes
+  const imp1 = await callAdm<{ createdPackages: number; pendingReviewHeld: number; autoUnfrozenCount: number }>("admin.commitDouyinCsv", {
+    orderRows: [{
+      externalOrderId: "DY_AF_PEND_01", skuCode: "SKU-AF-01", qty: 1, paidFen: 5800,
+      province: "浙江省", city: "杭州市", maskedName: "陈*", maskedPhone: "138****7001",
+    }],
+    refundRows: [{ externalOrderId: "DY_AF_PEND_01", stage: "pending_review", reason: "买家申请退款待审" }],
+    dispatchableAtMs: T0 - 1000,
+  });
+  assert.equal(imp1.createdPackages, 1);
+  assert.equal(imp1.pendingReviewHeld, 1);
+  const pendPkgs = await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p.externalOrderIds.includes("DY_AF_PEND_01"));
+  assert.equal(pendPkgs[0]?.aftersaleState, "pending_review");
+
+  // Dispatch tick must NOT promote or dispatch a pending_review package
+  const tickFrozen = await h.call("cron.dispatchTick", {}, { invocationSource: "internal", nowUtcMs: T0 + 1000 });
+  assert.equal(tickFrozen.ok, true);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pendPkgs[0]!._id))?.status, "confirming");
+
+  // Buyer withdraws aftersale -> closedRefundExternalIds auto-unfreezes
+  const impUnfreeze = await callAdm<{ autoUnfrozenCount: number }>("admin.commitDouyinCsv", {
+    orderRows: [],
+    refundRows: [],
+    closedRefundExternalIds: ["DY_AF_PEND_01"],
+    confirmZeroRefundsToday: true,
+  });
+  assert.equal(impUnfreeze.autoUnfrozenCount, 1);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pendPkgs[0]!._id))?.aftersaleState, undefined);
+
+  // Stage 2: ready_to_ship + pickup_scheduled -> confirmed refund marks cancel_pickup_pending & excludes from dispatch queue
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_af_pk1", { channel: "douyin_online", externalOrderId: "DY_AF_PK_01", status: "paid", totalPaidFen: asFen(5800) }));
+  await h.db.insert(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: "douyin_online:DY_AF_PK_01", orderId: "ord_af_pk1", packageId: "pkg_af_pk1", createdAt: T0 });
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_af_pk1", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_af_pk1"], externalOrderIds: ["DY_AF_PK_01"],
+    assignedWeaverId: "usr_w_af1", status: "ready_to_ship",
+    itemsSnapshot: [{ skuCode: "SKU-AF-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-AF-01", consumedG: 15 }], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+  }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_af_pk1", { status: "pickup_scheduled", trackingNo: "ZT_AF_PK_01", courierName: "张师傅", courierPhone: "13800001111" }));
+
+  const impPk = await callAdm<{ cancelPickupPendingPackageIds: string[] }>("admin.commitDouyinCsv", {
+    orderRows: [],
+    refundRows: [{ externalOrderId: "DY_AF_PK_01", stage: "confirmed", reason: "已同意退款" }],
+  });
+  assert.deepEqual(impPk.cancelPickupPendingPackageIds, ["pkg_af_pk1"]);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_pk1"))?.aftersaleState, "cancel_pickup_pending");
+
+  // Overview exposes enriched aftersaleCases
+  const ov1 = await callAdm<{ aftersaleCases: Array<{ packageId: string; aftersaleState: string; trackingNo?: string; courierPhone?: string }> }>("admin.overview", {});
+  const pkCase = ov1.aftersaleCases.find((c) => c.packageId === "pkg_af_pk1");
+  assert.equal(pkCase?.aftersaleState, "cancel_pickup_pending");
+  assert.equal(pkCase?.trackingNo, "ZT_AF_PK_01");
+  assert.equal(pkCase?.courierPhone, "13800001111");
+
+  // Confirm pickup cancelled -> cancelled_made + weaverStock + shipment cancelled
+  const cancelRes = await callAdm<{ outcome: string; package: OrderPackageDoc }>("admin.confirmDouyinPickupCancelled", {
+    packageId: "pkg_af_pk1", outcome: "cancelled",
+  });
+  assert.equal(cancelRes.outcome, "cancelled");
+  assert.equal(cancelRes.package.status, "cancelled_made");
+  assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_pkg_af_pk1"))?.status, "cancelled");
+  const stockAfterCancel = await h.db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (s) => s.weaverId === "usr_w_af1" && s.skuCode === "SKU-AF-01");
+  assert.equal(stockAfterCancel[0]?.availableQty, 1);
+
+  // Stage 3: cancel_pickup_pending -> already_picked_up escalates to shipped + in_transit_intercept -> resolve return_to_weaver_stock + intercept fee ledger
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_af_tr1", { channel: "douyin_online", externalOrderId: "DY_AF_TR_01", status: "paid", totalPaidFen: asFen(5800) }));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_af_tr1", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_af_tr1"], externalOrderIds: ["DY_AF_TR_01"],
+    assignedWeaverId: "usr_w_af1", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending",
+    itemsSnapshot: [{ skuCode: "SKU-AF-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-AF-01", consumedG: 15 }], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+  }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_af_tr1", { status: "pickup_scheduled", trackingNo: "ZT_AF_TR_01" }));
+
+  const escRes = await callAdm<{ outcome: string; package: OrderPackageDoc }>("admin.confirmDouyinPickupCancelled", {
+    packageId: "pkg_af_tr1", outcome: "already_picked_up",
+  });
+  assert.equal(escRes.outcome, "already_picked_up");
+  assert.equal(escRes.package.status, "shipped");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_tr1"))?.aftersaleState, "in_transit_intercept");
+
+  const trWeaverRes = await callAdm<{ outcome: string; packageStatus: string; interceptFeeFen?: number }>("admin.resolveInTransitReturn", {
+    packageId: "pkg_af_tr1", outcome: "return_to_weaver_stock", interceptFeeFen: 800, returnTrackingNo: "ZT_RET_01",
+  });
+  assert.equal(trWeaverRes.outcome, "return_to_weaver_stock");
+  assert.equal(trWeaverRes.packageStatus, "cancelled_made");
+  assert.equal(trWeaverRes.interceptFeeFen, 800);
+  const interceptLedger = await h.db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, "intercept_fee:pkg_af_tr1");
+  assert.ok(interceptLedger);
+  assert.equal(interceptLedger?.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM)?.debitFen, 800);
+  const stockAfterTr = await h.db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (s) => s.weaverId === "usr_w_af1" && s.skuCode === "SKU-AF-01");
+  assert.equal(stockAfterTr[0]?.availableQty, 2);
+
+  // Stage 4a: in_transit_intercept -> return_to_station pays 50% advance + marks returned
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_af_st1", { channel: "douyin_online", externalOrderId: "DY_AF_ST_01", status: "paid", totalPaidFen: asFen(5800) }));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_af_st1", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_af_st1"], externalOrderIds: ["DY_AF_ST_01"],
+    assignedWeaverId: "usr_w_af1", status: "shipped", aftersaleState: "in_transit_intercept",
+    itemsSnapshot: [{ skuCode: "SKU-AF-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-AF-01", consumedG: 15 }], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+  }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_af_st1", { status: "in_transit", trackingNo: "ZT_AF_ST_01" }));
+
+  const trStationRes = await callAdm<{ outcome: string; packageStatus: string }>("admin.resolveInTransitReturn", {
+    packageId: "pkg_af_st1", outcome: "return_to_station",
+  });
+  assert.equal(trStationRes.outcome, "return_to_station");
+  assert.equal(trStationRes.packageStatus, "returned");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_st1"))?.aftersaleState, "resolved");
+  const recStation = await reconcileWeaverAccount(h.db, "usr_w_af1");
+  assert.equal(recStation.ok, true);
+  assert.equal(recStation.computed.payableBalanceFen, 1400); // 50% of 2800
+
+  // Stage 4b & 5: in_transit_intercept -> failed_to_signed_return freezes 7d auto-settlement until explicitly resolved
+  await h.db.insert(COLLECTIONS.ORDERS, mkOrder("ord_af_sg1", { channel: "douyin_online", externalOrderId: "DY_AF_SG_01", status: "paid", totalPaidFen: asFen(5800) }));
+  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_af_sg1", {
+    channel: "douyin_online", poolTarget: "live", orderIds: ["ord_af_sg1"], externalOrderIds: ["DY_AF_SG_01"],
+    assignedWeaverId: "usr_w_af1", status: "shipped", aftersaleState: "in_transit_intercept",
+    itemsSnapshot: [{ skuCode: "SKU-AF-01", qty: 1, standardMin: 60, yarnBomSnapshot: [{ yarnCode: "YARN-AF-01", consumedG: 15 }], materialCostFen: asFen(300), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
+  }));
+  await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_af_sg1", { status: "in_transit", trackingNo: "ZT_AF_SG_01" }));
+
+  const failToSigned = await callAdm<{ outcome: string; packageStatus: string }>("admin.resolveInTransitReturn", {
+    packageId: "pkg_af_sg1", outcome: "failed_to_signed_return", returnTrackingNo: "SF_BUYER_RET_99",
+  });
+  assert.equal(failToSigned.outcome, "failed_to_signed_return");
+  assert.equal(failToSigned.packageStatus, "signed");
+  const signedFrozenPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_sg1");
+  assert.equal(signedFrozenPkg?.aftersaleState, "signed_return_pending");
+  assert.equal(signedFrozenPkg?.aftersaleReturnTrackingNo, "SF_BUYER_RET_99");
+
+  // Even 10 days past settleEligibleAt, 7-day auto-settlement MUST stay frozen!
+  const settleFrozen = await sweepSettleEligiblePackages(h.db, T0 + 15 * DAY_MS);
+  assert.equal(settleFrozen.settledReadyCount, 0);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_sg1"))?.status, "signed");
+
+  // Update return tracking and release hold -> now 7-day settlement proceeds
+  const updatedTrack = await callAdm<OrderPackageDoc>("admin.updateAftersaleReturnTracking", {
+    packageId: "pkg_af_sg1", returnTrackingNo: "SF_BUYER_RET_100",
+  });
+  assert.equal(updatedTrack.aftersaleReturnTrackingNo, "SF_BUYER_RET_100");
+  await callAdm("admin.releaseAftersaleHold", { packageId: "pkg_af_sg1", reason: "买家取消退货确认收货" });
+  const settleAfterRelease = await sweepSettleEligiblePackages(h.db, T0 + 15 * DAY_MS);
+  assert.equal(settleAfterRelease.settledReadyCount, 1);
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_sg1"))?.status, "settled_ready");
+});

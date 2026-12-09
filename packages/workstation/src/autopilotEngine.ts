@@ -413,6 +413,48 @@ export class WorkstationAutopilotEngine {
           });
         }
       }
+      // Auto-cancel any confirmed refund whose Doudian courier booking is still `pickup_scheduled` (un-picked-up)
+      if (this.cloud && this.config.channelDriver === "ego_cdp") {
+        try {
+          const ov = await this.cloud.invoke<{
+            aftersaleCases?: Array<{
+              packageId: string;
+              aftersaleState: string;
+              externalOrderIds?: string[];
+              trackingNo?: string;
+            }>;
+          }>("admin.overview", {});
+          const pendingCancels = (ov?.aftersaleCases ?? []).filter((c) => c.aftersaleState === "cancel_pickup_pending");
+          for (const item of pendingCancels) {
+            const primaryOrderId = item.externalOrderIds?.[0] ?? "";
+            if (!primaryOrderId) continue;
+            const cRes = await this.egoDriver.cancelScheduledPickup({
+              externalOrderId: primaryOrderId,
+              trackingNo: item.trackingNo,
+            });
+            await this.cloud.invoke("admin.confirmDouyinPickupCancelled", {
+              packageId: item.packageId,
+              outcome: cRes.outcome,
+              reason: cRes.detail,
+            });
+            if (cRes.outcome === "cancelled") {
+              this.log("ok", `已自动取消抖店未揽收寄件单 ${primaryOrderId}（包裹 ${item.packageId} 已转织女余货）`);
+            } else {
+              this.pushException({
+                kind: "making_refund_alert",
+                severity: "critical",
+                title: cRes.outcome === "already_picked_up"
+                  ? `退单 ${primaryOrderId} 已被揽收，已升格在途拦截`
+                  : `退单 ${primaryOrderId} 自动取消寄件失败`,
+                detail: cRes.detail,
+                externalOrderId: primaryOrderId,
+              });
+            }
+          }
+        } catch {
+          // Non-fatal: pending cases remain visible in Admin Inbox
+        }
+      }
       this.log(
         "ok",
         `订单售后同步完成：订单 ${res.ordersCount}，有效售后 ${res.aftersalesCount}，高危制作中退单 ${res.highRiskMakingRefunds.length}`,

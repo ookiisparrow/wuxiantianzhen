@@ -1177,7 +1177,10 @@ export async function sweepSettleEligiblePackages(
   const failedPackages: Array<{ packageId: string; error: string }> = [];
 
   for (const pkg of eligible) {
-    if (openRefundPkgIds.has(pkg._id)) { skippedOpenRefundCount++; continue; }
+    if (openRefundPkgIds.has(pkg._id) || (pkg.aftersaleState && pkg.aftersaleState !== "resolved")) {
+      skippedOpenRefundCount++;
+      continue;
+    }
     const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
     const shipDoc = shipMap.get(shipmentId(pkg._id));
     const selfShipReimb = shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN;

@@ -110,6 +110,7 @@ export async function dispatchPoolTick(
     { orderBy: { field: "dispatchableAt", direction: "asc" }, limit: maxWaiting },
   );
   await runBounded(confirming, BATCH_CONCURRENCY, async (pkg) => {
+    if (pkg.aftersaleState && pkg.aftersaleState !== "resolved") return;
     if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", undefined, now)).moved) promotedConfirming++;
   });
 
@@ -126,6 +127,7 @@ export async function dispatchPoolTick(
   const exhausted: OrderPackageDoc[] = [];
   const dispatchable: OrderPackageDoc[] = [];
   for (const pkg of waiting) {
+    if (pkg.aftersaleState && pkg.aftersaleState !== "resolved") continue;
     (pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0) >= maxAttempts ? exhausted : dispatchable).push(pkg);
   }
   await runBounded(exhausted, BATCH_CONCURRENCY, async (pkg) => {

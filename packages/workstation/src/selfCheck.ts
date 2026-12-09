@@ -4,6 +4,7 @@ import {
   type DoudianDispatchGroupItem,
 } from "@wxtz/shared";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
+import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import type { ParsedDoudianAddressBook } from "./jsonParsers.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 
@@ -290,8 +291,32 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     pushItem("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", "skipped", "OpenAPI 模式下由发件波次直调接口核对", t0);
   } else {
     const t0 = nowFn();
+    let healedBrowserNote = "";
     try {
-      const probe = await input.egoDriver.probeSessionAndAddressBook();
+      let probe: Awaited<ReturnType<DoudianEgoCdpDriver["probeSessionAndAddressBook"]>>;
+      try {
+        probe = await input.egoDriver.probeSessionAndAddressBook();
+      } catch (firstErr) {
+        if (!isBrowserNetworkHangError(firstErr)) throw firstErr;
+        const rec1 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
+        if (rec1?.recovered) {
+          try {
+            probe = await input.egoDriver.probeSessionAndAddressBook();
+            healedBrowserNote = rec1.detail;
+          } catch (secondErr) {
+            if (!isBrowserNetworkHangError(secondErr)) throw secondErr;
+            const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+            if (!rec2?.recovered) throw secondErr;
+            probe = await input.egoDriver.probeSessionAndAddressBook();
+            healedBrowserNote = rec2.detail;
+          }
+        } else {
+          const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+          if (!rec2?.recovered) throw firstErr;
+          probe = await input.egoDriver.probeSessionAndAddressBook();
+          healedBrowserNote = rec2.detail;
+        }
+      }
       if (probe.authRedirected) {
         pushItem("doudian_session", "L2", "抖店会话与风控状态", "fail", "抖店后台登录已失效", t0, {
           detail: `页面已跳至登录页：${probe.finalUrl}`,
@@ -304,13 +329,17 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       } else {
         doudianSessionOk = true;
         addressBook = probe.addressBook;
-        pushItem("doudian_session", "L2", "抖店会话与风控状态", "pass", "ego-browser 在线，抖店登录态有效且无滑块拦截", t0);
+        if (healedBrowserNote) {
+          pushItem("doudian_session", "L2", "抖店会话与风控状态", "healed", `已自动修复假死：${healedBrowserNote}`, t0);
+        } else {
+          pushItem("doudian_session", "L2", "抖店会话与风控状态", "pass", "ego-browser 在线，抖店登录态有效且无滑块拦截", t0);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       pushItem("doudian_session", "L2", "抖店会话与风控状态", "fail", "无法探测抖店会话或 ego-browser 异常", t0, {
         detail: msg.slice(0, 200),
-        hint: "确认本机已安装并登录 ego-browser，或检查工作站终端日志。",
+        hint: "自动恢复未成功，请手动重启 ego lite 浏览器或检查工作站日志。",
       });
     }
 

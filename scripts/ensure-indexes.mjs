@@ -62,6 +62,7 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_status_settleEligibleAt", ["status", "settleEligibleAt"]),
     idx("idx_channel_mergeKey_status", ["channel", "mergeKey", "status"]),
     idx("idx_channel_status_updatedAt", ["channel", "status", "-updatedAt"]),
+    idx("idx_aftersaleState_updatedAt", ["aftersaleState", "-updatedAt"], S),
     idx("idx_updatedAt", ["-updatedAt"]),
     idx("idx_orderIds", ["orderIds"]),
   ],

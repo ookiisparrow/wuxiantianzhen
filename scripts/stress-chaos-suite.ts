@@ -62,6 +62,7 @@ import {
   createWorkstationServer,
   evaluateJsonAddressDeleteLocks,
   mergeDoudianAddressBookResponses,
+  parseDoudianAftersaleListJson,
   parseDoudianShippingBillJson,
   type EgoBrowserTransport,
   type WorkstationCloudClient,
@@ -1121,6 +1122,349 @@ async function scenarioS9(): Promise<Record<string, unknown>> {
   };
 }
 
+// ============================================================================
+// S10: 5-Stage Aftersale Concurrency Storm (20x Races + 7d Freeze + Ledger Parity)
+// ============================================================================
+async function scenarioS10(): Promise<Record<string, unknown>> {
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const adminToken = makeAdminToken();
+  await makeBaseCatalog(db);
+
+  await db.insert(COLLECTIONS.LEDGER_ACCOUNTS, {
+    _id: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH,
+    name: "对公银行户",
+    category: "asset",
+    balanceFen: asFen(5_000_000),
+    updatedAt: T0,
+  });
+
+  const weaverIds: string[] = [];
+  for (let i = 1; i <= 10; i++) {
+    const wid = `usr_w_s10_${i}`;
+    weaverIds.push(wid);
+    await db.insert(COLLECTIONS.USERS, makeWeaverDoc(wid, 3000 + i, { dailyCapacityMin: 480 }));
+  }
+
+  const callAdmin = (action: string, payload: Record<string, unknown>, nowUtcMs = T0) =>
+    dispatchCloudAction({ db, ports, adminToken, adminJwtSecret: SECRET, nowUtcMs }, action, payload);
+  const callCron = (action: string, nowUtcMs = T0) =>
+    dispatchCloudAction({ db, ports, invocationSource: "internal", adminJwtSecret: SECRET, nowUtcMs }, action, {});
+
+  // 1) 10 pending_review orders + 10 clean orders + 5x concurrent dispatchTick race
+  const orderRows = Array.from({ length: 20 }, (_, idx) => ({
+    externalOrderId: `DY_S10_ORD_${String(idx + 1).padStart(2, "0")}`,
+    skuCode: "SKU-HOT-01",
+    qty: 1,
+    paidFen: 5800,
+    province: "浙江省",
+    city: "杭州市",
+    maskedName: `客${idx + 1}*`,
+    maskedPhone: `138****${String(1000 + idx)}`,
+  }));
+  const pendingRefundRows = orderRows.slice(0, 10).map((r) => ({
+    externalOrderId: r.externalOrderId,
+    stage: "pending_review" as const,
+    reason: "压测待审退款",
+  }));
+
+  const imp = await callAdmin("admin.commitDouyinCsv", {
+    orderRows,
+    refundRows: pendingRefundRows,
+    dispatchableAtMs: T0 - 1000,
+  });
+  assert.equal(imp.ok, true, `S10 commitDouyinCsv failed: ${JSON.stringify(imp)}`);
+  assert.equal((imp.data as any).pendingReviewHeld, 10);
+
+  await Promise.all(Array.from({ length: 5 }, (_, i) => callCron("cron.dispatchTick", T0 + i * 100)));
+  const allCreatedPkgs = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true);
+  const frozenStillConfirming = allCreatedPkgs.filter((p) => p.aftersaleState === "pending_review" && p.status === "confirming");
+  const cleanDispatched = allCreatedPkgs.filter((p) => !p.aftersaleState && p.status === "offered");
+  assert.equal(frozenStillConfirming.length, 10, "All 10 pending_review packages must stay frozen");
+  assert.equal(cleanDispatched.length, 10, "All 10 clean packages must dispatch normally");
+
+  // 5x concurrent duplicate closedRefundExternalIds unfreeze storm
+  const closedIds = pendingRefundRows.map((r) => r.externalOrderId);
+  const unfreezeStorm = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      callAdmin("admin.commitDouyinCsv", {
+        orderRows: [],
+        refundRows: [],
+        closedRefundExternalIds: closedIds,
+        confirmZeroRefundsToday: true,
+      }, T0 + 2000),
+    ),
+  );
+  const totalUnfrozen = unfreezeStorm.reduce((s, r) => s + (r.ok ? Number((r.data as any)?.autoUnfrozenCount ?? 0) : 0), 0);
+  assert.equal(totalUnfrozen, 10, `Expected exactly 10 total unfreezes across 5x storm, got ${totalUnfrozen}`);
+
+  // 2) 20x concurrent confirmDouyinPickupCancelled CAS race (10 cancelled vs 10 already_picked_up)
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: "ord_s10_pk", channel: "douyin_online", externalOrderId: "DY_S10_PK_RACE",
+    skuCode: "SKU-HOT-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN,
+    status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0,
+  } as OrderDoc);
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_pk_race", {
+    orderIds: ["ord_s10_pk"], externalOrderIds: ["DY_S10_PK_RACE"],
+    assignedWeaverId: "usr_w_s10_1", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending",
+  }));
+  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+    _id: "ship_pkg_s10_pk_race", packageId: "pkg_s10_pk_race", fulfillMode: "douyin_online",
+    trackingNo: "ZT_S10_PK_RACE", status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0,
+  } as ShipmentDoc);
+
+  const pkRaceRes = await Promise.all([
+    ...Array.from({ length: 10 }, () => callAdmin("admin.confirmDouyinPickupCancelled", { packageId: "pkg_s10_pk_race", outcome: "cancelled" }, T0 + 3000)),
+    ...Array.from({ length: 10 }, () => callAdmin("admin.confirmDouyinPickupCancelled", { packageId: "pkg_s10_pk_race", outcome: "already_picked_up" }, T0 + 3000)),
+  ]);
+  const pkRaceWins = pkRaceRes.filter((r) => r.ok).length;
+  assert.equal(pkRaceWins, 1, `Expected exactly 1 winner in 20x pickup cancel race, got ${pkRaceWins}`);
+  const stockPkRace = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId("usr_w_s10_1", "SKU-HOT-01"));
+  const pkAfterRace = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_s10_pk_race");
+  if (pkAfterRace?.status === "cancelled_made") {
+    assert.equal(stockPkRace?.availableQty, 1, "Winner cancelled must add exactly 1 weaverStock");
+  }
+
+  // 3) 18x concurrent resolveInTransitReturn 3-way race (6 weaver_stock + 6 station + 6 failed_to_signed)
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: "ord_s10_tr", channel: "douyin_online", externalOrderId: "DY_S10_TR_RACE",
+    skuCode: "SKU-HOT-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN,
+    status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0,
+  } as OrderDoc);
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s10_tr_race", {
+    orderIds: ["ord_s10_tr"], externalOrderIds: ["DY_S10_TR_RACE"],
+    assignedWeaverId: "usr_w_s10_2", status: "shipped", aftersaleState: "in_transit_intercept",
+  }));
+  await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+    _id: "ship_pkg_s10_tr_race", packageId: "pkg_s10_tr_race", fulfillMode: "douyin_online",
+    trackingNo: "ZT_S10_TR_RACE", status: "in_transit", pickupRetryCount: 0, version: 1, updatedAt: T0,
+  } as ShipmentDoc);
+
+  const trRaceRes = await Promise.all([
+    ...Array.from({ length: 6 }, () => callAdmin("admin.resolveInTransitReturn", { packageId: "pkg_s10_tr_race", outcome: "return_to_weaver_stock", interceptFeeFen: 800 }, T0 + 4000)),
+    ...Array.from({ length: 6 }, () => callAdmin("admin.resolveInTransitReturn", { packageId: "pkg_s10_tr_race", outcome: "return_to_station" }, T0 + 4000)),
+    ...Array.from({ length: 6 }, () => callAdmin("admin.resolveInTransitReturn", { packageId: "pkg_s10_tr_race", outcome: "failed_to_signed_return" }, T0 + 4000)),
+  ]);
+  const trRaceWins = trRaceRes.filter((r) => r.ok).length;
+  assert.equal(trRaceWins, 1, `Expected exactly 1 winner in 18x in-transit 3-way race, got ${trRaceWins}`);
+
+  // 4) 50-package 7-day settlement freeze storm: 25 signed_return_pending vs 25 clean signed
+  for (let i = 1; i <= 50; i++) {
+    const wid = `usr_w_s10_${((i - 1) % 10) + 1}`;
+    const isFrozen = i <= 25;
+    await db.insert(COLLECTIONS.ORDERS, {
+      _id: `ord_s10_sg_${i}`, channel: "douyin_online", externalOrderId: `DY_S10_SG_${i}`,
+      skuCode: "SKU-HOT-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN,
+      status: "paid", paidAt: T0 - 10 * DAY_MS, createdAt: T0 - 10 * DAY_MS, updatedAt: T0 - 10 * DAY_MS,
+    } as OrderDoc);
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s10_sg_${i}`, {
+      orderIds: [`ord_s10_sg_${i}`],
+      externalOrderIds: [`DY_S10_SG_${i}`],
+      assignedWeaverId: wid,
+      status: "signed",
+      signedAt: T0 - 8 * DAY_MS,
+      settleEligibleAt: T0 - DAY_MS,
+      ...(isFrozen ? { aftersaleState: "signed_return_pending" as const } : {}),
+    }));
+  }
+  const settleRes = await callCron("cron.dailySettleAndReconcile", T0 + 5000);
+  assert.equal(settleRes.ok, true, `dailySettle failed: ${JSON.stringify(settleRes)}`);
+  const frozenAfterSettle = await db.find<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    (p) => p._id.startsWith("pkg_s10_sg_") && p.aftersaleState === "signed_return_pending",
+  );
+  const settledAfterSettle = await db.find<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    (p) => p._id.startsWith("pkg_s10_sg_") && p.status === "settled_ready",
+  );
+  assert.equal(frozenAfterSettle.every((p) => p.status === "signed"), true, "All 25 signed_return_pending must stay frozen");
+  assert.equal(settledAfterSettle.length, 25, "All 25 clean signed packages must settle");
+
+  // 5) 10x concurrent recordDouyinReturnAtStation on same signed_return_pending package -> exactly 1 wins
+  const stationRace = await Promise.all(
+    Array.from({ length: 10 }, () => callAdmin("admin.recordDouyinReturnAtStation", { packageId: "pkg_s10_sg_1" }, T0 + 6000)),
+  );
+  const stationRaceWins = stationRace.filter((r) => r.ok).length;
+  assert.equal(stationRaceWins, 1, `Expected exactly 1 winner in 10x return-at-station race, got ${stationRaceWins}`);
+
+  // 6) Overview performance with 24+ active aftersaleCases + full ledger reconciliation
+  const tOv = performance.now();
+  const ovRes = await callAdmin("admin.overview", {}, T0 + 7000);
+  const ovMs = Number((performance.now() - tOv).toFixed(2));
+  assert.equal(ovRes.ok, true);
+  const activeCases = ((ovRes.data as any)?.aftersaleCases ?? []).length;
+  assert.ok(activeCases >= 24, `Expected >=24 active aftersaleCases in overview, got ${activeCases}`);
+
+  const rec = await reconcileAllWeaverAccounts(db, weaverIds, { incremental: false, nowUtcMs: T0 + 8000 });
+  assert.equal(rec.ok, true, `Ledger mismatch in S10: ${JSON.stringify(rec.mismatches)}`);
+
+  return {
+    pendingReviewFrozen: frozenStillConfirming.length,
+    cleanDispatched: cleanDispatched.length,
+    unfreeze5xStormExact: totalUnfrozen,
+    pickupCancel20xRaceWinners: pkRaceWins,
+    inTransit18x3WayRaceWinners: trRaceWins,
+    signed7dFrozenHeld: frozenAfterSettle.length,
+    signed7dCleanSettled: settledAfterSettle.length,
+    returnStation10xRaceWinners: stationRaceWins,
+    overviewActiveCases: activeCases,
+    overviewMs: ovMs,
+    ledgerMismatches: rec.mismatches.length,
+  };
+}
+
+// ============================================================================
+// S11: Workstation Auto-Cancel Pickup Storm + Browser Hang Auto-Heal Under Load
+// ============================================================================
+async function scenarioS11(): Promise<Record<string, unknown>> {
+  // 1) Stress-parse 300 mixed aftersale JSON rows (100 pending_review + 100 confirmed + 100 closed)
+  const items = Array.from({ length: 300 }, (_, i) => {
+    const mod = i % 3;
+    return {
+      shop_order_id: `69581000${String(i).padStart(4, "0")}`,
+      aftersale_status_text: mod === 0 ? "待商家审核" : mod === 1 ? "退款成功" : "售后关闭",
+      reason_text: mod === 0 ? "协商中" : mod === 1 ? "已退货" : "买家撤销",
+      ...(mod === 1 ? { return_logistics_code: `SF8800${String(i).padStart(4, "0")}` } : {}),
+    };
+  });
+  const tParse = performance.now();
+  const parsed = parseDoudianAftersaleListJson({ data: { items } });
+  const parseMs = Number((performance.now() - tParse).toFixed(2));
+  assert.equal(parsed.rows.filter((r) => r.stage === "pending_review").length, 100);
+  assert.equal(parsed.rows.filter((r) => r.stage === "confirmed").length, 100);
+  assert.equal(parsed.closedOrderIds?.length, 100);
+
+  // 2) Auto-cancel pickup cruise on 10 mixed packages (5 cancelled, 3 already_picked_up, 2 cancel_failed)
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const adminToken = makeAdminToken();
+  await makeBaseCatalog(db);
+  await db.insert(COLLECTIONS.USERS, makeWeaverDoc("usr_w_s11", 3101));
+
+  for (let i = 1; i <= 10; i++) {
+    const extId = `DY_S11_CN_${String(i).padStart(2, "0")}`;
+    await db.insert(COLLECTIONS.ORDERS, {
+      _id: `ord_s11_${i}`, channel: "douyin_online", externalOrderId: extId,
+      skuCode: "SKU-HOT-01", qty: 1, totalPaidFen: asFen(5800), buyerShipFeeFen: ZERO_FEN,
+      status: "paid", paidAt: T0, createdAt: T0, updatedAt: T0,
+    } as OrderDoc);
+    await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg(`pkg_s11_${i}`, {
+      orderIds: [`ord_s11_${i}`], externalOrderIds: [extId],
+      assignedWeaverId: "usr_w_s11", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending",
+    }));
+    await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
+      _id: `ship_pkg_s11_${i}`, packageId: `pkg_s11_${i}`, fulfillMode: "douyin_online",
+      trackingNo: `ZT_S11_${i}`, status: "pickup_scheduled", pickupRetryCount: 0, version: 1, updatedAt: T0,
+    } as ShipmentDoc);
+  }
+
+  const cloudClient: WorkstationCloudClient = {
+    async invoke<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+      const res = await dispatchCloudAction(
+        { db, ports, adminToken, adminJwtSecret: SECRET, nowUtcMs: T0 },
+        action,
+        payload,
+      );
+      if (!res.ok) throw new Error(`${res.code}: ${res.message}`);
+      return res.data as T;
+    },
+  };
+
+  let recoverCount = 0;
+  let hangInjected = false;
+  const fakeTransport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      if (!hangInjected) {
+        hangInjected = true;
+        throw new Error(`page.goto: Timeout 35000ms exceeded. navigating to "${pageUrl}", had not committed`);
+      }
+      if (pageUrl.includes("address")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/address/list", status: 200, body: { data: { total: 1, list: [{ id: "a1", user_name: "D1-ZJ263101-林织3101" }] } } }],
+        };
+      }
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async recoverBrowserNetwork() {
+      recoverCount++;
+      return { recovered: true, stage: "network_service", detail: "模拟重建 NetworkService 成功" };
+    },
+    async executeCloneListing() { throw new Error("unused"); },
+    async executeStockDrawerUpdate() { throw new Error("unused"); },
+    async executeOnlinePostGroup() { throw new Error("unused"); },
+    async executeAddressModalPrefill() { throw new Error("unused"); },
+    async cancelOnlinePostPickup({ externalOrderId }) {
+      const idx = Number(externalOrderId.slice(-2));
+      if (idx <= 5) return { ok: true, outcome: "cancelled", detail: "已自动取消寄件" };
+      if (idx <= 8) return { ok: false, outcome: "already_picked_up", detail: "快递员已揽收" };
+      return { ok: false, outcome: "cancel_failed", detail: "取消按钮未找到" };
+    },
+  };
+
+  const ws = createWorkstationServer({ statePath: null, transport: fakeTransport, cloudClient });
+  await new Promise<void>((resolve) => ws.server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = ws.server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  try {
+    // Run self-check -> hits hang on first probe, auto-heals via recoverBrowserNetwork, marks L2 healed
+    const scRes = await fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+      body: JSON.stringify({ mode: "light", force: true, cloudAdminToken: adminToken }),
+    });
+    assert.equal(scRes.status, 200);
+    const scJson = (await scRes.json()) as { ok: boolean; data: { status: string; items: Array<{ id: string; status: string }> } };
+    assert.equal(scJson.data.status, "green");
+    assert.equal(scJson.data.items.find((x) => x.id === "doudian_session")?.status, "healed");
+    assert.equal(recoverCount, 1);
+
+    // 10x concurrent cached self-check burst -> 0 extra browser calls, all 200 OK
+    const tCache = performance.now();
+    const cachedBurst = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+          body: JSON.stringify({ mode: "light", force: false }),
+        }).then((r) => r.json() as Promise<{ ok: boolean; data: { fromCache: boolean } }>),
+      ),
+    );
+    const cacheBurstMs = Number((performance.now() - tCache).toFixed(2));
+    assert.equal(cachedBurst.every((b) => b.ok && b.data.fromCache), true);
+
+    // Run orders cruise -> processes all 10 cancel_pickup_pending packages
+    await ws.engine.runOrdersAndStockCruise({ pullOnly: true });
+    const pkgsAfter = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, (p) => p._id.startsWith("pkg_s11_"));
+    const cancelledMade = pkgsAfter.filter((p) => p.status === "cancelled_made").length;
+    const escalatedInTransit = pkgsAfter.filter((p) => p.status === "shipped" && p.aftersaleState === "in_transit_intercept").length;
+    const stillCancelPending = pkgsAfter.filter((p) => p.status === "ready_to_ship" && p.aftersaleState === "cancel_pickup_pending").length;
+    const stock = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId("usr_w_s11", "SKU-HOT-01"));
+    assert.equal(cancelledMade, 5);
+    assert.equal(escalatedInTransit, 3);
+    assert.equal(stillCancelPending, 2);
+    assert.equal(stock?.availableQty, 5);
+
+    return {
+      aftersale300ParseMs: parseMs,
+      browserHangAutoHealed: recoverCount === 1,
+      selfCheck10xCachedBurstMs: cacheBurstMs,
+      autoCancelSucceeded: cancelledMade,
+      autoCancelEscalatedToInTransit: escalatedInTransit,
+      autoCancelFailedKeptLoud: stillCancelPending,
+      weaverStockRestored: stock?.availableQty ?? 0,
+      exceptionCardsRaised: ws.engine.getSnapshot().exceptions.length,
+    };
+  } finally {
+    ws.closeTransport();
+    ws.wsHub.closeAll();
+    await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+  }
+}
+
 async function main() {
   const results: ScenarioResult[] = [];
   results.push(await runScenario("S1", "Flash-Sale Oversell + 20x CSV Storm + 20x Reviewer CAS Race", scenarioS1));
@@ -1132,6 +1476,8 @@ async function main() {
   results.push(await runScenario("S7", "Workstation 5-Lock Dispatch Adversarial + 300-Task WAL Crash Chaos", scenarioS7));
   results.push(await runScenario("S8", "CircuitBreaker 100-Call Meltdown + Multi-Signal Health Canary", scenarioS8));
   results.push(await runScenario("S9", "10,000-Record Database Scaling Proof (Zero Full-Scan Regression)", scenarioS9));
+  results.push(await runScenario("S10", "5-Stage Aftersale Concurrency Storm (20x Races + 7d Freeze + Ledger)", scenarioS10));
+  results.push(await runScenario("S11", "Workstation Auto-Cancel Pickup Storm + Browser Hang Auto-Heal", scenarioS11));
 
   const failed = results.filter((r) => !r.ok);
   console.log(JSON.stringify({ ok: failed.length === 0, passed: results.length - failed.length, failed: failed.length, results }, null, 2));

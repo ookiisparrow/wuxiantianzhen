@@ -26,6 +26,8 @@ export interface FormattedPackage {
   courierPhone: string;
   reshipRequested: boolean;
   earlyRefundPending: boolean;
+  aftersaleState: string;
+  aftersaleNoticeText: string;
   labelVerified: boolean;
   buyerProvince: string;
   buyerCity: string;
@@ -164,6 +166,15 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     courierPhone: String(p.shipmentPreview?.courierPhone || p.shipmentPreview?.stationPhone || "").trim(),
     reshipRequested: Boolean(p.shipmentPreview?.reshipRequestedAt),
     earlyRefundPending: Boolean(p.earlyRefundPendingAt),
+    aftersaleState: String(p.aftersaleState || ""),
+    aftersaleNoticeText:
+      p.aftersaleState === "pending_review"
+        ? "买家申请退单，请先别寄出，等客服通知"
+        : p.aftersaleState === "cancel_pickup_pending"
+          ? "买家已退单，不用交给快递员，留着下次卖"
+          : p.aftersaleState === "in_transit_intercept" || p.aftersaleState === "signed_return_pending"
+            ? "买家申请退货，客服正在处理中"
+            : "",
     labelVerified,
     buyerProvince: p.buyerProvince || "",
     buyerCity: p.buyerCity || "",

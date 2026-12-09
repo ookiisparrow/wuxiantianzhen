@@ -574,7 +574,7 @@ export const routes: RouteMap = {
       readyPackages, doudianDispatchGroups, liveWeavers, manualHoldPackages, escalatedReviews,
       funnelCandidates, pendingStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
       openTickets, currentMonthSalesFen, openSettlementBatches, settledBatches, latestReconcileDoc,
-      coolingPackages, inTransitPackages,
+      coolingPackages, inTransitPackages, activeAftersalePackages,
     ] = await Promise.all([
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
       douyin.buildDoudianDispatchQueue(ctx.db),
@@ -593,6 +593,9 @@ export const routes: RouteMap = {
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming" }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
+        aftersaleState: { $in: ["pending_review", "cancel_pickup_pending", "in_transit_intercept", "signed_return_pending"] },
+      }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 60 }),
     ]);
     const d1SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D1");
     const d2SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D2");
@@ -601,13 +604,56 @@ export const routes: RouteMap = {
       taxBrakeFen: finCfg.taxBrakeFen ?? DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen,
       solePropMonthlyCeilingFen: finCfg.solePropMonthlyCeilingFen ?? DEFAULT_SETTINGS_VALUES.finance.solePropMonthlyCeilingFen,
     };
-    const inTransitShipments = inTransitPackages.length > 0
-      ? await ctx.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: { $in: inTransitPackages.map((p) => p._id) } })
+    const allShipPkgIds = [...new Set([...inTransitPackages.map((p) => p._id), ...activeAftersalePackages.map((p) => p._id)])];
+    const relatedShipments = allShipPkgIds.length > 0
+      ? await ctx.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: { $in: allShipPkgIds } })
       : [];
     const shipByPkg = new Map<string, ShipmentDoc>();
-    for (const s of inTransitShipments) {
+    for (const s of relatedShipments) {
       if (s.packageId && !shipByPkg.has(s.packageId)) shipByPkg.set(s.packageId, s);
     }
+    const aftersaleWeaverIds = [...new Set(activeAftersalePackages.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+    const aftersaleWeaverMap = aftersaleWeaverIds.length > 0
+      ? await getManyByIds<UserDoc>(ctx.db, COLLECTIONS.USERS, aftersaleWeaverIds)
+      : new Map<string, UserDoc>();
+    const aftersaleCases = activeAftersalePackages.map((p) => {
+      const sh = shipByPkg.get(p._id);
+      const w = p.assignedWeaverId ? aftersaleWeaverMap.get(p.assignedWeaverId) : undefined;
+      const extOrderId = p.aftersaleOrderIds?.[0] ?? p.externalOrderIds[0] ?? p.orderIds[0] ?? p._id;
+      const skuSummary = p.itemsSnapshot.map((it) => `${it.skuCode} × ${it.qty}`).join("、");
+      const safeProofText =
+        p.status === "making" || p.status === "photo_review" || p.status === "awaiting_seal" || p.status === "ready_to_ship"
+          ? `您好，您的手工定制订单 ${extOrderId}（${skuSummary}）手艺人已投入手工制作，纯手工定制件不支持中途随意取消；如确实不再需要，烦请先和我们沟通确认。`
+          : `您好，订单 ${extOrderId}（${skuSummary}）当前状态 ${p.status}${sh?.trackingNo ? `，运单号 ${sh.trackingNo}` : ""}，我们正在为您优先跟进售后处理。`;
+      const craftFeeFen = p.itemsSnapshot.reduce((s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1), 0);
+      return {
+        packageId: p._id,
+        channel: p.channel,
+        aftersaleState: p.aftersaleState!,
+        stage: p.aftersaleState!,
+        status: p.status,
+        pkgStatus: p.status,
+        craftFeeFen,
+        orderIds: p.orderIds,
+        externalOrderIds: p.externalOrderIds,
+        aftersaleOrderIds: p.aftersaleOrderIds ?? p.externalOrderIds,
+        primaryOrderId: extOrderId,
+        skuSummary,
+        weaverId: p.assignedWeaverId ?? "",
+        weaverNo: w?.weaverNo ?? p.assignedWeaverId ?? "",
+        weaverName: w?.realName || w?.nickname || w?.weaverNo || "",
+        trackingNo: sh?.trackingNo ?? "",
+        carrierCode: sh?.carrierCode ?? "",
+        shipmentStatus: sh?.status ?? "",
+        courierName: sh?.courierName ?? "",
+        courierPhone: sh?.courierPhone ?? "",
+        stationPhone: sh?.stationPhone ?? "",
+        aftersaleReturnTrackingNo: p.aftersaleReturnTrackingNo ?? "",
+        aftersaleNote: p.aftersaleNote ?? "",
+        aftersaleRequestedAt: p.aftersaleRequestedAt ?? p.updatedAt,
+        safeProofText,
+      };
+    });
     const [doudianAddressTodos, starterKitUsers, starterKitAddrs] = await Promise.all([
       buildDoudianAddressTodosDetailed(ctx.db, liveWeavers),
       pendingStarterKits.length > 0
@@ -641,7 +687,7 @@ export const routes: RouteMap = {
     });
     return {
       readyToShipCount: readyPackages.length, readyPackages, doudianDispatchGroups,
-      doudianAddressTodos,
+      doudianAddressTodos, aftersaleCases,
       manualHoldPackages, escalatedReviews: await resolveReviewPhotos(ctx, escalatedReviews),
       funnelCandidates, pendingStarterKits: enrichedStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
       openTicketsCount: openTickets.length, openTickets,
@@ -855,8 +901,13 @@ export const routes: RouteMap = {
         dispatchableAtMs = now + coolMin * MINUTE_MS;
       }
     }
+    const closedRefundExternalIds = p.closedRefundExternalIds !== undefined
+      ? optionalStringArray(p.closedRefundExternalIds, "closedRefundExternalIds", 500, 64)
+      : undefined;
     const res = await douyin.commitDouyinImport(ctx.db, {
-      ...parseDouyinCsvArgs(p), legalEntityId: await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId),
+      ...parseDouyinCsvArgs(p),
+      ...(closedRefundExternalIds?.length ? { closedRefundExternalIds } : {}),
+      legalEntityId: await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId),
       doudianShopId: optStr(p, "doudianShopId", 32), dispatchableAtMs,
       enableEarlyMakeRefundChoice, nowUtcMs: now,
     });
@@ -1072,6 +1123,57 @@ export const routes: RouteMap = {
       claimRefNo: optStr(p, "claimRefNo", 80), writeOff: optionalBoolean(p.writeOff, "writeOff"), nowUtcMs: now,
     });
     return { data: res, targetId: res._id, summary: `快递丢件理赔结案 ${res._id} -> ${res.courierClaimStatus} (${res.courierClaimedFen ?? 0} 分)` };
+  }),
+  "admin.releaseAftersaleHold": auditedAdmin("releaseAftersaleHold", async ({ ctx, now }, p, adm) => {
+    const res = await mall.releaseAftersaleHold(ctx.db, {
+      packageId: reqStr(p, "packageId"), adminUserId: adm.sub, reason: optStr(p, "reason", 300), nowUtcMs: now,
+    });
+    return { data: res, targetId: res._id, summary: `解除包裹 ${res._id} 售后冻结，恢复正常履约` };
+  }),
+  "admin.confirmDouyinPickupCancelled": auditedAdmin("confirmDouyinPickupCancelled", async ({ ctx, now }, p, adm) => {
+    const outcome = requireEnum(p.outcome, "outcome", ["cancelled", "already_picked_up", "cancel_failed"] as const);
+    const res = await mall.confirmDouyinPickupCancelled(ctx.db, {
+      packageId: reqStr(p, "packageId"), outcome, adminUserId: adm.sub, reason: optStr(p, "reason", 300), nowUtcMs: now,
+    });
+    return { data: res, targetId: res.package._id, summary: `抖店已打单退货撤件结果 (${res.package._id}) -> ${outcome}` };
+  }),
+  "admin.resolveInTransitReturn": auditedAdmin("resolveInTransitReturn", async ({ ctx, now }, p, adm) => {
+    const outcome = requireEnum(p.outcome, "outcome", ["return_to_weaver_stock", "return_to_station", "failed_to_signed_return"] as const);
+    const res = await mall.resolveInTransitReturn(ctx.db, {
+      packageId: reqStr(p, "packageId"), outcome, adminUserId: adm.sub,
+      interceptFeeFen: optionalInt(p.interceptFeeFen, "interceptFeeFen"),
+      returnTrackingNo: optStr(p, "returnTrackingNo", 64),
+      advanceRatioBp: optionalInt(p.advanceRatioBp, "advanceRatioBp"),
+      advanceFen: optionalPositiveInt(p.advanceFen, "advanceFen"),
+      reason: optStr(p, "reason", 300), nowUtcMs: now,
+    });
+    return { data: res, targetId: res.packageId, summary: `在途退货拦截收口 (${res.packageId}) -> ${outcome}` };
+  }),
+  "admin.confirmPendingAftersaleRefund": auditedAdmin("confirmPendingAftersaleRefund", async ({ ctx, now }, p) => {
+    const packageId = reqStr(p, "packageId");
+    const pkg = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+    if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
+    const extIds = pkg.aftersaleOrderIds?.length ? pkg.aftersaleOrderIds : pkg.externalOrderIds;
+    if (!extIds.length) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "该包裹缺少关联抖店外部订单号");
+    const res = await douyin.commitDouyinImport(ctx.db, {
+      orderRows: [],
+      refundRows: extIds.map((externalOrderId) => ({
+        externalOrderId,
+        refundStatus: "refunded" as const,
+        stage: "confirmed" as const,
+        reason: optStr(p, "reason", 300) ?? "运营后台确认已退单",
+      })),
+      dispatchableAtMs: now,
+      nowUtcMs: now,
+    });
+    return { data: res, targetId: packageId, summary: `确认待审核退单 (${packageId})，已转正式退单流转` };
+  }),
+  "admin.updateAftersaleReturnTracking": auditedAdmin("updateAftersaleReturnTracking", async ({ ctx, now }, p) => {
+    const res = await mall.updateAftersaleReturnTracking(ctx.db, {
+      packageId: reqStr(p, "packageId"), returnTrackingNo: reqStr(p, "returnTrackingNo", 64),
+      note: optStr(p, "note", 300), nowUtcMs: now,
+    });
+    return { data: res, targetId: res._id, summary: `登记包裹 ${res._id} 退货物流单号 ${res.aftersaleReturnTrackingNo}` };
   }),
 
   "admin.upsertYarn": catalogUpsert("upsertYarn", (db, b) => catalog.upsertYarnCatalogItem(db, b as unknown as YarnCatalogDoc), (r) => `维护线材/辅料目录 ${r._id} (${r.name})`),

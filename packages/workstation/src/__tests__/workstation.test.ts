@@ -1338,6 +1338,8 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
   let dryRunCalls = 0;
   let lastDryRunInput: Record<string, unknown> | undefined;
   let simAuthExpired = false;
+  let simHangOnce = false;
+  let recoverCalls = 0;
   let simMissingAddr = false;
   let simRefundOrder = false;
   let simMissingDom = false;
@@ -1369,6 +1371,10 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
   const mockTransport: EgoBrowserTransport = {
     async capturePassiveJson({ pageUrl }) {
       captureCalls++;
+      if (simHangOnce) {
+        simHangOnce = false;
+        throw new Error("PageNavigationTimeoutError: page.goto timed out after 35000ms waiting for load; had not committed");
+      }
       if (simAuthExpired) {
         return { pageUrl, finalUrl: "https://fxg.jinritemai.com/login/common", authRedirected: true, captchaDetected: false, responses: [] };
       }
@@ -1449,6 +1455,10 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
         capturedTrackingNos: [],
       };
     },
+    async recoverBrowserNetwork() {
+      recoverCalls++;
+      return { recovered: true, stage: "network_service", detail: "已热重启 NetworkService" };
+    },
   };
 
   const ws = createWorkstationServer({
@@ -1525,9 +1535,109 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
     const authBad = await callSelfCheck({ mode: "light", force: true });
     assert.equal(authBad.status, "red");
     assert.equal(authBad.items.find((i: any) => i.id === "doudian_session")?.status, "fail");
+
+    // 5) Browser network hang auto-heals via recoverBrowserNetwork and marks L2 as healed
+    simAuthExpired = false;
+    simMissingAddr = false;
+    simRefundOrder = false;
+    simMissingDom = false;
+    simGroups = [];
+    simHangOnce = true;
+    const healedHang = await callSelfCheck({ mode: "light", force: true });
+    assert.equal(healedHang.status, "green");
+    assert.equal(recoverCalls, 1, "browser hang must trigger auto-recovery once");
+    assert.equal(healedHang.items.find((i: any) => i.id === "doudian_session")?.status, "healed");
   } finally {
     ws.closeTransport();
     ws.wsHub.closeAll();
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+  }
+});
+
+test("M11: Aftersale JSON stage classification (pending_review / confirmed / closedOrderIds) and auto-cancel pickup cruise", async () => {
+  // 1) Parser classifies pending_review, confirmed, closedOrderIds, and returnTrackingNo
+  const parsed = parseDoudianAftersaleListJson({
+    data: {
+      items: [
+        { shop_order_id: "695900001", aftersale_status_text: "待商家审核", reason_text: "拍错了" },
+        { shop_order_id: "695900002", aftersale_status_text: "退款成功", reason_text: "七天无理由", return_logistics_code: "SF99887766" },
+        { shop_order_id: "695900003", aftersale_status_text: "售后关闭", reason_text: "买家撤销申请" },
+      ],
+    },
+  });
+  assert.equal(parsed.rows.length, 2);
+  assert.equal(parsed.rows.find((r) => r.externalOrderId === "695900001")?.stage, "pending_review");
+  assert.equal(parsed.rows.find((r) => r.externalOrderId === "695900002")?.stage, "confirmed");
+  assert.equal(parsed.rows.find((r) => r.externalOrderId === "695900002")?.returnTrackingNo, "SF99887766");
+  assert.deepEqual(parsed.closedOrderIds, ["695900003"]);
+
+  // 2) Autopilot cruise auto-cancels cancel_pickup_pending packages and escalates already_picked_up
+  const reportedOutcomes: Array<{ packageId: string; outcome: string }> = [];
+  const cancelCalls: Array<{ orderIds: string[]; trackingNo?: string }> = [];
+  let cancelMode: "cancelled" | "already_picked_up" = "cancelled";
+
+  const cloud: WorkstationCloudClient = {
+    async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+      if (action === "admin.commitDouyinCsv") return { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 } as unknown as T;
+      if (action === "admin.overview") {
+        return {
+          aftersaleCases: [
+            {
+              packageId: "pkg_auto_cancel_1",
+              aftersaleState: "cancel_pickup_pending",
+              externalOrderIds: ["695911111"],
+              trackingNo: "ZT_AUTO_01",
+            },
+          ],
+        } as unknown as T;
+      }
+      if (action === "admin.confirmDouyinPickupCancelled") {
+        reportedOutcomes.push({ packageId: String(payload.packageId), outcome: String(payload.outcome) });
+        return { ok: true } as unknown as T;
+      }
+      return {} as unknown as T;
+    },
+  };
+
+  const transport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async executeCloneListing() {
+      throw new Error("not used");
+    },
+    async executeStockDrawerUpdate() {
+      throw new Error("not used");
+    },
+    async executeOnlinePostGroup() {
+      throw new Error("not used");
+    },
+    async executeAddressModalPrefill() {
+      return { ok: true, readyForSmsInput: true };
+    },
+    async cancelOnlinePostPickup({ externalOrderId, trackingNo }) {
+      cancelCalls.push({ orderIds: [externalOrderId], trackingNo });
+      if (cancelMode === "cancelled") {
+        return { ok: true, outcome: "cancelled", detail: "已取消在线寄件" };
+      }
+      return { ok: false, outcome: "already_picked_up", detail: "快递员已揽收" };
+    },
+  };
+
+  const ws = createWorkstationServer({ transport, cloudClient: cloud });
+  try {
+    await ws.engine.runOrdersAndStockCruise();
+    assert.equal(cancelCalls.length, 1);
+    assert.deepEqual(cancelCalls[0]?.orderIds, ["695911111"]);
+    assert.deepEqual(reportedOutcomes, [{ packageId: "pkg_auto_cancel_1", outcome: "cancelled" }]);
+
+    cancelMode = "already_picked_up";
+    await ws.engine.runOrdersAndStockCruise();
+    assert.equal(reportedOutcomes.length, 2);
+    assert.equal(reportedOutcomes[1]?.outcome, "already_picked_up");
+    assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.title.includes("已被揽收")));
+  } finally {
+    ws.closeTransport();
+    ws.wsHub.closeAll();
   }
 });

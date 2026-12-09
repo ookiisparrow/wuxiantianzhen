@@ -14,6 +14,9 @@
       <text class="t-sm flex-1-w">「{{earlyRefundPkg.title}}」买家刚退单，请选处理方式</text>
       <text class="t-sm fw-600 shrink-0">去选择 ›</text>
     </view>
+    <view class="strip-bar strip-warn mb-16" wx:if="{{headWork && headWork.aftersaleNoticeText}}">
+      <text class="t-sm flex-1-w">{{headWork.aftersaleNoticeText}}</text>
+    </view>
     <view class="focus-card card-elev col-stack flex-1" wx:if="{{headWork}}">
       <view>
         <view class="row-between">

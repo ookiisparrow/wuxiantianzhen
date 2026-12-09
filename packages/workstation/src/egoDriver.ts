@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -87,6 +87,25 @@ export interface DispatchGroupExecutionResult {
   error?: string;
 }
 
+export interface BrowserRecoveryResult {
+  recovered: boolean;
+  stage: "network_service" | "app_restart" | "skipped";
+  detail: string;
+}
+
+export function isBrowserNetworkHangError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /PageNavigationTimeoutError|PageEvaluationTimeoutError|had not committed|脚本执行超时|ERR_TIMED_OUT|ERR_NETWORK_CHANGED|ECONNREFUSED|Target closed|session closed/i.test(
+    msg,
+  );
+}
+
+export interface CancelPickupExecutionResult {
+  outcome: "cancelled" | "already_picked_up" | "cancel_failed";
+  trackingNo?: string;
+  detail: string;
+}
+
 export interface OnlinePostDomProbeResult {
   ok: boolean;
   finalUrl: string;
@@ -133,6 +152,7 @@ export interface EgoBrowserTransport {
     waitMs?: number;
     paginate?: boolean;
     maxPages?: number;
+    noAutoRecover?: boolean;
   }): Promise<PassiveCaptureResult>;
 
   /** Executes direct template-clone listing fill, image upload, 3-point readback, check & draft/publish action. */
@@ -167,6 +187,16 @@ export interface EgoBrowserTransport {
   probeOnlinePostDom?(params: {
     locators: DoudianLocatorsConfig["writers"]["onlinePost"];
   }): Promise<OnlinePostDomProbeResult>;
+
+  /** Auto-heals a wedged ego lite Chromium NetworkService (Stage 1) or restarts the app in background (Stage 2). */
+  recoverBrowserNetwork?(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
+
+  /** Automatically cancels an un-picked-up Doudian online-post courier booking on the 「已寄件」 tab with exact order verification. */
+  cancelOnlinePostPickup?(params: {
+    externalOrderId: string;
+    trackingNo?: string;
+    locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+  }): Promise<CancelPickupExecutionResult>;
 
   /** Optional graceful teardown for persistent browser worker sessions. */
   close?(): Promise<void>;
@@ -323,8 +353,72 @@ export function createEgoCliTransport(opts: {
     : opts.keepSpaceOpen
       ? `await task.finish({ keep: [page.label] });`
       : `await task.finish({ keep: [] });`;
+  let lastAppRestartAt = 0;
+
+  async function recoverBrowserNetwork(recOpts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult> {
+    if (process.platform !== "darwin") {
+      return { recovered: false, stage: "skipped", detail: "当前平台暂不支持自动热重启浏览器网络进程" };
+    }
+    try {
+      const hostRes = await fetch("https://fxg.jinritemai.com/", {
+        method: "HEAD",
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!hostRes.ok && hostRes.status >= 500) {
+        return { recovered: false, stage: "skipped", detail: `抖店服务端返回 HTTP ${hostRes.status}，非本地浏览器假死` };
+      }
+    } catch {
+      return { recovered: false, stage: "skipped", detail: "宿主机当前无法连接抖店，请先检查本机网络" };
+    }
+
+    if (!recOpts?.allowAppRestart) {
+      try {
+        execFileSync("pkill", ["-f", "ego Helper.*network\\.mojom\\.NetworkService"], { stdio: "ignore" });
+      } catch {}
+      await new Promise((r) => setTimeout(r, 900));
+      return {
+        recovered: true,
+        stage: "network_service",
+        detail: "已自动热重启 ego lite 网络服务进程（保留所有标签页与抖店登录态）",
+      };
+    }
+
+    const now = Date.now();
+    if (now - lastAppRestartAt < 120_000) {
+      return { recovered: false, stage: "skipped", detail: "120 秒内已重启过 ego lite，跳过重复重启" };
+    }
+    lastAppRestartAt = now;
+    try {
+      execFileSync("osascript", ["-e", 'tell application "ego lite" to quit'], { stdio: "ignore", timeout: 5000 });
+    } catch {}
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      try {
+        execFileSync("pgrep", ["-x", "ego lite"], { stdio: "ignore" });
+      } catch {
+        break;
+      }
+    }
+    try {
+      execFileSync("open", ["-g", "-a", "/Applications/ego lite.app"], { stdio: "ignore", timeout: 5000 });
+    } catch (err) {
+      return {
+        recovered: false,
+        stage: "app_restart",
+        detail: `后台拉起 ego lite 失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 3500));
+    return {
+      recovered: true,
+      stage: "app_restart",
+      detail: "已后台重启 ego lite 浏览器恢复网络进程（保留抖店登录态）",
+    };
+  }
 
   return {
+    recoverBrowserNetwork,
+
     async close() {
       if (!sessionId) return;
       try {
@@ -343,10 +437,11 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8
       } catch {}
     },
 
-    async capturePassiveJson({ pageUrl, urlPatterns, waitMs = 5500, paginate = true, maxPages = 25 }) {
+    async capturePassiveJson({ pageUrl, urlPatterns, waitMs = 5500, paginate = true, maxPages = 25, noAutoRecover = false }) {
       const clampedMaxPages = Math.max(1, Math.min(50, Math.floor(maxPages)));
-      return runEgoNodeScript<PassiveCaptureResult>(
-        (outFile) => `
+      const runOnce = () =>
+        runEgoNodeScript<PassiveCaptureResult>(
+          (outFile) => `
 const fs = await import("node:fs");
 ${buildOpenSpaceSnippet(spaceName, persistent)}
 const URL_PATTERNS = ${JSON.stringify([...urlPatterns])};
@@ -518,6 +613,14 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ pageUrl: TARGET_UR
 `,
         { egoBin, timeoutMs: Math.max(75_000, clampedMaxPages * 5000), sessionId },
       );
+      try {
+        return await runOnce();
+      } catch (err) {
+        if (noAutoRecover || !isBrowserNetworkHangError(err)) throw err;
+        const rec = await recoverBrowserNetwork({ allowAppRestart: false });
+        if (!rec.recovered) throw err;
+        return await runOnce();
+      }
     },
 
     async executeCloneListing({ cloneUrl, spec, locators, screenshotPath }) {
@@ -1675,6 +1778,90 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   missingSelectors: probe.missingSelectors,
   visibleRowCount: probe.visibleRowCount,
 }), "utf8");
+`,
+        { egoBin, timeoutMs: 45_000, sessionId },
+      );
+    },
+
+    async cancelOnlinePostPickup({ externalOrderId, trackingNo, locators }) {
+      const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post";
+      return runEgoNodeScript<CancelPickupExecutionResult>(
+        (outFile) => `
+const fs = await import("node:fs");
+${buildOpenSpaceSnippet(spaceName, persistent)}
+const LOC = ${JSON.stringify(locators)};
+const TARGET_OID = ${JSON.stringify(externalOrderId.trim())};
+const TARGET_TRACK = ${JSON.stringify((trackingNo ?? "").trim())};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: "domcontentloaded" }).catch(() => {});
+await sleep(2200);
+const finalUrl = String(await page.url());
+if (/login|passport|account\\.jinritemai/i.test(finalUrl)) {
+  ${finishSnippet}
+  fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ outcome: "cancel_failed", detail: "抖店登录已失效，无法自动取消寄件" }), "utf8");
+} else {
+  const res = await page.evaluate(async ({ loc, oid, track }) => {
+    const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const norm = (el) => (el?.textContent ?? "").replace(/\\s+/g, " ").trim();
+    const setNative = (el, val) => {
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      el.focus();
+      if (setter) setter.call(el, String(val));
+      else el.value = String(val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    const shippedTabText = loc.shippedTabText || "已寄件";
+    const tab = [...document.querySelectorAll("[role='tab'], [class*='-tabs-tab'], button")].find((el) => isVis(el) && norm(el).includes(shippedTabText));
+    if (tab) { tab.click(); await sleepIn(1000); }
+
+    const inp = document.querySelector(loc.orderIdInput || "#order_id") || document.querySelector(loc.orderSearchTextarea || "input[placeholder*='单号']");
+    if (inp && isVis(inp)) {
+      setNative(inp, oid);
+      const qBtn = [...document.querySelectorAll("button")].find((b) => isVis(b) && /^查\\s*询$|^搜\\s*索$/.test(norm(b)));
+      if (qBtn) { qBtn.click(); await sleepIn(1100); }
+    }
+
+    const rows = [...document.querySelectorAll("tbody tr")].filter(isVis);
+    const matchRow = rows.find((tr) => {
+      const t = norm(tr);
+      return t.includes(oid) && (!track || t.includes(track));
+    });
+    if (!matchRow) return { outcome: "cancel_failed", detail: "在抖店「已寄件」中未找到匹配订单 " + oid };
+
+    const rowTxt = norm(matchRow);
+    if (/已取消|取消成功/.test(rowTxt)) return { outcome: "cancelled", detail: "抖店寄件单已处于取消状态" };
+    if (/已揽收|运输中|派件中|已签收|已发出/.test(rowTxt)) {
+      return { outcome: "already_picked_up", detail: "快递已揽收（" + rowTxt.slice(0, 60) + "），自动升格在途拦截" };
+    }
+
+    const cancelBtn = [...matchRow.querySelectorAll("button, a, [role='button']")].find((el) => isVis(el) && /取消寄件|取消下单/.test(norm(el)));
+    if (!cancelBtn) return { outcome: "cancel_failed", detail: "目标行未找到「取消寄件」按钮（可能已被揽收或不可取消）" };
+    cancelBtn.click();
+    await sleepIn(700);
+
+    const modals = [...document.querySelectorAll("[role='dialog'], [class*='-modal-content'], [class*='-popconfirm']")].filter(isVis);
+    for (const m of modals) {
+      const okBtn = [...m.querySelectorAll("button")].find((b) => isVis(b) && /^(?:确\\s*定|确\\s*认|确认取消)$/.test(norm(b)));
+      if (okBtn) { okBtn.click(); await sleepIn(1200); break; }
+    }
+
+    const afterRow = [...document.querySelectorAll("tbody tr")].filter(isVis).find((tr) => norm(tr).includes(oid));
+    const afterTxt = afterRow ? norm(afterRow) : "";
+    if (!afterRow || /已取消|取消成功/.test(afterTxt)) {
+      return { outcome: "cancelled", detail: "已在抖店「已寄件」成功取消预约快递单" };
+    }
+    if (/已揽收|运输中/.test(afterTxt)) {
+      return { outcome: "already_picked_up", detail: "取消时发现快递已被揽收，自动升格在途拦截" };
+    }
+    return { outcome: "cancel_failed", detail: "点击取消寄件后状态未变为已取消，请人工核对" };
+  }, { loc: LOC, oid: TARGET_OID, track: TARGET_TRACK });
+  ${finishSnippet}
+  fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}) }), "utf8");
+}
 `,
         { egoBin, timeoutMs: 45_000, sessionId },
       );

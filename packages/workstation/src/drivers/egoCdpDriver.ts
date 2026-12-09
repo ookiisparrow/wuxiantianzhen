@@ -16,7 +16,7 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
-import type { EgoBrowserTransport, OnlinePostDomProbeResult, PassiveCaptureResult } from "../egoDriver.ts";
+import type { BrowserRecoveryResult, CancelPickupExecutionResult, EgoBrowserTransport, OnlinePostDomProbeResult, PassiveCaptureResult } from "../egoDriver.ts";
 import {
   mergeDoudianAddressBookResponses,
   mergeDoudianAftersaleResponses,
@@ -292,6 +292,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }>("admin.commitDouyinCsv", {
         orderRows,
         refundRows,
+        ...(afterMerged.closedOrderIds?.length ? { closedRefundExternalIds: afterMerged.closedOrderIds } : {}),
         confirmZeroRefundsToday: refundRows.length === 0,
         ...(this.opts.doudianShopId ? { doudianShopId: this.opts.doudianShopId } : {}),
         autoDispatchNow: true,
@@ -515,6 +516,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       urlPatterns: ep.urlPatterns,
       paginate: true,
       maxPages: 10,
+      noAutoRecover: true,
     });
     const addressBook = mergeDoudianAddressBookResponses(cap.responses);
     return {
@@ -551,6 +553,24 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   async probeOnlinePostDomContract(): Promise<OnlinePostDomProbeResult | null> {
     if (!this.opts.transport.probeOnlinePostDom) return null;
     return this.opts.transport.probeOnlinePostDom({
+      locators: this.locators.writers.onlinePost,
+    });
+  }
+
+  /** Auto-heals a wedged ego lite browser network process (Stage 1 hot NetworkService respawn / Stage 2 background restart). */
+  async recoverBrowserNetwork(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult | null> {
+    if (!this.opts.transport.recoverBrowserNetwork) return null;
+    return this.opts.transport.recoverBrowserNetwork(opts);
+  }
+
+  /** Automatically cancels an un-picked-up Doudian online-post courier booking on buyer refund confirmation. */
+  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string }): Promise<CancelPickupExecutionResult> {
+    if (!this.opts.transport.cancelOnlinePostPickup) {
+      return { outcome: "cancel_failed", detail: "当前传输层未启用自动取消寄件能力，请人工去抖店取消" };
+    }
+    return this.opts.transport.cancelOnlinePostPickup({
+      externalOrderId: params.externalOrderId,
+      trackingNo: params.trackingNo,
       locators: this.locators.writers.onlinePost,
     });
   }

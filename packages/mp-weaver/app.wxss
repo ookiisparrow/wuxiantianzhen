@@ -614,7 +614,18 @@ button.v10-ghost:not([size="mini"]),
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  page,
+  view,
+  text,
+  button,
+  image,
+  scroll-view,
+  input,
+  textarea,
+  view::before,
+  view::after,
+  button::before,
+  button::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }

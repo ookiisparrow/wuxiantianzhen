@@ -323,6 +323,13 @@ export interface PackageItemSnapshot {
   saleType: "made_to_order" | "ready_stock";
 }
 
+export type PackageAftersaleState =
+  | "pending_review"
+  | "cancel_pickup_pending"
+  | "in_transit_intercept"
+  | "signed_return_pending"
+  | "resolved";
+
 export interface OrderPackageDoc {
   _id: string;
   channel: OrderChannel;
@@ -352,6 +359,12 @@ export interface OrderPackageDoc {
   buyerNote?: string;
   regionProtectUntilAt?: number;
   earlyRefundPendingAt?: number;
+  aftersaleState?: PackageAftersaleState;
+  aftersaleOrderIds?: string[];
+  aftersaleRequestedAt?: number;
+  aftersaleReturnTrackingNo?: string;
+  aftersaleInterceptFeeFen?: Fen;
+  aftersaleNote?: string;
   syncedDoudianFlagColor?: "none" | "yellow" | "red" | "green";
   acceptedAt?: number;
   lastProgressAt?: number;
@@ -498,7 +511,7 @@ export interface RefundDoc {
   orderId: string;
   packageId: string;
   channel: OrderChannel;
-  trigger: "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect" | "logistics_loss";
+  trigger: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" | "logistics_loss";
   autoApproved: boolean;
   amountFen: Fen;
   wxRefundId?: string;

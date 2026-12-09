@@ -246,6 +246,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
 // ============================================================================
 export interface ParsedAftersaleListResult {
   rows: DouyinRefundCsvRow[];
+  closedOrderIds?: string[];
   skippedClosedCount: number;
   unrecognizedStatusCount: number;
   totalCount?: number;
@@ -275,6 +276,7 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
         : [];
   const totalCount = asInt(data.total ?? data.count);
   const byOrder = new Map<string, DouyinRefundCsvRow>();
+  const closedOrderIds = new Set<string>();
   let skippedClosedCount = 0;
   let unrecognizedStatusCount = 0;
 
@@ -292,6 +294,9 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
     const statusText = asStr(asInfo.after_sale_status_desc ?? asInfo.status_desc ?? asInfo.status_text ?? asInfo.aftersale_status_text);
     const statusCode = asInt(asInfo.after_sale_status ?? asInfo.status);
     const reason = asStr(asInfo.reason ?? asInfo.reason_text ?? asInfo.refund_reason);
+    const returnTrackingNo = asStr(
+      asInfo.return_logistics_code ?? asInfo.return_track_no ?? asInfo.return_tracking_no ?? asInfo.logistics_code,
+    );
 
     let mapped: "refunding" | "refunded" | "closed" | "unknown" = "unknown";
     if (statusText) {
@@ -303,23 +308,33 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
 
     if (mapped === "closed") {
       skippedClosedCount++;
+      closedOrderIds.add(externalOrderId);
       continue;
     }
     if (mapped === "unknown") {
       unrecognizedStatusCount++;
       continue;
     }
+    const isPendingMerchantReview =
+      mapped === "refunding" &&
+      (statusCode === 6 || /待商家(?:同意|处理|审核)|退款待处理|退货待处理|申请退款|申请退货/.test(statusText)) &&
+      !/待买家退货|待商家收货|退货中|已同意/.test(statusText);
+    const stage: "pending_review" | "confirmed" = isPendingMerchantReview ? "pending_review" : "confirmed";
+
     const prev = byOrder.get(externalOrderId);
-    if (!prev || (prev.refundStatus === "refunding" && mapped === "refunded")) {
+    if (!prev || (prev.stage === "pending_review" && stage === "confirmed") || (prev.refundStatus === "refunding" && mapped === "refunded")) {
       byOrder.set(externalOrderId, {
         externalOrderId,
         refundStatus: mapped,
+        stage,
+        ...(returnTrackingNo ? { returnTrackingNo } : {}),
         ...(reason ? { reason } : {}),
       });
     }
   }
   return {
     rows: [...byOrder.values()],
+    ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
     skippedClosedCount,
     unrecognizedStatusCount,
     ...(totalCount !== undefined ? { totalCount } : {}),
@@ -727,6 +742,7 @@ export function mergeDoudianAftersaleResponses(
   responses: ReadonlyArray<{ url?: string; body: unknown }>,
 ): ParsedAftersaleListResult {
   const byOrderId = new Map<string, DouyinRefundCsvRow>();
+  const closedOrderIds = new Set<string>();
   let skippedClosedCount = 0;
   let unrecognizedStatusCount = 0;
   let totalCount: number | undefined;
@@ -737,15 +753,18 @@ export function mergeDoudianAftersaleResponses(
     }
     skippedClosedCount += parsed.skippedClosedCount;
     unrecognizedStatusCount += parsed.unrecognizedStatusCount;
+    for (const cid of parsed.closedOrderIds ?? []) closedOrderIds.add(cid);
     for (const row of parsed.rows) {
       const prev = byOrderId.get(row.externalOrderId);
-      if (!prev || (prev.refundStatus === "refunding" && row.refundStatus === "refunded")) {
+      if (!prev || (prev.stage === "pending_review" && row.stage === "confirmed") || (prev.refundStatus === "refunding" && row.refundStatus === "refunded")) {
         byOrderId.set(row.externalOrderId, row);
       }
     }
   }
+  for (const activeId of byOrderId.keys()) closedOrderIds.delete(activeId);
   return {
     rows: [...byOrderId.values()],
+    ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
     skippedClosedCount,
     unrecognizedStatusCount,
     ...(totalCount !== undefined ? { totalCount } : {}),

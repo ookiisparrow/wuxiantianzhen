@@ -202,7 +202,35 @@ function markTaskDoneLocally(task, doneText) {
 }
 
 async function executeInboxPrimary(task) {
-  if (task.kind === "review") {
+  if (task.kind === "aftersale") {
+    const c = task.raw;
+    if (c.aftersaleState === "pending_review") {
+      await callAdmin("admin.confirmPendingAftersaleRefund", { packageId: c.packageId });
+      markTaskDoneLocally(task, "已确认退单并按阶段流转止损");
+      addLog(`确认待审退单：${c.packageId}`);
+      showToast(`已确认退单 ${c.packageId}`);
+    } else if (c.aftersaleState === "cancel_pickup_pending") {
+      await callAdmin("admin.confirmDouyinPickupCancelled", { packageId: c.packageId, outcome: "cancelled" });
+      markTaskDoneLocally(task, "已确认取消在线寄件，成品转入织女余货");
+      addLog(`确认撤回在线寄件：${c.packageId}`);
+      showToast(`已确认撤件并转余货 ${c.packageId}`);
+    } else if (c.aftersaleState === "in_transit_intercept") {
+      await callAdmin("admin.resolveInTransitReturn", { packageId: c.packageId, outcome: "return_to_weaver_stock" });
+      markTaskDoneLocally(task, "已拦截退回织女余货（100%保留工价）");
+      addLog(`在途拦截退回织女余货：${c.packageId}`);
+      showToast(`在途包裹 ${c.packageId} 已转织女余货`);
+    } else if (c.aftersaleState === "signed_return_pending") {
+      await callAdmin("admin.recordDouyinReturnAtStation", { packageId: c.packageId });
+      markTaskDoneLocally(task, "退货已到站，已预付 50% 工价并入待重售");
+      addLog(`退货到站预付50%：${c.packageId}`);
+      showToast(`已登记退货到站 ${c.packageId}`);
+    }
+  } else if (task.kind === "mp_refund") {
+    await callAdmin("admin.resolveRefund", { refundId: task.raw._id, approve: true });
+    markTaskDoneLocally(task, "已同意小程序退款并执行打款");
+    addLog(`同意小程序退款：${task.raw._id}`);
+    showToast(`已同意退款 ${task.raw._id}`);
+  } else if (task.kind === "review") {
     await callAdmin("admin.arbitratePhotoReview", { reviewId: task.raw._id, approve: true });
     markTaskDoneLocally(task, "已合格放行，进入待封袋/待发流转");
     addLog(`审照放行：${task.raw._id}`);
@@ -275,6 +303,45 @@ async function executeInboxPrimary(task) {
 }
 
 async function executeInboxSecondary(task, isRetakeOnly = false) {
+  if (task.kind === "aftersale") {
+    const c = task.raw;
+    if (c.aftersaleState === "pending_review") {
+      await callAdmin("admin.releaseAftersaleHold", { packageId: c.packageId, reason: "运营确认买家撤回/解除待审冻结" });
+      markTaskDoneLocally(task, "已解除待审冻结，恢复派单与寄件");
+      addLog(`解除待审冻结：${c.packageId}`);
+      showToast(`已解除冻结 ${c.packageId}`);
+      await refreshOverview();
+      renderAll();
+      return;
+    }
+    if (c.aftersaleState === "cancel_pickup_pending") {
+      await callAdmin("admin.confirmDouyinPickupCancelled", { packageId: c.packageId, outcome: "already_picked_up" });
+      markTaskDoneLocally(task, "已升格为在途拦截并冻结7天结算");
+      addLog(`撤件升格在途拦截：${c.packageId}`);
+      showToast(`已升格在途拦截 ${c.packageId}`);
+      await refreshOverview();
+      renderAll();
+      return;
+    }
+    if (c.aftersaleState === "in_transit_intercept") {
+      await callAdmin("admin.resolveInTransitReturn", { packageId: c.packageId, outcome: "failed_to_signed_return" });
+      markTaskDoneLocally(task, "拦截失败转签收退货（7天结算继续冻结）");
+      addLog(`在途拦截失败转签收退货：${c.packageId}`);
+      showToast(`已转签收退货跟进 ${c.packageId}`);
+      await refreshOverview();
+      renderAll();
+      return;
+    }
+  }
+  if (task.kind === "mp_refund") {
+    await callAdmin("admin.resolveRefund", { refundId: task.raw._id, approve: false });
+    markTaskDoneLocally(task, "已驳回小程序退款申请");
+    addLog(`驳回小程序退款：${task.raw._id}`);
+    showToast(`已驳回退款 ${task.raw._id}`);
+    await refreshOverview();
+    renderAll();
+    return;
+  }
   if (task.kind === "review") {
     const chips = [...STATE.rejectChips];
     const rejectReason = isRetakeOnly
@@ -1064,6 +1131,130 @@ async function handleGlobalClick(e) {
   if (btn.hasAttribute("data-retake")) {
     const task = findTaskById(btn.getAttribute("data-retake"));
     if (task) await runAction(() => executeInboxSecondary(task, true), "退回重拍");
+    return;
+  }
+  if (btn.hasAttribute("data-open-aftersales")) {
+    STATE.csViewMode = "aftersales";
+    await switchTab("cs");
+    return;
+  }
+  if (btn.hasAttribute("data-as-station-inbox")) {
+    const pkgId = btn.getAttribute("data-as-station-inbox");
+    await runAction(async () => {
+      await callAdmin("admin.resolveInTransitReturn", { packageId: pkgId, outcome: "return_to_station" });
+      addLog(`在途改退平台站点(50%预付)：${pkgId}`);
+      showToast(`已改退平台站点并预付50%工价 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "在途改退平台站点");
+    return;
+  }
+
+  // CS Desk & Aftersale Kanban handlers
+  if (btn.hasAttribute("data-cs-mode")) {
+    STATE.csViewMode = btn.getAttribute("data-cs-mode") === "aftersales" ? "aftersales" : "tickets";
+    renderAll();
+    return;
+  }
+  if (btn.hasAttribute("data-as-filter")) {
+    STATE.aftersaleFilter = btn.getAttribute("data-as-filter") || "all";
+    renderAll();
+    return;
+  }
+  if (btn.hasAttribute("data-as-save-track")) {
+    const pkgId = btn.getAttribute("data-as-save-track");
+    await runAction(async () => {
+      const inp = document.getElementById(`asTrack_${pkgId}`);
+      const returnTrackingNo = String(inp?.value ?? "").trim();
+      if (!returnTrackingNo) throw new Error("请先输入买家退回快递单号");
+      await callAdmin("admin.updateAftersaleReturnTracking", { packageId: pkgId, returnTrackingNo });
+      addLog(`登记退回运单号：${pkgId} (${returnTrackingNo})`);
+      showToast(`已保存退回单号 ${returnTrackingNo}`);
+      await refreshOverview();
+      renderAll();
+    }, "保存退回单号");
+    return;
+  }
+  if (btn.hasAttribute("data-as-release")) {
+    const pkgId = btn.getAttribute("data-as-release");
+    await runAction(async () => {
+      await callAdmin("admin.releaseAftersaleHold", { packageId: pkgId });
+      addLog(`解除售后冻结：${pkgId}`);
+      showToast(`已解除售后冻结 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "解除售后冻结");
+    return;
+  }
+  if (btn.hasAttribute("data-as-confirm-refund")) {
+    const pkgId = btn.getAttribute("data-as-confirm-refund");
+    await runAction(async () => {
+      await callAdmin("admin.confirmPendingAftersaleRefund", { packageId: pkgId });
+      addLog(`确认待审退单：${pkgId}`);
+      showToast(`已确认退单并止损 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "确认待审退单");
+    return;
+  }
+  if (btn.hasAttribute("data-as-pickup-outcome")) {
+    const pkgId = btn.getAttribute("data-as-pkg");
+    const outcome = btn.getAttribute("data-as-pickup-outcome");
+    await runAction(async () => {
+      await callAdmin("admin.confirmDouyinPickupCancelled", { packageId: pkgId, outcome });
+      addLog(`撤件处理(${outcome})：${pkgId}`);
+      showToast(outcome === "cancelled" ? `已确认撤件并转余货 ${pkgId}` : `已升格在途拦截 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "撤回在线寄件");
+    return;
+  }
+  if (btn.hasAttribute("data-as-transit-outcome")) {
+    const pkgId = btn.getAttribute("data-as-pkg");
+    const outcome = btn.getAttribute("data-as-transit-outcome");
+    await runAction(async () => {
+      const inp = document.getElementById(`asTrack_${pkgId}`);
+      const returnTrackingNo = String(inp?.value ?? "").trim() || undefined;
+      await callAdmin("admin.resolveInTransitReturn", { packageId: pkgId, outcome, ...(returnTrackingNo ? { returnTrackingNo } : {}) });
+      addLog(`在途拦截收口(${outcome})：${pkgId}`);
+      showToast(`已完成在途拦截处理 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "在途拦截收口");
+    return;
+  }
+  if (btn.hasAttribute("data-as-return-station")) {
+    const pkgId = btn.getAttribute("data-as-return-station");
+    await runAction(async () => {
+      await callAdmin("admin.recordDouyinReturnAtStation", { packageId: pkgId });
+      addLog(`登记退货到站：${pkgId}`);
+      showToast(`已登记到站并预付 50% 工价 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "登记退货到站");
+    return;
+  }
+  if (btn.hasAttribute("data-as-loss")) {
+    const pkgId = btn.getAttribute("data-as-loss");
+    await runAction(async () => {
+      await callAdmin("admin.recordPackageLogisticsLoss", { packageId: pkgId, reason: "运营售后看板确认快递丢件立项" });
+      addLog(`快递丢件立项：${pkgId}`);
+      showToast(`已立项快递丢件赔付 ${pkgId}`);
+      await refreshOverview();
+      renderAll();
+    }, "快递丢件立项");
+    return;
+  }
+  if (btn.hasAttribute("data-mp-refund-act")) {
+    const refundId = btn.getAttribute("data-mp-refund-id");
+    const approve = btn.getAttribute("data-mp-refund-act") === "approve";
+    await runAction(async () => {
+      await callAdmin("admin.resolveRefund", { refundId, approve });
+      addLog(`${approve ? "同意" : "驳回"}小程序退款：${refundId}`);
+      showToast(approve ? `已同意退款 ${refundId}` : `已驳回退款 ${refundId}`);
+      await refreshOverview();
+      renderAll();
+    }, "处理小程序退款");
     return;
   }
 
