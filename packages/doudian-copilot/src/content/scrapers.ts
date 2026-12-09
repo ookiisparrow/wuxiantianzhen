@@ -11,8 +11,8 @@ import type {
 } from "../core/types.ts";
 import {
   clickTabElement, collectAcrossPages, domSleep, extractCleanTrackingNo, extractNewestTimestampMs,
-  findClickableButtonByText, handleWaitReady, hasVisibleTableLoadingSpinner, isDoudianLoginRedirect,
-  isTabElementActive, isVisible, normText, parseCountNumber, pollUntil, readListTotalCountText,
+  findClickableButtonByText, findEnabledNextPageButton, handleWaitReady, hasVisibleTableLoadingSpinner, isDoudianLoginRedirect,
+  isTabElementActive, isVisible, normText, parseCountNumber, pollUntil, readActivePaginationNumber, readListTotalCountText,
   readPageCompletenessSignals, rowCells, setReactInputValue, tableColumnFinder, visibleRows,
 } from "./domPrimitives.ts";
 
@@ -171,15 +171,29 @@ function readRowTextWithoutActionButtons(tr: HTMLTableRowElement, excludeColIdx:
   return parts.join(" | ");
 }
 
-function scrapeAftersaleRowsOnCurrentPage() {
+export type CopilotAftersaleDomRow = ScrapedAftersaleDomRow & { stage: "pending_review" | "confirmed" };
+
+const AFTERSALE_CONFIRMED_STAGE_RE =
+  /(待平台处理|待平台介入|平台介入中|客服介入中|仲裁中|待买家退货|待买家寄回|等待买家退货|退货中|待退货|待收货|待商家收货|等待商家收货|换货中|补发中|退款中)/;
+
+export function classifyAftersaleStage(
+  refundStatus: "refunding" | "refunded",
+  rawStatusText: string,
+): "pending_review" | "confirmed" {
+  if (refundStatus === "refunded") return "confirmed";
+  if (AFTERSALE_CONFIRMED_STAGE_RE.test(String(rawStatusText ?? ""))) return "confirmed";
+  return "pending_review";
+}
+
+function scrapeAftersaleRowsOnCurrentPage(closedCollector?: Set<string>) {
   const col = tableColumnFinder();
   const colStatus = col(["售后状态", "退款状态", "维权状态", "状态"]);
   const colAction = col(["操作"]);
-  const items: ScrapedAftersaleDomRow[] = [];
+  const items: CopilotAftersaleDomRow[] = [];
   const keys: string[] = [];
   const fpParts: string[] = [];
   const rowTimestampsMs: number[] = [];
-  const seen = new Set<string>();
+  const itemIdxByOrderId = new Map<string, number>();
   let skippedClosedCount = 0;
   let unrecognizedStatusCount = 0;
 
@@ -228,19 +242,40 @@ function scrapeAftersaleRowsOnCurrentPage() {
       : classifyAftersaleStatusText(readRowTextWithoutActionButtons(detailRow, colAction), { isFullRowText: true });
     if (classified.status === "closed") {
       skippedClosedCount += orderIds.length;
+      if (closedCollector) {
+        for (const extId of orderIds) closedCollector.add(extId);
+      }
       return;
     }
     if (classified.status === "unknown") {
       unrecognizedStatusCount += orderIds.length;
       return;
     }
+    const stage = classifyAftersaleStage(classified.status, classified.rawStatusText);
     const reason = /(?:申请原因|原因|理由)[：:\s]*([^|，,\s申请]{2,24})/.exec(combinedText)?.[1];
     for (const extId of orderIds) {
-      if (seen.has(extId)) continue;
-      seen.add(extId);
+      const existingIdx = itemIdxByOrderId.get(extId);
+      if (existingIdx !== undefined) {
+        const prev = items[existingIdx]!;
+        const shouldUpgrade =
+          (prev.refundStatus !== "refunded" && classified.status === "refunded") ||
+          (prev.stage !== "confirmed" && stage === "confirmed");
+        if (shouldUpgrade) {
+          items[existingIdx] = {
+            externalOrderId: extId,
+            refundStatus: classified.status === "refunded" ? "refunded" : prev.refundStatus,
+            stage: stage === "confirmed" ? "confirmed" : prev.stage,
+            rawStatusText: classified.rawStatusText,
+            ...(reason ? { reason } : prev.reason ? { reason: prev.reason } : {}),
+          };
+        }
+        continue;
+      }
+      itemIdxByOrderId.set(extId, items.length);
       items.push({
         externalOrderId: extId,
         refundStatus: classified.status,
+        stage,
         rawStatusText: classified.rawStatusText,
         ...(reason ? { reason } : {}),
       });
@@ -279,7 +314,7 @@ function scrapeAftersaleRowsOnCurrentPage() {
 }
 
 export async function handleScrapeAftersalesDom(params?: { maxPages?: number; lookbackDays?: number }): Promise<{
-  rows: ScrapedAftersaleDomRow[]; completeness: PageCompletenessSignals;
+  rows: CopilotAftersaleDomRow[]; closedOrderIds: string[]; completeness: PageCompletenessSignals;
 }> {
   const findAllTab = () =>
     [...document.querySelectorAll<HTMLElement>('[role="tab"], [class*="-tabs-tab"], [class*="tab-item"], [class*="tabItem"]')].find(
@@ -291,21 +326,28 @@ export async function handleScrapeAftersalesDom(params?: { maxPages?: number; lo
     await pollUntil(() => isTabElementActive(findAllTab() ?? tab) && !hasVisibleTableLoadingSpinner(), 4500, 300, true);
     await domSleep(250);
   }
-  const collected = await collectAcrossPages<ScrapedAftersaleDomRow>({
-    expectedKind: "aftersale_list", maxPages: params?.maxPages ?? 15, lookbackDays: params?.lookbackDays ?? 21,
-    scrapePage: scrapeAftersaleRowsOnCurrentPage,
+  const allClosedIds = new Set<string>();
+  const collected = await collectAcrossPages<CopilotAftersaleDomRow>({
+    expectedKind: "aftersale_list",
+    maxPages: params?.maxPages ?? 15,
+    lookbackDays: params?.lookbackDays ?? 21,
+    scrollVirtualRows: true,
+    scrapePage: () => scrapeAftersaleRowsOnCurrentPage(allClosedIds),
   });
-  return { rows: collected.items, completeness: collected.completeness };
+  const activeIdSet = new Set(collected.items.map((r) => r.externalOrderId));
+  const closedOrderIds = [...allClosedIds].filter((id) => !activeIdSet.has(id));
+  return { rows: collected.items, closedOrderIds, completeness: collected.completeness };
 }
 
-export async function handleQueryAftersalesByOrders(params: { orderIds: string[] }): Promise<{
-  rows: ScrapedAftersaleDomRow[];
+export async function handleQueryAftersalesByOrders(params: { orderIds: string[]; maxPages?: number }): Promise<{
+  rows: CopilotAftersaleDomRow[];
+  closedOrderIds: string[];
   queried: boolean;
   completeness: PageCompletenessSignals;
 }> {
   const ids = [...new Set((params.orderIds ?? []).map((s) => s.trim()).filter(Boolean))];
   if (ids.length === 0) {
-    return { rows: [], queried: true, completeness: { ...readPageCompletenessSignals(), pagesScraped: 0 } };
+    return { rows: [], closedOrderIds: [], queried: true, completeness: { ...readPageCompletenessSignals(), pagesScraped: 0, truncatedByMaxPages: false } };
   }
 
   const batchInputs = [...document.querySelectorAll<HTMLInputElement>("input")].filter(
@@ -333,23 +375,27 @@ export async function handleQueryAftersalesByOrders(params: { orderIds: string[]
     }
   }
 
-  const signals = readPageCompletenessSignals();
-  if (signals.blockingAlerts.length > 0) {
-    return { rows: [], queried, completeness: { ...signals, pagesScraped: 1 } };
+  const preSignals = readPageCompletenessSignals();
+  if (preSignals.blockingAlerts.length > 0) {
+    return { rows: [], closedOrderIds: [], queried, completeness: { ...preSignals, pagesScraped: 1, truncatedByMaxPages: false } };
   }
-  const pageRes = scrapeAftersaleRowsOnCurrentPage();
+
+  const allClosedIds = new Set<string>();
+  const collected = await collectAcrossPages<CopilotAftersaleDomRow>({
+    expectedKind: "aftersale_list",
+    maxPages: params.maxPages ?? 3,
+    scrollVirtualRows: true,
+    scrapePage: () => scrapeAftersaleRowsOnCurrentPage(allClosedIds),
+  });
   const idSet = new Set(ids);
-  const matchedRows = pageRes.items.filter((r) => idSet.has(r.externalOrderId));
+  const matchedRows = collected.items.filter((r) => idSet.has(r.externalOrderId));
+  const activeMatchedSet = new Set(matchedRows.map((r) => r.externalOrderId));
+  const closedOrderIds = [...allClosedIds].filter((id) => idSet.has(id) && !activeMatchedSet.has(id));
   return {
     rows: matchedRows,
+    closedOrderIds,
     queried,
-    completeness: {
-      ...signals,
-      pagesScraped: 1,
-      truncatedByMaxPages: false,
-      ...(pageRes.skippedClosedCount > 0 ? { skippedClosedCount: pageRes.skippedClosedCount } : {}),
-      ...(pageRes.unrecognizedStatusCount > 0 ? { unrecognizedStatusCount: pageRes.unrecognizedStatusCount } : {}),
-    },
+    completeness: collected.completeness,
   };
 }
 
@@ -635,8 +681,70 @@ export async function handleScrapeGoodsStock(params?: { maxPages?: number }): Pr
   return { rows: collected.items, completeness: collected.completeness };
 }
 
+function findGoodsRowBySkuOnCurrentPage(cleanSku: string): {
+  matchedRow: HTMLTableRowElement;
+  currentStock: number | null;
+  colStock: number;
+} | null {
+  const col = tableColumnFinder();
+  const colStock = col(["总库存", "库存", "可售"]);
+  for (const tr of visibleRows()) {
+    const text = normText(tr);
+    const rowSku = (
+      (/(?:商家编码|货号|编码)[：:\s]*([A-Za-z0-9_-]{3,40})/.exec(text) ?? /\b(TZ-[A-Z0-9-]+)\b/i.exec(text))?.[1] ||
+      extractSkuCodeFromOrderRowText(text)
+    ).toUpperCase();
+    if (rowSku !== cleanSku) continue;
+    const tds = rowCells(tr);
+    const stockCell = colStock >= 0 ? (tds[colStock] ?? "") : "";
+    const rawStock = /^(\d{1,6})(?!\d)/.exec(stockCell.trim())?.[1] ?? /(?:总?库存|可售)[：:\s]*(\d{1,6})/.exec(text)?.[1];
+    const currentStock = rawStock ? Number.parseInt(rawStock, 10) : null;
+    return { matchedRow: tr, currentStock, colStock };
+  }
+  return null;
+}
+
+function findGoodsSkuSearchInput(): HTMLInputElement | null {
+  const inputs = [...document.querySelectorAll<HTMLInputElement>("input")].filter(
+    (el) =>
+      isVisible(el) &&
+      !el.disabled &&
+      !el.readOnly &&
+      el.type !== "checkbox" &&
+      el.type !== "radio" &&
+      !el.closest("tbody, table, [role='dialog'], [class*='-modal-content']"),
+  );
+  const scoreInput = (el: HTMLInputElement): number => {
+    const ph = (el.getAttribute("placeholder") ?? "").trim();
+    const ctx = `${ph} ${normText(el.closest('[class*="form-item"], [class*="col"], label') ?? el.parentElement)}`;
+    if (/商家编码|货号|SKU编码/.test(ctx)) return 3;
+    if (/编码|商品名称|商品ID|商品关键词/.test(ctx)) return 2;
+    if (/搜索|关键词|请输入/.test(ph)) return 1;
+    return 0;
+  };
+  return inputs
+    .map((el) => ({ el, score: scoreInput(el) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)[0]?.el ?? null;
+}
+
+async function resetGoodsListToPageOne(): Promise<boolean> {
+  const curPage = readActivePaginationNumber();
+  if (curPage === 1) return false;
+  const pageOneEl = [...document.querySelectorAll<HTMLElement>(
+    'li[class*="pagination-item-1"], li[title="1"], [class*="pagination-item"][title="1"], button[aria-label="1"]',
+  )].find((el) => isVisible(el));
+  if (!pageOneEl) return false;
+  const clickTarget = pageOneEl.querySelector<HTMLElement>("a, button") ?? pageOneEl;
+  clickTarget.click();
+  await pollUntil(() => !hasVisibleTableLoadingSpinner() && readActivePaginationNumber() === 1, 3500, 200, true);
+  await domSleep(200);
+  return true;
+}
+
 /**
  * Strictly ONE-WAY downward stock cap brake on `goods/list` via the measured inline `编辑库存` modal.
+ * Searches by `skuCode` (and falls back to page-1 reset + pagination) so SKUs on earlier pages are never missed.
  * Refuses to increase stock under any circumstance (`targetSafeStock >= currentShelfStock` -> hard abort).
  */
 export async function handleCapGoodsStockDownward(params: {
@@ -649,28 +757,53 @@ export async function handleCapGoodsStockDownward(params: {
     return { capped: false, previousStock: null, targetSafeStock: target, reason: "参数非法" };
   }
 
-  const col = tableColumnFinder();
-  const colStock = col(["总库存", "库存", "可售"]);
-  let matchedRow: HTMLTableRowElement | null = null;
-  let currentStock: number | null = null;
+  let found = findGoodsRowBySkuOnCurrentPage(cleanSku);
 
-  for (const tr of visibleRows()) {
-    const text = normText(tr);
-    const rowSku = (
-      (/(?:商家编码|货号|编码)[：:\s]*([A-Za-z0-9_-]{3,40})/.exec(text) ?? /\b(TZ-[A-Z0-9-]+)\b/i.exec(text))?.[1] ||
-      extractSkuCodeFromOrderRowText(text)
-    ).toUpperCase();
-    if (rowSku !== cleanSku) continue;
-    const tds = rowCells(tr);
-    const stockCell = colStock >= 0 ? (tds[colStock] ?? "") : "";
-    const rawStock = /^(\d{1,6})(?!\d)/.exec(stockCell.trim())?.[1] ?? /(?:总?库存|可售)[：:\s]*(\d{1,6})/.exec(text)?.[1];
-    currentStock = rawStock ? Number.parseInt(rawStock, 10) : null;
-    matchedRow = tr;
-    break;
+  // Step 1: Search directly by SKU code in goods list filter input
+  if (!found) {
+    const searchInput = findGoodsSkuSearchInput();
+    if (searchInput) {
+      setReactInputValue(searchInput, cleanSku);
+      const searchBtn = findClickableButtonByText([/^查询$/, /^搜索$/, /^筛选$/]);
+      if (searchBtn) {
+        searchBtn.click();
+      } else {
+        searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      }
+      await pollUntil(() => !hasVisibleTableLoadingSpinner(), 3500, 200, true);
+      await domSleep(250);
+      found = findGoodsRowBySkuOnCurrentPage(cleanSku);
+    }
   }
 
+  // Step 2: Reset to page 1 and iterate pages so SKUs on pages 1..N-1 are never missed after P1_SCRAPE_GOODS_STOCK
+  if (!found) {
+    await resetGoodsListToPageOne();
+    found = findGoodsRowBySkuOnCurrentPage(cleanSku);
+    for (let page = 1; !found && page < 10; page++) {
+      const nextBtn = findEnabledNextPageButton();
+      if (!nextBtn) break;
+      const prevPageNo = readActivePaginationNumber();
+      const prevFp = visibleRows().slice(0, 4).map((tr) => normText(tr)).join("|");
+      nextBtn.click();
+      const changed = await pollUntil(() => {
+        if (hasVisibleTableLoadingSpinner()) return false;
+        const curNo = readActivePaginationNumber();
+        const curFp = visibleRows().slice(0, 4).map((tr) => normText(tr)).join("|");
+        return (prevPageNo !== null && curNo !== null && curNo !== prevPageNo) || (Boolean(curFp) && curFp !== prevFp);
+      }, 3500, 200, true);
+      if (!changed) break;
+      await domSleep(200);
+      found = findGoodsRowBySkuOnCurrentPage(cleanSku);
+    }
+  }
+
+  const matchedRow = found?.matchedRow ?? null;
+  const currentStock = found?.currentStock ?? null;
+  const colStock = found?.colStock ?? -1;
+
   if (!matchedRow || currentStock === null) {
-    return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: `当前页未找到款号 ${cleanSku} 或未读到库存` };
+    return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: `商品列表未找到款号 ${cleanSku} 或未读到库存` };
   }
   if (target >= currentStock) {
     return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: `安全硬锁：仅允许向下削顶（当前 ${currentStock} <= 目标 ${target}），已跳过` };
@@ -690,7 +823,22 @@ export async function handleCapGoodsStockDownward(params: {
   );
   if (!dlg) return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: "未弹出「编辑库存」行内小窗" };
 
-  const numInputs = [...dlg.querySelectorAll<HTMLInputElement>("input")].filter((i) => isVisible(i) && !i.disabled && !i.readOnly && i.type !== "checkbox" && i.type !== "radio");
+  const dlgRows = [...dlg.querySelectorAll<HTMLTableRowElement>("tbody tr")];
+  const escSku = cleanSku.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exactSkuRe = new RegExp(`(?<![A-Z0-9_-])${escSku}(?![A-Z0-9_-])`);
+  const matchedDlgRows = dlgRows.filter((tr) => exactSkuRe.test(normText(tr).toUpperCase()));
+  if (dlgRows.length > 1 && matchedDlgRows.length !== 1) {
+    const cancelBtn = findClickableButtonByText([/^取\s*消$/, /^取消$/], dlg);
+    if (cancelBtn) cancelBtn.click();
+    return {
+      capped: false,
+      previousStock: currentStock,
+      targetSafeStock: target,
+      reason: `多规格编辑库存弹窗未唯一命中款号 ${cleanSku}（命中 ${matchedDlgRows.length} 行），拒绝盲改`,
+    };
+  }
+  const inputScope: ParentNode = matchedDlgRows[0] ?? dlgRows[0] ?? dlg;
+  const numInputs = [...inputScope.querySelectorAll<HTMLInputElement>("input")].filter((i) => isVisible(i) && !i.disabled && !i.readOnly && i.type !== "checkbox" && i.type !== "radio");
   const targetInput =
     numInputs.find((i) => /改后|库存改为/.test(normText(i.closest("td, [class*='form-item'], div") ?? i.parentElement))) ??
     numInputs[numInputs.length - 1];
@@ -702,14 +850,42 @@ export async function handleCapGoodsStockDownward(params: {
 
   setReactInputValue(targetInput, String(target));
   await domSleep(300);
+  const preSaveVal = Number.parseInt(String(targetInput.value ?? "").replace(/[^\d-]/g, ""), 10);
+  if (preSaveVal !== target) {
+    const cancelBtn = findClickableButtonByText([/^取\s*消$/, /^取消$/], dlg);
+    if (cancelBtn) cancelBtn.click();
+    return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: `改后库存读回校验未通过（期望 ${target}，实际 ${targetInput.value}）` };
+  }
 
   const saveBtn = findClickableButtonByText([/^保\s*存$/, /^保存$/, /^确定$/], dlg);
   if (!saveBtn) return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: "未找到保存按钮" };
   saveBtn.click();
   const closed = await pollUntil(() => !isVisible(dlg), 3500, 200, true);
-  return closed
-    ? { capped: true, previousStock: currentStock, targetSafeStock: target, reason: `已单向削顶 ${cleanSku}：${currentStock} -> ${target}` }
-    : { capped: false, previousStock: currentStock, targetSafeStock: target, reason: "点击保存后库存弹窗未关闭" };
+  if (!closed) {
+    return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: "点击保存后库存弹窗未关闭" };
+  }
+  const errToast = [...document.querySelectorAll<HTMLElement>("[role='alert'], [class*='-message-error']")]
+    .filter((el) => isVisible(el))
+    .map((el) => normText(el))
+    .find(Boolean);
+  if (errToast) {
+    return { capped: false, previousStock: currentStock, targetSafeStock: target, reason: `保存库存返回错误提示：${errToast}` };
+  }
+  const verifiedRow = findGoodsRowBySkuOnCurrentPage(cleanSku);
+  if (
+    verifiedRow &&
+    verifiedRow.currentStock !== null &&
+    verifiedRow.currentStock !== currentStock &&
+    verifiedRow.currentStock !== target
+  ) {
+    return {
+      capped: false,
+      previousStock: currentStock,
+      targetSafeStock: target,
+      reason: `保存后商品列表读回库存为 ${verifiedRow.currentStock}（期望 ${target}）`,
+    };
+  }
+  return { capped: true, previousStock: currentStock, targetSafeStock: target, reason: `已单向削顶 ${cleanSku}：${currentStock} -> ${target}` };
 }
 
 export async function handleScrapeAddressBook(params?: { targetWeaverNo?: string; maxPages?: number }): Promise<{ rows: ScrapedAddressRow[]; completeness: PageCompletenessSignals }> {

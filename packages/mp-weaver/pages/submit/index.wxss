@@ -97,14 +97,14 @@
 }
 
 .center-block { padding: 0 8rpx; }
-.refill-pill { border-radius: 999rpx; padding: 8rpx 20rpx; min-height: 64rpx; }
+.refill-pill { border-radius: 999rpx; padding: 12rpx 24rpx; min-height: 88rpx; }
 .act-title { line-height: 1.3; }
 .manual-bag-box { margin-top: 12rpx; }
 .demo-row { display: flex; gap: 16rpx; margin-top: 16rpx; }
 
 .demo-chip {
   flex: 1;
-  min-height: 76rpx;
+  min-height: 88rpx;
   border-radius: 16rpx;
   background: #eef0f4;
   font-size: 24rpx;
@@ -115,7 +115,7 @@
 .pin-ico { margin-top: 4rpx; }
 .addr-pick-txt { font-size: 30rpx; line-height: 1.34; }
 .slot-txt { font-size: 30rpx; }
-.copy-btn { min-height: 80rpx; padding: 0 20rpx; }
+.copy-btn { min-height: 88rpx; padding: 0 24rpx; }
 .code-sub { margin-top: 6rpx; line-height: 1.36; }
 .compact-act { padding: 22rpx 28rpx; min-height: 108rpx; margin-bottom: 16rpx; }
 .input-sm { height: 88rpx; min-height: 88rpx; }

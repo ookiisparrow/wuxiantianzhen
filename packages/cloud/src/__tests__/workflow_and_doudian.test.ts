@@ -48,6 +48,7 @@ import {
   getBlindReviewCardForReviewer,
   getHeadPatternForWeaver,
   handleWxPaySuccessWebhook,
+  importDouyinLogisticsCsv,
   ledgerKeyCourierClaim,
   ledgerKeyReturnAdvance,
   ledgerKeyReturnResaleBalance,
@@ -238,6 +239,9 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   await dispatchPoolTick(db, { nowUtcMs: t0 });
   const [pkgA] = await db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true);
   await respondDispatchOffer(db, { packageId: pkgA!._id, weaverId: w._id, action: "accept", nowUtcMs: t0 + 1000 });
+  const subA = await submitFinishedWork(db, { packageId: pkgA!._id, weaverId: w._id, photoSlots: { frontOnScaleCard: "f_a_1", sidePlumpness: "f_a_2" }, imageHashes: ["h_a_1", "h_a_2"], nowUtcMs: t0 + 1200 });
+  const revStock = await upsertReviewerAccount(db, { username: "rev_stock_qc", displayName: "质检员", password: "pass_stock_qc", nowUtcMs: t0 + 1200 });
+  await submitReviewerDecision(db, { reviewId: subA.reviewId!, reviewerId: revStock._id, verdict: "pass", dwellMs: 2500, nowUtcMs: t0 + 1500 });
   await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "DY_STOCK_A", refundStatus: "refunded" }], dispatchableAtMs: t0 + 2000, nowUtcMs: t0 + 2000 });
 
   await commitDouyinImport(db, { orderRows: [{ externalOrderId: "DY_STOCK_B", skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "上海市", city: "上海市", maskedName: "周*", maskedPhone: "132****0002" }], confirmZeroRefundsToday: true, dispatchableAtMs: t0 + 3000, nowUtcMs: t0 + 3000 });
@@ -722,8 +726,211 @@ test("Doudian plugin: 31-province avoid-4 short codes, sync gate, Lock 1, collis
   assert.equal(card.trackingNo, "JT2221925614293");
   assert.deepEqual(card.anomalyTypes, ["即将发运超时", "即将揽收超时"]);
 
+  // Batch fulfillment card lookup (pre-overflow X-ray acceleration)
+  const batchCards = await h2.admin<{ cards: Record<string, { found: boolean; weaverNo?: string; isMakingOrPast?: boolean }> }>(
+    "admin.batchLookupOrderFulfillmentCards",
+    { externalOrderIds: ["6931000000000000101", "6931000000000000101", "6999999999999999999"] },
+    tPick + DAY_MS,
+  );
+  assert.equal(batchCards.cards["6931000000000000101"]?.found, true);
+  assert.equal(batchCards.cards["6931000000000000101"]?.weaverNo, "ZJ26101");
+  assert.equal(batchCards.cards["6931000000000000101"]?.isMakingOrPast, true);
+  assert.equal(batchCards.cards["6999999999999999999"]?.found, false);
+
   // Address change trips dirty_addr_changed; Lock 1 allows cold_evicted once zero pre-ship packages remain
   await h2.weaver("oid_w_gate", "weaver.saveAddress", { contactName: "林织巧", contactPhone: "13922220001", province: "浙江省", city: "嘉兴市", district: "南湖区", detail: "搬家新址 99 号", isDefault: true }, tPick + DAY_MS + 100);
   assert.equal((await h2.db.get<UserDoc>(COLLECTIONS.USERS, wg))?.doudianAddrSyncState, "dirty_addr_changed");
   assert.equal((await h2.admin("admin.syncWeaverDoudianAddress", { userId: wg, state: "cold_evicted" }, tPick + DAY_MS + 200)).doudianAddrSyncState, "cold_evicted");
+});
+
+test("Bulk-preload logistics no-op skips redundant db.transaction on unchanged signed shipments while still recording newly arriving anomalies", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 9, 2, 0, 0) });
+  await seedAdminModularCatalog(h);
+  const { userId: wId } = await onboardWeaver(h, {
+    openid: "oid_w_log_noop",
+    phone: "13800990001",
+    pool: "live",
+    markSynced: true,
+    creditScore: 130,
+    setBankCard: true,
+  });
+  await h.admin("admin.generateBagStickers", { weaverId: wId, batchId: "BNOOP", codes: ["BAG-NOOP-01"] });
+
+  const extId = "6945000000000000881";
+  await h.admin(
+    "admin.commitDouyinCsv",
+    {
+      confirmZeroRefundsToday: true,
+      dispatchableAtMs: h.now + 100,
+      orderRows: [
+        {
+          externalOrderId: extId,
+          skuCode: "TZ-SASA-01",
+          qty: 1,
+          paidFen: 5800,
+          province: "浙江省",
+          city: "杭州市",
+          maskedName: "沈*",
+          maskedPhone: "138****8881",
+        },
+      ],
+    },
+    h.now + 100,
+  );
+  await h.cron("cron.dispatchTick", {}, h.now + 200);
+  const pkg = (await h.db.find<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, () => true))[0]!;
+  await h.weaver("oid_w_log_noop", "weaver.respondOffer", { packageId: pkg._id, decision: "accept" }, h.now + 500);
+  const tSeal = h.now + HOUR_MS;
+  await h.weaver(
+    "oid_w_log_noop",
+    "weaver.submitFinishedWork",
+    {
+      packageId: pkg._id,
+      photoSlots: { frontOnScaleCard: "f_noop", sidePlumpness: "s_noop" },
+      imageHashes: ["h_noop_1", "h_noop_2"],
+      bagStickerCode: "BAG-NOOP-01",
+      sealedPhotoFileId: "seal_noop",
+    },
+    tSeal,
+  );
+
+  const tPick = tSeal + 30 * MINUTE_MS;
+  const tSign = tPick + 2 * DAY_MS;
+  const firstRes = await importDouyinLogisticsCsv(h.db, {
+    rows: [
+      {
+        externalOrderId: extId,
+        trackingNo: "YT998800112233",
+        carrierCode: "yuantong",
+        pickedUpAtMs: tPick,
+        signedAtMs: tSign,
+      },
+    ],
+    nowUtcMs: tSign,
+  });
+  assert.equal(firstRes.shippedUpdated, 1);
+  assert.equal(firstRes.signedUpdated, 1);
+  const shipBefore = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  assert.equal(shipBefore?.status, "signed");
+  const versionAfterSigned = shipBefore!.version;
+
+  // Spy on db.transaction to prove bulk-preload skips redundant writes on unchanged signed shipments
+  let txCount = 0;
+  const origTx = h.db.transaction.bind(h.db);
+  h.db.transaction = (async <T>(fn: Parameters<typeof origTx>[0]): Promise<T> => {
+    txCount++;
+    return origTx(fn) as Promise<T>;
+  }) as typeof h.db.transaction;
+
+  try {
+    // 1. Re-importing identical already-signed row must open ZERO transactions
+    const noopRes = await importDouyinLogisticsCsv(h.db, {
+      rows: [
+        {
+          externalOrderId: extId,
+          trackingNo: "YT998800112233",
+          carrierCode: "yuantong",
+          pickedUpAtMs: tPick,
+          signedAtMs: tSign,
+        },
+      ],
+      nowUtcMs: tSign + HOUR_MS,
+    });
+    assert.equal(txCount, 0, "Unchanged already-signed shipment must skip db.transaction");
+    assert.equal(noopRes.pickupScheduledUpdated, 0);
+    assert.equal(noopRes.shippedUpdated, 0);
+    assert.equal(noopRes.signedUpdated, 0);
+    assert.deepEqual(noopRes.notFoundIds, []);
+    assert.equal((await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)))?.version, versionAfterSigned);
+
+    // 2. Newly arriving anomaly ("疑难件") on the same signed shipment MUST still open a transaction and persist
+    const anomalyRes = await importDouyinLogisticsCsv(h.db, {
+      rows: [
+        {
+          externalOrderId: extId,
+          trackingNo: "YT998800112233",
+          carrierCode: "yuantong",
+          pickedUpAtMs: tPick,
+          signedAtMs: tSign,
+          anomalyTypes: ["疑难件"],
+        },
+      ],
+      nowUtcMs: tSign + 2 * HOUR_MS,
+    });
+    assert.equal(txCount, 1, "New anomaly on already-signed shipment must open db.transaction to update");
+    assert.deepEqual(anomalyRes.notFoundIds, []);
+    const shipAfterAnomaly = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    assert.deepEqual(shipAfterAnomaly?.anomalyTypes, ["疑难件"]);
+    assert.equal(shipAfterAnomaly?.version, versionAfterSigned + 1);
+
+    // 3. Re-importing again with the already-recorded anomaly is once again a zero-tx no-op
+    txCount = 0;
+    await importDouyinLogisticsCsv(h.db, {
+      rows: [
+        {
+          externalOrderId: extId,
+          trackingNo: "YT998800112233",
+          carrierCode: "yuantong",
+          pickedUpAtMs: tPick,
+          signedAtMs: tSign,
+          anomalyTypes: ["疑难件"],
+        },
+      ],
+      nowUtcMs: tSign + 3 * HOUR_MS,
+    });
+    assert.equal(txCount, 0, "Already-recorded anomaly on signed shipment must not reopen db.transaction");
+  } finally {
+    h.db.transaction = origTx;
+  }
+});
+
+test("buyer.createOrder deduplicates server-side retries by idempotencyKey without double-locking stock", async () => {
+  const h = await createHarness();
+  const baseT = h.now;
+  await seedCatalog(h.db, { now: baseT });
+  await h.admin("admin.upsertWeaverProfile", {
+    userId: "usr_w_idem_01",
+    phone: "13800009911",
+    realName: "幂等织女",
+    weaverNo: "ZJ26991",
+    pool: "mp",
+    acceptingOrders: true,
+    sendAddress: { province: "浙江省", city: "嘉兴市", district: "南湖区", detail: "测试路 1 号" },
+    stockBySku: { "TZ-SASA-01": 1 },
+  });
+  await h.admin("admin.upsertProduct", {
+    _id: "prod_sasa_idem",
+    skuCode: "TZ-SASA-01",
+    saleType: "ready_stock",
+    title: "现货幂等款",
+    priceFen: 5800,
+    buyerShipFeeFen: 0,
+    isOnSale: true,
+  });
+  await h.buyer("oid_b_idem", "auth.login", { phone: "13900009922", nickname: "幂等买家" }, baseT);
+  const addr = await h.buyer("oid_b_idem", "buyer.saveAddress", {
+    contactName: "幂等买家",
+    contactPhone: "13900009922",
+    province: "浙江省",
+    city: "杭州市",
+    district: "西湖区",
+    detail: "文三路 88 号",
+  }, baseT);
+
+  const ord1 = await h.buyer("oid_b_idem", "buyer.createOrder", {
+    productId: "prod_sasa_idem",
+    receiverAddrId: addr._id,
+    qty: 1,
+    idempotencyKey: "idem_key_double_tap_01",
+  }, baseT + 100);
+  const ord2 = await h.buyer("oid_b_idem", "buyer.createOrder", {
+    productId: "prod_sasa_idem",
+    receiverAddrId: addr._id,
+    qty: 1,
+    idempotencyKey: "idem_key_double_tap_01",
+  }, baseT + 200);
+
+  assert.equal(ord2.order._id, ord1.order._id);
+  assert.equal(ord2.payment._id, ord1.payment._id);
+  assert.equal(ord2.payment.outTradeNo, ord1.payment.outTradeNo);
 });

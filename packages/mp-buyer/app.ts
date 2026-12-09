@@ -12,7 +12,7 @@ App({
       enabled: false,
       apiUrl: "http://127.0.0.1:3880/wxtz-api",
       devOrigin: "http://127.0.0.1:3880",
-      lanOrigin: "http://192.168.8.156:3880",
+      lanOrigin: "",
       openid: "oid_b_demo_01",
     },
   },

@@ -13,6 +13,7 @@ declare namespace chrome {
     const local: {
       get<T extends Record<string, any> = Record<string, any>>(keys?: string | string[] | null): Promise<T>;
       set(items: Record<string, any>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
     };
   }
   namespace permissions {

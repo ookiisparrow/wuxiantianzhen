@@ -52,12 +52,16 @@ export async function resolveMediaUrlBatch(ctx: CloudRequestContext, fileIds: re
   return Object.fromEntries(uniqueIds.map((fid) => [fid, fid]));
 }
 
-export async function submitImageChecksBatch(ctx: CloudRequestContext, fileIds: readonly string[], scene: 1 | 2 | 3 | 4 = 2, maxCount = MAX_UGC_IMAGES_PER_REQUEST): Promise<void> {
+export async function submitImageChecksBatch(
+  ctx: CloudRequestContext, fileIds: readonly string[], scene: 1 | 2 | 3 | 4 = 2, maxCount = MAX_UGC_IMAGES_PER_REQUEST, mediaType: 1 | 2 = 2,
+): Promise<void> {
   if (fileIds.length === 0) return;
   if (fileIds.length > maxCount) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `单次最多上传 ${maxCount} 张图片`);
   const validated = fileIds.map((fid, idx) => validateUserMediaId(fid, `media[${idx}]`));
   const urlMap = await resolveMediaUrlBatch(ctx, validated);
-  await Promise.all(validated.map((fid) => ctx.ports.contentSec.submitImageCheckAsync({ app: ctx.app, openid: ctx.openid ?? "", mediaUrl: urlMap[fid] ?? fid, scene })));
+  await Promise.all(
+    validated.map((fid) => ctx.ports.contentSec.submitImageCheckAsync({ app: ctx.app, openid: ctx.openid ?? "", mediaUrl: urlMap[fid] ?? fid, scene, ...(mediaType === 1 ? { mediaType: 1 as const } : {}) })),
+  );
 }
 
 type WithReviewPhotos = { photoFileIds: string[]; photoSlots?: { frontOnScaleCard: string; sidePlumpness: string } };
@@ -109,13 +113,15 @@ export function upsertUserAddress(
 export async function handleTicketSubmit({ ctx, now }: RouteContext, payload: Record<string, unknown>, role: "weaver" | "buyer", defaultType: TicketDoc["type"]): Promise<TicketDoc> {
   const u = await requireMiniProgramUser(ctx, role === "weaver" ? "mp-weaver" : "mp-buyer");
   const photoFileIds = optionalStringArray(payload.photoFileIds, "photoFileIds", MAX_UGC_IMAGES_PER_REQUEST);
+  const voiceFileId = optionalString(payload.voiceFileId, "voiceFileId");
   const content = requireString(payload.content, "content", 2000);
   const type = (optionalString(payload.type, "type", 40) ?? defaultType) as TicketDoc["type"];
   await submitImageChecksBatch(ctx, photoFileIds, 2);
+  if (voiceFileId) await submitImageChecksBatch(ctx, [voiceFileId], 2, 1, 1);
   if (!(await ctx.ports.contentSec.checkTextSafe({ app: ctx.app, openid: ctx.openid ?? "", content })).pass) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "反馈内容包含违规敏感信息");
   }
-  return submitTicket(ctx.db, { userId: u._id, role, type, relatedId: optionalString(payload.relatedId, "relatedId", 80), content, photoFileIds, nowUtcMs: now });
+  return submitTicket(ctx.db, { userId: u._id, role, type, relatedId: optionalString(payload.relatedId, "relatedId", 80), content, photoFileIds, voiceFileId, nowUtcMs: now });
 }
 
 export async function handleTicketList({ ctx }: RouteContext, payload: Record<string, unknown>, role: "weaver" | "buyer"): Promise<TicketDoc[]> {

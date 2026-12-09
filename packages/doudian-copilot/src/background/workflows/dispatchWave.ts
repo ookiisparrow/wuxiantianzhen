@@ -79,13 +79,26 @@ async function recordBlockedRefundForGroup(
   await appendLog("warn", "L0", `${prefix}${g.doudianAddressAlias}（${hitRefunds.join("、")}）`);
 }
 
-async function captureShippedWaybillsBestEffort(settings: CopilotSettings, maxPages = 5): Promise<string> {
+export async function captureShippedWaybillsBestEffort(
+  settings: CopilotSettings,
+  maxPages = 5,
+  opts?: {
+    targetOrderIds?: readonly string[];
+    maxAttempts?: number;
+    retryDelayMs?: number;
+    switchBackToPending?: boolean;
+    restorePhase?: "dispatching";
+  },
+): Promise<string> {
   const state = getLiveState();
-  if (!state.submittedAny) return "";
+  const rawExpected = opts?.targetOrderIds ?? state.submittedOrderIds ?? [];
+  if (!state.submittedAny && rawExpected.length === 0) return "";
+  let tabId: number | undefined;
   try {
-    const expectedIds = [...new Set((state.submittedOrderIds ?? []).map((s) => s.trim()).filter((s) => /^\d{15,22}$/.test(s)))];
+    const expectedIds = [...new Set(rawExpected.map((s) => s.trim()).filter((s) => /^\d{15,22}$/.test(s)))];
     await setWavePhase("capturing_waybills", "正在自动切「已寄件」回传已下单运单号给织女…");
-    const { tabId } = await ensureDoudianPage("online_post", 4200, state.pinnedTabId);
+    const ensured = await ensureDoudianPage("online_post", 4200, state.pinnedTabId);
+    tabId = ensured.tabId;
     state.pinnedTabId = tabId;
     await sendTabCommandToId(tabId, { type: "P0_SWITCH_ONLINE_POST_TAB", payload: { tab: "shipped" } }).catch(() => {});
 
@@ -93,7 +106,8 @@ async function captureShippedWaybillsBestEffort(settings: CopilotSettings, maxPa
     // Poll 已寄件 until every submitted orderId has a live non-cancelled waybill (or retry cap is reached).
     const collectedRows: ScrapedShippedRow[] = [];
     const seenExpected = new Set<string>();
-    const maxAttempts = expectedIds.length > 0 ? 4 : 1;
+    const maxAttempts = opts?.maxAttempts ?? (expectedIds.length > 0 ? 4 : 1);
+    const retryDelayMs = opts?.retryDelayMs ?? 2500;
     const useTargetedFilter = expectedIds.length > 0 && expectedIds.length <= 20;
 
     for (let attempt = 1; attempt <= maxAttempts && !state.stopRequested; attempt++) {
@@ -103,9 +117,9 @@ async function captureShippedWaybillsBestEffort(settings: CopilotSettings, maxPa
           "capturing_waybills",
           `等待快递分配剩余 ${missingNow.length} 个运单号（第 ${attempt}/${maxAttempts} 次刷新已寄件）…`,
         );
-        await swSleep(2500);
+        await swSleep(retryDelayMs);
       }
-      const queryOrderIds = useTargetedFilter && attempt < maxAttempts ? expectedIds : undefined;
+      const queryOrderIds = useTargetedFilter && (attempt < maxAttempts || Boolean(opts?.targetOrderIds)) ? expectedIds : undefined;
       const scraped = await sendTabCommandToId<{ rows: ScrapedShippedRow[] }>(tabId, {
         type: "P0_SCRAPE_SHIPPED_WAYBILLS",
         payload: queryOrderIds ? { maxPages: 1, orderIds: queryOrderIds } : { maxPages },
@@ -120,22 +134,38 @@ async function captureShippedWaybillsBestEffort(settings: CopilotSettings, maxPa
     }
 
     const deduped = deduplicateScrapedLogistics(collectedRows);
-    state.submittedAny = false;
-    state.submittedOrderIds = [];
-    if (deduped.rows.length > 0) {
-      const res = await callCloud<{ pickupScheduledUpdated: number }>(settings, "admin.importDouyinLogistics", { rows: deduped.rows });
+    const rowsToUpload = opts?.targetOrderIds && expectedIds.length > 0
+      ? deduped.rows.filter((r) => expectedIds.includes(r.externalOrderId))
+      : deduped.rows;
+    if (rowsToUpload.length > 0) {
+      const res = await callCloud<{ pickupScheduledUpdated: number }>(settings, "admin.importDouyinLogistics", { rows: rowsToUpload });
+      // ONLY clear uploaded orderIds AFTER cloud import succeeds!
+      const uploadedOrderIds = new Set(rowsToUpload.map((r) => r.externalOrderId));
+      const remainingOrderIds = (state.submittedOrderIds ?? []).filter((id) => !uploadedOrderIds.has(id));
+      state.submittedOrderIds = remainingOrderIds;
+      state.submittedAny = remainingOrderIds.length > 0;
+      await persistAutopilotState();
+
       const curDaily = await loadDailyProgress();
-      const waybillMsg = `，自动回传运单 ${deduped.rows.length} 个（待揽 ${res.pickupScheduledUpdated}）`;
+      const waybillMsg = `，自动回传运单 ${rowsToUpload.length} 个（待揽 ${res.pickupScheduledUpdated}）`;
       await saveDailyProgress({
         shippedAt: Date.now(),
-        shippedWaybillCount: curDaily.shippedWaybillCount + Math.max(res.pickupScheduledUpdated, seenExpected.size || deduped.rows.length),
+        shippedWaybillCount: curDaily.shippedWaybillCount + Math.max(res.pickupScheduledUpdated, seenExpected.size || rowsToUpload.length),
         shippedSummary: `已完成 ${state.waveCompletedWeavers} 位织女${waybillMsg}`,
       });
-      await appendLog("ok", "L0", `自动回传运单完成：抓取 ${deduped.rows.length} 个（新增待揽入库 ${res.pickupScheduledUpdated} 个）`);
+      await appendLog("ok", "L0", `自动回传运单完成：抓取 ${rowsToUpload.length} 个（新增待揽入库 ${res.pickupScheduledUpdated} 个）`);
       return waybillMsg;
     }
   } catch (err) {
     await appendLog("warn", "L0", `回传已寄件运单跳过：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (opts?.switchBackToPending && tabId !== undefined) {
+      await sendTabCommandToId(tabId, { type: "P0_SWITCH_ONLINE_POST_TAB", payload: { tab: "pending" } }).catch(() => {});
+    }
+    if (opts?.restorePhase === "dispatching" && state.phase === "capturing_waybills") {
+      state.phase = "dispatching";
+      await persistAutopilotState();
+    }
   }
   return "";
 }
@@ -272,6 +302,9 @@ async function finalizeWaveAndCaptureWaybills(settings: CopilotSettings): Promis
   const waybillMsg = state.submittedAny ? await captureShippedWaybillsBestEffort(settings, stopped ? 1 : 5) : "";
 
   const { waveCompletedWeavers: completed, waveSkippedWeavers: skipped } = state;
+  if (!stopped && !isPausedPhase(state.phase)) {
+    await saveDailyProgress({ dispatchAttemptedDateKey: getCstDateKey() });
+  }
   Object.assign(state, {
     running: false, phase: "idle", pendingConfirm: null, queue: [], cursor: 0, leaseUntilMs: undefined,
     currentTaskText: stopped ? "已人工暂停 · 随时可重新启动" : IDLE_TASK_TEXT,
@@ -308,6 +341,15 @@ async function executeVerifiedSubmitForGroup(params: {
     await removeException(`freight_over_limit:${g.weaverId}`);
     await removeException(`dispatch_blocked:${g.weaverId}`);
     await appendLog("ok", "L0", `✅ 自动发件成功：${g.doudianAddressAlias}（${submitRes.report.selectedCarrierText} ¥${((submitRes.report.estimatedFreightFen ?? 0) / 100).toFixed(2)}）`);
+    await persistAutopilotState();
+    // Immediately capture and upload this weaver's waybills so weavers don't wait for the entire wave to finish
+    await captureShippedWaybillsBestEffort(settings, 1, {
+      targetOrderIds: gatePayload.targetOrderIds,
+      maxAttempts: 2,
+      retryDelayMs: 1200,
+      switchBackToPending: true,
+      restorePhase: "dispatching",
+    });
     return { ok: true, circuitTripped: false };
   }
 
@@ -569,6 +611,35 @@ export async function advanceWaveStep(settings?: CopilotSettings): Promise<{ ok:
       return { ok: true, summary: `已就绪 ${g.doudianAddressAlias}（${cursor + 1}/${queue.length}），等待人工确认` };
     }
 
+    await setWavePhase("pre_dispatch_refund_check", `自动下单前秒查目标单售后状态：${g.doudianAddressAlias}…`);
+    let afRes: Awaited<ReturnType<typeof queryAftersalesForOrdersAndFlagMakingAlerts>>;
+    try {
+      afRes = await queryAftersalesForOrdersAndFlagMakingAlerts(cfg, targetOrderIds, { avoidTabId: tabId, syncToBackend: true });
+    } catch (err) {
+      if (await handleAuthErrorIfDetected(err)) throw err;
+      await pauseAutopilot("paused_circuit_breaker", {
+        id: "system:pre_dispatch_refund_incomplete",
+        kind: "system_error",
+        severity: "critical",
+        title: "自动下单前售后核验调用失败，已暂停发件防误发",
+        detail: err instanceof Error ? err.message : String(err),
+        targetPageKind: "aftersale_list",
+      });
+      return { ok: false, summary: "自动下单前售后核验失败，已暂停发件" };
+    }
+    if (!afRes.completeGuard.canCommit) {
+      return pauseForIncompleteAftersaleCheck(afRes);
+    }
+    await removeException("system:pre_dispatch_refund_incomplete");
+    const afRefundSet = new Set([...state.liveRefundedOrderIds, ...afRes.rows.map((r) => r.externalOrderId)]);
+    const hitAfRefunds = targetOrderIds.filter((id) => afRefundSet.has(id));
+    if (hitAfRefunds.length > 0) {
+      await recordBlockedRefundForGroup(g, hitAfRefunds, "⛔ 自动下单前按单秒查拦截退单不发件：", true);
+      state.cursor = ++cursor;
+      await persistAutopilotState();
+      continue;
+    }
+
     const execRes = await executeVerifiedSubmitForGroup({ tabId, group: g, settings: cfg, gatePayload });
     if (execRes.circuitTripped) return { ok: false, summary: "连续失败触发熔断，已安全停机" };
     state.cursor = ++cursor;
@@ -592,7 +663,9 @@ export function runDispatchWave(opts?: { singleWeaverId?: string; overrideMaxFre
 
       Object.assign(state, {
         waveId: `wave_${Date.now()}`, consecutiveFailures: 0, waveCompletedWeavers: 0, waveSkippedWeavers: 0,
-        waveTotalWeavers: 0, queue: [], cursor: 0, submittedAny: false, submittedOrderIds: [], overrideMaxFreightFen: opts?.overrideMaxFreightFen,
+        waveTotalWeavers: 0, queue: [], cursor: 0, submittedAny: false,
+        submittedOrderIds: Array.isArray(state.submittedOrderIds) ? state.submittedOrderIds : [],
+        overrideMaxFreightFen: opts?.overrideMaxFreightFen,
         pendingConfirm: null, confirmWebhookSentWaveId: undefined,
       });
       await persistAutopilotState();
@@ -618,9 +691,9 @@ export function runDispatchWave(opts?: { singleWeaverId?: string; overrideMaxFre
       }
       if (skippedAlreadyScheduledCount > 0) await appendLog("info", "L0", `已自动过滤 ${skippedAlreadyScheduledCount} 位仅含已预约取件（pickup_scheduled）的织女`);
 
-      await saveDailyProgress({ dispatchAttemptedDateKey: getCstDateKey() });
       Object.assign(state, { queue: runnable, cursor: 0, waveTotalWeavers: runnable.length });
       if (runnable.length === 0) {
+        await saveDailyProgress({ dispatchAttemptedDateKey: getCstDateKey() });
         const msg = quarantined.length > 0 ? `无安全可发织女（${quarantined.length} 位因地址未同步/改址已转入异常箱）` : "当前暂无待发抖店包裹";
         await appendLog("ok", "L0", msg);
         return { ok: true, summary: msg };
@@ -664,6 +737,14 @@ export async function handleConfirmPendingDispatch(decision: "submit" | "skip"):
       state.submittedOrderIds = [...new Set([...(state.submittedOrderIds ?? []), ...pc.targetOrderIds])];
       await saveDailyProgress({ shippedWeaverIds: [...(await loadDailyProgress()).shippedWeaverIds, g.weaverId] });
       await appendLog("ok", "L0", `人工确认完成下单：${g.doudianAddressAlias}`);
+      await persistAutopilotState();
+      await captureShippedWaybillsBestEffort(settings, 1, {
+        targetOrderIds: pc.targetOrderIds,
+        maxAttempts: 2,
+        retryDelayMs: 1200,
+        switchBackToPending: true,
+        restorePhase: "dispatching",
+      });
     } else {
       await setWavePhase("pre_dispatch_refund_check", `提交前秒查目标单售后状态：${g.doudianAddressAlias}…`);
       const afRes = await queryAftersalesForOrdersAndFlagMakingAlerts(settings, pc.targetOrderIds, { avoidTabId: state.pinnedTabId, syncToBackend: true });

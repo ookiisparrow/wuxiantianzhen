@@ -32,3 +32,13 @@
   min-height: 104rpx;
   margin-bottom: 16rpx;
 }
+
+.ticket-history {
+  min-height: 0;
+  margin-top: 12rpx;
+  margin-bottom: 16rpx;
+}
+
+.ticket-hist-card {
+  margin-bottom: 12rpx;
+}

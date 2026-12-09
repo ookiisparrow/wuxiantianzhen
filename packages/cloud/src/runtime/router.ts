@@ -3,6 +3,7 @@ import { AppError, ERROR_CODES, type ProductDoc } from "@wxtz/shared";
 import type { ApiResponse, CloudRequestContext, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig } from "./routes/types.ts";
 
 export type { ApiResponse, CloudRequestContext, ProductDoc, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig };
+export { requireAdminSession } from "./routes/guards.ts";
 
 type ChunkLoader = () => Promise<RouteMap>;
 
@@ -37,7 +38,7 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.liveSafeStockPlan", "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.promoteWeaverPool",
     "admin.syncWeaverDoudianAddress", "admin.listDoudianDispatchQueue", "admin.getCopilotStateSnapshot",
     "admin.recordAutoReship", "admin.recordSyncedDoudianFlags", "admin.reconcileDouyinShippingBills",
-    "admin.lookupOrderFulfillmentCard", "admin.reportDoudianAnomalies", "admin.importDouyinLogistics",
+    "admin.lookupOrderFulfillmentCard", "admin.batchLookupOrderFulfillmentCards", "admin.reportDoudianAnomalies", "admin.importDouyinLogistics",
     "admin.checkWeaverAddressDeletePreflight", "admin.exportSupplierYarnCsv", "admin.redownloadSupplierYarnCsv",
     "admin.exportBankPayoutCsv", "admin.redownloadBankPayoutCsv", "admin.voidSettlementBatch", "admin.confirmBankPayoutPaid",
     "admin.resolveRefund", "admin.recordDouyinReturnAtStation", "admin.completeReturnStationResale",

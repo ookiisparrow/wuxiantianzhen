@@ -410,7 +410,13 @@ test("5. Build artifact, manifest security boundaries & recursive content/backgr
   const doudianCs = manifest.content_scripts.find((c: any) => c.js.includes("content.js"));
   const adminBridgeCs = manifest.content_scripts.find((c: any) => c.js.includes("adminBridge.js"));
   assert.deepEqual(doudianCs?.matches, ["https://fxg.jinritemai.com/*"]);
-  assert.deepEqual(adminBridgeCs?.matches, ["https://*.tcloudbaseapp.com/*", "http://127.0.0.1/*", "http://localhost/*"]);
+  assert.deepEqual(adminBridgeCs?.matches, [
+    "https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com/*",
+    "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+  ]);
+  assert.ok(!JSON.stringify(manifest).includes("https://*.tcloudbaseapp.com/*"), "Wildcard *.tcloudbaseapp.com must be removed");
   assert.equal(manifest.content_scripts.length, 2);
   assert.ok(manifest.permissions.includes("alarms"));
   assert.ok(manifest.permissions.includes("notifications"));
@@ -430,7 +436,7 @@ test("5. Build artifact, manifest security boundaries & recursive content/backgr
 
   const swEntrySrc = fs.readFileSync(path.join(PKG_DIR, "src/background/serviceWorker.ts"), "utf8");
   assert.match(swEntrySrc, /if\s*\(sender\.id\s*!==\s*chrome\.runtime\.id\)\s*return\s+false/);
-  assert.match(swEntrySrc, /message\.type\s*!==\s*"BG_ADMIN_BRIDGE_PAIR"\s*\|\|\s*!isAllowedAdminBridgeTabUrl\(sender\.tab\.url\)/);
+  assert.match(swEntrySrc, /message\.type\s*!==\s*"BG_ADMIN_BRIDGE_PAIR"\s*\|\|\s*!isAllowedAdminBridgeTabUrl\(sender\.tab\.url,\s*\{\s*configuredEndpointUrl:\s*currentSettings\.endpointUrl\s*\}\)/);
 });
 
 test("6. Cloud router alignment: admin.reportDoudianAnomalies idempotency & chrome-extension CORS preflight", async () => {

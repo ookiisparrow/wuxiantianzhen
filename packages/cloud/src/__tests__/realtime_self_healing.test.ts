@@ -277,11 +277,11 @@ test("Early-make refund (<30min) lets weaver choose release_new vs keep_as_stock
 
   const r2 = await weaverResolveEarlyRefundChoice(db, { packageId: p2!._id, weaverId: w._id, choice: "keep_as_stock", nowUtcMs: t0 + 13 * MINUTE_MS });
   assert.equal(r2.status, "cancelled_made");
-  assert.equal(r2.stockRegistered, true);
+  assert.equal(r2.stockRegistered, false);
+  assert.equal(r2.pendingQcForStock, true);
 
   const stocks = await db.find<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, (s) => s.weaverId === w._id);
-  assert.equal(stocks.length, 1);
-  assert.equal(stocks[0]!.availableQty, 1);
+  assert.equal(stocks.length, 0);
 });
 
 test("Courier no-show triggers zero-human auto-reship, pushes courier phone to weaver dashboard, and auto-blocks carrier on 2nd no-show", async () => {

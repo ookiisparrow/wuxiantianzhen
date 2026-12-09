@@ -41,6 +41,7 @@ Page({
     currTipTitle: "",
     currTipNote: "",
     hasCurrTip: false,
+    inlineError: "",
     loadError: "",
     watermarks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   },
@@ -142,7 +143,7 @@ Page({
     this.setData({ showDrawer: false });
     wx?.showModal?.({
       title: "确认退回这一单？",
-      content: "退单后这一单会交回平台安排给其他织女，确定现在退单吗？",
+      content: "退回后这一单会交回给其他有空的姐妹，确定现在退回吗？",
       confirmText: "确认退单",
       cancelText: "再想想",
       success: (res: any) => {
@@ -151,7 +152,7 @@ Page({
           await callWeaverCloud("weaver.releaseOrder", { packageId: this.data.packageId, reason: "weaver_pattern_release" });
           if (this._unloaded) return;
           wx?.showToast?.({ title: "已退回订单", icon: "success" });
-          wx?.switchTab?.({ url: "/pages/orders/index", fail: () => wx?.navigateBack?.() });
+          wx?.switchTab?.({ url: "/pages/workbench/index", fail: () => wx?.navigateBack?.() });
         }, { fallbackErr: "退单失败，请稍后重试或联系客服。" });
       },
     });

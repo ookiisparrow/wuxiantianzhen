@@ -382,6 +382,7 @@ export interface ExternalOrderIndexDoc {
   _id: string;
   orderId: string;
   packageId: string;
+  parentExternalOrderId?: string;
   createdAt: number;
 }
 
@@ -542,6 +543,7 @@ export interface TicketDoc {
   relatedId?: string;
   content: string;
   photoFileIds: string[];
+  voiceFileId?: string;
   status: TicketStatus;
   reply?: string;
   handlerId?: string;
@@ -705,6 +707,8 @@ export interface SettlementBatchDoc {
   status: "exported" | "confirming" | "paid" | "voided";
   createdAt: number;
   confirmingAt?: number;
+  confirmLeaseOwner?: string;
+  confirmLeaseExpiresAt?: number;
   paidAt?: number;
   voidedAt?: number;
   voidReason?: string;

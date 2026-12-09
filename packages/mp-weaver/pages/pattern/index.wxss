@@ -116,8 +116,8 @@
   background: var(--p-cur-bg);
   color: var(--p-cur-ink);
   border-radius: 999rpx;
-  padding: 8rpx 20rpx;
-  min-height: 64rpx;
+  padding: 12rpx 24rpx;
+  min-height: 88rpx;
   font-size: 24rpx;
   font-weight: 600;
   gap: 10rpx;

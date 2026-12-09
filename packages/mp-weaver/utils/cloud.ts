@@ -28,6 +28,7 @@ export interface WeaverPackageRaw {
   latestRejectReason?: string;
   earlyRefundPendingAt?: number;
   aftersaleState?: string;
+  aftersaleNote?: string;
   shipmentPreview?: {
     status?: string;
     trackingNo?: string;
@@ -77,6 +78,8 @@ export interface WeaverDashboardData {
     samplePickupCode?: string;
     sampleShippedAt?: number;
     sampleWarehouse?: WeaverAddressDoc;
+    cooldownUntil?: number;
+    canReapply?: boolean;
   } | null;
   account?: { payableBalanceFen?: number; pendingConfirmFen?: number; monthEarnedFen?: number };
   incomeEntries?: Array<{ packageId: string; title?: string; qty?: number; craftFeeFen?: number; status?: string }>;

@@ -5,26 +5,26 @@ import {
   formatCstCompactYmd, formatDoudianAddressAlias, normalizeDoudianShopId, validateDoudianListingDraft,
   type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState,
   type DoudianListingDraftSpec, type DoudianPublishAction, type DoudianShipMode, type Fen,
-  type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type ProductDoc,
-  type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc,
+  type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type PhotoReviewDoc, type ProductDoc,
+  type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc,
   type YarnBomEntry, type YarnCatalogDoc, type YarnPriceSpec, type RegionCode,
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
-import { assertNotSelfOrder } from "../kit/auth.ts";
+import { assertNotSelfOrder, normalizeChinaMobilePhone } from "../kit/auth.ts";
 import { runBounded } from "../kit/concurrency.ts";
-import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, isHardProtectedConfigKey, mergeSystemConfig, readConfigValue } from "../kit/config.ts";
 import { encryptBankCard } from "../kit/crypto.ts";
 import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
-import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
+import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
 import { cancelPackageShipmentAndStickerTx } from "../kit/orderLifecycle.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalNonNegativeInt, optionalString, optionalStringArray,
   requireArray, requireBoundedInt, requireEnum, requireNonNegativeInt, requirePlainObject,
   requirePositiveInt, requireString,
 } from "../kit/parse.ts";
-import { releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
+import { registerCancelledPackageToWeaverStock, releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
@@ -339,6 +339,12 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
     status,
   };
   await db.put(COLLECTIONS.STYLES, doc);
+  if (status === "archived" && !skuCode.endsWith("-CUST")) {
+    const custStyle = await db.get<StyleDoc>(COLLECTIONS.STYLES, `${skuCode}-CUST`);
+    if (custStyle && custStyle.status !== "archived") {
+      await db.put(COLLECTIONS.STYLES, { ...custStyle, status: "archived" });
+    }
+  }
   return doc;
 }
 
@@ -551,6 +557,7 @@ export interface BagStickerReplenishRecord {
   mode: "solo" | "yarn";
   qty: number;
   batchId: string;
+  idempotencyKey?: string;
   remainingBefore: number;
   unusedCountAfter: number;
   replenishedAt: number;
@@ -679,9 +686,44 @@ export async function listBagStickerInventoryAndLowStock(
   };
 }
 
+const BAG_REPLENISH_RAPID_DEDUP_MS = 30_000;
+
+async function buildBagStickerReplenishReplay(
+  db: DbAdapter,
+  params: { weaverId: string; weaverNo: string; mode: "solo" | "yarn"; qty: number; batchId: string },
+) {
+  const [batchStickers, unusedStickers] = await Promise.all([
+    db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: params.weaverId, batchId: params.batchId }),
+    db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: params.weaverId, status: "unused" }),
+  ]);
+  const codes = batchStickers.map((s) => s.code).sort((a, b) => a.localeCompare(b));
+  return {
+    weaverId: params.weaverId,
+    weaverNo: params.weaverNo,
+    mode: params.mode,
+    qty: params.qty,
+    status: "sent" as const,
+    batchId: params.batchId,
+    createdCount: codes.length,
+    remainingCountAfter: unusedStickers.length,
+    codes,
+    csvContent: buildBagStickerCsv(codes, params.weaverNo, params.weaverId, params.batchId),
+    idempotentReplay: true,
+  };
+}
+
 export async function recordBagStickerReplenishment(
   db: DbAdapter,
-  params: { weaverId: string; mode: "solo" | "yarn"; qty?: number; note?: string; operatorId: string; nowUtcMs?: number },
+  params: {
+    weaverId: string;
+    mode: "solo" | "yarn";
+    qty?: number;
+    note?: string;
+    batchId?: string;
+    idempotencyKey?: string;
+    operatorId: string;
+    nowUtcMs?: number;
+  },
 ): Promise<{
   weaverId: string;
   weaverNo: string;
@@ -693,20 +735,111 @@ export async function recordBagStickerReplenishment(
   remainingCountAfter: number;
   codes: string[];
   csvContent: string;
+  idempotentReplay?: boolean;
 }> {
   const now = params.nowUtcMs ?? Date.now();
   const weaverId = requireString(params.weaverId, "weaverId");
   const mode = requireEnum(params.mode, "mode", ["solo", "yarn"] as const);
   const qty = optionalBoundedInt(params.qty, "qty", 1, 500) ?? DEFAULT_SETTINGS_VALUES.bagStickers.defaultReplenishQty;
   const customNote = optionalString(params.note, "note", 300);
+  const explicitBatchId = optionalString(params.batchId, "batchId", 80);
+  const idempotencyKey = optionalString(params.idempotencyKey, "idempotencyKey", 120);
 
   const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, weaverId);
   if (!weaver || weaver.funnelStage !== "approved" || weaver.exitStatus === "exited") {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仅可为正式在岗织女登记袋码补寄");
   }
+  const weaverNo = weaver.weaverNo ?? weaver._id;
 
+  const idemDocId = idempotencyKey
+    ? `${BAG_REPLENISH_PREFIX}idem:${idempotencyKey}`
+    : explicitBatchId
+      ? `${BAG_REPLENISH_PREFIX}batch:${explicitBatchId}`
+      : undefined;
+
+  if (idemDocId) {
+    const existingIdem = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId);
+    const doneBatchId = readConfigValue<string | undefined>(existingIdem, "batchId", undefined);
+    if (existingIdem && doneBatchId) {
+      const doneMode = readConfigValue<"solo" | "yarn">(existingIdem, "mode", mode);
+      const doneQty = readConfigValue<number>(existingIdem, "qty", qty);
+      return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode: doneMode, qty: doneQty, batchId: doneBatchId });
+    }
+    const claim = await db.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: idemDocId,
+      kind: "bag_sticker_replenish_idem",
+      weaverId,
+      mode,
+      qty,
+      value: { weaverId, mode, qty, inFlight: true },
+      updatedBy: params.operatorId,
+      updatedAt: now,
+    });
+    if (!claim.inserted) {
+      const raced = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, idemDocId);
+      const racedBatchId = readConfigValue<string | undefined>(raced, "batchId", undefined);
+      if (raced && racedBatchId) {
+        return buildBagStickerReplenishReplay(db, {
+          weaverId,
+          weaverNo,
+          mode: readConfigValue<"solo" | "yarn">(raced, "mode", mode),
+          qty: readConfigValue<number>(raced, "qty", qty),
+          batchId: racedBatchId,
+        });
+      }
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, "袋码补寄请求正在处理中，请勿重复提交");
+    }
+  } else {
+    const prevDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${BAG_REPLENISH_PREFIX}${weaverId}`);
+    const prevBatchId = readConfigValue<string | undefined>(prevDoc, "batchId", undefined);
+    const prevMode = readConfigValue<string | undefined>(prevDoc, "mode", undefined);
+    const prevQty = readConfigValue<number | undefined>(prevDoc, "qty", undefined);
+    const prevRepAt = readConfigValue<number | undefined>(prevDoc, "replenishedAt", undefined);
+    if (
+      prevBatchId &&
+      prevMode === mode &&
+      prevQty === qty &&
+      typeof prevRepAt === "number" &&
+      Math.abs(now - prevRepAt) <= BAG_REPLENISH_RAPID_DEDUP_MS
+    ) {
+      return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode, qty, batchId: prevBatchId });
+    }
+  }
+
+  if (explicitBatchId) {
+    const existingBatchStickers = await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, batchId: explicitBatchId }, undefined, { limit: 1 });
+    if (existingBatchStickers.length > 0) {
+      if (idemDocId) {
+        await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+          _id: idemDocId,
+          kind: "bag_sticker_replenish_idem",
+          weaverId,
+          mode,
+          qty,
+          batchId: explicitBatchId,
+          value: { weaverId, mode, qty, batchId: explicitBatchId },
+          updatedBy: params.operatorId,
+          updatedAt: now,
+        });
+      }
+      return buildBagStickerReplenishReplay(db, { weaverId, weaverNo, mode, qty, batchId: explicitBatchId });
+    }
+  }
+
+  let batch: BagStickerBatchResult;
   const remainingBefore = (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, status: "unused" })).length;
-  const batch = await generateBagStickerBatch(db, { weaverId, qty, nowUtcMs: now });
+  try {
+    batch = await generateBagStickerBatch(db, {
+      weaverId,
+      qty,
+      ...(explicitBatchId ? { batchId: explicitBatchId } : {}),
+      nowUtcMs: now,
+    });
+  } catch (err) {
+    if (idemDocId) await db.remove(COLLECTIONS.CONFIG, idemDocId).catch(() => {});
+    throw err;
+  }
+
   const remainingCountAfter = remainingBefore + batch.createdCount;
   const resolvedNote =
     customNote ??
@@ -720,6 +853,7 @@ export async function recordBagStickerReplenishment(
     mode,
     qty,
     batchId: batch.batchId,
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     remainingBefore,
     unusedCountAfter: remainingCountAfter,
     replenishedAt: now,
@@ -735,6 +869,16 @@ export async function recordBagStickerReplenishment(
     updatedBy: params.operatorId,
     updatedAt: now,
   });
+  if (idemDocId) {
+    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+      _id: idemDocId,
+      kind: "bag_sticker_replenish_idem",
+      ...record,
+      value: { ...record },
+      updatedBy: params.operatorId,
+      updatedAt: now,
+    });
+  }
 
   return {
     weaverId,
@@ -758,7 +902,11 @@ export async function upsertSystemConfig(
 
 export async function getSystemConfig(db: DbAdapter, key: string): Promise<SystemConfigDoc | null> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
-  return cleanKey ? db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey) : null;
+  if (!cleanKey) return null;
+  if (isHardProtectedConfigKey(cleanKey)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口读取");
+  }
+  return db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey);
 }
 
 export async function reassignManualHoldPackage(
@@ -804,10 +952,24 @@ export async function reassignManualHoldPackage(
 
   const orderSet = new Set(pkg.orderIds);
   const matchesReservation = (r: WeaverStockDoc["reservations"][number]) => orderSet.has(r.orderId) || r.packageId === pkg._id;
-  const matchingStockDocs = await db.findWhere<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matchesReservation),
-  );
+  const [matchingStockDocs, existingShip, approvedQcReviews] = await Promise.all([
+    db.findWhere<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matchesReservation),
+    ),
+    pkg.assignedWeaverId ? db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)) : Promise.resolve(null),
+    pkg.assignedWeaverId
+      ? db.findWhere<PhotoReviewDoc>(
+          COLLECTIONS.PHOTO_REVIEWS,
+          { targetId: pkg._id, scene: "shipment_qc", status: { $in: ["approved", "archived_skip"] } },
+          undefined,
+          { limit: 1 },
+        )
+      : Promise.resolve([] as PhotoReviewDoc[]),
+  ]);
   const stockDocIdsToRelease = [...new Set([...(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []), ...matchingStockDocs.map((d) => d._id)])];
+  const hasFinishedPhysicalItem = Boolean(
+    pkg.assignedWeaverId && (pkg.isReadyStockReuse || pkg.bagQrCode || existingShip || approvedQcReviews.length > 0),
+  );
 
   let cancelledPickupTaskId: string | undefined;
   let cancelledPickupOrderId: string | undefined;
@@ -826,7 +988,10 @@ export async function reassignManualHoldPackage(
     const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);
     cancelledPickupTaskId = cancelRes.cancelledTaskId;
     cancelledPickupOrderId = cancelRes.cancelledOrderId;
-    await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);
+    const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);
+    if (hasFinishedPhysicalItem && releaseRes.releasedUnits === 0) {
+      await registerCancelledPackageToWeaverStock(tx, pkg, now);
+    }
 
     if (!targetWeaver) return { package: resetPkg };
 
@@ -1085,6 +1250,7 @@ export interface PublishUnifiedCatalogItemInput {
 
 export interface PublishUnifiedCatalogItemResult {
   style: StyleDoc;
+  customStyle?: StyleDoc;
   product: ProductDoc;
   patternId: string;
   doudianDraftSpec: DoudianListingDraftSpec;
@@ -1144,9 +1310,11 @@ export async function publishUnifiedCatalogItem(
     saleType === "ready_stock" ? { kind: "spot", hours: 48 } : { kind: "presale", days: 5 }
   );
 
-  const [sourcePattern, existingStyle] = await Promise.all([
+  const custSkuCode = `${skuCode}-CUST`;
+  const [sourcePattern, existingStyle, existingCustStyle] = await Promise.all([
     db.get<PatternDoc>(COLLECTIONS.PATTERNS, patternId),
     db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode),
+    db.get<StyleDoc>(COLLECTIONS.STYLES, custSkuCode),
   ]);
   if (!sourcePattern) throw new AppError(ERROR_CODES.NOT_FOUND, `关联图解不存在：${patternId}`);
   if (sourcePattern.status !== "approved") {
@@ -1230,7 +1398,12 @@ export async function publishUnifiedCatalogItem(
       ? sourcePattern._id
       : `pat_${skuCode.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_v${sourcePattern.version}`;
 
-  const { style, product } = await db.transaction(async (tx) => {
+  const customCraftBonusFen =
+    input.customCraftBonusFen !== undefined
+      ? asNonNegativeFen(input.customCraftBonusFen)
+      : (existingStyle?.customCraftBonusFen ?? ZERO_FEN);
+
+  const { style, customStyle, product } = await db.transaction(async (tx) => {
     if (resolvedPatternId !== sourcePattern._id) {
       const clonedPattern: PatternDoc = {
         ...sourcePattern,
@@ -1280,7 +1453,7 @@ export async function publishUnifiedCatalogItem(
           ? { isZeroProfitSku: existingStyle.isZeroProfitSku }
           : {}),
       ...(input.customCraftBonusFen !== undefined
-        ? { customCraftBonusFen: asNonNegativeFen(input.customCraftBonusFen) }
+        ? { customCraftBonusFen }
         : existingStyle?.customCraftBonusFen !== undefined
           ? { customCraftBonusFen: existingStyle.customCraftBonusFen }
           : {}),
@@ -1300,6 +1473,20 @@ export async function publishUnifiedCatalogItem(
     };
     await tx.put(COLLECTIONS.STYLES, styleDoc);
 
+    let custStyleDoc: StyleDoc | undefined;
+    if (enableCustom) {
+      custStyleDoc = {
+        ...styleDoc,
+        _id: custSkuCode,
+        name: `${name}（纯毛线直绣定制）`,
+        craftFeeFen: addFen(craftFeeFen, customCraftBonusFen),
+        customCraftBonusFen,
+      };
+      await tx.put(COLLECTIONS.STYLES, custStyleDoc);
+    } else if (existingCustStyle && existingCustStyle.status !== "archived") {
+      await tx.put(COLLECTIONS.STYLES, { ...existingCustStyle, status: "archived" });
+    }
+
     const productDoc: ProductDoc = {
       _id: productId,
       skuCode,
@@ -1318,11 +1505,12 @@ export async function publishUnifiedCatalogItem(
     };
     await tx.put(COLLECTIONS.PRODUCTS, productDoc);
 
-    return { style: styleDoc, product: productDoc };
+    return { style: styleDoc, customStyle: custStyleDoc, product: productDoc };
   });
 
   return {
     style,
+    ...(customStyle ? { customStyle } : {}),
     product,
     patternId: resolvedPatternId,
     doudianDraftSpec,
@@ -1366,7 +1554,7 @@ export async function upsertWeaverProfileService(
 ): Promise<{ user: UserDoc; address: AddressDoc; stockCount: number }> {
   const now = opts.now ?? Date.now();
   const userId = optionalString(input.userId, "userId", 80) ?? newUserId();
-  const phone = requireString(input.phone, "phone", 32);
+  const phone = normalizeChinaMobilePhone(requireString(input.phone, "phone", 32));
   const realName = requireString(input.realName, "realName", 40);
   const nickname = optionalString(input.nickname, "nickname", 60) ?? realName;
   const weaverNo = requireString(input.weaverNo, "weaverNo", 32);
@@ -1393,7 +1581,8 @@ export async function upsertWeaverProfileService(
   const district = optionalString(addrIn.district, "sendAddress.district", 32) ?? "";
   const detail = requireString(addrIn.detail, "sendAddress.detail", 160);
   const contactName = optionalString(addrIn.contactName, "sendAddress.contactName", 40) ?? realName;
-  const contactPhone = optionalString(addrIn.contactPhone, "sendAddress.contactPhone", 32) ?? phone;
+  const rawContactPhone = optionalString(addrIn.contactPhone, "sendAddress.contactPhone", 32);
+  const contactPhone = rawContactPhone ? normalizeChinaMobilePhone(rawContactPhone) : phone;
 
   const [existing, phoneHits, noHits] = await Promise.all([
     db.get<UserDoc>(COLLECTIONS.USERS, userId),
@@ -1408,6 +1597,25 @@ export async function upsertWeaverProfileService(
   }
 
   const addrId = existing?.defaultSendAddrId ?? `addr_${userId}`;
+  if (existing && existing.pool === "live") {
+    const existingAddr = await db.get<AddressDoc>(COLLECTIONS.ADDRESSES, addrId);
+    const poolDemoted = pool !== "live";
+    const shopChanged = pool === "live" && normalizeDoudianShopId(existing.doudianShopId) !== doudianShopId;
+    const stateEvictedOrRetired = doudianAddrSyncState === "cold_evicted" || doudianAddrSyncState === "retired";
+    const addrMutated = Boolean(
+      existingAddr &&
+        (existingAddr.contactName !== contactName ||
+          existingAddr.contactPhone !== contactPhone ||
+          existingAddr.province !== province ||
+          existingAddr.city !== city ||
+          existingAddr.district !== district ||
+          existingAddr.detail !== detail),
+    );
+    const aliasMutated = existing.realName !== realName || existing.weaverNo !== weaverNo;
+    if (poolDemoted || shopChanged || stateEvictedOrRetired || (existing.doudianAddrSyncState === "synced" && (addrMutated || aliasMutated))) {
+      await assertLock1ZeroInFlightDouyin(db, userId, "修改抖店排产池、店铺、同步态或已同步发件地址");
+    }
+  }
   const addressDoc: AddressDoc = {
     _id: addrId,
     ownerUserId: userId,
@@ -1522,14 +1730,31 @@ export async function upsertWeaverProfileService(
         COLLECTIONS.WEAVER_STOCK,
         sid,
         () => true,
-        (cur) => ({
-          ...cur,
-          availableQty: qty,
-          items,
-          oldestCreatedAt,
-          version: cur.version + 1,
-          updatedAt: now,
-        }),
+        (cur) => {
+          const reservedCount = Math.max(0, cur.reservedQty);
+          const keptReserved = cur.items.slice(0, reservedCount);
+          while (keptReserved.length < reservedCount) {
+            keptReserved.push({ sourceType: "premade_quota" as const, createdAt: now });
+          }
+          const keptAvail = cur.items.slice(reservedCount, reservedCount + qty);
+          const extraNeeded = Math.max(0, qty - keptAvail.length);
+          const addedAvail = Array.from({ length: extraNeeded }, (_, i) => ({
+            sourceType: "premade_quota" as const,
+            createdAt: now - (i + 1) * DAY_MS,
+          }));
+          const mergedItems = [...keptReserved, ...keptAvail, ...addedAvail];
+          const nextOldest = mergedItems.length > 0
+            ? mergedItems.reduce((min, it) => (it.createdAt < min ? it.createdAt : min), mergedItems[0]!.createdAt)
+            : now;
+          return {
+            ...cur,
+            availableQty: qty,
+            items: mergedItems,
+            oldestCreatedAt: nextOldest,
+            version: cur.version + 1,
+            updatedAt: now,
+          };
+        },
       );
       if (!stkUpd.updated) {
         await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {

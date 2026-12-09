@@ -493,7 +493,8 @@ export async function reconcileAllWeaverAccounts(
   weaverIds?: readonly string[],
   opts?: { incremental?: boolean; nowUtcMs?: number; forceFullScan?: boolean },
 ): Promise<BatchReconciliationSummary> {
-  const useIncremental = opts?.incremental === true && opts?.forceFullScan !== true;
+  const isFullBatch = !weaverIds;
+  const useIncremental = isFullBatch && opts?.incremental === true && opts?.forceFullScan !== true;
   const now = opts?.nowUtcMs ?? Date.now();
 
   let checkpoint: LedgerReconcileCheckpointValue | null = null;
@@ -556,7 +557,7 @@ export async function reconcileAllWeaverAccounts(
   }
 
   // Persist checkpoint ONLY when 100% balanced (never poison checkpoint with mismatched state)
-  if (opts?.incremental === true && mismatches.length === 0 && (newEntriesApplied > 0 || selfHealedCount > 0 || !checkpoint)) {
+  if (isFullBatch && opts?.incremental === true && mismatches.length === 0 && (newEntriesApplied > 0 || selfHealedCount > 0 || !checkpoint)) {
     const boundaryIds: string[] = [];
     for (const e of entriesToScan) {
       if (e.createdAt === maxCreatedAt) boundaryIds.push(e._id);
@@ -566,21 +567,44 @@ export async function reconcileAllWeaverAccounts(
         if (!boundaryIds.includes(id)) boundaryIds.push(id);
       }
     }
-    const nextCheckpoint: LedgerReconcileCheckpointValue = {
-      upToCreatedAt: maxCreatedAt,
-      boundaryEntryIds: boundaryIds.slice(0, 500),
-      balancesByUser: Object.fromEntries(
-        [...computedMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0),
-      ),
-      totalEntriesVerified: (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied,
-      updatedAt: now,
-    };
-    await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-      _id: LEDGER_CHECKPOINT_DOC_ID,
-      value: { ...nextCheckpoint },
-      updatedBy: "system_reconcile",
-      updatedAt: now,
-    });
+    const overflowBoundary = boundaryIds.length > 500;
+    if (!(overflowBoundary && checkpoint && maxCreatedAt === checkpoint.upToCreatedAt)) {
+      const checkpointMap = overflowBoundary
+        ? new Map([...computedMap.entries()].map(([k, v]) => [k, { ...v }]))
+        : computedMap;
+      let excludedCount = 0;
+      if (overflowBoundary) {
+        const negDeltaMap = new Map<string, LiabilityDelta>();
+        for (const e of entriesToScan) {
+          if (e.createdAt !== maxCreatedAt) continue;
+          if (checkpoint && e.createdAt === checkpoint.upToCreatedAt && seenBoundary.has(e._id)) continue;
+          accumulateLiabilityDeltas(negDeltaMap, e.lines);
+          excludedCount++;
+        }
+        for (const [uid, d] of negDeltaMap) {
+          const cur = checkpointMap.get(uid);
+          if (!cur) continue;
+          cur.yarn -= d.yarn;
+          cur.payable -= d.payable;
+          cur.deposit -= d.deposit;
+        }
+      }
+      const nextCheckpoint: LedgerReconcileCheckpointValue = {
+        upToCreatedAt: maxCreatedAt,
+        boundaryEntryIds: overflowBoundary ? [] : boundaryIds,
+        balancesByUser: Object.fromEntries(
+          [...checkpointMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0),
+        ),
+        totalEntriesVerified: Math.max(0, (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied - excludedCount),
+        updatedAt: now,
+      };
+      await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+        _id: LEDGER_CHECKPOINT_DOC_ID,
+        value: { ...nextCheckpoint },
+        updatedBy: "system_reconcile",
+        updatedAt: now,
+      });
+    }
   }
 
   return {

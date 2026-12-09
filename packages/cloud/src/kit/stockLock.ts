@@ -201,14 +201,20 @@ async function releaseReservationsMatching(
   db: DbAdapter,
   matches: (r: Reservation) => boolean,
   nowUtcMs: number,
+  excludeStockDocIds?: readonly string[],
 ): Promise<{ releasedUnits: number; touchedDocs: number }> {
-  const docs = await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matches));
+  const excluded = excludeStockDocIds?.length ? new Set(excludeStockDocIds) : undefined;
+  const docs = await db.findWhere<WeaverStockDoc>(
+    COLLECTIONS.WEAVER_STOCK,
+    { reservedQty: { $gt: 0 } },
+    (d) => (!excluded || !excluded.has(d._id)) && d.reservations.some(matches),
+  );
   return releaseReservationsByDocIdsTx(db, docs.map((d) => d._id), matches, nowUtcMs);
 }
 
 export async function releaseStockReservationForOrderOrPackage(
   db: DbAdapter,
-  params: { orderIds: readonly string[]; packageId?: string; nowUtcMs?: number },
+  params: { orderIds: readonly string[]; packageId?: string; excludeStockDocIds?: readonly string[]; nowUtcMs?: number },
 ): Promise<number> {
   const orderSet = new Set(params.orderIds);
   return (
@@ -216,6 +222,7 @@ export async function releaseStockReservationForOrderOrPackage(
       db,
       (r) => orderSet.has(r.orderId) || (params.packageId !== undefined && r.packageId === params.packageId),
       params.nowUtcMs ?? Date.now(),
+      params.excludeStockDocIds,
     )
   ).releasedUnits;
 }

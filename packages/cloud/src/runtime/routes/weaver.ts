@@ -57,6 +57,9 @@ async function prepareShipmentSubmit(
   assertApprovedWeaver(u);
   const pkg = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
   if (!pkg || pkg.assignedWeaverId !== u._id || pkg.status !== expectedStatus) throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
+  if ((pkg.aftersaleState && pkg.aftersaleState !== "resolved") || pkg.earlyRefundPendingAt) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
+  }
   await submitImageChecksBatch(ctx, mediaIds, 2, mediaIds.length);
   const standardSelfShipReimbFen = u.shippingMode === "self_dropoff" && trackingNo
     ? await getConfigFen(ctx.db, "payment", "selfShipReimbFen", DEFAULT_SELF_SHIP_REIMB_FEN, 0)
@@ -99,7 +102,19 @@ export const routes: RouteMap = {
     const curFunnel = await ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id));
     if (!curFunnel || curFunnel.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
 
-    const receiverAddress = await getDefaultSampleWarehouseAddress(ctx.db);
+    let receiverAddress = await getDefaultSampleWarehouseAddress(ctx.db);
+    if (process.env.NODE_ENV !== "production") {
+      const whCfg = await getTypedConfig(ctx.db, "warehouse");
+      const customDetail = typeof whCfg.detail === "string" && whCfg.detail.trim() ? whCfg.detail.trim() : undefined;
+      const customFull = typeof whCfg.fullAddress === "string" && whCfg.fullAddress.trim() ? whCfg.fullAddress.trim() : undefined;
+      if (customDetail || customFull) {
+        receiverAddress = {
+          ...receiverAddress,
+          ...(customDetail ? { detail: customDetail } : {}),
+          ...(customFull ? { fullAddress: customFull } : {}),
+        };
+      }
+    }
     let senderAddress: AddressDoc | undefined;
     if (mode === "auto_pickup") {
       senderAddress = typeof p.detail === "string" && p.detail.trim().length > 0
@@ -133,7 +148,7 @@ export const routes: RouteMap = {
 
   "weaver.dashboard": withWeaver(async ({ ctx, now }, _p, u) => {
     const { startUtcMs: monthStart, endUtcMs: nextMonthStart } = cstMonthBounds(now);
-    const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, signedPkgs, recentIncomePkgs] =
+    const [account, funnel, packages, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] =
       await Promise.all([
         ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
         ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
@@ -145,13 +160,18 @@ export const routes: RouteMap = {
         getSkeinUnitFen(ctx.db),
         getConfigInt(ctx.db, "yarn", "minShipSkeins", 3, 1, 100),
         resolveDefaultWeaverSendAddress(ctx.db, u),
-        ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: "signed" }),
         ctx.db.findWhere<OrderPackageDoc>(
           COLLECTIONS.ORDER_PACKAGES,
-          { assignedWeaverId: u._id, status: { $in: ["signed", "settled_ready", "settled", "lost_compensated"] } },
-          undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 },
+          {
+            assignedWeaverId: u._id,
+            status: { $in: ["signed", "settled_ready", "settled", "lost_compensated"] },
+          },
+          undefined,
+          { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 },
         ),
       ]);
+    const signedPkgs = allIncomePkgs.filter((p) => p.status === "signed");
+    const recentIncomePkgs = [...allIncomePkgs].sort((a, b) => b.updatedAt - a.updatedAt);
     packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
 
     const readyShipIds = packages.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id));
@@ -206,7 +226,7 @@ export const routes: RouteMap = {
       };
     });
 
-    const monthPkgs = Array.from(new Map([...signedPkgs, ...recentIncomePkgs].map((p) => [p._id, p])).values()).filter((p) => {
+    const monthPkgs = allIncomePkgs.filter((p) => {
       const ts = p.signedAt ?? p.updatedAt;
       return ts >= monthStart && ts < nextMonthStart;
     });
@@ -238,6 +258,8 @@ export const routes: RouteMap = {
             sampleShippingMode: funnel.sampleShippingMode, sampleTrackingNo: funnel.sampleTrackingNo,
             samplePickupWindow: funnel.samplePickupWindow, samplePickupCode: funnel.samplePickupCode,
             sampleShippedAt: funnel.sampleShippedAt, sampleWarehouse,
+            ...(funnel.cooldownUntil !== undefined ? { cooldownUntil: funnel.cooldownUntil } : {}),
+            canReapply: funnel.stage === "rejected" && (!funnel.cooldownUntil || now >= funnel.cooldownUntil),
           }
         : null,
       account: { payableBalanceFen: account?.payableBalanceFen ?? ZERO_FEN, pendingConfirmFen: sumCraft(signedPkgs), monthEarnedFen: sumCraft(monthPkgs) },

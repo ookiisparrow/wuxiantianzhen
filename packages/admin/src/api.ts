@@ -5,7 +5,12 @@ export interface AdminClientOptions {
 }
 
 type ApiEnvelope<T> = { ok?: boolean; data?: T; code?: string; message?: string };
-type DouyinCsvParams = { orderRows: unknown[]; refundRows?: unknown[]; confirmZeroRefundsToday?: boolean };
+type DouyinCsvParams = {
+  orderRows: unknown[];
+  refundRows?: unknown[];
+  closedRefundExternalIds?: string[];
+  confirmZeroRefundsToday?: boolean;
+};
 type ReviewerParams = {
   username: string;
   displayName: string;
@@ -59,7 +64,7 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       }),
     getOverview: () => invoke("admin.overview"),
     previewDouyinCsv: (params: DouyinCsvParams) => invoke("admin.previewDouyinCsv", params),
-    commitDouyinCsv: (params: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number }) =>
+    commitDouyinCsv: (params: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number; autoDispatchNow?: boolean }) =>
       invoke("admin.commitDouyinCsv", params),
     upsertReviewer: (params: ReviewerParams) => invoke("admin.upsertReviewer", params),
     listReviewers: () => invoke("admin.listReviewers"),

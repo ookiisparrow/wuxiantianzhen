@@ -12,6 +12,7 @@ import {
   formatCstDateTime,
   getYarnLib,
   isAdminAuthed,
+  isValidHttpUrl,
 } from "./f3b3Core.js";
 
 export function effectiveRightCollapsed() {
@@ -33,7 +34,12 @@ function getDispatchGroups() {
         .map((s) => s.trim())
         .filter(Boolean);
       const unscheduledCount = Number(g.unscheduledPackageCount ?? g.packageCount ?? orderNos.length ?? 0);
-      const isUrgent = g.riskLevel === "urgent" || g.riskLevel === "deadline_urgent" || Boolean(g.preferJdUrgentRelay);
+      const isUrgent =
+        g.riskLevel === "urgent" ||
+        g.riskLevel === "deadline_urgent" ||
+        Boolean(g.preferJdUrgentRelay) ||
+        Number(g.urgentPackageCount || 0) > 0 ||
+        (Array.isArray(g.riskTags) && g.riskTags.some((t) => /加急|临期|超时|urgent/i.test(String(t))));
       const isCollision = g.riskLevel === "collision_high_risk";
       const mixRisk = isCollision
         ? "同城异款高危撞车"
@@ -48,6 +54,7 @@ function getDispatchGroups() {
         weaverNo: g.weaverNo || g.weaverId || "",
         name: g.doudianAddressAlias || g.weaverNo || g.weaverId || "织女",
         pkgs: unscheduledCount,
+        isUrgent,
         tag: isUrgent ? "临期加急" : unscheduledCount >= 3 ? "满 3 包" : "常规波次",
         tagCls: isUrgent ? "b-err" : unscheduledCount >= 3 ? "b-brand" : "b-muted",
         mixRisk,
@@ -61,11 +68,14 @@ function getDispatchGroups() {
 
 export function readyStats() {
   const list = getDispatchGroups();
+  const urgentList = list.filter((w) => w.isUrgent);
   return {
     list,
+    urgentList,
+    urgentWeaverIds: urgentList.map((w) => w.weaverId).filter(Boolean),
     weavers: list.length,
     totalPkgs: list.reduce((s, w) => s + w.pkgs, 0),
-    urgentPkgs: list.filter((w) => w.tagCls === "b-err").reduce((s, w) => s + w.pkgs, 0),
+    urgentPkgs: urgentList.reduce((s, w) => s + w.pkgs, 0),
   };
 }
 
@@ -208,7 +218,7 @@ export function renderPhonePreviewHtml() {
       ${p.isZeroProfitSku ? `
         <div class="transparent-box tabular">
           <strong>公开透明成本拆解（无利润专款）：</strong><br/>
-          手艺人净工价 ¥${p.craftFeeYuan} · 毛线与辅料 ¥${(Math.max(eco.materialCostWithWaste, p.yarnPoolYuan) + Number(p.accessoryYuan || 0)).toFixed(1)} · 运费补贴 ¥${p.shipShareYuan} · 通道费 ¥${eco.platformFee.toFixed(1)}
+          手艺人净工价 ¥${p.craftFeeYuan} · 毛线与辅料 ¥${Math.max(eco.materialCostWithWaste, Number(p.yarnPoolYuan || 0)).toFixed(1)} · 运费补贴 ¥${p.shipShareYuan} · 通道费 ¥${eco.platformFee.toFixed(1)}
         </div>
       ` : `
         <div style="background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 9px;font-size:var(--fs-xs);color:var(--ink-mid);line-height:1.45">
@@ -251,8 +261,11 @@ export function patchProductDerivedUI() {
   }
   const pubAllBtn = document.getElementById("btnProdPubAll");
   const pubMiniBtn = document.getElementById("btnProdPubMini");
-  if (pubAllBtn) pubAllBtn.disabled = eco.yarnPoolDeficit || hasOutOfStock || !titleOk;
-  if (pubMiniBtn) pubMiniBtn.disabled = eco.yarnPoolDeficit || hasOutOfStock || !titleOk;
+  const dlXlsxBtn = document.getElementById("btnProdDownloadXlsx");
+  const publishBlocked = eco.yarnPoolDeficit || hasOutOfStock || !titleOk;
+  if (pubAllBtn) pubAllBtn.disabled = publishBlocked;
+  if (pubMiniBtn) pubMiniBtn.disabled = publishBlocked;
+  if (dlXlsxBtn) dlXlsxBtn.disabled = publishBlocked;
 
   const marginBar = document.getElementById("marginBarMount");
   if (marginBar) {
@@ -592,7 +605,7 @@ function renderAftersaleKanbanView() {
           <div class="row-item" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
             <div>
               <strong>退款单 ${escHtml(it._id)} · 包裹 ${escHtml(it.packageId)}</strong>
-              <div class="q-sub">已预付 ¥${fenToYuan(it.advancePaidFen || 0)} · 待补尾款 ¥${fenToYuan(it.balancePendingFen || 0)} · 状态 ${escHtml(it.returnStationStatus || "pending_resale")}</div>
+              <div class="q-sub">已预付 ¥${fenToYuan(it.returnAdvanceFen || 0)} · 待补尾款 ¥${fenToYuan(it.returnBalanceFen || 0)} · 状态 ${escHtml(it.returnStationStatus || "pending_resale")}</div>
             </div>
             <button class="btn btn-soft btn-xs" data-tab="finance" type="button">去财务页核销重售尾款 →</button>
           </div>
@@ -857,11 +870,11 @@ function renderProductStudioView() {
         <div class="form-grid-3">
           <div class="field"><label for="inpProdPrice">零售售价（元）</label><input id="inpProdPrice" type="number" step="1" min="1" value="${p.priceYuan}" /></div>
           <div class="field"><label for="inpProdCraft">织女纯工价（元）</label><input id="inpProdCraft" type="number" step="0.5" min="0" value="${p.craftFeeYuan}" /></div>
-          <fieldset class="field-group">
+          <fieldset class="field-group" style="min-width:0">
             <legend class="field-legend">毛线池划入 / 运费补贴（元）</legend>
-            <div style="display:flex;gap:5px">
-              <input id="inpProdYarnPool" type="number" step="0.5" min="0" value="${p.yarnPoolYuan}" aria-label="毛线池划入" style="flex:1;min-height:36px;padding:6px 8px;border-radius:7px;border:1px solid ${eco.yarnPoolDeficit ? "var(--err)" : "var(--line-strong)"};font-size:var(--fs-sm)" />
-              <input id="inpProdShipShare" type="number" step="0.5" min="0" value="${p.shipShareYuan}" aria-label="运费补贴" style="flex:1;min-height:36px;padding:6px 8px;border-radius:7px;border:1px solid var(--line-strong);font-size:var(--fs-sm)" />
+            <div style="display:flex;gap:5px;min-width:0">
+              <input id="inpProdYarnPool" type="number" step="0.5" min="0" value="${p.yarnPoolYuan}" aria-label="毛线池划入" style="flex:1;min-width:0;width:0;min-height:36px;padding:6px 8px;border-radius:7px;border:1px solid ${eco.yarnPoolDeficit ? "var(--err)" : "var(--line-strong)"};font-size:var(--fs-sm)" />
+              <input id="inpProdShipShare" type="number" step="0.5" min="0" value="${p.shipShareYuan}" aria-label="运费补贴" style="flex:1;min-width:0;width:0;min-height:36px;padding:6px 8px;border-radius:7px;border:1px solid var(--line-strong);font-size:var(--fs-sm)" />
             </div>
           </fieldset>
         </div>
@@ -912,7 +925,7 @@ function renderProductStudioView() {
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="q-sub">写入 CloudBase 图解 / 款式 / 商品，并按收口方式驱动本机助手克隆抖店或下载官方 .xlsx。</div>
           <div style="display:flex;gap:7px;flex-wrap:wrap">
-            <button class="btn btn-ghost btn-sm" id="btnProdDownloadXlsx" type="button">下载官方 .xlsx</button>
+            <button class="btn btn-ghost btn-sm" id="btnProdDownloadXlsx" ${eco.yarnPoolDeficit || eco.outOfStockYarns.length > 0 || !titleOk ? "disabled" : ""} type="button">下载官方 .xlsx</button>
             <button class="btn btn-soft btn-sm" id="btnProdPubMini" ${eco.yarnPoolDeficit || eco.outOfStockYarns.length > 0 || !titleOk ? "disabled" : ""} type="button">只发布云端与小程序</button>
             <button class="btn btn-primary btn-sm" id="btnProdPubAll" ${eco.yarnPoolDeficit || eco.outOfStockYarns.length > 0 || !titleOk ? "disabled" : ""} type="button">一键发布三端 + 克隆抖店</button>
           </div>
@@ -1020,6 +1033,7 @@ function renderSecondaryPages(tab) {
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               <input id="inpClaim_${escHtml(c._id)}" type="number" step="1" min="0" value="40" style="min-height:34px;padding:4px 8px;border:1px solid var(--line-strong);border-radius:7px;font-size:var(--fs-xs);width:92px" aria-label="实收赔付元" />
+              <input id="inpClaimRef_${escHtml(c._id)}" type="text" placeholder="快递理赔单号" style="min-height:34px;padding:4px 8px;border:1px solid var(--line-strong);border-radius:7px;font-size:var(--fs-xs);width:140px" aria-label="快递理赔单号" />
               <button class="btn btn-ok btn-xs" data-claim-recover="${escHtml(c._id)}" type="button">赔付到账核销</button>
               <button class="btn btn-ghost btn-xs" data-claim-bad="${escHtml(c._id)}" type="button">坏账核销</button>
             </div>
@@ -1311,6 +1325,11 @@ function renderSecondaryPages(tab) {
             <input id="inpDevName" style="flex:1;min-width:180px" value="${escHtml(STATE.newDeviceName)}" placeholder="输入设备备注名（如：杭州运营机 #2）" />
             <button class="btn btn-primary btn-xs" id="btnIssueDevice" type="button">签发 30 天配对码</button>
           </div>
+          <div class="filter-bar" style="margin-top:6px">
+            <label for="inpWorkstationToken" class="sr-only">本机电脑助手访问令牌</label>
+            <input id="inpWorkstationToken" type="password" style="flex:1;min-width:180px" value="${escHtml(STATE.workstationToken || "")}" placeholder="本机助手 X-Workstation-Token（线上托管页连接 :3881 时填写）" />
+            <button class="btn btn-soft btn-xs" id="btnSaveWorkstationToken" type="button">保存工作站令牌</button>
+          </div>
           ${STATE.issuedDeviceBanner ? `
             <div class="secret-banner" id="issuedDeviceBanner">
               <div class="kv-line">
@@ -1527,7 +1546,7 @@ function renderSecondaryPages(tab) {
       <div class="sub-panel">
         <div class="kv-line"><strong>第 1 / 2 跳 · 订单表与退单表导入（防漏退、自动合单进冷静期）</strong><span class="badge b-brand">冷静期：预售 ${cfg.doudian.presaleCoolMin} 分 / 现货 ${cfg.doudian.spotCoolMin} 分</span></div>
         <div class="row-item"><label for="csvOrderFile">① 抖店订单表 (.csv)${STATE.csvOrderFileName ? ` · 已选 ${escHtml(STATE.csvOrderFileName)} (${STATE.csvOrderRows.length} 行)` : ""}</label><input id="csvOrderFile" type="file" accept=".csv,.txt" /></div>
-        <div class="row-item"><label for="csvRefundFile">② 抖店退单表 (.csv)${STATE.csvRefundFileName ? ` · 已选 ${escHtml(STATE.csvRefundFileName)} (${(STATE.csvRefundRows || []).length} 行)` : ""}</label><input id="csvRefundFile" type="file" accept=".csv,.txt" /></div>
+        <div class="row-item"><label for="csvRefundFile">② 抖店退单表 (.csv)${STATE.csvRefundFileName ? ` · 已选 ${escHtml(STATE.csvRefundFileName)} (${(STATE.csvRefundRows || []).length} 行${STATE.csvClosedRefundExternalIds?.length ? `，关闭撤回 ${STATE.csvClosedRefundExternalIds.length} 单` : ""})` : ""}</label><input id="csvRefundFile" type="file" accept=".csv,.txt" /></div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center">
             <label style="display:inline-flex;align-items:center;gap:7px;min-height:36px;cursor:pointer"><input type="checkbox" id="chkZeroRefund" ${STATE.csvZeroRefund ? "checked" : ""} /> 今日确认零退单</label>
@@ -1581,6 +1600,7 @@ function renderSecondaryPages(tab) {
 }
 
 function renderRightAutopilot() {
+  if (!isAdminAuthed()) return "";
   const rs = readyStats();
   if (effectiveRightCollapsed()) {
     return `<aside id="rightAutopilotAside" class="collapsed-rail" aria-label="已收起的自动驾驶侧栏">
@@ -1592,7 +1612,15 @@ function renderRightAutopilot() {
 
   const shipPolicy = getSettingsDefaults().doudian.shipPolicy;
   const policyLabel = shipPolicy === "dual" ? "双波次：10:30 / 15:30" : shipPolicy === "single" ? "单波次：15:30 统一发" : "纯手动随时发";
-  const sweep = STATE.wsSnapshot?.lastReadonlySweep;
+  const wsSnap = STATE.wsSnapshot || null;
+  const sweep = wsSnap?.lastReadonlySweep;
+  const riskPaused = wsSnap?.riskPaused || null;
+  const riskExportUrl = riskPaused?.exportPageUrl && isValidHttpUrl(riskPaused.exportPageUrl) ? String(riskPaused.exportPageUrl).trim() : "";
+  const frontierOnline = Boolean(wsSnap?.frontierStatus?.installed && wsSnap?.frontierStatus?.wsReadyState === 1);
+  const currentSyncMode =
+    wsSnap?.config?.syncMode === "page_json" || wsSnap?.config?.syncMode === "scheduled_csv"
+      ? wsSnap.config.syncMode
+      : "auto";
   const weaverHtml = STATE.showWeaverRows ? `<div style="display:flex;flex-direction:column;gap:6px">
     ${rs.list.map((w) => {
       const orderCsv = w.orderNos.join(",");
@@ -1718,7 +1746,45 @@ function renderRightAutopilot() {
       </div>
     </div>
 
-    <div class="sec-lbl"><span>本机抖店工作站（ws://127.0.0.1:3881）</span></div>
+    ${riskPaused ? `<div class="guard-note" id="wsRiskPausedAlert" role="alert" style="margin:0 0 8px;background:var(--err-bg,#FEF2F2);border:1px solid var(--err-line,#FECACA);color:var(--err);display:flex;flex-direction:column;gap:6px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+        <strong>⛔ 自动巡航已暂停（风控/验证门禁）</strong>
+        <span class="badge b-err">RISK_PAUSED</span>
+      </div>
+      <div style="font-size:11px;line-height:1.45">${escHtml(riskPaused.reason || "抖店触发安全验证，请人工在浏览器完成后恢复自动巡航")}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        ${riskExportUrl ? `<a class="btn btn-ghost btn-compact" href="${escHtml(riskExportUrl)}" target="_blank" rel="noopener noreferrer">前往抖店验证页 ↗</a>` : ""}
+        <button class="btn btn-primary btn-compact" data-ws-action="resume-risk-pause" type="button">已完成验证，恢复自动巡航</button>
+      </div>
+    </div>` : ""}
+
+    ${wsSnap?.lastOrderPull?.overflowWarning?.overflow ? `<div class="ex-box" style="margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+        <strong>⚠️ 建议切定时导单 CSV（已达 ${Number(wsSnap.lastOrderPull.overflowWarning.utilizationPct || 100)}%）</strong>
+        <button class="btn btn-soft btn-compact" data-tab="csv" type="button">去导单 CSV</button>
+      </div>
+      <div style="font-size:11px;line-height:1.45">${escHtml(wsSnap.lastOrderPull.overflowWarning.reason || "当前订单规模接近页面直抓阈值")}</div>
+    </div>` : ""}
+
+    <div class="sec-lbl">
+      <span>本机抖店工作站（ws://127.0.0.1:3881）</span>
+      <span class="badge ${frontierOnline ? "b-ok" : "b-muted"}" id="wsFrontierBadge">${frontierOnline ? "实时推送在线" : (STATE.wsOnline ? "实时推送待机" : "推送离线")}</span>
+    </div>
+    <div class="slim-row">
+      <label for="selWsSyncMode" style="font-size:var(--fs-xs);color:var(--ink-mid)">同步策略</label>
+      <select id="selWsSyncMode" data-ws-sync-mode style="min-height:28px;padding:2px 6px;border:1px solid var(--line-strong);border-radius:6px;font-size:var(--fs-xs);background:var(--card);color:var(--ink)" ${!STATE.wsOnline ? "disabled" : ""}>
+        <option value="auto"${currentSyncMode === "auto" ? " selected" : ""}>智能切换 (auto)</option>
+        <option value="page_json"${currentSyncMode === "page_json" ? " selected" : ""}>页面直调 (page_json)</option>
+        <option value="scheduled_csv"${currentSyncMode === "scheduled_csv" ? " selected" : ""}>定时导表 (scheduled_csv)</option>
+      </select>
+    </div>
+    <div class="slim-row">
+      <span>热文件夹与导出中心</span>
+      <div style="display:flex;gap:4px">
+        <button class="btn btn-soft btn-compact" data-ws-action="scan-hotfolder" ${!STATE.wsOnline ? "disabled" : ""} type="button">扫描热文件夹</button>
+        <button class="btn btn-ghost btn-compact" data-ws-action="trigger-export" data-report-kind="orders" ${!STATE.wsOnline ? "disabled" : ""} type="button">触发订单导表</button>
+      </div>
+    </div>
     <div class="slim-row">
       <span>6 页只读巡检 ${sweep ? `<strong style="color:var(--ok)">品${sweep.products?.length ?? 0}/址${sweep.addressBook?.normalAddressCount ?? 0}</strong>` : `<strong style="color:var(--ink-sub)">${STATE.wsOnline ? "待命" : "离线"}</strong>`}</span>
       <button class="btn btn-soft btn-compact" data-wave="readonly" type="button">巡检</button>
@@ -1787,6 +1853,10 @@ export function renderWorkstationRailOnly() {
     if (lbl) lbl.textContent = STATE.wsOnline ? "助手在线" : "助手离线";
   }
   const aside = document.getElementById("rightAutopilotAside");
+  if (!isAdminAuthed()) {
+    if (aside) aside.remove();
+    return;
+  }
   if (!aside) {
     renderAll();
     return;

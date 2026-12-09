@@ -9,6 +9,8 @@ export interface StockDrawerWriterOptions {
   currentProducts: readonly ParsedDoudianProduct[];
   /** Only auto-increase shelf stock when sold out (0) or deficit >= minIncreaseDelta (default 3). */
   minIncreaseDelta?: number;
+  /** S-09: Emergency stop predicate checked before every SKU update. */
+  shouldAbort?: () => boolean;
 }
 
 /**
@@ -35,6 +37,7 @@ export async function runStockDrawerSyncWriter(
   const details: StockSyncResult["details"] = [];
 
   for (const target of targets) {
+    if (opts.shouldAbort?.()) break;
     const cleanSku = target.skuCode.trim().toUpperCase();
     const matched = (target.productId ? byProdId.get(target.productId.trim()) : undefined) ?? bySku.get(cleanSku);
     if (!matched && target.currentShelfStock === undefined) {

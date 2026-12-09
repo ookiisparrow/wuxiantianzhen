@@ -53,8 +53,16 @@ function parseDoudianMoneyToFen(raw: unknown, assumeFenIfInt = true): number {
 }
 
 // ============================================================================
-// 1. 商品列表 /product/tproduct/list
+// 1. 商品列表 /product/tproduct/list & SKU 预览 /product/tproduct/previewOnline
 // ============================================================================
+export interface ParsedDoudianProductSku {
+  skuId: string;
+  code?: string;
+  stockNum: number;
+  priceFen?: number;
+  specText?: string;
+}
+
 export interface ParsedDoudianProduct {
   productId: string;
   title: string;
@@ -71,6 +79,58 @@ export interface ParsedDoudianProduct {
   leafCid?: string;
   checkStatus: number;
   status: number;
+  skus?: ParsedDoudianProductSku[];
+}
+
+export interface ParsedDoudianSkuPreviewItem {
+  skuId: string;
+  code: string;
+  stockNum: number;
+  stepStockNum: number;
+  lockStockNum: number;
+  skuType: number;
+  specDetailIds: number[];
+  priceFen: number;
+  skuStatus?: boolean;
+}
+
+export interface ParsedDoudianSkuPreview {
+  productId: string;
+  reqToken: string;
+  skuLockInfos: Record<string, unknown>;
+  skus: ParsedDoudianSkuPreviewItem[];
+}
+
+function parseEmbeddedProductSkus(item: Record<string, unknown>): ParsedDoudianProductSku[] {
+  const rawSkus = Array.isArray(item.skus)
+    ? item.skus
+    : Array.isArray(item.spec_prices)
+      ? item.spec_prices
+      : [];
+  const skus: ParsedDoudianProductSku[] = [];
+  for (const s of rawSkus) {
+    if (!isRecord(s)) continue;
+    const skuId = asStr(s.id ?? s.sku_id);
+    if (!skuId) continue;
+    const code = asStr(s.code ?? s.out_sku_id ?? s.merchant_sku_code);
+    const stockNum = Math.max(0, asInt(s.stock_num ?? s.stock) ?? 0);
+    const hasPrice = s.price !== undefined || s.discount_price !== undefined;
+    const priceFen = hasPrice ? Math.max(0, parseDoudianMoneyToFen(s.price ?? s.discount_price, true)) : undefined;
+    const specText = Array.isArray(s.sell_properties)
+      ? s.sell_properties
+          .map((p) => (isRecord(p) ? asStr(p.value_name ?? p.name) : ""))
+          .filter(Boolean)
+          .join("/")
+      : "";
+    skus.push({
+      skuId,
+      ...(code ? { code } : {}),
+      stockNum,
+      ...(priceFen !== undefined ? { priceFen } : {}),
+      ...(specText ? { specText } : {}),
+    });
+  }
+  return skus;
 }
 
 export function parseDoudianProductListJson(payload: unknown): ParsedDoudianProduct[] {
@@ -86,11 +146,14 @@ export function parseDoudianProductListJson(payload: unknown): ParsedDoudianProd
     const productId = asStr(item.product_id ?? item.id);
     if (!productId) continue;
     const title = asStr(item.name ?? item.title);
+    const skus = parseEmbeddedProductSkus(item);
+    const singleEmbeddedCode = skus.length === 1 ? (skus[0]?.code ?? "") : "";
     const explicitSku =
       asStr(item.out_product_id) ||
       asStr(item.merchant_sku_code) ||
       asStr(item.outer_product_id) ||
       asStr(item.sku_code) ||
+      singleEmbeddedCode ||
       extractSkuCodeFromOrderRowText(title);
     out.push({
       productId,
@@ -110,9 +173,46 @@ export function parseDoudianProductListJson(payload: unknown): ParsedDoudianProd
         : {}),
       checkStatus: asInt(item.check_status) ?? 0,
       status: asInt(item.status) ?? 0,
+      ...(skus.length > 0 ? { skus } : {}),
     });
   }
   return out;
+}
+
+export function parseDoudianPreviewOnlineJson(payload: unknown): ParsedDoudianSkuPreview | null {
+  if (!isRecord(payload)) return null;
+  const data = isRecord(payload.data) ? payload.data : payload;
+  const productId = asStr(data.product_id ?? data.id);
+  const reqToken = asStr(data.req_token);
+  const skuLockInfos = isRecord(data.sku_lock_infos) ? data.sku_lock_infos : {};
+  const rawSkus = Array.isArray(data.spec_prices)
+    ? data.spec_prices
+    : Array.isArray(data.skus)
+      ? data.skus
+      : [];
+  if (!productId && !reqToken && rawSkus.length === 0) return null;
+
+  const skus: ParsedDoudianSkuPreviewItem[] = [];
+  for (const s of rawSkus) {
+    if (!isRecord(s)) continue;
+    const skuId = asStr(s.id ?? s.sku_id);
+    if (!skuId) continue;
+    const specDetailIds = Array.isArray(s.spec_detail_ids)
+      ? s.spec_detail_ids.map(asInt).filter((n): n is number => n !== undefined)
+      : [];
+    skus.push({
+      skuId,
+      code: asStr(s.code ?? s.out_sku_id ?? s.merchant_sku_code),
+      stockNum: Math.max(0, asInt(s.stock_num ?? s.stock) ?? 0),
+      stepStockNum: Math.max(0, asInt(s.step_stock_num) ?? 0),
+      lockStockNum: Math.max(0, asInt(s.lock_stock_num) ?? 0),
+      skuType: asInt(s.sku_type) ?? 0,
+      specDetailIds,
+      priceFen: Math.max(0, parseDoudianMoneyToFen(s.price ?? s.discount_price, true)),
+      ...(typeof s.sku_status === "boolean" ? { skuStatus: s.sku_status } : {}),
+    });
+  }
+  return { productId, reqToken, skuLockInfos, skus };
 }
 
 // ============================================================================
@@ -134,10 +234,11 @@ function extractPostAddrPart(addr: unknown, key: "province" | "city"): string {
   return "";
 }
 
-function extractCustomNote(item: Record<string, unknown>, buyerWords: string): string | undefined {
+function extractCustomNote(item: Record<string, unknown>, buyerWords: string, greetWords = ""): string | undefined {
   const custom = item.sku_customization_info;
   const parts: string[] = [];
   if (buyerWords) parts.push(buyerWords);
+  if (greetWords) parts.push(`贺卡:${greetWords}`);
   if (typeof custom === "string" && custom.trim()) {
     parts.push(`定制:${custom.trim()}`);
   } else if (Array.isArray(custom)) {
@@ -152,7 +253,71 @@ function extractCustomNote(item: Record<string, unknown>, buyerWords: string): s
     const text = asStr(custom.text ?? custom.content ?? custom.value);
     if (text) parts.push(text);
   }
+  const findInfo = item.find_product_info ?? item.deposit_find_product;
+  if (typeof findInfo === "string" && findInfo.trim()) {
+    parts.push(findInfo.trim());
+  } else if (isRecord(findInfo)) {
+    const text = asStr(findInfo.text ?? findInfo.desc ?? findInfo.content);
+    if (text) parts.push(text);
+  }
   return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+const CLOSED_CHILD_SKU_STATUS_RE = /已关闭|退款成功|售后关闭|已取消/;
+
+function isClosedChildSkuItem(it: Record<string, unknown>): boolean {
+  if (asInt(it.sku_order_status) === 4) return true;
+  const statusInfo = isRecord(it.sku_order_status_info) ? it.sku_order_status_info : undefined;
+  if (statusInfo) {
+    if (asInt(statusInfo.order_status ?? statusInfo.status) === 4) return true;
+    const statusText = asStr(statusInfo.order_status_text ?? statusInfo.status_text ?? statusInfo.text ?? statusInfo.desc);
+    if (statusText && CLOSED_CHILD_SKU_STATUS_RE.test(statusText)) return true;
+  }
+  const afterSaleInfo = isRecord(it.after_sale_info) ? it.after_sale_info : undefined;
+  if (afterSaleInfo) {
+    const asText = asStr(afterSaleInfo.after_sale_text ?? afterSaleInfo.after_sale_status_desc ?? afterSaleInfo.status_text);
+    if (asText && /退款成功/.test(asText)) return true;
+  }
+  return false;
+}
+
+function extractMerchantSkuCodeFromProperties(props: unknown): string {
+  if (!Array.isArray(props)) return "";
+  for (const p of props) {
+    if (!isRecord(p)) continue;
+    const key = asStr(p.key ?? p.name);
+    if (key !== "merchant_sku_code") continue;
+    const raw = asStr(p.value ?? p.text ?? p.content);
+    const cleaned = raw.replace(/^(?:商家编码|SKU编码|货号)[：:\s]*/i, "").trim();
+    if (cleaned) return cleaned;
+  }
+  return "";
+}
+
+function extractTagTexts(raw: unknown): string[] {
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    return s ? [s] : [];
+  }
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const t of raw) {
+      if (typeof t === "string") {
+        const s = t.trim();
+        if (s) out.push(s);
+      } else if (isRecord(t)) {
+        const text = asStr(t.text ?? t.tag_desc ?? t.desc ?? t.name ?? t.label);
+        if (text) out.push(text);
+        else if (asStr(t.key) === "urge_deliver") out.push("催发货");
+      }
+    }
+    return out;
+  }
+  if (isRecord(raw)) {
+    const text = asStr(raw.tag_desc ?? raw.text ?? raw.desc ?? raw.name ?? raw.label);
+    return text ? [text] : [];
+  }
+  return [];
 }
 
 export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderListResult {
@@ -177,19 +342,48 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     if (orderStatus === 4) continue;
 
     const receiver = isRecord(order.receiver_info) ? order.receiver_info : {};
-    const postAddr = receiver.post_addr;
-    const rawProv = extractPostAddrPart(postAddr, "province") || asStr(receiver.province);
-    const province = rawProv.endsWith("省") || rawProv.endsWith("市") || rawProv.endsWith("自治区")
-      ? rawProv
-      : normalizeProvinceName(rawProv);
-    const city = extractPostAddrPart(postAddr, "city") || asStr(receiver.city) || province;
+    const transferReceiver = isRecord(order.transfer_receiver_info) ? order.transfer_receiver_info : undefined;
+    const rawProv =
+      extractPostAddrPart(transferReceiver?.post_addr, "province") ||
+      asStr(transferReceiver?.province) ||
+      extractPostAddrPart(receiver.post_addr, "province") ||
+      asStr(receiver.province);
+    const province = rawProv
+      ? (rawProv.endsWith("省") || rawProv.endsWith("市") || rawProv.endsWith("自治区")
+          ? rawProv
+          : normalizeProvinceName(rawProv))
+      : "";
+    const rawCity =
+      extractPostAddrPart(transferReceiver?.post_addr, "city") ||
+      asStr(transferReceiver?.city) ||
+      extractPostAddrPart(receiver.post_addr, "city") ||
+      asStr(receiver.city);
+    const city = rawCity || province;
+    const isMaskedReceiver = asInt(receiver.can_view) === 2;
+    const resolvedProvince = province || (isMaskedReceiver ? "待核对" : "浙江省");
+    const resolvedCity = city || (isMaskedReceiver ? "待核对" : "杭州市");
     const maskedName = asStr(receiver.post_receiver ?? receiver.receiver_name) || `买家_${shopOrderId.slice(-6)}*`;
     const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel) || "138****0000";
-    const buyerWords = asStr(order.buyer_words ?? order.seller_words);
-    const promisedShipDeadlineAt = normalizeDoudianEpochMs(
-      order.exp_ship_time ?? order.promise_ship_time ?? order.latest_ship_time,
+    const buyerWords = asStr(order.buyer_words);
+    const greetWords = asStr(order.greet_words);
+    const orderStatusInfo = isRecord(order.order_status_info) ? order.order_status_info : undefined;
+    const orderPromisedDeadlineAt = normalizeDoudianEpochMs(
+      order.exp_ship_time ??
+        order.promise_ship_time ??
+        order.latest_ship_time ??
+        orderStatusInfo?.dead_line_time ??
+        orderStatusInfo?.dead_line_time_v3 ??
+        orderStatusInfo?.early_promise_deadline_time,
     );
+    const orderLevelRiskTags = [
+      ...extractTagTexts(order.shop_order_tag),
+      ...extractTagTexts(order.address_tag),
+      ...extractTagTexts(receiver.shop_modify_address_tag_info),
+      ...extractTagTexts(receiver.double_address_tag),
+      ...extractTagTexts(order.order_tag_list),
+    ];
     const totalPayFen = Math.max(0, parseDoudianMoneyToFen(order.pay_amount, true));
+    const hasChildItems = Array.isArray(order.product_item) || Array.isArray(order.sku_order_list);
     const items = Array.isArray(order.product_item)
       ? order.product_item.filter(isRecord)
       : Array.isArray(order.sku_order_list)
@@ -198,12 +392,15 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
 
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx]!;
+      if (hasChildItems && isClosedChildSkuItem(it)) continue;
+
       const title = asStr(it.product_name ?? it.name ?? it.title);
       const skuCode =
         asStr(it.merchant_sku_code) ||
         asStr(it.code) ||
         asStr(it.out_sku_id) ||
         asStr(it.out_product_id) ||
+        extractMerchantSkuCodeFromProperties(it.properties) ||
         extractSkuCodeFromOrderRowText(title);
       if (!skuCode) {
         skippedMissingSkuCount++;
@@ -211,25 +408,48 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       }
       const itemProductId = asStr(it.product_id ?? it.product_id_str);
       if (itemProductId) skuProductIds[skuCode.trim().toUpperCase()] = itemProductId;
-      const itemOrderId = items.length === 1 ? shopOrderId : asStr(it.sku_order_id ?? it.order_id) || `${shopOrderId}_${idx + 1}`;
+      const rawChildId = asStr(it.item_order_id ?? it.sku_order_id ?? it.sub_order_id ?? it.order_id);
+      const itemOrderId =
+        items.length === 1
+          ? rawChildId || shopOrderId
+          : rawChildId && rawChildId !== shopOrderId
+            ? rawChildId
+            : `${shopOrderId}_${idx + 1}`;
+      const parentExternalOrderId = itemOrderId !== shopOrderId ? shopOrderId : undefined;
       const qty = Math.max(1, asInt(it.combo_num ?? it.item_num ?? it.qty) ?? 1);
+      const hasItemPay = it.pay_amount !== undefined && it.pay_amount !== null && String(it.pay_amount).trim() !== "";
+      const hasComboAmount = it.combo_amount !== undefined && it.combo_amount !== null && String(it.combo_amount).trim() !== "";
       const paidFen = Math.max(
         0,
-        parseDoudianMoneyToFen(it.pay_amount ?? (items.length === 1 ? totalPayFen : Math.round(totalPayFen / items.length)), true),
+        hasItemPay
+          ? parseDoudianMoneyToFen(it.pay_amount, true)
+          : items.length === 1 && totalPayFen > 0
+            ? totalPayFen
+            : hasComboAmount
+              ? parseDoudianMoneyToFen(it.combo_amount, true) * qty
+              : items.length === 1
+                ? totalPayFen
+                : Math.round(totalPayFen / items.length),
       );
-      const buyerNote = extractCustomNote(it, buyerWords);
-      const tagsRaw = Array.isArray(order.order_tag_list) ? order.order_tag_list : [];
-      const riskTags = tagsRaw
-        .map((t) => (typeof t === "string" ? t.trim() : isRecord(t) ? asStr(t.text ?? t.name) : ""))
-        .filter(Boolean);
+      const skuStatusInfo = isRecord(it.sku_order_status_info) ? it.sku_order_status_info : undefined;
+      const promisedShipDeadlineAt =
+        orderPromisedDeadlineAt ??
+        normalizeDoudianEpochMs(
+          skuStatusInfo?.dead_line_time ??
+            skuStatusInfo?.dead_line_time_v3 ??
+            skuStatusInfo?.early_promise_deadline_time,
+        );
+      const buyerNote = extractCustomNote(it, buyerWords, greetWords);
+      const riskTags = [...new Set([...orderLevelRiskTags, ...extractTagTexts(it.tags)])];
 
       rows.push({
         externalOrderId: itemOrderId,
+        ...(parentExternalOrderId ? { parentExternalOrderId } : {}),
         skuCode,
         qty,
         paidFen,
-        province: province || "浙江省",
-        city: city || province || "杭州市",
+        province: resolvedProvince,
+        city: resolvedCity,
         maskedName,
         maskedPhone,
         ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}),
@@ -244,8 +464,12 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
 // ============================================================================
 // 3. 售后列表 /after_sale/pc/list (+ /shopuser/aftersale/counts)
 // ============================================================================
+export interface ParsedAftersaleRow extends DouyinRefundCsvRow {
+  parentExternalOrderId?: string;
+}
+
 export interface ParsedAftersaleListResult {
-  rows: DouyinRefundCsvRow[];
+  rows: ParsedAftersaleRow[];
   closedOrderIds?: string[];
   skippedClosedCount: number;
   unrecognizedStatusCount: number;
@@ -258,7 +482,7 @@ const NUMERIC_AFTERSALE_STATUS_MAP: Readonly<Record<number, "refunding" | "refun
   11: "refunding", // 待商家收货
   12: "refunded",  // 退款成功
   14: "closed",    // 换货关闭/售后关闭
-  27: "closed",    // 商家拒绝
+  27: "refunding", // 商家已拒绝，待买家修改（仍可升级平台介入，严禁视为已关闭）
   28: "closed",    // 售后关闭
   29: "refunding", // 退货后待平台处理
   39: "refunded",  // 售后完成
@@ -274,8 +498,8 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
       : Array.isArray(payload.data)
         ? payload.data
         : [];
-  const totalCount = asInt(data.total ?? data.count);
-  const byOrder = new Map<string, DouyinRefundCsvRow>();
+  const totalCount = asInt(data.total ?? data.count ?? payload.total ?? payload.count);
+  const byOrder = new Map<string, ParsedAftersaleRow>();
   const closedOrderIds = new Set<string>();
   let skippedClosedCount = 0;
   let unrecognizedStatusCount = 0;
@@ -284,31 +508,83 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
     if (!isRecord(raw)) continue;
     const asInfo = isRecord(raw.after_sale_info) ? raw.after_sale_info : raw;
     const ordInfo = isRecord(raw.order_info) ? raw.order_info : raw;
-    const externalOrderId =
+    const skuOrderInfo = isRecord(raw.sku_order_info) ? raw.sku_order_info : undefined;
+    const parentShopOrderId =
       asStr(ordInfo.shop_order_id) ||
-      asStr(ordInfo.order_id) ||
       asStr(asInfo.shop_order_id) ||
-      asStr(asInfo.order_id);
-    if (!externalOrderId) continue;
+      asStr(raw.shop_order_id);
+    const asRelatedId = asStr(asInfo.related_id);
+    const relatedOrderList = Array.isArray(ordInfo.related_order_info)
+      ? ordInfo.related_order_info.filter(isRecord)
+      : [];
+    const relatedSkuIds = [
+      ...new Set(
+        relatedOrderList
+          .map((ro) => asStr(ro.sku_order_id ?? ro.order_id))
+          .filter(Boolean),
+      ),
+    ];
+    // S-01: Prioritize child SKU order IDs (`related_id`, `related_order_info[].sku_order_id`, `sku_order_id`) over parent shop_order_id
+    const directChildId =
+      asStr(skuOrderInfo?.sku_order_id ?? skuOrderInfo?.order_id) ||
+      (asRelatedId && asRelatedId !== parentShopOrderId ? asRelatedId : "") ||
+      asStr(ordInfo.sku_order_id) ||
+      asStr(ordInfo.sub_order_id) ||
+      asStr(asInfo.sku_order_id) ||
+      asStr(asInfo.sub_order_id) ||
+      asStr(raw.sku_order_id) ||
+      asStr(raw.sub_order_id);
+    const fallbackOrderId =
+      asRelatedId ||
+      asStr(ordInfo.order_id) ||
+      asStr(asInfo.order_id) ||
+      asStr(raw.order_id) ||
+      parentShopOrderId;
+    const targetExternalIds = directChildId
+      ? [directChildId]
+      : relatedSkuIds.length > 0
+        ? relatedSkuIds
+        : fallbackOrderId
+          ? [fallbackOrderId]
+          : [];
+    if (targetExternalIds.length === 0) continue;
 
-    const statusText = asStr(asInfo.after_sale_status_desc ?? asInfo.status_desc ?? asInfo.status_text ?? asInfo.aftersale_status_text);
+    const statusTag = isRecord(asInfo.after_sale_status_tag) ? asInfo.after_sale_status_tag : undefined;
+    const statusText = asStr(
+      statusTag?.text ??
+        asInfo.after_sale_status_desc ??
+        asInfo.status_desc ??
+        asInfo.status_text ??
+        asInfo.aftersale_status_text,
+    );
     const statusCode = asInt(asInfo.after_sale_status ?? asInfo.status);
-    const reason = asStr(asInfo.reason ?? asInfo.reason_text ?? asInfo.refund_reason);
+    const directRefundStatus = asStr(asInfo.refund_status).toLowerCase();
+    const textPart = isRecord(raw.text_part) ? raw.text_part : undefined;
+    const reason = asStr(textPart?.reason_text ?? asInfo.reason ?? asInfo.reason_text ?? asInfo.refund_reason);
     const returnTrackingNo = asStr(
       asInfo.return_logistics_code ?? asInfo.return_track_no ?? asInfo.return_tracking_no ?? asInfo.logistics_code,
     );
 
     let mapped: "refunding" | "refunded" | "closed" | "unknown" = "unknown";
-    if (statusText) {
+    // S-04 / S3-BUG-05: Status 27 ("商家已拒绝") MUST stay refunding even when statusText contains "拒绝"
+    if (statusCode === 27) {
+      mapped = NUMERIC_AFTERSALE_STATUS_MAP[27]!;
+    } else if (statusText) {
       mapped = classifyAftersaleStatusText(statusText).status;
     }
     if (mapped === "unknown" && statusCode !== undefined && statusCode in NUMERIC_AFTERSALE_STATUS_MAP) {
       mapped = NUMERIC_AFTERSALE_STATUS_MAP[statusCode]!;
     }
+    if (
+      mapped === "unknown" &&
+      (directRefundStatus === "refunding" || directRefundStatus === "refunded" || directRefundStatus === "closed")
+    ) {
+      mapped = directRefundStatus;
+    }
 
     if (mapped === "closed") {
       skippedClosedCount++;
-      closedOrderIds.add(externalOrderId);
+      for (const externalOrderId of targetExternalIds) closedOrderIds.add(externalOrderId);
       continue;
     }
     if (mapped === "unknown") {
@@ -321,17 +597,24 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
       !/待买家退货|待商家收货|退货中|已同意/.test(statusText);
     const stage: "pending_review" | "confirmed" = isPendingMerchantReview ? "pending_review" : "confirmed";
 
-    const prev = byOrder.get(externalOrderId);
-    if (!prev || (prev.stage === "pending_review" && stage === "confirmed") || (prev.refundStatus === "refunding" && mapped === "refunded")) {
-      byOrder.set(externalOrderId, {
-        externalOrderId,
-        refundStatus: mapped,
-        stage,
-        ...(returnTrackingNo ? { returnTrackingNo } : {}),
-        ...(reason ? { reason } : {}),
-      });
+    for (const externalOrderId of targetExternalIds) {
+      const parentExternalOrderId =
+        parentShopOrderId && parentShopOrderId !== externalOrderId ? parentShopOrderId : undefined;
+      const prev = byOrder.get(externalOrderId);
+      if (!prev || (prev.stage === "pending_review" && stage === "confirmed") || (prev.refundStatus === "refunding" && mapped === "refunded")) {
+        byOrder.set(externalOrderId, {
+          externalOrderId,
+          ...(parentExternalOrderId ? { parentExternalOrderId } : {}),
+          refundStatus: mapped,
+          stage,
+          ...(returnTrackingNo ? { returnTrackingNo } : {}),
+          ...(reason ? { reason } : {}),
+        });
+      }
     }
   }
+  // S-04: Active/confirmed refund on the same page always overrides any closed aftersale record for the same orderId
+  for (const activeId of byOrder.keys()) closedOrderIds.delete(activeId);
   return {
     rows: [...byOrder.values()],
     ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
@@ -344,8 +627,12 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
 // ============================================================================
 // 4. 包裹中心 /shopuser/power/getPackageList
 // ============================================================================
+export interface ParsedParcelLogisticsRow extends DouyinLogisticsCsvRow {
+  parentExternalOrderId?: string;
+}
+
 export interface ParsedParcelCenterResult {
-  logisticsRows: DouyinLogisticsCsvRow[];
+  logisticsRows: ParsedParcelLogisticsRow[];
   anomalyItems: Array<{
     externalOrderId: string;
     trackingNo: string;
@@ -364,7 +651,7 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
   }
   const data = isRecord(payload.data) ? payload.data : payload;
   const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
-  const logisticsRows: DouyinLogisticsCsvRow[] = [];
+  const logisticsRows: ParsedParcelLogisticsRow[] = [];
   const anomalyItems: ParsedParcelCenterResult["anomalyItems"] = [];
   let pickupScheduledOnlyCount = 0;
   let pickedUpCount = 0;
@@ -404,17 +691,59 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
 
     const rawOrders = Array.isArray(pkg.orderList)
       ? pkg.orderList
-      : pkg.orderId
-        ? [pkg.orderId]
+      : pkg.skuOrderId || pkg.sku_order_id || pkg.subOrderId || pkg.sub_order_id || pkg.orderId
+        ? [pkg]
         : [];
-    const orderIds: string[] = [];
+    // S-01: Prioritize child sku_order_id / sub_order_id / order_id over parent shop_order_id
+    const orderTargets = new Map<string, string | undefined>();
+    const recordOrderTarget = (extId: string, parentId?: string) => {
+      if (!extId) return;
+      const cleanParent = parentId && parentId !== extId ? parentId : undefined;
+      if (!orderTargets.has(extId) || (!orderTargets.get(extId) && cleanParent)) {
+        orderTargets.set(extId, cleanParent);
+      }
+    };
     for (const o of rawOrders) {
-      const oid = typeof o === "string" || typeof o === "number"
-        ? asStr(o)
-        : isRecord(o)
-          ? asStr(o.orderId ?? o.shop_order_id ?? o.order_id)
-          : "";
-      if (oid) orderIds.push(oid);
+      if (typeof o === "string" || typeof o === "number") {
+        recordOrderTarget(asStr(o));
+      } else if (isRecord(o)) {
+        const parentId = asStr(o.shop_order_id ?? o.shopOrderId ?? o.parentOrderId ?? o.parent_order_id);
+        const nestedChildren = Array.isArray(o.skuOrderInfoList)
+          ? o.skuOrderInfoList
+          : Array.isArray(o.sku_order_info_list)
+            ? o.sku_order_info_list
+            : Array.isArray(o.skuOrderList)
+              ? o.skuOrderList
+              : Array.isArray(o.sku_order_list)
+                ? o.sku_order_list
+                : Array.isArray(o.subOrderList)
+                  ? o.subOrderList
+                  : Array.isArray(o.sub_order_list)
+                    ? o.sub_order_list
+                    : [];
+        if (nestedChildren.length > 0) {
+          for (const ch of nestedChildren) {
+            const chId =
+              typeof ch === "string" || typeof ch === "number"
+                ? asStr(ch)
+                : isRecord(ch)
+                  ? asStr(ch.sku_order_id ?? ch.skuOrderId ?? ch.sub_order_id ?? ch.subOrderId ?? ch.order_id ?? ch.orderId)
+                  : "";
+            if (chId) recordOrderTarget(chId, parentId || asStr(o.orderId ?? o.order_id));
+          }
+          continue;
+        }
+        const childId = asStr(
+          o.sku_order_id ??
+            o.skuOrderId ??
+            o.sub_order_id ??
+            o.subOrderId ??
+            o.order_id ??
+            o.orderId,
+        );
+        const oid = childId || parentId;
+        if (oid) recordOrderTarget(oid, parentId);
+      }
     }
 
     const effectiveSignedMs =
@@ -426,9 +755,10 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
     else if (pickedUpAtMs !== undefined) pickedUpCount++;
     else pickupScheduledOnlyCount++;
 
-    for (const externalOrderId of new Set(orderIds)) {
+    for (const [externalOrderId, parentExternalOrderId] of orderTargets.entries()) {
       logisticsRows.push({
         externalOrderId,
+        ...(parentExternalOrderId ? { parentExternalOrderId } : {}),
         trackingNo: trackNo,
         ...(carrierCode ? { carrierCode } : {}),
         ...(pickedUpAtMs !== undefined ? { pickedUpAtMs } : {}),
@@ -620,7 +950,7 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
   if (!isRecord(payload)) return { bills: [], rawLineCount: 0, duplicatesSkipped: 0, cancelledRefundRowsSkipped: 0, errors: [] };
   const data = isRecord(payload.data) ? payload.data : payload;
   const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
-  const byTrack = new Map<string, { trackingNo: string; totalCostFen: number; keys: string[]; hasPositive: boolean; allCanceledRefund: boolean }>();
+  const bills: DouyinShippingBillInputRow[] = [];
   const seen = new Set<string>();
   const errors: string[] = [];
   let duplicatesSkipped = 0;
@@ -634,59 +964,50 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
 
     const explicitYuan = asStr(row.settlementAmountYuan ?? row.settlementYuanAmount);
     const rawAmt = row.settlementAmount ?? row.amount ?? row.feeAmount;
-    const amountFen = explicitYuan
-      ? (parseYuanTextToFen(explicitYuan) ?? 0)
-      : typeof rawAmt === "string"
-        ? (parseYuanTextToFen(rawAmt) ?? 0)
-        : typeof rawAmt === "number" && Number.isFinite(rawAmt)
-          ? (Number.isInteger(rawAmt) && (row.amountUnit === "fen" || row.settlementAmountYuan !== undefined || row.settlementYuanAmount !== undefined || row.chargeNo !== undefined)
-              ? rawAmt
-              : Math.round(rawAmt * 100))
-          : 0;
+    let amountFen: number | null = null;
+    if (explicitYuan) {
+      amountFen = parseYuanTextToFen(explicitYuan);
+    } else if (typeof rawAmt === "string") {
+      amountFen = parseYuanTextToFen(rawAmt);
+    } else if (typeof rawAmt === "number" && Number.isFinite(rawAmt)) {
+      const isExplicitFen =
+        row.amountUnit === "fen" ||
+        (row.amountUnit !== "yuan" &&
+          (row.settlementAmountYuan !== undefined ||
+            row.settlementYuanAmount !== undefined ||
+            (row.chargeNo !== undefined && typeof row.settlementAmount === "number")));
+      amountFen = Number.isInteger(rawAmt) && isExplicitFen ? rawAmt : Math.round(rawAmt * 100);
+    }
+    if (amountFen === null) {
+      errors.push(`运单 ${trackingNo} 金额字段无效，无法解析运费`);
+      continue;
+    }
 
     const feeCategoryId = asStr(row.feeCategoryId ?? row.feeName);
-    const billId = asStr(row.id ?? row.billId ?? row.settlementTime ?? row.settleTime ?? row.orderId);
-    const dedupKey = `${trackingNo}|${feeCategoryId}|${amountFen}|${billId}`;
-    if (seen.has(dedupKey)) {
+    const rawBillId = asStr(row.id ?? row.billId);
+    const ts = asStr(row.settlementTime ?? row.settleTime ?? row.orderId);
+    // F-04: Emit per-line un-aggregated bill items with each line's own stable billKey so Day 1 + Day 2 never double-count
+    const billKey = rawBillId
+      ? `${trackingNo}|id:${rawBillId}`
+      : `${trackingNo}|${feeCategoryId}|${amountFen}|${ts}`;
+    if (seen.has(billKey)) {
       duplicatesSkipped++;
       continue;
     }
-    seen.add(dedupKey);
+    seen.add(billKey);
 
-    const isCanceledRefundRow = amountFen < 0 && asStr(ext?.charge_node).includes("Order_Canceled");
-    const prev = byTrack.get(trackingNo);
-    if (prev) {
-      prev.totalCostFen += amountFen;
-      prev.keys.push(dedupKey);
-      if (amountFen > 0) prev.hasPositive = true;
-      if (!isCanceledRefundRow) prev.allCanceledRefund = false;
-    } else {
-      byTrack.set(trackingNo, {
-        trackingNo,
-        totalCostFen: amountFen,
-        keys: [dedupKey],
-        hasPositive: amountFen > 0,
-        allCanceledRefund: isCanceledRefundRow,
-      });
-    }
-  }
-
-  const bills: DouyinShippingBillInputRow[] = [];
-  for (const entry of byTrack.values()) {
-    if (entry.totalCostFen < 0) {
-      if (entry.allCanceledRefund && !entry.hasPositive) {
-        cancelledRefundRowsSkipped += entry.keys.length;
-        continue;
-      }
-      errors.push(`运单 ${entry.trackingNo} 汇总运费为负（${entry.totalCostFen} 分），请核查冲正行`);
+    if (amountFen < 0 && asStr(ext?.charge_node).includes("Order_Canceled")) {
+      cancelledRefundRowsSkipped++;
       continue;
     }
+
     bills.push({
-      trackingNo: entry.trackingNo,
-      totalCostFen: entry.totalCostFen,
-      billKey: entry.keys.sort().join(";").slice(0, 120),
+      trackingNo,
+      totalCostFen: amountFen,
+      billKey,
     });
   }
+
   return { bills, rawLineCount: list.length, duplicatesSkipped, cancelledRefundRowsSkipped, errors };
 }
 
@@ -741,7 +1062,7 @@ export function mergeDoudianOrderResponses(
 export function mergeDoudianAftersaleResponses(
   responses: ReadonlyArray<{ url?: string; body: unknown }>,
 ): ParsedAftersaleListResult {
-  const byOrderId = new Map<string, DouyinRefundCsvRow>();
+  const byOrderId = new Map<string, ParsedAftersaleRow>();
   const closedOrderIds = new Set<string>();
   let skippedClosedCount = 0;
   let unrecognizedStatusCount = 0;
@@ -774,7 +1095,7 @@ export function mergeDoudianAftersaleResponses(
 export function mergeDoudianParcelResponses(
   responses: ReadonlyArray<{ url?: string; body: unknown }>,
 ): ParsedParcelCenterResult {
-  const byKey = new Map<string, DouyinLogisticsCsvRow>();
+  const byKey = new Map<string, ParsedParcelLogisticsRow>();
   const anomalyByKey = new Map<string, ParsedParcelCenterResult["anomalyItems"][number]>();
   for (const r of responses) {
     const parsed = parseDoudianParcelCenterJson(r.body);

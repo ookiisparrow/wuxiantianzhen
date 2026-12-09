@@ -5,10 +5,11 @@ import {
 import { isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, stripInternalErrorPrefix } from "../core/autonomy.ts";
 import { deduplicateScrapedLogistics, evaluateAddressDeleteLocks, evaluateAftersaleGuard, validateNewAddressForm } from "../core/extractors.ts";
 import type {
-  AutopilotMode, AutopilotRunState, BackgroundRequest, ContentCommand, CopilotSettings,
+  AutopilotMode, AutopilotRunState, ContentCommand, CopilotSettings,
   DailyProgressRecord, DoudianAddressTodoItem, DoudianDispatchGroupItem, OrderFulfillmentCard,
   ScrapedAddressRow, ScrapedShippedRow, SupportedDoudianPageKind,
 } from "../core/types.ts";
+import type { CopilotBackgroundRequest } from "../background/serviceWorker.ts";
 import {
   byId, esc, fillSettingsForm, readSettingsFieldValue, renderAll, renderSettingsFields, ui,
 } from "./renderCockpit.ts";
@@ -22,7 +23,7 @@ function showToast(msg: string): void {
   toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
 }
 
-async function sendBg<T = any>(req: BackgroundRequest): Promise<T> {
+async function sendBg<T = any>(req: CopilotBackgroundRequest): Promise<T> {
   const resp = await chrome.runtime.sendMessage<{ ok: boolean; data?: T; error?: string }>(req);
   if (!resp) throw new Error("后台引擎未响应，请重试");
   if (!resp.ok) throw new Error(resp.error || "操作失败");
@@ -170,6 +171,18 @@ byId<HTMLDivElement>("exceptionList").addEventListener("click", (e) => {
   if (!btn) return;
   const { excAct: act, excId: id = "", weaverId, freightFen, userId, pageKind, subTab } = btn.dataset;
   if (act === "open-settings") return setSettingsVisible(true);
+  if (act === "approve-bridge-pair" || act === "reject-bridge-pair") {
+    const approve = act === "approve-bridge-pair";
+    void runAction(btn, async () => {
+      const res = await sendBg<{ resolved: boolean; approved: boolean; endpointUrl?: string }>({
+        type: "BG_RESOLVE_PENDING_BRIDGE_PAIR",
+        payload: { approve },
+      });
+      showToast(approve && res.approved ? "✅ 已确认切换后台并完成配对" : "已拒绝跨环境配对请求，保留当前连接");
+      await refreshAllState(approve);
+    }, { busyText: approve ? "切换配对中…" : "处理中…" });
+    return;
+  }
   if (act === "auto-connect") {
     void runAction(btn, async () => {
       const res = await sendBg<{ connected: boolean; method: string; reason?: string }>({ type: "BG_AUTO_CONNECT" });
@@ -337,7 +350,11 @@ function bindFileInput<T>(
 }
 
 bindFileInput("fileOrders", "订单表", (buf) => { const m = mapDouyinOrderRows(parseCsvText(decodeCsvBytes(new Uint8Array(buf)))); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackOrders = r; }, "条");
-bindFileInput("fileAftersales", "售后表", (buf) => { const m = mapDouyinRefundRows(parseCsvText(decodeCsvBytes(new Uint8Array(buf)))); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackAftersales = r; }, "条");
+bindFileInput("fileAftersales", "售后表", (buf) => {
+  const m = mapDouyinRefundRows(parseCsvText(decodeCsvBytes(new Uint8Array(buf))));
+  if (!m.errors.length) ui.fallbackClosedRefundExternalIds = m.closedRefundExternalIds ?? [];
+  return { data: m.rows, errors: m.errors };
+}, (r) => { ui.fallbackAftersales = r; }, "条");
 bindFileInput("fileParcelXlsx", "包裹表", async (buf) => { const m = mapDouyinParcelCenterRows(await parseSpreadsheetBytes(buf)); return { data: m.rows, errors: m.errors }; }, (r) => { ui.fallbackLogistics = r; }, "单");
 bindFileInput("fileBillXlsx", "账单表", async (buf) => { const m = mapDouyinShippingBillRows(await parseSpreadsheetBytes(buf)); return { data: m.bills, errors: m.errors }; }, (r) => { ui.fallbackBills = r; }, "笔");
 
@@ -345,6 +362,7 @@ onClick("btnCommitCsvFallback", async () => {
   const res = await callAdmin<any>("admin.commitDouyinCsv", {
     orderRows: ui.fallbackOrders,
     ...(ui.fallbackAftersales.length > 0 ? { refundRows: ui.fallbackAftersales } : {}),
+    ...(ui.fallbackClosedRefundExternalIds.length > 0 ? { closedRefundExternalIds: ui.fallbackClosedRefundExternalIds.slice(0, 500) } : {}),
     confirmZeroRefundsToday: byId<HTMLInputElement>("chkZeroRefund").checked,
     doudianShopId: ui.settings.doudianShopId,
   });
@@ -362,7 +380,11 @@ onClick("btnPushLogistics", async () => {
 onClick("btnPushBills", async () => {
   if (ui.fallbackBills.length === 0) { fallbackOut().textContent = "⚠️ 请先选择寄件账单 .xlsx 文件。"; return; }
   const res = await callAdmin<{ updatedCount: number }>("admin.reconcileDouyinShippingBills", {
-    bills: ui.fallbackBills.map((b) => ({ trackingNo: b.trackingNo, totalCostFen: b.totalCostFen })),
+    bills: ui.fallbackBills.map((b) => ({
+      trackingNo: b.trackingNo,
+      totalCostFen: b.totalCostFen,
+      ...(b.billKey ? { billKey: b.billKey } : {}),
+    })),
   });
   fallbackOut().textContent = `✅ 运费回填完成：更新 ${res.updatedCount} 笔。`;
 }, { resultEl: fallbackOut() });

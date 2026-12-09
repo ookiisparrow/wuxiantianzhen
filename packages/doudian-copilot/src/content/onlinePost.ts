@@ -2,7 +2,7 @@ import { validateDoubleSnapshotEqual } from "../core/autonomy.ts";
 import {
   classifyPageUrl, detectOrderRowRiskFlags, evaluateFourDispatchGates, extractCarrierCutoffFromCardText,
   extractCourierMetaFromShippedRowText, extractDoudianOrderTags, extractMaskedBuyerNameFromOrderRowText,
-  extractOrderIdsFromText, extractSkuCodeFromOrderRowText,
+  extractOrderIdsFromText, extractAllSkuCodesFromOrderRowText,
   isCancelledShippedWaybillText, matchesWeaverAddressOption, normalizeCarrierCode, normalizeProvinceName, parseCstDateTimeMs,
   parsePromisedShipDeadlineMs, parseYuanTextToFen, selectBestAllowedCarrierFromCards,
   type DrawerCarrierCardInfo,
@@ -355,9 +355,10 @@ export async function handlePrepareDispatchGroup(
   const targetSet = new Set(params.targetOrderIds.map((s) => s.trim()).filter(Boolean));
   clearUnwantedTableSelections(targetSet, true);
 
-  if (await ensureNoAftersaleFilterOnOnlinePost()) {
-    steps.push("已套用抖店原生「无售后或售后关闭」筛选");
+  if (!(await ensureNoAftersaleFilterOnOnlinePost())) {
+    throw new Error("AFTER_SALE_FILTER_FAILED: 未能确认「无售后或售后关闭」筛选已生效，Fail-Closed 中止勾单");
   }
+  steps.push("已套用抖店原生「无售后或售后关闭」筛选");
 
   const orderInput = findOrderIdInput();
   if (orderInput) {
@@ -408,7 +409,10 @@ export async function handlePrepareDispatchGroup(
       const tds = rowCells(tr);
       const statusText = colStatus >= 0 ? (tds[colStatus] ?? "") : "";
       const noteText = colNote >= 0 ? (tds[colNote] ?? "") : "";
-      const hasRefund = ROW_REFUND_RISK_RE.test(statusText || rowText) || matchedIds.some((id) => knownRefundSet.has(id));
+      const hasRefund =
+        ROW_REFUND_RISK_RE.test(statusText) ||
+        ROW_REFUND_RISK_RE.test(rowText) ||
+        matchedIds.some((id) => knownRefundSet.has(id));
       const riskFlags = detectOrderRowRiskFlags(rowText, noteText);
       for (const id of matchedIds) {
         foundSet.add(id);
@@ -763,7 +767,7 @@ async function ensureOnlinePostColumnsVisible(): Promise<boolean> {
   const hasTime = col(["发货剩余时间/下单时间", "承诺发货"]) >= 0;
   const hasAmount = col(["商家收入金额", "实付金额"]) >= 0;
   const sampleRows = visibleRows().slice(0, 3);
-  const missingSku = sampleRows.length > 0 && sampleRows.every((tr) => !extractSkuCodeFromOrderRowText(normText(tr)));
+  const missingSku = sampleRows.length > 0 && sampleRows.every((tr) => extractAllSkuCodesFromOrderRowText(normText(tr)).length === 0);
   if (hasStatus && hasTime && hasAmount && !missingSku) {
     onlinePostColumnsConfigured = true;
     return false;
@@ -848,12 +852,171 @@ async function waitForOnlinePostTableSettled(timeoutMs = 6500): Promise<void> {
   }
 }
 
+export type OnlinePostScrapedOrderRow = ScrapedOrderDomRow & { parentExternalOrderId?: string };
+
+const MULTI_SKU_RISK_TAG = "多SKU合单需核对";
+
+function extractSingleQtyFromText(raw: string): number | null {
+  const m = ONLINE_POST_QTY_RE.exec(raw);
+  const rawQty = m?.[1] ?? m?.[2] ?? m?.[3] ?? m?.[4];
+  if (!rawQty) return null;
+  const parsed = Number.parseInt(rawQty, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function tryParseUnambiguousMultiSkuSubItems(params: {
+  extId: string;
+  allSkus: readonly string[];
+  subItemTexts: readonly string[];
+  totalQty: number | null;
+}): Array<{ externalOrderId: string; skuCode: string; qty: number; paidFen?: number }> | null {
+  if (params.subItemTexts.length < 2) return null;
+  const parsed: Array<{ externalOrderId: string; skuCode: string; qty: number; paidFen?: number }> = [];
+  const seenSubIds = new Set<string>();
+  const coveredSkus = new Set<string>();
+
+  for (const seg of params.subItemTexts) {
+    const skus = extractAllSkuCodesFromOrderRowText(seg);
+    if (skus.length !== 1) continue;
+    const skuCode = skus[0]!;
+    const subIdMatch = /商品单ID[：:\s]*(\d{18,22})(?!\d)/.exec(seg);
+    const subId = subIdMatch?.[1] ?? extractOrderIdsFromText(seg).find((id) => id !== params.extId);
+    const qty = extractSingleQtyFromText(seg);
+    if (!subId || seenSubIds.has(subId) || qty === null) return null;
+    const moneyStr = /[¥￥]\s*(\d+(?:\.\d{1,2})?)/.exec(seg)?.[1];
+    const paidFen = moneyStr ? (parseYuanTextToFen(moneyStr) ?? undefined) : undefined;
+    seenSubIds.add(subId);
+    coveredSkus.add(skuCode);
+    parsed.push({ externalOrderId: subId, skuCode, qty, ...(paidFen !== undefined ? { paidFen } : {}) });
+  }
+
+  if (parsed.length < 2) return null;
+  if (!params.allSkus.every((s) => coveredSkus.has(s))) return null;
+  if (params.totalQty !== null) {
+    const sumQty = parsed.reduce((acc, it) => acc + it.qty, 0);
+    if (sumQty !== params.totalQty) return null;
+  }
+  return parsed;
+}
+
+export function parseOnlinePostRowItems(input: {
+  extId: string;
+  goodsCell: string;
+  subItemTexts?: readonly string[];
+  totalCell: string;
+  amountCell: string;
+  recvCell: string;
+  noteCell: string;
+  timeCell: string;
+  fullText: string;
+  nowMs: number;
+}): { items: OnlinePostScrapedOrderRow[]; warnings: string[]; orderTs?: number } {
+  const { extId, goodsCell, totalCell, amountCell, recvCell, noteCell, timeCell, fullText, nowMs } = input;
+  const warnings: string[] = [];
+
+  const goodsSkus = extractAllSkuCodesFromOrderRowText(goodsCell);
+  const allSkus = goodsSkus.length > 0 ? goodsSkus : extractAllSkuCodesFromOrderRowText(fullText);
+  if (allSkus.length === 0) {
+    warnings.push(`待寄件订单 ${extId} 未露出商家编码（建议在「表格配置」勾选商家编码）`);
+  }
+
+  const totalQty = extractSingleQtyFromText(totalCell);
+  const moneyStr = /[¥￥]\s*(\d+(?:\.\d{1,2})?)/.exec(amountCell || totalCell || fullText)?.[1];
+  const paidFen = moneyStr ? (parseYuanTextToFen(moneyStr) ?? 0) : 0;
+  const pc = ONLINE_POST_PROV_CITY_RE.exec(recvCell) ?? ONLINE_POST_PROV_CITY_RE.exec(fullText);
+  const cleanBuyerNote = noteCell
+    .replace(/暂无备注|暂无留言|添加备注|编辑备注|备注|留言|暂无|—|--|-/g, "")
+    .replace(/^\s*无\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim() || undefined;
+  const doudianRiskTags = extractDoudianOrderTags(fullText);
+  const promisedShipDeadlineAt = parsePromisedShipDeadlineMs(timeCell, nowMs);
+  const orderTs = parseCstDateTimeMs(timeCell);
+
+  const sharedBase = {
+    province: pc?.[1] ? normalizeProvinceName(pc[1]) : "",
+    city: pc?.[2] ?? "",
+    maskedName: extractMaskedBuyerNameFromOrderRowText(recvCell, extId),
+    maskedPhone: /(1\d{2}\*{4}\d{4}|1\*{6,10})/.exec(recvCell)?.[1] ?? `000****${extId.slice(-4)}`,
+    ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}),
+    rawText: fullText.slice(0, 160),
+  };
+
+  if (allSkus.length > 1) {
+    const candidateSubTexts =
+      input.subItemTexts && input.subItemTexts.length >= 2
+        ? input.subItemTexts
+        : goodsCell
+            .split(/\n+|\s*[|｜;；]\s*/)
+            .map((s) => s.trim())
+            .filter((s) => extractAllSkuCodesFromOrderRowText(s).length > 0);
+    const parsedSubs = tryParseUnambiguousMultiSkuSubItems({
+      extId,
+      allSkus,
+      subItemTexts: candidateSubTexts,
+      totalQty,
+    });
+    if (parsedSubs) {
+      const items: OnlinePostScrapedOrderRow[] = parsedSubs.map((sub, idx) => ({
+        externalOrderId: sub.externalOrderId,
+        parentExternalOrderId: extId,
+        skuCode: sub.skuCode,
+        qty: sub.qty,
+        paidFen: sub.paidFen ?? (idx === 0 ? paidFen : 0),
+        ...sharedBase,
+        ...(doudianRiskTags.length > 0 ? { doudianRiskTags } : {}),
+        ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}),
+      }));
+      return { items, warnings, orderTs };
+    }
+
+    const firstSku = allSkus[0]!;
+    const firstSubQty = candidateSubTexts.length >= 2 ? extractSingleQtyFromText(candidateSubTexts[0]!) : null;
+    const safeQty =
+      firstSubQty !== null && (totalQty === null || firstSubQty < totalQty)
+        ? firstSubQty
+        : 1;
+    const riskTagsWithMulti = [...new Set([...doudianRiskTags, MULTI_SKU_RISK_TAG])];
+    const multiNote = `${MULTI_SKU_RISK_TAG}（${allSkus.join("、")}${totalQty ? `，共${totalQty}件` : ""}）`;
+    const mergedNote = cleanBuyerNote ? `${cleanBuyerNote}；${multiNote}` : multiNote;
+    warnings.push(`待寄件订单 ${extId} 含多SKU合单（${allSkus.join("、")}），已标风险转人工核对，未将总件数归入首款`);
+    return {
+      items: [{
+        externalOrderId: extId,
+        skuCode: firstSku,
+        qty: safeQty,
+        paidFen,
+        ...sharedBase,
+        doudianRiskTags: riskTagsWithMulti,
+        buyerNote: mergedNote,
+      }],
+      warnings,
+      orderTs,
+    };
+  }
+
+  const qty = totalQty ?? extractSingleQtyFromText(goodsCell) ?? 1;
+  return {
+    items: [{
+      externalOrderId: extId,
+      skuCode: allSkus[0] ?? "",
+      qty,
+      paidFen,
+      ...sharedBase,
+      ...(doudianRiskTags.length > 0 ? { doudianRiskTags } : {}),
+      ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}),
+    }],
+    warnings,
+    orderTs,
+  };
+}
+
 /**
  * Single-page `online-post -> 待寄件` full row scraper: extracts all fields needed for instant order ingest,
  * 2-hour region protection, risk triage, and state-diff reconciliation without jumping to `order/list`.
  */
 export async function handleScrapeOnlinePostPending(params?: { maxPages?: number }): Promise<{
-  rows: ScrapedOrderDomRow[];
+  rows: OnlinePostScrapedOrderRow[];
   warnings: string[];
   completeness: PageCompletenessSignals;
 }> {
@@ -883,7 +1046,7 @@ export async function handleScrapeOnlinePostPending(params?: { maxPages?: number
   await ensureOnlinePostColumnsVisible();
 
   const nowMs = Date.now();
-  const collected = await collectAcrossPages<ScrapedOrderDomRow>({
+  const collected = await collectAcrossPages<OnlinePostScrapedOrderRow>({
     expectedKind: "online_post",
     maxPages: params?.maxPages ?? 3,
     scrollVirtualRows: true,
@@ -897,13 +1060,15 @@ export async function handleScrapeOnlinePostPending(params?: { maxPages?: number
       const colTime = col(["发货剩余时间/下单时间", "承诺发货"]);
       const colAmount = col(["商家收入金额", "实付金额"]);
 
-      const items: ScrapedOrderDomRow[] = [];
+      const items: OnlinePostScrapedOrderRow[] = [];
       const keys: string[] = [];
       const warnings: string[] = [];
       const rowTimestampsMs: number[] = [];
+      const rowIndexByExtId = new Map<string, number>();
 
       for (const tr of visibleRows()) {
-        const tds = rowCells(tr);
+        const tdEls = [...tr.querySelectorAll<HTMLTableCellElement>("td")];
+        const tds = tdEls.map((td) => normText(td));
         const fullText = tds.join(" | ");
         const rk = (tr.getAttribute("data-row-key") ?? "").trim();
         const extId = /^\d{18,22}$/.test(rk) ? rk : extractOrderIdsFromText(fullText)[0];
@@ -912,6 +1077,7 @@ export async function handleScrapeOnlinePostPending(params?: { maxPages?: number
         const statusCell = colStatus >= 0 ? (tds[colStatus] ?? "") : "";
         if (ROW_REFUND_RISK_RE.test(statusCell)) continue;
 
+        const goodsTd = colGoods >= 0 ? tdEls[colGoods] : undefined;
         const goodsCell = colGoods >= 0 ? (tds[colGoods] ?? fullText) : fullText;
         const recvCell = colRecv >= 0 ? (tds[colRecv] ?? fullText) : fullText;
         const noteCell = colNote >= 0 ? (tds[colNote] ?? "") : "";
@@ -919,39 +1085,49 @@ export async function handleScrapeOnlinePostPending(params?: { maxPages?: number
         const amountCell = colAmount >= 0 ? (tds[colAmount] ?? "") : "";
         const totalCell = colTotal >= 0 ? (tds[colTotal] ?? "") : "";
 
-        const skuCode = extractSkuCodeFromOrderRowText(goodsCell) || extractSkuCodeFromOrderRowText(fullText);
-        if (!skuCode) warnings.push(`待寄件订单 ${extId} 未露出商家编码（建议在「表格配置」勾选商家编码）`);
+        const subItemTexts = goodsTd
+          ? [...goodsTd.querySelectorAll<HTMLElement>('[class*="goods"], [class*="item"], [class*="product"], li')]
+              .filter((el) => !el.parentElement?.closest('[class*="goods"], [class*="item"], [class*="product"], li') || el.parentElement === goodsTd)
+              .map((el) => normText(el))
+              .filter((t) => extractAllSkuCodesFromOrderRowText(t).length > 0)
+          : [];
 
-        const qm = ONLINE_POST_QTY_RE.exec(totalCell || goodsCell);
-        const rawQty = qm?.[1] ?? qm?.[2] ?? qm?.[3] ?? qm?.[4];
-        const qty = rawQty ? Number.parseInt(rawQty, 10) : 1;
-        const moneyStr = /[¥￥]\s*(\d+(?:\.\d{1,2})?)/.exec(amountCell || totalCell || fullText)?.[1];
-        const pc = ONLINE_POST_PROV_CITY_RE.exec(recvCell) ?? ONLINE_POST_PROV_CITY_RE.exec(fullText);
-        const cleanBuyerNote = noteCell
-          .replace(/暂无备注|暂无留言|添加备注|编辑备注|备注|留言|暂无|—|--|-/g, "")
-          .replace(/^\s*无\s*$/, "")
-          .replace(/\s+/g, " ")
-          .trim() || undefined;
-        const doudianRiskTags = extractDoudianOrderTags(fullText);
-        const promisedShipDeadlineAt = parsePromisedShipDeadlineMs(timeCell, nowMs);
-        const orderTs = parseCstDateTimeMs(timeCell);
-        if (orderTs !== undefined) rowTimestampsMs.push(orderTs);
-
-        items.push({
-          externalOrderId: extId,
-          skuCode,
-          qty: Number.isSafeInteger(qty) && qty > 0 ? qty : 1,
-          paidFen: moneyStr ? (parseYuanTextToFen(moneyStr) ?? 0) : 0,
-          province: pc?.[1] ? normalizeProvinceName(pc[1]) : "",
-          city: pc?.[2] ?? "",
-          maskedName: extractMaskedBuyerNameFromOrderRowText(recvCell, extId),
-          maskedPhone: /(1\d{2}\*{4}\d{4}|1\*{6,10})/.exec(recvCell)?.[1] ?? `000****${extId.slice(-4)}`,
-          ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}),
-          ...(doudianRiskTags.length > 0 ? { doudianRiskTags } : {}),
-          ...(cleanBuyerNote ? { buyerNote: cleanBuyerNote } : {}),
-          rawText: fullText.slice(0, 160),
+        const parsed = parseOnlinePostRowItems({
+          extId,
+          goodsCell,
+          subItemTexts,
+          totalCell,
+          amountCell,
+          recvCell,
+          noteCell,
+          timeCell,
+          fullText,
+          nowMs,
         });
-        keys.push(extId);
+        if (parsed.orderTs !== undefined) rowTimestampsMs.push(parsed.orderTs);
+        warnings.push(...parsed.warnings);
+
+        for (const row of parsed.items) {
+          const prevIdx = rowIndexByExtId.get(row.externalOrderId);
+          if (prevIdx !== undefined) {
+            const existing = items[prevIdx]!;
+            if (row.skuCode && existing.skuCode && row.skuCode !== existing.skuCode) {
+              const skus = [existing.skuCode, row.skuCode];
+              const riskTags = [...new Set([...(existing.doudianRiskTags ?? []), MULTI_SKU_RISK_TAG])];
+              const multiNote = `${MULTI_SKU_RISK_TAG}（${skus.join("、")}）`;
+              existing.doudianRiskTags = riskTags;
+              existing.buyerNote = existing.buyerNote?.includes(MULTI_SKU_RISK_TAG)
+                ? existing.buyerNote
+                : (existing.buyerNote ? `${existing.buyerNote}；${multiNote}` : multiNote);
+              if (existing.qty > 1) existing.qty = 1;
+              warnings.push(`待寄件订单 ${row.externalOrderId} 含多行多SKU（${skus.join("、")}），已标风险转人工核对`);
+            }
+            continue;
+          }
+          rowIndexByExtId.set(row.externalOrderId, items.length);
+          items.push(row);
+          keys.push(row.externalOrderId);
+        }
       }
       return { items, keys, rowTimestampsMs, warnings };
     },
@@ -1032,6 +1208,7 @@ export async function handleCancelAndReshipOrder(
   },
 ): Promise<{
   reshipped: boolean;
+  waybillPending?: boolean;
   reason: string;
   newTrackingNo?: string;
   newCarrierCode?: string;
@@ -1105,7 +1282,14 @@ export async function handleCancelAndReshipOrder(
     fresh = scraped.rows.find((r) => r.externalOrderIds.includes(params.externalOrderId) && r.trackingNo !== params.trackingNo);
     if (fresh) break;
   }
-  if (!fresh) return { reshipped: true, reason: "重约已提交，新运单号将在下周期自动补回传" };
+  if (!fresh) {
+    return {
+      reshipped: true,
+      waybillPending: true,
+      newCarrierCode: best.carrierCode,
+      reason: "重约已提交，新运单号将在下周期自动补回传",
+    };
+  }
   return {
     reshipped: true,
     reason: `已自动换发 ${fresh.carrierLabel || fresh.carrierCode || best.carrierName}`,
@@ -1124,13 +1308,13 @@ export async function handleCancelAndReshipOrder(
 export async function handleApplyInternalFlags(params: {
   orderIds: string[];
   flagColor: "yellow" | "red" | "green";
-}): Promise<{ applied: boolean; count: number; reason: string }> {
+}): Promise<{ applied: boolean; count: number; matchedOrderIds: string[]; reason: string }> {
   const ids = [...new Set(params.orderIds.map((s) => s.trim()).filter(Boolean))];
-  if (ids.length === 0) return { applied: true, count: 0, reason: "空列表" };
+  if (ids.length === 0) return { applied: true, count: 0, matchedOrderIds: [], reason: "空列表" };
 
   await handleSwitchOnlinePostTab("pending");
   const orderInput = findOrderIdInput();
-  if (!orderInput) return { applied: false, count: 0, reason: "未找到待寄件单号框" };
+  if (!orderInput) return { applied: false, count: 0, matchedOrderIds: [], reason: "未找到待寄件单号框" };
   setReactInputValue(orderInput, ids.join(","));
   const searchBtn = findClickableButtonByText([/^查询$/, /^搜索$/]);
   if (searchBtn) {
@@ -1140,28 +1324,35 @@ export async function handleApplyInternalFlags(params: {
   }
 
   const targetSet = new Set(ids);
-  let checked = 0;
-  for (const tr of visibleRows()) {
-    const rk = (tr.getAttribute("data-row-key") ?? "").trim();
-    const rowIds = /^\d{18,22}$/.test(rk) ? [rk] : extractOrderIdsFromText(normText(tr));
-    const hit = rowIds.some((id) => targetSet.has(id));
-    const cb = tr.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    if (cb && !cb.disabled) {
-      if (hit && !cb.checked) { cb.click(); checked++; }
-      else if (hit && cb.checked) checked++;
-      else if (!hit && cb.checked) cb.click();
+  const matchedOrderIds = new Set<string>();
+  await walkWindowVirtualTable(() => {
+    for (const tr of visibleRows()) {
+      const rk = (tr.getAttribute("data-row-key") ?? "").trim();
+      const rowIds = /^\d{18,22}$/.test(rk) ? [rk] : extractOrderIdsFromText(normText(tr));
+      const matched = rowIds.filter((id) => targetSet.has(id));
+      const cb = tr.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      if (cb && !cb.disabled) {
+        if (matched.length > 0) {
+          if (!cb.checked) cb.click();
+          for (const id of matched) matchedOrderIds.add(id);
+        } else if (cb.checked) {
+          cb.click();
+        }
+      }
     }
-  }
-  if (checked === 0) return { applied: false, count: 0, reason: "待寄件未命中目标单号" };
+    return matchedOrderIds.size >= targetSet.size;
+  });
+  const checked = matchedOrderIds.size;
+  if (checked === 0) return { applied: false, count: 0, matchedOrderIds: [], reason: "待寄件未命中目标单号" };
 
   const memoBtn = findClickableButtonByText([/^批量备注$/]);
-  if (!memoBtn) return { applied: false, count: 0, reason: "未找到批量备注按钮" };
+  if (!memoBtn) return { applied: false, count: 0, matchedOrderIds: [], reason: "未找到批量备注按钮" };
   memoBtn.click();
   const dlg = await pollUntil<HTMLElement>(
     () => [...document.querySelectorAll<HTMLElement>('[role="dialog"], .aurora-modal, [class*="-modal-content"]')].find(isVisible),
     2000, 200, true,
   );
-  if (!dlg) return { applied: false, count: 0, reason: "批量备注弹窗未打开" };
+  if (!dlg) return { applied: false, count: 0, matchedOrderIds: [], reason: "批量备注弹窗未打开" };
 
   // Order of Doudian flag colors (measured): grey/red/yellow/green/blue/purple
   const flagIndexMap: Record<"red" | "yellow" | "green", number> = { red: 1, yellow: 2, green: 3 };
@@ -1181,16 +1372,21 @@ export async function handleApplyInternalFlags(params: {
   if (!targetFlagEl) {
     const cancelBtn = findClickableButtonByText([/^取消$/], dlg);
     if (cancelBtn) cancelBtn.click();
-    return { applied: false, count: 0, reason: "未定位到旗帜颜色选项" };
+    return { applied: false, count: 0, matchedOrderIds: [], reason: "未定位到旗帜颜色选项" };
   }
   targetFlagEl.click();
   await domSleep(250);
 
   // SAFETY: intentionally NEVER touch the textarea so buyer-visible remark stays completely clean!
   const saveBtn = findClickableButtonByText([/^保存$/, /^确定$/], dlg);
-  if (!saveBtn) return { applied: false, count: 0, reason: "未找到保存按钮" };
+  if (!saveBtn) return { applied: false, count: 0, matchedOrderIds: [], reason: "未找到保存按钮" };
   saveBtn.click();
   await pollUntil(() => !isVisible(dlg), 3000, 200, true);
   clearUnwantedTableSelections(new Set(), true);
-  return { applied: true, count: checked, reason: `已同步 ${checked} 单内部旗帜（${params.flagColor}）` };
+  return {
+    applied: true,
+    count: checked,
+    matchedOrderIds: [...matchedOrderIds],
+    reason: `已同步 ${checked} 单内部旗帜（${params.flagColor}）`,
+  };
 }

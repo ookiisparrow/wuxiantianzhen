@@ -104,7 +104,7 @@
             <text class="badge-pill brand">{{item.sceneLabel}}</text>
           </view>
           <view class="row-between">
-            <text class="t-cap">单号 {{item._id}}</text>
+            <text class="t-cap">单号 {{item.displayId}}</text>
             <text class="badge-pill warn" wx:if="{{item.customEmbroideryText}}">直绣：{{item.customEmbroideryText}}</text>
           </view>
           <view class="row-between queue-foot">
@@ -144,7 +144,7 @@
         <view class="l1-card row-between history-card" wx:for="{{decisions}}" wx:key="_id">
           <view class="col-stack flex-1-w history-left">
             <text class="t-md">{{item.displayTitle}}</text>
-            <text class="t-cap tnum">{{item.reviewId}} · {{item.timeText}}</text>
+            <text class="t-cap tnum">{{item.displayId}} · {{item.timeText}}</text>
             <text class="t-cap c-bad" wx:if="{{item.tagsText}}">问题部位：{{item.tagsText}}</text>
           </view>
           <text class="badge-pill {{item.verdictPillClass}}">{{item.verdictText}}</text>

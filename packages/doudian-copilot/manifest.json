@@ -8,7 +8,8 @@
     "https://fxg.jinritemai.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
-    "https://*.tcloudbaseapp.com/*",
+    "https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com/*",
+    "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com/*",
     "https://*.app.tcloudbase.com/*",
     "https://*.service.tcloudbase.com/*"
   ],
@@ -43,7 +44,8 @@
     },
     {
       "matches": [
-        "https://*.tcloudbaseapp.com/*",
+        "https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com/*",
+        "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com/*",
         "http://127.0.0.1/*",
         "http://localhost/*"
       ],

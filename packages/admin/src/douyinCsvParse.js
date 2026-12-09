@@ -1,8 +1,9 @@
 const ORDER_COLUMNS = {
   externalOrderId: ["子订单编号", "子订单号", "主订单编号", "订单编号", "订单号"],
+  parentExternalOrderId: ["主订单编号", "父订单编号"],
   skuCode: ["商家编码", "商品编码", "SKU编码", "款号"],
   qty: ["商品数量", "购买数量", "数量"],
-  paid: ["订单应付金额", "商品实付金额", "实付金额", "实付款", "支付金额"],
+  paid: ["商品实付金额", "子订单实付金额", "实付金额", "实付款", "支付金额", "订单应付金额"],
   province: ["省", "收件人省", "收货省份", "省份"],
   city: ["市", "收件人市", "收货城市", "城市"],
   maskedName: ["收件人", "收件人姓名", "收货人"],
@@ -18,7 +19,7 @@ const REFUND_COLUMNS = {
 
 const PARCEL_CENTER_COLUMNS = {
   trackingNo: ["运单号", "快递单号", "物流单号"],
-  externalOrderId: ["订单编号", "子订单编号", "子订单号", "订单号"],
+  externalOrderId: ["子订单编号", "子订单号", "订单编号", "订单号"],
   carrierCode: ["物流商", "快递公司", "物流公司"],
   // 只认「揽件时间」为真揽收，严禁映射「发货时间」或「包裹状态=已发货」
   pickedUpAt: ["揽件时间", "揽收时间"],
@@ -29,6 +30,9 @@ const PARCEL_CENTER_COLUMNS = {
 const SHIPPING_BILL_COLUMNS = {
   trackingNo: ["运单号", "快递单号", "物流单号"],
   amountYuan: ["结算金额(元)", "结算金额（元）", "结算金额", "金额(元)", "金额（元）"],
+  billId: ["账单编号", "流水号", "计费流水号", "账单ID"],
+  feeType: ["费用项", "费用类型", "收费项目"],
+  billTime: ["计费时间", "结算时间", "账单时间"],
 };
 
 const CARRIER_NAME_TO_CODE = {
@@ -44,9 +48,17 @@ const CARRIER_NAME_TO_CODE = {
 
 const YUAN_EXACT_RE = /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/;
 const YUAN_FLOAT_RE = /^[+-]?\d+\.\d+$/;
-const REFUND_CLOSED_RE = /关闭|撤销|取消|拒绝/;
-const REFUND_DONE_RE = /成功|完成|已退款/;
-const REFUND_ACTIVE_RE = /退款中|退货|申请|待商家|待平台|待退货|待收货|处理中/;
+const AFTERSALE_INTERVENTION_RE = /(待平台处理|待平台介入|平台介入中|客服介入中|仲裁中)/;
+const AFTERSALE_COUNTDOWN_PAREN_RE = /[（(][^（）()]{0,48}(?:自动关闭|超时|剩余|天后|小时后|分钟后|秒后)[^（）()]{0,48}[）)]/g;
+const AFTERSALE_CLOSED_SUCCESS_RE = /(?:撤销|撤回|取消申请|关闭|拒绝|驳回)\s*(?:成功|完成)/;
+const AFTERSALE_DONE_CELL_RE = /(?:退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成|成功|完成)/;
+const AFTERSALE_EXPLICIT_ACTIVE_CELL_RE =
+  /(?:待商家|等待商家|待平台|待买家|等待买家|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中)/;
+const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|撤回|取消|拒绝|驳回|审核不通过/;
+const AFTERSALE_FALLBACK_ACTIVE_CELL_RE = /申请|退货/;
+const AFTERSALE_CONFIRMED_REFUNDING_RE =
+  /(?:待平台|平台介入|客服介入|仲裁|待买家退货|等待买家退货|待买家寄回|待商家收货|等待商家收货|待退货|待收货|退货中|已同意)/;
+const AFTERSALE_PENDING_REVIEW_RE = /(?:待商家|等待商家|申请|待审核|待处理|待修改|待买家修改|等待买家修改|修改申请)/;
 const RPH_RE = /<rPh\b[^>]*>[\s\S]*?<\/rPh>/g;
 const XML_T_RE = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
 const XML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
@@ -100,6 +112,7 @@ export function parseCsvText(text) {
       i += isExcelQuoted ? 2 : 1;
       let segStart = i;
       let parts = null;
+      let closedQuote = false;
       while (i < len) {
         if (src.charCodeAt(i) === 34) {
           if (i + 1 < len && src.charCodeAt(i + 1) === 34) {
@@ -108,12 +121,16 @@ export function parseCsvText(text) {
             segStart = i;
             continue;
           }
+          closedQuote = true;
           break;
         }
         i++;
       }
+      if (!closedQuote) {
+        throw new Error("CSV 格式错误：存在未闭合的引号字段");
+      }
       const value = parts === null ? prefix + src.slice(segStart, i) : (parts.push(src.slice(segStart, i)), parts.join(""));
-      if (i < len && src.charCodeAt(i) === 34) i++;
+      i++;
       const tail = scanToDelim();
       row.push(tail ? value + tail : value);
     } else {
@@ -133,14 +150,28 @@ export function parseCsvText(text) {
 }
 
 const clean = (v) => String(v ?? "").trim().replace(/^="?(.*?)"?$/s, "$1").replace(/\t/g, "").trim();
-const isBadOrderId = (id) => !id || /e\+/i.test(id);
+
+export function isBadOrderId(id) {
+  const s = String(id ?? "").trim();
+  if (!s) return true;
+  if (/\de[+-]?\d+$/i.test(s) || /e\+/i.test(s)) return true;
+  if (/^\d{14,15}0{4,}$/.test(s)) return true;
+  return false;
+}
 
 function resolveColumns(header, spec, requiredKeys) {
   const idx = {};
   const missing = [];
   const normalized = header.map(clean);
   for (const [key, aliases] of Object.entries(spec)) {
-    const found = normalized.findIndex((h) => aliases.includes(h));
+    let found = -1;
+    for (const alias of aliases) {
+      const pos = normalized.indexOf(alias);
+      if (pos >= 0) {
+        found = pos;
+        break;
+      }
+    }
     if (found >= 0) idx[key] = found;
     else if (!requiredKeys || requiredKeys.includes(key)) missing.push(`${key}（可用列名：${aliases.join("/")}）`);
   }
@@ -179,16 +210,21 @@ export function mapDouyinOrderRows(table) {
     const cells = table[i];
     const line = i + 1;
     const externalOrderId = clean(cells[idx.externalOrderId]);
+    const parentExternalOrderId = idx.parentExternalOrderId !== undefined ? clean(cells[idx.parentExternalOrderId]) : "";
     const skuCode = clean(cells[idx.skuCode]);
     const qty = Number(clean(cells[idx.qty]));
     const paidFen = yuanToFen(cells[idx.paid]);
-    if (isBadOrderId(externalOrderId)) errors.push(`订单表第 ${line} 行订单号为空或疑似科学计数法：${cells[idx.externalOrderId] ?? ""}`);
+    if (isBadOrderId(externalOrderId)) errors.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId] ?? ""}`);
+    if (parentExternalOrderId && isBadOrderId(parentExternalOrderId)) {
+      errors.push(`订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId] ?? ""}`);
+    }
     if (!skuCode) errors.push(`订单表第 ${line} 行商家编码为空`);
     if (!Number.isSafeInteger(qty) || qty <= 0) errors.push(`订单表第 ${line} 行数量非法：${cells[idx.qty]}`);
     if (!Number.isSafeInteger(paidFen) || paidFen < 0) errors.push(`订单表第 ${line} 行金额非法：${cells[idx.paid]}`);
     const trackingNo = idx.trackingNo !== undefined ? clean(cells[idx.trackingNo]) : "";
     rows.push({
       externalOrderId,
+      ...(parentExternalOrderId && parentExternalOrderId !== externalOrderId ? { parentExternalOrderId } : {}),
       skuCode,
       qty,
       paidFen,
@@ -202,29 +238,79 @@ export function mapDouyinOrderRows(table) {
   return errors.length ? { rows: [], errors } : { rows, errors: [] };
 }
 
+function classifyRefundCsvStatus(rawStatus) {
+  const src = String(rawStatus ?? "").replace(/\s+/g, " ").trim();
+  if (!src) return { kind: "unknown" };
+  const scan = src.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
+  if (AFTERSALE_INTERVENTION_RE.test(scan)) {
+    return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
+  }
+  if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) {
+    return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
+  }
+  if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) {
+    const stage = AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)
+      ? "confirmed"
+      : AFTERSALE_PENDING_REVIEW_RE.test(scan)
+        ? "pending_review"
+        : "confirmed";
+    return { kind: "active", refundStatus: "refunding", stage };
+  }
+  if (AFTERSALE_CLOSED_CELL_RE.test(scan)) {
+    return { kind: "closed" };
+  }
+  if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) {
+    const stage = AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)
+      ? "confirmed"
+      : AFTERSALE_PENDING_REVIEW_RE.test(scan)
+        ? "pending_review"
+        : "confirmed";
+    return { kind: "active", refundStatus: "refunding", stage };
+  }
+  return { kind: "unknown" };
+}
+
 export function mapDouyinRefundRows(table) {
-  if (table.length < 2) return { rows: [], errors: [], skippedClosedCount: 0 };
+  if (table.length < 2) return { rows: [], closedRefundExternalIds: [], errors: [], skippedClosedCount: 0 };
   const { idx, missing } = resolveColumns(table[0], REFUND_COLUMNS, ["externalOrderId", "refundStatus"]);
-  if (missing.length) return { rows: [], errors: missing.map((m) => `售后表缺少列：${m}`), skippedClosedCount: 0 };
+  if (missing.length) {
+    return { rows: [], closedRefundExternalIds: [], errors: missing.map((m) => `售后表缺少列：${m}`), skippedClosedCount: 0 };
+  }
 
   const rows = [];
   const errors = [];
+  const closedSet = new Set();
+  const activeOrderIds = new Set();
   let skippedClosedCount = 0;
   for (let i = 1; i < table.length; i++) {
     const cells = table[i];
     const line = i + 1;
     const externalOrderId = clean(cells[idx.externalOrderId]);
     if (isBadOrderId(externalOrderId)) {
-      errors.push(`售后表第 ${line} 行订单号为空或疑似科学计数法：${cells[idx.externalOrderId] ?? ""}`);
+      errors.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId] ?? ""}`);
       continue;
     }
     const status = clean(cells[idx.refundStatus]);
-    if (REFUND_CLOSED_RE.test(status)) { skippedClosedCount++; continue; }
-    const refundStatus = REFUND_DONE_RE.test(status) ? "refunded" : REFUND_ACTIVE_RE.test(status) ? "refunding" : "";
-    if (!refundStatus) { errors.push(`售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus] ?? ""}`); continue; }
-    rows.push({ externalOrderId, refundStatus, ...(idx.reason !== undefined ? { reason: clean(cells[idx.reason]) } : {}) });
+    const classified = classifyRefundCsvStatus(status);
+    if (classified.kind === "closed") {
+      skippedClosedCount++;
+      closedSet.add(externalOrderId);
+      continue;
+    }
+    if (classified.kind !== "active") {
+      errors.push(`售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus] ?? ""}`);
+      continue;
+    }
+    activeOrderIds.add(externalOrderId);
+    rows.push({
+      externalOrderId,
+      refundStatus: classified.refundStatus,
+      stage: classified.stage,
+      ...(idx.reason !== undefined ? { reason: clean(cells[idx.reason]) } : {}),
+    });
   }
-  return { rows: errors.length ? [] : rows, errors, skippedClosedCount };
+  const closedRefundExternalIds = errors.length ? [] : [...closedSet].filter((id) => !activeOrderIds.has(id));
+  return { rows: errors.length ? [] : rows, closedRefundExternalIds, errors, skippedClosedCount };
 }
 
 export function normalizeCarrierCode(raw) {
@@ -335,6 +421,7 @@ async function readZipEntries(bytes) {
 
   const decoder = new TextDecoder("utf-8");
   const files = new Map();
+  let totalInflatedBytes = 0;
   let pos = cdOffset;
   const cdEnd = cdOffset + cdSize;
   while (pos + 46 <= cdEnd && pos + 46 <= u8.byteLength && u32(pos) === 0x02014b50) {
@@ -360,10 +447,14 @@ async function readZipEntries(bytes) {
     }
     const rawSlice = u8.subarray(dataStart, dataStart + compSize);
     if (method === 0) {
-      if (compSize > MAX_XLSX_INFLATE_BYTES) throw new Error(`未压缩 .xlsx 内容超过 ${MAX_XLSX_MB}MB 限制`);
+      totalInflatedBytes += compSize;
+      if (totalInflatedBytes > MAX_XLSX_INFLATE_BYTES) throw new Error(`未压缩 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
       files.set(name, rawSlice);
     } else {
-      files.set(name, await inflateRawBytes(rawSlice));
+      const entryBytes = await inflateRawBytes(rawSlice);
+      totalInflatedBytes += entryBytes.byteLength;
+      if (totalInflatedBytes > MAX_XLSX_INFLATE_BYTES) throw new Error(`解压后 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+      files.set(name, entryBytes);
     }
   }
   return files;
@@ -490,14 +581,15 @@ export function mapDouyinParcelCenterRows(table) {
   return errors.length ? { rows: [], mergedDuplicatesCount: 0, errors } : { rows: [...byKey.values()], mergedDuplicatesCount, errors: [] };
 }
 
-/** Maps Doudian `在线寄件 → 查看账单` rows and sums pre-deducted + next-day weight diff per `trackingNo`. */
+/** Maps Doudian `在线寄件 → 查看账单` rows per-line with deterministic `billKey` for idempotent cross-day reconciliation. */
 export function mapDouyinShippingBillRows(table) {
   if (table.length < 2) return { bills: [], errors: ["在线寄件账单表为空或只有表头"] };
   const { idx, missing } = resolveColumns(table[0], SHIPPING_BILL_COLUMNS, ["trackingNo", "amountYuan"]);
   if (missing.length) return { bills: [], errors: missing.map((m) => `账单表缺少必需列：${m}`) };
 
   const errors = [];
-  const byTrack = new Map();
+  const bills = [];
+  const occByTrackSig = new Map();
   for (let i = 1; i < table.length; i++) {
     const cells = table[i];
     const line = i + 1;
@@ -505,14 +597,20 @@ export function mapDouyinShippingBillRows(table) {
     if (!trackingNo) { errors.push(`账单表第 ${line} 行运单号为空`); continue; }
     const fen = signedYuanToFen(cells[idx.amountYuan]);
     if (Number.isNaN(fen)) { errors.push(`账单表第 ${line} 行结算金额非法：${cells[idx.amountYuan]}`); continue; }
-    const prev = byTrack.get(trackingNo);
-    if (prev) { prev.totalCostFen += fen; prev.lineCount += 1; }
-    else byTrack.set(trackingNo, { trackingNo, totalCostFen: fen, lineCount: 1 });
+    const billId = idx.billId !== undefined ? clean(cells[idx.billId]) : "";
+    const feeType = idx.feeType !== undefined ? clean(cells[idx.feeType]) : "";
+    const billTime = idx.billTime !== undefined ? clean(cells[idx.billTime]) : "";
+    let billKey;
+    if (billId) {
+      billKey = `csv:id:${billId}`;
+    } else {
+      const sig = `${trackingNo}|${feeType}|${billTime}|${fen}`;
+      const occ = (occByTrackSig.get(sig) ?? 0) + 1;
+      occByTrackSig.set(sig, occ);
+      billKey = `csv:${sig}#${occ}`;
+    }
+    bills.push({ trackingNo, totalCostFen: fen, billKey, lineCount: 1 });
   }
 
-  const bills = [...byTrack.values()];
-  for (const b of bills) {
-    if (b.totalCostFen < 0) errors.push(`运单 ${b.trackingNo} 聚合后总运费为负（${b.totalCostFen} 分），请核对退款冲正行`);
-  }
   return errors.length ? { bills: [], errors } : { bills, errors: [] };
 }

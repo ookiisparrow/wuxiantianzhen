@@ -2,6 +2,7 @@ export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
 export const WORKSTATION_WS = "ws://127.0.0.1:3881";
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
+export const WS_TOKEN_STORAGE_KEY = "wxtz_ws_token";
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export const FORBIDDEN_TITLE_WORDS = [
@@ -153,6 +154,17 @@ export function isValidHttpUrl(s) {
   }
 }
 
+export function localStorageGet(k) {
+  try { return localStorage.getItem(k) || ""; } catch { return ""; }
+}
+
+export function localStorageSet(k, v) {
+  try {
+    if (v) localStorage.setItem(k, v);
+    else localStorage.removeItem(k);
+  } catch {}
+}
+
 export function storageGet(k) {
   try { return sessionStorage.getItem(k) || localStorage.getItem(k) || ""; } catch { return ""; }
 }
@@ -234,7 +246,12 @@ export function pushPairingCodeToExtension(pairingCode, timeoutMs = 2000) {
       const d = ev.data;
       if (!d || d.type !== "WXTZ_COPILOT_PAIR_RESULT") return;
       if (d.requestId && d.requestId !== requestId) return;
-      finish({ bridged: true, ok: Boolean(d.ok), error: d.error });
+      finish({
+        bridged: true,
+        ok: Boolean(d.ok),
+        pendingConfirmation: Boolean(d.pendingConfirmation),
+        error: d.error,
+      });
     };
     const timer = setTimeout(() => finish({ bridged: false, ok: false }), timeoutMs);
     window.addEventListener("message", onMsg);
@@ -285,6 +302,8 @@ function defaultProdDraft() {
 export const STATE = {
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY),
   adminToken: storageGet(JWT_SESSION_KEY),
+  workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY),
+  authEpoch: 0,
   adminUser: "",
   bootstrapping: true,
   tab: "inbox",
@@ -367,6 +386,7 @@ export const STATE = {
   // CSV 4-hop state
   csvOrderRows: [],
   csvRefundRows: undefined,
+  csvClosedRefundExternalIds: [],
   csvZeroRefund: false,
   csvAutoDispatchNow: false,
   csvOrderFileName: "",
@@ -423,6 +443,86 @@ export function syncAdminUserFromToken() {
   STATE.adminUser = isAdminAuthed() ? (decodeJwtSubject(STATE.adminToken) || "admin") : "";
 }
 
+export function resetSensitiveAdminState() {
+  STATE.adminToken = "";
+  STATE.adminUser = "";
+  STATE.overview = null;
+  STATE.settings = null;
+  STATE.health = null;
+  STATE.deadLetters = [];
+  STATE.studioAssets = { patterns: [], styles: [], products: [], yarns: [] };
+  STATE.weavers = [];
+  STATE.d1SlotsUsed = 0;
+  STATE.d2SlotsUsed = 0;
+  STATE.reviewers = [];
+  STATE.recruitState = {
+    passPercentile: 30,
+    regionGates: [
+      { key: "jzh", name: "江浙沪核心区（浙 / 苏 / 沪）", open: true },
+      { key: "south_central", name: "次圈省市（皖 / 鲁 / 闽 / 粤）", open: false },
+      { key: "national", name: "全国其余省份（候补静默排队）", open: false },
+    ],
+    quizBank: [],
+    waitingByRegion: { jzh: [], south_central: [], national: [] },
+  };
+  STATE.analytics = { styleMetrics: [], excessStock: { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 }, auditLogs: [] };
+  STATE.tickets = [];
+  STATE.tasks = [];
+  STATE.resolvedToday = [];
+  STATE.selectedId = "";
+  STATE.checkedIds.clear();
+  STATE.rejectChips.clear();
+  STATE.kitTrackingNo = "";
+  STATE.kitTrackError = "";
+  STATE.pickupChoices.clear();
+  STATE.csSelectedId = "";
+  STATE.csDraft = "";
+  STATE.csLookupCard = null;
+  STATE.activeSettleBatchId = "";
+  STATE.settleFailedMap.clear();
+  STATE.csvOrderRows = [];
+  STATE.csvRefundRows = undefined;
+  STATE.csvClosedRefundExternalIds = [];
+  STATE.csvOrderFileName = "";
+  STATE.csvRefundFileName = "";
+  STATE.csvStep12Summary = "";
+  STATE.csvLogRows = [];
+  STATE.csvLogFileName = "";
+  STATE.csvStep3Summary = "";
+  STATE.csvBills = [];
+  STATE.csvBillFileName = "";
+  STATE.csvStep4Summary = "";
+  STATE.safeStock.plan = null;
+  STATE.safeStock.pushedSummary = "";
+  STATE.issuedDeviceBanner = null;
+  STATE.lastDeletePreflight = null;
+  STATE.logs = [];
+}
+
+const AUTH_FAILURE_CODES = new Set(["UNAUTHORIZED", "AUTH_EXPIRED", "TOKEN_EXPIRED"]);
+const AUTH_FAILURE_MSG_RE =
+  /未登录|登录已过期|登录状态已失效|令牌无效|JWT|已吊销|缺少.*登录凭证|管理凭证已失效|凭证无效|凭证签名|凭证格式|凭证头部|凭证长度|请重新登录/i;
+
+export function isAuthFailureResponse(json) {
+  const code = String(json?.code || "");
+  if (AUTH_FAILURE_CODES.has(code)) return true;
+  if (code === "FORBIDDEN") return AUTH_FAILURE_MSG_RE.test(String(json?.message || ""));
+  return false;
+}
+
+export function workstationHeaders(extra = {}) {
+  const tok = String(STATE.workstationToken || "").trim();
+  return {
+    ...(tok ? { "X-Workstation-Token": tok } : {}),
+    ...extra,
+  };
+}
+
+export function buildWorkstationWsUrl() {
+  const tok = String(STATE.workstationToken || "").trim();
+  return tok ? `${WORKSTATION_WS}?token=${encodeURIComponent(tok)}` : WORKSTATION_WS;
+}
+
 async function parseJsonResponse(res) {
   const raw = await res.text();
   try {
@@ -436,6 +536,10 @@ export async function callAdmin(action, payload = {}, opts = {}) {
   const url = String(STATE.endpointUrl || "").trim();
   if (!url) throw new Error("请先在登录弹窗填写后台 HTTP 地址");
   const token = opts.skipAuth ? "" : String(STATE.adminToken || "").trim();
+  const timeoutMs = opts.timeoutMs ?? 25_000;
+  const signal =
+    opts.signal ??
+    (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined);
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -443,11 +547,13 @@ export async function callAdmin(action, payload = {}, opts = {}) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ action, ...(opts.skipAuth ? {} : { adminToken: token }), payload }),
+    ...(signal ? { signal } : {}),
   });
   const json = await parseJsonResponse(res);
   if (!json.ok) {
-    if (json.code === "FORBIDDEN" && token) {
-      STATE.adminToken = "";
+    if (token && isAuthFailureResponse(json)) {
+      STATE.authEpoch++;
+      resetSensitiveAdminState();
       storageSet(JWT_SESSION_KEY, "");
       syncAdminUserFromToken();
     }
@@ -464,15 +570,49 @@ export function formatWorkstationError(err) {
   return raw;
 }
 
-export async function callWorkstation(route, body) {
+export function isLoopbackOriginPage() {
+  return typeof location !== "undefined" && location.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
+}
+
+export async function refreshLoopbackWorkstationToken(force = false) {
+  if (!isLoopbackOriginPage() || !isAdminAuthed()) return "";
+  if (!force && STATE.workstationToken) return STATE.workstationToken;
+  try {
+    const wsTokRes = await fetch("/__dev/workstation-token", {
+      headers: { Authorization: `Bearer ${STATE.adminToken}` },
+    });
+    if (wsTokRes.ok) {
+      const tokInfo = await wsTokRes.json();
+      if (typeof tokInfo?.token === "string" && tokInfo.token.trim()) {
+        STATE.workstationToken = tokInfo.token.trim();
+        localStorageSet(WS_TOKEN_STORAGE_KEY, STATE.workstationToken);
+        return STATE.workstationToken;
+      }
+    }
+  } catch {}
+  return "";
+}
+
+export async function callWorkstation(route, body, reqOpts = {}) {
+  const headers = workstationHeaders(body !== undefined ? { "Content-Type": "application/json" } : {});
+  const timeoutMs = reqOpts.timeoutMs ?? 15_000;
+  const signal =
+    reqOpts.signal ??
+    (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined);
   const opts = body !== undefined
-    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
-    : { method: "GET" };
+    ? { method: "POST", headers, body: JSON.stringify(body), ...(signal ? { signal } : {}) }
+    : { method: "GET", headers, ...(signal ? { signal } : {}) };
   let res;
   try {
     res = await fetch(`${WORKSTATION_HTTP}${route}`, opts);
   } catch (err) {
     throw new Error(formatWorkstationError(err));
+  }
+  if ((res.status === 401 || res.status === 403) && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
+    STATE.workstationToken = "";
+    localStorageSet(WS_TOKEN_STORAGE_KEY, "");
+    const refreshed = await refreshLoopbackWorkstationToken(true);
+    if (refreshed) return callWorkstation(route, body, { ...reqOpts, _retried: true });
   }
   const json = await parseJsonResponse(res);
   if (!json.ok) throw new Error(json.message || "本机工作站调用失败");
@@ -486,7 +626,11 @@ export async function syncCredentialsToWorkstation() {
       cloudEndpointUrl: STATE.endpointUrl,
       cloudAdminToken: STATE.adminToken,
     });
-  } catch {}
+    STATE.wsSyncWarning = "";
+  } catch (err) {
+    STATE.wsSyncWarning = errMsg(err);
+    console.warn("[admin] syncCredentialsToWorkstation failed:", STATE.wsSyncWarning);
+  }
 }
 
 let wsConn = null;
@@ -498,7 +642,7 @@ export function connectWorkstationWs(onUpdate) {
     return { started: true, reason: wsConn.readyState === WebSocket.OPEN ? "already_open" : "connecting" };
   }
   try {
-    const ws = new WebSocket(WORKSTATION_WS);
+    const ws = new WebSocket(buildWorkstationWsUrl());
     wsConn = ws;
     ws.addEventListener("open", () => {
       STATE.wsOnline = true;
@@ -545,6 +689,18 @@ export function connectWorkstationWs(onUpdate) {
   }
 }
 
+function isEquivalentLoopbackApi(configuredUrl, sameOriginApi) {
+  if (!configuredUrl || configuredUrl === sameOriginApi) return true;
+  try {
+    const a = new URL(configuredUrl);
+    const b = new URL(sameOriginApi);
+    const isLoopHost = (h) => h === "127.0.0.1" || h === "localhost" || h === "[::1]";
+    return a.protocol === b.protocol && a.port === b.port && a.pathname === b.pathname && isLoopHost(a.hostname) && isLoopHost(b.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export async function bootstrapEndpoint() {
   syncAdminUserFromToken();
   if (location.hostname.endsWith(".tcloudbaseapp.com")) {
@@ -560,7 +716,7 @@ export async function bootstrapEndpoint() {
   const sameOriginApi = `${location.origin}/wxtz-api`;
   const shouldRefreshLocalDev =
     location.protocol === "http:" &&
-    (!STATE.endpointUrl || !isAdminAuthed() || STATE.endpointUrl === sameOriginApi);
+    (!STATE.endpointUrl || !isAdminAuthed() || isEquivalentLoopbackApi(STATE.endpointUrl, sameOriginApi));
   if (shouldRefreshLocalDev) {
     try {
       const res = await fetch("/__dev/bootstrap");
@@ -575,6 +731,9 @@ export async function bootstrapEndpoint() {
         }
       }
     } catch {}
+  }
+  if (isLoopbackOriginPage() && isAdminAuthed()) {
+    await refreshLoopbackWorkstationToken(true);
   }
   STATE.bootstrapping = false;
 }
@@ -722,6 +881,7 @@ export function buildInboxTasksFromOverview(ov) {
   }
 
   for (const w of ov.doudianAddressTodos || []) {
+    if (w.doudianAddrSyncState === "cold_evicted") continue;
     const isDirty = w.doudianAddrSyncState === "dirty_addr_changed";
     const missingSendAddr = !w.address;
     tasks.push({
@@ -845,7 +1005,9 @@ export function buildInboxTasksFromOverview(ov) {
 
 export async function refreshOverview() {
   if (!isAdminAuthed()) return null;
+  const epoch = STATE.authEpoch;
   const ov = await callAdmin("admin.overview", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return null;
   STATE.overview = ov;
   STATE.d1SlotsUsed = ov.d1SlotsUsed ?? STATE.d1SlotsUsed;
   STATE.d2SlotsUsed = ov.d2SlotsUsed ?? STATE.d2SlotsUsed;
@@ -858,7 +1020,9 @@ export async function refreshOverview() {
 
 export async function loadSettings() {
   if (!isAdminAuthed()) return null;
+  const epoch = STATE.authEpoch;
   const snap = await callAdmin("admin.getSettingsSnapshot", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return null;
   STATE.settings = snap;
   if (!STATE.bagBindWeaver && snap?.bagStickers?.weavers?.[0]) {
     STATE.bagBindWeaver = snap.bagStickers.weavers[0].weaverId;
@@ -868,7 +1032,9 @@ export async function loadSettings() {
 
 export async function loadCatalogStudio() {
   if (!isAdminAuthed()) return null;
+  const epoch = STATE.authEpoch;
   const assets = await callAdmin("admin.listCatalogStudioAssets", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return null;
   STATE.studioAssets = assets || { patterns: [], styles: [], products: [], yarns: [] };
   if (!STATE.activeProdKey && STATE.studioAssets.styles.length > 0) {
     loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
@@ -898,27 +1064,34 @@ export function loadStyleIntoStudio(skuCode) {
         })),
       }))
     : defaultProdDraft().parts;
+  const customSku = Array.isArray(prod?.skus)
+    ? prod.skus.find((s) => s?.customizable || /-CUST$/i.test(String(s?.skuCode || "")))
+    : null;
+  const customExtraFen =
+    customSku && Number.isFinite(Number(customSku.priceFen)) && Number.isFinite(Number(prod?.priceFen))
+      ? Math.max(0, Number(customSku.priceFen) - Number(prod.priceFen))
+      : 1000;
   STATE.activeProdKey = skuCode;
   STATE.prod = {
     title: prod?.title || st.name || skuCode,
     skuCode: st._id,
     patternId: st.patternId || pat?._id || "pat_sasa_01",
     shipMode: prod?.saleType === "ready_stock" ? "spot_48" : "presale_5",
-    standardMin: Number(st.standardMin || 90),
+    standardMin: Number(st.standardMin ?? 90),
     priceYuan: prod ? Number((Number(prod.priceFen) / 100).toFixed(2)) : 58,
-    craftFeeYuan: Number((Number(st.craftFeeFen || 2800) / 100).toFixed(2)),
-    yarnPoolYuan: Number((Number(st.yarnPoolAccrualFen || 400) / 100).toFixed(2)),
+    craftFeeYuan: Number((Number(st.craftFeeFen ?? 2800) / 100).toFixed(2)),
+    yarnPoolYuan: Number((Number(st.yarnPoolAccrualFen ?? 400) / 100).toFixed(2)),
     wasteRateBp: Number(st.wasteRateBp ?? 1000),
-    shipShareYuan: Number((Number(st.weaverShipShareFen || 300) / 100).toFixed(2)),
+    shipShareYuan: Number((Number(st.weaverShipShareFen ?? 300) / 100).toFixed(2)),
     accessoryYuan: Number((Number(st.extraAccessoryCostFen ?? 0) / 100).toFixed(2)),
     enableCustom: Boolean(prod?.customizable ?? true),
-    customExtraYuan: 10,
+    customExtraYuan: Number((customExtraFen / 100).toFixed(2)),
     customCraftBonusYuan: Number((Number(st.customCraftBonusFen ?? 500) / 100).toFixed(2)),
     isZeroProfitSku: Boolean(st.isZeroProfitSku),
     isCreatorCollab: st.ownerType === "creator",
     creatorName: st.creatorUserId || "",
-    royaltyYuan: Number((Number(st.royaltyFen || 0) / 100).toFixed(2)),
-    trafficPct: Math.round(Number(st.trafficCommissionBp || 0) / 100),
+    royaltyYuan: Number((Number(st.royaltyFen ?? 0) / 100).toFixed(2)),
+    trafficPct: Math.round(Number(st.trafficCommissionBp ?? 0) / 100),
     qcOwner: st.qcOwner || "reviewer_or_admin",
     douyinTemplateId: STATE.prod?.douyinTemplateId || "3858030749064233873",
     leafCategoryId: STATE.prod?.leafCategoryId || "1000005698",
@@ -932,10 +1105,12 @@ export function loadStyleIntoStudio(skuCode) {
 
 export async function loadWeaversAndReviewers() {
   if (!isAdminAuthed()) return;
+  const epoch = STATE.authEpoch;
   const [wRes, revRes] = await Promise.all([
     callAdmin("admin.listWeavers", {}),
     callAdmin("admin.listReviewers", {}),
   ]);
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return;
   STATE.weavers = wRes?.weavers || [];
   STATE.d1SlotsUsed = wRes?.d1SlotsUsed ?? STATE.d1SlotsUsed;
   STATE.d2SlotsUsed = wRes?.d2SlotsUsed ?? STATE.d2SlotsUsed;
@@ -944,19 +1119,25 @@ export async function loadWeaversAndReviewers() {
 
 export async function loadRecruitState() {
   if (!isAdminAuthed()) return;
+  const epoch = STATE.authEpoch;
   const res = await callAdmin("admin.getRecruitAdminState", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return;
   if (res) STATE.recruitState = res;
 }
 
 export async function loadAnalytics() {
   if (!isAdminAuthed()) return;
+  const epoch = STATE.authEpoch;
   const res = await callAdmin("admin.getAnalyticsSummary", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return;
   if (res) STATE.analytics = res;
 }
 
 export async function loadTickets() {
   if (!isAdminAuthed()) return;
+  const epoch = STATE.authEpoch;
   const res = await callAdmin("admin.listTickets", {});
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return;
   STATE.tickets = Array.isArray(res) ? res : [];
   if (!STATE.tickets.some((t) => t._id === STATE.csSelectedId)) {
     STATE.csSelectedId = STATE.tickets[0]?._id || "";
@@ -986,10 +1167,20 @@ export async function runWorkstationSelfCheckApi({ mode = "light", force = false
 
 export async function loadSystemHealth() {
   if (!isAdminAuthed()) return;
+  const epoch = STATE.authEpoch;
+  const errors = [];
   const [healthRes, dlqRes] = await Promise.all([
-    callAdmin("admin.systemHealthCheck", {}).catch(() => null),
-    callAdmin("admin.listDeadLetters", { limit: 30 }).catch(() => null),
+    callAdmin("admin.systemHealthCheck", {}).catch((err) => {
+      errors.push(errMsg(err));
+      return null;
+    }),
+    callAdmin("admin.listDeadLetters", { limit: 30 }).catch((err) => {
+      errors.push(errMsg(err));
+      return null;
+    }),
   ]);
+  if (epoch !== STATE.authEpoch || !isAdminAuthed()) return;
+  STATE.healthError = errors.length > 0 ? errors.join("；") : "";
   if (healthRes) STATE.health = healthRes;
   if (Array.isArray(dlqRes?.items)) STATE.deadLetters = dlqRes.items;
   else if (Array.isArray(dlqRes)) STATE.deadLetters = dlqRes;
@@ -1033,19 +1224,29 @@ export function getYarnLib() {
 export function calcProductEconomics() {
   const p = STATE.prod;
   const lib = getYarnLib();
+  const wasteRateBp = Math.max(0, Math.min(10000, Math.round(Number(p.wasteRateBp ?? 1000))));
   let rawYarnFen = 0;
+  let yarnWithWasteFen = 0;
   const outOfStockYarns = [];
   for (const [code, g] of Object.entries(p.selectedYarns || {})) {
     const y = lib.find((x) => x.code === code);
     if (y && !y.active) outOfStockYarns.push(y.name || code);
-    const unitW = y?.unitWeightG || 50;
-    const unitCostFen = Math.round((y?.costYuan || 4) * 100);
-    rawYarnFen += Math.ceil((Number(g || 0) * unitCostFen) / unitW);
+    const netWeightG = Math.max(0, Math.round(Number(g || 0)));
+    if (netWeightG <= 0) continue;
+    const unitW = Math.max(1, Math.round(Number(y?.unitWeightG || 50)));
+    const unitCostFen = Math.max(
+      0,
+      Number.isFinite(Number(y?.raw?.unitCostFen))
+        ? Math.round(Number(y.raw.unitCostFen))
+        : Math.round((y?.costYuan ?? 4) * 100),
+    );
+    rawYarnFen += Math.floor((netWeightG * unitCostFen + unitW - 1) / unitW);
+    const consumedG = Math.floor((netWeightG * (10000 + wasteRateBp) + 9999) / 10000);
+    yarnWithWasteFen += Math.floor((consumedG * unitCostFen + unitW - 1) / unitW);
   }
-  const wasteRate = Number(p.wasteRateBp ?? 1000) / 10000;
-  const matWithWasteFen = Math.ceil(rawYarnFen * (1 + wasteRate));
+  const wasteRate = wasteRateBp / 10000;
   const accessoryFen = Math.max(0, Math.round(Number(p.accessoryYuan || 0) * 100));
-  const totalMaterialFen = matWithWasteFen + accessoryFen;
+  const totalMaterialFen = yarnWithWasteFen + accessoryFen;
   const rawYarnCost = rawYarnFen / 100;
   const materialCostWithWaste = totalMaterialFen / 100;
   const yarnPoolDeficit = Math.round(Number(p.yarnPoolYuan || 0) * 100) < totalMaterialFen;
@@ -1056,10 +1257,23 @@ export function calcProductEconomics() {
     Number(p.craftFeeYuan || 0) +
     Math.max(Number(p.yarnPoolYuan || 0), materialCostWithWaste) +
     Number(p.shipShareYuan || 0) +
-    Number(p.accessoryYuan || 0) +
     platformFee +
     creatorCost;
   const netProfit = effectivePrice - totalCost;
   const marginPct = effectivePrice > 0 ? (netProfit / effectivePrice) * 100 : 0;
-  return { rawYarnCost, wasteRate, materialCostWithWaste, yarnPoolDeficit, outOfStockYarns, platformFee, creatorCost, totalCost, netProfit, marginPct };
+  return {
+    rawYarnCost,
+    wasteRate,
+    yarnWithWasteFen,
+    accessoryFen,
+    totalMaterialFen,
+    materialCostWithWaste,
+    yarnPoolDeficit,
+    outOfStockYarns,
+    platformFee,
+    creatorCost,
+    totalCost,
+    netProfit,
+    marginPct,
+  };
 }

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import zlib from "node:zlib";
 import type { DoudianListingDraftSpec, StockSyncTarget } from "@wxtz/shared";
 
@@ -229,6 +232,12 @@ export function generateStockUpdateXlsx(targets: readonly StockSyncTarget[]): {
   const header = ["商品ID", "商家编码", "原在架库存", "改后安全库存"];
   const rows: Array<Array<string | number>> = [header];
   for (const t of targets) {
+    // Q-02: Respect allowAutoIncrease === false (never raise stock above currentShelfStock)
+    if (t.allowAutoIncrease === false) {
+      if (typeof t.currentShelfStock !== "number" || t.targetStock >= t.currentShelfStock) {
+        continue;
+      }
+    }
     rows.push([
       t.productId ?? "",
       t.skuCode,
@@ -242,4 +251,20 @@ export function generateStockUpdateXlsx(targets: readonly StockSyncTarget[]): {
     buffer: buildSimpleXlsxBuffer("抖店批量改库存", rows),
     rowCount: rows.length - 1,
   };
+}
+
+export const DEFAULT_XLSX_FALLBACK_DIR = path.join(os.tmpdir(), "wxtz-xlsx-fallback");
+
+/** Persists a generated fallback `.xlsx` buffer to disk atomically and returns the real existing filePath. */
+export function writeFallbackXlsxToDisk(
+  fallback: { fileName: string; buffer: Buffer },
+  outputDir: string = DEFAULT_XLSX_FALLBACK_DIR,
+): string {
+  const safeName = path.basename(fallback.fileName).replace(/[^A-Za-z0-9._-]/g, "_") || `fallback-${Date.now()}.xlsx`;
+  fs.mkdirSync(outputDir, { recursive: true });
+  const filePath = path.join(outputDir, safeName);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, fallback.buffer, { mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+  return filePath;
 }

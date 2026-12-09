@@ -68,7 +68,7 @@ import {
   type WorkstationCloudClient,
 } from "@wxtz/workstation";
 
-const T0 = 1_765_400_000_000; // 2025-12-10 CST daytime anchor
+const T0 = Date.UTC(2025, 11, 10, 2, 0, 0); // 2025-12-10 10:00:00 CST daytime anchor
 const SECRET = "wxtz-chaos-suite-jwt-secret-2026-min32";
 const BANK_KEY = "wxtz-chaos-suite-bank-secret-2026-min32";
 const KD_SALT = "wxtz-chaos-kd100-salt-2026";
@@ -564,8 +564,8 @@ async function scenarioS3(): Promise<Record<string, unknown>> {
     },
   });
   assert.equal(billParse.cancelledRefundRowsSkipped, 1);
-  assert.equal(billParse.bills.length, 1);
-  assert.equal(billParse.bills[0]?.totalCostFen, 380);
+  assert.equal(billParse.bills.length, 2);
+  assert.equal(billParse.bills.reduce((sum, b) => sum + b.totalCostFen, 0), 380);
 
   return {
     forgedWebhookRejected: true,
@@ -573,7 +573,7 @@ async function scenarioS3(): Promise<Record<string, unknown>> {
     settledFreightFen: shipAfter?.shippingCostFen,
     cutoffChecksPassed: true,
     lossAndClaimRecoveryOk: true,
-    splitBillNetFen: billParse.bills[0]?.totalCostFen,
+    splitBillNetFen: billParse.bills.reduce((sum, b) => sum + b.totalCostFen, 0),
   };
 }
 
@@ -844,7 +844,22 @@ async function scenarioS7(): Promise<Record<string, unknown>> {
   const fakeTransport: EgoBrowserTransport = {
     async capturePassiveJson({ pageUrl }) {
       if (pageUrl.includes("aftersale")) {
-        return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { code: 0, data: { total: 0, list: [] } } }],
+        };
+      }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
       }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
@@ -1060,7 +1075,7 @@ async function scenarioS9(): Promise<Record<string, unknown>> {
 
   const wIds = [...completedCount.keys()];
   const tFull = performance.now();
-  const rFull = await reconcileAllWeaverAccounts(db, wIds, { incremental: true, nowUtcMs: T0 + 1000 });
+  const rFull = await reconcileAllWeaverAccounts(db, undefined, { incremental: true, nowUtcMs: T0 + 1000 });
   const fullMs = Number((performance.now() - tFull).toFixed(2));
   assert.equal(rFull.ok, true);
   assert.equal(rFull.entriesScanned, HIST_PKGS);
@@ -1073,7 +1088,7 @@ async function scenarioS9(): Promise<Record<string, unknown>> {
     });
   }
   const tInc = performance.now();
-  const rInc = await reconcileAllWeaverAccounts(db, wIds, { incremental: true, nowUtcMs: T_NEXT + 200_000 });
+  const rInc = await reconcileAllWeaverAccounts(db, undefined, { incremental: true, nowUtcMs: T_NEXT + 200_000 });
   const incMs = Number((performance.now() - tInc).toFixed(2));
   const fullScanned = rFull.entriesScanned ?? 0;
   const incScanned = rInc.entriesScanned ?? 0;
@@ -1387,6 +1402,24 @@ async function scenarioS11(): Promise<Record<string, unknown>> {
           responses: [{ url: "https://fxg.jinritemai.com/address/list", status: 200, body: { data: { total: 1, list: [{ id: "a1", user_name: "D1-ZJ263101-林织3101" }] } } }],
         };
       }
+      if (pageUrl.includes("aftersale")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { code: 0, data: { total: 0, list: [] } } }],
+        };
+      }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
     async recoverBrowserNetwork() {
@@ -1413,7 +1446,11 @@ async function scenarioS11(): Promise<Record<string, unknown>> {
     // Run self-check -> hits hang on first probe, auto-heals via recoverBrowserNetwork, marks L2 healed
     const scRes = await fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://127.0.0.1:3880",
+        "X-Workstation-Token": ws.workstationToken,
+      },
       body: JSON.stringify({ mode: "light", force: true, cloudAdminToken: adminToken }),
     });
     assert.equal(scRes.status, 200);
@@ -1428,7 +1465,11 @@ async function scenarioS11(): Promise<Record<string, unknown>> {
       Array.from({ length: 10 }, () =>
         fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "http://127.0.0.1:3880",
+            "X-Workstation-Token": ws.workstationToken,
+          },
           body: JSON.stringify({ mode: "light", force: false }),
         }).then((r) => r.json() as Promise<{ ok: boolean; data: { fromCache: boolean } }>),
       ),

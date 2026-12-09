@@ -12,8 +12,17 @@ import {
 export const SETTINGS_KEY = "wxtz_copilot_settings_v1";
 export const DAILY_PROGRESS_KEY = "wxtz_copilot_daily_v1";
 export const AUTOPILOT_STATE_KEY = "wxtz_copilot_autopilot_v1";
+export const PENDING_BRIDGE_PAIR_KEY = "wxtz_copilot_pending_pair_v1";
 export const ALARM_ORDER_SYNC = "wxtz_auto_sync_orders";
 export const ALARM_DAILY_CLOCK = "wxtz_daily_clock";
+
+export interface PendingBridgePairRequest {
+  pairingCode: string;
+  targetEndpointUrl: string;
+  currentEndpointUrl: string;
+  sourceTabUrl?: string;
+  requestedAt: number;
+}
 export const IDLE_TASK_TEXT = "待命中 · 后台定时自动守护已就绪";
 export const CONFIRM_WAIT_LEASE_TTL_MS = 30 * 60_000;
 
@@ -385,6 +394,37 @@ export function saveDailyProgress(patch: Partial<DailyProgressRecord>, nowMs: nu
   });
 }
 
+export async function loadPendingBridgePair(): Promise<PendingBridgePairRequest | null> {
+  const saved = (await chrome.storage.local.get(PENDING_BRIDGE_PAIR_KEY))[PENDING_BRIDGE_PAIR_KEY] as Partial<PendingBridgePairRequest> | undefined;
+  if (!saved || typeof saved.pairingCode !== "string" || typeof saved.targetEndpointUrl !== "string") return null;
+  return {
+    pairingCode: saved.pairingCode,
+    targetEndpointUrl: saved.targetEndpointUrl,
+    currentEndpointUrl: typeof saved.currentEndpointUrl === "string" ? saved.currentEndpointUrl : "",
+    ...(typeof saved.sourceTabUrl === "string" ? { sourceTabUrl: saved.sourceTabUrl } : {}),
+    requestedAt: typeof saved.requestedAt === "number" ? saved.requestedAt : Date.now(),
+  };
+}
+
+export function savePendingBridgePair(req: PendingBridgePairRequest): Promise<PendingBridgePairRequest> {
+  return enqueueStorageOp(async () => {
+    await chrome.storage.local.set({ [PENDING_BRIDGE_PAIR_KEY]: req });
+    broadcastStateUpdate();
+    return req;
+  });
+}
+
+export function clearPendingBridgePair(): Promise<void> {
+  return enqueueStorageOp(async () => {
+    if (typeof chrome.storage.local.remove === "function") {
+      await chrome.storage.local.remove(PENDING_BRIDGE_PAIR_KEY);
+    } else {
+      await chrome.storage.local.set({ [PENDING_BRIDGE_PAIR_KEY]: null });
+    }
+    broadcastStateUpdate();
+  });
+}
+
 export function resetStateStoreMemoryForTest(): void {
   liveState = initialAutopilotState();
   hydrationPromise = null;
@@ -752,14 +792,23 @@ export async function handleAlarmEvent(
     if (!auto.connected) return { executed: "skipped" };
     settings = auto.settings;
   }
-  const runSafely = <T>(label: string, fn: () => Promise<T>): Promise<T | undefined> =>
-    fn().catch((err) => {
-      void appendLog("warn", "L0", `${label}：${err instanceof Error ? err.message : String(err)}`);
-      return undefined;
-    });
+  const runSafely = async <T>(label: string, fn: () => Promise<T>): Promise<{ ok: boolean; value?: T }> => {
+    try {
+      return { ok: true, value: await fn() };
+    } catch (err) {
+      await appendLog("warn", "L0", `${label}：${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false };
+    }
+  };
+  const isCompletedWithoutInterrupt = (run: { ok: boolean; value?: unknown }): boolean => {
+    if (!run.ok || isPausedPhase(liveState.phase)) return false;
+    if (run.value && typeof run.value === "object" && (run.value as { ok?: boolean }).ok === false) return false;
+    return true;
+  };
 
   if (alarm.name === ALARM_ORDER_SYNC) {
-    const res = (await runSafely("定时单页差值对账跳过", handlers.runAutoOrderSync)) as { shouldTriggerDispatch?: boolean } | undefined;
+    const run = await runSafely("定时单页差值对账跳过", handlers.runAutoOrderSync);
+    const res = run.value as { shouldTriggerDispatch?: boolean } | undefined;
     if (res?.shouldTriggerDispatch && settings.autopilotMode === "full_auto" && !liveState.running && !shouldBlockAlarmForPhase(liveState.phase)) {
       await runSafely("织女封袋即时自动寄件异常", handlers.runDispatchWave);
     }
@@ -769,13 +818,17 @@ export async function handleAlarmEvent(
     const task = decideScheduledDailyTask({ nowMs, settings, daily: await loadDailyProgress(nowMs) });
     const todayKey = getCstDateKey(nowMs);
     if (task === "reconcile") {
-      await saveDailyProgress({ reconcileDateKey: todayKey }, nowMs);
-      await runSafely("早盘自动收尾异常", () => handlers.runAutoReconcile(true));
+      const run = await runSafely("早盘自动收尾异常", () => handlers.runAutoReconcile(true));
+      if (isCompletedWithoutInterrupt(run)) {
+        await saveDailyProgress({ reconcileDateKey: todayKey }, nowMs);
+      }
       return { executed: "reconcile" };
     }
     if (task === "dispatch") {
-      await saveDailyProgress({ dispatchAttemptedDateKey: todayKey }, nowMs);
-      await runSafely("定时自动发件异常", handlers.runDispatchWave);
+      const run = await runSafely("定时自动发件异常", handlers.runDispatchWave);
+      if (isCompletedWithoutInterrupt(run)) {
+        await saveDailyProgress({ dispatchAttemptedDateKey: todayKey }, nowMs);
+      }
       return { executed: "dispatch" };
     }
   }

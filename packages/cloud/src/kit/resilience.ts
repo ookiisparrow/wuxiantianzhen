@@ -20,6 +20,7 @@ export interface CircuitBreakerOptions {
   failureThreshold?: number;
   cooldownMs?: number;
   now?: () => number;
+  shouldCountFailure?: (err: unknown) => boolean;
 }
 
 export interface CircuitBreakerSnapshot {
@@ -30,21 +31,43 @@ export interface CircuitBreakerSnapshot {
   remainingCooldownMs: number;
 }
 
+const NON_TRIP_CIRCUIT_ERROR_CODES: ReadonlySet<string> = new Set([
+  ERROR_CODES.VALIDATION_ERROR,
+  ERROR_CODES.INVALID_AMOUNT,
+  ERROR_CODES.FORBIDDEN,
+  ERROR_CODES.NOT_FOUND,
+  "UNAUTHORIZED",
+]);
+
+export function defaultShouldCountCircuitFailure(err: unknown): boolean {
+  if (err instanceof AppError && NON_TRIP_CIRCUIT_ERROR_CODES.has(err.code)) {
+    return false;
+  }
+  if (err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string") {
+    if (NON_TRIP_CIRCUIT_ERROR_CODES.has((err as { code: string }).code)) return false;
+  }
+  return true;
+}
+
 /** Lightweight fail-fast circuit breaker protecting external gateways (WeChat Pay, Kuaidi100, Doudian). */
 export class CircuitBreaker {
   private readonly name: string;
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
   private readonly now: () => number;
+  private readonly shouldCountFailure: (err: unknown) => boolean;
   private state: CircuitState = "closed";
   private consecutiveFailures = 0;
   private openedAt: number | null = null;
+  private probeInFlight = false;
+  private generation = 0;
 
   constructor(opts: CircuitBreakerOptions) {
     this.name = opts.name;
     this.failureThreshold = Math.max(1, opts.failureThreshold ?? 5);
     this.cooldownMs = Math.max(100, opts.cooldownMs ?? 60_000);
     this.now = opts.now ?? (() => Date.now());
+    this.shouldCountFailure = opts.shouldCountFailure ?? defaultShouldCountCircuitFailure;
   }
 
   getState(): CircuitBreakerSnapshot {
@@ -64,10 +87,15 @@ export class CircuitBreaker {
     this.state = "closed";
     this.consecutiveFailures = 0;
     this.openedAt = null;
+    this.probeInFlight = false;
+    this.generation += 1;
   }
 
   async execute<T>(fn: () => Promise<T>): Promise<T> {
     const t = this.now();
+    let isHalfOpenProbe = false;
+    let callGeneration = this.generation;
+
     if (this.state === "open") {
       const elapsed = this.openedAt !== null ? t - this.openedAt : 0;
       if (elapsed < this.cooldownMs) {
@@ -79,17 +107,46 @@ export class CircuitBreaker {
         );
       }
       this.state = "half_open";
+      this.probeInFlight = true;
+      this.generation += 1;
+      callGeneration = this.generation;
+      isHalfOpenProbe = true;
+    } else if (this.state === "half_open") {
+      if (this.probeInFlight) {
+        throw new AppError(
+          ERROR_CODES.EXTERNAL_GATEWAY_ERROR,
+          `外部通道 ${this.name} 半开探测进行中，请稍后重试`,
+          { circuitName: this.name, state: "half_open", probeInFlight: true },
+        );
+      }
+      this.probeInFlight = true;
+      this.generation += 1;
+      callGeneration = this.generation;
+      isHalfOpenProbe = true;
     }
 
     try {
       const res = await fn();
-      this.reset();
+      if (callGeneration === this.generation) {
+        this.reset();
+      }
       return res;
     } catch (err) {
-      this.consecutiveFailures += 1;
-      if (this.state === "half_open" || this.consecutiveFailures >= this.failureThreshold) {
-        this.state = "open";
-        this.openedAt = this.now();
+      if (callGeneration === this.generation) {
+        if (!this.shouldCountFailure(err)) {
+          if (isHalfOpenProbe) {
+            this.probeInFlight = false;
+            this.generation += 1;
+          }
+          throw err;
+        }
+        this.consecutiveFailures += 1;
+        if (isHalfOpenProbe || this.state === "half_open" || this.consecutiveFailures >= this.failureThreshold) {
+          this.state = "open";
+          this.openedAt = this.now();
+          this.probeInFlight = false;
+          this.generation += 1;
+        }
       }
       throw err;
     }
@@ -115,7 +172,10 @@ export interface DeadLetterRecord {
 }
 
 function sanitizeIdPart(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (clean.length <= 32) return clean;
+  const hash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8);
+  return `${clean.slice(0, 23)}_${hash}`;
 }
 
 /**
@@ -141,45 +201,49 @@ export async function recordDeadLetter(
       ? `dlq_${sanitizeIdPart(p.service)}_${sanitizeIdPart(p.operation)}_${sanitizeIdPart(p.targetId)}`
       : `dlq_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`);
 
-  const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
-  if (existing && existing.scene === DLQ_SCENE) {
-    const prevCount = typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1;
-    const retryCount = prevCount + 1;
-    await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
-      ...existing,
+  const writeEntry = async (store: DbAdapter): Promise<{ id: string; retryCount: number; created: boolean }> => {
+    const existing = await store.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, id);
+    if (existing && existing.scene === DLQ_SCENE) {
+      const prevCount = typeof existing.payload?.retryCount === "number" ? existing.payload.retryCount : 1;
+      const retryCount = prevCount + 1;
+      await store.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+        ...existing,
+        status: "queued",
+        payload: {
+          ...(existing.payload ?? {}),
+          service: p.service,
+          operation: p.operation,
+          ...(p.targetId ? { targetId: p.targetId } : {}),
+          errorMessage: p.errorMessage.slice(0, 500),
+          retryCount,
+          ...(p.payload ? { meta: p.payload } : {}),
+        },
+        updatedAt: now,
+      });
+      return { id, retryCount, created: false };
+    }
+
+    await store.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+      _id: id,
+      userId: "usr_admin",
+      channel: "system_alert",
+      scene: DLQ_SCENE,
       status: "queued",
       payload: {
-        ...(existing.payload ?? {}),
         service: p.service,
         operation: p.operation,
         ...(p.targetId ? { targetId: p.targetId } : {}),
         errorMessage: p.errorMessage.slice(0, 500),
-        retryCount,
+        retryCount: 1,
         ...(p.payload ? { meta: p.payload } : {}),
       },
+      createdAt: now,
       updatedAt: now,
     });
-    return { id, retryCount, created: false };
-  }
+    return { id, retryCount: 1, created: true };
+  };
 
-  await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
-    _id: id,
-    userId: "usr_admin",
-    channel: "system_alert",
-    scene: DLQ_SCENE,
-    status: "queued",
-    payload: {
-      service: p.service,
-      operation: p.operation,
-      ...(p.targetId ? { targetId: p.targetId } : {}),
-      errorMessage: p.errorMessage.slice(0, 500),
-      retryCount: 1,
-      ...(p.payload ? { meta: p.payload } : {}),
-    },
-    createdAt: now,
-    updatedAt: now,
-  });
-  return { id, retryCount: 1, created: true };
+  return typeof db.transaction === "function" ? db.transaction(writeEntry) : writeEntry(db);
 }
 
 function toDeadLetterRecord(doc: NotificationDoc): DeadLetterRecord {

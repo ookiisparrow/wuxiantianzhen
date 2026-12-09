@@ -198,7 +198,7 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
   assert.equal(chineseDefaultLock.locks[2]!.passed, true);
   assert.equal(chineseDefaultLock.locks[1]!.passed, false);
 
-  // 6. 运费账单 QuerySettlementList (pre-deducted + next-day weight diff summed)
+  // 6. F-04: 运费账单 QuerySettlementList emits per-line un-aggregated bill items with stable billKeys (no Day 1+2 double-count)
   const bills = parseDoudianShippingBillJson({
     data: {
       list: [
@@ -208,8 +208,14 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
       ],
     },
   });
-  assert.equal(bills.bills.length, 1);
-  assert.equal(bills.bills[0]!.totalCostFen, 419);
+  assert.equal(bills.bills.length, 2);
+  assert.deepEqual(
+    bills.bills.map((b) => ({ cost: b.totalCostFen, key: b.billKey })),
+    [
+      { cost: 339, key: "ZT758000222|id:b1" },
+      { cost: 80, key: "ZT758000222|id:b2" },
+    ],
+  );
   assert.equal(bills.duplicatesSkipped, 1);
 
   // Live Doudian regressions:
@@ -252,9 +258,12 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
   });
   assert.equal(liveBills.errors.length, 0);
   assert.equal(liveBills.cancelledRefundRowsSkipped, 1);
-  assert.equal(liveBills.bills.length, 1);
+  assert.equal(liveBills.bills.length, 2);
   assert.equal(liveBills.bills[0]!.trackingNo, "79215298099999");
-  assert.equal(liveBills.bills[0]!.totalCostFen, 380);
+  assert.equal(liveBills.bills[0]!.totalCostFen, 300);
+  assert.equal(liveBills.bills[0]!.billKey, "79215298099999|id:p1");
+  assert.equal(liveBills.bills[1]!.totalCostFen, 80);
+  assert.equal(liveBills.bills[1]!.billKey, "79215298099999|id:p2");
 });
 
 // ============================================================================
@@ -349,6 +358,15 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
           ],
         };
       }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
     async executeCloneListing({ spec }) {
@@ -440,7 +458,7 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
   ambiguousSubmit = false;
 
   // confirm_once via engine creates awaiting_confirm card and reconcile prunes it
-  const { server, wsHub, engine } = createWorkstationServer({ transport: fakeTransport, cloudClient: cloud });
+  const { server, wsHub, engine, workstationToken } = createWorkstationServer({ transport: fakeTransport, cloudClient: cloud });
   const confirmRes = await engine.executeDispatchWave({ mode: "confirm_once" });
   assert.ok(confirmRes.awaitingConfirmWeaverId);
   assert.ok(engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
@@ -492,7 +510,9 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
   try {
-    const statusRes = await fetch(`http://127.0.0.1:${port}/api/workstation/status`);
+    const statusRes = await fetch(`http://127.0.0.1:${port}/api/workstation/status`, {
+      headers: { "X-Workstation-Token": workstationToken },
+    });
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as { ok: boolean; service: string };
     assert.equal(statusJson.ok, true);
@@ -500,7 +520,7 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
 
     const xlsxRes = await fetch(`http://127.0.0.1:${port}/api/workstation/xlsx/stock`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Workstation-Token": workstationToken },
       body: JSON.stringify({ targets: [{ skuCode: "TZ-SASA-01", targetStock: 5 }] }),
     });
     assert.equal(xlsxRes.status, 200);
@@ -635,7 +655,16 @@ test("M4: Contract parity — ego_cdp and doudian_openapi yield identical domain
             ],
           };
         }
-        return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+        if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
       },
       async executeCloneListing({ spec }) {
         return {
@@ -795,6 +824,15 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
           ],
         };
       }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
     async executeCloneListing() {
@@ -862,16 +900,20 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
   const addr = withOpenApi.server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
   try {
+    const authHeaders = { "Content-Type": "application/json", "X-Workstation-Token": withOpenApi.workstationToken };
     const cfgOverrideRes = await fetch(`http://127.0.0.1:${port}/api/workstation/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ cloudAdminToken: "tok_override", channelDriver: "ego_cdp" }),
     });
     assert.equal(cfgOverrideRes.status, 200);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(withOpenApi.adapter.driverKind, "ego_cdp");
 
-    const syncRes = await fetch(`http://127.0.0.1:${port}/api/workstation/sync-settings`, { method: "POST" });
+    const syncRes = await fetch(`http://127.0.0.1:${port}/api/workstation/sync-settings`, {
+      method: "POST",
+      headers: { "X-Workstation-Token": withOpenApi.workstationToken },
+    });
     assert.equal(syncRes.status, 200);
     const syncJson = (await syncRes.json()) as {
       ok: boolean;
@@ -886,7 +928,7 @@ test("M5: Workstation syncs cloud settings (driver switch + graceful fallback) a
     assert.equal(withOpenApi.adapter.driverKind, "ego_cdp");
     const cfgAutoRes = await fetch(`http://127.0.0.1:${port}/api/workstation/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({ cloudAdminToken: "tok_fresh_connect" }),
     });
     assert.equal(cfgAutoRes.status, 200);
@@ -992,6 +1034,15 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
           ],
         };
       }
+      if (pageUrl.includes("aftersale")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { data: { items: [] } } }],
+        };
+      }
       if (pageUrl.includes("getAfterSaleList") || pageUrl.includes("address")) {
         return {
           pageUrl,
@@ -1051,6 +1102,15 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
               body: { data: { list: [{ id: "b2", logisticsNo: "YD_TARGET_777", feeCategoryId: 602, settlementAmount: 80, settlementAmountYuan: "0.8" }] } },
             },
           ],
+        };
+      }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
         };
       }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
@@ -1259,7 +1319,8 @@ test("M8: Workstation enforces Origin allowlist on HTTP/WS and never positionall
   assert.equal(isAllowedWorkstationOrigin(undefined), true);
   assert.equal(isAllowedWorkstationOrigin("http://127.0.0.1:3880"), true);
   assert.equal(isAllowedWorkstationOrigin("http://localhost:3880"), true);
-  assert.equal(isAllowedWorkstationOrigin("https://demo.tcloudbaseapp.com"), true);
+  assert.equal(isAllowedWorkstationOrigin("https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com"), true);
+  assert.equal(isAllowedWorkstationOrigin("https://demo.tcloudbaseapp.com"), false);
   assert.equal(isAllowedWorkstationOrigin("https://evil.example.com"), false);
   assert.equal(isAllowedWorkstationOrigin("null"), false);
 
@@ -1274,9 +1335,10 @@ test("M8: Workstation enforces Origin allowlist on HTTP/WS and never positionall
     const okRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: { Origin: "http://127.0.0.1:3880" } });
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers.get("access-control-allow-origin"), "http://127.0.0.1:3880");
-    const healthJson = (await okRes.json()) as { ok: boolean; data?: { queue?: { breakerState?: string } } };
+    const healthJson = (await okRes.json()) as { ok: boolean; status?: string; authRequired?: boolean };
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.data?.queue?.breakerState, "closed");
+    assert.equal(healthJson.status, "ok");
+    assert.equal(healthJson.authRequired, true);
   } finally {
     ws.closeTransport();
     ws.wsHub.closeAll();
@@ -1415,6 +1477,15 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
           }],
         };
       }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
     async executeCloneListing() { throw new Error("unused"); },
@@ -1475,7 +1546,11 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
     const callSelfCheck = async (body: Record<string, unknown>) => {
       const r = await fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://127.0.0.1:3880",
+          "X-Workstation-Token": ws.workstationToken,
+        },
         body: JSON.stringify(body),
       });
       assert.equal(r.status, 200);
@@ -1601,6 +1676,24 @@ test("M11: Aftersale JSON stage classification (pending_review / confirmed / clo
 
   const transport: EgoBrowserTransport = {
     async capturePassiveJson({ pageUrl }) {
+      if (pageUrl.includes("aftersale")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { data: { items: [] } } }],
+        };
+      }
+      if (pageUrl.includes("order/list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }],
+        };
+      }
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
     },
     async executeCloneListing() {

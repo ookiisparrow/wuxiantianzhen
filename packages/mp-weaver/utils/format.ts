@@ -28,6 +28,9 @@ export interface FormattedPackage {
   earlyRefundPending: boolean;
   aftersaleState: string;
   aftersaleNoticeText: string;
+  hasRejectionHint: boolean;
+  rejectTagsText: string;
+  rejectReasonText: string;
   labelVerified: boolean;
   buyerProvince: string;
   buyerCity: string;
@@ -126,6 +129,13 @@ export function shouldShowLoadError(err: unknown): boolean {
 export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const items = Array.isArray(p.itemsSnapshot) ? p.itemsSnapshot : [];
   const first = items[0];
+  const title = items.length > 1
+    ? items.map((it) => `${it.skuName || it.skuCode || "手工挂件"}${Number(it.qty || 1) > 1 ? `×${it.qty}` : ""}`).join(" + ")
+    : first?.skuName || first?.skuCode || "手工挂件";
+  const rejectTags = (p.latestRejectPartTags || []).map((t) => String(t || "").trim()).filter(Boolean);
+  const rejectTagsText = rejectTags.join("、");
+  const rejectReasonText = String(p.latestRejectReason || "").trim();
+  const hasRejectionHint = Boolean(rejectTagsText || rejectReasonText);
   const totalQty = items.reduce((s, it) => s + Number(it.qty || 1), 0);
   const craftFen = items.reduce((s, it) => s + Number(it.craftFeeFen || 0) * Number(it.qty || 1), 0);
   const seen = new Set<string>();
@@ -175,10 +185,13 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
           : p.aftersaleState === "in_transit_intercept" || p.aftersaleState === "signed_return_pending"
             ? "买家申请退货，客服正在处理中"
             : "",
+    hasRejectionHint,
+    rejectTagsText,
+    rejectReasonText,
     labelVerified,
     buyerProvince: p.buyerProvince || "",
     buyerCity: p.buyerCity || "",
-    title: first?.skuName || first?.skuCode || "手工挂件",
+    title,
     totalQty,
     craftFen,
     craftYuan: fenToYuanText(craftFen),

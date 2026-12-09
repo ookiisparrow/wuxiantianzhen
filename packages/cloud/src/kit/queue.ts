@@ -1,9 +1,11 @@
 import { COLLECTIONS, type OrderPackageDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
+const MAX_COMPACT_CAS_RETRIES = 8;
+
 /** Re-sequences a weaver's `making` queue so the oldest making package holds `queueSeq === 1`. */
 export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtcMs: number): Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < MAX_COMPACT_CAS_RETRIES; attempt++) {
     const remaining = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
       assignedWeaverId: weaverId,
       status: "making",

@@ -11,8 +11,9 @@ import {
 } from "../../utils/cloud";
 
 type BuyerRefundTrigger = "buyer_pre_dispatch" | "buyer_in_making" | "buyer_return_7d" | "quality_defect";
-type PendingPayEntry = { orderId: string; productId: string; receiverAddrId: string; payParams?: Record<string, unknown> };
+type PendingPayEntry = { orderId: string; productId: string; receiverAddrId: string; createdAt: number; payParams?: Record<string, unknown> };
 type ListOrdersRes = BuyerOrderHistoryItem[] | { orders?: BuyerOrderHistoryItem[]; defaultAddress?: BuyerAddressRaw | null };
+const PENDING_PAY_TTL_MS = 25 * 60 * 1000;
 
 interface OrderView {
   orderId: string;
@@ -37,14 +38,15 @@ interface OrderView {
 
 const PRE_DISPATCH = new Set(["", "confirming", "waiting_dispatch", "offered"]);
 const IN_MAKING = new Set(["making", "photo_review", "awaiting_seal", "ready_to_ship", "manual_hold"]);
-const POST_SHIP = new Set(["shipped", "signed", "settled_ready", "settled"]);
-const NON_REFUNDABLE = new Set(["unpaid", "pending_pay", "cancelled", "refunded", "refunded_instant"]);
+const POST_SHIP = new Set(["signed"]);
+const NON_REFUNDABLE = new Set(["unpaid", "pending_pay", "cancelled", "closed", "refunded", "refunded_instant"]);
 const BLOCKING_REFUND = new Set(["pending_review", "refunding", "succeeded"]);
 const VALID_TRIGGERS = new Set<BuyerRefundTrigger>(["buyer_pre_dispatch", "buyer_in_making", "buyer_return_7d", "quality_defect"]);
 
 const ORDER_LABELS: Record<string, string> = {
   unpaid: "待支付",
   pending_pay: "待支付",
+  closed: "已关闭",
   paid: "已支付",
   paid_waiting_dispatch: "已支付 · 安排手艺人中",
   fulfilled: "已签收完成",
@@ -52,6 +54,7 @@ const ORDER_LABELS: Record<string, string> = {
   refunded: "已退款",
   refunded_instant: "已原路全额退款",
   refund_pending_review: "售后处理中",
+  refund_processing: "退款处理中",
 };
 
 const PKG_LABELS: Record<string, string> = {
@@ -74,6 +77,8 @@ function makeOrderView(base: Partial<OrderView> & { orderId: string; orderStatus
   const pkgStatus = base.packageStatus || "";
   const pkgId = base.packageId || "";
   const refundStatus = base.latestRefundStatus || "";
+  const pendingEntry = pendingPayMap[base.orderId];
+  const pendingAlive = Boolean(pendingEntry && Date.now() - pendingEntry.createdAt < PENDING_PAY_TTL_MS);
   const refundable = !NON_REFUNDABLE.has(base.orderStatus) && !BLOCKING_REFUND.has(refundStatus);
   return {
     orderId: base.orderId,
@@ -82,14 +87,14 @@ function makeOrderView(base: Partial<OrderView> & { orderId: string; orderStatus
     qty: Number(base.qty || 1),
     totalYuan: base.totalYuan || "0.00",
     orderStatus: base.orderStatus,
-    orderStatusLabel: ORDER_LABELS[base.orderStatus] || base.orderStatus || "处理中",
+    orderStatusLabel: refundStatus === "refunding" ? "退款处理中" : ORDER_LABELS[base.orderStatus] || base.orderStatus || "处理中",
     packageId: pkgId,
     packageStatus: pkgStatus,
     packageStatusLabel: (pkgStatus && PKG_LABELS[pkgStatus]) || "",
     trackingNo: base.trackingNo || "",
     carrierCode: base.carrierCode || "",
     latestRefundStatus: refundStatus,
-    canRetryPay: base.orderStatus === "unpaid" && Boolean(pendingPayMap[base.orderId]),
+    canRetryPay: (base.orderStatus === "unpaid" || base.orderStatus === "pending_pay") && pendingAlive,
     canConfirmReceipt: pkgStatus === "shipped" && Boolean(pkgId),
     canPreDispatchCancel: refundable && PRE_DISPATCH.has(pkgStatus),
     canInMakingRefund: refundable && IN_MAKING.has(pkgStatus),
@@ -179,7 +184,14 @@ Page({
       if (this._unloaded || seq !== this._reqSeq) return;
       const rawOrders = Array.isArray(res) ? res : Array.isArray(res?.orders) ? res.orders : [];
       const defaultAddr = !Array.isArray(res) ? res?.defaultAddress || null : null;
-      for (const item of rawOrders) if (item.order.status !== "unpaid") delete this._pendingPayByOrder[item.order._id];
+      const nowMs = Date.now();
+      for (const item of rawOrders) {
+        const st = item.order.status;
+        if (st !== "unpaid" && st !== "pending_pay") delete this._pendingPayByOrder[item.order._id];
+        else if (this._pendingPayByOrder[item.order._id] && nowMs - this._pendingPayByOrder[item.order._id]!.createdAt >= PENDING_PAY_TTL_MS) {
+          delete this._pendingPayByOrder[item.order._id];
+        }
+      }
       const orders = rawOrders.map((it) =>
         makeOrderView({
           orderId: it.order._id,
@@ -311,10 +323,15 @@ Page({
           return;
         }
       }
+      const nowMs = Date.now();
       const pending = this._pendingPayByOrder as Record<string, PendingPayEntry>;
-      const existing = this.data.pendingRetryOrderId
+      const rawExisting = this.data.pendingRetryOrderId
         ? pending[this.data.pendingRetryOrderId]
         : Object.values(pending).find((p) => p.productId === this.data.productId && p.receiverAddrId === addrId);
+      const existing = rawExisting && nowMs - rawExisting.createdAt < PENDING_PAY_TTL_MS && rawExisting.receiverAddrId === addrId
+        ? rawExisting
+        : undefined;
+      if (rawExisting && !existing) delete pending[rawExisting.orderId];
       if (existing && existing.productId === this.data.productId) {
         this._setActive(makeOrderView({ orderId: existing.orderId, orderStatus: "pending_pay" }), { pendingRetryOrderId: existing.orderId });
         await this._invokePay(existing);
@@ -328,7 +345,7 @@ Page({
         referrerCreatorId: gd?.referrerCreatorId || undefined,
       });
       const orderId = res?.order?._id || "";
-      const entry: PendingPayEntry = { orderId, productId: this.data.productId, receiverAddrId: addrId, payParams: res?.prepay?.payParams };
+      const entry: PendingPayEntry = { orderId, productId: this.data.productId, receiverAddrId: addrId, createdAt: Date.now(), payParams: res?.prepay?.payParams };
       if (orderId && (isBuyerLocalDev() || (entry.payParams && Object.keys(entry.payParams).length > 0))) pending[orderId] = entry;
       this._setActive(makeOrderView({ orderId, orderStatus: "pending_pay" }), { pendingRetryOrderId: pending[orderId] ? orderId : "" });
       if (gd) gd._buyerCatalogCache = null;
@@ -337,8 +354,19 @@ Page({
   },
 
   async onRetryUnpaidOrder(e: WxEvent) {
-    const entry = this._pendingPayByOrder[String(e?.currentTarget?.dataset?.orderId || this.data.pendingRetryOrderId || "")];
-    if (!entry) return wx?.showToast?.({ title: "支付会话已过期，请重新下单", icon: "none" });
+    const orderId = String(e?.currentTarget?.dataset?.orderId || this.data.pendingRetryOrderId || "");
+    const entry = this._pendingPayByOrder[orderId];
+    if (!entry || Date.now() - entry.createdAt >= PENDING_PAY_TTL_MS) {
+      if (entry) delete this._pendingPayByOrder[orderId];
+      if (this.data.pendingRetryOrderId === orderId) this.setData({ pendingRetryOrderId: "" });
+      void this.loadOrderHistory();
+      return wx?.showToast?.({ title: "待支付订单已超时，请重新下单", icon: "none" });
+    }
+    if (this.data.receiverAddrId && entry.receiverAddrId && entry.receiverAddrId !== this.data.receiverAddrId) {
+      delete this._pendingPayByOrder[orderId];
+      if (this.data.pendingRetryOrderId === orderId) this.setData({ pendingRetryOrderId: "" });
+      return wx?.showToast?.({ title: "收货地址已更换，请重新提交订单", icon: "none" });
+    }
     await this._runBusy(() => this._invokePay(entry));
   },
 
@@ -366,12 +394,22 @@ Page({
       }
     }
     await this._runBusy(async () => {
-      await callBuyerCloud("buyer.requestRefund", { orderId, reason: reason || this.data.refundReason, trigger });
-      const instant = trigger === "buyer_pre_dispatch";
+      const refRes = await callBuyerCloud<{ status?: string }>("buyer.requestRefund", { orderId, reason: reason || this.data.refundReason, trigger });
+      const actualStatus = refRes?.status || (trigger === "buyer_pre_dispatch" ? "succeeded" : "pending_review");
+      const instant = actualStatus === "succeeded";
+      const processing = actualStatus === "refunding";
       if (orderId === this.data.currentOrderId) {
-        this._setActive(makeOrderView({ ...(this.data.activeOrder || {}), orderId, orderStatus: instant ? "refunded_instant" : "refund_pending_review", latestRefundStatus: instant ? "succeeded" : "pending_review" }));
+        this._setActive(makeOrderView({
+          ...(this.data.activeOrder || {}),
+          orderId,
+          orderStatus: instant ? "refunded_instant" : processing ? "refund_processing" : "refund_pending_review",
+          latestRefundStatus: actualStatus,
+        }));
       }
-      wx?.showToast?.({ title: instant ? "手艺人未接单 · 已秒级原路全额退款" : "已提交售后协商，客服将尽快处理", icon: instant ? "success" : "none" });
+      wx?.showToast?.({
+        title: instant ? "手艺人未接单 · 已秒级原路全额退款" : processing ? "退款处理中，资金将原路退回" : "已提交售后协商，客服将尽快处理",
+        icon: instant ? "success" : "none",
+      });
       void this.loadOrderHistory();
     }, "售后申请失败，请稍后重试");
   },

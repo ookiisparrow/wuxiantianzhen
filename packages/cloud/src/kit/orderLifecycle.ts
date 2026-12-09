@@ -191,3 +191,20 @@ export async function markPackageOrdersFulfilledTx(
   }
   return updatedCount;
 }
+
+/** Deducts `qtyToDeduct` of `skuCode` from `items`, returning remaining and detached snapshots with exact `standardMin` sums. */
+export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuCode: string, qtyToDeduct: number) {
+  let remaining = qtyToDeduct;
+  const nextItems: PackageItemSnapshot[] = [];
+  const detachedItems: PackageItemSnapshot[] = [];
+  for (const it of items) {
+    if (remaining > 0 && it.skuCode === skuCode) {
+      const take = Math.min(it.qty, remaining);
+      remaining -= take;
+      detachedItems.push({ ...it, qty: take });
+      if (it.qty - take > 0) nextItems.push({ ...it, qty: it.qty - take });
+    } else nextItems.push(it);
+  }
+  const sumMin = (arr: readonly PackageItemSnapshot[]) => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
+  return { nextItems, detachedItems, nextMin: sumMin(nextItems), detachedMin: sumMin(detachedItems) };
+}

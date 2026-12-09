@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -18,6 +20,7 @@ import {
   DAY_MS,
   ERROR_CODES,
   HOUR_MS,
+  isTrustedCloudbaseHostname,
   type OrderDoc,
   type OrderPackageDoc,
   type PhotoReviewDoc,
@@ -37,6 +40,7 @@ import {
   loadWxPayV3LegacyMerchantsFromEnv,
   normalizePemEnv,
   parseKuaidi100FormBody,
+  requireAdminSession,
   signAdminJwt,
   type ApiResponse,
   type CloudRequestContext,
@@ -79,9 +83,87 @@ const UPLOAD_DIR = path.join(ARGS.dataDir, "uploads");
 const DB_FILE = path.join(ARGS.dataDir, "db.json");
 const INSTANCE_FILE = path.join(ARGS.dataDir, "instance.json");
 
-const JWT_SECRET = process.env.WXTZ_ADMIN_JWT_SECRET ?? `wxtz-local-dev-jwt-secret-${ARGS.runId}-min32chars`;
+export function resolveDevSecrets(env: NodeJS.ProcessEnv = process.env): { jwtSecret: string; internalKey: string } {
+  const jwtSecret = env.WXTZ_ADMIN_JWT_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+  const internalKey = env.WXTZ_INTERNAL_KEY?.trim() || crypto.randomBytes(32).toString("hex");
+  return { jwtSecret, internalKey };
+}
+
+export function isPrivilegedDevAction(action: string): boolean {
+  return /^(admin|cron|webhook)\./.test(String(action || "").trim());
+}
+
+export function isJsonContentType(contentTypeHeader: string | string[] | undefined): boolean {
+  const raw = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader;
+  if (typeof raw !== "string") return false;
+  const mediaType = raw.split(";", 1)[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+export function isAllowedDevOrigin(
+  originHeader: string | undefined,
+  opts?: { lanIp?: string | null; extraAllowed?: string; allowedExtensionIds?: string },
+): boolean {
+  if (!originHeader) return true;
+  const origin = originHeader.trim();
+  if (!origin || origin === "null") return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === "chrome-extension:") {
+      const allowedExtIds = (opts?.allowedExtensionIds ?? process.env.WXTZ_ALLOWED_EXTENSION_IDS ?? "")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => /^[a-p]{32}$/.test(s));
+      return allowedExtIds.includes(u.hostname.toLowerCase());
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]") return true;
+    const extra = (opts?.extraAllowed ?? process.env.WXTZ_DEV_ALLOWED_ORIGINS ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (extra.includes(origin)) return true;
+    if (u.protocol === "https:") {
+      const extraHosts = extra
+        .map((o) => { try { return new URL(o).hostname.toLowerCase(); } catch { return o.toLowerCase(); } })
+        .filter(Boolean);
+      return isTrustedCloudbaseHostname(u.hostname, extraHosts);
+    }
+    if (opts?.lanIp && u.protocol === "http:" && u.hostname === opts.lanIp) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalWorkstationToken(): string {
+  const envTok = process.env.WXTZ_WORKSTATION_TOKEN?.trim();
+  if (envTok) return envTok;
+  const candidates = [
+    path.join(os.homedir(), ".wuxiantianzhen", "workstation-state.json"),
+    path.join(REPO_ROOT, ".local-dev", "workstation-state.json"),
+  ];
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      const cfg = isPlainRecord(parsed.config) ? parsed.config : {};
+      const tok =
+        nonEmptyStr(parsed.workstationToken) ||
+        nonEmptyStr(parsed.authToken) ||
+        nonEmptyStr(parsed.token) ||
+        nonEmptyStr(cfg.workstationToken) ||
+        nonEmptyStr(cfg.authToken);
+      if (tok) return tok;
+    } catch {}
+  }
+  return "";
+}
+
+const DEV_SECRETS = resolveDevSecrets(process.env);
+const JWT_SECRET = DEV_SECRETS.jwtSecret;
 const BANK_CRYPTO_SECRET = process.env.WXTZ_BANK_CRYPTO_KEY ?? "wxtz-local-dev-bank-aes-key-2026-min32chars";
-const INTERNAL_KEY = "wxtz-dev-internal";
+const INTERNAL_KEY = DEV_SECRETS.internalKey;
 
 const KD100_CONFIG = ARGS.mockPorts ? null : loadKuaidi100ConfigFromEnv(process.env);
 const KD100_SALT = KD100_CONFIG?.webhookSalt ?? process.env.WXTZ_KD100_SALT?.trim();
@@ -92,7 +174,7 @@ const WXPAY_API_V3_KEY = process.env.WXTZ_WXPAY_API_V3_KEY?.trim() || undefined;
 const WXPAY_MCH_ID = WXPAY_CONFIG?.mchId ?? process.env.WXTZ_WXPAY_MCH_ID?.trim() ?? undefined;
 const LEGAL_ENTITY_ID = process.env.WXTZ_LEGAL_ENTITY_ID?.trim() || undefined;
 const ADMIN_PASSCODE = process.env.WXTZ_ADMIN_PASSCODE;
-const ALLOW_LAN_ADMIN = process.env.WXTZ_DEV_ALLOW_LAN_ADMIN === "true";
+const ALLOW_LAN_ADMIN = process.env.WXTZ_ALLOW_LAN_ADMIN === "1";
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 
 let GIT_HEAD = "unknown";
@@ -460,8 +542,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
   if (isDevControlPath(p) && !ALLOW_LAN_ADMIN && !isLoopback(req.socket?.remoteAddress)) {
     return sendJson(res, 403, {
       ok: false, code: ERROR_CODES.FORBIDDEN,
-      message: "开发控制接口仅允许本机回环访问（如需局域网开放请设置 WXTZ_DEV_ALLOW_LAN_ADMIN=true）",
+      message: "开发控制接口仅允许本机回环访问（如需局域网开放请设置 WXTZ_ALLOW_LAN_ADMIN=1）",
     });
+  }
+
+  if (req.method === "POST" && (p === "/wxtz-api" || p === "/api/issues-notes" || p.startsWith("/__dev/"))) {
+    if (!isJsonContentType(req.headers["content-type"])) {
+      return sendJson(res, 415, {
+        ok: false,
+        code: ERROR_CODES.VALIDATION_ERROR,
+        message: "POST 请求必须使用 Content-Type: application/json",
+      });
+    }
   }
 
   if (req.method === "GET" && (cleanPath === "/health" || cleanPath === "/wxtz-api/health")) {
@@ -486,11 +578,46 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
     });
   }
 
+  if (req.method === "GET" && p === "/__dev/workstation-token") {
+    if (!isLoopback(req.socket?.remoteAddress)) {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "工作站令牌仅允许本机回环获取" });
+    }
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (originHeader && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(originHeader)) {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "工作站令牌仅允许本机同源获取" });
+    }
+    const fetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "禁止跨站读取工作站令牌" });
+    }
+    const bearer = readBearerToken(req.headers);
+    try {
+      await requireAdminSession(
+        {
+          db,
+          ports,
+          adminToken: bearer,
+          adminJwtSecret: JWT_SECRET,
+          adminPasscode: ADMIN_PASSCODE,
+          invocationSource: "http_gateway",
+        },
+        clock(),
+      );
+    } catch {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "需要有效的管理员 Bearer JWT 才能获取工作站令牌" });
+    }
+    return sendJson(res, 200, { ok: true, token: readLocalWorkstationToken() });
+  }
+
   if (req.method === "GET" && p === "/__dev/bootstrap") {
     const counts = await persistDb();
     const freshToken = signCurrentAdminToken();
     const reqHost = req.headers.host || `127.0.0.1:${ARGS.port}`;
-    const origin = /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(reqHost) ? `http://127.0.0.1:${ARGS.port}` : `http://${reqHost}`;
+    const origin = /^localhost(:\d+)?$/i.test(reqHost)
+      ? `http://localhost:${ARGS.port}`
+      : /^127\.0\.0\.1(:\d+)?$/.test(reqHost)
+        ? `http://127.0.0.1:${ARGS.port}`
+        : `http://${reqHost}`;
     return sendJson(res, 200, {
       ok: true, mode: "local-dev", apiUrl: `${origin}/wxtz-api`,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
@@ -614,6 +741,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
     if (body.payload !== undefined && body.payload !== null && !isPlainRecord(body.payload)) {
       return sendJson(res, 400, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "payload 必须是合法 JSON 对象" });
     }
+    const actionName = String(body.action ?? "");
+    if (isPrivilegedDevAction(actionName) && !ALLOW_LAN_ADMIN && !isLoopback(req.socket?.remoteAddress)) {
+      return sendJson(res, 403, {
+        ok: false,
+        code: ERROR_CODES.FORBIDDEN,
+        message: "管理、定时与回调接口仅允许本机回环访问（如需局域网开放请设置 WXTZ_ALLOW_LAN_ADMIN=1）",
+      });
+    }
     const openid = typeof body.openid === "string" ? body.openid : undefined;
     const isInternal = body.internalKey === INTERNAL_KEY && !openid && (ALLOW_LAN_ADMIN || isLoopback(req.socket?.remoteAddress));
     const apiRes = await dispatchCloudAction(
@@ -628,7 +763,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
         reviewerToken: nonEmptyStr(body.reviewerToken),
         nowUtcMs: typeof body.nowUtcMs === "number" ? body.nowUtcMs : clock(),
       },
-      String(body.action ?? ""),
+      actionName,
       isPlainRecord(body.payload) ? body.payload : {},
     );
     return replyAction(req, res, apiRes);
@@ -654,8 +789,16 @@ async function main(): Promise<void> {
   const server = http.createServer((req, res) => {
     let reqPathname = "/";
     try { reqPathname = new URL(req.url ?? "/", `http://127.0.0.1:${ARGS.port}`).pathname; } catch { }
-    if (!isDevControlPath(reqPathname)) {
-      res.setHeader("Access-Control-Allow-Origin", "*");
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    const originAllowed = isAllowedDevOrigin(originHeader, { lanIp });
+    if (originHeader && !originAllowed) {
+      if (req.method === "POST" || req.method === "OPTIONS" || isDevControlPath(reqPathname)) {
+        return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "禁止不受信任来源访问本地开发服务" });
+      }
+    }
+    if (originHeader && originAllowed && !isDevControlPath(reqPathname)) {
+      res.setHeader("Access-Control-Allow-Origin", originHeader);
+      res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
     }
@@ -683,6 +826,7 @@ async function main(): Promise<void> {
     writeFileAtomic(
       INSTANCE_FILE,
       JSON.stringify({ runId: ARGS.runId, pid: process.pid, port: ARGS.port, baseUrl, apiUrl: `${baseUrl}/wxtz-api`, dataDir: ARGS.dataDir, adminToken, gitHead: GIT_HEAD, startedAt: Date.now() }, null, 2),
+      { mode: 0o600 },
     );
     console.log(`\n[wxtz-dev] 已启动（run ${ARGS.runId}，数据 ${hydrated ? "已加载" : "已重置为种子"}）`);
     console.log(`  运营总控台   ${baseUrl}/\n  联调控制台   ${baseUrl}/dev\n  HTML 预览    ${baseUrl}/preview`);
@@ -720,7 +864,14 @@ async function main(): Promise<void> {
   process.on("SIGINT", shutdown);
 }
 
-main().catch((err) => {
-  console.error("[wxtz-dev] Fatal:", err);
-  process.exit(1);
-});
+function isDirectEntry(): boolean {
+  const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  return entry === fileURLToPath(import.meta.url);
+}
+
+if (isDirectEntry()) {
+  main().catch((err) => {
+    console.error("[wxtz-dev] Fatal:", err);
+    process.exit(1);
+  });
+}

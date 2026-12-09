@@ -5,7 +5,8 @@ import {
 } from "@wxtz/shared";
 import { pickDefaultAddress } from "../../kit/address.ts";
 import { evaluateStyleSellabilityBatch } from "../../kit/capacity.ts";
-import { getManyByIds } from "../../kit/db.ts";
+import { findWhereChunked, getManyByIds } from "../../kit/db.ts";
+import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../../kit/eligibility.ts";
 import { allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalString, requireString } from "../../kit/parse.ts";
 import { releaseStockReservationForOrderOrPackage } from "../../kit/stockLock.ts";
 import * as mall from "../../services/buyerMall.ts";
@@ -21,6 +22,10 @@ const withBuyer = (fn: (rc: RouteContext, p: Record<string, unknown>, u: UserDoc
 const BUYER_CATALOG_CACHE_TTL_MS = 15_000;
 const anonCatalogCacheByDb = new WeakMap<object, { expiresAt: number; payload: unknown }>();
 
+export function invalidateBuyerCatalogCache(db: object): void {
+  anonCatalogCacheByDb.delete(db);
+}
+
 export const routes: RouteMap = {
   "buyer.listCatalog": async ({ ctx, now }, p) => {
     const includeSellability = optionalBoolean(p.includeSellability, "includeSellability") ?? false;
@@ -29,18 +34,23 @@ export const routes: RouteMap = {
       const hit = anonCatalogCacheByDb.get(ctx.db as object);
       if (hit && hit.expiresAt > now) return hit.payload;
     }
-    const [products, stocks] = await Promise.all([
-      ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true }, undefined, { limit: 200 }),
-      ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }, undefined, { limit: 500 }),
-    ]);
+    const products = await ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true });
     products.sort((a, b) => a.sortOrder - b.sortOrder);
+    const skuCodes = Array.from(new Set(products.map((prod) => prod.skuCode).filter(Boolean)));
+    const rawStocks = skuCodes.length > 0
+      ? await findWhereChunked<WeaverStockDoc>(ctx.db, COLLECTIONS.WEAVER_STOCK, "skuCode", skuCodes, { availableQty: { $gt: 0 } })
+      : [];
+    const stockWeaverMap = rawStocks.length > 0
+      ? await getManyByIds<UserDoc>(ctx.db, COLLECTIONS.USERS, rawStocks.map((s) => s.weaverId))
+      : new Map<string, UserDoc>();
+    const stocks = rawStocks.filter((s) => mall.isMpSellableStockWeaver(stockWeaverMap.get(s.weaverId), now));
+
     const readyStockBySku: Record<string, number> = {};
     for (const s of stocks) readyStockBySku[s.skuCode] = (readyStockBySku[s.skuCode] ?? 0) + s.availableQty;
     if (!includeSellability) return { products, readyStockBySku };
 
     const buyer = ctx.openid && ctx.app === "mp-buyer" ? await requireMiniProgramUser(ctx, "mp-buyer").catch(() => null) : null;
-    const skuCodes = Array.from(new Set(products.map((prod) => prod.skuCode).filter(Boolean)));
-    const [styleMap, weavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
+    const [styleMap, rawWeavers, inFlightPkgs, mpHorizonDays] = await Promise.all([
       getManyByIds<StyleDoc>(ctx.db, COLLECTIONS.STYLES, skuCodes),
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
@@ -48,6 +58,7 @@ export const routes: RouteMap = {
       }),
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
+    const weavers = rawWeavers.filter((w) => (w.creditScore ?? 100) >= DEFAULT_DISPATCH_MIN_CREDIT_SCORE);
     const enrollRequiredSkus = skuCodes.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
     const enrollments = enrollRequiredSkus.length > 0
       ? await ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified", skuCode: { $in: enrollRequiredSkus } })
@@ -88,6 +99,7 @@ export const routes: RouteMap = {
     const receiverAddrId = requireString(p.receiverAddrId, "receiverAddrId", 80);
     const qty = optionalBoundedInt(p.qty, "qty", 1, 20) ?? 1;
     const referrerCreatorId = optionalString(p.referrerCreatorId, "referrerCreatorId", 64);
+    const idempotencyKey = optionalString(p.idempotencyKey, "idempotencyKey", 128);
     if (referrerCreatorId && referrerCreatorId === u._id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "不能填写本人作为推荐人");
 
     const [cfgMchId, legalEntityId, mpHorizonDays] = await Promise.all([
@@ -96,8 +108,9 @@ export const routes: RouteMap = {
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
     const res = await mall.createMpBuyerOrder(ctx.db, {
-      buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId, legalEntityId,
-      mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now,
+      buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      legalEntityId, mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now,
     });
     try {
       const prepay = await ctx.ports.payment.createJsapiPrepay({

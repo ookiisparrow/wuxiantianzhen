@@ -20,7 +20,7 @@
     </view>
     <view>
       <text class="field-label">所在省市区</text>
-      <picker mode="region" bindchange="onRegionChange">
+      <picker mode="region" value="{{[province, city, district]}}" bindchange="onRegionChange">
         <view class="picker-box compact-picker">
           <text class="t-sub">{{province}} {{city}} {{district}}</text>
           <text class="t-sub">›</text>
@@ -75,7 +75,7 @@
         <view class="col-stack step-head mb-24"><text class="v10-h1">你现在住在哪个城市？</text></view>
         <view class="l1-card compact-card">
           <text class="field-label">所在省市</text>
-          <picker mode="region" bindchange="onRegionChange">
+          <picker mode="region" value="{{[province, city, district]}}" bindchange="onRegionChange">
             <view class="picker-box"><text class="t-body">{{province}} {{city}}</text><text class="t-sub">›</text></view>
           </picker>
         </view>
@@ -356,7 +356,7 @@
     </view>
   </block>
 
-  <template wx:elif="{{funnelStage === 'rejected'}}" is="statusPane" data="{{pill: '本次暂未通过', pillTone: 'warn', title: '先歇一阵子，30 天后可重新报名', desc: trialRejectReason || '感谢认真试钩，多练熟常见针法后欢迎下次再来。', btnTap: 'syncStage', btnText: '刷新状态'}}" />
+  <template wx:elif="{{funnelStage === 'rejected'}}" is="statusPane" data="{{pill: canReapply ? '已满 30 天' : '本次暂未通过', pillTone: canReapply ? 'ok' : 'warn', title: canReapply ? '冷却期已结束，可以重新报名' : '先歇一阵子，30 天后可重新报名', desc: canReapply ? '重新核对常住城市和作品照片即可再次申请接单。' : (trialRejectReason || '感谢认真试钩，多练熟常见针法后欢迎下次再来。'), btnClass: canReapply ? 'v10-cta' : 'v10-ghost', btnTap: canReapply ? 'onReapplyFunnel' : 'syncStage', btnText: canReapply ? '重新报名' : '刷新状态', submitting}}" />
 
   <view class="sheet-mask" wx:if="{{showFullContract}}" data-k="showFullContract" data-v="false" bindtap="onSetState">
     <view class="sheet-box" catchtap="onNoop">

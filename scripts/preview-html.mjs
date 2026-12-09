@@ -49,12 +49,15 @@ export function escapeHtml(text) {
     .replace(/'/g, "&#39;");
 }
 
-export function writeFileAtomic(filePath, content) {
+export function writeFileAtomic(filePath, content, opts = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", ...(opts.mode !== undefined ? { mode: opts.mode } : {}) });
     fs.renameSync(tmpPath, filePath);
+    if (opts.mode !== undefined) {
+      try { fs.chmodSync(filePath, opts.mode); } catch { }
+    }
   } catch (err) {
     try { fs.unlinkSync(tmpPath); } catch { }
     throw err;
@@ -371,6 +374,22 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
       const isLoopback = !remoteAddr || remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
       if (!isLoopback) {
         sendPreviewJson(res, 403, { ok: false, error: "Notes write endpoint is restricted to loopback" });
+        return true;
+      }
+      const rawCt = Array.isArray(req.headers["content-type"]) ? req.headers["content-type"][0] : req.headers["content-type"];
+      const mediaType = typeof rawCt === "string" ? rawCt.split(";", 1)[0]?.trim().toLowerCase() : "";
+      if (mediaType !== "application/json") {
+        sendPreviewJson(res, 415, { ok: false, error: "POST /api/issues-notes requires Content-Type: application/json" });
+        return true;
+      }
+      const originHdr = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+      if (originHdr && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(originHdr)) {
+        sendPreviewJson(res, 403, { ok: false, error: "Cross-origin write rejected" });
+        return true;
+      }
+      const fetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
+      if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+        sendPreviewJson(res, 403, { ok: false, error: "Cross-site write rejected" });
         return true;
       }
       readRequestBody(req, 65_536)

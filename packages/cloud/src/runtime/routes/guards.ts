@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, ERROR_CODES, type ReviewerAccountDoc, type UserDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, type ReviewerAccountDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import type { MiniProgramApp } from "../../kit/auth.ts";
 import { optionalString } from "../../kit/parse.ts";
 import { recordAdminAudit, verifyAdminJwt, verifyReviewerJwt, type AdminTokenPayload, type ReviewerTokenPayload } from "../adminJwt.ts";
@@ -7,11 +7,31 @@ import type { CloudRequestContext, RouteContext, RouteHandler } from "./types.ts
 
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 20;
+const LOGIN_GLOBAL_MAX_FAILURES = 50;
 const LOGIN_BUCKETS_MAX_KEYS = 2048;
+const ADMIN_GLOBAL_LOGIN_KEY = "admin:__global__";
+const ADMIN_DEVICE_SESSION_PREFIX = "admin_device_session:";
 const loginFailureBuckets = new Map<string, number[]>();
+const revokedAdminDevicesByDb = new WeakMap<object, Set<string>>();
 
 type LoginScope = "admin" | "reviewer";
 const loginKey = (scope: LoginScope, id: string): string => `${scope}:${id.trim().toLowerCase() || "default"}`;
+
+export function computePasscodeFingerprint(passcode: string, secret: string): string {
+  return crypto.createHmac("sha256", secret).update(passcode.trim(), "utf8").digest("hex");
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+export function markAdminDeviceRevoked(db: object, deviceId: string): void {
+  const set = revokedAdminDevicesByDb.get(db) ?? new Set<string>();
+  set.add(deviceId);
+  revokedAdminDevicesByDb.set(db, set);
+}
 
 function pruneBucket(key: string, nowUtcMs: number): number[] {
   const list = loginFailureBuckets.get(key);
@@ -22,25 +42,52 @@ function pruneBucket(key: string, nowUtcMs: number): number[] {
   return recent;
 }
 
+function makeRoomInLoginBuckets(nowUtcMs: number): boolean {
+  if (loginFailureBuckets.size < LOGIN_BUCKETS_MAX_KEYS) return true;
+  // Pass 1: Evict expired buckets first so active locked entries are never displaced.
+  for (const k of [...loginFailureBuckets.keys()]) {
+    if (k === ADMIN_GLOBAL_LOGIN_KEY) continue;
+    pruneBucket(k, nowUtcMs);
+    if (loginFailureBuckets.size < LOGIN_BUCKETS_MAX_KEYS) return true;
+  }
+  // Pass 2: Evict oldest unlocked non-global bucket while strictly preserving active locked buckets.
+  for (const [k, list] of loginFailureBuckets.entries()) {
+    if (k === ADMIN_GLOBAL_LOGIN_KEY) continue;
+    if (list.length < LOGIN_MAX_FAILURES) {
+      loginFailureBuckets.delete(k);
+      if (loginFailureBuckets.size < LOGIN_BUCKETS_MAX_KEYS) return true;
+    }
+  }
+  return false;
+}
+
 export function constantTimePasscodeMatch(input: string, expected: string): boolean {
   const sha = (s: string) => crypto.createHash("sha256").update(s, "utf8").digest();
   return crypto.timingSafeEqual(sha(input), sha(expected));
 }
 
 export function assertLoginNotRateLimited(ctx: CloudRequestContext, scope: LoginScope, id: string, nowUtcMs: number): void {
-  if (ctx.invocationSource !== "internal" && pruneBucket(loginKey(scope, id), nowUtcMs).length >= LOGIN_MAX_FAILURES) {
+  if (ctx.invocationSource === "internal") return;
+  if (scope === "admin" && pruneBucket(ADMIN_GLOBAL_LOGIN_KEY, nowUtcMs).length >= LOGIN_GLOBAL_MAX_FAILURES) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "全局登录失败次数过多，请 15 分钟后再试");
+  }
+  if (pruneBucket(loginKey(scope, id), nowUtcMs).length >= LOGIN_MAX_FAILURES) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "登录失败次数过多，请 15 分钟后再试");
   }
 }
 
 export function recordLoginFailure(ctx: CloudRequestContext, scope: LoginScope, id: string, nowUtcMs: number): void {
   if (ctx.invocationSource === "internal") return;
+  if (scope === "admin") {
+    const globalRecent = pruneBucket(ADMIN_GLOBAL_LOGIN_KEY, nowUtcMs);
+    globalRecent.push(nowUtcMs);
+    loginFailureBuckets.set(ADMIN_GLOBAL_LOGIN_KEY, globalRecent);
+  }
   const key = loginKey(scope, id);
   const recent = pruneBucket(key, nowUtcMs);
   recent.push(nowUtcMs);
   if (!loginFailureBuckets.has(key) && loginFailureBuckets.size >= LOGIN_BUCKETS_MAX_KEYS) {
-    const oldest = loginFailureBuckets.keys().next().value;
-    if (oldest !== undefined) loginFailureBuckets.delete(oldest);
+    if (!makeRoomInLoginBuckets(nowUtcMs)) return;
   }
   loginFailureBuckets.set(key, recent);
 }
@@ -53,10 +100,12 @@ export function assertNotMiniProgramClient(ctx: CloudRequestContext): void {
   }
 }
 
-export function assertCronCaller(ctx: CloudRequestContext, nowUtcMs: number): void {
+export async function assertCronCaller(ctx: CloudRequestContext, nowUtcMs: number): Promise<void> {
   assertNotMiniProgramClient(ctx);
   if (ctx.invocationSource === "timer" || ctx.invocationSource === "internal") return;
-  if (ctx.invocationSource === "http_gateway" || process.env.NODE_ENV === "production") verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, nowUtcMs);
+  if (ctx.invocationSource === "http_gateway" || process.env.NODE_ENV === "production") {
+    await requireAdminSession(ctx, nowUtcMs);
+  }
 }
 
 export async function requireMiniProgramUser(ctx: CloudRequestContext, expectedApp?: MiniProgramApp): Promise<UserDoc> {
@@ -107,9 +156,50 @@ export async function requireReviewerSession(ctx: CloudRequestContext, payload: 
   return { reviewerId: claims.sub, claims, reviewer, callerWeaverUserId: callerUsers[0]?._id };
 }
 
+function extractVerifiedAdminExtraClaims(token: string | undefined): { deviceId?: string; passcodeFp?: string } {
+  if (!token) return {};
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return {};
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return {
+      ...(typeof parsed.deviceId === "string" && parsed.deviceId.trim() ? { deviceId: parsed.deviceId.trim() } : {}),
+      ...(typeof parsed.passcodeFp === "string" && parsed.passcodeFp.trim() ? { passcodeFp: parsed.passcodeFp.trim() } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function requireAdmin(ctx: CloudRequestContext, nowUtcMs: number): AdminTokenPayload {
   assertNotMiniProgramClient(ctx);
-  return verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, nowUtcMs);
+  const claims = verifyAdminJwt(ctx.adminToken, ctx.adminJwtSecret, nowUtcMs);
+  const extra = extractVerifiedAdminExtraClaims(ctx.adminToken);
+  if (extra.passcodeFp) {
+    const expected = (ctx.adminPasscode ?? process.env.WXTZ_ADMIN_PASSCODE ?? "").trim();
+    if (expected.length < 8 || !timingSafeHexEqual(computePasscodeFingerprint(expected, ctx.adminJwtSecret), extra.passcodeFp)) {
+      throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令已变更或未配置，管理凭证已失效，请重新登录");
+    }
+  }
+  if (extra.deviceId && revokedAdminDevicesByDb.get(ctx.db as object)?.has(extra.deviceId)) {
+    throw new AppError(ERROR_CODES.FORBIDDEN, "设备管理凭证已吊销，请重新登录");
+  }
+  return claims;
+}
+
+export async function requireAdminSession(ctx: CloudRequestContext, nowUtcMs: number): Promise<AdminTokenPayload> {
+  const claims = requireAdmin(ctx, nowUtcMs);
+  const extra = extractVerifiedAdminExtraClaims(ctx.adminToken);
+  if (extra.deviceId) {
+    const doc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `${ADMIN_DEVICE_SESSION_PREFIX}${extra.deviceId}`);
+    const val = (doc?.value ?? undefined) as { revoked?: boolean; expiresAt?: number } | undefined;
+    if (!val || val.revoked === true || (typeof val.expiresAt === "number" && val.expiresAt <= nowUtcMs)) {
+      markAdminDeviceRevoked(ctx.db as object, extra.deviceId);
+      throw new AppError(ERROR_CODES.FORBIDDEN, "设备管理凭证已吊销或已过期，请重新登录");
+    }
+  }
+  return claims;
 }
 
 export interface AuditedAdminResult<T = unknown> { data: T; targetId?: string; summary: string }
@@ -119,7 +209,7 @@ export function auditedAdmin<T>(
   handler: (rc: RouteContext, payload: Record<string, unknown>, admin: AdminTokenPayload) => Promise<AuditedAdminResult<T>>,
 ): RouteHandler {
   return async (rc, payload) => {
-    const admin = requireAdmin(rc.ctx, rc.now);
+    const admin = await requireAdminSession(rc.ctx, rc.now);
     const { data, targetId, summary } = await handler(rc, payload, admin);
     await recordAdminAudit(rc.ctx.db, { actorUserId: admin.sub, action, ...(targetId !== undefined ? { targetId } : {}), summary, nowUtcMs: rc.now });
     return data;

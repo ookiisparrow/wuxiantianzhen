@@ -81,8 +81,27 @@ Page({
   async loadTickets() {
     const isStale = nextReqSeq(this);
     try {
-      const tickets: any[] = (await callWeaverCloud("weaver.myTickets", {}, { silent: true })) || [];
-      if (!isStale()) this.setData({ tickets });
+    const tickets: any[] = (await callWeaverCloud("weaver.myTickets", {}, { silent: true })) || [];
+      if (!isStale()) {
+        const typeLabelMap: Record<string, string> = {
+          yarn_issue: "毛线问题",
+          pattern_bug: "图解问题",
+          order_issue: "快递/订单",
+          after_sale: "售后协助",
+          other: "其他问题",
+        };
+        const statusLabelMap: Record<string, string> = { open: "已收到", processing: "处理中", resolved: "已回复" };
+        const formatted = tickets.map((t) => ({
+          _id: t._id,
+          typeLabel: typeLabelMap[String(t.type || "")] || "其他问题",
+          statusLabel: statusLabelMap[String(t.status || "")] || "已收到",
+          resolved: t.status === "resolved",
+          content: String(t.content || ""),
+          reply: String(t.reply || ""),
+          hasVoice: Boolean(t.voiceFileId),
+        }));
+        this.setData({ tickets: formatted });
+      }
     } catch (err: any) {
       if (!isStale() && shouldShowLoadError(err)) this.setData({ inlineError: err?.message || "暂时无法读取历史反馈，请稍后重试。" });
     }
@@ -151,9 +170,9 @@ Page({
 
     await runBusy(this, async () => {
       const uploadedIds = [...(this.data.photoFileIds || [])];
+      let voiceFileId: string | undefined;
       if (hasVoice) {
-        const voiceFileId = await uploadWeaverImage(this._voiceTempPath, `tickets/voice/voice_${Date.now()}.mp3`);
-        uploadedIds.push(voiceFileId);
+        voiceFileId = await uploadWeaverImage(this._voiceTempPath, `tickets/voice/voice_${Date.now()}.mp3`);
       }
       const combined = hasVoice ? `语音说明 ${this.data.voiceSec} 秒${text ? ` · ${text}` : ""}` : text;
       await callWeaverCloud("weaver.submitTicket", {
@@ -161,6 +180,7 @@ Page({
         relatedId: this.data.relatedId || undefined,
         content: combined,
         photoFileIds: uploadedIds,
+        ...(voiceFileId ? { voiceFileId } : {}),
       });
       if (this._unloaded) return;
       this._voiceTempPath = "";

@@ -1,6 +1,52 @@
 import { AppError, ERROR_CODES } from "./errors.ts";
+import type { OrderFulfillmentCard } from "./doudian/types.ts";
 
 export type ChannelDriverKind = "ego_cdp" | "doudian_openapi";
+
+export type WorkstationSyncMode = "auto" | "page_json" | "scheduled_csv";
+
+export type DoudianExportReportKind = "orders" | "aftersales" | "parcels" | "shipping_bills";
+
+export interface DoudianDeltaProbeSnapshot {
+  ok: boolean;
+  checkedAt: number;
+  stockUpOrders?: number;
+  expShipOrders?: number;
+  aftersaleWaitAuditCount?: number;
+  aftersalePlatformAutoCount?: number;
+  aftersaleAggregateTotal?: number;
+  aftersaleListTotal?: number;
+  latestAftersaleId?: string;
+  parcelTotal?: number;
+  parcelShippedCount?: number;
+  parcelSignedCount?: number;
+  parcelAnomalyCount?: number;
+  authRedirected?: boolean;
+  captchaDetected?: boolean;
+  durationMs?: number;
+}
+
+export interface FrontierPushEvent {
+  id: string;
+  ts: number;
+  kind: "new_order" | "aftersale_alert" | "todo_update" | "export_ready" | "urgent_ship" | "other";
+  summary: string;
+  rawType?: string;
+  taskId?: string;
+  todoNum?: number;
+}
+
+export interface DoudianExportTriggerResult {
+  ok: boolean;
+  reportKind: DoudianExportReportKind;
+  status: "downloaded" | "queued" | "needs_human_verify" | "cooldown" | "failed";
+  verifyType?: string;
+  exportPageUrl?: string;
+  taskId?: string;
+  fileName?: string;
+  savedPath?: string;
+  reason?: string;
+}
 
 export type DoudianPublishAction = "save_draft" | "pause_before_publish" | "submit_publish";
 
@@ -74,11 +120,33 @@ export interface OrdersPullResult {
   aftersalesCount: number;
   skippedClosedAftersales: number;
   highRiskMakingRefunds: string[];
+  /** Optional pre-fetched fulfillment cards keyed by externalOrderId so AutopilotEngine avoids duplicate lookups. */
+  highRiskMakingRefundCards?: Record<string, OrderFulfillmentCard>;
+  captureMetrics?: {
+    orderPagesCaptured?: number;
+    orderPageSize?: number;
+    orderStopReason?: string;
+    orderCaptureMethod?: "direct_fetch" | "passive_cdp" | "scheduled_csv" | "delta_skipped";
+    aftersalePagesCaptured?: number;
+    aftersalePageSize?: number;
+    aftersaleStopReason?: string;
+    aftersaleCaptureMethod?: "direct_fetch" | "passive_cdp" | "scheduled_csv" | "delta_skipped";
+    aftersaleWatermarkSec?: number;
+    deltaProbeShortCircuited?: boolean;
+    durationMs?: number;
+  };
+  overflowWarning?: {
+    overflow: boolean;
+    recommendedMode: "page_json" | "scheduled_csv";
+    reason?: string;
+    utilizationPct: number;
+  };
   committedSummary?: {
     createdPackages: number;
     mergedOrders: number;
     cancelledPreMake: number;
     autoDispatchedCount?: number;
+    cancelPickupPendingPackageIds?: string[];
   };
 }
 

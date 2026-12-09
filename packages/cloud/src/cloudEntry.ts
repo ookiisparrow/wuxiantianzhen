@@ -64,10 +64,16 @@ export function createTcbCloudAdapter(
           wxCtx = {};
         }
       }
+      const fromOpenid = pickNonEmptyString(wxCtx.WX_FROM_OPENID, wxCtx.FROM_OPENID);
+      const fromAppid = pickNonEmptyString(wxCtx.WX_FROM_APPID, wxCtx.FROM_APPID);
+      const fromUnionid = pickNonEmptyString(wxCtx.WX_FROM_UNIONID, wxCtx.FROM_UNIONID);
       return {
-        OPENID: pickNonEmptyString(wxCtx.WX_OPENID, wxCtx.OPENID),
-        APPID: pickNonEmptyString(wxCtx.WX_APPID, wxCtx.APPID),
-        UNIONID: pickNonEmptyString(wxCtx.WX_UNIONID, wxCtx.UNIONID),
+        OPENID: pickNonEmptyString(fromOpenid, wxCtx.WX_OPENID, wxCtx.OPENID),
+        APPID: pickNonEmptyString(fromAppid, wxCtx.WX_APPID, wxCtx.APPID),
+        UNIONID: pickNonEmptyString(fromUnionid, wxCtx.WX_UNIONID, wxCtx.UNIONID),
+        ...(fromOpenid ? { FROM_OPENID: fromOpenid } : {}),
+        ...(fromAppid ? { FROM_APPID: fromAppid } : {}),
+        ...(fromUnionid ? { FROM_UNIONID: fromUnionid } : {}),
         SOURCE: pickNonEmptyString(wxCtx.WX_SOURCE, wxCtx.SOURCE),
         TRIGGER_SRC: pickNonEmptyString(wxCtx.TRIGGER_SRC),
       };

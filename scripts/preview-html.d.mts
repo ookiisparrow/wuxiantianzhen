@@ -17,7 +17,7 @@ export const MIME_MAP: Record<string, string>;
 
 export function collectLanIps(): LanIpCollection;
 export function escapeHtml(text: string): string;
-export function writeFileAtomic(filePath: string, content: string): void;
+export function writeFileAtomic(filePath: string, content: string, opts?: { mode?: number }): void;
 export function readRequestBody(req: http.IncomingMessage, maxBytes?: number): Promise<string>;
 export function resolveSafeFile(
   rootDir: string,

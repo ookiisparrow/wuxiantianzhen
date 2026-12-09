@@ -107,10 +107,15 @@ Page({
     const choice = String(e?.currentTarget?.dataset?.choice || "") === "keep_as_stock" ? "keep_as_stock" : "release_new";
     if (!pkg?._id) return;
     await runBusy(this, async () => {
-      await callWeaverCloud("weaver.resolveEarlyRefundChoice", { packageId: pkg._id, choice });
+      const res = await callWeaverCloud<{ stockRegistered?: boolean }>("weaver.resolveEarlyRefundChoice", { packageId: pkg._id, choice });
       if (this._unloaded) return;
       this.setData({ showEarlyRefundSheet: false, earlyRefundPkg: null, loadError: "" });
-      wx?.showToast?.({ title: choice === "release_new" ? "已取消这单，可接新单" : "已保留，做好后优先寄出", icon: "success" });
+      const msg = choice === "release_new"
+        ? "已取消这单，可接新单"
+        : res?.stockRegistered
+          ? "已保留，做好后优先寄出"
+          : "已登记留存，做好后在帮助里发照片确认即可";
+      wx?.showToast?.({ title: msg, icon: "success" });
       await this.loadWork();
     }, { errKey: "loadError", clearError: false, fallbackErr: "操作失败，请稍后重试。" });
   },

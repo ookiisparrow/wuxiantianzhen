@@ -260,14 +260,18 @@ export type AftersaleStatusClassification =
   | { status: "unknown"; rawStatusText: string };
 
 const AFTERSALE_INTERVENTION_RE = /(待平台处理|待平台介入|平台介入中|客服介入中|仲裁中)/;
+const AFTERSALE_COUNTDOWN_PAREN_RE = /[（(][^（）()]{0,48}(?:自动关闭|超时|剩余|天后|小时后|分钟后|秒后)[^（）()]{0,48}[）)]/g;
+const AFTERSALE_CLOSED_SUCCESS_RE = /(?:撤销|取消申请|关闭|拒绝|驳回)\s*(?:成功|完成)/;
+const AFTERSALE_DONE_CELL_RE = /(?:退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成|成功|完成)/;
+const AFTERSALE_EXPLICIT_ACTIVE_CELL_RE =
+  /(?:待商家|等待商家|待平台|待买家|等待买家|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
 const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|取消|拒绝|驳回|审核不通过/;
-const AFTERSALE_DONE_CELL_RE = /成功|完成|已退款/;
-const AFTERSALE_ACTIVE_CELL_RE = /退款中|退货|申请|待商家|待平台|待买家|待退货|待收货|处理中|售后中|换货中|补发中/;
+const AFTERSALE_FALLBACK_ACTIVE_CELL_RE = /申请|退货/;
 const AFTERSALE_DONE_ROW_RE = /(退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成)/;
 const AFTERSALE_CLOSED_ROW_RE =
   /(售后关闭|退款关闭|维权关闭|换货关闭|售后已关闭|退款已关闭|已关闭|买家已撤销|买家撤销|用户撤销|售后已撤销|售后撤销|申请已撤销|已撤销|售后取消|退款取消|售后已取消|已取消申请|商家已拒绝|商家拒绝|已拒绝|审核不通过|售后驳回|已驳回)/;
 const AFTERSALE_ACTIVE_ROW_RE =
-  /(待商家处理|待商家审核|待商家收货|待商家同意|等待商家处理|等待商家收货|退款中|售后处理中|售后中|待买家退货|待买家寄回|等待买家退货|退货中|待退货|待收货|退款申请中|退货申请中|换货中|补发中)/;
+  /(待商家处理|待商家审核|待商家收货|待商家同意|等待商家处理|等待商家收货|退款中|售后处理中|售后中|待买家退货|待买家寄回|待买家修改|等待买家退货|退货中|待退货|待收货|退款申请中|退货申请中|换货中|补发中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
 
 /** Classifies a Doudian aftersale status cell or row text in parity with CSV `mapDouyinRefundRows`. */
 export function classifyAftersaleStatusText(
@@ -277,23 +281,35 @@ export function classifyAftersaleStatusText(
   const clean = String(rawText ?? "").replace(/\s+/g, " ").trim();
   if (!clean) return { status: "unknown", rawStatusText: "" };
 
-  const scan = opts?.isFullRowText ? clean.replace(/(?:原因|理由)[：:\s]*[^|，,\n]{1,40}/g, " ") : clean;
+  const withoutCountdown = clean.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
+  const scan = opts?.isFullRowText
+    ? withoutCountdown.replace(/(?:原因|理由)[：:\s]*[^|，,\n]{1,40}/g, " ")
+    : withoutCountdown;
   const intervention = AFTERSALE_INTERVENTION_RE.exec(scan)?.[1];
   if (intervention) return { status: "refunding", rawStatusText: intervention };
 
   if (!opts?.isFullRowText) {
-    if (AFTERSALE_CLOSED_CELL_RE.test(scan)) return { status: "closed", rawStatusText: scan.slice(0, 32) };
-    if (AFTERSALE_DONE_CELL_RE.test(scan)) return { status: "refunded", rawStatusText: scan.slice(0, 32) };
-    if (AFTERSALE_ACTIVE_CELL_RE.test(scan)) return { status: "refunding", rawStatusText: scan.slice(0, 32) };
+    if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) {
+      return { status: "refunded", rawStatusText: scan.slice(0, 32) };
+    }
+    if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) {
+      return { status: "refunding", rawStatusText: scan.slice(0, 32) };
+    }
+    if (AFTERSALE_CLOSED_CELL_RE.test(scan)) {
+      return { status: "closed", rawStatusText: scan.slice(0, 32) };
+    }
+    if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) {
+      return { status: "refunding", rawStatusText: scan.slice(0, 32) };
+    }
     return { status: "unknown", rawStatusText: scan.slice(0, 32) };
   }
 
-  const done = AFTERSALE_DONE_ROW_RE.exec(scan)?.[1];
+  const done = !AFTERSALE_CLOSED_SUCCESS_RE.test(scan) ? AFTERSALE_DONE_ROW_RE.exec(scan)?.[1] : undefined;
   if (done) return { status: "refunded", rawStatusText: done };
-  const closed = AFTERSALE_CLOSED_ROW_RE.exec(scan)?.[1];
-  if (closed) return { status: "closed", rawStatusText: closed };
   const active = AFTERSALE_ACTIVE_ROW_RE.exec(scan)?.[1];
   if (active) return { status: "refunding", rawStatusText: active };
+  const closed = AFTERSALE_CLOSED_ROW_RE.exec(scan)?.[1];
+  if (closed) return { status: "closed", rawStatusText: closed };
   return { status: "unknown", rawStatusText: scan.slice(0, 32) };
 }
 
@@ -321,14 +337,35 @@ export function matchesWeaverAddressOption(optionText: string, weaverNo: string)
   return boundaryRe.test(rawOpt);
 }
 
-export function extractSkuCodeFromOrderRowText(text: string): string {
+export function extractAllSkuCodesFromOrderRowText(text: string): string[] {
   const s = String(text ?? "");
-  const explicit = /(?:商家编码|SKU编码|货号)[：:\s]*([A-Za-z0-9_-]{3,40})/.exec(s)?.[1];
-  if (explicit) return explicit.trim();
-  const bracketSku = /[【\[]([A-Za-z]{2,8}-[A-Za-z0-9_-]{2,24})[】\]]/.exec(s)?.[1];
-  if (bracketSku) return bracketSku.trim();
-  const bracketNum = /[【\[](\d{2,6})号?[】\]]/.exec(s)?.[1];
-  return bracketNum ? `SKU-${bracketNum}` : "";
+  const explicit = [...s.matchAll(/(?:商家编码|SKU编码|货号)[：:\s]*([A-Za-z0-9_-]{3,40})/g)]
+    .map((m) => (m[1] ?? "").trim())
+    .filter(Boolean);
+  if (explicit.length > 0) return [...new Set(explicit)];
+
+  const bracketSku = [...s.matchAll(/[【\[]([A-Za-z]{2,8}-[A-Za-z0-9_-]{2,24})[】\]]/g)]
+    .map((m) => (m[1] ?? "").trim())
+    .filter(Boolean);
+  if (bracketSku.length > 0) return [...new Set(bracketSku)];
+
+  const bracketNum = [...s.matchAll(/[【\[](\d{2,6})号?[】\]]/g)]
+    .map((m) => (m[1] ? `SKU-${m[1].trim()}` : ""))
+    .filter(Boolean);
+  return [...new Set(bracketNum)];
+}
+
+export function extractSkuCodeFromOrderRowText(text: string): string {
+  return extractAllSkuCodesFromOrderRowText(text)[0] ?? "";
+}
+
+/** Rejects Excel scientific notation (`6.91e18` / `6.91E+18`) and 15-digit IEEE-754 zero-truncated 19-digit IDs (`...0000`). */
+export function isCorruptedExcelOrderId(rawId: string): boolean {
+  const s = String(rawId ?? "").trim();
+  if (!s) return true;
+  if (/\de[+-]?\d+$/i.test(s) || /e\+/i.test(s)) return true;
+  if (/^\d{14,15}0{4,}$/.test(s)) return true;
+  return false;
 }
 
 export function extractMaskedBuyerNameFromOrderRowText(text: string, fallbackOrderId?: string): string {
@@ -436,25 +473,35 @@ export function evaluateFourDispatchGates(input: {
   const fen = input.estimatedFreightFen;
   const pkgCount = Math.max(1, targetSet.size);
   const effectiveMaxFreightFen = input.preferJdUrgentRelay && carrierCode === "jd" ? Math.max(input.maxFreightFen, 950) : input.maxFreightFen;
-  const perPkg = (input.perPackageFreightFen ?? []).filter((n) => typeof n === "number" && Number.isSafeInteger(n));
+  const rawPerPkg = input.perPackageFreightFen ?? [];
+  const perPkg = rawPerPkg.filter((n) => typeof n === "number" && Number.isSafeInteger(n));
+  const perPkgHasInvalid = perPkg.length !== rawPerPkg.length;
   const hasPerPkg = perPkg.length > 0;
   const perPkgAllPositive = hasPerPkg && perPkg.every((n) => n > 0);
   const maxSingleFen = hasPerPkg ? Math.max(...perPkg) : (fen !== null && fen > 0 ? Math.ceil(fen / pkgCount) : null);
   const batchLimitFen = effectiveMaxFreightFen * pkgCount;
   const perPkgSum = perPkg.reduce((a, b) => a + b, 0);
-  const perPkgConsistent = !hasPerPkg || fen === null || perPkg.length !== pkgCount || Math.abs(perPkgSum - fen) <= Math.max(5, pkgCount * 2);
+  const perPkgConsistent =
+    !perPkgHasInvalid &&
+    (!hasPerPkg ||
+      (perPkg.length <= pkgCount &&
+        (fen === null
+          ? perPkg.length === pkgCount
+          : perPkg.length !== pkgCount || Math.abs(perPkgSum - fen) <= Math.max(5, pkgCount * 2))));
 
   let freightOk = false;
   let freightDetail = "";
   const limitYuan = fmtYuan(effectiveMaxFreightFen);
   if (cleanAlerts.length > 0) {
     freightDetail = `检测到页面异常弹窗：${cleanAlerts.join("；")}`;
+  } else if (perPkgHasInvalid) {
+    freightDetail = "逐包预估运费存在非整数或无效值，禁止下单";
   } else if (fen === null && !hasPerPkg) {
     freightDetail = `尚未读取到页面预估运费（请先点选快递商触发计价；单包阈值 ≤ ¥${limitYuan}）`;
   } else if ((fen !== null && fen <= 0) || (hasPerPkg && !perPkgAllPositive)) {
     freightDetail = `预估运费为 ¥${fmtYuan(fen ?? 0)}（计价异常或未出价，禁止下单）`;
   } else if (!perPkgConsistent) {
-    freightDetail = `逐包运费合计 ¥${fmtYuan(perPkgSum)} 与总报价 ¥${fmtYuan(fen ?? 0)} 不一致，请核对页面计价`;
+    freightDetail = `逐包运费条数（${perPkg.length}/${pkgCount}）或合计 ¥${fmtYuan(perPkgSum)} 与总报价 ¥${fmtYuan(fen ?? 0)} 不一致，请核对页面计价`;
   } else if (hasPerPkg && maxSingleFen !== null && maxSingleFen > effectiveMaxFreightFen) {
     freightDetail = `单包最高运费 ¥${fmtYuan(maxSingleFen)} 超出单包上限 ¥${limitYuan}（共 ${pkgCount} 包，总报价 ¥${fmtYuan(fen ?? perPkgSum)}）`;
   } else if (fen !== null && fen > batchLimitFen) {
@@ -596,6 +643,40 @@ export function deduplicateScrapedLogistics(rows: readonly ScrapedShippedRow[]):
     }
   }
   return { rows: [...byKey.values()], mergedDuplicatesCount };
+}
+
+export function extractPerLineScrapedBills(rows: readonly ScrapedBillDomRow[]): {
+  bills: Array<{ trackingNo: string; totalCostFen: number; billKey: string; lineCount: number }>;
+  errors: string[];
+  duplicatesSkipped: number;
+} {
+  const bills: Array<{ trackingNo: string; totalCostFen: number; billKey: string; lineCount: number }> = [];
+  const seen = new Set<string>();
+  const errors: string[] = [];
+  let duplicatesSkipped = 0;
+
+  for (const r of rows) {
+    const trackingNo = String(r.trackingNo ?? "").trim();
+    if (!trackingNo) continue;
+    if (!Number.isSafeInteger(r.amountFen)) {
+      errors.push(`运单 ${trackingNo} 运费金额非法`);
+      continue;
+    }
+    const rawBillId = String(r.billId ?? "").trim();
+    const rawFeeType = String(r.feeType ?? "").trim();
+    const rawTs = String(r.settlementTimestamp ?? "").trim();
+    const billKey = rawBillId
+      ? `${trackingNo}|id:${rawBillId}`
+      : `${trackingNo}|${rawFeeType}|${r.amountFen}|${rawTs}`;
+    if (seen.has(billKey)) {
+      duplicatesSkipped++;
+      continue;
+    }
+    seen.add(billKey);
+    bills.push({ trackingNo, totalCostFen: r.amountFen, billKey, lineCount: 1 });
+  }
+
+  return errors.length > 0 ? { bills: [], errors, duplicatesSkipped } : { bills, errors: [], duplicatesSkipped };
 }
 
 export function aggregateScrapedBills(rows: readonly ScrapedBillDomRow[]): {

@@ -53,6 +53,8 @@
       <button class="v10-cta" style="margin-top: 24rpx;" bindtap="onRetryLoad">重新加载</button>
     </view>
 
+    <view class="inline-err" wx:if="{{inlineError && !loadError}}">{{inlineError}}</view>
+
     <view class="pattern-controls shrink-0" wx:if="{{!loadError}}">
       <button class="prev-round-btn flex-center {{stepIdx === 0 && partIdx === 0 ? 'is-dim' : ''}}" data-delta="-1" bindtap="onStepDelta">上一圈</button>
       <button wx:if="{{!isLastStep}}" class="next-round-btn flex-center" data-delta="1" bindtap="onStepDelta">下一圈</button>

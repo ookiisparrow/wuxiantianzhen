@@ -25,7 +25,7 @@ import type { RouteHandler, RouteMap } from "./types.ts";
 
 const errMsgOf = (reason: unknown): string => (reason instanceof Error ? reason.message : String(reason));
 const trimmedStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
-const cronRoute = (fn: RouteHandler): RouteHandler => async (rc, p) => { assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
+const cronRoute = (fn: RouteHandler): RouteHandler => async (rc, p) => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
 
 export const routes: RouteMap = {
   "webhook.wxpay": async ({ ctx, now }, payload) => {
@@ -60,9 +60,35 @@ export const routes: RouteMap = {
         const refDoc = outRefundNo ? await ctx.db.get<RefundDoc>(COLLECTIONS.REFUNDS, outRefundNo) : null;
         if (refDoc?.status === "refunding") {
           if (eventType === "REFUND.SUCCESS" || refundStatus === "SUCCESS") {
+            const amt = dec.amount && typeof dec.amount === "object" && !Array.isArray(dec.amount) ? (dec.amount as Record<string, unknown>) : undefined;
+            const refundFen = typeof amt?.refund === "number" && Number.isSafeInteger(amt.refund) ? amt.refund : undefined;
+            if (refundFen !== refDoc.amountFen) {
+              throw new AppError(
+                ERROR_CODES.FORBIDDEN,
+                `微信退款回调金额不匹配 (回调 ${refundFen ?? "missing"} 分 != 退款单 ${refDoc.amountFen} 分)`,
+              );
+            }
+            const decOutTradeNo = trimmedStr(dec.out_trade_no);
+            const payDoc = await ctx.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(refDoc.orderId));
+            if (decOutTradeNo) {
+              const matchesOrder = (payDoc?.outTradeNo && decOutTradeNo === payDoc.outTradeNo) || decOutTradeNo.replace(/^WXTZ_/, "") === refDoc.orderId;
+              if (!matchesOrder) {
+                throw new AppError(ERROR_CODES.FORBIDDEN, `微信退款回调原商户订单号不匹配 (${decOutTradeNo} != ${refDoc.orderId})`);
+              }
+            }
+            const decMchId = trimmedStr(dec.mchid);
+            if (decMchId && payDoc?.mchId && payDoc.mchId !== "MCH_DEFAULT" && decMchId !== payDoc.mchId) {
+              throw new AppError(ERROR_CODES.FORBIDDEN, `微信退款回调商户号与支付单不匹配 (${decMchId} != ${payDoc.mchId})`);
+            }
             const upd = await mall.resolvePendingRefundByAdmin(ctx.db, {
-              refundId: refDoc._id, adminUserId: "wxpay_refund_webhook", approve: true,
-              paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics, nowUtcMs: now,
+              refundId: refDoc._id,
+              adminUserId: "wxpay_refund_webhook",
+              approve: true,
+              paymentPort: ctx.ports.payment,
+              logisticsPort: ctx.ports.logistics,
+              confirmedFromWebhook: true,
+              wxRefundIdHint: trimmedStr(dec.refund_id) || undefined,
+              nowUtcMs: now,
             }).catch(async (err: unknown) => {
               await recordDeadLetter(ctx.db, {
                 service: "wxpay",
@@ -191,10 +217,9 @@ export const routes: RouteMap = {
 
   "cron.dailySettleAndReconcile": cronRoute(async ({ ctx, now }, p) => {
     const settle = await fulfillment.sweepSettleEligiblePackages(ctx.db, now);
-    const weavers = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver" });
     const rec = await reconcileAllWeaverAccounts(
       ctx.db,
-      weavers.map((w) => w._id),
+      undefined,
       { incremental: true, nowUtcMs: now, forceFullScan: p.forceFullScan === true },
     );
     await computeAndPersistAnalyticsSnapshot(ctx.db, now).catch(() => null);

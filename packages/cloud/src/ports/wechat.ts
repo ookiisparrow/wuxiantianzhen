@@ -256,7 +256,10 @@ export function createWeChatOpenApiPorts(
         const openid = params.openid.trim();
         const mediaUrl = params.mediaUrl.trim();
         if (!openid || !mediaUrl) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "图片安全检测缺少 openid 或 mediaUrl");
-        const data = await callWithToken(params.app, "/wxa/media_check_async", { media_url: mediaUrl, media_type: 2, version: 2, scene: params.scene, openid }, true);
+        const data = await callWithToken(
+          params.app, "/wxa/media_check_async",
+          { media_url: mediaUrl, media_type: params.mediaType ?? 2, version: 2, scene: params.scene, openid }, true,
+        );
         assertWeChatOk(data, "media_check_async", "微信图片内容安全提交失败");
         const traceId = pickNonEmptyString(data.trace_id);
         if (!traceId) {

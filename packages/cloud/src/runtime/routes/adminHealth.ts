@@ -2,12 +2,12 @@ import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "../../kit/config.ts";
 import { optionalBoundedInt, optionalString, requireString } from "../../kit/parse.ts";
 import { listOpenDeadLetters, resolveDeadLetter, runSystemHealthCheck } from "../../kit/resilience.ts";
 import * as governance from "../../services/governance.ts";
-import { auditedAdmin, requireAdmin } from "./guards.ts";
+import { auditedAdmin, requireAdminSession } from "./guards.ts";
 import type { RouteMap } from "./types.ts";
 
 export const adminHealthRoutes: RouteMap = {
   "admin.systemHealthCheck": async ({ ctx, now }) => {
-    requireAdmin(ctx, now);
+    await requireAdminSession(ctx, now);
     const finCfg = await getTypedConfig(ctx.db, "finance");
     const legalEntityId =
       (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) ||
@@ -18,7 +18,7 @@ export const adminHealthRoutes: RouteMap = {
   },
 
   "admin.listDeadLetters": async ({ ctx, now }, p) => {
-    requireAdmin(ctx, now);
+    await requireAdminSession(ctx, now);
     const limit = optionalBoundedInt(p.limit, "limit", 1, 200) ?? 50;
     const items = await listOpenDeadLetters(ctx.db, limit);
     return { items, count: items.length };

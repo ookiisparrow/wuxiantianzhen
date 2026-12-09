@@ -25,7 +25,7 @@ import {
   type WebhookSecretsConfig,
 } from "./runtime/router.ts";
 import { WxCloudDbAdapter, type CloudDatabaseLike, type CloudSdkFlavor } from "./runtime/wxCloudAdapter.ts";
-import { CircuitBreaker } from "./kit/resilience.ts";
+import { CircuitBreaker, defaultShouldCountCircuitFailure } from "./kit/resilience.ts";
 import type { MiniProgramApp } from "./kit/auth.ts";
 
 export interface CloudBaseEvent {
@@ -69,6 +69,15 @@ export interface CloudBaseSdkLike {
     OPENID?: string;
     UNIONID?: string;
     APPID?: string;
+    WX_OPENID?: string;
+    WX_UNIONID?: string;
+    WX_APPID?: string;
+    FROM_OPENID?: string;
+    FROM_UNIONID?: string;
+    FROM_APPID?: string;
+    WX_FROM_OPENID?: string;
+    WX_FROM_UNIONID?: string;
+    WX_FROM_APPID?: string;
     SOURCE?: string;
     TRIGGER_SRC?: string;
   };
@@ -181,7 +190,12 @@ export function createCloudMainHandler(deps: {
         : createMockExternalPorts();
     if (kdConfig) {
       const rawKd = createKuaidi100LogisticsPort(kdConfig, { fetchImpl: deps.fetchImpl });
-      const kdBreaker = new CircuitBreaker({ name: "kuaidi100", failureThreshold: 5, cooldownMs: 45_000 });
+      const kdBreaker = new CircuitBreaker({
+        name: "kuaidi100",
+        failureThreshold: 5,
+        cooldownMs: 45_000,
+        shouldCountFailure: defaultShouldCountCircuitFailure,
+      });
       ports.logistics = {
         ...rawKd,
         scheduleDoorstepPickup: (req) => kdBreaker.execute(() => rawKd.scheduleDoorstepPickup(req)),
@@ -190,7 +204,12 @@ export function createCloudMainHandler(deps: {
     }
     if (wxpayConfig) {
       const rawPay = createWxPayV3PaymentPort(wxpayConfig, { fetchImpl: deps.fetchImpl });
-      const payBreaker = new CircuitBreaker({ name: "wxpay_v3", failureThreshold: 5, cooldownMs: 45_000 });
+      const payBreaker = new CircuitBreaker({
+        name: "wxpay_v3",
+        failureThreshold: 5,
+        cooldownMs: 45_000,
+        shouldCountFailure: defaultShouldCountCircuitFailure,
+      });
       ports.payment = {
         ...rawPay,
         createJsapiPrepay: (req) => payBreaker.execute(() => rawPay.createJsapiPrepay(req)),
@@ -257,6 +276,34 @@ export function createCloudMainHandler(deps: {
 
     try {
       const wxCtx = deps.wxCloud.getWXContext() ?? {};
+      const resolvedOpenid = pickNonEmptyString(
+        wxCtx.WX_FROM_OPENID,
+        wxCtx.FROM_OPENID,
+        wxCtx.WX_OPENID,
+        wxCtx.OPENID,
+      );
+      const resolvedAppid = pickNonEmptyString(
+        wxCtx.WX_FROM_APPID,
+        wxCtx.FROM_APPID,
+        wxCtx.WX_APPID,
+        wxCtx.APPID,
+      );
+      const resolvedUnionid = pickNonEmptyString(
+        wxCtx.WX_FROM_UNIONID,
+        wxCtx.FROM_UNIONID,
+        wxCtx.WX_UNIONID,
+        wxCtx.UNIONID,
+      );
+      const hasMpContext = Boolean(
+        pickNonEmptyString(
+          wxCtx.WX_FROM_OPENID,
+          wxCtx.FROM_OPENID,
+          wxCtx.WX_FROM_APPID,
+          wxCtx.FROM_APPID,
+          wxCtx.WX_OPENID,
+          wxCtx.OPENID,
+        ),
+      );
       const baseCtx: CloudRequestContext = {
         db,
         ports,
@@ -273,7 +320,7 @@ export function createCloudMainHandler(deps: {
       const buildDispatchCtx = (overrides?: Partial<CloudRequestContext>): CloudRequestContext =>
         overrides ? { ...baseCtx, ...overrides } : baseCtx;
 
-      if (!wxCtx.OPENID && isHttpShape) {
+      if (!hasMpContext && isHttpShape) {
         const method = maybeHttp.httpMethod!.toUpperCase();
         const cleanPath = maybeHttp.path!.split("?")[0]!.replace(/\/+$/, "");
 
@@ -331,7 +378,7 @@ export function createCloudMainHandler(deps: {
       }
 
       const triggerName = typeof maybeRpc?.TriggerName === "string" ? maybeRpc.TriggerName.trim() : "";
-      const isTimerEventShape = !wxCtx.OPENID && maybeRpc?.Type === "Timer" && triggerName.length > 0;
+      const isTimerEventShape = !hasMpContext && maybeRpc?.Type === "Timer" && triggerName.length > 0;
       const isKnownTimerTrigger = isTimerEventShape && Object.hasOwn(TIMER_TRIGGER_TO_ACTION, triggerName);
       if (isTimerEventShape && !isKnownTimerTrigger) {
         return { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unknown timer trigger: ${triggerName}` };
@@ -352,7 +399,7 @@ export function createCloudMainHandler(deps: {
       // CloudBase function_v2 HTTP Gateway unwrapped form-urlencoded Kuaidi100 webhook
       const rawRec = safeEvent as Record<string, unknown>;
       if (
-        !wxCtx.OPENID &&
+        !hasMpContext &&
         !isTimerEventShape &&
         !maybeRpc?.action &&
         typeof rawRec.param === "string" &&
@@ -370,18 +417,18 @@ export function createCloudMainHandler(deps: {
       }
 
       const resolvedAction = isKnownTimerTrigger ? TIMER_TRIGGER_TO_ACTION[triggerName]! : String(maybeRpc?.action ?? "");
-      const resolvedApp: MiniProgramApp | undefined = wxCtx.APPID
-        ? resolvedAppByAppId[wxCtx.APPID]
-        : isProd && !wxCtx.OPENID
+      const resolvedApp: MiniProgramApp | undefined = resolvedAppid
+        ? resolvedAppByAppId[resolvedAppid]
+        : isProd
           ? undefined
           : maybeRpc?.app;
 
       return await dispatchCloudAction(
         buildDispatchCtx({
           app: resolvedApp,
-          openid: wxCtx.OPENID,
-          unionid: wxCtx.UNIONID,
-          invocationSource: isVerifiedTimer ? "timer" : wxCtx.OPENID ? "mp_client" : "http_gateway",
+          openid: resolvedOpenid,
+          unionid: resolvedUnionid,
+          invocationSource: hasMpContext ? "mp_client" : isVerifiedTimer ? "timer" : "http_gateway",
           adminToken: maybeRpc?.adminToken,
           reviewerToken: maybeRpc?.reviewerToken,
         }),

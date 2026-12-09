@@ -19,13 +19,19 @@ export const CLOUD_INDEX_SPEC = {
     idx("uk_weaverOpenid", ["weaverOpenid"], US),
     idx("idx_unionid", ["unionid"], S),
     idx("uk_weaverNo", ["weaverNo"], US),
+    idx("idx_funnelStage", ["funnelStage"]),
     idx("idx_pool_funnel_accepting", ["pool", "funnelStage", "acceptingOrders"]),
     idx("idx_roles_funnel_accepting", ["roles", "funnelStage", "acceptingOrders"]),
   ],
-  [COLLECTIONS.ADDRESSES]: [idx("idx_owner_type", ["ownerUserId", "type"])],
+  [COLLECTIONS.ADDRESSES]: [
+    idx("idx_owner_type", ["ownerUserId", "type"]),
+    idx("idx_type", ["type"]),
+  ],
   [COLLECTIONS.RECRUIT_FUNNEL]: [
     idx("idx_stage_updatedAt", ["stage", "-updatedAt"]),
     idx("idx_stage_starterKitStatus", ["stage", "starterKitStatus"], S),
+    idx("idx_silentPool_stage", ["silentPool", "stage"], S),
+    idx("idx_isDisqualified_compositeScore", ["isDisqualified", "-compositeScore"], S),
   ],
   [COLLECTIONS.REVIEWERS]: [
     idx("uk_username", ["username"], U),
@@ -37,8 +43,14 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_onSale_saleType_sort", ["isOnSale", "saleType", "sortOrder"]),
     idx("idx_skuCode", ["skuCode"]),
   ],
-  [COLLECTIONS.PATTERNS]: [idx("idx_skuCode_status", ["skuCode", "status"])],
-  [COLLECTIONS.PATTERN_MODULES]: [idx("idx_category_status", ["category", "status"])],
+  [COLLECTIONS.PATTERNS]: [
+    idx("idx_skuCode_status", ["skuCode", "status"]),
+    idx("idx_status", ["status"]),
+  ],
+  [COLLECTIONS.PATTERN_MODULES]: [
+    idx("idx_category_status", ["category", "status"]),
+    idx("idx_status", ["status"]),
+  ],
   [COLLECTIONS.WEAVER_STOCK]: [
     idx("idx_skuCode_availableQty", ["skuCode", "-availableQty"]),
     idx("idx_availableQty_oldestCreatedAt", ["availableQty", "oldestCreatedAt"]),
@@ -65,8 +77,12 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_aftersaleState_updatedAt", ["aftersaleState", "-updatedAt"], S),
     idx("idx_updatedAt", ["-updatedAt"]),
     idx("idx_orderIds", ["orderIds"]),
+    idx("idx_buyerUserId_createdAt", ["buyerUserId", "-createdAt"], S),
   ],
-  [COLLECTIONS.EXTERNAL_ORDER_INDEX]: [idx("idx_packageId", ["packageId"])],
+  [COLLECTIONS.EXTERNAL_ORDER_INDEX]: [
+    idx("idx_packageId", ["packageId"]),
+    idx("idx_parentExternalOrderId", ["parentExternalOrderId"], S),
+  ],
   [COLLECTIONS.DISPATCH_OFFERS]: [
     idx("idx_status_expireAt", ["status", "expireAt"]),
     idx("idx_weaverId_status", ["weaverId", "status"]),
@@ -76,7 +92,7 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_status_slaDeadlineAt", ["status", "slaDeadlineAt"]),
     idx("idx_status_scene_createdAt", ["status", "scene", "createdAt"]),
     idx("idx_imageHashes", ["imageHashes"]),
-    idx("idx_targetId_scene", ["targetId", "scene", "status"]),
+    idx("idx_targetId_scene_status", ["targetId", "scene", "status"]),
   ],
   [COLLECTIONS.REVIEW_DECISIONS]: [
     idx("idx_reviewId", ["reviewId"]),
@@ -113,9 +129,13 @@ export const CLOUD_INDEX_SPEC = {
   [COLLECTIONS.YARN_CLAIMS]: [
     idx("idx_status_weekKey", ["status", "weekKey"]),
     idx("idx_weaverId_status", ["weaverId", "status"]),
+    idx("idx_weaverId_createdAt", ["weaverId", "-createdAt"]),
     idx("idx_exportBatchId", ["exportBatchId"], S),
   ],
-  [COLLECTIONS.BAG_STICKERS]: [idx("idx_weaverId_status", ["weaverId", "status"])],
+  [COLLECTIONS.BAG_STICKERS]: [
+    idx("idx_weaverId_status", ["weaverId", "status"]),
+    idx("idx_status", ["status"]),
+  ],
   [COLLECTIONS.LEDGER_ACCOUNTS]: [idx("idx_category", ["category"])],
   [COLLECTIONS.LEDGER_ENTRIES]: [
     idx("idx_createdAt", ["createdAt"]),
@@ -174,11 +194,12 @@ export function validateIndexSpec() {
 }
 
 const NOT_EXIST_RE = /not exist|does not exist|not found|ResourceNotFound|TableNotFound/i;
-const isTableExistsErr = (out) => !NOT_EXIST_RE.test(out) && /already exists?|ResourceInUse|TableExist|TableAlreadyExist/i.test(out);
+const isTableExistsErr = (out) =>
+  !NOT_EXIST_RE.test(out) && /already exists?|resource\s+exist|ResourceInUse|TableExist|TableAlreadyExist/i.test(out);
 const isIndexExistsErr = (out) =>
   !NOT_EXIST_RE.test(out) &&
   !/duplicate key|E11000|\b23505\b|unique constraint|IndexOptionsConflict/i.test(out) &&
-  /already exists?|IndexExist|IndexAlreadyExist/i.test(out);
+  /already exists?|resource\s+exist|IndexExist|IndexAlreadyExist/i.test(out);
 
 /**
  * Provisions all 30 collections and their indexes on a live CloudBase environment via `tcb api`.
@@ -192,6 +213,7 @@ export function applyIndexesToCloudBase(opts) {
   const summary = validateIndexSpec();
 
   let createdTables = 0, existingTables = 0, createdIndexes = 0, existingIndexes = 0;
+  const degradedSparseUniqueIndexes = [];
 
   const callTcb = (action, body) => {
     try {
@@ -216,6 +238,9 @@ export function applyIndexesToCloudBase(opts) {
       // Sparse unique indexes on pgdoc/FlexDB can reject multiple docs lacking an optional field;
       // default to non-unique when `sparse: true` unless explicitly opted in.
       const isUnique = Boolean(spec.unique && (!spec.sparse || opts.includeSparseUnique));
+      if (spec.unique && spec.sparse && !opts.includeSparseUnique) {
+        degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
+      }
       const idxRes = callTcb("UpdateTable", {
         EnvId: envId,
         TableName: tableName,
@@ -233,6 +258,12 @@ export function applyIndexesToCloudBase(opts) {
     }
   }
 
+  if (degradedSparseUniqueIndexes.length > 0) {
+    console.warn(
+      `[ensure-indexes] WARN: sparse+unique degraded to non-unique for CloudBase pgdoc (${degradedSparseUniqueIndexes.join(", ")}); pass --include-sparse-unique to force MgoIsUnique:true.`,
+    );
+  }
+
   return {
     ok: true,
     envId,
@@ -242,6 +273,7 @@ export function applyIndexesToCloudBase(opts) {
     existingTables,
     createdIndexes,
     existingIndexes,
+    degradedSparseUniqueIndexes,
   };
 }
 
@@ -250,7 +282,8 @@ if (isCli || process.argv.includes("--check")) {
   if (process.argv.includes("--apply")) {
     const i = process.argv.indexOf("--env-id");
     const envId = (i >= 0 ? process.argv[i + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
-    console.log(JSON.stringify(applyIndexesToCloudBase({ envId }), null, 2));
+    const includeSparseUnique = process.argv.includes("--include-sparse-unique");
+    console.log(JSON.stringify(applyIndexesToCloudBase({ envId, includeSparseUnique }), null, 2));
   } else {
     const summary = validateIndexSpec();
     console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);

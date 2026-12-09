@@ -54,6 +54,13 @@ export interface SelfCheckReport {
 export interface RunWorkstationSelfCheckInput {
   mode: SelfCheckMode;
   channelDriver: "ego_cdp" | "doudian_openapi";
+  /** Q-08: Dynamic reader evaluated AFTER L1 syncCloudSettings completes. */
+  getChannelDriver?: () => "ego_cdp" | "doudian_openapi";
+  /** Q-08: Live shop ID used to scope L3/L4 dispatch queue queries. */
+  getDoudianShopId?: () => string | undefined;
+  doudianShopId?: string;
+  /** S-12: Keep L2-L4 browser checks active whenever egoDriver handles online-post dispatch (even under doudian_openapi). */
+  usesBrowserForDispatch?: boolean;
   hasCloudToken: boolean;
   cloud?: WorkstationCloudClient;
   egoDriver: DoudianEgoCdpDriver;
@@ -133,6 +140,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   // ============================================================================
   let cloudReachable = false;
   let overviewGroups: DoudianDispatchGroupItem[] = [];
+  let effectiveDriver: "ego_cdp" | "doudian_openapi" = input.getChannelDriver?.() ?? input.channelDriver;
 
   {
     const t0 = nowFn();
@@ -151,6 +159,8 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       try {
         const syncRes = await input.syncCloudSettings();
         cloudReachable = true;
+        // Q-08: Read channelDriver AFTER L1 syncCloudSettings completes!
+        effectiveDriver = input.getChannelDriver?.() ?? input.channelDriver;
         if (syncRes.drifted && syncRes.synced) {
           preHeals.push(syncRes.note || "已自动拉齐云端渠道与排产配置");
         }
@@ -169,7 +179,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
             "L1",
             "云端凭证与配置同步",
             "pass",
-            `云端鉴权有效，本地与云端配置一致（驱动 ${input.channelDriver}）`,
+            `云端鉴权有效，本地与云端配置一致（驱动 ${effectiveDriver}）`,
             t0,
           );
         }
@@ -264,31 +274,56 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     }
   }
 
-  // Fetch pending dispatch groups from cloud (needed by L3 & L4)
+  // Q-08: Fetch pending dispatch groups scoped to current doudianShopId via admin.listDoudianDispatchQueue
+  const activeShopId = input.getDoudianShopId?.()?.trim() || input.doudianShopId?.trim() || undefined;
   if (cloudReachable && input.cloud) {
     try {
-      const ov = await input.cloud.invoke<CloudOverviewLite>("admin.overview", {});
-      overviewGroups = (ov?.doudianDispatchGroups ?? []).filter(
-        (g) => (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0,
+      const queueRes = await input.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>(
+        "admin.listDoudianDispatchQueue",
+        {
+          ...(activeShopId ? { doudianShopId: activeShopId } : {}),
+          onlyEligibleNow: false,
+        },
       );
+      if (Array.isArray(queueRes?.groups)) {
+        overviewGroups = queueRes.groups.filter(
+          (g) => (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0,
+        );
+      } else {
+        const ov = await input.cloud.invoke<CloudOverviewLite>("admin.overview", {});
+        overviewGroups = (ov?.doudianDispatchGroups ?? []).filter((g) => {
+          if (activeShopId && g.doudianShopId && g.doudianShopId !== activeShopId) return false;
+          return (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0;
+        });
+      }
     } catch {
-      overviewGroups = [];
+      try {
+        const ov = await input.cloud.invoke<CloudOverviewLite>("admin.overview", {});
+        overviewGroups = (ov?.doudianDispatchGroups ?? []).filter((g) => {
+          if (activeShopId && g.doudianShopId && g.doudianShopId !== activeShopId) return false;
+          return (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0;
+        });
+      } catch {
+        overviewGroups = [];
+      }
     }
   }
 
   // ============================================================================
   // L2 + L3: 抖店登录/滑块风控、地址簿 500 槽位、待发织女 1:1 匹配、退货碰撞
+  // S-12: Keep L2-L4 browser checks active whenever egoDriver is used for dispatch
   // ============================================================================
   let doudianSessionOk = false;
   let addressBook: ParsedDoudianAddressBook | null = null;
   let liveRefundedOrderIds: string[] = [];
+  const runBrowserChecks = effectiveDriver === "ego_cdp" || input.usesBrowserForDispatch !== false;
 
-  if (input.channelDriver === "doudian_openapi") {
+  if (!runBrowserChecks) {
     const t0 = nowFn();
     doudianSessionOk = true;
-    pushItem("doudian_session", "L2", "抖店会话与风控状态", "pass", "当前使用官方 doudian_openapi 驱动，免浏览器登录", t0);
-    pushItem("address_book_capacity", "L3", "抖店地址簿容量与织女匹配", "skipped", "OpenAPI 模式下无需抓取浏览器地址簿", t0);
-    pushItem("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", "skipped", "OpenAPI 模式下由发件波次直调接口核对", t0);
+    pushItem("doudian_session", "L2", "抖店会话与风控状态", "pass", "当前使用官方 doudian_openapi 驱动且发件不依赖浏览器", t0);
+    pushItem("address_book_capacity", "L3", "抖店地址簿容量与织女匹配", "skipped", "纯 OpenAPI 模式下无需抓取浏览器地址簿", t0);
+    pushItem("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", "skipped", "纯 OpenAPI 模式下由发件波次直调接口核对", t0);
   } else {
     const t0 = nowFn();
     let healedBrowserNote = "";
@@ -483,9 +518,20 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
             }
           }
         } catch (err) {
-          pushItem("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", "warn", "售后列表快速抓取失败", t0, {
-            detail: (err instanceof Error ? err.message : String(err)).slice(0, 160),
-          });
+          const msg = err instanceof Error ? err.message : String(err);
+          const isAuthOrRisk = /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+          pushItem(
+            "dispatch_refund_collision",
+            "L3",
+            "待发单退货/售后碰撞核对",
+            isAuthOrRisk ? "fail" : "warn",
+            isAuthOrRisk ? "售后探针触发登录或安全验证" : "售后列表快速抓取失败",
+            t0,
+            {
+              detail: msg.slice(0, 160),
+              ...(isAuthOrRisk ? { hint: "请在 ego lite 处理登录或滑块后再重跑自检。" } : {}),
+            },
+          );
         }
       }
     }
@@ -504,10 +550,10 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       "开屏自动轻量自检跳过页面填单，点「一键自检」可运行全量真单演练",
       t0,
     );
-  } else if (input.channelDriver !== "ego_cdp") {
+  } else if (!runBrowserChecks) {
     const t0 = nowFn();
-    pushItem("online_post_dom_contract", "L4", "在线寄件页 DOM 契约核对", "skipped", "OpenAPI 模式不操作抖店网页 DOM", t0);
-    pushItem("online_post_dry_run", "L4", "真单填单不提交演练", "skipped", "OpenAPI 模式不执行网页填单演练", t0);
+    pushItem("online_post_dom_contract", "L4", "在线寄件页 DOM 契约核对", "skipped", "纯 OpenAPI 模式不操作抖店网页 DOM", t0);
+    pushItem("online_post_dry_run", "L4", "真单填单不提交演练", "skipped", "纯 OpenAPI 模式不执行网页填单演练", t0);
   } else if (!doudianSessionOk) {
     const t0 = nowFn();
     pushItem("online_post_dom_contract", "L4", "在线寄件页 DOM 契约核对", "skipped", "抖店会话未就绪，已跳过 DOM 探测", t0);

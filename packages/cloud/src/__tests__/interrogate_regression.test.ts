@@ -858,7 +858,7 @@ test("Campaign 1 & 4 regression: incremental ledger checkpoint, completedOrderCo
 
   // 1) Incremental ledger reconciliation checkpoint scans only new entries on 2nd run and never poisons checkpoint on mismatch
   await recordWeaverDeposit(h.db, "usr_w_c1", LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0);
-  const rec1 = await reconcileAllWeaverAccounts(h.db, ["usr_w_c1"], { incremental: true, nowUtcMs: T0 + 1000 });
+  const rec1 = await reconcileAllWeaverAccounts(h.db, undefined, { incremental: true, nowUtcMs: T0 + 1000 });
   assert.equal(rec1.ok, true);
   assert.equal(rec1.mode, "full_scan");
   assert.equal(rec1.entriesScanned, 1);
@@ -871,7 +871,7 @@ test("Campaign 1 & 4 regression: incremental ledger checkpoint, completedOrderCo
     weaverShipShareFen: asFen(300),
     nowUtcMs: T0 + 5000,
   });
-  const rec2 = await reconcileAllWeaverAccounts(h.db, ["usr_w_c1"], { incremental: true, nowUtcMs: T0 + 6000 });
+  const rec2 = await reconcileAllWeaverAccounts(h.db, undefined, { incremental: true, nowUtcMs: T0 + 6000 });
   assert.equal(rec2.ok, true);
   assert.equal(rec2.mode, "incremental_checkpoint");
   assert.equal(rec2.entriesScanned, 2); // boundary entry + 1 new entry
@@ -881,7 +881,7 @@ test("Campaign 1 & 4 regression: incremental ledger checkpoint, completedOrderCo
   const accBefore = accList[0];
   assert.ok(accBefore);
   await h.db.put(COLLECTIONS.WEAVER_ACCOUNTS, { ...accBefore!, depositFen: asFen(1), updatedAt: T0 + 7000 });
-  const recMismatch = await reconcileAllWeaverAccounts(h.db, ["usr_w_c1"], { incremental: true, nowUtcMs: T0 + 8000 });
+  const recMismatch = await reconcileAllWeaverAccounts(h.db, undefined, { incremental: true, nowUtcMs: T0 + 8000 });
   assert.equal(recMismatch.ok, false);
   assert.deepEqual(recMismatch.mismatches, ["usr_w_c1"]);
   await h.db.put(COLLECTIONS.WEAVER_ACCOUNTS, accBefore!);
@@ -1027,7 +1027,7 @@ test("Wave-1 P0 regression: logistics-loss 2-phase CAS prevents double wxpay ref
 
   // 4) Incremental ledger checkpoint self-heals computedMap after out-of-order backdated entry
   await recordWeaverDeposit(h.db, "usr_w_p0", LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0 + 5000);
-  const cp1 = await reconcileAllWeaverAccounts(h.db, ["usr_w_p0"], { incremental: true, nowUtcMs: T0 + 6000 });
+  const cp1 = await reconcileAllWeaverAccounts(h.db, undefined, { incremental: true, nowUtcMs: T0 + 6000 });
   assert.equal(cp1.ok, true);
   // Insert backdated entry with timestamp BEFORE checkpoint upToCreatedAt
   await accrueSettledPackage(h.db, {
@@ -1038,7 +1038,7 @@ test("Wave-1 P0 regression: logistics-loss 2-phase CAS prevents double wxpay ref
     weaverShipShareFen: asFen(200),
     nowUtcMs: T0 + 2000,
   });
-  const cp2 = await reconcileAllWeaverAccounts(h.db, ["usr_w_p0"], { incremental: true, nowUtcMs: T0 + 7000 });
+  const cp2 = await reconcileAllWeaverAccounts(h.db, undefined, { incremental: true, nowUtcMs: T0 + 7000 });
   assert.equal(cp2.ok, true);
   const cpDoc = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "ledgerReconcileCheckpoint");
   const savedBal = (cpDoc?.value?.balancesByUser as Record<string, { payable: number; yarn: number }> | undefined)?.["usr_w_p0"];

@@ -5,7 +5,7 @@ import {
 import { resolveDefaultWeaverSendAddress } from "./address.ts";
 import { findWhereChunked, type DbAdapter } from "./db.ts";
 
-const PENDING_ADDR_SYNC_STATES: ReadonlySet<string> = new Set(["pending_sync", "dirty_addr_changed", "cold_evicted"]);
+export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
 
 export interface DoudianAddressTodoItem {
   userId: string;

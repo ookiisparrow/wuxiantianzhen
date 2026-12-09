@@ -1,7 +1,7 @@
 import { verifyPageCompletenessForZeroRefund } from "../../core/autonomy.ts";
 import {
-  aggregateScrapedBills, computeStateDiffOrderSets, deduplicateScrapedLogistics, diffStockWaterlines,
-  evaluateShopSafetySwitches, getCstDateKey,
+  computeStateDiffOrderSets, deduplicateScrapedLogistics, diffStockWaterlines,
+  evaluateShopSafetySwitches, extractPerLineScrapedBills, getCstDateKey,
 } from "../../core/extractors.ts";
 import type {
   CopilotSettings, CopilotStateDiffSnapshot, DoudianAddressTodoItem, OrderFulfillmentCard, PageCompletenessSignals,
@@ -16,6 +16,28 @@ import {
 } from "../runtime.ts";
 
 const ANOMALY_REPORT_BATCH_SIZE = 100;
+const AFTERSALE_QUERY_BATCH_SIZE = 20;
+const CLOSED_REFUND_COMMIT_BATCH_SIZE = 500;
+const FLAG_SYNC_BATCH_SIZE = 20;
+
+export type CopilotAftersaleRow = ScrapedAftersaleDomRow & { stage?: "pending_review" | "confirmed" };
+type CopilotOrderRow = ScrapedOrderDomRow & { parentExternalOrderId?: string };
+
+const CONFIRMED_STAGE_STATUS_RE =
+  /(待平台处理|待平台介入|平台介入中|客服介入中|仲裁中|待买家退货|待买家寄回|等待买家退货|退货中|待退货|待收货|待商家收货|等待商家收货|换货中|补发中|退款中)/;
+
+function resolveAftersaleStage(row: CopilotAftersaleRow): "pending_review" | "confirmed" {
+  if (row.stage === "pending_review" || row.stage === "confirmed") return row.stage;
+  if (row.refundStatus === "refunded") return "confirmed";
+  if (CONFIRMED_STAGE_STATUS_RE.test(String(row.rawStatusText ?? ""))) return "confirmed";
+  return "pending_review";
+}
+
+function chunkList<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
 
 export async function syncAddressTodoExceptions(todos: readonly DoudianAddressTodoItem[]): Promise<void> {
   await ensureHydrated();
@@ -122,35 +144,41 @@ export async function refreshLiveRefundsAndFlagMakingAlerts(
   settings: CopilotSettings,
   opts?: { avoidTabId?: number },
 ): Promise<{
-  rows: ScrapedAftersaleDomRow[];
+  rows: CopilotAftersaleRow[];
+  closedOrderIds: string[];
   completeness: PageCompletenessSignals;
   completeGuard: ReturnType<typeof verifyPageCompletenessForZeroRefund>;
 }> {
   await ensureHydrated();
   const state = getLiveState();
   const tabId = await openCleanPage("aftersale_list", undefined, { background: true, avoidTabId: opts?.avoidTabId });
-  const res = await sendTabCommandToId<{ rows: ScrapedAftersaleDomRow[]; completeness: PageCompletenessSignals }>(tabId, {
+  const res = await sendTabCommandToId<{ rows: CopilotAftersaleRow[]; closedOrderIds?: string[]; completeness: PageCompletenessSignals }>(tabId, {
     type: "P0_SCRAPE_AFTERSALES_DOM", payload: { maxPages: 15, lookbackDays: 21 },
   });
 
-  const completeGuard = verifyPageCompletenessForZeroRefund(res.rows.length, res.completeness);
+  const rows: CopilotAftersaleRow[] = (res.rows ?? []).map((r) => ({ ...r, stage: resolveAftersaleStage(r) }));
+  const activeSet = new Set(rows.map((r) => r.externalOrderId));
+  const closedOrderIds = [...new Set((res.closedOrderIds ?? []).map((s) => s.trim()).filter((id) => id && !activeSet.has(id)))];
+
+  const completeGuard = verifyPageCompletenessForZeroRefund(rows.length, res.completeness);
   if (completeGuard.canCommit) {
-    state.liveRefundedOrderIds = [...new Set(res.rows.map((r) => r.externalOrderId))];
+    state.liveRefundedOrderIds = [...activeSet];
     state.lastRefundCheckAt = Date.now();
     await persistAutopilotState();
   }
 
-  await flagMakingRefundAlerts(settings, res.rows, 50);
-  return { rows: res.rows, completeness: res.completeness, completeGuard };
+  await flagMakingRefundAlerts(settings, rows, 50);
+  return { rows, closedOrderIds, completeness: res.completeness, completeGuard };
 }
 
-/** Fast targeted aftersale lookup for specific order IDs (used on missing-order attribution & pre-submit verify). */
+/** Fast targeted aftersale lookup for specific order IDs (chunked <= 20 per Doudian search box cap). */
 export async function queryAftersalesForOrdersAndFlagMakingAlerts(
   settings: CopilotSettings,
   orderIds: readonly string[],
   opts?: { avoidTabId?: number; syncToBackend?: boolean },
 ): Promise<{
-  rows: ScrapedAftersaleDomRow[];
+  rows: CopilotAftersaleRow[];
+  closedOrderIds: string[];
   completeness: PageCompletenessSignals;
   completeGuard: ReturnType<typeof verifyPageCompletenessForZeroRefund>;
 }> {
@@ -160,58 +188,162 @@ export async function queryAftersalesForOrdersAndFlagMakingAlerts(
     const emptySignals: PageCompletenessSignals = {
       tableHeaderPresent: true, explicitEmptyStateVisible: true, blockingAlerts: [], hasNextPageButton: false, pagesScraped: 0,
     };
-    return { rows: [], completeness: emptySignals, completeGuard: { canCommit: true, confirmZeroRefundsToday: true } };
+    return { rows: [], closedOrderIds: [], completeness: emptySignals, completeGuard: { canCommit: true, confirmZeroRefundsToday: true } };
   }
 
   const state = getLiveState();
   const tabId = await openCleanPage("aftersale_list", undefined, { background: true, avoidTabId: opts?.avoidTabId });
-  const idSet = new Set(cleanIds);
 
-  const runTargetedAftersaleQuery = async (): Promise<{ rows: ScrapedAftersaleDomRow[]; completeness: PageCompletenessSignals }> => {
+  const runBatchQuery = async (batchIds: string[]): Promise<{
+    rows: CopilotAftersaleRow[];
+    closedOrderIds: string[];
+    completeness: PageCompletenessSignals;
+  }> => {
+    const batchIdSet = new Set(batchIds);
+    const filterRows = (rawRows: readonly CopilotAftersaleRow[] | undefined) =>
+      (rawRows ?? [])
+        .filter((r) => batchIdSet.has(r.externalOrderId))
+        .map((r) => ({ ...r, stage: resolveAftersaleStage(r) }));
+    const filterClosed = (rawClosed: readonly string[] | undefined, activeRows: readonly CopilotAftersaleRow[]) => {
+      const activeSet = new Set(activeRows.map((r) => r.externalOrderId));
+      return [...new Set((rawClosed ?? []).map((s) => s.trim()).filter((id) => batchIdSet.has(id) && !activeSet.has(id)))];
+    };
     try {
-      const qRes = await sendTabCommandToId<{ rows?: ScrapedAftersaleDomRow[]; queried?: boolean; completeness?: PageCompletenessSignals }>(tabId, {
+      const qRes = await sendTabCommandToId<{
+        rows?: CopilotAftersaleRow[];
+        closedOrderIds?: string[];
+        queried?: boolean;
+        completeness?: PageCompletenessSignals;
+      }>(tabId, {
         type: "P0_QUERY_AFTERSALES_BY_ORDERS",
-        payload: { orderIds: cleanIds },
+        payload: { orderIds: batchIds },
       });
       if (qRes && qRes.queried && qRes.completeness) {
-        return { rows: (qRes.rows ?? []).filter((r) => idSet.has(r.externalOrderId)), completeness: qRes.completeness };
+        const matched = filterRows(qRes.rows);
+        return { rows: matched, closedOrderIds: filterClosed(qRes.closedOrderIds, matched), completeness: qRes.completeness };
       }
-      const fb = await sendTabCommandToId<{ rows: ScrapedAftersaleDomRow[]; completeness: PageCompletenessSignals }>(tabId, {
+      const fb = await sendTabCommandToId<{ rows: CopilotAftersaleRow[]; closedOrderIds?: string[]; completeness: PageCompletenessSignals }>(tabId, {
         type: "P0_SCRAPE_AFTERSALES_DOM", payload: { maxPages: 2, lookbackDays: 21 },
       });
-      return { rows: (fb.rows ?? []).filter((r) => idSet.has(r.externalOrderId)), completeness: fb.completeness };
+      const matched = filterRows(fb.rows);
+      return { rows: matched, closedOrderIds: filterClosed(fb.closedOrderIds, matched), completeness: fb.completeness };
     } catch (err) {
       if (await handleAuthErrorIfDetected(err)) throw err;
-      const fb = await sendTabCommandToId<{ rows: ScrapedAftersaleDomRow[]; completeness: PageCompletenessSignals }>(tabId, {
+      const fb = await sendTabCommandToId<{ rows: CopilotAftersaleRow[]; closedOrderIds?: string[]; completeness: PageCompletenessSignals }>(tabId, {
         type: "P0_SCRAPE_AFTERSALES_DOM", payload: { maxPages: 2, lookbackDays: 21 },
       });
-      return { rows: (fb.rows ?? []).filter((r) => idSet.has(r.externalOrderId)), completeness: fb.completeness };
+      const matched = filterRows(fb.rows);
+      return { rows: matched, closedOrderIds: filterClosed(fb.closedOrderIds, matched), completeness: fb.completeness };
     }
   };
 
-  let { rows, completeness } = await runTargetedAftersaleQuery();
-  let completeGuard = verifyPageCompletenessForZeroRefund(rows.length, completeness);
-  if (!completeGuard.canCommit && completeness.blockingAlerts.length === 0 && !completeness.tableHeaderPresent && !completeness.explicitEmptyStateVisible) {
-    if (await hydrateBackgroundPageOnce(tabId, "aftersale_list")) {
-      ({ rows, completeness } = await runTargetedAftersaleQuery());
-      completeGuard = verifyPageCompletenessForZeroRefund(rows.length, completeness);
+  const batches = chunkList(cleanIds, AFTERSALE_QUERY_BATCH_SIZE);
+  const rowByOrderId = new Map<string, CopilotAftersaleRow>();
+  const closedSet = new Set<string>();
+  let hydratedOnce = false;
+  let mergedCompleteness: PageCompletenessSignals = {
+    tableHeaderPresent: false,
+    explicitEmptyStateVisible: false,
+    blockingAlerts: [],
+    hasNextPageButton: false,
+    pagesScraped: 0,
+    truncatedByMaxPages: false,
+  };
+  let failedGuard: ReturnType<typeof verifyPageCompletenessForZeroRefund> | null = null;
+
+  for (const batchIds of batches) {
+    if (state.stopRequested) break;
+    let batchRes = await runBatchQuery(batchIds);
+    let batchGuard = verifyPageCompletenessForZeroRefund(batchRes.rows.length, batchRes.completeness);
+    if (
+      !batchGuard.canCommit &&
+      !hydratedOnce &&
+      batchRes.completeness.blockingAlerts.length === 0 &&
+      !batchRes.completeness.tableHeaderPresent &&
+      !batchRes.completeness.explicitEmptyStateVisible
+    ) {
+      hydratedOnce = true;
+      if (await hydrateBackgroundPageOnce(tabId, "aftersale_list")) {
+        batchRes = await runBatchQuery(batchIds);
+        batchGuard = verifyPageCompletenessForZeroRefund(batchRes.rows.length, batchRes.completeness);
+      }
+    }
+
+    mergedCompleteness = {
+      tableHeaderPresent: mergedCompleteness.tableHeaderPresent || batchRes.completeness.tableHeaderPresent,
+      explicitEmptyStateVisible: mergedCompleteness.explicitEmptyStateVisible || batchRes.completeness.explicitEmptyStateVisible,
+      blockingAlerts: [...new Set([...mergedCompleteness.blockingAlerts, ...batchRes.completeness.blockingAlerts])],
+      hasNextPageButton: mergedCompleteness.hasNextPageButton || batchRes.completeness.hasNextPageButton,
+      pagesScraped: (mergedCompleteness.pagesScraped ?? 0) + (batchRes.completeness.pagesScraped ?? 1),
+      truncatedByMaxPages: Boolean(mergedCompleteness.truncatedByMaxPages || batchRes.completeness.truncatedByMaxPages),
+      ...((mergedCompleteness.skippedClosedCount ?? 0) + (batchRes.completeness.skippedClosedCount ?? 0) > 0
+        ? { skippedClosedCount: (mergedCompleteness.skippedClosedCount ?? 0) + (batchRes.completeness.skippedClosedCount ?? 0) }
+        : {}),
+      ...((mergedCompleteness.unrecognizedStatusCount ?? 0) + (batchRes.completeness.unrecognizedStatusCount ?? 0) > 0
+        ? { unrecognizedStatusCount: (mergedCompleteness.unrecognizedStatusCount ?? 0) + (batchRes.completeness.unrecognizedStatusCount ?? 0) }
+        : {}),
+    };
+
+    for (const r of batchRes.rows) {
+      const prev = rowByOrderId.get(r.externalOrderId);
+      if (
+        !prev ||
+        (prev.refundStatus !== "refunded" && r.refundStatus === "refunded") ||
+        (resolveAftersaleStage(prev) !== "confirmed" && resolveAftersaleStage(r) === "confirmed")
+      ) {
+        rowByOrderId.set(r.externalOrderId, r);
+      }
+    }
+    for (const cid of batchRes.closedOrderIds) closedSet.add(cid);
+
+    if (!batchGuard.canCommit) {
+      failedGuard = batchGuard;
+      break;
     }
   }
-  if (completeGuard.canCommit && rows.length > 0) {
-    state.liveRefundedOrderIds = [...new Set([...state.liveRefundedOrderIds, ...rows.map((r) => r.externalOrderId)])];
+
+  const rows = [...rowByOrderId.values()];
+  const closedOrderIds = [...closedSet].filter((id) => !rowByOrderId.has(id));
+  const completeGuard = failedGuard ?? verifyPageCompletenessForZeroRefund(rows.length, mergedCompleteness);
+
+  if (completeGuard.canCommit && (rows.length > 0 || closedOrderIds.length > 0)) {
+    const closedLookup = new Set(closedOrderIds);
+    state.liveRefundedOrderIds = [
+      ...new Set([
+        ...state.liveRefundedOrderIds.filter((id) => !closedLookup.has(id)),
+        ...rows.map((r) => r.externalOrderId),
+      ]),
+    ];
     state.lastRefundCheckAt = Date.now();
     await persistAutopilotState();
-    await flagMakingRefundAlerts(settings, rows, rows.length);
+    if (rows.length > 0) await flagMakingRefundAlerts(settings, rows, rows.length);
     if (opts?.syncToBackend) {
+      const closedChunks = chunkList(closedOrderIds, CLOSED_REFUND_COMMIT_BATCH_SIZE);
+      const firstClosedChunk = closedChunks[0] ?? [];
       await callCloud(settings, "admin.commitDouyinCsv", {
         orderRows: [],
-        refundRows: rows.map((r) => ({ externalOrderId: r.externalOrderId, refundStatus: r.refundStatus, reason: r.reason || r.rawStatusText })),
-        confirmZeroRefundsToday: false,
+        refundRows: rows.map((r) => ({
+          externalOrderId: r.externalOrderId,
+          refundStatus: r.refundStatus,
+          stage: resolveAftersaleStage(r),
+          reason: r.reason || r.rawStatusText,
+        })),
+        ...(firstClosedChunk.length > 0 ? { closedRefundExternalIds: firstClosedChunk } : {}),
+        confirmZeroRefundsToday: rows.length === 0,
         doudianShopId: settings.doudianShopId,
       }).catch((err) => appendLog("warn", "L0", `按需回写退单到后台失败：${err instanceof Error ? err.message : String(err)}`));
+      for (const extraChunk of closedChunks.slice(1)) {
+        await callCloud(settings, "admin.commitDouyinCsv", {
+          orderRows: [],
+          refundRows: [],
+          closedRefundExternalIds: extraChunk,
+          confirmZeroRefundsToday: true,
+          doudianShopId: settings.doudianShopId,
+        }).catch((err) => appendLog("warn", "L0", `按需回写撤单解冻失败：${err instanceof Error ? err.message : String(err)}`));
+      }
     }
   }
-  return { rows, completeness, completeGuard };
+  return { rows, closedOrderIds, completeness: mergedCompleteness, completeGuard };
 }
 
 /**
@@ -230,7 +362,7 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
 
     // 2. Stay parked on `online_post` -> scrape `待寄件` (无售后或售后关闭) in one pass
     const tabId = await openCleanPage("online_post", undefined, { background: true });
-    let pendingRes = await sendTabCommandToId<{ rows: ScrapedOrderDomRow[]; warnings: string[]; completeness: PageCompletenessSignals }>(tabId, {
+    let pendingRes = await sendTabCommandToId<{ rows: CopilotOrderRow[]; warnings: string[]; completeness: PageCompletenessSignals }>(tabId, {
       type: "P0_SCRAPE_ONLINE_POST_PENDING", payload: { maxPages: 3 },
     });
     // Doudian's Garfish micro-frontend defers mounting the `online-post` table when created in a hidden tab.
@@ -240,7 +372,7 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
     if (isUnhydratedOnlinePost(pendingRes) && !state.stopRequested) {
       const hydrated = await hydrateBackgroundOnlinePostOnce(tabId);
       if (hydrated && !state.stopRequested) {
-        pendingRes = await sendTabCommandToId<{ rows: ScrapedOrderDomRow[]; warnings: string[]; completeness: PageCompletenessSignals }>(tabId, {
+        pendingRes = await sendTabCommandToId<{ rows: CopilotOrderRow[]; warnings: string[]; completeness: PageCompletenessSignals }>(tabId, {
           type: "P0_SCRAPE_ONLINE_POST_PENDING", payload: { maxPages: 3 },
         });
       }
@@ -259,18 +391,28 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
       return { ok: false, summary: msg };
     }
 
+    await syncTruncationException(
+      "system:online_post_truncated",
+      pendingRes.completeness.truncatedByMaxPages,
+      "待寄件超过单页自动翻页上限，已跳过消失单推断",
+      `待寄件已读 ${pendingRes.completeness.pagesScraped ?? 3} 页仍有后续页，已安全跳过消失单反查以防误判退单。`,
+      "online_post",
+    );
+
     const rawDiff = computeStateDiffOrderSets(
       pendingRes.rows.map((r) => r.externalOrderId),
       snap.knownActiveExternalOrderIds,
     );
     const newOrderIds = rawDiff.newOrderIds;
-    // Ignore non-numeric synthetic smoke IDs (e.g. DY_SMOKE_*) so they never poison Doudian's numeric order search box.
-    const vanishedOrderIds = rawDiff.vanishedOrderIds.filter((id) => /^\d{15,22}$/.test(id));
+    const isDoudianNumericOrderId = (id: string): boolean => /^\d{15,22}$/.test(id);
+    const vanishedOrderIds = pendingRes.completeness.truncatedByMaxPages
+      ? []
+      : rawDiff.vanishedOrderIds.filter(isDoudianNumericOrderId);
     const newOrderSet = new Set(newOrderIds);
     const newOrderRows = pendingRes.rows.filter((r) => newOrderSet.has(r.externalOrderId));
 
-    // 3. Reconcile vanished orders ONLY when non-empty (first check same-page 已寄件, then targeted aftersale batch query)
-    const refundRows: ScrapedAftersaleDomRow[] = [];
+    const refundRows: CopilotAftersaleRow[] = [];
+    const closedRefundExternalIdSet = new Set<string>();
     let shippedRecovered = 0;
     let workerLeftOnlinePost = false;
     if (vanishedOrderIds.length > 0 && !state.stopRequested) {
@@ -306,24 +448,42 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
           return { ok: false, summary: afRes.completeGuard.blockReason ?? "售后页未就绪" };
         }
         refundRows.push(...afRes.rows);
+        for (const cid of afRes.closedOrderIds) closedRefundExternalIdSet.add(cid);
       }
     }
 
-    // 4. Commit new orders & detected refunds immediately (with 2h region-protected auto-dispatch & <30m weaver refund choice)
+    const activeRefundIdSet = new Set(refundRows.map((r) => r.externalOrderId));
+    const closedRefundExternalIds = [...closedRefundExternalIdSet].filter((id) => !activeRefundIdSet.has(id));
+
+    // 4. Commit new orders, detected refunds (with stage), and withdrawn/closed aftersales (chunked <= 500)
     let createdCount = 0;
     let autoDispatchedCount = 0;
     let blockedRefundCount = 0;
-    if ((newOrderRows.length > 0 || refundRows.length > 0) && !state.stopRequested) {
+    if ((newOrderRows.length > 0 || refundRows.length > 0 || closedRefundExternalIds.length > 0) && !state.stopRequested) {
+      const closedChunks = chunkList(closedRefundExternalIds, CLOSED_REFUND_COMMIT_BATCH_SIZE);
+      const firstClosedChunk = closedChunks[0] ?? [];
       const payload = {
         orderRows: newOrderRows.map((r) => ({
-          externalOrderId: r.externalOrderId, skuCode: r.skuCode, qty: r.qty, paidFen: r.paidFen,
+          externalOrderId: r.externalOrderId,
+          ...(r.parentExternalOrderId ? { parentExternalOrderId: r.parentExternalOrderId } : {}),
+          skuCode: r.skuCode, qty: r.qty, paidFen: r.paidFen,
           province: r.province, city: r.city, maskedName: r.maskedName, maskedPhone: r.maskedPhone,
           ...(r.promisedShipDeadlineAt ? { promisedShipDeadlineAt: r.promisedShipDeadlineAt } : {}),
           ...(r.doudianRiskTags?.length ? { doudianRiskTags: r.doudianRiskTags } : {}),
           ...(r.buyerNote ? { buyerNote: r.buyerNote } : {}),
           doudianShopId: settings.doudianShopId,
         })),
-        ...(refundRows.length > 0 ? { refundRows: refundRows.map((r) => ({ externalOrderId: r.externalOrderId, refundStatus: r.refundStatus, reason: r.reason || r.rawStatusText })) } : {}),
+        ...(refundRows.length > 0
+          ? {
+              refundRows: refundRows.map((r) => ({
+                externalOrderId: r.externalOrderId,
+                refundStatus: r.refundStatus,
+                stage: resolveAftersaleStage(r),
+                reason: r.reason || r.rawStatusText,
+              })),
+            }
+          : {}),
+        ...(firstClosedChunk.length > 0 ? { closedRefundExternalIds: firstClosedChunk } : {}),
         confirmZeroRefundsToday: refundRows.length === 0,
         enableEarlyMakeRefundChoice: true,
         autoDispatchNow: true,
@@ -338,6 +498,15 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
         });
       } else {
         const commit = await callCloud<any>(settings, "admin.commitDouyinCsv", payload);
+        for (const extraChunk of closedChunks.slice(1)) {
+          await callCloud(settings, "admin.commitDouyinCsv", {
+            orderRows: [],
+            refundRows: [],
+            closedRefundExternalIds: extraChunk,
+            confirmZeroRefundsToday: true,
+            doudianShopId: settings.doudianShopId,
+          });
+        }
         await removeException("system:order_preview_blocked");
         await removeException("system:aftersale_incomplete");
         createdCount = Number(commit.createdPackages ?? 0);
@@ -386,6 +555,24 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
           type: "P0_CANCEL_UNPICKED_WAYBILL", payload: { externalOrderId: extId, trackingNo: cancelItem.trackingNo },
         }).catch((err) => ({ cancelled: false, reason: err instanceof Error ? err.message : String(err) }));
         await appendLog(cRes.cancelled ? "ok" : "warn", "L0", `未揽退单自动取消 ${extId}：${cRes.reason}`);
+        const cancelOutcome: "cancelled" | "already_picked_up" | null = cRes.cancelled
+          ? "cancelled"
+          : /已扫描揽收|已揽收|运输中|派送中|已签收/.test(cRes.reason)
+            ? "already_picked_up"
+            : null;
+        if (cancelOutcome) {
+          try {
+            await callCloud(settings, "admin.confirmDouyinPickupCancelled", {
+              packageId: cancelItem.packageId,
+              trackingNo: cancelItem.trackingNo,
+              outcome: cancelOutcome,
+              reason: cRes.reason,
+            });
+          } catch (err) {
+            if (await handleAuthErrorIfDetected(err)) throw err;
+            await appendLog("warn", "L0", `回写未揽撤件结果失败 ${cancelItem.packageId}：${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
       }
 
       if (settings.enableZeroHumanAutoReship && settings.autopilotMode === "full_auto") {
@@ -393,8 +580,27 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
           if (state.stopRequested) break;
           const extId = task.externalOrderIds[0];
           if (!extId) continue;
+
+          let afRes: Awaited<ReturnType<typeof queryAftersalesForOrdersAndFlagMakingAlerts>>;
+          try {
+            afRes = await queryAftersalesForOrdersAndFlagMakingAlerts(settings, [extId], { avoidTabId: opTab, syncToBackend: true });
+          } catch (err) {
+            if (await handleAuthErrorIfDetected(err)) throw err;
+            await appendLog("warn", "L0", `爽约换发前售后核验失败 ${task.doudianAddressAlias}（${extId}），Fail-Closed 跳过换发：${err instanceof Error ? err.message : String(err)}`);
+            continue;
+          }
+          if (!afRes.completeGuard.canCommit) {
+            await appendLog("warn", "L0", `爽约换发前售后扫描不完整 ${task.doudianAddressAlias}（${extId}），Fail-Closed 跳过换发：${afRes.completeGuard.blockReason ?? "页面未完整加载"}`);
+            continue;
+          }
+          const activeAfSet = new Set([...state.liveRefundedOrderIds, ...afRes.rows.map((r) => r.externalOrderId)]);
+          if (activeAfSet.has(extId)) {
+            await appendLog("warn", "L0", `⛔ 拦截爽约自动换发 ${task.doudianAddressAlias}：订单 ${extId} 已存在售后/退款记录`);
+            continue;
+          }
+
           type ReshipCmdResult = {
-            reshipped: boolean; reason: string; newTrackingNo?: string; newCarrierCode?: string;
+            reshipped: boolean; waybillPending?: boolean; reason: string; newTrackingNo?: string; newCarrierCode?: string;
             courierName?: string; courierPhone?: string; stationPhone?: string;
           };
           const rRes: ReshipCmdResult = await sendTabCommandToId<ReshipCmdResult>(opTab, {
@@ -416,16 +622,26 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
             },
           }).catch((err): ReshipCmdResult => ({ reshipped: false, reason: err instanceof Error ? err.message : String(err) }));
 
-          if (rRes.reshipped && rRes.newTrackingNo) {
+          if (rRes.reshipped) {
             reshippedCount++;
+            const hasRealTracking = Boolean(rRes.newTrackingNo?.trim());
+            const effectiveTrackingNo = hasRealTracking
+              ? rRes.newTrackingNo!.trim()
+              : `PENDING_RESHIP_${extId.slice(-10)}`;
             const rec = await callCloud<{ carrierAutoBlocked?: string }>(settings, "admin.recordAutoReship", {
-              packageId: task.packageId, failedCarrierCode: task.failedCarrierCode,
-              newTrackingNo: rRes.newTrackingNo, newCarrierCode: rRes.newCarrierCode,
-              courierName: rRes.courierName, courierPhone: rRes.courierPhone, stationPhone: rRes.stationPhone,
+              packageId: task.packageId,
+              failedCarrierCode: task.failedCarrierCode,
+              newTrackingNo: effectiveTrackingNo,
+              newCarrierCode: rRes.newCarrierCode,
+              courierName: rRes.courierName,
+              courierPhone: rRes.courierPhone,
+              stationPhone: rRes.stationPhone,
             });
             await appendLog(
               "ok", "L0",
-              `爽约自动换发成功 ${task.doudianAddressAlias}：${rRes.newCarrierCode ?? ""} ${rRes.newTrackingNo}${rec.carrierAutoBlocked ? `（已自动拉黑 ${rec.carrierAutoBlocked}）` : ""}`,
+              hasRealTracking
+                ? `爽约自动换发成功 ${task.doudianAddressAlias}：${rRes.newCarrierCode ?? ""} ${effectiveTrackingNo}${rec.carrierAutoBlocked ? `（已自动拉黑 ${rec.carrierAutoBlocked}）` : ""}`
+                : `爽约自动换发已提交（运单号延迟分配中，已登记占位 ${effectiveTrackingNo} 防下周期重复取消）${task.doudianAddressAlias}${rec.carrierAutoBlocked ? `（已自动拉黑 ${rec.carrierAutoBlocked}）` : ""}`,
             );
           } else {
             await appendLog("warn", "L0", `爽约自动换发未完成 ${task.doudianAddressAlias}：${rRes.reason}`);
@@ -446,14 +662,41 @@ export function runAutoOrderSync(): Promise<{ ok: boolean; summary: string; shou
       }
       for (const [color, items] of byColor.entries()) {
         if (state.stopRequested) break;
-        const ids = items.flatMap((i) => i.externalOrderIds);
-        const fRes = await sendTabCommandToId<{ applied: boolean; count: number }>(opTab, {
-          type: "P1_APPLY_INTERNAL_FLAGS", payload: { orderIds: ids, flagColor: color },
-        }).catch(() => ({ applied: false, count: 0 }));
-        if (fRes.applied && fRes.count > 0) {
-          await callCloud(settings, "admin.recordSyncedDoudianFlags", {
-            items: items.map((i) => ({ packageId: i.packageId, flagColor: color })),
-          }).catch(() => {});
+        // Group items into batches whose flattened orderIds fit Doudian's 20-order query cap
+        const itemBatches: Array<Array<{ packageId: string; externalOrderIds: string[] }>> = [];
+        let curBatch: Array<{ packageId: string; externalOrderIds: string[] }> = [];
+        let curOrderCount = 0;
+        for (const item of items) {
+          const itemLen = item.externalOrderIds.length;
+          if (curBatch.length > 0 && curOrderCount + itemLen > FLAG_SYNC_BATCH_SIZE) {
+            itemBatches.push(curBatch);
+            curBatch = [];
+            curOrderCount = 0;
+          }
+          curBatch.push(item);
+          curOrderCount += itemLen;
+        }
+        if (curBatch.length > 0) itemBatches.push(curBatch);
+
+        for (const batchItems of itemBatches) {
+          if (state.stopRequested) break;
+          const batchOrderIds = [...new Set(batchItems.flatMap((i) => i.externalOrderIds))];
+          const fRes = await sendTabCommandToId<{ applied: boolean; count: number; matchedOrderIds?: string[] }>(opTab, {
+            type: "P1_APPLY_INTERNAL_FLAGS", payload: { orderIds: batchOrderIds, flagColor: color },
+          }).catch(() => ({ applied: false, count: 0, matchedOrderIds: undefined }));
+          if (!fRes.applied || fRes.count <= 0) continue;
+
+          const matchedItems = Array.isArray(fRes.matchedOrderIds)
+            ? (() => {
+                const matchedSet = new Set(fRes.matchedOrderIds);
+                return batchItems.filter((item) => item.externalOrderIds.length > 0 && item.externalOrderIds.every((id) => matchedSet.has(id)));
+              })()
+            : (fRes.count >= batchOrderIds.length ? batchItems : []);
+          if (matchedItems.length > 0) {
+            await callCloud(settings, "admin.recordSyncedDoudianFlags", {
+              items: matchedItems.map((i) => ({ packageId: i.packageId, flagColor: color })),
+            }).catch(() => {});
+          }
         }
       }
     }
@@ -528,10 +771,8 @@ export function runAutoReconcile(includeBills = true): Promise<{ ok: boolean; su
         anomText = `异常 ${anomalies.length} 单（新建工单 ${totalTickets}）`;
       }
       parcelText = `同步 ${deduped.rows.length} 包（实揽 ${logRes.shippedUpdated}、签收 ${logRes.signedUpdated}，${anomText}）`;
-      await saveDailyProgress({ reconcileDateKey: getCstDateKey(), parcelsAt: Date.now(), parcelsSummary: parcelText });
+      await saveDailyProgress({ parcelsAt: Date.now(), parcelsSummary: parcelText });
       await appendLog("ok", "L0", `自动包裹收尾：${parcelText}`);
-    } else if (!state.stopRequested) {
-      await saveDailyProgress({ reconcileDateKey: getCstDateKey() });
     }
 
     let billText = "";
@@ -553,23 +794,27 @@ export function runAutoReconcile(includeBills = true): Promise<{ ok: boolean; su
         `已读 ${billScraped.completeness?.pagesScraped ?? 10} 页，为防止两笔运费漏拼，请改用底部账单 .xlsx 上传。`, "shipping_bill",
       );
 
-      const agg = aggregateScrapedBills(billScraped.rows);
-      if (agg.errors.length > 0) {
+      const perLine = extractPerLineScrapedBills(billScraped.rows);
+      const billErrors = [...perLine.errors];
+      if (billErrors.length > 0) {
         await upsertException({
           id: "system:bill_aggregate_error", kind: "system_error", severity: "warn",
-          title: "运费账单聚合存在异常行（已拦停回填）", detail: agg.errors.slice(0, 3).join("；"), targetPageKind: "shipping_bill",
+          title: "运费账单存在异常行（已拦停回填）", detail: billErrors.slice(0, 3).join("；"), targetPageKind: "shipping_bill",
         });
-        await appendLog("warn", "L0", `账单聚合拦停：${agg.errors[0]}`);
-      } else if (agg.bills.length > 0) {
+        await appendLog("warn", "L0", `账单回填拦停：${billErrors[0]}`);
+      } else if (perLine.bills.length > 0) {
         await removeException("system:bill_aggregate_error");
         const bRes = await callCloud<{ updatedCount: number }>(settings, "admin.reconcileDouyinShippingBills", {
-          bills: agg.bills.map((b) => ({ trackingNo: b.trackingNo, totalCostFen: b.totalCostFen })),
+          bills: perLine.bills.map((b) => ({ trackingNo: b.trackingNo, totalCostFen: b.totalCostFen, billKey: b.billKey })),
         });
-        const yuan = (agg.bills.reduce((s, b) => s + b.totalCostFen, 0) / 100).toFixed(2);
-        billText = `；运费对账 ${agg.bills.length} 笔（¥${yuan}，命中 ${bRes.updatedCount}）`;
-        await saveDailyProgress({ billsAt: Date.now(), billsSummary: `对账 ${agg.bills.length} 笔（¥${yuan}）` });
-        await appendLog("ok", "L0", `自动账单对账完成：${agg.bills.length} 笔 ¥${yuan}`);
+        const yuan = (perLine.bills.reduce((s, b) => s + b.totalCostFen, 0) / 100).toFixed(2);
+        billText = `；运费对账 ${perLine.bills.length} 笔（¥${yuan}，命中 ${bRes.updatedCount}）`;
+        await saveDailyProgress({ billsAt: Date.now(), billsSummary: `对账 ${perLine.bills.length} 笔（¥${yuan}）` });
+        await appendLog("ok", "L0", `自动账单对账完成：${perLine.bills.length} 笔 ¥${yuan}`);
       }
+    }
+    if (!state.stopRequested) {
+      await saveDailyProgress({ reconcileDateKey: getCstDateKey() });
     }
     return { ok: true, summary: parcelText + billText };
   });

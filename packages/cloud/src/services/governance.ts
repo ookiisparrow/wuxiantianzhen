@@ -10,7 +10,7 @@ import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../kit/alerts.ts"
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
 import { mergeSystemConfig, readConfigValue } from "../kit/config.ts";
-import { getManyByIds, type DbAdapter } from "../kit/db.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import {
   newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId,
@@ -72,7 +72,7 @@ export async function submitTicket(
   db: DbAdapter,
   params: {
     userId: string; role: "buyer" | "weaver"; type: TicketDoc["type"];
-    relatedId?: string; content: string; photoFileIds?: string[]; nowUtcMs?: number;
+    relatedId?: string; content: string; photoFileIds?: string[]; voiceFileId?: string; nowUtcMs?: number;
   },
 ): Promise<TicketDoc> {
   const now = params.nowUtcMs ?? Date.now();
@@ -81,12 +81,13 @@ export async function submitTicket(
   if (content.length > MAX_TICKET_CONTENT_LEN) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `工单反馈内容不得超过 ${MAX_TICKET_CONTENT_LEN} 字`);
   const photos = Array.isArray(params.photoFileIds) ? params.photoFileIds.map((p) => String(p ?? "").trim()).filter(Boolean) : [];
   if (photos.length > MAX_TICKET_PHOTOS) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `工单凭证图片不得超过 ${MAX_TICKET_PHOTOS} 张`);
+  const voiceFileId = typeof params.voiceFileId === "string" && params.voiceFileId.trim() ? params.voiceFileId.trim() : undefined;
 
   const doc: TicketDoc = {
     _id: newTicketId(), userId: params.userId, role: params.role,
     type: VALID_TICKET_TYPES.has(params.type) ? params.type : "other",
     relatedId: params.relatedId ? String(params.relatedId).trim() : undefined,
-    content, photoFileIds: photos, status: "open", version: 1, createdAt: now, updatedAt: now,
+    content, photoFileIds: photos, ...(voiceFileId ? { voiceFileId } : {}), status: "open", version: 1, createdAt: now, updatedAt: now,
   };
   await db.insert(COLLECTIONS.TICKETS, doc);
   return doc;
@@ -183,8 +184,8 @@ export async function adminManageWeaverStatus(
     let nextTimeouts = u.consecutiveTimeouts;
     if (params.clearPenaltyPause) {
       nextPenaltyPause = undefined;
+      nextPauseUntil = undefined;
       nextTimeouts = 0;
-      if (nextPauseUntil !== undefined && nextPauseUntil > now && u.consecutiveTimeouts >= 3) nextPauseUntil = undefined;
     } else if (penaltyPauseUntil !== undefined) {
       nextPenaltyPause = penaltyPauseUntil > now ? penaltyPauseUntil : undefined;
     }
@@ -364,35 +365,72 @@ export async function sweepRestockWatchNotifications(
 ): Promise<{ checkedCount: number; notifiedCount: number; skippedNoCapacityCount: number; failedCount: number }> {
   const now = params.now ?? Date.now();
   const cleanSku = optionalString(params.skuCode, "skuCode");
-  const watches = await db.findWhere<NotificationDoc>(
-    COLLECTIONS.NOTIFICATIONS,
-    { channel: "restock_watch", status: "watching", ...(cleanSku ? { skuCode: cleanSku } : {}) },
-    undefined,
-    { orderBy: { field: "createdAt", direction: "asc" }, limit: clampLimit(params.limit) },
-  );
-  if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
+  const maxWatches = clampLimit(params.limit);
 
-  const distinctSkus = [...new Set(watches.map((w) => w.skuCode).filter((s): s is string => Boolean(s)))];
-  const [stocks, styleMap, activeWeavers, buyerMap] = await Promise.all([
+  const [stocks, activeWeavers] = await Promise.all([
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
-    getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, distinctSkus),
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
-    getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => w.userId)),
   ]);
-
   const readyStockSkus = new Set(stocks.map((s) => s.skuCode));
   const eligibleWeaverIds = new Set(
     activeWeavers
       .filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0)
       .map((w) => w._id),
   );
-  const enrollmentRequiredSkus = distinctSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
-  const certifiedBySku = enrollmentRequiredSkus.length > 0 && eligibleWeaverIds.size > 0
-    ? indexCertifiedEnrollments(
-        (await db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: { $in: enrollmentRequiredSkus }, status: "certified" }))
-          .filter((e) => eligibleWeaverIds.has(e.weaverId)),
-      ).bySku
-    : new Map<string, Set<string>>();
+
+  let watches: NotificationDoc[];
+  let styleMap: Map<string, StyleDoc>;
+  let certifiedBySku: Map<string, Set<string>>;
+
+  if (cleanSku) {
+    watches = await db.findWhere<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      { channel: "restock_watch", status: "watching", skuCode: cleanSku },
+      undefined,
+      { orderBy: { field: "createdAt", direction: "asc" }, limit: maxWatches },
+    );
+    if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
+    styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [cleanSku]);
+    certifiedBySku = styleMap.get(cleanSku)?.requiresEnrollment && eligibleWeaverIds.size > 0
+      ? indexCertifiedEnrollments(
+          (await db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { skuCode: cleanSku, status: "certified" }))
+            .filter((e) => eligibleWeaverIds.has(e.weaverId)),
+        ).bySku
+      : new Map<string, Set<string>>();
+  } else {
+    // Query restock watches strictly scoped to SKUs that are actually available right now so old OOS watches never starve newly restocked SKUs.
+    const activeStyles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" });
+    styleMap = new Map(activeStyles.map((s) => [s._id, s]));
+    const enrollmentRequiredSkus = activeStyles.filter((s) => s.requiresEnrollment).map((s) => s._id);
+    certifiedBySku = enrollmentRequiredSkus.length > 0 && eligibleWeaverIds.size > 0
+      ? indexCertifiedEnrollments(
+          (await findWhereChunked<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, "skuCode", enrollmentRequiredSkus, { status: "certified" }))
+            .filter((e) => eligibleWeaverIds.has(e.weaverId)),
+        ).bySku
+      : new Map<string, Set<string>>();
+
+    const availableSkuSet = new Set<string>(readyStockSkus);
+    for (const style of activeStyles) {
+      if (style.requiresEnrollment ? certifiedBySku.has(style._id) : eligibleWeaverIds.size > 0) {
+        availableSkuSet.add(style._id);
+      }
+    }
+    const availableSkus = [...availableSkuSet];
+    if (availableSkus.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
+
+    const matchingWatches = await findWhereChunked<NotificationDoc>(
+      db,
+      COLLECTIONS.NOTIFICATIONS,
+      "skuCode",
+      availableSkus,
+      { channel: "restock_watch", status: "watching" },
+    );
+    matchingWatches.sort((a, b) => a.createdAt - b.createdAt || a._id.localeCompare(b._id));
+    watches = matchingWatches.slice(0, maxWatches);
+    if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
+  }
+
+  const buyerMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => w.userId));
 
   const isSkuAvailable = (sku: string | undefined): boolean => {
     if (!sku) return false;

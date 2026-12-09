@@ -80,6 +80,7 @@ Page({
     trialSubmitted: false,
     trialRejected: false,
     trialRejectReason: "",
+    canReapply: false,
     trialSubStep: "guide" as "guide" | "photos",
     trialFrontPhoto: "",
     trialSidePhoto: "",
@@ -194,6 +195,7 @@ Page({
         trialSubmitted: stage === "rejected" ? false : Boolean(funnel?.trialSubmitted) && !tRej,
         trialRejected: tRej,
         trialRejectReason: tRej ? String(funnel?.trialRejectReason || "").trim() : "",
+        canReapply: Boolean(funnel?.canReapply),
         sampleShippingMode: funnel?.sampleShippingMode || "",
         sampleTrackingNo: funnel?.sampleTrackingNo || "",
         samplePickupWindow: funnel?.samplePickupWindow || this.data.samplePickupWindow,
@@ -502,6 +504,24 @@ Page({
       this.setData({ funnelStage: res.funnelStage || "approved" });
       wx?.showToast?.({ title: "开通成功，可以接单啦", icon: "success" });
     }, { fallbackErr: "确认失败，请稍后重试。" });
+  },
+
+  onReapplyFunnel() {
+    this.setData({
+      funnelStage: "apply_entry",
+      wizardStep: "region" as WizardStep,
+      stepNum: 2,
+      portfolioSubmitted: false,
+      portfolioApproved: false,
+      portfolioRejected: false,
+      portfolioRejectReason: "",
+      portfolioPhotoFileIds: [],
+      trialSubmitted: false,
+      trialRejected: false,
+      trialRejectReason: "",
+      canReapply: false,
+      inlineError: "",
+    });
   },
 
   onGoWorkbench() { wx?.switchTab?.({ url: "/pages/workbench/index" }); },

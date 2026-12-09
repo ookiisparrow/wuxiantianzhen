@@ -34,13 +34,94 @@ export function isLocalhostEndpointUrl(rawUrl: string): boolean {
   }
 }
 
-export function isAllowedAdminBridgeTabUrl(rawUrl: string | undefined): boolean {
+export const TRUSTED_CLOUDBASE_ENV_IDS: readonly string[] = ["gengduomi-d2gx44r3jda1fb1c4"];
+
+function extractCloudbaseEnvPrefix(rawUrl: string | undefined): string | null {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean) return null;
+  try {
+    const u = new URL(clean);
+    const host = u.hostname.toLowerCase();
+    const mApp = /^([a-z0-9-]+?)(?:-\d+)?\.tcloudbaseapp\.com$/.exec(host);
+    if (mApp?.[1]) return mApp[1];
+    const mRegionalApp = /^([a-z0-9-]+?)(?:-\d+)?\.[a-z0-9-]+\.app\.tcloudbase\.com$/.exec(host);
+    if (mRegionalApp?.[1]) return mRegionalApp[1];
+    const mSvc = /^([a-z0-9-]+?)\.service\.tcloudbase\.com$/.exec(host);
+    return mSvc?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedCloudbaseHostname(
+  hostname: string,
+  extraAllowedHosts?: readonly string[],
+  configuredEndpointUrl?: string,
+): boolean {
+  const host = hostname.toLowerCase();
+  const extraSet = new Set((extraAllowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean));
+  if (extraSet.has(host)) return true;
+
+  const envIds = new Set(TRUSTED_CLOUDBASE_ENV_IDS.map((e) => e.toLowerCase()));
+  const fromEndpoint = extractCloudbaseEnvPrefix(configuredEndpointUrl);
+  if (fromEndpoint) envIds.add(fromEndpoint);
+
+  for (const envId of envIds) {
+    if (host === `${envId}.tcloudbaseapp.com` || host === `${envId}.service.tcloudbase.com`) return true;
+    if (host.startsWith(`${envId}-`) && /^\d+\.tcloudbaseapp\.com$/.test(host.slice(envId.length + 1))) return true;
+    if (host.startsWith(`${envId}.`) && /^[a-z0-9-]+\.app\.tcloudbase\.com$/.test(host.slice(envId.length + 1))) return true;
+    if (host.startsWith(`${envId}-`) && /^\d+\.[a-z0-9-]+\.app\.tcloudbase\.com$/.test(host.slice(envId.length + 1))) return true;
+  }
+  return false;
+}
+
+export function isAllowedAdminBridgeTabUrl(
+  rawUrl: string | undefined,
+  opts?: { extraAllowedHosts?: readonly string[]; configuredEndpointUrl?: string },
+): boolean {
   const clean = String(rawUrl ?? "").trim();
   if (!clean) return false;
   try {
     const u = new URL(clean);
-    if (u.protocol === "https:" && u.hostname.toLowerCase().endsWith(".tcloudbaseapp.com")) return true;
+    if (u.protocol === "https:") {
+      return isTrustedCloudbaseHostname(u.hostname, opts?.extraAllowedHosts, opts?.configuredEndpointUrl);
+    }
     return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isTrustedWorkstationOrigin(
+  rawOrigin: string | undefined,
+  opts?: { extraAllowedOrigins?: readonly string[]; allowedExtensionIds?: readonly string[]; configuredEndpointUrl?: string },
+): boolean {
+  const clean = String(rawOrigin ?? "").trim();
+  if (!clean) return false;
+  const extraOrigins = (opts?.extraAllowedOrigins ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (extraOrigins.includes(clean.toLowerCase())) return true;
+  try {
+    const u = new URL(clean);
+    if (u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname.toLowerCase())) {
+      return true;
+    }
+    if (u.protocol === "https:") {
+      const extraHosts = extraOrigins
+        .map((o) => {
+          try {
+            return new URL(o).hostname.toLowerCase();
+          } catch {
+            return o.toLowerCase();
+          }
+        })
+        .filter(Boolean);
+      return isTrustedCloudbaseHostname(u.hostname, extraHosts, opts?.configuredEndpointUrl);
+    }
+    if (u.protocol === "chrome-extension:") {
+      const allowedExts = new Set((opts?.allowedExtensionIds ?? []).map((id) => id.trim().toLowerCase()).filter(Boolean));
+      return allowedExts.has(u.hostname.toLowerCase());
+    }
+    return false;
   } catch {
     return false;
   }
@@ -165,7 +246,20 @@ export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, seco
   if (sortIds(first.matchedOrderIds) !== sortIds(second.matchedOrderIds)) return fail("二次复核期间选中订单发生变化，已中止下单");
   if (first.matchedAddressText.trim() !== second.matchedAddressText.trim() || !second.matchedAddressText.trim()) return fail("二次复核期间发件地址发生变化或为空，已中止下单");
   if (first.selectedCarrierText.trim() !== second.selectedCarrierText.trim() || !second.selectedCarrierText.trim()) return fail("二次复核期间所选快递商发生变化，已中止下单");
-  if (first.estimatedFreightFen !== second.estimatedFreightFen || second.estimatedFreightFen === null) return fail("二次复核期间预估运费发生变动或未出价，已中止下单");
+  const firstPer = first.perPackageFreightFen ?? [];
+  const secondPer = second.perPackageFreightFen ?? [];
+  const perEqual = firstPer.length === secondPer.length && firstPer.every((v, i) => v === secondPer[i]);
+  if (!perEqual) return fail("二次复核期间逐包预估运费发生变动，已中止下单");
+  if (first.estimatedFreightFen !== second.estimatedFreightFen) return fail("二次复核期间预估运费发生变动，已中止下单");
+  if (second.estimatedFreightFen === null) {
+    if (
+      secondPer.length === 0 ||
+      secondPer.length !== first.matchedOrderIds.length ||
+      secondPer.some((v) => !Number.isSafeInteger(v) || v <= 0)
+    ) {
+      return fail("二次复核期间预估运费发生变动或未出价，已中止下单");
+    }
+  }
   return { valid: true, reason: "两次快照 5 重数学硬锁完全一致" };
 }
 
@@ -204,6 +298,74 @@ export function shouldContinuePagination(input: {
   if (!input.nextPageChanged) return stop("page_unchanged", true);
   if (input.pageIndex >= Math.max(1, input.maxPages)) return stop("max_pages_reached", true);
   return { continueLoop: true, truncatedByMaxPages: false, stopReason: "continue" };
+}
+
+export interface PageCaptureOverflowInput {
+  endpoint: string;
+  totalReported: number;
+  capturedCount: number;
+  pageSizeObserved?: number;
+  maxPages: number;
+  truncated: boolean;
+  stopReason?: string;
+  softOverflowThreshold?: number;
+}
+
+export interface PageCaptureOverflowVerdict {
+  overflow: boolean;
+  recommendedMode: "page_json" | "scheduled_csv";
+  reason?: string;
+  utilizationPct: number;
+}
+
+/** Evaluates whether passive page-JSON capture is approaching or exceeding its safe throughput ceiling and should suggest scheduled CSV export. */
+export function evaluatePageCaptureOverflow(input: PageCaptureOverflowInput): PageCaptureOverflowVerdict {
+  const threshold = Math.max(1, Math.floor(input.softOverflowThreshold ?? 800));
+  const totalReported = Math.max(0, Math.floor(Number(input.totalReported) || 0));
+  const capturedCount = Math.max(0, Math.floor(Number(input.capturedCount) || 0));
+  const effectiveCount =
+    input.stopReason === "watermark_reached" && !input.truncated
+      ? capturedCount
+      : Math.max(capturedCount, totalReported);
+  const utilizationPct = Math.min(100, Math.round((effectiveCount / threshold) * 100));
+
+  if (input.truncated) {
+    return {
+      overflow: true,
+      recommendedMode: "scheduled_csv",
+      reason: `${input.endpoint} 分页抓取未完成（已抓 ${capturedCount}/${totalReported || "?"}，${input.stopReason ?? "truncated"}）`,
+      utilizationPct,
+    };
+  }
+  if (input.stopReason === "max_pages_reached") {
+    return {
+      overflow: true,
+      recommendedMode: "scheduled_csv",
+      reason: `${input.endpoint} 达到最大翻页上限 ${input.maxPages} 页（已抓 ${capturedCount} 条）`,
+      utilizationPct,
+    };
+  }
+  if (input.stopReason !== "watermark_reached" && totalReported > threshold) {
+    return {
+      overflow: true,
+      recommendedMode: "scheduled_csv",
+      reason: `${input.endpoint} 在列总量 ${totalReported} 超过页面直抓阈值 ${threshold}`,
+      utilizationPct,
+    };
+  }
+  if (capturedCount >= threshold) {
+    return {
+      overflow: true,
+      recommendedMode: "scheduled_csv",
+      reason: `${input.endpoint} 单次抓取增量 ${capturedCount} 条达到定时导表切换阈值 ${threshold}`,
+      utilizationPct,
+    };
+  }
+  return {
+    overflow: false,
+    recommendedMode: "page_json",
+    utilizationPct,
+  };
 }
 
 export function computeHumanPaceDelayMs(minMs = 4000, maxMs = 9000, rng: () => number = Math.random): number {

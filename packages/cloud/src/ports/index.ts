@@ -47,7 +47,7 @@ export interface NotificationPort {
 
 export interface ContentSecurityPort {
   submitImageCheckAsync(params: {
-    app?: "mp-buyer" | "mp-weaver"; openid: string; mediaUrl: string; scene: 1 | 2 | 3 | 4;
+    app?: "mp-buyer" | "mp-weaver"; openid: string; mediaUrl: string; scene: 1 | 2 | 3 | 4; mediaType?: 1 | 2;
   }): Promise<{ traceId: string }>;
 
   checkTextSafe(params: {

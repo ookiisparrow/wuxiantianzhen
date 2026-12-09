@@ -155,6 +155,10 @@ async function prepareReadyShipmentDoc(
   };
 }
 
+function hasActiveAftersaleFreeze(pkg: Pick<OrderPackageDoc, "aftersaleState" | "earlyRefundPendingAt">): boolean {
+  return Boolean((pkg.aftersaleState && pkg.aftersaleState !== "resolved") || pkg.earlyRefundPendingAt);
+}
+
 async function bindBagStickerToPackage(db: DbAdapter, weaverId: string, code: string, packageId: string, nowUtcMs: number): Promise<void> {
   const stk = await db.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId(code));
   if (!stk || stk.weaverId !== weaverId || stk.status !== "unused") {
@@ -180,13 +184,23 @@ async function finalizeSealAndDispatchShipment(
     now: number;
   },
 ): Promise<{ status: OrderPackageDoc["status"]; expectedPickupText?: string; dispatchEligibleAt?: number }> {
+  if (hasActiveAftersaleFreeze(p.pkg)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
+  }
   const { shipDoc, isSelfShipped } = await prepareReadyShipmentDoc(
     db, p.pkg, p.weaverId, p.sealedPhotoFileId, p.pickupWindow, p.now, p.selfDropoffTrackingNo, p.standardSelfShipReimbFen,
   );
 
   let finalStatus: OrderPackageDoc["status"] = await db.transaction(async (tx) => {
+    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p.pkg._id);
+    if (!freshPkg || freshPkg.assignedWeaverId !== p.weaverId || freshPkg.status !== p.pkg.status) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, p.conflictMsg);
+    }
+    if (hasActiveAftersaleFreeze(freshPkg)) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
+    }
     const readyPkg = await mustTransitionDoc(
-      tx, COLLECTIONS.ORDER_PACKAGES, p.pkg, "ready_to_ship",
+      tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "ready_to_ship",
       { bagQrCode: p.bagStickerCode, queueSeq: undefined, ...p.extraPkgPatch }, p.now, p.conflictMsg,
     );
     await bindBagStickerToPackage(tx, p.weaverId, p.bagStickerCode, p.pkg._id, p.now);
@@ -230,6 +244,12 @@ export async function submitFinishedWork(
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") {
     throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
+  }
+  if (hasActiveAftersaleFreeze(pkg)) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      pkg.earlyRefundPendingAt ? "该订单已收到买家退单，请先确认退单去向，暂不可提交成品" : "该订单当前处于买家退款售后审核冻结中，暂不可提交成品",
+    );
   }
   if (!params.photoSlots?.frontOnScaleCard || !params.photoSlots?.sidePlumpness) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "必须上传齐 2 张标准机位照（正面压刻度比对卡 / 侧面饱满度）");
@@ -574,6 +594,9 @@ export async function sealAndSubmitShipment(
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "awaiting_seal") {
     throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not awaiting seal for this weaver");
   }
+  if (hasActiveAftersaleFreeze(pkg)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
+  }
   const res = await finalizeSealAndDispatchShipment(db, {
     pkg, weaverId: params.weaverId, bagStickerCode: params.bagStickerCode, sealedPhotoFileId: params.sealedPhotoFileId,
     pickupWindow: params.pickupWindow, selfDropoffTrackingNo: params.selfDropoffTrackingNo,
@@ -593,6 +616,80 @@ const postShipFeeTx = (tx: DbAdapter, pkg: OrderPackageDoc, costFen: Fen, memo: 
     debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID,
     amountFen: costFen, memo, createdAt: nowUtcMs,
   });
+
+function isAmbiguousPickupNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown; details?: Record<string, unknown> };
+  if (err instanceof AppError) {
+    if (err.code === ERROR_CODES.VALIDATION_ERROR || err.code === ERROR_CODES.FORBIDDEN) return false;
+    const details = (err.details && typeof err.details === "object" ? err.details : undefined) as Record<string, unknown> | undefined;
+    if (details?.returnCode !== undefined) return false;
+    if (details?.state === "open") return false;
+    if (typeof details?.httpStatus === "number") return details.httpStatus === 504 || details.httpStatus === 408;
+  }
+  const name = typeof e.name === "string" ? e.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  const sysCode = typeof e.code === "string" ? e.code.toUpperCase() : "";
+  if (
+    sysCode === "ETIMEDOUT" ||
+    sysCode === "ECONNRESET" ||
+    sysCode === "EPIPE" ||
+    sysCode === "UND_ERR_HEADERS_TIMEOUT" ||
+    sysCode === "UND_ERR_BODY_TIMEOUT" ||
+    sysCode === "UND_ERR_SOCKET" ||
+    sysCode === "ERR_SOCKET_CLOSED"
+  ) {
+    return true;
+  }
+  const msg = typeof e.message === "string" ? e.message : "";
+  return /timeout|timed?\s*out|aborted|aborterror|econnreset|epipe|socket hang up|network\s*error|fetch failed|请求失败/i.test(msg);
+}
+
+async function syncShipFeeLedgerTx(
+  tx: DbAdapter,
+  p: { pkg: OrderPackageDoc; targetFen: Fen; existingEntryIds: readonly string[]; baseMemo: string; nowUtcMs: number },
+): Promise<void> {
+  const baseKey = ledgerKeyShipFee(p.pkg._id);
+  const adjKey = `ship_fee_adj:${p.pkg._id}:${p.targetFen}`;
+  const idsToRead = [...new Set([baseKey, adjKey, ...p.existingEntryIds])];
+  const entries: LedgerEntryDoc[] = [];
+  let hasBaseEntry = false;
+  for (const id of idsToRead) {
+    const entry = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, id);
+    if (!entry) continue;
+    if (entry._id === baseKey) hasBaseEntry = true;
+    entries.push(entry);
+  }
+
+  let postedFen = 0;
+  for (const entry of entries) {
+    for (const l of entry.lines) {
+      if (l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM) {
+        postedFen += (l.debitFen as number) - (l.creditFen as number);
+      }
+    }
+  }
+
+  const delta = (p.targetFen as number) - postedFen;
+  if (delta === 0) return;
+
+  if (!hasBaseEntry && postedFen === 0) {
+    await postShipFeeTx(tx, p.pkg, p.targetFen, p.baseMemo, p.nowUtcMs);
+    return;
+  }
+
+  await postLedgerPair(tx, {
+    _id: adjKey,
+    eventType: "ship_fee",
+    bizId: p.pkg._id,
+    legalEntityId: p.pkg.legalEntityId,
+    debitAccount: delta > 0 ? LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM : LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID,
+    creditAccount: delta > 0 ? LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID : LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM,
+    amountFen: asPositiveFen(Math.abs(delta)),
+    memo: `小程序包裹 ${p.pkg._id} 快递100运费差额调整 (${postedFen} -> ${p.targetFen} 分)`,
+    createdAt: p.nowUtcMs,
+  });
+}
 
 async function cancelShipmentAndEscalateManualHold(
   db: DbAdapter,
@@ -650,7 +747,7 @@ export async function scheduleMpPickupForShipment(
     hints?.pkg ? Promise.resolve(hints.pkg) : db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId),
     hints?.ship ? Promise.resolve(hints.ship) : db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(packageId)),
   ]);
-  if (!pkg || !ship || ship.status !== "ready_to_ship") return { scheduled: false };
+  if (!pkg || !ship || ship.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) return { scheduled: false };
 
   let [senderAddr, receiverAddr] = await Promise.all([
     ship.senderAddrId ? db.get<AddressDoc>(COLLECTIONS.ADDRESSES, ship.senderAddrId) : Promise.resolve(null),
@@ -691,8 +788,9 @@ export async function scheduleMpPickupForShipment(
       sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr),
       pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid",
     });
-  } catch {
-    const nextRetry = hints?.skipRetryIncrementOnError ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
+  } catch (err: unknown) {
+    const keepSameIdempotencyKey = Boolean(hints?.skipRetryIncrementOnError) || isAmbiguousPickupNetworkError(err);
+    const nextRetry = keepSameIdempotencyKey ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
     if (nextRetry > 2) {
       const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
         ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry, requireShipMoved: true, useExactShipVersion: true, now: nowUtcMs,
@@ -891,9 +989,19 @@ export async function handleKuaidi100Webhook(
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到关联履约订单包");
 
   const taskMatchesCurrent = !params.taskId || !ship.kuaidi100TaskId || params.taskId === ship.kuaidi100TaskId;
+  if (!taskMatchesCurrent) {
+    return {
+      packageId: pkg._id,
+      shipmentStatus: ship.status,
+      packageStatus: pkg.status,
+      handled: false,
+      retries: ship.pickupRetryCount,
+      movedToManualHold: pkg.status === "manual_hold",
+    };
+  }
 
   if (params.state === "pickup_failed" || params.state === "cancelled") {
-    if (ship.status !== "pickup_scheduled" || !taskMatchesCurrent) {
+    if (ship.status !== "pickup_scheduled") {
       return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status, retries: ship.pickupRetryCount, movedToManualHold: pkg.status === "manual_hold" };
     }
     const nextRetry = ship.pickupRetryCount + 1;
@@ -938,6 +1046,9 @@ export async function handleKuaidi100Webhook(
       return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status };
     }
     const costFen = params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
+    const existingShipFeeIds = costFen && costFen > 0
+      ? (await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id })).map((e) => e._id)
+      : [];
 
     const txRes = await db.transaction(async (tx) => {
       let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id)) ?? ship;
@@ -945,12 +1056,14 @@ export async function handleKuaidi100Webhook(
       const wxPatch = (s: ShipmentDoc) =>
         curPkg.channel === "mp_wechat" && s.wxShippingSyncStatus !== "uploaded" ? { wxShippingSyncStatus: "pending" as const } : {};
 
+      let shipUpdatedByTransition = false;
       if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
         const sTr1 = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", {
           trackingNo: params.trackingNo ?? curShip.trackingNo, carrierCode: params.carrierCode ?? curShip.carrierCode,
           shippingCostFen: costFen, pickedUpAt: curShip.pickedUpAt ?? now, pickupSchedulingLockAt: undefined, ...wxPatch(curShip),
         }, now);
         if (sTr1.doc) curShip = sTr1.doc;
+        if (sTr1.moved) shipUpdatedByTransition = true;
       }
       if (isSigned && curShip.status === "in_transit") {
         const sTr2 = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "signed", {
@@ -958,6 +1071,28 @@ export async function handleKuaidi100Webhook(
           shippingCostFen: costFen, ...wxPatch(curShip),
         }, now);
         if (sTr2.doc) curShip = sTr2.doc;
+        if (sTr2.moved) shipUpdatedByTransition = true;
+      }
+      if (!shipUpdatedByTransition && (curShip.status === "in_transit" || curShip.status === "signed")) {
+        const nextTrack = params.trackingNo ?? curShip.trackingNo;
+        const nextCarrier = params.carrierCode ?? curShip.carrierCode;
+        const nextCost = costFen ?? curShip.shippingCostFen;
+        if (nextTrack !== curShip.trackingNo || nextCarrier !== curShip.carrierCode || nextCost !== curShip.shippingCostFen) {
+          const upd = await tx.atomicUpdate<ShipmentDoc>(
+            COLLECTIONS.SHIPMENTS,
+            curShip._id,
+            (cur) => cur.version === curShip.version,
+            (cur) => ({
+              ...cur,
+              trackingNo: nextTrack,
+              carrierCode: nextCarrier,
+              shippingCostFen: nextCost,
+              version: cur.version + 1,
+              updatedAt: now,
+            }),
+          );
+          if (upd.doc) curShip = upd.doc;
+        }
       }
 
       let pkgShippedMoved = false;
@@ -974,9 +1109,11 @@ export async function handleKuaidi100Webhook(
         if (pTr2.doc) curPkg = pTr2.doc;
       }
 
-      if ((pkgShippedMoved || pkgSignedMoved) && costFen && costFen > 0) {
+      const pkgEligibleForShipFee =
+        curPkg.status === "shipped" || curPkg.status === "signed" || curPkg.status === "settled_ready" || curPkg.status === "settled";
+      if ((curShip.status === "in_transit" || curShip.status === "signed") && pkgEligibleForShipFee && costFen && costFen > 0) {
         const memo = isSigned ? `小程序包裹 ${curPkg._id} 快递100签收补记运费扣减预充` : `小程序包裹 ${curPkg._id} 快递100取件运费扣减预充`;
-        await postShipFeeTx(tx, curPkg, costFen, memo, now);
+        await syncShipFeeLedgerTx(tx, { pkg: curPkg, targetFen: costFen, existingEntryIds: existingShipFeeIds, baseMemo: memo, nowUtcMs: now });
       }
       if (pkgSignedMoved) await markPackageOrdersFulfilledTx(tx, curPkg, now);
 
@@ -1004,6 +1141,9 @@ export async function handleKuaidi100Webhook(
     const costFen = params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
     let latestShip = ship;
     if ((ship.status === "in_transit" || ship.status === "signed") && costFen && costFen > 0) {
+      const existingShipFeeIds = (
+        await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id })
+      ).map((e) => e._id);
       latestShip = await db.transaction(async (tx) => {
         const freshShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id)) ?? ship;
         const upd = await tx.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, freshShip._id, (cur) => cur.version === freshShip.version, (cur) => ({
@@ -1012,25 +1152,13 @@ export async function handleKuaidi100Webhook(
         }));
         if (!upd.updated) return freshShip;
 
-        const baseEntry = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyShipFee(pkg._id));
-        if (!baseEntry) {
-          await postShipFeeTx(tx, pkg, costFen, `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`, now);
-        } else {
-          const basePostedFen = baseEntry.lines.reduce(
-            (sum, l) => (l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM ? sum + (l.debitFen as number) - (l.creditFen as number) : sum), 0,
-          );
-          const prevPostedFen = freshShip.shippingCostFen !== undefined && freshShip.shippingCostFen > 0 ? (freshShip.shippingCostFen as number) : basePostedFen;
-          const delta = (costFen as number) - prevPostedFen;
-          if (delta !== 0) {
-            await postLedgerPair(tx, {
-              _id: `ship_fee_adj:${pkg._id}:${costFen}`, eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId,
-              debitAccount: delta > 0 ? LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM : LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID,
-              creditAccount: delta > 0 ? LEDGER_ACCOUNT_CODES.ASSET_KD100_PREPAID : LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM,
-              amountFen: asPositiveFen(Math.abs(delta)),
-              memo: `小程序包裹 ${pkg._id} 快递100结算运费差额调整 (${prevPostedFen} -> ${costFen} 分)`, createdAt: now,
-            });
-          }
-        }
+        await syncShipFeeLedgerTx(tx, {
+          pkg,
+          targetFen: costFen,
+          existingEntryIds: existingShipFeeIds,
+          baseMemo: `小程序包裹 ${pkg._id} 快递100结算回调(status=15)运费扣减预充`,
+          nowUtcMs: now,
+        });
         return upd.doc ?? freshShip;
       });
     }
@@ -1068,7 +1196,7 @@ export async function sweepUnscheduledMpPickups(
   let escalatedToManualHold = 0;
   for (const s of pendingShips) {
     const pkg = pkgMap.get(s.packageId);
-    if (!pkg || pkg.status !== "ready_to_ship") continue;
+    if (!pkg || pkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) continue;
     retriedCount++;
     const res = await scheduleMpPickupForShipment(db, s.packageId, logisticsPort, nowUtcMs, { pkg, ship: s });
     if (res.scheduled) scheduledCount++;
@@ -1087,8 +1215,13 @@ export async function sweepPendingWeChatShippingUploads(
   const candidates = await db.findWhere<ShipmentDoc>(
     COLLECTIONS.SHIPMENTS,
     { wxShippingSyncStatus: { $in: ["pending", "failed"] }, status: { $in: ["in_transit", "signed"] } },
-    (s) => Boolean(s.trackingNo) && (s.wxShippingRetryCount ?? 0) < MAX_WX_SHIPPING_RETRIES,
-    { limit: MAX_WX_SHIPPING_SWEEP_BATCH },
+    (s) =>
+      Boolean(s.trackingNo) &&
+      s.carrierCode?.trim().toLowerCase() !== "auto" &&
+      s.fulfillMode !== "douyin_online" &&
+      s.fulfillMode !== "douyin_erp" &&
+      (s.wxShippingRetryCount ?? 0) < MAX_WX_SHIPPING_RETRIES,
+    { orderBy: { field: "updatedAt", direction: "asc" }, limit: MAX_WX_SHIPPING_SWEEP_BATCH },
   );
   if (candidates.length === 0) return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
 
@@ -1156,31 +1289,41 @@ export async function sweepSettleEligiblePackages(
   failedPackages: Array<{ packageId: string; error: string }>;
   skippedOpenRefundCount?: number;
 }> {
-  const due = await db.findWhere<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } }, undefined,
-    { orderBy: { field: "settleEligibleAt", direction: "asc" }, limit: Math.max(1, Math.trunc(params.limit ?? DEFAULT_SETTLE_SWEEP_LIMIT)) },
+  const openRefunds = await db.findWhere<RefundDoc>(
+    COLLECTIONS.REFUNDS,
+    { status: { $in: ["pending_review", "refunding"] } },
   );
-  const eligible = due.filter((p) => Boolean(p.assignedWeaverId));
-  if (eligible.length === 0) return { settledReadyCount: 0, failedCount: 0, failedPackages: [], skippedOpenRefundCount: 0 };
+  const openRefundPkgIds = new Set(openRefunds.map((r) => r.packageId));
+  const seenSkippedIds = new Set<string>();
+  const targetLimit = Math.max(1, Math.trunc(params.limit ?? DEFAULT_SETTLE_SWEEP_LIMIT));
+
+  const eligible = await db.findWhere<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },
+    (p) => {
+      if (!p.assignedWeaverId) return false;
+      if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p)) {
+        seenSkippedIds.add(p._id);
+        return false;
+      }
+      return true;
+    },
+    { orderBy: { field: "settleEligibleAt", direction: "asc" }, limit: targetLimit },
+  );
+  const skippedOpenRefundCount = seenSkippedIds.size;
+  if (eligible.length === 0) return { settledReadyCount: 0, failedCount: 0, failedPackages: [], skippedOpenRefundCount };
 
   const eligiblePkgIds = eligible.map((p) => p._id);
-  const [shipMap, rejectedReviews, openRefunds] = await Promise.all([
+  const [shipMap, rejectedReviews] = await Promise.all([
     getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, eligiblePkgIds.map((id) => shipmentId(id))),
     findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", eligiblePkgIds, { scene: "shipment_qc", status: "rejected" }),
-    findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "packageId", eligiblePkgIds, { status: { $in: ["pending_review", "refunding"] } }),
   ]);
   const reworkedPkgIds = new Set(rejectedReviews.map((r) => r.targetId));
-  const openRefundPkgIds = new Set(openRefunds.map((r) => r.packageId));
 
   let settledReadyCount = 0;
-  let skippedOpenRefundCount = 0;
   const failedPackages: Array<{ packageId: string; error: string }> = [];
 
   for (const pkg of eligible) {
-    if (openRefundPkgIds.has(pkg._id) || (pkg.aftersaleState && pkg.aftersaleState !== "resolved")) {
-      skippedOpenRefundCount++;
-      continue;
-    }
     const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg);
     const shipDoc = shipMap.get(shipmentId(pkg._id));
     const selfShipReimb = shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN;
@@ -1188,7 +1331,9 @@ export async function sweepSettleEligiblePackages(
 
     try {
       const moved = await db.transaction(async (tx) => {
-        if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
+        const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+        if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg)) return false;
+        if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
         await accrueSettledPackage(tx, {
           packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
           craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, nowUtcMs,
@@ -1220,6 +1365,9 @@ export async function weaverReportTrackingNo(
 
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹运单号");
+  if (hasActiveAftersaleFreeze(pkg)) {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可上报面单号");
+  }
   if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
 
   const sId = shipmentId(pkg._id);
@@ -1316,7 +1464,7 @@ export async function weaverReportCourierNoShow(
 export async function weaverResolveEarlyRefundChoice(
   db: DbAdapter,
   params: { packageId: string; weaverId: string; choice: "release_new" | "keep_as_stock"; nowUtcMs?: number },
-): Promise<{ status: "cancelled_full" | "cancelled_made"; stockRegistered: boolean }> {
+): Promise<{ status: "cancelled_full" | "cancelled_made"; stockRegistered: boolean; pendingQcForStock?: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg || pkg.assignedWeaverId !== params.weaverId) {
@@ -1327,16 +1475,30 @@ export async function weaverResolveEarlyRefundChoice(
   }
 
   const targetStatus: "cancelled_full" | "cancelled_made" = params.choice === "release_new" ? "cancelled_full" : "cancelled_made";
+  let approvedQcReviews: PhotoReviewDoc[] = [];
+  let coreItems: OrderPackageDoc["itemsSnapshot"] = [];
+  if (targetStatus === "cancelled_made") {
+    const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
+    const [qcRevs, styleMap] = await Promise.all([
+      db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { scene: "shipment_qc", targetId: pkg._id, status: "approved" }, undefined, { limit: 1 }),
+      uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+    ]);
+    approvedQcReviews = qcRevs;
+    coreItems = pkg.itemsSnapshot.filter((it) => styleMap.get(it.skuCode)?.riskClass !== "trial");
+  }
+
+  let stockRegistered = false;
   await db.transaction(async (tx) => {
     const patch =
       targetStatus === "cancelled_full"
-        ? { assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined }
-        : { queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined };
+        ? { assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }
+        : { queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const };
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, patch, now, "订单状态已变更，请刷新");
-    if (targetStatus === "cancelled_made") {
-      await registerCancelledPackageToWeaverStock(tx, pkg, now);
+    if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0 && coreItems.length > 0) {
+      await registerCancelledPackageToWeaverStock(tx, { ...pkg, itemsSnapshot: coreItems }, now);
+      stockRegistered = true;
     }
   });
   await compactWeaverQueue(db, params.weaverId, now);
-  return { status: targetStatus, stockRegistered: targetStatus === "cancelled_made" };
+  return { status: targetStatus, stockRegistered, ...(targetStatus === "cancelled_made" && !stockRegistered ? { pendingQcForStock: true } : {}) };
 }

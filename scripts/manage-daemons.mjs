@@ -40,6 +40,7 @@ const SERVICES = {
     key: "workstation",
     label: "com.wxtz.workstation",
     title: "自动寄件助手工作站 (:3881)",
+    port: 3881,
     scriptRel: "packages/workstation/src/server.ts",
     healthUrl: "http://127.0.0.1:3881/health",
     env: {
@@ -51,9 +52,12 @@ const SERVICES = {
     key: "admin",
     label: "com.wxtz.admin-dev",
     title: "本地网页运营总控台 (:3880)",
+    port: 3880,
     scriptRel: "scripts/dev-server.ts",
     healthUrl: "http://127.0.0.1:3880/",
-    env: {},
+    env: {
+      WXTZ_DEV_HOST: process.env.WXTZ_DEV_HOST?.trim() || "127.0.0.1",
+    },
   },
 };
 
@@ -144,6 +148,55 @@ function getLaunchdPid(label) {
   return m ? Number(m[1]) : null;
 }
 
+export function parseLsofPids(rawOutput) {
+  const out = new Set();
+  for (const token of String(rawOutput ?? "").split(/\s+/)) {
+    const t = token.trim();
+    if (/^\d+$/.test(t)) {
+      const n = Number(t);
+      if (Number.isSafeInteger(n) && n > 0) out.add(n);
+    }
+  }
+  return [...out];
+}
+
+export function getListeningPidsOnPort(port) {
+  try {
+    const out = execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return parseLsofPids(out);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return null;
+    }
+    return [];
+  }
+}
+
+export function evaluateDaemonPortStatus({ launchdPid, listeningPids, httpOk, port }) {
+  const pidList = Array.isArray(listeningPids) ? listeningPids : null;
+  if (pidList && pidList.length > 0) {
+    if (launchdPid === null || !pidList.includes(launchdPid)) {
+      const conflictPids = pidList.filter((p) => p !== launchdPid);
+      return {
+        state: "PORT_CONFLICT",
+        conflictPids,
+        warning: `端口 :${port} 当前由外部进程占用 (PID ${conflictPids.join(",")})，与 LaunchAgent PID (${launchdPid ?? "未运行"}) 不一致`,
+      };
+    }
+  }
+  if (httpOk && launchdPid !== null && (pidList === null || pidList.includes(launchdPid))) {
+    return { state: "ONLINE", conflictPids: [], warning: "" };
+  }
+  return {
+    state: "FAILED",
+    conflictPids: [],
+    warning: launchdPid === null ? "LaunchAgent 未运行" : "健康检查未通过或进程未监听目标端口",
+  };
+}
+
 function selectTargets(raw) {
   if (!raw || raw === "all") return [SERVICES.workstation, SERVICES.admin];
   if (raw === "workstation") return [SERVICES.workstation];
@@ -167,10 +220,15 @@ async function cmdInstall(targets) {
     runLaunchctl(["kickstart", "-k", `gui/${UID}/${svc.label}`], true);
     const probe = await waitForHealth(svc.healthUrl, 12_000);
     const pid = getLaunchdPid(svc.label);
+    const listeningPids = getListeningPidsOnPort(svc.port);
+    const evalRes = evaluateDaemonPortStatus({ launchdPid: pid, listeningPids, httpOk: probe.ok, port: svc.port });
     console.log(
-      `[daemon] ${svc.title} -> ${probe.ok ? "ONLINE" : "FAILED"} (HTTP ${probe.status}, PID ${pid ?? "-"}, plist: ${p})`,
+      `[daemon] ${svc.title} -> ${evalRes.state} (HTTP ${probe.status}, LaunchAgent PID ${pid ?? "-"}, port :${svc.port} PID ${Array.isArray(listeningPids) ? (listeningPids.join(",") || "-") : "n/a"}, plist: ${p})`,
     );
-    if (!probe.ok) {
+    if (evalRes.state === "PORT_CONFLICT") {
+      throw new Error(`${svc.title} 发生端口冲突 (${evalRes.warning})，请先结束占用进程后重试`);
+    }
+    if (evalRes.state !== "ONLINE") {
       throw new Error(`${svc.title} 启动后健康检查未通过，请查看 ${path.join(LOG_DIR, `${svc.key}.err.log`)}`);
     }
   }
@@ -178,10 +236,24 @@ async function cmdInstall(targets) {
 
 async function cmdRestart(targets) {
   for (const svc of targets) {
+    const p = plistPathFor(svc);
+    if (!fs.existsSync(p)) {
+      throw new Error(`${svc.title} 尚未安装 (${p})，请先执行 node scripts/manage-daemons.mjs install`);
+    }
     runLaunchctl(["kickstart", "-k", `gui/${UID}/${svc.label}`]);
     const probe = await waitForHealth(svc.healthUrl, 12_000);
     const pid = getLaunchdPid(svc.label);
-    console.log(`[daemon] restarted ${svc.title} -> ${probe.ok ? "ONLINE" : "FAILED"} (HTTP ${probe.status}, PID ${pid ?? "-"})`);
+    const listeningPids = getListeningPidsOnPort(svc.port);
+    const evalRes = evaluateDaemonPortStatus({ launchdPid: pid, listeningPids, httpOk: probe.ok, port: svc.port });
+    console.log(
+      `[daemon] restarted ${svc.title} -> ${evalRes.state} (HTTP ${probe.status}, LaunchAgent PID ${pid ?? "-"}, port :${svc.port} PID ${Array.isArray(listeningPids) ? (listeningPids.join(",") || "-") : "n/a"})`,
+    );
+    if (evalRes.state === "PORT_CONFLICT") {
+      throw new Error(`${svc.title} 发生端口冲突 (${evalRes.warning})`);
+    }
+    if (evalRes.state !== "ONLINE") {
+      throw new Error(`${svc.title} 重启后健康检查未通过，请查看 ${path.join(LOG_DIR, `${svc.key}.err.log`)}`);
+    }
   }
 }
 
@@ -190,14 +262,24 @@ async function cmdStatus(targets) {
     const p = plistPathFor(svc);
     const installed = fs.existsSync(p);
     const pid = getLaunchdPid(svc.label);
+    const listeningPids = getListeningPidsOnPort(svc.port);
     let httpStatus = 0;
     try {
       const res = await fetch(svc.healthUrl, { signal: AbortSignal.timeout(1500) });
       httpStatus = res.status;
     } catch {}
+    const evalRes = evaluateDaemonPortStatus({
+      launchdPid: pid,
+      listeningPids,
+      httpOk: httpStatus >= 200 && httpStatus < 400,
+      port: svc.port,
+    });
     console.log(
-      `[daemon] ${svc.label} | ${svc.title} | plist=${installed ? "yes" : "no"} | pid=${pid ?? "stopped"} | http=${httpStatus || "down"}`,
+      `[daemon] ${svc.label} | ${svc.title} | state=${evalRes.state} | plist=${installed ? "yes" : "no"} | launchdPid=${pid ?? "stopped"} | portPids=${Array.isArray(listeningPids) ? (listeningPids.join(",") || "none") : "n/a"} | http=${httpStatus || "down"}`,
     );
+    if (evalRes.state === "PORT_CONFLICT") {
+      console.warn(`[daemon] WARNING ${svc.label}: ${evalRes.warning}`);
+    }
   }
 }
 
@@ -210,14 +292,21 @@ function cmdUninstall(targets) {
   }
 }
 
-const [action = "status", targetArg = "all"] = process.argv.slice(2);
-const targets = selectTargets(targetArg);
+function isDirectEntry() {
+  const entry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  return entry === fileURLToPath(import.meta.url);
+}
 
-if (action === "install") await cmdInstall(targets);
-else if (action === "restart") await cmdRestart(targets);
-else if (action === "status") await cmdStatus(targets);
-else if (action === "uninstall") cmdUninstall(targets);
-else {
-  console.error("Usage: node scripts/manage-daemons.mjs <install|restart|status|uninstall> [all|workstation|admin]");
-  process.exit(1);
+if (isDirectEntry()) {
+  const [action = "status", targetArg = "all"] = process.argv.slice(2);
+  const targets = selectTargets(targetArg);
+
+  if (action === "install") await cmdInstall(targets);
+  else if (action === "restart") await cmdRestart(targets);
+  else if (action === "status") await cmdStatus(targets);
+  else if (action === "uninstall") cmdUninstall(targets);
+  else {
+    console.error("Usage: node scripts/manage-daemons.mjs <install|restart|status|uninstall> [all|workstation|admin]");
+    process.exit(1);
+  }
 }

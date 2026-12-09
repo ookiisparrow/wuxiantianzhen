@@ -59,6 +59,51 @@ for (const entry of SCAN_DIRS) {
   walk(path.join(ROOT, entry));
 }
 
+const releaseMode = process.argv.includes("--release");
+const releaseIssues = [];
+
+if (releaseMode) {
+  const readJson = (rel) => JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8"));
+  const weaverCfg = readJson("packages/mp-weaver/project.config.json");
+  const buyerCfg = readJson("packages/mp-buyer/project.config.json");
+  if (!weaverCfg.appid || weaverCfg.appid === "touristappid") {
+    releaseIssues.push("packages/mp-weaver/project.config.json: missing production appid");
+  }
+  if (!buyerCfg.appid || buyerCfg.appid === "touristappid") {
+    releaseIssues.push("packages/mp-buyer/project.config.json: missing production appid");
+  }
+  if (weaverCfg.appid && buyerCfg.appid && weaverCfg.appid === buyerCfg.appid) {
+    releaseIssues.push(`packages/mp-weaver and packages/mp-buyer share identical WeChat AppID (${weaverCfg.appid})`);
+  }
+  if (weaverCfg?.setting?.urlCheck === false) {
+    releaseIssues.push("packages/mp-weaver/project.config.json: setting.urlCheck must not be false in release");
+  }
+  if (buyerCfg?.setting?.urlCheck === false) {
+    releaseIssues.push("packages/mp-buyer/project.config.json: setting.urlCheck must not be false in release");
+  }
+
+  for (const appRel of ["packages/mp-weaver/app.ts", "packages/mp-buyer/app.ts"]) {
+    const src = fs.readFileSync(path.join(ROOT, appRel), "utf8");
+    const envM = /cloudEnvId:\s*["']([^"']*)["']/.exec(src);
+    if (!envM || !envM[1].trim() || /PLACEHOLDER|replace/i.test(envM[1])) {
+      releaseIssues.push(`${appRel}: cloudEnvId is empty or placeholder`);
+    }
+    const tplMatches = src.match(/TPL_[A-Z0-9_]*PLACEHOLDER/g);
+    if (tplMatches && tplMatches.length > 0) {
+      releaseIssues.push(`${appRel}: unreplaced subscribe template placeholders (${[...new Set(tplMatches)].join(", ")})`);
+    }
+  }
+
+  for (const rcRel of ["cloudbaserc.json", "cloudbaserc.prod.json"]) {
+    const abs = path.join(ROOT, rcRel);
+    if (!fs.existsSync(abs)) continue;
+    const rc = JSON.parse(fs.readFileSync(abs, "utf8"));
+    if (!rc.envId || /PLACEHOLDER|replace-before-deploy/i.test(String(rc.envId))) {
+      releaseIssues.push(`${rcRel}: envId is empty or placeholder (${rc.envId ?? ""})`);
+    }
+  }
+}
+
 if (hits.length > 0) {
   console.error("[guard:env] FAILED — forbidden legacy identifiers detected:");
   for (const h of hits) {
@@ -67,4 +112,12 @@ if (hits.length > 0) {
   process.exit(1);
 }
 
-console.log("[guard:env] OK — zero legacy environment identifiers found.");
+if (releaseIssues.length > 0) {
+  console.error("[guard:env] FAILED (--release) — release blockers detected:");
+  for (const issue of releaseIssues) {
+    console.error(`  - ${issue}`);
+  }
+  process.exit(1);
+}
+
+console.log(releaseMode ? "[guard:env] OK — zero legacy identifiers and release checks passed." : "[guard:env] OK — zero legacy environment identifiers found.");

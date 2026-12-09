@@ -17,6 +17,9 @@
     <view class="strip-bar strip-warn mb-16" wx:if="{{headWork && headWork.aftersaleNoticeText}}">
       <text class="t-sm flex-1-w">{{headWork.aftersaleNoticeText}}</text>
     </view>
+    <view class="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.hasRejectionHint}}">
+      <text class="t-sm flex-1-w">照片需重拍：{{headWork.rejectTagsText ? headWork.rejectTagsText + ' · ' : ''}}{{headWork.rejectReasonText || '请调整后重拍上传'}}</text>
+    </view>
     <view class="focus-card card-elev col-stack flex-1" wx:if="{{headWork}}">
       <view>
         <view class="row-between">
@@ -58,9 +61,9 @@
       </view>
 
       <button wx:if="{{headWork.isHeadMaking}}" class="v10-cta" bindtap="onOpenPattern">打开图解继续钩</button>
-      <button wx:elif="{{headWork.status === 'awaiting_seal'}}" class="v10-cta" bindtap="onOpenSubmit">去装袋寄出</button>
-      <button wx:elif="{{headWork.status === 'photo_review'}}" class="v10-cta" data-status="photo_review" data-step="photo_wait" bindtap="onOpenSubmit">查看照片结果</button>
-      <button wx:else class="v10-cta" data-status="ready_to_ship" bindtap="onOpenSubmit">
+      <button wx:elif="{{headWork.status === 'awaiting_seal'}}" class="v10-cta" data-id="{{headWork._id}}" data-status="awaiting_seal" data-step="seal" bindtap="onOpenSubmit">去装袋寄出</button>
+      <button wx:elif="{{headWork.status === 'photo_review'}}" class="v10-cta" data-id="{{headWork._id}}" data-status="photo_review" data-step="photo_wait" bindtap="onOpenSubmit">查看照片结果</button>
+      <button wx:else class="v10-cta" data-id="{{headWork._id}}" data-status="ready_to_ship" bindtap="onOpenSubmit">
         {{headWork.channel === 'douyin_online' && !headWork.labelVerified ? '扫快递面单核对' : '查看寄件进度'}}
       </button>
     </view>
@@ -101,10 +104,12 @@
           <view class="row-between">
             <text class="t-desc">{{item.dueText}}</text>
             <button wx:if="{{item.status === 'making'}}" class="q-ret-btn inline-center" data-id="{{item._id}}" bindtap="onOpenAbandon">12小时内退回</button>
-            <button wx:elif="{{item.status === 'awaiting_seal'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" bindtap="onOpenSubmit">去装袋</button>
-            <button wx:elif="{{item.status === 'ready_to_ship' && item.channel === 'douyin_online'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" bindtap="onOpenSubmit">
+            <button wx:elif="{{item.status === 'awaiting_seal'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" data-status="awaiting_seal" data-step="seal" bindtap="onOpenSubmit">去装袋</button>
+            <button wx:elif="{{item.status === 'photo_review'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" data-status="photo_review" data-step="photo_wait" bindtap="onOpenSubmit">看照片</button>
+            <button wx:elif="{{item.status === 'ready_to_ship' && item.channel === 'douyin_online'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" data-status="ready_to_ship" bindtap="onOpenSubmit">
               {{item.labelVerified ? '查看面单' : '扫面单核对'}}
             </button>
+            <button wx:elif="{{item.status === 'ready_to_ship'}}" class="q-ret-btn brand-btn inline-center" data-id="{{item._id}}" data-status="ready_to_ship" bindtap="onOpenSubmit">查看寄件</button>
           </view>
         </view>
       </view>

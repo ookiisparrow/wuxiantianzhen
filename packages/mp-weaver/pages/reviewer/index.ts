@@ -6,7 +6,16 @@ type ReviewerTab = "queue" | "history";
 
 const MIN_DWELL_MS = 2000;
 const REJECT_PART_TAGS = ["尺寸超差", "五官歪斜", "瘪塌露棉", "收口线头", "脏污杂色", "直绣字母有误"] as const;
-const SCENE_LABELS: Record<string, string> = { shipment_qc: "出货复核", funnel_trial: "试钩复核", funnel_portfolio: "作品复核" };
+const SCENE_LABELS: Record<string, string> = { shipment_qc: "成品审核", funnel_trial: "试钩审核", funnel_portfolio: "作品审核" };
+
+function redactBlindReviewId(id: string): string {
+  const raw = String(id || "").trim();
+  if (!raw) return "盲审单";
+  const redacted = raw.replace(/usr_[A-Za-z0-9_-]+/g, "ANON");
+  if (/^rev_portfolio_/i.test(redacted)) return `作品单 #${redacted.slice(-4).toUpperCase()}`;
+  if (/^rev_trial_/i.test(redacted)) return `试钩单 #${redacted.slice(-4).toUpperCase()}`;
+  return redacted;
+}
 const VERDICT_META: Record<ReviewVerdict, { text: string; pillClass: string }> = {
   exquisite: { text: "很精致", pillClass: "ok" },
   pass: { text: "合格可发", pillClass: "brand" },
@@ -46,8 +55,9 @@ function fmtTime(ts: number): string {
 
 const enrichQueue = (r: RawReviewItem) => ({
   _id: r._id,
-  displayTitle: r.skuName || r.skuCode || r._id,
-  sceneLabel: SCENE_LABELS[r.scene] || "成品复核",
+  displayId: redactBlindReviewId(r._id),
+  displayTitle: r.skuName || r.skuCode || SCENE_LABELS[r.scene] || "成品审核",
+  sceneLabel: SCENE_LABELS[r.scene] || "成品审核",
   createdText: fmtTime(r.createdAt),
   customEmbroideryText: r.customEmbroideryText || "",
 });
@@ -116,7 +126,7 @@ Page({
     partTagOptions: buildPartTagOptions(),
     photoFailed: {} as Record<string, boolean>,
     hasPhotoError: false,
-    decisions: [] as Array<{ _id: string; reviewId: string; displayTitle: string; verdictText: string; verdictPillClass: string; tagsText: string; timeText: string }>,
+    decisions: [] as Array<{ _id: string; reviewId: string; displayId: string; displayTitle: string; verdictText: string; verdictPillClass: string; tagsText: string; timeText: string }>,
   },
 
   _scheduleDwellReady(delayMs: number) {
@@ -254,7 +264,8 @@ Page({
         return {
           _id: d._id,
           reviewId: d.reviewId,
-          displayTitle: d.skuCode || d.reviewId,
+          displayId: redactBlindReviewId(d.reviewId || d._id),
+          displayTitle: d.skuName || d.skuCode || SCENE_LABELS[d.scene] || "匿名审图单",
           verdictText: vm.text,
           verdictPillClass: vm.pillClass,
           tagsText: (Array.isArray(d.partTags) ? d.partTags : []).join("、"),

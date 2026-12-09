@@ -1,20 +1,21 @@
 import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, computeSafeLiveStockPlan, computeTaxBrakeSafeStock,
-  isDoudianDispatchEligibleWeaver,
-  type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
-  type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc,
-  type TicketDoc, type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
+  formatCstYmd, isDoudianDispatchEligibleWeaver,
+  type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc,
+  type RefundDoc, type RegionCode, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc, type StyleDoc,
+  type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import { getAnalyticsSummaryFast } from "../../kit/analytics.ts";
 import { indexCertifiedEnrollments, summarizeWeaverBacklog, toCapacityWeaverInput } from "../../kit/capacity.ts";
-import { getManyByIds } from "../../kit/db.ts";
+import { findWhereChunked, getManyByIds } from "../../kit/db.ts";
 import {
   DEFAULT_SETTINGS_VALUES, DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS, getTypedConfig, mergeSystemConfig,
   validateConfigPayload, type WarehouseAddressValue,
 } from "../../kit/config.ts";
 import { sanitizeReviewerForClient, sanitizeUserForClient } from "../../kit/crypto.ts";
 import { buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers } from "../../kit/doudian.ts";
+import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../../kit/eligibility.ts";
 import { recruitFunnelId, styleEnrollmentId } from "../../kit/ids.ts";
 import {
   allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalPositiveInt,
@@ -30,18 +31,66 @@ import * as fulfillment from "../../services/fulfillment.ts";
 import * as funnelSvc from "../../services/funnel.ts";
 import * as governance from "../../services/governance.ts";
 import * as supply from "../../services/supplyAndPayout.ts";
-import { recordAdminAudit, signAdminJwt } from "../adminJwt.ts";
+import { recordAdminAudit, signAdminJwt, type AdminTokenPayload } from "../adminJwt.ts";
 import { adminHealthRoutes } from "./adminHealth.ts";
+import { invalidateBuyerCatalogCache } from "./buyer.ts";
 import {
   assertLoginNotRateLimited, assertNotMiniProgramClient, auditedAdmin, clearLoginFailures,
-  constantTimePasscodeMatch, recordLoginFailure, requireAdmin,
+  computePasscodeFingerprint, constantTimePasscodeMatch, markAdminDeviceRevoked, recordLoginFailure, requireAdminSession,
 } from "./guards.ts";
 import { getConfigInt, getConfigString, resolveReviewPhotos } from "./helpers.ts";
 import type { CloudRequestContext, RouteHandler, RouteMap } from "./types.ts";
 
-const adminRead = (fn: RouteHandler): RouteHandler => async (rc, p) => { requireAdmin(rc.ctx, rc.now); return fn(rc, p); };
+const adminRead = (fn: RouteHandler): RouteHandler => async (rc, p) => { await requireAdminSession(rc.ctx, rc.now); return fn(rc, p); };
 const reqStr = (p: Record<string, unknown>, k: string, max = 80) => requireString(p[k], k, max);
 const optStr = (p: Record<string, unknown>, k: string, max = 64) => optionalString(p[k], k, max);
+
+function signAdminSessionJwt(
+  sub: string,
+  exp: number,
+  secret: string,
+  extra?: { deviceId?: string; passcodeFp?: string },
+): string {
+  return signAdminJwt(
+    {
+      sub,
+      role: "admin",
+      exp,
+      ...(extra?.deviceId ? { deviceId: extra.deviceId } : {}),
+      ...(extra?.passcodeFp ? { passcodeFp: extra.passcodeFp } : {}),
+    } as AdminTokenPayload,
+    secret,
+  );
+}
+
+function isLiveEligibleWeaver(w: UserDoc, nowUtcMs: number, shopFilter?: string): boolean {
+  if (w.exitStatus === "exiting" || w.exitStatus === "exited") return false;
+  if (w.pauseUntil !== undefined && w.pauseUntil > nowUtcMs) return false;
+  if (w.penaltyPauseUntil !== undefined && w.penaltyPauseUntil > nowUtcMs) return false;
+  if ((w.creditScore ?? 100) < DEFAULT_DISPATCH_MIN_CREDIT_SCORE) return false;
+  return isDoudianDispatchEligibleWeaver(w, shopFilter);
+}
+
+function expandRegionGatesToActiveRegions(rawGates: unknown): RegionCode[] {
+  if (!Array.isArray(rawGates)) return [];
+  const out = new Set<RegionCode>();
+  for (const item of rawGates) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.open !== true || typeof rec.key !== "string") continue;
+    const key = rec.key.trim();
+    if (key === "jzh") out.add("jzh");
+    else if (key === "south_central") out.add("south_central");
+    else if (key === "national") {
+      out.add("north");
+      out.add("sw_ygc");
+      out.add("nw");
+    } else if (key === "north" || key === "sw_ygc" || key === "nw") {
+      out.add(key);
+    }
+  }
+  return [...out];
+}
 
 const parseDouyinCsvArgs = (p: Record<string, unknown>) => ({
   orderRows: requireArray(p.orderRows, "orderRows", 5000) as douyin.DouyinOrderCsvRow[],
@@ -138,7 +187,9 @@ async function persistNewDeviceSession(
   const val: AdminDeviceSessionValue = {
     sub: operatorSub,
     tokenHash: sha256Hex(refreshToken),
-    ...(expectedPasscode.length >= 8 ? { passcodeFingerprint: sha256Hex(expectedPasscode) } : {}),
+    ...(expectedPasscode.length >= 8
+      ? { passcodeFingerprint: computePasscodeFingerprint(expectedPasscode, ctx.adminJwtSecret) }
+      : {}),
     deviceLabel: cleanLabel,
     deviceType,
     tokenPreview,
@@ -223,13 +274,16 @@ async function buildSettingsSnapshot(ctx: CloudRequestContext, now: number) {
     ? payCfg.newMchId
     : (legalEntityId === "ltd" && typeof payCfg.mchId === "string" ? payCfg.mchId : DEFAULT_SETTINGS_VALUES.payment.newMchId);
 
+  const isProd = process.env.NODE_ENV === "production";
+  const whFallback = (field: keyof WarehouseAddressValue): string =>
+    isProd ? "" : String(DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS[field] ?? "");
   const wh: WarehouseAddressValue = {
-    contactName: (typeof whCfg.contactName === "string" && whCfg.contactName.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.contactName,
-    contactPhone: (typeof whCfg.contactPhone === "string" && whCfg.contactPhone.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.contactPhone,
-    province: (typeof whCfg.province === "string" && whCfg.province.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.province,
-    city: (typeof whCfg.city === "string" && whCfg.city.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.city,
-    district: (typeof whCfg.district === "string" && whCfg.district.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.district,
-    detail: (typeof whCfg.detail === "string" && whCfg.detail.trim()) || DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS.detail,
+    contactName: (typeof whCfg.contactName === "string" && whCfg.contactName.trim()) || whFallback("contactName"),
+    contactPhone: (typeof whCfg.contactPhone === "string" && whCfg.contactPhone.trim()) || whFallback("contactPhone"),
+    province: (typeof whCfg.province === "string" && whCfg.province.trim()) || whFallback("province"),
+    city: (typeof whCfg.city === "string" && whCfg.city.trim()) || whFallback("city"),
+    district: (typeof whCfg.district === "string" && whCfg.district.trim()) || whFallback("district"),
+    detail: (typeof whCfg.detail === "string" && whCfg.detail.trim()) || whFallback("detail"),
   };
   const returnAddr = (typeof whCfg.fullAddress === "string" && whCfg.fullAddress.trim())
     || `${wh.province}${wh.city}${wh.district}${wh.detail}`;
@@ -345,10 +399,49 @@ export const routes: RouteMap = {
       throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令错误");
     }
     clearLoginFailures("admin", operatorSub);
+
+    const issueRefreshToken = optionalBoolean(p.issueRefreshToken, "issueRefreshToken");
+    const persistDevice = optionalBoolean(p.persistDevice, "persistDevice");
+    const deviceType = optionalEnum(p.deviceType, "deviceType", ADMIN_DEVICE_TYPES);
+    const deviceName = optStr(p, "deviceName", 64);
+    const deviceLabel = optStr(p, "deviceLabel", 64);
+    const isWebConsoleLabel = Boolean(deviceLabel && /^(admin[-_]?web|web[-_]?console|browser)/i.test(deviceLabel));
+    const shouldPersistDevice =
+      issueRefreshToken === false || persistDevice === false
+        ? false
+        : issueRefreshToken === true || persistDevice === true || deviceType !== undefined || deviceName !== undefined
+          ? true
+          : !isWebConsoleLabel;
+
     const exp = now + ADMIN_JWT_TTL_MS;
-    const token = signAdminJwt({ sub: operatorSub, role: "admin", exp }, ctx.adminJwtSecret);
-    const dev = await persistNewDeviceSession(ctx, operatorSub, expected, now, optStr(p, "deviceLabel", 48));
-    await recordAdminAudit(ctx.db, { actorUserId: operatorSub, action: "admin.login", targetId: dev.deviceId, summary: "运营后台口令登录签发短效凭证与 30 天可吊销设备续期凭证", nowUtcMs: now });
+    const passcodeFp = computePasscodeFingerprint(expected, ctx.adminJwtSecret);
+    if (!shouldPersistDevice) {
+      const token = signAdminSessionJwt(operatorSub, exp, ctx.adminJwtSecret, { passcodeFp });
+      await recordAdminAudit(ctx.db, {
+        actorUserId: operatorSub,
+        action: "admin.login",
+        summary: "运营后台网页口令登录签发短效管理凭证（不落库 30 天设备会话）",
+        nowUtcMs: now,
+      });
+      return { token, expiresAt: exp, sub: operatorSub };
+    }
+
+    const dev = await persistNewDeviceSession(
+      ctx,
+      operatorSub,
+      expected,
+      now,
+      deviceName ?? deviceLabel,
+      deviceType ?? "win11_helper",
+    );
+    const token = signAdminSessionJwt(operatorSub, exp, ctx.adminJwtSecret, { deviceId: dev.deviceId, passcodeFp });
+    await recordAdminAudit(ctx.db, {
+      actorUserId: operatorSub,
+      action: "admin.login",
+      targetId: dev.deviceId,
+      summary: "运营后台口令登录签发短效凭证与 30 天可吊销设备续期凭证",
+      nowUtcMs: now,
+    });
     return { token, expiresAt: exp, sub: operatorSub, ...dev };
   },
   "admin.refreshSession": async ({ ctx, now }, p) => {
@@ -372,8 +465,20 @@ export const routes: RouteMap = {
       throw new AppError(ERROR_CODES.FORBIDDEN, "设备续期凭证校验失败，请重新登录");
     }
     const expected = resolveExpectedAdminPasscode(ctx);
-    if (val.passcodeFingerprint && expected.length >= 8 && !timingSafeHexEqual(sha256Hex(expected), val.passcodeFingerprint)) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令已变更，旧设备凭证已自动失效，请重新登录");
+    const mustVerifyPasscode =
+      Boolean(val.passcodeFingerprint) ||
+      process.env.NODE_ENV === "production" ||
+      ctx.adminPasscode !== undefined ||
+      process.env.WXTZ_ADMIN_PASSCODE !== undefined;
+    let expectedFp: string | undefined;
+    if (mustVerifyPasscode) {
+      if (expected.length < 8) {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "未配置运营登录口令（WXTZ_ADMIN_PASSCODE 需至少 8 位），拒绝续期设备凭证");
+      }
+      expectedFp = computePasscodeFingerprint(expected, ctx.adminJwtSecret);
+      if (!val.passcodeFingerprint || !timingSafeHexEqual(expectedFp, val.passcodeFingerprint)) {
+        throw new AppError(ERROR_CODES.FORBIDDEN, "运营口令已变更，旧设备凭证已自动失效，请重新登录");
+      }
     }
 
     const nextRefreshToken = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
@@ -399,7 +504,7 @@ export const routes: RouteMap = {
         const nextVal: AdminDeviceSessionValue = {
           sub: typeof cv.sub === "string" && cv.sub ? cv.sub : "usr_admin_01",
           tokenHash: nextHash,
-          ...(cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
+          ...(expectedFp ? { passcodeFingerprint: expectedFp } : cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
           deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "doudian-copilot",
           deviceType: cv.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",
           tokenPreview: nextPreview,
@@ -418,7 +523,10 @@ export const routes: RouteMap = {
     clearLoginFailures("admin", rateKey);
     const finalSub = String((rotated.doc.value as Partial<AdminDeviceSessionValue>).sub || "usr_admin_01");
     const exp = now + ADMIN_JWT_TTL_MS;
-    const token = signAdminJwt({ sub: finalSub, role: "admin", exp }, ctx.adminJwtSecret);
+    const token = signAdminSessionJwt(finalSub, exp, ctx.adminJwtSecret, {
+      deviceId,
+      ...(expectedFp ? { passcodeFp: expectedFp } : {}),
+    });
     return { token, expiresAt: exp, sub: finalSub, deviceId, refreshToken: nextRefreshToken, refreshExpiresAt: nextRefreshExpiresAt };
   },
   "admin.issueDeviceSession": auditedAdmin("issueDeviceSession", async ({ ctx, now }, p, adm) => {
@@ -427,7 +535,10 @@ export const routes: RouteMap = {
     const deviceType = optionalEnum(p.deviceType, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
     const dev = await persistNewDeviceSession(ctx, adm.sub, expected, now, deviceLabel, deviceType);
     const exp = now + ADMIN_JWT_TTL_MS;
-    const token = signAdminJwt({ sub: adm.sub, role: "admin", exp }, ctx.adminJwtSecret);
+    const token = signAdminSessionJwt(adm.sub, exp, ctx.adminJwtSecret, {
+      deviceId: dev.deviceId,
+      ...(expected.length >= 8 ? { passcodeFp: computePasscodeFingerprint(expected, ctx.adminJwtSecret) } : {}),
+    });
     return {
       data: { token, expiresAt: exp, sub: adm.sub, ...dev },
       targetId: dev.deviceId,
@@ -449,6 +560,7 @@ export const routes: RouteMap = {
         updatedAt: now,
       }),
     );
+    markAdminDeviceRevoked(ctx.db as object, deviceId);
     if (!res.updated) return { data: { revoked: false, deviceId }, targetId: deviceId, summary: `吊销设备凭证 ${deviceId}（未找到）` };
     return { data: { revoked: true, deviceId }, targetId: deviceId, summary: `已吊销插件设备凭证 ${deviceId}` };
   }),
@@ -516,10 +628,11 @@ export const routes: RouteMap = {
       plannedWrites.push({ key: "payment", patch: payPatch });
     }
 
+    let partialWarehouseWrite: Record<string, unknown> | null = null;
     if (rawPatches.warehouse && Object.keys(rawPatches.warehouse).length > 0) {
       const rawWh = { ...rawPatches.warehouse };
       const existingWh = existingByKey.warehouse ?? {};
-      const baseWh: Record<string, unknown> = { ...DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS };
+      const baseWh: Record<string, unknown> = {};
       for (const f of ["contactName", "contactPhone", "province", "city", "district", "detail", "fullAddress"] as const) {
         if (typeof existingWh[f] === "string" && existingWh[f]!.trim()) baseWh[f] = existingWh[f]!.trim();
       }
@@ -531,11 +644,20 @@ export const routes: RouteMap = {
         if (rawWh.detail === undefined) rawWh.detail = cleanRet.slice(0, 256);
       }
       const mergedWh: Record<string, unknown> = { ...baseWh, ...rawWh };
-      validateConfigPayload("warehouse", mergedWh);
-      plannedWrites.push({ key: "warehouse", patch: mergedWh });
+      const hasStructuredField = (["contactName", "contactPhone", "province", "city", "district"] as const).some(
+        (f) => mergedWh[f] !== undefined,
+      );
+      if (hasStructuredField) {
+        validateConfigPayload("warehouse", mergedWh);
+        plannedWrites.push({ key: "warehouse", patch: mergedWh });
+      } else {
+        if (mergedWh.fullAddress !== undefined) requireString(mergedWh.fullAddress, "warehouse.fullAddress", 300);
+        if (mergedWh.detail !== undefined) requireString(mergedWh.detail, "warehouse.detail", 256);
+        partialWarehouseWrite = mergedWh;
+      }
     }
 
-    if (plannedWrites.length === 0) {
+    if (plannedWrites.length === 0 && !partialWarehouseWrite) {
       throw new AppError(ERROR_CODES.VALIDATION_ERROR, "提交的配置分区未包含任何有效变更字段");
     }
 
@@ -543,6 +665,16 @@ export const routes: RouteMap = {
     for (const item of plannedWrites) {
       await mergeSystemConfig(ctx.db, item.key, item.patch, now, undefined, adm.sub);
       updatedSections.push(item.key);
+    }
+    if (partialWarehouseWrite) {
+      await ctx.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+        ...partialWarehouseWrite,
+        _id: "warehouse",
+        value: { ...partialWarehouseWrite },
+        updatedBy: adm.sub,
+        updatedAt: now,
+      });
+      updatedSections.push("warehouse");
     }
 
     const snapshot = await buildSettingsSnapshot(ctx, now);
@@ -558,13 +690,15 @@ export const routes: RouteMap = {
       mode: requireEnum(p.mode, "mode", ["solo", "yarn"] as const),
       qty: optionalBoundedInt(p.qty, "qty", 1, 500),
       note: optStr(p, "note", 300),
+      batchId: optStr(p, "batchId", 80),
+      idempotencyKey: optStr(p, "idempotencyKey", 120),
       operatorId: adm.sub,
       nowUtcMs: now,
     });
     return {
       data: res,
       targetId: res.batchId,
-      summary: `登记织女 ${res.weaverNo} 袋码补寄 (${res.mode}) ${res.createdCount} 枚，批次 ${res.batchId}`,
+      summary: `登记织女 ${res.weaverNo} 袋码补寄 (${res.mode}) ${res.createdCount} 枚，批次 ${res.batchId}${res.idempotentReplay ? "（幂等重放）" : ""}`,
     };
   }),
   "admin.overview": adminRead(async ({ ctx, now }) => {
@@ -572,9 +706,9 @@ export const routes: RouteMap = {
     const entityId = finCfg.legalEntityId ?? ctx.legalEntityId;
     const [
       readyPackages, doudianDispatchGroups, liveWeavers, manualHoldPackages, escalatedReviews,
-      funnelCandidates, pendingStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
+      rawFunnelCandidates, pendingStarterKits, pendingRefunds, returnStationItems, pendingCourierClaims,
       openTickets, currentMonthSalesFen, openSettlementBatches, settledBatches, latestReconcileDoc,
-      coolingPackages, inTransitPackages, activeAftersalePackages,
+      coolingPackages, inTransitPackages, cancelPickupPendingPackages, otherAftersalePackages,
     ] = await Promise.all([
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
       douyin.buildDoudianDispatchQueue(ctx.db),
@@ -593,10 +727,38 @@ export const routes: RouteMap = {
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming" }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: "cancel_pickup_pending" }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
-        aftersaleState: { $in: ["pending_review", "cancel_pickup_pending", "in_transit_intercept", "signed_return_pending"] },
+        aftersaleState: { $in: ["pending_review", "in_transit_intercept", "signed_return_pending"] },
       }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 60 }),
     ]);
+
+    const activeAftersalePackages = Array.from(
+      new Map([...cancelPickupPendingPackages, ...otherAftersalePackages].map((p) => [p._id, p])).values(),
+    );
+
+    const applyEntryCandidates = rawFunnelCandidates.filter((f) => f.stage === "apply_entry");
+    const portfolioRevIds: string[] = [];
+    const applyWithoutRevIdTargetIds: string[] = [];
+    for (const f of applyEntryCandidates) {
+      const revId = f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? `rev_portfolio_${f.userId}_${f.portfolioAttempts}` : undefined);
+      if (revId) portfolioRevIds.push(revId);
+      else applyWithoutRevIdTargetIds.push(f._id);
+    }
+    const [portfolioRevMap, fallbackApprovedRevs] = await Promise.all([
+      portfolioRevIds.length > 0 ? getManyByIds<PhotoReviewDoc>(ctx.db, COLLECTIONS.PHOTO_REVIEWS, portfolioRevIds) : Promise.resolve(new Map<string, PhotoReviewDoc>()),
+      applyWithoutRevIdTargetIds.length > 0
+        ? findWhereChunked<PhotoReviewDoc>(ctx.db, COLLECTIONS.PHOTO_REVIEWS, "targetId", applyWithoutRevIdTargetIds, { scene: "funnel_portfolio", status: "approved" })
+        : Promise.resolve([] as PhotoReviewDoc[]),
+    ]);
+    const fallbackApprovedTargets = new Set(fallbackApprovedRevs.map((r) => r.targetId));
+    const funnelCandidates = rawFunnelCandidates.filter((f) => {
+      if (f.stage !== "apply_entry") return true;
+      if ((f as unknown as { portfolioPassedAt?: unknown }).portfolioPassedAt) return false;
+      const revId = f.portfolioReviewId ?? (f.portfolioAttempts > 0 ? `rev_portfolio_${f.userId}_${f.portfolioAttempts}` : undefined);
+      if (revId) return portfolioRevMap.get(revId)?.status !== "approved";
+      return !fallbackApprovedTargets.has(f._id);
+    });
     const d1SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D1");
     const d2SlotsUsed = countOccupiedSlotsFromWeavers(liveWeavers, "D2");
     const taxPolicy = {
@@ -796,7 +958,19 @@ export const routes: RouteMap = {
     return { data: res, targetId: res._id, summary: `处理工单 ${res._id} -> ${res.status}` };
   }),
   "admin.setConfig": auditedAdmin("setConfig", async ({ ctx, now }, p, adm) => {
-    const res = await catalog.upsertSystemConfig(ctx.db, reqStr(p, "key"), requirePlainObject(p.value, "value"), adm.sub, now);
+    const key = reqStr(p, "key");
+    const val = requirePlainObject(p.value, "value");
+    let syncedRecruitRegions: RegionCode[] | undefined;
+    if (key === "recruitPolicy" && val.regionGates !== undefined) {
+      syncedRecruitRegions = expandRegionGatesToActiveRegions(val.regionGates);
+      if (syncedRecruitRegions.length === 0) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, "至少须保持一个开放招募大区");
+      }
+    }
+    const res = await catalog.upsertSystemConfig(ctx.db, key, val, adm.sub, now);
+    if (syncedRecruitRegions) {
+      await catalog.upsertSystemConfig(ctx.db, "recruit", { activeRecruitRegions: syncedRecruitRegions }, adm.sub, now);
+    }
     return { data: res, targetId: res._id, summary: `更新系统动态配置项 ${res._id}` };
   }),
   "admin.getConfig": adminRead(({ ctx }, p) => catalog.getSystemConfig(ctx.db, reqStr(p, "key"))),
@@ -830,6 +1004,7 @@ export const routes: RouteMap = {
       requirePlainObject(p, "payload") as unknown as catalog.UpsertWeaverProfileInput,
       { bankCryptoSecret: ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY, now },
     );
+    invalidateBuyerCatalogCache(ctx.db as object);
     return {
       data: { user: sanitizeUserForClient(res.user), address: res.address, stockCount: res.stockCount },
       targetId: res.user._id,
@@ -844,6 +1019,7 @@ export const routes: RouteMap = {
       creditScore: optionalBoundedInt(p.creditScore, "creditScore", 0, 130),
       acceptingOrders: optionalBoolean(p.acceptingOrders, "acceptingOrders"), now,
     });
+    invalidateBuyerCatalogCache(ctx.db as object);
     return { data: sanitizeUserForClient(res), targetId: res._id, summary: `调整织女 ${res.weaverNo ?? res._id} 治理状态（信用分 ${res.creditScore}，接单 ${res.acceptingOrders ? "开" : "关"}）` };
   }),
 
@@ -859,15 +1035,21 @@ export const routes: RouteMap = {
       weights[k] = num;
     }
     const shopFilter = optStr(p, "doudianShopId", 32);
-    const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments] = await Promise.all([
+    const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg, products] = await Promise.all([
       ctx.db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: true }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review"] } }),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["confirming", "waiting_dispatch"] } }),
       ctx.db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { availableQty: { $gt: 0 } }),
       ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
+      getTypedConfig(ctx.db, "finance"),
+      ctx.db.findWhere<ProductDoc>(COLLECTIONS.PRODUCTS, { isOnSale: true }),
     ]);
-    const liveWeavers = rawLiveWeavers.filter((w) => isDoudianDispatchEligibleWeaver(w, shopFilter));
+    const todayYmd = formatCstYmd(now);
+    const liveWeavers = rawLiveWeavers.filter((w) => isLiveEligibleWeaver(w, now, shopFilter));
+    const eligibleStockWeaverIds = new Set(
+      liveWeavers.filter((w) => !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id),
+    );
     const { byWeaver } = indexCertifiedEnrollments(enrollments);
     const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
     const unassignedMin = unassignedBacklogPkgs
@@ -875,9 +1057,12 @@ export const routes: RouteMap = {
       .reduce((acc, pkg) => acc + pkg.totalMin, 0);
     const perWeaverShare = unassignedMin > 0 && liveWeavers.length > 0 ? Math.ceil(unassignedMin / liveWeavers.length) : 0;
     const stockBySku = new Map<string, number>();
-    for (const s of stocks) stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
+    for (const s of stocks) {
+      if (!eligibleStockWeaverIds.has(s.weaverId)) continue;
+      stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
+    }
 
-    return computeSafeLiveStockPlan(
+    const basePlan = computeSafeLiveStockPlan(
       liveWeavers.map((w) => toCapacityWeaverInput(w, (backlogByWeaver.get(w._id) ?? 0) + perWeaverShare, stalledWeavers.has(w._id), byWeaver.get(w._id) ?? [])),
       styles.map((st) => ({
         style: { skuCode: st._id, standardMin: st.standardMin, requiresEnrollment: st.requiresEnrollment },
@@ -886,6 +1071,33 @@ export const routes: RouteMap = {
       })),
       { nowUtcMs: now, horizonDays },
     );
+
+    const entityId = (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) || ctx.legalEntityId;
+    const currentMonthSalesFen = await governance.computeCurrentMonthSalesFen(ctx.db, now, entityId);
+    const priceBySku = new Map<string, number>();
+    for (const prod of products) {
+      if (prod.skuCode && Number(prod.priceFen) > 0 && !priceBySku.has(prod.skuCode)) {
+        priceBySku.set(prod.skuCode, Number(prod.priceFen));
+      }
+    }
+    const brakedPlan: Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number; taxBrake: ReturnType<typeof computeTaxBrakeSafeStock> }> = {};
+    for (const [skuCode, entry] of Object.entries(basePlan)) {
+      const taxBrake = computeTaxBrakeSafeStock({
+        baseSafeQty: entry.totalSafeQty,
+        readyStockQty: entry.readyStock,
+        currentMonthSalesFen: Number(currentMonthSalesFen),
+        unitPriceFen: priceBySku.get(skuCode) ?? 5800,
+        ...(typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? { warnThresholdFen: finCfg.monthlyRevenueTaxAlertFen } : {}),
+        ...(typeof finCfg.taxBrakeFen === "number" ? { hardStopFen: finCfg.taxBrakeFen } : {}),
+      });
+      brakedPlan[skuCode] = {
+        readyStock: entry.readyStock,
+        craftCapacity: taxBrake.craftCapQty,
+        totalSafeQty: taxBrake.adjustedSafeQty,
+        taxBrake,
+      };
+    }
+    return brakedPlan;
   }),
   "admin.previewDouyinCsv": adminRead(({ ctx }, p) => douyin.previewDouyinImport(ctx.db, parseDouyinCsvArgs(p))),
   "admin.commitDouyinCsv": auditedAdmin("commitDouyinCsv", async ({ ctx, now }, p) => {
@@ -1009,6 +1221,10 @@ export const routes: RouteMap = {
   "admin.lookupOrderFulfillmentCard": adminRead(({ ctx }, p) =>
     douyin.lookupDoudianOrderFulfillmentCard(ctx.db, { externalOrderId: reqStr(p, "externalOrderId", 64) }),
   ),
+  "admin.batchLookupOrderFulfillmentCards": adminRead(({ ctx }, p) => {
+    const ids = p.externalOrderIds === undefined ? [] : optionalStringArray(p.externalOrderIds, "externalOrderIds", 200, 64);
+    return douyin.batchLookupDoudianOrderFulfillmentCards(ctx.db, { externalOrderIds: ids });
+  }),
   "admin.reportDoudianAnomalies": auditedAdmin("reportDoudianAnomalies", async ({ ctx, now }, p, adm) => {
     const rawItems = requireArray(p.items, "items", 200);
     if (rawItems.length === 0) return { data: { ticketsCreated: 0, ticketsSkippedExisting: 0, logisticsSynced: 0 }, summary: "包裹中心异常推送：空列表（新建 0 条）" };
@@ -1051,9 +1267,27 @@ export const routes: RouteMap = {
     const res = await douyin.importDouyinLogisticsCsv(ctx.db, { rows, nowUtcMs: now });
     return { data: res, summary: `回导抖店物流：待揽收单号 ${res.pickupScheduledUpdated} 单，实揽发货 ${res.shippedUpdated} 单，签收 ${res.signedUpdated} 单（去重 ${res.mergedDuplicatesCount} 行）` };
   }),
-  "admin.checkWeaverAddressDeletePreflight": adminRead(({ ctx }, p) =>
-    catalog.checkWeaverAddressDeletePreflight(ctx.db, { userId: reqStr(p, "userId"), doudianShopId: optStr(p, "doudianShopId", 32) }),
-  ),
+  "admin.checkWeaverAddressDeletePreflight": adminRead(async ({ ctx }, p) => {
+    let userId = optStr(p, "userId", 80);
+    const weaverNo = optStr(p, "weaverNo", 64);
+    if (!userId && weaverNo) {
+      const matched = await ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo }, undefined, { limit: 1 });
+      userId = matched[0]?._id;
+      if (!userId) {
+        return {
+          userId: "",
+          weaverNo,
+          userExists: false,
+          canDelete: true,
+          inFlightPackageIds: [],
+          inFlightByStatus: {},
+          blockingShopIds: [],
+        };
+      }
+    }
+    if (!userId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提供 userId 或 weaverNo");
+    return catalog.checkWeaverAddressDeletePreflight(ctx.db, { userId, doudianShopId: optStr(p, "doudianShopId", 32) });
+  }),
 
   "admin.exportSupplierYarnCsv": auditedAdmin("exportSupplierYarnCsv", async ({ ctx, now }, p) => {
     const res = await supply.exportSupplierCsvAndMarkDispatched(ctx.db, { weekKey: reqStr(p, "weekKey", 32), nowUtcMs: now });
@@ -1179,7 +1413,7 @@ export const routes: RouteMap = {
   "admin.upsertYarn": catalogUpsert("upsertYarn", (db, b) => catalog.upsertYarnCatalogItem(db, b as unknown as YarnCatalogDoc), (r) => `维护线材/辅料目录 ${r._id} (${r.name})`),
   "admin.upsertPatternModule": catalogUpsert("upsertPatternModule", (db, b, now) => catalog.upsertPatternModule(db, b as unknown as Parameters<typeof catalog.upsertPatternModule>[1], now), (r) => `维护可拼装图解部件 ${r._id} (${r.name})`),
   "admin.upsertPattern": catalogUpsert("upsertPattern", (db, b, now) => catalog.upsertPattern(db, b as unknown as Parameters<typeof catalog.upsertPattern>[1], now), (r) => `维护歌词式图解 ${r._id} (款号 ${r.skuCode})`),
-  "admin.upsertStyle": catalogUpsert("upsertStyle", (db, b) => catalog.upsertStyleWithBom(db, b as unknown as Parameters<typeof catalog.upsertStyleWithBom>[1]), (r) => `维护款式与克重BOM ${r._id} (材料费 ${r.materialCostFen} 分 / 计提 ${r.yarnPoolAccrualFen} 分)`),
+  "admin.upsertStyle": catalogUpsert("upsertStyle", async (db, b) => { const doc = await catalog.upsertStyleWithBom(db, b as unknown as Parameters<typeof catalog.upsertStyleWithBom>[1]); invalidateBuyerCatalogCache(db as object); return doc; }, (r) => `维护款式与克重BOM ${r._id} (材料费 ${r.materialCostFen} 分 / 计提 ${r.yarnPoolAccrualFen} 分)`),
   "admin.bindStyleDoudianProduct": auditedAdmin("bindStyleDoudianProduct", async ({ ctx }, p) => {
     const skuCode = reqStr(p, "skuCode", 64);
     const doudianProductId = p.doudianProductId !== undefined ? allowEmptyString(p.doudianProductId, "doudianProductId", "") : undefined;
@@ -1189,13 +1423,14 @@ export const routes: RouteMap = {
       ...(doudianProductId !== undefined ? { doudianProductId } : {}),
       ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}),
     });
+    invalidateBuyerCatalogCache(ctx.db as object);
     return {
       data: doc,
       targetId: doc._id,
       summary: `绑定款式 ${doc._id} 抖店商品 (${doc.doudianProductId ?? "未绑定"}) · 自动补库=${doc.autoSyncDoudianStock === true ? "开" : "关"}`,
     };
   }),
-  "admin.upsertProduct": catalogUpsert("upsertProduct", (db, b, now) => catalog.upsertProduct(db, b as unknown as Parameters<typeof catalog.upsertProduct>[1], now), (r) => `维护上架商品 ${r._id} (${r.title})`),
+  "admin.upsertProduct": catalogUpsert("upsertProduct", async (db, b, now) => { const doc = await catalog.upsertProduct(db, b as unknown as Parameters<typeof catalog.upsertProduct>[1], now); invalidateBuyerCatalogCache(db as object); return doc; }, (r) => `维护上架商品 ${r._id} (${r.title})`),
   "admin.listCatalogStudioAssets": adminRead(({ ctx }) => catalog.listCatalogStudioAssets(ctx.db)),
   "admin.publishUnifiedCatalogItem": auditedAdmin("publishUnifiedCatalogItem", async ({ ctx, now }, p) => {
     const body = requirePlainObject(p, "payload");
@@ -1208,6 +1443,7 @@ export const routes: RouteMap = {
       body as unknown as catalog.PublishUnifiedCatalogItemInput,
       now,
     );
+    invalidateBuyerCatalogCache(ctx.db as object);
     const [styles, rawLiveWeavers, activePkgs, unassignedBacklogPkgs, stocks, enrollments, finCfg] = await Promise.all([
       ctx.db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }),
       ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: true }),
@@ -1217,9 +1453,13 @@ export const routes: RouteMap = {
       ctx.db.findWhere<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, { status: "certified" }),
       getTypedConfig(ctx.db, "finance"),
     ]);
+    const todayYmd = formatCstYmd(now);
     const entityId = (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) || ctx.legalEntityId;
     const currentMonthSalesFen = await governance.computeCurrentMonthSalesFen(ctx.db, now, entityId);
-    const liveWeavers = rawLiveWeavers.filter((w) => isDoudianDispatchEligibleWeaver(w, shopFilter));
+    const liveWeavers = rawLiveWeavers.filter((w) => isLiveEligibleWeaver(w, now, shopFilter));
+    const eligibleStockWeaverIds = new Set(
+      liveWeavers.filter((w) => !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id),
+    );
     const { byWeaver } = indexCertifiedEnrollments(enrollments);
     const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
     const unassignedMin = unassignedBacklogPkgs
@@ -1227,7 +1467,10 @@ export const routes: RouteMap = {
       .reduce((acc, pkg) => acc + pkg.totalMin, 0);
     const perWeaverShare = unassignedMin > 0 && liveWeavers.length > 0 ? Math.ceil(unassignedMin / liveWeavers.length) : 0;
     const stockBySku = new Map<string, number>();
-    for (const s of stocks) stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
+    for (const s of stocks) {
+      if (!eligibleStockWeaverIds.has(s.weaverId)) continue;
+      stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
+    }
 
     const plan = computeSafeLiveStockPlan(
       liveWeavers.map((w) => toCapacityWeaverInput(w, (backlogByWeaver.get(w._id) ?? 0) + perWeaverShare, stalledWeavers.has(w._id), byWeaver.get(w._id) ?? [])),
@@ -1349,6 +1592,7 @@ export const routes: RouteMap = {
     if (legacy && legacy.status !== "revoked") {
       await ctx.db.put(COLLECTIONS.STYLE_ENROLLMENTS, { ...legacy, status: "revoked", certifiedBy: adm.sub, certifiedAt: now });
     }
+    invalidateBuyerCatalogCache(ctx.db as object);
     return {
       data: nextDoc,
       targetId: docId,

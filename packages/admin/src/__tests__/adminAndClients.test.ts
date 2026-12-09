@@ -813,7 +813,9 @@ test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal
   assert.ok(ok1.headers.etag?.startsWith('W/"'));
   assert.ok(Number(ok1.headers["content-length"]) > 0);
   assert.equal((await runPreviewReq("GET", "/design/weaver-workbench-v10.html", { "if-none-match": ok1.headers.etag! })).status, 304);
-  assert.equal((await runPreviewReq("POST", "/api/issues-notes", {}, [Buffer.alloc(70_000, 0x41)])).status, 413);
+  assert.equal((await runPreviewReq("POST", "/api/issues-notes", { "content-type": "text/plain" }, [Buffer.from("{}")])).status, 415);
+  assert.equal((await runPreviewReq("POST", "/api/issues-notes", { "content-type": "application/json", origin: "https://evil.example" }, [Buffer.from("{}")])).status, 403);
+  assert.equal((await runPreviewReq("POST", "/api/issues-notes", { "content-type": "application/json" }, [Buffer.alloc(70_000, 0x41)])).status, 413);
 });
 
 test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-reship, and early-refund choice E2E", async () => {
@@ -942,4 +944,122 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   const cancelled = await db.get<any>(COLLECTIONS.ORDER_PACKAGES, "pkg_refund_early");
   assert.equal(cancelled?.status, "cancelled_full");
   workPage.onUnload();
+});
+
+test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, separate voiceFileId & buyer post-ship guard", async () => {
+  const db = new InMemoryDb();
+  const ports = createMockExternalPorts();
+  const now = Date.UTC(2026, 11, 8, 6, 0, 0);
+  const weaverRes = (await dispatchCloudAction(
+    { db, ports, app: "mp-weaver", openid: "oid_w_sd", adminJwtSecret: SECRET, nowUtcMs: now },
+    "auth.login",
+    { phone: "13688881111" },
+  )) as any;
+  const wId = weaverRes.data.user._id as string;
+  await db.atomicUpdate(COLLECTIONS.USERS, wId, () => true, (u: any) => ({
+    ...u, funnelStage: "approved", acceptingOrders: true, shippingMode: "self_dropoff", weaverNo: "ZJ26881",
+  }));
+  await db.insert(COLLECTIONS.BAG_STICKERS, {
+    _id: "stk_BAG-SD-001", code: "BAG-SD-001", weaverId: wId, status: "unused", version: 1, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+    _id: "pkg_sd_clean", channel: "mp_wechat", orderIds: ["ord_sd_1"], externalOrderIds: [],
+    status: "awaiting_seal", assignedWeaverId: wId, reviewMode: "required", isReadyStockReuse: false,
+    itemsSnapshot: [{ skuCode: "SKU-A", skuName: "小丸子", qty: 1, craftFeeFen: asFen(2800), yarnBomSnapshot: [] }],
+    dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+    _id: "pkg_sd_frozen", channel: "mp_wechat", orderIds: ["ord_sd_2"], externalOrderIds: [],
+    status: "awaiting_seal", assignedWeaverId: wId, reviewMode: "required", aftersaleState: "pending_review", isReadyStockReuse: false,
+    itemsSnapshot: [{ skuCode: "SKU-B", skuName: "小棉花", qty: 1, craftFeeFen: asFen(2800), yarnBomSnapshot: [] }],
+    dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now,
+  });
+
+  const rtW = createMockMpRuntime({
+    db,
+    ports,
+    now,
+    openid: "oid_w_sd",
+    wx: {
+      cloud: {
+        init: () => {},
+        callFunction: async ({ data }: any) => ({
+          result: await dispatchCloudAction(
+            { db, ports, app: data.app, openid: "oid_w_sd", adminJwtSecret: SECRET, nowUtcMs: now },
+            data.action,
+            data.payload,
+          ),
+        }),
+        uploadFile: async ({ cloudPath }: any) => ({ fileID: `cloud://mock-voice/${cloudPath}` }),
+      },
+    },
+  });
+  const subClean = await rtW.loadPage("../../../mp-weaver/pages/submit/index.ts");
+  subClean.onLoad({ packageId: "pkg_sd_clean", status: "awaiting_seal", channel: "mp_wechat" });
+  await new Promise((r) => setTimeout(r, 15));
+  subClean.setData({ bagStickerCode: "BAG-SD-001", sealedPhotoFileId: "cloud://seal-sd.jpg" });
+  await subClean.onNextToShip();
+  assert.equal(subClean.data.step, "self_ship");
+  assert.equal(subClean.data.shipWay, "self");
+  await subClean._submitPackage("seal", "pickup");
+  assert.match(subClean.data.inlineError, /驿站/);
+  subClean.onUnload();
+
+  const subFrozen = await rtW.loadPage("../../../mp-weaver/pages/submit/index.ts");
+  subFrozen.onLoad({ packageId: "pkg_sd_frozen", status: "awaiting_seal", channel: "mp_wechat" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(subFrozen.data.aftersaleFrozen, true);
+  subFrozen.setData({ bagStickerCode: "BAG-SD-001", sealedPhotoFileId: "cloud://seal-frz.jpg" });
+  await subFrozen.onNextToShip();
+  assert.equal(subFrozen.data.step, "seal");
+  assert.ok(subFrozen.data.inlineError.length > 0);
+  subFrozen.onUnload();
+
+  // P1-26 tickets: voiceFileId stored separately from photoFileIds & media_type: 1 checked
+  const ticketPage = await rtW.loadPage("../../../mp-weaver/pages/tickets/index.ts");
+  ticketPage._voiceTempPath = "/tmp/mock-voice.mp3";
+  ticketPage.setData({ voiceSec: 6, content: "需要补两团白色毛线" });
+  await ticketPage.onSubmitTicket();
+  assert.equal(ticketPage.data.tickets.length, 1);
+  assert.equal(ticketPage.data.tickets[0].hasVoice, true);
+  assert.equal(ticketPage.data.tickets[0].statusLabel, "已收到");
+  const savedTicket = (await db.find(COLLECTIONS.TICKETS, (t: any) => t.userId === wId))[0] as any;
+  assert.ok(savedTicket?.voiceFileId);
+  assert.equal((savedTicket?.photoFileIds ?? []).length, 0);
+  ticketPage.onUnload();
+
+  // P1-26 reviewer redaction & buyer order status/post-ship gating
+  const revPage = await rtW.loadPage("../../../mp-weaver/pages/reviewer/index.ts");
+  assert.ok(revPage);
+  revPage.onUnload();
+
+  const buyerRes = (await dispatchCloudAction(
+    { db, ports, app: "mp-buyer", openid: "oid_b_w2", adminJwtSecret: SECRET, nowUtcMs: now },
+    "auth.login",
+    { phone: "13966667777" },
+  )) as any;
+  const bId = buyerRes.data.user._id as string;
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: "ord_b_shipped", channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-A", qty: 1,
+    totalPaidFen: asFen(4900), buyerShipFeeFen: 0, status: "paid", paidAt: now, createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDERS, {
+    _id: "ord_b_closed", channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-A", qty: 1,
+    totalPaidFen: asFen(4900), buyerShipFeeFen: 0, status: "closed", createdAt: now, updatedAt: now,
+  });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, {
+    _id: "pkg_b_shipped", channel: "mp_wechat", buyerUserId: bId, orderIds: ["ord_b_shipped"], externalOrderIds: [],
+    status: "shipped", isReadyStockReuse: false, reviewMode: "required", itemsSnapshot: [], totalMin: 60,
+    dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now,
+  });
+
+  const rtB = createMockMpRuntime({ db, ports, now, openid: "oid_b_w2" });
+  const buyerOrd = await rtB.loadPage("../../../mp-buyer/pages/order/index.ts");
+  await buyerOrd.loadOrderHistory();
+  const vShip = buyerOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped");
+  const vClosed = buyerOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
+  assert.equal(vShip.canPostShipAfterSale, false, "shipped package must not allow post-ship return/defect refund yet");
+  assert.equal(vClosed.orderStatusLabel, "已关闭");
+  assert.equal(vClosed.canPreDispatchCancel, false);
+  buyerOrd.onUnload();
 });

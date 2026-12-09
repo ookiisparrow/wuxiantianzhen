@@ -18,8 +18,9 @@ export interface UiState {
   addressTodos: DoudianAddressTodoItem[];
   fallbackOrders: unknown[];
   fallbackAftersales: unknown[];
+  fallbackClosedRefundExternalIds: string[];
   fallbackLogistics: unknown[];
-  fallbackBills: Array<{ trackingNo: string; totalCostFen: number; lineCount: number }>;
+  fallbackBills: Array<{ trackingNo: string; totalCostFen: number; billKey?: string; lineCount: number }>;
 }
 
 export const ui: UiState = {
@@ -30,7 +31,7 @@ export const ui: UiState = {
     waveTotalWeavers: 0, waveCompletedWeavers: 0, waveSkippedWeavers: 0, consecutiveFailures: 0,
     pendingConfirm: null, exceptions: [], recentLogs: [], liveRefundedOrderIds: [],
   },
-  dispatchGroups: [], addressTodos: [], fallbackOrders: [], fallbackAftersales: [], fallbackLogistics: [], fallbackBills: [],
+  dispatchGroups: [], addressTodos: [], fallbackOrders: [], fallbackAftersales: [], fallbackClosedRefundExternalIds: [], fallbackLogistics: [], fallbackBills: [],
 };
 
 export interface SettingsFieldSpec {
@@ -145,7 +146,9 @@ export function renderExceptionCard(item: ExceptionInboxItem): string {
     `<button class="${cls}" type="button" data-exc-act="${act}" data-exc-id="${id}"${extra}>${label}</button>`;
   let actions = "";
 
-  if (item.kind === "auth_expired") {
+  if (item.id === "system:pending_bridge_pair") {
+    actions = `<div class="btn-row">${btn("btn-primary btn-sm flex-1", "approve-bridge-pair", "确认切换并配对")}${btn("btn-ghost btn-sm flex-1", "reject-bridge-pair", "拒绝请求")}</div>`;
+  } else if (item.kind === "auth_expired") {
     actions = `<div class="btn-row">${btn("btn-ok btn-sm flex-1", "auto-connect", "一键重连恢复")}${btn("btn-ghost btn-sm flex-1", "resume", "已登录，恢复")}</div>`;
   } else if (item.kind === "captcha") {
     actions = btn("btn-primary btn-block", "resume", "划完验证会自动恢复（点此立刻续跑）");

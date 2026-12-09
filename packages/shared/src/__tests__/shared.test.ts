@@ -11,17 +11,25 @@ import {
   asFen,
   calculateBomMaterialCost,
   canTransition,
+  classifyAftersaleStatusText,
   classifyDoudianPreDispatchAction,
   composeModularPatternAndBom,
   computeDesiredDoudianFlagColor,
   computeDoudianPickupSchedule,
   computeSafeLiveStockPlan,
   computeWeaverFreeMin,
+  evaluateFourDispatchGates,
+  extractAllSkuCodesFromOrderRowText,
+  extractPerLineScrapedBills,
   formatCstWeekKey,
   formatCstYmd,
   formatTrackingLast4,
   formatYuan,
+  isAllowedAdminBridgeTabUrl,
+  isCorruptedExcelOrderId,
+  isTrustedWorkstationOrigin,
   isUrgentBreakRegionProtect,
+  validateDoubleSnapshotEqual,
 } from "../index.ts";
 
 test("COLLECTIONS contains all 26 core + 4 system = 30 unique collections", () => {
@@ -206,4 +214,71 @@ test("shippingSchedule risk classification, urgent region break, and 4-color int
   assert.equal(computeDesiredDoudianFlagColor({ status: "making" }, true), "red");
   assert.equal(computeDesiredDoudianFlagColor({ status: "ready_to_ship" }), "green");
   assert.equal(formatTrackingLast4("321510017570620"), "0620");
+});
+
+test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted ID, origin allowlist, per-line bills, and per-package double-snapshot", () => {
+  // S-04: active/refunded texts containing 关闭/取消/拒绝 must never classify as closed
+  assert.equal(classifyAftersaleStatusText("待买家退货（6天23小时后超时自动关闭）").status, "refunding");
+  assert.equal(classifyAftersaleStatusText("取消订单退款成功").status, "refunded");
+  assert.equal(classifyAftersaleStatusText("商家已拒绝，待买家修改").status, "refunding");
+  assert.equal(classifyAftersaleStatusText("售后关闭").status, "closed");
+  assert.equal(classifyAftersaleStatusText("买家已撤销").status, "closed");
+  assert.equal(classifyAftersaleStatusText("已取消申请").status, "closed");
+  assert.equal(classifyAftersaleStatusText("商家已拒绝").status, "closed");
+  assert.equal(classifyAftersaleStatusText("申请退款，待商家处理").status, "refunding");
+
+  // S-01: extract all SKU codes from multi-SKU row
+  assert.deepEqual(
+    extractAllSkuCodesFromOrderRowText("商家编码：TZ-SASA-01 x1 | 商家编码：TZ-MOMO-01 x1"),
+    ["TZ-SASA-01", "TZ-MOMO-01"],
+  );
+
+  // C-01: Excel float-truncated and lowercase e18 IDs
+  assert.equal(isCorruptedExcelOrderId("6912345678901230000"), true);
+  assert.equal(isCorruptedExcelOrderId("6.91235e18"), true);
+  assert.equal(isCorruptedExcelOrderId("6.91235E+18"), true);
+  assert.equal(isCorruptedExcelOrderId("6941000000000000101"), false);
+
+  // A-01: reject multi-tenant wildcard *.tcloudbaseapp.com & unknown chrome extensions
+  assert.equal(isAllowedAdminBridgeTabUrl("https://evil-attacker-12345.tcloudbaseapp.com/pwn.html"), false);
+  assert.equal(isAllowedAdminBridgeTabUrl("https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com/admin/index.html"), true);
+  assert.equal(isTrustedWorkstationOrigin("https://evil-attacker-12345.tcloudbaseapp.com"), false);
+  assert.equal(isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), false);
+  assert.equal(
+    isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
+      allowedExtensionIds: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    }),
+    true,
+  );
+  assert.equal(isTrustedWorkstationOrigin("http://127.0.0.1:3880"), true);
+
+  // F-04: per-line bill extraction preserves independent billKeys
+  const lines = extractPerLineScrapedBills([
+    { trackingNo: "YD1", amountFen: 339, feeType: "PRE", billId: "B1" },
+    { trackingNo: "YD1", amountFen: 80, feeType: "DIFF", billId: "B2" },
+    { trackingNo: "YD1", amountFen: 339, feeType: "PRE", billId: "B1" },
+  ]);
+  assert.equal(lines.bills.length, 2);
+  assert.equal(lines.duplicatesSkipped, 1);
+  assert.equal(lines.bills[0]?.billKey, "YD1|id:B1");
+  assert.equal(lines.bills[1]?.billKey, "YD1|id:B2");
+
+  // Q-07: validateDoubleSnapshotEqual passes when estimatedFreightFen is null but perPackageFreightFen matches
+  const snap = evaluateFourDispatchGates({
+    targetOrderIds: ["6941000000000000101", "6941000000000000102"],
+    selectedOrderIds: ["6941000000000000101", "6941000000000000102"],
+    weaverNo: "ZJ26108",
+    matchedAddressOptions: ["D1-ZJ26108-李姐"],
+    selectedAddressText: "D1-ZJ26108-李姐",
+    selectedCarrierText: "韵达快递",
+    primaryCarrier: "韵达快递",
+    fallbackCarrier: "中通快递",
+    estimatedFreightFen: null,
+    perPackageFreightFen: [339, 339],
+    maxFreightFen: 600,
+    blockingAlerts: [],
+  });
+  assert.equal(snap.allGreen, true);
+  assert.equal(validateDoubleSnapshotEqual(snap, { ...snap, perPackageFreightFen: [339, 339] }).valid, true);
+  assert.equal(validateDoubleSnapshotEqual(snap, { ...snap, perPackageFreightFen: [339, 450] }).valid, false);
 });

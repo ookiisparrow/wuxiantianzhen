@@ -131,8 +131,8 @@ test("Douyin CSV parser reports missing columns instead of guessing, and maps re
 
   const refunds = mapDouyinRefundRows(parseCsvText("订单编号,售后状态,售后原因\n111,退款成功,拍错\n222,待商家处理,不想要\n"));
   assert.deepEqual(refunds.rows, [
-    { externalOrderId: "111", refundStatus: "refunded", reason: "拍错" },
-    { externalOrderId: "222", refundStatus: "refunding", reason: "不想要" },
+    { externalOrderId: "111", refundStatus: "refunded", stage: "confirmed", reason: "拍错" },
+    { externalOrderId: "222", refundStatus: "refunding", stage: "pending_review", reason: "不想要" },
   ]);
 });
 
@@ -169,7 +169,7 @@ test("Douyin CSV parser handles mid-field quotes, fullwidth yen, scientific nota
 
   const lines = ["子订单编号,商家编码,商品数量,订单应付金额,省,市,收件人,收件人手机号"];
   for (let i = 0; i < 5000; i++) {
-    lines.push(`="69123456789012${String(i).padStart(5, "0")}",TZ-SASA-01,1,58.00,浙江省,杭州市,"买*, ${i}",138****6611`);
+    lines.push(`="69123456789012${String(i + 1).padStart(5, "0")}",TZ-SASA-01,1,58.00,浙江省,杭州市,"买*, ${i}",138****6611`);
   }
   const t0 = performance.now();
   const bulk = mapDouyinOrderRows(parseCsvText(lines.join("\r\n")));
@@ -214,7 +214,7 @@ test("Zero-dep XLSX parser reads real 16-column Doudian 包裹中心 .xlsx, dedu
   assert.equal(parseCstDateTimeMs("2026/11/24 12:46:16"), Date.UTC(2026, 10, 24, 4, 46, 16));
 });
 
-test("Doudian shipping bill parser sums pre-deducted + next-day weight diff rows by trackingNo", () => {
+test("Doudian shipping bill parser emits per-row billKey entries and validates non-negative net per trackingNo", () => {
   const billCsv =
     "运单号,费用项,结算金额(元),计费重量,结算状态\r\n" +
     "JT2223482381997,配送费（预扣）,3.50,1.00kg,已结算\r\n" +
@@ -224,8 +224,10 @@ test("Doudian shipping bill parser sums pre-deducted + next-day weight diff rows
   const mapped = mapDouyinShippingBillRows(parseCsvText(billCsv));
   assert.deepEqual(mapped.errors, []);
   assert.deepEqual(mapped.bills, [
-    { trackingNo: "JT2223482381997", totalCostFen: 393, lineCount: 2 },
-    { trackingNo: "770359917742954", totalCostFen: 283, lineCount: 2 },
+    { trackingNo: "JT2223482381997", totalCostFen: 350, billKey: "csv:JT2223482381997|配送费（预扣）||350#1", lineCount: 1 },
+    { trackingNo: "JT2223482381997", totalCostFen: 43, billKey: "csv:JT2223482381997|配送费||43#1", lineCount: 1 },
+    { trackingNo: "770359917742954", totalCostFen: 314, billKey: "csv:770359917742954|配送费（预扣）||314#1", lineCount: 1 },
+    { trackingNo: "770359917742954", totalCostFen: -31, billKey: "csv:770359917742954|配送费||-31#1", lineCount: 1 },
   ]);
   assert.equal(signedYuanToFen("-0.31"), -31);
 });
@@ -294,9 +296,9 @@ test("[S5-02] mapDouyinRefundRows skips closed/cancelled/rejected statuses with 
   assert.deepEqual(parsed.errors, []);
   assert.equal(parsed.skippedClosedCount, 4);
   assert.deepEqual(parsed.rows, [
-    { externalOrderId: "6940000005", refundStatus: "refunded", reason: "拍错" },
-    { externalOrderId: "6940000006", refundStatus: "refunding", reason: "不想要" },
-    { externalOrderId: "6940000007", refundStatus: "refunding", reason: "尺码问题" },
+    { externalOrderId: "6940000005", refundStatus: "refunded", stage: "confirmed", reason: "拍错" },
+    { externalOrderId: "6940000006", refundStatus: "refunding", stage: "confirmed", reason: "不想要" },
+    { externalOrderId: "6940000007", refundStatus: "refunding", stage: "pending_review", reason: "尺码问题" },
   ]);
 
   const withUnknown = mapDouyinRefundRows(
@@ -306,4 +308,31 @@ test("[S5-02] mapDouyinRefundRows skips closed/cancelled/rejected statuses with 
   assert.equal(withUnknown.skippedClosedCount, 1);
   assert.equal(withUnknown.errors.length, 1);
   assert.match(withUnknown.errors[0]!, /无法识别/);
+});
+
+test("Wave 3: parseCsvText throws on unclosed EOF quotes, refund parser treats 撤回/撤回成功 as closed, and ZIP bomb cumulative limit triggers", async () => {
+  assert.throws(
+    () => parseCsvText('订单编号,姓名\r\n69401,"未闭合'),
+    /未闭合/,
+  );
+
+  const withdrawCsv =
+    "订单编号,售后状态\r\n" +
+    "6941001,撤回\r\n" +
+    "6941002,撤回成功\r\n" +
+    "6941003,待商家处理\r\n";
+  const parsed = mapDouyinRefundRows(parseCsvText(withdrawCsv));
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.skippedClosedCount, 2);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0]?.externalOrderId, "6941003");
+
+  // Cumulative ZIP inflate bomb: 3 compressed xl/* entries each 18MB of zeros -> 54MB > 50MB limit
+  const bigZeros = Buffer.alloc(18 * 1024 * 1024);
+  const zipBomb = buildZip([
+    { name: "xl/sharedStrings.xml", data: bigZeros },
+    { name: "xl/worksheets/sheet1.xml", data: bigZeros },
+    { name: "xl/worksheets/sheet2.xml", data: bigZeros },
+  ]);
+  await assert.rejects(() => parseSpreadsheetBytes(zipBomb), /累计超过 50MB/);
 });

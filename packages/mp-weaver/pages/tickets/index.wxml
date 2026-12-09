@@ -32,6 +32,18 @@
 
   <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
 
+  <scroll-view wx:if="{{tickets.length > 0}}" class="ticket-history flex-1" scroll-y="{{true}}">
+    <text class="field-label">历史反馈记录</text>
+    <view class="l1-card compact-card col-stack gap-8 ticket-hist-card" wx:for="{{tickets}}" wx:key="_id">
+      <view class="row-between">
+        <text class="t-md">{{item.typeLabel}}</text>
+        <text class="badge-pill {{item.resolved ? 'ok' : 'brand'}}">{{item.statusLabel}}</text>
+      </view>
+      <text class="t-sub">{{item.content}}{{item.hasVoice ? '（含语音）' : ''}}</text>
+      <text class="t-sm c-brand" wx:if="{{item.reply}}">客服回复：{{item.reply}}</text>
+    </view>
+  </scroll-view>
+
   <button class="v10-cta mt-auto" bindtap="onSubmitTicket" disabled="{{submitting}}">
     {{submitting ? '正在发送...' : '发给客服处理'}}
   </button>

@@ -174,11 +174,32 @@ export function readConfigValue<T>(doc: SystemConfigDoc | Record<string, unknown
   return fallback;
 }
 
+const AUTO_BACKFILL_EXCLUDED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  payment: new Set(["mchId", "oldMchId", "newMchId"]),
+  finance: new Set(["legalEntityId"]),
+  yarn: new Set(["shippingFeeInProvFen", "shippingFeeCrossProvFen"]),
+};
+
+function getDefaultSettingsForKey(key: string): Record<string, unknown> {
+  if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS_VALUES, key)) return {};
+  const raw = (DEFAULT_SETTINGS_VALUES as Record<string, unknown>)[key];
+  if (!isPlainRecord(raw)) return {};
+  const excluded = AUTO_BACKFILL_EXCLUDED_KEYS[key];
+  if (!excluded) return { ...raw };
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!excluded.has(k)) out[k] = v;
+  }
+  return out;
+}
+
 export async function getTypedConfig<K extends keyof KnownSystemConfigMap>(db: DbAdapter, key: K): Promise<Partial<KnownSystemConfigMap[K]>>;
 export async function getTypedConfig<T extends Record<string, unknown> = Record<string, unknown>>(db: DbAdapter, key: string): Promise<Partial<T>>;
 export async function getTypedConfig(db: DbAdapter, key: string): Promise<Record<string, unknown>> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
-  return cleanKey ? extractConfigPayload(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey)) : {};
+  if (!cleanKey) return {};
+  const stored = extractConfigPayload(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, cleanKey));
+  return { ...getDefaultSettingsForKey(cleanKey), ...stored };
 }
 
 function assertStr(val: unknown, label: string, maxLen = 128): string {
@@ -308,6 +329,20 @@ export function validateConfigPayload(key: string, merged: Record<string, unknow
   CRITICAL_VALIDATORS[key]?.(merged);
 }
 
+export function isHardProtectedConfigKey(cleanKey: string): boolean {
+  return (
+    cleanKey === "settlementBatchLock" ||
+    cleanKey === "ledgerReconcileCheckpoint" ||
+    cleanKey === "analyticsSnapshot" ||
+    cleanKey.startsWith("admin_device_session:") ||
+    cleanKey.startsWith("bag_sticker_replenish:") ||
+    cleanKey.startsWith("weaverNo_") ||
+    cleanKey.startsWith("weaverSeq_") ||
+    cleanKey.startsWith("yarnExport_") ||
+    cleanKey.startsWith("samplePickupResched_")
+  );
+}
+
 /** Atomically merges a partial config patch into `COLLECTIONS.CONFIG`, validating critical system keys. */
 export async function mergeSystemConfig(
   db: DbAdapter,
@@ -319,16 +354,7 @@ export async function mergeSystemConfig(
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "配置项 key 与对象 patch 不能为空");
-  const isHardProtected =
-    cleanKey === "settlementBatchLock" ||
-    cleanKey === "ledgerReconcileCheckpoint" ||
-    cleanKey === "analyticsSnapshot" ||
-    cleanKey.startsWith("admin_device_session:") ||
-    cleanKey.startsWith("bag_sticker_replenish:") ||
-    cleanKey.startsWith("weaverNo_") ||
-    cleanKey.startsWith("weaverSeq_") ||
-    cleanKey.startsWith("yarnExport_") ||
-    cleanKey.startsWith("samplePickupResched_");
+  const isHardProtected = isHardProtectedConfigKey(cleanKey);
   const isCronOnlyProtected = cleanKey === "dailyReconcile" && updatedBy !== "system_cron";
   if (isHardProtected || isCronOnlyProtected) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");
@@ -341,7 +367,11 @@ export async function mergeSystemConfig(
   }
 
   const buildMergedDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
-    const merged: Record<string, unknown> = { ...extractConfigPayload(prevDoc), ...cleanPatch };
+    const merged: Record<string, unknown> = {
+      ...getDefaultSettingsForKey(cleanKey),
+      ...extractConfigPayload(prevDoc),
+      ...cleanPatch,
+    };
     CRITICAL_VALIDATORS[cleanKey]?.(merged);
     validator?.(merged);
     const actor = updatedBy ?? prevDoc?.updatedBy;

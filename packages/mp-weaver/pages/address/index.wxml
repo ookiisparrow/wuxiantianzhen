@@ -20,7 +20,7 @@
 
     <view class="field-block">
       <text class="field-label">所在省市区</text>
-      <picker mode="region" bindchange="onRegionChange">
+      <picker mode="region" value="{{[province, city, district]}}" bindchange="onRegionChange">
         <view class="picker-box">
           <text class="t-body">{{province}} {{city}} {{district}}</text>
           <text class="t-sub">›</text>

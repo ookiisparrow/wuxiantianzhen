@@ -71,6 +71,9 @@ Page({
     shippingMode: "auto_pickup" as "auto_pickup" | "self_dropoff",
     shipWay: "pickup" as "pickup" | "self",
     selfDropoffTrackingNo: "",
+    aftersaleFrozen: false,
+    aftersaleNoticeText: "",
+    hasRejectHint: false,
     rejectHeadline: "需要调整后重拍",
     rejectPartTagsText: "",
     rejectReasonText: "请按合格示例调整后重拍照片。",
@@ -154,6 +157,20 @@ Page({
       const rejectRaw = String(curPkg?.latestRejectReason || "").trim();
       const rejectPartTagsText = rejectTags.join("、");
 
+      const items = Array.isArray(curPkg?.itemsSnapshot) ? curPkg.itemsSnapshot : [];
+      const multiTitle = items.length > 1
+        ? items.map((it) => `${it.skuName || it.skuCode || "手工挂件"}${Number(it.qty || 1) > 1 ? `×${it.qty}` : ""}`).join(" + ")
+        : items[0]?.skuName || items[0]?.skuCode || this.data.packageTitle;
+      const aftersaleState = String(curPkg?.aftersaleState || "");
+      const aftersaleFrozen = Boolean((aftersaleState && aftersaleState !== "resolved") || curPkg?.earlyRefundPendingAt);
+      const aftersaleNoticeText = curPkg?.earlyRefundPendingAt
+        ? "这单买家刚退单了，请先回到「干活」页选择处理方式"
+        : aftersaleState === "pending_review"
+          ? "买家已申请售后，暂不可封好寄出，请等客服通知"
+          : aftersaleFrozen
+            ? "买家已申请售后处理，暂不可继续操作寄出"
+            : "";
+
       const sp = curPkg?.shipmentPreview;
       const resolvedTracking = String(sp?.trackingNo || this.data.boundTrackingNo || "").trim();
       const resolvedCourierPhone = String(sp?.courierPhone || sp?.stationPhone || "").trim();
@@ -162,11 +179,14 @@ Page({
         channel,
         shippingMode: user?.shippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup",
         weaverShortCode,
-        packageTitle: curPkg?.itemsSnapshot?.[0]?.skuName || curPkg?.itemsSnapshot?.[0]?.skuCode || this.data.packageTitle,
+        packageTitle: multiTitle,
         bagShortDisplay: shortBagTail(bagCode),
         pickupAddrText: formatAddrLine(data.defaultAddress) || this.data.pickupAddrText,
         destArea: curPkg && (curPkg.buyerProvince || curPkg.buyerCity) ? `${curPkg.buyerProvince || ""}${curPkg.buyerCity || ""}` : this.data.destArea,
         nextOrderTitle: nextMaking?.itemsSnapshot?.[0]?.skuName || "",
+        aftersaleFrozen,
+        aftersaleNoticeText,
+        hasRejectHint: Boolean(rejectTags.length || rejectRaw),
         rejectHeadline: rejectTags[0] ? `需要调整：${rejectTags[0]}` : rejectRaw ? "照片需要调整重拍" : this.data.rejectHeadline,
         rejectPartTagsText,
         rejectReasonText: rejectRaw || (rejectPartTagsText ? `请重点调整：${rejectPartTagsText}，调整后重拍上传。` : this.data.rejectReasonText),
@@ -303,9 +323,15 @@ Page({
   },
 
   async onNextToShip() {
+    if (this.data.aftersaleFrozen) {
+      return this.setData({ inlineError: this.data.aftersaleNoticeText || "买家已申请售后，暂不可封好寄出" });
+    }
     if (!this.data.bagStickerCode) return this.setData({ inlineError: "请先完成第 1 步：扫一扫二维码包装袋" });
     if (!this.data.sealedPhotoFileId) return this.setData({ inlineError: "请再完成第 2 步：拍封好袋口的照片" });
     if (this.data.channel === "douyin_online") return this._submitShipment("pickup");
+    if (this.data.channel === "mp_wechat" && this.data.shippingMode === "self_dropoff") {
+      return this.setStep("self_ship", { shipWay: "self" });
+    }
     this.setStep("pickup");
   },
 
@@ -349,7 +375,16 @@ Page({
 
   async _submitPackage(kind: "work" | "seal", rawShipWay?: "pickup" | "self" | WxEvent) {
     const d = this.data;
+    if (d.aftersaleFrozen) {
+      return this.setData({ inlineError: d.aftersaleNoticeText || "买家已申请售后，当前暂不可提交" });
+    }
     const reqWay: "pickup" | "self" = rawShipWay === "pickup" || rawShipWay === "self" ? rawShipWay : d.shipWay;
+    const isSelfDropoffMp = d.channel === "mp_wechat" && d.shippingMode === "self_dropoff";
+    if ((kind === "seal" || d.reviewMode === "skip") && isSelfDropoffMp && reqWay === "pickup") {
+      this.setData({ inlineError: "你当前需要自己去驿站寄，请填好快递单号后再提交。" });
+      if (d.step !== "self_ship" && d.step !== "front" && d.step !== "side") this.setStep("self_ship", { shipWay: "self" });
+      return;
+    }
     const shipWay: "pickup" | "self" = reqWay === "self" && d.shippingMode === "self_dropoff" ? "self" : "pickup";
     const tracking = d.selfDropoffTrackingNo.trim();
     const needsSeal = kind === "seal" || d.reviewMode === "skip";
@@ -406,7 +441,7 @@ Page({
     if (this.data.status === "ready_to_ship" || this.data.status === "shipped") {
       return wx?.showToast?.({ title: "寄件单已提交，如需改单请联系客服", icon: "none" });
     }
-    this.setStep("pickup");
+    this.setStep(this.data.shippingMode === "self_dropoff" ? "self_ship" : "pickup");
   },
 
   onCallCourier() {

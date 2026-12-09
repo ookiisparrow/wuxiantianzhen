@@ -40,6 +40,12 @@
     </view>
 
     <block wx:if="{{step === 'front'}}">
+      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}">
+        <text class="t-sm flex-1-w">{{aftersaleNoticeText}}</text>
+      </view>
+      <view class="strip-bar strip-warn mb-16" wx:elif="{{hasRejectHint}}">
+        <text class="t-sm flex-1-w">{{rejectHeadline}} · {{rejectReasonText}}</text>
+      </view>
       <text class="v10-h1">{{usePaperFallback ? '正面放白纸尺子拍' : '正面放纸卡片拍一张'}}</text>
       <text class="v10-lead mb-16">{{usePaperFallback ? '白纸写编号 ' + weaverShortCode + '，旁边放把尺子一起拍' : '平放在纸卡片上，正上方拍清'}}</text>
       <template is="guidePair" data="{{prefix: 'front'}}" />
@@ -56,10 +62,13 @@
       <text class="v10-lead mb-16">轻捏侧面，拍清圆鼓程度与收口</text>
       <template is="guidePair" data="{{prefix: 'side'}}" />
       <template is="photoUpload" data="{{slot: 'sidePlumpness', uploaded: sidePlumpness}}" />
+      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}">
+        <text class="t-sm flex-1-w">{{aftersaleNoticeText || '买家已申请售后，暂不可提交，请等客服通知'}}</text>
+      </view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
-      <button wx:if="{{sidePlumpness && reviewMode === 'skip'}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextToSealFromSide">下一步，去装袋封口</button>
-      <button wx:elif="{{sidePlumpness}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onSubmitBareWorkOrMerged" disabled="{{submitting}}">
-        {{submitting ? '正在提交...' : '提交 2 张成品照'}}
+      <button wx:if="{{sidePlumpness && reviewMode === 'skip'}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextToSealFromSide" disabled="{{submitting || aftersaleFrozen}}">下一步，去装袋封口</button>
+      <button wx:elif="{{sidePlumpness}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onSubmitBareWorkOrMerged" disabled="{{submitting || aftersaleFrozen}}">
+        {{aftersaleFrozen ? '售后冻结中，暂不可提交' : (submitting ? '正在提交...' : '提交 2 张成品照')}}
       </button>
       <view class="v10-link-btn full brand" data-step="front" bindtap="onGoStep"><text>重拍正面</text></view>
     </block>
@@ -147,13 +156,16 @@
     </view>
 
     <view class="col-stack gap-8 mt-auto shrink-0">
+      <view class="strip-bar strip-warn" wx:if="{{aftersaleFrozen}}">
+        <text class="t-sm">{{aftersaleNoticeText || '买家已申请售后，暂不可装袋寄出，请等客服通知'}}</text>
+      </view>
       <view class="strip-bar strip-brand" wx:if="{{channel === 'douyin_online' && douyinSealEtaText}}">
         <text class="t-sm">上门时间：{{douyinSealEtaText}}</text>
       </view>
       <view class="inline-err mb-16" wx:if="{{inlineError}}">{{inlineError}}</view>
       <text class="inline-hint" wx:elif="{{!bagStickerCode || !sealedPhotoFileId}}">{{!bagStickerCode ? '请先完成第 1 步' : '请再完成第 2 步：拍封好袋口的照片'}}</text>
-      <button class="v10-cta {{bagStickerCode && sealedPhotoFileId ? '' : 'muted-cta'}}" bindtap="onNextToShip" disabled="{{submitting}}">
-        {{channel === 'douyin_online' ? (submitting ? '正在提交...' : '封好了，等快递上门') : '下一步，预约上门取件'}}
+      <button class="v10-cta {{bagStickerCode && sealedPhotoFileId && !aftersaleFrozen ? '' : 'muted-cta'}}" bindtap="onNextToShip" disabled="{{submitting || aftersaleFrozen}}">
+        {{aftersaleFrozen ? '售后冻结中，暂不可寄出' : (channel === 'douyin_online' ? (submitting ? '正在提交...' : '封好了，等快递上门') : (shippingMode === 'self_dropoff' ? '下一步，去驿站寄并填单号' : '下一步，预约上门取件'))}}
       </button>
     </view>
   </block>
@@ -182,7 +194,7 @@
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
 
     <view class="col-stack gap-8 mt-auto shrink-0">
-      <button class="v10-cta" data-way="pickup" bindtap="onConfirmShip" disabled="{{submitting}}">{{submitting ? '正在预约...' : '立即预约'}}</button>
+      <button class="v10-cta" data-way="pickup" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在预约...' : '立即预约')}}</button>
       <view wx:if="{{shippingMode === 'self_dropoff'}}" class="v10-link-btn full" bindtap="onGoSelfShip"><text>快递不上门？自己去驿站寄并填单号</text></view>
       <view wx:else class="v10-link-btn full" bindtap="onOpenCourierHelp"><text>快递不上门？联系客服处理</text></view>
     </view>
@@ -221,8 +233,8 @@
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
 
     <view class="col-stack gap-8 mt-auto shrink-0">
-      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting}}">
-        {{submitting ? '正在提交...' : '提交单号'}}
+      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 && !aftersaleFrozen ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">
+        {{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在提交...' : '提交单号')}}
       </button>
     </view>
   </block>
