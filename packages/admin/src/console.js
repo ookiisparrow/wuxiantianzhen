@@ -42,6 +42,7 @@ import {
   parseHHMMMinutes,
   pushPairingCodeToExtension,
   refreshOverview,
+  runWorkstationSelfCheckApi,
   storageSet,
   syncAdminUserFromToken,
   syncCredentialsToWorkstation,
@@ -60,6 +61,7 @@ import {
   renderOfflineShipModalBody,
   renderReviewerModalBody,
   renderSafeStockModalBody,
+  renderSelfCheckModalBody,
   renderSettlementModalBody,
   renderVideoPickerModalBody,
   renderWorkstationRailOnly,
@@ -679,6 +681,7 @@ async function handleGlobalClick(e) {
   if (btn.id === "btnCloseSettle" || btn.id === "btnSettleCancel") return closeDialog("settlementModal");
   if (btn.id === "btnCloseRevModal" || btn.id === "btnRevCancel") return closeDialog("reviewerModal");
   if (btn.id === "btnCloseVidPick" || btn.id === "btnVidPickDone") return closeDialog("videoPickerModal");
+  if (btn.id === "btnCloseSelfCheck") return closeDialog("selfCheckModal");
 
   // Copy helper
   if (btn.hasAttribute("data-copy-txt")) {
@@ -831,6 +834,17 @@ async function handleGlobalClick(e) {
       await callWorkstation("/api/workstation/stop", {});
       showToast("已通知本机工作站停止当前任务");
     }, "停止任务");
+    return;
+  }
+  if (btn.id === "btnOpenSelfCheckModal") {
+    renderSelfCheckModalBody();
+    openDialog("selfCheckModal");
+    return;
+  }
+  if (btn.id === "btnRunFullSelfCheck" || btn.id === "btnSelfCheckRerunFull") {
+    renderSelfCheckModalBody();
+    openDialog("selfCheckModal");
+    await triggerSelfCheck("full", true);
     return;
   }
   if (btn.id === "btnResumeWsQueue") {
@@ -1882,6 +1896,36 @@ function bindDialogBackdropClose() {
   }
 }
 
+async function triggerSelfCheck(mode = "light", force = false) {
+  if (!STATE.wsOnline || STATE.selfCheckRunning) return;
+  renderWorkstationRailOnly();
+  if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
+  try {
+    const report = await runWorkstationSelfCheckApi({ mode, force });
+    if (report) {
+      addLog(`寄件自检（${mode === "full" ? "全量" : "轻量"}）：${report.summaryText}`);
+      if (mode === "full") {
+        showToast(`寄件自检完成：${report.summaryText}`, report.status === "red" ? 5000 : 3200);
+      } else if (report.status === "red") {
+        showToast(`开屏寄件自检发现异常：${report.summaryText}（点右侧「详情」查看）`, 5000);
+      }
+    }
+  } catch (err) {
+    const msg = formatWorkstationError(err);
+    addLog(`寄件自检失败：${msg}`);
+    if (mode === "full") showToast(`寄件自检失败：${msg}`, 5000);
+  } finally {
+    renderWorkstationRailOnly();
+    if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
+  }
+}
+
+function maybeRunAutoLightSelfCheck() {
+  if (STATE.autoSelfCheckTriggered || !STATE.wsOnline || !isAdminAuthed()) return;
+  STATE.autoSelfCheckTriggered = true;
+  void triggerSelfCheck("light", false);
+}
+
 async function boot() {
   readInitialUrlState();
   bindDialogBackdropClose();
@@ -1898,7 +1942,11 @@ async function boot() {
 
   renderAll();
   await bootstrapEndpoint();
-  connectWorkstationWs(() => renderWorkstationRailOnly());
+  connectWorkstationWs(() => {
+    renderWorkstationRailOnly();
+    if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
+    maybeRunAutoLightSelfCheck();
+  });
 
   if (isAdminAuthed()) {
     await runAction(async () => {
@@ -1907,6 +1955,7 @@ async function boot() {
       addLog(`运营总控台已连上云端（${STATE.adminUser}）`);
       renderAll();
     }, "初始化加载");
+    maybeRunAutoLightSelfCheck();
   } else {
     renderAll();
     renderAuthModalBody();

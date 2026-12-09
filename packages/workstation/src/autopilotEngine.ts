@@ -20,6 +20,13 @@ import {
 } from "@wxtz/shared";
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import type { DoudianEgoCdpDriver, ReadonlyAuditSummary, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
+import {
+  LIGHT_SELF_CHECK_COOLDOWN_MS,
+  runWorkstationSelfCheck,
+  type SelfCheckMode,
+  type SelfCheckReport,
+} from "./selfCheck.ts";
+import type { TaskQueueSnapshot } from "./taskQueue.ts";
 
 export type WorkstationAutopilotMode = "assist_fill" | "confirm_once" | "full_auto";
 
@@ -87,13 +94,14 @@ export interface CloudWorkstationSettings {
 
 export interface WorkstationStateSnapshot {
   running: boolean;
-  phase: "idle" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
+  phase: "idle" | "self_check" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
   currentTaskText: string;
   config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken"> & {
     hasCloudToken: boolean;
     hasDeviceRefreshToken: boolean;
   };
   cloudSettings?: CloudWorkstationSettings;
+  lastSelfCheck?: SelfCheckReport;
   lastReadonlySweepAt?: number;
   lastReadonlySweep?: ReadonlyAuditSummary;
   lastOrderPull?: OrdersPullResult;
@@ -129,6 +137,7 @@ export class WorkstationAutopilotEngine {
   private phase: WorkstationStateSnapshot["phase"] = "idle";
   private currentTaskText = "待命（随时响应总控台指令或定时巡航）";
   private cloudSettings?: CloudWorkstationSettings;
+  private lastSelfCheck?: SelfCheckReport;
   private lastReadonlySweepAt?: number;
   private lastReadonlySweep?: ReadonlyAuditSummary;
   private lastOrderPull?: OrdersPullResult;
@@ -191,6 +200,7 @@ export class WorkstationAutopilotEngine {
         hasDeviceRefreshToken: Boolean((deviceRefreshToken ?? "").trim()),
       },
       ...(this.cloudSettings ? { cloudSettings: this.cloudSettings } : {}),
+      ...(this.lastSelfCheck ? { lastSelfCheck: this.lastSelfCheck } : {}),
       ...(this.lastReadonlySweepAt ? { lastReadonlySweepAt: this.lastReadonlySweepAt } : {}),
       ...(this.lastReadonlySweep ? { lastReadonlySweep: this.lastReadonlySweep } : {}),
       ...(this.lastOrderPull ? { lastOrderPull: this.lastOrderPull } : {}),
@@ -592,6 +602,74 @@ export class WorkstationAutopilotEngine {
               : `旧址 ${action.weaverNo} 禁止删除：${res.blockReason ?? "未过 3 锁"}`,
         );
         return res;
+      },
+    );
+  }
+
+  getLastSelfCheck(): SelfCheckReport | undefined {
+    return this.lastSelfCheck;
+  }
+
+  /**
+   * 自动化寄件分层一键自检：
+   * - `mode: "light"`（开屏自动）：5 分钟冷却防抖，跑 L1-L3，不抢焦不填单；
+   * - `mode: "full"`（手动一键自检）：强制跑 L1-L4，含在线寄件页 DOM 契约 + 真单「填单不提交」演练。
+   */
+  async runSelfCheck(opts: {
+    mode?: SelfCheckMode;
+    force?: boolean;
+    queueSnapshot?: TaskQueueSnapshot;
+    healedNotes?: string[];
+    nowFn?: () => number;
+  } = {}): Promise<SelfCheckReport> {
+    const mode: SelfCheckMode = opts.mode === "full" ? "full" : "light";
+    const nowFn = opts.nowFn ?? Date.now;
+    const now = nowFn();
+
+    if (
+      mode === "light" &&
+      !opts.force &&
+      this.lastSelfCheck &&
+      now - this.lastSelfCheck.checkedAt < LIGHT_SELF_CHECK_COOLDOWN_MS
+    ) {
+      return { ...this.lastSelfCheck, fromCache: true };
+    }
+
+    return this.runExclusive(
+      "self_check",
+      mode === "full" ? "正在执行寄件全量自检（L1-L4 含真单演练）..." : "正在执行开屏寄件轻量自检（L1-L3）...",
+      async () => {
+        const report = await runWorkstationSelfCheck({
+          mode,
+          channelDriver: this.config.channelDriver,
+          hasCloudToken: Boolean(this.config.cloudAdminToken.trim()),
+          cloud: this.cloud,
+          egoDriver: this.egoDriver,
+          syncCloudSettings: async () => {
+            const prevDriver = this.config.channelDriver;
+            const prevSettings = JSON.stringify(this.cloudSettings ?? null);
+            const snap = await this.syncCloudSettings();
+            if (!snap) return { drifted: false, synced: false };
+            const nextSettings = JSON.stringify(this.cloudSettings ?? null);
+            const driverChanged = this.config.channelDriver !== prevDriver;
+            const drifted = driverChanged || (prevSettings !== "null" && prevSettings !== nextSettings);
+            return {
+              drifted,
+              synced: true,
+              ...(driverChanged ? { note: `已自动同步渠道驱动至 ${this.config.channelDriver}` } : {}),
+            };
+          },
+          queueSnapshot: opts.queueSnapshot,
+          activeCriticalExceptionCount: this.exceptions.filter((e) => e.severity === "critical").length,
+          healedNotes: opts.healedNotes,
+          nowFn,
+        });
+        this.lastSelfCheck = report;
+        this.log(
+          report.status === "green" ? "ok" : report.status === "yellow" ? "warn" : "error",
+          `寄件自检完成（${mode === "full" ? "全量 L1-L4" : "轻量 L1-L3"}）：${report.summaryText}（${report.durationMs}ms）`,
+        );
+        return report;
       },
     );
   }

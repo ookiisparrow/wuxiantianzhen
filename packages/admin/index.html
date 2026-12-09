@@ -145,6 +145,22 @@
   </div>
 </dialog>
 
+<dialog class="modal-dialog" id="selfCheckModal" aria-labelledby="selfCheckTitle">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <div>
+        <strong id="selfCheckTitle" style="font-size:var(--fs-lg)">自动化寄件一键自检（L1–L4）</strong>
+        <div class="q-sub">开屏自动静默自检（5 分钟防抖）；手动一键全检含在线寄件 DOM 契约与真单「填单不提交」演练，仅提示不阻断发件。</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="btn btn-primary btn-xs" id="btnSelfCheckRerunFull" type="button">立即全量自检</button>
+        <button class="btn btn-ghost btn-xs" id="btnCloseSelfCheck" type="button">关闭</button>
+      </div>
+    </div>
+    <div id="selfCheckModalBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
+  </div>
+</dialog>
+
 <div class="toast" id="toast" role="status" aria-live="polite">
   <span id="toastText"></span>
   <button class="toast-undo" id="toastUndo" type="button" style="display:none">关闭</button>

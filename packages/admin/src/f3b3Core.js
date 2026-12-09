@@ -293,6 +293,10 @@ export const STATE = {
   // Workstation WebSocket live state
   wsOnline: false,
   wsSnapshot: null,
+  selfCheckRunning: false,
+  selfCheckReport: null,
+  selfCheckError: "",
+  autoSelfCheckTriggered: false,
   userCollapsedRight: null,
   showWeaverRows: false,
   mode: "confirm", // assist | confirm | full
@@ -505,6 +509,7 @@ export function connectWorkstationWs(onUpdate) {
         const msg = JSON.parse(String(ev.data || "{}"));
         if (msg.type === "workstation_state" && msg.data) {
           STATE.wsSnapshot = msg.data;
+          if (msg.data.lastSelfCheck) STATE.selfCheckReport = msg.data.lastSelfCheck;
           const m = msg.data.config?.autopilotMode;
           if (m === "assist_fill") STATE.mode = "assist";
           else if (m === "full_auto") STATE.mode = "full";
@@ -863,6 +868,27 @@ export async function loadTickets() {
   STATE.tickets = Array.isArray(res) ? res : [];
   if (!STATE.tickets.some((t) => t._id === STATE.csSelectedId)) {
     STATE.csSelectedId = STATE.tickets[0]?._id || "";
+  }
+}
+
+export async function runWorkstationSelfCheckApi({ mode = "light", force = false } = {}) {
+  if (!STATE.wsOnline) throw new Error("本机电脑助手未连接，请先启动 npm run workstation");
+  STATE.selfCheckRunning = true;
+  STATE.selfCheckError = "";
+  try {
+    const report = await callWorkstation("/api/workstation/self-check", {
+      mode,
+      force,
+      ...(STATE.endpointUrl ? { cloudEndpointUrl: STATE.endpointUrl } : {}),
+      ...(STATE.adminToken ? { cloudAdminToken: STATE.adminToken } : {}),
+    });
+    if (report) STATE.selfCheckReport = report;
+    return report;
+  } catch (err) {
+    STATE.selfCheckError = errMsg(err);
+    throw err;
+  } finally {
+    STATE.selfCheckRunning = false;
   }
 }
 

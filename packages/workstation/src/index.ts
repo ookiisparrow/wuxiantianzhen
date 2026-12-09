@@ -5,6 +5,7 @@ export * from "./drivers/egoCdpDriver.ts";
 export * from "./drivers/openApiDriver.ts";
 export * from "./egoDriver.ts";
 export * from "./jsonParsers.ts";
+export * from "./selfCheck.ts";
 export * from "./server.ts";
 export * from "./stateStore.ts";
 export * from "./taskQueue.ts";

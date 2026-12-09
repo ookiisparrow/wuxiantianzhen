@@ -57,6 +57,8 @@ export interface DispatchGroupExecutionInput {
   maxFreightFen: number;
   knownRefundedOrderIds: string[];
   mode: "assist_fill" | "confirm_once" | "full_auto";
+  /** Self-check dry-run flag: fills & reads back with assist_fill (never submits), then closes drawer & resets page. */
+  dryRunReset?: boolean;
 }
 
 export interface DispatchPageSnapshot {
@@ -81,6 +83,18 @@ export interface DispatchGroupExecutionResult {
   awaitingHumanConfirm?: boolean;
   capturedTrackingNos: string[];
   steps?: string[];
+  resetDone?: boolean;
+  error?: string;
+}
+
+export interface OnlinePostDomProbeResult {
+  ok: boolean;
+  finalUrl: string;
+  authRedirected: boolean;
+  captchaDetected: boolean;
+  foundSelectors: string[];
+  missingSelectors: string[];
+  visibleRowCount: number;
   error?: string;
 }
 
@@ -148,6 +162,11 @@ export interface EgoBrowserTransport {
     input: AddressPrefillExecutionInput;
     locators: DoudianLocatorsConfig["writers"]["addressModal"];
   }): Promise<AddressPrefillExecutionResult>;
+
+  /** Read-only DOM contract check on Doudian online-post page (verifies key selectors without submitting). */
+  probeOnlinePostDom?(params: {
+    locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+  }): Promise<OnlinePostDomProbeResult>;
 
   /** Optional graceful teardown for persistent browser worker sessions. */
   close?(): Promise<void>;
@@ -1211,12 +1230,22 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan }) => {
   }
 
   let selectedAddressText = "";
-  const selNative = scope.querySelector("[class*='sender'] select, [class*='address'] select");
-  if (selNative && selNative.selectedOptions?.[0]) {
-    selectedAddressText = (selNative.selectedOptions[0].textContent || "").trim();
+  if (drawer) {
+    const selNative = drawer.querySelector("[class*='sender'] select, [class*='address'] select");
+    if (selNative && selNative.selectedOptions?.[0]) {
+      selectedAddressText = (selNative.selectedOptions[0].textContent || "").trim();
+    } else {
+      const addrEl = drawer.querySelector(".aurora-select-selection-item, [class*='sender'] [class*='-select-selection-item'], [class*='address'] [class*='-select-selection-item'], .aurora-select");
+      selectedAddressText = norm(addrEl);
+    }
   } else {
-    const addrEl = scope.querySelector(".aurora-select-selection-item, [class*='sender'] [class*='-select-selection-item'], [class*='address'] [class*='-select-selection-item'], .aurora-select");
-    selectedAddressText = norm(addrEl);
+    const selNative = document.querySelector("[class*='sender'] select, [class*='address'] select");
+    if (selNative && selNative.selectedOptions?.[0]) {
+      selectedAddressText = (selNative.selectedOptions[0].textContent || "").trim();
+    } else {
+      const addrEl = document.querySelector("[class*='sender'] [class*='-select-selection-item'], [class*='address'] [class*='-select-selection-item']");
+      selectedAddressText = norm(addrEl);
+    }
   }
 
   const CARRIER_RE = /(中通快递|韵达快递|圆通快递|申通快递|极兔速递|京东物流|顺丰速运|邮政快递|中通|韵达|圆通|申通|极兔|京东|顺丰|邮政)/;
@@ -1433,6 +1462,32 @@ if (readyToProceed && INPUT.mode === "confirm_once") {
     capturedTrackingNos.push(...cdpTrackNos);
     ${finishSnippet}
   }
+} else if (INPUT.mode === "assist_fill" && INPUT.dryRunReset) {
+  await page.evaluate(async ({ loc }) => {
+    const isVis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const drawer = [...document.querySelectorAll(loc.drawerContainer || ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']")]
+      .filter((el) => isVis(el) && /发货地址|发货物流商|预估总报价|寄件并发货|立即下单/.test(el.textContent || ""))[0];
+    if (drawer) {
+      const closeBtn = drawer.querySelector("button[aria-label='Close'], [class*='drawer-close'], [class*='modal-close']")
+        || [...drawer.querySelectorAll("button")].find((b) => isVis(b) && /^(?:取\\s*消|关\\s*闭)$/.test((b.textContent || "").trim()));
+      if (closeBtn) closeBtn.click();
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    const searchEl = document.querySelector(loc.orderIdInput || "#order_id") || document.querySelector(loc.orderSearchTextarea || "#order_id");
+    if (searchEl && "value" in searchEl) {
+      const proto = searchEl.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(searchEl, "");
+      else searchEl.value = "";
+      searchEl.dispatchEvent(new Event("input", { bubbles: true }));
+      searchEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    for (const cb of document.querySelectorAll("tbody input[type='checkbox']:checked")) {
+      if (isVis(cb)) cb.click();
+    }
+  }, { loc: LOC });
+  steps.push("自检真单演练：已完成双快照回读，未点击提交，并已关闭抽屉清空搜索态");
+  ${finishSnippet}
 } else if (INPUT.mode === "assist_fill") {
   steps.push("assist_fill 模式：已保留填单页面供人工检查，未点击提交");
   if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME];
@@ -1446,6 +1501,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   firstSnapshot,
   secondSnapshot,
   submitted,
+  ...(INPUT.mode === "assist_fill" && INPUT.dryRunReset ? { resetDone: true } : {}),
   ...(ambiguous ? { ambiguous: true } : {}),
   ...(awaitingHumanConfirm ? { awaitingHumanConfirm: true } : {}),
   capturedTrackingNos,
@@ -1557,6 +1613,70 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
 }), "utf8");
 `,
         { egoBin, timeoutMs: 75_000, sessionId },
+      );
+    },
+
+    async probeOnlinePostDom({ locators }) {
+      const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post";
+      const finishSnippet = sessionId
+        ? `/* keep session warm */`
+        : `await task.finish({ keep: [] });`;
+      return runEgoNodeScript<OnlinePostDomProbeResult>(
+        (outFile) => `
+const fs = await import("node:fs");
+${buildOpenSpaceSnippet(spaceName, persistent)}
+const LOC = ${JSON.stringify(locators)};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: "domcontentloaded" }).catch(() => {});
+await sleep(2500);
+const finalUrl = String(await page.url());
+const authRedirected = /login|passport|account\\.jinritemai/i.test(finalUrl);
+const probe = await page.evaluate(({ loc }) => {
+  const isVis = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const norm = (el) => (el?.textContent ?? "").replace(/\\s+/g, " ").trim();
+  const bodyText = norm(document.body);
+  const captchaDetected = /安全验证|滑块验证|请完成验证|拖拽滑块|人机验证/.test(bodyText);
+  const foundSelectors = [];
+  const missingSelectors = [];
+
+  const searchInput = document.querySelector(loc.orderIdInput || "#order_id") || document.querySelector(loc.orderSearchTextarea || "#order_id");
+  if (searchInput && isVis(searchInput)) foundSelectors.push("orderSearchInput");
+  else missingSelectors.push("orderSearchInput");
+
+  const searchBtnText = loc.searchButtonText || "查询";
+  const searchBtn = [...document.querySelectorAll("button")].find((b) => isVis(b) && norm(b).includes(searchBtnText));
+  if (searchBtn) foundSelectors.push("searchButton");
+  else missingSelectors.push("searchButton");
+
+  const shippedTabText = loc.shippedTabText || "已寄件";
+  const shippedTab = [...document.querySelectorAll("[role='tab'], [class*='-tabs-tab'], button")].find((el) => isVis(el) && norm(el).includes(shippedTabText));
+  if (shippedTab) foundSelectors.push("shippedTab");
+  else missingSelectors.push("shippedTab");
+
+  const tableEl = document.querySelector("table, tbody, [class*='table']");
+  if (tableEl && isVis(tableEl)) foundSelectors.push("ordersTable");
+  else missingSelectors.push("ordersTable");
+
+  const visibleRowCount = [...document.querySelectorAll("tbody tr")].filter(isVis).length;
+  const openDrawerText = loc.openDrawerButtonText || "发起寄件";
+  const openDrawerBtn = [...document.querySelectorAll("button, a, [role='button']")].find((el) => isVis(el) && norm(el).includes(openDrawerText));
+  if (openDrawerBtn) foundSelectors.push("openDrawerButton");
+  else if (visibleRowCount > 0) missingSelectors.push("openDrawerButton");
+
+  return { captchaDetected, foundSelectors, missingSelectors, visibleRowCount };
+}, { loc: LOC });
+${finishSnippet}
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
+  ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors.length === 0,
+  finalUrl,
+  authRedirected,
+  captchaDetected: probe.captchaDetected,
+  foundSelectors: probe.foundSelectors,
+  missingSelectors: probe.missingSelectors,
+  visibleRowCount: probe.visibleRowCount,
+}), "utf8");
+`,
+        { egoBin, timeoutMs: 45_000, sessionId },
       );
     },
   };

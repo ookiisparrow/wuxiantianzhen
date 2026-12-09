@@ -1485,6 +1485,31 @@ function renderRightAutopilot() {
     Number(wsQueueCounts.paused_captcha || 0) +
     Number(wsQueueCounts.dead_letter || 0);
   const showWsQueueBar = Boolean(wsQueue && (wsQueue.breakerState !== "closed" || wsQueuePending > 0 || wsQueueBlocked > 0));
+  const sc = STATE.selfCheckReport || STATE.wsSnapshot?.lastSelfCheck || null;
+  const scBusy = Boolean(STATE.selfCheckRunning || STATE.wsSnapshot?.phase === "self_check");
+  const scBadgeCls = scBusy
+    ? "b-brand"
+    : !sc
+      ? "b-muted"
+      : sc.status === "green"
+        ? "b-ok"
+        : sc.status === "yellow"
+          ? "b-warn"
+          : "b-err";
+  const scBadgeTxt = scBusy
+    ? "自检中…"
+    : !sc
+      ? (STATE.wsOnline ? "待自检" : "助手离线")
+      : sc.status === "green"
+        ? (sc.counts?.healed > 0 ? `已自愈 ${sc.counts.healed}` : "自检通过")
+        : sc.status === "yellow"
+          ? `预警 ${sc.counts?.warn || 1}`
+          : `异常 ${sc.counts?.fail || 1}`;
+  const scSubTxt = scBusy
+    ? "正在分层探测链路与抖店状态…"
+    : sc
+      ? `${sc.summaryText} · ${formatCstDateTime(sc.checkedAt).slice(11)}${sc.fromCache ? " (缓存)" : ""}`
+      : (STATE.selfCheckError ? STATE.selfCheckError.slice(0, 48) : "开屏自动轻量检，点按钮跑真单演练");
 
   return `<aside id="rightAutopilotAside" class="col-right" aria-label="自动巡航与发件波次控制栏">
     <div class="sec-lbl">
@@ -1493,6 +1518,20 @@ function renderRightAutopilot() {
         <span class="badge ${STATE.wsOnline ? "b-brand" : "b-warn"}">${STATE.wsOnline ? "一键自动" : "手工兜底"}</span>
         <button class="btn btn-ghost btn-compact" data-toggle-right type="button">收起 ⇥</button>
       </div>
+    </div>
+
+    <div id="selfCheckRailStrip" style="background:var(--card);border:1px solid ${sc?.status === "red" ? "var(--err-line,#FECACA)" : sc?.status === "yellow" ? "var(--warn-line,#FDE68A)" : "var(--line)"};border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:5px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <div style="display:flex;align-items:center;gap:5px;min-width:0">
+          <strong style="font-size:var(--fs-xs)">寄件自检</strong>
+          <span class="badge ${scBadgeCls}">${escHtml(scBadgeTxt)}</span>
+        </div>
+        <div style="display:flex;gap:4px;flex-shrink:0">
+          <button class="btn btn-ghost btn-compact" id="btnOpenSelfCheckModal" type="button">详情</button>
+          <button class="btn btn-soft btn-compact" id="btnRunFullSelfCheck" ${scBusy || !STATE.wsOnline ? "disabled" : ""} type="button">${scBusy ? "自检中" : "一键自检"}</button>
+        </div>
+      </div>
+      <div class="q-sub" style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${escHtml(scSubTxt)}">${escHtml(scSubTxt)}</div>
     </div>
 
     ${wsRunning ? `<div class="urgent-strip" style="background:var(--brand-soft);border-color:var(--brand);color:var(--brand-dark)">
@@ -1919,6 +1958,93 @@ export function renderLightboxContent() {
     approveBtn.disabled = false;
     approveBtn.textContent = task.primaryLabel;
   }
+}
+
+export function renderSelfCheckModalBody() {
+  const el = document.getElementById("selfCheckModalBody");
+  if (!el) return;
+  const sc = STATE.selfCheckReport || STATE.wsSnapshot?.lastSelfCheck || null;
+  const scBusy = Boolean(STATE.selfCheckRunning || STATE.wsSnapshot?.phase === "self_check");
+  const rerunBtn = document.getElementById("btnSelfCheckRerunFull");
+  if (rerunBtn) {
+    rerunBtn.disabled = scBusy || !STATE.wsOnline;
+    rerunBtn.textContent = scBusy ? "正在全量自检…" : "立即全量自检";
+  }
+
+  if (scBusy && !sc) {
+    el.innerHTML = `<div class="sub-panel"><strong>⏳ 正在执行分层自检（L1–L4）…</strong><div class="q-sub">依次核对云端凭证与配置、抖店登录/滑块、地址簿与退单碰撞、在线寄件页 DOM 契约及真单不提交演练。</div></div>`;
+    return;
+  }
+  if (!sc) {
+    el.innerHTML = `<div class="sub-panel"><strong>尚未生成寄件自检报告</strong><div class="q-sub">${STATE.wsOnline ? "点击右上角「立即全量自检」即可执行 L1–L4 完整体检（含真单不提交演练）。" : "请先启动本机工作站（npm run workstation）连接 ws://127.0.0.1:3881。"}</div>${STATE.selfCheckError ? `<div class="field-error" style="margin-top:6px">${escHtml(STATE.selfCheckError)}</div>` : ""}</div>`;
+    return;
+  }
+
+  const statusMeta = {
+    pass: { lbl: "通过", cls: "b-ok" },
+    healed: { lbl: "已自动修复", cls: "b-brand" },
+    warn: { lbl: "预警", cls: "b-warn" },
+    fail: { lbl: "异常", cls: "b-err" },
+    skipped: { lbl: "已跳过", cls: "b-muted" },
+  };
+  const layerTitles = {
+    L1: "L1 · 本地与云端底座（含静默自愈）",
+    L2: "L2 · 抖店会话与风控状态",
+    L3: "L3 · 地址簿槽位、待发织女与退单碰撞",
+    L4: "L4 · 在线寄件 DOM 契约与真单不提交演练",
+  };
+  const overallCls = sc.status === "green" ? "b-ok" : sc.status === "yellow" ? "b-warn" : "b-err";
+  const overallTxt = sc.status === "green" ? "绿灯可发" : sc.status === "yellow" ? "黄灯预警（不阻断）" : "红灯异常（建议先修，不阻断）";
+
+  const groupedHtml = ["L1", "L2", "L3", "L4"].map((layer) => {
+    const list = (sc.items || []).filter((it) => it.layer === layer);
+    if (!list.length) return "";
+    return `
+      <div class="sub-panel" style="display:flex;flex-direction:column;gap:6px">
+        <strong style="font-size:var(--fs-xs);color:var(--ink-mid)">${layerTitles[layer]}</strong>
+        ${list.map((it) => {
+          const sm = statusMeta[it.status] || statusMeta.pass;
+          return `<div class="row-item" style="padding:7px 9px;align-items:flex-start">
+            <div style="flex:1;min-width:0">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${escHtml(it.label)}</strong>
+                <span class="badge ${sm.cls}">${sm.lbl}</span>
+                <span class="q-sub">${Number(it.durationMs || 0)} ms</span>
+              </div>
+              <div style="font-size:var(--fs-xs);margin-top:3px;color:var(--ink)">${escHtml(it.summary || "")}</div>
+              ${it.detail ? `<div class="q-sub" style="margin-top:2px;word-break:break-all">${escHtml(it.detail)}</div>` : ""}
+              ${it.hint ? `<div style="font-size:11px;color:var(--brand);margin-top:3px">建议：${escHtml(it.hint)}</div>` : ""}
+            </div>
+          </div>`;
+        }).join("")}
+      </div>
+    `;
+  }).join("");
+
+  const dr = sc.dryRunReadback;
+  const dryRunHtml = dr ? `
+    <div class="sub-panel">
+      <div class="kv-line">
+        <strong>真单「填单不提交」回读证据（单号 ${escHtml(dr.orderId)}）</strong>
+        <span class="badge ${dr.allGatesGreen && !dr.submitted ? "b-ok" : "b-err"}">${dr.submitted ? "异常：误提交" : dr.allGatesGreen ? "5 锁全绿 · 未提交" : "5 锁未过 · 未提交"}</span>
+      </div>
+      <div class="q-sub">织女 ${escHtml(dr.weaverNo)} · 命中发件址：${escHtml(dr.selectedAddressText || "未命中")}</div>
+      <div class="q-sub">快递：${escHtml(dr.selectedCarrierText || "未选中")} · 试算运费：${dr.estimatedFreightFen !== null ? `¥${fenToYuan(dr.estimatedFreightFen)}` : "未读到"}（上限 ¥${fenToYuan(dr.maxFreightFen)}）· 页面已重置：${dr.resetDone ? "是" : "否"}</div>
+      ${dr.blockingReasons?.length ? `<div class="field-error" style="margin-top:4px">${escHtml(dr.blockingReasons.join("；"))}</div>` : ""}
+    </div>
+  ` : "";
+
+  el.innerHTML = `
+    <div class="sub-panel">
+      <div class="kv-line">
+        <strong>${sc.mode === "full" ? "全量自检（L1–L4）" : "开屏轻量自检（L1–L3）"}${sc.fromCache ? " · 5 分钟防抖缓存" : ""}</strong>
+        <span class="badge ${overallCls}">${overallTxt}</span>
+      </div>
+      <div class="q-sub">${escHtml(sc.summaryText)} · 耗时 ${Number(sc.durationMs || 0)} ms · 体检于 ${escHtml(formatCstDateTime(sc.checkedAt))}${scBusy ? " · 正在重新体检…" : ""}</div>
+    </div>
+    ${dryRunHtml}
+    ${groupedHtml}
+  `;
 }
 
 export function renderMoreNavBody() {

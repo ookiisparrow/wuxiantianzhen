@@ -1,4 +1,6 @@
 import {
+  evaluateFourDispatchGates,
+  validateDoubleSnapshotEqual,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type DispatchWaveOptions,
@@ -14,7 +16,7 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
-import type { EgoBrowserTransport, PassiveCaptureResult } from "../egoDriver.ts";
+import type { EgoBrowserTransport, OnlinePostDomProbeResult, PassiveCaptureResult } from "../egoDriver.ts";
 import {
   mergeDoudianAddressBookResponses,
   mergeDoudianAftersaleResponses,
@@ -497,5 +499,181 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       locators: this.locators,
       addressBook,
     });
+  }
+
+  /** Fast L2/L3 probe: captures Doudian address book & checks login/captcha status. */
+  async probeSessionAndAddressBook(): Promise<{
+    authRedirected: boolean;
+    captchaDetected: boolean;
+    finalUrl: string;
+    addressBook: ParsedDoudianAddressBook;
+  }> {
+    const ep = this.locators.passiveJsonEndpoints.addressList;
+    if (!ep) throw new Error("未配置抖店地址库端点 addressList");
+    const cap = await this.opts.transport.capturePassiveJson({
+      pageUrl: ep.pageUrl,
+      urlPatterns: ep.urlPatterns,
+      paginate: true,
+      maxPages: 10,
+    });
+    const addressBook = mergeDoudianAddressBookResponses(cap.responses);
+    return {
+      authRedirected: cap.authRedirected,
+      captchaDetected: cap.captchaDetected,
+      finalUrl: cap.finalUrl,
+      addressBook,
+    };
+  }
+
+  /** Fast L3 probe: captures recent Doudian aftersale/refund orders to detect collisions before dispatch. */
+  async probeActiveAftersalesFast(): Promise<{
+    authRedirected: boolean;
+    captchaDetected: boolean;
+    activeRefundOrderIds: string[];
+  }> {
+    const ep = this.locators.passiveJsonEndpoints.aftersaleList;
+    if (!ep) throw new Error("未配置抖店售后列表端点 aftersaleList");
+    const cap = await this.opts.transport.capturePassiveJson({
+      pageUrl: ep.pageUrl,
+      urlPatterns: ep.urlPatterns,
+      paginate: true,
+      maxPages: 3,
+    });
+    const merged = mergeDoudianAftersaleResponses(cap.responses);
+    return {
+      authRedirected: cap.authRedirected,
+      captchaDetected: cap.captchaDetected,
+      activeRefundOrderIds: [...new Set(merged.rows.map((r) => r.externalOrderId))],
+    };
+  }
+
+  /** L4 read-only DOM contract check on Doudian online-post page. */
+  async probeOnlinePostDomContract(): Promise<OnlinePostDomProbeResult | null> {
+    if (!this.opts.transport.probeOnlinePostDom) return null;
+    return this.opts.transport.probeOnlinePostDom({
+      locators: this.locators.writers.onlinePost,
+    });
+  }
+
+  /**
+   * L4 dry-run fill on a real pending order (mode: assist_fill, dryRunReset: true).
+   * Strictly NEVER clicks submit (`submitted === false`), verifies 5-lock gates + double snapshot, then resets page.
+   */
+  async dryRunOnlinePostSingleOrder(params: {
+    group: DoudianDispatchGroupItem;
+    orderId: string;
+    liveRefundedOrderIds: readonly string[];
+  }): Promise<{
+    ok: boolean;
+    orderId: string;
+    weaverId: string;
+    weaverNo: string;
+    doudianAddressAlias: string;
+    selectedAddressText: string;
+    selectedCarrierText: string;
+    estimatedFreightFen: number | null;
+    maxFreightFen: number;
+    allGatesGreen: boolean;
+    blockingReasons: string[];
+    submitted: boolean;
+    resetDone: boolean;
+  }> {
+    const liveCfg = this.opts.getLiveConfig?.() ?? {};
+    const primaryCarrier = liveCfg.primaryCarrier ?? this.opts.primaryCarrier ?? "韵达快递";
+    const fallbackCarrier = liveCfg.fallbackCarrier ?? this.opts.fallbackCarrier ?? "中通快递";
+    const maxFreightFen = liveCfg.maxFreightFen ?? this.opts.maxFreightFen ?? 600;
+    const groupExcludedCarriers = [...new Set((params.group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
+
+    const exec = await this.opts.transport.executeOnlinePostGroup({
+      input: {
+        weaverId: params.group.weaverId,
+        weaverNo: params.group.weaverNo,
+        doudianAddressAlias: params.group.doudianAddressAlias,
+        targetOrderIds: [params.orderId],
+        primaryCarrier,
+        fallbackCarrier,
+        blockedCarriers: params.group.blockedCarriers,
+        ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
+        preferJdUrgentRelay: params.group.preferJdUrgentRelay,
+        maxFreightFen,
+        knownRefundedOrderIds: [...params.liveRefundedOrderIds],
+        mode: "assist_fill",
+        dryRunReset: true,
+      },
+      locators: this.locators.writers.onlinePost,
+    });
+
+    const gate1 = evaluateFourDispatchGates({
+      targetOrderIds: [params.orderId],
+      selectedOrderIds: exec.firstSnapshot.selectedOrderIds,
+      weaverNo: params.group.weaverNo,
+      matchedAddressOptions: exec.firstSnapshot.matchedAddressOptions,
+      duplicateAddressDetected: exec.firstSnapshot.duplicateAddressDetected,
+      verifiedUniqueCount: exec.firstSnapshot.verifiedUniqueAddressCount,
+      selectedAddressText: exec.firstSnapshot.selectedAddressText,
+      selectedCarrierText: exec.firstSnapshot.selectedCarrierText,
+      primaryCarrier,
+      fallbackCarrier,
+      blockedCarriers: params.group.blockedCarriers,
+      ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
+      preferJdUrgentRelay: params.group.preferJdUrgentRelay,
+      estimatedFreightFen: exec.firstSnapshot.estimatedFreightFen,
+      perPackageFreightFen: exec.firstSnapshot.perPackageFreightFen,
+      maxFreightFen,
+      blockingAlerts: exec.firstSnapshot.blockingAlerts,
+      knownRefundedOrderIds: params.liveRefundedOrderIds,
+      rowRefundedOrderIds: exec.firstSnapshot.rowRefundedOrderIds,
+    });
+
+    const blockingReasons: string[] = [];
+    if (!gate1.allGreen) {
+      for (const g of gate1.gates) {
+        if (!g.passed && g.detail) blockingReasons.push(g.detail);
+      }
+    }
+    if (exec.secondSnapshot) {
+      const gate2 = evaluateFourDispatchGates({
+        targetOrderIds: [params.orderId],
+        selectedOrderIds: exec.secondSnapshot.selectedOrderIds,
+        weaverNo: params.group.weaverNo,
+        matchedAddressOptions: exec.secondSnapshot.matchedAddressOptions,
+        duplicateAddressDetected: exec.secondSnapshot.duplicateAddressDetected,
+        verifiedUniqueCount: exec.secondSnapshot.verifiedUniqueAddressCount,
+        selectedAddressText: exec.secondSnapshot.selectedAddressText,
+        selectedCarrierText: exec.secondSnapshot.selectedCarrierText,
+        primaryCarrier,
+        fallbackCarrier,
+        blockedCarriers: params.group.blockedCarriers,
+        ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
+        preferJdUrgentRelay: params.group.preferJdUrgentRelay,
+        estimatedFreightFen: exec.secondSnapshot.estimatedFreightFen,
+        perPackageFreightFen: exec.secondSnapshot.perPackageFreightFen,
+        maxFreightFen,
+        blockingAlerts: exec.secondSnapshot.blockingAlerts,
+        knownRefundedOrderIds: params.liveRefundedOrderIds,
+        rowRefundedOrderIds: exec.secondSnapshot.rowRefundedOrderIds,
+      });
+      const dbl = validateDoubleSnapshotEqual(gate1, gate2);
+      if (!dbl.valid && dbl.reason) blockingReasons.push(dbl.reason);
+    }
+    if (exec.submitted) {
+      blockingReasons.push("演练安全断言异常：dryRun 触发了提交");
+    }
+
+    return {
+      ok: blockingReasons.length === 0 && !exec.submitted,
+      orderId: params.orderId,
+      weaverId: params.group.weaverId,
+      weaverNo: params.group.weaverNo,
+      doudianAddressAlias: params.group.doudianAddressAlias,
+      selectedAddressText: exec.firstSnapshot.selectedAddressText,
+      selectedCarrierText: exec.firstSnapshot.selectedCarrierText,
+      estimatedFreightFen: exec.firstSnapshot.estimatedFreightFen,
+      maxFreightFen,
+      allGatesGreen: blockingReasons.length === 0,
+      blockingReasons,
+      submitted: Boolean(exec.submitted),
+      resetDone: Boolean(exec.resetDone),
+    };
   }
 }

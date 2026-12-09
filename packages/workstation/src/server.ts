@@ -383,6 +383,38 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         return sendJson(res, 200, { ok: true, data: engine.getSnapshot() });
       }
 
+      if (req.method === "GET" && p === "/api/workstation/self-check") {
+        return sendJson(res, 200, { ok: true, data: engine.getLastSelfCheck() ?? null });
+      }
+
+      if (req.method === "POST" && p === "/api/workstation/self-check") {
+        const body = await readJsonBody(req);
+        const mode = body.mode === "full" ? "full" : "light";
+        const force = body.force === true;
+        const healedNotes: string[] = [];
+        const configPatch: Partial<WorkstationConfig> = {};
+        if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim() && body.cloudEndpointUrl.trim() !== cloudEndpointUrl) {
+          cloudEndpointUrl = body.cloudEndpointUrl.trim();
+          configPatch.cloudEndpointUrl = cloudEndpointUrl;
+          healedNotes.push("已自动更新云端网关地址");
+        }
+        if (typeof body.cloudAdminToken === "string" && body.cloudAdminToken.trim() && body.cloudAdminToken.trim() !== cloudAdminToken) {
+          cloudAdminToken = body.cloudAdminToken.trim();
+          configPatch.cloudAdminToken = cloudAdminToken;
+          healedNotes.push("已自动刷新云端管理员凭证");
+        }
+        if (Object.keys(configPatch).length > 0) {
+          engine.updateConfig(configPatch);
+        }
+        const report = await engine.runSelfCheck({
+          mode,
+          force,
+          queueSnapshot: taskQueue.getSnapshot(),
+          healedNotes,
+        });
+        return sendJson(res, 200, { ok: true, data: report });
+      }
+
       if (req.method === "POST" && p === "/api/workstation/sync-readonly") {
         const data = await engine.runReadonlySixPageSweep();
         return sendJson(res, 200, { ok: true, data });

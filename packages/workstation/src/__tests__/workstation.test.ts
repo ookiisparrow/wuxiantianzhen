@@ -1329,3 +1329,205 @@ test("M9: WorkstationTaskQueue auto-drains retries via timer, deduplicates pause
     q.dispose();
   }
 });
+
+// ============================================================================
+// M10: Automated Shipping Self-Check (L1-L4, 5-min light cooldown, silent heal, 0-order skip, real-order dry-run reset)
+// ============================================================================
+test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent credential heal, 0-order fallback, dry-run non-submit reset & failure alerts", async () => {
+  let captureCalls = 0;
+  let dryRunCalls = 0;
+  let lastDryRunInput: Record<string, unknown> | undefined;
+  let simAuthExpired = false;
+  let simMissingAddr = false;
+  let simRefundOrder = false;
+  let simMissingDom = false;
+  let simGroups: Array<Record<string, unknown>> = [];
+
+  const mockCloud: WorkstationCloudClient = {
+    async invoke<T = unknown>(action: string): Promise<T> {
+      if (action === "admin.getSettingsSnapshot") {
+        return { doudian: { driver: "ego_cdp", shipPolicy: "dual", presaleCoolMin: 120, spotCoolMin: 30 } } as unknown as T;
+      }
+      if (action === "admin.systemHealthCheck") {
+        return {
+          healthy: true,
+          status: "green",
+          checks: {
+            ledgerReconcile: { status: "green", summary: "账本 0 差" },
+            deadLetters: { status: "green", summary: "0 死信", metrics: { openCount: 0 } },
+            taxHeadroom: { status: "green", summary: "免税余量充裕" },
+          },
+        } as unknown as T;
+      }
+      if (action === "admin.overview") {
+        return { doudianDispatchGroups: simGroups } as unknown as T;
+      }
+      return {} as unknown as T;
+    },
+  };
+
+  const mockTransport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      captureCalls++;
+      if (simAuthExpired) {
+        return { pageUrl, finalUrl: "https://fxg.jinritemai.com/login/common", authRedirected: true, captchaDetected: false, responses: [] };
+      }
+      if (pageUrl.includes("address-list")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{
+            url: "/shopuser/tshopuser/getAfterSaleList",
+            status: 200,
+            body: {
+              data: {
+                normal_address_count: 12,
+                list: simMissingAddr
+                  ? []
+                  : [{ address_id: "addr_1", user_name: "D1-ZJ26018-林姨", mobile: "13800138018", province: "浙江省", city: "杭州市", town: "西湖区", detail: "文三路1号", is_default: 0, is_send_default: 0 }],
+              },
+            },
+          }],
+        };
+      }
+      if (pageUrl.includes("aftersale")) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [{
+            url: "/after_sale/pc/list",
+            status: 200,
+            body: {
+              data: {
+                list: simRefundOrder ? [{ shop_order_id: "695812345678901234", aftersale_status_text: "待商家同意退货" }] : [],
+              },
+            },
+          }],
+        };
+      }
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async executeCloneListing() { throw new Error("unused"); },
+    async executeStockDrawerUpdate() { throw new Error("unused"); },
+    async executeAddressModalPrefill() { throw new Error("unused"); },
+    async probeOnlinePostDom({ locators }) {
+      return {
+        ok: !simMissingDom,
+        finalUrl: locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post",
+        authRedirected: false,
+        captchaDetected: false,
+        foundSelectors: simMissingDom ? ["orderSearchInput"] : ["orderSearchInput", "searchButton", "shippedTab", "ordersTable", "openDrawerButton"],
+        missingSelectors: simMissingDom ? ["searchButton", "ordersTable"] : [],
+        visibleRowCount: simGroups.length > 0 ? 1 : 0,
+      };
+    },
+    async executeOnlinePostGroup({ input }) {
+      dryRunCalls++;
+      lastDryRunInput = input as unknown as Record<string, unknown>;
+      const snap = {
+        selectedOrderIds: [...input.targetOrderIds],
+        matchedAddressOptions: ["D1-ZJ26018-林姨 浙江省杭州市西湖区文三路1号"],
+        duplicateAddressDetected: false,
+        verifiedUniqueAddressCount: 1,
+        selectedAddressText: "D1-ZJ26018-林姨 浙江省杭州市西湖区文三路1号",
+        selectedCarrierText: "韵达快递",
+        estimatedFreightFen: 350,
+        perPackageFreightFen: [350],
+        blockingAlerts: [],
+        rowRefundedOrderIds: [],
+      };
+      return {
+        ok: true,
+        firstSnapshot: snap,
+        secondSnapshot: snap,
+        submitted: false,
+        resetDone: Boolean(input.dryRunReset),
+        capturedTrackingNos: [],
+      };
+    },
+  };
+
+  const ws = createWorkstationServer({
+    statePath: null,
+    queuePath: null,
+    cloudClient: mockCloud,
+    transport: mockTransport,
+    initialConfig: { cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", cloudAdminToken: "" },
+  });
+  await new Promise<void>((resolve) => ws.server.listen(0, "127.0.0.1", resolve));
+  const addr = ws.server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  try {
+    const callSelfCheck = async (body: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${port}/api/workstation/self-check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3880" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(r.status, 200);
+      return ((await r.json()) as { ok: boolean; data: any }).data;
+    };
+
+    // 1) Light check auto-heals missing token & caches for 5 minutes
+    const light1 = await callSelfCheck({ mode: "light", force: false, cloudAdminToken: "fresh_jwt_token_123" });
+    assert.equal(light1.status, "green");
+    assert.equal(light1.fromCache, false);
+    assert.equal(light1.counts.healed, 1, "fresh token must be silently healed and marked healed");
+    assert.equal(light1.items.find((i: any) => i.layer === "L4")?.status, "skipped");
+    const callsAfterLight1 = captureCalls;
+
+    const light2 = await callSelfCheck({ mode: "light", force: false, cloudAdminToken: "fresh_jwt_token_123" });
+    assert.equal(light2.fromCache, true, "repeat light check inside 5m cooldown must return cached report");
+    assert.equal(captureCalls, callsAfterLight1, "cached light check must not hit browser transport");
+
+    // 2) Full check with 0 pending orders gracefully skips dry-run
+    const fullZero = await callSelfCheck({ mode: "full", force: true });
+    assert.equal(fullZero.status, "green");
+    assert.equal(fullZero.items.find((i: any) => i.id === "online_post_dom_contract")?.status, "pass");
+    assert.equal(fullZero.items.find((i: any) => i.id === "online_post_dry_run")?.status, "skipped");
+    assert.equal(dryRunCalls, 0);
+
+    // 3) Full check with real pending order runs assist_fill + dryRunReset, never submits, returns readback
+    simGroups = [{
+      weaverId: "usr_w_18",
+      weaverNo: "ZJ26018",
+      doudianAddressAlias: "D1-ZJ26018-林姨",
+      unscheduledPackageCount: 1,
+      unscheduledCommaOrderIds: "695812345678901234",
+      commaOrderIds: "695812345678901234",
+      riskLevel: "normal",
+    }];
+    const fullReal = await callSelfCheck({ mode: "full", force: true });
+    assert.equal(fullReal.status, "green");
+    assert.equal(dryRunCalls, 1);
+    assert.equal(lastDryRunInput?.mode, "assist_fill");
+    assert.equal(lastDryRunInput?.dryRunReset, true);
+    assert.equal(fullReal.dryRunReadback?.submitted, false);
+    assert.equal(fullReal.dryRunReadback?.resetDone, true);
+    assert.equal(fullReal.dryRunReadback?.estimatedFreightFen, 350);
+
+    // 4) Failure detection: missing address alias + refund collision + broken DOM selector + auth expired
+    simMissingAddr = true;
+    simRefundOrder = true;
+    simMissingDom = true;
+    const fullBad = await callSelfCheck({ mode: "full", force: true });
+    assert.equal(fullBad.status, "red");
+    assert.equal(fullBad.items.find((i: any) => i.id === "dispatch_weaver_aliases")?.status, "fail");
+    assert.equal(fullBad.items.find((i: any) => i.id === "dispatch_refund_collision")?.status, "fail");
+    assert.equal(fullBad.items.find((i: any) => i.id === "online_post_dom_contract")?.status, "fail");
+    assert.equal(fullBad.items.find((i: any) => i.id === "online_post_dry_run")?.status, "skipped");
+
+    simAuthExpired = true;
+    const authBad = await callSelfCheck({ mode: "light", force: true });
+    assert.equal(authBad.status, "red");
+    assert.equal(authBad.items.find((i: any) => i.id === "doudian_session")?.status, "fail");
+  } finally {
+    ws.closeTransport();
+    ws.wsHub.closeAll();
+    await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+  }
+});
