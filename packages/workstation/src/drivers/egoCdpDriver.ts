@@ -89,6 +89,12 @@ export interface EgoCdpDriverOptions {
   dispatchCheckpointPath?: string | null;
   /** S-09: Emergency stop predicate checked before each weaver or SKU item. */
   shouldAbort?: () => boolean;
+  /** Minimum delay (ms) between consecutive `previewOnline` calls to prevent Doudian WAF captcha bursts (default 1200ms). */
+  previewPacingMs?: number;
+  /** Maximum unmapped products to blind-probe via `previewOnline` in a single stock cruise (default 3). */
+  maxBlindPreviewProbes?: number;
+  /** Clock override for deterministic tests. */
+  nowFn?: () => number;
 }
 
 export interface ReadonlyAuditSummary {
@@ -285,6 +291,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   private readonly opts: EgoCdpDriverOptions;
   private readonly locators: DoudianLocatorsConfig;
   private readonly learnedProductIdBySku = new Map<string, string>();
+  private readonly unmatchedSkuUntil = new Map<string, number>();
   private syncCursors: SyncCursorsState;
   private shouldAbortFn?: () => boolean;
 
@@ -473,11 +480,25 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     } else {
       const nowSec = Math.floor(Date.now() / 1000);
       const sweepCutoffSec = nowSec - 14 * 86400;
+      let riskAborted = false;
+      const makeEmptyCapture = (key: string): PassiveCaptureResult => {
+        const ep = this.locators.passiveJsonEndpoints[key];
+        return {
+          pageUrl: ep?.pageUrl ?? "",
+          finalUrl: ep?.pageUrl ?? "",
+          authRedirected: false,
+          captchaDetected: false,
+          responses: [],
+        };
+      };
       const safeCapture = async (
         key: string,
         label: string,
         capOpts?: { maxPages?: number; stopBeforeEpochSec?: number },
       ): Promise<PassiveCaptureResult> => {
+        if (riskAborted || this.shouldAbortFn?.()) {
+          return makeEmptyCapture(key);
+        }
         const ep = this.locators.passiveJsonEndpoints[key]!;
         const directKind: DirectFetchEndpointKind | undefined =
           key === "orderList" || key === "aftersaleList" || key === "parcelCenter" || key === "shippingBill"
@@ -494,6 +515,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         });
         if (cap.authRedirected) authRedirectedPages.push(label);
         if (cap.captchaDetected) captchaPages.push(label);
+        if (cap.authRedirected || cap.captchaDetected) riskAborted = true;
         return cap;
       };
 
@@ -591,10 +613,26 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     }
 
     const minInc = 3;
+    const nowFn = this.opts.nowFn ?? Date.now;
+    const nowMs = nowFn();
+    for (const [cachedSku, cachedUntil] of this.unmatchedSkuUntil) {
+      if (nowMs >= cachedUntil) this.unmatchedSkuUntil.delete(cachedSku);
+    }
+    const previewPacingMs = Math.max(0, this.opts.previewPacingMs ?? 1200);
+    const maxBlindProbes = Math.max(0, Math.floor(this.opts.maxBlindPreviewProbes ?? 3));
+    const UNMATCHED_SKU_NEGATIVE_TTL_MS = 6 * 60 * 60_000;
     const previewCache = new Map<string, ParsedDoudianSkuPreview | null>();
     const discoveredSkuMap: Record<string, string> = {};
+    let previewCallsMade = 0;
+    let blindProbesUsed = 0;
     const loadPreview = async (productId: string): Promise<ParsedDoudianSkuPreview | null> => {
       if (previewCache.has(productId)) return previewCache.get(productId) ?? null;
+      if (previewCallsMade > 0 && previewPacingMs > 0) {
+        const jitterMs = Math.floor(Math.random() * Math.min(400, previewPacingMs));
+        await new Promise((r) => setTimeout(r, previewPacingMs + jitterMs));
+        if (this.shouldAbortFn?.()) return null;
+      }
+      previewCallsMade++;
       const res = await fetchPreview.call(this.opts.transport, productId);
       if (res.authRedirected) {
         throw new Error(`AUTH_EXPIRED: 抖店商品库存预览（${productId}）登录已失效，请在 ego lite 中重新扫码登录`);
@@ -611,7 +649,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (parsed) {
         for (const s of parsed.skus) {
           if (s.code) {
-            discoveredSkuMap[s.code.trim().toUpperCase()] = productId;
+            const skuKey = s.code.trim().toUpperCase();
+            discoveredSkuMap[skuKey] = productId;
+            this.unmatchedSkuUntil.delete(skuKey);
           }
         }
       }
@@ -629,16 +669,30 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const cleanSku = target.skuCode.trim().toUpperCase();
       let productId = target.productId?.trim() || this.learnedProductIdBySku.get(cleanSku) || discoveredSkuMap[cleanSku];
 
-      // B-07: Resolve 0-order SKU codes via previewOnline across uninspected shelf products
-      if (!productId) {
+      // B-07 (hardened anti-captcha): Only blind-probe `previewOnline` when whitelisted for auto stock sync,
+      // not in 6h negative cache, and within the per-run cap (`maxBlindProbes`) with human pacing between calls.
+      const negativeUntil = this.unmatchedSkuUntil.get(cleanSku) ?? 0;
+      if (negativeUntil > 0 && nowMs >= negativeUntil) {
+        this.unmatchedSkuUntil.delete(cleanSku);
+      }
+      let hitBlindCap = false;
+      if (!productId && target.allowAutoIncrease !== false && nowMs >= negativeUntil) {
         for (const p of products) {
           if (this.shouldAbortFn?.()) break;
           if (previewCache.has(p.productId)) continue;
+          if (blindProbesUsed >= maxBlindProbes) {
+            hitBlindCap = true;
+            break;
+          }
+          blindProbesUsed++;
           const pv = await loadPreview(p.productId);
           if (pv?.skus.some((s) => s.code.trim().toUpperCase() === cleanSku)) {
             productId = p.productId;
             break;
           }
+        }
+        if (!productId && !hitBlindCap && !this.shouldAbortFn?.()) {
+          this.unmatchedSkuUntil.set(cleanSku, nowFn() + UNMATCHED_SKU_NEGATIVE_TTL_MS);
         }
       }
       if (this.shouldAbortFn?.()) break;
@@ -651,7 +705,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             skuCode: target.skuCode,
             targetStock: target.targetStock,
             action: "skipped_not_found",
-            message: `商品列表与 previewOnline 中均未匹配到商家编码 ${target.skuCode}`,
+            message: hitBlindCap
+              ? `本轮盲查已达防风控上限（${maxBlindProbes} 款），跳过未绑定商家编码 ${target.skuCode}`
+              : nowMs < negativeUntil
+                ? `未绑定商家编码 ${target.skuCode} 处于 6 小时防重复盲查冷却期`
+                : `商品列表与 previewOnline 中均未匹配到商家编码 ${target.skuCode}`,
           });
         }
         continue;
@@ -1446,10 +1504,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     // 2. 针对异步延迟出号或批量多单的目标订单，按退避阶梯精准核对 parcelCenter（仅认 targetOrderIds 命中的真实运单号）
     if (pendingOrderToDetailIdx.size > 0) {
       const delays = this.opts.waybillRetryDelaysMs ?? [2500, 4000, 6000];
+      const abortBackfill = opts.shouldAbort ?? this.shouldAbortFn;
       const recoveredRows: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> = [];
       for (const delayMs of delays) {
-        if (pendingOrderToDetailIdx.size === 0) break;
+        if (pendingOrderToDetailIdx.size === 0 || abortBackfill?.()) break;
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        if (abortBackfill?.()) break;
         try {
           const parcelCap = await this.captureEndpoint("parcelCenter", "发后运单回补核对", {
             paginate: true,
@@ -1471,7 +1531,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             detail.trackingNos = [...nextTracks];
             pendingOrderToDetailIdx.delete(row.externalOrderId);
           }
-        } catch {
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (/CAPTCHA_REQUIRED|AUTH_EXPIRED/i.test(errMsg)) {
+            throw err;
+          }
           // Retry on next backoff step
         }
       }
@@ -1512,6 +1576,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
     const nowSec = Math.floor(Date.now() / 1000);
+    if (this.shouldAbortFn?.()) {
+      throw new Error("ABORTED: 收到停止指令，已中止包裹与运费对账");
+    }
     // B-03: Split parcel capture into 5-day active parcels + 21-day signed parcels (`packageState: "3"`)
     const parcelCutoffSec = this.syncCursors.parcelWatermarkSec
       ? Math.max(nowSec - 5 * 86400, this.syncCursors.parcelWatermarkSec - 24 * 3600)
@@ -1525,6 +1592,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     if (parcelCap.truncated) {
       throw new Error("包裹中心分页采集不完整（truncated），按 Fail-Closed 中止对账");
     }
+    if (this.shouldAbortFn?.()) {
+      throw new Error("ABORTED: 收到停止指令，已中止包裹与运费对账");
+    }
     const signedParcelCap = await this.captureEndpoint("parcelCenter", "包裹中心(21天签收)", {
       paginate: true,
       maxPages: 60,
@@ -1534,6 +1604,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     });
     if (signedParcelCap.truncated) {
       throw new Error("包裹中心 21 天签收分页采集不完整（truncated），按 Fail-Closed 中止对账");
+    }
+    if (this.shouldAbortFn?.()) {
+      throw new Error("ABORTED: 收到停止指令，已中止包裹与运费对账");
     }
 
     // B-09: Pass watermark cutoff to QuerySettlementList (egoDriver adds an extra 24h window cushion -> 48h total overlap)
@@ -1737,6 +1810,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       paginate: true,
       maxPages: 10,
       preferMaxPageSize: true,
+      noAutoRecover: true,
       directFetchKind: "aftersaleList",
       applyTimeStartSec: nowSec - 30 * 86400,
     });

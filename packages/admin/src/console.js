@@ -24,6 +24,7 @@ import {
   callWorkstation,
   connectWorkstationWs,
   copyTextSafe,
+  defaultProdDraft,
   downloadBlobFile,
   downloadTextFile,
   encodePairingCode,
@@ -35,7 +36,6 @@ import {
   isAdminAuthed,
   isLoopbackOriginPage,
   isValidHttpUrl,
-  loadAnalytics,
   loadCatalogStudio,
   loadRecruitState,
   loadSettings,
@@ -44,6 +44,8 @@ import {
   loadTabData,
   loadTickets,
   loadWeaversAndReviewers,
+  loadWorkstationRiskIncidents,
+  localStorageGet,
   localStorageSet,
   parseBoundedInt,
   parseHHMMMinutes,
@@ -61,7 +63,6 @@ import {
   yuanToFenInt,
 } from "./f3b3Core.js";
 import {
-  effectiveRightCollapsed,
   getActivePart,
   patchProductDerivedUI,
   readyStats,
@@ -69,14 +70,17 @@ import {
   renderAuthModalBody,
   renderCoolingModalBody,
   renderLightboxContent,
-  renderMoreNavBody,
   renderOfflineShipModalBody,
+  renderPhonePreviewModalBody,
   renderReviewerModalBody,
   renderSafeStockModalBody,
   renderSelfCheckModalBody,
   renderSettlementModalBody,
+  renderSpotlightBody,
   renderVideoPickerModalBody,
+  renderWeaverDrawerBody,
   renderWorkstationRailOnly,
+  renderYarnModalBody,
 } from "./f3b3Views.js";
 
 const VALID_TABS = new Set(NAV_TABS.filter((x) => !x.sep).map((x) => x.key));
@@ -90,18 +94,148 @@ const TAB_ALIASES = {
 };
 
 let toastTimer = null;
+let toastRemainingMs = 0;
+let toastStartedAt = 0;
 let pendingConfirmAction = null;
 let lastDialogTrigger = null;
 
-function showToast(msg, ms = 3600) {
+function hideToast() {
+  if (typeof document === "undefined") return;
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  toastRemainingMs = 0;
+  document.getElementById("toast")?.classList.remove("show");
+}
+
+function scheduleToastHide(ms) {
+  clearTimeout(toastTimer);
+  toastRemainingMs = Math.max(800, ms);
+  toastStartedAt = Date.now();
+  toastTimer = setTimeout(hideToast, toastRemainingMs);
+}
+
+function pauseToastTimer() {
+  if (!toastTimer) return;
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  const elapsed = Date.now() - toastStartedAt;
+  toastRemainingMs = Math.max(1200, toastRemainingMs - elapsed);
+}
+
+function resumeToastTimer() {
+  if (toastTimer || toastRemainingMs <= 0) return;
+  const el = document.getElementById("toast");
+  if (!el || !el.classList.contains("show")) return;
+  scheduleToastHide(toastRemainingMs);
+}
+
+function showToast(msg, ms = 3600, opts = {}) {
   if (typeof document === "undefined") return;
   const el = document.getElementById("toast");
   const txt = document.getElementById("toastText");
   if (!el || !txt) return;
+  const undoBtn = document.getElementById("toastUndo");
+  const closeBtn = document.getElementById("toastCloseBtn");
+  const canUndo = Boolean(opts?.canUndo && STATE.lastUndo);
   txt.textContent = String(msg ?? "");
+  if (undoBtn) undoBtn.style.display = canUndo ? "" : "none";
+  if (closeBtn) closeBtn.style.display = canUndo ? "" : "none";
   el.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), ms);
+  scheduleToastHide(canUndo ? Math.max(ms, 5200) : ms);
+}
+
+function undoLastAction() {
+  const u = STATE.lastUndo;
+  if (!u) return;
+  STATE.lastUndo = null;
+  if (u.kind === "round_delete") {
+    const part = STATE.prod.parts?.[u.partIdx];
+    if (part && Array.isArray(part.rounds)) {
+      part.rounds.splice(Math.min(u.idx, part.rounds.length), 0, u.round);
+      saveProductDraftLocally();
+      renderAll();
+      showToast("已恢复刚才删除的那一圈", 2600);
+      return;
+    }
+  }
+  hideToast();
+}
+
+const PROD_DRAFT_KEY = "wxtz_prod_draft_v1";
+
+function saveProductDraftLocally() {
+  try {
+    STATE.prodDraftSavedAt = Date.now();
+    STATE.prodDraftRestored = false;
+    localStorageSet(PROD_DRAFT_KEY, JSON.stringify({
+      prod: STATE.prod,
+      activeProdKey: STATE.activeProdKey || "",
+      savedAt: STATE.prodDraftSavedAt,
+    }));
+  } catch {}
+}
+
+function clearProductDraftLocally() {
+  STATE.prodDraftSavedAt = 0;
+  STATE.prodDraftRestored = false;
+  localStorageSet(PROD_DRAFT_KEY, "");
+}
+
+export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
+  try {
+    const raw = localStorageGet(PROD_DRAFT_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.prod || typeof parsed.prod !== "object") return false;
+    const savedActiveKey = typeof parsed.activeProdKey === "string" ? parsed.activeProdKey : "";
+    if (onlyUnsavedNew && savedActiveKey) return false;
+    const base = defaultProdDraft();
+    const savedProd = parsed.prod;
+    STATE.prod = {
+      ...base,
+      ...savedProd,
+      selectedYarns: savedProd.selectedYarns && typeof savedProd.selectedYarns === "object" && Object.keys(savedProd.selectedYarns).length > 0
+        ? savedProd.selectedYarns
+        : base.selectedYarns,
+      parts: Array.isArray(savedProd.parts) && savedProd.parts.length > 0 ? savedProd.parts : base.parts,
+    };
+    STATE.activeProdKey = savedActiveKey;
+    STATE.prodDraftSavedAt = Number(parsed.savedAt) || Date.now();
+    STATE.prodDraftRestored = true;
+    STATE.prodNameError = "";
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function initFreshProductDraft() {
+  const fresh = defaultProdDraft();
+  const suffix = String(Date.now());
+  fresh.skuCode = `TZ-NEW-${suffix.slice(-3)}`;
+  fresh.patternId = `pat_new_${suffix.slice(-4)}`;
+  fresh.title = "原创手工钩织毛线挂件包包挂饰新品";
+  STATE.activeProdKey = "";
+  STATE.prod = fresh;
+  STATE.prodNameError = "";
+}
+
+function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
+  if (!STATE.wsOnline) return;
+  if (STATE.wsSnapshot?.config?.autoResumeAfterVerify === false) return;
+  const details = STATE.wsSnapshot?.lastDispatch?.details;
+  if (!Array.isArray(details)) return;
+  const wasBlocked = details.some((d) => d.outcome === "blocked" && (d.weaverId === userId || (weaverNo && d.weaverNo === weaverNo)));
+  if (!wasBlocked) return;
+  const modeMap = { assist: "assist_fill", confirm: "confirm_once", full: "full_auto" };
+  const wsMode = modeMap[STATE.mode] || "confirm_once";
+  showToast(`地址已同步，正在自动重发 ${weaverNo || userId} 的待发包…`, 4500);
+  void callWorkstation("/api/workstation/dispatch", { singleWeaverId: userId, mode: wsMode }, { timeoutMs: 120_000 })
+    .then(async () => {
+      await refreshOverview();
+      safeRenderAll();
+    })
+    .catch(() => {});
 }
 
 function safeRenderAll() {
@@ -185,6 +319,9 @@ let tabLoadSeq = 0;
 async function switchTab(nextTab) {
   if (!VALID_TABS.has(nextTab)) return;
   STATE.tab = nextTab;
+  if ((nextTab === "product" || nextTab === "media") && !STATE.activeProdKey && !STATE.prodDraftRestored) {
+    restoreProductDraftLocally({ onlyUnsavedNew: true });
+  }
   syncUrlFromState();
   renderAll();
   if (!isAdminAuthed()) return;
@@ -211,10 +348,9 @@ function findTaskById(id) {
 
 function markTaskDoneLocally(task, doneText) {
   STATE.tasks = STATE.tasks.filter((t) => t.id !== task.id);
-  STATE.checkedIds.delete(task.id);
   STATE.rejectChips.clear();
-  STATE.kitTrackingNo = "";
-  STATE.kitTrackError = "";
+  delete STATE.kitTrackingById[task.id];
+  delete STATE.kitTrackErrorById[task.id];
   const resolved = { ...task, done: true, doneText };
   STATE.resolvedToday.unshift(resolved);
   if (STATE.resolvedToday.length > 30) STATE.resolvedToday.length = 30;
@@ -228,8 +364,8 @@ async function executeInboxPrimary(task) {
     if (c.aftersaleState === "pending_review") {
       await callAdmin("admin.confirmPendingAftersaleRefund", { packageId: c.packageId });
       markTaskDoneLocally(task, "已确认退单并按阶段流转止损");
-      addLog(`确认待审退单：${c.packageId}`);
-      showToast(`已确认退单 ${c.packageId}`);
+      addLog(`确认待审退单：${c.externalOrderIds?.[0] || c.packageId}`);
+      showToast("已确认退单并按阶段止损");
     } else if (c.aftersaleState === "cancel_pickup_pending") {
       await callAdmin("admin.confirmDouyinPickupCancelled", { packageId: c.packageId, outcome: "cancelled" });
       markTaskDoneLocally(task, "已确认取消在线寄件，成品转入织女余货");
@@ -260,7 +396,8 @@ async function executeInboxPrimary(task) {
     await callAdmin("admin.syncWeaverDoudianAddress", { userId: task.raw.userId, state: "synced" });
     markTaskDoneLocally(task, "抖店地址态已标为 synced");
     addLog(`地址同步：${task.raw.weaverNo || task.raw.userId} -> synced`);
-    showToast("已标为 synced，织女恢复抖店派单资格");
+    showToast("已确认地址同步，织女已恢复抖店派单");
+    maybeAutoRetryBlockedWeaver(task.raw.userId, task.raw.weaverNo);
   } else if (task.kind === "manual_hold") {
     await callAdmin("admin.reassignManualHold", { packageId: task.raw._id });
     markTaskDoneLocally(task, "已重置回公共派单池改派");
@@ -297,11 +434,11 @@ async function executeInboxPrimary(task) {
     }
     showToast(`已推进候选织女 ${userId}`);
   } else if (task.kind === "starter_kit") {
-    const track = String(STATE.kitTrackingNo || "").trim();
+    const track = String(STATE.kitTrackingById[task.id] || "").trim();
     if (!track) {
-      STATE.kitTrackError = "请先填写开工套装快递单号后再确认寄出";
+      STATE.kitTrackErrorById[task.id] = "请先填写开工套装快递单号后再确认寄出";
       renderAll();
-      document.getElementById("kitTrackInput")?.focus();
+      document.getElementById(`kitTrack_${task.id}`)?.focus();
       return;
     }
     await callAdmin("admin.shipStarterKit", { userId: task.raw.userId, trackingNo: track });
@@ -314,6 +451,17 @@ async function executeInboxPrimary(task) {
     renderSettlementModalBody();
     openDialog("settlementModal");
     return;
+  } else if (task.kind === "ticket_alert") {
+    await callAdmin("admin.resolveTicket", { ticketId: task.raw._id, reply: "运营待办已确认处理", nextStatus: "resolved" });
+    markTaskDoneLocally(task, "已标记工单办结");
+    addLog(`办结异常工单：${task.raw._id}`);
+    showToast("异常工单已标记办结");
+  } else if (task.kind === "manual_sign") {
+    const pid = task.raw.packageId || task.raw._id;
+    await callAdmin("admin.confirmPackageSigned", { packageId: pid });
+    markTaskDoneLocally(task, "已手动确认签收并解冻织女工价");
+    addLog(`手动确认签收：${pid}`);
+    showToast(`已确认签收 ${pid}`);
   }
   await refreshOverview();
   if (STATE.tasks.length > 0 && !STATE.tasks.some((t) => t.id === STATE.selectedId)) {
@@ -364,7 +512,7 @@ async function executeInboxSecondary(task, isRetakeOnly = false) {
     return;
   }
   if (task.kind === "review") {
-    const chips = [...STATE.rejectChips];
+    const chips = STATE.selectedId === task.id ? [...STATE.rejectChips] : [];
     const rejectReason = isRetakeOnly
       ? "照片模糊或角度不全，请补拍清晰正面+侧面成品照"
       : (chips.length ? `工艺待修整：${chips.join("、")}` : "工艺细节需修整重钩");
@@ -420,6 +568,11 @@ async function executeInboxSecondary(task, isRetakeOnly = false) {
     downloadTextFile(`bank_payout_${res.batchId || task.batchId}.csv`, res.csvContent || "");
     addLog(`重下打款 CSV：${task.batchId}`);
     showToast(`已下载批次 ${task.batchId} 打款 CSV`);
+    return;
+  }
+  if (task.kind === "ticket_alert") {
+    STATE.csSelectedId = task.raw._id || "";
+    await switchTab("cs");
     return;
   }
   // Skip to next task for non-destructive secondary buttons
@@ -512,6 +665,8 @@ async function handlePublishProduct(alsoPushDoudian) {
   const { patternPayload, publishPayload } = buildUnifiedCatalogPayload();
   await callAdmin("admin.upsertPattern", patternPayload);
   const res = await callAdmin("admin.publishUnifiedCatalogItem", publishPayload);
+  clearProductDraftLocally();
+  STATE.activeProdKey = res.style?._id || publishPayload.skuCode || "";
   addLog(`建品落库：${res.style?._id}（安全初始库存 ${res.initialSafeStock ?? 0} 件）`);
   if (alsoPushDoudian) {
     if (!STATE.wsOnline) {
@@ -614,15 +769,17 @@ async function handleSaveAllScheduleSettings() {
     shippingFeeCrossProvFen: yuanToFenInt(document.getElementById("cfgYarnOut")?.value, "跨省运费", { minFen: 0, maxFen: 20_000 }),
   };
   const retAdvPct = parseBoundedInt(document.getElementById("cfgRetAdv")?.value, "退货先付比例", 1, 100);
+  const returnAddrVal = String(document.getElementById("cfgRetAddr")?.value ?? "").trim();
   const res = await callAdmin("admin.updateSettings", {
     dispatch,
     yarn,
     settlementPolicy: { douyinReturnAdvanceBp: retAdvPct * 100 },
+    ...(returnAddrVal ? { warehouse: { returnAddr: returnAddrVal } } : {}),
   });
   if (res?.snapshot) STATE.settings = res.snapshot;
   else await loadSettings();
-  addLog("已保存排产熔断、毛线换算与退货策略参数");
-  showToast("全部排产与熔断参数已原子写入 config 集合");
+  addLog("已保存自动规则、退货地址与排产参数");
+  showToast("已保存");
   renderAll();
 }
 
@@ -637,7 +794,7 @@ async function handleSaveEntitySettings() {
   if (monthlyRevenueTaxAlertFen >= taxBrakeFen) throw new Error("免税提醒阈值必须低于免税刹车线");
   if (taxBrakeFen > ceilingFen) throw new Error(`免税刹车线不得超过月免税上限 ¥${fenToYuan(ceilingFen, 0)}`);
   const allowOpenidRebind = Boolean(document.getElementById("cfgOpenidRebind")?.checked);
-  const returnAddr = String(document.getElementById("cfgRetAddr")?.value ?? "").trim();
+  const returnAddr = String(document.getElementById("cfgRetAddr")?.value ?? STATE.settings?.warehouse?.returnAddr ?? "").trim();
   if (!returnAddr) throw new Error("退货与考级收样地址不能为空");
 
   const res = await callAdmin("admin.updateSettings", {
@@ -654,8 +811,18 @@ async function handleSaveEntitySettings() {
   renderAll();
 }
 
-export async function handleDispatchWave(waveKind, singleWeaverId) {
+export async function handleDispatchWave(waveKind, singleWeaverId, explicitWeaverIds) {
   const rs = readyStats();
+  if (waveKind === "sync_all") {
+    const res = await callWorkstation("/api/workstation/sync-orders", { pullOnly: true }, { timeoutMs: 120_000 });
+    await callWorkstation("/api/workstation/reconcile", {}, { timeoutMs: 120_000 });
+    await refreshOverview();
+    const o = res?.orders;
+    addLog(`一键同步完成：订单 ${o?.ordersCount ?? 0}，售后 ${o?.aftersalesCount ?? 0}，包裹与运费已对账`);
+    showToast(`同步完成：订单 ${o?.ordersCount ?? 0} / 售后 ${o?.aftersalesCount ?? 0}，包裹与运费已更新`);
+    renderAll();
+    return;
+  }
   if (waveKind === "readonly") {
     const res = await callWorkstation("/api/workstation/sync-readonly", {}, { timeoutMs: 120_000 });
     addLog(`6 页只读巡检完成：品 ${res?.products?.length ?? 0} / 址 ${res?.addressBook?.normalAddressCount ?? 0}`);
@@ -681,9 +848,17 @@ export async function handleDispatchWave(waveKind, singleWeaverId) {
     return;
   }
   const isUrgentWave = waveKind === "dispatch_urgent";
+  const isBlockedRetry = waveKind === "dispatch_blocked_retry";
+  const retryWeaverIds = isBlockedRetry && Array.isArray(explicitWeaverIds)
+    ? explicitWeaverIds.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
   const urgentWeaverIds = isUrgentWave ? rs.urgentWeaverIds : [];
   if (isUrgentWave && urgentWeaverIds.length === 0) {
     showToast("当前没有临期加急待发织女，无需发件");
+    return;
+  }
+  if (isBlockedRetry && retryWeaverIds.length === 0) {
+    showToast("没有需要重发的被拦织女");
     return;
   }
   // Dispatch operations
@@ -704,6 +879,7 @@ export async function handleDispatchWave(waveKind, singleWeaverId) {
   const dispatchPayload = {
     ...(singleWeaverId ? { singleWeaverId } : {}),
     ...(isUrgentWave ? { urgentOnly: true, weaverIds: urgentWeaverIds } : {}),
+    ...(isBlockedRetry ? { weaverIds: retryWeaverIds } : {}),
     mode: wsMode,
   };
   const runNow = async () => {
@@ -1072,8 +1248,22 @@ export function buildCourierClaimPayload({ refundId, isBad, rawYuan, claimRefNo 
 }
 
 async function handleGlobalClick(e) {
+  if (STATE.manualMenuOpen && !e.target.closest("#manualMenuPopover, [data-toggle-manual-menu]")) {
+    STATE.manualMenuOpen = false;
+    renderWorkstationRailOnly();
+  }
   const btn = e.target.closest("button, [data-tab]");
   if (!btn) return;
+
+  // Toast undo / close
+  if (btn.id === "toastUndo") {
+    undoLastAction();
+    return;
+  }
+  if (btn.id === "toastCloseBtn") {
+    hideToast();
+    return;
+  }
 
   // Dialog close buttons
   if (btn.id === "btnCloseLb" || btn.id === "btnLbBack") return closeDialog("lightbox");
@@ -1089,7 +1279,6 @@ async function handleGlobalClick(e) {
     if (typeof fn === "function") await fn();
     return;
   }
-  if (btn.id === "btnCloseMoreNav") return closeDialog("moreNavModal");
   if (btn.id === "btnCloseAuth") return closeDialog("authModal");
   if (btn.id === "btnCloseSafeStock" || btn.id === "btnSsCancel") return closeDialog("safeStockModal");
   if (btn.id === "btnCloseOffShip" || btn.id === "btnOffShipCancel") return closeDialog("offlineShipModal");
@@ -1097,6 +1286,171 @@ async function handleGlobalClick(e) {
   if (btn.id === "btnCloseRevModal" || btn.id === "btnRevCancel") return closeDialog("reviewerModal");
   if (btn.id === "btnCloseVidPick" || btn.id === "btnVidPickDone") return closeDialog("videoPickerModal");
   if (btn.id === "btnCloseSelfCheck") return closeDialog("selfCheckModal");
+  if (btn.id === "btnCloseSpotlight") return closeDialog("spotlightModal");
+  if (btn.id === "btnCloseYarnModal") return closeDialog("yarnModal");
+  if (btn.id === "btnClosePhonePreview") return closeDialog("phonePreviewModal");
+  if (btn.id === "btnCloseWeaverDrawer") return closeDialog("weaverDrawerModal");
+
+  // Spotlight open & actions
+  if (btn.id === "btnOpenSpotlight") {
+    STATE.spotlightQuery = "";
+    STATE.spotlightLookupCard = null;
+    renderSpotlightBody();
+    openDialog("spotlightModal");
+    const inp = document.getElementById("spotlightInput");
+    if (inp) { inp.value = ""; inp.focus(); }
+    return;
+  }
+  if (btn.hasAttribute("data-spot-lookup")) {
+    const externalOrderId = String(btn.getAttribute("data-spot-lookup") || "").trim();
+    if (!externalOrderId) return;
+    await runAction(async () => {
+      STATE.spotlightLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId });
+      renderSpotlightBody();
+    }, "查订单进度");
+    return;
+  }
+  if (btn.hasAttribute("data-spot-nav")) {
+    const [tab, sec] = String(btn.getAttribute("data-spot-nav") || "").split(":");
+    closeDialog("spotlightModal");
+    if (sec) STATE.settingsSection = sec;
+    if (tab) await switchTab(tab);
+    return;
+  }
+  if (btn.hasAttribute("data-spot-task")) {
+    const tid = btn.getAttribute("data-spot-task") || "";
+    closeDialog("spotlightModal");
+    STATE.inboxFilter = "all";
+    if (tid) STATE.selectedId = tid;
+    await switchTab("inbox");
+    return;
+  }
+  if (btn.hasAttribute("data-spot-weaver")) {
+    const uid = btn.getAttribute("data-spot-weaver") || "";
+    closeDialog("spotlightModal");
+    if (!STATE.weavers?.length) await runAction(() => loadWeaversAndReviewers(), "加载织女");
+    STATE.activeDrawerWeaverId = uid;
+    renderWeaverDrawerBody();
+    openDialog("weaverDrawerModal");
+    return;
+  }
+
+  // Yarn modal / Phone preview modal / Weaver drawer
+  if (btn.id === "btnOpenYarnModal") {
+    renderYarnModalBody();
+    openDialog("yarnModal");
+    return;
+  }
+  if (btn.id === "btnOpenPhonePreview") {
+    renderPhonePreviewModalBody();
+    openDialog("phonePreviewModal");
+    return;
+  }
+  if (btn.id === "btnPrevRoleToggle") {
+    STATE.previewRole = STATE.previewRole === "weaver" ? "buyer" : "weaver";
+    renderPhonePreviewModalBody();
+    return;
+  }
+  if (btn.hasAttribute("data-open-weaver-drawer")) {
+    STATE.activeDrawerWeaverId = btn.getAttribute("data-open-weaver-drawer") || "";
+    renderWeaverDrawerBody();
+    openDialog("weaverDrawerModal");
+    return;
+  }
+
+  // Manual popover, inbox filter pills, inline copy, open ticket
+  if (btn.hasAttribute("data-toggle-manual-menu")) {
+    STATE.manualMenuOpen = !STATE.manualMenuOpen;
+    renderWorkstationRailOnly();
+    return;
+  }
+  if (btn.hasAttribute("data-inbox-filter")) {
+    STATE.inboxFilter = btn.getAttribute("data-inbox-filter") || "all";
+    renderAll();
+    return;
+  }
+  if (btn.hasAttribute("data-copy-inline")) {
+    const txt = btn.getAttribute("data-copy-inline") || "";
+    const ok = await copyTextSafe(txt);
+    if (ok) {
+      const orig = btn.dataset.origLabel || btn.textContent || "复制";
+      btn.dataset.origLabel = orig;
+      btn.textContent = "✓ 已复制";
+      setTimeout(() => {
+        if (document.contains(btn)) btn.textContent = orig;
+      }, 1200);
+    } else {
+      showToast("复制失败，请手动选中复制");
+    }
+    return;
+  }
+  if (btn.hasAttribute("data-open-ticket")) {
+    STATE.csSelectedId = btn.getAttribute("data-open-ticket") || "";
+    STATE.csViewMode = "tickets";
+    await switchTab("cs");
+    return;
+  }
+
+  // Settings sidebar section & physical iOS boolean toggles
+  if (btn.hasAttribute("data-settings-sec")) {
+    const sec = btn.getAttribute("data-settings-sec") || "auto";
+    STATE.settingsSection = sec;
+    STATE.tab = "settings";
+    renderAll();
+    if (isAdminAuthed()) {
+      await runAction(async () => {
+        await loadTabData("settings");
+        renderAll();
+      }, "加载设置");
+    } else if (sec === "device" && STATE.wsOnline) {
+      await loadWorkstationRiskIncidents();
+      renderAll();
+    }
+    return;
+  }
+  if (btn.hasAttribute("data-refresh-risk-incidents")) {
+    if (!STATE.wsOnline) {
+      showToast("连接本地电脑助手后可查看历史验证记录");
+      return;
+    }
+    const p = loadWorkstationRiskIncidents();
+    renderAll();
+    await p;
+    renderAll();
+    return;
+  }
+  if (btn.hasAttribute("data-copy-risk-incident")) {
+    const incId = btn.getAttribute("data-copy-risk-incident") || "";
+    const inc = (STATE.wsRiskIncidents || []).find((x) => x.incidentId === incId);
+    if (!inc) {
+      showToast("未找到该条风控诊断记录，请先刷新");
+      return;
+    }
+    const ok = await copyTextSafe(JSON.stringify(inc, null, 2));
+    showToast(ok ? "已复制风控诊断记录，可直接发给技术排查" : "复制失败，请手动选中复制");
+    return;
+  }
+  if (btn.hasAttribute("data-ws-bool")) {
+    const key = btn.getAttribute("data-ws-bool") || "";
+    if (!key) return;
+    if (!STATE.wsOnline) {
+      showToast("本机电脑助手未连接，无法修改自动开关");
+      return;
+    }
+    const curChecked = btn.getAttribute("aria-checked") === "true";
+    const nextVal = !curChecked;
+    await runAction(async () => {
+      const snap = await callWorkstation("/api/workstation/config", { [key]: nextVal });
+      if (snap && typeof snap === "object" && "running" in snap) STATE.wsSnapshot = snap;
+      showToast(nextVal ? "已开启" : "已关闭", 2200);
+      renderAll();
+    }, "保存开关");
+    return;
+  }
+
+  if (btn.closest("#manualMenuPopover") && !btn.hasAttribute("data-toggle-manual-menu")) {
+    STATE.manualMenuOpen = false;
+  }
 
   // Copy helper
   if (btn.hasAttribute("data-copy-txt")) {
@@ -1152,6 +1506,7 @@ async function handleGlobalClick(e) {
         storageSet(ENDPOINT_SESSION_KEY, STATE.endpointUrl);
         storageSet(JWT_SESSION_KEY, STATE.adminToken);
         syncAdminUserFromToken();
+        STATE.autoSelfCheckTriggered = true;
         await refreshLoopbackWorkstationToken(true);
         await syncCredentialsToWorkstation();
         await loadTabData(STATE.tab);
@@ -1159,7 +1514,8 @@ async function handleGlobalClick(e) {
         addLog("已切换至「本机测试库」（演练环境）");
         showToast("已切换至「测试库」（不影响真实店铺）");
         renderAll();
-        if (STATE.wsOnline) void triggerSelfCheck("light", true);
+        if (STATE.wsOnline) void triggerSelfCheck("light", false);
+        else STATE.autoSelfCheckTriggered = false;
         return;
       }
 
@@ -1174,13 +1530,15 @@ async function handleGlobalClick(e) {
       syncAdminUserFromToken();
       await refreshLoopbackWorkstationToken(true);
       if (isAdminAuthed()) {
+        STATE.autoSelfCheckTriggered = true;
         await syncCredentialsToWorkstation();
         await loadTabData(STATE.tab);
         if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
         addLog("已切换至「线上真实数据库」（CloudBase）");
         showToast("已切换至「线上真实库」");
         renderAll();
-        if (STATE.wsOnline) void triggerSelfCheck("light", true);
+        if (STATE.wsOnline) void triggerSelfCheck("light", false);
+        else STATE.autoSelfCheckTriggered = false;
       } else {
         renderAll();
         renderAuthModalBody();
@@ -1192,25 +1550,16 @@ async function handleGlobalClick(e) {
     return;
   }
 
-  // Primary navigation & More drawer
-  if (btn.id === "btnOpenMoreNav") {
-    renderMoreNavBody();
-    openDialog("moreNavModal");
-    return;
-  }
+  // Primary navigation
   if (btn.hasAttribute("data-tab")) {
-    closeDialog("moreNavModal");
     await switchTab(btn.getAttribute("data-tab"));
     return;
   }
 
-  // Topbar KPI chips & Helper status & Auth
-  if (btn.hasAttribute("data-jump-tax")) {
-    await switchTab("settings");
-    setTimeout(() => document.getElementById("cfgTaxRow")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
-    return;
-  }
+  // Topbar status & Auth
   if (btn.hasAttribute("data-jump-health")) {
+    closeDialog("selfCheckModal");
+    STATE.settingsSection = "more";
     await switchTab("settings");
     setTimeout(() => document.getElementById("cfgHealthCard")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
     return;
@@ -1239,25 +1588,96 @@ async function handleGlobalClick(e) {
     openDialog("coolingModal");
     return;
   }
-  if (btn.hasAttribute("data-focus-dispatch")) {
-    STATE.userCollapsedRight = false;
-    STATE.showWeaverRows = true;
-    renderAll();
-    document.getElementById("dispatchCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (btn.id === "btnHelperStatus") {
+    if (!STATE.wsOnline) {
+      connectWorkstationWs(handleWorkstationWsUpdate);
+    }
+    renderSelfCheckModalBody();
+    openDialog("selfCheckModal");
     return;
   }
-  if (btn.id === "btnHelperStatus" || btn.id === "btnReconnectHelper") {
-    const res = connectWorkstationWs(() => renderWorkstationRailOnly());
+  if (btn.id === "btnReconnectHelper" || btn.id === "btnModalReconnectWs") {
+    const res = connectWorkstationWs(handleWorkstationWsUpdate);
     if (STATE.wsOnline) {
       showToast("本机电脑助手当前在线");
     } else if (res?.reason === "mixed_content") {
-      showToast("当前浏览器在 HTTPS 下拦截了本地 ws://127.0.0.1:3881，请使用 Chrome/Edge 或本机 http://127.0.0.1:3880", 5000);
+      showToast("当前浏览器在 HTTPS 下拦截了本地 ws://127.0.0.1:3881，请使用本机统一入口 http://127.0.0.1:3880", 5000);
     } else {
-      showToast("正在尝试连接 ws://127.0.0.1:3881…");
+      showToast("正在尝试连接本机电脑助手…");
     }
     return;
   }
-  if (btn.id === "btnOpenAuth" || btn.id === "btnOpenAuthInline" || btn.id === "btnSettingsOpenAuth") {
+  if (btn.id === "btnGrantWorkstation30d") {
+    await runAction(async () => {
+      if (!STATE.wsOnline) throw new Error("请先连接本机电脑助手再授权");
+      const data = await callAdmin("admin.issueDeviceSession", {
+        deviceLabel: "本机自动值守工作站",
+        deviceType: "win11_helper",
+      });
+      await callWorkstation("/api/workstation/config", {
+        cloudEndpointUrl: STATE.endpointUrl,
+        cloudAdminToken: data.token || STATE.adminToken,
+        deviceId: data.deviceId,
+        deviceRefreshToken: data.refreshToken,
+      });
+      await loadSettings().catch(() => {});
+      addLog(`已为本机工作站签发 30 天无人值守凭证（${data.deviceId}）`);
+      showToast("已授权本机 30 天无人值守，关掉网页也不会掉线", 4500);
+      renderAll();
+      if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
+    }, "授权 30 天值守");
+    return;
+  }
+  if (btn.hasAttribute("data-inbox-autofill-addr")) {
+    const uid = btn.getAttribute("data-inbox-autofill-addr");
+    const task = STATE.tasks.find((t) => t.kind === "address_sync" && t.raw?.userId === uid);
+    if (!task) return;
+    await runAction(async () => {
+      if (!STATE.wsOnline) throw new Error("本机助手未在线，无法自动打开抖店填表");
+      const w = task.raw;
+      const addr = w.address || {};
+      const res = await callWorkstation("/api/workstation/address-sync", {
+        kind: "prefill_new",
+        weaverId: w.userId,
+        weaverNo: w.weaverNo,
+        alias: w.doudianAddressAlias || w.weaverNo,
+        contactPhone: addr.contactPhone || "",
+        province: addr.province || "",
+        city: addr.city || "",
+        district: addr.district || "",
+        detail: addr.detail || "",
+        smartFillLine: w.smartFillLine || "",
+      }, { timeoutMs: 60_000 });
+      addLog(`已在抖店预填新织女地址：${w.doudianAddressAlias || w.weaverNo}`);
+      showToast(res?.detail || "已在抖店填好地址，请切到浏览器收短信验证码保存后回这里点确认", 6000);
+    }, "抖店自动填址");
+    return;
+  }
+  if (btn.id === "btnRestartLocalDaemon") {
+    if (!isLoopbackOriginPage()) return;
+    await runAction(async () => {
+      const localBearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
+      const res = await fetch("/__dev/restart-workstation", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(localBearer ? { Authorization: `Bearer ${localBearer}` } : {}),
+        },
+        body: "{}",
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) throw new Error(json.message || "重启本机助手失败");
+      showToast("本机助手已重启，正在重新连接…");
+      await refreshLoopbackWorkstationToken(true);
+      STATE.autoSelfCheckTriggered = true;
+      connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
+      setTimeout(() => {
+        if (STATE.wsOnline) void triggerSelfCheck("light", true);
+      }, 1500);
+    }, "重启本机助手");
+    return;
+  }
+  if (btn.id === "btnOpenAuth" || btn.id === "btnOpenAuthInline") {
     renderAuthModalBody();
     openDialog("authModal");
     return;
@@ -1292,6 +1712,7 @@ async function handleGlobalClick(e) {
         if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "cloud");
       }
       syncAdminUserFromToken();
+      STATE.autoSelfCheckTriggered = true;
       await refreshLoopbackWorkstationToken(true);
       await syncCredentialsToWorkstation();
       closeDialog("authModal");
@@ -1299,17 +1720,13 @@ async function handleGlobalClick(e) {
       showToast(`欢迎回来，${STATE.adminUser}`);
       await loadTabData(STATE.tab);
       renderAll();
-      if (STATE.wsOnline) void triggerSelfCheck("light", true);
+      if (STATE.wsOnline) void triggerSelfCheck("light", false);
+      else STATE.autoSelfCheckTriggered = false;
     }, "登录");
     return;
   }
 
-  // Right Autopilot sidebar controls
-  if (btn.hasAttribute("data-toggle-right")) {
-    STATE.userCollapsedRight = !effectiveRightCollapsed();
-    renderAll();
-    return;
-  }
+  // Autopilot controls
   if (btn.hasAttribute("data-toggle-weavers")) {
     STATE.showWeaverRows = !STATE.showWeaverRows;
     renderAll();
@@ -1335,28 +1752,47 @@ async function handleGlobalClick(e) {
     }, "停止任务");
     return;
   }
-  if (btn.id === "btnOpenSelfCheckModal") {
-    renderSelfCheckModalBody();
-    openDialog("selfCheckModal");
-    return;
-  }
   if (btn.id === "btnRunFullSelfCheck" || btn.id === "btnSelfCheckRerunFull") {
     renderSelfCheckModalBody();
     openDialog("selfCheckModal");
     await triggerSelfCheck("full", true);
     return;
   }
-  if (btn.id === "btnResumeWsQueue") {
-    await runAction(async () => {
-      const res = await callWorkstation("/api/workstation/queue/resume", {});
-      addLog(`已恢复工作站队列：${res?.resumedCount ?? 0} 项`);
-      showToast(`已恢复工作站队列（${res?.resumedCount ?? 0} 项）`);
-      renderWorkstationRailOnly();
-    }, "恢复队列");
-    return;
-  }
   if (btn.hasAttribute("data-ws-action")) {
     const wsAction = btn.getAttribute("data-ws-action");
+    if (wsAction === "toggle-auto") {
+      if (!STATE.wsOnline) {
+        showToast("本机电脑助手未连接");
+        return;
+      }
+      const nextEnabled = STATE.wsSnapshot?.config?.autopilotEnabled === false;
+      await runAction(async () => {
+        const snap = await callWorkstation("/api/workstation/config", { autopilotEnabled: nextEnabled });
+        if (snap && typeof snap === "object" && "running" in snap) STATE.wsSnapshot = snap;
+        addLog(nextEnabled ? "已恢复自动处理" : "已暂停自动处理");
+        showToast(nextEnabled ? "已恢复自动处理" : "已暂停自动处理");
+        renderWorkstationRailOnly();
+      }, "切换自动运行");
+      return;
+    }
+    if (wsAction === "probe-risk") {
+      if (!STATE.wsOnline) {
+        showToast("本机电脑助手未连接");
+        return;
+      }
+      await runAction(async () => {
+        const res = await callWorkstation("/api/workstation/risk-pause/probe", {}, { timeoutMs: 60_000 });
+        if (res?.snapshot && typeof res.snapshot === "object") STATE.wsSnapshot = res.snapshot;
+        if (res?.recovered) {
+          addLog("抖店验证已通过，自动恢复巡航");
+          showToast("验证已通过，已自动恢复运行");
+        } else {
+          showToast(res?.reason || "抖店页面仍待验证，请在抖店浏览器完成后重试", 4500);
+        }
+        renderWorkstationRailOnly();
+      }, "检查验证状态");
+      return;
+    }
     if (wsAction === "resume-risk-pause") {
       await runAction(async () => {
         const res = await callWorkstation("/api/workstation/risk-pause/resume", {});
@@ -1408,7 +1844,9 @@ async function handleGlobalClick(e) {
   }
   if (btn.hasAttribute("data-wave")) {
     const wave = btn.getAttribute("data-wave");
-    await runAction(() => handleDispatchWave(wave), "工作站波次");
+    const blockedRaw = btn.getAttribute("data-blocked-weavers") || "";
+    const blockedIds = blockedRaw ? blockedRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    await runAction(() => handleDispatchWave(wave, undefined, blockedIds), "工作站波次");
     return;
   }
   if (btn.hasAttribute("data-ship-weaver")) {
@@ -1471,90 +1909,12 @@ async function handleGlobalClick(e) {
   }
 
   // Inbox tab handlers
-  if (btn.hasAttribute("data-toggle-grp")) {
-    const g = btn.getAttribute("data-toggle-grp");
-    if (STATE.collapsedGroups.has(g)) STATE.collapsedGroups.delete(g);
-    else STATE.collapsedGroups.add(g);
-    renderAll();
-    return;
-  }
-  if (btn.hasAttribute("data-sel-grp")) {
-    const g = btn.getAttribute("data-sel-grp");
-    const items = STATE.tasks.filter((t) => t.cat === g && t.batchable);
-    const allChecked = items.every((t) => STATE.checkedIds.has(t.id));
-    for (const it of items) {
-      if (allChecked) STATE.checkedIds.delete(it.id);
-      else STATE.checkedIds.add(it.id);
-    }
-    renderAll();
-    return;
-  }
-  if (btn.hasAttribute("data-batch-clr")) {
-    STATE.checkedIds.clear();
-    renderAll();
-    return;
-  }
-  if (btn.hasAttribute("data-batch-run")) {
-    const ids = [...STATE.checkedIds];
-    if (!ids.length) return;
-    await runAction(async () => {
-      let okCount = 0;
-      for (const id of ids) {
-        const t = STATE.tasks.find((x) => x.id === id);
-        if (!t) continue;
-        if (t.kind === "manual_hold") {
-          await callAdmin("admin.reassignManualHold", { packageId: t.raw._id });
-          markTaskDoneLocally(t, "批量改派回公共派单池");
-          okCount++;
-        }
-      }
-      await refreshOverview();
-      addLog(`批量处理常规待办 ${okCount} 项`);
-      showToast(`已批量处理 ${okCount} 项待办`);
-      renderAll();
-    }, "批量执行");
-    return;
-  }
-  if (btn.hasAttribute("data-pick")) {
-    STATE.selectedId = btn.getAttribute("data-pick");
-    STATE.rejectChips.clear();
-    STATE.kitTrackingNo = "";
-    STATE.kitTrackError = "";
-    syncUrlFromState();
-    renderAll();
-    return;
-  }
-  if (btn.hasAttribute("data-step")) {
-    const dir = Number(btn.getAttribute("data-step") || 1);
-    const idx = STATE.tasks.findIndex((t) => t.id === STATE.selectedId);
-    if (STATE.tasks.length > 0) {
-      const nextIdx = (Math.max(0, idx) + dir + STATE.tasks.length) % STATE.tasks.length;
-      STATE.selectedId = STATE.tasks[nextIdx].id;
-      STATE.rejectChips.clear();
-      syncUrlFromState();
-      renderAll();
-    }
-    return;
-  }
-  if (btn.hasAttribute("data-back-open")) {
-    if (STATE.tasks[0]) {
-      STATE.selectedId = STATE.tasks[0].id;
-      syncUrlFromState();
-      renderAll();
-    }
-    return;
-  }
   if (btn.hasAttribute("data-refresh-overview")) {
     await runAction(async () => {
       await refreshOverview();
       renderAll();
       showToast("待办队列已刷新");
     }, "刷新队列");
-    return;
-  }
-  if (btn.hasAttribute("data-toggle-ref-inline")) {
-    STATE.compareRefInline = !STATE.compareRefInline;
-    renderAll();
     return;
   }
   if (btn.hasAttribute("data-zoom-idx")) {
@@ -1587,6 +1947,12 @@ async function handleGlobalClick(e) {
     return;
   }
   if (btn.hasAttribute("data-chip")) {
+    const chipTaskId = btn.getAttribute("data-chip-task") || "";
+    if (chipTaskId && STATE.selectedId !== chipTaskId) {
+      STATE.selectedId = chipTaskId;
+      STATE.rejectChips.clear();
+      syncUrlFromState();
+    }
     const c = btn.getAttribute("data-chip");
     if (STATE.rejectChips.has(c)) STATE.rejectChips.delete(c);
     else STATE.rejectChips.add(c);
@@ -1816,7 +2182,7 @@ async function handleGlobalClick(e) {
     return;
   }
 
-  // Media tab handlers
+  // Media tab & Yarn modal handlers
   if (btn.hasAttribute("data-toggle-yarn-stock")) {
     const code = btn.getAttribute("data-toggle-yarn-stock");
     const yarn = (STATE.studioAssets.yarns || []).find((y) => y._id === code);
@@ -1825,19 +2191,33 @@ async function handleGlobalClick(e) {
       const nextStatus = yarn.status === "active" ? "out_of_stock" : "active";
       await callAdmin("admin.upsertYarn", { ...yarn, status: nextStatus });
       addLog(`毛线库存切换：${code} -> ${nextStatus}`);
-      showToast(`${yarn.name} 已切为 ${nextStatus === "active" ? "正常" : "断色"}`);
+      showToast(`${yarn.name} 已切为${nextStatus === "active" ? "有货" : "断色"}`);
       await loadCatalogStudio();
       renderAll();
+      if (document.getElementById("yarnModal")?.open) renderYarnModalBody();
     }, "切换毛线状态");
     return;
   }
 
   // Product Studio handlers
-  if (btn.hasAttribute("data-anchor")) {
-    const aid = btn.getAttribute("data-anchor");
-    STATE.prodAnchor = aid;
+  if (btn.id === "btnProdClone") {
+    STATE.activeProdKey = "";
+    STATE.prod = JSON.parse(JSON.stringify(STATE.prod));
+    STATE.prod.skuCode = `${String(STATE.prod.skuCode || "TZ-NEW").replace(/-\d+$/, "")}-${String(Date.now()).slice(-3)}`;
+    STATE.prod.patternId = `pat_clone_${String(Date.now()).slice(-4)}`;
+    STATE.prod.title = `${String(STATE.prod.title || "新款手工挂件").slice(0, 22)}新款`;
+    STATE.prodNameError = "";
+    saveProductDraftLocally();
     renderAll();
-    document.getElementById(aid)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    showToast("已复制当前款为新草稿");
+    return;
+  }
+  if (btn.hasAttribute("data-prod-switch")) {
+    const targetId = btn.getAttribute("data-prod-switch");
+    if (targetId === "chkProdZeroProfit") STATE.prod.isZeroProfitSku = !STATE.prod.isZeroProfitSku;
+    else if (targetId === "chkProdCustom") STATE.prod.enableCustom = !STATE.prod.enableCustom;
+    saveProductDraftLocally();
+    renderAll();
     return;
   }
   if (btn.hasAttribute("data-load-prod")) {
@@ -1846,17 +2226,22 @@ async function handleGlobalClick(e) {
     return;
   }
   if (btn.hasAttribute("data-new-prod")) {
-    STATE.activeProdKey = "";
-    STATE.prod.skuCode = `TZ-NEW-${String(Date.now()).slice(-3)}`;
-    STATE.prod.patternId = `pat_new_${String(Date.now()).slice(-4)}`;
-    STATE.prod.title = "原创手工钩织毛线挂件包包挂饰新品";
+    if ((STATE.activeProdKey || !STATE.prodDraftRestored) && restoreProductDraftLocally({ onlyUnsavedNew: true })) {
+      renderAll();
+      showToast("已恢复上次未发布的新商品草稿");
+      return;
+    }
+    clearProductDraftLocally();
+    initFreshProductDraft();
     renderAll();
     showToast("已初始化新款式草稿");
     return;
   }
-  if (btn.hasAttribute("data-prev-role")) {
-    STATE.previewRole = btn.getAttribute("data-prev-role");
+  if (btn.hasAttribute("data-reset-prod-draft")) {
+    clearProductDraftLocally();
+    initFreshProductDraft();
     renderAll();
+    showToast("已清空本地草稿并重置");
     return;
   }
   if (btn.hasAttribute("data-prod-part")) {
@@ -1889,6 +2274,7 @@ async function handleGlobalClick(e) {
     } else {
       STATE.prod.selectedYarns[code] = 15;
     }
+    saveProductDraftLocally();
     renderAll();
     return;
   }
@@ -1902,6 +2288,7 @@ async function handleGlobalClick(e) {
       ],
     });
     STATE.prod.activePartIdx = STATE.prod.parts.length - 1;
+    saveProductDraftLocally();
     renderAll();
     showToast("已插入「标准圆头」复用部件");
     return;
@@ -1912,12 +2299,14 @@ async function handleGlobalClick(e) {
       rounds: [{ r: "R1", text: "环形起针 6X", sts: 6, note: "", videoId: "" }],
     });
     STATE.prod.activePartIdx = STATE.prod.parts.length - 1;
+    saveProductDraftLocally();
     renderAll();
     return;
   }
   if (btn.hasAttribute("data-add-round")) {
     const part = getActivePart();
     part.rounds.push({ r: `R${part.rounds.length + 1}`, text: "不加不减短针", sts: 12, note: "", videoId: "" });
+    saveProductDraftLocally();
     renderAll();
     return;
   }
@@ -1929,7 +2318,15 @@ async function handleGlobalClick(e) {
     if (op === "up" && idx > 0) [rds[idx - 1], rds[idx]] = [rds[idx], rds[idx - 1]];
     else if (op === "down" && idx < rds.length - 1) [rds[idx + 1], rds[idx]] = [rds[idx], rds[idx + 1]];
     else if (op === "ins") rds.splice(idx + 1, 0, { r: `R${idx + 2}`, text: "不加不减短针", sts: rds[idx]?.sts || 12, note: "", videoId: "" });
-    else if (op === "del" && rds.length > 1) rds.splice(idx, 1);
+    else if (op === "del" && rds.length > 1) {
+      const [removed] = rds.splice(idx, 1);
+      STATE.lastUndo = { kind: "round_delete", partIdx: STATE.prod.activePartIdx, idx, round: removed };
+      saveProductDraftLocally();
+      renderAll();
+      showToast(`已删除 ${removed?.r || `第 ${idx + 1} 圈`}`, 5200, { canUndo: true });
+      return;
+    }
+    saveProductDraftLocally();
     renderAll();
     return;
   }
@@ -1944,15 +2341,28 @@ async function handleGlobalClick(e) {
     const t = STATE.vidPickTarget;
     const rd = t && STATE.prod.parts[t.partIdx]?.rounds?.[t.roundIdx];
     if (rd) rd.videoId = vid;
+    saveProductDraftLocally();
     closeDialog("videoPickerModal");
     renderAll();
     return;
   }
   if (btn.id === "btnProdPubMini") {
+    if (!String(STATE.prod.title || "").trim()) {
+      STATE.prodNameError = "请先填写商品名称再上架";
+      renderAll();
+      document.getElementById("inpProdTitle")?.focus();
+      return;
+    }
     await runAction(() => handlePublishProduct(false), "发布云端与小程序");
     return;
   }
   if (btn.id === "btnProdPubAll") {
+    if (!String(STATE.prod.title || "").trim()) {
+      STATE.prodNameError = "请先填写商品名称再上架";
+      renderAll();
+      document.getElementById("inpProdTitle")?.focus();
+      return;
+    }
     await runAction(() => handlePublishProduct(true), "发布三端并克隆抖店");
     return;
   }
@@ -2006,21 +2416,21 @@ async function handleGlobalClick(e) {
     }, "开闸放行");
     return;
   }
-  if (btn.hasAttribute("data-toggle-quiz")) {
-    STATE.showQuizEditor = !STATE.showQuizEditor;
-    renderAll();
-    return;
-  }
 
-  // People tab handlers
+  // People tab & Weaver drawer handlers
   if (btn.hasAttribute("data-resync-addr")) {
     const [userId, state] = String(btn.getAttribute("data-resync-addr") || "").split(":");
     await runAction(async () => {
       await callAdmin("admin.syncWeaverDoudianAddress", { userId, state });
       addLog(`织女地址态变更：${userId} -> ${state}`);
-      showToast(`已更新地址态为 ${state}`);
+      showToast(state === "synced" ? "已确认地址已同步" : "已更新地址状态");
       await Promise.all([loadWeaversAndReviewers(), refreshOverview()]);
       renderAll();
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
+      if (state === "synced") {
+        const w = (STATE.weavers || []).find((x) => x.userId === userId);
+        maybeAutoRetryBlockedWeaver(userId, w?.weaverNo);
+      }
     }, "同步地址态");
     return;
   }
@@ -2039,18 +2449,19 @@ async function handleGlobalClick(e) {
         const lockDetails = Array.isArray(res?.locks)
           ? res.locks.map((l) => `${l.passed ? "✅" : "⛔"} ${l.label}`).join(" · ")
           : "";
-        const summary = res?.blockReason || lockDetails || (ok ? "抖店 3 锁全绿，可安全删址" : "3 锁未通过，禁止删址");
+        const summary = res?.blockReason || lockDetails || (ok ? "检查通过，可安全删址" : "存在阻塞项，暂不能删址");
         STATE.lastDeletePreflight = { weaverNo, ok, summary };
-        showToast(`抖店 3 锁核验：${summary}`, 5000);
+        showToast(`删址检查：${summary}`, 5000);
       } else {
         const res = await callAdmin("admin.checkWeaverAddressDeletePreflight", { userId });
         const ok = Boolean(res?.canDelete ?? res?.eligible ?? false);
-        const reason = res?.blockingReasons?.join("；") || res?.reason || (ok ? "云端锁 1 通过（助手离线，删前请人工核对非默认退货址）" : "存在在途单或未结包裹，禁止删址");
+        const reason = res?.blockingReasons?.join("；") || res?.reason || (ok ? "云端检查通过（助手离线，删前请核对非默认退货址）" : "存在在途单或未结包裹，暂不能删址");
         STATE.lastDeletePreflight = { weaverNo, ok, summary: reason };
-        showToast(`云端删址预检：${reason}`);
+        showToast(`删址检查：${reason}`);
       }
       renderAll();
-    }, "删址预检");
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
+    }, "删址检查");
     return;
   }
   if (btn.hasAttribute("data-people-page")) {
@@ -2069,6 +2480,7 @@ async function handleGlobalClick(e) {
       showToast(`信用分已调整为 ${scoreStr}`);
       await loadWeaversAndReviewers();
       renderAll();
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
     }, "调整信用分");
     return;
   }
@@ -2077,10 +2489,11 @@ async function handleGlobalClick(e) {
     await runAction(async () => {
       await callAdmin("admin.promoteWeaverPool", { userId, pool });
       addLog(`织女切池：${userId} -> ${pool}`);
-      showToast(`已将织女切换至 ${pool === "live" ? "抖店 live 主池" : "小程序 mp 池"}`);
+      showToast(`已切换为${pool === "live" ? "可接抖店" : "仅小程序"}`);
       await Promise.all([loadWeaversAndReviewers(), refreshOverview()]);
       renderAll();
-    }, "切换织女池");
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
+    }, "切换渠道");
     return;
   }
   if (btn.hasAttribute("data-toggle-taking")) {
@@ -2092,6 +2505,7 @@ async function handleGlobalClick(e) {
       showToast(`已${acceptingOrders ? "开启" : "暂停"}该织女接单`);
       await loadWeaversAndReviewers();
       renderAll();
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
     }, "切换接单开关");
     return;
   }
@@ -2104,6 +2518,7 @@ async function handleGlobalClick(e) {
       showToast(`已${certified ? "认证" : "撤销"} ${skuCode}`);
       await loadWeaversAndReviewers();
       renderAll();
+      if (document.getElementById("weaverDrawerModal")?.open) renderWeaverDrawerBody();
     }, "款式认证");
     return;
   }
@@ -2311,7 +2726,7 @@ async function handleGlobalClick(e) {
     localStorageSet(WS_TOKEN_STORAGE_KEY, tok);
     addLog(tok ? "已更新本机工作站访问令牌" : "已清空本机工作站访问令牌");
     showToast(tok ? "已保存工作站访问令牌，正在重连助手…" : "已清空工作站访问令牌");
-    connectWorkstationWs(() => renderWorkstationRailOnly());
+    connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
     return;
   }
   if (btn.id === "btnDismissIssuedBanner") {
@@ -2357,17 +2772,6 @@ async function handleGlobalClick(e) {
       showToast(`现货冷静期已保存为 ${spotCoolMin} 分钟`);
       renderAll();
     }, "保存现货冷静期");
-    return;
-  }
-  if (btn.hasAttribute("data-policy")) {
-    const shipPolicy = btn.getAttribute("data-policy");
-    await runAction(async () => {
-      const res = await callAdmin("admin.updateSettings", { doudian: { shipPolicy } });
-      if (res?.snapshot) STATE.settings = res.snapshot;
-      addLog(`切换自动发件波次策略：${shipPolicy}`);
-      showToast(`发件波次策略已保存为 ${shipPolicy}`);
-      renderAll();
-    }, "保存波次策略");
     return;
   }
   if (btn.id === "btnSaveAllCfg") {
@@ -2437,11 +2841,20 @@ function handleGlobalInput(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)) return;
 
-  if (el.id === "kitTrackInput") {
-    STATE.kitTrackingNo = el.value;
-    if (STATE.kitTrackError) {
-      STATE.kitTrackError = "";
-      document.getElementById("kitTrackError")?.remove();
+  if (el.id === "spotlightInput") {
+    STATE.spotlightQuery = el.value;
+    STATE.spotlightLookupCard = null;
+    renderSpotlightBody();
+    return;
+  }
+  if (el.hasAttribute("data-kit-track")) {
+    const tid = el.getAttribute("data-kit-track") || "";
+    if (tid) {
+      STATE.kitTrackingById[tid] = el.value;
+      if (STATE.kitTrackErrorById[tid]) {
+        delete STATE.kitTrackErrorById[tid];
+        document.getElementById(`kitTrackErr_${tid}`)?.remove();
+      }
     }
     return;
   }
@@ -2457,24 +2870,35 @@ function handleGlobalInput(e) {
   if (el.id === "yarnWeekKey") { STATE.yarnWeekKey = el.value; return; }
 
   // Product studio live field bindings (patch derived UI without clobbering input focus)
-  if (el.id === "inpProdTitle") { STATE.prod.title = el.value; patchProductDerivedUI(); return; }
-  if (el.id === "inpProdSku") { STATE.prod.skuCode = el.value; patchProductDerivedUI(); return; }
-  if (el.id === "inpProdMin") { STATE.prod.standardMin = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdWaste") { STATE.prod.wasteRateBp = Math.round(Number(el.value || 0) * 100); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdAcc") { STATE.prod.accessoryYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdPrice") { STATE.prod.priceYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdCraft") { STATE.prod.craftFeeYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdYarnPool") { STATE.prod.yarnPoolYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdShipShare") { STATE.prod.shipShareYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdCustomExtra") { STATE.prod.customExtraYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdCustomBonus") { STATE.prod.customCraftBonusYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdCreatorName") { STATE.prod.creatorName = el.value; patchProductDerivedUI(); return; }
-  if (el.id === "inpProdRoyalty") { STATE.prod.royaltyYuan = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdTraffic") { STATE.prod.trafficPct = Number(el.value || 0); patchProductDerivedUI(); return; }
-  if (el.id === "inpProdDyTpl") { STATE.prod.douyinTemplateId = el.value; return; }
-  if (el.id === "inpProdLeafCid") { STATE.prod.leafCategoryId = el.value; return; }
+  if (el.id === "inpProdTitle") {
+    STATE.prod.title = el.value;
+    if (STATE.prodNameError && el.value.trim()) {
+      STATE.prodNameError = "";
+      const errEl = document.getElementById("prodNameError");
+      if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+    }
+    saveProductDraftLocally();
+    patchProductDerivedUI();
+    return;
+  }
+  if (el.id === "inpProdSku") { STATE.prod.skuCode = el.value; saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdMin") { STATE.prod.standardMin = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdWaste") { STATE.prod.wasteRateBp = Math.round(Number(el.value || 0) * 100); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdAcc") { STATE.prod.accessoryYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdPrice") { STATE.prod.priceYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdCraft") { STATE.prod.craftFeeYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdYarnPool") { STATE.prod.yarnPoolYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdShipShare") { STATE.prod.shipShareYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdCustomExtra") { STATE.prod.customExtraYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdCustomBonus") { STATE.prod.customCraftBonusYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdCreatorName") { STATE.prod.creatorName = el.value; saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdRoyalty") { STATE.prod.royaltyYuan = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdTraffic") { STATE.prod.trafficPct = Number(el.value || 0); saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "inpProdDyTpl") { STATE.prod.douyinTemplateId = el.value; saveProductDraftLocally(); return; }
+  if (el.id === "inpProdLeafCid") { STATE.prod.leafCategoryId = el.value; saveProductDraftLocally(); return; }
   if (el.hasAttribute("data-yarn-g")) {
     STATE.prod.selectedYarns[el.getAttribute("data-yarn-g")] = Number(el.value || 0);
+    saveProductDraftLocally();
     patchProductDerivedUI();
     return;
   }
@@ -2483,6 +2907,7 @@ function handleGlobalInput(e) {
     const rd = getActivePart().rounds?.[Number(idxStr)];
     if (rd) {
       rd[field] = field === "sts" ? Number(el.value || 0) : el.value;
+      saveProductDraftLocally();
       patchProductDerivedUI();
     }
   }
@@ -2492,6 +2917,17 @@ async function handleGlobalChange(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
 
+  if (el.hasAttribute("data-policy-select")) {
+    const shipPolicy = ["dual", "single", "manual"].includes(el.value) ? el.value : "dual";
+    await runAction(async () => {
+      const res = await callAdmin("admin.updateSettings", { doudian: { shipPolicy } });
+      if (res?.snapshot) STATE.settings = res.snapshot;
+      addLog(`调整自动发件时间：${shipPolicy}`);
+      showToast("发件时间规则已保存");
+      renderAll();
+    }, "保存发件时间");
+    return;
+  }
   if (el.hasAttribute("data-ws-sync-mode")) {
     const syncMode = ["auto", "page_json", "scheduled_csv"].includes(el.value) ? el.value : "auto";
     await runAction(async () => {
@@ -2501,13 +2937,6 @@ async function handleGlobalChange(e) {
       showToast(`同步策略已切换为 ${syncMode}`);
       renderWorkstationRailOnly();
     }, "切换同步策略");
-    return;
-  }
-  if (el.hasAttribute("data-chk")) {
-    const id = el.getAttribute("data-chk");
-    if (el.checked) STATE.checkedIds.add(id);
-    else STATE.checkedIds.delete(id);
-    renderAll();
     return;
   }
   if (el.hasAttribute("data-task-pickup")) {
@@ -2535,11 +2964,11 @@ async function handleGlobalChange(e) {
   if (el.id === "selDevType") { STATE.newDeviceType = el.value; return; }
   if (el.id === "selBagWeaver") { STATE.bagBindWeaver = el.value; renderAll(); return; }
   if (el.id === "selBagQty") { STATE.bagBindQty = Number(el.value || 50); renderAll(); return; }
-  if (el.id === "selProdShip") { STATE.prod.shipMode = el.value; patchProductDerivedUI(); return; }
-  if (el.id === "selProdPubMode") { STATE.prod.publishMode = el.value; return; }
-  if (el.id === "chkProdZeroProfit") { STATE.prod.isZeroProfitSku = el.checked; renderAll(); return; }
-  if (el.id === "chkProdCustom") { STATE.prod.enableCustom = el.checked; renderAll(); return; }
-  if (el.id === "chkProdCreator") { STATE.prod.isCreatorCollab = el.checked; renderAll(); return; }
+  if (el.id === "selProdShip") { STATE.prod.shipMode = el.value; saveProductDraftLocally(); patchProductDerivedUI(); return; }
+  if (el.id === "selProdPubMode") { STATE.prod.publishMode = el.value; saveProductDraftLocally(); return; }
+  if (el.id === "chkProdZeroProfit") { STATE.prod.isZeroProfitSku = el.checked; saveProductDraftLocally(); renderAll(); return; }
+  if (el.id === "chkProdCustom") { STATE.prod.enableCustom = el.checked; saveProductDraftLocally(); renderAll(); return; }
+  if (el.id === "chkProdCreator") { STATE.prod.isCreatorCollab = el.checked; saveProductDraftLocally(); renderAll(); return; }
 }
 
 function bindDialogBackdropClose() {
@@ -2580,9 +3009,26 @@ function maybeRunAutoLightSelfCheck() {
   void triggerSelfCheck("light", false);
 }
 
+function handleWorkstationWsUpdate() {
+  renderWorkstationRailOnly();
+  if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
+  maybeRunAutoLightSelfCheck();
+}
+
 async function boot() {
   readInitialUrlState();
   bindDialogBackdropClose();
+  const toastEl = document.getElementById("toast");
+  if (toastEl) {
+    toastEl.addEventListener("mouseenter", pauseToastTimer);
+    toastEl.addEventListener("mouseleave", resumeToastTimer);
+    toastEl.addEventListener("focusin", pauseToastTimer);
+    toastEl.addEventListener("focusout", resumeToastTimer);
+  }
+  window.addEventListener("scroll", () => {
+    const hdr = document.getElementById("topChromeHeader");
+    if (hdr) hdr.classList.toggle("is-scrolled", window.scrollY > 4);
+  }, { passive: true });
   document.addEventListener("click", (e) => { void handleGlobalClick(e); });
   document.addEventListener("input", handleGlobalInput);
   document.addEventListener("compositionend", (e) => {
@@ -2593,17 +3039,60 @@ async function boot() {
     }
   });
   document.addEventListener("change", (e) => { void handleGlobalChange(e); });
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      const dlg = document.getElementById("spotlightModal");
+      if (dlg?.open) {
+        closeDialog("spotlightModal");
+      } else {
+        STATE.spotlightQuery = "";
+        STATE.spotlightLookupCard = null;
+        renderSpotlightBody();
+        openDialog("spotlightModal");
+        const inp = document.getElementById("spotlightInput");
+        if (inp) { inp.value = ""; inp.focus(); }
+      }
+      return;
+    }
+    if (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.id === "spotlightInput") {
+      const q = e.target.value.trim();
+      if (q.length >= 6) {
+        e.preventDefault();
+        void runAction(async () => {
+          STATE.spotlightLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: q });
+          renderSpotlightBody();
+        }, "查订单进度");
+      }
+      return;
+    }
+    if (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.getAttribute("data-rd-enter") === "1") {
+      e.preventDefault();
+      const part = getActivePart();
+      const nextIdx = part.rounds.length;
+      part.rounds.push({ r: `R${nextIdx + 1}`, text: "", sts: part.rounds[nextIdx - 1]?.sts || 12, note: "", videoId: "" });
+      saveProductDraftLocally();
+      renderAll();
+      const inputs = document.querySelectorAll("[data-rd-enter='1']");
+      const last = inputs[inputs.length - 1];
+      if (last instanceof HTMLElement) last.focus();
+      return;
+    }
+    if (e.key === "Enter" && e.target instanceof HTMLInputElement && e.target.id === "inpAuthPasscode") {
+      e.preventDefault();
+      document.getElementById("btnAdminLoginSubmit")?.click();
+    }
+  });
 
   renderAll();
   await bootstrapEndpoint();
-  connectWorkstationWs(() => {
-    renderWorkstationRailOnly();
-    if (document.getElementById("selfCheckModal")?.open) renderSelfCheckModalBody();
-    maybeRunAutoLightSelfCheck();
-  });
+  connectWorkstationWs(handleWorkstationWsUpdate);
 
   if (isAdminAuthed()) {
     await runAction(async () => {
+      if ((STATE.tab === "product" || STATE.tab === "media") && !STATE.activeProdKey && !STATE.prodDraftRestored) {
+        restoreProductDraftLocally({ onlyUnsavedNew: true });
+      }
       await loadTabData(STATE.tab);
       if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
       addLog(`运营总控台已连上云端（${STATE.adminUser}）`);

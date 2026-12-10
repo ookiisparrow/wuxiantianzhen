@@ -222,11 +222,13 @@ export function classifyFrontierPayloadEvents(rawPayload: unknown, nowMs?: numbe
     const rawType = Array.isArray(rec["230001"]) ? "230001" : "todo_reminder";
     return todos.map((todo, idx) => {
       const combined = `${todo.todoDesc} ${todo.jumpUrl}`.trim();
-      const kind: FrontierPushEvent["kind"] = AFTERSALE_KW_RE.test(combined)
-        ? "aftersale_alert"
-        : URGENT_SHIP_KW_RE.test(combined)
-          ? "urgent_ship"
-          : "todo_update";
+      const hasPositiveTodo = typeof todo.todoNum === "number" && todo.todoNum > 0;
+      const kind: FrontierPushEvent["kind"] =
+        hasPositiveTodo && AFTERSALE_KW_RE.test(combined)
+          ? "aftersale_alert"
+          : hasPositiveTodo && URGENT_SHIP_KW_RE.test(combined)
+            ? "urgent_ship"
+            : "todo_update";
       const summary =
         todo.todoDesc ||
         (todo.todoNum !== undefined ? `抖店待办更新（当前 ${todo.todoNum} 条）` : "抖店待办数量更新");
@@ -394,7 +396,13 @@ export function buildFrontierInstallAndDrainSnippet(): string {
         const rawNum = Number(reminder.todo_num ?? reminder.num ?? reminder.count);
         const todoNum = Number.isFinite(rawNum) ? rawNum : undefined;
         const combined = (todoDesc + " " + jumpUrl).trim();
-        const kind = AFTERSALE_RE.test(combined) ? "aftersale_alert" : URGENT_RE.test(combined) ? "urgent_ship" : "todo_update";
+        const hasPositiveTodo = typeof todoNum === "number" && todoNum > 0;
+        const kind =
+          hasPositiveTodo && AFTERSALE_RE.test(combined)
+            ? "aftersale_alert"
+            : hasPositiveTodo && URGENT_RE.test(combined)
+              ? "urgent_ship"
+              : "todo_update";
         return {
           id: rawId
             ? "todo_" + rawId

@@ -711,7 +711,7 @@ test("13. [S6-02] MV3 30s SW termination survival (persisted wave state machine)
   assert.equal(shouldBlockAlarmForPhase("idle"), false);
 
   const storage: Record<string, any> = {
-    [SETTINGS_KEY]: { ...DEFAULT_COPILOT_SETTINGS, adminToken: "mock.jwt.token", adminTokenExpiresAt: Date.now() + 3 * 3_600_000, autopilotMode: "assist_fill" },
+    [SETTINGS_KEY]: { ...DEFAULT_COPILOT_SETTINGS, autopilotEnabled: true, adminToken: "mock.jwt.token", adminTokenExpiresAt: Date.now() + 3 * 3_600_000, autopilotMode: "assist_fill" },
   };
   const groups = [
     mkDispatchGroup("usr_w1", "ZJ26101", "6941000000000000101"),
@@ -1084,6 +1084,7 @@ test("21. [Audit #1 & #2] awaiting_confirm notifies, expires after 30m TTL to un
   const storage: Record<string, any> = {
     [SETTINGS_KEY]: {
       ...DEFAULT_COPILOT_SETTINGS,
+      autopilotEnabled: true,
       adminToken: "mock.jwt.token",
       adminTokenExpiresAt: Date.now() + 72 * 3_600_000,
       autopilotMode: "confirm_countdown",

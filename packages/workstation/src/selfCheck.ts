@@ -333,24 +333,13 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         probe = await input.egoDriver.probeSessionAndAddressBook();
       } catch (firstErr) {
         if (!isBrowserNetworkHangError(firstErr)) throw firstErr;
-        const rec1 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
-        if (rec1?.recovered) {
-          try {
-            probe = await input.egoDriver.probeSessionAndAddressBook();
-            healedBrowserNote = rec1.detail;
-          } catch (secondErr) {
-            if (!isBrowserNetworkHangError(secondErr)) throw secondErr;
-            const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
-            if (!rec2?.recovered) throw secondErr;
-            probe = await input.egoDriver.probeSessionAndAddressBook();
-            healedBrowserNote = rec2.detail;
-          }
-        } else {
-          const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
-          if (!rec2?.recovered) throw firstErr;
-          probe = await input.egoDriver.probeSessionAndAddressBook();
-          healedBrowserNote = rec2.detail;
+        let rec = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
+        if (!rec?.recovered) {
+          rec = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
         }
+        if (!rec?.recovered) throw firstErr;
+        probe = await input.egoDriver.probeSessionAndAddressBook();
+        healedBrowserNote = rec.detail;
       }
       if (probe.authRedirected) {
         pushItem("doudian_session", "L2", "抖店会话与风控状态", "fail", "抖店后台登录已失效", t0, {
@@ -480,6 +469,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         try {
           const af = await input.egoDriver.probeActiveAftersalesFast();
           if (af.authRedirected || af.captchaDetected) {
+            doudianSessionOk = false;
             pushItem(
               "dispatch_refund_collision",
               "L3",
@@ -520,6 +510,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const isAuthOrRisk = /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+          if (isAuthOrRisk) doudianSessionOk = false;
           pushItem(
             "dispatch_refund_collision",
             "L3",

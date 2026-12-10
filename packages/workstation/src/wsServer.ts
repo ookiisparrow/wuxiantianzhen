@@ -3,6 +3,7 @@ import type http from "node:http";
 import type { Duplex } from "node:stream";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+export const MAX_WS_BUFFER_BYTES = 4 * 1024 * 1024;
 
 function encodeTextFrame(text: string): Buffer {
   const payload = Buffer.from(text, "utf8");
@@ -73,7 +74,16 @@ export class MinimalWsHub {
     }
 
     let recvBuf = Buffer.alloc(0);
+    const abortOversizedSocket = () => {
+      recvBuf = Buffer.alloc(0);
+      this.clients.delete(socket);
+      socket.destroy();
+    };
     socket.on("data", (chunk: Buffer) => {
+      if (recvBuf.length + chunk.length > MAX_WS_BUFFER_BYTES) {
+        abortOversizedSocket();
+        return;
+      }
       recvBuf = Buffer.concat([recvBuf, chunk]);
       while (recvBuf.length >= 2) {
         const opcode = recvBuf[0]! & 0x0f;
@@ -86,8 +96,17 @@ export class MinimalWsHub {
           offset = 4;
         } else if (payloadLen === 127) {
           if (recvBuf.length < 10) return;
-          payloadLen = Number(recvBuf.readBigUInt64BE(2));
+          const bigLen = recvBuf.readBigUInt64BE(2);
+          if (bigLen > BigInt(MAX_WS_BUFFER_BYTES)) {
+            abortOversizedSocket();
+            return;
+          }
+          payloadLen = Number(bigLen);
           offset = 10;
+        }
+        if (payloadLen > MAX_WS_BUFFER_BYTES) {
+          abortOversizedSocket();
+          return;
         }
         const maskLen = masked ? 4 : 0;
         if (recvBuf.length < offset + maskLen + payloadLen) return;

@@ -1363,45 +1363,49 @@ export async function weaverReportTrackingNo(
   if (cleanTrack.length < 6 || cleanTrack.length > 40) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递单号格式非法（长度须为 6-40 位）");
   const cleanCarrier = params.carrierCode?.trim() || undefined;
 
-  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-  if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹运单号");
-  if (hasActiveAftersaleFreeze(pkg)) {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可上报面单号");
-  }
-  if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
-
-  const sId = shipmentId(pkg._id);
-  const ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
-  if (!ship) {
-    const fresh: ShipmentDoc = {
-      _id: sId, packageId: pkg._id, fulfillMode: pkg.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup",
-      trackingNo: cleanTrack, carrierCode: cleanCarrier, labelVerifiedAt: now, pickupRetryCount: 0,
-      status: "pickup_scheduled", version: 1, updatedAt: now,
-    };
-    await db.insert(COLLECTIONS.SHIPMENTS, fresh);
-    return { shipment: fresh, labelVerifiedAt: now };
-  }
-
-  if (ship.status === "ready_to_ship") {
-    const shipment = await mustTransitionDoc(
-      db, COLLECTIONS.SHIPMENTS, ship, "pickup_scheduled",
-      { trackingNo: cleanTrack, carrierCode: cleanCarrier ?? ship.carrierCode, labelVerifiedAt: now }, now, "面单号绑定状态冲突，请重试",
-    );
-    return { shipment, labelVerifiedAt: now };
-  }
-
-  if (ship.status === "pickup_scheduled") {
-    if (ship.trackingNo && ship.trackingNo !== cleanTrack) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`);
+  return db.transaction(async (tx) => {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    if (!pkg || pkg.assignedWeaverId !== params.weaverId) throw new AppError(ERROR_CODES.FORBIDDEN, "无权操作该包裹运单号");
+    if (hasActiveAftersaleFreeze(pkg)) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可上报面单号");
     }
-    const upd = await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (s) => s.version === ship.version, (s) => ({
-      ...s, trackingNo: s.trackingNo ?? cleanTrack, carrierCode: cleanCarrier ?? s.carrierCode, labelVerifiedAt: now, version: s.version + 1, updatedAt: now,
-    }));
-    if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单核验写入冲突，请重试");
-    return { shipment: upd.doc, labelVerifiedAt: now };
-  }
+    if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
 
-  throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
+    const sId = shipmentId(pkg._id);
+    let ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+    if (!ship) {
+      const fresh: ShipmentDoc = {
+        _id: sId, packageId: pkg._id, fulfillMode: pkg.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup",
+        trackingNo: cleanTrack, carrierCode: cleanCarrier, labelVerifiedAt: now, pickupRetryCount: 0,
+        status: "pickup_scheduled", version: 1, updatedAt: now,
+      };
+      const { inserted } = await tx.insert(COLLECTIONS.SHIPMENTS, fresh);
+      if (inserted) return { shipment: fresh, labelVerifiedAt: now };
+      ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+      if (!ship) throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单号写入冲突，请重试");
+    }
+
+    if (ship.status === "ready_to_ship") {
+      const shipment = await mustTransitionDoc(
+        tx, COLLECTIONS.SHIPMENTS, ship, "pickup_scheduled",
+        { trackingNo: cleanTrack, carrierCode: cleanCarrier ?? ship.carrierCode, labelVerifiedAt: now }, now, "面单号绑定状态冲突，请重试",
+      );
+      return { shipment, labelVerifiedAt: now };
+    }
+
+    if (ship.status === "pickup_scheduled") {
+      if (ship.trackingNo && ship.trackingNo !== cleanTrack) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`);
+      }
+      const upd = await tx.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (s) => s.version === ship.version, (s) => ({
+        ...s, trackingNo: s.trackingNo ?? cleanTrack, carrierCode: cleanCarrier ?? s.carrierCode, labelVerifiedAt: now, version: s.version + 1, updatedAt: now,
+      }));
+      if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单核验写入冲突，请重试");
+      return { shipment: upd.doc, labelVerifiedAt: now };
+    }
+
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
+  });
 }
 
 /**

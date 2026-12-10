@@ -1314,3 +1314,18 @@ test("5-stage Aftersale & Return Closed Loop: pending_review freeze/unfreeze, pi
   assert.equal(settleAfterRelease.settledReadyCount, 1);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_af_sg1"))?.status, "settled_ready");
 });
+
+test("Code-health P0/P1 regression: upsertWeaverProfile rejects invalid regionCode via requireEnum", async () => {
+  const h = await createHarness();
+  await assert.rejects(
+    () =>
+      h.admin("admin.upsertWeaverProfile", {
+        userId: "usr_invalid_region_01",
+        weaverNo: "ZJ99901",
+        realName: "测试织女",
+        phone: "13800138999",
+        regionCode: "mars_invalid_region",
+      }),
+    /VALIDATION_ERROR/,
+  );
+});

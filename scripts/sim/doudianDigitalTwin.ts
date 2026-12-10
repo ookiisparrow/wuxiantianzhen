@@ -51,6 +51,29 @@ export interface ExportGateChaosConfig {
   asyncPolls?: number;
 }
 
+export interface AutoWafConfig {
+  enabled: boolean;
+  /** Sliding 10s window cap across all Doudian API requests (default 8). */
+  maxReqPer10s: number;
+  /** Sliding 60s window cap across all Doudian API requests (default 30). */
+  maxReqPer60s: number;
+  /** Sliding 60s window cap for heavy goods endpoints like previewOnline/updateStock (default 4). */
+  maxHeavyGoodsPer60s: number;
+  /** Session-wide cross-endpoint contagion window in ms after auto-WAF trips (default 180_000 = 3m, cleared immediately by POST /__chaos/captcha/solve). */
+  crossEndpointContagionMs: number;
+}
+
+export interface AutoWafMetrics {
+  enabled: boolean;
+  reqLast10s: number;
+  reqLast60s: number;
+  heavyGoodsLast60s: number;
+  contagionActive: boolean;
+  contagionRemainingMs: number;
+  autoWafTriggeredCount: number;
+  lastAutoWafReason: string | null;
+}
+
 export interface DigitalTwinChaosConfig {
   authExpired: boolean;
   authFailureMode?: "code_10008" | "redirect_302" | "html_200" | "http_401";
@@ -75,6 +98,7 @@ export interface DigitalTwinChaosConfig {
   carrierMatchNoticeByOrderId?: Record<string, string>;
   sendcheckWarningByOrderId?: Record<string, string>;
   rpcErrorOnPath?: string | null;
+  autoWaf?: AutoWafConfig;
 }
 
 export interface TwinOrderItem {
@@ -842,8 +866,41 @@ function formatCstDateTime(epochSec: number): string {
 }
 
 // ============================================================================
-// Default Seed Data Builder
+// Default Seed Data Builder & Auto-WAF Route Classification
 // ============================================================================
+const AUTO_WAF_API_PREFIXES = [
+  "/api/",
+  "/after_sale/",
+  "/shopuser/",
+  "/product/",
+  "/v1/",
+  "/order/",
+] as const;
+
+const AUTO_WAF_HEAVY_GOODS_PATHS = new Set<string>([
+  "/product/tproduct/previewOnline",
+  "/product/tproduct/updateStock",
+  "/product/tproduct/create",
+]);
+
+function isAutoWafTrackedEndpoint(pathname: string): boolean {
+  return AUTO_WAF_API_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function isAutoWafHeavyGoodsEndpoint(pathname: string): boolean {
+  return AUTO_WAF_HEAVY_GOODS_PATHS.has(pathname);
+}
+
+function createDefaultAutoWafConfig(): AutoWafConfig {
+  return {
+    enabled: false,
+    maxReqPer10s: 8,
+    maxReqPer60s: 30,
+    maxHeavyGoodsPer60s: 4,
+    crossEndpointContagionMs: 180_000,
+  };
+}
+
 function createDefaultChaosConfig(): DigitalTwinChaosConfig {
   return {
     authExpired: false,
@@ -859,6 +916,7 @@ function createDefaultChaosConfig(): DigitalTwinChaosConfig {
     parcelDelayBeforeVisible: 0,
     snapshot2Ambush: null,
     exportGate: null,
+    autoWaf: createDefaultAutoWafConfig(),
   };
 }
 
@@ -1200,6 +1258,15 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
   let captchaTriggeredCount = 0;
   let pageGotoCount = 0;
 
+  interface AutoWafHit {
+    ts: number;
+    heavyGoods: boolean;
+  }
+  let autoWafHits: AutoWafHit[] = [];
+  let autoWafBlockedUntil = 0;
+  let autoWafTriggeredCount = 0;
+  let lastAutoWafReason: string | null = null;
+
   let qpsTokens = maxQps > 0 ? Math.max(1, maxQps) : 0;
   let qpsLastRefillMs = Date.now();
 
@@ -1234,6 +1301,10 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     exportTaskSeq = 1;
     captchaTriggeredCount = 0;
     pageGotoCount = 0;
+    autoWafHits = [];
+    autoWafBlockedUntil = 0;
+    autoWafTriggeredCount = 0;
+    lastAutoWafReason = null;
     qpsTokens = maxQps > 0 ? Math.max(1, maxQps) : 0;
     qpsLastRefillMs = Date.now();
     submittedOnlinePosts = [];
@@ -1713,6 +1784,115 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
     return pathname === pat || pathname.includes(pat);
   }
 
+  function getAutoWafConfig(): AutoWafConfig {
+    if (!chaosConfig.autoWaf) {
+      chaosConfig.autoWaf = createDefaultAutoWafConfig();
+    }
+    return chaosConfig.autoWaf;
+  }
+
+  function pruneAutoWafHits(now: number): void {
+    const cutoff60s = now - 60_000;
+    let firstValid = 0;
+    while (firstValid < autoWafHits.length && autoWafHits[firstValid]!.ts < cutoff60s) {
+      firstValid++;
+    }
+    if (firstValid > 0) {
+      autoWafHits.splice(0, firstValid);
+    }
+  }
+
+  function computeAutoWafWindowCounts(now: number): {
+    reqLast10s: number;
+    reqLast60s: number;
+    heavyGoodsLast60s: number;
+  } {
+    pruneAutoWafHits(now);
+    const cutoff10s = now - 10_000;
+    let reqLast10s = 0;
+    let heavyGoodsLast60s = 0;
+    for (const hit of autoWafHits) {
+      if (hit.ts >= cutoff10s) reqLast10s++;
+      if (hit.heavyGoods) heavyGoodsLast60s++;
+    }
+    return {
+      reqLast10s,
+      reqLast60s: autoWafHits.length,
+      heavyGoodsLast60s,
+    };
+  }
+
+  function clearAutoWafContagion(): void {
+    autoWafBlockedUntil = 0;
+    autoWafHits = [];
+    chaosConfig.captchaSolved = true;
+  }
+
+  function getWafMetrics(now = Date.now()): AutoWafMetrics {
+    const cfg = getAutoWafConfig();
+    const counts = computeAutoWafWindowCounts(now);
+    const contagionActive = cfg.enabled && autoWafBlockedUntil > now && !chaosConfig.captchaSolved;
+    const contagionRemainingMs = contagionActive ? Math.max(0, autoWafBlockedUntil - now) : 0;
+    return {
+      enabled: cfg.enabled,
+      reqLast10s: counts.reqLast10s,
+      reqLast60s: counts.reqLast60s,
+      heavyGoodsLast60s: counts.heavyGoodsLast60s,
+      contagionActive,
+      contagionRemainingMs,
+      autoWafTriggeredCount,
+      lastAutoWafReason,
+    };
+  }
+
+  type AutoWafDecision =
+    | { action: "allow" }
+    | { action: "block"; source: "auto_waf_contagion" | "auto_waf_trip"; reason: string };
+
+  function evaluateAutoWaf(pathname: string, now = Date.now()): AutoWafDecision {
+    const cfg = getAutoWafConfig();
+    if (!cfg.enabled || !isAutoWafTrackedEndpoint(pathname)) {
+      return { action: "allow" };
+    }
+    if (autoWafBlockedUntil > now && !chaosConfig.captchaSolved) {
+      autoWafTriggeredCount++;
+      captchaTriggeredCount++;
+      return {
+        action: "block",
+        source: "auto_waf_contagion",
+        reason: lastAutoWafReason ?? "auto_waf_contagion",
+      };
+    }
+
+    const heavyGoods = isAutoWafHeavyGoodsEndpoint(pathname);
+    autoWafHits.push({ ts: now, heavyGoods });
+    const { reqLast10s, reqLast60s, heavyGoodsLast60s } = computeAutoWafWindowCounts(now);
+
+    let tripReason: string | null = null;
+    if (heavyGoods && heavyGoodsLast60s > cfg.maxHeavyGoodsPer60s) {
+      tripReason = `auto_waf_heavy_goods_60s(${heavyGoodsLast60s}>${cfg.maxHeavyGoodsPer60s})`;
+    } else if (reqLast10s > cfg.maxReqPer10s) {
+      tripReason = `auto_waf_10s_burst(${reqLast10s}>${cfg.maxReqPer10s})`;
+    } else if (reqLast60s > cfg.maxReqPer60s) {
+      tripReason = `auto_waf_60s_burst(${reqLast60s}>${cfg.maxReqPer60s})`;
+    }
+
+    if (tripReason !== null) {
+      autoWafBlockedUntil = now + cfg.crossEndpointContagionMs;
+      chaosConfig.captchaSolved = false;
+      lastAutoWafReason = tripReason;
+      autoWafTriggeredCount++;
+      captchaTriggeredCount++;
+      return {
+        action: "block",
+        source: "auto_waf_trip",
+        reason: tripReason,
+      };
+    }
+
+    return { action: "allow" };
+  }
+
   const server = http.createServer(async (req, res) => {
     const method = (req.method || "GET").toUpperCase();
     const parsedUrl = new URL(req.url || "/", `http://${host}`);
@@ -1937,11 +2117,45 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
               ? patch.rpcErrorOnPath.trim()
               : null;
         }
+        if (patch.autoWaf !== undefined) {
+          if (patch.autoWaf && typeof patch.autoWaf === "object" && !Array.isArray(patch.autoWaf)) {
+            const raw = patch.autoWaf as Record<string, unknown>;
+            const prev = getAutoWafConfig();
+            const next: AutoWafConfig = {
+              enabled: typeof raw.enabled === "boolean" ? raw.enabled : prev.enabled,
+              maxReqPer10s:
+                typeof raw.maxReqPer10s === "number" && Number.isFinite(raw.maxReqPer10s)
+                  ? Math.max(0, Math.floor(raw.maxReqPer10s))
+                  : prev.maxReqPer10s,
+              maxReqPer60s:
+                typeof raw.maxReqPer60s === "number" && Number.isFinite(raw.maxReqPer60s)
+                  ? Math.max(0, Math.floor(raw.maxReqPer60s))
+                  : prev.maxReqPer60s,
+              maxHeavyGoodsPer60s:
+                typeof raw.maxHeavyGoodsPer60s === "number" && Number.isFinite(raw.maxHeavyGoodsPer60s)
+                  ? Math.max(0, Math.floor(raw.maxHeavyGoodsPer60s))
+                  : prev.maxHeavyGoodsPer60s,
+              crossEndpointContagionMs:
+                typeof raw.crossEndpointContagionMs === "number" && Number.isFinite(raw.crossEndpointContagionMs)
+                  ? Math.max(0, Math.floor(raw.crossEndpointContagionMs))
+                  : prev.crossEndpointContagionMs,
+            };
+            chaosConfig.autoWaf = next;
+            if (!next.enabled) {
+              autoWafBlockedUntil = 0;
+              autoWafHits = [];
+            }
+          } else if (patch.autoWaf === null || patch.autoWaf === false) {
+            chaosConfig.autoWaf = createDefaultAutoWafConfig();
+            autoWafBlockedUntil = 0;
+            autoWafHits = [];
+          }
+        }
         sendJson(res, 200, { ok: true, chaosConfig });
         return;
       }
       if (method === "POST" && pathname === "/__chaos/captcha/solve") {
-        chaosConfig.captchaSolved = true;
+        clearAutoWafContagion();
         const sent = wsHub.broadcastJson({ __twinCmd: "captcha_solved" });
         sendJson(res, 200, { ok: true, solved: true, notifiedClients: sent });
         return;
@@ -1965,7 +2179,7 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
         if (body.cmd === "reconnect_swap" || body.__twinCmd === "reconnect_swap") {
           outgoing = { __twinCmd: "reconnect_swap" };
         } else if (body.cmd === "captcha_solved" || body.__twinCmd === "captcha_solved") {
-          chaosConfig.captchaSolved = true;
+          clearAutoWafContagion();
           outgoing = { __twinCmd: "captcha_solved" };
         } else if (body.payload !== undefined) {
           outgoing = body.payload;
@@ -1985,6 +2199,7 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
           captchaTriggeredCount,
           pageGotoCount,
           chaosConfig,
+          wafMetrics: getWafMetrics(),
         });
         return;
       }
@@ -2075,6 +2290,31 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
         { code: 10000, verify_data: { decision: "captcha", subtype: "slide" } },
         {
           "bdturing-verify": "1",
+          "x-vc-bdturing-parameters": JSON.stringify({ subtype: "slide" }),
+        },
+      );
+      return;
+    }
+
+    const autoWafDecision = evaluateAutoWaf(pathname);
+    if (autoWafDecision.action === "block") {
+      recordAudit(method, pathname, queryStr, 200, `${autoWafDecision.source}:${autoWafDecision.reason}`);
+      sendJson(
+        res,
+        200,
+        {
+          code: 400012,
+          st: 400012,
+          msg: "操作过于频繁，请完成安全验证",
+          verify_type: "slide",
+          verify_data: { subtype: "slide", reason: autoWafDecision.reason },
+        },
+        {
+          "bdturing-verify": JSON.stringify({
+            subtype: "slide",
+            type: "verify",
+            source: autoWafDecision.source,
+          }),
           "x-vc-bdturing-parameters": JSON.stringify({ subtype: "slide" }),
         },
       );

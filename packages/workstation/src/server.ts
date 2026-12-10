@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
 import path from "node:path";
@@ -18,8 +19,9 @@ import { WorkstationAutopilotEngine, type WorkstationConfig } from "./autopilotE
 import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
+import { RiskForensicsStore, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
-import { loadWorkstationState, saveWorkstationState } from "./stateStore.ts";
+import { loadWorkstationState, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
 import { WorkstationTaskQueue, type WorkstationTaskKind } from "./taskQueue.ts";
 import { MinimalWsHub } from "./wsServer.ts";
 import { generateProductImportXlsx, generateStockUpdateXlsx } from "./xlsxFallback.ts";
@@ -42,6 +44,8 @@ export interface WorkstationServerOptions {
   statePath?: string | null;
   queuePath?: string | null;
   dispatchCheckpointPath?: string | null;
+  incidentsDir?: string | null;
+  doudianOrigin?: string;
   workstationToken?: string;
   waybillRetryDelaysMs?: readonly number[];
 }
@@ -194,6 +198,77 @@ function timingSafeTokenEquals(actual: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+function parseWeaverAddressSyncAction(
+  raw: Record<string, unknown>,
+): { ok: true; action: WeaverAddressSyncAction } | { ok: false; message: string } {
+  const kind = raw.kind;
+  if (kind === "prefill_new") {
+    const weaverId = typeof raw.weaverId === "string" ? raw.weaverId.trim() : "";
+    if (!weaverId) {
+      return { ok: false, message: "prefill_new 地址同步缺少必填字段 weaverId" };
+    }
+    return {
+      ok: true,
+      action: {
+        kind: "prefill_new",
+        weaverId,
+        ...(typeof raw.weaverNo === "string" && raw.weaverNo.trim() ? { weaverNo: raw.weaverNo.trim() } : {}),
+        ...(typeof raw.alias === "string" && raw.alias.trim() ? { alias: raw.alias.trim() } : {}),
+        ...(typeof raw.contactPhone === "string" ? { contactPhone: raw.contactPhone } : {}),
+        ...(typeof raw.province === "string" ? { province: raw.province } : {}),
+        ...(typeof raw.city === "string" ? { city: raw.city } : {}),
+        ...(typeof raw.district === "string" ? { district: raw.district } : {}),
+        ...(typeof raw.detail === "string" ? { detail: raw.detail } : {}),
+        ...(typeof raw.smartFillLine === "string" ? { smartFillLine: raw.smartFillLine } : {}),
+      },
+    };
+  }
+  if (kind === "verify_delete_3locks") {
+    const weaverNo = typeof raw.weaverNo === "string" ? raw.weaverNo.trim() : "";
+    if (!weaverNo) {
+      return { ok: false, message: "verify_delete_3locks 地址核验缺少必填字段 weaverNo" };
+    }
+    const inFlightPackageCount =
+      typeof raw.inFlightPackageCount === "number" && Number.isFinite(raw.inFlightPackageCount)
+        ? raw.inFlightPackageCount
+        : raw.inFlightPackageCount === null
+          ? null
+          : undefined;
+    return {
+      ok: true,
+      action: {
+        kind: "verify_delete_3locks",
+        weaverNo,
+        ...(typeof raw.weaverId === "string" && raw.weaverId.trim() ? { weaverId: raw.weaverId.trim() } : {}),
+        ...(inFlightPackageCount !== undefined ? { inFlightPackageCount } : {}),
+      },
+    };
+  }
+  return {
+    ok: false,
+    message: `不支持的地址同步操作类型：${String(kind ?? "(空)")}（仅支持 prefill_new / verify_delete_3locks）`,
+  };
+}
+
+function sendMacDesktopNotification(alert: { title: string; message: string }): void {
+  if (process.platform !== "darwin") return;
+  if (process.env.WXTZ_SIM_ONLY === "1" || process.env.WXTZ_DISABLE_DESKTOP_NOTIFY === "1") return;
+  const clean = (s: string, max: number) =>
+    String(s ?? "")
+      .replace(/[\\"]/g, " ")
+      .replace(/[\r\n]+/g, " ")
+      .trim()
+      .slice(0, max);
+  const title = clean(alert.title, 60) || "无限天真助手提醒";
+  const body = clean(alert.message, 160) || "请查看运营总控台";
+  execFile(
+    "osascript",
+    ["-e", `display notification "${body}" with title "${title}" sound name "Glass"`],
+    { timeout: 3000 },
+    () => {},
+  );
+}
+
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const overridePath = opts.overridePath ?? (process.env.WXTZ_OVERRIDE_PATH?.trim() || DEFAULT_OVERRIDE_PATH);
   const resolvedStatePath = opts.statePath !== undefined ? opts.statePath : (opts.transport ? null : DEFAULT_STATE_PATH);
@@ -211,14 +286,15 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   let cloudEndpointUrl =
     mergedInit.cloudEndpointUrl ?? process.env.WXTZ_CLOUD_API_URL ?? "http://127.0.0.1:3880/wxtz-api";
   let cloudAdminToken = mergedInit.cloudAdminToken ?? process.env.WXTZ_ADMIN_TOKEN ?? "";
-  let deviceId = mergedInit.deviceId ?? process.env.WXTZ_DEVICE_ID ?? "";
-  let deviceRefreshToken = mergedInit.deviceRefreshToken ?? process.env.WXTZ_DEVICE_REFRESH_TOKEN ?? "";
+  let deviceId = (mergedInit.deviceId ?? process.env.WXTZ_DEVICE_ID ?? "").trim();
+  let deviceRefreshToken = (mergedInit.deviceRefreshToken ?? process.env.WXTZ_DEVICE_REFRESH_TOKEN ?? "").trim();
   let learnedProductIdBySku: Record<string, string> = { ...(persisted.learnedProductIdBySku ?? {}) };
   let dailySchedule = { ...(persisted.dailySchedule ?? {}) };
   let syncCursors = { ...(persisted.syncCursors ?? {}) };
   let processedCsvHashes: Record<string, number> = { ...(persisted.processedCsvHashes ?? {}) };
   let lastDeltaProbe: DoudianDeltaProbeSnapshot | undefined = persisted.lastDeltaProbe;
   let exportCooldownUntil: Partial<Record<DoudianExportReportKind, number>> = { ...(persisted.exportCooldownUntil ?? {}) };
+  let riskPaused: PersistedRiskPauseState | undefined = persisted.riskPaused ? { ...persisted.riskPaused } : undefined;
   let engineRef: WorkstationAutopilotEngine | undefined;
 
   const persistNow = (cfgOverride?: WorkstationConfig) => {
@@ -237,6 +313,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(Object.keys(processedCsvHashes).length > 0 ? { processedCsvHashes } : {}),
       ...(lastDeltaProbe ? { lastDeltaProbe } : {}),
       ...(Object.keys(exportCooldownUntil).length > 0 ? { exportCooldownUntil } : {}),
+      ...(riskPaused ? { riskPaused } : {}),
     });
   };
   if (resolvedStatePath && persisted.workstationToken !== workstationToken) {
@@ -263,11 +340,27 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       }
     },
   });
+  const resolvedIncidentsDir =
+    opts.incidentsDir !== undefined
+      ? opts.incidentsDir
+      : resolvedStatePath
+        ? path.join(path.dirname(resolvedStatePath), "risk-incidents")
+        : null;
+  const forensics = new RiskForensicsStore({ incidentsDir: resolvedIncidentsDir });
+  const resolvedDoudianOrigin =
+    opts.doudianOrigin ??
+    (!opts.transport
+      ? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || "https://fxg.jinritemai.com")
+      : (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined));
+
   const transport =
     opts.transport ??
     createEgoCliTransport({
       spaceName: process.env.WXTZ_EGO_SPACE_NAME?.trim() || "wxtz-doudian-workstation",
-      ...(process.env.WXTZ_DOUDIAN_ORIGIN ? { doudianOrigin: process.env.WXTZ_DOUDIAN_ORIGIN } : {}),
+      ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
+      forensics,
+      incidentsDir: resolvedIncidentsDir,
+      getCloudEndpointUrl: () => engineRef?.getConfig().cloudEndpointUrl || cloudEndpointUrl,
     });
   const locators = loadEffectiveLocators(overridePath);
 
@@ -356,15 +449,19 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     adapter,
     egoDriver,
     cloud,
+    forensics,
+    ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     usesBrowserForDispatch: true,
     initialDailySchedule: dailySchedule,
     initialDeltaProbe: lastDeltaProbe,
     initialProcessedCsvHashes: processedCsvHashes,
     initialExportCooldowns: exportCooldownUntil,
+    initialRiskPaused: riskPaused,
     defaultHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
     initialConfig: {
       cloudEndpointUrl,
       cloudAdminToken,
+      ...(deviceId ? { deviceId } : {}),
       ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
       templateProductId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
       leafCategoryId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
@@ -377,6 +474,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       dailySchedule = { ...sched };
       persistNow();
     },
+    notifyDesktop: opts.transport ? undefined : sendMacDesktopNotification,
     onDeltaProbePersist: (snap) => {
       lastDeltaProbe = { ...snap };
       persistNow();
@@ -389,8 +487,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       exportCooldownUntil = { ...nextCooldowns };
       persistNow();
     },
+    onRiskPausedPersist: (nextRiskPaused) => {
+      riskPaused = nextRiskPaused ? { ...nextRiskPaused } : undefined;
+      persistNow();
+    },
     onIdle: () => {
-      if (taskQueueRef) void taskQueueRef.drain().catch(() => {});
+      if (taskQueueRef && !engine.getSnapshot().riskPaused) {
+        void taskQueueRef.drain().catch(() => {});
+      }
     },
     onStateChange: (snap) => {
       wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) });
@@ -408,7 +512,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const taskQueue = new WorkstationTaskQueue({
     queuePath: resolvedQueuePath,
     dispatchCheckpointPath: resolvedDispatchWalPath,
-    isBusy: () => engine.getSnapshot().running,
+    isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused),
     onChange: () => {
       wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() });
     },
@@ -435,13 +539,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         });
       }
       if (task.kind === "reconcile") return engine.reconcileParcelsAndBills();
-      if (task.kind === "address_sync") return engine.prepareWeaverAddressSync(p as unknown as WeaverAddressSyncAction);
+      if (task.kind === "address_sync") {
+        const parsed = parseWeaverAddressSyncAction(p);
+        if (!parsed.ok) throw new Error(parsed.message);
+        return engine.prepareWeaverAddressSync(parsed.action);
+      }
       return engine.createProductFromTemplate((p.spec ?? p) as unknown as DoudianListingDraftSpec);
     },
   });
   taskQueueRef = taskQueue;
   const bootQueueSnap = taskQueue.getSnapshot();
-  if (bootQueueSnap.breakerState === "closed" && bootQueueSnap.counts.queued > 0) {
+  if (bootQueueSnap.breakerState === "closed" && bootQueueSnap.counts.queued > 0 && !engine.getSnapshot().riskPaused) {
     void taskQueue.drain().catch(() => {});
   }
 
@@ -536,20 +644,26 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
             message: "csvHotFolderDir 必须为字符串路径",
           });
         }
-        if (body.onlinePostDirectRpc !== undefined && typeof body.onlinePostDirectRpc !== "boolean") {
-          return sendJson(res, 400, {
-            ok: false,
-            code: "VALIDATION_ERROR",
-            message: "onlinePostDirectRpc 必须为布尔值",
-          });
+        for (const boolKey of [
+          "onlinePostDirectRpc",
+          "enableFrontierPush",
+          "autoCancelUnpickedRefunds",
+          "autoSkipBadAddress",
+          "autoResumeAfterVerify",
+          "autoReconcileDaily",
+          "desktopNotifyEnabled",
+        ] as const) {
+          if (body[boolKey] !== undefined && typeof body[boolKey] !== "boolean") {
+            return sendJson(res, 400, {
+              ok: false,
+              code: "VALIDATION_ERROR",
+              message: `${boolKey} 必须为布尔值`,
+            });
+          }
         }
-        if (body.enableFrontierPush !== undefined && typeof body.enableFrontierPush !== "boolean") {
-          return sendJson(res, 400, {
-            ok: false,
-            code: "VALIDATION_ERROR",
-            message: "enableFrontierPush 必须为布尔值",
-          });
-        }
+        const liveBefore = engine.getConfig();
+        const prevEndpoint = liveBefore.cloudEndpointUrl.trim();
+        const prevToken = liveBefore.cloudAdminToken.trim();
         if (typeof body.cloudEndpointUrl === "string") {
           const candidate = body.cloudEndpointUrl.trim();
           if (candidate && !isAllowedCloudEndpointUrl(candidate)) {
@@ -560,15 +674,28 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
             });
           }
           cloudEndpointUrl = candidate;
+          body.cloudEndpointUrl = candidate;
         }
-        if (typeof body.cloudAdminToken === "string") cloudAdminToken = body.cloudAdminToken.trim();
-        if (typeof body.deviceId === "string") deviceId = body.deviceId.trim();
-        if (typeof body.deviceRefreshToken === "string") deviceRefreshToken = body.deviceRefreshToken.trim();
+        if (typeof body.cloudAdminToken === "string") {
+          cloudAdminToken = body.cloudAdminToken.trim();
+          body.cloudAdminToken = cloudAdminToken;
+        }
+        if (typeof body.deviceId === "string") {
+          deviceId = body.deviceId.trim();
+          body.deviceId = deviceId;
+        }
+        if (typeof body.deviceRefreshToken === "string") {
+          deviceRefreshToken = body.deviceRefreshToken.trim();
+          body.deviceRefreshToken = deviceRefreshToken;
+        }
         const snap = engine.updateConfig(body as Partial<WorkstationConfig>);
-        const tokenUpdatedNonEmpty = typeof body.cloudAdminToken === "string" && cloudAdminToken.length > 0;
+        const liveAfter = engine.getConfig();
+        const cloudCredsChanged =
+          liveAfter.cloudEndpointUrl.trim() !== prevEndpoint || liveAfter.cloudAdminToken.trim() !== prevToken;
+        const hasCloudToken = liveAfter.cloudAdminToken.trim().length > 0;
         const driverOverridden = body.channelDriver !== undefined;
         let syncWarning: string | undefined;
-        if (tokenUpdatedNonEmpty && !driverOverridden) {
+        if (cloudCredsChanged && hasCloudToken && !driverOverridden) {
           try {
             await engine.syncCloudSettings();
           } catch (err) {
@@ -593,7 +720,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         const force = body.force === true;
         const healedNotes: string[] = [];
         const configPatch: Partial<WorkstationConfig> = {};
-        if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim() && body.cloudEndpointUrl.trim() !== cloudEndpointUrl) {
+        const liveCfg = engine.getConfig();
+        const currentEndpoint = liveCfg.cloudEndpointUrl.trim();
+        const currentToken = liveCfg.cloudAdminToken.trim();
+        if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim() && body.cloudEndpointUrl.trim() !== currentEndpoint) {
           const candidate = body.cloudEndpointUrl.trim();
           if (!isAllowedCloudEndpointUrl(candidate)) {
             return sendJson(res, 400, {
@@ -606,7 +736,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
           configPatch.cloudEndpointUrl = cloudEndpointUrl;
           healedNotes.push("已自动更新云端网关地址");
         }
-        if (typeof body.cloudAdminToken === "string" && body.cloudAdminToken.trim() && body.cloudAdminToken.trim() !== cloudAdminToken) {
+        if (typeof body.cloudAdminToken === "string" && body.cloudAdminToken.trim() && body.cloudAdminToken.trim() !== currentToken) {
           cloudAdminToken = body.cloudAdminToken.trim();
           configPatch.cloudAdminToken = cloudAdminToken;
           healedNotes.push("已自动刷新云端管理员凭证");
@@ -683,7 +813,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
       if (req.method === "POST" && p === "/api/workstation/address-sync") {
         const body = await readJsonBody(req);
-        const data = await engine.prepareWeaverAddressSync(body as unknown as WeaverAddressSyncAction);
+        const parsed = parseWeaverAddressSyncAction(body);
+        if (!parsed.ok) {
+          return sendJson(res, 400, { ok: false, code: "VALIDATION_ERROR", message: parsed.message });
+        }
+        const data = await engine.prepareWeaverAddressSync(parsed.action);
         return sendJson(res, 200, { ok: true, data });
       }
 
@@ -704,11 +838,19 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         if (!validKinds.includes(kind)) {
           return sendJson(res, 400, { ok: false, message: `无效的任务类型：${kind}` });
         }
+        const taskPayload =
+          body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+            ? (body.payload as Record<string, unknown>)
+            : {};
+        if (kind === "address_sync") {
+          const parsed = parseWeaverAddressSyncAction(taskPayload);
+          if (!parsed.ok) {
+            return sendJson(res, 400, { ok: false, code: "VALIDATION_ERROR", message: parsed.message });
+          }
+        }
         const enq = taskQueue.enqueue({
           kind,
-          payload: (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
-            ? (body.payload as Record<string, unknown>)
-            : {}),
+          payload: taskPayload,
           ...(typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
             ? { idempotencyKey: body.idempotencyKey.trim() }
             : {}),
@@ -736,9 +878,26 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         return sendJson(res, 200, { ok: true, data: engine.stop() });
       }
 
+      if (req.method === "GET" && p === "/api/workstation/risk-incidents") {
+        const rawLimit = Number(url.searchParams.get("limit") ?? 20);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 20;
+        return sendJson(res, 200, {
+          ok: true,
+          data: {
+            incidents: forensics.listRecentIncidents(limit),
+            incidentsDir: resolvedIncidentsDir || "",
+          },
+        });
+      }
+
       if (req.method === "POST" && (p === "/api/workstation/risk-pause/resume" || p === "/api/risk-pause/resume")) {
         engine.clearRiskPause();
         return sendJson(res, 200, { ok: true, data: buildStatePayload() });
+      }
+
+      if (req.method === "POST" && (p === "/api/workstation/risk-pause/probe" || p === "/api/risk-pause/probe")) {
+        const probe = await engine.probeRiskRecovery();
+        return sendJson(res, 200, { ok: true, data: { ...probe, snapshot: buildStatePayload() } });
       }
 
       if (req.method === "POST" && (p === "/api/workstation/export/trigger" || p === "/api/export/trigger")) {
@@ -801,7 +960,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
       sendJson(res, 404, { ok: false, message: `Unknown workstation route ${req.method} ${p}` });
     })().catch((err: unknown) => {
-      sendJson(res, 500, { ok: false, message: err instanceof Error ? err.message : String(err) });
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { ok: false, message: redactSensitiveText(rawMsg) });
     });
   });
 
@@ -830,6 +990,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     wsHub,
     adapter,
     taskQueue,
+    forensics,
     workstationToken,
     closeTransport: () => {
       engine.dispose();
@@ -868,9 +1029,12 @@ if (isDirectEntry()) {
   });
   const shutdown = () => {
     wsHub.closeAll();
-    void Promise.resolve(closeTransport?.()).finally(() => {
-      server.close(() => process.exit(0));
-    });
+    void Promise.resolve()
+      .then(() => closeTransport?.())
+      .catch(() => {})
+      .finally(() => {
+        server.close(() => process.exit(0));
+      });
     setTimeout(() => process.exit(0), 2500).unref();
   };
   process.on("SIGINT", shutdown);

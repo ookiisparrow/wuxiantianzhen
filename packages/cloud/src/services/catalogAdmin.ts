@@ -34,6 +34,7 @@ const LOCK1_IN_FLIGHT_DOUYIN_STATUSES: readonly OrderPackageDoc["status"][] = [
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 500;
 const MAX_STICKER_BATCH_SIZE = 1000;
 const STICKER_CONCURRENCY = 16;
+const VALID_REGION_CODES = Object.keys(REGION_LABELS) as readonly RegionCode[];
 const BAG_REPLENISH_PREFIX = "bag_sticker_replenish:";
 
 const INELIGIBLE_REASON_MESSAGES: Readonly<Record<WeaverIneligibilityReason, string>> = {
@@ -338,13 +339,15 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
     ...(autoSyncDoudianStock !== undefined ? { autoSyncDoudianStock } : {}),
     status,
   };
-  await db.put(COLLECTIONS.STYLES, doc);
-  if (status === "archived" && !skuCode.endsWith("-CUST")) {
-    const custStyle = await db.get<StyleDoc>(COLLECTIONS.STYLES, `${skuCode}-CUST`);
-    if (custStyle && custStyle.status !== "archived") {
-      await db.put(COLLECTIONS.STYLES, { ...custStyle, status: "archived" });
+  await db.transaction(async (tx) => {
+    await tx.put(COLLECTIONS.STYLES, doc);
+    if (status === "archived" && !skuCode.endsWith("-CUST")) {
+      const custStyle = await tx.get<StyleDoc>(COLLECTIONS.STYLES, `${skuCode}-CUST`);
+      if (custStyle && custStyle.status !== "archived") {
+        await tx.put(COLLECTIONS.STYLES, { ...custStyle, status: "archived" });
+      }
     }
-  }
+  });
   return doc;
 }
 
@@ -1558,7 +1561,7 @@ export async function upsertWeaverProfileService(
   const realName = requireString(input.realName, "realName", 40);
   const nickname = optionalString(input.nickname, "nickname", 60) ?? realName;
   const weaverNo = requireString(input.weaverNo, "weaverNo", 32);
-  const regionCode = (optionalString(input.regionCode, "regionCode", 32) ?? "jzh") as RegionCode;
+  const regionCode = requireEnum(optionalString(input.regionCode, "regionCode", 32) ?? "jzh", "regionCode", VALID_REGION_CODES);
   const pool = requireEnum(input.pool ?? "live", "pool", ["live", "mp"] as const);
   const shippingMode = requireEnum(input.shippingMode ?? "auto_pickup", "shippingMode", ["auto_pickup", "self_dropoff"] as const);
   const doudianShopId = pool === "live" ? normalizeDoudianShopId(input.doudianShopId) : undefined;
@@ -1691,88 +1694,92 @@ export async function upsertWeaverProfileService(
     updatedAt: now,
   };
 
-  await db.put(COLLECTIONS.ADDRESSES, addressDoc);
-  // Preserve concurrent runtime counters & openids via atomicUpdate when updating an existing weaver
-  const userUpd = await db.atomicUpdate<UserDoc>(
-    COLLECTIONS.USERS,
-    userId,
-    () => true,
-    (cur) => ({
-      ...cur,
-      ...userDoc,
-      ...(cur.buyerOpenid ? { buyerOpenid: cur.buyerOpenid } : {}),
-      ...(cur.weaverOpenid ? { weaverOpenid: cur.weaverOpenid } : {}),
-      ...(cur.unionid ? { unionid: cur.unionid } : {}),
-      completedOrderCount: cur.completedOrderCount ?? userDoc.completedOrderCount ?? 0,
-      consecutiveTimeouts: cur.consecutiveTimeouts ?? userDoc.consecutiveTimeouts ?? 0,
-      speedFactor: cur.speedFactor ?? userDoc.speedFactor ?? 1.0,
-      createdAt: cur.createdAt ?? userDoc.createdAt,
-      updatedAt: now,
-    }),
-  );
-  const finalUserDoc = userUpd.updated && userUpd.doc ? userUpd.doc : userDoc;
-  if (!userUpd.updated) await db.put(COLLECTIONS.USERS, userDoc);
+  const { finalUserDoc, stockCount } = await db.transaction(async (tx) => {
+    await tx.put(COLLECTIONS.ADDRESSES, addressDoc);
+    // Preserve concurrent runtime counters & openids via atomicUpdate when updating an existing weaver
+    const userUpd = await tx.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      userId,
+      () => true,
+      (cur) => ({
+        ...cur,
+        ...userDoc,
+        ...(cur.buyerOpenid ? { buyerOpenid: cur.buyerOpenid } : {}),
+        ...(cur.weaverOpenid ? { weaverOpenid: cur.weaverOpenid } : {}),
+        ...(cur.unionid ? { unionid: cur.unionid } : {}),
+        completedOrderCount: cur.completedOrderCount ?? userDoc.completedOrderCount ?? 0,
+        consecutiveTimeouts: cur.consecutiveTimeouts ?? userDoc.consecutiveTimeouts ?? 0,
+        speedFactor: cur.speedFactor ?? userDoc.speedFactor ?? 1.0,
+        createdAt: cur.createdAt ?? userDoc.createdAt,
+        updatedAt: now,
+      }),
+    );
+    const savedUserDoc = userUpd.updated && userUpd.doc ? userUpd.doc : userDoc;
+    if (!userUpd.updated) await tx.put(COLLECTIONS.USERS, userDoc);
 
-  let stockCount = 0;
-  if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
-    for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
-      const skuCode = rawSku.trim();
-      const qty = Number(rawQty);
-      if (!skuCode || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
-      const sid = weaverStockId(userId, skuCode);
-      const items = Array.from({ length: qty }, (_, i) => ({
-        sourceType: "premade_quota" as const,
-        createdAt: now - (i + 1) * DAY_MS,
-      }));
-      const oldestCreatedAt = items.length > 0 ? items[items.length - 1]!.createdAt : now;
-      // Atomically preserve live buyer stock reservations & reservedQty during concurrent edits
-      const stkUpd = await db.atomicUpdate<WeaverStockDoc>(
-        COLLECTIONS.WEAVER_STOCK,
-        sid,
-        () => true,
-        (cur) => {
-          const reservedCount = Math.max(0, cur.reservedQty);
-          const keptReserved = cur.items.slice(0, reservedCount);
-          while (keptReserved.length < reservedCount) {
-            keptReserved.push({ sourceType: "premade_quota" as const, createdAt: now });
-          }
-          const keptAvail = cur.items.slice(reservedCount, reservedCount + qty);
-          const extraNeeded = Math.max(0, qty - keptAvail.length);
-          const addedAvail = Array.from({ length: extraNeeded }, (_, i) => ({
-            sourceType: "premade_quota" as const,
-            createdAt: now - (i + 1) * DAY_MS,
-          }));
-          const mergedItems = [...keptReserved, ...keptAvail, ...addedAvail];
-          const nextOldest = mergedItems.length > 0
-            ? mergedItems.reduce((min, it) => (it.createdAt < min ? it.createdAt : min), mergedItems[0]!.createdAt)
-            : now;
-          return {
-            ...cur,
+    let txStockCount = 0;
+    if (input.stockBySku && typeof input.stockBySku === "object" && !Array.isArray(input.stockBySku)) {
+      for (const [rawSku, rawQty] of Object.entries(input.stockBySku)) {
+        const skuCode = rawSku.trim();
+        const qty = Number(rawQty);
+        if (!skuCode || !Number.isInteger(qty) || qty < 0 || qty > 500) continue;
+        const sid = weaverStockId(userId, skuCode);
+        const items = Array.from({ length: qty }, (_, i) => ({
+          sourceType: "premade_quota" as const,
+          createdAt: now - (i + 1) * DAY_MS,
+        }));
+        const oldestCreatedAt = items.length > 0 ? items[items.length - 1]!.createdAt : now;
+        // Atomically preserve live buyer stock reservations & reservedQty during concurrent edits
+        const stkUpd = await tx.atomicUpdate<WeaverStockDoc>(
+          COLLECTIONS.WEAVER_STOCK,
+          sid,
+          () => true,
+          (cur) => {
+            const reservedCount = Math.max(0, cur.reservedQty);
+            const keptReserved = cur.items.slice(0, reservedCount);
+            while (keptReserved.length < reservedCount) {
+              keptReserved.push({ sourceType: "premade_quota" as const, createdAt: now });
+            }
+            const keptAvail = cur.items.slice(reservedCount, reservedCount + qty);
+            const extraNeeded = Math.max(0, qty - keptAvail.length);
+            const addedAvail = Array.from({ length: extraNeeded }, (_, i) => ({
+              sourceType: "premade_quota" as const,
+              createdAt: now - (i + 1) * DAY_MS,
+            }));
+            const mergedItems = [...keptReserved, ...keptAvail, ...addedAvail];
+            const nextOldest = mergedItems.length > 0
+              ? mergedItems.reduce((min, it) => (it.createdAt < min ? it.createdAt : min), mergedItems[0]!.createdAt)
+              : now;
+            return {
+              ...cur,
+              availableQty: qty,
+              items: mergedItems,
+              oldestCreatedAt: nextOldest,
+              version: cur.version + 1,
+              updatedAt: now,
+            };
+          },
+        );
+        if (!stkUpd.updated) {
+          await tx.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+            _id: sid,
+            weaverId: userId,
+            skuCode,
             availableQty: qty,
-            items: mergedItems,
-            oldestCreatedAt: nextOldest,
-            version: cur.version + 1,
+            reservedQty: 0,
+            reservations: [],
+            items,
+            oldestCreatedAt,
+            version: 1,
             updatedAt: now,
-          };
-        },
-      );
-      if (!stkUpd.updated) {
-        await db.put<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
-          _id: sid,
-          weaverId: userId,
-          skuCode,
-          availableQty: qty,
-          reservedQty: 0,
-          reservations: [],
-          items,
-          oldestCreatedAt,
-          version: 1,
-          updatedAt: now,
-        });
+          });
+        }
+        txStockCount += qty;
       }
-      stockCount += qty;
     }
-  }
+
+    return { finalUserDoc: savedUserDoc, stockCount: txStockCount };
+  });
 
   return { user: finalUserDoc, address: addressDoc, stockCount };
 }

@@ -16,13 +16,18 @@ import {
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt } from "@wxtz/cloud";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
+import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import {
   DoudianEgoCdpDriver,
   DoudianOpenApiDriver,
+  DoudianOutboundLimiter,
+  RiskForensicsStore,
   SalesChannelAdapter,
   WorkstationAutopilotEngine,
   WorkstationTaskQueue,
+  assertLiveDoudianWriteAllowed,
   assertValidAftersaleCapture,
+  classifyFrontierPayloadEvents,
   classifyTaskError,
   createHttpDoudianOpenApiTransport,
   createWorkstationServer,
@@ -35,14 +40,18 @@ import {
   isAllowedWorkstationOrigin,
   loadDispatchCheckpoints,
   loadEffectiveLocators,
+  loadWorkstationState,
   matchesExactSkuToken,
   parseDoudianAftersaleListJson,
   parseDoudianOrderSearchListJson,
   parseDoudianParcelCenterJson,
   parseDoudianShippingBillJson,
+  redactSensitiveText,
   runDispatchWaveWriter,
   runProductCloneWriter,
   runStockDrawerSyncWriter,
+  sanitizeDoudianUrlPath,
+  saveWorkstationState,
   upsertDispatchCheckpoint,
   verifyOnlinePostSnapshotsBeforeSubmit,
   type EgoBrowserTransport,
@@ -1143,8 +1152,12 @@ test("Q-01: Busy engine defers queued tasks without burning attempts and CST dai
     await assert.rejects(() => engine.tickDailySchedule(t0935), /temporary reconcile glitch/);
     assert.equal(reconcileCount, 1);
 
-    // 09:36 CST -> retries reconcile and succeeds -> now marks dateKey completed
-    assert.equal((await engine.tickDailySchedule(t0935 + 60_000)).triggered, "reconcile");
+    // 09:36 CST (1m later) -> 5m backoff blocks 60s retry storm
+    assert.equal((await engine.tickDailySchedule(t0935 + 60_000)).triggered, "none");
+    assert.equal(reconcileCount, 1);
+
+    // 09:40 CST (5m later) -> retries reconcile and succeeds -> now marks dateKey completed
+    assert.equal((await engine.tickDailySchedule(t0935 + 5 * 60_000)).triggered, "reconcile");
     assert.equal(reconcileCount, 2);
     // Repeat at 10:00 CST -> does NOT re-fire reconcile
     assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-09T10:00:00+08:00"))).triggered, "none");
@@ -2391,5 +2404,852 @@ test("Direct-fetch wiring, 2500 overflow threshold, card prefetch reuse, and can
     assert.deepEqual(cancelInvocations, ["6959000000000000101", "6959000000000000102"]);
   } finally {
     engine.dispose();
+  }
+});
+
+test("Workflow upgrades: shipPolicy dual/single/manual daily scheduling & 5-min desktop alert cooldown", async () => {
+  let fakeNowMs = Date.parse("2026-12-10T10:35:00+08:00");
+  let dispatchCalls = 0;
+  let reconcileCalls = 0;
+  let activePolicy: "dual" | "single" | "manual" = "dual";
+  const persistedScheds: Array<{ lastReconcileDateKey?: string; lastMorningDispatchDateKey?: string; lastDispatchDateKey?: string }> = [];
+  const alerts: Array<{ kind: string; title: string; message: string }> = [];
+
+  const cloud: WorkstationCloudClient = {
+    async invoke<T>(action: string): Promise<T> {
+      if (action === "admin.getSettingsSnapshot") {
+        return { doudian: { driver: "ego_cdp", shipPolicy: activePolicy } } as unknown as T;
+      }
+      return {} as T;
+    },
+  };
+  const stubDriver = {
+    driverKind: "ego_cdp" as const,
+    setShouldAbort: () => {},
+    async runDeltaProbe() {
+      return {
+        checkedAt: fakeNowMs,
+        captchaDetected: true,
+        authRedirected: false,
+        stockUpCount: 0,
+        aftersaleAuditCount: 0,
+        aftersaleListTotal: 0,
+        latestAftersaleId: "",
+      };
+    },
+    async reconcileParcelsAndBills() {
+      reconcileCalls++;
+      return {
+        driver: "ego_cdp" as const,
+        newlyPickedUp: 0,
+        newlySigned: 0,
+        pickupScheduledOnly: 0,
+        anomaliesReported: 0,
+        billsReconciled: 0,
+        syncedAt: fakeNowMs,
+      };
+    },
+    async executeDispatchWave() {
+      dispatchCalls++;
+      return {
+        driver: "ego_cdp" as const,
+        dispatchedWeavers: 1,
+        blockedExceptions: 1,
+        capturedWaybills: 1,
+        details: [{ weaverId: "w_blk", weaverNo: "ZJ1", outcome: "blocked" as const, reason: "运费超上限", trackingNos: [] }],
+      };
+    },
+  } as unknown as DoudianEgoCdpDriver;
+
+  const adapter = new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver: stubDriver });
+  const engine = new WorkstationAutopilotEngine({
+    adapter,
+    egoDriver: stubDriver,
+    cloud,
+    initialConfig: { autopilotEnabled: true },
+    initialDailySchedule: { lastReconcileDateKey: "2026-12-10" },
+    onDailySchedulePersist: (s) => persistedScheds.push(s),
+    notifyDesktop: (a) => alerts.push(a),
+    nowFn: () => fakeNowMs,
+  });
+
+  try {
+    // 1. shipPolicy="dual": 10:35 triggers morning wave once (not twice), 15:35 triggers afternoon wave once
+    await engine.syncCloudSettings();
+    assert.equal((await engine.tickDailySchedule(fakeNowMs)).triggered, "dispatch");
+    assert.equal(dispatchCalls, 1);
+    assert.equal(persistedScheds.at(-1)?.lastMorningDispatchDateKey, "2026-12-10");
+    assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, undefined);
+    assert.equal((await engine.tickDailySchedule(fakeNowMs + 60_000)).triggered, "none");
+    assert.equal(dispatchCalls, 1);
+
+    // Desktop alert fired for blocked dispatch; a 2nd blocked dispatch within 5 min is suppressed by cooldown
+    assert.equal(alerts.filter((a) => a.kind === "dispatch_blocked").length, 1);
+    fakeNowMs += 2 * 60_000;
+    await engine.executeDispatchWave();
+    assert.equal(alerts.filter((a) => a.kind === "dispatch_blocked").length, 1, "5-min cooldown must suppress repeat desktop alert");
+
+    // 15:35 triggers afternoon wave AND desktop alert (after >5 min cooldown)
+    fakeNowMs = Date.parse("2026-12-10T15:35:00+08:00");
+    assert.equal((await engine.tickDailySchedule(fakeNowMs)).triggered, "dispatch");
+    assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, "2026-12-10");
+    assert.equal(alerts.filter((a) => a.kind === "dispatch_blocked").length, 2);
+
+    // 2. shipPolicy="manual": next day 09:35 still reconciles, 10:35 & 15:35 NEVER auto-dispatch
+    activePolicy = "manual";
+    await engine.syncCloudSettings();
+    fakeNowMs = Date.parse("2026-12-11T09:35:00+08:00");
+    assert.equal((await engine.tickDailySchedule(fakeNowMs)).triggered, "reconcile");
+    assert.equal(reconcileCalls, 1);
+    const beforeManual = dispatchCalls;
+    assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T10:35:00+08:00"))).triggered, "none");
+    assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T15:35:00+08:00"))).triggered, "none");
+    assert.equal(dispatchCalls, beforeManual, "manual shipPolicy must never auto-dispatch");
+
+    // 3. Captcha risk pause triggers desktop alert
+    await engine.runDeltaProbe();
+    assert.equal(alerts.filter((a) => a.kind === "risk_captcha").length, 1);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test("Autopilot Wave 6: probeRiskRecovery auto-clears riskPaused & boolean switches (desktopNotifyEnabled, autoReconcileDaily, config/probe HTTP)", async () => {
+  let captchaActive = true;
+  let reconcileCalls = 0;
+  const alerts: Array<{ kind: string; title: string; message: string }> = [];
+  const stubDriver = {
+    setShouldAbort() {},
+    async runDeltaProbe() {
+      if (captchaActive) {
+        return {
+          ok: false,
+          driver: "ego_cdp" as const,
+          checkedAt: Date.now(),
+          captchaDetected: true,
+          authRedirected: false,
+          hasOrderOrAftersaleChanges: false,
+          hasParcelChanges: false,
+          summary: "仍需滑块验证",
+        };
+      }
+      return {
+        ok: true,
+        driver: "ego_cdp" as const,
+        checkedAt: Date.now(),
+        captchaDetected: false,
+        authRedirected: false,
+        hasOrderOrAftersaleChanges: false,
+        hasParcelChanges: false,
+        summary: "页面正常",
+      };
+    },
+    async reconcileParcelsAndBills() {
+      reconcileCalls++;
+      return {
+        driver: "ego_cdp" as const,
+        newlyPickedUp: 0,
+        newlySigned: 0,
+        pickupScheduledOnly: 0,
+        anomaliesReported: 0,
+        billsReconciled: 0,
+        syncedAt: Date.now(),
+      };
+    },
+  } as unknown as DoudianEgoCdpDriver;
+
+  const adapter = new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver: stubDriver });
+  const engine = new WorkstationAutopilotEngine({
+    adapter,
+    egoDriver: stubDriver,
+    cloud: {
+      async invoke<T = unknown>() {
+        return {} as T;
+      },
+    },
+    initialConfig: {
+      autopilotEnabled: true,
+      desktopNotifyEnabled: false,
+      autoReconcileDaily: false,
+      autoResumeAfterVerify: true,
+    },
+    notifyDesktop: (a) => alerts.push(a),
+  });
+
+  try {
+    // 1. Trigger risk pause -> desktopNotifyEnabled: false suppresses desktop alert
+    await engine.runDeltaProbe();
+    assert.ok(engine.getSnapshot().riskPaused, "captcha should set riskPaused");
+    assert.equal(alerts.length, 0, "desktopNotifyEnabled: false must suppress desktop alert");
+
+    // 2. autoReconcileDaily: false skips 09:35 reconcile
+    const skipRes = await engine.tickDailySchedule(Date.parse("2026-12-12T09:35:00+08:00"));
+    assert.equal(skipRes.triggered, "none");
+    assert.equal(reconcileCalls, 0);
+
+    // 3. probeRiskRecovery while captcha still active -> stays paused
+    const stillPaused = await engine.probeRiskRecovery();
+    assert.equal(stillPaused.recovered, false);
+    assert.ok(engine.getSnapshot().riskPaused);
+
+    // 4. Captcha cleared -> probeRiskRecovery auto-resumes
+    captchaActive = false;
+    const recovered = await engine.probeRiskRecovery();
+    assert.equal(recovered.recovered, true);
+    assert.equal(engine.getSnapshot().riskPaused, undefined);
+  } finally {
+    engine.dispose();
+  }
+
+  // 5. HTTP /api/workstation/config persists new boolean flags & /api/workstation/risk-pause/probe returns 200
+  const ws = createWorkstationServer({ statePath: null, queuePath: null });
+  await new Promise<void>((resolve) => ws.server.listen(0, "127.0.0.1", resolve));
+  const port = (ws.server.address() as net.AddressInfo).port;
+  try {
+    const cfgRes = await fetch(`http://127.0.0.1:${port}/api/workstation/config`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Workstation-Token": ws.workstationToken,
+      },
+      body: JSON.stringify({
+        autoCancelUnpickedRefunds: false,
+        autoSkipBadAddress: false,
+        autoResumeAfterVerify: false,
+        autoReconcileDaily: false,
+        desktopNotifyEnabled: false,
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as { ok: boolean; data: { config: Record<string, unknown> } };
+    assert.equal(cfgJson.ok, true);
+    assert.equal(cfgJson.data.config.autoCancelUnpickedRefunds, false);
+    assert.equal(cfgJson.data.config.autoSkipBadAddress, false);
+    assert.equal(cfgJson.data.config.autoResumeAfterVerify, false);
+    assert.equal(cfgJson.data.config.autoReconcileDaily, false);
+    assert.equal(cfgJson.data.config.desktopNotifyEnabled, false);
+
+    const probeRes = await fetch(`http://127.0.0.1:${port}/api/workstation/risk-pause/probe`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Workstation-Token": ws.workstationToken,
+      },
+      body: "{}",
+    });
+    assert.equal(probeRes.status, 200);
+    const probeJson = (await probeRes.json()) as { ok: boolean; data: { recovered: boolean; snapshot: Record<string, unknown> } };
+    assert.equal(probeJson.ok, true);
+    assert.equal(probeJson.data.recovered, true, "not paused -> probeRiskRecovery reports recovered: true");
+    assert.ok(probeJson.data.snapshot && typeof probeJson.data.snapshot === "object");
+  } finally {
+    await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+    ws.closeTransport();
+    ws.wsHub.closeAll();
+  }
+});
+
+test("Anti-captcha stock cruise guard: skips on delta short-circuit, enforces 60m cooldown, caps blind previewOnline probes & 6h negative cache", async () => {
+  const previewCalls: string[] = [];
+  let nowMs = 1_765_000_000_000;
+  const shelfProducts = Array.from({ length: 8 }, (_, idx) => ({
+    product_id: `P_BLIND_${idx + 1}`,
+    name: `在售商品 ${idx + 1}`,
+    status: 0,
+  }));
+
+  const transport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      return {
+        pageUrl,
+        finalUrl: pageUrl,
+        authRedirected: false,
+        captchaDetected: false,
+        responses: [
+          {
+            url: "https://fxg.jinritemai.com/product/tproduct/list",
+            status: 200,
+            body: { data: shelfProducts },
+          },
+        ],
+      };
+    },
+    async fetchProductSkuPreview(productId) {
+      previewCalls.push(productId);
+      return {
+        ok: true,
+        productId,
+        body: {
+          code: 0,
+          data: {
+            product_id: productId,
+            req_token: "tok",
+            spec_prices: [{ id: `SKU_${productId}`, code: `OTHER_${productId}`, stock_num: 10, sku_type: 0, spec_detail_ids: [1], price: 5800 }],
+          },
+        },
+      };
+    },
+    async executeDirectStockUpdate() {
+      return { ok: true, skuCode: "X", previousStock: 10, readbackStock: 10 };
+    },
+    async executeOnlinePostGroup() {
+      throw new Error("not used");
+    },
+    async executeCloneListing() {
+      throw new Error("not used");
+    },
+    async executeStockDrawerUpdate() {
+      throw new Error("not used");
+    },
+    async cancelOnlinePostPickup() {
+      throw new Error("not used");
+    },
+    async executeAddressModalPrefill() {
+      throw new Error("not used");
+    },
+  };
+
+  const driver = new DoudianEgoCdpDriver({
+    transport,
+    previewPacingMs: 0,
+    maxBlindPreviewProbes: 3,
+    nowFn: () => nowMs,
+  });
+
+  // 1) Non-whitelisted unmapped SKU must trigger ZERO blind previewOnline calls
+  const rNonWhitelist = await driver.syncProductSafeStocks([
+    { skuCode: "UNMAPPED-NON-WL", targetStock: 5, allowAutoIncrease: false },
+  ]);
+  assert.equal(previewCalls.length, 0, "Non-whitelisted unmapped SKU must not blind-scan previewOnline");
+  assert.equal(rNonWhitelist.details[0]?.action, "skipped_not_found");
+
+  // 2) Whitelisted unmapped SKU must stop at maxBlindPreviewProbes (3) instead of scanning all 8 products
+  const rCapped = await driver.syncProductSafeStocks([
+    { skuCode: "UNMAPPED-WL-CAP", targetStock: 5, allowAutoIncrease: true },
+  ]);
+  assert.equal(previewCalls.length, 3, "Blind previewOnline scan must cap at maxBlindPreviewProbes=3");
+  assert.match(rCapped.details[0]?.message ?? "", /防风控上限/);
+
+  // 3) Small shop (2 products) exhausts full scan cleanly -> caches negative miss for 6h so 2nd call sends 0 previews
+  previewCalls.length = 0;
+  const smallTransport: EgoBrowserTransport = {
+    ...transport,
+    async capturePassiveJson({ pageUrl }) {
+      return {
+        pageUrl,
+        finalUrl: pageUrl,
+        authRedirected: false,
+        captchaDetected: false,
+        responses: [
+          {
+            url: "https://fxg.jinritemai.com/product/tproduct/list",
+            status: 200,
+            body: { data: shelfProducts.slice(0, 2) },
+          },
+        ],
+      };
+    },
+  };
+  const smallDriver = new DoudianEgoCdpDriver({
+    transport: smallTransport,
+    previewPacingMs: 0,
+    maxBlindPreviewProbes: 3,
+    nowFn: () => nowMs,
+  });
+  await smallDriver.syncProductSafeStocks([{ skuCode: "NO-SUCH-SKU", targetStock: 5, allowAutoIncrease: true }]);
+  assert.equal(previewCalls.length, 2, "First scan probes the 2 shelf products");
+  await smallDriver.syncProductSafeStocks([{ skuCode: "NO-SUCH-SKU", targetStock: 5, allowAutoIncrease: true }]);
+  assert.equal(previewCalls.length, 2, "Second scan within 6h must hit negative cache and send 0 previewOnline requests");
+
+  // 4) AutopilotEngine.syncOrders skips runSafeStockCruise on deltaProbeShortCircuited & enforces 60m cooldown
+  let stockSyncCalls = 0;
+  let shortCircuitNext = true;
+  const mockAdapter = {
+    driverKind: "ego_cdp" as const,
+    setActiveDriver() {},
+    async pullOrdersAndAftersales() {
+      return {
+        driver: "ego_cdp" as const,
+        ordersCount: shortCircuitNext ? 0 : 1,
+        aftersalesCount: 0,
+        skippedClosedAftersales: 0,
+        highRiskMakingRefunds: [],
+        captureMetrics: {
+          orderPagesCaptured: shortCircuitNext ? 0 : 1,
+          aftersalePagesCaptured: shortCircuitNext ? 0 : 1,
+          deltaProbeShortCircuited: shortCircuitNext,
+          durationMs: 200,
+        },
+      };
+    },
+    async syncProductSafeStocks() {
+      stockSyncCalls++;
+      return { driver: "ego_cdp" as const, updated: 0, skippedAligned: 0, readbackMismatches: [], details: [] };
+    },
+    async executeDispatchWave() {
+      return { driver: "ego_cdp" as const, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 0, details: [] };
+    },
+    async reconcileParcelsAndBills() {
+      return { driver: "ego_cdp" as const, newlyPickedUp: 0, newlySigned: 0, pickupScheduledOnly: 0, anomaliesReported: 0, billsReconciled: 0, billsNotFound: 0 };
+    },
+    async createProductFromTemplate() {
+      return { ok: false, driver: "ego_cdp" as const, skuCode: "X", fallbackToXlsx: true };
+    },
+  };
+  const mockCloud: WorkstationCloudClient = {
+    async invoke(action) {
+      if (action === "admin.liveSafeStockPlan") return { "TZ-SASA-01": { readyStock: 2, craftCapacity: 3, totalSafeQty: 5 } } as never;
+      if (action === "admin.overview") return { currentMonthSalesFen: 0 } as never;
+      if (action === "admin.listCatalogStudioAssets") return { styles: [], products: [] } as never;
+      if (action === "admin.getSettings") return { dispatch: { douyinHorizonDays: 5 }, entity: {} } as never;
+      return {} as never;
+    },
+  };
+  const engine = new WorkstationAutopilotEngine({
+    adapter: mockAdapter as unknown as SalesChannelAdapter,
+    egoDriver: smallDriver,
+    cloud: mockCloud,
+    nowFn: () => nowMs,
+    initialConfig: { enableAutoStockCruise: true, autoCancelUnpickedRefunds: false },
+  });
+
+  // Delta short-circuited -> must NOT run stock cruise
+  const rSkip = await engine.runOrdersAndStockCruise();
+  assert.equal(rSkip.stock, undefined, "Delta short-circuit must skip automatic stock cruise");
+  assert.equal(stockSyncCalls, 0);
+
+  // Real order arrived -> runs stock cruise once
+  shortCircuitNext = false;
+  const rRun = await engine.runOrdersAndStockCruise();
+  assert.ok(rRun.stock, "Real order delta should trigger stock cruise");
+  assert.equal(stockSyncCalls, 1);
+
+  // Another order arrives 20 minutes later -> still inside 60m cooldown, must skip stock cruise
+  nowMs += 20 * 60_000;
+  const rCool = await engine.runOrdersAndStockCruise();
+  assert.equal(rCool.stock, undefined, "Second tick within 60m cooldown must skip automatic stock cruise");
+  assert.equal(stockSyncCalls, 1);
+
+  // After 61 minutes total -> allowed again
+  nowMs += 41 * 60_000;
+  const rAfter = await engine.runOrdersAndStockCruise();
+  assert.ok(rAfter.stock, "After 60m cooldown, automatic stock cruise runs again");
+  assert.equal(stockSyncCalls, 2);
+});
+
+test("Anti-storm hardening: daily 3-attempt cap, updateConfig no-op, riskPaused persistence, Frontier todo_num=0 filter & expanded captcha classifier", async () => {
+  // 1) Expanded captcha classifier catches non-standard WAF / captcha errors with 0 retries
+  assert.equal(classifyTaskError("CAPTCHA challenge popped"), "captcha");
+  assert.equal(classifyTaskError("触发人机验证，请完成验证"), "captcha");
+  assert.equal(classifyTaskError("HTTP 429 bdturing verify_center 400012"), "captcha");
+  assert.equal(classifyTaskError("HTTP_403 blocked"), "captcha");
+
+  // 2) Frontier todo_num=0 must NOT classify as aftersale_alert
+  const zeroTodo = classifyFrontierPayloadEvents({
+    "230001": [{ todo_desc: "待处理售后退款", todo_num: 0 }],
+  });
+  assert.equal(zeroTodo[0]?.kind, "todo_update", "todo_num=0 must classify as todo_update, not aftersale_alert");
+  const posTodo = classifyFrontierPayloadEvents({
+    "230001": [{ todo_desc: "待处理售后退款", todo_num: 2 }],
+  });
+  assert.equal(posTodo[0]?.kind, "aftersale_alert", "todo_num>0 should trigger aftersale_alert");
+
+  // 3) stateStore persists and restores riskPaused across restarts
+  const tmpStatePath = path.join(os.tmpdir(), `wxtz-risk-persist-${Date.now()}.json`);
+  try {
+    saveWorkstationState(tmpStatePath, {
+      config: { autopilotEnabled: true },
+      riskPaused: { kind: "captcha", reason: "CAPTCHA_REQUIRED: test", pausedAt: 1_765_000_000_000 },
+    });
+    const loaded = loadWorkstationState(tmpStatePath);
+    assert.equal(loaded.riskPaused?.kind, "captcha");
+    assert.equal(loaded.riskPaused?.reason, "CAPTCHA_REQUIRED: test");
+  } finally {
+    try { fs.rmSync(tmpStatePath, { force: true }); } catch {}
+  }
+
+  // 4) Daily clock caps failed attempts at 3 per CST day (5m -> 15m -> 30m) and resets next day
+  let failAttempts = 0;
+  const failingAdapter = {
+    driverKind: "ego_cdp" as const,
+    setActiveDriver() {},
+    async pullOrdersAndAftersales() {
+      return { driver: "ego_cdp" as const, ordersCount: 0, aftersalesCount: 0, skippedClosedAftersales: 0, highRiskMakingRefunds: [] };
+    },
+    async syncProductSafeStocks() {
+      return { driver: "ego_cdp" as const, updated: 0, skippedAligned: 0, readbackMismatches: [], details: [] };
+    },
+    async executeDispatchWave() {
+      return { driver: "ego_cdp" as const, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 0, details: [] };
+    },
+    async reconcileParcelsAndBills() {
+      failAttempts++;
+      throw new Error("network timeout 504");
+    },
+    async createProductFromTemplate() {
+      return { ok: false, driver: "ego_cdp" as const, skuCode: "X", fallbackToXlsx: true };
+    },
+  };
+  const noopTransport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async executeOnlinePostGroup() { throw new Error("unused"); },
+    async executeCloneListing() { throw new Error("unused"); },
+    async executeStockDrawerUpdate() { throw new Error("unused"); },
+    async cancelOnlinePostPickup() { throw new Error("unused"); },
+    async executeAddressModalPrefill() { throw new Error("unused"); },
+  };
+  const egoDriver = new DoudianEgoCdpDriver({ transport: noopTransport });
+  let persistCalls = 0;
+  const eng = new WorkstationAutopilotEngine({
+    adapter: failingAdapter as unknown as SalesChannelAdapter,
+    egoDriver,
+    initialConfig: { autopilotEnabled: true, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" },
+    onConfigPersist: () => { persistCalls++; },
+  });
+  try {
+    // 5) No-op updateConfig must NOT persist or log redundant updates
+    const logsBefore = eng.getSnapshot().recentLogs.length;
+    eng.updateConfig({ autopilotEnabled: true, reconcileTimeCst: "09:30" });
+    assert.equal(persistCalls, 0, "Identical updateConfig must not persist");
+    assert.equal(eng.getSnapshot().recentLogs.length, logsBefore, "Identical updateConfig must not log");
+
+    const day1 = Date.parse("2026-12-10T09:35:00+08:00");
+    await assert.rejects(() => eng.tickDailySchedule(day1), /network timeout 504/);
+    assert.equal(failAttempts, 1);
+    assert.equal((await eng.tickDailySchedule(day1 + 60_000)).triggered, "none");
+    await assert.rejects(() => eng.tickDailySchedule(day1 + 5 * 60_000), /network timeout 504/);
+    assert.equal(failAttempts, 2);
+    assert.equal((await eng.tickDailySchedule(day1 + 10 * 60_000)).triggered, "none");
+    await assert.rejects(() => eng.tickDailySchedule(day1 + 20 * 60_000), /network timeout 504/);
+    assert.equal(failAttempts, 3);
+    // 4th attempt same CST day (even hours later) must NOT fire again
+    assert.equal((await eng.tickDailySchedule(day1 + 4 * 3600_000)).triggered, "none");
+    assert.equal(failAttempts, 3);
+    // Next CST day resets cap
+    const day2 = Date.parse("2026-12-11T09:35:00+08:00");
+    await assert.rejects(() => eng.tickDailySchedule(day2), /network timeout 504/);
+    assert.equal(failAttempts, 4);
+  } finally {
+    eng.dispose();
+  }
+});
+
+test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound rate limiter, redacted blackbox forensics & HTTP /risk-incidents", async () => {
+  // 1) Local-DB-to-Live-Doudian Write Firewall
+  for (const action of ["dispatch_submit", "cancel_pickup", "stock_update", "product_clone"] as const) {
+    assert.throws(
+      () =>
+        assertLiveDoudianWriteAllowed({
+          cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api",
+          doudianOrigin: "https://fxg.jinritemai.com",
+          action,
+        }),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+      `Local DB must hard-block ${action} against real fxg.jinritemai.com`,
+    );
+    // Allowed when targeting Digital Twin on loopback
+    assert.doesNotThrow(() =>
+      assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api",
+        doudianOrigin: "http://127.0.0.1:3905",
+        action,
+      }),
+    );
+    // Allowed when targeting production CloudBase + real Doudian
+    assert.doesNotThrow(() =>
+      assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api",
+        doudianOrigin: "https://fxg.jinritemai.com",
+        action,
+      }),
+    );
+  }
+
+  // 2) Deterministic Global Outbound Rate Limiter (10s burst, 60s window & heavy goods 60s cap)
+  let clock = 1_770_000_000_000;
+  let totalSleptMs = 0;
+  const limiter = new DoudianOutboundLimiter(
+    { maxPer10s: 3, maxPer60s: 6, maxHeavyGoodsPer60s: 2 },
+    {
+      nowFn: () => clock,
+      sleepFn: async (ms: number) => {
+        totalSleptMs += ms;
+        clock += ms;
+      },
+    },
+  );
+  for (let i = 0; i < 3; i++) {
+    const r = await limiter.acquire("/api/order/searchlist");
+    assert.equal(r.waitedMs, 0);
+  }
+  const r4 = await limiter.acquire("/api/order/searchlist");
+  assert.ok(r4.waitedMs >= 10_000, `4th call in 10s window must sleep >= 10000ms, got ${r4.waitedMs}`);
+  await limiter.acquire("/product/tproduct/previewOnline");
+  await limiter.acquire("/product/tproduct/previewOnline");
+  const rHeavy3 = await limiter.acquire("/product/tproduct/previewOnline");
+  assert.ok(rHeavy3.waitedMs > 0 && totalSleptMs >= 50_000, "3rd heavy goods call in 60s must sleep until 60s heavy window frees");
+
+  // 3) Live Digital Twin Auto-WAF: unthrottled burst trips 400012 + bdturing-verify + cross-endpoint contagion, solve clears it
+  const twin = await startDoudianDigitalTwin({ host: "127.0.0.1", port: 0 });
+  const tmpIncDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-forensics-e2e-"));
+  const wsServer = createWorkstationServer({
+    port: 0,
+    host: "127.0.0.1",
+    statePath: null,
+    queuePath: null,
+    dispatchCheckpointPath: null,
+    incidentsDir: tmpIncDir,
+    doudianOrigin: "https://fxg.jinritemai.com",
+    initialConfig: {
+      cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api",
+      cloudAdminToken: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.fakeSecretSig",
+    },
+    transport: {
+      async capturePassiveJson({ pageUrl }) {
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          authRedirected: false,
+          captchaDetected: true,
+          responses: [],
+        };
+      },
+      async runDeltaProbe() {
+        return {
+          ok: false,
+          checkedAt: Date.now(),
+          durationMs: 12,
+          authRedirected: false,
+          captchaDetected: true,
+          stockUpOrders: 0,
+          aftersaleWaitAuditCount: 0,
+          aftersalePlatformAutoCount: 0,
+          aftersaleAggregateTotal: 0,
+          parcelTotal: 0,
+          parcelAnomalyCount: 0,
+          reason: "CAPTCHA_REQUIRED: 13812345678 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.sig123 __token=secret_abc",
+        };
+      },
+      async executeOnlinePostGroup() { throw new Error("should be blocked by firewall"); },
+      async executeCloneListing() { throw new Error("should be blocked by firewall"); },
+      async executeStockDrawerUpdate() { throw new Error("should be blocked by firewall"); },
+      async cancelOnlinePostPickup() { throw new Error("should be blocked by firewall"); },
+      async executeAddressModalPrefill() { throw new Error("unused"); },
+    },
+  });
+  await new Promise<void>((resolve, reject) => {
+    wsServer.server.once("error", reject);
+    wsServer.server.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  try {
+    const wsAddr = wsServer.server.address() as net.AddressInfo;
+    const wsPort = wsAddr.port;
+
+    // Engine firewall must hard-block real dispatch on local DB
+    await assert.rejects(
+      () => wsServer.engine.executeDispatchWave({ mode: "full_auto" }),
+      /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
+    );
+
+    // Enable Digital Twin Auto-WAF (max 4 reqs/10s, 2 heavy goods/60s)
+    const cfgResp = await fetch(`${twin.origin}/__chaos/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        autoWaf: { enabled: true, maxReqPer10s: 4, maxReqPer60s: 20, maxHeavyGoodsPer60s: 2, crossEndpointContagionMs: 60_000 },
+      }),
+    });
+    assert.equal(cfgResp.status, 200);
+
+    for (let i = 0; i < 4; i++) {
+      const okRes = await fetch(`${twin.origin}/api/order/tabcnt?tab=stock_up`);
+      const okBody = (await okRes.json()) as { code?: number };
+      assert.equal(okBody.code, 0, `Call ${i + 1}/4 within 10s budget must pass`);
+      wsServer.forensics.recordFlight({
+        ts: Date.now(),
+        method: "GET",
+        path: sanitizeDoudianUrlPath("/api/order/tabcnt?tab=stock_up&__token=secret_tok_999&mobile=13812345678"),
+        status: okRes.status,
+        durationMs: 12,
+        bizCode: "0",
+        riskKind: "ok",
+      });
+    }
+
+    // 5th call in 10s trips auto-WAF with bdturing-verify header & code 400012
+    const tripRes = await fetch(`${twin.origin}/api/order/tabcnt?tab=stock_up`);
+    const tripHeader = tripRes.headers.get("bdturing-verify");
+    const tripBody = (await tripRes.json()) as { code?: number; verify_type?: string };
+    assert.ok(tripHeader && tripHeader.includes("slide"), "5th burst call must emit bdturing-verify header");
+    assert.equal(tripBody.code, 400012);
+
+    // Cross-endpoint contagion must also block /api/order/searchlist immediately
+    const contRes = await fetch(`${twin.origin}/api/order/searchlist?page=0&pageSize=20`);
+    const contBody = (await contRes.json()) as { code?: number };
+    assert.equal(contBody.code, 400012, "Cross-endpoint contagion must block other endpoints until solved");
+
+    const stateAfterTrip = (await (await fetch(`${twin.origin}/__chaos/state`)).json()) as {
+      wafMetrics: { contagionActive: boolean; autoWafTriggeredCount: number; lastAutoWafReason: string };
+    };
+    assert.equal(stateAfterTrip.wafMetrics.contagionActive, true);
+    assert.ok(stateAfterTrip.wafMetrics.autoWafTriggeredCount >= 2);
+    assert.match(stateAfterTrip.wafMetrics.lastAutoWafReason, /auto_waf_10s_burst/);
+
+    // Solve captcha clears contagion on Twin
+    await fetch(`${twin.origin}/__chaos/captcha/solve`, { method: "POST" });
+    const afterSolve = (await (await fetch(`${twin.origin}/api/order/tabcnt?tab=stock_up`)).json()) as { code?: number };
+    assert.equal(afterSolve.code, 0, "Traffic must resume cleanly after captcha solve");
+
+    // 4) Blackbox Risk Forensics persistence via real public runOrdersAndStockCruise -> captcha -> setRiskPause
+    await assert.rejects(
+      () => wsServer.engine.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }),
+      /CAPTCHA_REQUIRED/,
+    );
+    const pausedSnap = wsServer.engine.getSnapshot();
+    assert.ok(pausedSnap.riskPaused?.incidentId, "captcha pause must automatically create and attach incidentId");
+    // Also verify redactSensitiveText directly on mixed JWT + phone + __token + 19-digit order ID
+    const redactedSample = redactSensitiveText(
+      "CAPTCHA_REQUIRED: 13812345678 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.sig123 __token=secret_abc order=6926100100001090012",
+    );
+    assert.equal(redactedSample.includes("13812345678"), false, "Raw phone must be redacted");
+    assert.equal(redactedSample.includes("secret_abc"), false, "Raw __token must be redacted");
+    assert.equal(redactedSample.includes("sig123"), false, "Raw JWT must be redacted");
+    assert.equal(redactedSample.includes("6926100100001090012"), true, "19-digit order ID must stay intact");
+
+    // Verify unauthorized request is rejected
+    const unauthRes = await fetch(`http://127.0.0.1:${wsPort}/api/workstation/risk-incidents`);
+    assert.equal(unauthRes.status, 401);
+
+    // Verify authorized request returns redacted incident with flightLog & stats
+    const incRes = await fetch(`http://127.0.0.1:${wsPort}/api/workstation/risk-incidents?limit=10`, {
+      headers: { "X-Workstation-Token": wsServer.workstationToken },
+    });
+    assert.equal(incRes.status, 200);
+    const incJson = (await incRes.json()) as {
+      ok: boolean;
+      data: { incidents: Array<{ incidentId: string; triggeredAt: number; reason: string; stats: { reqLast60s: number }; recentRequests: Array<{ path: string }>; resolvedAt?: number; recoveryMethod?: string }> };
+    };
+    assert.equal(incJson.ok, true);
+    assert.equal(incJson.data.incidents.length, 1);
+    const inc = incJson.data.incidents[0]!;
+    assert.ok(inc.triggeredAt > 0, "triggeredAt timestamp must be set");
+    assert.equal(inc.stats.reqLast60s, 4);
+    assert.equal(inc.recentRequests.length, 4);
+
+    // Verify strict zero-leak on disk (index.jsonl + JSON file)
+    const indexPath = path.join(tmpIncDir, "index.jsonl");
+    assert.equal(fs.existsSync(indexPath), true, "index.jsonl must be written");
+    const serialized = JSON.stringify(inc);
+    assert.equal(serialized.includes("13812345678"), false, "Raw phone must be redacted");
+    assert.equal(serialized.includes("secret_abc"), false, "Raw __token must be redacted");
+    assert.equal(serialized.includes("fakeSecretSig"), false, "cloudAdminToken must never appear in incident");
+    assert.equal(serialized.includes("sig123"), false, "Raw JWT must be redacted");
+    assert.equal(inc.recentRequests[0]!.path.includes("secret_tok_999"), false, "Sanitized URL path must strip __token");
+    assert.equal(redactSensitiveText("tel 13988887777 order 6926100100001090012").includes("6926100100001090012"), true, "19-digit order ID must stay intact");
+
+    // Verify resolution closure on clearRiskPause
+    wsServer.engine.clearRiskPause("manual_resume");
+    const incAfterRes = await fetch(`http://127.0.0.1:${wsPort}/api/workstation/risk-incidents?limit=10`, {
+      headers: { "X-Workstation-Token": wsServer.workstationToken },
+    });
+    const incAfterJson = (await incAfterRes.json()) as {
+      data: { incidents: Array<{ resolvedAt?: number; recoveryMethod?: string }> };
+    };
+    assert.ok(incAfterJson.data.incidents[0]?.resolvedAt, "clearRiskPause must stamp resolvedAt");
+    assert.equal(incAfterJson.data.incidents[0]?.recoveryMethod, "manual_resume");
+  } finally {
+    await new Promise<void>((resolve) => wsServer.server.close(() => resolve()));
+    wsServer.closeTransport();
+    wsServer.wsHub.closeAll();
+    await twin.close();
+    try { fs.rmSync(tmpIncDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("Code-health P0 regressions: incidentId restart persistence, unified redaction (wxtzrt/pair/address), and autoSkipBadAddress=false abort", async () => {
+  // 1) Unified redaction covers wxtzrt_*, wxtz-pair:*, Chinese street address, JWT, phone, and preserves 19-digit order ID
+  const raw =
+    "token=wxtzrt_secret123 pair=wxtz-pair:ABCDEF123456 addr=浙江省嘉兴市南湖区凌公塘路88号 tel=13812345678 order=6926100100001090012";
+  const redacted = redactSensitiveText(raw);
+  assert.equal(redacted.includes("wxtzrt_secret123"), false, "wxtzrt_* refresh token must be redacted");
+  assert.equal(redacted.includes("wxtz-pair:ABCDEF123456"), false, "wxtz-pair:* pairing code must be redacted");
+  assert.equal(redacted.includes("凌公塘路88号"), false, "Chinese street address must be redacted");
+  assert.equal(redacted.includes("13812345678"), false, "Mobile phone must be redacted");
+  assert.equal(redacted.includes("6926100100001090012"), true, "19-digit order ID must stay intact");
+
+  // 2) riskPaused.incidentId persists across stateStore save/load
+  const tmpState = path.join(os.tmpdir(), `wxtz-inc-persist-${Date.now()}.json`);
+  try {
+    saveWorkstationState(tmpState, {
+      config: { autopilotEnabled: true },
+      riskPaused: { kind: "captcha", reason: "CAPTCHA_REQUIRED: test", pausedAt: 1_770_000_000_000, incidentId: "inc_persist_01" },
+    });
+    const loaded = loadWorkstationState(tmpState);
+    assert.equal(loaded.riskPaused?.incidentId, "inc_persist_01");
+  } finally {
+    try { fs.rmSync(tmpState, { force: true }); } catch {}
+  }
+
+  // 3) autoSkipBadAddress=false aborts entire dispatch wave when any target weaver has unsynced address
+  let adapterDispatchCalled = 0;
+  const mockAdapter = {
+    driverKind: "ego_cdp" as const,
+    setActiveDriver() {},
+    async pullOrdersAndAftersales() {
+      return { driver: "ego_cdp" as const, ordersCount: 0, aftersalesCount: 0, skippedClosedAftersales: 0, highRiskMakingRefunds: [] };
+    },
+    async syncProductSafeStocks() {
+      return { driver: "ego_cdp" as const, updated: 0, skippedAligned: 0, readbackMismatches: [], details: [] };
+    },
+    async executeDispatchWave() {
+      adapterDispatchCalled++;
+      return { driver: "ego_cdp" as const, dispatchedWeavers: 1, capturedWaybills: 1, blockedExceptions: 0, details: [] };
+    },
+    async reconcileParcelsAndBills() {
+      return { driver: "ego_cdp" as const, newlyPickedUp: 0, newlySigned: 0, pickupScheduledOnly: 0, anomaliesReported: 0, billsReconciled: 0, billsNotFound: 0 };
+    },
+    async createProductFromTemplate() {
+      return { ok: false, driver: "ego_cdp" as const, skuCode: "X", fallbackToXlsx: true };
+    },
+  };
+  const noopTransport: EgoBrowserTransport = {
+    async capturePassiveJson({ pageUrl }) {
+      return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [] };
+    },
+    async executeOnlinePostGroup() { throw new Error("unused"); },
+    async executeCloneListing() { throw new Error("unused"); },
+    async executeStockDrawerUpdate() { throw new Error("unused"); },
+    async cancelOnlinePostPickup() { throw new Error("unused"); },
+    async executeAddressModalPrefill() { throw new Error("unused"); },
+  };
+  const mockCloud: WorkstationCloudClient = {
+    async invoke(action) {
+      if (action === "admin.listDoudianDispatchQueue") {
+        return {
+          groups: [
+            { weaverId: "usr_ok", weaverNo: "W01", weaverName: "织女甲", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-W01-织女甲", orderNos: ["6926100100001090012"], packageIds: ["pkg_1"] },
+            { weaverId: "usr_bad", weaverNo: "W02", weaverName: "织女乙", doudianAddrSyncState: "pending_sync", doudianAddressAlias: "", blockedReason: "未同步抖店地址", orderNos: ["6926100100001090025"], packageIds: ["pkg_2"] },
+          ],
+        } as never;
+      }
+      return {} as never;
+    },
+  };
+  const eng = new WorkstationAutopilotEngine({
+    adapter: mockAdapter as unknown as SalesChannelAdapter,
+    egoDriver: new DoudianEgoCdpDriver({ transport: noopTransport }),
+    cloud: mockCloud,
+    initialConfig: { autoSkipBadAddress: false },
+  });
+  try {
+    const res = await eng.executeDispatchWave({ mode: "full_auto" });
+    assert.equal(adapterDispatchCalled, 0, "autoSkipBadAddress=false must abort wave before dispatching other weavers");
+    assert.equal(res.dispatchedWeavers, 0);
+    assert.ok(res.blockedExceptions >= 1);
+  } finally {
+    eng.dispose();
   }
 });

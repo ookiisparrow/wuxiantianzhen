@@ -6,6 +6,7 @@ export * from "./drivers/egoCdpDriver.ts";
 export * from "./drivers/openApiDriver.ts";
 export * from "./ego/exportCenterDriver.ts";
 export * from "./ego/frontierListener.ts";
+export * from "./ego/riskForensics.ts";
 export * from "./ego/riskGuard.ts";
 export * from "./egoDriver.ts";
 export * from "./jsonParsers.ts";

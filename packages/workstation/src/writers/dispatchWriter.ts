@@ -14,6 +14,8 @@ export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   weaverIds?: string[];
   reconcileBeforeDispatch?: boolean;
   shouldAbort?: () => boolean;
+  /** Gentle inter-weaver pacing delay in ms (default 800; pass 0 to disable). */
+  interWeaverDelayMs?: number;
 }
 
 export interface DispatchWriterOptions {
@@ -26,6 +28,8 @@ export interface DispatchWriterOptions {
   maxFreightFen: number;
   l1MinConfidence?: number;
   nowFn?: () => number;
+  /** Gentle inter-weaver pacing delay in ms (default 800; pass 0 to disable). */
+  interWeaverDelayMs?: number;
   /** S-09: Emergency stop callback checked before each weaver. */
   shouldAbort?: () => boolean;
   /** S-08: Persists atomic WAL `submitting` checkpoint immediately before clicking submit. */
@@ -84,6 +88,7 @@ export async function runDispatchWaveWriter(
   const maxFreightFen = waveOpts.overrideMaxFreightFen ?? opts.maxFreightFen;
   const nowMs = opts.nowFn ? opts.nowFn() : Date.now();
   const shouldAbort = waveOpts.shouldAbort ?? opts.shouldAbort;
+  const interWeaverDelayMs = Math.max(0, waveOpts.interWeaverDelayMs ?? opts.interWeaverDelayMs ?? 800);
 
   let filteredGroups = waveOpts.singleWeaverId
     ? opts.groups.filter((g) => g.weaverId === waveOpts.singleWeaverId)
@@ -148,6 +153,10 @@ export async function runDispatchWaveWriter(
       }
 
       const shouldReusePage = onlinePostAttempts > 0;
+      if (onlinePostAttempts > 0 && interWeaverDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, interWeaverDelayMs));
+        if (shouldAbort?.()) break;
+      }
       onlinePostAttempts++;
       const exec = await opts.transport.executeOnlinePostGroup({
         input: {

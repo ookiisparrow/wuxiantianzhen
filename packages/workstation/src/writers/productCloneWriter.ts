@@ -58,15 +58,19 @@ export async function runProductCloneWriter(
   if (!readbackOk) {
     if (execRes.ariaSnapshot && opts.healerUrl) {
       const targetFieldKey = !titleMatched ? "titleInput" : !skuMatched ? "erpCodeInput" : "stockInput";
+      const failedSelector =
+        targetFieldKey === "titleInput"
+          ? opts.locators.writers.productClone.titleInput!
+          : targetFieldKey === "erpCodeInput"
+            ? opts.locators.writers.productClone.erpCodeInput!
+            : opts.locators.writers.productClone.stockInput!;
       await attemptAriaSelectorHeal({
         healerUrl: opts.healerUrl,
         healerApiKey: opts.healerApiKey,
         overridePath: opts.overridePath,
         section: "productClone",
         fieldKey: targetFieldKey,
-        failedSelector: !titleMatched
-          ? opts.locators.writers.productClone.titleInput!
-          : opts.locators.writers.productClone.erpCodeInput!,
+        failedSelector,
         ariaSnapshot: execRes.ariaSnapshot,
         verifyCandidate: async (candidateSelector) => {
           try {

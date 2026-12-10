@@ -6,10 +6,10 @@ import {
   formatCstHm,
   formatCstYmd,
   isAuthExpiredError,
-  redactSensitiveText,
   type ChannelDriverKind,
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
+  type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
   type DoudianExportTriggerResult,
   type DoudianListingDraftSpec,
@@ -28,13 +28,19 @@ import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { batchLookupFulfillmentCards, type DoudianEgoCdpDriver, type ReadonlyAuditSummary, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import {
+  assertLiveDoudianWriteAllowed,
+  redactSensitiveText,
+  type DoudianOutboundWriteAction,
+  type RiskForensicsStore,
+} from "./ego/riskForensics.ts";
+import {
   LIGHT_SELF_CHECK_COOLDOWN_MS,
   runWorkstationSelfCheck,
   type SelfCheckMode,
   type SelfCheckReport,
 } from "./selfCheck.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
-import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
+import { isUrgentDispatchGroup, type WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 
 export type WorkstationAutopilotMode = "assist_fill" | "confirm_once" | "full_auto";
 
@@ -82,11 +88,17 @@ export interface WorkstationConfig {
   deviceId?: string;
   deviceRefreshToken?: string;
   reconcileTimeCst?: string;
+  morningDispatchTimeCst?: string;
   dispatchTimeCst?: string;
   syncMode?: WorkstationSyncMode;
   csvHotFolderDir?: string;
   onlinePostDirectRpc?: boolean;
   enableFrontierPush?: boolean;
+  autoCancelUnpickedRefunds?: boolean;
+  autoSkipBadAddress?: boolean;
+  autoResumeAfterVerify?: boolean;
+  autoReconcileDaily?: boolean;
+  desktopNotifyEnabled?: boolean;
 }
 
 export interface CloudWorkstationSettings {
@@ -120,6 +132,7 @@ export interface WorkstationStateSnapshot {
     reason: string;
     pausedAt: number;
     exportPageUrl?: string;
+    incidentId?: string;
   };
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
   frontierStatus?: {
@@ -152,6 +165,45 @@ function isPositiveFiniteNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 
+const RISK_RECOVERY_BACKOFF_MS = [60_000, 120_000, 300_000] as const;
+const MAX_AUTO_RISK_PROBES = 5;
+const DAILY_RETRY_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000] as const;
+const MAX_DAILY_SLOT_FAILURES = 3;
+const AUTO_OVERFLOW_STICKY_MS = 6 * 60 * 60_000;
+const LIGHT_SELF_CHECK_YELLOW_COOLDOWN_MS = 60_000;
+
+const SELF_CHECK_RELEVANT_CONFIG_KEYS: ReadonlySet<keyof WorkstationConfig> = new Set([
+  "channelDriver",
+  "doudianShopId",
+  "cloudEndpointUrl",
+  "cloudAdminToken",
+  "primaryCarrier",
+  "fallbackCarrier",
+  "maxFreightFen",
+  "onlinePostDirectRpc",
+  "syncMode",
+]);
+
+const AUTH_EXTRA_RE = /登录已失效|重新扫码登录/i;
+const CAPTCHA_ERROR_RE =
+  /CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;
+
+function classifyRiskOrAuthError(errOrText: unknown): "auth_expired" | "captcha" | null {
+  const msg = errOrText instanceof Error ? errOrText.message : String(errOrText ?? "");
+  if (isAuthExpiredError(errOrText) || AUTH_EXTRA_RE.test(msg)) return "auth_expired";
+  if (CAPTCHA_ERROR_RE.test(msg)) return "captcha";
+  return null;
+}
+
+type DailyScheduleSlot = "reconcile" | "morning_dispatch" | "dispatch";
+
+interface DailySlotFailureState {
+  dateKey: string;
+  failures: number;
+  nextRetryAt: number;
+  exhaustedLogged?: boolean;
+}
+
 export class WorkstationAutopilotEngine {
   private config: WorkstationConfig;
   private readonly adapter: SalesChannelAdapter;
@@ -159,17 +211,31 @@ export class WorkstationAutopilotEngine {
   private cloud?: WorkstationCloudClient;
   private readonly onStateChange?: (snap: WorkstationStateSnapshot) => void;
   private readonly onConfigPersist?: (cfg: WorkstationConfig) => void;
-  private readonly onDailySchedulePersist?: (sched: { lastReconcileDateKey?: string; lastDispatchDateKey?: string }) => void;
+  private readonly onDailySchedulePersist?: (sched: {
+    lastReconcileDateKey?: string;
+    lastMorningDispatchDateKey?: string;
+    lastDispatchDateKey?: string;
+  }) => void;
+  private readonly notifyDesktop?: (alert: { kind: string; title: string; message: string }) => void;
   private readonly onDeltaProbePersist?: (snap: DoudianDeltaProbeSnapshot) => void;
   private readonly onProcessedCsvHashesPersist?: (next: Record<string, number>) => void;
   private readonly onExportCooldownsPersist?: (next: Partial<Record<DoudianExportReportKind, number>>) => void;
+  private readonly onRiskPausedPersist?: (next: WorkstationStateSnapshot["riskPaused"]) => void;
   private readonly defaultHotFolderDir?: string;
   private readonly onIdle?: () => void;
   private readonly nowFn: () => number;
   private readonly usesBrowserForDispatch: boolean;
+  private readonly forensics?: RiskForensicsStore;
+  private readonly doudianOrigin?: string;
 
   private running = false;
   private abortRequested = false;
+  private riskProbeInFlight = false;
+  private riskRecoveryAutoProbes = 0;
+  private frontierPollInFlight = false;
+  private hotFolderScanInFlight = false;
+  private lastOverflowAt = 0;
+  private dailySlotFailures: Partial<Record<DailyScheduleSlot, DailySlotFailureState>> = {};
   private phase: WorkstationStateSnapshot["phase"] = "idle";
   private currentTaskText = "待命（随时响应总控台指令或定时巡航）";
   private cloudSettings?: CloudWorkstationSettings;
@@ -195,31 +261,48 @@ export class WorkstationAutopilotEngine {
   private timer?: NodeJS.Timeout;
   private dailyClockTimer?: NodeJS.Timeout;
   private frontierTimer?: NodeJS.Timeout;
+  private riskRecoveryTimer?: NodeJS.Timeout;
   private lastFrontierCruiseWakeAt = 0;
   private lastFrontierAftersaleWakeAt = 0;
+  private lastAutoStockCruiseAt = 0;
   private lastReconcileSuccessDateKey?: string;
+  private lastMorningDispatchSuccessDateKey?: string;
   private lastDispatchSuccessDateKey?: string;
   private cancelPickupCooldownUntil = new Map<string, number>();
+  private lastDesktopNotifyAtByKind = new Map<string, number>();
 
   constructor(opts: {
     adapter: SalesChannelAdapter;
     egoDriver: DoudianEgoCdpDriver;
     cloud?: WorkstationCloudClient;
     initialConfig?: Partial<WorkstationConfig>;
-    initialDailySchedule?: { lastReconcileDateKey?: string; lastDispatchDateKey?: string };
+    initialDailySchedule?: {
+      lastReconcileDateKey?: string;
+      lastMorningDispatchDateKey?: string;
+      lastDispatchDateKey?: string;
+    };
     initialDeltaProbe?: DoudianDeltaProbeSnapshot;
     initialProcessedCsvHashes?: Record<string, number>;
     initialExportCooldowns?: Partial<Record<DoudianExportReportKind, number>>;
+    initialRiskPaused?: WorkstationStateSnapshot["riskPaused"];
     onStateChange?: (snap: WorkstationStateSnapshot) => void;
     onConfigPersist?: (cfg: WorkstationConfig) => void;
-    onDailySchedulePersist?: (sched: { lastReconcileDateKey?: string; lastDispatchDateKey?: string }) => void;
+    onDailySchedulePersist?: (sched: {
+      lastReconcileDateKey?: string;
+      lastMorningDispatchDateKey?: string;
+      lastDispatchDateKey?: string;
+    }) => void;
+    notifyDesktop?: (alert: { kind: string; title: string; message: string }) => void;
     onDeltaProbePersist?: (snap: DoudianDeltaProbeSnapshot) => void;
     onProcessedCsvHashesPersist?: (next: Record<string, number>) => void;
     onExportCooldownsPersist?: (next: Partial<Record<DoudianExportReportKind, number>>) => void;
+    onRiskPausedPersist?: (next: WorkstationStateSnapshot["riskPaused"]) => void;
     defaultHotFolderDir?: string;
     onIdle?: () => void;
     nowFn?: () => number;
     usesBrowserForDispatch?: boolean;
+    forensics?: RiskForensicsStore;
+    doudianOrigin?: string;
   }) {
     this.adapter = opts.adapter;
     this.egoDriver = opts.egoDriver;
@@ -227,18 +310,24 @@ export class WorkstationAutopilotEngine {
     this.onStateChange = opts.onStateChange;
     this.onConfigPersist = opts.onConfigPersist;
     this.onDailySchedulePersist = opts.onDailySchedulePersist;
+    this.notifyDesktop = opts.notifyDesktop;
     this.onDeltaProbePersist = opts.onDeltaProbePersist;
     this.onProcessedCsvHashesPersist = opts.onProcessedCsvHashesPersist;
     this.onExportCooldownsPersist = opts.onExportCooldownsPersist;
+    this.onRiskPausedPersist = opts.onRiskPausedPersist;
     this.defaultHotFolderDir = opts.defaultHotFolderDir;
     this.onIdle = opts.onIdle;
     this.nowFn = opts.nowFn ?? Date.now;
     this.usesBrowserForDispatch = opts.usesBrowserForDispatch ?? true;
+    this.forensics = opts.forensics;
+    this.doudianOrigin = opts.doudianOrigin ?? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined);
     this.lastReconcileSuccessDateKey = opts.initialDailySchedule?.lastReconcileDateKey;
+    this.lastMorningDispatchSuccessDateKey = opts.initialDailySchedule?.lastMorningDispatchDateKey;
     this.lastDispatchSuccessDateKey = opts.initialDailySchedule?.lastDispatchDateKey;
     this.lastDeltaProbe = opts.initialDeltaProbe;
     this.processedCsvHashes = { ...(opts.initialProcessedCsvHashes ?? {}) };
     this.exportCooldownUntil = { ...(opts.initialExportCooldowns ?? {}) };
+    this.riskPaused = opts.initialRiskPaused ? { ...opts.initialRiskPaused } : undefined;
     // S-09: Wire abortRequested predicate directly into egoDriver so stop() halts active dispatch/stock loops immediately
     this.egoDriver.setShouldAbort(() => this.abortRequested);
     this.config = {
@@ -256,11 +345,17 @@ export class WorkstationAutopilotEngine {
       cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api",
       cloudAdminToken: "",
       reconcileTimeCst: "09:30",
+      morningDispatchTimeCst: "10:30",
       dispatchTimeCst: "15:30",
       syncMode: "auto",
       ...(opts.defaultHotFolderDir ? { csvHotFolderDir: opts.defaultHotFolderDir } : {}),
       onlinePostDirectRpc: true,
       enableFrontierPush: true,
+      autoCancelUnpickedRefunds: true,
+      autoSkipBadAddress: true,
+      autoResumeAfterVerify: true,
+      autoReconcileDaily: true,
+      desktopNotifyEnabled: true,
       ...opts.initialConfig,
     };
     this.restartScheduleIfNeeded();
@@ -279,6 +374,14 @@ export class WorkstationAutopilotEngine {
       clearInterval(this.frontierTimer);
       this.frontierTimer = undefined;
     }
+    if (this.riskRecoveryTimer) {
+      clearTimeout(this.riskRecoveryTimer);
+      this.riskRecoveryTimer = undefined;
+    }
+  }
+
+  isRunning(): boolean {
+    return this.running;
   }
 
   setCloudClient(cloud: WorkstationCloudClient | undefined): void {
@@ -323,12 +426,30 @@ export class WorkstationAutopilotEngine {
   }
 
   updateConfig(patch: Partial<WorkstationConfig>): WorkstationStateSnapshot {
-    if (patch.channelDriver && patch.channelDriver !== this.config.channelDriver) {
-      this.adapter.setActiveDriver(patch.channelDriver);
+    const changedKeys: Array<keyof WorkstationConfig> = [];
+    const nextPatch: Partial<WorkstationConfig> = {};
+    for (const key of Object.keys(patch) as Array<keyof WorkstationConfig>) {
+      const incoming = patch[key];
+      if (incoming === undefined) continue;
+      if (!Object.is(this.config[key], incoming)) {
+        changedKeys.push(key);
+        (nextPatch as Record<string, unknown>)[key] = incoming;
+      }
     }
-    this.config = { ...this.config, ...patch };
-    // Q-08: Invalidate cached self-check whenever config/credentials/shop change
-    this.lastSelfCheck = undefined;
+    if (changedKeys.length === 0) {
+      return this.getSnapshot();
+    }
+    if (nextPatch.channelDriver && nextPatch.channelDriver !== this.config.channelDriver) {
+      this.adapter.setActiveDriver(nextPatch.channelDriver);
+    }
+    if (changedKeys.includes("syncMode")) {
+      this.lastOverflowAt = 0;
+    }
+    this.config = { ...this.config, ...nextPatch };
+    // Q-08 / P0-6: Only invalidate cached self-check when a self-check-relevant field actually changed
+    if (changedKeys.some((k) => SELF_CHECK_RELEVANT_CONFIG_KEYS.has(k))) {
+      this.lastSelfCheck = undefined;
+    }
     this.onConfigPersist?.(this.getConfig());
     this.restartScheduleIfNeeded();
     this.log("info", `工作站配置已更新（驱动：${this.config.channelDriver}，档位：${this.config.autopilotMode}）`);
@@ -355,23 +476,171 @@ export class WorkstationAutopilotEngine {
     return this.getSnapshot();
   }
 
-  private setRiskPause(kind: "captcha" | "auth_expired", reason: string, exportPageUrl?: string): void {
+  private notifyHumanAlert(kind: string, title: string, message: string): void {
+    if (!this.notifyDesktop || this.config.desktopNotifyEnabled === false) return;
+    const now = this.nowFn();
+    const lastAt = this.lastDesktopNotifyAtByKind.get(kind) ?? 0;
+    if (lastAt > 0 && now - lastAt < 5 * 60_000) return;
+    this.lastDesktopNotifyAtByKind.set(kind, now);
+    try {
+      this.notifyDesktop({
+        kind,
+        title: redactSensitiveText(title),
+        message: redactSensitiveText(message),
+      });
+    } catch {}
+  }
+
+  private pruneCancelPickupCooldowns(nowMs: number = this.nowFn()): void {
+    for (const [pkgId, until] of this.cancelPickupCooldownUntil) {
+      if (until <= nowMs) {
+        this.cancelPickupCooldownUntil.delete(pkgId);
+      }
+    }
+  }
+
+  /** Probes whether Doudian login/captcha has cleared; auto-resumes autopilot if healthy. */
+  async probeRiskRecovery(): Promise<{ recovered: boolean; reason?: string }> {
+    if (!this.riskPaused) return { recovered: true };
+    if (this.running || this.riskProbeInFlight) return { recovered: false, reason: "busy" };
+    this.riskProbeInFlight = true;
+    try {
+      const snap = await this.egoDriver.runDeltaProbe();
+      if (snap && snap.ok && !snap.authRedirected && !snap.captchaDetected) {
+        this.lastDeltaProbe = snap;
+        this.onDeltaProbePersist?.(snap);
+        this.clearRiskPause("auto_probe");
+        this.log("ok", "检测到抖店验证已通过，工作站自动恢复运行");
+        this.emit();
+        return { recovered: true };
+      }
+      return {
+        recovered: false,
+        reason: snap?.authRedirected ? "auth_expired" : snap?.captchaDetected ? "captcha" : "probe_unavailable",
+      };
+    } catch {
+      return { recovered: false, reason: "probe_error" };
+    } finally {
+      this.riskProbeInFlight = false;
+    }
+  }
+
+  private scheduleNextRiskRecoveryProbe(): void {
+    if (this.riskRecoveryTimer) {
+      clearTimeout(this.riskRecoveryTimer);
+      this.riskRecoveryTimer = undefined;
+    }
+    if (!this.riskPaused || !this.config.autopilotEnabled || this.config.autoResumeAfterVerify === false) {
+      return;
+    }
+    if (this.riskRecoveryAutoProbes >= MAX_AUTO_RISK_PROBES) {
+      return;
+    }
+    const delayMs =
+      RISK_RECOVERY_BACKOFF_MS[Math.min(this.riskRecoveryAutoProbes, RISK_RECOVERY_BACKOFF_MS.length - 1)] ?? 300_000;
+    this.riskRecoveryTimer = setTimeout(() => {
+      this.riskRecoveryTimer = undefined;
+      if (!this.riskPaused || !this.config.autopilotEnabled || this.config.autoResumeAfterVerify === false) return;
+      if (this.running || this.riskProbeInFlight) {
+        this.scheduleNextRiskRecoveryProbe();
+        return;
+      }
+      this.riskRecoveryAutoProbes++;
+      const finishAttempt = (recovered: boolean) => {
+        if (recovered || !this.riskPaused) return;
+        if (this.riskRecoveryAutoProbes >= MAX_AUTO_RISK_PROBES) {
+          this.log(
+            "warn",
+            `风控自动复检已达 ${MAX_AUTO_RISK_PROBES} 次上限仍未恢复，已停止自动探测，等待人工完成后手动复检或解除熔断`,
+          );
+          this.emit();
+          return;
+        }
+        this.scheduleNextRiskRecoveryProbe();
+      };
+      void this.probeRiskRecovery().then(
+        (res) => finishAttempt(res.recovered),
+        () => finishAttempt(false),
+      );
+    }, delayMs);
+    this.riskRecoveryTimer.unref?.();
+  }
+
+  private assertEngineWriteAllowed(action: DoudianOutboundWriteAction): void {
+    if (!this.doudianOrigin) return;
+    assertLiveDoudianWriteAllowed({
+      cloudEndpointUrl: this.config.cloudEndpointUrl,
+      doudianOrigin: this.doudianOrigin,
+      action,
+    });
+  }
+
+  private setRiskPause(
+    kind: "captcha" | "auth_expired",
+    reason: string,
+    optsOrExportUrl?:
+      | string
+      | {
+          exportPageUrl?: string;
+          triggerSource?: string;
+          triggerPath?: string;
+          pageUrl?: string;
+          verifyType?: string;
+          screenshotPath?: string;
+        },
+  ): void {
+    const opts = typeof optsOrExportUrl === "string" ? { exportPageUrl: optsOrExportUrl } : (optsOrExportUrl ?? {});
+    const recentCtx = this.forensics?.consumeRecentRiskContext(30_000);
+    const incident = this.forensics?.recordIncident({
+      kind,
+      reason,
+      verifyType: opts.verifyType ?? recentCtx?.verifyType,
+      triggerPhase: this.phase,
+      triggerSource: opts.triggerSource ?? recentCtx?.triggerSource,
+      triggerPath: opts.triggerPath ?? recentCtx?.triggerPath,
+      pageUrl: opts.pageUrl ?? recentCtx?.pageUrl ?? opts.exportPageUrl,
+      screenshotPath: opts.screenshotPath ?? recentCtx?.screenshotPath,
+      recentLogs: this.recentLogs.slice(0, 20),
+      config: this.getConfig() as unknown as Record<string, unknown>,
+    });
     this.riskPaused = {
       kind,
       reason,
       pausedAt: this.nowFn(),
-      ...(exportPageUrl ? { exportPageUrl } : {}),
+      ...(opts.exportPageUrl ? { exportPageUrl: opts.exportPageUrl } : {}),
+      ...(incident?.incidentId ? { incidentId: incident.incidentId } : {}),
     };
+    this.riskRecoveryAutoProbes = 0;
+    this.onRiskPausedPersist?.({ ...this.riskPaused });
+    this.scheduleNextRiskRecoveryProbe();
     this.log("error", `零重试风控熔断已触发（${kind}）：${reason}，所有自动巡航已暂停等待人工处理`);
+    this.notifyHumanAlert(
+      `risk_${kind}`,
+      kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效",
+      `${reason}，请尽快前往浏览器处理后恢复自动巡航`,
+    );
     this.emit();
   }
 
   /** Clears active risk/auth circuit breaker after human operator finishes verification or re-login. */
-  clearRiskPause(): void {
+  clearRiskPause(recoveryMethod: "auto_probe" | "manual_resume" = "manual_resume"): void {
+    const prevIncidentId = this.riskPaused?.incidentId;
+    if (prevIncidentId) {
+      this.forensics?.markIncidentResolved(prevIncidentId, recoveryMethod);
+    }
     this.riskPaused = undefined;
+    this.riskRecoveryAutoProbes = 0;
+    if (this.riskRecoveryTimer) {
+      clearTimeout(this.riskRecoveryTimer);
+      this.riskRecoveryTimer = undefined;
+    }
+    this.onRiskPausedPersist?.(undefined);
     this.exceptions = this.exceptions.filter((e) => e.kind !== "auth_expired" && e.kind !== "captcha");
     this.log("info", "人工已确认解除风控熔断，工作站恢复自动巡航");
     this.emit();
+    if (!this.running) {
+      this.onIdle?.();
+    }
   }
 
   /** Runs lightweight 171ms delta probe, persists snapshot, and trips risk circuit breaker on auth/captcha. */
@@ -404,37 +673,60 @@ export class WorkstationAutopilotEngine {
 
   /** Scans local CSV/XLSX hot-folder and atomically ingests paired orders+refunds, logistics, and shipping bills. */
   async scanCsvHotFolder(): Promise<CsvHotFolderScanResult> {
-    const hotFolderDir = (this.config.csvHotFolderDir ?? this.defaultHotFolderDir ?? "").trim();
-    const res = await scanAndIngestCsvHotFolder({
-      hotFolderDir,
-      cloud: this.cloud,
-      doudianShopId: this.config.doudianShopId,
-      processedHashes: this.processedCsvHashes,
-      onProcessedHashesChange: (next) => {
-        this.processedCsvHashes = next;
-        this.onProcessedCsvHashesPersist?.(next);
-      },
-      nowFn: this.nowFn,
-    });
-    this.processedCsvHashes = res.nextProcessedHashes;
-    this.lastHotFolderScan = res;
-    if (res.ingestedFiles.length > 0) {
-      this.log(
-        "ok",
-        `热文件夹入库 ${res.ingestedFiles.length} 份文件（订单 ${res.committedOrders} / 售后 ${res.committedRefunds} / 物流 ${res.committedLogistics} / 运费 ${res.committedBills}）`,
+    if (this.hotFolderScanInFlight) {
+      return (
+        this.lastHotFolderScan ?? {
+          scannedFiles: 0,
+          skippedDuplicateFiles: 0,
+          ingestedFiles: [],
+          deferredUnpairedOrders: [],
+          warnings: [],
+          errors: [],
+          committedOrders: 0,
+          committedRefunds: 0,
+          committedLogistics: 0,
+          committedBills: 0,
+          cancelPickupPendingPackageIds: [],
+          nextProcessedHashes: { ...this.processedCsvHashes },
+        }
       );
     }
-    if (res.deferredUnpairedOrders.length > 0) {
-      this.log("warn", `热文件夹暂缓 ${res.deferredUnpairedOrders.length} 份未配对订单表（等待同批售后表）`);
+    this.hotFolderScanInFlight = true;
+    try {
+      const hotFolderDir = (this.config.csvHotFolderDir ?? this.defaultHotFolderDir ?? "").trim();
+      const res = await scanAndIngestCsvHotFolder({
+        hotFolderDir,
+        cloud: this.cloud,
+        doudianShopId: this.config.doudianShopId,
+        processedHashes: this.processedCsvHashes,
+        onProcessedHashesChange: (next) => {
+          this.processedCsvHashes = next;
+          this.onProcessedCsvHashesPersist?.(next);
+        },
+        nowFn: this.nowFn,
+      });
+      this.processedCsvHashes = res.nextProcessedHashes;
+      this.lastHotFolderScan = res;
+      if (res.ingestedFiles.length > 0) {
+        this.log(
+          "ok",
+          `热文件夹入库 ${res.ingestedFiles.length} 份文件（订单 ${res.committedOrders} / 售后 ${res.committedRefunds} / 物流 ${res.committedLogistics} / 运费 ${res.committedBills}）`,
+        );
+      }
+      if (res.deferredUnpairedOrders.length > 0) {
+        this.log("warn", `热文件夹暂缓 ${res.deferredUnpairedOrders.length} 份未配对订单表（等待同批售后表）`);
+      }
+      if (res.warnings.length > 0) {
+        this.log("warn", `热文件夹扫描跳过部分异常行（${res.warnings.length} 条警告）：${res.warnings.slice(0, 2).join("；")}`);
+      }
+      if (res.errors.length > 0) {
+        this.log("warn", `热文件夹扫描存在 ${res.errors.length} 条错误：${res.errors.slice(0, 2).join("；")}`);
+      }
+      this.emit();
+      return res;
+    } finally {
+      this.hotFolderScanInFlight = false;
     }
-    if (res.warnings.length > 0) {
-      this.log("warn", `热文件夹扫描跳过部分异常行（${res.warnings.length} 条警告）：${res.warnings.slice(0, 2).join("；")}`);
-    }
-    if (res.errors.length > 0) {
-      this.log("warn", `热文件夹扫描存在 ${res.errors.length} 条错误：${res.errors.slice(0, 2).join("；")}`);
-    }
-    this.emit();
-    return res;
   }
 
   /** Triggers zero-DOM-click Doudian Export Center report with 3-min/5-min cooldown & auto hot-folder ingest. */
@@ -442,6 +734,35 @@ export class WorkstationAutopilotEngine {
     reportKind: DoudianExportReportKind,
     lookbackDays?: number,
   ): Promise<DoudianExportTriggerResult> {
+    if (this.riskPaused) {
+      return {
+        ok: false,
+        reportKind,
+        status: "needs_human_verify",
+        verifyType: this.riskPaused.kind,
+        ...(this.riskPaused.exportPageUrl ? { exportPageUrl: this.riskPaused.exportPageUrl } : {}),
+        reason: `工作站处于风控熔断暂停态（${this.riskPaused.reason}），已跳过抖店 ${reportKind} 导出`,
+      };
+    }
+    return this.runExclusive("sync_orders", `正在触发抖店 ${reportKind} 导出并入库...`, () =>
+      this.runExportAndIngestInternal(reportKind, lookbackDays),
+    );
+  }
+
+  private async runExportAndIngestInternal(
+    reportKind: DoudianExportReportKind,
+    lookbackDays?: number,
+  ): Promise<DoudianExportTriggerResult> {
+    if (this.riskPaused) {
+      return {
+        ok: false,
+        reportKind,
+        status: "needs_human_verify",
+        verifyType: this.riskPaused.kind,
+        ...(this.riskPaused.exportPageUrl ? { exportPageUrl: this.riskPaused.exportPageUrl } : {}),
+        reason: `工作站处于风控熔断暂停态（${this.riskPaused.reason}），已跳过抖店 ${reportKind} 导出`,
+      };
+    }
     const nowMs = this.nowFn();
     const cooldownUntil = this.exportCooldownUntil[reportKind] ?? 0;
     if (cooldownUntil > nowMs) {
@@ -466,8 +787,13 @@ export class WorkstationAutopilotEngine {
       saveDir,
     });
 
-    const cooldownMs = reportKind === "orders" || reportKind === "aftersales" ? 5 * 60_000 : 3 * 60_000;
-    if (res.status === "downloaded" || res.status === "queued" || res.status === "cooldown") {
+    const cooldownMs =
+      res.status === "failed"
+        ? 3 * 60_000
+        : reportKind === "orders" || reportKind === "aftersales"
+          ? 5 * 60_000
+          : 3 * 60_000;
+    if (res.status === "downloaded" || res.status === "queued" || res.status === "cooldown" || res.status === "failed") {
       this.exportCooldownUntil = {
         ...this.exportCooldownUntil,
         [reportKind]: this.nowFn() + cooldownMs,
@@ -483,7 +809,11 @@ export class WorkstationAutopilotEngine {
         title: `抖店导出（${reportKind}）触发人工验证`,
         detail: res.reason || "请在抖店导出中心完成安全验证后恢复自动巡航",
       });
-      this.setRiskPause(kind, res.reason || `抖店导出（${reportKind}）需要人工验证`, res.exportPageUrl);
+      this.setRiskPause(kind, res.reason || `抖店导出（${reportKind}）需要人工验证`, {
+        ...(res.verifyType ? { verifyType: res.verifyType } : {}),
+        triggerSource: "export_center",
+        ...(res.exportPageUrl ? { exportPageUrl: res.exportPageUrl } : {}),
+      });
       return res;
     }
 
@@ -512,81 +842,86 @@ export class WorkstationAutopilotEngine {
     triggeredAction?: string;
     triggeredActions?: string[];
   }> {
-    if (this.running) {
+    if (this.running || this.frontierPollInFlight) {
       return {
         installed: this.frontierStatus.installed,
         wsReadyState: this.frontierStatus.wsReadyState,
         events: [],
       };
     }
-    const drained = await this.egoDriver.drainFrontierEvents();
-    const prevInstalled = this.frontierStatus.installed;
-    const prevReady = this.frontierStatus.wsReadyState;
-    const existingIds = new Set(this.frontierStatus.recentEvents.map((e) => e.id));
-    const newlyAdded: FrontierPushEvent[] = [];
-    for (const ev of drained.events) {
-      if (!existingIds.has(ev.id)) {
-        existingIds.add(ev.id);
-        newlyAdded.push(ev);
-      }
-    }
-    const nextRecent = [...newlyAdded.slice().reverse(), ...this.frontierStatus.recentEvents].slice(0, 30);
-    const lastEventAt =
-      drained.events.length > 0
-        ? drained.events[drained.events.length - 1]!.ts || this.nowFn()
-        : this.frontierStatus.lastEventAt;
-    this.frontierStatus = {
-      installed: drained.installed,
-      wsReadyState: drained.wsReadyState,
-      ...(lastEventAt ? { lastEventAt } : {}),
-      recentEvents: nextRecent,
-    };
-
-    const triggeredActions: string[] = [];
-    if (!this.running && !this.riskPaused && this.config.enableFrontierPush !== false && drained.events.length > 0) {
-      const hasExportReady = drained.events.some((e) => e.kind === "export_ready");
-      const aftersaleEvent = drained.events.find((e) => e.kind === "aftersale_alert");
-      const orderOrUrgentEvent = drained.events.find((e) => e.kind === "new_order" || e.kind === "urgent_ship");
-
-      if (hasExportReady) {
-        triggeredActions.push("scan_csv_hotfolder");
-        this.log("info", "收到抖店 Frontier 导出就绪推送，自动触发热文件夹扫描");
-        void this.scanCsvHotFolder().catch(() => {});
-      }
-
-      const nowMs = this.nowFn();
-      if (aftersaleEvent) {
-        const canWakeAftersale =
-          this.lastFrontierAftersaleWakeAt === 0 || nowMs - this.lastFrontierAftersaleWakeAt >= 5_000;
-        if (canWakeAftersale) {
-          this.lastFrontierAftersaleWakeAt = nowMs;
-          triggeredActions.push("sync_orders");
-          this.log("info", `收到抖店 Frontier 售后高优推送（${aftersaleEvent.summary}），立即唤醒抓单拦退`);
-          void this.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }).catch(() => {});
-        }
-      } else if (orderOrUrgentEvent) {
-        const canWakeCruise =
-          this.lastFrontierCruiseWakeAt === 0 || nowMs - this.lastFrontierCruiseWakeAt >= 30_000;
-        if (canWakeCruise) {
-          this.lastFrontierCruiseWakeAt = nowMs;
-          triggeredActions.push("sync_orders");
-          this.log("info", `收到抖店 Frontier 实时推送（${orderOrUrgentEvent.summary}），自动唤醒抓单拦退`);
-          void this.runOrdersAndStockCruise({ pullOnly: true }).catch(() => {});
+    this.frontierPollInFlight = true;
+    try {
+      const drained = await this.egoDriver.drainFrontierEvents();
+      const prevInstalled = this.frontierStatus.installed;
+      const prevReady = this.frontierStatus.wsReadyState;
+      const existingIds = new Set(this.frontierStatus.recentEvents.map((e) => e.id));
+      const newlyAdded: FrontierPushEvent[] = [];
+      for (const ev of drained.events) {
+        if (!existingIds.has(ev.id)) {
+          existingIds.add(ev.id);
+          newlyAdded.push(ev);
         }
       }
-    }
-    const triggeredAction = triggeredActions.length > 0 ? triggeredActions.join("+") : undefined;
+      const nextRecent = [...newlyAdded.slice().reverse(), ...this.frontierStatus.recentEvents].slice(0, 30);
+      const lastEventAt =
+        newlyAdded.length > 0
+          ? newlyAdded[newlyAdded.length - 1]!.ts || this.nowFn()
+          : this.frontierStatus.lastEventAt;
+      this.frontierStatus = {
+        installed: drained.installed,
+        wsReadyState: drained.wsReadyState,
+        ...(lastEventAt ? { lastEventAt } : {}),
+        recentEvents: nextRecent,
+      };
 
-    if (drained.events.length > 0 || prevInstalled !== drained.installed || prevReady !== drained.wsReadyState) {
-      this.emit();
-    }
+      const triggeredActions: string[] = [];
+      if (!this.running && !this.riskPaused && this.config.enableFrontierPush !== false && newlyAdded.length > 0) {
+        const hasExportReady = newlyAdded.some((e) => e.kind === "export_ready");
+        const aftersaleEvent = newlyAdded.find((e) => e.kind === "aftersale_alert");
+        const orderOrUrgentEvent = newlyAdded.find((e) => e.kind === "new_order" || e.kind === "urgent_ship");
 
-    return {
-      installed: drained.installed,
-      wsReadyState: drained.wsReadyState,
-      events: drained.events,
-      ...(triggeredAction ? { triggeredAction, triggeredActions } : {}),
-    };
+        if (hasExportReady) {
+          triggeredActions.push("scan_csv_hotfolder");
+          this.log("info", "收到抖店 Frontier 导出就绪推送，自动触发热文件夹扫描");
+          void this.scanCsvHotFolder().catch(() => {});
+        }
+
+        const nowMs = this.nowFn();
+        if (aftersaleEvent) {
+          const canWakeAftersale =
+            this.lastFrontierAftersaleWakeAt === 0 || nowMs - this.lastFrontierAftersaleWakeAt >= 60_000;
+          if (canWakeAftersale) {
+            this.lastFrontierAftersaleWakeAt = nowMs;
+            triggeredActions.push("sync_orders");
+            this.log("info", `收到抖店 Frontier 售后高优推送（${aftersaleEvent.summary}），立即唤醒抓单拦退`);
+            void this.runOrdersAndStockCruise({ pullOnly: true }).catch(() => {});
+          }
+        } else if (orderOrUrgentEvent) {
+          const canWakeCruise =
+            this.lastFrontierCruiseWakeAt === 0 || nowMs - this.lastFrontierCruiseWakeAt >= 30_000;
+          if (canWakeCruise) {
+            this.lastFrontierCruiseWakeAt = nowMs;
+            triggeredActions.push("sync_orders");
+            this.log("info", `收到抖店 Frontier 实时推送（${orderOrUrgentEvent.summary}），自动唤醒抓单拦退`);
+            void this.runOrdersAndStockCruise({ pullOnly: true }).catch(() => {});
+          }
+        }
+      }
+      const triggeredAction = triggeredActions.length > 0 ? triggeredActions.join("+") : undefined;
+
+      if (newlyAdded.length > 0 || prevInstalled !== drained.installed || prevReady !== drained.wsReadyState) {
+        this.emit();
+      }
+
+      return {
+        installed: drained.installed,
+        wsReadyState: drained.wsReadyState,
+        events: drained.events,
+        ...(triggeredAction ? { triggeredAction, triggeredActions } : {}),
+      };
+    } finally {
+      this.frontierPollInFlight = false;
+    }
   }
 
   /** 拉取云端系统设置快照，并按需对齐渠道驱动（缺本地 OpenAPI 凭证时优雅回落 ego_cdp）。 */
@@ -645,37 +980,129 @@ export class WorkstationAutopilotEngine {
       }, 15_000);
       this.frontierTimer.unref();
     }
+
+    this.scheduleNextRiskRecoveryProbe();
+  }
+
+  private canRunDailySlot(slot: DailyScheduleSlot, dateKey: string, nowMs: number): boolean {
+    const state = this.dailySlotFailures[slot];
+    if (!state || state.dateKey !== dateKey) {
+      if (state) delete this.dailySlotFailures[slot];
+      return true;
+    }
+    if (state.failures >= MAX_DAILY_SLOT_FAILURES) return false;
+    return nowMs >= state.nextRetryAt;
+  }
+
+  private recordDailySlotFailure(slot: DailyScheduleSlot, dateKey: string, nowMs: number): void {
+    const prev = this.dailySlotFailures[slot];
+    const sameDay = prev && prev.dateKey === dateKey;
+    const failures = (sameDay ? prev.failures : 0) + 1;
+    const delayMs =
+      DAILY_RETRY_BACKOFF_MS[Math.min(failures - 1, DAILY_RETRY_BACKOFF_MS.length - 1)] ?? 30 * 60_000;
+    const exhaustedLogged = sameDay ? Boolean(prev.exhaustedLogged) : false;
+    const nextState: DailySlotFailureState = {
+      dateKey,
+      failures,
+      nextRetryAt: nowMs + delayMs,
+      exhaustedLogged,
+    };
+    if (failures >= MAX_DAILY_SLOT_FAILURES && !nextState.exhaustedLogged) {
+      nextState.exhaustedLogged = true;
+      this.log("warn", `今日定时任务（${slot}）已连续失败 ${failures} 次，当日不再自动重试，请排查后手动执行`);
+      this.emit();
+    }
+    this.dailySlotFailures[slot] = nextState;
+  }
+
+  private clearDailySlotFailure(slot: DailyScheduleSlot): void {
+    delete this.dailySlotFailures[slot];
+  }
+
+  private persistDailyScheduleState(): void {
+    this.onDailySchedulePersist?.({
+      ...(this.lastReconcileSuccessDateKey ? { lastReconcileDateKey: this.lastReconcileSuccessDateKey } : {}),
+      ...(this.lastMorningDispatchSuccessDateKey ? { lastMorningDispatchDateKey: this.lastMorningDispatchSuccessDateKey } : {}),
+      ...(this.lastDispatchSuccessDateKey ? { lastDispatchDateKey: this.lastDispatchSuccessDateKey } : {}),
+    });
   }
 
   /**
-   * Q-01: CST daily scheduler for 09:30 morning reconcile and 15:30 afternoon dispatch wave.
-   * Records completion dateKey ONLY after the run succeeds so failed runs retry on the next tick.
+   * Q-01 / P0-2: CST daily scheduler for 09:30 morning reconcile and shipPolicy-aware dispatch waves
+   * (`dual`: 10:30 + 15:30, `single`: 15:30, `manual`: no scheduled auto-dispatch).
+   * Applies exponential retry backoff (5m -> 15m -> 30m, max 3 attempts per CST day) on non-risk failures.
    */
   async tickDailySchedule(nowMs: number = this.nowFn()): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> {
     if (!this.config.autopilotEnabled || this.running || this.riskPaused) return { triggered: "none" };
     const dateKey = formatCstYmd(nowMs);
     const hm = formatCstHm(nowMs);
     const reconcileTime = this.config.reconcileTimeCst ?? "09:30";
+    const morningDispatchTime = this.config.morningDispatchTimeCst ?? "10:30";
     const dispatchTime = this.config.dispatchTimeCst ?? "15:30";
+    const shipPolicy = this.cloudSettings?.doudian?.shipPolicy ?? "single";
 
-    if (hm >= reconcileTime && this.lastReconcileSuccessDateKey !== dateKey) {
-      await this.reconcileParcelsAndBills();
-      this.lastReconcileSuccessDateKey = dateKey;
-      this.onDailySchedulePersist?.({
-        lastReconcileDateKey: this.lastReconcileSuccessDateKey,
-        ...(this.lastDispatchSuccessDateKey ? { lastDispatchDateKey: this.lastDispatchSuccessDateKey } : {}),
-      });
-      return { triggered: "reconcile" };
+    if (
+      this.config.autoReconcileDaily !== false &&
+      hm >= reconcileTime &&
+      this.lastReconcileSuccessDateKey !== dateKey &&
+      this.canRunDailySlot("reconcile", dateKey, nowMs)
+    ) {
+      try {
+        await this.reconcileParcelsAndBills();
+        this.clearDailySlotFailure("reconcile");
+        this.lastReconcileSuccessDateKey = dateKey;
+        this.persistDailyScheduleState();
+        return { triggered: "reconcile" };
+      } catch (err) {
+        if (!this.riskPaused) {
+          this.recordDailySlotFailure("reconcile", dateKey, nowMs);
+        }
+        throw err;
+      }
     }
 
-    if (hm >= dispatchTime && this.lastDispatchSuccessDateKey !== dateKey) {
-      await this.executeDispatchWave();
-      this.lastDispatchSuccessDateKey = dateKey;
-      this.onDailySchedulePersist?.({
-        ...(this.lastReconcileSuccessDateKey ? { lastReconcileDateKey: this.lastReconcileSuccessDateKey } : {}),
-        lastDispatchDateKey: this.lastDispatchSuccessDateKey,
-      });
-      return { triggered: "dispatch" };
+    if (shipPolicy === "manual") {
+      return { triggered: "none" };
+    }
+
+    if (
+      shipPolicy === "dual" &&
+      hm >= morningDispatchTime &&
+      hm < dispatchTime &&
+      this.lastMorningDispatchSuccessDateKey !== dateKey &&
+      this.canRunDailySlot("morning_dispatch", dateKey, nowMs)
+    ) {
+      try {
+        await this.executeDispatchWave();
+        this.clearDailySlotFailure("morning_dispatch");
+        this.lastMorningDispatchSuccessDateKey = dateKey;
+        this.persistDailyScheduleState();
+        return { triggered: "dispatch" };
+      } catch (err) {
+        if (!this.riskPaused) {
+          this.recordDailySlotFailure("morning_dispatch", dateKey, nowMs);
+        }
+        throw err;
+      }
+    }
+
+    if (
+      hm >= dispatchTime &&
+      this.lastDispatchSuccessDateKey !== dateKey &&
+      this.canRunDailySlot("dispatch", dateKey, nowMs)
+    ) {
+      try {
+        await this.executeDispatchWave();
+        this.clearDailySlotFailure("dispatch");
+        this.lastDispatchSuccessDateKey = dateKey;
+        this.persistDailyScheduleState();
+        return { triggered: "dispatch" };
+      } catch (err) {
+        if (!this.riskPaused) {
+          this.recordDailySlotFailure("dispatch", dateKey, nowMs);
+        }
+        throw err;
+      }
     }
 
     return { triggered: "none" };
@@ -687,10 +1114,14 @@ export class WorkstationAutopilotEngine {
   }
 
   private pushException(item: Omit<WorkstationExceptionCard, "id" | "createdAt">): void {
-    const dup = this.exceptions.find((e) => e.kind === item.kind && e.title === item.title);
+    const cleanTitle = redactSensitiveText(item.title);
+    const cleanDetail = redactSensitiveText(item.detail);
+    const dup = this.exceptions.find((e) => e.kind === item.kind && e.title === cleanTitle);
     if (dup) return;
     this.exceptions.unshift({
       ...item,
+      title: cleanTitle,
+      detail: cleanDetail,
       id: `exc_${crypto.randomBytes(4).toString("hex")}`,
       createdAt: Date.now(),
     });
@@ -719,7 +1150,8 @@ export class WorkstationAutopilotEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log("error", msg);
-      if (isAuthExpiredError(err)) {
+      const riskKind = classifyRiskOrAuthError(err);
+      if (riskKind === "auth_expired") {
         this.pushException({
           kind: "auth_expired",
           severity: "critical",
@@ -727,7 +1159,7 @@ export class WorkstationAutopilotEngine {
           detail: msg,
         });
         this.setRiskPause("auth_expired", msg);
-      } else if (/CAPTCHA|滑块|安全验证/i.test(msg)) {
+      } else if (riskKind === "captcha") {
         this.pushException({
           kind: "captcha",
           severity: "critical",
@@ -750,7 +1182,9 @@ export class WorkstationAutopilotEngine {
       this.phase = "idle";
       this.currentTaskText = "待命";
       this.emit();
-      this.onIdle?.();
+      if (!this.riskPaused) {
+        this.onIdle?.();
+      }
     }
   }
 
@@ -792,9 +1226,12 @@ export class WorkstationAutopilotEngine {
   async runOrdersAndStockCruise(opts?: { pullOnly?: boolean; forceFull?: boolean }): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> {
     const orders = await this.runExclusive("sync_orders", "正在旁路抓单与实时拦退...", async () => {
       const startedAt = this.nowFn();
+      const overflowStickyActive =
+        this.lastOverflowAt > 0 && startedAt - this.lastOverflowAt < AUTO_OVERFLOW_STICKY_MS;
       const useScheduledCsv =
         this.config.syncMode === "scheduled_csv" ||
-        (this.config.syncMode !== "page_json" && Boolean(this.lastOrderPull?.overflowWarning?.overflow));
+        (this.config.syncMode !== "page_json" &&
+          (Boolean(this.lastOrderPull?.overflowWarning?.overflow) || overflowStickyActive));
 
       let res: OrdersPullResult;
       if (useScheduledCsv) {
@@ -803,9 +1240,9 @@ export class WorkstationAutopilotEngine {
           latestScan.ingestedFiles.some((f) => f.kind === "orders") &&
           latestScan.ingestedFiles.some((f) => f.kind === "refunds");
         if (!hasFreshPaired && !this.riskPaused) {
-          await this.triggerExportAndIngest("aftersales");
+          await this.runExportAndIngestInternal("aftersales");
           if (!this.riskPaused) {
-            await this.triggerExportAndIngest("orders");
+            await this.runExportAndIngestInternal("orders");
           }
           if (this.lastHotFolderScan) {
             latestScan = this.lastHotFolderScan;
@@ -845,6 +1282,16 @@ export class WorkstationAutopilotEngine {
           });
           if (!hadPriorProbe && !this.riskPaused) {
             const seedProbe = await this.egoDriver.runDeltaProbe().catch(() => null);
+            if (seedProbe?.authRedirected) {
+              this.lastDeltaProbe = seedProbe;
+              this.onDeltaProbePersist?.(seedProbe);
+              throw new Error("AUTH_EXPIRED: 订单抓取后轻探针检测到抖店登录已失效");
+            }
+            if (seedProbe?.captchaDetected) {
+              this.lastDeltaProbe = seedProbe;
+              this.onDeltaProbePersist?.(seedProbe);
+              throw new Error("CAPTCHA_REQUIRED: 订单抓取后轻探针检测到抖店安全验证");
+            }
             if (seedProbe?.ok) {
               this.lastDeltaProbe = seedProbe;
               this.onDeltaProbePersist?.(seedProbe);
@@ -875,17 +1322,29 @@ export class WorkstationAutopilotEngine {
             evidenceCopy: [guard.headline, ...guard.bullets].join("\n"),
           });
         }
+        this.notifyHumanAlert(
+          "making_refund",
+          "无限天真 · 制作中紧急退单",
+          `检测到 ${res.highRiskMakingRefunds.length} 笔制作中退单（${res.highRiskMakingRefunds[0]}），已自动冻结待核实`,
+        );
       }
       if (res.overflowWarning?.overflow) {
+        this.lastOverflowAt = this.nowFn();
         this.log(
           "warn",
           `单量接近/超出页面直抓阈值（${res.overflowWarning.utilizationPct}%）：${res.overflowWarning.reason ?? "建议切定时导出 CSV"}`,
+        );
+        this.notifyHumanAlert(
+          "overflow_csv",
+          "无限天真 · 建议切换表格导单",
+          `当前单量已达页面直调阈值 ${res.overflowWarning.utilizationPct}%，请前往总控台切定时导表`,
         );
       }
       // S-12 + B-08: Auto-cancel confirmed refunds whose Doudian courier booking is still `pickup_scheduled`.
       // Skip redundant `admin.overview` when commitDouyinCsv explicitly returned `cancelPickupPendingPackageIds: []` or delta probe short-circuited!
       const pendingCancelIds = res.committedSummary?.cancelPickupPendingPackageIds;
       const shouldQueryPendingCancels =
+        this.config.autoCancelUnpickedRefunds !== false &&
         !res.captureMetrics?.deltaProbeShortCircuited &&
         (pendingCancelIds === undefined || pendingCancelIds.length > 0);
       if (
@@ -903,6 +1362,7 @@ export class WorkstationAutopilotEngine {
             }>;
           }>("admin.overview", {});
           const nowMs = this.nowFn();
+          this.pruneCancelPickupCooldowns(nowMs);
           const pendingFilter = pendingCancelIds ? new Set(pendingCancelIds) : null;
           const allPendingCancels = (ov?.aftersaleCases ?? []).filter(
             (c) =>
@@ -911,6 +1371,7 @@ export class WorkstationAutopilotEngine {
           );
           let skippedCooldownCount = 0;
           for (const item of allPendingCancels) {
+            if (this.abortRequested || this.riskPaused) break;
             const cooldownUntil = this.cancelPickupCooldownUntil.get(item.packageId) ?? 0;
             if (cooldownUntil > nowMs) {
               skippedCooldownCount++;
@@ -918,10 +1379,34 @@ export class WorkstationAutopilotEngine {
             }
             const primaryOrderId = item.externalOrderIds?.[0] ?? "";
             if (!primaryOrderId) continue;
+            try {
+              this.assertEngineWriteAllowed("cancel_pickup");
+            } catch (fwErr) {
+              this.log(
+                "warn",
+                `已按本机库安全红线跳过自动取消抖店未揽收寄件单（${primaryOrderId}）：${fwErr instanceof Error ? fwErr.message : String(fwErr)}`,
+              );
+              break;
+            }
             const cRes = await this.egoDriver.cancelScheduledPickup({
               externalOrderId: primaryOrderId,
               trackingNo: item.trackingNo,
             });
+            const detailRisk = cRes.outcome !== "cancelled" ? classifyRiskOrAuthError(cRes.detail) : null;
+            if (detailRisk) {
+              this.pushException({
+                kind: detailRisk,
+                severity: "critical",
+                title: detailRisk === "auth_expired" ? "抖店或后台登录已失效" : "抖店触发安全验证，自动任务已暂停",
+                detail: cRes.detail || "取消未揽收寄件单时触发登录或安全验证",
+                externalOrderId: primaryOrderId,
+              });
+              this.setRiskPause(
+                detailRisk,
+                cRes.detail || `取消未揽收寄件单 ${primaryOrderId} 触发${detailRisk === "auth_expired" ? "登录失效" : "安全验证"}`,
+              );
+              break;
+            }
             await this.cloud.invoke("admin.confirmDouyinPickupCancelled", {
               packageId: item.packageId,
               outcome: cRes.outcome,
@@ -930,7 +1415,9 @@ export class WorkstationAutopilotEngine {
             if (cRes.outcome === "cancelled" || cRes.outcome === "already_picked_up") {
               this.cancelPickupCooldownUntil.delete(item.packageId);
             } else {
-              this.cancelPickupCooldownUntil.set(item.packageId, this.nowFn() + 30 * 60_000);
+              const updatedNow = this.nowFn();
+              this.pruneCancelPickupCooldowns(updatedNow);
+              this.cancelPickupCooldownUntil.set(item.packageId, updatedNow + 30 * 60_000);
             }
             if (cRes.outcome === "cancelled") {
               this.log("ok", `已自动取消抖店未揽收寄件单 ${primaryOrderId}（包裹 ${item.packageId} 已转织女余货）`);
@@ -950,10 +1437,22 @@ export class WorkstationAutopilotEngine {
             this.log("info", `${skippedCooldownCount} 笔未揽收退单处于 30 分钟冷却期内，本轮跳过重复页面检索（待处理项仍在后台收件箱）`);
           }
         } catch (err) {
-          this.log(
-            "warn",
-            `自动取消未揽收寄件单巡检异常（待处理项仍在后台收件箱）：${err instanceof Error ? err.message : String(err)}`,
-          );
+          const msg = err instanceof Error ? err.message : String(err);
+          const riskKind = classifyRiskOrAuthError(err);
+          if (riskKind) {
+            this.pushException({
+              kind: riskKind,
+              severity: "critical",
+              title: riskKind === "auth_expired" ? "抖店或后台登录已失效" : "抖店触发安全验证，自动任务已暂停",
+              detail: msg,
+            });
+            this.setRiskPause(riskKind, msg);
+          } else {
+            this.log(
+              "warn",
+              `自动取消未揽收寄件单巡检异常（待处理项仍在后台收件箱）：${msg}`,
+            );
+          }
         }
       }
       this.log(
@@ -968,6 +1467,15 @@ export class WorkstationAutopilotEngine {
     if (opts?.pullOnly || !this.config.enableAutoStockCruise || !this.cloud || this.riskPaused) {
       return { orders };
     }
+    const nowMs = this.nowFn();
+    const AUTO_STOCK_CRUISE_MIN_INTERVAL_MS = 60 * 60_000;
+    if (orders.captureMetrics?.deltaProbeShortCircuited) {
+      this.log("info", "订单售后零增量，本轮跳过自动库存巡航（降低抖店商品接口频次防风控）");
+      return { orders };
+    }
+    if (this.lastAutoStockCruiseAt > 0 && nowMs - this.lastAutoStockCruiseAt < AUTO_STOCK_CRUISE_MIN_INTERVAL_MS) {
+      return { orders };
+    }
     const stock = await this.runSafeStockCruise();
     return { orders, stock };
   }
@@ -975,6 +1483,7 @@ export class WorkstationAutopilotEngine {
   /** M3: 基于织女实时产能与免税红线自动刹车，免审校准抖店在架库存。 */
   async runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> {
     return this.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async () => {
+      this.assertEngineWriteAllowed("stock_update");
       if (!this.cloud) throw new Error("未连接云端后台，无法获取安全库存水位");
       const cloudSnap = await this.syncCloudSettings().catch(() => null);
       const horizonDays =
@@ -1063,6 +1572,7 @@ export class WorkstationAutopilotEngine {
 
       const res = await this.adapter.syncProductSafeStocks(targets);
       this.lastStockSync = res;
+      this.lastAutoStockCruiseAt = this.nowFn();
       if (res.readbackMismatches.length > 0) {
         this.pushException({
           kind: "stock_mismatch",
@@ -1080,6 +1590,7 @@ export class WorkstationAutopilotEngine {
   /** M2: 黄金母版克隆建品（默认存草稿 + 3 重读回硬断言 + Tier-3 `.xlsx` 降级）。 */
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
     return this.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async () => {
+      this.assertEngineWriteAllowed("product_clone");
       const res = await this.adapter.createProductFromTemplate(spec);
       if (!res.ok) {
         this.pushException({
@@ -1097,8 +1608,77 @@ export class WorkstationAutopilotEngine {
   }
 
   /** M3 + S-09: 执行 5 重硬锁在线寄件波次（支持 urgentOnly 临期优先 / weaverIds 过滤 / stop() 急停）。 */
-  async executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult> {
+  async executeDispatchWave(
+    opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean },
+  ): Promise<DispatchWaveResult> {
     return this.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async () => {
+      const effectiveMode = opts?.mode ?? this.config.autopilotMode;
+      if (effectiveMode !== "assist_fill" && !opts?.dryRunReset) {
+        this.assertEngineWriteAllowed("dispatch_submit");
+      }
+      if (this.config.autoSkipBadAddress === false && this.cloud) {
+        const queueRes = await this.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>(
+          "admin.listDoudianDispatchQueue",
+          {
+            ...(this.config.doudianShopId ? { doudianShopId: this.config.doudianShopId } : {}),
+            onlyEligibleNow: !opts?.singleWeaverId,
+          },
+        );
+        let candidateGroups = opts?.singleWeaverId
+          ? (queueRes?.groups ?? []).filter((g) => g.weaverId === opts.singleWeaverId)
+          : [...(queueRes?.groups ?? [])];
+        if (Array.isArray(opts?.weaverIds) && opts.weaverIds.length > 0) {
+          const idSet = new Set(opts.weaverIds.map((s) => s.trim()).filter(Boolean));
+          candidateGroups = candidateGroups.filter((g) => idSet.has(g.weaverId));
+        }
+        if (opts?.urgentOnly) {
+          candidateGroups = candidateGroups.filter((g) => isUrgentDispatchGroup(g, this.nowFn()));
+        }
+        const badAddressGroups = candidateGroups.filter(
+          (g) =>
+            Boolean(g.blockedReason) ||
+            g.doudianAddrSyncState !== "synced" ||
+            !String(g.doudianAddressAlias ?? "").trim(),
+        );
+        if (badAddressGroups.length > 0) {
+          const details: NonNullable<DispatchWaveResult["details"]> = badAddressGroups.map((g) => ({
+            weaverId: g.weaverId,
+            weaverNo: g.weaverNo,
+            outcome: "blocked",
+            reason:
+              g.blockedReason === "dirty_addr_changed" || g.doudianAddrSyncState === "dirty_addr_changed"
+                ? "织女改址待同步，已按配置中止本波发件"
+                : !String(g.doudianAddressAlias ?? "").trim()
+                  ? "缺少抖店发件地址别名，已按配置中止本波发件"
+                  : "织女地址尚未同步到抖店，已按配置中止本波发件",
+          }));
+          const summary = details.map((d) => `${d.weaverNo}: ${d.reason}`).join("；");
+          const abortedRes: DispatchWaveResult = {
+            driver: this.config.channelDriver,
+            dispatchedWeavers: 0,
+            capturedWaybills: 0,
+            blockedExceptions: badAddressGroups.length,
+            details,
+          };
+          this.lastDispatch = abortedRes;
+          this.pushException({
+            kind: "dispatch_blocked",
+            severity: "warn",
+            title: `检测到 ${badAddressGroups.length} 位织女地址未就绪，已中止本波发件`,
+            detail: `已关闭「有人地址不对时先发其他人」，本波未发出任何包裹：${summary}`,
+          });
+          this.notifyHumanAlert(
+            "dispatch_blocked",
+            "无限天真 · 发件波次已中止",
+            `检测到 ${badAddressGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`,
+          );
+          this.log(
+            "warn",
+            `已关闭自动跳过异常地址（autoSkipBadAddress=false），检测到 ${badAddressGroups.length} 位织女地址异常，已中止整波发件：${summary}`,
+          );
+          return abortedRes;
+        }
+      }
       const dispatchOpts: WorkstationDispatchWaveOptions = {
         mode: this.config.autopilotMode,
         shouldAbort: () => this.abortRequested,
@@ -1117,6 +1697,11 @@ export class WorkstationAutopilotEngine {
           title: `本波发件有 ${res.blockedExceptions} 位织女被 5 重安全锁拦停`,
           detail: blockedDetail || "请核查退单、地址唯一性或单包运费上限。",
         });
+        this.notifyHumanAlert(
+          "dispatch_blocked",
+          "无限天真 · 发件波次有拦停项",
+          `成功 ${res.dispatchedWeavers} 人，拦截 ${res.blockedExceptions} 人（${blockedDetail.slice(0, 80) || "请在总控台查看"}）`,
+        );
       }
       if (res.awaitingConfirmWeaverId) {
         const hit = (res.details ?? []).find((d) => d.weaverId === res.awaitingConfirmWeaverId);
@@ -1130,11 +1715,6 @@ export class WorkstationAutopilotEngine {
       this.log("ok", `发件波次完成：成功 ${res.dispatchedWeavers} 人，回读运单 ${res.capturedWaybills} 笔，拦截 ${res.blockedExceptions} 项`);
       return res;
     });
-  }
-
-  /** S-09 alias for executeDispatchWave supporting urgentOnly / weaverIds. */
-  runDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult> {
-    return this.executeDispatchWave(opts);
   }
 
   /** M1+M3: 包裹中心揽收/异常与双笔运费账单对账。 */
@@ -1193,17 +1773,19 @@ export class WorkstationAutopilotEngine {
     const nowFn = opts.nowFn ?? Date.now;
     const now = nowFn();
 
-    // Q-08: Only serve cached self-check when cached report is "green" AND no heal/config change occurred!
+    // Q-08 / P1: Serve cached green reports for 5m and yellow reports for 60s when !force && !hasHeals;
+    // never cache red reports so operators can immediately retry after fixing auth/captcha/missing token.
     const hasHeals = Array.isArray(opts.healedNotes) && opts.healedNotes.length > 0;
-    if (
-      mode === "light" &&
-      !opts.force &&
-      !hasHeals &&
-      this.lastSelfCheck &&
-      this.lastSelfCheck.status === "green" &&
-      now - this.lastSelfCheck.checkedAt < LIGHT_SELF_CHECK_COOLDOWN_MS
-    ) {
-      return { ...this.lastSelfCheck, fromCache: true };
+    if (mode === "light" && !opts.force && !hasHeals && this.lastSelfCheck) {
+      const cacheTtlMs =
+        this.lastSelfCheck.status === "green"
+          ? LIGHT_SELF_CHECK_COOLDOWN_MS
+          : this.lastSelfCheck.status === "yellow"
+            ? LIGHT_SELF_CHECK_YELLOW_COOLDOWN_MS
+            : 0;
+      if (cacheTtlMs > 0 && now - this.lastSelfCheck.checkedAt < cacheTtlMs) {
+        return { ...this.lastSelfCheck, fromCache: true };
+      }
     }
 
     return this.runExclusive(
@@ -1239,6 +1821,17 @@ export class WorkstationAutopilotEngine {
           nowFn,
         });
         this.lastSelfCheck = report;
+        for (const item of report.items) {
+          if (item.status !== "fail" || item.layer === "L1") continue;
+          const riskKind = classifyRiskOrAuthError(`${item.summary} ${item.detail ?? ""}`);
+          if (riskKind) {
+            this.setRiskPause(
+              riskKind,
+              item.detail ? `${item.summary}（${item.detail}）` : item.summary,
+            );
+            break;
+          }
+        }
         this.log(
           report.status === "green" ? "ok" : report.status === "yellow" ? "warn" : "error",
           `寄件自检完成（${mode === "full" ? "全量 L1-L4" : "轻量 L1-L3"}）：${report.summaryText}（${report.durationMs}ms）`,

@@ -14,21 +14,22 @@ export const FORBIDDEN_TITLE_WORDS = [
 ];
 
 export const NAV_TABS = [
-  { key: "inbox", lbl: "拍板", group: "每日接单与异常处理", desc: "超时审照、改址熔断、漏斗 1-5 步与工资核销", primary: true, hideXs: false },
-  { key: "cs", lbl: "客服", group: "每日接单与异常处理", desc: "织女语音工单、微信客服与飞鸽草稿联动", primary: true, hideXs: false },
-  { key: "csv", lbl: "导单 CSV", group: "每日接单与异常处理", desc: "助手离线 4 跳兜底（订单/退单/包裹中心/运费账单）", primary: true, hideXs: true },
-  { sep: true },
-  { key: "media", lbl: "媒体色库", group: "物料色库与产品上新", desc: "质检标准图、针法视频与 12 色毛线库", primary: false },
-  { key: "product", lbl: "产品图解", group: "物料色库与产品上新", desc: "多部件图解、单圈短视频、线损校验与无利润专款", primary: true, hideXs: true },
-  { sep: true },
-  { key: "funnel_cfg", lbl: "筛选招募", group: "招募筛选与人员管理", desc: "暗标题库、大区开关、分位线与等候池开闸", primary: false },
-  { key: "people", lbl: "人员", group: "招募筛选与人员管理", desc: "500 地址池、改址重同步、织女治理与审核员", primary: false },
-  { sep: true },
-  { key: "finance", lbl: "财税毛线", group: "财税发毛线与复盘", desc: "毛线发货、工资退票核销、退货重售与丢件理赔", primary: false },
-  { key: "analytics", lbl: "经营复盘", group: "财税发毛线与复盘", desc: "单款毛利返工、余货台账与不可变审计日志", primary: false },
-  { sep: true },
-  { key: "settings", lbl: "系统配置", group: "系统与合规配置", desc: "设备配对、通道切换、排产熔断、袋码与多主体", primary: false },
+  { key: "inbox", lbl: "待处理", group: "待处理", desc: "需要人工点按钮处理的事项与自动运行状态", primary: true, hideXs: false },
+  { key: "product", lbl: "产品管理", group: "产品管理", desc: "新建商品、改图解圈数、毛线断色与上架", primary: true, hideXs: false },
+  { key: "settings", lbl: "设置", group: "设置", desc: "自动规则、织女与袋码、账单报表、本机与表格、更多设置", primary: true, hideXs: false },
+  { key: "cs", lbl: "买家客服", group: "待处理", desc: "买家咨询与退单跟进", primary: false, parentGroup: "inbox" },
+  { key: "media", lbl: "毛线色库", group: "产品管理", desc: "12 色毛线断色管理", primary: false, parentGroup: "product" },
+  { key: "people", lbl: "织女与袋码", group: "设置", desc: "织女开关、信用与袋码补寄", primary: false, parentGroup: "settings", settingsSection: "weaver" },
+  { key: "funnel_cfg", lbl: "新人考题", group: "设置", desc: "招募开关与新人试钩考题", primary: false, parentGroup: "settings", settingsSection: "weaver" },
+  { key: "finance", lbl: "账单与报表", group: "设置", desc: "收入概览、配线表与发薪表", primary: false, parentGroup: "settings", settingsSection: "money" },
+  { key: "analytics", lbl: "经营复盘", group: "设置", desc: "款式表现与操作记录", primary: false, parentGroup: "settings", settingsSection: "money" },
+  { key: "csv", lbl: "导入表格", group: "设置", desc: "手动导入订单、物流与运费表格", primary: false, parentGroup: "settings", settingsSection: "device" },
 ];
+
+export function getParentNavKey(tab) {
+  const item = NAV_TABS.find((t) => !t.sep && t.key === tab);
+  return item?.parentGroup || tab;
+}
 
 export const STITCH_VIDEOS = [
   { id: "vid_magic_ring", title: "环形起针防松脱（12秒）" },
@@ -43,14 +44,14 @@ export const YARN_SWATCH_HEX = {
   "YARN-WHITE-01": "#F7F5EE",
   "YARN-PINK-02": "#F4C2C7",
   "YARN-CREAM-03": "#F6DF98",
-  "YARN-SKY-04": "#BDD8EC",
-  "YARN-MINT-05": "#B9DFC7",
-  "YARN-RED-06": "#C83B32",
-  "YARN-COCOA-07": "#8E664C",
-  "YARN-OAT-08": "#D9CCB8",
-  "YARN-LAV-09": "#D1C1E5",
-  "YARN-NAVY-10": "#2D3D61",
-  "YARN-GRAY-11": "#C5CBD4",
+  "YARN-TAN-04": "#D2B48C",
+  "YARN-RED-05": "#C83B32",
+  "YARN-YELLOW-06": "#F5D76E",
+  "YARN-GREEN-07": "#B9DFC7",
+  "YARN-BLUE-08": "#BDD8EC",
+  "YARN-PURPLE-09": "#D1C1E5",
+  "YARN-GRAY-10": "#C5CBD4",
+  "YARN-BROWN-11": "#8E664C",
   "YARN-BLACK-12": "#23262B",
 };
 
@@ -69,7 +70,7 @@ export function escHtml(s) {
 }
 
 export function isSafeImageHref(url) {
-  return /^(https?:\/\/|\/)/.test(String(url ?? "").trim());
+  return /^(https?:\/\/|\/(?!\/))/.test(String(url ?? "").trim());
 }
 
 export function errMsg(err) {
@@ -262,7 +263,7 @@ export function pushPairingCodeToExtension(pairingCode, timeoutMs = 2000) {
   });
 }
 
-function defaultProdDraft() {
+export function defaultProdDraft() {
   return {
     title: "原创手工钩织毛线小挂件包包挂饰",
     skuCode: "TZ-MOMO-01",
@@ -311,18 +312,18 @@ export const STATE = {
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY),
   authEpoch: 0,
   adminUser: "",
-  bootstrapping: true,
   tab: "inbox",
   busy: false,
 
   // Workstation WebSocket live state
   wsOnline: false,
   wsSnapshot: null,
+  wsRiskIncidents: [],
+  wsRiskIncidentsLoading: false,
   selfCheckRunning: false,
   selfCheckReport: null,
   selfCheckError: "",
   autoSelfCheckTriggered: false,
-  userCollapsedRight: null,
   showWeaverRows: false,
   mode: "confirm", // assist | confirm | full
 
@@ -353,13 +354,22 @@ export const STATE = {
   tasks: [],
   resolvedToday: [],
   selectedId: "",
-  checkedIds: new Set(),
-  collapsedGroups: new Set(),
+  inboxFilter: "all",
+  manualMenuOpen: false,
+  lastUndo: null,
   rejectChips: new Set(),
-  compareRefInline: false,
-  kitTrackingNo: "",
-  kitTrackError: "",
+  kitTrackingById: {},
+  kitTrackErrorById: {},
   pickupChoices: new Map(),
+
+  // Spotlight search & drawers
+  spotlightQuery: "",
+  spotlightLookupCard: null,
+  activeDrawerWeaverId: "",
+  settingsSection: "auto", // auto | weaver | money | device | more
+  prodNameError: "",
+  prodDraftSavedAt: 0,
+  prodDraftRestored: false,
 
   // CS desk state
   csViewMode: "tickets",
@@ -371,7 +381,6 @@ export const STATE = {
 
   // Product studio state
   activeProdKey: "",
-  prodAnchor: "sec_basic",
   previewRole: "weaver",
   prod: defaultProdDraft(),
   vidPickTarget: null,
@@ -415,7 +424,6 @@ export const STATE = {
 
   // Offline ship modal state
   offlineShipWeaverId: "",
-  offlineShipTrackNo: "",
 
   // Settings transient state
   newDeviceType: "win11_helper",
@@ -424,7 +432,6 @@ export const STATE = {
   bagBindWeaver: "",
   bagBindQty: 50,
   showLegalEditor: false,
-  showQuizEditor: false,
   showAllLowBagQueue: false,
 
   // Lightbox state
@@ -450,6 +457,8 @@ export function syncAdminUserFromToken() {
 }
 
 export function resetSensitiveAdminState() {
+  lastSyncedCredentialKey = "";
+  pendingVisibilitySync = false;
   STATE.adminToken = "";
   STATE.adminUser = "";
   STATE.overview = null;
@@ -476,10 +485,9 @@ export function resetSensitiveAdminState() {
   STATE.tasks = [];
   STATE.resolvedToday = [];
   STATE.selectedId = "";
-  STATE.checkedIds.clear();
   STATE.rejectChips.clear();
-  STATE.kitTrackingNo = "";
-  STATE.kitTrackError = "";
+  STATE.kitTrackingById = {};
+  STATE.kitTrackErrorById = {};
   STATE.pickupChoices.clear();
   STATE.csSelectedId = "";
   STATE.csDraft = "";
@@ -502,6 +510,8 @@ export function resetSensitiveAdminState() {
   STATE.safeStock.pushedSummary = "";
   STATE.issuedDeviceBanner = null;
   STATE.lastDeletePreflight = null;
+  STATE.wsRiskIncidents = [];
+  STATE.wsRiskIncidentsLoading = false;
   STATE.logs = [];
 }
 
@@ -634,38 +644,83 @@ export async function callWorkstation(route, body, reqOpts = {}) {
   return json.data;
 }
 
-export async function syncCredentialsToWorkstation() {
-  if (!STATE.wsOnline || !isAdminAuthed()) return;
+let lastSyncedCredentialKey = "";
+let pendingVisibilitySync = false;
+let visibilityListenerBound = false;
+
+function ensureVisibilitySyncListener() {
+  if (visibilityListenerBound || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  visibilityListenerBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && pendingVisibilitySync && STATE.wsOnline && isAdminAuthed()) {
+      pendingVisibilitySync = false;
+      void syncCredentialsToWorkstation();
+    }
+  });
+}
+
+export async function syncCredentialsToWorkstation(force = false) {
+  if (!STATE.wsOnline || !isAdminAuthed()) return false;
+  const isForce = force === true || Boolean(force?.force);
+  const credKey = `${STATE.endpointUrl}|${STATE.adminToken}`;
+  if (!isForce && credKey === lastSyncedCredentialKey) return false;
+  pendingVisibilitySync = false;
   try {
     await callWorkstation("/api/workstation/config", {
       cloudEndpointUrl: STATE.endpointUrl,
       cloudAdminToken: STATE.adminToken,
     });
+    lastSyncedCredentialKey = credKey;
     STATE.wsSyncWarning = "";
+    return true;
   } catch (err) {
     STATE.wsSyncWarning = errMsg(err);
     console.warn("[admin] syncCredentialsToWorkstation failed:", STATE.wsSyncWarning);
+    return false;
   }
 }
 
+const WS_BACKOFF_STEPS_MS = [4000, 8000, 15000];
 let wsConn = null;
 let wsReconnectTimer = null;
+let wsReconnectStep = 0;
 
-export function connectWorkstationWs(onUpdate) {
+export function connectWorkstationWs(onUpdate, opts = {}) {
   if (typeof WebSocket === "undefined") return { started: false, reason: "unsupported" };
-  if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
+  if (opts?.forceReconnect) {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    wsReconnectStep = 0;
+    if (wsConn) {
+      const prev = wsConn;
+      wsConn = null;
+      STATE.wsOnline = false;
+      try { prev.close(); } catch {}
+    }
+  } else if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
     return { started: true, reason: wsConn.readyState === WebSocket.OPEN ? "already_open" : "connecting" };
   }
   try {
     const ws = new WebSocket(buildWorkstationWsUrl());
     wsConn = ws;
     ws.addEventListener("open", () => {
+      if (wsConn !== ws) return;
+      wsReconnectStep = 0;
       STATE.wsOnline = true;
       addLog("本机电脑助手 WebSocket 已连接在线");
-      syncCredentialsToWorkstation();
+      if (typeof document !== "undefined" && document.hidden === true) {
+        pendingVisibilitySync = true;
+        ensureVisibilitySyncListener();
+      } else {
+        pendingVisibilitySync = false;
+        void syncCredentialsToWorkstation();
+      }
       onUpdate?.();
     });
     ws.addEventListener("message", (ev) => {
+      if (wsConn !== ws) return;
       try {
         const msg = JSON.parse(String(ev.data || "{}"));
         if (msg.type === "workstation_state" && msg.data) {
@@ -680,7 +735,8 @@ export function connectWorkstationWs(onUpdate) {
       } catch {}
     });
     ws.addEventListener("close", () => {
-      if (wsConn === ws) wsConn = null;
+      if (wsConn !== ws) return;
+      wsConn = null;
       const wasOnline = STATE.wsOnline;
       STATE.wsOnline = false;
       if (wasOnline) {
@@ -688,10 +744,13 @@ export function connectWorkstationWs(onUpdate) {
         onUpdate?.();
       }
       if (!wsReconnectTimer) {
+        const baseMs = WS_BACKOFF_STEPS_MS[Math.min(wsReconnectStep, WS_BACKOFF_STEPS_MS.length - 1)];
+        wsReconnectStep = Math.min(wsReconnectStep + 1, WS_BACKOFF_STEPS_MS.length - 1);
+        const jitterMs = baseMs + Math.floor(Math.random() * Math.round(baseMs * 0.25));
         wsReconnectTimer = setTimeout(() => {
           wsReconnectTimer = null;
           connectWorkstationWs(onUpdate);
-        }, 4000);
+        }, jitterMs);
       }
     });
     ws.addEventListener("error", () => {
@@ -725,7 +784,6 @@ export async function bootstrapEndpoint() {
       storageSet(ENDPOINT_SESSION_KEY, STATE.endpointUrl);
     }
     syncAdminUserFromToken();
-    STATE.bootstrapping = false;
     return;
   }
   const sameOriginApi = `${location.origin}/wxtz-api`;
@@ -766,7 +824,6 @@ export async function bootstrapEndpoint() {
   if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) {
     await refreshLoopbackWorkstationToken(true);
   }
-  STATE.bootstrapping = false;
 }
 
 function collectReviewPhotoObjects(r) {
@@ -805,13 +862,23 @@ export function buildInboxTasksFromOverview(ov) {
       c.courierPhone || "",
       c.stationPhone ? `网点 ${c.stationPhone}` : "",
     ].filter(Boolean).join(" · ");
+    const pkgStatusLabel = {
+      pending_dispatch: "待排单",
+      offered: "待织女接单",
+      making: "制作中",
+      photo_review: "待审核照片",
+      ready_to_ship: "待发货",
+      shipped: "已发货",
+      signed: "已签收",
+      manual_hold: "待人工改派",
+    }[c.status] || c.status;
     const stateSpec = {
       pending_review: {
         urgency: "高 · 待审退单冻结",
         badgeClass: "b-warn",
         kicker: "待审冻结",
-        title: `待审售后 ${extTxt} · ${c.skuSummary || c.packageId}`,
-        sub: `包裹当前 ${c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
+        title: `待审售后 ${extTxt} · ${c.skuSummary || "订单包裹"}`,
+        sub: `当前${pkgStatusLabel}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
         addrLabel: "无敏飞鸽挽留/进度举证话术",
         addrSmartText: c.safeProofText || `订单 ${extTxt} 正在手工制作中`,
         primaryLabel: "确认已退单（按阶段止损）",
@@ -875,11 +942,11 @@ export function buildInboxTasksFromOverview(ov) {
       cat: "urgent",
       urgency: "高 · 小程序退款",
       badgeClass: "b-err",
-      kicker: "小程序退款",
-      title: `退款申请 ${rf._id} · ¥${fenToYuan(rf.amountFen || 0)}`,
-      sub: `订单 ${rf.orderId} · 包裹 ${rf.packageId} · 触发原因：${rf.trigger} · ${rf.reason || "买家发起退款申请"}`,
-      primaryLabel: "同意退款并执行打款",
-      secondaryLabel: "驳回退款申请",
+      kicker: "退款申请",
+      title: `买家申请退款 · ¥${fenToYuan(rf.amountFen || 0)}`,
+      sub: `${rf.reason || "买家发起退款申请"}`,
+      primaryLabel: "同意退款",
+      secondaryLabel: "驳回退款",
       batchable: false,
       done: false,
       doneText: "",
@@ -888,21 +955,24 @@ export function buildInboxTasksFromOverview(ov) {
   }
 
   for (const r of ov.escalatedReviews || []) {
-    const skuText = [r.skuCode, r.skuName].filter(Boolean).join(" · ") || r.targetId || r._id;
+    const isTrial = String(r._id || "").includes("trial") || String(r.scene || "").includes("trial") || String(r.targetId || "").startsWith("funnel_");
+    const weaverName = r.weaverName || r.weaverNo || "";
+    const skuText = [r.skuName || r.skuCode].filter(Boolean).join(" · ") || (isTrial ? "新人试钩照片" : "成品照片");
+    const photos = collectReviewPhotoObjects(r);
     tasks.push({
       id: `rev:${r._id}`,
       kind: "review",
       cat: "urgent",
-      urgency: "高 · 2h 超时审照",
+      urgency: "高 · 超时审照",
       badgeClass: "b-err",
-      kicker: "2h 超时审照秒审",
-      title: `审照单 ${r._id} · ${skuText}`,
-      sub: `包裹 ${r.packageId || r.targetId || r._id} · 放行后进入织女封袋/待发流转。`,
-      reviewContext: `单人终判机制（requiredVotes = 1）：审照单 ${r._id} 超时升运营秒审${r.duplicateFlag ? " · ⚠️ 疑似重复图" : ""}`,
-      photos: collectReviewPhotoObjects(r),
-      rejectChips: ["尺寸超差", "五官歪斜", "瘪塌露棉", "收口线头", "脏污杂色", "直绣字母有误"],
+      kicker: "看照片",
+      title: weaverName ? `${weaverName} · ${skuText}` : `${skuText} · 待审核`,
+      sub: `正面 + 侧面 ${photos.length || 2} 张实拍${r.duplicateFlag ? " · 疑似重复照" : ""}`,
+      reviewContext: `单人终判${r.duplicateFlag ? " · 疑似重复图" : ""}`,
+      photos,
+      rejectChips: ["太松", "偏小", "歪了", "有线头", "脏了"],
       hasRetakeBtn: true,
-      primaryLabel: "合格放行（入待发队列）",
+      primaryLabel: "通过",
       secondaryLabel: "退回重钩",
       batchable: false,
       done: false,
@@ -915,22 +985,21 @@ export function buildInboxTasksFromOverview(ov) {
     if (w.doudianAddrSyncState === "cold_evicted") continue;
     const isDirty = w.doudianAddrSyncState === "dirty_addr_changed";
     const missingSendAddr = !w.address;
+    const who = w.realName || w.doudianAddressAlias || w.weaverNo || "织女";
     tasks.push({
       id: `addr:${w.userId}`,
       kind: "address_sync",
       cat: isDirty ? "urgent" : "funnel",
-      urgency: isDirty ? "高 · 改址熔断" : "第 5 步 · 抖店录址",
+      urgency: isDirty ? "高 · 改址" : "待录地址",
       badgeClass: isDirty ? "b-err" : "b-warn",
-      kicker: isDirty ? "改址重同步" : "地址库同步",
-      title: `${w.doudianAddressAlias || w.weaverNo || w.userId}（${w.doudianAddrSyncState}）`,
-      sub: isDirty
-        ? "织女修改发件地址后已熔断抖店派单。更新抖店地址库后重标 synced 恢复接单。"
-        : "新签约抖店池织女待录入抖店 D1 地址库，复制下方智能地址串录入保存后点确认启用。",
-      addrLabel: missingSendAddr ? "抖店地址别名（缺家庭发件地址）" : "抖店智能地址串（一键复制粘贴到抖店地址库）",
+      kicker: "改地址",
+      title: isDirty ? `${who}换了收货地址，抖店里还没改` : `${who}还没录进抖店地址库`,
+      sub: w.smartFillLine || "在抖店地址库保存后点确认，系统会自动接着发",
+      addrLabel: missingSendAddr ? "地址备注" : "智能地址",
       addrSmartText: w.smartFillLine || w.doudianAddressAlias || w.weaverNo || w.userId,
       missingSendAddr,
-      primaryLabel: "确认抖店已同步 synced",
-      secondaryLabel: "冷降级腾位",
+      primaryLabel: "确认已填好",
+      secondaryLabel: "暂不启用",
       batchable: false,
       done: false,
       doneText: "",
@@ -943,13 +1012,13 @@ export function buildInboxTasksFromOverview(ov) {
       id: `hold:${p._id}`,
       kind: "manual_hold",
       cat: "urgent",
-      urgency: "中 · 停滞换人",
+      urgency: "中 · 换人制作",
       badgeClass: "b-warn",
-      kicker: "包裹改派",
-      title: `包裹 ${p._id} · 人工挂起待改派`,
-      sub: `共 ${(p.orderIds || []).length || 1} 笔订单 · 一键重放回公共派单池改派给空闲织女。`,
-      primaryLabel: "一键改派空闲织女",
-      secondaryLabel: "暂缓跳过",
+      kicker: "换人做",
+      title: `包裹需要改派给其他织女（${(p.orderIds || []).length || 1} 笔订单）`,
+      sub: "点击后重新放回排单池，自动分给空闲织女",
+      primaryLabel: "改派其他人",
+      secondaryLabel: "稍后处理",
       batchable: true,
       done: false,
       doneText: "",
@@ -958,15 +1027,16 @@ export function buildInboxTasksFromOverview(ov) {
   }
 
   const stageMeta = {
-    apply_entry: { step: "第 1 步 · 旧作初筛", kicker: "漏斗 1 · 旧作初筛", primary: "旧作通过 → 下发试钩图解", secondary: "稍后处理" },
-    trial_make: { step: "第 2 步 · 试钩审照", kicker: "漏斗 2 · 试钩审照", primary: "试钩通过 → 发平台寄样地址", secondary: "稍后处理" },
-    sample_inspect: { step: "第 3 步 · 实物终验", kicker: "漏斗 3 · 实物终验", primary: "实物合格，按所选属性发零押金签约", secondary: "终验不通过" },
-    wait_capacity: { step: "等候池 · 放行签约", kicker: "供需等候池", primary: "开闸放行 → 待签约", secondary: "稍后处理" },
-    pending_contract: { step: "待签约 · 正式开通", kicker: "正式开通织女", primary: "确认正式开通织女", secondary: "稍后处理" },
+    apply_entry: { step: "旧作初筛", kicker: "新人审核", primary: "通过，发试钩图解", secondary: "稍后处理" },
+    trial_make: { step: "试钩审照", kicker: "新人审核", primary: "通过，发寄样地址", secondary: "稍后处理" },
+    sample_inspect: { step: "实物验收", kicker: "新人验收", primary: "实物合格，发签约", secondary: "不通过" },
+    wait_capacity: { step: "等候放行", kicker: "新人排队", primary: "放行签约", secondary: "稍后处理" },
+    pending_contract: { step: "待开通", kicker: "新人开通", primary: "确认开通", secondary: "稍后处理" },
   };
   for (const f of ov.funnelCandidates || []) {
     const m = stageMeta[f.stage] || stageMeta.pending_contract;
     const savedPickup = STATE.pickupChoices.get(f.userId) || (f.sampleShippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup");
+    const who = f.realName || f.nickname || f.weaverNo || "新织女";
     tasks.push({
       id: `funnel:${f.userId}:${f.stage}`,
       kind: "funnel",
@@ -974,8 +1044,8 @@ export function buildInboxTasksFromOverview(ov) {
       urgency: m.step,
       badgeClass: "b-brand",
       kicker: m.kicker,
-      title: `候选织女 ${f.userId}（阶段 ${f.stage}）`,
-      sub: `${f.sampleTrackingNo ? `实物样件单号 ${f.sampleTrackingNo} · ` : ""}池位 ${f.silentPool || "priority"} · 零押金考核流转。`,
+      title: `新人 ${who} · ${m.step}`,
+      sub: f.sampleTrackingNo ? `寄样快递单号 ${f.sampleTrackingNo}` : "点击确认后自动进入下一步",
       ...(f.stage === "sample_inspect" ? { pickupChoice: savedPickup } : {}),
       primaryLabel: m.primary,
       secondaryLabel: m.secondary,
@@ -987,20 +1057,20 @@ export function buildInboxTasksFromOverview(ov) {
   }
 
   for (const k of ov.pendingStarterKits || []) {
-    const who = [k.weaverNo || k.userId, k.realName && k.realName !== k.weaverNo ? k.realName : ""].filter(Boolean).join(" · ");
+    const who = [k.realName, k.weaverNo].filter(Boolean).join(" · ") || "新织女";
     tasks.push({
       id: `kit:${k.userId}`,
       kind: "starter_kit",
       cat: "funnel",
-      urgency: "第 4 步 · 寄新手包",
+      urgency: "寄开工包",
       badgeClass: "b-brand",
-      kicker: "寄开工套装",
-      title: `已签约新织女 ${who} · 待寄袋码与开工套装`,
-      sub: "复制下方收件地址寄出开工套装与专属袋码，填好快递单号后标记寄出，织女端立即同步在途物流。",
-      addrLabel: "新手包收件地址（织女家庭发件址）",
-      addrSmartText: k.smartAddr || "该织女暂未登记收件地址，请先联系确认",
+      kicker: "寄新手包",
+      title: `${who} · 待寄袋码与新手包`,
+      sub: k.smartAddr || "复制地址寄出后，填入快递单号点确认",
+      addrLabel: "收件地址",
+      addrSmartText: k.smartAddr || "",
       inputDefault: "",
-      primaryLabel: "录入单号并标记寄出",
+      primaryLabel: "确认已寄出",
       secondaryLabel: "稍后处理",
       batchable: false,
       done: false,
@@ -1015,19 +1085,63 @@ export function buildInboxTasksFromOverview(ov) {
       id: `payout:${bid}`,
       kind: "payout",
       cat: "finance",
-      urgency: "周期 · 工资核销",
+      urgency: "发工资",
       badgeClass: "b-warn",
-      kicker: "14 天工资核销",
-      title: `批次 ${bid} · ¥${fenToYuan(b.totalAmountFen || 0)}（${b.payeeCount || 0} 位织女）待核销`,
-      sub: "对公网银汇出后打开核销弹窗确认落账，支持勾选单人退票（failedWeaverIds）部分核销。",
+      kicker: "发工资",
+      title: `工资已算好，${b.payeeCount || 0} 人共 ¥${fenToYuan(b.totalAmountFen || 0)}`,
+      sub: "网银汇款完成后点确认入账，有退票可单人勾选剔除",
       requiresHardConfirm: true,
       batchId: bid,
-      primaryLabel: "打开核销与退票剔除弹窗",
-      secondaryLabel: "重下打款 CSV",
+      primaryLabel: "核销并入账",
+      secondaryLabel: "下载打款表",
       batchable: false,
       done: false,
       doneText: "",
       raw: b,
+    });
+  }
+
+  for (const tk of ov.openTickets || []) {
+    const content = String(tk.content || tk.title || "");
+    const isOrderOrAftersaleAlert = tk.type === "after_sale" || tk.type === "order_issue" || /包裹异常|退单预警|超时/.test(content);
+    if (!isOrderOrAftersaleAlert) continue;
+    tasks.push({
+      id: `tkt:${tk._id}`,
+      kind: "ticket_alert",
+      cat: "urgent",
+      urgency: tk.type === "after_sale" ? "高 · 售后预警" : "中 · 快递异常",
+      badgeClass: tk.type === "after_sale" ? "b-err" : "b-warn",
+      kicker: tk.type === "after_sale" ? "售后跟进" : "快递异常预警",
+      title: content.slice(0, 68) || `异常工单 ${tk._id}`,
+      sub: content.length > 68 ? content : "来自抖店包裹/售后自动巡检预警，联系处理后可直接标记办结。",
+      primaryLabel: "标记已处理",
+      secondaryLabel: "去客服页查看详情",
+      batchable: false,
+      done: false,
+      doneText: "",
+      raw: tk,
+    });
+  }
+
+  for (const pkg of ov.inTransitPackages || []) {
+    const pid = pkg.packageId || pkg._id || "";
+    if (!pid) continue;
+    const ext = pkg.externalOrderIds?.[0] || pkg.externalOrderId || pkg.orderId || pkg.packageId || "";
+    tasks.push({
+      id: `sign:${pid}`,
+      kind: "manual_sign",
+      cat: "finance",
+      urgency: "跟进 · 在途签收",
+      badgeClass: "b-muted",
+      kicker: "在途包裹签收",
+      title: `在途包裹 ${pkg.trackingNo || ext || pid}`,
+      sub: `订单 ${ext || pid} · 如物流已实际签收但抖店未回传，可直接点确认签收解冻织女工价。`,
+      primaryLabel: "确认已签收（解冻工价）",
+      secondaryLabel: "稍后再看",
+      batchable: false,
+      done: false,
+      doneText: "",
+      raw: pkg,
     });
   }
 
@@ -1067,7 +1181,7 @@ export async function loadCatalogStudio() {
   const assets = await callAdmin("admin.listCatalogStudioAssets", {});
   if (epoch !== STATE.authEpoch || !isAdminAuthed()) return null;
   STATE.studioAssets = assets || { patterns: [], styles: [], products: [], yarns: [] };
-  if (!STATE.activeProdKey && STATE.studioAssets.styles.length > 0) {
+  if (!STATE.activeProdKey && !STATE.prodDraftRestored && STATE.studioAssets.styles.length > 0) {
     loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
   }
   return assets;
@@ -1103,6 +1217,7 @@ export function loadStyleIntoStudio(skuCode) {
       ? Math.max(0, Number(customSku.priceFen) - Number(prod.priceFen))
       : 1000;
   STATE.activeProdKey = skuCode;
+  STATE.prodDraftRestored = false;
   STATE.prod = {
     title: prod?.title || st.name || skuCode,
     skuCode: st._id,
@@ -1175,6 +1290,30 @@ export async function loadTickets() {
   }
 }
 
+export async function loadWorkstationRiskIncidents(limit = 15) {
+  if (!STATE.wsOnline) {
+    STATE.wsRiskIncidents = [];
+    STATE.wsRiskIncidentsLoading = false;
+    return [];
+  }
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 15)));
+  STATE.wsRiskIncidentsLoading = true;
+  try {
+    const data = await callWorkstation(`/api/workstation/risk-incidents?limit=${safeLimit}`);
+    if (!STATE.wsOnline) {
+      STATE.wsRiskIncidents = [];
+      return [];
+    }
+    const incidents = Array.isArray(data?.incidents) ? data.incidents : [];
+    STATE.wsRiskIncidents = incidents;
+    return incidents;
+  } catch {
+    return STATE.wsRiskIncidents;
+  } finally {
+    STATE.wsRiskIncidentsLoading = false;
+  }
+}
+
 export async function runWorkstationSelfCheckApi({ mode = "light", force = false } = {}) {
   if (!STATE.wsOnline) throw new Error("本机电脑助手未连接，请先启动 npm run workstation");
   STATE.selfCheckRunning = true;
@@ -1221,20 +1360,35 @@ export async function loadTabData(tab) {
   if (!isAdminAuthed()) return;
   const ensureOverview = STATE.overview ? Promise.resolve() : refreshOverview();
   const ensureHealth = STATE.health ? Promise.resolve() : loadSystemHealth();
-  if (tab === "inbox" || tab === "csv" || tab === "finance") {
-    await Promise.all([refreshOverview(), STATE.settings ? Promise.resolve() : loadSettings(), ensureHealth]);
+  if (tab === "inbox") {
+    await Promise.all([refreshOverview(), STATE.settings ? Promise.resolve() : loadSettings(), ensureHealth, STATE.tickets.length ? Promise.resolve() : loadTickets().catch(() => {})]);
   } else if (tab === "cs") {
     await Promise.all([loadTickets(), ensureOverview]);
   } else if (tab === "product" || tab === "media") {
     await Promise.all([loadCatalogStudio(), ensureOverview]);
   } else if (tab === "people") {
-    await Promise.all([loadWeaversAndReviewers(), ensureOverview]);
+    STATE.settingsSection = "weaver";
+    await Promise.all([loadWeaversAndReviewers(), STATE.settings ? Promise.resolve() : loadSettings(), ensureOverview]);
   } else if (tab === "funnel_cfg") {
-    await Promise.all([loadRecruitState(), ensureOverview]);
-  } else if (tab === "analytics") {
-    await Promise.all([loadAnalytics(), ensureOverview, STATE.settings ? Promise.resolve() : loadSettings()]);
+    STATE.settingsSection = "weaver";
+    await Promise.all([loadRecruitState(), loadWeaversAndReviewers(), ensureOverview]);
+  } else if (tab === "finance" || tab === "analytics") {
+    STATE.settingsSection = "money";
+    await Promise.all([refreshOverview(), loadAnalytics(), STATE.settings ? Promise.resolve() : loadSettings()]);
+  } else if (tab === "csv") {
+    STATE.settingsSection = "device";
+    await Promise.all([refreshOverview(), STATE.settings ? Promise.resolve() : loadSettings(), ensureHealth]);
   } else if (tab === "settings") {
-    await Promise.all([loadSettings(), loadSystemHealth(), ensureOverview]);
+    const sec = STATE.settingsSection || "auto";
+    const extra =
+      sec === "weaver"
+        ? [loadWeaversAndReviewers(), loadRecruitState()]
+        : sec === "money"
+          ? [loadAnalytics()]
+          : sec === "device" && STATE.wsOnline
+            ? [loadWorkstationRiskIncidents()]
+            : [];
+    await Promise.all([loadSettings(), loadSystemHealth(), ensureOverview, ...extra]);
   }
 }
 

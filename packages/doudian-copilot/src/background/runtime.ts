@@ -728,15 +728,43 @@ export async function handleAuthErrorIfDetected(err: unknown): Promise<boolean> 
   return true;
 }
 
+export const ALARM_DAILY_RECOVER_THROTTLE_MS = 5 * 60_000;
+export const DAILY_TASK_MAX_FAILED_ATTEMPTS = 3;
+export const DAILY_TASK_RETRY_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000] as const;
+
 export function decideScheduledDailyTask(input: {
   nowMs: number;
   settings: Pick<CopilotSettings, "reconcileTimeCst" | "dispatchTimeCst">;
-  daily: Pick<DailyProgressRecord, "dateKey" | "reconcileDateKey" | "dispatchAttemptedDateKey" | "parcelsAt" | "shippedAt">;
+  daily: Pick<
+    DailyProgressRecord,
+    | "dateKey"
+    | "reconcileDateKey"
+    | "dispatchAttemptedDateKey"
+    | "parcelsAt"
+    | "shippedAt"
+    | "reconcileFailureCount"
+    | "reconcileNextRetryAt"
+    | "dispatchFailureCount"
+    | "dispatchNextRetryAt"
+  >;
 }): "reconcile" | "dispatch" | null {
   const today = getCstDateKey(input.nowMs);
   const hm = formatCstHm(input.nowMs);
-  if (hm >= input.settings.reconcileTimeCst && input.daily.reconcileDateKey !== today && !input.daily.parcelsAt) return "reconcile";
-  if (hm >= input.settings.dispatchTimeCst && input.daily.dispatchAttemptedDateKey !== today && !input.daily.shippedAt) return "dispatch";
+  const sameDay = input.daily.dateKey === today;
+  const reconcileBlocked =
+    sameDay &&
+    ((input.daily.reconcileFailureCount ?? 0) >= DAILY_TASK_MAX_FAILED_ATTEMPTS ||
+      (typeof input.daily.reconcileNextRetryAt === "number" && input.nowMs < input.daily.reconcileNextRetryAt));
+  if (hm >= input.settings.reconcileTimeCst && input.daily.reconcileDateKey !== today && !input.daily.parcelsAt && !reconcileBlocked) {
+    return "reconcile";
+  }
+  const dispatchBlocked =
+    sameDay &&
+    ((input.daily.dispatchFailureCount ?? 0) >= DAILY_TASK_MAX_FAILED_ATTEMPTS ||
+      (typeof input.daily.dispatchNextRetryAt === "number" && input.nowMs < input.daily.dispatchNextRetryAt));
+  if (hm >= input.settings.dispatchTimeCst && input.daily.dispatchAttemptedDateKey !== today && !input.daily.shippedAt && !dispatchBlocked) {
+    return "dispatch";
+  }
   return null;
 }
 
@@ -780,11 +808,27 @@ export async function handleAlarmEvent(
   nowMs: number = Date.now(),
 ): Promise<{ executed: "order_sync" | "reconcile" | "dispatch" | "skipped" }> {
   await expireStaleAwaitingConfirmIfNeeded(nowMs);
-  if (liveState.phase === "paused_auth_expired" || liveState.phase === "paused_captcha") {
-    await tryAutoRecoverPausedState(undefined, { force: true, triggerSync: false });
-  }
   let settings = await loadSettings();
-  if (!settings.autopilotEnabled || liveState.running || shouldBlockAlarmForPhase(liveState.phase)) {
+  if (!settings.autopilotEnabled) {
+    return { executed: "skipped" };
+  }
+  if (liveState.phase === "paused_auth_expired" || liveState.phase === "paused_captcha") {
+    const lastProbe = typeof liveState.lastAlarmRecoverProbeAt === "number" ? liveState.lastAlarmRecoverProbeAt : 0;
+    const shouldProbe =
+      alarm.name !== ALARM_DAILY_CLOCK ||
+      lastProbe === 0 ||
+      nowMs < lastProbe ||
+      nowMs - lastProbe >= ALARM_DAILY_RECOVER_THROTTLE_MS;
+    if (shouldProbe) {
+      if (alarm.name === ALARM_DAILY_CLOCK) {
+        liveState.lastAlarmRecoverProbeAt = nowMs;
+        await persistAutopilotState();
+      }
+      await tryAutoRecoverPausedState(undefined, { force: true, triggerSync: false });
+      settings = await loadSettings();
+    }
+  }
+  if (liveState.running || shouldBlockAlarmForPhase(liveState.phase)) {
     return { executed: "skipped" };
   }
   if (!settings.adminToken) {
@@ -815,19 +859,34 @@ export async function handleAlarmEvent(
     return { executed: "order_sync" };
   }
   if (alarm.name === ALARM_DAILY_CLOCK) {
-    const task = decideScheduledDailyTask({ nowMs, settings, daily: await loadDailyProgress(nowMs) });
+    const daily = await loadDailyProgress(nowMs);
+    const task = decideScheduledDailyTask({ nowMs, settings, daily });
     const todayKey = getCstDateKey(nowMs);
     if (task === "reconcile") {
       const run = await runSafely("早盘自动收尾异常", () => handlers.runAutoReconcile(true));
       if (isCompletedWithoutInterrupt(run)) {
-        await saveDailyProgress({ reconcileDateKey: todayKey }, nowMs);
+        await saveDailyProgress({ reconcileDateKey: todayKey, reconcileFailureCount: 0, reconcileNextRetryAt: undefined }, nowMs);
+      } else if (!isPausedPhase(liveState.phase)) {
+        const nextCount = (daily.reconcileFailureCount ?? 0) + 1;
+        const backoffMs = DAILY_TASK_RETRY_BACKOFF_MS[Math.min(nextCount - 1, DAILY_TASK_RETRY_BACKOFF_MS.length - 1)]!;
+        await saveDailyProgress({ reconcileFailureCount: nextCount, reconcileNextRetryAt: nowMs + backoffMs }, nowMs);
+        if (nextCount >= DAILY_TASK_MAX_FAILED_ATTEMPTS) {
+          await appendLog("warn", "L0", `早盘自动收尾今日已连续失败 ${nextCount} 次，暂停今日自动重试`);
+        }
       }
       return { executed: "reconcile" };
     }
     if (task === "dispatch") {
       const run = await runSafely("定时自动发件异常", handlers.runDispatchWave);
       if (isCompletedWithoutInterrupt(run)) {
-        await saveDailyProgress({ dispatchAttemptedDateKey: todayKey }, nowMs);
+        await saveDailyProgress({ dispatchAttemptedDateKey: todayKey, dispatchFailureCount: 0, dispatchNextRetryAt: undefined }, nowMs);
+      } else if (!isPausedPhase(liveState.phase)) {
+        const nextCount = (daily.dispatchFailureCount ?? 0) + 1;
+        const backoffMs = DAILY_TASK_RETRY_BACKOFF_MS[Math.min(nextCount - 1, DAILY_TASK_RETRY_BACKOFF_MS.length - 1)]!;
+        await saveDailyProgress({ dispatchFailureCount: nextCount, dispatchNextRetryAt: nowMs + backoffMs }, nowMs);
+        if (nextCount >= DAILY_TASK_MAX_FAILED_ATTEMPTS) {
+          await appendLog("warn", "L0", `定时自动发件今日已连续失败 ${nextCount} 次，暂停今日自动重试`);
+        }
       }
       return { executed: "dispatch" };
     }

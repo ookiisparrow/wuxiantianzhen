@@ -147,5 +147,13 @@ export function persistLocatorOverride(
   current.writers[section] ??= {};
   current.writers[section]![fieldKey] = selector;
   fs.mkdirSync(path.dirname(overridePath), { recursive: true });
-  fs.writeFileSync(overridePath, JSON.stringify(current, null, 2), "utf8");
+  const tmpPath = `${overridePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(current, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, overridePath);
+    try { fs.chmodSync(overridePath, 0o600); } catch {}
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
 }

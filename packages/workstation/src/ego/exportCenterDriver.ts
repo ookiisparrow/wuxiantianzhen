@@ -1,5 +1,5 @@
 import type { DoudianExportReportKind } from "@wxtz/shared";
-import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk } from "./riskGuard.ts";
+import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
 
 export interface ExportVerifyGateClassification {
   blocked: boolean;
@@ -96,6 +96,7 @@ export function buildExportTriggerScriptSnippet(params: {
   startSec: number;
   endSec: number;
   saveDir: string;
+  inPageRateOpts?: InPageRiskFetchOptions;
 }): string {
   const reportKind = params.reportKind;
   const startSec = Math.max(0, Math.floor(params.startSec));
@@ -104,7 +105,7 @@ export function buildExportTriggerScriptSnippet(params: {
   const exportPageUrl = EXPORT_PAGE_URLS[reportKind];
 
   return `(async () => {
-  ${buildInPageRiskFetchSnippet()}
+  ${buildInPageRiskFetchSnippet(params.inPageRateOpts)}
   const REPORT_KIND = ${JSON.stringify(reportKind)};
   const START_SEC = ${startSec};
   const END_SEC = ${endSec};

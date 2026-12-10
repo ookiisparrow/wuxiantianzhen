@@ -59,7 +59,7 @@ export const DEFAULT_COPILOT_SETTINGS: CopilotSettings = {
   primaryCarrier: "韵达快递",
   fallbackCarrier: "中通快递",
   maxFreightFen: 600,
-  autopilotEnabled: true,
+  autopilotEnabled: false,
   autopilotMode: "full_auto",
   orderSyncIntervalMin: 3,
   enableAutoStockCap: true,
@@ -83,6 +83,10 @@ export interface DailyProgressRecord {
   dateKey: string;
   reconcileDateKey?: string;
   dispatchAttemptedDateKey?: string;
+  reconcileFailureCount?: number;
+  reconcileNextRetryAt?: number;
+  dispatchFailureCount?: number;
+  dispatchNextRetryAt?: number;
   ordersSyncedAt?: number;
   ordersSyncedCount: number;
   ordersSummary?: string;
@@ -176,6 +180,7 @@ export interface AutopilotRunState {
   recentLogs: AutopilotLogEntry[];
   liveRefundedOrderIds: string[];
   lastRefundCheckAt?: number;
+  lastAlarmRecoverProbeAt?: number;
 }
 
 export interface DoudianDispatchGroupItem {

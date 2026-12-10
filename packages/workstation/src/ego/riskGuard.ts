@@ -146,22 +146,170 @@ export function classifyDoudianApiRisk(input: DoudianApiRiskInput): DoudianApiRi
   return { kind: "ok" };
 }
 
+export interface InPageRiskFetchOptions {
+  maxPer10s?: number;
+  maxPer60s?: number;
+  maxHeavyGoodsPer60s?: number;
+  heavyPathPrefixes?: readonly string[];
+}
+
+const DEFAULT_IN_PAGE_HEAVY_PREFIXES = [
+  "/product/tproduct/previewOnline",
+  "/product/tproduct/updateStock",
+  "/product/tproduct/create",
+] as const;
+
 /**
  * Returns a self-contained in-page JS helper defining `safeFetchJson(url, init, timeoutMs = 15000)`.
  *
  * Key invariants proven from Doudian bundles:
  * - Always calls `window.fetch(String(url), init)` with a string URL (never `new Request(...)`) so `TTGCaptcha` `Ts`
  *   and `bdms` inject `verifyFp`/`fp`/`msToken`/`a_bogus` and `secsdk.csrf` injects `x-secsdk-csrf-token` on POST.
+ * - Enforces a persistent in-page sliding-window rate limiter (`window.__wxtzRateLimiter`) across 10s, 60s, and
+ *   heavy-goods 60s windows before calling `window.fetch`, aborting wait immediately if VerifyCenter activates.
+ * - Records every fetch into a 60-entry sanitized flight recorder (`window.__wxtzFlightLog`) and attaches
+ *   `pageUrl`, `triggerPath`, and `flightLog` whenever `captchaDetected` or `authRedirected` triggers.
  * - Polls `window.__vc_is_render__ || isCaptchaDomVisible()` every 100ms while `fetch()` is pending so if
  *   `TTGCaptcha` suspends the Promise while rendering a slider, we detect it in <150ms and return immediately
  *   WITHOUT aborting or navigating, leaving the modal intact on screen for the human operator.
  */
-export function buildInPageRiskFetchSnippet(): string {
+export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): string {
+  const maxPer10s =
+    typeof opts.maxPer10s === "number" && Number.isFinite(opts.maxPer10s) && opts.maxPer10s > 0
+      ? Math.floor(opts.maxPer10s)
+      : 6;
+  const maxPer60s =
+    typeof opts.maxPer60s === "number" && Number.isFinite(opts.maxPer60s) && opts.maxPer60s > 0
+      ? Math.floor(opts.maxPer60s)
+      : 25;
+  const maxHeavyGoodsPer60s =
+    typeof opts.maxHeavyGoodsPer60s === "number" && Number.isFinite(opts.maxHeavyGoodsPer60s) && opts.maxHeavyGoodsPer60s > 0
+      ? Math.floor(opts.maxHeavyGoodsPer60s)
+      : 4;
+  const heavyPrefixes = opts.heavyPathPrefixes ?? DEFAULT_IN_PAGE_HEAVY_PREFIXES;
+
   return `
 const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter']";
 const AUTH_CODE_SET = new Set(["10005", "10008", "401", "80200", "80302"]);
 const AUTH_CODE_RE = /^6\\d{4}0901$/;
 const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
+const WXTZ_RATE_CFG = {
+  maxPer10s: ${maxPer10s},
+  maxPer60s: ${maxPer60s},
+  maxHeavyGoodsPer60s: ${maxHeavyGoodsPer60s},
+  heavyPathPrefixes: ${JSON.stringify([...heavyPrefixes])},
+};
+const SENSITIVE_QUERY_KEY_SET = new Set([
+  "__token", "mstoken", "verifyfp", "fp", "cookie", "token", "authorization",
+  "passcode", "phone", "mobile", "address", "receiver", "secret", "a_bogus",
+  "x-bogus", "x_bogus", "access_token", "refresh_token", "admintoken",
+  "search_receiver", "receiver_address",
+]);
+
+function sanitizeFlightUrl(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const base = typeof location !== "undefined" && location.origin && location.origin !== "null"
+      ? location.origin
+      : "https://fxg.jinritemai.com";
+    const u = new URL(raw, base);
+    const kept = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      const lk = String(k || "").trim().toLowerCase();
+      if (
+        SENSITIVE_QUERY_KEY_SET.has(lk) ||
+        /(?:^|_|-)(?:token|secret|cookie|passcode|phone|mobile|address|receiver|bogus|verifyfp|authorization)(?:$|_|-)/.test(lk)
+      ) {
+        continue;
+      }
+      const cleanV = String(v || "")
+        .replace(/\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]{4,})?\\b/g, "[REDACTED_JWT]")
+        .replace(/(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)/g, "$1****$2");
+      kept.push(encodeURIComponent(k) + "=" + encodeURIComponent(cleanV));
+    }
+    return kept.length > 0 ? u.pathname + "?" + kept.join("&") : u.pathname;
+  } catch {
+    return raw.split("?", 1)[0] || "";
+  }
+}
+
+function isHeavyGoodsPathInPage(rawUrl) {
+  try {
+    const base = typeof location !== "undefined" && location.origin && location.origin !== "null"
+      ? location.origin
+      : "https://fxg.jinritemai.com";
+    const p = new URL(String(rawUrl || ""), base).pathname;
+    return WXTZ_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
+  } catch {
+    const s = String(rawUrl || "");
+    return WXTZ_RATE_CFG.heavyPathPrefixes.some((pref) => s.includes(pref));
+  }
+}
+
+function getWxtzFlightLog() {
+  if (!Array.isArray(window.__wxtzFlightLog)) {
+    window.__wxtzFlightLog = [];
+  }
+  return window.__wxtzFlightLog;
+}
+
+function pushWxtzFlightRecord(rec) {
+  try {
+    const log = getWxtzFlightLog();
+    log.push(rec);
+    if (log.length > 60) {
+      log.splice(0, log.length - 60);
+    }
+  } catch {}
+}
+
+function getWxtzRateLimiterState() {
+  if (!window.__wxtzRateLimiter || typeof window.__wxtzRateLimiter !== "object") {
+    window.__wxtzRateLimiter = { timestamps: [], heavyTimestamps: [] };
+  }
+  if (!Array.isArray(window.__wxtzRateLimiter.timestamps)) window.__wxtzRateLimiter.timestamps = [];
+  if (!Array.isArray(window.__wxtzRateLimiter.heavyTimestamps)) window.__wxtzRateLimiter.heavyTimestamps = [];
+  return window.__wxtzRateLimiter;
+}
+
+async function acquireInPageRateSlot(rawUrl) {
+  const st = getWxtzRateLimiterState();
+  const isHeavy = isHeavyGoodsPathInPage(rawUrl);
+  for (let guard = 0; guard < 1200; guard++) {
+    if (isVerifyCenterActive()) {
+      return { abortedByCaptcha: true };
+    }
+    const now = Date.now();
+    st.timestamps = st.timestamps.filter((t) => t > now - 60000 && t <= now);
+    st.heavyTimestamps = st.heavyTimestamps.filter((t) => t > now - 60000 && t <= now);
+
+    let waitMs = 0;
+    const in10s = st.timestamps.filter((t) => t > now - 10000);
+    if (in10s.length >= WXTZ_RATE_CFG.maxPer10s) {
+      const oldest = in10s[in10s.length - WXTZ_RATE_CFG.maxPer10s];
+      waitMs = Math.max(waitMs, Math.max(1, oldest + 10000 - now));
+    }
+    if (st.timestamps.length >= WXTZ_RATE_CFG.maxPer60s) {
+      const oldest = st.timestamps[st.timestamps.length - WXTZ_RATE_CFG.maxPer60s];
+      waitMs = Math.max(waitMs, Math.max(1, oldest + 60000 - now));
+    }
+    if (isHeavy && st.heavyTimestamps.length >= WXTZ_RATE_CFG.maxHeavyGoodsPer60s) {
+      const oldest = st.heavyTimestamps[st.heavyTimestamps.length - WXTZ_RATE_CFG.maxHeavyGoodsPer60s];
+      waitMs = Math.max(waitMs, Math.max(1, oldest + 60000 - now));
+    }
+    if (waitMs <= 0) {
+      st.timestamps.push(now);
+      if (isHeavy) st.heavyTimestamps.push(now);
+      return { abortedByCaptcha: false };
+    }
+    await new Promise((r) => setTimeout(r, Math.min(waitMs, 250)));
+  }
+  const now = Date.now();
+  st.timestamps.push(now);
+  if (isHeavy) st.heavyTimestamps.push(now);
+  return { abortedByCaptcha: false };
+}
 
 function isCaptchaDomVisible() {
   try {
@@ -307,18 +455,62 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       reqUrl = withDoudianToken(reqUrl, initialToken);
     }
   }
+  const reqMethod = String((init && typeof init === "object" && init.method) || "GET").toUpperCase();
+  const safeReqPath = sanitizeFlightUrl(reqUrl);
+  let reqStartedAt = Date.now();
+
+  const finalizeResult = (resObj) => {
+    const r = resObj || {
+      ok: false,
+      status: 0,
+      body: null,
+      captchaDetected: isVerifyCenterActive(),
+      authRedirected: false,
+      reason: "unknown",
+    };
+    let bizCode = "";
+    try {
+      if (r.body && typeof r.body === "object" && !Array.isArray(r.body)) {
+        const rawCode = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;
+        if (rawCode !== undefined && rawCode !== null && String(rawCode).trim()) {
+          bizCode = String(rawCode).trim();
+        }
+      }
+    } catch {}
+    const riskKind = r.captchaDetected ? "captcha" : r.authRedirected ? "auth_expired" : "ok";
+    pushWxtzFlightRecord({
+      ts: Date.now(),
+      method: reqMethod,
+      path: safeReqPath,
+      status: Number(r.status || 0),
+      durationMs: Math.max(0, Date.now() - reqStartedAt),
+      ...(bizCode ? { bizCode } : {}),
+      riskKind,
+      ...(r.verifyType ? { verifyType: String(r.verifyType) } : {}),
+    });
+    if (r.captchaDetected || r.authRedirected) {
+      return {
+        ...r,
+        pageUrl: sanitizeFlightUrl(String(location.href || "")),
+        triggerPath: safeReqPath,
+        flightLog: getWxtzFlightLog().slice(-60),
+      };
+    }
+    return r;
+  };
+
   if (/\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) {
-    return {
+    return finalizeResult({
       ok: false,
       status: 0,
       body: null,
       captchaDetected: false,
       authRedirected: true,
       reason: "auth_login_page",
-    };
+    });
   }
   if (isVerifyCenterActive()) {
-    return {
+    return finalizeResult({
       ok: false,
       status: 0,
       body: null,
@@ -326,8 +518,22 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       authRedirected: false,
       reason: "vc_is_render_preflight",
       verifyType: "captcha",
-    };
+    });
   }
+
+  const rateSlot = await acquireInPageRateSlot(reqUrl);
+  if (rateSlot.abortedByCaptcha) {
+    return finalizeResult({
+      ok: false,
+      status: 0,
+      body: null,
+      captchaDetected: true,
+      authRedirected: false,
+      reason: "vc_is_render_during_rate_wait",
+      verifyType: "captcha",
+    });
+  }
+  reqStartedAt = Date.now();
 
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const fetchInit = {
@@ -471,22 +677,58 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       const codeStr = rawCode === undefined || rawCode === null ? "" : String(rawCode).trim();
       if (!_csrfRetried && (codeStr === "10010" || CSRF_REFRESH_RE.test(codeStr))) {
         try {
-          const refResp = await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", { credentials: "include" });
-          const refJson = await refResp.json().catch(() => null);
-          const freshToken = String(refJson?.data?.token || "").trim();
-          if (freshToken) {
-            try {
-              if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") {
-                window.__INITIAL_USER_INFO__ = { data: { token: freshToken } };
-              } else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") {
-                window.__INITIAL_USER_INFO__.data = { token: freshToken };
-              } else {
-                window.__INITIAL_USER_INFO__.data.token = freshToken;
+          if (isVerifyCenterActive()) {
+            return {
+              ok: false,
+              status: resp.status,
+              body,
+              captchaDetected: true,
+              authRedirected: false,
+              reason: "vc_is_render_before_csrf_refresh",
+              verifyType: "captcha",
+            };
+          }
+          if (!window.__wxtzCsrfRefreshInFlight) {
+            window.__wxtzCsrfRefreshInFlight = (async () => {
+              try {
+                const refResp = await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", { credentials: "include" });
+                const refJson = await refResp.json().catch(() => null);
+                const tok = String(refJson?.data?.token || "").trim();
+                if (tok) {
+                  try {
+                    if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") {
+                      window.__INITIAL_USER_INFO__ = { data: { token: tok } };
+                    } else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") {
+                      window.__INITIAL_USER_INFO__.data = { token: tok };
+                    } else {
+                      window.__INITIAL_USER_INFO__.data.token = tok;
+                    }
+                  } catch {}
+                }
+                return tok;
+              } catch {
+                return "";
+              } finally {
+                window.__wxtzCsrfRefreshInFlight = null;
               }
-            } catch {}
+            })();
+          }
+          const freshToken = await window.__wxtzCsrfRefreshInFlight;
+          if (isVerifyCenterActive()) {
+            return {
+              ok: false,
+              status: resp.status,
+              body,
+              captchaDetected: true,
+              authRedirected: false,
+              reason: "vc_is_render_after_csrf_refresh",
+              verifyType: "captcha",
+            };
+          }
+          if (freshToken) {
             const nextUrl = withDoudianToken(reqUrl, freshToken);
             const nextInit = replaceTokenInInit(init, freshToken);
-            return await safeFetchJson(nextUrl, nextInit, timeoutMs, true);
+            return { __alreadyFinalized: true, result: await safeFetchJson(nextUrl, nextInit, timeoutMs, true) };
           }
         } catch {}
       }
@@ -526,14 +768,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
 
   const winner = await Promise.race([fetchPromise, sentinelPromise]);
   cleanup();
-  return winner || {
-    ok: false,
-    status: 0,
-    body: null,
-    captchaDetected: isVerifyCenterActive(),
-    authRedirected: false,
-    reason: "unknown",
-  };
+  if (winner && winner.__alreadyFinalized) {
+    return winner.result;
+  }
+  return finalizeResult(winner);
 }
 `;
 }

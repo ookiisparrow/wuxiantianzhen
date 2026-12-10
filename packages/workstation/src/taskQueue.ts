@@ -76,7 +76,9 @@ export function classifyTaskError(err: unknown): "auth" | "captcha" | "busy" | "
   if (/(?:AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED|\bHTTP[_ ]401\b|登录已失效|登录已过期|未登录|令牌已过期)/i.test(msg)) {
     return "auth";
   }
-  if (/CAPTCHA_REQUIRED|滑块|安全验证/i.test(msg)) return "captcha";
+  if (/(?:CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b)/i.test(msg)) {
+    return "captcha";
+  }
   return "transient";
 }
 
@@ -189,16 +191,22 @@ export class WorkstationTaskQueue {
     }
     const p = this.opts.queuePath;
     if (p) {
+      let tmp: string | undefined;
       try {
         fs.mkdirSync(path.dirname(p), { recursive: true });
-        const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
+        tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
         fs.writeFileSync(tmp, JSON.stringify({ breakerState: this.breakerState, tasks: this.tasks }, null, 2), {
           encoding: "utf8",
           mode: 0o600,
         });
         fs.renameSync(tmp, p);
+        tmp = undefined;
         try { fs.chmodSync(p, 0o600); } catch {}
-      } catch {}
+      } catch {
+        if (tmp) {
+          try { fs.unlinkSync(tmp); } catch {}
+        }
+      }
     }
     try {
       this.opts.onChange?.(this.getSnapshot());

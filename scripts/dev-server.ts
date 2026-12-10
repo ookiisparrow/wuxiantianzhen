@@ -3,7 +3,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFile, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   collectLanIps,
@@ -245,13 +245,23 @@ function createDevPorts() {
 let db = new InMemoryDb();
 let ports = createDevPorts();
 let adminToken = "";
+let adminTokenExpMs = 0;
+let adminTokenCacheKey = "";
 let timeOffsetMs = 0;
 let persistChain: Promise<Record<string, number>> = Promise.resolve({});
 
 const clock = (): number => Date.now() + timeOffsetMs;
 
-function signCurrentAdminToken(): string {
-  adminToken = signAdminJwt({ sub: "usr_admin_local", role: "admin", exp: clock() + 30 * DAY_MS }, JWT_SECRET);
+function signCurrentAdminToken(force = false): string {
+  const nowMs = clock();
+  const cacheKey = `${JWT_SECRET}|${ADMIN_PASSCODE ?? ""}`;
+  if (!force && adminToken && adminTokenCacheKey === cacheKey && adminTokenExpMs - nowMs > DAY_MS) {
+    return adminToken;
+  }
+  const expMs = nowMs + 30 * DAY_MS;
+  adminToken = signAdminJwt({ sub: "usr_admin_local", role: "admin", exp: expMs }, JWT_SECRET);
+  adminTokenExpMs = expMs;
+  adminTokenCacheKey = cacheKey;
   return adminToken;
 }
 
@@ -626,6 +636,50 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "需要有效的管理员 Bearer JWT 才能获取工作站令牌" });
     }
     return sendJson(res, 200, { ok: true, token: readLocalWorkstationToken() });
+  }
+
+  if (req.method === "POST" && p === "/__dev/restart-workstation") {
+    if (!isLoopback(req.socket?.remoteAddress)) {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "仅允许本机回环重启本机助手" });
+    }
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (originHeader && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(originHeader)) {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "仅允许本机同源重启本机助手" });
+    }
+    const fetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
+    if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "禁止跨站重启本机助手" });
+    }
+    const bearer = readBearerToken(req.headers);
+    try {
+      await requireAdminSession(
+        {
+          db,
+          ports,
+          adminToken: bearer,
+          adminJwtSecret: JWT_SECRET,
+          adminPasscode: ADMIN_PASSCODE,
+          invocationSource: "http_gateway",
+        },
+        clock(),
+      );
+    } catch {
+      return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "需要有效的本地管理员凭证才能重启助手" });
+    }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [path.join(REPO_ROOT, "scripts", "manage-daemons.mjs"), "restart", "workstation"],
+          { cwd: REPO_ROOT, timeout: 25_000 },
+          (err) => (err ? reject(err) : resolve()),
+        );
+      });
+      return sendJson(res, 200, { ok: true, message: "本机助手已重启在线" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return sendJson(res, 500, { ok: false, message: `重启本机助手失败：${msg.slice(0, 180)}` });
+    }
   }
 
   if (req.method === "GET" && p === "/__dev/bootstrap") {

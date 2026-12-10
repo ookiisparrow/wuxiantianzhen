@@ -4,6 +4,7 @@ import type { DoudianDeltaProbeSnapshot, DoudianExportReportKind } from "@wxtz/s
 import type { WorkstationConfig } from "./autopilotEngine.ts";
 
 export const MAX_PROCESSED_CSV_HASHES = 500;
+export const MAX_LEARNED_PRODUCT_IDS = 500;
 
 const EXPORT_REPORT_KINDS: readonly DoudianExportReportKind[] = [
   "orders",
@@ -18,18 +19,28 @@ export interface SyncCursorsState {
   shippingBillWatermarkSec?: number;
 }
 
+export interface PersistedRiskPauseState {
+  kind: "captcha" | "auth_expired";
+  reason: string;
+  pausedAt: number;
+  exportPageUrl?: string;
+  incidentId?: string;
+}
+
 export interface PersistedWorkstationState {
   config?: Partial<WorkstationConfig>;
   learnedProductIdBySku?: Record<string, string>;
   workstationToken?: string;
   dailySchedule?: {
     lastReconcileDateKey?: string;
+    lastMorningDispatchDateKey?: string;
     lastDispatchDateKey?: string;
   };
   syncCursors?: SyncCursorsState;
   processedCsvHashes?: Record<string, number>;
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
   exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+  riskPaused?: PersistedRiskPauseState;
   updatedAt?: number;
 }
 
@@ -137,6 +148,51 @@ function sanitizeExportCooldownUntil(raw: unknown): Partial<Record<DoudianExport
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeLearnedProductIds(
+  raw: unknown,
+  maxEntries: number = MAX_LEARNED_PRODUCT_IDS,
+): Record<string, string> | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const limit = Number.isFinite(maxEntries) && maxEntries > 0 ? Math.floor(maxEntries) : MAX_LEARNED_PRODUCT_IDS;
+  const entries: Array<[string, string]> = [];
+  for (const [k, v] of Object.entries(raw)) {
+    const sku = String(k ?? "").trim().toUpperCase();
+    const pid = String(v ?? "").trim();
+    if (sku && pid) entries.push([sku, pid]);
+  }
+  if (entries.length === 0) return undefined;
+  const kept = entries.length > limit ? entries.slice(-limit) : entries;
+  const out: Record<string, string> = {};
+  for (const [sku, pid] of kept) {
+    out[sku] = pid;
+  }
+  return out;
+}
+
+function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const kind = raw.kind;
+  if (kind !== "captcha" && kind !== "auth_expired") return undefined;
+  const reason = typeof raw.reason === "string" ? raw.reason.trim().slice(0, 500) : "";
+  const pausedAt = sanitizePositiveInt(raw.pausedAt);
+  if (!reason || pausedAt === undefined) return undefined;
+  const exportPageUrl =
+    typeof raw.exportPageUrl === "string" && raw.exportPageUrl.trim() && raw.exportPageUrl.trim().length <= 1024
+      ? raw.exportPageUrl.trim()
+      : undefined;
+  const incidentId =
+    typeof raw.incidentId === "string" && raw.incidentId.trim() && raw.incidentId.trim().length <= 128
+      ? raw.incidentId.trim()
+      : undefined;
+  return {
+    kind,
+    reason,
+    pausedAt,
+    ...(exportPageUrl ? { exportPageUrl } : {}),
+    ...(incidentId ? { incidentId } : {}),
+  };
+}
+
 export function loadWorkstationState(statePath?: string | null): PersistedWorkstationState {
   if (!statePath) return {};
   try {
@@ -146,14 +202,7 @@ export function loadWorkstationState(statePath?: string | null): PersistedWorkst
     if (!isPlainRecord(parsed)) return {};
     const obj = parsed;
     const config = isPlainRecord(obj.config) ? (obj.config as Partial<WorkstationConfig>) : undefined;
-    const learned: Record<string, string> = {};
-    if (isPlainRecord(obj.learnedProductIdBySku)) {
-      for (const [k, v] of Object.entries(obj.learnedProductIdBySku)) {
-        const sku = String(k ?? "").trim().toUpperCase();
-        const pid = String(v ?? "").trim();
-        if (sku && pid) learned[sku] = pid;
-      }
-    }
+    const learnedProductIdBySku = sanitizeLearnedProductIds(obj.learnedProductIdBySku);
     const workstationToken =
       typeof obj.workstationToken === "string" && obj.workstationToken.trim()
         ? obj.workstationToken.trim()
@@ -163,6 +212,9 @@ export function loadWorkstationState(statePath?: string | null): PersistedWorkst
       ? {
           ...(typeof rawSched.lastReconcileDateKey === "string" && rawSched.lastReconcileDateKey.trim()
             ? { lastReconcileDateKey: rawSched.lastReconcileDateKey.trim() }
+            : {}),
+          ...(typeof rawSched.lastMorningDispatchDateKey === "string" && rawSched.lastMorningDispatchDateKey.trim()
+            ? { lastMorningDispatchDateKey: rawSched.lastMorningDispatchDateKey.trim() }
             : {}),
           ...(typeof rawSched.lastDispatchDateKey === "string" && rawSched.lastDispatchDateKey.trim()
             ? { lastDispatchDateKey: rawSched.lastDispatchDateKey.trim() }
@@ -186,16 +238,18 @@ export function loadWorkstationState(statePath?: string | null): PersistedWorkst
     const processedCsvHashes = sanitizeProcessedCsvHashes(obj.processedCsvHashes);
     const lastDeltaProbe = sanitizeDeltaProbeSnapshot(obj.lastDeltaProbe);
     const exportCooldownUntil = sanitizeExportCooldownUntil(obj.exportCooldownUntil);
+    const riskPaused = sanitizeRiskPaused(obj.riskPaused);
 
     return {
       ...(config ? { config } : {}),
-      ...(Object.keys(learned).length > 0 ? { learnedProductIdBySku: learned } : {}),
+      ...(learnedProductIdBySku ? { learnedProductIdBySku } : {}),
       ...(workstationToken ? { workstationToken } : {}),
       ...(dailySchedule && Object.keys(dailySchedule).length > 0 ? { dailySchedule } : {}),
       ...(syncCursors && Object.keys(syncCursors).length > 0 ? { syncCursors } : {}),
       ...(processedCsvHashes ? { processedCsvHashes } : {}),
       ...(lastDeltaProbe ? { lastDeltaProbe } : {}),
       ...(exportCooldownUntil ? { exportCooldownUntil } : {}),
+      ...(riskPaused ? { riskPaused } : {}),
       ...(typeof obj.updatedAt === "number" ? { updatedAt: obj.updatedAt } : {}),
     };
   } catch {
@@ -205,27 +259,35 @@ export function loadWorkstationState(statePath?: string | null): PersistedWorkst
 
 export function saveWorkstationState(statePath: string | null | undefined, state: PersistedWorkstationState): void {
   if (!statePath) return;
+  let tmpPath: string | undefined;
   try {
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
-    const tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+    tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+    const learnedProductIdBySku = sanitizeLearnedProductIds(state.learnedProductIdBySku);
     const processedCsvHashes = sanitizeProcessedCsvHashes(state.processedCsvHashes);
     const lastDeltaProbe = sanitizeDeltaProbeSnapshot(state.lastDeltaProbe);
     const exportCooldownUntil = sanitizeExportCooldownUntil(state.exportCooldownUntil);
+    const riskPaused = sanitizeRiskPaused(state.riskPaused);
     const payload: PersistedWorkstationState = {
       ...(state.config ? { config: state.config } : {}),
-      ...(state.learnedProductIdBySku ? { learnedProductIdBySku: state.learnedProductIdBySku } : {}),
+      ...(learnedProductIdBySku ? { learnedProductIdBySku } : {}),
       ...(state.workstationToken ? { workstationToken: state.workstationToken } : {}),
       ...(state.dailySchedule ? { dailySchedule: state.dailySchedule } : {}),
       ...(state.syncCursors ? { syncCursors: state.syncCursors } : {}),
       ...(processedCsvHashes ? { processedCsvHashes } : {}),
       ...(lastDeltaProbe ? { lastDeltaProbe } : {}),
       ...(exportCooldownUntil ? { exportCooldownUntil } : {}),
+      ...(riskPaused ? { riskPaused } : {}),
       updatedAt: Date.now(),
     };
     fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmpPath, statePath);
+    tmpPath = undefined;
     try { fs.chmodSync(statePath, 0o600); } catch {}
   } catch {
+    if (tmpPath) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
     // Non-fatal persistence failure; runtime state stays active in memory
   }
 }
@@ -253,13 +315,18 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
 
 export function saveDispatchCheckpoints(walPath: string | null | undefined, entries: readonly DispatchWeaverCheckpoint[]): void {
   if (!walPath) return;
+  let tmpPath: string | undefined;
   try {
     fs.mkdirSync(path.dirname(walPath), { recursive: true });
-    const tmpPath = `${walPath}.${process.pid}.${Date.now()}.tmp`;
+    tmpPath = `${walPath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(entries, null, 2), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmpPath, walPath);
+    tmpPath = undefined;
     try { fs.chmodSync(walPath, 0o600); } catch {}
   } catch (err) {
+    if (tmpPath) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
     console.warn("[workstation] saveDispatchCheckpoints failed:", err instanceof Error ? err.message : String(err));
   }
 }

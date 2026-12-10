@@ -1574,24 +1574,27 @@ export const routes: RouteMap = {
     const certified = requireBoolean(p.certified, "certified");
     const docId = styleEnrollmentId(skuCode, weaverId);
     const legacyId = `enr_${weaverId}_${skuCode}`;
-    const [existing, legacy] = await Promise.all([
-      ctx.db.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, docId),
-      ctx.db.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, legacyId),
-    ]);
-    const nextDoc: StyleEnrollmentDoc = {
-      _id: docId,
-      skuCode,
-      weaverId,
-      creatorUserId: existing?.creatorUserId ?? legacy?.creatorUserId ?? adm.sub,
-      status: certified ? "certified" : "revoked",
-      certifiedBy: adm.sub,
-      certifiedAt: now,
-      createdAt: existing?.createdAt ?? legacy?.createdAt ?? now,
-    };
-    await ctx.db.put(COLLECTIONS.STYLE_ENROLLMENTS, nextDoc);
-    if (legacy && legacy.status !== "revoked") {
-      await ctx.db.put(COLLECTIONS.STYLE_ENROLLMENTS, { ...legacy, status: "revoked", certifiedBy: adm.sub, certifiedAt: now });
-    }
+    const nextDoc = await ctx.db.transaction(async (tx) => {
+      const [existing, legacy] = await Promise.all([
+        tx.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, docId),
+        tx.get<StyleEnrollmentDoc>(COLLECTIONS.STYLE_ENROLLMENTS, legacyId),
+      ]);
+      const doc: StyleEnrollmentDoc = {
+        _id: docId,
+        skuCode,
+        weaverId,
+        creatorUserId: existing?.creatorUserId ?? legacy?.creatorUserId ?? adm.sub,
+        status: certified ? "certified" : "revoked",
+        certifiedBy: adm.sub,
+        certifiedAt: now,
+        createdAt: existing?.createdAt ?? legacy?.createdAt ?? now,
+      };
+      await tx.put(COLLECTIONS.STYLE_ENROLLMENTS, doc);
+      if (legacy && legacy.status !== "revoked") {
+        await tx.put(COLLECTIONS.STYLE_ENROLLMENTS, { ...legacy, status: "revoked", certifiedBy: adm.sub, certifiedAt: now });
+      }
+      return doc;
+    });
     invalidateBuyerCatalogCache(ctx.db as object);
     return {
       data: nextDoc,

@@ -9,6 +9,8 @@ export interface StockDrawerWriterOptions {
   currentProducts: readonly ParsedDoudianProduct[];
   /** Only auto-increase shelf stock when sold out (0) or deficit >= minIncreaseDelta (default 3). */
   minIncreaseDelta?: number;
+  /** Gentle pacing pause in ms between consecutive fallback SKU drawer updates (default 600; pass 0 to disable). */
+  interSkuDelayMs?: number;
   /** S-09: Emergency stop predicate checked before every SKU update. */
   shouldAbort?: () => boolean;
 }
@@ -33,6 +35,8 @@ export async function runStockDrawerSyncWriter(
 
   let updated = 0;
   let skippedAligned = 0;
+  let attemptedUpdates = 0;
+  const interSkuDelayMs = Math.max(0, opts.interSkuDelayMs ?? 600);
   const readbackMismatches: string[] = [];
   const details: StockSyncResult["details"] = [];
 
@@ -72,12 +76,25 @@ export async function runStockDrawerSyncWriter(
       continue;
     }
 
+    if (attemptedUpdates > 0 && interSkuDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, interSkuDelayMs));
+      if (opts.shouldAbort?.()) break;
+    }
+    attemptedUpdates++;
+
     const res = await opts.transport.executeStockDrawerUpdate({
       skuCode: target.skuCode,
       ...(productId ? { productId } : {}),
       targetStock: target.targetStock,
       locators: opts.locators.writers.stockDrawer,
     });
+
+    if (res.error && /AUTH_EXPIRED|登录已失效|登录失效/i.test(res.error)) {
+      throw new Error(/AUTH_EXPIRED/i.test(res.error) ? res.error : `AUTH_EXPIRED: ${res.error}`);
+    }
+    if (res.error && /CAPTCHA_REQUIRED|滑块|安全验证|verify_center/i.test(res.error)) {
+      throw new Error(/CAPTCHA_REQUIRED/i.test(res.error) ? res.error : `CAPTCHA_REQUIRED: ${res.error}`);
+    }
 
     if (res.ok && res.readbackStock === target.targetStock) {
       updated++;

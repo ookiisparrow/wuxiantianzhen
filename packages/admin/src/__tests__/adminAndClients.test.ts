@@ -764,9 +764,9 @@ test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal
   const adminHtml = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
   const adminViews = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Views.js"), "utf8");
   for (const requiredShellId of [
-    "appRoot", "btnReconnectHelper", "lightbox", "coolingModal", "confirmModal", "moreNavModal",
+    "appRoot", "btnReconnectHelper", "lightbox", "coolingModal", "confirmModal", "spotlightModal",
     "authModal", "safeStockModal", "offlineShipModal", "settlementModal", "reviewerModal",
-    "videoPickerModal", "toast",
+    "videoPickerModal", "weaverDrawerModal", "yarnModal", "phonePreviewModal", "toast",
   ]) {
     assert.match(adminHtml, new RegExp(`id="${requiredShellId}"`), `packages/admin/index.html missing #${requiredShellId}`);
   }

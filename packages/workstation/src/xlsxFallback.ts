@@ -254,6 +254,23 @@ export function generateStockUpdateXlsx(targets: readonly StockSyncTarget[]): {
 }
 
 export const DEFAULT_XLSX_FALLBACK_DIR = path.join(os.tmpdir(), "wxtz-xlsx-fallback");
+const XLSX_FALLBACK_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
+function pruneExpiredFallbackXlsx(dir: string, keepFileName: string, nowMs: number = Date.now()): void {
+  try {
+    const cutoff = nowMs - XLSX_FALLBACK_RETENTION_MS;
+    for (const name of fs.readdirSync(dir)) {
+      if (name === keepFileName || !name.toLowerCase().endsWith(".xlsx")) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {}
+    }
+  } catch {}
+}
 
 /** Persists a generated fallback `.xlsx` buffer to disk atomically and returns the real existing filePath. */
 export function writeFallbackXlsxToDisk(
@@ -264,7 +281,13 @@ export function writeFallbackXlsxToDisk(
   fs.mkdirSync(outputDir, { recursive: true });
   const filePath = path.join(outputDir, safeName);
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, fallback.buffer, { mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, fallback.buffer, { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  pruneExpiredFallbackXlsx(outputDir, safeName);
   return filePath;
 }
