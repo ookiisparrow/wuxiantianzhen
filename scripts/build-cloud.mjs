@@ -8,24 +8,19 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = path.join(ROOT, "dist/cloud/wxtz-api");
 
-function walkSourceTs(srcRoot) {
-  const files = [];
-  function walk(cur) {
-    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-      if (ent.name === "__tests__" || ent.name.startsWith(".")) continue;
-      const full = path.join(cur, ent.name);
-      if (ent.isDirectory()) walk(full);
-      else if (ent.isFile() && ent.name.endsWith(".ts")) files.push(full);
-    }
+function walkSourceTs(dir, out = []) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === "__tests__" || ent.name.startsWith(".")) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkSourceTs(full, out);
+    else if (ent.isFile() && ent.name.endsWith(".ts")) out.push(full);
   }
-  walk(srcRoot);
-  return files;
+  return out;
 }
 
 function rewriteImports(jsCode, depthFromOutRoot) {
   const sharedPrefix = depthFromOutRoot === 0 ? "./shared/index.mjs" : `${"../".repeat(depthFromOutRoot)}shared/index.mjs`;
   return jsCode
-    // Remove pure whitespace lines emitted by stripTypeScriptTypes (~10% smaller bundle)
     .replace(/^[ \t]+$/gm, "")
     .replace(/(from\s+["'])@wxtz\/shared(["'])/g, `$1${sharedPrefix}$2`)
     .replace(/(import\s*\(\s*["'])@wxtz\/shared(["']\s*\))/g, `$1${sharedPrefix}$2`)
@@ -35,20 +30,12 @@ function rewriteImports(jsCode, depthFromOutRoot) {
 }
 
 function compileTree(srcDir, outSubdir) {
-  const tsFiles = walkSourceTs(srcDir);
-  for (const absTs of tsFiles) {
-    const rel = path.relative(srcDir, absTs);
-    const outRel = rel.replace(/\.ts$/, ".mjs");
-    const dest = path.join(OUT_DIR, outSubdir, outRel);
+  for (const absTs of walkSourceTs(srcDir)) {
+    const dest = path.join(OUT_DIR, outSubdir, path.relative(srcDir, absTs).replace(/\.ts$/, ".mjs"));
     const relFromOutRoot = path.relative(OUT_DIR, path.dirname(dest));
     const depth = relFromOutRoot === "" ? 0 : relFromOutRoot.split(path.sep).length;
-
-    const tsSource = fs.readFileSync(absTs, "utf8");
-    const stripped = stripTypeScriptTypes(tsSource, { mode: "strip" });
-    const rewritten = rewriteImports(stripped, depth);
-
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, rewritten, "utf8");
+    fs.writeFileSync(dest, rewriteImports(stripTypeScriptTypes(fs.readFileSync(absTs, "utf8"), { mode: "strip" }), depth), "utf8");
   }
 }
 
@@ -56,8 +43,7 @@ function computeDirBytes(dir) {
   let total = 0;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) total += computeDirBytes(full);
-    else if (ent.isFile()) total += fs.statSync(full).size;
+    total += ent.isDirectory() ? computeDirBytes(full) : ent.isFile() ? fs.statSync(full).size : 0;
   }
   return total;
 }
@@ -65,86 +51,42 @@ function computeDirBytes(dir) {
 export function buildCloudArtifact() {
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(OUT_DIR, { recursive: true });
-
   compileTree(path.join(ROOT, "packages/shared/src"), "shared");
   compileTree(path.join(ROOT, "packages/cloud/src"), "cloud");
 
-  const entryMjs = `export { doctor, main } from "./cloud/cloudEntry.mjs";
-`;
-  fs.writeFileSync(path.join(OUT_DIR, "entry.mjs"), entryMjs, "utf8");
-
-  // Standard CommonJS `index.js` entrypoint required by Tencent CloudBase Node.js runtime
-  const indexJs = `"use strict";
+  fs.writeFileSync(path.join(OUT_DIR, "entry.mjs"), `export { doctor, main } from "./cloud/cloudEntry.mjs";\n`, "utf8");
+  fs.writeFileSync(path.join(OUT_DIR, "index.js"), `"use strict";
 let entryPromise = null;
 function loadEntry() {
-  if (!entryPromise) {
-    entryPromise = import("./entry.mjs").catch((err) => {
-      entryPromise = null;
-      throw err;
-    });
-  }
+  if (!entryPromise) entryPromise = import("./entry.mjs").catch((err) => { entryPromise = null; throw err; });
   return entryPromise;
 }
-exports.doctor = async function doctor() {
-  const m = await loadEntry();
-  return m.doctor();
-};
-exports.main = async function main(event, context) {
-  const m = await loadEntry();
-  return m.main(event, context);
-};
-`;
-  fs.writeFileSync(path.join(OUT_DIR, "index.js"), indexJs, "utf8");
+exports.doctor = async function doctor() { return (await loadEntry()).doctor(); };
+exports.main = async function main(event, context) { return (await loadEntry()).main(event, context); };
+`, "utf8");
 
-  const pkgJson = {
-    name: "wxtz-api",
-    version: "0.1.0",
-    private: true,
-    main: "index.js",
-    engines: { node: ">=18.0.0" },
-    dependencies: {
-      "@cloudbase/node-sdk": "^4.2.1",
-      "wx-server-sdk": "~2.6.3",
-    },
-  };
-  fs.writeFileSync(path.join(OUT_DIR, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n", "utf8");
+  fs.writeFileSync(path.join(OUT_DIR, "package.json"), JSON.stringify({
+    name: "wxtz-api", version: "0.1.0", private: true, main: "index.js", engines: { node: ">=18.0.0" },
+    dependencies: { "@cloudbase/node-sdk": "^4.2.1", "wx-server-sdk": "~2.6.3" },
+  }, null, 2) + "\n", "utf8");
 
-  const totalBytes = computeDirBytes(OUT_DIR);
-  const maxBytes = Math.floor(1.5 * 1024 * 1024);
-  if (totalBytes > maxBytes) {
-    throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
-  }
+  const totalBytes = computeDirBytes(OUT_DIR), maxBytes = Math.floor(1.5 * 1024 * 1024);
+  if (totalBytes > maxBytes) throw new Error(`Cloud bundle size ${totalBytes} bytes exceeds 1.5 MB limit (${maxBytes} bytes)`);
 
-  const probeEnv = {
-    ...process.env,
-    NODE_ENV: process.env.NODE_ENV === "production" ? "test" : (process.env.NODE_ENV ?? "test"),
-  };
-  const coldProbe = execFileSync(
-    process.execPath,
-    [
-      "-e",
-      `const t0 = performance.now(); const fn = require(${JSON.stringify(path.join(OUT_DIR, "index.js"))}); fn.main({ action: "__doctor" }).then((res) => { const coldMs = Number((performance.now() - t0).toFixed(2)); if (!res.ok || !res.data.ok) process.exit(1); console.log(JSON.stringify({ ok: true, coldMs, data: res.data })); }).catch((err) => { console.error(err); process.exit(1); });`,
-    ],
-    { encoding: "utf8", env: probeEnv },
-  );
+  const probeEnv = { ...process.env, NODE_ENV: process.env.NODE_ENV === "production" ? "test" : (process.env.NODE_ENV ?? "test") };
+  const coldProbe = execFileSync(process.execPath, [
+    "-e",
+    `const t0=performance.now();const fn=require(${JSON.stringify(path.join(OUT_DIR, "index.js"))});fn.main({action:"__doctor"}).then((r)=>{const coldMs=Number((performance.now()-t0).toFixed(2));if(!r.ok||!r.data.ok)process.exit(1);console.log(JSON.stringify({ok:true,coldMs,data:r.data}));}).catch((e)=>{console.error(e);process.exit(1);});`,
+  ], { encoding: "utf8", env: probeEnv });
   const probeResult = JSON.parse(coldProbe.trim());
-  if (probeResult.coldMs > 150) {
-    throw new Error(`Cloud bundle cold start ${probeResult.coldMs}ms exceeds 150ms budget`);
-  }
+  if (probeResult.coldMs > 150) throw new Error(`Cloud bundle cold start ${probeResult.coldMs}ms exceeds 150ms budget`);
 
   return {
-    ok: true,
-    outDir: OUT_DIR,
-    totalBytes,
-    totalKb: Number((totalBytes / 1024).toFixed(2)),
-    coldStartMs: probeResult.coldMs,
-    collections: probeResult.data.collections,
+    ok: true, outDir: OUT_DIR, totalBytes, totalKb: Number((totalBytes / 1024).toFixed(2)),
+    coldStartMs: probeResult.coldMs, collections: probeResult.data.collections,
   };
 }
 
-const isCli =
-  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isCli) {
-  const res = buildCloudArtifact();
-  console.log(JSON.stringify(res, null, 2));
+if (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  console.log(JSON.stringify(buildCloudArtifact(), null, 2));
 }

@@ -3,52 +3,25 @@
  * Every document is typed against @wxtz/shared schemas so schema drift fails `npm run typecheck`.
  */
 import {
-  COLLECTIONS,
-  DAY_MS,
-  HOUR_MS,
-  ZERO_FEN,
-  asFen,
-  formatCstYmd,
-  type AddressDoc,
-  type BagStickerDoc,
-  type CollectionName,
-  type DispatchOfferDoc,
-  type ExternalOrderIndexDoc,
-  type OrderPackageDoc,
-  type PackageItemSnapshot,
-  type PatternDoc,
-  type PhotoReviewDoc,
-  type ProductDoc,
-  type RecruitFunnelDoc,
-  type ReviewDecisionDoc,
-  type ReviewerAccountDoc,
-  type StyleDoc,
-  type SystemConfigDoc,
-  type TicketDoc,
-  type UserDoc,
-  type WeaverStockDoc,
-  type YarnCatalogDoc,
+  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asFen, formatCstYmd,
+  type AddressDoc, type BagStickerDoc, type CollectionName, type DispatchOfferDoc,
+  type ExternalOrderIndexDoc, type OrderPackageDoc, type PackageItemSnapshot,
+  type PatternDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc,
+  type ReviewDecisionDoc, type ReviewerAccountDoc, type StyleDoc, type SystemConfigDoc,
+  type TicketDoc, type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
-  accrueSettledPackage,
-  bagStickerId,
-  dispatchOfferId,
-  encryptBankCard,
-  externalOrderIndexId,
-  hashReviewerPassword,
-  recruitFunnelId,
-  reviewDecisionId,
-  submitWeeklyYarnClaim,
-  weaverStockId,
+  accrueSettledPackage, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
+  hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
   type DbAdapter,
 } from "@wxtz/cloud";
+import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS } from "./catalog.mjs";
 
 export interface SeedOptions {
   nowUtcMs: number;
   bankCryptoSecret: string;
 }
 
-/** Stable IDs that docs, verify-wxtz features, and mini-program dev switches rely on. */
 export const SEED = {
   weaverLive: { userId: "usr_w_live_01", openid: "oid_w_live_01", weaverNo: "WV-JZH-001", bags: ["BAG-DEV-001", "BAG-DEV-002", "BAG-DEV-003"] },
   weaverMp: { userId: "usr_w_mp_02", openid: "oid_w_mp_02", weaverNo: "WV-JZH-002", bags: ["BAG-DEV-004"] },
@@ -68,66 +41,30 @@ export const SEED = {
 } as const;
 
 const MIN_MS = 60_000;
-/** 2026-11-24 10:00 CST, inside ISO week 2026W48 (the admin console default week). */
 const WEEK48_MS = Date.UTC(2026, 10, 24, 2, 0, 0);
 
-const BASE_YARNS: ReadonlyArray<readonly [id: string, name: string, sku: string, costFen: number]> = [
-  ["YARN-WHITE-01", "奶白", "JZH-4P-001", 400],
-  ["YARN-PINK-02", "粉色", "JZH-4P-002", 420],
-  ["YARN-CREAM-03", "米黄", "JZH-4P-003", 400],
-  ["YARN-TAN-04", "浅棕", "JZH-4P-004", 400],
-  ["YARN-RED-05", "大红", "JZH-4P-005", 420],
-  ["YARN-YELLOW-06", "鹅黄", "JZH-4P-006", 400],
-  ["YARN-GREEN-07", "浅绿", "JZH-4P-007", 400],
-  ["YARN-BLUE-08", "浅蓝", "JZH-4P-008", 400],
-  ["YARN-PURPLE-09", "浅紫", "JZH-4P-009", 400],
-  ["YARN-GRAY-10", "浅灰", "JZH-4P-010", 400],
-  ["YARN-BROWN-11", "深棕", "JZH-4P-011", 400],
-  ["YARN-BLACK-12", "黑色", "JZH-4P-012", 400],
-];
-
 const STYLE_DEFAULTS = {
-  riskClass: "core",
-  wasteRateBp: 1000,
-  extraAccessoryCostFen: ZERO_FEN,
-  weaverShipShareFen: asFen(300),
-  ownerType: "platform",
-  qcOwner: "reviewer_or_admin",
-  royaltyFen: ZERO_FEN,
-  creatorQcFeeFen: ZERO_FEN,
-  trafficCommissionBp: 0,
-  requiresEnrollment: false,
-  status: "active",
+  riskClass: "core", wasteRateBp: 1000, extraAccessoryCostFen: ZERO_FEN, weaverShipShareFen: asFen(300),
+  ownerType: "platform", qcOwner: "reviewer_or_admin", royaltyFen: ZERO_FEN, creatorQcFeeFen: ZERO_FEN,
+  trafficCommissionBp: 0, requiresEnrollment: false, status: "active",
 } as const;
 
 const SASA_SNAP: PackageItemSnapshot[] = [{
-  skuCode: "TZ-SASA-01",
-  skuName: "天真宝宝·sasa 挂件",
-  qty: 1,
-  standardMin: 90,
+  skuCode: "TZ-SASA-01", skuName: "天真宝宝·sasa 挂件", qty: 1, standardMin: 90,
   yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 22 }, { yarnCode: "YARN-PINK-02", consumedG: 11 }],
-  materialCostFen: asFen(269),
-  craftFeeFen: asFen(2800),
-  yarnPoolAccrualFen: asFen(400),
-  weaverShipShareFen: asFen(300),
-  saleType: "made_to_order",
+  materialCostFen: asFen(269), craftFeeFen: asFen(2800), yarnPoolAccrualFen: asFen(400),
+  weaverShipShareFen: asFen(300), saleType: "made_to_order",
 }];
 
 const PAPA_SNAP: PackageItemSnapshot[] = [{
-  skuCode: "TZ-PAPA-01",
-  skuName: "天真宝宝·papa 桌面摆件",
-  qty: 1,
-  standardMin: 110,
+  skuCode: "TZ-PAPA-01", skuName: "天真宝宝·papa 桌面摆件", qty: 1, standardMin: 110,
   yarnBomSnapshot: [
     { yarnCode: "YARN-WHITE-01", consumedG: 16 },
     { yarnCode: "YARN-TAN-04", consumedG: 14 },
     { yarnCode: "YARN-PINK-02", consumedG: 12 },
   ],
-  materialCostFen: asFen(231),
-  craftFeeFen: asFen(3200),
-  yarnPoolAccrualFen: asFen(350),
-  weaverShipShareFen: asFen(300),
-  saleType: "made_to_order",
+  materialCostFen: asFen(231), craftFeeFen: asFen(3200), yarnPoolAccrualFen: asFen(350),
+  weaverShipShareFen: asFen(300), saleType: "made_to_order",
 }];
 
 type UserRequired = Pick<
@@ -141,12 +78,9 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     for (const d of docs) await db.put(col, d);
   };
 
-  // 1) System config & catalog (yarns, patterns, styles, products)
+  // 1) System config & catalog
   await db.put<SystemConfigDoc>(COLLECTIONS.SYSTEM_CONFIG, {
-    _id: "recruit",
-    value: { activeRecruitRegions: ["jzh"] },
-    activeRecruitRegions: ["jzh"],
-    updatedAt: now,
+    _id: "recruit", value: { activeRecruitRegions: ["jzh"] }, activeRecruitRegions: ["jzh"], updatedAt: now,
   });
 
   await putAll<YarnCatalogDoc>(
@@ -157,59 +91,26 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     })),
   );
 
-  const mkSteps = (rows: ReadonlyArray<readonly [number, string, number]>) =>
-    rows.map(([rowNo, text, stitchCount]) => ({ rowNo, text, stitchCount }));
+  await putAll<PatternDoc>(
+    COLLECTIONS.PATTERNS,
+    BASE_PATTERNS.map((p): PatternDoc => ({ ...p, authorUserId: "usr_admin_local", updatedAt: now })),
+  );
 
-  await putAll<PatternDoc>(COLLECTIONS.PATTERNS, [
-    {
-      _id: "pat_sasa_01", skuCode: "TZ-SASA-01", version: 1, authorUserId: "usr_admin_local", status: "approved", updatedAt: now,
-      parts: [
-        {
-          partName: "主体",
-          steps: mkSteps([
-            [1, "奶白 环起 6X", 6],
-            [2, "6V（共 12 针）", 12],
-            [3, "隔一加一（X, V）×6（共 18 针）", 18],
-            [4, "不加不减 18X，塞棉收口留长线", 18],
-          ]),
-        },
-        {
-          partName: "腮红与挂绳",
-          steps: mkSteps([[1, "樱花粉 锁针 18CH 做顶部挂绳", 18], [2, "缝合双耳并绣出眼睛", 4]]),
-        },
-      ],
-    },
-    {
-      _id: "pat_papa_01", skuCode: "TZ-PAPA-01", version: 1, authorUserId: "usr_admin_local", status: "approved", updatedAt: now,
-      parts: [{ partName: "主体", steps: mkSteps([[1, "樱花粉 环起 6X", 6], [2, "6V（共 12 针）", 12]]) }],
-    },
-  ]);
+  await putAll<StyleDoc>(
+    COLLECTIONS.STYLES,
+    BASE_STYLES.map((s): StyleDoc => ({
+      ...STYLE_DEFAULTS, ...s,
+      materialCostFen: asFen(s.materialCostFen),
+      yarnPoolAccrualFen: asFen(s.yarnPoolAccrualFen),
+      craftFeeFen: asFen(s.craftFeeFen),
+    })),
+  );
 
-  await putAll<StyleDoc>(COLLECTIONS.STYLES, [
-    {
-      ...STYLE_DEFAULTS, _id: "TZ-SASA-01", name: "天真宝宝·sasa 挂件", standardMin: 90, patternId: "pat_sasa_01",
-      yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }, { yarnCode: "YARN-PINK-02", netWeightG: 10 }],
-      materialCostFen: asFen(269), yarnPoolAccrualFen: asFen(400), craftFeeFen: asFen(2800),
-    },
-    {
-      ...STYLE_DEFAULTS, _id: "TZ-PAPA-01", name: "天真宝宝·papa 桌面摆件", standardMin: 110, patternId: "pat_papa_01",
-      yarnBom: [{ yarnCode: "YARN-PINK-02", netWeightG: 25 }],
-      materialCostFen: asFen(231), yarnPoolAccrualFen: asFen(350), craftFeeFen: asFen(3200),
-    },
-  ]);
-
-  const productSpecs: ReadonlyArray<readonly [string, string, ProductDoc["saleType"], string, string, number, number]> = [
-    ["prod_sasa_ready", "TZ-SASA-01", "ready_stock", "天真宝宝·sasa（48小时内发出）", "sasa", 5800, 1],
-    ["prod_sasa_mto", "TZ-SASA-01", "made_to_order", "天真宝宝·sasa（手艺人现钩）", "sasa", 5800, 2],
-    ["prod_papa_mto", "TZ-PAPA-01", "made_to_order", "天真宝宝·papa（手艺人现钩）", "papa", 6800, 3],
-    ["prod_papa_ready", "TZ-PAPA-01", "ready_stock", "天真宝宝·papa（48小时内发出）", "papa", 6800, 4],
-  ];
   await putAll<ProductDoc>(
     COLLECTIONS.PRODUCTS,
-    productSpecs.map(([_id, skuCode, saleType, title, asset, price, sortOrder]): ProductDoc => ({
+    BASE_PRODUCTS.map(([_id, skuCode, saleType, title, asset, price, sortOrder]): ProductDoc => ({
       _id, skuCode, saleType, title,
-      coverFileIds: [`cloud://local/${asset}_cover.jpg`],
-      detailFileIds: [`cloud://local/${asset}_detail.jpg`],
+      coverFileIds: [`cloud://local/${asset}_cover.jpg`], detailFileIds: [`cloud://local/${asset}_detail.jpg`],
       priceFen: asFen(price), buyerShipFeeFen: ZERO_FEN,
       etaText: saleType === "ready_stock" ? "48小时内发出" : "3-5天发出",
       sortOrder, isOnSale: true, updatedAt: now,
@@ -220,8 +121,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   const liveCard = encryptBankCard("6214830012348821", opts.bankCryptoSecret);
   const mpCard = encryptBankCard("6214830099990002", opts.bankCryptoSecret);
   const mkUser = (spec: Partial<UserDoc> & UserRequired): UserDoc => ({
-    tags: [], acceptsTrial: false, restDays: [], stockQuota: {}, speedFactor: 1.0, consecutiveTimeouts: 0, updatedAt: now,
-    ...spec,
+    tags: [], acceptsTrial: false, restDays: [], stockQuota: {}, speedFactor: 1.0, consecutiveTimeouts: 0, updatedAt: now, ...spec,
   });
 
   await putAll<UserDoc>(COLLECTIONS.USERS, [
@@ -261,32 +161,24 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     createdAt: now - 14 * DAY_MS, updatedAt: now - 20 * MIN_MS,
   });
 
-  const decisionSpecs: ReadonlyArray<readonly [string, string, ReviewDecisionDoc["verdict"], string[], number, number]> = [
+  await putAll<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, ([
     ["rev_hist_seed_01", "TZ-SASA-01", "exquisite", [], 3400, 55],
     ["rev_hist_seed_02", "TZ-PAPA-01", "reject", ["五官歪斜", "收口线头"], 4100, 25],
-  ];
-  await putAll<ReviewDecisionDoc>(
-    COLLECTIONS.REVIEW_DECISIONS,
-    decisionSpecs.map(([reviewId, skuCode, verdict, partTags, dwellMs, agoMin]): ReviewDecisionDoc => ({
-      _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId,
-      reviewerId: SEED.reviewer._id, reviewerName: SEED.reviewer.displayName,
-      skuCode, verdict, partTags, dwellMs, createdAt: now - agoMin * MIN_MS,
-    })),
-  );
+  ] as const).map(([reviewId, skuCode, verdict, partTags, dwellMs, agoMin]): ReviewDecisionDoc => ({
+    _id: reviewDecisionId(reviewId, SEED.reviewer._id), reviewId,
+    reviewerId: SEED.reviewer._id, reviewerName: SEED.reviewer.displayName,
+    skuCode, verdict, partTags: [...partTags], dwellMs, createdAt: now - agoMin * MIN_MS,
+  })));
 
-  const addrSpecs: ReadonlyArray<readonly [string, string, AddressDoc["type"], string, string, string, string, string, string]> = [
+  await putAll<AddressDoc>(COLLECTIONS.ADDRESSES, ([
     ["addr_w_live_01", SEED.weaverLive.userId, "weaver_send", "林织巧", "13800001111", "浙江省", "嘉兴市", "南湖区", "凌公塘路 88 号"],
     ["addr_w_mp_02", SEED.weaverMp.userId, "weaver_send", "沈巧手", "13800002222", "江苏省", "苏州市", "吴中区", "东吴北路 66 号"],
     ["addr_w_cand_01", SEED.candidate.userId, "weaver_send", "周新织女", "13900008888", "浙江省", "杭州市", "拱墅区", "湖墅南路 120 号"],
     ["addr_b_demo_01", SEED.buyer.userId, "buyer_recv", "陈买家", SEED.buyer.phone, "浙江省", "杭州市", "西湖区", "文三路 99 号"],
-  ];
-  await putAll<AddressDoc>(
-    COLLECTIONS.ADDRESSES,
-    addrSpecs.map(([_id, ownerUserId, type, contactName, contactPhone, province, city, district, detail]): AddressDoc => ({
-      _id, ownerUserId, type, contactName, contactPhone, province, city, district, detail,
-      isDefault: true, createdAt: now, updatedAt: now,
-    })),
-  );
+  ] as const).map(([_id, ownerUserId, type, contactName, contactPhone, province, city, district, detail]): AddressDoc => ({
+    _id, ownerUserId, type, contactName, contactPhone, province, city, district, detail,
+    isDefault: true, createdAt: now, updatedAt: now,
+  })));
 
   await db.put<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, {
     _id: recruitFunnelId(SEED.candidate.userId), userId: SEED.candidate.userId, stage: "pending_contract",
@@ -296,50 +188,37 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     depositStatus: "abolished", version: 4, updatedAt: now,
   });
 
-  const stockSpecs: ReadonlyArray<readonly [string, string, readonly number[]]> = [
+  await putAll<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, ([
     [SEED.weaverLive.userId, "TZ-SASA-01", [2, 1]],
     [SEED.weaverMp.userId, "TZ-SASA-01", [1]],
     [SEED.weaverLive.userId, "TZ-PAPA-01", [1]],
-  ];
-  await putAll<WeaverStockDoc>(
-    COLLECTIONS.WEAVER_STOCK,
-    stockSpecs.map(([weaverId, skuCode, ages]): WeaverStockDoc => ({
-      _id: weaverStockId(weaverId, skuCode), weaverId, skuCode,
-      availableQty: ages.length, reservedQty: 0, reservations: [],
-      items: ages.map((d) => ({ sourceType: "cancelled_order", createdAt: now - d * DAY_MS })),
-      oldestCreatedAt: now - Math.max(...ages) * DAY_MS, version: 1, updatedAt: now,
-    })),
-  );
+  ] as const).map(([weaverId, skuCode, ages]): WeaverStockDoc => ({
+    _id: weaverStockId(weaverId, skuCode), weaverId, skuCode,
+    availableQty: ages.length, reservedQty: 0, reservations: [],
+    items: ages.map((d) => ({ sourceType: "cancelled_order", createdAt: now - d * DAY_MS })),
+    oldestCreatedAt: now - Math.max(...ages) * DAY_MS, version: 1, updatedAt: now,
+  })));
 
-  await putAll<BagStickerDoc>(
-    COLLECTIONS.BAG_STICKERS,
-    [
-      ...SEED.weaverLive.bags.map((code) => ({ code, weaverId: SEED.weaverLive.userId })),
-      ...SEED.weaverMp.bags.map((code) => ({ code, weaverId: SEED.weaverMp.userId })),
-    ].map(({ code, weaverId }): BagStickerDoc => ({
-      _id: bagStickerId(code), code, weaverId, batchId: "BATCH_DEV_01", status: "unused", version: 1,
-    })),
-  );
+  await putAll<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, [
+    ...SEED.weaverLive.bags.map((code) => ({ code, weaverId: SEED.weaverLive.userId })),
+    ...SEED.weaverMp.bags.map((code) => ({ code, weaverId: SEED.weaverMp.userId })),
+  ].map(({ code, weaverId }): BagStickerDoc => ({
+    _id: bagStickerId(code), code, weaverId, batchId: "BATCH_DEV_01", status: "unused", version: 1,
+  })));
 
   // 3) Operational packages, external order index, dispatch offers, photo reviews, tickets
   const mkPkg = (
     _id: string,
     spec: Partial<OrderPackageDoc> & {
-      orderId: string;
-      buyerProvince: string;
-      buyerCity: string;
-      status: OrderPackageDoc["status"];
-      dispatchableAt: number;
-      version: number;
-      snap?: "sasa" | "papa";
+      orderId: string; buyerProvince: string; buyerCity: string;
+      status: OrderPackageDoc["status"]; dispatchableAt: number; version: number; snap?: "sasa" | "papa";
     },
   ): OrderPackageDoc => {
     const { orderId, snap = "sasa", ...rest } = spec;
     return {
       _id, channel: "mp_wechat", poolTarget: "mp", orderIds: [orderId], externalOrderIds: [],
       itemsSnapshot: snap === "papa" ? PAPA_SNAP : SASA_SNAP, totalMin: snap === "papa" ? 110 : 90,
-      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", updatedAt: now,
-      ...rest,
+      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", updatedAt: now, ...rest,
     };
   };
 
@@ -366,39 +245,30 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       await db.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
         _id: externalOrderIndexId(p.channel, extId),
         orderId: p.orderIds[i] ?? p.orderIds[0] ?? `ord_${p._id}`,
-        packageId: p._id,
-        createdAt: p.dispatchableAt,
+        packageId: p._id, createdAt: p.dispatchableAt,
       });
     }
   }
 
-  const offerSpecs: ReadonlyArray<readonly [string, DispatchOfferDoc["matchTier"], number, number]> = [
+  await putAll<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, ([
     ["pkg_offer_demo_01", "same_province", 18, 42],
     ["pkg_offer_demo_02", "stock", 5, 55],
-  ];
-  await putAll<DispatchOfferDoc>(
-    COLLECTIONS.DISPATCH_OFFERS,
-    offerSpecs.map(([packageId, matchTier, offeredAgo, expireIn]): DispatchOfferDoc => ({
-      _id: dispatchOfferId(packageId, 1), packageId, attemptNo: 1, weaverId: SEED.weaverLive.userId,
-      matchTier, status: "pending", offeredAt: now - offeredAgo * MIN_MS, expireAt: now + expireIn * MIN_MS,
-      yarnAvailabilityConfirmed: false, version: 1,
-    })),
-  );
+  ] as const).map(([packageId, matchTier, offeredAgo, expireIn]): DispatchOfferDoc => ({
+    _id: dispatchOfferId(packageId, 1), packageId, attemptNo: 1, weaverId: SEED.weaverLive.userId,
+    matchTier, status: "pending", offeredAt: now - offeredAgo * MIN_MS, expireAt: now + expireIn * MIN_MS,
+    yarnAvailabilityConfirmed: false, version: 1,
+  })));
 
   const mkReview = (
-    _id: string,
-    targetId: string,
-    skuCode: string,
-    photos: readonly [string, string],
-    hashes: readonly [string, string],
+    _id: string, targetId: string, skuCode: string,
+    photos: readonly [string, string], hashes: readonly [string, string],
     extra: Partial<PhotoReviewDoc> & Pick<PhotoReviewDoc, "createdAt">,
   ): PhotoReviewDoc => ({
     _id, scene: "shipment_qc", targetId, weaverId: SEED.weaverMp.userId, skuCode,
     photoSlots: { frontOnScaleCard: photos[0], sidePlumpness: photos[1] },
     photoFileIds: [photos[0], photos[1]], imageHashes: [hashes[0], hashes[1]],
     duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1,
-    slaDeadlineAt: now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1,
-    ...extra,
+    slaDeadlineAt: now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, ...extra,
   });
 
   await putAll(COLLECTIONS.PHOTO_REVIEWS, [
@@ -411,22 +281,21 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   await putAll<TicketDoc>(COLLECTIONS.TICKETS, [
     {
       _id: "tkt_seed_01", userId: SEED.weaverLive.userId, role: "weaver", type: "pattern_bug",
-      relatedId: SEED.packages.making, content: "主体第 3 圈隔一加一后，针数需要保持 18 针吗？",
-      photoFileIds: [], status: "resolved", reply: "是的，第 3 圈完成后共 18 针，第 4 圈不加不减钩 18 短针即可。",
+      relatedId: SEED.packages.making, content: "主体第 3 圈隔一加一后，针数需要保持 18 针吗？", photoFileIds: [],
+      status: "resolved", reply: "是的，第 3 圈完成后共 18 针，第 4 圈不加不减钩 18 短针即可。",
       handlerId: "usr_admin_local", version: 2, createdAt: now - 2 * DAY_MS, updatedAt: now - DAY_MS,
     },
     {
       _id: "tkt_seed_02", userId: SEED.weaverLive.userId, role: "weaver", type: "yarn_issue",
-      content: "本周领的奶白色毛线希望能早点发出，手头只剩半团了。",
-      photoFileIds: [], status: "open", version: 1, createdAt: now - 3 * HOUR_MS, updatedAt: now - 3 * HOUR_MS,
+      content: "本周领的奶白色毛线希望能早点发出，手头只剩半团了。", photoFileIds: [],
+      status: "open", version: 1, createdAt: now - 3 * HOUR_MS, updatedAt: now - 3 * HOUR_MS,
     },
   ]);
 
-  // 4) Accrue settled package & weekly yarn claim through real services so ledger reconciles
+  // 4) Accrue settled package & weekly yarn claim through real services
   await accrueSettledPackage(db, {
     packageId: SEED.packages.settledReady, weaverId: SEED.weaverLive.userId,
-    craftFeeFen: asFen(2800), weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: asFen(2000),
-    nowUtcMs: now - DAY_MS,
+    craftFeeFen: asFen(2800), weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: asFen(2000), nowUtcMs: now - DAY_MS,
   });
 
   const claim = await submitWeeklyYarnClaim(db, {

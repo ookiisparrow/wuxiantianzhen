@@ -9,10 +9,7 @@ const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
 const results = [];
 const record = (ok, label, detail, hint) => results.push({ ok, label, detail, hint });
 const env = (k) => (process.env[k] ?? "").trim();
-
-function sh(cmd) {
-  try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; }
-}
+const sh = (cmd) => { try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; } };
 
 const [major, minor] = process.versions.node.split(".").map(Number);
 const nvmrcPath = path.join(ROOT, ".nvmrc");
@@ -26,29 +23,15 @@ record(hasTs && hasLinks, "依赖", hasTs ? (hasLinks ? "typescript 与 @wxtz/* 
 if (!fs.existsSync(path.join(ROOT, ".env.local"))) {
   record(true, ".env.local", "不存在，所有外部接口走本地模拟", "需要真实接口时：cp .env.example .env.local");
 } else {
-  const kd = ["WXTZ_KD100_KEY", "WXTZ_KD100_SECRET", "WXTZ_KD100_CALLBACK_URL", "WXTZ_KD100_SALT"];
-  const kdFilled = kd.filter(env).length;
-  record(
-    kdFilled === 0 || kdFilled === kd.length,
-    ".env.local",
-    kdFilled === 0 ? "快递100 未配置（模拟）" : kdFilled === kd.length ? "快递100 4 项齐全" : `快递100 只填了 ${kdFilled}/4 项`,
-    "快递100 四项要么全填，要么全空",
-  );
+  const kd = ["WXTZ_KD100_KEY", "WXTZ_KD100_SECRET", "WXTZ_KD100_CALLBACK_URL", "WXTZ_KD100_SALT"], kdFilled = kd.filter(env).length;
+  record(kdFilled === 0 || kdFilled === kd.length, ".env.local", kdFilled === 0 ? "快递100 未配置（模拟）" : kdFilled === kd.length ? "快递100 4 项齐全" : `快递100 只填了 ${kdFilled}/4 项`, "快递100 四项要么全填，要么全空");
   if (kdFilled === kd.length) {
     const cb = env("WXTZ_KD100_CALLBACK_URL");
     record(/^https:\/\//.test(cb) && !cb.includes(".invalid"), "快递100 回调地址", cb, "沙箱推送需要公网 https 地址：`npm run tunnel` 后把地址填进 WXTZ_KD100_CALLBACK_URL");
   }
-
-  for (const [label, idKey, secKey] of [
-    ["买家小程序接口", "WXTZ_WX_BUYER_APP_ID", "WXTZ_WX_BUYER_APP_SECRET"],
-    ["织女小程序接口", "WXTZ_WX_WEAVER_APP_ID", "WXTZ_WX_WEAVER_APP_SECRET"],
-  ]) {
-    const both = Boolean(env(idKey)) && Boolean(env(secKey));
-    if (env(idKey) || env(secKey)) {
-      record(both, label, both ? "AppID 与 AppSecret 已配置" : `${idKey} 与 ${secKey} 只填了 1/2 项`, `${idKey} 与 ${secKey} 要么同时填齐，要么同时留空`);
-    }
+  for (const [label, idKey, secKey] of [["买家小程序接口", "WXTZ_WX_BUYER_APP_ID", "WXTZ_WX_BUYER_APP_SECRET"], ["织女小程序接口", "WXTZ_WX_WEAVER_APP_ID", "WXTZ_WX_WEAVER_APP_SECRET"]]) {
+    if (env(idKey) || env(secKey)) record(Boolean(env(idKey)) && Boolean(env(secKey)), label, Boolean(env(idKey)) && Boolean(env(secKey)) ? "AppID 与 AppSecret 已配置" : `${idKey} 与 ${secKey} 只填了 1/2 项`, `${idKey} 与 ${secKey} 要么同时填齐，要么同时留空`);
   }
-
   const wxpayOut = ["WXTZ_WXPAY_MCH_ID", "WXTZ_WXPAY_CERT_SERIAL_NO", "WXTZ_WXPAY_PRIVATE_KEY_PEM", "WXTZ_WXPAY_NOTIFY_URL"];
   if (["WXTZ_WXPAY_APP_ID", "WXTZ_WXPAY_CERT_SERIAL_NO", "WXTZ_WXPAY_PRIVATE_KEY_PEM", "WXTZ_WXPAY_NOTIFY_URL"].some(env)) {
     const missing = wxpayOut.filter((k) => !env(k));
@@ -59,32 +42,22 @@ if (!fs.existsSync(path.join(ROOT, ".env.local"))) {
 
 const border = env("WXTZ_KD100_BORDER_URL");
 if (border && env("WXTZ_KD100_KEY")) {
-  try {
-    const res = await fetch(border, { method: "POST", signal: AbortSignal.timeout(5000) });
-    record(true, "快递100 接口连通", `${new URL(border).host} HTTP ${res.status}`);
-  } catch (err) {
-    record(false, "快递100 接口连通", String(err?.message ?? err), "检查网络或代理");
-  }
+  try { record(true, "快递100 接口连通", `${new URL(border).host} HTTP ${(await fetch(border, { method: "POST", signal: AbortSignal.timeout(5000) })).status}`); }
+  catch (err) { record(false, "快递100 接口连通", String(err?.message ?? err), "检查网络或代理"); }
 }
 
 try {
-  const res = await fetch(`http://127.0.0.1:${PORT}/__doctor`, { signal: AbortSignal.timeout(2000) });
-  const j = await res.json().catch(() => null);
+  const j = await (await fetch(`http://127.0.0.1:${PORT}/__doctor`, { signal: AbortSignal.timeout(2000) })).json().catch(() => null);
   if (j?.service === "wxtz-dev-server") {
-    const head = sh("git rev-parse --short HEAD");
-    const stale = Boolean(head && j.gitHead !== head);
+    const head = sh("git rev-parse --short HEAD"), stale = Boolean(head && j.gitHead !== head);
     record(!stale, `联调服务 :${PORT}`, `运行中（run ${j.runId}，代码版本 ${j.gitHead}${stale ? `，仓库已是 ${head}` : ""}）`, "代码有更新，重启 `npm run dev`");
     for (const [k, v] of Object.entries(j.ports ?? {})) record(true, `  接口 ${k}`, String(v));
   } else {
-    const owner = sh(`lsof -nP -iTCP:${PORT} -sTCP:LISTEN`).split("\n")[1] ?? "未知进程";
-    record(false, `联调服务 :${PORT}`, `端口被其他程序占用：${owner}`, "结束该进程，或用 WXTZ_DEV_PORT 换端口");
+    record(false, `联调服务 :${PORT}`, `端口被其他程序占用：${sh(`lsof -nP -iTCP:${PORT} -sTCP:LISTEN`).split("\n")[1] ?? "未知进程"}`, "结束该进程，或用 WXTZ_DEV_PORT 换端口");
   }
-} catch {
-  record(true, `联调服务 :${PORT}`, "未运行", "启动：npm run dev");
-}
+} catch { record(true, `联调服务 :${PORT}`, "未运行", "启动：npm run dev"); }
 
-const hasWxCli = fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli");
-record(hasWxCli, "微信开发者工具", hasWxCli ? "已安装" : "未找到", "安装微信开发者工具，并在 设置 > 安全 中开启服务端口");
+record(fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli"), "微信开发者工具", fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli") ? "已安装" : "未找到", "安装微信开发者工具，并在 设置 > 安全 中开启服务端口");
 const dirty = sh("git status --porcelain").split("\n").filter(Boolean).length;
 record(true, "Git", dirty ? `${dirty} 个文件未提交` : "工作区干净");
 

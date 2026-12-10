@@ -16,48 +16,22 @@ const SHARED_CORE_MAP = {
   "src/core/extractors.ts": path.join(SHARED_DOUDIAN_DIR, "extractors.ts"),
   "src/core/autonomy.ts": path.join(SHARED_DOUDIAN_DIR, "autonomy.ts"),
 };
-
-function resolveSourceAbs(relTs) {
-  return SHARED_CORE_MAP[relTs] ?? path.join(PKG_DIR, relTs);
-}
-
+const resolveSourceAbs = (relTs) => SHARED_CORE_MAP[relTs] ?? path.join(PKG_DIR, relTs);
 const CONTENT_IIFE_MODULES = [
-  "src/core/extractors.ts",
-  "src/core/autonomy.ts",
-  "src/content/domPrimitives.ts",
-  "src/content/onlinePost.ts",
-  "src/content/scrapers.ts",
-  "src/content/domBridge.ts",
+  "src/core/extractors.ts", "src/core/autonomy.ts", "src/content/domPrimitives.ts",
+  "src/content/onlinePost.ts", "src/content/scrapers.ts", "src/content/domBridge.ts",
 ];
-
-function stripTs(absPath) {
-  return stripTypeScriptTypes(fs.readFileSync(absPath, "utf8"), { mode: "strip" }).replace(/^[ \t]+$/gm, "");
-}
+const stripTs = (absPath) => stripTypeScriptTypes(fs.readFileSync(absPath, "utf8"), { mode: "strip" }).replace(/^[ \t]+$/gm, "");
 
 function stripImportsAndExportsForIife(js) {
   const out = [];
-  let skipImport = false;
-  let skipExport = false;
+  let skipImport = false, skipExport = false;
   for (const line of js.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (skipImport) {
-      if (/from\s+["'][^"']+["']\s*;?\s*$/.test(trimmed) || /^["'][^"']+["']\s*;?\s*$/.test(trimmed)) skipImport = false;
-      continue;
-    }
-    if (skipExport) {
-      if (/\}\s*(?:from\s+["'][^"']+["'])?\s*;?\s*$/.test(trimmed)) skipExport = false;
-      continue;
-    }
-    if (/^import\s+/.test(trimmed)) {
-      if (!/from\s+["'][^"']+["']\s*;?\s*$/.test(trimmed) && !/^import\s+["'][^"']+["']\s*;?\s*$/.test(trimmed)) {
-        skipImport = true;
-      }
-      continue;
-    }
-    if (/^export\s+\{/.test(trimmed)) {
-      if (!/\}\s*(?:from\s+["'][^"']+["'])?\s*;?\s*$/.test(trimmed)) skipExport = true;
-      continue;
-    }
+    if (skipImport) { if (/from\s+["'][^"']+["']\s*;?\s*$/.test(trimmed) || /^["'][^"']+["']\s*;?\s*$/.test(trimmed)) skipImport = false; continue; }
+    if (skipExport) { if (/\}\s*(?:from\s+["'][^"']+["'])?\s*;?\s*$/.test(trimmed)) skipExport = false; continue; }
+    if (/^import\s+/.test(trimmed)) { if (!/from\s+["'][^"']+["']\s*;?\s*$/.test(trimmed) && !/^import\s+["'][^"']+["']\s*;?\s*$/.test(trimmed)) skipImport = true; continue; }
+    if (/^export\s+\{/.test(trimmed)) { if (!/\}\s*(?:from\s+["'][^"']+["'])?\s*;?\s*$/.test(trimmed)) skipExport = true; continue; }
     out.push(line.replace(/^(\s*)export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/, "$1"));
   }
   return out.join("\n");
@@ -83,31 +57,17 @@ function rewriteEsmSpecifiers(js, outAbs) {
     .replace(/(import\s+["'][^"']+)\.ts(["'])/g, "$1.js$2");
 }
 
-function verifyRelativeImportsResolve(outAbs) {
-  const baseDir = path.dirname(outAbs);
-  for (const m of fs.readFileSync(outAbs, "utf8").matchAll(/(?:from|import)\s+["'](\.[^"']+)["']/g)) {
-    if (!fs.existsSync(path.resolve(baseDir, m[1]))) {
-      throw new Error(`Broken relative ESM import in ${path.relative(OUT_DIR, outAbs)}: ${m[1]}`);
-    }
-  }
-}
-
 export function buildCopilotExtension() {
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(path.join(OUT_DIR, "vendor"), { recursive: true });
   fs.mkdirSync(path.join(OUT_DIR, "icons"), { recursive: true });
-
-  for (const sz of [16, 48, 128]) {
-    fs.copyFileSync(path.join(PKG_DIR, "icons", `icon${sz}.png`), path.join(OUT_DIR, "icons", `icon${sz}.png`));
-  }
-
+  for (const sz of [16, 48, 128]) fs.copyFileSync(path.join(PKG_DIR, "icons", `icon${sz}.png`), path.join(OUT_DIR, "icons", `icon${sz}.png`));
   fs.copyFileSync(path.join(ROOT, "packages/admin/src/douyinCsvParse.js"), path.join(OUT_DIR, "vendor/douyinCsvParse.js"));
 
   const esmJsAbsPaths = [path.join(OUT_DIR, "vendor/douyinCsvParse.js")];
   for (const subdir of ["core", "background", "sidepanel"]) {
     for (const srcAbs of walkFiles(path.join(PKG_DIR, "src", subdir), (f) => f.endsWith(".ts") && !f.endsWith(".d.ts"))) {
-      const relFromPkg = path.relative(PKG_DIR, srcAbs).split(path.sep).join("/");
-      const actualSrc = resolveSourceAbs(relFromPkg);
+      const actualSrc = resolveSourceAbs(path.relative(PKG_DIR, srcAbs).split(path.sep).join("/"));
       const outAbs = path.join(OUT_DIR, path.relative(path.join(PKG_DIR, "src"), srcAbs).replace(/\.ts$/, ".js"));
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
       fs.writeFileSync(outAbs, rewriteEsmSpecifiers(stripTs(actualSrc), outAbs), "utf8");
@@ -115,10 +75,7 @@ export function buildCopilotExtension() {
     }
   }
 
-  for (const [entry, target] of [
-    ["background.js", "./background/serviceWorker.js"],
-    ["sidepanel.js", "./sidepanel/sidepanel.js"],
-  ]) {
+  for (const [entry, target] of [["background.js", "./background/serviceWorker.js"], ["sidepanel.js", "./sidepanel/sidepanel.js"]]) {
     const abs = path.join(OUT_DIR, entry);
     fs.writeFileSync(abs, `import "${target}";\n`, "utf8");
     esmJsAbsPaths.push(abs);
@@ -146,27 +103,18 @@ export function buildCopilotExtension() {
 
   const allEmittedJs = walkFiles(OUT_DIR, (f) => f.endsWith(".js"));
   for (const abs of allEmittedJs) execFileSync(process.execPath, ["--check", abs], { stdio: "pipe" });
-  for (const abs of esmJsAbsPaths) verifyRelativeImportsResolve(abs);
-
-  const requiredAssets = [
-    manifest.background.service_worker,
-    manifest.side_panel.default_path,
-    ...manifest.content_scripts.flatMap((c) => c.js),
-    ...Object.values(manifest.icons),
-  ];
-  for (const rel of requiredAssets) {
-    if (!fs.existsSync(path.join(OUT_DIR, rel))) throw new Error(`Missing manifest asset in dist/doudian-copilot: ${rel}`);
+  for (const outAbs of esmJsAbsPaths) {
+    const baseDir = path.dirname(outAbs);
+    for (const m of fs.readFileSync(outAbs, "utf8").matchAll(/(?:from|import)\s+["'](\.[^"']+)["']/g)) {
+      if (!fs.existsSync(path.resolve(baseDir, m[1]))) throw new Error(`Broken relative ESM import in ${path.relative(OUT_DIR, outAbs)}: ${m[1]}`);
+    }
   }
 
+  for (const rel of [manifest.background.service_worker, manifest.side_panel.default_path, ...manifest.content_scripts.flatMap((c) => c.js), ...Object.values(manifest.icons)]) {
+    if (!fs.existsSync(path.join(OUT_DIR, rel))) throw new Error(`Missing manifest asset in dist/doudian-copilot: ${rel}`);
+  }
   const totalBytes = walkFiles(OUT_DIR, () => true).reduce((sum, abs) => sum + fs.statSync(abs).size, 0);
-  return {
-    ok: true,
-    outDir: OUT_DIR,
-    manifestVersion: manifest.manifest_version,
-    totalBytes,
-    totalKb: Number((totalBytes / 1024).toFixed(2)),
-    jsFilesChecked: allEmittedJs.length,
-  };
+  return { ok: true, outDir: OUT_DIR, manifestVersion: manifest.manifest_version, totalBytes, totalKb: Number((totalBytes / 1024).toFixed(2)), jsFilesChecked: allEmittedJs.length };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
