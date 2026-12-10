@@ -8,204 +8,94 @@
 <link rel="stylesheet" href="./src/styles.css" />
 </head>
 <body class="helper-offline">
-
 <div class="offline-banner" role="alert">
   <div><strong>本机电脑助手未连接：</strong>自动拉单和自动发件暂时用不了，网页上处理待办、改商品和导表格还能正常用。</div>
-  <div style="display:flex;gap:6px;flex-wrap:wrap">
-    <button class="btn btn-ghost btn-xs" data-tab="csv" type="button">导入表格</button>
-    <button class="btn btn-primary btn-xs" id="btnReconnectHelper" type="button">重新连接</button>
-  </div>
+  <div class="fx g6"><button class="btn btn-ghost btn-xs" data-tab="csv" type="button">导入表格</button><button class="btn btn-primary btn-xs" id="btnReconnectHelper" type="button">重新连接</button></div>
 </div>
-
 <div id="appRoot"></div>
-
-<dialog class="modal-dialog" id="lightbox" aria-labelledby="lbTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-      <strong id="lbTitle" style="font-size:var(--fs-lg)">成品实拍放大</strong>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-        <button class="btn btn-soft btn-xs" id="btnLbToggleRef" type="button">并排对照标准参考图</button>
-        <button class="btn btn-ghost btn-xs" id="btnLbPrev" type="button">← 上一张</button>
-        <button class="btn btn-ghost btn-xs" id="btnLbNext" type="button">下一张 →</button>
-        <button class="btn btn-ghost btn-xs" id="btnCloseLb" type="button">关闭</button>
-      </div>
-    </div>
-    <div class="lightbox-grid" id="lbBody"></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px">
-      <span id="lbChecklist" style="font-size:var(--fs-xs);color:var(--ink-mid)">必检：五官对称度 · 针目紧实度 · 底部收口无露棉</span>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-ghost btn-sm" id="btnLbBack" type="button">返回卡片</button>
-        <button class="btn btn-primary btn-sm" id="btnLbApprove" type="button">合格放行（入待发队列）</button>
-      </div>
-    </div>
+<dialog class="modal-dialog" id="lightbox" aria-labelledby="lbTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="lbTitle" class="fs-lg">成品实拍放大</strong><div class="fx g6">
+    <button class="btn btn-soft btn-xs" id="btnLbToggleRef" type="button">并排对照标准参考图</button>
+    <button class="btn btn-ghost btn-xs" id="btnLbPrev" type="button">← 上一张</button><button class="btn btn-ghost btn-xs" id="btnLbNext" type="button">下一张 →</button>
+    <button class="btn btn-ghost btn-xs" id="btnCloseLb" type="button">关闭</button>
+  </div></div>
+  <div class="lightbox-grid" id="lbBody"></div>
+  <div class="fx-b bt"><span id="lbChecklist" class="fs-xs c-mid">必检：五官对称度 · 针目紧实度 · 底部收口无露棉</span>
+    <div class="fx"><button class="btn btn-ghost btn-sm" id="btnLbBack" type="button">返回卡片</button><button class="btn btn-primary btn-sm" id="btnLbApprove" type="button">合格放行（入待发队列）</button></div>
   </div>
-</dialog>
-
-<dialog class="modal-dialog" id="coolingModal" aria-labelledby="coolTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div>
-        <strong id="coolTitle" style="font-size:var(--fs-lg)">新单冷静期队列</strong>
-        <div class="q-sub">冷静期满由云端自动派单，冷静期内秒退静默撤单，零打扰织女。</div>
-      </div>
-      <button class="btn btn-ghost btn-xs" id="btnCloseCool" type="button">关闭</button>
-    </div>
-    <div id="coolingList" style="display:flex;flex-direction:column;gap:7px" class="tabular"></div>
+</div></dialog>
+<dialog class="modal-dialog" id="coolingModal" aria-labelledby="coolTitle"><div class="modal-card">
+  <div class="modal-head"><div><strong id="coolTitle" class="fs-lg">新单冷静期队列</strong><div class="q-sub">冷静期满由云端自动派单，冷静期内秒退静默撤单，零打扰织女。</div></div>
+    <button class="btn btn-ghost btn-xs" id="btnCloseCool" type="button">关闭</button></div>
+  <div id="coolingList" class="col g6 tabular"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="confirmModal" aria-labelledby="cfmTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="cfmTitle" class="fs-lg">确认操作</strong><button class="btn btn-ghost btn-xs" id="btnCloseCfm" type="button">关闭</button></div>
+  <p id="cfmDesc" class="fs-sm c-mid" style="margin:0;line-height:1.55"></p><div id="cfmDetails" class="col g6"></div>
+  <div class="modal-foot"><button class="btn btn-ghost btn-sm" id="btnCfmCancel" type="button">取消</button><button class="btn btn-primary btn-sm" id="btnCfmOk" type="button">确认执行</button></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="authModal" aria-labelledby="authTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="authTitle" class="fs-lg">管理员口令登录</strong><button class="btn btn-ghost btn-xs" id="btnCloseAuth" type="button">关闭</button></div>
+  <div id="authModalBody" class="col g10"></div>
+</div></dialog>
+<dialog class="modal-dialog" id="safeStockModal" aria-labelledby="safeStockTitle"><div class="modal-card">
+  <div class="modal-head"><div><strong id="safeStockTitle" class="fs-lg">开播安全库存与免税红线刹车演算</strong><div class="q-sub">按多款工时分配权重与制作窗口 H 防透支，临近月免税红线自动压降推单上限。</div></div>
+    <button class="btn btn-ghost btn-xs" id="btnCloseSafeStock" type="button">关闭</button></div>
+  <div id="safeStockBody" class="col g10 tabular"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="offlineShipModal" aria-labelledby="offShipTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="offShipTitle" class="fs-lg">助手离线 · 手工寄件复制三件套</strong><button class="btn btn-ghost btn-xs" id="btnCloseOffShip" type="button">关闭</button></div>
+  <div id="offlineShipBody" class="col g10"></div>
+</div></dialog>
+<dialog class="modal-dialog" id="settlementModal" aria-labelledby="settleTitle"><div class="modal-card">
+  <div class="modal-head"><div><strong id="settleTitle" class="fs-lg">网银核销与单人退票剔除</strong><div class="q-sub">成功汇出人员写入复式账本；勾选退票失败的织女会自动退回待结余额。</div></div>
+    <button class="btn btn-ghost btn-xs" id="btnCloseSettle" type="button">关闭</button></div>
+  <div id="settlementBody" class="col g10 tabular"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="reviewerModal" aria-labelledby="revModalTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="revModalTitle" class="fs-lg">专职审核员账号与防自审绑定</strong><button class="btn btn-ghost btn-xs" id="btnCloseRevModal" type="button">关闭</button></div>
+  <div id="reviewerModalBody" class="col g10"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="videoPickerModal" aria-labelledby="vidPickTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="vidPickTitle" class="fs-lg">为当前圈挂载针法短视频</strong><button class="btn btn-ghost btn-xs" id="btnCloseVidPick" type="button">关闭</button></div>
+  <div id="videoPickerBody" class="col"></div>
+</div></dialog>
+<dialog class="modal-dialog" id="selfCheckModal" aria-labelledby="selfCheckTitle"><div class="modal-card">
+  <div class="modal-head"><div><strong id="selfCheckTitle" class="fs-lg">系统状态</strong><div class="q-sub">查看本机助手、抖店登录、云端服务和对账状态，点「全面检查」可测一遍流程（不会真的发件）。</div></div>
+    <div class="fx g6"><button class="btn btn-primary btn-xs" id="btnSelfCheckRerunFull" type="button">全面检查</button><button class="btn btn-ghost btn-xs" id="btnCloseSelfCheck" type="button">关闭</button></div>
   </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="confirmModal" aria-labelledby="cfmTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="cfmTitle" style="font-size:var(--fs-lg)">确认操作</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseCfm" type="button">关闭</button>
-    </div>
-    <p id="cfmDesc" style="margin:0;font-size:var(--fs-sm);color:var(--ink-mid);line-height:1.55"></p>
-    <div id="cfmDetails" style="display:flex;flex-direction:column;gap:6px"></div>
-    <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:10px">
-      <button class="btn btn-ghost btn-sm" id="btnCfmCancel" type="button">取消</button>
-      <button class="btn btn-primary btn-sm" id="btnCfmOk" type="button">确认执行</button>
-    </div>
+  <div id="selfCheckModalBody" class="col g10 tabular"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-instant" id="spotlightModal" aria-label="快捷搜索"><div class="modal-card spotlight-card">
+  <div class="spotlight-bar">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--ink-sub);flex-shrink:0">
+      <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+    <input id="spotlightInput" type="text" aria-label="搜索订单号、快递号、织女名或设置" placeholder="搜订单号、快递号、织女名、商品或设置…" autocomplete="off" />
+    <button class="btn btn-ghost btn-xs" id="btnCloseSpotlight" aria-label="关闭搜索" type="button">ESC</button>
   </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="authModal" aria-labelledby="authTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="authTitle" style="font-size:var(--fs-lg)">管理员口令登录</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseAuth" type="button">关闭</button>
-    </div>
-    <div id="authModalBody" style="display:flex;flex-direction:column;gap:10px"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog" id="safeStockModal" aria-labelledby="safeStockTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div>
-        <strong id="safeStockTitle" style="font-size:var(--fs-lg)">开播安全库存与免税红线刹车演算</strong>
-        <div class="q-sub">按多款工时分配权重与制作窗口 H 防透支，临近月免税红线自动压降推单上限。</div>
-      </div>
-      <button class="btn btn-ghost btn-xs" id="btnCloseSafeStock" type="button">关闭</button>
-    </div>
-    <div id="safeStockBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="offlineShipModal" aria-labelledby="offShipTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="offShipTitle" style="font-size:var(--fs-lg)">助手离线 · 手工寄件复制三件套</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseOffShip" type="button">关闭</button>
-    </div>
-    <div id="offlineShipBody" style="display:flex;flex-direction:column;gap:10px"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog" id="settlementModal" aria-labelledby="settleTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div>
-        <strong id="settleTitle" style="font-size:var(--fs-lg)">网银核销与单人退票剔除</strong>
-        <div class="q-sub">成功汇出人员写入复式账本；勾选退票失败的织女会自动退回待结余额。</div>
-      </div>
-      <button class="btn btn-ghost btn-xs" id="btnCloseSettle" type="button">关闭</button>
-    </div>
-    <div id="settlementBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="reviewerModal" aria-labelledby="revModalTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="revModalTitle" style="font-size:var(--fs-lg)">专职审核员账号与防自审绑定</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseRevModal" type="button">关闭</button>
-    </div>
-    <div id="reviewerModalBody" style="display:flex;flex-direction:column;gap:10px"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="videoPickerModal" aria-labelledby="vidPickTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="vidPickTitle" style="font-size:var(--fs-lg)">为当前圈挂载针法短视频</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseVidPick" type="button">关闭</button>
-    </div>
-    <div id="videoPickerBody" style="display:flex;flex-direction:column;gap:8px"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog" id="selfCheckModal" aria-labelledby="selfCheckTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-      <div>
-        <strong id="selfCheckTitle" style="font-size:var(--fs-lg)">系统状态</strong>
-        <div class="q-sub">查看本机助手、抖店登录、云端服务和对账状态，点「全面检查」可测一遍流程（不会真的发件）。</div>
-      </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-        <button class="btn btn-primary btn-xs" id="btnSelfCheckRerunFull" type="button">全面检查</button>
-        <button class="btn btn-ghost btn-xs" id="btnCloseSelfCheck" type="button">关闭</button>
-      </div>
-    </div>
-    <div id="selfCheckModalBody" style="display:flex;flex-direction:column;gap:10px" class="tabular"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog modal-instant" id="spotlightModal" aria-label="快捷搜索">
-  <div class="modal-card spotlight-card">
-    <div class="spotlight-bar">
-      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="color:var(--ink-sub);flex-shrink:0"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
-      <input id="spotlightInput" type="text" aria-label="搜索订单号、快递号、织女名或设置" placeholder="搜订单号、快递号、织女名、商品或设置…" autocomplete="off" />
-      <button class="btn btn-ghost btn-xs" id="btnCloseSpotlight" aria-label="关闭搜索" type="button">ESC</button>
-    </div>
-    <div id="spotlightBody" class="spotlight-results"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog" id="yarnModal" aria-labelledby="yarnModalTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div>
-        <strong id="yarnModalTitle" style="font-size:var(--fs-lg)">12 色毛线断色开关</strong>
-        <div class="q-sub">点一下切为断色，对应配色会自动停售。</div>
-      </div>
-      <button class="btn btn-ghost btn-xs" id="btnCloseYarnModal" type="button">完成</button>
-    </div>
-    <div id="yarnModalBody"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog modal-sm" id="phonePreviewModal" aria-labelledby="phonePreviewTitle">
-  <div class="modal-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <strong id="phonePreviewTitle" style="font-size:var(--fs-lg)">手机画面预览</strong>
-      <div style="display:flex;gap:6px;align-items:center">
-        <button class="btn btn-ghost btn-xs" id="btnPrevRoleToggle" type="button">切买家视角</button>
-        <button class="btn btn-ghost btn-xs" id="btnClosePhonePreview" type="button">关闭</button>
-      </div>
-    </div>
-    <div id="phonePreviewBody"></div>
-  </div>
-</dialog>
-
-<dialog class="modal-dialog drawer-dialog" id="weaverDrawerModal" aria-labelledby="weaverDrawerTitle">
-  <div class="modal-card drawer-card">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--line)">
-      <strong id="weaverDrawerTitle" style="font-size:var(--fs-lg)">织女详情</strong>
-      <button class="btn btn-ghost btn-xs" id="btnCloseWeaverDrawer" type="button">关闭</button>
-    </div>
-    <div id="weaverDrawerBody" style="display:flex;flex-direction:column;gap:12px"></div>
-  </div>
-</dialog>
-
+  <div id="spotlightBody" class="spotlight-results"></div>
+</div></dialog>
+<dialog class="modal-dialog" id="yarnModal" aria-labelledby="yarnModalTitle"><div class="modal-card">
+  <div class="modal-head"><div><strong id="yarnModalTitle" class="fs-lg">12 色毛线断色开关</strong><div class="q-sub">点一下切为断色，对应配色会自动停售。</div></div>
+    <button class="btn btn-ghost btn-xs" id="btnCloseYarnModal" type="button">完成</button></div>
+  <div id="yarnModalBody"></div>
+</div></dialog>
+<dialog class="modal-dialog modal-sm" id="phonePreviewModal" aria-labelledby="phonePreviewTitle"><div class="modal-card">
+  <div class="modal-head"><strong id="phonePreviewTitle" class="fs-lg">手机画面预览</strong>
+    <div class="fx g6"><button class="btn btn-ghost btn-xs" id="btnPrevRoleToggle" type="button">切买家视角</button><button class="btn btn-ghost btn-xs" id="btnClosePhonePreview" type="button">关闭</button></div>
+  </div><div id="phonePreviewBody"></div>
+</div></dialog>
+<dialog class="modal-dialog drawer-dialog" id="weaverDrawerModal" aria-labelledby="weaverDrawerTitle"><div class="modal-card drawer-card">
+  <div class="modal-head" style="padding-bottom:10px;border-bottom:1px solid var(--line)">
+    <strong id="weaverDrawerTitle" class="fs-lg">织女详情</strong><button class="btn btn-ghost btn-xs" id="btnCloseWeaverDrawer" type="button">关闭</button></div>
+  <div id="weaverDrawerBody" class="col g12"></div>
+</div></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true">
   <span id="toastText"></span>
-  <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+  <div class="fx g6 shrink0" style="display:inline-flex">
     <button class="toast-undo" id="toastUndo" type="button" style="display:none">撤销</button>
-    <button class="toast-close" id="toastCloseBtn" type="button" aria-label="关闭提示" style="display:none">关</button>
-  </div>
+    <button class="toast-close" id="toastCloseBtn" type="button" aria-label="关闭提示" style="display:none">关</button></div>
 </div>
-
 <script type="module" src="./src/console.js"></script>
 </body>
 </html>
