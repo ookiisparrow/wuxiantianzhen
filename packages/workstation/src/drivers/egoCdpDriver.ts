@@ -178,9 +178,6 @@ function checkNonZeroBizCode(obj: Record<string, unknown>): { failed: boolean; c
   if (errCode === undefined || errCode === null) return { failed: false, codeStr: "" };
   const codeStr = String(errCode).trim();
   if (codeStr === "" || codeStr === "0") return { failed: false, codeStr };
-  if (codeStr === "10000" && obj.err_no === undefined && obj.errno === undefined) {
-    return { failed: false, codeStr };
-  }
   return { failed: true, codeStr };
 }
 

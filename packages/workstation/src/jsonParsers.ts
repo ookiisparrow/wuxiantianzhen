@@ -359,9 +359,8 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       extractPostAddrPart(receiver.post_addr, "city") ||
       asStr(receiver.city);
     const city = rawCity || province;
-    const isMaskedReceiver = asInt(receiver.can_view) === 2;
-    const resolvedProvince = province || (isMaskedReceiver ? "待核对" : "浙江省");
-    const resolvedCity = city || (isMaskedReceiver ? "待核对" : "杭州市");
+    const resolvedProvince = province || "待核对";
+    const resolvedCity = city || "待核对";
     const maskedName = asStr(receiver.post_receiver ?? receiver.receiver_name) || `买家_${shopOrderId.slice(-6)}*`;
     const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel) || "138****0000";
     const buyerWords = asStr(order.buyer_words);
@@ -643,11 +642,72 @@ export interface ParsedParcelCenterResult {
   pickupScheduledOnlyCount: number;
   pickedUpCount: number;
   signedCount: number;
+  cancelledSkipped?: number;
+}
+
+const PARCEL_EXCEPTION_SUBTYPE_LABELS: Readonly<Record<string, string>> = {
+  GOT_PRE_TIMEOUT: "即将揽收超时",
+  COLLECT_PRE_TIMEOUT: "即将揽收超时",
+  GOT_TIMEOUT: "揽收超时",
+  COLLECT_TIMEOUT: "揽收超时",
+  DELIVERY_PRE_TIMEOUT: "即将发运超时",
+  SHIP_PRE_TIMEOUT: "即将发运超时",
+  DELIVERY_TIMEOUT: "发运超时",
+  TRANSIT_TIMEOUT: "滞留",
+  STAY_TIMEOUT: "滞留",
+  COLLECT_FAIL: "揽收失败",
+  GOT_FAIL: "揽收失败",
+  SIGN_EXCEPTION: "派送异常",
+  DISPATCH_EXCEPTION: "派送异常",
+  DELIVER_EXCEPTION: "派送异常",
+  REJECT: "拒收",
+  BUYER_REJECT: "拒收",
+  LOST: "丢件",
+  DAMAGE: "破损",
+  DAMAGED: "破损",
+  FAKE_DELIVERY: "虚假发货",
+};
+
+const RESOLVED_PARCEL_EXCEPTION_RE =
+  /已完结|已处理|已忽略|已解决|已关闭|resolved|handled|processed|closed|ignored/i;
+
+function isCancelledParcel(pkg: Record<string, unknown>, packageState: number | undefined): boolean {
+  if (packageState === 8) return true;
+  const onlineTrackStatus = asStr(pkg.online_send_track_status ?? pkg.onlineSendTrackStatus).toLowerCase();
+  if (
+    onlineTrackStatus === "shop_canceled" ||
+    onlineTrackStatus === "canceled" ||
+    onlineTrackStatus === "cancelled"
+  ) {
+    return true;
+  }
+  const stateDesc = asStr(pkg.packageStateDesc ?? pkg.stateDesc);
+  if (stateDesc && /取消|作废/.test(stateDesc)) return true;
+  return false;
+}
+
+function isResolvedParcelException(ex: Record<string, unknown>): boolean {
+  const statusDesc = asStr(ex.statusDesc ?? ex.handleStatusDesc ?? ex.stateDesc);
+  if (statusDesc && RESOLVED_PARCEL_EXCEPTION_RE.test(statusDesc)) return true;
+  if (asInt(ex.dealState) === 2) return true;
+  const dealStateStr = asStr(ex.dealState);
+  if (dealStateStr && RESOLVED_PARCEL_EXCEPTION_RE.test(dealStateStr)) return true;
+  if (asInt(ex.exceptionStatus) === 2) return true;
+  const exStatusStr = asStr(ex.exceptionStatus);
+  if (exStatusStr && RESOLVED_PARCEL_EXCEPTION_RE.test(exStatusStr)) return true;
+  return false;
 }
 
 export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCenterResult {
   if (!isRecord(payload)) {
-    return { logisticsRows: [], anomalyItems: [], pickupScheduledOnlyCount: 0, pickedUpCount: 0, signedCount: 0 };
+    return {
+      logisticsRows: [],
+      anomalyItems: [],
+      pickupScheduledOnlyCount: 0,
+      pickedUpCount: 0,
+      signedCount: 0,
+      cancelledSkipped: 0,
+    };
   }
   const data = isRecord(payload.data) ? payload.data : payload;
   const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
@@ -656,16 +716,21 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
   let pickupScheduledOnlyCount = 0;
   let pickedUpCount = 0;
   let signedCount = 0;
+  let cancelledSkipped = 0;
 
   for (const pkg of list) {
     if (!isRecord(pkg)) continue;
+    const packageState = asInt(pkg.packageState);
+    if (isCancelledParcel(pkg, packageState)) {
+      cancelledSkipped++;
+      continue;
+    }
     const trackNo = asStr(pkg.trackNo ?? pkg.trackingNo ?? pkg.logistics_no);
     if (!trackNo) continue;
 
     const carrierCode = normalizeCarrierCode(asStr(pkg.express) || asStr(pkg.expressName));
     // IRON RULE: collectTime === 0 means NOT YET PICKED UP (only pickup_scheduled, NEVER shipped!)
     const pickedUpAtMs = normalizeDoudianEpochMs(pkg.collectTime);
-    const packageState = asInt(pkg.packageState);
     const signedAtMs =
       normalizeDoudianEpochMs(pkg.signTime ?? pkg.signedTime) ??
       (packageState === 3 || packageState === 4 || /已签收/.test(asStr(pkg.packageStateDesc ?? pkg.stateDesc))
@@ -679,12 +744,18 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
       if (typeof ex === "string") {
         for (const a of extractActiveParcelAnomalies(ex)) activeAnomalies.add(a);
       } else if (isRecord(ex)) {
-        const statusDesc = asStr(ex.statusDesc ?? ex.handleStatusDesc ?? ex.stateDesc);
-        if (/已完结|已处理|已忽略/.test(statusDesc)) continue;
-        const name = asStr(ex.exceptionName ?? ex.name ?? ex.typeName ?? ex.desc);
+        if (isResolvedParcelException(ex)) continue;
+        const subTypeRaw = asStr(ex.exceptionSubType ?? ex.exceptionType);
+        const mappedSubType = subTypeRaw ? (PARCEL_EXCEPTION_SUBTYPE_LABELS[subTypeRaw.toUpperCase()] ?? "") : "";
+        const name = asStr(ex.exceptionName ?? ex.name ?? ex.typeName ?? ex.desc) || mappedSubType;
         const detail = asStr(ex.exceptionDesc ?? ex.detail);
-        for (const a of extractActiveParcelAnomalies(name, detail)) activeAnomalies.add(a);
-        if (detail) descParts.push(detail);
+        const reason = asStr(ex.reason);
+        const extraText = [detail, reason].filter(Boolean).join(" ");
+        for (const a of extractActiveParcelAnomalies(name || detail || subTypeRaw, extraText)) {
+          activeAnomalies.add(a);
+        }
+        const descText = [detail, reason && reason !== detail ? reason : ""].filter(Boolean).join("：");
+        if (descText) descParts.push(descText);
       }
     }
     const anomalyTypes = [...activeAnomalies];
@@ -777,7 +848,7 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
     }
   }
 
-  return { logisticsRows, anomalyItems, pickupScheduledOnlyCount, pickedUpCount, signedCount };
+  return { logisticsRows, anomalyItems, pickupScheduledOnlyCount, pickedUpCount, signedCount, cancelledSkipped };
 }
 
 // ============================================================================
@@ -946,15 +1017,29 @@ export interface ParsedShippingBillResult {
   errors: string[];
 }
 
+function parseSettlementTimestampMs(raw: unknown): number | undefined {
+  const epoch = normalizeDoudianEpochMs(raw);
+  if (epoch !== undefined) return epoch;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    if (!clean) return undefined;
+    const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(clean) ? clean.replace(/\s+/, "T") : clean;
+    const ms = Date.parse(normalized);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
 export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBillResult {
   if (!isRecord(payload)) return { bills: [], rawLineCount: 0, duplicatesSkipped: 0, cancelledRefundRowsSkipped: 0, errors: [] };
   const data = isRecord(payload.data) ? payload.data : payload;
   const list = Array.isArray(data.list) ? data.list : Array.isArray(payload.data) ? payload.data : [];
-  const bills: DouyinShippingBillInputRow[] = [];
+  const billsByTrack = new Map<string, Array<{ bill: DouyinShippingBillInputRow; sortTsMs?: number; orderIdx: number }>>();
   const seen = new Set<string>();
   const errors: string[] = [];
   let duplicatesSkipped = 0;
   let cancelledRefundRowsSkipped = 0;
+  let orderIdx = 0;
 
   for (const row of list) {
     if (!isRecord(row)) continue;
@@ -985,7 +1070,7 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
 
     const feeCategoryId = asStr(row.feeCategoryId ?? row.feeName);
     const rawBillId = asStr(row.id ?? row.billId);
-    const ts = asStr(row.settlementTime ?? row.settleTime ?? row.orderId);
+    const ts = asStr(row.settlementTime ?? row.settleTime ?? row.bizTime ?? row.orderId);
     // F-04: Emit per-line un-aggregated bill items with each line's own stable billKey so Day 1 + Day 2 never double-count
     const billKey = rawBillId
       ? `${trackingNo}|id:${rawBillId}`
@@ -1001,11 +1086,37 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
       continue;
     }
 
-    bills.push({
-      trackingNo,
-      totalCostFen: amountFen,
-      billKey,
+    const sortTsMs = parseSettlementTimestampMs(
+      row.settleTime ?? row.settlementTime ?? row.bizTime ?? row.billTime ?? row.createTime ?? row.gmtCreate,
+    );
+    const group = billsByTrack.get(trackingNo) ?? [];
+    group.push({
+      bill: {
+        trackingNo,
+        totalCostFen: amountFen,
+        billKey,
+      },
+      sortTsMs,
+      orderIdx: orderIdx++,
     });
+    billsByTrack.set(trackingNo, group);
+  }
+
+  // Group and sort each trackingNo chronologically (earliest settleTime/bizTime first, positive before negative reversals on ties)
+  const bills: DouyinShippingBillInputRow[] = [];
+  for (const group of billsByTrack.values()) {
+    group.sort((a, b) => {
+      if (a.sortTsMs !== undefined && b.sortTsMs !== undefined && a.sortTsMs !== b.sortTsMs) {
+        return a.sortTsMs - b.sortTsMs;
+      }
+      const aNeg = a.bill.totalCostFen < 0 ? 1 : 0;
+      const bNeg = b.bill.totalCostFen < 0 ? 1 : 0;
+      if (aNeg !== bNeg) return aNeg - bNeg;
+      return a.orderIdx - b.orderIdx;
+    });
+    for (const item of group) {
+      bills.push(item.bill);
+    }
   }
 
   return { bills, rawLineCount: list.length, duplicatesSkipped, cancelledRefundRowsSkipped, errors };
@@ -1097,8 +1208,10 @@ export function mergeDoudianParcelResponses(
 ): ParsedParcelCenterResult {
   const byKey = new Map<string, ParsedParcelLogisticsRow>();
   const anomalyByKey = new Map<string, ParsedParcelCenterResult["anomalyItems"][number]>();
+  let cancelledSkipped = 0;
   for (const r of responses) {
     const parsed = parseDoudianParcelCenterJson(r.body);
+    cancelledSkipped += parsed.cancelledSkipped ?? 0;
     for (const row of parsed.logisticsRows) {
       const key = `${row.externalOrderId}|${row.trackingNo}`;
       const prev = byKey.get(key);
@@ -1153,6 +1266,7 @@ export function mergeDoudianParcelResponses(
     pickupScheduledOnlyCount,
     pickedUpCount,
     signedCount,
+    cancelledSkipped,
   };
 }
 

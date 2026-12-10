@@ -43,7 +43,7 @@ export type CloudDatabaseLike = WxCloudDatabase | TcbCloudDatabase;
 const FORBIDDEN_WRITE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const UNSAFE_DOC_ID_RE = /[\s/?#%\\\x00-\x1f\x7f]|\.\./;
 const MAX_DOC_ID_LEN = 256;
-const MAX_TX_CONFLICT_RETRIES = 3;
+const MAX_TX_CONFLICT_RETRIES = 7;
 const TCB_ESCAPED_CODE_KEY = "__wxtz_code";
 const CLOUD_IN_CHUNK_LIMIT = 200;
 
@@ -122,7 +122,8 @@ export class WxCloudDbAdapter implements DbAdapter {
         return await this.db.runTransaction(runner);
       } catch (err: unknown) {
         if (!isRetryableTxConflictError(err) || attempt >= MAX_TX_CONFLICT_RETRIES) throw err;
-        await new Promise<void>((r) => setTimeout(r, 15 * (1 << attempt) + Math.floor(Math.random() * 20)));
+        const backoffMs = Math.min(350, 25 * (1 << attempt)) + Math.floor(Math.random() * 45);
+        await new Promise<void>((r) => setTimeout(r, backoffMs));
       }
     }
   }

@@ -37,7 +37,7 @@ function renderOnlinePostBody(): string {
       <div class="field aftersale-field">
         <span>售后状态</span>
         <div class="aurora-select aftersale-select" role="combobox" aria-expanded="false" tabindex="0">
-          <input id="aftersale_status" type="hidden" value="" />
+          <input id="aftersale_status" type="search" class="aurora-select-search-input" autocomplete="off" readonly value="" aria-label="售后状态" />
           <span class="aurora-select-selection-item" id="aftersale-display">全部售后状态</span>
           <div class="aurora-select-dropdown" id="aftersale-dropdown" style="display:none;">
             <div class="aurora-select-item-option" role="option" data-val="">全部售后状态</div>
@@ -52,7 +52,13 @@ function renderOnlinePostBody(): string {
       <button type="button" id="btn-open-drawer" class="btn-accent">发起寄件</button>
     </section>
 
+    <div class="download_guidePopover__3-m6Z" id="download-guide-popover" role="tooltip">
+      <span>提示：可下载抖店官方打印组件提升批量打单体验</span>
+      <button type="button" class="popover-dismiss-btn" id="btn-dismiss-guide" aria-label="关闭引导">×</button>
+    </div>
+
     <section class="table-wrap">
+      <div id="table-spinner" class="aurora-spin" aria-live="polite" style="display:none;"><span class="aurora-spin-dot"></span><span>加载中...</span></div>
       <table class="orders-table">
         <thead>
           <tr>
@@ -79,6 +85,7 @@ function renderOnlinePostBody(): string {
         <button type="button" class="aurora-drawer-close" aria-label="Close">×</button>
       </div>
       <div class="drawer-body">
+        <div id="drawer-spinner" class="aurora-spin" aria-live="polite" style="display:none;"><span class="aurora-spin-dot"></span><span>报价加载中...</span></div>
         <div class="drawer-block sender-address-block">
           <div class="block-label">发货地址</div>
           <div class="aurora-select sender-aurora-select" role="combobox" aria-expanded="false">
@@ -173,6 +180,26 @@ function renderOnlinePostScript(): string {
   const btnOpenDrawer = document.getElementById("btn-open-drawer");
   const cbSelectAll = document.getElementById("cb-select-all");
   const toastRoot = document.getElementById("toast-root");
+  const tableSpinner = document.getElementById("table-spinner");
+  const drawerSpinner = document.getElementById("drawer-spinner");
+  const guidePopover = document.getElementById("download-guide-popover");
+  const btnDismissGuide = document.getElementById("btn-dismiss-guide");
+  if (btnDismissGuide && guidePopover) {
+    btnDismissGuide.addEventListener("click", () => {
+      guidePopover.style.display = "none";
+    });
+  }
+
+  function setSpinning(el, active) {
+    if (!el) return;
+    if (active) {
+      el.style.display = "flex";
+      el.classList.add("aurora-spin-spinning");
+    } else {
+      el.classList.remove("aurora-spin-spinning");
+      el.style.display = "none";
+    }
+  }
 
   const drawer = document.getElementById("dispatch-drawer");
   const drawerCloseBtn = drawer.querySelector(".aurora-drawer-close");
@@ -320,47 +347,57 @@ function renderOnlinePostScript(): string {
   }
 
   async function loadPendingOrders() {
-    const q = String(orderIdInput.value || "").trim();
-    const qs = new URLSearchParams({
-      appid: "1",
-      source: "online_send",
-      deliver_type: "5",
-      tab: "stock_up",
-      order_status: "stock_up",
-      scene: "1",
-      page: "0",
-      pageSize: "100",
-      _bid: "ffa_order",
-      aid: "4272",
-    });
-    if (q) qs.set("order_id", q);
-    if (state.aftersaleFilter) qs.set("aftersale_status", state.aftersaleFilter);
-    const resp = await window.fetch("/api/order/searchlist?" + qs.toString(), { credentials: "include" });
-    const body = await resp.json().catch(() => null);
-    state.pendingOrders = Array.isArray(body && body.data) ? body.data : [];
-    renderPendingTable();
+    setSpinning(tableSpinner, true);
+    try {
+      const q = String(orderIdInput.value || "").trim();
+      const qs = new URLSearchParams({
+        appid: "1",
+        source: "online_send",
+        deliver_type: "5",
+        tab: "stock_up",
+        order_status: "stock_up",
+        scene: "1",
+        page: "0",
+        pageSize: "100",
+        _bid: "ffa_order",
+        aid: "4272",
+      });
+      if (q) qs.set("order_id", q);
+      if (state.aftersaleFilter) qs.set("aftersale_status", state.aftersaleFilter);
+      const resp = await window.fetch("/api/order/searchlist?" + qs.toString(), { credentials: "include" });
+      const body = await resp.json().catch(() => null);
+      state.pendingOrders = Array.isArray(body && body.data) ? body.data : [];
+      renderPendingTable();
+    } finally {
+      window.setTimeout(() => setSpinning(tableSpinner, false), 30);
+    }
   }
 
   async function loadShippedPackages() {
-    const q = String(orderIdInput.value || "").trim();
-    const qs = new URLSearchParams({
-      appid: "1",
-      source: "online_send",
-      deliver_type: "5",
-      deliver_goods_status: "deliver_goods_finish",
-      package_type: "0",
-      page: "0",
-      pageSize: "50",
-      order: "desc",
-      order_by: "fetch_tracking_no_time",
-      _bid: "ffa_order",
-      aid: "4272",
-    });
-    if (q) qs.set("order_id_or_track_no", q);
-    const resp = await window.fetch("/api/order/searchPackageList?" + qs.toString(), { credentials: "include" });
-    const body = await resp.json().catch(() => null);
-    state.shippedPackages = Array.isArray(body && body.data) ? body.data : [];
-    renderShippedTable();
+    setSpinning(tableSpinner, true);
+    try {
+      const q = String(orderIdInput.value || "").trim();
+      const qs = new URLSearchParams({
+        appid: "1",
+        source: "online_send",
+        deliver_type: "5",
+        deliver_goods_status: "deliver_goods_finish",
+        package_type: "0",
+        page: "0",
+        pageSize: "50",
+        order: "desc",
+        order_by: "fetch_tracking_no_time",
+        _bid: "ffa_order",
+        aid: "4272",
+      });
+      if (q) qs.set("order_id_or_track_no", q);
+      const resp = await window.fetch("/api/order/searchPackageList?" + qs.toString(), { credentials: "include" });
+      const body = await resp.json().catch(() => null);
+      state.shippedPackages = Array.isArray(body && body.data) ? body.data : [];
+      renderShippedTable();
+    } finally {
+      window.setTimeout(() => setSpinning(tableSpinner, false), 30);
+    }
   }
 
   function switchTab(nextTab) {
@@ -519,11 +556,16 @@ function renderOnlinePostScript(): string {
       return;
     }
     drawer.style.display = "flex";
-    const addrResp = await window.fetch("/shopuser/tshopuser/getAfterSaleList?page=1&pageSize=500&sort=2&source=send_deliver&_bid=ffa_order&aid=4272", { credentials: "include" });
-    const addrBody = await addrResp.json().catch(() => null);
-    state.addresses = Array.isArray(addrBody && addrBody.data && addrBody.data.address_list) ? addrBody.data.address_list : [];
-    renderSenderOptions("");
-    await refreshDrawerQuotes();
+    setSpinning(drawerSpinner, true);
+    try {
+      const addrResp = await window.fetch("/shopuser/tshopuser/getAfterSaleList?page=1&pageSize=500&sort=2&source=send_deliver&_bid=ffa_order&aid=4272", { credentials: "include" });
+      const addrBody = await addrResp.json().catch(() => null);
+      state.addresses = Array.isArray(addrBody && addrBody.data && addrBody.data.address_list) ? addrBody.data.address_list : [];
+      renderSenderOptions("");
+      await refreshDrawerQuotes();
+    } finally {
+      window.setTimeout(() => setSpinning(drawerSpinner, false), 30);
+    }
   }
 
   function closeDispatchDrawer() {
@@ -582,7 +624,11 @@ function renderOnlinePostScript(): string {
     const data = (body && body.data) || {};
     const okList = Array.isArray(data.success_fetch_tracking_no_list) ? data.success_fetch_tracking_no_list : [];
     const failList = [
-      ...(Array.isArray(data.fail_fetch_list) ? data.fail_fetch_list : []),
+      ...(Array.isArray(data.fail_fetch_tracking_no_list)
+        ? data.fail_fetch_tracking_no_list
+        : Array.isArray(data.fail_fetch_list)
+          ? data.fail_fetch_list
+          : []),
       ...(Array.isArray(data.fail_deliver_list) ? data.fail_deliver_list : []),
     ];
     if (failList.length > 0 && okList.length > 0) {
@@ -942,7 +988,13 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
     .block-label { font-weight: 600; margin-bottom: 8px; color: #293b63; }
     .sender-aurora-select { width: 100%; }
     .aurora-select-selector { display: flex; align-items: center; gap: 6px; }
-    .aurora-select-input { width: 1px; height: 1px; opacity: 0.01; min-width: 0; padding: 0; border: 0; }
+    .aurora-select-input, .aurora-select-search-input { width: 1px; height: 1px; opacity: 0.01; min-width: 0; padding: 0; border: 0; position: absolute; pointer-events: none; }
+    .download_guidePopover__3-m6Z { position: fixed; right: 16px; bottom: 16px; z-index: 150; background: #fffbe6; border: 1px solid #ffe58f; color: #614700; padding: 8px 12px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); display: flex; align-items: center; gap: 8px; font-size: 12px; }
+    .popover-dismiss-btn { border: none; background: transparent; padding: 0 4px; cursor: pointer; font-size: 14px; color: #8c6d1f; }
+    .aurora-spin { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 12px; background: rgba(255,255,255,0.88); color: #293b63; font-size: 13px; border-bottom: 1px solid #f0f1f5; }
+    .aurora-spin-dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #293b63; border-top-color: transparent; display: inline-block; }
+    .aurora-spin-spinning .aurora-spin-dot { animation: twin-spin 0.8s linear infinite; }
+    @keyframes twin-spin { to { transform: rotate(360deg); } }
     .carrier-cards-list { display: flex; flex-wrap: wrap; gap: 10px; }
     .expressCard__item { padding: 10px 14px; border: 1px solid #c9cdd4; border-radius: 6px; cursor: pointer; background: #fff; min-width: 140px; }
     .expressCardActive { border-color: #293b63; background: #eef2ff; font-weight: 600; }
@@ -1072,6 +1124,12 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
     async function layer5TTGCaptchaTrap(urlStr, init) {
       const resp = await nativeFetch(urlStr, init);
       if (isChaosUrl(urlStr)) return resp;
+      try {
+        const refreshedCsrf = resp.headers.get("x-ware-csrf-token") || resp.headers.get("x-secsdk-csrf-token");
+        if (refreshedCsrf && urlStr.includes("/common/index/index")) {
+          window.__twinSecsdkCsrf = refreshedCsrf;
+        }
+      } catch {}
       const bdturing = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters");
       if (!bdturing) return resp;
 
@@ -1082,14 +1140,15 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
       return nativeFetch(urlStr, init);
     }
 
-    // Layer 2: secsdk.csrf automatic HEAD preflight & x-secsdk-csrf-token injection on POST
+    // Layer 2: secsdk.csrf automatic HEAD /getSecsdkCsrfToken preflight & x-secsdk-csrf-token injection on POST
     async function layer4SecsdkCsrf(urlStr, init) {
       const method = String((init && init.method) || "GET").toUpperCase();
       if (method === "POST" && !isChaosUrl(urlStr)) {
         if (!window.__twinSecsdkCsrf) {
           try {
-            const headResp = await nativeFetch(urlStr, { method: "HEAD", credentials: "include" });
+            const headResp = await nativeFetch("/getSecsdkCsrfToken", { method: "HEAD", credentials: "include" });
             window.__twinSecsdkCsrf =
+              headResp.headers.get("x-ware-csrf-token") ||
               headResp.headers.get("x-secsdk-csrf-token") ||
               (window.__INITIAL_USER_INFO__ && window.__INITIAL_USER_INFO__.data && window.__INITIAL_USER_INFO__.data.token) ||
               "twin_csrf_hdr";
@@ -1102,8 +1161,12 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
       return layer5TTGCaptchaTrap(urlStr, init);
     }
 
-    // Layer 3: bdms msToken attachment
+    // Layer 3: bdms msToken attachment (GET only — matching live #9 where raw fetch POST only gets x-secsdk-csrf-token)
     function layer3BdmsMsToken(urlStr, init) {
+      const method = String((init && init.method) || "GET").toUpperCase();
+      if (method !== "GET") {
+        return layer4SecsdkCsrf(urlStr, init);
+      }
       const tok =
         (window.__INITIAL_USER_INFO__ && window.__INITIAL_USER_INFO__.data && window.__INITIAL_USER_INFO__.data.token) ||
         "twin_ms_token";
@@ -1111,8 +1174,12 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
       return layer4SecsdkCsrf(taggedUrl, init);
     }
 
-    // Layer 4: verifyFp telemetry tagger
+    // Layer 4: verifyFp telemetry tagger (GET only — matching live #9)
     function layer2VerifyFp(urlStr, init) {
+      const method = String((init && init.method) || "GET").toUpperCase();
+      if (method !== "GET") {
+        return layer3BdmsMsToken(urlStr, init);
+      }
       const taggedUrl = appendQueryParam(urlStr, "verifyFp", "verify_twin_fp");
       return layer3BdmsMsToken(taggedUrl, init);
     }
@@ -1132,13 +1199,38 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
       return layer2VerifyFp(input, init);
     };
 
-    // Real RFC 6455 WebSocket-backed window.frontierInstance.fws with reconnect_swap support
+    // Real RFC 6455 WebSocket-backed window.frontierInstance.fws with pbbp2.Frame shape,
+    // "hi" heartbeats, multi-item "230001" frames, and real socket disconnect/reconnect_swap support
     const encoder = new TextEncoder();
+    let frontierSeqId = 0;
     function createFrontierSocket() {
       const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = wsProto + "//" + location.host + "/ws/frontier";
       const listeners = new Map();
       const ws = new WebSocket(wsUrl);
+      let manualClose = false;
+      let reconnectScheduled = false;
+
+      const emitMessage = (frame, rawData) => {
+        const set = listeners.get("message");
+        if (!set) return;
+        for (const fn of [...set]) {
+          try {
+            fn({ message: frame, data: rawData });
+          } catch {}
+        }
+      };
+
+      const scheduleReconnect = () => {
+        if (manualClose || reconnectScheduled) return;
+        reconnectScheduled = true;
+        window.setTimeout(() => {
+          if (window.frontierInstance && window.frontierInstance.fws === fws) {
+            window.frontierInstance.fws = createFrontierSocket();
+          }
+        }, 120);
+      };
+
       const fws = {
         get readyState() {
           return ws.readyState;
@@ -1156,16 +1248,45 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
           if (set) set.delete(fn);
         },
         close() {
+          manualClose = true;
           try { ws.close(); } catch {}
         },
       };
 
+      ws.addEventListener("close", () => {
+        const closeListeners = listeners.get("close");
+        if (closeListeners) {
+          for (const fn of [...closeListeners]) {
+            try { fn({ type: "close" }); } catch {}
+          }
+        }
+        scheduleReconnect();
+      });
+
       ws.addEventListener("message", (ev) => {
         const raw = typeof ev.data === "string" ? ev.data : "";
         if (!raw) return;
+        if (raw === "hi") {
+          frontierSeqId += 1;
+          const hbBytes = encoder.encode("hi");
+          emitMessage(
+            {
+              payload: hbBytes,
+              payloadType: "text/plain;charset=utf-8",
+              textPayload: "hi",
+              service: 1,
+              method: 0,
+              headers: [{ key: "frame_type", value: "heartbeat" }],
+              SeqID: frontierSeqId,
+            },
+            "hi",
+          );
+          return;
+        }
         let parsed = null;
         try { parsed = JSON.parse(raw); } catch {}
         if (parsed && typeof parsed === "object" && parsed.__twinCmd === "reconnect_swap") {
+          manualClose = true;
           try { ws.close(); } catch {}
           window.frontierInstance.fws = createFrontierSocket();
           return;
@@ -1174,13 +1295,22 @@ export function renderDigitalTwinPage(params: DigitalTwinPageParams): string {
           notifyCaptchaSolved();
           return;
         }
+        frontierSeqId += 1;
         const bytes = encoder.encode(raw);
-        const set = listeners.get("message");
-        if (set) {
-          for (const fn of [...set]) {
-            try { fn({ message: { payload: bytes } }); } catch {}
-          }
-        }
+        const isTodo230001 = Boolean(parsed && typeof parsed === "object" && Array.isArray(parsed["230001"]));
+        const frame = {
+          payload: bytes,
+          payloadType: "text/plain;charset=utf-8",
+          textPayload: raw,
+          service: isTodo230001 ? 20046 : 10001,
+          method: 1,
+          headers: [
+            { key: "biz_type", value: isTodo230001 ? "230001" : "fxg_frontier" },
+            { key: "content_type", value: "application/json;charset=utf-8" },
+          ],
+          SeqID: frontierSeqId,
+        };
+        emitMessage(frame, raw);
       });
 
       return fws;

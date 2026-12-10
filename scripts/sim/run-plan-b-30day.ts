@@ -18,6 +18,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -56,10 +57,40 @@ import {
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const DEV_SERVER_SCRIPT = path.join(REPO_ROOT, "scripts/dev-server.ts");
-const SIM_PORT = 3898;
+const SIM_PORT = Number(process.env.WXTZ_PLAN_B_PORT || 3898);
 const SIM_HOST = "127.0.0.1";
 const BASE_URL = `http://${SIM_HOST}:${SIM_PORT}`;
 const ADMIN_PASSCODE = "PlanB_30Day_Sim_Pass_2026!";
+
+const STRIPPED_LIVE_ENV_KEYS = [
+  "WXTZ_DOUDIAN_APP_KEY",
+  "WXTZ_DOUDIAN_APP_SECRET",
+  "WXTZ_DOUDIAN_ACCESS_TOKEN",
+  "WXTZ_ARIA_HEALER_URL",
+  "WXTZ_ARIA_HEALER_KEY",
+  "WXTZ_CLOUD_ENV",
+  "TCB_ENV_ID",
+] as const;
+
+function buildIsolatedEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of STRIPPED_LIVE_ENV_KEYS) {
+    delete env[key];
+  }
+  return {
+    ...env,
+    WXTZ_SIM_ONLY: "1",
+    WXTZ_DISABLE_BROWSER_PKILL: "1",
+    WXTZ_OVERRIDE_PATH:
+      overrides.WXTZ_OVERRIDE_PATH ?? path.join(os.tmpdir(), `wxtz-plan-b-override-${process.pid}.json`),
+    WXTZ_WORKSTATION_TOKEN:
+      overrides.WXTZ_WORKSTATION_TOKEN ?? `plan_b_ephemeral_${crypto.randomBytes(12).toString("hex")}`,
+    ...overrides,
+  };
+}
 
 // Anchor Day 1 at 2027-03-01 10:00:00 CST so all 30 simulated days stay cleanly inside
 // one calendar month (March 2027) and never collide with dev seed timestamps.
@@ -472,6 +503,8 @@ async function main(): Promise<void> {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-sim-plan-b-"));
   const tmpDataDir = path.join(tmpRoot, "data");
   const tmpHotFolder = path.join(tmpRoot, "hotfolder");
+  const wsOverridePath = path.join(tmpRoot, "locators.override.json");
+  const wsToken = `plan_b_tok_${crypto.randomBytes(12).toString("hex")}`;
   const dbFilePath = path.join(tmpDataDir, "db.json");
   fs.mkdirSync(tmpDataDir, { recursive: true });
   fs.mkdirSync(tmpHotFolder, { recursive: true });
@@ -479,9 +512,34 @@ async function main(): Promise<void> {
   let serverChild: ChildProcess | null = null;
   const serverStderr: string[] = [];
 
+  let cleanupPromise: Promise<void> | null = null;
+  const runCleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      const child = serverChild;
+      serverChild = null;
+      await killChildCleanly(child);
+      try {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {}
+    })();
+    return cleanupPromise;
+  };
+
+  const onSigInt = () => {
+    console.warn("[PlanB-30Day-Sim] Received SIGINT, tearing down isolated dev-server...");
+    void runCleanup().finally(() => process.exit(130));
+  };
+  const onSigTerm = () => {
+    console.warn("[PlanB-30Day-Sim] Received SIGTERM, tearing down isolated dev-server...");
+    void runCleanup().finally(() => process.exit(143));
+  };
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+
   try {
     // ------------------------------------------------------------------------
-    // 1. Spawn Isolated Real HTTP scripts/dev-server.ts on 127.0.0.1:3898
+    // 1. Spawn Isolated Real HTTP scripts/dev-server.ts
     // ------------------------------------------------------------------------
     serverChild = spawn(
       process.execPath,
@@ -496,10 +554,11 @@ async function main(): Promise<void> {
       ],
       {
         cwd: REPO_ROOT,
-        env: {
-          ...process.env,
+        env: buildIsolatedEnv(process.env, {
           WXTZ_ADMIN_PASSCODE: ADMIN_PASSCODE,
-        },
+          WXTZ_OVERRIDE_PATH: wsOverridePath,
+          WXTZ_WORKSTATION_TOKEN: wsToken,
+        }),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
@@ -2330,10 +2389,9 @@ async function main(): Promise<void> {
     }
     process.exitCode = 1;
   } finally {
-    await killChildCleanly(serverChild);
-    try {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    } catch {}
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    await runCleanup();
   }
 }
 

@@ -196,6 +196,7 @@ export class WorkstationAutopilotEngine {
   private dailyClockTimer?: NodeJS.Timeout;
   private frontierTimer?: NodeJS.Timeout;
   private lastFrontierCruiseWakeAt = 0;
+  private lastFrontierAftersaleWakeAt = 0;
   private lastReconcileSuccessDateKey?: string;
   private lastDispatchSuccessDateKey?: string;
   private cancelPickupCooldownUntil = new Map<string, number>();
@@ -426,8 +427,11 @@ export class WorkstationAutopilotEngine {
     if (res.deferredUnpairedOrders.length > 0) {
       this.log("warn", `热文件夹暂缓 ${res.deferredUnpairedOrders.length} 份未配对订单表（等待同批售后表）`);
     }
+    if (res.warnings.length > 0) {
+      this.log("warn", `热文件夹扫描跳过部分异常行（${res.warnings.length} 条警告）：${res.warnings.slice(0, 2).join("；")}`);
+    }
     if (res.errors.length > 0) {
-      this.log("warn", `热文件夹扫描存在 ${res.errors.length} 条告警：${res.errors.slice(0, 2).join("；")}`);
+      this.log("warn", `热文件夹扫描存在 ${res.errors.length} 条错误：${res.errors.slice(0, 2).join("；")}`);
     }
     this.emit();
     return res;
@@ -506,6 +510,7 @@ export class WorkstationAutopilotEngine {
     wsReadyState: number | null;
     events: FrontierPushEvent[];
     triggeredAction?: string;
+    triggeredActions?: string[];
   }> {
     if (this.running) {
       return {
@@ -537,26 +542,40 @@ export class WorkstationAutopilotEngine {
       recentEvents: nextRecent,
     };
 
-    let triggeredAction: string | undefined;
+    const triggeredActions: string[] = [];
     if (!this.running && !this.riskPaused && this.config.enableFrontierPush !== false && drained.events.length > 0) {
       const hasExportReady = drained.events.some((e) => e.kind === "export_ready");
-      const hasOrderOrAftersale = drained.events.some(
-        (e) => e.kind === "aftersale_alert" || e.kind === "new_order" || e.kind === "urgent_ship",
-      );
+      const aftersaleEvent = drained.events.find((e) => e.kind === "aftersale_alert");
+      const orderOrUrgentEvent = drained.events.find((e) => e.kind === "new_order" || e.kind === "urgent_ship");
+
       if (hasExportReady) {
-        triggeredAction = "scan_csv_hotfolder";
+        triggeredActions.push("scan_csv_hotfolder");
         this.log("info", "收到抖店 Frontier 导出就绪推送，自动触发热文件夹扫描");
         void this.scanCsvHotFolder().catch(() => {});
-      } else if (hasOrderOrAftersale) {
-        const nowMs = this.nowFn();
-        if (nowMs - this.lastFrontierCruiseWakeAt >= 30_000) {
+      }
+
+      const nowMs = this.nowFn();
+      if (aftersaleEvent) {
+        const canWakeAftersale =
+          this.lastFrontierAftersaleWakeAt === 0 || nowMs - this.lastFrontierAftersaleWakeAt >= 5_000;
+        if (canWakeAftersale) {
+          this.lastFrontierAftersaleWakeAt = nowMs;
+          triggeredActions.push("sync_orders");
+          this.log("info", `收到抖店 Frontier 售后高优推送（${aftersaleEvent.summary}），立即唤醒抓单拦退`);
+          void this.runOrdersAndStockCruise({ pullOnly: true, forceFull: true }).catch(() => {});
+        }
+      } else if (orderOrUrgentEvent) {
+        const canWakeCruise =
+          this.lastFrontierCruiseWakeAt === 0 || nowMs - this.lastFrontierCruiseWakeAt >= 30_000;
+        if (canWakeCruise) {
           this.lastFrontierCruiseWakeAt = nowMs;
-          triggeredAction = "sync_orders";
-          this.log("info", `收到抖店 Frontier 实时推送（${drained.events[0]!.summary}），自动唤醒抓单拦退`);
+          triggeredActions.push("sync_orders");
+          this.log("info", `收到抖店 Frontier 实时推送（${orderOrUrgentEvent.summary}），自动唤醒抓单拦退`);
           void this.runOrdersAndStockCruise({ pullOnly: true }).catch(() => {});
         }
       }
     }
+    const triggeredAction = triggeredActions.length > 0 ? triggeredActions.join("+") : undefined;
 
     if (drained.events.length > 0 || prevInstalled !== drained.installed || prevReady !== drained.wsReadyState) {
       this.emit();
@@ -566,7 +585,7 @@ export class WorkstationAutopilotEngine {
       installed: drained.installed,
       wsReadyState: drained.wsReadyState,
       events: drained.events,
-      ...(triggeredAction ? { triggeredAction } : {}),
+      ...(triggeredAction ? { triggeredAction, triggeredActions } : {}),
     };
   }
 

@@ -227,14 +227,86 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
 
 function getDoudianInitialToken() {
   try {
-    return String(window.__INITIAL_USER_INFO__?.data?.token || "").trim();
+    return String(window.__INITIAL_USER_INFO__?.data?.token || window.__INITIAL_USER_INFO__?.token || "").trim();
   } catch {
     return "";
   }
 }
 
+function hasTokenInInit(initObj) {
+  try {
+    if (!initObj || typeof initObj !== "object") return false;
+    const hdrs = initObj.headers;
+    if (hdrs) {
+      if (typeof Headers !== "undefined" && hdrs instanceof Headers) {
+        if (hdrs.get("__token") || hdrs.get("x-__token")) return true;
+      } else if (typeof hdrs === "object") {
+        for (const [k, v] of Object.entries(hdrs)) {
+          if (/^(?:x-)?__token$/i.test(k) && String(v || "").trim()) return true;
+        }
+      }
+    }
+    if (typeof initObj.body === "string" && /(?:^|[?&])__token=|["']__token["']\\s*:/.test(initObj.body)) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function withDoudianToken(rawUrl, token) {
+  const enc = encodeURIComponent(token);
+  if (/[?&]__token=/.test(rawUrl)) {
+    return rawUrl.replace(/([?&]__token=)[^&#]*/, "$1" + enc);
+  }
+  const hashIdx = rawUrl.indexOf("#");
+  const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+  const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : "";
+  return base + (base.includes("?") ? "&" : "?") + "__token=" + enc + hash;
+}
+
+function replaceTokenInInit(initObj, token) {
+  if (!initObj || typeof initObj !== "object") return initObj;
+  const next = { ...initObj };
+  try {
+    if (initObj.headers) {
+      if (typeof Headers !== "undefined" && initObj.headers instanceof Headers) {
+        const h = new Headers(initObj.headers);
+        if (h.has("__token")) h.set("__token", token);
+        if (h.has("x-__token")) h.set("x-__token", token);
+        next.headers = h;
+      } else if (typeof initObj.headers === "object") {
+        const h = { ...initObj.headers };
+        for (const k of Object.keys(h)) {
+          if (/^(?:x-)?__token$/i.test(k)) h[k] = token;
+        }
+        next.headers = h;
+      }
+    }
+    if (typeof initObj.body === "string") {
+      if (/(?:^|&)__token=/.test(initObj.body)) {
+        next.body = initObj.body.replace(/((?:^|&)__token=)[^&]*/, "$1" + encodeURIComponent(token));
+      } else if (/["']__token["']\\s*:/.test(initObj.body)) {
+        try {
+          const parsedBody = JSON.parse(initObj.body);
+          if (parsedBody && typeof parsedBody === "object" && "__token" in parsedBody) {
+            parsedBody.__token = token;
+            next.body = JSON.stringify(parsedBody);
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return next;
+}
+
 async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = false) {
-  const reqUrl = String(url || "");
+  let reqUrl = String(url || "");
+  if (!_csrfRetried && !/[?&]__token=/.test(reqUrl) && !hasTokenInInit(init)) {
+    const initialToken = getDoudianInitialToken();
+    if (initialToken) {
+      reqUrl = withDoudianToken(reqUrl, initialToken);
+    }
+  }
   if (/\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) {
     return {
       ok: false,
@@ -403,13 +475,18 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
           const refJson = await refResp.json().catch(() => null);
           const freshToken = String(refJson?.data?.token || "").trim();
           if (freshToken) {
-            if (window.__INITIAL_USER_INFO__?.data) {
-              window.__INITIAL_USER_INFO__.data.token = freshToken;
-            }
-            const nextUrl = /[?&]__token=/.test(reqUrl)
-              ? reqUrl.replace(/([?&]__token=)[^&]*/, "$1" + encodeURIComponent(freshToken))
-              : reqUrl + (reqUrl.includes("?") ? "&" : "?") + "__token=" + encodeURIComponent(freshToken);
-            return await safeFetchJson(nextUrl, init, timeoutMs, true);
+            try {
+              if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") {
+                window.__INITIAL_USER_INFO__ = { data: { token: freshToken } };
+              } else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") {
+                window.__INITIAL_USER_INFO__.data = { token: freshToken };
+              } else {
+                window.__INITIAL_USER_INFO__.data.token = freshToken;
+              }
+            } catch {}
+            const nextUrl = withDoudianToken(reqUrl, freshToken);
+            const nextInit = replaceTokenInInit(init, freshToken);
+            return await safeFetchJson(nextUrl, nextInit, timeoutMs, true);
           }
         } catch {}
       }

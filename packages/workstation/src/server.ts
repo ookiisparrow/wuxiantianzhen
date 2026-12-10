@@ -195,7 +195,7 @@ function timingSafeTokenEquals(actual: string, expected: string): boolean {
 }
 
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
-  const overridePath = opts.overridePath ?? DEFAULT_OVERRIDE_PATH;
+  const overridePath = opts.overridePath ?? (process.env.WXTZ_OVERRIDE_PATH?.trim() || DEFAULT_OVERRIDE_PATH);
   const resolvedStatePath = opts.statePath !== undefined ? opts.statePath : (opts.transport ? null : DEFAULT_STATE_PATH);
   const persisted = loadWorkstationState(resolvedStatePath);
   const mergedInit: Partial<WorkstationConfig> = {
@@ -847,6 +847,7 @@ if (isDirectEntry()) {
   const envStatePath = process.env.WXTZ_STATE_PATH?.trim();
   const envQueuePath = process.env.WXTZ_QUEUE_PATH?.trim();
   const envWalPath = process.env.WXTZ_DISPATCH_WAL_PATH?.trim();
+  const envOverridePath = process.env.WXTZ_OVERRIDE_PATH?.trim();
   const envHotFolderDir = process.env.WXTZ_HOT_FOLDER_DIR?.trim();
   const { server, wsHub, closeTransport } = createWorkstationServer({
     port,
@@ -854,6 +855,7 @@ if (isDirectEntry()) {
     ...(envStatePath ? { statePath: envStatePath } : {}),
     ...(envQueuePath ? { queuePath: envQueuePath } : {}),
     ...(envWalPath ? { dispatchCheckpointPath: envWalPath } : {}),
+    ...(envOverridePath ? { overridePath: envOverridePath } : {}),
     ...(envHotFolderDir ? { initialConfig: { csvHotFolderDir: envHotFolderDir } } : {}),
   });
   server.listen(port, host, () => {

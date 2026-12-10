@@ -79,16 +79,14 @@ const REFUND_COLUMNS: Record<string, readonly string[]> = {
   reason: ["售后原因", "退款原因", "申请原因"],
 };
 
-const EXPLICIT_AFTERSALE_HEADER_ALIASES: readonly string[] = [
+const EXPLICIT_AFTERSALE_ID_ALIASES: readonly string[] = [
   "售后单号",
   "售后单编号",
   "售后服务单号",
   "售后编号",
-  "售后类型",
-  "售后原因",
-  "退款原因",
-  "申请原因",
 ];
+
+const SUMMARY_ROW_LABEL_RE = /^(?:合计|总计|小计|汇总)[:：]?$/;
 
 const PARCEL_CENTER_COLUMNS: Record<string, readonly string[]> = {
   trackingNo: ["运单号", "快递单号", "物流单号"],
@@ -138,7 +136,8 @@ const AFTERSALE_CLOSED_SUCCESS_RE = /(?:撤销|撤回|取消申请|关闭|拒绝
 const AFTERSALE_DONE_CELL_RE = /(?:退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成|成功|完成)/;
 const AFTERSALE_EXPLICIT_ACTIVE_CELL_RE =
   /(?:待商家|等待商家|待平台|待买家|等待买家|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
-const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|撤回|取消|拒绝|驳回|审核不通过/;
+const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|撤回|取消|驳回|审核不通过|平台(?:已)?拒绝/;
+const AFTERSALE_MERCHANT_REJECTED_RE = /拒绝/;
 const AFTERSALE_FALLBACK_ACTIVE_CELL_RE = /申请|退货/;
 const AFTERSALE_CONFIRMED_REFUNDING_RE =
   /(?:待平台|平台介入|客服介入|仲裁|待买家退货|等待买家退货|待买家寄回|待商家收货|等待商家收货|待退货|待收货|退货中|已同意)/;
@@ -260,11 +259,11 @@ export function detectDouyinCsvKind(headers: readonly string[]): DetectedDouyinC
   const hasQty = hasAnyHeader(normalized, ORDER_COLUMNS.qty!);
   const hasPaid = hasAnyHeader(normalized, ORDER_COLUMNS.paid!);
   const hasRefundStatus = hasAnyHeader(normalized, REFUND_COLUMNS.refundStatus!);
-  const hasExplicitAftersale = hasAnyHeader(normalized, EXPLICIT_AFTERSALE_HEADER_ALIASES);
+  const hasExplicitAftersaleId = hasAnyHeader(normalized, EXPLICIT_AFTERSALE_ID_ALIASES);
   const hasTrackingNo = hasAnyHeader(normalized, PARCEL_CENTER_COLUMNS.trackingNo!);
   const hasBillAmount = hasAnyHeader(normalized, SHIPPING_BILL_COLUMNS.amountYuan!);
 
-  if (hasOrderId && hasRefundStatus && hasExplicitAftersale) return "refunds";
+  if (hasOrderId && hasRefundStatus && hasExplicitAftersaleId) return "refunds";
   if (hasOrderId && hasSkuCode && hasQty && hasPaid) return "orders";
   if (hasTrackingNo && hasBillAmount) return "shipping_bills";
   if (hasOrderId && hasRefundStatus) return "refunds";
@@ -373,6 +372,9 @@ function classifyRefundCsvStatus(
   if (AFTERSALE_CLOSED_CELL_RE.test(scan)) {
     return { kind: "closed" };
   }
+  if (AFTERSALE_MERCHANT_REJECTED_RE.test(scan)) {
+    return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
+  }
   if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) {
     const stage = AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)
       ? "confirmed"
@@ -384,6 +386,15 @@ function classifyRefundCsvStatus(
   return { kind: "unknown" };
 }
 
+function isSummaryRow(cells: readonly string[]): boolean {
+  for (let i = 0; i < cells.length; i++) {
+    const val = cleanCell(cells[i]);
+    if (!val) continue;
+    return SUMMARY_ROW_LABEL_RE.test(val);
+  }
+  return false;
+}
+
 function parseDouyinTable(table: readonly (readonly string[])[], fileName?: string): ParsedDouyinCsvBundle {
   if (table.length === 0) {
     return {
@@ -393,8 +404,22 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       warnings: [fileName ? `文件「${fileName}」内容为空` : "表格内容为空"],
     };
   }
-  const headers = table[0]!.map(cleanCell);
-  const kind = detectDouyinCsvKind(headers);
+  const maxHeaderScan = Math.min(table.length, 20);
+  let headerRowIdx = 0;
+  let headers = table[0]!.map(cleanCell);
+  let kind = detectDouyinCsvKind(headers);
+  if (kind === "unknown") {
+    for (let r = 1; r < maxHeaderScan; r++) {
+      const candidateHeaders = table[r]!.map(cleanCell);
+      const candidateKind = detectDouyinCsvKind(candidateHeaders);
+      if (candidateKind !== "unknown") {
+        headerRowIdx = r;
+        headers = candidateHeaders;
+        kind = candidateKind;
+        break;
+      }
+    }
+  }
   const warnings: string[] = [];
 
   if (kind === "unknown") {
@@ -413,8 +438,9 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       return { kind: "orders", headers, rowCount: 0, orderRows: [], warnings: missing.map((m) => `订单表缺少列：${m}`) };
     }
     const orderRows: ParsedDouyinOrderCsvRow[] = [];
-    for (let i = 1; i < table.length; i++) {
+    for (let i = headerRowIdx + 1; i < table.length; i++) {
       const cells = table[i]!;
+      if (isSummaryRow(cells)) continue;
       const line = i + 1;
       const externalOrderId = cleanCell(cells[idx.externalOrderId!]);
       const parentExternalOrderId = idx.parentExternalOrderId !== undefined ? cleanCell(cells[idx.parentExternalOrderId]) : "";
@@ -480,8 +506,9 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
     const refundRows: ParsedDouyinRefundCsvRow[] = [];
     const closedSet = new Set<string>();
     const activeSet = new Set<string>();
-    for (let i = 1; i < table.length; i++) {
+    for (let i = headerRowIdx + 1; i < table.length; i++) {
       const cells = table[i]!;
+      if (isSummaryRow(cells)) continue;
       const line = i + 1;
       const externalOrderId = cleanCell(cells[idx.externalOrderId!]);
       if (isBadOrderId(externalOrderId)) {
@@ -528,8 +555,9 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       return { kind: "logistics", headers, rowCount: 0, logisticsRows: [], warnings: missing.map((m) => `包裹中心表缺少必需列：${m}`) };
     }
     const byKey = new Map<string, ParsedDouyinLogisticsCsvRow>();
-    for (let i = 1; i < table.length; i++) {
+    for (let i = headerRowIdx + 1; i < table.length; i++) {
       const cells = table[i]!;
+      if (isSummaryRow(cells)) continue;
       const line = i + 1;
       const externalOrderId = cleanCell(cells[idx.externalOrderId!]);
       const trackingNo = cleanCell(cells[idx.trackingNo!]);
@@ -593,8 +621,9 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
   }
   const shippingBillRows: ParsedDouyinShippingBillCsvRow[] = [];
   const occByTrackSig = new Map<string, number>();
-  for (let i = 1; i < table.length; i++) {
+  for (let i = headerRowIdx + 1; i < table.length; i++) {
     const cells = table[i]!;
+    if (isSummaryRow(cells)) continue;
     const line = i + 1;
     const trackingNo = cleanCell(cells[idx.trackingNo!]);
     if (!trackingNo) {

@@ -21,6 +21,7 @@ export const UNPAIRED_ORDERS_DEFER_REASON =
 
 const TEMP_FILE_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
 const SUPPORTED_SPREADSHEET_EXTS = new Set([".csv", ".xlsx"]);
+const FATAL_STRUCTURAL_WARNING_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败/;
 
 export interface CsvHotFolderCloudClient {
   invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T>;
@@ -43,6 +44,7 @@ export interface CsvHotFolderIngestedFile {
   sha256: string;
   kind: DetectedDouyinCsvKind;
   rowCount: number;
+  warnings?: string[];
 }
 
 export interface CsvHotFolderDeferredOrderFile {
@@ -57,6 +59,7 @@ export interface CsvHotFolderScanResult {
   skippedDuplicateFiles: number;
   ingestedFiles: CsvHotFolderIngestedFile[];
   deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[];
+  warnings: string[];
   errors: string[];
   committedOrders: number;
   committedRefunds: number;
@@ -92,6 +95,7 @@ interface ParsedFileBase {
   sha256: string;
   mtimeMs: number;
   rowCount: number;
+  warnings?: string[];
 }
 
 interface ParsedOrdersFile extends ParsedFileBase {
@@ -333,6 +337,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
 
   const ingestedFiles: CsvHotFolderIngestedFile[] = [];
   const deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[] = [];
+  const warnings: string[] = [];
   const errors: string[] = [];
   const cancelPickupSet = new Set<string>();
 
@@ -381,9 +386,40 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       continue;
     }
 
-    if (bundle.warnings.length > 0) {
-      errors.push(`${candidate.fileName}: ${bundle.warnings.join("；")}`);
+    const parsedRowCount =
+      bundle.kind === "orders"
+        ? (bundle.orderRows ?? []).length
+        : bundle.kind === "refunds"
+          ? (bundle.refundRows ?? []).length + (bundle.closedRefundExternalIds ?? []).length
+          : bundle.kind === "logistics"
+            ? (bundle.logisticsRows ?? []).length
+            : (bundle.shippingBillRows ?? []).length;
+
+    const bundleErrors = Array.isArray((bundle as { errors?: unknown }).errors)
+      ? ((bundle as { errors?: unknown[] }).errors ?? []).map((e) => String(e)).filter(Boolean)
+      : [];
+    const fatalWarnings = bundle.warnings.filter((w) => FATAL_STRUCTURAL_WARNING_RE.test(w));
+
+    if (bundleErrors.length > 0 || fatalWarnings.length > 0) {
+      const reasons = [
+        ...bundleErrors,
+        ...fatalWarnings,
+        ...bundle.warnings.filter((w) => !FATAL_STRUCTURAL_WARNING_RE.test(w)),
+      ];
+      errors.push(`${candidate.fileName}: ${reasons.join("；")}`);
       continue;
+    }
+
+    if (bundle.warnings.length > 0 && parsedRowCount === 0) {
+      errors.push(`${candidate.fileName}: 无有效可入库行 (${bundle.warnings.join("；")})`);
+      continue;
+    }
+
+    const fileWarnings = bundle.warnings.length > 0 ? [...bundle.warnings] : undefined;
+    if (fileWarnings) {
+      for (const w of fileWarnings) {
+        warnings.push(`${candidate.fileName}: ${w}`);
+      }
     }
 
     switch (bundle.kind) {
@@ -397,6 +433,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           kind: "orders",
           rows,
           rowCount: rows.length,
+          ...(fileWarnings ? { warnings: fileWarnings } : {}),
         });
         break;
       }
@@ -411,6 +448,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           rows,
           closedRefundExternalIds: bundle.closedRefundExternalIds ?? [],
           rowCount: rows.length,
+          ...(fileWarnings ? { warnings: fileWarnings } : {}),
         });
         break;
       }
@@ -424,6 +462,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           kind: "logistics",
           rows,
           rowCount: rows.length,
+          ...(fileWarnings ? { warnings: fileWarnings } : {}),
         });
         break;
       }
@@ -437,6 +476,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
           kind: "shipping_bills",
           bills,
           rowCount: bills.length,
+          ...(fileWarnings ? { warnings: fileWarnings } : {}),
         });
         break;
       }
@@ -456,6 +496,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       sha256: file.sha256,
       kind: file.kind,
       rowCount: file.rowCount,
+      ...(file.warnings && file.warnings.length > 0 ? { warnings: file.warnings } : {}),
     });
     if (archiveProcessed) {
       try {
@@ -621,6 +662,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     skippedDuplicateFiles,
     ingestedFiles,
     deferredUnpairedOrders,
+    warnings,
     errors,
     committedOrders,
     committedRefunds,

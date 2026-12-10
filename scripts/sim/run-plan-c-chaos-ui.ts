@@ -48,12 +48,49 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 
 const DEV_SERVER_HOST = "127.0.0.1";
-const DEV_SERVER_PORT = 3897;
-const CHAOS_PROXY_PORT = 3896;
-const WORKSTATION_PORT = 3887;
+const DEV_SERVER_PORT = Number(process.env.WXTZ_PLAN_C_DEV_PORT || 3897);
+const CHAOS_PROXY_PORT = Number(process.env.WXTZ_PLAN_C_PROXY_PORT || 3896);
+const WORKSTATION_PORT = Number(process.env.WXTZ_PLAN_C_WS_PORT || 3887);
 const ADMIN_PASSCODE = "PlanCChaosPass!2026";
 const EGO_SPACE_NAME = "wxtz-plan-c-admin-ui";
 const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
+
+const STRIPPED_LIVE_ENV_KEYS = [
+  "WXTZ_DOUDIAN_APP_KEY",
+  "WXTZ_DOUDIAN_APP_SECRET",
+  "WXTZ_DOUDIAN_ACCESS_TOKEN",
+  "WXTZ_ARIA_HEALER_URL",
+  "WXTZ_ARIA_HEALER_KEY",
+  "WXTZ_CLOUD_ENV",
+  "TCB_ENV_ID",
+] as const;
+
+function buildIsolatedEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of STRIPPED_LIVE_ENV_KEYS) {
+    delete env[key];
+  }
+  return {
+    ...env,
+    WXTZ_SIM_ONLY: "1",
+    WXTZ_DISABLE_BROWSER_PKILL: "1",
+    WXTZ_OVERRIDE_PATH:
+      overrides.WXTZ_OVERRIDE_PATH ?? path.join(os.tmpdir(), `wxtz-plan-c-override-${process.pid}.json`),
+    WXTZ_WORKSTATION_TOKEN:
+      overrides.WXTZ_WORKSTATION_TOKEN ?? `plan_c_ephemeral_${crypto.randomBytes(12).toString("hex")}`,
+    ...overrides,
+  };
+}
+
+interface PlanCActiveResources {
+  ws: ReturnType<typeof createWorkstationServer> | null;
+  chaosProxy: ChaosProxyHandle | null;
+  egoChild: ChildProcess | null;
+  egoSpaceTouched: boolean;
+}
 
 type ScenarioKey = "c1" | "c2" | "c3";
 
@@ -154,7 +191,11 @@ async function readStreamBuffer(req: http.IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-async function startIsolatedDevServer(dataDir: string, workstationToken: string): Promise<DevServerHandle> {
+async function startIsolatedDevServer(
+  dataDir: string,
+  workstationToken: string,
+  overridePath: string,
+): Promise<DevServerHandle> {
   fs.mkdirSync(dataDir, { recursive: true });
   const devScript = path.join(REPO_ROOT, "scripts", "dev-server.ts");
   const child = spawn(
@@ -175,11 +216,11 @@ async function startIsolatedDevServer(dataDir: string, workstationToken: string)
     {
       cwd: REPO_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
+      env: buildIsolatedEnv(process.env, {
         WXTZ_ADMIN_PASSCODE: ADMIN_PASSCODE,
+        WXTZ_OVERRIDE_PATH: overridePath,
         WXTZ_WORKSTATION_TOKEN: workstationToken,
-      },
+      }),
     },
   );
 
@@ -541,7 +582,11 @@ function buildDoudianSearchListOrderItems(count: number, idPrefix: string): Arra
 // ============================================================================
 // Scenario C1 · Network Chaos Proxy + 10-Way Concurrent JWT Single-Flight Refresh
 // ============================================================================
-async function runC1(dev: DevServerHandle, tmpRoot: string): Promise<Record<string, unknown>> {
+async function runC1(
+  dev: DevServerHandle,
+  tmpRoot: string,
+  active: PlanCActiveResources,
+): Promise<Record<string, unknown>> {
   console.log("\n=== [C1] Real HTTP Network Chaos Proxy + 10-Way Concurrent JWT Single-Flight + 600-Row Chunked Commit ===");
   await resetDevServer(dev);
 
@@ -564,6 +609,7 @@ async function runC1(dev: DevServerHandle, tmpRoot: string): Promise<Record<stri
   await sleep(60);
 
   const chaosProxy = await startChaosProxy(dev.apiUrl);
+  active.chaosProxy = chaosProxy;
   const c1OrderPrefix = "790000000000000";
   const mockOrders600 = buildDoudianSearchListOrderItems(600, c1OrderPrefix);
 
@@ -628,6 +674,7 @@ async function runC1(dev: DevServerHandle, tmpRoot: string): Promise<Record<stri
     ws.server.once("error", reject);
     ws.server.listen(WORKSTATION_PORT, DEV_SERVER_HOST, () => resolve());
   });
+  active.ws = ws;
 
   try {
     // ------------------------------------------------------------------------
@@ -785,9 +832,11 @@ async function runC1(dev: DevServerHandle, tmpRoot: string): Promise<Record<stri
     console.log("  [C1b PASS] 600-row chunked commit under jitter + 502/504:", JSON.stringify(c1bSummary));
     return { c1a: c1aSummary, c1b: c1bSummary };
   } finally {
+    if (active.ws === ws) active.ws = null;
     ws.wsHub.closeAll();
     await Promise.resolve(ws.closeTransport?.());
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
+    if (active.chaosProxy === chaosProxy) active.chaosProxy = null;
     await chaosProxy.close();
   }
 }
@@ -1368,14 +1417,24 @@ function resolveEgoBin(): string {
   return fs.existsSync(DEFAULT_EGO_BIN) ? DEFAULT_EGO_BIN : "ego-browser";
 }
 
-function runEgoBrowserScript<T>(scriptBody: string, outFile: string, timeoutMs = 150_000): Promise<T> {
+function runEgoBrowserScript<T>(
+  scriptBody: string,
+  outFile: string,
+  opts: {
+    timeoutMs?: number;
+    env: NodeJS.ProcessEnv;
+    onSpawn?: (child: ChildProcess | null) => void;
+  },
+): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 150_000;
   const egoBin = resolveEgoBin();
   const wrapped = `;{\n${scriptBody}\n}\n`;
   return new Promise((resolve, reject) => {
     const child = spawn(egoBin, ["nodejs"], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: opts.env,
     });
+    opts.onSpawn?.(child);
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
@@ -1387,10 +1446,12 @@ function runEgoBrowserScript<T>(scriptBody: string, outFile: string, timeoutMs =
     child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
     child.on("error", (err) => {
       clearTimeout(timer);
+      opts.onSpawn?.(null);
       reject(new Error(`Failed to spawn ${egoBin}: ${err.message}`));
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      opts.onSpawn?.(null);
       if (fs.existsSync(outFile)) {
         try {
           const parsed = JSON.parse(fs.readFileSync(outFile, "utf8")) as T;
@@ -1407,10 +1468,53 @@ function runEgoBrowserScript<T>(scriptBody: string, outFile: string, timeoutMs =
   });
 }
 
+async function closeDedicatedEgoSpace(childEnv: NodeJS.ProcessEnv): Promise<void> {
+  const egoBin = resolveEgoBin();
+  const outFile = path.join(os.tmpdir(), `wxtz-plan-c-ego-cleanup-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
+  const scriptBody = `
+const fs = await import("node:fs");
+const SPACE_NAME = ${JSON.stringify(EGO_SPACE_NAME)};
+const existing = await listTaskSpaces();
+for (const s of existing) {
+  if (s.name !== SPACE_NAME) continue;
+  try {
+    const t = s.ownership === "user"
+      ? await claimTaskSpace(s.id)
+      : s.ownership === "agentDelegatedToUser"
+        ? await takeOverTaskSpace(s.id)
+        : await taskSpace(s.id);
+    await t.finish({ keep: [] });
+  } catch {}
+}
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8");
+`;
+  await new Promise<void>((resolve) => {
+    const child = spawn(egoBin, ["nodejs"], { stdio: ["pipe", "pipe", "pipe"], env: childEnv });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      try { fs.rmSync(outFile, { force: true }); } catch {}
+      resolve();
+    }, 12_000);
+    child.on("error", () => {
+      clearTimeout(timer);
+      try { fs.rmSync(outFile, { force: true }); } catch {}
+      resolve();
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      try { fs.rmSync(outFile, { force: true }); } catch {}
+      resolve();
+    });
+    child.stdin.end(`;{\n${scriptBody}\n}\n`, "utf8");
+  });
+}
+
 async function runC3(
   dev: DevServerHandle,
   tmpRoot: string,
   c3WsToken: string,
+  overridePath: string,
+  active: PlanCActiveResources,
 ): Promise<Record<string, unknown>> {
   console.log(`\n=== [C3] Real ego lite Admin Console UI E2E (space: "${EGO_SPACE_NAME}") ===`);
   await resetDevServer(dev);
@@ -1492,6 +1596,7 @@ async function runC3(
     ws.server.once("error", reject);
     ws.server.listen(WORKSTATION_PORT, DEV_SERVER_HOST, () => resolve());
   });
+  active.ws = ws;
 
   try {
     // Trip riskPaused via public delta-probe path BEFORE opening the Admin Console UI
@@ -1783,6 +1888,7 @@ try {
 }
 `;
 
+    active.egoSpaceTouched = true;
     const c3Res = await runEgoBrowserScript<{
       ok: boolean;
       bannerText: string;
@@ -1793,7 +1899,15 @@ try {
       commitChunks: Array<{ orderCount: number; refundCount: number; confirmZero: boolean }>;
       pageErrors: string[];
       consoleErrors: string[];
-    }>(scriptBody, outFile);
+    }>(scriptBody, outFile, {
+      env: buildIsolatedEnv(process.env, {
+        WXTZ_OVERRIDE_PATH: overridePath,
+        WXTZ_WORKSTATION_TOKEN: c3WsToken,
+      }),
+      onSpawn: (child) => {
+        active.egoChild = child;
+      },
+    });
 
     assert.equal(c3Res.ok, true);
     assert.equal(c3Res.pageErrors.length, 0, `Uncaught page errors: ${c3Res.pageErrors.join(" | ")}`);
@@ -1832,6 +1946,7 @@ try {
     console.log("  [C3 PASS] Real ego lite Admin Console UI E2E:", JSON.stringify(summary));
     return summary;
   } finally {
+    if (active.ws === ws) active.ws = null;
     ws.wsHub.closeAll();
     await Promise.resolve(ws.closeTransport?.());
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
@@ -1842,30 +1957,73 @@ async function main(): Promise<void> {
   const selected = parseSelectedScenarios(process.argv.slice(2));
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-plan-c-"));
   const c3WsToken = `plan-c3-ws-${crypto.randomBytes(12).toString("hex")}`;
+  const overridePath = path.join(tmpRoot, "locators.override.json");
   const devDataDir = path.join(tmpRoot, "dev-data");
   let dev: DevServerHandle | undefined;
-
-  const cleanup = async () => {
-    if (dev) {
-      await dev.stop();
-      dev = undefined;
-    }
-    try {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    } catch {
-      // ignore temp cleanup errors
-    }
+  const active: PlanCActiveResources = {
+    ws: null,
+    chaosProxy: null,
+    egoChild: null,
+    egoSpaceTouched: false,
   };
 
-  process.on("SIGINT", () => {
-    void cleanup().finally(() => process.exit(130));
-  });
-  process.on("SIGTERM", () => {
-    void cleanup().finally(() => process.exit(143));
-  });
+  let cleanupPromise: Promise<void> | null = null;
+  const cleanup = (fromSignal = false): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      if (active.egoChild && active.egoChild.exitCode === null) {
+        try { active.egoChild.kill("SIGTERM"); } catch {}
+        active.egoChild = null;
+      }
+      if (active.ws) {
+        const wsHandle = active.ws;
+        active.ws = null;
+        try { wsHandle.wsHub.closeAll(); } catch {}
+        await Promise.resolve(wsHandle.closeTransport?.()).catch(() => {});
+        await new Promise<void>((resolve) => {
+          try { wsHandle.server.close(() => resolve()); } catch { resolve(); }
+        });
+      }
+      if (active.chaosProxy) {
+        const proxyHandle = active.chaosProxy;
+        active.chaosProxy = null;
+        await proxyHandle.close().catch(() => {});
+      }
+      if (dev) {
+        const devHandle = dev;
+        dev = undefined;
+        await devHandle.stop().catch(() => {});
+      }
+      if (fromSignal && active.egoSpaceTouched) {
+        await closeDedicatedEgoSpace(
+          buildIsolatedEnv(process.env, {
+            WXTZ_OVERRIDE_PATH: overridePath,
+            WXTZ_WORKSTATION_TOKEN: c3WsToken,
+          }),
+        ).catch(() => {});
+      }
+      try {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup errors
+      }
+    })();
+    return cleanupPromise;
+  };
+
+  const onSigInt = () => {
+    console.warn("[PLAN C] Received SIGINT, cleaning up dev-server, ws, chaosProxy, and ego space...");
+    void cleanup(true).finally(() => process.exit(130));
+  };
+  const onSigTerm = () => {
+    console.warn("[PLAN C] Received SIGTERM, cleaning up dev-server, ws, chaosProxy, and ego space...");
+    void cleanup(true).finally(() => process.exit(143));
+  };
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
   try {
-    dev = await startIsolatedDevServer(devDataDir, c3WsToken);
+    dev = await startIsolatedDevServer(devDataDir, c3WsToken, overridePath);
     const report: Record<string, unknown> = {
       ok: true,
       scenariosRun: [...selected],
@@ -1877,19 +2035,21 @@ async function main(): Promise<void> {
     };
 
     if (selected.has("c1")) {
-      report.c1 = await runC1(dev, tmpRoot);
+      report.c1 = await runC1(dev, tmpRoot, active);
     }
     if (selected.has("c2")) {
       report.c2 = await runC2(dev);
     }
     if (selected.has("c3")) {
-      report.c3 = await runC3(dev, tmpRoot, c3WsToken);
+      report.c3 = await runC3(dev, tmpRoot, c3WsToken, overridePath, active);
     }
 
     console.log("\n=== PLAN C SUMMARY ===");
     console.log(JSON.stringify(report, null, 2));
   } finally {
-    await cleanup();
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    await cleanup(false);
   }
 }
 

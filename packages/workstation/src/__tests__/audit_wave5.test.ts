@@ -1689,8 +1689,10 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
   });
   assert.equal(billParsed.cancelledRefundRowsSkipped, 1);
   assert.equal(billParsed.bills.length, 2);
-  assert.equal(billParsed.bills[0]?.totalCostFen, -120, "Non-cancel negative bill adjustment must emit signed negative Fen row");
-  assert.equal(billParsed.bills[1]?.totalCostFen, 500, "Integer settlementAmount without unit=fen must parse as yuan -> 500 fen");
+  assert.equal(billParsed.bills[0]?.totalCostFen, 500, "Integer settlementAmount without unit=fen must parse as yuan -> 500 fen and sort before negative reversal on same trackingNo");
+  assert.equal(billParsed.bills[1]?.totalCostFen, -120, "Non-cancel negative bill adjustment must emit signed negative Fen row after positive charge");
+  const adjRow = billParsed.bills.find((b) => b.totalCostFen === -120);
+  assert.ok(adjRow, "Expected -120 fen adjustment row");
 
   // Standalone Day-2 negative freight adjustment reconciles against ShipmentDoc.shippingCostFen and still blocks net < 0
   const billNow = 1_760_000_000_000;
@@ -1711,7 +1713,7 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
     bills: [{ trackingNo: "YT999", totalCostFen: 500, billKey: "YT999|id:d1" }],
   });
   await billCloud.invoke("admin.reconcileDouyinShippingBills", {
-    bills: [billParsed.bills[0]!],
+    bills: [adjRow!],
   });
   const shipAfterNeg = await dbBill.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, "ship_w3_neg_1");
   assert.equal(shipAfterNeg?.shippingCostFen, 380, "Day-2 standalone -120 fen adjustment must settle YT999 to 380 fen");

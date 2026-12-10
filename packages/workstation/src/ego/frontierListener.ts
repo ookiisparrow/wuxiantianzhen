@@ -5,7 +5,13 @@ const URGENT_SHIP_KW_RE = /催发|加急|超时|即将超时|明日达|优先发
 const NEW_ORDER_KW_RE = /新订单|新成交|待发货|已付款|新下单|下单|order/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof ArrayBuffer) &&
+    !ArrayBuffer.isView(value)
+  );
 }
 
 function asStr(value: unknown): string {
@@ -14,17 +20,65 @@ function asStr(value: unknown): string {
   return "";
 }
 
+function decodePayloadText(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "hi") return null;
+    return trimmed;
+  }
+  if (raw instanceof Uint8Array) {
+    const text = new TextDecoder("utf-8").decode(raw).trim();
+    return text && text !== "hi" ? text : null;
+  }
+  if (raw instanceof ArrayBuffer) {
+    const text = new TextDecoder("utf-8").decode(new Uint8Array(raw)).trim();
+    return text && text !== "hi" ? text : null;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    const view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const text = new TextDecoder("utf-8").decode(view).trim();
+    return text && text !== "hi" ? text : null;
+  }
+  return null;
+}
+
 function tryParseJsonObject(raw: unknown): Record<string, unknown> | null {
   if (isRecord(raw)) return raw;
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{")) return null;
+  const text = decodePayloadText(raw);
+  if (!text || !text.startsWith("{")) return null;
   try {
-    const parsed: unknown = JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(text);
     return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function isKnownFrontierObject(obj: Record<string, unknown>): boolean {
+  return (
+    typeof obj.event_type === "string" ||
+    Array.isArray(obj["230001"]) ||
+    isRecord(obj.todo_reminder) ||
+    "todo_desc" in obj ||
+    "todo_num" in obj ||
+    Array.isArray(obj.web_floating_notices) ||
+    "unread_v2" in obj ||
+    obj.from === "xiaoxi_duanliandong"
+  );
+}
+
+function unwrapFrontierFrameObject(raw: unknown): Record<string, unknown> | null {
+  if (isRecord(raw)) {
+    if (isKnownFrontierObject(raw)) return raw;
+    const frame = isRecord(raw.message) ? raw.message : raw;
+    for (const candidate of [frame.textPayload, frame.payload, raw.data, frame]) {
+      if (candidate === undefined || candidate === null || candidate === raw) continue;
+      const parsed = tryParseJsonObject(candidate);
+      if (parsed && isKnownFrontierObject(parsed)) return parsed;
+    }
+    return raw;
+  }
+  return tryParseJsonObject(raw);
 }
 
 function classifyTextKind(text: string): FrontierPushEvent["kind"] {
@@ -65,13 +119,16 @@ function extractTaskIdFromAsyncPayload(rec: Record<string, unknown>): string | u
   return undefined;
 }
 
-function extractTodoReminder(rec: Record<string, unknown>): {
+interface ExtractedTodoReminder {
   todoDesc: string;
   todoNum?: number;
   jumpUrl: string;
   rawId?: string;
-} | null {
+}
+
+function extractTodoReminders(rec: Record<string, unknown>): ExtractedTodoReminder[] {
   if (Array.isArray(rec["230001"])) {
+    const items: ExtractedTodoReminder[] = [];
     for (const entry of rec["230001"]) {
       if (!isRecord(entry)) continue;
       const contentObj = tryParseJsonObject(entry.content_struct) ?? entry;
@@ -81,15 +138,15 @@ function extractTodoReminder(rec: Record<string, unknown>): {
       const rawNum = Number(reminder.todo_num ?? reminder.num ?? reminder.count);
       const todoNum = Number.isFinite(rawNum) ? rawNum : undefined;
       if (todoDesc || jumpUrl || todoNum !== undefined) {
-        return {
+        items.push({
           todoDesc,
           ...(todoNum !== undefined ? { todoNum } : {}),
           jumpUrl,
           rawId: asStr(entry.id ?? entry.notice_id) || undefined,
-        };
+        });
       }
     }
-    return null;
+    return items;
   }
 
   const reminder = isRecord(rec.todo_reminder)
@@ -97,31 +154,42 @@ function extractTodoReminder(rec: Record<string, unknown>): {
     : "todo_desc" in rec || "todo_num" in rec
       ? rec
       : null;
-  if (!reminder) return null;
+  if (!reminder) return [];
   const todoDesc = asStr(reminder.todo_desc ?? reminder.desc ?? reminder.title);
   const jumpUrl = asStr(reminder.jump_url ?? reminder.url);
   const rawNum = Number(reminder.todo_num ?? reminder.num ?? reminder.count);
   const todoNum = Number.isFinite(rawNum) ? rawNum : undefined;
-  if (!todoDesc && !jumpUrl && todoNum === undefined) return null;
-  return {
-    todoDesc,
-    ...(todoNum !== undefined ? { todoNum } : {}),
-    jumpUrl,
-    rawId: asStr(rec.id ?? rec.notice_id) || undefined,
-  };
+  if (!todoDesc && !jumpUrl && todoNum === undefined) return [];
+  return [
+    {
+      todoDesc,
+      ...(todoNum !== undefined ? { todoNum } : {}),
+      jumpUrl,
+      rawId: asStr(rec.id ?? rec.notice_id) || undefined,
+    },
+  ];
 }
 
+const FRONTIER_EVENT_PRIORITY: Readonly<Record<FrontierPushEvent["kind"], number>> = {
+  aftersale_alert: 6,
+  urgent_ship: 5,
+  export_ready: 4,
+  new_order: 3,
+  todo_update: 2,
+  other: 1,
+};
+
 /**
- * Pure classifier converting decoded Doudian Frontier WebSocket (`pbbp2.Frame.payload`) JSON into a normalized
- * `FrontierPushEvent`. Returns `null` for unactionable or noise frames.
+ * Pure multi-event classifier converting decoded Doudian Frontier WebSocket (`pbbp2.Frame`,
+ * `Uint8Array`/`textPayload`, or JSON object/string) into all normalized `FrontierPushEvent`s in the frame.
  */
-export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): FrontierPushEvent | null {
-  const rec = tryParseJsonObject(rawPayload);
-  if (!rec) return null;
+export function classifyFrontierPayloadEvents(rawPayload: unknown, nowMs?: number): FrontierPushEvent[] {
+  const rec = unwrapFrontierFrameObject(rawPayload);
+  if (!rec) return [];
   const ts = typeof nowMs === "number" && Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
 
   if (rec.event_type === "refresh_agent_team_banner") {
-    return null;
+    return [];
   }
 
   // 1. Async export / batch task completion (`ecom_ai_helper` / `EmbedHelper`)
@@ -135,37 +203,46 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
     const summary =
       asStr(banner?.banner_title ?? data?.title ?? asyncInfo?.title ?? rec.title) ||
       (taskId ? `异步导出任务 ${taskId} 已完成` : "异步导出任务已完成");
-    return {
-      id: taskId ? `export_${taskId}` : `export_${ts}`,
-      ts,
-      kind: "export_ready",
-      summary: summary.slice(0, 160),
-      rawType: "async_task_status_change",
-      ...(taskId ? { taskId } : {}),
-    };
+    return [
+      {
+        id: taskId ? `export_${taskId}` : `export_${ts}`,
+        ts,
+        kind: "export_ready",
+        summary: summary.slice(0, 160),
+        rawType: "async_task_status_change",
+        ...(taskId ? { taskId } : {}),
+      },
+    ];
   }
 
-  // 2. Real-time pending todo counters (`230001` / `todo_reminder`)
+  // 2. Real-time pending todo counters (`230001` / `todo_reminder`) — emit ALL items in multi-item arrays
   if (Array.isArray(rec["230001"]) || isRecord(rec.todo_reminder) || "todo_desc" in rec || "todo_num" in rec) {
-    const todo = extractTodoReminder(rec);
-    if (!todo) return null;
-    const combined = `${todo.todoDesc} ${todo.jumpUrl}`.trim();
-    const kind: FrontierPushEvent["kind"] = AFTERSALE_KW_RE.test(combined)
-      ? "aftersale_alert"
-      : URGENT_SHIP_KW_RE.test(combined)
-        ? "urgent_ship"
-        : "todo_update";
-    const summary =
-      todo.todoDesc ||
-      (todo.todoNum !== undefined ? `抖店待办更新（当前 ${todo.todoNum} 条）` : "抖店待办数量更新");
-    return {
-      id: todo.rawId ? `todo_${todo.rawId}` : `todo_${ts}_${todo.todoNum ?? 0}`,
-      ts,
-      kind,
-      summary: summary.slice(0, 160),
-      rawType: Array.isArray(rec["230001"]) ? "230001" : "todo_reminder",
-      ...(todo.todoNum !== undefined ? { todoNum: todo.todoNum } : {}),
-    };
+    const todos = extractTodoReminders(rec);
+    if (todos.length === 0) return [];
+    const rawType = Array.isArray(rec["230001"]) ? "230001" : "todo_reminder";
+    return todos.map((todo, idx) => {
+      const combined = `${todo.todoDesc} ${todo.jumpUrl}`.trim();
+      const kind: FrontierPushEvent["kind"] = AFTERSALE_KW_RE.test(combined)
+        ? "aftersale_alert"
+        : URGENT_SHIP_KW_RE.test(combined)
+          ? "urgent_ship"
+          : "todo_update";
+      const summary =
+        todo.todoDesc ||
+        (todo.todoNum !== undefined ? `抖店待办更新（当前 ${todo.todoNum} 条）` : "抖店待办数量更新");
+      return {
+        id: todo.rawId
+          ? `todo_${todo.rawId}`
+          : todos.length > 1
+            ? `todo_${ts}_${idx}_${todo.todoNum ?? 0}`
+            : `todo_${ts}_${todo.todoNum ?? 0}`,
+        ts,
+        kind,
+        summary: summary.slice(0, 160),
+        rawType,
+        ...(todo.todoNum !== undefined ? { todoNum: todo.todoNum } : {}),
+      };
+    });
   }
 
   // 3. Ordinary arrival notifications (`web_floating_notices` / `unread_v2`)
@@ -190,13 +267,15 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
     const summary =
       [asStr(first?.title), asStr(first?.content)].filter(Boolean).join("：") ||
       (notices.length > 0 ? "抖店实时消息通知" : "抖店未读消息更新");
-    return {
-      id: noticeId || `arrival_${ts}_${kind}`,
-      ts,
-      kind,
-      summary: summary.slice(0, 160),
-      rawType: asStr(first?.template_code ?? first?.type) || (notices.length > 0 ? "web_floating_notices" : "unread_v2"),
-    };
+    return [
+      {
+        id: noticeId || `arrival_${ts}_${kind}`,
+        ts,
+        kind,
+        summary: summary.slice(0, 160),
+        rawType: asStr(first?.template_code ?? first?.type) || (notices.length > 0 ? "web_floating_notices" : "unread_v2"),
+      },
+    ];
   }
 
   // 4. Cross-device arrival sync (`xiaoxi_duanliandong`)
@@ -205,16 +284,36 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
     const url = asStr(rec.url);
     const kind = classifyTextKind(`${title} ${url}`);
     const noticeId = asStr(rec.notice_id);
-    return {
-      id: noticeId || `shopapp_${ts}_${kind}`,
-      ts,
-      kind,
-      summary: (title || "抖店消息同步").slice(0, 160),
-      rawType: "xiaoxi_duanliandong",
-    };
+    return [
+      {
+        id: noticeId || `shopapp_${ts}_${kind}`,
+        ts,
+        kind,
+        summary: (title || "抖店消息同步").slice(0, 160),
+        rawType: "xiaoxi_duanliandong",
+      },
+    ];
   }
 
-  return null;
+  return [];
+}
+
+/**
+ * Pure single-event classifier (returns the highest-priority event in the frame, or `null` for noise).
+ * For multi-item `230001` frames, prefer `classifyFrontierPayloadEvents` to consume every item.
+ */
+export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): FrontierPushEvent | null {
+  const events = classifyFrontierPayloadEvents(rawPayload, nowMs);
+  if (events.length === 0) return null;
+  if (events.length === 1) return events[0]!;
+  let best = events[0]!;
+  for (let i = 1; i < events.length; i++) {
+    const cur = events[i]!;
+    if (FRONTIER_EVENT_PRIORITY[cur.kind] > FRONTIER_EVENT_PRIORITY[best.kind]) {
+      best = cur;
+    }
+  }
+  return best;
 }
 
 /**
@@ -232,7 +331,7 @@ export function buildFrontierInstallAndDrainSnippet(): string {
 
   const asStr = (v) => (typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "");
   const tryParse = (v) => {
-    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+    if (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v)) return v;
     if (typeof v !== "string") return null;
     const s = v.trim();
     if (!s.startsWith("{")) return null;
@@ -246,9 +345,9 @@ export function buildFrontierInstallAndDrainSnippet(): string {
   const classifyText = (txt) =>
     AFTERSALE_RE.test(txt) ? "aftersale_alert" : URGENT_RE.test(txt) ? "urgent_ship" : ORDER_RE.test(txt) ? "new_order" : "other";
 
-  const classify = (parsed) => {
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    if (parsed.event_type === "refresh_agent_team_banner") return null;
+  const classifyAll = (parsed) => {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    if (parsed.event_type === "refresh_agent_team_banner") return [];
     const ts = Date.now();
     if (parsed.event_type === "async_task_status_change") {
       const data = parsed.data && typeof parsed.data === "object" ? parsed.data : null;
@@ -263,48 +362,52 @@ export function buildFrontierInstallAndDrainSnippet(): string {
         taskId = asStr(pb?.task_id ?? pb?.taskId ?? pb?.id);
       }
       const summary = asStr(banner?.banner_title ?? data?.title ?? asyncInfo?.title ?? parsed.title) || (taskId ? "异步导出任务 " + taskId + " 已完成" : "异步导出任务已完成");
-      return {
+      return [{
         id: taskId ? "export_" + taskId : "export_" + ts,
         ts,
         kind: "export_ready",
         summary: summary.slice(0, 160),
         rawType: "async_task_status_change",
         ...(taskId ? { taskId } : {}),
-      };
+      }];
     }
     if (Array.isArray(parsed["230001"]) || (parsed.todo_reminder && typeof parsed.todo_reminder === "object") || "todo_desc" in parsed || "todo_num" in parsed) {
-      let reminder = null;
-      let rawId = "";
+      const rawEntries = [];
       if (Array.isArray(parsed["230001"])) {
         for (const item of parsed["230001"]) {
           if (!item || typeof item !== "object") continue;
           const co = tryParse(item.content_struct) || item;
           const r = co && typeof co.todo_reminder === "object" ? co.todo_reminder : co;
-          if (r && (r.todo_desc || r.jump_url || r.todo_num !== undefined)) {
-            reminder = r;
-            rawId = asStr(item.id ?? item.notice_id);
-            break;
+          if (r && (r.todo_desc || r.desc || r.title || r.jump_url || r.url || r.todo_num !== undefined || r.num !== undefined || r.count !== undefined)) {
+            rawEntries.push({ reminder: r, rawId: asStr(item.id ?? item.notice_id) });
           }
         }
       } else {
-        reminder = parsed.todo_reminder && typeof parsed.todo_reminder === "object" ? parsed.todo_reminder : parsed;
-        rawId = asStr(parsed.id ?? parsed.notice_id);
+        const r = parsed.todo_reminder && typeof parsed.todo_reminder === "object" ? parsed.todo_reminder : parsed;
+        if (r) rawEntries.push({ reminder: r, rawId: asStr(parsed.id ?? parsed.notice_id) });
       }
-      if (!reminder) return null;
-      const todoDesc = asStr(reminder.todo_desc ?? reminder.desc ?? reminder.title);
-      const jumpUrl = asStr(reminder.jump_url ?? reminder.url);
-      const rawNum = Number(reminder.todo_num ?? reminder.num ?? reminder.count);
-      const todoNum = Number.isFinite(rawNum) ? rawNum : undefined;
-      const combined = (todoDesc + " " + jumpUrl).trim();
-      const kind = AFTERSALE_RE.test(combined) ? "aftersale_alert" : URGENT_RE.test(combined) ? "urgent_ship" : "todo_update";
-      return {
-        id: rawId ? "todo_" + rawId : "todo_" + ts + "_" + (todoNum ?? 0),
-        ts,
-        kind,
-        summary: (todoDesc || (todoNum !== undefined ? "抖店待办更新（当前 " + todoNum + " 条）" : "抖店待办数量更新")).slice(0, 160),
-        rawType: Array.isArray(parsed["230001"]) ? "230001" : "todo_reminder",
-        ...(todoNum !== undefined ? { todoNum } : {}),
-      };
+      if (rawEntries.length === 0) return [];
+      const rawType = Array.isArray(parsed["230001"]) ? "230001" : "todo_reminder";
+      return rawEntries.map(({ reminder, rawId }, idx) => {
+        const todoDesc = asStr(reminder.todo_desc ?? reminder.desc ?? reminder.title);
+        const jumpUrl = asStr(reminder.jump_url ?? reminder.url);
+        const rawNum = Number(reminder.todo_num ?? reminder.num ?? reminder.count);
+        const todoNum = Number.isFinite(rawNum) ? rawNum : undefined;
+        const combined = (todoDesc + " " + jumpUrl).trim();
+        const kind = AFTERSALE_RE.test(combined) ? "aftersale_alert" : URGENT_RE.test(combined) ? "urgent_ship" : "todo_update";
+        return {
+          id: rawId
+            ? "todo_" + rawId
+            : rawEntries.length > 1
+              ? "todo_" + ts + "_" + idx + "_" + (todoNum ?? 0)
+              : "todo_" + ts + "_" + (todoNum ?? 0),
+          ts,
+          kind,
+          summary: (todoDesc || (todoNum !== undefined ? "抖店待办更新（当前 " + todoNum + " 条）" : "抖店待办数量更新")).slice(0, 160),
+          rawType,
+          ...(todoNum !== undefined ? { todoNum } : {}),
+        };
+      });
     }
     if (Array.isArray(parsed.web_floating_notices) || "unread_v2" in parsed) {
       const notices = Array.isArray(parsed.web_floating_notices) ? parsed.web_floating_notices.filter((x) => x && typeof x === "object") : [];
@@ -313,27 +416,27 @@ export function buildFrontierInstallAndDrainSnippet(): string {
       const kind = combined ? classifyText(combined) : "other";
       const noticeId = asStr(first?.notice_id ?? first?.arrived_id ?? first?.id);
       const summary = [asStr(first?.title), asStr(first?.content)].filter(Boolean).join("：") || (notices.length > 0 ? "抖店实时消息通知" : "抖店未读消息更新");
-      return {
+      return [{
         id: noticeId || "arrival_" + ts + "_" + kind,
         ts,
         kind,
         summary: summary.slice(0, 160),
         rawType: asStr(first?.template_code ?? first?.type) || (notices.length > 0 ? "web_floating_notices" : "unread_v2"),
-      };
+      }];
     }
     if (parsed.from === "xiaoxi_duanliandong") {
       const title = asStr(parsed.title);
       const url = asStr(parsed.url);
       const kind = classifyText(title + " " + url);
-      return {
+      return [{
         id: asStr(parsed.notice_id) || "shopapp_" + ts + "_" + kind,
         ts,
         kind,
         summary: (title || "抖店消息同步").slice(0, 160),
         rawType: "xiaoxi_duanliandong",
-      };
+      }];
     }
-    return null;
+    return [];
   };
 
   if (!Array.isArray(window.__wxtzFrontierQueue)) {
@@ -343,26 +446,51 @@ export function buildFrontierInstallAndDrainSnippet(): string {
   let hook = window.__wxtzFrontierHook;
   if (!hook) {
     const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+    const decodeRaw = (raw) => {
+      if (!raw) return null;
+      if (typeof raw === "string") return raw === "hi" ? null : raw;
+      if (raw instanceof ArrayBuffer) return decoder ? decoder.decode(new Uint8Array(raw)) : null;
+      if (raw instanceof Uint8Array) return decoder ? decoder.decode(raw) : null;
+      if (ArrayBuffer.isView(raw)) {
+        return decoder ? decoder.decode(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)) : null;
+      }
+      if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+      return null;
+    };
+    const isKnownObj = (o) =>
+      Boolean(
+        o &&
+          (typeof o.event_type === "string" ||
+            Array.isArray(o["230001"]) ||
+            (o.todo_reminder && typeof o.todo_reminder === "object") ||
+            "todo_desc" in o ||
+            "todo_num" in o ||
+            Array.isArray(o.web_floating_notices) ||
+            "unread_v2" in o ||
+            o.from === "xiaoxi_duanliandong"),
+      );
     const onMessage = (evt) => {
       try {
         const frame = evt?.message;
-        const rawPayload = frame?.payload ?? evt?.data;
-        if (!rawPayload) return;
-        let text = "";
-        if (typeof rawPayload === "string") {
-          if (rawPayload === "hi") return;
-          text = rawPayload;
-        } else if (decoder && (rawPayload instanceof Uint8Array || rawPayload instanceof ArrayBuffer)) {
-          text = decoder.decode(rawPayload instanceof ArrayBuffer ? new Uint8Array(rawPayload) : rawPayload);
-        } else {
-          return;
+        const candidates = [frame?.textPayload, frame?.payload, evt?.data, frame];
+        let parsed = null;
+        for (const cand of candidates) {
+          if (cand === undefined || cand === null) continue;
+          const decoded = decodeRaw(cand);
+          if (!decoded) continue;
+          const obj = tryParse(decoded);
+          if (obj && isKnownObj(obj)) {
+            parsed = obj;
+            break;
+          }
         }
-        const parsed = tryParse(text);
         if (!parsed) return;
-        const ev = classify(parsed);
-        if (!ev) return;
+        const evs = classifyAll(parsed);
+        if (!evs || evs.length === 0) return;
         if (!Array.isArray(window.__wxtzFrontierQueue)) window.__wxtzFrontierQueue = [];
-        window.__wxtzFrontierQueue.push(ev);
+        for (const ev of evs) {
+          window.__wxtzFrontierQueue.push(ev);
+        }
         if (window.__wxtzFrontierQueue.length > MAX_QUEUE) {
           window.__wxtzFrontierQueue.splice(0, window.__wxtzFrontierQueue.length - MAX_QUEUE);
         }

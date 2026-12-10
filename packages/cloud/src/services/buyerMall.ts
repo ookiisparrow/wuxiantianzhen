@@ -313,6 +313,20 @@ export async function createMpBuyerOrder(
         };
       }
     }
+    const errText = `${typeof err === "object" && err && "code" in err ? String((err as { code?: unknown }).code ?? "") : ""} ${err instanceof Error ? err.message : String(err)}`;
+    const isTxConflict = /TRANSACTION_CONFLICT|DATABASE_TRANSACTION_CONFLICT|\b40001\b|\b40P01\b|serialization_failure|deadlock detected/i.test(errText);
+    if (isTxConflict && needsReadyStockLock) {
+      const freshStocks = await getManyByIds<WeaverStockDoc>(
+        db,
+        COLLECTIONS.WEAVER_STOCK,
+        stockCandidates.map((s) => s._id),
+      );
+      const anyRemaining = [...freshStocks.values()].some((s) => s.availableQty >= qty);
+      if (!anyRemaining) {
+        throw new AppError(ERROR_CODES.INSUFFICIENT_STOCK, "现货刚刚被抢光啦，请稍后再试");
+      }
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "当前抢购人数较多，请稍后再试");
+    }
     throw err;
   });
 

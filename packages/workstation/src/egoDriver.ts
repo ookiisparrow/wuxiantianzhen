@@ -138,7 +138,7 @@ export function evaluateCancelPickupAfterState(obs: {
   if (obs.pageCancelledText || (rowTxt && /已取消|取消成功|取消寄件成功/.test(rowTxt))) {
     return { outcome: "cancelled", detail: "已在抖店「已寄件」确认取消预约快递单" };
   }
-  if (rowTxt && /已揽收|运输中|派件中|已签收|已发出/.test(rowTxt)) {
+  if (rowTxt && /已揽收|运输中|派送中|派件中|已签收|已发出/.test(rowTxt)) {
     return { outcome: "already_picked_up", detail: "取消时发现快递已被揽收，自动升格在途拦截" };
   }
   if (!rowTxt) {
@@ -812,6 +812,14 @@ const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{2,5}$/;
 
 export function resolveAllowedDoudianOrigin(raw?: string): string {
   const clean = String(raw ?? "").trim().replace(/\/+$/, "");
+  if (process.env.WXTZ_SIM_ONLY === "1") {
+    if (!clean || !LOOPBACK_ORIGIN_RE.test(clean)) {
+      throw new Error(
+        `WXTZ_SIM_ONLY=1 仿真隔离模式禁止回退生产抖店域名，必须显式配置本机回环地址 WXTZ_DOUDIAN_ORIGIN（当前值：${clean || "<未设置>"}）`,
+      );
+    }
+    return clean;
+  }
   if (!clean || clean === DEFAULT_DOUDIAN_ORIGIN) return DEFAULT_DOUDIAN_ORIGIN;
   if (LOOPBACK_ORIGIN_RE.test(clean)) return clean;
   throw new Error(`不允许的抖店来源地址（仅允许官方域名或本机回环仿真地址）：${clean}`);
@@ -856,6 +864,14 @@ export function createEgoCliTransport(opts: {
   let lastAppRestartAt = 0;
 
   async function recoverBrowserNetwork(recOpts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult> {
+    if (process.env.WXTZ_DISABLE_BROWSER_PKILL === "1") {
+      console.warn("[wxtz-workstation] WXTZ_DISABLE_BROWSER_PKILL=1，已跳过 ego lite 进程重启/pkill 恢复");
+      return {
+        recovered: false,
+        stage: "skipped",
+        detail: "已配置 WXTZ_DISABLE_BROWSER_PKILL=1，跳过 ego lite 进程重启与 pkill（仿真隔离保护）",
+      };
+    }
     if (process.platform !== "darwin") {
       return { recovered: false, stage: "skipped", detail: "当前平台暂不支持自动热重启浏览器网络进程" };
     }
@@ -1120,9 +1136,7 @@ if (DIRECT_FETCH_KIND) {
           const rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
           if (rawCode === undefined || rawCode === null) return true;
           const codeStr = String(rawCode).trim();
-          if (codeStr === "0" || codeStr === "") return true;
-          if (body.code === 10000 && body.err_no === undefined) return true;
-          return false;
+          return codeStr === "0" || codeStr === "";
         };
 
         const recordPage = (reqUrl, body, meta) => {
@@ -1872,7 +1886,7 @@ const sweep = await page.evaluate(async ({ lookbackDays, signedLookbackDays }) =
     const rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
     if (rawCode === undefined || rawCode === null) return true;
     const codeStr = String(rawCode).trim();
-    return codeStr === "0" || codeStr === "" || (body.code === 10000 && body.err_no === undefined);
+    return codeStr === "0" || codeStr === "";
   };
 
   const makeEmpty = (pageUrl, authRedirected = false, captchaDetected = false) => ({
@@ -2957,6 +2971,7 @@ if (!opened.clicked) {
             logistics_company_code: string;
             shop_order_list: unknown[];
             matchedShopOrderIds: string[];
+            shopOrderToTargetIds?: Record<string, string[]>;
           };
           steps: string[];
         }>(
@@ -2982,6 +2997,8 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
   const knownRefundSet = new Set((inp.knownRefundedOrderIds || []).map((s) => String(s).trim()));
   const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
   const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
+  const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
+  const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
   const SHORT_CODE_RE = /(?<![A-Z0-9])([A-Z]{2}\\d{5}|WV-[A-Z0-9]{2,4}-\\d{3,4})(?![A-Z0-9])/i;
   const REGEX_META_RE = /[.*+?^\${}()|[\\]\\\\]/g;
 
@@ -3025,12 +3042,93 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
       a?.remark,
     ].filter((x) => typeof x === "string" && x.trim()).join(" ");
 
+  const extractAddrPart = (v) => {
+    if (!v) return "";
+    if (typeof v === "string") return v.trim();
+    if (typeof v === "object") return String(v.name ?? v.text ?? v.label ?? v.value ?? "").trim();
+    return "";
+  };
+  const extractTagTexts = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const t of raw) {
+      if (typeof t === "string" || typeof t === "number") {
+        const s = String(t).trim();
+        if (s) out.push(s);
+      } else if (t && typeof t === "object") {
+        const parts = [t.text, t.name, t.tag_name, t.label, t.desc, t.key, t.type, t.code, t.value]
+          .map((x) => (x === undefined || x === null ? "" : String(x).trim()))
+          .filter(Boolean);
+        if (parts.length > 0) out.push(parts.join(":"));
+      }
+    }
+    return [...new Set(out)].sort();
+  };
+  const flattenObjectStrings = (val, depth = 0) => {
+    if (!val || depth > 4) return [];
+    if (typeof val === "string") return val.trim() ? [val.trim()] : [];
+    if (Array.isArray(val)) return val.flatMap((x) => flattenObjectStrings(x, depth + 1));
+    if (typeof val === "object") {
+      return Object.entries(val)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .flatMap(([k, v]) => {
+          const vals = flattenObjectStrings(v, depth + 1);
+          return vals.length > 0 ? vals.map((s) => k + "=" + s) : [];
+        });
+    }
+    return [];
+  };
+  const buildOrderAddressMeta = (ord) => {
+    const rec = ord?.receiver_info && typeof ord.receiver_info === "object" ? ord.receiver_info : {};
+    const pa = rec.post_addr && typeof rec.post_addr === "object"
+      ? rec.post_addr
+      : (ord?.post_addr && typeof ord.post_addr === "object" ? ord.post_addr : {});
+    const province = extractAddrPart(pa.province ?? pa.province_name ?? rec.province_name ?? rec.province);
+    const city = extractAddrPart(pa.city ?? pa.city_name ?? rec.city_name ?? rec.city);
+    const town = extractAddrPart(pa.town ?? pa.town_name ?? rec.town_name ?? rec.town);
+    const street = extractAddrPart(pa.street ?? pa.street_name ?? rec.street_name ?? rec.street);
+    const detail = String(pa.detail ?? pa.encrypt_detail ?? rec.detail ?? "").trim();
+    const receiverName = String(rec.post_receiver ?? rec.receiver_name ?? "").trim();
+    const receiverTel = String(rec.post_tel ?? rec.mobile ?? "").trim();
+    const transferRaw = ord?.transfer_receiver_info ?? rec.transfer_receiver_info ?? null;
+    const transferParts = flattenObjectStrings(transferRaw);
+    const hasTransfer = transferParts.length > 0 || transferRaw === true;
+    const addrTags = extractTagTexts([
+      ...(Array.isArray(ord?.address_tag) ? ord.address_tag : []),
+      ...(Array.isArray(rec.address_tag) ? rec.address_tag : []),
+    ]);
+    const shopTags = extractTagTexts(ord?.shop_order_tag);
+    const transferText = transferParts.join("|");
+    const fingerprint = JSON.stringify({
+      p: province,
+      c: city,
+      t: town,
+      s: street,
+      d: detail,
+      n: receiverName,
+      m: receiverTel,
+      tr: transferText,
+      at: addrTags,
+      st: shopTags,
+    });
+    const remoteMatch = REMOTE_PROVINCE_RE.exec([province, city, detail, transferText].filter(Boolean).join(" "));
+    const modTagHit = [...addrTags, ...shopTags].find((tag) => ADDR_MOD_TAG_RE.test(tag));
+    return {
+      fingerprint,
+      remoteProvince: remoteMatch ? remoteMatch[0] : "",
+      modTagHit: modTagHit || "",
+      hasTransfer,
+    };
+  };
+
   const parseOrdersResponse = (body) => {
     const list = Array.isArray(body?.data) ? body.data : [];
     const matchedOrders = [];
     const selectedOrderIds = [];
     const rowRefundedOrderIds = [];
     const riskAlerts = [];
+    const addressFingerprints = {};
+    const shopOrderToTargetIds = {};
     for (const ord of list) {
       if (!ord || typeof ord !== "object") continue;
       const shopOrderId = String(ord.shop_order_id || "").trim();
@@ -3039,7 +3137,9 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
       const matchedChildIds = childIds.filter((id) => targetSet.has(id));
       const matchedParent = shopOrderId && targetSet.has(shopOrderId);
       if (!matchedParent && matchedChildIds.length === 0) continue;
-      const hitIds = matchedChildIds.length > 0 ? matchedChildIds : [shopOrderId];
+      const hitIds = matchedParent
+        ? [...new Set([...matchedChildIds, shopOrderId])]
+        : matchedChildIds;
       const ordStatusText = String(ord.order_status_info?.order_status_text || "");
       const hasItemAftersale = items.some((p) => {
         const asCode = Number(p?.aftersale_status ?? p?.after_sale_info?.after_sale_status ?? 0);
@@ -3056,9 +3156,27 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
         for (const id of hitIds) rowRefundedOrderIds.push(id);
         continue;
       }
+      const labelId = shopOrderId || hitIds[0] || "";
       const buyerWords = String(ord.buyer_words || "").trim();
       if (buyerWords && BUYER_RISK_RE.test(buyerWords)) {
-        riskAlerts.push("订单 " + shopOrderId + " 存在高风险买家留言：" + buyerWords.slice(0, 40));
+        riskAlerts.push("订单 " + labelId + " 存在高风险买家留言：" + buyerWords.slice(0, 40));
+      }
+      const addrMeta = buildOrderAddressMeta(ord);
+      if (addrMeta.remoteProvince) {
+        riskAlerts.push("订单 " + labelId + " 收货地址位于偏远/特殊地区（" + addrMeta.remoteProvince + "），禁止自动发件");
+      }
+      if (addrMeta.hasTransfer) {
+        riskAlerts.push("订单 " + labelId + " 存在转寄/改址记录（transfer_receiver_info），禁止自动发件");
+      }
+      if (addrMeta.modTagHit) {
+        riskAlerts.push("订单 " + labelId + " 存在地址风险/改址标签（" + addrMeta.modTagHit.slice(0, 40) + "），禁止自动发件");
+      }
+      if (shopOrderId) {
+        addressFingerprints[shopOrderId] = addrMeta.fingerprint;
+        shopOrderToTargetIds[shopOrderId] = [...new Set([...(shopOrderToTargetIds[shopOrderId] || []), ...hitIds])];
+      }
+      for (const id of hitIds) {
+        addressFingerprints[id] = addrMeta.fingerprint;
       }
       matchedOrders.push(ord);
       for (const id of hitIds) selectedOrderIds.push(id);
@@ -3068,6 +3186,8 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
       selectedOrderIds: [...new Set(selectedOrderIds)],
       rowRefundedOrderIds: [...new Set(rowRefundedOrderIds)],
       riskAlerts,
+      addressFingerprints,
+      shopOrderToTargetIds,
     };
   };
 
@@ -3306,9 +3426,27 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
     rowRefundedOrderIds: snap1Orders.rowRefundedOrderIds,
   };
 
-  // Phase 2 (t=+500ms): True live backend re-fetch catching mid-flight buyer refunds / address edits!
+  // Phase 2 (t=+500ms): True live backend re-fetch (searchlist + fresh freight quote) catching mid-flight refunds, address edits & freight jumps!
   await sleepIn(500);
-  const listRes2 = await safeFetchJson(searchUrl, { credentials: "include" });
+  const shouldRequotePhase2 = Boolean(matchedAddrRecord && shopOrderList.length > 0 && selectedCarrierCode);
+  const [listRes2, quoteRes2] = await Promise.all([
+    safeFetchJson(searchUrl, { credentials: "include" }),
+    shouldRequotePhase2
+      ? safeFetchJson("/api/order/get_online_send_express_info?_bid=ffa_order&aid=4272", {
+          method: "POST",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            appid: 1,
+            source: "online_send",
+            deliver_type: 5,
+            address: matchedAddrRecord,
+            fetch_type: 0,
+            shop_order_list: shopOrderList,
+          }),
+        })
+      : Promise.resolve(null),
+  ]);
   const blockingAlerts2 = [...blockingAlerts];
   let selectedOrderIds2 = snap1Orders.selectedOrderIds;
   let rowRefundedOrderIds2 = snap1Orders.rowRefundedOrderIds;
@@ -3323,22 +3461,86 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
     selectedOrderIds2 = snap2Orders.selectedOrderIds;
     rowRefundedOrderIds2 = snap2Orders.rowRefundedOrderIds;
     blockingAlerts2.push(...snap2Orders.riskAlerts);
+    const fp1Map = snap1Orders.addressFingerprints || {};
+    const fp2Map = snap2Orders.addressFingerprints || {};
+    const changedAddrOrders = [];
+    for (const [oid, fp1] of Object.entries(fp1Map)) {
+      if (Object.prototype.hasOwnProperty.call(fp2Map, oid) && fp2Map[oid] !== fp1) {
+        changedAddrOrders.push(oid);
+      }
+    }
+    for (const oid of Object.keys(fp2Map)) {
+      if (!Object.prototype.hasOwnProperty.call(fp1Map, oid)) {
+        changedAddrOrders.push(oid);
+      }
+    }
+    if (changedAddrOrders.length > 0) {
+      blockingAlerts2.push(
+        "订单 " + [...new Set(changedAddrOrders)].slice(0, 5).join(",") + " 在 500ms 双快照期间收货地址或订单标签发生变更，已中止下单",
+      );
+    }
   }
+
+  let selectedCarrierText2 = selectedCarrierText;
+  let estimatedFreightFen2 = shouldRequotePhase2 ? null : estimatedFreightFen;
+  let perPackageFreightFen2 = shouldRequotePhase2 ? [] : perPackageFreightFen;
+  if (shouldRequotePhase2 && quoteRes2) {
+    if (quoteRes2.captchaDetected || quoteRes2.authRedirected) {
+      blockingAlerts2.push(quoteRes2.authRedirected ? "二次快照运费试算期间登录失效" : "二次快照运费试算触发抖店安全验证");
+    } else if (!quoteRes2.ok) {
+      blockingAlerts2.push("二次快照运费试算失败：" + (quoteRes2.reason || "unknown"));
+    } else {
+      const qData2 = quoteRes2.body?.data || {};
+      if (qData2.send_address_uncovered) {
+        blockingAlerts2.push(String(qData2.send_address_uncovered?.hint || "二次快照发件地址不在在线寄件揽收覆盖范围"));
+      }
+      if (Array.isArray(qData2.fail_order_ids) && qData2.fail_order_ids.length > 0) {
+        blockingAlerts2.push("二次快照以下订单运费计价失败：" + qData2.fail_order_ids.join(","));
+      }
+      const expressList2 = Array.isArray(qData2.express_info) ? qData2.express_info : [];
+      const wantedCode2 = normCarrier(selectedCarrierCode || selectedCarrierText);
+      const hitCarrier2 = expressList2.find(
+        (c) => c && !c.cant_send && normCarrier(c.logistics_company_code || c.logistics_company_name) === wantedCode2,
+      );
+      if (hitCarrier2) {
+        const totalCost2 = Number(hitCarrier2.total_cost ?? hitCarrier2.total_logistics_cost ?? 0);
+        if (Number.isFinite(totalCost2) && totalCost2 > 0) {
+          estimatedFreightFen2 = Math.round(totalCost2);
+          selectedCarrierText2 = String(hitCarrier2.logistics_company_name || hitCarrier2.logistics_company_code || selectedCarrierText).trim();
+          const priceInfos2 = Array.isArray(hitCarrier2.price_infos) ? hitCarrier2.price_infos : [];
+          perPackageFreightFen2 = priceInfos2
+            .map((pi) => Math.round(Number(pi?.logistics_cost ?? 0) + Number(pi?.insured_cost ?? 0)))
+            .filter((n) => Number.isSafeInteger(n) && n > 0);
+        } else {
+          blockingAlerts2.push("二次快照物流商「" + selectedCarrierText + "」返回无效报价");
+        }
+      } else {
+        blockingAlerts2.push("二次快照所选物流商「" + selectedCarrierText + "」已不可发或报价消失");
+      }
+    }
+  }
+
   const secondSnapshot = {
     selectedOrderIds: selectedOrderIds2,
     matchedAddressOptions,
     duplicateAddressDetected,
     verifiedUniqueAddressCount,
     selectedAddressText,
-    selectedCarrierText,
-    estimatedFreightFen,
-    ...(perPackageFreightFen.length > 0 ? { perPackageFreightFen } : {}),
+    selectedCarrierText: selectedCarrierText2,
+    estimatedFreightFen: estimatedFreightFen2,
+    ...(perPackageFreightFen2.length > 0 ? { perPackageFreightFen: perPackageFreightFen2 } : {}),
     blockingAlerts: [...new Set(blockingAlerts2)],
     rowRefundedOrderIds: rowRefundedOrderIds2,
   };
-  steps.push("已完成 500ms 真实后端双快照比对（直连 RPC）");
+  steps.push("已完成 500ms 真实后端双快照比对（直连 RPC + 地址指纹 + 二次实时运费试算）");
 
-  const rpcReady = Boolean(matchedAddrRecord && selectedCarrierCode && shopOrderList.length > 0 && secondSnapshot.blockingAlerts.length === 0);
+  const rpcReady = Boolean(
+    matchedAddrRecord &&
+    selectedCarrierCode &&
+    shopOrderList.length > 0 &&
+    secondSnapshot.blockingAlerts.length === 0 &&
+    secondSnapshot.estimatedFreightFen !== null,
+  );
   return {
     rpcReady,
     firstSnapshot,
@@ -3350,6 +3552,7 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
             logistics_company_code: selectedCarrierCode,
             shop_order_list: shopOrderList,
             matchedShopOrderIds,
+            shopOrderToTargetIds: snap1Orders.shopOrderToTargetIds,
           },
         }
       : {}),
@@ -3420,10 +3623,20 @@ const out = await page.evaluate(async ({ booking, targetIds }) => {
     if (!targetsByParent.has(parent)) targetsByParent.set(parent, []);
     targetsByParent.get(parent).push(tid);
   }
+  const targetsByShopOrder = new Map();
+  const rawShopMap = booking?.shopOrderToTargetIds && typeof booking.shopOrderToTargetIds === "object"
+    ? booking.shopOrderToTargetIds
+    : {};
+  for (const [sid, ids] of Object.entries(rawShopMap)) {
+    const cleanSid = String(sid || "").trim();
+    if (!cleanSid || !Array.isArray(ids)) continue;
+    const valid = [...new Set(ids.map((x) => String(x || "").trim()).filter((x) => targetSet.has(x)))];
+    if (valid.length > 0) targetsByShopOrder.set(cleanSid, valid);
+  }
   const MOBILE_RE = /^1[3-9]\\d{9}$/;
   const EPOCH_MS_RE = /^1[6-9]\\d{11}$/;
   const TRACK_RE = /^(?:SF|JT|YT|ZT|YD|JD|STO|EMS)?\\d{10,18}$/i;
-  const addTrack = (raw, rawOrderId) => {
+  const addTrack = (raw, rawOrderId, allowParentMap = true) => {
     const clean = String(raw || "").trim();
     if (!clean || !TRACK_RE.test(clean) || MOBILE_RE.test(clean) || EPOCH_MS_RE.test(clean) || targetSet.has(clean)) {
       return;
@@ -3431,15 +3644,81 @@ const out = await page.evaluate(async ({ booking, targetIds }) => {
     trackNos.add(clean);
     const oid = String(rawOrderId || "").trim();
     if (!oid) return;
+    let matchedAny = false;
     if (targetSet.has(oid)) {
       waybillByOrderId.set(oid, clean);
-      return;
+      matchedAny = true;
     }
-    const parent = oid.replace(/_\\d+$/, "");
-    const mapped = targetsByParent.get(parent);
-    if (mapped && mapped.length === 1) {
-      waybillByOrderId.set(mapped[0], clean);
+    if (allowParentMap) {
+      const mappedByShop = targetsByShopOrder.get(oid);
+      if (mappedByShop && mappedByShop.length > 0) {
+        for (const tid of mappedByShop) waybillByOrderId.set(tid, clean);
+        matchedAny = true;
+      }
+      if (!matchedAny) {
+        const parent = oid.replace(/_\\d+$/, "");
+        const mappedByShopParent = targetsByShopOrder.get(parent);
+        if (mappedByShopParent && mappedByShopParent.length > 0) {
+          for (const tid of mappedByShopParent) waybillByOrderId.set(tid, clean);
+          matchedAny = true;
+        } else {
+          const mapped = targetsByParent.get(parent);
+          if (mapped && mapped.length === 1) {
+            waybillByOrderId.set(mapped[0], clean);
+            matchedAny = true;
+          }
+        }
+      }
     }
+  };
+  const extractEntryOrderIds = (obj) => {
+    const childIds = [];
+    const parentIds = [];
+    if (!obj || typeof obj !== "object") return { childIds, parentIds };
+    const pushTo = (arr, v) => {
+      const s = String(v ?? "").trim();
+      if (s) arr.push(s);
+    };
+    pushTo(childIds, obj.sku_order_id);
+    pushTo(childIds, obj.item_order_id);
+    if (Array.isArray(obj.sku_order_ids)) obj.sku_order_ids.forEach((v) => pushTo(childIds, v));
+    if (Array.isArray(obj.item_order_ids)) obj.item_order_ids.forEach((v) => pushTo(childIds, v));
+    if (Array.isArray(obj.product_item)) {
+      for (const p of obj.product_item) {
+        pushTo(childIds, p?.item_order_id);
+        pushTo(childIds, p?.sku_order_id);
+        pushTo(childIds, p?.order_id);
+      }
+    }
+    pushTo(parentIds, obj.shop_order_id);
+    pushTo(parentIds, obj.order_id);
+    if (Array.isArray(obj.shop_order_ids)) obj.shop_order_ids.forEach((v) => pushTo(parentIds, v));
+    if (Array.isArray(obj.order_ids)) obj.order_ids.forEach((v) => pushTo(parentIds, v));
+    return {
+      childIds: [...new Set(childIds)],
+      parentIds: [...new Set(parentIds)],
+    };
+  };
+  const recordEntryTrack = (trackNo, entry) => {
+    const { childIds, parentIds } = extractEntryOrderIds(entry);
+    const matchedChildren = childIds.filter((id) => targetSet.has(id));
+    if (matchedChildren.length > 0) {
+      for (const cid of matchedChildren) addTrack(trackNo, cid, false);
+      for (const pid of parentIds) {
+        if (targetSet.has(pid)) addTrack(trackNo, pid, false);
+      }
+      return true;
+    }
+    let anyId = false;
+    for (const cid of childIds) {
+      addTrack(trackNo, cid, true);
+      anyId = true;
+    }
+    for (const pid of parentIds) {
+      addTrack(trackNo, pid, true);
+      anyId = true;
+    }
+    return anyId;
   };
 
   const bookRes = await safeFetchJson("/api/order/create_online_send_track_nos_and_deliver_goods?_bid=ffa_order&aid=4272", {
@@ -3476,7 +3755,21 @@ const out = await page.evaluate(async ({ booking, targetIds }) => {
   const failDeliver = Array.isArray(data.fail_deliver_list) ? data.fail_deliver_list : [];
 
   for (const item of [...successFetch, ...successDeliver]) {
-    addTrack(item?.tracking_no, item?.sku_order_id ?? item?.shop_order_id ?? item?.order_id);
+    if (!item || typeof item !== "object") continue;
+    const itemTrack = item.tracking_no ?? item.track_no ?? item.logistics_code;
+    const nestedList = [
+      ...(Array.isArray(item.shop_order_list) ? item.shop_order_list : []),
+      ...(Array.isArray(item.order_list) ? item.order_list : []),
+    ];
+    let recordedAny = false;
+    for (const so of nestedList) {
+      const soTrack = so?.tracking_no ?? so?.track_no ?? itemTrack;
+      if (recordEntryTrack(soTrack, so)) recordedAny = true;
+    }
+    if (recordEntryTrack(itemTrack, item)) recordedAny = true;
+    if (!recordedAny && itemTrack) {
+      addTrack(itemTrack);
+    }
   }
 
   const hasSuccess = successDeliver.length > 0 || successFetch.length > 0 || trackNos.size > 0;
@@ -3504,17 +3797,19 @@ const out = await page.evaluate(async ({ booking, targetIds }) => {
     for (const pkg of verifyRes.body.data) {
       const st = String(pkg?.online_send_track_status || "");
       if (st === "shop_canceled" || st === "logistics_canceled") continue;
-      const pkgOids = [
-        pkg?.sku_order_id,
-        pkg?.shop_order_id,
-        pkg?.order_id,
-        ...(Array.isArray(pkg?.shop_order_ids) ? pkg.shop_order_ids : []),
-        ...(Array.isArray(pkg?.sku_order_ids) ? pkg.sku_order_ids : []),
-      ].filter(Boolean);
-      if (pkgOids.length === 0) {
-        addTrack(pkg?.tracking_no);
-      } else {
-        for (const oid of pkgOids) addTrack(pkg?.tracking_no, oid);
+      const pkgTrack = pkg?.tracking_no ?? pkg?.track_no;
+      const nestedOrders = [
+        ...(Array.isArray(pkg?.order_list) ? pkg.order_list : []),
+        ...(Array.isArray(pkg?.shop_order_list) ? pkg.shop_order_list : []),
+      ];
+      let recordedPkg = false;
+      for (const o of nestedOrders) {
+        const oTrack = o?.tracking_no ?? o?.track_no ?? pkgTrack;
+        if (recordEntryTrack(oTrack, o)) recordedPkg = true;
+      }
+      if (recordEntryTrack(pkgTrack, pkg)) recordedPkg = true;
+      if (!recordedPkg && pkgTrack) {
+        addTrack(pkgTrack);
       }
     }
     localSteps.push("已完成 searchPackageList 主表事务回读核验（捕获运单 " + trackNos.size + " 条）");
@@ -4157,6 +4452,28 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
     const txt = norm(modal);
     if (/验证码|滑块|安全验证|余额不足|欠费|超区|无法下单|下单失败|登录已过期/.test(txt)) blockingAlerts.push(txt.slice(0, 120));
   }
+  const DOM_ADDR_RISK_RE = /改址|改地址|地址变更|地址已修改|地址异常|偏远|超区|停发|不可达|无法下单|无法寄件|转寄/;
+  const DOM_REMOTE_PROV_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
+  for (const warnEl of scope.querySelectorAll("[role='alert'], [class*='-alert'], [class*='-warning'], [class*='-tag'], [class*='badge'], [class*='risk'], [class*='tip']")) {
+    if (!isVis(warnEl)) continue;
+    const txt = norm(warnEl);
+    if (txt && txt.length <= 160 && DOM_ADDR_RISK_RE.test(txt)) {
+      blockingAlerts.push("页面存在地址/发货预警：" + txt.slice(0, 100));
+    }
+  }
+  const domRowDigestParts = [];
+  for (const tr of [...scope.querySelectorAll("tbody tr, [class*='order-item']")].filter(isVis)) {
+    const t = norm(tr);
+    const rowIds = extractIds(t);
+    if (rowIds.length === 0) continue;
+    const isTargetRow = targetSet.size === 0 || rowIds.some((id) => targetSet.has(id));
+    if (!isTargetRow) continue;
+    domRowDigestParts.push(t);
+    const remHit = DOM_REMOTE_PROV_RE.exec(t);
+    if (remHit) {
+      blockingAlerts.push("订单行检测到偏远/特殊地区（" + remHit[0] + "），禁止自动发件");
+    }
+  }
 
   let selectedAddressText = "";
   if (drawer) {
@@ -4212,12 +4529,136 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
     ...(perPackageFreightFen.length > 0 ? { perPackageFreightFen } : {}),
     blockingAlerts: [...new Set(blockingAlerts)],
     rowRefundedOrderIds,
+    _domRowDigest: domRowDigestParts.sort().join("||"),
   };
 }, { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [] });
 
-const firstSnapshot = await readSnapshot();
+const queryLiveBackendSnapshot = () => page.evaluate(async ({ targetIds }) => {
+  ${buildInPageRiskFetchSnippet()}
+  if (!/^https?:$/.test(String(location.protocol || ""))) return { supported: false };
+  const cleanTargets = (targetIds || []).map((s) => String(s).trim()).filter(Boolean);
+  if (cleanTargets.length === 0) return { supported: false };
+  const targetSet = new Set(cleanTargets);
+  const searchIds = [...new Set(cleanTargets.map((id) => id.replace(/_\\d+$/, "")))];
+  const url =
+    "/api/order/searchlist?appid=1&source=online_send&deliver_type=5&tab=stock_up&order_status=stock_up&scene=1&page=0&pageSize=100&aftersale_status=1&order_id=" +
+    encodeURIComponent(searchIds.join(",")) +
+    "&receiver_address=%5B%5D&_bid=ffa_order&aid=4272";
+  const res = await safeFetchJson(url, { credentials: "include" }, 5000);
+  if (res.captchaDetected || res.authRedirected) {
+    return {
+      supported: true,
+      blockingAlerts: [res.authRedirected ? "DOM 双快照复核期间抖店登录失效" : "DOM 双快照复核期间触发抖店安全验证"],
+      refundedIds: [],
+      fingerprints: {},
+    };
+  }
+  if (!res.ok || !Array.isArray(res.body?.data)) {
+    return { supported: false };
+  }
+  const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
+  const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
+  const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
+  const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
+  const extractPart = (v) => (!v ? "" : typeof v === "string" ? v.trim() : typeof v === "object" ? String(v.name ?? v.text ?? v.label ?? v.value ?? "").trim() : "");
+  const extractTags = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const t of raw) {
+      if (typeof t === "string" || typeof t === "number") { const s = String(t).trim(); if (s) out.push(s); }
+      else if (t && typeof t === "object") {
+        const ps = [t.text, t.name, t.tag_name, t.label, t.desc, t.key, t.type, t.code, t.value].map((x) => (x === undefined || x === null ? "" : String(x).trim())).filter(Boolean);
+        if (ps.length > 0) out.push(ps.join(":"));
+      }
+    }
+    return [...new Set(out)].sort();
+  };
+  const flatStrs = (val, d = 0) => {
+    if (!val || d > 4) return [];
+    if (typeof val === "string") return val.trim() ? [val.trim()] : [];
+    if (Array.isArray(val)) return val.flatMap((x) => flatStrs(x, d + 1));
+    if (typeof val === "object") return Object.entries(val).sort(([a], [b]) => a.localeCompare(b)).flatMap(([k, v]) => flatStrs(v, d + 1).map((s) => k + "=" + s));
+    return [];
+  };
+  const blockingAlerts = [];
+  const refundedIds = [];
+  const fingerprints = {};
+  for (const ord of res.body.data) {
+    if (!ord || typeof ord !== "object") continue;
+    const sid = String(ord.shop_order_id || "").trim();
+    const items = Array.isArray(ord.product_item) ? ord.product_item : [];
+    const childIds = items.map((p) => String(p?.item_order_id || p?.sku_order_id || "").trim()).filter(Boolean);
+    const matchedChildren = childIds.filter((id) => targetSet.has(id));
+    const matchedParent = sid && targetSet.has(sid);
+    if (!matchedParent && matchedChildren.length === 0) continue;
+    const hitIds = matchedParent ? [...new Set([...matchedChildren, sid])] : matchedChildren;
+    const ordStatusText = String(ord.order_status_info?.order_status_text || "");
+    const hasItemAs = items.some((p) => {
+      const asCode = Number(p?.aftersale_status ?? p?.after_sale_info?.after_sale_status ?? 0);
+      const asText = String(p?.after_sale_info?.after_sale_type_text || p?.after_sale_info?.after_sale_text || "");
+      return (Number.isFinite(asCode) && asCode > 0) || ROW_REFUND_RE.test(asText);
+    });
+    if (Number(ord.order_status ?? 2) !== 2 || hasItemAs || ROW_REFUND_RE.test(ordStatusText)) {
+      refundedIds.push(...hitIds);
+      continue;
+    }
+    const labelId = sid || hitIds[0] || "";
+    const bw = String(ord.buyer_words || "").trim();
+    if (bw && BUYER_RISK_RE.test(bw)) blockingAlerts.push("订单 " + labelId + " 存在高风险买家留言：" + bw.slice(0, 40));
+    const rec = ord.receiver_info && typeof ord.receiver_info === "object" ? ord.receiver_info : {};
+    const pa = rec.post_addr && typeof rec.post_addr === "object" ? rec.post_addr : (ord.post_addr && typeof ord.post_addr === "object" ? ord.post_addr : {});
+    const prov = extractPart(pa.province ?? pa.province_name ?? rec.province_name ?? rec.province);
+    const city = extractPart(pa.city ?? pa.city_name ?? rec.city_name ?? rec.city);
+    const town = extractPart(pa.town ?? pa.town_name ?? rec.town_name ?? rec.town);
+    const street = extractPart(pa.street ?? pa.street_name ?? rec.street_name ?? rec.street);
+    const detail = String(pa.detail ?? pa.encrypt_detail ?? rec.detail ?? "").trim();
+    const trRaw = ord.transfer_receiver_info ?? rec.transfer_receiver_info ?? null;
+    const trParts = flatStrs(trRaw);
+    const addrTags = extractTags([...(Array.isArray(ord.address_tag) ? ord.address_tag : []), ...(Array.isArray(rec.address_tag) ? rec.address_tag : [])]);
+    const shopTags = extractTags(ord.shop_order_tag);
+    const trText = trParts.join("|");
+    const remHit = REMOTE_PROVINCE_RE.exec([prov, city, detail, trText].filter(Boolean).join(" "));
+    if (remHit) blockingAlerts.push("订单 " + labelId + " 收货地址位于偏远/特殊地区（" + remHit[0] + "），禁止自动发件");
+    if (trParts.length > 0 || trRaw === true) blockingAlerts.push("订单 " + labelId + " 存在转寄/改址记录（transfer_receiver_info），禁止自动发件");
+    const modTag = [...addrTags, ...shopTags].find((t) => ADDR_MOD_TAG_RE.test(t));
+    if (modTag) blockingAlerts.push("订单 " + labelId + " 存在地址风险/改址标签（" + modTag.slice(0, 40) + "），禁止自动发件");
+    const fp = JSON.stringify({ p: prov, c: city, t: town, s: street, d: detail, tr: trText, at: addrTags, st: shopTags });
+    if (sid) fingerprints[sid] = fp;
+    for (const id of hitIds) fingerprints[id] = fp;
+  }
+  return { supported: true, blockingAlerts, refundedIds: [...new Set(refundedIds)], fingerprints };
+}, { targetIds: INPUT.targetOrderIds || [] }).catch(() => ({ supported: false }));
+
+const rawFirst = await readSnapshot();
+const liveFirst = await queryLiveBackendSnapshot();
 await sleep(500);
-const secondSnapshot = await readSnapshot();
+const rawSecond = await readSnapshot();
+const liveSecond = await queryLiveBackendSnapshot();
+
+const mergeLive = (rawSnap, liveSnap) => {
+  const { _domRowDigest, ...clean } = rawSnap;
+  if (liveSnap && liveSnap.supported) {
+    clean.blockingAlerts = [...new Set([...(clean.blockingAlerts || []), ...(liveSnap.blockingAlerts || [])])];
+    clean.rowRefundedOrderIds = [...new Set([...(clean.rowRefundedOrderIds || []), ...(liveSnap.refundedIds || [])])];
+  }
+  return clean;
+};
+const firstSnapshot = mergeLive(rawFirst, liveFirst);
+const secondSnapshot = mergeLive(rawSecond, liveSecond);
+if (rawFirst._domRowDigest && rawSecond._domRowDigest && rawFirst._domRowDigest !== rawSecond._domRowDigest) {
+  secondSnapshot.blockingAlerts = [...new Set([...secondSnapshot.blockingAlerts, "二次复核期间页面订单行内容发生变化，已中止下单"])];
+}
+if (liveFirst?.supported && liveSecond?.supported) {
+  const fp1 = liveFirst.fingerprints || {};
+  const fp2 = liveSecond.fingerprints || {};
+  const fpKeys = new Set([...Object.keys(fp1), ...Object.keys(fp2)]);
+  for (const k of fpKeys) {
+    if (fp1[k] !== fp2[k]) {
+      secondSnapshot.blockingAlerts = [...new Set([...secondSnapshot.blockingAlerts, "订单 " + k + " 在 DOM 双快照 500ms 期间后端状态/收货地址发生变更，已中止下单"])];
+      break;
+    }
+  }
+}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ firstSnapshot, secondSnapshot, steps }), "utf8");
 `,
         { egoBin, timeoutMs: 75_000, sessionId },
@@ -4795,19 +5236,77 @@ if (/login|passport|account\\.jinritemai/i.test(finalUrl)) {
     const failList = Array.isArray(cData.fail_list) ? cData.fail_list : [];
     if (failList.length > 0) {
       const failMsg = String(failList[0]?.fail_msg || cancelRes.body.msg || "取消寄件失败");
-      if (/已揽收|运输中|派送中|已签收/.test(failMsg)) {
+      if (/已揽收|运输中|派送中|派件中|已签收/.test(failMsg)) {
         return { handled: true, outcome: "already_picked_up", trackingNo: pkgTrack, detail: "取消时发现快递已被揽收：" + failMsg };
       }
       return { handled: true, outcome: "cancel_failed", trackingNo: pkgTrack, detail: "直连取消寄件失败：" + failMsg };
     }
     const rawCode = cancelRes.body.code ?? cancelRes.body.st ?? cancelRes.body.err_no ?? cancelRes.body.errno;
-    const inSuccessList = successList.some((x) => String(x?.tracking_no || "").trim() === pkgTrack);
-    if ((rawCode === 0 || String(rawCode) === "0") && (inSuccessList || successList.length === 0)) {
+    const inSuccessList = successList.some((x) => {
+      if (typeof x === "string") return x.trim() === pkgTrack;
+      return String(x?.tracking_no || "").trim() === pkgTrack;
+    });
+    if (rawCode === 0 || String(rawCode) === "0") {
+      if (inSuccessList) {
+        return {
+          handled: true,
+          outcome: "cancelled",
+          trackingNo: pkgTrack,
+          detail: "已通过在线寄件直连 RPC 取消预约快递单并核验成功",
+        };
+      }
+      const verifyFinish = await queryPackages("deliver_goods_finish");
+      if (verifyFinish.captchaDetected || verifyFinish.authRedirected) {
+        return {
+          handled: true,
+          outcome: "cancel_failed",
+          trackingNo: pkgTrack,
+          detail: verifyFinish.authRedirected ? "取消后核验登录已失效" : "取消后核验触发抖店安全验证，请人工处理",
+        };
+      }
+      let verifyPkg = verifyFinish.ok && Array.isArray(verifyFinish.body?.data) ? verifyFinish.body.data.find(matchesPkg) : null;
+      if (!verifyPkg) {
+        const verifyWait = await queryPackages("deliver_goods_wait");
+        if (verifyWait.captchaDetected || verifyWait.authRedirected) {
+          return {
+            handled: true,
+            outcome: "cancel_failed",
+            trackingNo: pkgTrack,
+            detail: verifyWait.authRedirected ? "取消后核验登录已失效" : "取消后核验触发抖店安全验证，请人工处理",
+          };
+        }
+        verifyPkg = verifyWait.ok && Array.isArray(verifyWait.body?.data) ? verifyWait.body.data.find(matchesPkg) : null;
+      }
+      if (verifyPkg) {
+        const afterStatus = String(verifyPkg.online_send_track_status || "").trim();
+        if (CANCELLED_STATUSES.has(afterStatus)) {
+          return {
+            handled: true,
+            outcome: "cancelled",
+            trackingNo: pkgTrack,
+            detail: "已通过在线寄件直连 RPC 取消预约快递单并经 searchPackageList 回读确认（" + afterStatus + "）",
+          };
+        }
+        if (PICKED_UP_STATUSES.has(afterStatus)) {
+          return {
+            handled: true,
+            outcome: "already_picked_up",
+            trackingNo: pkgTrack,
+            detail: "取消后回读发现快递已揽收或在途（" + afterStatus + "），自动升格在途拦截",
+          };
+        }
+        return {
+          handled: true,
+          outcome: "cancel_failed",
+          trackingNo: pkgTrack,
+          detail: "取消接口返回空 success_list 且回读状态仍为 " + (afterStatus || "未取消") + "，未确认取消",
+        };
+      }
       return {
         handled: true,
-        outcome: "cancelled",
+        outcome: "cancel_failed",
         trackingNo: pkgTrack,
-        detail: "已通过在线寄件直连 RPC 取消预约快递单并核验成功",
+        detail: "取消接口返回空 success_list 且回读未确认已取消状态，请人工核对",
       };
     }
     return { handled: false };

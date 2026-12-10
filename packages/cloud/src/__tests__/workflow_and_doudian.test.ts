@@ -11,11 +11,13 @@ import {
   WEAVER_SHORT_CODE_RE,
   ZERO_FEN,
   asFen,
+  detectDouyinCsvKind,
   formatCstWeekKey,
   formatDoudianAddressAlias,
   formatWeaverShortCode,
   inferProvinceShortCode,
   nextNonFourShortSeq,
+  parseDouyinCsvText,
   type BagStickerDoc,
   type LedgerEntryDoc,
   type NotificationDoc,
@@ -58,6 +60,7 @@ import {
   passPortfolioAndUnlockExamSample,
   passTrialPhotosToSampleInspect,
   previewDouyinImport,
+  reconcileDouyinShippingBills,
   reconcileWeaverAccount,
   recordPhysicalSampleInspection,
   recruitFunnelId,
@@ -90,6 +93,7 @@ import {
   mkOrder,
   mkPattern,
   mkPkg,
+  mkShipment,
   mkSticker,
   mkStock,
   mkStyle,
@@ -933,4 +937,211 @@ test("buyer.createOrder deduplicates server-side retries by idempotencyKey witho
   assert.equal(ord2.order._id, ord1.order._id);
   assert.equal(ord2.payment._id, ord1.payment._id);
   assert.equal(ord2.payment.outTradeNo, ord1.payment.outTradeNo);
+});
+
+test("buyer.createOrder converts exhausted DATABASE_TRANSACTION_CONFLICT into friendly INSUFFICIENT_STOCK when stock hits 0", async () => {
+  const h = await createHarness();
+  const baseT = h.now;
+  await seedCatalog(h.db, { now: baseT });
+  await h.admin("admin.upsertWeaverProfile", {
+    userId: "usr_w_flash_01",
+    phone: "13800009933",
+    realName: "秒杀织女",
+    weaverNo: "ZJ26992",
+    pool: "mp",
+    acceptingOrders: true,
+    sendAddress: { province: "浙江省", city: "嘉兴市", district: "南湖区", detail: "测试路 2 号" },
+    stockBySku: { "TZ-SASA-01": 1 },
+  });
+  await h.admin("admin.upsertProduct", {
+    _id: "prod_sasa_flash",
+    skuCode: "TZ-SASA-01",
+    saleType: "ready_stock",
+    title: "现货秒杀款",
+    priceFen: 5800,
+    buyerShipFeeFen: 0,
+    isOnSale: true,
+  });
+  await h.buyer("oid_b_flash", "auth.login", { phone: "13900009944", nickname: "秒杀买家" }, baseT);
+  const addr = await h.buyer("oid_b_flash", "buyer.saveAddress", {
+    contactName: "秒杀买家",
+    contactPhone: "13900009944",
+    province: "浙江省",
+    city: "杭州市",
+    district: "西湖区",
+    detail: "文三路 99 号",
+  }, baseT);
+
+  const stockId = weaverStockId("usr_w_flash_01", "TZ-SASA-01");
+  const origTx = h.db.transaction.bind(h.db);
+  h.db.transaction = (async () => {
+    // Simulate another buyer winning the last unit right as our transaction conflicts out
+    await h.db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, stockId, () => true, (cur) => ({
+      ...cur,
+      availableQty: 0,
+      reservedQty: 1,
+    }));
+    throw Object.assign(new Error("DATABASE_TRANSACTION_CONFLICT"), { code: "DATABASE_TRANSACTION_CONFLICT" });
+  }) as typeof h.db.transaction;
+
+  try {
+    const res = await h.buyerErr("oid_b_flash", "buyer.createOrder", {
+      productId: "prod_sasa_flash",
+      receiverAddrId: addr._id,
+      qty: 1,
+      idempotencyKey: "flash_conflict_01",
+    }, baseT + 100);
+    assert.equal(res.code, ERROR_CODES.INSUFFICIENT_STOCK);
+  } finally {
+    h.db.transaction = origTx;
+  }
+});
+
+// ============================================================================
+// Part E: Bucket A Regression Tests (A-P0-5 CSV Parsers & A-P1-3 Shipping Bills)
+// ============================================================================
+
+test("A-P0-5: 40-col Order CSV with 售后状态+售后原因 classifies as orders, banner/summary rows skip with 0 warnings, and bare 商家已拒绝 stays active", () => {
+  // 1. 40-col real Doudian Order CSV header containing BOTH 售后状态 and 售后原因/售后类型 (no 售后单号)
+  const real40ColOrderHeaders = [
+    "主订单编号", "子订单编号", "选购商品", "商品规格", "商品数量", "商品ID", "商家编码", "商品单价",
+    "订单应付金额", "运费", "优惠总金额", "平台优惠", "商家优惠", "主播优惠", "商家改价", "支付优惠",
+    "红包抵扣", "支付方式", "手续费", "收件人", "收件人手机号", "省", "市", "区", "街道", "详细地址",
+    "是否修改过地址", "买家留言", "订单提交时间", "旗帜颜色", "商家备注", "订单完成时间", "支付完成时间",
+    "APP渠道", "流量来源", "订单状态", "承诺发货时间", "订单类型", "鲁班落地页ID", "达人ID",
+    "售后状态", "售后原因", "售后类型", "商品实付金额",
+  ];
+  assert.equal(detectDouyinCsvKind(real40ColOrderHeaders), "orders");
+
+  // True Refunds CSV with 售后单号 still classifies as refunds even when order columns are also present
+  assert.equal(
+    detectDouyinCsvKind(["售后单号", "子订单编号", "商家编码", "商品数量", "商品实付金额", "售后状态", "售后原因"]),
+    "refunds",
+  );
+  // Minimal Refunds CSV without order columns also stays refunds
+  assert.equal(detectDouyinCsvKind(["子订单编号", "售后状态", "售后原因"]), "refunds");
+
+  // 2. Pre-header banner rows + trailing 合计/总计/小计/汇总 rows cleanly skipped with 0 warnings across all 4 table types
+  const orderCsv = [
+    "抖音电商订单导出报表（2026-12-10）",
+    "导出时间：2026-12-10 10:00:00,店铺：无限天真",
+    "主订单编号,子订单编号,商家编码,商品数量,商品实付金额,省,市,收件人,收件人手机号,售后状态,售后原因,售后类型",
+    "6951000000000000100,6951000000000000101,TZ-SASA-01,2,116.00,浙江省,杭州市,林*,138****1234,,,",
+    "合计,,,2,116.00,,,,,,,",
+  ].join("\r\n");
+  const parsedOrders = parseDouyinCsvText(orderCsv, "orders_40col.csv");
+  assert.equal(parsedOrders.kind, "orders");
+  assert.equal(parsedOrders.rowCount, 1);
+  assert.deepEqual(parsedOrders.warnings, []);
+  assert.equal(parsedOrders.orderRows?.[0]?.externalOrderId, "6951000000000000101");
+  assert.equal(parsedOrders.orderRows?.[0]?.paidFen, 11600);
+
+  // 3. Refunds CSV: banner + trailing 总计 + bare 商家已拒绝/已拒绝 stay active while 售后关闭/已撤销/商家已拒绝，售后关闭 close
+  const refundCsv = [
+    "抖店售后单明细表",
+    "售后单号,子订单编号,售后状态,售后原因",
+    "AS001,6951000000000000201,商家已拒绝,买错了",
+    "AS002,6951000000000000202,已拒绝,不想要了",
+    "AS003,6951000000000000203,售后关闭,拍错",
+    "AS004,6951000000000000204,已撤销,买家取消",
+    "AS005,6951000000000000205,商家已拒绝，售后关闭,超时关闭",
+    "总计：,,,",
+  ].join("\r\n");
+  const parsedRefunds = parseDouyinCsvText(refundCsv, "refunds.csv");
+  assert.equal(parsedRefunds.kind, "refunds");
+  assert.deepEqual(parsedRefunds.warnings, []);
+  assert.equal(parsedRefunds.rowCount, 2);
+  assert.deepEqual(
+    parsedRefunds.refundRows?.map((r) => ({ id: r.externalOrderId, status: r.refundStatus, stage: r.stage })),
+    [
+      { id: "6951000000000000201", status: "refunding", stage: "pending_review" },
+      { id: "6951000000000000202", status: "refunding", stage: "pending_review" },
+    ],
+  );
+  assert.deepEqual(parsedRefunds.closedRefundExternalIds, [
+    "6951000000000000203",
+    "6951000000000000204",
+    "6951000000000000205",
+  ]);
+
+  // 4. Logistics & Shipping Bills with pre-header banners + 小计/汇总 summary rows
+  const logisticsCsv = [
+    "包裹中心导出明细",
+    "运单号,子订单编号,物流商,揽件时间,签收时间",
+    "YT8811223344,6951000000000000301,圆通速递,2026-12-09 10:00:00,2026-12-10 15:00:00",
+    "小计:,1,,,",
+  ].join("\r\n");
+  const parsedLog = parseDouyinCsvText(logisticsCsv, "parcels.csv");
+  assert.equal(parsedLog.kind, "logistics");
+  assert.equal(parsedLog.rowCount, 1);
+  assert.deepEqual(parsedLog.warnings, []);
+
+  const billsCsv = [
+    "抖店在线寄件账单导出",
+    "运单号,结算金额(元),账单编号,费用项,计费时间",
+    "JT2221925614293,-3.50,BILL_REV_1,取消退费,2026-12-09 10:05:00",
+    "JT2221925614293,3.50,BILL_PRE_1,配送费（预扣）,2026-12-09 10:00:00",
+    ",汇总,0.00,,",
+  ].join("\r\n");
+  const parsedBills = parseDouyinCsvText(billsCsv, "bills.csv");
+  assert.equal(parsedBills.kind, "shipping_bills");
+  assert.equal(parsedBills.rowCount, 2);
+  assert.deepEqual(parsedBills.warnings, []);
+  assert.deepEqual(
+    parsedBills.shippingBillRows?.map((r) => r.totalCostFen),
+    [-350, 350],
+  );
+});
+
+test("A-P1-3: reconcileDouyinShippingBills handles newest-first [-350, +350] net 0 and skips orphan -350 reversal without aborting valid rows", async () => {
+  const db = new InMemoryDb();
+  const now = Date.UTC(2026, 11, 10, 2, 0, 0);
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_nf_pair", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_NF_PAIR" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_orphan", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_ORPHAN_REV" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_valid", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_VALID_350" }));
+  await db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_corrupt", { fulfillMode: "douyin_online", status: "in_transit", trackingNo: "TRK_CORRUPT" }));
+
+  // 1. Single batch containing:
+  //    - newest-first [-350, +350] on TRK_NF_PAIR (net 0)
+  //    - orphan -350 reversal on TRK_ORPHAN_REV (existingTotal === 0 -> skipped cleanly, does not abort batch)
+  //    - valid +350 pre-deduct on TRK_VALID_350
+  const res = await reconcileDouyinShippingBills(db, {
+    bills: [
+      { trackingNo: "TRK_NF_PAIR", totalCostFen: -350, billKey: "TRK_NF_PAIR|id:rev1" },
+      { trackingNo: "TRK_NF_PAIR", totalCostFen: 350, billKey: "TRK_NF_PAIR|id:pre1" },
+      { trackingNo: "TRK_ORPHAN_REV", totalCostFen: -350, billKey: "TRK_ORPHAN_REV|id:rev_only" },
+      { trackingNo: "TRK_VALID_350", totalCostFen: 350, billKey: "TRK_VALID_350|id:pre_valid" },
+    ],
+    nowUtcMs: now,
+  });
+
+  assert.equal(res.updatedCount, 2);
+  assert.equal(res.skippedReversalCount, 1);
+  assert.deepEqual(res.skippedOrphanReversalTrackingNos, ["TRK_ORPHAN_REV"]);
+  assert.deepEqual(res.notFoundTrackingNos, []);
+
+  const shipPair = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_nf_pair"));
+  assert.equal(shipPair?.shippingCostFen, 0);
+  assert.deepEqual(shipPair?.reconciledBillKeys, ["TRK_NF_PAIR|id:rev1", "TRK_NF_PAIR|id:pre1"]);
+
+  const shipOrphan = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_orphan"));
+  assert.equal(shipOrphan?.shippingCostFen, undefined);
+  assert.equal(shipOrphan?.reconciledBillKeys, undefined);
+
+  const shipValid = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_valid"));
+  assert.equal(shipValid?.shippingCostFen, 350);
+
+  // 2. Genuinely corrupt negative balance when existingTotal > 0 && finalNet < 0 MUST still reject
+  await reconcileDouyinShippingBills(db, {
+    bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: 350, billKey: "TRK_CORRUPT|id:pre" }],
+    nowUtcMs: now + 1000,
+  });
+  await assert.rejects(
+    () =>
+      reconcileDouyinShippingBills(db, {
+        bills: [{ trackingNo: "TRK_CORRUPT", totalCostFen: -500, billKey: "TRK_CORRUPT|id:bad_neg" }],
+        nowUtcMs: now + 2000,
+      }),
+    /净运费为负/,
+  );
 });

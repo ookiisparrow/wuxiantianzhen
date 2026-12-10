@@ -64,15 +64,45 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 
 const TWIN_HOST = "127.0.0.1";
-const TWIN_PORT = 3895;
+const TWIN_PORT = Number(process.env.WXTZ_HYPER_D_TWIN_PORT || 3905);
 const CLOUD_HOST = "127.0.0.1";
-const CLOUD_PORT = 3899;
+const CLOUD_PORT = Number(process.env.WXTZ_HYPER_D_CLOUD_PORT || 3909);
 const WORKSTATION_HOST = "127.0.0.1";
-const WORKSTATION_PORT = 3889;
+const WORKSTATION_PORT = Number(process.env.WXTZ_HYPER_D_WS_PORT || 3901);
 const EGO_SPACE_NAME = "wxtz-hyper-sim-d";
 const EGO_SESSION_ID = "wxtz-hyper-sim-d";
 const ADMIN_PASSCODE = "wxtz-hyper-sim-d-passcode-2026";
 const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
+
+const STRIPPED_LIVE_ENV_KEYS = [
+  "WXTZ_DOUDIAN_APP_KEY",
+  "WXTZ_DOUDIAN_APP_SECRET",
+  "WXTZ_DOUDIAN_ACCESS_TOKEN",
+  "WXTZ_ARIA_HEALER_URL",
+  "WXTZ_ARIA_HEALER_KEY",
+  "WXTZ_CLOUD_ENV",
+  "TCB_ENV_ID",
+] as const;
+
+function buildIsolatedEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of STRIPPED_LIVE_ENV_KEYS) {
+    delete env[key];
+  }
+  return {
+    ...env,
+    WXTZ_SIM_ONLY: "1",
+    WXTZ_DISABLE_BROWSER_PKILL: "1",
+    WXTZ_OVERRIDE_PATH:
+      overrides.WXTZ_OVERRIDE_PATH ?? path.join(os.tmpdir(), `wxtz-hyper-d-override-${process.pid}.json`),
+    WXTZ_WORKSTATION_TOKEN:
+      overrides.WXTZ_WORKSTATION_TOKEN ?? `hyper_d_ephemeral_${crypto.randomBytes(12).toString("hex")}`,
+    ...overrides,
+  };
+}
 
 const ALL_SCENARIO_IDS = ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"] as const;
 type ScenarioId = (typeof ALL_SCENARIO_IDS)[number];
@@ -101,11 +131,14 @@ interface ChaosState {
 interface ChaosConfigPatch {
   captchaOnPath?: string | null;
   captchaSolved?: boolean;
+  captchaBodyOnly?: boolean;
   authExpired?: boolean;
+  authFailureMode?: "code_10008" | "redirect_302" | "html_200" | "http_401";
   csrfRotateOnce?: boolean;
   snapshot2Ambush?: Snapshot2AmbushConfig | null;
   stockBehavior?: "ok" | "async_30001" | "rate_limit_400012";
   exportGate?: ExportGateChaosConfig | null;
+  dirtyExportFixtures?: boolean;
   parcelDelayBeforeVisible?: number;
   autoCombine?: boolean;
   addAddressBlock?: boolean;
@@ -547,7 +580,9 @@ function startCloudProxy(targetOrigin: string): Promise<CloudProxyController> {
   });
 }
 
-async function closeDedicatedEgoSpace(): Promise<{ closed: boolean; remainingMatches: number; detail: string }> {
+async function closeDedicatedEgoSpace(
+  childEnv: NodeJS.ProcessEnv = buildIsolatedEnv(process.env),
+): Promise<{ closed: boolean; remainingMatches: number; detail: string }> {
   const egoBin = resolveEgoBin();
   const runNodeSnippet = (
     scriptBody: string,
@@ -557,7 +592,7 @@ async function closeDedicatedEgoSpace(): Promise<{ closed: boolean; remainingMat
     const wrapped = `;{\nconst OUT_FILE = ${JSON.stringify(outFile)};\n${scriptBody}\n}\n`;
     const args = useSession ? ["nodejs", "--session", EGO_SESSION_ID, "--timeout-ms", "12000"] : ["nodejs"];
     return new Promise((resolve) => {
-      const child = spawn(egoBin, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env });
+      const child = spawn(egoBin, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv });
       let stderr = "";
       const timer = setTimeout(() => {
         try { child.kill("SIGKILL"); } catch {}
@@ -1185,6 +1220,7 @@ async function main(): Promise<void> {
   const wsStatePath = path.join(tmpDir, "workstation-state.json");
   const wsQueuePath = path.join(tmpDir, "workstation-queue.json");
   const wsWalPath = path.join(tmpDir, "dispatch-wal.json");
+  const wsOverridePath = path.join(tmpDir, "locators.override.json");
   const hotFolderDir = path.join(tmpDir, "hot-folder");
   fs.mkdirSync(cloudDataDir, { recursive: true });
   fs.mkdirSync(hotFolderDir, { recursive: true });
@@ -1198,6 +1234,54 @@ async function main(): Promise<void> {
   let wsProc: ChildProcess | null = null;
   let cloudProxy: CloudProxyController | null = null;
   const results: ScenarioResult[] = [];
+
+  let cleanupPromise: Promise<void> | null = null;
+  const runCleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      if (needsLiveStack) {
+        console.log(`[teardown] Stopping workstation :${WORKSTATION_PORT} and cloud :${CLOUD_PORT}...`);
+        await terminateProcess(wsProc, `workstation :${WORKSTATION_PORT}`);
+        wsProc = null;
+        await terminateProcess(cloudProc, `cloud dev-server :${CLOUD_PORT}`);
+        cloudProc = null;
+        if (cloudProxy) {
+          const proxy = cloudProxy;
+          cloudProxy = null;
+          await proxy.close().catch(() => {});
+        }
+        if (twin) {
+          const activeTwin = twin;
+          twin = null;
+          console.log(`[teardown] Closing Local Doudian Digital Twin :${TWIN_PORT}...`);
+          await activeTwin.close().catch(() => {});
+        }
+        console.log(`[teardown] Closing dedicated ego-browser space '${EGO_SPACE_NAME}'...`);
+        const egoCleanup = await closeDedicatedEgoSpace(
+          buildIsolatedEnv(process.env, {
+            WXTZ_OVERRIDE_PATH: wsOverridePath,
+            WXTZ_WORKSTATION_TOKEN: wsToken,
+          }),
+        );
+        console.log(`[teardown] ${egoCleanup.detail}`);
+      }
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    })();
+    return cleanupPromise;
+  };
+
+  const onSigInt = () => {
+    console.warn("[signal] Received SIGINT, tearing down isolated Hyper-Sim D stack...");
+    void runCleanup().finally(() => process.exit(130));
+  };
+  const onSigTerm = () => {
+    console.warn("[signal] Received SIGTERM, tearing down isolated Hyper-Sim D stack...");
+    void runCleanup().finally(() => process.exit(143));
+  };
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
   const cloudLogs: string[] = [];
   const wsLogs: string[] = [];
@@ -1383,24 +1467,24 @@ async function main(): Promise<void> {
     const child = spawn(process.execPath, [path.join(REPO_ROOT, "packages/workstation/src/server.ts")], {
       cwd: REPO_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
+      env: buildIsolatedEnv(process.env, {
         WXTZ_WORKSTATION_PORT: String(WORKSTATION_PORT),
         WXTZ_WORKSTATION_HOST: WORKSTATION_HOST,
         WXTZ_STATE_PATH: wsStatePath,
         WXTZ_QUEUE_PATH: wsQueuePath,
         WXTZ_DISPATCH_WAL_PATH: wsWalPath,
+        WXTZ_OVERRIDE_PATH: wsOverridePath,
         WXTZ_HOT_FOLDER_DIR: hotFolderDir,
         WXTZ_EGO_SPACE_NAME: EGO_SPACE_NAME,
         WXTZ_DOUDIAN_ORIGIN: twin.origin,
         WXTZ_CLOUD_API_URL: currentCloudProxyUrl,
         WXTZ_WORKSTATION_TOKEN: wsToken,
         WXTZ_ADMIN_TOKEN: adminToken,
-      },
+      }),
     });
     child.stdout?.on("data", (buf: Buffer) => pushRingLog(wsLogs, buf.toString("utf8").trim()));
     child.stderr?.on("data", (buf: Buffer) => pushRingLog(wsLogs, `[stderr] ${buf.toString("utf8").trim()}`));
-    await waitForHealth(`${wsOrigin}/health`, "workstation :3889", 25_000);
+    await waitForHealth(`${wsOrigin}/health`, `workstation :${WORKSTATION_PORT}`, 25_000);
     const cfgRes = await wsApi("POST", "/api/workstation/config", {
       channelDriver: "ego_cdp",
       autopilotEnabled: false,
@@ -1669,10 +1753,10 @@ async function main(): Promise<void> {
 
   try {
     if (needsLiveStack) {
-      console.log("[bootstrap] Starting Local Doudian Digital Twin on 127.0.0.1:3895...");
+      console.log(`[bootstrap] Starting Local Doudian Digital Twin on ${TWIN_HOST}:${TWIN_PORT}...`);
       twin = await startDoudianDigitalTwin({ port: TWIN_PORT, host: TWIN_HOST });
 
-      console.log("[bootstrap] Starting isolated cloud dev-server on 127.0.0.1:3899...");
+      console.log(`[bootstrap] Starting isolated cloud dev-server on ${CLOUD_HOST}:${CLOUD_PORT}...`);
       cloudProc = spawn(
         process.execPath,
         [
@@ -1687,19 +1771,19 @@ async function main(): Promise<void> {
         {
           cwd: REPO_ROOT,
           stdio: ["ignore", "pipe", "pipe"],
-          env: {
-            ...process.env,
+          env: buildIsolatedEnv(process.env, {
             WXTZ_ADMIN_PASSCODE: ADMIN_PASSCODE,
             WXTZ_ADMIN_JWT_SECRET: "wxtz-hyper-sim-d-jwt-secret-2026-min32",
             WXTZ_BANK_CRYPTO_KEY: "wxtz-hyper-sim-d-bank-key-2026-min32",
             WXTZ_INTERNAL_KEY: "wxtz-hyper-sim-d-internal-key-2026",
+            WXTZ_OVERRIDE_PATH: wsOverridePath,
             WXTZ_WORKSTATION_TOKEN: wsToken,
-          },
+          }),
         },
       );
       cloudProc.stdout?.on("data", (buf: Buffer) => pushRingLog(cloudLogs, buf.toString("utf8").trim()));
       cloudProc.stderr?.on("data", (buf: Buffer) => pushRingLog(cloudLogs, `[stderr] ${buf.toString("utf8").trim()}`));
-      await waitForHealth(`${cloudDirectOrigin}/health`, "cloud dev-server :3899", 25_000);
+      await waitForHealth(`${cloudDirectOrigin}/health`, `cloud dev-server :${CLOUD_PORT}`, 25_000);
 
       await cloudLoginFreshAdmin();
 
@@ -1785,7 +1869,7 @@ async function main(): Promise<void> {
       cloudProxy = await startCloudProxy(cloudDirectOrigin);
       currentCloudProxyUrl = cloudProxy.url;
 
-      console.log("[bootstrap] Starting real workstation server on 127.0.0.1:3889...");
+      console.log(`[bootstrap] Starting real workstation server on ${WORKSTATION_HOST}:${WORKSTATION_PORT}...`);
       wsProc = await spawnWorkstationProcess();
     }
 
@@ -2842,16 +2926,66 @@ async function main(): Promise<void> {
           `CRITICAL: Partial-batch failed order ${oidFail} MUST NOT be marked shipped or assigned a trackingNo! got ${JSON.stringify(cardFail)}`,
         );
 
-        // Clean up oidFail + disarm partialSubmitFailOrderIds
+        // Disarm partialSubmitFailOrderIds and let the NEXT wave + reconcile recover naturally
+        // (NEVER manually edit/delete entries from dispatch-wal.json!)
         await chaosConfig({ partialSubmitFailOrderIds: [] });
-        await cleanupCloudOrders([oidFail], "D5 partial-fail cleanup");
 
-        // Clear any lingering WAL from partial batch before sub-tests 2..4 so each sub-test is isolated
-        if (fs.existsSync(wsWalPath)) {
-          const walNow = JSON.parse(fs.readFileSync(wsWalPath, "utf8")) as WalEntryRecord[];
-          const cleaned = walNow.filter((e) => !e.targetOrderIds.includes(oidFail));
-          fs.writeFileSync(wsWalPath, JSON.stringify(cleaned, null, 2), "utf8");
+        const recoveryWaveRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", {
+          mode: "full_auto",
+          singleWeaverId: w1.userId,
+        });
+        assert(
+          recoveryWaveRes.ok && recoveryWaveRes.json.ok && recoveryWaveRes.json.data,
+          `D5 natural partial-batch recovery wave failed: ${recoveryWaveRes.rawText}`,
+        );
+        const recAfterPartial = await wsApi("POST", "/api/workstation/reconcile");
+        assert(recAfterPartial.ok && recAfterPartial.json.ok, `D5 post-partial reconcile failed: ${recAfterPartial.rawText}`);
+
+        // Assert 0 duplicate waybills on Twin and clean state convergence across both orders & WAL
+        const twinAfterNaturalRecovery = await chaosState();
+        const bookedCountByOrder = new Map<string, number>();
+        for (const post of twinAfterNaturalRecovery.submittedOnlinePosts) {
+          for (const oid of post.orderIds) {
+            bookedCountByOrder.set(oid, (bookedCountByOrder.get(oid) ?? 0) + 1);
+          }
         }
+        assert.equal(
+          bookedCountByOrder.get(oidOk) ?? 0,
+          1,
+          `CRITICAL: Natural recovery MUST NOT double-book ${oidOk}! count=${bookedCountByOrder.get(oidOk) ?? 0}`,
+        );
+        assert.equal(
+          bookedCountByOrder.get(oidFail) ?? 0,
+          1,
+          `Expected previously failed ${oidFail} to be booked exactly once on natural recovery wave, got count=${bookedCountByOrder.get(oidFail) ?? 0}`,
+        );
+
+        const cardOkAfterRecovery = await cloudInvoke<{ trackingNo?: string }>("admin.lookupOrderFulfillmentCard", {
+          externalOrderId: oidOk,
+        });
+        const cardFailAfterRecovery = await cloudInvoke<{ trackingNo?: string }>("admin.lookupOrderFulfillmentCard", {
+          externalOrderId: oidFail,
+        });
+        assert.equal(
+          cardOkAfterRecovery.trackingNo,
+          cardOk.trackingNo,
+          `Expected ${oidOk} trackingNo to stay unchanged (${cardOk.trackingNo}), got ${cardOkAfterRecovery.trackingNo}`,
+        );
+        assert(
+          cardFailAfterRecovery.trackingNo,
+          `Expected ${oidFail} to converge with a trackingNo after natural recovery wave, got ${JSON.stringify(cardFailAfterRecovery)}`,
+        );
+
+        const unfinishedWalCount = fs.existsSync(wsWalPath)
+          ? (JSON.parse(fs.readFileSync(wsWalPath, "utf8")) as WalEntryRecord[]).filter(
+              (e) => e.status === "submitting" || e.status === "pending_waybill_upload",
+            ).length
+          : 0;
+        assert.equal(
+          unfinishedWalCount,
+          0,
+          `Expected natural recovery to leave 0 unfinished WAL checkpoints, got ${unfinishedWalCount}`,
+        );
 
         // --- Part 2: Carrier Compliance Notice ---
         await createReadyToShipPackageForWeaver({ targetWeaver: w2, externalOrderId: oidNotice });
@@ -2940,7 +3074,11 @@ async function main(): Promise<void> {
 
         return {
           partialOkTrackingNo: cardOk.trackingNo,
-          partialFailNotShipped: !cardFail.trackingNo,
+          partialFailNotShippedInitially: !cardFail.trackingNo,
+          partialFailRecoveredTrackingNo: cardFailAfterRecovery.trackingNo,
+          oidOkBookedCount: bookedCountByOrder.get(oidOk) ?? 0,
+          oidFailBookedCount: bookedCountByOrder.get(oidFail) ?? 0,
+          unfinishedWalAfterNaturalRecovery: unfinishedWalCount,
           carrierNoticeBlocked: true,
           overBudgetFreightBlocked: true,
           rpc500FailClosed: true,
@@ -2980,6 +3118,7 @@ async function main(): Promise<void> {
         });
       });
       const d7OidParcel = d7Orders[0]!.shop_order_id;
+      const d7OidBareRejected = d7Orders[2]!.shop_order_id;
       const d7OidAftersale = d7Orders[3]!.shop_order_id;
       const d7Track = "YD770070001001";
 
@@ -2993,6 +3132,13 @@ async function main(): Promise<void> {
             orderId: d7OidAftersale,
             statusCode: 6,
             statusText: "待商家处理",
+          }),
+          makeTwinAftersale({
+            aftersaleId: "AS_D7_02",
+            orderId: d7OidBareRejected,
+            statusCode: 27,
+            statusText: "商家已拒绝",
+            reason: "已按要求制作",
           }),
         ],
         parcels: [
@@ -3021,6 +3167,7 @@ async function main(): Promise<void> {
         ok: boolean;
         reportKind: string;
         status: string;
+        verifyType?: string;
         taskId?: string;
         fileName?: string;
         savedPath?: string;
@@ -3049,7 +3196,64 @@ async function main(): Promise<void> {
       };
 
       try {
-        // Jump 1: orders (auto-scan defers unpaired orders & ignores .crdownload/.tmp with 0 errors!)
+        // Step 0: Server-side exportGate.cooldown on Call #1 (BEFORE any local workstation cooldown exists!)
+        await chaosConfig({
+          exportGate: {
+            reportKind: "orders",
+            cooldown: true,
+            message: "导出操作过于频繁，3分钟内只能导出一次，请稍后再试",
+          },
+        });
+        const auditLenBeforeServerCooldown = (await chaosState()).auditLog.length;
+        const expServerCooldown = await wsApi<ExportTriggerApiData>("POST", "/api/workstation/export/trigger", {
+          reportKind: "orders",
+          lookbackDays: 7,
+        });
+        assert(
+          expServerCooldown.ok && expServerCooldown.json.ok && expServerCooldown.json.data,
+          `server-side cooldown HTTP failed: ${expServerCooldown.rawText}`,
+        );
+        assert.equal(expServerCooldown.json.data.ok, false, "Server-side cooldown must return ok=false");
+        assert.equal(
+          expServerCooldown.json.data.status,
+          "cooldown",
+          `Expected server-side cooldown status='cooldown', got ${JSON.stringify(expServerCooldown.json.data)}`,
+        );
+        assert.equal(
+          expServerCooldown.json.data.verifyType,
+          "cooldown",
+          `Expected server-side cooldown verifyType='cooldown' (not local cache), got ${JSON.stringify(expServerCooldown.json.data)}`,
+        );
+        const serverCooldownHits = (await chaosState()).auditLog
+          .slice(auditLenBeforeServerCooldown)
+          .filter((e) => e.pathname === "/order/torder/checkIsAllowExport" && e.note === "export_gate_blocked");
+        assert(
+          serverCooldownHits.length >= 1,
+          `Expected Twin /order/torder/checkIsAllowExport to return server-side export_gate_blocked on Call #1`,
+        );
+
+        // Reset local exportCooldownUntil cleanly before running all-4-jump dirty export + asyncPolls verification
+        await terminateProcess(wsProc, `workstation :${WORKSTATION_PORT}`);
+        if (fs.existsSync(wsStatePath)) {
+          try {
+            const stJson = JSON.parse(fs.readFileSync(wsStatePath, "utf8")) as Record<string, unknown>;
+            delete stJson.exportCooldownUntil;
+            fs.writeFileSync(wsStatePath, JSON.stringify(stJson, null, 2), "utf8");
+          } catch {}
+        }
+        wsProc = await spawnWorkstationProcess();
+
+        // Enable dirtyExportFixtures (40-col order CSV + trailing 合计 row + bare 商家已拒绝) + asyncPolls: 2 (status 1 -> 2)
+        await chaosConfig({
+          dirtyExportFixtures: true,
+          exportGate: {
+            reportKind: "orders",
+            asyncPolls: 2,
+          },
+        });
+
+        // Jump 1: orders (multi-poll status: 1 -> 2, dirty 40-col CSV + trailing 合计 row, defers unpaired & ignores .crdownload/.tmp)
+        const auditLenBeforeOrdersExport = (await chaosState()).auditLog.length;
         const expOrders = await wsApi<ExportTriggerApiData>("POST", "/api/workstation/export/trigger", {
           reportKind: "orders",
           lookbackDays: 7,
@@ -3058,6 +3262,14 @@ async function main(): Promise<void> {
         assert.equal(expOrders.json.data.status, "downloaded", `orders export status=${JSON.stringify(expOrders.json.data)}`);
         assert(expOrders.json.data.savedPath, "orders export missing savedPath");
 
+        const orderStatusPolls = (await chaosState()).auditLog
+          .slice(auditLenBeforeOrdersExport)
+          .filter((e) => e.pathname === "/order/torder/queryDownloadStatus");
+        assert(
+          orderStatusPolls.length >= 2,
+          `Expected multi-poll queryDownloadStatus (>= 2 polls for asyncPolls=2, status 1 -> 2), got ${orderStatusPolls.length}`,
+        );
+
         const stAfterOrders = await wsStatus();
         assert.equal(stAfterOrders.lastHotFolderScan?.errors.length, 0, `errors after orders export: ${JSON.stringify(stAfterOrders.lastHotFolderScan?.errors)}`);
         assert(
@@ -3065,7 +3277,7 @@ async function main(): Promise<void> {
           `Expected orders export deferred until aftersales arrives, got ${JSON.stringify(stAfterOrders.lastHotFolderScan)}`,
         );
 
-        // Jump 2: aftersales -> pairs with deferred orders & commits BOTH atomically!
+        // Jump 2: aftersales (dirty fixture incl. bare 商家已拒绝) -> pairs with deferred 40-col orders CSV & commits BOTH atomically!
         const expAfter = await wsApi<ExportTriggerApiData>("POST", "/api/workstation/export/trigger", {
           reportKind: "aftersales",
           lookbackDays: 7,
@@ -3078,20 +3290,20 @@ async function main(): Promise<void> {
         assert.equal(stAfterPair.lastHotFolderScan?.errors.length, 0, `errors after orders+aftersales pair: ${JSON.stringify(stAfterPair.lastHotFolderScan?.errors)}`);
         assert(
           (stAfterPair.lastHotFolderScan?.committedOrders ?? 0) >= 4,
-          `Expected >= 4 committedOrders after orders+aftersales pair, got ${JSON.stringify(stAfterPair.lastHotFolderScan)}`,
+          `Expected >= 4 committedOrders after 40-col orders+aftersales pair, got ${JSON.stringify(stAfterPair.lastHotFolderScan)}`,
         );
         assert(
-          (stAfterPair.lastHotFolderScan?.committedRefunds ?? 0) >= 1,
-          `Expected >= 1 committedRefunds after orders+aftersales pair, got ${JSON.stringify(stAfterPair.lastHotFolderScan)}`,
+          (stAfterPair.lastHotFolderScan?.committedRefunds ?? 0) >= 2,
+          `Expected >= 2 committedRefunds (待商家处理 + bare 商家已拒绝 kept active), got ${JSON.stringify(stAfterPair.lastHotFolderScan)}`,
         );
 
-        // Rapid 2nd trigger of `aftersales` MUST return `status: "cooldown"`!
+        // Rapid 2nd trigger of `aftersales` MUST return local `status: "cooldown"` without hitting Twin!
         const expAfterCooldown = await wsApi<ExportTriggerApiData>("POST", "/api/workstation/export/trigger", {
           reportKind: "aftersales",
           lookbackDays: 7,
         });
         assert(expAfterCooldown.ok && expAfterCooldown.json.ok && expAfterCooldown.json.data, `aftersales cooldown HTTP failed: ${expAfterCooldown.rawText}`);
-        assert.equal(expAfterCooldown.json.data.ok, false, "Cooldown export trigger must return ok=false");
+        assert.equal(expAfterCooldown.json.data.ok, false, "Local cooldown export trigger must return ok=false");
         assert.equal(
           expAfterCooldown.json.data.status,
           "cooldown",
@@ -3156,11 +3368,18 @@ async function main(): Promise<void> {
 
         return {
           exportedFiles: [f1.base, f2.base, f3.base, f4.base],
-          aftersalesCooldownStatus: expAfterCooldown.json.data.status,
+          serverCooldownVerified: true,
+          serverCooldownVerifyType: expServerCooldown.json.data.verifyType,
+          dirtyExportFixturesEnabled: true,
+          ordersAsyncStatusPolls: orderStatusPolls.length,
+          committedOrders: stAfterPair.lastHotFolderScan?.committedOrders ?? 0,
+          committedRefunds: stAfterPair.lastHotFolderScan?.committedRefunds ?? 0,
+          aftersalesLocalCooldownStatus: expAfterCooldown.json.data.status,
           rescanSkippedDuplicateFiles: rescan.json.data.skippedDuplicateFiles,
           tempFilesIgnoredWithZeroErrors: true,
         };
       } finally {
+        await chaosConfig({ exportGate: null, dirtyExportFixtures: false }).catch(() => {});
         try { fs.rmSync(crdownloadPath, { force: true }); } catch {}
         try { fs.rmSync(tmpPartPath, { force: true }); } catch {}
         await cleanupCloudOrders(d7Orders.map((o) => o.shop_order_id), "D7 export cleanup");
@@ -3222,12 +3441,12 @@ async function main(): Promise<void> {
         "resolveAllowedDoudianOrigin must throw on evil origin",
       );
       assert.throws(
-        () => resolveAllowedDoudianOrigin("http://192.168.1.99:3895"),
+        () => resolveAllowedDoudianOrigin(`http://192.168.1.99:${TWIN_PORT}`),
         /不允许的抖店来源地址/,
         "resolveAllowedDoudianOrigin must throw on non-loopback LAN IP",
       );
       assert.equal(resolveAllowedDoudianOrigin("https://fxg.jinritemai.com"), "https://fxg.jinritemai.com");
-      assert.equal(resolveAllowedDoudianOrigin("http://127.0.0.1:3895"), "http://127.0.0.1:3895");
+      assert.equal(resolveAllowedDoudianOrigin(`http://127.0.0.1:${TWIN_PORT}`), `http://127.0.0.1:${TWIN_PORT}`);
 
       // 5. Mini-program caller (`app: "mp-weaver"`) calling `webhook.wxpay`, `cron.dispatchTick`, `admin.overview` on `:3899` -> FORBIDDEN!
       for (const forbiddenAction of ["webhook.wxpay", "cron.dispatchTick", "admin.overview"] as const) {
@@ -3289,24 +3508,9 @@ async function main(): Promise<void> {
       };
     });
   } finally {
-    if (needsLiveStack) {
-      console.log("[teardown] Stopping workstation :3889 and cloud :3899...");
-      await terminateProcess(wsProc, "workstation :3889");
-      await terminateProcess(cloudProc, "cloud dev-server :3899");
-      if (cloudProxy) {
-        await cloudProxy.close().catch(() => {});
-      }
-      if (twin) {
-        console.log("[teardown] Closing Local Doudian Digital Twin :3895...");
-        await twin.close().catch(() => {});
-      }
-      console.log(`[teardown] Closing dedicated ego-browser space '${EGO_SPACE_NAME}'...`);
-      const egoCleanup = await closeDedicatedEgoSpace();
-      console.log(`[teardown] ${egoCleanup.detail}`);
-    }
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    await runCleanup();
   }
 
   // ==========================================================================

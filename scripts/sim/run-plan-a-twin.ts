@@ -40,15 +40,45 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 
 const TWIN_HOST = "127.0.0.1";
-const TWIN_PORT = 3895;
+const TWIN_PORT = Number(process.env.WXTZ_PLAN_A_TWIN_PORT || 3895);
 const CLOUD_HOST = "127.0.0.1";
-const CLOUD_PORT = 3899;
+const CLOUD_PORT = Number(process.env.WXTZ_PLAN_A_CLOUD_PORT || 3899);
 const WORKSTATION_HOST = "127.0.0.1";
-const WORKSTATION_PORT = 3889;
+const WORKSTATION_PORT = Number(process.env.WXTZ_PLAN_A_WS_PORT || 3889);
 const EGO_SPACE_NAME = "wxtz-digital-twin-sim";
 const EGO_SESSION_ID = "wxtz-digital-twin-sim";
 const ADMIN_PASSCODE = "wxtz-plan-a-passcode-2026";
 const DEFAULT_EGO_BIN = path.join(os.homedir(), ".local", "bin", "ego-browser");
+
+const STRIPPED_LIVE_ENV_KEYS = [
+  "WXTZ_DOUDIAN_APP_KEY",
+  "WXTZ_DOUDIAN_APP_SECRET",
+  "WXTZ_DOUDIAN_ACCESS_TOKEN",
+  "WXTZ_ARIA_HEALER_URL",
+  "WXTZ_ARIA_HEALER_KEY",
+  "WXTZ_CLOUD_ENV",
+  "TCB_ENV_ID",
+] as const;
+
+function buildIsolatedEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of STRIPPED_LIVE_ENV_KEYS) {
+    delete env[key];
+  }
+  return {
+    ...env,
+    WXTZ_SIM_ONLY: "1",
+    WXTZ_DISABLE_BROWSER_PKILL: "1",
+    WXTZ_OVERRIDE_PATH:
+      overrides.WXTZ_OVERRIDE_PATH ?? path.join(os.tmpdir(), `wxtz-plan-a-override-${process.pid}.json`),
+    WXTZ_WORKSTATION_TOKEN:
+      overrides.WXTZ_WORKSTATION_TOKEN ?? `plan_a_ephemeral_${crypto.randomBytes(12).toString("hex")}`,
+    ...overrides,
+  };
+}
 
 interface ScenarioResult {
   id: string;
@@ -74,11 +104,14 @@ interface ChaosState {
 interface ChaosConfigPatch {
   captchaOnPath?: string | null;
   captchaSolved?: boolean;
+  captchaBodyOnly?: boolean;
   authExpired?: boolean;
+  authFailureMode?: "code_10008" | "redirect_302" | "html_200" | "http_401";
   csrfRotateOnce?: boolean;
   snapshot2Ambush?: Snapshot2AmbushConfig | null;
   stockBehavior?: "ok" | "async_30001" | "rate_limit_400012";
   exportGate?: ExportGateChaosConfig | null;
+  dirtyExportFixtures?: boolean;
   parcelDelayBeforeVisible?: number;
   autoCombine?: boolean;
   addAddressBlock?: boolean;
@@ -382,7 +415,9 @@ function startCloudProxy(targetOrigin: string): Promise<CloudProxyController> {
   });
 }
 
-async function closeDedicatedEgoSpace(): Promise<{ closed: boolean; remainingMatches: number; detail: string }> {
+async function closeDedicatedEgoSpace(
+  childEnv: NodeJS.ProcessEnv = buildIsolatedEnv(process.env),
+): Promise<{ closed: boolean; remainingMatches: number; detail: string }> {
   const egoBin = resolveEgoBin();
   const runNodeSnippet = (
     scriptBody: string,
@@ -392,7 +427,7 @@ async function closeDedicatedEgoSpace(): Promise<{ closed: boolean; remainingMat
     const wrapped = `;{\nconst OUT_FILE = ${JSON.stringify(outFile)};\n${scriptBody}\n}\n`;
     const args = useSession ? ["nodejs", "--session", EGO_SESSION_ID, "--timeout-ms", "12000"] : ["nodejs"];
     return new Promise((resolve) => {
-      const child = spawn(egoBin, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env });
+      const child = spawn(egoBin, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv });
       let stderr = "";
       const timer = setTimeout(() => {
         try { child.kill("SIGKILL"); } catch {}
@@ -708,6 +743,7 @@ async function main(): Promise<void> {
   const wsStatePath = path.join(tmpDir, "workstation-state.json");
   const wsQueuePath = path.join(tmpDir, "workstation-queue.json");
   const wsWalPath = path.join(tmpDir, "dispatch-wal.json");
+  const wsOverridePath = path.join(tmpDir, "locators.override.json");
   const hotFolderDir = path.join(tmpDir, "hot-folder");
   fs.mkdirSync(cloudDataDir, { recursive: true });
   fs.mkdirSync(hotFolderDir, { recursive: true });
@@ -721,6 +757,52 @@ async function main(): Promise<void> {
   let wsProc: ChildProcess | null = null;
   let cloudProxy: CloudProxyController | null = null;
   const results: ScenarioResult[] = [];
+
+  let cleanupPromise: Promise<void> | null = null;
+  const runCleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      console.log(`[teardown] Stopping workstation :${WORKSTATION_PORT} and cloud :${CLOUD_PORT}...`);
+      await terminateProcess(wsProc, `workstation :${WORKSTATION_PORT}`);
+      wsProc = null;
+      await terminateProcess(cloudProc, `cloud dev-server :${CLOUD_PORT}`);
+      cloudProc = null;
+      if (cloudProxy) {
+        const proxy = cloudProxy;
+        cloudProxy = null;
+        await proxy.close().catch(() => {});
+      }
+      if (twin) {
+        const activeTwin = twin;
+        twin = null;
+        console.log(`[teardown] Closing Local Doudian Digital Twin :${TWIN_PORT}...`);
+        await activeTwin.close().catch(() => {});
+      }
+      console.log(`[teardown] Closing dedicated ego-browser space '${EGO_SPACE_NAME}'...`);
+      const egoCleanup = await closeDedicatedEgoSpace(
+        buildIsolatedEnv(process.env, {
+          WXTZ_OVERRIDE_PATH: wsOverridePath,
+          WXTZ_WORKSTATION_TOKEN: wsToken,
+        }),
+      );
+      console.log(`[teardown] ${egoCleanup.detail}`);
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    })();
+    return cleanupPromise;
+  };
+
+  const onSigInt = () => {
+    console.warn("[signal] Received SIGINT, tearing down isolated Plan A stack...");
+    void runCleanup().finally(() => process.exit(130));
+  };
+  const onSigTerm = () => {
+    console.warn("[signal] Received SIGTERM, tearing down isolated Plan A stack...");
+    void runCleanup().finally(() => process.exit(143));
+  };
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
   const cloudLogs: string[] = [];
   const wsLogs: string[] = [];
@@ -864,24 +946,24 @@ async function main(): Promise<void> {
     const child = spawn(process.execPath, [path.join(REPO_ROOT, "packages/workstation/src/server.ts")], {
       cwd: REPO_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
+      env: buildIsolatedEnv(process.env, {
         WXTZ_WORKSTATION_PORT: String(WORKSTATION_PORT),
         WXTZ_WORKSTATION_HOST: WORKSTATION_HOST,
         WXTZ_STATE_PATH: wsStatePath,
         WXTZ_QUEUE_PATH: wsQueuePath,
         WXTZ_DISPATCH_WAL_PATH: wsWalPath,
+        WXTZ_OVERRIDE_PATH: wsOverridePath,
         WXTZ_HOT_FOLDER_DIR: hotFolderDir,
         WXTZ_EGO_SPACE_NAME: EGO_SPACE_NAME,
         WXTZ_DOUDIAN_ORIGIN: twin.origin,
         WXTZ_CLOUD_API_URL: currentCloudProxyUrl,
         WXTZ_WORKSTATION_TOKEN: wsToken,
         WXTZ_ADMIN_TOKEN: adminToken,
-      },
+      }),
     });
     child.stdout?.on("data", (buf: Buffer) => pushRingLog(wsLogs, buf.toString("utf8").trim()));
     child.stderr?.on("data", (buf: Buffer) => pushRingLog(wsLogs, `[stderr] ${buf.toString("utf8").trim()}`));
-    await waitForHealth(`${wsOrigin}/health`, "workstation :3889", 25_000);
+    await waitForHealth(`${wsOrigin}/health`, `workstation :${WORKSTATION_PORT}`, 25_000);
     const cfgRes = await wsApi("POST", "/api/workstation/config", {
       channelDriver: "ego_cdp",
       autopilotEnabled: false,
@@ -1117,12 +1199,16 @@ async function main(): Promise<void> {
 
   try {
     // ========================================================================
-    // Bootstrap Isolated Stack: Twin (:3895) + Cloud (:3899) + Proxy + Workstation (:3889)
+    // Bootstrap Isolated Stack: Twin + Cloud + Proxy + Workstation
     // ========================================================================
-    console.log("[bootstrap] Starting Local Doudian Digital Twin on 127.0.0.1:3895...");
-    twin = await startDoudianDigitalTwin({ port: TWIN_PORT, host: TWIN_HOST });
+    console.log(`[bootstrap] Starting Local Doudian Digital Twin on ${TWIN_HOST}:${TWIN_PORT} (strictCsrfValidation=true)...`);
+    twin = await startDoudianDigitalTwin({
+      port: TWIN_PORT,
+      host: TWIN_HOST,
+      strictCsrfValidation: true,
+    });
 
-    console.log("[bootstrap] Starting isolated cloud dev-server on 127.0.0.1:3899...");
+    console.log(`[bootstrap] Starting isolated cloud dev-server on ${CLOUD_HOST}:${CLOUD_PORT}...`);
     cloudProc = spawn(
       process.execPath,
       [
@@ -1137,19 +1223,19 @@ async function main(): Promise<void> {
       {
         cwd: REPO_ROOT,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
+        env: buildIsolatedEnv(process.env, {
           WXTZ_ADMIN_PASSCODE: ADMIN_PASSCODE,
           WXTZ_ADMIN_JWT_SECRET: "wxtz-plan-a-jwt-secret-2026-min32chars",
           WXTZ_BANK_CRYPTO_KEY: "wxtz-plan-a-bank-key-2026-min32chars",
           WXTZ_INTERNAL_KEY: "wxtz-plan-a-internal-key-2026",
+          WXTZ_OVERRIDE_PATH: wsOverridePath,
           WXTZ_WORKSTATION_TOKEN: wsToken,
-        },
+        }),
       },
     );
     cloudProc.stdout?.on("data", (buf: Buffer) => pushRingLog(cloudLogs, buf.toString("utf8").trim()));
     cloudProc.stderr?.on("data", (buf: Buffer) => pushRingLog(cloudLogs, `[stderr] ${buf.toString("utf8").trim()}`));
-    await waitForHealth(`${cloudDirectOrigin}/health`, "cloud dev-server :3899", 25_000);
+    await waitForHealth(`${cloudDirectOrigin}/health`, `cloud dev-server :${CLOUD_PORT}`, 25_000);
 
     // Admin login via passcode on :3899
     const loginRes = await fetchJson<{ ok: boolean; data?: { token?: string }; message?: string }>(
@@ -1252,8 +1338,8 @@ async function main(): Promise<void> {
     cloudProxy = await startCloudProxy(cloudDirectOrigin);
     currentCloudProxyUrl = cloudProxy.url;
 
-    // Spawn real workstation server on :3889
-    console.log("[bootstrap] Starting real workstation server on 127.0.0.1:3889...");
+    // Spawn real workstation server on configured port
+    console.log(`[bootstrap] Starting real workstation server on ${WORKSTATION_HOST}:${WORKSTATION_PORT}...`);
     wsProc = await spawnWorkstationProcess();
 
     const baseProducts = SIM_STYLES.map((st) =>
@@ -1577,8 +1663,16 @@ async function main(): Promise<void> {
       assert.equal(amb1Res.json.data.dispatchedWeavers, 0, "ambush refund MUST NOT submit");
       assert.equal(amb1Res.json.data.blockedExceptions, 1, `ambush refund MUST block: ${JSON.stringify(amb1Res.json.data)}`);
 
-      // 3. Ambush 2 (W3): freight jumps to 850 fen (> maxFreightFen 600)
-      await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushFreight, kind: "freight_jump", freightFen: 850 } });
+      // 3. Ambush 2 (W3): freight jumps to 850 fen (> maxFreightFen 600) strictly on Snapshot 2 (`onSecondCallOnly: true`)
+      const auditLenBeforeFreightAmbush = (await chaosState()).auditLog.length;
+      await chaosConfig({
+        snapshot2Ambush: {
+          orderId: oidAmbushFreight,
+          kind: "freight_jump",
+          freightFen: 850,
+          onSecondCallOnly: true,
+        },
+      });
       const amb2Res = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", {
         mode: "full_auto",
         singleWeaverId: w3.userId,
@@ -1586,13 +1680,22 @@ async function main(): Promise<void> {
       assert(amb2Res.ok && amb2Res.json.ok && amb2Res.json.data, `A2 ambush-freight call failed: ${amb2Res.rawText}`);
       assert.equal(amb2Res.json.data.dispatchedWeavers, 0, "ambush freight_jump MUST NOT submit");
       assert.equal(amb2Res.json.data.blockedExceptions, 1, `ambush freight_jump MUST block: ${JSON.stringify(amb2Res.json.data)}`);
+      const freightExpressHits = (await chaosState()).auditLog
+        .slice(auditLenBeforeFreightAmbush)
+        .filter((e) => e.pathname === "/api/order/get_online_send_express_info");
+      assert(
+        freightExpressHits.length >= 2 &&
+          !freightExpressHits[0]?.note?.includes("freight_jump") &&
+          freightExpressHits.slice(1).some((e) => e.note?.includes("freight_jump=850")),
+        `Expected freight_jump to pass Snapshot 1 cleanly and ambush Snapshot 2 (Call #2+), got hits: ${JSON.stringify(freightExpressHits)}`,
+      );
 
-      // 4. Ambush 3 (W4): address switches to 新疆乌鲁木齐 during 500ms Snapshot 2 window
+      // 4. Ambush 3 (W4): structured address change to 新疆乌鲁木齐 during 500ms Snapshot 2 window (NO synthetic buyerWords!)
+      const auditLenBeforeAddrAmbush = (await chaosState()).auditLog.length;
       await chaosConfig({
         snapshot2Ambush: {
           orderId: oidAmbushXinjiang,
           kind: "address_changed",
-          buyerWords: "买家临时改地址到新疆乌鲁木齐，先别发",
         },
       });
       const amb3Res = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", {
@@ -1602,6 +1705,13 @@ async function main(): Promise<void> {
       assert(amb3Res.ok && amb3Res.json.ok && amb3Res.json.data, `A2 ambush-xinjiang call failed: ${amb3Res.rawText}`);
       assert.equal(amb3Res.json.data.dispatchedWeavers, 0, "ambush address_xinjiang MUST NOT submit");
       assert.equal(amb3Res.json.data.blockedExceptions, 1, `ambush address_xinjiang MUST block: ${JSON.stringify(amb3Res.json.data)}`);
+      const addrSearchHits = (await chaosState()).auditLog
+        .slice(auditLenBeforeAddrAmbush)
+        .filter((e) => e.pathname === "/api/order/searchlist" && e.query.includes(oidAmbushXinjiang));
+      assert(
+        addrSearchHits.length >= 2,
+        `Expected address_changed ambush to exercise both Snapshot 1 and Snapshot 2 searchlist calls, got ${addrSearchHits.length} hits`,
+      );
 
       const cStateAfterAuto = await chaosState();
       assert.equal(
@@ -2314,13 +2424,26 @@ async function main(): Promise<void> {
 
       const stateAfterCsrf = await chaosState();
       const csrfAuditSlice = stateAfterCsrf.auditLog.slice(auditLenBeforeCsrf);
-      const saw10010 = csrfAuditSlice.some((e) => e.note === "csrf_rotate_once_10010");
+      const saw10010 = csrfAuditSlice.some((e) => String(e.note ?? "").startsWith("csrf_rotate_once_10010"));
       const refreshedViaIndex = csrfAuditSlice.some((e) => e.pathname === "/common/index/index");
       const tokenRotated = Boolean(stateAfterCsrf.csrfToken && stateAfterCsrf.csrfToken !== tokenBeforeCsrf);
+      const idxRotate = csrfAuditSlice.findIndex((e) => e.pathname === "/common/index/index");
+      const postRotateSlice = idxRotate >= 0 ? csrfAuditSlice.slice(idxRotate + 1) : [];
+      const sawStrictRejectAfterRotate = postRotateSlice.some((e) =>
+        String(e.note ?? "").startsWith("csrf_strict_reject_10010"),
+      );
+      const postRetrySucceeded =
+        idxRotate >= 0 &&
+        !sawStrictRejectAfterRotate &&
+        postRotateSlice.some((e) => e.method === "POST" && e.status === 200 && !String(e.note ?? "").includes("csrf"));
       assert(saw10010, `Expected 10010 trigger in auditLog: ${JSON.stringify(csrfAuditSlice)}`);
       assert(
         refreshedViaIndex && tokenRotated,
         `Expected /common/index/index CSRF refresh + token rotation (refreshed=${refreshedViaIndex}, before=${tokenBeforeCsrf}, after=${stateAfterCsrf.csrfToken})`,
+      );
+      assert(
+        postRetrySucceeded,
+        `Expected retried POST request to succeed under strictCsrfValidation=true after token rotation: ${JSON.stringify(csrfAuditSlice)}`,
       );
 
       // Part 2: 10008 AUTH_EXPIRED Fail-Closed halt & zero blind retries
@@ -2359,7 +2482,9 @@ async function main(): Promise<void> {
 
       return {
         saw10010,
+        strictCsrfValidation: true,
         csrfRefreshedViaCommonIndex: refreshedViaIndex,
+        csrfRetryPostSucceeded: postRetrySucceeded,
         csrfTokenBefore: tokenBeforeCsrf,
         csrfTokenAfter: stateAfterCsrf.csrfToken,
         authExpiredRiskPaused: statusAuth.riskPaused?.kind,
@@ -2370,22 +2495,9 @@ async function main(): Promise<void> {
     // ========================================================================
     // Guaranteed Teardown (NEVER touch 3880/3881/.local-dev/wxtz-doudian-workstation)
     // ========================================================================
-    console.log("[teardown] Stopping workstation :3889 and cloud :3899...");
-    await terminateProcess(wsProc, "workstation :3889");
-    await terminateProcess(cloudProc, "cloud dev-server :3899");
-    if (cloudProxy) {
-      await cloudProxy.close().catch(() => {});
-    }
-    if (twin) {
-      console.log("[teardown] Closing Local Doudian Digital Twin :3895...");
-      await twin.close().catch(() => {});
-    }
-    console.log(`[teardown] Closing dedicated ego-browser space '${EGO_SPACE_NAME}'...`);
-    const egoCleanup = await closeDedicatedEgoSpace();
-    console.log(`[teardown] ${egoCleanup.detail}`);
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    await runCleanup();
   }
 
   // ==========================================================================

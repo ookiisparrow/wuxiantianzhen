@@ -288,6 +288,23 @@ export async function dispatchPoolTick(
     }
   }
 
+  interface PlannedDispatch {
+    pkg: OrderPackageDoc;
+    pkgOrderSet: Set<string>;
+    singleItem: OrderPackageDoc["itemsSnapshot"][number] | null;
+    chosen: {
+      weaver: UserDoc;
+      tier: DispatchOfferDoc["matchTier"];
+      isStockReuse: boolean;
+      usesPaidReservation: boolean;
+      stockDocId?: string;
+    };
+    nextAttempt: number;
+    offerDoc: DispatchOfferDoc;
+    reviewMode: OrderPackageDoc["reviewMode"];
+  }
+  const plannedDispatches: PlannedDispatch[] = [];
+
   for (const pkg of dispatchable) {
     const resetBaseline = pkg.lastManualResetAttempt ?? 0;
     const isMp = pkg.channel === "mp_wechat";
@@ -402,40 +419,6 @@ export async function dispatchPoolTick(
     };
     const reviewMode: OrderPackageDoc["reviewMode"] = chosen.weaver.creditScore >= 120 ? "skip" : "required";
 
-    let moved = false;
-    try {
-      moved = await db.transaction(async (tx) => {
-        if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
-          const reserveRes = await commitPaidStockReservationStrict(tx, {
-            orderId: pkg.orderIds[0] ?? pkg._id,
-            packageId: pkg._id,
-            stockDocId: chosen.stockDocId,
-            qty: singleItem.qty,
-            nowUtcMs: now,
-          });
-          if (reserveRes.status === "exhausted") return false;
-        }
-        const tr = await transitionDoc(
-          tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered",
-          {
-            assignedWeaverId: chosen.weaver._id,
-            attemptCount: nextAttempt,
-            isReadyStockReuse: chosen.isStockReuse,
-            ...(chosen.isStockReuse && chosen.stockDocId ? { reservedStockDocId: chosen.stockDocId } : {}),
-            reviewMode,
-          },
-          now,
-        );
-        if (!tr.moved) throw new TxAbortSentinel();
-        if (!(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new TxAbortSentinel();
-        return true;
-      });
-    } catch (err: unknown) {
-      if (!isCasAbort(err)) throw err;
-    }
-
-    if (!moved) continue;
-    dispatchedCount++;
     pendingOfferCountByWeaver.set(chosen.weaver._id, (pendingOfferCountByWeaver.get(chosen.weaver._id) ?? 0) + 1);
     if (chosen.isStockReuse) {
       if (!chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
@@ -445,20 +428,85 @@ export async function dispatchPoolTick(
       backlogByWeaver.set(chosen.weaver._id, (backlogByWeaver.get(chosen.weaver._id) ?? 0) + pkg.totalMin);
     }
 
-    if (
-      singleItem &&
-      paidReservedStocksBySku.get(singleItem.skuCode)?.some(
-        (s) => s.weaverId !== chosen.weaver._id && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)),
-      )
-    ) {
-      await releaseStockReservationForOrderOrPackage(db, {
-        orderIds: pkg.orderIds,
-        packageId: pkg._id,
-        ...(chosen.stockDocId ? { excludeStockDocIds: [chosen.stockDocId] } : {}),
-        nowUtcMs: now,
-      });
-    }
+    plannedDispatches.push({
+      pkg,
+      pkgOrderSet,
+      singleItem,
+      chosen: {
+        weaver: chosen.weaver,
+        tier: chosen.tier,
+        isStockReuse: chosen.isStockReuse,
+        usesPaidReservation: chosen.usesPaidReservation,
+        ...(chosen.stockDocId ? { stockDocId: chosen.stockDocId } : {}),
+      },
+      nextAttempt,
+      offerDoc,
+      reviewMode,
+    });
   }
+
+  // Group planned DB writes by shared `stockDocId` (ready-stock reuse) or disjoint `pkg._id` (MTO)
+  // so up to 16 independent package transactions commit concurrently within the 20s CloudBase SCF timeout.
+  const dispatchWriteGroups = new Map<string, PlannedDispatch[]>();
+  for (const plan of plannedDispatches) {
+    const key = plan.chosen.isStockReuse && plan.chosen.stockDocId ? `stock:${plan.chosen.stockDocId}` : `pkg:${plan.pkg._id}`;
+    const list = dispatchWriteGroups.get(key) ?? dispatchWriteGroups.set(key, []).get(key)!;
+    list.push(plan);
+  }
+
+  await runBounded([...dispatchWriteGroups.values()], 16, async (group) => {
+    for (const plan of group) {
+      const { pkg, pkgOrderSet, singleItem, chosen, nextAttempt, offerDoc, reviewMode } = plan;
+      let moved = false;
+      try {
+        moved = await db.transaction(async (tx) => {
+          if (chosen.isStockReuse && !chosen.usesPaidReservation && chosen.stockDocId && singleItem) {
+            const reserveRes = await commitPaidStockReservationStrict(tx, {
+              orderId: pkg.orderIds[0] ?? pkg._id,
+              packageId: pkg._id,
+              stockDocId: chosen.stockDocId,
+              qty: singleItem.qty,
+              nowUtcMs: now,
+            });
+            if (reserveRes.status === "exhausted") return false;
+          }
+          const tr = await transitionDoc(
+            tx, COLLECTIONS.ORDER_PACKAGES, pkg, "offered",
+            {
+              assignedWeaverId: chosen.weaver._id,
+              attemptCount: nextAttempt,
+              isReadyStockReuse: chosen.isStockReuse,
+              ...(chosen.isStockReuse && chosen.stockDocId ? { reservedStockDocId: chosen.stockDocId } : {}),
+              reviewMode,
+            },
+            now,
+          );
+          if (!tr.moved) throw new TxAbortSentinel();
+          if (!(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new TxAbortSentinel();
+          return true;
+        });
+      } catch (err: unknown) {
+        if (!isCasAbort(err)) throw err;
+      }
+
+      if (!moved) continue;
+      dispatchedCount++;
+
+      if (
+        singleItem &&
+        paidReservedStocksBySku.get(singleItem.skuCode)?.some(
+          (s) => s.weaverId !== chosen.weaver._id && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)),
+        )
+      ) {
+        await releaseStockReservationForOrderOrPackage(db, {
+          orderIds: pkg.orderIds,
+          packageId: pkg._id,
+          ...(chosen.stockDocId ? { excludeStockDocIds: [chosen.stockDocId] } : {}),
+          nowUtcMs: now,
+        });
+      }
+    }
+  });
 
   return { promotedConfirming, dispatchedCount, movedToManualHold };
 }

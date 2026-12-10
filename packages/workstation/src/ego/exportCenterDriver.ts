@@ -445,7 +445,7 @@ export function buildExportTriggerScriptSnippet(params: {
       const cur = (taskId ? list.find((t) => String(t?.task_id ?? "") === taskId) : null) || list[0];
       if (cur && !taskId) taskId = String(cur.task_id ?? "").trim();
       const st = Number(cur?.status ?? 1);
-      if (st === 2 && cur?.resource_url) {
+      if ((st === 2 || st === 20) && cur?.resource_url) {
         resourceUrl = String(cur.resource_url).trim();
         break;
       }
@@ -562,7 +562,7 @@ export function buildExportTriggerScriptSnippet(params: {
     if (!downloadUrl) {
       return failOut("queued", "运费账单导出任务仍在生成中", { taskId });
     }
-    const binRes = await safeFetchBinary(downloadUrl, { credentials: "include" });
+    const binRes = await safeFetchBinary(downloadUrl, { credentials: "same-origin" });
     if (!binRes.ok) {
       return failOut(binRes.status || "failed", binRes.reason || "运费账单导出文件下载失败", { verifyType: binRes.verifyType, taskId, fileName });
     }
