@@ -1,8 +1,11 @@
 export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
 export const WORKSTATION_WS = "ws://127.0.0.1:3881";
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
+export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
+export const DB_MODE_STORAGE_KEY = "wxtz_admin_db_mode_v1";
 export const WS_TOKEN_STORAGE_KEY = "wxtz_ws_token";
+export const DEFAULT_CLOUD_API_URL = "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api";
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 export const FORBIDDEN_TITLE_WORDS = [
@@ -302,6 +305,9 @@ function defaultProdDraft() {
 export const STATE = {
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY),
   adminToken: storageGet(JWT_SESSION_KEY),
+  localDevApiUrl: "",
+  localDevAdminToken: "",
+  cloudApiUrl: DEFAULT_CLOUD_API_URL,
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY),
   authEpoch: 0,
   adminUser: "",
@@ -574,12 +580,21 @@ export function isLoopbackOriginPage() {
   return typeof location !== "undefined" && location.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
 }
 
+export function getActiveDbMode() {
+  if (!isLoopbackOriginPage()) return "cloud";
+  const ep = String(STATE.endpointUrl || "").trim();
+  if (!ep) return "local";
+  const localRef = STATE.localDevApiUrl || (typeof location !== "undefined" ? `${location.origin}/wxtz-api` : "http://127.0.0.1:3880/wxtz-api");
+  return isEquivalentLoopbackApi(ep, localRef) ? "local" : "cloud";
+}
+
 export async function refreshLoopbackWorkstationToken(force = false) {
-  if (!isLoopbackOriginPage() || !isAdminAuthed()) return "";
+  const localBearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
+  if (!isLoopbackOriginPage() || !localBearer) return "";
   if (!force && STATE.workstationToken) return STATE.workstationToken;
   try {
     const wsTokRes = await fetch("/__dev/workstation-token", {
-      headers: { Authorization: `Bearer ${STATE.adminToken}` },
+      headers: { Authorization: `Bearer ${localBearer}` },
     });
     if (wsTokRes.ok) {
       const tokInfo = await wsTokRes.json();
@@ -714,25 +729,41 @@ export async function bootstrapEndpoint() {
     return;
   }
   const sameOriginApi = `${location.origin}/wxtz-api`;
-  const shouldRefreshLocalDev =
-    location.protocol === "http:" &&
-    (!STATE.endpointUrl || !isAdminAuthed() || isEquivalentLoopbackApi(STATE.endpointUrl, sameOriginApi));
-  if (shouldRefreshLocalDev) {
+  if (location.protocol === "http:") {
     try {
       const res = await fetch("/__dev/bootstrap");
       if (res.ok) {
         const info = await res.json();
-        if (info?.mode === "local-dev" && info.apiUrl && info.adminToken) {
-          STATE.endpointUrl = info.apiUrl;
-          STATE.adminToken = info.adminToken;
-          storageSet(ENDPOINT_SESSION_KEY, info.apiUrl);
-          storageSet(JWT_SESSION_KEY, info.adminToken);
-          syncAdminUserFromToken();
+        if (info?.mode === "local-dev" && info.apiUrl) {
+          STATE.localDevApiUrl = info.apiUrl;
+          if (info.adminToken) STATE.localDevAdminToken = info.adminToken;
+          if (typeof info.cloudApiUrl === "string" && isValidHttpUrl(info.cloudApiUrl)) {
+            STATE.cloudApiUrl = info.cloudApiUrl;
+          }
         }
       }
     } catch {}
   }
-  if (isLoopbackOriginPage() && isAdminAuthed()) {
+
+  const savedMode = localStorageGet(DB_MODE_STORAGE_KEY);
+  const currentIsLoopback = !STATE.endpointUrl || isEquivalentLoopbackApi(STATE.endpointUrl, STATE.localDevApiUrl || sameOriginApi);
+  if (savedMode === "cloud" && (!STATE.endpointUrl || !isAdminAuthed() || currentIsLoopback)) {
+    const targetCloud = STATE.cloudApiUrl || DEFAULT_CLOUD_API_URL;
+    STATE.endpointUrl = targetCloud;
+    storageSet(ENDPOINT_SESSION_KEY, targetCloud);
+    const cachedCloudJwt = storageGet(CLOUD_JWT_SESSION_KEY);
+    STATE.adminToken = cachedCloudJwt || (currentIsLoopback ? "" : STATE.adminToken);
+    storageSet(JWT_SESSION_KEY, STATE.adminToken);
+    syncAdminUserFromToken();
+  } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && currentIsLoopback) {
+    STATE.endpointUrl = STATE.localDevApiUrl;
+    STATE.adminToken = STATE.localDevAdminToken;
+    storageSet(ENDPOINT_SESSION_KEY, STATE.localDevApiUrl);
+    storageSet(JWT_SESSION_KEY, STATE.localDevAdminToken);
+    syncAdminUserFromToken();
+  }
+
+  if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) {
     await refreshLoopbackWorkstationToken(true);
   }
   STATE.bootstrapping = false;

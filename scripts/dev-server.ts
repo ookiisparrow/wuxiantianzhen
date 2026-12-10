@@ -160,6 +160,25 @@ function readLocalWorkstationToken(): string {
   return "";
 }
 
+function readConfiguredCloudApiUrl(): string {
+  const fromEnv = process.env.WXTZ_CLOUD_API_URL?.trim();
+  if (fromEnv && /^https?:\/\//i.test(fromEnv)) return fromEnv;
+  const envFile = path.join(REPO_ROOT, ".env.cloud.local");
+  try {
+    if (!fs.existsSync(envFile)) return "";
+    for (const rawLine of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const m = /^WXTZ_CLOUD_API_URL\s*=\s*(.+)$/.exec(line);
+      if (m) {
+        const val = m[1]!.trim().replace(/^["']|["']$/g, "");
+        if (/^https?:\/\//i.test(val)) return val;
+      }
+    }
+  } catch {}
+  return "";
+}
+
 const DEV_SECRETS = resolveDevSecrets(process.env);
 const JWT_SECRET = DEV_SECRETS.jwtSecret;
 const BANK_CRYPTO_SECRET = process.env.WXTZ_BANK_CRYPTO_KEY ?? "wxtz-local-dev-bank-aes-key-2026-min32chars";
@@ -620,6 +639,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
         : `http://${reqHost}`;
     return sendJson(res, 200, {
       ok: true, mode: "local-dev", apiUrl: `${origin}/wxtz-api`,
+      cloudApiUrl: readConfiguredCloudApiUrl() || null,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
       devPanelUrl: `${origin}/dev`, adminToken: freshToken, ports: portModes(), counts,
     });
@@ -767,6 +787,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       isPlainRecord(body.payload) ? body.payload : {},
     );
     return replyAction(req, res, apiRes);
+  }
+
+  if (isGetOrHead && (p === "/admin" || p === "/admin/")) {
+    res.writeHead(302, { Location: "/" });
+    res.end();
+    return;
   }
 
   if (isGetOrHead) {

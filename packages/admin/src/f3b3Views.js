@@ -10,8 +10,10 @@ import {
   fenToInputYuan,
   fenToYuan,
   formatCstDateTime,
+  getActiveDbMode,
   getYarnLib,
   isAdminAuthed,
+  isLoopbackOriginPage,
   isValidHttpUrl,
 } from "./f3b3Core.js";
 
@@ -1895,8 +1897,17 @@ export function renderAll() {
   const activeTabMeta = NAV_TABS.find((x) => !x.sep && x.key === STATE.tab);
   const moreIsActive = activeTabMeta && !activeTabMeta.primary;
 
+  const dbMode = getActiveDbMode();
+  const canSwitchDb = isLoopbackOriginPage();
+  const envSwitchHtml = canSwitchDb
+    ? `<div class="env-switch" id="envSwitchGroup" role="group" aria-label="切换测试库或线上真实数据库">
+        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local" ? "true" : "false"}" type="button" title="本机测试库（演练用，不影响真实店铺）">测试库</button>
+        <button class="env-btn is-cloud${dbMode === "cloud" ? " active" : ""}" data-switch-db="cloud" aria-pressed="${dbMode === "cloud" ? "true" : "false"}" type="button" title="CloudBase 线上真实数据库">线上库</button>
+      </div>`
+    : `<span class="env-pill-static is-cloud" title="当前直连 CloudBase 线上真实数据库">线上库</span>`;
+
   document.getElementById("appRoot").innerHTML = `
-    <header class="app-topbar tabular">
+    <header class="app-topbar tabular ${dbMode === "local" ? "env-is-local" : "env-is-cloud"}">
       <nav class="topbar-left" aria-label="全业务工作流一级导航">
         <div class="brand-chip">
           <span class="brand-mark" aria-hidden="true">
@@ -1905,6 +1916,7 @@ export function renderAll() {
             </svg>
           </span>
           <span class="brand-name">无限天真</span>
+          ${envSwitchHtml}
         </div>
         ${NAV_TABS.map((item) => {
           if (item.sep) return `<span class="nav-sep" aria-hidden="true"></span>`;
@@ -1966,9 +1978,14 @@ export function renderAuthModalBody() {
   const el = document.getElementById("authModalBody");
   const authed = isAdminAuthed();
   const cfg = getSettingsDefaults();
+  const dbMode = getActiveDbMode();
+  const envBadge = dbMode === "local"
+    ? `<span class="badge b-warn">本机测试库（演练环境）</span>`
+    : `<span class="badge b-ok">线上真实数据库（CloudBase）</span>`;
   if (authed) {
     el.innerHTML = `
       <div class="sub-panel">
+        <div class="kv-line"><span>当前数据库</span>${envBadge}</div>
         <div class="kv-line"><span>当前登录账号</span><strong>${escHtml(STATE.adminUser)}</strong></div>
         <div class="kv-line"><span>后台网关地址</span><span class="mono-code">${escHtml(STATE.endpointUrl)}</span></div>
         <div class="kv-line"><span>当前抖店驱动通道</span><span class="badge b-brand">${cfg.doudian.driver === "ego_cdp" ? "个体店浏览器 (ego_cdp)" : "有限公司官方 API (doudian_openapi)"}</span></div>
@@ -1981,10 +1998,13 @@ export function renderAuthModalBody() {
     `;
   } else {
     el.innerHTML = `
-      <p class="q-sub" style="margin:0">请输入后台 HTTP 地址与运营口令调用 <span class="mono-code">admin.login</span> 登录。</p>
-      <div class="field"><label for="inpAuthEndpoint">CloudBase / 本地 HTTP 网关地址</label><input id="inpAuthEndpoint" value="${escHtml(STATE.endpointUrl || `${location.origin}/wxtz-api`)}" /></div>
-      <div class="field"><label for="inpAuthPasscode">运营口令（Passcode）</label><input id="inpAuthPasscode" type="password" placeholder="输入运营口令" /></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px">
+      <div class="kv-line" style="margin-bottom:2px"><span class="q-sub">目标数据库</span>${envBadge}</div>
+      <div class="field"><label for="inpAuthPasscode">运营口令（Passcode）</label><input id="inpAuthPasscode" type="password" placeholder="输入运营口令" autocomplete="current-password" /></div>
+      <details style="margin-top:2px">
+        <summary class="q-sub" style="cursor:pointer;user-select:none">高级：查看或修改后台网关地址</summary>
+        <div class="field" style="margin-top:6px"><label for="inpAuthEndpoint">CloudBase / 本地 HTTP 网关地址</label><input id="inpAuthEndpoint" value="${escHtml(STATE.endpointUrl || `${location.origin}/wxtz-api`)}" /></div>
+      </details>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
         <button class="btn btn-primary btn-sm" id="btnAdminLoginSubmit" type="button">验证口令并登录</button>
       </div>
     `;

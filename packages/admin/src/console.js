@@ -8,6 +8,9 @@ import {
   parseSpreadsheetBytes,
 } from "./douyinCsvParse.js";
 import {
+  CLOUD_JWT_SESSION_KEY,
+  DB_MODE_STORAGE_KEY,
+  DEFAULT_CLOUD_API_URL,
   ENDPOINT_SESSION_KEY,
   HHMM_RE,
   JWT_SESSION_KEY,
@@ -28,7 +31,9 @@ import {
   escHtml,
   fenToYuan,
   formatWorkstationError,
+  getActiveDbMode,
   isAdminAuthed,
+  isLoopbackOriginPage,
   isValidHttpUrl,
   loadAnalytics,
   loadCatalogStudio,
@@ -47,6 +52,7 @@ import {
   refreshOverview,
   resetSensitiveAdminState,
   runWorkstationSelfCheckApi,
+  storageGet,
   storageSet,
   syncAdminUserFromToken,
   syncCredentialsToWorkstation,
@@ -796,6 +802,7 @@ export async function performAdminLogout() {
   tabLoadSeq++;
   const hadWsOnline = STATE.wsOnline;
   storageSet(JWT_SESSION_KEY, "");
+  storageSet(CLOUD_JWT_SESSION_KEY, "");
   resetSensitiveAdminState();
   syncAdminUserFromToken();
   closeDialog("authModal");
@@ -1106,6 +1113,85 @@ async function handleGlobalClick(e) {
     return;
   }
 
+  // One-click Test DB / Live Cloud DB switcher (unified local entry)
+  if (btn.hasAttribute("data-switch-db")) {
+    const targetMode = btn.getAttribute("data-switch-db");
+    if (!isLoopbackOriginPage()) return;
+    if (targetMode === getActiveDbMode() && isAdminAuthed()) {
+      showToast(targetMode === "cloud" ? "当前已在「线上真实库」" : "当前已在「本机测试库」");
+      return;
+    }
+    await runAction(async () => {
+      const prevMode = getActiveDbMode();
+      if (prevMode === "cloud" && STATE.adminToken) {
+        storageSet(CLOUD_JWT_SESSION_KEY, STATE.adminToken);
+      }
+      STATE.authEpoch++;
+      tabLoadSeq++;
+      STATE.selfCheckReport = null;
+      STATE.selfCheckError = "";
+      STATE.autoSelfCheckTriggered = false;
+      localStorageSet(DB_MODE_STORAGE_KEY, targetMode === "cloud" ? "cloud" : "local");
+
+      if (targetMode === "local") {
+        let localUrl = STATE.localDevApiUrl;
+        let localTok = STATE.localDevAdminToken;
+        if (!localUrl || !localTok) {
+          const r = await fetch("/__dev/bootstrap");
+          if (r.ok) {
+            const info = await r.json();
+            if (info?.apiUrl) localUrl = info.apiUrl;
+            if (info?.adminToken) localTok = info.adminToken;
+            STATE.localDevApiUrl = localUrl;
+            STATE.localDevAdminToken = localTok;
+          }
+        }
+        resetSensitiveAdminState();
+        STATE.endpointUrl = localUrl || `${location.origin}/wxtz-api`;
+        STATE.adminToken = localTok || "";
+        storageSet(ENDPOINT_SESSION_KEY, STATE.endpointUrl);
+        storageSet(JWT_SESSION_KEY, STATE.adminToken);
+        syncAdminUserFromToken();
+        await refreshLoopbackWorkstationToken(true);
+        await syncCredentialsToWorkstation();
+        await loadTabData(STATE.tab);
+        if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
+        addLog("已切换至「本机测试库」（演练环境）");
+        showToast("已切换至「测试库」（不影响真实店铺）");
+        renderAll();
+        if (STATE.wsOnline) void triggerSelfCheck("light", true);
+        return;
+      }
+
+      // Switch to Live CloudBase DB
+      const cloudUrl = STATE.cloudApiUrl || DEFAULT_CLOUD_API_URL;
+      const cachedCloudJwt = storageGet(CLOUD_JWT_SESSION_KEY);
+      resetSensitiveAdminState();
+      STATE.endpointUrl = cloudUrl;
+      STATE.adminToken = cachedCloudJwt || "";
+      storageSet(ENDPOINT_SESSION_KEY, cloudUrl);
+      storageSet(JWT_SESSION_KEY, STATE.adminToken);
+      syncAdminUserFromToken();
+      await refreshLoopbackWorkstationToken(true);
+      if (isAdminAuthed()) {
+        await syncCredentialsToWorkstation();
+        await loadTabData(STATE.tab);
+        if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
+        addLog("已切换至「线上真实数据库」（CloudBase）");
+        showToast("已切换至「线上真实库」");
+        renderAll();
+        if (STATE.wsOnline) void triggerSelfCheck("light", true);
+      } else {
+        renderAll();
+        renderAuthModalBody();
+        openDialog("authModal");
+        setTimeout(() => document.getElementById("inpAuthPasscode")?.focus(), 40);
+        showToast("请输入线上运营口令登录「线上真实库」");
+      }
+    }, "切换数据库");
+    return;
+  }
+
   // Primary navigation & More drawer
   if (btn.id === "btnOpenMoreNav") {
     renderMoreNavBody();
@@ -1187,7 +1273,7 @@ async function handleGlobalClick(e) {
   }
   if (btn.id === "btnAdminLoginSubmit") {
     await runAction(async () => {
-      const ep = String(document.getElementById("inpAuthEndpoint")?.value ?? "").trim();
+      const ep = String(document.getElementById("inpAuthEndpoint")?.value ?? STATE.endpointUrl ?? "").trim();
       const passcode = String(document.getElementById("inpAuthPasscode")?.value ?? "").trim();
       if (!isValidHttpUrl(ep)) throw new Error("请输入合法的 http(s) 后台网关地址");
       if (!passcode) throw new Error("请输入运营口令");
@@ -1201,14 +1287,19 @@ async function handleGlobalClick(e) {
       STATE.authEpoch++;
       STATE.adminToken = data.token;
       storageSet(JWT_SESSION_KEY, data.token);
+      if (getActiveDbMode() === "cloud") {
+        storageSet(CLOUD_JWT_SESSION_KEY, data.token);
+        if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "cloud");
+      }
       syncAdminUserFromToken();
       await refreshLoopbackWorkstationToken(true);
-      syncCredentialsToWorkstation();
+      await syncCredentialsToWorkstation();
       closeDialog("authModal");
-      addLog(`运营口令登录成功（${STATE.adminUser}）`);
+      addLog(`运营口令登录成功（${STATE.adminUser} · ${getActiveDbMode() === "cloud" ? "线上库" : "测试库"}）`);
       showToast(`欢迎回来，${STATE.adminUser}`);
       await loadTabData(STATE.tab);
       renderAll();
+      if (STATE.wsOnline) void triggerSelfCheck("light", true);
     }, "登录");
     return;
   }

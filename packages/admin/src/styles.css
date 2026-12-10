@@ -54,15 +54,34 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .app-topbar {
   position: sticky; top: 0; z-index: 60;
   background: var(--card); border-bottom: 1px solid var(--line-strong);
+  border-top: 3px solid var(--ok);
   padding: env(safe-area-inset-top, 0px) 12px 0; min-height: 48px;
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
+.app-topbar.env-is-local { border-top-color: #D97706; }
+.app-topbar.env-is-cloud { border-top-color: var(--ok); }
 .topbar-left {
   display: flex; align-items: center; gap: 1px; min-width: 0; flex: 1 1 auto;
 }
 .brand-chip {
   display: inline-flex; align-items: center; gap: 6px; padding-right: 9px; margin-right: 3px;
   border-right: 1px solid var(--line-strong); flex-shrink: 0;
+}
+.env-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  background: var(--soft); border: 1px solid var(--line); border-radius: 7px; margin-left: 2px;
+}
+.env-btn {
+  appearance: none; border: 1px solid transparent; background: transparent; color: var(--ink-mid);
+  min-height: 24px; padding: 0 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
+}
+.env-btn.is-local.active { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); box-shadow: var(--shadow-sm); }
+.env-btn.is-cloud.active { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-line); box-shadow: var(--shadow-sm); }
+.env-pill-static {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; white-space: nowrap; margin-left: 2px;
+  background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-line);
 }
 .brand-mark {
   width: 24px; height: 24px; border-radius: 6px; background: var(--brand); color: #FFF;
