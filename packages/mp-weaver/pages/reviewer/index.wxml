@@ -1,93 +1,56 @@
 <view class="screen-col">
   <view class="row-between bar-head rev-header shrink-0">
-    <view class="exit-btn inline-center" bindtap="onExitReviewer">
-      <text class="brand-act">退出审核</text>
-    </view>
+    <view class="exit-btn inline-center" bindtap="onExitReviewer"><text class="brand-act">退出审核</text></view>
     <text class="t-body">专职审照台</text>
-    <view class="rev-badge">
-      <text class="badge-pill brand rev-badge-text ellipsis">{{reviewerName || '审核员'}}</text>
-    </view>
+    <view class="rev-badge"><text class="badge-pill brand rev-badge-text ellipsis">{{reviewerName || '审核员'}}</text></view>
   </view>
-
   <view class="rev-tabs shrink-0">
     <view class="rev-tab flex-center {{activeTab === 'queue' ? 'is-active' : ''}}" data-tab="queue" bindtap="onSwitchTab">
       <text class="t-md rev-tab-text">待审队列</text>
       <text class="rev-tab-count tnum" wx:if="{{stats.pendingCount > 0}}">{{stats.pendingCount}}</text>
     </view>
-    <view class="rev-tab flex-center {{activeTab === 'history' ? 'is-active' : ''}}" data-tab="history" bindtap="onSwitchTab">
-      <text class="t-md rev-tab-text">审核记录</text>
-    </view>
+    <view class="rev-tab flex-center {{activeTab === 'history' ? 'is-active' : ''}}" data-tab="history" bindtap="onSwitchTab"><text class="t-md rev-tab-text">审核记录</text></view>
   </view>
-
   <view class="inline-err rev-err-box shrink-0" wx:if="{{loadError}}">{{loadError}}</view>
-
   <block wx:if="{{activeTab === 'queue'}}">
     <view class="row-between summary-strip shrink-0">
       <text class="summary-text tnum">待审 {{stats.pendingCount}} 单 · 今日已审 {{stats.todayDone}} 单</text>
       <text wx:if="{{activeCard}}" class="brand-act summary-act" bindtap="onBackToQueue">‹ 返回列表</text>
       <text wx:else class="brand-act summary-act" bindtap="onRefreshPending">刷新</text>
     </view>
-
     <block wx:if="{{activeCard}}">
       <scroll-view class="rev-scroll flex-1" scroll-y="{{true}}">
         <view class="strip-bar strip-warn custom-banner mb-16" wx:if="{{activeCard.customEmbroideryText}}">
           <text class="t-sm flex-1-w">直绣字母核对：{{activeCard.customEmbroideryText}}</text>
           <text class="badge-pill custom-banner-tag c-warn">必看</text>
         </view>
-
         <view class="strip-bar strip-bad photo-warn-bar mb-16" wx:if="{{hasPhotoError}}">
           <text class="photo-warn-text flex-1-w">部分成品图加载失败，请重新加载后再做判定</text>
           <text class="brand-act" bindtap="onRetryCardPhotos">重试加载</text>
         </view>
-
         <view class="l1-card col-stack gap-16 photo-stack-card">
-          <view class="row-between card-meta-row">
-            <text class="t-md flex-1-w">{{activeCard.displayTitle}}</text>
-            <text class="badge-pill brand">{{activeCard.sceneLabel}}</text>
-          </view>
-
+          <view class="row-between card-meta-row"><text class="t-md flex-1-w">{{activeCard.displayTitle}}</text><text class="badge-pill brand">{{activeCard.sceneLabel}}</text></view>
           <view class="rev-photo-slot flex-center" wx:for="{{activeCard.photos}}" wx:key="key" data-key="{{item.key}}" bindtap="onPreviewPhoto">
             <text class="slot-badge">{{item.label}}</text>
             <view wx:if="{{photoFailed[item.key]}}" class="center-col gap-12 slot-empty" catchtap="onRetryCardPhotos">
-              <text class="t-desc">{{item.failText}}</text>
-              <text class="slot-retry-btn">重新加载图片</text>
+              <text class="t-desc">{{item.failText}}</text><text class="slot-retry-btn">重新加载图片</text>
             </view>
-            <image
-              wx:elif="{{item.url}}"
-              class="slot-img"
-              src="{{item.url}}"
-              mode="aspectFill"
-              lazy-load="{{item.lazy}}"
-              data-key="{{item.key}}"
-              binderror="onPhotoError"
-            />
-            <view wx:else class="center-col slot-empty">
-              <text class="t-desc">{{item.emptyText}}</text>
-            </view>
+            <image wx:elif="{{item.url}}" class="slot-img" src="{{item.url}}" mode="aspectFill" lazy-load="{{item.lazy}}" data-key="{{item.key}}" binderror="onPhotoError" />
+            <view wx:else class="center-col slot-empty"><text class="t-desc">{{item.emptyText}}</text></view>
             <text class="slot-zoom c-brand" wx:if="{{item.url && !photoFailed[item.key]}}">点图放大</text>
           </view>
         </view>
-
         <view class="reject-sheet" wx:if="{{rejectPanelOpen}}">
-          <view class="row-between mb-16">
-            <text class="t-md c-bad">选择问题部位（可多选）</text>
-            <text class="t-desc reject-close" bindtap="onCloseRejectPanel">收起</text>
-          </view>
+          <view class="row-between mb-16"><text class="t-md c-bad">选择问题部位（可多选）</text><text class="t-desc reject-close" bindtap="onCloseRejectPanel">收起</text></view>
           <view class="tag-grid">
-            <view class="part-chip inline-center {{item.selected ? 'is-on' : ''}}" wx:for="{{partTagOptions}}" wx:key="label" data-tag="{{item.label}}" bindtap="onTogglePartTag">
-              {{item.selected ? '✓ ' : ''}}{{item.label}}
-            </view>
+            <view class="part-chip inline-center {{item.selected ? 'is-on' : ''}}" wx:for="{{partTagOptions}}" wx:key="label" data-tag="{{item.label}}" bindtap="onTogglePartTag">{{item.selected ? '✓ ' : ''}}{{item.label}}</view>
           </view>
           <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
         </view>
-
         <view class="inline-err" wx:elif="{{inlineError}}">{{inlineError}}</view>
       </scroll-view>
-
       <view class="bar-foot verdict-bar shrink-0">
-        <button wx:if="{{rejectPanelOpen}}" class="v10-cta danger-cta" bindtap="onConfirmReject" disabled="{{submitting}}">
-          {{submitting ? '正在提交...' : '确认退回'}}
-        </button>
+        <button wx:if="{{rejectPanelOpen}}" class="v10-cta danger-cta" bindtap="onConfirmReject" disabled="{{submitting}}">{{submitting ? '正在提交...' : '确认退回'}}</button>
         <view wx:else class="verdict-grid">
           <button class="v-btn flex-center v-reject" bindtap="onOpenRejectPanel" disabled="{{submitting}}">需返工</button>
           <button class="v-btn flex-center v-pass" data-verdict="pass" bindtap="onSubmitVerdict" disabled="{{submitting || hasPhotoError}}">合格可发</button>
@@ -95,25 +58,14 @@
         </view>
       </view>
     </block>
-
     <scroll-view wx:else class="rev-scroll flex-1" scroll-y="{{true}}">
       <view wx:if="{{pendingReviews.length > 0}}" class="col-stack gap-16">
         <view class="l1-card col-stack gap-12 queue-card" wx:for="{{pendingReviews}}" wx:key="_id" data-id="{{item._id}}" bindtap="onOpenCard">
-          <view class="row-between">
-            <text class="t-body flex-1-w">{{item.displayTitle}}</text>
-            <text class="badge-pill brand">{{item.sceneLabel}}</text>
-          </view>
-          <view class="row-between">
-            <text class="t-cap">单号 {{item.displayId}}</text>
-            <text class="badge-pill warn" wx:if="{{item.customEmbroideryText}}">直绣：{{item.customEmbroideryText}}</text>
-          </view>
-          <view class="row-between queue-foot">
-            <text class="t-cap">{{item.createdText}}</text>
-            <text class="brand-act">进入审图 ›</text>
-          </view>
+          <view class="row-between"><text class="t-body flex-1-w">{{item.displayTitle}}</text><text class="badge-pill brand">{{item.sceneLabel}}</text></view>
+          <view class="row-between"><text class="t-cap">单号 {{item.displayId}}</text><text class="badge-pill warn" wx:if="{{item.customEmbroideryText}}">直绣：{{item.customEmbroideryText}}</text></view>
+          <view class="row-between queue-foot"><text class="t-cap">{{item.createdText}}</text><text class="brand-act">进入审图 ›</text></view>
         </view>
       </view>
-
       <view wx:else class="empty-card rev-empty">
         <text class="empty-check c-ok">✓</text>
         <text class="v10-h1">当前待审队列已全部审完</text>
@@ -122,14 +74,10 @@
       </view>
     </scroll-view>
   </block>
-
   <block wx:else>
     <scroll-view class="rev-scroll flex-1" scroll-y="{{true}}">
       <view class="brand-hero stats-hero">
-        <view class="row-between stats-top">
-          <text class="t-sm">审核账号 · {{reviewerName || '审核员'}}</text>
-          <text class="stats-total tnum">累计已审 {{stats.totalDone}} 单</text>
-        </view>
+        <view class="row-between stats-top"><text class="t-sm">审核账号 · {{reviewerName || '审核员'}}</text><text class="stats-total tnum">累计已审 {{stats.totalDone}} 单</text></view>
         <view class="stats-grid">
           <view class="stat-cell center-col"><text class="stat-num tnum">{{stats.todayDone}}</text><text class="stat-lbl">今日已审</text></view>
           <view class="stat-cell center-col"><text class="stat-num tnum">{{stats.exquisiteCount}}</text><text class="stat-lbl">很精致</text></view>
@@ -137,9 +85,7 @@
           <view class="stat-cell center-col"><text class="stat-num tnum">{{stats.rejectCount}}</text><text class="stat-lbl">返工</text></view>
         </view>
       </view>
-
       <text class="sec-kicker">最近审核记录</text>
-
       <view wx:if="{{decisions.length > 0}}" class="col-stack gap-12">
         <view class="l1-card row-between history-card" wx:for="{{decisions}}" wx:key="_id">
           <view class="col-stack flex-1-w history-left">
@@ -150,11 +96,7 @@
           <text class="badge-pill {{item.verdictPillClass}}">{{item.verdictText}}</text>
         </view>
       </view>
-
-      <view wx:else class="empty-card rev-empty">
-        <text class="t-desc">暂无审核记录，完成审图后会自动记在这里。</text>
-      </view>
-
+      <view wx:else class="empty-card rev-empty"><text class="t-desc">暂无审核记录，完成审图后会自动记在这里。</text></view>
       <button class="v10-ghost exit-bottom-btn" bindtap="onExitReviewer">退出审核登录</button>
     </scroll-view>
   </block>

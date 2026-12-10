@@ -4,31 +4,10 @@
     <text class="hero-title block">审核人员登录</text>
     <text class="hero-sub block">仅限平台分配的审核账号使用，登录后进入专职审照台。</text>
   </view>
-
   <view class="l1-card col-stack gap-24 form-card shrink-0">
-    <view class="col-stack">
-      <text class="field-label">审核账号</text>
-      <input class="big-input" value="{{username}}" data-field="username" bindinput="onFieldInput" placeholder="请输入审核账号" />
-    </view>
-
-    <view class="col-stack">
-      <text class="field-label">登录密码</text>
-      <input
-        class="big-input"
-        password="{{true}}"
-        value="{{password}}"
-        data-field="password"
-        confirm-type="done"
-        bindinput="onFieldInput"
-        bindconfirm="onSubmitLogin"
-        placeholder="请输入登录密码"
-      />
-    </view>
-
+    <view class="col-stack"><text class="field-label">审核账号</text><input class="big-input" value="{{username}}" data-field="username" bindinput="onFieldInput" placeholder="请输入审核账号" /></view>
+    <view class="col-stack"><text class="field-label">登录密码</text><input class="big-input" password="{{true}}" value="{{password}}" data-field="password" confirm-type="done" bindinput="onFieldInput" bindconfirm="onSubmitLogin" placeholder="请输入登录密码" /></view>
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
   </view>
-
-  <button class="v10-cta mt-auto" bindtap="onSubmitLogin" disabled="{{submitting}}">
-    {{submitting ? '正在登录...' : '登录审照台'}}
-  </button>
+  <button class="v10-cta mt-auto" bindtap="onSubmitLogin" disabled="{{submitting}}">{{submitting ? '正在登录...' : '登录审照台'}}</button>
 </view>

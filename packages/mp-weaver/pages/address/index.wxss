@@ -1,29 +1,4 @@
-.addr-page {
-  min-height: 100vh;
-  padding: 20rpx 36rpx calc(48rpx + env(safe-area-inset-bottom));
-  background: #f5f6f8;
-}
-
-.addr-page .l1-card {
-  padding: 28rpx;
-}
-
-.block-sm {
-  margin-top: 8rpx;
-}
-
-.block-mt {
-  margin-top: 24rpx;
-}
-
-.field-textarea {
-  width: 100%;
-  min-height: 160rpx;
-  padding: 20rpx 28rpx;
-  border-radius: 24rpx;
-  border: 3rpx solid rgba(17, 24, 39, 0.16);
-  background: #ffffff;
-  color: rgba(17, 24, 39, 0.92);
-  font-size: 34rpx;
-  line-height: 1.45;
-}
+.addr-page { min-height: 100vh; padding: 20rpx 36rpx calc(48rpx + env(safe-area-inset-bottom)); background: #f5f6f8; }
+.addr-page .l1-card { padding: 28rpx; }
+.block-sm { margin-top: 8rpx; } .block-mt { margin-top: 24rpx; }
+.field-textarea { width: 100%; min-height: 160rpx; padding: 20rpx 28rpx; border-radius: 24rpx; border: 3rpx solid rgba(17, 24, 39, 0.16); background: #fff; color: rgba(17, 24, 39, 0.92); font-size: 34rpx; line-height: 1.45; }

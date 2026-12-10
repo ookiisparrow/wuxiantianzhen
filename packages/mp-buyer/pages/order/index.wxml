@@ -15,37 +15,23 @@
   <view wx:if="{{needsPhoneAuth && !isLocalDev}}" class="card">
     <view class="sec-title">📱 授权手机号查看订单与到货提醒</view>
     <view class="muted-note">绑定微信手机号后可同步订单进度、下单结缘及登记到货提醒。</view>
-    <button class="btn-primary pay-btn" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber" disabled="{{submitting}}">
-      {{submitting ? '正在授权…' : '微信一键授权手机号'}}
-    </button>
+    <button class="btn-primary pay-btn" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber" disabled="{{submitting}}">{{submitting ? '正在授权…' : '微信一键授权手机号'}}</button>
   </view>
-
   <view wx:if="{{productId}}" class="card">
     <view class="sec-title">🧾 结算款式：{{productId}}</view>
-    <view class="btn-ghost" bindtap="onChooseWechatAddress">
-      {{receiverAddrId ? ('📍 已选收货地址：' + (addr.province || '') + (addr.city || '') + (addr.detail || '')) : '+ 选择微信收货地址'}}
-    </view>
-    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" bindtap="onFillLocalDemoAddress">
-      本机测试：一键填入演示收货地址
-    </view>
+    <view class="btn-ghost" bindtap="onChooseWechatAddress">{{receiverAddrId ? ('📍 已选收货地址：' + (addr.province || '') + (addr.city || '') + (addr.detail || '')) : '+ 选择微信收货地址'}}</view>
+    <view wx:if="{{isLocalDev && !receiverAddrId}}" class="btn-ghost demo-addr-btn" bindtap="onFillLocalDemoAddress">本机测试：一键填入演示收货地址</view>
     <view class="muted-note">收件地址采用隐私面单加密投递，手艺人端不展示您的明文手机号。</view>
     <view wx:if="{{inlineError}}" class="err-note">{{inlineError}}</view>
-    <view wx:if="{{!needsPhoneAuth || isLocalDev}}" class="btn-primary pay-btn" bindtap="onPayOrder">
-      {{submitting ? '提交中…' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}
-    </view>
+    <view wx:if="{{!needsPhoneAuth || isLocalDev}}" class="btn-primary pay-btn" bindtap="onPayOrder">{{submitting ? '提交中…' : (pendingRetryOrderId ? '继续支付待付款订单' : '微信支付立即下单')}}</view>
   </view>
-
-  <view wx:elif="{{inlineError}}" class="card">
-    <view class="err-note err-flat">{{inlineError}}</view>
-  </view>
-
+  <view wx:elif="{{inlineError}}" class="card"><view class="err-note err-flat">{{inlineError}}</view></view>
   <view wx:if="{{currentOrderId && activeOrder}}" class="card">
     <view class="sec-title">当前订单：{{currentOrderId}}（{{activeOrder.orderStatusLabel || orderStatus}}）</view>
     <view class="muted-note" wx:if="{{activeOrder.packageStatusLabel}}">履约进度：{{activeOrder.packageStatusLabel}}</view>
     <view class="muted-note" wx:if="{{activeOrder.trackingNo}}">快递单号：{{activeOrder.trackingNo}}{{activeOrder.carrierCode ? ('（' + activeOrder.carrierCode + '）') : ''}}</view>
     <template is="orderActions" data="{{...activeOrder, canRetryPay: false, compact: false}}" />
   </view>
-
   <view wx:if="{{orders.length > 0}}" class="card">
     <view class="sec-title">📦 我的历史订单（{{orders.length}}）</view>
     <view class="order-list">
@@ -60,7 +46,6 @@
       </view>
     </view>
   </view>
-
   <view class="card cs-card">
     <view class="muted-note">遇到物流异常、线头修补或定制咨询？</view>
     <button class="btn-ghost contact-btn" open-type="contact">💬 联系无限天真微信人工客服</button>

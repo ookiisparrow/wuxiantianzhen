@@ -1,86 +1,55 @@
 <view class="v10-screen pat-screen {{darkMode ? 'theme-dark' : 'theme-light'}}">
   <view class="row-center pip-safe-bar shrink-0">
     <view class="pattern-more-btn inline-center" bindtap="onToggleDarkMode">
-      <image class="ico-32" src="/assets/icons/{{darkMode ? 'moon-dark' : 'moon-light'}}.png" mode="aspectFit" />
-      <text>{{darkMode ? '白底显示' : '黑底护眼'}}</text>
+      <image class="ico-32" src="/assets/icons/{{darkMode ? 'moon-dark' : 'moon-light'}}.png" mode="aspectFit" /><text>{{darkMode ? '白底显示' : '黑底护眼'}}</text>
     </view>
     <view class="pattern-more-btn inline-center" bindtap="onToggleDrawer">
-      <image class="ico-32" src="/assets/icons/{{darkMode ? 'sliders-dark' : 'sliders-light'}}.png" mode="aspectFit" />
-      <text>退单/客服</text>
+      <image class="ico-32" src="/assets/icons/{{darkMode ? 'sliders-dark' : 'sliders-light'}}.png" mode="aspectFit" /><text>退单/客服</text>
     </view>
   </view>
-
   <view class="pattern-stage col-stack flex-1">
-    <view class="wm-layer" wx:if="{{watermarkText}}">
-      <text class="wm-item t-md" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text>
-    </view>
-
+    <view class="wm-layer" wx:if="{{watermarkText}}"><text class="wm-item t-md" wx:for="{{watermarks}}" wx:key="*this">{{watermarkText}}</text></view>
     <view class="pattern-top-meta shrink-0">
-      <view class="meta-row">
-        <text class="t-md meta-title ellipsis">{{currentPartName || styleTitle}}</text>
-        <text class="meta-prog tnum shrink-0">{{progressText}}</text>
-      </view>
-      <view class="meta-track">
-        <view class="meta-fill" style="width: {{progressPct}}%;"></view>
-      </view>
+      <view class="meta-row"><text class="t-md meta-title ellipsis">{{currentPartName || styleTitle}}</text><text class="meta-prog tnum shrink-0">{{progressText}}</text></view>
+      <view class="meta-track"><view class="meta-fill" style="width: {{progressPct}}%;"></view></view>
     </view>
-
     <view class="lyric-stack col-stack gap-16" wx:if="{{!loadError}}">
       <view class="lyric-row adj" wx:if="{{prevStep}}" data-delta="-1" bindtap="onStepDelta">
-        <text class="lyric-r t-sm tnum shrink-0">第 {{prevStep.rowNo}} 圈</text>
-        <text class="lyric-t">{{prevStep.text}}</text>
+        <text class="lyric-r t-sm tnum shrink-0">第 {{prevStep.rowNo}} 圈</text><text class="lyric-t">{{prevStep.text}}</text>
       </view>
-
       <view class="lyric-row cur" wx:if="{{currStep}}">
         <view class="row-between">
           <text class="lyric-r t-sm tnum">第 {{currStep.rowNo}} 圈 · 当前圈</text>
           <view class="video-pill inline-center shrink-0" wx:if="{{hasCurrTip}}" bindtap="onOpenTipSheet">
-            <image class="ico-24" src="/assets/icons/play-blue.png" mode="aspectFit" />
-            <text>{{currStep.videoId ? '本圈讲解' : '本圈提示'}}</text>
+            <image class="ico-24" src="/assets/icons/play-blue.png" mode="aspectFit" /><text>{{currStep.videoId ? '本圈讲解' : '本圈提示'}}</text>
           </view>
         </view>
         <text class="lyric-t">{{currStep.text}}</text>
       </view>
-
       <view class="lyric-row adj" wx:if="{{nextStep}}" data-delta="1" bindtap="onStepDelta">
-        <text class="lyric-r t-sm tnum shrink-0">第 {{nextStep.rowNo}} 圈</text>
-        <text class="lyric-t">{{nextStep.text}}</text>
+        <text class="lyric-r t-sm tnum shrink-0">第 {{nextStep.rowNo}} 圈</text><text class="lyric-t">{{nextStep.text}}</text>
       </view>
     </view>
-
     <view class="lyric-stack" wx:else>
       <view class="inline-err">{{loadError}}</view>
       <button class="v10-cta" style="margin-top: 24rpx;" bindtap="onRetryLoad">重新加载</button>
     </view>
-
     <view class="inline-err" wx:if="{{inlineError && !loadError}}">{{inlineError}}</view>
-
     <view class="pattern-controls shrink-0" wx:if="{{!loadError}}">
       <button class="prev-round-btn flex-center {{stepIdx === 0 && partIdx === 0 ? 'is-dim' : ''}}" data-delta="-1" bindtap="onStepDelta">上一圈</button>
       <button wx:if="{{!isLastStep}}" class="next-round-btn flex-center" data-delta="1" bindtap="onStepDelta">下一圈</button>
       <button wx:else class="next-round-btn flex-center done-btn" bindtap="onGoSubmit">钩好了，去拍成品照</button>
     </view>
   </view>
-
   <view class="pop-mask" wx:if="{{showDrawer}}" bindtap="onCloseDrawer">
     <view class="pop-box pat-popover" catchtap="onNoop">
-      <view class="pop-item" bindtap="onGoSubmit">
-        <text>钩好了，直接去拍成品照</text>
-        <text class="t-desc">去交片 ›</text>
-      </view>
+      <view class="pop-item" bindtap="onGoSubmit"><text>钩好了，直接去拍成品照</text><text class="t-desc">去交片 ›</text></view>
       <view class="pat-pop-div"></view>
-      <view class="pop-item" bindtap="onGoTicket">
-        <text>图解看不懂找客服</text>
-        <text class="brand-act">求助 ›</text>
-      </view>
+      <view class="pop-item" bindtap="onGoTicket"><text>图解看不懂找客服</text><text class="brand-act">求助 ›</text></view>
       <view class="pat-pop-div"></view>
-      <view class="pop-item" bindtap="onReleaseOrder">
-        <text>临时做不了，退回这一单</text>
-        <text class="t-desc">退单 ›</text>
-      </view>
+      <view class="pop-item" bindtap="onReleaseOrder"><text>临时做不了，退回这一单</text><text class="t-desc">退单 ›</text></view>
     </view>
   </view>
-
   <view class="sheet-mask" wx:if="{{showTipSheet}}" bindtap="onCloseDrawer">
     <view class="sheet-box" catchtap="onNoop">
       <text class="sheet-title">{{currTipTitle || '本圈提示'}}</text>

@@ -4,17 +4,10 @@
     <text class="hero-label block">待打款手工费（每两周自动打款）</text>
     <text class="hero-amount block tnum">¥{{payableYuan}}</text>
     <view class="income-sub-grid">
-      <view>
-        <text class="sub-label block">签收核对中（满 7 天入账）</text>
-        <text class="t-md income-sub-val block tnum">¥{{pendingConfirmYuan}}</text>
-      </view>
-      <view>
-        <text class="sub-label block">这个月已赚手工费</text>
-        <text class="t-md income-sub-val block tnum">¥{{monthEarnedYuan}}</text>
-      </view>
+      <view><text class="sub-label block">签收核对中（满 7 天入账）</text><text class="t-md income-sub-val block tnum">¥{{pendingConfirmYuan}}</text></view>
+      <view><text class="sub-label block">这个月已赚手工费</text><text class="t-md income-sub-val block tnum">¥{{monthEarnedYuan}}</text></view>
     </view>
   </view>
-
   <view class="strip-bar bank-strip mb-16 {{hasBankCard ? 'strip-calm' : 'strip-warn bank-unbound'}}" data-url="/pages/bank-card/index" bindtap="onOpenPage">
     <view class="flex-1-w">
       <text class="t-sm block ellipsis">{{hasBankCard ? ('收款卡 · ' + (realName || bankName) + '（尾号 ' + cardTail + '）') : '还没绑收款储蓄卡'}}</text>
@@ -22,35 +15,19 @@
     </view>
     <text class="t-sm shrink-0">{{hasBankCard ? '修改 ›' : '去绑定 ›'}}</text>
   </view>
-
   <text class="sec-kicker">最近收入明细</text>
   <scroll-view class="entries-scroll" scroll-y="{{true}}">
     <view class="cell-group">
       <view class="cell-row" wx:for="{{entries}}" wx:key="packageId">
-        <view class="flex-1-w">
-          <text class="cell-title">{{item.title}} · {{item.qty}} 件</text>
-          <text class="cell-sub">{{item.subText}}</text>
-        </view>
+        <view class="flex-1-w"><text class="cell-title">{{item.title}} · {{item.qty}} 件</text><text class="cell-sub">{{item.subText}}</text></view>
         <text class="t-md tnum shrink-0 {{item.valClass}}">+¥{{item.craftYuanShort}}</text>
       </view>
-      <view class="cell-row" wx:if="{{entries.length === 0}}">
-        <text class="t-desc">寄出第 1 单并由买家签收满 7 天后，手工费会自动计入待打款。</text>
-      </view>
+      <view class="cell-row" wx:if="{{entries.length === 0}}"><text class="t-desc">寄出第 1 单并由买家签收满 7 天后，手工费会自动计入待打款。</text></view>
     </view>
   </scroll-view>
-
   <view class="col-stack mt-auto shrink-0">
-    <view class="row-between utility-link" data-url="/pages/address/index" bindtap="onOpenPage">
-      <text class="t-desc">收货与取件地址</text>
-      <text class="brand-act">{{hasAddress ? '查看与修改 ›' : '去填写 ›'}}</text>
-    </view>
-    <view class="row-between utility-link" data-url="/pages/tickets/index" bindtap="onOpenPage">
-      <text class="t-desc">遇到少线、图解或快递问题？</text>
-      <text class="brand-act">找客服帮忙 ›</text>
-    </view>
-    <view class="row-between utility-link" data-url="/pages/about/index" bindtap="onOpenPage">
-      <text class="t-desc">合作协议与隐私说明</text>
-      <text class="brand-act">关于与说明 ›</text>
-    </view>
+    <view class="row-between utility-link" data-url="/pages/address/index" bindtap="onOpenPage"><text class="t-desc">收货与取件地址</text><text class="brand-act">{{hasAddress ? '查看与修改 ›' : '去填写 ›'}}</text></view>
+    <view class="row-between utility-link" data-url="/pages/tickets/index" bindtap="onOpenPage"><text class="t-desc">遇到少线、图解或快递问题？</text><text class="brand-act">找客服帮忙 ›</text></view>
+    <view class="row-between utility-link" data-url="/pages/about/index" bindtap="onOpenPage"><text class="t-desc">合作协议与隐私说明</text><text class="brand-act">关于与说明 ›</text></view>
   </view>
 </view>

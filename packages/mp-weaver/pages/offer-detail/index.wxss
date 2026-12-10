@@ -1,5 +1,4 @@
-.od-h1 { margin-bottom: 20rpx; }
-.od-card { padding: 30rpx 32rpx 20rpx; }
+.od-h1 { margin-bottom: 20rpx; } .od-card { padding: 30rpx 32rpx 20rpx; }
 .pay-hero { display: flex; align-items: baseline; gap: 20rpx; flex-wrap: wrap; margin-top: 8rpx; }
 .pay-num { font-size: 68rpx; font-weight: 600; line-height: 1.05; }
 .yarn-gift { padding: 8rpx 20rpx; font-size: 28rpx; }
@@ -8,15 +7,5 @@
 .terms-link { width: 100%; min-height: 88rpx; font-size: 28rpx; font-weight: 500; }
 .terms-list { margin: 24rpx 0 32rpx; }
 .terms-item { display: flex; align-items: flex-start; gap: 20rpx; }
-
-.terms-num {
-  width: 44rpx;
-  height: 44rpx;
-  border-radius: 50%;
-  background: #f0f3f9;
-  font-size: 24rpx;
-  font-weight: 600;
-  margin-top: 6rpx;
-}
-
+.terms-num { width: 44rpx; height: 44rpx; border-radius: 50%; background: #f0f3f9; font-size: 24rpx; font-weight: 600; margin-top: 6rpx; }
 .terms-txt { flex: 1; font-size: 34rpx; line-height: 1.55; }

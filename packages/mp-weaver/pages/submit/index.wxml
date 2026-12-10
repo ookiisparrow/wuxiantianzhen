@@ -1,34 +1,24 @@
 <template name="guidePair">
   <view class="guide-pair shrink-0">
     <view class="guide-box good">
-      <view class="guide-badge good inline-center">
-        <image class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" />
-        <text>合格</text>
-      </view>
+      <view class="guide-badge good inline-center"><image class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" /><text>合格</text></view>
       <image class="guide-img" src="/assets/guides/{{prefix}}-ok.png" mode="aspectFill" />
     </view>
     <view class="guide-box bad">
-      <view class="guide-badge bad inline-center">
-        <image class="ico-24" src="/assets/icons/cross-white.png" mode="aspectFit" />
-        <text>不合格</text>
-      </view>
+      <view class="guide-badge bad inline-center"><image class="ico-24" src="/assets/icons/cross-white.png" mode="aspectFit" /><text>不合格</text></view>
       <image class="guide-img" src="/assets/guides/{{prefix}}-bad.png" mode="aspectFill" />
     </view>
   </view>
 </template>
-
 <template name="photoUpload">
   <view class="upload-area flex-center {{uploaded ? 'done compact-done' : ''}}" data-slot="{{slot}}" bindtap="onPickPhoto">
     <view class="center-col gap-12 upload-inner">
-      <view wx:if="{{uploaded}}" class="done-circle">
-        <image class="ico-32" src="/assets/icons/check-white.png" mode="aspectFit" />
-      </view>
+      <view wx:if="{{uploaded}}" class="done-circle"><image class="ico-32" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
       <image wx:else class="cam-ico" src="/assets/icons/camera.png" mode="aspectFit" />
       <text class="t-body">{{uploaded ? '已拍好，点这里重拍' : '点这里拍照'}}</text>
     </view>
   </view>
 </template>
-
 <view class="v10-screen">
   <block wx:if="{{step === 'front' || step === 'side'}}">
     <view class="row-between step-meta mb-16 shrink-0">
@@ -38,42 +28,29 @@
       </view>
       <text>第 {{step === 'front' ? '1' : '2'}} / 2 张</text>
     </view>
-
     <block wx:if="{{step === 'front'}}">
-      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}">
-        <text class="t-sm flex-1-w">{{aftersaleNoticeText}}</text>
-      </view>
-      <view class="strip-bar strip-warn mb-16" wx:elif="{{hasRejectHint}}">
-        <text class="t-sm flex-1-w">{{rejectHeadline}} · {{rejectReasonText}}</text>
-      </view>
+      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}"><text class="t-sm flex-1-w">{{aftersaleNoticeText}}</text></view>
+      <view class="strip-bar strip-warn mb-16" wx:elif="{{hasRejectHint}}"><text class="t-sm flex-1-w">{{rejectHeadline}} · {{rejectReasonText}}</text></view>
       <text class="v10-h1">{{usePaperFallback ? '正面放白纸尺子拍' : '正面放纸卡片拍一张'}}</text>
       <text class="v10-lead mb-16">{{usePaperFallback ? '白纸写编号 ' + weaverShortCode + '，旁边放把尺子一起拍' : '平放在纸卡片上，正上方拍清'}}</text>
       <template is="guidePair" data="{{prefix: 'front'}}" />
       <template is="photoUpload" data="{{slot: 'frontOnScaleCard', uploaded: frontOnScaleCard}}" />
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       <button wx:if="{{frontOnScaleCard}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextFromFront">继续拍下一张</button>
-      <view wx:else class="paper-toggle flex-center" data-flag="usePaperFallback" bindtap="onToggleFlag">
-        <text>{{usePaperFallback ? '已收到纸卡片？切回纸卡片拍法' : '新手包还没寄到？改用白纸尺子拍 ›'}}</text>
-      </view>
+      <view wx:else class="paper-toggle flex-center" data-flag="usePaperFallback" bindtap="onToggleFlag"><text>{{usePaperFallback ? '已收到纸卡片？切回纸卡片拍法' : '新手包还没寄到？改用白纸尺子拍 ›'}}</text></view>
     </block>
-
     <block wx:else>
       <text class="v10-h1">侧面轻捏拍一张</text>
       <text class="v10-lead mb-16">轻捏侧面，拍清圆鼓程度与收口</text>
       <template is="guidePair" data="{{prefix: 'side'}}" />
       <template is="photoUpload" data="{{slot: 'sidePlumpness', uploaded: sidePlumpness}}" />
-      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}">
-        <text class="t-sm flex-1-w">{{aftersaleNoticeText || '买家已申请售后，暂不可提交，请等客服通知'}}</text>
-      </view>
+      <view class="strip-bar strip-warn mb-16" wx:if="{{aftersaleFrozen}}"><text class="t-sm flex-1-w">{{aftersaleNoticeText || '买家已申请售后，暂不可提交，请等客服通知'}}</text></view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       <button wx:if="{{sidePlumpness && reviewMode === 'skip'}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onNextToSealFromSide" disabled="{{submitting || aftersaleFrozen}}">下一步，去装袋封口</button>
-      <button wx:elif="{{sidePlumpness}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onSubmitBareWorkOrMerged" disabled="{{submitting || aftersaleFrozen}}">
-        {{aftersaleFrozen ? '售后冻结中，暂不可提交' : (submitting ? '正在提交...' : '提交 2 张成品照')}}
-      </button>
+      <button wx:elif="{{sidePlumpness}}" class="v10-cta" style="margin-top: 16rpx;" bindtap="onSubmitBareWorkOrMerged" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中，暂不可提交' : (submitting ? '正在提交...' : '提交 2 张成品照')}}</button>
       <view class="v10-link-btn full brand" data-step="front" bindtap="onGoStep"><text>重拍正面</text></view>
     </block>
   </block>
-
   <block wx:elif="{{step === 'photo_wait'}}">
     <block wx:if="{{photoState === 'approved'}}">
       <view class="center-col gap-20 flex-1 center-block">
@@ -83,19 +60,12 @@
       </view>
       <button class="v10-cta" data-step="seal" bindtap="onGoStep">去装袋寄出</button>
     </block>
-
     <block wx:elif="{{photoState === 'rejected'}}">
-      <view class="row-between">
-        <text class="v10-h1">{{rejectHeadline}}</text>
-        <text class="badge-pill bad">{{rejectPartTagsText ? ('部位：' + rejectPartTagsText) : '请调整重拍'}}</text>
-      </view>
+      <view class="row-between"><text class="v10-h1">{{rejectHeadline}}</text><text class="badge-pill bad">{{rejectPartTagsText ? ('部位：' + rejectPartTagsText) : '请调整重拍'}}</text></view>
       <text class="v10-lead mb-16">{{rejectReasonText}}</text>
       <template is="guidePair" data="{{prefix: 'side'}}" />
-      <button class="v10-cta danger-cta mt-auto" bindtap="onRetakeSide">
-        {{frontOnScaleCard ? '重拍侧面这一张' : '重新拍摄正侧照片'}}
-      </button>
+      <button class="v10-cta danger-cta mt-auto" bindtap="onRetakeSide">{{frontOnScaleCard ? '重拍侧面这一张' : '重新拍摄正侧照片'}}</button>
     </block>
-
     <block wx:else>
       <view class="center-col gap-20 flex-1 center-block">
         <view class="circle-ico brand-bg"><image class="ico-48" src="/assets/icons/clock-brand.png" mode="aspectFit" /></view>
@@ -104,26 +74,17 @@
         <text class="badge-pill ok" wx:if="{{subscribed}}">已开启消息提醒</text>
       </view>
       <view class="col-stack gap-16 shrink-0">
-        <button wx:if="{{!subscribed}}" class="v10-cta wx-cta" bindtap="onSubscribeRemind">
-          <image class="ico-36" src="/assets/icons/wx-bubble.png" mode="aspectFit" />
-          <text>开启消息提醒</text>
-        </button>
-        <button class="{{subscribed ? 'v10-cta' : 'v10-ghost'}}" bindtap="onRefreshPhotoStatus" disabled="{{submitting}}">
-          {{submitting ? '正在查询...' : '刷新查看结果'}}
-        </button>
+        <button wx:if="{{!subscribed}}" class="v10-cta wx-cta" bindtap="onSubscribeRemind"><image class="ico-36" src="/assets/icons/wx-bubble.png" mode="aspectFit" /><text>开启消息提醒</text></button>
+        <button class="{{subscribed ? 'v10-cta' : 'v10-ghost'}}" bindtap="onRefreshPhotoStatus" disabled="{{submitting}}">{{submitting ? '正在查询...' : '刷新查看结果'}}</button>
         <button wx:if="{{subscribed}}" class="v10-ghost" bindtap="onFinishToWork">回到「干活」页</button>
       </view>
     </block>
   </block>
-
   <block wx:elif="{{step === 'seal'}}">
     <view class="row-between mb-24">
       <text class="v10-h1" style="margin: 0;">装袋并封口</text>
-      <view class="pill-btn refill-pill" bindtap="onRequestBagRefill">
-        <text>{{bagRefillRequested ? '新包装袋寄送中' : '免费补领包装袋'}}</text>
-      </view>
+      <view class="pill-btn refill-pill" bindtap="onRequestBagRefill"><text>{{bagRefillRequested ? '新包装袋寄送中' : '免费补领包装袋'}}</text></view>
     </view>
-
     <view class="action-card {{bagStickerCode ? 'done' : 'active-step'}}" data-kind="bag" bindtap="onScan">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{bagStickerCode}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
@@ -132,7 +93,6 @@
       </view>
       <text class="brand-act {{bagStickerCode ? 'is-ok' : ''}}">{{bagStickerCode ? '已完成' : '去扫码 ›'}}</text>
     </view>
-
     <view class="action-card {{sealedPhotoFileId ? 'done' : (bagStickerCode ? 'active-step' : '')}}" data-slot="sealedPhotoFileId" bindtap="onPickPhoto">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{sealedPhotoFileId}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
@@ -141,11 +101,7 @@
       </view>
       <text class="brand-act {{sealedPhotoFileId ? 'is-ok' : ''}}">{{sealedPhotoFileId ? '已完成' : '去拍照 ›'}}</text>
     </view>
-
-    <view class="paper-toggle flex-center" wx:if="{{!showManualBag}}" data-flag="showManualBag" bindtap="onToggleFlag">
-      <text>包装袋还没寄到或用完了？先手写编号 ›</text>
-    </view>
-
+    <view class="paper-toggle flex-center" wx:if="{{!showManualBag}}" data-flag="showManualBag" bindtap="onToggleFlag"><text>包装袋还没寄到或用完了？先手写编号 ›</text></view>
     <view class="manual-bag-box" wx:if="{{showManualBag}}">
       <text class="field-label">手填每袋编号</text>
       <input class="big-input" value="{{bagStickerCode}}" data-field="bagStickerCode" bindinput="onFieldInput" placeholder="例如 BAG-DEV-001" />
@@ -154,67 +110,44 @@
         <view class="demo-chip flex-center c-brand" data-code="BAG-DEV-002" bindtap="onUseDemoBagCode">BAG-DEV-002</view>
       </view>
     </view>
-
     <view class="col-stack gap-8 mt-auto shrink-0">
-      <view class="strip-bar strip-warn" wx:if="{{aftersaleFrozen}}">
-        <text class="t-sm">{{aftersaleNoticeText || '买家已申请售后，暂不可装袋寄出，请等客服通知'}}</text>
-      </view>
-      <view class="strip-bar strip-brand" wx:if="{{channel === 'douyin_online' && douyinSealEtaText}}">
-        <text class="t-sm">上门时间：{{douyinSealEtaText}}</text>
-      </view>
+      <view class="strip-bar strip-warn" wx:if="{{aftersaleFrozen}}"><text class="t-sm">{{aftersaleNoticeText || '买家已申请售后，暂不可装袋寄出，请等客服通知'}}</text></view>
+      <view class="strip-bar strip-brand" wx:if="{{channel === 'douyin_online' && douyinSealEtaText}}"><text class="t-sm">上门时间：{{douyinSealEtaText}}</text></view>
       <view class="inline-err mb-16" wx:if="{{inlineError}}">{{inlineError}}</view>
       <text class="inline-hint" wx:elif="{{!bagStickerCode || !sealedPhotoFileId}}">{{!bagStickerCode ? '请先完成第 1 步' : '请再完成第 2 步：拍封好袋口的照片'}}</text>
-      <button class="v10-cta {{bagStickerCode && sealedPhotoFileId && !aftersaleFrozen ? '' : 'muted-cta'}}" bindtap="onNextToShip" disabled="{{submitting || aftersaleFrozen}}">
-        {{aftersaleFrozen ? '售后冻结中，暂不可寄出' : (channel === 'douyin_online' ? (submitting ? '正在提交...' : '封好了，等快递上门') : (shippingMode === 'self_dropoff' ? '下一步，去驿站寄并填单号' : '下一步，预约上门取件'))}}
-      </button>
+      <button class="v10-cta {{bagStickerCode && sealedPhotoFileId && !aftersaleFrozen ? '' : 'muted-cta'}}" bindtap="onNextToShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中，暂不可寄出' : (channel === 'douyin_online' ? (submitting ? '正在提交...' : '封好了，等快递上门') : (shippingMode === 'self_dropoff' ? '下一步，去驿站寄并填单号' : '下一步，预约上门取件'))}}</button>
     </view>
   </block>
-
   <block wx:elif="{{step === 'pickup'}}">
     <text class="v10-h1">预约上门取件</text>
     <text class="v10-lead mb-16">不用写面单也不用现付邮费，约好立即解锁下一单。</text>
-
     <view class="choice-row mb-16" bindtap="onOpenAddress">
-      <view class="addr-pick-left flex-1-w">
-        <image class="ico-32 pin-ico" src="/assets/icons/pin.png" mode="aspectFit" />
-        <text class="addr-pick-txt">{{pickupAddrText}}</text>
-      </view>
+      <view class="addr-pick-left flex-1-w"><image class="ico-32 pin-ico" src="/assets/icons/pin.png" mode="aspectFit" /><text class="addr-pick-txt">{{pickupAddrText}}</text></view>
       <text class="brand-act">修改</text>
     </view>
-
     <view class="col-stack gap-12 mb-16">
       <view class="choice-row {{pickupWindow === item ? 'selected' : ''}}" wx:for="{{windowOptions}}" wx:key="*this" data-win="{{item}}" bindtap="onSelectWindow">
         <text class="slot-txt tnum">{{item}}</text>
-        <view class="radio-dot {{pickupWindow === item ? 'on' : ''}}">
-          <image wx:if="{{pickupWindow === item}}" class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" />
-        </view>
+        <view class="radio-dot {{pickupWindow === item ? 'on' : ''}}"><image wx:if="{{pickupWindow === item}}" class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
       </view>
     </view>
-
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
-
     <view class="col-stack gap-8 mt-auto shrink-0">
       <button class="v10-cta" data-way="pickup" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在预约...' : '立即预约')}}</button>
       <view wx:if="{{shippingMode === 'self_dropoff'}}" class="v10-link-btn full" bindtap="onGoSelfShip"><text>快递不上门？自己去驿站寄并填单号</text></view>
       <view wx:else class="v10-link-btn full" bindtap="onOpenCourierHelp"><text>快递不上门？联系客服处理</text></view>
     </view>
   </block>
-
   <block wx:elif="{{step === 'self_ship'}}">
     <text class="v10-h1">自己去驿站寄</text>
     <text class="v10-lead mb-16">报寄件码免填买家地址，邮费随手工费一起补给你。</text>
-
     <view class="l2-card mb-16 shrink-0">
       <view class="row-between">
         <text class="t-md tnum">驿站寄件码：YT-{{weaverShortCode}}</text>
-        <view class="pill-btn copy-btn" bindtap="onCopyShipCode">
-          <image class="ico-28" src="/assets/icons/copy.png" mode="aspectFit" />
-          <text>{{codeCopied ? '已复制' : '复制寄件码'}}</text>
-        </view>
+        <view class="pill-btn copy-btn" bindtap="onCopyShipCode"><image class="ico-28" src="/assets/icons/copy.png" mode="aspectFit" /><text>{{codeCopied ? '已复制' : '复制寄件码'}}</text></view>
       </view>
       <text class="t-desc block code-sub">直寄地区：{{destArea}}（隐私面单自动出单）</text>
     </view>
-
     <view class="action-card compact-act {{selfDropoffTrackingNo ? 'done' : 'active-step'}}" data-kind="waybill" bindtap="onScan">
       <view class="row-center gap-24 flex-1-w">
         <view wx:if="{{selfDropoffTrackingNo}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
@@ -223,29 +156,22 @@
       </view>
       <text class="brand-act {{selfDropoffTrackingNo ? 'is-ok' : ''}}">{{selfDropoffTrackingNo ? '重扫 ›' : '打开扫码 ›'}}</text>
     </view>
-
     <view wx:if="{{manualTrackingOpen || selfDropoffTrackingNo}}" class="mb-16">
       <text class="field-label">手填快递单号</text>
       <input class="big-input input-sm" value="{{selfDropoffTrackingNo}}" data-field="selfDropoffTrackingNo" bindinput="onFieldInput" placeholder="例如 788901234561" />
     </view>
     <view wx:else class="v10-link-btn full brand" data-flag="manualTrackingOpen" data-val="true" bindtap="onToggleFlag"><text>条码扫不出？手动输入快递单号</text></view>
-
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
-
     <view class="col-stack gap-8 mt-auto shrink-0">
-      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 && !aftersaleFrozen ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">
-        {{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在提交...' : '提交单号')}}
-      </button>
+      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 && !aftersaleFrozen ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在提交...' : '提交单号')}}</button>
     </view>
   </block>
-
   <block wx:elif="{{step === 'douyin_wait'}}">
     <view class="row-between mb-16">
       <text class="v10-h1" style="margin: 0;">{{labelVerified ? '这袋已核对好' : '快递上门时扫面单'}}</text>
       <text class="badge-pill {{labelVerified ? 'ok' : (reshipRequested ? 'warn' : 'brand')}}">{{labelVerified ? '已核对一致' : (reshipRequested ? '正在换快递' : '等快递上门')}}</text>
     </view>
     <text class="v10-lead mb-16">{{labelVerified ? '请把这张快递单贴在这袋上，快递员拿走后就会记进收入。' : '不用写地址也不用出邮费，快递员打出面单后扫一下条码防贴错。'}}</text>
-
     <view class="l1-card douyin-bag-card mb-16 shrink-0">
       <text class="t-desc block">这袋包装袋编号</text>
       <text class="douyin-bag-num block tnum c-brand">{{bagShortDisplay}}</text>
@@ -254,38 +180,24 @@
         <view class="kv-row"><text class="kv-key">上门时间</text><text class="kv-val">{{expectedPickupText || douyinSealEtaText || '正在为您安排上门时间'}}</text></view>
         <view class="kv-row courier-call-row" wx:if="{{courierPhone}}" bindtap="onCallCourier">
           <text class="kv-key">快递员</text>
-          <view class="row-between flex-1-w">
-            <text class="kv-val tnum">{{courierName ? (courierName + ' ' + courierPhone) : courierPhone}}</text>
-            <text class="brand-act">打电话 ›</text>
-          </view>
+          <view class="row-between flex-1-w"><text class="kv-val tnum">{{courierName ? (courierName + ' ' + courierPhone) : courierPhone}}</text><text class="brand-act">打电话 ›</text></view>
         </view>
-        <view class="kv-row" wx:else>
-          <text class="kv-key">快递员</text>
-          <text class="kv-val">{{courierName || '正在为您安排快递员'}}</text>
-        </view>
-        <view class="kv-row">
-          <text class="kv-key">快递单号</text>
-          <text class="kv-val tnum {{trackingLast4 ? 'c-brand fw-600' : ''}}">{{trackingLast4 ? ('后 4 位 ' + trackingLast4) : '安排中'}}</text>
-        </view>
+        <view class="kv-row" wx:else><text class="kv-key">快递员</text><text class="kv-val">{{courierName || '正在为您安排快递员'}}</text></view>
+        <view class="kv-row"><text class="kv-key">快递单号</text><text class="kv-val tnum {{trackingLast4 ? 'c-brand fw-600' : ''}}">{{trackingLast4 ? ('后 4 位 ' + trackingLast4) : '安排中'}}</text></view>
       </view>
     </view>
-
     <view wx:if="{{!labelVerified && showManualDouyinTrack}}" class="mb-16">
       <text class="field-label">手动输入快递单号</text>
       <input class="big-input input-sm" value="{{douyinScanInput}}" data-field="douyinScanInput" bindinput="onFieldInput" placeholder="输入面单上的快递单号" />
     </view>
-
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
-
     <view class="col-stack gap-8 mt-auto shrink-0">
       <block wx:if="{{labelVerified}}">
         <button class="v10-cta" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
         <view class="v10-link-btn full" bindtap="onOpenCourierHelp"><text>快递没来？找客服</text></view>
       </block>
       <block wx:elif="{{showManualDouyinTrack}}">
-        <button class="v10-cta {{douyinScanInput.length >= 6 ? '' : 'muted-cta'}}" bindtap="onSubmitManualDouyinTrack" disabled="{{submitting}}">
-          {{submitting ? '正在核对...' : '确认核对单号'}}
-        </button>
+        <button class="v10-cta {{douyinScanInput.length >= 6 ? '' : 'muted-cta'}}" bindtap="onSubmitManualDouyinTrack" disabled="{{submitting}}">{{submitting ? '正在核对...' : '确认核对单号'}}</button>
         <view class="v10-link-btn full" data-flag="showManualDouyinTrack" bindtap="onToggleFlag"><text>返回扫码核对</text></view>
       </block>
       <block wx:else>
@@ -298,31 +210,18 @@
       </block>
     </view>
   </block>
-
   <block wx:else>
     <view class="center-col gap-20 flex-1 center-block">
-      <view class="circle-ico {{status === 'manual_hold' ? 'brand-bg' : 'ok-bg'}}">
-        <image class="ico-48" src="{{status === 'manual_hold' ? '/assets/icons/clock-brand.png' : '/assets/icons/check-ok.png'}}" mode="aspectFit" />
-      </view>
+      <view class="circle-ico {{status === 'manual_hold' ? 'brand-bg' : 'ok-bg'}}"><image class="ico-48" src="{{status === 'manual_hold' ? '/assets/icons/clock-brand.png' : '/assets/icons/check-ok.png'}}" mode="aspectFit" /></view>
       <text class="v10-h1">{{status === 'manual_hold' ? '已转人工安排取件' : (shipWay === 'self' ? '快递单号已提交' : '已预约上门取件')}}</text>
       <view class="calm-card">
         <view class="kv-list">
-          <view class="kv-row" wx:if="{{status === 'manual_hold'}}">
-            <text class="kv-key">取件安排</text>
-            <text class="kv-val">客服会尽快联系你安排取件，请保持电话畅通</text>
-          </view>
-          <view class="kv-row" wx:else>
-            <text class="kv-key">{{shipWay === 'self' ? '快递单号' : '上门时间'}}</text>
-            <text class="kv-val">{{shipWay === 'self' ? (selfDropoffTrackingNo || '已登记') : pickupWindow}}</text>
-          </view>
-          <view class="kv-row">
-            <text class="kv-key">下一单</text>
-            <text class="kv-val">{{nextOrderTitle ? '「' + nextOrderTitle + '」已解锁，现在可钩' : '当前无排队订单，可去接新单'}}</text>
-          </view>
+          <view class="kv-row" wx:if="{{status === 'manual_hold'}}"><text class="kv-key">取件安排</text><text class="kv-val">客服会尽快联系你安排取件，请保持电话畅通</text></view>
+          <view class="kv-row" wx:else><text class="kv-key">{{shipWay === 'self' ? '快递单号' : '上门时间'}}</text><text class="kv-val">{{shipWay === 'self' ? (selfDropoffTrackingNo || '已登记') : pickupWindow}}</text></view>
+          <view class="kv-row"><text class="kv-key">下一单</text><text class="kv-val">{{nextOrderTitle ? '「' + nextOrderTitle + '」已解锁，现在可钩' : '当前无排队订单，可去接新单'}}</text></view>
         </view>
       </view>
     </view>
-
     <view class="col-stack gap-16 shrink-0">
       <button class="v10-cta" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
       <view class="row-between">

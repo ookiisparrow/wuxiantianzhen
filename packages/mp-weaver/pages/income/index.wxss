@@ -1,28 +1,10 @@
 .income-hero { padding: 30rpx 32rpx 26rpx; }
 .hero-label { font-size: 28rpx; color: rgba(255, 255, 255, 0.9); }
 .hero-amount { font-size: 68rpx; font-weight: 600; line-height: 1.1; margin-top: 4rpx; }
-
-.income-sub-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20rpx;
-  margin-top: 20rpx;
-  padding-top: 20rpx;
-  border-top: 2rpx solid rgba(255, 255, 255, 0.16);
-}
-
+.income-sub-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20rpx; margin-top: 20rpx; padding-top: 20rpx; border-top: 2rpx solid rgba(255, 255, 255, 0.16); }
 .sub-label { font-size: 24rpx; color: rgba(255, 255, 255, 0.86); }
 .income-sub-val { margin-top: 4rpx; }
-.bank-strip { min-height: 92rpx; }
-.bank-unbound { border-left: 6rpx solid #945610; }
-.bank-sub { font-size: 24rpx; margin-top: 2rpx; }
+.bank-strip { min-height: 92rpx; } .bank-unbound { border-left: 6rpx solid #945610; } .bank-sub { font-size: 24rpx; margin-top: 2rpx; }
 .entries-scroll { flex: 0 1 auto; min-height: 0; margin-bottom: 12rpx; }
-
-.utility-link {
-  width: 100%;
-  padding: 12rpx 8rpx;
-  min-height: 88rpx;
-  border-top: 2rpx solid rgba(17, 24, 39, 0.08);
-}
-
+.utility-link { width: 100%; padding: 12rpx 8rpx; min-height: 88rpx; border-top: 2rpx solid rgba(17, 24, 39, 0.08); }
 .utility-link:first-child { border-top: none; }

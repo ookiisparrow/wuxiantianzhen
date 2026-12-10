@@ -1,43 +1,11 @@
-page {
-  background-color: #fffdf9;
-  color: #2c2623;
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
-  font-size: 28rpx;
-  line-height: 1.5;
-}
-
-.card {
-  background: #ffffff;
-  border-radius: 24rpx;
-  padding: 28rpx;
-  margin: 24rpx;
-  box-shadow: 0 6rpx 24rpx rgba(44, 38, 35, 0.05);
-}
-
+page { background-color: #fffdf9; color: #2c2623; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; font-size: 28rpx; line-height: 1.5; }
+.card { background: #fff; border-radius: 24rpx; padding: 28rpx; margin: 24rpx; box-shadow: 0 6rpx 24rpx rgba(44, 38, 35, 0.05); }
 .flex-between { display: flex; justify-content: space-between; align-items: center; }
 .muted-note { font-size: 24rpx; color: #7a746e; }
-
-.btn-primary,
-.btn-disabled,
-.btn-ghost {
-  border-radius: 999rpx;
-  font-weight: 600;
-  padding: 20rpx 36rpx;
-  text-align: center;
-}
-
-.btn-primary { background: #d96b43; color: #ffffff; }
+.btn-primary, .btn-disabled, .btn-ghost { border-radius: 999rpx; font-weight: 600; padding: 20rpx 36rpx; text-align: center; }
+.btn-primary { background: #d96b43; color: #fff; }
 .btn-disabled { background: #d8d2cc; color: #8c827b; }
 .btn-ghost { background: #f6efe8; color: #6d5a50; font-weight: 500; padding: 18rpx 32rpx; }
-
-.pill-fast,
-.pill-craft {
-  display: inline-block;
-  font-size: 22rpx;
-  font-weight: 600;
-  padding: 4rpx 14rpx;
-  border-radius: 999rpx;
-}
-
+.pill-fast, .pill-craft { display: inline-block; font-size: 22rpx; font-weight: 600; padding: 4rpx 14rpx; border-radius: 999rpx; }
 .pill-fast { background: #e6f7ed; color: #1f8b4c; }
 .pill-craft { background: #fde8df; color: #c85228; }

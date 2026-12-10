@@ -1,32 +1,17 @@
 <view class="v10-screen">
   <view class="l1-card intro-card shrink-0">
-    <view class="row-between intro-head">
-      <text class="t-body">无限天真手工合作说明</text>
-      <text class="badge-pill ok">零押金</text>
-    </view>
+    <view class="row-between intro-head"><text class="t-body">无限天真手工合作说明</text><text class="badge-pill ok">零押金</text></view>
     <text class="t-desc block intro-body">按件承揽手工钩织，时间自由、随时开关接单，毛线按单免费申领，每两周自动打款到本人储蓄卡。</text>
   </view>
-
   <view class="cell-group">
-    <view class="cell-row" data-doc="contract" bindtap="onOpenDoc">
-      <text class="cell-title">合作协议要点</text>
-      <text class="cell-arrow">›</text>
-    </view>
-    <view class="cell-row" data-doc="privacy" bindtap="onOpenDoc">
-      <text class="cell-title">隐私与地址保护说明</text>
-      <text class="cell-arrow">›</text>
-    </view>
-    <view class="cell-row" bindtap="onOpenTickets">
-      <text class="cell-title">联系客服协助</text>
-      <text class="cell-arrow">›</text>
-    </view>
+    <view class="cell-row" data-doc="contract" bindtap="onOpenDoc"><text class="cell-title">合作协议要点</text><text class="cell-arrow">›</text></view>
+    <view class="cell-row" data-doc="privacy" bindtap="onOpenDoc"><text class="cell-title">隐私与地址保护说明</text><text class="cell-arrow">›</text></view>
+    <view class="cell-row" bindtap="onOpenTickets"><text class="cell-title">联系客服协助</text><text class="cell-arrow">›</text></view>
   </view>
-
   <view class="version-footer" bindtap="onTapVersionFooter">
     <text class="version-text">{{versionText}}</text>
     <text class="version-hint" wx:if="{{tapHint}}">{{tapHint}}</text>
   </view>
-
   <view class="sheet-mask" wx:if="{{activeDoc}}" bindtap="onCloseDoc">
     <view class="sheet-box" catchtap="onNoop">
       <block wx:if="{{activeDoc === 'contract'}}">

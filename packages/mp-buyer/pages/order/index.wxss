@@ -1,14 +1,5 @@
 .sec-title { font-weight: 700; font-size: 30rpx; margin-bottom: 12rpx; }
-
-.err-note {
-  margin-top: 16rpx;
-  padding: 12rpx 18rpx;
-  border-radius: 14rpx;
-  background: #fde8df;
-  color: #b43c1c;
-  font-size: 24rpx;
-}
-
+.err-note { margin-top: 16rpx; padding: 12rpx 18rpx; border-radius: 14rpx; background: #fde8df; color: #b43c1c; font-size: 24rpx; }
 .err-flat { margin-top: 0; }
 .demo-addr-btn { margin-top: 8rpx; }
 .pay-btn { margin-top: 28rpx; }

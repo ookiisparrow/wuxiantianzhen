@@ -1,42 +1,12 @@
-import { callWeaverCloud, fetchWeaverDashboard, normalizePhoneDigits } from "../../utils/cloud";
-import { nextReqSeq, pickWeChatAddress, runBusy, validateAddressFields } from "../../utils/pageKit";
+import { fetchWeaverDashboard, normalizePhoneDigits } from "../../utils/cloud";
+import { createWeaverPage, nextReqSeq, pickWeChatAddress, runBusy, saveDefaultWeaverAddress, validateAddressFields } from "../../utils/pageKit";
 
 const ALLOWED_FIELDS = new Set(["contactName", "contactPhone", "detail"]);
 
-Page({
-  _busy: false,
-  _unloaded: false,
-  _reqSeq: 0,
-  _inNativePicker: false,
-  _suppressNextOnShow: false,
+createWeaverPage({
   _userEdited: false,
-
-  data: {
-    submitting: false,
-    addressId: "",
-    contactName: "",
-    contactPhone: "",
-    province: "浙江省",
-    city: "杭州市",
-    district: "西湖区",
-    detail: "",
-    inlineError: "",
-    savedNotice: "",
-  },
-
-  onLoad() { this._unloaded = false; },
-
-  onShow() {
-    this._unloaded = false;
-    if (this._suppressNextOnShow) {
-      this._suppressNextOnShow = false;
-      return;
-    }
-    void this.loadCurrentAddress({ useCache: true });
-  },
-
-  onHide() { if (this._inNativePicker) this._suppressNextOnShow = true; },
-  onUnload() { this._unloaded = true; },
+  data: { submitting: false, addressId: "", contactName: "", contactPhone: "", province: "浙江省", city: "杭州市", district: "西湖区", detail: "", inlineError: "", savedNotice: "" },
+  onShow() { void this.loadCurrentAddress({ useCache: true }); },
 
   async loadCurrentAddress(opts: { useCache?: boolean } = {}) {
     if (this._userEdited) return;
@@ -44,24 +14,14 @@ Page({
     try {
       const data = await fetchWeaverDashboard({ useCache: Boolean(opts.useCache), silent: true });
       if (isStale() || this._userEdited) return;
-      const addr = data?.defaultAddress;
-      const user = data?.user;
-      this.setData(
-        addr
-          ? {
-              addressId: addr._id || "",
-              contactName: addr.contactName || user?.realName || "",
-              contactPhone: normalizePhoneDigits(addr.contactPhone || user?.phone || ""),
-              province: addr.province || "浙江省",
-              city: addr.city || "杭州市",
-              district: addr.district || "西湖区",
-              detail: addr.detail || "",
-            }
-          : {
-              contactName: this.data.contactName || user?.realName || "",
-              contactPhone: normalizePhoneDigits(this.data.contactPhone || user?.phone || ""),
-            },
-      );
+      const addr = data?.defaultAddress, user = data?.user;
+      this.setData(addr
+        ? {
+            addressId: addr._id || "", contactName: addr.contactName || user?.realName || "",
+            contactPhone: normalizePhoneDigits(addr.contactPhone || user?.phone || ""),
+            province: addr.province || "浙江省", city: addr.city || "杭州市", district: addr.district || "西湖区", detail: addr.detail || "",
+          }
+        : { contactName: this.data.contactName || user?.realName || "", contactPhone: normalizePhoneDigits(this.data.contactPhone || user?.phone || "") });
     } catch {}
   },
 
@@ -79,15 +39,9 @@ Page({
   },
 
   onRegionChange(e: any) {
-    const val = e.detail?.value || [];
+    const v = e.detail?.value || [];
     this._userEdited = true;
-    this.setData({
-      province: val[0] || this.data.province,
-      city: val[1] || this.data.city,
-      district: val[2] || this.data.district,
-      inlineError: "",
-      savedNotice: "",
-    });
+    this.setData({ province: v[0] || this.data.province, city: v[1] || this.data.city, district: v[2] || this.data.district, inlineError: "", savedNotice: "" });
   },
 
   onFieldInput(e: any) {
@@ -99,22 +53,13 @@ Page({
 
   async onSaveAddress() {
     if (this._busy) return;
-    const valid = validateAddressFields(this.data, {
-      nameMsg: "请填写收件人姓名。",
-      phoneMsg: "请填写 11 位有效手机号。",
-      detailMsg: "请填写街道、小区和门牌号。",
-    });
+    const valid = validateAddressFields(this.data, { nameMsg: "请填写收件人姓名。", phoneMsg: "请填写 11 位有效手机号。", detailMsg: "请填写街道、小区和门牌号。" });
     if (!valid.ok) return this.setData({ inlineError: valid.error });
     await runBusy(this, async () => {
-      const saved = await callWeaverCloud("weaver.saveAddress", {
+      const saved = await saveDefaultWeaverAddress({
         ...(this.data.addressId ? { addressId: this.data.addressId } : {}),
-        contactName: valid.contactName,
-        contactPhone: valid.contactPhone,
-        province: this.data.province,
-        city: this.data.city,
-        district: this.data.district,
-        detail: valid.detail,
-        isDefault: true,
+        contactName: valid.contactName, contactPhone: valid.contactPhone,
+        province: this.data.province, city: this.data.city, district: this.data.district, detail: valid.detail,
       });
       if (this._unloaded) return;
       this._userEdited = false;
@@ -122,4 +67,4 @@ Page({
       wx?.showToast?.({ title: "地址已保存", icon: "success" });
     }, { startPatch: { savedNotice: "" }, fallbackErr: "保存失败，请核对后重试。" });
   },
-});
+}, { suppressPickerOnShow: true });

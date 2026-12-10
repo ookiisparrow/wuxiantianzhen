@@ -3,46 +3,20 @@ interface WxEvent<Detail = Record<string, any>> {
   target?: { dataset?: Record<string, any> };
   detail?: Detail;
 }
-
 interface WxChooseAddressSuccess {
-  userName?: string;
-  telNumber?: string;
-  provinceName?: string;
-  cityName?: string;
-  countyName?: string;
-  detailInfo?: string;
+  userName?: string; telNumber?: string; provinceName?: string; cityName?: string; countyName?: string; detailInfo?: string;
 }
-
 interface WxCloudClient {
   init(opts?: { env?: string; traceUser?: boolean }): Promise<void> | void;
   callFunction(opts: { name: string; data?: Record<string, any> }): Promise<{ result?: any }>;
   uploadFile?(opts: { cloudPath: string; filePath: string }): Promise<{ fileID?: string }>;
 }
-
-interface WxCloudApi extends WxCloudClient {
-  Cloud?: new (opts: { resourceAppid: string; resourceEnv: string }) => WxCloudClient;
-}
-
+interface WxCloudApi extends WxCloudClient { Cloud?: new (opts: { resourceAppid: string; resourceEnv: string }) => WxCloudClient }
 interface WxApi {
   cloud?: WxCloudApi;
-  request(opts: {
-    url: string;
-    method?: string;
-    header?: Record<string, string>;
-    data?: any;
-    timeout?: number;
-    success?: (res: { statusCode?: number; data?: any }) => void;
-    fail?: (err: { errMsg?: string }) => void;
-  }): void;
+  request(opts: { url: string; method?: string; header?: Record<string, string>; data?: any; timeout?: number; success?: (res: { statusCode?: number; data?: any }) => void; fail?: (err: { errMsg?: string }) => void }): void;
   showToast?(opts: { title: string; icon?: "success" | "error" | "loading" | "none"; duration?: number }): void;
-  showModal?(opts: {
-    title?: string;
-    content?: string;
-    confirmText?: string;
-    cancelText?: string;
-    success?: (res: { confirm?: boolean; cancel?: boolean }) => void;
-    fail?: (err: any) => void;
-  }): void;
+  showModal?(opts: { title?: string; content?: string; confirmText?: string; cancelText?: string; success?: (res: { confirm?: boolean; cancel?: boolean }) => void; fail?: (err: any) => void }): void;
   chooseAddress?(opts: { success?: (res: WxChooseAddressSuccess) => void; fail?: (err: { errMsg?: string }) => void }): void;
   chooseMedia?(opts: { count?: number; mediaType?: string[]; sizeType?: string[] }): Promise<{ tempFiles?: Array<{ tempFilePath?: string; size?: number }> }>;
   scanCode?(opts: { onlyFromCamera?: boolean; success?: (res: { result?: string }) => void; fail?: (err: { errMsg?: string }) => void; complete?: () => void }): void;
@@ -59,18 +33,9 @@ interface WxApi {
   getStorageSync?(key: string): any;
   setStorageSync?(key: string, data: any): void;
   removeStorageSync?(key: string): void;
-  getSetting?(opts: {
-    withSubscriptions?: boolean;
-    success?: (res: { subscriptionsSetting?: { mainSwitch?: boolean; itemSettings?: Record<string, string> } }) => void;
-    fail?: () => void;
-  }): void;
+  getSetting?(opts: { withSubscriptions?: boolean; success?: (res: { subscriptionsSetting?: { mainSwitch?: boolean; itemSettings?: Record<string, string> } }) => void; fail?: () => void }): void;
   openSetting?(opts: { withSubscriptions?: boolean; complete?: () => void }): void;
-  requestSubscribeMessage?(opts: {
-    tmplIds: string[];
-    success?: (res: Record<string, any>) => void;
-    fail?: (err?: any) => void;
-    complete?: (res?: any) => void;
-  }): void;
+  requestSubscribeMessage?(opts: { tmplIds: string[]; success?: (res: Record<string, any>) => void; fail?: (err?: any) => void; complete?: (res?: any) => void }): void;
   getFileSystemManager?(): {
     readFileSync(filePath: string, encoding: string): string;
     getFileInfo?(opts: { filePath: string; digestAlgorithm?: string; success?: (res: { digest?: string }) => void; fail?: () => void }): void;

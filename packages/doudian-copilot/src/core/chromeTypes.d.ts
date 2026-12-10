@@ -16,9 +16,7 @@ declare namespace chrome {
       remove(keys: string | string[]): Promise<void>;
     };
   }
-  namespace permissions {
-    function request(permissions: { permissions?: string[]; origins?: string[] }): Promise<boolean>;
-  }
+  namespace permissions { function request(permissions: { permissions?: string[]; origins?: string[] }): Promise<boolean>; }
   namespace tabs {
     interface Tab { id?: number; url?: string; status?: string; windowId?: number; active?: boolean }
     function query(q: { active?: boolean; lastFocusedWindow?: boolean; url?: string | string[] }): Promise<Tab[]>;
@@ -35,9 +33,7 @@ declare namespace chrome {
     function setPanelBehavior(opts: { openPanelOnActionClick?: boolean }): Promise<void>;
     function open(opts: { windowId?: number; tabId?: number }): Promise<void>;
   }
-  namespace action {
-    const onClicked: { addListener(cb: (tab: tabs.Tab) => void): void };
-  }
+  namespace action { const onClicked: { addListener(cb: (tab: tabs.Tab) => void): void }; }
   namespace alarms {
     interface Alarm { name: string; scheduledTime: number; periodInMinutes?: number }
     function get(name: string): Promise<Alarm | undefined>;
@@ -45,7 +41,5 @@ declare namespace chrome {
     function clear(name?: string): Promise<boolean>;
     const onAlarm: { addListener(cb: (alarm: Alarm) => void): void };
   }
-  namespace notifications {
-    function create(id: string, opts: { type: "basic"; iconUrl: string; title: string; message: string; priority?: number }): Promise<string> | void;
-  }
+  namespace notifications { function create(id: string, opts: { type: "basic"; iconUrl: string; title: string; message: string; priority?: number }): Promise<string> | void; }
 }

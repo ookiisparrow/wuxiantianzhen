@@ -7,34 +7,20 @@
     <view class="topbar-side"></view>
   </view>
 </template>
-
 <template name="addrForm">
   <view class="col-stack gap-16">
-    <view>
-      <text class="field-label">{{nameLabel}}</text>
-      <input class="big-input" value="{{contactName}}" data-field="contactName" bindinput="onFieldInput" placeholder="例如 张桂芬" />
-    </view>
-    <view>
-      <text class="field-label">常用手机号</text>
-      <input class="big-input" type="number" value="{{contactPhone}}" data-field="contactPhone" bindinput="onFieldInput" placeholder="请输入 11 位手机号" />
-    </view>
+    <view><text class="field-label">{{nameLabel}}</text><input class="big-input" value="{{contactName}}" data-field="contactName" bindinput="onFieldInput" placeholder="例如 张桂芬" /></view>
+    <view><text class="field-label">常用手机号</text><input class="big-input" type="number" value="{{contactPhone}}" data-field="contactPhone" bindinput="onFieldInput" placeholder="请输入 11 位手机号" /></view>
     <view>
       <text class="field-label">所在省市区</text>
       <picker mode="region" value="{{[province, city, district]}}" bindchange="onRegionChange">
-        <view class="picker-box compact-picker">
-          <text class="t-sub">{{province}} {{city}} {{district}}</text>
-          <text class="t-sub">›</text>
-        </view>
+        <view class="picker-box compact-picker"><text class="t-sub">{{province}} {{city}} {{district}}</text><text class="t-sub">›</text></view>
       </picker>
     </view>
-    <view>
-      <text class="field-label">街道和门牌号</text>
-      <input class="big-input" value="{{addrDetail}}" data-field="addrDetail" bindinput="onFieldInput" placeholder="街道、小区、楼栋和门牌号" />
-    </view>
+    <view><text class="field-label">街道和门牌号</text><input class="big-input" value="{{addrDetail}}" data-field="addrDetail" bindinput="onFieldInput" placeholder="街道、小区、楼栋和门牌号" /></view>
   </view>
   <view class="v10-link-btn full brand" bindtap="{{wxTap}}">改用微信收货地址一键导入 ›</view>
 </template>
-
 <template name="statusPane">
   <view class="funnel-body flex-1 col-stack">
     <view class="center-col gap-16 flex-1 status-pad">
@@ -43,18 +29,13 @@
       <text class="t-desc">{{desc}}</text>
     </view>
   </view>
-  <view class="bar-foot screen-cta shrink-0">
-    <button class="{{btnClass || 'v10-ghost'}}" bindtap="{{btnTap}}" disabled="{{submitting}}">{{btnText}}</button>
-  </view>
+  <view class="bar-foot screen-cta shrink-0"><button class="{{btnClass || 'v10-ghost'}}" bindtap="{{btnTap}}" disabled="{{submitting}}">{{btnText}}</button></view>
 </template>
-
 <view class="screen-col">
   <template wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && !portfolioSubmitted}}" is="topbar" data="{{showBack: wizardStep !== 'welcome', backTap: 'onBackStep', title: '第 ' + stepNum + ' / ' + stepTotal + ' 步'}}" />
   <template wx:if="{{funnelStage === 'trial_make' && !trialSubmitted && trialSubStep === 'photos'}}" is="topbar" data="{{showBack: true, backTap: 'onSetState', backK: 'trialSubStep', backV: 'guide', title: '拍小蘑菇照片'}}" />
   <template wx:if="{{funnelStage === 'sample_inspect' && !sampleShippedAt && sampleSubStep !== 'pickup'}}" is="topbar" data="{{showBack: true, backTap: 'onSetState', backK: 'sampleSubStep', backV: 'pickup', title: sampleSubStep === 'manual_addr' ? '填写取件地址' : '自己去驿站寄'}}" />
   <template wx:if="{{funnelStage === 'pending_contract' && (startedWithoutAddress || onboardStep === 'address')}}" is="topbar" data="{{showBack: (onboardStep === 'contract' && startedWithoutAddress) || (onboardStep === 'address' && (hasSavedAddress || manualAddrMode)), backTap: 'onBackOnboard', title: startedWithoutAddress ? (onboardStep === 'address' ? '第 1 / 2 步' : '第 2 / 2 步') : '修改收货地址'}}" />
-
-  <!-- 阶段 A：首次报名向导 -->
   <block wx:if="{{(funnelStage === 'apply_entry' || funnelStage === 'none') && !portfolioSubmitted}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack flex-1" wx:if="{{wizardStep === 'welcome'}}">
@@ -70,7 +51,6 @@
           <text class="version-hint" wx:if="{{versionTapHint}}">{{versionTapHint}}</text>
         </view>
       </view>
-
       <view class="col-stack" wx:elif="{{wizardStep === 'region'}}">
         <view class="col-stack step-head mb-24"><text class="v10-h1">你现在住在哪个城市？</text></view>
         <view class="l1-card compact-card">
@@ -81,7 +61,6 @@
         </view>
         <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       </view>
-
       <view class="col-stack" wx:elif="{{wizardStep === 'years'}}">
         <view class="col-stack step-head mb-24"><text class="v10-h1">你钩织多久了？</text></view>
         <view class="col-stack gap-20">
@@ -90,7 +69,6 @@
           </view>
         </view>
       </view>
-
       <view class="col-stack" wx:elif="{{wizardStep === 'daily_time'}}">
         <view class="col-stack step-head mb-24"><text class="v10-h1">每天能空出多久钩织？</text></view>
         <view class="col-stack gap-20">
@@ -99,7 +77,6 @@
           </view>
         </view>
       </view>
-
       <view class="col-stack" wx:elif="{{wizardStep === 'portfolio'}}">
         <view class="col-stack step-head mb-24">
           <text class="v10-h1">{{portfolioRejected ? '请重新拍 3 张作品照' : '拍 3 张你钩过的作品'}}</text>
@@ -112,27 +89,19 @@
             <view class="photo-slot flex-center {{portfolioPhotoFileIds.length >= 2 ? 'slot-done' : ''}}"><text class="t-desc">{{portfolioPhotoFileIds.length >= 2 ? '已传 2' : '针脚近照'}}</text></view>
             <view class="photo-slot flex-center {{portfolioPhotoFileIds.length >= 3 ? 'slot-done' : ''}}"><text class="t-desc">{{portfolioPhotoFileIds.length >= 3 ? '已传 3' : '背面收口'}}</text></view>
           </view>
-          <view style="margin-top: 24rpx;">
-            <button class="v10-ghost" bindtap="onUploadPortfolio" disabled="{{submitting}}">{{portfolioPhotoFileIds.length >= 3 ? '重新选照片' : '选择或拍照上传'}}</button>
-          </view>
+          <view style="margin-top: 24rpx;"><button class="v10-ghost" bindtap="onUploadPortfolio" disabled="{{submitting}}">{{portfolioPhotoFileIds.length >= 3 ? '重新选照片' : '选择或拍照上传'}}</button></view>
         </view>
         <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       </view>
     </view>
-
     <view class="bar-foot screen-cta shrink-0" wx:if="{{wizardStep === 'welcome'}}">
       <button wx:if="{{!loggedIn && !isLocalDev}}" class="v10-cta wx-cta" open-type="getPhoneNumber" bindgetphonenumber="onGetPhoneNumber" disabled="{{submitting}}">微信一键登录</button>
       <button wx:else class="v10-cta" bindtap="onQuickStart" disabled="{{submitting}}">{{submitting ? '正在进入...' : '我已满 18 周岁，开始报名'}}</button>
     </view>
     <view class="bar-foot screen-cta shrink-0" wx:elif="{{wizardStep === 'region'}}"><button class="v10-cta" bindtap="onNextAfterRegion">下一步</button></view>
-    <view class="bar-foot screen-cta shrink-0" wx:elif="{{wizardStep === 'portfolio'}}">
-      <button class="v10-cta" bindtap="onSubmitStep1" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交作品（已传 ' + portfolioPhotoFileIds.length + '/3 张）'}}</button>
-    </view>
+    <view class="bar-foot screen-cta shrink-0" wx:elif="{{wizardStep === 'portfolio'}}"><button class="v10-cta" bindtap="onSubmitStep1" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交作品（已传 ' + portfolioPhotoFileIds.length + '/3 张）'}}</button></view>
   </block>
-
   <template wx:elif="{{funnelStage === 'apply_entry' && portfolioSubmitted}}" is="statusPane" data="{{pill: portfolioApproved ? '作品已通过' : '作品已收到', title: portfolioApproved ? '可以开始钩测试小蘑菇啦' : '正在看你的作品照', desc: portfolioApproved ? '用家里的 4 股棉线按图解钩一只小蘑菇（约 40 分钟）。' : '预计 24 小时内看完，看完会发微信消息通知你下一步。', btnClass: portfolioApproved ? 'v10-cta' : 'v10-ghost', btnTap: portfolioApproved ? 'onUnlockExamSample' : 'syncStage', btnText: portfolioApproved ? '开始试钩小蘑菇' : '查看进度', submitting}}" />
-
-  <!-- 阶段 B：试钩小蘑菇 -->
   <block wx:elif="{{funnelStage === 'trial_make' && !trialSubmitted && trialSubStep === 'guide'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack step-head mb-16">
@@ -140,16 +109,12 @@
         <text class="t-desc">{{trialRejected ? (trialRejectReason || '上次照片不够清楚，调整后再拍一次（共 2 次机会）。') : '用家里的 4 股棉线钩（约 40 分钟），留好小蘑菇别拆。'}}</text>
       </view>
       <view class="l1-card compact-card col-stack gap-12">
-        <view class="row-center" wx:for="{{mushroomStitches}}" wx:key="r">
-          <text class="stitch-tag c-brand shrink-0">{{item.r}}</text>
-          <text class="t-sub stitch-txt">{{item.t}}</text>
-        </view>
+        <view class="row-center" wx:for="{{mushroomStitches}}" wx:key="r"><text class="stitch-tag c-brand shrink-0">{{item.r}}</text><text class="t-sub stitch-txt">{{item.t}}</text></view>
       </view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
     <view class="bar-foot screen-cta shrink-0"><button class="v10-cta" data-k="trialSubStep" data-v="photos" bindtap="onSetState">钩好了，去拍照</button></view>
   </block>
-
   <block wx:elif="{{funnelStage === 'trial_make' && !trialSubmitted && trialSubStep === 'photos'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack step-head mb-16">
@@ -158,24 +123,17 @@
       </view>
       <view class="col-stack gap-20">
         <view class="center-col gap-8 trial-slot {{trialFrontPhoto ? 'slot-done' : ''}}" data-slot="front" bindtap="onPickTrialPhoto">
-          <text class="t-body">{{trialFrontPhoto ? '正面照已上传' : '点这里拍正面照'}}</text>
-          <text class="t-cap">放白纸上，旁边放把尺子</text>
+          <text class="t-body">{{trialFrontPhoto ? '正面照已上传' : '点这里拍正面照'}}</text><text class="t-cap">放白纸上，旁边放把尺子</text>
         </view>
         <view class="center-col gap-8 trial-slot {{trialSidePhoto ? 'slot-done' : ''}}" data-slot="side" bindtap="onPickTrialPhoto">
-          <text class="t-body">{{trialSidePhoto ? '侧面照已上传' : '点这里拍侧面照'}}</text>
-          <text class="t-cap">轻捏侧面，拍清立体与收口</text>
+          <text class="t-body">{{trialSidePhoto ? '侧面照已上传' : '点这里拍侧面照'}}</text><text class="t-cap">轻捏侧面，拍清立体与收口</text>
         </view>
       </view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
-    <view class="bar-foot screen-cta shrink-0">
-      <button class="v10-cta {{trialFrontPhoto && trialSidePhoto ? '' : 'muted-cta'}}" bindtap="onSubmitTrialPhotos" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交 2 张小蘑菇照片'}}</button>
-    </view>
+    <view class="bar-foot screen-cta shrink-0"><button class="v10-cta {{trialFrontPhoto && trialSidePhoto ? '' : 'muted-cta'}}" bindtap="onSubmitTrialPhotos" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交 2 张小蘑菇照片'}}</button></view>
   </block>
-
   <template wx:elif="{{funnelStage === 'trial_make' && trialSubmitted}}" is="statusPane" data="{{pill: '照片已收到', title: '先收好小蘑菇，别拆也别丢', desc: '看完会发微信消息通知你预约快递上门取件。', btnTap: 'syncStage', btnText: '查看进度'}}" />
-
-  <!-- 阶段 C：寄实物测试小样 -->
   <block wx:elif="{{funnelStage === 'sample_inspect' && !sampleShippedAt && sampleSubStep === 'pickup'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack step-head mb-16">
@@ -184,10 +142,7 @@
       </view>
       <view wx:if="{{hasSavedAddress}}" class="mb-16">
         <view class="strip-bar strip-calm" bindtap="onChooseWeChatAddressForSample">
-          <view class="col-stack flex-1-w">
-            <text class="t-cap">上门取件地址（同步用于后续寄新手包和毛线）</text>
-            <text class="t-sm">{{addrSummaryLine}}</text>
-          </view>
+          <view class="col-stack flex-1-w"><text class="t-cap">上门取件地址（同步用于后续寄新手包和毛线）</text><text class="t-sm">{{addrSummaryLine}}</text></view>
           <text class="brand-act">微信重选 ›</text>
         </view>
         <view class="v10-link-btn full brand" style="margin-top: 8rpx;" data-k="sampleSubStep" data-v="manual_addr" bindtap="onSetState">手动修改 ›</view>
@@ -196,12 +151,10 @@
         <button class="v10-cta wx-cta" bindtap="onChooseWeChatAddressForSample">选择微信收货地址</button>
         <view class="v10-link-btn full brand" data-k="sampleSubStep" data-v="manual_addr" bindtap="onSetState">没有微信地址？手动填写 ›</view>
       </view>
-
       <text class="field-label">选择上门时间</text>
       <view class="col-stack gap-12">
         <view class="row-between slot-item {{samplePickupWindow === item ? 'option-active' : ''}}" wx:for="{{pickupWindowOptions}}" wx:key="*this" data-k="samplePickupWindow" data-v="{{item}}" bindtap="onSetState">
-          <text class="t-sub slot-txt tnum">{{item}}</text>
-          <text class="slot-mark c-brand">{{samplePickupWindow === item ? '✓' : ''}}</text>
+          <text class="t-sub slot-txt tnum">{{item}}</text><text class="slot-mark c-brand">{{samplePickupWindow === item ? '✓' : ''}}</text>
         </view>
       </view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
@@ -211,7 +164,6 @@
       <view class="v10-link-btn full" data-k="sampleSubStep" data-v="self" bindtap="onSetState">快递不上门？自己去寄并填单号</view>
     </view>
   </block>
-
   <block wx:elif="{{funnelStage === 'sample_inspect' && !sampleShippedAt && sampleSubStep === 'manual_addr'}}">
     <view class="funnel-body flex-1 col-stack">
       <template is="addrForm" data="{{nameLabel: '取件人姓名', wxTap: 'onChooseWeChatAddressForSample', contactName, contactPhone, province, city, district, addrDetail}}" />
@@ -219,7 +171,6 @@
     </view>
     <view class="bar-foot screen-cta shrink-0"><button class="v10-cta" bindtap="onConfirmSampleManualAddr">确定取件地址</button></view>
   </block>
-
   <block wx:elif="{{funnelStage === 'sample_inspect' && !sampleShippedAt && sampleSubStep === 'self'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack step-head mb-16">
@@ -234,17 +185,11 @@
         <text class="t-desc block" style="margin-top: 8rpx;">{{sampleWarehouseAddr}}</text>
       </view>
       <button class="v10-ghost mb-16" bindtap="onScanSampleWaybill">扫一扫快递单条形码</button>
-      <view>
-        <text class="field-label">或手填快递单号</text>
-        <input class="big-input" value="{{selfTrackingInput}}" data-field="selfTrackingInput" bindinput="onFieldInput" placeholder="例如 ZT1234567890" />
-      </view>
+      <view><text class="field-label">或手填快递单号</text><input class="big-input" value="{{selfTrackingInput}}" data-field="selfTrackingInput" bindinput="onFieldInput" placeholder="例如 ZT1234567890" /></view>
       <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
     </view>
-    <view class="bar-foot screen-cta shrink-0">
-      <button class="v10-cta {{selfTrackingInput.length >= 6 ? '' : 'muted-cta'}}" bindtap="onSubmitSampleSelfDropoff" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交单号'}}</button>
-    </view>
+    <view class="bar-foot screen-cta shrink-0"><button class="v10-cta {{selfTrackingInput.length >= 6 ? '' : 'muted-cta'}}" bindtap="onSubmitSampleSelfDropoff" disabled="{{submitting}}">{{submitting ? '正在提交...' : '提交单号'}}</button></view>
   </block>
-
   <block wx:elif="{{funnelStage === 'sample_inspect' && sampleShippedAt}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="center-col gap-16 flex-1 status-pad">
@@ -260,10 +205,7 @@
     </view>
     <view class="bar-foot screen-cta shrink-0"><button class="v10-ghost" bindtap="syncStage">查看进度</button></view>
   </block>
-
   <template wx:elif="{{funnelStage === 'wait_capacity'}}" is="statusPane" data="{{pill: '实物已通过', title: '当前单量排得比较满', desc: '轮到你时会第一时间发微信消息通知你签署协议并开始接单。', btnTap: 'syncStage', btnText: '查看进度'}}" />
-
-  <!-- 阶段 D：签署合作协议 -->
   <block wx:elif="{{funnelStage === 'pending_contract'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="col-stack flex-1" wx:if="{{onboardStep === 'address'}}">
@@ -273,15 +215,9 @@
           <text class="t-desc">用来寄免费新手包、毛线，以及快递员上门取件。只需 2 步就能开工。</text>
         </view>
         <view wx:elif="{{hasSavedAddress && !manualAddrMode}}">
-          <view class="col-stack step-head mb-24">
-            <text class="v10-h1">核对收货地址和电话</text>
-            <text class="t-desc">用来寄免费新手包、毛线，以及快递员上门取件。</text>
-          </view>
+          <view class="col-stack step-head mb-24"><text class="v10-h1">核对收货地址和电话</text><text class="t-desc">用来寄免费新手包、毛线，以及快递员上门取件。</text></view>
           <view class="col-stack gap-12 filled-addr-card">
-            <view class="row-between">
-              <text class="t-body">{{contactName}}　{{contactPhone}}</text>
-              <view class="badge-pill ok">已填好</view>
-            </view>
+            <view class="row-between"><text class="t-body">{{contactName}}　{{contactPhone}}</text><view class="badge-pill ok">已填好</view></view>
             <text class="t-sub filled-addr-full">{{addrFullText}}</text>
             <view class="filled-addr-actions">
               <view class="addr-act inline-center c-brand" bindtap="onChooseWeChatAddressForOnboard">重选微信地址</view>
@@ -290,15 +226,11 @@
           </view>
         </view>
         <view wx:else>
-          <view class="col-stack step-head mb-16">
-            <text class="v10-h1">填写收货地址和电话</text>
-            <text class="t-desc">用来寄免费新手包、毛线，以及快递员上门取件。</text>
-          </view>
+          <view class="col-stack step-head mb-16"><text class="v10-h1">填写收货地址和电话</text><text class="t-desc">用来寄免费新手包、毛线，以及快递员上门取件。</text></view>
           <template is="addrForm" data="{{nameLabel: '收件人姓名', wxTap: 'onChooseWeChatAddressForOnboard', contactName, contactPhone, province, city, district, addrDetail}}" />
         </view>
         <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       </view>
-
       <view class="col-stack" wx:else>
         <view class="col-stack step-head mb-16">
           <view class="badge-pill ok pass-pill" wx:if="{{!startedWithoutAddress}}" style="align-self: flex-start;">考核通过，可以接单啦</view>
@@ -311,10 +243,7 @@
           <view class="v10-link-btn brand full-left" data-k="showFullContract" data-v="true" bindtap="onSetState">查看完整合作协议 ›</view>
         </view>
         <view class="strip-bar strip-calm review-strip" data-k="onboardStep" data-v="address" data-k2="manualAddrMode" data-v2="false" bindtap="onSetState">
-          <view class="col-stack flex-1-w">
-            <text class="t-cap">{{startedWithoutAddress ? '新手包寄送与上门取件' : '新手包寄送地址（沿用寄样时填写）'}}</text>
-            <text class="t-sm">{{addrSummaryLine}}</text>
-          </view>
+          <view class="col-stack flex-1-w"><text class="t-cap">{{startedWithoutAddress ? '新手包寄送与上门取件' : '新手包寄送地址（沿用寄样时填写）'}}</text><text class="t-sm">{{addrSummaryLine}}</text></view>
           <text class="brand-act">修改 ›</text>
         </view>
         <view class="row-center agree-row {{contractAgreed ? 'agree-checked' : ''}}" bindtap="onToggleContractAgree">
@@ -324,7 +253,6 @@
         <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
       </view>
     </view>
-
     <view class="bar-foot screen-cta col-stack gap-8 shrink-0" wx:if="{{onboardStep === 'address'}}">
       <block wx:if="{{!hasSavedAddress && !manualAddrMode}}">
         <button class="v10-cta wx-cta" bindtap="onChooseWeChatAddressForOnboard" disabled="{{submitting}}">{{submitting ? '正在保存...' : '选择微信收货地址'}}</button>
@@ -332,12 +260,8 @@
       </block>
       <button wx:else class="v10-cta" bindtap="onSaveOnboardAddress" disabled="{{submitting}}">{{submitting ? '正在保存...' : '保存并下一步'}}</button>
     </view>
-    <view class="bar-foot screen-cta shrink-0" wx:else>
-      <button class="v10-cta {{contractAgreed ? '' : 'muted-cta'}}" bindtap="onTapSignContract" disabled="{{submitting}}">{{submitting ? '正在开通...' : '签署协议并开始接单'}}</button>
-    </view>
+    <view class="bar-foot screen-cta shrink-0" wx:else><button class="v10-cta {{contractAgreed ? '' : 'muted-cta'}}" bindtap="onTapSignContract" disabled="{{submitting}}">{{submitting ? '正在开通...' : '签署协议并开始接单'}}</button></view>
   </block>
-
-  <!-- 阶段 E：开通成功 -->
   <block wx:elif="{{funnelStage === 'approved'}}">
     <view class="funnel-body flex-1 col-stack">
       <view class="center-col gap-16 flex-1 status-pad">
@@ -355,9 +279,7 @@
       <view class="v10-link-btn full" bindtap="onOpenBankCard">先绑好收款储蓄卡（也可领钱时再绑）</view>
     </view>
   </block>
-
   <template wx:elif="{{funnelStage === 'rejected'}}" is="statusPane" data="{{pill: canReapply ? '已满 30 天' : '本次暂未通过', pillTone: canReapply ? 'ok' : 'warn', title: canReapply ? '冷却期已结束，可以重新报名' : '先歇一阵子，30 天后可重新报名', desc: canReapply ? '重新核对常住城市和作品照片即可再次申请接单。' : (trialRejectReason || '感谢认真试钩，多练熟常见针法后欢迎下次再来。'), btnClass: canReapply ? 'v10-cta' : 'v10-ghost', btnTap: canReapply ? 'onReapplyFunnel' : 'syncStage', btnText: canReapply ? '重新报名' : '刷新状态', submitting}}" />
-
   <view class="sheet-mask" wx:if="{{showFullContract}}" data-k="showFullContract" data-v="false" bindtap="onSetState">
     <view class="sheet-box" catchtap="onNoop">
       <text class="v10-h1">无限天真手工合作协议</text>

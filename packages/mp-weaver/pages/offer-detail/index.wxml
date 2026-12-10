@@ -1,84 +1,42 @@
 <view class="v10-screen">
   <view class="flex-1" wx:if="{{pkg}}">
     <text class="v10-h1 od-h1">{{pkg.title}}{{pkg.totalQty > 1 ? '（' + pkg.totalQty + ' 个装）' : ''}}</text>
-
     <view class="l1-card od-card mb-24">
-      <view class="row-between">
-        <text class="t-desc">这一单你到手</text>
-        <text class="badge-pill warn">剩 {{remainMin}} 分钟确认</text>
-      </view>
-
+      <view class="row-between"><text class="t-desc">这一单你到手</text><text class="badge-pill warn">剩 {{remainMin}} 分钟确认</text></view>
       <view class="pay-hero">
         <text class="pay-num tnum">¥{{pkg.craftYuanShort}}</text>
         <text class="badge-pill ok yarn-gift">{{pkg.isReadyStockReuse ? '现成款式，直接装袋' : '毛线免费领'}}</text>
       </view>
-
       <view class="hairline-sep"></view>
-
       <view class="kv-list">
-        <view class="kv-row">
-          <text class="kv-key">最晚完成</text>
-          <text class="kv-val">{{pkg.dueText}}</text>
-        </view>
-        <view class="kv-row">
-          <text class="kv-key">成品尺寸</text>
-          <text class="kv-val">高约 6 厘米</text>
-        </view>
-        <view class="kv-row" wx:if="{{pkg.isReadyStockReuse}}">
-          <text class="kv-key">发货方式</text>
-          <text class="kv-val">不用现钩，装袋直接寄</text>
-        </view>
+        <view class="kv-row"><text class="kv-key">最晚完成</text><text class="kv-val">{{pkg.dueText}}</text></view>
+        <view class="kv-row"><text class="kv-key">成品尺寸</text><text class="kv-val">高约 6 厘米</text></view>
+        <view class="kv-row" wx:if="{{pkg.isReadyStockReuse}}"><text class="kv-key">发货方式</text><text class="kv-val">不用现钩，装袋直接寄</text></view>
         <view class="kv-row" wx:elif="{{pkg.colorDots.length > 0}}">
           <text class="kv-key">所需毛线</text>
-          <view class="kv-val yarn-val">
-            <view class="yarn-mini-dot" wx:for="{{pkg.colorDots}}" wx:key="code" style="background: {{item.hex}};"></view>
-            <text>{{pkg.yarnNamesText}}</text>
-          </view>
+          <view class="kv-val yarn-val"><view class="yarn-mini-dot" wx:for="{{pkg.colorDots}}" wx:key="code" style="background: {{item.hex}};"></view><text>{{pkg.yarnNamesText}}</text></view>
         </view>
       </view>
-
       <view class="hairline-sep sep-bottom"></view>
-
-      <view class="row-between terms-link c-brand" bindtap="onToggleGuarantee">
-        <text>本单接单保障说明</text>
-        <text>›</text>
-      </view>
+      <view class="row-between terms-link c-brand" bindtap="onToggleGuarantee"><text>本单接单保障说明</text><text>›</text></view>
     </view>
-
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
   </view>
-
   <view class="flex-1" wx:elif="{{inlineError}}">
-    <view class="l1-card od-card mb-24">
-      <text class="v10-h1 od-h1">暂时无法查看这一单</text>
-      <text class="t-desc">{{inlineError}}</text>
-    </view>
+    <view class="l1-card od-card mb-24"><text class="v10-h1 od-h1">暂时无法查看这一单</text><text class="t-desc">{{inlineError}}</text></view>
     <button class="v10-cta" style="margin-top: 24rpx;" bindtap="onBackToOffers">返回新单列表</button>
   </view>
-
   <view class="col-stack gap-16 mt-auto shrink-0" wx:if="{{pkg}}">
-    <button class="v10-cta" data-decision="accept" bindtap="onRespond" disabled="{{submitting}}">
-      {{submitting ? '正在接单...' : (pkg.isReadyStockReuse ? '接下这一单，直接装袋' : '手头有线，接下这一单')}}
-    </button>
+    <button class="v10-cta" data-decision="accept" bindtap="onRespond" disabled="{{submitting}}">{{submitting ? '正在接单...' : (pkg.isReadyStockReuse ? '接下这一单，直接装袋' : '手头有线，接下这一单')}}</button>
     <button class="v10-ghost" data-decision="reject" bindtap="onRespond" disabled="{{submitting}}">先不接</button>
   </view>
-
   <view class="sheet-mask" wx:if="{{showGuarantee}}" bindtap="onToggleGuarantee">
     <view class="sheet-box" catchtap="onNoop">
       <text class="sheet-title">接单保障说明</text>
       <view class="col-stack gap-24 terms-list">
-        <view class="terms-item">
-          <text class="terms-num inline-center c-brand shrink-0">1</text>
-          <text class="terms-txt">手工费按件足额打到你银行卡；平时做单消耗的毛线可在「领毛线」免费领取，不扣手工费。</text>
-        </view>
-        <view class="terms-item">
-          <text class="terms-num inline-center c-brand shrink-0">2</text>
-          <text class="terms-txt">接单后 12 小时内家里临时有事，点一下就能免费退回这一单。</text>
-        </view>
-        <view class="terms-item">
-          <text class="terms-num inline-center c-brand shrink-0">3</text>
-          <text class="terms-txt">买家签收满 7 天无售后自动计入待打款，每两周打到你本人的储蓄卡。</text>
-        </view>
+        <view class="terms-item"><text class="terms-num inline-center c-brand shrink-0">1</text><text class="terms-txt">手工费按件足额打到你银行卡；平时做单消耗的毛线可在「领毛线」免费领取，不扣手工费。</text></view>
+        <view class="terms-item"><text class="terms-num inline-center c-brand shrink-0">2</text><text class="terms-txt">接单后 12 小时内家里临时有事，点一下就能免费退回这一单。</text></view>
+        <view class="terms-item"><text class="terms-num inline-center c-brand shrink-0">3</text><text class="terms-txt">买家签收满 7 天无售后自动计入待打款，每两周打到你本人的储蓄卡。</text></view>
       </view>
       <button class="v10-cta" bindtap="onToggleGuarantee">我知道了</button>
     </view>

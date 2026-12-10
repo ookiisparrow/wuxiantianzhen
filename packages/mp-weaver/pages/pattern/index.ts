@@ -1,121 +1,68 @@
 import { callWeaverCloud } from "../../utils/cloud";
 import { safeDecodeQueryParam } from "../../utils/format";
-import { nextReqSeq, runBusy } from "../../utils/pageKit";
+import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
-interface PatternStepItem { rowNo: number; text: string; stitchCount?: number; note?: string; videoId?: string }
-interface PatternPartItem { partName: string; steps: PatternStepItem[] }
-
+type PatternStepItem = { rowNo: number; text: string; stitchCount?: number; note?: string; videoId?: string };
+type PatternPartItem = { partName: string; steps: PatternStepItem[] };
 const VIDEO_TITLES: Record<string, string> = {
-  vid_magic_ring: "环形起针防松脱（12秒）",
-  vid_inv_color: "隐形换色无阶梯（15秒）",
-  vid_direct_emb: "纯毛线直绣字母居中法（24秒）",
-  vid_inv_dec: "6A 隐形减针无露棉（14秒）",
-  vid_seam_join: "头身无痕缝合技巧（20秒）",
-  vid_eye_lock: "安全眼对称定位法（18秒）",
+  vid_magic_ring: "环形起针防松脱（12秒）", vid_inv_color: "隐形换色无阶梯（15秒）", vid_direct_emb: "纯毛线直绣字母居中法（24秒）",
+  vid_inv_dec: "6A 隐形减针无露棉（14秒）", vid_seam_join: "头身无痕缝合技巧（20秒）", vid_eye_lock: "安全眼对称定位法（18秒）",
 };
 
-Page({
-  _parts: [] as PatternPartItem[],
-  _unloaded: false,
-  _busy: false,
-  _reqSeq: 0,
-  _initialStep: 0,
-
+createWeaverPage({
+  _parts: [] as PatternPartItem[], _initialStep: 0,
   data: {
-    packageId: "",
-    submitting: false,
-    darkMode: true,
-    showDrawer: false,
-    showTipSheet: false,
-    watermarkText: "",
-    styleTitle: "当前图解",
-    partIdx: 0,
-    stepIdx: 0,
-    currentPartName: "",
-    progressText: "",
-    progressPct: 35,
-    isLastStep: false,
-    prevStep: null as PatternStepItem | null,
-    currStep: null as PatternStepItem | null,
-    nextStep: null as PatternStepItem | null,
-    currTipTitle: "",
-    currTipNote: "",
-    hasCurrTip: false,
-    inlineError: "",
-    loadError: "",
-    watermarks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    packageId: "", submitting: false, darkMode: true, showDrawer: false, showTipSheet: false, watermarkText: "",
+    styleTitle: "当前图解", partIdx: 0, stepIdx: 0, currentPartName: "", progressText: "", progressPct: 35, isLastStep: false,
+    prevStep: null as PatternStepItem | null, currStep: null as PatternStepItem | null, nextStep: null as PatternStepItem | null,
+    currTipTitle: "", currTipNote: "", hasCurrTip: false, inlineError: "", loadError: "", watermarks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
   },
 
-  onNoop() {},
-
   onLoad(query: Record<string, string>) {
-    this._unloaded = false;
-    const packageId = safeDecodeQueryParam(query?.packageId);
-    const parsedStep = Number(query?.stepIdx);
-    const initialStep = Number.isInteger(parsedStep) && parsedStep >= 0 ? parsedStep : 0;
+    const packageId = safeDecodeQueryParam(query?.packageId), parsed = Number(query?.stepIdx);
+    const initialStep = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
     this._initialStep = initialStep;
     if (!packageId) return this.setData({ packageId: "", loadError: "未找到当前订单，请返回重试。" });
     this.setData({ packageId });
     this.loadHeadPattern(packageId, initialStep);
   },
-
   onShow() {
-    this._unloaded = false;
     if (wx?.setKeepScreenOn) wx.setKeepScreenOn({ keepScreenOn: true });
     if (wx?.setVisualEffectOnCapture) wx.setVisualEffectOnCapture({ visualEffect: "hidden" });
   },
-
   _releaseScreenGuard() {
     if (wx?.setKeepScreenOn) wx.setKeepScreenOn({ keepScreenOn: false });
     if (wx?.setVisualEffectOnCapture) wx.setVisualEffectOnCapture({ visualEffect: "none" });
   },
-
   onHide() { this._releaseScreenGuard(); },
-  onUnload() {
-    this._unloaded = true;
-    this._releaseScreenGuard();
-  },
+  onUnload() { this._releaseScreenGuard(); },
 
   _buildLyricPatch(partIdx: number, stepIdx: number) {
     const part = this._parts[partIdx];
     if (!part) return null;
-    const steps = part.steps || [];
-    const cur = steps[stepIdx] || null;
-    const vidTitle = cur?.videoId ? (VIDEO_TITLES[cur.videoId] || "本圈针法说明") : "";
-    const tipNote = String(cur?.note || "").trim();
+    const steps = part.steps || [], cur = steps[stepIdx] || null;
+    const vidTitle = cur?.videoId ? (VIDEO_TITLES[cur.videoId] || "本圈针法说明") : "", tipNote = String(cur?.note || "").trim();
     return {
-      partIdx,
-      stepIdx,
-      currentPartName: part.partName,
-      progressText: `第 ${cur?.rowNo ?? stepIdx + 1} 圈 / 共 ${steps.length} 圈`,
+      partIdx, stepIdx, currentPartName: part.partName, progressText: `第 ${cur?.rowNo ?? stepIdx + 1} 圈 / 共 ${steps.length} 圈`,
       progressPct: Math.round(((stepIdx + 1) / Math.max(1, steps.length)) * 100),
       isLastStep: partIdx === this._parts.length - 1 && stepIdx === steps.length - 1,
-      prevStep: stepIdx > 0 ? steps[stepIdx - 1] || null : null,
-      currStep: cur,
+      prevStep: stepIdx > 0 ? steps[stepIdx - 1] || null : null, currStep: cur,
       nextStep: stepIdx + 1 < steps.length ? steps[stepIdx + 1] || null : null,
-      currTipTitle: vidTitle || (tipNote ? "本圈提示" : ""),
-      currTipNote: tipNote,
-      hasCurrTip: Boolean(vidTitle || tipNote),
+      currTipTitle: vidTitle || (tipNote ? "本圈提示" : ""), currTipNote: tipNote, hasCurrTip: Boolean(vidTitle || tipNote),
     };
   },
 
   async loadHeadPattern(packageId: string, initialStepIdx = 0) {
     const isStale = nextReqSeq(this);
     try {
-      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; watermarkText?: string }>(
-        "weaver.getHeadPattern",
-        { packageId },
-        { silent: true },
-      );
+      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; watermarkText?: string }>("weaver.getHeadPattern", { packageId }, { silent: true });
       if (isStale()) return;
       const parts = Array.isArray(res?.pattern?.parts) ? res.pattern!.parts! : [];
       this._parts = parts;
       if (!parts.length) return this.setData({ loadError: "暂未找到该款图解，请找客服协助。" });
       const initStep = Math.min(Math.max(0, initialStepIdx), Math.max(0, (parts[0]?.steps || []).length - 1));
       this.setData({
-        watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "",
-        styleTitle: res?.pattern?.skuCode || "当前图解",
-        loadError: "",
+        watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "", styleTitle: res?.pattern?.skuCode || "当前图解", loadError: "",
         ...(this._buildLyricPatch(0, initStep) || { partIdx: 0, stepIdx: initStep }),
       });
     } catch (err: any) {
@@ -126,26 +73,17 @@ Page({
   onToggleDrawer() { this.setData({ showDrawer: !this.data.showDrawer }); },
   onCloseDrawer() { this.setData({ showDrawer: false, showTipSheet: false }); },
   onRetryLoad() {
-    if (!this.data.packageId) {
-      wx?.navigateBack?.();
-      return;
-    }
+    if (!this.data.packageId) return wx?.navigateBack?.();
     this.setData({ loadError: "" });
     void this.loadHeadPattern(this.data.packageId, this._initialStep);
   },
-
-  onOpenTipSheet() {
-    if (this.data.hasCurrTip) this.setData({ showTipSheet: true });
-  },
+  onOpenTipSheet() { if (this.data.hasCurrTip) this.setData({ showTipSheet: true }); },
 
   onReleaseOrder() {
     if (this._busy || !this.data.packageId) return;
     this.setData({ showDrawer: false });
     wx?.showModal?.({
-      title: "确认退回这一单？",
-      content: "退回后这一单会交回给其他有空的姐妹，确定现在退回吗？",
-      confirmText: "确认退单",
-      cancelText: "再想想",
+      title: "确认退回这一单？", content: "退回后这一单会交回给其他有空的姐妹，确定现在退回吗？", confirmText: "确认退单", cancelText: "再想想",
       success: (res: any) => {
         if (!res?.confirm) return;
         void runBusy(this, async () => {
@@ -165,28 +103,15 @@ Page({
   },
 
   onStepDelta(e: WxEvent) {
-    const delta = Number(e?.currentTarget?.dataset?.delta ?? 1);
-    const parts = this._parts;
-    const { partIdx, stepIdx } = this.data;
-    const curPart = parts[partIdx];
+    const delta = Number(e?.currentTarget?.dataset?.delta ?? 1), parts = this._parts, { partIdx, stepIdx } = this.data, curPart = parts[partIdx];
     if (!Number.isFinite(delta) || delta === 0 || !curPart) return;
-
-    let nextPart = partIdx;
-    let nextStep = stepIdx + delta;
+    let nextPart = partIdx, nextStep = stepIdx + delta;
     if (nextStep >= curPart.steps.length) {
-      if (partIdx + 1 < parts.length) {
-        nextPart = partIdx + 1;
-        nextStep = 0;
-      } else {
-        nextStep = Math.max(0, curPart.steps.length - 1);
-      }
+      if (partIdx + 1 < parts.length) { nextPart = partIdx + 1; nextStep = 0; }
+      else nextStep = Math.max(0, curPart.steps.length - 1);
     } else if (nextStep < 0) {
-      if (partIdx > 0) {
-        nextPart = partIdx - 1;
-        nextStep = Math.max(0, (parts[nextPart]?.steps.length || 1) - 1);
-      } else {
-        nextStep = 0;
-      }
+      if (partIdx > 0) { nextPart = partIdx - 1; nextStep = Math.max(0, (parts[nextPart]?.steps.length || 1) - 1); }
+      else nextStep = 0;
     }
     if (nextPart === partIdx && nextStep === stepIdx) return;
     if (wx?.vibrateShort) wx.vibrateShort({ type: "light" });
@@ -194,13 +119,6 @@ Page({
     if (patch) this.setData(patch);
   },
 
-  onGoSubmit() {
-    this.setData({ showDrawer: false });
-    wx?.redirectTo?.({ url: `/pages/submit/index?packageId=${encodeURIComponent(this.data.packageId)}&status=making&step=front` });
-  },
-
-  onGoTicket() {
-    this.setData({ showDrawer: false });
-    wx?.navigateTo?.({ url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}&kind=${encodeURIComponent("图解看不懂")}` });
-  },
+  onGoSubmit() { this.setData({ showDrawer: false }); wx?.redirectTo?.({ url: `/pages/submit/index?packageId=${encodeURIComponent(this.data.packageId)}&status=making&step=front` }); },
+  onGoTicket() { this.setData({ showDrawer: false }); wx?.navigateTo?.({ url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}&kind=${encodeURIComponent("图解看不懂")}` }); },
 });

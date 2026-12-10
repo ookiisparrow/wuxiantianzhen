@@ -1,50 +1,30 @@
 <view class="v10-screen">
   <text class="v10-h1">遇到什么问题了？</text>
-
   <view class="issue-grid">
-    <view
-      class="issue-opt {{ticketType === item.value ? 'selected' : ''}}"
-      wx:for="{{typeOptions}}"
-      wx:key="value"
-      data-val="{{item.value}}"
-      bindtap="onPickType"
-    >
-      <image wx:if="{{ticketType === item.value}}" class="ico-28" src="/assets/icons/check-brand.png" mode="aspectFit" />
-      <text>{{item.label}}</text>
+    <view class="issue-opt {{ticketType === item.value ? 'selected' : ''}}" wx:for="{{typeOptions}}" wx:key="value" data-val="{{item.value}}" bindtap="onPickType">
+      <image wx:if="{{ticketType === item.value}}" class="ico-28" src="/assets/icons/check-brand.png" mode="aspectFit" /><text>{{item.label}}</text>
     </view>
   </view>
-
   <view class="action-card voice-card {{voiceSec > 0 ? 'done' : 'active-step'}}" wx:if="{{voiceAvailable}}" bindtap="onToggleVoice">
     <view class="row-center gap-20 flex-1-w">
-      <view wx:if="{{voiceSec > 0}}" class="done-circle sm">
-        <image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" />
-      </view>
+      <view wx:if="{{voiceSec > 0}}" class="done-circle sm"><image class="ico-28" src="/assets/icons/check-white.png" mode="aspectFit" /></view>
       <image wx:else class="ico-36" src="/assets/icons/mic.png" mode="aspectFit" />
       <text class="t-body">{{recording ? '正在录音，再点停止...' : voiceSec > 0 ? '已录好 ' + voiceSec + ' 秒语音' : '点此录一段语音（不用打字）'}}</text>
     </view>
     <text class="brand-act {{voiceSec > 0 ? 'is-ok' : ''}}">{{recording ? '停止' : voiceSec > 0 ? '重录' : '录音 ›'}}</text>
   </view>
-
   <view>
     <text class="field-label">{{voiceAvailable ? '或打字补充（选填）' : '写下遇到的问题'}}</text>
     <input class="big-input" value="{{content}}" bindinput="onContentInput" placeholder="例如 奶白线少了一团" />
   </view>
-
   <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
-
   <scroll-view wx:if="{{tickets.length > 0}}" class="ticket-history flex-1" scroll-y="{{true}}">
     <text class="field-label">历史反馈记录</text>
     <view class="l1-card compact-card col-stack gap-8 ticket-hist-card" wx:for="{{tickets}}" wx:key="_id">
-      <view class="row-between">
-        <text class="t-md">{{item.typeLabel}}</text>
-        <text class="badge-pill {{item.resolved ? 'ok' : 'brand'}}">{{item.statusLabel}}</text>
-      </view>
+      <view class="row-between"><text class="t-md">{{item.typeLabel}}</text><text class="badge-pill {{item.resolved ? 'ok' : 'brand'}}">{{item.statusLabel}}</text></view>
       <text class="t-sub">{{item.content}}{{item.hasVoice ? '（含语音）' : ''}}</text>
       <text class="t-sm c-brand" wx:if="{{item.reply}}">客服回复：{{item.reply}}</text>
     </view>
   </scroll-view>
-
-  <button class="v10-cta mt-auto" bindtap="onSubmitTicket" disabled="{{submitting}}">
-    {{submitting ? '正在发送...' : '发给客服处理'}}
-  </button>
+  <button class="v10-cta mt-auto" bindtap="onSubmitTicket" disabled="{{submitting}}">{{submitting ? '正在发送...' : '发给客服处理'}}</button>
 </view>

@@ -2,9 +2,9 @@ import { classifyPageUrl } from "../core/extractors.ts";
 import type { ContentCommand } from "../core/types.ts";
 import { handleCloseBenignPopups, handleWaitReady } from "./domPrimitives.ts";
 import {
-  handleApplyInternalFlags, handleCancelAndReshipOrder, handleCancelUnpickedWaybill,
-  handlePrepareDispatchGroup, handleScrapeOnlinePostPending, handleScrapeShippedWaybills,
-  handleSelectCarrier, handleSwitchOnlinePostTab, handleVerifyAndSubmitDispatch, runFourGatesSnapshot,
+  handleApplyInternalFlags, handleCancelAndReshipOrder, handleCancelUnpickedWaybill, handlePrepareDispatchGroup,
+  handleScrapeOnlinePostPending, handleScrapeShippedWaybills, handleSelectCarrier, handleSwitchOnlinePostTab,
+  handleVerifyAndSubmitDispatch, runFourGatesSnapshot,
 } from "./onlinePost.ts";
 import {
   handleAuditShopSwitches, handleAutoFixShopSwitches, handleCapGoodsStockDownward, handleFillNewAddressModal,
@@ -50,8 +50,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     (async () => {
       try {
         const handler = CONTENT_HANDLERS[msg.type] as ((m: ContentCommand) => Promise<unknown> | unknown) | undefined;
-        if (!handler) return sendResponse({ ok: false, error: "不支持的页面桥接指令" });
-        sendResponse({ ok: true, data: await handler(msg) });
+        sendResponse(handler ? { ok: true, data: await handler(msg) } : { ok: false, error: "不支持的页面桥接指令" });
       } catch (err) {
         sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }

@@ -1,44 +1,6 @@
-.issue-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16rpx;
-  margin-bottom: 20rpx;
-}
-
-.issue-opt {
-  border: 2rpx solid rgba(17, 24, 39, 0.09);
-  background: #ffffff;
-  color: rgba(17, 24, 39, 0.92);
-  border-radius: 24rpx;
-  min-height: 96rpx;
-  padding: 16rpx 20rpx;
-  font-size: 30rpx;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10rpx;
-}
-
-.issue-opt.selected {
-  border-color: #293b63;
-  background: #f0f3f9;
-  color: #293b63;
-  font-weight: 600;
-}
-
-.voice-card {
-  padding: 22rpx 28rpx;
-  min-height: 104rpx;
-  margin-bottom: 16rpx;
-}
-
-.ticket-history {
-  min-height: 0;
-  margin-top: 12rpx;
-  margin-bottom: 16rpx;
-}
-
-.ticket-hist-card {
-  margin-bottom: 12rpx;
-}
+.issue-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16rpx; margin-bottom: 20rpx; }
+.issue-opt { border: 2rpx solid rgba(17, 24, 39, 0.09); background: #fff; color: rgba(17, 24, 39, 0.92); border-radius: 24rpx; min-height: 96rpx; padding: 16rpx 20rpx; font-size: 30rpx; font-weight: 500; display: flex; align-items: center; justify-content: center; gap: 10rpx; }
+.issue-opt.selected { border-color: #293b63; background: #f0f3f9; color: #293b63; font-weight: 600; }
+.voice-card { padding: 22rpx 28rpx; min-height: 104rpx; margin-bottom: 16rpx; }
+.ticket-history { min-height: 0; margin-top: 12rpx; margin-bottom: 16rpx; }
+.ticket-hist-card { margin-bottom: 12rpx; }
