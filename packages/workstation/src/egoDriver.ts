@@ -584,7 +584,7 @@ const egoSessionExecutionQueues = new Map<string, Promise<unknown>>();
 
 function runEgoNodeScript<T>(
   buildScript: (outFile: string) => string,
-  opts: { egoBin: string; timeoutMs?: number; sessionId?: string },
+  opts: { egoBin: string; timeoutMs?: number; sessionId?: string; beforeInvoke?: () => Promise<void> },
 ): Promise<T> {
   const timeoutMs = Math.max(1000, Math.min(600_000, opts.timeoutMs ?? 90_000));
   const invoke = (useSession: boolean): { promise: Promise<T>; waitForExit: Promise<void> } => {
@@ -690,13 +690,18 @@ function runEgoNodeScript<T>(
     return { promise, waitForExit };
   };
 
-  if (!opts.sessionId) return invoke(false).promise;
+  if (!opts.sessionId) {
+    return Promise.resolve()
+      .then(() => opts.beforeInvoke?.())
+      .then(() => invoke(false).promise);
+  }
   const queueKey = opts.sessionId;
   const prev = egoSessionExecutionQueues.get(queueKey) ?? Promise.resolve();
   let activeExitWait: Promise<void> = Promise.resolve();
   const runSerialized = prev
     .catch(() => {})
-    .then(() => {
+    .then(async () => {
+      await opts.beforeInvoke?.();
       const first = invoke(true);
       activeExitWait = first.waitForExit;
       return first.promise.catch((err) => {
@@ -896,6 +901,7 @@ export function resolveAllowedDoudianOrigin(raw?: string): string {
 
 interface TransportForensicsPayload {
   flightLog?: Array<Record<string, unknown>>;
+  rateDelta?: { timestamps?: number[]; heavyTimestamps?: number[] };
   triggerPath?: string;
   pageUrl?: string;
   verifyType?: string;
@@ -910,18 +916,12 @@ function resolveInPageRateBudget(explicit?: Partial<OutboundRateBudgetConfig>): 
   const env10 = parseEnvPos(process.env.WXTZ_OUTBOUND_MAX_PER_10S);
   const env60 = parseEnvPos(process.env.WXTZ_OUTBOUND_MAX_PER_60S);
   const envHeavy = parseEnvPos(process.env.WXTZ_OUTBOUND_MAX_HEAVY_60S);
-  const simRelaxed =
-    process.env.WXTZ_SIM_ONLY === "1" &&
-    !explicit &&
-    env10 === undefined &&
-    env60 === undefined &&
-    envHeavy === undefined;
 
   return {
-    maxPer10s: explicit?.maxPer10s ?? env10 ?? (simRelaxed ? 600 : DEFAULT_OUTBOUND_RATE_BUDGET.maxPer10s),
-    maxPer60s: explicit?.maxPer60s ?? env60 ?? (simRelaxed ? 3000 : DEFAULT_OUTBOUND_RATE_BUDGET.maxPer60s),
+    maxPer10s: explicit?.maxPer10s ?? env10 ?? DEFAULT_OUTBOUND_RATE_BUDGET.maxPer10s,
+    maxPer60s: explicit?.maxPer60s ?? env60 ?? DEFAULT_OUTBOUND_RATE_BUDGET.maxPer60s,
     maxHeavyGoodsPer60s:
-      explicit?.maxHeavyGoodsPer60s ?? envHeavy ?? (simRelaxed ? 300 : DEFAULT_OUTBOUND_RATE_BUDGET.maxHeavyGoodsPer60s),
+      explicit?.maxHeavyGoodsPer60s ?? envHeavy ?? DEFAULT_OUTBOUND_RATE_BUDGET.maxHeavyGoodsPer60s,
     ...(explicit?.heavyPathPrefixes ? { heavyPathPrefixes: explicit.heavyPathPrefixes } : {}),
   };
 }
@@ -934,6 +934,7 @@ function buildForensicsDrainAndScreenshotSnippet(
   return `
 const _wxtzForensics = await (async () => {
   let flightLog = [];
+  let rateDelta = { timestamps: [], heavyTimestamps: [] };
   let pageUrl = "";
   let triggerPath = "";
   let verifyType = "";
@@ -941,6 +942,11 @@ const _wxtzForensics = await (async () => {
   try {
     const drained = await page.evaluate(() => {
       const log = Array.isArray(window.__wxtzFlightLog) ? window.__wxtzFlightLog.slice(-60) : [];
+      const deltaObj = window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object" ? window.__wxtzRateLimiterDelta : null;
+      const delta = {
+        timestamps: Array.isArray(deltaObj?.timestamps) ? deltaObj.timestamps.slice(-60) : [],
+        heavyTimestamps: Array.isArray(deltaObj?.heavyTimestamps) ? deltaObj.heavyTimestamps.slice(-60) : [],
+      };
       let lastRisk = null;
       for (let i = log.length - 1; i >= 0; i--) {
         if (log[i] && (log[i].riskKind === "captcha" || log[i].riskKind === "auth_expired")) {
@@ -950,6 +956,7 @@ const _wxtzForensics = await (async () => {
       }
       return {
         flightLog: log,
+        rateDelta: delta,
         pageUrl: String(location.href || ""),
         triggerPath: lastRisk?.path ? String(lastRisk.path) : "",
         verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
@@ -957,6 +964,7 @@ const _wxtzForensics = await (async () => {
     });
     if (drained && typeof drained === "object") {
       if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
+      if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
       if (typeof drained.pageUrl === "string") pageUrl = drained.pageUrl;
       if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
       if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
@@ -978,6 +986,7 @@ const _wxtzForensics = await (async () => {
   }
   return {
     flightLog,
+    rateDelta,
     ...(pageUrl ? { pageUrl } : {}),
     ...(triggerPath ? { triggerPath } : {}),
     ...(verifyType ? { verifyType } : {}),
@@ -1058,19 +1067,60 @@ export function createEgoCliTransport(opts: {
     }
     return raw;
   };
+  let activeCallSeedState: { timestamps: number[]; heavyTimestamps: number[] } = { timestamps: [], heavyTimestamps: [] };
+  const getSeededInPageRateOpts = (): InPageRiskFetchOptions => ({
+    ...inPageRateOpts,
+    initialTimestamps: activeCallSeedState.timestamps,
+    initialHeavyTimestamps: activeCallSeedState.heavyTimestamps,
+  });
+
   const runTransportScript = <T>(
     buildScript: (outFile: string) => string,
-    scriptOpts: { egoBin: string; timeoutMs?: number; sessionId?: string },
-  ): Promise<T> =>
-    runEgoNodeScript<T>(
+    scriptOpts: {
+      egoBin: string;
+      timeoutMs?: number;
+      sessionId?: string;
+      beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void>;
+    },
+  ): Promise<T> => {
+    let callToken: { tokenTs?: number; heavy?: boolean } | undefined;
+    return runEgoNodeScript<T>(
       (outFile) => {
         const raw = buildScript(outFile);
         return doudianOrigin === DEFAULT_DOUDIAN_ORIGIN
           ? raw
           : raw.replaceAll(DEFAULT_DOUDIAN_ORIGIN, doudianOrigin);
       },
-      scriptOpts,
-    );
+      {
+        egoBin: scriptOpts.egoBin,
+        timeoutMs: scriptOpts.timeoutMs,
+        sessionId: scriptOpts.sessionId,
+        beforeInvoke: async () => {
+          const acquired = await scriptOpts.beforeInvoke?.();
+          callToken = acquired && typeof acquired === "object" ? acquired : undefined;
+          const postWaitState = nodeLimiter.exportState();
+          if (callToken?.tokenTs !== undefined) {
+            const tsIdx = postWaitState.timestamps.lastIndexOf(callToken.tokenTs);
+            if (tsIdx >= 0) postWaitState.timestamps.splice(tsIdx, 1);
+            if (callToken.heavy) {
+              const hIdx = postWaitState.heavyTimestamps.lastIndexOf(callToken.tokenTs);
+              if (hIdx >= 0) postWaitState.heavyTimestamps.splice(hIdx, 1);
+            }
+          }
+          activeCallSeedState = postWaitState;
+        },
+      },
+    ).then((res) => {
+      const meta =
+        res && typeof res === "object" && "_forensics" in res
+          ? (res as { _forensics?: TransportForensicsPayload })._forensics
+          : undefined;
+      if (meta?.rateDelta) {
+        nodeLimiter.reconcileInPageDelta(callToken, meta.rateDelta);
+      }
+      return res;
+    });
+  };
   const finishSnippet = persistent
     ? `/* persistent session keeps tab warm */`
     : opts.keepSpaceOpen
@@ -1197,7 +1247,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ok: true }), "utf8
           ? Math.floor(applyTimeStartSec)
           : 0;
         const runOnce = async () => {
-        await nodeLimiter.acquire(pageUrl);
         const raw = await runTransportScript<PassiveCaptureResult & { _forensics?: TransportForensicsPayload }>(
           (outFile) => `
 const fs = await import("node:fs");
@@ -1265,7 +1314,7 @@ if (DIRECT_FETCH_KIND) {
       };
     } else {
       directCaptured = await page.evaluate(async ({ kind, maxPages, stopBeforeSec, minPagesWatermark, paginate, pkgState, searchIds, applyStartSec }) => {
-        ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+        ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
         ${buildInPageMetaParserSnippet()}
         const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
         const nowSec = Math.floor(Date.now() / 1000);
@@ -1975,7 +2024,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
 }), "utf8");
 }
 `,
-        { egoBin, timeoutMs: Math.max(75_000, clampedMaxPages * 5000), sessionId },
+        { egoBin, timeoutMs: Math.max(75_000, clampedMaxPages * 5000), sessionId, beforeInvoke: () => nodeLimiter.acquire(pageUrl) },
       );
       return ingestTransportForensics(
         `capturePassiveJson:${directFetchKind ?? "passive"}`,
@@ -1994,7 +2043,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
     },
 
     async runDeltaProbe(): Promise<DoudianDeltaProbeSnapshot> {
-      await nodeLimiter.acquire("/api/order/tabcnt");
       const startedAt = Date.now();
       const raw = await runTransportScript<DoudianDeltaProbeSnapshot & { _forensics?: TransportForensicsPayload }>(
         (outFile) => `
@@ -2026,7 +2074,7 @@ if (authBlockedBeforeProbe) {
   }), "utf8");
 } else {
 const res = await page.evaluate(async ({ exceptionSubTypes }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const nowSec = Math.floor(Date.now() / 1000);
   const start14d = nowSec - 14 * 86400;
   // Batch 1 (2 lightweight count endpoints)
@@ -2172,7 +2220,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
 }), "utf8");
 }
 `,
-        { egoBin, timeoutMs: 25_000, sessionId },
+        { egoBin, timeoutMs: 25_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/api/order/tabcnt") },
       );
       const clean = ingestTransportForensics(
         "runDeltaProbe",
@@ -2183,7 +2231,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
     },
 
     async captureMultiplexedSweep({ lookbackDays = 14, parcelSignedLookbackDays = 14 } = {}) {
-      await nodeLimiter.acquire("/api/order/searchlist");
       const clampedLookback = Math.max(1, Math.min(29, Math.floor(lookbackDays)));
       const clampedSignedLookback = Math.max(0, Math.min(29, Math.floor(parcelSignedLookbackDays)));
       const raw = await runTransportScript<{
@@ -2237,7 +2284,7 @@ if (authBlockedBeforeSweep) {
   }), "utf8");
 } else {
 const sweep = await page.evaluate(async ({ lookbackDays, signedLookbackDays }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   ${buildInPageMetaParserSnippet()}
   const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
   const nowSec = Math.floor(Date.now() / 1000);
@@ -2505,7 +2552,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
 }), "utf8");
 }
 `,
-        { egoBin, timeoutMs: 60_000, sessionId },
+        { egoBin, timeoutMs: 60_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/api/order/searchlist") },
       );
       return ingestTransportForensics(
         "captureMultiplexedSweep",
@@ -2530,7 +2577,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
           stopReason: "completed",
         };
       }
-      await nodeLimiter.acquire("/after_sale/pc/list");
       const raw = await runTransportScript<PassiveCaptureResult & { _forensics?: TransportForensicsPayload }>(
         (outFile) => `
 const fs = await import("node:fs");
@@ -2542,7 +2588,7 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
   await page.goto(PAGE_URL, { timeout: 35000 });
 }
 const res = await page.evaluate(async ({ ids, pageUrl }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   ${buildInPageMetaParserSnippet()}
   const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
   const responses = [];
@@ -2622,7 +2668,7 @@ ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, "Boolean(res?.captchaDet
 ${finishSnippet}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics: _wxtzForensics }), "utf8");
 `,
-        { egoBin, timeoutMs: 45_000, sessionId },
+        { egoBin, timeoutMs: 45_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/after_sale/pc/list") },
       );
       return ingestTransportForensics(
         "queryAftersalesByOrderIds",
@@ -2636,7 +2682,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics
       if (!cleanId) {
         return { ok: false, productId: cleanId, error: "productId 不能为空" };
       }
-      await nodeLimiter.acquire("/product/tproduct/previewOnline");
       const raw = await runTransportScript<{
         ok: boolean;
         productId: string;
@@ -2655,7 +2700,7 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
   await page.goto("https://fxg.jinritemai.com/ffa/g/list", { timeout: 35000 });
 }
 const res = await page.evaluate(async ({ productId }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const url = "/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods";
   const r = await safeFetchJson(url, { credentials: "include" });
   if (r.captchaDetected || r.authRedirected) {
@@ -2680,7 +2725,7 @@ ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, "Boolean(res?.captchaDet
 ${finishSnippet}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics: _wxtzForensics }), "utf8");
 `,
-        { egoBin, timeoutMs: 30_000, sessionId },
+        { egoBin, timeoutMs: 30_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/product/tproduct/previewOnline") },
       );
       return ingestTransportForensics(
         "fetchProductSkuPreview",
@@ -2718,7 +2763,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics
         };
       }
 
-      await nodeLimiter.acquire("/product/tproduct/updateStock");
       const raw = await runTransportScript<StockDrawerExecutionResult & { _forensics?: TransportForensicsPayload }>(
         (outFile) => `
 const fs = await import("node:fs");
@@ -2738,7 +2782,7 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
   await page.goto("https://fxg.jinritemai.com/ffa/g/list", { timeout: 35000 });
 }
 const res = await page.evaluate(async (p) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
   const parseSpecIds = (raw) => {
     const s = String(raw || "").trim();
@@ -2897,7 +2941,7 @@ ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, "Boolean(res?.error && /
 ${finishSnippet}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics: _wxtzForensics }), "utf8");
 `,
-        { egoBin, timeoutMs: 65_000, sessionId },
+        { egoBin, timeoutMs: 65_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/product/tproduct/updateStock") },
       );
       return ingestTransportForensics(
         "executeDirectStockUpdate",
@@ -2931,7 +2975,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(out), "utf8");
     },
 
     async triggerExportReport({ reportKind, startSec, endSec, saveDir }): Promise<DoudianExportTriggerResult> {
-      await nodeLimiter.acquire("/api/order/export");
       const rawWithForensics = await runTransportScript<
         DoudianExportTriggerResult & { fileBase64?: string; _forensics?: TransportForensicsPayload }
       >(
@@ -2942,12 +2985,12 @@ let curHref = await page.evaluate(() => location.href).catch(() => "");
 if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|passport/i.test(curHref)) {
   await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 35000 });
 }
-const res = await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, inPageRateOpts })});
+const res = await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, inPageRateOpts: getSeededInPageRateOpts() })});
 ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, 'Boolean(res?.status === "needs_human_verify" && res?.verifyType !== "auth_expired")')}
 ${finishSnippet}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics: _wxtzForensics }), "utf8");
 `,
-        { egoBin, timeoutMs: 110_000, sessionId },
+        { egoBin, timeoutMs: 110_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/api/order/export") },
       );
 
       const raw = ingestTransportForensics(
@@ -2988,7 +3031,6 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...res, _forensics
 
     async executeCloneListing({ cloneUrl, spec, locators, screenshotPath, verifySelectorOnly }) {
       checkWriteAllowed("product_clone");
-      await nodeLimiter.acquire("/product/tproduct/create");
       return runTransportScript<CloneListingExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
@@ -3292,13 +3334,12 @@ if (!preSubmitTitleOk || !preSubmitSkusOk) {
 }
 }
 `,
-        { egoBin, timeoutMs: 110_000, sessionId },
+        { egoBin, timeoutMs: 110_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/product/tproduct/create") },
       );
     },
 
     async executeStockDrawerUpdate({ skuCode, productId, targetStock, locators }) {
       checkWriteAllowed("stock_update");
-      await nodeLimiter.acquire("/product/tproduct/updateStock");
       return runTransportScript<StockDrawerExecutionResult>(
         (outFile) => `
 const fs = await import("node:fs");
@@ -3468,7 +3509,7 @@ if (!opened.clicked) {
   }), "utf8");
 }
 `,
-        { egoBin, timeoutMs: 75_000, sessionId },
+        { egoBin, timeoutMs: 75_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/product/tproduct/updateStock") },
       );
     },
 
@@ -3476,11 +3517,10 @@ if (!opened.clicked) {
       if (input.mode !== "assist_fill" && !input.dryRunReset) {
         checkWriteAllowed("dispatch_submit");
       }
-      await nodeLimiter.acquire(
+      const onlinePostRatePath =
         input.mode === "assist_fill" || input.dryRunReset
           ? "/api/order/searchlist"
-          : "/api/order/create_online_send_track_nos_and_deliver_goods",
-      );
+          : "/api/order/create_online_send_track_nos_and_deliver_goods";
       // Track A (Direct RPC): When full_auto && preferDirectRpc !== false && !dryRunReset, run same-origin in-page RPC
       // with true 500ms dual live backend snapshots + Node canonical 5-lock verification + atomic batch booking + searchPackageList readback.
       if (input.mode === "full_auto" && input.preferDirectRpc !== false && !input.dryRunReset) {
@@ -3514,7 +3554,7 @@ if (!curHref || !curHref.includes("/logistics/online-post") || /\\/login|passpor
 }
 
 const rpcPrep = await page.evaluate(async ({ inp }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
   const steps = [];
   const targetIds = (inp.targetOrderIds || []).map((s) => String(s).trim()).filter(Boolean);
@@ -4131,7 +4171,7 @@ const rpcPrep = await page.evaluate(async ({ inp }) => {
 ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, "Boolean(rpcPrep?.captchaDetected)")}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...rpcPrep, _forensics: _wxtzForensics }), "utf8");
 `,
-          { egoBin, timeoutMs: 45_000, sessionId },
+          { egoBin, timeoutMs: 45_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(onlinePostRatePath) },
         );
         const rpcPhase1 = ingestTransportForensics(
           "executeOnlinePostGroup:rpcPhase1",
@@ -4194,7 +4234,7 @@ ${buildOpenSpaceSnippet(spaceName, persistent)}
 const BOOKING = ${JSON.stringify(rpcPhase1.bookingPayload)};
 const TARGET_IDS = ${JSON.stringify(input.targetOrderIds)};
 const out = await page.evaluate(async ({ booking, targetIds }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const localSteps = [];
   const trackNos = new Set();
   const waybillByOrderId = new Map();
@@ -4433,7 +4473,7 @@ ${buildForensicsDrainAndScreenshotSnippet(incidentsDir, "Boolean(out?.error && /
 ${finishSnippet}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ ...out, _forensics: _wxtzForensics }), "utf8");
 `,
-          { egoBin, timeoutMs: 45_000, sessionId },
+          { egoBin, timeoutMs: 45_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(onlinePostRatePath) },
         );
         const rpcPhase3 = ingestTransportForensics(
           "executeOnlinePostGroup:rpcPhase3",
@@ -5129,7 +5169,7 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
 }, { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [] });
 
 const queryLiveBackendSnapshot = () => page.evaluate(async ({ targetIds }) => {
-  ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   if (!/^https?:$/.test(String(location.protocol || ""))) return { supported: false };
   const cleanTargets = (targetIds || []).map((s) => String(s).trim()).filter(Boolean);
   if (cleanTargets.length === 0) return { supported: false };
@@ -5277,7 +5317,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   _forensics: _wxtzForensics,
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 75_000, sessionId },
+        { egoBin, timeoutMs: 75_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(onlinePostRatePath) },
       );
 
       const phase1 = ingestTransportForensics(
@@ -5557,7 +5597,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   _forensics: _wxtzForensics,
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 75_000, sessionId },
+        { egoBin, timeoutMs: 75_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(onlinePostRatePath) },
       );
 
       const phase3 = ingestTransportForensics(
@@ -5686,7 +5726,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   ...(!res.ok ? { error: "新建地址弹窗字段预填或读回校验未通过（售后备注必须为空）" } : {}),
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 75_000, sessionId },
+        { egoBin, timeoutMs: 75_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(locators.pageUrl || "/ffa/morder/logistics/address") },
       );
     },
 
@@ -5757,13 +5797,12 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({
   visibleRowCount: probe.visibleRowCount,
 }), "utf8");
 `,
-        { egoBin, timeoutMs: 45_000, sessionId },
+        { egoBin, timeoutMs: 45_000, sessionId, beforeInvoke: () => nodeLimiter.acquire(pageUrl) },
       );
     },
 
     async cancelOnlinePostPickup({ externalOrderId, trackingNo, locators }) {
       checkWriteAllowed("cancel_pickup");
-      await nodeLimiter.acquire("/api/order/cancel_online_send_track_nos");
       const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post";
       const raw = await runTransportScript<CancelPickupExecutionResult & { _forensics?: TransportForensicsPayload }>(
         (outFile) => `
@@ -5785,7 +5824,7 @@ if (/login|passport|account\\.jinritemai/i.test(finalUrl)) {
 } else {
   // Primary Track: Same-origin RPC (searchPackageList -> cancel_online_send_track_nos -> verify success_list + readback)
   const rpcCancel = await page.evaluate(async ({ oid, track }) => {
-    ${buildInPageRiskFetchSnippet(inPageRateOpts)}
+    ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
     const PICKED_UP_STATUSES = new Set(["collected", "on_the_way", "delivering", "wait_pick", "signed", "returned"]);
     const CANCELLED_STATUSES = new Set(["shop_canceled", "logistics_canceled"]);
     const queryTerm = [oid, track].filter(Boolean).join(",");
@@ -6100,7 +6139,7 @@ if (/login|passport|account\\.jinritemai/i.test(finalUrl)) {
   }
 }
 `,
-        { egoBin, timeoutMs: 45_000, sessionId },
+        { egoBin, timeoutMs: 45_000, sessionId, beforeInvoke: () => nodeLimiter.acquire("/api/order/cancel_online_send_track_nos") },
       );
       return ingestTransportForensics(
         "cancelOnlinePostPickup",

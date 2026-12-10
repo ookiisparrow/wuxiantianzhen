@@ -151,6 +151,8 @@ export interface InPageRiskFetchOptions {
   maxPer60s?: number;
   maxHeavyGoodsPer60s?: number;
   heavyPathPrefixes?: readonly string[];
+  initialTimestamps?: readonly number[];
+  initialHeavyTimestamps?: readonly number[];
 }
 
 const DEFAULT_IN_PAGE_HEAVY_PREFIXES = [
@@ -187,6 +189,12 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
       ? Math.floor(opts.maxHeavyGoodsPer60s)
       : 4;
   const heavyPrefixes = opts.heavyPathPrefixes ?? DEFAULT_IN_PAGE_HEAVY_PREFIXES;
+  const initialTimestamps = Array.isArray(opts.initialTimestamps)
+    ? opts.initialTimestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0)
+    : [];
+  const initialHeavyTimestamps = Array.isArray(opts.initialHeavyTimestamps)
+    ? opts.initialHeavyTimestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0)
+    : [];
 
   return `
 const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter']";
@@ -199,12 +207,27 @@ const WXTZ_RATE_CFG = {
   maxHeavyGoodsPer60s: ${maxHeavyGoodsPer60s},
   heavyPathPrefixes: ${JSON.stringify([...heavyPrefixes])},
 };
+const WXTZ_RATE_SEED = {
+  timestamps: ${JSON.stringify(initialTimestamps)},
+  heavyTimestamps: ${JSON.stringify(initialHeavyTimestamps)},
+};
+const WXTZ_RATE_STORAGE_KEY = "__wxtz_rate_limiter_v1";
+const _wxtzCallRateDelta = { timestamps: [], heavyTimestamps: [] };
+window.__wxtzRateLimiterDelta = _wxtzCallRateDelta;
 const SENSITIVE_QUERY_KEY_SET = new Set([
   "__token", "mstoken", "verifyfp", "fp", "cookie", "token", "authorization",
-  "passcode", "phone", "mobile", "address", "receiver", "secret", "a_bogus",
+  "passcode", "phone", "mobile", "tel", "post_tel", "address", "receiver", "secret", "a_bogus",
   "x-bogus", "x_bogus", "access_token", "refresh_token", "admintoken",
-  "search_receiver", "receiver_address",
+  "search_receiver", "receiver_address", "_signature", "signature", "sessionid",
+  "session_id", "sid_tt", "sid_guard", "uid_tt", "ttwid", "csrftoken", "csrf_token",
+  "passport_csrf_token", "x-secsdk-csrf-token",
 ]);
+
+function redactInPageValue(v) {
+  return String(v || "")
+    .replace(/\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]{4,})?\\b/g, "[REDACTED_JWT]")
+    .replace(/(?<!\\d)((?:\\+?86[\\s-]?)?)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)/g, "$1$2****$3");
+}
 
 function sanitizeFlightUrl(rawUrl) {
   const raw = String(rawUrl || "").trim();
@@ -214,23 +237,29 @@ function sanitizeFlightUrl(rawUrl) {
       ? location.origin
       : "https://fxg.jinritemai.com";
     const u = new URL(raw, base);
+    const cleanPathname = u.pathname
+      .split("/")
+      .map((seg) => {
+        if (!seg) return seg;
+        try { return redactInPageValue(decodeURIComponent(seg)); } catch { return redactInPageValue(seg); }
+      })
+      .join("/");
     const kept = [];
     for (const [k, v] of u.searchParams.entries()) {
       const lk = String(k || "").trim().toLowerCase();
       if (
         SENSITIVE_QUERY_KEY_SET.has(lk) ||
-        /(?:^|_|-)(?:token|secret|cookie|passcode|phone|mobile|address|receiver|bogus|verifyfp|authorization)(?:$|_|-)/.test(lk)
+        /(?:token|secret|cookie|csrf|signature|session_?id|sid_tt|bogus|verifyfp|authorization)/.test(lk) ||
+        /(?:^|_|-)(?:passcode|phone|mobile|tel|address|receiver)(?:$|_|-)/.test(lk)
       ) {
         continue;
       }
-      const cleanV = String(v || "")
-        .replace(/\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]{4,})?\\b/g, "[REDACTED_JWT]")
-        .replace(/(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)/g, "$1****$2");
+      const cleanV = redactInPageValue(v);
       kept.push(encodeURIComponent(k) + "=" + encodeURIComponent(cleanV));
     }
-    return kept.length > 0 ? u.pathname + "?" + kept.join("&") : u.pathname;
+    return kept.length > 0 ? cleanPathname + "?" + kept.join("&") : cleanPathname;
   } catch {
-    return raw.split("?", 1)[0] || "";
+    return redactInPageValue(raw.split("?", 1)[0] || "");
   }
 }
 
@@ -264,12 +293,66 @@ function pushWxtzFlightRecord(rec) {
   } catch {}
 }
 
-function getWxtzRateLimiterState() {
-  if (!window.__wxtzRateLimiter || typeof window.__wxtzRateLimiter !== "object") {
-    window.__wxtzRateLimiter = { timestamps: [], heavyTimestamps: [] };
+function readStoredRateLimiterState(now) {
+  try {
+    const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(WXTZ_RATE_STORAGE_KEY) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const ts = Array.isArray(parsed.timestamps)
+      ? parsed.timestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > now - 60000 && t <= now)
+      : [];
+    const hts = Array.isArray(parsed.heavyTimestamps)
+      ? parsed.heavyTimestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > now - 60000 && t <= now)
+      : [];
+    return { timestamps: ts, heavyTimestamps: hts };
+  } catch {
+    return null;
   }
-  if (!Array.isArray(window.__wxtzRateLimiter.timestamps)) window.__wxtzRateLimiter.timestamps = [];
-  if (!Array.isArray(window.__wxtzRateLimiter.heavyTimestamps)) window.__wxtzRateLimiter.heavyTimestamps = [];
+}
+
+function persistRateLimiterState(st) {
+  try {
+    if (typeof localStorage !== "undefined" && localStorage) {
+      localStorage.setItem(
+        WXTZ_RATE_STORAGE_KEY,
+        JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps }),
+      );
+    }
+  } catch {}
+}
+
+function getWxtzRateLimiterState() {
+  const now = Date.now();
+  const seedTs = Array.isArray(WXTZ_RATE_SEED.timestamps)
+    ? WXTZ_RATE_SEED.timestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > now - 60000 && t <= now)
+    : [];
+  const seedHts = Array.isArray(WXTZ_RATE_SEED.heavyTimestamps)
+    ? WXTZ_RATE_SEED.heavyTimestamps.filter((t) => typeof t === "number" && Number.isFinite(t) && t > now - 60000 && t <= now)
+    : [];
+  if (!window.__wxtzRateLimiter || typeof window.__wxtzRateLimiter !== "object") {
+    const stored = readStoredRateLimiterState(now);
+    const baseTs = stored && stored.timestamps.length > seedTs.length ? stored.timestamps : seedTs;
+    const baseHts = stored && stored.heavyTimestamps.length > seedHts.length ? stored.heavyTimestamps : seedHts;
+    const maxSeed = baseTs.reduce((m, t) => (t > m ? t : m), 0);
+    window.__wxtzRateLimiter = { timestamps: [...baseTs], heavyTimestamps: [...baseHts], syncedMaxTs: maxSeed };
+  } else {
+    if (!Array.isArray(window.__wxtzRateLimiter.timestamps)) window.__wxtzRateLimiter.timestamps = [];
+    if (!Array.isArray(window.__wxtzRateLimiter.heavyTimestamps)) window.__wxtzRateLimiter.heavyTimestamps = [];
+    const prevSynced = typeof window.__wxtzRateLimiter.syncedMaxTs === "number" ? window.__wxtzRateLimiter.syncedMaxTs : 0;
+    const newerTs = seedTs.filter((t) => t > prevSynced);
+    const newerHts = seedHts.filter((t) => t > prevSynced);
+    if (newerTs.length > 0) {
+      window.__wxtzRateLimiter.timestamps.push(...newerTs);
+      window.__wxtzRateLimiter.timestamps.sort((a, b) => a - b);
+    }
+    if (newerHts.length > 0) {
+      window.__wxtzRateLimiter.heavyTimestamps.push(...newerHts);
+      window.__wxtzRateLimiter.heavyTimestamps.sort((a, b) => a - b);
+    }
+    const maxSeed = seedTs.reduce((m, t) => (t > m ? t : m), prevSynced);
+    window.__wxtzRateLimiter.syncedMaxTs = maxSeed;
+  }
   return window.__wxtzRateLimiter;
 }
 
@@ -300,14 +383,26 @@ async function acquireInPageRateSlot(rawUrl) {
     }
     if (waitMs <= 0) {
       st.timestamps.push(now);
-      if (isHeavy) st.heavyTimestamps.push(now);
+      _wxtzCallRateDelta.timestamps.push(now);
+      if (isHeavy) {
+        st.heavyTimestamps.push(now);
+        _wxtzCallRateDelta.heavyTimestamps.push(now);
+      }
+      st.syncedMaxTs = Math.max(st.syncedMaxTs || 0, now);
+      persistRateLimiterState(st);
       return { abortedByCaptcha: false };
     }
     await new Promise((r) => setTimeout(r, Math.min(waitMs, 250)));
   }
   const now = Date.now();
   st.timestamps.push(now);
-  if (isHeavy) st.heavyTimestamps.push(now);
+  _wxtzCallRateDelta.timestamps.push(now);
+  if (isHeavy) {
+    st.heavyTimestamps.push(now);
+    _wxtzCallRateDelta.heavyTimestamps.push(now);
+  }
+  st.syncedMaxTs = Math.max(st.syncedMaxTs || 0, now);
+  persistRateLimiterState(st);
   return { abortedByCaptcha: false };
 }
 
@@ -691,6 +786,8 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
           if (!window.__wxtzCsrfRefreshInFlight) {
             window.__wxtzCsrfRefreshInFlight = (async () => {
               try {
+                const csrfSlot = await acquireInPageRateSlot("/common/index/index");
+                if (csrfSlot.abortedByCaptcha) return "";
                 const refResp = await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", { credentials: "include" });
                 const refJson = await refResp.json().catch(() => null);
                 const tok = String(refJson?.data?.token || "").trim();

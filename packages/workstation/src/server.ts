@@ -19,7 +19,7 @@ import { WorkstationAutopilotEngine, type WorkstationConfig } from "./autopilotE
 import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
-import { RiskForensicsStore, redactSensitiveText } from "./ego/riskForensics.ts";
+import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { loadWorkstationState, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
 import { WorkstationTaskQueue, type WorkstationTaskKind } from "./taskQueue.ts";
@@ -360,7 +360,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
       forensics,
       incidentsDir: resolvedIncidentsDir,
-      getCloudEndpointUrl: () => engineRef?.getConfig().cloudEndpointUrl || cloudEndpointUrl,
+      getCloudEndpointUrl: () => {
+        const activeRun = engineRef?.getActiveRunCloudEndpointUrl();
+        const current = engineRef?.getConfig().cloudEndpointUrl || cloudEndpointUrl;
+        if (activeRun && isLoopbackHttpUrl(activeRun)) return activeRun;
+        return current;
+      },
     });
   const locators = loadEffectiveLocators(overridePath);
 
@@ -492,9 +497,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       persistNow();
     },
     onIdle: () => {
-      if (taskQueueRef && !engine.getSnapshot().riskPaused) {
+      if (taskQueueRef && !engine.getSnapshot().riskPaused && !engine.isManuallyStopped()) {
         void taskQueueRef.drain().catch(() => {});
       }
+    },
+    onStop: () => {
+      taskQueueRef?.pause("paused_manual");
     },
     onStateChange: (snap) => {
       wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) });
@@ -512,7 +520,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const taskQueue = new WorkstationTaskQueue({
     queuePath: resolvedQueuePath,
     dispatchCheckpointPath: resolvedDispatchWalPath,
-    isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused),
+    isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused) || engine.isManuallyStopped(),
     onChange: () => {
       wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() });
     },
@@ -689,6 +697,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
           body.deviceRefreshToken = deviceRefreshToken;
         }
         const snap = engine.updateConfig(body as Partial<WorkstationConfig>);
+        if (body.autopilotEnabled === true && taskQueue.getSnapshot().breakerState === "paused_manual") {
+          taskQueue.resume();
+        }
         const liveAfter = engine.getConfig();
         const cloudCredsChanged =
           liveAfter.cloudEndpointUrl.trim() !== prevEndpoint || liveAfter.cloudAdminToken.trim() !== prevToken;
@@ -865,6 +876,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
       if (req.method === "POST" && p === "/api/workstation/queue/resume") {
         const body = await readJsonBody(req);
+        engine.clearManualStop();
         const resumed = taskQueue.resume(typeof body.taskId === "string" ? body.taskId : undefined);
         const drainSummary = body.awaitDrain === true ? await taskQueue.drain() : undefined;
         if (body.awaitDrain !== true) void taskQueue.drain().catch(() => {});
@@ -961,6 +973,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       sendJson(res, 404, { ok: false, message: `Unknown workstation route ${req.method} ${p}` });
     })().catch((err: unknown) => {
       const rawMsg = err instanceof Error ? err.message : String(err);
+      if (rawMsg.startsWith("RISK_PAUSED:")) {
+        return sendJson(res, 409, { ok: false, code: "RISK_PAUSED", message: redactSensitiveText(rawMsg) });
+      }
       sendJson(res, 500, { ok: false, message: redactSensitiveText(rawMsg) });
     });
   });

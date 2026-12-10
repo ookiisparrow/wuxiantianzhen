@@ -206,9 +206,26 @@ export function buildExportTriggerScriptSnippet(params: {
 
   async function safeFetchBinary(urlString, init = {}, timeoutMs = 25000) {
     const reqUrl = String(urlString || "");
+    const safeReqPath = sanitizeFlightUrl(reqUrl);
     if (isVerifyCenterActive()) {
       return { ok: false, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证" };
     }
+    const rateSlot = await acquireInPageRateSlot(reqUrl);
+    if (rateSlot.abortedByCaptcha) {
+      return { ok: false, status: "needs_human_verify", verifyType: "captcha", reason: "下载等待限流期间触发抖店安全验证" };
+    }
+    const reqStartedAt = Date.now();
+    const recordBinaryFlight = (httpStatus, riskKind, verifyType) => {
+      pushWxtzFlightRecord({
+        ts: Date.now(),
+        method: String((init && typeof init === "object" && init.method) || "GET").toUpperCase(),
+        path: safeReqPath,
+        status: Number(httpStatus || 0),
+        durationMs: Math.max(0, Date.now() - reqStartedAt),
+        riskKind,
+        ...(verifyType ? { verifyType } : {}),
+      });
+    };
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     let settled = false;
     let timer = null;
@@ -246,15 +263,19 @@ export function buildExportTriggerScriptSnippet(params: {
         stopTimer();
         const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters");
         if (vh) {
+          recordBinaryFlight(resp.status, "captcha", "bdturing_header");
           return { ok: false, status: "needs_human_verify", verifyType: "bdturing_header", reason: "下载响应触发风控验证" };
         }
         if (resp.status === 401 || (resp.redirected && /\\/login|passport/i.test(String(resp.url || "")))) {
+          recordBinaryFlight(resp.status, "auth_expired", "auth_expired");
           return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效" };
         }
         if (resp.status === 403 || resp.status === 429) {
+          recordBinaryFlight(resp.status, "captcha", resp.status === 429 ? "rate_limit" : "block");
           return { ok: false, status: "needs_human_verify", verifyType: resp.status === 429 ? "rate_limit" : "block", reason: "下载返回 HTTP " + resp.status };
         }
         if (resp.status !== 200) {
+          recordBinaryFlight(resp.status, "ok");
           return { ok: false, status: "failed", reason: "下载文件返回 HTTP " + resp.status };
         }
         const ct = String(resp.headers.get("content-type") || "").toLowerCase();
@@ -265,10 +286,15 @@ export function buildExportTriggerScriptSnippet(params: {
           try {
             const parsed = JSON.parse(text);
             const g = checkExportGate({ ok: true, status: 200, body: parsed, captchaDetected: false, authRedirected: false });
-            if (g.blocked) return { ok: false, status: g.status, verifyType: g.verifyType, reason: g.reason };
+            if (g.blocked) {
+              recordBinaryFlight(resp.status, g.verifyType === "auth_expired" ? "auth_expired" : "captcha", g.verifyType);
+              return { ok: false, status: g.status, verifyType: g.verifyType, reason: g.reason };
+            }
           } catch {}
+          recordBinaryFlight(resp.status, "ok");
           return { ok: false, status: "failed", reason: "下载接口返回 JSON 而非文件内容" };
         }
+        recordBinaryFlight(resp.status, "ok");
         // Detect password-protected ZIP (PK\\x03\\x04 with general-purpose bit 0 encryption flag set)
         if (bytes.length >= 8 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04 && (bytes[6] & 1) === 1) {
           return { ok: false, status: "needs_human_verify", verifyType: "password_zip", reason: "导出压缩包已加密，需人工获取解压密码" };

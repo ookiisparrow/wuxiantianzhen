@@ -94,8 +94,6 @@ export interface TransientRiskContext {
   ts: number;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-
 const SENSITIVE_QUERY_KEYS = new Set([
   "__token",
   "mstoken",
@@ -107,6 +105,8 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "passcode",
   "phone",
   "mobile",
+  "tel",
+  "post_tel",
   "address",
   "receiver",
   "secret",
@@ -118,19 +118,71 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "admintoken",
   "search_receiver",
   "receiver_address",
+  "_signature",
+  "signature",
+  "sessionid",
+  "session_id",
+  "sid_tt",
+  "sid_guard",
+  "uid_tt",
+  "ttwid",
+  "csrftoken",
+  "csrf_token",
+  "passport_csrf_token",
+  "x-secsdk-csrf-token",
 ]);
 
 const SENSITIVE_CONFIG_KEY_RE =
-  /token|secret|password|passcode|cookie|authorization|apikey|api_key/i;
+  /token|secret|password|passcode|cookie|authorization|apikey|api_key|session_?id|sid_tt|signature|csrf/i;
 
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
-const MOBILE_RE = /(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g;
+const MOBILE_RE = /(?<!\d)((?:\+?86[\s-]?)?)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g;
+const COOKIE_HEADER_RE =
+  /(^|[\s,;])((?:set-)?cookie\s*[:=]\s*)([^;\r\n]+(?:\s*;\s*[^=\s;\r\n]+=[^;\s\r\n]*)*)/gi;
 const KV_SECRET_RE =
-  /((?:__token|\b(?:token|msToken|verifyFp|a_bogus|x-bogus|x_bogus|cookie|authorization|access_token|refresh_token|cloudAdminToken|deviceRefreshToken|workstationToken|passcode|password|secret|api_key|apiKey))\s*[:=]\s*["']?)([^&\s"',;}{]+)/gi;
+  /((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\s*[:=]\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\s"',;}{])+)/gi;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidIpv4Octets(a: string, b: string, c: string): boolean {
+  const n1 = Number(a);
+  const n2 = Number(b);
+  const n3 = Number(c);
+  return n1 >= 0 && n1 <= 255 && n2 >= 0 && n2 <= 255 && n3 >= 0 && n3 <= 255;
+}
+
+function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
+  const normalized = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!normalized) return false;
+  const bare = normalized.startsWith("[") && normalized.endsWith("]") ? normalized.slice(1, -1) : normalized;
+  if (
+    bare === "localhost" ||
+    bare.endsWith(".localhost") ||
+    bare === "0.0.0.0" ||
+    bare === "::1" ||
+    bare === "::" ||
+    bare === "0:0:0:0:0:0:0:1" ||
+    bare === "0:0:0:0:0:0:0:0" ||
+    bare === "::ffff:0.0.0.0" ||
+    bare === "::ffff:0:0"
+  ) {
+    return true;
+  }
+  const v4Loopback = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v4Loopback && isValidIpv4Octets(v4Loopback[1]!, v4Loopback[2]!, v4Loopback[3]!)) {
+    return true;
+  }
+  const v6MappedDotted = /^::ffff:127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v6MappedDotted && isValidIpv4Octets(v6MappedDotted[1]!, v6MappedDotted[2]!, v6MappedDotted[3]!)) {
+    return true;
+  }
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bare)) {
+    return true;
+  }
+  return false;
 }
 
 export function isLoopbackHttpUrl(url: string): boolean {
@@ -143,12 +195,12 @@ export function isLoopbackHttpUrl(url: string): boolean {
     return false;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  const host = parsed.hostname.toLowerCase();
-  return LOOPBACK_HOSTS.has(host);
+  return isLoopbackOrUnspecifiedHostname(parsed.hostname);
 }
 
 export function assertLiveDoudianWriteAllowed(input: {
   cloudEndpointUrl: string;
+  sourceCloudEndpointUrl?: string;
   doudianOrigin: string;
   action: DoudianOutboundWriteAction;
   allowOverride?: boolean;
@@ -156,8 +208,10 @@ export function assertLiveDoudianWriteAllowed(input: {
   if (input.allowOverride === true) return;
   if (process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
+  const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
   const origin = String(input.doudianOrigin || "https://fxg.jinritemai.com").trim();
-  if (isLoopbackHttpUrl(cloudUrl) && !isLoopbackHttpUrl(origin)) {
+  const isLocalSourceOrTarget = isLoopbackHttpUrl(cloudUrl) || (Boolean(sourceUrl) && isLoopbackHttpUrl(sourceUrl));
+  if (isLocalSourceOrTarget && !isLoopbackHttpUrl(origin)) {
     throw new Error(
       `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先切回正式库或连接仿真抖店`,
     );
@@ -171,8 +225,9 @@ export function redactSensitiveText(input: string): string {
     raw
       .replace(BEARER_RE, "$1 [REDACTED]")
       .replace(JWT_RE, "[REDACTED_JWT]")
+      .replace(COOKIE_HEADER_RE, "$1$2[REDACTED_COOKIE]")
       .replace(KV_SECRET_RE, "$1[REDACTED]")
-      .replace(MOBILE_RE, "$1****$2"),
+      .replace(MOBILE_RE, "$1$2****$3"),
   );
 }
 
@@ -180,9 +235,10 @@ function isSensitiveQueryKey(key: string): boolean {
   const lower = key.trim().toLowerCase();
   if (!lower) return false;
   if (SENSITIVE_QUERY_KEYS.has(lower)) return true;
-  return /(?:^|_|-)(?:token|secret|cookie|passcode|phone|mobile|address|receiver|bogus|verifyfp|authorization)(?:$|_|-)/.test(
-    lower,
-  );
+  if (/(?:token|secret|cookie|csrf|signature|session_?id|sid_tt|bogus|verifyfp|authorization)/.test(lower)) {
+    return true;
+  }
+  return /(?:^|_|-)(?:passcode|phone|mobile|tel|address|receiver)(?:$|_|-)/.test(lower);
 }
 
 export function sanitizeDoudianUrlPath(rawUrl: string): string {
@@ -190,26 +246,31 @@ export function sanitizeDoudianUrlPath(rawUrl: string): string {
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed, "https://fxg.jinritemai.com");
+    const cleanPathname = parsed.pathname
+      .split("/")
+      .map((seg) => (seg ? redactSensitiveText(decodeURIComponentSafe(seg)) : seg))
+      .join("/");
     const kept: string[] = [];
     for (const [k, v] of parsed.searchParams.entries()) {
       if (isSensitiveQueryKey(k)) continue;
       const cleanVal = redactSensitiveText(v);
       kept.push(`${encodeURIComponent(k)}=${encodeURIComponent(cleanVal)}`);
     }
-    return kept.length > 0 ? `${parsed.pathname}?${kept.join("&")}` : parsed.pathname;
+    return kept.length > 0 ? `${cleanPathname}?${kept.join("&")}` : cleanPathname;
   } catch {
     const [base, query] = trimmed.split("?", 2);
-    if (!query) return redactSensitiveText(base ?? trimmed);
+    const cleanBase = redactSensitiveText(decodeURIComponentSafe(base ?? trimmed));
+    if (!query) return cleanBase;
     const kept = query
       .split("&")
       .map((pair) => {
         const eq = pair.indexOf("=");
         const k = eq >= 0 ? pair.slice(0, eq) : pair;
         if (isSensitiveQueryKey(decodeURIComponentSafe(k))) return null;
-        return redactSensitiveText(pair);
+        return redactSensitiveText(decodeURIComponentSafe(pair));
       })
       .filter((p): p is string => Boolean(p));
-    return kept.length > 0 ? `${redactSensitiveText(base ?? "")}?${kept.join("&")}` : redactSensitiveText(base ?? "");
+    return kept.length > 0 ? `${cleanBase}?${kept.join("&")}` : cleanBase;
   }
 }
 
@@ -301,7 +362,7 @@ export class DoudianOutboundLimiter {
   async acquire(
     rawPath: string,
     opts?: { shouldAbort?: () => boolean },
-  ): Promise<{ waitedMs: number; aborted: boolean }> {
+  ): Promise<{ waitedMs: number; aborted: boolean; tokenTs?: number; heavy?: boolean }> {
     let waitedMs = 0;
     const heavy = isHeavyGoodsDoudianPath(rawPath, this.heavyPathPrefixes);
 
@@ -317,7 +378,7 @@ export class DoudianOutboundLimiter {
         if (heavy) {
           this.heavyTimestamps.push(now);
         }
-        return { waitedMs, aborted: false };
+        return { waitedMs, aborted: false, tokenTs: now, heavy };
       }
 
       const stepMs = opts?.shouldAbort ? Math.min(delay, 250) : delay;
@@ -339,7 +400,43 @@ export class DoudianOutboundLimiter {
     if (heavy) {
       this.heavyTimestamps.push(now);
     }
-    return { waitedMs, aborted: false };
+    return { waitedMs, aborted: false, tokenTs: now, heavy };
+  }
+
+  exportState(nowMs: number = this.nowFn()): { timestamps: number[]; heavyTimestamps: number[] } {
+    this.prune(nowMs);
+    return {
+      timestamps: [...this.timestamps],
+      heavyTimestamps: [...this.heavyTimestamps],
+    };
+  }
+
+  reconcileInPageDelta(
+    placeholder: { tokenTs?: number; heavy?: boolean } | undefined,
+    delta: { timestamps?: readonly number[]; heavyTimestamps?: readonly number[] } | undefined,
+    nowMs: number = this.nowFn(),
+  ): void {
+    const cleanTs = Array.isArray(delta?.timestamps)
+      ? delta.timestamps.filter((t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0)
+      : [];
+    const cleanHeavy = Array.isArray(delta?.heavyTimestamps)
+      ? delta.heavyTimestamps.filter((t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0)
+      : [];
+    if (cleanTs.length === 0 && cleanHeavy.length === 0) return;
+
+    if (placeholder?.tokenTs !== undefined) {
+      const idx = this.timestamps.indexOf(placeholder.tokenTs);
+      if (idx >= 0) this.timestamps.splice(idx, 1);
+      if (placeholder.heavy) {
+        const hIdx = this.heavyTimestamps.indexOf(placeholder.tokenTs);
+        if (hIdx >= 0) this.heavyTimestamps.splice(hIdx, 1);
+      }
+    }
+    for (const t of cleanTs) this.timestamps.push(t);
+    for (const t of cleanHeavy) this.heavyTimestamps.push(t);
+    this.timestamps.sort((a, b) => a - b);
+    this.heavyTimestamps.sort((a, b) => a - b);
+    this.prune(nowMs);
   }
 
   getWindowCounts(nowMs: number = this.nowFn()): {
@@ -748,20 +845,103 @@ export class RiskForensicsStore {
   }
 
   private ensureRedactedRecord(rec: RiskIncidentRecord): RiskIncidentRecord {
+    const rawReqs = Array.isArray(rec.recentRequests) ? rec.recentRequests : [];
+    const rawLogs = Array.isArray(rec.recentLogs) ? rec.recentLogs : [];
+    const rawCfg = isPlainRecord(rec.configSnapshot) ? rec.configSnapshot : {};
     return {
       ...rec,
-      reason: redactSensitiveText(rec.reason),
-      ...(rec.triggerPath ? { triggerPath: sanitizeDoudianUrlPath(rec.triggerPath) } : {}),
-      ...(rec.pageUrl ? { pageUrl: sanitizeDoudianUrlPath(rec.pageUrl) } : {}),
-      recentRequests: (rec.recentRequests ?? []).map((r) => ({
-        ...r,
-        path: sanitizeDoudianUrlPath(r.path),
-      })),
-      recentLogs: (rec.recentLogs ?? []).map((l) => ({
-        ...l,
-        text: redactSensitiveText(l.text),
-      })),
-      configSnapshot: sanitizeConfigSnapshot(rec.configSnapshot ?? {}),
+      reason: redactSensitiveText(typeof rec.reason === "string" ? rec.reason : ""),
+      ...(rec.triggerPath ? { triggerPath: sanitizeDoudianUrlPath(String(rec.triggerPath)) } : {}),
+      ...(rec.pageUrl ? { pageUrl: sanitizeDoudianUrlPath(String(rec.pageUrl)) } : {}),
+      recentRequests: rawReqs
+        .filter((r): r is FlightRecordEntry => isPlainRecord(r))
+        .map((r) => ({
+          ...r,
+          path: sanitizeDoudianUrlPath(typeof r.path === "string" ? r.path : ""),
+        })),
+      recentLogs: rawLogs
+        .filter((l): l is { ts: number; level: string; text: string } => isPlainRecord(l))
+        .map((l) => ({
+          ts: typeof l.ts === "number" && Number.isFinite(l.ts) ? l.ts : rec.triggeredAt,
+          level: typeof l.level === "string" ? l.level : "info",
+          text: redactSensitiveText(typeof l.text === "string" ? l.text : ""),
+        })),
+      configSnapshot: sanitizeConfigSnapshot(rawCfg),
+    };
+  }
+
+  private parsePersistedIncidentRecord(raw: unknown): RiskIncidentRecord | null {
+    if (!isPlainRecord(raw)) return null;
+    if (typeof raw.incidentId !== "string" || !raw.incidentId.trim()) return null;
+    if (raw.kind !== "captcha" && raw.kind !== "auth_expired") return null;
+    if (typeof raw.triggeredAt !== "number" || !Number.isFinite(raw.triggeredAt) || raw.triggeredAt <= 0) return null;
+    if (raw.recentRequests !== undefined && !Array.isArray(raw.recentRequests)) return null;
+    if (raw.recentLogs !== undefined && !Array.isArray(raw.recentLogs)) return null;
+    if (raw.configSnapshot !== undefined && !isPlainRecord(raw.configSnapshot)) return null;
+
+    const rawStats = isPlainRecord(raw.stats) ? raw.stats : {};
+    const topPathsRaw = Array.isArray(rawStats.topPaths) ? rawStats.topPaths : [];
+    const stats: RiskIncidentStats = {
+      reqLast10s: typeof rawStats.reqLast10s === "number" && Number.isFinite(rawStats.reqLast10s) ? rawStats.reqLast10s : 0,
+      reqLast60s: typeof rawStats.reqLast60s === "number" && Number.isFinite(rawStats.reqLast60s) ? rawStats.reqLast60s : 0,
+      reqLast10m: typeof rawStats.reqLast10m === "number" && Number.isFinite(rawStats.reqLast10m) ? rawStats.reqLast10m : 0,
+      heavyGoodsLast60s:
+        typeof rawStats.heavyGoodsLast60s === "number" && Number.isFinite(rawStats.heavyGoodsLast60s)
+          ? rawStats.heavyGoodsLast60s
+          : 0,
+      topPaths: topPathsRaw
+        .filter((tp): tp is { path: string; count: number } => isPlainRecord(tp) && typeof tp.path === "string" && typeof tp.count === "number")
+        .map((tp) => ({ path: sanitizeDoudianUrlPath(tp.path), count: tp.count })),
+    };
+
+    const recentRequests: FlightRecordEntry[] = Array.isArray(raw.recentRequests)
+      ? raw.recentRequests
+          .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+          .map((item) => ({
+            ts: typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : raw.triggeredAt as number,
+            method: typeof item.method === "string" ? item.method : "GET",
+            path: sanitizeDoudianUrlPath(typeof item.path === "string" ? item.path : ""),
+            status: typeof item.status === "number" && Number.isFinite(item.status) ? item.status : 0,
+            durationMs: typeof item.durationMs === "number" && Number.isFinite(item.durationMs) ? item.durationMs : 0,
+            ...(typeof item.bizCode === "string" && item.bizCode ? { bizCode: redactSensitiveText(item.bizCode) } : {}),
+            riskKind: item.riskKind === "captcha" || item.riskKind === "auth_expired" ? item.riskKind : "ok",
+            ...(typeof item.verifyType === "string" && item.verifyType ? { verifyType: redactSensitiveText(item.verifyType) } : {}),
+            gapSincePrevMs:
+              typeof item.gapSincePrevMs === "number" && Number.isFinite(item.gapSincePrevMs) ? item.gapSincePrevMs : null,
+            heavyGoods: item.heavyGoods === true,
+          }))
+      : [];
+
+    const recentLogs = Array.isArray(raw.recentLogs)
+      ? raw.recentLogs
+          .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+          .map((item) => ({
+            ts: typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : raw.triggeredAt as number,
+            level: typeof item.level === "string" ? item.level : "info",
+            text: redactSensitiveText(typeof item.text === "string" ? item.text : ""),
+          }))
+      : [];
+
+    return {
+      incidentId: raw.incidentId.trim(),
+      kind: raw.kind,
+      reason: redactSensitiveText(typeof raw.reason === "string" ? raw.reason : ""),
+      ...(typeof raw.verifyType === "string" && raw.verifyType ? { verifyType: redactSensitiveText(raw.verifyType) } : {}),
+      triggeredAt: raw.triggeredAt,
+      triggerPhase: typeof raw.triggerPhase === "string" && raw.triggerPhase ? raw.triggerPhase : "idle",
+      ...(typeof raw.triggerSource === "string" && raw.triggerSource ? { triggerSource: redactSensitiveText(raw.triggerSource) } : {}),
+      ...(typeof raw.triggerPath === "string" && raw.triggerPath ? { triggerPath: sanitizeDoudianUrlPath(raw.triggerPath) } : {}),
+      ...(typeof raw.pageUrl === "string" && raw.pageUrl ? { pageUrl: sanitizeDoudianUrlPath(raw.pageUrl) } : {}),
+      ...(typeof raw.screenshotPath === "string" && raw.screenshotPath ? { screenshotPath: raw.screenshotPath } : {}),
+      stats,
+      recentRequests,
+      recentLogs,
+      configSnapshot: sanitizeConfigSnapshot(isPlainRecord(raw.configSnapshot) ? raw.configSnapshot : {}),
+      ...(typeof raw.resolvedAt === "number" && Number.isFinite(raw.resolvedAt) ? { resolvedAt: raw.resolvedAt } : {}),
+      ...(typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) ? { durationMs: raw.durationMs } : {}),
+      ...(raw.recoveryMethod === "auto_probe" || raw.recoveryMethod === "manual_resume"
+        ? { recoveryMethod: raw.recoveryMethod }
+        : {}),
     };
   }
 
@@ -778,9 +958,8 @@ export class RiskForensicsStore {
         const candidate = path.join(this.incidentsDir, dirName, `${incidentId}.json`);
         if (fs.existsSync(candidate)) {
           const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as unknown;
-          if (isPlainRecord(parsed) && typeof parsed.incidentId === "string") {
-            return parsed as unknown as RiskIncidentRecord;
-          }
+          const normalized = this.parsePersistedIncidentRecord(parsed);
+          if (normalized) return normalized;
         }
       }
     } catch {
@@ -810,8 +989,9 @@ export class RiskForensicsStore {
         for (const f of files) {
           try {
             const parsed = JSON.parse(fs.readFileSync(path.join(dirPath, f), "utf8")) as unknown;
-            if (isPlainRecord(parsed) && typeof parsed.incidentId === "string") {
-              results.push(parsed as unknown as RiskIncidentRecord);
+            const normalized = this.parsePersistedIncidentRecord(parsed);
+            if (normalized) {
+              results.push(normalized);
             }
           } catch {
             // ignore corrupted incident file

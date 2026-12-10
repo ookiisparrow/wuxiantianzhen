@@ -223,6 +223,7 @@ export class WorkstationAutopilotEngine {
   private readonly onRiskPausedPersist?: (next: WorkstationStateSnapshot["riskPaused"]) => void;
   private readonly defaultHotFolderDir?: string;
   private readonly onIdle?: () => void;
+  private readonly onStop?: () => void;
   private readonly nowFn: () => number;
   private readonly usesBrowserForDispatch: boolean;
   private readonly forensics?: RiskForensicsStore;
@@ -230,6 +231,8 @@ export class WorkstationAutopilotEngine {
 
   private running = false;
   private abortRequested = false;
+  private manualStopped = false;
+  private activeRunCloudEndpointUrl?: string;
   private riskProbeInFlight = false;
   private riskRecoveryAutoProbes = 0;
   private frontierPollInFlight = false;
@@ -299,6 +302,7 @@ export class WorkstationAutopilotEngine {
     onRiskPausedPersist?: (next: WorkstationStateSnapshot["riskPaused"]) => void;
     defaultHotFolderDir?: string;
     onIdle?: () => void;
+    onStop?: () => void;
     nowFn?: () => number;
     usesBrowserForDispatch?: boolean;
     forensics?: RiskForensicsStore;
@@ -317,6 +321,7 @@ export class WorkstationAutopilotEngine {
     this.onRiskPausedPersist = opts.onRiskPausedPersist;
     this.defaultHotFolderDir = opts.defaultHotFolderDir;
     this.onIdle = opts.onIdle;
+    this.onStop = opts.onStop;
     this.nowFn = opts.nowFn ?? Date.now;
     this.usesBrowserForDispatch = opts.usesBrowserForDispatch ?? true;
     this.forensics = opts.forensics;
@@ -384,6 +389,18 @@ export class WorkstationAutopilotEngine {
     return this.running;
   }
 
+  isManuallyStopped(): boolean {
+    return this.manualStopped;
+  }
+
+  clearManualStop(): void {
+    this.manualStopped = false;
+  }
+
+  getActiveRunCloudEndpointUrl(): string | undefined {
+    return this.activeRunCloudEndpointUrl;
+  }
+
   setCloudClient(cloud: WorkstationCloudClient | undefined): void {
     this.cloud = cloud;
   }
@@ -445,6 +462,9 @@ export class WorkstationAutopilotEngine {
     if (changedKeys.includes("syncMode")) {
       this.lastOverflowAt = 0;
     }
+    if (nextPatch.autopilotEnabled === true) {
+      this.manualStopped = false;
+    }
     this.config = { ...this.config, ...nextPatch };
     // Q-08 / P0-6: Only invalidate cached self-check when a self-check-relevant field actually changed
     if (changedKeys.some((k) => SELF_CHECK_RELEVANT_CONFIG_KEYS.has(k))) {
@@ -458,6 +478,7 @@ export class WorkstationAutopilotEngine {
   }
 
   stop(): WorkstationStateSnapshot {
+    this.manualStopped = true;
     this.dispose();
     this.config.autopilotEnabled = false;
     this.abortRequested = this.running;
@@ -466,6 +487,7 @@ export class WorkstationAutopilotEngine {
     }
     this.currentTaskText = this.running ? "正在安全中止当前任务..." : "已暂停自动巡航";
     this.log("warn", "运营手动停止自动驾驶");
+    this.onStop?.();
     this.emit();
     return this.getSnapshot();
   }
@@ -566,13 +588,31 @@ export class WorkstationAutopilotEngine {
     this.riskRecoveryTimer.unref?.();
   }
 
-  private assertEngineWriteAllowed(action: DoudianOutboundWriteAction): void {
-    if (!this.doudianOrigin) return;
-    assertLiveDoudianWriteAllowed({
-      cloudEndpointUrl: this.config.cloudEndpointUrl,
-      doudianOrigin: this.doudianOrigin,
-      action,
-    });
+  private assertNotRiskPaused(actionLabel: string): void {
+    if (!this.riskPaused) return;
+    const kindLabel = this.riskPaused.kind === "auth_expired" ? "登录失效" : "安全验证";
+    throw new Error(
+      `RISK_PAUSED: 工作站处于${kindLabel}熔断暂停态（${this.riskPaused.reason}），已拦截 ${actionLabel}，请先人工完成验证并解除熔断`,
+    );
+  }
+
+  private assertEngineWriteAllowed(action: DoudianOutboundWriteAction, sourceCloudEndpointUrl?: string): void {
+    this.assertNotRiskPaused(action);
+    const currentEndpoint = this.config.cloudEndpointUrl.trim();
+    const provenance = sourceCloudEndpointUrl?.trim() || this.activeRunCloudEndpointUrl?.trim() || "";
+    if (this.doudianOrigin) {
+      assertLiveDoudianWriteAllowed({
+        cloudEndpointUrl: currentEndpoint,
+        ...(provenance ? { sourceCloudEndpointUrl: provenance } : {}),
+        doudianOrigin: this.doudianOrigin,
+        action,
+      });
+    }
+    if (provenance && currentEndpoint && provenance !== currentEndpoint) {
+      throw new Error(
+        `CLOUD_ENDPOINT_CHANGED_MID_RUN: 安全红线拦截（${action}）：任务执行期间后台库地址发生切换，已中止本次写入以防跨库误写`,
+      );
+    }
   }
 
   private setRiskPause(
@@ -1141,6 +1181,7 @@ export class WorkstationAutopilotEngine {
       throw new Error(`工作站正忙（当前阶段：${this.currentTaskText}），请稍后再试`);
     }
     this.running = true;
+    this.activeRunCloudEndpointUrl = this.config.cloudEndpointUrl.trim();
     this.phase = phase;
     this.currentTaskText = taskText;
     this.emit();
@@ -1149,6 +1190,9 @@ export class WorkstationAutopilotEngine {
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("RISK_PAUSED:")) {
+        throw err;
+      }
       this.log("error", msg);
       const riskKind = classifyRiskOrAuthError(err);
       if (riskKind === "auth_expired") {
@@ -1177,12 +1221,14 @@ export class WorkstationAutopilotEngine {
       }
       throw err;
     } finally {
+      const wasAborted = this.abortRequested;
       this.running = false;
       this.abortRequested = false;
+      this.activeRunCloudEndpointUrl = undefined;
       this.phase = "idle";
-      this.currentTaskText = "待命";
+      this.currentTaskText = this.manualStopped ? "已暂停自动巡航" : "待命";
       this.emit();
-      if (!this.riskPaused) {
+      if (!this.riskPaused && !this.manualStopped && !wasAborted) {
         this.onIdle?.();
       }
     }
@@ -1353,6 +1399,7 @@ export class WorkstationAutopilotEngine {
         (this.config.channelDriver === "ego_cdp" || this.usesBrowserForDispatch)
       ) {
         try {
+          const overviewSourceEndpoint = this.config.cloudEndpointUrl.trim();
           const ov = await this.cloud.invoke<{
             aftersaleCases?: Array<{
               packageId: string;
@@ -1380,7 +1427,7 @@ export class WorkstationAutopilotEngine {
             const primaryOrderId = item.externalOrderIds?.[0] ?? "";
             if (!primaryOrderId) continue;
             try {
-              this.assertEngineWriteAllowed("cancel_pickup");
+              this.assertEngineWriteAllowed("cancel_pickup", overviewSourceEndpoint);
             } catch (fwErr) {
               this.log(
                 "warn",
@@ -1405,6 +1452,10 @@ export class WorkstationAutopilotEngine {
                 detailRisk,
                 cRes.detail || `取消未揽收寄件单 ${primaryOrderId} 触发${detailRisk === "auth_expired" ? "登录失效" : "安全验证"}`,
               );
+              break;
+            }
+            if (this.config.cloudEndpointUrl.trim() !== overviewSourceEndpoint) {
+              this.log("warn", `自动撤件回执写入已拦截（${primaryOrderId}）：执行期间后台库地址发生切换`);
               break;
             }
             await this.cloud.invoke("admin.confirmDouyinPickupCancelled", {
@@ -1464,7 +1515,7 @@ export class WorkstationAutopilotEngine {
       return res;
     });
 
-    if (opts?.pullOnly || !this.config.enableAutoStockCruise || !this.cloud || this.riskPaused) {
+    if (opts?.pullOnly || !this.config.enableAutoStockCruise || !this.cloud || this.riskPaused || this.manualStopped) {
       return { orders };
     }
     const nowMs = this.nowFn();
@@ -1482,8 +1533,10 @@ export class WorkstationAutopilotEngine {
 
   /** M3: 基于织女实时产能与免税红线自动刹车，免审校准抖店在架库存。 */
   async runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> {
+    this.assertNotRiskPaused("stock_update");
     return this.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async () => {
-      this.assertEngineWriteAllowed("stock_update");
+      const planSourceEndpoint = this.config.cloudEndpointUrl.trim();
+      this.assertEngineWriteAllowed("stock_update", planSourceEndpoint);
       if (!this.cloud) throw new Error("未连接云端后台，无法获取安全库存水位");
       const cloudSnap = await this.syncCloudSettings().catch(() => null);
       const horizonDays =
@@ -1570,6 +1623,7 @@ export class WorkstationAutopilotEngine {
         });
       }
 
+      this.assertEngineWriteAllowed("stock_update", planSourceEndpoint);
       const res = await this.adapter.syncProductSafeStocks(targets);
       this.lastStockSync = res;
       this.lastAutoStockCruiseAt = this.nowFn();
@@ -1589,6 +1643,7 @@ export class WorkstationAutopilotEngine {
 
   /** M2: 黄金母版克隆建品（默认存草稿 + 3 重读回硬断言 + Tier-3 `.xlsx` 降级）。 */
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
+    this.assertNotRiskPaused("product_clone");
     return this.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async () => {
       this.assertEngineWriteAllowed("product_clone");
       const res = await this.adapter.createProductFromTemplate(spec);
@@ -1611,10 +1666,12 @@ export class WorkstationAutopilotEngine {
   async executeDispatchWave(
     opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean },
   ): Promise<DispatchWaveResult> {
+    this.assertNotRiskPaused("dispatch_submit");
     return this.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async () => {
+      const dispatchSourceEndpoint = this.config.cloudEndpointUrl.trim();
       const effectiveMode = opts?.mode ?? this.config.autopilotMode;
       if (effectiveMode !== "assist_fill" && !opts?.dryRunReset) {
-        this.assertEngineWriteAllowed("dispatch_submit");
+        this.assertEngineWriteAllowed("dispatch_submit", dispatchSourceEndpoint);
       }
       if (this.config.autoSkipBadAddress === false && this.cloud) {
         const queueRes = await this.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>(
@@ -1679,9 +1736,16 @@ export class WorkstationAutopilotEngine {
           return abortedRes;
         }
       }
+      if (effectiveMode !== "assist_fill" && !opts?.dryRunReset) {
+        this.assertEngineWriteAllowed("dispatch_submit", dispatchSourceEndpoint);
+      }
       const dispatchOpts: WorkstationDispatchWaveOptions = {
         mode: this.config.autopilotMode,
-        shouldAbort: () => this.abortRequested,
+        shouldAbort: () =>
+          this.abortRequested ||
+          Boolean(this.riskPaused) ||
+          (Boolean(this.activeRunCloudEndpointUrl) &&
+            this.config.cloudEndpointUrl.trim() !== this.activeRunCloudEndpointUrl),
         ...opts,
       };
       const res = await this.adapter.executeDispatchWave(dispatchOpts);
@@ -1733,6 +1797,7 @@ export class WorkstationAutopilotEngine {
 
   /** M3: 织女地址池穿透（新址预填等短信码 / JSON 3 锁删旧核验）。 */
   async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
+    this.assertNotRiskPaused("address_sync");
     return this.runExclusive(
       "address_sync",
       action.kind === "prefill_new" ? `正在预填织女新址 ${action.alias ?? action.weaverId}...` : `正在 3 锁核验旧址 ${action.weaverNo}...`,

@@ -20,7 +20,7 @@ export type WorkstationTaskStatus =
   | "paused_captcha"
   | "dead_letter";
 
-export type QueueBreakerState = "closed" | "paused_auth" | "paused_captcha";
+export type QueueBreakerState = "closed" | "paused_auth" | "paused_captcha" | "paused_manual";
 
 export interface WorkstationQueuedTask {
   id: string;
@@ -150,7 +150,12 @@ export class WorkstationTaskQueue {
         breakerState?: QueueBreakerState;
         tasks?: WorkstationQueuedTask[];
       };
-      if (parsed.breakerState === "paused_auth" || parsed.breakerState === "paused_captcha" || parsed.breakerState === "closed") {
+      if (
+        parsed.breakerState === "paused_auth" ||
+        parsed.breakerState === "paused_captcha" ||
+        parsed.breakerState === "paused_manual" ||
+        parsed.breakerState === "closed"
+      ) {
         this.breakerState = parsed.breakerState;
       }
       if (Array.isArray(parsed.tasks)) {
@@ -266,6 +271,19 @@ export class WorkstationTaskQueue {
     this.tasks.unshift(task);
     this.persist();
     return { task: { ...task }, deduplicated: false };
+  }
+
+  pause(reason: Exclude<QueueBreakerState, "closed"> = "paused_manual"): QueueBreakerState {
+    if (reason === "paused_manual" && this.breakerState !== "closed") {
+      return this.breakerState;
+    }
+    this.breakerState = reason;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.persist();
+    return this.breakerState;
   }
 
   resume(taskId?: string): { resumedCount: number; breakerState: QueueBreakerState } {
