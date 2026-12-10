@@ -1,0 +1,403 @@
+export const DOM_HELPERS_JS = `
+const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitUntil = async (pred, timeoutMs = 2500, pollMs = 60) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = pred();
+    if (val) return val;
+    await sleepIn(pollMs);
+  }
+  return pred();
+};
+const isVis = (el) => {
+  if (!el || typeof el.getBoundingClientRect !== "function") return false;
+  if (el instanceof HTMLElement) {
+    const s = window.getComputedStyle(el);
+    if (s.display === "none" || s.visibility === "hidden" || Number.parseFloat(s.opacity || "1") === 0) return false;
+  }
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+};
+const norm = (el, compact = false) => (el?.textContent ?? "").replace(/\\s+/g, compact ? "" : " ").trim();
+const isDisabled = (el) =>
+  Boolean(el?.disabled || el?.getAttribute?.("aria-disabled") === "true" || /(?:^|[-_\\s])disabled(?:$|[-_\\s])/i.test(String(el?.className || "")));
+const setNative = (el, val, blur = false) => {
+  if (!el) return false;
+  const proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  el.focus?.();
+  if (setter) setter.call(el, String(val));
+  else el.value = String(val);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  if (blur) el.dispatchEvent(new Event("blur", { bubbles: true }));
+  return true;
+};
+const findBtn = (patterns, scope = document) => {
+  for (const b of scope.querySelectorAll("button, [role='button']")) {
+    if (isVis(b) && !isDisabled(b) && patterns.some((re) => re.test(norm(b, true)))) return b;
+  }
+  return null;
+};
+const findDrawer = (sel) =>
+  [...document.querySelectorAll(sel || ".aurora-drawer-section, [class*='drawer-content'], [class*='drawer-wrapper'], [role='dialog']")]
+    .filter((el) => isVis(el) && /发货地址|发货物流商|预估总报价|寄件并发货|立即下单/.test(el.textContent || ""))
+    .sort((a, b) => (b.textContent?.length || 0) - (a.textContent?.length || 0))[0] || null;
+const findOrderInput = (loc) =>
+  document.querySelector(loc?.orderIdInput || "#order_id") ||
+  document.querySelector(loc?.orderSearchTextarea || "input[placeholder*='单号']");
+const findTab = (re) =>
+  [...document.querySelectorAll("[role='tab'], [class*='-tabs-tab'], button")].find((el) => isVis(el) && re.test(norm(el, true)));
+const ensurePendingTab = (clickIfInactive = true) => {
+  const tab = findTab(/^待寄件/);
+  if (!tab) return false;
+  const active = tab.getAttribute("aria-selected") === "true" ||
+    /active|selected/i.test(String(tab.className || "") + " " + String(tab.parentElement?.className || ""));
+  if (!active && clickIfInactive) { tab.click(); return true; }
+  return false;
+};
+const extractIds = (txt) => [...new Set([...String(txt || "").matchAll(/(?<!\\d)\\d{18,22}(?!\\d)/g)].map((m) => m[0]))];
+const matchSkuExact = (txt, code) => {
+  const clean = String(code || "").trim().toUpperCase();
+  if (!clean) return false;
+  const esc = clean.replace(/[.*+?^$\{}()|[\\]\\\\]/g, "\\\\$&");
+  return new RegExp("(?<![A-Z0-9_-])" + esc + "(?![A-Z0-9_-])").test(String(txt || "").toUpperCase());
+};
+const normCarrier = (raw, fallbackRaw = false) => {
+  const t = String(raw || "").trim().toLowerCase();
+  if (!t) return "";
+  if (t.includes("中通") || /(?<![a-z0-9])(?:zto|zhongtong)(?![a-z0-9])/i.test(t)) return "zhongtong";
+  if (t.includes("韵达") || /(?<![a-z0-9])(?:yd|yunda)(?![a-z0-9])/i.test(t)) return "yunda";
+  if (t.includes("圆通") || /(?<![a-z0-9])(?:yto|yuantong)(?![a-z0-9])/i.test(t)) return "yuantong";
+  if (t.includes("申通") || /(?<![a-z0-9])(?:sto|shentong)(?![a-z0-9])/i.test(t)) return "shentong";
+  if (t.includes("极兔") || /(?<![a-z0-9])(?:jt|j&t|jtexpress)(?![a-z0-9])/i.test(t)) return "jtexpress";
+  if (t.includes("京东") || /(?<![a-z0-9])jd(?![a-z0-9])/i.test(t)) return "jd";
+  if (t.includes("顺丰") || /(?<![a-z0-9])(?:sf|shunfeng)(?![a-z0-9])/i.test(t)) return "shunfeng";
+  if (t.includes("邮政") || /(?<![a-z0-9])ems(?![a-z0-9])/i.test(t)) return "ems";
+  return fallbackRaw ? t : "";
+};
+const pickBestCarrier = (items, inp, fallbackRaw = false) => {
+  const blocked = new Set([...(inp.blockedCarriers || []), ...(inp.excludedCarriers || [])].map((c) => normCarrier(c, fallbackRaw)).filter(Boolean));
+  const desired = [...(inp.preferJdUrgentRelay ? ["jd"] : []), normCarrier(inp.primaryCarrier, fallbackRaw), normCarrier(inp.fallbackCarrier, fallbackRaw)].filter(Boolean);
+  const allowed = items.filter((c) => c.code && !blocked.has(c.code));
+  return desired.filter((w) => !blocked.has(w)).map((w) => allowed.find((c) => c.code === w)).find(Boolean)
+    || [...allowed].sort((a, b) => a.priceFen - b.priceFen)[0] || null;
+};
+const isVcDomActive = () =>
+  window.__vc_is_render__ === true ||
+  [...document.querySelectorAll("#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter']")].some(
+    (el) => !(el instanceof HTMLElement) || isVis(el),
+  );
+const checkPageRiskDom = () => {
+  const txt = (document.body?.innerText || "").slice(0, 2000);
+  const hasCaptchaDom = Boolean(
+    window.__vc_is_render__ === true ||
+    document.querySelector("#captcha_container, #vc_captcha_wrapper, #vc_loading, iframe[src*='verifycenter']"),
+  );
+  return {
+    finalUrl: location.href,
+    authRedirected: /\\/login|passport|扫码登录|账号登录/.test(location.href + " " + txt),
+    captchaDetected: hasCaptchaDom || /安全验证|滑块验证|请完成验证/.test(txt),
+  };
+};
+`;
+
+export const META_PARSER_JS = `
+const toSec = (v) => {
+  if (v === null || v === undefined || v === "") return null;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? Math.floor(v >= 1e12 ? v / 1000 : v) : null;
+  const raw = String(v).trim();
+  if (!raw || raw === "-" || raw === "--") return null;
+  if (/^\\d+(?:\\.\\d+)?$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n >= 1e12 ? n / 1000 : n) : null;
+  }
+  if (/(?:Z|[+-]\\d{2}:?\\d{2})$/i.test(raw)) {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : null;
+  }
+  const m = /^(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})(?:[T\\s]+(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2}))?)?$/.exec(raw);
+  if (!m) return null;
+  const mo = Number.parseInt(m[2], 10), day = Number.parseInt(m[3], 10);
+  if (mo < 1 || mo > 12 || day < 1 || day > 31) return null;
+  const p2 = (s) => String(s).padStart(2, "0");
+  const ms = Date.parse(m[1] + "-" + p2(mo) + "-" + p2(day) + "T" + p2(m[4] || "00") + ":" + p2(m[5] || "00") + ":" + p2(m[6] || "00") + "+08:00");
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : null;
+};
+const parseMeta = (body) => {
+  if (!body || typeof body !== "object") return { total: 0, count: 0, parsedCount: 0, minSec: null, maxSec: null, hasMore: null, isList: false };
+  const d = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : body;
+  const list = Array.isArray(d.address_list) ? d.address_list
+    : Array.isArray(d.items) ? d.items
+    : Array.isArray(d.list) ? d.list
+    : Array.isArray(d.data) ? d.data
+    : Array.isArray(body.data) ? body.data : null;
+  if (!list) return { total: 0, count: 0, parsedCount: 0, minSec: null, maxSec: null, hasMore: null, isList: false };
+  const addrSum = d.normal_address_count !== undefined || d.abnormal_address_count !== undefined
+    ? Number(d.normal_address_count ?? 0) + Number(d.abnormal_address_count ?? 0) : undefined;
+  const rawTotal = Number(body.total ?? d.total ?? d.count ?? body.count ?? addrSum ?? 0);
+  const hasMore = typeof d.has_more === "boolean" ? d.has_more : typeof body.has_more === "boolean" ? body.has_more : null;
+  let parsedCount = 0, minSec = null, maxSec = null;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const asInfo = item.after_sale_info && typeof item.after_sale_info === "object" ? item.after_sale_info : null;
+    const ordInfo = item.order_info && typeof item.order_info === "object" ? item.order_info : null;
+    const cands = [
+      asInfo?.update_time, asInfo?.apply_time, asInfo?.create_time, ordInfo?.update_time, ordInfo?.create_time,
+      item.update_time, item.create_time, item.pay_time, item.audit_time,
+      item.deliveryTime, item.collectTime, item.signTime, item.createTime,
+      item.settleTime, item.bizTime, item.billTime, item.settlementTime,
+    ];
+    let best = null;
+    for (const c of cands) { const s = toSec(c); if (s !== null && (best === null || s > best)) best = s; }
+    if (best !== null) {
+      parsedCount++;
+      if (minSec === null || best < minSec) minSec = best;
+      if (maxSec === null || best > maxSec) maxSec = best;
+    }
+  }
+  return { total: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0, count: list.length, parsedCount, minSec, maxSec, hasMore, isList: true };
+};
+const checkBizOk = (body) => {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
+  if (rawCode === undefined || rawCode === null) return true;
+  const codeStr = String(rawCode).trim();
+  return codeStr === "0" || codeStr === "";
+};
+`;
+
+const compiledMeta = new Function(`${META_PARSER_JS}\nreturn { toSec, parseMeta };`)() as {
+  toSec: (v: unknown) => number | null;
+  parseMeta: (body: unknown) => { total: number; count: number; parsedCount: number; minSec: number | null; maxSec: number | null; hasMore: boolean | null; isList: boolean };
+};
+export const parseDoudianTimestampToSecShared = (v: unknown): number | null => compiledMeta.toSec(v);
+export const extractCaptureItemTimeBoundsShared = (body: unknown) => {
+  const { total, count, parsedCount, minSec, maxSec } = compiledMeta.parseMeta(body);
+  return { total, count, parsedCount, minSec, maxSec };
+};
+
+export const DOUDIAN_DIRECT_REQUEST_JS = `
+const buildDoudianDirectReq = (kind, idx, o) => {
+  const p1 = idx + 1, nowSec = o.nowSec, searchIds = o.searchIds || [];
+  if (kind === "goodsList") return {
+    url: "/product/tproduct/list?page=" + idx + "&pageSize=100&draft_status=0&tab=all&business_type=4&is_online=1&not_for_sale_search_type=1&from_mng=1&need_auto_rectify_info=true&need_pay_no_stock_skus=true&need_sku=1&order_field=audit_time&sort=desc&appid=1&_bid=ffa_goods",
+    init: { credentials: "include" },
+  };
+  if (kind === "orderList") return {
+    url: searchIds.length > 0
+      ? "/api/order/searchlist?page=" + idx + "&pageSize=100&tab=all&order_by=create_time&order=desc&source=shop_order_view_upgrade&order_id=" + encodeURIComponent(searchIds.join(","))
+      : "/api/order/searchlist?page=" + idx + "&pageSize=100&order_status=stock_up&order_by=create_time&order=desc&tab=stock_up&source=shop_order_view_upgrade",
+    init: { credentials: "include" },
+  };
+  if (kind === "aftersaleList") return {
+    url: "/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=" + p1 + "&pageSize=100",
+    init: {
+      method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        pageSize: 100, page: p1, order_by: ["apply_time desc"], conf_version: "v13",
+        search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } },
+        ...(searchIds.length > 0 ? { search_id: searchIds.join(",") } : { apply_time_start: o.applyStartSec, apply_time_end: nowSec }),
+      }),
+    },
+  };
+  if (kind === "parcelCenter") return {
+    url: "/shopuser/power/getPackageList?deliveryTimeStart=" + o.parcelStartSec + "&deliveryTimeEnd=" + nowSec + "&orderColumn=delivery_time&orderType=2&queryType=0&hasCompensationAmount=0&exceptionSubType=" + (o.pkgState ? "&packageState=" + encodeURIComponent(o.pkgState) : "") + "&page=" + p1 + "&pageSize=100&appid=1",
+    init: { credentials: "include", headers: { "Package-Version": "v4" } },
+  };
+  if (kind === "addressList") return {
+    url: "/shopuser/tshopuser/getAfterSaleList?sort=1&page=" + p1 + "&pageSize=200&abnormal_address=0&_bid=ffa_order&aid=4272",
+    init: { credentials: "include" },
+  };
+  if (kind === "shippingBill") return {
+    url: "/api/sc/onlinedeliver/settlement/QuerySettlementList?page=" + p1 + "&pageSize=200&bizCodes=ONLINE-DELIVER" + (o.billStartSec > 0 ? "&settleTimeStart=" + o.billStartSec + "&settleTimeEnd=" + nowSec : "") + "&_bid=settlement_fxg",
+    init: { credentials: "include" },
+  };
+  return null;
+};
+
+async function runDirectPagination(cfg) {
+  const { kind, maxPages, reqOpts, paginate = true, stopBeforeSec = 0, minPagesWatermark = 1, interPageMs = 140, parallelOrders = false, sharedStop = null, failOpenOnPage0 = false } = cfg;
+  const pageSize = kind === "shippingBill" || kind === "addressList" ? 200 : 100;
+  const pageLimit = paginate ? Math.max(1, maxPages) : 1;
+  const responses = [];
+  let accCount = 0, maxTotal = 0, pagesCaptured = 0, newestItemEpochSec = 0, oldestItemEpochSec = 0, prevPageMaxSec = null, descendingMonotonic = true, truncated = false, stopReason = "completed";
+  const riskOut = (auth, cap, reason) => {
+    if (sharedStop) { if (cap) sharedStop.captcha = true; if (auth) sharedStop.auth = true; }
+    return { ok: false, finalUrl: location.href, authRedirected: Boolean(auth), captchaDetected: Boolean(cap), reason, responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page" };
+  };
+  const checkSharedStop = () => {
+    if (!sharedStop) return null;
+    if (isVerifyCenterActive()) sharedStop.captcha = true;
+    return sharedStop.captcha || sharedStop.auth ? riskOut(sharedStop.auth, sharedStop.captcha, "shared_risk_stop") : null;
+  };
+  const recordPage = (reqUrl, body, meta) => {
+    responses.push({ url: new URL(reqUrl, location.origin).href, status: 200, body });
+    pagesCaptured++; accCount += meta.count;
+    if (meta.total > maxTotal) maxTotal = meta.total;
+    if (meta.maxSec !== null && (newestItemEpochSec === 0 || meta.maxSec > newestItemEpochSec)) newestItemEpochSec = meta.maxSec;
+    if (meta.minSec !== null && (oldestItemEpochSec === 0 || meta.minSec < oldestItemEpochSec)) oldestItemEpochSec = meta.minSec;
+    if (meta.maxSec !== null) {
+      if (prevPageMaxSec !== null && meta.maxSec > prevPageMaxSec + 300) descendingMonotonic = false;
+      prevPageMaxSec = meta.maxSec;
+    }
+  };
+  const allowWm = kind !== "aftersaleList" && kind !== "goodsList" && kind !== "addressList" && !(kind === "parcelCenter" && reqOpts.pkgState === "3");
+  const hitWm = (m) => allowWm && stopBeforeSec > 0 && pagesCaptured >= minPagesWatermark && descendingMonotonic && m.count > 0 && m.parsedCount === m.count && m.maxSec !== null && m.maxSec < stopBeforeSec;
+  const isComplete = (m) => m.count === 0 || (kind === "aftersaleList" && m.hasMore === false) || (maxTotal > 0 && accCount >= maxTotal) || (maxTotal === 0 && m.count < pageSize);
+
+  const stopped0 = checkSharedStop(); if (stopped0) return stopped0;
+  const spec0 = buildDoudianDirectReq(kind, 0, reqOpts);
+  if (!spec0) return { ok: false, reason: "unsupported_kind", captchaDetected: false, authRedirected: false, responses: [] };
+  const r0 = await safeFetchJson(spec0.url, spec0.init);
+  if (r0.captchaDetected || r0.authRedirected) return riskOut(r0.authRedirected, r0.captchaDetected, r0.reason || "risk_or_auth");
+  const m0 = r0.ok && checkBizOk(r0.body) ? parseMeta(r0.body) : null;
+  if (!m0?.isList) {
+    if (failOpenOnPage0) return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses: [], pagesCaptured: 0, pageSizeObserved: pageSize, totalReported: 0, newestItemEpochSec: 0, oldestItemEpochSec: 0, truncated: false, stopReason: "completed" };
+    return { ok: false, finalUrl: location.href, captchaDetected: false, authRedirected: false, reason: r0.reason || "biz_or_missing_list", responses: [] };
+  }
+  recordPage(spec0.url, r0.body, m0);
+
+  if (kind === "addressList") {
+    const preUrl = "/shopuser/tshopuser/shopAddressPreCheck?_bid=ffa_order&aid=4272";
+    const stoppedPre = checkSharedStop(); if (stoppedPre) return stoppedPre;
+    const preRes = await safeFetchJson(preUrl, { credentials: "include" });
+    if (preRes.captchaDetected || preRes.authRedirected) return riskOut(preRes.authRedirected, preRes.captchaDetected, preRes.reason || "precheck_risk");
+    if (preRes.ok && preRes.body && typeof preRes.body === "object") responses.push({ url: new URL(preUrl, location.origin).href, status: 200, body: preRes.body });
+  }
+
+  let done = false;
+  if (hitWm(m0) && paginate) { stopReason = "watermark_reached"; done = true; }
+  else if (isComplete(m0)) { stopReason = "completed"; done = true; }
+  else if (pageLimit <= 1) {
+    if (paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m0.count >= pageSize))) { stopReason = "max_pages_reached"; truncated = true; }
+    done = true;
+  }
+
+  if (!done && parallelOrders && kind === "orderList" && maxTotal > pageSize && pageLimit > 1) {
+    const totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / pageSize));
+    for (let s = 1; s < totalNeeded && !done; s += 2) {
+      await sleepIn(120);
+      const specs = Array.from({ length: Math.min(2, totalNeeded - s) }, (_, k) => buildDoudianDirectReq(kind, s + k, reqOpts));
+      const batchRes = await Promise.all(specs.map((sp) => safeFetchJson(sp.url, sp.init)));
+      for (let k = 0; k < batchRes.length; k++) {
+        const r = batchRes[k];
+        if (r.captchaDetected || r.authRedirected) return riskOut(r.authRedirected, r.captchaDetected, r.reason || "mid_pagination_risk");
+        const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
+        if (!m?.isList) { truncated = true; stopReason = "empty_page"; done = true; break; }
+        recordPage(specs[k].url, r.body, m);
+        if (hitWm(m)) { stopReason = "watermark_reached"; truncated = false; done = true; break; }
+      }
+    }
+    if (!done && maxTotal > 0 && accCount < maxTotal && pagesCaptured >= pageLimit) { stopReason = "max_pages_reached"; truncated = true; }
+  } else if (!done) {
+    for (let idx = 1; idx < pageLimit; idx++) {
+      let stopped = checkSharedStop(); if (stopped) return stopped;
+      await sleepIn(interPageMs);
+      stopped = checkSharedStop(); if (stopped) return stopped;
+      const sp = buildDoudianDirectReq(kind, idx, reqOpts);
+      if (!sp) break;
+      const r = await safeFetchJson(sp.url, sp.init);
+      if (r.captchaDetected || r.authRedirected) return riskOut(r.authRedirected, r.captchaDetected, r.reason || "mid_pagination_risk");
+      const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
+      if (!m?.isList) { truncated = true; stopReason = "empty_page"; break; }
+      recordPage(sp.url, r.body, m);
+      if (hitWm(m) && paginate) { stopReason = "watermark_reached"; truncated = false; break; }
+      if (isComplete(m)) { stopReason = "completed"; truncated = false; break; }
+      if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m.count >= pageSize))) {
+        stopReason = "max_pages_reached"; truncated = true;
+      }
+    }
+  }
+  return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses, pagesCaptured, pageSizeObserved: pageSize, totalReported: maxTotal, newestItemEpochSec, oldestItemEpochSec, truncated, stopReason };
+}
+`;
+
+export const ONLINE_POST_ORDER_PARSER_JS = `
+const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
+const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
+const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
+const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
+const buildOnlinePostSearchUrl = (searchIds) =>
+  "/api/order/searchlist?appid=1&source=online_send&deliver_type=5&tab=stock_up&order_status=stock_up&scene=1&page=0&pageSize=100&aftersale_status=1&order_id=" +
+  encodeURIComponent(searchIds.join(",")) + "&receiver_address=%5B%5D&_bid=ffa_order&aid=4272";
+const extractAddrPart = (v) => (!v ? "" : typeof v === "string" ? v.trim() : typeof v === "object" ? String(v.name ?? v.text ?? v.label ?? v.value ?? "").trim() : "");
+const extractTagTexts = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const t of raw) {
+    if (typeof t === "string" || typeof t === "number") { const s = String(t).trim(); if (s) out.push(s); }
+    else if (t && typeof t === "object") {
+      const ps = [t.text, t.name, t.tag_name, t.label, t.desc, t.key, t.type, t.code, t.value]
+        .map((x) => (x === undefined || x === null ? "" : String(x).trim())).filter(Boolean);
+      if (ps.length > 0) out.push(ps.join(":"));
+    }
+  }
+  return [...new Set(out)].sort();
+};
+const flattenObjectStrings = (val, depth = 0) => {
+  if (!val || depth > 4) return [];
+  if (typeof val === "string") return val.trim() ? [val.trim()] : [];
+  if (Array.isArray(val)) return val.flatMap((x) => flattenObjectStrings(x, depth + 1));
+  if (typeof val === "object") {
+    return Object.entries(val).sort(([a], [b]) => a.localeCompare(b))
+      .flatMap(([k, v]) => flattenObjectStrings(v, depth + 1).map((s) => k + "=" + s));
+  }
+  return [];
+};
+const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactInFp = true) => {
+  const list = Array.isArray(body?.data) ? body.data : [];
+  const matchedOrders = [], selectedOrderIds = [], rowRefundedOrderIds = [], riskAlerts = [];
+  const addressFingerprints = {}, shopOrderToTargetIds = {};
+  for (const ord of list) {
+    if (!ord || typeof ord !== "object") continue;
+    const shopOrderId = String(ord.shop_order_id || "").trim();
+    const items = Array.isArray(ord.product_item) ? ord.product_item : [];
+    const childIds = items.map((p) => String(p?.item_order_id || p?.sku_order_id || "").trim()).filter(Boolean);
+    const matchedChildIds = childIds.filter((id) => targetSet.has(id));
+    const matchedParent = shopOrderId && targetSet.has(shopOrderId);
+    if (!matchedParent && matchedChildIds.length === 0) continue;
+    const hitIds = matchedParent ? [...new Set([...matchedChildIds, shopOrderId])] : matchedChildIds;
+    const ordStatusText = String(ord.order_status_info?.order_status_text || "");
+    const hasItemAftersale = items.some((p) => {
+      const asCode = Number(p?.aftersale_status ?? p?.after_sale_info?.after_sale_status ?? 0);
+      const asText = String(p?.after_sale_info?.after_sale_type_text || p?.after_sale_info?.after_sale_text || "");
+      return (Number.isFinite(asCode) && asCode > 0) || ROW_REFUND_RE.test(asText);
+    });
+    const isRefunded = Number(ord.order_status ?? 2) !== 2 || hasItemAftersale || ROW_REFUND_RE.test(ordStatusText)
+      || (knownRefundSet && (hitIds.some((id) => knownRefundSet.has(id)) || (shopOrderId && knownRefundSet.has(shopOrderId))));
+    if (isRefunded) { rowRefundedOrderIds.push(...hitIds); continue; }
+    const labelId = shopOrderId || hitIds[0] || "";
+    const buyerRiskHit = String(ord.buyer_words || "").trim() ? BUYER_RISK_RE.exec(String(ord.buyer_words || "").trim()) : null;
+    if (buyerRiskHit) riskAlerts.push("订单 " + labelId + " 买家留言含改址/改电话/风险关键词（" + buyerRiskHit[0] + "），请人工核对");
+    const rec = ord.receiver_info && typeof ord.receiver_info === "object" ? ord.receiver_info : {};
+    const pa = rec.post_addr && typeof rec.post_addr === "object" ? rec.post_addr : (ord.post_addr && typeof ord.post_addr === "object" ? ord.post_addr : {});
+    const p = extractAddrPart(pa.province ?? pa.province_name ?? rec.province_name ?? rec.province);
+    const c = extractAddrPart(pa.city ?? pa.city_name ?? rec.city_name ?? rec.city);
+    const t = extractAddrPart(pa.town ?? pa.town_name ?? rec.town_name ?? rec.town);
+    const s = extractAddrPart(pa.street ?? pa.street_name ?? rec.street_name ?? rec.street);
+    const d = String(pa.detail ?? pa.encrypt_detail ?? rec.detail ?? "").trim();
+    const trRaw = ord.transfer_receiver_info ?? rec.transfer_receiver_info ?? null;
+    const trParts = flattenObjectStrings(trRaw);
+    const tr = trParts.join("|");
+    const at = extractTagTexts([...(Array.isArray(ord.address_tag) ? ord.address_tag : []), ...(Array.isArray(rec.address_tag) ? rec.address_tag : [])]);
+    const st = extractTagTexts(ord.shop_order_tag);
+    const remHit = REMOTE_PROVINCE_RE.exec([p, c, d, tr].filter(Boolean).join(" "));
+    if (remHit) riskAlerts.push("订单 " + labelId + " 收货地址位于偏远/特殊地区（" + remHit[0] + "），禁止自动发件");
+    if (trParts.length > 0 || trRaw === true) riskAlerts.push("订单 " + labelId + " 存在转寄/改址记录（transfer_receiver_info），禁止自动发件");
+    const modTag = [...at, ...st].find((tag) => ADDR_MOD_TAG_RE.test(tag));
+    if (modTag) riskAlerts.push("订单 " + labelId + " 存在地址风险/改址标签（" + modTag.slice(0, 40) + "），禁止自动发件");
+    const fp = JSON.stringify(includeContactInFp
+      ? { p, c, t, s, d, n: String(rec.post_receiver ?? rec.receiver_name ?? "").trim(), m: String(rec.post_tel ?? rec.mobile ?? "").trim(), tr, at, st }
+      : { p, c, t, s, d, tr, at, st });
+    if (shopOrderId) {
+      addressFingerprints[shopOrderId] = fp;
+      shopOrderToTargetIds[shopOrderId] = [...new Set([...(shopOrderToTargetIds[shopOrderId] || []), ...hitIds])];
+    }
+    for (const id of hitIds) addressFingerprints[id] = fp;
+    matchedOrders.push(ord);
+    selectedOrderIds.push(...hitIds);
+  }
+  return { matchedOrders, selectedOrderIds: [...new Set(selectedOrderIds)], rowRefundedOrderIds: [...new Set(rowRefundedOrderIds)], riskAlerts, addressFingerprints, shopOrderToTargetIds };
+};
+`;
