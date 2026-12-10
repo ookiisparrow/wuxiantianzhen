@@ -1,26 +1,16 @@
 import { AppError, ERROR_CODES } from "@wxtz/shared";
 
 const DEFAULT_MAX_STRING_LEN = 2048;
-const DEFAULT_MAX_STRING_ARRAY_ITEMS = 5000;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_OBJECT_SCAN_DEPTH = 16;
-
-function bad(msg: string): never {
-  throw new AppError(ERROR_CODES.VALIDATION_ERROR, msg);
-}
-
-function opt<T, A extends unknown[]>(fn: (value: unknown, field: string, ...args: A) => T) {
-  return (value: unknown, field: string, ...args: A): T | undefined =>
-    value === undefined || value === null ? undefined : fn(value, field, ...args);
-}
-
+function bad(msg: string): never { throw new AppError(ERROR_CODES.VALIDATION_ERROR, msg); }
+const opt = <T, A extends unknown[]>(fn: (v: unknown, f: string, ...a: A) => T) =>
+  (v: unknown, f: string, ...a: A): T | undefined => (v === undefined || v === null ? undefined : fn(v, f, ...a));
 function checkString(value: unknown, field: string, maxLen: number): string {
   if (typeof value !== "string") bad(`参数 ${field} 必须为字符串`);
   const trimmed = value.trim();
   if (trimmed.length > maxLen) bad(`参数 ${field} 长度不能超过 ${maxLen} 字符`);
   return trimmed;
 }
-
 export function requireString(value: unknown, field: string, maxLen = DEFAULT_MAX_STRING_LEN): string {
   if (typeof value !== "string") bad(`参数 ${field} 必须为非空字符串`);
   const trimmed = value.trim();
@@ -28,109 +18,67 @@ export function requireString(value: unknown, field: string, maxLen = DEFAULT_MA
   if (trimmed.length > maxLen) bad(`参数 ${field} 长度不能超过 ${maxLen} 字符`);
   return trimmed;
 }
-
 export function optionalString(value: unknown, field: string, maxLen = DEFAULT_MAX_STRING_LEN): string | undefined {
   if (value === undefined || value === null) return undefined;
-  const trimmed = checkString(value, field, maxLen);
-  return trimmed.length === 0 ? undefined : trimmed;
+  return checkString(value, field, maxLen) || undefined;
 }
-
-export function allowEmptyString(
-  value: unknown,
-  field: string,
-  fallback = "",
-  maxLen = DEFAULT_MAX_STRING_LEN,
-): string {
-  return value === undefined || value === null ? fallback : checkString(value, field, maxLen);
-}
-
+export const allowEmptyString = (value: unknown, field: string, fallback = "", maxLen = DEFAULT_MAX_STRING_LEN): string =>
+  value === undefined || value === null ? fallback : checkString(value, field, maxLen);
 export function requireEnum<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
   const s = requireString(value, field);
   if (!(allowed as readonly string[]).includes(s)) bad(`参数 ${field} 必须为 ${allowed.join("、")} 之一`);
   return s as T;
 }
-
-export function optionalEnum<T extends string>(
-  value: unknown,
-  field: string,
-  allowed: readonly T[],
-): T | undefined {
+export function optionalEnum<T extends string>(value: unknown, field: string, allowed: readonly T[]): T | undefined {
   const s = optionalString(value, field);
   if (s === undefined) return undefined;
   if (!(allowed as readonly string[]).includes(s)) bad(`参数 ${field} 必须为 ${allowed.join("、")} 之一`);
   return s as T;
 }
-
 export function requireInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value)) bad(`参数 ${field} 必须为安全整数`);
   return value;
 }
-
-export function requirePositiveInt(value: unknown, field: string): number {
-  const n = requireInt(value, field);
-  if (n <= 0) bad(`参数 ${field} 必须为正整数`);
-  return n;
-}
-
-export function requireNonNegativeInt(value: unknown, field: string): number {
-  const n = requireInt(value, field);
-  if (n < 0) bad(`参数 ${field} 必须为非负整数`);
-  return n;
-}
-
+export function requirePositiveInt(value: unknown, field: string): number { const n = requireInt(value, field); if (n <= 0) bad(`参数 ${field} 必须为正整数`); return n; }
+export function requireNonNegativeInt(value: unknown, field: string): number { const n = requireInt(value, field); if (n < 0) bad(`参数 ${field} 必须为非负整数`); return n; }
 export function requireBoundedInt(value: unknown, field: string, min: number, max: number): number {
   const n = requireInt(value, field);
   if (n < min || n > max) bad(`参数 ${field} 必须在 ${min} 到 ${max} 之间`);
   return n;
 }
-
 export function requireFiniteNumber(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) bad(`参数 ${field} 必须为有效数字`);
   return value;
 }
-
 export function requireBoolean(value: unknown, field: string): boolean {
   if (typeof value !== "boolean") bad(`参数 ${field} 必须为布尔值`);
   return value;
 }
-
 export const optionalInt = opt(requireInt);
 export const optionalPositiveInt = opt(requirePositiveInt);
 export const optionalNonNegativeInt = opt(requireNonNegativeInt);
 export const optionalBoundedInt = opt(requireBoundedInt);
 export const optionalFiniteNumber = opt(requireFiniteNumber);
 export const optionalBoolean = opt(requireBoolean);
-
 export function requireArray(value: unknown, field: string, maxItems?: number): unknown[] {
   if (!Array.isArray(value)) bad(`参数 ${field} 必须为数组`);
   if (maxItems !== undefined && value.length > maxItems) bad(`参数 ${field} 最多允许 ${maxItems} 项`);
   return value;
 }
-
-export function optionalStringArray(
-  value: unknown,
-  field: string,
-  maxItems = DEFAULT_MAX_STRING_ARRAY_ITEMS,
-  maxItemLen = DEFAULT_MAX_STRING_LEN,
-): string[] {
+export function optionalStringArray(value: unknown, field: string, maxItems = 5000, maxItemLen = DEFAULT_MAX_STRING_LEN): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) bad(`参数 ${field} 必须为字符串数组`);
   if (value.length > maxItems) bad(`参数 ${field} 最多允许 ${maxItems} 项`);
   return value.map((item, idx) => requireString(item, `${field}[${idx}]`, maxItemLen));
 }
-
 function assertNoForbiddenKeys(value: unknown, field: string, depth: number): void {
-  if (depth > MAX_OBJECT_SCAN_DEPTH || !value || typeof value !== "object") return;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) assertNoForbiddenKeys(value[i], `${field}[${i}]`, depth + 1);
-    return;
-  }
+  if (depth > 16 || !value || typeof value !== "object") return;
+  if (Array.isArray(value)) { for (let i = 0; i < value.length; i++) assertNoForbiddenKeys(value[i], `${field}[${i}]`, depth + 1); return; }
   for (const key of Object.keys(value)) {
     if (FORBIDDEN_OBJECT_KEYS.has(key)) bad(`参数 ${field} 包含非法保留键名：${key}`);
     assertNoForbiddenKeys((value as Record<string, unknown>)[key], `${field}.${key}`, depth + 1);
   }
 }
-
 export function requirePlainObject(value: unknown, field: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) bad(`参数 ${field} 必须为对象`);
   assertNoForbiddenKeys(value, field, 0);

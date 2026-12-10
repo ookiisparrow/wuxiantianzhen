@@ -19,9 +19,7 @@ export * from "./kit/alerts.ts";
 export * from "./kit/analytics.ts";
 export * from "./kit/doudian.ts";
 export * from "./kit/resilience.ts";
-
 export * from "./ports/index.ts";
-
 export * from "./services/douyinCsv.ts";
 export * from "./services/dispatch.ts";
 export * from "./services/fulfillment.ts";
@@ -30,7 +28,6 @@ export * from "./services/funnel.ts";
 export * from "./services/buyerMall.ts";
 export * from "./services/catalogAdmin.ts";
 export * from "./services/governance.ts";
-
 export * from "./runtime/wxCloudAdapter.ts";
 export * from "./runtime/adminJwt.ts";
 export * from "./runtime/router.ts";

@@ -4,7 +4,6 @@ import type { OrderChannel } from "@wxtz/shared";
 function prefixedId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36).padStart(9, "0")}${crypto.randomBytes(5).toString("hex")}`;
 }
-
 export const newUserId = (): string => prefixedId("usr");
 export const newAddressId = (): string => prefixedId("addr");
 export const newOrderId = (): string => prefixedId("ord");
@@ -15,7 +14,6 @@ export const newAuditId = (): string => prefixedId("aud");
 export const newNotificationId = (): string => prefixedId("ntf");
 export const newProductId = (): string => prefixedId("prod");
 export const newPatternId = (): string => prefixedId("pat");
-
 export const recruitFunnelId = (userId: string): string => `funnel_${userId}`;
 export const reviewerAccountId = (username: string): string => `revacc_${username.trim().toLowerCase()}`;
 export const weaverAccountId = (userId: string): string => `acc_${userId}`;
@@ -30,7 +28,6 @@ export const refundId = (orderId: string, seq: number): string => `ref_${orderId
 export const yarnClaimId = (weaverId: string, weekKey: string): string => `claim_${weaverId}_${weekKey}`;
 export const bagStickerId = (code: string): string => `stk_${code}`;
 export const restockReminderId = (userId: string, skuCode: string): string => `ntf_restock_${userId}_${skuCode}`;
-
 export const ledgerKeyPay = (orderId: string): string => `pay:${orderId}`;
 export const ledgerKeyAccrue = (pkgId: string): string => `accrue:${pkgId}`;
 export const ledgerKeyYarnOut = (claimId: string): string => `yarn_out:${claimId}`;

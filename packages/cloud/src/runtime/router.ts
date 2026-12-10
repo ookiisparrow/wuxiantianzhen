@@ -4,37 +4,34 @@ import type { ApiResponse, CloudRequestContext, RouteContext, RouteHandler, Rout
 
 export type { ApiResponse, CloudRequestContext, ProductDoc, RouteContext, RouteHandler, RouteMap, WebhookSecretsConfig };
 export { requireAdminSession } from "./routes/guards.ts";
-
 type ChunkLoader = () => Promise<RouteMap>;
-
 function memoizeChunk(importer: () => Promise<{ routes: RouteMap }>): ChunkLoader {
   let cached: Promise<RouteMap> | null = null;
   return () => (cached ??= importer().then((m) => m.routes).catch((err: unknown) => { cached = null; throw err; }));
 }
-
 const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[]]> = [
   [memoizeChunk(() => import("./routes/auth.ts")), ["auth.login"]],
   [memoizeChunk(() => import("./routes/weaver.ts")), [
     "weaver.funnelStep1", "weaver.unlockExamSample", "weaver.submitTrialPhotos", "weaver.scheduleSampleShipment",
     "weaver.signContract", "weaver.confirmStarterKitReceived", "weaver.dashboard", "weaver.saveBankCard",
     "weaver.saveAddress", "weaver.reportTrackingNo", "weaver.reportCourierNoShow", "weaver.resolveEarlyRefundChoice",
-    "weaver.respondOffer", "weaver.getHeadPattern",
-    "weaver.getPatternSignedUrl", "weaver.releaseOrder", "weaver.submitFinishedWork", "weaver.sealAndSubmit",
-    "weaver.saveYarnDraft", "weaver.submitYarnClaim", "weaver.cancelYarnClaim", "weaver.confirmYarnReceived",
-    "weaver.setAcceptingOrders", "weaver.requestExit", "weaver.submitTicket", "weaver.myTickets",
+    "weaver.respondOffer", "weaver.getHeadPattern", "weaver.getPatternSignedUrl", "weaver.releaseOrder",
+    "weaver.submitFinishedWork", "weaver.sealAndSubmit", "weaver.saveYarnDraft", "weaver.submitYarnClaim",
+    "weaver.cancelYarnClaim", "weaver.confirmYarnReceived", "weaver.setAcceptingOrders", "weaver.requestExit",
+    "weaver.submitTicket", "weaver.myTickets",
   ]],
-  [memoizeChunk(() => import("./routes/reviewer.ts")), [
-    "reviewer.login", "reviewer.listPending", "reviewer.getCard", "reviewer.decide", "reviewer.listHistory",
-  ]],
+  [memoizeChunk(() => import("./routes/reviewer.ts")), ["reviewer.login", "reviewer.listPending", "reviewer.getCard", "reviewer.decide", "reviewer.listHistory"]],
   [memoizeChunk(() => import("./routes/buyer.ts")), [
     "buyer.listCatalog", "buyer.saveAddress", "buyer.checkSellability", "buyer.createOrder", "buyer.listOrders",
     "buyer.confirmReceipt", "buyer.requestRefund", "buyer.subscribeRestock", "buyer.submitTicket", "buyer.myTickets",
   ]],
   [memoizeChunk(() => import("./routes/admin.ts")), [
-    "admin.login", "admin.refreshSession", "admin.issueDeviceSession", "admin.listDeviceSessions", "admin.revokeDeviceSession", "admin.overview", "admin.shipStarterKit", "admin.funnelPassPortfolio", "admin.funnelApproveContract",
+    "admin.login", "admin.refreshSession", "admin.issueDeviceSession", "admin.listDeviceSessions", "admin.revokeDeviceSession",
+    "admin.overview", "admin.shipStarterKit", "admin.funnelPassPortfolio", "admin.funnelApproveContract",
     "admin.funnelSampleInspect", "admin.funnelReleaseWaitCapacity", "admin.funnelPassTrialPhotos", "admin.arbitratePhotoReview",
     "admin.upsertReviewer", "admin.listReviewers", "admin.reassignManualHold", "admin.listTickets", "admin.resolveTicket",
-    "admin.setConfig", "admin.getConfig", "admin.getSettingsSnapshot", "admin.updateSettings", "admin.generateBagStickers", "admin.recordBagStickerReplenish", "admin.confirmPackageSigned", "admin.upsertWeaverProfile", "admin.manageWeaverStatus",
+    "admin.setConfig", "admin.getConfig", "admin.getSettingsSnapshot", "admin.updateSettings", "admin.generateBagStickers",
+    "admin.recordBagStickerReplenish", "admin.confirmPackageSigned", "admin.upsertWeaverProfile", "admin.manageWeaverStatus",
     "admin.liveSafeStockPlan", "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.promoteWeaverPool",
     "admin.syncWeaverDoudianAddress", "admin.listDoudianDispatchQueue", "admin.getCopilotStateSnapshot",
     "admin.recordAutoReship", "admin.recordSyncedDoudianFlags", "admin.reconcileDouyinShippingBills",
@@ -45,9 +42,8 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.recordPackageLogisticsLoss", "admin.recordCourierClaimRecovery",
     "admin.releaseAftersaleHold", "admin.confirmDouyinPickupCancelled", "admin.resolveInTransitReturn",
     "admin.confirmPendingAftersaleRefund", "admin.updateAftersaleReturnTracking",
-    "admin.upsertYarn", "admin.upsertPatternModule",
-    "admin.upsertPattern", "admin.upsertStyle", "admin.bindStyleDoudianProduct", "admin.upsertProduct",
-    "admin.listCatalogStudioAssets", "admin.publishUnifiedCatalogItem",
+    "admin.upsertYarn", "admin.upsertPatternModule", "admin.upsertPattern", "admin.upsertStyle",
+    "admin.bindStyleDoudianProduct", "admin.upsertProduct", "admin.listCatalogStudioAssets", "admin.publishUnifiedCatalogItem",
     "admin.listWeavers", "admin.toggleStyleEnrollment", "admin.getRecruitAdminState", "admin.getAnalyticsSummary",
     "admin.systemHealthCheck", "admin.listDeadLetters", "admin.resolveDeadLetter",
   ]],
@@ -56,24 +52,14 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "cron.dailySettleAndReconcile", "cron.dailyDueAndStockAlert", "cron.weeklyGovernance",
   ]],
 ];
-
 const ACTION_CHUNK_LOADERS: Readonly<Record<string, ChunkLoader>> = Object.freeze(
   Object.fromEntries(CHUNK_ACTION_GROUPS.flatMap(([loader, actions]) => actions.map((a) => [a, loader] as const))),
 );
-
 export const REGISTERED_CLOUD_ACTIONS: readonly string[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS));
-
-const newRequestId = (nowMs: number): string => `req_${nowMs.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
-
-export async function dispatchCloudAction(
-  ctx: CloudRequestContext,
-  action: string,
-  payload: Record<string, any> = {},
-): Promise<ApiResponse> {
+export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, any> = {}): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
-  const requestId = newRequestId(now);
+  const requestId = `req_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
   const bankCryptoSecret = ctx.bankCryptoSecret ?? process.env.WXTZ_BANK_CRYPTO_KEY;
-
   try {
     const loader = Object.hasOwn(ACTION_CHUNK_LOADERS, action) ? ACTION_CHUNK_LOADERS[action] : undefined;
     if (!loader) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
@@ -83,18 +69,10 @@ export async function dispatchCloudAction(
     const routes = await loader();
     const handler = Object.hasOwn(routes, action) ? routes[action] : undefined;
     if (!handler) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
-    const rc: RouteContext = { ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId };
-    return { ok: true, data: await handler(rc, (payload ?? {}) as Record<string, unknown>) };
+    return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, (payload ?? {}) as Record<string, unknown>) };
   } catch (err: unknown) {
-    if (err instanceof AppError) {
-      return { ok: false, code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}), requestId };
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    const stack = err instanceof Error ? err.stack : undefined;
-    console.error(JSON.stringify({
-      level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown",
-      code: "INTERNAL_ERROR", message, ...(stack ? { stack } : {}),
-    }));
+    if (err instanceof AppError) return { ok: false, code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}), requestId };
+    console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
     return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId };
   }
 }

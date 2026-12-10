@@ -1,9 +1,8 @@
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC,
-  asNonNegativeFen, canTransition, formatDoudianAddressAlias, formatWeaverShortCode,
-  inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq,
-  type AddressDoc, type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc,
-  type RegionCode, type ShippingMode, type SilentPoolTier, type SystemConfigDoc, type UserDoc,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
+  formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
+  type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShippingMode,
+  type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
 import { readConfigValue } from "../kit/config.ts";
@@ -15,330 +14,174 @@ import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString 
 import { transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
-const MAX_SAMPLE_PICKUP_RESCHEDULES = 3;
-const MAX_WEAVER_NO_ALLOC_RETRIES = 64;
-const MAX_D1_AUTO_SLOTS = 500;
+const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 500;
 const WEAVER_NO_COLLISION_SENTINEL = "WXTZ_WEAVER_NO_COLLISION_RETRY";
-
 const formatFunnelReviewId = (kind: "portfolio" | "trial", userId: string, cycleNo: number, attemptNo: number): string =>
   cycleNo > 1 ? `rev_${kind}_${userId}_c${cycleNo}_${attemptNo}` : `rev_${kind}_${userId}_${attemptNo}`;
 const weaverNoReservationId = (code: string): string => `weaverNo_${code}`;
-const weaverSeqConfigId = (provCode: string, yearTwo: number): string =>
-  `weaverSeq_${provCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}`;
-const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string =>
-  `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
-const weaverSeqExhaustedError = (provCode: string) =>
-  new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
-
-async function upsertCasDocTx<T extends BaseDoc>(
-  tx: DbAdapter, col: CollectionName, existing: T | null, guard: (cur: T) => boolean, nextDoc: T, onConflict: () => never,
-): Promise<void> {
+const weaverSeqConfigId = (provCode: string, yearTwo: number): string => `weaverSeq_${provCode}${String(Math.abs(Math.trunc(yearTwo)) % 100).padStart(2, "0")}`;
+const samplePickupReschedConfigId = (funnelId: string, cycleNo: number, sampleAttempts: number): string => `samplePickupResched_${funnelId}_c${cycleNo}_a${sampleAttempts}`;
+const weaverSeqExhaustedError = (provCode: string) => new AppError(ERROR_CODES.VALIDATION_ERROR, `省份 ${provCode} 年度织女短编号序列已耗尽（超过 999），请联系研发扩容`);
+async function upsertCasDocTx<T extends BaseDoc>(tx: DbAdapter, col: CollectionName, existing: T | null, guard: (cur: T) => boolean, nextDoc: T, onConflict: () => never): Promise<void> {
   const ok = existing ? (await tx.atomicUpdate<T>(col, nextDoc._id, guard, () => nextDoc)).updated : (await tx.insert<T>(col, nextDoc)).inserted;
   if (!ok) onConflict();
 }
-
 async function updateFunnelCas(
-  db: DbAdapter,
-  cur: RecruitFunnelDoc,
-  extraGuard: (doc: RecruitFunnelDoc) => boolean,
-  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "version" | "updatedAt">>,
-  conflictMsg: string,
-  now: number,
+  db: DbAdapter, cur: RecruitFunnelDoc, extraGuard: (doc: RecruitFunnelDoc) => boolean,
+  patch: Partial<Omit<RecruitFunnelDoc, "_id" | "version" | "updatedAt">>, conflictMsg: string, now: number,
 ): Promise<RecruitFunnelDoc> {
-  const upd = await db.atomicUpdate<RecruitFunnelDoc>(
-    COLLECTIONS.RECRUIT_FUNNEL, cur._id,
-    (doc) => doc.version === cur.version && extraGuard(doc),
-    (doc) => ({ ...doc, ...patch, version: doc.version + 1, updatedAt: now }),
-  );
+  const upd = await db.atomicUpdate<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, cur._id, (doc) => doc.version === cur.version && extraGuard(doc), (doc) => ({ ...doc, ...patch, version: doc.version + 1, updatedAt: now }));
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return upd.doc;
 }
-
 async function mustAdvanceFunnelStageTx(
-  tx: DbAdapter,
-  funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">,
-  toStage: RecruitFunnelDoc["stage"],
-  now: number,
-  conflictMsg: string,
-  funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>,
-  userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
+  tx: DbAdapter, funnel: Pick<RecruitFunnelDoc, "_id" | "userId" | "stage" | "version">, toStage: RecruitFunnelDoc["stage"], now: number, conflictMsg: string,
+  funnelPatch?: (cur: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch?: (cur: UserDoc) => Partial<Omit<UserDoc, "_id">>,
 ): Promise<RecruitFunnelDoc> {
   const res = await advanceFunnelStageTx(tx, funnel, toStage, now, funnelPatch, userPatch);
   if (!res.updated || !res.funnel) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
   return res.funnel;
 }
-
-function buildFunnelPhotoReview(p: {
-  _id: string; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: string;
-  photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number;
-}): PhotoReviewDoc {
-  return {
-    _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId,
-    ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
-    photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false,
-    requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
-  };
-}
-
+const buildFunnelPhotoReview = (p: { _id: string; scene: "funnel_portfolio" | "funnel_trial"; targetId: string; weaverId: string; photoFileIds: string[]; photoSlots?: PhotoReviewDoc["photoSlots"]; now: number }): PhotoReviewDoc => ({
+  _id: p._id, scene: p.scene, targetId: p.targetId, weaverId: p.weaverId, ...(p.photoSlots ? { photoSlots: p.photoSlots } : {}),
+  photoFileIds: p.photoFileIds, imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: p.now + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: p.now,
+});
 async function assertNoBlockingReviewTx(tx: DbAdapter, reviewId: string | undefined, pendingMsg: string, approvedMsg: string): Promise<void> {
   if (!reviewId) return;
   const prevRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, reviewId);
   if (prevRev && (prevRev.status === "pending" || prevRev.status === "needs_admin")) throw new AppError(ERROR_CODES.CAS_CONFLICT, pendingMsg);
   if (prevRev?.status === "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, approvedMsg);
 }
-
-const bestEffortCancelPickup = (logistics: LogisticsPort, taskId: string, reason: string, orderId?: string) =>
-  logistics.cancelPickup(taskId, reason, orderId, "sender_cod").catch(() => {});
-
+const bestEffortCancelPickup = (logistics: LogisticsPort, taskId: string, reason: string, orderId?: string) => logistics.cancelPickup(taskId, reason, orderId, "sender_cod").catch(() => {});
 export async function submitFunnelEntryStep1(
   db: DbAdapter,
-  params: {
-    userId: string; province: string; city: string; activeRecruitRegions: readonly RegionCode[];
-    ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[]; nowUtcMs?: number;
-  },
+  params: { userId: string; province: string; city: string; activeRecruitRegions: readonly RegionCode[]; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[]; nowUtcMs?: number },
 ): Promise<{ passedQuizAndRegion: boolean; stage: RecruitFunnelDoc["stage"]; silentPool?: SilentPoolTier; reason?: string }> {
   const now = params.nowUtcMs ?? Date.now();
   if (params.ageConfirmed === false) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "报名接单须年满 18 周岁");
-  const province = requireString(params.province, "province");
-  const city = requireString(params.city, "city");
+  const province = requireString(params.province, "province"), city = requireString(params.city, "city");
   requireNonNegativeInt(params.quizCorrectCount, "quizCorrectCount");
-  if (requireArray(params.portfolioPhotoFileIds, "portfolioPhotoFileIds").length < 3) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请至少上传 3 张历史钩织作品照");
-  }
-
-  const fId = recruitFunnelId(params.userId);
-  const region = inferRegionFromProvince(province);
-  const regionOk = params.activeRecruitRegions.includes(region);
-  const silentPool: SilentPoolTier = regionOk ? "priority" : "reserve";
-  const quizOk = params.quizCorrectCount >= 7;
-
+  if (requireArray(params.portfolioPhotoFileIds, "portfolioPhotoFileIds").length < 3) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请至少上传 3 张历史钩织作品照");
+  const fId = recruitFunnelId(params.userId), region = inferRegionFromProvince(province);
+  const regionOk = params.activeRecruitRegions.includes(region), silentPool: SilentPoolTier = regionOk ? "priority" : "reserve", quizOk = params.quizCorrectCount >= 7;
   return db.transaction(async (tx) => {
-    const [existing, userDoc] = await Promise.all([
-      tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId),
-      tx.get<UserDoc>(COLLECTIONS.USERS, params.userId),
-    ]);
-    if (existing?.stage === "rejected" && existing.cooldownUntil && now < existing.cooldownUntil) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, "当前处于 30 天冷却期内，期满后可重新申请");
-    }
-
+    const [existing, userDoc] = await Promise.all([tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), tx.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
+    if (existing?.stage === "rejected" && existing.cooldownUntil && now < existing.cooldownUntil) throw new AppError(ERROR_CODES.FORBIDDEN, "当前处于 30 天冷却期内，期满后可重新申请");
     const isReapplyingAfterExit = Boolean(existing?.exitedAt) || existing?.depositStatus === "refunded" || userDoc?.exitStatus === "exited";
-    if (existing && existing.stage !== "apply_entry" && existing.stage !== "rejected" && !isReapplyingAfterExit) {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前漏斗阶段 (${existing.stage}) 不可重复提交报名入口`);
-    }
-    if (!existing && userDoc?.funnelStage && !["none", "apply_entry", "rejected"].includes(userDoc.funnelStage)) {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前账号状态 (${userDoc.funnelStage}) 不可重复提交报名入口`);
-    }
+    if (existing && existing.stage !== "apply_entry" && existing.stage !== "rejected" && !isReapplyingAfterExit) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前漏斗阶段 (${existing.stage}) 不可重复提交报名入口`);
+    if (!existing && userDoc?.funnelStage && !["none", "apply_entry", "rejected"].includes(userDoc.funnelStage)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前账号状态 (${userDoc.funnelStage}) 不可重复提交报名入口`);
     if (existing?.stage === "apply_entry" && !isReapplyingAfterExit) {
       await assertNoBlockingReviewTx(tx, existing.portfolioReviewId, "历史作品集正在审核中，请等待审核结果", "历史作品集已通过审核，请直接解锁考级小样");
     }
-
     const isStartingNewCycle = Boolean(existing && (existing.stage === "rejected" || isReapplyingAfterExit));
     const nextCycleNo = isStartingNewCycle ? (existing!.cycleNo ?? 1) + 1 : (existing?.cycleNo ?? 1);
     const nextAttempts = (existing && !isStartingNewCycle ? existing.quizAttempts : 0) + 1;
     const exceeded = !quizOk && nextAttempts > 2;
-    const portfolioAttemptNo = quizOk
-      ? isStartingNewCycle ? 1 : (existing?.portfolioAttempts ?? 0) + 1
-      : isStartingNewCycle ? 0 : (existing?.portfolioAttempts ?? 0);
+    const portfolioAttemptNo = quizOk ? (isStartingNewCycle ? 1 : (existing?.portfolioAttempts ?? 0) + 1) : (isStartingNewCycle ? 0 : (existing?.portfolioAttempts ?? 0));
     const reviewId = quizOk ? formatFunnelReviewId("portfolio", params.userId, nextCycleNo, portfolioAttemptNo) : undefined;
-
     const doc: RecruitFunnelDoc = {
-      _id: fId, userId: params.userId, stage: exceeded ? "rejected" : "apply_entry", cycleNo: nextCycleNo,
-      silentPool, regionCheckPassed: regionOk, ageConfirmed: true, quizAttempts: nextAttempts,
-      portfolioAttempts: portfolioAttemptNo, ...(reviewId ? { portfolioReviewId: reviewId } : {}),
-      portfolioRejected: false, trialAttempts: 0, sampleAttempts: 0, depositStatus: "abolished",
-      cooldownUntil: exceeded ? now + 30 * DAY_MS : undefined, version: (existing?.version ?? 0) + 1, updatedAt: now,
+      _id: fId, userId: params.userId, stage: exceeded ? "rejected" : "apply_entry", cycleNo: nextCycleNo, silentPool, regionCheckPassed: regionOk, ageConfirmed: true,
+      quizAttempts: nextAttempts, portfolioAttempts: portfolioAttemptNo, ...(reviewId ? { portfolioReviewId: reviewId } : {}), portfolioRejected: false, trialAttempts: 0,
+      sampleAttempts: 0, depositStatus: "abolished", cooldownUntil: exceeded ? now + 30 * DAY_MS : undefined, version: (existing?.version ?? 0) + 1, updatedAt: now,
     };
-
     if (quizOk) {
-      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({
-        ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`,
-        ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now,
-      }));
+      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, regionCode: region, poolTier: silentPool, cityQuotaKey: `${province}-${city}`, ageConfirmedAt: u.ageConfirmedAt ?? now, funnelStage: "apply_entry", updatedAt: now }));
     }
-    await upsertCasDocTx(tx, COLLECTIONS.RECRUIT_FUNNEL, existing, (cur) => cur.version === existing!.version, doc, () => {
-      throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试");
-    });
-
+    await upsertCasDocTx(tx, COLLECTIONS.RECRUIT_FUNNEL, existing, (cur) => cur.version === existing!.version, doc, () => { throw new AppError(ERROR_CODES.CAS_CONFLICT, "报名状态并发冲突，请重试"); });
     if (!quizOk) {
-      if (exceeded) {
-        await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
-      }
-      return {
-        passedQuizAndRegion: false, stage: doc.stage, silentPool,
-        reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答",
-      };
+      if (exceeded) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({ ...u, funnelStage: "rejected", updatedAt: now }));
+      return { passedQuizAndRegion: false, stage: doc.stage, silentPool, reason: exceeded ? "基础常识测验超过 2 次未通过，进入 30 天冷却期" : "基础常识测验未达标，请重答" };
     }
-
-    await tx.put(
-      COLLECTIONS.PHOTO_REVIEWS,
-      buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }),
-    );
+    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId!, scene: "funnel_portfolio", targetId: fId, weaverId: params.userId, photoFileIds: [...params.portfolioPhotoFileIds], now }));
     return { passedQuizAndRegion: true, stage: "apply_entry", silentPool };
   });
 }
-
 export async function passPortfolioAndUnlockExamSample(
-  db: DbAdapter,
-  params: { userId: string; examSampleCode?: string; requireApprovedPortfolio?: boolean; nowUtcMs?: number },
+  db: DbAdapter, params: { userId: string; examSampleCode?: string; requireApprovedPortfolio?: boolean; nowUtcMs?: number },
 ): Promise<RecruitFunnelDoc> {
-  const now = params.nowUtcMs ?? Date.now();
-  const fId = recruitFunnelId(params.userId);
+  const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-  if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "trial_make")) {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前漏斗阶段不可解锁考级小样");
-  }
-
+  if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "trial_make")) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前漏斗阶段不可解锁考级小样");
   if (params.requireApprovedPortfolio) {
     const expectedReviewId = cur.portfolioReviewId ?? (cur.portfolioAttempts > 0 ? `rev_portfolio_${params.userId}_${cur.portfolioAttempts}` : undefined);
     const portfolioApproved = expectedReviewId
-      ? (() => db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, expectedReviewId).then((rev) =>
-          Boolean(rev && rev.scene === "funnel_portfolio" && rev.targetId === fId && rev.status === "approved"),
-        ))()
-      : db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { scene: "funnel_portfolio", targetId: fId, status: "approved" }, undefined, { limit: 1 })
-          .then((list) => list.length > 0);
-    if (!(await portfolioApproved)) throw new AppError(ERROR_CODES.FORBIDDEN, "历史作品集盲审通过后方可解锁考级小样");
+      ? await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, expectedReviewId).then((rev) => Boolean(rev && rev.scene === "funnel_portfolio" && rev.targetId === fId && rev.status === "approved"))
+      : (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { scene: "funnel_portfolio", targetId: fId, status: "approved" }, undefined, { limit: 1 })).length > 0;
+    if (!portfolioApproved) throw new AppError(ERROR_CODES.FORBIDDEN, "历史作品集盲审通过后方可解锁考级小样");
   }
-
-  return db.transaction((tx) =>
-    mustAdvanceFunnelStageTx(tx, cur, "trial_make", now, "漏斗状态并发冲突，请刷新重试", () => ({
-      examSampleCode: params.examSampleCode ?? "EXAM-SAMPLE-NON-SALE-01",
-    })),
-  );
+  return db.transaction((tx) => mustAdvanceFunnelStageTx(tx, cur, "trial_make", now, "漏斗状态并发冲突，请刷新重试", () => ({ examSampleCode: params.examSampleCode ?? "EXAM-SAMPLE-NON-SALE-01" })));
 }
-
 export async function submitFunnelTrialPhotos(
-  db: DbAdapter,
-  params: { userId: string; frontPhotoFileId: string; sidePhotoFileId: string; nowUtcMs?: number },
+  db: DbAdapter, params: { userId: string; frontPhotoFileId: string; sidePhotoFileId: string; nowUtcMs?: number },
 ): Promise<{ funnel: RecruitFunnelDoc; reviewId: string }> {
-  const now = params.nowUtcMs ?? Date.now();
-  const front = requireString(params.frontPhotoFileId, "frontPhotoFileId");
-  const side = requireString(params.sidePhotoFileId, "sidePhotoFileId");
-  const fId = recruitFunnelId(params.userId);
-
+  const now = params.nowUtcMs ?? Date.now(), front = requireString(params.frontPhotoFileId, "frontPhotoFileId"), side = requireString(params.sidePhotoFileId, "sidePhotoFileId"), fId = recruitFunnelId(params.userId);
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
     if (!cur || cur.stage !== "trial_make") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在考级小样试钩阶段");
     await assertNoBlockingReviewTx(tx, cur.trialReviewId, "当前试钩照片正在审核中，请等待审核结果", "试钩照片已审核通过，无需重复提交");
     if (cur.trialAttempts >= 2) throw new AppError(ERROR_CODES.FORBIDDEN, "试钩照片提交次数已达上限（最多 2 次）");
-
-    const attemptNo = cur.trialAttempts + 1;
-    const reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
-    const funnel = await updateFunnelCas(
-      tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2,
-      { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now,
-    );
-    await tx.put(
-      COLLECTIONS.PHOTO_REVIEWS,
-      buildFunnelPhotoReview({
-        _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: params.userId,
-        photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now,
-      }),
-    );
+    const attemptNo = cur.trialAttempts + 1, reviewId = formatFunnelReviewId("trial", params.userId, cur.cycleNo ?? 1, attemptNo);
+    const funnel = await updateFunnelCas(tx, cur, (d) => d.stage === "trial_make" && d.trialAttempts < 2, { trialAttempts: attemptNo, trialReviewId: reviewId }, "试钩照片提交并发冲突，请刷新重试", now);
+    await tx.put(COLLECTIONS.PHOTO_REVIEWS, buildFunnelPhotoReview({ _id: reviewId, scene: "funnel_trial", targetId: fId, weaverId: params.userId, photoSlots: { frontOnScaleCard: front, sidePlumpness: side }, photoFileIds: [front, side], now }));
     return { funnel, reviewId };
   });
 }
-
 export async function scheduleFunnelSampleShipment(
-  db: DbAdapter,
-  logistics: LogisticsPort,
-  params: {
-    userId: string; mode: ShippingMode; senderAddress?: AddressDoc;
-    receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">;
-    pickupWindow?: string; trackingNo?: string; nowUtcMs?: number;
-  },
+  db: DbAdapter, logistics: LogisticsPort,
+  params: { userId: string; mode: ShippingMode; senderAddress?: AddressDoc; receiverAddress?: Pick<AddressDoc, "contactName" | "contactPhone" | "province" | "city" | "district" | "detail">; pickupWindow?: string; trackingNo?: string; nowUtcMs?: number },
 ): Promise<{ funnel: RecruitFunnelDoc; trackingNo?: string; pickupCode?: string; taskId?: string; carrierCode?: string }> {
-  const now = params.nowUtcMs ?? Date.now();
-  const fId = recruitFunnelId(params.userId);
-  const [cur, existingUser] = await Promise.all([
-    db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId),
-    db.get<UserDoc>(COLLECTIONS.USERS, params.userId),
-  ]);
+  const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
+  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
   if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物小样寄送阶段");
-
   const reschedCfgId = samplePickupReschedConfigId(fId, cur.cycleNo ?? 1, cur.sampleAttempts);
-  const commitShipmentTx = (
-    conflictMsg: string,
-    funnelPatch: (doc: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>,
-    userPatch: Partial<Omit<UserDoc, "_id">>,
-    nextReschedCount = 0,
-  ) =>
+  const commitShipmentTx = (conflictMsg: string, funnelPatch: (doc: RecruitFunnelDoc) => Partial<Omit<RecruitFunnelDoc, "_id" | "stage" | "version">>, userPatch: Partial<Omit<UserDoc, "_id">>, nextReschedCount = 0) =>
     db.transaction(async (tx) => {
       const next = await mustAdvanceFunnelStageTx(tx, cur, "sample_inspect", now, conflictMsg, funnelPatch, () => userPatch);
-      if (nextReschedCount > 0) {
-        await tx.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: reschedCfgId, count: nextReschedCount, value: { count: nextReschedCount }, updatedAt: now });
-      }
+      if (nextReschedCount > 0) await tx.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: reschedCfgId, count: nextReschedCount, value: { count: nextReschedCount }, updatedAt: now });
       return next;
     });
-
   if (params.mode === "auto_pickup") {
     if (!params.senderAddress) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件须先填写取件家庭住址");
     if (!params.receiverAddress) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "未配置实物样品收件仓地址");
     const pickupWindow = params.pickupWindow?.trim() || "今天 14:00-16:00";
-
-    const isSameScheduledRequest = Boolean(
-      cur.samplePickupTaskId && cur.sampleShippingMode === "auto_pickup" && cur.samplePickupWindow === pickupWindow &&
-        existingUser?.defaultSendAddrId === params.senderAddress._id && params.senderAddress.updatedAt <= (cur.sampleShippedAt ?? 0),
-    );
-    if (isSameScheduledRequest) {
+    if (cur.samplePickupTaskId && cur.sampleShippingMode === "auto_pickup" && cur.samplePickupWindow === pickupWindow && existingUser?.defaultSendAddrId === params.senderAddress._id && params.senderAddress.updatedAt <= (cur.sampleShippedAt ?? 0)) {
       return { funnel: cur, trackingNo: cur.sampleTrackingNo, pickupCode: cur.samplePickupCode, taskId: cur.samplePickupTaskId };
     }
-
     let nextReschedCount = 0;
     if (cur.samplePickupTaskId) {
       const prevCount = readConfigValue<number>(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, reschedCfgId), "count", 0);
-      if (prevCount >= MAX_SAMPLE_PICKUP_RESCHEDULES) {
-        throw new AppError(ERROR_CODES.FORBIDDEN, `单次实物寄样改约次数已达上限（最多 ${MAX_SAMPLE_PICKUP_RESCHEDULES} 次），请联系运营协助`);
-      }
+      if (prevCount >= MAX_SAMPLE_PICKUP_RESCHEDULES) throw new AppError(ERROR_CODES.FORBIDDEN, `单次实物寄样改约次数已达上限（最多 ${MAX_SAMPLE_PICKUP_RESCHEDULES} 次），请联系运营协助`);
       nextReschedCount = prevCount + 1;
       await bestEffortCancelPickup(logistics, cur.samplePickupTaskId, "reschedule_sample_pickup", cur.samplePickupOrderId);
     }
-
     const pickup = await logistics.scheduleDoorstepPickup({
-      packageId: nextReschedCount > 0 ? `${fId}_sample_r${nextReschedCount}` : `${fId}_sample`,
-      sender: params.senderAddress, receiver: params.receiverAddress, pickupWindow,
-      privacyWaybill: false, billingMode: "sender_cod", cargoName: "手工钩织考级小样", weightKg: "0.2",
+      packageId: nextReschedCount > 0 ? `${fId}_sample_r${nextReschedCount}` : `${fId}_sample`, sender: params.senderAddress, receiver: params.receiverAddress,
+      pickupWindow, privacyWaybill: false, billingMode: "sender_cod", cargoName: "手工钩织考级小样", weightKg: "0.2",
     });
-
     try {
-      const next = await commitShipmentTx(
-        "寄样预约状态并发冲突，请刷新重试",
-        (doc) => ({
-          sampleShippingMode: "auto_pickup", sampleTrackingNo: pickup.trackingNo ?? doc.sampleTrackingNo,
-          samplePickupWindow: pickupWindow, samplePickupTaskId: pickup.taskId,
-          samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
-        }),
-        { shippingMode: "auto_pickup", defaultSendAddrId: params.senderAddress._id },
-        nextReschedCount,
-      );
+      const next = await commitShipmentTx("寄样预约状态并发冲突，请刷新重试", (doc) => ({
+        sampleShippingMode: "auto_pickup", sampleTrackingNo: pickup.trackingNo ?? doc.sampleTrackingNo, samplePickupWindow: pickupWindow,
+        samplePickupTaskId: pickup.taskId, samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
+      }), { shippingMode: "auto_pickup", defaultSendAddrId: params.senderAddress._id }, nextReschedCount);
       return { funnel: next, trackingNo: pickup.trackingNo, pickupCode: pickup.pickupCode, taskId: pickup.taskId, carrierCode: pickup.carrierCode };
     } catch (err) {
       await bestEffortCancelPickup(logistics, pickup.taskId, "duplicate_sample_pickup", pickup.orderId);
       throw err;
     }
   }
-
   const trackingNo = String(params.trackingNo ?? "").trim();
   if (trackingNo.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写完整的快递单号（至少 6 位）");
   if (cur.samplePickupTaskId) await bestEffortCancelPickup(logistics, cur.samplePickupTaskId, "switch_to_self_dropoff", cur.samplePickupOrderId);
-
-  const next = await commitShipmentTx(
-    "寄样单号保存并发冲突，请刷新重试",
-    () => ({
-      sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, samplePickupTaskId: undefined,
-      samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined, sampleShippedAt: now,
-    }),
-    { shippingMode: "self_dropoff" },
-  );
+  const next = await commitShipmentTx("寄样单号保存并发冲突，请刷新重试", () => ({
+    sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined, sampleShippedAt: now,
+  }), { shippingMode: "self_dropoff" });
   return { funnel: next, trackingNo };
 }
-
 export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: string, nowUtcMs: number = Date.now()): Promise<RecruitFunnelDoc> {
   const fId = recruitFunnelId(userId);
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "sample_inspect")) {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前阶段不可进入实物寄验");
-    }
+    if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "sample_inspect")) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前阶段不可进入实物寄验");
     const next = await mustAdvanceFunnelStageTx(tx, cur, "sample_inspect", nowUtcMs, "试钩审核状态并发冲突", () => ({ trialPassedAt: nowUtcMs }));
     if (cur.trialReviewId) {
       const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, cur.trialReviewId);
@@ -349,11 +192,8 @@ export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: stri
     return next;
   });
 }
-
-/** Step 3 physical sample inspection (max 1 retry; passes to `pending_contract` or `wait_capacity`). */
 export async function recordPhysicalSampleInspection(
-  db: DbAdapter,
-  params: { userId: string; trackingNo: string; passed: boolean; shippingModeConfirmed?: ShippingMode; nowUtcMs?: number },
+  db: DbAdapter, params: { userId: string; trackingNo: string; passed: boolean; shippingModeConfirmed?: ShippingMode; nowUtcMs?: number },
 ): Promise<RecruitFunnelDoc> {
   const now = params.nowUtcMs ?? Date.now();
   let confirmedMode: ShippingMode | undefined;
@@ -363,237 +203,128 @@ export async function recordPhysicalSampleInspection(
     else if (rawMode === "self_dropoff") confirmedMode = "self_dropoff";
     else throw new AppError(ERROR_CODES.VALIDATION_ERROR, `非法发货模式：${rawMode}`);
   }
-
   const fId = recruitFunnelId(params.userId);
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
     if (!cur || cur.stage !== "sample_inspect") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前不在实物样品验收阶段");
-
     const attempts = cur.sampleAttempts + 1;
-    let nextStage: RecruitFunnelDoc["stage"] = "sample_inspect";
-    let cooldownUntil: number | undefined;
+    let nextStage: RecruitFunnelDoc["stage"] = "sample_inspect", cooldownUntil: number | undefined;
     if (params.passed) {
       const gateClosed = readConfigValue<boolean>(await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "recruitGate"), "recommendOpenRecruitment", true) === false;
       nextStage = cur.silentPool === "reserve" || cur.silentPool === "silent_hold" || gateClosed ? "wait_capacity" : "pending_contract";
-    } else if (attempts >= 2) {
-      nextStage = "rejected";
-      cooldownUntil = now + 30 * DAY_MS;
-    }
-
+    } else if (attempts >= 2) { nextStage = "rejected"; cooldownUntil = now + 30 * DAY_MS; }
     const isRetryableFail = !params.passed && nextStage === "sample_inspect";
-    return mustAdvanceFunnelStageTx(
-      tx, cur, nextStage, now, "实物验收状态并发冲突",
-      (doc) => ({
-        sampleAttempts: attempts, sampleShippingMode: confirmedMode ?? doc.sampleShippingMode,
-        sampleTrackingNo: isRetryableFail ? undefined : params.trackingNo,
-        sampleShippedAt: isRetryableFail ? undefined : doc.sampleShippedAt,
-        samplePickupTaskId: isRetryableFail ? undefined : doc.samplePickupTaskId,
-        samplePickupOrderId: isRetryableFail ? undefined : doc.samplePickupOrderId,
-        samplePickupCode: isRetryableFail ? undefined : doc.samplePickupCode,
-        samplePickupWindow: isRetryableFail ? undefined : doc.samplePickupWindow,
-        sampleReceivedAt: now, sampleInspectResult: params.passed ? "pass" : "fail", cooldownUntil,
-      }),
-      (u) => ({ shippingMode: confirmedMode ?? u.shippingMode ?? "auto_pickup" }),
-    );
+    return mustAdvanceFunnelStageTx(tx, cur, nextStage, now, "实物验收状态并发冲突", (doc) => ({
+      sampleAttempts: attempts, sampleShippingMode: confirmedMode ?? doc.sampleShippingMode,
+      sampleTrackingNo: isRetryableFail ? undefined : params.trackingNo,
+      sampleShippedAt: isRetryableFail ? undefined : doc.sampleShippedAt, samplePickupTaskId: isRetryableFail ? undefined : doc.samplePickupTaskId,
+      samplePickupOrderId: isRetryableFail ? undefined : doc.samplePickupOrderId, samplePickupCode: isRetryableFail ? undefined : doc.samplePickupCode,
+      samplePickupWindow: isRetryableFail ? undefined : doc.samplePickupWindow, sampleReceivedAt: now, sampleInspectResult: params.passed ? "pass" : "fail", cooldownUntil,
+    }), (u) => ({ shippingMode: confirmedMode ?? u.shippingMode ?? "auto_pickup" }));
   });
 }
-
 export async function releaseWaitCapacityToContract(db: DbAdapter, params: { userId: string; nowUtcMs?: number }): Promise<RecruitFunnelDoc> {
-  const now = params.nowUtcMs ?? Date.now();
-  const fId = recruitFunnelId(params.userId);
+  const now = params.nowUtcMs ?? Date.now(), fId = recruitFunnelId(params.userId);
   return db.transaction(async (tx) => {
     const cur = await tx.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId);
-    if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "pending_contract") || cur.stage !== "wait_capacity") {
-      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
-    }
+    if (!cur || !canTransition(RECRUIT_FUNNEL_SPEC, cur.stage, "pending_contract") || cur.stage !== "wait_capacity") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前织女不在供需等候池 (wait_capacity)");
     return mustAdvanceFunnelStageTx(tx, cur, "pending_contract", now, "放行状态并发冲突");
   });
 }
-
-async function probeNextAvailableWeaverNo(
-  db: DbAdapter, userId: string, provCode: ProvinceShortCode, yearTwo: number, seqKey: string, minCandidateSeq: number,
-): Promise<{ weaverNo: string; seq: number }> {
+async function probeNextAvailableWeaverNo(db: DbAdapter, userId: string, provCode: ProvinceShortCode, yearTwo: number, seqKey: string, minCandidateSeq: number): Promise<{ weaverNo: string; seq: number }> {
   const storedLastSeq = readConfigValue<number>(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, seqKey), "lastSeq", 100);
   let seq = nextNonFourShortSeq(Math.max(minCandidateSeq, storedLastSeq + 1));
-
   while (seq <= 999) {
     let formatted: string;
     try { formatted = formatWeaverShortCode(provCode, yearTwo, seq); } catch { throw weaverSeqExhaustedError(provCode); }
-    const [resDoc, userHit] = await Promise.all([
-      db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, weaverNoReservationId(formatted)),
-      db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: formatted }, undefined, { limit: 1 }),
-    ]);
+    const [resDoc, userHit] = await Promise.all([db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, weaverNoReservationId(formatted)), db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: formatted }, undefined, { limit: 1 })]);
     const reservedByOther = resDoc !== null && readConfigValue<string | undefined>(resDoc, "ownerUserId", undefined) !== userId;
     if (!reservedByOther && !(userHit[0] && userHit[0]._id !== userId)) return { weaverNo: formatted, seq };
     seq = nextNonFourShortSeq(seq + 1);
   }
   throw weaverSeqExhaustedError(provCode);
 }
-
-async function reserveWeaverNoTx(
-  tx: DbAdapter,
-  p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number },
-): Promise<void> {
-  const failOccupied = (): never => {
-    if (p.isFixed) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${p.weaverNo} 已被占用`);
-    throw new Error(WEAVER_NO_COLLISION_SENTINEL);
-  };
-  const resKey = weaverNoReservationId(p.weaverNo);
-  const existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
+async function reserveWeaverNoTx(tx: DbAdapter, p: { userId: string; weaverNo: string; isFixed: boolean; seqKey: string; allocatedSeq?: number; now: number }): Promise<void> {
+  const failOccupied = (): never => { if (p.isFixed) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${p.weaverNo} 已被占用`); throw new Error(WEAVER_NO_COLLISION_SENTINEL); };
+  const resKey = weaverNoReservationId(p.weaverNo), existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
   if (existingRes) {
     const owner = readConfigValue<string | undefined>(existingRes, "ownerUserId", undefined);
     if (owner && owner !== p.userId) failOccupied();
-  } else if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, {
-    _id: resKey, ownerUserId: p.userId, weaverNo: p.weaverNo, value: { ownerUserId: p.userId, weaverNo: p.weaverNo }, updatedAt: p.now,
-  })).inserted) {
-    failOccupied();
-  }
-
+  } else if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: resKey, ownerUserId: p.userId, weaverNo: p.weaverNo, value: { ownerUserId: p.userId, weaverNo: p.weaverNo }, updatedAt: p.now })).inserted) failOccupied();
   if (p.allocatedSeq !== undefined) {
-    const txSeqDoc = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, p.seqKey);
-    const txLastSeq = readConfigValue<number>(txSeqDoc, "lastSeq", 100);
+    const txSeqDoc = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, p.seqKey), txLastSeq = readConfigValue<number>(txSeqDoc, "lastSeq", 100);
     if (txLastSeq >= p.allocatedSeq) throw new Error(WEAVER_NO_COLLISION_SENTINEL);
-    await upsertCasDocTx(
-      tx, COLLECTIONS.CONFIG, txSeqDoc,
-      (c) => readConfigValue<number>(c, "lastSeq", 100) === txLastSeq,
-      { _id: p.seqKey, lastSeq: p.allocatedSeq, value: { lastSeq: p.allocatedSeq }, updatedAt: p.now },
-      () => { throw new Error(WEAVER_NO_COLLISION_SENTINEL); },
-    );
+    await upsertCasDocTx(tx, COLLECTIONS.CONFIG, txSeqDoc, (c) => readConfigValue<number>(c, "lastSeq", 100) === txLastSeq, { _id: p.seqKey, lastSeq: p.allocatedSeq, value: { lastSeq: p.allocatedSeq }, updatedAt: p.now }, () => { throw new Error(WEAVER_NO_COLLISION_SENTINEL); });
   }
 }
-
-/** Step 4: Online cooperation contract signing (`pending_contract -> approved`, zero deposit, D1 500-slot auto-assign). */
 export async function signContractAndApproveWeaver(
-  db: DbAdapter,
-  params: { userId: string; weaverNo?: string; contractVersion?: string; dailyCapacityMin?: number; nowUtcMs?: number },
+  db: DbAdapter, params: { userId: string; weaverNo?: string; contractVersion?: string; dailyCapacityMin?: number; nowUtcMs?: number },
 ): Promise<UserDoc> {
-  const now = params.nowUtcMs ?? Date.now();
-  const dailyCapacityMin = optionalBoundedInt(params.dailyCapacityMin, "dailyCapacityMin", 1, 1440);
-  const fId = recruitFunnelId(params.userId);
-
-  const [cur, existingUser] = await Promise.all([
-    db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId),
-    db.get<UserDoc>(COLLECTIONS.USERS, params.userId),
-  ]);
+  const now = params.nowUtcMs ?? Date.now(), dailyCapacityMin = optionalBoundedInt(params.dailyCapacityMin, "dailyCapacityMin", 1, 1440), fId = recruitFunnelId(params.userId);
+  const [cur, existingUser] = await Promise.all([db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, fId), db.get<UserDoc>(COLLECTIONS.USERS, params.userId)]);
   if (!cur || cur.stage !== "pending_contract") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "需先通过实物验收进入待签署合作协议阶段");
   if (!existingUser) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
-
   const contractVersion = String(params.contractVersion ?? "v2026.11").trim() || "v2026.11";
   const primaryAddr = await resolveDefaultWeaverSendAddress(db, existingUser);
   const explicitNo = String(params.weaverNo ?? "").trim();
   const isReapplying = existingUser.exitStatus === "exited" || existingUser.funnelStage === "none" || existingUser.doudianAddrSyncState === "retired";
-  const resolvedShippingMode: ShippingMode = isReapplying
-    ? (cur.sampleShippingMode ?? "auto_pickup")
-    : (existingUser.shippingMode ?? cur.sampleShippingMode ?? "auto_pickup");
-
-  let resolvedPool = isReapplying ? undefined : existingUser.pool;
-  let resolvedShopId = isReapplying ? undefined : existingUser.doudianShopId;
-  let resolvedSyncState = isReapplying ? undefined : existingUser.doudianAddrSyncState;
+  const resolvedShippingMode: ShippingMode = isReapplying ? (cur.sampleShippingMode ?? "auto_pickup") : (existingUser.shippingMode ?? cur.sampleShippingMode ?? "auto_pickup");
+  let resolvedPool = isReapplying ? undefined : existingUser.pool, resolvedShopId = isReapplying ? undefined : existingUser.doudianShopId, resolvedSyncState = isReapplying ? undefined : existingUser.doudianAddrSyncState;
   if (!resolvedPool) {
     const canJoinD1 = resolvedShippingMode === "auto_pickup" && (await countOccupiedDoudianShopSlots(db, "D1", params.userId)) < MAX_D1_AUTO_SLOTS;
-    resolvedPool = canJoinD1 ? "live" : "mp";
-    resolvedShopId = canJoinD1 ? "D1" : undefined;
-    resolvedSyncState = canJoinD1 ? "pending_sync" : undefined;
+    resolvedPool = canJoinD1 ? "live" : "mp"; resolvedShopId = canJoinD1 ? "D1" : undefined; resolvedSyncState = canJoinD1 ? "pending_sync" : undefined;
   }
-
   const resolvedRealName = existingUser.realName || primaryAddr?.contactName || existingUser.nickname || "织女";
   const resolvedCapMin = dailyCapacityMin ?? (existingUser.dailyCapacityMin > 0 ? existingUser.dailyCapacityMin : 240);
   const provCode = inferProvinceShortCode(primaryAddr?.province || existingUser.cityQuotaKey?.split("-")[0], existingUser.regionCode ?? "jzh");
   if (explicitNo) {
-    if (!isValidWeaverShortCode(explicitNo)) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `织女短码格式非法（须为 7 位省码且末尾 3 位序号 101-999 避开数字 4，如 ${provCode}26101）：${explicitNo}`,
-      );
-    }
-    if (!explicitNo.startsWith(provCode)) {
-      throw new AppError(
-        ERROR_CODES.VALIDATION_ERROR,
-        `织女短码省码前缀 (${explicitNo.slice(0, 2)}) 与该织女所属省份 (${provCode}) 不一致`,
-      );
-    }
+    if (!isValidWeaverShortCode(explicitNo)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `织女短码格式非法（须为 7 位省码且末尾 3 位序号 101-999 避开数字 4，如 ${provCode}26101）：${explicitNo}`);
+    if (!explicitNo.startsWith(provCode)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `织女短码省码前缀 (${explicitNo.slice(0, 2)}) 与该织女所属省份 (${provCode}) 不一致`);
   }
   const fixedWeaverNo = explicitNo || existingUser.weaverNo || "";
   if (explicitNo && explicitNo !== existingUser.weaverNo) {
     const existingOwner = await db.findWhere<UserDoc>(COLLECTIONS.USERS, { weaverNo: explicitNo }, undefined, { limit: 1 });
-    if (existingOwner[0] && existingOwner[0]._id !== params.userId) {
-      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${explicitNo} 已被占用`);
-    }
+    if (existingOwner[0] && existingOwner[0]._id !== params.userId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${explicitNo} 已被占用`);
   }
-
-  const yearTwo = new Date(now + CST_OFFSET_MS).getUTCFullYear() % 100;
-  const seqKey = weaverSeqConfigId(provCode, yearTwo);
-
+  const yearTwo = new Date(now + CST_OFFSET_MS).getUTCFullYear() % 100, seqKey = weaverSeqConfigId(provCode, yearTwo);
   let minCandidateSeq = 101;
   for (let attempt = 0; attempt < MAX_WEAVER_NO_ALLOC_RETRIES; attempt++) {
     const allocated = fixedWeaverNo ? undefined : await probeNextAvailableWeaverNo(db, params.userId, provCode, yearTwo, seqKey, minCandidateSeq);
-    const candidateWeaverNo = fixedWeaverNo || allocated!.weaverNo;
-    const allocatedSeq = allocated?.seq;
-    const resolvedAlias = !isReapplying && existingUser.doudianAddressAlias
-      ? existingUser.doudianAddressAlias
-      : resolvedPool === "live"
-        ? formatDoudianAddressAlias({ shopId: resolvedShopId ?? "D1", weaverNo: candidateWeaverNo, realName: resolvedRealName, fallbackCarrierTag: existingUser.fallbackCarrierTag })
-        : undefined;
-
+    const candidateWeaverNo = fixedWeaverNo || allocated!.weaverNo, allocatedSeq = allocated?.seq;
+    const resolvedAlias = !isReapplying && existingUser.doudianAddressAlias ? existingUser.doudianAddressAlias
+      : resolvedPool === "live" ? formatDoudianAddressAlias({ shopId: resolvedShopId ?? "D1", weaverNo: candidateWeaverNo, realName: resolvedRealName, fallbackCarrierTag: existingUser.fallbackCarrierTag }) : undefined;
     try {
       return await db.transaction(async (tx) => {
         await reserveWeaverNoTx(tx, { userId: params.userId, weaverNo: candidateWeaverNo, isFixed: Boolean(fixedWeaverNo), seqKey, allocatedSeq, now });
-        await updateFunnelCas(
-          tx, cur, (doc) => doc.stage === "pending_contract",
-          {
-            stage: "approved", contractSignedAt: now, contractVersion,
-            starterKitStatus: cur.starterKitStatus ?? "pending_pack", depositStatus: "abolished", exitedAt: undefined,
-          },
-          "签约状态并发冲突，请刷新重试", now,
-        );
+        await updateFunnelCas(tx, cur, (doc) => doc.stage === "pending_contract", { stage: "approved", contractSignedAt: now, contractVersion, starterKitStatus: cur.starterKitStatus ?? "pending_pack", depositStatus: "abolished", exitedAt: undefined }, "签约状态并发冲突，请刷新重试", now);
         const upd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.userId, () => true, (u) => ({
-          ...u, roles: u.roles.includes("weaver") ? u.roles : [...u.roles, "weaver"],
-          weaverNo: candidateWeaverNo, pool: resolvedPool, shippingMode: resolvedShippingMode,
-          doudianShopId: resolvedShopId, doudianAddrSyncState: resolvedSyncState, doudianAddressAlias: resolvedAlias,
-          funnelStage: "approved", exitStatus: "active", contractSignedAt: now, contractVersion,
-          acceptingOrders: true, dailyCapacityMin: resolvedCapMin, updatedAt: now,
+          ...u, roles: u.roles.includes("weaver") ? u.roles : [...u.roles, "weaver"], weaverNo: candidateWeaverNo, pool: resolvedPool, shippingMode: resolvedShippingMode,
+          doudianShopId: resolvedShopId, doudianAddrSyncState: resolvedSyncState, doudianAddressAlias: resolvedAlias, funnelStage: "approved", exitStatus: "active",
+          contractSignedAt: now, contractVersion, acceptingOrders: true, dailyCapacityMin: resolvedCapMin, updatedAt: now,
         }));
         if (!upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
         return upd.doc;
       });
     } catch (err: unknown) {
-      if (err instanceof Error && err.message === WEAVER_NO_COLLISION_SENTINEL && allocatedSeq !== undefined) {
-        minCandidateSeq = nextNonFourShortSeq(allocatedSeq + 1);
-        continue;
-      }
+      if (err instanceof Error && err.message === WEAVER_NO_COLLISION_SENTINEL && allocatedSeq !== undefined) { minCandidateSeq = nextNonFourShortSeq(allocatedSeq + 1); continue; }
       throw err;
     }
   }
   throw new AppError(ERROR_CODES.CAS_CONFLICT, "织女编号并发分配冲突次数过多，请稍后重试");
 }
-
 export async function shipStarterKitToWeaver(
-  db: DbAdapter,
-  params: { userId: string; trackingNo: string; carrier?: string; costFen?: number; nowUtcMs?: number },
+  db: DbAdapter, params: { userId: string; trackingNo: string; carrier?: string; costFen?: number; nowUtcMs?: number },
 ): Promise<RecruitFunnelDoc> {
-  const now = params.nowUtcMs ?? Date.now();
-  const trackingNo = requireString(params.trackingNo, "trackingNo");
+  const now = params.nowUtcMs ?? Date.now(), trackingNo = requireString(params.trackingNo, "trackingNo");
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.userId));
   if (!cur || cur.stage !== "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅已签约开通的织女可寄发开工套装");
-  if (cur.starterKitStatus === "shipped" || cur.starterKitStatus === "received") {
-    throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该织女开工套装已处于 ${cur.starterKitStatus} 状态`);
-  }
+  if (cur.starterKitStatus === "shipped" || cur.starterKitStatus === "received") throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该织女开工套装已处于 ${cur.starterKitStatus} 状态`);
   const costFen: Fen | undefined = params.costFen !== undefined ? asNonNegativeFen(params.costFen) : cur.starterKitCostFen;
-  return updateFunnelCas(
-    db, cur, (doc) => doc.stage === "approved",
-    { starterKitStatus: "shipped", starterKitTrackingNo: trackingNo, starterKitCarrier: params.carrier?.trim() || "zhongtong", starterKitCostFen: costFen, starterKitShippedAt: now },
-    "开工套装发货状态冲突", now,
-  );
+  return updateFunnelCas(db, cur, (doc) => doc.stage === "approved", { starterKitStatus: "shipped", starterKitTrackingNo: trackingNo, starterKitCarrier: params.carrier?.trim() || "zhongtong", starterKitCostFen: costFen, starterKitShippedAt: now }, "开工套装发货状态冲突", now);
 }
-
-export async function confirmStarterKitReceived(
-  db: DbAdapter,
-  params: { userId: string; nowUtcMs?: number },
-): Promise<RecruitFunnelDoc> {
+export async function confirmStarterKitReceived(db: DbAdapter, params: { userId: string; nowUtcMs?: number }): Promise<RecruitFunnelDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const cur = await db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(params.userId));
-  if (!cur || cur.stage !== "approved" || cur.starterKitStatus !== "shipped") {
-    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
-  }
+  if (!cur || cur.stage !== "approved" || cur.starterKitStatus !== "shipped") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "当前没有待签收的开工套装");
   return updateFunnelCas(db, cur, (doc) => doc.starterKitStatus === "shipped", { starterKitStatus: "received", starterKitReceivedAt: now }, "开工套装签收状态冲突", now);
 }

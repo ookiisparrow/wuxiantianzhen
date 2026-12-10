@@ -1,202 +1,104 @@
 import {
-  AppError,
-  COLLECTIONS,
-  ERROR_CODES,
-  SHIPMENT_STATUS_SPEC,
-  ZERO_FEN,
-  addFen,
-  canTransition,
-  computeBomConsumedG,
-  mulFen,
-  type BagStickerDoc,
-  type DispatchOfferDoc,
-  type Fen,
-  type OrderDoc,
-  type OrderPackageDoc,
-  type PackageItemSnapshot,
-  type PhotoReviewDoc,
-  type ShipmentDoc,
-  type StyleDoc,
+  AppError, COLLECTIONS, ERROR_CODES, SHIPMENT_STATUS_SPEC, ZERO_FEN, addFen, canTransition, computeBomConsumedG, mulFen, type BagStickerDoc,
+  type CollectionName, type DispatchOfferDoc, type Fen, type OrderDoc, type OrderPackageDoc, type OrderPackageStatus, type PackageItemSnapshot,
+  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc
 } from "@wxtz/shared";
-import type { DbAdapter } from "./db.ts";
-import { bagStickerId, dispatchOfferId, shipmentId } from "./ids.ts";
+import type { BaseDoc, DbAdapter } from "./db.ts";
+import { bagStickerId, dispatchOfferId, newPackageId, shipmentId } from "./ids.ts";
 import { transitionDoc } from "./transition.ts";
 
-/** Constructs an immutable `PackageItemSnapshot` from a `StyleDoc` using exact BigInt ceiling BOM math. */
-export function buildPackageItemSnapshot(
-  style: StyleDoc,
-  qty: number,
-  saleType: PackageItemSnapshot["saleType"] = "made_to_order",
-): PackageItemSnapshot {
-  if (!Number.isSafeInteger(qty) || qty <= 0) {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Package item qty must be a positive safe integer, got: ${qty}`);
-  }
+export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
+  "settled", "cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated",
+]);
+export const CLEAR_AFTERSALE_PATCH = { aftersaleState: undefined, aftersaleOrderIds: undefined, aftersaleRequestedAt: undefined } as const;
+export const sumItemsMin = (arr: readonly PackageItemSnapshot[]): number => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
+export const hasActiveAftersaleFreeze = (pkg: Pick<OrderPackageDoc, "aftersaleState" | "earlyRefundPendingAt">): boolean =>
+  Boolean((pkg.aftersaleState && pkg.aftersaleState !== "resolved") || pkg.earlyRefundPendingAt);
+export function escapeCsvCell(v: string | number | undefined): string {
+  if (typeof v === "number") return String(v);
+  const raw = String(v ?? "");
+  const safe = (/^\s*[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw).replace(/(\r?\n)(\s*[=+\-@])/g, "$1'$2");
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+export function buildPackageItemSnapshot(style: StyleDoc, qty: number, saleType: PackageItemSnapshot["saleType"] = "made_to_order"): PackageItemSnapshot {
+  if (!Number.isSafeInteger(qty) || qty <= 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Package item qty must be a positive safe integer, got: ${qty}`);
   return {
-    skuCode: style._id,
-    skuName: style.name,
-    qty,
-    standardMin: style.standardMin,
-    yarnBomSnapshot: style.yarnBom.map((b) => ({
-      yarnCode: b.yarnCode,
-      consumedG: computeBomConsumedG(b.netWeightG, style.wasteRateBp),
-    })),
-    materialCostFen: style.materialCostFen,
-    craftFeeFen: style.craftFeeFen,
-    yarnPoolAccrualFen: style.yarnPoolAccrualFen,
-    weaverShipShareFen: style.weaverShipShareFen,
-    saleType,
+    skuCode: style._id, skuName: style.name, qty, standardMin: style.standardMin,
+    yarnBomSnapshot: style.yarnBom.map((b) => ({ yarnCode: b.yarnCode, consumedG: computeBomConsumedG(b.netWeightG, style.wasteRateBp) })),
+    materialCostFen: style.materialCostFen, craftFeeFen: style.craftFeeFen,
+    yarnPoolAccrualFen: style.yarnPoolAccrualFen, weaverShipShareFen: style.weaverShipShareFen, saleType,
   };
 }
-
-export interface PackageFinancialTotals {
-  craftTotal: Fen;
-  yarnAccrualTotal: Fen;
-  materialTotal: Fen;
-  weaverShipShareTotal: Fen;
-  totalQty: number;
-}
-
+export interface PackageFinancialTotals { craftTotal: Fen; yarnAccrualTotal: Fen; materialTotal: Fen; weaverShipShareTotal: Fen; totalQty: number }
 export function sumPackageCraftFen(pkg: Pick<OrderPackageDoc, "itemsSnapshot">): Fen {
   let sum: Fen = ZERO_FEN;
   for (const item of pkg.itemsSnapshot) sum = addFen(sum, mulFen(item.craftFeeFen, item.qty));
   return sum;
 }
-
 export function sumPackageCraftAndYarn(pkg: Pick<OrderPackageDoc, "itemsSnapshot">): PackageFinancialTotals {
-  let craftTotal: Fen = ZERO_FEN;
-  let yarnAccrualTotal: Fen = ZERO_FEN;
-  let materialTotal: Fen = ZERO_FEN;
-  let weaverShipShareTotal: Fen = ZERO_FEN;
-  let totalQty = 0;
-
+  let craftTotal: Fen = ZERO_FEN, yarnAccrualTotal: Fen = ZERO_FEN, materialTotal: Fen = ZERO_FEN, weaverShipShareTotal: Fen = ZERO_FEN, totalQty = 0;
   for (const item of pkg.itemsSnapshot) {
     craftTotal = addFen(craftTotal, mulFen(item.craftFeeFen, item.qty));
     yarnAccrualTotal = addFen(yarnAccrualTotal, mulFen(item.yarnPoolAccrualFen, item.qty));
     materialTotal = addFen(materialTotal, mulFen(item.materialCostFen, item.qty));
     weaverShipShareTotal = addFen(weaverShipShareTotal, mulFen(item.weaverShipShareFen, item.qty));
     totalQty += item.qty;
-    if (!Number.isSafeInteger(totalQty)) {
-      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Package total quantity overflowed safe integer");
-    }
+    if (!Number.isSafeInteger(totalQty)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "Package total quantity overflowed safe integer");
   }
   return { craftTotal, yarnAccrualTotal, materialTotal, weaverShipShareTotal, totalQty };
 }
-
-/** Cancels the latest pending `DispatchOfferDoc` for `pkgId` inside an active transaction (no `findWhere`). */
-export async function cancelPendingDispatchOfferTx(
-  tx: DbAdapter,
-  pkgId: string,
-  nowUtcMs: number,
-  attemptNoHint?: number,
-): Promise<{ cancelled: boolean; offerId?: string }> {
+export async function cancelPendingDispatchOfferTx(tx: DbAdapter, pkgId: string, nowUtcMs: number, attemptNoHint?: number): Promise<{ cancelled: boolean; offerId?: string }> {
   const attemptNo = attemptNoHint ?? (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId))?.attemptCount ?? 0;
   if (attemptNo <= 0) return { cancelled: false };
-
   const off = await tx.get<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, dispatchOfferId(pkgId, attemptNo));
   if (!off || off.status !== "pending") return { cancelled: false };
-
   const tr = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs);
   return tr.moved ? { cancelled: true, offerId: off._id } : { cancelled: false };
 }
-
 export interface CancelShipmentAndStickerResult {
-  shipmentCancelled: boolean;
-  stickerVoided: boolean;
-  cancelledTaskId?: string;
-  cancelledOrderId?: string;
-  fulfillMode?: ShipmentDoc["fulfillMode"];
+  shipmentCancelled: boolean; stickerVoided: boolean; cancelledTaskId?: string; cancelledOrderId?: string; fulfillMode?: ShipmentDoc["fulfillMode"];
 }
-
-/**
- * Atomically cancels an active pre-transit `ShipmentDoc` (`-> "cancelled"`) and voids any bound
- * `BagStickerDoc` (`bound -> void`) inside `tx`, returning Kuaidi100 IDs for post-commit cancellation.
- */
-export async function cancelPackageShipmentAndStickerTx(
-  tx: DbAdapter,
-  pkg: Pick<OrderPackageDoc, "_id" | "bagQrCode">,
-  nowUtcMs: number,
-): Promise<CancelShipmentAndStickerResult> {
-  let shipmentCancelled = false;
-  let stickerVoided = false;
-  let cancelledTaskId: string | undefined;
-  let cancelledOrderId: string | undefined;
-  let fulfillMode: ShipmentDoc["fulfillMode"] | undefined;
-
+export async function cancelPackageShipmentAndStickerTx(tx: DbAdapter, pkg: Pick<OrderPackageDoc, "_id" | "bagQrCode">, nowUtcMs: number): Promise<CancelShipmentAndStickerResult> {
+  let shipmentCancelled = false, stickerVoided = false;
+  let cancelledTaskId: string | undefined, cancelledOrderId: string | undefined, fulfillMode: ShipmentDoc["fulfillMode"] | undefined;
   const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
   if (ship && canTransition(SHIPMENT_STATUS_SPEC, ship.status, "cancelled")) {
     const tr = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, ship, "cancelled", undefined, nowUtcMs);
-    if (tr.moved) {
-      shipmentCancelled = true;
-      cancelledTaskId = ship.kuaidi100TaskId;
-      cancelledOrderId = ship.kuaidi100OrderId;
-      fulfillMode = ship.fulfillMode;
-    }
+    if (tr.moved) { shipmentCancelled = true; cancelledTaskId = ship.kuaidi100TaskId; cancelledOrderId = ship.kuaidi100OrderId; fulfillMode = ship.fulfillMode; }
   }
-
   if (pkg.bagQrCode) {
     const sticker = await tx.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId(pkg.bagQrCode));
     if (sticker && sticker.status === "bound" && (!sticker.boundPackageId || sticker.boundPackageId === pkg._id)) {
-      const tr = await transitionDoc(tx, COLLECTIONS.BAG_STICKERS, sticker, "void", undefined, nowUtcMs);
-      if (tr.moved) stickerVoided = true;
+      if ((await transitionDoc(tx, COLLECTIONS.BAG_STICKERS, sticker, "void", undefined, nowUtcMs)).moved) stickerVoided = true;
     }
   }
-
-  return {
-    shipmentCancelled,
-    stickerVoided,
-    ...(cancelledTaskId ? { cancelledTaskId } : {}),
-    ...(cancelledOrderId ? { cancelledOrderId } : {}),
-    ...(fulfillMode ? { fulfillMode } : {}),
-  };
+  return { shipmentCancelled, stickerVoided, ...(cancelledTaskId ? { cancelledTaskId } : {}), ...(cancelledOrderId ? { cancelledOrderId } : {}), ...(fulfillMode ? { fulfillMode } : {}) };
 }
-
-/** Rejects open (`pending` / `needs_admin`) QC photo reviews by preloaded IDs inside `tx` on order cancellation. */
-export async function closeOpenQcReviewsTx(
-  tx: DbAdapter,
-  reviewIds: readonly string[],
-  params: { decidedBy: string; rejectReason: string; nowUtcMs: number },
-): Promise<number> {
+export async function closeOpenQcReviewsTx(tx: DbAdapter, reviewIds: readonly string[], params: { decidedBy: string; rejectReason: string; nowUtcMs: number }): Promise<number> {
   let closed = 0;
   for (const revId of reviewIds) {
     const curRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, revId);
     if (!curRev || (curRev.status !== "pending" && curRev.status !== "needs_admin")) continue;
-    const tr = await transitionDoc(
-      tx,
-      COLLECTIONS.PHOTO_REVIEWS,
-      curRev,
-      "rejected",
-      { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs },
-      params.nowUtcMs,
-    );
-    if (tr.moved) closed++;
+    if ((await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, curRev, "rejected", { finalDecisionBy: params.decidedBy, rejectReason: params.rejectReason, decidedAt: params.nowUtcMs }, params.nowUtcMs)).moved) closed++;
   }
   return closed;
 }
-
-/** Transitions every paid `OrderDoc` linked to `pkg.orderIds` from `"paid"` to `"fulfilled"` inside `tx`. */
-export async function markPackageOrdersFulfilledTx(
-  tx: DbAdapter,
-  pkg: Pick<OrderPackageDoc, "orderIds">,
-  nowUtcMs: number,
+export async function markOrdersStatusTx(
+  tx: DbAdapter, orderIds: readonly string[], guard: (cur: OrderDoc) => boolean, nextStatus: OrderDoc["status"], nowUtcMs: number,
 ): Promise<number> {
   let updatedCount = 0;
-  for (const orderId of new Set((pkg.orderIds ?? []).filter(Boolean))) {
-    const upd = await tx.atomicUpdate<OrderDoc>(
-      COLLECTIONS.ORDERS,
-      orderId,
-      (cur) => cur.status === "paid",
-      (cur) => ({ ...cur, status: "fulfilled", updatedAt: nowUtcMs }),
-    );
-    if (upd.updated) updatedCount++;
+  for (const orderId of new Set(orderIds.filter(Boolean))) {
+    if ((await tx.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, orderId, guard, (cur) => ({ ...cur, status: nextStatus, updatedAt: nowUtcMs }))).updated) updatedCount++;
   }
   return updatedCount;
 }
-
-/** Deducts `qtyToDeduct` of `skuCode` from `items`, returning remaining and detached snapshots with exact `standardMin` sums. */
+export const markPackageOrdersFulfilledTx = (tx: DbAdapter, pkg: Pick<OrderPackageDoc, "orderIds">, nowUtcMs: number): Promise<number> =>
+  markOrdersStatusTx(tx, pkg.orderIds ?? [], (cur) => cur.status === "paid", "fulfilled", nowUtcMs);
+export const markPackageOrdersRefundedTx = (tx: DbAdapter, orderIds: readonly string[], nowUtcMs: number): Promise<number> =>
+  markOrdersStatusTx(tx, orderIds, (cur) => cur.status !== "refunded", "refunded", nowUtcMs);
 export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuCode: string, qtyToDeduct: number) {
   let remaining = qtyToDeduct;
-  const nextItems: PackageItemSnapshot[] = [];
-  const detachedItems: PackageItemSnapshot[] = [];
+  const nextItems: PackageItemSnapshot[] = [], detachedItems: PackageItemSnapshot[] = [];
   for (const it of items) {
     if (remaining > 0 && it.skuCode === skuCode) {
       const take = Math.min(it.qty, remaining);
@@ -205,6 +107,45 @@ export function detachOrderFromItems(items: readonly PackageItemSnapshot[], skuC
       if (it.qty - take > 0) nextItems.push({ ...it, qty: it.qty - take });
     } else nextItems.push(it);
   }
-  const sumMin = (arr: readonly PackageItemSnapshot[]) => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
-  return { nextItems, detachedItems, nextMin: sumMin(nextItems), detachedMin: sumMin(detachedItems) };
+  return { nextItems, detachedItems, nextMin: sumItemsMin(nextItems), detachedMin: sumItemsMin(detachedItems) };
+}
+export const pushToMapList = <K, V>(map: Map<K, V[]>, key: K, val: V): void => {
+  (map.get(key) ?? map.set(key, []).get(key)!).push(val);
+};
+export const addToMapSet = <K, V>(map: Map<K, Set<V>>, key: K, val: V): void => {
+  (map.get(key) ?? map.set(key, new Set()).get(key)!).add(val);
+};
+export async function casPatchDoc<T extends BaseDoc & { version: number; updatedAt?: number }>(
+  db: DbAdapter, col: CollectionName, cur: T, patch: Partial<Omit<T, "_id" | "version" | "updatedAt">>, now: number,
+  extraGuard?: (doc: T) => boolean,
+): Promise<{ updated: boolean; doc: T | null }> {
+  return db.atomicUpdate<T>(
+    col, cur._id, (d) => d.version === cur.version && (!extraGuard || extraGuard(d)),
+    (d) => ({ ...d, ...patch, version: d.version + 1, updatedAt: now }),
+  );
+}
+export async function mustCasPatchDoc<T extends BaseDoc & { version: number; updatedAt?: number }>(
+  db: DbAdapter, col: CollectionName, cur: T, patch: Partial<Omit<T, "_id" | "version" | "updatedAt">>, now: number,
+  conflictMsg: string, extraGuard?: (doc: T) => boolean,
+): Promise<T> {
+  const upd = await casPatchDoc(db, col, cur, patch, now, extraGuard);
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, conflictMsg);
+  return upd.doc;
+}
+export async function insertSplitCancelledPackageTx(
+  tx: DbAdapter,
+  basePkg: OrderPackageDoc,
+  p: {
+    orderIds: string[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
+    totalMin: number; status: "cancelled_full" | "cancelled_made"; aftersaleNote?: string; now: number;
+  },
+): Promise<OrderPackageDoc> {
+  const splitPkg: OrderPackageDoc = {
+    ...basePkg, _id: newPackageId(), orderIds: p.orderIds, externalOrderIds: p.externalOrderIds,
+    itemsSnapshot: p.itemsSnapshot, totalMin: p.totalMin, status: p.status, aftersaleState: "resolved",
+    aftersaleOrderIds: p.externalOrderIds, ...(p.aftersaleNote ? { aftersaleNote: p.aftersaleNote } : {}),
+    bagQrCode: undefined, queueSeq: undefined, stallPromptedAt: undefined, version: 1, updatedAt: p.now,
+  };
+  await tx.insert(COLLECTIONS.ORDER_PACKAGES, splitPkg);
+  return splitPkg;
 }
