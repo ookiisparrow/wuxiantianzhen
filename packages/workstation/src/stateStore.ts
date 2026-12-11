@@ -42,6 +42,7 @@ export interface PersistedWorkstationState {
   processedCsvHashes?: Record<string, number>;
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
   exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
+  pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
   riskPaused?: PersistedRiskPauseState;
   updatedAt?: number;
 }
@@ -91,7 +92,7 @@ function sanitizeDeltaProbeSnapshot(raw: unknown): DoudianDeltaProbeSnapshot | u
   const checkedAt = asPosInt(raw.checkedAt);
   if (checkedAt === undefined) return undefined;
   const out: DoudianDeltaProbeSnapshot = { ok: raw.ok, checkedAt, ...(pickFields(raw, DELTA_NON_NEG_KEYS, asNonNegInt) ?? {}) };
-  const latest = optTrimmed(raw.latestAftersaleId, 128);
+  const latest = optTrimmed(raw.latestAftersaleId, 512);
   if (latest) out.latestAftersaleId = latest;
   if (typeof raw.authRedirected === "boolean") out.authRedirected = raw.authRedirected;
   if (typeof raw.captchaDetected === "boolean") out.captchaDetected = raw.captchaDetected;
@@ -129,6 +130,7 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
     processedCsvHashes: sanitizeProcessedCsvHashes(obj.processedCsvHashes),
     lastDeltaProbe: sanitizeDeltaProbeSnapshot(obj.lastDeltaProbe),
     exportCooldownUntil: pickFields(obj.exportCooldownUntil, EXPORT_REPORT_KINDS, asPosInt),
+    pendingExportTasks: pickFields(obj.pendingExportTasks, EXPORT_REPORT_KINDS, (v) => optTrimmed(v, 256)),
     riskPaused: sanitizeRiskPaused(obj.riskPaused),
     updatedAt: includeUpdatedAt ? Date.now() : typeof obj.updatedAt === "number" ? obj.updatedAt : undefined,
   };
@@ -178,13 +180,38 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
   );
 }
 
+export interface DispatchWalStuckEntry {
+  weaverId: string;
+  weaverNo: string;
+  orderIds: string[];
+}
+
+export class DispatchWalStuckError extends Error {
+  readonly entries: DispatchWalStuckEntry[];
+
+  constructor(entries: readonly DispatchWalStuckEntry[], detail?: string) {
+    const totalOrders = entries.reduce((acc, e) => acc + e.orderIds.length, 0);
+    const summary = entries.map((e) => `${e.weaverNo || e.weaverId}(${e.orderIds.join(",")})`).join("；");
+    super(`DISPATCH_WAL_STUCK: 崩恢复包裹对账仍有 ${totalOrders} 笔未落库订单（Fail-Closed），已保留未确认 WAL 检查点以防重发${summary ? `：${summary}` : ""}${detail ? `（${detail}）` : ""}`);
+    this.name = "DispatchWalStuckError";
+    this.entries = entries.map((e) => ({ weaverId: e.weaverId, weaverNo: e.weaverNo, orderIds: [...e.orderIds] }));
+  }
+}
+
 export function saveDispatchCheckpoints(walPath: string | null | undefined, entries: readonly DispatchWeaverCheckpoint[]): void {
   if (!walPath) return;
-  try {
-    writeFileAtomic0600(walPath, JSON.stringify(entries, null, 2), { throwOnError: true });
-  } catch (err) {
-    console.warn("[workstation] saveDispatchCheckpoints failed:", errMsg(err));
-  }
+  writeFileAtomic0600(walPath, JSON.stringify(entries, null, 2), { throwOnError: true });
+}
+
+export function removeDispatchCheckpoint(walPath: string | null | undefined, weaverId: string): boolean {
+  if (!walPath) return false;
+  const cleanId = String(weaverId ?? "").trim();
+  if (!cleanId) return false;
+  const existing = loadDispatchCheckpoints(walPath);
+  const next = existing.filter((e) => !(e.weaverId === cleanId && (e.status === "submitting" || e.status === "pending_waybill_upload")));
+  if (next.length === existing.length) return false;
+  saveDispatchCheckpoints(walPath, next);
+  return true;
 }
 
 export function upsertDispatchCheckpoint(

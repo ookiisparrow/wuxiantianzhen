@@ -22,7 +22,7 @@ export const UNPAIRED_ORDERS_DEFER_REASON = "未检测到同批次售后导出�
 
 const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
 const SUPPORTED_EXTS = new Set([".csv", ".xlsx"]);
-const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败/;
+const FATAL_WARN_RE = /缺少(?:必需)?列|内容为空|未能识别|未在.*找到工作表|解压失败|解析.*失败|售后状态无法识别|科学计数法|被 Excel 截断|订单号为空|商家编码为空|数量非法|金额非法/;
 
 export interface CsvHotFolderCloudClient { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T>; }
 export interface CsvHotFolderScanOptions {
@@ -36,6 +36,7 @@ export interface CsvHotFolderScanResult {
   scannedFiles: number; skippedDuplicateFiles: number; ingestedFiles: CsvHotFolderIngestedFile[];
   deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[]; warnings: string[]; errors: string[];
   committedOrders: number; committedRefunds: number; committedLogistics: number; committedBills: number;
+  committedRefundExternalIds: string[];
   cancelPickupPendingPackageIds: string[]; nextProcessedHashes: Record<string, number>;
 }
 
@@ -68,7 +69,7 @@ function archiveFileSafely(hotFolderDir: string, filePath: string, fileName: str
   }
 }
 
-function chunkShippingBillsByTrackingNo(
+export function chunkShippingBillsByTrackingNo(
   bills: readonly ParsedDouyinShippingBillCsvRow[],
   maxChunkSize: number,
   maxCloudBatchSize = MAX_CLOUD_SHIPPING_BILL_BATCH_SIZE,
@@ -160,8 +161,11 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     else shippingBillFiles.push({ ...base, kind: "shipping_bills", bills: bundle.shippingBillRows ?? [], rowCount: (bundle.shippingBillRows ?? []).length });
   }
 
-  const markCommitted = (file: ParsedFileBase & { kind: DetectedDouyinCsvKind }) => {
-    workingHashes[file.sha256] = nowFn(); hashesChanged = true;
+  const markCommitted = (file: ParsedFileBase & { kind: DetectedDouyinCsvKind }, skipHashRecord = false) => {
+    if (!skipHashRecord) {
+      workingHashes[file.sha256] = nowFn();
+      hashesChanged = true;
+    }
     ingestedFiles.push({ fileName: file.fileName, sha256: file.sha256, kind: file.kind, rowCount: file.rowCount, ...(file.warnings?.length ? { warnings: file.warnings } : {}) });
     if (archiveProcessed) {
       try { archiveFileSafely(opts.hotFolderDir, file.filePath, file.fileName, file.sha256); }
@@ -175,6 +179,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     else deferredUnpairedOrders.push({ fileName: ofile.fileName, sha256: ofile.sha256, rowCount: ofile.rowCount, reason: UNPAIRED_ORDERS_DEFER_REASON });
   }
 
+  let committedRefundExternalIds: string[] = [];
   if (refundsFiles.length > 0) {
     const orderByExt = new Map<string, ParsedDouyinOrderCsvRow>();
     for (const f of pairedOrdersFiles) for (const r of f.rows) { const id = r.externalOrderId.trim(); if (id) { orderByExt.delete(id); orderByExt.set(id, r); } }
@@ -200,9 +205,16 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
         });
         for (const id of summary.cancelPickupPendingPackageIds ?? []) cancelPickupSet.add(id);
         committedOrders += mergedOrders.length; committedRefunds += mergedRefunds.length;
+        committedRefundExternalIds = [...activeIds];
       } catch (err) { pairCommitOk = false; errors.push(`订单/售后批次入库失败: ${errMsg(err)}`); }
     }
-    if (pairCommitOk) { for (const f of pairedOrdersFiles) markCommitted(f); for (const f of refundsFiles) markCommitted(f); }
+    if (pairCommitOk) {
+      for (const f of pairedOrdersFiles) markCommitted(f);
+      for (const f of refundsFiles) {
+        const isZeroRefundEmpty = f.rows.length === 0 && f.closedRefundExternalIds.length === 0;
+        markCommitted(f, isZeroRefundEmpty);
+      }
+    }
   }
 
   const commitChunkedFiles = async <T extends ParsedFileBase & { kind: DetectedDouyinCsvKind }, R>(
@@ -240,6 +252,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   return {
     scannedFiles: candidates.length, skippedDuplicateFiles, ingestedFiles, deferredUnpairedOrders, warnings, errors,
     committedOrders, committedRefunds, committedLogistics, committedBills,
+    committedRefundExternalIds,
     cancelPickupPendingPackageIds: [...cancelPickupSet], nextProcessedHashes,
   };
 }

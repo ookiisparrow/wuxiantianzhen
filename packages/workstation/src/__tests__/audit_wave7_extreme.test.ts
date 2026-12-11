@@ -196,13 +196,15 @@ test("[Wave7-6] csvParsers detects all 4 jumps, inflates real DEFLATE .xlsx via 
     assert.deepEqual([scanRes.errors, scanRes.deferredUnpairedOrders.length, scanRes.committedOrders, scanRes.committedRefunds, scanRes.committedLogistics, scanRes.committedBills, scanRes.cancelPickupPendingPackageIds], [[], 0, 520, 1, 300, 300, ["pkg_cancel_01"]]);
 
     const commitCalls = cloudCalls.filter((c) => c.action === "admin.commitDouyinCsv");
-    assert.equal(commitCalls.length, 3);
+    assert.equal(commitCalls.length, 4);
     for (const c of commitCalls) {
       assert.ok((c.payload.orderRows as unknown[]).length <= 250);
       assert.ok((c.payload.refundRows as unknown[]).length <= 250);
     }
-    assert.deepEqual(commitCalls.map((c) => c.payload.confirmZeroRefundsToday), [false, true, true]);
-    assert.ok((commitCalls[2]!.payload.refundRows as Array<{ externalOrderId: string }>).some((r) => r.externalOrderId === "6952000000000000510"));
+    assert.deepEqual(commitCalls.map((c) => c.payload.confirmZeroRefundsToday), [false, false, false, false]);
+    assert.equal((commitCalls[0]!.payload.orderRows as unknown[]).length, 0);
+    assert.ok((commitCalls[0]!.payload.refundRows as Array<{ externalOrderId: string }>).some((r) => r.externalOrderId === "6952000000000000510"));
+    assert.deepEqual(commitCalls.slice(1).map((c) => (c.payload.orderRows as unknown[]).length), [250, 250, 20]);
 
     const logCalls = cloudCalls.filter((c) => c.action === "admin.importDouyinLogistics");
     assert.deepEqual(logCalls.map((c) => (c.payload.rows as unknown[]).length), [250, 50]);

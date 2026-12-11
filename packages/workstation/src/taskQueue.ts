@@ -113,7 +113,13 @@ export class WorkstationTaskQueue {
       this.tasks = [...active, ...done];
     }
     if (this.opts.queuePath) {
-      writeFileAtomic0600(this.opts.queuePath, JSON.stringify({ breakerState: this.breakerState, tasks: this.tasks }, null, 2));
+      const ok = writeFileAtomic0600(
+        this.opts.queuePath,
+        JSON.stringify({ breakerState: this.breakerState, tasks: this.tasks }, null, 2),
+      );
+      if (!ok) {
+        console.error(`[wxtz-workstation] 队列持久化写入失败（${this.opts.queuePath}），请检查磁盘空间或文件权限`);
+      }
     }
     try { this.opts.onChange?.(this.getSnapshot()); } catch {}
   }

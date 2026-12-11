@@ -1,4 +1,10 @@
-import { validateNewAddressForm, type WeaverAddressSyncAction, type WeaverAddressSyncResult } from "@wxtz/shared";
+import {
+  extractWeaverShortCode,
+  matchesWeaverAddressOption,
+  validateNewAddressForm,
+  type WeaverAddressSyncAction,
+  type WeaverAddressSyncResult,
+} from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 import { evaluateJsonAddressDeleteLocks, type ParsedDoudianAddressBook } from "../jsonParsers.ts";
@@ -20,6 +26,18 @@ export async function runWeaverAddressSyncWriter(action: WeaverAddressSyncAction
   const reject = (blockReason: string): WeaverAddressSyncResult => ({ ...base, readyForSmsInput: false, blockReason });
   if (book.addAddressBlockedToday) return reject("抖店地址库今日新增已触发 add_address_block 锁死（报错 5 次），请次日再试或联系抖店客服");
   if (book.normalAddressCount >= 500) return reject(`抖店地址库已达 ${book.normalAddressCount}/500 上限，请先通过 3 锁核验清理冷淘汰织女旧址`);
+
+  const candidateCodes = [...new Set([
+    String(action.weaverNo ?? "").trim().toUpperCase(),
+    ...(action.alias ? [extractWeaverShortCode(action.alias) ?? ""] : []),
+  ].filter(Boolean))];
+  if (candidateCodes.length > 0 && book.addresses.some((a) => candidateCodes.some((code) =>
+    a.weaverNo?.toUpperCase() === code ||
+    extractWeaverShortCode(a.userName) === code ||
+    matchesWeaverAddressOption(a.userName, code)
+  ))) {
+    return reject("抖店已存在同短码旧地址，请先删旧址再新建");
+  }
 
   const formCheck = validateNewAddressForm({
     alias: action.alias ?? "", contactPhone: action.contactPhone ?? "", province: action.province ?? "",

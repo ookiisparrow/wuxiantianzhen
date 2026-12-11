@@ -1832,7 +1832,9 @@ test("[B-B4] probeRiskRecovery checks riskPaused identity before clearing and ru
 test("[B-B5] POST /api/workstation/config { autopilotEnabled: true } resumes paused_manual queue and drains queued tasks", async () => {
   await withWorkstationServer(
     {
-      transport: makeTransport(),
+      transport: makeTransport({
+        capturePassiveJson: makeCaptureByRoute({ parcels: { data: { list: [] } }, bills: { code: 0, data: { list: [] } } }),
+      }),
       cloudClient: makeMockCloud({}),
     },
     async ({ ws, req }) => {

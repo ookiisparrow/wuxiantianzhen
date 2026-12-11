@@ -15,14 +15,15 @@ import { AbortedBeforeSubmitError, type EgoBrowserTransport } from "../egoDriver
 
 export { isUrgentDispatchGroup };
 
-const AUTH_SIGNAL_RE = /AUTH_EXPIRED|登录已失效|登录失效|登录已过期|重新扫码登录/i;
-const CAPTCHA_SIGNAL_RE = /CAPTCHA_REQUIRED|CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;
+const AUTH_SIGNAL_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|http_401|登录已失效|登录失效|登录已过期|重新扫码登录/i;
+const CAPTCHA_SIGNAL_RE = /CAPTCHA_REQUIRED|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\bbiz_code_400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;
 
 function detectDispatchRiskError(
   execError?: string,
   doubleSnapshotFailReason?: string,
   firstAlerts?: readonly string[],
   secondAlerts?: readonly string[],
+  execFlags?: { authRedirected?: boolean; captchaDetected?: boolean },
 ): string | null {
   for (const raw of [execError, doubleSnapshotFailReason, ...(firstAlerts ?? []), ...(secondAlerts ?? [])]) {
     const text = String(raw ?? "").trim();
@@ -30,13 +31,15 @@ function detectDispatchRiskError(
     if (AUTH_SIGNAL_RE.test(text)) return /AUTH_EXPIRED/i.test(text) ? text : `AUTH_EXPIRED: ${text}`;
     if (CAPTCHA_SIGNAL_RE.test(text)) return /CAPTCHA_REQUIRED/i.test(text) ? text : `CAPTCHA_REQUIRED: ${text}`;
   }
+  if (execFlags?.authRedirected) return execError && /AUTH_EXPIRED/i.test(execError) ? execError : `AUTH_EXPIRED: ${execError || "抖店登录已失效"}`;
+  if (execFlags?.captchaDetected) return execError && /CAPTCHA_REQUIRED/i.test(execError) ? execError : `CAPTCHA_REQUIRED: ${execError || "触发抖店安全验证"}`;
   return null;
 }
 
 export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   urgentOnly?: boolean; weaverIds?: string[]; reconcileBeforeDispatch?: boolean;
   shouldAbort?: () => boolean; interWeaverDelayMs?: number; dryRunReset?: boolean;
-  humanConfirmed?: boolean;
+  humanConfirmed?: boolean; maxConsecutiveFailures?: number;
 }
 
 export interface WeaverSubmitHookInfo {
@@ -49,10 +52,12 @@ export interface DispatchWriterOptions {
   primaryCarrier: string; fallbackCarrier: string; maxFreightFen: number;
   l1MinConfidence?: number; nowFn?: () => number; interWeaverDelayMs?: number; shouldAbort?: () => boolean;
   onBeforeWeaverSubmit?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
+  onWeaverNotSubmitted?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onBeforeSubmitClick?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onAfterWeaverSubmitted?: (info: {
     weaverId: string; weaverNo: string; targetOrderIds: string[]; trackingNos: string[];
-    capturedWaybills?: Array<{ externalOrderId: string; trackingNo: string }>; warning?: string;
+    capturedWaybills?: Array<{ externalOrderId: string; trackingNo: string }>;
+    failedOrderIds?: string[]; warning?: string;
   }) => Promise<void> | void;
   onWaveFinally?: () => Promise<void>;
 }
@@ -65,21 +70,33 @@ export async function runDispatchWaveWriter(
   const maxFreightFen = waveOpts.overrideMaxFreightFen ?? opts.maxFreightFen;
   const shouldAbort = waveOpts.shouldAbort ?? opts.shouldAbort;
   const interWeaverDelayMs = Math.max(0, waveOpts.interWeaverDelayMs ?? opts.interWeaverDelayMs ?? 800);
+  const maxConsecutiveFailures = Math.max(1, Math.floor(waveOpts.maxConsecutiveFailures ?? 2));
   const filteredGroups = filterDispatchGroups(opts.groups, waveOpts, opts.nowFn ? opts.nowFn() : Date.now());
 
   let dispatchedWeavers = 0, capturedWaybills = 0, blockedExceptions = 0, onlinePostAttempts = 0;
-  let awaitingConfirmWeaverId: string | undefined;
+  let consecutiveNonRiskFailures = 0;
+  let haltedEarly = false;
+  const awaitingConfirmWeaverIds: string[] = [];
   const details: NonNullable<DispatchWaveResult["details"]> = [];
   const pipelinedSubmit = Boolean(opts.transport.supportsPipelinedSubmitHook);
 
   let hasLoopError = false;
   try {
     for (const group of filteredGroups) {
-      if (shouldAbort?.()) break;
-      const pushDetail = (outcome: NonNullable<DispatchWaveResult["details"]>[number]["outcome"], extra?: { reason?: string; trackingNos?: string[] }) => {
+      if (shouldAbort?.()) { haltedEarly = true; break; }
+      const pushDetail = (
+        outcome: NonNullable<DispatchWaveResult["details"]>[number]["outcome"],
+        extra?: { reason?: string; trackingNos?: string[]; failedOrderIds?: string[]; suggestedFreightFen?: number; blockKind?: string },
+      ) => {
         details.push({ weaverId: group.weaverId, weaverNo: group.weaverNo, outcome, ...extra });
       };
-      const block = (reason: string) => { blockedExceptions++; pushDetail("blocked", { reason }); };
+      const block = (
+        reason: string,
+        extra?: { failedOrderIds?: string[]; suggestedFreightFen?: number; blockKind?: string },
+      ) => {
+        blockedExceptions++;
+        pushDetail("blocked", { reason, ...extra });
+      };
 
       if (group.blockedReason) {
         block(group.blockedReason === "dirty_addr_changed" ? "织女改址待同步，已熔断" : "织女地址尚未同步到抖店");
@@ -90,15 +107,21 @@ export async function runDispatchWaveWriter(
 
       const effectiveMode = waveOpts.dryRunReset
         ? "assist_fill"
-        : (mode === "full_auto" && group.riskLevel === "collision_high_risk" ? "confirm_once" : mode);
+        : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed ? "confirm_once" : mode);
       const groupExcludedCarriers = [...new Set((group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
       const submitHookInfo: WeaverSubmitHookInfo = { weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode };
 
-      if (effectiveMode === "full_auto" && !pipelinedSubmit) await opts.onBeforeWeaverSubmit?.(submitHookInfo);
       const shouldReusePage = onlinePostAttempts > 0;
       if (shouldReusePage && interWeaverDelayMs > 0) {
         await new Promise((r) => setTimeout(r, interWeaverDelayMs));
-        if (shouldAbort?.()) break;
+        if (shouldAbort?.()) { haltedEarly = true; break; }
+      }
+
+      let beforeSubmitCalled = false;
+      if (effectiveMode === "full_auto" && !pipelinedSubmit) {
+        if (shouldAbort?.()) { haltedEarly = true; break; }
+        await opts.onBeforeWeaverSubmit?.(submitHookInfo);
+        beforeSubmitCalled = true;
       }
       onlinePostAttempts++;
 
@@ -124,12 +147,17 @@ export async function runDispatchWaveWriter(
                   await opts.onBeforeSubmitClick?.(submitHookInfo);
                   if (shouldAbort?.()) throw new AbortedBeforeSubmitError();
                   await opts.onBeforeWeaverSubmit?.(submitHookInfo);
+                  beforeSubmitCalled = true;
                 },
               }
             : {}),
         });
       } catch (err) {
-        if (err instanceof AbortedBeforeSubmitError) break;
+        if (err instanceof AbortedBeforeSubmitError) {
+          if (beforeSubmitCalled) await opts.onWeaverNotSubmitted?.(submitHookInfo);
+          haltedEarly = true;
+          break;
+        }
         throw err;
       }
 
@@ -140,6 +168,7 @@ export async function runDispatchWaveWriter(
       });
 
       if (exec.submitted) {
+        consecutiveNonRiskFailures = 0;
         const firstFail = gate1.allGreen ? undefined : gate1.gates.find((g) => !g.passed);
         const warningText = [
           !gate1.allGreen ? `发后校验告警：${firstFail ? `${firstFail.label}（${firstFail.detail}）` : "快照告警"}` : "",
@@ -151,9 +180,16 @@ export async function runDispatchWaveWriter(
         capturedWaybills += exec.capturedTrackingNos.length;
         const trackingCopy = [...exec.capturedTrackingNos];
         pushDetail("submitted", { trackingNos: trackingCopy, ...(warningText ? { reason: warningText } : {}) });
+        if (!exec.ok) {
+          block(exec.error || "部分下单失败", {
+            ...(exec.failedOrderIds?.length ? { failedOrderIds: [...exec.failedOrderIds] } : {}),
+            blockKind: "partial_dispatch_failed",
+          });
+        }
         await opts.onAfterWeaverSubmitted?.({
           weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, trackingNos: trackingCopy,
           ...(exec.capturedWaybills?.length ? { capturedWaybills: exec.capturedWaybills } : {}),
+          ...(exec.failedOrderIds?.length ? { failedOrderIds: [...exec.failedOrderIds] } : {}),
           ...(warningText ? { warning: warningText } : {}),
         });
         const postSubmitRiskErr = detectDispatchRiskError(
@@ -161,10 +197,15 @@ export async function runDispatchWaveWriter(
           doubleSnapshotFailReason,
           exec.firstSnapshot?.blockingAlerts,
           exec.secondSnapshot?.blockingAlerts,
+          { authRedirected: exec.authRedirected, captchaDetected: exec.captchaDetected },
         );
         if (postSubmitRiskErr) throw new Error(postSubmitRiskErr);
-        if (shouldAbort?.()) break;
+        if (shouldAbort?.()) { haltedEarly = true; break; }
         continue;
+      }
+
+      if (beforeSubmitCalled && !exec.ambiguous) {
+        await opts.onWeaverNotSubmitted?.(submitHookInfo);
       }
 
       const riskErr = detectDispatchRiskError(
@@ -172,26 +213,50 @@ export async function runDispatchWaveWriter(
         doubleSnapshotFailReason,
         exec.firstSnapshot?.blockingAlerts,
         exec.secondSnapshot?.blockingAlerts,
+        { authRedirected: exec.authRedirected, captchaDetected: exec.captchaDetected },
       );
       if (riskErr) throw new Error(riskErr);
-      if (exec.ok && !exec.ambiguous && shouldAbort?.()) break;
+      if (exec.ok && !exec.ambiguous && shouldAbort?.()) { haltedEarly = true; break; }
 
       if (!gate1.allGreen) {
+        consecutiveNonRiskFailures++;
         const esc = decideDispatchRecovery({
           report: gate1, weaverAlias: group.doudianAddressAlias, primaryCarrier: opts.primaryCarrier,
           fallbackCarrier: opts.fallbackCarrier, maxFreightFen, l1MinConfidence: opts.l1MinConfidence ?? 0.95,
         });
-        block(esc.route === "escalate_l3" ? `${esc.title}：${esc.detail}` : "未通过 5 重数学硬锁");
-        if (esc.route === "escalate_l3" && esc.pauseWave) break;
+        block(
+          esc.route === "escalate_l3" ? `${esc.title}：${esc.detail}` : "未通过 5 重数学硬锁",
+          esc.route === "escalate_l3"
+            ? {
+                blockKind: esc.kind,
+                ...(esc.suggestedFreightFen !== undefined ? { suggestedFreightFen: esc.suggestedFreightFen } : {}),
+              }
+            : undefined,
+        );
+        if ((esc.route === "escalate_l3" && esc.pauseWave) || consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
         continue;
       }
-      if (doubleSnapshotFailReason) { block(doubleSnapshotFailReason); continue; }
+      if (doubleSnapshotFailReason) {
+        consecutiveNonRiskFailures++;
+        block(doubleSnapshotFailReason);
+        if (consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
+        continue;
+      }
       if (exec.ambiguous || (!exec.ok && exec.error)) {
         block(exec.error ?? "下单结果未确认，已 Fail-Closed 暂停本波防重发");
+        haltedEarly = true;
         break;
       }
-      if (effectiveMode === "assist_fill") pushDetail("assist_filled");
-      else if (effectiveMode === "confirm_once") { awaitingConfirmWeaverId = group.weaverId; pushDetail("awaiting_confirm"); break; }
+      if (effectiveMode === "assist_fill") {
+        consecutiveNonRiskFailures = 0;
+        pushDetail("assist_filled");
+        break;
+      }
+      if (effectiveMode === "confirm_once") {
+        consecutiveNonRiskFailures = 0;
+        awaitingConfirmWeaverIds.push(group.weaverId);
+        pushDetail("awaiting_confirm");
+      }
     }
   } catch (err) {
     hasLoopError = true;
@@ -202,8 +267,12 @@ export async function runDispatchWaveWriter(
     }
   }
 
+  const awaitingConfirmWeaverId = awaitingConfirmWeaverIds[0];
   return {
     driver: "ego_cdp", dispatchedWeavers, capturedWaybills, blockedExceptions,
-    ...(awaitingConfirmWeaverId ? { awaitingConfirmWeaverId } : {}), details,
+    ...(awaitingConfirmWeaverId ? { awaitingConfirmWeaverId } : {}),
+    ...(awaitingConfirmWeaverIds.length > 0 ? { awaitingConfirmWeaverIds } : {}),
+    ...(haltedEarly ? { haltedEarly: true } : {}),
+    details,
   };
 }

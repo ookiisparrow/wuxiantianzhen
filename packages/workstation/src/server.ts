@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +25,7 @@ import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openA
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
-import { loadWorkstationStateWithBackup, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
+import { loadWorkstationStateWithBackup, removeDispatchCheckpoint, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
 import { WorkstationTaskQueue, type WorkstationTaskKind } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 import { MinimalWsHub } from "./wsServer.ts";
@@ -226,9 +227,65 @@ function sendMacDesktopNotification(alert: { title: string; message: string }): 
   );
 }
 
+export function resolveWorkstationStatePath(
+  opts: Pick<WorkstationServerOptions, "statePath" | "transport"> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (opts.statePath !== undefined) return opts.statePath;
+  if (opts.transport) return null;
+  return env.WXTZ_STATE_PATH?.trim() || DEFAULT_STATE_PATH;
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+export function acquireWorkstationInstanceLock(
+  statePath: string,
+  pid = process.pid,
+): { acquired: true; lockPath: string; release: () => void } | { acquired: false; lockPath: string; holderPid: number } {
+  const lockPath = `${statePath}.lock`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, String(pid), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      const release = () => {
+        try {
+          const cur = fs.readFileSync(lockPath, "utf8").trim();
+          if (cur === String(pid)) fs.unlinkSync(lockPath);
+        } catch {}
+      };
+      return { acquired: true, lockPath, release };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST") throw err;
+      let rawPid = "";
+      try { rawPid = fs.readFileSync(lockPath, "utf8").trim(); } catch {}
+      const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
+      if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
+        return { acquired: false, lockPath, holderPid: existingPid };
+      }
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+  return { acquired: false, lockPath, holderPid: 0 };
+}
+
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const overridePath = opts.overridePath ?? (process.env.WXTZ_OVERRIDE_PATH?.trim() || DEFAULT_OVERRIDE_PATH);
-  const resolvedStatePath = opts.statePath !== undefined ? opts.statePath : (opts.transport ? null : DEFAULT_STATE_PATH);
+  const resolvedStatePath = resolveWorkstationStatePath(opts);
   const { state: persisted, corruptBackupPath } = loadWorkstationStateWithBackup(resolvedStatePath);
   const mergedInit: Partial<WorkstationConfig> = {
     ...(persisted.config ?? {}),
@@ -252,6 +309,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     processedCsvHashes: { ...(persisted.processedCsvHashes ?? {}) } as Record<string, number>,
     lastDeltaProbe: persisted.lastDeltaProbe as DoudianDeltaProbeSnapshot | undefined,
     exportCooldownUntil: { ...(persisted.exportCooldownUntil ?? {}) } as Partial<Record<DoudianExportReportKind, number>>,
+    pendingExportTasks: { ...(persisted.pendingExportTasks ?? {}) } as Partial<Record<DoudianExportReportKind, string>>,
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
   };
   let engineRef: WorkstationAutopilotEngine | undefined;
@@ -266,6 +324,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(Object.keys(state.processedCsvHashes).length ? { processedCsvHashes: state.processedCsvHashes } : {}),
       ...(state.lastDeltaProbe ? { lastDeltaProbe: state.lastDeltaProbe } : {}),
       ...(Object.keys(state.exportCooldownUntil).length ? { exportCooldownUntil: state.exportCooldownUntil } : {}),
+      ...(Object.keys(state.pendingExportTasks).length ? { pendingExportTasks: state.pendingExportTasks } : {}),
       ...(state.riskPaused ? { riskPaused: state.riskPaused } : {}),
     });
   };
@@ -366,6 +425,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     initialDeltaProbe: state.lastDeltaProbe,
     initialProcessedCsvHashes: state.processedCsvHashes,
     initialExportCooldowns: state.exportCooldownUntil,
+    initialPendingExportTasks: state.pendingExportTasks,
     initialRiskPaused: state.riskPaused,
     defaultHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
     initialConfig: {
@@ -385,8 +445,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onDeltaProbePersist: (s) => patchState("lastDeltaProbe", { ...s }),
     onProcessedCsvHashesPersist: (h) => patchState("processedCsvHashes", { ...h }),
     onExportCooldownsPersist: (c) => patchState("exportCooldownUntil", { ...c }),
+    onPendingExportTasksPersist: (t) => patchState("pendingExportTasks", { ...t }),
     onRiskPausedPersist: (rp) => patchState("riskPaused", rp ? { ...rp } : undefined),
-    onIdle: () => { if (taskQueueRef && !engine.getSnapshot().riskPaused && !engine.isManuallyStopped()) void taskQueueRef.drain().catch(() => {}); },
+    onIdle: () => {
+      if (!taskQueueRef || engine.getSnapshot().riskPaused || engine.isManuallyStopped()) return;
+      const breaker = taskQueueRef.getSnapshot().breakerState;
+      if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueueRef.resume();
+      void taskQueueRef.drain().catch(() => {});
+    },
     onStop: () => { taskQueueRef?.pause("paused_manual"); },
     onStateChange: (snap) => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
   });
@@ -476,8 +542,22 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     sendJson(res, 200, { ok: true, data: snap, ...(syncWarning ? { syncWarning } : {}) });
   };
 
-  const handleRiskResume: RouteHandler = (_req, res) => { engine.clearRiskPause(); okJson(res, buildStatePayload()); };
-  const handleRiskProbe: RouteHandler = async (_req, res) => okJson(res, { ...(await engine.probeRiskRecovery()), snapshot: buildStatePayload() });
+  const resumeQueueIfRecoveredFromRisk = () => {
+    if (engine.getSnapshot().riskPaused || engine.isManuallyStopped()) return;
+    const breaker = taskQueue.getSnapshot().breakerState;
+    if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueue.resume();
+    void taskQueue.drain().catch(() => {});
+  };
+  const handleRiskResume: RouteHandler = (_req, res) => {
+    engine.clearRiskPause();
+    resumeQueueIfRecoveredFromRisk();
+    okJson(res, buildStatePayload());
+  };
+  const handleRiskProbe: RouteHandler = async (_req, res) => {
+    const probeRes = await engine.probeRiskRecovery();
+    resumeQueueIfRecoveredFromRisk();
+    okJson(res, { ...probeRes, snapshot: buildStatePayload() });
+  };
   const handleExportTrigger: RouteHandler = async (req, res) => {
     const body = await readJsonBody(req), rawKind = String(body.reportKind ?? "").trim();
     if (!VALID_EXPORT_KINDS.includes(rawKind as DoudianExportReportKind)) return badReq(res, `不支持的导出报表类型：${rawKind || "(空)"}`);
@@ -547,6 +627,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       okJson(res, await engine.prepareWeaverAddressSync(parsed.action));
     },
     "POST /api/workstation/resolve-exception": async (req, res) => okJson(res, engine.resolveException(String((await readJsonBody(req)).id ?? ""))),
+    "POST /api/workstation/dispatch-wal/resolve": async (req, res) => {
+      if (engine.isRunning()) {
+        return sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行发件或对账任务，请等待当前任务结束后再解除锁定" });
+      }
+      const body = await readJsonBody(req);
+      const weaverId = typeof body.weaverId === "string" ? body.weaverId.trim() : "";
+      if (!weaverId) return badReq(res, "解除发件 WAL 卡单缺少必填字段 weaverId");
+      const removed = removeDispatchCheckpoint(resolvedDispatchWalPath, weaverId);
+      engine.resolveDispatchWalStuck(weaverId, removed);
+      okJson(res, buildStatePayload());
+    },
     "GET /api/workstation/queue": (_req, res) => okJson(res, taskQueue.getSnapshot()),
     "POST /api/workstation/queue/enqueue": async (req, res) => {
       const body = await readJsonBody(req), kind = String(body.kind ?? "") as WorkstationTaskKind;
@@ -646,6 +737,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.WXTZ_WORKSTATION_PORT ?? 3881);
   const host = process.env.WXTZ_WORKSTATION_HOST ?? "127.0.0.1";
   const env = process.env;
+  const cliStatePath = resolveWorkstationStatePath({}, env);
+  let releaseInstanceLock: (() => void) | undefined;
+  if (cliStatePath) {
+    const lockRes = acquireWorkstationInstanceLock(cliStatePath, process.pid);
+    if (!lockRes.acquired) {
+      console.error(`[wxtz-workstation] 已有实例正在运行（pid=${lockRes.holderPid}，锁文件=${lockRes.lockPath}），本进程安全退出`);
+      process.exit(1);
+    }
+    releaseInstanceLock = lockRes.release;
+    process.on("exit", () => releaseInstanceLock?.());
+  }
   let caffeinateProc: ChildProcess | undefined;
   if (process.platform === "darwin" && env.WXTZ_SIM_ONLY !== "1" && env.WXTZ_DISABLE_CAFFEINATE !== "1") {
     try {
@@ -660,11 +762,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const { server, wsHub, closeTransport } = createWorkstationServer({
     port, host,
-    ...(env.WXTZ_STATE_PATH?.trim() ? { statePath: env.WXTZ_STATE_PATH.trim() } : {}),
+    ...(cliStatePath ? { statePath: cliStatePath } : {}),
     ...(env.WXTZ_QUEUE_PATH?.trim() ? { queuePath: env.WXTZ_QUEUE_PATH.trim() } : {}),
     ...(env.WXTZ_DISPATCH_WAL_PATH?.trim() ? { dispatchCheckpointPath: env.WXTZ_DISPATCH_WAL_PATH.trim() } : {}),
     ...(env.WXTZ_OVERRIDE_PATH?.trim() ? { overridePath: env.WXTZ_OVERRIDE_PATH.trim() } : {}),
     ...(env.WXTZ_HOT_FOLDER_DIR?.trim() ? { initialConfig: { csvHotFolderDir: env.WXTZ_HOT_FOLDER_DIR.trim() } } : {}),
+  });
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    console.error(`[wxtz-workstation] HTTP 服务监听失败（${err.code ?? err.message}）：${err.message}`);
+    if (err.code === "EADDRINUSE") {
+      try { caffeinateProc?.kill(); } catch {}
+      try { wsHub.closeAll(); } catch {}
+      void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
+        releaseInstanceLock?.();
+        process.exit(1);
+      });
+      setTimeout(() => { releaseInstanceLock?.(); process.exit(1); }, 1000).unref();
+    }
   });
   server.listen(port, host, () => {
     const addr = server.address();
@@ -674,8 +788,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const shutdown = () => {
     try { caffeinateProc?.kill(); } catch {}
     wsHub.closeAll();
-    void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => server.close(() => process.exit(0)));
-    setTimeout(() => process.exit(0), 2500).unref();
+    void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
+      releaseInstanceLock?.();
+      server.close(() => process.exit(0));
+    });
+    setTimeout(() => { releaseInstanceLock?.(); process.exit(0); }, 2500).unref();
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

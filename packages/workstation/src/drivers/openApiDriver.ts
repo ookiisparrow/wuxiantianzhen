@@ -14,8 +14,9 @@ import {
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
+import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import { commitDouyinBatchToCloud, evaluateStockSyncNeed } from "../domainHelpers.ts";
-import { isRecord } from "../fsUtils.ts";
+import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { batchLookupFulfillmentCards, type WorkstationCloudClient } from "./egoCdpDriver.ts";
@@ -206,7 +207,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     const ordPage = await this.paginatePages<{ shop_order_list?: OpenApiOrderRaw[]; list?: OpenApiOrderRaw[]; total?: number }>(
       "order.searchList", { order_status: 2 }, "紧急急停已触发，OpenAPI 订单拉取已中止",
       (d) => {
-        const batch = d.shop_order_list ?? d.list ?? [];
+        const batch = Array.isArray(d?.shop_order_list) ? d.shop_order_list : Array.isArray(d?.list) ? d.list : null;
+        if (!batch) throw new Error("OpenAPI order.searchList 响应缺少订单数组，按 Fail-Closed 中止");
         let added = 0;
         for (const o of batch) {
           const oid = String(o.sku_order_id ?? o.order_id ?? o.shop_order_id ?? "").trim();
@@ -221,8 +223,9 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     const afterPage = await this.paginatePages<{ items?: unknown[]; list?: unknown[]; total?: number; count?: number }>(
       "afterSale.List", {}, "紧急急停已触发，OpenAPI 售后拉取已中止",
       (d) => {
+        const batch = Array.isArray(d?.items) ? d.items : Array.isArray(d?.list) ? d.list : null;
+        if (!batch) throw new Error("OpenAPI afterSale.List 响应缺少售后数组，按 Fail-Closed 中止");
         afterPages.push({ body: d });
-        const batch = Array.isArray(d.items) ? d.items : Array.isArray(d.list) ? d.list : [];
         return { count: batch.length, added: batch.length, total: d.total ?? d.count };
       },
     );
@@ -236,7 +239,9 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       return {
         externalOrderId: childId, ...(parentId && parentId !== childId ? { parentExternalOrderId: parentId } : {}),
         skuCode: String(o.sku_code ?? o.merchant_sku_code ?? "").trim(), qty: Math.max(1, Number(o.qty ?? o.combo_num ?? 1)),
-        paidFen: Math.max(0, Number(o.pay_amount ?? 0)), province: String(o.province ?? "浙江省"), city: String(o.city ?? "杭州市"),
+        paidFen: Math.max(0, Number(o.pay_amount ?? 0)),
+        province: String(o.province ?? "").trim() || "待核对",
+        city: String(o.city ?? "").trim() || "待核对",
         maskedName: String(o.masked_name ?? "买家*"), maskedPhone: String(o.masked_phone ?? ""),
       };
     });
@@ -249,7 +254,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       }
       committedSummary = await commitDouyinBatchToCloud({
         cloud: this.opts.cloud, orderRows, refundRows, closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
-        doudianShopId: this.getCurrentShopId(), chunkSize: Math.max(orderRows.length, refundRows.length, 250), closedChunkSize: 500,
+        doudianShopId: this.getCurrentShopId(), chunkSize: 250, closedChunkSize: 250,
         autoDispatchNow: true, shouldAbort: this.shouldAbortFn,
       });
     }
@@ -262,7 +267,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
 
   async executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult> {
     if (this.opts.dispatchFallback) return { ...(await this.opts.dispatchFallback.executeDispatchWave(opts)), driver: "doudian_openapi" };
-    return { driver: "doudian_openapi", dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: 0 };
+    throw new Error("OpenAPI 驱动尚未配置 dispatchFallback 浏览器发件执行器，按 Fail-Closed 中止");
   }
 
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
@@ -275,7 +280,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     }>(
       "logistics.trackNoRouteDetail", {}, "紧急急停已触发，OpenAPI 物流对账已中止",
       (d) => {
-        const batch = Array.isArray(d.rows) ? d.rows : [];
+        if (!d || !Array.isArray(d.rows)) {
+          throw new Error("OpenAPI logistics.trackNoRouteDetail 响应缺少 rows 数组，按 Fail-Closed 中止");
+        }
+        const batch = d.rows;
         let added = 0;
         for (const r of batch) {
           const key = `${String(r.externalOrderId ?? "").trim()}|${String(r.trackingNo ?? "").trim()}`;
@@ -298,7 +306,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     }>(
       "order.getSettleBillDetailV3", {}, "紧急急停已触发，OpenAPI 运费账单对账已中止",
       (d) => {
-        const batch = Array.isArray(d.bills) ? d.bills : [];
+        if (!d || !Array.isArray(d.bills)) {
+          throw new Error("OpenAPI order.getSettleBillDetailV3 响应缺少 bills 数组，按 Fail-Closed 中止");
+        }
+        const batch = d.bills;
         let added = 0;
         for (const b of batch) {
           const key = b.billKey ? String(b.billKey).trim() : "";
@@ -316,12 +327,25 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     let billsReconciled = bills.length, billsNotFound = 0;
     if (this.opts.cloud) {
       if (rows.length > 0) {
-        const r = await this.opts.cloud.invoke<{ shippedUpdated?: number; signedUpdated?: number }>("admin.importDouyinLogistics", { rows });
-        newlyPickedUp = r.shippedUpdated ?? newlyPickedUp; newlySigned = r.signedUpdated ?? newlySigned;
+        let sumS = 0, sumSg = 0, sawS = false, sawSg = false;
+        for (const chunk of chunkArray(rows, 250)) {
+          if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 物流对账已中止");
+          const r = await this.opts.cloud.invoke<{ shippedUpdated?: number; signedUpdated?: number }>("admin.importDouyinLogistics", { rows: chunk });
+          if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
+          if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
+        }
+        if (sawS) newlyPickedUp = sumS;
+        if (sawSg) newlySigned = sumSg;
       }
       if (bills.length > 0) {
-        const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills });
-        billsReconciled = r.updatedCount ?? billsReconciled; billsNotFound = r.notFoundTrackingNos?.length ?? 0;
+        let sumUpd = 0, sawUpd = false;
+        for (const chunk of chunkShippingBillsByTrackingNo(bills, 250)) {
+          if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 运费账单对账已中止");
+          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk });
+          if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
+          if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
+        }
+        if (sawUpd) billsReconciled = sumUpd;
       }
     }
     return {

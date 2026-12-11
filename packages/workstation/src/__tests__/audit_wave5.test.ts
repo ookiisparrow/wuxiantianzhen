@@ -463,7 +463,7 @@ test("Q-05: egoCdpDriver reads live doudianShopId dynamically and chunks closedR
       "admin.reportDoudianAnomalies": (p) => { const items = Array.isArray(p.items) ? p.items : []; anomalyBatchSizes.push(items.length); return { ticketsCreated: items.length }; },
     }),
     transport: makeTransport({
-      capturePassiveJson: makeCaptureByRoute({ orders: { data: [] }, aftersales: { data: { items: closedItems, total: closedItems.length } }, parcels: { data: { list: anomalyParcels } } }),
+      capturePassiveJson: makeCaptureByRoute({ orders: { data: [] }, aftersales: { data: { items: closedItems, total: closedItems.length } }, parcels: { data: { list: anomalyParcels } }, bills: { code: 0, data: { list: [] } } }),
     }),
   });
   liveShop = "D2";
@@ -707,14 +707,16 @@ test("Page-JSON optimization: overflow evaluator, time-bounds, watermark fail-cl
   await driver2.executeDispatchWave({ mode: "full_auto" });
   const preAfter = cap2Calls.find((c) => c.url.includes("aftersale"));
   assert.equal(preAfter?.preferMaxPageSize, true); assert.equal(preAfter?.maxPages, 30);
-  assert.ok(Math.abs((preAfter?.stopBeforeEpochSec ?? 0) - (testNowSec - 7200 - 24 * 3600)) <= 5);
+  assert.ok(Math.abs((preAfter?.stopBeforeEpochSec ?? 0) - (testNowSec - 30 * 86400)) <= 5);
   assert.equal(saved2Cursors?.aftersaleWatermarkSec, newerTs);
 
   await driver2.reconcileParcelsAndBills();
-  for (const call of [cap2Calls.find((c) => c.url.includes("parcelCenter")), cap2Calls.find((c) => c.url.includes("merchant-shipping") || c.url.includes("settlement"))]) {
-    assert.equal(call?.maxPages, 60); assert.equal(call?.preferMaxPageSize, true);
-    assert.ok(Math.abs((call?.stopBeforeEpochSec ?? 0) - (testNowSec - 3600 - 24 * 3600)) <= 5);
-  }
+  const parcelReconcileCall = cap2Calls.find((c) => c.url.includes("parcelCenter"));
+  const billReconcileCall = cap2Calls.find((c) => c.url.includes("merchant-shipping") || c.url.includes("settlement"));
+  assert.equal(parcelReconcileCall?.maxPages, 60); assert.equal(parcelReconcileCall?.preferMaxPageSize, true);
+  assert.ok(Math.abs((parcelReconcileCall?.stopBeforeEpochSec ?? 0) - (testNowSec - 14 * 86400)) <= 5);
+  assert.equal(billReconcileCall?.maxPages, 60); assert.equal(billReconcileCall?.preferMaxPageSize, true);
+  assert.ok(Math.abs((billReconcileCall?.stopBeforeEpochSec ?? 0) - (testNowSec - 3600 - 24 * 3600)) <= 5);
 });
 
 test("1-stage pipelined dispatch overlaps Phase 1 with prior upload, flushes at wave end, and fails closed on upload error", async () => {
@@ -840,13 +842,19 @@ test("Direct-fetch wiring, 2500 overflow threshold, card prefetch reuse, and can
 
 test("Workflow upgrades: shipPolicy dual/single/manual daily scheduling & 5-min desktop alert cooldown", async () => {
   let fakeNowMs = Date.parse("2026-12-10T10:35:00+08:00"), dispatchCalls = 0, reconcileCalls = 0, activePolicy: "dual" | "single" | "manual" = "dual";
+  let mockBlockedCount = 0;
   const persistedScheds: Array<{ lastReconcileDateKey?: string; lastMorningDispatchDateKey?: string; lastDispatchDateKey?: string }> = [];
   const alerts: Array<{ kind: string; title: string; message: string }> = [];
   const stubDriver = {
     driverKind: "ego_cdp" as const, setShouldAbort() {},
     async runDeltaProbe() { return makeDeltaProbe({ checkedAt: fakeNowMs, captchaDetected: true }); },
     async reconcileParcelsAndBills() { reconcileCalls++; return { driver: "ego_cdp" as const, newlyPickedUp: 0, newlySigned: 0, pickupScheduledOnly: 0, anomaliesReported: 0, billsReconciled: 0, billsNotFound: 0 }; },
-    async executeDispatchWave() { dispatchCalls++; return { driver: "ego_cdp" as const, dispatchedWeavers: 1, blockedExceptions: 1, capturedWaybills: 1, details: [{ weaverId: "w_blk", weaverNo: "ZJ1", outcome: "blocked" as const, reason: "运费超上限", trackingNos: [] }] }; },
+    async executeDispatchWave() {
+      dispatchCalls++;
+      return mockBlockedCount > 0
+        ? { driver: "ego_cdp" as const, dispatchedWeavers: 1, blockedExceptions: 1, capturedWaybills: 1, haltedEarly: true, details: [{ weaverId: "w_blk", weaverNo: "ZJ1", outcome: "blocked" as const, reason: "运费超上限", trackingNos: [] }] }
+        : { driver: "ego_cdp" as const, dispatchedWeavers: 1, blockedExceptions: 0, capturedWaybills: 1, details: [] };
+    },
   } as unknown as DoudianEgoCdpDriver;
 
   await withEngine({
@@ -860,6 +868,8 @@ test("Workflow upgrades: shipPolicy dual/single/manual daily scheduling & 5-min 
     assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, undefined);
     assert.equal((await engine.tickDailySchedule(fakeNowMs + 60_000)).triggered, "none"); assert.equal(dispatchCalls, 1);
 
+    mockBlockedCount = 1;
+    await engine.executeDispatchWave();
     assert.equal(alerts.filter((a) => a.kind === "dispatch_blocked").length, 1);
     fakeNowMs += 2 * 60_000;
     await engine.executeDispatchWave();
@@ -867,8 +877,13 @@ test("Workflow upgrades: shipPolicy dual/single/manual daily scheduling & 5-min 
 
     fakeNowMs = Date.parse("2026-12-10T15:35:00+08:00");
     assert.equal((await engine.tickDailySchedule(fakeNowMs)).triggered, "dispatch");
-    assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, "2026-12-10");
     assert.equal(alerts.filter((a) => a.kind === "dispatch_blocked").length, 2);
+    assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, undefined);
+
+    mockBlockedCount = 0;
+    fakeNowMs += 5 * 60_000 + 1000;
+    assert.equal((await engine.tickDailySchedule(fakeNowMs)).triggered, "dispatch");
+    assert.equal(persistedScheds.at(-1)?.lastDispatchDateKey, "2026-12-10");
 
     activePolicy = "manual"; await engine.syncCloudSettings();
     assert.equal((await engine.tickDailySchedule(Date.parse("2026-12-11T09:35:00+08:00"))).triggered, "reconcile"); assert.equal(reconcileCalls, 1);

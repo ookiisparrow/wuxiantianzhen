@@ -151,6 +151,8 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
       aftersales: () => ({ data: { items: refundReadyOrder ? [{ after_sale_info: { after_sale_status_desc: "退款中" }, order_info: { shop_order_id: "DY_SEED_READY_01" } }] : [] } }),
       goods: { data: [{ product_id: "3858030749064233873", name: "sasa", out_product_id: "TZ-SASA-01", stock_num: 20 }, { product_id: "3858030749064233874", name: "papa", out_product_id: "TZ-PAPA-01", stock_num: 5 }] },
       orders: { code: 0, data: [] },
+      parcels: { data: { list: [] } },
+      bills: { code: 0, data: { list: [] } },
     }),
     async executeStockDrawerUpdate({ skuCode, productId, targetStock }) { return { ok: true, skuCode, productId, previousStock: 20, readbackStock: targetStock }; },
     async executeOnlinePostGroup({ input }) {
@@ -775,10 +777,11 @@ test("Fix1: confirm_once with humanConfirmed submits all clean groups, unconfirm
     assert.deepEqual(seenModes, ["full_auto", "full_auto"]);
     assert.equal(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"), false);
 
-    // Unconfirmed confirm_once keeps stopping at the first weaver.
+    // Unconfirmed confirm_once continues across all weavers and accumulates awaitingConfirmWeaverIds.
     seenModes.length = 0;
     const unconfirmed = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
     assert.equal(unconfirmed.awaitingConfirmWeaverId, "usr_w1");
-    assert.deepEqual(seenModes, ["confirm_once"]);
+    assert.deepEqual(unconfirmed.awaitingConfirmWeaverIds, ["usr_w1", "usr_w2"]);
+    assert.deepEqual(seenModes, ["confirm_once", "confirm_once"]);
   });
 });

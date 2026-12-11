@@ -9,7 +9,7 @@ import { chunkArray } from "./fsUtils.ts";
 const URGENT_TAG_RE = /催发货|明日达|优先发货|超时未发货/;
 
 export function parseGroupOrderIds(group: DoudianDispatchGroupItem, stripChildSuffix = false): string[] {
-  return String(group.unscheduledCommaOrderIds || group.commaOrderIds || "")
+  return String(group.unscheduledCommaOrderIds ?? group.commaOrderIds ?? "")
     .split(",")
     .map((s) => (stripChildSuffix ? s.trim().replace(/_\d+$/, "") : s.trim()))
     .filter(Boolean);
@@ -98,31 +98,17 @@ export async function commitDouyinBatchToCloud<
 }): Promise<CommitDouyinBatchSummary> {
   const chunkSize = Math.max(1, params.chunkSize ?? 250);
   const orderChunks = chunkArray(params.orderRows, chunkSize);
-  const firstOrderIds = new Set(
-    (orderChunks[0] ?? []).flatMap((r) => [r.externalOrderId.trim(), r.parentExternalOrderId?.trim() ?? ""]).filter(Boolean),
-  );
-  const orderedRefunds = firstOrderIds.size > 0 && params.refundRows.length > 1
-    ? [...params.refundRows.filter((rr) => firstOrderIds.has(rr.externalOrderId.trim())), ...params.refundRows.filter((rr) => !firstOrderIds.has(rr.externalOrderId.trim()))]
-    : [...params.refundRows];
-  const refundChunks = chunkArray(orderedRefunds, chunkSize);
+  const refundChunks = chunkArray(params.refundRows, chunkSize);
   const closedChunks = chunkArray(params.closedRefundExternalIds ?? [], Math.max(1, params.closedChunkSize ?? chunkSize));
   if (params.skipWhenAllEmpty && !orderChunks.length && !refundChunks.length && !closedChunks.length) {
     return { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 };
-  }
-
-  const refundsByExtId = new Map<string, TRefund[]>();
-  for (const rr of orderedRefunds) {
-    const k = rr.externalOrderId.trim();
-    if (!k) continue;
-    const list = refundsByExtId.get(k);
-    if (list) list.push(rr);
-    else refundsByExtId.set(k, [rr]);
   }
 
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, autoDispatchedCount = 0;
   let sawAutoDispatched = false, sawCancelPickupIds = false;
   const cancelPickupSet = new Set<string>();
   const autoOpt = (v: boolean) => (params.autoDispatchNow !== undefined ? { autoDispatchNow: v } : {});
+  const confirmZeroRefundsToday = params.refundRows.length === 0;
 
   const send = async (payload: Record<string, unknown>) => {
     if (params.shouldAbort?.()) throw new Error("ABORTED: 紧急急停已触发，同步已中止");
@@ -141,24 +127,25 @@ export async function commitDouyinBatchToCloud<
     }
   };
 
-  await send({
-    orderRows: orderChunks[0] ?? [], refundRows: refundChunks[0] ?? [],
-    ...(closedChunks[0]?.length ? { closedRefundExternalIds: closedChunks[0] } : {}),
-    confirmZeroRefundsToday: orderedRefunds.length === 0, ...autoOpt(Boolean(params.autoDispatchNow)),
-  });
-  for (let i = 1; i < orderChunks.length; i++) {
-    const seen = new Set<string>(), matchedRefunds: TRefund[] = [];
-    for (const row of orderChunks[i]!) {
-      for (const id of [row.externalOrderId.trim(), row.parentExternalOrderId?.trim()]) {
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        for (const rr of refundsByExtId.get(id) ?? []) if (matchedRefunds.length < chunkSize) matchedRefunds.push(rr);
-      }
+  if (!orderChunks.length && !refundChunks.length && !closedChunks.length) {
+    await send({ orderRows: [], refundRows: [], confirmZeroRefundsToday: true, ...autoOpt(Boolean(params.autoDispatchNow)) });
+  } else {
+    for (const rc of refundChunks) {
+      await send({ orderRows: [], refundRows: rc, confirmZeroRefundsToday: false, ...autoOpt(false) });
     }
-    await send({ orderRows: orderChunks[i]!, refundRows: matchedRefunds, confirmZeroRefundsToday: true, ...autoOpt(Boolean(params.autoDispatchNow)) });
+    for (const cc of closedChunks) {
+      await send({ orderRows: [], refundRows: [], closedRefundExternalIds: cc, confirmZeroRefundsToday, ...autoOpt(false) });
+    }
+    for (let i = 0; i < orderChunks.length; i++) {
+      const isLastOrderChunk = i === orderChunks.length - 1;
+      await send({
+        orderRows: orderChunks[i]!,
+        refundRows: [],
+        confirmZeroRefundsToday,
+        ...autoOpt(Boolean(params.autoDispatchNow) && isLastOrderChunk),
+      });
+    }
   }
-  for (let j = 1; j < refundChunks.length; j++) await send({ orderRows: [], refundRows: refundChunks[j]!, confirmZeroRefundsToday: true, ...autoOpt(false) });
-  for (let k = 1; k < closedChunks.length; k++) await send({ orderRows: [], refundRows: [], closedRefundExternalIds: closedChunks[k]!, confirmZeroRefundsToday: true, ...autoOpt(false) });
 
   return {
     createdPackages, mergedOrders, cancelledPreMake,

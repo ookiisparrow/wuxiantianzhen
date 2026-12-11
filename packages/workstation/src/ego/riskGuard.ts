@@ -314,7 +314,11 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     let body = null;
     try { body = JSON.parse(rawText); } catch {
       settle();
-      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && /login|登录|passport/i.test(rawText.slice(0, 1500));
+      const head = rawText.slice(0, 1500);
+      if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+        return fail({ status: resp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" });
+      }
+      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && /login|登录|passport/i.test(head);
       return fail({ status: resp.status, authRedirected: isLoginHtml, reason: isLoginHtml ? "auth_html_response" : "invalid_json" });
     }
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
@@ -345,7 +349,11 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
               const csrfText = await csrfResp.text();
               let j = null;
               try { j = JSON.parse(csrfText); } catch {
-                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && /login|登录|passport/i.test(csrfText.slice(0, 1500));
+                const head = csrfText.slice(0, 1500);
+                if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+                  return { token: "", status: csrfResp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" };
+                }
+                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && /login|登录|passport/i.test(head);
                 if (isLoginHtml) return { token: "", status: csrfResp.status, authRedirected: true, reason: "auth_html_response" };
                 return { token: "", status: csrfResp.status };
               }

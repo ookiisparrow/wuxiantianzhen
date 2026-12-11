@@ -98,7 +98,7 @@ export function encodePairingCode(data: ParsedPairingCode): string {
 
 export function isAuthExpiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /UNAUTHORIZED|AUTH_EXPIRED|TOKEN_EXPIRED|HTTP_401|HTTP_403|未登录|登录已过期|登录失效|令牌已过期|凭证失效|重新登录|跳转登录/i.test(msg);
+  return /UNAUTHORIZED|AUTH_EXPIRED|TOKEN_EXPIRED|HTTP_401|HTTP_403|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|未登录|登录已过期|登录失效|令牌已过期|凭证失效|重新登录|跳转登录/i.test(msg);
 }
 
 export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, second: FourGateAssertionReport): { valid: boolean; reason: string } {

@@ -244,7 +244,7 @@ async function runDirectPagination(cfg) {
   };
   const allowWm = kind !== "aftersaleList" && kind !== "goodsList" && kind !== "addressList" && !(kind === "parcelCenter" && reqOpts.pkgState === "3");
   const hitWm = (m) => allowWm && stopBeforeSec > 0 && pagesCaptured >= minPagesWatermark && descendingMonotonic && m.count > 0 && m.parsedCount === m.count && m.maxSec !== null && m.maxSec < stopBeforeSec;
-  const isComplete = (m) => m.count === 0 || (kind === "aftersaleList" && m.hasMore === false) || (maxTotal > 0 && accCount >= maxTotal) || (maxTotal === 0 && m.count < pageSize);
+  const isComplete = (m) => m.count === 0 || (kind === "aftersaleList" && m.hasMore === false) || (maxTotal > 0 && accCount >= maxTotal) || (maxTotal === 0 && m.count < pageSize && m.hasMore !== true);
 
   const stopped0 = checkSharedStop(); if (stopped0) return stopped0;
   const spec0 = buildDoudianDirectReq(kind, 0, reqOpts);
@@ -277,10 +277,14 @@ async function runDirectPagination(cfg) {
   }
 
   if (!done && parallelOrders && kind === "orderList" && maxTotal > actualPageSize && pageLimit > 1) {
-    const totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
-    for (let s = 1; s < totalNeeded && !done; s += 2) {
+    let totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
+    for (let s = 1; s < totalNeeded && !done; ) {
+      let stopped = checkSharedStop(); if (stopped) return stopped;
       await sleepIn(120);
-      const specs = Array.from({ length: Math.min(2, totalNeeded - s) }, (_, k) => buildDoudianDirectReq(kind, s + k, reqOpts));
+      stopped = checkSharedStop(); if (stopped) return stopped;
+      const batchLen = Math.min(2, totalNeeded - s);
+      const specs = Array.from({ length: batchLen }, (_, k) => buildDoudianDirectReq(kind, s + k, reqOpts));
+      s += batchLen;
       const batchRes = await Promise.all(specs.map((sp) => safeFetchJson(sp.url, sp.init)));
       for (let k = 0; k < batchRes.length; k++) {
         const r = batchRes[k];
@@ -288,10 +292,18 @@ async function runDirectPagination(cfg) {
         const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
         if (!m?.isList) { truncated = true; stopReason = "empty_page"; done = true; break; }
         recordPage(specs[k].url, r.body, m);
+        totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
         if (hitWm(m)) { stopReason = "watermark_reached"; truncated = false; done = true; break; }
+        if (m.count === 0) {
+          if (maxTotal > 0 && accCount < maxTotal) { truncated = true; stopReason = "empty_page"; }
+          done = true; break;
+        }
       }
     }
-    if (!done && maxTotal > 0 && accCount < maxTotal && pagesCaptured >= pageLimit) { stopReason = "max_pages_reached"; truncated = true; }
+    if (stopReason !== "watermark_reached" && maxTotal > 0 && accCount < maxTotal) {
+      truncated = true;
+      if (stopReason === "completed") stopReason = pagesCaptured >= pageLimit ? "max_pages_reached" : "empty_page";
+    }
   } else if (!done) {
     for (let idx = 1; idx < pageLimit; idx++) {
       let stopped = checkSharedStop(); if (stopped) return stopped;
@@ -306,7 +318,7 @@ async function runDirectPagination(cfg) {
       recordPage(sp.url, r.body, m);
       if (hitWm(m) && paginate) { stopReason = "watermark_reached"; truncated = false; break; }
       if (isComplete(m)) { stopReason = "completed"; truncated = false; break; }
-      if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m.count >= actualPageSize))) {
+      if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && (m.count >= actualPageSize || m.hasMore === true)))) {
         stopReason = "max_pages_reached"; truncated = true;
       }
     }

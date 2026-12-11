@@ -17,6 +17,9 @@ export interface FrontierPushEvent {
   kind: "new_order" | "aftersale_alert" | "todo_update" | "export_ready" | "urgent_ship" | "other";
   summary: string; rawType?: string; taskId?: string; todoNum?: number;
 }
+export interface DoudianExportTriggerParams {
+  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string;
+}
 export interface DoudianExportTriggerResult {
   ok: boolean; reportKind: DoudianExportReportKind;
   status: "downloaded" | "queued" | "needs_human_verify" | "cooldown" | "failed";
@@ -64,14 +67,19 @@ export interface OrdersPullResult {
 export interface DispatchWaveOptions {
   singleWeaverId?: string; mode?: "assist_fill" | "confirm_once" | "full_auto"; overrideMaxFreightFen?: number;
 }
+export interface DispatchWaveDetail {
+  weaverId: string; weaverNo: string;
+  outcome: "submitted" | "awaiting_confirm" | "assist_filled" | "blocked" | "skipped";
+  reason?: string; trackingNos?: string[];
+  failedOrderIds?: string[]; suggestedFreightFen?: number; blockKind?: string;
+}
 export interface DispatchWaveResult {
   driver: ChannelDriverKind; dispatchedWeavers: number; capturedWaybills: number;
   blockedExceptions: number; awaitingConfirmWeaverId?: string;
-  details?: Array<{
-    weaverId: string; weaverNo: string;
-    outcome: "submitted" | "awaiting_confirm" | "assist_filled" | "blocked" | "skipped";
-    reason?: string; trackingNos?: string[];
-  }>;
+  awaitingConfirmWeaverIds?: string[];
+  unresolvedWaybillOrderIds?: string[];
+  haltedEarly?: boolean;
+  details?: DispatchWaveDetail[];
 }
 export interface ParcelsReconcileResult {
   driver: ChannelDriverKind; newlyPickedUp: number; newlySigned: number;
@@ -93,6 +101,7 @@ export interface SalesChannelPort {
   executeDispatchWave(opts?: DispatchWaveOptions): Promise<DispatchWaveResult>;
   reconcileParcelsAndBills(): Promise<ParcelsReconcileResult>;
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult>;
+  triggerExportReport?(params: DoudianExportTriggerParams): Promise<DoudianExportTriggerResult>;
 }
 export const DEFAULT_DOUDIAN_GOLDEN_TEMPLATE = Object.freeze({
   templateProductId: "3858030749064233873", leafCategoryId: "1000005698", markerTag: "[母版勿删]",

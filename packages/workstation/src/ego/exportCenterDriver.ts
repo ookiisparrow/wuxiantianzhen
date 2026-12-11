@@ -33,16 +33,17 @@ export const EXPORT_PAGE_URLS: Readonly<Record<DoudianExportReportKind, string>>
 });
 
 export function buildExportTriggerScriptSnippet(params: {
-  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; inPageRateOpts?: InPageRiskFetchOptions;
+  reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; inPageRateOpts?: InPageRiskFetchOptions;
 }): string {
   const startSec = Math.max(0, Math.floor(params.startSec));
   const endSec = Math.max(startSec, Math.floor(params.endSec));
   const exportPageUrl = EXPORT_PAGE_URLS[params.reportKind];
+  const resumeTaskId = String(params.resumeTaskId ?? "").trim();
 
   return `(async () => {
   ${buildInPageRiskFetchSnippet(params.inPageRateOpts)}
   const REPORT_KIND = ${JSON.stringify(params.reportKind)}, START_SEC = ${startSec}, END_SEC = ${endSec};
-  const SAVE_DIR = ${JSON.stringify(params.saveDir)}, EXPORT_PAGE_URL = ${JSON.stringify(exportPageUrl)};
+  const SAVE_DIR = ${JSON.stringify(params.saveDir)}, EXPORT_PAGE_URL = ${JSON.stringify(exportPageUrl)}, RESUME_TASK_ID = ${JSON.stringify(resumeTaskId)};
   const COOLDOWN_RE = /冷却|频繁|分钟内只能|间隔请保持|3\\s*分钟|5\\s*分钟|请勿重复|稍后再试|操作过于频繁/i;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const getTtwid = () => { try { return String(JSON.parse(localStorage.getItem("__tea_cache_tokens_1215") || "null")?.web_id || "").trim(); } catch { return ""; } };
@@ -145,31 +146,45 @@ export function buildExportTriggerScriptSnippet(params: {
   const tokenQs = token ? "&__token=" + encodeURIComponent(token) : "", ttwidQs = ttwid ? "&ttwid=" + encodeURIComponent(ttwid) : "";
 
   if (REPORT_KIND === "orders") {
-    const pre = await fetchChecked("/order/torder/checkIsAllowExport?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
-    if (pre.blocked) return pre.blocked;
-    const cr = await fetchChecked("/order/torder/export?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
-      method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ come_from: "pc", aid: 4272, ...(ttwid ? { ttwid } : {}), order_status: "stock_up", create_time_start: START_SEC, create_time_end: END_SEC, report_type: "STANDARD", file_type: "csv" }),
-    });
-    if (cr.blocked) return cr.blocked;
-    let taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
+    let taskId = RESUME_TASK_ID;
     if (!taskId) {
-      const h = await fetchChecked("/order/torder/exportHistory?page=1&size=10&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" });
-      if (h.blocked) return h.blocked;
-      taskId = String((Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [])[0]?.task_id ?? "").trim();
+      const pre = await fetchChecked("/order/torder/checkIsAllowExport?come_from=pc&aid=4272&appid=1&_bid=ffa_order&order_status=stock_up&create_time_start=" + START_SEC + "&create_time_end=" + END_SEC + ttwidQs + tokenQs, { credentials: "include" });
+      if (pre.blocked) return pre.blocked;
+      const cr = await fetchChecked("/order/torder/export?come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, {
+        method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ come_from: "pc", aid: 4272, ...(ttwid ? { ttwid } : {}), order_status: "stock_up", create_time_start: START_SEC, create_time_end: END_SEC, report_type: "STANDARD", file_type: "csv" }),
+      });
+      if (cr.blocked) return cr.blocked;
+      taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
+      if (!taskId) {
+        const h = await fetchChecked("/order/torder/exportHistory?page=1&size=10&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" });
+        if (h.blocked) return h.blocked;
+        taskId = String((Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [])[0]?.task_id ?? "").trim();
+      }
+      if (!taskId) return failOut("failed", "订单导出已提交但未在 exportHistory 中找到 task_id");
     }
-    if (!taskId) return failOut("failed", "订单导出已提交但未在 exportHistory 中找到 task_id");
+    let foundOrderTask = false, missingOrderTries = 0;
     const polled = await pollLoop(12, 2500, async () => {
       const p = await fetchChecked("/order/torder/queryDownloadStatus?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
       if (p.blocked) return { out: p.blocked };
       const rd = p.res.body?.data, tasks = Array.isArray(rd) ? rd : Array.isArray(rd?.task_list) ? rd.task_list : rd && typeof rd === "object" ? [rd] : [];
-      const st = Number((tasks.find((t) => String(t?.task_id ?? "") === taskId) || tasks[0])?.status ?? 1);
+      const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || (RESUME_TASK_ID ? null : tasks[0]);
+      if (!matched) {
+        if (RESUME_TASK_ID && ++missingOrderTries >= 2) return { out: failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId }) };
+        return null;
+      }
+      foundOrderTask = true;
+      missingOrderTries = 0;
+      const st = Number(matched?.status ?? 1);
       if (st === 2) return { ready: true };
       if (st === 3) return { out: failOut("failed", "抖店订单导出任务处理失败", { taskId }) };
       return null;
     });
     if (polled?.out) return polled.out;
-    if (!polled?.ready) return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
+    if (!polled?.ready) {
+      if (RESUME_TASK_ID && !foundOrderTask) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
+      return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
+    }
     const dlUrl = "/order/torder/exportHistory/downloadfile?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
     const dl = await fetchChecked(dlUrl, { credentials: "include" }, { taskId });
     if (dl.blocked) return dl.blocked;
@@ -178,29 +193,44 @@ export function buildExportTriggerScriptSnippet(params: {
   }
   if (REPORT_KIND === "aftersales") {
     const qs = "?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg";
-    const cfg = await fetchChecked("/shopuser/aftersale/export/config" + qs, { credentials: "include" });
-    if (cfg.blocked) return cfg.blocked;
-    const cd = cfg.res.body?.data || {};
-    const fields = Array.isArray(cd.remembered_fields) && cd.remembered_fields.length > 0 ? cd.remembered_fields : (Array.isArray(cd.default_selected_fields) ? cd.default_selected_fields : []);
-    const cr = await fetchChecked("/shopuser/aftersale/export" + qs, {
-      method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ apply_time_start: START_SEC, apply_time_end: END_SEC, order_by: ["apply_time desc"], conf_version: "v13", after_sale_status: "", after_sale_type: "", ...(Number(cd.export_version ?? 2) === 2 && fields.length > 0 ? { custom_export_fields: fields, remember_choice: true } : {}) }),
-    });
-    if (cr.blocked) return cr.blocked;
-    let taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
+    let taskId = RESUME_TASK_ID;
+    if (!taskId) {
+      const cfg = await fetchChecked("/shopuser/aftersale/export/config" + qs, { credentials: "include" });
+      if (cfg.blocked) return cfg.blocked;
+      const cd = cfg.res.body?.data || {};
+      const fields = Array.isArray(cd.remembered_fields) && cd.remembered_fields.length > 0 ? cd.remembered_fields : (Array.isArray(cd.default_selected_fields) ? cd.default_selected_fields : []);
+      const cr = await fetchChecked("/shopuser/aftersale/export" + qs, {
+        method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ apply_time_start: START_SEC, apply_time_end: END_SEC, order_by: ["apply_time desc"], conf_version: "v13", after_sale_status: "", after_sale_type: "", ...(Number(cd.export_version ?? 2) === 2 && fields.length > 0 ? { custom_export_fields: fields, remember_choice: true } : {}) }),
+      });
+      if (cr.blocked) return cr.blocked;
+      taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
+    }
+    let foundAftersaleTask = false, missingAftersaleTries = 0, lastAftersaleStatus = 0;
     const polled = await pollLoop(12, 2500, async () => {
       const h = await fetchChecked("/shopuser/aftersale/export/history" + qs, { credentials: "include" }, { taskId });
       if (h.blocked) return { out: h.blocked };
       const list = Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [];
-      const cur = (taskId ? list.find((t) => String(t?.task_id ?? "") === taskId) : null) || list[0];
-      if (cur && !taskId) taskId = String(cur.task_id ?? "").trim();
+      const cur = taskId ? (list.find((t) => String(t?.task_id ?? "") === taskId) || null) : (list[0] || null);
+      if (!cur) {
+        if (RESUME_TASK_ID && ++missingAftersaleTries >= 2) return { out: failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId }) };
+        return null;
+      }
+      foundAftersaleTask = true;
+      missingAftersaleTries = 0;
+      if (!taskId) taskId = String(cur.task_id ?? "").trim();
       const st = Number(cur?.status ?? 1);
+      lastAftersaleStatus = st;
       if ((st === 2 || st === 20) && cur?.resource_url) return { url: String(cur.resource_url).trim() };
       if (st === 3) return { out: failOut("failed", String(cur?.error_message || "售后导出任务失败"), { taskId }) };
       return null;
     });
     if (polled?.out) return polled.out;
-    if (!polled?.url) return failOut("queued", "售后导出任务仍在生成中，请稍后在售后导出历史查看", { taskId });
+    if (!polled?.url) {
+      if (RESUME_TASK_ID && !foundAftersaleTask) return failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId });
+      if (lastAftersaleStatus === 2 || lastAftersaleStatus === 20) return failOut("failed", "售后导出任务已完成但缺少下载链接", { taskId });
+      return failOut("queued", "售后导出任务仍在生成中，请稍后在售后导出历史查看", { taskId });
+    }
     return downloadOut(polled.url, { credentials: "same-origin" }, taskId, "aftersales_export_" + (taskId || Date.now()) + ".xlsx", "售后导出文件下载失败");
   }
   if (REPORT_KIND === "parcels") {
