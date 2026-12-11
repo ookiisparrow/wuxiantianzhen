@@ -50,7 +50,9 @@ export {
 const SKU_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 const MOBILE_NUMBER_RE = /^1[3-9]\d{9}$/;
 const EPOCH_MS_RE = /^1[6-9]\d{11}$/;
-const TRACKING_VALUE_RE = /^(?:SF|JT|YT|ZT|YD|JD|STO|EMS)?\d{10,18}$/i;
+const TRACKING_VALUE_RE = /^(?:SF|JT|YT|ZT|YD|JD(?:V[A-Z]?|X)?|STO|EMS|DPK)?\d{10,18}$/i;
+const PICKED_UP_ROW_RE = /已揽收|运输中|派送中|派件中|已签收|已发出/;
+const WAYBILL_CANCELLED_ROW_RE = /已取消寄件|取消寄件成功|运单已取消|运单已作废|商家取消/;
 const TRACKING_KEY_RE = /^(?:track_?nos?|tracking_?nos?|waybill_?nos?|waybill_?codes?|logistics_?codes?|logistics_?nos?|mail_?nos?|express_?nos?)$/i;
 const DEFAULT_DOUDIAN_ORIGIN = "https://fxg.jinritemai.com";
 const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{2,5}$/;
@@ -104,6 +106,7 @@ export function verifyOnlinePostSnapshotsBeforeSubmit(
     blockedCarriers: input.blockedCarriers, excludedCarriers: input.excludedCarriers, preferJdUrgentRelay: input.preferJdUrgentRelay,
     estimatedFreightFen: snap.estimatedFreightFen, perPackageFreightFen: snap.perPackageFreightFen, maxFreightFen: input.maxFreightFen,
     blockingAlerts: snap.blockingAlerts, knownRefundedOrderIds: input.knownRefundedOrderIds, rowRefundedOrderIds: snap.rowRefundedOrderIds,
+    ...(input.parentOrderIdByTarget ? { parentOrderIdByTarget: input.parentOrderIdByTarget } : {}),
   });
   const gate1 = evalSnap(firstSnapshot);
   if (!gate1.allGreen) {
@@ -123,11 +126,11 @@ export function evaluateCancelPickupAfterState(obs: {
   afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number;
 }): { outcome: "cancelled" | "already_picked_up" | "cancel_failed"; detail: string } {
   const rowTxt = String(obs.afterRowText ?? "").trim();
-  if (obs.pageCancelledText || (rowTxt && /已取消|取消成功|取消寄件成功/.test(rowTxt))) {
-    return { outcome: "cancelled", detail: "已在抖店「已寄件」确认取消预约快递单" };
-  }
-  if (rowTxt && /已揽收|运输中|派送中|派件中|已签收|已发出/.test(rowTxt)) {
+  if (rowTxt && PICKED_UP_ROW_RE.test(rowTxt)) {
     return { outcome: "already_picked_up", detail: "取消时发现快递已被揽收，自动升格在途拦截" };
+  }
+  if (obs.pageCancelledText || (rowTxt && WAYBILL_CANCELLED_ROW_RE.test(rowTxt))) {
+    return { outcome: "cancelled", detail: "已在抖店「已寄件」确认取消预约快递单" };
   }
   if (!rowTxt) {
     if (obs.isLoading) return { outcome: "cancel_failed", detail: "取消后列表仍在加载骨架/转圈，无法确认取消结果，请人工核对" };
@@ -179,6 +182,7 @@ export interface StockDrawerExecutionResult {
 }
 export interface DispatchGroupExecutionInput {
   weaverId: string; weaverNo: string; doudianAddressAlias: string; targetOrderIds: string[];
+  parentOrderIdByTarget?: Record<string, string>;
   primaryCarrier: string; fallbackCarrier: string; blockedCarriers?: string[]; excludedCarriers?: string[];
   preferJdUrgentRelay?: boolean; maxFreightFen: number; knownRefundedOrderIds: string[];
   mode: "assist_fill" | "confirm_once" | "full_auto"; dryRunReset?: boolean; reuseCurrentPage?: boolean; preferDirectRpc?: boolean;
@@ -567,6 +571,19 @@ export function parseDeltaProbeBodies(
     .filter(Boolean)
     .join("|");
   const aggKeys = ["wait_shop_audit_aggregate_count", "wait_shop_receive_or_send_aggregate_count", "wait_user_deal_aggregate_count", "dispute_aggregate_count", "platform_auto_deal_aggregate_count"];
+  const categoryKeyMap: ReadonlyArray<readonly [string, string]> = [
+    ["wait_shop_audit", "wait_shop_audit_aggregate_count"],
+    ["wait_shop_receive_or_send", "wait_shop_receive_or_send_aggregate_count"],
+    ["wait_user_deal", "wait_user_deal_aggregate_count"],
+    ["dispute", "dispute_aggregate_count"],
+    ["platform_auto_deal", "platform_auto_deal_aggregate_count"],
+  ];
+  const aftersaleCategoryCounts: Record<string, number> = {};
+  for (const [label, key] of categoryKeyMap) {
+    const val = toNum(afData[key] ?? (label === "wait_shop_audit" ? afData.all_audit : undefined));
+    if (val !== undefined) aftersaleCategoryCounts[label] = val;
+  }
+  const hasCategoryCounts = Object.keys(aftersaleCategoryCounts).length > 0;
   const aftersaleAggregateTotal = aggKeys.some((k) => afData[k] !== undefined) ? aggKeys.reduce((acc, k) => acc + (toNum(afData[k]) ?? 0), 0) : undefined;
   const parcelAnomalyCount = excOk ? excList.reduce((acc, i) => acc + (isRecord(i) ? (toNum(i.exceptionSubTypeCount) ?? 0) : 0), 0) : undefined;
   const waitAudit = toNum(afData.wait_shop_audit_aggregate_count ?? afData.all_audit);
@@ -579,6 +596,7 @@ export function parseDeltaProbeBodies(
     ...(waitAudit !== undefined ? { aftersaleWaitAuditCount: waitAudit } : {}),
     ...(platformAuto !== undefined ? { aftersalePlatformAutoCount: platformAuto } : {}),
     ...(aftersaleAggregateTotal !== undefined ? { aftersaleAggregateTotal } : {}),
+    ...(hasCategoryCounts ? { aftersaleCategoryCounts } : {}),
     ...(aftersaleListTotal !== undefined ? { aftersaleListTotal } : {}),
     ...(afPeekOk ? { latestAftersaleId } : {}),
     ...(toNum(tagData.Total) !== undefined ? { parcelTotal: toNum(tagData.Total) } : {}),
@@ -628,7 +646,7 @@ export function processRpcBookingResult(
         : `直连下单响应异常（结果未确认，请人工核验防重发）：${reason}`,
     };
   }
-  const localSteps: string[] = [], trackNos = new Set<string>(), waybillByOrderId = new Map<string, string>(), failedIdSet = new Set<string>();
+  const localSteps: string[] = [], trackNos = new Set<string>(), waybillByOrderId = new Map<string, string>(), failedIdSet = new Set<string>(), failedRawIdSet = new Set<string>();
   const cleanTargets = targetOrderIds.map((s) => String(s).trim()).filter(Boolean);
   const targetSet = new Set(cleanTargets);
   const targetsByParent = new Map<string, string[]>(), targetsByShopOrder = new Map<string, string[]>();
@@ -653,9 +671,10 @@ export function processRpcBookingResult(
     for (const k of ["shop_order_ids", "order_ids"]) if (Array.isArray(entry[k])) (entry[k] as unknown[]).forEach((v) => push(parentIds, v));
     return { uChild: [...new Set(childIds)], uParent: [...new Set(parentIds)] };
   };
-  const resolveFailedEntryToTargets = (entry: unknown, out: Set<string>): void => {
+  const resolveEntryTargets = (entry: unknown, out: Set<string>, rawOut?: Set<string>): void => {
     if (!isRecord(entry)) return;
     const { uChild, uParent } = extractEntryOrderIds(entry);
+    if (rawOut) for (const id of [...uChild, ...uParent]) rawOut.add(id);
     const hitChildren = uChild.filter((id) => targetSet.has(id));
     if (hitChildren.length > 0) {
       for (const cid of hitChildren) out.add(cid);
@@ -673,27 +692,40 @@ export function processRpcBookingResult(
       }
     }
     for (const nk of ["shop_order_list", "order_list"]) {
-      if (Array.isArray(entry[nk])) for (const sub of entry[nk] as unknown[]) resolveFailedEntryToTargets(sub, out);
+      if (Array.isArray(entry[nk])) for (const sub of entry[nk] as unknown[]) resolveEntryTargets(sub, out, rawOut);
     }
   };
-  const addTrack = (raw: unknown, rawOrderId?: unknown, allowParentMap = true) => {
-    const clean = String(raw || "").trim();
-    if (!clean || !TRACKING_VALUE_RE.test(clean) || MOBILE_NUMBER_RE.test(clean) || EPOCH_MS_RE.test(clean) || targetSet.has(clean)) return;
-    trackNos.add(clean);
-    const oid = String(rawOrderId || "").trim();
-    if (!oid) return;
+  const resolveOrderIdToTargets = (oid: string, allowParentMap: boolean): string[] => {
+    const out = new Set<string>();
     let matched = false;
-    if (targetSet.has(oid)) { waybillByOrderId.set(oid, clean); matched = true; }
-    if (!allowParentMap) return;
-    const setIfNotFailed = (tid: string) => { if (!failedIdSet.has(tid)) waybillByOrderId.set(tid, clean); };
+    if (targetSet.has(oid)) { out.add(oid); matched = true; }
+    if (!allowParentMap) return [...out];
     const byShop = targetsByShopOrder.get(oid);
-    if (byShop?.length) { for (const tid of byShop) setIfNotFailed(tid); matched = true; }
+    if (byShop?.length) { for (const tid of byShop) out.add(tid); matched = true; }
     if (!matched) {
       const parent = oid.replace(/_\d+$/, "");
       const byShopParent = targetsByShopOrder.get(parent);
-      if (byShopParent?.length) { for (const tid of byShopParent) setIfNotFailed(tid); }
-      else { const m = targetsByParent.get(parent); if (m?.length === 1) setIfNotFailed(m[0]!); }
+      if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); }
+      else { const m = targetsByParent.get(parent); if (m?.length === 1) out.add(m[0]!); }
     }
+    return [...out];
+  };
+  const addTrack = (raw: unknown, rawOrderId?: unknown, allowParentMap = true): boolean => {
+    const clean = String(raw || "").trim();
+    if (!clean || !TRACKING_VALUE_RE.test(clean) || MOBILE_NUMBER_RE.test(clean) || EPOCH_MS_RE.test(clean) || targetSet.has(clean)) return false;
+    const oid = String(rawOrderId || "").trim();
+    if (!oid) { trackNos.add(clean); return true; }
+    const candidates = resolveOrderIdToTargets(oid, allowParentMap);
+    if (candidates.length > 0) {
+      const nonFailed = candidates.filter((tid) => !failedIdSet.has(tid));
+      if (nonFailed.length === 0) return false;
+      for (const tid of nonFailed) waybillByOrderId.set(tid, clean);
+      trackNos.add(clean);
+      return true;
+    }
+    if (failedRawIdSet.has(oid)) return false;
+    trackNos.add(clean);
+    return true;
   };
   const recordEntry = (trackNo: unknown, entry: unknown): boolean => {
     if (!isRecord(entry)) return false;
@@ -718,6 +750,14 @@ export function processRpcBookingResult(
     if (recordEntry(itemTrack, item)) rec = true;
     if (!rec && itemTrack) addTrack(itemTrack);
   };
+  const hasNonFailedBox = (item: unknown): boolean => {
+    if (!isRecord(item)) return false;
+    const targets = new Set<string>(), rawIds = new Set<string>();
+    resolveEntryTargets(item, targets, rawIds);
+    if (targets.size > 0) return [...targets].some((tid) => !failedIdSet.has(tid));
+    if (rawIds.size > 0) return [...rawIds].some((rid) => !failedRawIdSet.has(rid));
+    return true;
+  };
 
   const body = bookRes.body, rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
   const data = isRecord(body.data) ? body.data : {};
@@ -728,9 +768,14 @@ export function processRpcBookingResult(
     ...(Array.isArray(data.fail_fetch_tracking_no_list) ? data.fail_fetch_tracking_no_list : []),
   ];
   const failDeliver = Array.isArray(data.fail_deliver_list) ? data.fail_deliver_list : [];
-  for (const f of [...failFetch, ...failDeliver]) resolveFailedEntryToTargets(f, failedIdSet);
-  for (const item of [...successFetch, ...successDeliver]) if (isRecord(item)) recordBox(item, ["shop_order_list", "order_list"]);
-  const hasSuccess = successDeliver.length > 0 || successFetch.length > 0 || trackNos.size > 0;
+  for (const f of [...failFetch, ...failDeliver]) resolveEntryTargets(f, failedIdSet, failedRawIdSet);
+  let effectiveSuccessCount = 0;
+  for (const item of [...successFetch, ...successDeliver]) {
+    if (!isRecord(item)) continue;
+    recordBox(item, ["shop_order_list", "order_list"]);
+    if (hasNonFailedBox(item)) effectiveSuccessCount++;
+  }
+  const hasSuccess = effectiveSuccessCount > 0 || trackNos.size > 0;
   const hasFail = failFetch.length > 0 || failDeliver.length > 0;
   if (rawCode !== undefined && rawCode !== null && String(rawCode) !== "0" && !hasSuccess) {
     const errPrefix = verifyAuth ? "AUTH_EXPIRED: " : verifyCaptcha ? "CAPTCHA_REQUIRED: " : "";
@@ -752,7 +797,6 @@ export function processRpcBookingResult(
     }
     localSteps.push(`已完成 searchPackageList 主表事务回读核验（捕获运单 ${trackNos.size} 条）`);
   }
-  for (const oid of waybillByOrderId.keys()) failedIdSet.delete(oid);
   const failedOrderIds = [...failedIdSet];
   const capturedWaybills = [...waybillByOrderId.entries()].map(([externalOrderId, trackingNo]) => ({ externalOrderId, trackingNo }));
   const anySuccess = hasSuccess || trackNos.size > 0;
@@ -1251,7 +1295,7 @@ if (!authBlocked && (!curHref || !curHref.startsWith("https://fxg.jinritemai.com
 if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 const res = await page.evaluate(async ({ exceptionSubTypes }) => {
   ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
-  const nowSec = Math.floor(Date.now() / 1000), start14d = nowSec - 14 * 86400;
+  const nowSec = Math.floor(Date.now() / 1000), start14d = nowSec - 14 * 86400, start30d = nowSec - 30 * 86400;
   const [tabCnt, afCnt] = await Promise.all([
     safeFetchJson("/api/order/tabcnt?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 10000),
     safeFetchJson("/shopuser/aftersale/counts?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg", { credentials: "include" }, 10000),
@@ -1266,7 +1310,7 @@ const res = await page.evaluate(async ({ exceptionSubTypes }) => {
     safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + nowSec + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=50&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
     safeFetchJson("/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=1&pageSize=5", {
       method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["apply_time desc"], apply_time_start: start14d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
+      body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["update_time desc", "apply_time desc"], apply_time_start: start30d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
     }, 10000),
   ]);
   const all = [tabCnt, afCnt, fastTag, excAggr, afPeek];
@@ -1384,17 +1428,24 @@ return await page.evaluate(async ({ ids, pageUrl }) => {
       if (r.captchaDetected || r.authRedirected) {
         return { pageUrl, finalUrl: location.href, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page" };
       }
-      const meta = r.ok && r.body && typeof r.body === "object" ? parseMeta(r.body) : null;
+      const meta = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
       if (!meta?.isList) { truncated = true; stopReason = "empty_page"; break; }
       responses.push({ url: new URL(spec.url, location.origin).href, status: 200, body: r.body });
       pagesCaptured++; chunkAcc += meta.count;
       if (meta.total > chunkTotal) chunkTotal = meta.total;
       if (idx === 0 && chunkTotal > meta.count && meta.count > 0 && meta.count < effPageSize) effPageSize = meta.count;
-      if (meta.hasMore === false || meta.count === 0) break;
+      if (meta.hasMore === false || meta.count === 0) {
+        if (chunkTotal > 0 && chunkAcc < chunkTotal) { truncated = true; stopReason = "empty_page"; }
+        break;
+      }
       if (chunkTotal > 0 ? chunkAcc >= chunkTotal : (meta.hasMore !== true && meta.count < effPageSize)) break;
       if (idx === 4 && ((chunkTotal > 0 && chunkAcc < chunkTotal) || meta.hasMore === true || (chunkTotal === 0 && meta.count >= effPageSize))) {
         truncated = true; stopReason = "max_pages_reached";
       }
+    }
+    if (chunkTotal > 0 && chunkAcc < chunkTotal && !truncated) {
+      truncated = true;
+      stopReason = "empty_page";
     }
     totalReported += chunkTotal > 0 ? chunkTotal : chunkAcc;
   }
@@ -1630,11 +1681,28 @@ return {
         ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
       });
       return runEgoPage<StockDrawerExecutionResult>({
-        timeoutMs: 75_000, ratePath: "/stock/manage/edit",
+        timeoutMs: 75_000, ratePath: "/stock/manage/edit", forensicsSource: "executeStockDrawerUpdate",
+        captchaExpr: "Boolean(_out?.error && /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\\bbiz_code_400012\\b|http_429|http_403/i.test(String(_out.error)))",
+        riskFlags: (r) => ({
+          captchaDetected: Boolean(r.error && CAPTCHA_ERR_RE.test(r.error)),
+          authRedirected: Boolean(r.error && AUTH_ERR_RE.test(r.error)),
+        }),
         buildBody: () => `
 const SKU = ${JSON.stringify(skuCode)}, PROD_ID = ${JSON.stringify(productId ?? "")}, TARGET = ${Math.max(0, Math.floor(targetStock))}, LOC = ${JSON.stringify(locators)};
+const checkDrawerRisk = async (stage) => {
+  const risk = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); }).catch(() => ({ finalUrl: "", authRedirected: false, captchaDetected: false }));
+  if (risk.authRedirected) {
+    return { ok: false, skuCode: SKU, ...(PROD_ID ? { productId: PROD_ID } : {}), error: "AUTH_EXPIRED: 库存抽屉" + stage + "检测到抖店登录已失效（" + String(risk.finalUrl || "") + "）" };
+  }
+  if (risk.captchaDetected) {
+    return { ok: false, skuCode: SKU, ...(PROD_ID ? { productId: PROD_ID } : {}), error: "CAPTCHA_REQUIRED: 库存抽屉" + stage + "触发抖店安全验证" };
+  }
+  return null;
+};
 await page.cdp("Network.enable"); await page.events();
 await page.goto(LOC.goodsListUrl, { timeout: 35000 }); await sleep(2200);
+const riskAfterGoto = await checkDrawerRisk("打开商品列表页");
+if (riskAfterGoto) return riskAfterGoto;
 if ((PROD_ID || SKU) && LOC.searchInput) {
   await page.evaluate(({ sel, q }) => {
     ${DOM_HELPERS_JS}
@@ -1654,10 +1722,14 @@ const opened = await page.evaluate(({ sku, prodId, triggers }) => {
   btn.click(); return { found: true, clicked: true };
 }, { sku: SKU, prodId: PROD_ID, triggers: LOC.openTriggerTexts });
 if (!opened.clicked) {
+  const riskNotFound = await checkDrawerRisk("查找目标商品");
+  if (riskNotFound) return riskNotFound;
   return { ok: false, skuCode: SKU, ...(PROD_ID ? { productId: PROD_ID } : {}), error: opened.found ? "未找到补充库存/编辑库存入口" : "商品列表未命中目标商品", ariaSnapshot: String(await page.snapshot()).slice(0, 4000) };
 }
 await page.waitForSelector(LOC.drawerContainer, { state: "visible", timeout: 10000 });
 await sleep(900); await page.events();
+const riskBeforeSave = await checkDrawerRisk("保存前");
+if (riskBeforeSave) return riskBeforeSave;
 const res = await page.evaluate(({ drawerSel, inputSel, saveRegexStr, target, sku }) => {
   ${DOM_HELPERS_JS}
   const drawer = document.querySelector(drawerSel);
@@ -1692,6 +1764,8 @@ if (res.ok) {
       }
     }
   }
+  const riskAfterSave = await checkDrawerRisk("保存后");
+  if (riskAfterSave) return riskAfterSave;
   const domRead = await page.evaluate(({ sku, prodId, drawerSel }) => {
     ${DOM_HELPERS_JS}
     const rows = [...document.querySelectorAll("tr, [class*='product-item'], [class*='goods-item']")];
@@ -1836,9 +1910,23 @@ return await page.evaluate(async ({ inp }) => {
     const authHit = [cfgRes, listRes1, addrRes].some((r) => r?.authRedirected);
     return buildRiskAbort(authHit, authHit ? "抖店登录已失效，已中止直连发件" : "触发抖店安全验证，已中止直连发件", "⛔ 直连预检触发风控/登录门禁");
   }
-  const rawCfgVal = cfgRes.body?.package_config?.config_value ?? cfgRes.body?.data?.package_config?.config_value;
-  if (typeof rawCfgVal === "string" && rawCfgVal.trim().startsWith("{")) {
-    try { if (JSON.parse(rawCfgVal)?.auto_combine === true) blockingAlerts.push("合并寄件设置 auto_combine=true，严禁自动发件"); } catch {}
+  const getBizErr = (res, label) => {
+    if (!res?.ok || !res.body || typeof res.body !== "object") {
+      return label + "接口请求失败（" + (res?.reason || "HTTP " + (res?.status ?? "error")) + "），按 Fail-Closed 中止自动发件";
+    }
+    const rc = res.body.code ?? res.body.st ?? res.body.err_no ?? res.body.errno;
+    if (rc !== undefined && rc !== null && String(rc).trim() !== "" && String(rc).trim() !== "0") {
+      return label + "接口返回异常码 " + String(rc) + "（" + String(res.body.msg || res.body.message || "未知错误") + "），按 Fail-Closed 中止自动发件";
+    }
+    return null;
+  };
+  const cfgErr = getBizErr(cfgRes, "合并寄件配置 getPackageConfig");
+  if (cfgErr) blockingAlerts.push(cfgErr);
+  else {
+    const rawCfgVal = cfgRes.body?.package_config?.config_value ?? cfgRes.body?.data?.package_config?.config_value;
+    if (typeof rawCfgVal === "string" && rawCfgVal.trim().startsWith("{")) {
+      try { if (JSON.parse(rawCfgVal)?.auto_combine === true) blockingAlerts.push("合并寄件设置 auto_combine=true，严禁自动发件"); } catch {}
+    }
   }
   if (listRes1.truncated) blockingAlerts.push("待寄件列表 searchlist 分页不完整，已中止直连发件");
   if (addrRes.truncated) blockingAlerts.push("发件地址分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
@@ -1879,9 +1967,13 @@ return await page.evaluate(async ({ inp }) => {
       const authHit = Boolean(scRes.authRedirected || qRes.authRedirected);
       return buildRiskAbort(authHit, authHit ? "运费试算或发货校验期间抖店登录已失效" : "运费试算或发货校验触发抖店安全验证", "⛔ 运费试算/发货校验触发风控/登录门禁");
     }
-    const sc = scRes.body?.data || {}, dc = Array.isArray(sc.doubleCheckDetail) ? sc.doubleCheckDetail : [];
-    if (dc.length || sc.dis_continue_btn) blockingAlerts.push(dc.map((x) => [x?.title, x?.subTitle].filter(Boolean).join("：")).filter(Boolean).join("；") || "sendcheck 返回发货拦截提示");
-    if (Array.isArray(sc.needSerialNoShopOrders) && sc.needSerialNoShopOrders.length) blockingAlerts.push("存在需录入序列号的订单：" + sc.needSerialNoShopOrders.join(","));
+    const scErr = getBizErr(scRes, "发货预检 sendcheck");
+    if (scErr) blockingAlerts.push(scErr);
+    else {
+      const sc = scRes.body?.data || {}, dc = Array.isArray(sc.doubleCheckDetail) ? sc.doubleCheckDetail : [];
+      if (dc.length || sc.dis_continue_btn) blockingAlerts.push(dc.map((x) => [x?.title, x?.subTitle].filter(Boolean).join("：")).filter(Boolean).join("；") || "sendcheck 返回发货拦截提示");
+      if (Array.isArray(sc.needSerialNoShopOrders) && sc.needSerialNoShopOrders.length) blockingAlerts.push("存在需录入序列号的订单：" + sc.needSerialNoShopOrders.join(","));
+    }
     const qData = qRes.body?.data || {};
     if (qData.send_address_uncovered) blockingAlerts.push(String(qData.send_address_uncovered?.hint || "发件地址不在在线寄件揽收覆盖范围"));
     if (Array.isArray(qData.fail_order_ids) && qData.fail_order_ids.length) blockingAlerts.push("以下订单运费计价失败：" + qData.fail_order_ids.join(","));
@@ -1900,8 +1992,12 @@ return await page.evaluate(async ({ inp }) => {
         const authHit = Boolean(matchRes.authRedirected);
         return buildRiskAbort(authHit, authHit ? "快递承诺匹配校验期间抖店登录已失效" : "快递承诺匹配校验触发抖店安全验证", "⛔ 快递承诺匹配校验触发风控/登录门禁");
       }
-      const notices = Array.isArray(matchRes.body?.data?.notice_message_list) ? matchRes.body.data.notice_message_list : [];
-      if (notices.length) blockingAlerts.push("快递服务承诺不匹配：" + notices.join("；"));
+      const matchErr = getBizErr(matchRes, "快递承诺匹配 is_tracking_no_and_logistics_company_match");
+      if (matchErr) blockingAlerts.push(matchErr);
+      else {
+        const notices = Array.isArray(matchRes.body?.data?.notice_message_list) ? matchRes.body.data.notice_message_list : [];
+        if (notices.length) blockingAlerts.push("快递服务承诺不匹配：" + notices.join("；"));
+      }
     } else {
       const remarks = expressList.filter((c) => c?.express_remark).map((c) => (c.logistics_company_name || c.logistics_company_code) + ":" + c.express_remark).slice(0, 3);
       blockingAlerts.push(remarks.length ? "无可用合规快递（" + remarks.join("；") + "）" : "未获取到可用合规快递报价");
@@ -2081,8 +2177,21 @@ return await page.evaluate(async ({ booking }) => {
 }, { booking: ${JSON.stringify(rpcPhase1.bookingPayload)} });`,
         });
         const parsed = processRpcBookingResult(input.targetOrderIds, rpcPhase1.bookingPayload.shopOrderToTargetIds, rpcPhase3Raw.bookRes, rpcPhase3Raw.verifyRes);
-        const harvested = parsed.submitted
-          ? new Set<string>([...parsed.capturedTrackingNos, ...harvestTrackingNumbersFromJson(rpcPhase3Raw, input.targetOrderIds)])
+        const activeSuccessDeliver = isRecord(rpcPhase3Raw.bookRes?.body) && isRecord(rpcPhase3Raw.bookRes.body.data) && Array.isArray(rpcPhase3Raw.bookRes.body.data.success_deliver_list)
+          ? rpcPhase3Raw.bookRes.body.data.success_deliver_list
+          : [];
+        const activeVerifyRows = rpcPhase3Raw.verifyRes?.ok && isRecord(rpcPhase3Raw.verifyRes.body) && Array.isArray(rpcPhase3Raw.verifyRes.body.data)
+          ? rpcPhase3Raw.verifyRes.body.data.filter((pkg) => {
+              if (!isRecord(pkg)) return false;
+              const st = String(pkg.online_send_track_status || "").trim();
+              return st !== "shop_canceled" && st !== "logistics_canceled";
+            })
+          : [];
+        const harvested = parsed.submitted && !(parsed.failedOrderIds?.length)
+          ? new Set<string>([
+              ...parsed.capturedTrackingNos,
+              ...harvestTrackingNumbersFromJson({ success_deliver_list: activeSuccessDeliver, verify_rows: activeVerifyRows }, input.targetOrderIds),
+            ])
           : new Set<string>(parsed.capturedTrackingNos);
         return {
           ok: parsed.ok, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
@@ -2127,7 +2236,8 @@ if (reuseCheck?.reused) {
 
 const prepRows = await page.evaluate(async ({ inp, loc }) => {
   ${DOM_HELPERS_JS}
-  const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
+  const AFTERSALE_CLOSED_RE = /售后(?:已)?关闭|退款(?:已)?关闭|维权关闭|已撤销/g;
+  const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|交易关闭|已取消/;
   const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/, localSteps = [];
   for (const dlg of document.querySelectorAll("[role='dialog'], [class*='-modal-content']")) {
     if (!isVis(dlg) || /验证码|滑块|安全验证|余额不足|删除|退款|短信|新建地址|发起寄件|发货地址|发货物流商|预估总报价|寄件并发货/.test(norm(dlg))) continue;
@@ -2143,6 +2253,22 @@ const prepRows = await page.evaluate(async ({ inp, loc }) => {
     else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   }
   const orderInput = findOrderInput(loc), targetIds = (inp.targetOrderIds || []).map((s) => String(s).trim()).filter(Boolean), targetSet = new Set(targetIds);
+  const targetsByStrippedParent = new Map();
+  for (const tid of targetIds) {
+    if (!/_\\d+$/.test(tid)) continue;
+    const base = tid.replace(/_\\d+$/, "");
+    const arr = targetsByStrippedParent.get(base);
+    if (arr) arr.push(tid); else targetsByStrippedParent.set(base, [tid]);
+  }
+  const resolveDomIds = (rawIds) => {
+    const out = new Set();
+    for (const id of rawIds) {
+      if (targetSet.has(id)) out.add(id);
+      const syn = targetsByStrippedParent.get(id);
+      if (syn) for (const tid of syn) out.add(tid);
+    }
+    return [...out];
+  };
   const searchIds = [...new Set(targetIds.map((id) => id.replace(/_\\d+$/, "")))], knownRefundSet = new Set((inp.knownRefundedOrderIds || []).map((s) => String(s).trim()));
   if (orderInput && isVis(orderInput) && searchIds.length > 0) {
     const getRowSig = () => [...document.querySelectorAll("tbody tr[data-row-key], tbody tr")].filter(isVis).map((tr) => tr.getAttribute("data-row-key") || norm(tr).slice(0, 48)).join("|");
@@ -2159,7 +2285,7 @@ const prepRows = await page.evaluate(async ({ inp, loc }) => {
           if (/^\\d{18,22}$/.test(rk)) allSeen.add(rk);
           for (const id of extractIds(norm(tr))) allSeen.add(id);
         }
-        return targetIds.every((id) => allSeen.has(id)) || getRowSig() !== prevSig || /暂无数据|无数据|未找到/.test(norm(document.querySelector("tbody") || document.body));
+        return targetIds.every((id) => allSeen.has(id) || allSeen.has(id.replace(/_\\d+$/, ""))) || getRowSig() !== prevSig || /暂无数据|无数据|未找到/.test(norm(document.querySelector("tbody") || document.body));
       }, 3000, 60);
       await sleepIn(80);
     }
@@ -2167,10 +2293,12 @@ const prepRows = await page.evaluate(async ({ inp, loc }) => {
   const foundSet = new Set(), checkedSet = new Set(), rowRefundedSet = new Set(), riskOrders = [];
   for (const tr of [...document.querySelectorAll("tbody tr[data-row-key], tbody tr")].filter(isVis)) {
     const txt = norm(tr), rk = (tr.getAttribute("data-row-key") || "").trim();
-    const matched = [...new Set(/^\\d{18,22}$/.test(rk) ? [rk, ...extractIds(txt)] : extractIds(txt))].filter((id) => targetSet.has(id));
+    const rowAllIds = [...new Set(/^\\d{18,22}$/.test(rk) ? [rk, ...extractIds(txt)] : extractIds(txt))];
+    const matched = resolveDomIds(rowAllIds);
     const cb = tr.querySelector("input[type='checkbox']");
     if (matched.length === 0) { if (cb?.checked && !cb.disabled) cb.click(); continue; }
-    const isRef = ROW_REFUND_RE.test(txt) || matched.some((id) => knownRefundSet.has(id)), isRisk = BUYER_RISK_RE.test(txt);
+    const isRef = ROW_REFUND_RE.test(txt.replace(AFTERSALE_CLOSED_RE, "")) || rowAllIds.some((id) => knownRefundSet.has(id)) || matched.some((id) => knownRefundSet.has(id));
+    const isRisk = BUYER_RISK_RE.test(txt);
     for (const id of matched) { foundSet.add(id); if (isRef) rowRefundedSet.add(id); else if (isRisk) riskOrders.push(id); }
     if (isRef || isRisk) { if (cb?.checked && !cb.disabled) cb.click(); }
     else if (cb && !cb.disabled) { if (!cb.checked) cb.click(); for (const id of matched) checkedSet.add(id); }
@@ -2295,27 +2423,54 @@ const prepDrawer = await page.evaluate(async ({ inp, loc, canFillDrawer }) => {
 }, { inp: INPUT, loc: LOC, canFillDrawer: prepRows.drawerOpened });
 steps.push(...(prepDrawer.steps || []));
 
-const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
+const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds, knownRefundIds }) => {
   ${DOM_HELPERS_JS}
   const drawer = findDrawer(loc.drawerContainer), scope = drawer || document, targetSet = new Set(targetIds || []);
-  const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
+  const knownRefundSet = new Set((knownRefundIds || []).map((s) => String(s).trim()).filter(Boolean));
+  const targetsByStrippedParent = new Map();
+  for (const tid of targetSet) {
+    if (!/_\\d+$/.test(tid)) continue;
+    const base = tid.replace(/_\\d+$/, "");
+    const arr = targetsByStrippedParent.get(base);
+    if (arr) arr.push(tid); else targetsByStrippedParent.set(base, [tid]);
+  }
+  const resolveIds = (rawIds) => {
+    const out = new Set();
+    for (const id of rawIds) {
+      if (targetSet.has(id)) out.add(id);
+      const syn = targetsByStrippedParent.get(id);
+      if (syn) for (const tid of syn) out.add(tid);
+    }
+    return [...out];
+  };
+  const AFTERSALE_CLOSED_RE = /售后(?:已)?关闭|退款(?:已)?关闭|维权关闭|已撤销/g;
+  const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|交易关闭|已取消/;
   let selectedOrderIds = [];
   if (drawer) {
     const cleanText = (txt) => String(txt || "").replace(/\\d+天(?:极速退|无理由)/g, "").replace(/商品单ID[:：\\s]*\\d+/g, "");
     const drawerRows = [...drawer.querySelectorAll("tbody tr, [class*='order-item'], [class*='row']")].filter(isVis);
     if (drawerRows.length > 0) {
-      selectedOrderIds = [...new Set(drawerRows.flatMap((row) => { const ids = extractIds(cleanText(row.textContent || "")); const hit = ids.filter((id) => targetSet.has(id)); return hit.length ? hit : ids; }))];
+      selectedOrderIds = [...new Set(drawerRows.flatMap((row) => { const ids = extractIds(cleanText(row.textContent || "")); const hit = resolveIds(ids); return hit.length ? hit : ids; }))];
     }
-    if (selectedOrderIds.length === 0) selectedOrderIds = extractIds(cleanText(drawer.textContent || ""));
-    else if (targetSet.size > 0) {
-      const extra = extractIds(cleanText(drawer.textContent || "")).filter((id) => !targetSet.has(id) && !drawerRows.some((r) => extractIds(cleanText(r.textContent || "")).includes(id)));
+    if (selectedOrderIds.length === 0) {
+      const rawDrawerIds = extractIds(cleanText(drawer.textContent || ""));
+      const hitDrawer = resolveIds(rawDrawerIds);
+      selectedOrderIds = hitDrawer.length ? hitDrawer : rawDrawerIds;
+    } else if (targetSet.size > 0) {
+      const coveredRaw = new Set(drawerRows.flatMap((r) => extractIds(cleanText(r.textContent || ""))));
+      const extra = extractIds(cleanText(drawer.textContent || "")).filter((id) => !targetSet.has(id) && !targetsByStrippedParent.has(id) && !coveredRaw.has(id));
       if (extra.length) selectedOrderIds = [...new Set([...selectedOrderIds, ...extra])];
     }
   }
   if (selectedOrderIds.length === 0) {
-    selectedOrderIds = [...new Set([...document.querySelectorAll("tbody tr")].filter((tr) => isVis(tr) && tr.querySelector("input[type='checkbox']:checked")).flatMap((tr) => extractIds(tr.textContent || "")))];
+    selectedOrderIds = [...new Set([...document.querySelectorAll("tbody tr")].filter((tr) => isVis(tr) && tr.querySelector("input[type='checkbox']:checked")).flatMap((tr) => { const raw = extractIds(tr.textContent || ""); const hit = resolveIds(raw); return hit.length ? hit : raw; }))];
   }
-  const rowRefundedOrderIds = [...new Set([...scope.querySelectorAll("tbody tr")].filter(isVis).flatMap((tr) => (ROW_REFUND_RE.test(norm(tr)) ? extractIds(norm(tr)) : [])))];
+  const rowRefundedOrderIds = [...new Set([...scope.querySelectorAll("tbody tr")].filter(isVis).flatMap((tr) => {
+    const t = norm(tr), rk = (tr.getAttribute("data-row-key") || "").trim();
+    const rowAllIds = [...new Set(/^\\d{18,22}$/.test(rk) ? [rk, ...extractIds(t)] : extractIds(t))];
+    const isRef = ROW_REFUND_RE.test(t.replace(AFTERSALE_CLOSED_RE, "")) || rowAllIds.some((id) => knownRefundSet.has(id));
+    return isRef ? [...new Set([...rowAllIds, ...resolveIds(rowAllIds)])] : [];
+  }))];
   const blockingAlerts = [];
   for (const m of document.querySelectorAll("[role='dialog'], [role='alert'], [class*='-modal-content'], [class*='-message-error'], [class*='captcha'], [class*='verify']")) {
     if (isVis(m) && !(drawer && (m === drawer || m.contains(drawer) || drawer.contains(m))) && /验证码|滑块|安全验证|余额不足|欠费|超区|无法下单|下单失败|登录已过期/.test(norm(m))) blockingAlerts.push(norm(m).slice(0, 120));
@@ -2327,7 +2482,7 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
   const domRowDigestParts = [];
   for (const tr of [...scope.querySelectorAll("tbody tr, [class*='order-item']")].filter(isVis)) {
     const t = norm(tr), rowIds = extractIds(t);
-    if (!rowIds.length || (targetSet.size > 0 && !rowIds.some((id) => targetSet.has(id)))) continue;
+    if (!rowIds.length || (targetSet.size > 0 && !rowIds.some((id) => targetSet.has(id) || targetsByStrippedParent.has(id)))) continue;
     domRowDigestParts.push(t);
     const remHit = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/.exec(t);
     if (remHit) blockingAlerts.push("订单行检测到偏远/特殊地区（" + remHit[0] + "），禁止自动发件");
@@ -2353,22 +2508,23 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds }) => {
     selectedAddressText, selectedCarrierText, estimatedFreightFen: fm ? Math.round(Number.parseFloat(fm[1]) * 100) : null,
     ...(perPackageFreightFen.length ? { perPackageFreightFen } : {}), blockingAlerts: [...new Set(blockingAlerts)], rowRefundedOrderIds, _domRowDigest: domRowDigestParts.sort().join("||"),
   };
-}, { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [] });
+}, { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [], knownRefundIds: INPUT.knownRefundedOrderIds || [] });
 
-const queryLiveBackend = () => page.evaluate(async ({ targetIds }) => {
+const queryLiveBackend = () => page.evaluate(async ({ targetIds, knownRefundIds }) => {
   ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   ${ONLINE_POST_ORDER_PARSER_JS}
   if (!/^https?:$/.test(String(location.protocol || ""))) return { supported: false };
   const cleanTargets = (targetIds || []).map((s) => String(s).trim()).filter(Boolean);
   if (!cleanTargets.length) return { supported: false };
+  const knownRefundSet = new Set((knownRefundIds || []).map((s) => String(s).trim()).filter(Boolean));
   const res = await safeFetchJson(buildOnlinePostSearchUrl([...new Set(cleanTargets.map((id) => id.replace(/_\\d+$/, "")))]), { credentials: "include" }, 5000);
   if (res.captchaDetected || res.authRedirected) {
     return { supported: true, captchaDetected: Boolean(res.captchaDetected), authRedirected: Boolean(res.authRedirected), blockingAlerts: [res.authRedirected ? "DOM 双快照复核期间抖店登录失效" : "DOM 双快照复核期间触发抖店安全验证"], refundedIds: [], fingerprints: {} };
   }
   if (!res.ok || !Array.isArray(res.body?.data)) return { supported: false };
-  const parsed = parseOnlinePostOrders(res.body, new Set(cleanTargets), null, false);
+  const parsed = parseOnlinePostOrders(res.body, new Set(cleanTargets), knownRefundSet, false);
   return { supported: true, blockingAlerts: parsed.riskAlerts, refundedIds: parsed.rowRefundedOrderIds, fingerprints: parsed.addressFingerprints };
-}, { targetIds: INPUT.targetOrderIds || [] }).catch(() => ({ supported: false }));
+}, { targetIds: INPUT.targetOrderIds || [], knownRefundIds: INPUT.knownRefundedOrderIds || [] }).catch(() => ({ supported: false }));
 
 const rawFirst = await readSnapshot(), liveFirst = await queryLiveBackend();
 await sleep(500);
@@ -2554,8 +2710,11 @@ if (INPUT.dryRunReset) {
         }
         const toast = [...document.querySelectorAll("[class*='-message-success'], [class*='-notification'], [role='status']")].find((el) => isVis(el) && /寄件成功|下单成功|发货成功|预约成功/.test(norm(el)));
         if (toast) return { state: "ok", text: norm(toast) };
-        if (!drawer && targetIds.length > 0 && targetIds.every((id) => !new Set(extractIds(document.body?.innerText || "")).has(id))) {
-          return { state: "ok", text: "抽屉已关闭且目标单已移出待寄件" };
+        if (!drawer && targetIds.length > 0) {
+          const seenBodyIds = new Set(extractIds(document.body?.innerText || ""));
+          if (targetIds.every((id) => !seenBodyIds.has(id) && !seenBodyIds.has(id.replace(/_\\d+$/, "")))) {
+            return { state: "ok", text: "抽屉已关闭且目标单已移出待寄件" };
+          }
         }
         return null;
       }, { loc: LOC, targetIds: TARGET_IDS });
@@ -2578,8 +2737,8 @@ if (INPUT.dryRunReset) {
         const found = [];
         for (const tr of document.querySelectorAll("tbody tr")) {
           const t = isVis(tr) ? (tr.textContent || "") : "";
-          if (!t || cancelledRe.test(t) || !targetIds.some((id) => t.includes(id))) continue;
-          for (const m of t.matchAll(/\\b((?:SF|JT|YT|ZT|YD|JD|STO|EMS)?\\d{10,18})\\b/gi)) {
+          if (!t || cancelledRe.test(t) || !targetIds.some((id) => t.includes(id) || t.includes(id.replace(/_\\d+$/, "")))) continue;
+          for (const m of t.matchAll(/\\b((?:SF|JT|YT|ZT|YD|JD(?:V[A-Z]?|X)?|STO|EMS|DPK)?\\d{10,18})\\b/gi)) {
             if (!/^1[3-9]\\d{9}$/.test(m[1]) && !/^1[6-9]\\d{11}$/.test(m[1]) && !targetIds.includes(m[1])) found.push(m[1]);
           }
         }
@@ -2787,9 +2946,11 @@ const res = await page.evaluate(async ({ loc, oid, track }) => {
   }
   const matchRow = [...document.querySelectorAll("tbody tr")].filter(isVis).find((tr) => norm(tr).includes(oid) && (!track || norm(tr).includes(track)));
   if (!matchRow) { ensurePendingTab(); return { outcome: "cancel_failed", detail: "在抖店「已寄件」中未找到匹配订单 " + oid }; }
+  const PICKED_UP_RE = /已揽收|运输中|派送中|派件中|已签收|已发出/;
+  const WAYBILL_CANCEL_RE = /已取消寄件|取消寄件成功|运单已取消|运单已作废|商家取消/;
   const rowTxt = norm(matchRow);
-  if (/已取消|取消成功/.test(rowTxt)) { ensurePendingTab(); return { outcome: "cancelled", detail: "抖店寄件单已处于取消状态" }; }
-  if (/已揽收|运输中|派送中|派件中|已签收|已发出/.test(rowTxt)) { ensurePendingTab(); return { outcome: "already_picked_up", detail: "快递已揽收（" + rowTxt.slice(0, 60) + "），自动升格在途拦截" }; }
+  if (PICKED_UP_RE.test(rowTxt)) { ensurePendingTab(); return { outcome: "already_picked_up", detail: "快递已揽收（" + rowTxt.slice(0, 60) + "），自动升格在途拦截" }; }
+  if (WAYBILL_CANCEL_RE.test(rowTxt)) { ensurePendingTab(); return { outcome: "cancelled", detail: "抖店寄件单已处于取消状态" }; }
   const cancelBtn = [...matchRow.querySelectorAll("button, a, [role='button']")].find((el) => isVis(el) && /取消寄件|取消下单/.test(norm(el)));
   if (!cancelBtn) { ensurePendingTab(); return { outcome: "cancel_failed", detail: "目标行未找到「取消寄件」按钮（可能已被揽收或不可取消）" }; }
   cancelBtn.click(); await sleepIn(700);
@@ -2802,13 +2963,16 @@ const res = await page.evaluate(async ({ loc, oid, track }) => {
   }
   let finalObs = { afterRowText: "", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: false, renderedRowCount: 0 };
   for (let w = 0; w < 12; w++) {
+    const pollRisk = checkPageRiskDom();
+    if (pollRisk.authRedirected) { ensurePendingTab(); return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 取消寄件轮询期间抖店登录已失效" }; }
+    if (pollRisk.captchaDetected) { ensurePendingTab(); return { outcome: "cancel_failed", detail: "CAPTCHA_REQUIRED: 取消寄件轮询期间触发抖店安全验证" }; }
     const isLoading = [...document.querySelectorAll("[class*='spin-spinning'], [class*='loading'], [class*='skeleton'], [aria-busy='true']")].some(isVis);
-    const pageCancelledText = [...document.querySelectorAll("[class*='-message-success'], [class*='-notification'], [role='status']")].some((el) => isVis(el) && /已取消|取消成功|取消寄件成功/.test(norm(el)));
+    const pageCancelledText = [...document.querySelectorAll("[class*='-message-success'], [class*='-notification'], [role='status']")].some((el) => isVis(el) && /已取消寄件|取消寄件成功|运单已取消|取消成功/.test(norm(el)));
     const visRows = [...document.querySelectorAll("tbody tr")].filter((tr) => isVis(tr) && norm(tr).length > 0 && !/暂无数据|无数据/.test(norm(tr)));
     const afterRow = visRows.find((tr) => norm(tr).includes(oid)), afterRowText = afterRow ? norm(afterRow) : "";
     const hasExplicitEmptyState = [...document.querySelectorAll("[class*='-empty'], [class*='empty-description'], tbody td")].some((el) => isVis(el) && /暂无数据|没有找到|无数据|空列表/.test(norm(el)));
     finalObs = { afterRowText, pageCancelledText, isLoading, hasExplicitEmptyState, renderedRowCount: visRows.length };
-    if (pageCancelledText || (afterRowText && /已取消|取消成功|已揽收|运输中|派送中|派件中|已签收|已发出/.test(afterRowText)) || (!isLoading && (afterRow || hasExplicitEmptyState || visRows.length > 0))) break;
+    if (pageCancelledText || (afterRowText && (PICKED_UP_RE.test(afterRowText) || WAYBILL_CANCEL_RE.test(afterRowText))) || (!isLoading && (afterRow || hasExplicitEmptyState || visRows.length > 0))) break;
     await sleepIn(350);
   }
   ensurePendingTab();

@@ -1229,7 +1229,7 @@ test("[MUST-3 & SHOULD-2a] postal code 400012 does not trip CAPTCHA_REQUIRED and
     { mode: "full_auto", interWeaverDelayMs: 0 },
   );
   assert.equal(resZip.blockedExceptions, 1);
-  assert.equal(resZip.haltedEarly, true);
+  assert.equal(resZip.haltedEarly, undefined);
 
   await assert.rejects(
     () =>

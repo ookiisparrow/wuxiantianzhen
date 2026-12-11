@@ -248,7 +248,8 @@ test("S-10: Waybill harvester ignores unrelated numeric/timestamp arrays, filter
   assert.equal(evaluateCancelPickupAfterState({ afterRowText: "", pageCancelledText: false, isLoading: true, hasExplicitEmptyState: false, renderedRowCount: 0 }).outcome, "cancel_failed");
   assert.equal(evaluateCancelPickupAfterState({ afterRowText: "", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: false, renderedRowCount: 0 }).outcome, "cancel_failed");
   assert.equal(evaluateCancelPickupAfterState({ afterRowText: "", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: true, renderedRowCount: 0 }).outcome, "cancelled");
-  assert.equal(evaluateCancelPickupAfterState({ afterRowText: "订单 6948111 已取消", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: false, renderedRowCount: 1 }).outcome, "cancelled");
+  assert.equal(evaluateCancelPickupAfterState({ afterRowText: "订单 6948111 已取消", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: false, renderedRowCount: 1 }).outcome, "cancel_failed");
+  assert.equal(evaluateCancelPickupAfterState({ afterRowText: "订单 6948111 已取消寄件", pageCancelledText: false, isLoading: false, hasExplicitEmptyState: false, renderedRowCount: 1 }).outcome, "cancelled");
 });
 
 test("S-12: OpenAPI driver checks err_no, honors allowAutoIncrease===false, paginates & classifies aftersales, and keeps browser auto-cancel & self-check", async () => {

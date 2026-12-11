@@ -90,13 +90,10 @@ const isVcDomActive = () =>
   );
 const checkPageRiskDom = () => {
   const txt = (document.body?.innerText || "").slice(0, 2000);
-  const hasCaptchaDom = Boolean(
-    window.__vc_is_render__ === true ||
-    document.querySelector("#captcha_container, #vc_captcha_wrapper, #vc_loading, iframe[src*='verifycenter']"),
-  );
+  const hasCaptchaDom = isVcDomActive();
   return {
     finalUrl: location.href,
-    authRedirected: /\\/login|passport|扫码登录|账号登录/.test(location.href + " " + txt),
+    authRedirected: /\\/login|passport|account\\.jinritemai|扫码登录|账号登录/i.test(location.href + " " + txt),
     captchaDetected: hasCaptchaDom || /安全验证|滑块验证|请完成验证/.test(txt),
   };
 };
@@ -245,6 +242,15 @@ async function runDirectPagination(cfg) {
   const allowWm = kind !== "aftersaleList" && kind !== "goodsList" && kind !== "addressList" && !(kind === "parcelCenter" && reqOpts.pkgState === "3");
   const hitWm = (m) => allowWm && stopBeforeSec > 0 && pagesCaptured >= minPagesWatermark && descendingMonotonic && m.count > 0 && m.parsedCount === m.count && m.maxSec !== null && m.maxSec < stopBeforeSec;
   const isComplete = (m) => m.count === 0 || (kind === "aftersaleList" && m.hasMore === false) || (maxTotal > 0 && accCount >= maxTotal) || (maxTotal === 0 && m.count < pageSize && m.hasMore !== true);
+  const applyCompleteStop = (m) => {
+    if ((m.count === 0 || m.hasMore === false) && maxTotal > 0 && accCount < maxTotal) {
+      truncated = true;
+      stopReason = "empty_page";
+    } else {
+      stopReason = "completed";
+      truncated = false;
+    }
+  };
 
   const stopped0 = checkSharedStop(); if (stopped0) return stopped0;
   const spec0 = buildDoudianDirectReq(kind, 0, reqOpts);
@@ -270,7 +276,7 @@ async function runDirectPagination(cfg) {
 
   let done = false;
   if (hitWm(m0) && paginate) { stopReason = "watermark_reached"; done = true; }
-  else if (isComplete(m0)) { stopReason = "completed"; done = true; }
+  else if (isComplete(m0)) { applyCompleteStop(m0); done = true; }
   else if (pageLimit <= 1) {
     if (paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m0.count >= actualPageSize))) { stopReason = "max_pages_reached"; truncated = true; }
     done = true;
@@ -317,7 +323,7 @@ async function runDirectPagination(cfg) {
       if (!m?.isList) { truncated = true; stopReason = "empty_page"; break; }
       recordPage(sp.url, r.body, m);
       if (hitWm(m) && paginate) { stopReason = "watermark_reached"; truncated = false; break; }
-      if (isComplete(m)) { stopReason = "completed"; truncated = false; break; }
+      if (isComplete(m)) { applyCompleteStop(m); break; }
       if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && (m.count >= actualPageSize || m.hasMore === true)))) {
         stopReason = "max_pages_reached"; truncated = true;
       }
@@ -328,7 +334,10 @@ async function runDirectPagination(cfg) {
 `;
 
 export const ONLINE_POST_ORDER_PARSER_JS = `
-const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|已关闭|已取消/;
+const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|交易关闭|已取消/;
+const AFTERSALE_CLOSED_RE = /售后(?:已)?关闭|退款(?:已)?关闭|维权关闭|已撤销/g;
+const AFTERSALE_CLOSED_CODES = new Set([14, 28]);
+const CLOSED_CHILD_SKU_STATUS_RE = /已关闭|退款成功|已取消/;
 const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
 const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
 const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
@@ -359,29 +368,91 @@ const flattenObjectStrings = (val, depth = 0) => {
   }
   return [];
 };
+const isClosedChildSkuItem = (p) => {
+  if (!p || typeof p !== "object") return false;
+  if (Number(p.sku_order_status) === 4) return true;
+  const si = p.sku_order_status_info && typeof p.sku_order_status_info === "object" ? p.sku_order_status_info : null;
+  if (si) {
+    if (Number(si.order_status ?? si.status) === 4) return true;
+    const siText = String(si.order_status_text ?? si.status_text ?? si.text ?? si.desc ?? "").trim();
+    if (siText && CLOSED_CHILD_SKU_STATUS_RE.test(siText.replace(AFTERSALE_CLOSED_RE, ""))) return true;
+  }
+  const ai = p.after_sale_info && typeof p.after_sale_info === "object" ? p.after_sale_info : null;
+  if (ai) {
+    const asCode = Number(p.aftersale_status ?? ai.after_sale_status ?? 0);
+    if (asCode === 12 || asCode === 39) return true;
+    const aiText = [ai.after_sale_status_desc, ai.status_text, ai.after_sale_type_text, ai.after_sale_text]
+      .map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+    if (/退款成功|已退款/.test(aiText.replace(AFTERSALE_CLOSED_RE, ""))) return true;
+  }
+  return false;
+};
+const hasActiveItemAftersale = (p) => {
+  if (!p || typeof p !== "object") return false;
+  const asCode = Number(p.aftersale_status ?? p.after_sale_info?.after_sale_status ?? 0);
+  if (AFTERSALE_CLOSED_CODES.has(asCode)) return false;
+  const ai = p.after_sale_info && typeof p.after_sale_info === "object" ? p.after_sale_info : null;
+  const aiText = [ai?.after_sale_status_desc, ai?.status_text, ai?.after_sale_type_text, ai?.after_sale_text]
+    .map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+  const cleanAiText = aiText.replace(AFTERSALE_CLOSED_RE, "");
+  if (Number.isFinite(asCode) && asCode > 0) return true;
+  return ROW_REFUND_RE.test(cleanAiText);
+};
 const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactInFp = true) => {
   const list = Array.isArray(body?.data) ? body.data : [];
   const matchedOrders = [], selectedOrderIds = [], rowRefundedOrderIds = [], riskAlerts = [];
   const addressFingerprints = {}, shopOrderToTargetIds = {};
+  const targetsByStrippedParent = new Map();
+  for (const tid of targetSet) {
+    const cleanTid = String(tid || "").trim();
+    if (!cleanTid || !/_\\d+$/.test(cleanTid)) continue;
+    const base = cleanTid.replace(/_\\d+$/, "");
+    const arr = targetsByStrippedParent.get(base);
+    if (arr) arr.push(cleanTid); else targetsByStrippedParent.set(base, [cleanTid]);
+  }
   for (const ord of list) {
     if (!ord || typeof ord !== "object") continue;
     const shopOrderId = String(ord.shop_order_id || "").trim();
     const items = Array.isArray(ord.product_item) ? ord.product_item : [];
-    const childIds = items.map((p) => String(p?.item_order_id || p?.sku_order_id || "").trim()).filter(Boolean);
-    const matchedChildIds = childIds.filter((id) => targetSet.has(id));
-    const matchedParent = shopOrderId && targetSet.has(shopOrderId);
-    if (!matchedParent && matchedChildIds.length === 0) continue;
-    const hitIds = matchedParent ? [...new Set([...matchedChildIds, shopOrderId])] : matchedChildIds;
-    const ordStatusText = String(ord.order_status_info?.order_status_text || "");
-    const hasItemAftersale = items.some((p) => {
-      const asCode = Number(p?.aftersale_status ?? p?.after_sale_info?.after_sale_status ?? 0);
-      const asText = String(p?.after_sale_info?.after_sale_type_text || p?.after_sale_info?.after_sale_text || "");
-      return (Number.isFinite(asCode) && asCode > 0) || ROW_REFUND_RE.test(asText);
+    const itemEntries = items.map((p, idx) => {
+      const rawCid = String(p?.item_order_id || p?.sku_order_id || "").trim();
+      const syntheticId = shopOrderId ? shopOrderId + "_" + (idx + 1) : "";
+      const effId = rawCid && rawCid !== shopOrderId ? rawCid : (items.length > 1 && syntheticId ? syntheticId : (rawCid || shopOrderId));
+      return { item: p, rawCid, syntheticId, effId, closed: isClosedChildSkuItem(p), activeAftersale: hasActiveItemAftersale(p) };
     });
-    const isRefunded = Number(ord.order_status ?? 2) !== 2 || hasItemAftersale || ROW_REFUND_RE.test(ordStatusText)
-      || (knownRefundSet && (hitIds.some((id) => knownRefundSet.has(id)) || (shopOrderId && knownRefundSet.has(shopOrderId))));
+    const matchedEntrySet = new Set();
+    const matchedChildIds = [];
+    for (const e of itemEntries) {
+      let hit = false;
+      if (e.rawCid && targetSet.has(e.rawCid)) { matchedChildIds.push(e.rawCid); hit = true; }
+      if (e.syntheticId && targetSet.has(e.syntheticId)) { matchedChildIds.push(e.syntheticId); hit = true; }
+      if (hit) matchedEntrySet.add(e);
+    }
+    const uniqueMatchedChildIds = [...new Set(matchedChildIds)];
+    const matchedParent = Boolean(shopOrderId && targetSet.has(shopOrderId));
+    const strippedTargets = shopOrderId ? (targetsByStrippedParent.get(shopOrderId) || []) : [];
+    const hitBySyntheticOnly = !matchedParent && uniqueMatchedChildIds.length === 0 && items.length === 0 && strippedTargets.length > 0;
+    if (!matchedParent && uniqueMatchedChildIds.length === 0 && !hitBySyntheticOnly) continue;
+    const hitIds = matchedParent
+      ? [...new Set([...uniqueMatchedChildIds, shopOrderId])]
+      : (uniqueMatchedChildIds.length > 0 ? uniqueMatchedChildIds : [...strippedTargets]);
+    const ordStatusText = String(ord.order_status_info?.order_status_text || "");
+    const cleanOrdStatusText = ordStatusText.replace(AFTERSALE_CLOSED_RE, "");
+    const checkedEntries = !matchedParent && matchedEntrySet.size > 0 ? [...matchedEntrySet] : itemEntries;
+    const hasItemRefundOrClosed = checkedEntries.some((e) => e.closed || e.activeAftersale);
+    const ordStatusClosed = ROW_REFUND_RE.test(cleanOrdStatusText) || /^已关闭$/.test(cleanOrdStatusText.trim());
+    const isRefunded = Number(ord.order_status ?? 2) !== 2 || hasItemRefundOrClosed || ordStatusClosed
+      || (knownRefundSet && (hitIds.some((id) => knownRefundSet.has(id) || knownRefundSet.has(id.replace(/_\\d+$/, ""))) || (shopOrderId && knownRefundSet.has(shopOrderId))));
     if (isRefunded) { rowRefundedOrderIds.push(...hitIds); continue; }
     const labelId = shopOrderId || hitIds[0] || "";
+    if (!matchedParent && itemEntries.length > 0) {
+      const uncoveredSiblings = itemEntries.filter((e) => !matchedEntrySet.has(e) && !e.closed);
+      if (uncoveredSiblings.length > 0) {
+        const siblingLabels = uncoveredSiblings.map((e) => e.effId || "未知子单").slice(0, 5);
+        riskAlerts.push("父单 " + labelId + " 存在未纳入本批的在途兄弟子单（" + siblingLabels.join(",") + "），禁止整单提交");
+        continue;
+      }
+    }
     const buyerRiskHit = String(ord.buyer_words || "").trim() ? BUYER_RISK_RE.exec(String(ord.buyer_words || "").trim()) : null;
     if (buyerRiskHit) riskAlerts.push("订单 " + labelId + " 买家留言含改址/改电话/风险关键词（" + buyerRiskHit[0] + "），请人工核对");
     const rec = ord.receiver_info && typeof ord.receiver_info === "object" ? ord.receiver_info : {};

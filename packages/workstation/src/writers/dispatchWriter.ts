@@ -109,6 +109,17 @@ export async function runDispatchWaveWriter(
         ? "assist_fill"
         : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed ? "confirm_once" : mode);
       const groupExcludedCarriers = [...new Set((group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
+      const parentOrderIdByTarget: Record<string, string> = {};
+      for (const pkg of group.packages ?? []) {
+        const exts = pkg.externalOrderIds ?? [];
+        const parents = pkg.parentExternalOrderIds ?? [];
+        for (let i = 0; i < exts.length; i++) {
+          const child = String(exts[i] ?? "").trim();
+          const parent = String(parents[i] ?? "").trim();
+          if (child && parent) parentOrderIdByTarget[child] = parent;
+        }
+      }
+      const hasParentOrderMap = Object.keys(parentOrderIdByTarget).length > 0;
       const submitHookInfo: WeaverSubmitHookInfo = { weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode };
 
       const shouldReusePage = onlinePostAttempts > 0;
@@ -130,7 +141,9 @@ export async function runDispatchWaveWriter(
         exec = await opts.transport.executeOnlinePostGroup({
           input: {
             weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
-            targetOrderIds, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
+            targetOrderIds,
+            ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
+            primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
             blockedCarriers: group.blockedCarriers,
             ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
             preferJdUrgentRelay: group.preferJdUrgentRelay, maxFreightFen,
@@ -219,11 +232,12 @@ export async function runDispatchWaveWriter(
       if (exec.ok && !exec.ambiguous && shouldAbort?.()) { haltedEarly = true; break; }
 
       if (!gate1.allGreen) {
-        consecutiveNonRiskFailures++;
         const esc = decideDispatchRecovery({
           report: gate1, weaverAlias: group.doudianAddressAlias, primaryCarrier: opts.primaryCarrier,
           fallbackCarrier: opts.fallbackCarrier, maxFreightFen, l1MinConfidence: opts.l1MinConfidence ?? 0.95,
         });
+        const isRefundBlocked = esc.route === "escalate_l3" && esc.kind === "refund_blocked";
+        if (!isRefundBlocked) consecutiveNonRiskFailures++;
         block(
           esc.route === "escalate_l3" ? `${esc.title}：${esc.detail}` : "未通过 5 重数学硬锁",
           esc.route === "escalate_l3"
@@ -233,7 +247,7 @@ export async function runDispatchWaveWriter(
               }
             : undefined,
         );
-        if ((esc.route === "escalate_l3" && esc.pauseWave) || consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
+        if (!isRefundBlocked && ((esc.route === "escalate_l3" && esc.pauseWave) || consecutiveNonRiskFailures >= maxConsecutiveFailures)) { haltedEarly = true; break; }
         continue;
       }
       if (doubleSnapshotFailReason) {
@@ -242,10 +256,16 @@ export async function runDispatchWaveWriter(
         if (consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
         continue;
       }
-      if (exec.ambiguous || (!exec.ok && exec.error)) {
+      if (exec.ambiguous) {
         block(exec.error ?? "下单结果未确认，已 Fail-Closed 暂停本波防重发");
         haltedEarly = true;
         break;
+      }
+      if (!exec.ok && exec.error) {
+        consecutiveNonRiskFailures++;
+        block(exec.error, exec.failedOrderIds?.length ? { failedOrderIds: [...exec.failedOrderIds] } : undefined);
+        if (consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
+        continue;
       }
       if (effectiveMode === "assist_fill") {
         consecutiveNonRiskFailures = 0;
