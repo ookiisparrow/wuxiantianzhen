@@ -63,12 +63,16 @@ export interface CloudEntryDeps {
   env?: Readonly<Record<string, string | undefined>>; loadTcbSdk?: () => Promise<TcbSdkLike>;
   loadWxSdk?: () => Promise<CloudBaseSdkLike>; doctorImpl?: typeof doctor;
 }
+function parseScfEnvObj(reqCtx: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!reqCtx || typeof reqCtx !== "object") return undefined;
+  if (typeof reqCtx.environment === "string" && reqCtx.environment.trim().startsWith("{")) {
+    try { const parsed = JSON.parse(reqCtx.environment); if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>; } catch {}
+  }
+  return undefined;
+}
 function extractScfTimerContext(reqCtx: Record<string, unknown> | undefined): { source?: string; triggerSrc?: string } {
   if (!reqCtx || typeof reqCtx !== "object") return {};
-  let envObj: Record<string, unknown> | undefined;
-  if (typeof reqCtx.environment === "string" && reqCtx.environment.trim().startsWith("{")) {
-    try { const parsed = JSON.parse(reqCtx.environment); if (parsed && typeof parsed === "object") envObj = parsed as Record<string, unknown>; } catch {}
-  }
+  const envObj = parseScfEnvObj(reqCtx);
   const source = pickNonEmptyString(
     reqCtx.WX_SOURCE as string | undefined, reqCtx.SOURCE as string | undefined, reqCtx.TCB_SOURCE as string | undefined,
     envObj?.WX_SOURCE as string | undefined, envObj?.SOURCE as string | undefined, envObj?.TCB_SOURCE as string | undefined,
@@ -86,10 +90,29 @@ function wrapWxSdkWithScfContext(wxSdk: CloudBaseSdkLike, getRequestContext: () 
     database: (opts) => wxSdk.database(opts),
     ...(wxSdk.getTempFileURL ? { getTempFileURL: (opts) => wxSdk.getTempFileURL!(opts) } : {}),
     getWXContext() {
+      const reqCtx = getRequestContext(), envObj = parseScfEnvObj(reqCtx);
       const base = wxSdk.getWXContext() ?? {};
-      const scf = extractScfTimerContext(getRequestContext());
-      const triggerSrc = pickNonEmptyString(base.TRIGGER_SRC, scf.triggerSrc);
-      const source = pickNonEmptyString(base.SOURCE, scf.source);
+      const scf = extractScfTimerContext(reqCtx);
+      const triggerSrc = pickNonEmptyString(scf.triggerSrc, base.TRIGGER_SRC);
+      const source = pickNonEmptyString(scf.source, base.SOURCE);
+      if (envObj) {
+        const curOpenid = pickNonEmptyString(envObj.WX_OPENID as string | undefined, envObj.OPENID as string | undefined);
+        const curFromOpenid = pickNonEmptyString(envObj.WX_FROM_OPENID as string | undefined, envObj.FROM_OPENID as string | undefined);
+        const curAppid = pickNonEmptyString(envObj.WX_APPID as string | undefined, envObj.APPID as string | undefined);
+        const curFromAppid = pickNonEmptyString(envObj.WX_FROM_APPID as string | undefined, envObj.FROM_APPID as string | undefined);
+        const curUnionid = pickNonEmptyString(envObj.WX_UNIONID as string | undefined, envObj.UNIONID as string | undefined);
+        const curFromUnionid = pickNonEmptyString(envObj.WX_FROM_UNIONID as string | undefined, envObj.FROM_UNIONID as string | undefined);
+        if (!curOpenid && !curFromOpenid && !curAppid && !curFromAppid) {
+          return { ...(source ? { SOURCE: source } : {}), ...(triggerSrc ? { TRIGGER_SRC: triggerSrc } : {}) };
+        }
+        return {
+          ...base,
+          OPENID: curOpenid, FROM_OPENID: curFromOpenid, WX_OPENID: curOpenid, WX_FROM_OPENID: curFromOpenid,
+          APPID: curAppid, FROM_APPID: curFromAppid, WX_APPID: curAppid, WX_FROM_APPID: curFromAppid,
+          UNIONID: curUnionid, FROM_UNIONID: curFromUnionid, WX_UNIONID: curUnionid, WX_FROM_UNIONID: curFromUnionid,
+          ...(source ? { SOURCE: source } : {}), ...(triggerSrc ? { TRIGGER_SRC: triggerSrc } : {}),
+        };
+      }
       return { ...base, ...(source ? { SOURCE: source } : {}), ...(triggerSrc ? { TRIGGER_SRC: triggerSrc } : {}) };
     },
   };
