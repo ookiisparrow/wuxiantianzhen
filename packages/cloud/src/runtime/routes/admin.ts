@@ -377,14 +377,14 @@ export const routes: RouteMap = {
       db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "failed"] } }),
       db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: "succeeded", returnStationStatus: "received_at_station" }),
       db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: "succeeded", courierClaimStatus: "pending" }),
-      db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
+      db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 }),
       governance.computeCurrentMonthSalesFen(db, now, finCfg.legalEntityId ?? ctx.legalEntityId),
       db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["exported", "confirming"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 20 }),
-      db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["paid", "voided"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 10 }),
+      db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: ["paid", "voided"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 }),
       db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"), db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "confirming" }),
-      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 30 }),
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }, undefined, { orderBy: { field: "updatedAt", direction: "asc" }, limit: 100 }),
       db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: "cancel_pickup_pending" }),
-      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: { $in: ["pending_review", "in_transit_intercept", "signed_return_pending"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 60 }),
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: { $in: ["pending_review", "in_transit_intercept", "signed_return_pending"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 150 }),
     ]);
     const activeAftersalePackages = [...new Map([...cancelPickupPendingPackages, ...otherAftersalePackages].map((p) => [p._id, p])).values()];
     const portfolioRevIds: string[] = [], applyWithoutRevId: string[] = [];
@@ -399,7 +399,7 @@ export const routes: RouteMap = {
     const [portfolioRevMap, fallbackApprovedRevs, relatedShipments, aftersaleWeaverMap, doudianAddressTodos, starterKitUsers, starterKitAddrs] = await Promise.all([
       portfolioRevIds.length > 0 ? getManyByIds<PhotoReviewDoc>(ctx.db, COLLECTIONS.PHOTO_REVIEWS, portfolioRevIds) : Promise.resolve(new Map<string, PhotoReviewDoc>()),
       applyWithoutRevId.length > 0 ? findWhereChunked<PhotoReviewDoc>(ctx.db, COLLECTIONS.PHOTO_REVIEWS, "targetId", applyWithoutRevId, { scene: "funnel_portfolio", status: "approved" }) : Promise.resolve([] as PhotoReviewDoc[]),
-      allShipPkgIds.length > 0 ? ctx.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { packageId: { $in: allShipPkgIds } }) : Promise.resolve([] as ShipmentDoc[]),
+      allShipPkgIds.length > 0 ? findWhereChunked<ShipmentDoc>(ctx.db, COLLECTIONS.SHIPMENTS, "packageId", allShipPkgIds) : Promise.resolve([] as ShipmentDoc[]),
       aftersaleWeaverIds.length > 0 ? getManyByIds<UserDoc>(ctx.db, COLLECTIONS.USERS, aftersaleWeaverIds) : Promise.resolve(new Map<string, UserDoc>()),
       buildDoudianAddressTodosDetailed(ctx.db, liveWeavers),
       kitUserIds.length > 0 ? ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { _id: { $in: kitUserIds } }) : Promise.resolve([] as UserDoc[]),

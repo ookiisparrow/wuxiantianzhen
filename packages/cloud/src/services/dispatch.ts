@@ -82,9 +82,8 @@ export async function dispatchPoolTick(
     (a.promisedShipDeadlineAt ?? Number.MAX_SAFE_INTEGER) - (b.promisedShipDeadlineAt ?? Number.MAX_SAFE_INTEGER) ||
     a.dispatchableAt - b.dispatchableAt,
   );
-  const dispatchable = allDispatchable.slice(0, maxWaiting);
-  const waitingSkus = [...new Set(dispatchable.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
-  const retryPkgIds = dispatchable.filter((p) => p.attemptCount > 0).map((p) => p._id);
+  const waitingSkus = [...new Set(allDispatchable.flatMap((p) => p.itemsSnapshot.map((i) => i.skuCode)))];
+  const retryPkgIds = allDispatchable.filter((p) => p.attemptCount > 0).map((p) => p._id);
   const [weavers, activePkgs, styleMap, relevantOffers, relevantStocks, recentShipments] = await Promise.all([
     db.findWhere<UserDoc>(COLLECTIONS.USERS, { roles: "weaver", funnelStage: "approved", acceptingOrders: true }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["offered", "making", "photo_review", "awaiting_seal"] } }),
@@ -161,7 +160,8 @@ export async function dispatchPoolTick(
     nextAttempt: number; offerDoc: DispatchOfferDoc; reviewMode: OrderPackageDoc["reviewMode"];
   }
   const plannedDispatches: PlannedDispatch[] = [];
-  for (const pkg of dispatchable) {
+  for (const pkg of allDispatchable) {
+    if (plannedDispatches.length >= maxWaiting) break;
     const resetBaseline = pkg.lastManualResetAttempt ?? 0, isMp = pkg.channel === "mp_wechat";
     const buyerRegion = inferRegionFromProvince(pkg.buyerProvince), buyerProvNorm = normalizeProvinceBase(pkg.buyerProvince), pkgOrderSet = new Set(pkg.orderIds);
     const rejectedOrExpired = new Set<string>(), priorAccepted = new Set<string>();

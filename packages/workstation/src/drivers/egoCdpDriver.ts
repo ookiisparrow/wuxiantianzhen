@@ -376,7 +376,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async fetchCurrentShelfProducts(): Promise<ParsedDoudianProduct[]> {
-    return mergeDoudianProductResponses((await this.captureEndpoint("goodsList", "商品列表")).responses);
+    const cap = await this.captureEndpoint("goodsList", "商品列表");
+    if (cap.truncated) throw new Error(`商品列表分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
+    return mergeDoudianProductResponses(cap.responses);
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
@@ -897,7 +899,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
-    const addressBook = mergeDoudianAddressBookResponses((await this.captureEndpoint("addressList", "地址库")).responses);
+    const cap = await this.captureEndpoint("addressList", "地址库");
+    if (cap.truncated) throw new Error(`地址库分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
+    const addressBook = mergeDoudianAddressBookResponses(cap.responses);
     let enriched = action;
     if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && action.weaverId && this.opts.cloud) {
       const shopId = this.getCurrentShopId();

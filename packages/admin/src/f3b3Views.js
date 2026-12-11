@@ -360,7 +360,7 @@ function renderInboxView() {
     ));
   }
   if (STATE.inboxFilter === "all" || STATE.inboxFilter === "chat") {
-    for (const tk of openTkts.slice(0, 6)) cards.push(taskCard(
+    for (const tk of openTkts) cards.push(taskCard(
       `${badge("b-warn", "买家客服")}<h3 class="type-heading">${esc(tk.senderName || tk.weaverName || tk.title || "待回复消息")}</h3>`,
       esc((tk.messages || []).slice(-1)[0]?.text || tk.summary || "等待回复"), btn("btn-primary btn-sm tap-btn", "去回复", `data-open-ticket="${esc(tk._id)}"`),
     ));

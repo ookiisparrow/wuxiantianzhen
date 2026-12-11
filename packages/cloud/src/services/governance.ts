@@ -61,7 +61,18 @@ export async function listTickets(
   const status = filter.status !== undefined ? requireEnum(filter.status, "status", TICKET_STATUSES) : undefined;
   const role = filter.role !== undefined ? requireEnum(filter.role, "role", TICKET_ROLES) : undefined;
   if (filter.userId !== undefined && typeof filter.userId !== "string") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "参数 userId 须为字符串");
-  return db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { userId: filter.userId, status, role }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: clampLimit(filter.limit) });
+  const max = clampLimit(filter.limit);
+  if (status !== undefined) {
+    return db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { userId: filter.userId, status, role }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: max });
+  }
+  const active = await db.findWhere<TicketDoc>(
+    COLLECTIONS.TICKETS, { userId: filter.userId, role, status: { $in: ["open", "processing"] } }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: max },
+  );
+  if (active.length >= max) return active;
+  const resolved = await db.findWhere<TicketDoc>(
+    COLLECTIONS.TICKETS, { userId: filter.userId, role, status: "resolved" }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: max - active.length },
+  );
+  return [...active, ...resolved];
 }
 export async function replyAndResolveTicket(
   db: DbAdapter, params: { ticketId: string; handlerId: string; reply: string; nextStatus?: "processing" | "resolved"; nowUtcMs?: number },
@@ -229,7 +240,7 @@ export async function sweepRestockWatchNotifications(
   const eligibleWeaverIds = new Set(activeWeavers.filter((w) => isCapacityEligibleWeaver(w, now) && !(w.pauseUntil !== undefined && w.pauseUntil > now) && w.creditScore >= 60 && w.dailyCapacityMin > 0).map((w) => w._id));
   let watches: NotificationDoc[], styleMap: Map<string, StyleDoc>, certifiedBySku: Map<string, Set<string>>;
   if (cleanSku) {
-    watches = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "restock_watch", status: "watching", skuCode: cleanSku }, undefined, { orderBy: { field: "createdAt", direction: "asc" }, limit: maxWatches });
+    watches = await db.findWhere<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, { channel: "restock_watch", status: "watching", skuCode: cleanSku }, undefined, { orderBy: { field: "updatedAt", direction: "asc" }, limit: maxWatches });
     if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
     styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, [cleanSku]);
     certifiedBySku = styleMap.get(cleanSku)?.requiresEnrollment && eligibleWeaverIds.size > 0
@@ -246,7 +257,7 @@ export async function sweepRestockWatchNotifications(
     for (const style of activeStyles) if (style.requiresEnrollment ? certifiedBySku.has(style._id) : eligibleWeaverIds.size > 0) availableSkuSet.add(style._id);
     if (availableSkuSet.size === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
     watches = (await findWhereChunked<NotificationDoc>(db, COLLECTIONS.NOTIFICATIONS, "skuCode", [...availableSkuSet], { channel: "restock_watch", status: "watching" }))
-      .sort((a, b) => a.createdAt - b.createdAt || a._id.localeCompare(b._id)).slice(0, maxWatches);
+      .sort((a, b) => (a.updatedAt ?? a.createdAt) - (b.updatedAt ?? b.createdAt) || a.createdAt - b.createdAt || a._id.localeCompare(b._id)).slice(0, maxWatches);
     if (watches.length === 0) return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 0 };
   }
   const buyerMap = await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, watches.map((w) => w.userId));
@@ -273,7 +284,7 @@ export async function sweepRestockWatchNotifications(
       }
       if (!delivered) {
         failedCount++;
-        await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, watch._id, (cur) => cur.status === "notified" && cur.updatedAt === now, (cur) => ({ ...cur, status: "watching", updatedAt: watch.updatedAt }));
+        await db.atomicUpdate<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, watch._id, (cur) => cur.status === "notified" && cur.updatedAt === now, (cur) => ({ ...cur, status: "watching", updatedAt: now }));
         return;
       }
     }

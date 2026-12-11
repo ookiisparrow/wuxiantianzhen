@@ -266,16 +266,18 @@ async function runDirectPagination(cfg) {
     if (preRes.ok && preRes.body && typeof preRes.body === "object") responses.push({ url: new URL(preUrl, location.origin).href, status: 200, body: preRes.body });
   }
 
+  const actualPageSize = m0.count > 0 && m0.count < pageSize ? m0.count : pageSize;
+
   let done = false;
   if (hitWm(m0) && paginate) { stopReason = "watermark_reached"; done = true; }
   else if (isComplete(m0)) { stopReason = "completed"; done = true; }
   else if (pageLimit <= 1) {
-    if (paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m0.count >= pageSize))) { stopReason = "max_pages_reached"; truncated = true; }
+    if (paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m0.count >= actualPageSize))) { stopReason = "max_pages_reached"; truncated = true; }
     done = true;
   }
 
-  if (!done && parallelOrders && kind === "orderList" && maxTotal > pageSize && pageLimit > 1) {
-    const totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / pageSize));
+  if (!done && parallelOrders && kind === "orderList" && maxTotal > actualPageSize && pageLimit > 1) {
+    const totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
     for (let s = 1; s < totalNeeded && !done; s += 2) {
       await sleepIn(120);
       const specs = Array.from({ length: Math.min(2, totalNeeded - s) }, (_, k) => buildDoudianDirectReq(kind, s + k, reqOpts));
@@ -304,12 +306,12 @@ async function runDirectPagination(cfg) {
       recordPage(sp.url, r.body, m);
       if (hitWm(m) && paginate) { stopReason = "watermark_reached"; truncated = false; break; }
       if (isComplete(m)) { stopReason = "completed"; truncated = false; break; }
-      if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m.count >= pageSize))) {
+      if (pagesCaptured >= pageLimit && paginate && ((maxTotal > 0 && accCount < maxTotal) || (maxTotal === 0 && m.count >= actualPageSize))) {
         stopReason = "max_pages_reached"; truncated = true;
       }
     }
   }
-  return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses, pagesCaptured, pageSizeObserved: pageSize, totalReported: maxTotal, newestItemEpochSec, oldestItemEpochSec, truncated, stopReason };
+  return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses, pagesCaptured, pageSizeObserved: actualPageSize, totalReported: maxTotal, newestItemEpochSec, oldestItemEpochSec, truncated, stopReason };
 }
 `;
 
@@ -318,8 +320,8 @@ const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理�
 const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
 const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
 const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
-const buildOnlinePostSearchUrl = (searchIds) =>
-  "/api/order/searchlist?appid=1&source=online_send&deliver_type=5&tab=stock_up&order_status=stock_up&scene=1&page=0&pageSize=100&aftersale_status=1&order_id=" +
+const buildOnlinePostSearchUrl = (searchIds, page = 0) =>
+  "/api/order/searchlist?appid=1&source=online_send&deliver_type=5&tab=stock_up&order_status=stock_up&scene=1&page=" + page + "&pageSize=100&aftersale_status=1&order_id=" +
   encodeURIComponent(searchIds.join(",")) + "&receiver_address=%5B%5D&_bid=ffa_order&aid=4272";
 const extractAddrPart = (v) => (!v ? "" : typeof v === "string" ? v.trim() : typeof v === "object" ? String(v.name ?? v.text ?? v.label ?? v.value ?? "").trim() : "");
 const extractTagTexts = (raw) => {

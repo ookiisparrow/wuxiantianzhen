@@ -327,7 +327,7 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
   const triggers = new Set((apiFn?.triggers ?? []).filter((t) => t.type === "timer").map((t) => t.name));
   for (const name of ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"]) assert.ok(triggers.has(name), `Missing trigger ${name}`);
   const h = createHarness();
-  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 124);
+  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 125);
   for (const action of REGISTERED_CLOUD_ACTIONS) {
     const res = await h.call(action, {}, { invocationSource: "http_gateway" });
     if (!res.ok) assert.equal(res.code === ERROR_CODES.NOT_FOUND && /Unknown cloud action/i.test(res.message), false, `Action ${action} fell through`);

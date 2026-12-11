@@ -879,10 +879,9 @@ test("[B-B1] dryRunReset forces assist_fill mode past opts, forwards dryRunReset
   );
   assert.deepEqual(writerCalls, [{ mode: "assist_fill", dryRunReset: true }]);
 
-  // Real egoDriver skips RPC + beforeSubmitClick and runs non-submitting reset even if mode is full_auto
+  // Real egoDriver runs Track A RPC Phase 1 (skipping beforeSubmitClick + Phase 3 submit) and Track B DOM reset when preferDirectRpc: false
   await withTempDir("wxtz-bb1-ego-", async (tmpDir) => {
     let beforeSubmitCalled = false;
-    let sawRpc = false;
     const fakeBin = createFakeEgoBin(
       tmpDir,
       "ego-bb1",
@@ -892,8 +891,14 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
   const out = (s.match(/[^"'\\s]*wxtz-ego-res-[^"'\\s]*\\.json/) || [])[0];
   if (!out) return;
   const snap = { selectedOrderIds: ["6948123456789012345"], matchedAddressOptions: ["D1-ZJ26108-林姨"], duplicateAddressDetected: false, verifiedUniqueAddressCount: 1, selectedAddressText: "D1-ZJ26108-林姨", selectedCarrierText: "韵达快递", estimatedFreightFen: 420, blockingAlerts: [], rowRefundedOrderIds: [] };
-  if (s.includes("getPackageConfig") || s.includes("create_online_send_track_nos_and_deliver_goods")) {
-    fs.writeFileSync(out, JSON.stringify({ rpcReady: true, firstSnapshot: snap, secondSnapshot: snap, submitted: true, steps: ["unexpected_rpc"] }));
+  if (s.includes("create_online_send_track_nos_and_deliver_goods")) {
+    fs.writeFileSync(out, JSON.stringify({ bookRes: { ok: true, body: { code: 0 } }, steps: ["unexpected_rpc_submit"] }));
+  } else if (s.includes("getPackageConfig")) {
+    fs.writeFileSync(out, JSON.stringify({
+      rpcReady: true, firstSnapshot: snap, secondSnapshot: snap,
+      bookingPayload: { address: {}, logistics_company_code: "yunda", shop_order_list: [{}], matchedShopOrderIds: ["6948123456789012345"] },
+      steps: ["rpc_phase1_ok"],
+    }));
   } else if (s.includes("queryLiveBackend")) {
     fs.writeFileSync(out, JSON.stringify({ firstSnapshot: snap, secondSnapshot: snap, steps: [], captchaDetected: false, authRedirected: false }));
   } else {
@@ -909,29 +914,38 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       persistentSession: false,
       doudianOrigin: TWIN_DOUDIAN,
     });
-    const res = await cliTransport.executeOnlinePostGroup({
-      input: {
-        weaverId: "usr_w1",
-        weaverNo: "ZJ26108",
-        doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948123456789012345"],
-        primaryCarrier: "韵达快递",
-        fallbackCarrier: "中通快递",
-        maxFreightFen: 600,
-        knownRefundedOrderIds: [],
-        mode: "full_auto",
-        dryRunReset: true,
-      },
+    const baseInput = {
+      weaverId: "usr_w1",
+      weaverNo: "ZJ26108",
+      doudianAddressAlias: "D1-ZJ26108-林姨",
+      targetOrderIds: ["6948123456789012345"],
+      primaryCarrier: "韵达快递",
+      fallbackCarrier: "中通快递",
+      maxFreightFen: 600,
+      knownRefundedOrderIds: [] as string[],
+      mode: "full_auto" as const,
+      dryRunReset: true,
+    };
+    const resRpc = await cliTransport.executeOnlinePostGroup({
+      input: baseInput,
       locators: loadEffectiveLocators().writers.onlinePost,
-      beforeSubmitClick: async () => {
-        beforeSubmitCalled = true;
-      },
+      beforeSubmitClick: async () => { beforeSubmitCalled = true; },
     });
-    sawRpc = (res.steps ?? []).includes("unexpected_rpc");
-    assert.equal(sawRpc, false);
+    assert.equal(resRpc.ok, true);
+    assert.equal((resRpc.steps ?? []).includes("rpc_phase1_ok"), true);
+    assert.equal((resRpc.steps ?? []).includes("unexpected_rpc_submit"), false);
     assert.equal(beforeSubmitCalled, false);
-    assert.equal(res.submitted, false);
-    assert.equal(res.resetDone, true);
+    assert.equal(resRpc.submitted, false);
+    assert.equal(resRpc.resetDone, true);
+
+    const resDom = await cliTransport.executeOnlinePostGroup({
+      input: { ...baseInput, preferDirectRpc: false },
+      locators: loadEffectiveLocators().writers.onlinePost,
+      beforeSubmitClick: async () => { beforeSubmitCalled = true; },
+    });
+    assert.equal(beforeSubmitCalled, false);
+    assert.equal(resDom.submitted, false);
+    assert.equal(resDom.resetDone, true);
   });
 });
 

@@ -793,22 +793,29 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
 export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { shopId?: string; nowUtcMs?: number } = {}) {
   const now = params.nowUtcMs ?? Date.now(), targetShopId = params.shopId ? normalizeDoudianShopId(params.shopId) : undefined;
   const matchShop = (p: OrderPackageDoc) => !targetShopId || normalizeDoudianShopId(p.doudianShopId) === targetShopId;
-  const [activePkgs, cancelledRecentPkgs, allReadyGroups] = await Promise.all([
+  const [activePkgs, pickupScheduledShips, allReadyGroups] = await Promise.all([
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } }),
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["cancelled_full", "cancelled_made"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 }),
+    db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { status: "pickup_scheduled" }),
     buildDoudianDispatchQueue(db, { shopId: targetShopId, nowUtcMs: now, onlyEligibleNow: false }),
   ]);
-  const scopedActive = activePkgs.filter(matchShop), scopedCancelled = cancelledRecentPkgs.filter(matchShop);
-  const shipIds = [...scopedActive.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id)), ...scopedCancelled.map((p) => shipmentId(p._id))];
+  const scopedActive = activePkgs.filter(matchShop);
+  const shipMap = new Map<string, ShipmentDoc>(pickupScheduledShips.map((s) => [s._id, s]));
+  const shipByPkgId = new Map<string, ShipmentDoc>();
+  for (const s of pickupScheduledShips) if (s.packageId) shipByPkgId.set(s.packageId, s);
+  const activePkgIdSet = new Set(activePkgs.map((p) => p._id));
+  const scheduledOtherPkgIds = [...new Set(pickupScheduledShips.map((s) => s.packageId).filter((id): id is string => Boolean(id) && !activePkgIdSet.has(id)))];
   const weaverIds = [...new Set(scopedActive.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
-  const [shipMap, weaverMap] = await Promise.all([
-    shipIds.length > 0 ? getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, shipIds) : Promise.resolve(new Map<string, ShipmentDoc>()),
+  const [scheduledOtherPkgMap, weaverMap] = await Promise.all([
+    scheduledOtherPkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
     weaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : Promise.resolve(new Map<string, UserDoc>()),
   ]);
+  const scopedCancelled = [...scheduledOtherPkgMap.values()].filter(
+    (p) => p.channel === "douyin_online" && (p.status === "cancelled_full" || p.status === "cancelled_made") && matchShop(p),
+  );
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
   for (const pkg of scopedActive) {
-    const s = pkg.status === "ready_to_ship" ? shipMap.get(shipmentId(pkg._id)) : undefined;
+    const s = pkg.status === "ready_to_ship" ? (shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id)) : undefined;
     const isScheduled = s?.status === "pickup_scheduled" && Boolean(s.trackingNo);
     if (!pkg.earlyRefundPendingAt && !isScheduled) knownActiveExternalOrderIds.push(...pkg.externalOrderIds);
     if (isScheduled && s?.trackingNo) {
@@ -832,7 +839,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
     if (desiredFlag !== (pkg.syncedDoudianFlagColor ?? "none") && pkg.externalOrderIds.length > 0 && !isScheduled) flagSyncTasks.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, flagColor: desiredFlag });
   }
   for (const pkg of scopedCancelled) {
-    const s = shipMap.get(shipmentId(pkg._id));
+    const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
     if (s?.status === "pickup_scheduled" && s.trackingNo) urgentCancelShipments.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo, reason: "包裹已取消但抖店运单仍处于待揽收，需取消寄件退回预扣" });
   }
   const readyDispatchGroups = allReadyGroups.map((g) => {

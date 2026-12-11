@@ -1121,7 +1121,7 @@ const res = await page.evaluate(async ({ exceptionSubTypes }) => {
   if (authNow || isVerifyCenterActive()) return { ok: false, checkedAt: Date.now(), authRedirected: authNow, captchaDetected: !authNow };
   const [fastTag, excAggr, afPeek] = await Promise.all([
     safeFetchJson("/shopuser/power/getPackageFastTagInfo?action=0&deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + nowSec + "&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
-    safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + nowSec + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=10&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
+    safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + nowSec + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=50&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
     safeFetchJson("/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=1&pageSize=1", {
       method: "POST", credentials: "include", headers: { "content-type": "application/json" },
       body: JSON.stringify({ pageSize: 1, page: 1, order_by: ["apply_time desc"], apply_time_start: start14d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
@@ -1234,6 +1234,7 @@ return await page.evaluate(async ({ ids, pageUrl }) => {
   for (let offset = 0; offset < ids.length; offset += 80) {
     if (offset > 0) await sleepIn(120);
     const chunk = ids.slice(offset, offset + 80);
+    let chunkAcc = 0, chunkTotal = 0, effPageSize = 100;
     for (let idx = 0; idx < 5; idx++) {
       if (idx > 0) await sleepIn(100);
       const spec = buildDoudianDirectReq("aftersaleList", idx, { nowSec: 0, applyStartSec: 0, searchIds: chunk });
@@ -1244,9 +1245,16 @@ return await page.evaluate(async ({ ids, pageUrl }) => {
       const meta = r.ok && r.body && typeof r.body === "object" ? parseMeta(r.body) : null;
       if (!meta?.isList) { truncated = true; stopReason = "empty_page"; break; }
       responses.push({ url: new URL(spec.url, location.origin).href, status: 200, body: r.body });
-      pagesCaptured++; totalReported += meta.total > 0 ? meta.total : meta.count;
-      if (meta.hasMore === false || meta.count < 100) break;
+      pagesCaptured++; chunkAcc += meta.count;
+      if (meta.total > chunkTotal) chunkTotal = meta.total;
+      if (idx === 0 && chunkTotal > meta.count && meta.count > 0 && meta.count < effPageSize) effPageSize = meta.count;
+      if (meta.hasMore === false || meta.count === 0) break;
+      if (chunkTotal > 0 ? chunkAcc >= chunkTotal : (meta.hasMore !== true && meta.count < effPageSize)) break;
+      if (idx === 4 && ((chunkTotal > 0 && chunkAcc < chunkTotal) || meta.hasMore === true || (chunkTotal === 0 && meta.count >= effPageSize))) {
+        truncated = true; stopReason = "max_pages_reached";
+      }
     }
+    totalReported += chunkTotal > 0 ? chunkTotal : chunkAcc;
   }
   return { pageUrl, finalUrl: location.href, authRedirected: false, captchaDetected: false, captureMethod: "direct_fetch", responses, pagesCaptured, truncated, stopReason, pageSizeObserved: 100, ...(totalReported > 0 ? { totalReported } : {}) };
 }, { ids: ${JSON.stringify(cleanIds)}, pageUrl: ${JSON.stringify(pageUrl)} });`,
@@ -1576,7 +1584,7 @@ return {
       }
       const onlinePostRatePath = input.mode === "assist_fill" || input.dryRunReset ? "/api/order/searchlist" : "/api/order/create_online_send_track_nos_and_deliver_goods";
 
-      if ((input.mode === "full_auto" || input.mode === "confirm_once") && input.preferDirectRpc !== false && !input.dryRunReset) {
+      if (input.preferDirectRpc !== false && (input.mode === "full_auto" || input.mode === "confirm_once" || Boolean(input.dryRunReset))) {
         const rpcPhase1 = await runEgoPage<{
           rpcReady: boolean; authRedirected?: boolean; captchaDetected?: boolean; error?: string;
           firstSnapshot: DispatchPageSnapshot; secondSnapshot: DispatchPageSnapshot;
@@ -1619,11 +1627,67 @@ return await page.evaluate(async ({ inp }) => {
     return { rpcReady: false, authRedirected: Boolean(authHit), captchaDetected: !authHit, error: (authHit ? "AUTH_EXPIRED: " : "CAPTCHA_REQUIRED: ") + alertMsg, firstSnapshot: emptySnap, secondSnapshot: emptySnap, steps: [...steps, stepMsg] };
   };
   const parsePerPkg = (arr) => (Array.isArray(arr) ? arr : []).map((pi) => Math.round(Number(pi?.logistics_cost ?? 0) + Number(pi?.insured_cost ?? 0))).filter((n) => Number.isSafeInteger(n) && n > 0);
-  const searchUrl = buildOnlinePostSearchUrl(searchIds), cleanNo = String(inp.weaverNo || "").trim();
+  const fetchAllAddresses = async (keyword) => {
+    const maxPages = 20, reqPageSize = 500, acc = [], seenIds = new Set();
+    let total = 0, accCount = 0, effectivePageSize = reqPageSize, truncated = false;
+    for (let page = 1; page <= maxPages; page++) {
+      if (page > 1) await sleepIn(80);
+      const url = "/shopuser/tshopuser/getAfterSaleList?page=" + page + (keyword ? "&keyword=" + encodeURIComponent(keyword) : "") + "&pageSize=" + reqPageSize + "&sort=2&source=send_deliver&_bid=ffa_order&aid=4272";
+      const r = await safeFetchJson(url, { credentials: "include" });
+      if (r.captchaDetected || r.authRedirected) return { ok: false, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), rows: acc, truncated: true };
+      if (!r.ok) {
+        if (page === 1) return { ok: false, reason: r.reason, rows: acc, truncated: false };
+        truncated = true; break;
+      }
+      const rows = extractAddrRecs(r.body);
+      const d = r.body?.data && typeof r.body.data === "object" ? r.body.data : {};
+      const addrSum = d.normal_address_count !== undefined || d.abnormal_address_count !== undefined
+        ? Number(d.normal_address_count ?? 0) + Number(d.abnormal_address_count ?? 0) : undefined;
+      const pageTotal = Number(r.body?.total ?? d.total ?? d.count ?? r.body?.count ?? addrSum ?? 0);
+      if (Number.isFinite(pageTotal) && pageTotal > total) total = pageTotal;
+      for (const rec of rows) {
+        const rid = String(rec?.address_id ?? rec?.id ?? "").trim();
+        if (rid && seenIds.has(rid)) continue;
+        if (rid) seenIds.add(rid);
+        acc.push(rec);
+      }
+      accCount += rows.length;
+      if (page === 1 && total > rows.length && rows.length > 0 && rows.length < effectivePageSize) effectivePageSize = rows.length;
+      if (rows.length === 0) { if (total > 0 && accCount < total) truncated = true; break; }
+      if (total > 0 && accCount >= total) break;
+      if (total === 0 && rows.length < effectivePageSize) break;
+      if (page === maxPages && ((total > 0 && accCount < total) || (total === 0 && rows.length >= effectivePageSize))) truncated = true;
+    }
+    return { ok: true, rows: acc, total, truncated };
+  };
+  const fetchAllOnlinePostOrders = async (ids) => {
+    const maxPages = 20, reqPageSize = 100, allRows = [];
+    let total = 0, effectivePageSize = reqPageSize, truncated = false;
+    for (let page = 0; page < maxPages; page++) {
+      if (page > 0) await sleepIn(80);
+      const r = await safeFetchJson(buildOnlinePostSearchUrl(ids, page), { credentials: "include" });
+      if (r.captchaDetected || r.authRedirected) return { ok: false, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), body: { data: allRows, total }, truncated: true };
+      if (!r.ok) {
+        if (page === 0) return { ...r, body: r.body, truncated: false };
+        truncated = true; break;
+      }
+      const rows = Array.isArray(r.body?.data) ? r.body.data : [];
+      const pageTotal = Number(r.body?.total ?? r.body?.count ?? 0);
+      if (Number.isFinite(pageTotal) && pageTotal > total) total = pageTotal;
+      allRows.push(...rows);
+      if (page === 0 && total > rows.length && rows.length > 0 && rows.length < effectivePageSize) effectivePageSize = rows.length;
+      if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
+      if (total > 0 && allRows.length >= total) break;
+      if (total === 0 && rows.length < effectivePageSize) break;
+      if (page === maxPages - 1 && ((total > 0 && allRows.length < total) || (total === 0 && rows.length >= effectivePageSize))) truncated = true;
+    }
+    return { ok: true, body: { data: allRows, total }, truncated };
+  };
+  const cleanNo = String(inp.weaverNo || "").trim();
   const [cfgRes, listRes1, addrRes] = await Promise.all([
     safeFetchJson("/api/order/getPackageConfig?config_key=package_combine_config&with_default=true&_bid=ffa_order&aid=4272", { credentials: "include" }),
-    safeFetchJson(searchUrl, { credentials: "include" }),
-    safeFetchJson("/shopuser/tshopuser/getAfterSaleList?page=1&keyword=" + encodeURIComponent(cleanNo) + "&pageSize=500&sort=2&source=send_deliver&_bid=ffa_order&aid=4272", { credentials: "include" }),
+    fetchAllOnlinePostOrders(searchIds),
+    fetchAllAddresses(cleanNo),
   ]);
   if ([cfgRes, listRes1, addrRes].some((r) => r?.captchaDetected || r?.authRedirected)) {
     const authHit = [cfgRes, listRes1, addrRes].some((r) => r?.authRedirected);
@@ -1633,11 +1697,14 @@ return await page.evaluate(async ({ inp }) => {
   if (typeof rawCfgVal === "string" && rawCfgVal.trim().startsWith("{")) {
     try { if (JSON.parse(rawCfgVal)?.auto_combine === true) blockingAlerts.push("合并寄件设置 auto_combine=true，严禁自动发件"); } catch {}
   }
-  let matchedAddrRecs = extractAddrRecs(addrRes.body).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
-  if (matchedAddrRecs.length === 0 && cleanNo) {
-    const fb = await safeFetchJson("/shopuser/tshopuser/getAfterSaleList?page=1&pageSize=500&sort=2&source=send_deliver&_bid=ffa_order&aid=4272", { credentials: "include" });
+  if (listRes1.truncated) blockingAlerts.push("待寄件列表 searchlist 分页不完整，已中止直连发件");
+  if (addrRes.truncated) blockingAlerts.push("发件地址分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
+  let matchedAddrRecs = (addrRes.rows || []).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
+  if (matchedAddrRecs.length === 0 && !addrRes.truncated && cleanNo) {
+    const fb = await fetchAllAddresses("");
     if (fb.captchaDetected || fb.authRedirected) return buildRiskAbort(Boolean(fb.authRedirected), fb.authRedirected ? "地址查询期间抖店登录已失效" : "地址查询触发抖店安全验证", "⛔ 地址兜底查询触发风控/登录门禁");
-    if (fb.ok) matchedAddrRecs = extractAddrRecs(fb.body).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
+    if (fb.truncated) blockingAlerts.push("全量地址兜底分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
+    if (fb.ok) matchedAddrRecs = (fb.rows || []).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
   }
   const matchedAddressOptions = matchedAddrRecs.map(formatAddr), verifiedUniqueAddressCount = matchedAddressOptions.length, duplicateAddressDetected = verifiedUniqueAddressCount > 1;
   const matchedAddrRecord = verifiedUniqueAddressCount === 1 ? matchedAddrRecs[0] : null, selectedAddressText = verifiedUniqueAddressCount === 1 ? matchedAddressOptions[0] : "";
@@ -1705,11 +1772,12 @@ return await page.evaluate(async ({ inp }) => {
 
   await sleepIn(500);
   const shouldRequote2 = Boolean(matchedAddrRecord && shopOrderList.length > 0 && selectedCarrierCode);
-  const [listRes2, quoteRes2] = await Promise.all([safeFetchJson(searchUrl, { credentials: "include" }), shouldRequote2 ? fetchQuote() : Promise.resolve(null)]);
+  const [listRes2, quoteRes2] = await Promise.all([fetchAllOnlinePostOrders(searchIds), shouldRequote2 ? fetchQuote() : Promise.resolve(null)]);
   const blockingAlerts2 = [...blockingAlerts];
   let selectedOrderIds2 = snap1.selectedOrderIds, rowRefundedOrderIds2 = snap1.rowRefundedOrderIds;
   if (listRes2.captchaDetected || listRes2.authRedirected) { blockingAlerts2.push(listRes2.authRedirected ? "二次快照期间登录失效" : "二次快照期间触发抖店安全验证"); selectedOrderIds2 = []; }
   else if (!listRes2.ok) { blockingAlerts2.push("二次快照拉取 searchlist 失败：" + (listRes2.reason || "unknown")); selectedOrderIds2 = []; }
+  else if (listRes2.truncated) { blockingAlerts2.push("二次快照待寄件列表 searchlist 分页不完整，已中止直连发件"); selectedOrderIds2 = []; }
   else {
     const snap2 = parseOnlinePostOrders(listRes2.body, targetSet, knownRefundSet, true);
     selectedOrderIds2 = snap2.selectedOrderIds; rowRefundedOrderIds2 = snap2.rowRefundedOrderIds; blockingAlerts2.push(...snap2.riskAlerts);
@@ -1760,8 +1828,16 @@ return await page.evaluate(async ({ inp }) => {
           const riskBlocked = Boolean(rpcPhase1.authRedirected || rpcPhase1.captchaDetected);
           return {
             ok: !riskBlocked, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
-            submitted: false, capturedTrackingNos: [], steps: rpcSteps,
+            submitted: false, ...(input.dryRunReset && !riskBlocked ? { resetDone: true } : {}), capturedTrackingNos: [], steps: rpcSteps,
             ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
+          };
+        }
+        if (input.dryRunReset) {
+          rpcSteps.push("🧪 dryRunReset 直连 RPC Phase 1 演练已通过全部 5 道安全锁，跳过 Phase 3 下单并复位（未提交）");
+          await finishNonPersistentSpace();
+          return {
+            ok: true, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
+            submitted: false, resetDone: true, capturedTrackingNos: [], steps: rpcSteps,
           };
         }
         if (input.mode === "confirm_once") {
@@ -1822,7 +1898,26 @@ return await page.evaluate(async ({ booking }) => {
   const rawCode = bookRes.body.code ?? bookRes.body.st ?? bookRes.body.err_no ?? bookRes.body.errno, d = bookRes.body.data || {};
   const hasSucc = (Array.isArray(d.success_deliver_list) && d.success_deliver_list.length > 0) || (Array.isArray(d.success_fetch_tracking_no_list) && d.success_fetch_tracking_no_list.length > 0);
   if (rawCode !== undefined && rawCode !== null && String(rawCode) !== "0" && !hasSucc) return { bookRes };
-  const verifyRes = await safeFetchJson("/api/order/searchPackageList?appid=1&source=online_send&deliver_type=5&deliver_goods_status=deliver_goods_finish&package_type=0&page=0&pageSize=50&order=desc&order_by=fetch_tracking_no_time&receiver_address=%5B%5D&order_id_or_track_no=" + encodeURIComponent((booking.matchedShopOrderIds || []).join(",")) + "&_bid=ffa_order&aid=4272", { credentials: "include" }, 12000);
+  const verifyRows = [];
+  let verifyRes = null, vTotal = 0, vEffPageSize = 50;
+  for (let vp = 0; vp < 20; vp++) {
+    if (vp > 0) await new Promise((r) => setTimeout(r, 80));
+    const vr = await safeFetchJson("/api/order/searchPackageList?appid=1&source=online_send&deliver_type=5&deliver_goods_status=deliver_goods_finish&package_type=0&page=" + vp + "&pageSize=50&order=desc&order_by=fetch_tracking_no_time&receiver_address=%5B%5D&order_id_or_track_no=" + encodeURIComponent((booking.matchedShopOrderIds || []).join(",")) + "&_bid=ffa_order&aid=4272", { credentials: "include" }, 12000);
+    if (!verifyRes) verifyRes = vr;
+    if (vr.captchaDetected || vr.authRedirected) { verifyRes = vr; break; }
+    if (!vr.ok || !vr.body || typeof vr.body !== "object") break;
+    const rows = Array.isArray(vr.body.data) ? vr.body.data : [];
+    const pt = Number(vr.body.total ?? vr.body.count ?? 0);
+    if (Number.isFinite(pt) && pt > vTotal) vTotal = pt;
+    verifyRows.push(...rows);
+    if (vp === 0 && vTotal > rows.length && rows.length > 0 && rows.length < vEffPageSize) vEffPageSize = rows.length;
+    if (rows.length === 0) break;
+    if (vTotal > 0 && verifyRows.length >= vTotal) break;
+    if (vTotal === 0 && rows.length < vEffPageSize) break;
+  }
+  if (verifyRes?.ok && verifyRes.body && typeof verifyRes.body === "object") {
+    verifyRes = { ...verifyRes, body: { ...verifyRes.body, data: verifyRows, ...(vTotal > 0 ? { total: vTotal } : {}) } };
+  }
   return { bookRes, verifyRes };
 }, { booking: ${JSON.stringify(rpcPhase1.bookingPayload)} });`,
         });

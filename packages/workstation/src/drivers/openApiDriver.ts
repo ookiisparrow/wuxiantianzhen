@@ -169,18 +169,34 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
 
   private async paginatePages<TRes>(
     method: string, baseParams: Record<string, unknown>, abortMsg: string,
-    onPage: (data: TRes) => { count: number; added: number; total?: number },
+    onPage: (data: TRes) => { count: number; added: number; total?: number; hasMore?: boolean },
+    pageOpts?: { pageKey?: string; sizeKey?: string; startPage?: number; pageSize?: number; maxPages?: number },
   ): Promise<{ total?: number; collected: number; truncated: boolean }> {
-    const PAGE_SIZE = 100, MAX_PAGES = 50;
+    const pageKey = pageOpts?.pageKey ?? "page";
+    const sizeKey = pageOpts?.sizeKey ?? "size";
+    const startPage = pageOpts?.startPage ?? 0;
+    const PAGE_SIZE = pageOpts?.pageSize ?? 100;
+    const MAX_PAGES = pageOpts?.maxPages ?? 50;
     let total: number | undefined, collected = 0, truncated = false;
-    for (let page = 0; page < MAX_PAGES; page++) {
+    for (let i = 0; i < MAX_PAGES; i++) {
       if (this.shouldAbortFn?.()) throw new Error(abortMsg);
-      const info = onPage(await this.callChecked<TRes>(method, { ...baseParams, page, size: PAGE_SIZE }));
+      const page = startPage + i;
+      const info = onPage(await this.callChecked<TRes>(method, { ...baseParams, [pageKey]: page, [sizeKey]: PAGE_SIZE }));
       collected += info.added;
       if (typeof info.total === "number" && Number.isFinite(info.total) && (total === undefined || info.total > total)) total = info.total;
-      if (info.count === 0 || info.added === 0) { if (total !== undefined && collected < total) truncated = true; break; }
-      if (total !== undefined ? collected >= total : info.count < PAGE_SIZE) break;
-      if (page === MAX_PAGES - 1 && total !== undefined && collected < total) truncated = true;
+      if (info.count === 0 || info.added === 0) {
+        if ((total !== undefined && collected < total) || info.hasMore === true) truncated = true;
+        break;
+      }
+      if (info.hasMore === false) break;
+      if (total !== undefined) {
+        if (collected >= total) break;
+      } else if (info.hasMore !== true && info.count < PAGE_SIZE) {
+        break;
+      }
+      if (i === MAX_PAGES - 1 && ((total !== undefined && collected < total) || info.hasMore === true || (total === undefined && info.count >= PAGE_SIZE))) {
+        truncated = true;
+      }
     }
     return { total, collected, truncated };
   }
@@ -251,9 +267,51 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
 
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
     if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 对账已中止");
-    const logData = await this.callChecked<{ rows?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> }>("logistics.trackNoRouteDetail", {});
-    const billData = await this.callChecked<{ bills?: Array<{ trackingNo: string; totalCostFen: number; billKey?: string }> }>("order.getSettleBillDetailV3", {});
-    const rows = logData.rows ?? [], bills = billData.bills ?? [];
+    const rows: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> = [];
+    const seenLogKeys = new Set<string>();
+    const logPage = await this.paginatePages<{
+      rows?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }>;
+      total?: number; count?: number; has_more?: boolean;
+    }>(
+      "logistics.trackNoRouteDetail", {}, "紧急急停已触发，OpenAPI 物流对账已中止",
+      (d) => {
+        const batch = Array.isArray(d.rows) ? d.rows : [];
+        let added = 0;
+        for (const r of batch) {
+          const key = `${String(r.externalOrderId ?? "").trim()}|${String(r.trackingNo ?? "").trim()}`;
+          if (key !== "|" && seenLogKeys.has(key)) continue;
+          if (key !== "|") seenLogKeys.add(key);
+          rows.push(r);
+          added++;
+        }
+        return { count: batch.length, added, total: d.total ?? d.count, hasMore: d.has_more };
+      },
+      { pageKey: "page_no", sizeKey: "page_size", startPage: 1 },
+    );
+    if (logPage.truncated) throw new Error(`OpenAPI 物流轨迹分页不完整（已读 ${rows.length} / 总计 ${logPage.total ?? "?"}），按 Fail-Closed 中止`);
+
+    const bills: Array<{ trackingNo: string; totalCostFen: number; billKey?: string }> = [];
+    const seenBillKeys = new Set<string>();
+    const billPage = await this.paginatePages<{
+      bills?: Array<{ trackingNo: string; totalCostFen: number; billKey?: string }>;
+      total?: number; count?: number; has_more?: boolean;
+    }>(
+      "order.getSettleBillDetailV3", {}, "紧急急停已触发，OpenAPI 运费账单对账已中止",
+      (d) => {
+        const batch = Array.isArray(d.bills) ? d.bills : [];
+        let added = 0;
+        for (const b of batch) {
+          const key = b.billKey ? String(b.billKey).trim() : "";
+          if (key && seenBillKeys.has(key)) continue;
+          if (key) seenBillKeys.add(key);
+          bills.push(b);
+          added++;
+        }
+        return { count: batch.length, added, total: d.total ?? d.count, hasMore: d.has_more };
+      },
+      { pageKey: "page_no", sizeKey: "page_size", startPage: 1 },
+    );
+    if (billPage.truncated) throw new Error(`OpenAPI 运费账单分页不完整（已读 ${bills.length} / 总计 ${billPage.total ?? "?"}），按 Fail-Closed 中止`);
     let newlyPickedUp = rows.filter((r) => r.pickedUpAtMs && !r.signedAtMs).length, newlySigned = rows.filter((r) => Boolean(r.signedAtMs)).length;
     let billsReconciled = bills.length, billsNotFound = 0;
     if (this.opts.cloud) {
@@ -281,10 +339,31 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       });
       return { driver: "doudian_openapi", readyForSmsInput: false };
     }
-    const listRes = await this.callChecked<{ addresses?: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }> }>("address.list", {});
+    const addresses: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }> = [];
+    const seenAddrIds = new Set<string>();
+    const addrPage = await this.paginatePages<{
+      addresses?: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }>;
+      total?: number; count?: number; has_more?: boolean;
+    }>(
+      "address.list", {}, "紧急急停已触发，OpenAPI 地址库拉取已中止",
+      (d) => {
+        const batch = Array.isArray(d.addresses) ? d.addresses : [];
+        let added = 0;
+        for (const a of batch) {
+          const id = String(a.id ?? "").trim();
+          if (id && seenAddrIds.has(id)) continue;
+          if (id) seenAddrIds.add(id);
+          addresses.push(a);
+          added++;
+        }
+        return { count: batch.length, added, total: d.total ?? d.count, hasMore: d.has_more };
+      },
+      { pageKey: "page_no", sizeKey: "page_size", startPage: 1 },
+    );
+    if (addrPage.truncated) throw new Error(`OpenAPI 地址库分页不完整（已读 ${addresses.length} / 总计 ${addrPage.total ?? "?"}），按 Fail-Closed 中止`);
     const rawNo = action.weaverNo.trim();
     const cleanNo = rawNo.toUpperCase();
-    const matches = (listRes.addresses ?? []).filter((a) => {
+    const matches = addresses.filter((a) => {
       const userName = String(a.user_name ?? "");
       if (!cleanNo) return false;
       const parsedCode = extractWeaverShortCode(userName);
