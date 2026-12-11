@@ -1956,10 +1956,25 @@ const prepDrawer = await page.evaluate(async ({ inp, loc, canFillDrawer }) => {
     } else {
       const trigger = addrSel.querySelector("[class*='-select-selector']") || addrSel;
       trigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); trigger.click();
-      const findSearch = () => [...document.querySelectorAll("input")].find((el) => isVis(el) && !el.disabled && !el.readOnly && /联系人|联系电话|详细地址|搜索地址/.test(el.getAttribute("placeholder") || ""));
+      const findSearch = () => [...document.querySelectorAll("input")].find((el) => isVis(el) && !el.disabled && !el.readOnly && /联系人|联系电话|详细地址|搜索地址|请输入/.test(el.getAttribute("placeholder") || ""))
+        || (auroraInp && isVis(auroraInp) && !auroraInp.disabled && !auroraInp.readOnly ? auroraInp : null);
       await waitUntil(() => Boolean(findSearch()) || getAddrOpts().length > 0, 1500, 50);
       const searchInp = findSearch();
       if (searchInp) { setNative(searchInp, cleanNo); searchInp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await waitUntil(() => getAddrOpts().some((o) => matchesAddr(norm(o), cleanNo)), 1500, 50); }
+      if (!getAddrOpts().some((o) => matchesAddr(norm(o), cleanNo))) {
+        const firstOpt = getAddrOpts()[0];
+        let scroller = firstOpt ? firstOpt.parentElement : null;
+        while (scroller && scroller !== document.body && scroller.scrollHeight <= scroller.clientHeight + 8) scroller = scroller.parentElement;
+        if (scroller && scroller !== document.body) {
+          for (let step = 0; step < 30; step++) {
+            if (getAddrOpts().some((o) => matchesAddr(norm(o), cleanNo))) break;
+            const prevTop = scroller.scrollTop;
+            scroller.scrollTop = Math.min(scroller.scrollHeight, prevTop + Math.max(160, Math.floor(scroller.clientHeight * 0.8)));
+            await sleepIn(120);
+            if (scroller.scrollTop <= prevTop) break;
+          }
+        }
+      }
       const uniqueMap = new Map();
       for (const h of getAddrOpts().filter((o) => matchesAddr(norm(o), cleanNo))) { const t = norm(h); if (!uniqueMap.has(t)) uniqueMap.set(t, h); }
       matchedOptionsText = [...uniqueMap.keys()]; verifiedUniqueAddressCount = matchedOptionsText.length; duplicateAddressDetected = verifiedUniqueAddressCount > 1;
