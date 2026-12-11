@@ -591,9 +591,10 @@ test("AutopilotEngine sendCloudHeartbeat: sends expected payload, standby on dis
       const before = calls.length;
       assert.equal(await engine.sendCloudHeartbeat(), true);
       assert.equal(calls.length, before + 1);
-      assert.equal(calls[before]!.payload.riskPaused, true);
-      assert.equal(typeof calls[before]!.payload.riskReason, "string");
-      assert.ok(String(calls[before]!.payload.riskReason).length > 0);
+      const riskPayload: Record<string, unknown> = calls[before]!.payload;
+      assert.equal(riskPayload.riskPaused, true);
+      assert.equal(typeof riskPayload.riskReason, "string");
+      assert.ok(String(riskPayload.riskReason).length > 0);
 
       failWithNotFound = true;
       assert.equal(await engine.sendCloudHeartbeat(), false);

@@ -299,7 +299,7 @@ export const routes: RouteMap = {
     };
   }),
   "admin.listDeviceSessions": adminRead(({ ctx, now }) => listSanitizedDeviceSessions(ctx.db, now)),
-  "admin.revokeDeviceSession": auditedAdmin("revokeDeviceSession", async ({ ctx, now }, p) => {
+  "admin.revokeDeviceSession": auditedAdmin<{ revoked: boolean; deviceId?: string; revokedCount?: number; revokedDeviceIds?: string[]; keptDeviceId?: string }>("revokeDeviceSession", async ({ ctx, now }, p) => {
     const revokeAll = optionalBoolean(p.revokeAll, "revokeAll") === true;
     if (revokeAll) {
       const keepDeviceId = optStr(p, "keepDeviceId", 64);
