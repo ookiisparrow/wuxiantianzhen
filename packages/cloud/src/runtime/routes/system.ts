@@ -1,6 +1,7 @@
-import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, formatAlertWebhookRequest, formatCstCompactYmd, isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, resolveEnvStageFromEnv, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
-import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../../kit/alerts.ts";
+import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, formatAlertWebhookRequest, formatCstCompactYmd, isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, parseAlertWebhookResponse, resolveEnvStageFromEnv, type AlertWebhookPayloadInput, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { emitAdminSystemAlert, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../../kit/alerts.ts";
 import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
+import { runBounded } from "../../kit/concurrency.ts";
 import { getTypedConfig, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
@@ -20,6 +21,30 @@ import type { RouteHandler, RouteMap } from "./types.ts";
 const errMsgOf = (r: unknown): string => (r instanceof Error ? r.message : String(r));
 const trimmedStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const cronRoute = (fn: RouteHandler): RouteHandler => async (rc, p) => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
+function isAlertWebhookActive(rawUrl: string): boolean {
+  const cleanUrl = trimmedStr(rawUrl);
+  if (!cleanUrl) return false;
+  if (process.env.WXTZ_SIM_ONLY === "1" && !isLocalhostEndpointUrl(cleanUrl)) return false;
+  return isAllowedExternalEndpointUrl(cleanUrl);
+}
+async function postAlertWebhook(rawUrl: string, input: AlertWebhookPayloadInput): Promise<{ active: boolean; sent: boolean; reason?: string }> {
+  const cleanUrl = trimmedStr(rawUrl);
+  if (!isAlertWebhookActive(cleanUrl)) return { active: false, sent: false };
+  try {
+    const req = formatAlertWebhookRequest(cleanUrl, input);
+    const res = await fetch(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      signal: AbortSignal.timeout(6_000),
+    });
+    const rawText = await res.text().catch(() => "");
+    const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
+    return { active: true, sent: parsed.ok, ...(parsed.reason ? { reason: parsed.reason } : {}) };
+  } catch (err: unknown) {
+    return { active: true, sent: false, reason: errMsgOf(err) };
+  }
+}
 export const routes: RouteMap = {
   "system.health": async ({ ctx }) => ({
     ok: true,
@@ -142,26 +167,75 @@ export const routes: RouteMap = {
         const hbDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
         const hb = (hbDoc?.value && typeof hbDoc.value === "object" && !Array.isArray(hbDoc.value) ? hbDoc.value : hbDoc ?? {}) as Record<string, unknown>;
         const lastHeartbeatAt = typeof hb.lastHeartbeatAt === "number" ? hb.lastHeartbeatAt : undefined;
-        if (!hbDoc || hb.autopilotEnabled !== true || lastHeartbeatAt === undefined) {
+        if (!hbDoc || hb.autopilotEnabled === false || lastHeartbeatAt === undefined) {
           return { checked: true, stale: false, alerted: false };
         }
         const ageMs = Math.max(0, now - lastHeartbeatAt);
         const ageMin = Number((ageMs / 60_000).toFixed(1));
+        const shopId = trimmedStr(hb.shopId) || "D1";
+        const resolveAlertPhone = async (): Promise<string> => {
+          const finCfg = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance");
+          return trimmedStr(readConfigValue<unknown>(finCfg, "reconcileAlertPhone", undefined) ?? readConfigValue<unknown>(finCfg, "taxAlertPhone", undefined) ?? process.env.WXTZ_ALERT_PHONE);
+        };
+        const webhookUrl = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL);
         if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
+          const riskPausedSinceAt = typeof hb.riskPausedSinceAt === "number" ? hb.riskPausedSinceAt : undefined;
+          if (hb.riskPaused === true && riskPausedSinceAt !== undefined && now - riskPausedSinceAt >= 30 * MINUTE_MS) {
+            if (typeof hb.riskPauseAlertedSinceAt === "number" && hb.riskPauseAlertedSinceAt >= riskPausedSinceAt) {
+              return { checked: true, stale: false, ageMin, riskPaused: true, alerted: false, deduped: true };
+            }
+            const pausedMin = Number((Math.max(0, now - riskPausedSinceAt) / 60_000).toFixed(1));
+            const riskReason = trimmedStr(hb.riskReason) || "风控熔断";
+            await emitAdminSystemAlert(ctx.db, {
+              alertId: `alert_ws_risk_pause_${riskPausedSinceAt}`,
+              scene: "workstation_risk_pause_prolonged",
+              nowUtcMs: now,
+              payload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
+            });
+            const alertPhone = await resolveAlertPhone();
+            let smsSent = false;
+            if (alertPhone) {
+              smsSent = await sendDedupAdminUrgentSms(ctx.db, {
+                dedupId: `alert_ws_risk_pause_sms_${riskPausedSinceAt}`,
+                scene: "workstation_risk_pause_prolonged_sms",
+                payload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
+                phone: alertPhone,
+                templateCode: "SMS_WORKSTATION_RISK_PAUSED",
+                smsParams: { shopId, pausedMin: String(pausedMin), riskReason },
+                notifyPort: ctx.ports.notify,
+                nowUtcMs: now,
+              });
+            }
+            const webhookRes = await postAlertWebhook(webhookUrl, {
+              kind: "risk_pause_prolonged",
+              severity: "critical",
+              title: "无限天真 · 工作站长期风控熔断告警",
+              message: `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`,
+              ts: now,
+              shopId,
+            });
+            const hasExternalChannel = Boolean(alertPhone) || webhookRes.active;
+            if (!hasExternalChannel || smsSent || webhookRes.sent) {
+              await mergeSystemConfig(ctx.db, "workstationHeartbeat", { riskPauseAlertedSinceAt: riskPausedSinceAt }, now, undefined, "system_cron");
+            }
+            return { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
+          }
+          if (hb.autopilotEnabled !== true) return { checked: true, stale: false, alerted: false };
           return { checked: true, stale: false, ageMin, alerted: false };
+        }
+        if (hb.autopilotEnabled !== true) {
+          return { checked: true, stale: false, alerted: false };
         }
         if (typeof hb.outageAlertedForHeartbeatAt === "number" && hb.outageAlertedForHeartbeatAt >= lastHeartbeatAt) {
           return { checked: true, stale: true, ageMin, alerted: false, deduped: true };
         }
-        const shopId = trimmedStr(hb.shopId) || "D1";
         await emitAdminSystemAlert(ctx.db, {
           alertId: `alert_ws_offline_${lastHeartbeatAt}`,
           scene: "workstation_heartbeat_stale",
           nowUtcMs: now,
           payload: { shopId, lastHeartbeatAt, ageMin },
         });
-        const finCfg = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance");
-        const alertPhone = trimmedStr(readConfigValue<unknown>(finCfg, "reconcileAlertPhone", undefined) ?? readConfigValue<unknown>(finCfg, "taxAlertPhone", undefined) ?? process.env.WXTZ_ALERT_PHONE);
+        const alertPhone = await resolveAlertPhone();
         let smsSent = false;
         if (alertPhone) {
           smsSent = await sendDedupAdminUrgentSms(ctx.db, {
@@ -175,32 +249,19 @@ export const routes: RouteMap = {
             nowUtcMs: now,
           });
         }
-        let webhookSent = false;
-        const webhookUrl = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL);
-        const simBlocked = process.env.WXTZ_SIM_ONLY === "1" && !isLocalhostEndpointUrl(webhookUrl);
-        if (webhookUrl && !simBlocked && isAllowedExternalEndpointUrl(webhookUrl)) {
-          try {
-            const req = formatAlertWebhookRequest(webhookUrl, {
-              kind: "heartbeat_stale",
-              severity: "critical",
-              title: "无限天真 · 发件工作站失联告警",
-              message: `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`,
-              ts: now,
-              shopId,
-            });
-            const res = await fetch(req.url, {
-              method: req.method,
-              headers: req.headers,
-              body: JSON.stringify(req.body),
-              signal: AbortSignal.timeout(6_000),
-            });
-            webhookSent = res.ok;
-          } catch {
-            webhookSent = false;
-          }
+        const webhookRes = await postAlertWebhook(webhookUrl, {
+          kind: "heartbeat_stale",
+          severity: "critical",
+          title: "无限天真 · 发件工作站失联告警",
+          message: `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`,
+          ts: now,
+          shopId,
+        });
+        const hasExternalChannel = Boolean(alertPhone) || webhookRes.active;
+        if (!hasExternalChannel || smsSent || webhookRes.sent) {
+          await mergeSystemConfig(ctx.db, "workstationHeartbeat", { outageAlertedForHeartbeatAt: lastHeartbeatAt }, now, undefined, "system_cron");
         }
-        await mergeSystemConfig(ctx.db, "workstationHeartbeat", { outageAlertedForHeartbeatAt: lastHeartbeatAt }, now, undefined, "system_cron");
-        return { checked: true, stale: true, ageMin, alerted: true, smsSent, webhookSent };
+        return { checked: true, stale: true, ageMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
       }],
     ] as const;
     const settled = await Promise.allSettled(tasks.map(([, fn]) => fn()));
@@ -212,6 +273,49 @@ export const routes: RouteMap = {
       errors[name] = message; out[name] = { error: message };
       console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action: "cron.fiveMinuteWatchdog", subtask: name, message, ...(res.reason instanceof Error && res.reason.stack ? { stack: res.reason.stack } : {}) }));
     });
+    try {
+      const pendingCritical = await ctx.db.findWhere<AlertTicketDoc>(
+        COLLECTIONS.TICKETS,
+        { status: "open" },
+        (t) => t.alertSeverity === "critical" && !t.pushedAt,
+      );
+      if (pendingCritical.length === 0) {
+        out.criticalTicketAlerts = { scanned: 0, pushed: 0, failed: 0 };
+      } else {
+        const webhookUrl = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL);
+        if (!isAlertWebhookActive(webhookUrl)) {
+          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed: 0, failed: 0, skippedNoWebhook: true };
+        } else {
+          let pushed = 0, failed = 0;
+          await runBounded(pendingCritical, 6, async (tkt) => {
+            const res = await postAlertWebhook(webhookUrl, {
+              kind: "critical_ticket",
+              severity: "critical",
+              title: `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`,
+              message: tkt.content,
+              ts: now,
+            });
+            if (res.sent) {
+              await ctx.db.atomicUpdate<AlertTicketDoc>(
+                COLLECTIONS.TICKETS,
+                tkt._id,
+                (cur) => cur.status === "open" && !cur.pushedAt,
+                (cur) => ({ ...cur, pushedAt: now, updatedAt: now }),
+              );
+              pushed++;
+            } else {
+              failed++;
+            }
+          });
+          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed, failed };
+        }
+      }
+    } catch (err: unknown) {
+      const message = errMsgOf(err);
+      errors.criticalTicketAlerts = message;
+      out.criticalTicketAlerts = { error: message };
+      console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action: "cron.fiveMinuteWatchdog", subtask: "criticalTicketAlerts", message, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
+    }
     if (Object.keys(errors).length > 0) out.errors = errors;
     return out;
   }),

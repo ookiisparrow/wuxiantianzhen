@@ -10,14 +10,18 @@ export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; 
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
+export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number };
+
 export async function ensureIdempotentAlertTicket(
   db: DbAdapter,
-  p: { _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number },
+  p: { _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number; alertSeverity?: "warn" | "critical" },
 ): Promise<boolean> {
-  if (await db.get<TicketDoc>(COLLECTIONS.TICKETS, p._id)) return false;
-  return (await db.insert<TicketDoc>(COLLECTIONS.TICKETS, {
+  if (await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, p._id)) return false;
+  return (await db.insert<AlertTicketDoc>(COLLECTIONS.TICKETS, {
     _id: p._id, userId: p.userId, role: p.role, type: p.type, relatedId: p.relatedId,
-    content: p.content, photoFileIds: [], status: "open", version: 1, createdAt: p.nowUtcMs, updatedAt: p.nowUtcMs,
+    content: p.content, photoFileIds: [], status: "open",
+    ...(p.alertSeverity ? { alertSeverity: p.alertSeverity } : {}),
+    version: 1, createdAt: p.nowUtcMs, updatedAt: p.nowUtcMs,
   })).inserted;
 }
 export async function sendDedupAdminUrgentSms(

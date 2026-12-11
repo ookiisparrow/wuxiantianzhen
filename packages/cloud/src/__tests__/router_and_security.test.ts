@@ -304,7 +304,7 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
   assert.ok(observed.some((x) => x.openid === "oid_als_a" && x.unionid === "uid_als_a") && observed.some((x) => x.openid === "oid_als_b" && x.unionid === "uid_als_b"));
   const prodDb = new InMemoryDb();
   let wxCtx: { OPENID?: string; APPID?: string; TRIGGER_SRC?: string } = { OPENID: "oid_prod_attacker", APPID: "wx_weaver_prod" };
-  const prodHandler = createCloudMainHandler({ wxCloud: makeMockWxCloud(prodDb, () => wxCtx), sdkFlavor: "tcb", appByAppId: { wx_weaver_prod: "mp-weaver" }, env: { NODE_ENV: "production", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET } });
+  const prodHandler = createCloudMainHandler({ wxCloud: makeMockWxCloud(prodDb, () => wxCtx, { database: () => makeTcbDatabaseFromMemory(prodDb) as any }), sdkFlavor: "tcb", appByAppId: { wx_weaver_prod: "mp-weaver" }, env: { NODE_ENV: "production", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET } });
   const failLogin = await prodHandler({ action: "auth.login", payload: { phoneCode: "wx_phone_13800138000" } });
   assert.equal(failLogin.ok, false);
   if (!failLogin.ok) assert.equal(failLogin.code, ERROR_CODES.FORBIDDEN);

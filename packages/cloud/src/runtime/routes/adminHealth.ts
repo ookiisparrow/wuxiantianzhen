@@ -1,5 +1,5 @@
-import { redactSensitiveText, resolveEnvStageFromEnv } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, getTypedConfig, mergeSystemConfig } from "../../kit/config.ts";
+import { COLLECTIONS, redactSensitiveText, resolveEnvStageFromEnv, type OrderPackageDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { DEFAULT_SETTINGS_VALUES, getTypedConfig, mergeSystemConfig, readConfigValue } from "../../kit/config.ts";
 import { optionalBoundedInt, optionalString, requireString } from "../../kit/parse.ts";
 import { listOpenDeadLetters, resolveDeadLetter, runSystemHealthCheck } from "../../kit/resilience.ts";
 import * as governance from "../../services/governance.ts";
@@ -27,6 +27,15 @@ export const adminHealthRoutes: RouteMap = {
     const riskPaused = p.riskPaused === true;
     const riskReason = typeof p.riskReason === "string" ? redactSensitiveText(p.riskReason).trim().slice(0, 300) : "";
     const hasAlertWebhook = p.hasAlertWebhook === true;
+    const [prevHbDoc, pendingCancelPkgs] = await Promise.all([
+      ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: "cancel_pickup_pending" }),
+    ]);
+    const prevRiskPaused = readConfigValue<boolean>(prevHbDoc, "riskPaused", false);
+    const prevRiskPausedSinceAt = readConfigValue<unknown>(prevHbDoc, "riskPausedSinceAt", undefined);
+    const riskPausedSinceAt = riskPaused
+      ? (prevRiskPaused && typeof prevRiskPausedSinceAt === "number" ? prevRiskPausedSinceAt : now)
+      : null;
     await mergeSystemConfig(
       ctx.db,
       "workstationHeartbeat",
@@ -36,6 +45,8 @@ export const adminHealthRoutes: RouteMap = {
         autopilotEnabled,
         running,
         riskPaused,
+        riskPausedSinceAt,
+        ...(!riskPaused ? { riskPauseAlertedSinceAt: null } : {}),
         riskReason,
         hasAlertWebhook,
         lastHeartbeatAt: now,
@@ -45,7 +56,7 @@ export const adminHealthRoutes: RouteMap = {
       undefined,
       "workstation",
     );
-    return { ok: true, shopId, lastHeartbeatAt: now };
+    return { ok: true, shopId, lastHeartbeatAt: now, pendingCancelPickupCount: pendingCancelPkgs.length };
   },
   "admin.listDeadLetters": async ({ ctx, now }, p) => {
     await requireAdminSession(ctx, now);

@@ -176,3 +176,74 @@ export function formatAlertWebhookRequest(rawUrl: string, input: AlertWebhookPay
     redactedMessage,
   };
 }
+
+function readReasonText(data: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const val = data[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return undefined;
+}
+
+export function parseAlertWebhookResponse(
+  url: string,
+  status: number,
+  rawText: string,
+): { ok: boolean; reason?: string } {
+  if (!Number.isFinite(status) || status < 200 || status >= 300) {
+    return { ok: false, reason: `HTTP ${status}` };
+  }
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) return { ok: true };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: true };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: true };
+  const data = parsed as Record<string, unknown>;
+  const provider = detectAlertWebhookProvider(url);
+
+  if (provider === "dingtalk" || provider === "wecom") {
+    if (data.errcode !== undefined && Number(data.errcode) !== 0) {
+      const detail = readReasonText(data, ["errmsg", "message", "msg"]);
+      return { ok: false, reason: `${provider} errcode=${String(data.errcode)}${detail ? `: ${detail}` : ""}` };
+    }
+    return { ok: true };
+  }
+  if (provider === "feishu") {
+    if (data.code !== undefined && Number(data.code) !== 0) {
+      const detail = readReasonText(data, ["msg", "message"]);
+      return { ok: false, reason: `feishu code=${String(data.code)}${detail ? `: ${detail}` : ""}` };
+    }
+    if (data.StatusCode !== undefined && Number(data.StatusCode) !== 0) {
+      const detail = readReasonText(data, ["StatusMessage", "msg", "message"]);
+      return { ok: false, reason: `feishu StatusCode=${String(data.StatusCode)}${detail ? `: ${detail}` : ""}` };
+    }
+    return { ok: true };
+  }
+  if (provider === "bark") {
+    if (data.code !== undefined && Number(data.code) !== 200) {
+      const detail = readReasonText(data, ["message", "msg"]);
+      return { ok: false, reason: `bark code=${String(data.code)}${detail ? `: ${detail}` : ""}` };
+    }
+    return { ok: true };
+  }
+  if (data.ok === false) {
+    const detail = readReasonText(data, ["reason", "error", "message", "msg", "errmsg"]);
+    return { ok: false, reason: detail ? `webhook ok=false: ${detail}` : "webhook ok=false" };
+  }
+  if (data.errcode !== undefined && data.errcode !== null && data.errcode !== "" && Number(data.errcode) !== 0) {
+    const detail = readReasonText(data, ["errmsg", "message", "msg", "error"]);
+    return { ok: false, reason: `webhook errcode=${String(data.errcode)}${detail ? `: ${detail}` : ""}` };
+  }
+  if (data.code !== undefined && data.code !== null && data.code !== "") {
+    const num = Number(data.code);
+    if (num !== 0 && num !== 200) {
+      const detail = readReasonText(data, ["message", "msg", "errmsg", "error"]);
+      return { ok: false, reason: `webhook code=${String(data.code)}${detail ? `: ${detail}` : ""}` };
+    }
+  }
+  return { ok: true };
+}

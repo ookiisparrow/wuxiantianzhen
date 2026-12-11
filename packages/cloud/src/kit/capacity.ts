@@ -1,5 +1,5 @@
 import {
-  COLLECTIONS, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, allocateUnassignedBacklogToWeavers, buildHorizonDateSet, computeSafeLiveStockPlan, computeTaxBrakeSafeStock, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, type CapacityWeaverInput, type OrderPackageDoc, type ProductDoc, type StyleDoc, type StyleEnrollmentDoc,
   type TaxBrakeStockResult, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -74,18 +74,30 @@ export async function computeLiveSafeStockSnapshot(
   const eligibleStockIds = new Set(liveWeavers.filter((w) => !(w.restDays ?? []).includes(todayYmd)).map((w) => w._id));
   const { byWeaver } = indexCertifiedEnrollments(enrollments);
   const { backlogByWeaver, stalledWeavers } = summarizeWeaverBacklog(activePkgs);
-  const unassignedMin = unassignedBacklogPkgs.filter((p) => !opts.shopFilter || !p.doudianShopId || p.doudianShopId === opts.shopFilter).reduce((a, p) => a + p.totalMin, 0);
-  const perWeaverShare = unassignedMin > 0 && liveWeavers.length > 0 ? Math.ceil(unassignedMin / liveWeavers.length) : 0;
+  const styleMap = new Map(styles.map((st) => [st._id, st]));
+  const sharedCapOpts = {
+    nowUtcMs: opts.nowUtcMs,
+    horizonDays: opts.horizonDays,
+    precomputedHorizonDates: buildHorizonDateSet(opts.nowUtcMs, opts.horizonDays),
+  };
+  const unassignedDemands = unassignedBacklogPkgs
+    .filter((p) => !p.isReadyStockReuse && p.totalMin > 0 && (!opts.shopFilter || !p.doudianShopId || p.doudianShopId === opts.shopFilter))
+    .map((p) => {
+      const reqSkus = [...new Set(p.itemsSnapshot.map((it) => it.skuCode).filter((sku) => styleMap.get(sku)?.requiresEnrollment))];
+      return { totalMin: p.totalMin, ...(reqSkus.length > 0 ? { requiredEnrollmentSkus: reqSkus } : {}) };
+    });
+  const baseWeaverInputs = liveWeavers.map((w) => toCapacityWeaverInput(w, backlogByWeaver.get(w._id) ?? 0, stalledWeavers.has(w._id), byWeaver.get(w._id) ?? []));
+  const adjustedWeaverInputs = allocateUnassignedBacklogToWeavers(baseWeaverInputs, unassignedDemands, sharedCapOpts);
   const stockBySku = new Map<string, number>();
   for (const s of stocks) if (eligibleStockIds.has(s.weaverId)) stockBySku.set(s.skuCode, (stockBySku.get(s.skuCode) ?? 0) + s.availableQty);
   const basePlan = computeSafeLiveStockPlan(
-    liveWeavers.map((w) => toCapacityWeaverInput(w, (backlogByWeaver.get(w._id) ?? 0) + perWeaverShare, stalledWeavers.has(w._id), byWeaver.get(w._id) ?? [])),
+    adjustedWeaverInputs,
     styles.map((st) => ({
       style: { skuCode: st._id, standardMin: st.standardMin, requiresEnrollment: st.requiresEnrollment },
       shareWeight: opts.shareWeights?.[st._id] ?? Math.floor(100 / Math.max(1, styles.length)),
       availableReadyStock: stockBySku.get(st._id) ?? 0,
     })),
-    { nowUtcMs: opts.nowUtcMs, horizonDays: opts.horizonDays },
+    sharedCapOpts,
   );
   return { basePlan, finCfg };
 }

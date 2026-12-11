@@ -109,3 +109,61 @@ export function computeSafeLiveStockPlan(
   }
   return result;
 }
+export interface UnassignedBacklogDemand {
+  totalMin: number;
+  requiredEnrollmentSkus?: readonly string[];
+}
+export function allocateUnassignedBacklogToWeavers(
+  weavers: readonly CapacityWeaverInput[],
+  demands: readonly UnassignedBacklogDemand[],
+  opts: CapacityOptions,
+): CapacityWeaverInput[] {
+  if (weavers.length === 0 || demands.length === 0) return [...weavers];
+  const days = normalizeHorizonDays(opts.horizonDays);
+  const sharedOpts: CapacityOptions = { ...opts, horizonDays: days, precomputedHorizonDates: opts.precomputedHorizonDates ?? buildHorizonDateSet(opts.nowUtcMs, days) };
+  const slots = weavers.map((w) => {
+    const certSet = w.certifiedStyleCodes instanceof Set
+      ? w.certifiedStyleCodes
+      : Array.isArray(w.certifiedStyleCodes)
+        ? new Set(w.certifiedStyleCodes)
+        : null;
+    return {
+      input: w,
+      certSet,
+      freeMin: computeWeaverFreeMin(w, sharedOpts),
+      extraBacklog: 0,
+    };
+  });
+  const ordered = demands
+    .filter((d) => Number.isFinite(d.totalMin) && d.totalMin > 0)
+    .map((d) => ({
+      totalMin: Math.ceil(d.totalMin),
+      reqSkus: d.requiredEnrollmentSkus?.filter(Boolean) ?? [],
+    }))
+    .sort((a, b) => (b.reqSkus.length > 0 ? 1 : 0) - (a.reqSkus.length > 0 ? 1 : 0) || b.totalMin - a.totalMin);
+
+  for (const item of ordered) {
+    let remaining = item.totalMin;
+    while (remaining > 0) {
+      let bestIdx = -1;
+      let bestFree = 0;
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i]!;
+        if (s.freeMin <= 0) continue;
+        if (item.reqSkus.length > 0 && (!s.certSet || item.reqSkus.some((sku) => !s.certSet!.has(sku)))) continue;
+        if (s.freeMin > bestFree) {
+          bestFree = s.freeMin;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      const chosen = slots[bestIdx]!;
+      const take = Math.min(chosen.freeMin, remaining);
+      chosen.freeMin -= take;
+      chosen.extraBacklog += take;
+      remaining -= take;
+    }
+  }
+
+  return slots.map((s) => (s.extraBacklog > 0 ? { ...s.input, backlogMin: s.input.backlogMin + s.extraBacklog } : s.input));
+}

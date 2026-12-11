@@ -223,7 +223,7 @@ test("F-08: dispatchPoolTick atomically reserves ready stock on offer, releases 
   assert.equal(stk2?.availableQty, 1); assert.equal(stk2?.reservedQty, 0);
   await db.put(COLLECTIONS.WEAVER_STOCK, mkStock(w._id, "TZ-SASA-01", { availableQty: 0, reservedQty: 1, reservations: [{ orderId: "ord_f08_mh", qty: 1, expireAt: T0 + 15 * MINUTE_MS, paid: true, packageId: "pkg_f08_mh" }] }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_f08_mh", { orderIds: ["ord_f08_mh"], status: "waiting_dispatch", attemptCount: 5, dispatchableAt: T0 }));
-  assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 + 2000, maxDispatchAttempts: 5 })).movedToManualHold, 1);
+  assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 + 2000, maxDispatchAttempts: 5 })).movedToManualHold, 2);
   const stk3 = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, weaverStockId(w._id, "TZ-SASA-01"));
   assert.equal(stk3?.availableQty, 1); assert.equal(stk3?.reservedQty, 0);
 });

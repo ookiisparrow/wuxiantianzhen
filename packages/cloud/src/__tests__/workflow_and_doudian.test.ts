@@ -379,6 +379,9 @@ test("Doudian plugin: 31-province avoid-4 short codes, sync gate, Lock 1, collis
   const sched = await h2.admin("admin.importDouyinLogistics", { rows: [{ externalOrderId: "6931000000000000101", trackingNo: "JT2221925614293", carrierCode: "jtexpress" }] }, h2.now + 1000);
   assert.equal(sched.pickupScheduledUpdated, 1); assert.equal(sched.shippedUpdated, 0);
   assert.equal((await h2.weaverErr("oid_w_gate", "weaver.reportTrackingNo", { packageId: pkg101._id, trackingNo: "JT_WRONG_999" }, h2.now + 1050)).code, ERROR_CODES.VALIDATION_ERROR);
+  assert.equal((await h2.weaverErr("oid_w_gate", "weaver.reportTrackingNo", { packageId: pkg102._id, trackingNo: "770359917742954", carrierCode: "shentong" }, h2.now + 1055)).code, ERROR_CODES.INVALID_STATE_TRANSITION);
+  const sched2 = await h2.admin("admin.importDouyinLogistics", { rows: [{ externalOrderId: "6931000000000000102", trackingNo: "770359917742954", carrierCode: "shentong" }] }, h2.now + 1058);
+  assert.equal(sched2.pickupScheduledUpdated, 1);
   assert.equal((await h2.weaver("oid_w_gate", "weaver.reportTrackingNo", { packageId: pkg102._id, trackingNo: "770359917742954", carrierCode: "shentong" }, h2.now + 1060)).shipment.status, "pickup_scheduled");
   const tPick = h2.now + 2 * HOUR_MS;
   const pick = await h2.admin("admin.importDouyinLogistics", { rows: [{ externalOrderId: "6931000000000000101", trackingNo: "JT2221925614293", carrierCode: "jtexpress", pickedUpAtMs: tPick, anomalyTypes: ["即将发运超时"] }, { externalOrderId: "6931000000000000101", trackingNo: "JT2221925614293", carrierCode: "jtexpress", pickedUpAtMs: tPick, anomalyTypes: ["即将揽收超时"] }, { externalOrderId: "6931000000000000102", trackingNo: "770359917742954", carrierCode: "shentong", pickedUpAtMs: tPick }] }, tPick);

@@ -5,7 +5,7 @@ import {
   type ReviewDecisionDoc, type ReviewerAccountDoc, type ReviewVerdict, type ShipmentDoc, type StyleDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
-import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { runBounded, runBoundedSettled } from "../kit/concurrency.ts";
 import { hashReviewerPassword, sanitizeReviewerForClient, verifyReviewerPasswordAsync, type ClientSafeReviewerDoc } from "../kit/crypto.ts";
 import { findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
@@ -135,6 +135,16 @@ export async function submitFinishedWork(
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "photo_review", { queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }, now, "包裹状态已变更，请勿重复提交审核");
     await tx.insert(COLLECTIONS.PHOTO_REVIEWS, { ...baseReview, _id: revId, duplicateFlag, requiredVotes: 1, slaDeadlineAt: now + slaH * HOUR_MS, status: duplicateFlag ? "needs_admin" : "pending" });
   });
+  if (duplicateFlag) {
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_qc_dup_${revId}`, userId: params.weaverId, role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
+      content: `包裹 ${pkg._id} 成品照触发重复图哈希拦截（审照单 ${revId}），已直转管理员仲裁（needs_admin），请尽快核实`,
+    });
+    await emitAdminSystemAlert(db, {
+      alertId: `alert_qc_dup_${revId}`, scene: "photo_review_duplicate_flagged", nowUtcMs: now,
+      payload: { reviewId: revId, packageId: pkg._id, weaverId: params.weaverId },
+    });
+  }
   await compactWeaverQueue(db, params.weaverId, now);
   return { nextStatus: "photo_review", reviewId: revId, duplicateFlagged: duplicateFlag };
 }
@@ -188,7 +198,8 @@ async function dispatchReviewOutcomeTx(tx: DbAdapter, rev: PhotoReviewDoc, appro
   if (rev.scene === "shipment_qc") {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rev.targetId);
     if (!pkg || pkg.status !== "photo_review") return undefined;
-    const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : { queueSeq: 0, stallPromptedAt: undefined, lastProgressAt: now }, now);
+    const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
+    const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now);
     return tr.moved && !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined;
   }
   if (rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial") await applyFunnelReviewOutcomeTx(tx, rev, { approved, rejectReason, now });
@@ -237,7 +248,17 @@ export async function sweepPhotoReviewSla(db: DbAdapter, nowUtcMs: number = Date
     const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;
     if (targetPkg && (targetPkg.status === "cancelled_full" || targetPkg.status === "cancelled_made")) {
       if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "rejected", { finalDecisionBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", decidedAt: nowUtcMs }, nowUtcMs)).moved) autoClosedCancelled++;
-    } else if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "needs_admin", undefined, nowUtcMs)).moved) escalatedToAdmin++;
+    } else if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "needs_admin", undefined, nowUtcMs)).moved) {
+      escalatedToAdmin++;
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical",
+        content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已升级管理员仲裁（needs_admin），请尽快处理`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs,
+        payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId },
+      });
+    }
   });
   return { autoApproved: 0, escalatedToAdmin, autoClosedCancelled };
 }
@@ -625,8 +646,23 @@ export async function weaverReportTrackingNo(db: DbAdapter, params: { packageId:
     if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许上报面单号`);
     const sId = shipmentId(pkg._id);
     let ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
+    if (pkg.channel === "douyin_online" || ship?.fulfillMode === "douyin_online") {
+      if (!ship || ship.status === "ready_to_ship" || (ship.status === "pickup_scheduled" && !ship.trackingNo)) {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "系统尚未完成抖店叫快递下单，请等待运单回传后再核对");
+      }
+      if (ship.status !== "pickup_scheduled") {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
+      }
+      if (ship.trackingNo !== cleanTrack) {
+        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`);
+      }
+      return {
+        shipment: await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, ship, { carrierCode: cleanCarrier ?? ship.carrierCode, labelVerifiedAt: now }, now, "面单核验写入冲突，请重试"),
+        labelVerifiedAt: now,
+      };
+    }
     if (!ship) {
-      const fresh: ShipmentDoc = { _id: sId, packageId: pkg._id, fulfillMode: pkg.channel === "douyin_online" ? "douyin_online" : "kuaidi100_pickup", trackingNo: cleanTrack, carrierCode: cleanCarrier, labelVerifiedAt: now, pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: now };
+      const fresh: ShipmentDoc = { _id: sId, packageId: pkg._id, fulfillMode: "kuaidi100_pickup", trackingNo: cleanTrack, carrierCode: cleanCarrier, labelVerifiedAt: now, pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: now };
       if ((await tx.insert(COLLECTIONS.SHIPMENTS, fresh)).inserted) return { shipment: fresh, labelVerifiedAt: now };
       ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
       if (!ship) throw new AppError(ERROR_CODES.CAS_CONFLICT, "面单号写入冲突，请重试");

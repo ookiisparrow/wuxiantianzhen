@@ -16,7 +16,7 @@ import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
-import { cancelPackageShipmentAndStickerTx, escapeCsvCell } from "../kit/orderLifecycle.ts";
+import { cancelPackageShipmentAndStickerTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalNonNegativeInt, optionalString, optionalStringArray, requireArray, requireBoundedInt, requireEnum,
   requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString
@@ -433,6 +433,7 @@ export async function reassignManualHoldPackage(
   const [pkg, targetWeaver] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), params.targetWeaverId ? db.get<UserDoc>(COLLECTIONS.USERS, params.targetWeaverId) : Promise.resolve(null)]);
   if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
   if (pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 manual_hold 状态包裹可执行异常改派（当前：${pkg.status}）`);
+  if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
   if (params.targetWeaverId) {
     if (!targetWeaver || targetWeaver.funnelStage !== "approved") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "目标织女不存在或尚未通过准入转正");
     assertNotSelfOrder(pkg.buyerUserId, targetWeaver._id);
@@ -456,8 +457,11 @@ export async function reassignManualHoldPackage(
   const hasFinishedPhysicalItem = Boolean(pkg.assignedWeaverId && (pkg.isReadyStockReuse || pkg.bagQrCode || existingShip || approvedQcReviews.length > 0));
   let cancelledPickupTaskId: string | undefined, cancelledPickupOrderId: string | undefined;
   const txResult = await db.transaction(async (tx): Promise<{ package: OrderPackageDoc; offer?: DispatchOfferDoc }> => {
-    const resetPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "waiting_dispatch", {
-      ...(!targetWeaver ? { lastManualResetAttempt: pkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, dispatchableAt: now,
+    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!freshPkg || freshPkg.status !== "manual_hold") throw new AppError(ERROR_CODES.CAS_CONFLICT, "订单包状态并发冲突");
+    if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
+    const resetPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", {
+      ...(!targetWeaver ? { lastManualResetAttempt: freshPkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, dispatchableAt: now,
     }, now, "订单包状态并发冲突");
     const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);
     cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;

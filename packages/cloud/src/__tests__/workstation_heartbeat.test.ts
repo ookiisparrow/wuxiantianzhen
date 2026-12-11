@@ -49,7 +49,7 @@ test("admin.workstationHeartbeat requires admin JWT and persists heartbeat state
     riskReason: "命中滑块验证",
     hasAlertWebhook: true,
   }, h.now + 1000);
-  assert.deepEqual(res1, { ok: true, shopId: "D2", lastHeartbeatAt: h.now + 1000 });
+  assert.deepEqual(res1, { ok: true, shopId: "D2", lastHeartbeatAt: h.now + 1000, pendingCancelPickupCount: 0 });
 
   const doc1 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.ok(doc1);
@@ -64,7 +64,7 @@ test("admin.workstationHeartbeat requires admin JWT and persists heartbeat state
   assert.equal(doc1.value?.lastHeartbeatAt, h.now + 1000);
 
   const res2 = await h.admin<{ ok: boolean; shopId: string; lastHeartbeatAt: number }>("admin.workstationHeartbeat", {}, h.now + 2000);
-  assert.deepEqual(res2, { ok: true, shopId: "D1", lastHeartbeatAt: h.now + 2000 });
+  assert.deepEqual(res2, { ok: true, shopId: "D1", lastHeartbeatAt: h.now + 2000, pendingCancelPickupCount: 0 });
   const doc2 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   assert.equal(doc2?.value?.shopId, "D1");
   assert.equal(doc2?.value?.phase, "idle");
@@ -88,7 +88,7 @@ test("admin.workstationHeartbeat defensively redacts PII/JWT and truncates >300-
     riskPaused: true,
     riskReason: rawRiskReason,
   }, h.now + 1000);
-  assert.deepEqual(res, { ok: true, shopId: "D1", lastHeartbeatAt: h.now + 1000 });
+  assert.deepEqual(res, { ok: true, shopId: "D1", lastHeartbeatAt: h.now + 1000, pendingCancelPickupCount: 0 });
 
   const doc = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
   const storedReason = String(doc?.value?.riskReason ?? "");
