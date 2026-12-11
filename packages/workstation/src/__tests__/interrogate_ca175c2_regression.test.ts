@@ -7,7 +7,8 @@ import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalT
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
-import { assertLiveDoudianWriteAllowed, DEFAULT_OUTBOUND_RATE_BUDGET, isLoopbackHttpUrl, redactSensitiveText, RiskForensicsStore, sanitizeDoudianUrlPath } from "../ego/riskForensics.ts";
+import { assertLiveDoudianWriteAllowed, DEFAULT_OUTBOUND_RATE_BUDGET, DoudianOutboundLimiter, isLoopbackHttpUrl, OUTBOUND_RATE_WINDOW_GUARD_MS, redactSensitiveText, RiskForensicsStore, sanitizeDoudianUrlPath } from "../ego/riskForensics.ts";
+import { buildInPageRiskFetchSnippet } from "../ego/riskGuard.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
 import { createFakeEgoBin, makeDeltaProbe, makeDraftSpec, makeMockAdapter, makeTransport, withTempDir, withWorkstationServer } from "./_helpers.ts";
 
@@ -341,3 +342,53 @@ test("P2-7 & P2-8: Loopback variants are blocked by write firewall and malformed
     assert.equal(listed[0]?.incidentId, good.incidentId);
   });
 });
+
+test("Rate-limiter guard band keeps Node and in-page bursts strictly outside inclusive 10s boundaries", async () => {
+  assert.equal(OUTBOUND_RATE_WINDOW_GUARD_MS, 350);
+
+  const t0 = 1_770_000_000_000;
+  let clock = t0;
+  const nodeLimiter = new DoudianOutboundLimiter(
+    { maxPer10s: 2, maxPer60s: 10, maxHeavyGoodsPer60s: 5 },
+    { nowFn: () => clock, sleepFn: async (ms: number) => { clock += ms; } },
+  );
+  const first = await nodeLimiter.acquire("/api/order/searchlist");
+  const second = await nodeLimiter.acquire("/api/order/searchlist");
+  assert.equal(first.waitedMs, 0);
+  assert.equal(second.waitedMs, 0);
+  assert.equal(nodeLimiter.checkDelayMs("/api/order/searchlist", t0 + 10_000), OUTBOUND_RATE_WINDOW_GUARD_MS + 1);
+  assert.equal(nodeLimiter.checkDelayMs("/api/order/searchlist", t0 + 10_000 + OUTBOUND_RATE_WINDOW_GUARD_MS), 1);
+
+  const third = await nodeLimiter.acquire("/api/order/searchlist");
+  assert.equal(third.waitedMs, 10_000 + OUTBOUND_RATE_WINDOW_GUARD_MS + 1);
+  assert.ok(third.tokenTs! - first.tokenTs! > 10_000 + OUTBOUND_RATE_WINDOW_GUARD_MS);
+
+  const single = new DoudianOutboundLimiter({ maxPer10s: 2, maxPer60s: 1, maxHeavyGoodsPer60s: 1 }, { nowFn: () => t0 });
+  await single.acquire("/api/order/searchlist");
+  assert.equal(single.exportState(t0 + 60_000 + OUTBOUND_RATE_WINDOW_GUARD_MS).timestamps.length, 1, "60s blocking entry retained across guard band");
+  assert.equal(single.checkDelayMs("/api/order/searchlist", t0 + 60_000 + OUTBOUND_RATE_WINDOW_GUARD_MS), 1);
+  assert.equal(single.getWindowCounts(t0 + 60_000).reqLast60s, 0, "getWindowCounts keeps exact 60s metric");
+
+  const snippet = buildInPageRiskFetchSnippet({ maxPer10s: 2, maxPer60s: 10, maxHeavyGoodsPer60s: 5 });
+  assert.match(snippet, new RegExp(`const WXTZ_RATE_CFG = \\{[^}]*\\};\\nconst WXTZ_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};`));
+
+  let pageClock = t0;
+  const pageWin: Record<string, unknown> = { location: { href: "https://fxg.jinritemai.com/ffa/morder/order/list", origin: "https://fxg.jinritemai.com" } };
+  const fakeDate = Object.assign(function (...args: unknown[]) { return new Date(...(args as [])); }, { now: () => pageClock });
+  const pageCtx = vm.createContext({
+    window: pageWin,
+    document: { querySelectorAll: () => [] },
+    location: pageWin.location,
+    localStorage: { getItem: () => null, setItem() {} },
+    HTMLElement: class {},
+    Date: fakeDate,
+    URL,
+    setTimeout: (fn: () => void, ms = 0) => { pageClock += Math.max(0, ms); fn(); return 0; },
+    clearTimeout() {},
+  });
+  const recorded = await vm.runInContext(`(async () => {\n${snippet}\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nreturn window.__wxtzRateLimiter.timestamps.slice();\n})()`, pageCtx) as number[];
+  assert.equal(recorded.length, 3);
+  assert.equal(recorded[2]! - recorded[0]!, 10_000 + OUTBOUND_RATE_WINDOW_GUARD_MS + 1);
+  assert.ok(maxInSlidingWindow(recorded, 10_000 + 1) <= 2, "in-page bursts stay strictly outside inclusive 10s window");
+});
+

@@ -9,6 +9,7 @@ export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "
 export interface OutboundRateBudgetConfig {
   maxPer10s: number; maxPer60s: number; maxHeavyGoodsPer60s: number; heavyPathPrefixes?: readonly string[];
 }
+export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,
   heavyPathPrefixes: ["/product/tproduct/previewOnline", "/product/tproduct/updateStock", "/product/tproduct/create"],
@@ -46,7 +47,7 @@ export const SENSITIVE_QUERY_KEYS = new Set([
   "passport_csrf_token", "x-secsdk-csrf-token",
 ]);
 
-const SENSITIVE_CONFIG_KEY_RE = /token|secret|password|passcode|cookie|authorization|apikey|api_key|session_?id|sid_tt|signature|csrf/i;
+const SENSITIVE_CONFIG_KEY_RE = /token|secret|password|passcode|cookie|authorization|apikey|api_key|session_?id|sid_tt|signature|csrf|webhook/i;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
 const MOBILE_RE = /(?<!\d)((?:\+?86[\s-]?)?)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g;
@@ -177,8 +178,9 @@ export class DoudianOutboundLimiter {
     if (isHeavyGoodsDoudianPath(rawPath, this.heavyPathPrefixes)) windows.push([this.heavyTimestamps, 60_000, this.maxHeavyGoodsPer60s]);
     let delay = 0;
     for (const [list, winMs, maxCount] of windows) {
-      const active = list.filter((t) => t > nowMs - winMs && t <= nowMs);
-      if (active.length >= maxCount) delay = Math.max(delay, Math.max(1, active[active.length - maxCount]! + winMs - nowMs));
+      const effWinMs = winMs + OUTBOUND_RATE_WINDOW_GUARD_MS;
+      const active = list.filter((t) => t >= nowMs - effWinMs && t <= nowMs);
+      if (active.length >= maxCount) delay = Math.max(delay, Math.max(1, active[active.length - maxCount]! + effWinMs - nowMs + 1));
     }
     return delay;
   }
@@ -241,9 +243,9 @@ export class DoudianOutboundLimiter {
   }
 
   private prune(nowMs: number): void {
-    const cutoff = nowMs - 60_000;
-    if (this.timestamps.length > 0) this.timestamps = this.timestamps.filter((t) => t > cutoff);
-    if (this.heavyTimestamps.length > 0) this.heavyTimestamps = this.heavyTimestamps.filter((t) => t > cutoff);
+    const cutoff = nowMs - (60_000 + OUTBOUND_RATE_WINDOW_GUARD_MS);
+    if (this.timestamps.length > 0) this.timestamps = this.timestamps.filter((t) => t >= cutoff);
+    if (this.heavyTimestamps.length > 0) this.heavyTimestamps = this.heavyTimestamps.filter((t) => t >= cutoff);
   }
 }
 

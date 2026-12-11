@@ -1,5 +1,5 @@
 import { asPosInt } from "../fsUtils.ts";
-import { DEFAULT_OUTBOUND_RATE_BUDGET, SENSITIVE_QUERY_KEYS } from "./riskForensics.ts";
+import { DEFAULT_OUTBOUND_RATE_BUDGET, OUTBOUND_RATE_WINDOW_GUARD_MS, SENSITIVE_QUERY_KEYS } from "./riskForensics.ts";
 
 export type DoudianApiRiskKind = "ok" | "captcha" | "auth_expired";
 export interface DoudianApiRiskClassification { kind: DoudianApiRiskKind; reason?: string; verifyType?: string; }
@@ -85,6 +85,7 @@ const WXTZ_RATE_CFG = {
   maxHeavyGoodsPer60s: ${maxHeavyGoodsPer60s},
   heavyPathPrefixes: ${JSON.stringify([...heavyPrefixes])},
 };
+const WXTZ_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};
 const WXTZ_RATE_SEED = {
   timestamps: ${JSON.stringify(cleanArr(opts.initialTimestamps))},
   heavyTimestamps: ${JSON.stringify(cleanArr(opts.initialHeavyTimestamps))},
@@ -129,7 +130,8 @@ function pushWxtzFlightRecord(rec) { try { const log = getWxtzFlightLog(); log.p
 
 function getWxtzRateLimiterState() {
   const now = Date.now();
-  const filt = (a) => (Array.isArray(a) ? a.filter((t) => typeof t === "number" && Number.isFinite(t) && t > now - 60000 && t <= now) : []);
+  const win60 = 60000 + WXTZ_RATE_GUARD_MS;
+  const filt = (a) => (Array.isArray(a) ? a.filter((t) => typeof t === "number" && Number.isFinite(t) && t >= now - win60 && t <= now) : []);
   const seedTs = filt(WXTZ_RATE_SEED.timestamps), seedHts = filt(WXTZ_RATE_SEED.heavyTimestamps);
   if (!window.__wxtzRateLimiter || typeof window.__wxtzRateLimiter !== "object") {
     let stored = null;
@@ -154,6 +156,7 @@ function getWxtzRateLimiterState() {
 }
 async function acquireInPageRateSlot(rawUrl) {
   const st = getWxtzRateLimiterState(), isHeavy = isHeavyGoodsPathInPage(rawUrl);
+  const win10 = 10000 + WXTZ_RATE_GUARD_MS, win60 = 60000 + WXTZ_RATE_GUARD_MS;
   const recordSlot = (now) => {
     st.timestamps.push(now); _wxtzCallRateDelta.timestamps.push(now);
     if (isHeavy) { st.heavyTimestamps.push(now); _wxtzCallRateDelta.heavyTimestamps.push(now); }
@@ -164,12 +167,12 @@ async function acquireInPageRateSlot(rawUrl) {
   for (let guard = 0; guard < 1200; guard++) {
     if (isVerifyCenterActive()) return { abortedByCaptcha: true };
     const now = Date.now();
-    st.timestamps = st.timestamps.filter((t) => t > now - 60000 && t <= now);
-    st.heavyTimestamps = st.heavyTimestamps.filter((t) => t > now - 60000 && t <= now);
-    const checks = [[st.timestamps.filter((t) => t > now - 10000), 10000, WXTZ_RATE_CFG.maxPer10s], [st.timestamps, 60000, WXTZ_RATE_CFG.maxPer60s]];
-    if (isHeavy) checks.push([st.heavyTimestamps, 60000, WXTZ_RATE_CFG.maxHeavyGoodsPer60s]);
+    st.timestamps = st.timestamps.filter((t) => t >= now - win60 && t <= now);
+    st.heavyTimestamps = st.heavyTimestamps.filter((t) => t >= now - win60 && t <= now);
+    const checks = [[st.timestamps.filter((t) => t >= now - win10), win10, WXTZ_RATE_CFG.maxPer10s], [st.timestamps, win60, WXTZ_RATE_CFG.maxPer60s]];
+    if (isHeavy) checks.push([st.heavyTimestamps, win60, WXTZ_RATE_CFG.maxHeavyGoodsPer60s]);
     let waitMs = 0;
-    for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now));
+    for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now + 1));
     if (waitMs <= 0) return recordSlot(now);
     await new Promise((r) => setTimeout(r, Math.min(waitMs, 250)));
   }
