@@ -7,7 +7,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scopeDir = path.join(ROOT, "node_modules", "@wxtz");
 fs.mkdirSync(scopeDir, { recursive: true });
 
-for (const pkg of ["shared", "cloud", "admin", "mp-buyer", "mp-weaver", "doudian-copilot", "workstation"]) {
+for (const pkg of ["shared", "cloud", "admin", "mp-buyer", "mp-weaver", "workstation"]) {
   const target = path.join(ROOT, "packages", pkg);
   const linkPath = path.join(scopeDir, pkg);
   if (!fs.existsSync(target)) continue;

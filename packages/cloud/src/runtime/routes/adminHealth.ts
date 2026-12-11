@@ -1,4 +1,4 @@
-import { redactSensitiveText } from "@wxtz/shared";
+import { redactSensitiveText, resolveEnvStageFromEnv } from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, getTypedConfig, mergeSystemConfig } from "../../kit/config.ts";
 import { optionalBoundedInt, optionalString, requireString } from "../../kit/parse.ts";
 import { listOpenDeadLetters, resolveDeadLetter, runSystemHealthCheck } from "../../kit/resilience.ts";
@@ -11,7 +11,12 @@ export const adminHealthRoutes: RouteMap = {
     await requireAdminSession(ctx, now);
     const finCfg = await getTypedConfig(ctx.db, "finance");
     const legalEntityId = (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) || ctx.legalEntityId?.trim() || DEFAULT_SETTINGS_VALUES.finance.legalEntityId;
-    return runSystemHealthCheck(ctx.db, { nowUtcMs: now, currentMonthSalesFen: await governance.computeCurrentMonthSalesFen(ctx.db, now, legalEntityId) });
+    const report = await runSystemHealthCheck(ctx.db, { nowUtcMs: now, currentMonthSalesFen: await governance.computeCurrentMonthSalesFen(ctx.db, now, legalEntityId) });
+    return {
+      ...report,
+      envStage: ctx.envStage ?? resolveEnvStageFromEnv(process.env),
+      ...(ctx.envId ? { envId: ctx.envId } : {}),
+    };
   },
   "admin.workstationHeartbeat": async ({ ctx, now }, p) => {
     await requireAdminSession(ctx, now);

@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import type { DoudianDeltaProbeSnapshot, DoudianExportReportKind } from "@wxtz/shared";
 import type { WorkstationConfig } from "./autopilotEngine.ts";
+import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
 import { asNonNegInt, asPosInt, asStr, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
 export const MAX_PROCESSED_CSV_HASHES = 500;
@@ -107,11 +109,12 @@ function sanitizeLearnedProductIds(raw: unknown, maxEntries = MAX_LEARNED_PRODUC
 
 function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
   if (!isRecord(raw) || (raw.kind !== "captcha" && raw.kind !== "auth_expired")) return undefined;
-  const reason = typeof raw.reason === "string" ? raw.reason.trim().slice(0, 500) : "";
+  const reason = typeof raw.reason === "string" ? redactSensitiveText(raw.reason).trim().slice(0, 500) : "";
   const pausedAt = asPosInt(raw.pausedAt);
   if (!reason || pausedAt === undefined) return undefined;
   const source = raw.source === "cloud" || raw.source === "doudian" ? raw.source : undefined;
-  const exportPageUrl = optTrimmed(raw.exportPageUrl, 1024);
+  const rawExportUrl = optTrimmed(raw.exportPageUrl, 1024);
+  const exportPageUrl = rawExportUrl ? optTrimmed(sanitizeExportPageUrl(rawExportUrl), 1024) : undefined;
   const incidentId = optTrimmed(raw.incidentId, 128);
   return { kind: raw.kind, ...(source ? { source } : {}), reason, pausedAt, ...(exportPageUrl ? { exportPageUrl } : {}), ...(incidentId ? { incidentId } : {}) };
 }
@@ -135,6 +138,27 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
 export function loadWorkstationState(statePath?: string | null): PersistedWorkstationState {
   const obj = readJsonSafe(statePath);
   return isRecord(obj) ? sanitizeWorkstationState(obj, false) : {};
+}
+
+export function loadWorkstationStateWithBackup(statePath?: string | null): {
+  state: PersistedWorkstationState;
+  corruptBackupPath?: string;
+} {
+  if (!statePath || !fs.existsSync(statePath)) return { state: {} };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8")) as unknown;
+    if (isRecord(parsed)) return { state: sanitizeWorkstationState(parsed, false) };
+  } catch {
+    // Fall through to backup corrupt state file before resetting.
+  }
+  const corruptBackupPath = `${statePath}.corrupt-${Date.now()}`;
+  try {
+    fs.copyFileSync(statePath, corruptBackupPath);
+    try { fs.chmodSync(corruptBackupPath, 0o600); } catch {}
+  } catch (err) {
+    console.warn("[workstation] backup corrupt state file failed:", errMsg(err));
+  }
+  return { state: {}, corruptBackupPath };
 }
 
 export function saveWorkstationState(statePath: string | null | undefined, state: PersistedWorkstationState): void {

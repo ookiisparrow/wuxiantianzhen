@@ -24,7 +24,7 @@ import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openA
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
-import { loadWorkstationState, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
+import { loadWorkstationStateWithBackup, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
 import { WorkstationTaskQueue, type WorkstationTaskKind } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 import { MinimalWsHub } from "./wsServer.ts";
@@ -228,8 +228,12 @@ function sendMacDesktopNotification(alert: { title: string; message: string }): 
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const overridePath = opts.overridePath ?? (process.env.WXTZ_OVERRIDE_PATH?.trim() || DEFAULT_OVERRIDE_PATH);
   const resolvedStatePath = opts.statePath !== undefined ? opts.statePath : (opts.transport ? null : DEFAULT_STATE_PATH);
-  const persisted = loadWorkstationState(resolvedStatePath);
-  const mergedInit: Partial<WorkstationConfig> = { ...(persisted.config ?? {}), ...(opts.initialConfig ?? {}) };
+  const { state: persisted, corruptBackupPath } = loadWorkstationStateWithBackup(resolvedStatePath);
+  const mergedInit: Partial<WorkstationConfig> = {
+    ...(persisted.config ?? {}),
+    ...(opts.initialConfig ?? {}),
+    ...(corruptBackupPath ? { autopilotEnabled: false } : {}),
+  };
 
   const workstationToken =
     (opts.workstationToken ?? process.env.WXTZ_WORKSTATION_TOKEN ?? persisted.workstationToken ?? "").trim() ||
@@ -301,6 +305,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       const activeRun = engineRef?.getActiveRunCloudEndpointUrl();
       return activeRun && isLoopbackHttpUrl(activeRun) ? activeRun : (engineRef?.getConfig().cloudEndpointUrl || cloudEndpointUrl);
     },
+    getSourceCloudEndpointUrl: () => engineRef?.getActiveRunCloudEndpointUrl(),
+    getCloudEnvStage: () => engineRef?.getCloudEnvStage(),
+    getSourceEnvStage: () => engineRef?.getActiveRunEnvStage(),
+    getPendingCancelWeaverNo: () => engineRef?.getActiveCancelPickupWeaverNo(),
+    shouldAbort: () => engineRef?.isAborting() ?? false,
   });
 
   const locators = loadEffectiveLocators(overridePath);
@@ -381,6 +390,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onStateChange: (snap) => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload(snap) }); },
   });
   engineRef = engine;
+  openApiDriver?.setShouldAbort(() => engine.isAborting());
+  if (corruptBackupPath) {
+    engine.recordStartupWarning(
+      "工作站状态文件损坏，已备份并重置",
+      `原状态文件解析失败，已备份至 ${corruptBackupPath}；本次以安全默认（自动驾驶关闭）启动，请核查后重新开启。`,
+    );
+  }
 
   const resolvedQueuePath = opts.queuePath !== undefined ? opts.queuePath : resolvedStatePath ? `${resolvedStatePath}.queue.json` : null;
   const taskQueue = new WorkstationTaskQueue({
@@ -446,7 +462,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     if (typeof body.deviceId === "string") { deviceId = body.deviceId.trim(); body.deviceId = deviceId; }
     if (typeof body.deviceRefreshToken === "string") { deviceRefreshToken = body.deviceRefreshToken.trim(); body.deviceRefreshToken = deviceRefreshToken; }
     const snap = engine.updateConfig(body as Partial<WorkstationConfig>);
-    if (body.autopilotEnabled === true && taskQueue.getSnapshot().breakerState === "paused_manual") taskQueue.resume();
+    if (body.autopilotEnabled === true && taskQueue.getSnapshot().breakerState === "paused_manual") {
+      taskQueue.resume();
+      void taskQueue.drain().catch(() => {});
+    }
     const liveAfter = engine.getConfig();
     const credsChanged = liveAfter.cloudEndpointUrl.trim() !== liveBefore.cloudEndpointUrl.trim() || liveAfter.cloudAdminToken.trim() !== liveBefore.cloudAdminToken.trim();
     let syncWarning: string | undefined;

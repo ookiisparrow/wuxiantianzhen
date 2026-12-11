@@ -2,10 +2,19 @@ export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
 export const WORKSTATION_WS = "ws://127.0.0.1:3881";
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";
+export const STAGING_JWT_SESSION_KEY = "wxtz_admin_staging_jwt_v2";
+export const PROD_JWT_SESSION_KEY = "wxtz_admin_prod_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
 export const DB_MODE_STORAGE_KEY = "wxtz_admin_db_mode_v1";
 export const WS_TOKEN_STORAGE_KEY = "wxtz_ws_token";
-export const DEFAULT_CLOUD_API_URL = "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api";
+export const DEFAULT_STAGING_ENV_ID = "gengduomi-d2gx44r3jda1fb1c4";
+export const DEFAULT_STAGING_API_URL = `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+export const DEFAULT_CLOUD_API_URL = DEFAULT_STAGING_API_URL;
+export const DB_MODE_META = {
+  local: { shortLabel: "本机测试", label: "本机测试库（演练环境）", badgeCls: "b-warn" },
+  staging: { shortLabel: "线上测试", label: "线上测试库（云端预发）", badgeCls: "b-brand" },
+  prod: { shortLabel: "线上正式", label: "线上正式库（生产环境）", badgeCls: "b-ok" },
+};
 export const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const FORBIDDEN_TITLE_WORDS = "公益|慈善|助残|儿童玩具|婴幼儿玩具|国家级|世界级|最高级|第一品牌|全网第一|全网最低|最便宜|绝对|极品|顶级|万能|秒杀全网".split("|");
 export const NAV_TABS = [
@@ -25,7 +34,7 @@ export const YARN_SWATCH_HEX = {
   "YARN-RED-05": "#C83B32", "YARN-YELLOW-06": "#F5D76E", "YARN-GREEN-07": "#B9DFC7", "YARN-BLUE-08": "#BDD8EC",
   "YARN-PURPLE-09": "#D1C1E5", "YARN-GRAY-10": "#C5CBD4", "YARN-BROWN-11": "#8E664C", "YARN-BLACK-12": "#23262B",
 };
-export const DEVICE_TYPE_LABELS = { win11_helper: "Win11 电脑助手", chrome_ext: "Chrome 飞鸽伴侣" };
+export const DEVICE_TYPE_LABELS = { win11_helper: "Win11 电脑助手", chrome_ext: "Chrome 伴侣（已退役）" };
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => HTML_ESC[c]);
 export const isSafeImageHref = (u) => /^(https?:\/\/|\/(?!\/))/.test(String(u ?? "").trim());
@@ -106,22 +115,6 @@ export function encodePairingCode(url, d) {
   return `wxtz-pair:${btoa(unescape(encodeURIComponent(raw))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")}`;
 }
 
-export function pushPairingCodeToExtension(pairingCode, timeoutMs = 2000) {
-  return new Promise((resolve) => {
-    const requestId = `pair_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    let done = false;
-    const finish = (res) => { if (!done) { done = true; window.removeEventListener("message", onMsg); clearTimeout(timer); resolve(res); } };
-    const onMsg = ({ source, data: d }) => {
-      if (source === window && d?.type === "WXTZ_COPILOT_PAIR_RESULT" && (!d.requestId || d.requestId === requestId)) {
-        finish({ bridged: true, ok: Boolean(d.ok), pendingConfirmation: Boolean(d.pendingConfirmation), error: d.error });
-      }
-    };
-    const timer = setTimeout(() => finish({ bridged: false, ok: false }), timeoutMs);
-    window.addEventListener("message", onMsg);
-    window.postMessage({ type: "WXTZ_COPILOT_PAIR_PUSH", pairingCode, requestId }, window.location.origin);
-  });
-}
-
 export function defaultProdDraft() {
   return {
     title: "原创手工钩织毛线小挂件包包挂饰", skuCode: "TZ-MOMO-01", patternId: "pat_sasa_01",
@@ -140,7 +133,7 @@ export function defaultProdDraft() {
 
 function initialAuthedState() {
   return {
-    adminToken: "", adminUser: "", overview: null, settings: null, health: null, deadLetters: [],
+    adminToken: "", adminUser: "", serverEnvStage: "", overview: null, settings: null, health: null, deadLetters: [],
     studioAssets: { patterns: [], styles: [], products: [], yarns: [] },
     weavers: [], d1SlotsUsed: 0, d2SlotsUsed: 0, reviewers: [],
     recruitState: {
@@ -163,7 +156,7 @@ function initialAuthedState() {
 export const STATE = {
   ...initialAuthedState(),
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY), adminToken: storageGet(JWT_SESSION_KEY),
-  localDevApiUrl: "", localDevAdminToken: "", cloudApiUrl: DEFAULT_CLOUD_API_URL,
+  localDevApiUrl: "", localDevAdminToken: "", stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: "", cloudApiUrl: DEFAULT_STAGING_API_URL,
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY), authEpoch: 0, tab: "inbox", busy: false,
   wsOnline: false, wsSnapshot: null, selfCheckRunning: false, selfCheckReport: null, selfCheckError: "",
   autoSelfCheckTriggered: false, showWeaverRows: false, mode: "confirm", inboxFilter: "all",
@@ -248,12 +241,46 @@ function isEquivalentLoopbackApi(configuredUrl, sameOriginApi) {
   } catch { return false; }
 }
 
+function normalizeComparableEndpoint(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch { return clean.toLowerCase().replace(/\/+$/, ""); }
+}
+
+function isLoopbackApiUrl(rawUrl) {
+  try {
+    const h = new URL(String(rawUrl || "").trim()).hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+  } catch { return false; }
+}
+
+export function getStoredStageJwt(mode) {
+  if (mode === "staging") return storageGet(STAGING_JWT_SESSION_KEY) || storageGet(CLOUD_JWT_SESSION_KEY);
+  if (mode === "prod") return storageGet(PROD_JWT_SESSION_KEY);
+  return STATE.localDevAdminToken || "";
+}
+
 export function getActiveDbMode() {
-  if (!isLoopbackOriginPage()) return "cloud";
+  const srv = STATE.serverEnvStage === "staging" || STATE.serverEnvStage === "prod" ? STATE.serverEnvStage : "";
+  if (!isLoopbackOriginPage()) {
+    if (srv) return srv;
+    const host = typeof location !== "undefined" ? String(location.hostname || "").toLowerCase() : "";
+    const epLower = String(STATE.endpointUrl || "").toLowerCase();
+    return host.includes(DEFAULT_STAGING_ENV_ID) || epLower.includes(DEFAULT_STAGING_ENV_ID) ? "staging" : "prod";
+  }
   const ep = String(STATE.endpointUrl || "").trim();
   if (!ep) return "local";
   const localRef = STATE.localDevApiUrl || (typeof location !== "undefined" ? `${location.origin}/wxtz-api` : "http://127.0.0.1:3880/wxtz-api");
-  return isEquivalentLoopbackApi(ep, localRef) ? "local" : "cloud";
+  if (isEquivalentLoopbackApi(ep, localRef) || isLoopbackApiUrl(ep)) return "local";
+  const normEp = normalizeComparableEndpoint(ep);
+  const normProd = normalizeComparableEndpoint(STATE.prodApiUrl);
+  if ((normProd && normEp === normProd) || srv === "prod") return "prod";
+  const normStaging = normalizeComparableEndpoint(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL);
+  if ((normStaging && normEp === normStaging) || normEp.includes(DEFAULT_STAGING_ENV_ID) || srv === "staging") return "staging";
+  return "prod";
 }
 
 export async function refreshLoopbackWorkstationToken(force = false) {
@@ -371,7 +398,11 @@ export async function bootstrapEndpoint() {
       if (info?.mode === "local-dev" && info.apiUrl) {
         STATE.localDevApiUrl = info.apiUrl;
         if (info.adminToken) STATE.localDevAdminToken = info.adminToken;
-        if (typeof info.cloudApiUrl === "string" && isValidHttpUrl(info.cloudApiUrl)) STATE.cloudApiUrl = info.cloudApiUrl;
+        const nextStaging = typeof info.stagingApiUrl === "string" && isValidHttpUrl(info.stagingApiUrl)
+          ? info.stagingApiUrl
+          : (typeof info.cloudApiUrl === "string" && isValidHttpUrl(info.cloudApiUrl) ? info.cloudApiUrl : "");
+        if (nextStaging) { STATE.stagingApiUrl = nextStaging; STATE.cloudApiUrl = nextStaging; }
+        STATE.prodApiUrl = typeof info.prodApiUrl === "string" && isValidHttpUrl(info.prodApiUrl) ? info.prodApiUrl : "";
       }
     } catch {}
   }
@@ -380,9 +411,16 @@ export async function bootstrapEndpoint() {
     STATE.endpointUrl = url; STATE.adminToken = tok;
     storageSet(ENDPOINT_SESSION_KEY, url); storageSet(JWT_SESSION_KEY, tok); syncAdminUserFromToken();
   };
-  if (localStorageGet(DB_MODE_STORAGE_KEY) === "cloud" && (!STATE.endpointUrl || !isAdminAuthed() || isLoop)) {
-    applyCreds(STATE.cloudApiUrl || DEFAULT_CLOUD_API_URL, storageGet(CLOUD_JWT_SESSION_KEY) || (isLoop ? "" : STATE.adminToken));
-  } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && isLoop) {
+  let savedMode = localStorageGet(DB_MODE_STORAGE_KEY);
+  if (savedMode === "cloud") {
+    savedMode = "staging";
+    localStorageSet(DB_MODE_STORAGE_KEY, "staging");
+  }
+  if (savedMode === "staging" && (!STATE.endpointUrl || !isAdminAuthed() || isLoop)) {
+    applyCreds(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL, getStoredStageJwt("staging") || (isLoop ? "" : STATE.adminToken));
+  } else if (savedMode === "prod" && STATE.prodApiUrl && (!STATE.endpointUrl || !isAdminAuthed() || isLoop)) {
+    applyCreds(STATE.prodApiUrl, getStoredStageJwt("prod") || (isLoop ? "" : STATE.adminToken));
+  } else if (STATE.localDevApiUrl && STATE.localDevAdminToken && (isLoop || (savedMode === "prod" && !STATE.prodApiUrl))) {
     applyCreds(STATE.localDevApiUrl, STATE.localDevAdminToken);
   }
   if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) await refreshLoopbackWorkstationToken(true);
@@ -504,7 +542,9 @@ async function authedLoad(fetchFn, applyFn, fallback = undefined) {
   return res;
 }
 export const refreshOverview = () => authedLoad(() => callAdmin("admin.overview", {}), (ov) => {
-  STATE.overview = ov; STATE.d1SlotsUsed = ov.d1SlotsUsed ?? STATE.d1SlotsUsed; STATE.d2SlotsUsed = ov.d2SlotsUsed ?? STATE.d2SlotsUsed;
+  STATE.overview = ov;
+  if (ov?.envStage === "local" || ov?.envStage === "staging" || ov?.envStage === "prod") STATE.serverEnvStage = ov.envStage;
+  STATE.d1SlotsUsed = ov.d1SlotsUsed ?? STATE.d1SlotsUsed; STATE.d2SlotsUsed = ov.d2SlotsUsed ?? STATE.d2SlotsUsed;
   STATE.tasks = buildInboxTasksFromOverview(ov);
   if (!STATE.tasks.some((t) => t.id === STATE.selectedId) && !STATE.resolvedToday.some((t) => t.id === STATE.selectedId)) STATE.selectedId = STATE.tasks[0]?.id || "";
 }, null);

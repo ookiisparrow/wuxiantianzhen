@@ -51,6 +51,7 @@ import {
   loadDispatchCheckpoints,
   saveDispatchCheckpoints,
   upsertDispatchCheckpoint,
+  type DispatchWeaverCheckpoint,
   type SyncCursorsState,
 } from "../stateStore.ts";
 import { runWeaverAddressSyncWriter } from "../writers/addressPrefillWriter.ts";
@@ -476,9 +477,18 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
       const preview = await loadPreview(productId);
       const matchedSku = preview
-        ? (preview.skus.find((s) => s.code.trim().toUpperCase() === cleanSku) ?? (preview.skus.length === 1 ? preview.skus[0] : undefined))
+        ? (preview.skus.find((s) => s.code.trim().toUpperCase() === cleanSku) ??
+          (preview.skus.length === 1 && !preview.skus[0]!.code.trim() ? preview.skus[0] : undefined))
         : undefined;
-      if (!preview || !matchedSku) { fallbackTargets.push({ ...target, productId }); continue; }
+      if (!preview) { fallbackTargets.push({ ...target, productId }); continue; }
+      if (!matchedSku) {
+        if (preview.skus.every((s) => Boolean(s.code.trim()))) {
+          details.push({ skuCode: target.skuCode, productId, targetStock: target.targetStock, action: "skipped_not_found", message: `商品 ${productId} 的 previewOnline 中未匹配到商家编码 ${target.skuCode}` });
+        } else {
+          fallbackTargets.push({ ...target, productId });
+        }
+        continue;
+      }
 
       const currentStock = matchedSku.stockNum;
       const need = evaluateStockSyncNeed(currentStock, target.targetStock, target.allowAutoIncrease !== false, 3);
@@ -647,8 +657,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         for (const delayMs of unresolved.size > 0 ? [0, 600, 1200] : [0]) {
           if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
           const cap = await this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec: nowSec - 24 * 3600 });
-          const listResps = cap.responses.filter((r) => r.url.includes("/shopuser/power/getPackageList"));
-          if (!listResps.some((r) => r.status === 200) || cap.truncated) {
+          const listResps = assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账");
+          if (cap.truncated) {
             throw new Error("崩恢复包裹对账抓取不完整或超时（Fail-Closed），禁止清空发件 WAL 检查点，请重试对账");
           }
           const merged = mergeDoudianParcelResponses(listResps);
@@ -659,7 +669,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           if (unresolved.size === 0) break;
         }
       }
-      if (walPath) saveDispatchCheckpoints(walPath, loadDispatchCheckpoints(walPath).filter((c) => c.status !== "submitting" && c.status !== "pending_waybill_upload"));
+      if (walPath) {
+        const isPendingCp = (c: DispatchWeaverCheckpoint) => c.status === "submitting" || c.status === "pending_waybill_upload";
+        const isResolvedCp = (c: DispatchWeaverCheckpoint) => c.targetOrderIds.every((oid) => !unresolved.has(oid));
+        saveDispatchCheckpoints(
+          walPath,
+          loadDispatchCheckpoints(walPath).filter((c) => !isPendingCp(c) || !isResolvedCp(c)),
+        );
+      }
+      if (unresolved.size > 0) {
+        throw new Error(`崩恢复包裹对账仍有 ${unresolved.size} 笔未落库订单（Fail-Closed），已保留未确认 WAL 检查点以防重发`);
+      }
     }
 
     const cfg = this.getDispatchConfig();
@@ -750,16 +770,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             return;
           }
           await flushPending();
-          let uploaded = false;
+          upsertDispatchCheckpoint(walPath, {
+            weaverId, weaverNo, targetOrderIds, status: "pending_waybill_upload",
+            trackingNos: immediateTracks, ...(exactRows.length > 0 ? { waybills: exactRows } : {}), updatedAt: Date.now(),
+          });
           if (hasImmediate) {
             await this.opts.cloud!.invoke("admin.importDouyinLogistics", { rows: exactRows });
             for (const r of exactRows) immediatelyUploaded.add(r.externalOrderId);
-            uploaded = allCovered || isPartial;
+            if (allCovered || isPartial) {
+              upsertDispatchCheckpoint(walPath, {
+                weaverId, weaverNo, targetOrderIds, status: "submitted",
+                trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
+              });
+            }
           }
-          upsertDispatchCheckpoint(walPath, {
-            weaverId, weaverNo, targetOrderIds, status: uploaded ? "submitted" : "pending_waybill_upload",
-            trackingNos: immediateTracks, ...(exactRows.length > 0 ? { waybills: exactRows } : {}), updatedAt: Date.now(),
-          });
         },
       },
       opts,

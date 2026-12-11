@@ -1,13 +1,7 @@
-import type {
-  AddressDeleteLockReport, DoudianPageKind, FourGateAssertionReport, GateCheckItem,
-  OrderFulfillmentCard, ScrapedAddressRow, ScrapedBillDomRow, ScrapedGoodsStockRow,
-  ScrapedShippedRow, ShopSwitchAuditItem, ShopSwitchAuditReport, ShopSwitchSnapshot,
-} from "./types.ts";
-const DOUDIAN_ORDER_ID_RE = /(?<!\d)\d{18,22}(?!\d)/g;
+import type { FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
+
 const SHORT_CODE_RE = /(?<![A-Z0-9])([A-Z]{2}\d{5}|WV-[A-Z0-9]{2,4}-\d{3,4})(?![A-Z0-9])/i;
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
-export const BLOCKING_MODAL_RE =
-  /验证码|滑块|安全验证|余额不足|欠费|超区|停发|无法下单|下单失败|寄件失败|报错|限制|风险提示|锁死|登录抖店|扫码登录|登录已过期|登录失效|请先登录|跳转登录/;
 export const AUTH_REDIRECT_ALERT_RE = /登录抖店|扫码登录|登录已过期|登录失效|请先登录|跳转登录|\/login/i;
 const CARRIER_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["zhongtong", ["中通", "zto", "zhongtong"]], ["yunda", ["韵达", "yd", "yunda"]],
@@ -15,20 +9,13 @@ const CARRIER_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["jtexpress", ["极兔", "jt", "j&t", "jtexpress"]], ["jd", ["京东", "jd"]],
   ["shunfeng", ["顺丰", "sf", "shunfeng"]], ["ems", ["邮政", "ems"]],
 ];
-export const ANOMALY_KEYWORDS: readonly string[] = [
+const ANOMALY_KEYWORDS: readonly string[] = [
   "即将揽收超时", "即将发运超时", "揽收超时", "发运超时", "揽收失败", "滞留", "派送异常", "物流异常", "虚假发货",
 ];
 const AUTONOMOUS_REGION_SUFFIX: Record<string, string> = {
   北京: "北京市", 天津: "天津市", 上海: "上海市", 重庆: "重庆市",
   内蒙古: "内蒙古自治区", 广西: "广西壮族自治区", 西藏: "西藏自治区", 宁夏: "宁夏回族自治区", 新疆: "新疆维吾尔自治区",
 };
-const PAGE_PATH_ROUTES: ReadonlyArray<readonly [string, DoudianPageKind]> = [
-  ["/logistics/online-post", "online_post"], ["/logistics/parcelcenter", "parcel_center"],
-  ["/morder/order/list", "order_list"], ["/morder/order/export", "order_list"],
-  ["/aftersale", "aftersale_list"], ["/settlement_center/merchant-shipping", "shipping_bill"],
-  ["/logistics/address-list", "address_list"], ["/online-express/price-inquiry", "price_inquiry"],
-  ["/ffa/g/", "goods_list"],
-];
 const ORDER_ROW_RISK_TAG_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/已改地址|修改地址/, "已改地址"], [/双地址/, "双地址"], [/地址不详/, "地址不详"],
   [/推迟发货/, "推迟发货"], [/预约发货/, "预约发货"], [/催发货/, "催发货"],
@@ -51,98 +38,41 @@ const AFTERSALE_ACTIVE_ROW_RE =
   /(待商家处理|待商家审核|待商家收货|待商家同意|等待商家处理|等待商家收货|退款中|售后处理中|售后中|待买家退货|待买家寄回|待买家修改|等待买家退货|退货中|待退货|待收货|退款申请中|退货申请中|换货中|补发中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
 const fmtYuan = (fen: number): string => (fen / 100).toFixed(2);
 const pad2 = (v: string | number): string => String(v).padStart(2, "0");
+
 export function normalizeProvinceName(rawProvinceBase: string): string {
   const base = rawProvinceBase.trim();
   return base ? (AUTONOMOUS_REGION_SUFFIX[base] ?? `${base}省`) : "";
 }
-export function classifyPageUrl(rawUrl: string): DoudianPageKind {
-  try {
-    const u = new URL(rawUrl);
-    if (u.hostname.toLowerCase() !== "fxg.jinritemai.com") return "unsupported";
-    const p = u.pathname.toLowerCase();
-    return PAGE_PATH_ROUTES.find(([seg]) => p.includes(seg))?.[1] ?? "unsupported";
-  } catch { return "unsupported"; }
-}
-export const extractOrderIdsFromText = (text: string): string[] =>
-  text ? [...new Set([...String(text).matchAll(DOUDIAN_ORDER_ID_RE)].map((m) => m[0]))] : [];
-export function extractAftersaleOrderIdsFromRowText(text: string): string[] {
-  if (!text) return [];
-  const raw = String(text);
-  const explicit = [...raw.matchAll(/(?:^|[^\u4e00-\u9fa5])(?:主?订单|关联订单)(?:编号|号)?[：:\s]*(\d{18,22})(?!\d)/g)].map((m) => m[1] ?? "").filter(Boolean);
-  const stripped = raw.replace(/售后(?:服务)?单?(?:编号|号)?[：:\s]*\d{18,22}(?!\d)/g, " ");
-  return [...new Set([...explicit, ...extractOrderIdsFromText(stripped)])];
-}
-export function parsePromisedShipDeadlineMs(rowText: string, nowMs: number = Date.now()): number | undefined {
-  const m = /承诺发货[^\d]{0,6}(?:(\d+)\s*天)?\s*(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分(?:钟)?)?\s*(?:(\d+)\s*秒)?/.exec(String(rowText ?? ""));
-  if (!m || !(m[1] || m[2] || m[3] || m[4])) return undefined;
-  const deltaMs = ((((Number.parseInt(m[1] ?? "0", 10) * 24 + Number.parseInt(m[2] ?? "0", 10)) * 60 + Number.parseInt(m[3] ?? "0", 10)) * 60) + Number.parseInt(m[4] ?? "0", 10)) * 1000;
-  return deltaMs > 0 ? nowMs + deltaMs : undefined;
-}
-export function extractCourierMetaFromShippedRowText(rowText: string): { courierName?: string; courierPhone?: string; stationPhone?: string } {
-  const s = String(rowText ?? "");
-  const mCourier = /快递员[：:\s]*([\u4e00-\u9fa5A-Za-z·]{1,12})[，,\s]+(1[3-9]\d{9})/.exec(s);
-  const mPhoneOnly = !mCourier ? /快递员[^1]{0,16}(1[3-9]\d{9})/.exec(s) : null;
-  const mStation = /网点电话[：:\s]*([0-9-]{5,18})/.exec(s);
-  return {
-    ...(mCourier?.[1] ? { courierName: mCourier[1].trim() } : {}),
-    ...(mCourier?.[2] ? { courierPhone: mCourier[2] } : mPhoneOnly?.[1] ? { courierPhone: mPhoneOnly[1] } : {}),
-    ...(mStation?.[1] ? { stationPhone: mStation[1] } : {}),
-  };
-}
-export function extractCarrierCutoffFromCardText(cardText: string): { hour: number; minute: number } | undefined {
-  const m = /(\d{1,2}):(\d{2})\s*前下单/.exec(String(cardText ?? ""));
-  if (!m) return undefined;
-  const hour = Number.parseInt(m[1]!, 10);
-  const minute = Number.parseInt(m[2]!, 10);
-  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? { hour, minute } : undefined;
-}
-export function computeStateDiffOrderSets(
-  doudianPendingIds: readonly string[],
-  cloudKnownActiveIds: readonly string[],
-): { newOrderIds: string[]; vanishedOrderIds: string[] } {
-  const pendingSet = new Set(doudianPendingIds.map((s) => s.trim()).filter(Boolean));
-  const cloudSet = new Set(cloudKnownActiveIds.map((s) => s.trim()).filter(Boolean));
-  return {
-    newOrderIds: [...pendingSet].filter((id) => !cloudSet.has(id)),
-    vanishedOrderIds: [...cloudSet].filter((id) => !pendingSet.has(id)),
-  };
-}
-export interface DrawerCarrierCardInfo {
-  carrierName: string; carrierCode: string; priceFen: number | null; cutoff?: { hour: number; minute: number };
-}
-export function selectBestAllowedCarrierFromCards(
-  cards: readonly DrawerCarrierCardInfo[],
-  opts: { primaryCarrier?: string; fallbackCarrier?: string; blockedCarriers?: readonly string[]; excludedCarriers?: readonly string[]; preferJdUrgentRelay?: boolean },
-): DrawerCarrierCardInfo | null {
-  const forbidden = new Set([...(opts.blockedCarriers ?? []), ...(opts.excludedCarriers ?? [])].map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c)));
-  const eligible = cards.filter((c) => !forbidden.has(c.carrierCode));
-  if (eligible.length === 0) return null;
-  if (opts.preferJdUrgentRelay) {
-    const jd = eligible.find((c) => c.carrierCode === "jd");
-    if (jd) return jd;
-  }
-  for (const pref of [opts.primaryCarrier, opts.fallbackCarrier]) {
-    const code = normalizeCarrierCode(pref);
-    const hit = code ? eligible.find((c) => c.carrierCode === code) : undefined;
-    if (hit) return hit;
-  }
-  return [...eligible].sort((a, b) => (a.priceFen ?? Number.MAX_SAFE_INTEGER) - (b.priceFen ?? Number.MAX_SAFE_INTEGER))[0] ?? null;
-}
-export function detectOrderRowRiskFlags(rowText: string, noteCellText?: string): string[] {
-  const flags: string[] = [];
-  const cleanNote = String(noteCellText ?? "").replace(/添加备注|编辑备注|备注|留言|-/g, "").replace(/\s+/g, "").trim();
-  if (cleanNote) flags.push(`存在留言/备注（${cleanNote.slice(0, 24)}）`);
-  const text = String(rowText ?? "");
-  for (const [re, label] of ORDER_ROW_RISK_TAG_RULES) {
-    if (re.test(text) && !/催发货|明日达|优先发货|超时未发货/.test(label)) flags.push(label);
-  }
-  return [...new Set(flags)];
-}
+
 export function extractDoudianOrderTags(rowText: string): string[] {
   const text = String(rowText ?? "");
   return [...new Set(ORDER_ROW_RISK_TAG_RULES.filter(([re]) => re.test(text)).map(([, label]) => label))];
 }
+
+export interface MergeableLogisticsRow {
+  externalOrderId: string; trackingNo: string; parentExternalOrderId?: string;
+  carrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
+  pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[]; anomalyDesc?: string;
+}
+
+export function mergeLogisticsIntoMap<T extends MergeableLogisticsRow>(byKey: Map<string, T>, item: T): boolean {
+  const key = `${item.externalOrderId}::${item.trackingNo}`;
+  const prev = byKey.get(key);
+  if (!prev) { byKey.set(key, item); return false; }
+  if (!prev.parentExternalOrderId && item.parentExternalOrderId) prev.parentExternalOrderId = item.parentExternalOrderId;
+  if (!prev.carrierCode && item.carrierCode) prev.carrierCode = item.carrierCode;
+  if (!prev.courierName && item.courierName) prev.courierName = item.courierName;
+  if (!prev.courierPhone && item.courierPhone) prev.courierPhone = item.courierPhone;
+  if (!prev.stationPhone && item.stationPhone) prev.stationPhone = item.stationPhone;
+  if (item.pickedUpAtMs !== undefined) prev.pickedUpAtMs = prev.pickedUpAtMs !== undefined ? Math.min(prev.pickedUpAtMs, item.pickedUpAtMs) : item.pickedUpAtMs;
+  if (item.signedAtMs !== undefined) prev.signedAtMs = prev.signedAtMs !== undefined ? Math.max(prev.signedAtMs, item.signedAtMs) : item.signedAtMs;
+  if (item.anomalyTypes?.length) prev.anomalyTypes = [...new Set([...(prev.anomalyTypes ?? []), ...item.anomalyTypes])];
+  if (!prev.anomalyDesc && item.anomalyDesc) prev.anomalyDesc = item.anomalyDesc;
+  return true;
+}
+
 export const isCancelledShippedWaybillText = (rowText: string): boolean => CANCELLED_SHIPPED_WAYBILL_RE.test(String(rowText ?? ""));
+
 export function extractActiveParcelAnomalies(rawAnomalyCell: string, fullText = ""): string[] {
   const base = String(rawAnomalyCell ?? "").trim();
   const source = base || String(fullText ?? "");
@@ -159,8 +89,10 @@ export function extractActiveParcelAnomalies(rawAnomalyCell: string, fullText = 
   }
   return [...detected];
 }
+
 export type AftersaleStatusClassification =
   | { status: "refunded" | "refunding" | "closed" | "unknown"; rawStatusText: string };
+
 export function classifyAftersaleStatusText(rawText: string, opts?: { isFullRowText?: boolean }): AftersaleStatusClassification {
   const clean = String(rawText ?? "").replace(/\s+/g, " ").trim();
   if (!clean) return { status: "unknown", rawStatusText: "" };
@@ -186,8 +118,10 @@ export function classifyAftersaleStatusText(rawText: string, opts?: { isFullRowT
   if (closed) return { status: "closed", rawStatusText: closed };
   return { status: "unknown", rawStatusText: scan.slice(0, 32) };
 }
+
 export const extractWeaverShortCode = (text: string): string | undefined =>
   text ? SHORT_CODE_RE.exec(text.toUpperCase())?.[1] : undefined;
+
 export function matchesWeaverAddressOption(optionText: string, weaverNo: string): boolean {
   const cleanNo = String(weaverNo ?? "").trim().toUpperCase();
   const rawOpt = String(optionText ?? "").trim().toUpperCase();
@@ -197,6 +131,7 @@ export function matchesWeaverAddressOption(optionText: string, weaverNo: string)
   const esc = cleanNo.replace(REGEX_META_RE, "\\$&");
   return new RegExp(`(?:^|[\\s,，|｜\\-·：:（）()])${esc}(?:$|[\\s,，|｜\\-·：:（(）)\\d])`, "i").test(rawOpt);
 }
+
 export function extractAllSkuCodesFromOrderRowText(text: string): string[] {
   const s = String(text ?? "");
   const patterns: Array<[RegExp, (v: string) => string]> = [
@@ -210,15 +145,14 @@ export function extractAllSkuCodesFromOrderRowText(text: string): string[] {
   }
   return [];
 }
+
 export const extractSkuCodeFromOrderRowText = (text: string): string => extractAllSkuCodesFromOrderRowText(text)[0] ?? "";
+
 export function isCorruptedExcelOrderId(rawId: string): boolean {
   const s = String(rawId ?? "").trim();
   return !s || /\de[+-]?\d+$/i.test(s) || /e\+/i.test(s) || /^\d{14,15}0{4,}$/.test(s);
 }
-export function extractMaskedBuyerNameFromOrderRowText(text: string, fallbackOrderId?: string): string {
-  const m = /(?:^|[\s|，,\d.])([\u4e00-\u9fa5A-Za-z]{1,4}\*{1,3})\s*[，,]\s*1(?:\d{2}\*{4}\d{4}|\*{6,10})/.exec(String(text ?? ""));
-  return m?.[1] ?? (fallbackOrderId ? `买家_${fallbackOrderId.slice(-6)}*` : "买家*");
-}
+
 export function normalizeCarrierCodeRaw(raw: string | undefined, preserveUnknownCase = false): string | undefined {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return undefined;
@@ -230,7 +164,9 @@ export function normalizeCarrierCodeRaw(raw: string | undefined, preserveUnknown
   }
   return preserveUnknownCase ? trimmed : clean;
 }
+
 export const normalizeCarrierCode = (raw: string | undefined): string | undefined => normalizeCarrierCodeRaw(raw, false);
+
 export function parseYuanTextToFen(raw: string | undefined): number | null {
   const m = /^([+-]?\d+)(?:\.(\d{1,2}))?$/.exec(String(raw ?? "").replace(/[¥￥,\s元]/g, "").trim());
   if (!m) return null;
@@ -238,6 +174,7 @@ export function parseYuanTextToFen(raw: string | undefined): number | null {
   const fen = sign * (Math.abs(Number.parseInt(m[1]!, 10)) * 100 + Number.parseInt((m[2] ?? "").padEnd(2, "0"), 10));
   return Number.isSafeInteger(fen) ? fen : null;
 }
+
 export function parseCstDateTimeMs(raw: string | undefined): number | undefined {
   const s = String(raw ?? "").trim();
   if (!s || s === "-" || s === "--") return undefined;
@@ -248,6 +185,7 @@ export function parseCstDateTimeMs(raw: string | undefined): number | undefined 
   const ms = Date.parse(`${m[1]}-${pad2(mo)}-${pad2(d)}T${pad2(m[4] ?? "00")}:${pad2(m[5] ?? "00")}:${pad2(m[6] ?? "00")}+08:00`);
   return Number.isFinite(ms) ? ms : undefined;
 }
+
 export function evaluateFourDispatchGates(input: {
   targetOrderIds: readonly string[]; selectedOrderIds: readonly string[]; weaverNo: string;
   matchedAddressOptions: readonly string[]; selectedAddressText?: string; duplicateAddressDetected?: boolean;
@@ -326,92 +264,7 @@ export function evaluateFourDispatchGates(input: {
     maxSinglePackageFreightFen: maxSingleFen, blockingAlerts: cleanAlerts, refundedOrderIds,
   };
 }
-export interface MergeableLogisticsRow {
-  externalOrderId: string; trackingNo: string; parentExternalOrderId?: string;
-  carrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
-  pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[]; anomalyDesc?: string;
-}
-export function mergeLogisticsIntoMap<T extends MergeableLogisticsRow>(byKey: Map<string, T>, item: T): boolean {
-  const key = `${item.externalOrderId}::${item.trackingNo}`;
-  const prev = byKey.get(key);
-  if (!prev) { byKey.set(key, item); return false; }
-  if (!prev.parentExternalOrderId && item.parentExternalOrderId) prev.parentExternalOrderId = item.parentExternalOrderId;
-  if (!prev.carrierCode && item.carrierCode) prev.carrierCode = item.carrierCode;
-  if (!prev.courierName && item.courierName) prev.courierName = item.courierName;
-  if (!prev.courierPhone && item.courierPhone) prev.courierPhone = item.courierPhone;
-  if (!prev.stationPhone && item.stationPhone) prev.stationPhone = item.stationPhone;
-  if (item.pickedUpAtMs !== undefined) prev.pickedUpAtMs = prev.pickedUpAtMs !== undefined ? Math.min(prev.pickedUpAtMs, item.pickedUpAtMs) : item.pickedUpAtMs;
-  if (item.signedAtMs !== undefined) prev.signedAtMs = prev.signedAtMs !== undefined ? Math.max(prev.signedAtMs, item.signedAtMs) : item.signedAtMs;
-  if (item.anomalyTypes?.length) prev.anomalyTypes = [...new Set([...(prev.anomalyTypes ?? []), ...item.anomalyTypes])];
-  if (!prev.anomalyDesc && item.anomalyDesc) prev.anomalyDesc = item.anomalyDesc;
-  return true;
-}
-export function deduplicateScrapedLogistics(rows: readonly ScrapedShippedRow[]): { rows: MergeableLogisticsRow[]; mergedDuplicatesCount: number } {
-  const byKey = new Map<string, MergeableLogisticsRow>();
-  let mergedDuplicatesCount = 0;
-  for (const r of rows) {
-    const trackingNo = String(r.trackingNo ?? "").trim();
-    if (!trackingNo) continue;
-    const carrierCode = r.carrierCode ?? normalizeCarrierCode(r.carrierLabel);
-    const courierName = r.courierName?.trim() || undefined;
-    const courierPhone = r.courierPhone?.trim() || undefined;
-    const stationPhone = r.stationPhone?.trim() || undefined;
-    const pickedUpAtMs = r.pickedUpAtMs ?? parseCstDateTimeMs(r.pickedUpAtText);
-    const signedAtMs = r.signedAtMs ?? parseCstDateTimeMs(r.signedAtText);
-    const anomalies = (r.anomalyTypes ?? []).map((s) => s.trim()).filter(Boolean);
-    const anomalyDesc = r.anomalyDesc?.trim() || undefined;
-    for (const rawOrd of r.externalOrderIds) {
-      const externalOrderId = String(rawOrd ?? "").trim();
-      if (!externalOrderId) continue;
-      if (mergeLogisticsIntoMap(byKey, {
-        externalOrderId, trackingNo,
-        ...(carrierCode ? { carrierCode } : {}), ...(courierName ? { courierName } : {}),
-        ...(courierPhone ? { courierPhone } : {}), ...(stationPhone ? { stationPhone } : {}),
-        ...(pickedUpAtMs !== undefined ? { pickedUpAtMs } : {}), ...(signedAtMs !== undefined ? { signedAtMs } : {}),
-        ...(anomalies.length > 0 ? { anomalyTypes: [...new Set(anomalies)] } : {}), ...(anomalyDesc ? { anomalyDesc } : {}),
-      })) mergedDuplicatesCount++;
-    }
-  }
-  return { rows: [...byKey.values()], mergedDuplicatesCount };
-}
-function scanValidatedBillRows(
-  rows: readonly ScrapedBillDomRow[],
-  keyFn: (r: ScrapedBillDomRow, trackingNo: string) => string,
-  onRow: (trackingNo: string, amountFen: number, key: string) => void,
-): { errors: string[]; duplicatesSkipped: number } {
-  const seen = new Set<string>(), errors: string[] = [];
-  let duplicatesSkipped = 0;
-  for (const r of rows) {
-    const trackingNo = String(r.trackingNo ?? "").trim();
-    if (!trackingNo) continue;
-    if (!Number.isSafeInteger(r.amountFen)) { errors.push(`运单 ${trackingNo} 运费金额非法`); continue; }
-    const key = keyFn(r, trackingNo);
-    if (seen.has(key)) { duplicatesSkipped++; continue; }
-    seen.add(key);
-    onRow(trackingNo, r.amountFen, key);
-  }
-  return { errors, duplicatesSkipped };
-}
-export function extractPerLineScrapedBills(rows: readonly ScrapedBillDomRow[]) {
-  const bills: Array<{ trackingNo: string; totalCostFen: number; billKey: string; lineCount: number }> = [];
-  const { errors, duplicatesSkipped } = scanValidatedBillRows(
-    rows,
-    (r, t) => (String(r.billId ?? "").trim() ? `${t}|id:${String(r.billId).trim()}` : `${t}|${String(r.feeType ?? "").trim()}|${r.amountFen}|${String(r.settlementTimestamp ?? "").trim()}`),
-    (trackingNo, totalCostFen, billKey) => bills.push({ trackingNo, totalCostFen, billKey, lineCount: 1 }),
-  );
-  return errors.length > 0 ? { bills: [], errors, duplicatesSkipped } : { bills, errors: [], duplicatesSkipped };
-}
-export function aggregateScrapedBills(rows: readonly ScrapedBillDomRow[]) {
-  const byTrack = new Map<string, { trackingNo: string; totalCostFen: number; lineCount: number }>();
-  const { errors, duplicatesSkipped } = scanValidatedBillRows(
-    rows,
-    (r, t) => [t, r.feeType ?? "", r.amountFen, r.settlementTimestamp ?? "", r.billId ?? ""].map((v) => String(v).trim()).join("|"),
-    (t, fen) => { const p = byTrack.get(t); if (p) { p.totalCostFen += fen; p.lineCount += 1; } else byTrack.set(t, { trackingNo: t, totalCostFen: fen, lineCount: 1 }); },
-  );
-  const bills = [...byTrack.values()];
-  for (const b of bills) if (b.totalCostFen < 0) errors.push(`运单 ${b.trackingNo} 聚合运费为负（${b.totalCostFen} 分），请核对退款冲正行`);
-  return errors.length > 0 ? { bills: [], errors, duplicatesSkipped } : { bills, errors: [], duplicatesSkipped };
-}
+
 export function evaluateAftersaleGuard(card: OrderFulfillmentCard): { severity: "danger" | "warn" | "safe"; headline: string; bullets: string[] } {
   if (!card.found) {
     return { severity: "warn", headline: "后台暂未查到此订单号（可能尚未导单或非本平台单）", bullets: ["请先核实是否已在「导单」Tab 导入最新订单表，避免漏拦未开工退款。"] };
@@ -430,29 +283,7 @@ export function evaluateAftersaleGuard(card: OrderFulfillmentCard): { severity: 
     ? { severity: "danger", headline: "⛔ 严防手滑误同意：该订单已开工或已发出！请核查是否定制不可退 / 须退回平台站点检品！", bullets }
     : { severity: "safe", headline: "✅ 尚未开工：可安全同意退款（同步导入售后表将自动秒拦停派）", bullets };
 }
-export function evaluateShopSafetySwitches(s: ShopSwitchSnapshot): ShopSwitchAuditReport {
-  const origin = s.shipOriginText.trim();
-  const ret = s.defaultReturnAddressText.trim();
-  const rows: Array<[ShopSwitchAuditItem["id"], string, boolean, boolean, string, string, string]> = [
-    ["auto_merge", "1. 合并寄件设置 · 自动合并 = 关", s.autoMergeVisible && s.autoMergeEnabled !== null, s.autoMergeEnabled === false, "请打开「在线寄件 → 合并寄件设置」弹窗后再点巡检", "✅ 已关闭（安全）", "⛔ 当前为【开启】状态！跨织女同买家订单会自动合单撞车，请立即关闭！"],
-    ["ship_origin", "2. 发货地配置 = 系统计算发货地", Boolean(origin), origin.includes("系统计算"), "请在「地址库 → 发货地配置」页面巡检", `✅ 当前为「${origin}」`, `⛔ 当前为「${origin}」，异地织女发货易触发发货地准确率低风控，请改为「系统计算发货地」！`],
-    ["auto_ship", "3. 自动发货设置（一品一件揽收自动发）= 开", s.autoShipVisible && s.autoShipEnabled !== null, s.autoShipEnabled === true, "请在「在线寄件 → 自动发货设置」弹窗巡检", "✅ 已开启", "⚠️ 当前关闭，建议开启以防 24 小时揽收超时罚单"],
-    ["default_return", "4. 默认退货地址 = 平台退货仓", Boolean(ret), !SHORT_CODE_RE.test(ret.toUpperCase()), "请在「地址库」页面核对带有「默认退货地址」标记的记录", `✅ 当前默认退货地址：${ret.slice(0, 48)}`, `⛔ 危险：默认退货地址疑似指向织女短码（${ret.slice(0, 40)}），请改回平台退货站点！`],
-  ];
-  const items: ShopSwitchAuditItem[] = rows.map(([id, label, vis, ok, miss, okMsg, badMsg]) => ({ id, label, status: !vis ? "not_on_page" : ok ? "ok" : "violation", detail: !vis ? miss : ok ? okMsg : badMsg }));
-  return { hasViolation: items.some((i) => i.status === "violation"), items };
-}
-export function diffStockWaterlines(
-  plan: Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number }>,
-  shelfRows: readonly ScrapedGoodsStockRow[],
-): Array<{ skuCode: string; title: string; shelfStock: number | null; safeStock: number; readyStock: number; craftCapacity: number; oversellRisk: boolean }> {
-  const shelfMap = new Map(shelfRows.map((r) => [r.skuCode.trim().toUpperCase(), r]).filter(([k]) => Boolean(k)) as Array<[string, ScrapedGoodsStockRow]>);
-  return Object.entries(plan).map(([skuCode, v]) => {
-    const hit = shelfMap.get(skuCode.trim().toUpperCase());
-    const shelfStock = hit ? hit.shelfStock : null;
-    return { skuCode, title: hit?.title ?? skuCode, shelfStock, safeStock: v.totalSafeQty, readyStock: v.readyStock, craftCapacity: v.craftCapacity, oversellRisk: shelfStock !== null && shelfStock > v.totalSafeQty };
-  });
-}
+
 export function validateNewAddressForm(form: {
   alias: string; contactPhone: string; province: string; city: string; district: string; detail: string; aftersaleRemark?: string;
 }): { valid: boolean; errors: string[] } {
@@ -467,28 +298,8 @@ export function validateNewAddressForm(form: {
   ].filter((x): x is string => Boolean(x));
   return { valid: errors.length === 0, errors };
 }
-export function evaluateAddressDeleteLocks(input: {
-  targetWeaverNo: string; inFlightPackageCount: number | null; lock1UnknownReason?: string; rows: readonly ScrapedAddressRow[];
-}): AddressDeleteLockReport {
-  const cleanNo = input.targetWeaverNo.trim().toUpperCase();
-  const matching = input.rows.filter((r) => cleanNo.length > 0 && (r.weaverNo?.toUpperCase() === cleanNo || extractWeaverShortCode(r.fullRowText) === cleanNo));
-  const single = matching.length === 1 ? matching[0] : undefined;
-  const known = typeof input.inFlightPackageCount === "number" && Number.isSafeInteger(input.inFlightPackageCount) && input.inFlightPackageCount >= 0;
-  const lock1 = known && input.inFlightPackageCount === 0;
-  const lock2 = Boolean(single) && !single!.isDefaultAddress && !/默认/.test(single!.first5ColsText);
-  const lock3 = matching.length === 1;
-  const locks: AddressDeleteLockReport["locks"] = [
-    { lockNo: 1, label: "锁 1 · 后台零在途抖店包裹", passed: lock1, detail: !known ? `⛔ ${input.lock1UnknownReason || "无法确认后台在途包裹数（离线或后台未返回），按安全默认禁止删除！"}` : lock1 ? "✅ 后台核验全链路无在途抖店包裹" : `⛔ 仍有 ${input.inFlightPackageCount} 笔在途抖店包裹，严禁删址或冷降级！` },
-    { lockNo: 2, label: "锁 2 · 非默认发/退货地址（前 5 列不含「默认」）", passed: lock2, detail: !single ? "等待锁 3 唯一命中目标行后核验" : lock2 ? "✅ 前 5 列不含「默认」字样，确认非默认发/退货地址" : "⛔ 危险：该行前 5 列含「默认」标签（抖店默认地址仍显示删除按钮），严禁删除！" },
-    { lockNo: 3, label: "锁 3 · 短码唯一命中 1 条记录", passed: lock3, detail: lock3 ? `✅ 唯一命中 rowKey=${single!.rowKey}（${cleanNo}）` : matching.length === 0 ? `未在地址库找到短码 ${cleanNo}（请核对短码或检查是否已被删除）` : `⛔ 危险：短码 ${cleanNo} 命中 ${matching.length} 条记录，禁止删除！` },
-  ];
-  return { safeToDelete: locks.every((l) => l.passed), locks, targetRowKey: single?.rowKey, remoteNoRecordRows: input.rows.filter((r) => r.isRemoteNoRecord) };
-}
+
 const cstDate = (ms: number): Date => new Date(ms + 8 * 3_600_000);
-export const getCstDateKey = (nowMs: number = Date.now()): string => {
-  const c = cstDate(nowMs);
-  return `${c.getUTCFullYear()}-${pad2(c.getUTCMonth() + 1)}-${pad2(c.getUTCDate())}`;
-};
 export const formatCstHm = (tsMs: number): string => {
   const c = cstDate(tsMs);
   return `${pad2(c.getUTCHours())}:${pad2(c.getUTCMinutes())}`;

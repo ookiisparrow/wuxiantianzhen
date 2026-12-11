@@ -48,7 +48,7 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.systemHealthCheck", "admin.workstationHeartbeat", "admin.listDeadLetters", "admin.resolveDeadLetter",
   ]],
   [memoizeChunk(() => import("./routes/system.ts")), [
-    "webhook.wxpay", "webhook.kuaidi100", "cron.dispatchTick", "cron.fiveMinuteWatchdog",
+    "system.health", "webhook.wxpay", "webhook.kuaidi100", "cron.dispatchTick", "cron.fiveMinuteWatchdog",
     "cron.dailySettleAndReconcile", "cron.dailyDueAndStockAlert", "cron.weeklyGovernance",
   ]],
 ];

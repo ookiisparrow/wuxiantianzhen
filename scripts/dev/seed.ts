@@ -15,7 +15,7 @@ import {
   hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
   type DbAdapter,
 } from "@wxtz/cloud";
-import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS } from "./catalog.mjs";
+import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./catalog.mjs";
 
 export interface SeedOptions {
   nowUtcMs: number;
@@ -93,33 +93,85 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
 
   await putAll<PatternDoc>(
     COLLECTIONS.PATTERNS,
-    BASE_PATTERNS.map((p): PatternDoc => ({ ...p, authorUserId: "usr_admin_local", updatedAt: now })),
+    [
+      ...BASE_PATTERNS,
+      {
+        _id: "pat_test_01",
+        skuCode: "TZ-TEST-01",
+        version: 1,
+        status: "approved" as const,
+        parts: [
+          {
+            partName: "主体",
+            steps: mkPatternSteps([
+              [1, "奶白 环起 6X", 6],
+              [2, "6V（共 12 针）", 12],
+              [3, "不加不减 12X，塞棉收口留长线", 12],
+            ]),
+          },
+          {
+            partName: "挂绳",
+            steps: mkPatternSteps([[1, "粉色 锁针 15CH 做顶部挂绳", 15]]),
+          },
+        ],
+      },
+    ].map((p): PatternDoc => ({ ...p, authorUserId: "usr_admin_local", updatedAt: now })),
   );
 
   await putAll<StyleDoc>(
     COLLECTIONS.STYLES,
-    BASE_STYLES.map((s): StyleDoc => ({
-      ...STYLE_DEFAULTS, ...s,
-      materialCostFen: asFen(s.materialCostFen),
-      yarnPoolAccrualFen: asFen(s.yarnPoolAccrualFen),
-      craftFeeFen: asFen(s.craftFeeFen),
-    })),
+    [
+      ...BASE_STYLES.map((s): StyleDoc => ({
+        ...STYLE_DEFAULTS, ...s,
+        materialCostFen: asFen(s.materialCostFen),
+        yarnPoolAccrualFen: asFen(s.yarnPoolAccrualFen),
+        craftFeeFen: asFen(s.craftFeeFen),
+      })),
+      {
+        ...STYLE_DEFAULTS,
+        _id: "TZ-TEST-01",
+        name: "天真宝宝·全链路实测挂件",
+        standardMin: 45,
+        patternId: "pat_test_01",
+        yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 15 }, { yarnCode: "YARN-PINK-02", netWeightG: 8 }],
+        materialCostFen: asFen(206),
+        yarnPoolAccrualFen: asFen(300),
+        craftFeeFen: asFen(1500),
+        doudianProductId: "3858465159429357869",
+        autoSyncDoudianStock: false,
+      },
+    ],
   );
 
   await putAll<ProductDoc>(
     COLLECTIONS.PRODUCTS,
-    BASE_PRODUCTS.map(([_id, skuCode, saleType, title, asset, price, sortOrder]): ProductDoc => ({
-      _id, skuCode, saleType, title,
-      coverFileIds: [`cloud://local/${asset}_cover.jpg`], detailFileIds: [`cloud://local/${asset}_detail.jpg`],
-      priceFen: asFen(price), buyerShipFeeFen: ZERO_FEN,
-      etaText: saleType === "ready_stock" ? "48小时内发出" : "3-5天发出",
-      sortOrder, isOnSale: true, updatedAt: now,
-    })),
+    [
+      ...BASE_PRODUCTS.map(([_id, skuCode, saleType, title, asset, price, sortOrder]): ProductDoc => ({
+        _id, skuCode, saleType, title,
+        coverFileIds: [`cloud://local/${asset}_cover.jpg`], detailFileIds: [`cloud://local/${asset}_detail.jpg`],
+        priceFen: asFen(price), buyerShipFeeFen: ZERO_FEN,
+        etaText: saleType === "ready_stock" ? "48小时内发出" : "3-5天发出",
+        sortOrder, isOnSale: true, updatedAt: now,
+      })),
+      {
+        _id: "prod_test_ready", skuCode: "TZ-TEST-01", saleType: "ready_stock",
+        title: "天真宝宝·全链路实测挂件（48小时内发出）",
+        coverFileIds: ["cloud://local/sasa_cover.jpg"], detailFileIds: ["cloud://local/sasa_detail.jpg"],
+        priceFen: asFen(1990), buyerShipFeeFen: ZERO_FEN, etaText: "48小时内发出", sortOrder: 5, isOnSale: true, updatedAt: now,
+      },
+      {
+        _id: "prod_test_mto", skuCode: "TZ-TEST-01", saleType: "made_to_order",
+        title: "天真宝宝·全链路实测挂件（手艺人现钩）",
+        coverFileIds: ["cloud://local/sasa_cover.jpg"], detailFileIds: ["cloud://local/sasa_detail.jpg"],
+        priceFen: asFen(1990), buyerShipFeeFen: ZERO_FEN, etaText: "3-5天发出", sortOrder: 6, isOnSale: true, updatedAt: now,
+      },
+    ],
   );
 
   // 2) Users, reviewer, decisions, addresses, funnel, stock, bag stickers
   const liveCard = encryptBankCard("6214830012348821", opts.bankCryptoSecret);
   const mpCard = encryptBankCard("6214830099990002", opts.bankCryptoSecret);
+  const e2eCard = encryptBankCard("6214830026901001", opts.bankCryptoSecret);
   const mkUser = (spec: Partial<UserDoc> & UserRequired): UserDoc => ({
     tags: [], acceptsTrial: false, restDays: [], stockQuota: {}, speedFactor: 1.0, consecutiveTimeouts: 0, updatedAt: now, ...spec,
   });
@@ -133,6 +185,15 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
       acceptingOrders: true, dailyCapacityMin: 360, creditScore: 120, shippingMode: "auto_pickup",
       doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-WV-JZH-001-林织巧",
       defaultSendAddrId: "addr_w_live_01", savedYarnDraft: { "YARN-WHITE-01": 1 }, createdAt: now - 30 * DAY_MS,
+    }),
+    mkUser({
+      _id: "usr_e2e_weaver_zj01", phone: "13900026901", weaverOpenid: "oid_e2e_weaver_zj01", nickname: "测试织女甲（杭州主测）",
+      roles: ["weaver"], verifyLevel: "payee", realName: "测试织女甲", bankName: "招商银行杭州富阳支行",
+      bankCardLast4: e2eCard.last4, bankCardEncrypted: e2eCard.encrypted,
+      pool: "live", weaverNo: "ZJ26901", funnelStage: "approved", regionCode: "jzh", cityQuotaKey: "浙江省-杭州市",
+      acceptingOrders: true, dailyCapacityMin: 360, creditScore: 120, shippingMode: "auto_pickup",
+      doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26901-测试织女甲",
+      defaultSendAddrId: "addr_e2e_zj01", tags: ["e2e_exp", "d1_live_primary"], createdAt: now - 15 * DAY_MS,
     }),
     mkUser({
       _id: SEED.weaverMp.userId, phone: "13800002222", weaverOpenid: SEED.weaverMp.openid, nickname: "沈巧手（演示织女2）",
@@ -172,6 +233,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
 
   await putAll<AddressDoc>(COLLECTIONS.ADDRESSES, ([
     ["addr_w_live_01", SEED.weaverLive.userId, "weaver_send", "林织巧", "13800001111", "浙江省", "嘉兴市", "南湖区", "凌公塘路 88 号"],
+    ["addr_e2e_zj01", "usr_e2e_weaver_zj01", "weaver_send", "测试织女甲", "13800138001", "浙江省", "杭州市", "富阳区", "测试大道88号1幢"],
     ["addr_w_mp_02", SEED.weaverMp.userId, "weaver_send", "沈巧手", "13800002222", "江苏省", "苏州市", "吴中区", "东吴北路 66 号"],
     ["addr_w_cand_01", SEED.candidate.userId, "weaver_send", "周新织女", "13900008888", "浙江省", "杭州市", "拱墅区", "湖墅南路 120 号"],
     ["addr_b_demo_01", SEED.buyer.userId, "buyer_recv", "陈买家", SEED.buyer.phone, "浙江省", "杭州市", "西湖区", "文三路 99 号"],
@@ -192,6 +254,7 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     [SEED.weaverLive.userId, "TZ-SASA-01", [2, 1]],
     [SEED.weaverMp.userId, "TZ-SASA-01", [1]],
     [SEED.weaverLive.userId, "TZ-PAPA-01", [1]],
+    ["usr_e2e_weaver_zj01", "TZ-TEST-01", [2, 1]],
   ] as const).map(([weaverId, skuCode, ages]): WeaverStockDoc => ({
     _id: weaverStockId(weaverId, skuCode), weaverId, skuCode,
     availableQty: ages.length, reservedQty: 0, reservations: [],
@@ -200,10 +263,15 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   })));
 
   await putAll<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, [
-    ...SEED.weaverLive.bags.map((code) => ({ code, weaverId: SEED.weaverLive.userId })),
-    ...SEED.weaverMp.bags.map((code) => ({ code, weaverId: SEED.weaverMp.userId })),
-  ].map(({ code, weaverId }): BagStickerDoc => ({
-    _id: bagStickerId(code), code, weaverId, batchId: "BATCH_DEV_01", status: "unused", version: 1,
+    ...SEED.weaverLive.bags.map((code) => ({ code, weaverId: SEED.weaverLive.userId, batchId: "BATCH_DEV_01" })),
+    ...SEED.weaverMp.bags.map((code) => ({ code, weaverId: SEED.weaverMp.userId, batchId: "BATCH_DEV_01" })),
+    ...Array.from({ length: 5 }, (_, i) => ({
+      code: `ZJ26901-E2E-${String(i + 1).padStart(3, "0")}`,
+      weaverId: "usr_e2e_weaver_zj01",
+      batchId: "BATCH_E2E_ZJ26901",
+    })),
+  ].map(({ code, weaverId, batchId }): BagStickerDoc => ({
+    _id: bagStickerId(code), code, weaverId, batchId, status: "unused", version: 1,
   })));
 
   // 3) Operational packages, external order index, dispatch offers, photo reviews, tickets

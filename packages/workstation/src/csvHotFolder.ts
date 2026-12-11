@@ -17,6 +17,7 @@ import { MAX_PROCESSED_CSV_HASHES, sanitizeProcessedCsvHashes } from "./stateSto
 export const DEFAULT_MAX_PAIR_AGE_DIFF_MS = 30 * 60_000;
 export const DEFAULT_CSV_HOT_FOLDER_CHUNK_SIZE = 250;
 export const MAX_CSV_HOT_FOLDER_CHUNK_SIZE = 250;
+export const MAX_CLOUD_SHIPPING_BILL_BATCH_SIZE = 5000;
 export const UNPAIRED_ORDERS_DEFER_REASON = "未检测到同批次售后导出表（2 跳），按 Fail-Closed 暂缓订单入库防漏拦退单";
 
 const TEMP_SUFFIXES = [".crdownload", ".part", ".tmp", ".download", ".partial"] as const;
@@ -65,6 +66,44 @@ function archiveFileSafely(hotFolderDir: string, filePath: string, fileName: str
     if (err && typeof err === "object" && (err as { code?: unknown }).code === "EXDEV") { fs.copyFileSync(filePath, targetPath); fs.unlinkSync(filePath); return; }
     throw err;
   }
+}
+
+function chunkShippingBillsByTrackingNo(
+  bills: readonly ParsedDouyinShippingBillCsvRow[],
+  maxChunkSize: number,
+  maxCloudBatchSize = MAX_CLOUD_SHIPPING_BILL_BATCH_SIZE,
+): ParsedDouyinShippingBillCsvRow[][] {
+  if (bills.length === 0) return [];
+  const groups: ParsedDouyinShippingBillCsvRow[][] = [];
+  const groupIndexByTrack = new Map<string, number>();
+  for (const bill of bills) {
+    const track = String(bill.trackingNo ?? "").trim();
+    if (!track) {
+      groups.push([bill]);
+      continue;
+    }
+    const existingIdx = groupIndexByTrack.get(track);
+    if (existingIdx !== undefined) groups[existingIdx]!.push(bill);
+    else {
+      groupIndexByTrack.set(track, groups.length);
+      groups.push([bill]);
+    }
+  }
+  const chunks: ParsedDouyinShippingBillCsvRow[][] = [];
+  let current: ParsedDouyinShippingBillCsvRow[] = [];
+  for (const group of groups) {
+    if (group.length > maxCloudBatchSize) {
+      const track = String(group[0]?.trackingNo ?? "").trim();
+      throw new Error(`运单号 ${track} 含 ${group.length} 条账单记录，超过单批上限 ${maxCloudBatchSize}，无法不拆单提交`);
+    }
+    if (current.length > 0 && current.length + group.length > maxChunkSize) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 
 function listCandidateFiles(dir: string): Array<{ fileName: string; filePath: string; mtimeMs: number }> {
@@ -167,22 +206,34 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   }
 
   const commitChunkedFiles = async <T extends ParsedFileBase & { kind: DetectedDouyinCsvKind }, R>(
-    files: readonly T[], getItems: (f: T) => readonly R[], action: string, payloadKey: string, failLabel: string,
+    files: readonly T[],
+    getChunks: (f: T) => readonly (readonly R[])[],
+    action: string,
+    payloadKey: string,
+    failLabel: string,
   ): Promise<number> => {
     let total = 0;
     for (const f of files) {
-      const items = getItems(f);
       let ok = true;
-      if (opts.cloud && items.length > 0) {
-        try { for (const chunk of chunkArray(items, chunkSize)) await opts.cloud.invoke(action, { [payloadKey]: chunk }); total += items.length; }
-        catch (err) { ok = false; errors.push(`${f.fileName}: ${failLabel} (${errMsg(err)})`); }
+      try {
+        const chunks = getChunks(f);
+        if (opts.cloud) {
+          for (const chunk of chunks) {
+            if (chunk.length === 0) continue;
+            await opts.cloud.invoke(action, { [payloadKey]: chunk });
+            total += chunk.length;
+          }
+        }
+      } catch (err) {
+        ok = false;
+        errors.push(`${f.fileName}: ${failLabel} (${errMsg(err)})`);
       }
       if (ok) markCommitted(f);
     }
     return total;
   };
-  committedLogistics = await commitChunkedFiles(logisticsFiles, (f) => f.rows, "admin.importDouyinLogistics", "rows", "物流回导入库失败");
-  committedBills = await commitChunkedFiles(shippingBillFiles, (f) => f.bills, "admin.reconcileDouyinShippingBills", "bills", "运费账单对账失败");
+  committedLogistics = await commitChunkedFiles(logisticsFiles, (f) => chunkArray(f.rows, chunkSize), "admin.importDouyinLogistics", "rows", "物流回导入库失败");
+  committedBills = await commitChunkedFiles(shippingBillFiles, (f) => chunkShippingBillsByTrackingNo(f.bills, chunkSize), "admin.reconcileDouyinShippingBills", "bills", "运费账单对账失败");
 
   const nextProcessedHashes = sanitizeProcessedCsvHashes(workingHashes, MAX_PROCESSED_CSV_HASHES) ?? {};
   if (hashesChanged) opts.onProcessedHashesChange?.(nextProcessedHashes);

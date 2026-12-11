@@ -12,6 +12,7 @@ import {
   type DoudianExportTriggerResult,
   type DoudianListingDraftSpec,
   type DoudianListingReadback,
+  type EnvStage,
   type FrontierPushEvent,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "./ariaHealer.ts";
@@ -30,6 +31,7 @@ import {
   DEFAULT_OUTBOUND_RATE_BUDGET,
   DoudianOutboundLimiter,
   type DoudianOutboundWriteAction,
+  type LiveDoudianWriteTarget,
   type OutboundRateBudgetConfig,
   type RiskForensicsStore,
 } from "./ego/riskForensics.ts";
@@ -239,7 +241,8 @@ export interface EgoBrowserTransport {
   }): Promise<StockDrawerExecutionResult>;
   readonly supportsPipelinedSubmitHook?: boolean;
   executeOnlinePostGroup(params: {
-    input: DispatchGroupExecutionInput; locators: DoudianLocatorsConfig["writers"]["onlinePost"]; beforeSubmitClick?: () => Promise<void>;
+    input: DispatchGroupExecutionInput; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+    beforeSubmitClick?: () => Promise<void>; shouldAbort?: () => boolean;
   }): Promise<DispatchGroupExecutionResult>;
   executeAddressModalPrefill(params: {
     input: AddressPrefillExecutionInput; locators: DoudianLocatorsConfig["writers"]["addressModal"];
@@ -247,7 +250,7 @@ export interface EgoBrowserTransport {
   probeOnlinePostDom?(params: { locators: DoudianLocatorsConfig["writers"]["onlinePost"] }): Promise<OnlinePostDomProbeResult>;
   recoverBrowserNetwork?(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
   cancelOnlinePostPickup?(params: {
-    externalOrderId: string; trackingNo?: string; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+    externalOrderId: string; trackingNo?: string; weaverNo?: string; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
   }): Promise<CancelPickupExecutionResult>;
   close?(): Promise<void>;
 }
@@ -272,6 +275,13 @@ export interface EgoScriptClockOptions {
   sleepJumpThresholdMs?: number;
   postWakeGraceMs?: number;
   wakeRetryDelayMs?: number;
+}
+
+export class AbortedBeforeSubmitError extends Error {
+  constructor(message = "ABORTED_BEFORE_SUBMIT: 收到停止指令，Phase 3 下单前已中止") {
+    super(message);
+    this.name = "AbortedBeforeSubmitError";
+  }
 }
 
 class SystemSleepInterruptError extends Error {
@@ -467,10 +477,16 @@ const _wxtzForensics = await (async () => {
     const drained = await page.evaluate(() => {
       const log = Array.isArray(window.__wxtzFlightLog) ? window.__wxtzFlightLog.slice(-60) : [];
       const d = window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object" ? window.__wxtzRateLimiterDelta : null;
+      const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
+      const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
+      if (d) {
+        d.timestamps = [];
+        d.heavyTimestamps = [];
+      }
       const lastRisk = [...log].reverse().find((r) => r && (r.riskKind === "captcha" || r.riskKind === "auth_expired")) || null;
       return {
         flightLog: log,
-        rateDelta: { timestamps: Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [], heavyTimestamps: Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [] },
+        rateDelta: { timestamps: deltaTimestamps, heavyTimestamps: deltaHeavyTimestamps },
         pageUrl: String(location.href || ""), triggerPath: lastRisk?.path ? String(lastRisk.path) : "", verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
       };
     });
@@ -669,7 +685,11 @@ function processRpcBookingResult(
 export function createEgoCliTransport(opts: {
   egoBinPath?: string; spaceName?: string; keepSpaceOpen?: boolean; persistentSession?: boolean;
   doudianOrigin?: string; forensics?: RiskForensicsStore; incidentsDir?: string | null;
-  getCloudEndpointUrl?: () => string; rateBudget?: Partial<OutboundRateBudgetConfig>;
+  getCloudEndpointUrl?: () => string; getSourceCloudEndpointUrl?: () => string | undefined;
+  getCloudEnvStage?: () => EnvStage | undefined; getSourceEnvStage?: () => EnvStage | undefined;
+  getPendingCancelWeaverNo?: () => string | undefined;
+  shouldAbort?: () => boolean;
+  rateBudget?: Partial<OutboundRateBudgetConfig>;
   clock?: EgoScriptClockOptions;
 } = {}): EgoBrowserTransport {
   const egoBin = resolveEgoBin(opts.egoBinPath);
@@ -682,9 +702,20 @@ export function createEgoCliTransport(opts: {
   const inPageRateOpts = resolveInPageRateBudget(opts.rateBudget);
   const nodeLimiter = new DoudianOutboundLimiter(inPageRateOpts);
 
-  const checkWriteAllowed = (action: DoudianOutboundWriteAction) => {
+  const checkWriteAllowed = (action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget) => {
     const cloudUrl = (opts.getCloudEndpointUrl?.() ?? process.env.WXTZ_CLOUD_API_URL ?? "").trim();
-    if (cloudUrl) assertLiveDoudianWriteAllowed({ cloudEndpointUrl: cloudUrl, doudianOrigin, action });
+    const sourceUrl = (opts.getSourceCloudEndpointUrl?.() ?? "").trim();
+    const envStage = opts.getCloudEnvStage?.();
+    const sourceEnvStage = opts.getSourceEnvStage?.();
+    assertLiveDoudianWriteAllowed({
+      cloudEndpointUrl: cloudUrl,
+      ...(sourceUrl ? { sourceCloudEndpointUrl: sourceUrl } : {}),
+      ...(envStage ? { envStage } : {}),
+      ...(sourceEnvStage ? { sourceEnvStage } : {}),
+      doudianOrigin,
+      action,
+      ...(target ? { target } : {}),
+    });
   };
 
   const ingestTransportForensics = <T extends object>(
@@ -1225,8 +1256,11 @@ return await page.evaluate(async ({ ids, pageUrl }) => {
     fetchProductSkuPreview,
 
     async executeDirectStockUpdate({ productId, skuId, skuCode, currentStock, targetStock, reqToken }) {
-      checkWriteAllowed("stock_update");
       const cleanPid = String(productId ?? "").trim(), cleanSkuId = String(skuId ?? "").trim(), cleanCode = String(skuCode ?? "").trim(), cleanTok = String(reqToken ?? "").trim();
+      checkWriteAllowed("stock_update", {
+        ...(cleanPid ? { productIds: [cleanPid] } : {}),
+        ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
+      });
       const safeCur = Math.max(0, Math.floor(currentStock)), safeTarget = Math.max(0, Math.floor(targetStock));
       if (!cleanPid || !cleanSkuId) return { ok: false, skuCode: cleanCode, ...(cleanPid ? { productId: cleanPid } : {}), previousStock: safeCur, error: "直连改库存缺少 productId / skuId" };
       if (safeTarget === safeCur) return { ok: true, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, readbackStock: safeCur };
@@ -1317,7 +1351,8 @@ return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind,
     },
 
     async executeCloneListing({ cloneUrl, spec, locators, screenshotPath, verifySelectorOnly }) {
-      checkWriteAllowed("product_clone");
+      const cloneSkus = [...new Set([spec?.skuCode, ...(spec?.skus ?? []).map((s) => s?.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
+      checkWriteAllowed("product_clone", cloneSkus.length > 0 ? { skuCodes: cloneSkus } : undefined);
       return runEgoPage<CloneListingExecutionResult>({
         timeoutMs: 110_000, ratePath: "/product/tproduct/create",
         buildBody: () => `
@@ -1439,7 +1474,11 @@ return {
     },
 
     async executeStockDrawerUpdate({ skuCode, productId, targetStock, locators }) {
-      checkWriteAllowed("stock_update");
+      const cleanPid = String(productId ?? "").trim(), cleanCode = String(skuCode ?? "").trim();
+      checkWriteAllowed("stock_update", {
+        ...(cleanPid ? { productIds: [cleanPid] } : {}),
+        ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
+      });
       return runEgoPage<StockDrawerExecutionResult>({
         timeoutMs: 75_000, ratePath: "/stock/manage/edit",
         buildBody: () => `
@@ -1529,8 +1568,12 @@ return {
       });
     },
 
-    async executeOnlinePostGroup({ input, locators, beforeSubmitClick }) {
-      if (input.mode !== "assist_fill" && !input.dryRunReset) checkWriteAllowed("dispatch_submit");
+    async executeOnlinePostGroup({ input, locators, beforeSubmitClick, shouldAbort: callShouldAbort }) {
+      const checkAborted = () => Boolean(callShouldAbort?.() || opts.shouldAbort?.());
+      if (input.mode !== "assist_fill" && !input.dryRunReset) {
+        const wNo = String(input.weaverNo ?? "").trim();
+        checkWriteAllowed("dispatch_submit", wNo ? { weaverNos: [wNo] } : undefined);
+      }
       const onlinePostRatePath = input.mode === "assist_fill" || input.dryRunReset ? "/api/order/searchlist" : "/api/order/create_online_send_track_nos_and_deliver_goods";
 
       if (input.mode === "full_auto" && input.preferDirectRpc !== false && !input.dryRunReset) {
@@ -1721,7 +1764,37 @@ return await page.evaluate(async ({ inp }) => {
             ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
           };
         }
-        if (beforeSubmitClick) await beforeSubmitClick();
+        try {
+          if (beforeSubmitClick) await beforeSubmitClick();
+        } catch (err) {
+          if (err instanceof AbortedBeforeSubmitError || checkAborted()) {
+            rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
+            await finishNonPersistentSpace();
+            return {
+              ok: true,
+              firstSnapshot: rpcPhase1.firstSnapshot,
+              secondSnapshot: rpcPhase1.secondSnapshot,
+              submitted: false,
+              ambiguous: false,
+              capturedTrackingNos: [],
+              steps: rpcSteps,
+            };
+          }
+          throw err;
+        }
+        if (checkAborted()) {
+          rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
+          await finishNonPersistentSpace();
+          return {
+            ok: true,
+            firstSnapshot: rpcPhase1.firstSnapshot,
+            secondSnapshot: rpcPhase1.secondSnapshot,
+            submitted: false,
+            ambiguous: false,
+            capturedTrackingNos: [],
+            steps: rpcSteps,
+          };
+        }
 
         const rpcPhase3Raw = await runEgoPage<{ bookRes: RawFetchResult; verifyRes?: RawFetchResult }>({
           timeoutMs: 45_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:rpcPhase3",
@@ -2044,12 +2117,58 @@ return {
 
       const gateVerdict = verifyOnlinePostSnapshotsBeforeSubmit(input, phase1.firstSnapshot, phase1.secondSnapshot);
       const steps = [...(phase1.steps ?? [])];
-      if (!gateVerdict.passed && input.mode !== "assist_fill") {
-        steps.push(`⛔ Node 5 锁校验未通过（未点击提交）：${gateVerdict.reason ?? "安全锁拦截"}`);
+      const riskBlocked = Boolean(phase1.authRedirected || phase1.captchaDetected);
+      if (riskBlocked || (!gateVerdict.passed && input.mode !== "assist_fill" && !input.dryRunReset)) {
+        const riskErr = phase1.authRedirected
+          ? "AUTH_EXPIRED: 抖店登录已失效，已中止发件"
+          : phase1.captchaDetected
+            ? "CAPTCHA_REQUIRED: 触发抖店安全验证，已中止发件"
+            : undefined;
+        steps.push(`⛔ Node 5 锁校验未通过（未点击提交）：${riskErr ?? gateVerdict.reason ?? "安全锁拦截"}`);
         await finishNonPersistentSpace();
-        return { ok: true, firstSnapshot: phase1.firstSnapshot, secondSnapshot: phase1.secondSnapshot, submitted: false, capturedTrackingNos: [], steps };
+        return {
+          ok: !riskBlocked,
+          firstSnapshot: phase1.firstSnapshot,
+          secondSnapshot: phase1.secondSnapshot,
+          submitted: false,
+          capturedTrackingNos: [],
+          steps,
+          ...(riskErr ? { error: riskErr } : {}),
+        };
       }
-      if (input.mode === "full_auto" && beforeSubmitClick) await beforeSubmitClick();
+      if (input.mode === "full_auto" && !input.dryRunReset) {
+        try {
+          if (beforeSubmitClick) await beforeSubmitClick();
+        } catch (err) {
+          if (err instanceof AbortedBeforeSubmitError || checkAborted()) {
+            steps.push("⛔ 收到停止/熔断指令，DOM Phase 3 下单前已中止（未提交）");
+            await finishNonPersistentSpace();
+            return {
+              ok: true,
+              firstSnapshot: phase1.firstSnapshot,
+              secondSnapshot: phase1.secondSnapshot,
+              submitted: false,
+              ambiguous: false,
+              capturedTrackingNos: [],
+              steps,
+            };
+          }
+          throw err;
+        }
+        if (checkAborted()) {
+          steps.push("⛔ 收到停止/熔断指令，DOM Phase 3 下单前已中止（未提交）");
+          await finishNonPersistentSpace();
+          return {
+            ok: true,
+            firstSnapshot: phase1.firstSnapshot,
+            secondSnapshot: phase1.secondSnapshot,
+            submitted: false,
+            ambiguous: false,
+            capturedTrackingNos: [],
+            steps,
+          };
+        }
+      }
 
       const phase3 = await runEgoPage<{
         ok: boolean; submitted: boolean; ambiguous?: boolean; awaitingHumanConfirm?: boolean; resetDone?: boolean;
@@ -2064,7 +2183,22 @@ const TARGET_IDS = (INPUT.targetOrderIds || []).map((s) => String(s).trim()).fil
 const CANCELLED_ROW_RE = /商家取消|已取消|已取消寄件|取消寄件成功|运单已作废|已作废|已关闭|退款成功/;
 let submitted = false, ambiguous = false, awaitingHumanConfirm = false, resetDone = false, submitError = undefined;
 
-if (INPUT.mode === "confirm_once") {
+if (INPUT.dryRunReset) {
+  resetDone = true;
+  await page.evaluate(async ({ loc }) => {
+    ${DOM_HELPERS_JS}
+    const drawer = findDrawer(loc.drawerContainer);
+    if (drawer) {
+      const closeBtn = drawer.querySelector("button[aria-label='Close'], [class*='drawer-close'], [class*='modal-close']") || [...drawer.querySelectorAll("button")].find((b) => isVis(b) && /^(?:取\\s*消|关\\s*闭)$/.test(norm(b)));
+      if (closeBtn) closeBtn.click();
+    }
+    await sleepIn(300);
+    const searchEl = findOrderInput(loc);
+    if (searchEl && "value" in searchEl) setNative(searchEl, "");
+    for (const cb of document.querySelectorAll("tbody input[type='checkbox']:checked")) if (isVis(cb)) cb.click();
+  }, { loc: LOC });
+  localSteps.push("自检真单演练：已完成双快照回读，未点击提交，并已关闭抽屉清空搜索态");
+} else if (INPUT.mode === "confirm_once") {
   awaitingHumanConfirm = true;
   await page.evaluate(({ loc }) => {
     ${DOM_HELPERS_JS}
@@ -2143,21 +2277,6 @@ if (INPUT.mode === "confirm_once") {
       scrapedTrackingNos.push(...scraped);
     }
   }
-} else if (INPUT.mode === "assist_fill" && INPUT.dryRunReset) {
-  resetDone = true;
-  await page.evaluate(async ({ loc }) => {
-    ${DOM_HELPERS_JS}
-    const drawer = findDrawer(loc.drawerContainer);
-    if (drawer) {
-      const closeBtn = drawer.querySelector("button[aria-label='Close'], [class*='drawer-close'], [class*='modal-close']") || [...drawer.querySelectorAll("button")].find((b) => isVis(b) && /^(?:取\\s*消|关\\s*闭)$/.test(norm(b)));
-      if (closeBtn) closeBtn.click();
-    }
-    await sleepIn(300);
-    const searchEl = findOrderInput(loc);
-    if (searchEl && "value" in searchEl) setNative(searchEl, "");
-    for (const cb of document.querySelectorAll("tbody input[type='checkbox']:checked")) if (isVis(cb)) cb.click();
-  }, { loc: LOC });
-  localSteps.push("自检真单演练：已完成双快照回读，未点击提交，并已关闭抽屉清空搜索态");
 } else if (INPUT.mode === "assist_fill") {
   localSteps.push("assist_fill 模式：已保留填单页面供人工检查，未点击提交"); _keepPage = true;
 }
@@ -2246,8 +2365,9 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
       });
     },
 
-    async cancelOnlinePostPickup({ externalOrderId, trackingNo, locators }) {
-      checkWriteAllowed("cancel_pickup");
+    async cancelOnlinePostPickup({ externalOrderId, trackingNo, weaverNo, locators }) {
+      const wNo = String(weaverNo ?? opts.getPendingCancelWeaverNo?.() ?? "").trim();
+      checkWriteAllowed("cancel_pickup", wNo ? { weaverNos: [wNo] } : undefined);
       const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", cleanTrack = (trackingNo ?? "").trim();
       const raw = await runEgoPage<
         Partial<CancelPickupExecutionResult> & { finalObs?: { afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number } }

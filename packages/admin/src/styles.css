@@ -57,10 +57,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .seg-nav-btn { min-height: 30px; padding: 0 16px; display: inline-flex; align-items: center; gap: 6px; }
 .env-btn.active, .seg-nav-btn.active { background: var(--card); color: var(--ink); font-weight: 600; border-color: var(--line); box-shadow: 0 1px 3px rgba(17,24,39,0.12); }
 .env-btn.is-local.active { color: #B45309; } .env-btn.is-cloud.active { color: var(--ink); }
+.env-btn.is-staging.active { color: #1D4ED8; background: #EFF6FF; border-color: #BFDBFE; }
+.env-btn.is-prod.active { color: var(--ok); background: var(--ok-soft); border-color: var(--ok-line); }
+.env-btn:disabled { opacity: 0.42; color: var(--ink-sub); cursor: not-allowed; }
 .env-pill-static {
   display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
   white-space: nowrap; margin-left: 2px; background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-line);
 }
+.env-pill-static.is-staging { background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE; }
+.env-pill-static.is-prod { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-line); }
 .status-summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }
 .status-summary-card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--card); display: flex; flex-direction: column; gap: 3px; }
 .offline-banner {
@@ -188,6 +193,9 @@ dialog.modal-dialog::backdrop { background: rgba(17, 24, 39, 0.56); }
   border-bottom: 1px solid transparent; padding: env(safe-area-inset-top, 0px) 20px 0; transition: border-color 220ms ease, box-shadow 220ms ease, background-color 220ms ease;
 }
 .glass-topbar.is-scrolled { background: rgba(255,255,255,0.88); border-bottom-color: var(--line); box-shadow: 0 6px 24px -16px rgba(17,24,39,0.22); }
+.app-topbar.env-is-local { border-top: 3px solid #D97706; }
+.app-topbar.env-is-staging { border-top: 3px solid #2563EB; }
+.app-topbar.env-is-prod { border-top: 3px solid var(--ok); }
 .glass-topbar-inner { max-width: 1024px; margin: 0 auto; height: 56px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; }
 .topbar-brand-group { display: flex; align-items: center; gap: 10px; min-width: 0; justify-self: start; }
 .topbar-brand-title { font-size: 14px; font-weight: 600; letter-spacing: -0.015em; color: var(--ink); white-space: nowrap; }

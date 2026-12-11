@@ -56,8 +56,32 @@ if (!/prefers-reduced-motion:\s*reduce/i.test(cssNoComments)) {
   failures.push("STATIC_REDUCED_MOTION: Missing '@media (prefers-reduced-motion: reduce)' rule.");
 }
 
+if (!/<meta\b[^>]*name=["']viewport["'][^>]*viewport-fit=cover/i.test(src) &&
+    !/<meta\b[^>]*viewport-fit=cover[^>]*name=["']viewport["']/i.test(src)) {
+  failures.push(
+    "STATIC_VIEWPORT_FIT_COVER: Missing viewport-fit=cover; add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover\" />."
+  );
+}
+
+if (/\.(?:phone|device-frame)\b|#phoneRoot\b/.test(src) && !/@media[^{]*max-width\s*:\s*460px/i.test(cssNoComments)) {
+  failures.push(
+    "STATIC_MOBILE_FULLSCREEN_SHELL: Phone-frame prototype missing '@media (max-width: 460px)' full-screen rule (hide desktop phone border & reviewer sidebar on real phones)."
+  );
+}
+
 if (!/touch-action:\s*manipulation/i.test(cssNoComments)) {
   failures.push("STATIC_TOUCH_ACTION: Missing 'touch-action: manipulation' on interactive controls.");
+}
+
+const inputFontMatches = [...cssNoComments.matchAll(/\binput\b[^{]*\{([^}]*)\}/gi)];
+for (const m of inputFontMatches) {
+  const fsMatch = m[1].match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
+  if (fsMatch && parseFloat(fsMatch[1]) < 16) {
+    failures.push(
+      `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${fsMatch[1]}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
+    );
+    break;
+  }
 }
 
 const srcNoComments = src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -146,56 +170,79 @@ if (screensDeclMatch) {
   }
 }
 
+if (/<select\b/i.test(weaverFacingSrc)) {
+  failures.push(
+    "STATIC_SELECT_BANNED: Found '<select>' dropdown in weaver-facing UI; replace with flat radio cards or buttons (<=6 options)."
+  );
+}
+
 const FORBIDDEN_WEAVER_COPY = [
-  "防盗图",
-  "免拍身份证",
-  "仓库扫码",
-  "无需写纸条",
-  "免纸条",
-  "不设门槛",
-  "无门槛",
-  "纳入织女库",
-  "自动绑定",
-  "排期评估",
-  "开单排期",
-  "已入档",
-  "拉起",
-  "手艺人档案",
-  "防损专户",
-  "在途订单",
-  "不计入平台收费",
-  "证明本人作品",
-  "防重号",
-  "绝不丢件",
-  "织女入驻",
-  "毛线周转保证金",
-  "派单进度",
-  "收线地址",
-  "起步毛线",
-  "质检组",
-  "挺括",
-  "茜红",
-  "免费配线",
-  "随时退押",
-  "正式开单",
-  "新名额",
-  "回报完成",
-  "袋码",
-  "兜底",
-  "封签",
-  "比对卡",
-  "不扣分",
-  "保持常亮中",
-  "识别码号",
-  "用现货发",
-  "期望上门",
-  "核对余线"
+  { term: "织女入驻", replace: "报名接单" },
+  { term: "毛线周转保证金", replace: "押金（或新手免押金）" },
+  { term: "周转保证金", replace: "押金（或新手免押金）" },
+  { term: "派单进度", replace: "进度通知" },
+  { term: "派单", replace: "接单 / 进度通知" },
+  { term: "正式开单", replace: "开始接单" },
+  { term: "收线地址", replace: "收货地址" },
+  { term: "防损专户", replace: "（删除内部财务词）" },
+  { term: "质检组", replace: "无限天真收件处" },
+  { term: "起步毛线", replace: "12 团毛线" },
+  { term: "纳入织女库", replace: "（删除内部库词）" },
+  { term: "织女库", replace: "（删除内部库词）" },
+  { term: "已入档", replace: "（删除内部词）" },
+  { term: "排期评估", replace: "（删除内部词）" },
+  { term: "开单排期", replace: "（删除内部词）" },
+  { term: "在途订单", replace: "手里的单" },
+  { term: "防盗图", replace: "（删除风控意图词）" },
+  { term: "拉起", replace: "打开" },
+  { term: "自动绑定", replace: "（删除技术实现词）" },
+  { term: "回报完成", replace: "算完了 / 做好了" },
+  { term: "袋码", replace: "每袋贴码" },
+  { term: "兜底", replace: "平台承担 / 补发" },
+  { term: "封签", replace: "封条" },
+  { term: "识别码号", replace: "编号" },
+  { term: "用现货发", replace: "有现货直接寄" },
+  { term: "核对余线", replace: "看看家里剩的线" },
+  { term: "免拍身份证", replace: "（删除已取消功能的说明）" },
+  { term: "仓库扫码", replace: "（删除内部流程词）" },
+  { term: "无需写纸条", replace: "（删除已取消功能的说明）" },
+  { term: "免纸条", replace: "（删除已取消功能的说明）" },
+  { term: "不设门槛", replace: "（删除令人起疑的表述）" },
+  { term: "无门槛", replace: "（删除令人起疑的表述）" },
+  { term: "手艺人档案", replace: "（删除内部词）" },
+  { term: "不计入平台收费", replace: "（删除冗余解释）" },
+  { term: "证明本人作品", replace: "（删除风控意图词）" },
+  { term: "防重号", replace: "（删除内部词）" },
+  { term: "绝不丢件", replace: "（删除自夸式表述）" },
+  { term: "挺括", replace: "有型 / 立体" },
+  { term: "茜红", replace: "大红" },
+  { term: "免费配线", replace: "免费领毛线" },
+  { term: "随时退押", replace: "原路退回" },
+  { term: "新名额", replace: "（删除名额池词）" },
+  { term: "比对卡", replace: "色卡" },
+  { term: "不扣分", replace: "（删除后台评分词）" },
+  { term: "保持常亮中", replace: "屏幕常亮" },
+  { term: "期望上门", replace: "想要快递员哪天来" },
+  { term: "充棉圆润度", replace: "圆圆鼓鼓的" },
+  { term: "色彩柔和度", replace: "颜色顺眼" },
+  { term: "交期", replace: "最晚寄出时间" },
+  { term: "垫付", replace: "自己先出" },
+  { term: "户名", replace: "姓名" },
 ];
 
-const leakedTerms = FORBIDDEN_WEAVER_COPY.filter((term) => weaverFacingSrc.includes(term));
-if (leakedTerms.length > 0) {
+const leakedEntries = FORBIDDEN_WEAVER_COPY.filter(({ term }) => weaverFacingSrc.includes(term));
+if (leakedEntries.length > 0) {
+  const details = leakedEntries.map(({ term, replace }) => `「${term}」→ ${replace}`).join("；");
+  failures.push(`STATIC_WEAVER_COPY_LEAK: Found forbidden weaver copy: ${details}`);
+}
+
+const weaverWithoutStyle = weaverFacingSrc.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
+const metricUnitMatches = [
+  ...weaverWithoutStyle.matchAll(/[\u4e00-\u9fff]\s*(\d+(?:\.\d+)?\s*(?:cm|mm))\b|(\d+(?:\.\d+)?\s*(?:cm|mm))(?=\s*[\u4e00-\u9fff，。、；！？」）])/gi),
+].map((m) => m[1] || m[2]);
+if (metricUnitMatches.length > 0) {
   failures.push(
-    `STATIC_WEAVER_COPY_LEAK: Found internal/confusing/non-actionable copy in weaver UI: ${leakedTerms.join("、")}`
+    `STATIC_METRIC_ABBR_UNIT: Found English length unit(s) in weaver copy (${[...new Set(metricUnitMatches)].join(", ")}); replace with 中文「厘米 / 毫米」.`
   );
 }
 

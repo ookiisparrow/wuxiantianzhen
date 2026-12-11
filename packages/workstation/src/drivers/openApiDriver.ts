@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import {
+  extractWeaverShortCode,
+  matchesWeaverAddressOption,
   validateDoudianListingDraft,
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
@@ -13,7 +15,6 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { commitDouyinBatchToCloud, evaluateStockSyncNeed } from "../domainHelpers.ts";
-import { matchesExactSkuToken } from "../egoDriver.ts";
 import { isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
@@ -108,6 +109,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   }
 
   get usesBrowserForDispatch(): boolean { return Boolean(this.opts.dispatchFallback); }
+  getBaseUrl(): string { return (this.opts.config.baseUrl ?? "https://openapi-fxg.jinritemai.com").trim() || "https://openapi-fxg.jinritemai.com"; }
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 
@@ -219,7 +221,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         externalOrderId: childId, ...(parentId && parentId !== childId ? { parentExternalOrderId: parentId } : {}),
         skuCode: String(o.sku_code ?? o.merchant_sku_code ?? "").trim(), qty: Math.max(1, Number(o.qty ?? o.combo_num ?? 1)),
         paidFen: Math.max(0, Number(o.pay_amount ?? 0)), province: String(o.province ?? "浙江省"), city: String(o.city ?? "杭州市"),
-        maskedName: String(o.masked_name ?? "买家*"), maskedPhone: String(o.masked_phone ?? "138****0000"),
+        maskedName: String(o.masked_name ?? "买家*"), maskedPhone: String(o.masked_phone ?? ""),
       };
     });
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
@@ -280,13 +282,37 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       return { driver: "doudian_openapi", readyForSmsInput: false };
     }
     const listRes = await this.callChecked<{ addresses?: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }> }>("address.list", {});
-    const matches = (listRes.addresses ?? []).filter((a) => matchesExactSkuToken(String(a.user_name ?? ""), action.weaverNo));
+    const rawNo = action.weaverNo.trim();
+    const cleanNo = rawNo.toUpperCase();
+    const matches = (listRes.addresses ?? []).filter((a) => {
+      const userName = String(a.user_name ?? "");
+      if (!cleanNo) return false;
+      const parsedCode = extractWeaverShortCode(userName);
+      return parsedCode ? parsedCode === cleanNo : matchesWeaverAddressOption(userName, rawNo);
+    });
     const single = matches.length === 1 ? matches[0] : undefined;
-    const lock1 = action.inFlightPackageCount === 0, lock2 = Boolean(single) && single!.is_default === 0 && single!.is_send_default === 0, lock3 = matches.length === 1;
+    let inFlightCount: number | null =
+      typeof action.inFlightPackageCount === "number" && Number.isSafeInteger(action.inFlightPackageCount) && action.inFlightPackageCount >= 0
+        ? action.inFlightPackageCount
+        : null;
+    if (action.inFlightPackageCount === undefined && action.weaverId && this.opts.cloud) {
+      const shopId = this.getCurrentShopId();
+      const pre = await this.opts.cloud.invoke<{ inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+        userId: action.weaverId, ...(shopId ? { doudianShopId: shopId } : {}),
+      });
+      inFlightCount = Array.isArray(pre.inFlightPackageIds) ? pre.inFlightPackageIds.length : null;
+    }
+    const known = inFlightCount !== null;
+    const lock1 = known && inFlightCount === 0;
+    const lock2 = Boolean(single) && single!.is_default === 0 && single!.is_send_default === 0;
+    const lock3 = matches.length === 1;
     return {
       driver: "doudian_openapi", safeToDelete: lock1 && lock2 && lock3,
       locks: [
-        { lockNo: 1, label: "锁 1 · 后台零在途包裹", passed: lock1, detail: lock1 ? "✅ 零在途" : "⛔ 存在在途包裹" },
+        {
+          lockNo: 1, label: "锁 1 · 后台零在途包裹", passed: lock1,
+          detail: !known ? "⛔ 无法确认后台在途包裹数，按安全默认禁止删除" : lock1 ? "✅ 零在途" : `⛔ 仍有 ${inFlightCount} 笔在途包裹`,
+        },
         { lockNo: 2, label: "锁 2 · 非默认发/退货地址", passed: lock2, detail: lock2 ? "✅ 非默认地址" : "⛔ 默认地址禁止删除" },
         { lockNo: 3, label: "锁 3 · 短码唯一命中", passed: lock3, detail: lock3 ? "✅ 唯一命中" : `⛔ 命中 ${matches.length} 条` },
       ],

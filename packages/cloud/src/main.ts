@@ -1,4 +1,4 @@
-import { ERROR_CODES } from "@wxtz/shared";
+import { ALL_COLLECTION_NAMES, ERROR_CODES, resolveEnvStageFromEnv } from "@wxtz/shared";
 import {
   buildAppByAppIdFromEnv, createFailClosedExternalPorts, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts,
   createWxPayV3PaymentPort, formatKuaidi100Ack, formatWxPayV3Ack, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv,
@@ -54,6 +54,8 @@ export function createCloudMainHandler(deps: {
 }): CloudMainHandler {
   const env = deps.env ?? process.env, sdkFlavor: CloudSdkFlavor = deps.sdkFlavor ?? "wx";
   const isProd = env.NODE_ENV === "production", allowMockPortsInProd = env.WXTZ_ALLOW_MOCK_PORTS === "true";
+  const envStage = resolveEnvStageFromEnv(env, isProd ? "prod" : "local");
+  const envId = pickNonEmptyString(env.WXTZ_TCB_ENV_ID, env.TCB_ENV, env.SCF_NAMESPACE) ?? (envStage === "local" ? "local-dev" : undefined);
   deps.wxCloud.init({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV });
   const db = new WxCloudDbAdapter(deps.wxCloud.database({ env: deps.wxCloud.DYNAMIC_CURRENT_ENV }), false, sdkFlavor);
   const resolveMediaUrls = deps.wxCloud.getTempFileURL
@@ -122,7 +124,8 @@ export function createCloudMainHandler(deps: {
       const resolvedUnionid = pickNonEmptyString(wxCtx.WX_FROM_UNIONID, wxCtx.FROM_UNIONID, wxCtx.WX_UNIONID, wxCtx.UNIONID);
       const hasMpContext = Boolean(pickNonEmptyString(wxCtx.WX_FROM_OPENID, wxCtx.FROM_OPENID, wxCtx.WX_FROM_APPID, wxCtx.FROM_APPID, wxCtx.WX_OPENID, wxCtx.OPENID));
       const baseCtx: CloudRequestContext = {
-        db, ports, invocationSource: "http_gateway", adminJwtSecret: deps.adminJwtSecret ?? env.WXTZ_ADMIN_JWT_SECRET ?? "",
+        db, ports, invocationSource: "http_gateway", envStage, ...(envId ? { envId } : {}),
+        adminJwtSecret: deps.adminJwtSecret ?? env.WXTZ_ADMIN_JWT_SECRET ?? "",
         adminPasscode: deps.adminPasscode ?? env.WXTZ_ADMIN_PASSCODE, bankCryptoSecret: deps.bankCryptoSecret ?? env.WXTZ_BANK_CRYPTO_KEY,
         webhookSecrets: resolveWebhookSecrets(), wxpayMchId: deps.wxpayMchId ?? wxpayConfig?.mchId ?? env.WXTZ_WXPAY_MCH_ID,
         legalEntityId: env.WXTZ_LEGAL_ENTITY_ID?.trim() || undefined, resolveMediaUrl, resolveMediaUrls,
@@ -131,7 +134,7 @@ export function createCloudMainHandler(deps: {
       if (!hasMpContext && isHttpShape) {
         const method = maybeHttp.httpMethod!.toUpperCase(), cleanPath = maybeHttp.path!.split("?")[0]!.replace(/\/+$/, "");
         if (method === "OPTIONS") return { isBase64Encoded: false, statusCode: 204, headers: {}, body: "" };
-        if (method === "GET" && ["", "/health", "/wxtz-api", "/wxtz-api/health"].includes(cleanPath)) return jsonHttp(200, { ok: true, service: "wxtz-api" });
+        if (method === "GET" && ["", "/health", "/wxtz-api", "/wxtz-api/health"].includes(cleanPath)) return jsonHttp(200, { ok: true, service: "wxtz-api", envStage, ...(envId ? { envId } : {}), collections: ALL_COLLECTION_NAMES.length });
         if (method === "POST" && (cleanPath === "/webhook/kuaidi100" || cleanPath.endsWith("/webhook/kuaidi100"))) {
           const form = parseKuaidi100FormBody(decodeEventBody(maybeHttp));
           const apiRes = await dispatchCloudAction(buildCtx(), "webhook.kuaidi100", { paramRaw: form.paramRaw || maybeHttp.queryStringParameters?.param || "", sign: form.sign || maybeHttp.queryStringParameters?.sign || "" });

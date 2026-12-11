@@ -1,0 +1,188 @@
+export const ENV_STAGES = ["local", "staging", "prod"] as const;
+export type EnvStage = (typeof ENV_STAGES)[number];
+
+export type LiveDoudianWritePolicy = "deny" | "allowlist" | "allow_all";
+
+export interface EnvStageMeta {
+  readonly stage: EnvStage;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly allowsTestSeed: boolean;
+  readonly liveDoudianWritePolicy: LiveDoudianWritePolicy;
+}
+
+export const ENV_STAGE_META: Readonly<Record<EnvStage, EnvStageMeta>> = Object.freeze({
+  local: {
+    stage: "local",
+    label: "本机测试库（演练环境）",
+    shortLabel: "本机测试",
+    allowsTestSeed: true,
+    liveDoudianWritePolicy: "deny",
+  },
+  staging: {
+    stage: "staging",
+    label: "线上测试库（云端预发）",
+    shortLabel: "线上测试",
+    allowsTestSeed: true,
+    liveDoudianWritePolicy: "allowlist",
+  },
+  prod: {
+    stage: "prod",
+    label: "线上正式库（生产环境）",
+    shortLabel: "线上正式",
+    allowsTestSeed: false,
+    liveDoudianWritePolicy: "allow_all",
+  },
+});
+
+export const DEFAULT_STAGING_ENV_ID = "gengduomi-d2gx44r3jda1fb1c4";
+export const DEFAULT_STAGING_API_URL =
+  `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+
+export interface StagingDoudianAllowlist {
+  readonly productIds: readonly string[];
+  readonly skuCodes: readonly string[];
+  readonly weaverNos: readonly string[];
+}
+
+export const DEFAULT_STAGING_DOUDIAN_ALLOWLIST: StagingDoudianAllowlist = Object.freeze({
+  productIds: Object.freeze(["3858465159429357869"]),
+  skuCodes: Object.freeze(["TZ-TEST-01"]),
+  weaverNos: Object.freeze(["ZJ26901", "ZJ26902", "熊妈妈", "猫三的小花园"]),
+});
+
+export function parseEnvStage(raw: unknown): EnvStage | undefined {
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "local" || norm === "staging" || norm === "prod") return norm;
+  return undefined;
+}
+
+export function resolveEnvStageFromEnv(
+  env: Readonly<Record<string, string | undefined>> = {},
+  fallback?: EnvStage,
+): EnvStage {
+  const explicit = parseEnvStage(env.WXTZ_ENV_STAGE);
+  if (explicit) return explicit;
+  const tcbEnvId = String(env.WXTZ_TCB_ENV_ID ?? env.TCB_ENV ?? env.SCF_NAMESPACE ?? "").trim();
+  if (tcbEnvId && tcbEnvId === DEFAULT_STAGING_ENV_ID) return "staging";
+  if (fallback) return fallback;
+  return String(env.NODE_ENV ?? "").trim().toLowerCase() === "production" ? "prod" : "local";
+}
+
+const EXACT_LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"]);
+
+export function isLoopbackHostname(rawHostname: string): boolean {
+  const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!norm) return false;
+  const bare = norm.startsWith("[") && norm.endsWith("]") ? norm.slice(1, -1) : norm;
+  if (EXACT_LOOPBACK_HOSTS.has(bare) || bare.endsWith(".localhost")) return true;
+  const v4 = /^(?:::ffff:)?127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v4 && [v4[1], v4[2], v4[3]].every((x) => Number(x) <= 255)) return true;
+  return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bare);
+}
+
+function normalizeComparableUrl(rawUrl: string): string {
+  const clean = rawUrl.trim();
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return clean.toLowerCase().replace(/\/+$/, "");
+  }
+}
+
+export function inferEnvStageFromUrl(
+  url: string,
+  opts?: {
+    readonly stagingUrls?: readonly string[];
+    readonly prodUrls?: readonly string[];
+    readonly stagingEnvIds?: readonly string[];
+  },
+): EnvStage {
+  const clean = String(url ?? "").trim();
+  if (!clean) return "local";
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return "local";
+  }
+  if (isLoopbackHostname(parsed.hostname)) return "local";
+  const norm = normalizeComparableUrl(clean);
+  if (opts?.prodUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "prod";
+  if (opts?.stagingUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "staging";
+  const host = parsed.hostname.toLowerCase();
+  const stagingIds = [DEFAULT_STAGING_ENV_ID, ...(opts?.stagingEnvIds ?? [])]
+    .map((id) => id.trim().toLowerCase())
+    .filter(Boolean);
+  if (stagingIds.some((id) => host.includes(id))) return "staging";
+  return "prod";
+}
+
+function parseCsvTokens(raw: string | undefined, fallback: readonly string[]): readonly string[] {
+  if (raw === undefined) return fallback;
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function loadStagingDoudianAllowlistFromEnv(
+  env: Readonly<Record<string, string | undefined>> = {},
+): StagingDoudianAllowlist {
+  return {
+    productIds: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_PRODUCT_IDS, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.productIds),
+    skuCodes: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_SKU_CODES, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.skuCodes),
+    weaverNos: parseCsvTokens(env.WXTZ_STAGING_DOUDIAN_ALLOW_WEAVER_NOS, DEFAULT_STAGING_DOUDIAN_ALLOWLIST.weaverNos),
+  };
+}
+
+export interface TestFixtureContaminationHit {
+  readonly kind: "weaver" | "style" | "product" | "reviewer" | "order" | "yarn";
+  readonly value: string;
+  readonly reason: string;
+}
+
+export interface TestFixtureContaminationInput {
+  readonly weaverIds?: readonly string[];
+  readonly weaverNos?: readonly string[];
+  readonly skuCodes?: readonly string[];
+  readonly productIds?: readonly string[];
+  readonly reviewerUsernames?: readonly string[];
+  readonly externalOrderIds?: readonly string[];
+  readonly yarnIds?: readonly string[];
+}
+
+const CONTAMINATION_RULES: ReadonlyArray<{
+  readonly kind: TestFixtureContaminationHit["kind"];
+  readonly field: keyof TestFixtureContaminationInput;
+  readonly pattern: RegExp;
+  readonly reason: string;
+}> = [
+  { kind: "weaver", field: "weaverIds", pattern: /^(?:usr_e2e_|usr_smoke_|usr_w_live_01$|usr_w_mp_02$|usr_hz_candidate_01$)/i, reason: "测试/演示织女 ID" },
+  { kind: "weaver", field: "weaverNos", pattern: /^(?:ZJ269\d{2}|JS269\d{2}|WV-JZH-00[12])$/i, reason: "测试/演示织女编号" },
+  { kind: "style", field: "skuCodes", pattern: /^(?:TZ-TEST-|TZ-SMOKE-|TZ-EX-)/i, reason: "测试/冒烟款式编码" },
+  { kind: "product", field: "productIds", pattern: /^(?:prod_test_|prod_smoke_|prod_ex_|prod_tz_test_)/i, reason: "测试/冒烟商品 ID" },
+  { kind: "reviewer", field: "reviewerUsernames", pattern: /^(?:rev_e2e_|rev_smoke_|rev_01$)/i, reason: "测试审照员账号" },
+  { kind: "order", field: "externalOrderIds", pattern: /^(?:DY_SMOKE_|DY_S4_|DY_SEED_|DY_QUEUE_DEMO_)/i, reason: "测试/种子外部单号" },
+  { kind: "yarn", field: "yarnIds", pattern: /^(?:YRN-SMK-|YRN-EX-)/i, reason: "测试/冒烟线材 ID" },
+];
+
+export function detectTestFixtureContamination(input: TestFixtureContaminationInput): TestFixtureContaminationHit[] {
+  const hits: TestFixtureContaminationHit[] = [];
+  const seen = new Set<string>();
+  for (const rule of CONTAMINATION_RULES) {
+    const items = input[rule.field] ?? [];
+    for (const raw of items) {
+      const val = String(raw ?? "").trim();
+      if (!val || !rule.pattern.test(val)) continue;
+      const dedupKey = `${rule.kind}:${val}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      hits.push({ kind: rule.kind, value: val, reason: rule.reason });
+    }
+  }
+  return hits;
+}

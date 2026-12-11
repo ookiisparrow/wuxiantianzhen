@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ALL_COLLECTION_NAMES } from "@wxtz/shared";
+import { ALL_COLLECTION_NAMES, resolveEnvStageFromEnv, type EnvStage } from "@wxtz/shared";
 import { InMemoryDb } from "./kit/db.ts";
 import { createMockExternalPorts } from "./ports/index.ts";
 import { pickNonEmptyString } from "./ports/http.ts";
@@ -54,9 +54,10 @@ export function createTcbCloudAdapter(
     async getTempFileURL(opts) { return app && typeof app.getTempFileURL === "function" ? app.getTempFileURL(opts) : { fileList: [] }; },
   };
 }
-export async function doctor(): Promise<{ ok: boolean; collections: number; catalogOk: boolean }> {
-  const probe = await dispatchCloudAction({ db: new InMemoryDb(), ports: createMockExternalPorts(), app: "mp-buyer", openid: "oid_doctor", adminJwtSecret: "wxtz-doctor-ephemeral-secret-2026" }, "buyer.listCatalog", {});
-  return { ok: probe.ok === true, collections: ALL_COLLECTION_NAMES.length, catalogOk: probe.ok };
+export async function doctor(env: Readonly<Record<string, string | undefined>> = process.env): Promise<{ ok: boolean; envStage: EnvStage; collections: number; catalogOk: boolean }> {
+  const envStage = resolveEnvStageFromEnv(env);
+  const probe = await dispatchCloudAction({ db: new InMemoryDb(), ports: createMockExternalPorts(), app: "mp-buyer", openid: "oid_doctor", adminJwtSecret: "wxtz-doctor-ephemeral-secret-2026", envStage }, "buyer.listCatalog", {});
+  return { ok: probe.ok === true, envStage, collections: ALL_COLLECTION_NAMES.length, catalogOk: probe.ok };
 }
 export interface CloudEntryDeps {
   env?: Readonly<Record<string, string | undefined>>; loadTcbSdk?: () => Promise<TcbSdkLike>;
@@ -64,6 +65,7 @@ export interface CloudEntryDeps {
 }
 export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown>, context?: Record<string, unknown>) => Promise<ApiResponse | CloudBaseHttpResponse> {
   const env = deps?.env ?? process.env, runDoctor = deps?.doctorImpl ?? doctor;
+  const envStage = resolveEnvStageFromEnv(env);
   const loadTcbSdk = deps?.loadTcbSdk ?? (() => dynamicImportDefault<TcbSdkLike>("@cloudbase/node-sdk"));
   const loadWxSdk = deps?.loadWxSdk ?? (() => dynamicImportDefault<CloudBaseSdkLike>("wx-server-sdk"));
   let cachedHandlerPromise: Promise<CloudMainHandler> | null = null;
@@ -73,7 +75,7 @@ export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseE
       : createCloudMainHandler({ wxCloud: await loadWxSdk(), sdkFlavor: "wx", env })
   )().catch((err: unknown) => { cachedHandlerPromise = null; throw err; }));
   return async function main(event: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown> = {}, context: Record<string, unknown> = {}) {
-    if (env.NODE_ENV !== "production" && event && typeof event === "object" && (event as Record<string, unknown>).action === "__doctor") return { ok: true, data: await runDoctor() };
+    if (envStage !== "prod" && event && typeof event === "object" && (event as Record<string, unknown>).action === "__doctor") return { ok: true, data: await runDoctor(env) };
     return requestContextStorage.run(context, async () => (await getOrInitHandler())(event as CloudBaseEvent));
   };
 }

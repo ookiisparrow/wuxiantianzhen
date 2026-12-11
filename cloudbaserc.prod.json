@@ -11,6 +11,7 @@
       "memorySize": 1024,
       "envVariables": {
         "NODE_ENV": "production",
+        "WXTZ_ENV_STAGE": "prod",
         "WXTZ_CLOUD_SDK": "wx"
       },
       "runtime": "Nodejs24.11",

@@ -43,6 +43,17 @@ export class SalesChannelAdapter implements SalesChannelPort {
   }
 
   get driverKind(): ChannelDriverKind { return this.activeKind; }
+  getOpenApiBaseUrl(): string | undefined {
+    if (this.openApiDriver && "getBaseUrl" in this.openApiDriver && typeof (this.openApiDriver as { getBaseUrl?: unknown }).getBaseUrl === "function") {
+      return (this.openApiDriver as { getBaseUrl: () => string }).getBaseUrl();
+    }
+    return undefined;
+  }
+  setOpenApiShouldAbort(fn: (() => boolean) | undefined): void {
+    if (this.openApiDriver && "setShouldAbort" in this.openApiDriver && typeof (this.openApiDriver as { setShouldAbort?: unknown }).setShouldAbort === "function") {
+      (this.openApiDriver as { setShouldAbort: (f: (() => boolean) | undefined) => void }).setShouldAbort(fn);
+    }
+  }
   setActiveDriver(kind: ChannelDriverKind): void {
     if (kind === "doudian_openapi" && !this.openApiDriver) throw new Error("未配置企业店 OpenAPI 驱动（需填入 appKey / appSecret / accessToken）");
     this.activeKind = kind;

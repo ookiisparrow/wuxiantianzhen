@@ -234,7 +234,7 @@ test("CloudBase HTTP Gateway (/wxtz-api, admin.login + rate-limit, Bearer auth) 
   assert.deepEqual([opt.statusCode, "Access-Control-Allow-Origin" in opt.headers], [204, false]);
   const health = await main({ httpMethod: "GET", path: "/wxtz-api/health" });
   assert.equal(health.statusCode, 200);
-  assert.deepEqual(JSON.parse(health.body), { ok: true, service: "wxtz-api" });
+  assert.deepEqual(JSON.parse(health.body), { ok: true, service: "wxtz-api", envStage: "local", envId: "local-dev", collections: 30 });
   assert.equal((await postApi(main, { action: "admin.login", payload: { passcode: "wrong-pass", operatorId: "usr_rl_test" } })).code, "FORBIDDEN");
   for (let i = 0; i < 19; i++) await postApi(main, { action: "admin.login", payload: { passcode: "wrong-pass", operatorId: "usr_rl_test" } });
   const rl = await postApi(main, { action: "admin.login", payload: { passcode: "WxtzTestPass2026!", operatorId: "usr_rl_test" } });
@@ -327,7 +327,7 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
   const triggers = new Set((apiFn?.triggers ?? []).filter((t) => t.type === "timer").map((t) => t.name));
   for (const name of ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"]) assert.ok(triggers.has(name), `Missing trigger ${name}`);
   const h = createHarness();
-  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 123);
+  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 124);
   for (const action of REGISTERED_CLOUD_ACTIONS) {
     const res = await h.call(action, {}, { invocationSource: "http_gateway" });
     if (!res.ok) assert.equal(res.code === ERROR_CODES.NOT_FOUND && /Unknown cloud action/i.test(res.message), false, `Action ${action} fell through`);

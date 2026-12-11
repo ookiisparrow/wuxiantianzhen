@@ -1,0 +1,154 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+function walkFiles(dir: string, exts: ReadonlySet<string>, excludeDirs = new Set(["node_modules", "dist", ".git"])): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (excludeDirs.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full, exts, excludeDirs));
+    else if (exts.has(path.extname(entry.name).toLowerCase())) out.push(full);
+  }
+  return out;
+}
+
+test("Architecture guard: WeChat openid/unionid never appears as PK or FK outside UserDoc", () => {
+  const src = fs.readFileSync(path.join(ROOT, "packages/shared/src/schemas.ts"), "utf8");
+  const ifaceMatches = [...src.matchAll(/export interface (\w+Doc)\s*\{([\s\S]*?)^\}/gm)];
+  assert.ok(ifaceMatches.length >= 20, `Expected >=20 *Doc interfaces in schemas.ts, found ${ifaceMatches.length}`);
+
+  const violations: string[] = [];
+  for (const m of ifaceMatches) {
+    const name = m[1] ?? "";
+    const body = m[2] ?? "";
+    if (name === "UserDoc") {
+      if (/_id\s*:\s*[^;\n]*openid/i.test(body)) {
+        violations.push("UserDoc._id must use internal usr_<id>, never openid");
+      }
+      continue;
+    }
+    const hits = body.match(/\b\w*(?:openid|unionid)\w*\b/gi);
+    if (hits) {
+      violations.push(`${name} contains forbidden WeChat identity field(s): ${[...new Set(hits)].join(", ")} (reference internal userId/weaverId instead)`);
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Architecture guard: production code uses bagQrCode/袋码, never legacy itemQrCode/件码", () => {
+  const files = walkFiles(path.join(ROOT, "packages"), new Set([".ts", ".js", ".mjs"]), new Set(["node_modules", "dist", "__tests__"]));
+  const violations: string[] = [];
+  for (const f of files) {
+    const content = fs.readFileSync(f, "utf8");
+    const rel = path.relative(ROOT, f);
+    if (/\bitemQrCode\b/.test(content)) violations.push(`${rel}: replace legacy 'itemQrCode' with 'bagQrCode'`);
+    if (content.includes("件码")) violations.push(`${rel}: replace legacy '件码' with '袋码'`);
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Doc guard: every DOM #id, data-tab, and cloud action in verify-wxtz exists in live packages/admin and router.ts", () => {
+  const adminSources = [
+    "packages/admin/index.html",
+    "packages/admin/src/f3b3Core.js",
+    "packages/admin/src/f3b3Views.js",
+    "packages/admin/src/console.js",
+  ].map((rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")).join("\n");
+
+  const realIds = new Set([...adminSources.matchAll(/\bid=["']([A-Za-z_][A-Za-z0-9_-]*)["']/g)].map((m) => m[1] ?? "").filter(Boolean));
+  const navMatch = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Core.js"), "utf8")
+    .match(/export const NAV_TABS\s*=\s*\[([\s\S]*?)\]\.map/);
+  const navBody = navMatch?.[1];
+  assert.ok(navBody, "Could not locate NAV_TABS in packages/admin/src/f3b3Core.js");
+  const realTabs = new Set([...navBody.matchAll(/\[\s*"([a-z0-9_]+)"\s*,/g)].map((m) => m[1] ?? "").filter(Boolean));
+  const realActions = new Set(REGISTERED_CLOUD_ACTIONS);
+
+  const verifyDocs = walkFiles(path.join(ROOT, ".agents/skills/verify-wxtz"), new Set([".md"]));
+  assert.ok(verifyDocs.length >= 2, "Expected verify-wxtz markdown docs");
+
+  const violations: string[] = [];
+  for (const f of verifyDocs) {
+    const rel = path.relative(ROOT, f);
+    const txt = fs.readFileSync(f, "utf8");
+
+    const stalePanels = [...txt.matchAll(/data-panel=["']([^"']+)["']/g)].map((m) => m[1] ?? "").filter(Boolean);
+    if (stalePanels.length > 0) {
+      violations.push(`${rel}: stale data-panel selector(s) (${[...new Set(stalePanels)].join(", ")}) — packages/admin uses data-tab="<key>"`);
+    }
+
+    const docTabs = [...txt.matchAll(/data-tab=["']([a-z0-9_]+)["']/g)].map((m) => m[1] ?? "").filter(Boolean);
+    const missingTabs = [...new Set(docTabs.filter((t) => !realTabs.has(t)))];
+    if (missingTabs.length > 0) {
+      violations.push(`${rel}: unknown data-tab key(s) (${missingTabs.join(", ")}); valid NAV_TABS: ${[...realTabs].join(", ")}`);
+    }
+
+    const docIds = [...txt.matchAll(/`#([A-Za-z_][A-Za-z0-9_-]*)`/g)].map((m) => m[1] ?? "").filter(Boolean);
+    const missingIds = [...new Set(docIds.filter((id) => !realIds.has(id)))];
+    if (missingIds.length > 0) {
+      violations.push(`${rel}: missing DOM #id(s) not found in packages/admin: ${missingIds.join(", ")}`);
+    }
+
+    const docActions = [...txt.matchAll(/`((?:auth|weaver|reviewer|buyer|admin|webhook|cron)\.[a-zA-Z0-9_]+)`/g)].map((m) => m[1] ?? "").filter(Boolean);
+    const missingActions = [...new Set(docActions.filter((a) => !realActions.has(a)))];
+    if (missingActions.length > 0) {
+      violations.push(`${rel}: unknown cloud action(s) not in REGISTERED_CLOUD_ACTIONS: ${missingActions.join(", ")}`);
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Doc guard: all local markdown links in agent-facing docs resolve to existing files and valid line numbers", () => {
+  const docs = [
+    path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "README.md"),
+    path.join(ROOT, "design/DESIGN.md"),
+    ...walkFiles(path.join(ROOT, ".agents"), new Set([".md"])),
+    ...walkFiles(path.join(ROOT, "packages"), new Set([".md"]), new Set(["node_modules", "dist"])),
+  ].filter((p) => fs.existsSync(p));
+
+  const violations: string[] = [];
+  for (const docPath of docs) {
+    const relDoc = path.relative(ROOT, docPath);
+    const txt = fs.readFileSync(docPath, "utf8");
+    const links = [...txt.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)].map((m) => m[1] ?? "").filter(Boolean);
+    for (const rawHref of links) {
+      if (/^(?:https?:|mailto:|#)/i.test(rawHref)) continue;
+      let targetStr: string = rawHref;
+      let lineRange: [number, number] | null = null;
+      const hashIdx = targetStr.indexOf("#");
+      if (hashIdx >= 0) {
+        const frag = targetStr.slice(hashIdx + 1);
+        targetStr = targetStr.slice(0, hashIdx);
+        const lm = frag.match(/^L(\d+)(?:-L(\d+))?$/);
+        if (lm) lineRange = [Number(lm[1]), Number(lm[2] ?? lm[1])];
+      }
+      if (!targetStr) continue;
+
+      let absTarget: string;
+      if (targetStr.startsWith("file://")) {
+        absTarget = fileURLToPath(targetStr);
+      } else {
+        absTarget = path.resolve(path.dirname(docPath), targetStr);
+      }
+
+      if (!fs.existsSync(absTarget)) {
+        violations.push(`${relDoc}: broken link target -> ${rawHref}`);
+        continue;
+      }
+      if (lineRange && fs.statSync(absTarget).isFile()) {
+        const lineCount = fs.readFileSync(absTarget, "utf8").split(/\r?\n/).length;
+        if (lineRange[0] < 1 || lineRange[1] > lineCount) {
+          violations.push(`${relDoc}: out-of-range line anchor ${rawHref} (target has ${lineCount} lines)`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});

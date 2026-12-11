@@ -1,5 +1,5 @@
 import {
-  DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
+  DB_MODE_META, DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
   byteLen, calcProductEconomics, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
   getActiveDbMode, getParentNavKey, getYarnLib, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
 } from "./f3b3Core.js";
@@ -802,7 +802,7 @@ function renderSettingsDeviceSection(cfg) {
     <h2 class="type-title">本机与表格</h2>
     <div class="grouped-list">
       ${grpRow(`<div><span class="grouped-row-label">本机自动登录</span><span class="grouped-row-desc ${STATE.wsOnline ? "c-ok" : "c-warn"}">${devStatus}</span></div>`,
-        `<div class="fx g6">${STATE.wsOnline && getActiveDbMode() === "cloud" ? btn("btn-primary btn-sm tap-btn", has30d ? "续期 30 天" : "授权 30 天", 'id="btnGrantWorkstation30d"') : ""}
+        `<div class="fx g6">${STATE.wsOnline && getActiveDbMode() !== "local" ? btn("btn-primary btn-sm tap-btn", has30d ? "续期 30 天" : "授权 30 天", 'id="btnGrantWorkstation30d"') : ""}
           ${btn("btn-ghost btn-sm tap-btn", "重新连接", 'id="btnModalReconnectWs"')}
           ${isLoopbackOriginPage() ? btn("btn-ghost btn-sm tap-btn", "重启助手", 'id="btnRestartLocalDaemon"') : ""}</div>`)}
       ${grpRow('<span class="grouped-row-label">自动操作方式</span>', `<div class="fx g6">
@@ -816,7 +816,7 @@ function renderSettingsDeviceSection(cfg) {
       ${btn("btn-card tap-btn", "检查系统状态", 'id="btnRunFullSelfCheck"')}${btn("btn-card tap-btn", "手动导入表格", 'data-tab="csv"')}
     </div>
     ${cardBox(`<div class="fx-b"><strong class="fs-md">30 天免登录设备授权（生效中 ${activeDevices.length} 台）</strong>${canPruneDevices ? btn("btn-soft btn-xs tap-btn", curWsDeviceId ? "一键清理其他设备" : "一键清理全部旧设备", 'id="btnPruneOtherDevices"') : ""}</div>
-      <div class="fx">${selBox("selDevType", [["win11_helper", "电脑助手"], ["chrome_ext", "客服浏览器插件"]], STATE.newDeviceType, ' aria-label="设备类型"')}
+      <div class="fx">
         <input id="inpDevName" class="grouped-input f1" value="${esc(STATE.newDeviceName || "")}" placeholder="设备备注，如 工作室主电脑" style="min-width:170px" />
         <button class="btn btn-primary btn-sm tap-btn" id="btnIssueDevice" type="button">生成 30 天配对码</button></div>
       ${STATE.issuedDeviceBanner ? subBox(`<div class="kv-line"><strong>新配对码（${esc(STATE.issuedDeviceBanner.label)}）</strong><div class="fx g6">
@@ -957,16 +957,21 @@ export function renderAll() {
   };
   const tabHtml = (tabs[STATE.tab] || renderSettingsHub)();
   const primaryTabs = NAV_TABS.filter((x) => !x.sep && x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
+  const hasProd = Boolean(STATE.prodApiUrl);
+  const prodTitle = hasProd
+    ? "线上正式库（生产环境，允许全部真实抖店写操作）"
+    : "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
   const envHtml = isLoopbackOriginPage()
-    ? `<div class="env-switch" id="envSwitchGroup" role="group" aria-label="切换测试库或正式库">
-        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local"}" type="button" title="本机测试库（演练用，不影响真实店铺）">测试</button>
-        <button class="env-btn is-cloud${dbMode === "cloud" ? " active" : ""}" data-switch-db="cloud" aria-pressed="${dbMode === "cloud"}" type="button" title="线上真实数据库">正式</button></div>`
-    : `<span class="env-pill-static is-cloud" title="当前连接线上真实数据库">正式</span>`;
+    ? `<div class="env-switch" id="envSwitchGroup" role="group" aria-label="切换数据库环境">
+        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local"}" type="button" title="本机测试库（演练环境，严禁向真实抖店写操作）">本机测试</button>
+        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging"}" type="button" title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
+        <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod"}" type="button"${hasProd ? "" : " disabled"} title="${esc(prodTitle)}">线上正式</button></div>`
+    : `<span class="env-pill-static ${dbMode === "staging" ? "is-staging" : "is-prod"}" title="${dbMode === "staging" ? "当前连接线上测试库（云端预发）" : "当前连接线上正式库（生产环境）"}">${dbMode === "staging" ? "线上测试" : "线上正式"}</span>`;
   const navBtns = primaryTabs.map((item) => {
     const act = activeParent === item.key, pill = item.key === "inbox" && openCnt > 0 ? `<span class="nav-count-pill tabular">${openCnt}</span>` : "";
     return `<button class="seg-nav-btn tap-btn${act ? " active" : ""}" data-tab="${item.key}" aria-current="${act ? "page" : "false"}" type="button"><span>${esc(item.lbl)}</span>${pill}</button>`;
   }).join("");
-  root.innerHTML = `<header class="glass-topbar tabular" id="topChromeHeader">
+  root.innerHTML = `<header class="glass-topbar app-topbar env-is-${esc(dbMode)} tabular" id="topChromeHeader">
     <div class="glass-topbar-inner">
       <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span>${envHtml}</div>
       <nav class="seg-nav desktop-nav-seg" aria-label="主导航">${navBtns}</nav>
@@ -996,8 +1001,9 @@ export function renderCoolingModalBody() {
 }
 
 export function renderAuthModalBody() {
-  const el = byId("authModalBody"), cfg = getSettingsDefaults();
-  const envBadge = badge(getActiveDbMode() === "local" ? "b-warn" : "b-ok", getActiveDbMode() === "local" ? "本机测试库（演练环境）" : "线上真实数据库（CloudBase）");
+  const el = byId("authModalBody"), cfg = getSettingsDefaults(), dbMode = getActiveDbMode();
+  const modeMeta = DB_MODE_META[dbMode] || DB_MODE_META.local;
+  const envBadge = badge(modeMeta.badgeCls, modeMeta.label);
   el.innerHTML = isAdminAuthed()
     ? `${subBox(`${kv("当前数据库", envBadge)}${kv("当前登录账号", `<strong>${esc(STATE.adminUser)}</strong>`)}
         ${kv("后台网关地址", `<span class="mono-code">${esc(STATE.endpointUrl)}</span>`)}
@@ -1105,12 +1111,13 @@ export function renderSelfCheckModalBody() {
   const frontierOn = Boolean(STATE.wsSnapshot?.frontierStatus?.installed && STATE.wsSnapshot?.frontierStatus?.wsReadyState === 1);
   const card = (lbl, bCls, bTxt, desc) =>
     `<div class="status-summary-card"><div class="kv-line"><span class="q-sub">${lbl}</span>${badge(bCls, bTxt)}</div><div class="c-mid" style="font-size:11px">${desc}</div></div>`;
+  const curDbMode = getActiveDbMode(), curDbLabel = (DB_MODE_META[curDbMode] || DB_MODE_META.local).label;
   const strip = `<div class="status-summary-grid">
       ${card("本机电脑助手", STATE.wsOnline ? "b-ok" : "b-warn", STATE.wsOnline ? "已连接" : "未连接", STATE.wsOnline ? (frontierOn ? "实时消息推送在线" : "工作站就绪待机") : "可点下方按钮重启或重连")}
-      ${card("云端与异常队列", hs === "red" ? "b-err" : dlq > 0 || hs === "yellow" ? "b-warn" : "b-ok", hs === "red" ? "异常" : dlq > 0 ? `待查 ${dlq}` : "正常", `当前连：${getActiveDbMode() === "cloud" ? "线上真实库" : "本机测试库"}`)}
+      ${card("云端与异常队列", hs === "red" ? "b-err" : dlq > 0 || hs === "yellow" ? "b-warn" : "b-ok", hs === "red" ? "异常" : dlq > 0 ? `待查 ${dlq}` : "正常", `当前连：${esc(curDbLabel)}`)}
       ${card("资金账本对账", reconOk ? "b-ok" : "b-err", reconOk ? "0 差异" : "有差异", reconOk ? "复式账本核对平衡" : "请去财务复盘核查明细")}
     </div><div class="fx g6">
-      ${STATE.wsOnline && getActiveDbMode() === "cloud" && !STATE.wsSnapshot?.config?.hasDeviceRefreshToken ? btn("btn-primary btn-xs", "授权本机 30 天无人值守", 'id="btnGrantWorkstation30d"') : ""}
+      ${STATE.wsOnline && curDbMode !== "local" && !STATE.wsSnapshot?.config?.hasDeviceRefreshToken ? btn("btn-primary btn-xs", "授权本机 30 天无人值守", 'id="btnGrantWorkstation30d"') : ""}
       ${isLoopbackOriginPage() ? btn("btn-soft btn-xs", "重启本机助手", 'id="btnRestartLocalDaemon"') : ""}
       ${!STATE.wsOnline ? btn("btn-ghost btn-xs", "重新连接助手", 'id="btnModalReconnectWs"') : ""}
       <a class="btn btn-ghost btn-xs" href="https://fxg.jinritemai.com/ffa/morder/logistics/online-post" target="_blank" rel="noopener noreferrer">打开抖店后台 ↗</a>

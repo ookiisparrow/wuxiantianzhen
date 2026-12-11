@@ -1,0 +1,217 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  ALL_COLLECTION_NAMES, COLLECTIONS, DEFAULT_STAGING_ENV_ID, ERROR_CODES,
+  type AddressDoc, type BagStickerDoc, type PatternDoc, type ProductDoc, type StyleDoc, type UserDoc,
+} from "@wxtz/shared";
+import { InMemoryDb, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, signAdminJwt } from "../index.ts";
+import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
+import { TEST_SECRET, createHarness, makeMockWxCloud } from "./_helpers.ts";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+interface SeedE2eModule {
+  assertNonProdTarget: (input?: {
+    apiUrl?: string;
+    health?: { envStage?: string } | null;
+    overview?: { envStage?: string } | null;
+    prodEnvId?: string;
+    prodApiUrl?: string;
+  }) => { ok: boolean; envStage: string };
+}
+
+interface TestDbToolModule {
+  runTestDbTool: (argv?: string[]) => Promise<{ ok: boolean; results: Array<{ target: string; status: string }> }>;
+}
+
+test("main.ts GET /wxtz-api/health reports explicit envStage, envId, and collections for local, staging, and prod", async () => {
+  const cases = [
+    {
+      name: "local",
+      env: { NODE_ENV: "development", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "local",
+      expectedEnvId: "local-dev",
+    },
+    {
+      name: "staging explicit",
+      env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "staging",
+      expectedEnvId: DEFAULT_STAGING_ENV_ID,
+    },
+    {
+      name: "staging inferred from TCB envId",
+      env: { NODE_ENV: "production", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "staging",
+      expectedEnvId: DEFAULT_STAGING_ENV_ID,
+    },
+    {
+      name: "prod",
+      env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "prod", WXTZ_TCB_ENV_ID: "wxtz-prod-001", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+      expectedStage: "prod",
+      expectedEnvId: "wxtz-prod-001",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const db = new InMemoryDb();
+    const handler = createCloudMainHandler({ wxCloud: makeMockWxCloud(db), ports: createMockExternalPorts(), env: tc.env });
+    for (const p of ["/health", "/wxtz-api", "/wxtz-api/health"]) {
+      const res = await handler({ httpMethod: "GET", path: p });
+      assert.equal(res.statusCode, 200, `${tc.name} GET ${p}`);
+      const body = JSON.parse(res.body) as Record<string, unknown>;
+      assert.deepEqual(body, {
+        ok: true,
+        service: "wxtz-api",
+        envStage: tc.expectedStage,
+        envId: tc.expectedEnvId,
+        collections: ALL_COLLECTION_NAMES.length,
+      });
+    }
+    const rpcHealth = await handler({ action: "system.health", payload: {} });
+    assert.deepEqual(rpcHealth, {
+      ok: true,
+      data: {
+        ok: true,
+        service: "wxtz-api",
+        envStage: tc.expectedStage,
+        envId: tc.expectedEnvId,
+        collections: ALL_COLLECTION_NAMES.length,
+      },
+    });
+  }
+});
+
+test("admin.overview and admin.systemHealthCheck include envStage and envId from request context", async () => {
+  const db = new InMemoryDb();
+  const handler = createCloudMainHandler({
+    wxCloud: makeMockWxCloud(db),
+    ports: createMockExternalPorts(),
+    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+  });
+  const token = signAdminJwt({ sub: "usr_admin_stage_test", role: "admin", exp: Date.now() + 3_600_000 }, TEST_SECRET);
+
+  const ovRes = await handler({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: "admin.overview", payload: {} }),
+  });
+  const ovBody = JSON.parse(ovRes.body) as { ok: boolean; data: { envStage?: string; envId?: string } };
+  assert.equal(ovBody.ok, true);
+  assert.equal(ovBody.data.envStage, "staging");
+  assert.equal(ovBody.data.envId, DEFAULT_STAGING_ENV_ID);
+
+  const hcRes = await handler({
+    httpMethod: "POST",
+    path: "/wxtz-api",
+    headers: { Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ action: "admin.systemHealthCheck", payload: {} }),
+  });
+  const hcBody = JSON.parse(hcRes.body) as { ok: boolean; data: { envStage?: string; envId?: string } };
+  assert.equal(hcBody.ok, true);
+  assert.equal(hcBody.data.envStage, "staging");
+  assert.equal(hcBody.data.envId, DEFAULT_STAGING_ENV_ID);
+});
+
+test("cloudEntry.ts allows __doctor on staging even when NODE_ENV=production and blocks __doctor on prod", async () => {
+  const db = new InMemoryDb();
+  const stagingEntry = createCloudEntryMain({
+    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "staging", WXTZ_TCB_ENV_ID: DEFAULT_STAGING_ENV_ID, WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+    loadWxSdk: async () => makeMockWxCloud(db),
+  });
+  const stagingDoc = await stagingEntry({ action: "__doctor" });
+  assert.equal("ok" in stagingDoc && stagingDoc.ok, true);
+  if ("ok" in stagingDoc && stagingDoc.ok) {
+    const data = stagingDoc.data as { ok: boolean; envStage: string; collections: number; catalogOk: boolean };
+    assert.deepEqual(data, { ok: true, envStage: "staging", collections: ALL_COLLECTION_NAMES.length, catalogOk: true });
+  }
+
+  const prodEntry = createCloudEntryMain({
+    env: { NODE_ENV: "production", WXTZ_ENV_STAGE: "prod", WXTZ_ADMIN_JWT_SECRET: TEST_SECRET },
+    loadWxSdk: async () => makeMockWxCloud(db),
+  });
+  const prodDoc = await prodEntry({ action: "__doctor" });
+  assert.equal("ok" in prodDoc && prodDoc.ok, false);
+  if ("ok" in prodDoc && !prodDoc.ok) assert.equal(prodDoc.code, ERROR_CODES.NOT_FOUND);
+});
+
+test("seed-e2e-experiment assertNonProdTarget and testdb-tool prepare hard-block prod and allow local/staging", async () => {
+  const { assertNonProdTarget } = (await import(pathToFileURL(path.join(REPO_ROOT, "scripts/seed-e2e-experiment.mjs")).href)) as SeedE2eModule;
+  const { runTestDbTool } = (await import(pathToFileURL(path.join(REPO_ROOT, "scripts/testdb-tool.mjs")).href)) as TestDbToolModule;
+  assert.equal(
+    assertNonProdTarget({ apiUrl: "http://127.0.0.1:3880/wxtz-api", health: { envStage: "local" }, overview: { envStage: "local" } }).envStage,
+    "local",
+  );
+  assert.equal(
+    assertNonProdTarget({
+      apiUrl: `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`,
+      health: { envStage: "staging" },
+      overview: { envStage: "staging" },
+    }).envStage,
+    "staging",
+  );
+
+  assert.throws(
+    () => assertNonProdTarget({ apiUrl: "https://example.com/wxtz-api", health: { envStage: "prod" } }),
+    /HARD BLOCK.*envStage=prod/,
+  );
+  assert.throws(
+    () => assertNonProdTarget({ apiUrl: "https://example.com/wxtz-api", health: { envStage: "staging" }, overview: { envStage: "prod" } }),
+    /HARD BLOCK.*envStage=prod/,
+  );
+  assert.throws(
+    () => assertNonProdTarget({ apiUrl: "https://wxtz-prod-real-999.ap-shanghai.app.tcloudbase.com/wxtz-api", prodEnvId: "wxtz-prod-real-999" }),
+    /HARD BLOCK.*envId/,
+  );
+  assert.throws(
+    () => assertNonProdTarget({ apiUrl: "https://api.wxtz-prod.example/wxtz-api/", prodApiUrl: "https://api.wxtz-prod.example/wxtz-api" }),
+    /HARD BLOCK.*WXTZ_PROD_API_URL/,
+  );
+
+  await assert.rejects(() => runTestDbTool(["prepare", "--target=prod"]), /HARD BLOCK/);
+  await assert.rejects(() => runTestDbTool(["prepare", "--target=all"]), /HARD BLOCK/);
+
+  const stagingManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.json"), "utf8")) as { functions: Array<{ envVariables?: Record<string, string> }> };
+  const prodManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.prod.json"), "utf8")) as { functions: Array<{ envVariables?: Record<string, string> }> };
+  assert.equal(stagingManifest.functions[0]?.envVariables?.WXTZ_ENV_STAGE, "staging");
+  assert.equal(prodManifest.functions[0]?.envVariables?.WXTZ_ENV_STAGE, "prod");
+});
+
+test("seedDevBaseline includes runnable TZ-TEST-01 bound to 3858465159429357869 and synced ZJ26901 weaver", async () => {
+  const now = Date.UTC(2026, 10, 30, 6, 0, 0);
+  const h = createHarness({ now, extra: { envStage: "local", envId: "local-dev" } });
+  await seedDevBaseline(h.db, { nowUtcMs: now, bankCryptoSecret: h.bankKey });
+
+  const pat = await h.db.get<PatternDoc>(COLLECTIONS.PATTERNS, "pat_test_01");
+  assert.equal(pat?.skuCode, "TZ-TEST-01");
+  assert.equal(pat?.status, "approved");
+
+  const style = await h.db.get<StyleDoc>(COLLECTIONS.STYLES, "TZ-TEST-01");
+  assert.equal(style?.doudianProductId, "3858465159429357869");
+  assert.equal(style?.autoSyncDoudianStock, false);
+
+  const readyProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, "prod_test_ready");
+  const mtoProd = await h.db.get<ProductDoc>(COLLECTIONS.PRODUCTS, "prod_test_mto");
+  assert.equal(readyProd?.skuCode, "TZ-TEST-01");
+  assert.equal(mtoProd?.skuCode, "TZ-TEST-01");
+
+  const weaver = await h.db.get<UserDoc>(COLLECTIONS.USERS, "usr_e2e_weaver_zj01");
+  assert.equal(weaver?.weaverNo, "ZJ26901");
+  assert.equal(weaver?.pool, "live");
+  assert.equal(weaver?.doudianShopId, "D1");
+  assert.equal(weaver?.doudianAddrSyncState, "synced");
+  assert.equal(weaver?.doudianAddressAlias, "D1-ZJ26901-测试织女甲");
+  assert.equal(weaver?.acceptingOrders, true);
+
+  const addr = await h.db.get<AddressDoc>(COLLECTIONS.ADDRESSES, "addr_e2e_zj01");
+  assert.equal(addr?.ownerUserId, "usr_e2e_weaver_zj01");
+
+  const stickers = await h.db.find<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, (s) => s.weaverId === "usr_e2e_weaver_zj01");
+  assert.equal(stickers.length, 5);
+
+  const plan = await h.admin<Record<string, { totalSafeQty: number }>>("admin.liveSafeStockPlan", { horizonDays: 5 });
+  assert.ok((plan["TZ-TEST-01"]?.totalSafeQty ?? 0) > 0, `Expected TZ-TEST-01 safe stock > 0, got ${JSON.stringify(plan["TZ-TEST-01"])}`);
+});

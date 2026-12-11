@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 /**
- * Idempotent E2E real-automation experiment seeder for both CloudBase and local :3880.
- * Usage: node scripts/seed-e2e-experiment.mjs --target=local|cloud|both [--allow-cloud-seed] [--mark-synced=...] [--pause]
+ * Idempotent E2E real-automation experiment seeder for staging CloudBase and local :3880.
+ * Usage: node scripts/seed-e2e-experiment.mjs --target=local|staging|cloud|both [--allow-cloud-seed] [--mark-synced=...] [--pause]
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_STAGING_API_URL } from "@wxtz/shared";
 import { BASE_PATTERNS, BASE_PRODUCTS, BASE_STYLES, BASE_YARNS, mkPatternSteps } from "./dev/catalog.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TEST_DOUDIAN_PRODUCT_ID = "3858465159429357869";
+const LEGACY_STAGING_DIRTY_WEAVER_IDS = new Set(["usr_0mx5sbaq4ab9c1354ca"]);
+const LEGACY_STAGING_DIRTY_WEAVER_NOS = new Set(["WV-JZH-54CA"]);
 
-function parseEnvFile(filePath) {
+export function parseEnvFile(filePath) {
   const out = {};
   if (!fs.existsSync(filePath)) return out;
   for (const rawLine of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -22,6 +26,103 @@ function parseEnvFile(filePath) {
     out[line.slice(0, eq).trim()] = val;
   }
   return out;
+}
+
+function normalizeUrlForCompare(raw) {
+  const clean = String(raw || "").trim();
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return clean.toLowerCase().replace(/\/+$/, "");
+  }
+}
+
+export function readProdEnvId(manifestPath = path.join(REPO_ROOT, "cloudbaserc.prod.json")) {
+  try {
+    if (!fs.existsSync(manifestPath)) return "";
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const id = typeof parsed?.envId === "string" ? parsed.envId.trim() : "";
+    if (!id || /replace/i.test(id)) return "";
+    return id;
+  } catch {
+    return "";
+  }
+}
+
+export function readConfiguredProdApiUrl() {
+  const prodEnv = parseEnvFile(path.join(REPO_ROOT, ".env.prod.local"));
+  const cloudEnv = parseEnvFile(path.join(REPO_ROOT, ".env.cloud.local"));
+  for (const raw of [process.env.WXTZ_PROD_API_URL, prodEnv.WXTZ_PROD_API_URL, cloudEnv.WXTZ_PROD_API_URL]) {
+    const v = String(raw || "").trim();
+    if (v && /^https?:\/\//i.test(v)) return v.replace(/\/+$/, "");
+  }
+  return "";
+}
+
+export function readConfiguredStagingApiUrl() {
+  const cloudEnv = parseEnvFile(path.join(REPO_ROOT, ".env.cloud.local"));
+  for (const raw of [
+    process.env.WXTZ_STAGING_API_URL,
+    process.env.WXTZ_CLOUD_API_URL,
+    cloudEnv.WXTZ_STAGING_API_URL,
+    cloudEnv.WXTZ_CLOUD_API_URL,
+  ]) {
+    const v = String(raw || "").trim();
+    if (v && /^https?:\/\//i.test(v)) return v.replace(/\/+$/, "");
+  }
+  return DEFAULT_STAGING_API_URL.replace(/\/+$/, "");
+}
+
+export function assertNonProdTarget({ apiUrl = "", health, overview, prodEnvId, prodApiUrl } = {}) {
+  const healthStage = typeof health?.envStage === "string" ? health.envStage.trim().toLowerCase() : "";
+  const overviewStage = typeof overview?.envStage === "string" ? overview.envStage.trim().toLowerCase() : "";
+  if (healthStage === "prod") {
+    throw new Error(`HARD BLOCK: 目标 ${apiUrl || "(unknown)"} 健康检查声明 envStage=prod，严禁写入测试/种子数据！`);
+  }
+  if (overviewStage === "prod") {
+    throw new Error(`HARD BLOCK: 目标 ${apiUrl || "(unknown)"} admin.overview 声明 envStage=prod，严禁写入测试/种子数据！`);
+  }
+  const effectiveProdEnvId = (prodEnvId !== undefined ? String(prodEnvId) : readProdEnvId()).trim().toLowerCase();
+  const cleanUrl = String(apiUrl || "").trim().toLowerCase();
+  if (effectiveProdEnvId && cleanUrl && cleanUrl.includes(effectiveProdEnvId)) {
+    throw new Error(`HARD BLOCK: 目标 URL (${apiUrl}) 命中 cloudbaserc.prod.json 正式环境 envId (${effectiveProdEnvId})，严禁写入测试/种子数据！`);
+  }
+  const effectiveProdUrl = (prodApiUrl !== undefined ? String(prodApiUrl) : readConfiguredProdApiUrl()).trim();
+  if (effectiveProdUrl && cleanUrl && normalizeUrlForCompare(cleanUrl) === normalizeUrlForCompare(effectiveProdUrl)) {
+    throw new Error(`HARD BLOCK: 目标 URL (${apiUrl}) 命中正式库 WXTZ_PROD_API_URL，严禁写入测试/种子数据！`);
+  }
+  return { ok: true, envStage: overviewStage || healthStage || "unknown" };
+}
+
+export async function fetchHealth(apiUrl) {
+  const clean = String(apiUrl || "").replace(/\/+$/, "");
+  let legacyReachable = false;
+  try {
+    const res = await fetch(clean, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "system.health", payload: {} }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) {
+      const parsed = JSON.parse(await res.text());
+      if (parsed?.ok === true && parsed.data && typeof parsed.data === "object") return parsed.data;
+      if (parsed?.ok === false && parsed.code === "NOT_FOUND" && /Unknown cloud action:\s*system\.health/.test(String(parsed.message || ""))) {
+        legacyReachable = true;
+      }
+    }
+  } catch {}
+  for (const probeUrl of [`${clean}/health`, clean]) {
+    try {
+      const res = await fetch(probeUrl, { method: "GET", signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) continue;
+      const parsed = JSON.parse(await res.text());
+      if (parsed && typeof parsed === "object" && parsed.ok === true) return parsed;
+    } catch {}
+  }
+  return legacyReachable ? { ok: true, service: "wxtz-api", legacyUnlabeled: true } : null;
 }
 
 function parseFlag(name, fallback = "") {
@@ -69,7 +170,7 @@ const mkE2eWeaver = (spec) => ({
 export const E2E_WEAVERS = [
   mkE2eWeaver({
     userId: "usr_e2e_weaver_zj01", phone: "13900026901", realName: "测试织女甲", nickname: "测试织女甲（杭州主测）",
-    weaverNo: "ZJ26901", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",
+    weaverNo: "ZJ26901", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced",
     dailyCapacityMin: 360, creditScore: 120, bankName: "招商银行杭州富阳支行", bankCardNo: "6214830026901001",
     tags: ["e2e_exp", "d1_live_primary"],
     sendAddress: { contactName: "测试织女甲", contactPhone: e2ePhone, province: "浙江省", city: "杭州市", district: "富阳区", detail: process.env.WXTZ_E2E_ADDR_DETAIL || "测试大道88号1幢" },
@@ -77,7 +178,7 @@ export const E2E_WEAVERS = [
   }),
   mkE2eWeaver({
     userId: "usr_e2e_weaver_zj02", phone: "13900026902", realName: "测试织女乙", nickname: "测试织女乙（杭州副测）",
-    weaverNo: "ZJ26902", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "pending_sync",
+    weaverNo: "ZJ26902", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced",
     dailyCapacityMin: 360, creditScore: 112, bankName: "工商银行杭州富阳支行", bankCardNo: "6214830026902002",
     tags: ["e2e_exp", "d1_live_secondary"],
     sendAddress: { contactName: "测试织女乙", contactPhone: e2ePhone, province: "浙江省", city: "杭州市", district: "富阳区", detail: process.env.WXTZ_E2E_ADDR_DETAIL_2 || "测试大道88号2幢" },
@@ -103,20 +204,26 @@ export const E2E_WEAVERS = [
 async function createAdminClient(target) {
   if (target === "local") {
     const baseUrl = (process.env.WXTZ_LOCAL_API_URL || "http://127.0.0.1:3880").replace(/\/+$/, "");
-    const boot = await (await fetch(`${baseUrl}/__dev/bootstrap`)).json();
+    const apiUrl = `${baseUrl}/wxtz-api`;
+    const health = await fetchHealth(apiUrl);
+    assertNonProdTarget({ apiUrl, health });
+    const boot = await (await fetch(`${baseUrl}/__dev/bootstrap`, { signal: AbortSignal.timeout(15_000) })).json();
     if (!boot?.adminToken) throw new Error(`Local bootstrap missing adminToken on ${baseUrl}`);
-    return { label: `LOCAL (${baseUrl})`, apiUrl: `${baseUrl}/wxtz-api`, token: boot.adminToken };
+    return { label: `LOCAL (${baseUrl})`, apiUrl, token: boot.adminToken, health };
   }
   const cloudEnv = parseEnvFile(path.join(REPO_ROOT, ".env.cloud.local"));
-  const apiUrl = (process.env.WXTZ_CLOUD_API_URL || cloudEnv.WXTZ_CLOUD_API_URL || "").replace(/\/+$/, "");
+  const apiUrl = readConfiguredStagingApiUrl();
   const passcode = process.env.WXTZ_ADMIN_PASSCODE || cloudEnv.WXTZ_ADMIN_PASSCODE || "";
-  if (!apiUrl || !passcode) throw new Error("Missing WXTZ_CLOUD_API_URL or WXTZ_ADMIN_PASSCODE in .env.cloud.local");
+  if (!apiUrl || !passcode) throw new Error("Missing WXTZ_STAGING_API_URL/WXTZ_CLOUD_API_URL or WXTZ_ADMIN_PASSCODE in .env.cloud.local");
+  const health = await fetchHealth(apiUrl);
+  assertNonProdTarget({ apiUrl, health });
   const loginJson = await (await fetch(apiUrl, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action: "admin.login", payload: { passcode, operatorId: "usr_admin_e2e_seed", persistDevice: false } }),
+    signal: AbortSignal.timeout(30_000),
   })).json();
-  if (!loginJson?.ok || !loginJson?.data?.token) throw new Error(`Cloud admin.login failed: ${JSON.stringify(loginJson)}`);
-  return { label: `CLOUD (${new URL(apiUrl).host})`, apiUrl, token: loginJson.data.token };
+  if (!loginJson?.ok || !loginJson?.data?.token) throw new Error(`Staging admin.login failed: ${JSON.stringify(loginJson)}`);
+  return { label: `STAGING (${new URL(apiUrl).host})`, apiUrl, token: loginJson.data.token, health };
 }
 
 async function callAdmin(client, action, payload = {}) {
@@ -134,6 +241,10 @@ async function callAdmin(client, action, payload = {}) {
 async function seedTarget(target, opts) {
   const client = await createAdminClient(target);
   console.log(`\n=== ${client.label} ===`);
+
+  const overview = await callAdmin(client, "admin.overview", {});
+  const stageCheck = assertNonProdTarget({ apiUrl: client.apiUrl, health: client.health, overview });
+  console.log(`  [guard] non-prod verified (envStage=${stageCheck.envStage})`);
 
   if (opts.pause) {
     for (const w of E2E_WEAVERS) {
@@ -171,40 +282,95 @@ async function seedTarget(target, opts) {
 
   for (const pat of PATTERNS) await callAdmin(client, "admin.upsertPattern", pat);
   for (const st of STYLES) await callAdmin(client, "admin.upsertStyle", st);
+  await callAdmin(client, "admin.bindStyleDoudianProduct", {
+    skuCode: "TZ-TEST-01",
+    doudianProductId: TEST_DOUDIAN_PRODUCT_ID,
+    autoSyncDoudianStock: false,
+  });
   for (const prod of PRODUCTS) await callAdmin(client, "admin.upsertProduct", prod);
-  console.log(`  [ok] catalog: ${PATTERNS.length} patterns, ${STYLES.length} styles, ${PRODUCTS.length} products`);
+  console.log(`  [ok] catalog: ${PATTERNS.length} patterns, ${STYLES.length} styles (TZ-TEST-01 -> ${TEST_DOUDIAN_PRODUCT_ID}), ${PRODUCTS.length} products`);
 
   await callAdmin(client, "admin.upsertReviewer", {
     username: "rev_e2e_01", displayName: "实测审照员01",
     password: process.env.WXTZ_E2E_REVIEWER_PASS || "WxtzE2eRev#2026", status: "active",
   });
-  console.log("  [ok] reviewer: rev_e2e_01 (configured)");
+  console.log("  [ok] reviewer: rev_e2e_01 (active)");
 
-  const existingById = new Map(((await callAdmin(client, "admin.listWeavers", {})).items || []).map((u) => [u._id, u]));
+  const listWeaversRes = await callAdmin(client, "admin.listWeavers", {});
+  const existingWeavers = Array.isArray(listWeaversRes?.weavers)
+    ? listWeaversRes.weavers
+    : Array.isArray(listWeaversRes?.items)
+      ? listWeaversRes.items
+      : [];
+
+  const existingById = new Map(existingWeavers.map((u) => [String(u.userId ?? u._id ?? "").trim(), u]));
+
   for (const w of E2E_WEAVERS) {
-    const prev = existingById.get(w.userId);
-    const doudianAddrSyncState = prev?.doudianAddrSyncState === "synced" && w.doudianAddrSyncState === "pending_sync" ? "synced" : w.doudianAddrSyncState;
     const { bagStickerCount, ...profilePayload } = w;
-    const res = await callAdmin(client, "admin.upsertWeaverProfile", { ...profilePayload, doudianAddrSyncState });
+    const prev = existingById.get(w.userId);
+    let userSnap;
+    let stockCount = 0;
+    try {
+      const res = await callAdmin(client, "admin.upsertWeaverProfile", profilePayload);
+      userSnap = res.user;
+      stockCount = res.stockCount;
+      if (w.pool === "live" && w.doudianAddrSyncState === "synced" && userSnap?.doudianAddrSyncState !== "synced") {
+        userSnap = await callAdmin(client, "admin.syncWeaverDoudianAddress", {
+          userId: w.userId, state: "synced", doudianShopId: w.doudianShopId ?? "D1",
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!prev || !/INVALID_STATE_TRANSITION|锁\s*1\s*拦截/.test(msg)) throw err;
+      userSnap = await callAdmin(client, "admin.manageWeaverStatus", {
+        userId: w.userId,
+        acceptingOrders: w.acceptingOrders,
+        creditScore: w.creditScore,
+      });
+      console.log(`  [reconcile] weaver ${w.weaverNo} has in-flight package (Lock 1 preserved); updated acceptingOrders=${userSnap.acceptingOrders}`);
+    }
     const codes = Array.from({ length: bagStickerCount }, (_, i) => `${w.weaverNo}-E2E-${String(i + 1).padStart(3, "0")}`);
     const stk = await callAdmin(client, "admin.generateBagStickers", { weaverId: w.userId, batchId: `BATCH_E2E_${w.weaverNo}`, codes });
-    console.log(`  [ok] weaver ${res.user.weaverNo} (${res.user.realName}) pool=${res.user.pool} sync=${res.user.doudianAddrSyncState ?? "-"} alias=${res.user.doudianAddressAlias ?? "-"} stock=${res.stockCount} stickers=+${stk.createdCount}/skip:${stk.skippedCount}`);
+    console.log(`  [ok] weaver ${userSnap.weaverNo} (${userSnap.realName || userSnap.name || w.realName}) pool=${userSnap.pool} sync=${userSnap.doudianAddrSyncState ?? "-"} accepting=${userSnap.acceptingOrders} alias=${userSnap.doudianAddressAlias ?? "-"} stock=${stockCount} stickers=+${stk.createdCount}/skip:${stk.skippedCount}`);
+  }
+
+  if (target === "staging") {
+    for (const u of existingWeavers) {
+      const uid = String(u.userId ?? u._id ?? "").trim();
+      const wno = String(u.weaverNo ?? "").trim();
+      if (!uid) continue;
+      if (!LEGACY_STAGING_DIRTY_WEAVER_IDS.has(uid) && !LEGACY_STAGING_DIRTY_WEAVER_NOS.has(wno)) continue;
+      if (u.acceptingOrders === false) {
+        console.log(`  [ok] legacy dirty weaver already paused: ${wno || uid}`);
+        continue;
+      }
+      await callAdmin(client, "admin.manageWeaverStatus", { userId: uid, acceptingOrders: false });
+      console.log(`  [paused] legacy dirty weaver ${wno || uid} -> acceptingOrders=false`);
+    }
   }
 
   const plan = await callAdmin(client, "admin.liveSafeStockPlan", {});
+  const testSafeQty = Number(plan?.["TZ-TEST-01"]?.totalSafeQty ?? 0);
   console.log(`  [summary] liveSafeStockPlan: TZ-TEST-01=${JSON.stringify(plan["TZ-TEST-01"])}, TZ-SASA-01=${JSON.stringify(plan["TZ-SASA-01"])}, TZ-PAPA-01=${JSON.stringify(plan["TZ-PAPA-01"])}`);
+  if (!(testSafeQty > 0)) {
+    throw new Error(`[${client.label}] Expected liveSafeStockPlan["TZ-TEST-01"].totalSafeQty > 0, got ${testSafeQty}`);
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const targetArg = parseFlag("target", "local");
+  const targetArg = parseFlag("target", "local").trim().toLowerCase();
   const pause = parseFlag("pause") === "true";
   const markSyncedNos = parseFlag("mark-synced", "").split(",").map((s) => s.trim()).filter(Boolean);
-  const targets = targetArg === "both" ? ["cloud", "local"] : [targetArg];
-  if (targets.includes("cloud") && !process.argv.includes("--allow-cloud-seed")) {
-    throw new Error("Refusing to seed CloudBase without explicit --allow-cloud-seed flag (use --target=local for safe local seeding).");
+  const normalizeTarget = (raw) => (raw === "cloud" ? "staging" : raw);
+  const targets = targetArg === "both" ? ["staging", "local"] : [normalizeTarget(targetArg)];
+  if (targets.includes("prod")) {
+    throw new Error("HARD BLOCK: prod 正式库严禁写入 E2E/种子数据！");
+  }
+  if (targets.includes("staging") && !process.argv.includes("--allow-cloud-seed")) {
+    throw new Error("Refusing to seed staging CloudBase without explicit --allow-cloud-seed flag (use --target=local for safe local seeding).");
   }
   for (const t of targets) {
-    if (t !== "cloud" && t !== "local") throw new Error(`Invalid --target=${t}; expected cloud, local, or both`);
+    if (t !== "staging" && t !== "local") throw new Error(`Invalid --target=${t}; expected local, staging, cloud, or both`);
     await seedTarget(t, { pause, markSyncedNos });
   }
   console.log("\n✅ E2E experiment seed operation finished.");

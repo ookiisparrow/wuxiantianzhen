@@ -1,18 +1,15 @@
-import { AUTH_REDIRECT_ALERT_RE, formatCstHm, normalizeCarrierCode } from "./extractors.ts";
-import type { FourGateAssertionReport, PageCompletenessSignals, SafeModelRecoveryProposal } from "./types.ts";
+import { AUTH_REDIRECT_ALERT_RE, normalizeCarrierCode } from "./extractors.ts";
+import type { FourGateAssertionReport, SafeModelRecoveryProposal } from "./types.ts";
+
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 export const TRUSTED_CLOUDBASE_ENV_IDS: readonly string[] = ["gengduomi-d2gx44r3jda1fb1c4"];
+
 function tryParseUrl(raw: string | undefined): URL | null {
   const clean = String(raw ?? "").trim();
   if (!clean) return null;
   try { return new URL(clean); } catch { return null; }
 }
-function decodeBase64Url(payload: string, utf8 = true): string {
-  const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-  if (typeof atob === "function") return utf8 ? decodeURIComponent(escape(atob(padded))) : atob(padded);
-  return Buffer.from(padded, "base64").toString("utf8");
-}
+
 export function redactSensitiveText(raw: string): string {
   return String(raw ?? "")
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED_JWT]")
@@ -20,16 +17,20 @@ export function redactSensitiveText(raw: string): string {
     .replace(/\bwxtz-pair:[A-Za-z0-9_+=/\-]{12,}/g, "[REDACTED_PAIR]")
     .replace(/(?<!\d)((?:\+?86[\s-]?)?)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, "$1$2****$3")
     .replace(/(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆)(?:省|市|自治区|壮族自治区|回族自治区|维吾尔自治区)(?:(?!\s+[A-Za-z_]+[:=])[^\n|）)】，,。；;]){4,80}/g, "[REDACTED_ADDR]")
+    .replace(/[\u4e00-\u9fa5]{2,6}市\s*[\u4e00-\u9fa5]{1,8}(?:区|县|市|旗)\s*[\u4e00-\u9fa5A-Za-z0-9-]{1,18}(?:街道|镇|乡|大道|路|街|巷|弄|村|社区|小区|花园|广场|大厦|园区)(?:(?!\s+[A-Za-z_]+[:=])[^\n|）)】，,。；;]){0,40}/g, "[REDACTED_ADDR]")
     .replace(/[\u4e00-\u9fa5A-Za-z0-9]{1,18}(?:街道|镇|乡|大道|路|街|巷|弄|村|社区|小区|花园|广场|大厦)\s*[A-Za-z0-9\-\u4e00-\u9fa5]{0,24}(?:号|栋|幢|座|单元|室|楼|组)[^\s,，。；;|）)]{0,12}/g, "[REDACTED_ADDR]");
 }
+
 export function isLocalhostEndpointUrl(rawUrl: string): boolean {
   const u = tryParseUrl(rawUrl);
   return Boolean(u && u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname.toLowerCase()));
 }
+
 export function isAllowedExternalEndpointUrl(rawUrl: string): boolean {
   const u = tryParseUrl(rawUrl);
   return Boolean(u && ((u.protocol === "https:" && u.hostname) || (u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname.toLowerCase()))));
 }
+
 function extractCloudbaseEnvPrefix(rawUrl: string | undefined): string | null {
   const host = tryParseUrl(rawUrl)?.hostname.toLowerCase();
   if (!host) return null;
@@ -39,6 +40,7 @@ function extractCloudbaseEnvPrefix(rawUrl: string | undefined): string | null {
     /^([a-z0-9-]+?)\.service\.tcloudbase\.com$/.exec(host);
   return m?.[1] ?? null;
 }
+
 export function isTrustedCloudbaseHostname(hostname: string, extraAllowedHosts?: readonly string[], configuredEndpointUrl?: string): boolean {
   const host = hostname.toLowerCase();
   if (!host) return false;
@@ -54,12 +56,7 @@ export function isTrustedCloudbaseHostname(hostname: string, extraAllowedHosts?:
   }
   return false;
 }
-export function isAllowedAdminBridgeTabUrl(rawUrl: string | undefined, opts?: { extraAllowedHosts?: readonly string[]; configuredEndpointUrl?: string }): boolean {
-  const u = tryParseUrl(rawUrl);
-  if (!u) return false;
-  if (u.protocol === "https:") return isTrustedCloudbaseHostname(u.hostname, opts?.extraAllowedHosts, opts?.configuredEndpointUrl);
-  return u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname.toLowerCase());
-}
+
 export function isTrustedWorkstationOrigin(
   rawOrigin: string | undefined,
   opts?: { extraAllowedOrigins?: readonly string[]; allowedExtensionIds?: readonly string[]; configuredEndpointUrl?: string },
@@ -81,28 +78,11 @@ export function isTrustedWorkstationOrigin(
   }
   return false;
 }
-export function formatEndpointShortLabel(rawUrl: string): string {
-  const clean = String(rawUrl ?? "").trim();
-  if (!clean) return "未配置后台";
-  if (isLocalhostEndpointUrl(clean)) return "本机联调后台";
-  const u = tryParseUrl(clean);
-  return !u ? "自定义后台" : /\.tcloudbase\.com$/i.test(u.hostname) ? "正式云端后台" : u.hostname;
-}
-export function stripInternalErrorPrefix(raw: string): string {
-  return String(raw ?? "")
-    .replace(/^(?:AUTH_EXPIRED|UNAUTHORIZED|FORBIDDEN|NOT_FOUND|HTTP_\d+)\s*[:：]\s*/i, "")
-    .replace(/^\[(?:AUTH_EXPIRED|UNAUTHORIZED|FORBIDDEN|NOT_FOUND|ERROR|HTTP_\d+)\]\s*/i, "")
-    .trim();
-}
-export function formatNextScheduleLabel(dispatchTimeCst: string, reconcileTimeCst: string, nowMs: number = Date.now()): string {
-  const hm = formatCstHm(nowMs);
-  if (hm < reconcileTimeCst) return `下次早盘 今日 ${reconcileTimeCst}`;
-  if (hm < dispatchTimeCst) return `下次发件 今日 ${dispatchTimeCst}`;
-  return `下次定时 明日 ${reconcileTimeCst}`;
-}
+
 export interface ParsedPairingCode {
   endpointUrl: string; deviceId: string; refreshToken: string; token?: string; expiresAt?: number; refreshExpiresAt?: number;
 }
+
 export function encodePairingCode(data: ParsedPairingCode): string {
   const json = JSON.stringify({
     e: data.endpointUrl.trim(), d: data.deviceId.trim(), r: data.refreshToken.trim(),
@@ -115,42 +95,12 @@ export function encodePairingCode(data: ParsedPairingCode): string {
     : Buffer.from(json, "utf8").toString("base64url");
   return `wxtz-pair:${b64}`;
 }
-export function parsePairingCode(raw: string): ParsedPairingCode | null {
-  const clean = String(raw ?? "").trim();
-  if (!clean.startsWith("wxtz-pair:")) return null;
-  const payload = clean.slice("wxtz-pair:".length).trim();
-  if (payload.length < 16 || payload.length > 4096) return null;
-  try {
-    const obj = JSON.parse(decodeBase64Url(payload, true)) as Record<string, unknown>;
-    const pickStr = (a: string, b: string) => (typeof obj[a] === "string" ? (obj[a] as string).trim() : typeof obj[b] === "string" ? (obj[b] as string).trim() : "");
-    const pickNum = (a: string, b: string) => {
-      const v = typeof obj[a] === "number" ? obj[a] : typeof obj[b] === "number" ? obj[b] : undefined;
-      return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-    };
-    const endpointUrl = pickStr("e", "endpointUrl");
-    const deviceId = pickStr("d", "deviceId");
-    const refreshToken = pickStr("r", "refreshToken");
-    const token = pickStr("t", "token");
-    const expiresAt = pickNum("x", "expiresAt");
-    const refreshExpiresAt = pickNum("rx", "refreshExpiresAt");
-    if (!isAllowedExternalEndpointUrl(endpointUrl) || !/^dev_[a-f0-9]{8,32}$/.test(deviceId) || refreshToken.length < 16) return null;
-    return { endpointUrl, deviceId, refreshToken, ...(token ? { token } : {}), ...(expiresAt !== undefined ? { expiresAt } : {}), ...(refreshExpiresAt !== undefined ? { refreshExpiresAt } : {}) };
-  } catch { return null; }
-}
-export function decodeJwtExpMs(token: string | undefined): number | null {
-  const parts = String(token ?? "").trim().split(".");
-  if (parts.length !== 3 || !parts[1]) return null;
-  try {
-    const { exp } = JSON.parse(decodeBase64Url(parts[1], false)) as { exp?: unknown };
-    return typeof exp === "number" && Number.isFinite(exp) && exp > 0 ? (exp >= 1e12 ? exp : exp * 1000) : null;
-  } catch { return null; }
-}
-export const isTokenExpiringSoon = (expiresAtMs: number | null | undefined, minHeadroomMs = 30 * 60_000, nowMs: number = Date.now()): boolean =>
-  typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < minHeadroomMs;
+
 export function isAuthExpiredError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return /UNAUTHORIZED|AUTH_EXPIRED|TOKEN_EXPIRED|HTTP_401|HTTP_403|未登录|登录已过期|登录失效|令牌已过期|凭证失效|重新登录|跳转登录/i.test(msg);
 }
+
 export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, second: FourGateAssertionReport): { valid: boolean; reason: string } {
   const fail = (reason: string) => ({ valid: false, reason });
   if (!first.allGreen || !second.allGreen) return fail("至少一次校验未全绿，已阻止提交");
@@ -169,34 +119,7 @@ export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, seco
   }
   return { valid: true, reason: "两次快照 5 重数学硬锁完全一致" };
 }
-export function verifyPageCompletenessForZeroRefund(
-  scrapedRefundCount: number,
-  signals: PageCompletenessSignals,
-): { canCommit: boolean; confirmZeroRefundsToday: boolean; blockReason?: string } {
-  const block = (blockReason: string) => ({ canCommit: false, confirmZeroRefundsToday: false, blockReason });
-  if (signals.blockingAlerts.length > 0) return block(`售后页出现风控或异常弹窗（${signals.blockingAlerts[0]}），已暂停入库以防漏拦退单`);
-  if (signals.truncatedByMaxPages) return block(`售后退单超过自动翻页上限或翻页未生效（已读 ${signals.pagesScraped ?? "?"} 页仍有近期退单未读），已中止自动入库防漏拦退单，请改用底部表格兜底`);
-  if ((signals.unrecognizedStatusCount ?? 0) > 0) return block(`售后页存在 ${signals.unrecognizedStatusCount} 条无法识别状态的记录（可能页面改版），已中止自动入库防漏拦退单，请核对售后页或改用底部表格兜底`);
-  if (scrapedRefundCount > 0) return { canCommit: true, confirmZeroRefundsToday: false };
-  if (signals.explicitEmptyStateVisible || signals.tableHeaderPresent) return { canCommit: true, confirmZeroRefundsToday: true };
-  return block("售后页尚未完整渲染出表头或「暂无数据」提示，拒绝盲目按 0 退单入库");
-}
-export function shouldContinuePagination(input: {
-  pageIndex: number; maxPages: number; hasNextButton: boolean;
-  blockingAlerts: readonly string[]; nextPageChanged: boolean; reachedLookbackCutoff?: boolean;
-}): {
-  continueLoop: boolean; truncatedByMaxPages: boolean;
-  stopReason: "continue" | "blocking_alert" | "no_next_page" | "lookback_cutoff" | "max_pages_reached" | "page_unchanged";
-} {
-  const stop = (stopReason: "blocking_alert" | "no_next_page" | "lookback_cutoff" | "max_pages_reached" | "page_unchanged", truncatedByMaxPages = false) =>
-    ({ continueLoop: false, truncatedByMaxPages, stopReason });
-  if (input.blockingAlerts.length > 0) return stop("blocking_alert");
-  if (!input.hasNextButton) return stop("no_next_page");
-  if (input.reachedLookbackCutoff) return stop("lookback_cutoff");
-  if (!input.nextPageChanged) return stop("page_unchanged", true);
-  if (input.pageIndex >= Math.max(1, input.maxPages)) return stop("max_pages_reached", true);
-  return { continueLoop: true, truncatedByMaxPages: false, stopReason: "continue" };
-}
+
 export interface PageCaptureOverflowInput {
   endpoint: string; totalReported: number; capturedCount: number; pageSizeObserved?: number;
   maxPages: number; truncated: boolean; stopReason?: string; softOverflowThreshold?: number;
@@ -218,15 +141,12 @@ export function evaluatePageCaptureOverflow(input: PageCaptureOverflowInput): Pa
   if (capturedCount >= threshold) return over(`${input.endpoint} 单次抓取增量 ${capturedCount} 条达到定时导表切换阈值 ${threshold}`);
   return { overflow: false, recommendedMode: "page_json", utilizationPct };
 }
-export function computeHumanPaceDelayMs(minMs = 4000, maxMs = 9000, rng: () => number = Math.random): number {
-  const lo = Math.max(1500, Math.min(minMs, maxMs));
-  return Math.round(lo + (Math.max(lo, maxMs) - lo) * Math.min(1, Math.max(0, rng())));
-}
-export const shouldTripCircuitBreaker = (consecutiveFailures: number, limit = 2): boolean => consecutiveFailures >= Math.max(1, limit);
+
 export type EscalationDecision =
   | { route: "proceed_submit" }
   | { route: "retry_after_l0_action"; action: "close_benign_popup" | "switch_carrier"; value: string }
   | { route: "escalate_l3"; kind: "captcha" | "auth_expired" | "refund_blocked" | "freight_over_limit" | "dispatch_blocked"; severity: "critical" | "warn"; title: string; detail: string; pauseWave: boolean; suggestedFreightFen?: number };
+
 export function decideDispatchRecovery(input: {
   report: FourGateAssertionReport; weaverAlias: string; primaryCarrier: string; fallbackCarrier: string;
   maxFreightFen: number; l1MinConfidence: number; modelProposal?: SafeModelRecoveryProposal | null;
@@ -262,32 +182,4 @@ export function decideDispatchRecovery(input: {
 
   const firstFail = report.gates.find((g) => !g.passed);
   return l3("dispatch_blocked", "warn", `${input.weaverAlias} 发件被安全锁拦下`, firstFail ? `${firstFail.label}：${firstFail.detail}` : "未通过下单前 5 重安全校验，已自动跳过此人。");
-}
-
-export async function querySafeRecoveryModel(params: {
-  url: string; apiKey?: string; layer: "L1" | "L2"; pageKind: string;
-  failedGates: Array<{ id: string; detail: string }>; visibleAlerts: string[]; allowedCarriers: string[]; timeoutMs?: number;
-}): Promise<SafeModelRecoveryProposal | null> {
-  const cleanUrl = params.url.trim();
-  if (!cleanUrl || !isAllowedExternalEndpointUrl(cleanUrl)) return null;
-  try {
-    const res = await fetch(cleanUrl, {
-      method: "POST",
-      signal: AbortSignal.timeout(params.timeoutMs ?? (params.layer === "L1" ? 3500 : 8500)),
-      headers: { "Content-Type": "application/json", ...(params.apiKey?.trim() ? { Authorization: `Bearer ${params.apiKey.trim()}` } : {}) },
-      body: JSON.stringify({
-        layer: params.layer, pageKind: params.pageKind, allowedActions: ["close_benign_popup", "switch_carrier", "escalate_human"],
-        allowedCarriers: params.allowedCarriers,
-        failedGates: params.failedGates.map((g) => ({ id: g.id, detail: redactSensitiveText(g.detail) })),
-        visibleAlerts: params.visibleAlerts.map(redactSensitiveText),
-      }),
-    });
-    if (!res.ok) return null;
-    const body = (await res.json()) as Record<string, unknown> | null;
-    if (!body || typeof body.confidence !== "number") return null;
-    const reason = String(body.reason ?? "");
-    if (body.action === "close_benign_popup" && typeof body.buttonText === "string") return { action: "close_benign_popup", buttonText: body.buttonText, confidence: body.confidence, reason };
-    if (body.action === "switch_carrier" && typeof body.carrierName === "string") return { action: "switch_carrier", carrierName: body.carrierName, confidence: body.confidence, reason };
-    return null;
-  } catch { return null; }
 }

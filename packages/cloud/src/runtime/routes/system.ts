@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, formatAlertWebhookRequest, formatCstCompactYmd, isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, formatAlertWebhookRequest, formatCstCompactYmd, isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, resolveEnvStageFromEnv, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
 import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../../kit/alerts.ts";
 import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
 import { getTypedConfig, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
@@ -21,6 +21,13 @@ const errMsgOf = (r: unknown): string => (r instanceof Error ? r.message : Strin
 const trimmedStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const cronRoute = (fn: RouteHandler): RouteHandler => async (rc, p) => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
 export const routes: RouteMap = {
+  "system.health": async ({ ctx }) => ({
+    ok: true,
+    service: "wxtz-api",
+    envStage: ctx.envStage ?? resolveEnvStageFromEnv(process.env),
+    ...(ctx.envId ? { envId: ctx.envId } : {}),
+    collections: ALL_COLLECTION_NAMES.length,
+  }),
   "webhook.wxpay": async ({ ctx, now }, payload) => {
     assertNotMiniProgramClient(ctx);
     const legacyKeys = ctx.webhookSecrets?.wxpayLegacyKeys ?? [];

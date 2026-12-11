@@ -1,3 +1,4 @@
+import type { EnvStage } from "@wxtz/shared";
 import type { DbAdapter } from "../../kit/db.ts";
 import type { MiniProgramApp } from "../../kit/auth.ts";
 import type { ExternalPorts, WxPayWebhookVerifierKey } from "../../ports/index.ts";
@@ -8,6 +9,7 @@ export interface WebhookSecretsConfig {
 export interface CloudRequestContext {
   db: DbAdapter; ports: ExternalPorts; app?: MiniProgramApp; openid?: string; unionid?: string;
   invocationSource?: "mp_client" | "timer" | "http_gateway" | "internal"; allowPlaintextPhoneLogin?: boolean;
+  envStage?: EnvStage; envId?: string;
   adminJwtSecret: string; adminPasscode?: string; bankCryptoSecret?: string; adminToken?: string; reviewerToken?: string;
   webhookSecrets?: WebhookSecretsConfig; wxpayMchId?: string; legalEntityId?: string;
   resolveMediaUrl?: (fileId: string) => Promise<string>; resolveMediaUrls?: (fileIds: readonly string[]) => Promise<Record<string, string>>;

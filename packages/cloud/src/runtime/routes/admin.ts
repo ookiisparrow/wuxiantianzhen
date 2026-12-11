@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type RegionCode, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
   type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type YarnCatalogDoc
 } from "@wxtz/shared";
@@ -98,7 +98,7 @@ const catalogUpsert = <D extends { _id: string }>(
 ): RouteHandler => auditedCall(action, ({ ctx, now }, p) => run(ctx.db, requirePlainObject(p, "payload"), now), describe, (r) => r._id);
 async function persistNewDeviceSession(ctx: CloudRequestContext, operatorSub: string, expectedPasscode: string, now: number, deviceLabel?: string, deviceType: AdminDeviceType = "win11_helper") {
   const deviceId = `dev_${crypto.randomBytes(8).toString("hex")}`, refreshToken = `wxtzrt_${crypto.randomBytes(24).toString("base64url")}`;
-  const refreshExpiresAt = now + DEVICE_SESSION_TTL_MS, cleanLabel = (deviceLabel ?? "doudian-copilot").trim().slice(0, 64) || "doudian-copilot";
+  const refreshExpiresAt = now + DEVICE_SESSION_TTL_MS, cleanLabel = (deviceLabel ?? "win11-workstation").trim().slice(0, 64) || "win11-workstation";
   const tokenPreview = maskRefreshToken(refreshToken);
   const val: AdminDeviceSessionValue = {
     sub: operatorSub, tokenHash: sha256Hex(refreshToken),
@@ -121,7 +121,7 @@ async function revokeMatchingActiveDeviceSessions(
     if (opts.keepDeviceId && deviceId === opts.keepDeviceId) continue;
     if (!opts.revokeAllActive) {
       const docType: AdminDeviceType = val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper";
-      const docLabel = typeof val.deviceLabel === "string" ? val.deviceLabel : "doudian-copilot";
+      const docLabel = typeof val.deviceLabel === "string" ? val.deviceLabel : "win11-workstation";
       if (val.sub !== opts.sub || docType !== opts.deviceType || docLabel !== opts.deviceLabel) continue;
     }
     const res = await db.atomicUpdate<SystemConfigDoc>(
@@ -142,7 +142,7 @@ async function listSanitizedDeviceSessions(db: CloudRequestContext["db"], now: n
     const issuedAt = typeof val.createdAt === "number" ? val.createdAt : (doc.updatedAt ?? 0), expiresAt = typeof val.expiresAt === "number" ? val.expiresAt : 0;
     const revoked = Boolean(val.revoked);
     return {
-      deviceId, name: typeof val.deviceLabel === "string" && val.deviceLabel ? val.deviceLabel : "doudian-copilot",
+      deviceId, name: typeof val.deviceLabel === "string" && val.deviceLabel ? val.deviceLabel : "win11-workstation",
       deviceType: (val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper") as AdminDeviceType,
       sub: typeof val.sub === "string" && val.sub ? val.sub : "usr_admin_01",
       tokenPreview: typeof val.tokenPreview === "string" && val.tokenPreview ? val.tokenPreview : `wxtzrt_****${deviceId.slice(-4)}`,
@@ -271,7 +271,7 @@ export const routes: RouteMap = {
         const nextVal: AdminDeviceSessionValue = {
           sub: typeof cv.sub === "string" && cv.sub ? cv.sub : "usr_admin_01", tokenHash: nextHash,
           ...(expectedFp ? { passcodeFingerprint: expectedFp } : cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
-          deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "doudian-copilot",
+          deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "win11-workstation",
           deviceType: cv.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",
           tokenPreview: nextPreview, expiresAt: nextRefreshExpiresAt, revoked: false, createdAt: typeof cv.createdAt === "number" ? cv.createdAt : now, lastRefreshedAt: now,
         };
@@ -284,7 +284,7 @@ export const routes: RouteMap = {
     return { token: signAdminSessionJwt(finalSub, exp, ctx.adminJwtSecret, { deviceId, ...(expectedFp ? { passcodeFp: expectedFp } : {}) }), expiresAt: exp, sub: finalSub, deviceId, refreshToken: nextRefreshToken, refreshExpiresAt: nextRefreshExpiresAt };
   },
   "admin.issueDeviceSession": auditedAdmin("issueDeviceSession", async ({ ctx, now }, p, adm) => {
-    const expected = resolveExpectedAdminPasscode(ctx), deviceLabel = optStr(p, "deviceLabel", 64) ?? "doudian-copilot-pair";
+    const expected = resolveExpectedAdminPasscode(ctx), deviceLabel = optStr(p, "deviceLabel", 64) ?? "win11-workstation";
     const deviceType = optionalEnum(p.deviceType, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
     const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? true;
     const dev = await persistNewDeviceSession(ctx, adm.sub, expected, now, deviceLabel, deviceType), exp = now + ADMIN_JWT_TTL_MS;
@@ -416,6 +416,8 @@ export const routes: RouteMap = {
     for (const s of relatedShipments) if (s.packageId && !shipByPkg.has(s.packageId)) shipByPkg.set(s.packageId, s);
     const kitUserById = new Map(starterKitUsers.map((u) => [u._id, u])), kitAddrByUser = indexDefaultAddressesByOwner(starterKitAddrs);
     return {
+      envStage: ctx.envStage ?? resolveEnvStageFromEnv(process.env),
+      ...(ctx.envId ? { envId: ctx.envId } : {}),
       readyToShipCount: readyPackages.length, readyPackages, doudianDispatchGroups, doudianAddressTodos,
       aftersaleCases: activeAftersalePackages.map((p) => {
         const sh = shipByPkg.get(p._id), w = p.assignedWeaverId ? aftersaleWeaverMap.get(p.assignedWeaverId) : undefined;

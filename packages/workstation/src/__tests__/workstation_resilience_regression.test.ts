@@ -137,6 +137,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
     const writeTransport = createEgoCliTransport({
       egoBinPath: fakeWriteBin,
       persistentSession: false,
+      getCloudEndpointUrl: () => "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api",
       clock: {
         now: () => {
           if (!writeJumped && fs.existsSync(writeCountFile)) {

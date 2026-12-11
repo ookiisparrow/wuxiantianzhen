@@ -3,14 +3,14 @@ import {
   mapDouyinShippingBillRows, parseCsvText, parseSpreadsheetBytes,
 } from "./douyinCsvParse.js";
 import {
-  CLOUD_JWT_SESSION_KEY, DB_MODE_STORAGE_KEY, DEFAULT_CLOUD_API_URL, ENDPOINT_SESSION_KEY,
-  HHMM_RE, JWT_SESSION_KEY, NAV_TABS, STATE, WORKSTATION_HTTP, WS_TOKEN_STORAGE_KEY,
-  addLog, bootstrapEndpoint, calcProductEconomics, callAdmin, callWorkstation, connectWorkstationWs,
-  copyTextSafe, defaultProdDraft, downloadBlobFile, downloadTextFile, encodePairingCode, errMsg,
-  escHtml, fenToYuan, formatWorkstationError, getActiveDbMode, isAdminAuthed, isLoopbackOriginPage,
-  isValidHttpUrl, loadCatalogStudio, loadRecruitState, loadSettings, loadStyleIntoStudio,
+  CLOUD_JWT_SESSION_KEY, DB_MODE_META, DB_MODE_STORAGE_KEY, DEFAULT_STAGING_API_URL, ENDPOINT_SESSION_KEY,
+  HHMM_RE, JWT_SESSION_KEY, NAV_TABS, PROD_JWT_SESSION_KEY, STAGING_JWT_SESSION_KEY, STATE, WORKSTATION_HTTP,
+  WS_TOKEN_STORAGE_KEY, addLog, bootstrapEndpoint, calcProductEconomics, callAdmin, callWorkstation,
+  connectWorkstationWs, copyTextSafe, defaultProdDraft, downloadBlobFile, downloadTextFile, encodePairingCode,
+  errMsg, escHtml, fenToYuan, formatWorkstationError, getActiveDbMode, getStoredStageJwt, isAdminAuthed,
+  isLoopbackOriginPage, isValidHttpUrl, loadCatalogStudio, loadRecruitState, loadSettings, loadStyleIntoStudio,
   loadSystemHealth, loadTabData, loadTickets, loadWeaversAndReviewers, loadWorkstationRiskIncidents,
-  localStorageGet, localStorageSet, parseBoundedInt, parseHHMMMinutes, pushPairingCodeToExtension,
+  localStorageGet, localStorageSet, parseBoundedInt, parseHHMMMinutes,
   refreshLoopbackWorkstationToken, refreshOverview, resetSensitiveAdminState, runWorkstationSelfCheckApi,
   storageGet, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation, workstationHeaders, yuanToFenInt,
 } from "./f3b3Core.js";
@@ -501,6 +501,7 @@ export async function performAdminLogout() {
   STATE.authEpoch++; tabLoadSeq++;
   const hadWs = STATE.wsOnline;
   storageSet(JWT_SESSION_KEY, ""); storageSet(CLOUD_JWT_SESSION_KEY, "");
+  storageSet(STAGING_JWT_SESSION_KEY, ""); storageSet(PROD_JWT_SESSION_KEY, "");
   resetSensitiveAdminState(); syncAdminUserFromToken(); closeDialog("authModal");
   showToast("已锁屏退出运营后台"); safeRenderAll();
   if (hadWs || STATE.workstationToken) void callWorkstation("/api/workstation/config", { cloudAdminToken: "" }, { timeoutMs: 2000 }).catch(() => {});
@@ -625,30 +626,43 @@ async function finishAuthedSession(logMsg, toastMsg) {
 
 async function handleSwitchDbMode(targetMode) {
   if (!isLoopbackOriginPage()) return;
-  const isCloud = targetMode === "cloud";
-  if (targetMode === getActiveDbMode() && isAdminAuthed()) return showToast(isCloud ? "当前已在「线上真实库」" : "当前已在「本机测试库」");
+  const nextMode = targetMode === "cloud" ? "staging" : targetMode;
+  if (!["local", "staging", "prod"].includes(nextMode)) return;
+  if (nextMode === "prod" && !STATE.prodApiUrl) {
+    return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
+  }
+  const curMode = getActiveDbMode();
+  const nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
+  if (nextMode === curMode && isAdminAuthed()) return showToast(`当前已在「${nextMeta.shortLabel}」`);
   await runAction(async () => {
-    if (getActiveDbMode() === "cloud" && STATE.adminToken) storageSet(CLOUD_JWT_SESSION_KEY, STATE.adminToken);
+    if (curMode === "staging" && STATE.adminToken) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
+    if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
     STATE.authEpoch++; tabLoadSeq++;
     Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false });
-    localStorageSet(DB_MODE_STORAGE_KEY, isCloud ? "cloud" : "local");
-    if (!isCloud && (!STATE.localDevApiUrl || !STATE.localDevAdminToken)) {
+    localStorageSet(DB_MODE_STORAGE_KEY, nextMode);
+    if (nextMode === "local" && (!STATE.localDevApiUrl || !STATE.localDevAdminToken)) {
       const r = await fetch("/__dev/bootstrap"), i = r.ok ? await r.json() : null;
       if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
       if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
+      if (typeof i?.stagingApiUrl === "string" && isValidHttpUrl(i.stagingApiUrl)) { STATE.stagingApiUrl = i.stagingApiUrl; STATE.cloudApiUrl = i.stagingApiUrl; }
+      if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
     }
-    const nextUrl = isCloud ? (STATE.cloudApiUrl || DEFAULT_CLOUD_API_URL) : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
-    const nextTok = isCloud ? (storageGet(CLOUD_JWT_SESSION_KEY) || "") : (STATE.localDevAdminToken || "");
+    const nextUrl = nextMode === "prod"
+      ? STATE.prodApiUrl
+      : nextMode === "staging"
+        ? (STATE.stagingApiUrl || DEFAULT_STAGING_API_URL)
+        : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
+    const nextTok = getStoredStageJwt(nextMode) || "";
     resetSensitiveAdminState(); STATE.endpointUrl = nextUrl; STATE.adminToken = nextTok;
     storageSet(ENDPOINT_SESSION_KEY, nextUrl); storageSet(JWT_SESSION_KEY, nextTok); syncAdminUserFromToken();
     if (isAdminAuthed()) {
       return finishAuthedSession(
-        isCloud ? "已切换至「线上真实数据库」（CloudBase）" : "已切换至「本机测试库」（演练环境）",
-        isCloud ? "已切换至「线上真实库」" : "已切换至「测试库」（不影响真实店铺）",
+        `已切换至「${nextMeta.label}」`,
+        nextMode === "local" ? "已切换至「本机测试」（不影响真实店铺）" : `已切换至「${nextMeta.shortLabel}」`,
       );
     }
     await refreshLoopbackWorkstationToken(true); renderAll(); openModal("authModal", renderAuthModalBody);
-    setTimeout(() => $("inpAuthPasscode")?.focus(), 40); showToast("请输入线上运营口令登录「线上真实库」");
+    setTimeout(() => $("inpAuthPasscode")?.focus(), 40); showToast(`请输入运营口令登录「${nextMeta.shortLabel}」`);
   }, "切换数据库");
 }
 
@@ -818,9 +832,19 @@ const CLICK_BY_ID = {
     STATE.endpointUrl = ep; storageSet(ENDPOINT_SESSION_KEY, ep);
     const data = await callAdmin("admin.login", { passcode, deviceLabel: "admin-web", persistDevice: false }, { skipAuth: true });
     STATE.authEpoch++; STATE.adminToken = data.token; storageSet(JWT_SESSION_KEY, data.token);
-    if (getActiveDbMode() === "cloud") { storageSet(CLOUD_JWT_SESSION_KEY, data.token); if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "cloud"); }
+    const activeMode = getActiveDbMode();
+    if (activeMode === "staging") {
+      storageSet(STAGING_JWT_SESSION_KEY, data.token);
+      if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "staging");
+    } else if (activeMode === "prod") {
+      storageSet(PROD_JWT_SESSION_KEY, data.token);
+      if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "prod");
+    } else if (isLoopbackOriginPage()) {
+      localStorageSet(DB_MODE_STORAGE_KEY, "local");
+    }
+    const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
     syncAdminUserFromToken(); closeDialog("authModal");
-    await finishAuthedSession(`运营口令登录成功（${STATE.adminUser} · ${getActiveDbMode() === "cloud" ? "线上库" : "测试库"}）`, `欢迎回来，${STATE.adminUser}`);
+    await finishAuthedSession(`运营口令登录成功（${STATE.adminUser} · ${modeLabel}）`, `欢迎回来，${STATE.adminUser}`);
   }, "登录"),
   btnSsCalc: () => runAction(async () => {
     const { horizonDays, sasaPct, payload } = safeStockPayload();
@@ -894,18 +918,12 @@ const CLICK_BY_ID = {
       { close: "settlementModal", log: (r) => `工资核销落账：${batchId}（成功 ${r.paidPayees} 人 / 退票 ${r.failedPayees} 人）` });
   },
   btnIssueDevice: () => runAction(async () => {
-    const deviceType = $("selDevType")?.value === "chrome_ext" ? "chrome_ext" : "win11_helper";
-    const deviceLabel = val("inpDevName") || (deviceType === "chrome_ext" ? "Chrome 飞鸽伴侣" : "Win11 电脑助手");
+    const deviceType = "win11_helper";
+    const deviceLabel = val("inpDevName") || "Win11 电脑助手";
     STATE.newDeviceType = deviceType; STATE.newDeviceName = "";
     const data = await callAdmin("admin.issueDeviceSession", { deviceLabel, deviceType, replaceExisting: true }), pairingCode = encodePairingCode(STATE.endpointUrl, data);
     STATE.issuedDeviceBanner = { deviceId: data.deviceId, pairingCode, label: deviceLabel };
-    let hint = "";
-    if (deviceType === "chrome_ext") {
-      const r = await pushPairingCodeToExtension(pairingCode);
-      if (r.bridged && r.pendingConfirmation) hint = "，检测到跨环境切换，请在 Chrome 飞鸽伴侣插件侧边栏点击「确认切换」后生效";
-      else if (r.bridged && r.ok) hint = "，并已自动写入本页 Chrome 飞鸽伴侣插件！";
-    }
-    await loadSettings(); addLog(`签发 30 天免密设备凭证：${deviceLabel} (${data.deviceId})`); showToast(`已签发 30 天免密配对码${hint}`); renderAll();
+    await loadSettings(); addLog(`签发 30 天免密设备凭证：${deviceLabel} (${data.deviceId})`); showToast("已签发 30 天免密配对码"); renderAll();
   }, "签发配对码"),
   btnSaveWorkstationToken: () => {
     const tok = val("inpWorkstationToken");

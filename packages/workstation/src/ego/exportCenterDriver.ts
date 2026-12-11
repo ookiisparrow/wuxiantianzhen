@@ -102,6 +102,16 @@ export function buildExportTriggerScriptSnippet(params: {
         } catch {}
         recFlight(resp.status, "ok"); return { ok: false, status: "failed", reason: "下载接口返回 JSON 而非文件内容" };
       }
+      if (ct.includes("text/html")) {
+        const htmlText = new TextDecoder("utf-8").decode(bytes.subarray(0, 2048));
+        const isLoginHtml = /<html|<!doctype/i.test(htmlText.slice(0, 200)) && /login|登录|passport/i.test(htmlText.slice(0, 1500));
+        if (isLoginHtml) {
+          recFlight(resp.status, "auth_expired", "auth_expired");
+          return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效（下载返回登录页 HTML）" };
+        }
+        recFlight(resp.status, "ok");
+        return { ok: false, status: "failed", reason: "下载接口返回 HTML 页面而非导出文件" };
+      }
       recFlight(resp.status, "ok");
       if (bytes.length >= 8 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04 && (bytes[6] & 1) === 1) {
         return { ok: false, status: "needs_human_verify", verifyType: "password_zip", reason: "导出压缩包已加密，需人工获取解压密码" };

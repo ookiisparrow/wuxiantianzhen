@@ -1,10 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { redactSensitiveText as sharedRedactSensitiveText } from "@wxtz/shared";
+import {
+  inferEnvStageFromUrl,
+  loadStagingDoudianAllowlistFromEnv,
+  redactSensitiveText as sharedRedactSensitiveText,
+  type EnvStage,
+  type StagingDoudianAllowlist,
+} from "@wxtz/shared";
 import { asNonNegInt, asPosInt, isRecord, readJsonSafe, writeFileAtomic0600 } from "../fsUtils.ts";
 
-export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone";
+export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "stock_update" | "product_clone" | "address_sync";
 
 export interface OutboundRateBudgetConfig {
   maxPer10s: number; maxPer60s: number; maxHeavyGoodsPer60s: number; heavyPathPrefixes?: readonly string[];
@@ -48,12 +54,14 @@ export const SENSITIVE_QUERY_KEYS = new Set([
 ]);
 
 const SENSITIVE_CONFIG_KEY_RE = /token|secret|password|passcode|cookie|authorization|apikey|api_key|session_?id|sid_tt|signature|csrf|webhook/i;
+const AUTH_SCHEME_RE = /\b(authorization\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest)\s+)[A-Za-z0-9._~+/=-]{4,}/gi;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?\b/g;
 const MOBILE_RE = /(?<!\d)((?:\+?86[\s-]?)?)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g;
-const COOKIE_HEADER_RE = /(^|[\s,;])((?:set-)?cookie\s*[:=]\s*)([^;\r\n]+(?:\s*;\s*[^=\s;\r\n]+=[^;\s\r\n]*)*)/gi;
+const JSON_COOKIE_RE = /(["'](?:set-)?cookie["']\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\r\n])*\2/gi;
+const COOKIE_HEADER_RE = /(^|[\s,;])((?:set-)?cookie\s*[:=]\s*)([^;\r\n]+(?:\s*;\s*(?:Expires=[^;\r\n]+|[^=\s;\r\n]+=[^;\s\r\n]*|[A-Za-z0-9_-]+(?=\s*(?:;|$|\r|\n))))*)/gi;
 const KV_SECRET_RE =
-  /((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\s*[:=]\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\s"',;}{])+)/gi;
+  /((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|csrf|xsrf|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\s*[:=]\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\s"',;}{])+)/gi;
 const EXACT_LOOPBACK_HOSTS = new Set([
   "localhost", "0.0.0.0", "::1", "::", "0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0", "::ffff:0:0",
 ]);
@@ -82,18 +90,126 @@ export function isLoopbackHttpUrl(url: string): boolean {
   } catch { return false; }
 }
 
-export function assertLiveDoudianWriteAllowed(input: {
-  cloudEndpointUrl: string; sourceCloudEndpointUrl?: string; doudianOrigin: string;
-  action: DoudianOutboundWriteAction; allowOverride?: boolean;
-}): void {
-  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
+export interface LiveDoudianWriteTarget {
+  readonly productIds?: readonly string[];
+  readonly skuCodes?: readonly string[];
+  readonly weaverNos?: readonly string[];
+}
+
+export function resolveEffectiveWriteStage(input: {
+  cloudEndpointUrl: string;
+  sourceCloudEndpointUrl?: string;
+  envStage?: EnvStage;
+  sourceEnvStage?: EnvStage;
+}): EnvStage {
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
   const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
+  if (
+    (!cloudUrl && !input.envStage) ||
+    isLoopbackHttpUrl(cloudUrl) ||
+    (Boolean(sourceUrl) && isLoopbackHttpUrl(sourceUrl)) ||
+    input.envStage === "local" ||
+    input.sourceEnvStage === "local"
+  ) {
+    return "local";
+  }
+  if (
+    input.envStage === "staging" ||
+    input.sourceEnvStage === "staging" ||
+    (!input.envStage && Boolean(cloudUrl) && inferEnvStageFromUrl(cloudUrl) === "staging") ||
+    (Boolean(sourceUrl) && !input.sourceEnvStage && inferEnvStageFromUrl(sourceUrl) === "staging")
+  ) {
+    return "staging";
+  }
+  return "prod";
+}
+
+function normalizeTargetTokens(items?: readonly string[]): string[] {
+  return [...new Set((items ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
+}
+
+export function assertLiveDoudianWriteAllowed(input: {
+  cloudEndpointUrl: string;
+  sourceCloudEndpointUrl?: string;
+  doudianOrigin: string;
+  action: DoudianOutboundWriteAction;
+  allowOverride?: boolean;
+  envStage?: EnvStage;
+  sourceEnvStage?: EnvStage;
+  target?: LiveDoudianWriteTarget;
+  stagingAllowlist?: StagingDoudianAllowlist;
+}): void {
+  if (input.allowOverride === true || process.env.WXTZ_ALLOW_LOCAL_DB_LIVE_DOUDIAN_WRITE === "1") return;
   const origin = String(input.doudianOrigin || "https://fxg.jinritemai.com").trim();
-  if ((isLoopbackHttpUrl(cloudUrl) || (Boolean(sourceUrl) && isLoopbackHttpUrl(sourceUrl))) && !isLoopbackHttpUrl(origin)) {
+  if (isLoopbackHttpUrl(origin)) return;
+
+  const effectiveStage = resolveEffectiveWriteStage({
+    cloudEndpointUrl: input.cloudEndpointUrl,
+    ...(input.sourceCloudEndpointUrl ? { sourceCloudEndpointUrl: input.sourceCloudEndpointUrl } : {}),
+    ...(input.envStage ? { envStage: input.envStage } : {}),
+    ...(input.sourceEnvStage ? { sourceEnvStage: input.sourceEnvStage } : {}),
+  });
+
+  if (effectiveStage === "local") {
     throw new Error(
       `LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB: 安全红线拦截（${input.action}）：当前连接本机测试库，严禁向真实抖店发起真实发件/改库存/撤件/建品写操作，请先切回正式库或连接仿真抖店`,
     );
+  }
+
+  if (effectiveStage === "staging") {
+    const allowlist = input.stagingAllowlist ?? loadStagingDoudianAllowlistFromEnv(process.env);
+    const productIds = normalizeTargetTokens(input.target?.productIds);
+    const skuCodes = normalizeTargetTokens(input.target?.skuCodes);
+    const weaverNos = normalizeTargetTokens(input.target?.weaverNos);
+
+    if (productIds.length === 0 && skuCodes.length === 0 && weaverNos.length === 0) {
+      throw new Error(
+        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），仅允许对白名单测试款/测试织女发起真实抖店写操作，已拦截未声明目标的写操作`,
+      );
+    }
+
+    const allowProducts = new Set(normalizeTargetTokens(allowlist.productIds));
+    const allowSkus = new Set(normalizeTargetTokens(allowlist.skuCodes).map((s) => s.toUpperCase()));
+    const allowWeavers = new Set(normalizeTargetTokens(allowlist.weaverNos).map((s) => s.toUpperCase()));
+
+    if (input.action === "stock_update" || input.action === "product_clone") {
+      if (productIds.length === 0 && skuCodes.length === 0) {
+        throw new Error(
+          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），缺少白名单测试商品或款号，已拦截真实抖店写操作`,
+        );
+      }
+      const badPid = productIds.find((id) => !allowProducts.has(id));
+      if (badPid) {
+        throw new Error(
+          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），商品 ID ${badPid} 不在测试白名单内，已禁止写入真实抖店`,
+        );
+      }
+      const badSku = skuCodes.find((code) => !allowSkus.has(code.toUpperCase()));
+      if (badSku) {
+        throw new Error(
+          `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），款式编码 ${badSku} 不在测试白名单内，已禁止写入真实抖店`,
+        );
+      }
+      return;
+    }
+
+    if (weaverNos.length === 0) {
+      throw new Error(
+        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），缺少测试织女白名单编号，已拦截真实抖店写操作`,
+      );
+    }
+    const badWeaver = weaverNos.find((no) => !allowWeavers.has(no.toUpperCase()));
+    if (badWeaver) {
+      throw new Error(
+        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），织女编号 ${badWeaver} 不在测试白名单内，已禁止写入真实抖店`,
+      );
+    }
+    const badSku = skuCodes.find((code) => !allowSkus.has(code.toUpperCase()));
+    if (badSku) {
+      throw new Error(
+        `LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB: 安全红线拦截（${input.action}）：当前连接线上测试库（staging），款式编码 ${badSku} 不在测试白名单内，已禁止写入真实抖店`,
+      );
+    }
   }
 }
 
@@ -102,8 +218,10 @@ export function redactSensitiveText(input: string): string {
   if (!raw) return "";
   return sharedRedactSensitiveText(
     raw
+      .replace(AUTH_SCHEME_RE, "$1[REDACTED]")
       .replace(BEARER_RE, "$1 [REDACTED]")
       .replace(JWT_RE, "[REDACTED_JWT]")
+      .replace(JSON_COOKIE_RE, "$1$2[REDACTED_COOKIE]$2")
       .replace(COOKIE_HEADER_RE, "$1$2[REDACTED_COOKIE]")
       .replace(KV_SECRET_RE, "$1[REDACTED]")
       .replace(MOBILE_RE, "$1$2****$3"),
@@ -141,6 +259,18 @@ export function sanitizeDoudianUrlPath(rawUrl: string): string {
     }).filter((p): p is string => Boolean(p));
     return kept.length > 0 ? `${cleanBase}?${kept.join("&")}` : cleanBase;
   }
+}
+
+export function sanitizeExportPageUrl(rawUrl: string): string {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return `${parsed.origin}${sanitizeDoudianUrlPath(trimmed)}`;
+    }
+  } catch {}
+  return sanitizeDoudianUrlPath(trimmed);
 }
 
 export function isHeavyGoodsDoudianPath(

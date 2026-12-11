@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, extractPerLineScrapedBills, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isAllowedAdminBridgeTabUrl, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
+import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
 
 test("COLLECTIONS contains all 26 core + 4 system = 30 unique collections", () => {
   assert.deepEqual([ALL_COLLECTION_NAMES.length, new Set(ALL_COLLECTION_NAMES).size, COLLECTIONS.WEAVER_ACCOUNTS, COLLECTIONS.STYLE_ENROLLMENTS, COLLECTIONS.PATTERN_MODULES], [30, 30, "weaverAccounts", "styleEnrollments", "patternModules"]);
@@ -107,20 +107,17 @@ test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted 
   assert.deepEqual(extractAllSkuCodesFromOrderRowText("商家编码：TZ-SASA-01 x1 | 商家编码：TZ-MOMO-01 x1"), ["TZ-SASA-01", "TZ-MOMO-01"]);
   assert.deepEqual(["6912345678901230000", "6.91235e18", "6.91235E+18", "6941000000000000101"].map(isCorruptedExcelOrderId), [true, true, true, false]);
   assert.deepEqual([
-    isAllowedAdminBridgeTabUrl("https://evil-attacker-12345.tcloudbaseapp.com/pwn.html"),
-    isAllowedAdminBridgeTabUrl("https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com/admin/index.html"),
     isTrustedWorkstationOrigin("https://evil-attacker-12345.tcloudbaseapp.com"),
+    isTrustedWorkstationOrigin("https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com"),
     isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", { allowedExtensionIds: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }),
     isTrustedWorkstationOrigin("http://127.0.0.1:3880"),
     isTrustedCloudbaseHostname("", [""]),
     isTrustedCloudbaseHostname("", ["   "]),
     isTrustedWorkstationOrigin("chrome-extension://", { allowedExtensionIds: [""] }),
-  ], [false, true, false, false, true, true, false, false, false]);
+  ], [false, true, false, true, true, false, false, false]);
   const csvCarriers = parseDouyinCsvText("子订单编号,运单号,物流商\n6912345678901234567,TRK1,Custom-YD\n6912345678901234568,TRK2,Local_SF\n6912345678901234569,TRK3,ZTO\n6912345678901234570,TRK4,中通快递");
   assert.deepEqual(csvCarriers.logisticsRows?.map((r) => [r.trackingNo, r.carrierCode]), [["TRK1", "Custom-YD"], ["TRK2", "Local_SF"], ["TRK3", "ZTO"], ["TRK4", "zhongtong"]]);
-  const lines = extractPerLineScrapedBills([{ trackingNo: "YD1", amountFen: 339, feeType: "PRE", billId: "B1" }, { trackingNo: "YD1", amountFen: 80, feeType: "DIFF", billId: "B2" }, { trackingNo: "YD1", amountFen: 339, feeType: "PRE", billId: "B1" }]);
-  assert.deepEqual([lines.bills.length, lines.duplicatesSkipped, lines.bills[0]?.billKey, lines.bills[1]?.billKey], [2, 1, "YD1|id:B1", "YD1|id:B2"]);
   const snap = evaluateFourDispatchGates({
     targetOrderIds: ["6941000000000000101", "6941000000000000102"], selectedOrderIds: ["6941000000000000101", "6941000000000000102"],
     weaverNo: "ZJ26108", matchedAddressOptions: ["D1-ZJ26108-李姐"], selectedAddressText: "D1-ZJ26108-李姐",

@@ -91,15 +91,22 @@ const WXTZ_RATE_SEED = {
   heavyTimestamps: ${JSON.stringify(cleanArr(opts.initialHeavyTimestamps))},
 };
 const WXTZ_RATE_STORAGE_KEY = "__wxtz_rate_limiter_v1";
-const _wxtzCallRateDelta = { timestamps: [], heavyTimestamps: [] };
-window.__wxtzRateLimiterDelta = _wxtzCallRateDelta;
+const _wxtzCallRateDelta = (window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object")
+  ? window.__wxtzRateLimiterDelta
+  : (window.__wxtzRateLimiterDelta = { timestamps: [], heavyTimestamps: [] });
+if (!Array.isArray(_wxtzCallRateDelta.timestamps)) _wxtzCallRateDelta.timestamps = [];
+if (!Array.isArray(_wxtzCallRateDelta.heavyTimestamps)) _wxtzCallRateDelta.heavyTimestamps = [];
 const SENSITIVE_QUERY_KEY_SET = new Set(${JSON.stringify([...SENSITIVE_QUERY_KEYS])});
 const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "https://fxg.jinritemai.com");
 ${RISK_CLASSIFIER_JS}
 
 function redactInPageValue(v) {
   return String(v || "")
+    .replace(/\\b(Bearer)\\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
     .replace(/\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]{4,})?\\b/g, "[REDACTED_JWT]")
+    .replace(/\\bwxtzrt_[A-Za-z0-9_-]{8,}\\b/g, "[REDACTED_RT]")
+    .replace(/\\bwxtz-pair:[A-Za-z0-9_+=/\\-]{12,}/g, "[REDACTED_PAIR]")
+    .replace(/((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|csrf|xsrf|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\\s*[:=]\\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\\s"',;}{])+)/gi, "$1[REDACTED]")
     .replace(/(?<!\\d)((?:\\+?86[\\s-]?)?)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)/g, "$1$2****$3");
 }
 function sanitizeFlightUrl(rawUrl) {
@@ -139,9 +146,10 @@ function getWxtzRateLimiterState() {
       const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(WXTZ_RATE_STORAGE_KEY) : null;
       if (raw) { const p = JSON.parse(raw); if (p && typeof p === "object") stored = { timestamps: filt(p.timestamps), heavyTimestamps: filt(p.heavyTimestamps) }; }
     } catch {}
-    const baseTs = stored && stored.timestamps.length > seedTs.length ? stored.timestamps : seedTs;
-    const baseHts = stored && stored.heavyTimestamps.length > seedHts.length ? stored.heavyTimestamps : seedHts;
-    window.__wxtzRateLimiter = { timestamps: [...baseTs], heavyTimestamps: [...baseHts], syncedMaxTs: baseTs.reduce((m, t) => (t > m ? t : m), 0) };
+    const mergeUnion = (a, b) => [...new Set([...(a || []), ...(b || [])])].sort((x, y) => x - y);
+    const baseTs = mergeUnion(stored?.timestamps, seedTs);
+    const baseHts = mergeUnion(stored?.heavyTimestamps, seedHts);
+    window.__wxtzRateLimiter = { timestamps: baseTs, heavyTimestamps: baseHts, syncedMaxTs: baseTs.reduce((m, t) => (t > m ? t : m), 0) };
   } else {
     const rl = window.__wxtzRateLimiter;
     if (!Array.isArray(rl.timestamps)) rl.timestamps = [];
@@ -245,7 +253,7 @@ async function runWithVerifySentinel(timeoutMs, work) {
       if (settled) { stop(); return; }
       if (isVerifyCenterActive()) { settled = true; stop(); resolve({ _sentinel: "captcha" }); }
       else if (Date.now() - started >= timeoutMs) { settled = true; stop(); try { ctrl?.abort(); } catch {} resolve({ _sentinel: "timeout" }); }
-    }, 100);
+    }, Math.min(100, Math.max(15, Math.floor(timeoutMs / 2) || 15)));
   });
   const runner = (async () => {
     try { return await work(ctrl, () => settled, () => { settled = true; stop(); }); }
@@ -293,48 +301,82 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     const fetchInit = { credentials: "include", ...(init && typeof init === "object" ? init : {}), ...(ctrl && !(init && init.signal) ? { signal: ctrl.signal } : {}) };
     const resp = await window.fetch(reqUrl, fetchInit);
     if (isSettled()) return null;
-    settle();
     const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
     const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
-    if (hr.kind === "captcha") return fail({ status: resp.status, captchaDetected: true, reason: hr.reason, verifyType: hr.verifyType });
+    if (hr.kind === "captcha") { settle(); return fail({ status: resp.status, captchaDetected: true, reason: hr.reason, verifyType: hr.verifyType }); }
     if (hr.kind === "auth_expired" || (resp.redirected && /\\/login|passport|sso\\./i.test(String(resp.url || "")))) {
+      settle();
       return fail({ status: resp.status, authRedirected: true, reason: hr.reason || "auth_redirected" });
     }
-    if (resp.status !== 200) return fail({ status: resp.status, reason: "http_" + resp.status });
+    if (resp.status !== 200) { settle(); return fail({ status: resp.status, reason: "http_" + resp.status }); }
     const rawText = await resp.text();
+    if (isSettled()) return null;
     let body = null;
     try { body = JSON.parse(rawText); } catch {
+      settle();
       const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && /login|登录|passport/i.test(rawText.slice(0, 1500));
       return fail({ status: resp.status, authRedirected: isLoginHtml, reason: isLoginHtml ? "auth_html_response" : "invalid_json" });
     }
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
-    if (br.kind === "captcha") return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType });
-    if (br.kind === "auth_expired") return fail({ status: resp.status, body, authRedirected: true, reason: br.reason });
+    if (br.kind === "captcha") { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType }); }
+    if (br.kind === "auth_expired") { settle(); return fail({ status: resp.status, body, authRedirected: true, reason: br.reason }); }
     const rc = body && typeof body === "object" ? (body.code ?? body.st ?? body.err_no ?? body.errno) : undefined;
     const cs = rc === undefined || rc === null ? "" : String(rc).trim();
     if (!_csrfRetried && (cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
-        if (isVerifyCenterActive()) return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" });
+        if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
         if (!window.__wxtzCsrfRefreshInFlight) {
           window.__wxtzCsrfRefreshInFlight = (async () => {
             try {
-              if ((await acquireInPageRateSlot("/common/index/index")).abortedByCaptcha) return "";
-              const j = await (await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", { credentials: "include" })).json().catch(() => null);
+              if ((await acquireInPageRateSlot("/common/index/index")).abortedByCaptcha) {
+                return { token: "", captchaDetected: true, reason: "vc_is_render_during_csrf_rate_wait", verifyType: "captcha" };
+              }
+              const csrfResp = await window.fetch("/common/index/index?_lib=" + Date.now() + "&appid=1", {
+                credentials: "include",
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+              });
+              const csrfVh = csrfResp.headers.get("bdturing-verify") || csrfResp.headers.get("x-vc-bdturing-parameters") || null;
+              const csrfHr = classifyInPageRisk(csrfResp.status, csrfVh, null, isVerifyCenterActive());
+              if (csrfHr.kind === "captcha") return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfHr.reason, verifyType: csrfHr.verifyType };
+              if (csrfHr.kind === "auth_expired" || (csrfResp.redirected && /\\/login|passport|sso\\./i.test(String(csrfResp.url || "")))) {
+                return { token: "", status: csrfResp.status, authRedirected: true, reason: csrfHr.reason || "auth_redirected" };
+              }
+              if (csrfResp.status !== 200) return { token: "", status: csrfResp.status, reason: "csrf_http_" + csrfResp.status };
+              const csrfText = await csrfResp.text();
+              let j = null;
+              try { j = JSON.parse(csrfText); } catch {
+                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && /login|登录|passport/i.test(csrfText.slice(0, 1500));
+                if (isLoginHtml) return { token: "", status: csrfResp.status, authRedirected: true, reason: "auth_html_response" };
+                return { token: "", status: csrfResp.status };
+              }
+              const csrfBr = classifyInPageRisk(csrfResp.status, csrfVh, j, isVerifyCenterActive());
+              if (csrfBr.kind === "captcha") return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfBr.reason, verifyType: csrfBr.verifyType };
+              if (csrfBr.kind === "auth_expired") return { token: "", status: csrfResp.status, authRedirected: true, reason: csrfBr.reason };
               const tok = String(j?.data?.token || "").trim();
               if (tok) try {
                 if (!window.__INITIAL_USER_INFO__ || typeof window.__INITIAL_USER_INFO__ !== "object") window.__INITIAL_USER_INFO__ = { data: { token: tok } };
                 else if (!window.__INITIAL_USER_INFO__.data || typeof window.__INITIAL_USER_INFO__.data !== "object") window.__INITIAL_USER_INFO__.data = { token: tok };
                 else window.__INITIAL_USER_INFO__.data.token = tok;
               } catch {}
-              return tok;
-            } catch { return ""; } finally { window.__wxtzCsrfRefreshInFlight = null; }
+              return { token: tok, status: csrfResp.status };
+            } catch (err) { return { token: "", error: err }; } finally { window.__wxtzCsrfRefreshInFlight = null; }
           })();
         }
-        const freshToken = await window.__wxtzCsrfRefreshInFlight;
-        if (isVerifyCenterActive()) return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_after_csrf_refresh", verifyType: "captcha" });
-        if (freshToken) return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), timeoutMs, true) };
+        const csrfOut = await window.__wxtzCsrfRefreshInFlight;
+        if (isSettled()) return null;
+        if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_after_csrf_refresh", verifyType: "captcha" }); }
+        if (csrfOut?.captchaDetected) { settle(); return fail({ status: csrfOut.status || resp.status, body, captchaDetected: true, reason: csrfOut.reason, verifyType: csrfOut.verifyType }); }
+        if (csrfOut?.authRedirected) { settle(); return fail({ status: csrfOut.status || resp.status, body, authRedirected: true, reason: csrfOut.reason }); }
+        const freshToken = String(csrfOut?.token || "").trim();
+        if (freshToken) {
+          const remainingMs = timeoutMs - (Date.now() - reqStartedAt);
+          if (remainingMs <= 0) { settle(); return fail({ reason: "fetch_timeout" }); }
+          settle();
+          return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), remainingMs, true) };
+        }
       } catch {}
     }
+    settle();
     return { ok: true, status: resp.status, body, captchaDetected: false, authRedirected: false };
   });
   if (winner?.__alreadyFinalized) return winner.result;

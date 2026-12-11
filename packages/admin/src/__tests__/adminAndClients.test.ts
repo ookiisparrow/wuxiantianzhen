@@ -510,3 +510,65 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   const vShip = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped"), vClosed = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
   assert.deepEqual([vShip.canPostShipAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, "已关闭", false]); bOrd.onUnload();
 });
+
+test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI controls, disabled unconfigured prod & getActiveDbMode", async () => {
+  for (const rel of ["packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/console.js"]) {
+    execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
+  }
+  const viewsSrc = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Views.js"), "utf8");
+  for (const attr of ['data-switch-db="local"', 'data-switch-db="staging"', 'data-switch-db="prod"']) {
+    assert.ok(viewsSrc.includes(attr), `f3b3Views.js missing ${attr}`);
+  }
+  assert.match(viewsSrc, /本机测试/);
+  assert.match(viewsSrc, /线上测试/);
+  assert.match(viewsSrc, /线上正式/);
+  assert.match(viewsSrc, /正式云环境尚未配置/);
+
+  const prevLocation = (globalThis as any).location;
+  try {
+    const coreHref = pathToFileURL(path.join(ROOT, "packages/admin/src/f3b3Core.js")).href;
+    const core = (await import(coreHref)) as {
+      STATE: Record<string, any>;
+      DEFAULT_STAGING_API_URL: string;
+      getActiveDbMode: () => string;
+    };
+    (globalThis as any).location = { protocol: "http:", hostname: "127.0.0.1", origin: "http://127.0.0.1:3880" };
+    core.STATE.localDevApiUrl = "http://127.0.0.1:3880/wxtz-api";
+    core.STATE.stagingApiUrl = core.DEFAULT_STAGING_API_URL;
+    core.STATE.prodApiUrl = "";
+    core.STATE.serverEnvStage = "";
+
+    core.STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    assert.equal(core.getActiveDbMode(), "local");
+
+    core.STATE.endpointUrl = core.DEFAULT_STAGING_API_URL;
+    assert.equal(core.getActiveDbMode(), "staging");
+
+    core.STATE.prodApiUrl = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
+    core.STATE.endpointUrl = core.STATE.prodApiUrl;
+    assert.equal(core.getActiveDbMode(), "prod");
+
+    (globalThis as any).location = {
+      protocol: "https:",
+      hostname: "gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com",
+      origin: "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com",
+    };
+    core.STATE.serverEnvStage = "";
+    core.STATE.endpointUrl = core.DEFAULT_STAGING_API_URL;
+    assert.equal(core.getActiveDbMode(), "staging");
+
+    (globalThis as any).location = {
+      protocol: "https:",
+      hostname: "wxtz-prod-001-1440904924.tcloudbaseapp.com",
+      origin: "https://wxtz-prod-001-1440904924.tcloudbaseapp.com",
+    };
+    core.STATE.endpointUrl = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
+    assert.equal(core.getActiveDbMode(), "prod");
+
+    core.STATE.serverEnvStage = "staging";
+    assert.equal(core.getActiveDbMode(), "staging");
+  } finally {
+    if (prevLocation === undefined) delete (globalThis as any).location;
+    else (globalThis as any).location = prevLocation;
+  }
+});

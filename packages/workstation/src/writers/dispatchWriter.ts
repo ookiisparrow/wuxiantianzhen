@@ -11,13 +11,31 @@ import {
   isUrgentDispatchGroup,
   parseGroupOrderIds,
 } from "../domainHelpers.ts";
-import type { EgoBrowserTransport } from "../egoDriver.ts";
+import { AbortedBeforeSubmitError, type EgoBrowserTransport } from "../egoDriver.ts";
 
 export { isUrgentDispatchGroup };
 
+const AUTH_SIGNAL_RE = /AUTH_EXPIRED|登录已失效|登录失效|登录已过期|重新扫码登录/i;
+const CAPTCHA_SIGNAL_RE = /CAPTCHA_REQUIRED|CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;
+
+function detectDispatchRiskError(
+  execError?: string,
+  doubleSnapshotFailReason?: string,
+  firstAlerts?: readonly string[],
+  secondAlerts?: readonly string[],
+): string | null {
+  for (const raw of [execError, doubleSnapshotFailReason, ...(firstAlerts ?? []), ...(secondAlerts ?? [])]) {
+    const text = String(raw ?? "").trim();
+    if (!text) continue;
+    if (AUTH_SIGNAL_RE.test(text)) return /AUTH_EXPIRED/i.test(text) ? text : `AUTH_EXPIRED: ${text}`;
+    if (CAPTCHA_SIGNAL_RE.test(text)) return /CAPTCHA_REQUIRED/i.test(text) ? text : `CAPTCHA_REQUIRED: ${text}`;
+  }
+  return null;
+}
+
 export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   urgentOnly?: boolean; weaverIds?: string[]; reconcileBeforeDispatch?: boolean;
-  shouldAbort?: () => boolean; interWeaverDelayMs?: number;
+  shouldAbort?: () => boolean; interWeaverDelayMs?: number; dryRunReset?: boolean;
 }
 
 export interface WeaverSubmitHookInfo {
@@ -69,7 +87,9 @@ export async function runDispatchWaveWriter(
       const targetOrderIds = parseGroupOrderIds(group);
       if (targetOrderIds.length === 0) { pushDetail("skipped", { reason: "无待约取件订单" }); continue; }
 
-      const effectiveMode = mode === "full_auto" && group.riskLevel === "collision_high_risk" ? "confirm_once" : mode;
+      const effectiveMode = waveOpts.dryRunReset
+        ? "assist_fill"
+        : (mode === "full_auto" && group.riskLevel === "collision_high_risk" ? "confirm_once" : mode);
       const groupExcludedCarriers = [...new Set((group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
       const submitHookInfo: WeaverSubmitHookInfo = { weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode };
 
@@ -81,20 +101,36 @@ export async function runDispatchWaveWriter(
       }
       onlinePostAttempts++;
 
-      const exec = await opts.transport.executeOnlinePostGroup({
-        input: {
-          weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
-          targetOrderIds, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
-          blockedCarriers: group.blockedCarriers,
-          ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
-          preferJdUrgentRelay: group.preferJdUrgentRelay, maxFreightFen,
-          knownRefundedOrderIds: [...opts.liveRefundedOrderIds], mode: effectiveMode, reuseCurrentPage: shouldReusePage,
-        },
-        locators: opts.locators.writers.onlinePost,
-        ...(effectiveMode === "full_auto" && pipelinedSubmit
-          ? { beforeSubmitClick: async () => { await opts.onBeforeSubmitClick?.(submitHookInfo); await opts.onBeforeWeaverSubmit?.(submitHookInfo); } }
-          : {}),
-      });
+      let exec: Awaited<ReturnType<EgoBrowserTransport["executeOnlinePostGroup"]>>;
+      try {
+        exec = await opts.transport.executeOnlinePostGroup({
+          input: {
+            weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
+            targetOrderIds, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
+            blockedCarriers: group.blockedCarriers,
+            ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
+            preferJdUrgentRelay: group.preferJdUrgentRelay, maxFreightFen,
+            knownRefundedOrderIds: [...opts.liveRefundedOrderIds], mode: effectiveMode,
+            ...(waveOpts.dryRunReset ? { dryRunReset: true } : {}),
+            reuseCurrentPage: shouldReusePage,
+          },
+          locators: opts.locators.writers.onlinePost,
+          ...(shouldAbort ? { shouldAbort } : {}),
+          ...(effectiveMode === "full_auto" && pipelinedSubmit
+            ? {
+                beforeSubmitClick: async () => {
+                  if (shouldAbort?.()) throw new AbortedBeforeSubmitError();
+                  await opts.onBeforeSubmitClick?.(submitHookInfo);
+                  if (shouldAbort?.()) throw new AbortedBeforeSubmitError();
+                  await opts.onBeforeWeaverSubmit?.(submitHookInfo);
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        if (err instanceof AbortedBeforeSubmitError) break;
+        throw err;
+      }
 
       const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({
         targetOrderIds, group, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
@@ -119,9 +155,25 @@ export async function runDispatchWaveWriter(
           ...(exec.capturedWaybills?.length ? { capturedWaybills: exec.capturedWaybills } : {}),
           ...(warningText ? { warning: warningText } : {}),
         });
+        const postSubmitRiskErr = detectDispatchRiskError(
+          exec.error,
+          doubleSnapshotFailReason,
+          exec.firstSnapshot?.blockingAlerts,
+          exec.secondSnapshot?.blockingAlerts,
+        );
+        if (postSubmitRiskErr) throw new Error(postSubmitRiskErr);
         if (shouldAbort?.()) break;
         continue;
       }
+
+      const riskErr = detectDispatchRiskError(
+        exec.error,
+        doubleSnapshotFailReason,
+        exec.firstSnapshot?.blockingAlerts,
+        exec.secondSnapshot?.blockingAlerts,
+      );
+      if (riskErr) throw new Error(riskErr);
+      if (exec.ok && !exec.ambiguous && shouldAbort?.()) break;
 
       if (!gate1.allGreen) {
         const esc = decideDispatchRecovery({

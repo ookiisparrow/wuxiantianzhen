@@ -19,13 +19,16 @@
     "tunnel": "tailscale funnel --set-path=/webhook http://127.0.0.1:3880/webhook",
     "link:workspaces": "node scripts/link-workspaces.mjs",
     "guard:env": "node scripts/guard-env.mjs",
-    "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit && tsc -p packages/doudian-copilot/tsconfig.json --noEmit",
+    "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit",
     "check:indexes": "node scripts/link-workspaces.mjs && node scripts/ensure-indexes.mjs --check",
+    "check:html-preview": "node scripts/check-html-preview.mjs --changed",
     "build:cloud": "node scripts/link-workspaces.mjs && node scripts/build-cloud.mjs",
-    "build:copilot": "node scripts/build-copilot.mjs",
     "preview:html": "node scripts/preview-html.mjs",
-    "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/doudian-copilot/src/__tests__/*.test.ts packages/workstation/src/__tests__/*.test.ts",
-    "verify": "npm run guard:env && npm run typecheck && npm run check:indexes && npm run test"
+    "testdb:check": "node scripts/testdb-tool.mjs check --target=all",
+    "testdb:prepare:local": "node scripts/testdb-tool.mjs prepare --target=local",
+    "testdb:prepare:staging": "node scripts/testdb-tool.mjs prepare --target=staging",
+    "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/workstation/src/__tests__/*.test.ts",
+    "verify": "npm run guard:env && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
   },
   "engines": {
     "node": ">=22.9.0"

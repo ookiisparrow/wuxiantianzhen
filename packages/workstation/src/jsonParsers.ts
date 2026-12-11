@@ -213,7 +213,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     const city = extractPostAddrPart(transfer?.post_addr, "city") || asStr(transfer?.city) ||
       extractPostAddrPart(receiver.post_addr, "city") || asStr(receiver.city) || province;
     const maskedName = asStr(receiver.post_receiver ?? receiver.receiver_name) || `买家_${shopOrderId.slice(-6)}*`;
-    const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel) || "138****0000";
+    const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel);
     const buyerWords = asStr(order.buyer_words), greetWords = asStr(order.greet_words);
     const osi = isRecord(order.order_status_info) ? order.order_status_info : undefined;
     const orderDeadline = normalizeDoudianEpochMs(

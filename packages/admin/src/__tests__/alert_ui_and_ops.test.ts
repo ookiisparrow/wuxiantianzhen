@@ -326,8 +326,6 @@ test("settings device section splits active vs historical devices, badges curren
     assert.match(dom.appRoot.innerHTML, /30 天免登录设备授权（生效中 0 台）/);
 
     // Verify btnIssueDevice sends replaceExisting: true
-    const selDevType = dom.makeEl("selDevType");
-    selDevType.value = "win11_helper";
     const inpDevName = dom.makeEl("inpDevName");
     inpDevName.value = "工作室主电脑";
     await clickBtn("btnIssueDevice");

@@ -10,7 +10,7 @@ import {
   resolveSafeFile, sendStaticFile, writeFileAtomic,
 } from "./preview-html.mjs";
 import {
-  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
+  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_STAGING_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
   type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
 } from "@wxtz/shared";
 import {
@@ -116,23 +116,48 @@ function readLocalWorkstationToken(): string {
   return "";
 }
 
-function readConfiguredCloudApiUrl(): string {
-  const fromEnv = process.env.WXTZ_CLOUD_API_URL?.trim();
-  if (fromEnv && /^https?:\/\//i.test(fromEnv)) return fromEnv;
-  const envFile = path.join(REPO_ROOT, ".env.cloud.local");
+function readEnvUrlFromFile(filePath: string, keys: readonly string[]): string {
   try {
-    if (!fs.existsSync(envFile)) return "";
-    for (const rawLine of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+    if (!fs.existsSync(filePath)) return "";
+    const parsed: Record<string, string> = {};
+    for (const rawLine of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
       const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-      const m = /^WXTZ_CLOUD_API_URL\s*=\s*(.+)$/.exec(line);
-      if (m) {
-        const val = m[1]!.trim().replace(/^["']|["']$/g, "");
-        if (/^https?:\/\//i.test(val)) return val;
-      }
+      if (!line || line.startsWith("#") || !line.includes("=")) continue;
+      const eq = line.indexOf("=");
+      const k = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+      if (val) parsed[k] = val;
+    }
+    for (const k of keys) {
+      const v = parsed[k]?.trim();
+      if (v && /^https?:\/\//i.test(v)) return v;
     }
   } catch {}
   return "";
+}
+
+function readConfiguredEnvUrls(): { stagingApiUrl: string; prodApiUrl: string } {
+  const cloudFile = path.join(REPO_ROOT, ".env.cloud.local");
+  const prodFile = path.join(REPO_ROOT, ".env.prod.local");
+  const pickUrl = (candidates: ReadonlyArray<string | undefined>): string => {
+    for (const raw of candidates) {
+      const v = raw?.trim();
+      if (v && /^https?:\/\//i.test(v)) return v;
+    }
+    return "";
+  };
+  const stagingApiUrl =
+    pickUrl([
+      process.env.WXTZ_STAGING_API_URL,
+      process.env.WXTZ_CLOUD_API_URL,
+      readEnvUrlFromFile(cloudFile, ["WXTZ_STAGING_API_URL", "WXTZ_CLOUD_API_URL"]),
+    ]) || DEFAULT_STAGING_API_URL;
+  const prodApiUrl = pickUrl([
+    process.env.WXTZ_PROD_API_URL,
+    readEnvUrlFromFile(prodFile, ["WXTZ_PROD_API_URL"]),
+    readEnvUrlFromFile(cloudFile, ["WXTZ_PROD_API_URL"]),
+  ]);
+  return { stagingApiUrl, prodApiUrl };
 }
 
 const { jwtSecret: JWT_SECRET, internalKey: INTERNAL_KEY } = resolveDevSecrets(process.env);
@@ -252,7 +277,8 @@ function makeMediaResolvers(origin: string): Pick<CloudRequestContext, "resolveM
 }
 
 const baseCtx = (origin?: string): Omit<CloudRequestContext, "invocationSource"> => ({
-  db, ports, adminJwtSecret: JWT_SECRET, adminPasscode: ADMIN_PASSCODE, bankCryptoSecret: BANK_CRYPTO_SECRET,
+  db, ports, envStage: "local", envId: "local-dev",
+  adminJwtSecret: JWT_SECRET, adminPasscode: ADMIN_PASSCODE, bankCryptoSecret: BANK_CRYPTO_SECRET,
   webhookSecrets: configuredWebhookSecrets(), wxpayMchId: WXPAY_MCH_ID, legalEntityId: LEGAL_ENTITY_ID,
   ...makeMediaResolvers(origin || `http://127.0.0.1:${ARGS.port}`), nowUtcMs: clock(),
 });
@@ -468,7 +494,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
   if (req.method === "POST" && (p === "/wxtz-api" || p === "/api/issues-notes" || p.startsWith("/__dev/")) && !isJsonContentType(req.headers["content-type"])) {
     return sendJson(res, 415, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "POST 请求必须使用 Content-Type: application/json" });
   }
-  if (req.method === "GET" && (cleanPath === "/health" || cleanPath === "/wxtz-api/health")) return sendJson(res, 200, { ok: true, service: "wxtz-api" });
+  if (req.method === "GET" && (cleanPath === "/health" || cleanPath === "/wxtz-api" || cleanPath === "/wxtz-api/health")) {
+    return sendJson(res, 200, { ok: true, service: "wxtz-api", envStage: "local", envId: "local-dev", collections: ALL_COLLECTION_NAMES.length });
+  }
   if (req.method === "GET" && p === "/dev") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(renderDevPanelHtml(lanIp)); return; }
   if (isGetOrHead && DESIGN_ALIASES[p]) {
     const match = resolveSafeFile(REPO_ROOT, DESIGN_ALIASES[p]!);
@@ -478,7 +506,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 
   if (req.method === "GET" && p === "/__doctor") {
     return sendJson(res, 200, {
-      ok: true, service: "wxtz-dev-server", runId: ARGS.runId, pid: process.pid, port: ARGS.port,
+      ok: true, service: "wxtz-dev-server", envStage: "local", runId: ARGS.runId, pid: process.pid, port: ARGS.port,
       dataDir: ARGS.dataDir, gitHead: GIT_HEAD, strictAuth: ARGS.strictAuth,
       ports: portModes(), timeOffsetMs, counts: await persistDb(),
     });
@@ -509,10 +537,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 
   if (req.method === "GET" && p === "/__dev/bootstrap") {
     const counts = await persistDb(), freshToken = signCurrentAdminToken();
+    const { stagingApiUrl, prodApiUrl } = readConfiguredEnvUrls();
     const reqHost = req.headers.host || `127.0.0.1:${ARGS.port}`;
     const origin = /^localhost(:\d+)?$/i.test(reqHost) ? `http://localhost:${ARGS.port}` : /^127\.0\.0\.1(:\d+)?$/.test(reqHost) ? `http://127.0.0.1:${ARGS.port}` : `http://${reqHost}`;
     return sendJson(res, 200, {
-      ok: true, mode: "local-dev", apiUrl: `${origin}/wxtz-api`, cloudApiUrl: readConfiguredCloudApiUrl() || null,
+      ok: true, mode: "local-dev", envStage: "local", apiUrl: `${origin}/wxtz-api`,
+      stagingApiUrl, prodApiUrl: prodApiUrl || null, cloudApiUrl: stagingApiUrl,
       lanApiUrl: lanIp ? `http://${lanIp}:${ARGS.port}/wxtz-api` : null,
       devPanelUrl: `${origin}/dev`, adminToken: freshToken, ports: portModes(), counts,
     });

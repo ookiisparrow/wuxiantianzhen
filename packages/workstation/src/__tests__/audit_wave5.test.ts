@@ -404,6 +404,7 @@ test("Q-01: Busy engine defers queued tasks without burning attempts and CST dai
 
   let reconcileCount = 0, dispatchCount = 0, failOnce = true;
   await withEngine({
+    cloud: makeMockCloud({ "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp", shipPolicy: "single" } }) }),
     initialConfig: { autopilotEnabled: true, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" },
     adapterOverrides: {
       reconcileParcelsAndBills: async () => { reconcileCount++; if (failOnce) { failOnce = false; throw new Error("temporary reconcile glitch"); } return { driver: "ego_cdp", newlyPickedUp: 0, newlySigned: 0, pickupScheduledOnly: 0, anomaliesReported: 0, billsReconciled: 0, billsNotFound: 0 }; },
@@ -993,10 +994,17 @@ test("Anti-storm hardening: daily 3-attempt cap, updateConfig no-op, riskPaused 
 });
 
 test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound rate limiter, redacted blackbox forensics & HTTP /risk-incidents", async () => {
+  const STAGING_DB = "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api";
+  const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
   for (const action of ["dispatch_submit", "cancel_pickup", "stock_update", "product_clone"] as const) {
     assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);
     assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "http://127.0.0.1:3905", action }));
-    assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api", doudianOrigin: "https://fxg.jinritemai.com", action }));
+    assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: PROD_DB, doudianOrigin: "https://fxg.jinritemai.com", action }));
+    assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: STAGING_DB, doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/);
+    const allowTarget = action === "stock_update" || action === "product_clone"
+      ? { productIds: ["3858465159429357869"], skuCodes: ["TZ-TEST-01"] }
+      : { weaverNos: ["ZJ26901"] };
+    assert.doesNotThrow(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: STAGING_DB, doudianOrigin: "https://fxg.jinritemai.com", action, target: allowTarget }));
   }
 
   let clock = 1_770_000_000_000, totalSleptMs = 0;

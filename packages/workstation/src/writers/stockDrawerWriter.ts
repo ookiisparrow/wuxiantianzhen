@@ -15,6 +15,10 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
   const bySku = new Map<string, ParsedDoudianProduct>(), byProdId = new Map<string, ParsedDoudianProduct>();
   for (const p of opts.currentProducts) {
     if (p.skuCode) bySku.set(p.skuCode.trim().toUpperCase(), p);
+    for (const s of p.skus ?? []) {
+      const code = (s.code ?? "").trim().toUpperCase();
+      if (code && !bySku.has(code)) bySku.set(code, p);
+    }
     if (p.productId) byProdId.set(p.productId.trim(), p);
   }
 
@@ -25,13 +29,15 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
 
   for (const target of targets) {
     if (opts.shouldAbort?.()) break;
-    const matched = (target.productId ? byProdId.get(target.productId.trim()) : undefined) ?? bySku.get(target.skuCode.trim().toUpperCase());
+    const cleanTargetSku = target.skuCode.trim().toUpperCase();
+    const matched = (target.productId ? byProdId.get(target.productId.trim()) : undefined) ?? bySku.get(cleanTargetSku);
+    const matchedSkuItem = matched?.skus?.find((s) => (s.code ?? "").trim().toUpperCase() === cleanTargetSku);
     if (!matched && target.currentShelfStock === undefined) {
       details.push({ skuCode: target.skuCode, targetStock: target.targetStock, action: "skipped_not_found", message: `商品列表 JSON 中未匹配到商家编码 ${target.skuCode}` });
       continue;
     }
 
-    const currentStock = target.currentShelfStock ?? matched!.stockNum;
+    const currentStock = target.currentShelfStock ?? matchedSkuItem?.stockNum ?? matched!.stockNum;
     const productId = target.productId ?? matched?.productId;
     const baseDetail = { skuCode: target.skuCode, ...(productId ? { productId } : {}), targetStock: target.targetStock };
     const need = evaluateStockSyncNeed(currentStock, target.targetStock, target.allowAutoIncrease !== false, minInc);

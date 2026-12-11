@@ -10,6 +10,7 @@
       "memorySize": 1024,
       "envVariables": {
         "NODE_ENV": "production",
+        "WXTZ_ENV_STAGE": "staging",
         "WXTZ_CLOUD_SDK": "tcb",
         "WXTZ_TCB_ENV_ID": "gengduomi-d2gx44r3jda1fb1c4"
       },

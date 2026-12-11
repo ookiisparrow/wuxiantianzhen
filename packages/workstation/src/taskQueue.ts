@@ -176,7 +176,7 @@ export class WorkstationTaskQueue {
     this.draining = true;
     let processed = 0, succeeded = 0, failed = 0, deferredByBusy = false;
     try {
-      while (this.breakerState === "closed") {
+      while (!this.disposed && this.breakerState === "closed") {
         const now = this.now();
         const next = [...this.tasks].reverse().find((t) => t.status === "queued" || (t.status === "retrying" && (t.nextRetryAt ?? 0) <= now));
         if (!next) break;
@@ -224,7 +224,10 @@ export class WorkstationTaskQueue {
             const delay = backoffs[Math.min(next.attempts - 1, backoffs.length - 1)] ?? 5000;
             next.status = "retrying";
             next.nextRetryAt = this.now() + delay;
-            if (next.kind === "dispatch") next.requiresReconcileBeforeRetry = true;
+            if (next.kind === "dispatch") {
+              next.requiresReconcileBeforeRetry = true;
+              next.payload = { ...(next.payload ?? {}), reconcileBeforeDispatch: true };
+            }
           }
         }
         this.persist();
