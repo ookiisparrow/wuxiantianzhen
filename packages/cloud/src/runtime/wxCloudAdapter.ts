@@ -62,8 +62,15 @@ export class WxCloudDbAdapter implements DbAdapter {
   readonly isTransaction: boolean;
   private readonly db: CloudDatabaseLike;
   private readonly sdkFlavor: CloudSdkFlavor;
+  private txChain: Promise<unknown> = Promise.resolve();
   constructor(db: CloudDatabaseLike, inTransaction = false, sdkFlavor: CloudSdkFlavor = "wx") {
     this.db = db; this.isTransaction = inTransaction; this.sdkFlavor = sdkFlavor;
+  }
+  private serializeIfTx<T>(op: () => Promise<T>): Promise<T> {
+    if (!this.isTransaction) return op();
+    const run = this.txChain.then(op, op);
+    this.txChain = run.then(() => undefined, () => undefined);
+    return run;
   }
   private async runTransactionWithRetry<T>(runner: (txDb: CloudDatabaseLike) => Promise<T>): Promise<T> {
     for (let attempt = 0; ; attempt++) {
@@ -85,8 +92,10 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   async get<T extends BaseDoc>(col: CollectionName, id: string): Promise<T | null> {
     assertSafeDocId(col, id);
-    try { return extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id); }
-    catch (err: unknown) { if (isDocNotFoundError(err)) return null; throw err; }
+    return this.serializeIfTx(async () => {
+      try { return extractSingleDoc<T>(await this.db.collection(col).doc(id).get(), id); }
+      catch (err: unknown) { if (isDocNotFoundError(err)) return null; throw err; }
+    });
   }
   private buildCloudQuery(filter: DbFilter): Record<string, unknown> | null {
     const cmd = this.db.command, out: Record<string, unknown> = {};
@@ -180,10 +189,15 @@ export class WxCloudDbAdapter implements DbAdapter {
   }
   async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
     assertSafeDocId(col, doc._id);
-    try { await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>); return { inserted: true }; }
-    catch (err: unknown) { if (isDuplicateKeyError(err)) return { inserted: false }; throw err; }
+    return this.serializeIfTx(async () => {
+      try { await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>); return { inserted: true }; }
+      catch (err: unknown) { if (isDuplicateKeyError(err)) return { inserted: false }; throw err; }
+    });
   }
-  async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> { assertSafeDocId(col, doc._id); await this.writeDoc(this.db, col, stripId(doc), doc._id); }
+  async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
+    assertSafeDocId(col, doc._id);
+    return this.serializeIfTx(async () => { await this.writeDoc(this.db, col, stripId(doc), doc._id); });
+  }
   async atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     assertSafeDocId(col, id);
     const exec = async (txDb: CloudDatabaseLike): Promise<{ updated: boolean; doc: T | null }> => {
@@ -196,12 +210,14 @@ export class WxCloudDbAdapter implements DbAdapter {
       await this.writeDoc(txDb, col, stripId(next), id);
       return { updated: true, doc: next };
     };
-    return this.isTransaction ? exec(this.db) : this.runTransactionWithRetry(exec);
+    return this.isTransaction ? this.serializeIfTx(() => exec(this.db)) : this.runTransactionWithRetry(exec);
   }
   async remove(col: CollectionName, id: string): Promise<boolean> {
     assertSafeDocId(col, id);
-    try { const res = await this.db.collection(col).doc(id).remove(); return (typeof res?.deleted === "number" ? res.deleted : (res?.stats?.removed ?? 0)) > 0; }
-    catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
+    return this.serializeIfTx(async () => {
+      try { const res = await this.db.collection(col).doc(id).remove(); return (typeof res?.deleted === "number" ? res.deleted : (res?.stats?.removed ?? 0)) > 0; }
+      catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
+    });
   }
   async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
     return this.isTransaction ? fn(this) : this.runTransactionWithRetry((tx) => fn(new WxCloudDbAdapter(tx, true, this.sdkFlavor)));

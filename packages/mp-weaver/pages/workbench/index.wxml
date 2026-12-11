@@ -16,7 +16,13 @@
   </view>
   <view class="flex-1 col-stack offers-body">
     <view class="inline-err" wx:if="{{loadError}}" style="margin: 0 0 16rpx;">{{loadError}}</view>
-    <view class="empty-card flex-1" wx:if="{{!acceptingOrders}}">
+    <view class="empty-card flex-1" wx:if="{{funnelStage !== 'approved'}}">
+      <view class="circle-ico ok-bg"><image class="ico-48" src="/assets/icons/check-ok.png" mode="aspectFit" /></view>
+      <text class="t-body">还没有开通接单资格</text>
+      <text class="t-desc">完成报名考核并确认接单约定后即可开始接单。</text>
+      <button class="v10-cta resume-btn" bindtap="onGoFunnel">继续报名 / 考试</button>
+    </view>
+    <view class="empty-card flex-1" wx:elif="{{!acceptingOrders}}">
       <view class="circle-ico warn-bg"><image class="ico-48" src="/assets/icons/clock-warn.png" mode="aspectFit" /></view>
       <text class="t-body">休息中，不会发新单打扰你</text>
       <text class="t-desc">想继续接单时，点下方按钮或上方开关即可。</text>
