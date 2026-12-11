@@ -192,7 +192,7 @@ const renderUnauthedCard = () => `<main class="col-center"><div class="secondary
   <p class="q-sub" style="margin:4px 0 0">支持直连本地开发服或正式 CloudBase HTTP 网关。</p>
   ${btn("btn-primary btn-sm", "打开运营登录弹窗", 'id="btnOpenAuthInline" style="margin-top:8px"')}
 </div></div></main>`;
-const ADDR_SYNC_LABELS = { synced: "地址已同步", dirty_addr_changed: "地址待更新", pending_add: "待登记地址", cold_evicted: "很久没接单" };
+const ADDR_SYNC_LABELS = { synced: "地址已同步", dirty_addr_changed: "地址待更新", pending_sync: "待登记地址", cold_evicted: "很久没接单", retired: "已退出" };
 const plainAddrSyncLabel = (s) => ADDR_SYNC_LABELS[s] || s || "待核对";
 
 function renderAutopilotBanner() {
@@ -309,14 +309,23 @@ function renderInboxView() {
   if (STATE.inboxFilter === "all" || STATE.inboxFilter === "alert") {
     for (const ex of wsExc) {
       const eid = esc(ex.id);
-      const sevBadge = ex.severity === "critical" ? badge("b-err", "需要处理") : badge("b-warn", "提醒");
+      const isCritical = ex.severity === "critical" || ex.kind === "daily_slot_exhausted";
+      const sevBadge = isCritical ? badge("b-err", "需要处理") : badge("b-warn", "提醒");
+      const wid = esc(ex.weaverId || "");
+      const freightFen = Number(ex.suggestedFreightFen || 0);
+      const hasFreightOverride = Boolean(ex.weaverId) && Number.isFinite(freightFen) && freightFen > 0;
+      const copyValue = ex.evidenceCopy || (Array.isArray(ex.orderIds) && ex.orderIds.length ? ex.orderIds.join(",") : "");
       const actions = ex.kind === "dispatch_ready"
         ? fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", 'data-wave="dispatch_all"')}${btn("btn-ghost btn-sm tap-btn", "先不发", `data-resolve-ws-exc="${eid}"`)}`)
         : ex.kind === "awaiting_confirm"
-          ? fx6(`${btn("btn-primary btn-sm tap-btn", "现在对账", 'data-wave="reconcile"')}${btn("btn-ghost btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`)}`)
-          : btn("btn-primary btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`);
+          ? fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${btn("btn-ghost btn-sm tap-btn", "先不发", `data-resolve-ws-exc="${eid}"`)}`)
+          : ex.kind === "freight_over_limit" && hasFreightOverride
+            ? fx6(`${btn("btn-primary btn-sm tap-btn", `按 ¥${(freightFen / 100).toFixed(2)} 放行发出`, `data-ws-freight-weaver="${wid}" data-ws-freight-fen="${freightFen}" data-ws-exc-id="${eid}"`)}${btn("btn-ghost btn-sm tap-btn", "跳过", `data-resolve-ws-exc="${eid}"`)}`)
+            : ex.kind === "dispatch_wal_stuck"
+              ? btn("btn-danger btn-sm tap-btn", "我已在抖店核实未发出，解除锁定", `data-ws-wal-resolve="${wid}" data-ws-exc-id="${eid}"`)
+              : btn("btn-primary btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`);
       cards.push(taskCard(
-        `${sevBadge}<h3 class="type-heading">${esc(ex.title || "需要核对")}</h3>${ex.evidenceCopy ? copyPill(ex.evidenceCopy, "复制详情") : ""}`,
+        `${sevBadge}<h3 class="type-heading">${esc(ex.title || "需要核对")}</h3>${copyValue ? copyPill(copyValue, "复制详情") : ""}`,
         esc(ex.detail || ""), actions,
       ));
     }
@@ -1006,7 +1015,7 @@ export function renderCoolingModalBody() {
   byId("coolingList").innerHTML = list.length ? list.map((o) => ri(
     `<div><strong>${esc(o.externalOrderIds?.[0] || o.packageId)} · ${esc(o.skuSummary)}</strong>
       <div class="q-sub">渠道 ${esc(o.channel)} · ${o.remainMin > 0 ? `预计剩余 ${o.remainMin} 分钟自动派单` : "冷静期已满，等待下一轮派单"}</div></div>`,
-    badge(o.remainMin > 0 ? "b-brand" : "b-ok", o.remainMin > 0 ? "冷静观察中" : "待下轮派单"), "",
+    fx6(`${badge(o.remainMin > 0 ? "b-brand" : "b-ok", o.remainMin > 0 ? "冷静观察中" : "待下轮派单")}${btn("btn-primary btn-xs tap-btn", "立即放行派单", `data-release-cooling="${esc(o.packageId)}"`)}`), "",
   )).join("") : `<div class="q-sub">当前无处于冷静期等待中的订单包裹。</div>`;
 }
 

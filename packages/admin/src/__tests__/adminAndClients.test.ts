@@ -470,7 +470,7 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   });
   await sub.hydrateContext({ useCache: false }); sub.onCallCourier(); sub.onReportCourierNoShow(); await tick();
   assert.deepEqual([sub.data.trackingLast4, sub.data.courierName, sub.data.courierPhone, dialed, sub.data.reshipRequested], ["2233", "周师傅", "13800138000", ["13800138000"], true]);
-  assert.match(sub.data.expectedPickupText, /换另一家快递/); sub.onUnload();
+  assert.match(sub.data.expectedPickupText, /已通知客服为您加急处理/); sub.onUnload();
   const wk = await rt.loadW("work"); await wk.loadWork({ useCache: false });
   assert.deepEqual([wk.data.showEarlyRefundSheet, wk.data.earlyRefundPkg?._id], [true, "pkg_refund_early"]);
   await wk.onResolveEarlyRefund(wxEvt({ choice: "release_new" }));

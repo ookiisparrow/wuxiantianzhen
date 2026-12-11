@@ -90,7 +90,7 @@ function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
   const ds = STATE.wsSnapshot?.lastDispatch?.details;
   if (!Array.isArray(ds) || !ds.some((d) => d.outcome === "blocked" && (d.weaverId === userId || (weaverNo && d.weaverNo === weaverNo)))) return;
   showToast(`地址已同步，正在自动重发 ${weaverNo || userId} 的待发包…`, 4500);
-  void callWorkstation("/api/workstation/dispatch", { singleWeaverId: userId, mode: MODE_TO_WS[STATE.mode] || "confirm_once" }, { timeoutMs: 120_000 })
+  void callWorkstation("/api/workstation/dispatch", { singleWeaverId: userId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true }, { timeoutMs: 120_000 })
     .then(async () => { await refreshOverview(); safeRenderAll(); }).catch(() => {});
 }
 
@@ -404,7 +404,7 @@ function handleSaveAllScheduleSettings() {
     },
     settlementPolicy: { douyinReturnAdvanceBp: pI("cfgRetAdv", "退货先付比例", 1, 100) * 100 },
     ...(retAddr ? { warehouse: { returnAddr: retAddr } } : {}),
-  }, "已保存自动规则、退货地址与排产参数", "已保存", { reloadOnMiss: true });
+  }, "已保存自动规则、退货地址与排产参数", "已保存", { reloadOnMiss: true, extra: syncWsSettingsIfOnline });
 }
 
 function handleSaveEntitySettings() {
@@ -966,8 +966,21 @@ const handleCourierClaim = (refundId, isBad) => runAction(async () => {
   addLog(`快递丢件理赔核销：${refundId} (${isBad ? "坏账" : `¥${rawYuan} · 单号 ${claimRefNo}`})`);
   showToast(isBad ? "已登记快递理赔坏账核销" : "快递赔付到账核销完成"); await refreshOverview(); renderAll();
 }, "理赔核销");
+const syncWsSettingsIfOnline = () => (STATE.wsOnline ? callWorkstation("/api/workstation/sync-settings", {}).catch(() => {}) : null);
 const updateDoudianCool = (field, mins, label) =>
-  saveSettingsPatch(`保存${label}`, { doudian: { [field]: mins } }, `调整${label}：${mins} 分钟`, `${label}已保存为 ${mins} 分钟`);
+  saveSettingsPatch(`保存${label}`, { doudian: { [field]: mins } }, `调整${label}：${mins} 分钟`, `${label}已保存为 ${mins} 分钟`, { extra: syncWsSettingsIfOnline });
+async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
+  await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs: 120_000 });
+  if (excId) {
+    await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(() => {});
+    if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+      STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+    }
+  }
+  await refreshOverview();
+  safeRenderAll();
+  showToast(toastMsg);
+}
 const runRecruitCfg = (label, patch, log, toast) => runAdminAction(label, "admin.setConfig", {
   key: "recruitPolicy", value: { passPercentile: STATE.recruitState.passPercentile, regionGates: STATE.recruitState.regionGates, quizBank: STATE.recruitState.quizBank, ...patch },
 }, toast, { refresh: false, log, after: () => { Object.assign(STATE.recruitState, patch); renderAll(); } });
@@ -1037,12 +1050,79 @@ const CLICK_BY_ATTR = {
         kind: "prefill_new", weaverId: w.userId, weaverNo: w.weaverNo, alias: w.doudianAddressAlias || w.weaverNo,
         contactPhone: a.contactPhone || "", province: a.province || "", city: a.city || "", district: a.district || "", detail: a.detail || "", smartFillLine: w.smartFillLine || "",
       }, { timeoutMs: 60_000 });
+      if (!res?.readyForSmsInput) throw new Error(res?.blockReason || "抖店新址弹窗预填未就绪，请先核查地址库或老地址");
       addLog(`已在抖店预填新织女地址：${w.doudianAddressAlias || w.weaverNo}`);
       showToast(res?.detail || "已在抖店填好地址，请切到浏览器收短信验证码保存后回这里点确认", 6000);
     }, "抖店自动填址");
   },
   "data-mode": (m) => { STATE.mode = m; renderAll(); if (STATE.wsOnline) return wsCfgPatch("同步档位", { autopilotMode: MODE_TO_WS[m] || "confirm_once" }, "", `发件自动档位已同步至助手：${m}`); },
-  "data-resolve-ws-exc": (id) => runAction(async () => { await callWorkstation("/api/workstation/resolve-exception", { id }); renderAll(); }, "清除异常提示"),
+  "data-resolve-ws-exc": (id) => runAction(async () => {
+    await callWsSnap("/api/workstation/resolve-exception", { id });
+    if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+      STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== id);
+    }
+    renderAll();
+  }, "清除异常提示"),
+  "data-ws-confirm-weaver": (weaverId, btn) => runAction(async () => {
+    if (!weaverId) throw new Error("没找到这位织女的发件记录，请刷新后重试");
+    const excId = btn.getAttribute("data-ws-exc-id")
+      || (STATE.wsSnapshot?.exceptions || []).find((e) => e.kind === "awaiting_confirm" && (!e.weaverId || e.weaverId === weaverId))?.id
+      || "";
+    await dispatchSingleFromExceptionCard({
+      excId,
+      payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true },
+      toastMsg: "已确认发出，正在更新发件状态",
+    });
+  }, "确认发出"),
+  "data-ws-freight-weaver": (weaverId, btn) => runAction(async () => {
+    const fen = Number(btn.getAttribute("data-ws-freight-fen") || 0);
+    const excId = btn.getAttribute("data-ws-exc-id") || "";
+    if (!weaverId || !Number.isFinite(fen) || fen <= 0) throw new Error("运费放行参数不完整，请刷新后重试");
+    await dispatchSingleFromExceptionCard({
+      excId,
+      payload: { singleWeaverId: weaverId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true, overrideMaxFreightFen: fen },
+      toastMsg: `已按 ¥${(fen / 100).toFixed(2)} 放行发出`,
+    });
+  }, "放行发出"),
+  "data-ws-wal-resolve": (weaverId, btn) => {
+    const excId = btn.getAttribute("data-ws-exc-id") || "";
+    if (!weaverId) return handleActionError(new Error("没找到这位织女的记录，请刷新后重试"), "解除发件锁定");
+    const ex = (STATE.wsSnapshot?.exceptions || []).find((e) => e.id === excId || (e.kind === "dispatch_wal_stuck" && e.weaverId === weaverId));
+    const details = [
+      { k: "织女编号", v: ex?.weaverNo || weaverId },
+      ...(Array.isArray(ex?.orderIds) && ex.orderIds.length ? [{ k: "涉及单号", v: ex.orderIds.join("、") }] : []),
+    ];
+    return openConfirmDialog({
+      title: "确认解除发件锁定",
+      desc: "请先在抖店「在线寄件」里核对，确认这笔单确实还没有发出后再解除锁定。",
+      details,
+      okLabel: "确认未发出，解除锁定",
+      danger: true,
+      onConfirm: () => runAction(async () => {
+        const res = await callWsSnap("/api/workstation/dispatch-wal/resolve", { weaverId });
+        const stillHas = excId && Array.isArray(STATE.wsSnapshot?.exceptions) && STATE.wsSnapshot.exceptions.some((e) => e.id === excId);
+        if (excId && (!res?.snapshot || stillHas)) {
+          await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(() => {});
+          if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+            STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+          }
+        }
+        await refreshOverview();
+        safeRenderAll();
+        showToast("已解除发件锁定，可重新发件");
+      }, "解除发件锁定"),
+    });
+  },
+  "data-release-cooling": (packageId) => packageId && runAdminAction(
+    "放行冷静期包裹",
+    "admin.releaseCoolingPackage",
+    { packageId },
+    "已放行，等待马上派给织女",
+    {
+      log: `放行冷静期包裹：${packageId}`,
+      after: () => { if ($("coolingModal")?.open) renderCoolingModalBody(); },
+    },
+  ),
   "data-wave": (v, btn) => {
     const raw = btn.getAttribute("data-blocked-weavers") || "";
     return runAction(() => handleDispatchWave(v, undefined, raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : undefined), "工作站波次");
@@ -1282,12 +1362,12 @@ const CHANGE_BY_ID = {
   chkProdZeroProfit: (el) => { STATE.prod.isZeroProfitSku = el.checked; commitProd(); }, chkProdCustom: (el) => { STATE.prod.enableCustom = el.checked; commitProd(); },
   chkProdCreator: (el) => { STATE.prod.isCreatorCollab = el.checked; commitProd(); },
 };
-async function handleGlobalChange(e) {
+export async function handleGlobalChange(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) return;
   if (el.hasAttribute("data-policy-select")) {
     const shipPolicy = ["dual", "single", "manual"].includes(el.value) ? el.value : "dual";
-    return saveSettingsPatch("保存发件时间", { doudian: { shipPolicy } }, `调整自动发件时间：${shipPolicy}`, "发件时间规则已保存");
+    return saveSettingsPatch("保存发件时间", { doudian: { shipPolicy } }, `调整自动发件时间：${shipPolicy}`, "发件时间规则已保存", { extra: syncWsSettingsIfOnline });
   }
   if (el.hasAttribute("data-ws-sync-mode")) {
     const syncMode = ["auto", "page_json", "scheduled_csv"].includes(el.value) ? el.value : "auto";
