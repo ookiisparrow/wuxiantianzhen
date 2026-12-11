@@ -101,6 +101,8 @@ async function main(): Promise<void> {
       await chaosSeed({ products: baseProducts, addresses: baseAddresses, orders: [], aftersales: [], parcels: a1Parcels, shippingBills: a1Bills });
       const anchor = await wsApi<{ ok: boolean }>("POST", "/api/workstation/delta-probe");
       assert(anchor.ok && anchor.json.ok && anchor.json.data?.ok);
+      const syncBaseline = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
+      assert(syncBaseline.ok && syncBaseline.json.ok);
 
       const tDelta = performance.now();
       const sync2 = await wsApi<{ orders: { captureMetrics?: { deltaProbeShortCircuited?: boolean } } }>("POST", "/api/workstation/sync-orders", { pullOnly: true });
@@ -161,48 +163,54 @@ async function main(): Promise<void> {
       await wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: true, autopilotMode: "full_auto", maxFreightFen: 600 });
 
       await chaosConfig({ snapshot2Ambush: null });
-      const ctrlRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w1.userId });
-      assert(ctrlRes.ok && ctrlRes.json.data?.dispatchedWeavers === 1 && ctrlRes.json.data.capturedWaybills === 1);
-      const controlTrackingNo = ctrlRes.json.data.details?.find((d) => d.weaverId === w1.userId)?.trackingNos?.[0];
-      assert(controlTrackingNo, "control weaver missing trackingNo");
-      assert.equal((await cloudInvoke<{ trackingNo?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: oidControl })).trackingNo, controlTrackingNo);
+      const fmtResp = (r: { status: number; json: { data?: unknown; message?: string }; rawText?: string }) =>
+        JSON.stringify({ status: r.status, data: r.json.data, message: r.json.message, raw: r.rawText?.slice(0, 1500) });
+      try {
+        const ctrlRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w1.userId });
+        assert(ctrlRes.ok && ctrlRes.json.data?.dispatchedWeavers === 1 && ctrlRes.json.data.capturedWaybills === 1, `A2 ctrlRes failed: ${fmtResp(ctrlRes)}`);
+        const controlTrackingNo = ctrlRes.json.data.details?.find((d) => d.weaverId === w1.userId)?.trackingNos?.[0];
+        assert(controlTrackingNo, "control weaver missing trackingNo");
+        assert.equal((await cloudInvoke<{ trackingNo?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: oidControl })).trackingNo, controlTrackingNo);
 
-      // 3 Ambush cases: refund, freight_jump (Snapshot 2), address_changed (Snapshot 2)
-      await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushRefund, kind: "refund" } });
-      const amb1 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w2.userId });
-      assert(amb1.ok && amb1.json.data?.dispatchedWeavers === 0 && amb1.json.data.blockedExceptions === 1);
+        // 3 Ambush cases: refund, freight_jump (Snapshot 2), address_changed (Snapshot 2)
+        await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushRefund, kind: "refund" } });
+        const amb1 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w2.userId });
+        assert(amb1.ok && amb1.json.data?.dispatchedWeavers === 0 && amb1.json.data.blockedExceptions === 1, `A2 amb1 failed: ${fmtResp(amb1)}`);
 
-      const auditBeforeFreight = (await chaosState()).auditLog.length;
-      await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushFreight, kind: "freight_jump", freightFen: 850, onSecondCallOnly: true } });
-      const amb2 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w3.userId });
-      assert(amb2.ok && amb2.json.data?.dispatchedWeavers === 0 && amb2.json.data.blockedExceptions === 1);
-      const freightHits = (await chaosState()).auditLog.slice(auditBeforeFreight).filter((e) => e.pathname === "/api/order/get_online_send_express_info");
-      assert(freightHits.length >= 2 && !freightHits[0]?.note?.includes("freight_jump") && freightHits.slice(1).some((e) => e.note?.includes("freight_jump=850")));
+        const auditBeforeFreight = (await chaosState()).auditLog.length;
+        await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushFreight, kind: "freight_jump", freightFen: 850, onSecondCallOnly: true } });
+        const amb2 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w3.userId });
+        assert(amb2.ok && amb2.json.data?.dispatchedWeavers === 0 && amb2.json.data.blockedExceptions === 1, `A2 amb2 failed: ${fmtResp(amb2)}`);
+        const freightHits = (await chaosState()).auditLog.slice(auditBeforeFreight).filter((e) => e.pathname === "/api/order/get_online_send_express_info");
+        assert(freightHits.length >= 2 && !freightHits[0]?.note?.includes("freight_jump") && freightHits.slice(1).some((e) => e.note?.includes("freight_jump=850")));
 
-      const auditBeforeAddr = (await chaosState()).auditLog.length;
-      await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushXinjiang, kind: "address_changed" } });
-      const amb3 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w4.userId });
-      assert(amb3.ok && amb3.json.data?.dispatchedWeavers === 0 && amb3.json.data.blockedExceptions === 1);
-      assert((await chaosState()).auditLog.slice(auditBeforeAddr).filter((e) => e.pathname === "/api/order/searchlist" && e.query.includes(oidAmbushXinjiang!)).length >= 2);
-      assert.equal((await chaosState()).submittedOnlinePosts.length, 1);
+        const auditBeforeAddr = (await chaosState()).auditLog.length;
+        await chaosConfig({ snapshot2Ambush: { orderId: oidAmbushXinjiang, kind: "address_changed" } });
+        const amb3 = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w4.userId });
+        assert(amb3.ok && amb3.json.data?.dispatchedWeavers === 0 && amb3.json.data.blockedExceptions === 1, `A2 amb3 failed: ${fmtResp(amb3)}`);
+        assert((await chaosState()).auditLog.slice(auditBeforeAddr).filter((e) => e.pathname === "/api/order/searchlist" && e.query.includes(oidAmbushXinjiang!)).length >= 2);
+        assert.equal((await chaosState()).submittedOnlinePosts.length, 1);
 
-      await chaosConfig({ snapshot2Ambush: null });
-      await cleanupCloudOrders([oidAmbushRefund!, oidAmbushFreight!, oidAmbushXinjiang!], "A2 ambush cleanup");
+        await chaosConfig({ snapshot2Ambush: null });
+        await cleanupCloudOrders([oidAmbushRefund!, oidAmbushFreight!, oidAmbushXinjiang!], "A2 ambush cleanup");
 
-      await mkReady(w5, oidDryRun!);
-      await wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: false });
-      const assistRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "assist_fill", singleWeaverId: w5.userId });
-      assert(assistRes.ok && assistRes.json.data?.dispatchedWeavers === 0);
-      assert.equal(assistRes.json.data.details?.find((d) => d.weaverId === w5.userId)?.outcome, "assist_filled");
+        await mkReady(w5, oidDryRun!);
+        await wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: false });
+        const assistRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "assist_fill", singleWeaverId: w5.userId });
+        assert(assistRes.ok && assistRes.json.data?.dispatchedWeavers === 0, `A2 assistRes failed: ${fmtResp(assistRes)}`);
+        assert.equal(assistRes.json.data.details?.find((d) => d.weaverId === w5.userId)?.outcome, "assist_filled");
 
-      const sc = await wsApi<{ dryRunReadback?: { allGatesGreen: boolean; submitted: boolean; resetDone: boolean; selectedCarrierText: string; estimatedFreightFen: number | null } }>("POST", "/api/workstation/self-check", { mode: "full", force: true });
-      const drill = sc.json.data?.dryRunReadback;
-      assert(drill && drill.allGatesGreen && !drill.submitted && drill.resetDone);
-      assert.equal((await chaosState()).submittedOnlinePosts.length, 1);
+        const sc = await wsApi<{ dryRunReadback?: { allGatesGreen: boolean; submitted: boolean; resetDone: boolean; selectedCarrierText: string; estimatedFreightFen: number | null } }>("POST", "/api/workstation/self-check", { mode: "full", force: true });
+        const drill = sc.json.data?.dryRunReadback;
+        assert(drill && drill.allGatesGreen && !drill.submitted && drill.resetDone);
+        assert.equal((await chaosState()).submittedOnlinePosts.length, 1);
 
-      await wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: true });
-      await cleanupCloudOrders([oidDryRun!], "A2 dry-run cleanup");
-      return { controlTrackingNo, blockedAmbushCount: 3, submittedOnlinePosts: 1, dryRunCarrier: drill.selectedCarrierText, dryRunFreightFen: drill.estimatedFreightFen, dryRunResetDone: drill.resetDone };
+        return { controlTrackingNo, blockedAmbushCount: 3, submittedOnlinePosts: 1, dryRunCarrier: drill.selectedCarrierText, dryRunFreightFen: drill.estimatedFreightFen, dryRunResetDone: drill.resetDone };
+      } finally {
+        await chaosConfig({ snapshot2Ambush: null }).catch(() => {});
+        await wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: true }).catch(() => {});
+        await cleanupCloudOrders([oidAmbushRefund!, oidAmbushFreight!, oidAmbushXinjiang!, oidDryRun!], "A2 cleanup").catch(() => {});
+      }
     });
 
     // A3: Real SIGKILL (kill -9) Mid-Dispatch Crash & WAL Recovery
@@ -218,6 +226,7 @@ async function main(): Promise<void> {
       let sigkillSent = false;
       let killDone: Promise<void> | null = null;
       assert(stack.cloudProxy, "cloudProxy missing");
+      const importHitsBefore = stack.cloudProxy.getActionHitCount("admin.importDouyinLogistics");
       stack.cloudProxy.armIntercept({
         action: "admin.importDouyinLogistics",
         onHit: () => {
@@ -229,9 +238,21 @@ async function main(): Promise<void> {
         },
       });
       let dispatchErrored = false;
-      try { await wsApi("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w1.userId }); } catch { dispatchErrored = true; }
+      let dispRes: unknown = null;
+      try {
+        const r = await wsApi("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w1.userId });
+        dispRes = { status: r.status, ok: r.ok, data: r.json.data, message: r.json.message, raw: r.rawText?.slice(0, 800) };
+      } catch (err) {
+        dispatchErrored = true;
+        dispRes = { thrown: err instanceof Error ? err.message : String(err) };
+      }
       stack.cloudProxy.disarm();
-      assert(sigkillSent && dispatchErrored);
+      const importHitsAfter = stack.cloudProxy.getActionHitCount("admin.importDouyinLogistics");
+      const postsAfterCrashAttempt = (await chaosState()).submittedOnlinePosts.length;
+      assert(
+        sigkillSent && dispatchErrored,
+        `A3 sigkill assertion failed: ${JSON.stringify({ sigkillSent, dispatchErrored, importHitsBefore, importHitsAfter, submittedOnlinePosts: postsAfterCrashAttempt, dispRes })}`,
+      );
       if (killDone) await killDone;
 
       const postCrashTwin = await chaosState();
@@ -261,34 +282,46 @@ async function main(): Promise<void> {
       await chaosReset();
       await chaosSeed({ products: baseProducts, addresses: baseAddresses, orders: [sasaOrder(makeOrderId(4, 1))], aftersales: [], parcels: [], shippingBills: [] });
       assert((await wsApi("POST", "/api/workstation/delta-probe")).json.ok);
+      await sleep(11_000);
       const pageGotoBefore = (await chaosState()).pageGotoCount;
       await chaosConfig({ captchaOnPath: "/api/order/searchlist", captchaSolved: false });
 
-      const tCap = performance.now();
-      const cap1 = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
-      const capElapsedMs = Math.round(performance.now() - tCap);
-      assert((!cap1.ok || !cap1.json.ok) && /CAPTCHA_REQUIRED|安全验证|滑块/i.test(cap1.json.message ?? cap1.rawText));
-      assert(capElapsedMs < 10_000);
-      assert.equal((await wsStatus()).riskPaused?.kind, "captcha");
+      try {
+        const auditBeforeCap = (await chaosState()).auditLog.length;
+        const tCap = performance.now();
+        const cap1 = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
+        const capElapsedMs = Math.round(performance.now() - tCap);
+        assert((!cap1.ok || !cap1.json.ok) && /CAPTCHA_REQUIRED|安全验证|滑块/i.test(cap1.json.message ?? cap1.rawText));
+        if (!(capElapsedMs < 10_000)) {
+          const newAudit = (await chaosState()).auditLog.slice(auditBeforeCap).map((e) => ({ pathname: e.pathname, note: e.note, ts: e.ts }));
+          const recentLogs = (await wsStatus()).recentLogs.slice(-15);
+          assert.fail(`A4 captcha detection took ${capElapsedMs}ms (>= 10000ms): ${JSON.stringify({ msg: cap1.json.message ?? cap1.rawText?.slice(0, 300), newAudit, recentLogs })}`);
+        }
+        assert.equal((await wsStatus()).riskPaused?.kind, "captcha");
 
-      const st1 = await chaosState();
-      assert.equal(st1.pageGotoCount, pageGotoBefore);
-      assert(st1.captchaTriggeredCount >= 1);
+        const st1 = await chaosState();
+        assert.equal(st1.pageGotoCount, pageGotoBefore);
+        assert(st1.captchaTriggeredCount >= 1);
 
-      const hitsBefore2 = st1.auditLog.filter((e) => e.pathname.includes("/api/order/searchlist")).length;
-      const cap2 = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
-      assert((!cap2.ok || !cap2.json.ok) && /CAPTCHA_REQUIRED|安全验证|滑块/i.test(cap2.json.message ?? cap2.rawText));
-      const st2 = await chaosState();
-      assert.equal(st2.auditLog.filter((e) => e.pathname.includes("/api/order/searchlist")).length, hitsBefore2);
-      assert.equal(st2.pageGotoCount, pageGotoBefore);
+        const hitsBefore2 = st1.auditLog.filter((e) => e.pathname.includes("/api/order/searchlist")).length;
+        const cap2 = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
+        assert((!cap2.ok || !cap2.json.ok) && /CAPTCHA_REQUIRED|安全验证|滑块/i.test(cap2.json.message ?? cap2.rawText));
+        const st2 = await chaosState();
+        assert.equal(st2.auditLog.filter((e) => e.pathname.includes("/api/order/searchlist")).length, hitsBefore2);
+        assert.equal(st2.pageGotoCount, pageGotoBefore);
 
-      await chaosConfig({ captchaOnPath: null, captchaSolved: true });
-      await chaosCaptchaSolve();
-      await sleep(350);
-      assert((await wsApi("POST", "/api/workstation/risk-pause/resume")).json.ok);
-      assert(!(await wsStatus()).riskPaused);
-      assert((await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true })).json.ok);
-      return { sentinelDetectMs: capElapsedMs, pageGotoBefore, pageGotoAfter: st2.pageGotoCount, captchaTriggeredCount: st1.captchaTriggeredCount, searchListHitsBlockedOn2ndCall: 0 };
+        await chaosConfig({ captchaOnPath: null, captchaSolved: true });
+        await chaosCaptchaSolve();
+        await sleep(350);
+        assert((await wsApi("POST", "/api/workstation/risk-pause/resume")).json.ok);
+        assert(!(await wsStatus()).riskPaused);
+        assert((await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true })).json.ok);
+        return { sentinelDetectMs: capElapsedMs, pageGotoBefore, pageGotoAfter: st2.pageGotoCount, captchaTriggeredCount: st1.captchaTriggeredCount, searchListHitsBlockedOn2ndCall: 0 };
+      } finally {
+        await chaosConfig({ captchaOnPath: null, captchaSolved: true }).catch(() => {});
+        await chaosCaptchaSolve().catch(() => {});
+        await wsApi("POST", "/api/workstation/risk-pause/resume").catch(() => {});
+      }
     });
 
     // A5: Direct Cancel Pickup + Direct Stock Async 30001 & 400012 Halt

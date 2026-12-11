@@ -602,7 +602,8 @@ export async function bootstrapTwinStack(opts: TwinStackOptions): Promise<TwinSt
 
     async createReadyToShipPackageForWeaver(allWeavers, params) {
       const skuCode = params.skuCode ?? "TZ-SASA-01";
-      const allLiveIds = ["usr_w_live_01", "usr_w_mp_02", ...allWeavers.map((w) => w.userId)];
+      const simNow = yesterdayDaytimeCstMs();
+      const allLiveIds = ["usr_w_live_01", "usr_e2e_weaver_zj01", "usr_w_mp_02", ...allWeavers.map((w) => w.userId)];
       await Promise.all(allLiveIds.map((uid) => stack.cloudInvoke("admin.manageWeaverStatus", { userId: uid, acceptingOrders: uid === params.targetWeaver.userId })));
       await stack.cloudInvoke("admin.commitDouyinCsv", {
         orderRows: [{
@@ -611,30 +612,30 @@ export async function bootstrapTwinStack(opts: TwinStackOptions): Promise<TwinSt
           maskedName: params.buyerName ?? `买家_${params.externalOrderId.slice(-4)}`,
           maskedPhone: params.buyerPhone ?? `139****${params.externalOrderId.slice(-4)}`,
         }],
-        refundRows: [], confirmZeroRefundsToday: true, doudianShopId: "D1", dispatchableAtMs: Date.now() - 120_000, autoDispatchNow: false,
-      });
-      await stack.cloudDevCron("cron.dispatchTick");
+        refundRows: [], confirmZeroRefundsToday: true, doudianShopId: "D1", dispatchableAtMs: simNow - 120_000, autoDispatchNow: false,
+      }, { nowUtcMs: simNow - 120_000 });
+      await stack.cloudInvoke("cron.dispatchTick", {}, { nowUtcMs: simNow });
       const card = await stack.cloudInvoke<{ found: boolean; packageId?: string; packageStatus?: string; weaverNo?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: params.externalOrderId });
       assert(card.found && card.packageId, `Failed to locate package for ${params.externalOrderId}`);
       assert.equal(card.packageStatus, "offered", `Expected offered for ${card.packageId}, got ${card.packageStatus}`);
       assert.equal(card.weaverNo, params.targetWeaver.weaverNo, `Expected ${params.targetWeaver.weaverNo}, got ${card.weaverNo}`);
       const packageId = card.packageId;
-      const offerRes = await stack.cloudInvoke<{ status: string }>("weaver.respondOffer", { packageId, decision: "accept" }, { app: "mp-weaver", openid: params.targetWeaver.openid });
+      const offerRes = await stack.cloudInvoke<{ status: string }>("weaver.respondOffer", { packageId, decision: "accept" }, { app: "mp-weaver", openid: params.targetWeaver.openid, nowUtcMs: simNow + 60_000 });
       if (offerRes.status === "making" || !offerRes.status) {
         const sub = await stack.cloudInvoke<{ reviewId?: string; nextStatus?: string }>("weaver.submitFinishedWork", {
           packageId,
           photoSlots: { frontOnScaleCard: "cloud://local/front-ok.png", sidePlumpness: "cloud://local/side-ok.png" },
           imageHashes: [`hash_f_${params.externalOrderId}`, `hash_s_${params.externalOrderId}`],
-        }, { app: "mp-weaver", openid: params.targetWeaver.openid });
+        }, { app: "mp-weaver", openid: params.targetWeaver.openid, nowUtcMs: simNow + 120_000 });
         if (sub.nextStatus === "photo_review" && sub.reviewId) {
-          await stack.cloudInvoke("admin.arbitratePhotoReview", { reviewId: sub.reviewId, approve: true });
+          await stack.cloudInvoke("admin.arbitratePhotoReview", { reviewId: sub.reviewId, approve: true }, { nowUtcMs: simNow + 180_000 });
         }
       }
       const bagCode = params.targetWeaver.bagCodes.shift();
       assert(bagCode, `No unused bag sticker remaining for ${params.targetWeaver.weaverNo}`);
       const sealRes = await stack.cloudInvoke<{ status: string }>("weaver.sealAndSubmit", {
         packageId, bagStickerCode: bagCode, sealedPhotoFileId: "cloud://local/front-ok.png",
-      }, { app: "mp-weaver", openid: params.targetWeaver.openid, nowUtcMs: yesterdayDaytimeCstMs() });
+      }, { app: "mp-weaver", openid: params.targetWeaver.openid, nowUtcMs: simNow + 240_000 });
       assert.equal(sealRes.status, "ready_to_ship", `Expected ready_to_ship, got ${sealRes.status}`);
       await Promise.all(allWeavers.map((w) => stack.cloudInvoke("admin.manageWeaverStatus", { userId: w.userId, acceptingOrders: true })));
       return { packageId, bagCode };
