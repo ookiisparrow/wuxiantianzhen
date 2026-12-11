@@ -536,6 +536,14 @@ export const routes: RouteMap = {
     }
     return { data: { ...res, ...(dispatchTick ? { autoDispatchedCount: dispatchTick.dispatchedCount } : {}) }, summary: `导入抖店新包裹 ${res.createdPackages}，合并 ${res.mergedOrders}，拦退单 ${res.cancelledPreMake}${dispatchTick ? `，即时派单 ${dispatchTick.dispatchedCount}` : ""}` };
   }),
+  "admin.releaseCoolingPackage": auditedAdmin("releaseCoolingPackage", async ({ ctx, now }, p) => {
+    const packageId = reqStr(p, "packageId");
+    const upd = await ctx.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId, (cur) => cur.status === "waiting", (cur) => ({ ...cur, dispatchableAt: now, updatedAt: now }));
+    if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
+    const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
+    const tick = await dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}), ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}), ...(dispatchWindow ? { dispatchWindow } : {}) });
+    return { data: { packageId, dispatchedCount: tick.dispatchedCount, tick }, targetId: packageId, summary: `放行包裹 ${packageId} 冷静期并立即派单 (${tick.dispatchedCount})` };
+  }),
   "admin.promoteWeaverPool": auditedAdmin("promoteWeaverPool", async ({ ctx, now }, p) => {
     const pool = requireEnum(p.pool, "pool", ["live", "mp"] as const);
     const doc = await catalog.promoteWeaverPoolService(ctx.db, { userId: reqStr(p, "userId"), pool, doudianShopId: optStr(p, "doudianShopId", 32), markSynced: optionalBoolean(p.markSynced, "markSynced"), now });
