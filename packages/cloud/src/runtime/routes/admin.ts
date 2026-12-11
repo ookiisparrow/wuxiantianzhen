@@ -15,6 +15,7 @@ import { sanitizeReviewerForClient, sanitizeUserForClient, timingSafeHexEqual } 
 import { findFirst, findWhereChunked, getManyByIds } from "../../kit/db.ts";
 import { buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers } from "../../kit/doudian.ts";
 import { recruitFunnelId, styleEnrollmentId } from "../../kit/ids.ts";
+import { hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
 import {
   allowEmptyString, optionalBoolean, optionalBoundedInt, optionalEnum, optionalInt, optionalPositiveInt, optionalString, optionalStringArray,
   requireArray, requireBoolean, requireEnum, requireFiniteNumber, requirePlainObject, requireString
@@ -538,8 +539,21 @@ export const routes: RouteMap = {
   }),
   "admin.releaseCoolingPackage": auditedAdmin("releaseCoolingPackage", async ({ ctx, now }, p) => {
     const packageId = reqStr(p, "packageId");
-    const upd = await ctx.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId, (cur) => cur.status === "confirming" || cur.status === "waiting_dispatch", (cur) => ({ ...cur, dispatchableAt: now, updatedAt: now }));
-    if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
+    const existing = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+    if (!existing) throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
+    if (hasActiveAftersaleFreeze(existing)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
+    if (existing.status !== "confirming" && existing.status !== "waiting_dispatch") throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
+    const upd = await ctx.db.atomicUpdate<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES,
+      packageId,
+      (cur) => (cur.status === "confirming" || cur.status === "waiting_dispatch") && !hasActiveAftersaleFreeze(cur),
+      (cur) => ({ ...cur, dispatchableAt: 0, updatedAt: now }),
+    );
+    if (!upd.updated || !upd.doc) {
+      const latest = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+      if (latest && hasActiveAftersaleFreeze(latest)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹 ${packageId} 当前处于售后/退单冻结中，禁止提前放行派单`);
+      throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
+    }
     const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
     const tick = await dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}), ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}), ...(dispatchWindow ? { dispatchWindow } : {}) });
     return { data: { packageId, dispatchedCount: tick.dispatchedCount, tick }, targetId: packageId, summary: `放行包裹 ${packageId} 冷静期并立即派单 (${tick.dispatchedCount})` };

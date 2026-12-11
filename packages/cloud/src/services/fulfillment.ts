@@ -651,8 +651,17 @@ export async function weaverReportCourierNoShow(db: DbAdapter, params: { package
     await ensureIdempotentAlertTicket(db, { _id: `tkt_reship_escalate_${pkg._id}`, userId: params.weaverId, role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, content: `包裹 ${pkg._id}（运单 ${ship.trackingNo ?? "-"}）已自动换过快递仍未上门：${cleanReason}，请运营人工跟进` });
     return { mode: "escalated_to_admin", expectedPickupText: "已通知客服为您加急处理，请留意电话" };
   }
-  const nextEta = "已收到反馈，系统正在自动为您换另一家快递上门";
+  const nextEta = "已通知客服为您加急处理，请留意电话";
   await mustCasPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: cleanReason, expectedPickupText: nextEta }, now, "运单状态已变更，请刷新后重试", (cur) => cur.status === "pickup_scheduled");
+  await ensureIdempotentAlertTicket(db, {
+    _id: `tkt_reship_noshow_${pkg._id}_${ship.autoReshipCount ?? 0}`,
+    userId: params.weaverId,
+    role: "weaver",
+    type: "order_issue",
+    relatedId: pkg._id,
+    nowUtcMs: now,
+    content: `包裹 ${pkg._id}（运单 ${ship.trackingNo ?? "-"}）织女反馈快递员未上门取件：${cleanReason}，请客服立即跟进处理`,
+  });
   return { mode: "auto_reship_queued", expectedPickupText: nextEta };
 }
 export async function weaverResolveEarlyRefundChoice(

@@ -339,7 +339,7 @@ export async function runDailyDueAndStockAlerts(
   taxAlertThresholdFen: Fen; solePropMonthlyCeilingFen: Fen; taxAlertTriggered: boolean; alertNotificationId?: string; taxAlertSmsSent?: boolean;
 }> {
   const [nearDuePkgs, finCfg, dispCfg] = await Promise.all([
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] }, dueAt: { $lte: nowUtcMs + 48 * HOUR_MS } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] }, dueAt: { $lte: nowUtcMs + 48 * HOUR_MS } }),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch"),
   ]);

@@ -9,7 +9,7 @@ import {
 import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { findFirst, findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
-import { externalOrderIndexId, newOrderId, newPackageId, shipmentId } from "../kit/ids.ts";
+import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
   CLEAR_AFTERSALE_PATCH, addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx, cancelPendingDispatchOfferTx, casPatchDoc,
   closeOpenQcReviewsTx, detachOrderFromItems, hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersFulfilledTx,
@@ -17,7 +17,7 @@ import {
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
-import { restockFilteredItemsTx } from "../kit/stockLock.ts";
+import { releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 
 export interface DouyinOrderCsvRow {
@@ -466,16 +466,32 @@ export async function commitDouyinImport(
           : (await casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, splitBasePatch, now, (cur) => cur.status === pkg.status && cur.orderIds.includes(ord._id))).updated;
         if (!updatedSurviving) return { kind: "none" };
         if (breaksSealedBag) await cancelPackageShipmentAndStickerTx(tx, pkg, now);
+        if (isPreMake && pkg.reservedStockDocId) {
+          await releaseReservationsByDocIdsTx(tx, [pkg.reservedStockDocId], (r) => r.orderId === ord._id, now);
+        }
         const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", now });
         await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
         await markPackageOrdersRefundedTx(tx, [ord._id], now);
         if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitPkg, isCoreItem, now);
         return { kind: isPreMake ? "pre" : "post" };
       }
-      const pkgPatch = isPreMake ? { assignedWeaverId: undefined, aftersaleState: "resolved" as const } : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const };
+      const pkgPatch = isPreMake
+        ? { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, aftersaleState: "resolved" as const }
+        : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const };
       if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, isPreMake ? "cancelled_full" : "cancelled_made", pkgPatch, now)).moved) return { kind: "none" };
       if (isPreMake) {
         if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+        if (pkg.reservedStockDocId || pkg.isReadyStockReuse) {
+          const stockDocIds = new Set<string>();
+          if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
+          if (pkg.isReadyStockReuse && pkg.assignedWeaverId) {
+            for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
+          }
+          if (stockDocIds.size > 0) {
+            const orderSet = new Set(pkg.orderIds);
+            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
+          }
+        }
       } else {
         await cancelPackageShipmentAndStickerTx(tx, pkg, now);
         if (pkg.status === "photo_review" && preOpenRevIds.length > 0) await closeOpenQcReviewsTx(tx, preOpenRevIds, { decidedBy: "system_douyin_refund", rejectReason: "抖店退单取消", nowUtcMs: now });

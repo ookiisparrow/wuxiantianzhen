@@ -1,9 +1,10 @@
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, inferRegionFromProvince,
-  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, type DispatchOfferDoc, type OrderPackageDoc,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, inferRegionFromProvince,
+  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, type DispatchOfferDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
 import { assertNotSelfOrder } from "../kit/auth.ts";
+import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver, summarizeWeaverBacklog, toCapacityWeaverInput } from "../kit/capacity.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { isWithinDispatchWindowCst } from "../kit/config.ts";
@@ -23,6 +24,15 @@ class TxAbortSentinel extends Error { constructor() { super("TX_ABORT_SENTINEL")
 interface PreparedWeaver { weaver: UserDoc; provinceNorm: string; grossBudgetMp: number; grossBudgetLive: number; certifiedSet?: ReadonlySet<string> }
 interface ScoredCandidate { weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; tierRank: number; isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string }
 const isCasAbort = (err: unknown): boolean => err instanceof TxAbortSentinel || (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT);
+function resolveDispatchWindowStartUtcMs(nowUtcMs: number, startHHMM: string): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(startHHMM.trim());
+  if (!m) return 0;
+  const hh = Number(m[1]), mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return 0;
+  const cst = toCstDate(nowUtcMs);
+  const dayStartUtc = Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) - CST_OFFSET_MS;
+  return dayStartUtc + (hh * 60 + mm) * MINUTE_MS;
+}
 const isStaleOffer = (pkg: OrderPackageDoc | null | undefined, off: DispatchOfferDoc): boolean =>
   !pkg || pkg.status !== "offered" || pkg.assignedWeaverId !== off.weaverId || pkg.attemptCount !== off.attemptNo;
 const sumReservedForPkg = (st: WeaverStockDoc, orderSet: ReadonlySet<string>, pkgId: string): number =>
@@ -71,7 +81,8 @@ export async function dispatchPoolTick(
   const exhausted: OrderPackageDoc[] = [], allDispatchable: OrderPackageDoc[] = [];
   for (const pkg of waiting) if (isDispatchEligiblePkg(pkg)) (pkg.attemptCount - (pkg.lastManualResetAttempt ?? 0) >= maxAttempts ? exhausted : allDispatchable).push(pkg);
   await runBounded(exhausted, BATCH_CONCURRENCY, async (pkg) => {
-    if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", undefined, now)).moved) {
+    const clearStockPatch = pkg.isReadyStockReuse || pkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+    if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", clearStockPatch, now)).moved) {
       movedToManualHold++;
       await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
     }
@@ -92,8 +103,7 @@ export async function dispatchPoolTick(
     findWhereChunked<WeaverStockDoc>(db, COLLECTIONS.WEAVER_STOCK, "skuCode", waitingSkus),
     db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "douyin_online", shippingCostFen: { $gt: 0 } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 500 }),
   ]);
-  if (weavers.length === 0) return { promotedConfirming, dispatchedCount: 0, movedToManualHold };
-  const enrollmentSkus = waitingSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment);
+  const enrollmentSkus = weavers.length > 0 ? waitingSkus.filter((sku) => styleMap.get(sku)?.requiresEnrollment) : [];
   const enrollments = enrollmentSkus.length > 0 ? await findWhereChunked<StyleEnrollmentDoc>(db, COLLECTIONS.STYLE_ENROLLMENTS, "skuCode", enrollmentSkus, { status: "certified" }) : [];
   const { byWeaver: certifiedByWeaver } = indexCertifiedEnrollments(enrollments);
   const { backlogByWeaver, stalledWeavers, pendingOfferCountByWeaver } = summarizeWeaverBacklog(activePkgs.filter((p) => p.status === "offered" || p.status === "making" || p.status === "photo_review"));
@@ -159,7 +169,12 @@ export async function dispatchPoolTick(
     chosen: { weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string };
     nextAttempt: number; offerDoc: DispatchOfferDoc; reviewMode: OrderPackageDoc["reviewMode"];
   }
+  const maxZeroBacklogMp = allPrepared.length > 0 ? Math.max(...allPrepared.map((c) => c.grossBudgetMp)) : null;
+  const maxZeroBacklogLive = livePrepared.length > 0 ? Math.max(...livePrepared.map((c) => c.grossBudgetLive)) : null;
+  const windowStartMs = params.dispatchWindow ? resolveDispatchWindowStartUtcMs(now, params.dispatchWindow.start) : 0;
   const plannedDispatches: PlannedDispatch[] = [];
+  const holdPlans: Array<{ pkg: OrderPackageDoc; reason: string }> = [];
+  const waitAlertPlans: Array<{ pkg: OrderPackageDoc; reason: string }> = [];
   for (const pkg of allDispatchable) {
     if (plannedDispatches.length >= maxWaiting) break;
     const resetBaseline = pkg.lastManualResetAttempt ?? 0, isMp = pkg.channel === "mp_wechat";
@@ -207,7 +222,25 @@ export async function dispatchPoolTick(
         chosen = { weaver: w, tier, tierRank, isStockReuse: holdsReadyStock, usesPaidReservation, stockDocId, freightTieBreak };
       }
     }
-    if (!chosen) continue;
+    if (!chosen) {
+      const maxZeroBacklog = isMp ? maxZeroBacklogMp : maxZeroBacklogLive;
+      const exceedsPoolMax = maxZeroBacklog !== null && pkg.totalMin > maxZeroBacklog;
+      if (exceedsPoolMax) {
+        holdPlans.push({ pkg, reason: `工时 ${pkg.totalMin} 分钟超出当前池内织女最高预算 ${maxZeroBacklog} 分钟` });
+        continue;
+      }
+      const rawWaitAnchor = pkg.dispatchableAt > 0 ? pkg.dispatchableAt : pkg.updatedAt;
+      const waitAnchorMs = windowStartMs > 0 ? Math.max(rawWaitAnchor, windowStartMs) : rawWaitAnchor;
+      const waitedOverTwoHours = now - waitAnchorMs >= 2 * HOUR_MS;
+      const nearShipDeadline = pkg.promisedShipDeadlineAt !== undefined && pkg.promisedShipDeadlineAt - now < 24 * HOUR_MS;
+      if (waitedOverTwoHours || nearShipDeadline) {
+        const reasons: string[] = [];
+        if (waitedOverTwoHours) reasons.push("待派单滞留已满 2 小时");
+        if (nearShipDeadline) reasons.push("距承诺发货截止不足 24 小时");
+        waitAlertPlans.push({ pkg, reason: reasons.join("；") });
+      }
+      continue;
+    }
     assertNotSelfOrder(pkg.buyerUserId, chosen.weaver._id);
     const nextAttempt = pkg.attemptCount + 1;
     const offerDoc: DispatchOfferDoc = {
@@ -248,6 +281,30 @@ export async function dispatchPoolTick(
       }
     }
   });
+  await runBounded(holdPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
+    let moved = false;
+    try {
+      moved = await db.transaction(async (tx) => {
+        const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+        if (!freshPkg || freshPkg.status !== "waiting_dispatch" || hasActiveAftersaleFreeze(freshPkg)) return false;
+        const clearStockPatch = freshPkg.isReadyStockReuse || freshPkg.reservedStockDocId ? { isReadyStockReuse: false, reservedStockDocId: undefined } : undefined;
+        return (await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", clearStockPatch, now)).moved;
+      });
+    } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
+    if (!moved) return;
+    movedToManualHold++;
+    await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now });
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_dispatch_hold_${pkg._id}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now,
+      content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/")}）无法自动匹配织女已转人工挂起：${reason}，请运营人工拆单或改派`,
+    });
+  });
+  await runBounded(waitAlertPlans, BATCH_CONCURRENCY, async ({ pkg, reason }) => {
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_dispatch_wait_${pkg._id}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now,
+      content: `包裹 ${pkg._id}（订单 ${pkg.externalOrderIds.join("/") || pkg.orderIds.join("/")}）待派预警：${reason}，系统仍保留在待派池自动重试派单`,
+    });
+  });
   return { promotedConfirming, dispatchedCount, movedToManualHold };
 }
 export async function respondDispatchOffer(
@@ -262,6 +319,7 @@ export async function respondDispatchOffer(
   if (params.action === "reject") {
     return db.transaction(async (tx) => ({ status: (await revertOfferedPackageToWaiting(tx, offer, pkg, "rejected", now, "包裹状态已变化，无法拒单"))!.status }));
   }
+  if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可接单");
   const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, params.weaverId);
   if (!weaver || weaver.funnelStage !== "approved") throw new AppError(ERROR_CODES.FORBIDDEN, "当前织女账号未处于正式接单状态，无法接单");
   if (weaver.exitStatus === "exiting" || weaver.exitStatus === "exited") throw new AppError(ERROR_CODES.FORBIDDEN, "退出中或已退出账号无法接单");
@@ -270,18 +328,23 @@ export async function respondDispatchOffer(
   }
   const nextSeq = pkg.isReadyStockReuse ? 1 : (await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: params.weaverId, status: "making" })).reduce((m, p) => Math.max(m, p.queueSeq ?? 0), 0) + 1;
   const result = await db.transaction(async (tx) => {
-    if (pkg.isReadyStockReuse) {
-      const only = pkg.itemsSnapshot[0];
-      const stockRes = only ? await consumeReadyStockForAcceptedOffer(tx, { weaverId: params.weaverId, skuCode: only.skuCode, qty: only.qty, orderIds: pkg.orderIds, packageId: pkg._id, nowUtcMs: now }) : { consumed: false };
+    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+    if (!freshPkg || freshPkg.status !== "offered" || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.attemptCount !== pkg.attemptCount) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变化（可能已被买家取消），无法接单");
+    }
+    if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可接单");
+    if (freshPkg.isReadyStockReuse) {
+      const only = freshPkg.itemsSnapshot[0];
+      const stockRes = only ? await consumeReadyStockForAcceptedOffer(tx, { weaverId: params.weaverId, skuCode: only.skuCode, qty: only.qty, orderIds: freshPkg.orderIds, packageId: freshPkg._id, nowUtcMs: now }) : { consumed: false };
       if (!stockRes.consumed) {
-        await revertOfferedPackageToWaiting(tx, offer, pkg, "cancelled", now, "包裹状态已变化（可能已被买家取消），无法接单");
+        await revertOfferedPackageToWaiting(tx, offer, freshPkg, "cancelled", now, "包裹状态已变化（可能已被买家取消），无法接单");
         return { status: "waiting_dispatch" as OrderPackageDoc["status"] };
       }
     }
     await mustTransitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, offer, "accepted", { respondedAt: now, yarnAvailabilityConfirmed: true }, now, "派单邀约已被处理或取消");
-    const pkgTr = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, pkg.isReadyStockReuse ? "awaiting_seal" : "making", pkg.isReadyStockReuse ? { acceptedAt: now, lastProgressAt: now } : { queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }, now, "包裹状态已变化（可能已被买家取消），无法接单");
+    const pkgTr = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, freshPkg.isReadyStockReuse ? "awaiting_seal" : "making", freshPkg.isReadyStockReuse ? { acceptedAt: now, lastProgressAt: now } : { queueSeq: nextSeq, acceptedAt: now, lastProgressAt: now }, now, "包裹状态已变化（可能已被买家取消），无法接单");
     await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, consecutiveTimeouts: 0, updatedAt: now }));
-    return pkg.isReadyStockReuse ? { status: pkgTr.status } : { status: pkgTr.status, queueSeq: nextSeq };
+    return freshPkg.isReadyStockReuse ? { status: pkgTr.status } : { status: pkgTr.status, queueSeq: nextSeq };
   });
   if (result.status === "making") {
     await compactWeaverQueue(db, params.weaverId, now);
@@ -339,14 +402,15 @@ export async function releaseMakingOrderVoluntarily(
 }
 export async function sweepOffersAndStalledPackages(
   db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { stallPingHours?: number; stallReclaimHours?: number },
-): Promise<{ timedOutOffers: number; promptedStalls: number; reclaimedStalls: number }> {
+): Promise<{ timedOutOffers: number; promptedStalls: number; reclaimedStalls: number; awaitingSealAlerts: number }> {
   const stallPingHours = typeof opts?.stallPingHours === "number" && Number.isSafeInteger(opts.stallPingHours) && opts.stallPingHours >= 1 ? opts.stallPingHours : 24;
   const stallReclaimHours = typeof opts?.stallReclaimHours === "number" && Number.isSafeInteger(opts.stallReclaimHours) && opts.stallReclaimHours >= 1 ? opts.stallReclaimHours : 6;
-  let timedOutOffers = 0, promptedStalls = 0, reclaimedStalls = 0;
-  const [expiredOffers, headMaking, allMaking] = await Promise.all([
+  let timedOutOffers = 0, promptedStalls = 0, reclaimedStalls = 0, awaitingSealAlerts = 0;
+  const [expiredOffers, headMaking, allMaking, awaitingSeal] = await Promise.all([
     db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { status: "pending", expireAt: { $lte: nowUtcMs } }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "making", queueSeq: 1 }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "making" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "awaiting_seal" }),
   ]);
   const makingByWeaver = new Map<string, OrderPackageDoc[]>();
   for (const mp of allMaking) if (mp.assignedWeaverId) pushToMapList(makingByWeaver, mp.assignedWeaverId, mp);
@@ -361,14 +425,16 @@ export async function sweepOffersAndStalledPackages(
           const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
           if (isStaleOffer(curPkg, off)) { await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); return false; }
           if (!(await revertOfferedPackageToWaiting(tx, off, curPkg!, "timeout", nowUtcMs))) return false;
-          await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
-            const nextTo = u.consecutiveTimeouts + 1;
-            if (nextTo >= 3) {
-              const suspendUntil = nowUtcMs + 7 * DAY_MS;
-              return { ...u, consecutiveTimeouts: 0, pauseUntil: Math.max(u.pauseUntil ?? 0, suspendUntil), penaltyPauseUntil: Math.max(u.penaltyPauseUntil ?? 0, suspendUntil), updatedAt: nowUtcMs };
-            }
-            return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
-          });
+          if (!hasActiveAftersaleFreeze(curPkg!)) {
+            await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
+              const nextTo = u.consecutiveTimeouts + 1;
+              if (nextTo >= 3) {
+                const suspendUntil = nowUtcMs + 7 * DAY_MS;
+                return { ...u, consecutiveTimeouts: 0, pauseUntil: Math.max(u.pauseUntil ?? 0, suspendUntil), penaltyPauseUntil: Math.max(u.penaltyPauseUntil ?? 0, suspendUntil), updatedAt: nowUtcMs };
+              }
+              return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
+            });
+          }
           return true;
         });
         if (timedOut) timedOutOffers++;
@@ -376,9 +442,10 @@ export async function sweepOffersAndStalledPackages(
     }
   }
   await runBounded(headMaking, BATCH_CONCURRENCY, async (pkg) => {
+    if (hasActiveAftersaleFreeze(pkg) && !pkg.earlyRefundPendingAt) return;
     const lastActive = pkg.lastProgressAt ?? pkg.acceptedAt ?? pkg.updatedAt;
     if (!pkg.stallPromptedAt && nowUtcMs - lastActive >= stallPingHours * HOUR_MS) {
-      if ((await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && !cur.stallPromptedAt && cur.version === pkg.version, (cur) => ({ ...cur, stallPromptedAt: nowUtcMs, version: cur.version + 1, updatedAt: nowUtcMs }))).updated) promptedStalls++;
+      if ((await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && !cur.stallPromptedAt && cur.version === pkg.version && (!hasActiveAftersaleFreeze(cur) || Boolean(cur.earlyRefundPendingAt)), (cur) => ({ ...cur, stallPromptedAt: nowUtcMs, version: cur.version + 1, updatedAt: nowUtcMs }))).updated) promptedStalls++;
     } else if (pkg.stallPromptedAt && nowUtcMs >= addAwakeHoursCst(pkg.stallPromptedAt, stallReclaimHours)) {
       const weaverId = pkg.assignedWeaverId;
       const patch = pkg.earlyRefundPendingAt ? { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const } : RECLAIM_MAKING_PATCH;
@@ -388,5 +455,15 @@ export async function sweepOffersAndStalledPackages(
       }
     }
   });
-  return { timedOutOffers, promptedStalls, reclaimedStalls };
+  await runBounded(awaitingSeal, BATCH_CONCURRENCY, async (pkg) => {
+    if (hasActiveAftersaleFreeze(pkg)) return;
+    const awaitingSince = pkg.lastProgressAt ?? pkg.updatedAt ?? pkg.acceptedAt;
+    if (nowUtcMs - awaitingSince >= stallPingHours * HOUR_MS) {
+      if (await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_awaiting_seal_stall_${pkg._id}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs,
+        content: `包裹 ${pkg._id} 待封袋发件已滞留超过 ${stallPingHours} 小时，请客服提醒织女（${pkg.assignedWeaverId ?? "未知"}）尽快装袋封签`,
+      })) awaitingSealAlerts++;
+    }
+  });
+  return { timedOutOffers, promptedStalls, reclaimedStalls, awaitingSealAlerts };
 }
