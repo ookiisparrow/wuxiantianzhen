@@ -266,11 +266,36 @@ function sanitizeSessionId(raw: string): string {
   return /^[a-z0-9]/.test(clean) ? clean : `wxtz-${clean || "session"}`;
 }
 
+export interface EgoScriptClockOptions {
+  now?: () => number;
+  tickMs?: number;
+  sleepJumpThresholdMs?: number;
+  postWakeGraceMs?: number;
+  wakeRetryDelayMs?: number;
+}
+
+class SystemSleepInterruptError extends Error {
+  constructor(timeoutMs: number) {
+    super(`SYSTEM_SLEEP_INTERRUPTED: 系统休眠唤醒中断，ego-browser 脚本未完成 (${timeoutMs}ms)`);
+    this.name = "SystemSleepInterruptError";
+  }
+}
+
 function runEgoNodeScript<T>(
   buildScript: (outFile: string) => string,
-  opts: { egoBin: string; timeoutMs?: number; sessionId?: string; beforeInvoke?: () => Promise<void> },
+  opts: {
+    egoBin: string; timeoutMs?: number; sessionId?: string; beforeInvoke?: () => Promise<void>;
+    retryOnSleep?: boolean; clock?: EgoScriptClockOptions;
+  },
 ): Promise<T> {
   const timeoutMs = Math.max(1000, Math.min(600_000, opts.timeoutMs ?? 90_000));
+  const nowFn = opts.clock?.now ?? Date.now;
+  const tickMs = Math.max(20, Math.min(2000, opts.clock?.tickMs ?? 2000));
+  const sleepJumpThresholdMs = Math.max(tickMs * 3, opts.clock?.sleepJumpThresholdMs ?? 15_000);
+  const postWakeGraceMs = Math.max(50, opts.clock?.postWakeGraceMs ?? 15_000);
+  const wakeRetryDelayMs = Math.max(0, opts.clock?.wakeRetryDelayMs ?? 2000);
+  const totalBudgetMs = timeoutMs + 5000;
+
   const invoke = (useSession: boolean): { promise: Promise<T>; waitForExit: Promise<void> } => {
     const outFile = path.join(os.tmpdir(), `wxtz-ego-res-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`);
     const script = `;{\n${buildScript(outFile)}\n}\n`;
@@ -284,23 +309,46 @@ function runEgoNodeScript<T>(
       const child = spawn(opts.egoBin, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env });
       let stdout = "", stderr = "", settled = false;
       let killTimer: ReturnType<typeof setTimeout> | null = null, graceTimer: ReturnType<typeof setTimeout> | null = null;
+      let lastTickAt = nowFn(), awakeElapsedMs = 0, sleepDetected = false, postWakeAwakeMs = 0;
+
       const clearTimers = () => {
-        clearTimeout(timer);
+        clearInterval(heartbeat);
         if (killTimer) { clearTimeout(killTimer); killTimer = null; }
         if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
       };
       const cleanup = () => { try { fs.rmSync(outFile, { force: true }); } catch {} };
-      const timer = setTimeout(() => {
+      const abortChild = (err: Error) => {
         if (settled) return;
         settled = true;
+        clearTimers();
         try { child.kill("SIGTERM"); } catch {}
         killTimer = setTimeout(() => { killTimer = null; if (child.exitCode === null && child.signalCode === null) try { child.kill("SIGKILL"); } catch {} }, 1500);
         killTimer.unref?.();
         graceTimer = setTimeout(() => { graceTimer = null; markExited(); }, 2000);
         graceTimer.unref?.();
         cleanup();
-        reject(new Error(`ego-browser 脚本执行超时 (${timeoutMs}ms)`));
-      }, timeoutMs + 5000);
+        reject(err);
+      };
+
+      const heartbeat = setInterval(() => {
+        if (settled) return;
+        const now = nowFn();
+        const dt = Math.max(0, now - lastTickAt);
+        lastTickAt = now;
+        if (dt > sleepJumpThresholdMs) {
+          sleepDetected = true;
+          awakeElapsedMs += tickMs;
+        } else {
+          awakeElapsedMs += dt;
+          if (sleepDetected) postWakeAwakeMs += dt;
+        }
+        if (sleepDetected && postWakeAwakeMs >= postWakeGraceMs) {
+          abortChild(new SystemSleepInterruptError(timeoutMs));
+        } else if (awakeElapsedMs >= totalBudgetMs) {
+          abortChild(sleepDetected ? new SystemSleepInterruptError(timeoutMs) : new Error(`ego-browser 脚本执行超时 (${timeoutMs}ms)`));
+        }
+      }, tickMs);
+      heartbeat.unref?.();
 
       child.stdout.on("data", (c: Buffer) => { stdout += c.toString("utf8"); });
       child.stderr.on("data", (c: Buffer) => { stderr += c.toString("utf8"); });
@@ -321,6 +369,10 @@ function runEgoNodeScript<T>(
           }
         } catch (e) { cleanup(); reject(new Error(`ego-browser 返回 JSON 解析失败：${errMsg(e)}`)); return; }
         cleanup();
+        if (sleepDetected || Math.max(0, nowFn() - lastTickAt) > sleepJumpThresholdMs) {
+          reject(new SystemSleepInterruptError(timeoutMs));
+          return;
+        }
         reject(new Error(`ego-browser 退出码 ${code ?? -1}：${(stderr || stdout).trim().slice(0, 400)}`));
       });
       child.stdin?.on("error", () => {});
@@ -329,18 +381,43 @@ function runEgoNodeScript<T>(
     return { promise, waitForExit };
   };
 
-  if (!opts.sessionId) return Promise.resolve().then(() => opts.beforeInvoke?.()).then(() => invoke(false).promise);
+  const executeWithSessionFallback = async (
+    useSession: boolean,
+    setActiveExitWait: (w: Promise<void>) => void,
+  ): Promise<T> => {
+    const first = invoke(useSession);
+    setActiveExitWait(first.waitForExit);
+    try {
+      return await first.promise;
+    } catch (err) {
+      if (useSession && /unknown option|--session|unexpected argument/i.test(errMsg(err))) {
+        await first.waitForExit;
+        const fb = invoke(false);
+        setActiveExitWait(fb.waitForExit);
+        return await fb.promise;
+      }
+      if (opts.retryOnSleep && err instanceof SystemSleepInterruptError) {
+        await first.waitForExit;
+        if (wakeRetryDelayMs > 0) await new Promise((r) => setTimeout(r, wakeRetryDelayMs));
+        const retry = invoke(useSession);
+        setActiveExitWait(retry.waitForExit);
+        return await retry.promise;
+      }
+      throw err;
+    }
+  };
+
+  if (!opts.sessionId) {
+    return Promise.resolve()
+      .then(() => opts.beforeInvoke?.())
+      .then(() => executeWithSessionFallback(false, () => {}));
+  }
   const queueKey = opts.sessionId;
   const prev = egoSessionExecutionQueues.get(queueKey) ?? Promise.resolve();
   let activeExitWait: Promise<void> = Promise.resolve();
   const runSerialized = prev.catch(() => {}).then(async () => {
     await opts.beforeInvoke?.();
-    const first = invoke(true);
-    activeExitWait = first.waitForExit;
-    return first.promise.catch((err) => {
-      if (!/unknown option|--session|unexpected argument/i.test(errMsg(err))) throw err;
-      return first.waitForExit.then(() => { const fb = invoke(false); activeExitWait = fb.waitForExit; return fb.promise; });
-    });
+    return executeWithSessionFallback(true, (w) => { activeExitWait = w; });
   });
   const tail = runSerialized.then(() => activeExitWait, () => activeExitWait);
   egoSessionExecutionQueues.set(queueKey, tail);
@@ -593,6 +670,7 @@ export function createEgoCliTransport(opts: {
   egoBinPath?: string; spaceName?: string; keepSpaceOpen?: boolean; persistentSession?: boolean;
   doudianOrigin?: string; forensics?: RiskForensicsStore; incidentsDir?: string | null;
   getCloudEndpointUrl?: () => string; rateBudget?: Partial<OutboundRateBudgetConfig>;
+  clock?: EgoScriptClockOptions;
 } = {}): EgoBrowserTransport {
   const egoBin = resolveEgoBin(opts.egoBinPath);
   const spaceName = opts.spaceName ?? "wxtz-doudian-workstation";
@@ -637,13 +715,13 @@ export function createEgoCliTransport(opts: {
 
   const runTransportScript = <T>(
     buildScript: (outFile: string) => string,
-    scriptOpts: { timeoutMs?: number; beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void> } = {},
+    scriptOpts: { timeoutMs?: number; retryOnSleep?: boolean; beforeInvoke?: () => Promise<{ tokenTs?: number; heavy?: boolean } | void> } = {},
   ): Promise<T> => {
     let callToken: { tokenTs?: number; heavy?: boolean } | undefined;
     return runEgoNodeScript<T>(
       (outFile) => { const raw = buildScript(outFile); return doudianOrigin === DEFAULT_DOUDIAN_ORIGIN ? raw : raw.replaceAll(DEFAULT_DOUDIAN_ORIGIN, doudianOrigin); },
       {
-        egoBin, timeoutMs: scriptOpts.timeoutMs, sessionId,
+        egoBin, timeoutMs: scriptOpts.timeoutMs, sessionId, retryOnSleep: scriptOpts.retryOnSleep, clock: opts.clock,
         beforeInvoke: async () => {
           const acq = await scriptOpts.beforeInvoke?.();
           callToken = acq && typeof acq === "object" ? acq : undefined;
@@ -673,7 +751,7 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
 
   async function runEgoPage<T extends object>(cfg: {
     timeoutMs: number; ratePath?: string; forensicsSource?: string; captchaExpr?: string;
-    skipFinish?: boolean; customFinishSnippet?: string;
+    retryOnSleep?: boolean; skipFinish?: boolean; customFinishSnippet?: string;
     riskFlags?: (raw: T) => { captchaDetected?: boolean; authRedirected?: boolean };
     buildBody: () => string;
   }): Promise<T> {
@@ -687,7 +765,7 @@ const _out = await (async () => {\n${cfg.buildBody()}\n})();
 ${cfg.captchaExpr !== undefined ? buildForensicsDrainAndScreenshotSnippet(incidentsDir, cfg.captchaExpr) : ""}
 ${cfg.customFinishSnippet ?? (cfg.skipFinish ? "" : `if (_keepPage) { if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME]; await task.finish({ keep: [page.label] }); } else { ${finishSnippet} }`)}
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !== undefined ? "{ ..._out, _forensics: _wxtzForensics }" : "_out"}), "utf8");`,
-      { timeoutMs: cfg.timeoutMs, ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}) },
+      { timeoutMs: cfg.timeoutMs, retryOnSleep: cfg.retryOnSleep, ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}) },
     );
     return cfg.forensicsSource ? ingestTransportForensics(cfg.forensicsSource, raw, cfg.riskFlags?.(raw)) : raw;
   }
@@ -733,6 +811,27 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
     return { recovered: true, stage: "app_restart", detail: "已后台重启 ego lite 浏览器恢复网络进程（保留抖店登录态）" };
   }
 
+  const fetchProductSkuPreview: NonNullable<EgoBrowserTransport["fetchProductSkuPreview"]> = (productId: string) => {
+    const cleanId = String(productId ?? "").trim();
+    if (!cleanId) return Promise.resolve({ ok: false, productId: cleanId, error: "productId 不能为空" });
+    return runEgoPage<{ ok: boolean; productId: string; body?: unknown; authRedirected?: boolean; captchaDetected?: boolean; error?: string }>({
+      timeoutMs: 30_000, ratePath: "/product/tproduct/previewOnline", retryOnSleep: true, forensicsSource: "fetchProductSkuPreview",
+      captchaExpr: "Boolean(_out?.captchaDetected)",
+      riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
+      buildBody: () => `
+${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
+return await page.evaluate(async ({ productId }) => {
+  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
+  const r = await safeFetchJson("/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
+  if (r.captchaDetected || r.authRedirected) return { ok: false, productId, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), error: r.reason || (r.authRedirected ? "抖店登录已失效" : "触发抖店安全验证") };
+  if (!r.ok || !r.body || typeof r.body !== "object") return { ok: false, productId, error: r.reason || "previewOnline 请求失败" };
+  const code = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;
+  if (code !== undefined && code !== null && String(code) !== "0") return { ok: false, productId, body: r.body, error: String(r.body.msg || r.body.message || ("previewOnline 返回错误码 " + code)) };
+  return { ok: true, productId, body: r.body, authRedirected: false, captchaDetected: false };
+}, { productId: ${JSON.stringify(cleanId)} });`,
+    });
+  };
+
   return {
     supportsPipelinedSubmitHook: true,
     recoverBrowserNetwork,
@@ -761,6 +860,7 @@ fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !=
       const runOnce = () => runEgoPage<PassiveCaptureResult>({
         timeoutMs: Math.max(75_000, clampedMaxPages * 5000),
         ratePath: pageUrl,
+        retryOnSleep: true,
         forensicsSource: `capturePassiveJson:${directFetchKind ?? "passive"}`,
         captchaExpr: "Boolean(_out?.captchaDetected)",
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
@@ -965,7 +1065,7 @@ return {
         authRedirected?: boolean; captchaDetected?: boolean;
         bodies?: { tabCnt?: RawFetchResult; afCnt?: RawFetchResult; fastTag?: RawFetchResult; excAggr?: RawFetchResult; afPeek?: RawFetchResult };
       }>({
-        timeoutMs: 25_000, ratePath: "/api/order/tabcnt", forensicsSource: "runDeltaProbe",
+        timeoutMs: 25_000, ratePath: "/api/order/tabcnt", retryOnSleep: true, forensicsSource: "runDeltaProbe",
         captchaExpr: "Boolean(_out?.captchaDetected)",
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
@@ -1012,7 +1112,7 @@ return { ...res, durationMs: Date.now() - startedAt };`,
         goods: PassiveCaptureResult; orders: PassiveCaptureResult; aftersales: PassiveCaptureResult;
         parcels: PassiveCaptureResult; addresses: PassiveCaptureResult; bills: PassiveCaptureResult;
       }>({
-        timeoutMs: 60_000, ratePath: "/api/order/searchlist", forensicsSource: "captureMultiplexedSweep",
+        timeoutMs: 60_000, ratePath: "/api/order/searchlist", retryOnSleep: true, forensicsSource: "captureMultiplexedSweep",
         captchaExpr: "Boolean(_out?.captchaDetected)",
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
@@ -1088,7 +1188,7 @@ return { ...sweep, durationMs: Date.now() - startedAt };`,
         return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: false, stopReason: "completed" };
       }
       return runEgoPage<PassiveCaptureResult>({
-        timeoutMs: 45_000, ratePath: "/after_sale/pc/list", forensicsSource: "queryAftersalesByOrderIds",
+        timeoutMs: 45_000, ratePath: "/after_sale/pc/list", retryOnSleep: true, forensicsSource: "queryAftersalesByOrderIds",
         captchaExpr: "Boolean(_out?.captchaDetected)",
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
@@ -1122,81 +1222,56 @@ return await page.evaluate(async ({ ids, pageUrl }) => {
       });
     },
 
-    async fetchProductSkuPreview(productId: string) {
-      const cleanId = String(productId ?? "").trim();
-      if (!cleanId) return { ok: false, productId: cleanId, error: "productId 不能为空" };
-      return runEgoPage<{ ok: boolean; productId: string; body?: unknown; authRedirected?: boolean; captchaDetected?: boolean; error?: string }>({
-        timeoutMs: 30_000, ratePath: "/product/tproduct/previewOnline", forensicsSource: "fetchProductSkuPreview",
-        captchaExpr: "Boolean(_out?.captchaDetected)",
-        riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
-        buildBody: () => `
-${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
-return await page.evaluate(async ({ productId }) => {
-  ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
-  const r = await safeFetchJson("/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
-  if (r.captchaDetected || r.authRedirected) return { ok: false, productId, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), error: r.reason || (r.authRedirected ? "抖店登录已失效" : "触发抖店安全验证") };
-  if (!r.ok || !r.body || typeof r.body !== "object") return { ok: false, productId, error: r.reason || "previewOnline 请求失败" };
-  const code = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;
-  if (code !== undefined && code !== null && String(code) !== "0") return { ok: false, productId, body: r.body, error: String(r.body.msg || r.body.message || ("previewOnline 返回错误码 " + code)) };
-  return { ok: true, productId, body: r.body, authRedirected: false, captchaDetected: false };
-}, { productId: ${JSON.stringify(cleanId)} });`,
-      });
-    },
+    fetchProductSkuPreview,
 
-    async executeDirectStockUpdate({ productId, skuId, skuCode, specDetailIds, stepStockNum, currentStock, targetStock, reqToken }) {
+    async executeDirectStockUpdate({ productId, skuId, skuCode, currentStock, targetStock, reqToken }) {
       checkWriteAllowed("stock_update");
       const cleanPid = String(productId ?? "").trim(), cleanSkuId = String(skuId ?? "").trim(), cleanCode = String(skuCode ?? "").trim(), cleanTok = String(reqToken ?? "").trim();
-      const safeCur = Math.max(0, Math.floor(currentStock)), safeTarget = Math.max(0, Math.floor(targetStock)), safeStep = Math.max(0, Math.floor(stepStockNum));
-      if (!cleanPid || !cleanSkuId || !cleanTok) return { ok: false, skuCode: cleanCode, ...(cleanPid ? { productId: cleanPid } : {}), previousStock: safeCur, error: "直连改库存缺少 productId / skuId / reqToken" };
+      const safeCur = Math.max(0, Math.floor(currentStock)), safeTarget = Math.max(0, Math.floor(targetStock));
+      if (!cleanPid || !cleanSkuId) return { ok: false, skuCode: cleanCode, ...(cleanPid ? { productId: cleanPid } : {}), previousStock: safeCur, error: "直连改库存缺少 productId / skuId" };
       if (safeTarget === safeCur) return { ok: true, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, readbackStock: safeCur };
-      const parseSpecIds = (raw: string): Array<number | string> => {
-        const s = raw.trim();
-        if (!s) return [];
-        if (s.startsWith("[")) { try { const arr = JSON.parse(s); if (Array.isArray(arr)) return arr; } catch {} }
-        const parts = s.split(/[,\s|]+/).filter(Boolean);
-        return parts.every((x) => /^\d+$/.test(x) && Number.isSafeInteger(Number(x))) ? parts.map(Number) : parts;
-      };
       const payload = {
-        product_id: cleanPid, req_token: cleanTok, stock_incremental: true, channel_type: "10",
-        operation_id: `sku_edit_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-        stock_items: [{
-          sku_id: /^\d+$/.test(cleanSkuId) && Number.isSafeInteger(Number(cleanSkuId)) ? Number(cleanSkuId) : cleanSkuId,
-          sku_type: 0, spec_detail_ids: parseSpecIds(String(specDetailIds ?? "")), stock_num: safeTarget, step_stock_num: safeStep,
-          stock_inc_info: { stock_base_num: safeCur, stock_inc_num: Math.abs(safeTarget - safeCur), operate_type: safeTarget >= safeCur ? 1 : 2 },
-        }],
+        stock_list: [{ sku_id: cleanSkuId, stock_base_num: safeCur, stock_incr_num: safeTarget - safeCur, product_id: cleanPid }],
+        scene: "商品管理页-编辑库存",
+        appid: 1,
       };
-      const raw = await runEgoPage<{ error?: string; readbackBody?: unknown }>({
-        timeoutMs: 65_000, ratePath: "/product/tproduct/updateStock", forensicsSource: "executeDirectStockUpdate",
+      const raw = await runEgoPage<{ error?: string }>({
+        timeoutMs: 65_000, ratePath: "/stock/manage/edit", forensicsSource: "executeDirectStockUpdate",
         captchaExpr: "Boolean(_out?.error && /CAPTCHA|安全验证/.test(String(_out.error)))",
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && /CAPTCHA|安全验证/.test(r.error)), authRedirected: Boolean(r.error && /AUTH_EXPIRED|登录已失效|登录失效/.test(r.error)) }),
         buildBody: () => `
 ${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
-return await page.evaluate(async ({ payload, productId, reqToken }) => {
+return await page.evaluate(async ({ payload, reqToken }) => {
   ${buildInPageRiskFetchSnippet(getSeededInPageRateOpts())}
   const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
-  const updRes = await safeFetchJson("/product/tproduct/updateStock?appid=1&_bid=ffa_goods", { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+  const updRes = await safeFetchJson("/stock/manage/edit", { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json, text/plain, */*" }, body: JSON.stringify(payload) });
   if (updRes.captchaDetected || updRes.authRedirected) return { error: updRes.authRedirected ? "抖店登录已失效，已中止库存写入" : "触发抖店安全验证，已中止库存写入" };
-  if (!updRes.ok || !updRes.body || typeof updRes.body !== "object") return { error: updRes.reason || "updateStock 请求失败" };
+  if (!updRes.ok || !updRes.body || typeof updRes.body !== "object") return { error: updRes.reason || "stock/manage/edit 请求失败" };
   const rawCode = updRes.body.code ?? updRes.body.st ?? updRes.body.err_no ?? updRes.body.errno, codeNum = Number(rawCode ?? 0);
   if (codeNum === 30001) {
+    const pollTok = String(updRes.body?.data?.req_token || reqToken || "").trim();
+    if (!pollTok) return { error: "抖店返回异步任务 30001 但缺少 req_token，无法确认库存生效" };
     let completed = false;
     for (let i = 0; i < 30; i++) {
       await sleepIn(1000);
-      const poll = await safeFetchJson("/product/tproduct/checkReqComplete?req_token=" + encodeURIComponent(reqToken) + "&appid=1&_bid=ffa_goods", { credentials: "include" });
+      const poll = await safeFetchJson("/product/tproduct/checkReqComplete?req_token=" + encodeURIComponent(pollTok) + "&appid=1&_bid=ffa_goods", { credentials: "include" });
       if (poll.captchaDetected || poll.authRedirected) return { error: poll.authRedirected ? "轮询库存任务时登录失效" : "轮询库存任务时触发安全验证" };
       const st = Number(poll.body?.data?.status ?? 0);
       if (st === 2) { completed = true; break; }
       if (st === 3 || st === -1) return { error: String(poll.body?.data?.msg || poll.body?.msg || "抖店异步库存任务执行失败") };
     }
     if (!completed) return { error: "等待 checkReqComplete 超时（30s），未确认库存生效" };
-  } else if (codeNum !== 0) return { error: String(updRes.body.msg || updRes.body.message || ("updateStock 返回错误码 " + rawCode)) };
-  const rb = await safeFetchJson("/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
-  if (rb.captchaDetected || rb.authRedirected) return { error: rb.authRedirected ? "AUTH_EXPIRED: 改后 previewOnline 读回时抖店登录已失效" : "CAPTCHA_REQUIRED: 改后 previewOnline 读回时触发抖店安全验证" };
-  return rb.ok && rb.body && typeof rb.body === "object" ? { readbackBody: rb.body } : { error: rb.reason || "改后 previewOnline 读回校验失败" };
-}, { payload: ${JSON.stringify(payload)}, productId: ${JSON.stringify(cleanPid)}, reqToken: ${JSON.stringify(cleanTok)} });`,
+  } else if (codeNum !== 0) return { error: String(updRes.body.msg || updRes.body.message || ("stock/manage/edit 返回错误码 " + rawCode)) };
+  return {};
+}, { payload: ${JSON.stringify(payload)}, reqToken: ${JSON.stringify(cleanTok)} });`,
       });
       if (raw.error) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: raw.error };
-      const data = isRecord(raw.readbackBody) && isRecord(raw.readbackBody.data) ? raw.readbackBody.data : {};
+      await new Promise((r) => setTimeout(r, 500));
+      const rb = await fetchProductSkuPreview(cleanPid);
+      if (rb.authRedirected) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "AUTH_EXPIRED: 改后 previewOnline 读回时抖店登录已失效" };
+      if (rb.captchaDetected) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "CAPTCHA_REQUIRED: 改后 previewOnline 读回时触发抖店安全验证" };
+      if (!rb.ok || !rb.body) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: rb.error || "改后 previewOnline 读回校验失败" };
+      const data = isRecord(rb.body) && isRecord(rb.body.data) ? rb.body.data : {};
       const specs = Array.isArray(data.spec_prices) ? data.spec_prices.filter(isRecord) : [];
       const hit = specs.find((s) => String(s.id ?? s.sku_id ?? "") === cleanSkuId) ?? specs.find((s) => String(s.code ?? "").trim().toUpperCase() === cleanCode.toUpperCase());
       const readbackStock = hit && Number.isFinite(Number(hit.stock_num)) ? Number(hit.stock_num) : undefined;
@@ -1210,7 +1285,7 @@ return await page.evaluate(async ({ payload, productId, reqToken }) => {
 
     async drainFrontierEvents() {
       return runEgoPage<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }>({
-        timeoutMs: 15_000,
+        timeoutMs: 15_000, retryOnSleep: true,
         buildBody: () => `
 const curHref = await page.evaluate(() => location.href).catch(() => "");
 const out = { installed: false, wsReadyState: null, events: [] };
@@ -1366,7 +1441,7 @@ return {
     async executeStockDrawerUpdate({ skuCode, productId, targetStock, locators }) {
       checkWriteAllowed("stock_update");
       return runEgoPage<StockDrawerExecutionResult>({
-        timeoutMs: 75_000, ratePath: "/product/tproduct/updateStock",
+        timeoutMs: 75_000, ratePath: "/stock/manage/edit",
         buildBody: () => `
 const SKU = ${JSON.stringify(skuCode)}, PROD_ID = ${JSON.stringify(productId ?? "")}, TARGET = ${Math.max(0, Math.floor(targetStock))}, LOC = ${JSON.stringify(locators)};
 await page.cdp("Network.enable"); await page.events();
@@ -2145,8 +2220,8 @@ return { ok: res.ok, readyForSmsInput: res.ok && !INPUT.dryRunCloseModal, readba
     async probeOnlinePostDom({ locators }) {
       const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post";
       return runEgoPage<OnlinePostDomProbeResult>({
-        timeoutMs: 45_000, ratePath: pageUrl,
-        customFinishSnippet: sessionId ? `/* keep session warm */` : `await task.finish({ keep: [] });`,
+        timeoutMs: 45_000, ratePath: pageUrl, retryOnSleep: true,
+        customFinishSnippet: sessionId ? "" : `await task.finish({ keep: [] });`,
         buildBody: () => `
 const LOC = ${JSON.stringify(locators)}, curHref = await page.evaluate(() => location.href).catch(() => "");
 if (!/login|passport|account\\.jinritemai/i.test(curHref)) {

@@ -20,6 +20,7 @@ export interface SyncCursorsState {
 
 export interface PersistedRiskPauseState {
   kind: "captcha" | "auth_expired";
+  source?: "doudian" | "cloud";
   reason: string;
   pausedAt: number;
   exportPageUrl?: string;
@@ -109,9 +110,10 @@ function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
   const reason = typeof raw.reason === "string" ? raw.reason.trim().slice(0, 500) : "";
   const pausedAt = asPosInt(raw.pausedAt);
   if (!reason || pausedAt === undefined) return undefined;
+  const source = raw.source === "cloud" || raw.source === "doudian" ? raw.source : undefined;
   const exportPageUrl = optTrimmed(raw.exportPageUrl, 1024);
   const incidentId = optTrimmed(raw.incidentId, 128);
-  return { kind: raw.kind, reason, pausedAt, ...(exportPageUrl ? { exportPageUrl } : {}), ...(incidentId ? { incidentId } : {}) };
+  return { kind: raw.kind, ...(source ? { source } : {}), reason, pausedAt, ...(exportPageUrl ? { exportPageUrl } : {}), ...(incidentId ? { incidentId } : {}) };
 }
 
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {

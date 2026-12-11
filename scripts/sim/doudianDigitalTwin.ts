@@ -114,7 +114,7 @@ interface ExportTaskRecord {
   taskId: string; reportKind: ReportKind; fileName: string; contentType: string;
   buffer: Buffer; createdAtSec: number; pollCount: number; requiredPolls: number;
 }
-interface PendingAsyncStockTask { reqToken: string; productId: string; items: Array<{ skuId: string; targetStock: number }>; pollCount: number; }
+interface PendingAsyncStockTask { reqToken: string; items: Array<{ productId: string; skuId: string; targetStock: number }>; pollCount: number; }
 
 // RFC 6455 WebSocket Hub (/ws/frontier)
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -310,8 +310,8 @@ function formatCstDateTime(epochSec: number): string {
 }
 
 // Constants, Default Seed & Pure Helpers
-const AUTO_WAF_PREFIXES = ["/api/", "/after_sale/", "/shopuser/", "/product/", "/v1/", "/order/"] as const;
-const HEAVY_GOODS_PATHS = new Set(["/product/tproduct/previewOnline", "/product/tproduct/updateStock", "/product/tproduct/create"]);
+const AUTO_WAF_PREFIXES = ["/api/", "/after_sale/", "/shopuser/", "/product/", "/stock/", "/v1/", "/order/"] as const;
+const HEAVY_GOODS_PATHS = new Set(["/product/tproduct/previewOnline", "/stock/manage/edit", "/product/tproduct/updateStock", "/product/tproduct/create"]);
 const DEFAULT_CARRIER_QUOTES: Readonly<Record<string, CarrierQuoteConfig>> = {
   yunda: { name: "韵达快递", costFen: 350 }, zhongtong: { name: "中通快递", costFen: 380 }, jd: { name: "京东物流", costFen: 800 },
 };
@@ -920,44 +920,54 @@ export async function startDoudianDigitalTwin(opts?: DigitalTwinOptions): Promis
       const pid = (sp.get("product_id") || "").trim(), prod = pid ? products.find((p) => p.product_id === pid) : undefined;
       return prod ? reply({ code: 0, data: { product_id: prod.product_id, req_token: prod.req_token, sku_lock_infos: prod.sku_lock_infos, spec_prices: prod.spec_prices } }, `product_id=${prod.product_id}`) : reply({ code: 10004, msg: "商品不存在", data: null }, "product_not_found");
     }
-    if (method === "POST" && pathname === "/product/tproduct/updateStock") {
+    if (method === "POST" && (pathname === "/stock/manage/edit" || pathname === "/product/tproduct/updateStock")) {
       const body = await getJsonBody();
       if (chaosConfig.stockBehavior === "rate_limit_400012") return reply({ code: 400012, msg: "操作过于频繁，请完成安全验证" }, "stock_rate_limit_400012");
-      const productId = String(body.product_id ?? "").trim(), providedReqToken = typeof body.req_token === "string" ? body.req_token.trim() : "";
-      const prod = products.find((p) => p.product_id === productId);
-      if (!prod) return reply({ code: 10002, msg: "商品不存在" }, "stock_product_not_found");
-      if (providedReqToken && prod.req_token && providedReqToken !== prod.req_token) return reply({ code: 10005, msg: "req_token 已失效，请重新获取 previewOnline" }, "stock_req_token_mismatch");
-      const rawItems = Array.isArray(body.stock_items) ? (body.stock_items as Array<Record<string, unknown>>) : [];
-      if (!rawItems.length) return reply({ code: 10002, msg: "stock_items 不能为空" }, "stock_items_empty");
-      const validated: Array<{ skuId: string; targetStock: number }> = [];
+      const isManageEdit = pathname === "/stock/manage/edit";
+      const rawItems = Array.isArray(isManageEdit ? body.stock_list : body.stock_items) ? ((isManageEdit ? body.stock_list : body.stock_items) as Array<Record<string, unknown>>) : [];
+      if (!rawItems.length) return reply({ code: 10002, msg: `${isManageEdit ? "stock_list" : "stock_items"} 不能为空` }, "stock_items_empty");
+      const fallbackProductId = String(body.product_id ?? "").trim(), providedReqToken = typeof body.req_token === "string" ? body.req_token.trim() : "";
+      const validated: Array<{ productId: string; skuId: string; targetStock: number }> = [];
+      const touchedProds = new Set<TwinProduct>();
       for (const item of rawItems) {
-        const skuId = String(item?.sku_id ?? "").trim(), targetStock = Number(item?.stock_num ?? Number.NaN);
-        if (!skuId || !Number.isFinite(targetStock) || targetStock < 0) return reply({ code: 10002, msg: `无效库存项: ${skuId || "(empty)"}` }, "stock_invalid_item");
+        const itemPid = String((isManageEdit ? item?.product_id : undefined) ?? fallbackProductId).trim();
+        const prod = products.find((p) => p.product_id === itemPid);
+        if (!prod) return reply({ code: 10002, msg: "商品不存在" }, "stock_product_not_found");
+        if (!isManageEdit && providedReqToken && prod.req_token && providedReqToken !== prod.req_token) return reply({ code: 10005, msg: "req_token 已失效，请重新获取 previewOnline" }, "stock_req_token_mismatch");
+        const skuId = String(item?.sku_id ?? "").trim();
         const sku = prod.spec_prices.find((s) => String(s.id) === skuId || String(s.sku_id) === skuId);
         if (!sku) return reply({ code: 10002, msg: `SKU ${skuId} 不存在` }, "stock_sku_not_found");
-        const rawBase = (isObj(item.stock_inc_info) ? item.stock_inc_info : undefined)?.stock_base_num ?? item.stock_base_num;
-        if (rawBase !== undefined && rawBase !== null && rawBase !== "" && (!Number.isFinite(Number(rawBase)) || Number(rawBase) !== sku.stock_num)) {
+        const rawBase = isManageEdit ? item?.stock_base_num : ((isObj(item.stock_inc_info) ? item.stock_inc_info : undefined)?.stock_base_num ?? item.stock_base_num);
+        const hasBase = rawBase !== undefined && rawBase !== null && rawBase !== "";
+        if (hasBase && (!Number.isFinite(Number(rawBase)) || Number(rawBase) !== sku.stock_num)) {
           return reply({ code: 10006, msg: `库存版本冲突 (CAS): sku=${skuId} expected=${Number(rawBase)} actual=${sku.stock_num}` }, `stock_cas_conflict:${skuId}`);
         }
-        validated.push({ skuId, targetStock: Math.floor(targetStock) });
+        const baseNum = hasBase ? Number(rawBase) : sku.stock_num;
+        const targetStock = isManageEdit ? baseNum + Number(item?.stock_incr_num ?? Number.NaN) : Number(item?.stock_num ?? Number.NaN);
+        if (!skuId || !Number.isFinite(targetStock) || targetStock < 0) return reply({ code: 10002, msg: `无效库存项: ${skuId || "(empty)"}` }, "stock_invalid_item");
+        validated.push({ productId: prod.product_id, skuId, targetStock: Math.floor(targetStock) });
+        touchedProds.add(prod);
       }
       const reqToken = providedReqToken || `req_${++stockReqTokenSeq}_${Date.now()}`;
       if (chaosConfig.stockBehavior === "async_30001") {
-        pendingAsyncStock.set(reqToken, { reqToken, productId, items: validated, pollCount: 0 });
+        pendingAsyncStock.set(reqToken, { reqToken, items: validated, pollCount: 0 });
         return reply({ code: 30001, msg: "异步库存任务处理中", data: { req_token: reqToken } }, `stock_async_30001:${reqToken}`);
       }
-      for (const it of validated) applyStockMutation(productId, it.skuId, it.targetStock, reqToken, false);
-      prod.req_token = `twin_req_token_${++stockReqTokenSeq}`;
-      return reply({ code: 0, data: { status: 2 } }, `stock_updated:${validated.map((x) => `${x.skuId}->${x.targetStock}`).join(",")}`);
+      for (const it of validated) applyStockMutation(it.productId, it.skuId, it.targetStock, reqToken, false);
+      for (const prod of touchedProds) prod.req_token = `twin_req_token_${++stockReqTokenSeq}`;
+      return reply({ code: 0, data: isManageEdit ? null : { status: 2 }, msg: "success" }, `stock_updated:${validated.map((x) => `${x.skuId}->${x.targetStock}`).join(",")}`);
     }
     if (method === "GET" && pathname === "/product/tproduct/checkReqComplete") {
       const reqToken = (sp.get("req_token") || "").trim(), pending = pendingAsyncStock.get(reqToken);
       if (!pending) return reqToken && completedAsyncStockTokens.has(reqToken) ? reply({ code: 0, data: { status: 2 } }, "checkReqComplete_already_done") : reply({ code: 10004, msg: "req_token 不存在或已过期", data: null }, "checkReqComplete_unknown_token");
       if (++pending.pollCount < 2) return reply({ code: 0, data: { status: 1 } }, `checkReqComplete_poll_${pending.pollCount}`);
       pendingAsyncStock.delete(reqToken); completedAsyncStockTokens.add(reqToken);
-      for (const it of pending.items) applyStockMutation(pending.productId, it.skuId, it.targetStock, reqToken, true);
-      const prod = products.find((p) => p.product_id === pending.productId);
-      if (prod) prod.req_token = `twin_req_token_${++stockReqTokenSeq}`;
+      const touchedIds = new Set<string>();
+      for (const it of pending.items) { applyStockMutation(it.productId, it.skuId, it.targetStock, reqToken, true); touchedIds.add(it.productId); }
+      for (const pid of touchedIds) {
+        const prod = products.find((p) => p.product_id === pid);
+        if (prod) prod.req_token = `twin_req_token_${++stockReqTokenSeq}`;
+      }
       return reply({ code: 0, data: { status: 2 } }, `checkReqComplete_committed:${pending.items.map((x) => `${x.skuId}->${x.targetStock}`).join(",")}`);
     }
 

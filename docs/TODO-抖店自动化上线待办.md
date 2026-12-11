@@ -19,7 +19,7 @@
   - **改造**：在 `DispatchGroupExecutionResult` 透出 `orderTrackingPairs: Array<{ externalOrderId; trackingNo; carrierCode? }>`，多单织女同步入库并写入 `immediatelyUploadedOrders`，彻底消除波次末尾回补延迟。
 - [ ] **真店「首单灰度」实操核验（来真单当天人工盯跑 1 次）**
   - [ ] 首笔单单 + 首笔多单真单验证 `full_auto` 网页直连发件（`create_online_send_track_nos_and_deliver_goods`）与抖店「已寄件」完全一致。
-  - [ ] 1 个测试款 SKU 验证 `previewOnline + updateStock` 免审改库存真实读回。
+  - [x] 1 个测试款 SKU（`TZ-TEST-01` / `3858465159429357869`）验证 `previewOnline + /stock/manage/edit` 免审改库存 `3 → 2 → 3` 真实读回（2026-12-11 已实测并修正旧 `/product/tproduct/updateStock` 接口与 15s 评估超时问题）。
   - [ ] 1 次真实订单/售后零点击导表下载与热文件夹吞表闭环。
   - [ ] 开启自动巡航观察 1 次真实 `window.frontierInstance.fws` 实时推送在线与唤醒。
 

@@ -42,6 +42,7 @@ export interface WorkstationExceptionCard {
   id: string;
   kind: "auth_expired" | "captcha" | "making_refund_alert" | "dispatch_blocked" | "awaiting_confirm" | "stock_mismatch" | "listing_fallback" | "tax_redline" | "system_error";
   severity: "critical" | "warn"; title: string; detail: string; createdAt: number;
+  sourcePhase?: WorkstationStateSnapshot["phase"];
   externalOrderId?: string; evidenceCopy?: string; fallbackXlsxAction?: "product" | "stock";
 }
 export interface WorkstationLogEntry { ts: number; level: "info" | "ok" | "warn" | "error"; text: string; }
@@ -72,7 +73,7 @@ export interface WorkstationStateSnapshot {
     alertWebhookMasked: string;
   };
   cloudSettings?: CloudWorkstationSettings;
-  riskPaused?: { kind: "captcha" | "auth_expired"; reason: string; pausedAt: number; exportPageUrl?: string; incidentId?: string };
+  riskPaused?: { kind: "captcha" | "auth_expired"; source?: "doudian" | "cloud"; reason: string; pausedAt: number; exportPageUrl?: string; incidentId?: string };
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
   frontierStatus?: { installed: boolean; wsReadyState: number | null; lastEventAt?: number; recentEvents: FrontierPushEvent[] };
   lastHotFolderScan?: CsvHotFolderScanResult; lastSelfCheck?: SelfCheckReport;
@@ -102,16 +103,24 @@ const isNotFoundErr = (err: unknown): boolean =>
   (err !== null && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "NOT_FOUND") ||
   /\[?NOT_FOUND\]?|Unknown cloud action/i.test(errMsg(err));
 
-function classifyRiskOrAuthError(errOrText: unknown): "auth_expired" | "captcha" | null {
+const CLOUD_AUTH_ERROR_RE = /\[(?:FORBIDDEN|UNAUTHORIZED)\].*(?:运营后台|云端后台|管理员|重新登录|登录已过期|登录失效|令牌已过期|登录凭证|凭证(?:签名)?无效)|(?:运营后台|云端后台)(?:登录已过期|登录失效|凭证失效|凭证(?:签名)?无效)|缺少运营后台登录凭证/i;
+
+function classifyRiskOrAuthError(errOrText: unknown): { kind: "auth_expired" | "captcha"; source: "doudian" | "cloud" } | null {
   const msg = errMsg(errOrText);
-  if (isAuthExpiredError(errOrText) || /登录已失效|重新扫码登录/i.test(msg)) return "auth_expired";
-  return CAPTCHA_ERROR_RE.test(msg) ? "captcha" : null;
+  const isCloudScope = Boolean(
+    (errOrText !== null && typeof errOrText === "object" && "authScope" in errOrText && (errOrText as { authScope?: unknown }).authScope === "cloud") ||
+    CLOUD_AUTH_ERROR_RE.test(msg),
+  );
+  if (isAuthExpiredError(errOrText) || /登录已失效|重新扫码登录/i.test(msg) || (isCloudScope && /缺少.*登录凭证|凭证(?:签名)?无效/i.test(msg))) {
+    return { kind: "auth_expired", source: isCloudScope ? "cloud" : "doudian" };
+  }
+  return CAPTCHA_ERROR_RE.test(msg) ? { kind: "captcha", source: "doudian" } : null;
 }
 
 type DailyScheduleSlot = "reconcile" | "morning_dispatch" | "dispatch";
 type DailySchedulePersist = { lastReconcileDateKey?: string; lastMorningDispatchDateKey?: string; lastDispatchDateKey?: string };
 type DailySlotFailureState = { dateKey: string; failures: number; nextRetryAt: number; exhaustedLogged?: boolean };
-type RiskPauseOpts = string | { exportPageUrl?: string; triggerSource?: string; triggerPath?: string; pageUrl?: string; verifyType?: string; screenshotPath?: string };
+type RiskPauseOpts = string | { source?: "doudian" | "cloud"; exportPageUrl?: string; triggerSource?: string; triggerPath?: string; pageUrl?: string; verifyType?: string; screenshotPath?: string };
 
 export interface WorkstationAutopilotEngineOptions {
   adapter: SalesChannelAdapter; egoDriver: DoudianEgoCdpDriver; cloud?: WorkstationCloudClient;
@@ -263,6 +272,10 @@ export class WorkstationAutopilotEngine {
     this.config = { ...this.config, ...nextPatch };
     if (changedKeys.some((k) => SELF_CHECK_RELEVANT_KEYS.has(k))) this.lastSelfCheck = undefined;
     this.opts.onConfigPersist?.(this.getConfig());
+    if (this.riskPaused?.source === "cloud" && !this.riskProbeInFlight && typeof nextPatch.cloudAdminToken === "string" && nextPatch.cloudAdminToken.trim()) {
+      this.log("ok", "已收到新的云端后台登录凭证，自动解除暂停并恢复巡航");
+      this.clearRiskPause("manual_resume");
+    }
     this.restartScheduleIfNeeded();
     if (wasAutopilot && !this.config.autopilotEnabled) {
       void this.sendCloudHeartbeat();
@@ -373,6 +386,20 @@ export class WorkstationAutopilotEngine {
     if (this.running || this.riskProbeInFlight) return { recovered: false, reason: "busy" };
     this.riskProbeInFlight = true;
     try {
+      if (this.riskPaused.source === "cloud") {
+        if (!this.cloud || (!this.config.cloudAdminToken.trim() && !this.config.deviceRefreshToken?.trim())) {
+          return { recovered: false, reason: "cloud_auth_expired" };
+        }
+        try {
+          await this.syncCloudSettings();
+          if (this.riskPaused) this.clearRiskPause("auto_probe");
+          this.log("ok", "检测到云端后台登录已恢复，工作站自动恢复运行");
+          this.emit();
+          return { recovered: true };
+        } catch (err) {
+          return { recovered: false, reason: classifyRiskOrAuthError(err)?.kind === "auth_expired" ? "cloud_auth_expired" : "probe_error" };
+        }
+      }
       const snap = await this.opts.egoDriver.runDeltaProbe();
       if (snap?.ok && !snap.authRedirected && !snap.captchaDetected) {
         this.consecutiveBrowserFailures = 0;
@@ -390,6 +417,7 @@ export class WorkstationAutopilotEngine {
   private scheduleNextRiskRecoveryProbe(): void {
     if (this.riskRecoveryTimer) { clearTimeout(this.riskRecoveryTimer); this.riskRecoveryTimer = undefined; }
     if (!this.riskPaused || !this.config.autopilotEnabled || this.config.autoResumeAfterVerify === false || this.riskRecoveryAutoProbes >= MAX_AUTO_RISK_PROBES) return;
+    if (this.riskPaused.source === "cloud" && !this.config.deviceRefreshToken?.trim()) return;
     const delayMs = RISK_RECOVERY_BACKOFF_MS[Math.min(this.riskRecoveryAutoProbes, RISK_RECOVERY_BACKOFF_MS.length - 1)] ?? 300_000;
     this.riskRecoveryTimer = setTimeout(() => {
       this.riskRecoveryTimer = undefined;
@@ -410,7 +438,7 @@ export class WorkstationAutopilotEngine {
 
   private assertNotRiskPaused(actionLabel: string): void {
     if (!this.riskPaused) return;
-    const label = this.riskPaused.kind === "auth_expired" ? "登录失效" : "安全验证";
+    const label = this.riskPaused.source === "cloud" ? "运营后台登录失效" : this.riskPaused.kind === "auth_expired" ? "登录失效" : "安全验证";
     throw new Error(`RISK_PAUSED: 工作站处于${label}熔断暂停态（${this.riskPaused.reason}），已拦截 ${actionLabel}，请先人工完成验证并解除熔断`);
   }
 
@@ -440,28 +468,31 @@ export class WorkstationAutopilotEngine {
 
   private setRiskPause(kind: "captcha" | "auth_expired", reason: string, optsOrExportUrl?: RiskPauseOpts): void {
     const opts = typeof optsOrExportUrl === "string" ? { exportPageUrl: optsOrExportUrl } : (optsOrExportUrl ?? {});
-    const ctx = this.opts.forensics?.consumeRecentRiskContext(30_000);
-    const incident = this.opts.forensics?.recordIncident({
-      kind, reason, verifyType: opts.verifyType ?? ctx?.verifyType, triggerPhase: this.phase,
-      triggerSource: opts.triggerSource ?? ctx?.triggerSource, triggerPath: opts.triggerPath ?? ctx?.triggerPath,
-      pageUrl: opts.pageUrl ?? ctx?.pageUrl ?? opts.exportPageUrl, screenshotPath: opts.screenshotPath ?? ctx?.screenshotPath,
-      recentLogs: this.recentLogs.slice(0, 20), config: this.getConfig() as unknown as Record<string, unknown>,
-    });
+    const source: "doudian" | "cloud" = opts.source ?? "doudian";
+    const ctx = source === "doudian" ? this.opts.forensics?.consumeRecentRiskContext(30_000) : undefined;
+    const incident = source === "doudian"
+      ? this.opts.forensics?.recordIncident({
+        kind, reason, verifyType: opts.verifyType ?? ctx?.verifyType, triggerPhase: this.phase,
+        triggerSource: opts.triggerSource ?? ctx?.triggerSource, triggerPath: opts.triggerPath ?? ctx?.triggerPath,
+        pageUrl: opts.pageUrl ?? ctx?.pageUrl ?? opts.exportPageUrl, screenshotPath: opts.screenshotPath ?? ctx?.screenshotPath,
+        recentLogs: this.recentLogs.slice(0, 20), config: this.getConfig() as unknown as Record<string, unknown>,
+      })
+      : undefined;
     this.riskPaused = {
-      kind, reason, pausedAt: this.nowFn(),
+      kind,
+      ...(source === "cloud" ? { source } : {}),
+      reason, pausedAt: this.nowFn(),
       ...(opts.exportPageUrl ? { exportPageUrl: opts.exportPageUrl } : {}),
       ...(incident?.incidentId ? { incidentId: incident.incidentId } : {}),
     };
     this.riskRecoveryAutoProbes = 0;
     this.opts.onRiskPausedPersist?.({ ...this.riskPaused });
     this.scheduleNextRiskRecoveryProbe();
-    this.log("error", `零重试风控熔断已触发（${kind}）：${reason}，所有自动巡航已暂停等待人工处理`);
-    this.notifyHumanAlert(
-      `risk_${kind}`,
-      kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效",
-      `${reason}，请尽快前往浏览器处理后恢复自动巡航`,
-      "critical",
-    );
+    const pauseTag = source === "cloud" ? "cloud_auth_expired" : kind;
+    this.log("error", `零重试风控熔断已触发（${pauseTag}）：${reason}，所有自动巡航已暂停等待人工处理`);
+    const notifyTitle = source === "cloud" ? "无限天真 · 运营后台登录已过期" : kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效";
+    const notifyBody = source === "cloud" ? `${reason}，请在运营总控台重新登录后自动恢复` : `${reason}，请尽快前往浏览器处理后恢复自动巡航`;
+    this.notifyHumanAlert(`risk_${pauseTag}`, notifyTitle, notifyBody, "critical");
     this.emit();
   }
 
@@ -472,7 +503,7 @@ export class WorkstationAutopilotEngine {
     if (this.riskRecoveryTimer) { clearTimeout(this.riskRecoveryTimer); this.riskRecoveryTimer = undefined; }
     this.opts.onRiskPausedPersist?.(undefined);
     this.exceptions = this.exceptions.filter((e) => e.kind !== "auth_expired" && e.kind !== "captcha");
-    this.log("info", "人工已确认解除风控熔断，工作站恢复自动巡航");
+    this.log("info", recoveryMethod === "auto_probe" ? "自动复检通过，工作站解除熔断恢复巡航" : "人工已确认解除风控熔断，工作站恢复自动巡航");
     this.emit();
     if (!this.running) this.opts.onIdle?.();
   }
@@ -715,15 +746,22 @@ export class WorkstationAutopilotEngine {
     if (this.running) throw new Error(`工作站正忙（当前阶段：${this.currentTaskText}），请稍后再试`);
     this.running = true; this.activeRunCloudEndpointUrl = this.config.cloudEndpointUrl.trim();
     this.phase = phase; this.currentTaskText = taskText; this.emit();
-    try { return await fn(); }
+    try {
+      const res = await fn();
+      this.exceptions = this.exceptions.filter((e) => !(e.kind === "system_error" && (e.sourcePhase === phase || e.title === `${taskText}受阻`)));
+      return res;
+    }
     catch (err) {
       const msg = errMsg(err);
       if (msg.startsWith("RISK_PAUSED:")) throw err;
       this.log("error", msg);
       const rk = classifyRiskOrAuthError(err);
-      if (rk) this.tripRisk(rk, msg);
-      else {
-        this.pushException({ kind: "system_error", severity: "warn", title: `${taskText}受阻`, detail: msg });
+      if (rk) {
+        this.tripRisk(rk.kind, msg, {
+          ...(rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : {}),
+        });
+      } else {
+        this.pushException({ kind: "system_error", severity: "warn", title: `${taskText}受阻`, detail: msg, sourcePhase: phase });
         if (BROWSER_DISCONNECT_ERROR_RE.test(msg)) this.recordBrowserFailure();
       }
       throw err;
@@ -844,8 +882,9 @@ export class WorkstationAutopilotEngine {
         const cRes = await this.opts.egoDriver.cancelScheduledPickup({ externalOrderId: oid, trackingNo: item.trackingNo });
         const detailRisk = cRes.outcome !== "cancelled" ? classifyRiskOrAuthError(cRes.detail) : null;
         if (detailRisk) {
-          this.tripRisk(detailRisk, cRes.detail || "取消未揽收寄件单时触发登录或安全验证", {
-            externalOrderId: oid, pauseReason: cRes.detail || `取消未揽收寄件单 ${oid} 触发${detailRisk === "auth_expired" ? "登录失效" : "安全验证"}`,
+          this.tripRisk(detailRisk.kind, cRes.detail || "取消未揽收寄件单时触发登录或安全验证", {
+            externalOrderId: oid, pauseReason: cRes.detail || `取消未揽收寄件单 ${oid} 触发${detailRisk.kind === "auth_expired" ? "登录失效" : "安全验证"}`,
+            pauseOpts: { source: detailRisk.source },
           });
           break;
         }
@@ -865,7 +904,7 @@ export class WorkstationAutopilotEngine {
       if (skippedCooldown > 0) this.log("info", `${skippedCooldown} 笔未揽收退单处于 30 分钟冷却期内，本轮跳过重复页面检索（待处理项仍在后台收件箱）`);
     } catch (err) {
       const msg = errMsg(err), rk = classifyRiskOrAuthError(err);
-      if (rk) this.tripRisk(rk, msg);
+      if (rk) this.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
       else this.log("warn", `自动取消未揽收寄件单巡检异常（待处理项仍在后台收件箱）：${msg}`);
     }
   }
@@ -1068,7 +1107,7 @@ export class WorkstationAutopilotEngine {
         for (const item of report.items) {
           if (item.status !== "fail" || item.layer === "L1") continue;
           const rk = classifyRiskOrAuthError(`${item.summary} ${item.detail ?? ""}`);
-          if (rk) { this.setRiskPause(rk, item.detail ? `${item.summary}（${item.detail}）` : item.summary); break; }
+          if (rk) { this.setRiskPause(rk.kind, item.detail ? `${item.summary}（${item.detail}）` : item.summary, { source: rk.source }); break; }
         }
         this.log(report.status === "green" ? "ok" : report.status === "yellow" ? "warn" : "error", `寄件自检完成（${mode === "full" ? "全量 L1-L4" : "轻量 L1-L3"}）：${report.summaryText}（${report.durationMs}ms）`);
         return report;

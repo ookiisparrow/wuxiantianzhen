@@ -208,9 +208,10 @@ function renderAutopilotBanner() {
   const reconOk = !recon || (recon.ok === true && Number(recon.mismatchCount ?? 0) === 0);
   const ld = ws?.lastDispatch, blocked = Array.isArray(ld?.details) ? ld.details.filter((d) => d.outcome === "blocked") : [];
   const retryIds = [...new Set(blocked.map((d) => d.weaverId).filter(Boolean))];
+  const isCloudPause = riskPaused?.source === "cloud", isAuthPause = riskPaused?.kind === "auth_expired";
   const isRed = Boolean(riskPaused), isGreen = !isRed && autoOn && STATE.wsOnline && openCnt === 0 && reconOk;
   const orbCls = isRed ? "is-red" : (!autoOn || !STATE.wsOnline || openCnt > 0 || !reconOk) ? "is-yellow" : "is-green";
-  const headline = isRed ? "抖店需要验证，自动发件已暂停"
+  const headline = isRed ? (isCloudPause ? "运营后台登录已过期，自动任务已暂停" : isAuthPause ? "抖店登录已失效，自动发件已暂停" : "抖店需要验证，自动发件已暂停")
     : !STATE.wsOnline ? (openCnt > 0 ? `本机助手未连接 · ${openCnt} 件事待处理` : "本机助手未连接")
       : !autoOn ? "已暂停自动运行" : openCnt === 0 ? "自动运行中 · 没事需要处理" : `自动运行中 · ${openCnt} 件事等你点`;
   const weaverQuick = STATE.showWeaverRows ? `<div class="bt col g6">${rs.list.length ? rs.list.map((w) => ri(
@@ -262,10 +263,10 @@ function renderAutopilotBanner() {
       </div>
     </div>
     ${riskPaused ? `<div class="guard-note col" id="wsRiskPausedAlert" role="alert" style="border-radius:14px;padding:12px 14px">
-      <div class="fx-b"><strong>抖店需要安全验证，发件已暂停</strong>${badge("b-err", "RISK_PAUSED")}</div>
-      <div class="fs-xs" style="line-height:1.5">${esc(riskPaused.reason || "去抖店页面过完验证后，系统会自动恢复或点下方按钮继续")}</div>
-      <div class="fx">${riskUrl ? `<a class="btn btn-danger btn-sm" href="${esc(riskUrl)}" target="_blank" rel="noopener noreferrer">去抖店过验证 ↗</a>` : ""}
-        ${btn("btn-primary btn-sm tap-btn", "已完成验证，恢复自动巡航", 'data-ws-action="resume-risk-pause"')}${btn("btn-ghost btn-sm tap-btn", "检测是否已通过", 'data-ws-action="probe-risk"')}</div></div>` : ""}
+      <div class="fx-b"><strong>${isCloudPause ? "运营后台登录已过期，自动任务已暂停" : isAuthPause ? "抖店登录已失效，自动发件已暂停" : "抖店需要安全验证，发件已暂停"}</strong>${badge("b-err", isCloudPause ? "CLOUD_AUTH" : "RISK_PAUSED")}</div>
+      <div class="fs-xs" style="line-height:1.5">${esc(riskPaused.reason || (isCloudPause ? "在运营总控台重新登录后会自动恢复，或点下方按钮继续" : "去抖店页面过完验证后，系统会自动恢复或点下方按钮继续"))}</div>
+      <div class="fx">${riskUrl && !isCloudPause ? `<a class="btn btn-danger btn-sm" href="${esc(riskUrl)}" target="_blank" rel="noopener noreferrer">去抖店过验证 ↗</a>` : ""}
+        ${btn("btn-primary btn-sm tap-btn", isCloudPause ? "已重新登录，恢复自动巡航" : "已完成验证，恢复自动巡航", 'data-ws-action="resume-risk-pause"')}${btn("btn-ghost btn-sm tap-btn", "检测是否已通过", 'data-ws-action="probe-risk"')}</div></div>` : ""}
     ${ws?.lastOrderPull?.overflowWarning?.overflow ? `<div class="guard-note fx-b" style="border-radius:14px">
       <span>单量已达网页读取负荷 ${Number(ws.lastOrderPull.overflowWarning.utilizationPct || 100)}%，建议改用表格导入</span>${btn("btn-soft btn-xs", "去导入表格", 'data-tab="csv"')}</div>` : ""}
     ${blocked.length > 0 ? `<div class="fx-b fs-xs warn-strip">
@@ -920,7 +921,7 @@ function computeUnifiedStatus() {
   const hs = STATE.health?.status || "unknown", dlq = STATE.deadLetters?.length || Number(STATE.health?.checks?.deadLetters?.metrics?.openCount ?? 0);
   const sc = STATE.selfCheckReport || STATE.wsSnapshot?.lastSelfCheck || null, rp = STATE.wsSnapshot?.riskPaused || null;
   const exc = Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions : [];
-  if (rp) return { cls: "is-err", label: "待人工验证", title: rp.reason || "抖店触发验证，点开查看并恢复" };
+  if (rp) return { cls: "is-err", label: rp.source === "cloud" ? "后台掉登录" : rp.kind === "auth_expired" ? "抖店掉登录" : "待人工验证", title: rp.reason || (rp.source === "cloud" ? "运营后台登录已过期，请重新登录" : "抖店触发验证，点开查看并恢复") };
   if (!reconOk || hs === "red" || sc?.status === "red" || exc.length > 0) {
     return { cls: "is-err", label: !reconOk ? "账本有差" : sc?.status === "red" ? "体检异常" : exc.length ? `拦截 ${exc.length}` : "云端异常", title: "存在需要查看的运行异常，点开总览处理" };
   }

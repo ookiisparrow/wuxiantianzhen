@@ -664,3 +664,69 @@ test("M11: Aftersale JSON stage classification (pending_review / confirmed / clo
     ws.closeTransport(); ws.wsHub.closeAll();
   }
 });
+
+test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecognized aftersale status", async () => {
+  const transport = makeTransport({
+    async capturePassiveJson({ pageUrl }) {
+      const ok = (url: string, body: unknown) => ({ pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [{ url, status: 200, body }] });
+      if (pageUrl.includes("address")) {
+        return ok("https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList", {
+          data: { normal_address_count: 1, address_list: [{ id: "a1", user_name: "D1-ZJ26108-林织巧", is_default: 0, is_send_default: 0 }] },
+        });
+      }
+      if (pageUrl.includes("aftersale")) {
+        return ok("https://fxg.jinritemai.com/after_sale/pc/list", {
+          data: { items: [{ order_info: { shop_order_id: "6959222220000000001" }, after_sale_info: { aftersale_id: "AS_UNK", after_sale_status_desc: "平台新发明的神秘状态XYZ" } }] },
+        });
+      }
+      return ok(pageUrl, { data: {} });
+    },
+  });
+  const cloud = makeMockCloud({
+    "admin.listDoudianDispatchQueue": () => ({
+      groups: [{
+        weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林织巧",
+        packageCount: 1, unscheduledPackageCount: 1, commaOrderIds: "6959222220000000001", unscheduledCommaOrderIds: "6959222220000000001",
+      }],
+    }),
+  });
+  const driver = new DoudianEgoCdpDriver({ transport, cloud });
+  await assert.rejects(() => driver.probeActiveAftersalesFast(), /Fail-Closed|未识别售后状态/);
+
+  const ws = createWorkstationServer({ transport, cloudClient: cloud, initialConfig: { cloudAdminToken: "tok_test" } });
+  try {
+    const report = await ws.engine.runSelfCheck({ mode: "light", force: true });
+    assert.equal(report.status, "red");
+    const item = report.items.find((i) => i.id === "dispatch_refund_collision");
+    assert.equal(item?.status, "fail");
+    assert.match(item?.summary ?? "", /未识别/);
+  } finally {
+    ws.closeTransport(); ws.wsHub.closeAll();
+  }
+
+  const badHttpTransport = makeTransport({
+    async capturePassiveJson({ pageUrl }) {
+      const ok = (url: string, body: unknown) => ({ pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [{ url, status: 200, body }] });
+      if (pageUrl.includes("address")) {
+        return ok("https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList", {
+          data: { normal_address_count: 1, address_list: [{ id: "a1", user_name: "D1-ZJ26108-林织巧", is_default: 0, is_send_default: 0 }] },
+        });
+      }
+      if (pageUrl.includes("aftersale")) {
+        return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 502, body: {} }] };
+      }
+      return ok(pageUrl, { data: {} });
+    },
+  });
+  const wsHttp = createWorkstationServer({ transport: badHttpTransport, cloudClient: cloud, initialConfig: { cloudAdminToken: "tok_test" } });
+  try {
+    const report = await wsHttp.engine.runSelfCheck({ mode: "light", force: true });
+    assert.equal(report.status, "red");
+    const item = report.items.find((i) => i.id === "dispatch_refund_collision");
+    assert.equal(item?.status, "fail");
+    assert.match(item?.summary ?? "", /完整性校验/);
+    assert.doesNotMatch(item?.summary ?? "", /未识别/);
+  } finally {
+    wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
+  }
+});

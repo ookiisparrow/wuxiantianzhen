@@ -227,12 +227,26 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       } catch (err) {
         const msg = errMsg(err);
         const isRisk = /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+        const isUnrecognizedStatus = /未识别售后状态|未识别状态/i.test(msg);
+        const isFailClosed = isUnrecognizedStatus || /Fail-Closed/i.test(msg);
         if (isRisk) doudianSessionOk = false;
         return {
-          status: isRisk ? "fail" : "warn",
-          summary: isRisk ? "售后探针触发登录或安全验证" : "售后列表快速抓取失败",
+          status: isRisk || isFailClosed ? "fail" : "warn",
+          summary: isRisk
+            ? "售后探针触发登录或安全验证"
+            : isUnrecognizedStatus
+              ? "售后页出现未识别状态（已按 Fail-Closed 拦停）"
+              : isFailClosed
+                ? "售后列表抓取未通过完整性校验（已按 Fail-Closed 拦停）"
+                : "售后列表快速抓取失败",
           detail: msg.slice(0, 160),
-          ...(isRisk ? { hint: "请在 ego lite 处理登录或滑块后再重跑自检。" } : {}),
+          ...(isRisk
+            ? { hint: "请在 ego lite 处理登录或滑块后再重跑自检。" }
+            : isUnrecognizedStatus
+              ? { hint: "抖店售后状态疑似改版，请人工核对售后页并更新状态映射规则后再发件。" }
+              : isFailClosed
+                ? { hint: "售后列表接口异常或分页截断，请检查网络与抖店页面状态后重跑自检。" }
+                : {}),
         };
       }
     });

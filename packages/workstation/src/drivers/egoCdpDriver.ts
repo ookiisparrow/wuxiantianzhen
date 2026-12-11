@@ -475,7 +475,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }
 
       const preview = await loadPreview(productId);
-      const matchedSku = preview?.reqToken
+      const matchedSku = preview
         ? (preview.skus.find((s) => s.code.trim().toUpperCase() === cleanSku) ?? (preview.skus.length === 1 ? preview.skus[0] : undefined))
         : undefined;
       if (!preview || !matchedSku) { fallbackTargets.push({ ...target, productId }); continue; }
@@ -901,10 +901,16 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       paginate: true, maxPages: 10, preferMaxPageSize: true, noAutoRecover: true, skipHealthCheck: true,
       applyTimeStartSec: Math.floor(Date.now() / 1000) - 30 * 86400,
     });
-    if (!cap.authRedirected && !cap.captchaDetected) assertValidAftersaleCapture(cap, "快速售后探针");
+    if (cap.authRedirected || cap.captchaDetected) {
+      return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, activeRefundOrderIds: [] };
+    }
+    const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "快速售后探针"));
+    if (merged.unrecognizedStatusCount > 0) {
+      throw new Error(`快速售后探针含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止核验`);
+    }
     return {
-      authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected,
-      activeRefundOrderIds: [...new Set(mergeDoudianAftersaleResponses(cap.responses).rows.map((r) => r.externalOrderId))],
+      authRedirected: false, captchaDetected: false,
+      activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => [r.externalOrderId, r.parentExternalOrderId].filter((s): s is string => Boolean(s))))],
     };
   }
 

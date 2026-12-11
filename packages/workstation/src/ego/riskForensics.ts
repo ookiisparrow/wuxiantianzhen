@@ -12,7 +12,7 @@ export interface OutboundRateBudgetConfig {
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,
-  heavyPathPrefixes: ["/product/tproduct/previewOnline", "/product/tproduct/updateStock", "/product/tproduct/create"],
+  heavyPathPrefixes: ["/product/tproduct/previewOnline", "/stock/manage/edit", "/product/tproduct/updateStock", "/product/tproduct/create"],
 };
 export interface FlightRecordEntry {
   ts: number; method: string; path: string; status: number; durationMs: number;

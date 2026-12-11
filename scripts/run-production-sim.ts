@@ -259,8 +259,8 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
       }
       if (pageUrl.includes("/morder/order/list")) return wrap(Array.from({ length: multi ? 6 : 1 }, (_, p) => ({ url: `https://fxg.jinritemai.com/api/order/searchlist?page=${p}&pageSize=10`, status: 200, body: makeOrderPage(p + 1, 10, 60) })));
       if (pageUrl.includes("aftersale") || pageUrl.includes("after_sale")) {
-        const list = opts.aftersaleMode === "conservative_keyword" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_CONS_1", after_sale_status_desc: "平台介入处理中" } }]
-          : opts.aftersaleMode === "true_unknown" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_UNK_1", after_sale_status_desc: "平台新发明的未知仲裁态XYZ" } }] : [];
+        const list = opts.aftersaleMode === "conservative_keyword" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_CONS_1", after_sale_status_desc: "平台新发明的未知仲裁态XYZ" } }]
+          : opts.aftersaleMode === "true_unknown" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_UNK_1", after_sale_status_desc: "平台新发明的神秘状态XYZ" } }] : [];
         return wrap([{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { data: { items: list } } }], 1);
       }
       if (pageUrl.includes("/shopuser/tshopuser") || pageUrl.includes("address")) return wrap(Array.from({ length: multi ? 5 : 1 }, (_, p) => ({ url: `https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=${p + 1}&size=10`, status: 200, body: makeAddressPage(p + 1, 10, 50) })));

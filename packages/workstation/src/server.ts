@@ -95,7 +95,11 @@ function createHttpCloudClient(opts: {
         const nextToken = await refreshSingleFlight(endpoint);
         if (nextToken) json = await callOnce<T>(endpoint, nextToken, action, payload);
       }
-      if (!json.ok) throw new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`);
+      if (!json.ok) {
+        const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
+        if (json.code === "FORBIDDEN" || json.code === "UNAUTHORIZED") err.authScope = "cloud";
+        throw err;
+      }
       return json.data as T;
     },
   };

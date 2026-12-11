@@ -660,14 +660,25 @@ function handleWsAction(wsAction, btn) {
   }
   const acts = {
     "probe-risk": ["检查验证状态", async () => {
+      const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
       const res = await callWsSnap("/api/workstation/risk-pause/probe", {}, { timeoutMs: 60_000 });
-      if (res?.recovered) { addLog("抖店验证已通过，自动恢复巡航"); showToast("验证已通过，已自动恢复运行"); }
-      else showToast(res?.reason || "抖店页面仍待验证，请在抖店浏览器完成后重试", 4500);
+      if (res?.recovered) {
+        addLog(isCloud ? "云端后台登录已恢复，自动恢复巡航" : "抖店验证已通过，自动恢复巡航");
+        showToast(isCloud ? "后台登录已恢复，已自动恢复运行" : "验证已通过，已自动恢复运行");
+      } else {
+        const msg = res?.reason === "cloud_auth_expired"
+          ? "运营后台登录凭证仍已过期，请在总控台重新登录管理员口令"
+          : (res?.reason || "抖店页面仍待验证，请在抖店浏览器完成后重试");
+        showToast(msg, 4500);
+      }
       renderWorkstationRailOnly();
     }],
     "resume-risk-pause": ["恢复自动巡航", async () => {
+      const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
+      if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation().catch(() => {});
       await callWsSnap("/api/workstation/risk-pause/resume", {});
-      addLog("已确认完成安全验证，恢复工作站自动巡航"); showToast("已恢复本机工作站自动巡航"); renderWorkstationRailOnly();
+      addLog(isCloud ? "已同步后台登录态，恢复工作站自动巡航" : "已确认完成安全验证，恢复工作站自动巡航");
+      showToast("已恢复本机工作站自动巡航"); renderWorkstationRailOnly();
     }],
     "trigger-export": ["触发抖店导表", async () => {
       const raw = String(btn.getAttribute("data-report-kind") || "orders").trim();
