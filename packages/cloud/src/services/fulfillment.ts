@@ -245,7 +245,7 @@ export async function adminArbitratePhotoReview(
   db: DbAdapter, params: { reviewId: string; adminUserId: string; approve: boolean; rejectPartTags?: string[]; rejectReason?: string; nowUtcMs?: number },
 ): Promise<{ reviewStatus: PhotoReviewDoc["status"] }> {
   const now = params.nowUtcMs ?? Date.now(), rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId);
-  if (!rev || rev.status !== "needs_admin") throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单不在待仲裁状态");
+  if (!rev || (rev.status !== "needs_admin" && rev.status !== "pending")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单不在待审/待仲裁状态");
   const nextStatus: PhotoReviewDoc["status"] = params.approve ? "approved" : "rejected";
   const cleanRejectTags = !params.approve && Array.isArray(params.rejectPartTags) ? [...new Set(params.rejectPartTags.map((t) => String(t ?? "").trim()).filter(Boolean))] : undefined;
   const cleanRejectReason = !params.approve ? params.rejectReason?.trim() || (cleanRejectTags?.length ? cleanRejectTags.join("、") : undefined) : undefined;
