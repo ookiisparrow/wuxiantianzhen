@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import type { DoudianDeltaProbeSnapshot, DoudianExportReportKind } from "@wxtz/shared";
-import type { WorkstationConfig } from "./autopilotEngine.ts";
+import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
 import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
 import { asNonNegInt, asPosInt, asStr, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
@@ -27,10 +27,14 @@ export interface PersistedRiskPauseState {
   pausedAt: number;
   exportPageUrl?: string;
   incidentId?: string;
+  manualOnly?: boolean;
+  verifyType?: string;
+  triggerSource?: string;
 }
 
 export interface PersistedWorkstationState {
   config?: Partial<WorkstationConfig>;
+  cloudSettings?: CloudWorkstationSettings;
   learnedProductIdBySku?: Record<string, string>;
   workstationToken?: string;
   dailySchedule?: {
@@ -108,6 +112,81 @@ function sanitizeLearnedProductIds(raw: unknown, maxEntries = MAX_LEARNED_PRODUC
   return entries.length > 0 ? Object.fromEntries(entries.length > limit ? entries.slice(-limit) : entries) : undefined;
 }
 
+const VALID_TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const PERSISTED_BOOL_CONFIG_KEYS = new Set<string>([
+  "autopilotEnabled", "enableAutoStockCruise", "onlinePostDirectRpc", "enableFrontierPush",
+  "autoCancelUnpickedRefunds", "autoSkipBadAddress", "autoResumeAfterVerify",
+  "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
+]);
+const PERSISTED_TIME_CONFIG_KEYS = new Set<string>(["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"]);
+const PERSISTED_POS_INT_CONFIG_KEYS = new Set<string>(["syncIntervalMin", "maxFreightFen"]);
+
+function sanitizeWorkstationConfig(raw: unknown): Partial<WorkstationConfig> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue;
+    if (k === "autopilotMode") {
+      if (v === "assist_fill" || v === "confirm_once" || v === "full_auto") out[k] = v;
+      continue;
+    }
+    if (k === "channelDriver") {
+      if (v === "ego_cdp" || v === "doudian_openapi") out[k] = v;
+      continue;
+    }
+    if (k === "syncMode") {
+      if (v === "auto" || v === "page_json" || v === "scheduled_csv") out[k] = v;
+      continue;
+    }
+    if (PERSISTED_BOOL_CONFIG_KEYS.has(k)) {
+      if (typeof v === "boolean") out[k] = v;
+      continue;
+    }
+    if (PERSISTED_TIME_CONFIG_KEYS.has(k)) {
+      if (typeof v === "string" && VALID_TIME_CST_RE.test(v.trim())) out[k] = v.trim();
+      continue;
+    }
+    if (PERSISTED_POS_INT_CONFIG_KEYS.has(k)) {
+      if (typeof v === "number" && Number.isInteger(v) && Number.isFinite(v) && v > 0) out[k] = v;
+      continue;
+    }
+    out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? (out as Partial<WorkstationConfig>) : undefined;
+}
+
+export function sanitizeCloudSettings(raw: unknown): CloudWorkstationSettings | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: CloudWorkstationSettings = {};
+  if (isRecord(raw.doudian)) {
+    const d: NonNullable<CloudWorkstationSettings["doudian"]> = {};
+    if (raw.doudian.driver === "ego_cdp" || raw.doudian.driver === "doudian_openapi") d.driver = raw.doudian.driver;
+    if (raw.doudian.shipPolicy === "dual" || raw.doudian.shipPolicy === "single" || raw.doudian.shipPolicy === "manual") {
+      d.shipPolicy = raw.doudian.shipPolicy;
+    }
+    const presaleCoolMin = asNonNegInt(raw.doudian.presaleCoolMin);
+    if (presaleCoolMin !== undefined) d.presaleCoolMin = presaleCoolMin;
+    const spotCoolMin = asNonNegInt(raw.doudian.spotCoolMin);
+    if (spotCoolMin !== undefined) d.spotCoolMin = spotCoolMin;
+    if (Object.keys(d).length > 0) out.doudian = d;
+  }
+  if (isRecord(raw.dispatch)) {
+    const douyinHorizonDays = asPosInt(raw.dispatch.douyinHorizonDays);
+    if (douyinHorizonDays !== undefined) out.dispatch = { douyinHorizonDays };
+  }
+  if (isRecord(raw.entity)) {
+    const e: NonNullable<CloudWorkstationSettings["entity"]> = {};
+    const alertFen = asPosInt(raw.entity.monthlyRevenueTaxAlertFen);
+    if (alertFen !== undefined) e.monthlyRevenueTaxAlertFen = alertFen;
+    const brakeFen = asPosInt(raw.entity.taxBrakeFen);
+    if (brakeFen !== undefined) e.taxBrakeFen = brakeFen;
+    const ceilingFen = asPosInt(raw.entity.solePropMonthlyCeilingFen);
+    if (ceilingFen !== undefined) e.solePropMonthlyCeilingFen = ceilingFen;
+    if (Object.keys(e).length > 0) out.entity = e;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
   if (!isRecord(raw) || (raw.kind !== "captcha" && raw.kind !== "auth_expired")) return undefined;
   const reason = typeof raw.reason === "string" ? redactSensitiveText(raw.reason).trim().slice(0, 500) : "";
@@ -117,12 +196,26 @@ function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
   const rawExportUrl = optTrimmed(raw.exportPageUrl, 1024);
   const exportPageUrl = rawExportUrl ? optTrimmed(sanitizeExportPageUrl(rawExportUrl), 1024) : undefined;
   const incidentId = optTrimmed(raw.incidentId, 128);
-  return { kind: raw.kind, ...(source ? { source } : {}), reason, pausedAt, ...(exportPageUrl ? { exportPageUrl } : {}), ...(incidentId ? { incidentId } : {}) };
+  const manualOnly = raw.manualOnly === true ? true : undefined;
+  const verifyType = optTrimmed(raw.verifyType, 64);
+  const triggerSource = optTrimmed(raw.triggerSource, 64);
+  return {
+    kind: raw.kind,
+    ...(source ? { source } : {}),
+    reason,
+    pausedAt,
+    ...(exportPageUrl ? { exportPageUrl } : {}),
+    ...(incidentId ? { incidentId } : {}),
+    ...(manualOnly ? { manualOnly } : {}),
+    ...(verifyType ? { verifyType } : {}),
+    ...(triggerSource ? { triggerSource } : {}),
+  };
 }
 
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {
   const fields: Partial<PersistedWorkstationState> = {
-    config: isRecord(obj.config) ? (obj.config as Partial<WorkstationConfig>) : undefined,
+    config: sanitizeWorkstationConfig(obj.config),
+    cloudSettings: sanitizeCloudSettings(obj.cloudSettings),
     learnedProductIdBySku: sanitizeLearnedProductIds(obj.learnedProductIdBySku),
     workstationToken: asStr(obj.workstationToken) || undefined,
     dailySchedule: pickFields(obj.dailySchedule, ["lastReconcileDateKey", "lastMorningDispatchDateKey", "lastDispatchDateKey"], (v) => optTrimmed(v)),

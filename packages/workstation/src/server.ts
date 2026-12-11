@@ -18,7 +18,7 @@ import {
 } from "@wxtz/shared";
 import type { WorkstationAlertNotifier } from "./alertNotifier.ts";
 import { loadEffectiveLocators } from "./ariaHealer.ts";
-import { WorkstationAutopilotEngine, type WorkstationConfig } from "./autopilotEngine.ts";
+import { WorkstationAutopilotEngine, type CloudWorkstationSettings, type WorkstationConfig } from "./autopilotEngine.ts";
 import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
@@ -37,9 +37,14 @@ const DEFAULT_STATE_PATH = path.join(REPO_ROOT, ".local-dev", "workstation-state
 const DEFAULT_HOT_FOLDER_DIR = path.join(REPO_ROOT, ".local-dev", "csv-hotfolder");
 
 const BOOL_CONFIG_KEYS = [
+  "autopilotEnabled", "enableAutoStockCruise",
   "onlinePostDirectRpc", "enableFrontierPush", "autoCancelUnpickedRefunds",
   "autoSkipBadAddress", "autoResumeAfterVerify", "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
 ] as const;
+const TIME_CST_CONFIG_KEYS = ["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"] as const;
+const TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const POS_INT_CONFIG_KEYS = ["syncIntervalMin", "maxFreightFen"] as const;
+const VALID_AUTOPILOT_MODES = new Set<string>(["assist_fill", "confirm_once", "full_auto"]);
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
 const VALID_EXPORT_KINDS: readonly DoudianExportReportKind[] = ["orders", "aftersales", "parcels", "shipping_bills"];
 
@@ -303,6 +308,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   let deviceRefreshToken = (mergedInit.deviceRefreshToken ?? process.env.WXTZ_DEVICE_REFRESH_TOKEN ?? "").trim();
   const initialAlertWebhookUrl = (mergedInit.alertWebhookUrl ?? process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
   const state = {
+    cloudSettings: persisted.cloudSettings ? { ...persisted.cloudSettings } : (undefined as CloudWorkstationSettings | undefined),
     learnedProductIdBySku: { ...(persisted.learnedProductIdBySku ?? {}) } as Record<string, string>,
     dailySchedule: { ...(persisted.dailySchedule ?? {}) },
     syncCursors: { ...(persisted.syncCursors ?? {}) },
@@ -317,6 +323,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const persistNow = (cfgOverride?: WorkstationConfig) => {
     saveWorkstationState(resolvedStatePath, {
       config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
+      ...(state.cloudSettings ? { cloudSettings: state.cloudSettings } : {}),
       learnedProductIdBySku: state.learnedProductIdBySku,
       workstationToken,
       ...(Object.keys(state.dailySchedule).length ? { dailySchedule: state.dailySchedule } : {}),
@@ -422,6 +429,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     usesBrowserForDispatch: true,
     initialDailySchedule: state.dailySchedule,
+    initialCloudSettings: state.cloudSettings,
     initialDeltaProbe: state.lastDeltaProbe,
     initialProcessedCsvHashes: state.processedCsvHashes,
     initialExportCooldowns: state.exportCooldownUntil,
@@ -440,6 +448,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       channelDriver: initialDriver,
     },
     onConfigPersist: (cfg) => persistNow(cfg),
+    onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
     onDailySchedulePersist: (s) => patchState("dailySchedule", { ...s }),
     notifyDesktop: opts.transport ? undefined : sendMacDesktopNotification,
     onDeltaProbePersist: (s) => patchState("lastDeltaProbe", { ...s }),
@@ -505,6 +514,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     if (body.channelDriver !== undefined && body.channelDriver !== "ego_cdp" && body.channelDriver !== "doudian_openapi") {
       return badReq(res, `不支持的渠道驱动类型：${String(body.channelDriver)}`);
     }
+    if (body.autopilotMode !== undefined && (typeof body.autopilotMode !== "string" || !VALID_AUTOPILOT_MODES.has(body.autopilotMode))) {
+      return badReq(res, `不支持的自动驾驶档位：${String(body.autopilotMode)}`);
+    }
     if (body.syncMode !== undefined && body.syncMode !== "auto" && body.syncMode !== "page_json" && body.syncMode !== "scheduled_csv") {
       return badReq(res, `不支持的同步模式：${String(body.syncMode)}`);
     }
@@ -517,6 +529,22 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     }
     for (const k of BOOL_CONFIG_KEYS) {
       if (body[k] !== undefined && typeof body[k] !== "boolean") return badReq(res, `${k} 必须为布尔值`);
+    }
+    for (const k of TIME_CST_CONFIG_KEYS) {
+      if (body[k] !== undefined) {
+        if (typeof body[k] !== "string" || !TIME_CST_RE.test(body[k].trim())) {
+          return badReq(res, `${k} 必须为 HH:MM（24 小时制）`);
+        }
+        body[k] = body[k].trim();
+      }
+    }
+    for (const k of POS_INT_CONFIG_KEYS) {
+      if (body[k] !== undefined) {
+        const v = body[k];
+        if (typeof v !== "number" || !Number.isInteger(v) || !Number.isFinite(v) || v <= 0) {
+          return badReq(res, `${k} 必须为正整数`);
+        }
+      }
     }
     const liveBefore = engine.getConfig();
     if (typeof body.cloudEndpointUrl === "string") {

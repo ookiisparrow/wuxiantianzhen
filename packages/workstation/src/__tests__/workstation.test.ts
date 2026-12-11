@@ -190,11 +190,12 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
     assert.ok(confirmRes.awaitingConfirmWeaverId);
     assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
     await ws.engine.reconcileParcelsAndBills();
-    assert.ok(!ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
+    assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
 
-    const okWave = await driver.executeDispatchWave({ mode: "full_auto" });
+    const okWave = await ws.engine.executeDispatchWave({ mode: "full_auto" });
     assert.equal(okWave.dispatchedWeavers, 1);
     assert.equal(okWave.capturedWaybills, 1);
+    assert.ok(!ws.engine.getSnapshot().exceptions.some((e) => e.kind === "awaiting_confirm"));
 
     const stockRes = await driver.syncProductSafeStocks([{ skuCode: "TZ-SASA-01", targetStock: 8 }, { skuCode: "TZ-PAPA-01", targetStock: 6 }]);
     assert.equal(stockRes.updated, 1);

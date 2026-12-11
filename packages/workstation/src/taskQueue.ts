@@ -34,8 +34,20 @@ export function isWorkstationBusyError(err: unknown): boolean {
 export function classifyTaskError(err: unknown): "auth" | "captcha" | "busy" | "transient" {
   if (isWorkstationBusyError(err)) return "busy";
   const msg = errMsg(err);
-  if (/(?:AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED|\bHTTP[_ ]401\b|登录已失效|登录已过期|未登录|令牌已过期)/i.test(msg)) return "auth";
-  if (/(?:CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b)/i.test(msg)) return "captcha";
+  if (/^\s*CAPTCHA_REQUIRED:/i.test(msg)) return "captcha";
+  const isCloudAuthScope =
+    err !== null && typeof err === "object" && "authScope" in err && (err as { authScope?: unknown }).authScope === "cloud";
+  if (
+    isCloudAuthScope ||
+    /(?:AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED|auth_redirected|auth_login_page|auth_html_response|\bHTTP[_ ]?401\b|登录已?失效|登录已过期|未登录|令牌已过期|凭证已吊销|凭证(?:签名)?无效|缺少.*登录凭证|重新登录)/i.test(msg)
+  ) {
+    return "auth";
+  }
+  if (
+    /(?:CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\bbiz_code_400012\b|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b|RISK_PAUSED)/i.test(msg)
+  ) {
+    return "captcha";
+  }
   return "transient";
 }
 
@@ -220,6 +232,10 @@ export class WorkstationTaskQueue {
           }
           failed++;
           next.lastError = errMsg(err).slice(0, 300);
+          if (next.kind === "dispatch") {
+            next.requiresReconcileBeforeRetry = true;
+            next.payload = { ...(next.payload ?? {}), reconcileBeforeDispatch: true };
+          }
           if (kind === "auth" || kind === "captcha") {
             next.status = kind === "auth" ? "paused_auth" : "paused_captcha";
             this.breakerState = next.status;
@@ -230,10 +246,6 @@ export class WorkstationTaskQueue {
             const delay = backoffs[Math.min(next.attempts - 1, backoffs.length - 1)] ?? 5000;
             next.status = "retrying";
             next.nextRetryAt = this.now() + delay;
-            if (next.kind === "dispatch") {
-              next.requiresReconcileBeforeRetry = true;
-              next.payload = { ...(next.payload ?? {}), reconcileBeforeDispatch: true };
-            }
           }
         }
         this.persist();

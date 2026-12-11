@@ -159,11 +159,24 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           probe = await input.egoDriver.probeSessionAndAddressBook();
         } catch (firstErr) {
           if (!isBrowserNetworkHangError(firstErr)) throw firstErr;
-          let rec = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
-          if (!rec?.recovered) rec = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
-          if (!rec?.recovered) throw firstErr;
-          probe = await input.egoDriver.probeSessionAndAddressBook();
-          healedNote = rec.detail;
+          const rec1 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: false });
+          if (rec1?.recovered) {
+            try {
+              probe = await input.egoDriver.probeSessionAndAddressBook();
+              healedNote = rec1.detail;
+            } catch (secondErr) {
+              if (!isBrowserNetworkHangError(secondErr)) throw secondErr;
+              const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+              if (!rec2?.recovered) throw secondErr;
+              probe = await input.egoDriver.probeSessionAndAddressBook();
+              healedNote = rec2.detail;
+            }
+          } else {
+            const rec2 = await input.egoDriver.recoverBrowserNetwork({ allowAppRestart: true });
+            if (!rec2?.recovered) throw firstErr;
+            probe = await input.egoDriver.probeSessionAndAddressBook();
+            healedNote = rec2.detail;
+          }
         }
         if (probe.authRedirected) {
           return { status: "fail", summary: "抖店后台登录已失效", detail: `页面已跳至登录页：${probe.finalUrl}`, hint: "请在 ego lite 浏览器中重新扫码登录抖店后台，再点「一键自检」复核。" };

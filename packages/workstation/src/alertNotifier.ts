@@ -3,6 +3,7 @@ import {
   isAllowedExternalEndpointUrl,
   isLocalhostEndpointUrl,
   maskAlertWebhookUrl,
+  parseAlertWebhookResponse,
   type AlertWebhookProvider,
   type AlertWebhookSeverity,
 } from "@wxtz/shared";
@@ -18,7 +19,32 @@ export interface WorkstationAlertDeliveryResult {
   skippedReason?: "disabled" | "no_url" | "cooldown" | "sim_blocked" | "invalid_url";
   provider?: AlertWebhookProvider;
   status?: number;
+  reason?: string;
   error?: string;
+}
+
+async function readResponseTextCapped(res: Response, maxBytes = 16_384): Promise<string> {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return (await res.text().catch(() => "")).slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remain = maxBytes - total;
+      chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value);
+      total += Math.min(value.byteLength, remain);
+    }
+  } catch {
+    return Buffer.concat(chunks).toString("utf8");
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export interface WorkstationAlertNotifierOptions {
@@ -107,18 +133,23 @@ export class WorkstationAlertNotifier {
         body: JSON.stringify(req.body),
         signal: AbortSignal.timeout(6_000),
       });
-      await res.body?.cancel().catch(() => {});
-      if (res.ok) {
+      const rawText = await readResponseTextCapped(res);
+      const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
+      if (parsed.ok) {
         if (!opts.bypassCooldown) {
           this.lastSentAtByKind.set(opts.kind, now);
         }
         return { sent: true, provider: req.provider, status: res.status };
       }
+      const reason = redactSensitiveText(
+        parsed.reason || `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`,
+      );
       return {
         sent: false,
         provider: req.provider,
         status: res.status,
-        error: `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`,
+        reason,
+        error: reason,
       };
     } catch (err) {
       return {
