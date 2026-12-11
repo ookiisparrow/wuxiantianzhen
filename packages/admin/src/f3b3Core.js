@@ -1,5 +1,5 @@
-export const APP_VERSION = "1.0.3";
-export const APP_BUILD_DATE = "2026-12-11";
+export const APP_VERSION = "1.0.4";
+export const APP_BUILD_DATE = "2026-12-12";
 export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
 export const WORKSTATION_WS = "ws://127.0.0.1:3881";
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";

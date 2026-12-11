@@ -1,7 +1,7 @@
 import { fenToYuanText, type WeaverPackageRaw } from "./cloud";
 
-export const APP_VERSION = "1.0.3";
-export const APP_BUILD_DATE = "2026-12-11";
+export const APP_VERSION = "1.0.4";
+export const APP_BUILD_DATE = "2026-12-12";
 export const WEAVER_APP_VERSION_TEXT = `无限天真 · v${APP_VERSION}`;
 export const REVIEWER_ENTRY_TAP_WINDOW_MS = 1800;
 export const REVIEWER_ENTRY_REQUIRED_TAPS = 5;
