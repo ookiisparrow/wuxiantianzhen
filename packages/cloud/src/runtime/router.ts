@@ -32,7 +32,7 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.upsertReviewer", "admin.listReviewers", "admin.reassignManualHold", "admin.listTickets", "admin.resolveTicket",
     "admin.setConfig", "admin.getConfig", "admin.getSettingsSnapshot", "admin.updateSettings", "admin.generateBagStickers",
     "admin.recordBagStickerReplenish", "admin.confirmPackageSigned", "admin.upsertWeaverProfile", "admin.manageWeaverStatus",
-    "admin.liveSafeStockPlan", "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.promoteWeaverPool",
+    "admin.liveSafeStockPlan", "admin.previewDouyinCsv", "admin.commitDouyinCsv", "admin.releaseCoolingPackage", "admin.promoteWeaverPool",
     "admin.syncWeaverDoudianAddress", "admin.listDoudianDispatchQueue", "admin.getCopilotStateSnapshot",
     "admin.recordAutoReship", "admin.recordSyncedDoudianFlags", "admin.reconcileDouyinShippingBills",
     "admin.lookupOrderFulfillmentCard", "admin.batchLookupOrderFulfillmentCards", "admin.reportDoudianAnomalies", "admin.importDouyinLogistics",
