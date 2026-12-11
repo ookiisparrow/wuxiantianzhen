@@ -115,8 +115,8 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
       ],
     },
   });
-  assert.deepEqual([liveBills.errors.length, liveBills.cancelledRefundRowsSkipped, liveBills.bills.length], [0, 1, 2]);
-  assert.deepEqual(liveBills.bills.map((b) => [b.trackingNo, b.totalCostFen, b.billKey]), [["79215298099999", 300, "79215298099999|id:p1"], ["79215298099999", 80, "79215298099999|id:p2"]]);
+  assert.deepEqual([liveBills.errors.length, liveBills.cancelledRefundRowsSkipped, liveBills.bills.length], [0, 0, 3]);
+  assert.deepEqual(liveBills.bills.map((b) => [b.trackingNo, b.totalCostFen, b.billKey]), [["79215298084535", -300, "79215298084535|id:c1"], ["79215298099999", 300, "79215298099999|id:p1"], ["79215298099999", 80, "79215298099999|id:p2"]]);
 });
 
 test("M2: Zero-dep .xlsx fallback generators produce valid OOXML parsed losslessly by admin spreadsheet parser", async () => {

@@ -1,5 +1,5 @@
 import {
-  classifyAftersaleStatusText,
+  classifyDoudianAftersaleStage,
   extractActiveParcelAnomalies,
   extractSkuCodeFromOrderRowText,
   extractWeaverShortCode,
@@ -286,11 +286,6 @@ export interface ParsedAftersaleListResult {
   totalCount?: number;
 }
 
-const NUMERIC_AFTERSALE_STATUS_MAP: Readonly<Record<number, "refunding" | "refunded" | "closed">> = {
-  6: "refunding", 7: "refunding", 11: "refunding", 12: "refunded", 14: "closed",
-  27: "refunding", 28: "closed", 29: "refunding", 39: "refunded",
-};
-
 const shouldReplaceAftersale = (prev: ParsedAftersaleRow | undefined, next: ParsedAftersaleRow): boolean =>
   !prev || (prev.stage === "pending_review" && next.stage === "confirmed") || (prev.refundStatus === "refunding" && next.refundStatus === "refunded");
 
@@ -299,7 +294,7 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
   const data = isRecord(payload.data) ? payload.data : payload;
   const totalCount = asInt(data.total ?? data.count ?? payload.total ?? payload.count);
   const byOrder = new Map<string, ParsedAftersaleRow>();
-  const closedOrderIds = new Set<string>();
+  const closedEntries: Array<{ id: string; parentId?: string }> = [];
   let skippedClosedCount = 0, unrecognizedStatusCount = 0;
 
   for (const raw of extractPayloadList(payload, "items", "list")) {
@@ -329,27 +324,42 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
     const reason = asStr(tp?.reason_text ?? asInfo.reason ?? asInfo.reason_text ?? asInfo.refund_reason);
     const returnTrackingNo = asStr(asInfo.return_logistics_code ?? asInfo.return_track_no ?? asInfo.return_tracking_no ?? asInfo.logistics_code);
 
-    let mapped: "refunding" | "refunded" | "closed" | "unknown" = statusCode === 27 ? "refunding" : statusText ? classifyAftersaleStatusText(statusText).status : "unknown";
-    if (mapped === "unknown" && statusCode !== undefined && statusCode in NUMERIC_AFTERSALE_STATUS_MAP) mapped = NUMERIC_AFTERSALE_STATUS_MAP[statusCode]!;
-    if (mapped === "unknown" && (directStatus === "refunding" || directStatus === "refunded" || directStatus === "closed")) mapped = directStatus;
+    let classified = classifyDoudianAftersaleStage(statusCode, statusText);
+    if (classified.kind === "unknown") {
+      if (directStatus === "closed") classified = { kind: "closed" };
+      else if (directStatus === "refunded") classified = { kind: "active", refundStatus: "refunded", stage: "confirmed" };
+      else if (directStatus === "refunding") classified = { kind: "active", refundStatus: "refunding", stage: "confirmed" };
+    }
 
-    if (mapped === "closed") { skippedClosedCount++; for (const id of targetIds) closedOrderIds.add(id); continue; }
-    if (mapped === "unknown") { unrecognizedStatusCount++; continue; }
+    if (classified.kind === "closed") {
+      skippedClosedCount++;
+      for (const id of targetIds) closedEntries.push({ id, ...(parentShopOrderId && parentShopOrderId !== id ? { parentId: parentShopOrderId } : {}) });
+      continue;
+    }
+    if (classified.kind === "unknown") { unrecognizedStatusCount++; continue; }
 
-    const isPending = mapped === "refunding" && (statusCode === 6 || /待商家(?:同意|处理|审核)|退款待处理|退货待处理|申请退款|申请退货/.test(statusText)) && !/待买家退货|待商家收货|退货中|已同意/.test(statusText);
-    const stage: "pending_review" | "confirmed" = isPending ? "pending_review" : "confirmed";
     for (const externalOrderId of targetIds) {
       const candidate: ParsedAftersaleRow = {
         externalOrderId,
         ...(parentShopOrderId && parentShopOrderId !== externalOrderId ? { parentExternalOrderId: parentShopOrderId } : {}),
-        refundStatus: mapped, stage,
+        refundStatus: classified.refundStatus,
+        stage: classified.stage,
         ...(returnTrackingNo ? { returnTrackingNo } : {}),
         ...(reason ? { reason } : {}),
       };
       if (shouldReplaceAftersale(byOrder.get(externalOrderId), candidate)) byOrder.set(externalOrderId, candidate);
     }
   }
-  for (const id of byOrder.keys()) closedOrderIds.delete(id);
+  const activeSet = new Set<string>();
+  for (const row of byOrder.values()) {
+    activeSet.add(row.externalOrderId);
+    if (row.parentExternalOrderId) activeSet.add(row.parentExternalOrderId);
+  }
+  const closedOrderIds = new Set<string>();
+  for (const entry of closedEntries) {
+    if (activeSet.has(entry.id) || (entry.parentId && activeSet.has(entry.parentId))) continue;
+    closedOrderIds.add(entry.id);
+  }
   return {
     rows: [...byOrder.values()],
     ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
@@ -364,7 +374,7 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
 export interface ParsedParcelLogisticsRow extends DouyinLogisticsCsvRow { parentExternalOrderId?: string; }
 export interface ParsedParcelCenterResult {
   logisticsRows: ParsedParcelLogisticsRow[];
-  anomalyItems: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; anomalyTypes: string[]; anomalyDesc?: string }>;
+  anomalyItems: Array<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo: string; carrierCode?: string; anomalyTypes: string[]; anomalyDesc?: string }>;
   pickupScheduledOnlyCount: number; pickedUpCount: number; signedCount: number; cancelledSkipped?: number;
 }
 
@@ -465,7 +475,9 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
       });
       if (anomalyTypes.length > 0) {
         anomalyItems.push({
-          externalOrderId, trackingNo: trackNo, ...(carrierCode ? { carrierCode } : {}), anomalyTypes,
+          externalOrderId,
+          ...(parentExternalOrderId ? { parentExternalOrderId } : {}),
+          trackingNo: trackNo, ...(carrierCode ? { carrierCode } : {}), anomalyTypes,
           ...(descParts.length > 0 ? { anomalyDesc: descParts.join("；").slice(0, 280) } : {}),
         });
       }
@@ -615,7 +627,6 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
     const billKey = rawBillId ? `${trackingNo}|id:${rawBillId}` : `${trackingNo}|${asStr(row.feeCategoryId ?? row.feeName)}|${amountFen}|${asStr(row.settlementTime ?? row.settleTime ?? row.bizTime ?? row.orderId)}`;
     if (seen.has(billKey)) { duplicatesSkipped++; continue; }
     seen.add(billKey);
-    if (amountFen < 0 && asStr(ext?.charge_node).includes("Order_Canceled")) { cancelledRefundRowsSkipped++; continue; }
 
     const sortTsMs = parseSettlementTsMs(row.settleTime ?? row.settlementTime ?? row.bizTime ?? row.billTime ?? row.createTime ?? row.gmtCreate);
     const group = billsByTrack.get(trackingNo) ?? [];
@@ -675,7 +686,12 @@ export function mergeDoudianAftersaleResponses(responses: ReadonlyArray<{ url?: 
     for (const cid of p.closedOrderIds ?? []) closedOrderIds.add(cid);
     for (const row of p.rows) if (shouldReplaceAftersale(byOrderId.get(row.externalOrderId), row)) byOrderId.set(row.externalOrderId, row);
   }
-  for (const id of byOrderId.keys()) closedOrderIds.delete(id);
+  const activeSet = new Set<string>();
+  for (const row of byOrderId.values()) {
+    activeSet.add(row.externalOrderId);
+    if (row.parentExternalOrderId) activeSet.add(row.parentExternalOrderId);
+  }
+  for (const id of activeSet) closedOrderIds.delete(id);
   return {
     rows: [...byOrderId.values()],
     ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
@@ -704,7 +720,11 @@ export function mergeDoudianParcelResponses(responses: ReadonlyArray<{ url?: str
     for (const anom of p.anomalyItems) {
       const key = `${anom.externalOrderId}|${anom.trackingNo}`;
       const prev = anomalyByKey.get(key);
-      anomalyByKey.set(key, prev ? { ...prev, ...anom, anomalyTypes: [...new Set([...prev.anomalyTypes, ...anom.anomalyTypes])] } : anom);
+      anomalyByKey.set(key, prev ? {
+        ...prev, ...anom,
+        ...(anom.parentExternalOrderId || prev.parentExternalOrderId ? { parentExternalOrderId: anom.parentExternalOrderId ?? prev.parentExternalOrderId } : {}),
+        anomalyTypes: [...new Set([...prev.anomalyTypes, ...anom.anomalyTypes])],
+      } : anom);
     }
   }
   const logisticsRows = [...byKey.values()];

@@ -89,7 +89,7 @@ export interface CommitDouyinBatchSummary {
 
 export async function commitDouyinBatchToCloud<
   TOrder extends { externalOrderId: string; parentExternalOrderId?: string },
-  TRefund extends { externalOrderId: string },
+  TRefund extends { externalOrderId: string; parentExternalOrderId?: string },
 >(params: {
   cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
   orderRows: readonly TOrder[]; refundRows: readonly TRefund[]; closedRefundExternalIds?: readonly string[];
@@ -99,7 +99,34 @@ export async function commitDouyinBatchToCloud<
   const chunkSize = Math.max(1, params.chunkSize ?? 250);
   const orderChunks = chunkArray(params.orderRows, chunkSize);
   const refundChunks = chunkArray(params.refundRows, chunkSize);
-  const closedChunks = chunkArray(params.closedRefundExternalIds ?? [], Math.max(1, params.closedChunkSize ?? chunkSize));
+
+  const activeRefundIdSet = new Set<string>();
+  const refundsByKey = new Map<string, TRefund[]>();
+  const addRefundKey = (key: string | undefined, row: TRefund) => {
+    const clean = key?.trim();
+    if (!clean) return;
+    activeRefundIdSet.add(clean);
+    const list = refundsByKey.get(clean);
+    if (list) list.push(row); else refundsByKey.set(clean, [row]);
+  };
+  for (const r of params.refundRows) {
+    addRefundKey(r.externalOrderId, r);
+    addRefundKey(r.parentExternalOrderId, r);
+  }
+  for (const o of params.orderRows) {
+    const oid = o.externalOrderId.trim();
+    const opid = o.parentExternalOrderId?.trim();
+    if (oid && opid && (activeRefundIdSet.has(oid) || activeRefundIdSet.has(opid))) {
+      activeRefundIdSet.add(oid);
+      activeRefundIdSet.add(opid);
+    }
+  }
+  const cleanClosedIds = [...new Set(
+    (params.closedRefundExternalIds ?? [])
+      .map((s) => String(s ?? "").trim())
+      .filter((id) => Boolean(id) && !activeRefundIdSet.has(id)),
+  )];
+  const closedChunks = chunkArray(cleanClosedIds, Math.max(1, params.closedChunkSize ?? chunkSize));
   if (params.skipWhenAllEmpty && !orderChunks.length && !refundChunks.length && !closedChunks.length) {
     return { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 };
   }
@@ -137,11 +164,20 @@ export async function commitDouyinBatchToCloud<
       await send({ orderRows: [], refundRows: [], closedRefundExternalIds: cc, confirmZeroRefundsToday, ...autoOpt(false) });
     }
     for (let i = 0; i < orderChunks.length; i++) {
+      const chunk = orderChunks[i]!;
       const isLastOrderChunk = i === orderChunks.length - 1;
+      const chunkRefundSet = new Set<TRefund>();
+      for (const o of chunk) {
+        const oid = o.externalOrderId.trim();
+        const opid = o.parentExternalOrderId?.trim();
+        if (oid) for (const r of refundsByKey.get(oid) ?? []) chunkRefundSet.add(r);
+        if (opid) for (const r of refundsByKey.get(opid) ?? []) chunkRefundSet.add(r);
+      }
+      const chunkRefunds = [...chunkRefundSet];
       await send({
-        orderRows: orderChunks[i]!,
-        refundRows: [],
-        confirmZeroRefundsToday,
+        orderRows: chunk,
+        refundRows: chunkRefunds,
+        confirmZeroRefundsToday: chunkRefunds.length === 0 && confirmZeroRefundsToday,
         ...autoOpt(Boolean(params.autoDispatchNow) && isLastOrderChunk),
       });
     }

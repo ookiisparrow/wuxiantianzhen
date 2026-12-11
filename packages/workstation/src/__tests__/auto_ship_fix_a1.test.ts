@@ -552,15 +552,15 @@ test("[P1-03 & P1-09] parseGroupOrderIds uses nullish coalescing and commitDouyi
   });
 
   assert.equal(summary.createdPackages, 5);
-  assert.equal(summary.cancelledPreMake, 5);
+  assert.equal(summary.cancelledPreMake, 10);
   assert.equal(summary.autoDispatchedCount, 1);
-  // Expect: 3 refund chunks, then 2 closed chunks, then 3 order chunks = 8 calls
+  // Expect: 3 refund chunks, then 2 closed chunks, then 3 order chunks (with matching same-batch refunds attached) = 8 calls
   assert.equal(calls.length, 8);
   assert.deepEqual(calls.slice(0, 3).map((c) => (c.refundRows as unknown[]).length), [2, 2, 1]);
   assert.deepEqual(calls.slice(0, 3).map((c) => (c.orderRows as unknown[]).length), [0, 0, 0]);
   assert.deepEqual(calls.slice(3, 5).map((c) => (c.closedRefundExternalIds as unknown[]).length), [2, 1]);
   assert.deepEqual(calls.slice(5, 8).map((c) => (c.orderRows as unknown[]).length), [2, 2, 1]);
-  assert.deepEqual(calls.slice(5, 8).map((c) => (c.refundRows as unknown[]).length), [0, 0, 0]);
+  assert.deepEqual(calls.slice(5, 8).map((c) => (c.refundRows as unknown[]).length), [2, 2, 1]);
   // autoDispatchNow must be false on all refund/closed/non-final order chunks, true ONLY on the last order chunk
   assert.deepEqual(calls.map((c) => c.autoDispatchNow), [false, false, false, false, false, false, false, true]);
   assert.deepEqual(calls.map((c) => c.confirmZeroRefundsToday), Array(8).fill(false));

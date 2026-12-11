@@ -23,7 +23,7 @@ export interface ChannelRouterOptions {
   activeDriver: ChannelDriverKind; egoDriver: SalesChannelPort; openApiDriver?: SalesChannelPort; fallbackOutputDir?: string;
 }
 
-const RETHROW_RE = /CAPTCHA_REQUIRED|滑块|安全验证|建品前置校验拦截|违禁|禁用词|合规红线|低于成本底线|低于 BOM 核算材料费|商家编码.*非法|商品标题.*字节/i;
+const RETHROW_RE = /ABORTED|RISK_PAUSED|LIVE_DOUDIAN_WRITE_BLOCKED|CAPTCHA_REQUIRED|滑块|安全验证|建品前置校验拦截|违禁|禁用词|合规红线|低于成本底线|低于 BOM 核算材料费|商家编码.*非法|商品标题.*字节/i;
 
 export function shouldRethrowWithoutXlsxFallback(err: unknown): boolean {
   return isAuthExpiredError(err) || (err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR) || RETHROW_RE.test(errMsg(err));
