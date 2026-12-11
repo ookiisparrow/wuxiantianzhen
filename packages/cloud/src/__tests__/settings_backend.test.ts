@@ -78,6 +78,51 @@ test("Device session lifecycle: issue with deviceType, sanitized list (zero secr
   assert.equal((await h.callErr("admin.refreshSession", { deviceId: issued1.deviceId, refreshToken: issued1.refreshToken }, { nowUtcMs: h.now + 72_000 })).code, ERROR_CODES.FORBIDDEN);
 });
 
+test("Device session deduplication, replaceExisting opt-out, bulk revokeAll, and stateless persistDevice=false login", async () => {
+  const passcode = "WxtzAdmin2026!";
+  const h = createHarness({ extra: { adminPasscode: passcode } });
+
+  const stateless = await h.callOk("admin.login", { passcode, operatorId: "usr_admin_smoke", persistDevice: false }, { nowUtcMs: h.now });
+  assert.equal(typeof stateless.token, "string");
+  assert.equal(stateless.deviceId, undefined);
+  assert.equal((await h.admin("admin.listDeviceSessions", {}, h.now + 100)).length, 0);
+
+  const first = await h.admin("admin.issueDeviceSession", { deviceLabel: "杭州主控机 Win11", deviceType: "win11_helper" }, h.now + 1000);
+  assert.equal(first.replacedDeviceIds, undefined);
+  const second = await h.admin("admin.issueDeviceSession", { deviceLabel: "杭州主控机 Win11", deviceType: "win11_helper" }, h.now + 2000);
+  assert.deepEqual(second.replacedDeviceIds, [first.deviceId]);
+  const listAfterDedup = await h.admin("admin.listDeviceSessions", {}, h.now + 2500);
+  assert.equal(listAfterDedup.filter((d: any) => d.active).length, 1);
+  assert.equal(listAfterDedup.find((d: any) => d.deviceId === first.deviceId)?.revoked, true);
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: first.token, nowUtcMs: h.now + 2600 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.refreshSession", { deviceId: first.deviceId, refreshToken: first.refreshToken }, { nowUtcMs: h.now + 2600 })).code, ERROR_CODES.FORBIDDEN);
+
+  const otherLabel = await h.admin("admin.issueDeviceSession", { deviceLabel: "备用 Chrome 伴侣", deviceType: "chrome_ext" }, h.now + 3000);
+  assert.equal(otherLabel.replacedDeviceIds, undefined);
+  assert.equal((await h.admin("admin.listDeviceSessions", {}, h.now + 3100)).filter((d: any) => d.active).length, 2);
+
+  const loginDev1 = await h.callOk("admin.login", { passcode, operatorId: "usr_admin_test", persistDevice: true, deviceLabel: "杭州主控机 Win11", deviceType: "win11_helper" }, { nowUtcMs: h.now + 3500 });
+  assert.deepEqual(loginDev1.replacedDeviceIds, [second.deviceId]);
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: second.token, nowUtcMs: h.now + 3600 })).code, ERROR_CODES.FORBIDDEN);
+
+  const dupKept = await h.admin("admin.issueDeviceSession", { deviceLabel: "杭州主控机 Win11", deviceType: "win11_helper", replaceExisting: false }, h.now + 4000);
+  assert.equal(dupKept.replacedDeviceIds, undefined);
+  const activeBeforeBulk = (await h.admin("admin.listDeviceSessions", {}, h.now + 4100)).filter((d: any) => d.active);
+  assert.equal(activeBeforeBulk.length, 3);
+  assert.equal(activeBeforeBulk.filter((d: any) => d.name === "杭州主控机 Win11").length, 2);
+
+  const bulk = await h.admin("admin.revokeDeviceSession", { revokeAll: true, keepDeviceId: dupKept.deviceId }, h.now + 5000);
+  assert.equal(bulk.revoked, true);
+  assert.equal(bulk.revokedCount, 2);
+  assert.equal(bulk.keptDeviceId, dupKept.deviceId);
+  assert.deepEqual(new Set(bulk.revokedDeviceIds), new Set([otherLabel.deviceId, loginDev1.deviceId]));
+  const activeAfterBulk = (await h.admin("admin.listDeviceSessions", {}, h.now + 5100)).filter((d: any) => d.active);
+  assert.deepEqual(activeAfterBulk.map((d: any) => d.deviceId), [dupKept.deviceId]);
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: otherLabel.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
+  assert.equal((await h.callErr("admin.overview", {}, { adminToken: loginDev1.token, nowUtcMs: h.now + 5200 })).code, ERROR_CODES.FORBIDDEN);
+  assert.ok(await h.callOk("admin.listDeviceSessions", {}, { adminToken: dupKept.token, nowUtcMs: h.now + 5200 }));
+});
+
 test("Bag stickers: auto-generation with prefix & CSV, same-day collision safety, low-stock <10 queue, solo/yarn replenish, and re-trigger on consumption", async () => {
   const h = createHarness();
   await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_low1", { weaverNo: "ZJ26101", realName: "林梅", regionCode: "jzh" }));

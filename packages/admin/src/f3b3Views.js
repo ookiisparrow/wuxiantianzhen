@@ -622,7 +622,9 @@ function renderSettingsAutoSection(cfg) {
     ["autoShip", "到点自动预约快递", "autopilotEnabled"], ["autoCancel", "没揽收就退的，自动取消快递", "autoCancelUnpickedRefunds"],
     ["autoSkipAddr", "有人地址不对时，先发其他人", "autoSkipBadAddress"], ["autoResume", "填完地址或过完验证，自动接着发", "autoResumeAfterVerify"],
     ["autoRecon", "每天自动核对运单和运费", "autoReconcileDaily"], ["deskNotify", "出问题时在电脑弹窗提醒", "desktopNotifyEnabled"],
+    ["alertWebhook", "出问题或发件完成时推送手机提醒", "alertWebhookEnabled"],
   ];
+  const webhookPh = wsCfg.hasAlertWebhook ? `已配置（${wsCfg.alertWebhookMasked || "已脱敏"}），留空不改` : "https://open.feishu.cn/open-apis/bot/v2/hook/...";
   return `<div class="col g16">
     <div class="fx-b"><h2 class="type-title">自动规则</h2><button class="btn btn-primary btn-sm tap-btn" id="btnSaveAllCfg" type="button">保存</button></div>
     <div class="grouped-list">
@@ -635,7 +637,13 @@ function renderSettingsAutoSection(cfg) {
     </div>
     <div class="col"><div class="sec-subheading">自动帮我做这些</div>
     <div class="grouped-list">${switches.map(([id, lbl, key]) => grpRow(`<div class="min0"><span id="swLbl_${id}" class="grouped-row-label">${esc(lbl)}</span></div>`,
-      swBtn(wsCfg[key] !== false, `aria-labelledby="swLbl_${id}" data-ws-bool="${key}"${dis ? " disabled" : ""}`))).join("")}</div></div>
+      swBtn(wsCfg[key] !== false, `aria-labelledby="swLbl_${id}" data-ws-bool="${key}"${dis ? " disabled" : ""}`))).join("")}
+      ${grpRow('<label for="inpWsAlertWebhook" class="grouped-row-label">手机提醒机器人地址（飞书 / 企微 / 钉钉 / Bark）</label>',
+        `<div class="fx g6 w100"><input id="inpWsAlertWebhook" class="grouped-input w100" type="url" value="" placeholder="${esc(webhookPh)}" ${dis ? "disabled" : ""} />`
+          + `${btn("btn-primary btn-sm tap-btn shrink0", "保存推送", `id="btnSaveAlertWebhook"${dis ? " disabled" : ""}`)}`
+          + `${btn("btn-ghost btn-sm tap-btn shrink0", "发测试提醒", `id="btnTestAlertWebhook"${dis ? " disabled" : ""}`)}`
+          + `${wsCfg.hasAlertWebhook ? btn("btn-ghost btn-sm tap-btn shrink0", "清空", `id="btnClearAlertWebhook"${dis ? " disabled" : ""}`) : ""}</div>`,
+        'col" style="align-items:stretch')}</div></div>
     ${foldBox("排单时间、发件档位与毛线换算（平时不用改）", `<div class="fx-b"><span class="q-sub">自动发件档位</span>${fx6(pillBar([["assist", "只填单"], ["confirm", "确认后发"], ["full", "全自动"]], STATE.mode, "data-mode"))}</div>
       <div class="price-grid-3">${fldGrid([
         ["cfgDispStart", "每天派单开始", cfg.dispatch.dispatchStart], ["cfgDispEnd", "每天派单结束", cfg.dispatch.dispatchEnd],
@@ -757,6 +765,21 @@ function renderSettingsMoneySection(cfg) {
 
 function renderSettingsDeviceSection(cfg) {
   const devices = cfg.devices || [], has30d = Boolean(STATE.wsSnapshot?.config?.hasDeviceRefreshToken);
+  const activeDevices = devices.filter((d) => d.active && !d.revoked);
+  const inactiveDevices = devices.filter((d) => !d.active || d.revoked);
+  const curWsDeviceId = STATE.wsOnline ? String(STATE.wsSnapshot?.config?.deviceId || "").trim() : "";
+  const canPruneDevices = curWsDeviceId
+    ? activeDevices.some((d) => d.deviceId !== curWsDeviceId)
+    : activeDevices.length > 0;
+  const renderDevRow = (d) => {
+    const isActive = Boolean(d.active && !d.revoked);
+    const isCurWs = isActive && Boolean(curWsDeviceId && d.deviceId === curWsDeviceId);
+    return ri(
+      `<div><strong>${esc(d.name || d.deviceId)}</strong> ${badge(isActive ? "b-ok" : "b-muted", d.revoked ? "已停用" : d.active ? "生效中" : "已过期")}${isCurWs ? ` ${badge("b-brand", "本机当前")}` : ""}
+        <div class="q-sub">${esc(DEVICE_TYPE_LABELS[d.deviceType] || d.deviceType || "设备")} · 到期 ${esc(formatCstDateTime(d.expiresAt))}</div></div>`,
+      !d.revoked ? btn("btn-danger btn-xs", "停用", `data-revoke-dev="${esc(d.deviceId)}"`) : "",
+    );
+  };
   const incs = Array.isArray(STATE.wsRiskIncidents) ? STATE.wsRiskIncidents.slice(0, 8) : [];
   const riskHtml = !STATE.wsOnline ? `<div class="q-sub">连接本地电脑助手后可查看历史验证记录</div>`
     : !incs.length ? `<div class="q-sub">近期没有触发抖店验证记录</div>`
@@ -768,6 +791,12 @@ function renderSettingsDeviceSection(cfg) {
       )).join("")}</div>`;
   const devStatus = STATE.wsOnline ? (has30d ? "30 天免登录生效中" : "助手在线 · 建议开启 30 天免登录") : "助手未连接";
   const refDis = !STATE.wsOnline || STATE.wsRiskIncidentsLoading ? " disabled" : "";
+  const activeHtml = activeDevices.length
+    ? activeDevices.map(renderDevRow).join("")
+    : `<div class="q-sub">${inactiveDevices.length ? "暂无生效中的授权设备。" : "暂无已授权设备。"}</div>`;
+  const inactiveHtml = inactiveDevices.length
+    ? `<details class="q-sub" style="margin-top:4px"><summary style="cursor:pointer">查看已停用/已过期历史记录（${inactiveDevices.length} 条）</summary><div class="col g6" style="margin-top:6px">${inactiveDevices.map(renderDevRow).join("")}</div></details>`
+    : "";
   return `<div class="col g16">
     <h2 class="type-title">本机与表格</h2>
     <div class="grouped-list">
@@ -785,7 +814,7 @@ function renderSettingsDeviceSection(cfg) {
       ${btn("btn-card tap-btn", "读取下载的表格", `data-ws-action="scan-hotfolder"${!STATE.wsOnline ? " disabled" : ""}`)}
       ${btn("btn-card tap-btn", "检查系统状态", 'id="btnRunFullSelfCheck"')}${btn("btn-card tap-btn", "手动导入表格", 'data-tab="csv"')}
     </div>
-    ${cardBox(`<strong class="fs-md">30 天免登录设备授权</strong>
+    ${cardBox(`<div class="fx-b"><strong class="fs-md">30 天免登录设备授权（生效中 ${activeDevices.length} 台）</strong>${canPruneDevices ? btn("btn-soft btn-xs tap-btn", curWsDeviceId ? "一键清理其他设备" : "一键清理全部旧设备", 'id="btnPruneOtherDevices"') : ""}</div>
       <div class="fx">${selBox("selDevType", [["win11_helper", "电脑助手"], ["chrome_ext", "客服浏览器插件"]], STATE.newDeviceType, ' aria-label="设备类型"')}
         <input id="inpDevName" class="grouped-input f1" value="${esc(STATE.newDeviceName || "")}" placeholder="设备备注，如 工作室主电脑" style="min-width:170px" />
         <button class="btn btn-primary btn-sm tap-btn" id="btnIssueDevice" type="button">生成 30 天配对码</button></div>
@@ -793,11 +822,7 @@ function renderSettingsDeviceSection(cfg) {
           ${btn("btn-primary btn-xs", "复制配对码", `data-copy-txt="${esc(STATE.issuedDeviceBanner.pairingCode)}" data-copy-lbl="配对码"`)}
           ${btn("btn-ghost btn-xs", "收起", 'id="btnDismissIssuedBanner"')}</div></div>
         <div class="mono-code break" style="font-size:11px">${esc(STATE.issuedDeviceBanner.pairingCode)}</div>`, ' id="issuedDeviceBanner" style="border-color:var(--brand-line);background:var(--brand-soft)"') : ""}
-      <div id="authorizedDevicesList" class="col g6">${devices.length ? devices.map((d) => ri(
-        `<div><strong>${esc(d.name || d.deviceId)}</strong> ${badge(d.active && !d.revoked ? "b-ok" : "b-muted", d.revoked ? "已停用" : d.active ? "生效中" : "已过期")}
-          <div class="q-sub">${esc(DEVICE_TYPE_LABELS[d.deviceType] || d.deviceType || "设备")} · 到期 ${esc(formatCstDateTime(d.expiresAt))}</div></div>`,
-        !d.revoked ? btn("btn-danger btn-xs", "停用", `data-revoke-dev="${esc(d.deviceId)}"`) : "",
-      )).join("") : `<div class="q-sub">暂无已授权设备。</div>`}</div>`)}
+      <div id="authorizedDevicesList" class="col g6">${activeHtml}${inactiveHtml}</div>`)}
     ${cardBox(`<div class="fx-b"><strong class="fs-md">最近风控验证记录</strong>${btn("btn-ghost btn-xs tap-btn", STATE.wsRiskIncidentsLoading ? "刷新中…" : "刷新", `data-refresh-risk-incidents${refDis}`)}</div>${riskHtml}`)}
   </div>`;
 }
@@ -805,7 +830,8 @@ function renderSettingsMoreSection(cfg) {
   const an = STATE.analytics || { styleMetrics: [] }, lim = Math.max(1, Number(cfg.entity.doudianSlotLimit || 500));
   const pct = (n) => Math.min(100, Math.round((Number(n || 0) / lim) * 100));
   const dlq = STATE.deadLetters || [], h = STATE.health;
-  const hTxt = h ? `云端状态：${h.status === "green" ? "正常" : h.status === "yellow" ? "有提醒" : "需处理"} · ${esc(h.checks?.ledgerReconcile?.summary || "账本平衡")} · 更新于 ${esc(formatCstDateTime(h.checkedAt))}` : "";
+  const hbSum = h?.checks?.workstationHeartbeat?.summary ? ` · ${esc(h.checks.workstationHeartbeat.summary)}` : "";
+  const hTxt = h ? `云端状态：${h.status === "green" ? "正常" : h.status === "yellow" ? "有提醒" : "需处理"} · ${esc(h.checks?.ledgerReconcile?.summary || "账本平衡")}${hbSum} · 更新于 ${esc(formatCstDateTime(h.checkedAt))}` : "";
   return `<div class="col g16"><h2 class="type-title">更多设置</h2>
     ${foldBox("主体切换（个体户 / 公司）与微信收款号", `<div class="price-grid-3">
         <label class="fld"><span class="q-sub">当前主体</span>${selBox("cfgLegalEntity", [["sole_prop", "个体工商户"], ["ltd", "有限责任公司"]], cfg.entity.legalEntityId)}</label>

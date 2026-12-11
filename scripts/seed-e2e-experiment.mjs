@@ -113,7 +113,7 @@ async function createAdminClient(target) {
   if (!apiUrl || !passcode) throw new Error("Missing WXTZ_CLOUD_API_URL or WXTZ_ADMIN_PASSCODE in .env.cloud.local");
   const loginJson = await (await fetch(apiUrl, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "admin.login", payload: { passcode, operatorId: "usr_admin_e2e_seed" } }),
+    body: JSON.stringify({ action: "admin.login", payload: { passcode, operatorId: "usr_admin_e2e_seed", persistDevice: false } }),
   })).json();
   if (!loginJson?.ok || !loginJson?.data?.token) throw new Error(`Cloud admin.login failed: ${JSON.stringify(loginJson)}`);
   return { label: `CLOUD (${new URL(apiUrl).host})`, apiUrl, token: loginJson.data.token };

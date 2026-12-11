@@ -35,8 +35,12 @@ export function createAdminApiClient(opts: AdminClientOptions) {
 
   return {
     invoke,
-    login: (passcode: string, operatorId?: string) =>
-      invoke<{ token: string; expiresAt: number; sub: string }>("admin.login", { passcode, ...(operatorId ? { operatorId } : {}) }),
+    login: (passcode: string, operatorId?: string, opts?: { persistDevice?: boolean }) =>
+      invoke<{ token: string; expiresAt: number; sub: string }>("admin.login", {
+        passcode,
+        persistDevice: opts?.persistDevice ?? false,
+        ...(operatorId ? { operatorId } : {}),
+      }),
     getOverview: () => invoke("admin.overview"),
     previewDouyinCsv: (p: DouyinCsvParams) => invoke("admin.previewDouyinCsv", p),
     commitDouyinCsv: (p: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number; autoDispatchNow?: boolean }) =>
@@ -51,8 +55,10 @@ export function createAdminApiClient(opts: AdminClientOptions) {
     getSettingsSnapshot: () => invoke("admin.getSettingsSnapshot"),
     updateSettings: (p: Record<string, unknown>) => invoke("admin.updateSettings", p),
     listDeviceSessions: () => invoke("admin.listDeviceSessions"),
-    issueDeviceSession: (p?: { deviceLabel?: string; deviceType?: "win11_helper" | "chrome_ext" }) => invoke("admin.issueDeviceSession", p ?? {}),
-    revokeDeviceSession: (deviceId: string) => invoke("admin.revokeDeviceSession", { deviceId }),
+    issueDeviceSession: (p?: { deviceLabel?: string; deviceType?: "win11_helper" | "chrome_ext"; replaceExisting?: boolean }) =>
+      invoke("admin.issueDeviceSession", p ?? {}),
+    revokeDeviceSession: (p: string | { deviceId?: string; revokeAll?: boolean; keepDeviceId?: string }) =>
+      invoke("admin.revokeDeviceSession", typeof p === "string" ? { deviceId: p } : p),
     generateBagStickers: (p: { weaverId: string; qty?: number; batchId?: string; codes?: string[] }) => invoke("admin.generateBagStickers", p),
     recordBagStickerReplenish: (p: { weaverId: string; mode: "solo" | "yarn"; qty?: number; note?: string }) => invoke("admin.recordBagStickerReplenish", p),
     listTickets: (p: TicketFilter = {}) => invoke("admin.listTickets", p),

@@ -717,6 +717,41 @@ const TOGGLE_STATE_ID = { btnToggleLowBagQueue: "showAllLowBagQueue", btnToggleL
 const RUN_ID_ACTIONS = {
   btnRefreshHealth: ["系统体检", async () => { await loadSystemHealth(); renderAll(); showToast(`健康巡检已刷新（${STATE.health?.status || "ok"}）`); }],
   btnWsStopNow: ["停止任务", async () => { await callWorkstation("/api/workstation/stop", {}); showToast("已通知本机工作站停止当前任务"); }],
+  btnSaveAlertWebhook: ["保存手机推送", async () => {
+    const inp = $("inpWsAlertWebhook"), url = String(inp?.value ?? "").trim();
+    if (!url) return showToast("请输入 https:// 机器人地址");
+    await callWsSnap("/api/workstation/config", { alertWebhookUrl: url, alertWebhookEnabled: true });
+    if (inp) inp.value = "";
+    addLog("已保存手机推送机器人地址"); safeRenderAll(); showToast("已保存手机推送地址");
+  }],
+  btnClearAlertWebhook: ["清空手机推送", async () => {
+    await callWsSnap("/api/workstation/config", { alertWebhookUrl: "" });
+    addLog("已清空手机推送机器人地址"); safeRenderAll(); showToast("已清空手机推送地址");
+  }],
+  btnTestAlertWebhook: ["发送测试提醒", async () => {
+    const url = String($("inpWsAlertWebhook")?.value ?? "").trim();
+    const res = await callWorkstation("/api/workstation/alert/test", url ? { webhookUrl: url } : {});
+    const provider = res?.provider || "webhook";
+    if (res?.sent === false || res?.ok === false || res?.delivered === false || res?.skipped === true) {
+      const detail = res?.error || res?.skippedReason || res?.reason || res?.message || "发送未成功";
+      addLog(`测试提醒发送失败（${provider}）：${detail}`);
+      return showToast(`测试提醒失败（${provider}）：${detail}`, 5000);
+    }
+    const msg = `已发送测试提醒（${provider}）`;
+    addLog(msg); showToast(msg);
+  }],
+  btnPruneOtherDevices: ["清理多余设备", async () => {
+    const keepDeviceId = STATE.wsOnline ? String(STATE.wsSnapshot?.config?.deviceId || "").trim() : "";
+    const res = await callAdmin("admin.revokeDeviceSession", { revokeAll: true, ...(keepDeviceId ? { keepDeviceId } : {}) });
+    const count = Number(res?.revokedCount || 0);
+    if (count > 0 && STATE.issuedDeviceBanner && STATE.issuedDeviceBanner.deviceId !== keepDeviceId) STATE.issuedDeviceBanner = null;
+    await loadSettings();
+    safeRenderAll();
+    const msg = count > 0
+      ? `已清理 ${count} 台多余授权设备${keepDeviceId ? "（已保留当前本机工作站）" : ""}`
+      : "当前没有多余的授权设备";
+    addLog(msg); showToast(msg);
+  }],
   btnProdPubMini: ["发布云端与小程序", () => handlePublishProduct(false)], btnProdPubAll: ["发布三端并克隆抖店", () => handlePublishProduct(true)],
   btnProdDownloadXlsx: ["下载建品 .xlsx", () => handleDownloadProductXlsx()],
   btnSaveAllCfg: ["保存排产参数", handleSaveAllScheduleSettings], btnSaveEntityCfg: ["保存主体配置", handleSaveEntitySettings],
@@ -749,7 +784,7 @@ const CLICK_BY_ID = {
   btnHelperStatus: () => { if (!STATE.wsOnline) connectWorkstationWs(handleWorkstationWsUpdate); openModal("selfCheckModal", renderSelfCheckModalBody); },
   btnGrantWorkstation30d: () => runAction(async () => {
     if (!STATE.wsOnline) throw new Error("请先连接本机电脑助手再授权");
-    const d = await callAdmin("admin.issueDeviceSession", { deviceLabel: "本机自动值守工作站", deviceType: "win11_helper" });
+    const d = await callAdmin("admin.issueDeviceSession", { deviceLabel: "本机自动值守工作站", deviceType: "win11_helper", replaceExisting: true });
     await callWorkstation("/api/workstation/config", { cloudEndpointUrl: STATE.endpointUrl, cloudAdminToken: d.token || STATE.adminToken, deviceId: d.deviceId, deviceRefreshToken: d.refreshToken });
     await loadSettings().catch(() => {});
     addLog(`已为本机工作站签发 30 天无人值守凭证（${d.deviceId}）`); showToast("已授权本机 30 天无人值守，关掉网页也不会掉线", 4500);
@@ -851,7 +886,7 @@ const CLICK_BY_ID = {
     const deviceType = $("selDevType")?.value === "chrome_ext" ? "chrome_ext" : "win11_helper";
     const deviceLabel = val("inpDevName") || (deviceType === "chrome_ext" ? "Chrome 飞鸽伴侣" : "Win11 电脑助手");
     STATE.newDeviceType = deviceType; STATE.newDeviceName = "";
-    const data = await callAdmin("admin.issueDeviceSession", { deviceLabel, deviceType }), pairingCode = encodePairingCode(STATE.endpointUrl, data);
+    const data = await callAdmin("admin.issueDeviceSession", { deviceLabel, deviceType, replaceExisting: true }), pairingCode = encodePairingCode(STATE.endpointUrl, data);
     STATE.issuedDeviceBanner = { deviceId: data.deviceId, pairingCode, label: deviceLabel };
     let hint = "";
     if (deviceType === "chrome_ext") {

@@ -108,6 +108,33 @@ async function persistNewDeviceSession(ctx: CloudRequestContext, operatorSub: st
   await ctx.db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: `${DEVICE_SESSION_PREFIX}${deviceId}`, kind: "admin_device_session", value: { ...val }, updatedAt: now });
   return { deviceId, deviceLabel: cleanLabel, deviceType, tokenPreview, createdAt: now, refreshToken, refreshExpiresAt };
 }
+async function revokeMatchingActiveDeviceSessions(
+  db: CloudRequestContext["db"],
+  opts: { now: number; keepDeviceId?: string; sub?: string; deviceType?: AdminDeviceType; deviceLabel?: string; revokeAllActive?: boolean },
+): Promise<string[]> {
+  const docs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, { kind: "admin_device_session" }, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX));
+  const revokedIds: string[] = [];
+  for (const doc of docs) {
+    const val = (doc.value ?? {}) as Partial<AdminDeviceSessionValue>;
+    if (val.revoked === true || typeof val.expiresAt !== "number" || val.expiresAt <= opts.now) continue;
+    const deviceId = doc._id.slice(DEVICE_SESSION_PREFIX.length);
+    if (opts.keepDeviceId && deviceId === opts.keepDeviceId) continue;
+    if (!opts.revokeAllActive) {
+      const docType: AdminDeviceType = val.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper";
+      const docLabel = typeof val.deviceLabel === "string" ? val.deviceLabel : "doudian-copilot";
+      if (val.sub !== opts.sub || docType !== opts.deviceType || docLabel !== opts.deviceLabel) continue;
+    }
+    const res = await db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      doc._id,
+      (cur) => (cur.value as Partial<AdminDeviceSessionValue> | undefined)?.revoked !== true,
+      (cur) => ({ _id: doc._id, kind: "admin_device_session", value: { ...(cur.value as Record<string, unknown>), revoked: true }, updatedAt: opts.now }),
+    );
+    markAdminDeviceRevoked(db as object, deviceId);
+    if (res.updated) revokedIds.push(deviceId);
+  }
+  return revokedIds;
+}
 async function listSanitizedDeviceSessions(db: CloudRequestContext["db"], now: number) {
   const docs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, { kind: "admin_device_session" }, (d) => d._id.startsWith(DEVICE_SESSION_PREFIX));
   return docs.map((doc) => {
@@ -204,10 +231,18 @@ export const routes: RouteMap = {
       await recordAdminAudit(ctx.db, { actorUserId: operatorSub, action: "admin.login", summary: "运营后台网页口令登录签发短效管理凭证（不落库 30 天设备会话）", nowUtcMs: now });
       return { token, expiresAt: exp, sub: operatorSub };
     }
+    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? true;
     const dev = await persistNewDeviceSession(ctx, operatorSub, expected, now, deviceName ?? deviceLabel, deviceType ?? "win11_helper");
+    const replacedDeviceIds = replaceExisting
+      ? await revokeMatchingActiveDeviceSessions(ctx.db, { now, keepDeviceId: dev.deviceId, sub: operatorSub, deviceType: dev.deviceType, deviceLabel: dev.deviceLabel })
+      : [];
     const token = signAdminSessionJwt(operatorSub, exp, ctx.adminJwtSecret, { deviceId: dev.deviceId, passcodeFp });
-    await recordAdminAudit(ctx.db, { actorUserId: operatorSub, action: "admin.login", targetId: dev.deviceId, summary: "运营后台口令登录签发短效凭证与 30 天可吊销设备续期凭证", nowUtcMs: now });
-    return { token, expiresAt: exp, sub: operatorSub, ...dev };
+    await recordAdminAudit(ctx.db, {
+      actorUserId: operatorSub, action: "admin.login", targetId: dev.deviceId,
+      summary: `运营后台口令登录签发短效凭证与 30 天可吊销设备续期凭证${replacedDeviceIds.length > 0 ? `（替换 ${replacedDeviceIds.length} 台同名旧会话）` : ""}`,
+      nowUtcMs: now,
+    });
+    return { token, expiresAt: exp, sub: operatorSub, ...dev, ...(replacedDeviceIds.length > 0 ? { replacedDeviceIds } : {}) };
   },
   "admin.refreshSession": async ({ ctx, now }, p) => {
     assertNotMiniProgramClient(ctx);
@@ -251,12 +286,30 @@ export const routes: RouteMap = {
   "admin.issueDeviceSession": auditedAdmin("issueDeviceSession", async ({ ctx, now }, p, adm) => {
     const expected = resolveExpectedAdminPasscode(ctx), deviceLabel = optStr(p, "deviceLabel", 64) ?? "doudian-copilot-pair";
     const deviceType = optionalEnum(p.deviceType, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
+    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? true;
     const dev = await persistNewDeviceSession(ctx, adm.sub, expected, now, deviceLabel, deviceType), exp = now + ADMIN_JWT_TTL_MS;
+    const replacedDeviceIds = replaceExisting
+      ? await revokeMatchingActiveDeviceSessions(ctx.db, { now, keepDeviceId: dev.deviceId, sub: adm.sub, deviceType: dev.deviceType, deviceLabel: dev.deviceLabel })
+      : [];
     const token = signAdminSessionJwt(adm.sub, exp, ctx.adminJwtSecret, { deviceId: dev.deviceId, ...(expected.length >= 8 ? { passcodeFp: computePasscodeFingerprint(expected, ctx.adminJwtSecret) } : {}) });
-    return { data: { token, expiresAt: exp, sub: adm.sub, ...dev }, targetId: dev.deviceId, summary: `签发插件一键配对设备凭证 ${dev.deviceId} (${deviceType})` };
+    return {
+      data: { token, expiresAt: exp, sub: adm.sub, ...dev, ...(replacedDeviceIds.length > 0 ? { replacedDeviceIds } : {}) },
+      targetId: dev.deviceId,
+      summary: `签发插件一键配对设备凭证 ${dev.deviceId} (${deviceType})${replacedDeviceIds.length > 0 ? `（替换 ${replacedDeviceIds.length} 台同名旧会话）` : ""}`,
+    };
   }),
   "admin.listDeviceSessions": adminRead(({ ctx, now }) => listSanitizedDeviceSessions(ctx.db, now)),
   "admin.revokeDeviceSession": auditedAdmin("revokeDeviceSession", async ({ ctx, now }, p) => {
+    const revokeAll = optionalBoolean(p.revokeAll, "revokeAll") === true;
+    if (revokeAll) {
+      const keepDeviceId = optStr(p, "keepDeviceId", 64);
+      const revokedDeviceIds = await revokeMatchingActiveDeviceSessions(ctx.db, { now, revokeAllActive: true, ...(keepDeviceId ? { keepDeviceId } : {}) });
+      return {
+        data: { revoked: revokedDeviceIds.length > 0, revokedCount: revokedDeviceIds.length, revokedDeviceIds, ...(keepDeviceId ? { keptDeviceId: keepDeviceId } : {}) },
+        targetId: keepDeviceId ?? "all",
+        summary: `批量吊销 ${revokedDeviceIds.length} 台多余授权设备${keepDeviceId ? `（保留 ${keepDeviceId}）` : ""}`,
+      };
+    }
     const deviceId = reqStr(p, "deviceId", 64), key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
     const res = await ctx.db.atomicUpdate<SystemConfigDoc>(COLLECTIONS.CONFIG, key, () => true, (cur) => ({ _id: key, kind: "admin_device_session", value: { ...(cur.value as Record<string, unknown>), revoked: true }, updatedAt: now }));
     markAdminDeviceRevoked(ctx.db as object, deviceId);

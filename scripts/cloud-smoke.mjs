@@ -77,7 +77,7 @@ try {
 
   let token = "";
   await step("POST /wxtz-api admin.login issues 12h JWT", async () => {
-    const data = await callOk("admin.login", { passcode, operatorId: "usr_admin_smoke" });
+    const data = await callOk("admin.login", { passcode, operatorId: "usr_admin_smoke", persistDevice: false });
     assert(typeof data?.token === "string", `Login missing token: ${JSON.stringify(data)}`);
     token = data.token;
     return { sub: data.sub, expiresAt: data.expiresAt, jwtSegments: token.split(".").length };
