@@ -50,6 +50,29 @@
 - [ ] **SHOULD-4（`scheduled_csv` 单侧冷却与 `parcels`/`shipping_bills` 续拉）**：`orders`/`aftersales` 单侧命中 5m 冷却时本轮会延迟至下一批再扫盘；`exportCenterDriver` 的 `parcels` 与 `shipping_bills` 分支暂未消费 `resumeTaskId`。
 - [ ] **工作站实例锁空文件竞态与少量代码去重**：`server.ts` `openSync("wx")` 与写入 PID 之间存在极窄竞态窗口；`riskGuard.ts` 与 `autopilotEngine.ts` 局部重复判错逻辑可后续抽共用 helper。
 
+## 2026-12-11 全量模块审核（swarm 第二轮）
+
+> 基线 `e293339` 分 8 个模块并行深度审核，去重检出 **44 项 `BLOCKS`** 与 **21 项 `DEGRADES`**（全数以独立复现单测证伪），已分两波无冲突修复并合入本地 `main`（单测由 `349` 增至 `459` 全绿，并通过 `verify-wxtz --run-id auto-ship-audit-c` 实操取证）：
+
+- [x] **已修复项（全部 44 项 `BLOCKS` + 21 项 `DEGRADES`，0 暂缓）**：
+  - **订单进件（S1）**：`S1-1`（同批新单+退款随分片原子入库）、`S1-2`（归档旧款不阻断历史已入库单及全店新单）、`S1-3`（不变非空售后表可正常配对新订单，连续未配对告警）、`S1-4`（热文件夹支持未加密 `.zip` 订单包）、`S1-5`（脱敏无尾号或 `coolMin=0` 不拆散同父单多子单）、`S1-6`（商家拒退 `27/29` 统一经 `classifyDoudianAftersaleStage` 判 `pending_review`）、`S1-7`（空页/多分片截断 fail-closed）、`S1-8`（轻探针比对 `aftersaleWaitAuditCount` 及 5 类分项计数 + 30 天窗口）、`S1-9`（缺 SKU 订单不阻断拉取提交售后）、`S1-10`（Frontier `export_ready` 统一走高危退单告警与撤件）、`S1-11`（订单 CSV 识别已关闭/退款成功行与改址标签，售后导出 30 天窗口）。
+  - **云端派单与产能（S2）**：`S2-1`（少人池全员拒单/超时转 `manual_hold` + 高危告警）、`S2-2`（售后冻结期邀约过期标 `cancelled` 不拉黑无辜织女）、`S2-3`（冻结单自动让出队首 `queueSeq=1` 且禁止释单绕过冻结）、`S2-4`（`config/dispatchTickLock` 60s 原子租约防并发超派）、`S2-5a/b`（保护带余货锁包裹 + 跨父单合包上限默认 `840` 分钟，单父单超限整包 `manual_hold` 告警）、`S2-6`（禁止织女提前扫未下单抖店单踢出队列）、`S2-7`（审照升级 `needs_admin` / 派单耗尽建高危工单并由 `cron.fiveMinuteWatchdog` 推 Webhook）、`S2-8`（`reassignManualHoldPackage` 拦售后冻结）、`S2-9`（低分织女不污染区域保护与预算上限）、`S2-10`（停工回收清 `acceptedAt` 并排除同人立即重派，非余货派单清 `reservedStockDocId`）。
+  - **发件波次执行（S3）**：`S3-1`（同父单存在未请求在途兄弟子单时拒绝整单提交）、`S3-2`（取号成功但发货失败不记入已发货/云端/WAL `submitted`）、`S3-3`（不从原始 `verifyRes` 捞取 `shop_canceled` 作废运单号）、`S3-4`（全链路兼容合成子单号 `_1`/`_2`）、`S3-5`（单织女明确未提交拒单不整波熔断）、`S3-6`（Track B 与第 5 锁支持 `parentOrderIdByTarget` 父单退款核验）、`S3-7`（发前精准退单子批空页 fail-closed）、`S3-8`（兼容京东 `JDVA`/`JDV`/`JDX` 面单正则）、`S3-9`（Track A Phase 1 预检接口 5xx/非 0 码 fail-closed）、`S3-10`（部分回补合并保留先前立即上传 WAL 单号）。
+  - **调度与自治（S4）**：`S4-1`（`stop()` 改调 `clearTimers()` 不永久 `dispose`，重开自动运行恢复全部定时器与心跳）、`S4-2`（云端鉴权过期不再静默吞错回退 `manual`，持久化安全 `cloudSettings` 子集）、`S4-3`（拆分提醒键与实际自动完成键，切 `full_auto` 自动补发）、`S4-4`（队列识别 `biz_code_400012`/云端吊销且全部非 busy 失败均置 `reconcileBeforeDispatch`）、`S4-5`（`/api/workstation/config` 严格参数校验返回 400）。
+  - **风控自愈与告警（S5）**：`S5-1`（同 `S4-1`）、`S5-2`（`checkPageRiskDom` 改调 `isVcDomActive` 忽略 `display:none` 隐藏验证码容器）、`S5-3`（导出加密/写接口风控标 `manualOnly: true` 禁止 60s 只读探针误清）、`S5-4`（同 `S4-2`）、`S5-5`（看门狗外部手机通道全失败时不锁死去重水位，5 分钟后重试）、`S5-6`（共享 `parseAlertWebhookResponse` 校验钉钉/飞书/企微/Bark HTTP 200 业务错误码）、`S5-7`（同 `S4-4`）、`S5-8`（自检阶段 1 复测失败升级 `allowAppRestart: true` + 补全断联正则）、`S5-9`（`prepareWeaverAddressSync` 补调 `ensureCloudEnvStageResolved`）、`S5-10`（心跳记录 `riskPausedSinceAt`，持续熔断 ≥30 分钟由看门狗兜底告警）。
+  - **售后退款拦截（S6）**：`S6-1`（同 `S1-1`）、`S6-2`（同父单关闭售后与活跃子单退款双向防误解冻）、`S6-3`（同 `S1-6`）、`S6-4`（第 5 锁放行 `14/28`/售后已关闭合法单）、`S6-5`（拦截多子单父单 `sku_order_status=4` 已退子单）、`S6-6`（物流推进同步升格 `aftersaleState`，`confirmDouyinPickupCancelled` 幂等，撤件单条 try/catch 破毒丸）、`S6-7`（合包局部退单按 `aftersaleOrderIds` 撤退单而非 `externalOrderIds[0]`）、`S6-8`（撤件失败/`already_picked_up` 发手机告警）、`S6-9`（撤件态判定优先已揽收/运输中、收紧运单级取消正则）、`S6-10`（退单与回传运单竞态不丢活运单，挂 `cancel_pickup_pending` 与高危工单）、`S6-11`（同 `S3-6`）、`S6-12`（`refund_blocked` 不计连续失败熔断且发前探针先冻结隔离）、`S6-13`（`manual_hold` 新单保留 `pending_review`）、`S6-14`（心跳返回 `pendingCancelPickupCount` 绕过轻探针短路拉起撤件）、`S6-15`（`kit/stockLock.ts` 统一 `isRestockableStyle` 为 `riskClass !== "trial"`）。
+  - **对账与库存回写（S7）**：`S7-1`（对账与异常上报透传 `parentExternalOrderId` 回退匹配，有未命中不推水位）、`S7-2`（`allocateUnassignedBacklogToWeavers` 仅向有余量织女注水扣减未派负载）、`S7-3`（锁仓下调钳位至 `lockStockNum` + 手机告警 + 10 分钟短退避，`channelRouter` 不吞防火墙/熔断错）、`S7-4`（轻探针短路满 60 分钟或云端安全库存下调仍执行压库存）、`S7-5`（商品列表补 `assertMatchedJson` fail-closed）、`S7-6`（库存抽屉补登录/验证码 DOM 检测）、`S7-7`（保留 `Order_Canceled` 负向退款行、排除已取消运单平均运费、未命中/CAS 冲突不推水位不标当日完成不归档）。
+  - **总控台人机协同（S8）**：`S8-1`（同 `S4-1`）、`S8-2`（仅 `dispatchedWeavers > 0 && blockedExceptions === 0` 才销卡报喜，运费放行固定走 `confirm_once + humanConfirmed`，引擎原地更新同名卡片）、`S8-3`（对账不再清空未发 `awaiting_confirm` 卡片）、`S8-4`（WS 断连清凭证缓存，`resume-risk-pause` 强制重推有效 JWT）、`S8-5`（WAL 解锁重置当日发件槽位失败计数并自动续跑）、`S8-6`（`readyStats()` 补齐 `earliestDeadlineAt`/`doudianRiskTags` 临期加急识别）、`S8-7`（WS 建连/配置变化重绘设置页解除 `disabled` 并保护输入草稿）。
+
+- [ ] **遗留与上线前必做（本轮未能在本地证明或需线上/真店配置）**：
+  - [ ] **真店灰度补充验证（针对本轮行为变化）**：
+    - 验证真实抖店 `/stock/manage/edit` 在 `lock_stock_num > 0` 时的真实约束语义（本轮已改为钳位至 `lockStockNum` 并告警）。
+    - 验证多 SKU 商品走 DOM 抽屉兜底写库存时的列表行库存读回行为。
+    - 观察发后 2.5s `parcelCenter` 回补是否存在宿主机与抖店服务器时钟偏移。
+    - 核验 `prepareWeaverAddressSync` 退化到被动 CDP 且空响应时的地址簿兜底。
+    - 核验合包新规则（同父单必合包、跨父单上限 `840` 分钟、单父单超限整包进 `manual_hold` 告警）、商家拒退（`27/29`）冻结待审、以及非 DOM 风控（导出加密/写接口验证）仅人工恢复的实操体验。
+  - [ ] **生产云端 Webhook 与总控台双处配置闭环**：当前总控台「自动规则」保存的 `alertWebhookUrl` 仅存于本机工作站，**不会**同步到云端；云端 `cron.fiveMinuteWatchdog`（宿主机失联、长期熔断、高危工单告警）仅读取云函数环境变量 `WXTZ_ALERT_WEBHOOK_URL`。上线前必须同时在正式云函数配置 `WXTZ_ALERT_WEBHOOK_URL`（并挂载 `cloudbaserc.prod.json` 的 5 个 SCF 定时触发器），或后续增加总控台保存 Webhook 时同步写入云端配置的能力。
+
 ## P2 · 发布前工程卫生
 
 - [ ] 整理当前工作树改动，按功能波次执行 `git commit` 并打发布 Tag（保留回滚点）。
