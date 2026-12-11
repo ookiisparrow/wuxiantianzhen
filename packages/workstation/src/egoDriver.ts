@@ -1576,7 +1576,7 @@ return {
       }
       const onlinePostRatePath = input.mode === "assist_fill" || input.dryRunReset ? "/api/order/searchlist" : "/api/order/create_online_send_track_nos_and_deliver_goods";
 
-      if (input.mode === "full_auto" && input.preferDirectRpc !== false && !input.dryRunReset) {
+      if ((input.mode === "full_auto" || input.mode === "confirm_once") && input.preferDirectRpc !== false && !input.dryRunReset) {
         const rpcPhase1 = await runEgoPage<{
           rpcReady: boolean; authRedirected?: boolean; captchaDetected?: boolean; error?: string;
           firstSnapshot: DispatchPageSnapshot; secondSnapshot: DispatchPageSnapshot;
@@ -1762,6 +1762,14 @@ return await page.evaluate(async ({ inp }) => {
             ok: !riskBlocked, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
             submitted: false, capturedTrackingNos: [], steps: rpcSteps,
             ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
+          };
+        }
+        if (input.mode === "confirm_once") {
+          rpcSteps.push("⏸ confirm_once 直连预检已通过全部 5 道安全锁，等待人工点「确认发出」后再提交");
+          await finishNonPersistentSpace();
+          return {
+            ok: true, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
+            submitted: false, awaitingHumanConfirm: true, capturedTrackingNos: [], steps: rpcSteps,
           };
         }
         try {
