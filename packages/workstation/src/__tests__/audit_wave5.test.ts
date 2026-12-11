@@ -316,9 +316,9 @@ test("A-01: Strict origin allowlist, X-Workstation-Token on HTTP & WS, minimal /
   assert.equal(isAllowedWorkstationOrigin("https://attacker.tcloudbaseapp.com"), false);
   assert.equal(isAllowedWorkstationOrigin("https://attacker.service.tcloudbase.com"), false);
   assert.equal(isAllowedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), false);
-  assert.equal(isAllowedWorkstationOrigin("https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com"), true);
+  assert.equal(isAllowedWorkstationOrigin("https://cloud1-d8g0zdtwsc86f0ed8.tcloudbaseapp.com"), true);
   assert.equal(isAllowedCloudEndpointUrl("http://127.0.0.1:3880/wxtz-api"), true);
-  assert.equal(isAllowedCloudEndpointUrl("https://gengduomi-d2gx44r3jda1fb1c4.service.tcloudbase.com/wxtz-api"), true);
+  assert.equal(isAllowedCloudEndpointUrl("https://cloud1-d8g0zdtwsc86f0ed8.service.tcloudbase.com/wxtz-api"), true);
   assert.equal(isAllowedCloudEndpointUrl("https://evil.attacker.com/exfil"), false);
 
   await withWorkstationServer({}, async ({ ws, port, req }) => {
@@ -405,7 +405,7 @@ test("Q-01: Busy engine defers queued tasks without burning attempts and CST dai
   let reconcileCount = 0, dispatchCount = 0, failOnce = true;
   await withEngine({
     cloud: makeMockCloud({ "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp", shipPolicy: "single" } }) }),
-    initialConfig: { autopilotEnabled: true, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" },
+    initialConfig: { autopilotEnabled: true, autopilotMode: "full_auto", reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" },
     adapterOverrides: {
       reconcileParcelsAndBills: async () => { reconcileCount++; if (failOnce) { failOnce = false; throw new Error("temporary reconcile glitch"); } return { driver: "ego_cdp", newlyPickedUp: 0, newlySigned: 0, pickupScheduledOnly: 0, anomaliesReported: 0, billsReconciled: 0, billsNotFound: 0 }; },
       executeDispatchWave: async () => { dispatchCount++; return { driver: "ego_cdp", dispatchedWeavers: 1, capturedWaybills: 1, blockedExceptions: 0 }; },
@@ -509,7 +509,7 @@ test("Q-08: Self-check never caches red reports, bypasses cache on heal, reads d
 });
 
 test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pending_waybill_upload + Fail-Closed crash recovery, and single tax brake", async () => {
-  assert.equal(isAllowedCloudEndpointUrl("https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api"), true);
+  assert.equal(isAllowedCloudEndpointUrl("https://cloud1-d8g0zdtwsc86f0ed8-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api"), true);
 
   await withTempDir("wxtz-wal-w1-", async (tmpDir) => {
     const walPath = path.join(tmpDir, "wal.json"), now = Date.UTC(2026, 10, 24, 2, 0, 0);
@@ -851,7 +851,7 @@ test("Workflow upgrades: shipPolicy dual/single/manual daily scheduling & 5-min 
 
   await withEngine({
     egoDriver: stubDriver, cloud: makeMockCloud({ "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp", shipPolicy: activePolicy } }) }),
-    initialConfig: { autopilotEnabled: true }, initialDailySchedule: { lastReconcileDateKey: "2026-12-10" },
+    initialConfig: { autopilotEnabled: true, autopilotMode: "full_auto" }, initialDailySchedule: { lastReconcileDateKey: "2026-12-10" },
     onDailySchedulePersist: (s) => persistedScheds.push(s), notifyDesktop: (a) => alerts.push(a), nowFn: () => fakeNowMs,
   }, async ({ engine }) => {
     await engine.syncCloudSettings();
@@ -976,7 +976,7 @@ test("Anti-storm hardening: daily 3-attempt cap, updateConfig no-op, riskPaused 
   let failAttempts = 0, persistCalls = 0;
   await withEngine({
     adapterOverrides: { async reconcileParcelsAndBills() { failAttempts++; throw new Error("network timeout 504"); } },
-    initialConfig: { autopilotEnabled: true, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" }, onConfigPersist: () => { persistCalls++; },
+    initialConfig: { autopilotEnabled: true, autopilotMode: "full_auto", reconcileTimeCst: "09:30", dispatchTimeCst: "15:30" }, onConfigPersist: () => { persistCalls++; },
   }, async ({ engine: eng }) => {
     const logsBefore = eng.getSnapshot().recentLogs.length;
     eng.updateConfig({ autopilotEnabled: true, reconcileTimeCst: "09:30" });
@@ -994,7 +994,7 @@ test("Anti-storm hardening: daily 3-attempt cap, updateConfig no-op, riskPaused 
 });
 
 test("Safeguards & Digital Twin Auto-WAF E2E: local-DB write firewall, outbound rate limiter, redacted blackbox forensics & HTTP /risk-incidents", async () => {
-  const STAGING_DB = "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api";
+  const STAGING_DB = "https://wxtz-staging-disabled.ap-shanghai.app.tcloudbase.com/wxtz-api";
   const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
   for (const action of ["dispatch_submit", "cancel_pickup", "stock_update", "product_clone"] as const) {
     assert.throws(() => assertLiveDoudianWriteAllowed({ cloudEndpointUrl: "http://127.0.0.1:3880/wxtz-api", doudianOrigin: "https://fxg.jinritemai.com", action }), /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/);

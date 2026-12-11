@@ -7,6 +7,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".zip"]);
 const FORBIDDEN = [
   { label: "Legacy CloudBase envId", token: "cloudbase-d4gcssqbv06865479" },
+  { label: "Retired staging CloudBase envId", token: "gengduomi-d2gx44r3jda1fb1c4" },
   { label: "Legacy MiniProgram appId", token: "wxcbd2fb68b81bcfb1" },
   { label: "Legacy package scope", token: "@ldrw/" },
 ];

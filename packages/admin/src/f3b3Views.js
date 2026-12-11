@@ -1,5 +1,5 @@
 import {
-  DB_MODE_META, DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
+  APP_BUILD_DATE, APP_VERSION, DB_MODE_META, DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
   byteLen, calcProductEconomics, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
   getActiveDbMode, getParentNavKey, getYarnLib, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
 } from "./f3b3Core.js";
@@ -235,7 +235,7 @@ function renderAutopilotBanner() {
         </div>
       </div>
       <div class="fx shrink0">
-        ${wsRun ? `${badge("b-brand", "执行中")}${btn("btn-ghost tap-btn", "停止", 'id="btnWsStopNow"')}` : ""}
+        ${wsRun ? `${badge("b-brand", "执行中")}${btn("btn-ghost tap-btn", "停止（会暂停自动）", 'id="btnWsStopNow" title="停止当前任务，并同时暂停自动运行"')}` : ""}
         ${rs.totalPkgs > 0 ? btn("btn-primary tap-btn", STATE.wsOnline ? `现在发件（${rs.totalPkgs}）` : `手工发件（${rs.totalPkgs}）`, 'data-wave="dispatch_all"') : ""}
         ${STATE.wsOnline ? btn("btn-ghost tap-btn", autoOn ? "暂停自动" : "恢复自动", 'data-ws-action="toggle-auto"') : ""}
         <div class="manual-menu-wrap">
@@ -263,10 +263,10 @@ function renderAutopilotBanner() {
       </div>
     </div>
     ${riskPaused ? `<div class="guard-note col" id="wsRiskPausedAlert" role="alert" style="border-radius:14px;padding:12px 14px">
-      <div class="fx-b"><strong>${isCloudPause ? "运营后台登录已过期，自动任务已暂停" : isAuthPause ? "抖店登录已失效，自动发件已暂停" : "抖店需要安全验证，发件已暂停"}</strong>${badge("b-err", isCloudPause ? "CLOUD_AUTH" : "RISK_PAUSED")}</div>
+      <div class="fx-b"><strong>${isCloudPause ? "运营后台登录已过期，自动任务已暂停" : isAuthPause ? "抖店登录已失效，自动发件已暂停" : "抖店需要安全验证，发件已暂停"}</strong>${badge("b-err", "已暂停")}</div>
       <div class="fs-xs" style="line-height:1.5">${esc(riskPaused.reason || (isCloudPause ? "在运营总控台重新登录后会自动恢复，或点下方按钮继续" : "去抖店页面过完验证后，系统会自动恢复或点下方按钮继续"))}</div>
       <div class="fx">${riskUrl && !isCloudPause ? `<a class="btn btn-danger btn-sm" href="${esc(riskUrl)}" target="_blank" rel="noopener noreferrer">去抖店过验证 ↗</a>` : ""}
-        ${btn("btn-primary btn-sm tap-btn", isCloudPause ? "已重新登录，恢复自动巡航" : "已完成验证，恢复自动巡航", 'data-ws-action="resume-risk-pause"')}${btn("btn-ghost btn-sm tap-btn", "检测是否已通过", 'data-ws-action="probe-risk"')}</div></div>` : ""}
+        ${btn("btn-primary btn-sm tap-btn", isCloudPause ? "我已重新登录，检测并恢复" : "我已完成验证，检测并恢复", 'data-ws-action="resume-risk-pause"')}</div></div>` : ""}
     ${ws?.lastOrderPull?.overflowWarning?.overflow ? `<div class="guard-note fx-b" style="border-radius:14px">
       <span>单量已达网页读取负荷 ${Number(ws.lastOrderPull.overflowWarning.utilizationPct || 100)}%，建议改用表格导入</span>${btn("btn-soft btn-xs", "去导入表格", 'data-tab="csv"')}</div>` : ""}
     ${blocked.length > 0 ? `<div class="fx-b fs-xs warn-strip">
@@ -307,10 +307,19 @@ function renderInboxView() {
   ).join("")}</div>` : "";
   const cards = [];
   if (STATE.inboxFilter === "all" || STATE.inboxFilter === "alert") {
-    for (const ex of wsExc) cards.push(taskCard(
-      `${badge("b-err", "助手提醒")}<h3 class="type-heading">${esc(ex.title || "需要核对")}</h3>${ex.evidenceCopy ? copyPill(ex.evidenceCopy, "复制详情") : ""}`,
-      esc(ex.detail || ""), btn("btn-primary btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${esc(ex.id)}"`),
-    ));
+    for (const ex of wsExc) {
+      const eid = esc(ex.id);
+      const sevBadge = ex.severity === "critical" ? badge("b-err", "需要处理") : badge("b-warn", "提醒");
+      const actions = ex.kind === "dispatch_ready"
+        ? fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", 'data-wave="dispatch_all"')}${btn("btn-ghost btn-sm tap-btn", "先不发", `data-resolve-ws-exc="${eid}"`)}`)
+        : ex.kind === "awaiting_confirm"
+          ? fx6(`${btn("btn-primary btn-sm tap-btn", "现在对账", 'data-wave="reconcile"')}${btn("btn-ghost btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`)}`)
+          : btn("btn-primary btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`);
+      cards.push(taskCard(
+        `${sevBadge}<h3 class="type-heading">${esc(ex.title || "需要核对")}</h3>${ex.evidenceCopy ? copyPill(ex.evidenceCopy, "复制详情") : ""}`,
+        esc(ex.detail || ""), actions,
+      ));
+    }
   }
   const selfShipYuan = fenToInputYuan(getSettingsDefaults().entity.selfShipReimbFen);
   for (const t of open) {
@@ -958,13 +967,14 @@ export function renderAll() {
   const tabHtml = (tabs[STATE.tab] || renderSettingsHub)();
   const primaryTabs = NAV_TABS.filter((x) => !x.sep && x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
   const hasProd = Boolean(STATE.prodApiUrl);
+  const hasStaging = Boolean(STATE.stagingApiUrl) && !String(STATE.stagingApiUrl).includes("wxtz-staging-disabled");
   const prodTitle = hasProd
     ? "线上正式库（生产环境，允许全部真实抖店写操作）"
     : "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
   const envHtml = isLoopbackOriginPage()
     ? `<div class="env-switch" id="envSwitchGroup" role="group" aria-label="切换数据库环境">
         <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local"}" type="button" title="本机测试库（演练环境，严禁向真实抖店写操作）">本机测试</button>
-        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging"}" type="button" title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
+        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging"}" type="button"${hasStaging ? "" : " hidden disabled"} title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
         <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod"}" type="button"${hasProd ? "" : " disabled"} title="${esc(prodTitle)}">线上正式</button></div>`
     : `<span class="env-pill-static ${dbMode === "staging" ? "is-staging" : "is-prod"}" title="${dbMode === "staging" ? "当前连接线上测试库（云端预发）" : "当前连接线上正式库（生产环境）"}">${dbMode === "staging" ? "线上测试" : "线上正式"}</span>`;
   const navBtns = primaryTabs.map((item) => {
@@ -973,7 +983,7 @@ export function renderAll() {
   }).join("");
   root.innerHTML = `<header class="glass-topbar app-topbar env-is-${esc(dbMode)} tabular" id="topChromeHeader">
     <div class="glass-topbar-inner">
-      <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span>${envHtml}</div>
+      <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span><span class="topbar-version-tag tabular" id="appVersionBadge" title="前端版本 v${esc(APP_VERSION)} · 构建日期 ${esc(APP_BUILD_DATE)} · 当前：${dbMode === "local" ? "开发版" : "正式版"}">v${esc(APP_VERSION)}</span>${envHtml}</div>
       <nav class="seg-nav desktop-nav-seg" aria-label="主导航">${navBtns}</nav>
       <div class="topbar-actions-group">
         <button class="topbar-chip tap-btn" id="btnOpenSpotlight" type="button" aria-label="搜索单号、织女或设置" title="搜订单号、快递号、织女或设置 (⌘K)">

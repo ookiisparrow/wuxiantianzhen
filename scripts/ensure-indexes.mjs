@@ -98,7 +98,7 @@ export const CLOUD_INDEX_SPEC = {
     idx("idx_settlementBatchId", ["settlementBatchId"], S), idx("idx_bizId_eventType", ["bizId", "eventType"]),
   ],
   [C.WEAVER_ACCOUNTS]: [idx("idx_payableBalanceFen", ["-payableBalanceFen"])],
-  [C.STYLE_ENROLLMENTS]: [idx("idx_skuCode_status", ["skuCode", "status"]), idx("idx_weaverId_status", ["weaverId", "status"]), idx("idx_status_weaverId", ["status", "weaverId"])],
+  [C.STYLE_ENROLLMENTS]: [idx("idx_skuCode_status", ["skuCode", "status"]), idx("idx_weaverId_status", ["weaverId", "status"])],
   [C.SETTLEMENT_BATCHES]: [idx("idx_status_createdAt", ["status", "-createdAt"])],
   [C.NOTIFICATIONS]: [
     idx("idx_userId_channel_status", ["userId", "channel", "status"]),

@@ -1,3 +1,5 @@
+export const APP_VERSION = "1.0.3";
+export const APP_BUILD_DATE = "2026-12-11";
 export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
 export const WORKSTATION_WS = "ws://127.0.0.1:3881";
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
@@ -7,9 +9,11 @@ export const PROD_JWT_SESSION_KEY = "wxtz_admin_prod_jwt_v2";
 export const ENDPOINT_SESSION_KEY = "wxtz_admin_endpoint_v2";
 export const DB_MODE_STORAGE_KEY = "wxtz_admin_db_mode_v1";
 export const WS_TOKEN_STORAGE_KEY = "wxtz_ws_token";
-export const DEFAULT_STAGING_ENV_ID = "gengduomi-d2gx44r3jda1fb1c4";
-export const DEFAULT_STAGING_API_URL = `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`;
-export const DEFAULT_CLOUD_API_URL = DEFAULT_STAGING_API_URL;
+export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
+export const DEFAULT_PROD_API_URL = `https://${DEFAULT_PROD_ENV_ID}-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+export const DEFAULT_STAGING_ENV_ID = "wxtz-staging-disabled";
+export const DEFAULT_STAGING_API_URL = `https://${DEFAULT_STAGING_ENV_ID}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+export const DEFAULT_CLOUD_API_URL = DEFAULT_PROD_API_URL;
 export const DB_MODE_META = {
   local: { shortLabel: "本机测试", label: "本机测试库（演练环境）", badgeCls: "b-warn" },
   staging: { shortLabel: "线上测试", label: "线上测试库（云端预发）", badgeCls: "b-brand" },
@@ -156,7 +160,7 @@ function initialAuthedState() {
 export const STATE = {
   ...initialAuthedState(),
   endpointUrl: storageGet(ENDPOINT_SESSION_KEY), adminToken: storageGet(JWT_SESSION_KEY),
-  localDevApiUrl: "", localDevAdminToken: "", stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: "", cloudApiUrl: DEFAULT_STAGING_API_URL,
+  localDevApiUrl: "", localDevAdminToken: "", stagingApiUrl: DEFAULT_STAGING_API_URL, prodApiUrl: DEFAULT_PROD_API_URL, cloudApiUrl: DEFAULT_PROD_API_URL,
   workstationToken: localStorageGet(WS_TOKEN_STORAGE_KEY), authEpoch: 0, tab: "inbox", busy: false,
   wsOnline: false, wsSnapshot: null, selfCheckRunning: false, selfCheckReport: null, selfCheckError: "",
   autoSelfCheckTriggered: false, showWeaverRows: false, mode: "confirm", inboxFilter: "all",

@@ -174,9 +174,11 @@ test("seed-e2e-experiment assertNonProdTarget and testdb-tool prepare hard-block
   await assert.rejects(() => runTestDbTool(["prepare", "--target=prod"]), /HARD BLOCK/);
   await assert.rejects(() => runTestDbTool(["prepare", "--target=all"]), /HARD BLOCK/);
 
-  const stagingManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.json"), "utf8")) as { functions: Array<{ envVariables?: Record<string, string> }> };
-  const prodManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.prod.json"), "utf8")) as { functions: Array<{ envVariables?: Record<string, string> }> };
-  assert.equal(stagingManifest.functions[0]?.envVariables?.WXTZ_ENV_STAGE, "staging");
+  const mainManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.json"), "utf8")) as { envId?: string; functions: Array<{ envVariables?: Record<string, string> }> };
+  const prodManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "cloudbaserc.prod.json"), "utf8")) as { envId?: string; functions: Array<{ envVariables?: Record<string, string> }> };
+  assert.equal(mainManifest.envId, "cloud1-d8g0zdtwsc86f0ed8");
+  assert.equal(prodManifest.envId, "cloud1-d8g0zdtwsc86f0ed8");
+  assert.equal(mainManifest.functions[0]?.envVariables?.WXTZ_ENV_STAGE, "prod");
   assert.equal(prodManifest.functions[0]?.envVariables?.WXTZ_ENV_STAGE, "prod");
 });
 

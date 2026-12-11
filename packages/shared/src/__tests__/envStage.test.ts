@@ -41,7 +41,7 @@ test("inferEnvStageFromUrl classifies loopback, staging, and prod endpoints dete
   assert.equal(inferEnvStageFromUrl("https://custom-stg.example.com/wxtz-api", { stagingUrls: ["https://custom-stg.example.com/wxtz-api/"] }), "staging");
   assert.equal(inferEnvStageFromUrl("https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api"), "prod");
   assert.equal(
-    inferEnvStageFromUrl("https://gengduomi-d2gx44r3jda1fb1c4.example.com/wxtz-api", { prodUrls: ["https://gengduomi-d2gx44r3jda1fb1c4.example.com/wxtz-api"] }),
+    inferEnvStageFromUrl("https://wxtz-staging-disabled.example.com/wxtz-api", { prodUrls: ["https://wxtz-staging-disabled.example.com/wxtz-api"] }),
     "prod",
   );
 });

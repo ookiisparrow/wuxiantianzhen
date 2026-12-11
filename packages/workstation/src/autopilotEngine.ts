@@ -53,7 +53,7 @@ import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts
 export type WorkstationAutopilotMode = "assist_fill" | "confirm_once" | "full_auto";
 export interface WorkstationExceptionCard {
   id: string;
-  kind: "auth_expired" | "captcha" | "making_refund_alert" | "dispatch_blocked" | "awaiting_confirm" | "stock_mismatch" | "listing_fallback" | "tax_redline" | "system_error";
+  kind: "auth_expired" | "captcha" | "making_refund_alert" | "dispatch_blocked" | "dispatch_ready" | "awaiting_confirm" | "stock_mismatch" | "listing_fallback" | "tax_redline" | "system_error";
   severity: "critical" | "warn"; title: string; detail: string; createdAt: number;
   sourcePhase?: WorkstationStateSnapshot["phase"];
   externalOrderId?: string; evidenceCopy?: string; fallbackXlsxAction?: "product" | "stock";
@@ -796,6 +796,19 @@ export class WorkstationAutopilotEngine {
     this.dailySlotFailures[slot] = next;
   }
 
+  private announceDispatchReady(slotLabel: string, nowMs: number): void {
+    const dateKey = formatCstYmd(nowMs);
+    this.pushException({
+      kind: "dispatch_ready",
+      severity: "warn",
+      title: `${dateKey} ${slotLabel} 发件已就绪，等你确认`,
+      detail: "当前是「确认后发」档位，系统不会自己提交。点「确认发出」后会逐位发完并回传运单。",
+    });
+    this.notifyHumanAlert("dispatch_ready", "无限天真 · 发件已就绪，等你确认", "打开总控台点「确认发出」开始今天的发件", "warn");
+    this.log("info", `${dateKey} ${slotLabel} 定时发件已就绪（确认后发档位，等待运营确认发出）`);
+    this.emit();
+  }
+
   async tickDailySchedule(nowMs = this.nowFn()): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> {
     if (!this.config.autopilotEnabled || this.running || this.riskPaused) return { triggered: "none" };
     if (!this.cloudSettings && this.cloud) {
@@ -804,10 +817,11 @@ export class WorkstationAutopilotEngine {
     const dateKey = formatCstYmd(nowMs), hm = formatCstHm(nowMs);
     const reconcileTime = this.config.reconcileTimeCst ?? "09:30", morningTime = this.config.morningDispatchTimeCst ?? "10:30", dispatchTime = this.config.dispatchTimeCst ?? "15:30";
     const shipPolicy = this.cloudSettings?.doudian?.shipPolicy ?? "manual";
+    const isConfirmOnce = this.config.autopilotMode === "confirm_once";
     const slots: Array<{ slot: DailyScheduleSlot; result: "reconcile" | "dispatch"; enabled: boolean; run: () => Promise<unknown> }> = [
       { slot: "reconcile", result: "reconcile", enabled: this.config.autoReconcileDaily !== false && hm >= reconcileTime, run: () => this.reconcileParcelsAndBills() },
-      { slot: "morning_dispatch", result: "dispatch", enabled: shipPolicy === "dual" && hm >= morningTime && hm < dispatchTime, run: () => this.executeDispatchWave() },
-      { slot: "dispatch", result: "dispatch", enabled: shipPolicy !== "manual" && hm >= dispatchTime, run: () => this.executeDispatchWave() },
+      { slot: "morning_dispatch", result: "dispatch", enabled: shipPolicy === "dual" && hm >= morningTime && hm < dispatchTime, run: isConfirmOnce ? () => { this.announceDispatchReady(morningTime, nowMs); return Promise.resolve(); } : () => this.executeDispatchWave() },
+      { slot: "dispatch", result: "dispatch", enabled: shipPolicy !== "manual" && hm >= dispatchTime, run: isConfirmOnce ? () => { this.announceDispatchReady(dispatchTime, nowMs); return Promise.resolve(); } : () => this.executeDispatchWave() },
     ];
     for (const s of slots) {
       if (!s.enabled || this.dailySuccessDateKeys[s.slot] === dateKey || !this.canRunDailySlot(s.slot, dateKey, nowMs)) continue;
@@ -1200,6 +1214,7 @@ export class WorkstationAutopilotEngine {
     return this.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async () => {
       const dispatchSrc = this.config.cloudEndpointUrl.trim();
       const effectiveMode = opts?.mode ?? this.config.autopilotMode;
+      const submitMode = effectiveMode === "confirm_once" && opts?.humanConfirmed ? "full_auto" : effectiveMode;
       const isLiveWrite = effectiveMode !== "assist_fill" && !opts?.dryRunReset;
       if (isLiveWrite) await this.ensureCloudEnvStageResolved();
       const dispatchSrcStage = this.activeRunEnvStage ?? this.getCloudEnvStage();
@@ -1250,14 +1265,18 @@ export class WorkstationAutopilotEngine {
           ...(weaverNos.length > 0 ? { target: { weaverNos } } : {}),
         });
       }
+      if (submitMode === "full_auto" && !opts?.dryRunReset) {
+        const beforeLen = this.exceptions.length;
+        this.exceptions = this.exceptions.filter((e) => e.kind !== "dispatch_ready");
+        if (this.exceptions.length !== beforeLen) this.emit();
+      }
       const res = await this.opts.adapter.executeDispatchWave({
-        mode: this.config.autopilotMode,
         shouldAbort: () =>
           this.isAborting() ||
           (Boolean(this.activeRunCloudEndpointUrl) && this.config.cloudEndpointUrl.trim() !== this.activeRunCloudEndpointUrl) ||
           (Boolean(this.activeRunEnvStage) && this.getCloudEnvStage() !== this.activeRunEnvStage),
         ...opts,
-        ...(opts?.dryRunReset ? { mode: "assist_fill" as const } : {}),
+        mode: opts?.dryRunReset ? "assist_fill" : submitMode,
       });
       this.lastDispatch = res;
       if (res.blockedExceptions > 0) {
@@ -1270,7 +1289,7 @@ export class WorkstationAutopilotEngine {
         this.pushException({
           kind: "awaiting_confirm", severity: "warn",
           title: `已为 ${hit?.weaverNo ?? res.awaitingConfirmWeaverId} 填好 5 锁在线寄件单，等待点 1 下确认`,
-          detail: "请切至抖店「在线寄件」核对已高亮的「寄件并发货」按钮并点 1 下提交，完成后点右侧按钮立刻回流运单号。",
+          detail: "这位织女的单子有撞单风险，系统已填好但不会自动提交。请到抖店「在线寄件」核对高亮的「寄件并发货」按钮后自己点提交，然后点「现在对账」回读运单。",
         });
       }
       if (!opts?.dryRunReset && res.dispatchedWeavers > 0) {

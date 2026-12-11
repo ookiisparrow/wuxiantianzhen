@@ -2,7 +2,7 @@ import { AUTH_REDIRECT_ALERT_RE, normalizeCarrierCode } from "./extractors.ts";
 import type { FourGateAssertionReport, SafeModelRecoveryProposal } from "./types.ts";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-export const TRUSTED_CLOUDBASE_ENV_IDS: readonly string[] = ["gengduomi-d2gx44r3jda1fb1c4"];
+export const TRUSTED_CLOUDBASE_ENV_IDS: readonly string[] = ["cloud1-d8g0zdtwsc86f0ed8"];
 
 function tryParseUrl(raw: string | undefined): URL | null {
   const clean = String(raw ?? "").trim();

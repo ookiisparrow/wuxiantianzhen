@@ -164,8 +164,13 @@ export function createCloudMainHandler(deps: {
       if (isTimerEventShape && !isKnownTimerTrigger) return { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unknown timer trigger: ${triggerName}` };
       const triggerSrc = typeof wxCtx.TRIGGER_SRC === "string" ? wxCtx.TRIGGER_SRC.trim().toLowerCase() : "";
       const wxSource = typeof wxCtx.SOURCE === "string" ? wxCtx.SOURCE.trim().toLowerCase() : "";
-      const hasVerifiedTimerCtx = triggerSrc === "timer" || (!triggerSrc && sdkFlavor === "wx" && (wxSource === "wx_trigger" || wxSource === "timer"));
+      const hasVerifiedTimerCtx =
+        triggerSrc === "timer" || triggerSrc === "scf_timer" ||
+        (!triggerSrc && sdkFlavor === "wx" && (wxSource === "wx_trigger" || wxSource === "timer" || wxSource === "wx_timer" || wxSource === "scf_timer" || wxSource === "tcb_timer"));
       const isVerifiedTimer = isKnownTimerTrigger && (!(Boolean(triggerSrc) || Boolean(wxSource) || env.WXTZ_REQUIRE_SCF_TIMER_CONTEXT === "true" || isProd) || hasVerifiedTimerCtx);
+      if (isKnownTimerTrigger && !isVerifiedTimer) {
+        console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", event: "timer_context_unverified", triggerName, sdkFlavor, triggerSrc, wxSource }));
+      }
       const rawRec = safeEvent as Record<string, unknown>;
       if (!hasMpContext && !isTimerEventShape && !maybeRpc?.action && typeof rawRec.param === "string" && typeof rawRec.sign === "string") {
         const apiRes = await dispatchCloudAction(buildCtx(), "webhook.kuaidi100", { paramRaw: rawRec.param, sign: rawRec.sign });

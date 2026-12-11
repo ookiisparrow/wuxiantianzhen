@@ -63,6 +63,37 @@ export interface CloudEntryDeps {
   env?: Readonly<Record<string, string | undefined>>; loadTcbSdk?: () => Promise<TcbSdkLike>;
   loadWxSdk?: () => Promise<CloudBaseSdkLike>; doctorImpl?: typeof doctor;
 }
+function extractScfTimerContext(reqCtx: Record<string, unknown> | undefined): { source?: string; triggerSrc?: string } {
+  if (!reqCtx || typeof reqCtx !== "object") return {};
+  let envObj: Record<string, unknown> | undefined;
+  if (typeof reqCtx.environment === "string" && reqCtx.environment.trim().startsWith("{")) {
+    try { const parsed = JSON.parse(reqCtx.environment); if (parsed && typeof parsed === "object") envObj = parsed as Record<string, unknown>; } catch {}
+  }
+  const source = pickNonEmptyString(
+    reqCtx.WX_SOURCE as string | undefined, reqCtx.SOURCE as string | undefined, reqCtx.TCB_SOURCE as string | undefined,
+    envObj?.WX_SOURCE as string | undefined, envObj?.SOURCE as string | undefined, envObj?.TCB_SOURCE as string | undefined,
+  );
+  const triggerSrc = pickNonEmptyString(
+    reqCtx.TRIGGER_SRC as string | undefined, reqCtx.SCF_TRIGGER_TYPE as string | undefined,
+    envObj?.TRIGGER_SRC as string | undefined, envObj?.SCF_TRIGGER_TYPE as string | undefined,
+  );
+  return { ...(source ? { source } : {}), ...(triggerSrc ? { triggerSrc } : {}) };
+}
+function wrapWxSdkWithScfContext(wxSdk: CloudBaseSdkLike, getRequestContext: () => Record<string, unknown> | undefined): CloudBaseSdkLike {
+  return {
+    DYNAMIC_CURRENT_ENV: wxSdk.DYNAMIC_CURRENT_ENV,
+    init: (opts) => wxSdk.init(opts),
+    database: (opts) => wxSdk.database(opts),
+    ...(wxSdk.getTempFileURL ? { getTempFileURL: (opts) => wxSdk.getTempFileURL!(opts) } : {}),
+    getWXContext() {
+      const base = wxSdk.getWXContext() ?? {};
+      const scf = extractScfTimerContext(getRequestContext());
+      const triggerSrc = pickNonEmptyString(base.TRIGGER_SRC, scf.triggerSrc);
+      const source = pickNonEmptyString(base.SOURCE, scf.source);
+      return { ...base, ...(source ? { SOURCE: source } : {}), ...(triggerSrc ? { TRIGGER_SRC: triggerSrc } : {}) };
+    },
+  };
+}
 export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown>, context?: Record<string, unknown>) => Promise<ApiResponse | CloudBaseHttpResponse> {
   const env = deps?.env ?? process.env, runDoctor = deps?.doctorImpl ?? doctor;
   const envStage = resolveEnvStageFromEnv(env);
@@ -72,7 +103,7 @@ export function createCloudEntryMain(deps?: CloudEntryDeps): (event?: CloudBaseE
   const getOrInitHandler = () => (cachedHandlerPromise ??= (async () =>
     String(env.WXTZ_CLOUD_SDK || "").trim().toLowerCase() === "tcb"
       ? createCloudMainHandler({ wxCloud: createTcbCloudAdapter(await loadTcbSdk(), () => requestContextStorage.getStore(), env), sdkFlavor: "tcb", env })
-      : createCloudMainHandler({ wxCloud: await loadWxSdk(), sdkFlavor: "wx", env })
+      : createCloudMainHandler({ wxCloud: wrapWxSdkWithScfContext(await loadWxSdk(), () => requestContextStorage.getStore()), sdkFlavor: "wx", env })
   )().catch((err: unknown) => { cachedHandlerPromise = null; throw err; }));
   return async function main(event: CloudBaseEvent | CloudBaseHttpEvent | Record<string, unknown> = {}, context: Record<string, unknown> = {}) {
     if (envStage !== "prod" && event && typeof event === "object" && (event as Record<string, unknown>).action === "__doctor") return { ok: true, data: await runDoctor(env) };

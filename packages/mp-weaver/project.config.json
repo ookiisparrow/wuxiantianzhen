@@ -1,8 +1,8 @@
 {
-  "description": "无限天真·织女端小程序项目配置（部署前替换为真实 AppID）",
+  "description": "无限天真·织女端小程序项目配置",
   "miniprogramRoot": "./",
   "compileType": "miniprogram",
-  "appid": "wx41dd81830eafbaaa",
+  "appid": "wx54503a5b14130683",
   "projectname": "wxtz-mp-weaver",
   "setting": {
     "urlCheck": false,

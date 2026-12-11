@@ -60,7 +60,7 @@ function maxInSlidingWindow(ts: number[], windowMs: number): number {
 
 test("P0-1: Local-DB write firewall pins data provenance across mid-run Test->Live flip", async () => {
   const LOCAL_DB = "http://127.0.0.1:3880/wxtz-api";
-  const LIVE_DB = "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api";
+  const LIVE_DB = "https://cloud1-d8g0zdtwsc86f0ed8-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api";
 
   await withTempDir("wxtz-p0-fw-", async (tmpDir) => {
     const logFile = path.join(tmpDir, "ego-calls.jsonl");

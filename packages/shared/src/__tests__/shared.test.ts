@@ -108,7 +108,7 @@ test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted 
   assert.deepEqual(["6912345678901230000", "6.91235e18", "6.91235E+18", "6941000000000000101"].map(isCorruptedExcelOrderId), [true, true, true, false]);
   assert.deepEqual([
     isTrustedWorkstationOrigin("https://evil-attacker-12345.tcloudbaseapp.com"),
-    isTrustedWorkstationOrigin("https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com"),
+    isTrustedWorkstationOrigin("https://cloud1-d8g0zdtwsc86f0ed8-1557746601.tcloudbaseapp.com"),
     isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
     isTrustedWorkstationOrigin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", { allowedExtensionIds: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] }),
     isTrustedWorkstationOrigin("http://127.0.0.1:3880"),

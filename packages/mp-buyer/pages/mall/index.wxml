@@ -29,4 +29,5 @@
     </view>
   </block>
   <view wx:if="{{!loading && !loadError && visibleProducts.length === 0}}" class="card empty-card"><text class="empty-txt">当前专区暂无在售款式，可切换另一专区看看</text></view>
+  <view class="muted-note" style="text-align:center; padding: 24rpx 0 40rpx; font-size: 24rpx;">{{versionText}}</view>
 </view>

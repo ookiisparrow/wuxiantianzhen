@@ -550,8 +550,8 @@ test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI cont
 
     (globalThis as any).location = {
       protocol: "https:",
-      hostname: "gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com",
-      origin: "https://gengduomi-d2gx44r3jda1fb1c4-1440904924.tcloudbaseapp.com",
+      hostname: "wxtz-staging-disabled.tcloudbaseapp.com",
+      origin: "https://wxtz-staging-disabled.tcloudbaseapp.com",
     };
     core.STATE.serverEnvStage = "";
     core.STATE.endpointUrl = core.DEFAULT_STAGING_API_URL;

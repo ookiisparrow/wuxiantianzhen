@@ -35,9 +35,12 @@ export const ENV_STAGE_META: Readonly<Record<EnvStage, EnvStageMeta>> = Object.f
   },
 });
 
-export const DEFAULT_STAGING_ENV_ID = "gengduomi-d2gx44r3jda1fb1c4";
+export const DEFAULT_PROD_ENV_ID = "cloud1-d8g0zdtwsc86f0ed8";
+export const DEFAULT_PROD_API_URL =
+  `https://${DEFAULT_PROD_ENV_ID}-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+export const DEFAULT_STAGING_ENV_ID = "wxtz-staging-disabled";
 export const DEFAULT_STAGING_API_URL =
-  `https://${DEFAULT_STAGING_ENV_ID}-1440904924.ap-shanghai.app.tcloudbase.com/wxtz-api`;
+  `https://${DEFAULT_STAGING_ENV_ID}.ap-shanghai.app.tcloudbase.com/wxtz-api`;
 
 export interface StagingDoudianAllowlist {
   readonly productIds: readonly string[];

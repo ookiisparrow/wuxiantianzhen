@@ -36,6 +36,7 @@ function detectDispatchRiskError(
 export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   urgentOnly?: boolean; weaverIds?: string[]; reconcileBeforeDispatch?: boolean;
   shouldAbort?: () => boolean; interWeaverDelayMs?: number; dryRunReset?: boolean;
+  humanConfirmed?: boolean;
 }
 
 export interface WeaverSubmitHookInfo {

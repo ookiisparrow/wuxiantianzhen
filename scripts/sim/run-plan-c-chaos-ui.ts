@@ -495,7 +495,7 @@ try {
   }, { apiUrl: API_URL, passcode: PASSCODE });
   await waitEval(() => !document.getElementById("authModal")?.open, 15000, "login closed");
   const bannerText = await waitEval(() => (document.getElementById("wsRiskPausedAlert")?.innerText || "").trim(), 15000, "risk banner");
-  if (!/RISK_PAUSED/.test(bannerText) || !/(风控|验证)/.test(bannerText)) throw new Error("banner mismatch: " + bannerText);
+  if (!/已暂停/.test(bannerText) || !/(风控|验证)/.test(bannerText)) throw new Error("banner mismatch: " + bannerText);
 
   await sleep(200);
   await page.evaluate(() => document.querySelector('button[data-ws-action="resume-risk-pause"]').click());

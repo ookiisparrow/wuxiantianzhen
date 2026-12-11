@@ -85,7 +85,7 @@ test("evaluateHostPowerPolicy classifies macOS pmset -g sleep fixtures accuratel
   });
 });
 
-test("node scripts/doctor.mjs --prod detects placeholder cloudbaserc.prod.json envId and mp-weaver test AppID", () => {
+test("node scripts/doctor.mjs --prod validates prod cloudbaserc/AppID and detects remaining missing prod secrets/templates", () => {
   const res = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts/doctor.mjs"), "--prod"], {
     cwd: REPO_ROOT,
     encoding: "utf8",
@@ -95,14 +95,13 @@ test("node scripts/doctor.mjs --prod detects placeholder cloudbaserc.prod.json e
       WXTZ_DEV_PORT: "39999",
     },
   });
-  assert.notEqual(res.status, 0, "doctor --prod should exit non-zero when production placeholders remain");
+  assert.notEqual(res.status, 0, "doctor --prod should exit non-zero when production secrets or templates remain unset");
   const out = `${res.stdout}\n${res.stderr}`;
-  assert.match(out, /\[prod\] 云环境 ID/);
-  assert.match(out, /wxtz-prod-env-replace-before-deploy/);
+  assert.match(out, /\[prod\] 云环境 ID.*cloud1-d8g0zdtwsc86f0ed8/);
   assert.match(out, /\[prod\] SCF 定时触发器.*5\/5/);
   assert.match(out, /\[prod\] 生产密钥/);
   assert.match(out, /\[prod\] 手机告警推送/);
-  assert.match(out, /\[prod\] 织女端 AppID.*wx41dd81830eafbaaa/);
+  assert.match(out, /\[prod\] 织女端 AppID.*wx54503a5b14130683/);
   assert.match(out, /\[prod\] 织女端入口配置.*TPL_WEAVER_OFFER_PLACEHOLDER/);
 });
 
@@ -336,6 +335,35 @@ test("settings device section splits active vs historical devices, badges curren
     });
   } finally {
     globalThis.fetch = prevFetch;
+    dom.restore();
+    resetSensitiveAdminState();
+    STATE.wsOnline = false;
+    STATE.wsSnapshot = null;
+  }
+});
+
+test("inbox risk banner uses single probe-and-resume button without RISK_PAUSED, and dispatch_ready renders 确认发出", () => {
+  const dom = installMinimalDom();
+  try {
+    STATE.endpointUrl = "http://127.0.0.1:3880/wxtz-api";
+    STATE.adminToken = FAKE_JWT;
+    STATE.tab = "inbox";
+    STATE.wsOnline = true;
+    STATE.wsSnapshot = {
+      running: false,
+      config: { autopilotEnabled: true, autopilotMode: "confirm_once" },
+      riskPaused: { kind: "captcha", source: "doudian", reason: "抖店需要安全验证", pausedAt: Date.now() },
+      exceptions: [
+        { id: "exc_ready_1", kind: "dispatch_ready", severity: "warn", title: "2026-12-11 15:30 发件已就绪，等你确认", detail: "点确认发出", createdAt: Date.now() },
+      ],
+    };
+    renderAll();
+    const html = dom.appRoot.innerHTML;
+    assert.doesNotMatch(html, /RISK_PAUSED|CLOUD_AUTH|data-ws-action="probe-risk"/);
+    assert.match(html, /我已完成验证，检测并恢复/);
+    assert.match(html, /data-ws-action="resume-risk-pause"/);
+    assert.match(html, /data-wave="dispatch_all"[^>]*>确认发出<\/button>/);
+  } finally {
     dom.restore();
     resetSensitiveAdminState();
     STATE.wsOnline = false;

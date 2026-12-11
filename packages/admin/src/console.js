@@ -29,7 +29,7 @@ const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id)
 const val = (id, fb = "") => String($(id)?.value ?? fb).trim();
 const safeRenderAll = () => { if ($("appRoot")) renderAll(); };
 const refreshDrawerIfOpen = () => { if ($("weaverDrawerModal")?.open) renderWeaverDrawerBody(); };
-let toastTimer = null, toastRemainingMs = 0, toastStartedAt = 0;
+let toastTimer = null, toastRemainingMs = 0, toastStartedAt = 0, manualStopSeq = 0;
 let pendingConfirmAction = null, lastDialogTrigger = null, tabLoadSeq = 0;
 
 function hideToast() { clearTimeout(toastTimer); toastTimer = null; toastRemainingMs = 0; $("toast")?.classList.remove("show"); }
@@ -452,24 +452,27 @@ export async function handleDispatchWave(waveKind, singleWeaverId, explicitWeave
     STATE.showWeaverRows = true; renderAll(); return showToast("本机助手离线：已展开每位织女的手工复制发件三件套");
   }
   const wsMode = MODE_TO_WS[STATE.mode] || "confirm_once";
-  const payload = { ...(singleWeaverId ? { singleWeaverId } : {}), ...(isUrgent ? { urgentOnly: true, weaverIds: urgentIds } : {}), ...(isRetry ? { weaverIds: retryIds } : {}), mode: wsMode };
-  const runNow = async () => {
+  const basePayload = { ...(singleWeaverId ? { singleWeaverId } : {}), ...(isUrgent ? { urgentOnly: true, weaverIds: urgentIds } : {}), ...(isRetry ? { weaverIds: retryIds } : {}), mode: wsMode };
+  const runNow = async (humanConfirmed = false) => {
+    const stopSeqAtStart = manualStopSeq;
+    const payload = humanConfirmed ? { ...basePayload, humanConfirmed: true } : basePayload;
     const res = await callWorkstation("/api/workstation/dispatch", payload, T);
     await refreshOverview();
+    if (manualStopSeq !== stopSeqAtStart) return safeRenderAll();
     const blk = Number(res?.blockedExceptions || 0), done = Number(res?.dispatchedWeavers || 0), wb = Number(res?.capturedWaybills || 0);
     const reason = res?.details?.find((d) => d.outcome === "blocked")?.reason;
-    const summary = blk > 0 ? `发件波次完成：成功 ${done} 人 / 拦截 ${blk} 项${reason ? `（${reason}）` : ""}` : `发件波次完成：成功 ${done} 人，回读运单 ${wb} 笔（${wsMode}）`;
+    const summary = blk > 0 ? `发件波次完成：成功 ${done} 人 / 拦截 ${blk} 项${reason ? `（${reason}）` : ""}` : `发件波次完成：成功 ${done} 人，回读运单 ${wb} 笔`;
     addLog(summary); showToast(summary, blk > 0 ? 6000 : 3600); safeRenderAll();
   };
-  if (STATE.mode === "full") return runNow();
+  if (STATE.mode === "full") return runNow(false);
   openConfirmDialog({
     title: singleWeaverId ? "确认单发该织女待发包" : isUrgent ? `确认先发临期加急（${rs.urgentPkgs} 包）` : `确认一键发全部（${rs.totalPkgs} 包）`,
-    desc: `将通过本机电脑助手（${wsMode} 档位）逐位切换抖店发件人并预约上门取件。`,
+    desc: "将通过本机电脑助手逐位切换抖店发件人并预约上门取件。",
     details: [
       { k: "本次范围", v: singleWeaverId ? `织女 ${singleWeaverId}` : isUrgent ? `${urgentIds.length} 位临期织女 · ${rs.urgentPkgs} 包` : `${rs.weavers} 位织女 · ${rs.totalPkgs} 包` },
-      { k: "执行档位", v: STATE.mode === "assist" ? "仅填单停在确认前" : "确认后自动发件" },
+      { k: "执行档位", v: STATE.mode === "assist" ? "只填单，停在提交前" : "确认后逐位自动提交并回传运单" },
     ],
-    okLabel: "立即启动波次", onConfirm: () => runAction(runNow, "发件波次"),
+    okLabel: "立即启动波次", onConfirm: () => runAction(() => runNow(STATE.mode === "confirm"), "发件波次"),
   });
 }
 
@@ -667,18 +670,19 @@ async function handleSwitchDbMode(targetMode) {
 }
 
 function handleWsAction(wsAction, btn) {
-  if ((wsAction === "toggle-auto" || wsAction === "probe-risk") && !STATE.wsOnline) return showToast("本机电脑助手未连接");
+  if ((wsAction === "toggle-auto" || wsAction === "resume-risk-pause") && !STATE.wsOnline) return showToast("本机电脑助手未连接");
   if (wsAction === "toggle-auto") {
     const on = STATE.wsSnapshot?.config?.autopilotEnabled === false, msg = on ? "已恢复自动处理" : "已暂停自动处理";
     return wsCfgPatch("切换自动运行", { autopilotEnabled: on }, msg, msg, true);
   }
   const acts = {
-    "probe-risk": ["检查验证状态", async () => {
+    "resume-risk-pause": ["检测并恢复自动运行", async () => {
       const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
+      if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation().catch(() => {});
       const res = await callWsSnap("/api/workstation/risk-pause/probe", {}, { timeoutMs: 60_000 });
       if (res?.recovered) {
-        addLog(isCloud ? "云端后台登录已恢复，自动恢复巡航" : "抖店验证已通过，自动恢复巡航");
-        showToast(isCloud ? "后台登录已恢复，已自动恢复运行" : "验证已通过，已自动恢复运行");
+        addLog(isCloud ? "后台登录已恢复，自动运行已恢复" : "抖店验证已通过，自动运行已恢复");
+        showToast("已确认通过，自动运行已恢复");
       } else {
         const msg = res?.reason === "cloud_auth_expired"
           ? "运营后台登录凭证仍已过期，请在总控台重新登录管理员口令"
@@ -686,13 +690,6 @@ function handleWsAction(wsAction, btn) {
         showToast(msg, 4500);
       }
       renderWorkstationRailOnly();
-    }],
-    "resume-risk-pause": ["恢复自动巡航", async () => {
-      const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
-      if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation().catch(() => {});
-      await callWsSnap("/api/workstation/risk-pause/resume", {});
-      addLog(isCloud ? "已同步后台登录态，恢复工作站自动巡航" : "已确认完成安全验证，恢复工作站自动巡航");
-      showToast("已恢复本机工作站自动巡航"); renderWorkstationRailOnly();
     }],
     "trigger-export": ["触发抖店导表", async () => {
       const raw = String(btn.getAttribute("data-report-kind") || "orders").trim();
@@ -741,7 +738,6 @@ const MODAL_BY_ATTR = { "data-open-cooling": ["coolingModal", renderCoolingModal
 const TOGGLE_STATE_ID = { btnToggleLowBagQueue: "showAllLowBagQueue", btnToggleLegalEditor: "showLegalEditor" };
 const RUN_ID_ACTIONS = {
   btnRefreshHealth: ["系统体检", async () => { await loadSystemHealth(); renderAll(); showToast(`健康巡检已刷新（${STATE.health?.status || "ok"}）`); }],
-  btnWsStopNow: ["停止任务", async () => { await callWorkstation("/api/workstation/stop", {}); showToast("已通知本机工作站停止当前任务"); }],
   btnSaveAlertWebhook: ["保存手机推送", async () => {
     const inp = $("inpWsAlertWebhook"), url = String(inp?.value ?? "").trim();
     if (!url) return showToast("请输入 https:// 机器人地址");
@@ -804,6 +800,15 @@ const CLICK_BY_ID = {
   toastUndo: undoLastAction, toastCloseBtn: hideToast, btnCloseCfm: closeConfirm, btnCfmCancel: closeConfirm,
   btnCfmOk: async () => { const fn = pendingConfirmAction; closeConfirm(); if (typeof fn === "function") await fn(); },
   btnOpenSpotlight: openSpotlight, btnReconnectHelper: reconnectWsWithToast, btnModalReconnectWs: reconnectWsWithToast,
+  btnWsStopNow: async () => {
+    try {
+      manualStopSeq++;
+      await callWsSnap("/api/workstation/stop", {});
+      addLog("已停止当前任务，并暂停自动运行");
+      showToast("已停止当前任务，并暂停了自动运行。需要时点「恢复自动」。", 5000);
+      renderWorkstationRailOnly();
+    } catch (err) { handleActionError(err, "停止任务"); }
+  },
   btnAdminLogout: performAdminLogout, btnRunFullSelfCheck: runFullSelfCheck, btnSelfCheckRerunFull: runFullSelfCheck,
   btnPrevRoleToggle: () => { STATE.previewRole = STATE.previewRole === "weaver" ? "buyer" : "weaver"; renderPhonePreviewModalBody(); },
   btnHelperStatus: () => { if (!STATE.wsOnline) connectWorkstationWs(handleWorkstationWsUpdate); openModal("selfCheckModal", renderSelfCheckModalBody); },
@@ -1317,7 +1322,16 @@ async function triggerSelfCheck(mode = "light", force = false) {
   } finally { renderWorkstationRailOnly(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody(); }
 }
 const maybeRunAutoLightSelfCheck = () => { if (!STATE.autoSelfCheckTriggered && STATE.wsOnline && isAdminAuthed()) { STATE.autoSelfCheckTriggered = true; void triggerSelfCheck("light", false); } };
-const handleWorkstationWsUpdate = () => { renderWorkstationRailOnly(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody(); maybeRunAutoLightSelfCheck(); };
+let lastWsExcSig = "";
+const handleWorkstationWsUpdate = () => {
+  const excSig = (STATE.wsSnapshot?.exceptions || []).map((e) => e.id).join(",");
+  const excChanged = excSig !== lastWsExcSig;
+  lastWsExcSig = excSig;
+  if (excChanged && STATE.tab === "inbox" && isAdminAuthed()) safeRenderAll();
+  else renderWorkstationRailOnly();
+  if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+  maybeRunAutoLightSelfCheck();
+};
 
 async function boot() {
   readInitialUrlState();

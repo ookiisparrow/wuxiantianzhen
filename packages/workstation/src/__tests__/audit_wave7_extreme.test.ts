@@ -287,9 +287,11 @@ test("[Wave7-8] Admin console chunks 600-row Jump 1/2/3/4 uploads into <=250 cal
       lastOrderPull: { overflowWarning: { overflow: true, utilizationPct: 92, reason: "接近阈值" } },
     };
     renderAll();
-    for (const pat of [/data-ws-action="resume-risk-pause"/, /已完成验证，恢复自动巡航/, /https:\/\/fxg\.jinritemai\.com\/ffa\/morder\/order\/export/, /实时推送在线/, /data-ws-sync-mode/, /value="scheduled_csv" selected/, /data-ws-action="scan-hotfolder"/, /data-ws-action="trigger-export" data-report-kind="orders"/, /data-tab="csv"/]) {
+    for (const pat of [/data-ws-action="resume-risk-pause"/, /我已完成验证，检测并恢复/, /已暂停/, /https:\/\/fxg\.jinritemai\.com\/ffa\/morder\/order\/export/, /实时推送在线/, /data-ws-sync-mode/, /value="scheduled_csv" selected/, /data-ws-action="scan-hotfolder"/, /data-ws-action="trigger-export" data-report-kind="orders"/, /data-tab="csv"/]) {
       assert.match(appRoot.innerHTML, pat);
     }
+    assert.doesNotMatch(appRoot.innerHTML, /RISK_PAUSED/);
+    assert.doesNotMatch(appRoot.innerHTML, /data-ws-action="probe-risk"/);
   } finally {
     globalThis.fetch = prevFetch; (globalThis as any).document = prevDoc;
     resetSensitiveAdminState(); STATE.wsOnline = false; STATE.wsSnapshot = null;

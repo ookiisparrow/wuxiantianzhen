@@ -10,7 +10,7 @@ import {
   resolveSafeFile, sendStaticFile, writeFileAtomic,
 } from "./preview-html.mjs";
 import {
-  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_STAGING_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
+  ALL_COLLECTION_NAMES, COLLECTIONS, DAY_MS, DEFAULT_PROD_API_URL, DEFAULT_STAGING_API_URL, ERROR_CODES, HOUR_MS, isTrustedCloudbaseHostname,
   type OrderDoc, type OrderPackageDoc, type PhotoReviewDoc,
 } from "@wxtz/shared";
 import {
@@ -155,8 +155,8 @@ function readConfiguredEnvUrls(): { stagingApiUrl: string; prodApiUrl: string } 
   const prodApiUrl = pickUrl([
     process.env.WXTZ_PROD_API_URL,
     readEnvUrlFromFile(prodFile, ["WXTZ_PROD_API_URL"]),
-    readEnvUrlFromFile(cloudFile, ["WXTZ_PROD_API_URL"]),
-  ]);
+    readEnvUrlFromFile(cloudFile, ["WXTZ_PROD_API_URL", "WXTZ_CLOUD_API_URL"]),
+  ]) || DEFAULT_PROD_API_URL;
   return { stagingApiUrl, prodApiUrl };
 }
 

@@ -1,3 +1,4 @@
+import { isWeaverLocalDev } from "../../utils/cloud";
 import { WEAVER_APP_VERSION_TEXT } from "../../utils/format";
 import { createFiveTapTrigger, createWeaverPage } from "../../utils/pageKit";
 
@@ -5,7 +6,10 @@ const reviewerEntry = createFiveTapTrigger("tapHint");
 
 createWeaverPage({
   data: { versionText: WEAVER_APP_VERSION_TEXT, tapHint: "", activeDoc: "" as "" | "contract" | "privacy" },
-  onShow() { reviewerEntry.reset(this, true); },
+  onShow() {
+    this.setData({ versionText: `${WEAVER_APP_VERSION_TEXT} · ${isWeaverLocalDev() ? "开发版" : "正式版"}` });
+    reviewerEntry.reset(this, true);
+  },
   onHide() { reviewerEntry.reset(this); },
   onUnload() { reviewerEntry.reset(this); },
   onOpenDoc(e: WxEvent) { const doc = String(e?.currentTarget?.dataset?.doc || ""); if (doc === "contract" || doc === "privacy") this.setData({ activeDoc: doc }); },

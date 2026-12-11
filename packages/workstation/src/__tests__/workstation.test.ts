@@ -15,7 +15,7 @@ import {
   signDoudianOpenApiRequest, type EgoBrowserTransport, type WorkstationCloudClient,
 } from "../index.ts";
 import {
-  makeCapture, makeCaptureByRoute, makeDraftSpec, makeGoodSnap, makeMockCloud, makeOrderJson,
+  makeCapture, makeCaptureByRoute, makeDispatchGroup, makeDraftSpec, makeGoodSnap, makeMockCloud, makeOrderJson,
   makeParcelJson, makeSeededCloud, makeSubmitRes, makeTransport, withTempDir, withWorkstationServer,
 } from "./_helpers.ts";
 
@@ -484,7 +484,7 @@ test("M7: WorkstationTaskQueue enforces idempotency, crash recovery, auth breake
 test("M8: Workstation enforces Origin allowlist on HTTP/WS and never positionally zips multi-order waybills", async () => {
   for (const [origin, expected] of [
     [undefined, true], ["http://127.0.0.1:3880", true], ["http://localhost:3880", true],
-    ["https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com", true],
+    ["https://cloud1-d8g0zdtwsc86f0ed8.tcloudbaseapp.com", true],
     ["https://demo.tcloudbaseapp.com", false], ["https://evil.example.com", false], ["null", false],
   ] as const) assert.equal(isAllowedWorkstationOrigin(origin), expected);
 
@@ -729,4 +729,56 @@ test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecogniz
   } finally {
     wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
   }
+});
+
+test("Fix1: confirm_once with humanConfirmed submits all clean groups, unconfirmed stops at first, and scheduled confirm_once raises dispatch_ready until confirmed", async () => {
+  const groups = [
+    makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948123456789000001"] }),
+    makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26102", orderIds: ["6948123456789000002"] }),
+  ];
+  const seenModes: string[] = [];
+  const transport = makeTransport({
+    capturePassiveJson: makeCaptureByRoute({ aftersales: { data: { items: [] } }, orders: { code: 0, data: [] }, parcels: { data: [] } }),
+    async executeOnlinePostGroup({ input }) {
+      seenModes.push(input.mode);
+      const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo);
+      return {
+        ok: true, firstSnapshot: snap, secondSnapshot: snap,
+        submitted: input.mode === "full_auto", awaitingHumanConfirm: input.mode === "confirm_once",
+        capturedTrackingNos: input.mode === "full_auto" ? [`YD_${input.weaverNo}`] : [],
+      };
+    },
+  });
+  const cloud = makeMockCloud({
+    "admin.getSettingsSnapshot": () => ({ doudian: { driver: "ego_cdp", shipPolicy: "single" } }),
+    "admin.listDoudianDispatchQueue": () => ({ groups }),
+    "admin.importDouyinLogistics": () => ({ pickupScheduledUpdated: 1 }),
+  });
+
+  await withWorkstationServer({ transport, cloudClient: cloud, initialConfig: { autopilotEnabled: true, autopilotMode: "confirm_once", autoReconcileDaily: false } }, async ({ ws, req }) => {
+    const t1531 = Date.parse("2026-12-11T15:31:00+08:00");
+    assert.equal((await ws.engine.tickDailySchedule(t1531)).triggered, "dispatch");
+    assert.equal(seenModes.length, 0);
+    assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
+
+    // Second tick on the same day must not duplicate dispatch_ready or run the driver.
+    assert.equal((await ws.engine.tickDailySchedule(t1531 + 60_000)).triggered, "none");
+    assert.equal(seenModes.length, 0);
+    assert.equal(ws.engine.getSnapshot().exceptions.filter((e) => e.kind === "dispatch_ready").length, 1);
+
+    // Confirming via HTTP with humanConfirmed=true submits all clean weavers and clears dispatch_ready.
+    const confirmedHttp = await req("/api/workstation/dispatch", { body: { mode: "confirm_once", humanConfirmed: true } });
+    assert.equal(confirmedHttp.status, 200);
+    const confirmedJson = (await confirmedHttp.json()) as { data: { dispatchedWeavers: number; awaitingConfirmWeaverId?: string } };
+    assert.equal(confirmedJson.data.dispatchedWeavers, 2);
+    assert.equal(confirmedJson.data.awaitingConfirmWeaverId, undefined);
+    assert.deepEqual(seenModes, ["full_auto", "full_auto"]);
+    assert.equal(ws.engine.getSnapshot().exceptions.some((e) => e.kind === "dispatch_ready"), false);
+
+    // Unconfirmed confirm_once keeps stopping at the first weaver.
+    seenModes.length = 0;
+    const unconfirmed = await ws.engine.executeDispatchWave({ mode: "confirm_once" });
+    assert.equal(unconfirmed.awaitingConfirmWeaverId, "usr_w1");
+    assert.deepEqual(seenModes, ["confirm_once"]);
+  });
 });

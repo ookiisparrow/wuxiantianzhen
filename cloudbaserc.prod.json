@@ -1,7 +1,7 @@
 {
   "$comment": "Production CloudBase deployment manifest for classic MiniProgram CloudBase / WEB_SCF runtime (supports all 5 SCF timer triggers). Keep cloudbaserc.json unchanged for live trial function_v2 environments that reject triggers. Replace envId and configure production secrets (WXTZ_ADMIN_JWT_SECRET, WXTZ_ADMIN_PASSCODE, WXTZ_BANK_CRYPTO_KEY, WXTZ_WXPAY_*, WXTZ_KD100_*, WXTZ_WX_*) in Tencent CloudBase Console. When deploying on WEB_SCF with @cloudbase/node-sdk instead of classic MP wx-server-sdk, set WXTZ_CLOUD_SDK=tcb and WXTZ_REQUIRE_SCF_TIMER_CONTEXT=true.",
   "version": "2.0",
-  "envId": "wxtz-prod-env-replace-before-deploy",
+  "envId": "cloud1-d8g0zdtwsc86f0ed8",
   "functionRoot": "./dist/cloud",
   "functions": [
     {

@@ -1,4 +1,5 @@
-import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, type BuyerCatalogResponse, type BuyerProductRaw, type BuyerSellability } from "../../utils/cloud";
+import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev, type BuyerCatalogResponse, type BuyerProductRaw, type BuyerSellability } from "../../utils/cloud";
+import { BUYER_APP_VERSION_TEXT } from "../../utils/version";
 
 type SaleTab = "made_to_order" | "ready_stock";
 type MallProductView = {
@@ -19,8 +20,12 @@ function toProductView(p: BuyerProductRaw, sell: BuyerSellability | undefined, r
 
 Page({
   _reqSeq: 0, _unloaded: false, _restockBusy: false,
-  data: { tab: "made_to_order" as SaleTab, loading: false, loadError: "", products: [] as MallProductView[], visibleProducts: [] as MallProductView[] },
-  onShow() { this._unloaded = false; this.loadCatalog({ useCache: true }); },
+  data: { tab: "made_to_order" as SaleTab, loading: false, loadError: "", versionText: BUYER_APP_VERSION_TEXT, products: [] as MallProductView[], visibleProducts: [] as MallProductView[] },
+  onShow() {
+    this._unloaded = false;
+    this.setData({ versionText: `${BUYER_APP_VERSION_TEXT} · ${isBuyerLocalDev() ? "开发版" : "正式版"}` });
+    this.loadCatalog({ useCache: true });
+  },
   onUnload() { this._unloaded = true; },
   onRetryLoad() { this.loadCatalog({ useCache: false }); },
 

@@ -178,6 +178,7 @@ function parseDispatchOptions(p: Record<string, unknown>, includeReconcile = fal
     ...(typeof p.overrideMaxFreightFen === "number" ? { overrideMaxFreightFen: p.overrideMaxFreightFen } : {}),
     ...(p.urgentOnly === true ? { urgentOnly: true } : {}),
     ...(weaverIds?.length ? { weaverIds } : {}),
+    ...(p.humanConfirmed === true ? { humanConfirmed: true } : {}),
     ...(includeReconcile && p.reconcileBeforeDispatch === true ? { reconcileBeforeDispatch: true } : {}),
   };
 }

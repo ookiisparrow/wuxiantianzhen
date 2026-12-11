@@ -302,7 +302,7 @@ test("Wave1 P0-4/P1-7/P1-8/P1-10: 2-day CSV shipping bills converge without doub
   await bill("JT_W4_BILL_01,配送费（预扣）,3.50\nJT_W4_BILL_01,配送费,0.43\n", 1_765_086_400_000);
   assert.equal((await db.get<any>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_w4_bill")))?.shippingCostFen, 393);
   assert.deepEqual(
-    ["https://evil-tenant.tcloudbaseapp.com", "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "https://gengduomi-d2gx44r3jda1fb1c4.tcloudbaseapp.com"].map((o) => isAllowedDevOrigin(o)),
+    ["https://evil-tenant.tcloudbaseapp.com", "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "https://cloud1-d8g0zdtwsc86f0ed8.tcloudbaseapp.com"].map((o) => isAllowedDevOrigin(o)),
     [false, false, true],
   );
   await withEnv({ dom: true }, async () => {
