@@ -38,7 +38,11 @@ export function getActivePart() {
   return parts[STATE.prod.activePartIdx] || parts[0] || { name: "主体", rounds: [] };
 }
 
+const URGENT_DOUDIAN_TAG_RE = /催发货|明日达|优先发货|超时未发货|客服承诺早发货/;
+const URGENT_RISK_TAG_RE = /加急|临期|超时|urgent/i;
+
 function getDispatchGroups() {
+  const urgentCutoffMs = Date.now() + 12 * 3600_000;
   return (STATE.overview?.doudianDispatchGroups || [])
     .filter((g) => (g.unscheduledPackageCount ?? g.packageCount ?? 0) > 0)
     .map((g) => {
@@ -46,7 +50,12 @@ function getDispatchGroups() {
       const pkgs = Number(g.unscheduledPackageCount ?? g.packageCount ?? orderNos.length ?? 0);
       const isUrgent = g.riskLevel === "urgent" || g.riskLevel === "deadline_urgent" || Boolean(g.preferJdUrgentRelay)
         || Number(g.urgentPackageCount || 0) > 0
-        || (Array.isArray(g.riskTags) && g.riskTags.some((t) => /加急|临期|超时|urgent/i.test(String(t))));
+        || (typeof g.earliestDeadlineAt === "number" && Number.isFinite(g.earliestDeadlineAt) && g.earliestDeadlineAt > 0 && g.earliestDeadlineAt <= urgentCutoffMs)
+        || (Array.isArray(g.riskTags) && g.riskTags.some((t) => URGENT_RISK_TAG_RE.test(String(t))))
+        || (Array.isArray(g.packages) && g.packages.some((p) =>
+          Boolean(p?.preferJdUrgentRelay)
+          || (typeof p?.promisedShipDeadlineAt === "number" && Number.isFinite(p.promisedShipDeadlineAt) && p.promisedShipDeadlineAt > 0 && p.promisedShipDeadlineAt <= urgentCutoffMs)
+          || (Array.isArray(p?.doudianRiskTags) && p.doudianRiskTags.some((t) => URGENT_DOUDIAN_TAG_RE.test(String(t))))));
       const isCol = g.riskLevel === "collision_high_risk";
       return {
         weaverId: g.weaverId || "", weaverNo: g.weaverNo || g.weaverId || "",

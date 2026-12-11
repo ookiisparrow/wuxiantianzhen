@@ -678,7 +678,7 @@ function handleWsAction(wsAction, btn) {
   const acts = {
     "resume-risk-pause": ["检测并恢复自动运行", async () => {
       const isCloud = STATE.wsSnapshot?.riskPaused?.source === "cloud";
-      if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation().catch(() => {});
+      if (isCloud && STATE.adminToken) await syncCredentialsToWorkstation(true).catch(() => {});
       const res = await callWsSnap("/api/workstation/risk-pause/probe", {}, { timeoutMs: 60_000 });
       if (res?.recovered) {
         addLog(isCloud ? "后台登录已恢复，自动运行已恢复" : "抖店验证已通过，自动运行已恢复");
@@ -970,16 +970,39 @@ const syncWsSettingsIfOnline = () => (STATE.wsOnline ? callWorkstation("/api/wor
 const updateDoudianCool = (field, mins, label) =>
   saveSettingsPatch(`保存${label}`, { doudian: { [field]: mins } }, `调整${label}：${mins} 分钟`, `${label}已保存为 ${mins} 分钟`, { extra: syncWsSettingsIfOnline });
 async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
-  await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs: 120_000 });
-  if (excId) {
-    await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(() => {});
-    if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
-      STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+  const res = await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs: 120_000 });
+  const dispatched = Number(res?.dispatchedWeavers || 0);
+  const blocked = Number(res?.blockedExceptions || 0);
+  if (dispatched > 0 && blocked === 0) {
+    if (excId) {
+      await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(() => {});
+      if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
+        STATE.wsSnapshot.exceptions = STATE.wsSnapshot.exceptions.filter((e) => e.id !== excId);
+      }
+    }
+    await refreshOverview();
+    safeRenderAll();
+    showToast(toastMsg);
+    return;
+  }
+  await callWsSnap("/api/workstation/status").catch(() => {});
+  const detail = Array.isArray(res?.details)
+    ? res.details.find((d) => d?.outcome === "blocked") || res.details.find((d) => d?.reason) || res.details[0]
+    : null;
+  if (excId && detail && Array.isArray(STATE.wsSnapshot?.exceptions)) {
+    const targetExc = STATE.wsSnapshot.exceptions.find((e) => e.id === excId);
+    if (targetExc && (!detail.weaverId || !targetExc.weaverId || detail.weaverId === targetExc.weaverId)) {
+      if (detail.reason) targetExc.detail = detail.reason;
+      if (Number.isFinite(Number(detail.suggestedFreightFen)) && Number(detail.suggestedFreightFen) > 0) {
+        targetExc.suggestedFreightFen = Number(detail.suggestedFreightFen);
+      }
     }
   }
   await refreshOverview();
   safeRenderAll();
-  showToast(toastMsg);
+  const reason = detail?.reason || (blocked > 0 ? `仍有 ${blocked} 项拦截未放行，已保留异常卡片` : "未能发出包裹，已保留异常卡片，请核对最新状态");
+  addLog(`放行发件未完成：${reason}`);
+  showToast(`未能发出：${reason}`, 5000);
 }
 const runRecruitCfg = (label, patch, log, toast) => runAdminAction(label, "admin.setConfig", {
   key: "recruitPolicy", value: { passPercentile: STATE.recruitState.passPercentile, regionGates: STATE.recruitState.regionGates, quizBank: STATE.recruitState.quizBank, ...patch },
@@ -1080,7 +1103,7 @@ const CLICK_BY_ATTR = {
     if (!weaverId || !Number.isFinite(fen) || fen <= 0) throw new Error("运费放行参数不完整，请刷新后重试");
     await dispatchSingleFromExceptionCard({
       excId,
-      payload: { singleWeaverId: weaverId, mode: MODE_TO_WS[STATE.mode] || "confirm_once", humanConfirmed: true, overrideMaxFreightFen: fen },
+      payload: { singleWeaverId: weaverId, mode: "confirm_once", humanConfirmed: true, overrideMaxFreightFen: fen },
       toastMsg: `已按 ¥${(fen / 100).toFixed(2)} 放行发出`,
     });
   }, "放行发出"),
@@ -1402,13 +1425,74 @@ async function triggerSelfCheck(mode = "light", force = false) {
   } finally { renderWorkstationRailOnly(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody(); }
 }
 const maybeRunAutoLightSelfCheck = () => { if (!STATE.autoSelfCheckTriggered && STATE.wsOnline && isAdminAuthed()) { STATE.autoSelfCheckTriggered = true; void triggerSelfCheck("light", false); } };
-let lastWsExcSig = "";
+let lastWsExcSig = "", lastWsOnline = null, lastWsCfgSig = "";
+function isEditingTextInput(root) {
+  const el = typeof document !== "undefined" ? document.activeElement : null;
+  if (!el || !root?.contains?.(el)) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+  if (tag !== "INPUT") return false;
+  const type = String(el.type || "text").toLowerCase();
+  return !el.disabled && !el.readOnly && !["checkbox", "radio", "button", "submit", "reset", "file", "range", "color"].includes(type);
+}
+function wsConfigSignature(snap) {
+  const c = snap?.config;
+  if (!c || typeof c !== "object") return "";
+  return [
+    c.autopilotEnabled, c.autopilotMode, c.syncMode,
+    c.autoCancelUnpickedRefunds, c.autoSkipBadAddress, c.autoResumeAfterVerify,
+    c.autoReconcileDaily, c.desktopNotifyEnabled,
+    c.alertWebhookEnabled, c.hasAlertWebhook, c.alertWebhookMasked,
+    c.hasDeviceRefreshToken, c.deviceId,
+  ].map((v) => String(v ?? "")).join("|");
+}
 const handleWorkstationWsUpdate = () => {
-  const excSig = (STATE.wsSnapshot?.exceptions || []).map((e) => e.id).join(",");
+  const excSig = (STATE.wsSnapshot?.exceptions || [])
+    .map((e) => `${e.id}:${e.kind ?? ""}:${e.suggestedFreightFen ?? ""}:${e.detail ?? ""}`)
+    .join("|");
+  const onlineNow = Boolean(STATE.wsOnline);
+  const cfgSig = wsConfigSignature(STATE.wsSnapshot);
   const excChanged = excSig !== lastWsExcSig;
-  lastWsExcSig = excSig;
-  if (excChanged && STATE.tab === "inbox" && isAdminAuthed()) safeRenderAll();
-  else renderWorkstationRailOnly();
+  const onlineChanged = lastWsOnline !== null ? onlineNow !== lastWsOnline : true;
+  const cfgChanged = cfgSig !== lastWsCfgSig;
+  const onWatchTab = STATE.tab === "inbox" || STATE.tab === "settings";
+  const root = $("appRoot");
+  const editing = isEditingTextInput(root);
+  const needFullRender = isAdminAuthed() && (
+    (onlineChanged && onWatchTab)
+    || (!editing && onWatchTab && (cfgChanged || (excChanged && STATE.tab === "inbox")))
+  );
+  if (needFullRender) {
+    lastWsOnline = onlineNow;
+    lastWsCfgSig = cfgSig;
+    lastWsExcSig = excSig;
+    const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const activeDraft = activeEl && root?.contains?.(activeEl) && activeEl.id && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA")
+      ? { id: activeEl.id, value: activeEl.value, start: activeEl.selectionStart, end: activeEl.selectionEnd }
+      : null;
+    safeRenderAll();
+    if (webhookDraft) {
+      const nextWebhook = $("inpWsAlertWebhook");
+      if (nextWebhook && !nextWebhook.value) nextWebhook.value = webhookDraft;
+    }
+    if (activeDraft) {
+      const nextEl = $(activeDraft.id);
+      if (nextEl && !nextEl.disabled) {
+        nextEl.value = activeDraft.value;
+        if (typeof activeDraft.start === "number" && typeof nextEl.setSelectionRange === "function") {
+          try { nextEl.setSelectionRange(activeDraft.start, activeDraft.end ?? activeDraft.start); } catch {}
+        }
+      }
+    }
+  } else {
+    lastWsOnline = onlineNow;
+    if (!editing || !onWatchTab) {
+      lastWsCfgSig = cfgSig;
+      lastWsExcSig = excSig;
+    }
+    renderWorkstationRailOnly();
+  }
   if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
   maybeRunAutoLightSelfCheck();
 };

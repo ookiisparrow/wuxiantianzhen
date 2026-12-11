@@ -175,6 +175,9 @@ test("workstation freight_over_limit card renders 按 ¥X 放行发出/跳过 an
     if (url.includes("/api/workstation/")) {
       const path = new URL(url).pathname;
       wsCalls.push({ path, body });
+      if (path === "/api/workstation/dispatch") {
+        return jsonResp({ ok: true, data: { dispatchedWeavers: 1, capturedWaybills: 1, blockedExceptions: 0 } });
+      }
       return jsonResp({ ok: true, data: { running: false, exceptions: [] } });
     }
     return jsonResp({ ok: true, data: { weavers: [], packages: [], doudianAddressTodos: [] } });
@@ -205,7 +208,7 @@ test("workstation freight_over_limit card renders 按 ¥X 放行发出/跳过 an
 
     await clickButton({ attrs: { "data-ws-freight-weaver": "usr_w_fr", "data-ws-freight-fen": "950", "data-ws-exc-id": "exc_fr_1" } });
     assert.deepEqual(wsCalls, [
-      { path: "/api/workstation/dispatch", body: { singleWeaverId: "usr_w_fr", mode: "full_auto", humanConfirmed: true, overrideMaxFreightFen: 950 } },
+      { path: "/api/workstation/dispatch", body: { singleWeaverId: "usr_w_fr", mode: "confirm_once", humanConfirmed: true, overrideMaxFreightFen: 950 } },
       { path: "/api/workstation/resolve-exception", body: { id: "exc_fr_1" } },
     ]);
     assert.match(dom.toastText.textContent, /按 ¥9\.50 放行发出/);

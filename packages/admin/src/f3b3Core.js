@@ -348,6 +348,7 @@ export function connectWorkstationWs(onUpdate, opts = {}) {
   if (typeof WebSocket === "undefined") return { started: false, reason: "unsupported" };
   if (opts?.forceReconnect) {
     clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectStep = 0;
+    lastSyncedCredentialKey = "";
     if (wsConn) { const prev = wsConn; wsConn = null; STATE.wsOnline = false; try { prev.close(); } catch {} }
   } else if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
     return { started: true, reason: wsConn.readyState === WebSocket.OPEN ? "already_open" : "connecting" };
@@ -375,6 +376,7 @@ export function connectWorkstationWs(onUpdate, opts = {}) {
     ws.addEventListener("close", () => {
       if (wsConn !== ws) return;
       wsConn = null;
+      lastSyncedCredentialKey = "";
       const was = STATE.wsOnline; STATE.wsOnline = false;
       if (was) { addLog("本机电脑助手连接已断开，自动切入离线兜底态"); onUpdate?.(); }
       if (!wsReconnectTimer) {
