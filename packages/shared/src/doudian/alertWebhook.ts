@@ -1,0 +1,178 @@
+import { isAllowedExternalEndpointUrl, redactSensitiveText } from "./autonomy.ts";
+
+export type AlertWebhookProvider = "feishu" | "wecom" | "dingtalk" | "bark" | "custom";
+export type AlertWebhookSeverity = "critical" | "warn" | "info";
+
+export interface AlertWebhookPayloadInput {
+  kind: string;
+  severity: AlertWebhookSeverity;
+  title: string;
+  message: string;
+  ts?: number;
+  shopId?: string;
+}
+
+export interface FormattedAlertWebhookRequest {
+  provider: AlertWebhookProvider;
+  url: string;
+  method: "POST";
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  redactedTitle: string;
+  redactedMessage: string;
+}
+
+const MAX_TITLE_LEN = 120;
+const MAX_MESSAGE_LEN = 800;
+
+const SEVERITY_TAGS: Record<AlertWebhookSeverity, string> = {
+  critical: "紧急",
+  warn: "提醒",
+  info: "日报",
+};
+
+interface PayloadBuildContext {
+  input: AlertWebhookPayloadInput;
+  severityTag: string;
+  redactedTitle: string;
+  redactedMessage: string;
+  text: string;
+}
+
+const buildTextContentPayload = ({ text }: PayloadBuildContext): Record<string, unknown> => ({
+  msgtype: "text",
+  text: { content: text },
+});
+
+const PROVIDER_PAYLOAD_BUILDERS: Record<AlertWebhookProvider, (ctx: PayloadBuildContext) => Record<string, unknown>> = {
+  feishu: ({ text }) => ({
+    msg_type: "text",
+    content: { text },
+  }),
+  wecom: buildTextContentPayload,
+  dingtalk: buildTextContentPayload,
+  bark: ({ input, severityTag, redactedTitle, redactedMessage }) => ({
+    title: `[${severityTag}] ${redactedTitle}`,
+    body: redactedMessage,
+    group: "wxtz-workstation",
+    level: input.severity === "critical" ? "timeSensitive" : "active",
+  }),
+  custom: ({ input, redactedTitle, redactedMessage, text }) => ({
+    event: input.kind,
+    severity: input.severity,
+    title: redactedTitle,
+    message: redactedMessage,
+    ts: input.ts ?? Date.now(),
+    ...(input.shopId ? { shopId: input.shopId } : {}),
+    msgtype: "text",
+    text: { content: text },
+    content: { text },
+  }),
+};
+
+function parseUrlSafe(rawUrl: string): URL | null {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean) return null;
+  try {
+    return new URL(clean);
+  } catch {
+    return null;
+  }
+}
+
+function trimClean(raw: string, maxLen: number): string {
+  const clean = raw.trim();
+  if (clean.length <= maxLen) return clean;
+  let cut = clean.slice(0, Math.max(0, maxLen - 1));
+  if (cut.length > 0 && /[\uD800-\uDBFF]$/.test(cut)) {
+    cut = cut.slice(0, -1);
+  }
+  return `${cut.trimEnd()}…`;
+}
+
+export function detectAlertWebhookProvider(rawUrl: string): AlertWebhookProvider {
+  const u = parseUrlSafe(rawUrl);
+  if (!u) return "custom";
+  const host = u.hostname.toLowerCase();
+  if (host === "open.feishu.cn" || host === "open.larksuite.com") return "feishu";
+  if (host === "qyapi.weixin.qq.com") return "wecom";
+  if (host === "oapi.dingtalk.com") return "dingtalk";
+  if (host === "api.day.app" || /\/bark(?:\/|$)/i.test(u.pathname)) return "bark";
+  return "custom";
+}
+
+const SAFE_WEBHOOK_ROUTE_SEGMENTS = new Set([
+  "open-apis",
+  "cgi-bin",
+  "robot",
+  "api",
+  "hook",
+  "hooks",
+  "webhook",
+  "webhooks",
+  "bark",
+  "push",
+  "send",
+  "notify",
+  "v1",
+  "v2",
+]);
+
+export function maskAlertWebhookUrl(rawUrl: string): string {
+  const u = parseUrlSafe(rawUrl);
+  if (!u || !u.host) return "";
+  const origin = `${u.protocol}//${u.host}`;
+  const segments = u.pathname.split("/").filter(Boolean);
+
+  const maskedQueryParts: string[] = [];
+  if (u.search.length > 1) {
+    for (const rawPair of u.search.slice(1).split("&").filter(Boolean)) {
+      const eq = rawPair.indexOf("=");
+      maskedQueryParts.push(eq < 0 ? "***" : `${rawPair.slice(0, eq)}=***`);
+    }
+  }
+  const maskedQuery = maskedQueryParts.length > 0 ? `?${maskedQueryParts.join("&")}` : "";
+
+  const first = segments[0];
+  if (!first) return `${origin}${maskedQuery}`;
+
+  const keepFirst = SAFE_WEBHOOK_ROUTE_SEGMENTS.has(first.toLowerCase());
+  if (segments.length === 1) {
+    const maskedPath = keepFirst ? `/${first}` : "/***";
+    return `${origin}${maskedPath}${maskedQuery}`;
+  }
+
+  const maskedPath = keepFirst
+    ? maskedQuery ? `/${first}/...` : `/${first}/...***`
+    : maskedQuery ? "/..." : "/...***";
+  return `${origin}${maskedPath}${maskedQuery}`;
+}
+
+export function formatAlertWebhookRequest(rawUrl: string, input: AlertWebhookPayloadInput): FormattedAlertWebhookRequest {
+  const url = String(rawUrl ?? "").trim();
+  if (!isAllowedExternalEndpointUrl(url)) {
+    throw new Error("Alert webhook URL must use https:// or local http://localhost / http://127.0.0.1");
+  }
+  const provider = detectAlertWebhookProvider(url);
+  const redactedTitle = trimClean(redactSensitiveText(input.title), MAX_TITLE_LEN);
+  const redactedMessage = trimClean(redactSensitiveText(input.message), MAX_MESSAGE_LEN);
+  const severityTag = SEVERITY_TAGS[input.severity] ?? "提醒";
+  const text = `[${severityTag}] ${redactedTitle}\n${redactedMessage}`;
+  const body = PROVIDER_PAYLOAD_BUILDERS[provider]({
+    input,
+    severityTag,
+    redactedTitle,
+    redactedMessage,
+    text,
+  });
+
+  return {
+    provider,
+    url,
+    method: "POST",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body,
+    redactedTitle,
+    redactedMessage,
+  };
+}

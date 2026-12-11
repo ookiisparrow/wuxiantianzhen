@@ -6,6 +6,8 @@ import {
   formatCstHm,
   formatCstYmd,
   isAuthExpiredError,
+  maskAlertWebhookUrl,
+  type AlertWebhookSeverity,
   type ChannelDriverKind,
   type DispatchWaveResult,
   type DoudianDeltaProbeSnapshot,
@@ -24,6 +26,7 @@ import {
   type WeaverAddressSyncResult,
   type WorkstationSyncMode,
 } from "@wxtz/shared";
+import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from "./alertNotifier.ts";
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { filterDispatchGroups } from "./domainHelpers.ts";
@@ -51,6 +54,7 @@ export interface WorkstationConfig {
   dispatchTimeCst?: string; syncMode?: WorkstationSyncMode; csvHotFolderDir?: string;
   onlinePostDirectRpc?: boolean; enableFrontierPush?: boolean; autoCancelUnpickedRefunds?: boolean;
   autoSkipBadAddress?: boolean; autoResumeAfterVerify?: boolean; autoReconcileDaily?: boolean; desktopNotifyEnabled?: boolean;
+  alertWebhookUrl?: string; alertWebhookEnabled?: boolean;
 }
 export interface CloudWorkstationSettings {
   doudian?: { driver?: ChannelDriverKind; shipPolicy?: "dual" | "single" | "manual"; presaleCoolMin?: number; spotCoolMin?: number };
@@ -61,7 +65,12 @@ export interface WorkstationStateSnapshot {
   running: boolean;
   phase: "idle" | "self_check" | "readonly_sweep" | "sync_orders" | "sync_stock" | "dispatching" | "reconciling" | "creating_product" | "address_sync";
   currentTaskText: string;
-  config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken"> & { hasCloudToken: boolean; hasDeviceRefreshToken: boolean };
+  config: Omit<WorkstationConfig, "cloudAdminToken" | "deviceRefreshToken" | "alertWebhookUrl"> & {
+    hasCloudToken: boolean;
+    hasDeviceRefreshToken: boolean;
+    hasAlertWebhook: boolean;
+    alertWebhookMasked: string;
+  };
   cloudSettings?: CloudWorkstationSettings;
   riskPaused?: { kind: "captcha" | "auth_expired"; reason: string; pausedAt: number; exportPageUrl?: string; incidentId?: string };
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
@@ -79,6 +88,9 @@ const DAILY_RETRY_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000] as const;
 const MAX_DAILY_SLOT_FAILURES = 3;
 const AUTO_OVERFLOW_STICKY_MS = 6 * 60 * 60_000;
 const LIGHT_SELF_CHECK_YELLOW_COOLDOWN_MS = 60_000;
+const CLOUD_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
+const BROWSER_DISCONNECT_ALERT_THRESHOLD = 3;
+const BROWSER_DISCONNECT_ERROR_RE = /无法启动 ego-browser|超时|ECONNREFUSED|CDP|disconnected|WebSocket|浏览器.*失联|Target closed/i;
 const SELF_CHECK_RELEVANT_KEYS: ReadonlySet<keyof WorkstationConfig> = new Set([
   "channelDriver", "doudianShopId", "cloudEndpointUrl", "cloudAdminToken",
   "primaryCarrier", "fallbackCarrier", "maxFreightFen", "onlinePostDirectRpc", "syncMode",
@@ -103,6 +115,7 @@ type RiskPauseOpts = string | { exportPageUrl?: string; triggerSource?: string; 
 
 export interface WorkstationAutopilotEngineOptions {
   adapter: SalesChannelAdapter; egoDriver: DoudianEgoCdpDriver; cloud?: WorkstationCloudClient;
+  alertNotifier?: WorkstationAlertNotifier;
   initialConfig?: Partial<WorkstationConfig>; initialDailySchedule?: DailySchedulePersist;
   initialDeltaProbe?: DoudianDeltaProbeSnapshot; initialProcessedCsvHashes?: Record<string, number>;
   initialExportCooldowns?: Partial<Record<DoudianExportReportKind, number>>;
@@ -124,12 +137,14 @@ export class WorkstationAutopilotEngine {
   private readonly nowFn: () => number;
   private readonly usesBrowserForDispatch: boolean;
   private readonly doudianOrigin?: string;
+  private readonly alertNotifier: WorkstationAlertNotifier;
   private config: WorkstationConfig;
   private cloud?: WorkstationCloudClient;
 
   private running = false; private abortRequested = false; private manualStopped = false;
   private activeRunCloudEndpointUrl?: string; private riskProbeInFlight = false; private riskRecoveryAutoProbes = 0;
   private frontierPollInFlight = false; private hotFolderScanInFlight = false; private lastOverflowAt = 0;
+  private consecutiveBrowserFailures = 0;
   private dailySlotFailures: Partial<Record<DailyScheduleSlot, DailySlotFailureState>> = {};
   private phase: WorkstationStateSnapshot["phase"] = "idle";
   private currentTaskText = "待命（随时响应总控台指令或定时巡航）";
@@ -144,6 +159,7 @@ export class WorkstationAutopilotEngine {
   private exceptions: WorkstationExceptionCard[] = []; private recentLogs: WorkstationLogEntry[] = [];
   private timer?: NodeJS.Timeout; private dailyClockTimer?: NodeJS.Timeout;
   private frontierTimer?: NodeJS.Timeout; private riskRecoveryTimer?: NodeJS.Timeout;
+  private heartbeatTimer?: NodeJS.Timeout;
   private lastFrontierCruiseWakeAt = 0; private lastFrontierAftersaleWakeAt = 0; private lastAutoStockCruiseAt = 0;
   private dailySuccessDateKeys: Partial<Record<DailyScheduleSlot, string>> = {};
   private cancelPickupCooldownUntil = new Map<string, number>();
@@ -155,6 +171,7 @@ export class WorkstationAutopilotEngine {
     this.nowFn = opts.nowFn ?? Date.now;
     this.usesBrowserForDispatch = opts.usesBrowserForDispatch ?? true;
     this.doudianOrigin = opts.doudianOrigin ?? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined);
+    this.alertNotifier = opts.alertNotifier ?? new WorkstationAlertNotifier({ nowFn: this.nowFn });
     this.dailySuccessDateKeys = {
       ...(opts.initialDailySchedule?.lastReconcileDateKey ? { reconcile: opts.initialDailySchedule.lastReconcileDateKey } : {}),
       ...(opts.initialDailySchedule?.lastMorningDispatchDateKey ? { morning_dispatch: opts.initialDailySchedule.lastMorningDispatchDateKey } : {}),
@@ -176,15 +193,16 @@ export class WorkstationAutopilotEngine {
       ...(opts.defaultHotFolderDir ? { csvHotFolderDir: opts.defaultHotFolderDir } : {}),
       onlinePostDirectRpc: true, enableFrontierPush: true, autoCancelUnpickedRefunds: true,
       autoSkipBadAddress: true, autoResumeAfterVerify: true, autoReconcileDaily: true, desktopNotifyEnabled: true,
+      alertWebhookUrl: "", alertWebhookEnabled: true,
       ...opts.initialConfig,
     };
     this.restartScheduleIfNeeded();
   }
 
   dispose(): void {
-    for (const t of [this.timer, this.dailyClockTimer, this.frontierTimer]) if (t) clearInterval(t);
+    for (const t of [this.timer, this.dailyClockTimer, this.frontierTimer, this.heartbeatTimer]) if (t) clearInterval(t);
     if (this.riskRecoveryTimer) clearTimeout(this.riskRecoveryTimer);
-    this.timer = this.dailyClockTimer = this.frontierTimer = this.riskRecoveryTimer = undefined;
+    this.timer = this.dailyClockTimer = this.frontierTimer = this.heartbeatTimer = this.riskRecoveryTimer = undefined;
   }
 
   isRunning(): boolean { return this.running; }
@@ -196,10 +214,17 @@ export class WorkstationAutopilotEngine {
   getLastSelfCheck(): SelfCheckReport | undefined { return this.lastSelfCheck; }
 
   getSnapshot(): WorkstationStateSnapshot {
-    const { cloudAdminToken, deviceRefreshToken, ...safeCfg } = this.config;
+    const { cloudAdminToken, deviceRefreshToken, alertWebhookUrl, ...safeCfg } = this.config;
+    const cleanWebhook = (alertWebhookUrl ?? "").trim();
     return {
       running: this.running, phase: this.phase, currentTaskText: this.currentTaskText,
-      config: { ...safeCfg, hasCloudToken: Boolean(cloudAdminToken.trim()), hasDeviceRefreshToken: Boolean((deviceRefreshToken ?? "").trim()) },
+      config: {
+        ...safeCfg,
+        hasCloudToken: Boolean(cloudAdminToken.trim()),
+        hasDeviceRefreshToken: Boolean((deviceRefreshToken ?? "").trim()),
+        hasAlertWebhook: Boolean(cleanWebhook),
+        alertWebhookMasked: maskAlertWebhookUrl(cleanWebhook),
+      },
       ...(this.cloudSettings ? { cloudSettings: this.cloudSettings } : {}),
       ...(this.riskPaused ? { riskPaused: { ...this.riskPaused } } : {}),
       ...(this.lastDeltaProbe ? { lastDeltaProbe: { ...this.lastDeltaProbe } } : {}),
@@ -231,6 +256,7 @@ export class WorkstationAutopilotEngine {
       }
     }
     if (changedKeys.length === 0) return this.getSnapshot();
+    const wasAutopilot = this.config.autopilotEnabled;
     if (nextPatch.channelDriver && nextPatch.channelDriver !== this.config.channelDriver) this.opts.adapter.setActiveDriver(nextPatch.channelDriver);
     if (changedKeys.includes("syncMode")) this.lastOverflowAt = 0;
     if (nextPatch.autopilotEnabled === true) this.manualStopped = false;
@@ -238,12 +264,16 @@ export class WorkstationAutopilotEngine {
     if (changedKeys.some((k) => SELF_CHECK_RELEVANT_KEYS.has(k))) this.lastSelfCheck = undefined;
     this.opts.onConfigPersist?.(this.getConfig());
     this.restartScheduleIfNeeded();
+    if (wasAutopilot && !this.config.autopilotEnabled) {
+      void this.sendCloudHeartbeat();
+    }
     this.log("info", `工作站配置已更新（驱动：${this.config.channelDriver}，档位：${this.config.autopilotMode}）`);
     this.emit();
     return this.getSnapshot();
   }
 
   stop(): WorkstationStateSnapshot {
+    const wasAutopilot = this.config.autopilotEnabled;
     this.manualStopped = true;
     this.dispose();
     this.config.autopilotEnabled = false;
@@ -253,6 +283,9 @@ export class WorkstationAutopilotEngine {
     this.log("warn", "运营手动停止自动驾驶");
     this.opts.onStop?.();
     this.emit();
+    if (wasAutopilot) {
+      void this.sendCloudHeartbeat();
+    }
     return this.getSnapshot();
   }
 
@@ -262,12 +295,68 @@ export class WorkstationAutopilotEngine {
     return this.getSnapshot();
   }
 
-  private notifyHumanAlert(kind: string, title: string, message: string): void {
-    if (!this.opts.notifyDesktop || this.config.desktopNotifyEnabled === false) return;
-    const now = this.nowFn(), lastAt = this.lastDesktopNotifyAtByKind.get(kind) ?? 0;
-    if (lastAt > 0 && now - lastAt < 5 * 60_000) return;
-    this.lastDesktopNotifyAtByKind.set(kind, now);
-    try { this.opts.notifyDesktop({ kind, title: redactSensitiveText(title), message: redactSensitiveText(message) }); } catch {}
+  private notifyHumanAlert(kind: string, title: string, message: string, severity: AlertWebhookSeverity = "warn"): void {
+    if (this.opts.notifyDesktop && this.config.desktopNotifyEnabled !== false) {
+      const now = this.nowFn(), lastAt = this.lastDesktopNotifyAtByKind.get(kind) ?? 0;
+      if (lastAt === 0 || now - lastAt >= 5 * 60_000) {
+        this.lastDesktopNotifyAtByKind.set(kind, now);
+        try { this.opts.notifyDesktop({ kind, title: redactSensitiveText(title), message: redactSensitiveText(message) }); } catch {}
+      }
+    }
+    void this.alertNotifier.send({
+      webhookUrl: this.config.alertWebhookUrl,
+      enabled: this.config.alertWebhookEnabled,
+      kind,
+      severity,
+      title,
+      message,
+      shopId: this.config.doudianShopId,
+    }).catch(() => {});
+  }
+
+  private recordBrowserFailure(): void {
+    this.consecutiveBrowserFailures++;
+    if (this.consecutiveBrowserFailures >= BROWSER_DISCONNECT_ALERT_THRESHOLD) {
+      this.notifyHumanAlert(
+        "browser_disconnected",
+        "无限天真 · 浏览器连续失联",
+        `浏览器已连续 ${this.consecutiveBrowserFailures} 次连接失败，请检查 ego lite 是否在线`,
+        "critical",
+      );
+    }
+  }
+
+  async sendTestAlertWebhook(overrideUrl?: string): Promise<WorkstationAlertDeliveryResult> {
+    const webhookUrl = overrideUrl?.trim() || this.config.alertWebhookUrl || "";
+    return this.alertNotifier.send({
+      webhookUrl,
+      enabled: true,
+      kind: "test",
+      severity: "info",
+      title: "无限天真 · 手机推送测试",
+      message: "工作站告警通道联通正常，后续风控熔断、高危退单或发件完成将自动推送到此。",
+      shopId: this.config.doudianShopId,
+      bypassCooldown: true,
+    });
+  }
+
+  async sendCloudHeartbeat(): Promise<boolean> {
+    if (!this.cloud || !this.config.cloudAdminToken.trim()) return false;
+    const safeRiskReason = this.riskPaused?.reason ? redactSensitiveText(this.riskPaused.reason).trim().slice(0, 300) : "";
+    try {
+      await this.cloud.invoke("admin.workstationHeartbeat", {
+        shopId: this.config.doudianShopId,
+        autopilotEnabled: this.config.autopilotEnabled,
+        running: this.running,
+        phase: this.phase,
+        riskPaused: Boolean(this.riskPaused),
+        ...(safeRiskReason ? { riskReason: safeRiskReason } : {}),
+        hasAlertWebhook: Boolean((this.config.alertWebhookUrl ?? "").trim()),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private pruneCancelPickupCooldowns(nowMs = this.nowFn()): void {
@@ -286,6 +375,7 @@ export class WorkstationAutopilotEngine {
     try {
       const snap = await this.opts.egoDriver.runDeltaProbe();
       if (snap?.ok && !snap.authRedirected && !snap.captchaDetected) {
+        this.consecutiveBrowserFailures = 0;
         this.saveDeltaProbe(snap);
         this.clearRiskPause("auto_probe");
         this.log("ok", "检测到抖店验证已通过，工作站自动恢复运行");
@@ -366,7 +456,12 @@ export class WorkstationAutopilotEngine {
     this.opts.onRiskPausedPersist?.({ ...this.riskPaused });
     this.scheduleNextRiskRecoveryProbe();
     this.log("error", `零重试风控熔断已触发（${kind}）：${reason}，所有自动巡航已暂停等待人工处理`);
-    this.notifyHumanAlert(`risk_${kind}`, kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效", `${reason}，请尽快前往浏览器处理后恢复自动巡航`);
+    this.notifyHumanAlert(
+      `risk_${kind}`,
+      kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效",
+      `${reason}，请尽快前往浏览器处理后恢复自动巡航`,
+      "critical",
+    );
     this.emit();
   }
 
@@ -383,12 +478,22 @@ export class WorkstationAutopilotEngine {
   }
 
   async runDeltaProbe(): Promise<DoudianDeltaProbeSnapshot | null> {
-    const snap = await this.opts.egoDriver.runDeltaProbe();
+    let snap: DoudianDeltaProbeSnapshot | null;
+    try {
+      snap = await this.opts.egoDriver.runDeltaProbe();
+    } catch (err) {
+      if (BROWSER_DISCONNECT_ERROR_RE.test(errMsg(err))) this.recordBrowserFailure();
+      throw err;
+    }
     if (!snap) return null;
     this.saveDeltaProbe(snap);
     if (snap.authRedirected) this.tripRisk("auth_expired", "轻探针检测到抖店登录已失效，请在 ego lite 中重新扫码登录", { pauseReason: "抖店轻探针检测到登录已失效" });
     else if (snap.captchaDetected) this.tripRisk("captcha", "轻探针检测到安全验证，请人工在浏览器中完成后恢复自动巡航", { pauseReason: "抖店轻探针检测到安全验证" });
-    else this.emit();
+    else {
+      if (snap.ok) this.consecutiveBrowserFailures = 0;
+      else this.recordBrowserFailure();
+      this.emit();
+    }
     return snap;
   }
 
@@ -536,6 +641,10 @@ export class WorkstationAutopilotEngine {
     this.timer = mkTimer(() => this.runOrdersAndStockCruise(), Math.max(5, Math.min(120, this.config.syncIntervalMin)) * 60_000);
     this.dailyClockTimer = mkTimer(() => this.tickDailySchedule(), 60_000);
     if (this.config.enableFrontierPush !== false) this.frontierTimer = mkTimer(() => this.pollFrontierPush(), 15_000);
+    const hb = setInterval(() => { void this.sendCloudHeartbeat().catch(() => {}); }, CLOUD_HEARTBEAT_INTERVAL_MS);
+    hb.unref();
+    this.heartbeatTimer = hb;
+    void this.sendCloudHeartbeat().catch(() => {});
     this.scheduleNextRiskRecoveryProbe();
   }
 
@@ -613,7 +722,10 @@ export class WorkstationAutopilotEngine {
       this.log("error", msg);
       const rk = classifyRiskOrAuthError(err);
       if (rk) this.tripRisk(rk, msg);
-      else this.pushException({ kind: "system_error", severity: "warn", title: `${taskText}受阻`, detail: msg });
+      else {
+        this.pushException({ kind: "system_error", severity: "warn", title: `${taskText}受阻`, detail: msg });
+        if (BROWSER_DISCONNECT_ERROR_RE.test(msg)) this.recordBrowserFailure();
+      }
       throw err;
     } finally {
       const wasAborted = this.abortRequested;
@@ -627,6 +739,7 @@ export class WorkstationAutopilotEngine {
   async runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> {
     return this.runExclusive("readonly_sweep", "正在旁路只读巡检抖店 6 大核心页 JSON...", async () => {
       const summary = await this.opts.egoDriver.runReadonlySixPageSweep();
+      this.consecutiveBrowserFailures = 0;
       this.lastReadonlySweep = summary; this.lastReadonlySweepAt = Date.now();
       if (summary.authRedirectedPages.length > 0) {
         this.tripRisk("auth_expired", "请在 ego lite 中重新扫码登录抖店后台后重试。", {
@@ -677,6 +790,7 @@ export class WorkstationAutopilotEngine {
         }
       } else res = await this.opts.adapter.pullOrdersAndAftersales();
 
+      this.consecutiveBrowserFailures = 0;
       this.lastOrderPull = res;
       if (res.highRiskMakingRefunds.length > 0) {
         const prefetched = res.highRiskMakingRefundCards ?? {};
@@ -689,12 +803,12 @@ export class WorkstationAutopilotEngine {
             detail: guard.headline, externalOrderId: oid, evidenceCopy: [guard.headline, ...guard.bullets].join("\n"),
           });
         }
-        this.notifyHumanAlert("making_refund", "无限天真 · 制作中紧急退单", `检测到 ${res.highRiskMakingRefunds.length} 笔制作中退单（${res.highRiskMakingRefunds[0]}），已自动冻结待核实`);
+        this.notifyHumanAlert("making_refund", "无限天真 · 制作中紧急退单", `检测到 ${res.highRiskMakingRefunds.length} 笔制作中退单（${res.highRiskMakingRefunds[0]}），已自动冻结待核实`, "critical");
       }
       if (res.overflowWarning?.overflow) {
         this.lastOverflowAt = this.nowFn();
         this.log("warn", `单量接近/超出页面直抓阈值（${res.overflowWarning.utilizationPct}%）：${res.overflowWarning.reason ?? "建议切定时导出 CSV"}`);
-        this.notifyHumanAlert("overflow_csv", "无限天真 · 建议切换表格导单", `当前单量已达页面直调阈值 ${res.overflowWarning.utilizationPct}%，请前往总控台切定时导表`);
+        this.notifyHumanAlert("overflow_csv", "无限天真 · 建议切换表格导单", `当前单量已达页面直调阈值 ${res.overflowWarning.utilizationPct}%，请前往总控台切定时导表`, "warn");
       }
       const pendingCancelIds = res.committedSummary?.cancelPickupPendingPackageIds;
       if (this.config.autoCancelUnpickedRefunds !== false && !res.captureMetrics?.deltaProbeShortCircuited && (pendingCancelIds === undefined || pendingCancelIds.length > 0) && this.cloud && (this.config.channelDriver === "ego_cdp" || this.usesBrowserForDispatch)) {
@@ -850,7 +964,7 @@ export class WorkstationAutopilotEngine {
           const abortedRes: DispatchWaveResult = { driver: this.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: badGroups.length, details };
           this.lastDispatch = abortedRes;
           this.pushException({ kind: "dispatch_blocked", severity: "warn", title: `检测到 ${badGroups.length} 位织女地址未就绪，已中止本波发件`, detail: `已关闭「有人地址不对时先发其他人」，本波未发出任何包裹：${summary}` });
-          this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`);
+          this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`, "warn");
           this.log("warn", `已关闭自动跳过异常地址（autoSkipBadAddress=false），检测到 ${badGroups.length} 位织女地址异常，已中止整波发件：${summary}`);
           return abortedRes;
         }
@@ -865,7 +979,7 @@ export class WorkstationAutopilotEngine {
       if (res.blockedExceptions > 0) {
         const blockedDetail = (res.details ?? []).filter((d) => d.outcome === "blocked").map((d) => `${d.weaverNo}: ${d.reason ?? "受阻"}`).join("；");
         this.pushException({ kind: "dispatch_blocked", severity: "warn", title: `本波发件有 ${res.blockedExceptions} 位织女被 5 重安全锁拦停`, detail: blockedDetail || "请核查退单、地址唯一性或单包运费上限。" });
-        this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次有拦停项", `成功 ${res.dispatchedWeavers} 人，拦截 ${res.blockedExceptions} 人（${blockedDetail.slice(0, 80) || "请在总控台查看"}）`);
+        this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次有拦停项", `成功 ${res.dispatchedWeavers} 人，拦截 ${res.blockedExceptions} 人（${blockedDetail.slice(0, 80) || "请在总控台查看"}）`, "warn");
       }
       if (res.awaitingConfirmWeaverId) {
         const hit = (res.details ?? []).find((d) => d.weaverId === res.awaitingConfirmWeaverId);
@@ -874,6 +988,14 @@ export class WorkstationAutopilotEngine {
           title: `已为 ${hit?.weaverNo ?? res.awaitingConfirmWeaverId} 填好 5 锁在线寄件单，等待点 1 下确认`,
           detail: "请切至抖店「在线寄件」核对已高亮的「寄件并发货」按钮并点 1 下提交，完成后点右侧按钮立刻回流运单号。",
         });
+      }
+      if (!opts?.dryRunReset && res.dispatchedWeavers > 0) {
+        this.notifyHumanAlert(
+          "dispatch_done",
+          "无限天真 · 自动发件完成",
+          `本波成功发件 ${res.dispatchedWeavers} 位织女，回传运单 ${res.capturedWaybills} 笔，拦截 ${res.blockedExceptions} 项`,
+          "info",
+        );
       }
       this.log("ok", `发件波次完成：成功 ${res.dispatchedWeavers} 人，回读运单 ${res.capturedWaybills} 笔，拦截 ${res.blockedExceptions} 项`);
       return res;
@@ -885,6 +1007,12 @@ export class WorkstationAutopilotEngine {
       const res = await this.opts.adapter.reconcileParcelsAndBills();
       this.lastReconcile = res;
       this.exceptions = this.exceptions.filter((e) => e.kind !== "awaiting_confirm");
+      this.notifyHumanAlert(
+        "reconcile_done",
+        "无限天真 · 包裹与运费对账完成",
+        `新实揽 ${res.newlyPickedUp}，签收 ${res.newlySigned}，异常 ${res.anomaliesReported}，回填运费 ${res.billsReconciled}`,
+        "info",
+      );
       this.log("ok", `包裹与运费对账完成：新实揽 ${res.newlyPickedUp}，签收 ${res.newlySigned}，仅待揽 ${res.pickupScheduledOnly}，异常 ${res.anomaliesReported}，回填运费 ${res.billsReconciled}`);
       return res;
     });

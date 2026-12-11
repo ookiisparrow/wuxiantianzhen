@@ -116,20 +116,22 @@ export async function resolveDeadLetter(db: DbAdapter, p: { id: string; resolved
   await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, updated);
   return toDeadLetterRecord(updated);
 }
+export const WORKSTATION_HEARTBEAT_STALE_MS = 30 * 60_000;
 export type HealthSeverity = "green" | "yellow" | "red";
 export interface HealthCheckItem { status: HealthSeverity; summary: string; metrics: Record<string, unknown> }
 export interface SystemHealthReport {
   healthy: boolean; status: HealthSeverity; checkedAt: number;
-  checks: { ledgerReconcile: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem };
+  checks: { ledgerReconcile: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem; workstationHeartbeat: HealthCheckItem };
 }
 const SEVERITY_RANK: Record<HealthSeverity, number> = { green: 0, yellow: 1, red: 2 };
 export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: number; currentMonthSalesFen: number }): Promise<SystemHealthReport> {
   const now = opts.nowUtcMs ?? Date.now();
-  const [reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, d1Used, d2Used] = await Promise.all([
+  const [reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, d1Used, d2Used, workstationHbDoc] = await Promise.all([
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"), db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "analyticsSnapshot"),
     listOpenDeadLetters(db, 50), db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }, undefined, { limit: 100 }),
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }, undefined, { limit: 100 }),
     getTypedConfig(db, "finance"), countOccupiedDoudianShopSlots(db, "D1"), countOccupiedDoudianShopSlots(db, "D2"),
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
   ]);
   const recVal = (reconcileDoc?.value ?? {}) as Record<string, unknown>;
   const recMismatch = typeof recVal.mismatchCount === "number" ? recVal.mismatchCount : 0, recOk = recVal.ok !== false && recMismatch === 0;
@@ -160,7 +162,48 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     summary: taxStatus === "red" ? `本月营收已触达刹车线（${Math.round(salesFen / 100)} 元）` : taxStatus === "yellow" ? `本月营收接近预警线（${Math.round(salesFen / 100)} 元）` : `免税额度充裕（本月 ${Math.round(salesFen / 100)} 元）`,
     metrics: { currentMonthSalesFen: salesFen, warnFen, brakeFen, ceilingFen, remainingToBrakeFen: Math.max(0, brakeFen - salesFen) },
   };
-  const checks = { ledgerReconcile, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom };
+  const hb = (workstationHbDoc?.value && typeof workstationHbDoc.value === "object" && !Array.isArray(workstationHbDoc.value)
+    ? workstationHbDoc.value
+    : workstationHbDoc ?? {}) as Record<string, unknown>;
+  let workstationHeartbeat: HealthCheckItem;
+  if (!workstationHbDoc || typeof hb.lastHeartbeatAt !== "number") {
+    workstationHeartbeat = {
+      status: "green",
+      summary: "尚未接入自动发件工作站心跳",
+      metrics: { state: "never_seen", lastHeartbeatAt: null, ageMin: null },
+    };
+  } else {
+    const lastHeartbeatAt = hb.lastHeartbeatAt;
+    const ageMs = Math.max(0, now - lastHeartbeatAt);
+    const ageMin = Number((ageMs / 60_000).toFixed(1));
+    const shopId = typeof hb.shopId === "string" && hb.shopId.trim() ? hb.shopId.trim() : "D1";
+    const phase = typeof hb.phase === "string" && hb.phase.trim() ? hb.phase.trim() : "idle";
+    const autopilotEnabled = hb.autopilotEnabled === true;
+    const running = hb.running === true;
+    const riskPaused = hb.riskPaused === true;
+    const riskReason = typeof hb.riskReason === "string" ? hb.riskReason.trim() : "";
+    const hasAlertWebhook = hb.hasAlertWebhook === true;
+    if (autopilotEnabled && ageMs > WORKSTATION_HEARTBEAT_STALE_MS) {
+      workstationHeartbeat = {
+        status: "red",
+        summary: `自动发件工作站已失联 ${ageMin} 分钟（超 30 分钟阈值）`,
+        metrics: { state: "stale", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: true, running, riskPaused, riskReason, hasAlertWebhook },
+      };
+    } else if (riskPaused) {
+      workstationHeartbeat = {
+        status: "yellow",
+        summary: `自动发件工作站处于风控熔断暂停态（${riskReason || "待处理"}）`,
+        metrics: { state: "risk_paused", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: true, riskReason, hasAlertWebhook },
+      };
+    } else {
+      workstationHeartbeat = {
+        status: "green",
+        summary: autopilotEnabled ? `自动发件工作站在线（${ageMin} 分钟前心跳）` : `自动发件工作站待命（${ageMin} 分钟前心跳）`,
+        metrics: { state: "online", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: false, riskReason, hasAlertWebhook },
+      };
+    }
+  }
+  const checks = { ledgerReconcile, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom, workstationHeartbeat };
   const status = Object.values(checks).map((c) => c.status).reduce<HealthSeverity>((w, s) => (SEVERITY_RANK[s] > SEVERITY_RANK[w] ? s : w), "green");
   return { healthy: status !== "red", status, checkedAt: now, checks };
 }

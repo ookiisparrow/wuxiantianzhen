@@ -4,6 +4,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+const PROD_MODE = process.argv.includes("--prod");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
 const results = [];
@@ -60,6 +61,99 @@ try {
 record(fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli"), "微信开发者工具", fs.existsSync("/Applications/wechatwebdevtools.app/Contents/MacOS/cli") ? "已安装" : "未找到", "安装微信开发者工具，并在 设置 > 安全 中开启服务端口");
 const dirty = sh("git status --porcelain").split("\n").filter(Boolean).length;
 record(true, "Git", dirty ? `${dirty} 个文件未提交` : "工作区干净");
+
+if (PROD_MODE) {
+  const prodRcPath = path.join(ROOT, "cloudbaserc.prod.json");
+  const requiredTriggers = ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"];
+  if (!fs.existsSync(prodRcPath)) {
+    record(false, "[prod] 云部署清单", "缺少 cloudbaserc.prod.json", "补齐生产环境 cloudbaserc.prod.json 配置");
+  } else {
+    try {
+      const rc = JSON.parse(fs.readFileSync(prodRcPath, "utf8"));
+      const envId = String(rc?.envId ?? "").trim();
+      const envOk = Boolean(envId) && envId !== "wxtz-prod-env-replace-before-deploy";
+      record(envOk, "[prod] 云环境 ID", envOk ? `envId=${envId}` : `envId 未替换（当前：${envId || "空"}）`, "将 cloudbaserc.prod.json 中的 envId 替换为正式生产 CloudBase 环境 ID");
+      const fn = Array.isArray(rc?.functions) ? (rc.functions.find((f) => f?.name === "wxtz-api") ?? rc.functions[0]) : null;
+      const triggerNames = new Set(
+        (Array.isArray(fn?.triggers) ? fn.triggers : [])
+          .filter((t) => t?.type === "timer" && typeof t?.name === "string" && String(t?.config ?? "").trim())
+          .map((t) => t.name),
+      );
+      const missingTriggers = requiredTriggers.filter((t) => !triggerNames.has(t));
+      record(
+        missingTriggers.length === 0,
+        "[prod] SCF 定时触发器",
+        missingTriggers.length === 0 ? `5 项定时触发器齐全（${requiredTriggers.length}/5）` : `缺少触发器：${missingTriggers.join("、")}`,
+        "在 cloudbaserc.prod.json 的 wxtz-api.triggers 中补齐 5 个定时触发器",
+      );
+    } catch (err) {
+      record(false, "[prod] 云部署清单", `cloudbaserc.prod.json 解析失败：${err instanceof Error ? err.message : String(err)}`, "修正 cloudbaserc.prod.json JSON 格式");
+    }
+  }
+
+  const secretChecks = [
+    ["WXTZ_ADMIN_JWT_SECRET", 16],
+    ["WXTZ_ADMIN_PASSCODE", 8],
+    ["WXTZ_BANK_CRYPTO_KEY", 16],
+  ];
+  const badSecrets = secretChecks.filter(([k, min]) => env(k).length < min).map(([k, min]) => `${k}(需>=${min}位)`);
+  record(
+    badSecrets.length === 0,
+    "[prod] 生产密钥",
+    badSecrets.length === 0 ? "JWT / 口令 / 银行卡加密密钥长度均达标" : `未达标：${badSecrets.join("、")}`,
+    "在生产环境 / CloudBase 环境变量中配置 WXTZ_ADMIN_JWT_SECRET(>=16)、WXTZ_ADMIN_PASSCODE(>=8)、WXTZ_BANK_CRYPTO_KEY(>=16)",
+  );
+
+  const alertUrl = env("WXTZ_ALERT_WEBHOOK_URL");
+  let alertUrlOk = false;
+  if (/^https:\/\//i.test(alertUrl)) {
+    try { alertUrlOk = new URL(alertUrl).protocol === "https:"; } catch { alertUrlOk = false; }
+  }
+  record(
+    alertUrlOk,
+    "[prod] 手机告警推送",
+    alertUrlOk ? "已配置 https:// 手机提醒机器人地址" : (alertUrl ? "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" : "未配置 WXTZ_ALERT_WEBHOOK_URL"),
+    "为无人值守生产告警配置飞书 / 企微 / 钉钉 / Bark 的 https:// Webhook 地址",
+  );
+
+  const weaverCfgPath = path.join(ROOT, "packages/mp-weaver/project.config.json");
+  if (!fs.existsSync(weaverCfgPath)) {
+    record(false, "[prod] 织女端 AppID", "缺少 packages/mp-weaver/project.config.json", "检查织女端小程序配置文件是否存在");
+  } else {
+    try {
+      const weaverCfg = JSON.parse(fs.readFileSync(weaverCfgPath, "utf8"));
+      const appid = String(weaverCfg?.appid ?? "").trim();
+      const appidOk = Boolean(appid) && appid !== "wx41dd81830eafbaaa";
+      record(
+        appidOk,
+        "[prod] 织女端 AppID",
+        appidOk ? `已替换为正式 AppID（${appid}）` : `仍为测试占位 AppID（${appid || "空"}）`,
+        "发版前将 packages/mp-weaver/project.config.json 中的 appid 替换为正式织女端小程序 AppID",
+      );
+    } catch (err) {
+      record(false, "[prod] 织女端 AppID", `JSON 解析失败：${err instanceof Error ? err.message : String(err)}`, "修正 packages/mp-weaver/project.config.json 语法");
+    }
+  }
+
+  const weaverAppPath = path.join(ROOT, "packages/mp-weaver/app.ts");
+  if (!fs.existsSync(weaverAppPath)) {
+    record(false, "[prod] 织女端入口配置", "缺少 packages/mp-weaver/app.ts", "检查织女端小程序 app.ts 是否存在");
+  } else {
+    const appSrc = fs.readFileSync(weaverAppPath, "utf8");
+    const envMatch = /\bcloudEnvId\s*:\s*["'`]([^"'`]*)["'`]/.exec(appSrc);
+    const cloudEnvId = (envMatch?.[1] ?? "").trim();
+    const placeholders = ["TPL_WEAVER_OFFER_PLACEHOLDER", "TPL_WEAVER_REVIEW_PLACEHOLDER", "TPL_WEAVER_YARN_PLACEHOLDER"].filter((t) => appSrc.includes(t));
+    const issues = [];
+    if (!cloudEnvId) issues.push("cloudEnvId 为空");
+    if (placeholders.length) issues.push(`残留订阅模板占位符：${placeholders.join("、")}`);
+    record(
+      issues.length === 0,
+      "[prod] 织女端入口配置",
+      issues.length === 0 ? `cloudEnvId=${cloudEnvId}，订阅消息模板已替换` : issues.join("；"),
+      "在 packages/mp-weaver/app.ts 填写真实 cloudEnvId 并替换 3 个订阅消息模板 ID",
+    );
+  }
+}
 
 let failed = 0;
 for (const r of results) {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, extractPerLineScrapedBills, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isAllowedAdminBridgeTabUrl, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
+import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, extractPerLineScrapedBills, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isAllowedAdminBridgeTabUrl, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
 
 test("COLLECTIONS contains all 26 core + 4 system = 30 unique collections", () => {
   assert.deepEqual([ALL_COLLECTION_NAMES.length, new Set(ALL_COLLECTION_NAMES).size, COLLECTIONS.WEAVER_ACCOUNTS, COLLECTIONS.STYLE_ENROLLMENTS, COLLECTIONS.PATTERN_MODULES], [30, 30, "weaverAccounts", "styleEnrollments", "patternModules"]);
@@ -128,4 +128,127 @@ test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted 
     estimatedFreightFen: null, perPackageFreightFen: [339, 339], maxFreightFen: 600, blockingAlerts: [],
   });
   assert.deepEqual([snap.allGreen, validateDoubleSnapshotEqual(snap, { ...snap, perPackageFreightFen: [339, 339] }).valid, validateDoubleSnapshotEqual(snap, { ...snap, perPackageFreightFen: [339, 450] }).valid], [true, true, false]);
+});
+
+test("alertWebhook detects providers, formats payloads, redacts PII/JWT, masks secrets, and enforces HTTPS/localhost", () => {
+  const feishuUrl = "https://open.feishu.cn/open-apis/bot/v2/hook/secret-feishu-hook-998877";
+  const larkUrl = "https://open.larksuite.com/open-apis/bot/v2/hook/secret-lark-hook-112233";
+  const wecomUrl = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret-wecom-key-693a";
+  const dingUrl = "https://oapi.dingtalk.com/robot/send?access_token=secret-ding-tok-4455&sign=secret-sign-6677";
+  const barkOfficialUrl = "https://api.day.app/SecretBarkDeviceKey998877";
+  const barkSelfHostedUrl = "https://push.example.com/bark/SecretSelfHostedBarkKey";
+  const customUrl = "https://hooks.example.com/v1/alerts/secret-custom-token-0011";
+  const localUrl = "http://127.0.0.1:8787/hook/local-secret-123";
+
+  assert.deepEqual([
+    detectAlertWebhookProvider(feishuUrl),
+    detectAlertWebhookProvider(larkUrl),
+    detectAlertWebhookProvider(wecomUrl),
+    detectAlertWebhookProvider(dingUrl),
+    detectAlertWebhookProvider(barkOfficialUrl),
+    detectAlertWebhookProvider(barkSelfHostedUrl),
+    detectAlertWebhookProvider(customUrl),
+    detectAlertWebhookProvider("not-a-url"),
+  ], ["feishu", "feishu", "wecom", "dingtalk", "bark", "bark", "custom", "custom"]);
+
+  const masked = [
+    maskAlertWebhookUrl(wecomUrl),
+    maskAlertWebhookUrl(feishuUrl),
+    maskAlertWebhookUrl(dingUrl),
+    maskAlertWebhookUrl(barkOfficialUrl),
+    maskAlertWebhookUrl(barkSelfHostedUrl),
+    maskAlertWebhookUrl("https://user:superpass@hooks.example.com/v1/hook/tok999#frag"),
+    maskAlertWebhookUrl(""),
+    maskAlertWebhookUrl("invalid-url"),
+    maskAlertWebhookUrl("https://bark.myhost.com/AbCdEf123456/push"),
+    maskAlertWebhookUrl("https://bark.myhost.com/MySecretBarkKey"),
+    maskAlertWebhookUrl("https://hooks.example.com/my_secret_token"),
+    maskAlertWebhookUrl("https://hooks.example.com/send?mySecret&x=mySecret=1"),
+    maskAlertWebhookUrl(localUrl),
+  ];
+  assert.equal(masked[0], "https://qyapi.weixin.qq.com/cgi-bin/...?key=***");
+  assert.equal(masked[1], "https://open.feishu.cn/open-apis/...***");
+  assert.equal(masked[2], "https://oapi.dingtalk.com/robot/...?access_token=***&sign=***");
+  assert.equal(masked[3], "https://api.day.app/***");
+  assert.equal(masked[4], "https://push.example.com/bark/...***");
+  assert.equal(masked[6], "");
+  assert.equal(masked[7], "");
+  assert.equal(masked[8], "https://bark.myhost.com/...***");
+  assert.equal(masked[9], "https://bark.myhost.com/***");
+  assert.equal(masked[10], "https://hooks.example.com/***");
+  assert.equal(masked[11], "https://hooks.example.com/send?***&x=***");
+  assert.equal(masked[12], "http://127.0.0.1:8787/hook/...***");
+  for (const secret of [
+    "secret-wecom-key-693a",
+    "secret-feishu-hook-998877",
+    "secret-ding-tok-4455",
+    "secret-sign-6677",
+    "SecretBarkDeviceKey998877",
+    "SecretSelfHostedBarkKey",
+    "superpass",
+    "tok999",
+    "frag",
+    "AbCdEf123456",
+    "MySecretBarkKey",
+    "my_secret_token",
+    "mySecret",
+    "local-secret-123",
+  ]) {
+    assert.ok(masked.every((m) => !m.includes(secret)), `masked URL leaked secret: ${secret}`);
+  }
+
+  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfMSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+  const sensitiveInput = {
+    kind: "dispatch_blocked",
+    severity: "critical" as const,
+    title: `联系 13812345678 处理 ${"超长标题".repeat(40)}`,
+    message: `令牌 ${fakeJwt}，寄往浙江省杭州市西湖区文三路99号，手机13900001111 ${"详情".repeat(450)}`,
+    ts: 1700000000000,
+    shopId: "shop_01",
+  };
+
+  const feishuReq = formatAlertWebhookRequest(`  ${feishuUrl}  `, sensitiveInput);
+  assert.equal(feishuReq.provider, "feishu");
+  assert.equal(feishuReq.url, feishuUrl);
+  assert.equal(feishuReq.method, "POST");
+  assert.equal(feishuReq.headers["Content-Type"], "application/json; charset=utf-8");
+  assert.ok(feishuReq.redactedTitle.length <= 120 && feishuReq.redactedMessage.length <= 800);
+  assert.ok(feishuReq.redactedTitle.includes("138****5678") && !feishuReq.redactedTitle.includes("13812345678"));
+  assert.ok(feishuReq.redactedMessage.includes("[REDACTED_JWT]") && !feishuReq.redactedMessage.includes(fakeJwt));
+  assert.ok(feishuReq.redactedMessage.includes("[REDACTED_ADDR]") && !feishuReq.redactedMessage.includes("文三路99号"));
+  assert.ok(feishuReq.redactedMessage.includes("139****1111") && !feishuReq.redactedMessage.includes("13900001111"));
+  assert.deepEqual(feishuReq.body, {
+    msg_type: "text",
+    content: { text: `[紧急] ${feishuReq.redactedTitle}\n${feishuReq.redactedMessage}` },
+  });
+
+  const wecomReq = formatAlertWebhookRequest(wecomUrl, { kind: "freight_warn", severity: "warn", title: "运费偏高", message: "需复核" });
+  assert.deepEqual(wecomReq.body, { msgtype: "text", text: { content: "[提醒] 运费偏高\n需复核" } });
+
+  const dingReq = formatAlertWebhookRequest(dingUrl, { kind: "daily_summary", severity: "info", title: "日终汇总", message: "已完成 12 单" });
+  assert.deepEqual(dingReq.body, { msgtype: "text", text: { content: "[日报] 日终汇总\n已完成 12 单" } });
+
+  const barkCrit = formatAlertWebhookRequest(barkOfficialUrl, { kind: "captcha", severity: "critical", title: "出现滑块", message: "请处理" });
+  assert.deepEqual(barkCrit.body, { title: "[紧急] 出现滑块", body: "请处理", group: "wxtz-workstation", level: "timeSensitive" });
+  const barkInfo = formatAlertWebhookRequest(barkSelfHostedUrl, { kind: "daily", severity: "info", title: "日报", message: "一切正常" });
+  assert.deepEqual(barkInfo.body, { title: "[日报] 日报", body: "一切正常", group: "wxtz-workstation", level: "active" });
+
+  const customReq = formatAlertWebhookRequest(customUrl, { kind: "refund_blocked", severity: "critical", title: "退单拦截", message: "已拦截", ts: 1700000000000, shopId: "shop_a" });
+  assert.deepEqual(customReq.body, {
+    event: "refund_blocked",
+    severity: "critical",
+    title: "退单拦截",
+    message: "已拦截",
+    ts: 1700000000000,
+    shopId: "shop_a",
+    msgtype: "text",
+    text: { content: "[紧急] 退单拦截\n已拦截" },
+    content: { text: "[紧急] 退单拦截\n已拦截" },
+  });
+  const localReq = formatAlertWebhookRequest(localUrl, { kind: "ping", severity: "info", title: "测试", message: "ok", ts: 123 });
+  assert.equal("shopId" in localReq.body, false);
+
+  for (const badUrl of ["", "http://evil.example.com/hook", "http://10.0.0.5:8080/hook", "javascript:alert(1)", "ftp://example.com/hook"]) {
+    assert.throws(() => formatAlertWebhookRequest(badUrl, { kind: "test", severity: "info", title: "t", message: "m" }));
+  }
 });

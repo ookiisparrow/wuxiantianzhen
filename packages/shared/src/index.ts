@@ -12,4 +12,5 @@ export * from "./channelPort.ts";
 export * from "./doudian/types.ts";
 export * from "./doudian/extractors.ts";
 export * from "./doudian/autonomy.ts";
+export * from "./doudian/alertWebhook.ts";
 export * from "./doudian/csvParsers.ts";

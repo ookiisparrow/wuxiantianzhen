@@ -45,7 +45,7 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.upsertYarn", "admin.upsertPatternModule", "admin.upsertPattern", "admin.upsertStyle",
     "admin.bindStyleDoudianProduct", "admin.upsertProduct", "admin.listCatalogStudioAssets", "admin.publishUnifiedCatalogItem",
     "admin.listWeavers", "admin.toggleStyleEnrollment", "admin.getRecruitAdminState", "admin.getAnalyticsSummary",
-    "admin.systemHealthCheck", "admin.listDeadLetters", "admin.resolveDeadLetter",
+    "admin.systemHealthCheck", "admin.workstationHeartbeat", "admin.listDeadLetters", "admin.resolveDeadLetter",
   ]],
   [memoizeChunk(() => import("./routes/system.ts")), [
     "webhook.wxpay", "webhook.kuaidi100", "cron.dispatchTick", "cron.fiveMinuteWatchdog",

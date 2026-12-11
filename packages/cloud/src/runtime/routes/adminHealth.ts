@@ -1,4 +1,5 @@
-import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "../../kit/config.ts";
+import { redactSensitiveText } from "@wxtz/shared";
+import { DEFAULT_SETTINGS_VALUES, getTypedConfig, mergeSystemConfig } from "../../kit/config.ts";
 import { optionalBoundedInt, optionalString, requireString } from "../../kit/parse.ts";
 import { listOpenDeadLetters, resolveDeadLetter, runSystemHealthCheck } from "../../kit/resilience.ts";
 import * as governance from "../../services/governance.ts";
@@ -11,6 +12,35 @@ export const adminHealthRoutes: RouteMap = {
     const finCfg = await getTypedConfig(ctx.db, "finance");
     const legalEntityId = (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) || ctx.legalEntityId?.trim() || DEFAULT_SETTINGS_VALUES.finance.legalEntityId;
     return runSystemHealthCheck(ctx.db, { nowUtcMs: now, currentMonthSalesFen: await governance.computeCurrentMonthSalesFen(ctx.db, now, legalEntityId) });
+  },
+  "admin.workstationHeartbeat": async ({ ctx, now }, p) => {
+    await requireAdminSession(ctx, now);
+    const shopId = optionalString(p.shopId, "shopId", 32) ?? "D1";
+    const phase = optionalString(p.phase, "phase", 48) ?? "idle";
+    const autopilotEnabled = p.autopilotEnabled === true;
+    const running = p.running === true;
+    const riskPaused = p.riskPaused === true;
+    const riskReason = typeof p.riskReason === "string" ? redactSensitiveText(p.riskReason).trim().slice(0, 300) : "";
+    const hasAlertWebhook = p.hasAlertWebhook === true;
+    await mergeSystemConfig(
+      ctx.db,
+      "workstationHeartbeat",
+      {
+        shopId,
+        phase,
+        autopilotEnabled,
+        running,
+        riskPaused,
+        riskReason,
+        hasAlertWebhook,
+        lastHeartbeatAt: now,
+        updatedAt: now,
+      },
+      now,
+      undefined,
+      "workstation",
+    );
+    return { ok: true, shopId, lastHeartbeatAt: now };
   },
   "admin.listDeadLetters": async ({ ctx, now }, p) => {
     await requireAdminSession(ctx, now);

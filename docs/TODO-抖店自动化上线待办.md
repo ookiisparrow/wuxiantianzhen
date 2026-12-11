@@ -4,15 +4,13 @@
 
 ## P0 · 长期无人值守生产硬伤补齐
 
-- [ ] **熔断停机与高危异常手机强提醒（防「静默停摆」）**
-  - **现状**：[autopilotEngine.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/autopilotEngine.ts#L357-L366) 触发 `riskPaused`（抖店登录过期、滑块/短信风控）或高危制作中退单时，仅在网页总控台和本地日志展示，不会推送手机。
-  - **改造**：在工作站配置增加 `alertWebhookUrl`（支持飞书 / 企业微信 / 钉钉群机器人 / Bark / 自定义 Webhook），在 `setRiskPause`、高危制作中退单、浏览器连续失联、每日发件/对账完成时发送脱敏摘要推送（内置同类型 15 分钟防轰炸冷却）。
+- [x] **熔断停机与高危异常手机强提醒（防「静默停摆」）**
+  - **已落地**：共享脱敏格式化模块 [alertWebhook.ts](file:///Users/sparrow/wuxiantianzhen/packages/shared/src/doudian/alertWebhook.ts) + 工作站 [alertNotifier.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/alertNotifier.ts)（支持飞书 / 企微 / 钉钉 / Bark / 自定义 Webhook，15 分钟同类型防轰炸冷却与脱敏）+ 总控台 `自动规则` 填址与一键测试按钮；覆盖 `riskPaused`、高危制作中退单、浏览器连续 3 次失联、发件拦停与每日发件/对账完成摘要。上线前仅需在总控台或环境变量 `WXTZ_ALERT_WEBHOOK_URL` 填入真实机器人地址并点 1 次「发测试提醒」。
 - [ ] **线上云端 5 个 SCF 定时触发器接入**
-  - **现状**：当前联调环境 `gengduomi-d2gx44r3jda1fb1c4` 使用 [cloudbaserc.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.json)，未挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 中的 5 个定时任务（`dispatchHourly`、`fiveMinWatchdog`、`dailySettle0200`、`dueAndStockAlertDaily9am`、`weeklyGovernanceMonday9am`）。
-  - **改造**：正式投产前迁移至支持定时触发器的正式小程序云环境，核对生产微信支付、快递 100 及强密钥环境变量（`WXTZ_ADMIN_JWT_SECRET`、`WXTZ_ADMIN_PASSCODE`、`WXTZ_BANK_CRYPTO_KEY`）。
-- [ ] **常驻宿主机防休眠与离线心跳守卫**
-  - **现状**：`ego lite` 与 `:3881` 工作站依赖本地 Mac 常亮不休眠。
-  - **改造**：在常驻机配置 `caffeinate` / 电源防休眠与开机自启检查，云端或告警通道增加工作站心跳超时（如 > 30 分钟无心跳）手机提醒。
+  - **现状**：当前联调环境 `gengduomi-d2gx44r3jda1fb1c4` 使用 [cloudbaserc.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.json)，未挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 中的 5 个定时任务（`dispatchHourly`、`fiveMinWatchdog`、`dailySettle0200`、`dueAndStockAlertDaily9am`、`weeklyGovernanceMonday9am`）；已新增 `node scripts/doctor.mjs --prod` 生产前置门禁自检。
+  - **待线上执行**：正式投产前迁移至支持定时触发器的正式小程序云环境，替换 `cloudbaserc.prod.json` `envId` 与生产微信支付、快递 100 及强密钥环境变量（`WXTZ_ADMIN_JWT_SECRET`、`WXTZ_ADMIN_PASSCODE`、`WXTZ_BANK_CRYPTO_KEY`、`WXTZ_ALERT_WEBHOOK_URL`）。
+- [x] **常驻宿主机防休眠与离线心跳守卫（代码与脚本已落地，常驻机执行 1 条电源命令即可）**
+  - **已落地**：[server.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/server.ts) macOS 启动自动挂接 `caffeinate -i -s -w <pid>` 防休眠；[manage-daemons.mjs](file:///Users/sparrow/wuxiantianzhen/scripts/manage-daemons.mjs) `status` 自动检测 `pmset -g` 休眠策略并给出修复命令（`sudo pmset -c sleep 0 disksleep 0`）；工作站每 5 分钟上报 `admin.workstationHeartbeat`，云端 `cron.fiveMinuteWatchdog` 超过 30 分钟无心跳自动触发站内告警 + 短信 + Webhook 手机提醒，并在 `admin.systemHealthCheck` 展示在线状态。
 
 ## P1 · 性能优化与真店首单闭环
 

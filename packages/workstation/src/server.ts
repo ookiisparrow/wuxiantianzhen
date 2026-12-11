@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
+  isAllowedExternalEndpointUrl,
   isTrustedWorkstationOrigin,
   validateDoudianListingDraft,
   type ChannelDriverKind,
@@ -14,6 +15,7 @@ import {
   type StockSyncTarget,
   type WeaverAddressSyncAction,
 } from "@wxtz/shared";
+import type { WorkstationAlertNotifier } from "./alertNotifier.ts";
 import { loadEffectiveLocators } from "./ariaHealer.ts";
 import { WorkstationAutopilotEngine, type WorkstationConfig } from "./autopilotEngine.ts";
 import { SalesChannelAdapter } from "./channelRouter.ts";
@@ -35,13 +37,14 @@ const DEFAULT_HOT_FOLDER_DIR = path.join(REPO_ROOT, ".local-dev", "csv-hotfolder
 
 const BOOL_CONFIG_KEYS = [
   "onlinePostDirectRpc", "enableFrontierPush", "autoCancelUnpickedRefunds",
-  "autoSkipBadAddress", "autoResumeAfterVerify", "autoReconcileDaily", "desktopNotifyEnabled",
+  "autoSkipBadAddress", "autoResumeAfterVerify", "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
 ] as const;
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
 const VALID_EXPORT_KINDS: readonly DoudianExportReportKind[] = ["orders", "aftersales", "parcels", "shipping_bills"];
 
 export interface WorkstationServerOptions {
   port?: number; host?: string; transport?: EgoBrowserTransport; cloudClient?: WorkstationCloudClient;
+  alertNotifier?: WorkstationAlertNotifier;
   openApiConfig?: DoudianOpenApiConfig; initialConfig?: Partial<WorkstationConfig>; overridePath?: string;
   statePath?: string | null; queuePath?: string | null; dispatchCheckpointPath?: string | null;
   incidentsDir?: string | null; doudianOrigin?: string; workstationToken?: string; waybillRetryDelaysMs?: readonly number[];
@@ -232,6 +235,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   let cloudAdminToken = mergedInit.cloudAdminToken ?? process.env.WXTZ_ADMIN_TOKEN ?? "";
   let deviceId = (mergedInit.deviceId ?? process.env.WXTZ_DEVICE_ID ?? "").trim();
   let deviceRefreshToken = (mergedInit.deviceRefreshToken ?? process.env.WXTZ_DEVICE_REFRESH_TOKEN ?? "").trim();
+  const initialAlertWebhookUrl = (mergedInit.alertWebhookUrl ?? process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
   const state = {
     learnedProductIdBySku: { ...(persisted.learnedProductIdBySku ?? {}) } as Record<string, string>,
     dailySchedule: { ...(persisted.dailySchedule ?? {}) },
@@ -245,7 +249,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const persistNow = (cfgOverride?: WorkstationConfig) => {
     saveWorkstationState(resolvedStatePath, {
-      config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken },
+      config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
       learnedProductIdBySku: state.learnedProductIdBySku,
       workstationToken,
       ...(Object.keys(state.dailySchedule).length ? { dailySchedule: state.dailySchedule } : {}),
@@ -341,6 +345,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const engine = new WorkstationAutopilotEngine({
     adapter, egoDriver, cloud, forensics,
+    ...(opts.alertNotifier ? { alertNotifier: opts.alertNotifier } : {}),
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     usesBrowserForDispatch: true,
     initialDailySchedule: state.dailySchedule,
@@ -357,6 +362,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       leafCategoryId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
       csvHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
       ...mergedInit,
+      alertWebhookUrl: initialAlertWebhookUrl,
       channelDriver: initialDriver,
     },
     onConfigPersist: (cfg) => persistNow(cfg),
@@ -416,6 +422,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       return badReq(res, `不支持的同步模式：${String(body.syncMode)}`);
     }
     if (body.csvHotFolderDir !== undefined && typeof body.csvHotFolderDir !== "string") return badReq(res, "csvHotFolderDir 必须为字符串路径");
+    if (body.alertWebhookUrl !== undefined) {
+      if (typeof body.alertWebhookUrl !== "string") return badReq(res, "alertWebhookUrl 必须为字符串");
+      const trimmed = body.alertWebhookUrl.trim();
+      if (trimmed && !isAllowedExternalEndpointUrl(trimmed)) return badReq(res, "Webhook 地址仅允许 https:// 或本机 localhost");
+      body.alertWebhookUrl = trimmed;
+    }
     for (const k of BOOL_CONFIG_KEYS) {
       if (body[k] !== undefined && typeof body[k] !== "boolean") return badReq(res, `${k} 必须为布尔值`);
     }
@@ -461,6 +473,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     "GET /api/workstation/status": (_req, res) => okJson(res, buildStatePayload(), { service: "wxtz-workstation", wsClients: wsHub.clientCount, openApiConfigured: Boolean(openApiDriver) }),
     "POST /api/workstation/config": handleConfig,
     "POST /api/config": handleConfig,
+    "POST /api/workstation/alert/test": async (req, res) => {
+      const body = await readJsonBody(req);
+      let overrideUrl: string | undefined;
+      if (body.webhookUrl !== undefined) {
+        if (typeof body.webhookUrl !== "string") return badReq(res, "webhookUrl 必须为字符串");
+        const trimmed = body.webhookUrl.trim();
+        if (trimmed && !isAllowedExternalEndpointUrl(trimmed)) return badReq(res, "Webhook 地址仅允许 https:// 或本机 localhost");
+        overrideUrl = trimmed || undefined;
+      }
+      okJson(res, await engine.sendTestAlertWebhook(overrideUrl));
+    },
     "POST /api/workstation/sync-settings": async (_req, res) => { await engine.syncCloudSettings(); okJson(res, engine.getSnapshot()); },
     "GET /api/workstation/self-check": (_req, res) => okJson(res, engine.getLastSelfCheck() ?? null),
     "POST /api/workstation/self-check": async (req, res) => {
@@ -599,6 +622,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.WXTZ_WORKSTATION_PORT ?? 3881);
   const host = process.env.WXTZ_WORKSTATION_HOST ?? "127.0.0.1";
   const env = process.env;
+  let caffeinateProc: ChildProcess | undefined;
+  if (process.platform === "darwin" && env.WXTZ_SIM_ONLY !== "1" && env.WXTZ_DISABLE_CAFFEINATE !== "1") {
+    try {
+      const child = spawn("/usr/bin/caffeinate", ["-i", "-s", "-w", String(process.pid)], {
+        stdio: "ignore",
+        detached: false,
+      });
+      child.on("error", () => {});
+      child.unref();
+      caffeinateProc = child;
+    } catch {}
+  }
   const { server, wsHub, closeTransport } = createWorkstationServer({
     port, host,
     ...(env.WXTZ_STATE_PATH?.trim() ? { statePath: env.WXTZ_STATE_PATH.trim() } : {}),
@@ -613,6 +648,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(`[wxtz-workstation] READY http://${host}:${actualPort} (ws://${host}:${actualPort})`);
   });
   const shutdown = () => {
+    try { caffeinateProc?.kill(); } catch {}
     wsHub.closeAll();
     void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => server.close(() => process.exit(0)));
     setTimeout(() => process.exit(0), 2500).unref();

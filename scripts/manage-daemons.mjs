@@ -85,6 +85,26 @@ export function getListeningPidsOnPort(port) {
   }
 }
 
+const FIX_POWER_CMD = "sudo pmset -c sleep 0 disksleep 0";
+
+export function evaluateHostPowerPolicy(pmsetRaw) {
+  const raw = String(pmsetRaw ?? "");
+  const sleepMatch = /^\s*sleep\s+(\d+)/m.exec(raw);
+  const diskMatch = /^\s*disksleep\s+(\d+)/m.exec(raw);
+  const sleepMin = sleepMatch ? Number(sleepMatch[1]) : null;
+  const diskSleepMin = diskMatch ? Number(diskMatch[1]) : null;
+  if (sleepMin === null || sleepMin === 0) {
+    return { ok: true, sleepMin, diskSleepMin, warning: "", fixCommand: "" };
+  }
+  return {
+    ok: false,
+    sleepMin,
+    diskSleepMin,
+    warning: `宿主机 Mac 设定 ${sleepMin} 分钟后自动休眠，会中断无人值守发件与定时巡航`,
+    fixCommand: FIX_POWER_CMD,
+  };
+}
+
 export function evaluateDaemonPortStatus({ launchdPid, listeningPids, httpOk, port }) {
   const pidList = Array.isArray(listeningPids) ? listeningPids : null;
   if (pidList && pidList.length > 0 && (launchdPid === null || !pidList.includes(launchdPid))) {
@@ -145,6 +165,19 @@ async function cmdStatus(targets) {
     const evalRes = evaluateDaemonPortStatus({ launchdPid: pid, listeningPids, httpOk: httpStatus >= 200 && httpStatus < 400, port: svc.port });
     console.log(`[daemon] ${svc.label} | ${svc.title} | state=${evalRes.state} | plist=${installed ? "yes" : "no"} | launchdPid=${pid ?? "stopped"} | portPids=${Array.isArray(listeningPids) ? (listeningPids.join(",") || "none") : "n/a"} | http=${httpStatus || "down"}`);
     if (evalRes.state === "PORT_CONFLICT") console.warn(`[daemon] WARNING ${svc.label}: ${evalRes.warning}`);
+  }
+  if (process.platform === "darwin") {
+    try {
+      const pmsetRaw = execFileSync("pmset", ["-g"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      const power = evaluateHostPowerPolicy(pmsetRaw);
+      console.log(`[daemon] host power policy: sleep=${power.sleepMin ?? "unknown"}m | disksleep=${power.diskSleepMin ?? "unknown"}m | status=${power.ok ? "OK" : "SLEEP_RISK"}`);
+      if (!power.ok) {
+        console.warn(`[daemon] WARNING ${power.warning}`);
+        console.warn(`[daemon] FIX: ${power.fixCommand}`);
+      }
+    } catch (err) {
+      console.log(`[daemon] host power policy: unavailable (${err instanceof Error ? err.message : String(err)})`);
+    }
   }
 }
 
