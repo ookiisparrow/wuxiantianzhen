@@ -6,7 +6,7 @@ export interface DoudianDispatchGroupItem {
   riskLevel: "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
   commaOrderIds: string; unscheduledCommaOrderIds?: string;
   packages: Array<{
-    packageId: string; externalOrderIds: string[]; bagQrCode?: string; skuSummary: string; buyerCity: string;
+    packageId: string; externalOrderIds: string[]; parentExternalOrderIds?: string[]; bagQrCode?: string; skuSummary: string; buyerCity: string;
     trackingNo?: string; shipmentStatus?: string; dispatchEligibleAt?: number; expectedPickupText?: string;
     preferJdUrgentRelay?: boolean; excludedCarriers?: string[]; promisedShipDeadlineAt?: number;
     buyerNote?: string; doudianRiskTags?: string[];

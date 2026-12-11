@@ -125,17 +125,10 @@ function mergeAnomalyTypes(existing?: readonly string[], incoming?: readonly str
   return merged.size > 0 ? [...merged] : undefined;
 }
 const DEFAULT_MAX_SINGLE_CUSTOMER_MIN = 840;
-async function ensureCriticalAlertTicket(
+const ensureCriticalAlertTicket = (
   db: DbAdapter,
   p: { _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number },
-): Promise<boolean> {
-  const inserted = await ensureIdempotentAlertTicket(db, p);
-  await db.atomicUpdate<TicketDoc>(
-    COLLECTIONS.TICKETS, p._id, (cur) => cur.alertSeverity !== "critical",
-    (cur) => ({ ...cur, alertSeverity: "critical", version: cur.version + 1, updatedAt: p.nowUtcMs }),
-  );
-  return inserted;
-}
+): Promise<boolean> => ensureIdempotentAlertTicket(db, { ...p, alertSeverity: "critical" });
 const canMergeIntoConfirming = (
   p: OrderPackageDoc, now: number, itemMin: number, maxMin: number, shopId: string, entityId?: string, sameParent = false,
 ): boolean => {

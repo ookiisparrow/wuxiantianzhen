@@ -16,7 +16,7 @@ import { casPatchDoc, hasActiveAftersaleFreeze, markPackageOrdersFulfilledTx, mu
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
-import { restockFilteredItemsTx } from "../kit/stockLock.ts";
+import { isRestockableStyle, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, WeChatShippingPort } from "../ports/index.ts";
 
@@ -718,7 +718,7 @@ export async function weaverResolveEarlyRefundChoice(
   let stockRegistered = false;
   await db.transaction(async (tx) => {
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }, now, "订单状态已变更，请刷新");
-    if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => styleMap.get(it.skuCode)?.riskClass !== "trial", now);
+    if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockableStyle(styleMap.get(it.skuCode)), now);
   });
   await compactWeaverQueue(db, params.weaverId, now);
   return { status: targetStatus, stockRegistered, ...(targetStatus === "cancelled_made" && !stockRegistered ? { pendingQcForStock: true } : {}) };

@@ -8,6 +8,7 @@ export type DoudianShipMode = { kind: "spot"; hours: 24 | 48 } | { kind: "presal
 export interface DoudianDeltaProbeSnapshot {
   ok: boolean; checkedAt: number; stockUpOrders?: number; expShipOrders?: number;
   aftersaleWaitAuditCount?: number; aftersalePlatformAutoCount?: number; aftersaleAggregateTotal?: number;
+  aftersaleCategoryCounts?: Record<string, number>;
   aftersaleListTotal?: number; latestAftersaleId?: string;
   parcelTotal?: number; parcelShippedCount?: number; parcelSignedCount?: number; parcelAnomalyCount?: number;
   authRedirected?: boolean; captchaDetected?: boolean; durationMs?: number;
@@ -84,6 +85,7 @@ export interface DispatchWaveResult {
 export interface ParcelsReconcileResult {
   driver: ChannelDriverKind; newlyPickedUp: number; newlySigned: number;
   pickupScheduledOnly: number; anomaliesReported: number; billsReconciled: number; billsNotFound: number;
+  parcelsNotFound?: number;
   billCasConflictCount?: number;
 }
 export type WeaverAddressSyncAction =
