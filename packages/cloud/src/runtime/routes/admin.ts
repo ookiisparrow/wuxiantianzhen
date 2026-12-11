@@ -538,7 +538,7 @@ export const routes: RouteMap = {
   }),
   "admin.releaseCoolingPackage": auditedAdmin("releaseCoolingPackage", async ({ ctx, now }, p) => {
     const packageId = reqStr(p, "packageId");
-    const upd = await ctx.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId, (cur) => cur.status === "waiting", (cur) => ({ ...cur, dispatchableAt: now, updatedAt: now }));
+    const upd = await ctx.db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId, (cur) => cur.status === "confirming" || cur.status === "waiting", (cur) => ({ ...cur, dispatchableAt: now, updatedAt: now }));
     if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, `待派包裹 ${packageId} 不存在或已派发`);
     const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
     const tick = await dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}), ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}), ...(dispatchWindow ? { dispatchWindow } : {}) });
