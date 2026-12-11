@@ -84,6 +84,7 @@ export interface DispatchWaveResult {
 export interface ParcelsReconcileResult {
   driver: ChannelDriverKind; newlyPickedUp: number; newlySigned: number;
   pickupScheduledOnly: number; anomaliesReported: number; billsReconciled: number; billsNotFound: number;
+  billCasConflictCount?: number;
 }
 export type WeaverAddressSyncAction =
   | { kind: "prefill_new"; weaverId: string; weaverNo?: string; alias?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string; smartFillLine?: string }

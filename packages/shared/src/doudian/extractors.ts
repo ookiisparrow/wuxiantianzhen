@@ -28,8 +28,11 @@ export const AFTERSALE_COUNTDOWN_PAREN_RE = /[（(][^（）()]{0,48}(?:自动关
 export const AFTERSALE_CLOSED_SUCCESS_RE = /(?:撤销|撤回|取消申请|关闭|拒绝|驳回)\s*(?:成功|完成)/;
 export const AFTERSALE_DONE_CELL_RE = /(?:退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成|成功|完成)/;
 export const AFTERSALE_EXPLICIT_ACTIVE_CELL_RE =
-  /(?:待商家|等待商家|待平台|待买家|等待买家|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
+  /(?:待商家|等待商家|待平台|待买家|等待买家|待审核|待处理|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
 export const AFTERSALE_FALLBACK_ACTIVE_CELL_RE = /申请|退货/;
+const AFTERSALE_CLOSED_STAGE_RE = /关闭|撤销|撤回|取消|驳回|审核不通过|平台(?:已)?拒绝/;
+const AFTERSALE_CONFIRMED_REFUNDING_RE = /(?:待平台|平台介入|客服介入|仲裁|待买家退货|等待买家退货|待买家寄回|待商家收货|等待商家收货|待退货|待收货|退货中|已同意)/;
+const AFTERSALE_PENDING_REVIEW_STAGE_RE = /(?:待商家|等待商家|待审核|待处理|待修改|待买家修改|等待买家修改|修改申请|申请|商家(?:已)?拒绝)/;
 const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|取消|拒绝|驳回|审核不通过/;
 const AFTERSALE_DONE_ROW_RE = /(退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成)/;
 const AFTERSALE_CLOSED_ROW_RE =
@@ -119,6 +122,37 @@ export function classifyAftersaleStatusText(rawText: string, opts?: { isFullRowT
   return { status: "unknown", rawStatusText: scan.slice(0, 32) };
 }
 
+export type DoudianAftersaleClassification =
+  | { kind: "active"; refundStatus: "refunding" | "refunded"; stage: "pending_review" | "confirmed" }
+  | { kind: "closed" }
+  | { kind: "unknown" };
+
+export function classifyDoudianAftersaleStage(statusCode?: number, text?: string): DoudianAftersaleClassification {
+  const src = String(text ?? "").replace(/\s+/g, " ").trim();
+  const scan = src.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
+  if (typeof statusCode === "number" && Number.isInteger(statusCode)) {
+    if (statusCode === 14 || statusCode === 28) return { kind: "closed" };
+    if (statusCode === 12 || statusCode === 39) return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
+    if (statusCode === 27 || statusCode === 29) return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
+    if (statusCode === 7 || statusCode === 11) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
+    if (statusCode === 6) {
+      const confirmed = Boolean(scan && (AFTERSALE_INTERVENTION_RE.test(scan) || AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)));
+      return { kind: "active", refundStatus: "refunding", stage: confirmed ? "confirmed" : "pending_review" };
+    }
+  }
+  if (!scan) return { kind: "unknown" };
+  const stageOf = (): "pending_review" | "confirmed" =>
+    AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan) ? "confirmed" : AFTERSALE_PENDING_REVIEW_STAGE_RE.test(scan) ? "pending_review" : "confirmed";
+  if (AFTERSALE_INTERVENTION_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
+  if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
+  if (AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
+  if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
+  if (AFTERSALE_CLOSED_STAGE_RE.test(scan)) return { kind: "closed" };
+  if (/拒绝/.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
+  if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
+  return { kind: "unknown" };
+}
+
 export const extractWeaverShortCode = (text: string): string | undefined =>
   text ? SHORT_CODE_RE.exec(text.toUpperCase())?.[1] : undefined;
 
@@ -193,6 +227,7 @@ export function evaluateFourDispatchGates(input: {
   blockedCarriers?: readonly string[]; excludedCarriers?: readonly string[]; preferJdUrgentRelay?: boolean;
   estimatedFreightFen: number | null; perPackageFreightFen?: readonly number[]; maxFreightFen: number;
   blockingAlerts: readonly string[]; knownRefundedOrderIds?: readonly string[]; rowRefundedOrderIds?: readonly string[];
+  parentOrderIdByTarget?: Record<string, string>;
 }): FourGateAssertionReport {
   const toSet = (arr?: readonly string[]) => new Set((arr ?? []).map((s) => s.trim()).filter(Boolean));
   const targetSet = toSet(input.targetOrderIds);
@@ -246,7 +281,23 @@ export function evaluateFourDispatchGates(input: {
   const gate4 = freightOk && cleanAlerts.length === 0;
 
   const refundSet = new Set([...toSet(input.knownRefundedOrderIds), ...toSet(input.rowRefundedOrderIds)]);
-  const refundedOrderIds = [...new Set([...targetSet, ...selectedSet])].filter((id) => refundSet.has(id));
+  const parentMap = input.parentOrderIdByTarget;
+  const childrenByParent = new Map<string, string[]>();
+  if (parentMap) {
+    for (const [childId, rawParentId] of Object.entries(parentMap)) {
+      const c = childId.trim(), p = String(rawParentId ?? "").trim();
+      if (!c || !p) continue;
+      const list = childrenByParent.get(p);
+      if (list) list.push(c); else childrenByParent.set(p, [c]);
+    }
+  }
+  const refundedOrderIds = [...new Set([...targetSet, ...selectedSet])].filter((id) => {
+    if (refundSet.has(id)) return true;
+    const parentId = parentMap?.[id]?.trim();
+    if (parentId && refundSet.has(parentId)) return true;
+    const mappedChildren = childrenByParent.get(id);
+    return Boolean(mappedChildren?.some((c) => refundSet.has(c)));
+  });
   const gate5 = refundedOrderIds.length === 0;
 
   const gates: GateCheckItem[] = [

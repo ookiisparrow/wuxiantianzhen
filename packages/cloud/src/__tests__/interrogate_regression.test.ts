@@ -302,7 +302,10 @@ test("F07-F12: 7d suspension immutability, legacy deposit & zero-deposit re-onbo
     refundRows: [{ externalOrderId: "6900000000000000002", refundStatus: "refunded" }],
   }, h10.now + 100);
   await h10.admin("admin.importDouyinLogistics", { rows: [{ externalOrderId: "6900000000000000001", trackingNo: "ZT_EARLY_1" }, { externalOrderId: "6900000000000000002", trackingNo: "ZT_CANCELLED_2" }] }, h10.now + 200);
-  assert.equal((await h10.db.find<ShipmentDoc>(COLLECTIONS.SHIPMENTS, () => true)).length, 0);
+  const f10Ships = await h10.db.find<ShipmentDoc>(COLLECTIONS.SHIPMENTS, () => true);
+  assert.equal(f10Ships.length, 1);
+  assert.equal(f10Ships[0]?.trackingNo, "ZT_CANCELLED_2");
+  assert.equal((await h10.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, f10Ships[0]!.packageId))?.aftersaleState, "cancel_pickup_pending");
   await h10.adminErr("admin.upsertStyle", { _id: "TZ-ORPHAN-PAT-01", name: "悬空图解款", standardMin: 90, patternId: "pat_does_not_exist_999", yarnBom: [{ yarnCode: "YARN-WHITE-01", netWeightG: 20 }], wasteRateBp: 1000, extraAccessoryCostFen: 100, yarnPoolAccrualFen: 400, craftFeeFen: 2800, weaverShipShareFen: 300 });
   await h10.callErr("cron.weeklyGovernance", {}, { invocationSource: "http_gateway" });
   await h10.cron("cron.weeklyGovernance");

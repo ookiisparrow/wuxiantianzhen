@@ -11,20 +11,21 @@ test("S-01 & C-01: parentExternalOrderId index fallback (refund/unfreeze/logisti
   assert.equal(badPrev.valid, false); assert.equal(badPrev.blockingErrors.length, 2);
   await assert.rejects(() => importDouyinLogisticsCsv(db, { rows: [{ externalOrderId: "6912345678901230000", trackingNo: "YT000111222" }], nowUtcMs: T0 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.VALIDATION_ERROR);
   const parentId = "6941000000000000900", sub1 = "6941000000000000901", sub2 = "6941000000000000902";
-  assert.equal((await commitDouyinImport(db, { orderRows: [mkDyRow(sub1, { parentExternalOrderId: parentId, maskedName: "林*", maskedPhone: "136****1111" }), mkDyRow(sub2, { parentExternalOrderId: parentId, province: "上海市", city: "上海市", maskedName: "周*", maskedPhone: "137****2222" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 })).createdPackages, 2);
+  const sameParentRes = await commitDouyinImport(db, { orderRows: [mkDyRow(sub1, { parentExternalOrderId: parentId, maskedName: "林*", maskedPhone: "136****1111" }), mkDyRow(sub2, { parentExternalOrderId: parentId, province: "上海市", city: "上海市", maskedName: "周*", maskedPhone: "137****2222" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 });
+  assert.equal(sameParentRes.createdPackages, 1); assert.equal(sameParentRes.mergedOrders, 1);
   const idx1 = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", sub1));
   const idx2 = await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", sub2));
   assert.equal(idx1?.parentExternalOrderId, parentId); assert.equal(idx2?.parentExternalOrderId, parentId);
+  assert.equal(idx1?.packageId, idx2?.packageId);
+  const sharedPkgId = idx1!.packageId;
   assert.equal((await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: parentId, refundStatus: "refunding", stage: "pending_review", reason: "主单发起售后" }], dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 + 1000 })).pendingReviewHeld, 2);
-  for (const pid of [idx1!.packageId, idx2!.packageId]) assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pid))?.aftersaleState, "pending_review");
-  assert.equal((await commitDouyinImport(db, { orderRows: [], refundRows: [], closedRefundExternalIds: [parentId], dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 + 2000 })).autoUnfrozenCount, 2);
-  for (const pid of [idx1!.packageId, idx2!.packageId]) {
-    assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pid))?.aftersaleState, undefined);
-    await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pid, () => true, (p) => ({ ...p, status: "ready_to_ship", version: p.version + 1 }));
-  }
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.aftersaleState, "pending_review");
+  assert.equal((await commitDouyinImport(db, { orderRows: [], refundRows: [], closedRefundExternalIds: [parentId], dispatchableAtMs: T0 + HOUR_MS, nowUtcMs: T0 + 2000 })).autoUnfrozenCount, 1);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.aftersaleState, undefined);
+  await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId, () => true, (p) => ({ ...p, status: "ready_to_ship", version: p.version + 1 }));
   const logRes = await importDouyinLogisticsCsv(db, { rows: [{ externalOrderId: parentId, trackingNo: "JT888000111222", carrierCode: "JITU", pickedUpAtMs: T0 + 5000 }], nowUtcMs: T0 + 6000 });
-  assert.equal(logRes.shippedUpdated, 2); assert.equal(logRes.notFoundIds.length, 0);
-  for (const pid of [idx1!.packageId, idx2!.packageId]) assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pid))?.status, "shipped");
+  assert.equal(logRes.shippedUpdated, 1); assert.equal(logRes.notFoundIds.length, 0);
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, sharedPkgId))?.status, "shipped");
 });
 
 test("S-02 & C-08: getTypedConfig / mergeSystemConfig merge defaults and masked phones never collide", async () => {

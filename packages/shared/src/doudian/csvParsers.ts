@@ -1,7 +1,6 @@
 import {
-  AFTERSALE_CLOSED_SUCCESS_RE, AFTERSALE_COUNTDOWN_PAREN_RE, AFTERSALE_DONE_CELL_RE,
-  AFTERSALE_EXPLICIT_ACTIVE_CELL_RE, AFTERSALE_FALLBACK_ACTIVE_CELL_RE, AFTERSALE_INTERVENTION_RE,
-  extractDoudianOrderTags, isCorruptedExcelOrderId, mergeLogisticsIntoMap,
+  AFTERSALE_CLOSED_SUCCESS_RE, classifyDoudianAftersaleStage, extractDoudianOrderTags,
+  isCorruptedExcelOrderId, mergeLogisticsIntoMap,
 } from "./extractors.ts";
 export type DetectedDouyinCsvKind = "orders" | "refunds" | "logistics" | "shipping_bills" | "unknown";
 export interface ParsedDouyinOrderCsvRow {
@@ -31,6 +30,7 @@ const ORDER_COLUMNS: Record<string, readonly string[]> = {
   maskedName: ["收件人", "收件人姓名", "收货人"], maskedPhone: ["收件人手机号", "收件人电话", "联系电话", "手机号"],
   trackingNo: ["快递单号", "运单号", "物流单号"], promisedShipDeadlineAt: ["承诺发货时间", "最晚发货时间", "应发货时间"],
   buyerNote: ["买家留言", "买家备注"], doudianRiskTags: ["订单标签", "风险标签", "标签"],
+  orderStatus: ["订单状态"], aftersaleStatus: ["售后状态"], addressModified: ["是否修改过地址"],
 };
 const REFUND_COLUMNS: Record<string, readonly string[]> = {
   externalOrderId: ["子订单编号", "子订单号", "订单编号", "订单号", "商品单号"],
@@ -55,9 +55,9 @@ const CSV_CARRIER_NAME_TO_CODE: Record<string, string> = {
 const EXPLICIT_AFTERSALE_ID_ALIASES = ["售后单号", "售后单编号", "售后服务单号", "售后编号"] as const;
 const SUMMARY_ROW_LABEL_RE = /^(?:合计|总计|小计|汇总)[:：]?$/;
 const YUAN_EXACT_RE = /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/;
-const AFTERSALE_CLOSED_CSV_RE = /关闭|撤销|撤回|取消|驳回|审核不通过|平台(?:已)?拒绝/;
-const AFTERSALE_CONFIRMED_REFUNDING_RE = /(?:待平台|平台介入|客服介入|仲裁|待买家退货|等待买家退货|待买家寄回|待商家收货|等待商家收货|待退货|待收货|退货中|已同意)/;
-const AFTERSALE_PENDING_REVIEW_RE = /(?:待商家|等待商家|申请|待审核|待处理|待修改|待买家修改|等待买家修改|修改申请)/;
+const ORDER_ROW_SKIP_STATUS_RE = /已关闭|已取消|退款成功/;
+const ORDER_ROW_AFTERSALE_REFUNDED_RE = /退款成功|已退款|退货退款成功|仅退款成功/;
+const ADDRESS_MODIFIED_YES_RE = /^(?:是|已修改|true|1)$/i;
 const XML_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 const MAX_XLSX_MB = 50;
 const MAX_XLSX_INFLATE_BYTES = MAX_XLSX_MB * 1024 * 1024;
@@ -153,20 +153,8 @@ function parseCsvTable(text: string): string[][] {
   }
   return rows;
 }
-function classifyRefundCsvStatus(
-  rawStatus: string,
-): { kind: "active"; refundStatus: "refunding" | "refunded"; stage: "pending_review" | "confirmed" } | { kind: "closed" | "unknown" } {
-  const src = String(rawStatus ?? "").replace(/\s+/g, " ").trim();
-  if (!src) return { kind: "unknown" };
-  const scan = src.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
-  const stageOf = () => (AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan) ? "confirmed" : AFTERSALE_PENDING_REVIEW_RE.test(scan) ? "pending_review" : "confirmed");
-  if (AFTERSALE_INTERVENTION_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
-  if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
-  if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
-  if (AFTERSALE_CLOSED_CSV_RE.test(scan)) return { kind: "closed" };
-  if (/拒绝/.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
-  if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
-  return { kind: "unknown" };
+function shouldReplaceRefundCsvRow(prev: ParsedDouyinRefundCsvRow | undefined, next: ParsedDouyinRefundCsvRow): boolean {
+  return !prev || (prev.stage === "pending_review" && next.stage === "confirmed") || (prev.refundStatus === "refunding" && next.refundStatus === "refunded");
 }
 function parseDouyinTable(table: readonly (readonly string[])[], fileName?: string): ParsedDouyinCsvBundle {
   if (table.length === 0) return { kind: "unknown", headers: [], rowCount: 0, warnings: [fileName ? `文件「${fileName}」内容为空` : "表格内容为空"] };
@@ -191,6 +179,8 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
     for (let i = headerRowIdx + 1; i < table.length; i++) {
       const cells = table[i]!;
       if (isSummaryRow(cells)) continue;
+      const orderStatus = col(cells, idx, "orderStatus"), aftersaleStatus = col(cells, idx, "aftersaleStatus");
+      if (ORDER_ROW_SKIP_STATUS_RE.test(orderStatus) || (!AFTERSALE_CLOSED_SUCCESS_RE.test(aftersaleStatus) && ORDER_ROW_AFTERSALE_REFUNDED_RE.test(aftersaleStatus))) continue;
       const line = i + 1, externalOrderId = col(cells, idx, "externalOrderId"), parentRaw = col(cells, idx, "parentExternalOrderId");
       const skuCode = col(cells, idx, "skuCode"), qty = Number(col(cells, idx, "qty")), paidFen = parseYuanToFen(cells[idx.paid!], false);
       const rowErrs: string[] = [];
@@ -202,9 +192,12 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (rowErrs.length > 0) { warnings.push(...rowErrs); continue; }
 
       const trackingNo = col(cells, idx, "trackingNo"), buyerNote = col(cells, idx, "buyerNote"), rawTags = col(cells, idx, "doudianRiskTags");
+      const addressModified = col(cells, idx, "addressModified");
       const promisedRaw = idx.promisedShipDeadlineAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.promisedShipDeadlineAt]) : undefined;
       const promisedShipDeadlineAt = typeof promisedRaw === "number" && Number.isFinite(promisedRaw) ? promisedRaw : undefined;
-      const riskTags = rawTags ? [...new Set([...rawTags.split(/[,，、;|/]+/).map((t) => t.trim()).filter(Boolean), ...extractDoudianOrderTags(rawTags)])] : [];
+      const riskTagList: string[] = rawTags ? [...rawTags.split(/[,，、;|/]+/).map((t) => t.trim()).filter(Boolean), ...extractDoudianOrderTags(rawTags)] : [];
+      if (ADDRESS_MODIFIED_YES_RE.test(addressModified) || /已修改/.test(addressModified)) riskTagList.push("已改地址");
+      const riskTags = [...new Set(riskTagList)];
       orderRows.push({
         externalOrderId, ...(parentRaw && parentRaw !== externalOrderId ? { parentExternalOrderId: parentRaw } : {}),
         skuCode, qty, paidFen, province: col(cells, idx, "province"), city: col(cells, idx, "city"),
@@ -219,23 +212,34 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
   if (kind === "refunds") {
     const { idx, missing } = resolveColumns(headers, REFUND_COLUMNS, ["externalOrderId", "refundStatus"]);
     if (missing.length > 0) return { kind, headers, rowCount: 0, refundRows: [], closedRefundExternalIds: [], warnings: missing.map((m) => `售后表缺少列：${m}`) };
-    const refundRows: ParsedDouyinRefundCsvRow[] = [], closedSet = new Set<string>(), activeSet = new Set<string>();
+    const byOrder = new Map<string, ParsedDouyinRefundCsvRow>();
+    const closedEntries: Array<{ extId: string; parent?: string }> = [];
+    const activeOrderIds = new Set<string>(), activeAllIds = new Set<string>();
     for (let i = headerRowIdx + 1; i < table.length; i++) {
       const cells = table[i]!;
       if (isSummaryRow(cells)) continue;
       const line = i + 1, externalOrderId = col(cells, idx, "externalOrderId");
       if (isCorruptedExcelOrderId(externalOrderId)) { warnings.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId!] ?? ""}`); continue; }
-      const classified = classifyRefundCsvStatus(col(cells, idx, "refundStatus"));
-      if (classified.kind === "closed") { closedSet.add(externalOrderId); continue; }
+      const classified = classifyDoudianAftersaleStage(undefined, col(cells, idx, "refundStatus"));
+      const parent = parentOf(cells, idx, externalOrderId);
+      if (classified.kind === "closed") { closedEntries.push({ extId: externalOrderId, ...(parent ? { parent } : {}) }); continue; }
       if (classified.kind !== "active") { warnings.push(`售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus!] ?? ""}`); continue; }
-      activeSet.add(externalOrderId);
-      const parent = parentOf(cells, idx, externalOrderId), returnTrackingNo = col(cells, idx, "returnTrackingNo"), reason = col(cells, idx, "reason");
-      refundRows.push({
+      activeOrderIds.add(externalOrderId);
+      activeAllIds.add(externalOrderId);
+      if (parent) activeAllIds.add(parent);
+      const returnTrackingNo = col(cells, idx, "returnTrackingNo"), reason = col(cells, idx, "reason");
+      const candidate: ParsedDouyinRefundCsvRow = {
         externalOrderId, ...(parent ? { parentExternalOrderId: parent } : {}), refundStatus: classified.refundStatus, stage: classified.stage,
         ...(returnTrackingNo ? { returnTrackingNo } : {}), ...(reason ? { reason } : {}),
-      });
+      };
+      if (shouldReplaceRefundCsvRow(byOrder.get(externalOrderId), candidate)) byOrder.set(externalOrderId, candidate);
     }
-    const closedRefundExternalIds = [...closedSet].filter((id) => !activeSet.has(id));
+    const refundRows = [...byOrder.values()];
+    const closedRefundExternalIds = [...new Set(
+      closedEntries
+        .filter((e) => !activeAllIds.has(e.extId) && !(e.parent && activeOrderIds.has(e.parent)))
+        .map((e) => e.extId),
+    )];
     return { kind, headers, rowCount: refundRows.length, refundRows, ...(closedRefundExternalIds.length > 0 ? { closedRefundExternalIds } : {}), warnings };
   }
 

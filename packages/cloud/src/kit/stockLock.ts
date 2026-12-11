@@ -1,8 +1,11 @@
-import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, type OrderPackageDoc, type WeaverStockDoc } from "@wxtz/shared";
+import { COLLECTIONS, MINUTE_MS, AppError, ERROR_CODES, type OrderPackageDoc, type StyleDoc, type WeaverStockDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 import { weaverStockId } from "./ids.ts";
 
 export const STOCK_RESERVE_TTL_MS = 15 * MINUTE_MS;
+export function isRestockableStyle(style?: Pick<StyleDoc, "riskClass"> | null): boolean {
+  return Boolean(style) && style!.riskClass !== "trial";
+}
 type Reservation = WeaverStockDoc["reservations"][number];
 const computeOldestCreatedAt = (items: readonly WeaverStockDoc["items"][number][], fallbackMs: number): number =>
   items.reduce((m, it) => (it.createdAt < m ? it.createdAt : m), items[0]?.createdAt ?? fallbackMs);

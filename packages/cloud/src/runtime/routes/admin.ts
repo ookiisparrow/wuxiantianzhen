@@ -525,8 +525,10 @@ export const routes: RouteMap = {
       if (typeof coolMin === "number" && Number.isSafeInteger(coolMin) && coolMin >= 0) dispatchableAtMs = now + coolMin * MINUTE_MS;
     }
     const closedRefundExternalIds = p.closedRefundExternalIds !== undefined ? optionalStringArray(p.closedRefundExternalIds, "closedRefundExternalIds", 500, 64) : undefined;
+    const maxSingleCustomerMin = optionalPositiveInt(p.maxSingleCustomerMin, "maxSingleCustomerMin");
     const res = await douyin.commitDouyinImport(ctx.db, {
       ...parseDouyinCsvArgs(p), ...(closedRefundExternalIds?.length ? { closedRefundExternalIds } : {}),
+      ...(maxSingleCustomerMin !== undefined ? { maxSingleCustomerMin } : {}),
       legalEntityId: await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId), doudianShopId: optStr(p, "doudianShopId", 32),
       dispatchableAtMs, enableEarlyMakeRefundChoice: optionalBoolean(p.enableEarlyMakeRefundChoice, "enableEarlyMakeRefundChoice") ?? false, nowUtcMs: now,
     });
@@ -600,9 +602,9 @@ export const routes: RouteMap = {
       if (!it || typeof it !== "object" || Array.isArray(it)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `异常项第 ${i + 1} 条格式非法`);
       const o = it as Record<string, unknown>, anomalyTypes = optionalStringArray(o.anomalyTypes, "anomalyTypes", 10, 64);
       if (anomalyTypes.length === 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `异常项第 ${i + 1} 条缺少 anomalyTypes`);
-      return { externalOrderId: reqStr(o, "externalOrderId", 64), trackingNo: optStr(o, "trackingNo", 64), carrierCode: optStr(o, "carrierCode", 32), anomalyTypes, anomalyDesc: optStr(o, "anomalyDesc", 300) };
+      return { externalOrderId: reqStr(o, "externalOrderId", 64), parentExternalOrderId: optStr(o, "parentExternalOrderId", 64), trackingNo: optStr(o, "trackingNo", 64), carrierCode: optStr(o, "carrierCode", 32), anomalyTypes, anomalyDesc: optStr(o, "anomalyDesc", 300) };
     });
-    const logisticsRes = await douyin.importDouyinLogisticsCsv(ctx.db, { rows: normalized.map(({ externalOrderId, trackingNo, carrierCode, anomalyTypes }) => ({ externalOrderId, trackingNo, carrierCode, anomalyTypes })), nowUtcMs: now });
+    const logisticsRes = await douyin.importDouyinLogisticsCsv(ctx.db, { rows: normalized.map(({ externalOrderId, parentExternalOrderId, trackingNo, carrierCode, anomalyTypes }) => ({ externalOrderId, ...(parentExternalOrderId ? { parentExternalOrderId } : {}), trackingNo, carrierCode, anomalyTypes })), nowUtcMs: now });
     const activeRelated = new Set((await ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } })).map((t) => t.relatedId).filter(Boolean));
     let ticketsCreated = 0, ticketsSkippedExisting = 0;
     for (const item of normalized) {

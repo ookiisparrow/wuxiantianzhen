@@ -196,6 +196,7 @@ export interface TicketDoc {
   type: "order_issue" | "after_sale" | "yarn_issue" | "pattern_bug" | "other";
   relatedId?: string; content: string; photoFileIds: string[]; voiceFileId?: string;
   status: TicketStatus; reply?: string; handlerId?: string;
+  alertSeverity?: "warn" | "critical"; pushedAt?: number;
   version: number; createdAt: number; updatedAt: number;
 }
 export interface YarnCatalogDoc {

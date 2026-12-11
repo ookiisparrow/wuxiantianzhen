@@ -22,7 +22,7 @@ import {
 } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import {
-  STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation, registerCancelledPackageToWeaverStock,
+  STOCK_RESERVE_TTL_MS, commitPaidStockReservationStrict, findStockDocIdForOrderReservation, isRestockableStyle,
   releaseStockReservationForOrderOrPackage, reserveReadyStock, restockFilteredItemsTx
 } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
@@ -405,7 +405,7 @@ export async function resolvePendingRefundByAdmin(
     in_transit_intercept: { _id: `intercept_ref:${ref._id}`, eventType: "quality_refund", bizId: ref._id, debit: LEDGER_ACCOUNT_CODES.REV_PRODUCT_SALES, memo: "在途包裹拦截退回退款" },
   } as const)[ref.trigger];
   const completedRef = await db.transaction(async (tx) => {
-    if (ref.trigger === "buyer_in_making" && qcPassedForStock) await restockFilteredItemsTx(tx, pkg, (it) => styleMap.get(it.skuCode)?.riskClass === "core", now);
+    if (ref.trigger === "buyer_in_making" && qcPassedForStock) await restockFilteredItemsTx(tx, pkg, (it) => isRestockableStyle(styleMap.get(it.skuCode)), now);
     await postLedgerPair(tx, { _id: ledgerSpec._id, eventType: ledgerSpec.eventType, bizId: ledgerSpec.bizId, legalEntityId: pkg.legalEntityId, debitAccount: ledgerSpec.debit, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: amt, memo: ledgerSpec.memo, createdAt: now });
     if (ref.trigger === "quality_defect" && pkg.assignedWeaverId) {
       await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, Math.min(105, (u.creditScore ?? 100) - 15)), updatedAt: now }));
@@ -524,7 +524,20 @@ export async function confirmDouyinPickupCancelled(
   }
   if (params.outcome === "already_picked_up") {
     const updated = await db.transaction(async (tx) => {
-      const fresh = await loadPackageChecked(tx, pkg._id, { statuses: ["ready_to_ship", "shipped"], statusErr: (s) => `包裹已流转至 ${s}，无法升格在途拦截` });
+      const fresh = await loadPackageChecked(tx, pkg._id, {
+        statuses: ["ready_to_ship", "shipped", "signed", "cancelled_full", "cancelled_made"],
+        statusErr: (s) => `包裹已流转至 ${s}，无法升格在途拦截`,
+      });
+      if (fresh.status === "signed") {
+        if (fresh.aftersaleState === "signed_return_pending") return fresh;
+        return mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, {
+          aftersaleState: "signed_return_pending", aftersaleRequestedAt: fresh.aftersaleRequestedAt ?? now,
+          aftersaleNote: params.reason?.trim() || "取消寄件时发现包裹已被买家签收，已自动转入签收退货跟进",
+        }, now, "包裹状态竞争冲突");
+      }
+      if ((fresh.status === "cancelled_full" || fresh.status === "cancelled_made") && fresh.aftersaleState !== "cancel_pickup_pending") {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹已流转至 ${fresh.status}，无法升格在途拦截`);
+      }
       if (fresh.status === "shipped" && fresh.aftersaleState === "in_transit_intercept") throw new AppError(ERROR_CODES.CAS_CONFLICT, "该包裹已升格为在途拦截");
       const sh = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(fresh._id));
       if (sh && canTransition(SHIPMENT_STATUS_SPEC, sh.status, "in_transit")) await transitionDoc(tx, COLLECTIONS.SHIPMENTS, sh, "in_transit", { pickedUpAt: sh.pickedUpAt ?? now }, now);
@@ -539,9 +552,16 @@ export async function confirmDouyinPickupCancelled(
     pkg.externalOrderIds.length > 0 ? getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, pkg.externalOrderIds.map((id) => externalOrderIndexId("douyin_online", id))) : Promise.resolve(new Map<string, ExternalOrderIndexDoc>()),
     uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
   ]);
-  const isNonTrial = (it: PackageItemSnapshot) => styleMap.get(it.skuCode)?.riskClass !== "trial";
+  const isRestockableItem = (it: PackageItemSnapshot) => isRestockableStyle(styleMap.get(it.skuCode));
   const updated = await db.transaction(async (tx) => {
-    const fresh = await loadPackageChecked(tx, pkg._id, { statuses: ["ready_to_ship"], statusErr: (s) => `包裹状态已变为 ${s}，无法重复确认取消寄件` });
+    const fresh = await loadPackageChecked(tx, pkg._id, { statuses: ["ready_to_ship", "cancelled_full", "cancelled_made"], statusErr: (s) => `包裹状态已变为 ${s}，无法重复确认取消寄件` });
+    if (fresh.status === "cancelled_full" || fresh.status === "cancelled_made") {
+      if (fresh.aftersaleState !== "cancel_pickup_pending") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹状态已变为 ${fresh.status}，无法重复确认取消寄件`);
+      await cancelPackageShipmentAndStickerTx(tx, fresh, now);
+      return mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, {
+        aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已取消包裹的抖店预约快递单已撤件收口",
+      }, now, "包裹状态竞争冲突");
+    }
     const aftersaleExtSet = new Set((fresh.aftersaleOrderIds ?? []).map((s) => s.trim()).filter(Boolean));
     const refundedOrderIds: string[] = [], survivingOrderIds: string[] = [];
     for (const oid of fresh.orderIds) {
@@ -567,7 +587,7 @@ export async function confirmDouyinPickupCancelled(
         aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，拆出退款成品已转入织女现货余货池", now,
       });
       for (const extId of refundedExtIds) { const idx = extIdxMap.get(externalOrderIndexId("douyin_online", extId)); if (idx) await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id }); }
-      if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, splitPkg, isNonTrial, now);
+      if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);
       await markPackageOrdersRefundedTx(tx, refundedOrderIds.filter((oid) => orderMap.has(oid)), now);
       return survivingPkg;
     }
@@ -575,7 +595,7 @@ export async function confirmDouyinPickupCancelled(
       queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "抖店预约快递单已取消，成品已转入织女现货余货池",
     }, now, "包裹状态竞争冲突");
     await cancelPackageShipmentAndStickerTx(tx, fresh, now);
-    if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, moved, isNonTrial, now);
+    if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, moved, isRestockableItem, now);
     await markPackageOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
     return moved;
   });
@@ -605,7 +625,11 @@ export async function resolveInTransitReturn(
     return { outcome: "failed_to_signed_return", packageId: moved._id, packageStatus: moved.status };
   }
   const interceptFeeFen = params.interceptFeeFen !== undefined ? asNonNegativeFen(params.interceptFeeFen) : ZERO_FEN;
-  const { primaryOrderId, orderMap, orderPaidTotalFen, rId } = await loadPkgRefundContext(db, pkg);
+  const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
+  const [{ primaryOrderId, orderMap, orderPaidTotalFen, rId }, styleMap] = await Promise.all([
+    loadPkgRefundContext(db, pkg),
+    uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+  ]);
   const refDoc: RefundDoc = {
     _id: rId, orderId: primaryOrderId, packageId: pkg._id, channel: pkg.channel, trigger: "in_transit_intercept", autoApproved: false,
     amountFen: orderPaidTotalFen > 0 ? orderPaidTotalFen : sumPackageCraftAndYarn(pkg).craftTotal, weaverCraftPolicy: "keep_as_stock", status: "succeeded",
@@ -618,7 +642,7 @@ export async function resolveInTransitReturn(
       ...(interceptFeeFen > 0 ? { aftersaleInterceptFeeFen: interceptFeeFen } : {}), aftersaleNote: refDoc.reason,
     }, now, "包裹状态竞争冲突");
     await transitionShipmentIfAllowedTx(tx, fresh._id, "cancelled", now);
-    if (fresh.assignedWeaverId) await registerCancelledPackageToWeaverStock(tx, moved, now);
+    if (fresh.assignedWeaverId) await restockFilteredItemsTx(tx, moved, (it) => isRestockableStyle(styleMap.get(it.skuCode)), now);
     await markPackageOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
     if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `在途拦截退单记录已存在：${rId}`);
     if (interceptFeeFen > 0) {
