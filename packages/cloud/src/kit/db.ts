@@ -1,4 +1,4 @@
-import { AppError, ERROR_CODES, type CollectionName } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionName, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
 
 export interface BaseDoc { _id: string }
@@ -171,6 +171,32 @@ class TxMemoryView extends MemoryDocBase implements DbAdapter {
     for (const [col, rv] of this.readVersions) {
       for (const [id, expectedVer] of rv) {
         if (this.getVersion(col, id) !== expectedVer) throw new AppError(ERROR_CODES.CAS_CONFLICT, `Transaction conflict on ${col}/${id}: document modified concurrently`, { col, id });
+      }
+    }
+    const touchedPkgIds = new Set<string>();
+    const stagedPkgs = this.staged.get(COLLECTIONS.ORDER_PACKAGES);
+    if (stagedPkgs) {
+      for (const [id, val] of stagedPkgs) if (val !== null) touchedPkgIds.add(id);
+    }
+    const stagedShips = this.staged.get(COLLECTIONS.SHIPMENTS);
+    if (stagedShips) {
+      for (const [, val] of stagedShips) {
+        if (val !== null && typeof (val as ShipmentDoc).packageId === "string") {
+          touchedPkgIds.add((val as ShipmentDoc).packageId);
+        }
+      }
+    }
+    if (touchedPkgIds.size > 0) {
+      const readPost = <T extends BaseDoc>(col: CollectionName, id: string): T | null => {
+        const sb = this.staged.get(col);
+        if (sb?.has(id)) return (sb.get(id) ?? null) as T | null;
+        return (this.parentStore.get(col)?.get(id) ?? null) as T | null;
+      };
+      for (const pkgId of touchedPkgIds) {
+        const postPkg = readPost<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+        if (!postPkg) continue;
+        const postShip = readPost<ShipmentDoc>(COLLECTIONS.SHIPMENTS, `ship_${pkgId}`);
+        assertPackageShipmentInvariant(postPkg, postShip);
       }
     }
     for (const [col, sb] of this.staged) {

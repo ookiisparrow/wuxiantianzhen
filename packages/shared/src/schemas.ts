@@ -29,6 +29,7 @@ export interface UserDoc {
   dailyCapacityMin: number; speedFactor: number; completedOrderCount?: number;
   stockQuota: Record<string, number>; savedYarnDraft?: Record<string, number>;
   creditScore: number; consecutiveTimeouts: number; pauseUntil?: number; penaltyPauseUntil?: number;
+  qcTier?: "required" | "sampled" | "skip";
   exitStatus?: "active" | "exiting" | "exited";
   doudianShopId?: string; doudianAddressAlias?: string; fallbackCarrierTag?: string;
   blockedCarriers?: string[]; carrierNoShowCounts?: Record<string, number>;
@@ -101,6 +102,9 @@ export interface WeaverStockDoc {
   _id: string; weaverId: string; skuCode: string; availableQty: number; reservedQty: number;
   reservations: Array<{ orderId: string; qty: number; expireAt: number; paid?: boolean; packageId?: string }>;
   items: Array<{ sourceType: "cancelled_order" | "premade_quota"; sourcePkgId?: string; reviewId?: string; createdAt: number; clearedAt?: number }>;
+  creditedByPkg?: Record<string, number>;
+  clawedBackByPkg?: Record<string, number>;
+  clawbackDebtByPkg?: Record<string, number>;
   oldestCreatedAt: number; version: number; updatedAt: number;
 }
 export interface OrderDoc {
@@ -115,6 +119,7 @@ export interface PackageItemSnapshot {
   skuCode: string; skuName?: string; qty: number; standardMin: number;
   yarnBomSnapshot: Array<{ yarnCode: string; consumedG: number }>;
   materialCostFen: Fen; craftFeeFen: Fen; yarnPoolAccrualFen: Fen; weaverShipShareFen: Fen;
+  customSpec?: { text: string; yarnCode?: string; customCraftBonusFen?: Fen };
   saleType: "made_to_order" | "ready_stock";
 }
 export type PackageAftersaleState = "pending_review" | "cancel_pickup_pending" | "in_transit_intercept" | "signed_return_pending" | "resolved";
@@ -123,11 +128,14 @@ export interface OrderPackageDoc {
   orderIds: string[]; externalOrderIds: string[]; buyerUserId?: string;
   buyerProvince: string; buyerCity: string; mergeKey?: string;
   itemsSnapshot: PackageItemSnapshot[]; totalMin: number; status: OrderPackageStatus;
+  preHoldStatus?: OrderPackageStatus; pendingRiskHoldReason?: string;
   assignedWeaverId?: string; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: string;
   attemptCount: number; lastManualResetAttempt?: number; reviewMode: "required" | "sampled" | "skip";
   bagQrCode?: string; dispatchableAt: number; promisedShipDeadlineAt?: number;
   doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number;
   aftersaleState?: PackageAftersaleState; aftersaleOrderIds?: string[]; aftersaleRequestedAt?: number;
+  confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
+  orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
   aftersaleReturnTrackingNo?: string; aftersaleInterceptFeeFen?: Fen; aftersaleNote?: string;
   syncedDoudianFlagColor?: "none" | "yellow" | "red" | "green";
   acceptedAt?: number; lastProgressAt?: number; stallPromptedAt?: number; dueAt?: number;
@@ -167,9 +175,11 @@ export interface ShipmentDoc {
   carrierCode?: string; trackingNo?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
   expectedPickupText?: string; dispatchEligibleAt?: number; preferJdUrgentRelay?: boolean;
   reshipRequestedAt?: number; reshipReason?: string; autoReshipCount?: number; excludedCarriers?: string[];
-  doudianFlagColor?: "none" | "yellow" | "red" | "green"; pickedUpAt?: number; labelVerifiedAt?: number;
+  doudianFlagColor?: "none" | "yellow" | "red" | "green"; pickupScheduledAt?: number; pickedUpAt?: number; labelVerifiedAt?: number;
   anomalyTypes?: string[]; shippingCostFen?: Fen; selfShipReimbFen?: Fen; insuredFeeFen?: Fen;
-  pickupRetryCount: number; pickupSchedulingLockAt?: number; reconciledBillKeys?: string[];
+  pickupRetryCount: number; pickupAmbiguousRetryCount?: number; pickupSchedulingLockAt?: number; reconciledBillKeys?: string[];
+  voidedTrackingNos?: string[]; reconciledWaybillNetFen?: number; reconciledBillAmountsByKey?: Record<string, number>;
+  shipFeeLedgerSeq?: number; shipFeeLedgerNetFen?: Fen;
   wxShippingUploadedAt?: number; wxShippingSyncStatus?: "pending" | "uploaded" | "skipped" | "failed";
   wxShippingLastError?: string; wxShippingRetryCount?: number;
   status: ShipmentStatus; version: number; updatedAt: number;
@@ -196,7 +206,7 @@ export interface TicketDoc {
   type: "order_issue" | "after_sale" | "yarn_issue" | "pattern_bug" | "other";
   relatedId?: string; content: string; photoFileIds: string[]; voiceFileId?: string;
   status: TicketStatus; reply?: string; handlerId?: string;
-  alertSeverity?: "warn" | "critical"; pushedAt?: number;
+  alertSeverity?: "warn" | "critical"; pushClaimedAt?: number; pushedAt?: number;
   version: number; createdAt: number; updatedAt: number;
 }
 export interface YarnCatalogDoc {
@@ -233,7 +243,7 @@ export interface LedgerAccountDoc {
 export interface LedgerLine { accountCode: LedgerAccountCode; subAccountId?: string; debitFen: Fen; creditFen: Fen }
 export interface LedgerEntryDoc {
   _id: string;
-  eventType: "mp_pay" | "pay_fee" | "pkg_accrue" | "yarn_out" | "yarn_refund" | "deposit_in" | "deposit_out" | "quality_refund" | "loss_comp" | "return_advance" | "return_resale_balance" | "courier_claim" | "payout" | "ship_fee" | "adjustment";
+  eventType: "mp_pay" | "pay_fee" | "pkg_accrue" | "yarn_accrue_ship" | "yarn_out" | "yarn_refund" | "deposit_in" | "deposit_out" | "quality_refund" | "loss_comp" | "return_advance" | "return_resale_balance" | "courier_claim" | "payout" | "ship_fee" | "adjustment";
   bizId: string; legalEntityId?: string; payeeId?: string; subAccountIds?: string[]; settlementBatchId?: string;
   lines: LedgerLine[]; memo: string; createdAt: number;
 }

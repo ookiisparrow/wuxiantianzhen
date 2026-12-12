@@ -264,9 +264,10 @@ test("[Wave7-8] Admin console chunks 600-row Jump 1/2/3/4 uploads into <=250 cal
     STATE.csvClosedRefundExternalIds = []; STATE.csvZeroRefund = false;
     const res12 = await commitCsvStep12();
     const commitCalls = calls.filter((c) => c.action === "admin.commitDouyinCsv");
-    assert.deepEqual(commitCalls.map((c) => c.payload.orderRows.length), [250, 250, 100]);
-    assert.deepEqual(commitCalls.map((c) => c.payload.confirmZeroRefundsToday), [false, true, true]);
-    assert.equal(commitCalls[2]!.payload.refundRows[0].externalOrderId, "6953000000000000550");
+    assert.deepEqual(commitCalls.map((c) => c.payload.orderRows.length), [0, 250, 250, 100]);
+    assert.deepEqual(commitCalls.map((c) => c.payload.confirmZeroRefundsToday), [false, true, true, false]);
+    assert.equal(commitCalls[0]!.payload.refundRows[0].externalOrderId, "6953000000000000550");
+    assert.equal(commitCalls[3]!.payload.refundRows[0].externalOrderId, "6953000000000000550");
     assert.equal(res12.committed.createdPackages, 600);
 
     STATE.csvLogRows = Array.from({ length: 600 }, (_, i) => ({ externalOrderId: `695300000000000${String(i + 1).padStart(4, "0")}`, trackingNo: `YT000${i}` }));

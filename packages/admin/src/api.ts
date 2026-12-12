@@ -45,6 +45,13 @@ export function createAdminApiClient(opts: AdminClientOptions) {
     previewDouyinCsv: (p: DouyinCsvParams) => invoke("admin.previewDouyinCsv", p),
     commitDouyinCsv: (p: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number; autoDispatchNow?: boolean }) =>
       invoke("admin.commitDouyinCsv", p),
+    holdPackage: (p: { packageId: string; reason?: string }) => invoke("admin.holdPackage", p),
+    releaseManualHold: (p: { packageId: string; reason?: string }) => invoke("admin.releaseManualHold", p),
+    setAlertWebhook: (p: { url?: string; enabled?: boolean; clear?: boolean }) =>
+      invoke("admin.setAlertWebhook", {
+        ...(p.clear ? { url: "" } : p.url !== undefined ? { url: p.url } : {}),
+        ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+      }),
     upsertReviewer: (p: ReviewerParams) => invoke("admin.upsertReviewer", p),
     listReviewers: () => invoke("admin.listReviewers"),
     funnelPassPortfolio: (p: { userId: string }) => invoke("admin.funnelPassPortfolio", p),

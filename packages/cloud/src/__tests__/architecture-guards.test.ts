@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -147,6 +147,39 @@ test("Doc guard: all local markdown links in agent-facing docs resolve to existi
         if (lineRange[0] < 1 || lineRange[1] > lineCount) {
           violations.push(`${relDoc}: out-of-range line anchor ${rawHref} (target has ${lineCount} lines)`);
         }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Architecture guard: single-source Doudian rules stay in sync across shared, admin browser JS, and workstation in-page JS", async () => {
+  const syncUrl = pathToFileURL(path.join(ROOT, "scripts/sync-shared-browser.mjs")).href;
+  const { syncSharedBrowser } = (await import(syncUrl)) as { syncSharedBrowser: (opts?: { checkOnly?: boolean }) => { ok: boolean } };
+  const syncRes = syncSharedBrowser({ checkOnly: true });
+  assert.equal(syncRes.ok, true);
+
+  const adminCsvSrc = fs.readFileSync(path.join(ROOT, "packages/admin/src/douyinCsvParse.js"), "utf8");
+  assert.ok(adminCsvSrc.includes("./sharedDoudianRules.js"), "douyinCsvParse.js must import single-source rules from ./sharedDoudianRules.js");
+  assert.equal(/\bconst\s+ORDER_RISK_TAG_RULES\b/.test(adminCsvSrc), false, "douyinCsvParse.js must not duplicate ORDER_RISK_TAG_RULES");
+  assert.equal(/\bconst\s+CARRIERS\s*=/.test(adminCsvSrc), false, "douyinCsvParse.js must not duplicate CARRIERS map");
+
+  const inPageSrc = fs.readFileSync(path.join(ROOT, "packages/workstation/src/ego/inPageSnippets.ts"), "utf8");
+  assert.ok(inPageSrc.includes("./sharedRulesSnippet.ts"), "inPageSnippets.ts must inject generated SHARED_DOUDIAN_RULES_JS");
+  assert.equal(/t\.includes\("中通"\)/.test(inPageSrc), false, "inPageSnippets.ts must delegate carrier normalization to matchKnownCarrierCode");
+});
+
+test("Architecture guard: cloud production code never discards transitionDoc or casPatchDoc results", () => {
+  const cloudFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const violations: string[] = [];
+  for (const f of cloudFiles) {
+    if (f.endsWith("transition.ts") || f.endsWith("orderLifecycle.ts")) continue;
+    const rel = path.relative(ROOT, f);
+    const lines = fs.readFileSync(f, "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i]!.trim();
+      if (/^await\s+(?:[\w.]+\.)?(?:transitionDoc|casPatchDoc)\b/.test(trimmed)) {
+        violations.push(`${rel}:${i + 1}: discarded return value of non-throwing CAS helper (${trimmed.slice(0, 90)}); use mustTransitionDoc/mustCasPatchDoc or check .moved/.updated`);
       }
     }
   }

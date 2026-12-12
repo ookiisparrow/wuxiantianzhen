@@ -27,6 +27,14 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
   const readbackMismatches: string[] = [];
   const details: StockSyncResult["details"] = [];
 
+  const targetCountByProductId = new Map<string, number>();
+  for (const t of targets) {
+    const cleanSku = t.skuCode.trim().toUpperCase();
+    const m = (t.productId ? byProdId.get(t.productId.trim()) : undefined) ?? bySku.get(cleanSku);
+    const pid = (t.productId ?? m?.productId ?? "").trim();
+    if (pid) targetCountByProductId.set(pid, (targetCountByProductId.get(pid) ?? 0) + 1);
+  }
+
   for (const target of targets) {
     if (opts.shouldAbort?.()) break;
     const cleanTargetSku = target.skuCode.trim().toUpperCase();
@@ -37,14 +45,28 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
       continue;
     }
 
-    const currentStock = target.currentShelfStock ?? matchedSkuItem?.stockNum ?? matched!.stockNum;
     const productId = target.productId ?? matched?.productId;
+    const targetsSharingProductId = productId ? (targetCountByProductId.get(productId.trim()) ?? 0) : 0;
     const baseDetail = { skuCode: target.skuCode, ...(productId ? { productId } : {}), targetStock: target.targetStock };
-    const need = evaluateStockSyncNeed(currentStock, target.targetStock, target.allowAutoIncrease !== false, minInc);
-    if (!need.shouldUpdate) {
-      skippedAligned++;
-      details.push({ ...baseDetail, previousStock: currentStock, action: "skipped_aligned", message: need.skipMessage });
+    const isUnknownMultiSkuShelfStock =
+      target.currentShelfStock === undefined &&
+      !matchedSkuItem &&
+      ((matched?.skus?.length ?? 0) > 1 || targetsSharingProductId > 1 || matched?.skuCode?.trim().toUpperCase() !== cleanTargetSku);
+    if (isUnknownMultiSkuShelfStock && target.allowAutoIncrease === false) {
+      const msg = `多规格商品 ${productId ?? target.skuCode} 缺少单规格在架库存且禁止自动补库（allowAutoIncrease=false），拒绝按整品总库存盲改`;
+      readbackMismatches.push(`${target.skuCode}: ${msg}`);
+      details.push({ ...baseDetail, action: "mismatch", message: msg });
       continue;
+    }
+
+    const currentStock = target.currentShelfStock ?? matchedSkuItem?.stockNum ?? matched!.stockNum;
+    if (!isUnknownMultiSkuShelfStock) {
+      const need = evaluateStockSyncNeed(currentStock, target.targetStock, target.allowAutoIncrease !== false, minInc);
+      if (!need.shouldUpdate) {
+        skippedAligned++;
+        details.push({ ...baseDetail, previousStock: currentStock, action: "skipped_aligned", message: need.skipMessage });
+        continue;
+      }
     }
 
     if (attempted > 0 && interSkuDelayMs > 0) {

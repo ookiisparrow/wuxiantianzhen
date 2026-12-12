@@ -3,7 +3,7 @@ import {
   type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
 } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
-import { ledgerKeyAccrue, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
+import { ledgerKeyAccrue, ledgerKeyAccrueYarn, ledgerKeyDepositIn, ledgerKeyDepositOut, ledgerKeyShipFee, ledgerKeyYarnOut, weaverAccountId } from "./ids.ts";
 
 const VALID_LEDGER_ACCOUNT_CODES: ReadonlySet<string> = new Set(Object.values(LEDGER_ACCOUNT_CODES));
 type DepositCashAccount = typeof LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH | typeof LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH;
@@ -133,21 +133,121 @@ export function postLedgerPair(db: DbAdapter, p: PostLedgerPairParams): Promise<
     memo: p.memo, createdAt: p.createdAt ?? Date.now(),
   }, p.options);
 }
+export async function syncShipFeeLedgerTx(
+  tx: DbAdapter,
+  p: {
+    packageId: string;
+    legalEntityId?: string;
+    shipFeeLedgerSeq?: number;
+    shipFeeLedgerNetFen?: number;
+    targetFen: number;
+    creditAccount: LedgerLine["accountCode"];
+    memoBase: string;
+    nowUtcMs: number;
+    legacyEntries?: readonly LedgerEntryDoc[];
+  },
+): Promise<{ nextSeq: number; nextNetFen: Fen; posted: boolean }> {
+  const target = Math.max(0, Math.round(p.targetFen));
+  let curSeq = typeof p.shipFeeLedgerSeq === "number" && Number.isSafeInteger(p.shipFeeLedgerSeq) && p.shipFeeLedgerSeq >= 0 ? p.shipFeeLedgerSeq : 0;
+  let currentNet: number;
+  if (typeof p.shipFeeLedgerNetFen === "number" && Number.isSafeInteger(p.shipFeeLedgerNetFen)) {
+    currentNet = p.shipFeeLedgerNetFen;
+  } else if (p.legacyEntries && p.legacyEntries.length > 0) {
+    const waybillEntries = p.legacyEntries.filter(
+      (e) => e._id.startsWith("ship_fee:") || e._id.startsWith("ship_fee_adj:"),
+    );
+    currentNet = waybillEntries.reduce((sum, e) => {
+      for (const l of e.lines) {
+        if (l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM) {
+          sum += (l.debitFen as number) - (l.creditFen as number);
+        }
+      }
+      return sum;
+    }, 0);
+    if (curSeq === 0) curSeq = waybillEntries.length;
+  } else {
+    const baseEntry = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyShipFee(p.packageId));
+    if (baseEntry) {
+      currentNet = baseEntry.lines.reduce(
+        (sum, l) => (l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM ? sum + (l.debitFen as number) - (l.creditFen as number) : sum),
+        0,
+      );
+      if (curSeq === 0) curSeq = 1;
+    } else {
+      currentNet = 0;
+    }
+  }
+  const delta = target - currentNet;
+  if (delta === 0) return { nextSeq: curSeq, nextNetFen: asNonNegativeFen(currentNet), posted: false };
+
+  const baseKey = ledgerKeyShipFee(p.packageId);
+  const useBaseKey = curSeq === 0 && currentNet === 0 && delta > 0 && !(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, baseKey));
+  let nextSeq = useBaseKey ? 1 : curSeq + 1;
+  let entryId = baseKey;
+  if (!useBaseKey) {
+    const simpleAdjId = `ship_fee_adj:${p.packageId}:${target}`;
+    if (!(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, simpleAdjId))) {
+      entryId = simpleAdjId;
+    } else {
+      entryId = `ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`;
+      while (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, entryId)) {
+        nextSeq++;
+        entryId = `ship_fee_adj:${p.packageId}:seq${nextSeq}:${target}`;
+      }
+    }
+  }
+  const res = await postLedgerPair(tx, {
+    _id: entryId,
+    eventType: "ship_fee",
+    bizId: p.packageId,
+    legalEntityId: p.legalEntityId,
+    debitAccount: delta > 0 ? LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM : p.creditAccount,
+    creditAccount: delta > 0 ? p.creditAccount : LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM,
+    amountFen: asPositiveFen(Math.abs(delta)),
+    memo: useBaseKey ? `${p.memoBase}（${p.packageId}）` : `${p.memoBase}调账（${p.packageId}，调整至 ${target} 分）`,
+    createdAt: p.nowUtcMs,
+    options: true,
+  });
+  return { nextSeq, nextNetFen: asNonNegativeFen(target), posted: res.posted };
+}
+export async function accrueYarnOnShippedTx(tx: DbAdapter, params: {
+  packageId: string; weaverId: string; legalEntityId?: string; yarnPoolAccrualFen: Fen; nowUtcMs?: number;
+}): Promise<{ posted: boolean; alreadyExists: boolean }> {
+  const yarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
+  if (yarnAccrual <= 0) return { posted: false, alreadyExists: false };
+  return postLedgerPair(tx, {
+    _id: ledgerKeyAccrueYarn(params.packageId),
+    eventType: "yarn_accrue_ship",
+    bizId: params.packageId,
+    legalEntityId: params.legalEntityId,
+    payeeId: params.weaverId,
+    debitAccount: LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST,
+    creditAccount: LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL,
+    creditSubAccountId: params.weaverId,
+    amountFen: asPositiveFen(yarnAccrual),
+    memo: `订单包 ${params.packageId} 发货即刻计提独立线材池额度`,
+    createdAt: params.nowUtcMs ?? Date.now(),
+  });
+}
 export async function accrueSettledPackage(db: DbAdapter, params: {
   packageId: string; weaverId: string; legalEntityId?: string; craftFeeFen: Fen; weaverShipShareFen?: Fen;
   yarnPoolAccrualFen: Fen; selfShipReimbFen?: Fen; nowUtcMs?: number;
 }): Promise<{ posted: boolean; alreadyExists: boolean }> {
   const craftFee = asPositiveFen(params.craftFeeFen), yarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen), selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
+  const yarnAlreadyAccrued = yarnAccrual > 0 && Boolean(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
   const lines: LedgerLine[] = [
     mkLine(LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, craftFee, ZERO_FEN),
     ...(selfShipReimb > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, selfShipReimb, ZERO_FEN)] : []),
     mkLine(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, ZERO_FEN, addFen(craftFee, selfShipReimb), params.weaverId),
-    ...(yarnAccrual > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrual, ZERO_FEN), mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, yarnAccrual, params.weaverId)] : []),
+    ...(yarnAccrual > 0 && !yarnAlreadyAccrued ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrual, ZERO_FEN), mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, yarnAccrual, params.weaverId)] : []),
   ];
   return postLedgerEntry(db, {
     _id: ledgerKeyAccrue(params.packageId), eventType: "pkg_accrue", bizId: params.packageId,
     ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), payeeId: params.weaverId, lines,
-    memo: `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`, createdAt: params.nowUtcMs ?? Date.now(),
+    memo: yarnAlreadyAccrued
+      ? `订单包 ${params.packageId} 满7天全额计提净到手纯工价（线材池已于发货时计提）`
+      : `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
+    createdAt: params.nowUtcMs ?? Date.now(),
   });
 }
 export async function debitYarnPoolAtomic(db: DbAdapter, params: {

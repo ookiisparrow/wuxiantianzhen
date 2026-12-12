@@ -10,7 +10,7 @@ import { runBounded } from "../kit/concurrency.ts";
 import { readConfigValue, readPositiveIntConfig } from "../kit/config.ts";
 import { decryptBankCard, encryptBankCard, maskBankCard } from "../kit/crypto.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
-import { matchesLegalEntityScope } from "../kit/doudian.ts";
+import { matchesLegalEntityScope, revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { ledgerKeyAccrue, ledgerKeyLossComp, ledgerKeyPayout, ledgerKeyYarnRefund, recruitFunnelId, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry, postLedgerPair } from "../kit/ledger.ts";
 import { escapeCsvCell, pushToMapList, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
@@ -317,16 +317,21 @@ export async function bindWeaverBankCard(
   if (FAKE_REAL_NAMES.has(realName)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写真实银行开户姓名");
   if (bankName.length < 2 || bankName.length > 40 || /[\r\n\t]/.test(bankName)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "开户行名称须为 2-40 个有效字符");
   const { encrypted, last4 } = encryptBankCard(params.bankCardNo, params.bankCryptoSecret);
+  let trippedDirty = false;
   const upd = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => {
     const isApprovedLive = u.funnelStage === "approved" && u.pool === "live";
     const nextAlias = isApprovedLive && u.weaverNo ? formatDoudianAddressAlias({ shopId: u.doudianShopId ?? "D1", weaverNo: u.weaverNo, realName, fallbackCarrierTag: u.fallbackCarrierTag }) : u.doudianAddressAlias;
     const shouldTripDirty = isApprovedLive && u.doudianAddrSyncState === "synced" && (Boolean(u.realName && u.realName !== realName) || Boolean(u.doudianAddressAlias && nextAlias && u.doudianAddressAlias !== nextAlias));
+    trippedDirty = shouldTripDirty;
     return {
       ...u, realName, bankName, bankCardLast4: last4, bankCardEncrypted: encrypted, verifyLevel: u.verifyLevel === "full" ? "full" : "payee",
       ...(nextAlias !== undefined ? { doudianAddressAlias: nextAlias } : {}), ...(shouldTripDirty ? { doudianAddrSyncState: "dirty_addr_changed" as const } : {}), updatedAt: now,
     };
   });
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到织女账号");
+  if (trippedDirty) {
+    await revertPendingOffersAndAlertDirtyAddress(db, params.weaverId, "实名或收款姓名变更导致抖店发件别名变动", now);
+  }
   return { weaverId: upd.doc._id, realName, bankName, bankCardLast4: last4, bankCardMasked: maskBankCard(last4), verifyLevel: upd.doc.verifyLevel };
 }
 function getPackageAccruedPayableFen(pkg: OrderPackageDoc, weaverId: string, ledgerMap: ReadonlyMap<string, LedgerEntryDoc>): Fen {

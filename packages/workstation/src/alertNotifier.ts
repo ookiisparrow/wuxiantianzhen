@@ -25,7 +25,7 @@ export interface WorkstationAlertDeliveryResult {
 
 async function readResponseTextCapped(res: Response, maxBytes = 16_384): Promise<string> {
   if (!res.body || typeof res.body.getReader !== "function") {
-    return (await res.text().catch(() => "")).slice(0, maxBytes);
+    return (await res.text()).slice(0, maxBytes);
   }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -39,8 +39,6 @@ async function readResponseTextCapped(res: Response, maxBytes = 16_384): Promise
       chunks.push(value.byteLength > remain ? value.subarray(0, remain) : value);
       total += Math.min(value.byteLength, remain);
     }
-  } catch {
-    return Buffer.concat(chunks).toString("utf8");
   } finally {
     await reader.cancel().catch(() => {});
   }
@@ -81,6 +79,22 @@ export class WorkstationAlertNotifier {
     this.nowFn = opts.nowFn ?? Date.now;
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.isSimOnly = opts.isSimOnly ?? (() => process.env.WXTZ_SIM_ONLY === "1");
+  }
+
+  clearCooldown(kind?: string): void {
+    const clean = typeof kind === "string" ? kind.trim() : "";
+    if (!clean) {
+      this.lastSentAtByKind.clear();
+      return;
+    }
+    this.lastSentAtByKind.delete(clean);
+    const colonPrefix = `${clean}:`;
+    const underscorePrefix = `${clean}_`;
+    for (const key of [...this.lastSentAtByKind.keys()]) {
+      if (key.startsWith(colonPrefix) || key.startsWith(underscorePrefix)) {
+        this.lastSentAtByKind.delete(key);
+      }
+    }
   }
 
   async send(opts: WorkstationAlertSendInput): Promise<WorkstationAlertDeliveryResult> {
@@ -127,36 +141,34 @@ export class WorkstationAlertNotifier {
     }
 
     try {
-      const res = await this.fetchImpl(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: JSON.stringify(req.body),
-        signal: AbortSignal.timeout(6_000),
-      });
-      const rawText = await readResponseTextCapped(res);
-      const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
-      if (parsed.ok) {
-        if (!opts.bypassCooldown) {
-          this.lastSentAtByKind.set(opts.kind, now);
+      let lastRes: WorkstationAlertDeliveryResult | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+        try {
+          const res = await this.fetchImpl(req.url, {
+            method: req.method,
+            headers: req.headers,
+            body: JSON.stringify(req.body),
+            signal: AbortSignal.timeout(6_000),
+          });
+          const rawText = await readResponseTextCapped(res);
+          const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
+          if (parsed.ok) {
+            if (!opts.bypassCooldown) {
+              this.lastSentAtByKind.set(opts.kind, now);
+            }
+            return { sent: true, provider: req.provider, status: res.status };
+          }
+          const reason = redactSensitiveText(
+            parsed.reason || `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`,
+          );
+          lastRes = { sent: false, provider: req.provider, status: res.status, reason, error: reason };
+          if (res.status < 500 && res.status !== 429) return lastRes;
+        } catch (err) {
+          lastRes = { sent: false, provider: req.provider, error: redactSensitiveText(errMsg(err)) };
         }
-        return { sent: true, provider: req.provider, status: res.status };
       }
-      const reason = redactSensitiveText(
-        parsed.reason || `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`,
-      );
-      return {
-        sent: false,
-        provider: req.provider,
-        status: res.status,
-        reason,
-        error: reason,
-      };
-    } catch (err) {
-      return {
-        sent: false,
-        provider: req.provider,
-        error: redactSensitiveText(errMsg(err)),
-      };
+      return lastRes ?? { sent: false, provider: req.provider, error: "Webhook 推送失败" };
     } finally {
       if (!opts.bypassCooldown) {
         this.inFlightKinds.delete(opts.kind);

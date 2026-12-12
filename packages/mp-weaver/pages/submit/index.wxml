@@ -161,9 +161,18 @@
       <input class="big-input input-sm" value="{{selfDropoffTrackingNo}}" data-field="selfDropoffTrackingNo" bindinput="onFieldInput" placeholder="例如 788901234561" />
     </view>
     <view wx:else class="v10-link-btn full brand" data-flag="manualTrackingOpen" data-val="true" bindtap="onToggleFlag"><text>条码扫不出？手动输入快递单号</text></view>
+    <view class="mb-16">
+      <text class="field-label">选快递公司</text>
+      <view class="carrier-grid">
+        <view wx:for="{{carrierOptions}}" wx:key="code" class="carrier-chip {{selfDropoffCarrierCode === item.code ? 'on' : ''}}" data-code="{{item.code}}" bindtap="onSelectCarrier">
+          <image wx:if="{{selfDropoffCarrierCode === item.code}}" class="ico-24" src="/assets/icons/check-white.png" mode="aspectFit" />
+          <text>{{item.label}}</text>
+        </view>
+      </view>
+    </view>
     <view class="inline-err" wx:if="{{inlineError}}">{{inlineError}}</view>
     <view class="col-stack gap-8 mt-auto shrink-0">
-      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 && !aftersaleFrozen ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在提交...' : '提交单号')}}</button>
+      <button class="v10-cta {{selfDropoffTrackingNo.length >= 6 && selfDropoffCarrierCode && !aftersaleFrozen ? '' : 'muted-cta'}}" data-way="self" bindtap="onConfirmShip" disabled="{{submitting || aftersaleFrozen}}">{{aftersaleFrozen ? '售后冻结中' : (submitting ? '正在提交...' : '提交单号')}}</button>
     </view>
   </block>
   <block wx:elif="{{step === 'douyin_wait'}}">
@@ -216,17 +225,26 @@
       <text class="v10-h1">{{status === 'manual_hold' ? '已转人工安排取件' : (shipWay === 'self' ? '快递单号已提交' : '已预约上门取件')}}</text>
       <view class="calm-card">
         <view class="kv-list">
+          <view class="kv-row" wx:if="{{bagShortDisplay && bagShortDisplay !== '待贴号'}}"><text class="kv-key">袋子编号</text><text class="kv-val tnum c-brand fw-600">{{bagShortDisplay}}</text></view>
           <view class="kv-row" wx:if="{{status === 'manual_hold'}}"><text class="kv-key">取件安排</text><text class="kv-val">客服会尽快联系你安排取件，请保持电话畅通</text></view>
-          <view class="kv-row" wx:else><text class="kv-key">{{shipWay === 'self' ? '快递单号' : '上门时间'}}</text><text class="kv-val">{{shipWay === 'self' ? (selfDropoffTrackingNo || '已登记') : pickupWindow}}</text></view>
+          <view class="kv-row" wx:else><text class="kv-key">{{shipWay === 'self' ? '快递单号' : '上门时间'}}</text><text class="kv-val">{{shipWay === 'self' ? (selfDropoffTrackingNo || '已登记') : (expectedPickupText || pickupWindow)}}</text></view>
+          <view class="kv-row" wx:if="{{shipWay !== 'self' && pickupCode}}"><text class="kv-key">取件码</text><text class="kv-val tnum c-brand fw-600">{{pickupCode}}</text></view>
+          <view class="kv-row" wx:if="{{shipWay !== 'self' && trackingLast4}}"><text class="kv-key">快递单号</text><text class="kv-val tnum">后 4 位 {{trackingLast4}}</text></view>
+          <view class="kv-row courier-call-row" wx:if="{{shipWay !== 'self' && courierPhone}}" bindtap="onCallCourier">
+            <text class="kv-key">快递员</text>
+            <view class="row-between flex-1-w"><text class="kv-val tnum">{{courierName ? (courierName + ' ' + courierPhone) : courierPhone}}</text><text class="brand-act">打电话 ›</text></view>
+          </view>
           <view class="kv-row"><text class="kv-key">下一单</text><text class="kv-val">{{nextOrderTitle ? '「' + nextOrderTitle + '」已解锁，现在可钩' : '当前无排队订单，可去接新单'}}</text></view>
         </view>
       </view>
     </view>
     <view class="col-stack gap-16 shrink-0">
-      <button class="v10-cta" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
+      <button wx:if="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && boundTrackingNo && !labelVerified}}" class="v10-cta" data-kind="douyin" bindtap="onScan" disabled="{{submitting}}">{{submitting ? '正在核对...' : '扫一扫快递面单核对'}}</button>
+      <button class="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && boundTrackingNo && !labelVerified ? 'v10-ghost' : 'v10-cta'}}" bindtap="onFinishToWork">{{nextOrderTitle ? '立刻去钩下一单' : '回到「干活」页'}}</button>
       <view class="row-between">
         <view class="v10-link-btn brand" bindtap="onReopenPickup">修改寄件信息</view>
-        <view class="v10-link-btn" bindtap="onOpenCourierHelp">快递没来？找客服</view>
+        <view wx:if="{{shipWay !== 'self' && status === 'ready_to_ship' && shipmentStatus === 'pickup_scheduled' && !reshipRequested}}" class="v10-link-btn brand" bindtap="onReportCourierNoShow">快递没来，换一家</view>
+        <view wx:else class="v10-link-btn" bindtap="onOpenCourierHelp">{{reshipRequested ? '换快递中 · 找客服' : '快递没来？找客服'}}</view>
       </view>
     </view>
   </block>

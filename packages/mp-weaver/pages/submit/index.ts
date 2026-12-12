@@ -18,6 +18,42 @@ const SCAN_CFG: Record<string, { field: string; fallback: string; autoDouyin?: b
   waybill: { field: "selfDropoffTrackingNo", fallback: "manualTrackingOpen" },
 };
 
+const CARRIER_OPTIONS: ReadonlyArray<{ code: string; label: string }> = [
+  { code: "zhongtong", label: "中通" },
+  { code: "yuantong", label: "圆通" },
+  { code: "yunda", label: "韵达" },
+  { code: "shentong", label: "申通" },
+  { code: "jtexpress", label: "极兔" },
+  { code: "shunfeng", label: "顺丰" },
+  { code: "ems", label: "邮政" },
+  { code: "jd", label: "京东" },
+];
+
+function inferCarrierCodeFromTracking(rawTrackingNo: string): string {
+  const clean = String(rawTrackingNo || "").trim().toUpperCase();
+  if (!clean) return "";
+  if (/^SF\d{10,15}$/.test(clean)) return "shunfeng";
+  if (/^JD(?:VA|V|X)?[A-Z0-9]{9,16}$/.test(clean)) return "jd";
+  if (/^YT\d{11,15}$/.test(clean)) return "yuantong";
+  if (/^JT\d{11,15}$/.test(clean)) return "jtexpress";
+  if (/^(?:E[A-Z]\d{9}CN|9[6789]\d{11})$/.test(clean)) return "ems";
+  if (/^77\d{11,13}$/.test(clean)) return "shentong";
+  if (/^(?:75|78)\d{10,12}$/.test(clean)) return "zhongtong";
+  if (/^(?:31|43|46)\d{11,13}$/.test(clean)) return "yunda";
+  return "";
+}
+
+function computeDynamicPickupWindows(nowMs = Date.now()): { windowOptions: string[]; defaultWindow: string } {
+  const cst = new Date(nowMs + 8 * 3600_000);
+  const mins = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+  const options: string[] = [];
+  if (mins < 9 * 60 + 30) options.push("今天 10:00-12:00");
+  if (mins < 13 * 60 + 30) options.push("今天 14:00-16:00");
+  if (mins < 15 * 60 + 30) options.push("今天 16:00-18:00");
+  options.push("明天 09:00-11:00", "明天 14:00-16:00");
+  return { windowOptions: options, defaultWindow: options[0]! };
+}
+
 createWeaverPage({
   _initialized: false,
   data: {
@@ -25,13 +61,14 @@ createWeaverPage({
     status: "making", reviewMode: "required", step: "front" as SubmitStep, photoState: "waiting" as "waiting" | "approved" | "rejected",
     subscribed: false, usePaperFallback: false, showManualBag: false, bagRefillRequested: false, manualTrackingOpen: false,
     showManualDouyinTrack: false, codeCopied: false, weaverShortCode: "", packageTitle: "手工挂件", bagShortDisplay: "待贴号",
-    boundTrackingNo: "", trackingLast4: "", expectedPickupText: "", douyinSealEtaText: "", courierName: "", courierPhone: "",
+    boundTrackingNo: "", trackingLast4: "", shipmentStatus: "", pickupCode: "", expectedPickupText: "", douyinSealEtaText: "", courierName: "", courierPhone: "",
     reshipRequested: false, labelVerified: false, douyinScanInput: "", pickupAddrText: "请先选择取件地址",
     destArea: "以快递面单为准", nextOrderTitle: "", frontOnScaleCard: "", sidePlumpness: "", frontImageHash: "", sideImageHash: "",
-    bagStickerCode: "", sealedPhotoFileId: "", pickupWindow: "今天 14:00-16:00", shippingMode: "auto_pickup" as "auto_pickup" | "self_dropoff",
-    shipWay: "pickup" as "pickup" | "self", selfDropoffTrackingNo: "", aftersaleFrozen: false, aftersaleNoticeText: "",
+    bagStickerCode: "", sealedPhotoFileId: "", pickupWindow: "明天 09:00-11:00", shippingMode: "auto_pickup" as "auto_pickup" | "self_dropoff",
+    shipWay: "pickup" as "pickup" | "self", selfDropoffTrackingNo: "", selfDropoffCarrierCode: "", carrierOptions: CARRIER_OPTIONS,
+    aftersaleFrozen: false, aftersaleNoticeText: "",
     hasRejectHint: false, rejectHeadline: "需要调整后重拍", rejectPartTagsText: "", rejectReasonText: "请按合格示例调整后重拍照片。",
-    inlineError: "", windowOptions: ["今天 14:00-16:00", "明天 09:00-11:00", "明天 14:00-16:00"],
+    inlineError: "", windowOptions: ["明天 09:00-11:00", "明天 14:00-16:00"],
   },
 
   onLoad(query: Record<string, string>) {
@@ -42,11 +79,13 @@ createWeaverPage({
     const step: SubmitStep = reqStep && STEP_TITLES[reqStep] ? reqStep
       : status === "awaiting_seal" ? "seal" : status === "photo_review" ? "photo_wait"
       : status === "ready_to_ship" ? (channel === "douyin_online" ? "douyin_wait" : "done") : "front";
+    const winState = computeDynamicPickupWindows();
     this.setData({
       isLocalDev, packageId: safeDecodeQueryParam(query?.packageId), channel, status,
       reviewMode: safeDecodeQueryParam(query?.reviewMode) || "required", step,
       weaverShortCode: isLocalDev ? "609205" : "", pickupAddrText: isLocalDev ? "浙江省嘉兴市南湖区南湖大道 188 号" : "请先选择取件地址",
       destArea: isLocalDev ? "江苏省苏州市" : "以快递面单为准", douyinSealEtaText: computeLocalDouyinPickupEtaText(), inlineError: "",
+      windowOptions: winState.windowOptions, pickupWindow: winState.defaultWindow,
     });
     this.syncTitle(step);
     this.hydrateContext({ useCache: true });
@@ -54,7 +93,13 @@ createWeaverPage({
 
   onShow() {
     if (!this._initialized) return;
-    this.setData({ douyinSealEtaText: computeLocalDouyinPickupEtaText() });
+    const winState = computeDynamicPickupWindows();
+    const keepWindow = winState.windowOptions.includes(this.data.pickupWindow) ? this.data.pickupWindow : winState.defaultWindow;
+    this.setData({
+      douyinSealEtaText: computeLocalDouyinPickupEtaText(),
+      windowOptions: winState.windowOptions,
+      pickupWindow: keepWindow,
+    });
     this.hydrateContext({ useCache: true });
   },
 
@@ -72,7 +117,7 @@ createWeaverPage({
       const nextMaking = pkgs.find((p) => p._id !== this.data.packageId && p.status === "making");
       const rawNo = String(user?.weaverNo || "").trim(), digits = rawNo.replace(/\D+/g, "");
       const weaverShortCode = /^[A-Z]{2}\d{5}$/i.test(rawNo) ? rawNo.toUpperCase() : digits ? digits.padStart(6, "6").slice(-6) : this.data.weaverShortCode;
-      const channel: "mp_wechat" | "douyin_online" = fmt?.channel === "douyin_online" ? "douyin_online" : this.data.channel;
+      const channel: "mp_wechat" | "douyin_online" = fmt ? fmt.channel : this.data.channel;
       const bagCode = fmt?.bagQrCode || String(this.data.bagStickerCode || "").trim();
       const firstTag = fmt?.rejectTagsText ? fmt.rejectTagsText.split("、")[0] : "";
       const aftersaleState = fmt?.aftersaleState || "";
@@ -80,7 +125,8 @@ createWeaverPage({
       const aftersaleNoticeText = fmt?.earlyRefundPending ? "这单买家刚退单了，请先回到「干活」页选择处理方式"
         : aftersaleState === "pending_review" ? "买家已申请售后，暂不可封好寄出，请等客服通知"
         : aftersaleFrozen ? "买家已申请售后处理，暂不可继续操作寄出" : "";
-      const resolvedTracking = fmt?.boundTrackingNo || String(this.data.boundTrackingNo || "").trim();
+      const resolvedTracking = curPkg ? (fmt?.boundTrackingNo || "") : String(this.data.boundTrackingNo || "").trim();
+      const pickupCode = curPkg ? String(curPkg.shipmentPreview?.pickupCode || "").trim() : this.data.pickupCode;
       const patch: Record<string, any> = {
         channel, shippingMode: user?.shippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup", weaverShortCode,
         packageTitle: fmt?.title || this.data.packageTitle, bagShortDisplay: shortBagTail(bagCode),
@@ -93,18 +139,30 @@ createWeaverPage({
         rejectReasonText: fmt?.rejectReasonText || (fmt?.rejectTagsText ? `请重点调整：${fmt.rejectTagsText}，调整后重拍上传。` : this.data.rejectReasonText),
         douyinSealEtaText: computeLocalDouyinPickupEtaText(),
         ...(bagCode && !this.data.bagStickerCode ? { bagStickerCode: bagCode } : {}),
-        ...(resolvedTracking ? { boundTrackingNo: resolvedTracking, trackingLast4: resolvedTracking.length >= 4 ? resolvedTracking.slice(-4) : resolvedTracking } : {}),
-        ...(curPkg?.shipmentPreview?.expectedPickupText ? { expectedPickupText: curPkg.shipmentPreview.expectedPickupText } : {}),
-        ...(fmt?.courierName ? { courierName: fmt.courierName } : {}),
-        ...(fmt?.courierPhone ? { courierPhone: fmt.courierPhone } : {}),
-        ...(fmt?.reshipRequested ? { reshipRequested: true } : {}),
-        ...(fmt?.labelVerified ? { labelVerified: true } : {}),
-        ...(fmt?.status ? { status: fmt.status } : {}),
-        ...(fmt?.reviewMode ? { reviewMode: fmt.reviewMode } : {}),
+        ...(curPkg
+          ? {
+              shipmentStatus: fmt?.shipmentStatus || "",
+              boundTrackingNo: resolvedTracking,
+              trackingLast4: resolvedTracking.length >= 4 ? resolvedTracking.slice(-4) : resolvedTracking,
+              pickupCode,
+              expectedPickupText: String(curPkg.shipmentPreview?.expectedPickupText || "").trim(),
+              courierName: fmt?.courierName || "",
+              courierPhone: fmt?.courierPhone || "",
+              reshipRequested: Boolean(fmt?.reshipRequested),
+              labelVerified: Boolean(fmt?.labelVerified),
+              status: fmt?.status || this.data.status,
+              reviewMode: fmt?.reviewMode || this.data.reviewMode,
+            }
+          : {}),
       };
       if (this.data.step === "photo_wait") {
-        if (curPkg?.status === "awaiting_seal") patch.photoState = "approved";
-        else if (curPkg?.status === "making") patch.photoState = "rejected";
+        if (!curPkg) {
+          patch.inlineError = "该订单状态已变更或已取消，请返回「干活」页查看最新状态。";
+        } else if (curPkg.status === "awaiting_seal") {
+          patch.photoState = "approved";
+        } else if (curPkg.status === "making") {
+          patch.photoState = "rejected";
+        }
       }
       if (channel === "douyin_online" && curPkg?.status === "ready_to_ship" && ["front", "done", "pickup"].includes(this.data.step)) return this.setStep("douyin_wait", patch);
       if (this.data.step === "front" && !this.data.frontOnScaleCard && !this.data.sidePlumpness) {
@@ -123,7 +181,18 @@ createWeaverPage({
   },
   onFieldInput(e: WxEvent<{ value?: string }>) {
     const field = String(e?.currentTarget?.dataset?.field || "");
-    if (INPUT_FIELDS.has(field)) this.setData({ [field]: String(e?.detail?.value || "").trim(), inlineError: "" });
+    if (!INPUT_FIELDS.has(field)) return;
+    const val = String(e?.detail?.value || "").trim();
+    const inferred = field === "selfDropoffTrackingNo" ? inferCarrierCodeFromTracking(val) : "";
+    this.setData({
+      [field]: val,
+      ...(inferred ? { selfDropoffCarrierCode: inferred } : {}),
+      inlineError: "",
+    });
+  },
+  onSelectCarrier(e: WxEvent) {
+    const code = String(e?.currentTarget?.dataset?.code || "").trim();
+    if (code) this.setData({ selfDropoffCarrierCode: code, inlineError: "" });
   },
   onGoStep(e: WxEvent) { const step = String(e?.currentTarget?.dataset?.step || "") as SubmitStep; if (STEP_TITLES[step]) this.setStep(step); },
 
@@ -158,8 +227,7 @@ createWeaverPage({
     this.setStep("seal");
   },
   onRetakeSide() {
-    if (!this.data.frontOnScaleCard) this.setStep("front", { frontOnScaleCard: "", sidePlumpness: "" });
-    else this.setStep("side", { sidePlumpness: "" });
+    this.setStep("front", { frontOnScaleCard: "", sidePlumpness: "", frontImageHash: "", sideImageHash: "" });
   },
   async onSubscribeRemind() {
     if ((await accumulateWeaverSubscribeQuota({ force: true })) && !this._unloaded) {
@@ -179,7 +247,12 @@ createWeaverPage({
     scanCodeWithFallback(this, {
       onResult: (code) => {
         if (cfg.autoDouyin && !code) return;
-        this.setData({ [cfg.field]: code, inlineError: "" });
+        const inferred = cfg.field === "selfDropoffTrackingNo" ? inferCarrierCodeFromTracking(code) : "";
+        this.setData({
+          [cfg.field]: code,
+          ...(inferred ? { selfDropoffCarrierCode: inferred } : {}),
+          inlineError: "",
+        });
         if (cfg.autoDouyin) void this.submitDouyinTrackingNo(code);
       },
       onUnsupported: () => this.setData({ [cfg.fallback]: true }),
@@ -203,14 +276,39 @@ createWeaverPage({
     const trackingNo = String(rawTrackingNo || "").trim();
     if (trackingNo.length < 6) return this.setData({ inlineError: "请输入完整的快递单号（至少 6 位）。" });
     await runBusy(this, async () => {
-      const res = await callWeaverCloud<{ shipment?: { trackingNo?: string } }>("weaver.reportTrackingNo", { packageId: this.data.packageId, trackingNo });
-      if (this._unloaded) return;
-      const resolved = res?.shipment?.trackingNo || trackingNo;
-      this.setData({
-        boundTrackingNo: resolved, trackingLast4: resolved.length >= 4 ? resolved.slice(-4) : resolved,
-        douyinScanInput: resolved, labelVerified: true, showManualDouyinTrack: false, inlineError: "",
-      });
-      wx?.showToast?.({ title: "面单核对一致", icon: "success" });
+      try {
+        const res = await callWeaverCloud<{ shipment?: { trackingNo?: string } }>("weaver.reportTrackingNo", { packageId: this.data.packageId, trackingNo }, { silent: true });
+        if (this._unloaded) return;
+        const resolved = res?.shipment?.trackingNo || trackingNo;
+        this.setData({
+          boundTrackingNo: resolved, trackingLast4: resolved.length >= 4 ? resolved.slice(-4) : resolved,
+          douyinScanInput: resolved, labelVerified: true, showManualDouyinTrack: false, inlineError: "",
+        });
+        wx?.showToast?.({ title: "面单核对一致", icon: "success" });
+      } catch (err: any) {
+        const msg = String(err?.message || "");
+        const code = String(err?.code || "");
+        if (code === "INVALID_STATE_TRANSITION" || /售后|退单|冻结|撤回/.test(msg)) {
+          const notice = msg || "这笔订单已触发售后冻结，请勿贴单寄出，等待客服通知。";
+          this.setData({ inlineError: notice, aftersaleFrozen: true, aftersaleNoticeText: notice });
+          wx?.showToast?.({ title: "订单已冻结，请勿寄出", icon: "none" });
+          return;
+        }
+        if (/不一致|尚未完成/.test(msg)) {
+          const rev = await callWeaverCloud<{ packageId: string; bagQrCode?: string; skuSummary?: string; aftersaleState?: string }>("weaver.verifyWaybillByTrackingNo", { trackingNo }, { silent: true }).catch(() => null);
+          if (this._unloaded) return;
+          if (rev?.packageId && rev.packageId !== this.data.packageId) {
+            const matchedBag = shortBagTail(rev.bagQrCode || rev.packageId);
+            const frozenWarn = rev.aftersaleState && rev.aftersaleState !== "resolved"
+              ? `这张面单属于另一袋（编号 ${matchedBag}），但那袋已触发售后冻结，请先别贴单寄出！`
+              : `这张面单属于另一袋（编号 ${matchedBag}${rev.skuSummary ? ` · ${rev.skuSummary}` : ""}），请改贴到那一袋，已为您核对标记。`;
+            this.setData({ inlineError: frozenWarn });
+            wx?.showToast?.({ title: rev.aftersaleState && rev.aftersaleState !== "resolved" ? `${matchedBag} 号袋已售后冻结` : `请贴到 ${matchedBag} 号袋`, icon: "none" });
+            return;
+          }
+        }
+        throw err;
+      }
     }, { fallbackErr: "面单核对失败，请核对后再贴。" });
   },
 
@@ -234,9 +332,11 @@ createWeaverPage({
     }
     const shipWay: "pickup" | "self" = reqWay === "self" && d.shippingMode === "self_dropoff" ? "self" : "pickup";
     const tracking = d.selfDropoffTrackingNo.trim(), needsSeal = kind === "seal" || d.reviewMode === "skip";
+    const resolvedSelfCarrier = d.selfDropoffCarrierCode.trim() || inferCarrierCodeFromTracking(tracking);
     if (kind === "work" && (!d.frontOnScaleCard || !d.sidePlumpness)) return this.setData({ inlineError: "请补齐正面与侧面 2 张成品照。" });
     if (kind === "seal" && (!d.bagStickerCode || !d.sealedPhotoFileId)) return this.setData({ inlineError: "请先完成装袋扫码与封口照。" });
     if (needsSeal && shipWay === "self" && tracking.length < 6) return this.setData({ inlineError: "请填写完整的快递单号（至少 6 位）。" });
+    if (needsSeal && shipWay === "self" && !resolvedSelfCarrier) return this.setData({ inlineError: "请先点选寄出的快递公司。" });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
       const hashes = [d.frontImageHash, d.sideImageHash].filter((h) => Boolean(h && h.trim()));
@@ -246,15 +346,26 @@ createWeaverPage({
             ...(hashes.length ? { imageHashes: hashes } : {}),
             bagStickerCode: d.reviewMode === "skip" ? d.bagStickerCode : undefined,
             sealedPhotoFileId: d.reviewMode === "skip" ? d.sealedPhotoFileId : undefined,
-            pickupWindow: d.pickupWindow, selfDropoffTrackingNo: d.reviewMode === "skip" && shipWay === "self" && tracking ? tracking : undefined,
+            pickupWindow: d.pickupWindow,
+            selfDropoffTrackingNo: d.reviewMode === "skip" && shipWay === "self" && tracking ? tracking : undefined,
+            ...(d.reviewMode === "skip" && shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
           }
-        : { packageId: d.packageId, bagStickerCode: d.bagStickerCode, sealedPhotoFileId: d.sealedPhotoFileId, pickupWindow: d.pickupWindow, selfDropoffTrackingNo: shipWay === "self" ? tracking : undefined };
+        : {
+            packageId: d.packageId, bagStickerCode: d.bagStickerCode, sealedPhotoFileId: d.sealedPhotoFileId, pickupWindow: d.pickupWindow,
+            selfDropoffTrackingNo: shipWay === "self" ? tracking : undefined,
+            ...(shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
+          };
       const res = await callWeaverCloud<{ nextStatus?: string; status?: string; expectedPickupText?: string }>(kind === "work" ? "weaver.submitFinishedWork" : "weaver.sealAndSubmit", payload);
       if (this._unloaded) return;
       const nextStatus = res?.nextStatus || res?.status || (needsSeal ? "ready_to_ship" : "photo_review");
-      const nextStep: SubmitStep = nextStatus === "photo_review" ? "photo_wait" : nextStatus === "manual_hold" ? "done" : d.channel === "douyin_online" ? "douyin_wait" : "done";
+      const nextStep: SubmitStep =
+        nextStatus === "photo_review" ? "photo_wait"
+          : nextStatus === "awaiting_seal" ? "seal"
+          : nextStatus === "manual_hold" ? "done"
+          : d.channel === "douyin_online" ? "douyin_wait" : "done";
       this.setStep(nextStep, {
         status: nextStatus, ...(d.bagStickerCode ? { bagShortDisplay: shortBagTail(d.bagStickerCode) } : {}),
+        ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
         ...(res?.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const } : {}),
       });
     }, { startPatch: { shipWay }, fallbackErr: kind === "work" ? "提交失败，已保留照片请重试。" : "提交失败，请重试。" });
@@ -279,14 +390,22 @@ createWeaverPage({
 
   onReportCourierNoShow() {
     if (!this.data.packageId || this.data.reshipRequested || this.data.submitting) return;
+    const isDouyin = this.data.channel === "douyin_online";
     const submit = () => void runBusy(this, async () => {
       const res = await callWeaverCloud<{ mode?: string; expectedPickupText?: string }>("weaver.reportCourierNoShow", { packageId: this.data.packageId });
       if (this._unloaded) return;
-      this.setData({ reshipRequested: true, expectedPickupText: res?.expectedPickupText || "正在为您换另一家快递上门", inlineError: "" });
-      wx?.showToast?.({ title: res?.mode === "escalated_to_admin" ? "已通知客服加急处理" : "已为您换另一家快递", icon: "success" });
+      this.setData({ reshipRequested: true, expectedPickupText: res?.expectedPickupText || "已通知客服为您加急处理，请留意电话", inlineError: "" });
+      wx?.showToast?.({ title: res?.mode === "escalated_to_admin" || isDouyin ? "已通知客服加急处理" : "已重新安排上门取件", icon: "success" });
+      await this.hydrateContext();
     }, { fallbackErr: "提交失败，请稍后重试或联系客服。" });
     if (wx?.showModal) {
-      wx.showModal({ title: "快递员没上门？", content: "确认后系统会自动取消原快递单，并为您换另一家快递上门取件。", confirmText: "换一家快递", cancelText: "再等等", success: (r) => { if (r?.confirm) submit(); } });
+      wx.showModal({
+        title: "快递员没上门？",
+        content: isDouyin ? "确认后会立即通知客服与系统跟进重约上门取件，请留意电话。" : "确认后会取消原约件并为您重新安排上门取件。",
+        confirmText: "通知加急处理",
+        cancelText: "再等等",
+        success: (r) => { if (r?.confirm) submit(); },
+      });
     } else submit();
   },
 

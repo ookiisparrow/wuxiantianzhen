@@ -3,6 +3,7 @@ import {
   byteLen, calcProductEconomics, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
   getActiveDbMode, getParentNavKey, getYarnLib, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
 } from "./f3b3Core.js";
+/** @type {(id: string) => any} */
 const byId = (id) => document.getElementById(id);
 const badge = (cls, txt, extra = "") => `<span class="badge ${cls}"${extra}>${txt}</span>`;
 const btn = (cls, label, attrs = "") => `<button class="btn ${cls}" ${attrs} type="button">${label}</button>`;
@@ -40,6 +41,105 @@ export function getActivePart() {
 
 const URGENT_DOUDIAN_TAG_RE = /催发货|明日达|优先发货|超时未发货|客服承诺早发货/;
 const URGENT_RISK_TAG_RE = /加急|临期|超时|urgent/i;
+const CARRIER_OPTIONS = [
+  ["韵达快递", "韵达快递"], ["中通快递", "中通快递"], ["极兔速递", "极兔速递"], ["申通快递", "申通快递"],
+  ["圆通速递", "圆通速递"], ["京东物流", "京东物流"], ["顺丰速运", "顺丰速运"], ["邮政快递包裹", "邮政快递包裹"],
+];
+const VALID_HM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const HOLD_ELIGIBLE_PKG_STATUSES = new Set([
+  "confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship",
+]);
+const HOLD_BLOCKED_SHIP_STATUSES = new Set(["pickup_scheduled", "in_transit", "signed"]);
+
+export function isPackageEligibleForManualHold(pkg) {
+  if (!pkg || typeof pkg !== "object") return false;
+  const pkgId = String(pkg._id || pkg.packageId || "").trim();
+  if (!pkgId) return false;
+  const st = String(pkg.status || pkg.packageStatus || "").trim();
+  if (!st || !HOLD_ELIGIBLE_PKG_STATUSES.has(st)) return false;
+  const shipSt = String(pkg.shipmentStatus || "").trim();
+  if (HOLD_BLOCKED_SHIP_STATUSES.has(shipSt)) return false;
+  return true;
+}
+
+export function getWsScheduleDefaults(wsCfg = STATE.wsSnapshot?.config || {}) {
+  const validHm = (v, fb) => (typeof v === "string" && VALID_HM_RE.test(v.trim()) ? v.trim() : fb);
+  const rawMax = Number(wsCfg?.maxFreightFen);
+  return {
+    primaryCarrier: String(wsCfg?.primaryCarrier || "").trim() || "韵达快递",
+    fallbackCarrier: String(wsCfg?.fallbackCarrier || "").trim() || "中通快递",
+    maxFreightFen: Number.isFinite(rawMax) && rawMax > 0 ? Math.round(rawMax) : 600,
+    reconcileTimeCst: validHm(wsCfg?.reconcileTimeCst, "09:30"),
+    morningDispatchTimeCst: validHm(wsCfg?.morningDispatchTimeCst, "10:30"),
+    dispatchTimeCst: validHm(wsCfg?.dispatchTimeCst, "15:30"),
+    enableAutoStockCruise: wsCfg?.enableAutoStockCruise !== false,
+  };
+}
+
+function carrierOptionsWithCurrent(cur) {
+  const c = String(cur || "").trim();
+  return c && !CARRIER_OPTIONS.some(([v]) => v === c) ? [[c, c], ...CARRIER_OPTIONS] : CARRIER_OPTIONS;
+}
+
+export function renderWorkstationExceptionActions(ex) {
+  const eid = esc(ex?.id || "");
+  const wid = esc(ex?.weaverId || "");
+  const freightFen = Number(ex?.suggestedFreightFen || 0);
+  const hasFreightOverride = Boolean(ex?.weaverId) && Number.isFinite(freightFen) && freightFen > 0;
+  const extOrderId = esc(ex?.externalOrderId || (Array.isArray(ex?.orderIds) ? ex.orderIds[0] : "") || "");
+  const dismiss = (lbl = "知道了") => btn("btn-ghost btn-sm tap-btn", lbl, `data-resolve-ws-exc="${eid}"`);
+  switch (ex?.kind) {
+    case "dispatch_ready":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-confirm-ready-wave="1" data-wave="dispatch_all" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+    case "awaiting_confirm":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+    case "freight_over_limit":
+      return hasFreightOverride
+        ? fx6(`${btn("btn-primary btn-sm tap-btn", `按 ¥${(freightFen / 100).toFixed(2)} 放行发出`, `data-ws-freight-weaver="${wid}" data-ws-freight-fen="${freightFen}" data-ws-exc-id="${eid}"`)}${dismiss("跳过")}`)
+        : fx6(`${btn("btn-soft btn-sm tap-btn", "调整运费上限", 'data-settings-sec="auto"')}${dismiss("知道了")}`);
+    case "dispatch_wal_stuck":
+      return btn("btn-danger btn-sm tap-btn", "我已在抖店核实未发出，解除锁定", `data-ws-wal-resolve="${wid}" data-ws-exc-id="${eid}"`);
+    case "auth_expired":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "检测并恢复登录", 'data-ws-action="resume-risk-pause"')}${dismiss("知道了")}`);
+    case "captcha":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "我已完成验证，检测并恢复", 'data-ws-action="resume-risk-pause"')}${dismiss("知道了")}`);
+    case "making_refund_alert":
+      return fx6(
+        `${btn("btn-danger btn-sm tap-btn", "去售后看板拦截", "data-open-aftersales")}`
+        + `${extOrderId ? btn("btn-soft btn-sm tap-btn", "透视订单进度", `data-ws-lookup-order="${extOrderId}"`) : ""}`
+        + `${dismiss("知道了")}`,
+      );
+    case "dispatch_blocked": {
+      if (wid) {
+        return fx6(`${btn("btn-primary btn-sm tap-btn", "重试该织女发件", `data-ws-retry-weaver="${wid}" data-ws-exc-id="${eid}"`)}${btn("btn-soft btn-sm tap-btn", "查看织女地址", `data-open-weaver-drawer="${wid}"`)}${dismiss("知道了")}`);
+      }
+      const txt = `${String(ex?.detail || "")} ${String(ex?.title || "")}`;
+      if (ex?.sourcePhase === "reconciling" || /对账|运单/.test(txt)) {
+        return fx6(`${btn("btn-primary btn-sm tap-btn", "现在对账", 'data-wave="reconcile"')}${dismiss("知道了")}`);
+      }
+      if (ex?.sourcePhase === "sync_orders" || /热文件夹|配对|售后表/.test(txt)) {
+        return fx6(`${btn("btn-primary btn-sm tap-btn", "扫描热文件夹", 'data-ws-action="scan-hotfolder"')}${dismiss("知道了")}`);
+      }
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "去织女地址核对", 'data-settings-sec="weaver"')}${dismiss("知道了")}`);
+    }
+    case "daily_slot_exhausted": {
+      const isReconcileSlot = ex?.sourcePhase === "reconciling" || String(ex?.detail || "").includes("（reconcile）");
+      return fx6(
+        `${btn("btn-primary btn-sm tap-btn", isReconcileSlot ? "手动执行对账" : "手动补跑发件", isReconcileSlot ? 'data-wave="reconcile"' : 'data-wave="dispatch_all"')}`
+        + `${dismiss("知道了")}`,
+      );
+    }
+    case "stock_mismatch":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "打开安全库存同步", "data-open-safestock")}${btn("btn-soft btn-sm tap-btn", "下载库存 .xlsx", 'data-ws-download-xlsx="stock"')}${dismiss("知道了")}`);
+    case "listing_fallback":
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "下载建品 .xlsx", `data-ws-download-xlsx="product" data-ws-sku="${esc(ex?.skuCode || "")}"`)}${btn("btn-soft btn-sm tap-btn", "去产品管理", 'data-tab="product"')}${dismiss("知道了")}`);
+    case "tax_redline":
+      return fx6(`${btn("btn-danger btn-sm tap-btn", "核查免税刹车线", 'data-settings-sec="more"')}${btn("btn-soft btn-sm tap-btn", "查看账单报表", 'data-settings-sec="money"')}${dismiss("知道了")}`);
+    case "system_error":
+    default:
+      return fx6(`${btn("btn-primary btn-sm tap-btn", "运行系统自检", 'data-ws-run-selfcheck="full"')}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", 'data-tab="csv"')}${dismiss("知道了")}`);
+  }
+}
 
 function getDispatchGroups() {
   const urgentCutoffMs = Date.now() + 12 * 3600_000;
@@ -63,6 +163,7 @@ function getDispatchGroups() {
         mixRisk: isCol ? "同城异款高危撞车" : g.riskLevel === "mixed_sku" ? "异款需扫面单" : pkgs > 1 ? "同款多包" : "单包直发",
         mixRiskCls: isCol ? "b-err" : g.riskLevel === "mixed_sku" ? "b-warn" : pkgs > 1 ? "b-ok" : "b-muted",
         orderNos, senderAlias: g.doudianAddressAlias || g.weaverNo || "", blockedReason: g.blockedReason || "",
+        packages: Array.isArray(g.packages) ? g.packages : [],
       };
     });
 }
@@ -115,6 +216,7 @@ function getSettingsDefaults() {
       contractVersion: "v2026.12", contractTitle: "《织女订单承揽合作协议》",
       contractSummary: "含个体户升有限公司自动承继条款与零押金声明，主键全部使用内部 usr_/ord_/pkg_ ID", contractBody: "",
     }, s.legal),
+    alertWebhook: s.alertWebhook || null,
     devices: Array.isArray(s.devices) ? s.devices : [],
     bagStickers: s.bagStickers || { bagStockTotal: 0, lowStockThreshold: 10, weavers: [], lowStockQueue: [] },
   };
@@ -206,8 +308,13 @@ const plainAddrSyncLabel = (s) => ADDR_SYNC_LABELS[s] || s || "待核对";
 
 function renderAutopilotBanner() {
   const rs = readyStats(), shipPolicy = getSettingsDefaults().doudian.shipPolicy;
-  const nextShip = shipPolicy === "dual" ? "10:30 / 15:30" : shipPolicy === "single" ? "15:30" : "仅手动";
   const ws = STATE.wsSnapshot || null, riskPaused = ws?.riskPaused || null;
+  const wsSched = getWsScheduleDefaults(ws?.config);
+  const nextShip = shipPolicy === "dual"
+    ? `${wsSched.morningDispatchTimeCst} / ${wsSched.dispatchTimeCst}`
+    : shipPolicy === "single"
+      ? wsSched.dispatchTimeCst
+      : "仅手动";
   const riskUrl = riskPaused?.exportPageUrl && isValidHttpUrl(riskPaused.exportPageUrl) ? String(riskPaused.exportPageUrl).trim() : "";
   const frontierOn = Boolean(ws?.frontierStatus?.installed && ws?.frontierStatus?.wsReadyState === 1);
   const syncMode = ["page_json", "scheduled_csv"].includes(ws?.config?.syncMode) ? ws.config.syncMode : "auto";
@@ -223,10 +330,32 @@ function renderAutopilotBanner() {
   const headline = isRed ? (isCloudPause ? "运营后台登录已过期，自动任务已暂停" : isAuthPause ? "抖店登录已失效，自动发件已暂停" : "抖店需要验证，自动发件已暂停")
     : !STATE.wsOnline ? (openCnt > 0 ? `本机助手未连接 · ${openCnt} 件事待处理` : "本机助手未连接")
       : !autoOn ? "已暂停自动运行" : openCnt === 0 ? "自动运行中 · 没事需要处理" : `自动运行中 · ${openCnt} 件事等你点`;
-  const weaverQuick = STATE.showWeaverRows ? `<div class="bt col g6">${rs.list.length ? rs.list.map((w) => ri(
-    `<div><strong>${esc(w.name)}</strong>（${w.pkgs} 包） ${badge(w.mixRiskCls, esc(w.mixRisk))}</div>`,
-    `<div class="fx g6">${copyPill(w.orderNos.join(","), "复制单号")}${btn(`${STATE.wsOnline ? "btn-soft" : "btn-warn"} btn-xs`, STATE.wsOnline ? "单发" : "手工发", `data-ship-weaver="${esc(w.weaverId)}"`)}</div>`,
-  )).join("") : `<div class="q-sub">当前没有待发包裹</div>`}</div>` : "";
+  const weaverQuick = STATE.showWeaverRows ? `<div class="bt col g6">${rs.list.length ? rs.list.map((w) => {
+    const holdPkgs = (w.packages || []).filter((p) => isPackageEligibleForManualHold({ status: p.status || "ready_to_ship", ...p }));
+    const pkgRows = holdPkgs.length
+      ? `<div class="col g4" style="padding-left:10px">${holdPkgs.map((p) => {
+          const pid = esc(p.packageId || p._id || "");
+          const ext = esc((p.externalOrderIds || []).join(" / ") || pid);
+          return ri(
+            `<div class="q-sub mono-code">${pid} · ${ext}${p.skuSummary ? ` · ${esc(p.skuSummary)}` : ""}</div>`,
+            btn("btn-warn btn-xs", "暂挂防自动发件", `data-hold-pkg="${pid}"`),
+          );
+        }).join("")}</div>`
+      : "";
+    return `${ri(
+      `<div><strong>${esc(w.name)}</strong>（${w.pkgs} 包） ${badge(w.mixRiskCls, esc(w.mixRisk))}</div>`,
+      `<div class="fx g6">${copyPill(w.orderNos.join(","), "复制单号")}${btn(`${STATE.wsOnline ? "btn-soft" : "btn-warn"} btn-xs`, STATE.wsOnline ? "单发" : "手工发", `data-ship-weaver="${esc(w.weaverId)}"`)}</div>`,
+    )}${pkgRows}`;
+  }).join("") : `<div class="q-sub">当前没有待发包裹</div>`}</div>` : "";
+  const manualHoldList = Array.isArray(STATE.overview?.manualHoldPackages) ? STATE.overview.manualHoldPackages : [];
+  const manualHoldStrip = manualHoldList.length ? `<div class="bt col g6">${manualHoldList.slice(0, 5).map((p) => {
+    const pid = esc(p._id || p.packageId || "");
+    const ext = esc((p.externalOrderIds || []).join(" / ") || p.orderId || pid);
+    return ri(
+      `<div class="q-sub mono-code">暂挂 · ${pid} · ${ext}${p.manualHoldReason ? ` · ${esc(p.manualHoldReason)}` : ""}</div>`,
+      `<div class="fx g6">${btn("btn-primary btn-xs tap-btn", "解除暂挂", `data-release-hold-pkg="${pid}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", `data-reassign-hold-pkg="${pid}"`)}</div>`,
+    );
+  }).join("")}</div>` : "";
   const blockedTxt = blocked.slice(0, 2).map((d) => `${d.weaverNo || d.weaverId}：${d.reason || "地址或规则受阻"}`).join("；");
   const retryAttr = `data-wave="dispatch_blocked_retry" data-blocked-weavers="${esc(retryIds.join(","))}"`;
   return `<section class="auto-banner ${isRed ? "state-red" : isGreen ? "state-green" : ""}" id="dispatchCard" aria-label="自动运行状态">
@@ -280,7 +409,7 @@ function renderAutopilotBanner() {
       <span>单量已达网页读取负荷 ${Number(ws.lastOrderPull.overflowWarning.utilizationPct || 100)}%，建议改用表格导入</span>${btn("btn-soft btn-xs", "去导入表格", 'data-tab="csv"')}</div>` : ""}
     ${blocked.length > 0 ? `<div class="fx-b fs-xs warn-strip">
       <span class="c-warn">上次发件成功 ${Number(ld?.dispatchedWeavers || 0)} 人，跳过 ${blocked.length} 人（${esc(blockedTxt)}）</span>
-      ${retryIds.length > 0 && STATE.wsOnline ? btn("btn-warn btn-xs", `只重发被跳过的 ${retryIds.length} 人`, retryAttr) : ""}</div>` : ""}${weaverQuick}
+      ${retryIds.length > 0 && STATE.wsOnline ? btn("btn-warn btn-xs", `只重发被跳过的 ${retryIds.length} 人`, retryAttr) : ""}</div>` : ""}${weaverQuick}${manualHoldStrip}
   </section>`;
 }
 const TASK_CAT_MAP = {
@@ -317,22 +446,10 @@ function renderInboxView() {
   const cards = [];
   if (STATE.inboxFilter === "all" || STATE.inboxFilter === "alert") {
     for (const ex of wsExc) {
-      const eid = esc(ex.id);
       const isCritical = ex.severity === "critical" || ex.kind === "daily_slot_exhausted";
       const sevBadge = isCritical ? badge("b-err", "需要处理") : badge("b-warn", "提醒");
-      const wid = esc(ex.weaverId || "");
-      const freightFen = Number(ex.suggestedFreightFen || 0);
-      const hasFreightOverride = Boolean(ex.weaverId) && Number.isFinite(freightFen) && freightFen > 0;
       const copyValue = ex.evidenceCopy || (Array.isArray(ex.orderIds) && ex.orderIds.length ? ex.orderIds.join(",") : "");
-      const actions = ex.kind === "dispatch_ready"
-        ? fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", 'data-wave="dispatch_all"')}${btn("btn-ghost btn-sm tap-btn", "先不发", `data-resolve-ws-exc="${eid}"`)}`)
-        : ex.kind === "awaiting_confirm"
-          ? fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${btn("btn-ghost btn-sm tap-btn", "先不发", `data-resolve-ws-exc="${eid}"`)}`)
-          : ex.kind === "freight_over_limit" && hasFreightOverride
-            ? fx6(`${btn("btn-primary btn-sm tap-btn", `按 ¥${(freightFen / 100).toFixed(2)} 放行发出`, `data-ws-freight-weaver="${wid}" data-ws-freight-fen="${freightFen}" data-ws-exc-id="${eid}"`)}${btn("btn-ghost btn-sm tap-btn", "跳过", `data-resolve-ws-exc="${eid}"`)}`)
-            : ex.kind === "dispatch_wal_stuck"
-              ? btn("btn-danger btn-sm tap-btn", "我已在抖店核实未发出，解除锁定", `data-ws-wal-resolve="${wid}" data-ws-exc-id="${eid}"`)
-              : btn("btn-primary btn-sm tap-btn", "知道了", `data-resolve-ws-exc="${eid}"`);
+      const actions = renderWorkstationExceptionActions(ex);
       cards.push(taskCard(
         `${sevBadge}<h3 class="type-heading">${esc(ex.title || "需要核对")}</h3>${copyValue ? copyPill(copyValue, "复制详情") : ""}`,
         esc(ex.detail || ""), actions,
@@ -372,6 +489,7 @@ function renderInboxView() {
       `<div class="fx g10">${useAutofill
         ? `${btn("btn-primary tap-btn", "去抖店填地址", `data-inbox-autofill-addr="${esc(t.raw.userId)}"`)}<span class="q-sub">存完自动补发</span>`
         : btn("btn-primary tap-btn", esc(t.primaryLabel), `data-resolve="${tid}"${defCnt > 0 || t.missingSendAddr ? " disabled" : ""}`)}
+        ${t.kind === "manual_hold" ? btn("btn-soft tap-btn", "解除暂挂", `data-release-hold-pkg="${esc(t.raw._id)}"`) : ""}
         ${defCnt > 0 ? btn("btn-danger tap-btn", `打回重做（${defCnt}）`, `data-secondary="${tid}"`) : ""}</div>`
       + (more.length ? `<details class="card-more-details"><summary>更多</summary><div class="card-more-menu">${more.join("")}</div></details>` : ""),
       `${photoStrip}${kitInput}${pickupChoice}`,
@@ -518,7 +636,9 @@ function renderCsView() {
       <div class="filter-bar"><input id="inpCsLookupOrder" class="f1" placeholder="输入抖店订单号查询…" />${btn("btn-soft btn-xs", "透视", 'id="btnCsLookupOrder"')}</div>
       ${card ? `${csRow("查询结果", `<strong>${card.found ? esc(card.externalOrderId || "命中") : "未找到对应订单"}</strong>`)}${card.found ? `${csRow("包裹状态", `<strong class="c-brand">${esc(card.packageStatus || "-")}</strong>`)}
           ${csRow("匿名手艺人（无敏）", `<strong>${esc(card.weaverRegion || "江浙沪")} · ${esc(card.weaverNo || "待派")}</strong>`)}
-          ${btn("btn-soft btn-sm", "一键复制无敏举证", `data-copy-txt="${esc(card.safeProofText || `订单 ${card.externalOrderId} 当前状态：${card.packageStatus}`)}" data-copy-lbl="无敏举证话术"`)}` : ""}`
+          ${btn("btn-soft btn-sm", "一键复制无敏举证", `data-copy-txt="${esc(card.safeProofText || `订单 ${card.externalOrderId} 当前状态：${card.packageStatus}`)}" data-copy-lbl="无敏举证话术"`)}
+          ${isPackageEligibleForManualHold(card) ? btn("btn-warn btn-sm", "暂挂防自动发件", `data-hold-pkg="${esc(card.packageId)}"`) : ""}
+          ${card.packageStatus === "manual_hold" ? `<div class="fx g6">${btn("btn-primary btn-xs tap-btn", "解除暂挂", `data-release-hold-pkg="${esc(card.packageId)}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", `data-reassign-hold-pkg="${esc(card.packageId)}"`)}</div>` : ""}` : ""}`
         : `<div class="q-sub">输入抖店单号可即时查询真实钩织进度与无敏飞鸽举证话术（admin.lookupOrderFulfillmentCard）。</div>`}
       ${btn("btn-ghost btn-sm", "去系统配置补印袋码 →", 'data-tab="settings"')}
     </aside>
@@ -646,31 +766,69 @@ function renderProductStudioView() {
 
 function renderSettingsAutoSection(cfg) {
   const wsCfg = STATE.wsSnapshot?.config || {}, dis = !STATE.wsOnline;
+  const wsSched = getWsScheduleDefaults(wsCfg);
+  const cloudWh = cfg.alertWebhook || null;
   const switches = [
-    ["autoShip", "到点自动预约快递", "autopilotEnabled"], ["autoCancel", "没揽收就退的，自动取消快递", "autoCancelUnpickedRefunds"],
+    ["autoShip", "到点自动预约快递", "autopilotEnabled"],
+    ["autoStockCruise", "自动巡航校准抖店可售库存", "enableAutoStockCruise"],
+    ["autoCancel", "没揽收就退的，自动取消快递", "autoCancelUnpickedRefunds"],
     ["autoSkipAddr", "有人地址不对时，先发其他人", "autoSkipBadAddress"], ["autoResume", "填完地址或过完验证，自动接着发", "autoResumeAfterVerify"],
     ["autoRecon", "每天自动核对运单和运费", "autoReconcileDaily"], ["deskNotify", "出问题时在电脑弹窗提醒", "desktopNotifyEnabled"],
     ["alertWebhook", "出问题或发件完成时推送手机提醒", "alertWebhookEnabled"],
   ];
   const webhookPh = wsCfg.hasAlertWebhook ? `已配置（${wsCfg.alertWebhookMasked || "已脱敏"}），留空不改` : "https://open.feishu.cn/open-apis/bot/v2/hook/...";
+  const cloudWhSrc = cloudWh?.source === "env" ? "env" : cloudWh?.source === "db" ? "db" : "none";
+  const cloudWhBadge = cloudWhSrc === "env"
+    ? badge("b-ok", "云端已启用（env）")
+    : cloudWhSrc === "db" && cloudWh?.hasUrl
+      ? badge(cloudWh.enabled ? "b-ok" : "b-warn", cloudWh.enabled ? "云端已同步（db）" : "云端已关闭（db）")
+      : badge("b-muted", "云端未配置（none）");
+  const cloudWhDesc = cloudWh?.hasUrl && cloudWh?.maskedUrl ? ` · ${esc(cloudWh.maskedUrl)}` : "";
+  const localWhBadge = wsCfg.hasAlertWebhook
+    ? badge(wsCfg.alertWebhookEnabled !== false ? "b-ok" : "b-warn", wsCfg.alertWebhookEnabled !== false ? "本机已开启" : "本机已关闭")
+    : badge("b-muted", "本机未配置");
+  const canClearWh = Boolean(wsCfg.hasAlertWebhook || (cloudWhSrc === "db" && cloudWh?.hasUrl));
+  const whDis = !(STATE.wsOnline || isAdminAuthed());
+  const wsDisAttr = dis ? " disabled" : "";
   return `<div class="col g16">
     <div class="fx-b"><h2 class="type-title">自动规则</h2><button class="btn btn-primary btn-sm tap-btn" id="btnSaveAllCfg" type="button">保存</button></div>
     <div class="grouped-list">
-      ${grpRow('<label for="selCfgShipPolicy">每天自动发件时间</label>', selBox("selCfgShipPolicy", [["dual", "10:30 和 15:30"], ["single", "仅 15:30"], ["manual", "关闭自动发件"]], cfg.doudian.shipPolicy, " data-policy-select"))}
+      ${grpRow('<label for="selCfgShipPolicy">每天自动发件时间</label>', selBox("selCfgShipPolicy", [
+        ["dual", `${wsSched.morningDispatchTimeCst} 和 ${wsSched.dispatchTimeCst}`],
+        ["single", `仅 ${wsSched.dispatchTimeCst}`],
+        ["manual", "关闭自动发件"],
+      ], cfg.doudian.shipPolicy, " data-policy-select"))}
       ${grpRow('<span class="grouped-row-label">防刚买就退</span>', `<div class="fx g6"><span class="q-sub">现货等</span>
         ${pillBar([[0, "0分"], [15, "15分"], [30, "30分"], [60, "60分"]], cfg.doudian.spotCoolMin, "data-spot-cool", "filter-pill sm tap-btn")}
         <span class="q-sub" style="margin-left:4px">预售等</span>
         ${pillBar([[0, "0分"], [60, "1小时"], [120, "2小时"], [180, "3小时"]], cfg.doudian.presaleCoolMin, "data-cool", "filter-pill sm tap-btn")}</div>`)}
       ${grpRow('<label for="cfgRetAddr">退货收件地址</label>', `<input id="cfgRetAddr" class="grouped-input w100" value="${esc(cfg.warehouse.returnAddr)}" placeholder="浙江省杭州市余杭区…" />`, 'col" style="align-items:stretch')}
     </div>
+    ${cardBox(`<div class="fx-b"><div><strong class="fs-md">本机快递规则与自动钟点</strong><div class="q-sub">修改后即时生效于自动发件、运费护栏与每日对账${dis ? "（连接本机助手后可编辑）" : ""}</div></div>
+      ${btn("btn-primary btn-sm tap-btn", "保存快递与钟点", `id="btnSaveWsAutoCfg"${wsDisAttr}`)}</div>
+      <div class="price-grid-3">
+        <label class="fld"><span class="q-sub">主选快递（primaryCarrier）</span><select id="cfgWsPrimaryCarrier" class="grouped-select"${wsDisAttr}>${optList(carrierOptionsWithCurrent(wsSched.primaryCarrier), wsSched.primaryCarrier)}</select></label>
+        <label class="fld"><span class="q-sub">兜底快递（fallbackCarrier）</span><select id="cfgWsFallbackCarrier" class="grouped-select"${wsDisAttr}>${optList(carrierOptionsWithCurrent(wsSched.fallbackCarrier), wsSched.fallbackCarrier)}</select></label>
+        <label class="fld"><span class="q-sub">单包运费上限（元 · ${wsSched.maxFreightFen} 分）</span><input id="cfgWsMaxFreightYuan" class="grouped-input tabular" value="${esc(fenToInputYuan(wsSched.maxFreightFen))}" type="number" step="0.5" min="0.5" max="200"${wsDisAttr} /></label>
+        <label class="fld"><span class="q-sub">每日自动对账时间（CST）</span><input id="cfgWsReconcileTime" class="grouped-input tabular" value="${esc(wsSched.reconcileTimeCst)}" placeholder="09:30"${wsDisAttr} /></label>
+        <label class="fld"><span class="q-sub">上午发件钟点（CST）</span><input id="cfgWsMorningDispatchTime" class="grouped-input tabular" value="${esc(wsSched.morningDispatchTimeCst)}" placeholder="10:30"${wsDisAttr} /></label>
+        <label class="fld"><span class="q-sub">下午发件钟点（CST）</span><input id="cfgWsDispatchTime" class="grouped-input tabular" value="${esc(wsSched.dispatchTimeCst)}" placeholder="15:30"${wsDisAttr} /></label>
+      </div>`, "p16 col g12", ' id="wsAutoScheduleCard"')}
     <div class="col"><div class="sec-subheading">自动帮我做这些</div>
-    <div class="grouped-list">${switches.map(([id, lbl, key]) => grpRow(`<div class="min0"><span id="swLbl_${id}" class="grouped-row-label">${esc(lbl)}</span></div>`,
-      swBtn(wsCfg[key] !== false, `aria-labelledby="swLbl_${id}" data-ws-bool="${key}"${dis ? " disabled" : ""}`))).join("")}
+    <div class="grouped-list">${switches.map(([id, lbl, key]) => {
+      const swDisabled = key === "alertWebhookEnabled" ? whDis : dis;
+      const checked = key === "alertWebhookEnabled" && !STATE.wsOnline && cloudWhSrc === "db"
+        ? cloudWh?.enabled !== false
+        : wsCfg[key] !== false;
+      return grpRow(`<div class="min0"><span id="swLbl_${id}" class="grouped-row-label">${esc(lbl)}</span></div>`,
+        swBtn(checked, `aria-labelledby="swLbl_${id}" data-ws-bool="${key}"${swDisabled ? " disabled" : ""}`));
+    }).join("")}
       ${grpRow('<label for="inpWsAlertWebhook" class="grouped-row-label">手机提醒机器人地址（飞书 / 企微 / 钉钉 / Bark）</label>',
-        `<div class="fx g6 w100"><input id="inpWsAlertWebhook" class="grouped-input w100" type="url" value="" placeholder="${esc(webhookPh)}" ${dis ? "disabled" : ""} />`
-          + `${btn("btn-primary btn-sm tap-btn shrink0", "保存推送", `id="btnSaveAlertWebhook"${dis ? " disabled" : ""}`)}`
+        `<div class="fx g6 w100"><input id="inpWsAlertWebhook" class="grouped-input w100" type="url" value="" placeholder="${esc(webhookPh)}" ${whDis ? "disabled" : ""} />`
+          + `${btn("btn-primary btn-sm tap-btn shrink0", "保存推送", `id="btnSaveAlertWebhook"${whDis ? " disabled" : ""}`)}`
           + `${btn("btn-ghost btn-sm tap-btn shrink0", "发测试提醒", `id="btnTestAlertWebhook"${dis ? " disabled" : ""}`)}`
-          + `${wsCfg.hasAlertWebhook ? btn("btn-ghost btn-sm tap-btn shrink0", "清空", `id="btnClearAlertWebhook"${dis ? " disabled" : ""}`) : ""}</div>`,
+          + `${canClearWh ? btn("btn-ghost btn-sm tap-btn shrink0", "清空", `id="btnClearAlertWebhook"${whDis ? " disabled" : ""}`) : ""}</div>`
+          + `<div id="cloudAlertWebhookStatus" class="fx g6 fs-xs q-sub" style="margin-top:4px">${localWhBadge}${cloudWhBadge}<span>云端看门狗同步状态（${esc(cloudWhSrc)}）${cloudWhDesc}</span></div>`,
         'col" style="align-items:stretch')}</div></div>
     ${foldBox("排单时间、发件档位与毛线换算（平时不用改）", `<div class="fx-b"><span class="q-sub">自动发件档位</span>${fx6(pillBar([["assist", "只填单"], ["confirm", "确认后发"], ["full", "全自动"]], STATE.mode, "data-mode"))}</div>
       <div class="price-grid-3">${fldGrid([
@@ -907,22 +1065,32 @@ function renderSettingsHub(forcedSec) {
 function renderCsvView() {
   if (!isAdminAuthed()) return renderUnauthedCard();
   const cfg = getSettingsDefaults(), inTransit = STATE.overview?.inTransitPackages || [];
-  const fileRow = (id, lbl, fn, cnt) => `<div class="row-item"><label for="${id}">${lbl}${fn ? ` · 已选 ${esc(fn)} (${cnt} 行)` : ""}</label><input id="${id}" type="file" accept=".csv,.txt" /></div>`;
+  const holdableReadyPkgs = (STATE.overview?.readyPackages || []).filter((p) => isPackageEligibleForManualHold(p));
+  const fileRow = (id, lbl, fn, cnt) => `<div class="row-item"><label for="${id}">${lbl}${fn ? ` · 已选 ${esc(fn)} (${cnt} 行)` : ""}</label><input id="${id}" type="file" accept=".csv,.xlsx,.zip,.txt" /></div>`;
   const stepBox = (title, id, lbl, fn, cntTxt, op, btnLbl, sum) => subBox(`<div class="kv-line"><strong>${title}</strong></div>
-    <div class="row-item"><label for="${id}">${lbl}${fn ? ` · 已解析 ${cntTxt}` : ""}</label><input id="${id}" type="file" accept=".xlsx,.csv" />${btn("btn-primary btn-sm", btnLbl, `data-csv-op="${op}"`)}</div>
+    <div class="row-item"><label for="${id}">${lbl}${fn ? ` · 已解析 ${cntTxt}` : ""}</label><input id="${id}" type="file" accept=".xlsx,.csv,.zip,.txt" />${btn("btn-primary btn-sm", btnLbl, `data-csv-op="${op}"`)}</div>
     ${sum ? `<div class="transparent-box">${esc(sum)}</div>` : ""}`);
   return `<div class="page-wrap">
     <div class="fx-b g10"><div><h1 class="type-title">手动导入抖店表格</h1><div class="q-sub" style="margin-top:2px">仅在单量过大或电脑助手离线时作为备用</div></div>${btn("btn-ghost btn-sm tap-btn", "← 返回待处理", 'data-tab="inbox"')}</div>
     ${cardBox(`${subBox(`<div class="kv-line"><strong>第 1 / 2 步 · 订单表与退单表</strong>${badge("b-brand", `冷静期：预售 ${cfg.doudian.presaleCoolMin} 分 / 现货 ${cfg.doudian.spotCoolMin} 分`)}</div>
-        ${fileRow("csvOrderFile", "① 抖店订单表 (.csv)", STATE.csvOrderFileName, STATE.csvOrderRows.length)}
-        ${fileRow("csvRefundFile", "② 抖店退单表 (.csv)", STATE.csvRefundFileName, (STATE.csvRefundRows || []).length)}
+        ${fileRow("csvOrderFile", "① 抖店订单表 (.csv / .xlsx / .zip)", STATE.csvOrderFileName, STATE.csvOrderRows.length)}
+        ${fileRow("csvRefundFile", "② 抖店退单表 (.csv / .xlsx / .zip)", STATE.csvRefundFileName, (STATE.csvRefundRows || []).length)}
         <div class="fx-b"><div class="fx g12">
           <label class="inline-chk"><input type="checkbox" id="chkZeroRefund" ${STATE.csvZeroRefund ? "checked" : ""} /> 今日无退单</label>
           <label class="inline-chk"><input type="checkbox" id="chkAutoDispatchNow" ${STATE.csvAutoDispatchNow ? "checked" : ""} /> 立即派单</label>
         </div><div class="fx g6">${btn("btn-ghost btn-sm", "载入 2 笔测试单", 'data-csv-op="demo_seed"')}${btn("btn-primary btn-sm", "导入订单与退单", 'data-csv-op="step12"')}</div></div>
         ${STATE.csvStep12Summary ? `<div class="transparent-box">${esc(STATE.csvStep12Summary)}</div>` : ""}`)}
-      ${stepBox("第 3 步 · 包裹中心物流表", "csvLogFile", "③ 包裹中心导出表 (.xlsx / .csv)", STATE.csvLogFileName, `${STATE.csvLogRows.length} 单`, "step3", "导入物流与揽收", STATE.csvStep3Summary)}
-      ${stepBox("第 4 步 · 在线寄件运费账单", "csvBillFile", "④ 在线寄件运费账单 (.xlsx / .csv)", STATE.csvBillFileName, `${STATE.csvBills.length} 笔`, "step4", "核对运费账单", STATE.csvStep4Summary)}`)}
+      ${stepBox("第 3 步 · 包裹中心物流表", "csvLogFile", "③ 包裹中心导出表 (.xlsx / .csv / .zip)", STATE.csvLogFileName, `${STATE.csvLogRows.length} 单`, "step3", "导入物流与揽收", STATE.csvStep3Summary)}
+      ${stepBox("第 4 步 · 在线寄件运费账单", "csvBillFile", "④ 在线寄件运费账单 (.xlsx / .csv / .zip)", STATE.csvBillFileName, `${STATE.csvBills.length} 笔`, "step4", "核对运费账单", STATE.csvStep4Summary)}`)}
+    ${holdableReadyPkgs.length ? cardBox(`<strong class="fs-md">待发包裹人工拦截（暂挂防自动发件）</strong>${holdableReadyPkgs.map((pkg) => {
+      const pid = esc(pkg._id || pkg.packageId || "");
+      const ext = esc((pkg.externalOrderIds || []).join(" / ") || pkg.orderId || pid);
+      const sku = esc((pkg.itemsSnapshot || []).map((it) => `${it.skuCode}×${it.qty}`).join("、") || pkg.skuSummary || "");
+      return ri(
+        `<div><strong>${pid} · ${ext}</strong><div class="q-sub">状态 ${esc(pkg.status)}${sku ? ` · ${sku}` : ""}</div></div>`,
+        btn("btn-warn btn-xs", "暂挂防自动发件", `data-hold-pkg="${pid}"`),
+      );
+    }).join("")}`, "p16 col tabular") : ""}
     ${inTransit.length ? cardBox(`<strong class="fs-md">在途包裹手动确认签收</strong>${inTransit.map((pkg) => ri(
       `<div><strong>${esc(pkg.packageId)} · ${esc(pkg.orderId)}</strong><div class="q-sub">运单 ${esc(pkg.trackingNo || "待回流")} · 揽收 ${esc(formatCstDateTime(pkg.pickedUpAt))}</div></div>`,
       btn("btn-ok btn-xs", "确认签收", `data-confirm-signed="${esc(pkg.packageId)}"`),
@@ -931,6 +1099,7 @@ function renderCsvView() {
 }
 
 function captureActiveFocus(root) {
+  /** @type {any} */
   const el = document.activeElement;
   if (!el || !root.contains(el) || !el.id) return null;
   const isTxt = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
@@ -983,7 +1152,7 @@ export function renderAll() {
     finance: () => renderSettingsHub("money"), analytics: () => renderSettingsHub("more"),
   };
   const tabHtml = (tabs[STATE.tab] || renderSettingsHub)();
-  const primaryTabs = NAV_TABS.filter((x) => !x.sep && x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
+  const primaryTabs = NAV_TABS.filter((x) => x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
   const hasProd = Boolean(STATE.prodApiUrl);
   const hasStaging = Boolean(STATE.stagingApiUrl) && !String(STATE.stagingApiUrl).includes("wxtz-staging-disabled");
   const prodTitle = hasProd
@@ -1024,7 +1193,7 @@ export function renderCoolingModalBody() {
   byId("coolingList").innerHTML = list.length ? list.map((o) => ri(
     `<div><strong>${esc(o.externalOrderIds?.[0] || o.packageId)} · ${esc(o.skuSummary)}</strong>
       <div class="q-sub">渠道 ${esc(o.channel)} · ${o.remainMin > 0 ? `预计剩余 ${o.remainMin} 分钟自动派单` : "冷静期已满，等待下一轮派单"}</div></div>`,
-    fx6(`${badge(o.remainMin > 0 ? "b-brand" : "b-ok", o.remainMin > 0 ? "冷静观察中" : "待下轮派单")}${btn("btn-primary btn-xs tap-btn", "立即放行派单", `data-release-cooling="${esc(o.packageId)}"`)}`), "",
+    fx6(`${badge(o.remainMin > 0 ? "b-brand" : "b-ok", o.remainMin > 0 ? "冷静观察中" : "待下轮派单")}${btn("btn-primary btn-xs tap-btn", "立即放行派单", `data-release-cooling="${esc(o.packageId)}"`)}${btn("btn-warn btn-xs tap-btn", "暂挂防自动发件", `data-hold-pkg="${esc(o.packageId)}"`)}`), "",
   )).join("") : `<div class="q-sub">当前无处于冷静期等待中的订单包裹。</div>`;
 }
 
@@ -1230,8 +1399,13 @@ export function renderSpotlightBody() {
   if (c) {
     const cBadge = badge(c.found ? "b-ok" : "b-muted", c.found ? esc(c.packageStatus || "已找到") : "未找到");
     const cProof = c.safeProofText ? `<button class="copy-pill tap-btn" style="align-self:flex-start" data-copy-inline="${esc(c.safeProofText)}" type="button">复制给买家的进度回复</button>` : "";
+    const cHold = c.found && isPackageEligibleForManualHold(c)
+      ? btn("btn-warn btn-xs tap-btn", "暂挂防自动发件", `data-hold-pkg="${esc(c.packageId)}"`)
+      : c.found && c.packageStatus === "manual_hold"
+        ? `${btn("btn-primary btn-xs tap-btn", "解除暂挂", `data-release-hold-pkg="${esc(c.packageId)}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", `data-reassign-hold-pkg="${esc(c.packageId)}"`)}`
+        : "";
     rows.push(`<div class="sub-panel" style="margin:6px"><div class="kv-line"><strong>订单查询：${esc(c.externalOrderId || q)}</strong>${cBadge}</div>
-      ${c.found ? `<div class="q-sub">手艺人：${esc(c.weaverRegion || "江浙沪")} · ${esc(c.weaverNo || "待派单")}</div>${cProof}` : ""}</div>`);
+      ${c.found ? `<div class="q-sub">手艺人：${esc(c.weaverRegion || "江浙沪")} · ${esc(c.weaverNo || "待派单")}</div><div class="fx g6">${cProof}${cHold}</div>` : ""}</div>`);
   }
   const sRow = (attr, title, sub, right) => `<button class="spotlight-row" ${attr} type="button"><span>${title}<div class="q-sub">${sub}</div></span>${right}</button>`;
   if (q.length >= 6 && /^[a-z0-9_-]+$/i.test(q)) rows.push(sRow(`data-spot-lookup="${esc(q)}"`, `<strong>按订单号查云端进度：${esc(q)}</strong>`, "回车即可直接查实时钩织与物流状态", badge("b-brand", "查询")));

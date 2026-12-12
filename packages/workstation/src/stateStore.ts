@@ -47,7 +47,10 @@ export interface PersistedWorkstationState {
   lastDeltaProbe?: DoudianDeltaProbeSnapshot;
   exportCooldownUntil?: Partial<Record<DoudianExportReportKind, number>>;
   pendingExportTasks?: Partial<Record<DoudianExportReportKind, string>>;
+  pendingExportTaskMeta?: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>;
   riskPaused?: PersistedRiskPauseState;
+  lastAutoStockCruiseAt?: number;
+  lastSyncedTargetStockBySku?: Record<string, number>;
   updatedAt?: number;
 }
 
@@ -55,9 +58,10 @@ export interface DispatchWeaverCheckpoint {
   weaverId: string;
   weaverNo: string;
   targetOrderIds: string[];
+  parentOrderIdByTarget?: Record<string, string>;
   status: "submitting" | "pending_waybill_upload" | "submitted";
   trackingNos?: string[];
-  waybills?: Array<{ externalOrderId: string; trackingNo: string }>;
+  waybills?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
   updatedAt: number;
 }
 
@@ -120,6 +124,10 @@ const PERSISTED_BOOL_CONFIG_KEYS = new Set<string>([
 ]);
 const PERSISTED_TIME_CONFIG_KEYS = new Set<string>(["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"]);
 const PERSISTED_POS_INT_CONFIG_KEYS = new Set<string>(["syncIntervalMin", "maxFreightFen"]);
+export const PERSISTED_STRING_CONFIG_KEYS = new Set<string>([
+  "doudianShopId", "primaryCarrier", "fallbackCarrier", "templateProductId", "leafCategoryId",
+  "cloudEndpointUrl", "cloudAdminToken", "deviceId", "deviceRefreshToken", "csvHotFolderDir", "alertWebhookUrl",
+]);
 
 function sanitizeWorkstationConfig(raw: unknown): Partial<WorkstationConfig> | undefined {
   if (!isRecord(raw)) return undefined;
@@ -150,7 +158,15 @@ function sanitizeWorkstationConfig(raw: unknown): Partial<WorkstationConfig> | u
       if (typeof v === "number" && Number.isInteger(v) && Number.isFinite(v) && v > 0) out[k] = v;
       continue;
     }
-    out[k] = v;
+    if (PERSISTED_STRING_CONFIG_KEYS.has(k)) {
+      if (typeof v === "string") out[k] = v;
+      continue;
+    }
+  }
+  const morning = typeof out.morningDispatchTimeCst === "string" ? out.morningDispatchTimeCst : undefined;
+  const main = typeof out.dispatchTimeCst === "string" ? out.dispatchTimeCst : undefined;
+  if (morning && main && morning >= main) {
+    delete out.morningDispatchTimeCst;
   }
   return Object.keys(out).length > 0 ? (out as Partial<WorkstationConfig>) : undefined;
 }
@@ -176,6 +192,7 @@ export function sanitizeCloudSettings(raw: unknown): CloudWorkstationSettings | 
   }
   if (isRecord(raw.entity)) {
     const e: NonNullable<CloudWorkstationSettings["entity"]> = {};
+    if (raw.entity.legalEntityId === "sole_prop" || raw.entity.legalEntityId === "ltd") e.legalEntityId = raw.entity.legalEntityId;
     const alertFen = asPosInt(raw.entity.monthlyRevenueTaxAlertFen);
     if (alertFen !== undefined) e.monthlyRevenueTaxAlertFen = alertFen;
     const brakeFen = asPosInt(raw.entity.taxBrakeFen);
@@ -212,6 +229,27 @@ function sanitizeRiskPaused(raw: unknown): PersistedRiskPauseState | undefined {
   };
 }
 
+function sanitizeSyncedTargetStockBySku(raw: unknown): Record<string, number> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const entries = Object.entries(raw)
+    .map(([k, v]): [string, number | undefined] => [String(k ?? "").trim().toUpperCase(), asNonNegInt(v)])
+    .filter((pair): pair is [string, number] => Boolean(pair[0]) && pair[1] !== undefined);
+  return entries.length > 0 ? Object.fromEntries(entries.slice(-MAX_LEARNED_PRODUCT_IDS)) : undefined;
+}
+
+function sanitizePendingExportTaskMeta(raw: unknown): Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>> = {};
+  for (const k of EXPORT_REPORT_KINDS) {
+    const entry = raw[k];
+    if (!isRecord(entry)) continue;
+    const taskId = optTrimmed(entry.taskId, 256);
+    const createdAt = asPosInt(entry.createdAt);
+    if (taskId && createdAt !== undefined) out[k] = { taskId, createdAt };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {
   const fields: Partial<PersistedWorkstationState> = {
     config: sanitizeWorkstationConfig(obj.config),
@@ -224,7 +262,10 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
     lastDeltaProbe: sanitizeDeltaProbeSnapshot(obj.lastDeltaProbe),
     exportCooldownUntil: pickFields(obj.exportCooldownUntil, EXPORT_REPORT_KINDS, asPosInt),
     pendingExportTasks: pickFields(obj.pendingExportTasks, EXPORT_REPORT_KINDS, (v) => optTrimmed(v, 256)),
+    pendingExportTaskMeta: sanitizePendingExportTaskMeta(obj.pendingExportTaskMeta),
     riskPaused: sanitizeRiskPaused(obj.riskPaused),
+    lastAutoStockCruiseAt: asPosInt(obj.lastAutoStockCruiseAt),
+    lastSyncedTargetStockBySku: sanitizeSyncedTargetStockBySku(obj.lastSyncedTargetStockBySku),
     updatedAt: includeUpdatedAt ? Date.now() : typeof obj.updatedAt === "number" ? obj.updatedAt : undefined,
   };
   return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) as PersistedWorkstationState;
@@ -262,8 +303,22 @@ export function saveWorkstationState(statePath: string | null | undefined, state
 }
 
 export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaverCheckpoint[] {
-  const parsed = readJsonSafe(walPath);
-  if (!Array.isArray(parsed)) return [];
+  if (!walPath || !fs.existsSync(walPath)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(walPath, "utf8")) as unknown;
+  } catch (err) {
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
+      `发件 WAL 检查点文件损坏（${errMsg(err)}），按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销`,
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
+      "发件 WAL 检查点文件结构损坏（非数组），按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销",
+    );
+  }
   return parsed.filter(
     (item): item is DispatchWeaverCheckpoint =>
       isRecord(item) &&
@@ -300,7 +355,21 @@ export function removeDispatchCheckpoint(walPath: string | null | undefined, wea
   if (!walPath) return false;
   const cleanId = String(weaverId ?? "").trim();
   if (!cleanId) return false;
-  const existing = loadDispatchCheckpoints(walPath);
+  let existing: DispatchWeaverCheckpoint[];
+  try {
+    existing = loadDispatchCheckpoints(walPath);
+  } catch (err) {
+    if (err instanceof DispatchWalStuckError && cleanId === "wal_corrupt" && fs.existsSync(walPath)) {
+      const backupPath = `${walPath}.corrupt-${Date.now()}`;
+      try {
+        fs.copyFileSync(walPath, backupPath);
+        try { fs.chmodSync(backupPath, 0o600); } catch {}
+      } catch {}
+      saveDispatchCheckpoints(walPath, []);
+      return true;
+    }
+    throw err;
+  }
   const next = existing.filter((e) => !(e.weaverId === cleanId && (e.status === "submitting" || e.status === "pending_waybill_upload")));
   if (next.length === existing.length) return false;
   saveDispatchCheckpoints(walPath, next);
@@ -318,5 +387,9 @@ export function upsertDispatchCheckpoint(
 }
 
 export function hasSubmittingDispatchCheckpoint(walPath?: string | null): boolean {
-  return loadDispatchCheckpoints(walPath).some((c) => c.status === "submitting" || c.status === "pending_waybill_upload");
+  try {
+    return loadDispatchCheckpoints(walPath).some((c) => c.status === "submitting" || c.status === "pending_waybill_upload");
+  } catch {
+    return true;
+  }
 }

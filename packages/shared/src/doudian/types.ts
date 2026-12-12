@@ -1,6 +1,11 @@
+export interface ExpectedSenderAddress {
+  province: string; city: string; district?: string; detail?: string; contactPhoneLast4?: string;
+}
+
 export interface DoudianDispatchGroupItem {
   weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string; doudianAddrSyncState: string;
   blockedReason?: "dirty_addr_changed" | "not_synced"; blockedCarriers?: string[];
+  expectedSenderAddress?: ExpectedSenderAddress;
   preferJdUrgentRelay?: boolean; earliestDeadlineAt?: number;
   packageCount: number; pickupScheduledCount: number; unscheduledPackageCount?: number; deferredPackageCount?: number;
   riskLevel: "single" | "same_sku" | "mixed_sku" | "collision_high_risk";

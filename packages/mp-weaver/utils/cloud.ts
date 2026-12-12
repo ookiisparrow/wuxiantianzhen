@@ -10,7 +10,7 @@ export type WeaverPackageRaw = {
   latestRejectPartTags?: string[]; latestRejectReason?: string; earlyRefundPendingAt?: number; aftersaleState?: string; aftersaleNote?: string;
   shipmentPreview?: {
     status?: string; trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
-    expectedPickupText?: string; dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
+    pickupCode?: string; expectedPickupText?: string; dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
   };
   itemsSnapshot?: Array<{ skuCode?: string; skuName?: string; qty?: number; craftFeeFen?: number; yarnBomSnapshot?: Array<{ yarnCode?: string; consumedG?: number }> }>;
 };
@@ -230,10 +230,16 @@ export function accumulateWeaverSubscribeQuota(options: { force?: boolean; coold
 export async function chooseWeChatAddressNormalized(fallbackRegion?: { province?: string; city?: string; district?: string }): Promise<NormalizedWeChatAddress> {
   if (!wx?.chooseAddress) throw apiErr("当前环境暂不支持微信地址簿", "UNSUPPORTED");
   const c = await new Promise<WxChooseAddressSuccess>((resolve, reject) => wx.chooseAddress!({ success: resolve, fail: reject }));
+  const rawProv = String(c.provinceName || "").trim();
+  const rawCity = String(c.cityName || "").trim();
+  const rawDist = String(c.countyName || "").trim();
+  const useFallback = !rawProv && !rawCity;
   return {
     contactName: String(c.userName || "").trim(), contactPhone: normalizePhoneDigits(String(c.telNumber || "")),
-    province: String(c.provinceName || fallbackRegion?.province || "").trim(), city: String(c.cityName || fallbackRegion?.city || "").trim(),
-    district: String(c.countyName || fallbackRegion?.district || "").trim(), detail: String(c.detailInfo || "").trim(),
+    province: useFallback ? String(fallbackRegion?.province || "").trim() : rawProv,
+    city: useFallback ? String(fallbackRegion?.city || "").trim() : rawCity,
+    district: useFallback ? String(fallbackRegion?.district || "").trim() : rawDist,
+    detail: String(c.detailInfo || "").trim(),
   };
 }
 

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
-import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
-import { hasSubmittingDispatchCheckpoint } from "./stateStore.ts";
+import fs from "node:fs";
+import { classifyWorkstationFault } from "@wxtz/shared";
+import { errMsg, isRecord, writeFileAtomic0600 } from "./fsUtils.ts";
+import { DispatchWalStuckError, hasSubmittingDispatchCheckpoint } from "./stateStore.ts";
 
 export type WorkstationTaskKind = "sync_orders" | "sync_stock" | "dispatch" | "reconcile" | "address_sync" | "create_product";
 export type WorkstationTaskStatus = "queued" | "running" | "succeeded" | "retrying" | "paused_auth" | "paused_captcha" | "dead_letter";
@@ -17,38 +19,51 @@ export interface TaskQueueSnapshot {
 export interface WorkstationTaskQueueOptions {
   queuePath?: string | null; dispatchCheckpointPath?: string | null; hasSubmittingDispatch?: () => boolean;
   reconcileBeforeDispatch?: (task: WorkstationQueuedTask) => Promise<void>; isBusy?: () => boolean;
+  getRiskPauseKind?: () => "auth_expired" | "captcha" | undefined;
   busyRetryDelayMs?: number; executor: (task: WorkstationQueuedTask) => Promise<unknown>;
   retryBackoffMs?: readonly number[]; maxAttempts?: number; maxRetainedTasks?: number;
   nowFn?: () => number; onChange?: (snapshot: TaskQueueSnapshot) => void;
 }
 
 const DEFAULT_BACKOFF_MS = [5_000, 15_000, 45_000] as const;
+const TASK_KINDS = new Set<WorkstationTaskKind>(["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"]);
+const TASK_STATUSES = new Set<WorkstationTaskStatus>(["queued", "running", "succeeded", "retrying", "paused_auth", "paused_captcha", "dead_letter"]);
 const BREAKER_STATES = new Set<QueueBreakerState>(["closed", "paused_auth", "paused_captcha", "paused_manual"]);
 const DEDUP_STATUSES = new Set<WorkstationTaskStatus>(["queued", "running", "retrying", "paused_auth", "paused_captcha", "succeeded"]);
 const RESUMABLE_STATUSES = new Set<WorkstationTaskStatus>(["paused_auth", "paused_captcha", "dead_letter", "retrying"]);
 
 export function isWorkstationBusyError(err: unknown): boolean {
-  return /WORKSTATION_BUSY|工作站正忙/i.test(errMsg(err));
+  return classifyWorkstationFault(err).code === "WORKSTATION_BUSY";
 }
 
-export function classifyTaskError(err: unknown): "auth" | "captcha" | "busy" | "transient" {
-  if (isWorkstationBusyError(err)) return "busy";
-  const msg = errMsg(err);
-  if (/^\s*CAPTCHA_REQUIRED:/i.test(msg)) return "captcha";
-  const isCloudAuthScope =
-    err !== null && typeof err === "object" && "authScope" in err && (err as { authScope?: unknown }).authScope === "cloud";
-  if (
-    isCloudAuthScope ||
-    /(?:AUTH_EXPIRED|UNAUTHORIZED|TOKEN_EXPIRED|auth_redirected|auth_login_page|auth_html_response|\bHTTP[_ ]?401\b|登录已?失效|登录已过期|未登录|令牌已过期|凭证已吊销|凭证(?:签名)?无效|缺少.*登录凭证|重新登录)/i.test(msg)
-  ) {
-    return "auth";
+export function classifyTaskError(err: unknown): "auth" | "captcha" | "busy" | "fatal" | "aborted" | "transient" {
+  if (err instanceof DispatchWalStuckError || /DISPATCH_WAL_STUCK/.test(errMsg(err))) {
+    return "fatal";
   }
-  if (
-    /(?:CAPTCHA|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\bbiz_code_400012\b|\b400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b|RISK_PAUSED)/i.test(msg)
-  ) {
-    return "captcha";
+  const { code } = classifyWorkstationFault(err);
+  switch (code) {
+    case "WORKSTATION_BUSY":
+      return "busy";
+    case "DOUDIAN_AUTH_EXPIRED":
+    case "CLOUD_AUTH_EXPIRED":
+      return "auth";
+    case "DOUDIAN_RISK_CHALLENGE":
+    case "DOUDIAN_RATE_LIMITED":
+      return "captcha";
+    case "WRITE_FIREWALL_BLOCKED":
+    case "BIZ_VALIDATION":
+      return "fatal";
+    case "ABORTED":
+      return "aborted";
+    case "CDP_BROWSER_DISCONNECTED":
+    case "CDP_EVAL_TIMEOUT":
+    case "TRANSIENT_OR_UNKNOWN":
+      return "transient";
+    default: {
+      const _exhaustive: never = code;
+      return _exhaustive;
+    }
   }
-  return "transient";
 }
 
 export class WorkstationTaskQueue {
@@ -56,6 +71,7 @@ export class WorkstationTaskQueue {
   private breakerState: QueueBreakerState = "closed";
   private tasks: WorkstationQueuedTask[] = [];
   private draining = false;
+  private drainPromise: Promise<unknown> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -66,6 +82,18 @@ export class WorkstationTaskQueue {
   }
 
   dispose(): void { this.disposed = true; this.clearRetryTimer(); }
+  async waitForIdle(timeoutMs = 5_000): Promise<void> {
+    if (!this.drainPromise) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.drainPromise.catch(() => {}),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(0, timeoutMs)); timer.unref?.(); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   private clearRetryTimer(): void { if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; } }
   private now(): number { return this.opts.nowFn ? this.opts.nowFn() : Date.now(); }
 
@@ -91,18 +119,65 @@ export class WorkstationTaskQueue {
   }
 
   private loadFromDisk(): void {
-    const parsed = readJsonSafe(this.opts.queuePath);
-    if (!isRecord(parsed)) return;
+    const queuePath = this.opts.queuePath;
+    if (!queuePath || !fs.existsSync(queuePath)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(queuePath, "utf8")) as unknown;
+    } catch {
+      const backupPath = `${queuePath}.corrupt-${Date.now()}`;
+      try {
+        fs.copyFileSync(queuePath, backupPath);
+        try { fs.chmodSync(backupPath, 0o600); } catch {}
+      } catch {}
+      return;
+    }
+    if (!isRecord(parsed)) {
+      const backupPath = `${queuePath}.corrupt-${Date.now()}`;
+      try {
+        fs.copyFileSync(queuePath, backupPath);
+        try { fs.chmodSync(backupPath, 0o600); } catch {}
+      } catch {}
+      return;
+    }
     if (typeof parsed.breakerState === "string" && BREAKER_STATES.has(parsed.breakerState as QueueBreakerState)) {
       this.breakerState = parsed.breakerState as QueueBreakerState;
     }
     if (!Array.isArray(parsed.tasks)) return;
     const now = this.now();
     const submitting = Boolean(this.opts.hasSubmittingDispatch?.() || hasSubmittingDispatchCheckpoint(this.opts.dispatchCheckpointPath));
-    this.tasks = (parsed.tasks as WorkstationQueuedTask[]).map((t) => {
-      if (t.status !== "running") return t;
+    const validTasks: WorkstationQueuedTask[] = [];
+    for (const raw of parsed.tasks) {
+      if (
+        !isRecord(raw) ||
+        typeof raw.id !== "string" || !raw.id.trim() ||
+        typeof raw.kind !== "string" || !TASK_KINDS.has(raw.kind as WorkstationTaskKind) ||
+        typeof raw.status !== "string" || !TASK_STATUSES.has(raw.status as WorkstationTaskStatus) ||
+        typeof raw.idempotencyKey !== "string" || !raw.idempotencyKey.trim()
+      ) {
+        continue;
+      }
+      const t: WorkstationQueuedTask = {
+        id: raw.id.trim(),
+        kind: raw.kind as WorkstationTaskKind,
+        idempotencyKey: raw.idempotencyKey.trim(),
+        payload: isRecord(raw.payload) ? raw.payload : {},
+        status: raw.status as WorkstationTaskStatus,
+        attempts: typeof raw.attempts === "number" && Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+        maxAttempts: typeof raw.maxAttempts === "number" && Number.isInteger(raw.maxAttempts) && raw.maxAttempts >= 1 ? raw.maxAttempts : 3,
+        createdAt: typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+        updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
+        ...(typeof raw.nextRetryAt === "number" && Number.isFinite(raw.nextRetryAt) ? { nextRetryAt: raw.nextRetryAt } : {}),
+        ...(typeof raw.lastError === "string" ? { lastError: raw.lastError } : {}),
+        ...(typeof raw.resultSummary === "string" ? { resultSummary: raw.resultSummary } : {}),
+        ...(raw.requiresReconcileBeforeRetry === true ? { requiresReconcileBeforeRetry: true } : {}),
+      };
+      if (t.status !== "running") {
+        validTasks.push(t);
+        continue;
+      }
       if (t.kind === "dispatch") {
-        return {
+        validTasks.push({
           ...t,
           status: "queued",
           requiresReconcileBeforeRetry: true,
@@ -111,10 +186,12 @@ export class WorkstationTaskQueue {
           lastError: submitting
             ? "recovered mid-submit: parcel-center reconciliation required before re-dispatch"
             : t.lastError ?? "recovered dispatch task: reconcile parcel-center before re-dispatch",
-        };
+        });
+      } else {
+        validTasks.push({ ...t, status: "queued", updatedAt: now, lastError: t.lastError ?? "recovered after process restart" });
       }
-      return { ...t, status: "queued", updatedAt: now, lastError: t.lastError ?? "recovered after process restart" };
-    });
+    }
+    this.tasks = validTasks;
   }
 
   private persist(): void {
@@ -172,12 +249,23 @@ export class WorkstationTaskQueue {
     return this.breakerState;
   }
 
-  resume(taskId?: string): { resumedCount: number; breakerState: QueueBreakerState } {
+  resume(
+    taskIdOrFilter?: string | readonly string[],
+    opts?: { includeDeadLetter?: boolean },
+  ): { resumedCount: number; breakerState: QueueBreakerState } {
     const now = this.now();
+    const includeDeadLetter = opts?.includeDeadLetter !== false;
+    const filterSet = Array.isArray(taskIdOrFilter)
+      ? new Set(taskIdOrFilter.map((id) => String(id ?? "").trim()).filter(Boolean))
+      : typeof taskIdOrFilter === "string" && taskIdOrFilter.trim()
+        ? new Set([taskIdOrFilter.trim()])
+        : null;
     this.breakerState = "closed";
     let resumedCount = 0;
     for (const t of this.tasks) {
-      if ((taskId && t.id !== taskId) || !RESUMABLE_STATUSES.has(t.status)) continue;
+      if (filterSet && !filterSet.has(t.id)) continue;
+      if (!RESUMABLE_STATUSES.has(t.status)) continue;
+      if (!includeDeadLetter && t.status === "dead_letter") continue;
       t.status = "queued";
       if (t.attempts >= t.maxAttempts) t.attempts = 0;
       delete t.nextRetryAt;
@@ -192,12 +280,19 @@ export class WorkstationTaskQueue {
   async drain(): Promise<{ processed: number; succeeded: number; failed: number; breakerState: QueueBreakerState }> {
     if (this.draining) return { processed: 0, succeeded: 0, failed: 0, breakerState: this.breakerState };
     this.draining = true;
+    const run = (async () => {
     let processed = 0, succeeded = 0, failed = 0, deferredByBusy = false;
     try {
       while (!this.disposed && this.breakerState === "closed") {
         const now = this.now();
         const next = [...this.tasks].reverse().find((t) => t.status === "queued" || (t.status === "retrying" && (t.nextRetryAt ?? 0) <= now));
         if (!next) break;
+        const riskKind = this.opts.getRiskPauseKind?.();
+        if (riskKind) {
+          this.breakerState = riskKind === "auth_expired" ? "paused_auth" : "paused_captcha";
+          this.persist();
+          break;
+        }
         if (this.opts.isBusy?.()) { deferredByBusy = true; break; }
 
         next.status = "running";
@@ -230,6 +325,28 @@ export class WorkstationTaskQueue {
             this.persist();
             break;
           }
+          if (kind === "aborted") {
+            next.attempts = Math.max(0, next.attempts - 1);
+            next.lastError = errMsg(err).slice(0, 300);
+            if (next.kind === "dispatch") {
+              next.requiresReconcileBeforeRetry = true;
+              next.payload = { ...(next.payload ?? {}), reconcileBeforeDispatch: true };
+            }
+            if (this.disposed) {
+              next.status = "queued";
+            } else {
+              const rk = this.opts.getRiskPauseKind?.();
+              if (rk) {
+                next.status = rk === "auth_expired" ? "paused_auth" : "paused_captcha";
+                this.breakerState = next.status;
+              } else {
+                next.status = "queued";
+                this.breakerState = "paused_manual";
+              }
+            }
+            this.persist();
+            break;
+          }
           failed++;
           next.lastError = errMsg(err).slice(0, 300);
           if (next.kind === "dispatch") {
@@ -239,7 +356,7 @@ export class WorkstationTaskQueue {
           if (kind === "auth" || kind === "captcha") {
             next.status = kind === "auth" ? "paused_auth" : "paused_captcha";
             this.breakerState = next.status;
-          } else if (next.attempts >= next.maxAttempts) {
+          } else if (kind === "fatal" || next.attempts >= next.maxAttempts) {
             next.status = "dead_letter";
           } else {
             const backoffs = this.opts.retryBackoffMs ?? DEFAULT_BACKOFF_MS;
@@ -253,7 +370,11 @@ export class WorkstationTaskQueue {
       return { processed, succeeded, failed, breakerState: this.breakerState };
     } finally {
       this.draining = false;
+      this.drainPromise = null;
       this.scheduleRetryTimer(deferredByBusy ? (this.opts.busyRetryDelayMs ?? 1500) : undefined);
     }
+    })();
+    this.drainPromise = run;
+    return run;
   }
 }

@@ -4,7 +4,7 @@ import {
   type DoudianListingDraftSpec,
   type DoudianListingResult,
 } from "@wxtz/shared";
-import { attemptAriaSelectorHeal, type DoudianLocatorsConfig } from "../ariaHealer.ts";
+import { attemptAriaSelectorHeal, loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 import { DEFAULT_XLSX_FALLBACK_DIR, generateProductImportXlsx, writeFallbackXlsxToDisk } from "../xlsxFallback.ts";
 
@@ -21,29 +21,45 @@ export async function runProductCloneWriter(
   if (!precheck.valid) throw new Error(`建品前置校验拦截：${precheck.errors.join("；")}`);
 
   const cloneUrl = buildDoudianTemplateCloneUrl(spec.templateProductId, spec.leafCategoryId);
-  const execRes = await opts.transport.executeCloneListing({
+  const evalReadback = (res: Awaited<ReturnType<EgoBrowserTransport["executeCloneListing"]>>) => {
+    const rb = res.readback;
+    const titleMatched = rb.title.trim() === spec.title.trim();
+    const skuMatched = spec.skus.length > 0 && rb.skuCodes.length === spec.skus.length && spec.skus.every((s, i) => rb.skuCodes[i]?.trim() === s.skuCode.trim());
+    const priceMatched = rb.pricesFen.length === spec.skus.length && spec.skus.every((s, i) => rb.pricesFen[i] === s.priceFen);
+    const stockMatched = rb.stocks.length === spec.skus.length && spec.skus.every((s, i) => rb.stocks[i] === s.initialSafeStock);
+    return { rb, titleMatched, skuMatched, priceMatched, stockMatched, allOk: Boolean(res.ok && titleMatched && skuMatched && priceMatched && stockMatched) };
+  };
+
+  let execRes = await opts.transport.executeCloneListing({
     cloneUrl, spec, locators: opts.locators.writers.productClone, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
   });
-  const rb = execRes.readback;
-  const titleMatched = rb.title.trim() === spec.title.trim();
-  const skuMatched = spec.skus.length > 0 && rb.skuCodes.length === spec.skus.length && spec.skus.every((s, i) => rb.skuCodes[i]?.trim() === s.skuCode.trim());
-  const priceMatched = rb.pricesFen.length === spec.skus.length && spec.skus.every((s, i) => rb.pricesFen[i] === s.priceFen);
-  const stockMatched = rb.stocks.length === spec.skus.length && spec.skus.every((s, i) => rb.stocks[i] === s.initialSafeStock);
+  let check = evalReadback(execRes);
 
-  if (!execRes.ok || !titleMatched || !skuMatched || !priceMatched || !stockMatched) {
-    if (execRes.ariaSnapshot && opts.healerUrl) {
-      const targetFieldKey = !titleMatched ? "titleInput" : !skuMatched ? "erpCodeInput" : "stockInput";
-      await attemptAriaSelectorHeal({
-        healerUrl: opts.healerUrl, healerApiKey: opts.healerApiKey, overridePath: opts.overridePath,
-        section: "productClone", fieldKey: targetFieldKey, failedSelector: opts.locators.writers.productClone[targetFieldKey]!,
-        ariaSnapshot: execRes.ariaSnapshot,
-        verifyCandidate: async (candidateSelector) => {
-          try {
-            return Boolean((await opts.transport.executeCloneListing({ cloneUrl, spec, locators: opts.locators.writers.productClone, verifySelectorOnly: { fieldKey: targetFieldKey, candidateSelector } })).ok);
-          } catch { return false; }
-        },
+  if (!check.allOk && execRes.ariaSnapshot && opts.healerUrl) {
+    const targetFieldKey = !check.titleMatched ? "titleInput" : !check.skuMatched ? "erpCodeInput" : "stockInput";
+    const healed = await attemptAriaSelectorHeal({
+      healerUrl: opts.healerUrl, healerApiKey: opts.healerApiKey, overridePath: opts.overridePath,
+      section: "productClone", fieldKey: targetFieldKey, failedSelector: opts.locators.writers.productClone[targetFieldKey]!,
+      ariaSnapshot: execRes.ariaSnapshot,
+      verifyCandidate: async (candidateSelector) => {
+        try {
+          return Boolean((await opts.transport.executeCloneListing({ cloneUrl, spec, locators: opts.locators.writers.productClone, verifySelectorOnly: { fieldKey: targetFieldKey, candidateSelector } })).ok);
+        } catch { return false; }
+      },
+    });
+    if (healed.healed && healed.selector) {
+      const nextLoc = opts.overridePath
+        ? loadEffectiveLocators(opts.overridePath).writers.productClone
+        : { ...opts.locators.writers.productClone, [targetFieldKey]: healed.selector };
+      execRes = await opts.transport.executeCloneListing({
+        cloneUrl, spec, locators: nextLoc, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
       });
+      check = evalReadback(execRes);
     }
+  }
+
+  if (!check.allOk) {
+    const { rb, titleMatched, skuMatched, priceMatched, stockMatched } = check;
     const fallback = generateProductImportXlsx([spec]);
     const filePath = writeFallbackXlsxToDisk(fallback, opts.fallbackOutputDir ?? DEFAULT_XLSX_FALLBACK_DIR);
     return {
@@ -57,6 +73,6 @@ export async function runProductCloneWriter(
   }
   return {
     ok: true, driver: "ego_cdp", mode: execRes.mode, ...(execRes.productId ? { productId: execRes.productId } : {}),
-    readbackVerified: rb, ...(precheck.warnings.length > 0 ? { warnings: precheck.warnings } : {}),
+    readbackVerified: check.rb, ...(precheck.warnings.length > 0 ? { warnings: precheck.warnings } : {}),
   };
 }

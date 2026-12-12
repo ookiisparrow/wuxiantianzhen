@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, REGION_LABELS, toCstDate, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, REGION_LABELS, isAllowedExternalEndpointUrl, maskAlertWebhookUrl, toCstDate, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -138,9 +138,10 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
     if (m.legalEntityId !== undefined) assertStr(m.legalEntityId, "finance.legalEntityId", 64);
     checkInts(m, "finance", [["monthlyRevenueTaxAlertFen", 1], ["taxBrakeFen", 1], ["solePropMonthlyCeilingFen", 1]]);
     const a = m.monthlyRevenueTaxAlertFen as number | undefined, b = m.taxBrakeFen as number | undefined, c = m.solePropMonthlyCeilingFen as number | undefined;
+    const isLtd = m.legalEntityId === "ltd";
     if (a !== undefined && b !== undefined && b < a) badCfg("配置项 finance.taxBrakeFen 不得低于 finance.monthlyRevenueTaxAlertFen");
-    if (b !== undefined && c !== undefined && b > c) badCfg("配置项 finance.taxBrakeFen 不得高于 finance.solePropMonthlyCeilingFen");
-    if (a !== undefined && c !== undefined && a > c) badCfg("配置项 finance.monthlyRevenueTaxAlertFen 不得高于 finance.solePropMonthlyCeilingFen");
+    if (!isLtd && b !== undefined && c !== undefined && b > c) badCfg("配置项 finance.taxBrakeFen 不得高于 finance.solePropMonthlyCeilingFen");
+    if (!isLtd && a !== undefined && c !== undefined && a > c) badCfg("配置项 finance.monthlyRevenueTaxAlertFen 不得高于 finance.solePropMonthlyCeilingFen");
   },
   yarn: (m) => checkInts(m, "yarn", [["skeinRedeemUnitFen", 1], ["shippingFeeFen", 0], ["shippingFeeInProvFen", 0], ["shippingFeeCrossProvFen", 0], ["minShipSkeins", 1, 100]]),
   settlementPolicy: (m) => checkInts(m, "settlementPolicy", [["douyinReturnAdvanceBp", 1, 10000]]),
@@ -175,15 +176,83 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
   },
 };
 export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => { CRITICAL_VALIDATORS[key]?.(merged); };
-const PROTECTED_EXACT = new Set(["settlementBatchLock", "ledgerReconcileCheckpoint", "analyticsSnapshot"]);
+const PROTECTED_EXACT = new Set(["settlementBatchLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
 const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
+export interface CloudAlertWebhookConfigValue {
+  url: string;
+  enabled: boolean;
+}
+export interface MaskedCloudAlertWebhookView {
+  enabled: boolean;
+  hasUrl: boolean;
+  maskedUrl: string;
+  source: "env" | "db" | "none";
+}
+export async function saveCloudAlertWebhookConfig(
+  db: DbAdapter,
+  patch: { url?: string; enabled?: boolean },
+  nowUtcMs: number = Date.now(),
+  updatedBy = "admin",
+): Promise<MaskedCloudAlertWebhookView> {
+  const prevDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  const prevUrl = readTrimmedConfigString(prevDoc, "url") ?? "";
+  const prevEnabled = readConfigValue<boolean>(prevDoc, "enabled", true);
+  let nextUrl = prevUrl;
+  if (patch.url !== undefined) {
+    const clean = String(patch.url ?? "").trim();
+    if (clean && !isAllowedExternalEndpointUrl(clean)) {
+      badCfg("告警 Webhook 地址必须为公网可访问的 https://（或本机调试）有效 URL");
+    }
+    nextUrl = clean;
+  }
+  const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prevEnabled;
+  const val: CloudAlertWebhookConfigValue = { url: nextUrl, enabled: nextEnabled };
+  await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, {
+    _id: "alertWebhook",
+    value: { ...val },
+    updatedBy,
+    updatedAt: nowUtcMs,
+  });
+  return readMaskedCloudAlertWebhook(db);
+}
+export async function resolveCloudAlertWebhookUrl(db: DbAdapter): Promise<string> {
+  const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  if (doc) {
+    const enabled = readConfigValue<boolean>(doc, "enabled", true);
+    if (enabled === false) return "";
+    return readTrimmedConfigString(doc, "url") ?? "";
+  }
+  return String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+}
+export async function readMaskedCloudAlertWebhook(db: DbAdapter): Promise<MaskedCloudAlertWebhookView> {
+  const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  if (doc) {
+    const url = readTrimmedConfigString(doc, "url") ?? "";
+    const enabled = readConfigValue<boolean>(doc, "enabled", true);
+    return {
+      enabled: Boolean(enabled),
+      hasUrl: Boolean(url),
+      maskedUrl: url ? maskAlertWebhookUrl(url) : "",
+      source: url ? "db" : "none",
+    };
+  }
+  const envUrl = String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+  if (envUrl) {
+    return { enabled: true, hasUrl: true, maskedUrl: maskAlertWebhookUrl(envUrl), source: "env" };
+  }
+  return { enabled: true, hasUrl: false, maskedUrl: "", source: "none" };
+}
 export async function mergeSystemConfig(
   db: DbAdapter, key: string, patch: Record<string, unknown>, nowUtcMs: number = Date.now(), validator?: ConfigValidator, updatedBy?: string,
 ): Promise<SystemConfigDoc> {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey || !isPlainRecord(patch)) badCfg("配置项 key 与对象 patch 不能为空");
-  if (isHardProtectedConfigKey(cleanKey) || (cleanKey === "dailyReconcile" && updatedBy !== "system_cron")) {
+  if (
+    isHardProtectedConfigKey(cleanKey) ||
+    (cleanKey === "dailyReconcile" && updatedBy !== "system_cron") ||
+    (cleanKey === "workstationHeartbeat" && updatedBy !== "workstation" && updatedBy !== "system_cron")
+  ) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");
   }
   const cleanPatch: Record<string, unknown> = {};

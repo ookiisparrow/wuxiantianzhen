@@ -1,0 +1,70 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { stripTypeScriptTypes } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SRC_FILE = path.join(ROOT, "packages/shared/src/doudian/rulesCore.ts");
+const ADMIN_OUT = path.join(ROOT, "packages/admin/src/sharedDoudianRules.js");
+const INPAGE_OUT = path.join(ROOT, "packages/workstation/src/ego/sharedRulesSnippet.ts");
+
+function cleanStripped(raw) {
+  return raw
+    .replace(/\r\n/g, "\n")
+    .replace(/^[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim() + "\n";
+}
+
+export function buildSharedBrowserArtifacts() {
+  const tsSource = fs.readFileSync(SRC_FILE, "utf8");
+  if (/^\s*import\s+/m.test(tsSource)) {
+    throw new Error("packages/shared/src/doudian/rulesCore.ts must remain zero-import for browser & in-page generation");
+  }
+  const strippedEsm = cleanStripped(stripTypeScriptTypes(tsSource, { mode: "strip" }));
+  const adminJs = `// AUTO-GENERATED FROM packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${strippedEsm}`;
+
+  const strippedBody = cleanStripped(strippedEsm.replace(/^export\s+(?=(?:const|let|var|function|async\s+function)\b)/gm, ""));
+  const inPageBody = `if (!globalThis.__wxtzSharedRules) {\n  globalThis.__wxtzSharedRules = (() => {\n${strippedBody}\nreturn {\n  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,\n  CANCELLED_DOUDIAN_TRACK_STATUSES,\n  AFTERSALE_CLOSED_TEXT_STRIP_RE,\n  matchKnownCarrierCode,\n  normalizeCarrierCodeRaw,\n  normalizeCarrierCode,\n  normalizeCarrierCodeForCsv,\n  inferCarrierCodeFromTrackingNo,\n  extractDoudianOrderTags,\n  isCorruptedExcelOrderId,\n  classifyDoudianAftersaleStage,\n  classifyAftersaleStatusText,\n  isClosedDoudianChildSkuItem,\n  hasActiveDoudianItemAftersale,\n};\n  })();\n}\n`;
+  const inPageTs = `// AUTO-GENERATED FROM packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\nexport const SHARED_DOUDIAN_RULES_JS: string = ${JSON.stringify(inPageBody)};\n`;
+
+  return { adminJs, inPageTs };
+}
+
+export function syncSharedBrowser({ checkOnly = false } = {}) {
+  const { adminJs, inPageTs } = buildSharedBrowserArtifacts();
+  const targets = [
+    { filePath: ADMIN_OUT, expected: adminJs, label: "packages/admin/src/sharedDoudianRules.js" },
+    { filePath: INPAGE_OUT, expected: inPageTs, label: "packages/workstation/src/ego/sharedRulesSnippet.ts" },
+  ];
+
+  if (checkOnly) {
+    const stale = [];
+    for (const t of targets) {
+      const actual = fs.existsSync(t.filePath) ? fs.readFileSync(t.filePath, "utf8") : null;
+      if (actual !== t.expected) stale.push(t.label);
+    }
+    if (stale.length > 0) {
+      throw new Error(`Shared browser/in-page rule artifacts are out of sync: ${stale.join(", ")}. Run: node scripts/sync-shared-browser.mjs`);
+    }
+    return { ok: true, checked: targets.map((t) => t.label) };
+  }
+
+  for (const t of targets) {
+    fs.mkdirSync(path.dirname(t.filePath), { recursive: true });
+    fs.writeFileSync(t.filePath, t.expected, "utf8");
+  }
+  return { ok: true, written: targets.map((t) => t.label) };
+}
+
+if (Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const checkOnly = process.argv.includes("--check");
+  try {
+    const res = syncSharedBrowser({ checkOnly });
+    console.log(JSON.stringify(res));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+}

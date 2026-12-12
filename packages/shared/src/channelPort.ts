@@ -86,11 +86,14 @@ export interface ParcelsReconcileResult {
   driver: ChannelDriverKind; newlyPickedUp: number; newlySigned: number;
   pickupScheduledOnly: number; anomaliesReported: number; billsReconciled: number; billsNotFound: number;
   parcelsNotFound?: number;
+  parcelCasConflictCount?: number;
   billCasConflictCount?: number;
+  billSkippedReversals?: number;
+  billNegativeNetCount?: number;
 }
 export type WeaverAddressSyncAction =
   | { kind: "prefill_new"; weaverId: string; weaverNo?: string; alias?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string; smartFillLine?: string }
-  | { kind: "verify_delete_3locks"; weaverId?: string; weaverNo: string; inFlightPackageCount?: number | null };
+  | { kind: "verify_delete_3locks"; weaverId?: string; weaverNo: string; inFlightPackageCount?: number | null; allowDirtyAddressReplace?: boolean };
 export interface WeaverAddressSyncResult {
   driver: ChannelDriverKind; readyForSmsInput?: boolean; safeToDelete?: boolean; blockReason?: string;
   addAddressBlockedToday?: boolean; normalAddressCount?: number;
@@ -105,6 +108,8 @@ export interface SalesChannelPort {
   reconcileParcelsAndBills(): Promise<ParcelsReconcileResult>;
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult>;
   triggerExportReport?(params: DoudianExportTriggerParams): Promise<DoudianExportTriggerResult>;
+  cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+  executeAutoReshipTasks?(opts?: { assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo?: string) => void; checkSameCloudEnv?: () => boolean }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
 }
 export const DEFAULT_DOUDIAN_GOLDEN_TEMPLATE = Object.freeze({
   templateProductId: "3858030749064233873", leafCategoryId: "1000005698", markerTag: "[母版勿删]",

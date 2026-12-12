@@ -93,16 +93,32 @@ export function evaluateHostPowerPolicy(pmsetRaw) {
   const diskMatch = /^\s*disksleep\s+(\d+)/m.exec(raw);
   const sleepMin = sleepMatch ? Number(sleepMatch[1]) : null;
   const diskSleepMin = diskMatch ? Number(diskMatch[1]) : null;
-  if (sleepMin === null || sleepMin === 0) {
-    return { ok: true, sleepMin, diskSleepMin, warning: "", fixCommand: "" };
+  if (sleepMin === null) {
+    return {
+      ok: false,
+      sleepMin,
+      diskSleepMin,
+      warning: "无法解析宿主机 Mac 休眠策略（pmset -g 未返回 sleep 字段），请确认已关闭自动休眠",
+      fixCommand: FIX_POWER_CMD,
+    };
   }
-  return {
-    ok: false,
-    sleepMin,
-    diskSleepMin,
-    warning: `宿主机 Mac 设定 ${sleepMin} 分钟后自动休眠，会中断无人值守发件与定时巡航`,
-    fixCommand: FIX_POWER_CMD,
-  };
+  const issues = [];
+  if (sleepMin > 0) {
+    issues.push(`宿主机 Mac 设定 ${sleepMin} 分钟后自动休眠`);
+  }
+  if (diskSleepMin !== null && diskSleepMin > 0) {
+    issues.push(`磁盘休眠 disksleep=${diskSleepMin} 分钟`);
+  }
+  if (issues.length > 0) {
+    return {
+      ok: false,
+      sleepMin,
+      diskSleepMin,
+      warning: `${issues.join("，")}，会中断无人值守发件与定时巡航`,
+      fixCommand: FIX_POWER_CMD,
+    };
+  }
+  return { ok: true, sleepMin, diskSleepMin, warning: "", fixCommand: "" };
 }
 
 export function evaluateDaemonPortStatus({ launchdPid, listeningPids, httpOk, port }) {
@@ -133,17 +149,33 @@ async function verifyServiceOnline(svc, verb, suffix = "") {
   if (evalRes.state !== "ONLINE") throw new Error(`${svc.title} 健康检查未通过，请查看 ${path.join(LOG_DIR, `${svc.key}.err.log`)}`);
 }
 
+async function waitForServiceStopped(svc, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pid = getLaunchdPid(svc.label);
+    const listening = getListeningPidsOnPort(svc.port);
+    const portFree = listening === null || listening.length === 0;
+    if (pid === null && portFree) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return getLaunchdPid(svc.label) === null;
+}
+
 async function cmdInstall(targets) {
   if (process.platform !== "darwin") throw new Error("当前脚本仅支持 macOS LaunchAgent。");
+  const [major, minor] = String(process.versions.node || "0.0").split(".").map(Number);
+  if (!(major > 22 || (major === 22 && minor >= 9))) {
+    throw new Error(`需要 Node >= 22.9.0 才能安装后台守护进程（当前 v${process.versions.node}，可执行文件 ${NODE_BIN}）。`);
+  }
   execFileSync(NODE_BIN, [path.join(REPO_ROOT, "scripts", "link-workspaces.mjs")], { stdio: "inherit" });
   fs.mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
   fs.mkdirSync(LOG_DIR, { recursive: true });
   for (const svc of targets) {
     const p = plistPathFor(svc);
     runLaunchctl(["bootout", `gui/${UID}/${svc.label}`], true);
+    await waitForServiceStopped(svc, 5_000);
     fs.writeFileSync(p, buildPlist(svc), "utf8");
     runLaunchctl(["bootstrap", `gui/${UID}`, p]);
-    runLaunchctl(["kickstart", "-k", `gui/${UID}/${svc.label}`], true);
     await verifyServiceOnline(svc, "", `, plist: ${p}`);
   }
 }
@@ -152,7 +184,24 @@ async function cmdRestart(targets) {
   for (const svc of targets) {
     const p = plistPathFor(svc);
     if (!fs.existsSync(p)) throw new Error(`${svc.title} 尚未安装 (${p})，请先执行 node scripts/manage-daemons.mjs install`);
-    runLaunchctl(["kickstart", "-k", `gui/${UID}/${svc.label}`]);
+    const printOut = runLaunchctl(["print", `gui/${UID}/${svc.label}`], true);
+    const isLoaded = /\b(?:state|pid|path)\s*=/.test(printOut);
+    const oldPid = getLaunchdPid(svc.label);
+    if (!isLoaded) {
+      runLaunchctl(["bootstrap", `gui/${UID}`, p]);
+    } else {
+      runLaunchctl(["kickstart", "-k", `gui/${UID}/${svc.label}`]);
+    }
+    if (oldPid) {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const curPid = getLaunchdPid(svc.label);
+        const portPids = getListeningPidsOnPort(svc.port);
+        const oldStillListening = Array.isArray(portPids) && portPids.includes(oldPid);
+        if (curPid !== oldPid && !oldStillListening) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
     await verifyServiceOnline(svc, "restarted ");
   }
 }
@@ -181,10 +230,11 @@ async function cmdStatus(targets) {
   }
 }
 
-function cmdUninstall(targets) {
+async function cmdUninstall(targets) {
   for (const svc of targets) {
     const p = plistPathFor(svc);
     runLaunchctl(["bootout", `gui/${UID}/${svc.label}`], true);
+    await waitForServiceStopped(svc, 5_000);
     if (fs.existsSync(p)) fs.unlinkSync(p);
     console.log(`[daemon] uninstalled ${svc.label} (${svc.title})`);
   }
@@ -196,6 +246,6 @@ if ((process.argv[1] ? path.resolve(process.argv[1]) : "") === fileURLToPath(imp
   if (action === "install") await cmdInstall(targets);
   else if (action === "restart") await cmdRestart(targets);
   else if (action === "status") await cmdStatus(targets);
-  else if (action === "uninstall") cmdUninstall(targets);
+  else if (action === "uninstall") await cmdUninstall(targets);
   else { console.error("Usage: node scripts/manage-daemons.mjs <install|restart|status|uninstall> [all|workstation|admin]"); process.exit(1); }
 }

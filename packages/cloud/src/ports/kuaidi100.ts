@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, asNonNegativeFen, type AddressDoc, type Fen } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asNonNegativeFen, toCstDate, type AddressDoc, type Fen } from "@wxtz/shared";
 import type { LogisticsPort } from "./index.ts";
 import { assertRequiredEnvs, fetchJsonChecked, isPlainRecord, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl } from "./http.ts";
 
@@ -14,7 +14,9 @@ export interface Kuaidi100Config {
 }
 export interface Kuaidi100AckResponse { result: boolean; returnCode: string; message: string }
 export interface NormalizedKuaidi100Webhook {
-  packageId?: string; taskId?: string; orderId?: string; state: string; trackingNo?: string; carrierCode?: string; shippingCostFen?: Fen; rawStatusCode?: string;
+  packageId?: string; thirdOrderId?: string; taskId?: string; orderId?: string; state: string;
+  trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; pickupCode?: string;
+  shippingCostFen?: Fen; rawStatusCode?: string;
 }
 const IN_PROGRESS_STATUS_CODES = new Set(["0", "1", "2", "3", "4", "5", "6", "7", "8", "16", "100", "101", "102", "103", "200", "201", "202", "203", "400", "600", "601"]);
 const SPECIAL_STATUS_TO_STATE: Readonly<Record<string, string>> = { "9": "cancelled", "10": "picked_up", "11": "pickup_failed", "12": "transit_alert", "13": "signed", "14": "transit_alert", "15": "settled_fee", "99": "cancelled", "610": "pickup_failed" };
@@ -65,18 +67,44 @@ export function parseYuanStringToFen(raw: unknown, opts?: { allowSubFenRounding?
   return asNonNegativeFen(Number.parseInt(m[1]!, 10) * 100 + Number.parseInt(fracRaw.slice(0, 2).padEnd(2, "0"), 10) + carry);
 }
 export const formatFenToYuanString = (fen: Fen): string => { const s = asNonNegativeFen(fen); return `${Math.floor(s / 100)}.${String(s % 100).padStart(2, "0")}`; };
-export function parsePickupWindow(windowText?: string): { dayType?: "今天" | "明天" | "后天"; pickupStartTime?: string; pickupEndTime?: string } {
+export function parsePickupWindow(windowText?: string, nowUtcMs?: number): { dayType?: "今天" | "明天" | "后天"; pickupStartTime?: string; pickupEndTime?: string } {
   const text = windowText?.trim() ?? "";
   if (!text) return {};
   const out: { dayType?: "今天" | "明天" | "后天"; pickupStartTime?: string; pickupEndTime?: string } = {};
   const dm = /(今天|明天|后天)/.exec(text);
   if (dm) out.dayType = dm[1] as "今天" | "明天" | "后天";
+  let startMin: number | undefined, endMin: number | undefined;
   const tm = /(\d{1,2}):(\d{2})\s*[-~至]\s*(\d{1,2}):(\d{2})/.exec(text);
   if (tm) {
     const [sh, sm, eh, em] = [Number(tm[1]!), Number(tm[2]!), Number(tm[3]!), Number(tm[4]!)];
     if (sh >= 0 && sh <= 23 && sm >= 0 && sm <= 59 && eh >= 0 && eh <= 23 && em >= 0 && em <= 59 && sh * 60 + sm < eh * 60 + em) {
+      startMin = sh * 60 + sm;
+      endMin = eh * 60 + em;
       out.pickupStartTime = `${String(sh).padStart(2, "0")}:${String(sm).padStart(2, "0")}`;
       out.pickupEndTime = `${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
+    }
+  }
+  if (typeof nowUtcMs === "number" && Number.isFinite(nowUtcMs) && endMin !== undefined && startMin !== undefined) {
+    if (!out.dayType) out.dayType = "今天";
+    if (out.dayType === "今天") {
+      const cst = toCstDate(nowUtcMs);
+      const nowMin = cst.getUTCHours() * 60 + cst.getUTCMinutes();
+      if (endMin <= nowMin + 30 || nowMin >= 17 * 60) {
+        out.dayType = "明天";
+        out.pickupStartTime = "09:00";
+        out.pickupEndTime = "11:00";
+      } else if (startMin <= nowMin + 15) {
+        const nextStartH = Math.min(16, cst.getUTCHours() + 1);
+        const nextEndH = Math.min(18, nextStartH + 2);
+        if (nextEndH > nextStartH && nextStartH * 60 >= nowMin + 15) {
+          out.pickupStartTime = `${String(nextStartH).padStart(2, "0")}:00`;
+          out.pickupEndTime = `${String(nextEndH).padStart(2, "0")}:00`;
+        } else {
+          out.dayType = "明天";
+          out.pickupStartTime = "09:00";
+          out.pickupEndTime = "11:00";
+        }
+      }
     }
   }
   return out;
@@ -111,11 +139,20 @@ export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): 
     if (FREIGHT_BEARING_STATES.has(state)) shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true });
     else { try { shippingCostFen = parseYuanStringToFen(rawFreight, { allowSubFenRounding: true }); } catch { shippingCostFen = undefined; } }
   }
+  const thirdOrderId = pickNonEmptyString(dataObj?.thirdOrderId, raw.thirdOrderId, dataObj?.orderNum, raw.orderNum);
+  const derivedPkgId = thirdOrderId ? thirdOrderId.replace(/_r\d+$/, "") : undefined;
+  const packageId = pickNonEmptyString(raw.packageId, dataObj?.packageId) ?? (derivedPkgId && derivedPkgId.startsWith("pkg_") ? derivedPkgId : undefined);
+  const courierName = pickNonEmptyString(raw.courierName, dataObj?.courierName, dataObj?.courierManName, raw.courierManName);
+  const courierPhone = pickNonEmptyString(raw.courierPhone, raw.courierMobile, dataObj?.courierMobile, dataObj?.courierPhone, dataObj?.courierManMobile);
+  const pickupCode = pickNonEmptyString(raw.pickupCode, dataObj?.pickupCode, dataObj?.checkCode, raw.checkCode);
   return {
-    packageId: pickNonEmptyString(raw.packageId, dataObj?.packageId), taskId: pickNonEmptyString(dataObj?.taskId, raw.taskId),
+    packageId, ...(thirdOrderId ? { thirdOrderId } : {}), taskId: pickNonEmptyString(dataObj?.taskId, raw.taskId),
     orderId: pickNonEmptyString(dataObj?.orderId, raw.orderId), state,
     trackingNo: pickNonEmptyString(raw.trackingNo, dataObj?.kuaidinum, raw.kuaidinum, dataObj?.nu, raw.nu),
     carrierCode: pickNonEmptyString(raw.carrierCode, dataObj?.kuaidicom, raw.kuaidicom, dataObj?.com, raw.com),
+    ...(courierName ? { courierName } : {}),
+    ...(courierPhone ? { courierPhone } : {}),
+    ...(pickupCode ? { pickupCode } : {}),
     shippingCostFen, rawStatusCode,
   };
 }
@@ -146,7 +183,7 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
         throw new AppError(ERROR_CODES.VALIDATION_ERROR, "预约上门取件缺少完整的寄件或收件地址信息");
       }
       const isPrepaid = (params.billingMode ?? "platform_prepaid") === "platform_prepaid", method = isPrepaid ? "bOrder" : "cOrder";
-      const carrier = params.carrierCode?.trim() || config.defaultCarrierCode, win = parsePickupWindow(params.pickupWindow);
+      const carrier = params.carrierCode?.trim() || config.defaultCarrierCode, win = parsePickupWindow(params.pickupWindow, nowUtcMs());
       const thirdOrderId = params.thirdOrderId?.trim() || params.packageId.trim();
       const env = await postSignedForm(isPrepaid ? borderUrl : corderUrl, method, {
         recManName: params.receiver.contactName.trim(), recManMobile: params.receiver.contactPhone.trim(), recManPrintAddr: recAddr,

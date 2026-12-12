@@ -1,5 +1,9 @@
+import fs from "node:fs";
 import {
+  classifyWorkstationFault,
   evaluatePageCaptureOverflow,
+  inferCarrierCodeFromTrackingNo,
+  normalizeCarrierCode,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
@@ -20,6 +24,7 @@ import {
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import {
+  buildParentOrderIdByTarget,
   commitDouyinBatchToCloud,
   evaluateDispatchSnapshots,
   evaluateStockSyncNeed,
@@ -149,11 +154,13 @@ export async function batchLookupFulfillmentCards(
 }
 
 function assertBizOk(obj: Record<string, unknown>, label: string, noun: string, failMsg: string): void {
-  const errCode = obj.err_no ?? obj.errno ?? obj.st ?? obj.code;
-  const codeStr = errCode === undefined || errCode === null ? "" : String(errCode).trim();
-  if (codeStr && codeStr !== "0") {
-    const msg = String(obj.msg ?? obj.message ?? obj.sub_msg ?? `错误码 ${codeStr}`);
-    throw new Error(`${label}${noun}接口返回错误（${msg}），${failMsg}`);
+  for (const errCode of [obj.err_no, obj.errno, obj.st, obj.code, obj.status_code, obj.sub_code]) {
+    if (errCode === undefined || errCode === null) continue;
+    const codeStr = String(errCode).trim();
+    if (codeStr && codeStr !== "0") {
+      const msg = String(obj.msg ?? obj.message ?? obj.sub_msg ?? `错误码 ${codeStr}`);
+      throw new Error(`${label}${noun}接口返回错误（${msg}），${failMsg}`);
+    }
   }
 }
 
@@ -209,8 +216,10 @@ function isFirstPageUrl(url: string): boolean {
 function isolateRefundedDispatchGroups(
   groups: readonly DoudianDispatchGroupItem[],
   refundedSet: ReadonlySet<string>,
+  opts?: { onlyEligibleNow?: boolean; nowMs?: number },
 ): { groups: DoudianDispatchGroupItem[]; isolatedDetails: NonNullable<DispatchWaveResult["details"]> } {
   if (refundedSet.size === 0) return { groups: [...groups], isolatedDetails: [] };
+  const nowMs = opts?.nowMs ?? Date.now();
   const isRefundedId = (id: string): boolean => {
     const clean = id.trim();
     return Boolean(clean) && (refundedSet.has(clean) || refundedSet.has(stripSyntheticChildSuffix(clean)));
@@ -243,7 +252,10 @@ function isolateRefundedDispatchGroups(
       });
       if (healthyPkgs.length === 0) continue;
       const healthyAllIds = [...new Set(healthyPkgs.flatMap((p) => p.externalOrderIds))];
-      const healthyUnscheduled = healthyPkgs.filter((p) => !(p.shipmentStatus === "pickup_scheduled" || Boolean(p.trackingNo)));
+      const healthyUnscheduled = healthyPkgs.filter((p) =>
+        !(p.shipmentStatus === "pickup_scheduled" || Boolean(p.trackingNo)) &&
+        !(opts?.onlyEligibleNow && typeof p.dispatchEligibleAt === "number" && p.dispatchEligibleAt > nowMs),
+      );
       const healthyUnschedIds = [...new Set(healthyUnscheduled.flatMap((p) => p.externalOrderIds))];
       if (healthyUnschedIds.length === 0) continue;
       kept.push({
@@ -323,7 +335,8 @@ export function assertValidAftersaleCapture(afterCap: PassiveCaptureResult, labe
 export class DoudianEgoCdpDriver implements SalesChannelPort {
   readonly driverKind = "ego_cdp" as const;
   private readonly opts: EgoCdpDriverOptions;
-  private readonly locators: DoudianLocatorsConfig;
+  private locators: DoudianLocatorsConfig;
+  private locatorsOverrideMtimeMs: number | null = null;
   private readonly learnedProductIdBySku = new Map<string, string>();
   private readonly unmatchedSkuUntil = new Map<string, number>();
   private syncCursors: SyncCursorsState;
@@ -332,12 +345,41 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   constructor(opts: EgoCdpDriverOptions) {
     this.opts = opts;
     this.shouldAbortFn = opts.shouldAbort;
-    this.locators = opts.locators ?? loadEffectiveLocators(opts.overridePath);
+    this.locatorsOverrideMtimeMs = opts.overridePath ? this.readOverrideMtimeMs() : null;
+    this.locators = this.buildEffectiveLocators();
     this.syncCursors = { ...(opts.initialSyncCursors ?? {}) };
     for (const [k, v] of Object.entries(opts.initialLearnedProductIds ?? {})) {
       const sku = k.trim().toUpperCase(), pid = String(v ?? "").trim();
       if (sku && pid) this.learnedProductIdBySku.set(sku, pid);
     }
+  }
+
+  private buildEffectiveLocators(): DoudianLocatorsConfig {
+    if (!this.opts.locators) return loadEffectiveLocators(this.opts.overridePath);
+    if (!this.opts.overridePath || this.readOverrideMtimeMs() === null) return this.opts.locators;
+    const fromOverride = loadEffectiveLocators(this.opts.overridePath);
+    const merged = structuredClone(this.opts.locators);
+    for (const sec of ["productClone", "stockDrawer", "onlinePost", "addressModal"] as const) {
+      Object.assign(merged.writers[sec], fromOverride.writers[sec]);
+    }
+    return merged;
+  }
+
+  private readOverrideMtimeMs(): number | null {
+    const p = this.opts.overridePath?.trim();
+    if (!p) return null;
+    try { return fs.statSync(p).mtimeMs; } catch { return null; }
+  }
+
+  getLocators(): DoudianLocatorsConfig {
+    if (this.opts.overridePath) {
+      const currentMtime = this.readOverrideMtimeMs();
+      if (currentMtime !== this.locatorsOverrideMtimeMs) {
+        this.locators = this.buildEffectiveLocators();
+        this.locatorsOverrideMtimeMs = currentMtime;
+      }
+    }
+    return this.locators;
   }
 
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
@@ -397,7 +439,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       noAutoRecover?: boolean; skipHealthCheck?: boolean; directFetchKind?: DirectFetchEndpointKind | false;
     } = {},
   ) {
-    const ep = this.locators.passiveJsonEndpoints[key];
+    const ep = this.getLocators().passiveJsonEndpoints[key];
     if (!ep) throw new Error(`未配置抖店旁路采集端点：${String(key)}`);
     const { skipHealthCheck, directFetchKind, ...rest } = opts;
     const df = directFetchKind === false ? undefined : directFetchKind ?? (DIRECT_FETCH_KEYS.has(key as DirectFetchEndpointKind) ? (key as DirectFetchEndpointKind) : undefined);
@@ -442,7 +484,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       let riskAborted = false;
       caps = [];
       for (const [key, label, maxPages, stopBeforeEpochSec, df] of specs) {
-        const ep = this.locators.passiveJsonEndpoints[key];
+        const ep = this.getLocators().passiveJsonEndpoints[key];
         if (riskAborted || this.shouldAbortFn?.()) {
           caps.push({ pageUrl: ep?.pageUrl ?? "", finalUrl: ep?.pageUrl ?? "", authRedirected: false, captchaDetected: false, responses: [] });
           continue;
@@ -493,7 +535,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
     const res = await runProductCloneWriter(spec, {
-      transport: this.opts.transport, locators: this.locators,
+      transport: this.opts.transport, locators: this.getLocators(),
       healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath,
     });
     if (res.productId && spec.skuCode) await this.rememberSkuProductIds({ [spec.skuCode]: res.productId });
@@ -516,7 +558,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const fetchPreview = this.opts.transport.fetchProductSkuPreview;
     const execDirect = this.opts.transport.executeDirectStockUpdate;
     if (!fetchPreview || !execDirect) {
-      return runStockDrawerSyncWriter(enriched, { transport: this.opts.transport, locators: this.locators, currentProducts: products, shouldAbort: this.shouldAbortFn });
+      return runStockDrawerSyncWriter(enriched, { transport: this.opts.transport, locators: this.getLocators(), currentProducts: products, shouldAbort: this.shouldAbortFn });
     }
 
     const nowFn = this.opts.nowFn ?? Date.now;
@@ -550,6 +592,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const readbackMismatches: string[] = [];
     const details: StockSyncResult["details"] = [];
     const fallbackTargets: StockSyncTarget[] = [];
+    const clampedFallbackBySku = new Map<string, { originalTarget: number; lockStockNum: number; effectiveTarget: number }>();
     const recordMismatch = (skuCode: string, productId: string, previousStock: number, targetStock: number, msg: string) => {
       readbackMismatches.push(`${skuCode}: ${msg}`);
       details.push({ skuCode, productId, previousStock, targetStock, action: "mismatch", message: msg });
@@ -647,7 +690,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           });
         }
       } else if (upd.error && /unsupported|not.?supported|不支持|不可用/i.test(upd.error)) {
-        fallbackTargets.push({ ...target, targetStock: effectiveTarget, productId });
+        if (effectiveTarget > target.targetStock) {
+          clampedFallbackBySku.set(cleanSku, { originalTarget: target.targetStock, lockStockNum: matchedSku.lockStockNum, effectiveTarget });
+        }
+        fallbackTargets.push({ ...target, currentShelfStock: currentStock, targetStock: effectiveTarget, productId });
       } else {
         recordMismatch(target.skuCode, productId, currentStock, effectiveTarget, upd.error ?? `读回库存 ${upd.readbackStock ?? "未知"} !== 目标 ${effectiveTarget}`);
       }
@@ -655,9 +701,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
     if (Object.keys(discoveredSkuMap).length > 0) await this.rememberSkuProductIds(discoveredSkuMap);
     if (fallbackTargets.length > 0 && !this.shouldAbortFn?.()) {
-      const fb = await runStockDrawerSyncWriter(fallbackTargets, { transport: this.opts.transport, locators: this.locators, currentProducts: products, shouldAbort: this.shouldAbortFn });
+      const fb = await runStockDrawerSyncWriter(fallbackTargets, { transport: this.opts.transport, locators: this.getLocators(), currentProducts: products, shouldAbort: this.shouldAbortFn });
       updated += fb.updated; skippedAligned += fb.skippedAligned;
-      readbackMismatches.push(...fb.readbackMismatches); details.push(...fb.details);
+      readbackMismatches.push(...fb.readbackMismatches);
+      for (const d of fb.details) {
+        const clamp = d.action === "updated" ? clampedFallbackBySku.get(d.skuCode.trim().toUpperCase()) : undefined;
+        if (clamp) {
+          const prev = d.previousStock ?? clamp.effectiveTarget;
+          const clampMsg = `目标库存 ${clamp.originalTarget} 低于在途锁仓数 ${clamp.lockStockNum}，抽屉兜底已钳位下调 ${prev} -> ${clamp.effectiveTarget}（请核对未付款锁仓）`;
+          readbackMismatches.push(`${d.skuCode}: ${clampMsg}`);
+          details.push({ ...d, message: clampMsg });
+        } else {
+          details.push(d);
+        }
+      }
     }
     return { driver: "ego_cdp", updated, skippedAligned, readbackMismatches, details };
   }
@@ -729,10 +786,15 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
     if (this.opts.cloud) {
       if (refundRows.length > 0) {
-        const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, refundRows.map((rr) => rr.externalOrderId), this.shouldAbortFn);
+        const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
+        const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, lookupIds, this.shouldAbortFn);
         for (const rr of refundRows) {
-          const card = cardMap.get(rr.externalOrderId);
-          if (card?.found && card.isMakingOrPast) { highRiskMakingRefunds.push(rr.externalOrderId); highRiskMakingRefundCards[rr.externalOrderId] = card; }
+          const directCard = cardMap.get(rr.externalOrderId);
+          const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
+          if (card?.found && card.isMakingOrPast) {
+            if (!highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+            highRiskMakingRefundCards[rr.externalOrderId] = card;
+          }
         }
       }
       committedSummary = await commitDouyinBatchToCloud({
@@ -740,6 +802,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         orderRows: skippedMissingSkuCount > 0 ? [] : orderRows,
         refundRows,
         closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
+        closedRefundEntries: afterMerged.closedEntries ?? [],
         doudianShopId: this.getCurrentShopId(),
         chunkSize: 250,
         closedChunkSize: 500,
@@ -789,96 +852,203 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     };
   }
 
+  private async reconcilePendingDispatchWal(forceReconcile = false): Promise<void> {
+    const walPath = this.opts.dispatchCheckpointPath;
+    if (!this.opts.cloud) return;
+    if (!forceReconcile && !hasSubmittingDispatchCheckpoint(walPath)) return;
+    const nowSec = Math.floor((this.opts.nowFn ?? Date.now)() / 1000);
+    const pendingCps = walPath ? loadDispatchCheckpoints(walPath).filter((c) => c.status === "submitting" || c.status === "pending_waybill_upload") : [];
+    const replayedOrderIds = new Set<string>();
+    const walParentByTarget = new Map<string, string>();
+    for (const cp of pendingCps) {
+      for (const [childId, parentId] of Object.entries(cp.parentOrderIdByTarget ?? {})) {
+        const c = childId.trim(), p = String(parentId ?? "").trim();
+        if (c && p && c !== p) walParentByTarget.set(c, p);
+      }
+    }
+    const savedRows = pendingCps.flatMap((cp) =>
+      (cp.waybills ?? [])
+        .filter((w) => w.externalOrderId && w.trackingNo)
+        .map((w) => {
+          const extId = w.externalOrderId.trim();
+          const mappedParent = walParentByTarget.get(extId);
+          return {
+            externalOrderId: extId,
+            ...(mappedParent ? { parentExternalOrderId: mappedParent } : {}),
+            trackingNo: w.trackingNo.trim(),
+            ...(w.carrierCode?.trim() ? { carrierCode: w.carrierCode.trim() } : {}),
+          };
+        }),
+    );
+    if (savedRows.length > 0) {
+      const notFoundSet = new Set<string>();
+      for (const chunk of chunkArray(savedRows, 250)) {
+        const r = await this.opts.cloud.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: chunk });
+        for (const id of [...(r?.notFoundIds ?? []), ...(r?.casConflictIds ?? [])]) notFoundSet.add(String(id).trim());
+      }
+      for (const w of savedRows) {
+        if (!notFoundSet.has(w.externalOrderId)) replayedOrderIds.add(w.externalOrderId);
+      }
+    }
+    const unresolved = new Set(pendingCps.flatMap((cp) => cp.targetOrderIds).filter((oid) => !replayedOrderIds.has(oid)));
+    if (forceReconcile || unresolved.size > 0) {
+      const earliestUpdatedMs = pendingCps.reduce((min, cp) => (cp.updatedAt > 0 && cp.updatedAt < min ? cp.updatedAt : min), Number.POSITIVE_INFINITY);
+      const recoveryStopSec = Number.isFinite(earliestUpdatedMs)
+        ? Math.max(nowSec - 29 * 86400, Math.min(nowSec - 24 * 3600, Math.floor(earliestUpdatedMs / 1000) - 3600))
+        : nowSec - 24 * 3600;
+      for (const delayMs of unresolved.size > 0 ? [0, 600, 1200] : [0]) {
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        const cap = await this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec: recoveryStopSec });
+        const listResps = assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账");
+        if (cap.truncated) {
+          throw new Error("崩恢复包裹对账抓取不完整或超时（Fail-Closed），禁止清空发件 WAL 检查点，请重试对账");
+        }
+        const merged = mergeDoudianParcelResponses(listResps);
+        if (merged.logisticsRows.length > 0) {
+          const targetedRows: Array<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[] }> = [];
+          const matchedTargetIds = new Set<string>();
+          const consumedRowIndices = new Set<number>();
+          for (let ri = 0; ri < merged.logisticsRows.length; ri++) {
+            const row = merged.logisticsRows[ri]!;
+            const track = row.trackingNo?.trim();
+            if (!track) continue;
+            const rowIds = new Set([row.externalOrderId, row.parentExternalOrderId].filter((id): id is string => Boolean(id)));
+            const hitTargets = [...unresolved].filter((oid) => {
+              const parentId = walParentByTarget.get(oid);
+              return rowIds.has(oid) || rowIds.has(stripSyntheticChildSuffix(oid)) || Boolean(parentId && rowIds.has(parentId));
+            });
+            if (hitTargets.length > 0) {
+              consumedRowIndices.add(ri);
+              for (const oid of hitTargets) {
+                const parentId = walParentByTarget.get(oid);
+                targetedRows.push({
+                  ...row,
+                  externalOrderId: oid,
+                  ...(parentId && !row.parentExternalOrderId ? { parentExternalOrderId: parentId } : {}),
+                  trackingNo: track,
+                });
+                matchedTargetIds.add(oid);
+              }
+            }
+          }
+          const rowsToUpload = forceReconcile
+            ? [...targetedRows, ...merged.logisticsRows.filter((_r, ri) => !consumedRowIndices.has(ri))]
+            : (targetedRows.length > 0 ? targetedRows : merged.logisticsRows);
+          const notFoundSet = new Set<string>();
+          for (const chunk of chunkArray(rowsToUpload, 250)) {
+            const r = await this.opts.cloud.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: chunk });
+            for (const id of [...(r?.notFoundIds ?? []), ...(r?.casConflictIds ?? [])]) notFoundSet.add(String(id).trim());
+          }
+          for (const oid of matchedTargetIds) {
+            if (!notFoundSet.has(oid)) unresolved.delete(oid);
+          }
+        }
+        if (unresolved.size === 0) break;
+      }
+    }
+    if (walPath) {
+      const isPendingCp = (c: DispatchWeaverCheckpoint) => c.status === "submitting" || c.status === "pending_waybill_upload";
+      const isResolvedCp = (c: DispatchWeaverCheckpoint) => c.targetOrderIds.every((oid) => !unresolved.has(oid));
+      saveDispatchCheckpoints(
+        walPath,
+        loadDispatchCheckpoints(walPath).filter((c) => !isPendingCp(c) || !isResolvedCp(c)),
+      );
+    }
+    if (unresolved.size > 0) {
+      const byWeaver = new Map<string, { weaverId: string; weaverNo: string; orderIds: Set<string> }>();
+      for (const cp of pendingCps) {
+        const stuckIds = cp.targetOrderIds.filter((oid) => unresolved.has(oid));
+        if (stuckIds.length === 0) continue;
+        const cur = byWeaver.get(cp.weaverId) ?? { weaverId: cp.weaverId, weaverNo: cp.weaverNo, orderIds: new Set<string>() };
+        for (const oid of stuckIds) cur.orderIds.add(oid);
+        byWeaver.set(cp.weaverId, cur);
+      }
+      const entries = [...byWeaver.values()].map((e) => ({ weaverId: e.weaverId, weaverNo: e.weaverNo, orderIds: [...e.orderIds] }));
+      throw new DispatchWalStuckError(entries);
+    }
+  }
+
   async executeDispatchWave(opts: WorkstationDispatchWaveOptions & { preferDirectRpc?: boolean } = {}): Promise<DispatchWaveResult> {
     if (!this.opts.cloud) throw new Error("执行 5 锁发件前必须连接云端后台接口");
     const walPath = this.opts.dispatchCheckpointPath;
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowFn = this.opts.nowFn ?? Date.now;
+    const nowSec = Math.floor(nowFn() / 1000);
 
-    if (opts.reconcileBeforeDispatch || hasSubmittingDispatchCheckpoint(walPath)) {
-      const pendingCps = walPath ? loadDispatchCheckpoints(walPath).filter((c) => c.status === "submitting" || c.status === "pending_waybill_upload") : [];
-      const replayedOrderIds = new Set<string>();
-      const savedRows = pendingCps.flatMap((cp) => (cp.waybills ?? []).filter((w) => w.externalOrderId && w.trackingNo).map((w) => ({ externalOrderId: w.externalOrderId, trackingNo: w.trackingNo })));
-      if (savedRows.length > 0) {
-        for (const chunk of chunkArray(savedRows, 250)) await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
-        for (const w of savedRows) replayedOrderIds.add(w.externalOrderId);
-      }
-      const unresolved = new Set(pendingCps.flatMap((cp) => cp.targetOrderIds).filter((oid) => !replayedOrderIds.has(oid)));
-      if (opts.reconcileBeforeDispatch || unresolved.size > 0) {
-        const earliestUpdatedMs = pendingCps.reduce((min, cp) => (cp.updatedAt > 0 && cp.updatedAt < min ? cp.updatedAt : min), Number.POSITIVE_INFINITY);
-        const recoveryStopSec = Number.isFinite(earliestUpdatedMs)
-          ? Math.max(nowSec - 29 * 86400, Math.min(nowSec - 24 * 3600, Math.floor(earliestUpdatedMs / 1000) - 3600))
-          : nowSec - 24 * 3600;
-        for (const delayMs of unresolved.size > 0 ? [0, 600, 1200] : [0]) {
-          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-          const cap = await this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec: recoveryStopSec });
-          const listResps = assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账");
-          if (cap.truncated) {
-            throw new Error("崩恢复包裹对账抓取不完整或超时（Fail-Closed），禁止清空发件 WAL 检查点，请重试对账");
-          }
-          const merged = mergeDoudianParcelResponses(listResps);
-          if (merged.logisticsRows.length > 0) {
-            for (const chunk of chunkArray(merged.logisticsRows, 250)) await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
-            const matchedRowIds = new Set<string>();
-            for (const row of merged.logisticsRows) {
-              if (!row.trackingNo) continue;
-              if (row.externalOrderId) matchedRowIds.add(row.externalOrderId);
-              if (row.parentExternalOrderId) matchedRowIds.add(row.parentExternalOrderId);
-            }
-            for (const oid of [...unresolved]) {
-              if (matchedRowIds.has(oid) || matchedRowIds.has(stripSyntheticChildSuffix(oid))) unresolved.delete(oid);
-            }
-          }
-          if (unresolved.size === 0) break;
-        }
-      }
-      if (walPath) {
-        const isPendingCp = (c: DispatchWeaverCheckpoint) => c.status === "submitting" || c.status === "pending_waybill_upload";
-        const isResolvedCp = (c: DispatchWeaverCheckpoint) => c.targetOrderIds.every((oid) => !unresolved.has(oid));
-        saveDispatchCheckpoints(
-          walPath,
-          loadDispatchCheckpoints(walPath).filter((c) => !isPendingCp(c) || !isResolvedCp(c)),
-        );
-      }
-      if (unresolved.size > 0) {
-        const byWeaver = new Map<string, { weaverId: string; weaverNo: string; orderIds: Set<string> }>();
-        for (const cp of pendingCps) {
-          const stuckIds = cp.targetOrderIds.filter((oid) => unresolved.has(oid));
-          if (stuckIds.length === 0) continue;
-          const cur = byWeaver.get(cp.weaverId) ?? { weaverId: cp.weaverId, weaverNo: cp.weaverNo, orderIds: new Set<string>() };
-          for (const oid of stuckIds) cur.orderIds.add(oid);
-          byWeaver.set(cp.weaverId, cur);
-        }
-        const entries = [...byWeaver.values()].map((e) => ({ weaverId: e.weaverId, weaverNo: e.weaverNo, orderIds: [...e.orderIds] }));
-        throw new DispatchWalStuckError(entries);
-      }
-    }
+    await this.reconcilePendingDispatchWal(Boolean(opts.reconcileBeforeDispatch));
 
     const cfg = this.getDispatchConfig();
     const preferDirectRpc = opts.preferDirectRpc ?? cfg.onlinePostDirectRpc;
     const afterStart30dSec = nowSec - 30 * 86400;
+    const onlyEligibleNow = !opts.singleWeaverId && !opts.urgentOnly;
 
-    const runFullAftersaleScan = async (): Promise<string[]> => {
+    const runFullAftersaleScan = async (): Promise<{
+      refundedSet: Set<string>;
+      detectedRefundRows: ParsedAftersaleRow[];
+      closedOrderIds: string[];
+      closedEntries: NonNullable<ReturnType<typeof mergeDoudianAftersaleResponses>["closedEntries"]>;
+    }> => {
       const cap = await this.captureEndpoint("aftersaleList", "发前实时退单巡检", {
         paginate: true, maxPages: 30, preferMaxPageSize: true, stopBeforeEpochSec: afterStart30dSec, applyTimeStartSec: afterStart30dSec,
       });
       const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "发前退单巡检"));
       if (merged.unrecognizedStatusCount > 0) throw new Error(`发前退单巡检含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止发件`);
       if (cap.newestItemEpochSec) this.updateSyncCursors({ aftersaleWatermarkSec: cap.newestItemEpochSec });
-      return [...new Set(merged.rows.flatMap((x) => [x.externalOrderId, x.parentExternalOrderId].filter((s): s is string => Boolean(s))))];
+      const refundedSet = new Set<string>();
+      for (const x of merged.rows) {
+        const ext = x.externalOrderId?.trim();
+        const parent = x.parentExternalOrderId?.trim();
+        if (ext) refundedSet.add(ext);
+        if (parent && (!ext || ext === parent || ext.startsWith(`${parent}_`))) refundedSet.add(parent);
+      }
+      return {
+        refundedSet,
+        detectedRefundRows: merged.rows,
+        closedOrderIds: merged.closedOrderIds ?? [],
+        closedEntries: merged.closedEntries ?? [],
+      };
     };
     const fetchQueue = () =>
       this.opts.cloud!.invoke<{ groups: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
-        ...(cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {}), onlyEligibleNow: !opts.singleWeaverId,
+        ...(cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {}),
+        onlyEligibleNow,
       });
 
     let queueRes: { groups: DoudianDispatchGroupItem[] };
     let liveRefundedOrderIds: string[];
     let isolatedRefundDetails: NonNullable<DispatchWaveResult["details"]> = [];
     let groupsForWave: DoudianDispatchGroupItem[];
+    const allowPreDropRefunded = opts.mode !== "assist_fill" && !opts.dryRunReset;
+    const recordCloudDroppedRefunded = (
+      before: readonly DoudianDispatchGroupItem[],
+      after: readonly DoudianDispatchGroupItem[],
+      refundedSet: ReadonlySet<string>,
+    ): NonNullable<DispatchWaveResult["details"]> => {
+      if (refundedSet.size === 0 || before.length === 0) return [];
+      const afterOrderIdsByWeaver = new Map<string, Set<string>>();
+      for (const g of after) afterOrderIdsByWeaver.set(g.weaverId, new Set(parseGroupOrderIds(g)));
+      const dropped: NonNullable<DispatchWaveResult["details"]> = [];
+      for (const g of before) {
+        if (g.blockedReason) continue;
+        const beforeOids = parseGroupOrderIds(g);
+        const afterSet = afterOrderIdsByWeaver.get(g.weaverId);
+        const lostAny = beforeOids.some((oid) => !afterSet?.has(oid));
+        if (lostAny) {
+          dropped.push({
+            weaverId: g.weaverId,
+            weaverNo: g.weaverNo,
+            outcome: "blocked",
+            blockKind: "refund_blocked",
+            reason: "发前实时退单巡检命中活跃售后，已自动同步冻结防发件",
+          });
+        }
+      }
+      return dropped;
+    };
     if (typeof this.opts.transport.queryAftersalesByOrderIds === "function") {
       queueRes = await fetchQueue();
+      const beforeGroups = filterDispatchGroups(queueRes.groups ?? [], opts, nowFn());
       const queryIds = [...new Set(
-        filterDispatchGroups(queueRes.groups ?? [], opts)
+        beforeGroups
           .filter((g) => !g.blockedReason)
           .flatMap((g) => [
             ...parseGroupOrderIds(g, true),
@@ -887,6 +1057,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       )];
       const refundedSet = new Set<string>();
       const detectedRefundByExt = new Map<string, ParsedAftersaleRow>();
+      const closedOrderIdSet = new Set<string>();
+      const closedEntriesAll: NonNullable<ReturnType<typeof mergeDoudianAftersaleResponses>["closedEntries"]> = [];
       if (queryIds.length > 0) {
         for (const chunk of chunkArray(queryIds, 160)) {
           const cap = await this.opts.transport.queryAftersalesByOrderIds(chunk);
@@ -894,35 +1066,84 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "发前精准退单核对"));
           if (merged.unrecognizedStatusCount > 0) throw new Error(`发前精准退单核对含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止发件`);
           for (const r of merged.rows) {
-            if (r.externalOrderId) {
-              refundedSet.add(r.externalOrderId);
-              detectedRefundByExt.set(r.externalOrderId, r);
+            const ext = r.externalOrderId?.trim();
+            const parent = r.parentExternalOrderId?.trim();
+            if (ext) {
+              refundedSet.add(ext);
+              detectedRefundByExt.set(ext, r);
             }
-            if (r.parentExternalOrderId) refundedSet.add(r.parentExternalOrderId);
+            if (parent && (!ext || ext === parent || ext.startsWith(`${parent}_`))) refundedSet.add(parent);
           }
+          for (const cid of merged.closedOrderIds ?? []) if (cid.trim()) closedOrderIdSet.add(cid.trim());
+          for (const ce of merged.closedEntries ?? []) closedEntriesAll.push(ce);
         }
       }
       liveRefundedOrderIds = [...refundedSet];
-      if (detectedRefundByExt.size > 0 && this.opts.cloud) {
+      const closedOrderIds = [...closedOrderIdSet].filter((id) => !refundedSet.has(id));
+      const closedEntries = closedEntriesAll.filter((ce) => !refundedSet.has(ce.externalOrderId));
+      if ((detectedRefundByExt.size > 0 || closedOrderIds.length > 0 || closedEntries.length > 0) && this.opts.cloud) {
         await commitDouyinBatchToCloud({
           cloud: this.opts.cloud,
           orderRows: [],
           refundRows: [...detectedRefundByExt.values()],
+          closedRefundExternalIds: closedOrderIds,
+          closedRefundEntries: closedEntries,
           doudianShopId: cfg.doudianShopId,
           chunkSize: 250,
+          closedChunkSize: 500,
           autoDispatchNow: false,
           skipWhenAllEmpty: true,
         });
         queueRes = await fetchQueue();
       }
-      const scopedGroups = filterDispatchGroups(queueRes.groups ?? [], opts);
-      const isolated = isolateRefundedDispatchGroups(scopedGroups, refundedSet);
-      groupsForWave = isolated.groups;
-      isolatedRefundDetails = isolated.isolatedDetails;
+      const scopedGroups = filterDispatchGroups(queueRes.groups ?? [], opts, nowFn());
+      const cloudDropped = detectedRefundByExt.size > 0 ? recordCloudDroppedRefunded(beforeGroups, scopedGroups, refundedSet) : [];
+      if (allowPreDropRefunded) {
+        const isolated = isolateRefundedDispatchGroups(scopedGroups, refundedSet, { onlyEligibleNow, nowMs: nowFn() });
+        groupsForWave = isolated.groups;
+        const alreadyIsoWeavers = new Set(isolated.isolatedDetails.map((d) => d.weaverId));
+        isolatedRefundDetails = [...isolated.isolatedDetails, ...cloudDropped.filter((d) => !alreadyIsoWeavers.has(d.weaverId))];
+      } else {
+        groupsForWave = scopedGroups;
+        isolatedRefundDetails = cloudDropped;
+      }
     } else {
-      liveRefundedOrderIds = await runFullAftersaleScan();
+      const fullScan = await runFullAftersaleScan();
+      liveRefundedOrderIds = [...fullScan.refundedSet];
+      let beforeGroups: DoudianDispatchGroupItem[] = [];
+      const hasAftersaleDelta =
+        fullScan.detectedRefundRows.length > 0 ||
+        fullScan.closedOrderIds.length > 0 ||
+        fullScan.closedEntries.length > 0;
+      if (hasAftersaleDelta && this.opts.cloud) {
+        if (fullScan.detectedRefundRows.length > 0) {
+          beforeGroups = filterDispatchGroups((await fetchQueue()).groups ?? [], opts, nowFn());
+        }
+        await commitDouyinBatchToCloud({
+          cloud: this.opts.cloud,
+          orderRows: [],
+          refundRows: fullScan.detectedRefundRows,
+          closedRefundExternalIds: fullScan.closedOrderIds,
+          closedRefundEntries: fullScan.closedEntries,
+          doudianShopId: cfg.doudianShopId,
+          chunkSize: 250,
+          closedChunkSize: 500,
+          autoDispatchNow: false,
+          skipWhenAllEmpty: true,
+        });
+      }
       queueRes = await fetchQueue();
-      groupsForWave = queueRes.groups ?? [];
+      const scopedGroups = filterDispatchGroups(queueRes.groups ?? [], opts, nowFn());
+      const cloudDropped = fullScan.detectedRefundRows.length > 0 ? recordCloudDroppedRefunded(beforeGroups, scopedGroups, fullScan.refundedSet) : [];
+      if (allowPreDropRefunded) {
+        const isolated = isolateRefundedDispatchGroups(scopedGroups, fullScan.refundedSet, { onlyEligibleNow, nowMs: nowFn() });
+        groupsForWave = isolated.groups;
+        const alreadyIsoWeavers = new Set(isolated.isolatedDetails.map((d) => d.weaverId));
+        isolatedRefundDetails = [...isolated.isolatedDetails, ...cloudDropped.filter((d) => !alreadyIsoWeavers.has(d.weaverId))];
+      } else {
+        groupsForWave = scopedGroups;
+        isolatedRefundDetails = cloudDropped;
+      }
     }
 
     const dispatchTransport: EgoBrowserTransport = preferDirectRpc
@@ -932,7 +1153,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           executeOnlinePostGroup: (params) => this.opts.transport.executeOnlinePostGroup({ ...params, input: { ...params.input, preferDirectRpc: false } }),
         };
 
-    const immediateWaybillByOid = new Map<string, string>();
+    const immediateWaybillByOid = new Map<string, { trackingNo: string; carrierCode?: string }>();
     const failedOrdersByWeaver = new Map<string, Set<string>>();
     const pipelineEnabled = Boolean(this.opts.transport.supportsPipelinedSubmitHook);
     let pendingUpload: Promise<void> | null = null;
@@ -941,15 +1162,19 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const res = await runDispatchWaveWriter(
       {
         transport: dispatchTransport,
-        locators: this.locators,
+        locators: this.getLocators(),
         groups: groupsForWave,
         liveRefundedOrderIds,
         primaryCarrier: cfg.primaryCarrier,
         fallbackCarrier: cfg.fallbackCarrier,
         maxFreightFen: cfg.maxFreightFen,
         shouldAbort: opts.shouldAbort ?? this.shouldAbortFn,
-        onBeforeWeaverSubmit: ({ weaverId, weaverNo, targetOrderIds }) => {
-          upsertDispatchCheckpoint(walPath, { weaverId, weaverNo, targetOrderIds, status: "submitting", updatedAt: Date.now() });
+        onBeforeWeaverSubmit: ({ weaverId, weaverNo, targetOrderIds, parentOrderIdByTarget }) => {
+          upsertDispatchCheckpoint(walPath, {
+            weaverId, weaverNo, targetOrderIds,
+            ...(parentOrderIdByTarget && Object.keys(parentOrderIdByTarget).length > 0 ? { parentOrderIdByTarget } : {}),
+            status: "submitting", updatedAt: Date.now(),
+          });
         },
         onWeaverNotSubmitted: ({ weaverId }) => {
           if (!walPath) return;
@@ -957,54 +1182,86 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           if (existing?.status === "submitting") removeDispatchCheckpoint(walPath, weaverId);
         },
         ...(pipelineEnabled ? { onBeforeSubmitClick: flushPending, onWaveFinally: flushPending } : {}),
-        onAfterWeaverSubmitted: async ({ weaverId, weaverNo, targetOrderIds, trackingNos, capturedWaybills, failedOrderIds, warning }) => {
+        onAfterWeaverSubmitted: async ({ weaverId, weaverNo, targetOrderIds, trackingNos, selectedCarrierCode, parentOrderIdByTarget, capturedWaybills, failedOrderIds, warning }) => {
           const immediateTracks = [...new Set(trackingNos.map((t) => t.trim()).filter(Boolean))];
           const failedSetRaw = new Set((failedOrderIds ?? []).map((s) => s.trim()).filter(Boolean));
           const nonFailedTargetIds = targetOrderIds.filter((oid) => !failedSetRaw.has(oid.trim()));
+          const fallbackCarrier = selectedCarrierCode?.trim() || undefined;
           const exactRows = capturedWaybills?.length
             ? capturedWaybills
-                .map((w) => ({ externalOrderId: w.externalOrderId.trim(), trackingNo: w.trackingNo.trim() }))
+                .map((w) => {
+                  const extId = w.externalOrderId.trim();
+                  const track = w.trackingNo.trim();
+                  const mappedParent = parentOrderIdByTarget?.[extId]?.trim();
+                  const cCode = w.carrierCode?.trim() || (!inferCarrierCodeFromTrackingNo(track) ? fallbackCarrier : undefined);
+                  return {
+                    externalOrderId: extId,
+                    ...(mappedParent && mappedParent !== extId ? { parentExternalOrderId: mappedParent } : {}),
+                    trackingNo: track,
+                    ...(cCode ? { carrierCode: cCode } : {}),
+                  };
+                })
                 .filter((w) => w.externalOrderId && w.trackingNo && !failedSetRaw.has(w.externalOrderId))
             : targetOrderIds.length === 1 && nonFailedTargetIds.length === 1 && immediateTracks.length === 1
-              ? [{ externalOrderId: nonFailedTargetIds[0]!, trackingNo: immediateTracks[0]! }]
+              ? (() => {
+                  const extId = nonFailedTargetIds[0]!;
+                  const track = immediateTracks[0]!;
+                  const cCode = !inferCarrierCodeFromTrackingNo(track) ? fallbackCarrier : undefined;
+                  return [{
+                    externalOrderId: extId,
+                    ...(parentOrderIdByTarget?.[extId] && parentOrderIdByTarget[extId] !== extId ? { parentExternalOrderId: parentOrderIdByTarget[extId] } : {}),
+                    trackingNo: track,
+                    ...(cCode ? { carrierCode: cCode } : {}),
+                  }];
+                })()
               : [];
           const immediateSet = new Set(exactRows.map((r) => r.externalOrderId));
           const failedSet = new Set([...failedSetRaw].filter((id) => !immediateSet.has(id)));
           if (failedSet.size > 0) failedOrdersByWeaver.set(weaverId, failedSet);
           const effectiveTargetOrderIds = targetOrderIds.filter((oid) => !failedSet.has(oid));
-          const walTargetIds = effectiveTargetOrderIds.length > 0 ? effectiveTargetOrderIds : targetOrderIds;
+          if (effectiveTargetOrderIds.length === 0) {
+            if (walPath) removeDispatchCheckpoint(walPath, weaverId);
+            return;
+          }
+          const walTargetIds = effectiveTargetOrderIds;
+          const walParentField = parentOrderIdByTarget && Object.keys(parentOrderIdByTarget).length > 0 ? { parentOrderIdByTarget } : {};
           const hasImmediate = exactRows.length > 0 && Boolean(this.opts.cloud);
-          const allCovered = effectiveTargetOrderIds.length > 0 && effectiveTargetOrderIds.every((oid) => immediateSet.has(oid));
           const isPartial = Boolean(warning && /部分下单失败/.test(warning)) || failedSet.size > 0;
+          const applyUploadRes = (res: { notFoundIds?: string[]; casConflictIds?: string[] } | undefined) => {
+            const bad = new Set([...(res?.notFoundIds ?? []), ...(res?.casConflictIds ?? [])].map((s) => String(s).trim()).filter(Boolean));
+            const okRows = exactRows.filter((r) => !bad.has(r.externalOrderId));
+            for (const r of okRows) {
+              immediateWaybillByOid.set(r.externalOrderId, { trackingNo: r.trackingNo, ...(r.carrierCode ? { carrierCode: r.carrierCode } : {}) });
+            }
+            const okSet = new Set(okRows.map((r) => r.externalOrderId));
+            const allConfirmed = effectiveTargetOrderIds.length > 0 && effectiveTargetOrderIds.every((oid) => okSet.has(oid));
+            upsertDispatchCheckpoint(walPath, {
+              weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
+              status: allConfirmed ? "submitted" : "pending_waybill_upload",
+              trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
+            });
+          };
 
           if (hasImmediate && pipelineEnabled && !isPartial) {
             await flushPending();
-            upsertDispatchCheckpoint(walPath, { weaverId, weaverNo, targetOrderIds: walTargetIds, status: "pending_waybill_upload", trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now() });
-            const task = this.opts.cloud!.invoke("admin.importDouyinLogistics", { rows: exactRows }).then(() => {
-              for (const r of exactRows) immediateWaybillByOid.set(r.externalOrderId, r.trackingNo);
-              upsertDispatchCheckpoint(walPath, {
-                weaverId, weaverNo, targetOrderIds: walTargetIds, status: allCovered ? "submitted" : "pending_waybill_upload",
-                trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
-              });
+            upsertDispatchCheckpoint(walPath, {
+              weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
+              status: "pending_waybill_upload", trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
             });
+            const task = this.opts.cloud!.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: exactRows }).then(applyUploadRes);
             task.catch(() => {});
             pendingUpload = task;
             return;
           }
           await flushPending();
           upsertDispatchCheckpoint(walPath, {
-            weaverId, weaverNo, targetOrderIds: walTargetIds, status: "pending_waybill_upload",
+            weaverId, weaverNo, targetOrderIds: walTargetIds, ...walParentField,
+            status: "pending_waybill_upload",
             trackingNos: immediateTracks, ...(exactRows.length > 0 ? { waybills: exactRows } : {}), updatedAt: Date.now(),
           });
           if (hasImmediate) {
-            await this.opts.cloud!.invoke("admin.importDouyinLogistics", { rows: exactRows });
-            for (const r of exactRows) immediateWaybillByOid.set(r.externalOrderId, r.trackingNo);
-            if (allCovered) {
-              upsertDispatchCheckpoint(walPath, {
-                weaverId, weaverNo, targetOrderIds: walTargetIds, status: "submitted",
-                trackingNos: immediateTracks, waybills: exactRows, updatedAt: Date.now(),
-              });
-            }
+            const upRes = await this.opts.cloud!.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: exactRows });
+            applyUploadRes(upRes);
           }
         },
       },
@@ -1012,6 +1269,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     );
 
     const pendingToDetail = new Map<string, number>();
+    const parentByTarget = new Map<string, string>();
+    for (const g of groupsForWave) {
+      for (const [childId, parentId] of Object.entries(buildParentOrderIdByTarget(g))) {
+        parentByTarget.set(childId, parentId);
+      }
+    }
     const details = res.details ?? [];
     for (let idx = 0; idx < details.length; idx++) {
       const d = details[idx]!;
@@ -1027,7 +1290,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
     if (pendingToDetail.size > 0) {
       const abortBackfill = opts.shouldAbort ?? this.shouldAbortFn;
-      const recoveredRows: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> = [];
+      const recoveredRows: Array<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo: string; carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number }> = [];
       for (const delayMs of this.opts.waybillRetryDelaysMs ?? [2500, 4000, 6000]) {
         if (pendingToDetail.size === 0 || abortBackfill?.()) break;
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
@@ -1044,12 +1307,19 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             const track = row.trackingNo?.trim();
             if (!track) continue;
             const rowIds = new Set([row.externalOrderId, row.parentExternalOrderId].filter((id): id is string => Boolean(id)));
-            const matchedOids = [...pendingToDetail.keys()].filter(
-              (oid) => rowIds.has(oid) || rowIds.has(stripSyntheticChildSuffix(oid)),
-            );
+            const matchedOids = [...pendingToDetail.keys()].filter((oid) => {
+              const mappedParent = parentByTarget.get(oid);
+              return rowIds.has(oid) || rowIds.has(stripSyntheticChildSuffix(oid)) || Boolean(mappedParent && rowIds.has(mappedParent));
+            });
             for (const matchedOid of matchedOids) {
               const dIdx = pendingToDetail.get(matchedOid)!;
-              recoveredRows.push({ ...row, externalOrderId: matchedOid, trackingNo: track });
+              const mappedParent = parentByTarget.get(matchedOid);
+              recoveredRows.push({
+                ...row,
+                externalOrderId: matchedOid,
+                ...(mappedParent && !row.parentExternalOrderId ? { parentExternalOrderId: mappedParent } : {}),
+                trackingNo: track,
+              });
               const det = details[dIdx]!;
               det.trackingNos = [...new Set([...(det.trackingNos ?? []), track])];
               pendingToDetail.delete(matchedOid);
@@ -1060,8 +1330,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         }
       }
       if (recoveredRows.length > 0) {
-        for (const chunk of chunkArray(recoveredRows, 250)) await this.opts.cloud.invoke("admin.importDouyinLogistics", { rows: chunk });
-        const recByOid = new Map(recoveredRows.map((r) => [r.externalOrderId, r.trackingNo]));
+        const failedBackfillIds = new Set<string>();
+        for (const chunk of chunkArray(recoveredRows, 250)) {
+          const r = await this.opts.cloud.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: chunk });
+          for (const id of [...(r?.notFoundIds ?? []), ...(r?.casConflictIds ?? [])]) failedBackfillIds.add(String(id).trim());
+        }
+        const confirmedRecovered = recoveredRows.filter((r) => !failedBackfillIds.has(r.externalOrderId));
+        for (const badId of failedBackfillIds) {
+          const dIdx = details.findIndex((d) => d.outcome === "submitted" && groupsForWave.some((x) => x.weaverId === d.weaverId && parseGroupOrderIds(x).includes(badId)));
+          if (dIdx >= 0) pendingToDetail.set(badId, dIdx);
+        }
+        const recByOid = new Map(confirmedRecovered.map((r) => [r.externalOrderId, { trackingNo: r.trackingNo, ...(r.carrierCode ? { carrierCode: r.carrierCode } : {}) }]));
         for (const d of details) {
           if (d.outcome !== "submitted") continue;
           const g = groupsForWave.find((x) => x.weaverId === d.weaverId);
@@ -1072,9 +1351,13 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           const allRecovered = effectiveOids.every((oid) => immediateWaybillByOid.has(oid) || recByOid.has(oid));
           const anyRecovered = effectiveOids.some((oid) => recByOid.has(oid));
           const existingCp = walPath ? loadDispatchCheckpoints(walPath).find((c) => c.weaverId === d.weaverId) : undefined;
-          const mergedWaybillMap = new Map<string, string>();
+          const cpParentMap = existingCp?.parentOrderIdByTarget ?? (g ? buildParentOrderIdByTarget(g) : undefined);
+          const cpParentField = cpParentMap && Object.keys(cpParentMap).length > 0 ? { parentOrderIdByTarget: cpParentMap } : {};
+          const mergedWaybillMap = new Map<string, { trackingNo: string; carrierCode?: string }>();
           for (const w of existingCp?.waybills ?? []) {
-            if (w.externalOrderId && w.trackingNo) mergedWaybillMap.set(w.externalOrderId, w.trackingNo);
+            if (w.externalOrderId && w.trackingNo) {
+              mergedWaybillMap.set(w.externalOrderId, { trackingNo: w.trackingNo, ...(w.carrierCode ? { carrierCode: w.carrierCode } : {}) });
+            }
           }
           for (const oid of effectiveOids) {
             const imm = immediateWaybillByOid.get(oid);
@@ -1082,15 +1365,17 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             const rec = recByOid.get(oid);
             if (rec) mergedWaybillMap.set(oid, rec);
           }
-          const mergedWaybills = [...mergedWaybillMap.entries()].map(([externalOrderId, trackingNo]) => ({ externalOrderId, trackingNo }));
+          const mergedWaybills = [...mergedWaybillMap.entries()].map(([externalOrderId, v]) => ({
+            externalOrderId, trackingNo: v.trackingNo, ...(v.carrierCode ? { carrierCode: v.carrierCode } : {}),
+          }));
           if (allRecovered) {
             upsertDispatchCheckpoint(walPath, {
-              weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, status: "submitted",
+              weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "submitted",
               trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
             });
           } else if (anyRecovered) {
             upsertDispatchCheckpoint(walPath, {
-              weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, status: "pending_waybill_upload",
+              weaverId: d.weaverId, weaverNo: g?.weaverNo ?? "", targetOrderIds: effectiveOids, ...cpParentField, status: "pending_waybill_upload",
               trackingNos: d.trackingNos ?? [], ...(mergedWaybills.length > 0 ? { waybills: mergedWaybills } : {}), updatedAt: Date.now(),
             });
           }
@@ -1139,7 +1424,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
     let newlyPickedUp = parcelMerged.pickedUpCount, newlySigned = parcelMerged.signedCount;
     let anomaliesReported = parcelMerged.anomalyItems.length, billsReconciled = billMerged.bills.length, billsNotFound = 0;
-    let parcelsNotFound = 0, billCasConflictCount = 0;
+    let parcelsNotFound = 0, parcelCasConflictCount = 0, billCasConflictCount = 0, billSkippedReversals = 0, billNegativeNetCount = 0;
 
     if (this.opts.cloud) {
       const uploadChunks = async <T, R>(chunks: readonly (readonly T[])[], action: string, key: string, onRes: (r: R) => void) => {
@@ -1153,10 +1438,11 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         chunkArray(parcelMerged.logisticsRows, 250),
         "admin.importDouyinLogistics",
         "rows",
-        (r: { shippedUpdated?: number; signedUpdated?: number; notFoundIds?: string[] }) => {
+        (r: { shippedUpdated?: number; signedUpdated?: number; notFoundIds?: string[]; casConflictIds?: string[] }) => {
           if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
           if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
           if (Array.isArray(r?.notFoundIds)) parcelsNotFound += r.notFoundIds.length;
+          if (Array.isArray(r?.casConflictIds)) parcelCasConflictCount += r.casConflictIds.length;
         },
       );
       if (sawS) newlyPickedUp = sumS;
@@ -1165,23 +1451,37 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         if (typeof r?.ticketsCreated === "number") { sawAnom = true; sumAnom += r.ticketsCreated; }
       });
       if (sawAnom) anomaliesReported = sumAnom;
-      await uploadChunks(
-        chunkShippingBillsByTrackingNo(billMerged.bills, 250),
-        "admin.reconcileDouyinShippingBills",
-        "bills",
-        (r: { updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[] }) => {
+      for (const chunk of chunkShippingBillsByTrackingNo(billMerged.bills, 250)) {
+        if (chunk.length === 0) continue;
+        try {
+          const r = await this.opts.cloud.invoke<{
+            updatedCount?: number;
+            notFoundTrackingNos?: string[];
+            casConflictTrackingNos?: string[];
+            skippedReversalCount?: number;
+            negativeNetTrackingNos?: string[];
+          }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
           if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
           if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
           if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;
-        },
-      );
+          if (typeof r?.skippedReversalCount === "number") billSkippedReversals += r.skippedReversalCount;
+          if (Array.isArray(r?.negativeNetTrackingNos)) billNegativeNetCount += r.negativeNetTrackingNos.length;
+        } catch (err) {
+          if (/对账后净运费为负/.test(errMsg(err))) {
+            billNegativeNetCount++;
+            billCasConflictCount++;
+            continue;
+          }
+          throw err;
+        }
+      }
       if (sawUpd) billsReconciled = sumUpd;
     }
 
-    const nextParcelWm = parcelsNotFound > 0
+    const nextParcelWm = parcelsNotFound > 0 || parcelCasConflictCount > 0
       ? undefined
       : (parcelCap.newestItemEpochSec ?? signedCap.newestItemEpochSec ?? (parcelMerged.logisticsRows.length > 0 || (parcelCap.pagesCaptured ?? 0) > 0 ? nowSec : undefined));
-    const nextBillWm = billsNotFound > 0 || billCasConflictCount > 0
+    const nextBillWm = billsNotFound > 0 || billCasConflictCount > 0 || billSkippedReversals > 0 || billNegativeNetCount > 0
       ? undefined
       : (billCap.newestItemEpochSec ?? (billMerged.bills.length > 0 || (billCap.pagesCaptured ?? 0) > 0 ? nowSec : undefined));
     if (nextParcelWm || nextBillWm) {
@@ -1189,31 +1489,38 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     }
     return {
       driver: "ego_cdp", newlyPickedUp, newlySigned, pickupScheduledOnly: parcelMerged.pickupScheduledOnlyCount,
-      anomaliesReported, billsReconciled, billsNotFound, parcelsNotFound, billCasConflictCount,
+      anomaliesReported, billsReconciled, billsNotFound, parcelsNotFound,
+      billCasConflictCount: billCasConflictCount + billNegativeNetCount,
     };
   }
 
   async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
     const cap = await this.captureEndpoint("addressList", "地址库");
     if (cap.truncated) throw new Error(`地址库分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
+    assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库", "地址", "按 Fail-Closed 中止地址同步");
     const addressBook = mergeDoudianAddressBookResponses(cap.responses);
     let enriched = action;
-    if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && action.weaverId && this.opts.cloud) {
+    if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
       const shopId = this.getCurrentShopId();
-      const pre = await this.opts.cloud.invoke<{ inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
-        userId: action.weaverId, ...(shopId ? { doudianShopId: shopId } : {}),
+      const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+        ...(action.weaverId ? { userId: action.weaverId } : {}),
+        ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
+        ...(shopId ? { doudianShopId: shopId } : {}),
+        ...(action.allowDirtyAddressReplace ? { allowDirtyAddressReplace: true } : {}),
       });
-      enriched = { ...action, inFlightPackageCount: Array.isArray(pre.inFlightPackageIds) ? pre.inFlightPackageIds.length : null };
+      const failClosedNull = pre?.userExists === false || (pre?.canDelete === false && (!Array.isArray(pre?.inFlightPackageIds) || pre.inFlightPackageIds.length === 0));
+      enriched = { ...action, inFlightPackageCount: failClosedNull ? null : (Array.isArray(pre?.inFlightPackageIds) ? pre.inFlightPackageIds.length : null) };
     }
-    return runWeaverAddressSyncWriter(enriched, { transport: this.opts.transport, locators: this.locators, addressBook });
+    return runWeaverAddressSyncWriter(enriched, { transport: this.opts.transport, locators: this.getLocators(), addressBook });
   }
 
   async probeSessionAndAddressBook(): Promise<{ authRedirected: boolean; captchaDetected: boolean; finalUrl: string; addressBook: ParsedDoudianAddressBook }> {
-    const cap = await this.captureEndpoint("addressList", "地址库", { paginate: true, maxPages: 10, noAutoRecover: true, skipHealthCheck: true });
+    const cap = await this.captureEndpoint("addressList", "地址库", { paginate: true, maxPages: 25, noAutoRecover: true, skipHealthCheck: true });
     if (!cap.authRedirected && !cap.captchaDetected) {
       const bad = cap.responses.find((r) => r.status === 0 || r.status >= 500);
       if (bad) throw new Error(`地址库接口返回异常 HTTP ${bad.status}`);
       if (!cap.responses.some((r) => r.status === 200)) throw new Error("未捕获到有效的 HTTP 200 地址库响应，按 Fail-Closed 中止");
+      assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库探针", "地址", "按 Fail-Closed 中止探针");
       if (cap.truncated) throw new Error("地址库分页采集不完整（truncated），请重试探针");
     }
     return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, finalUrl: cap.finalUrl, addressBook: mergeDoudianAddressBookResponses(cap.responses) };
@@ -1233,22 +1540,467 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     }
     return {
       authRedirected: false, captchaDetected: false,
-      activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => [r.externalOrderId, r.parentExternalOrderId].filter((s): s is string => Boolean(s))))],
+      activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => {
+        const ext = r.externalOrderId?.trim();
+        const parent = r.parentExternalOrderId?.trim();
+        const isParentLevel = !parent || ext === parent;
+        return [ext, ...(isParentLevel ? [parent] : [])].filter((s): s is string => Boolean(s));
+      }))],
     };
   }
 
   async probeOnlinePostDomContract(): Promise<OnlinePostDomProbeResult | null> {
-    return this.opts.transport.probeOnlinePostDom?.({ locators: this.locators.writers.onlinePost }) ?? null;
+    return this.opts.transport.probeOnlinePostDom?.({ locators: this.getLocators().writers.onlinePost }) ?? null;
   }
 
   async recoverBrowserNetwork(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult | null> {
     return this.opts.transport.recoverBrowserNetwork?.(opts) ?? null;
   }
 
-  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string }): Promise<CancelPickupExecutionResult> {
+  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): Promise<CancelPickupExecutionResult> {
     return this.opts.transport.cancelOnlinePostPickup?.({
-      externalOrderId: params.externalOrderId, trackingNo: params.trackingNo, locators: this.locators.writers.onlinePost,
+      externalOrderId: params.externalOrderId,
+      trackingNo: params.trackingNo,
+      ...(params.weaverNo ? { weaverNo: params.weaverNo } : {}),
+      locators: this.getLocators().writers.onlinePost,
     }) ?? { outcome: "cancel_failed", detail: "当前传输层未启用自动取消寄件能力，请人工去抖店取消" };
+  }
+
+  async executeAutoReshipTasks(opts?: {
+    shouldAbort?: () => boolean;
+    assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void;
+    checkSameCloudEnv?: () => boolean;
+  }): Promise<{
+    attempted: number;
+    reshipped: number;
+    alreadyPickedUp: number;
+    failed: number;
+    details: Array<{
+      packageId: string;
+      weaverNo: string;
+      oldTrackingNo: string;
+      newTrackingNo?: string;
+      newCarrierCode?: string;
+      outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed";
+      reason?: string;
+    }>;
+  }> {
+    const details: Array<{
+      packageId: string;
+      weaverNo: string;
+      oldTrackingNo: string;
+      newTrackingNo?: string;
+      newCarrierCode?: string;
+      outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed";
+      reason?: string;
+    }> = [];
+    let attempted = 0, reshipped = 0, alreadyPickedUp = 0, failed = 0;
+    const shouldAbort = () => Boolean(opts?.shouldAbort?.() || this.shouldAbortFn?.());
+    if (!this.opts.cloud || shouldAbort()) {
+      return { attempted, reshipped, alreadyPickedUp, failed, details };
+    }
+    if (opts?.checkSameCloudEnv && !opts.checkSameCloudEnv()) {
+      throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发");
+    }
+    const cfg = this.getDispatchConfig();
+    const snap = await this.opts.cloud.invoke<{
+      autoReshipTasks?: Array<{
+        packageId: string;
+        externalOrderIds: string[];
+        parentExternalOrderIds?: string[];
+        weaverId: string;
+        weaverNo: string;
+        doudianAddressAlias: string;
+        trackingNo: string;
+        failedCarrierCode?: string;
+        excludedCarriers?: string[];
+        blockedCarriers?: string[];
+        preferJdUrgentRelay?: boolean;
+        reason?: string;
+      }>;
+    }>("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
+    const tasks = Array.isArray(snap?.autoReshipTasks) ? snap.autoReshipTasks : [];
+    if (tasks.length === 0) {
+      return { attempted, reshipped, alreadyPickedUp, failed, details };
+    }
+    if (hasSubmittingDispatchCheckpoint(this.opts.dispatchCheckpointPath)) {
+      await this.reconcilePendingDispatchWal(false);
+    }
+
+    const parentMapByOrderId = new Map<string, string>();
+    try {
+      const queueRes = await this.opts.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>(
+        "admin.listDoudianDispatchQueue",
+        { ...(cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {}), onlyEligibleNow: false },
+      );
+      for (const g of queueRes?.groups ?? []) {
+        for (const [childId, parentId] of Object.entries(buildParentOrderIdByTarget(g))) {
+          parentMapByOrderId.set(childId, parentId);
+        }
+      }
+    } catch {}
+
+    const nowFn = this.opts.nowFn ?? Date.now;
+    let fallbackAftersaleScan: { rows: ParsedAftersaleRow[]; unrecognizedStatusCount: number } | null = null;
+    for (const task of tasks) {
+      if (shouldAbort()) break;
+      if (opts?.checkSameCloudEnv && !opts.checkSameCloudEnv()) {
+        throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发");
+      }
+      const rawExternalOrderIds = (task.externalOrderIds ?? []).map((s) => String(s ?? "").trim()).filter(Boolean);
+      const targetOrderIds = [...new Set(rawExternalOrderIds)];
+      const oldTrackingNo = String(task.trackingNo ?? "").trim();
+      const weaverNo = String(task.weaverNo ?? "").trim();
+      attempted++;
+      if (targetOrderIds.length === 0 || !oldTrackingNo) {
+        failed++;
+        details.push({
+          packageId: task.packageId, weaverNo, oldTrackingNo,
+          outcome: "cancel_failed", reason: "自动换发任务缺少订单号或原运单号",
+        });
+        continue;
+      }
+
+      const taskParentMap: Record<string, string> = {};
+      const taskParents = (task.parentExternalOrderIds ?? []).map((s) => String(s ?? "").trim()).filter(Boolean);
+      if (taskParents.length === rawExternalOrderIds.length && taskParents.length > 0) {
+        for (let i = 0; i < rawExternalOrderIds.length; i++) {
+          const cid = rawExternalOrderIds[i]!;
+          const pid = taskParents[i]!;
+          if (pid && pid !== cid) taskParentMap[cid] = pid;
+        }
+      } else if (taskParents.length === 1) {
+        for (const cid of targetOrderIds) {
+          if (taskParents[0]! !== cid) taskParentMap[cid] = taskParents[0]!;
+        }
+      }
+      for (const oid of targetOrderIds) {
+        if (!taskParentMap[oid]) {
+          const mapped = parentMapByOrderId.get(oid);
+          if (mapped && mapped !== oid) taskParentMap[oid] = mapped;
+        }
+      }
+      const hasTaskParentMap = Object.keys(taskParentMap).length > 0;
+
+      // 取消原运单前先做实时退单核对（含无 queryAftersalesByOrderIds 时的全量售后回退扫描）
+      const liveRefundedOrderIds: string[] = [];
+      let activeRefundRows: ParsedAftersaleRow[] = [];
+      if (typeof this.opts.transport.queryAftersalesByOrderIds === "function") {
+        const queryIds = [...new Set(targetOrderIds.flatMap((oid) => [stripSyntheticChildSuffix(oid), taskParentMap[oid]].filter((x): x is string => Boolean(x))))];
+        if (queryIds.length > 0) {
+          const cap = await this.opts.transport.queryAftersalesByOrderIds(queryIds);
+          assertCaptureHealthy(cap, "换发取消前实时退单核对");
+          const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "换发取消前实时退单核对"));
+          if (merged.unrecognizedStatusCount > 0) {
+            failed++;
+            details.push({
+              packageId: task.packageId, weaverNo, oldTrackingNo,
+              outcome: "cancel_failed", reason: `换发取消前退单核对含 ${merged.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止`,
+            });
+            continue;
+          }
+          activeRefundRows = merged.rows;
+        }
+      } else {
+        if (!fallbackAftersaleScan) {
+          const afterStart30dSec = Math.floor(nowFn() / 1000) - 30 * 86400;
+          const cap = await this.captureEndpoint("aftersaleList", "换发取消前全量售后巡检", {
+            paginate: true, maxPages: 30, preferMaxPageSize: true, stopBeforeEpochSec: afterStart30dSec, applyTimeStartSec: afterStart30dSec,
+          });
+          const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "换发取消前全量售后巡检"));
+          fallbackAftersaleScan = { rows: merged.rows, unrecognizedStatusCount: merged.unrecognizedStatusCount };
+        }
+        if (fallbackAftersaleScan.unrecognizedStatusCount > 0) {
+          failed++;
+          details.push({
+            packageId: task.packageId, weaverNo, oldTrackingNo,
+            outcome: "cancel_failed", reason: `换发取消前售后巡检含 ${fallbackAftersaleScan.unrecognizedStatusCount} 条未识别售后状态，按 Fail-Closed 中止`,
+          });
+          continue;
+        }
+        activeRefundRows = fallbackAftersaleScan.rows;
+      }
+      for (const r of activeRefundRows) {
+        const ext = r.externalOrderId?.trim();
+        const parent = r.parentExternalOrderId?.trim();
+        if (ext) liveRefundedOrderIds.push(ext);
+        if (parent && (!ext || ext === parent)) liveRefundedOrderIds.push(parent);
+      }
+      const refundSet = new Set(liveRefundedOrderIds);
+      const hasTargetRefund = targetOrderIds.some((oid) =>
+        refundSet.has(oid) || refundSet.has(stripSyntheticChildSuffix(oid)) || Boolean(taskParentMap[oid] && refundSet.has(taskParentMap[oid]!)),
+      );
+      if (hasTargetRefund) {
+        const matchedRows = activeRefundRows.filter((r) => {
+          const ext = r.externalOrderId?.trim() ?? "";
+          const parent = r.parentExternalOrderId?.trim() ?? "";
+          return targetOrderIds.some((oid) => {
+            const stripped = stripSyntheticChildSuffix(oid);
+            const mappedParent = taskParentMap[oid];
+            return ext === oid || ext === stripped || (Boolean(mappedParent) && (ext === mappedParent || parent === mappedParent));
+          });
+        });
+        if (matchedRows.length > 0) {
+          await commitDouyinBatchToCloud({
+            cloud: this.opts.cloud,
+            orderRows: [],
+            refundRows: matchedRows,
+            doudianShopId: cfg.doudianShopId,
+            chunkSize: 250,
+            autoDispatchNow: false,
+            skipWhenAllEmpty: true,
+          });
+        }
+        failed++;
+        details.push({
+          packageId: task.packageId, weaverNo, oldTrackingNo,
+          outcome: "cancel_failed", reason: "换发取消前实时退单核对命中活跃售后，已阻止取消重约并同步售后状态",
+        });
+        continue;
+      }
+
+      opts?.assertWriteAllowed?.("cancel_pickup", weaverNo);
+      const cancelTargetOrderId = taskParentMap[targetOrderIds[0]!] ?? targetOrderIds[0]!;
+      const cRes = await this.cancelScheduledPickup({
+        externalOrderId: cancelTargetOrderId,
+        trackingNo: oldTrackingNo,
+        ...(weaverNo ? { weaverNo } : {}),
+      });
+      if (cRes.outcome !== "cancelled" && /AUTH_EXPIRED|CAPTCHA_REQUIRED/i.test(cRes.detail ?? "")) {
+        throw new Error(cRes.detail);
+      }
+      if (cRes.outcome === "already_picked_up") {
+        try {
+          const up = await this.opts.cloud.invoke<{ notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", {
+            rows: targetOrderIds.map((externalOrderId) => ({
+              externalOrderId,
+              ...(taskParentMap[externalOrderId] ? { parentExternalOrderId: taskParentMap[externalOrderId] } : {}),
+              trackingNo: oldTrackingNo,
+              ...(task.failedCarrierCode ? { carrierCode: task.failedCarrierCode } : {}),
+              pickedUpAtMs: nowFn(),
+            })),
+          });
+          if ((up?.notFoundIds?.length ?? 0) > 0 || (up?.casConflictIds?.length ?? 0) > 0) {
+            failed++;
+            details.push({
+              packageId: task.packageId, weaverNo, oldTrackingNo,
+              outcome: "cancel_failed", reason: `包裹已揽收但云端未命中或冲突（notFound=${(up?.notFoundIds ?? []).join(",")}, conflict=${(up?.casConflictIds ?? []).join(",")}）`,
+            });
+            continue;
+          }
+        } catch (err) {
+          const fc = classifyWorkstationFault(err).code;
+          if (fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED" || fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED") throw err;
+          failed++;
+          details.push({
+            packageId: task.packageId, weaverNo, oldTrackingNo,
+            outcome: "cancel_failed", reason: `包裹已揽收但云端同步揽收状态失败：${errMsg(err)}`,
+          });
+          continue;
+        }
+        alreadyPickedUp++;
+        details.push({
+          packageId: task.packageId, weaverNo, oldTrackingNo,
+          outcome: "already_picked_up", reason: cRes.detail,
+        });
+        continue;
+      }
+      if (cRes.outcome !== "cancelled") {
+        failed++;
+        details.push({
+          packageId: task.packageId, weaverNo, oldTrackingNo,
+          outcome: "cancel_failed", reason: cRes.detail,
+        });
+        continue;
+      }
+
+      const recordCancelOnly = async (reason: string) => {
+        try {
+          await this.opts.cloud!.invoke("admin.recordAutoReshipCancelOnly", {
+            packageId: task.packageId,
+            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            reason,
+          });
+        } catch {}
+      };
+
+      if (shouldAbort()) {
+        await recordCancelOnly("收到停止指令，取消原运单后未执行重约");
+        failed++;
+        details.push({
+          packageId: task.packageId, weaverNo, oldTrackingNo,
+          outcome: "rebook_failed", reason: "收到停止指令，取消原运单后未执行重约，已降级待重约",
+        });
+        break;
+      }
+      if (opts?.checkSameCloudEnv && !opts.checkSameCloudEnv()) {
+        await recordCancelOnly("云端环境切换，取消原运单后未执行重约");
+        throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发重约");
+      }
+
+      try {
+        opts?.assertWriteAllowed?.("dispatch_submit", weaverNo);
+      } catch (err) {
+        await recordCancelOnly(`写防火墙拦截重约：${errMsg(err)}`);
+        throw err;
+      }
+
+      const excludedCarriers = [...new Set([
+        ...(task.excludedCarriers ?? []),
+        ...(task.failedCarrierCode ? [task.failedCarrierCode] : []),
+      ].map((s) => String(s ?? "").trim()).filter(Boolean))];
+      const blockedCarriers = [...new Set((task.blockedCarriers ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
+
+      const exec = await this.opts.transport.executeOnlinePostGroup({
+        input: {
+          weaverId: task.weaverId,
+          weaverNo,
+          doudianAddressAlias: task.doudianAddressAlias,
+          targetOrderIds,
+          ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
+          primaryCarrier: cfg.primaryCarrier,
+          fallbackCarrier: cfg.fallbackCarrier,
+          ...(blockedCarriers.length > 0 ? { blockedCarriers } : {}),
+          ...(excludedCarriers.length > 0 ? { excludedCarriers } : {}),
+          preferJdUrgentRelay: Boolean(task.preferJdUrgentRelay),
+          maxFreightFen: cfg.maxFreightFen,
+          knownRefundedOrderIds: liveRefundedOrderIds,
+          mode: "full_auto",
+          preferDirectRpc: cfg.onlinePostDirectRpc,
+        },
+        locators: this.getLocators().writers.onlinePost,
+        shouldAbort,
+        ...(this.opts.dispatchCheckpointPath
+          ? {
+              beforeSubmitClick: async () => {
+                upsertDispatchCheckpoint(this.opts.dispatchCheckpointPath, {
+                  weaverId: task.weaverId,
+                  weaverNo,
+                  targetOrderIds: [...targetOrderIds],
+                  ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
+                  status: "submitting",
+                  updatedAt: nowFn(),
+                });
+              },
+            }
+          : {}),
+      });
+
+      if (exec.authRedirected || exec.captchaDetected) {
+        if (!exec.submitted && !exec.ambiguous) {
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId);
+          await recordCancelOnly(exec.error || (exec.authRedirected ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"));
+        }
+        throw new Error(exec.error || (exec.authRedirected ? "AUTH_EXPIRED: 自动换发重约期间抖店登录已失效" : "CAPTCHA_REQUIRED: 自动换发重约期间触发抖店安全验证"));
+      }
+
+      const hasPartialFailure = !exec.ok || Boolean(exec.ambiguous) || Boolean(exec.failedOrderIds && exec.failedOrderIds.length > 0);
+      const matchedWaybill = (exec.capturedWaybills ?? []).find(
+        (w) => targetOrderIds.includes(w.externalOrderId.trim()) && w.trackingNo.trim() && w.trackingNo.trim() !== oldTrackingNo,
+      );
+      let newTrackingNo = matchedWaybill?.trackingNo.trim()
+        || exec.capturedTrackingNos.map((t) => t.trim()).find((t) => Boolean(t) && t !== oldTrackingNo);
+      let newCarrierCode = matchedWaybill?.carrierCode?.trim()
+        || normalizeCarrierCode(exec.secondSnapshot?.selectedCarrierText || exec.firstSnapshot?.selectedCarrierText);
+
+      if (exec.submitted && !hasPartialFailure && !newTrackingNo) {
+        const candidateTokens = new Set(targetOrderIds.flatMap((oid) => [oid, stripSyntheticChildSuffix(oid), taskParentMap[oid]].filter((x): x is string => Boolean(x))));
+        for (const delayMs of this.opts.waybillRetryDelaysMs ?? [0, 1200, 2500]) {
+          if (newTrackingNo || shouldAbort()) break;
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+          try {
+            const pcCap = await this.captureEndpoint("parcelCenter", "换发重约运单回补", {
+              paginate: true, maxPages: 3, noAutoRecover: true, skipHealthCheck: true,
+            });
+            const pcMerged = mergeDoudianParcelResponses(pcCap.responses);
+            const recovered = pcMerged.logisticsRows.find((r) => {
+              const tn = String(r.trackingNo ?? "").trim();
+              const oidHit = candidateTokens.has(r.externalOrderId.trim()) || Boolean(r.parentExternalOrderId && candidateTokens.has(r.parentExternalOrderId.trim()));
+              return oidHit && Boolean(tn) && tn !== oldTrackingNo;
+            });
+            if (recovered?.trackingNo) {
+              newTrackingNo = recovered.trackingNo.trim();
+              if (!newCarrierCode && recovered.carrierCode) newCarrierCode = recovered.carrierCode;
+            }
+          } catch {}
+        }
+      }
+
+      if (exec.submitted && !hasPartialFailure && newTrackingNo) {
+        if (this.opts.dispatchCheckpointPath) {
+          upsertDispatchCheckpoint(this.opts.dispatchCheckpointPath, {
+            weaverId: task.weaverId,
+            weaverNo,
+            targetOrderIds: [...targetOrderIds],
+            ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
+            status: "pending_waybill_upload",
+            trackingNos: [newTrackingNo],
+            waybills: targetOrderIds.map((oid) => ({
+              externalOrderId: oid,
+              trackingNo: newTrackingNo!,
+              ...(newCarrierCode ? { carrierCode: newCarrierCode } : {}),
+            })),
+            updatedAt: nowFn(),
+          });
+        }
+        try {
+          await this.opts.cloud.invoke("admin.recordAutoReship", {
+            packageId: task.packageId,
+            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            newTrackingNo,
+            ...(newCarrierCode ? { newCarrierCode } : {}),
+          });
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId);
+          reshipped++;
+          details.push({
+            packageId: task.packageId,
+            weaverNo,
+            oldTrackingNo,
+            newTrackingNo,
+            ...(newCarrierCode ? { newCarrierCode } : {}),
+            outcome: "reshipped",
+            ...(task.reason ? { reason: task.reason } : {}),
+          });
+        } catch (err) {
+          const fc = classifyWorkstationFault(err).code;
+          if (fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED" || fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED") throw err;
+          if (/INVALID_STATE_TRANSITION|状态已变更|已取消|售后/.test(errMsg(err))) {
+            await this.cancelScheduledPickup({
+              externalOrderId: cancelTargetOrderId,
+              trackingNo: newTrackingNo,
+              ...(weaverNo ? { weaverNo } : {}),
+            }).catch(() => undefined);
+          }
+          failed++;
+          details.push({
+            packageId: task.packageId,
+            weaverNo,
+            oldTrackingNo,
+            newTrackingNo,
+            ...(newCarrierCode ? { newCarrierCode } : {}),
+            outcome: "rebook_failed",
+            reason: `新运单 ${newTrackingNo} 已生成但云端登记换发失败：${errMsg(err)}`,
+          });
+        }
+      } else {
+        if (!exec.submitted && !exec.ambiguous) {
+          if (this.opts.dispatchCheckpointPath) removeDispatchCheckpoint(this.opts.dispatchCheckpointPath, task.weaverId);
+          await recordCancelOnly(exec.error || "换发重约未通过安全锁或下单失败");
+        }
+        failed++;
+        details.push({
+          packageId: task.packageId,
+          weaverNo,
+          oldTrackingNo,
+          outcome: "rebook_failed",
+          reason: hasPartialFailure
+            ? (exec.failedOrderIds?.length ? `换发重约部分订单失败（${exec.failedOrderIds.join(",")}），已阻断换发落库，请人工核对` : (exec.error || "换发重约结果未确认或部分失败，已阻断落库"))
+            : (exec.error || (exec.submitted ? "换发重约已提交但未回读到新运单号，请人工核对" : "换发重约未通过安全锁或下单失败，已降级待重约")),
+        });
+      }
+    }
+
+    return { attempted, reshipped, alreadyPickedUp, failed, details };
   }
 
   async dryRunOnlinePostSingleOrder(params: {
@@ -1262,20 +2014,25 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }> {
     const cfg = this.getDispatchConfig();
     const excluded = [...new Set((params.group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
+    const groupParentMap = buildParentOrderIdByTarget(params.group);
+    const singleParentMap = groupParentMap[params.orderId] ? { [params.orderId]: groupParentMap[params.orderId]! } : undefined;
     const exec = await this.opts.transport.executeOnlinePostGroup({
       input: {
         weaverId: params.group.weaverId, weaverNo: params.group.weaverNo, doudianAddressAlias: params.group.doudianAddressAlias,
-        targetOrderIds: [params.orderId], primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
+        targetOrderIds: [params.orderId],
+        ...(singleParentMap ? { parentOrderIdByTarget: singleParentMap } : {}),
+        primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
         blockedCarriers: params.group.blockedCarriers, ...(excluded.length > 0 ? { excludedCarriers: excluded } : {}),
         preferJdUrgentRelay: params.group.preferJdUrgentRelay, maxFreightFen: cfg.maxFreightFen,
         knownRefundedOrderIds: [...params.liveRefundedOrderIds], mode: "assist_fill", dryRunReset: true,
       },
-      locators: this.locators.writers.onlinePost,
+      locators: this.getLocators().writers.onlinePost,
     });
 
     const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({
       targetOrderIds: [params.orderId], group: params.group, primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
       maxFreightFen: cfg.maxFreightFen, liveRefundedOrderIds: params.liveRefundedOrderIds, excludedCarriers: excluded,
+      ...(singleParentMap ? { parentOrderIdByTarget: singleParentMap } : {}),
       firstSnapshot: exec.firstSnapshot, secondSnapshot: exec.secondSnapshot, checkSecondEvenIfFirstFailed: true,
     });
     const blockingReasons: string[] = [];

@@ -9,9 +9,9 @@ export const REVIEWER_ENTRY_REQUIRED_TAPS = 5;
 export type YarnColorMeta = { code: string; name: string; hex: string };
 export type FormattedPackage = {
   _id: string; channel: "mp_wechat" | "douyin_online"; status: string; queueSeq?: number; reviewMode: string;
-  isReadyStockReuse: boolean; bagQrCode: string; bagShortDisplay: string; boundTrackingNo: string; trackingLast4: string;
+  isReadyStockReuse: boolean; bagQrCode: string; bagShortDisplay: string; shipmentStatus: string; boundTrackingNo: string; trackingLast4: string;
   expectedPickupText: string; courierName: string; courierPhone: string; reshipRequested: boolean; earlyRefundPending: boolean;
-  aftersaleState: string; aftersaleNoticeText: string; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string;
+  aftersaleState: string; aftersaleNoticeText: string; isFrozen: boolean; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string;
   labelVerified: boolean; buyerProvince: string; buyerCity: string; title: string; totalQty: number; craftFen: number;
   craftYuan: string; craftYuanShort: string; colorDots: YarnColorMeta[]; yarnNamesText: string; dueText: string;
   offerExpireAt?: number; stepIndex: number; statusText: string; isHeadMaking: boolean;
@@ -90,24 +90,25 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     awaiting_seal: "照片已通过", ready_to_ship: channel === "douyin_online" ? (labelVerified ? "面单已核对" : "等快递上门") : "已约上门取件",
   };
   const asState = String(p.aftersaleState || "");
+  const isFrozen = Boolean(p.earlyRefundPendingAt) || Boolean(asState && asState !== "resolved");
   const aftersaleNoticeText = asState === "pending_review" ? "买家申请退单，请先别寄出，等客服通知"
     : asState === "cancel_pickup_pending" ? "买家已退单，不用交给快递员，留着下次卖"
     : asState === "in_transit_intercept" || asState === "signed_return_pending" ? "买家申请退货，客服正在处理中" : "";
   return {
     _id: p._id, channel, status: p.status, ...(p.queueSeq !== undefined ? { queueSeq: p.queueSeq } : {}),
     reviewMode: p.reviewMode || "required", isReadyStockReuse: Boolean(p.isReadyStockReuse), bagQrCode,
-    bagShortDisplay: shortBagTail(bagQrCode), boundTrackingNo,
+    bagShortDisplay: shortBagTail(bagQrCode), shipmentStatus: String(sp?.status || "").trim(), boundTrackingNo,
     trackingLast4: boundTrackingNo.length >= 4 ? boundTrackingNo.slice(-4) : boundTrackingNo,
     expectedPickupText: String(sp?.expectedPickupText || "").trim() || (channel === "douyin_online" && p.status === "ready_to_ship" ? computeLocalDouyinPickupEtaText() : ""),
     courierName: String(sp?.courierName || "").trim(), courierPhone: String(sp?.courierPhone || sp?.stationPhone || "").trim(),
     reshipRequested: Boolean(sp?.reshipRequestedAt), earlyRefundPending: Boolean(p.earlyRefundPendingAt),
-    aftersaleState: asState, aftersaleNoticeText, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText),
+    aftersaleState: asState, aftersaleNoticeText, isFrozen, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText),
     rejectTagsText, rejectReasonText, labelVerified, buyerProvince: p.buyerProvince || "", buyerCity: p.buyerCity || "",
     title, totalQty, craftFen, craftYuan: fenToYuanText(craftFen), craftYuanShort: formatShortYuan(craftFen),
     colorDots, yarnNamesText: colorDots.map((c) => c.name).join(" · "), dueText: formatDueDateText(p.dueAt, p.isReadyStockReuse),
     ...(typeof p.offerExpireAt === "number" && Number.isFinite(p.offerExpireAt) ? { offerExpireAt: p.offerExpireAt } : {}),
     stepIndex: p.status === "photo_review" ? 2 : p.status === "awaiting_seal" || p.status === "ready_to_ship" ? 3 : 1,
-    statusText: statusMap[p.status] || p.status, isHeadMaking: p.status === "making" && p.queueSeq === 1,
+    statusText: statusMap[p.status] || p.status, isHeadMaking: p.status === "making" && p.queueSeq === 1 && !isFrozen,
   };
 }
 

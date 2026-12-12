@@ -2,7 +2,7 @@ import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, fo
 import { emitAdminSystemAlert, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../../kit/alerts.ts";
 import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
 import { runBounded } from "../../kit/concurrency.ts";
-import { getTypedConfig, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
+import { getTypedConfig, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl, resolveDispatchWindow } from "../../kit/config.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
 import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
@@ -38,7 +38,7 @@ async function postAlertWebhook(rawUrl: string, input: AlertWebhookPayloadInput)
       body: JSON.stringify(req.body),
       signal: AbortSignal.timeout(6_000),
     });
-    const rawText = await res.text().catch(() => "");
+    const rawText = await res.text();
     const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
     return { active: true, sent: parsed.ok, ...(parsed.reason ? { reason: parsed.reason } : {}) };
   } catch (err: unknown) {
@@ -138,8 +138,9 @@ export const routes: RouteMap = {
     } else effectivePayload = payload;
     const n = normalizeKuaidi100WebhookPayload(effectivePayload);
     return fulfillment.handleKuaidi100Webhook(ctx.db, {
-      packageId: n.packageId, taskId: n.taskId, orderId: n.orderId, state: n.state, trackingNo: n.trackingNo,
-      carrierCode: n.carrierCode, shippingCostFen: n.shippingCostFen, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now,
+      packageId: n.packageId, thirdOrderId: n.thirdOrderId, taskId: n.taskId, orderId: n.orderId, state: n.state, trackingNo: n.trackingNo,
+      carrierCode: n.carrierCode, courierName: n.courierName, courierPhone: n.courierPhone, pickupCode: n.pickupCode,
+      shippingCostFen: n.shippingCostFen, logisticsPort: ctx.ports.logistics, shippingPort: ctx.ports.shipping, nowUtcMs: now,
     });
   },
   "cron.dispatchTick": cronRoute(async ({ ctx, now }, p) => {
@@ -177,11 +178,66 @@ export const routes: RouteMap = {
           const finCfg = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance");
           return trimmedStr(readConfigValue<unknown>(finCfg, "reconcileAlertPhone", undefined) ?? readConfigValue<unknown>(finCfg, "taxAlertPhone", undefined) ?? process.env.WXTZ_ALERT_PHONE);
         };
-        const webhookUrl = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL);
+        const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
         if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
+          const criticalHaltReason = trimmedStr(hb.criticalHaltReason);
+          const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
+          if (criticalHaltReason && criticalHaltAt !== undefined) {
+            const alertPhone = await resolveAlertPhone();
+            const webhookActive = isAlertWebhookActive(webhookUrl);
+            const legacyHaltAlerted = typeof hb.criticalHaltAlertedAt === "number" && hb.criticalHaltAlertedAt >= criticalHaltAt;
+            const haltSmsDone = legacyHaltAlerted || (typeof hb.criticalHaltSmsAlertedAt === "number" && hb.criticalHaltSmsAlertedAt >= criticalHaltAt) || !alertPhone;
+            const haltWebhookDone = legacyHaltAlerted || (typeof hb.criticalHaltWebhookAlertedAt === "number" && hb.criticalHaltWebhookAlertedAt >= criticalHaltAt) || !webhookActive;
+            if (!(haltSmsDone && haltWebhookDone && (legacyHaltAlerted || alertPhone || webhookActive))) {
+              await emitAdminSystemAlert(ctx.db, {
+                alertId: `alert_ws_critical_halt_${criticalHaltAt}`,
+                scene: "workstation_critical_halt",
+                nowUtcMs: now,
+                payload: { shopId, criticalHaltAt, criticalHaltReason },
+              });
+              let smsSent = false;
+              if (alertPhone && !haltSmsDone) {
+                smsSent = await sendDedupAdminUrgentSms(ctx.db, {
+                  dedupId: `alert_ws_critical_halt_sms_${criticalHaltAt}`,
+                  scene: "workstation_critical_halt_sms",
+                  payload: { shopId, criticalHaltAt, criticalHaltReason },
+                  phone: alertPhone,
+                  templateCode: "SMS_WORKSTATION_CRITICAL_HALT",
+                  smsParams: { shopId, criticalHaltReason },
+                  notifyPort: ctx.ports.notify,
+                  nowUtcMs: now,
+                });
+              }
+              const webhookRes = webhookActive && !haltWebhookDone
+                ? await postAlertWebhook(webhookUrl, {
+                    kind: "critical_halt",
+                    severity: "critical",
+                    title: "无限天真 · 工作站严重异常停机告警",
+                    message: `工作站（${shopId}）触发严重异常熔断停机（原因：${criticalHaltReason}），自动化发货已停止，请立即核查`,
+                    ts: now,
+                    shopId,
+                  })
+                : { active: webhookActive, sent: false };
+              const haltPatch: Record<string, unknown> = {};
+              if (smsSent) haltPatch.criticalHaltSmsAlertedAt = criticalHaltAt;
+              if (webhookRes.sent) haltPatch.criticalHaltWebhookAlertedAt = criticalHaltAt;
+              if ((haltSmsDone || smsSent) && (haltWebhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
+                haltPatch.criticalHaltAlertedAt = criticalHaltAt;
+              }
+              if (Object.keys(haltPatch).length > 0) {
+                await mergeSystemConfig(ctx.db, "workstationHeartbeat", haltPatch, now, undefined, "system_cron");
+              }
+              return { checked: true, stale: false, ageMin, criticalHalt: true, alerted: true, smsSent, webhookSent: webhookRes.sent };
+            }
+          }
           const riskPausedSinceAt = typeof hb.riskPausedSinceAt === "number" ? hb.riskPausedSinceAt : undefined;
           if (hb.riskPaused === true && riskPausedSinceAt !== undefined && now - riskPausedSinceAt >= 30 * MINUTE_MS) {
-            if (typeof hb.riskPauseAlertedSinceAt === "number" && hb.riskPauseAlertedSinceAt >= riskPausedSinceAt) {
+            const alertPhone = await resolveAlertPhone();
+            const webhookActive = isAlertWebhookActive(webhookUrl);
+            const legacyAlerted = typeof hb.riskPauseAlertedSinceAt === "number" && hb.riskPauseAlertedSinceAt >= riskPausedSinceAt;
+            const smsDone = legacyAlerted || (typeof hb.riskPauseSmsAlertedSinceAt === "number" && hb.riskPauseSmsAlertedSinceAt >= riskPausedSinceAt) || !alertPhone;
+            const webhookDone = legacyAlerted || (typeof hb.riskPauseWebhookAlertedSinceAt === "number" && hb.riskPauseWebhookAlertedSinceAt >= riskPausedSinceAt) || !webhookActive;
+            if (smsDone && webhookDone && (legacyAlerted || alertPhone || webhookActive)) {
               return { checked: true, stale: false, ageMin, riskPaused: true, alerted: false, deduped: true };
             }
             const pausedMin = Number((Math.max(0, now - riskPausedSinceAt) / 60_000).toFixed(1));
@@ -192,9 +248,8 @@ export const routes: RouteMap = {
               nowUtcMs: now,
               payload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
             });
-            const alertPhone = await resolveAlertPhone();
             let smsSent = false;
-            if (alertPhone) {
+            if (alertPhone && !smsDone) {
               smsSent = await sendDedupAdminUrgentSms(ctx.db, {
                 dedupId: `alert_ws_risk_pause_sms_${riskPausedSinceAt}`,
                 scene: "workstation_risk_pause_prolonged_sms",
@@ -206,17 +261,24 @@ export const routes: RouteMap = {
                 nowUtcMs: now,
               });
             }
-            const webhookRes = await postAlertWebhook(webhookUrl, {
-              kind: "risk_pause_prolonged",
-              severity: "critical",
-              title: "无限天真 · 工作站长期风控熔断告警",
-              message: `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`,
-              ts: now,
-              shopId,
-            });
-            const hasExternalChannel = Boolean(alertPhone) || webhookRes.active;
-            if (!hasExternalChannel || smsSent || webhookRes.sent) {
-              await mergeSystemConfig(ctx.db, "workstationHeartbeat", { riskPauseAlertedSinceAt: riskPausedSinceAt }, now, undefined, "system_cron");
+            const webhookRes = webhookActive && !webhookDone
+              ? await postAlertWebhook(webhookUrl, {
+                  kind: "risk_pause_prolonged",
+                  severity: "critical",
+                  title: "无限天真 · 工作站长期风控熔断告警",
+                  message: `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`,
+                  ts: now,
+                  shopId,
+                })
+              : { active: webhookActive, sent: false };
+            const wmPatch: Record<string, unknown> = {};
+            if (smsSent) wmPatch.riskPauseSmsAlertedSinceAt = riskPausedSinceAt;
+            if (webhookRes.sent) wmPatch.riskPauseWebhookAlertedSinceAt = riskPausedSinceAt;
+            if ((smsDone || smsSent) && (webhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
+              wmPatch.riskPauseAlertedSinceAt = riskPausedSinceAt;
+            }
+            if (Object.keys(wmPatch).length > 0) {
+              await mergeSystemConfig(ctx.db, "workstationHeartbeat", wmPatch, now, undefined, "system_cron");
             }
             return { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
           }
@@ -226,7 +288,12 @@ export const routes: RouteMap = {
         if (hb.autopilotEnabled !== true) {
           return { checked: true, stale: false, alerted: false };
         }
-        if (typeof hb.outageAlertedForHeartbeatAt === "number" && hb.outageAlertedForHeartbeatAt >= lastHeartbeatAt) {
+        const alertPhone = await resolveAlertPhone();
+        const webhookActive = isAlertWebhookActive(webhookUrl);
+        const legacyOutageAlerted = typeof hb.outageAlertedForHeartbeatAt === "number" && hb.outageAlertedForHeartbeatAt >= lastHeartbeatAt;
+        const outageSmsDone = legacyOutageAlerted || (typeof hb.outageSmsAlertedAt === "number" && hb.outageSmsAlertedAt >= lastHeartbeatAt) || !alertPhone;
+        const outageWebhookDone = legacyOutageAlerted || (typeof hb.outageWebhookAlertedAt === "number" && hb.outageWebhookAlertedAt >= lastHeartbeatAt) || !webhookActive;
+        if (outageSmsDone && outageWebhookDone && (legacyOutageAlerted || alertPhone || webhookActive)) {
           return { checked: true, stale: true, ageMin, alerted: false, deduped: true };
         }
         await emitAdminSystemAlert(ctx.db, {
@@ -235,9 +302,8 @@ export const routes: RouteMap = {
           nowUtcMs: now,
           payload: { shopId, lastHeartbeatAt, ageMin },
         });
-        const alertPhone = await resolveAlertPhone();
         let smsSent = false;
-        if (alertPhone) {
+        if (alertPhone && !outageSmsDone) {
           smsSent = await sendDedupAdminUrgentSms(ctx.db, {
             dedupId: `alert_ws_offline_sms_${lastHeartbeatAt}`,
             scene: "workstation_heartbeat_stale_sms",
@@ -249,17 +315,24 @@ export const routes: RouteMap = {
             nowUtcMs: now,
           });
         }
-        const webhookRes = await postAlertWebhook(webhookUrl, {
-          kind: "heartbeat_stale",
-          severity: "critical",
-          title: "无限天真 · 发件工作站失联告警",
-          message: `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`,
-          ts: now,
-          shopId,
-        });
-        const hasExternalChannel = Boolean(alertPhone) || webhookRes.active;
-        if (!hasExternalChannel || smsSent || webhookRes.sent) {
-          await mergeSystemConfig(ctx.db, "workstationHeartbeat", { outageAlertedForHeartbeatAt: lastHeartbeatAt }, now, undefined, "system_cron");
+        const webhookRes = webhookActive && !outageWebhookDone
+          ? await postAlertWebhook(webhookUrl, {
+              kind: "heartbeat_stale",
+              severity: "critical",
+              title: "无限天真 · 发件工作站失联告警",
+              message: `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`,
+              ts: now,
+              shopId,
+            })
+          : { active: webhookActive, sent: false };
+        const outageWmPatch: Record<string, unknown> = {};
+        if (smsSent) outageWmPatch.outageSmsAlertedAt = lastHeartbeatAt;
+        if (webhookRes.sent) outageWmPatch.outageWebhookAlertedAt = lastHeartbeatAt;
+        if ((outageSmsDone || smsSent) && (outageWebhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
+          outageWmPatch.outageAlertedForHeartbeatAt = lastHeartbeatAt;
+        }
+        if (Object.keys(outageWmPatch).length > 0) {
+          await mergeSystemConfig(ctx.db, "workstationHeartbeat", outageWmPatch, now, undefined, "system_cron");
         }
         return { checked: true, stale: true, ageMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
       }],
@@ -274,40 +347,90 @@ export const routes: RouteMap = {
       console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action: "cron.fiveMinuteWatchdog", subtask: name, message, ...(res.reason instanceof Error && res.reason.stack ? { stack: res.reason.stack } : {}) }));
     });
     try {
+      const PUSH_CLAIM_LEASE_MS = 2 * MINUTE_MS;
       const pendingCritical = await ctx.db.findWhere<AlertTicketDoc>(
         COLLECTIONS.TICKETS,
         { status: "open" },
-        (t) => t.alertSeverity === "critical" && !t.pushedAt,
+        (t) => t.alertSeverity === "critical" && !t.pushedAt && (!t.pushClaimedAt || now - t.pushClaimedAt >= PUSH_CLAIM_LEASE_MS),
       );
       if (pendingCritical.length === 0) {
         out.criticalTicketAlerts = { scanned: 0, pushed: 0, failed: 0 };
       } else {
-        const webhookUrl = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL);
+        const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
         if (!isAlertWebhookActive(webhookUrl)) {
           out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed: 0, failed: 0, skippedNoWebhook: true };
         } else {
-          let pushed = 0, failed = 0;
+          const claimed: AlertTicketDoc[] = [];
           await runBounded(pendingCritical, 6, async (tkt) => {
+            const claimRes = await ctx.db.atomicUpdate<AlertTicketDoc>(
+              COLLECTIONS.TICKETS,
+              tkt._id,
+              (cur) => cur.status === "open" && !cur.pushedAt && (!cur.pushClaimedAt || now - cur.pushClaimedAt >= PUSH_CLAIM_LEASE_MS),
+              (cur) => ({ ...cur, pushClaimedAt: now, updatedAt: now }),
+            );
+            if (claimRes.updated && claimRes.doc) claimed.push(claimRes.doc);
+          });
+          let pushed = 0, failed = 0;
+          if (claimed.length > 5) {
+            const lines = claimed.slice(0, 8).map((t, i) => `${i + 1}. [${t.relatedId ?? t._id}] ${t.content.slice(0, 120)}`);
+            if (claimed.length > 8) lines.push(`... 其余 ${claimed.length - 8} 条高危工单请登录总控台查看`);
             const res = await postAlertWebhook(webhookUrl, {
               kind: "critical_ticket",
               severity: "critical",
-              title: `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`,
-              message: tkt.content,
+              title: `无限天真 · 高危工单批量告警（共 ${claimed.length} 条）`,
+              message: lines.join("\n"),
               ts: now,
             });
             if (res.sent) {
-              await ctx.db.atomicUpdate<AlertTicketDoc>(
-                COLLECTIONS.TICKETS,
-                tkt._id,
-                (cur) => cur.status === "open" && !cur.pushedAt,
-                (cur) => ({ ...cur, pushedAt: now, updatedAt: now }),
-              );
-              pushed++;
+              await runBounded(claimed, 6, async (tkt) => {
+                await ctx.db.atomicUpdate<AlertTicketDoc>(
+                  COLLECTIONS.TICKETS,
+                  tkt._id,
+                  (cur) => cur.status === "open" && !cur.pushedAt,
+                  (cur) => ({ ...cur, pushedAt: now, pushClaimedAt: undefined, updatedAt: now }),
+                );
+              });
+              pushed = claimed.length;
             } else {
-              failed++;
+              await runBounded(claimed, 6, async (tkt) => {
+                await ctx.db.atomicUpdate<AlertTicketDoc>(
+                  COLLECTIONS.TICKETS,
+                  tkt._id,
+                  (cur) => cur.pushClaimedAt === now && !cur.pushedAt,
+                  (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
+                );
+              });
+              failed = claimed.length;
             }
-          });
-          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed, failed };
+          } else {
+            await runBounded(claimed, 6, async (tkt) => {
+              const res = await postAlertWebhook(webhookUrl, {
+                kind: "critical_ticket",
+                severity: "critical",
+                title: `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`,
+                message: tkt.content,
+                ts: now,
+              });
+              if (res.sent) {
+                await ctx.db.atomicUpdate<AlertTicketDoc>(
+                  COLLECTIONS.TICKETS,
+                  tkt._id,
+                  (cur) => cur.status === "open" && !cur.pushedAt,
+                  (cur) => ({ ...cur, pushedAt: now, pushClaimedAt: undefined, updatedAt: now }),
+                );
+                pushed++;
+              } else {
+                await ctx.db.atomicUpdate<AlertTicketDoc>(
+                  COLLECTIONS.TICKETS,
+                  tkt._id,
+                  (cur) => cur.pushClaimedAt === now && !cur.pushedAt,
+                  (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
+                );
+                failed++;
+              }
+            });
+          }
+          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed, failed, ...(claimed.length > 5 ? { batched: true } : {}) };
         }
       }
     } catch (err: unknown) {
@@ -325,7 +448,7 @@ export const routes: RouteMap = {
     await computeAndPersistAnalyticsSnapshot(ctx.db, now).catch(() => null);
     const ymd = formatCstCompactYmd(now);
     await mergeSystemConfig(ctx.db, "dailyReconcile", { ymd, reconciledAt: now, ok: rec.ok, settledReadyCount: settle.settledReadyCount, failedCount: settle.failedCount, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches }, now, undefined, "system_cron");
-    let alertNotificationId: string | undefined, alertSmsSent = false;
+    let alertNotificationId: string | undefined, alertSmsSent = false, alertWebhookSent = false;
     if (!rec.ok || rec.mismatches.length > 0) {
       alertNotificationId = await emitAdminSystemAlert(ctx.db, { alertId: `alert_reconcile_${ymd}`, scene: "daily_reconcile_mismatch", nowUtcMs: now, payload: { ymd, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches } });
       const finCfg = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance");
@@ -333,8 +456,25 @@ export const routes: RouteMap = {
       if (alertPhone) {
         alertSmsSent = await sendDedupAdminUrgentSms(ctx.db, { dedupId: `alert_reconcile_sms_${ymd}`, scene: "daily_reconcile_mismatch_sms", payload: { ymd, mismatchCount: rec.mismatches.length }, phone: alertPhone, templateCode: "SMS_LEDGER_RECONCILE_MISMATCH", smsParams: { ymd, mismatchCount: String(rec.mismatches.length) }, notifyPort: ctx.ports.notify, nowUtcMs: now });
       }
+      const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
+      const dedupKey = `dailyReconcileWebhook_${ymd}`;
+      const existingDedup = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dedupKey);
+      const alreadySent = readConfigValue<boolean>(existingDedup, "sent", false);
+      if (!alreadySent) {
+        const whRes = await postAlertWebhook(webhookUrl, {
+          kind: "daily_reconcile_mismatch",
+          severity: "critical",
+          title: `无限天真 · 每日复式账本对账差异告警（${ymd}）`,
+          message: `检测到 ${rec.mismatches.length} 位织女账户复式账本存在差异（涉及：${rec.mismatches.slice(0, 5).join("、")}），请立即核查账本明细`,
+          ts: now,
+        });
+        alertWebhookSent = whRes.sent;
+        if (whRes.sent) {
+          await mergeSystemConfig(ctx.db, dedupKey, { sent: true, sentAt: now }, now, undefined, "system_cron");
+        }
+      }
     }
-    return { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches, ...(alertNotificationId ? { alertNotificationId } : {}), ...(alertSmsSent ? { alertSmsSent } : {}) };
+    return { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches, ...(alertNotificationId ? { alertNotificationId } : {}), ...(alertSmsSent ? { alertSmsSent } : {}), ...(alertWebhookSent ? { alertWebhookSent } : {}) };
   }),
   "cron.dailyDueAndStockAlert": cronRoute(async ({ ctx, now }) => {
     const legalEntityId = await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId);
@@ -342,7 +482,32 @@ export const routes: RouteMap = {
       governance.runDailyDueAndStockAlerts(ctx.db, now, { legalEntityId, notifyPort: ctx.ports.notify, alertPhone: process.env.WXTZ_ALERT_PHONE?.trim() || undefined }),
       governance.sweepRestockWatchNotifications(ctx.db, { notifyPort: ctx.ports.notify, now }).catch((err: unknown) => ({ checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 1, error: errMsgOf(err) })),
     ]);
-    return { ...alerts, restockWatch };
+    let alertWebhookSent = false;
+    if (alerts.taxAlertTriggered || alerts.nearDuePackageIds.length > 0 || alerts.staleStockDocIds.length > 0) {
+      const ymd = formatCstCompactYmd(now);
+      const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
+      const dedupKey = `dailyDueWebhook_${ymd}`;
+      const existingDedup = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dedupKey);
+      const alreadySent = readConfigValue<boolean>(existingDedup, "sent", false);
+      if (!alreadySent) {
+        const parts: string[] = [];
+        if (alerts.taxAlertTriggered) parts.push("月度销售额已触发税务/额度预警红线");
+        if (alerts.nearDuePackageIds.length > 0) parts.push(`有 ${alerts.nearDuePackageIds.length} 个包裹临近发货截止时间`);
+        if (alerts.staleStockDocIds.length > 0) parts.push(`有 ${alerts.staleStockDocIds.length} 项织女在手库存超过 7 天滞留`);
+        const whRes = await postAlertWebhook(webhookUrl, {
+          kind: alerts.taxAlertTriggered ? "tax_redline" : "near_due_packages",
+          severity: alerts.taxAlertTriggered ? "critical" : "warn",
+          title: alerts.taxAlertTriggered ? "无限天真 · 税务红线与临期发货告警" : "无限天真 · 每日临期发货与滞留库存预警",
+          message: parts.join("；"),
+          ts: now,
+        });
+        alertWebhookSent = whRes.sent;
+        if (whRes.sent) {
+          await mergeSystemConfig(ctx.db, dedupKey, { sent: true, sentAt: now }, now, undefined, "system_cron");
+        }
+      }
+    }
+    return { ...alerts, restockWatch, ...(alertWebhookSent ? { alertWebhookSent } : {}) };
   }),
   "cron.weeklyGovernance": cronRoute(({ ctx, now }) => governance.runWeeklyGovernance(ctx.db, now)),
 };

@@ -19,7 +19,7 @@ createWeaverPage({
         ? {
             addressId: addr._id || "", contactName: addr.contactName || user?.realName || "",
             contactPhone: normalizePhoneDigits(addr.contactPhone || user?.phone || ""),
-            province: addr.province || "浙江省", city: addr.city || "杭州市", district: addr.district || "西湖区", detail: addr.detail || "",
+            province: addr.province || "浙江省", city: addr.city || "杭州市", district: typeof addr.district === "string" ? addr.district.trim() : "", detail: addr.detail || "",
           }
         : { contactName: this.data.contactName || user?.realName || "", contactPhone: normalizePhoneDigits(this.data.contactPhone || user?.phone || "") });
     } catch {}
@@ -41,7 +41,7 @@ createWeaverPage({
   onRegionChange(e: any) {
     const v = e.detail?.value || [];
     this._userEdited = true;
-    this.setData({ province: v[0] || this.data.province, city: v[1] || this.data.city, district: v[2] || this.data.district, inlineError: "", savedNotice: "" });
+    this.setData({ province: v[0] || this.data.province, city: v[1] || this.data.city, district: String(v[2] ?? "").trim(), inlineError: "", savedNotice: "" });
   },
 
   onFieldInput(e: any) {
@@ -53,8 +53,9 @@ createWeaverPage({
 
   async onSaveAddress() {
     if (this._busy) return;
-    const valid = validateAddressFields(this.data, { nameMsg: "请填写收件人姓名。", phoneMsg: "请填写 11 位有效手机号。", detailMsg: "请填写街道、小区和门牌号。" });
+    const valid = validateAddressFields(this.data, { minDetailLen: 5, nameMsg: "请填写收件人姓名。", phoneMsg: "请填写 11 位有效手机号。", detailMsg: "请填写完整街道、小区和门牌号（至少 5 个字）。" });
     if (!valid.ok) return this.setData({ inlineError: valid.error });
+    if (/[*<>]/.test(valid.detail)) return this.setData({ inlineError: "详细地址不能包含 *、<、> 等特殊符号。" });
     await runBusy(this, async () => {
       const saved = await saveDefaultWeaverAddress({
         ...(this.data.addressId ? { addressId: this.data.addressId } : {}),

@@ -530,6 +530,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
 
     const w0Id = "usr_w_wal_w1";
     await db.put(COLLECTIONS.USERS, { _id: w0Id, roles: ["weaver"], funnelStage: "approved", pool: "live", region: "jzh", weaverNo: "ZJ26888", name: "林测试", phone: "13800008888", acceptingOrders: true, doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26888-林测试", creditScore: 100, consecutiveTimeouts: 0, speedFactor: 1, capacityMinPerDay: 240, createdAt: now, updatedAt: now });
+    await db.put(COLLECTIONS.ADDRESSES, { _id: "addr_w_wal_w1", ownerUserId: w0Id, type: "weaver_send", isDefault: true, contactName: "林测试", contactPhone: "13800008888", province: "浙江省", city: "杭州市", district: "西湖区", detail: "西溪路88号", updatedAt: now });
     for (const [idx, prov, city] of [["1", "浙江省", "杭州市"], ["2", "江苏省", "苏州市"]] as const) {
       await db.put(COLLECTIONS.ORDER_PACKAGES, {
         _id: `pkg_wal_m${idx}`, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w0Id,
@@ -968,13 +969,14 @@ test("Anti-captcha stock cruise guard: skips on delta short-circuit, enforces 60
       async syncProductSafeStocks() { stockSyncCalls++; return { driver: "ego_cdp" as const, updated: 0, skippedAligned: 0, readbackMismatches: [], details: [] }; },
     },
   }, async ({ engine }) => {
-    assert.equal((await engine.runOrdersAndStockCruise()).stock, undefined); assert.equal(stockSyncCalls, 0);
-    shortCircuitNext = false;
     assert.ok((await engine.runOrdersAndStockCruise()).stock); assert.equal(stockSyncCalls, 1);
-    nowMs += 20 * 60_000;
+    nowMs += 10 * 60_000;
     assert.equal((await engine.runOrdersAndStockCruise()).stock, undefined); assert.equal(stockSyncCalls, 1);
-    nowMs += 41 * 60_000;
+    nowMs += 51 * 60_000;
+    shortCircuitNext = false;
     assert.ok((await engine.runOrdersAndStockCruise()).stock); assert.equal(stockSyncCalls, 2);
+    nowMs += 20 * 60_000;
+    assert.equal((await engine.runOrdersAndStockCruise()).stock, undefined); assert.equal(stockSyncCalls, 2);
   });
 });
 

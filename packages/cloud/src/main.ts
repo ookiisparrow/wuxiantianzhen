@@ -159,14 +159,17 @@ export function createCloudMainHandler(deps: {
         return jsonHttp(404, { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unsupported HTTP route ${maybeHttp.httpMethod} ${maybeHttp.path}` });
       }
       const triggerName = typeof maybeRpc?.TriggerName === "string" ? maybeRpc.TriggerName.trim() : "";
-      const isTimerEventShape = !hasMpContext && maybeRpc?.Type === "Timer" && triggerName.length > 0;
+      const isTimerEventShape = !hasMpContext && typeof maybeRpc?.Type === "string" && maybeRpc.Type.trim().toLowerCase() === "timer" && triggerName.length > 0;
       const isKnownTimerTrigger = isTimerEventShape && Object.hasOwn(TIMER_TRIGGER_TO_ACTION, triggerName);
       if (isTimerEventShape && !isKnownTimerTrigger) return { ok: false, code: ERROR_CODES.NOT_FOUND, message: `Unknown timer trigger: ${triggerName}` };
       const triggerSrc = typeof wxCtx.TRIGGER_SRC === "string" ? wxCtx.TRIGGER_SRC.trim().toLowerCase() : "";
       const wxSource = typeof wxCtx.SOURCE === "string" ? wxCtx.SOURCE.trim().toLowerCase() : "";
       const hasVerifiedTimerCtx =
-        triggerSrc === "timer" || triggerSrc === "scf_timer" ||
-        (!triggerSrc && sdkFlavor === "wx" && (wxSource === "wx_trigger" || wxSource === "timer" || wxSource === "wx_timer" || wxSource === "scf_timer" || wxSource === "tcb_timer"));
+        triggerSrc === "timer" || triggerSrc === "scf_timer" || triggerSrc === "scf_trigger" || triggerSrc === "tcb_trigger" ||
+        (!triggerSrc && (
+          (sdkFlavor === "wx" && (wxSource === "wx_trigger" || wxSource === "wx_timer")) ||
+          wxSource === "timer" || wxSource === "scf_timer" || wxSource === "tcb_timer" || wxSource === "scf_trigger" || wxSource === "tcb_trigger"
+        ));
       const isVerifiedTimer = isKnownTimerTrigger && (!(Boolean(triggerSrc) || Boolean(wxSource) || env.WXTZ_REQUIRE_SCF_TIMER_CONTEXT === "true" || isProd) || hasVerifiedTimerCtx);
       if (isKnownTimerTrigger && !isVerifiedTimer) {
         console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", event: "timer_context_unverified", triggerName, sdkFlavor, triggerSrc, wxSource }));

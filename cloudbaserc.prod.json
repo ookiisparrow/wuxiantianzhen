@@ -12,9 +12,10 @@
       "envVariables": {
         "NODE_ENV": "production",
         "WXTZ_ENV_STAGE": "prod",
-        "WXTZ_CLOUD_SDK": "wx"
+        "WXTZ_CLOUD_SDK": "wx",
+        "WXTZ_TCB_ENV_ID": "cloud1-d8g0zdtwsc86f0ed8"
       },
-      "runtime": "Nodejs24.11",
+      "runtime": "Nodejs20.19",
       "installDependency": true,
       "triggers": [
         {

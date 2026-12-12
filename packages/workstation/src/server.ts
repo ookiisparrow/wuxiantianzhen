@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_DOUDIAN_GOLDEN_TEMPLATE,
   isAllowedExternalEndpointUrl,
+  isCloudAuthRejection,
   isTrustedWorkstationOrigin,
   validateDoudianListingDraft,
   type ChannelDriverKind,
@@ -17,7 +18,6 @@ import {
   type WeaverAddressSyncAction,
 } from "@wxtz/shared";
 import type { WorkstationAlertNotifier } from "./alertNotifier.ts";
-import { loadEffectiveLocators } from "./ariaHealer.ts";
 import { WorkstationAutopilotEngine, type CloudWorkstationSettings, type WorkstationConfig } from "./autopilotEngine.ts";
 import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
@@ -25,11 +25,19 @@ import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openA
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
-import { loadWorkstationStateWithBackup, removeDispatchCheckpoint, saveWorkstationState, type PersistedRiskPauseState } from "./stateStore.ts";
+import {
+  PERSISTED_STRING_CONFIG_KEYS,
+  loadWorkstationStateWithBackup,
+  removeDispatchCheckpoint,
+  saveWorkstationState,
+  type PersistedRiskPauseState,
+} from "./stateStore.ts";
 import { WorkstationTaskQueue, type WorkstationTaskKind } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 import { MinimalWsHub } from "./wsServer.ts";
 import { generateProductImportXlsx, generateStockUpdateXlsx } from "./xlsxFallback.ts";
+
+export { isCloudAuthRejection };
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const DEFAULT_OVERRIDE_PATH = path.join(REPO_ROOT, ".local-dev", "locators.override.json");
@@ -47,6 +55,10 @@ const POS_INT_CONFIG_KEYS = ["syncIntervalMin", "maxFreightFen"] as const;
 const VALID_AUTOPILOT_MODES = new Set<string>(["assist_fill", "confirm_once", "full_auto"]);
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
 const VALID_EXPORT_KINDS: readonly DoudianExportReportKind[] = ["orders", "aftersales", "parcels", "shipping_bills"];
+const KNOWN_CONFIG_KEYS = new Set<string>([
+  "channelDriver", "autopilotMode", "syncMode",
+  ...BOOL_CONFIG_KEYS, ...TIME_CST_CONFIG_KEYS, ...POS_INT_CONFIG_KEYS, ...PERSISTED_STRING_CONFIG_KEYS,
+]);
 
 export interface WorkstationServerOptions {
   port?: number; host?: string; transport?: EgoBrowserTransport; cloudClient?: WorkstationCloudClient;
@@ -54,7 +66,15 @@ export interface WorkstationServerOptions {
   openApiConfig?: DoudianOpenApiConfig; initialConfig?: Partial<WorkstationConfig>; overridePath?: string;
   statePath?: string | null; queuePath?: string | null; dispatchCheckpointPath?: string | null;
   incidentsDir?: string | null; doudianOrigin?: string; workstationToken?: string; waybillRetryDelaysMs?: readonly number[];
+  deferAutostart?: boolean;
 }
+
+const nonEmptyStr = (...candidates: Array<string | undefined>): string => {
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) return c.trim();
+  }
+  return "";
+};
 
 function createHttpCloudClient(opts: {
   getEndpoint: () => string;
@@ -62,8 +82,13 @@ function createHttpCloudClient(opts: {
   getDeviceId: () => string;
   getRefreshToken: () => string;
   onTokenRefreshed: (next: { token: string; refreshToken?: string; deviceId?: string }) => void;
-}): WorkstationCloudClient {
-  let inflightRefresh: Promise<string | null> | null = null;
+}): WorkstationCloudClient & { waitForIdle(timeoutMs?: number): Promise<void> } {
+  let inflightRefresh: { endpoint: string; promise: Promise<string | null> } | null = null;
+  const inflightCalls = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflightCalls.add(p);
+    return p.finally(() => { inflightCalls.delete(p); });
+  };
   const callOnce = async <T>(endpoint: string, token: string, action: string, payload: Record<string, unknown>) => {
     const res = await fetch(endpoint, {
       method: "POST",
@@ -71,42 +96,87 @@ function createHttpCloudClient(opts: {
       body: JSON.stringify({ action, adminToken: token, payload }),
       signal: AbortSignal.timeout(25_000),
     });
-    return (await res.json()) as { ok?: boolean; data?: T; code?: string; message?: string };
+    const rawText = await res.text();
+    let parsed: unknown;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      throw new Error(`Cloud HTTP ${res.status}: ${rawText.trim().slice(0, 200) || "non-JSON response"}`);
+    }
+    if (!isRecord(parsed)) {
+      throw new Error(`Cloud HTTP ${res.status}: ${rawText.trim().slice(0, 200) || "invalid JSON payload"}`);
+    }
+    if (!res.ok && parsed.ok === undefined) {
+      return { ok: false, code: `HTTP_${res.status}`, message: typeof parsed.message === "string" ? parsed.message : `Cloud HTTP ${res.status}` };
+    }
+    return parsed as { ok?: boolean; data?: T; code?: string; message?: string };
   };
 
-  const refreshSingleFlight = async (endpoint: string): Promise<string | null> => {
-    if (inflightRefresh) return inflightRefresh;
-    inflightRefresh = (async () => {
-      const deviceId = opts.getDeviceId().trim(), refreshToken = opts.getRefreshToken().trim();
-      if (!deviceId || !refreshToken) return null;
+  const refreshSingleFlight = async (endpoint: string, failedToken: string): Promise<string | null> => {
+    if (opts.getEndpoint().trim() !== endpoint) return null;
+    const currentToken = opts.getToken().trim();
+    if (currentToken && currentToken !== failedToken) return currentToken;
+    if (inflightRefresh && inflightRefresh.endpoint === endpoint) return inflightRefresh.promise;
+    const promise = track((async () => {
+      if (opts.getEndpoint().trim() !== endpoint) return null;
+      const latestToken = opts.getToken().trim();
+      if (latestToken && latestToken !== failedToken) return latestToken;
+      const sentDeviceId = opts.getDeviceId().trim(), sentRefreshToken = opts.getRefreshToken().trim();
+      if (!sentDeviceId || !sentRefreshToken) return null;
       const refreshed = await callOnce<{ token?: string; refreshToken?: string; deviceId?: string }>(
-        endpoint, "", "admin.refreshSession", { deviceId, refreshToken },
+        endpoint, "", "admin.refreshSession", { deviceId: sentDeviceId, refreshToken: sentRefreshToken },
       ).catch(() => null);
+      if (
+        opts.getEndpoint().trim() !== endpoint ||
+        opts.getDeviceId().trim() !== sentDeviceId ||
+        opts.getRefreshToken().trim() !== sentRefreshToken
+      ) {
+        return null;
+      }
       const nextToken = typeof refreshed?.data?.token === "string" ? refreshed.data.token.trim() : "";
       if (!refreshed?.ok || !nextToken) return null;
       const nextRefresh = typeof refreshed.data?.refreshToken === "string" ? refreshed.data.refreshToken.trim() : undefined;
-      const nextDevId = typeof refreshed.data?.deviceId === "string" ? refreshed.data.deviceId.trim() : deviceId;
+      const nextDevId = typeof refreshed.data?.deviceId === "string" ? refreshed.data.deviceId.trim() : sentDeviceId;
       opts.onTokenRefreshed({ token: nextToken, ...(nextRefresh ? { refreshToken: nextRefresh } : {}), deviceId: nextDevId });
       return nextToken;
-    })().finally(() => { inflightRefresh = null; });
-    return inflightRefresh;
+    })()).finally(() => { if (inflightRefresh?.promise === promise) inflightRefresh = null; });
+    inflightRefresh = { endpoint, promise };
+    return promise;
   };
 
   return {
     async invoke<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
-      const endpoint = opts.getEndpoint().trim();
-      if (!endpoint) throw new Error("工作站尚未绑定云端后台地址");
-      let json = await callOnce<T>(endpoint, opts.getToken().trim(), action, payload);
-      if (!json.ok && json.code === "FORBIDDEN" && action !== "admin.refreshSession") {
-        const nextToken = await refreshSingleFlight(endpoint);
-        if (nextToken) json = await callOnce<T>(endpoint, nextToken, action, payload);
+      return track((async () => {
+        const endpoint = opts.getEndpoint().trim();
+        if (!endpoint) throw new Error("工作站尚未绑定云端后台地址");
+        const sentToken = opts.getToken().trim();
+        let json = await callOnce<T>(endpoint, sentToken, action, payload);
+        if (!json.ok && action !== "admin.refreshSession" && isCloudAuthRejection(json.code, json.message ?? "")) {
+          const nextToken = await refreshSingleFlight(endpoint, sentToken);
+          if (nextToken) json = await callOnce<T>(endpoint, nextToken, action, payload);
+        }
+        if (!json.ok) {
+          const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
+          if (isCloudAuthRejection(json.code, json.message ?? "")) err.authScope = "cloud";
+          throw err;
+        }
+        return json.data as T;
+      })());
+    },
+    async waitForIdle(timeoutMs = 5_000): Promise<void> {
+      if (inflightCalls.size === 0) return;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...inflightCalls]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(50, timeoutMs));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      if (!json.ok) {
-        const err = new Error(`[${json.code ?? "CLOUD_ERR"}] ${json.message ?? "云端后台调用失败"}`) as Error & { authScope?: "cloud" };
-        if (json.code === "FORBIDDEN" || json.code === "UNAUTHORIZED") err.authScope = "cloud";
-        throw err;
-      }
-      return json.data as T;
     },
   };
 }
@@ -202,6 +272,7 @@ function parseWeaverAddressSyncAction(
     for (const k of ["contactPhone", "province", "city", "district", "detail", "smartFillLine"] as const) {
       if (typeof raw[k] === "string") action[k] = raw[k];
     }
+    if (raw.allowDirtyAddressReplace === true) action.allowDirtyAddressReplace = true;
     return { ok: true, action: action as unknown as WeaverAddressSyncAction };
   }
   if (kind === "verify_delete_3locks") {
@@ -215,6 +286,7 @@ function parseWeaverAddressSyncAction(
         kind: "verify_delete_3locks", weaverNo,
         ...(trimStr(raw.weaverId) ? { weaverId: trimStr(raw.weaverId) } : {}),
         ...(inFlight !== undefined ? { inFlightPackageCount: inFlight } : {}),
+        ...(raw.allowDirtyAddressReplace === true ? { allowDirtyAddressReplace: true } : {}),
       },
     };
   }
@@ -255,37 +327,67 @@ export function isPidAlive(pid: number): boolean {
 export function acquireWorkstationInstanceLock(
   statePath: string,
   pid = process.pid,
+  nowFn: () => number = Date.now,
 ): { acquired: true; lockPath: string; release: () => void } | { acquired: false; lockPath: string; holderPid: number } {
   const lockPath = `${statePath}.lock`;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
+  const tempPath = `${lockPath}.tmp.${pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.writeFileSync(tempPath, `${pid}\n`, { encoding: "utf8", mode: 0o600 });
+    const myStat = fs.statSync(tempPath);
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        fs.writeFileSync(fd, String(pid), "utf8");
-      } finally {
-        fs.closeSync(fd);
-      }
-      const release = () => {
+        fs.linkSync(tempPath, lockPath);
+        const release = () => {
+          try {
+            const curStat = fs.lstatSync(lockPath);
+            if (curStat.dev === myStat.dev && curStat.ino === myStat.ino) {
+              const cur = fs.readFileSync(lockPath, "utf8").trim();
+              if (cur === String(pid)) fs.unlinkSync(lockPath);
+            }
+          } catch {}
+        };
+        return { acquired: true, lockPath, release };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EEXIST") throw err;
+        let rawPid = "";
+        let staleStat: fs.Stats | null = null;
         try {
-          const cur = fs.readFileSync(lockPath, "utf8").trim();
-          if (cur === String(pid)) fs.unlinkSync(lockPath);
+          const st = fs.lstatSync(lockPath);
+          staleStat = st;
+          if (st.isSymbolicLink()) {
+            try {
+              const check = fs.lstatSync(lockPath);
+              if (check.dev === st.dev && check.ino === st.ino) fs.unlinkSync(lockPath);
+            } catch {}
+            continue;
+          }
+          if (st.isFile()) {
+            rawPid = fs.readFileSync(lockPath, "utf8").trim();
+          }
+        } catch {
+          continue;
+        }
+        const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
+        if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
+          return { acquired: false, lockPath, holderPid: existingPid };
+        }
+        if (!rawPid && staleStat && staleStat.mtimeMs > 0 && nowFn() - staleStat.mtimeMs < 2_000) {
+          return { acquired: false, lockPath, holderPid: 0 };
+        }
+        try {
+          if (staleStat) {
+            const cur = fs.lstatSync(lockPath);
+            if (cur.dev === staleStat.dev && cur.ino === staleStat.ino) fs.unlinkSync(lockPath);
+          }
         } catch {}
-      };
-      return { acquired: true, lockPath, release };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "EEXIST") throw err;
-      let rawPid = "";
-      try { rawPid = fs.readFileSync(lockPath, "utf8").trim(); } catch {}
-      const existingPid = /^\d+$/.test(rawPid) ? Number(rawPid) : NaN;
-      if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
-        return { acquired: false, lockPath, holderPid: existingPid };
       }
-      try { fs.unlinkSync(lockPath); } catch {}
     }
+    return { acquired: false, lockPath, holderPid: 0 };
+  } finally {
+    try { fs.unlinkSync(tempPath); } catch {}
   }
-  return { acquired: false, lockPath, holderPid: 0 };
 }
 
 export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
@@ -299,14 +401,29 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   };
 
   const workstationToken =
-    (opts.workstationToken ?? process.env.WXTZ_WORKSTATION_TOKEN ?? persisted.workstationToken ?? "").trim() ||
+    nonEmptyStr(opts.workstationToken, process.env.WXTZ_WORKSTATION_TOKEN, persisted.workstationToken) ||
     crypto.randomBytes(24).toString("hex");
 
-  let cloudEndpointUrl = mergedInit.cloudEndpointUrl ?? process.env.WXTZ_CLOUD_API_URL ?? "http://127.0.0.1:3880/wxtz-api";
-  let cloudAdminToken = mergedInit.cloudAdminToken ?? process.env.WXTZ_ADMIN_TOKEN ?? "";
-  let deviceId = (mergedInit.deviceId ?? process.env.WXTZ_DEVICE_ID ?? "").trim();
-  let deviceRefreshToken = (mergedInit.deviceRefreshToken ?? process.env.WXTZ_DEVICE_REFRESH_TOKEN ?? "").trim();
-  const initialAlertWebhookUrl = (mergedInit.alertWebhookUrl ?? process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+  const hasExplicitEndpoint = typeof opts.initialConfig?.cloudEndpointUrl === "string";
+  const hasExplicitToken = typeof opts.initialConfig?.cloudAdminToken === "string";
+  const hasExplicitDeviceId = typeof opts.initialConfig?.deviceId === "string";
+  const hasExplicitRefresh = typeof opts.initialConfig?.deviceRefreshToken === "string";
+  const hasExplicitWebhook = typeof opts.initialConfig?.alertWebhookUrl === "string";
+  let cloudEndpointUrl = hasExplicitEndpoint
+    ? opts.initialConfig!.cloudEndpointUrl!.trim()
+    : nonEmptyStr(mergedInit.cloudEndpointUrl, process.env.WXTZ_CLOUD_API_URL, "http://127.0.0.1:3880/wxtz-api");
+  let cloudAdminToken = hasExplicitToken
+    ? opts.initialConfig!.cloudAdminToken!.trim()
+    : nonEmptyStr(mergedInit.cloudAdminToken, process.env.WXTZ_ADMIN_TOKEN);
+  let deviceId = hasExplicitDeviceId
+    ? opts.initialConfig!.deviceId!.trim()
+    : nonEmptyStr(mergedInit.deviceId, process.env.WXTZ_DEVICE_ID);
+  let deviceRefreshToken = hasExplicitRefresh
+    ? opts.initialConfig!.deviceRefreshToken!.trim()
+    : nonEmptyStr(mergedInit.deviceRefreshToken, process.env.WXTZ_DEVICE_REFRESH_TOKEN);
+  const initialAlertWebhookUrl = hasExplicitWebhook
+    ? opts.initialConfig!.alertWebhookUrl!.trim()
+    : nonEmptyStr(mergedInit.alertWebhookUrl, process.env.WXTZ_ALERT_WEBHOOK_URL);
   const state = {
     cloudSettings: persisted.cloudSettings ? { ...persisted.cloudSettings } : (undefined as CloudWorkstationSettings | undefined),
     learnedProductIdBySku: { ...(persisted.learnedProductIdBySku ?? {}) } as Record<string, string>,
@@ -316,7 +433,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     lastDeltaProbe: persisted.lastDeltaProbe as DoudianDeltaProbeSnapshot | undefined,
     exportCooldownUntil: { ...(persisted.exportCooldownUntil ?? {}) } as Partial<Record<DoudianExportReportKind, number>>,
     pendingExportTasks: { ...(persisted.pendingExportTasks ?? {}) } as Partial<Record<DoudianExportReportKind, string>>,
+    pendingExportTaskMeta: { ...(persisted.pendingExportTaskMeta ?? {}) } as Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>,
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
+    lastAutoStockCruiseAt: persisted.lastAutoStockCruiseAt,
+    lastSyncedTargetStockBySku: persisted.lastSyncedTargetStockBySku ? { ...persisted.lastSyncedTargetStockBySku } : undefined,
   };
   let engineRef: WorkstationAutopilotEngine | undefined;
 
@@ -332,13 +452,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(state.lastDeltaProbe ? { lastDeltaProbe: state.lastDeltaProbe } : {}),
       ...(Object.keys(state.exportCooldownUntil).length ? { exportCooldownUntil: state.exportCooldownUntil } : {}),
       ...(Object.keys(state.pendingExportTasks).length ? { pendingExportTasks: state.pendingExportTasks } : {}),
+      ...(Object.keys(state.pendingExportTaskMeta).length ? { pendingExportTaskMeta: state.pendingExportTaskMeta } : {}),
       ...(state.riskPaused ? { riskPaused: state.riskPaused } : {}),
+      ...(typeof state.lastAutoStockCruiseAt === "number" && state.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: state.lastAutoStockCruiseAt } : {}),
+      ...(state.lastSyncedTargetStockBySku && Object.keys(state.lastSyncedTargetStockBySku).length ? { lastSyncedTargetStockBySku: state.lastSyncedTargetStockBySku } : {}),
     });
   };
   const patchState = <K extends keyof typeof state>(key: K, val: (typeof state)[K]) => { state[key] = val; persistNow(); };
   if (resolvedStatePath && persisted.workstationToken !== workstationToken) persistNow();
 
-  const cloud = opts.cloudClient ?? createHttpCloudClient({
+  const httpCloudClient = opts.cloudClient ? undefined : createHttpCloudClient({
     getEndpoint: () => cloudEndpointUrl,
     getToken: () => cloudAdminToken,
     getDeviceId: () => deviceId,
@@ -348,7 +471,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       if (next.refreshToken) deviceRefreshToken = next.refreshToken;
       if (next.deviceId) deviceId = next.deviceId;
       if (engineRef) {
-        engineRef.updateConfig({
+        engineRef.applyRefreshedCloudToken({
           cloudAdminToken: next.token,
           ...(next.refreshToken ? { deviceRefreshToken: next.refreshToken } : {}),
           ...(next.deviceId ? { deviceId: next.deviceId } : {}),
@@ -356,6 +479,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       } else persistNow();
     },
   });
+  const cloud: WorkstationCloudClient = opts.cloudClient ?? httpCloudClient!;
 
   const resolvedIncidentsDir =
     opts.incidentsDir !== undefined ? opts.incidentsDir : resolvedStatePath ? path.join(path.dirname(resolvedStatePath), "risk-incidents") : null;
@@ -379,12 +503,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     shouldAbort: () => engineRef?.isAborting() ?? false,
   });
 
-  const locators = loadEffectiveLocators(overridePath);
   const resolvedDispatchWalPath =
     opts.dispatchCheckpointPath !== undefined ? opts.dispatchCheckpointPath : resolvedStatePath ? `${resolvedStatePath}.dispatch-wal.json` : null;
 
   const egoDriver = new DoudianEgoCdpDriver({
-    transport, cloud, locators,
+    transport, cloud,
     doudianShopId: mergedInit.doudianShopId ?? "D1",
     primaryCarrier: mergedInit.primaryCarrier ?? "韵达快递",
     fallbackCarrier: mergedInit.fallbackCarrier ?? "中通快递",
@@ -434,16 +557,21 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     initialProcessedCsvHashes: state.processedCsvHashes,
     initialExportCooldowns: state.exportCooldownUntil,
     initialPendingExportTasks: state.pendingExportTasks,
+    initialPendingExportTaskMeta: state.pendingExportTaskMeta,
     initialRiskPaused: state.riskPaused,
+    ...(typeof state.lastAutoStockCruiseAt === "number" ? { initialLastAutoStockCruiseAt: state.lastAutoStockCruiseAt } : {}),
+    ...(state.lastSyncedTargetStockBySku ? { initialLastSyncedTargetStockBySku: state.lastSyncedTargetStockBySku } : {}),
+    ...(opts.deferAutostart ? { deferAutostart: true } : {}),
     defaultHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
     initialConfig: {
-      cloudEndpointUrl, cloudAdminToken,
-      ...(deviceId ? { deviceId } : {}),
-      ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
       templateProductId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.templateProductId,
       leafCategoryId: DEFAULT_DOUDIAN_GOLDEN_TEMPLATE.leafCategoryId,
       csvHotFolderDir: DEFAULT_HOT_FOLDER_DIR,
       ...mergedInit,
+      cloudEndpointUrl,
+      cloudAdminToken,
+      ...(deviceId ? { deviceId } : {}),
+      ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
       alertWebhookUrl: initialAlertWebhookUrl,
       channelDriver: initialDriver,
     },
@@ -455,11 +583,25 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onProcessedCsvHashesPersist: (h) => patchState("processedCsvHashes", { ...h }),
     onExportCooldownsPersist: (c) => patchState("exportCooldownUntil", { ...c }),
     onPendingExportTasksPersist: (t) => patchState("pendingExportTasks", { ...t }),
-    onRiskPausedPersist: (rp) => patchState("riskPaused", rp ? { ...rp } : undefined),
+    onPendingExportTaskMetaPersist: (m) => patchState("pendingExportTaskMeta", { ...m }),
+    onStockCruiseStatePersist: (s) => {
+      state.lastAutoStockCruiseAt = s.lastAutoStockCruiseAt;
+      state.lastSyncedTargetStockBySku = { ...s.lastSyncedTargetStockBySku };
+      persistNow();
+    },
+    onRiskPausedPersist: (rp) => {
+      patchState("riskPaused", rp ? { ...rp } : undefined);
+      if (rp && taskQueueRef) {
+        const qSnap = taskQueueRef.getSnapshot();
+        if (qSnap.counts.queued + qSnap.counts.retrying > 0) {
+          taskQueueRef.pause(rp.kind === "auth_expired" ? "paused_auth" : "paused_captcha");
+        }
+      }
+    },
     onIdle: () => {
       if (!taskQueueRef || engine.getSnapshot().riskPaused || engine.isManuallyStopped()) return;
       const breaker = taskQueueRef.getSnapshot().breakerState;
-      if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueueRef.resume();
+      if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueueRef.resume(undefined, { includeDeadLetter: false });
       void taskQueueRef.drain().catch(() => {});
     },
     onStop: () => { taskQueueRef?.pause("paused_manual"); },
@@ -478,6 +620,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const taskQueue = new WorkstationTaskQueue({
     queuePath: resolvedQueuePath,
     dispatchCheckpointPath: resolvedDispatchWalPath,
+    getRiskPauseKind: () => engine.getSnapshot().riskPaused?.kind,
     isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused) || engine.isManuallyStopped(),
     onChange: () => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
     executor: async (task) => {
@@ -500,10 +643,43 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     },
   });
   taskQueueRef = taskQueue;
-  const bootSnap = taskQueue.getSnapshot();
-  if (bootSnap.breakerState === "closed" && bootSnap.counts.queued > 0 && !engine.getSnapshot().riskPaused) {
-    void taskQueue.drain().catch(() => {});
-  }
+  const syncLocalWebhookToCloudIfMissing = async (prefetchedSettings?: unknown): Promise<void> => {
+    const liveCfg = engine.getConfig();
+    const localUrl = (liveCfg.alertWebhookUrl ?? "").trim();
+    const hasCreds = Boolean(liveCfg.cloudAdminToken.trim() || (liveCfg.deviceId?.trim() && liveCfg.deviceRefreshToken?.trim()));
+    if (!localUrl || !hasCreds) return;
+    try {
+      const snap = (prefetchedSettings ?? (await cloud.invoke<{ alertWebhook?: { hasUrl?: boolean } }>("admin.getSettingsSnapshot", {}))) as
+        | { alertWebhook?: { hasUrl?: boolean } }
+        | null
+        | undefined;
+      if (snap && snap.alertWebhook && snap.alertWebhook.hasUrl === false) {
+        await cloud.invoke("admin.setAlertWebhook", {
+          url: localUrl,
+          enabled: liveCfg.alertWebhookEnabled !== false,
+        });
+      }
+    } catch {}
+  };
+
+  const startBootAutopilotAndQueue = () => {
+    const bootSnap = taskQueue.getSnapshot();
+    if (!engine.getSnapshot().riskPaused && !engine.isManuallyStopped()) {
+      if (
+        bootSnap.breakerState === "paused_auth" ||
+        bootSnap.breakerState === "paused_captcha" ||
+        (bootSnap.breakerState === "paused_manual" && engine.getConfig().autopilotEnabled)
+      ) {
+        taskQueue.resume(undefined, { includeDeadLetter: false });
+      }
+      const afterBootSnap = taskQueue.getSnapshot();
+      if (afterBootSnap.breakerState === "closed" && afterBootSnap.counts.queued > 0) {
+        void taskQueue.drain().catch(() => {});
+      }
+    }
+    void syncLocalWebhookToCloudIfMissing();
+  };
+  if (!opts.deferAutostart) startBootAutopilotAndQueue();
 
   const okJson = (res: http.ServerResponse, data: unknown, extra?: Record<string, unknown>) => sendJson(res, 200, { ok: true, ...extra, data });
   const badReq = (res: http.ServerResponse, message: string, code = "VALIDATION_ERROR") => sendJson(res, 400, { ok: false, code, message });
@@ -511,6 +687,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const handleConfig: RouteHandler = async (req, res) => {
     const body = await readJsonBody(req);
+    for (const k of Object.keys(body)) {
+      if (!KNOWN_CONFIG_KEYS.has(k)) return badReq(res, `不支持的工作站配置项：${k}`);
+    }
     if (body.channelDriver !== undefined && body.channelDriver !== "ego_cdp" && body.channelDriver !== "doudian_openapi") {
       return badReq(res, `不支持的渠道驱动类型：${String(body.channelDriver)}`);
     }
@@ -520,10 +699,13 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     if (body.syncMode !== undefined && body.syncMode !== "auto" && body.syncMode !== "page_json" && body.syncMode !== "scheduled_csv") {
       return badReq(res, `不支持的同步模式：${String(body.syncMode)}`);
     }
-    if (body.csvHotFolderDir !== undefined && typeof body.csvHotFolderDir !== "string") return badReq(res, "csvHotFolderDir 必须为字符串路径");
+    for (const k of PERSISTED_STRING_CONFIG_KEYS) {
+      if (body[k] !== undefined && typeof body[k] !== "string") {
+        return badReq(res, `${k} 必须为字符串`);
+      }
+    }
     if (body.alertWebhookUrl !== undefined) {
-      if (typeof body.alertWebhookUrl !== "string") return badReq(res, "alertWebhookUrl 必须为字符串");
-      const trimmed = body.alertWebhookUrl.trim();
+      const trimmed = (body.alertWebhookUrl as string).trim();
       if (trimmed && !isAllowedExternalEndpointUrl(trimmed)) return badReq(res, "Webhook 地址仅允许 https:// 或本机 localhost");
       body.alertWebhookUrl = trimmed;
     }
@@ -547,25 +729,55 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       }
     }
     const liveBefore = engine.getConfig();
+    const effMorning = (typeof body.morningDispatchTimeCst === "string" ? body.morningDispatchTimeCst : liveBefore.morningDispatchTimeCst) ?? "10:30";
+    const effMain = (typeof body.dispatchTimeCst === "string" ? body.dispatchTimeCst : liveBefore.dispatchTimeCst) ?? "15:30";
+    if (effMorning >= effMain) {
+      return badReq(res, `早班发件时间（${effMorning}）必须早于主发件时间（${effMain}）`);
+    }
     if (typeof body.cloudEndpointUrl === "string") {
       const candidate = body.cloudEndpointUrl.trim();
       if (candidate && !isAllowedCloudEndpointUrl(candidate)) return badReq(res, `云端网关地址不在受信任白名单内：${candidate}`);
-      cloudEndpointUrl = candidate;
       body.cloudEndpointUrl = candidate;
     }
-    if (typeof body.cloudAdminToken === "string") { cloudAdminToken = body.cloudAdminToken.trim(); body.cloudAdminToken = cloudAdminToken; }
-    if (typeof body.deviceId === "string") { deviceId = body.deviceId.trim(); body.deviceId = deviceId; }
-    if (typeof body.deviceRefreshToken === "string") { deviceRefreshToken = body.deviceRefreshToken.trim(); body.deviceRefreshToken = deviceRefreshToken; }
+    if (typeof body.cloudAdminToken === "string") body.cloudAdminToken = body.cloudAdminToken.trim();
+    if (typeof body.deviceId === "string") body.deviceId = body.deviceId.trim();
+    if (typeof body.deviceRefreshToken === "string") body.deviceRefreshToken = body.deviceRefreshToken.trim();
     const snap = engine.updateConfig(body as Partial<WorkstationConfig>);
-    if (body.autopilotEnabled === true && taskQueue.getSnapshot().breakerState === "paused_manual") {
-      taskQueue.resume();
-      void taskQueue.drain().catch(() => {});
-    }
     const liveAfter = engine.getConfig();
-    const credsChanged = liveAfter.cloudEndpointUrl.trim() !== liveBefore.cloudEndpointUrl.trim() || liveAfter.cloudAdminToken.trim() !== liveBefore.cloudAdminToken.trim();
+    cloudEndpointUrl = liveAfter.cloudEndpointUrl.trim();
+    cloudAdminToken = liveAfter.cloudAdminToken.trim();
+    deviceId = (liveAfter.deviceId ?? "").trim();
+    deviceRefreshToken = (liveAfter.deviceRefreshToken ?? "").trim();
+    if (body.autopilotEnabled === true) {
+      const qBreaker = taskQueue.getSnapshot().breakerState;
+      if (qBreaker === "paused_manual" || ((qBreaker === "paused_auth" || qBreaker === "paused_captcha") && !engine.getSnapshot().riskPaused)) {
+        taskQueue.resume(undefined, { includeDeadLetter: false });
+        void taskQueue.drain().catch(() => {});
+      }
+    }
+    const credsChanged =
+      liveAfter.cloudEndpointUrl.trim() !== liveBefore.cloudEndpointUrl.trim() ||
+      liveAfter.cloudAdminToken.trim() !== liveBefore.cloudAdminToken.trim() ||
+      (liveAfter.deviceRefreshToken ?? "").trim() !== (liveBefore.deviceRefreshToken ?? "").trim();
+    const webhookSubmitted = body.alertWebhookUrl !== undefined || body.alertWebhookEnabled !== undefined;
+    const hasCloudCreds = Boolean(liveAfter.cloudAdminToken.trim() || ((liveAfter.deviceId ?? "").trim() && (liveAfter.deviceRefreshToken ?? "").trim()));
     let syncWarning: string | undefined;
-    if (credsChanged && liveAfter.cloudAdminToken.trim() && body.channelDriver === undefined) {
-      try { await engine.syncCloudSettings(); } catch (err) { syncWarning = errMsg(err); }
+    let syncedCloudSettings: unknown;
+    if (credsChanged && hasCloudCreds && body.channelDriver === undefined) {
+      try { syncedCloudSettings = await engine.syncCloudSettings(); } catch (err) { syncWarning = redactSensitiveText(errMsg(err)); }
+    }
+    if (webhookSubmitted && hasCloudCreds) {
+      try {
+        await cloud.invoke("admin.setAlertWebhook", {
+          ...(body.alertWebhookUrl !== undefined ? { url: (liveAfter.alertWebhookUrl ?? "").trim() } : {}),
+          enabled: liveAfter.alertWebhookEnabled !== false,
+        });
+      } catch (err) {
+        const whWarn = `云端同步手机告警 Webhook 失败：${redactSensitiveText(errMsg(err))}`;
+        syncWarning = syncWarning ? `${syncWarning}；${whWarn}` : whWarn;
+      }
+    } else if (credsChanged && hasCloudCreds && (liveAfter.alertWebhookUrl ?? "").trim()) {
+      await syncLocalWebhookToCloudIfMissing(syncedCloudSettings);
     }
     sendJson(res, 200, { ok: true, data: snap, ...(syncWarning ? { syncWarning } : {}) });
   };
@@ -573,7 +785,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const resumeQueueIfRecoveredFromRisk = () => {
     if (engine.getSnapshot().riskPaused || engine.isManuallyStopped()) return;
     const breaker = taskQueue.getSnapshot().breakerState;
-    if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueue.resume();
+    if (breaker === "paused_auth" || breaker === "paused_captcha") taskQueue.resume(undefined, { includeDeadLetter: false });
     void taskQueue.drain().catch(() => {});
   };
   const handleRiskResume: RouteHandler = (_req, res) => {
@@ -581,8 +793,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     resumeQueueIfRecoveredFromRisk();
     okJson(res, buildStatePayload());
   };
-  const handleRiskProbe: RouteHandler = async (_req, res) => {
-    const probeRes = await engine.probeRiskRecovery();
+  const handleRiskProbe: RouteHandler = async (req, res) => {
+    const body = await readJsonBody(req);
+    const probeRes = await engine.probeRiskRecovery({ humanConfirmed: Boolean(body.humanConfirmed) });
     resumeQueueIfRecoveredFromRisk();
     okJson(res, { ...probeRes, snapshot: buildStatePayload() });
   };
@@ -623,12 +836,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       if (typeof body.cloudEndpointUrl === "string" && body.cloudEndpointUrl.trim() && body.cloudEndpointUrl.trim() !== liveCfg.cloudEndpointUrl.trim()) {
         const candidate = body.cloudEndpointUrl.trim();
         if (!isAllowedCloudEndpointUrl(candidate)) return badReq(res, `云端网关地址不在受信任白名单内：${candidate}`);
-        cloudEndpointUrl = candidate; patch.cloudEndpointUrl = candidate; healedNotes.push("已自动更新云端网关地址");
+        patch.cloudEndpointUrl = candidate; healedNotes.push("已自动更新云端网关地址");
       }
       if (typeof body.cloudAdminToken === "string" && body.cloudAdminToken.trim() && body.cloudAdminToken.trim() !== liveCfg.cloudAdminToken.trim()) {
-        cloudAdminToken = body.cloudAdminToken.trim(); patch.cloudAdminToken = cloudAdminToken; healedNotes.push("已自动刷新云端管理员凭证");
+        patch.cloudAdminToken = body.cloudAdminToken.trim(); healedNotes.push("已自动刷新云端管理员凭证");
       }
-      if (Object.keys(patch).length > 0) engine.updateConfig(patch);
+      if (Object.keys(patch).length > 0) {
+        engine.updateConfig(patch);
+        const after = engine.getConfig();
+        cloudEndpointUrl = after.cloudEndpointUrl.trim();
+        cloudAdminToken = after.cloudAdminToken.trim();
+      }
       okJson(res, await engine.runSelfCheck({ mode: body.mode === "full" ? "full" : "light", force: body.force === true, queueSnapshot: taskQueue.getSnapshot(), healedNotes }));
     },
     "POST /api/workstation/sync-readonly": async (_req, res) => okJson(res, await engine.runReadonlySixPageSweep()),
@@ -640,7 +858,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         ...(isRecord(body.shareWeights) ? { shareWeights: body.shareWeights as Record<string, number> } : {}),
       }));
     },
-    "POST /api/workstation/dispatch": async (req, res) => okJson(res, await engine.executeDispatchWave(parseDispatchOptions(await readJsonBody(req)))),
+    "POST /api/workstation/dispatch": async (req, res) => okJson(res, await engine.executeDispatchWave(parseDispatchOptions(await readJsonBody(req), true))),
     "POST /api/workstation/reconcile": async (_req, res) => okJson(res, await engine.reconcileParcelsAndBills()),
     "POST /api/workstation/create-product": async (req, res) => {
       const body = await readJsonBody(req), spec = (body.spec ?? body) as unknown as DoudianListingDraftSpec;
@@ -680,8 +898,10 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     },
     "POST /api/workstation/queue/resume": async (req, res) => {
       const body = await readJsonBody(req);
+      const taskId = typeof body.taskId === "string" && body.taskId.trim() ? body.taskId.trim() : undefined;
+      const includeDeadLetter = typeof body.includeDeadLetter === "boolean" ? body.includeDeadLetter : Boolean(taskId);
       engine.clearManualStop();
-      await drainResp(res, taskQueue.resume(typeof body.taskId === "string" ? body.taskId : undefined), body.awaitDrain === true);
+      await drainResp(res, taskQueue.resume(taskId, { includeDeadLetter }), body.awaitDrain === true);
     },
     "POST /api/workstation/stop": (_req, res) => okJson(res, engine.stop()),
     "GET /api/workstation/risk-incidents": (_req, res, url) => {
@@ -738,33 +958,42 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     });
   });
 
-  server.on("upgrade", (req, socket) => {
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => { try { socket.destroy(); } catch {} });
     const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     if (!isLoopbackHost(req.socket?.remoteAddress) || !isAllowedWorkstationOrigin(reqOrigin, cloudEndpointUrl)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      try { socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); } catch {}
       socket.destroy();
       return;
     }
     const upgradeUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const wsToken = (typeof req.headers["x-workstation-token"] === "string" ? req.headers["x-workstation-token"].trim() : "") || (upgradeUrl.searchParams.get("token") ?? "").trim();
     if (!timingSafeTokenEquals(wsToken, workstationToken)) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      try { socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"); } catch {}
       socket.destroy();
       return;
     }
-    wsHub.handleUpgrade(req, socket, JSON.stringify({ type: "workstation_state", data: buildStatePayload() }));
+    wsHub.handleUpgrade(req, socket, JSON.stringify({ type: "workstation_state", data: buildStatePayload() }), head);
   });
 
+  const start = () => {
+    engine.start();
+    startBootAutopilotAndQueue();
+  };
+
   return {
-    server, engine, wsHub, adapter, taskQueue, forensics, workstationToken,
+    server, engine, wsHub, adapter, taskQueue, forensics, workstationToken, start,
+    waitForCloudIdle: (timeoutMs?: number) => httpCloudClient?.waitForIdle(timeoutMs) ?? Promise.resolve(),
     closeTransport: () => { engine.dispose(); taskQueue.dispose(); return transport.close?.(); },
   };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.WXTZ_WORKSTATION_PORT ?? 3881);
-  const host = process.env.WXTZ_WORKSTATION_HOST ?? "127.0.0.1";
   const env = process.env;
+  const rawPort = Number(env.WXTZ_WORKSTATION_PORT ?? 3881);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 3881;
+  const rawHost = String(env.WXTZ_WORKSTATION_HOST ?? "127.0.0.1").trim();
+  const host = rawHost === "127.0.0.1" || rawHost === "localhost" || rawHost === "::1" ? rawHost : "127.0.0.1";
   const cliStatePath = resolveWorkstationStatePath({}, env);
   let releaseInstanceLock: (() => void) | undefined;
   if (cliStatePath) {
@@ -776,20 +1005,35 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     releaseInstanceLock = lockRes.release;
     process.on("exit", () => releaseInstanceLock?.());
   }
+  let shuttingDown = false;
   let caffeinateProc: ChildProcess | undefined;
-  if (process.platform === "darwin" && env.WXTZ_SIM_ONLY !== "1" && env.WXTZ_DISABLE_CAFFEINATE !== "1") {
+  let caffeinateRespawnTimer: NodeJS.Timeout | undefined;
+  const spawnCaffeinate = () => {
+    if (shuttingDown || process.platform !== "darwin" || env.WXTZ_SIM_ONLY === "1" || env.WXTZ_DISABLE_CAFFEINATE === "1") return;
     try {
       const child = spawn("/usr/bin/caffeinate", ["-i", "-s", "-w", String(process.pid)], {
         stdio: "ignore",
         detached: false,
       });
       child.on("error", () => {});
+      child.on("exit", () => {
+        if (caffeinateProc === child) caffeinateProc = undefined;
+        if (!shuttingDown && !caffeinateRespawnTimer) {
+          caffeinateRespawnTimer = setTimeout(() => {
+            caffeinateRespawnTimer = undefined;
+            spawnCaffeinate();
+          }, 5_000);
+          caffeinateRespawnTimer.unref?.();
+        }
+      });
       child.unref();
       caffeinateProc = child;
     } catch {}
-  }
-  const { server, wsHub, closeTransport } = createWorkstationServer({
+  };
+  spawnCaffeinate();
+  const { server, engine, taskQueue, wsHub, start, waitForCloudIdle, closeTransport } = createWorkstationServer({
     port, host,
+    deferAutostart: true,
     ...(cliStatePath ? { statePath: cliStatePath } : {}),
     ...(env.WXTZ_QUEUE_PATH?.trim() ? { queuePath: env.WXTZ_QUEUE_PATH.trim() } : {}),
     ...(env.WXTZ_DISPATCH_WAL_PATH?.trim() ? { dispatchCheckpointPath: env.WXTZ_DISPATCH_WAL_PATH.trim() } : {}),
@@ -798,29 +1042,45 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   });
   server.on("error", (err: NodeJS.ErrnoException) => {
     console.error(`[wxtz-workstation] HTTP 服务监听失败（${err.code ?? err.message}）：${err.message}`);
-    if (err.code === "EADDRINUSE") {
-      try { caffeinateProc?.kill(); } catch {}
-      try { wsHub.closeAll(); } catch {}
-      void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
-        releaseInstanceLock?.();
-        process.exit(1);
-      });
-      setTimeout(() => { releaseInstanceLock?.(); process.exit(1); }, 1000).unref();
-    }
+    shuttingDown = true;
+    if (caffeinateRespawnTimer) clearTimeout(caffeinateRespawnTimer);
+    try { caffeinateProc?.kill(); } catch {}
+    try { wsHub.closeAll(); } catch {}
+    void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
+      releaseInstanceLock?.();
+      process.exit(1);
+    });
+    setTimeout(() => { releaseInstanceLock?.(); process.exit(1); }, 1000).unref();
   });
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    start();
     console.log(`[wxtz-workstation] READY http://${host}:${actualPort} (ws://${host}:${actualPort})`);
   });
   const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (caffeinateRespawnTimer) clearTimeout(caffeinateRespawnTimer);
     try { caffeinateProc?.kill(); } catch {}
+    try { engine.dispose(); } catch {}
+    try { taskQueue.dispose(); } catch {}
     wsHub.closeAll();
-    void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
-      releaseInstanceLock?.();
-      server.close(() => process.exit(0));
+    try { server.closeIdleConnections?.(); } catch {}
+    const closeServer = () => new Promise<void>((resolve) => {
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
     });
-    setTimeout(() => { releaseInstanceLock?.(); process.exit(0); }, 2500).unref();
+    void closeServer()
+      .catch(() => {})
+      .then(() => Promise.allSettled([engine.waitForIdle(2_000), taskQueue.waitForIdle(2_000), waitForCloudIdle(2_000)]))
+      .then(() => closeTransport?.())
+      .catch(() => {})
+      .finally(() => {
+        releaseInstanceLock?.();
+        process.exit(0);
+      });
+    setTimeout(() => { releaseInstanceLock?.(); process.exit(0); }, 3500).unref();
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

@@ -57,10 +57,16 @@ export function writeFileAtomic0600(
   try {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     tmpPath = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    if (typeof content === "string") {
-      fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-    } else {
-      fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+    const fd = fs.openSync(tmpPath, "w", 0o600);
+    try {
+      if (typeof content === "string") {
+        fs.writeFileSync(fd, content, { encoding: "utf8" });
+      } else {
+        fs.writeFileSync(fd, content);
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
     fs.renameSync(tmpPath, targetPath);
     tmpPath = undefined;

@@ -1,4 +1,6 @@
-export const DOM_HELPERS_JS = `
+import { SHARED_DOUDIAN_RULES_JS } from "./sharedRulesSnippet.ts";
+
+export const DOM_HELPERS_JS = `${SHARED_DOUDIAN_RULES_JS}
 const sleepIn = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitUntil = async (pred, timeoutMs = 2500, pollMs = 60) => {
   const deadline = Date.now() + timeoutMs;
@@ -63,38 +65,62 @@ const matchSkuExact = (txt, code) => {
   const esc = clean.replace(/[.*+?^$\{}()|[\\]\\\\]/g, "\\\\$&");
   return new RegExp("(?<![A-Z0-9_-])" + esc + "(?![A-Z0-9_-])").test(String(txt || "").toUpperCase());
 };
-const normCarrier = (raw, fallbackRaw = false) => {
-  const t = String(raw || "").trim().toLowerCase();
-  if (!t) return "";
-  if (t.includes("中通") || /(?<![a-z0-9])(?:zto|zhongtong)(?![a-z0-9])/i.test(t)) return "zhongtong";
-  if (t.includes("韵达") || /(?<![a-z0-9])(?:yd|yunda)(?![a-z0-9])/i.test(t)) return "yunda";
-  if (t.includes("圆通") || /(?<![a-z0-9])(?:yto|yuantong)(?![a-z0-9])/i.test(t)) return "yuantong";
-  if (t.includes("申通") || /(?<![a-z0-9])(?:sto|shentong)(?![a-z0-9])/i.test(t)) return "shentong";
-  if (t.includes("极兔") || /(?<![a-z0-9])(?:jt|j&t|jtexpress)(?![a-z0-9])/i.test(t)) return "jtexpress";
-  if (t.includes("京东") || /(?<![a-z0-9])jd(?![a-z0-9])/i.test(t)) return "jd";
-  if (t.includes("顺丰") || /(?<![a-z0-9])(?:sf|shunfeng)(?![a-z0-9])/i.test(t)) return "shunfeng";
-  if (t.includes("邮政") || /(?<![a-z0-9])ems(?![a-z0-9])/i.test(t)) return "ems";
-  return fallbackRaw ? t : "";
-};
+const normCarrier = (raw, fallbackRaw = false) =>
+  globalThis.__wxtzSharedRules.matchKnownCarrierCode(raw) || (fallbackRaw ? String(raw || "").trim().toLowerCase() : "");
 const pickBestCarrier = (items, inp, fallbackRaw = false) => {
   const blocked = new Set([...(inp.blockedCarriers || []), ...(inp.excludedCarriers || [])].map((c) => normCarrier(c, fallbackRaw)).filter(Boolean));
   const desired = [...(inp.preferJdUrgentRelay ? ["jd"] : []), normCarrier(inp.primaryCarrier, fallbackRaw), normCarrier(inp.fallbackCarrier, fallbackRaw)].filter(Boolean);
   const allowed = items.filter((c) => c.code && !blocked.has(c.code));
-  return desired.filter((w) => !blocked.has(w)).map((w) => allowed.find((c) => c.code === w)).find(Boolean)
-    || [...allowed].sort((a, b) => a.priceFen - b.priceFen)[0] || null;
+  const fallbackAllowlist = new Set(globalThis.__wxtzSharedRules?.DOUDIAN_FALLBACK_CARRIER_ALLOWLIST || ["yunda", "zhongtong", "jtexpress", "yuantong", "shentong", "jd"]);
+  const maxFen = Number(inp.maxFreightFen);
+  const hasMax = Number.isFinite(maxFen) && maxFen > 0;
+  const parentMap = inp.parentOrderIdByTarget && typeof inp.parentOrderIdByTarget === "object" ? inp.parentOrderIdByTarget : null;
+  const physicalParents = new Set(
+    (Array.isArray(inp.targetOrderIds) ? inp.targetOrderIds : [])
+      .map((id) => {
+        const clean = String(id || "").trim();
+        return (parentMap && parentMap[clean] ? String(parentMap[clean]).trim() : "") || clean.replace(/_\\d+$/, "");
+      })
+      .filter(Boolean),
+  );
+  const pkgCount = Math.max(1, physicalParents.size || (Array.isArray(inp.targetOrderIds) ? inp.targetOrderIds.length : 1));
+  const fitsBudget = (c) => {
+    if (!hasMax) return true;
+    const effMax = inp.preferJdUrgentRelay && c.code === "jd" ? Math.max(maxFen, 950) : maxFen;
+    const rawInfos = Array.isArray(c.priceInfos) ? c.priceInfos : [];
+    if (rawInfos.length > 0) {
+      const perPkg = rawInfos.map((pi) => Math.round(Number(pi?.logistics_cost ?? 0) + Number(pi?.insured_cost ?? 0)));
+      if (perPkg.length < pkgCount || perPkg.some((p) => !Number.isFinite(p) || p <= 0 || p > effMax)) return false;
+    }
+    return Number.isFinite(c.priceFen) && c.priceFen > 0 && c.priceFen <= effMax * pkgCount;
+  };
+  const desiredMatched = desired.filter((w) => !blocked.has(w)).map((w) => allowed.find((c) => c.code === w)).filter(Boolean);
+  const fallbackAllowed = allowed.filter((c) => fallbackAllowlist.has(c.code));
+  const sortedAllowed = [...fallbackAllowed].sort((a, b) => a.priceFen - b.priceFen);
+  return desiredMatched.find(fitsBudget)
+    || desiredMatched[0]
+    || sortedAllowed.find(fitsBudget)
+    || sortedAllowed[0]
+    || null;
 };
 const isVcDomActive = () =>
   window.__vc_is_render__ === true ||
-  [...document.querySelectorAll("#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter']")].some(
+  [...document.querySelectorAll("#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']")].some(
     (el) => !(el instanceof HTMLElement) || isVis(el),
   );
 const checkPageRiskDom = () => {
-  const txt = (document.body?.innerText || "").slice(0, 2000);
+  const href = String(location?.href || "");
+  const isAuthUrl = /\\/login|passport|sso\\.|account\\.jinritemai/i.test(href);
+  const hasFfaChrome = /\\/ffa\\//i.test(href) && Boolean(document.querySelector("[class*='sidebar'], [class*='header'], [class*='layout'], nav, [role='navigation']"));
+  const modalNodes = [...document.querySelectorAll("[role='dialog'], [class*='modal'], [class*='login'], [class*='captcha'], [class*='verify']")].filter(isVis);
+  const modalTxt = modalNodes.map((el) => (el.textContent || "").slice(0, 600)).join(" ");
+  const fallbackTxt = !hasFfaChrome ? (document.body?.innerText || "").slice(0, 1500) : "";
+  const scanTxt = (modalTxt + " " + fallbackTxt).trim();
   const hasCaptchaDom = isVcDomActive();
   return {
-    finalUrl: location.href,
-    authRedirected: /\\/login|passport|account\\.jinritemai|扫码登录|账号登录/i.test(location.href + " " + txt),
-    captchaDetected: hasCaptchaDom || /安全验证|滑块验证|请完成验证/.test(txt),
+    finalUrl: href,
+    authRedirected: isAuthUrl || /扫码登录|账号登录|手机号登录/.test(scanTxt),
+    captchaDetected: hasCaptchaDom || (Boolean(scanTxt) && /安全验证|滑块验证|请完成验证|人机验证/.test(scanTxt)),
   };
 };
 `;
@@ -121,7 +147,7 @@ const toSec = (v) => {
   const ms = Date.parse(m[1] + "-" + p2(mo) + "-" + p2(day) + "T" + p2(m[4] || "00") + ":" + p2(m[5] || "00") + ":" + p2(m[6] || "00") + "+08:00");
   return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : null;
 };
-const parseMeta = (body) => {
+const parseMeta = (body, kind = "") => {
   if (!body || typeof body !== "object") return { total: 0, count: 0, parsedCount: 0, minSec: null, maxSec: null, hasMore: null, isList: false };
   const d = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : body;
   const list = Array.isArray(d.address_list) ? d.address_list
@@ -130,8 +156,8 @@ const parseMeta = (body) => {
     : Array.isArray(d.data) ? d.data
     : Array.isArray(body.data) ? body.data : null;
   if (!list) return { total: 0, count: 0, parsedCount: 0, minSec: null, maxSec: null, hasMore: null, isList: false };
-  const addrSum = d.normal_address_count !== undefined || d.abnormal_address_count !== undefined
-    ? Number(d.normal_address_count ?? 0) + Number(d.abnormal_address_count ?? 0) : undefined;
+  const addrSum = d.normal_address_count !== undefined
+    ? Number(d.normal_address_count) : undefined;
   const rawTotal = Number(body.total ?? d.total ?? d.count ?? body.count ?? addrSum ?? 0);
   const hasMore = typeof d.has_more === "boolean" ? d.has_more : typeof body.has_more === "boolean" ? body.has_more : null;
   let parsedCount = 0, minSec = null, maxSec = null;
@@ -139,12 +165,23 @@ const parseMeta = (body) => {
     if (!item || typeof item !== "object") continue;
     const asInfo = item.after_sale_info && typeof item.after_sale_info === "object" ? item.after_sale_info : null;
     const ordInfo = item.order_info && typeof item.order_info === "object" ? item.order_info : null;
-    const cands = [
-      asInfo?.update_time, asInfo?.apply_time, asInfo?.create_time, ordInfo?.update_time, ordInfo?.create_time,
-      item.update_time, item.create_time, item.pay_time, item.audit_time,
-      item.deliveryTime, item.collectTime, item.signTime, item.createTime,
-      item.settleTime, item.bizTime, item.billTime, item.settlementTime,
-    ];
+    const isParcel = kind === "parcelCenter" || (
+      !kind &&
+      ("packageState" in item || "trackNo" in item || "deliveryTime" in item || "collectTime" in item || "fetchTrackingNoTime" in item || "fetch_tracking_no_time" in item || "shipTime" in item) &&
+      !("settleTime" in item || "settlementTime" in item || "billTime" in item)
+    );
+    const cands = isParcel
+      ? [
+          item.deliveryTime, item.collectTime, item.signTime, item.updateTime,
+          item.fetchTrackingNoTime, item.fetch_tracking_no_time, item.shipTime, item.update_time,
+        ]
+      : [
+          asInfo?.update_time, asInfo?.apply_time, asInfo?.create_time, ordInfo?.update_time, ordInfo?.create_time,
+          item.update_time, item.create_time, item.pay_time, item.audit_time,
+          item.deliveryTime, item.collectTime, item.signTime, item.updateTime,
+          item.fetchTrackingNoTime, item.fetch_tracking_no_time, item.shipTime, item.createTime,
+          item.settleTime, item.bizTime, item.billTime, item.settlementTime,
+        ];
     let best = null;
     for (const c of cands) { const s = toSec(c); if (s !== null && (best === null || s > best)) best = s; }
     if (best !== null) {
@@ -157,20 +194,22 @@ const parseMeta = (body) => {
 };
 const checkBizOk = (body) => {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  const rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
-  if (rawCode === undefined || rawCode === null) return true;
-  const codeStr = String(rawCode).trim();
-  return codeStr === "0" || codeStr === "";
+  for (const rawCode of [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]) {
+    if (rawCode === undefined || rawCode === null) continue;
+    const codeStr = String(rawCode).trim();
+    if (codeStr && codeStr !== "0") return false;
+  }
+  return true;
 };
 `;
 
 const compiledMeta = new Function(`${META_PARSER_JS}\nreturn { toSec, parseMeta };`)() as {
   toSec: (v: unknown) => number | null;
-  parseMeta: (body: unknown) => { total: number; count: number; parsedCount: number; minSec: number | null; maxSec: number | null; hasMore: boolean | null; isList: boolean };
+  parseMeta: (body: unknown, kind?: string) => { total: number; count: number; parsedCount: number; minSec: number | null; maxSec: number | null; hasMore: boolean | null; isList: boolean };
 };
 export const parseDoudianTimestampToSecShared = (v: unknown): number | null => compiledMeta.toSec(v);
-export const extractCaptureItemTimeBoundsShared = (body: unknown) => {
-  const { total, count, parsedCount, minSec, maxSec } = compiledMeta.parseMeta(body);
+export const extractCaptureItemTimeBoundsShared = (body: unknown, kind?: string) => {
+  const { total, count, parsedCount, minSec, maxSec } = compiledMeta.parseMeta(body, kind);
   return { total, count, parsedCount, minSec, maxSec };
 };
 
@@ -199,7 +238,7 @@ const buildDoudianDirectReq = (kind, idx, o) => {
     },
   };
   if (kind === "parcelCenter") return {
-    url: "/shopuser/power/getPackageList?deliveryTimeStart=" + o.parcelStartSec + "&deliveryTimeEnd=" + nowSec + "&orderColumn=delivery_time&orderType=2&queryType=0&hasCompensationAmount=0&exceptionSubType=" + (o.pkgState ? "&packageState=" + encodeURIComponent(o.pkgState) : "") + "&page=" + p1 + "&pageSize=100&appid=1",
+    url: "/shopuser/power/getPackageList?deliveryTimeStart=" + o.parcelStartSec + "&deliveryTimeEnd=" + (nowSec + 300) + "&orderColumn=delivery_time&orderType=2&queryType=0&hasCompensationAmount=0&exceptionSubType=" + (o.pkgState ? "&packageState=" + encodeURIComponent(o.pkgState) : "") + "&page=" + p1 + "&pageSize=100&appid=1",
     init: { credentials: "include", headers: { "Package-Version": "v4" } },
   };
   if (kind === "addressList") return {
@@ -215,21 +254,24 @@ const buildDoudianDirectReq = (kind, idx, o) => {
 
 async function runDirectPagination(cfg) {
   const { kind, maxPages, reqOpts, paginate = true, stopBeforeSec = 0, minPagesWatermark = 1, interPageMs = 140, parallelOrders = false, sharedStop = null, failOpenOnPage0 = false } = cfg;
+  const curHref = cfg.currentUrl ? String(cfg.currentUrl) : (() => { try { return typeof location !== "undefined" && location?.href ? location.href : ""; } catch { return ""; } })();
+  const curOrigin = cfg.currentOrigin ? String(cfg.currentOrigin) : (() => { try { return typeof location !== "undefined" && location?.origin ? location.origin : "https://fxg.jinritemai.com"; } catch { return "https://fxg.jinritemai.com"; } })();
+  const sleepFn = typeof sleepIn === "function" ? sleepIn : (ms) => new Promise((r) => setTimeout(r, ms));
   const pageSize = kind === "shippingBill" || kind === "addressList" ? 200 : 100;
   const pageLimit = paginate ? Math.max(1, maxPages) : 1;
   const responses = [];
   let accCount = 0, maxTotal = 0, pagesCaptured = 0, newestItemEpochSec = 0, oldestItemEpochSec = 0, prevPageMaxSec = null, descendingMonotonic = true, truncated = false, stopReason = "completed";
   const riskOut = (auth, cap, reason) => {
     if (sharedStop) { if (cap) sharedStop.captcha = true; if (auth) sharedStop.auth = true; }
-    return { ok: false, finalUrl: location.href, authRedirected: Boolean(auth), captchaDetected: Boolean(cap), reason, responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page" };
+    return { ok: false, finalUrl: curHref, authRedirected: Boolean(auth), captchaDetected: Boolean(cap), reason, responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page" };
   };
   const checkSharedStop = () => {
     if (!sharedStop) return null;
-    if (isVerifyCenterActive()) sharedStop.captcha = true;
+    if (typeof isVerifyCenterActive === "function" && isVerifyCenterActive()) sharedStop.captcha = true;
     return sharedStop.captcha || sharedStop.auth ? riskOut(sharedStop.auth, sharedStop.captcha, "shared_risk_stop") : null;
   };
   const recordPage = (reqUrl, body, meta) => {
-    responses.push({ url: new URL(reqUrl, location.origin).href, status: 200, body });
+    responses.push({ url: new URL(reqUrl, curOrigin).href, status: 200, body });
     pagesCaptured++; accCount += meta.count;
     if (meta.total > maxTotal) maxTotal = meta.total;
     if (meta.maxSec !== null && (newestItemEpochSec === 0 || meta.maxSec > newestItemEpochSec)) newestItemEpochSec = meta.maxSec;
@@ -257,10 +299,10 @@ async function runDirectPagination(cfg) {
   if (!spec0) return { ok: false, reason: "unsupported_kind", captchaDetected: false, authRedirected: false, responses: [] };
   const r0 = await safeFetchJson(spec0.url, spec0.init);
   if (r0.captchaDetected || r0.authRedirected) return riskOut(r0.authRedirected, r0.captchaDetected, r0.reason || "risk_or_auth");
-  const m0 = r0.ok && checkBizOk(r0.body) ? parseMeta(r0.body) : null;
+  const m0 = r0.ok && checkBizOk(r0.body) ? parseMeta(r0.body, kind) : null;
   if (!m0?.isList) {
-    if (failOpenOnPage0) return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses: [], pagesCaptured: 0, pageSizeObserved: pageSize, totalReported: 0, newestItemEpochSec: 0, oldestItemEpochSec: 0, truncated: false, stopReason: "completed" };
-    return { ok: false, finalUrl: location.href, captchaDetected: false, authRedirected: false, reason: r0.reason || "biz_or_missing_list", responses: [] };
+    if (failOpenOnPage0) return { ok: true, finalUrl: curHref, authRedirected: false, captchaDetected: false, responses: [], pagesCaptured: 0, pageSizeObserved: pageSize, totalReported: 0, newestItemEpochSec: 0, oldestItemEpochSec: 0, truncated: false, stopReason: "completed" };
+    return { ok: false, finalUrl: curHref, captchaDetected: false, authRedirected: false, reason: r0.reason || "biz_or_missing_list", responses: [] };
   }
   recordPage(spec0.url, r0.body, m0);
 
@@ -269,7 +311,7 @@ async function runDirectPagination(cfg) {
     const stoppedPre = checkSharedStop(); if (stoppedPre) return stoppedPre;
     const preRes = await safeFetchJson(preUrl, { credentials: "include" });
     if (preRes.captchaDetected || preRes.authRedirected) return riskOut(preRes.authRedirected, preRes.captchaDetected, preRes.reason || "precheck_risk");
-    if (preRes.ok && preRes.body && typeof preRes.body === "object") responses.push({ url: new URL(preUrl, location.origin).href, status: 200, body: preRes.body });
+    if (preRes.ok && preRes.body && typeof preRes.body === "object") responses.push({ url: new URL(preUrl, curOrigin).href, status: 200, body: preRes.body });
   }
 
   const actualPageSize = m0.count > 0 && m0.count < pageSize ? m0.count : pageSize;
@@ -286,7 +328,7 @@ async function runDirectPagination(cfg) {
     let totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
     for (let s = 1; s < totalNeeded && !done; ) {
       let stopped = checkSharedStop(); if (stopped) return stopped;
-      await sleepIn(120);
+      await sleepFn(120);
       stopped = checkSharedStop(); if (stopped) return stopped;
       const batchLen = Math.min(2, totalNeeded - s);
       const specs = Array.from({ length: batchLen }, (_, k) => buildDoudianDirectReq(kind, s + k, reqOpts));
@@ -295,7 +337,7 @@ async function runDirectPagination(cfg) {
       for (let k = 0; k < batchRes.length; k++) {
         const r = batchRes[k];
         if (r.captchaDetected || r.authRedirected) return riskOut(r.authRedirected, r.captchaDetected, r.reason || "mid_pagination_risk");
-        const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
+        const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body, kind) : null;
         if (!m?.isList) { truncated = true; stopReason = "empty_page"; done = true; break; }
         recordPage(specs[k].url, r.body, m);
         totalNeeded = Math.min(pageLimit, Math.ceil(maxTotal / actualPageSize));
@@ -313,13 +355,13 @@ async function runDirectPagination(cfg) {
   } else if (!done) {
     for (let idx = 1; idx < pageLimit; idx++) {
       let stopped = checkSharedStop(); if (stopped) return stopped;
-      await sleepIn(interPageMs);
+      await sleepFn(interPageMs);
       stopped = checkSharedStop(); if (stopped) return stopped;
       const sp = buildDoudianDirectReq(kind, idx, reqOpts);
       if (!sp) break;
       const r = await safeFetchJson(sp.url, sp.init);
       if (r.captchaDetected || r.authRedirected) return riskOut(r.authRedirected, r.captchaDetected, r.reason || "mid_pagination_risk");
-      const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body) : null;
+      const m = r.ok && checkBizOk(r.body) ? parseMeta(r.body, kind) : null;
       if (!m?.isList) { truncated = true; stopReason = "empty_page"; break; }
       recordPage(sp.url, r.body, m);
       if (hitWm(m) && paginate) { stopReason = "watermark_reached"; truncated = false; break; }
@@ -329,18 +371,16 @@ async function runDirectPagination(cfg) {
       }
     }
   }
-  return { ok: true, finalUrl: location.href, authRedirected: false, captchaDetected: false, responses, pagesCaptured, pageSizeObserved: actualPageSize, totalReported: maxTotal, newestItemEpochSec, oldestItemEpochSec, truncated, stopReason };
+  return { ok: true, finalUrl: curHref, authRedirected: false, captchaDetected: false, responses, pagesCaptured, pageSizeObserved: actualPageSize, totalReported: maxTotal, newestItemEpochSec, oldestItemEpochSec, truncated, stopReason };
 }
 `;
 
-export const ONLINE_POST_ORDER_PARSER_JS = `
-const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|订单已关闭|交易关闭|已取消/;
-const AFTERSALE_CLOSED_RE = /售后(?:已)?关闭|退款(?:已)?关闭|维权关闭|已撤销/g;
-const AFTERSALE_CLOSED_CODES = new Set([14, 28]);
-const CLOSED_CHILD_SKU_STATUS_RE = /已关闭|退款成功|已取消/;
+export const ONLINE_POST_ORDER_PARSER_JS = `${SHARED_DOUDIAN_RULES_JS}
+const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|换货中|拦截中|补寄|仲裁|退款失败|订单已关闭|交易关闭|已取消/;
+const AFTERSALE_CLOSED_RE = globalThis.__wxtzSharedRules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
 const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
 const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
-const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
+const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|风控审核|平台风控|平台拦截|物流拦截|拦截中|延迟发货审核|双地址|地址不详|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
 const buildOnlinePostSearchUrl = (searchIds, page = 0) =>
   "/api/order/searchlist?appid=1&source=online_send&deliver_type=5&tab=stock_up&order_status=stock_up&scene=1&page=" + page + "&pageSize=100&aftersale_status=1&order_id=" +
   encodeURIComponent(searchIds.join(",")) + "&receiver_address=%5B%5D&_bid=ffa_order&aid=4272";
@@ -368,36 +408,8 @@ const flattenObjectStrings = (val, depth = 0) => {
   }
   return [];
 };
-const isClosedChildSkuItem = (p) => {
-  if (!p || typeof p !== "object") return false;
-  if (Number(p.sku_order_status) === 4) return true;
-  const si = p.sku_order_status_info && typeof p.sku_order_status_info === "object" ? p.sku_order_status_info : null;
-  if (si) {
-    if (Number(si.order_status ?? si.status) === 4) return true;
-    const siText = String(si.order_status_text ?? si.status_text ?? si.text ?? si.desc ?? "").trim();
-    if (siText && CLOSED_CHILD_SKU_STATUS_RE.test(siText.replace(AFTERSALE_CLOSED_RE, ""))) return true;
-  }
-  const ai = p.after_sale_info && typeof p.after_sale_info === "object" ? p.after_sale_info : null;
-  if (ai) {
-    const asCode = Number(p.aftersale_status ?? ai.after_sale_status ?? 0);
-    if (asCode === 12 || asCode === 39) return true;
-    const aiText = [ai.after_sale_status_desc, ai.status_text, ai.after_sale_type_text, ai.after_sale_text]
-      .map((x) => String(x || "").trim()).filter(Boolean).join(" ");
-    if (/退款成功|已退款/.test(aiText.replace(AFTERSALE_CLOSED_RE, ""))) return true;
-  }
-  return false;
-};
-const hasActiveItemAftersale = (p) => {
-  if (!p || typeof p !== "object") return false;
-  const asCode = Number(p.aftersale_status ?? p.after_sale_info?.after_sale_status ?? 0);
-  if (AFTERSALE_CLOSED_CODES.has(asCode)) return false;
-  const ai = p.after_sale_info && typeof p.after_sale_info === "object" ? p.after_sale_info : null;
-  const aiText = [ai?.after_sale_status_desc, ai?.status_text, ai?.after_sale_type_text, ai?.after_sale_text]
-    .map((x) => String(x || "").trim()).filter(Boolean).join(" ");
-  const cleanAiText = aiText.replace(AFTERSALE_CLOSED_RE, "");
-  if (Number.isFinite(asCode) && asCode > 0) return true;
-  return ROW_REFUND_RE.test(cleanAiText);
-};
+const isClosedChildSkuItem = (p) => globalThis.__wxtzSharedRules.isClosedDoudianChildSkuItem(p);
+const hasActiveItemAftersale = (p) => globalThis.__wxtzSharedRules.hasActiveDoudianItemAftersale(p);
 const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactInFp = true) => {
   const list = Array.isArray(body?.data) ? body.data : [];
   const matchedOrders = [], selectedOrderIds = [], rowRefundedOrderIds = [], riskAlerts = [];

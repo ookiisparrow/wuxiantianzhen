@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import {
+  extractDoudianOrderTags,
   extractWeaverShortCode,
   matchesWeaverAddressOption,
   validateDoudianListingDraft,
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
+  type EnvStage,
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type SalesChannelPort,
@@ -16,8 +18,9 @@ import {
 } from "@wxtz/shared";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import { commitDouyinBatchToCloud, evaluateStockSyncNeed } from "../domainHelpers.ts";
+import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction, type LiveDoudianWriteTarget } from "../ego/riskForensics.ts";
 import { chunkArray, isRecord } from "../fsUtils.ts";
-import { mergeDoudianAftersaleResponses } from "../jsonParsers.ts";
+import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { batchLookupFulfillmentCards, type WorkstationCloudClient } from "./egoCdpDriver.ts";
 
@@ -42,12 +45,19 @@ function sortCanonicalValue(val: unknown): unknown {
 }
 
 function assertOpenApiResponseOk(res: unknown, method?: string): void {
-  if (!res || typeof res !== "object") return;
-  const obj = res as { err_no?: unknown; code?: unknown; msg?: unknown; message?: unknown; sub_msg?: unknown };
   const prefix = method ? `Doudian OpenAPI ${method}` : "Doudian OpenAPI";
+  if (!res || typeof res !== "object" || Array.isArray(res)) {
+    throw new Error(`${prefix} 响应体为空或非对象，按 Fail-Closed 中止`);
+  }
+  const obj = res as { err_no?: unknown; errno?: unknown; st?: unknown; status_code?: unknown; code?: unknown; sub_code?: unknown; msg?: unknown; message?: unknown; sub_msg?: unknown };
   const detail = String(obj.sub_msg ?? obj.msg ?? obj.message ?? "调用失败");
-  if (typeof obj.err_no === "number" && obj.err_no !== 0) throw new Error(`${prefix} [err_no=${obj.err_no}] ${detail}`);
-  if (typeof obj.code === "number" && obj.code !== 0 && obj.code !== 10000) throw new Error(`${prefix} [${obj.code}] ${detail}`);
+  for (const [label, val] of [["err_no", obj.err_no], ["errno", obj.errno], ["st", obj.st], ["status_code", obj.status_code], ["sub_code", obj.sub_code]] as const) {
+    if (val === undefined || val === null) continue;
+    const s = String(val).trim();
+    if (s !== "" && s !== "0") throw new Error(`${prefix} [${label}=${s}] ${detail}`);
+  }
+  const codeStr = obj.code === undefined || obj.code === null ? "" : String(obj.code).trim();
+  if (codeStr !== "" && codeStr !== "0" && codeStr !== "10000") throw new Error(`${prefix} [${codeStr}] ${detail}`);
 }
 
 export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, fetchImpl: typeof fetch = fetch): DoudianOpenApiTransport {
@@ -68,8 +78,8 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
       });
       if (!res.ok) throw new Error(`Doudian OpenAPI HTTP_${res.status}`);
       const json = (await res.json()) as { data?: T };
-      assertOpenApiResponseOk(json);
-      return (json.data ?? (json as unknown as T)) as T;
+      assertOpenApiResponseOk(json, method);
+      return (json.data !== undefined ? json.data : (json as unknown as T)) as T;
     },
   };
 }
@@ -77,35 +87,51 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
 function extractCurrentStockFromOpenApiPayload(res: unknown, skuCode: string): number | undefined {
   if (!isRecord(res)) return undefined;
   const cleanSku = skuCode.trim().toUpperCase();
+  let sawMultiSkuList = false;
   for (const list of [res.sku_list, res.skus, res.spec_prices, res.list]) {
-    if (!Array.isArray(list)) continue;
+    if (!Array.isArray(list) || list.length === 0) continue;
     const hit = list.find(
       (item) => isRecord(item) && String(item.out_sku_id ?? item.code ?? item.sku_code ?? item.merchant_sku_code ?? "").trim().toUpperCase() === cleanSku,
     ) as Record<string, unknown> | undefined;
     if (hit) { const n = Number(hit.stock_num ?? hit.stock ?? hit.num); if (Number.isFinite(n) && n >= 0) return Math.floor(n); }
+    if (list.length > 1 || list.some((item) => isRecord(item) && Boolean(String(item.out_sku_id ?? item.code ?? item.sku_code ?? item.merchant_sku_code ?? "").trim()))) {
+      sawMultiSkuList = true;
+    }
   }
+  if (sawMultiSkuList) return undefined;
   const direct = Number(res.stock_num ?? res.stock);
   return Number.isFinite(direct) && direct >= 0 ? Math.floor(direct) : undefined;
 }
 
 export interface DoudianOpenApiDriverOptions {
   config: DoudianOpenApiConfig; transport?: DoudianOpenApiTransport; cloud?: WorkstationCloudClient;
-  dispatchFallback?: { executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult> };
+  dispatchFallback?: {
+    executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult>;
+    cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+    executeAutoReshipTasks?(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
+  };
   fetchImpl?: typeof fetch; getLiveShopId?: () => string | undefined;
+  getCloudEndpointUrl?: () => string;
+  getEnvStage?: () => EnvStage | undefined;
+  allowLocalDbWrite?: boolean;
 }
 type OpenApiOrderRaw = {
   order_id?: string; shop_order_id?: string; sku_order_id?: string; sku_code?: string; merchant_sku_code?: string;
   qty?: number; combo_num?: number; pay_amount?: number; province?: string; city?: string; masked_name?: string; masked_phone?: string;
+  buyer_words?: string; buyer_note?: string; exp_ship_time?: number | string; promise_ship_time?: number | string;
+  presell_type?: number; sale_mode?: string; doudian_risk_tags?: string[]; order_tag_list?: unknown;
 };
 
 export class DoudianOpenApiDriver implements SalesChannelPort {
   readonly driverKind = "doudian_openapi" as const;
   private readonly transport: DoudianOpenApiTransport;
   private readonly opts: DoudianOpenApiDriverOptions;
+  private readonly usesHttpTransport: boolean;
   private shouldAbortFn?: () => boolean;
 
   constructor(opts: DoudianOpenApiDriverOptions) {
     this.opts = opts;
+    this.usesHttpTransport = !opts.transport;
     this.transport = opts.transport ?? createHttpDoudianOpenApiTransport(opts.config, opts.fetchImpl);
   }
 
@@ -114,13 +140,28 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   setShouldAbort(fn: (() => boolean) | undefined): void { this.shouldAbortFn = fn; }
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 
+  private checkWriteAllowed(action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget): void {
+    const cloudUrl = this.opts.getCloudEndpointUrl?.()?.trim() ?? "";
+    if (!cloudUrl) return;
+    assertLiveDoudianWriteAllowed({
+      cloudEndpointUrl: cloudUrl,
+      doudianOrigin: this.getBaseUrl(),
+      action,
+      allowOverride: this.opts.allowLocalDbWrite,
+      envStage: this.opts.getEnvStage?.(),
+      ...(target ? { target } : {}),
+    });
+  }
+
   private async callChecked<T = Record<string, unknown>>(method: string, paramJson: Record<string, unknown>): Promise<T> {
     const res = await this.transport.call<T>(method, paramJson);
-    assertOpenApiResponseOk(res, method);
+    if (!this.usesHttpTransport) assertOpenApiResponseOk(res, method);
     return res;
   }
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
+    const skus = [...new Set([spec.skuCode, ...spec.skus.map((s) => s.skuCode)].map((s) => s.trim()).filter(Boolean))];
+    this.checkWriteAllowed("product_clone", skus.length > 0 ? { skuCodes: skus } : undefined);
     const check = validateDoudianListingDraft(spec);
     if (!check.valid) throw new Error(`建品前置校验拦截：${check.errors.join("；")}`);
     const res = await this.callChecked<{ product_id?: string | number }>("product.addV2", {
@@ -161,6 +202,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
           continue;
         }
       }
+      this.checkWriteAllowed("stock_update", {
+        ...(t.productId ? { productIds: [t.productId] } : {}),
+        ...(t.skuCode ? { skuCodes: [t.skuCode] } : {}),
+      });
       await this.callChecked("sku.syncStockBatch", { product_id: t.productId ?? "", out_sku_id: t.skuCode, stock_num: t.targetStock });
       updated++;
       details.push({ skuCode: t.skuCode, ...(t.productId ? { productId: t.productId } : {}), ...(currentStock !== undefined ? { previousStock: currentStock } : {}), targetStock: t.targetStock, action: "updated" });
@@ -236,6 +281,15 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
 
     const orderRows = rawOrders.map((o) => {
       const childId = String(o.sku_order_id ?? o.order_id ?? o.shop_order_id ?? "").trim(), parentId = String(o.shop_order_id ?? "").trim();
+      const deadline = normalizeDoudianEpochMs(o.exp_ship_time ?? o.promise_ship_time);
+      const buyerNote = String(o.buyer_words ?? o.buyer_note ?? "").trim() || undefined;
+      const saleMode: "presale" | "spot" | undefined = o.sale_mode === "presale" || o.sale_mode === "spot"
+        ? o.sale_mode
+        : (typeof o.presell_type === "number" ? (o.presell_type > 0 ? "presale" : "spot") : undefined);
+      const riskTags = [...new Set([
+        ...(Array.isArray(o.doudian_risk_tags) ? o.doudian_risk_tags.map((x) => String(x ?? "").trim()).filter(Boolean) : []),
+        ...extractDoudianOrderTags(typeof o.order_tag_list === "string" ? o.order_tag_list : JSON.stringify(o.order_tag_list ?? "")),
+      ])];
       return {
         externalOrderId: childId, ...(parentId && parentId !== childId ? { parentExternalOrderId: parentId } : {}),
         skuCode: String(o.sku_code ?? o.merchant_sku_code ?? "").trim(), qty: Math.max(1, Number(o.qty ?? o.combo_num ?? 1)),
@@ -243,6 +297,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         province: String(o.province ?? "").trim() || "待核对",
         city: String(o.city ?? "").trim() || "待核对",
         maskedName: String(o.masked_name ?? "买家*"), maskedPhone: String(o.masked_phone ?? ""),
+        ...(deadline !== undefined ? { promisedShipDeadlineAt: deadline } : {}),
+        ...(saleMode ? { saleMode } : {}),
+        ...(buyerNote ? { buyerNote } : {}),
+        ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}),
       };
     });
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
@@ -253,7 +311,9 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         for (const rr of refundRows) if (cardMap.get(rr.externalOrderId)?.found && cardMap.get(rr.externalOrderId)?.isMakingOrPast) highRiskMakingRefunds.push(rr.externalOrderId);
       }
       committedSummary = await commitDouyinBatchToCloud({
-        cloud: this.opts.cloud, orderRows, refundRows, closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
+        cloud: this.opts.cloud, orderRows, refundRows,
+        closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
+        closedRefundEntries: afterMerged.closedEntries ?? [],
         doudianShopId: this.getCurrentShopId(), chunkSize: 250, closedChunkSize: 250,
         autoDispatchNow: true, shouldAbort: this.shouldAbortFn,
       });
@@ -266,8 +326,28 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   }
 
   async executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult> {
-    if (this.opts.dispatchFallback) return { ...(await this.opts.dispatchFallback.executeDispatchWave(opts)), driver: "doudian_openapi" };
+    if (this.opts.dispatchFallback) {
+      const mergedOpts: WorkstationDispatchWaveOptions = {
+        ...opts,
+        shouldAbort: () => Boolean(opts?.shouldAbort?.() || this.shouldAbortFn?.()),
+      };
+      return { ...(await this.opts.dispatchFallback.executeDispatchWave(mergedOpts)), driver: "doudian_openapi" };
+    }
     throw new Error("OpenAPI 驱动尚未配置 dispatchFallback 浏览器发件执行器，按 Fail-Closed 中止");
+  }
+
+  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }) {
+    if (this.opts.dispatchFallback?.cancelScheduledPickup) {
+      return this.opts.dispatchFallback.cancelScheduledPickup(params);
+    }
+    return { outcome: "cancel_failed" as const, detail: "OpenAPI 驱动尚未配置浏览器撤件执行器，请人工去抖店取消" };
+  }
+
+  async executeAutoReshipTasks(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean }) {
+    if (this.opts.dispatchFallback?.executeAutoReshipTasks) {
+      return this.opts.dispatchFallback.executeAutoReshipTasks(opts);
+    }
+    return { attempted: 0, reshipped: 0, alreadyPickedUp: 0, failed: 0, details: [] };
   }
 
   async reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> {
@@ -324,15 +404,17 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     );
     if (billPage.truncated) throw new Error(`OpenAPI 运费账单分页不完整（已读 ${bills.length} / 总计 ${billPage.total ?? "?"}），按 Fail-Closed 中止`);
     let newlyPickedUp = rows.filter((r) => r.pickedUpAtMs && !r.signedAtMs).length, newlySigned = rows.filter((r) => Boolean(r.signedAtMs)).length;
-    let billsReconciled = bills.length, billsNotFound = 0;
+    let billsReconciled = bills.length, billsNotFound = 0, parcelsNotFound = 0, billCasConflictCount = 0;
     if (this.opts.cloud) {
       if (rows.length > 0) {
         let sumS = 0, sumSg = 0, sawS = false, sawSg = false;
         for (const chunk of chunkArray(rows, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 物流对账已中止");
-          const r = await this.opts.cloud.invoke<{ shippedUpdated?: number; signedUpdated?: number }>("admin.importDouyinLogistics", { rows: chunk });
+          const r = await this.opts.cloud.invoke<{ shippedUpdated?: number; signedUpdated?: number; notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: chunk });
           if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
           if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
+          if (Array.isArray(r?.notFoundIds)) parcelsNotFound += r.notFoundIds.length;
+          if (Array.isArray(r?.casConflictIds)) parcelsNotFound += r.casConflictIds.length;
         }
         if (sawS) newlyPickedUp = sumS;
         if (sawSg) newlySigned = sumSg;
@@ -341,9 +423,11 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let sumUpd = 0, sawUpd = false;
         for (const chunk of chunkShippingBillsByTrackingNo(bills, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 运费账单对账已中止");
-          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk });
+          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[]; negativeNetTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
           if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
           if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
+          if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;
+          if (Array.isArray(r?.negativeNetTrackingNos)) billCasConflictCount += r.negativeNetTrackingNos.length;
         }
         if (sawUpd) billsReconciled = sumUpd;
       }
@@ -351,12 +435,14 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     return {
       driver: "doudian_openapi", newlyPickedUp, newlySigned,
       pickupScheduledOnly: rows.filter((r) => !r.pickedUpAtMs && !r.signedAtMs).length,
-      anomaliesReported: 0, billsReconciled, billsNotFound,
+      anomaliesReported: 0, billsReconciled, billsNotFound, parcelsNotFound, billCasConflictCount,
     };
   }
 
   async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
     if (action.kind === "prefill_new") {
+      const weaverToken = extractWeaverShortCode(action.alias ?? "") || action.weaverNo?.trim() || "";
+      this.checkWriteAllowed("address_sync", weaverToken ? { weaverNos: [weaverToken] } : undefined);
       await this.callChecked("address.create", {
         user_name: action.alias ?? "", mobile: action.contactPhone ?? "", province: action.province ?? "",
         city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "",
@@ -371,7 +457,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     }>(
       "address.list", {}, "紧急急停已触发，OpenAPI 地址库拉取已中止",
       (d) => {
-        const batch = Array.isArray(d.addresses) ? d.addresses : [];
+        if (!d || !Array.isArray(d.addresses)) {
+          throw new Error("OpenAPI address.list 响应缺少 addresses 数组，按 Fail-Closed 中止");
+        }
+        const batch = d.addresses;
         let added = 0;
         for (const a of batch) {
           const id = String(a.id ?? "").trim();
@@ -398,12 +487,16 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       typeof action.inFlightPackageCount === "number" && Number.isSafeInteger(action.inFlightPackageCount) && action.inFlightPackageCount >= 0
         ? action.inFlightPackageCount
         : null;
-    if (action.inFlightPackageCount === undefined && action.weaverId && this.opts.cloud) {
+    if (action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
       const shopId = this.getCurrentShopId();
-      const pre = await this.opts.cloud.invoke<{ inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
-        userId: action.weaverId, ...(shopId ? { doudianShopId: shopId } : {}),
+      const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+        ...(action.weaverId ? { userId: action.weaverId } : {}),
+        ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
+        ...(shopId ? { doudianShopId: shopId } : {}),
+        ...(action.allowDirtyAddressReplace ? { allowDirtyAddressReplace: true } : {}),
       });
-      inFlightCount = Array.isArray(pre.inFlightPackageIds) ? pre.inFlightPackageIds.length : null;
+      const failClosedNull = pre?.userExists === false || (pre?.canDelete === false && (!Array.isArray(pre?.inFlightPackageIds) || pre.inFlightPackageIds.length === 0));
+      inFlightCount = failClosedNull ? null : (Array.isArray(pre?.inFlightPackageIds) ? pre.inFlightPackageIds.length : null);
     }
     const known = inFlightCount !== null;
     const lock1 = known && inFlightCount === 0;

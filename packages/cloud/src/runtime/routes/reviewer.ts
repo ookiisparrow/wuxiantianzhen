@@ -35,7 +35,7 @@ export const routes: RouteMap = {
     reviewId: requireString(p.reviewId, "reviewId", 80), reviewerId: s.reviewerId, callerWeaverUserId: s.callerWeaverUserId, tokenVersion: s.claims.tv,
     verdict: requireEnum(p.verdict, "verdict", ["exquisite", "pass", "reject"] as const) as ReviewVerdict,
     partTags: p.partTags !== undefined ? optionalStringArray(p.partTags, "partTags", 10, 64) : undefined,
-    dwellMs: requireBoundedInt(p.dwellMs, "dwellMs", 0, 86_400_000), nowUtcMs: now,
+    dwellMs: requireBoundedInt(p.dwellMs, "dwellMs", 0, 86_400_000), notifyPort: ctx.ports.notify, nowUtcMs: now,
   })),
   "reviewer.listHistory": withReviewer(({ ctx, now }, p, s) => fulfillment.listReviewerHistory(ctx.db, {
     reviewerId: s.reviewerId, tokenVersion: s.claims.tv, limit: optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50, nowUtcMs: now,

@@ -14,7 +14,11 @@ export function indexDefaultAddressesByOwner(addrs: readonly AddressDoc[]): Map<
   const byUser = new Map<string, AddressDoc>();
   for (const a of addrs) {
     const prev = byUser.get(a.ownerUserId);
-    if (!prev || (a.isDefault && !prev.isDefault) || a.updatedAt > prev.updatedAt) byUser.set(a.ownerUserId, a);
+    if (
+      !prev ||
+      (a.isDefault && !prev.isDefault) ||
+      (a.isDefault === prev.isDefault && (a.updatedAt > prev.updatedAt || (a.updatedAt === prev.updatedAt && a._id.localeCompare(prev._id) > 0)))
+    ) byUser.set(a.ownerUserId, a);
   }
   return byUser;
 }
@@ -45,10 +49,15 @@ export async function saveUserAddressNormalized(db: DbAdapter, params: SaveUserA
   const contactPhone = requireString(params.contactPhone, "contactPhone", 32);
   const province = requireString(params.province, "province", 64);
   const city = requireString(params.city, "city", 64);
-  const district = requireString(params.district, "district", 64);
+  const rawDistrict = typeof params.district === "string" ? params.district.trim() : "";
+  if (rawDistrict.length > 64) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "区县长度不能超过 64 字");
+  const district = rawDistrict;
   const detail = requireString(params.detail, "detail", 256);
   if (FAKE_ADDRESS_LABELS.has(contactName) || FAKE_ADDRESS_LABELS.has(detail)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写真实收货人姓名与详细地址");
   if (!PHONE_RE.test(contactPhone)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写有效的 11 位收件手机号");
+  if (params.type === "weaver_send" && (detail.length < 5 || /[*<>]/.test(detail))) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "发件详细地址至少 5 个字且不能包含 *、<、> 等脱敏或非法符号");
+  }
   const requestedId = typeof params.addressId === "string" && params.addressId.trim() ? params.addressId.trim() : undefined;
   let existing: AddressDoc | null = null;
   if (requestedId) {

@@ -1,12 +1,13 @@
 import {
   AFTERSALE_CLOSED_SUCCESS_RE, classifyDoudianAftersaleStage, extractDoudianOrderTags,
-  isCorruptedExcelOrderId, mergeLogisticsIntoMap,
+  isCorruptedExcelOrderId, mergeLogisticsIntoMap, normalizeCarrierCodeForCsv, normalizeCstBillTimeText,
 } from "./extractors.ts";
 export type DetectedDouyinCsvKind = "orders" | "refunds" | "logistics" | "shipping_bills" | "unknown";
 export interface ParsedDouyinOrderCsvRow {
   externalOrderId: string; parentExternalOrderId?: string; skuCode: string; qty: number; paidFen: number;
   province: string; city: string; maskedName: string; maskedPhone: string;
   promisedShipDeadlineAt?: number; buyerNote?: string; doudianRiskTags?: string[]; trackingNo?: string;
+  saleMode?: "spot" | "presale"; parentTotalSkuCount?: number; aftersaleHoldStage?: "pending_review";
 }
 export interface ParsedDouyinRefundCsvRow {
   externalOrderId: string; parentExternalOrderId?: string; refundStatus: "refunding" | "refunded";
@@ -17,9 +18,11 @@ export interface ParsedDouyinLogisticsCsvRow {
   carrierCode?: string; pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[];
 }
 export interface ParsedDouyinShippingBillCsvRow { trackingNo: string; totalCostFen: number; billKey?: string }
+export interface ParsedClosedRefundEntry { externalOrderId: string; parentExternalOrderId?: string }
 export interface ParsedDouyinCsvBundle {
   kind: DetectedDouyinCsvKind; headers: string[]; rowCount: number;
-  orderRows?: ParsedDouyinOrderCsvRow[]; refundRows?: ParsedDouyinRefundCsvRow[]; closedRefundExternalIds?: string[];
+  orderRows?: ParsedDouyinOrderCsvRow[]; refundRows?: ParsedDouyinRefundCsvRow[];
+  closedRefundExternalIds?: string[]; closedRefundEntries?: ParsedClosedRefundEntry[];
   logisticsRows?: ParsedDouyinLogisticsCsvRow[]; shippingBillRows?: ParsedDouyinShippingBillCsvRow[]; warnings: string[];
 }
 const ORDER_COLUMNS: Record<string, readonly string[]> = {
@@ -31,6 +34,7 @@ const ORDER_COLUMNS: Record<string, readonly string[]> = {
   trackingNo: ["快递单号", "运单号", "物流单号"], promisedShipDeadlineAt: ["承诺发货时间", "最晚发货时间", "应发货时间"],
   buyerNote: ["买家留言", "买家备注"], doudianRiskTags: ["订单标签", "风险标签", "标签"],
   orderStatus: ["订单状态"], aftersaleStatus: ["售后状态"], addressModified: ["是否修改过地址"],
+  orderType: ["订单类型", "商品类型", "发货模式", "预售类型"],
 };
 const REFUND_COLUMNS: Record<string, readonly string[]> = {
   externalOrderId: ["子订单编号", "子订单号", "订单编号", "订单号", "商品单号"],
@@ -45,12 +49,6 @@ const PARCEL_CENTER_COLUMNS: Record<string, readonly string[]> = {
 const SHIPPING_BILL_COLUMNS: Record<string, readonly string[]> = {
   trackingNo: ["运单号", "快递单号", "物流单号"], amountYuan: ["结算金额(元)", "结算金额（元）", "结算金额", "金额(元)", "金额（元）"],
   billId: ["账单编号", "流水号", "计费流水号", "账单ID"], feeType: ["费用项", "费用类型", "收费项目"], billTime: ["计费时间", "结算时间", "账单时间"],
-};
-const CSV_CARRIER_NAME_TO_CODE: Record<string, string> = {
-  中通快递: "zhongtong", 中通: "zhongtong", 极兔速递: "jtexpress", 极兔: "jtexpress",
-  韵达快递: "yunda", 韵达: "yunda", 申通快递: "shentong", 申通: "shentong",
-  圆通速递: "yuantong", 圆通: "yuantong", 京东物流: "jd", 京东快递: "jd", 京东: "jd",
-  顺丰速运: "shunfeng", 顺丰: "shunfeng", 邮政快递包裹: "ems", 中国邮政: "ems", EMS: "ems",
 };
 const EXPLICIT_AFTERSALE_ID_ALIASES = ["售后单号", "售后单编号", "售后服务单号", "售后编号"] as const;
 const SUMMARY_ROW_LABEL_RE = /^(?:合计|总计|小计|汇总)[:：]?$/;
@@ -85,7 +83,7 @@ function parseCsvCstDateTimeMs(raw: unknown): number | undefined {
     const serial = Number(s);
     return Number.isFinite(serial) && serial > 40000 && serial < 60000 ? Math.round((serial - 25569) * 86400_000) - 8 * 3600_000 : Number.NaN;
   }
-  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/.exec(s);
+  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/.exec(s);
   if (!m) return Number.NaN;
   const [y, mo, d, hh, mm, ss] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0)];
   if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return Number.NaN;
@@ -182,6 +180,17 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       const orderStatus = col(cells, idx, "orderStatus"), aftersaleStatus = col(cells, idx, "aftersaleStatus");
       if (ORDER_ROW_SKIP_STATUS_RE.test(orderStatus) || (!AFTERSALE_CLOSED_SUCCESS_RE.test(aftersaleStatus) && ORDER_ROW_AFTERSALE_REFUNDED_RE.test(aftersaleStatus))) continue;
       const line = i + 1, externalOrderId = col(cells, idx, "externalOrderId"), parentRaw = col(cells, idx, "parentExternalOrderId");
+      let aftersaleHoldStage: "pending_review" | undefined;
+      if (aftersaleStatus && !/^(?:-|无|未售后|无售后|暂无)$/.test(aftersaleStatus)) {
+        const asCls = classifyDoudianAftersaleStage(undefined, aftersaleStatus);
+        if (asCls.kind === "active") {
+          if (asCls.refundStatus === "refunded") continue;
+          aftersaleHoldStage = "pending_review";
+        } else if (asCls.kind === "unknown") {
+          warnings.push(`订单表第 ${line} 行售后状态无法识别：${cells[idx.aftersaleStatus!] ?? ""}`);
+          continue;
+        }
+      }
       const skuCode = col(cells, idx, "skuCode"), qty = Number(col(cells, idx, "qty")), paidFen = parseYuanToFen(cells[idx.paid!], false);
       const rowErrs: string[] = [];
       if (isCorruptedExcelOrderId(externalOrderId)) rowErrs.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId!] ?? ""}`);
@@ -189,12 +198,19 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (!skuCode) rowErrs.push(`订单表第 ${line} 行商家编码为空`);
       if (!Number.isSafeInteger(qty) || qty <= 0) rowErrs.push(`订单表第 ${line} 行数量非法：${cells[idx.qty!] ?? ""}`);
       if (!Number.isSafeInteger(paidFen) || paidFen < 0) rowErrs.push(`订单表第 ${line} 行金额非法：${cells[idx.paid!] ?? ""}`);
+      const promisedRaw = idx.promisedShipDeadlineAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.promisedShipDeadlineAt]) : undefined;
+      if (Number.isNaN(promisedRaw)) rowErrs.push(`订单表第 ${line} 行承诺发货时间格式非法：${cells[idx.promisedShipDeadlineAt!] ?? ""}`);
       if (rowErrs.length > 0) { warnings.push(...rowErrs); continue; }
 
       const trackingNo = col(cells, idx, "trackingNo"), buyerNote = col(cells, idx, "buyerNote"), rawTags = col(cells, idx, "doudianRiskTags");
-      const addressModified = col(cells, idx, "addressModified");
-      const promisedRaw = idx.promisedShipDeadlineAt !== undefined ? parseCsvCstDateTimeMs(cells[idx.promisedShipDeadlineAt]) : undefined;
+      const addressModified = col(cells, idx, "addressModified"), orderType = col(cells, idx, "orderType");
       const promisedShipDeadlineAt = typeof promisedRaw === "number" && Number.isFinite(promisedRaw) ? promisedRaw : undefined;
+      const modeHintText = `${orderType} ${rawTags}`.trim();
+      const saleMode: "presale" | "spot" | undefined = /预售|presale|presell/i.test(modeHintText)
+        ? "presale"
+        : /普通订单|现货|\bspot\b/i.test(modeHintText)
+          ? "spot"
+          : undefined;
       const riskTagList: string[] = rawTags ? [...rawTags.split(/[,，、;|/]+/).map((t) => t.trim()).filter(Boolean), ...extractDoudianOrderTags(rawTags)] : [];
       if (ADDRESS_MODIFIED_YES_RE.test(addressModified) || /已修改/.test(addressModified)) riskTagList.push("已改地址");
       const riskTags = [...new Set(riskTagList)];
@@ -204,6 +220,7 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
         maskedName: col(cells, idx, "maskedName"), maskedPhone: col(cells, idx, "maskedPhone"),
         ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}), ...(buyerNote ? { buyerNote } : {}),
         ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}), ...(trackingNo ? { trackingNo } : {}),
+        ...(saleMode ? { saleMode } : {}), ...(aftersaleHoldStage ? { aftersaleHoldStage } : {}),
       });
     }
     return { kind, headers, rowCount: orderRows.length, orderRows, warnings };
@@ -220,8 +237,10 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (isSummaryRow(cells)) continue;
       const line = i + 1, externalOrderId = col(cells, idx, "externalOrderId");
       if (isCorruptedExcelOrderId(externalOrderId)) { warnings.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${cells[idx.externalOrderId!] ?? ""}`); continue; }
+      const rawParent = col(cells, idx, "parentExternalOrderId");
+      if (rawParent && isCorruptedExcelOrderId(rawParent)) { warnings.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${cells[idx.parentExternalOrderId!] ?? ""}`); continue; }
       const classified = classifyDoudianAftersaleStage(undefined, col(cells, idx, "refundStatus"));
-      const parent = parentOf(cells, idx, externalOrderId);
+      const parent = rawParent && rawParent !== externalOrderId ? rawParent : undefined;
       if (classified.kind === "closed") { closedEntries.push({ extId: externalOrderId, ...(parent ? { parent } : {}) }); continue; }
       if (classified.kind !== "active") { warnings.push(`售后表第 ${line} 行售后状态无法识别：${cells[idx.refundStatus!] ?? ""}`); continue; }
       activeOrderIds.add(externalOrderId);
@@ -235,12 +254,21 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (shouldReplaceRefundCsvRow(byOrder.get(externalOrderId), candidate)) byOrder.set(externalOrderId, candidate);
     }
     const refundRows = [...byOrder.values()];
-    const closedRefundExternalIds = [...new Set(
-      closedEntries
-        .filter((e) => !activeAllIds.has(e.extId) && !(e.parent && activeOrderIds.has(e.parent)))
-        .map((e) => e.extId),
-    )];
-    return { kind, headers, rowCount: refundRows.length, refundRows, ...(closedRefundExternalIds.length > 0 ? { closedRefundExternalIds } : {}), warnings };
+    const closedEntryByKey = new Map<string, ParsedClosedRefundEntry>();
+    for (const e of closedEntries) {
+      if (activeAllIds.has(e.extId) || (e.parent && activeOrderIds.has(e.parent))) continue;
+      const key = `${e.extId}|${e.parent ?? ""}`;
+      if (!closedEntryByKey.has(key)) {
+        closedEntryByKey.set(key, { externalOrderId: e.extId, ...(e.parent ? { parentExternalOrderId: e.parent } : {}) });
+      }
+    }
+    const closedRefundEntries = [...closedEntryByKey.values()];
+    const closedRefundExternalIds = [...new Set(closedRefundEntries.map((e) => e.externalOrderId))];
+    return {
+      kind, headers, rowCount: refundRows.length, refundRows,
+      ...(closedRefundExternalIds.length > 0 ? { closedRefundExternalIds, closedRefundEntries } : {}),
+      warnings,
+    };
   }
 
   if (kind === "logistics") {
@@ -258,7 +286,7 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (Number.isNaN(pickedUpAtMs)) { warnings.push(`包裹中心表第 ${line} 行揽件时间格式非法：${cells[idx.pickedUpAt!] ?? ""}`); continue; }
       if (Number.isNaN(signedAtMs)) { warnings.push(`包裹中心表第 ${line} 行签收时间格式非法：${cells[idx.signedAt!] ?? ""}`); continue; }
       const parent = parentOf(cells, idx, externalOrderId), rawCarrier = idx.carrierCode !== undefined ? col(cells, idx, "carrierCode") : "";
-      const carrierCode = rawCarrier ? (CSV_CARRIER_NAME_TO_CODE[rawCarrier] ?? rawCarrier) : undefined;
+      const carrierCode = normalizeCarrierCodeForCsv(rawCarrier);
       const anomaly = col(cells, idx, "anomalyType");
       mergeLogisticsIntoMap(byKey, {
         externalOrderId, ...(parent ? { parentExternalOrderId: parent } : {}), trackingNo, ...(carrierCode ? { carrierCode } : {}),
@@ -279,7 +307,8 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
     if (!trackingNo) { warnings.push(`账单表第 ${line} 行运单号为空`); continue; }
     const fen = parseYuanToFen(cells[idx.amountYuan!], true);
     if (Number.isNaN(fen)) { warnings.push(`账单表第 ${line} 行结算金额非法：${cells[idx.amountYuan!] ?? ""}`); continue; }
-    const billId = col(cells, idx, "billId"), sig = `${trackingNo}|${col(cells, idx, "feeType")}|${col(cells, idx, "billTime")}|${fen}`;
+    const billId = col(cells, idx, "billId"), normBillTime = normalizeCstBillTimeText(col(cells, idx, "billTime"));
+    const sig = `${trackingNo}|${col(cells, idx, "feeType")}|${normBillTime}|${fen}`;
     const billKey = billId ? `csv:id:${billId}` : (occ.set(sig, (occ.get(sig) ?? 0) + 1), `csv:${sig}#${occ.get(sig)}`);
     shippingBillRows.push({ trackingNo, totalCostFen: fen, billKey });
   }
@@ -456,7 +485,8 @@ function readZipEntriesSync(u8: Uint8Array, inflateRaw?: (buf: Uint8Array) => Ui
     if (pos + 46 + nameLen > u8.byteLength) throw new Error("无效的 .xlsx 文件（ZIP 文件名越界）");
     const name = dec.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + u16(pos + 30) + u16(pos + 32);
-    if (!name.startsWith("xl/") && !name.toLowerCase().endsWith(".csv")) continue;
+    const lowerName = name.toLowerCase();
+    if (!name.startsWith("xl/") && !lowerName.endsWith(".csv") && !lowerName.endsWith(".xlsx")) continue;
     if ((flags & 0x0001) !== 0) throw new Error("检测到加密压缩包，暂不支持自动解压，请人工输入密码解压后导入");
     if (method !== 0 && method !== 8) throw new Error(`不支持的 .xlsx ZIP 压缩方式：${method}`);
     if (localOff + 30 > u8.byteLength || u32(localOff) !== 0x04034b50) throw new Error("无效的 .xlsx 文件（本地文件头损坏或越界）");
@@ -481,13 +511,76 @@ export function parseDouyinSpreadsheetBuffer(input: Uint8Array, fileName?: strin
   if (!(u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) return parseDouyinCsvText(decodeCsvBytes(u8), fileName);
   try {
     const files = readZipEntriesSync(u8, inflateRaw), sheetNum = (k: string) => Number(/sheet(\d+)\.xml$/i.exec(k)?.[1] ?? 0);
-    const sheetKey = files.has("xl/worksheets/sheet1.xml") ? "xl/worksheets/sheet1.xml" : [...files.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort((a, b) => sheetNum(a) - sheetNum(b))[0];
-    if (sheetKey) {
+    const sheetKeys = [...files.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort((a, b) => sheetNum(a) - sheetNum(b));
+    const mergeParsedBundles = (bundles: ParsedDouyinCsvBundle[], labels: string[], scopeLabel: string): ParsedDouyinCsvBundle => {
+      if (bundles.length === 1) return bundles[0]!;
+      const badIdx = bundles.findIndex((b) => b.kind === "unknown");
+      if (badIdx >= 0) {
+        const badName = labels[badIdx]!;
+        return { kind: "unknown", headers: [], rowCount: 0, warnings: [`${scopeLabel}「${badName}」无法识别（按 Fail-Closed 拦截）：${bundles[badIdx]!.warnings.join("；") || "表头未匹配"}`] };
+      }
+      const kinds = new Set(bundles.map((b) => b.kind));
+      if (kinds.size > 1) {
+        return { kind: "unknown", headers: [], rowCount: 0, warnings: [`${scopeLabel}混杂多种报表类型（${[...kinds].join(" / ")}），按 Fail-Closed 拦截，请分别整理后导入`] };
+      }
+      const kind = bundles[0]!.kind;
+      const warnings = bundles.flatMap((b, i) => b.warnings.map((w) => `[${labels[i]}] ${w}`));
+      const rowCount = bundles.reduce((s, b) => s + b.rowCount, 0);
+      if (kind === "orders") return { kind, headers: bundles[0]!.headers, rowCount, orderRows: bundles.flatMap((b) => b.orderRows ?? []), warnings };
+      if (kind === "refunds") {
+        const refundRows = bundles.flatMap((b) => b.refundRows ?? []);
+        const activeDirect = new Set(refundRows.map((r) => r.externalOrderId));
+        const activeAll = new Set(refundRows.flatMap((r) => [r.externalOrderId, r.parentExternalOrderId].filter((x): x is string => Boolean(x))));
+        const closedEntryByKey = new Map<string, ParsedClosedRefundEntry>();
+        for (const b of bundles) {
+          const entries: ParsedClosedRefundEntry[] = b.closedRefundEntries?.length
+            ? b.closedRefundEntries
+            : (b.closedRefundExternalIds ?? []).map((externalOrderId) => ({ externalOrderId }));
+          for (const e of entries) {
+            if (activeAll.has(e.externalOrderId) || activeDirect.has(e.externalOrderId)) continue;
+            if (e.parentExternalOrderId && activeDirect.has(e.parentExternalOrderId)) continue;
+            const key = `${e.externalOrderId}|${e.parentExternalOrderId ?? ""}`;
+            if (!closedEntryByKey.has(key)) closedEntryByKey.set(key, e);
+          }
+        }
+        const closedRefundEntries = [...closedEntryByKey.values()];
+        const closedIds = [...new Set(closedRefundEntries.map((e) => e.externalOrderId))];
+        return { kind, headers: bundles[0]!.headers, rowCount, refundRows, ...(closedIds.length ? { closedRefundExternalIds: closedIds, closedRefundEntries } : {}), warnings };
+      }
+      if (kind === "logistics") {
+        const byKey = new Map<string, ParsedDouyinLogisticsCsvRow>();
+        for (const row of bundles.flatMap((b) => b.logisticsRows ?? [])) mergeLogisticsIntoMap(byKey, row);
+        return { kind, headers: bundles[0]!.headers, rowCount, logisticsRows: [...byKey.values()], warnings };
+      }
+      return { kind, headers: bundles[0]!.headers, rowCount, shippingBillRows: bundles.flatMap((b) => b.shippingBillRows ?? []), warnings };
+    };
+    if (sheetKeys.length > 0) {
       const dec = new TextDecoder("utf-8"), ssBytes = files.get("xl/sharedStrings.xml");
       const ss = ssBytes ? [...dec.decode(ssBytes).matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((m) => extractXmlRunsText(m[1]!)) : [];
-      return parseDouyinTable(parseWorksheetXml(dec.decode(files.get(sheetKey)!), ss), fileName);
+      const nonEmptyTables: Array<{ label: string; table: string[][] }> = [];
+      for (const sk of sheetKeys) {
+        const tbl = parseWorksheetXml(dec.decode(files.get(sk)!), ss);
+        if (tbl.length > 0) nonEmptyTables.push({ label: sk.replace(/^xl\/worksheets\//i, ""), table: tbl });
+      }
+      if (nonEmptyTables.length === 0) return parseDouyinTable([], fileName);
+      const sheetBundles = nonEmptyTables.map(({ label, table }) => parseDouyinTable(table, nonEmptyTables.length === 1 ? fileName : `${fileName ?? "xlsx"}:${label}`));
+      return mergeParsedBundles(sheetBundles, nonEmptyTables.map((x) => x.label), "工作表");
     }
-    const csvKey = [...files.keys()].find((k) => k.toLowerCase().endsWith(".csv"));
-    return csvKey ? parseDouyinCsvText(decodeCsvBytes(files.get(csvKey)!), fileName ?? csvKey) : { kind: "unknown", headers: [], rowCount: 0, warnings: ["未在 .xlsx 压缩包中找到工作表 xl/worksheets/sheet1.xml 或 CSV 文件"] };
+    const nestedKeys = [...files.keys()]
+      .filter((k) => {
+        const lk = k.toLowerCase();
+        return !k.startsWith("__MACOSX/") && (lk.endsWith(".csv") || lk.endsWith(".xlsx"));
+      })
+      .sort((a, b) => a.localeCompare(b));
+    if (nestedKeys.length === 0) {
+      return { kind: "unknown", headers: [], rowCount: 0, warnings: ["未在 .xlsx 压缩包中找到工作表 xl/worksheets/sheet1.xml 或 CSV/XLSX 文件"] };
+    }
+    const bundles: ParsedDouyinCsvBundle[] = nestedKeys.map((k) => {
+      const bytes = files.get(k)!;
+      return k.toLowerCase().endsWith(".xlsx")
+        ? parseDouyinSpreadsheetBuffer(bytes, k, inflateRaw)
+        : parseDouyinCsvText(decodeCsvBytes(bytes), nestedKeys.length === 1 ? (fileName ?? k) : k);
+    });
+    return mergeParsedBundles(bundles, nestedKeys, "压缩包内文件");
   } catch (err) { return { kind: "unknown", headers: [], rowCount: 0, warnings: [err instanceof Error ? err.message : String(err)] }; }
 }

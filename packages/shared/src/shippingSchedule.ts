@@ -4,6 +4,9 @@ export const REGION_PROTECT_WINDOW_MS = 2 * HOUR_MS;
 export const EARLY_MAKE_REFUND_WINDOW_MS = 30 * MINUTE_MS;
 export const URGENT_BREAK_PROTECT_HORIZON_MS = 48 * HOUR_MS;
 export const URGENT_JD_RELAY_HORIZON_MS = 18 * HOUR_MS;
+export const OPEN_PICKUP_URGENT_BUFFER_MS = 3 * HOUR_MS;
+export const AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS = 90 * MINUTE_MS;
+export const AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS = 3 * HOUR_MS;
 export const AUTO_RESHIP_MAX_COUNT = 1;
 export const CARRIER_AUTO_BLOCK_THRESHOLD = 2;
 export type DoudianInternalFlagColor = "none" | "yellow" | "red" | "green";
@@ -15,8 +18,11 @@ export interface DoudianPickupSchedule {
   cutoffMinuteOfDayCst: number;
 }
 const URGENT_RISK_TAG_RE = /催发货|明日达|优先发货|超时未发货|客服承诺早发货/;
-const PRE_DISPATCH_HOLD_TAG_RE = /双地址|地址不详|已改地址/;
+const PRE_DISPATCH_HOLD_TAG_RE = /双地址|地址不详|改址|改地址|已改地址|修改地址|地址修改|地址变更|转寄|换地址|地址异常|超区|停发|不可达|平台风控|拦截|modify_addr|address_modify/i;
 const DEFER_DISPATCH_TAG_RE = /推迟发货|预约发货/;
+export function hasUrgentDoudianRiskTag(tags?: readonly string[]): boolean {
+  return Boolean(tags?.some((t) => URGENT_RISK_TAG_RE.test(String(t ?? ""))));
+}
 function formatCstClockLabel(hour: number, minute: number): string {
   const period = hour >= 18 ? "今晚" : hour >= 12 ? "今天下午" : "今天上午";
   const displayHour = hour > 12 ? hour - 12 : hour;
@@ -27,6 +33,7 @@ function formatCstClockLabel(hour: number, minute: number): string {
 export function computeDoudianPickupSchedule(params: {
   nowUtcMs: number;
   promisedShipDeadlineAt?: number;
+  doudianRiskTags?: readonly string[];
   standardCutoffHourCst?: number;
   standardCutoffMinuteCst?: number;
   jdCutoffHourCst?: number;
@@ -44,17 +51,31 @@ export function computeDoudianPickupSchedule(params: {
   const jdM = params.jdCutoffMinuteCst ?? 0;
   const jdStop = jdH * 60 + jdM - 10;
 
+  const hasDeadline = typeof params.promisedShipDeadlineAt === "number" && Number.isFinite(params.promisedShipDeadlineAt);
+  const urgentByTag = hasUrgentDoudianRiskTag(params.doudianRiskTags);
+  const todayOpenAt = dayStart + openMinute * MINUTE_MS;
+  const tomorrowOpenAt = dayStart + (24 * 60 + openMinute) * MINUTE_MS;
+
   if (minuteOfDay < openMinute) {
-    return { dispatchEligibleAt: dayStart + openMinute * MINUTE_MS, preferJdUrgentRelay: false, expectedPickupText: "预计今天上午 9 点后快递员上门取件", isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
+    if (hasDeadline && params.promisedShipDeadlineAt! <= todayOpenAt + OPEN_PICKUP_URGENT_BUFFER_MS) {
+      return { dispatchEligibleAt: now, preferJdUrgentRelay: true, expectedPickupText: "临期加急单，将立即为您安排京东/最快快递上门取件", isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
+    }
+    const preferJd = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - todayOpenAt < URGENT_JD_RELAY_HORIZON_MS);
+    return { dispatchEligibleAt: todayOpenAt, preferJdUrgentRelay: preferJd, expectedPickupText: preferJd ? "加急单，预计今天上午 9 点后京东/最快快递上门取件" : "预计今天上午 9 点后快递员上门取件", isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
   }
   if (minuteOfDay <= stdStop) {
-    return { dispatchEligibleAt: now, preferJdUrgentRelay: false, expectedPickupText: `预计${formatCstClockLabel(stdH, stdM)}快递员上门取件`, isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
+    const preferJd = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - now < URGENT_JD_RELAY_HORIZON_MS);
+    return { dispatchEligibleAt: now, preferJdUrgentRelay: preferJd, expectedPickupText: `预计${formatCstClockLabel(stdH, stdM)}快递员上门取件`, isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
   }
-  const isUrgent = typeof params.promisedShipDeadlineAt === "number" && Number.isFinite(params.promisedShipDeadlineAt) && params.promisedShipDeadlineAt - now < URGENT_JD_RELAY_HORIZON_MS;
+  const isUrgent = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - now < URGENT_JD_RELAY_HORIZON_MS);
   if (isUrgent && minuteOfDay <= jdStop) {
     return { dispatchEligibleAt: now, preferJdUrgentRelay: true, expectedPickupText: `加急单，预计${formatCstClockLabel(jdH, jdM)}京东快递员上门取件`, isDeferredToTomorrow: false, cutoffMinuteOfDayCst: jdStop };
   }
-  return { dispatchEligibleAt: dayStart + (24 * 60 + openMinute) * MINUTE_MS, preferJdUrgentRelay: false, expectedPickupText: "今天快递已下班，已为您约好明天上午上门取件", isDeferredToTomorrow: true, cutoffMinuteOfDayCst: stdStop };
+  if (hasDeadline && params.promisedShipDeadlineAt! <= tomorrowOpenAt + OPEN_PICKUP_URGENT_BUFFER_MS) {
+    return { dispatchEligibleAt: now, preferJdUrgentRelay: true, expectedPickupText: "临期加急单，已跳过次日延期并立即开放加急发件", isDeferredToTomorrow: false, cutoffMinuteOfDayCst: jdStop };
+  }
+  const tomorrowPreferJd = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - tomorrowOpenAt < URGENT_JD_RELAY_HORIZON_MS);
+  return { dispatchEligibleAt: tomorrowOpenAt, preferJdUrgentRelay: tomorrowPreferJd, expectedPickupText: "今天快递已下班，已为您约好明天上午上门取件", isDeferredToTomorrow: true, cutoffMinuteOfDayCst: stdStop };
 }
 export function isUrgentBreakRegionProtect(pkg: Pick<OrderPackageDoc, "promisedShipDeadlineAt" | "doudianRiskTags">, nowUtcMs: number): boolean {
   if (pkg.doudianRiskTags?.some((t) => URGENT_RISK_TAG_RE.test(t))) return true;

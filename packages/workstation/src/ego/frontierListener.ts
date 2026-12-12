@@ -114,15 +114,24 @@ const FRONTIER_CLASSIFIER_JS = `
 
     if (Array.isArray(rec.web_floating_notices) || "unread_v2" in rec) {
       const notices = Array.isArray(rec.web_floating_notices) ? rec.web_floating_notices.filter(isPlainObj) : [];
-      const first = notices[0];
-      const combined = notices.flatMap((n) => [asStr(n.title), asStr(n.content), asStr(n.template_code), asStr(n.jump_url ?? n.url), typeof n.ext_info === "string" ? n.ext_info : ""]).filter(Boolean).join(" ");
-      const kind = combined ? classifyText(combined) : "other";
-      const summary = [asStr(first?.title), asStr(first?.content)].filter(Boolean).join("：") || (notices.length > 0 ? "抖店实时消息通知" : "抖店未读消息更新");
-      return [{
-        id: asStr(first?.notice_id ?? first?.arrived_id ?? first?.id) || "arrival_" + ts + "_" + kind,
-        ts, kind, summary: summary.slice(0, 160),
-        rawType: asStr(first?.template_code ?? first?.type) || (notices.length > 0 ? "web_floating_notices" : "unread_v2"),
-      }];
+      if (notices.length === 0) {
+        return [{
+          id: "arrival_" + ts + "_other",
+          ts, kind: "other", summary: "抖店未读消息更新",
+          rawType: "unread_v2",
+        }];
+      }
+      return notices.map((n, idx) => {
+        const combined = [asStr(n.title), asStr(n.content), asStr(n.template_code), asStr(n.jump_url ?? n.url), typeof n.ext_info === "string" ? n.ext_info : ""].filter(Boolean).join(" ");
+        const kind = combined ? classifyText(combined) : "other";
+        const summary = [asStr(n.title), asStr(n.content)].filter(Boolean).join("：") || "抖店实时消息通知";
+        const baseId = asStr(n.notice_id ?? n.arrived_id ?? n.id);
+        return {
+          id: baseId || ("arrival_" + ts + "_" + kind + (notices.length > 1 ? "_" + idx : "")),
+          ts, kind, summary: summary.slice(0, 160),
+          rawType: asStr(n.template_code ?? n.type) || "web_floating_notices",
+        };
+      });
     }
 
     if (rec.from === "xiaoxi_duanliandong") {

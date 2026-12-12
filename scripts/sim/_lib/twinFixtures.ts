@@ -205,9 +205,99 @@ export function makeTwinOrder(spec: {
   };
 }
 
+export function makeTwinMultiChildOrder(spec: {
+  parentOrderId: string;
+  children: ReadonlyArray<{
+    childOrderId: string;
+    skuCode: string;
+    productId: string;
+    productName: string;
+    paidFen?: number;
+    qty?: number;
+  }>;
+  province?: string;
+  city?: string;
+  buyerName?: string;
+  buyerPhone?: string;
+  orderStatus?: number;
+  buyerWords?: string;
+  createdAgoSec?: number;
+}): TwinOrder {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const createSec = nowSec - (spec.createdAgoSec ?? 1800);
+  const status = spec.orderStatus ?? 2;
+  const totalPayFen = spec.children.reduce((s, c) => s + (c.paidFen ?? 5800), 0);
+  return {
+    shop_order_id: spec.parentOrderId,
+    order_status: status,
+    order_status_info: {
+      order_status: status,
+      order_status_text: status === 2 ? "备货中" : status === 3 ? "已发货" : "已关闭",
+      dead_line_time: nowSec + 48 * 3600,
+    },
+    create_time: createSec,
+    update_time: createSec + 60,
+    pay_time: createSec + 10,
+    exp_ship_time: nowSec + 48 * 3600,
+    pay_amount: totalPayFen,
+    buyer_words: spec.buyerWords ?? "",
+    receiver_info: {
+      post_receiver: spec.buyerName ?? `买家_${spec.parentOrderId.slice(-4)}`,
+      post_tel: spec.buyerPhone ?? `139****${spec.parentOrderId.slice(-4)}`,
+      post_addr: {
+        province: { name: spec.province ?? "浙江省" },
+        city: { name: spec.city ?? "杭州市" },
+        town: { name: "西湖区" },
+      },
+    },
+    product_item: spec.children.map((c) => ({
+      item_order_id: c.childOrderId,
+      product_id: c.productId,
+      product_name: c.productName,
+      merchant_sku_code: c.skuCode,
+      code: c.skuCode,
+      combo_num: c.qty ?? 1,
+      pay_amount: c.paidFen ?? 5800,
+      sku_order_status: status,
+      aftersale_status: 0,
+    })),
+  };
+}
+
+export function makeTwinSyntheticMultiSkuOrder(spec: {
+  parentOrderId: string;
+  items: ReadonlyArray<{
+    skuCode: string;
+    productId: string;
+    productName: string;
+    paidFen?: number;
+    qty?: number;
+  }>;
+  province?: string;
+  city?: string;
+  buyerName?: string;
+  buyerPhone?: string;
+  orderStatus?: number;
+  buyerWords?: string;
+  createdAgoSec?: number;
+}): TwinOrder {
+  return makeTwinMultiChildOrder({
+    parentOrderId: spec.parentOrderId,
+    children: spec.items.map((it) => ({ ...it, childOrderId: "" })),
+    ...(spec.province !== undefined ? { province: spec.province } : {}),
+    ...(spec.city !== undefined ? { city: spec.city } : {}),
+    ...(spec.buyerName !== undefined ? { buyerName: spec.buyerName } : {}),
+    ...(spec.buyerPhone !== undefined ? { buyerPhone: spec.buyerPhone } : {}),
+    ...(spec.orderStatus !== undefined ? { orderStatus: spec.orderStatus } : {}),
+    ...(spec.buyerWords !== undefined ? { buyerWords: spec.buyerWords } : {}),
+    ...(spec.createdAgoSec !== undefined ? { createdAgoSec: spec.createdAgoSec } : {}),
+  });
+}
+
 export function makeTwinAftersale(spec: {
   aftersaleId: string;
   orderId: string;
+  parentOrderId?: string;
   statusCode: number;
   statusText: string;
   reason?: string;
@@ -216,11 +306,12 @@ export function makeTwinAftersale(spec: {
   const nowSec = Math.floor(Date.now() / 1000);
   const ts = nowSec - (spec.applyAgoSec ?? 900);
   const reason = spec.reason ?? "买家拍错/不想要";
+  const parentId = spec.parentOrderId ?? spec.orderId;
   return {
     after_sale_info: {
       after_sale_id: spec.aftersaleId,
       related_id: spec.orderId,
-      shop_order_id: spec.orderId,
+      shop_order_id: parentId,
       after_sale_status: spec.statusCode,
       after_sale_status_desc: spec.statusText,
       after_sale_status_tag: { text: spec.statusText },
@@ -229,11 +320,11 @@ export function makeTwinAftersale(spec: {
       reason_text: reason,
     },
     order_info: {
-      shop_order_id: spec.orderId,
+      shop_order_id: parentId,
       sku_order_id: spec.orderId,
       create_time: ts - 1800,
       update_time: ts + 30,
-      related_order_info: [{ sku_order_id: spec.orderId, order_id: spec.orderId }],
+      related_order_info: [{ sku_order_id: spec.orderId, order_id: parentId }],
     },
     text_part: { reason_text: reason },
   };
@@ -241,6 +332,8 @@ export function makeTwinAftersale(spec: {
 
 export function makeTwinParcel(spec: {
   orderId: string;
+  parentOrderId?: string;
+  childOrderIds?: readonly string[];
   trackingNo: string;
   carrierCode?: string;
   carrierName?: string;
@@ -254,6 +347,8 @@ export function makeTwinParcel(spec: {
   const deliverySec = nowSec - (spec.deliveryAgoSec ?? 1800);
   const collectSec = spec.pickedUp || spec.signed ? deliverySec + 300 : 0;
   const signSec = spec.signed ? deliverySec + 900 : 0;
+  const shopOrderId = spec.parentOrderId ?? spec.orderId;
+  const skuList = (spec.childOrderIds?.length ? spec.childOrderIds : [spec.orderId]).map((cid) => ({ sku_order_id: cid }));
   return {
     trackNo: spec.trackingNo,
     express: spec.carrierCode ?? "yunda",
@@ -267,7 +362,7 @@ export function makeTwinParcel(spec: {
     online_send_track_status: spec.onlineSendTrackStatus ?? (spec.signed ? "signed" : spec.pickedUp ? "collected" : "wait_collect"),
     deliver_goods_status: "deliver_goods_finish",
     buttons: spec.buttons ?? (spec.pickedUp || spec.signed ? ["view_detail"] : ["cancel_online_send"]),
-    orderList: [{ shop_order_id: spec.orderId, orderId: spec.orderId, skuOrderInfoList: [{ sku_order_id: spec.orderId }] }],
+    orderList: [{ shop_order_id: shopOrderId, orderId: shopOrderId, skuOrderInfoList: skuList }],
     exceptionList: [],
   };
 }

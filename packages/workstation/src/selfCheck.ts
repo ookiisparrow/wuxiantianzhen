@@ -1,5 +1,5 @@
-import { extractWeaverShortCode, matchesWeaverAddressOption, type DoudianDispatchGroupItem } from "@wxtz/shared";
-import { parseGroupOrderIds } from "./domainHelpers.ts";
+import { classifyWorkstationFault, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import { buildParentOrderIdByTarget, parseGroupOrderIds } from "./domainHelpers.ts";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import { errMsg } from "./fsUtils.ts";
@@ -34,13 +34,24 @@ export interface RunWorkstationSelfCheckInput {
   queueSnapshot?: TaskQueueSnapshot; activeCriticalExceptionCount: number; healedNotes?: string[]; nowFn?: () => number;
 }
 
-function countAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGroupItem): number {
+function findAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGroupItem) {
   const cleanNo = String(g.weaverNo || "").trim().toUpperCase();
   const alias = String(g.doudianAddressAlias || "").trim();
   return book.addresses.filter((a) =>
     (Boolean(alias) && a.userName.trim() === alias) ||
     (Boolean(cleanNo) && (a.weaverNo?.toUpperCase() === cleanNo || extractWeaverShortCode(a.userName) === cleanNo || matchesWeaverAddressOption(a.userName, g.weaverNo.trim()))),
-  ).length;
+  );
+}
+
+function isOrderHitByRefundSet(orderId: string, refundSet: ReadonlySet<string>, parentMap?: Record<string, string>): boolean {
+  const clean = String(orderId || "").trim();
+  if (!clean) return false;
+  if (refundSet.has(clean)) return true;
+  const stripped = clean.replace(/_\d+$/, "");
+  if (stripped !== clean && refundSet.has(stripped)) return true;
+  const mappedParent = String(parentMap?.[clean] ?? "").trim();
+  if (mappedParent && refundSet.has(mappedParent)) return true;
+  return false;
 }
 
 export const LIGHT_SELF_CHECK_COOLDOWN_MS = 5 * 60_000;
@@ -207,16 +218,29 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     await runCheck("dispatch_weaver_aliases", "L3", "待发织女地址 1:1 匹配", () => {
       if (!doudianSessionOk || !addressBook) return { status: "skipped", summary: "抖店地址簿未就绪，已跳过匹配检查" };
       if (overviewGroups.length === 0) return { status: "pass", summary: "当前 0 位待发织女，无需地址匹配" };
-      const missing: string[] = [], duplicated: string[] = [], blocked: string[] = [];
+      const missing: string[] = [], duplicated: string[] = [], blocked: string[] = [], mismatched: string[] = [];
       for (const g of overviewGroups) {
         if (g.blockedReason) { blocked.push(`${g.weaverNo}(${g.blockedReason})`); continue; }
-        const cnt = countAddressMatches(addressBook, g);
-        if (cnt === 0) missing.push(g.doudianAddressAlias || g.weaverNo);
-        else if (cnt > 1) duplicated.push(`${g.doudianAddressAlias || g.weaverNo}(${cnt}条)`);
+        const matches = findAddressMatches(addressBook, g);
+        if (matches.length === 0) missing.push(g.doudianAddressAlias || g.weaverNo);
+        else if (matches.length > 1) duplicated.push(`${g.doudianAddressAlias || g.weaverNo}(${matches.length}条)`);
+        else if (g.expectedSenderAddress) {
+          const hit = matches[0]!;
+          const exp = g.expectedSenderAddress;
+          const expProv = normalizeProvinceBase(exp.province ?? "");
+          const hitProv = normalizeProvinceBase(hit.province ?? "");
+          const expCity = String(exp.city ?? "").trim().replace(/(?:市|地区|自治州|盟)$/, "");
+          const hitCity = String(hit.city ?? "").trim().replace(/(?:市|地区|自治州|盟)$/, "");
+          const expLast4 = String(exp.contactPhoneLast4 ?? "").trim();
+          const hitDigits = String(hit.mobile ?? "").replace(/\D/g, "");
+          if ((expProv && hitProv && expProv !== hitProv) || (expCity && hitCity && expCity !== hitCity) || (expLast4 && hitDigits.length >= 4 && !hitDigits.endsWith(expLast4))) {
+            mismatched.push(`${g.weaverNo}(抖店:${hit.province}${hit.city}≠云端:${exp.province}${exp.city})`);
+          }
+        }
       }
-      if (missing.length || duplicated.length || blocked.length) {
-        const parts = [missing.length ? `缺失 ${missing.join("、")}` : "", duplicated.length ? `重名 ${duplicated.join("、")}` : "", blocked.length ? `待同步 ${blocked.join("、")}` : ""].filter(Boolean);
-        return { status: "fail", summary: `待发 ${overviewGroups.length} 人中存在地址异常`, detail: parts.join("；"), hint: "请先在「拍板 / 人员」页补录或清理抖店重复地址，防止锁 2 拦停发件。" };
+      if (missing.length || duplicated.length || blocked.length || mismatched.length) {
+        const parts = [missing.length ? `缺失 ${missing.join("、")}` : "", duplicated.length ? `重名 ${duplicated.join("、")}` : "", blocked.length ? `待同步 ${blocked.join("、")}` : "", mismatched.length ? `地址漂移 ${mismatched.join("、")}` : ""].filter(Boolean);
+        return { status: "fail", summary: `待发 ${overviewGroups.length} 人中存在地址异常`, detail: parts.join("；"), hint: "请先在「拍板 / 人员」页补录、更新或清理抖店重复地址，防止锁 2 拦停发件。" };
       }
       return { status: "pass", summary: `全部 ${overviewGroups.length} 位待发织女均在抖店地址簿 1:1 唯一命中` };
     });
@@ -233,13 +257,25 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         }
         liveRefundedOrderIds = af.activeRefundOrderIds;
         const refSet = new Set(liveRefundedOrderIds);
-        const hits = allPendingOrderIds.filter((id) => refSet.has(id));
-        return hits.length > 0
-          ? { status: "fail", summary: `发现 ${hits.length} 笔待发单在抖店已申请退货/退款`, detail: `命中单号：${hits.slice(0, 8).join("、")}`, hint: "请先执行「进单滤退同步」同步最新退单，避免误发已退订单。" }
+        const hits: string[] = [];
+        for (const g of overviewGroups) {
+          const parentMap = buildParentOrderIdByTarget(g);
+          for (const id of parseGroupOrderIds(g)) {
+            if (isOrderHitByRefundSet(id, refSet, parentMap)) hits.push(id);
+          }
+        }
+        const uniqueHits = [...new Set(hits)];
+        return uniqueHits.length > 0
+          ? { status: "fail", summary: `发现 ${uniqueHits.length} 笔待发单在抖店已申请退货/退款`, detail: `命中单号：${uniqueHits.slice(0, 8).join("、")}`, hint: "请先执行「进单滤退同步」同步最新退单，避免误发已退订单。" }
           : { status: "pass", summary: `已核验 ${allPendingOrderIds.length} 笔待发单（对照 ${liveRefundedOrderIds.length} 笔抖店售后），0 笔退货碰撞` };
       } catch (err) {
         const msg = errMsg(err);
-        const isRisk = /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+        const fault = classifyWorkstationFault(err);
+        const isRisk =
+          fault.code === "DOUDIAN_AUTH_EXPIRED" ||
+          fault.code === "DOUDIAN_RISK_CHALLENGE" ||
+          fault.code === "DOUDIAN_RATE_LIMITED" ||
+          /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
         const isUnrecognizedStatus = /未识别售后状态|未识别状态/i.test(msg);
         const isFailClosed = isUnrecognizedStatus || /Fail-Closed/i.test(msg);
         if (isRisk) doudianSessionOk = false;
@@ -301,7 +337,10 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       const refundSet = new Set(liveRefundedOrderIds);
       const eligible = overviewGroups
         .filter((g) => !g.blockedReason)
-        .flatMap((g) => parseGroupOrderIds(g).filter((id) => !refundSet.has(id)).map((orderId) => ({ group: g, orderId })));
+        .flatMap((g) => {
+          const parentMap = buildParentOrderIdByTarget(g);
+          return parseGroupOrderIds(g).filter((id) => !isOrderHitByRefundSet(id, refundSet, parentMap)).map((orderId) => ({ group: g, orderId }));
+        });
       const candidate = eligible.find((x) => /^\d{15,22}$/.test(x.orderId));
       if (!domOk) return { status: "skipped", summary: "在线寄件页控件未通过校验，已跳过真单演练" };
       if (!candidate && eligible.length > 0) {

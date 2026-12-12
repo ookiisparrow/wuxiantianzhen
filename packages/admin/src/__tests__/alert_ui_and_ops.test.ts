@@ -76,13 +76,12 @@ test("evaluateHostPowerPolicy classifies macOS pmset -g sleep fixtures accuratel
   assert.match(risky.warning, /10/);
   assert.equal(risky.fixCommand, "sudo pmset -c sleep 0 disksleep 0");
 
-  assert.deepEqual(evaluateHostPowerPolicy(""), {
-    ok: true,
-    sleepMin: null,
-    diskSleepMin: null,
-    warning: "",
-    fixCommand: "",
-  });
+  const emptyPower = evaluateHostPowerPolicy("");
+  assert.equal(emptyPower.ok, false);
+  assert.equal(emptyPower.sleepMin, null);
+  assert.equal(emptyPower.diskSleepMin, null);
+  assert.match(emptyPower.warning, /pmset|无法解析/);
+  assert.equal(emptyPower.fixCommand, "sudo pmset -c sleep 0 disksleep 0");
 });
 
 test("node scripts/doctor.mjs --prod validates prod cloudbaserc/AppID and detects remaining missing prod secrets/templates", () => {
@@ -198,23 +197,28 @@ test("settings auto & more views render alert webhook UI, heartbeat summary, and
       alertWebhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/test-123",
       alertWebhookEnabled: true,
     });
+    assert.equal(calls[1]?.body?.action, "admin.setAlertWebhook");
     assert.equal(inp.value, "");
-    assert.equal(dom.toastText.textContent, "已保存手机推送地址");
+    assert.match(dom.toastText.textContent ?? "", /已保存手机推送地址/);
 
+    const beforeTest = calls.length;
     await clickBtn("btnTestAlertWebhook");
-    assert.equal(calls[1]?.url.endsWith("/api/workstation/alert/test"), true);
-    assert.deepEqual(calls[1]?.body, {});
+    assert.equal(calls[beforeTest]?.url.endsWith("/api/workstation/alert/test"), true);
+    assert.deepEqual(calls[beforeTest]?.body, {});
     assert.equal(dom.toastText.textContent, "已发送测试提醒（feishu）");
 
     inp.value = "https://bad.example/hook";
+    const beforeBadTest = calls.length;
     await clickBtn("btnTestAlertWebhook");
-    assert.deepEqual(calls[2]?.body, { webhookUrl: "https://bad.example/hook" });
+    assert.deepEqual(calls[beforeBadTest]?.body, { webhookUrl: "https://bad.example/hook" });
     assert.match(dom.toastText.textContent, /测试提醒失败（custom）：Webhook 地址错误/);
 
+    const beforeClear = calls.length;
     await clickBtn("btnClearAlertWebhook");
-    assert.equal(calls[3]?.url.endsWith("/api/workstation/config"), true);
-    assert.deepEqual(calls[3]?.body, { alertWebhookUrl: "" });
-    assert.equal(dom.toastText.textContent, "已清空手机推送地址");
+    assert.equal(calls[beforeClear]?.url.endsWith("/api/workstation/config"), true);
+    assert.deepEqual(calls[beforeClear]?.body, { alertWebhookUrl: "" });
+    assert.equal(calls[beforeClear + 1]?.body?.action, "admin.setAlertWebhook");
+    assert.match(dom.toastText.textContent ?? "", /已清空手机推送地址/);
   } finally {
     globalThis.fetch = prevFetch;
     dom.restore();

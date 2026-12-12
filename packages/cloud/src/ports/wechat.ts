@@ -1,24 +1,44 @@
-import { AppError, ERROR_CODES, toCstDate } from "@wxtz/shared";
+import { AppError, ERROR_CODES, normalizeCarrierCode, toCstDate } from "@wxtz/shared";
 import type { ContentSecurityPort, NotificationPort, WeChatIdentityPort, WeChatShippingPort } from "./index.ts";
 import { fetchJsonChecked, isPlainRecord, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl } from "./http.ts";
 
 const CARRIER_TO_WECHAT_EXPRESS_COMPANY: Readonly<Record<string, string>> = {
   zhongtong: "ZTO", zto: "ZTO", yuantong: "YTO", yto: "YTO", shentong: "STO", sto: "STO",
-  yunda: "YD", yd: "YD", jtexpress: "JTSD", jitu: "JTSD", jtsd: "JTSD", shunfeng: "SF", sf: "SF",
-  jd: "JD", jingdong: "JD", ems: "EMS", youzhengguonei: "EMS", youzhengbk: "YZBK", yzbk: "YZBK",
-  debangkuaidi: "DBL", debangwuliu: "DBL", dbl: "DBL", huitongkuaidi: "HTKY", baishiwuliu: "HTKY", htky: "HTKY",
-  tiantian: "TTKDEX", ttkdex: "TTKDEX", danniao: "DNWL", suning: "SNWL", annengwuliu: "ANE", kuayue: "KYE", zhaijisong: "ZJS",
+  yunda: "YD", yd: "YD", jtexpress: "JTSD", jitu: "JTSD", jt: "JTSD", jtsd: "JTSD",
+  shunfeng: "SF", shunfengkuaiyun: "SF", sf: "SF",
+  jd: "JD", jingdong: "JD", jdwl: "JD",
+  ems: "EMS", youzhengguonei: "EMS", youzheng: "EMS", youzhengpingyou: "EMS", yzpy: "EMS",
+  youzhengbk: "YZBK", yzbk: "YZBK",
+  debangkuaidi: "DBL", debangwuliu: "DBL", debang: "DBL", dbwl: "DBL", dbl: "DBL",
+  huitongkuaidi: "HTKY", baishiwuliu: "HTKY", baishikuaidi: "HTKY", baishi: "HTKY", best: "HTKY", htky: "HTKY",
+  tiantian: "TTKDEX", ttkdex: "TTKDEX",
+  danniao: "DNWL", cainiao: "DNWL", dnwl: "DNWL",
+  suning: "SNWL", snwl: "SNWL",
+  annengwuliu: "ANE", anneng: "ANE", ane: "ANE",
+  kuayue: "KYE", kuayuekuaidi: "KYE", kye: "KYE",
+  zhaijisong: "ZJS", zjs: "ZJS",
+  fengwang: "FWX", fwx: "FWX",
 };
-export function mapCarrierToWeChatExpressCompany(carrierCode?: string): string {
+const VALID_WECHAT_DELIVERY_IDS: ReadonlySet<string> = new Set(Object.values(CARRIER_TO_WECHAT_EXPRESS_COMPANY));
+export function resolveWeChatExpressCompany(carrierCode?: string): string | undefined {
   const clean = carrierCode?.trim() ?? "";
-  if (!clean) return "ZTO";
   const lower = clean.toLowerCase();
-  if (lower === "auto") {
-    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递公司编码尚未解析（carrierCode=auto），暂缓回传微信发货信息", {
+  if (!clean || lower === "auto") return undefined;
+  const resolved = normalizeCarrierCode(clean) ?? lower;
+  if (!resolved || resolved === "auto") return undefined;
+  const mapped = CARRIER_TO_WECHAT_EXPRESS_COMPANY[resolved];
+  if (mapped && VALID_WECHAT_DELIVERY_IDS.has(mapped)) return mapped;
+  const upper = resolved.toUpperCase();
+  return VALID_WECHAT_DELIVERY_IDS.has(upper) ? upper : undefined;
+}
+export function mapCarrierToWeChatExpressCompany(carrierCode?: string): string {
+  const mapped = resolveWeChatExpressCompany(carrierCode);
+  if (!mapped) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "快递公司编码尚未解析或不在微信支持列表内，暂缓回传微信发货信息", {
       provider: "wechat_openapi", api: "upload_shipping_info", deferredReason: "unresolved_carrier_auto", retryable: false,
     });
   }
-  return CARRIER_TO_WECHAT_EXPRESS_COMPANY[lower] ?? clean.toUpperCase();
+  return mapped;
 }
 export function maskPhoneForWeChatShipping(phone?: string): string | undefined {
   const digits = (phone ?? "").replace(/\D/g, "");
@@ -182,13 +202,14 @@ export function createWeChatOpenApiPorts(
         const wxTransactionId = params.wxTransactionId?.trim() ?? "", mchId = params.mchId?.trim() ?? "", outTradeNo = params.outTradeNo?.trim() ?? "";
         if (!trackingNo || !buyerOpenid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信发货信息回传缺少 trackingNo 或 buyerOpenid");
         if (!wxTransactionId && (!mchId || !outTradeNo)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "微信发货信息回传需提供 wxTransactionId 或 (mchId + outTradeNo)");
-        if ((params.carrierCode?.trim().toLowerCase() ?? "") === "auto") return { uploaded: false, deferredReason: "unresolved_carrier_auto" };
+        const expressCompany = resolveWeChatExpressCompany(params.carrierCode);
+        if (!expressCompany) return { uploaded: false, deferredReason: "unresolved_carrier_auto" };
         const cc = maskPhoneForWeChatShipping(params.consignorContactPhone), rc = maskPhoneForWeChatShipping(params.receiverContactPhone);
         const contact = { ...(cc ? { consignor_contact: cc } : {}), ...(rc ? { receiver_contact: rc } : {}) };
         const data = await callWithToken(params.app ?? "mp-buyer", "/wxa/sec/order/upload_shipping_info", {
           order_key: wxTransactionId ? { order_number_type: 2, transaction_id: wxTransactionId } : { order_number_type: 1, mchid: mchId, out_trade_no: outTradeNo },
           logistics_type: 1, delivery_mode: 1,
-          shipping_list: [{ tracking_no: trackingNo, express_company: mapCarrierToWeChatExpressCompany(params.carrierCode), item_desc: params.itemDesc.trim().slice(0, 120) || "手工钩织作品", ...(Object.keys(contact).length > 0 ? { contact } : {}) }],
+          shipping_list: [{ tracking_no: trackingNo, express_company: expressCompany, item_desc: params.itemDesc.trim().slice(0, 120) || "手工钩织作品", ...(Object.keys(contact).length > 0 ? { contact } : {}) }],
           upload_time: formatRfc3339Cst(params.uploadTimeMs ?? nowUtcMs()), payer: { openid: buyerOpenid },
         }, true);
         const errcode = getErrCode(data);

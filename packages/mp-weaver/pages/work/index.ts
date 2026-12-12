@@ -23,8 +23,9 @@ createWeaverPage({
       const headWork = workItems.find((p) => p.status === "awaiting_seal") || workItems.find((p) => p.isHeadMaking) || workItems.find((p) => p.status === "photo_review") || workItems[0] || null;
       const earlyRefundPkg = workItems.find((p) => p.status === "making" && p.earlyRefundPending) || null;
       syncWeaverTabBadges(pkgs.filter((p) => p.status === "offered").length, Number(data.yarnSummary?.redeemableSkeins || 0));
+      const acceptingOrders = data.user?.acceptingOrders !== false && !(typeof data.user?.pauseUntil === "number" && data.user.pauseUntil > Date.now());
       this.setData({
-        acceptingOrders: data.user?.acceptingOrders !== false, headWork, otherWork: headWork ? workItems.filter((p) => p._id !== headWork._id) : [],
+        acceptingOrders, headWork, otherWork: headWork ? workItems.filter((p) => p._id !== headWork._id) : [],
         earlyRefundPkg, showEarlyRefundSheet: Boolean(earlyRefundPkg), loadError: "", loading: false,
       });
     } catch (err: any) {
@@ -51,6 +52,14 @@ createWeaverPage({
     const allWork = [this.data.headWork, ...this.data.otherWork].filter(Boolean) as FormattedPackage[];
     const pkg = targetId ? allWork.find((p) => p._id === targetId) || null : (this.data.headWork as FormattedPackage | null);
     if (!pkg) return;
+    if (pkg.isFrozen && (pkg.status === "making" || pkg.status === "awaiting_seal")) {
+      if (pkg.earlyRefundPending) {
+        this.setData({ earlyRefundPkg: pkg, showEarlyRefundSheet: true, showQueueDrawer: false });
+      } else {
+        wx?.showToast?.({ title: pkg.aftersaleNoticeText || "这单有售后待处理，暂不可继续提交", icon: "none" });
+      }
+      return;
+    }
     if (this.data.showQueueDrawer) this.setData({ showQueueDrawer: false });
     const status = String(ds?.status || pkg.status), step = String(ds?.step || stepForStatus(status, pkg.channel));
     wx?.navigateTo?.({ url: `/pages/submit/index?packageId=${encodeURIComponent(pkg._id)}&status=${encodeURIComponent(status)}&channel=${encodeURIComponent(pkg.channel)}&reviewMode=${encodeURIComponent(pkg.reviewMode || "required")}&step=${step}` });
@@ -76,6 +85,12 @@ createWeaverPage({
 
   onOpenAbandon(e: WxEvent) {
     const id = String(e?.currentTarget?.dataset?.id || this.data.headWork?._id || "");
+    const allWork = [this.data.headWork, ...this.data.otherWork].filter(Boolean) as FormattedPackage[];
+    const target = allWork.find((p) => p._id === id);
+    if (target?.isFrozen) {
+      wx?.showToast?.({ title: target.aftersaleNoticeText || "售后处理中，暂不可退回", icon: "none" });
+      return;
+    }
     if (id) this.setData({ showQueueDrawer: false, showAbandonSheet: true, abandonPackageId: id });
   },
 

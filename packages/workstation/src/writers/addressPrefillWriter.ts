@@ -39,6 +39,15 @@ export async function runWeaverAddressSyncWriter(action: WeaverAddressSyncAction
     return reject("抖店已存在同短码旧地址，请先删旧址再新建");
   }
 
+  const aliasCode = extractWeaverShortCode(action.alias ?? "");
+  if (!aliasCode) {
+    return reject("新址联系人别名（alias）必须包含有效织女短码（如 8801），否则发件门禁无法精确匹配");
+  }
+  const cleanWeaverNo = String(action.weaverNo ?? "").trim().toUpperCase();
+  if (cleanWeaverNo && aliasCode !== cleanWeaverNo) {
+    return reject(`新址联系人别名短码（${aliasCode}）与目标织女短码（${cleanWeaverNo}）不一致，已拦截预填`);
+  }
+
   const formCheck = validateNewAddressForm({
     alias: action.alias ?? "", contactPhone: action.contactPhone ?? "", province: action.province ?? "",
     city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "", aftersaleRemark: "",

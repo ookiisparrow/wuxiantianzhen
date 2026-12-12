@@ -10,19 +10,61 @@ export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; 
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
-export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number };
+export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; pushClaimedAt?: number };
 
 export async function ensureIdempotentAlertTicket(
   db: DbAdapter,
-  p: { _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string; nowUtcMs: number; alertSeverity?: "warn" | "critical" },
+  p: {
+    _id: string; userId: string; role: TicketDoc["role"]; type: TicketDoc["type"]; relatedId: string; content: string;
+    nowUtcMs: number; alertSeverity?: "warn" | "critical"; reopenOnlyAfterMs?: number;
+  },
 ): Promise<boolean> {
-  if (await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, p._id)) return false;
-  return (await db.insert<AlertTicketDoc>(COLLECTIONS.TICKETS, {
-    _id: p._id, userId: p.userId, role: p.role, type: p.type, relatedId: p.relatedId,
-    content: p.content, photoFileIds: [], status: "open",
-    ...(p.alertSeverity ? { alertSeverity: p.alertSeverity } : {}),
-    version: 1, createdAt: p.nowUtcMs, updatedAt: p.nowUtcMs,
-  })).inserted;
+  const existing = await db.get<AlertTicketDoc>(COLLECTIONS.TICKETS, p._id);
+  if (!existing) {
+    return (await db.insert<AlertTicketDoc>(COLLECTIONS.TICKETS, {
+      _id: p._id, userId: p.userId, role: p.role, type: p.type, relatedId: p.relatedId,
+      content: p.content, photoFileIds: [], status: "open",
+      ...(p.alertSeverity ? { alertSeverity: p.alertSeverity } : {}),
+      version: 1, createdAt: p.nowUtcMs, updatedAt: p.nowUtcMs,
+    })).inserted;
+  }
+  if (existing.status === "open" || existing.status === "processing") {
+    if (p.alertSeverity === "critical" && existing.alertSeverity !== "critical") {
+      const res = await db.atomicUpdate<AlertTicketDoc>(
+        COLLECTIONS.TICKETS, p._id,
+        (cur) => (cur.status === "open" || cur.status === "processing") && cur.alertSeverity !== "critical",
+        (cur) => {
+          const next: AlertTicketDoc = { ...cur, alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
+          delete next.pushedAt;
+          delete next.pushClaimedAt;
+          return next;
+        },
+      );
+      return res.updated;
+    }
+    return false;
+  }
+  if (existing.status === "resolved") {
+    if (p.reopenOnlyAfterMs !== undefined && p.reopenOnlyAfterMs <= existing.updatedAt) return false;
+    const res = await db.atomicUpdate<AlertTicketDoc>(
+      COLLECTIONS.TICKETS, p._id,
+      (cur) => cur.status === "resolved" && (p.reopenOnlyAfterMs === undefined || p.reopenOnlyAfterMs > cur.updatedAt),
+      (cur) => {
+        const next: AlertTicketDoc = {
+          ...cur, status: "open", content: p.content,
+          ...(p.alertSeverity ? { alertSeverity: p.alertSeverity } : {}),
+          version: cur.version + 1, updatedAt: p.nowUtcMs,
+        };
+        delete next.pushedAt;
+        delete next.pushClaimedAt;
+        delete next.reply;
+        delete next.handlerId;
+        return next;
+      },
+    );
+    return res.updated;
+  }
+  return false;
 }
 export async function sendDedupAdminUrgentSms(
   db: DbAdapter,

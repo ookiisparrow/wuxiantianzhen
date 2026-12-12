@@ -148,7 +148,7 @@ test("M3: 5-lock dispatch blocks refunded orders & double-snapshot drift, stock 
 
   const fakeTransport = makeTransport({
     capturePassiveJson: makeCaptureByRoute({
-      aftersales: () => ({ data: { items: refundReadyOrder ? [{ after_sale_info: { after_sale_status_desc: "退款中" }, order_info: { shop_order_id: "DY_SEED_READY_01" } }] : [] } }),
+      aftersales: () => ({ data: { items: [{ after_sale_info: { after_sale_status_desc: refundReadyOrder ? "待商家审核" : "售后关闭" }, order_info: { shop_order_id: "DY_SEED_READY_01" } }] } }),
       goods: { data: [{ product_id: "3858030749064233873", name: "sasa", out_product_id: "TZ-SASA-01", stock_num: 20 }, { product_id: "3858030749064233874", name: "papa", out_product_id: "TZ-PAPA-01", stock_num: 5 }] },
       orders: { code: 0, data: [] },
       parcels: { data: { list: [] } },

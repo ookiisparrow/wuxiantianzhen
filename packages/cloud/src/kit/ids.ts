@@ -30,6 +30,7 @@ export const bagStickerId = (code: string): string => `stk_${code}`;
 export const restockReminderId = (userId: string, skuCode: string): string => `ntf_restock_${userId}_${skuCode}`;
 export const ledgerKeyPay = (orderId: string): string => `pay:${orderId}`;
 export const ledgerKeyAccrue = (pkgId: string): string => `accrue:${pkgId}`;
+export const ledgerKeyAccrueYarn = (pkgId: string): string => `accrue_yarn:${pkgId}`;
 export const ledgerKeyYarnOut = (claimId: string): string => `yarn_out:${claimId}`;
 export const ledgerKeyYarnRefund = (claimId: string): string => `yarn_refund:${claimId}`;
 export const ledgerKeyDepositIn = (userId: string, cycle = 1): string =>

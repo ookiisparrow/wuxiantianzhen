@@ -64,7 +64,8 @@ createWeaverPage({
       if (isStale()) return;
       const user = data.user, addr = data.defaultAddress || null, pkgs = (data.packages || []).map(formatPackageForV10);
       const offers = pkgs.filter((p) => p.status === "offered"), workCount = pkgs.filter((p) => BLOCKING_STATUSES.has(p.status)).length;
-      const redeemableSkeins = Number(data.yarnSummary?.redeemableSkeins || 0), acceptingOrders = user?.acceptingOrders !== false;
+      const redeemableSkeins = Number(data.yarnSummary?.redeemableSkeins || 0);
+      const acceptingOrders = user?.acceptingOrders !== false && !(typeof user?.pauseUntil === "number" && user.pauseUntil > Date.now());
       const gd = getGd();
       if (gd) Object.assign(gd, { cachedPackages: pkgs, cachedPackagesAt: Date.now() });
       syncWeaverTabBadges(offers.length, redeemableSkeins);

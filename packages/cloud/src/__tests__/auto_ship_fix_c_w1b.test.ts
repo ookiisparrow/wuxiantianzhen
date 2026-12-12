@@ -563,9 +563,9 @@ test("S5-10 [DEGRADES] & S6-14: workstationHeartbeat tracks riskPausedSinceAt an
 
   try {
     await putMany(h.db, [
-      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_1", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" })],
-      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_2", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" })],
-      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_other", { status: "ready_to_ship", aftersaleState: "pending_review" })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_1", { channel: "douyin_online", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_2", { channel: "douyin_online", status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" })],
+      [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_pu_other", { channel: "douyin_online", status: "ready_to_ship", aftersaleState: "pending_review" })],
     ]);
 
     const t0 = h.now;

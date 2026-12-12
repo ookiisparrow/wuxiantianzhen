@@ -5,18 +5,18 @@ export function canTransition<S extends string>(spec: StateSpec<S>, from: S, to:
   return Array.isArray(allowed) && allowed.includes(to);
 }
 export const ORDER_PACKAGE_STATUS_SPEC = {
-  confirming: ["waiting_dispatch", "cancelled_full"],
+  confirming: ["waiting_dispatch", "cancelled_full", "manual_hold"],
   waiting_dispatch: ["offered", "cancelled_full", "manual_hold"],
-  offered: ["making", "awaiting_seal", "waiting_dispatch", "cancelled_full"],
+  offered: ["making", "awaiting_seal", "waiting_dispatch", "cancelled_full", "manual_hold"],
   making: ["photo_review", "awaiting_seal", "ready_to_ship", "waiting_dispatch", "cancelled_made", "cancelled_full", "manual_hold"],
-  photo_review: ["awaiting_seal", "making", "cancelled_made"],
+  photo_review: ["awaiting_seal", "making", "cancelled_made", "manual_hold"],
   awaiting_seal: ["ready_to_ship", "manual_hold", "cancelled_made"],
   ready_to_ship: ["shipped", "manual_hold", "cancelled_made"],
   shipped: ["signed", "lost_compensated", "cancelled_made", "returned"],
   signed: ["settled_ready", "returned", "quality_refunded"],
   settled_ready: ["settled"],
   lost_compensated: ["settled"],
-  manual_hold: ["waiting_dispatch", "making", "awaiting_seal", "ready_to_ship", "cancelled_full", "cancelled_made"],
+  manual_hold: ["waiting_dispatch", "making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "cancelled_full", "cancelled_made"],
   settled: [], cancelled_full: [], cancelled_made: [], returned: [], quality_refunded: [],
 } as const;
 export type OrderPackageStatus = keyof typeof ORDER_PACKAGE_STATUS_SPEC;

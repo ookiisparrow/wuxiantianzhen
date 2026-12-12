@@ -1,4 +1,4 @@
-import { callWeaverCloud } from "../../utils/cloud";
+import { callWeaverCloud, getCachedWeaverDashboard } from "../../utils/cloud";
 import { safeDecodeQueryParam } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
@@ -55,14 +55,23 @@ createWeaverPage({
   async loadHeadPattern(packageId: string, initialStepIdx = 0) {
     const isStale = nextReqSeq(this);
     try {
-      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; watermarkText?: string }>("weaver.getHeadPattern", { packageId }, { silent: true });
+      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; patterns?: Array<{ skuCode?: string; parts?: PatternPartItem[] }>; watermarkText?: string }>("weaver.getHeadPattern", { packageId }, { silent: true });
       if (isStale()) return;
-      const parts = Array.isArray(res?.pattern?.parts) ? res.pattern!.parts! : [];
+      const multi = Array.isArray(res?.patterns) && res.patterns.length > 1 ? res.patterns : null;
+      const parts: PatternPartItem[] = multi
+        ? multi.flatMap((pat) => (Array.isArray(pat.parts) ? pat.parts : []).map((pt) => ({
+            ...pt,
+            partName: pat.skuCode ? `${pat.skuCode} · ${pt.partName}` : pt.partName,
+          })))
+        : (Array.isArray(res?.pattern?.parts) ? res.pattern!.parts! : []);
+      const styleTitle = multi
+        ? multi.map((pat) => String(pat.skuCode || "").trim()).filter(Boolean).join(" + ") || res?.pattern?.skuCode || "当前图解"
+        : (res?.pattern?.skuCode || "当前图解");
       this._parts = parts;
       if (!parts.length) return this.setData({ loadError: "暂未找到该款图解，请找客服协助。" });
       const initStep = Math.min(Math.max(0, initialStepIdx), Math.max(0, (parts[0]?.steps || []).length - 1));
       this.setData({
-        watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "", styleTitle: res?.pattern?.skuCode || "当前图解", loadError: "",
+        watermarkText: String(res?.watermarkText || "").split(/\s+/)[0] || "", styleTitle, loadError: "",
         ...(this._buildLyricPatch(0, initStep) || { partIdx: 0, stepIdx: initStep }),
       });
     } catch (err: any) {
@@ -119,6 +128,12 @@ createWeaverPage({
     if (patch) this.setData(patch);
   },
 
-  onGoSubmit() { this.setData({ showDrawer: false }); wx?.redirectTo?.({ url: `/pages/submit/index?packageId=${encodeURIComponent(this.data.packageId)}&status=making&step=front` }); },
+  onGoSubmit() {
+    this.setData({ showDrawer: false });
+    const cached = getCachedWeaverDashboard(10 * 60_000)?.packages?.find((p) => p._id === this.data.packageId);
+    const channelParam = cached?.channel ? `&channel=${encodeURIComponent(cached.channel)}` : "";
+    const reviewParam = cached?.reviewMode ? `&reviewMode=${encodeURIComponent(cached.reviewMode)}` : "";
+    wx?.redirectTo?.({ url: `/pages/submit/index?packageId=${encodeURIComponent(this.data.packageId)}&status=making&step=front${channelParam}${reviewParam}` });
+  },
   onGoTicket() { this.setData({ showDrawer: false }); wx?.navigateTo?.({ url: `/pages/tickets/index?relatedId=${encodeURIComponent(this.data.packageId)}&kind=${encodeURIComponent("图解看不懂")}` }); },
 });

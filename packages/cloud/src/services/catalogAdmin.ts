@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
-  composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, normalizeDoudianShopId,
+  AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
+  canTransition, composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
   validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
   type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep,
   type PhotoReviewDoc, type ProductDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc,
@@ -16,12 +16,13 @@ import { getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
-import { cancelPackageShipmentAndStickerTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
+import { cancelPackageShipmentAndStickerTx, cancelPendingDispatchOfferTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
+import { compactWeaverQueue } from "../kit/queue.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalNonNegativeInt, optionalString, optionalStringArray, requireArray, requireBoundedInt, requireEnum,
   requireNonNegativeInt, requirePlainObject, requirePositiveInt, requireString
 } from "../kit/parse.ts";
-import { registerCancelledPackageToWeaverStock, releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
+import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
@@ -447,11 +448,13 @@ export async function reassignManualHoldPackage(
     const detail = evaluateWeaverPackageEligibility(targetWeaver, pkg, { nowUtcMs: now, certifiedStyleCodes, requiredEnrollmentSkus });
     if (!detail.eligible) throw new AppError(ERROR_CODES.VALIDATION_ERROR, detail.reason ? INELIGIBLE_REASON_MESSAGES[detail.reason] : "目标织女当前不符合派单条件", { targetWeaverId: targetWeaver._id, reason: detail.reason });
   }
+  const uniquePkgSkus = [...new Set(pkg.itemsSnapshot.map((i) => i.skuCode).filter(Boolean))];
   const orderSet = new Set(pkg.orderIds), matchesReservation = (r: WeaverStockDoc["reservations"][number]) => orderSet.has(r.orderId) || r.packageId === pkg._id;
-  const [matchingStockDocs, existingShip, approvedQcReviews] = await Promise.all([
+  const [matchingStockDocs, existingShip, approvedQcReviews, restockStyleMap] = await Promise.all([
     db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some(matchesReservation)),
     pkg.assignedWeaverId ? db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)) : Promise.resolve(null),
     pkg.assignedWeaverId ? db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { targetId: pkg._id, scene: "shipment_qc", status: { $in: ["approved", "archived_skip"] } }, undefined, { limit: 1 }) : Promise.resolve([] as PhotoReviewDoc[]),
+    uniquePkgSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniquePkgSkus) : Promise.resolve(new Map<string, StyleDoc>()),
   ]);
   const stockDocIdsToRelease = [...new Set([...(pkg.reservedStockDocId ? [pkg.reservedStockDocId] : []), ...matchingStockDocs.map((d) => d._id)])];
   const hasFinishedPhysicalItem = Boolean(pkg.assignedWeaverId && (pkg.isReadyStockReuse || pkg.bagQrCode || existingShip || approvedQcReviews.length > 0));
@@ -461,23 +464,70 @@ export async function reassignManualHoldPackage(
     if (!freshPkg || freshPkg.status !== "manual_hold") throw new AppError(ERROR_CODES.CAS_CONFLICT, "订单包状态并发冲突");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，禁止改派或重入派单池");
     const resetPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", {
-      ...(!targetWeaver ? { lastManualResetAttempt: freshPkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, dispatchableAt: now,
+      ...(!targetWeaver ? { lastManualResetAttempt: freshPkg.attemptCount } : {}), assignedWeaverId: undefined, queueSeq: undefined, bagQrCode: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, preHoldStatus: undefined, pendingRiskHoldReason: undefined, dispatchableAt: now,
     }, now, "订单包状态并发冲突");
     const cancelRes = await cancelPackageShipmentAndStickerTx(tx, pkg, now);
     cancelledPickupTaskId = cancelRes.cancelledTaskId; cancelledPickupOrderId = cancelRes.cancelledOrderId;
     const releaseRes = await releaseReservationsByDocIdsTx(tx, stockDocIdsToRelease, matchesReservation, now);
-    if (hasFinishedPhysicalItem && releaseRes.releasedUnits === 0) await registerCancelledPackageToWeaverStock(tx, pkg, now);
+    if (hasFinishedPhysicalItem && releaseRes.releasedUnits === 0) {
+      await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, restockStyleMap.get(it.skuCode)), now);
+    }
     if (!targetWeaver) return { package: resetPkg };
     const nextAttempt = pkg.attemptCount + 1;
     const offerDoc: DispatchOfferDoc = { _id: dispatchOfferId(pkg._id, nextAttempt), packageId: pkg._id, attemptNo: nextAttempt, weaverId: targetWeaver._id, matchTier: "national", status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1 };
     if (!(await tx.insert(COLLECTIONS.DISPATCH_OFFERS, offerDoc)).inserted) throw new AppError(ERROR_CODES.CAS_CONFLICT, "改派邀约编号冲突，请刷新重试");
+    const resolvedReviewMode: OrderPackageDoc["reviewMode"] = targetWeaver.qcTier ?? (targetWeaver.creditScore >= 120 ? "skip" : "required");
     return {
-      package: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, resetPkg, "offered", { assignedWeaverId: targetWeaver._id, attemptCount: nextAttempt, lastManualResetAttempt: nextAttempt - 1, isReadyStockReuse: false, reviewMode: targetWeaver.creditScore >= 120 ? "skip" : "required" }, now, "订单包改派邀约并发冲突"),
+      package: await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, resetPkg, "offered", { assignedWeaverId: targetWeaver._id, attemptCount: nextAttempt, lastManualResetAttempt: nextAttempt - 1, isReadyStockReuse: false, reviewMode: resolvedReviewMode }, now, "订单包改派邀约并发冲突"),
       offer: offerDoc,
     };
   });
   if (cancelledPickupTaskId && params.logisticsPort) await params.logisticsPort.cancelPickup(cancelledPickupTaskId, "manual_hold_reassign", cancelledPickupOrderId).catch(() => {});
   return txResult;
+}
+export async function releaseManualHoldPackage(
+  db: DbAdapter,
+  params: { packageId: string; adminUserId?: string; reason?: string; nowUtcMs?: number },
+): Promise<{ package: OrderPackageDoc }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const cleanNote = (params.reason ?? "").trim() || `已由 ${params.adminUserId ?? "admin"} 人工核实放行`;
+  let compactWeaverId: string | undefined;
+  const released = await db.transaction(async (tx) => {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
+    if (pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 manual_hold 状态包裹可执行原位放行（当前：${pkg.status}）`);
+    if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，请先解除售后冻结后再放行");
+    const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    let targetStatus: OrderPackageDoc["status"];
+    if (pkg.preHoldStatus && canTransition(ORDER_PACKAGE_STATUS_SPEC, "manual_hold", pkg.preHoldStatus)) {
+      if (pkg.preHoldStatus === "ready_to_ship" && (!pkg.assignedWeaverId || !pkg.bagQrCode || ship?.status === "cancelled")) {
+        targetStatus = pkg.assignedWeaverId ? "awaiting_seal" : "waiting_dispatch";
+      } else if (pkg.preHoldStatus === "awaiting_seal" && !pkg.assignedWeaverId) {
+        targetStatus = "waiting_dispatch";
+      } else if (pkg.preHoldStatus === "making" && !pkg.assignedWeaverId) {
+        targetStatus = "waiting_dispatch";
+      } else if (pkg.preHoldStatus === "offered") {
+        targetStatus = "waiting_dispatch";
+      } else {
+        targetStatus = pkg.preHoldStatus;
+      }
+    } else if (pkg.assignedWeaverId && pkg.bagQrCode && ship && ship.status !== "cancelled") {
+      targetStatus = "ready_to_ship";
+    } else if (pkg.assignedWeaverId && pkg.acceptedAt) {
+      targetStatus = "making";
+    } else {
+      targetStatus = "waiting_dispatch";
+    }
+    if (targetStatus === "making" && pkg.assignedWeaverId) compactWeaverId = pkg.assignedWeaverId;
+    return mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, {
+      preHoldStatus: undefined,
+      pendingRiskHoldReason: undefined,
+      aftersaleNote: cleanNote,
+      ...(targetStatus === "waiting_dispatch" ? { dispatchableAt: Math.min(pkg.dispatchableAt, now) } : {}),
+    }, now, "包裹原位放行并发冲突，请刷新重试");
+  });
+  if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
+  return { package: released };
 }
 const findLock1InFlightDouyinPackages = (db: DbAdapter, userId: string): Promise<OrderPackageDoc[]> =>
   db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: LOCK1_IN_FLIGHT_DOUYIN_STATUSES } });
@@ -530,12 +580,38 @@ export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { u
     ...u, pool: state === "synced" ? "live" : u.pool, doudianShopId: resolvedShop, doudianAddrSyncState: state, doudianAddressAlias: buildDoudianAlias(existingUser, resolvedShop, primaryAddr, resolvedFallbackTag), fallbackCarrierTag: resolvedFallbackTag, updatedAt: now,
   }), "抖店地址态更新冲突，请重试");
 }
-export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: { userId: string; doudianShopId?: string }) {
+export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: { userId: string; doudianShopId?: string; allowDirtyAddressReplace?: boolean }) {
   const userId = requireString(params.userId, "userId");
-  const [user, inFlight] = await Promise.all([db.get<UserDoc>(COLLECTIONS.USERS, userId), findLock1InFlightDouyinPackages(db, userId)]);
+  const [user, inFlight, cancelledPkgs] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, userId),
+    findLock1InFlightDouyinPackages(db, userId),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: userId, channel: "douyin_online", status: { $in: ["cancelled_full", "cancelled_made"] } }),
+  ]);
   const inFlightByStatus: Record<string, number> = {}, shopSet = new Set<string>();
   for (const p of inFlight) { inFlightByStatus[p.status] = (inFlightByStatus[p.status] ?? 0) + 1; shopSet.add(normalizeDoudianShopId(p.doudianShopId)); }
-  return { userId, userExists: Boolean(user), canDelete: inFlight.length === 0, ...(user?.doudianAddrSyncState ? { doudianAddrSyncState: user.doudianAddrSyncState } : {}), inFlightPackageIds: inFlight.map((p) => p._id), inFlightByStatus, blockingShopIds: [...shopSet] };
+  let blockingPackages = inFlight;
+  if (params.allowDirtyAddressReplace && user?.doudianAddrSyncState === "dirty_addr_changed" && inFlight.length > 0) {
+    const shipMap = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, inFlight.map((p) => shipmentId(p._id)));
+    blockingPackages = inFlight.filter((p) => {
+      const sh = shipMap.get(shipmentId(p._id));
+      return sh?.status === "pickup_scheduled";
+    });
+  }
+  if (cancelledPkgs.length > 0) {
+    const cancShipMap = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, cancelledPkgs.map((p) => shipmentId(p._id)));
+    for (const cp of cancelledPkgs) {
+      if (cancShipMap.get(shipmentId(cp._id))?.status === "pickup_scheduled") {
+        blockingPackages = [...blockingPackages, cp];
+        inFlightByStatus[cp.status] = (inFlightByStatus[cp.status] ?? 0) + 1;
+        shopSet.add(normalizeDoudianShopId(cp.doudianShopId));
+      }
+    }
+  }
+  return {
+    userId, userExists: Boolean(user), canDelete: Boolean(user) && blockingPackages.length === 0,
+    ...(user?.doudianAddrSyncState ? { doudianAddrSyncState: user.doudianAddrSyncState } : {}),
+    inFlightPackageIds: blockingPackages.map((p) => p._id), inFlightByStatus, blockingShopIds: [...shopSet],
+  };
 }
 export interface CatalogStudioAssets { patterns: PatternDoc[]; patternModules: PatternModuleDoc[]; styles: StyleDoc[]; products: ProductDoc[]; yarns: YarnCatalogDoc[]; goldenTemplate: typeof DEFAULT_DOUDIAN_GOLDEN_TEMPLATE }
 export async function listCatalogStudioAssets(db: DbAdapter): Promise<CatalogStudioAssets> {
@@ -656,9 +732,15 @@ export async function upsertWeaverProfileService(
 ): Promise<{ user: UserDoc; address: AddressDoc; stockCount: number }> {
   const now = opts.now ?? Date.now(), userId = optionalString(input.userId, "userId", 80) ?? newUserId();
   const phone = normalizeChinaMobilePhone(requireString(input.phone, "phone", 32)), realName = requireString(input.realName, "realName", 40);
-  const nickname = optionalString(input.nickname, "nickname", 60) ?? realName, weaverNo = requireString(input.weaverNo, "weaverNo", 32);
+  const nickname = optionalString(input.nickname, "nickname", 60) ?? realName, weaverNo = requireString(input.weaverNo, "weaverNo", 32).toUpperCase();
+  if (!isValidWeaverShortCode(weaverNo)) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, `织女短码格式非法（须为 7 位省码+2位年份+3位避4序号，如 ZJ26101）：${weaverNo}`);
+  }
   const regionCode = requireEnum(optionalString(input.regionCode, "regionCode", 32) ?? "jzh", "regionCode", VALID_REGION_CODES);
   const pool = requireEnum(input.pool ?? "live", "pool", ["live", "mp"] as const), shippingMode = requireEnum(input.shippingMode ?? "auto_pickup", "shippingMode", ["auto_pickup", "self_dropoff"] as const);
+  if (pool === "live" && shippingMode !== "auto_pickup") {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "抖店 live 池仅允许上门取件（auto_pickup）模式的织女");
+  }
   const doudianShopId = pool === "live" ? normalizeDoudianShopId(input.doudianShopId) : undefined;
   const doudianAddrSyncState: DoudianAddrSyncState | undefined = pool === "live" ? requireEnum(input.doudianAddrSyncState ?? "pending_sync", "doudianAddrSyncState", ["pending_sync", "synced", "dirty_addr_changed", "cold_evicted", "retired"] as const) : undefined;
   const acceptingOrders = input.acceptingOrders ?? true, dailyCapacityMin = optionalBoundedInt(input.dailyCapacityMin, "dailyCapacityMin", 60, 960) ?? 360;
@@ -702,6 +784,14 @@ export async function upsertWeaverProfileService(
     stockQuota: existing?.stockQuota ?? {}, speedFactor: existing?.speedFactor ?? 1.0, consecutiveTimeouts: existing?.consecutiveTimeouts ?? 0, createdAt: existing?.createdAt ?? now, updatedAt: now,
   };
   const { finalUserDoc, stockCount } = await db.transaction(async (tx) => {
+    const resKey = `weaverNo_${weaverNo}`;
+    const existingRes = await tx.get<SystemConfigDoc>(COLLECTIONS.CONFIG, resKey);
+    if (existingRes) {
+      const owner = readConfigValue<string | undefined>(existingRes, "ownerUserId", undefined);
+      if (owner && owner !== userId) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被占用`);
+    } else if (!(await tx.insert<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: resKey, ownerUserId: userId, weaverNo, value: { ownerUserId: userId, weaverNo }, updatedAt: now })).inserted) {
+      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `织女编号 ${weaverNo} 已被占用`);
+    }
     await tx.put(COLLECTIONS.ADDRESSES, addressDoc);
     const userUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, userId, () => true, (cur) => ({
       ...cur, ...userDoc, ...(cur.buyerOpenid ? { buyerOpenid: cur.buyerOpenid } : {}), ...(cur.weaverOpenid ? { weaverOpenid: cur.weaverOpenid } : {}), ...(cur.unionid ? { unionid: cur.unionid } : {}),
@@ -733,4 +823,51 @@ export async function upsertWeaverProfileService(
     return { finalUserDoc: savedUserDoc, stockCount: txStockCount };
   });
   return { user: finalUserDoc, address: addressDoc, stockCount };
+}
+export async function holdPackageByAdmin(
+  db: DbAdapter,
+  params: { packageId: string; reason?: string; operatorId?: string; nowUtcMs?: number },
+): Promise<{ package: OrderPackageDoc }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const cleanReason = (params.reason ?? "").trim() || `运营（${params.operatorId ?? "admin"}）手动暂挂防自动发件`;
+  const openRevIds = (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+    targetId: params.packageId, scene: "shipment_qc", status: { $in: ["pending", "needs_admin"] },
+  })).map((r) => r._id);
+  let prevWeaverId: string | undefined;
+  const heldPkg = await db.transaction(async (tx) => {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
+    if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `包裹不存在：${params.packageId}`);
+    if (pkg.status === "manual_hold") return pkg;
+    if (!canTransition(ORDER_PACKAGE_STATUS_SPEC, pkg.status, "manual_hold")) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkg.status}) 不支持转入人工暂挂（manual_hold）`);
+    }
+    const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    if (ship && (ship.status === "pickup_scheduled" || ship.status === "in_transit" || ship.status === "signed")) {
+      throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `包裹已进入运单状态 (${ship.status})，无法直接暂挂，请先取消寄件或走售后拦截`);
+    }
+    prevWeaverId = pkg.status === "offered" ? undefined : pkg.assignedWeaverId;
+    const extraPatch = pkg.status === "offered"
+      ? { preHoldStatus: pkg.status, assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, queueSeq: undefined, aftersaleNote: cleanReason }
+      : { preHoldStatus: pkg.status, queueSeq: undefined, aftersaleNote: cleanReason };
+    const nextPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", extraPatch, now, "包裹状态并发变更，请刷新后重试");
+    if (pkg.status === "offered") {
+      if (pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);
+      if (pkg.reservedStockDocId || pkg.isReadyStockReuse) {
+        const stockDocIds = new Set<string>();
+        if (pkg.reservedStockDocId) stockDocIds.add(pkg.reservedStockDocId);
+        if (pkg.isReadyStockReuse && pkg.assignedWeaverId) {
+          for (const item of pkg.itemsSnapshot) stockDocIds.add(weaverStockId(pkg.assignedWeaverId, item.skuCode));
+        }
+        if (stockDocIds.size > 0) {
+          const orderSet = new Set(pkg.orderIds);
+          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (r) => orderSet.has(r.orderId) || r.packageId === pkg._id || r.orderId === pkg._id, now);
+        }
+      }
+    } else if (pkg.status === "photo_review" && openRevIds.length > 0) {
+      await closeOpenQcReviewsTx(tx, openRevIds, { decidedBy: params.operatorId ?? "admin", rejectReason: cleanReason, nowUtcMs: now });
+    }
+    return nextPkg;
+  });
+  if (prevWeaverId) await compactWeaverQueue(db, prevWeaverId, now);
+  return { package: heldPkg };
 }

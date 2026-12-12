@@ -1,4 +1,5 @@
-import { AppError, ERROR_CODES, type CollectionName } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, assertPackageShipmentInvariant, type CollectionName, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { shipmentId } from "../kit/ids.ts";
 import { TX_QUERY_FORBIDDEN_MSG, compareByOrderField, isRetryableTxConflictError, matchesDbFilter, type BaseDoc, type DbAdapter, type DbFilter, type DbFindWhereOptions, type DbPrimitive, type DbRangeCondition } from "../kit/db.ts";
 
 export interface WxCloudCommandExpr { and?(other: WxCloudCommandExpr): WxCloudCommandExpr }
@@ -63,8 +64,53 @@ export class WxCloudDbAdapter implements DbAdapter {
   private readonly db: CloudDatabaseLike;
   private readonly sdkFlavor: CloudSdkFlavor;
   private txChain: Promise<unknown> = Promise.resolve();
+  private readonly txTouchedPkgIds = new Set<string>();
+  private readonly txWrittenPkgs = new Map<string, OrderPackageDoc>();
+  private readonly txWrittenShips = new Map<string, ShipmentDoc>();
+  private readonly txDeletedPkgs = new Set<string>();
+  private readonly txDeletedShips = new Set<string>();
   constructor(db: CloudDatabaseLike, inTransaction = false, sdkFlavor: CloudSdkFlavor = "wx") {
     this.db = db; this.isTransaction = inTransaction; this.sdkFlavor = sdkFlavor;
+  }
+  private trackTxWrite(col: CollectionName, id: string, doc: Record<string, unknown>): void {
+    if (!this.isTransaction) return;
+    if (col === COLLECTIONS.ORDER_PACKAGES) {
+      this.txDeletedPkgs.delete(id);
+      this.txTouchedPkgIds.add(id);
+      this.txWrittenPkgs.set(id, { ...doc, _id: id } as unknown as OrderPackageDoc);
+    } else if (col === COLLECTIONS.SHIPMENTS) {
+      const ship = { ...doc, _id: id } as unknown as ShipmentDoc;
+      const pid = ship.packageId || (id.startsWith("ship_") ? id.slice(5) : "");
+      if (pid) {
+        this.txDeletedShips.delete(pid);
+        this.txTouchedPkgIds.add(pid);
+        this.txWrittenShips.set(pid, ship);
+      }
+    }
+  }
+  private trackTxRemove(col: CollectionName, id: string): void {
+    if (!this.isTransaction) return;
+    if (col === COLLECTIONS.ORDER_PACKAGES) {
+      this.txWrittenPkgs.delete(id);
+      this.txDeletedPkgs.add(id);
+      this.txTouchedPkgIds.add(id);
+    } else if (col === COLLECTIONS.SHIPMENTS) {
+      const pid = id.startsWith("ship_") ? id.slice(5) : "";
+      if (pid) {
+        this.txWrittenShips.delete(pid);
+        this.txDeletedShips.add(pid);
+        this.txTouchedPkgIds.add(pid);
+      }
+    }
+  }
+  private async verifyTxProductInvariants(): Promise<void> {
+    if (!this.isTransaction || this.txTouchedPkgIds.size === 0) return;
+    for (const pkgId of this.txTouchedPkgIds) {
+      const pkg = this.txDeletedPkgs.has(pkgId) ? null : (this.txWrittenPkgs.get(pkgId) ?? await this.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId));
+      if (!pkg) continue;
+      const ship = this.txDeletedShips.has(pkgId) ? null : (this.txWrittenShips.get(pkgId) ?? await this.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgId)));
+      assertPackageShipmentInvariant(pkg, ship);
+    }
   }
   private serializeIfTx<T>(op: () => Promise<T>): Promise<T> {
     if (!this.isTransaction) return op();
@@ -190,13 +236,20 @@ export class WxCloudDbAdapter implements DbAdapter {
   async insert<T extends BaseDoc>(col: CollectionName, doc: T): Promise<{ inserted: boolean }> {
     assertSafeDocId(col, doc._id);
     return this.serializeIfTx(async () => {
-      try { await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>); return { inserted: true }; }
+      try {
+        await this.writeDoc(this.db, col, doc as unknown as Record<string, unknown>);
+        this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
+        return { inserted: true };
+      }
       catch (err: unknown) { if (isDuplicateKeyError(err)) return { inserted: false }; throw err; }
     });
   }
   async put<T extends BaseDoc>(col: CollectionName, doc: T): Promise<void> {
     assertSafeDocId(col, doc._id);
-    return this.serializeIfTx(async () => { await this.writeDoc(this.db, col, stripId(doc), doc._id); });
+    return this.serializeIfTx(async () => {
+      await this.writeDoc(this.db, col, stripId(doc), doc._id);
+      this.trackTxWrite(col, doc._id, doc as unknown as Record<string, unknown>);
+    });
   }
   async atomicUpdate<T extends BaseDoc>(col: CollectionName, id: string, guard: (c: T) => boolean, mutate: (c: T) => T): Promise<{ updated: boolean; doc: T | null }> {
     assertSafeDocId(col, id);
@@ -207,7 +260,25 @@ export class WxCloudDbAdapter implements DbAdapter {
       if (!guard(current)) return { updated: false, doc: current };
       const next = mutate(structuredClone(current));
       if (next._id !== id) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `Cannot mutate _id on ${col}/${id}`);
+      if (!this.isTransaction) {
+        if (col === COLLECTIONS.ORDER_PACKAGES) {
+          let ship: ShipmentDoc | null = null;
+          try { ship = extractSingleDoc<ShipmentDoc>(await txDb.collection(COLLECTIONS.SHIPMENTS).doc(shipmentId(id)).get(), shipmentId(id)); }
+          catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
+          assertPackageShipmentInvariant(next as unknown as OrderPackageDoc, ship);
+        } else if (col === COLLECTIONS.SHIPMENTS) {
+          const nextShip = next as unknown as ShipmentDoc;
+          const pid = nextShip.packageId || (id.startsWith("ship_") ? id.slice(5) : "");
+          if (pid) {
+            let pkg: OrderPackageDoc | null = null;
+            try { pkg = extractSingleDoc<OrderPackageDoc>(await txDb.collection(COLLECTIONS.ORDER_PACKAGES).doc(pid).get(), pid); }
+            catch (err: unknown) { if (!isDocNotFoundError(err)) throw err; }
+            if (pkg) assertPackageShipmentInvariant(pkg, nextShip);
+          }
+        }
+      }
       await this.writeDoc(txDb, col, stripId(next), id);
+      if (this.isTransaction) this.trackTxWrite(col, id, next as unknown as Record<string, unknown>);
       return { updated: true, doc: next };
     };
     return this.isTransaction ? this.serializeIfTx(() => exec(this.db)) : this.runTransactionWithRetry(exec);
@@ -215,11 +286,22 @@ export class WxCloudDbAdapter implements DbAdapter {
   async remove(col: CollectionName, id: string): Promise<boolean> {
     assertSafeDocId(col, id);
     return this.serializeIfTx(async () => {
-      try { const res = await this.db.collection(col).doc(id).remove(); return (typeof res?.deleted === "number" ? res.deleted : (res?.stats?.removed ?? 0)) > 0; }
+      try {
+        const res = await this.db.collection(col).doc(id).remove();
+        const removed = (typeof res?.deleted === "number" ? res.deleted : (res?.stats?.removed ?? 0)) > 0;
+        if (removed) this.trackTxRemove(col, id);
+        return removed;
+      }
       catch (err: unknown) { if (isDocNotFoundError(err)) return false; throw err; }
     });
   }
   async transaction<T>(fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
-    return this.isTransaction ? fn(this) : this.runTransactionWithRetry((tx) => fn(new WxCloudDbAdapter(tx, true, this.sdkFlavor)));
+    if (this.isTransaction) return fn(this);
+    return this.runTransactionWithRetry(async (tx) => {
+      const adapter = new WxCloudDbAdapter(tx, true, this.sdkFlavor);
+      const res = await fn(adapter);
+      await adapter.verifyTxProductInvariants();
+      return res;
+    });
   }
 }

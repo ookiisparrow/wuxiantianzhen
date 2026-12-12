@@ -21,17 +21,27 @@ export class MinimalWsHub {
   constructor(opts?: { onMessage?: (msg: string, socket: Duplex) => void }) { this.onMessage = opts?.onMessage; }
   get clientCount(): number { return this.clients.size; }
 
-  handleUpgrade(req: http.IncomingMessage, socket: Duplex, initialPayload?: string): boolean {
+  handleUpgrade(req: http.IncomingMessage, socket: Duplex, initialPayload?: string, head?: Buffer): boolean {
+    const cleanup = () => { this.clients.delete(socket); };
+    socket.on("error", cleanup);
+    socket.on("close", cleanup);
     const key = req.headers["sec-websocket-key"];
     if (typeof key !== "string" || !key.trim()) { socket.destroy(); return false; }
     const accept = crypto.createHash("sha1").update(key.trim() + WS_GUID).digest("base64");
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    try {
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    } catch {
+      cleanup();
+      try { socket.destroy(); } catch {}
+      return false;
+    }
     this.clients.add(socket);
     if (initialPayload) try { socket.write(encodeFrame(0x01, Buffer.from(initialPayload, "utf8"))); } catch {}
 
     let recvBuf = Buffer.alloc(0);
     const abortOversized = () => { recvBuf = Buffer.alloc(0); this.clients.delete(socket); socket.destroy(); };
-    socket.on("data", (chunk: Buffer) => {
+    const processChunk = (chunk: Buffer) => {
+      if (!chunk || chunk.length === 0) return;
       if (recvBuf.length + chunk.length > MAX_WS_BUFFER_BYTES) return abortOversized();
       recvBuf = Buffer.concat([recvBuf, chunk]);
       while (recvBuf.length >= 2) {
@@ -55,10 +65,9 @@ export class MinimalWsHub {
         if (opcode === 0x09) try { socket.write(encodeFrame(0x0a, rawPayload.subarray(0, Math.min(rawPayload.length, 125)))); } catch {}
         else if (opcode === 0x01 && this.onMessage) this.onMessage(rawPayload.toString("utf8"), socket);
       }
-    });
-    const cleanup = () => { this.clients.delete(socket); };
-    socket.on("close", cleanup);
-    socket.on("error", cleanup);
+    };
+    socket.on("data", processChunk);
+    if (head && head.length > 0) processChunk(head);
     return true;
   }
 
@@ -70,5 +79,5 @@ export class MinimalWsHub {
       try { client.write(frame); } catch { this.clients.delete(client); }
     }
   }
-  closeAll(): void { for (const c of this.clients) try { c.end(); } catch {} this.clients.clear(); }
+  closeAll(): void { for (const c of this.clients) try { c.destroy(); } catch {} this.clients.clear(); }
 }

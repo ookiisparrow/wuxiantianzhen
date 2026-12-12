@@ -40,7 +40,7 @@ export interface RiskIncidentRecord extends RiskIncidentSummary {
   recentLogs: Array<{ ts: number; level: string; text: string }>; configSnapshot: Record<string, unknown>;
 }
 export interface TransientRiskContext {
-  kind: "captcha" | "auth_expired"; triggerSource?: string; triggerPath?: string;
+  kind: "captcha" | "auth_expired"; reason?: string; triggerSource?: string; triggerPath?: string;
   pageUrl?: string; verifyType?: string; screenshotPath?: string; ts: number;
 }
 
@@ -96,6 +96,17 @@ export interface LiveDoudianWriteTarget {
   readonly weaverNos?: readonly string[];
 }
 
+function isValidHttpsUrl(rawUrl: string): boolean {
+  const clean = String(rawUrl ?? "").trim();
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === "https:" && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function resolveEffectiveWriteStage(input: {
   cloudEndpointUrl: string;
   sourceCloudEndpointUrl?: string;
@@ -104,10 +115,13 @@ export function resolveEffectiveWriteStage(input: {
 }): EnvStage {
   const cloudUrl = String(input.cloudEndpointUrl ?? "").trim();
   const sourceUrl = String(input.sourceCloudEndpointUrl ?? "").trim();
+  const cloudUrlStage = inferEnvStageFromUrl(cloudUrl);
+  const sourceUrlStage = sourceUrl ? inferEnvStageFromUrl(sourceUrl) : undefined;
   if (
-    (!cloudUrl && !input.envStage) ||
+    !isValidHttpsUrl(cloudUrl) ||
+    cloudUrlStage === "local" ||
     isLoopbackHttpUrl(cloudUrl) ||
-    (Boolean(sourceUrl) && isLoopbackHttpUrl(sourceUrl)) ||
+    (Boolean(sourceUrl) && (!isValidHttpsUrl(sourceUrl) || sourceUrlStage === "local" || isLoopbackHttpUrl(sourceUrl))) ||
     input.envStage === "local" ||
     input.sourceEnvStage === "local"
   ) {
@@ -116,8 +130,8 @@ export function resolveEffectiveWriteStage(input: {
   if (
     input.envStage === "staging" ||
     input.sourceEnvStage === "staging" ||
-    (!input.envStage && Boolean(cloudUrl) && inferEnvStageFromUrl(cloudUrl) === "staging") ||
-    (Boolean(sourceUrl) && !input.sourceEnvStage && inferEnvStageFromUrl(sourceUrl) === "staging")
+    cloudUrlStage === "staging" ||
+    sourceUrlStage === "staging"
   ) {
     return "staging";
   }
@@ -472,6 +486,7 @@ export class RiskForensicsStore {
     const cleanPage = ctx.pageUrl ? sanitizeDoudianUrlPath(ctx.pageUrl) : undefined;
     this.lastRiskContext = {
       kind: ctx.kind,
+      ...(ctx.reason ? { reason: redactSensitiveText(ctx.reason).slice(0, 300) } : {}),
       ...(ctx.triggerSource ? { triggerSource: ctx.triggerSource } : {}),
       ...(cleanPath ? { triggerPath: cleanPath } : {}),
       ...(cleanPage ? { pageUrl: cleanPage } : {}),

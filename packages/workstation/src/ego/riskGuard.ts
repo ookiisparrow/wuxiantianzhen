@@ -41,16 +41,31 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
     const codeStr = rawCode === undefined || rawCode === null ? "" : String(rawCode).trim();
     if (codeStr && (AUTH_CODE_SET.has(codeStr) || AUTH_CODE_RE.test(codeStr))) return { kind: "auth_expired", reason: "biz_code_" + codeStr };
     if (codeStr === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
+    if (codeStr === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
     const rawVt = String(data?.verify_type ?? body.verify_type ?? "").trim();
     if (rawVt && rawVt !== "0") return { kind: "captcha", reason: "verify_type_" + rawVt, verifyType: rawVt };
-    if (body.verify_data || data?.verify_data) {
-      const vd = data?.verify_data && typeof data.verify_data === "object" ? data.verify_data : (body.verify_data && typeof body.verify_data === "object" ? body.verify_data : null);
+    const isNonEmptyVerifyPayload = (v) => {
+      if (!v) return false;
+      if (typeof v === "string") {
+        const s = v.trim();
+        if (!s || s === "0" || s === "false" || s === "null" || s === "{}" || s === "[]") return false;
+        return true;
+      }
+      if (typeof v === "boolean") return v === true;
+      if (typeof v === "number") return Number.isFinite(v) && v !== 0;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === "object") return Object.keys(v).length > 0;
+      return false;
+    };
+    const rawVerifyData = isNonEmptyVerifyPayload(data?.verify_data) ? data.verify_data : (isNonEmptyVerifyPayload(body.verify_data) ? body.verify_data : null);
+    if (rawVerifyData) {
+      const vd = rawVerifyData && typeof rawVerifyData === "object" ? rawVerifyData : null;
       return { kind: "captcha", reason: "verify_data", verifyType: String(vd?.subtype ?? vd?.type ?? "verify_data").trim() || "verify_data" };
     }
-    if (body.verify_center || data?.verify_center) return { kind: "captcha", reason: "verify_center", verifyType: "verify_center" };
+    if (isNonEmptyVerifyPayload(body.verify_center) || isNonEmptyVerifyPayload(data?.verify_center)) return { kind: "captcha", reason: "verify_center", verifyType: "verify_center" };
     if (body.need_verify === true || data?.need_verify === true) return { kind: "captcha", reason: "need_verify", verifyType: "verify_center" };
     const decision = String(data?.decision ?? body.decision ?? "").trim();
-    if (decision && decision.toUpperCase() !== "PASS") return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
+    if (decision && /(?:VERIFY|BLOCK|CAPTCHA|CHALLENGE|DENY|FORBID|SLIDE|SMS)/i.test(decision)) return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
   }
   return { kind: "ok" };
 }
@@ -77,7 +92,7 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
   const cleanArr = (arr?: readonly number[]) => (Array.isArray(arr) ? arr.filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0) : []);
 
   return `
-const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter']";
+const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']";
 const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
 const WXTZ_RATE_CFG = {
   maxPer10s: ${maxPer10s},
@@ -162,9 +177,20 @@ function getWxtzRateLimiterState() {
   }
   return window.__wxtzRateLimiter;
 }
+function peekWxtzRateWaitMs(rawUrl) {
+  if (isVerifyCenterActive()) return { abortedByCaptcha: true, waitMs: 0 };
+  const st = getWxtzRateLimiterState(), isHeavy = isHeavyGoodsPathInPage(rawUrl), now = Date.now();
+  const win10 = 10000 + WXTZ_RATE_GUARD_MS, win60 = 60000 + WXTZ_RATE_GUARD_MS;
+  st.timestamps = st.timestamps.filter((t) => t >= now - win60 && t <= now);
+  st.heavyTimestamps = st.heavyTimestamps.filter((t) => t >= now - win60 && t <= now);
+  const checks = [[st.timestamps.filter((t) => t >= now - win10), win10, WXTZ_RATE_CFG.maxPer10s], [st.timestamps, win60, WXTZ_RATE_CFG.maxPer60s]];
+  if (isHeavy) checks.push([st.heavyTimestamps, win60, WXTZ_RATE_CFG.maxHeavyGoodsPer60s]);
+  let waitMs = 0;
+  for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now + 1));
+  return { abortedByCaptcha: false, waitMs };
+}
 async function acquireInPageRateSlot(rawUrl) {
   const st = getWxtzRateLimiterState(), isHeavy = isHeavyGoodsPathInPage(rawUrl);
-  const win10 = 10000 + WXTZ_RATE_GUARD_MS, win60 = 60000 + WXTZ_RATE_GUARD_MS;
   const recordSlot = (now) => {
     st.timestamps.push(now); _wxtzCallRateDelta.timestamps.push(now);
     if (isHeavy) { st.heavyTimestamps.push(now); _wxtzCallRateDelta.heavyTimestamps.push(now); }
@@ -173,16 +199,10 @@ async function acquireInPageRateSlot(rawUrl) {
     return { abortedByCaptcha: false };
   };
   for (let guard = 0; guard < 1200; guard++) {
-    if (isVerifyCenterActive()) return { abortedByCaptcha: true };
-    const now = Date.now();
-    st.timestamps = st.timestamps.filter((t) => t >= now - win60 && t <= now);
-    st.heavyTimestamps = st.heavyTimestamps.filter((t) => t >= now - win60 && t <= now);
-    const checks = [[st.timestamps.filter((t) => t >= now - win10), win10, WXTZ_RATE_CFG.maxPer10s], [st.timestamps, win60, WXTZ_RATE_CFG.maxPer60s]];
-    if (isHeavy) checks.push([st.heavyTimestamps, win60, WXTZ_RATE_CFG.maxHeavyGoodsPer60s]);
-    let waitMs = 0;
-    for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now + 1));
-    if (waitMs <= 0) return recordSlot(now);
-    await new Promise((r) => setTimeout(r, Math.min(waitMs, 250)));
+    const peek = peekWxtzRateWaitMs(rawUrl);
+    if (peek.abortedByCaptcha) return { abortedByCaptcha: true };
+    if (peek.waitMs <= 0) return recordSlot(Date.now());
+    await new Promise((r) => setTimeout(r, Math.min(peek.waitMs, 250)));
   }
   return recordSlot(Date.now());
 }

@@ -122,7 +122,14 @@ export const mkOrder = (id: string, o: Partial<OrderDoc> = {}): OrderDoc => ({ _
 export const mkPkg = (id: string, o: Partial<OrderPackageDoc> = {}): OrderPackageDoc => ({ _id: id, channel: "mp_wechat", poolTarget: "mp", orderIds: [`ord_${id}`], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [mkSnap()], totalMin: 90, status: "making", isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, version: 1, updatedAt: T0, ...o });
 export const mkOffer = (id: string, packageId: string, weaverId: string, o: Partial<DispatchOfferDoc> = {}): DispatchOfferDoc => ({ _id: id, packageId, attemptNo: 1, weaverId, matchTier: "same_province", status: "pending", offeredAt: T0, expireAt: T0 + HOUR_MS, yarnAvailabilityConfirmed: true, version: 1, ...o });
 export const mkReview = (id: string, o: Partial<PhotoReviewDoc> = {}): PhotoReviewDoc => ({ _id: id, scene: "shipment_qc", targetId: `pkg_${id}`, weaverId: "usr_w_1", photoFileIds: ["f1", "f2"], imageHashes: [], duplicateFlag: false, isCalibrationSample: false, requiredVotes: 1, slaDeadlineAt: T0 + 2 * HOUR_MS, voteCount: 0, status: "pending", version: 1, createdAt: T0, ...o });
-export const mkShipment = (pkgId: string, o: Partial<ShipmentDoc> = {}): ShipmentDoc => ({ _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status: "pickup_scheduled", version: 1, updatedAt: T0, ...o });
+export const mkShipment = (pkgId: string, o: Partial<ShipmentDoc> = {}): ShipmentDoc => {
+  const status = o.status ?? "pickup_scheduled";
+  return {
+    _id: shipmentId(pkgId), packageId: pkgId, fulfillMode: "kuaidi100_pickup", pickupRetryCount: 0, status,
+    ...((status === "in_transit" || status === "signed") && !("pickedUpAt" in o) ? { pickedUpAt: T0 } : {}),
+    version: 1, updatedAt: T0, ...o,
+  };
+};
 export const mkPayment = (orderId: string, o: Partial<PaymentDoc> = {}): PaymentDoc => ({ _id: paymentId(orderId), orderId, buyerUserId: "usr_buyer_1", mchId: "MCH_01", outTradeNo: `WXTZ_${orderId}`, amountFen: asFen(5800), status: "init", ...o });
 export const mkRefund = (id: string, orderId: string, packageId: string, o: Partial<RefundDoc> = {}): RefundDoc => ({ _id: id, orderId, packageId, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5800), weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "买家取消", version: 1, createdAt: T0, ...o });
 export const mkSticker = (code: string, weaverId: string, o: Partial<BagStickerDoc> = {}): BagStickerDoc => ({ _id: bagStickerId(code), code, weaverId, batchId: "B1", status: "unused", version: 1, ...o });

@@ -1,14 +1,50 @@
-import type { FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
+import type { ExpectedSenderAddress, FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
+import { normalizeProvinceBase } from "../regions.ts";
+import {
+  AFTERSALE_CLOSED_SUCCESS_RE,
+  AFTERSALE_COUNTDOWN_PAREN_RE,
+  AFTERSALE_DONE_CELL_RE,
+  AFTERSALE_EXPLICIT_ACTIVE_CELL_RE,
+  AFTERSALE_FALLBACK_ACTIVE_CELL_RE,
+  AFTERSALE_INTERVENTION_RE,
+  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,
+  classifyAftersaleStatusText,
+  classifyDoudianAftersaleStage,
+  extractDoudianOrderTags,
+  isCorruptedExcelOrderId,
+  matchKnownCarrierCode,
+  normalizeCarrierCode,
+  normalizeCarrierCodeForCsv,
+  normalizeCarrierCodeRaw,
+  normalizeCstBillTimeText,
+  type AftersaleStatusClassification,
+  type DoudianAftersaleClassification,
+} from "./rulesCore.ts";
+
+export {
+  AFTERSALE_CLOSED_SUCCESS_RE,
+  AFTERSALE_COUNTDOWN_PAREN_RE,
+  AFTERSALE_DONE_CELL_RE,
+  AFTERSALE_EXPLICIT_ACTIVE_CELL_RE,
+  AFTERSALE_FALLBACK_ACTIVE_CELL_RE,
+  AFTERSALE_INTERVENTION_RE,
+  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,
+  classifyAftersaleStatusText,
+  classifyDoudianAftersaleStage,
+  extractDoudianOrderTags,
+  isCorruptedExcelOrderId,
+  matchKnownCarrierCode,
+  normalizeCarrierCode,
+  normalizeCstBillTimeText,
+  normalizeCarrierCodeForCsv,
+  normalizeCarrierCodeRaw,
+  type AftersaleStatusClassification,
+  type DoudianAftersaleClassification,
+};
 
 const SHORT_CODE_RE = /(?<![A-Z0-9])([A-Z]{2}\d{5}|WV-[A-Z0-9]{2,4}-\d{3,4})(?![A-Z0-9])/i;
 const REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 export const AUTH_REDIRECT_ALERT_RE = /登录抖店|扫码登录|登录已过期|登录失效|请先登录|跳转登录|\/login/i;
-const CARRIER_ALIASES: ReadonlyArray<readonly [string, readonly string[]]> = [
-  ["zhongtong", ["中通", "zto", "zhongtong"]], ["yunda", ["韵达", "yd", "yunda"]],
-  ["yuantong", ["圆通", "yto", "yuantong"]], ["shentong", ["申通", "sto", "shentong"]],
-  ["jtexpress", ["极兔", "jt", "j&t", "jtexpress"]], ["jd", ["京东", "jd"]],
-  ["shunfeng", ["顺丰", "sf", "shunfeng"]], ["ems", ["邮政", "ems"]],
-];
 const ANOMALY_KEYWORDS: readonly string[] = [
   "即将揽收超时", "即将发运超时", "揽收超时", "发运超时", "揽收失败", "滞留", "派送异常", "物流异常", "虚假发货",
 ];
@@ -16,40 +52,13 @@ const AUTONOMOUS_REGION_SUFFIX: Record<string, string> = {
   北京: "北京市", 天津: "天津市", 上海: "上海市", 重庆: "重庆市",
   内蒙古: "内蒙古自治区", 广西: "广西壮族自治区", 西藏: "西藏自治区", 宁夏: "宁夏回族自治区", 新疆: "新疆维吾尔自治区",
 };
-const ORDER_ROW_RISK_TAG_RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/已改地址|修改地址/, "已改地址"], [/双地址/, "双地址"], [/地址不详/, "地址不详"],
-  [/推迟发货/, "推迟发货"], [/预约发货/, "预约发货"], [/催发货/, "催发货"],
-  [/明日达/, "明日达"], [/优先发货/, "优先发货"], [/超时未发货/, "超时未发货"],
-  [/风控审核|平台拦截|拦截中|延迟发货审核/, "平台风控/拦截"],
-];
 const CANCELLED_SHIPPED_WAYBILL_RE = /商家取消|已取消|已取消寄件|取消寄件成功|运单已作废|已作废|已关闭|退款成功/;
-export const AFTERSALE_INTERVENTION_RE = /(待平台处理|待平台介入|平台介入中|客服介入中|仲裁中)/;
-export const AFTERSALE_COUNTDOWN_PAREN_RE = /[（(][^（）()]{0,48}(?:自动关闭|超时|剩余|天后|小时后|分钟后|秒后)[^（）()]{0,48}[）)]/g;
-export const AFTERSALE_CLOSED_SUCCESS_RE = /(?:撤销|撤回|取消申请|关闭|拒绝|驳回)\s*(?:成功|完成)/;
-export const AFTERSALE_DONE_CELL_RE = /(?:退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成|成功|完成)/;
-export const AFTERSALE_EXPLICIT_ACTIVE_CELL_RE =
-  /(?:待商家|等待商家|待平台|待买家|等待买家|待审核|待处理|待退货|待收货|待修改|修改申请|退款中|退货中|处理中|售后中|换货中|补发中|退款申请中|退货申请中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
-export const AFTERSALE_FALLBACK_ACTIVE_CELL_RE = /申请|退货/;
-const AFTERSALE_CLOSED_STAGE_RE = /关闭|撤销|撤回|取消|驳回|审核不通过|平台(?:已)?拒绝/;
-const AFTERSALE_CONFIRMED_REFUNDING_RE = /(?:待平台|平台介入|客服介入|仲裁|待买家退货|等待买家退货|待买家寄回|待商家收货|等待商家收货|待退货|待收货|退货中|已同意)/;
-const AFTERSALE_PENDING_REVIEW_STAGE_RE = /(?:待商家|等待商家|待审核|待处理|待修改|待买家修改|等待买家修改|修改申请|申请|商家(?:已)?拒绝)/;
-const AFTERSALE_CLOSED_CELL_RE = /关闭|撤销|取消|拒绝|驳回|审核不通过/;
-const AFTERSALE_DONE_ROW_RE = /(退款成功|售后完成|已退款|退货退款成功|仅退款成功|退货成功|售后成功|退款完成)/;
-const AFTERSALE_CLOSED_ROW_RE =
-  /(售后关闭|退款关闭|维权关闭|换货关闭|售后已关闭|退款已关闭|已关闭|买家已撤销|买家撤销|用户撤销|售后已撤销|售后撤销|申请已撤销|已撤销|售后取消|退款取消|售后已取消|已取消申请|商家已拒绝|商家拒绝|已拒绝|审核不通过|售后驳回|已驳回)/;
-const AFTERSALE_ACTIVE_ROW_RE =
-  /(待商家处理|待商家审核|待商家收货|待商家同意|等待商家处理|等待商家收货|退款中|售后处理中|售后中|待买家退货|待买家寄回|待买家修改|等待买家退货|退货中|待退货|待收货|退款申请中|退货申请中|换货中|补发中|补寄|维修|上门取件|待取件|协商|待仲裁|仲裁|拦截中|退款失败)/;
 const fmtYuan = (fen: number): string => (fen / 100).toFixed(2);
 const pad2 = (v: string | number): string => String(v).padStart(2, "0");
 
 export function normalizeProvinceName(rawProvinceBase: string): string {
   const base = rawProvinceBase.trim();
   return base ? (AUTONOMOUS_REGION_SUFFIX[base] ?? `${base}省`) : "";
-}
-
-export function extractDoudianOrderTags(rowText: string): string[] {
-  const text = String(rowText ?? "");
-  return [...new Set(ORDER_ROW_RISK_TAG_RULES.filter(([re]) => re.test(text)).map(([, label]) => label))];
 }
 
 export interface MergeableLogisticsRow {
@@ -93,66 +102,6 @@ export function extractActiveParcelAnomalies(rawAnomalyCell: string, fullText = 
   return [...detected];
 }
 
-export type AftersaleStatusClassification =
-  | { status: "refunded" | "refunding" | "closed" | "unknown"; rawStatusText: string };
-
-export function classifyAftersaleStatusText(rawText: string, opts?: { isFullRowText?: boolean }): AftersaleStatusClassification {
-  const clean = String(rawText ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return { status: "unknown", rawStatusText: "" };
-  const withoutCountdown = clean.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
-  const scan = opts?.isFullRowText ? withoutCountdown.replace(/(?:原因|理由)[：:\s]*[^|，,\n]{1,40}/g, " ") : withoutCountdown;
-  const intervention = AFTERSALE_INTERVENTION_RE.exec(scan)?.[1];
-  if (intervention) return { status: "refunding", rawStatusText: intervention };
-
-  if (!opts?.isFullRowText) {
-    const label = scan.slice(0, 32);
-    if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) return { status: "refunded", rawStatusText: label };
-    if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) return { status: "refunding", rawStatusText: label };
-    if (AFTERSALE_CLOSED_CELL_RE.test(scan)) return { status: "closed", rawStatusText: label };
-    if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) return { status: "refunding", rawStatusText: label };
-    return { status: "unknown", rawStatusText: label };
-  }
-
-  const done = !AFTERSALE_CLOSED_SUCCESS_RE.test(scan) ? AFTERSALE_DONE_ROW_RE.exec(scan)?.[1] : undefined;
-  if (done) return { status: "refunded", rawStatusText: done };
-  const active = AFTERSALE_ACTIVE_ROW_RE.exec(scan)?.[1];
-  if (active) return { status: "refunding", rawStatusText: active };
-  const closed = AFTERSALE_CLOSED_ROW_RE.exec(scan)?.[1];
-  if (closed) return { status: "closed", rawStatusText: closed };
-  return { status: "unknown", rawStatusText: scan.slice(0, 32) };
-}
-
-export type DoudianAftersaleClassification =
-  | { kind: "active"; refundStatus: "refunding" | "refunded"; stage: "pending_review" | "confirmed" }
-  | { kind: "closed" }
-  | { kind: "unknown" };
-
-export function classifyDoudianAftersaleStage(statusCode?: number, text?: string): DoudianAftersaleClassification {
-  const src = String(text ?? "").replace(/\s+/g, " ").trim();
-  const scan = src.replace(AFTERSALE_COUNTDOWN_PAREN_RE, " ").replace(/\s+/g, " ").trim();
-  if (typeof statusCode === "number" && Number.isInteger(statusCode)) {
-    if (statusCode === 14 || statusCode === 28) return { kind: "closed" };
-    if (statusCode === 12 || statusCode === 39) return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
-    if (statusCode === 27 || statusCode === 29) return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
-    if (statusCode === 7 || statusCode === 11) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
-    if (statusCode === 6) {
-      const confirmed = Boolean(scan && (AFTERSALE_INTERVENTION_RE.test(scan) || AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)));
-      return { kind: "active", refundStatus: "refunding", stage: confirmed ? "confirmed" : "pending_review" };
-    }
-  }
-  if (!scan) return { kind: "unknown" };
-  const stageOf = (): "pending_review" | "confirmed" =>
-    AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan) ? "confirmed" : AFTERSALE_PENDING_REVIEW_STAGE_RE.test(scan) ? "pending_review" : "confirmed";
-  if (AFTERSALE_INTERVENTION_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
-  if (!AFTERSALE_CLOSED_SUCCESS_RE.test(scan) && AFTERSALE_DONE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunded", stage: "confirmed" };
-  if (AFTERSALE_CONFIRMED_REFUNDING_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "confirmed" };
-  if (AFTERSALE_EXPLICIT_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
-  if (AFTERSALE_CLOSED_STAGE_RE.test(scan)) return { kind: "closed" };
-  if (/拒绝/.test(scan)) return { kind: "active", refundStatus: "refunding", stage: "pending_review" };
-  if (AFTERSALE_FALLBACK_ACTIVE_CELL_RE.test(scan)) return { kind: "active", refundStatus: "refunding", stage: stageOf() };
-  return { kind: "unknown" };
-}
-
 export const extractWeaverShortCode = (text: string): string | undefined =>
   text ? SHORT_CODE_RE.exec(text.toUpperCase())?.[1] : undefined;
 
@@ -182,25 +131,6 @@ export function extractAllSkuCodesFromOrderRowText(text: string): string[] {
 
 export const extractSkuCodeFromOrderRowText = (text: string): string => extractAllSkuCodesFromOrderRowText(text)[0] ?? "";
 
-export function isCorruptedExcelOrderId(rawId: string): boolean {
-  const s = String(rawId ?? "").trim();
-  return !s || /\de[+-]?\d+$/i.test(s) || /e\+/i.test(s) || /^\d{14,15}0{4,}$/.test(s);
-}
-
-export function normalizeCarrierCodeRaw(raw: string | undefined, preserveUnknownCase = false): string | undefined {
-  const trimmed = String(raw ?? "").trim();
-  if (!trimmed) return undefined;
-  const clean = trimmed.toLowerCase();
-  for (const [code, aliases] of CARRIER_ALIASES) {
-    if (aliases.some((a) => (/^[a-z0-9&]+$/i.test(a) ? new RegExp(`(?<![a-z0-9])${a.replace(REGEX_META_RE, "\\$&")}(?![a-z0-9])`, "i").test(clean) : clean.includes(a)))) {
-      return code;
-    }
-  }
-  return preserveUnknownCase ? trimmed : clean;
-}
-
-export const normalizeCarrierCode = (raw: string | undefined): string | undefined => normalizeCarrierCodeRaw(raw, false);
-
 export function parseYuanTextToFen(raw: string | undefined): number | null {
   const m = /^([+-]?\d+)(?:\.(\d{1,2}))?$/.exec(String(raw ?? "").replace(/[¥￥,\s元]/g, "").trim());
   if (!m) return null;
@@ -223,8 +153,9 @@ export function parseCstDateTimeMs(raw: string | undefined): number | undefined 
 export function evaluateFourDispatchGates(input: {
   targetOrderIds: readonly string[]; selectedOrderIds: readonly string[]; weaverNo: string;
   matchedAddressOptions: readonly string[]; selectedAddressText?: string; duplicateAddressDetected?: boolean;
-  verifiedUniqueCount?: number; selectedCarrierText: string; primaryCarrier: string; fallbackCarrier: string;
-  blockedCarriers?: readonly string[]; excludedCarriers?: readonly string[]; preferJdUrgentRelay?: boolean;
+  verifiedUniqueCount?: number; expectedSenderAddress?: ExpectedSenderAddress;
+  selectedCarrierText: string; primaryCarrier: string; fallbackCarrier: string;
+  blockedCarriers?: readonly string[]; excludedCarriers?: readonly string[]; unavailableCarriers?: readonly string[]; preferJdUrgentRelay?: boolean;
   estimatedFreightFen: number | null; perPackageFreightFen?: readonly number[]; maxFreightFen: number;
   blockingAlerts: readonly string[]; knownRefundedOrderIds?: readonly string[]; rowRefundedOrderIds?: readonly string[];
   parentOrderIdByTarget?: Record<string, string>;
@@ -242,18 +173,41 @@ export function evaluateFourDispatchGates(input: {
   const dup = Boolean(input.duplicateAddressDetected) || options.length > 1;
   const uniqueOk = !dup && ((options.length === 1 && matchesWeaverAddressOption(options[0]!, cleanNo)) || (options.length === 0 && input.verifiedUniqueCount === 1));
   const addrMatch = cleanNo.length > 0 && matchesWeaverAddressOption(selectedAddr, cleanNo);
-  const gate2 = uniqueOk && addrMatch;
+  let senderAddrMismatch = "";
+  if (uniqueOk && addrMatch && input.expectedSenderAddress) {
+    const checkText = [selectedAddr, options[0] ?? ""].filter(Boolean).join(" ").replace(/\s+/g, "");
+    const expProv = normalizeProvinceBase(input.expectedSenderAddress.province ?? "");
+    const expCity = String(input.expectedSenderAddress.city ?? "").trim().replace(/(?:市|地区|自治州|盟)$/, "");
+    const expPhoneLast4 = String(input.expectedSenderAddress.contactPhoneLast4 ?? "").trim();
+    const hasRegionCue = /省|市|区|县|路|街|道|镇|村|号/.test(checkText);
+    if (hasRegionCue && expProv && !checkText.includes(expProv)) {
+      senderAddrMismatch = `抖店发件地址省份与云端最新地址（${input.expectedSenderAddress.province}${input.expectedSenderAddress.city}）不一致`;
+    } else if (hasRegionCue && expCity && expCity.length >= 2 && expCity !== "市辖区" && !checkText.includes(expCity)) {
+      senderAddrMismatch = `抖店发件地址城市与云端最新地址（${input.expectedSenderAddress.province}${input.expectedSenderAddress.city}）不一致`;
+    } else if (expPhoneLast4 && /^\d{4}$/.test(expPhoneLast4)) {
+      const phoneMatch = /(?:1[3-9]\d(?:\*{4}|\d{4})(\d{4}))/.exec(checkText);
+      if (phoneMatch && phoneMatch[1] && phoneMatch[1] !== expPhoneLast4) {
+        senderAddrMismatch = `抖店发件地址手机号尾号（${phoneMatch[1]}）与云端最新尾号（${expPhoneLast4}）不一致`;
+      }
+    }
+  }
+  const gate2 = uniqueOk && addrMatch && !senderAddrMismatch;
 
   const forbidden = new Set([...(input.blockedCarriers ?? []), ...(input.excludedCarriers ?? [])].map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c)));
+  const unavailable = new Set((input.unavailableCarriers ?? []).map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c)));
   const baseAllowed = [input.primaryCarrier, input.fallbackCarrier, ...(input.preferJdUrgentRelay ? ["jd"] : [])]
-    .map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c) && !forbidden.has(c!));
-  const allowedCarriers = baseAllowed.length > 0 ? baseAllowed : ["yunda", "zhongtong", "jtexpress", "yuantong", "shentong", "jd"].filter((c) => !forbidden.has(c));
+    .map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c) && !forbidden.has(c!) && !unavailable.has(c!));
+  const allowedCarriers = baseAllowed.length > 0 ? baseAllowed : DOUDIAN_FALLBACK_CARRIER_ALLOWLIST.filter((c) => !forbidden.has(c) && !unavailable.has(c));
   const carrierCode = normalizeCarrierCode(input.selectedCarrierText);
   const gate3 = Boolean(carrierCode) && !forbidden.has(carrierCode!) && allowedCarriers.includes(carrierCode!);
 
   const cleanAlerts = input.blockingAlerts.map((a) => a.trim()).filter(Boolean);
   const fen = input.estimatedFreightFen;
-  const pkgCount = Math.max(1, targetSet.size);
+  const parentMap = input.parentOrderIdByTarget;
+  const physicalParcelKeys = new Set(
+    [...targetSet].map((id) => parentMap?.[id]?.trim() || id.replace(/_\d+$/, "")),
+  );
+  const pkgCount = Math.max(1, physicalParcelKeys.size);
   const effMax = input.preferJdUrgentRelay && carrierCode === "jd" ? Math.max(input.maxFreightFen, 950) : input.maxFreightFen;
   const rawPerPkg = input.perPackageFreightFen ?? [];
   const perPkg = rawPerPkg.filter((n) => typeof n === "number" && Number.isSafeInteger(n));
@@ -262,7 +216,7 @@ export function evaluateFourDispatchGates(input: {
   const maxSingleFen = hasPerPkg ? Math.max(...perPkg) : (fen !== null && fen > 0 ? Math.ceil(fen / pkgCount) : null);
   const batchLimitFen = effMax * pkgCount;
   const perPkgSum = perPkg.reduce((a, b) => a + b, 0);
-  const perPkgConsistent = !perPkgHasInvalid && (!hasPerPkg || (perPkg.length <= pkgCount && (fen === null ? perPkg.length === pkgCount : perPkg.length !== pkgCount || Math.abs(perPkgSum - fen) <= Math.max(5, pkgCount * 2))));
+  const perPkgConsistent = !perPkgHasInvalid && (!hasPerPkg || (perPkg.length === pkgCount && (fen === null || Math.abs(perPkgSum - fen) <= Math.max(5, pkgCount * 2))));
 
   const limitYuan = fmtYuan(effMax);
   let freightOk = false;
@@ -281,7 +235,6 @@ export function evaluateFourDispatchGates(input: {
   const gate4 = freightOk && cleanAlerts.length === 0;
 
   const refundSet = new Set([...toSet(input.knownRefundedOrderIds), ...toSet(input.rowRefundedOrderIds)]);
-  const parentMap = input.parentOrderIdByTarget;
   const childrenByParent = new Map<string, string[]>();
   if (parentMap) {
     for (const [childId, rawParentId] of Object.entries(parentMap)) {
@@ -293,7 +246,7 @@ export function evaluateFourDispatchGates(input: {
   }
   const refundedOrderIds = [...new Set([...targetSet, ...selectedSet])].filter((id) => {
     if (refundSet.has(id)) return true;
-    const parentId = parentMap?.[id]?.trim();
+    const parentId = parentMap?.[id]?.trim() || (/_\d+$/.test(id) ? id.replace(/_\d+$/, "") : undefined);
     if (parentId && refundSet.has(parentId)) return true;
     const mappedChildren = childrenByParent.get(id);
     return Boolean(mappedChildren?.some((c) => refundSet.has(c)));
@@ -302,7 +255,7 @@ export function evaluateFourDispatchGates(input: {
 
   const gates: GateCheckItem[] = [
     { id: "orders_exact", label: "1. 订单全等校验", passed: gate1, detail: gate1 ? `已精准命中全部 ${targetSet.size} 笔目标订单，无漏选/多选` : selectedSet.size === 0 ? `抖店页面未找到这 ${targetSet.size} 笔待寄订单（可能已发货、已退款或尚未加载）` : `应选 ${targetSet.size} 笔，实际勾选 ${selectedSet.size} 笔（缺 ${missing} 笔${extra > 0 ? `，多选 ${extra} 笔` : ""}）` },
-    { id: "address_unique", label: "2. 短码唯一地址锁", passed: gate2, detail: gate2 ? `唯一命中短码 ${cleanNo}：${selectedAddr.slice(0, 48)}` : dup ? `危险：短码 ${cleanNo} 命中 ${options.length > 1 ? options.length : (input.verifiedUniqueCount ?? 2)} 条重复地址，禁止下单！` : !addrMatch ? `已选发件地址未严格匹配短码 ${cleanNo}（当前框内：${selectedAddr || "未选择"}）` : `尚未完成下拉唯一地址扫描校验（短码 ${cleanNo}，选项数 ${options.length}）` },
+    { id: "address_unique", label: "2. 短码唯一地址锁", passed: gate2, detail: gate2 ? `唯一命中短码 ${cleanNo}：${selectedAddr.slice(0, 48)}` : senderAddrMismatch ? `危险：${senderAddrMismatch}，请重新同步抖店发件地址！` : dup ? `危险：短码 ${cleanNo} 命中 ${options.length > 1 ? options.length : (input.verifiedUniqueCount ?? 2)} 条重复地址，禁止下单！` : !addrMatch ? `已选发件地址未严格匹配短码 ${cleanNo}（当前框内：${selectedAddr || "未选择"}）` : `尚未完成下拉唯一地址扫描校验（短码 ${cleanNo}，选项数 ${options.length}）` },
     { id: "carrier_rule", label: "3. 主/兜底快递聚单规则", passed: gate3, detail: gate3 ? `当前物流商「${input.selectedCarrierText.trim()}」符合聚单阶梯规则` : `当前物流商「${input.selectedCarrierText.trim() || "未选"}」不在允许名单（${[input.primaryCarrier, input.fallbackCarrier].filter(Boolean).join(" / ")}）` },
     { id: "freight_and_clean", label: "4. 预估运费上限 & 零弹窗", passed: gate4, detail: freightDetail },
     { id: "no_refunded_orders", label: "5. 零退货/退款防发锁", passed: gate5, detail: gate5 ? "核验全部目标单无退款/售后标记，可安全发件" : `⛔ 禁止发货！检测到退货/退款单：${refundedOrderIds.join("、")}` },

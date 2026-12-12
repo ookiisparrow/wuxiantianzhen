@@ -7,7 +7,7 @@ import {
 import { emitAdminSystemAlert, sendDedupAdminUrgentSms } from "../kit/alerts.ts";
 import { indexCertifiedEnrollments, isCapacityEligibleWeaver } from "../kit/capacity.ts";
 import { runBoundedSettled } from "../kit/concurrency.ts";
-import { mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
 import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
@@ -348,7 +348,8 @@ export async function runDailyDueAndStockAlerts(
   const currentMonthSalesFen = await computeCurrentMonthSalesFen(db, nowUtcMs, activeEntityId);
   const taxAlertThresholdFen = asNonNegativeFen(readPositiveIntConfig(finCfg, "monthlyRevenueTaxAlertFen", 8_000_000));
   const solePropMonthlyCeilingFen = asNonNegativeFen(readPositiveIntConfig(finCfg, "solePropMonthlyCeilingFen", 10_000_000));
-  const taxAlertTriggered = currentMonthSalesFen >= taxAlertThresholdFen;
+  const isLtdDefaultTaxExempt = activeEntityId === "ltd" && (taxAlertThresholdFen as number) === DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen;
+  const taxAlertTriggered = !isLtdDefaultTaxExempt && currentMonthSalesFen >= taxAlertThresholdFen;
   const nearDuePackageIds = nearDuePkgs.map((p) => p._id), staleStockDocIds = staleStocks.map((s) => s._id), ymd = formatCstCompactYmd(nowUtcMs);
   const alertNotificationId = taxAlertTriggered || nearDuePackageIds.length > 0 || staleStockDocIds.length > 0
     ? await emitAdminSystemAlert(db, {

@@ -127,7 +127,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   const salt = "kd100_test_salt_2026";
   const paramRaw = JSON.stringify({ packageId: "pkg_kd_bleed", state: "in_transit", trackingNo: "ZT_REAL_01" });
   await h.callOk("webhook.kuaidi100", { paramRaw, sign: computeKuaidi100Signature(paramRaw, salt), state: "signed", shippingCostFen: 999999, trackingNo: "ZT_SPOOFED" }, { invocationSource: "http_gateway", webhookSecrets: { kuaidi100Salt: salt } });
-  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_bleed"))?.status, "ready_to_ship");
+  assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_bleed"))?.status, "shipped");
   const shipAfter = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_kd_bleed"));
   assert.deepEqual([shipAfter?.trackingNo, shipAfter?.shippingCostFen], ["ZT_REAL_01", undefined]);
   const wxCrypto = createWxPayTestCrypto();
@@ -327,7 +327,7 @@ test("Production entry hardening: ALS context isolation, fail-closed ports, TCB 
   const triggers = new Set((apiFn?.triggers ?? []).filter((t) => t.type === "timer").map((t) => t.name));
   for (const name of ["dispatchHourly", "fiveMinWatchdog", "dailySettle0200", "dueAndStockAlertDaily9am", "weeklyGovernanceMonday9am"]) assert.ok(triggers.has(name), `Missing trigger ${name}`);
   const h = createHarness();
-  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 125);
+  assert.equal(REGISTERED_CLOUD_ACTIONS.length, 130);
   for (const action of REGISTERED_CLOUD_ACTIONS) {
     const res = await h.call(action, {}, { invocationSource: "http_gateway" });
     if (!res.ok) assert.equal(res.code === ERROR_CODES.NOT_FOUND && /Unknown cloud action/i.test(res.message), false, `Action ${action} fell through`);

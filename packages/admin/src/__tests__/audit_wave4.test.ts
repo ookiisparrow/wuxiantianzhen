@@ -154,7 +154,7 @@ test("[A-01 & F-02] Workstation calls & WS carry X-Workstation-Token; product .x
       { "TZ-MOMO-01": { totalSafeQty: 0, taxBrake: { level: "hard_stop" } } },
     );
     assert.deepEqual([seenXlsxHdr, seenSpec.skus.map((s: any) => [s.skuCode, s.priceFen, s.initialSafeStock]), braked.skus[0]!.initialSafeStock],
-      ["ws_secret_tok_987", [["TZ-MOMO-01", 5800, 14], ["TZ-MOMO-01-CUST", 6800, 14]], 0]);
+      ["ws_secret_tok_987", [["TZ-MOMO-01", 5800, 7], ["TZ-MOMO-01-CUST", 6800, 7]], 0]);
     STATE.prod.yarnPoolYuan = 1.0;
     await assert.rejects(() => handleDownloadProductXlsx(), /防亏空硬拦截/);
     STATE.tab = "product"; renderAll();

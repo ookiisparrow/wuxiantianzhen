@@ -1,12 +1,18 @@
 import {
+  CANCELLED_DOUDIAN_TRACK_STATUSES,
   classifyDoudianAftersaleStage,
   extractActiveParcelAnomalies,
+  extractDoudianOrderTags,
   extractSkuCodeFromOrderRowText,
   extractWeaverShortCode,
+  hasActiveDoudianItemAftersale,
+  isClosedDoudianChildSkuItem,
   matchesWeaverAddressOption,
   normalizeCarrierCode,
+  normalizeCstBillTimeText,
   normalizeProvinceName,
   parseYuanTextToFen,
+  type ParsedClosedRefundEntry,
 } from "@wxtz/shared";
 import type {
   DouyinLogisticsCsvRow,
@@ -139,8 +145,6 @@ export interface ParsedOrderListResult {
   skuProductIds?: Record<string, string>;
 }
 
-const CLOSED_CHILD_SKU_STATUS_RE = /已关闭|退款成功|售后关闭|已取消/;
-
 function extractPostAddrPart(addr: unknown, key: "province" | "city"): string {
   if (!isRecord(addr)) return "";
   const v = addr[key];
@@ -168,29 +172,79 @@ function extractCustomNote(item: Record<string, unknown>, buyerWords: string, gr
   return parts.length > 0 ? parts.join(" | ") : undefined;
 }
 
-function isClosedChildSkuItem(it: Record<string, unknown>): boolean {
-  if (asInt(it.sku_order_status) === 4) return true;
-  const si = isRecord(it.sku_order_status_info) ? it.sku_order_status_info : undefined;
-  if (si && (asInt(si.order_status ?? si.status) === 4 || CLOSED_CHILD_SKU_STATUS_RE.test(asStr(si.order_status_text ?? si.status_text ?? si.text ?? si.desc)))) return true;
-  const ai = isRecord(it.after_sale_info) ? it.after_sale_info : undefined;
-  return Boolean(ai && /退款成功/.test(asStr(ai.after_sale_text ?? ai.after_sale_status_desc ?? ai.status_text)));
-}
-
 function extractTagTexts(raw: unknown): string[] {
   if (typeof raw === "string") return raw.trim() ? [raw.trim()] : [];
   if (Array.isArray(raw)) {
     return raw.flatMap((t) => {
       if (typeof t === "string") return t.trim() ? [t.trim()] : [];
       if (!isRecord(t)) return [];
-      const text = asStr(t.text ?? t.tag_desc ?? t.desc ?? t.name ?? t.label);
-      return text ? [text] : asStr(t.key) === "urge_deliver" ? ["催发货"] : [];
+      const out: string[] = [];
+      const text = asStr(t.text ?? t.tag_desc ?? t.desc ?? t.name ?? t.tag_name ?? t.label);
+      if (text) out.push(text);
+      const code = asStr(t.key ?? t.type ?? t.code);
+      if (code) {
+        if (code === "urge_deliver") out.push("催发货");
+        else if (!text || !text.includes(code)) out.push(code);
+      }
+      return out;
     });
   }
   if (isRecord(raw)) {
-    const text = asStr(raw.tag_desc ?? raw.text ?? raw.desc ?? raw.name ?? raw.label);
-    return text ? [text] : [];
+    const out: string[] = [];
+    const text = asStr(raw.tag_desc ?? raw.text ?? raw.desc ?? raw.name ?? raw.tag_name ?? raw.label);
+    if (text) out.push(text);
+    const code = asStr(raw.key ?? raw.type ?? raw.code);
+    if (code) {
+      if (code === "urge_deliver") out.push("催发货");
+      else if (!text || !text.includes(code)) out.push(code);
+    }
+    return out;
   }
   return [];
+}
+
+function hasTruthyTransferInfo(v: unknown, depth = 0): boolean {
+  if (!v || depth > 4) return false;
+  if (v === true) return true;
+  if (typeof v === "string") return v.trim().length > 0;
+  if (typeof v === "number") return Number.isFinite(v) && v !== 0;
+  if (Array.isArray(v)) return v.some((x) => hasTruthyTransferInfo(x, depth + 1));
+  if (isRecord(v)) return Object.values(v).some((x) => hasTruthyTransferInfo(x, depth + 1));
+  return false;
+}
+
+function extractOrderSaleMode(
+  order: Record<string, unknown>,
+  item: Record<string, unknown>,
+  tagTexts: readonly string[],
+): "presale" | "spot" | undefined {
+  for (const raw of [item.sale_mode, order.sale_mode]) {
+    const s = asStr(raw).toLowerCase();
+    if (s === "presale" || s === "presell" || /预售/.test(s)) return "presale";
+    if (s === "spot" || /现货/.test(s)) return "spot";
+  }
+  for (const raw of [item.presell_type, item.pre_sale_type, order.presell_type, order.pre_sale_type]) {
+    const n = asInt(raw);
+    if (n !== undefined) return n > 0 ? "presale" : "spot";
+  }
+  for (const raw of [item.is_presell, item.is_presale, order.is_presell, order.is_presale]) {
+    if (typeof raw === "boolean") return raw ? "presale" : "spot";
+    const n = asInt(raw);
+    if (n === 0 || n === 1) return n === 1 ? "presale" : "spot";
+  }
+  for (const raw of [item.presell_info, item.pre_sale_info, order.presell_info, order.pre_sale_info]) {
+    if (hasTruthyTransferInfo(raw)) return "presale";
+  }
+  const textCandidates = [
+    ...tagTexts,
+    asStr(item.delivery_type), asStr(order.delivery_type),
+    asStr(item.delivery_type_desc), asStr(order.delivery_type_desc),
+    asStr(item.order_type_desc), asStr(order.order_type_desc),
+    ...extractTagTexts(item.delivery_tag), ...extractTagTexts(order.delivery_tag),
+  ].filter(Boolean);
+  if (textCandidates.some((t) => /预售|presale|presell/i.test(t))) return "presale";
+  if (textCandidates.some((t) => /现货|\bspot\b/i.test(t))) return "spot";
+  return undefined;
 }
 
 export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderListResult {
@@ -206,7 +260,13 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     if (!shopOrderId || asInt(order.order_status) === 4) continue;
 
     const receiver = isRecord(order.receiver_info) ? order.receiver_info : {};
-    const transfer = isRecord(order.transfer_receiver_info) ? order.transfer_receiver_info : undefined;
+    const rawTransfer = order.transfer_receiver_info ?? receiver.transfer_receiver_info;
+    const transfer = isRecord(order.transfer_receiver_info)
+      ? order.transfer_receiver_info
+      : isRecord(receiver.transfer_receiver_info)
+        ? receiver.transfer_receiver_info
+        : undefined;
+    const hasTransferReceiver = hasTruthyTransferInfo(order.transfer_receiver_info) || hasTruthyTransferInfo(receiver.transfer_receiver_info);
     const rawProv = extractPostAddrPart(transfer?.post_addr, "province") || asStr(transfer?.province) ||
       extractPostAddrPart(receiver.post_addr, "province") || asStr(receiver.province);
     const province = rawProv ? (/(?:省|市|自治区)$/.test(rawProv) ? rawProv : normalizeProvinceName(rawProv)) : "";
@@ -220,18 +280,24 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       order.exp_ship_time ?? order.promise_ship_time ?? order.latest_ship_time ??
       osi?.dead_line_time ?? osi?.dead_line_time_v3 ?? osi?.early_promise_deadline_time,
     );
-    const orderRiskTags = [
+    const rawOrderRiskTags = [
       order.shop_order_tag, order.address_tag, receiver.shop_modify_address_tag_info,
-      receiver.double_address_tag, order.order_tag_list,
+      receiver.double_address_tag, order.order_tag_list, rawTransfer && typeof rawTransfer === "string" ? rawTransfer : undefined,
     ].flatMap(extractTagTexts);
+    const orderRiskTags = [
+      ...new Set([
+        ...rawOrderRiskTags,
+        ...extractDoudianOrderTags(rawOrderRiskTags.join(" ")),
+        ...(hasTransferReceiver ? ["已改地址"] : []),
+      ]),
+    ];
     const totalPayFen = Math.max(0, parseDoudianMoneyToFen(order.pay_amount, true));
-    const hasChildItems = Array.isArray(order.product_item) || Array.isArray(order.sku_order_list);
     const items = Array.isArray(order.product_item) ? order.product_item.filter(isRecord)
       : Array.isArray(order.sku_order_list) ? order.sku_order_list.filter(isRecord) : [order];
 
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx]!;
-      if (hasChildItems && isClosedChildSkuItem(it)) continue;
+      if (isClosedDoudianChildSkuItem(it)) continue;
       const propSku = Array.isArray(it.properties)
         ? (it.properties.find((p) => isRecord(p) && asStr(p.key ?? p.name) === "merchant_sku_code") as Record<string, unknown> | undefined)
         : undefined;
@@ -256,16 +322,23 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       const ssi = isRecord(it.sku_order_status_info) ? it.sku_order_status_info : undefined;
       const deadline = orderDeadline ?? normalizeDoudianEpochMs(ssi?.dead_line_time ?? ssi?.dead_line_time_v3 ?? ssi?.early_promise_deadline_time);
       const buyerNote = extractCustomNote(it, buyerWords, greetWords);
-      const riskTags = [...new Set([...orderRiskTags, ...extractTagTexts(it.tags)])];
+      const rawItemTags = extractTagTexts(it.tags);
+      const riskTags = [...new Set([...orderRiskTags, ...rawItemTags, ...extractDoudianOrderTags(rawItemTags.join(" "))])];
+      const saleMode = extractOrderSaleMode(order, it, [...rawOrderRiskTags, ...rawItemTags]);
+
+      const hasActiveAs = hasActiveDoudianItemAftersale(it) || (items.length === 1 && hasActiveDoudianItemAftersale(order));
 
       rows.push({
         externalOrderId: itemOrderId,
         ...(itemOrderId !== shopOrderId ? { parentExternalOrderId: shopOrderId } : {}),
+        ...(items.length > 1 ? { parentTotalSkuCount: items.length } : {}),
+        ...(hasActiveAs ? { aftersaleHoldStage: "pending_review" as const } : {}),
         skuCode, qty, paidFen,
         province: province || "待核对",
         city: city || "待核对",
         maskedName, maskedPhone,
         ...(deadline !== undefined ? { promisedShipDeadlineAt: deadline } : {}),
+        ...(saleMode ? { saleMode } : {}),
         ...(buyerNote ? { buyerNote } : {}),
         ...(riskTags.length > 0 ? { doudianRiskTags: riskTags } : {}),
       });
@@ -281,6 +354,7 @@ export interface ParsedAftersaleRow extends DouyinRefundCsvRow { parentExternalO
 export interface ParsedAftersaleListResult {
   rows: ParsedAftersaleRow[];
   closedOrderIds?: string[];
+  closedEntries?: ParsedClosedRefundEntry[];
   skippedClosedCount: number;
   unrecognizedStatusCount: number;
   totalCount?: number;
@@ -350,19 +424,32 @@ export function parseDoudianAftersaleListJson(payload: unknown): ParsedAftersale
       if (shouldReplaceAftersale(byOrder.get(externalOrderId), candidate)) byOrder.set(externalOrderId, candidate);
     }
   }
-  const activeSet = new Set<string>();
+  const activeDirectIds = new Set<string>();
+  const activeAllIds = new Set<string>();
   for (const row of byOrder.values()) {
-    activeSet.add(row.externalOrderId);
-    if (row.parentExternalOrderId) activeSet.add(row.parentExternalOrderId);
+    activeDirectIds.add(row.externalOrderId);
+    activeAllIds.add(row.externalOrderId);
+    if (row.parentExternalOrderId) activeAllIds.add(row.parentExternalOrderId);
   }
   const closedOrderIds = new Set<string>();
+  const closedEntryByKey = new Map<string, ParsedClosedRefundEntry>();
   for (const entry of closedEntries) {
-    if (activeSet.has(entry.id) || (entry.parentId && activeSet.has(entry.parentId))) continue;
+    if (entry.parentId) {
+      if (activeDirectIds.has(entry.id) || activeDirectIds.has(entry.parentId)) continue;
+    } else if (activeAllIds.has(entry.id)) {
+      continue;
+    }
     closedOrderIds.add(entry.id);
+    const key = `${entry.id}::${entry.parentId ?? ""}`;
+    if (!closedEntryByKey.has(key)) {
+      closedEntryByKey.set(key, { externalOrderId: entry.id, ...(entry.parentId ? { parentExternalOrderId: entry.parentId } : {}) });
+    }
   }
+  const finalClosedEntries = [...closedEntryByKey.values()];
   return {
     rows: [...byOrder.values()],
     ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
+    ...(finalClosedEntries.length > 0 ? { closedEntries: finalClosedEntries } : {}),
     skippedClosedCount, unrecognizedStatusCount,
     ...(totalCount !== undefined ? { totalCount } : {}),
   };
@@ -390,7 +477,7 @@ const RESOLVED_EX_RE = /已完结|已处理|已忽略|已解决|已关闭|resolv
 function isCancelledParcel(pkg: Record<string, unknown>, pkgState: number | undefined): boolean {
   if (pkgState === 8) return true;
   const ots = asStr(pkg.online_send_track_status ?? pkg.onlineSendTrackStatus).toLowerCase();
-  if (ots === "shop_canceled" || ots === "canceled" || ots === "cancelled") return true;
+  if (ots && CANCELLED_DOUDIAN_TRACK_STATUSES.has(ots)) return true;
   return /取消|作废/.test(asStr(pkg.packageStateDesc ?? pkg.stateDesc));
 }
 
@@ -561,7 +648,7 @@ export function evaluateJsonAddressDeleteLocks(input: {
   const single = matches.length === 1 ? matches[0] : undefined;
   const known = typeof input.inFlightPackageCount === "number" && Number.isSafeInteger(input.inFlightPackageCount) && input.inFlightPackageCount >= 0;
   const lock1 = known && input.inFlightPackageCount === 0;
-  const lock2 = Boolean(single) && !single!.isDefaultReturn && !single!.isSendDefault;
+  const lock2 = Boolean(single) && !single!.isDefaultReturn && !single!.isSendDefault && single!.canDeleteByPlatform;
   const lock3 = matches.length === 1;
   const locks: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }> = [
     {
@@ -569,8 +656,9 @@ export function evaluateJsonAddressDeleteLocks(input: {
       detail: !known ? "⛔ 无法确认后台在途包裹数，按安全默认禁止删除" : lock1 ? "✅ 后台核验全链路无在途抖店包裹" : `⛔ 仍有 ${input.inFlightPackageCount} 笔在途抖店包裹，严禁删址`,
     },
     {
-      lockNo: 2, label: "锁 2 · JSON 精确核验非默认发/退货地址 (is_default===0 && is_send_default===0)", passed: lock2,
-      detail: !single ? "等待锁 3 唯一命中目标记录后核验" : lock2 ? "✅ is_default=0 且 is_send_default=0，确认非默认发/退货地址"
+      lockNo: 2, label: "锁 2 · JSON 精确核验非默认发/退货地址且平台允许删除 (is_default===0 && is_send_default===0 && can_delete)", passed: lock2,
+      detail: !single ? "等待锁 3 唯一命中目标记录后核验" : lock2 ? "✅ is_default=0、is_send_default=0 且平台预检允许删除"
+        : !single.canDeleteByPlatform ? `⛔ 危险：抖店平台预检禁止删除地址 ${single.id}（operation_pre_check_info.can_delete=false）`
         : `⛔ 危险：地址 ${single.id} 为默认${single.isDefaultReturn ? "退货" : ""}${single.isSendDefault ? "发货" : ""}地址，严禁删除`,
     },
     {
@@ -602,7 +690,8 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
   const list = extractPayloadList(payload, "list");
   if (list.length === 0) return { bills: [], rawLineCount: 0, duplicatesSkipped: 0, cancelledRefundRowsSkipped: 0, errors: [] };
   const billsByTrack = new Map<string, Array<{ bill: DouyinShippingBillInputRow; sortTsMs?: number; orderIdx: number }>>();
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const fallbackOccByBase = new Map<string, number>();
   const errors: string[] = [];
   let duplicatesSkipped = 0, cancelledRefundRowsSkipped = 0, orderIdx = 0;
 
@@ -624,9 +713,19 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
     if (amountFen === null) { errors.push(`运单 ${trackingNo} 金额字段无效，无法解析运费`); continue; }
 
     const rawBillId = asStr(row.id ?? row.billId);
-    const billKey = rawBillId ? `${trackingNo}|id:${rawBillId}` : `${trackingNo}|${asStr(row.feeCategoryId ?? row.feeName)}|${amountFen}|${asStr(row.settlementTime ?? row.settleTime ?? row.bizTime ?? row.orderId)}`;
-    if (seen.has(billKey)) { duplicatesSkipped++; continue; }
-    seen.add(billKey);
+    let billKey: string;
+    if (rawBillId) {
+      billKey = `${trackingNo}|id:${rawBillId}`;
+      if (seenIds.has(billKey)) { duplicatesSkipped++; continue; }
+      seenIds.add(billKey);
+    } else {
+      const rawTime = row.settlementTime ?? row.settleTime ?? row.bizTime ?? row.billTime ?? row.orderId;
+      const normBillTime = normalizeCstBillTimeText(typeof rawTime === "number" ? rawTime : asStr(rawTime));
+      const baseKey = `${trackingNo}|${asStr(row.feeCategoryId ?? row.feeName)}|${amountFen}|${normBillTime}`;
+      const occ = (fallbackOccByBase.get(baseKey) ?? 0) + 1;
+      fallbackOccByBase.set(baseKey, occ);
+      billKey = occ > 1 ? `${baseKey}#${occ}` : baseKey;
+    }
 
     const sortTsMs = parseSettlementTsMs(row.settleTime ?? row.settlementTime ?? row.bizTime ?? row.billTime ?? row.createTime ?? row.gmtCreate);
     const group = billsByTrack.get(trackingNo) ?? [];
@@ -676,25 +775,45 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
 
 export function mergeDoudianAftersaleResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedAftersaleListResult {
   const byOrderId = new Map<string, ParsedAftersaleRow>();
-  const closedOrderIds = new Set<string>();
+  const closedEntryByKey = new Map<string, ParsedClosedRefundEntry>();
   let skippedClosedCount = 0, unrecognizedStatusCount = 0, totalCount: number | undefined;
   for (const r of responses) {
     const p = parseDoudianAftersaleListJson(r.body);
     if (p.totalCount !== undefined) totalCount = totalCount === undefined ? p.totalCount : Math.max(totalCount, p.totalCount);
     skippedClosedCount += p.skippedClosedCount;
     unrecognizedStatusCount += p.unrecognizedStatusCount;
-    for (const cid of p.closedOrderIds ?? []) closedOrderIds.add(cid);
+    for (const ce of p.closedEntries ?? []) {
+      const key = `${ce.externalOrderId}::${ce.parentExternalOrderId ?? ""}`;
+      if (!closedEntryByKey.has(key)) closedEntryByKey.set(key, ce);
+    }
+    for (const cid of p.closedOrderIds ?? []) {
+      const hasRich = [...closedEntryByKey.values()].some((e) => e.externalOrderId === cid);
+      if (!hasRich) closedEntryByKey.set(`${cid}::`, { externalOrderId: cid });
+    }
     for (const row of p.rows) if (shouldReplaceAftersale(byOrderId.get(row.externalOrderId), row)) byOrderId.set(row.externalOrderId, row);
   }
-  const activeSet = new Set<string>();
+  const activeDirectIds = new Set<string>();
+  const activeAllIds = new Set<string>();
   for (const row of byOrderId.values()) {
-    activeSet.add(row.externalOrderId);
-    if (row.parentExternalOrderId) activeSet.add(row.parentExternalOrderId);
+    activeDirectIds.add(row.externalOrderId);
+    activeAllIds.add(row.externalOrderId);
+    if (row.parentExternalOrderId) activeAllIds.add(row.parentExternalOrderId);
   }
-  for (const id of activeSet) closedOrderIds.delete(id);
+  const closedOrderIds = new Set<string>();
+  const finalClosedEntries: ParsedClosedRefundEntry[] = [];
+  for (const entry of closedEntryByKey.values()) {
+    if (entry.parentExternalOrderId) {
+      if (activeDirectIds.has(entry.externalOrderId) || activeDirectIds.has(entry.parentExternalOrderId)) continue;
+    } else if (activeAllIds.has(entry.externalOrderId)) {
+      continue;
+    }
+    closedOrderIds.add(entry.externalOrderId);
+    finalClosedEntries.push(entry);
+  }
   return {
     rows: [...byOrderId.values()],
     ...(closedOrderIds.size > 0 ? { closedOrderIds: [...closedOrderIds] } : {}),
+    ...(finalClosedEntries.length > 0 ? { closedEntries: finalClosedEntries } : {}),
     skippedClosedCount, unrecognizedStatusCount,
     ...(totalCount !== undefined ? { totalCount } : {}),
   };
@@ -712,8 +831,17 @@ export function mergeDoudianParcelResponses(responses: ReadonlyArray<{ url?: str
       const prev = byKey.get(key);
       if (!prev) { byKey.set(key, row); continue; }
       const mergedAnoms = [...new Set([...(prev.anomalyTypes ?? []), ...(row.anomalyTypes ?? [])])];
+      const mergedPickedUp = prev.pickedUpAtMs !== undefined && row.pickedUpAtMs !== undefined
+        ? Math.min(prev.pickedUpAtMs, row.pickedUpAtMs)
+        : (row.pickedUpAtMs ?? prev.pickedUpAtMs);
+      const rawSigned = prev.signedAtMs !== undefined && row.signedAtMs !== undefined
+        ? Math.max(prev.signedAtMs, row.signedAtMs)
+        : (row.signedAtMs ?? prev.signedAtMs);
+      const mergedSigned = rawSigned !== undefined && mergedPickedUp !== undefined && rawSigned < mergedPickedUp
+        ? mergedPickedUp
+        : rawSigned;
       byKey.set(key, {
-        ...prev, ...row, pickedUpAtMs: row.pickedUpAtMs ?? prev.pickedUpAtMs, signedAtMs: row.signedAtMs ?? prev.signedAtMs,
+        ...prev, ...row, pickedUpAtMs: mergedPickedUp, signedAtMs: mergedSigned,
         ...(mergedAnoms.length > 0 ? { anomalyTypes: mergedAnoms } : {}),
       });
     }

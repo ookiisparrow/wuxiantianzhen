@@ -1,7 +1,5 @@
 import {
-  AppError,
-  ERROR_CODES,
-  isAuthExpiredError,
+  classifyWorkstationFault,
   validateDoudianListingDraft,
   type ChannelDriverKind,
   type DispatchWaveOptions,
@@ -23,10 +21,27 @@ export interface ChannelRouterOptions {
   activeDriver: ChannelDriverKind; egoDriver: SalesChannelPort; openApiDriver?: SalesChannelPort; fallbackOutputDir?: string;
 }
 
-const RETHROW_RE = /ABORTED|RISK_PAUSED|LIVE_DOUDIAN_WRITE_BLOCKED|CAPTCHA_REQUIRED|滑块|安全验证|建品前置校验拦截|违禁|禁用词|合规红线|低于成本底线|低于 BOM 核算材料费|商家编码.*非法|商品标题.*字节/i;
-
 export function shouldRethrowWithoutXlsxFallback(err: unknown): boolean {
-  return isAuthExpiredError(err) || (err instanceof AppError && err.code === ERROR_CODES.VALIDATION_ERROR) || RETHROW_RE.test(errMsg(err));
+  const { code } = classifyWorkstationFault(err);
+  switch (code) {
+    case "DOUDIAN_AUTH_EXPIRED":
+    case "DOUDIAN_RISK_CHALLENGE":
+    case "DOUDIAN_RATE_LIMITED":
+    case "CLOUD_AUTH_EXPIRED":
+    case "WRITE_FIREWALL_BLOCKED":
+    case "ABORTED":
+    case "BIZ_VALIDATION":
+    case "CDP_BROWSER_DISCONNECTED":
+    case "CDP_EVAL_TIMEOUT":
+    case "WORKSTATION_BUSY":
+      return true;
+    case "TRANSIENT_OR_UNKNOWN":
+      return false;
+    default: {
+      const _exhaustive: never = code;
+      return _exhaustive;
+    }
+  }
 }
 
 export class SalesChannelAdapter implements SalesChannelPort {

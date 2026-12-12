@@ -10,10 +10,57 @@ import { transitionDoc } from "./transition.ts";
 export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "settled", "cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated",
 ]);
-export const CLEAR_AFTERSALE_PATCH = { aftersaleState: undefined, aftersaleOrderIds: undefined, aftersaleRequestedAt: undefined } as const;
+export const CLEAR_AFTERSALE_PATCH = { aftersaleState: undefined, aftersaleOrderIds: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, orderAftersaleMap: undefined, aftersaleRequestedAt: undefined } as const;
 export const sumItemsMin = (arr: readonly PackageItemSnapshot[]): number => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
 export const hasActiveAftersaleFreeze = (pkg: Pick<OrderPackageDoc, "aftersaleState" | "earlyRefundPendingAt">): boolean =>
   Boolean((pkg.aftersaleState && pkg.aftersaleState !== "resolved") || pkg.earlyRefundPendingAt);
+export function escalateAftersaleOnLogisticsAdvance(
+  pkg: Pick<OrderPackageDoc, "aftersaleState" | "aftersaleNote"> & { status?: OrderPackageStatus },
+  nextStatus: "shipped" | "signed",
+  noteSuffix?: string,
+): Partial<Pick<OrderPackageDoc, "aftersaleState" | "aftersaleNote">> {
+  const st = pkg.aftersaleState;
+  const isCancelledPkg = pkg.status === "cancelled_full" || pkg.status === "cancelled_made";
+  if ((!st || st === "resolved") && !isCancelledPkg) return {};
+  if (nextStatus === "signed" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review" || st === "in_transit_intercept")) {
+    return {
+      aftersaleState: "signed_return_pending",
+      ...(noteSuffix ? { aftersaleNote: pkg.aftersaleNote ? `${pkg.aftersaleNote}；${noteSuffix}` : noteSuffix } : {}),
+    };
+  }
+  if (nextStatus === "shipped" && (isCancelledPkg || st === "cancel_pickup_pending" || st === "pending_review")) {
+    return {
+      aftersaleState: "in_transit_intercept",
+      ...(noteSuffix ? { aftersaleNote: pkg.aftersaleNote ? `${pkg.aftersaleNote}；${noteSuffix}` : noteSuffix } : {}),
+    };
+  }
+  return {};
+}
+export async function advanceShipmentToSignedTx(
+  tx: DbAdapter,
+  ship: ShipmentDoc | null | undefined,
+  now: number,
+  extraPatch?: Partial<Omit<ShipmentDoc, "_id" | "status" | "version">>,
+): Promise<ShipmentDoc | null> {
+  if (!ship) return null;
+  let cur = ship;
+  if (cur.status === "awaiting_seal" || cur.status === "ready_to_ship" || cur.status === "pickup_scheduled") {
+    const trIn = await transitionDoc(
+      tx,
+      COLLECTIONS.SHIPMENTS,
+      cur,
+      "in_transit",
+      { pickedUpAt: cur.pickedUpAt ?? now, pickupSchedulingLockAt: undefined, ...extraPatch },
+      now,
+    );
+    if (trIn.doc) cur = trIn.doc;
+  }
+  if (cur.status === "in_transit") {
+    const trSign = await transitionDoc(tx, COLLECTIONS.SHIPMENTS, cur, "signed", { pickedUpAt: cur.pickedUpAt ?? now, ...extraPatch }, now);
+    if (trSign.doc) cur = trSign.doc;
+  }
+  return cur;
+}
 export function escapeCsvCell(v: string | number | undefined): string {
   if (typeof v === "number") return String(v);
   const raw = String(v ?? "");
@@ -143,7 +190,9 @@ export async function insertSplitCancelledPackageTx(
   const splitPkg: OrderPackageDoc = {
     ...basePkg, _id: newPackageId(), orderIds: p.orderIds, externalOrderIds: p.externalOrderIds,
     itemsSnapshot: p.itemsSnapshot, totalMin: p.totalMin, status: p.status, aftersaleState: "resolved",
-    aftersaleOrderIds: p.externalOrderIds, ...(p.aftersaleNote ? { aftersaleNote: p.aftersaleNote } : {}),
+    aftersaleOrderIds: p.externalOrderIds, orderAftersaleMap: undefined, pendingAftersaleOrderIds: undefined,
+    confirmedRefundOrderIds: undefined, earlyRefundPendingAt: undefined,
+    ...(p.aftersaleNote ? { aftersaleNote: p.aftersaleNote } : {}),
     bagQrCode: undefined, queueSeq: undefined, stallPromptedAt: undefined, version: 1, updatedAt: p.now,
   };
   await tx.insert(COLLECTIONS.ORDER_PACKAGES, splitPkg);

@@ -67,11 +67,16 @@ export const routes: RouteMap = {
       const prepay = await ctx.ports.payment.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: ctx.openid!, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
       return { ...res, prepay };
     } catch (prepayErr: unknown) {
-      await Promise.allSettled([
-        releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }),
-        ctx.db.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now })),
+      const closedOrder = await ctx.db
+        .atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now }))
+        .catch(() => ({ updated: false }));
+      const cleanupTasks: Promise<unknown>[] = [
         ctx.db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
-      ]);
+      ];
+      if (closedOrder.updated) {
+        cleanupTasks.push(releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }));
+      }
+      await Promise.allSettled(cleanupTasks);
       throw prepayErr;
     }
   }),

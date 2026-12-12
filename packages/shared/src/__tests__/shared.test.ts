@@ -102,7 +102,7 @@ test("shippingSchedule risk classification, urgent region break, and 4-color int
 test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted ID, origin allowlist, per-line bills, and per-package double-snapshot", () => {
   for (const [text, expected] of [
     ["待买家退货（6天23小时后超时自动关闭）", "refunding"], ["取消订单退款成功", "refunded"], ["商家已拒绝，待买家修改", "refunding"],
-    ["售后关闭", "closed"], ["买家已撤销", "closed"], ["已取消申请", "closed"], ["商家已拒绝", "closed"], ["申请退款，待商家处理", "refunding"],
+    ["售后关闭", "closed"], ["买家已撤销", "closed"], ["已取消申请", "closed"], ["商家已拒绝", "refunding"], ["平台已拒绝", "closed"], ["申请退款，待商家处理", "refunding"],
   ] as const) assert.equal(classifyAftersaleStatusText(text).status, expected);
   assert.deepEqual(extractAllSkuCodesFromOrderRowText("商家编码：TZ-SASA-01 x1 | 商家编码：TZ-MOMO-01 x1"), ["TZ-SASA-01", "TZ-MOMO-01"]);
   assert.deepEqual(["6912345678901230000", "6.91235e18", "6.91235E+18", "6941000000000000101"].map(isCorruptedExcelOrderId), [true, true, true, false]);
@@ -117,7 +117,7 @@ test("Audit Wave 1: aftersale classifier, multi-SKU extraction, Excel corrupted 
     isTrustedWorkstationOrigin("chrome-extension://", { allowedExtensionIds: [""] }),
   ], [false, true, false, true, true, false, false, false]);
   const csvCarriers = parseDouyinCsvText("子订单编号,运单号,物流商\n6912345678901234567,TRK1,Custom-YD\n6912345678901234568,TRK2,Local_SF\n6912345678901234569,TRK3,ZTO\n6912345678901234570,TRK4,中通快递");
-  assert.deepEqual(csvCarriers.logisticsRows?.map((r) => [r.trackingNo, r.carrierCode]), [["TRK1", "Custom-YD"], ["TRK2", "Local_SF"], ["TRK3", "ZTO"], ["TRK4", "zhongtong"]]);
+  assert.deepEqual(csvCarriers.logisticsRows?.map((r) => [r.trackingNo, r.carrierCode]), [["TRK1", "Custom-YD"], ["TRK2", "Local_SF"], ["TRK3", "zhongtong"], ["TRK4", "zhongtong"]]);
   const snap = evaluateFourDispatchGates({
     targetOrderIds: ["6941000000000000101", "6941000000000000102"], selectedOrderIds: ["6941000000000000101", "6941000000000000102"],
     weaverNo: "ZJ26108", matchedAddressOptions: ["D1-ZJ26108-李姐"], selectedAddressText: "D1-ZJ26108-李姐",

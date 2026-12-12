@@ -62,9 +62,10 @@ export const normalizeDoudianShopId = (shopId?: string): string => (typeof shopI
 export function isDoudianDispatchEligibleWeaver(
   w: Pick<UserDoc, "pool" | "funnelStage" | "acceptingOrders" | "shippingMode" | "doudianAddrSyncState" | "doudianShopId">,
   requiredShopId?: string,
+  opts?: { ignoreAcceptingOrders?: boolean },
 ): boolean {
   if (
-    w.pool !== "live" || w.funnelStage !== "approved" || !w.acceptingOrders ||
+    w.pool !== "live" || w.funnelStage !== "approved" || (!opts?.ignoreAcceptingOrders && !w.acceptingOrders) ||
     (w.shippingMode ?? "auto_pickup") !== "auto_pickup" || w.doudianAddrSyncState !== "synced"
   ) return false;
   return !requiredShopId?.trim() || normalizeDoudianShopId(w.doudianShopId) === normalizeDoudianShopId(requiredShopId);

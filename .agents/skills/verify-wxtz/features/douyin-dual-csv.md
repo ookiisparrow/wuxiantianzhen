@@ -5,7 +5,7 @@ Blocks Douyin order imports unless a matching refund/after-sale file is provided
 ## Sub-features
 
 - Hard block without refund rows or `#chkZeroRefund` on both `admin.previewDouyinCsv` and `admin.commitDouyinCsv`.
-- Dry-run preview (`admin.previewDouyinCsv`) and idempotent formal import (`admin.commitDouyinCsv`) persisting `confirming` packages (or immediate dispatch when `#chkAutoDispatchNow` is checked) plus `auditLog`.
+- Dry-run preview (`admin.previewDouyinCsv`) and idempotent formal import (`admin.commitDouyinCsv`) persisting `confirming` packages (or immediate dispatch when `#chkAutoDispatchNow` is checked) plus `auditLog`. Closed refund records also carry structured `closedRefundEntries` (`{ externalOrderId, parentExternalOrderId? }`), and multi-chunk `commitCsvStep12` keeps same-parent orders together while sending `autoDispatchNow` only on the final chunk.
 
 ## How to get to it (user POV)
 

@@ -1,11 +1,13 @@
 import {
   decideDispatchRecovery,
+  normalizeCarrierCode,
   type DispatchWaveOptions,
   type DispatchWaveResult,
   type DoudianDispatchGroupItem,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import {
+  buildParentOrderIdByTarget,
   evaluateDispatchSnapshots,
   filterDispatchGroups,
   isUrgentDispatchGroup,
@@ -44,6 +46,7 @@ export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
 
 export interface WeaverSubmitHookInfo {
   weaverId: string; weaverNo: string; targetOrderIds: string[]; mode: "assist_fill" | "confirm_once" | "full_auto";
+  parentOrderIdByTarget?: Record<string, string>;
 }
 
 export interface DispatchWriterOptions {
@@ -56,7 +59,9 @@ export interface DispatchWriterOptions {
   onBeforeSubmitClick?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onAfterWeaverSubmitted?: (info: {
     weaverId: string; weaverNo: string; targetOrderIds: string[]; trackingNos: string[];
-    capturedWaybills?: Array<{ externalOrderId: string; trackingNo: string }>;
+    selectedCarrierCode?: string;
+    parentOrderIdByTarget?: Record<string, string>;
+    capturedWaybills?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
     failedOrderIds?: string[]; warning?: string;
   }) => Promise<void> | void;
   onWaveFinally?: () => Promise<void>;
@@ -108,19 +113,15 @@ export async function runDispatchWaveWriter(
       const effectiveMode = waveOpts.dryRunReset
         ? "assist_fill"
         : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed ? "confirm_once" : mode);
-      const groupExcludedCarriers = [...new Set((group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
-      const parentOrderIdByTarget: Record<string, string> = {};
-      for (const pkg of group.packages ?? []) {
-        const exts = pkg.externalOrderIds ?? [];
-        const parents = pkg.parentExternalOrderIds ?? [];
-        for (let i = 0; i < exts.length; i++) {
-          const child = String(exts[i] ?? "").trim();
-          const parent = String(parents[i] ?? "").trim();
-          if (child && parent) parentOrderIdByTarget[child] = parent;
-        }
-      }
+      const targetOrderSet = new Set(targetOrderIds);
+      const unscheduledPkgs = (group.packages ?? []).filter((p) => (p.externalOrderIds ?? []).some((id) => targetOrderSet.has(String(id).trim())));
+      const groupExcludedCarriers = [...new Set((unscheduledPkgs.length > 0 ? unscheduledPkgs : (group.packages ?? [])).flatMap((p) => p.excludedCarriers ?? []))];
+      const parentOrderIdByTarget = buildParentOrderIdByTarget(group);
       const hasParentOrderMap = Object.keys(parentOrderIdByTarget).length > 0;
-      const submitHookInfo: WeaverSubmitHookInfo = { weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode };
+      const submitHookInfo: WeaverSubmitHookInfo = {
+        weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, mode: effectiveMode,
+        ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
+      };
 
       const shouldReusePage = onlinePostAttempts > 0;
       if (shouldReusePage && interWeaverDelayMs > 0) {
@@ -143,6 +144,7 @@ export async function runDispatchWaveWriter(
             weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
             targetOrderIds,
             ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
+            ...(group.expectedSenderAddress ? { expectedSenderAddress: group.expectedSenderAddress } : {}),
             primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
             blockedCarriers: group.blockedCarriers,
             ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
@@ -177,6 +179,7 @@ export async function runDispatchWaveWriter(
       const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({
         targetOrderIds, group, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
         maxFreightFen, liveRefundedOrderIds: opts.liveRefundedOrderIds, excludedCarriers: groupExcludedCarriers,
+        ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
         firstSnapshot: exec.firstSnapshot, secondSnapshot: exec.secondSnapshot,
       });
 
@@ -199,8 +202,11 @@ export async function runDispatchWaveWriter(
             blockKind: "partial_dispatch_failed",
           });
         }
+        const selectedCarrierCode = normalizeCarrierCode(exec.secondSnapshot?.selectedCarrierText || exec.firstSnapshot?.selectedCarrierText);
         await opts.onAfterWeaverSubmitted?.({
           weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, trackingNos: trackingCopy,
+          ...(selectedCarrierCode ? { selectedCarrierCode } : {}),
+          ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
           ...(exec.capturedWaybills?.length ? { capturedWaybills: exec.capturedWaybills } : {}),
           ...(exec.failedOrderIds?.length ? { failedOrderIds: [...exec.failedOrderIds] } : {}),
           ...(warningText ? { warning: warningText } : {}),
@@ -236,8 +242,9 @@ export async function runDispatchWaveWriter(
           report: gate1, weaverAlias: group.doudianAddressAlias, primaryCarrier: opts.primaryCarrier,
           fallbackCarrier: opts.fallbackCarrier, maxFreightFen, l1MinConfidence: opts.l1MinConfidence ?? 0.95,
         });
-        const isRefundBlocked = esc.route === "escalate_l3" && esc.kind === "refund_blocked";
-        if (!isRefundBlocked) consecutiveNonRiskFailures++;
+        const isNonSystemicSingleGroupBlock =
+          esc.route === "escalate_l3" && (esc.kind === "refund_blocked" || esc.kind === "freight_over_limit");
+        if (!isNonSystemicSingleGroupBlock) consecutiveNonRiskFailures++;
         block(
           esc.route === "escalate_l3" ? `${esc.title}：${esc.detail}` : "未通过 5 重数学硬锁",
           esc.route === "escalate_l3"
@@ -247,7 +254,7 @@ export async function runDispatchWaveWriter(
               }
             : undefined,
         );
-        if (!isRefundBlocked && ((esc.route === "escalate_l3" && esc.pauseWave) || consecutiveNonRiskFailures >= maxConsecutiveFailures)) { haltedEarly = true; break; }
+        if (!isNonSystemicSingleGroupBlock && ((esc.route === "escalate_l3" && esc.pauseWave) || consecutiveNonRiskFailures >= maxConsecutiveFailures)) { haltedEarly = true; break; }
         continue;
       }
       if (doubleSnapshotFailReason) {
@@ -276,7 +283,11 @@ export async function runDispatchWaveWriter(
         consecutiveNonRiskFailures = 0;
         awaitingConfirmWeaverIds.push(group.weaverId);
         pushDetail("awaiting_confirm");
+        continue;
       }
+      consecutiveNonRiskFailures++;
+      block(exec.error || "全自动模式 5 锁已通过但未确认提交下单，已按 Fail-Closed 拦截");
+      if (consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
     }
   } catch (err) {
     hasLoopError = true;

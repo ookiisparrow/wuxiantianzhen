@@ -132,12 +132,13 @@ test("[S5-01/S5-21] XLSX parser handles self-closing <c/> & <row/>, strips <rPh>
   assert.ok(Number.isNaN(parseCstDateTimeMs("2026-02-31 10:00:00")) && Number.isNaN(parseCstDateTimeMs("2026-02-31")) && bad.rows.length === 0 && bad.errors.some((e) => /揽件时间格式非法.*2026-02-31/.test(e)));
 });
 
-test("[S5-02] mapDouyinRefundRows skips closed/cancelled/rejected statuses with skippedClosedCount, maps active/completed refunds, and reports unrecognized statuses", () => {
+test("[S5-02] mapDouyinRefundRows skips closed/cancelled statuses with skippedClosedCount, keeps merchant-rejected active (pending_review), and reports unrecognized statuses", () => {
   const parsed = mapRef([
     "6940000001,售后关闭,买家取消申请", "6940000002,退款关闭,超时关闭", "6940000003,已撤销,不退了",
     "6940000004,商家拒绝,已发货拒绝", "6940000005,退款成功,拍错", "6940000006,退款中,不想要", "6940000007,待商家处理,尺码问题",
   ].join("\r\n"));
-  assert.deepEqual([parsed.errors, parsed.skippedClosedCount, parsed.rows], [[], 4, [
+  assert.deepEqual([parsed.errors, parsed.skippedClosedCount, parsed.rows], [[], 3, [
+    { externalOrderId: "6940000004", refundStatus: "refunding", stage: "pending_review", reason: "已发货拒绝" },
     { externalOrderId: "6940000005", refundStatus: "refunded", stage: "confirmed", reason: "拍错" },
     { externalOrderId: "6940000006", refundStatus: "refunding", stage: "confirmed", reason: "不想要" },
     { externalOrderId: "6940000007", refundStatus: "refunding", stage: "pending_review", reason: "尺码问题" },

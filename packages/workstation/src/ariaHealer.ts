@@ -21,6 +21,33 @@ export interface DoudianLocatorsConfig {
 
 export type WriterSectionKey = keyof DoudianLocatorsConfig["writers"];
 
+function isAllowedLocatorUrl(rawUrl: string): boolean {
+  const clean = rawUrl.trim();
+  if (!clean) return false;
+  try {
+    const u = new URL(clean);
+    if (u.protocol === "https:") return u.hostname === "fxg.jinritemai.com" || u.hostname.endsWith(".jinritemai.com");
+    if (u.protocol === "http:") return u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isValidLocatorPatchValue(key: string, baseVal: unknown, patchVal: unknown): boolean {
+  if (Array.isArray(baseVal)) {
+    return Array.isArray(patchVal) && patchVal.length > 0 && patchVal.every((x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200);
+  }
+  if (typeof patchVal !== "string") return false;
+  const clean = patchVal.trim();
+  if (!clean || clean.length > 260) return false;
+  if (/url$/i.test(key)) return isAllowedLocatorUrl(clean);
+  if (/regex$/i.test(key)) {
+    try { new RegExp(clean); return true; } catch { return false; }
+  }
+  return true;
+}
+
 export function loadEffectiveLocators(overridePath?: string): DoudianLocatorsConfig {
   const base = JSON.parse(fs.readFileSync(BASE_LOCATORS_PATH, "utf8")) as DoudianLocatorsConfig;
   const raw = readJsonSafe(overridePath);
@@ -28,7 +55,13 @@ export function loadEffectiveLocators(overridePath?: string): DoudianLocatorsCon
   const merged = structuredClone(base);
   for (const section of WRITER_SECTIONS) {
     const patch = raw.writers[section];
-    if (isRecord(patch)) Object.assign(merged.writers[section], patch);
+    const baseSection = merged.writers[section] as Record<string, unknown>;
+    if (!isRecord(patch)) continue;
+    for (const [k, v] of Object.entries(patch)) {
+      if (!Object.prototype.hasOwnProperty.call(baseSection, k)) continue;
+      if (!isValidLocatorPatchValue(k, baseSection[k], v)) continue;
+      baseSection[k] = v;
+    }
   }
   return merged;
 }
@@ -53,6 +86,9 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
   if (!url || !isAllowedExternalEndpointUrl(url)) {
     return { healed: false, reason: "未配置自愈模型接口，已触发 Fail-Closed 降级至官方 .xlsx / 人工接管" };
   }
+  if (/url$/i.test(opts.fieldKey)) {
+    return { healed: false, reason: `禁止通过自愈模型覆盖 URL 配置键 ${opts.fieldKey}` };
+  }
   try {
     const res = await (opts.fetchImpl ?? fetch)(url, {
       method: "POST", signal: AbortSignal.timeout(8_000),
@@ -64,8 +100,20 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
     });
     if (!res.ok) return { healed: false, reason: `自愈接口返回 HTTP_${res.status}` };
     const body = (await res.json()) as unknown;
-    const candidate = isRecord(body) && typeof body.selector === "string" ? body.selector.trim() : "";
+    if (!isRecord(body)) return { healed: false, reason: "自愈接口返回非对象响应" };
+    if (body.ok === false || (typeof body.error === "string" && body.error.trim())) {
+      return { healed: false, reason: `自愈接口返回错误：${String(body.error || "ok=false").slice(0, 120)}` };
+    }
+    for (const rc of [body.code, body.errno, body.err_no, body.status_code]) {
+      if (rc !== undefined && rc !== null && String(rc).trim() !== "" && String(rc).trim() !== "0") {
+        return { healed: false, reason: `自愈接口返回业务异常码 ${String(rc)}` };
+      }
+    }
+    const candidate = typeof body.selector === "string" ? body.selector.trim() : "";
     if (!candidate || candidate.length > 200) return { healed: false, reason: "自愈模型未返回有效候选定位器" };
+    if (/regex$/i.test(opts.fieldKey)) {
+      try { new RegExp(candidate); } catch { return { healed: false, reason: "候选定位器正则语法无效，已丢弃" }; }
+    }
     if (!(await opts.verifyCandidate(candidate))) return { healed: false, reason: `候选定位器「${candidate}」未通过 L0 读回硬断言，已丢弃` };
     if (opts.overridePath) persistLocatorOverride(opts.overridePath, opts.section, opts.fieldKey, candidate);
     return { healed: true, selector: candidate, reason: `自愈定位器「${candidate}」已通过 L0 硬断言并写入本地覆盖表` };

@@ -424,7 +424,8 @@ test("S8-7: real console.js handleWorkstationWsUpdate re-renders Settings -> Aut
     await new Promise((r) => setTimeout(r, 30));
 
     assert.ok(wsInstance);
-    assert.match(appRoot.innerHTML, /id="inpWsAlertWebhook"[^>]*disabled/);
+    assert.match(appRoot.innerHTML, /id="btnTestAlertWebhook"[^>]*disabled/);
+    assert.doesNotMatch(appRoot.innerHTML, /id="inpWsAlertWebhook"[^>]*disabled/);
 
     wsInstance.emit("open");
     wsInstance.emit("message", {
@@ -432,7 +433,7 @@ test("S8-7: real console.js handleWorkstationWsUpdate re-renders Settings -> Aut
     });
     assert.equal(STATE.wsOnline, true);
     await new Promise((r) => setTimeout(r, 20));
-    assert.doesNotMatch(appRoot.innerHTML, /id="inpWsAlertWebhook"[^>]*disabled/);
+    assert.doesNotMatch(appRoot.innerHTML, /id="btnTestAlertWebhook"[^>]*disabled/);
     assert.match(appRoot.innerHTML, /aria-checked="false"[^>]*data-ws-bool="autopilotEnabled"/);
 
     webhookInp.disabled = false;
@@ -452,7 +453,7 @@ test("S8-7: real console.js handleWorkstationWsUpdate re-renders Settings -> Aut
     assert.match(appRoot.innerHTML, /aria-checked="true"[^>]*data-ws-bool="autopilotEnabled"/);
 
     wsInstance.emit("close");
-    assert.match(appRoot.innerHTML, /id="inpWsAlertWebhook"[^>]*disabled/);
+    assert.match(appRoot.innerHTML, /id="btnTestAlertWebhook"[^>]*disabled/);
 
     webhookInp.disabled = true;
     (globalThis as any).document.activeElement = webhookInp;

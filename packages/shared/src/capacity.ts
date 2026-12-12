@@ -82,20 +82,25 @@ export function computeSafeLiveStockPlan(
 ): Record<string, { readyStock: number; craftCapacity: number; totalSafeQty: number }> {
   const days = normalizeHorizonDays(opts.horizonDays);
   const posWeight = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
-  const totalWeight = allocations.reduce((acc, a) => acc + posWeight(a.shareWeight), 0);
   const responseRate = opts.responseRate !== undefined && Number.isFinite(opts.responseRate) && opts.responseRate >= 0 ? opts.responseRate : 0.85;
-  const rawUnitsBySku: Record<string, number> = Object.fromEntries(allocations.map((a) => [a.style.skuCode, 0]));
+  const poolMinBySku: Record<string, number> = Object.fromEntries(allocations.map((a) => [a.style.skuCode, 0]));
+  const maxFeasibleUnitsBySku: Record<string, number> = Object.fromEntries(allocations.map((a) => [a.style.skuCode, 0]));
 
-  if (totalWeight > 0 && weavers.length > 0) {
+  const totalWeight = allocations.reduce((acc, a) => acc + posWeight(a.shareWeight), 0);
+
+  if (weavers.length > 0 && allocations.length > 0 && totalWeight > 0) {
     const sharedOpts: CapacityOptions = { ...opts, horizonDays: days, precomputedHorizonDates: opts.precomputedHorizonDates ?? buildHorizonDateSet(opts.nowUtcMs, days) };
     for (const w of weavers) {
       const totalFree = computeWeaverFreeMin(w, sharedOpts);
       if (totalFree <= 0) continue;
       for (const alloc of allocations) {
         const wgt = posWeight(alloc.shareWeight);
-        if (wgt <= 0) continue;
-        const { units } = computeWeaverStyleUnits(w, alloc.style, Math.floor((totalFree * wgt) / totalWeight));
-        if (units > 0) rawUnitsBySku[alloc.style.skuCode] = (rawUnitsBySku[alloc.style.skuCode] ?? 0) + units;
+        if (wgt <= 0 || !Number.isFinite(alloc.style.standardMin) || alloc.style.standardMin <= 0) continue;
+        const { units: maxUnits } = computeWeaverStyleUnits(w, alloc.style, totalFree);
+        if (maxUnits <= 0) continue;
+        const allocatedMin = Math.min((totalFree * wgt) / totalWeight, maxUnits * alloc.style.standardMin);
+        poolMinBySku[alloc.style.skuCode] = (poolMinBySku[alloc.style.skuCode] ?? 0) + allocatedMin;
+        maxFeasibleUnitsBySku[alloc.style.skuCode] = (maxFeasibleUnitsBySku[alloc.style.skuCode] ?? 0) + maxUnits;
       }
     }
   }
@@ -104,7 +109,10 @@ export function computeSafeLiveStockPlan(
   for (const alloc of allocations) {
     const sku = alloc.style.skuCode;
     const readyStock = Number.isFinite(alloc.availableReadyStock) ? Math.max(0, Math.floor(alloc.availableReadyStock)) : 0;
-    const craftCapacity = Math.floor((rawUnitsBySku[sku] ?? 0) * responseRate);
+    const rawUnits = Number.isFinite(alloc.style.standardMin) && alloc.style.standardMin > 0
+      ? Math.min(maxFeasibleUnitsBySku[sku] ?? 0, Math.floor((poolMinBySku[sku] ?? 0) / alloc.style.standardMin))
+      : 0;
+    const craftCapacity = Math.floor(rawUnits * responseRate);
     result[sku] = { readyStock, craftCapacity, totalSafeQty: readyStock + craftCapacity };
   }
   return result;

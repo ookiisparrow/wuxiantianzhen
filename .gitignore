@@ -19,6 +19,7 @@ dist/
 # local agent / workspace folders
 .deps-wm/
 .workbuddy/
+.interrogate/
 
 # testing
 /coverage

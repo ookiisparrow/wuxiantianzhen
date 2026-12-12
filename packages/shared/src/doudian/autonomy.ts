@@ -1,4 +1,5 @@
 import { AUTH_REDIRECT_ALERT_RE, normalizeCarrierCode } from "./extractors.ts";
+import { classifyWorkstationFault } from "./faultClassifier.ts";
 import type { FourGateAssertionReport, SafeModelRecoveryProposal } from "./types.ts";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -97,8 +98,8 @@ export function encodePairingCode(data: ParsedPairingCode): string {
 }
 
 export function isAuthExpiredError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /UNAUTHORIZED|AUTH_EXPIRED|TOKEN_EXPIRED|HTTP_401|HTTP_403|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|未登录|登录已过期|登录失效|令牌已过期|凭证失效|重新登录|跳转登录/i.test(msg);
+  const { code } = classifyWorkstationFault(err);
+  return code === "DOUDIAN_AUTH_EXPIRED" || code === "CLOUD_AUTH_EXPIRED";
 }
 
 export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, second: FourGateAssertionReport): { valid: boolean; reason: string } {
@@ -114,7 +115,7 @@ export function validateDoubleSnapshotEqual(first: FourGateAssertionReport, seco
   const secondPer = second.perPackageFreightFen ?? [];
   if (firstPer.length !== secondPer.length || !firstPer.every((v, i) => v === secondPer[i])) return fail("二次复核期间逐包预估运费发生变动，已中止下单");
   if (first.estimatedFreightFen !== second.estimatedFreightFen) return fail("二次复核期间预估运费发生变动，已中止下单");
-  if (second.estimatedFreightFen === null && (secondPer.length === 0 || secondPer.length !== first.matchedOrderIds.length || secondPer.some((v) => !Number.isSafeInteger(v) || v <= 0))) {
+  if (second.estimatedFreightFen === null && (secondPer.length === 0 || secondPer.some((v) => !Number.isSafeInteger(v) || v <= 0))) {
     return fail("二次复核期间预估运费发生变动或未出价，已中止下单");
   }
   return { valid: true, reason: "两次快照 5 重数学硬锁完全一致" };
@@ -157,9 +158,17 @@ export function decideDispatchRecovery(input: {
     title: string, detail: string, pauseWave = false, suggestedFreightFen?: number,
   ): EscalationDecision => ({ route: "escalate_l3", kind, severity, title, detail, pauseWave, ...(suggestedFreightFen !== undefined ? { suggestedFreightFen } : {}) });
 
-  const authAlert = report.blockingAlerts.find((a) => AUTH_REDIRECT_ALERT_RE.test(a));
+  const authAlert = report.blockingAlerts.find((a) => {
+    if (AUTH_REDIRECT_ALERT_RE.test(a)) return true;
+    const fc = classifyWorkstationFault(a).code;
+    return fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED";
+  });
   if (authAlert) return l3("auth_expired", "critical", "抖店或后台登录已失效，自动发件已暂停", `页面提示「${authAlert.slice(0, 60)}」，请重新登录后再点恢复。`, true);
-  const captchaAlert = report.blockingAlerts.find((a) => /验证码|滑块|安全验证|锁死/.test(a));
+  const captchaAlert = report.blockingAlerts.find((a) => {
+    if (/验证码|滑块|安全验证|锁死/.test(a)) return true;
+    const fc = classifyWorkstationFault(a).code;
+    return fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED";
+  });
   if (captchaAlert) return l3("captcha", "critical", "抖店弹出安全验证，自动发件已暂停", `页面提示「${captchaAlert.slice(0, 60)}」，请在左侧手动划完后点「继续自动跑」。`, true);
   if (report.refundedOrderIds.length > 0) return l3("refund_blocked", "critical", `已拦停退货/退款单发件（${input.weaverAlias}）`, `订单 ${report.refundedOrderIds.join("、")} 已申请退货或退款，系统已强制拦截不发货，防货财两空。`);
   if (report.allGreen) return { route: "proceed_submit" };

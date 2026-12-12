@@ -194,16 +194,24 @@ export function parseAlertWebhookResponse(
     return { ok: false, reason: `HTTP ${status}` };
   }
   const trimmed = String(rawText ?? "").trim();
-  if (!trimmed) return { ok: true };
+  const provider = detectAlertWebhookProvider(url);
+  const isStructuredJsonProvider = provider === "feishu" || provider === "wecom" || provider === "dingtalk" || provider === "bark";
+  if (/^<(?:!doctype\s+html|html)\b/i.test(trimmed)) {
+    return { ok: false, reason: `${provider} returned HTML response body` };
+  }
+  if (!trimmed) {
+    return isStructuredJsonProvider ? { ok: false, reason: `${provider} empty response body` } : { ok: true };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { ok: true };
+    return isStructuredJsonProvider ? { ok: false, reason: `${provider} invalid JSON response` } : { ok: true };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: true };
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return isStructuredJsonProvider ? { ok: false, reason: `${provider} non-object JSON response` } : { ok: true };
+  }
   const data = parsed as Record<string, unknown>;
-  const provider = detectAlertWebhookProvider(url);
 
   if (provider === "dingtalk" || provider === "wecom") {
     if (data.errcode !== undefined && Number(data.errcode) !== 0) {

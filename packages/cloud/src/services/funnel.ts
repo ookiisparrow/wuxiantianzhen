@@ -11,7 +11,7 @@ import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
-import { transitionDoc } from "../kit/transition.ts";
+import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
 const MAX_SAMPLE_PICKUP_RESCHEDULES = 3, MAX_WEAVER_NO_ALLOC_RETRIES = 64, MAX_D1_AUTO_SLOTS = 500;
@@ -186,7 +186,7 @@ export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: stri
     if (cur.trialReviewId) {
       const trialRev = await tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, cur.trialReviewId);
       if (trialRev && (trialRev.status === "pending" || trialRev.status === "needs_admin")) {
-        await transitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, trialRev, "approved", { finalDecisionBy: "admin_override", decidedAt: nowUtcMs }, nowUtcMs);
+        await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, trialRev, "approved", { finalDecisionBy: "admin_override", decidedAt: nowUtcMs }, nowUtcMs, "试钩审照状态并发冲突");
       }
     }
     return next;
@@ -266,12 +266,12 @@ export async function signContractAndApproveWeaver(
   if (!existingUser) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
   const contractVersion = String(params.contractVersion ?? "v2026.11").trim() || "v2026.11";
   const primaryAddr = await resolveDefaultWeaverSendAddress(db, existingUser);
-  const explicitNo = String(params.weaverNo ?? "").trim();
+  const explicitNo = String(params.weaverNo ?? "").trim().toUpperCase();
   const isReapplying = existingUser.exitStatus === "exited" || existingUser.funnelStage === "none" || existingUser.doudianAddrSyncState === "retired";
   const resolvedShippingMode: ShippingMode = isReapplying ? (cur.sampleShippingMode ?? "auto_pickup") : (existingUser.shippingMode ?? cur.sampleShippingMode ?? "auto_pickup");
   let resolvedPool = isReapplying ? undefined : existingUser.pool, resolvedShopId = isReapplying ? undefined : existingUser.doudianShopId, resolvedSyncState = isReapplying ? undefined : existingUser.doudianAddrSyncState;
   if (!resolvedPool) {
-    const canJoinD1 = resolvedShippingMode === "auto_pickup" && (await countOccupiedDoudianShopSlots(db, "D1", params.userId)) < MAX_D1_AUTO_SLOTS;
+    const canJoinD1 = Boolean(primaryAddr) && resolvedShippingMode === "auto_pickup" && (await countOccupiedDoudianShopSlots(db, "D1", params.userId)) < MAX_D1_AUTO_SLOTS;
     resolvedPool = canJoinD1 ? "live" : "mp"; resolvedShopId = canJoinD1 ? "D1" : undefined; resolvedSyncState = canJoinD1 ? "pending_sync" : undefined;
   }
   const resolvedRealName = existingUser.realName || primaryAddr?.contactName || existingUser.nickname || "织女";

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -9,7 +10,62 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
 const results = [];
 const record = (ok, label, detail, hint) => results.push({ ok, label, detail, hint });
-const env = (k) => (process.env[k] ?? "").trim();
+
+function loadFallbackEnvMap() {
+  const map = new Map();
+  const loadDotEnv = (relPath) => {
+    const fp = path.join(ROOT, relPath);
+    if (!fs.existsSync(fp)) return;
+    try {
+      for (const rawLine of fs.readFileSync(fp, "utf8").split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim().replace(/^export\s+/, "");
+        let val = line.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (key && val && !map.has(key)) map.set(key, val);
+      }
+    } catch {}
+  };
+  loadDotEnv(".env.local");
+  loadDotEnv(".env.cloud.local");
+  const deployRcPath = path.join(ROOT, ".local-dev/cloudbaserc.prod.deploy.json");
+  if (fs.existsSync(deployRcPath)) {
+    try {
+      const deployRc = JSON.parse(fs.readFileSync(deployRcPath, "utf8"));
+      const fn = Array.isArray(deployRc?.functions)
+        ? (deployRc.functions.find((f) => f?.name === "wxtz-api") ?? deployRc.functions[0])
+        : null;
+      const ev = fn?.envVariables && typeof fn.envVariables === "object" ? fn.envVariables : {};
+      for (const [k, v] of Object.entries(ev)) {
+        const str = String(v ?? "").trim();
+        if (k && str && !map.has(k)) map.set(k, str);
+      }
+    } catch {}
+  }
+  return map;
+}
+
+const FALLBACK_ENV = loadFallbackEnvMap();
+const env = (k) => (process.env[k] ?? FALLBACK_ENV.get(k) ?? "").trim();
+
+function isPrivateOrTunnelHostname(hostname) {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h === "::1" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  const m172 = /^172\.(\d+)\./.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(?:fc|fd|fe80:)/i.test(h)) return true;
+  if (/(?:^|\.)(?:ngrok(?:-free)?\.(?:app|io|dev)|trycloudflare\.com|localtunnel\.me|serveo\.net|localhost\.run|cpolar\.(?:cn|top)|natapp(?:free)?\.cc|frp\.)/i.test(h)) {
+    return true;
+  }
+  return false;
+}
 const sh = (cmd) => { try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; } };
 
 const [major, minor] = process.versions.node.split(".").map(Number);
@@ -86,6 +142,38 @@ if (PROD_MODE) {
         missingTriggers.length === 0 ? `5 项定时触发器齐全（${requiredTriggers.length}/5）` : `缺少触发器：${missingTriggers.join("、")}`,
         "在 cloudbaserc.prod.json 的 wxtz-api.triggers 中补齐 5 个定时触发器",
       );
+      const runtimeStr = String(fn?.runtime ?? "").trim();
+      const tcbEnvId = String(fn?.envVariables?.WXTZ_TCB_ENV_ID ?? "").trim();
+      const runtimeOk = runtimeStr === "Nodejs20.19" && tcbEnvId === envId;
+      record(
+        runtimeOk,
+        "[prod] 云函数运行时与环境绑定",
+        runtimeOk ? `runtime=${runtimeStr}, WXTZ_TCB_ENV_ID=${tcbEnvId}` : `runtime=${runtimeStr || "空"}, WXTZ_TCB_ENV_ID=${tcbEnvId || "空"}（经典小程序云须 Nodejs20.19 且匹配 envId）`,
+        "将 cloudbaserc.prod.json 的 runtime 设为 Nodejs20.19 并配置 WXTZ_TCB_ENV_ID 等于 envId",
+      );
+      const envStage = String(fn?.envVariables?.WXTZ_ENV_STAGE ?? "").trim();
+      const deployRcPath = path.join(ROOT, ".local-dev/cloudbaserc.prod.deploy.json");
+      let deployStageOk = true;
+      let deployStageDetail = "";
+      if (fs.existsSync(deployRcPath)) {
+        try {
+          const drc = JSON.parse(fs.readFileSync(deployRcPath, "utf8"));
+          const dfn = Array.isArray(drc?.functions) ? (drc.functions.find((f) => f?.name === "wxtz-api") ?? drc.functions[0]) : null;
+          const dStage = String(dfn?.envVariables?.WXTZ_ENV_STAGE ?? "").trim();
+          deployStageOk = dStage === "prod";
+          deployStageDetail = `, deploy.json WXTZ_ENV_STAGE=${dStage || "空"}`;
+        } catch {
+          deployStageOk = false;
+          deployStageDetail = ", deploy.json 解析失败";
+        }
+      }
+      const stageOk = envStage === "prod" && deployStageOk;
+      record(
+        stageOk,
+        "[prod] 环境标识阶段",
+        stageOk ? `WXTZ_ENV_STAGE=prod${deployStageDetail}` : `WXTZ_ENV_STAGE=${envStage || "空"}${deployStageDetail}（必须显式为 prod）`,
+        "在 cloudbaserc.prod.json（及 .local-dev/cloudbaserc.prod.deploy.json）的 wxtz-api.envVariables 中配置 WXTZ_ENV_STAGE=prod",
+      );
     } catch (err) {
       record(false, "[prod] 云部署清单", `cloudbaserc.prod.json 解析失败：${err instanceof Error ? err.message : String(err)}`, "修正 cloudbaserc.prod.json JSON 格式");
     }
@@ -105,15 +193,40 @@ if (PROD_MODE) {
   );
 
   const alertUrl = env("WXTZ_ALERT_WEBHOOK_URL");
+  const alertEnabledEnv = env("WXTZ_ALERT_WEBHOOK_ENABLED").toLowerCase();
+  let wsAlertDisabled = false;
+  try {
+    const wsCfgPath = path.join(os.homedir(), ".wxtz-workstation", "config.json");
+    if (fs.existsSync(wsCfgPath)) {
+      const wsCfg = JSON.parse(fs.readFileSync(wsCfgPath, "utf8"));
+      if (wsCfg?.alertWebhookEnabled === false) wsAlertDisabled = true;
+    }
+  } catch {}
   let alertUrlOk = false;
-  if (/^https:\/\//i.test(alertUrl)) {
-    try { alertUrlOk = new URL(alertUrl).protocol === "https:"; } catch { alertUrlOk = false; }
+  let alertReason = "未配置 WXTZ_ALERT_WEBHOOK_URL";
+  if (alertEnabledEnv === "false" || alertEnabledEnv === "0" || wsAlertDisabled) {
+    alertReason = wsAlertDisabled ? "本机工作站 alertWebhookEnabled=false（告警开关被关闭）" : "WXTZ_ALERT_WEBHOOK_ENABLED 已禁用";
+  } else if (/^https:\/\//i.test(alertUrl)) {
+    try {
+      const u = new URL(alertUrl);
+      if (u.protocol !== "https:") {
+        alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
+      } else if (isPrivateOrTunnelHostname(u.hostname)) {
+        alertReason = `WXTZ_ALERT_WEBHOOK_URL 不能指向本机/内网/临时隧道地址（${u.hostname}）`;
+      } else {
+        alertUrlOk = true;
+      }
+    } catch {
+      alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
+    }
+  } else if (alertUrl) {
+    alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
   }
   record(
     alertUrlOk,
     "[prod] 手机告警推送",
-    alertUrlOk ? "已配置 https:// 手机提醒机器人地址" : (alertUrl ? "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" : "未配置 WXTZ_ALERT_WEBHOOK_URL"),
-    "为无人值守生产告警配置飞书 / 企微 / 钉钉 / Bark 的 https:// Webhook 地址",
+    alertUrlOk ? "已配置公网 https:// 手机提醒机器人地址且告警已启用" : alertReason,
+    "为无人值守生产告警配置公网飞书 / 企微 / 钉钉 / Bark 的 https:// Webhook 地址，并确保告警开关处于开启状态",
   );
 
   const weaverCfgPath = path.join(ROOT, "packages/mp-weaver/project.config.json");

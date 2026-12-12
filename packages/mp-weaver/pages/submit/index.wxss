@@ -31,3 +31,6 @@
 .douyin-bag-card { border-radius: 28rpx; padding: 24rpx 28rpx; }
 .douyin-bag-num { font-size: 68rpx; font-weight: 600; line-height: 1.12; margin-top: 6rpx; }
 .courier-call-row { align-items: center; min-height: 88rpx; margin: -12rpx -12rpx; padding: 8rpx 12rpx; border-radius: 16rpx; background: #f0f3f9; }
+.carrier-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16rpx; margin-top: 12rpx; }
+.carrier-chip { display: flex; align-items: center; justify-content: center; gap: 8rpx; min-height: 96rpx; border-radius: 20rpx; background: #eef0f4; color: rgba(17, 24, 39, 0.92); font-size: 34rpx; font-weight: 600; border: 3rpx solid transparent; }
+.carrier-chip.on { background: #293b63; color: #ffffff; border-color: #1d2b4a; }

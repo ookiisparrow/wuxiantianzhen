@@ -65,8 +65,10 @@ export function resolveEnvStageFromEnv(
   env: Readonly<Record<string, string | undefined>> = {},
   fallback?: EnvStage,
 ): EnvStage {
-  const explicit = parseEnvStage(env.WXTZ_ENV_STAGE);
+  const rawExplicit = typeof env.WXTZ_ENV_STAGE === "string" ? env.WXTZ_ENV_STAGE.trim() : "";
+  const explicit = parseEnvStage(rawExplicit);
   if (explicit) return explicit;
+  if (rawExplicit) return "local";
   const tcbEnvId = String(env.WXTZ_TCB_ENV_ID ?? env.TCB_ENV ?? env.SCF_NAMESPACE ?? "").trim();
   if (tcbEnvId && tcbEnvId === DEFAULT_STAGING_ENV_ID) return "staging";
   if (fallback) return fallback;
@@ -83,6 +85,31 @@ export function isLoopbackHostname(rawHostname: string): boolean {
   const v4 = /^(?:::ffff:)?127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
   if (v4 && [v4[1], v4[2], v4[3]].every((x) => Number(x) <= 255)) return true;
   return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(bare);
+}
+
+const PRIVATE_OR_TUNNEL_HOST_SUFFIXES = [
+  ".local", ".lan", ".internal", ".invalid", ".ts.net", ".ngrok-free.app", ".ngrok.io", ".ngrok.app", ".trycloudflare.com", ".loca.lt",
+] as const;
+
+export function isPrivateOrTunnelHostname(rawHostname: string): boolean {
+  const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!norm) return true;
+  const bare = norm.startsWith("[") && norm.endsWith("]") ? norm.slice(1, -1) : norm;
+  if (isLoopbackHostname(bare)) return true;
+  if (PRIVATE_OR_TUNNEL_HOST_SUFFIXES.some((s) => bare.endsWith(s))) return true;
+  const v4 = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  if (v4) {
+    const [a, b, c, d] = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if ([a, b, c, d].every((n) => n >= 0 && n <= 255)) {
+      if (a === 10 || a === 0) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+  }
+  if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(bare) || /^fe[89ab][0-9a-f]:/i.test(bare)) return true;
+  return false;
 }
 
 function normalizeComparableUrl(rawUrl: string): string {
@@ -116,6 +143,7 @@ export function inferEnvStageFromUrl(
   const norm = normalizeComparableUrl(clean);
   if (opts?.prodUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "prod";
   if (opts?.stagingUrls?.some((u) => u && normalizeComparableUrl(u) === norm)) return "staging";
+  if (parsed.protocol !== "https:" || !parsed.hostname || isPrivateOrTunnelHostname(parsed.hostname)) return "local";
   const host = parsed.hostname.toLowerCase();
   const stagingIds = [DEFAULT_STAGING_ENV_ID, ...(opts?.stagingEnvIds ?? [])]
     .map((id) => id.trim().toLowerCase())

@@ -118,7 +118,7 @@ test("Kuaidi100 E2E HTTP form-urlencoded webhook, out-of-order status=13, and st
   assert.equal((await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_e2e_kd")))?.status, "in_transit");
   assert.equal((await main({ httpMethod: "POST", path: "/webhook/kuaidi100", body: signForm({ data: { taskId: "REAL_TASK_E2E_01", status: 13, freight: "6.50" } }) })).statusCode, 200);
   const pkgSigned = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_e2e_kd");
-  assert.deepEqual([pkgSigned?.status, pkgSigned?.settleEligibleAt, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_e2e_kd"))?.status, (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "pkg_e2e_kd")).length], ["signed", pkgSigned!.signedAt! + 7 * DAY_MS, "fulfilled", 1]);
+  assert.deepEqual([pkgSigned?.status, pkgSigned?.settleEligibleAt, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_e2e_kd"))?.status, (await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, (e) => e.bizId === "pkg_e2e_kd" && e._id === ledgerKeyShipFee("pkg_e2e_kd"))).length], ["signed", pkgSigned!.signedAt! + 7 * DAY_MS, "fulfilled", 1]);
   for (const [ordId, pkgId, tid, oid] of [["ord_ooo_kd", "pkg_ooo_kd", "TASK_OOO_1", "ORD_OOO_1"], ["ord_s15_kd", "pkg_s15_kd", "TASK_S15_1", "ORD_S15_1"]] as const) {
     await db.put(COLLECTIONS.ORDERS, mkOrder(ordId));
     await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [ordId], status: "ready_to_ship", reviewMode: "skip" }));

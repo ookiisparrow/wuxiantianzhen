@@ -415,7 +415,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
   assert.equal(seen.length, 1);
   assert.deepEqual(resAssist.details?.map((d) => d.outcome), ["assist_filled"]);
 
-  // 4) Consecutive non-risk failure threshold (default 2): cloud blockedReason does NOT count, success resets counter, 2nd consecutive gate fail breaks
+  // 4) Consecutive non-risk failure threshold (default 2): cloud blockedReason & freight_over_limit do NOT trip systemic breaker; success resets counter; 2nd consecutive systemic failure breaks
   seen.length = 0;
   const resBreaker = await runDispatchWaveWriter(
     {
@@ -423,8 +423,12 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
         async executeOnlinePostGroup({ input }) {
           seen.push({ weaverId: input.weaverId, mode: input.mode });
           if (input.weaverId === "usr_ok") return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD_OK"]);
-          // Over freight limit (non-risk gate failure)
-          const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递", { estimatedFreightFen: 950, perPackageFreightFen: [950] });
+          if (input.weaverId === "usr_f1") {
+            const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递", { estimatedFreightFen: 950, perPackageFreightFen: [950] });
+            return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: false, capturedTrackingNos: [] };
+          }
+          // Systemic address-mismatch / non-risk gate failure
+          const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "韵达快递", { matchedAddressOptions: [] });
           return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: false, capturedTrackingNos: [] };
         },
       }),
@@ -447,9 +451,9 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
   assert.deepEqual(seen.map((s) => s.weaverId), ["usr_f1", "usr_ok", "usr_f2", "usr_f3"]);
   assert.equal(resBreaker.dispatchedWeavers, 1);
   assert.equal(resBreaker.blockedExceptions, 4);
-  const f2Detail = resBreaker.details?.find((d) => d.weaverId === "usr_f2");
-  assert.equal(f2Detail?.blockKind, "freight_over_limit");
-  assert.equal(f2Detail?.suggestedFreightFen, 950);
+  const f1Detail = resBreaker.details?.find((d) => d.weaverId === "usr_f1");
+  assert.equal(f1Detail?.blockKind, "freight_over_limit");
+  assert.equal(f1Detail?.suggestedFreightFen, 950);
 });
 
 test("[P0-04] onWeaverNotSubmitted cleans submitting WAL on explicit non-submit/abort without touching pending_waybill_upload", async () => {

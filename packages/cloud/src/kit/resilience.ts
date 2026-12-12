@@ -11,6 +11,13 @@ const NON_TRIP_CIRCUIT_ERROR_CODES: ReadonlySet<string> = new Set([ERROR_CODES.V
 export function defaultShouldCountCircuitFailure(err: unknown): boolean {
   if (err instanceof AppError && NON_TRIP_CIRCUIT_ERROR_CODES.has(err.code)) return false;
   if (err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string" && NON_TRIP_CIRCUIT_ERROR_CODES.has((err as { code: string }).code)) return false;
+  const details = (err instanceof AppError ? err.details : (err && typeof err === "object" ? (err as { details?: Record<string, unknown> }).details : undefined)) as Record<string, unknown> | undefined;
+  const httpStatus = typeof details?.status === "number" ? details.status : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
+  if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 429) return false;
+  if (details?.provider === "kuaidi100" && details.returnCode !== undefined) {
+    const rc = String(details.returnCode).trim();
+    if (/^\d{3}$/.test(rc) && !rc.startsWith("5")) return false;
+  }
   return true;
 }
 export class CircuitBreaker {
@@ -156,11 +163,19 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   const warnFen = Number(finCfg.monthlyRevenueTaxAlertFen ?? DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen);
   const brakeFen = Number(finCfg.taxBrakeFen ?? DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
   const ceilingFen = Number(finCfg.solePropMonthlyCeilingFen ?? DEFAULT_SETTINGS_VALUES.finance.solePropMonthlyCeilingFen);
-  const salesFen = opts.currentMonthSalesFen, taxStatus: HealthSeverity = salesFen >= brakeFen ? "red" : salesFen >= warnFen ? "yellow" : "green";
+  const isLtdDefaultExempt = finCfg.legalEntityId === "ltd" && (finCfg.taxBrakeFen === undefined || finCfg.taxBrakeFen === DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
+  const salesFen = opts.currentMonthSalesFen;
+  const taxStatus: HealthSeverity = isLtdDefaultExempt ? "green" : salesFen >= brakeFen ? "red" : salesFen >= warnFen ? "yellow" : "green";
   const taxHeadroom: HealthCheckItem = {
     status: taxStatus,
-    summary: taxStatus === "red" ? `本月营收已触达刹车线（${Math.round(salesFen / 100)} 元）` : taxStatus === "yellow" ? `本月营收接近预警线（${Math.round(salesFen / 100)} 元）` : `免税额度充裕（本月 ${Math.round(salesFen / 100)} 元）`,
-    metrics: { currentMonthSalesFen: salesFen, warnFen, brakeFen, ceilingFen, remainingToBrakeFen: Math.max(0, brakeFen - salesFen) },
+    summary: isLtdDefaultExempt
+      ? `有限公司主体不适用个体户免税刹车线（本月 ${Math.round(salesFen / 100)} 元）`
+      : taxStatus === "red"
+        ? `本月营收已触达刹车线（${Math.round(salesFen / 100)} 元）`
+        : taxStatus === "yellow"
+          ? `本月营收接近预警线（${Math.round(salesFen / 100)} 元）`
+          : `免税额度充裕（本月 ${Math.round(salesFen / 100)} 元）`,
+    metrics: { currentMonthSalesFen: salesFen, warnFen, brakeFen, ceilingFen, remainingToBrakeFen: Math.max(0, brakeFen - salesFen), exemptLtd: isLtdDefaultExempt },
   };
   const hb = (workstationHbDoc?.value && typeof workstationHbDoc.value === "object" && !Array.isArray(workstationHbDoc.value)
     ? workstationHbDoc.value
@@ -182,18 +197,27 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     const running = hb.running === true;
     const riskPaused = hb.riskPaused === true;
     const riskReason = typeof hb.riskReason === "string" ? hb.riskReason.trim() : "";
+    const riskPausedAt = typeof hb.riskPausedAt === "number" ? hb.riskPausedAt : undefined;
+    const criticalHaltReason = typeof hb.criticalHaltReason === "string" ? hb.criticalHaltReason.trim() : "";
+    const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
     const hasAlertWebhook = hb.hasAlertWebhook === true;
-    if (autopilotEnabled && ageMs > WORKSTATION_HEARTBEAT_STALE_MS) {
+    if (criticalHaltReason) {
+      workstationHeartbeat = {
+        status: "red",
+        summary: `自动发件工作站已紧急停机（${criticalHaltReason}）`,
+        metrics: { state: "critical_halt", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), criticalHaltReason, ...(criticalHaltAt !== undefined ? { criticalHaltAt } : {}), hasAlertWebhook },
+      };
+    } else if (autopilotEnabled && ageMs > WORKSTATION_HEARTBEAT_STALE_MS) {
       workstationHeartbeat = {
         status: "red",
         summary: `自动发件工作站已失联 ${ageMin} 分钟（超 30 分钟阈值）`,
-        metrics: { state: "stale", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: true, running, riskPaused, riskReason, hasAlertWebhook },
+        metrics: { state: "stale", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: true, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
       };
     } else if (riskPaused) {
       workstationHeartbeat = {
         status: "yellow",
         summary: `自动发件工作站处于风控熔断暂停态（${riskReason || "待处理"}）`,
-        metrics: { state: "risk_paused", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: true, riskReason, hasAlertWebhook },
+        metrics: { state: "risk_paused", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled, running, riskPaused: true, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
       };
     } else {
       workstationHeartbeat = {

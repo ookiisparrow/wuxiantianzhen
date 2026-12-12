@@ -102,7 +102,7 @@ export function generateProductImportXlsx(specs: readonly DoudianListingDraftSpe
 export function generateStockUpdateXlsx(targets: readonly StockSyncTarget[]): { fileName: string; buffer: Buffer; rowCount: number } {
   const rows: Array<Array<string | number>> = [["商品ID", "商家编码", "原在架库存", "改后安全库存"]];
   for (const t of targets) {
-    if (t.allowAutoIncrease === false && (typeof t.currentShelfStock !== "number" || t.targetStock >= t.currentShelfStock)) continue;
+    if (t.allowAutoIncrease !== true && (typeof t.currentShelfStock !== "number" || t.targetStock >= t.currentShelfStock)) continue;
     rows.push([t.productId ?? "", t.skuCode, t.currentShelfStock ?? "", t.targetStock]);
   }
   return { fileName: `doudian-stock-sync-${todayStamp()}.xlsx`, buffer: buildSimpleXlsxBuffer("抖店批量改库存", rows), rowCount: rows.length - 1 };

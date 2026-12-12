@@ -151,7 +151,7 @@ function initialAuthedState() {
     analytics: { styleMetrics: [], excessStock: { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 }, auditLogs: [] },
     tickets: [], tasks: [], resolvedToday: [], selectedId: "",
     kitTrackingById: {}, kitTrackErrorById: {}, csSelectedId: "", csDraft: "", csLookupCard: null,
-    activeSettleBatchId: "", csvOrderRows: [], csvRefundRows: undefined, csvClosedRefundExternalIds: [],
+    activeSettleBatchId: "", csvOrderRows: [], csvRefundRows: undefined, csvClosedRefundExternalIds: [], csvClosedRefundEntries: [],
     csvOrderFileName: "", csvRefundFileName: "", csvStep12Summary: "", csvLogRows: [], csvLogFileName: "",
     csvStep3Summary: "", csvBills: [], csvBillFileName: "", csvStep4Summary: "",
     issuedDeviceBanner: null, lastDeletePreflight: null, wsRiskIncidents: [], wsRiskIncidentsLoading: false, logs: [],
@@ -173,7 +173,7 @@ export const STATE = {
   safeStock: { horizonDays: 5, sasaWeightPct: 70, plan: null, pushedSummary: "" },
   offlineShipWeaverId: "", newDeviceType: "win11_helper", newDeviceName: "",
   bagBindWeaver: "", bagBindQty: 50, showLegalEditor: false, showAllLowBagQueue: false,
-  lbTaskId: "", lbPhotoIdx: 0, lbCompareRef: false,
+  lbTaskId: "", lbPhotoIdx: 0, lbCompareRef: false, wsSyncWarning: "", healthError: "",
 };
 
 export function addLog(txt) { STATE.logs.unshift({ t: formatCstHHMM(Date.now()), txt }); if (STATE.logs.length > 20) STATE.logs.length = 20; }
@@ -326,10 +326,12 @@ function ensureVisibilitySyncListener() {
   });
 }
 
+/** @param {boolean | { force?: boolean }} [force] */
 export async function syncCredentialsToWorkstation(force = false) {
   if (!STATE.wsOnline || !isAdminAuthed()) return false;
   const credKey = `${STATE.endpointUrl}|${STATE.adminToken}`;
-  if (!(force === true || Boolean(force?.force)) && credKey === lastSyncedCredentialKey) return false;
+  const isForced = force === true || Boolean(typeof force === "object" && force?.force);
+  if (!isForced && credKey === lastSyncedCredentialKey) return false;
   pendingVisibilitySync = false;
   try {
     await callWorkstation("/api/workstation/config", { cloudEndpointUrl: STATE.endpointUrl, cloudAdminToken: STATE.adminToken });
@@ -594,7 +596,7 @@ export function loadStyleIntoStudio(skuCode) {
     royaltyYuan: yuan(st.royaltyFen, 0), trafficPct: Math.round(Number(st.trafficCommissionBp ?? 0) / 100),
     qcOwner: st.qcOwner || "reviewer_or_admin", douyinTemplateId: STATE.prod?.douyinTemplateId || "3858030749064233873",
     leafCategoryId: STATE.prod?.leafCategoryId || "1000005698", publishMode: "save_draft",
-    selectedYarns, activePartIdx: 0, parts, curPreviewRound: 0,
+    selectedYarns: /** @type {any} */ (selectedYarns), activePartIdx: 0, parts, curPreviewRound: 0,
   };
 }
 export const loadWeaversAndReviewers = () => authedLoad(

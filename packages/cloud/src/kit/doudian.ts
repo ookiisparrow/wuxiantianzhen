@@ -1,8 +1,100 @@
-import { COLLECTIONS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, formatDoudianAddressAlias, normalizeDoudianShopId, type AddressDoc, type DoudianAddrSyncState, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "./address.ts";
-import { findWhereChunked, type DbAdapter } from "./db.ts";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "./alerts.ts";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "./db.ts";
+import { shipmentId, weaverStockId } from "./ids.ts";
+import { cancelPendingDispatchOfferTx } from "./orderLifecycle.ts";
+import { releaseReservationsByDocIdsTx } from "./stockLock.ts";
+import { transitionDoc } from "./transition.ts";
 
 export const PENDING_ADDR_SYNC_STATES: ReadonlySet<DoudianAddrSyncState> = new Set(["pending_sync", "dirty_addr_changed"]);
+export async function resumeExpiredTimedPauses(db: DbAdapter, nowUtcMs: number): Promise<number> {
+  const paused = await db.findWhere<UserDoc>(
+    COLLECTIONS.USERS,
+    { funnelStage: "approved", acceptingOrders: false },
+    (u) => typeof u.pauseUntil === "number" && u.pauseUntil <= nowUtcMs && u.exitStatus !== "exiting" && u.exitStatus !== "exited",
+  );
+  let resumed = 0;
+  for (const w of paused) {
+    const upd = await db.atomicUpdate<UserDoc>(
+      COLLECTIONS.USERS,
+      w._id,
+      (cur) => !cur.acceptingOrders && typeof cur.pauseUntil === "number" && cur.pauseUntil <= nowUtcMs && cur.exitStatus !== "exiting" && cur.exitStatus !== "exited",
+      (cur) => {
+        const next: UserDoc = { ...cur, acceptingOrders: true, updatedAt: nowUtcMs };
+        delete next.pauseUntil;
+        return next;
+      },
+    );
+    if (upd.updated) resumed++;
+  }
+  return resumed;
+}
+export async function revertPendingOffersAndAlertDirtyAddress(
+  db: DbAdapter,
+  weaverId: string,
+  reasonLabel: string,
+  nowUtcMs: number,
+): Promise<{ revertedOfferCount: number; inFlightDouyinCount: number }> {
+  const offeredDouyin = await db.findWhere<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    { assignedWeaverId: weaverId, channel: "douyin_online", status: "offered" },
+  );
+  let revertedOfferCount = 0;
+  for (const offeredPkg of offeredDouyin) {
+    const reverted = await db.transaction(async (tx) => {
+      const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, offeredPkg._id);
+      if (!fresh || fresh.status !== "offered" || fresh.assignedWeaverId !== weaverId) return false;
+      const tr = await transitionDoc(
+        tx,
+        COLLECTIONS.ORDER_PACKAGES,
+        fresh,
+        "waiting_dispatch",
+        { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined },
+        nowUtcMs,
+      );
+      if (!tr.moved) return false;
+      if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, nowUtcMs, fresh.attemptCount);
+      if (fresh.reservedStockDocId || fresh.isReadyStockReuse) {
+        const stockDocIds = new Set<string>();
+        if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
+        if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(weaverId, item.skuCode));
+        if (stockDocIds.size > 0) {
+          const orderSet = new Set(fresh.orderIds);
+          await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, nowUtcMs);
+        }
+      }
+      return true;
+    });
+    if (reverted) revertedOfferCount++;
+  }
+  const inFlightDouyin = await db.findWhere<OrderPackageDoc>(
+    COLLECTIONS.ORDER_PACKAGES,
+    { assignedWeaverId: weaverId, channel: "douyin_online", status: { $in: ["making", "photo_review", "awaiting_seal", "ready_to_ship"] } },
+  );
+  if (inFlightDouyin.length > 0) {
+    const ships = await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, inFlightDouyin.map((pkg) => shipmentId(pkg._id)));
+    const scheduledIds = inFlightDouyin.filter((pkg) => ships.get(shipmentId(pkg._id))?.status === "pickup_scheduled").map((pkg) => pkg._id);
+    const sampleIds = inFlightDouyin.map((p) => p._id).slice(0, 5).join("、");
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_weaver_addr_dirty_${weaverId}`,
+      userId: weaverId,
+      role: "weaver",
+      type: "order_issue",
+      relatedId: scheduledIds[0] ?? inFlightDouyin[0]!._id,
+      content: `抖店织女 ${weaverId} ${reasonLabel}（已标为 dirty_addr_changed），当前仍有 ${inFlightDouyin.length} 个在途/待发抖店包裹${scheduledIds.length > 0 ? `（其中 ${scheduledIds.length} 个已预约取件：${scheduledIds.join("、")}，请核实旧地址取件风险）` : `（示例：${sampleIds}）`}，请尽快同步抖店新地址`,
+      nowUtcMs,
+      alertSeverity: "critical",
+    });
+    await emitAdminSystemAlert(db, {
+      alertId: `alert_weaver_addr_dirty_${weaverId}_${nowUtcMs}`,
+      scene: "weaver_doudian_address_dirty_inflight",
+      payload: { weaverId, reasonLabel, revertedOfferCount, inFlightCount: inFlightDouyin.length, scheduledPackageIds: scheduledIds, inFlightPkgIds: inFlightDouyin.map((p) => p._id) },
+      nowUtcMs,
+    });
+  }
+  return { revertedOfferCount, inFlightDouyinCount: inFlightDouyin.length };
+}
 export interface DoudianAddressTodoItem {
   userId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string; doudianAddrSyncState: DoudianAddrSyncState;
 }
@@ -20,8 +112,13 @@ export function countOccupiedSlotsFromWeavers(weavers: readonly UserDoc[], shopI
 export async function countOccupiedDoudianShopSlots(db: DbAdapter, shopId: string, excludeUserId?: string): Promise<number> {
   return countOccupiedSlotsFromWeavers(await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }), shopId, excludeUserId);
 }
-const pendingSyncWeavers = (liveWeavers: readonly UserDoc[], shopId?: string): UserDoc[] =>
-  liveWeavers.filter((w) => (!shopId || (w.doudianShopId ?? "D1") === shopId) && Boolean(w.doudianAddrSyncState && PENDING_ADDR_SYNC_STATES.has(w.doudianAddrSyncState)));
+const pendingSyncWeavers = (liveWeavers: readonly UserDoc[], shopId?: string): UserDoc[] => {
+  const normalizedShop = shopId ? normalizeDoudianShopId(shopId) : undefined;
+  return liveWeavers.filter((w) =>
+    (!normalizedShop || normalizeDoudianShopId(w.doudianShopId) === normalizedShop)
+    && PENDING_ADDR_SYNC_STATES.has(w.doudianAddrSyncState ?? "pending_sync"),
+  );
+};
 function formatTodoBase(w: UserDoc, fallbackName?: string): DoudianAddressTodoItem {
   const doudianShopId = w.doudianShopId ?? "D1", weaverNo = w.weaverNo ?? w._id;
   return {

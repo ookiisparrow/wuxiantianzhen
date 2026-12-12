@@ -22,7 +22,10 @@ export function evaluateWeaverPackageEligibility(weaver: EligibleWeaverCandidate
   if (opts.isStalledHead) return deny("stalled_head");
   if (weaver.creditScore < (opts.minCreditScore ?? DEFAULT_DISPATCH_MIN_CREDIT_SCORE)) return deny("low_credit_score");
   if (pkg.buyerUserId && pkg.buyerUserId === weaver._id) return deny("self_order");
-  if (pkg.channel === "douyin_online" && !isDoudianDispatchEligibleWeaver(weaver, normalizeDoudianShopId(pkg.doudianShopId))) return deny("doudian_ineligible");
+  if (
+    pkg.channel === "douyin_online" &&
+    !isDoudianDispatchEligibleWeaver(weaver, normalizeDoudianShopId(pkg.doudianShopId), { ignoreAcceptingOrders: Boolean(opts.ignoreAcceptingOrders) })
+  ) return deny("doudian_ineligible");
   if (!opts.skipEnrollmentCheck && opts.requiredEnrollmentSkus?.length) {
     const c = opts.certifiedStyleCodes;
     const has = (sku: string) => (c instanceof Set ? c.has(sku) : Array.isArray(c) && c.includes(sku));

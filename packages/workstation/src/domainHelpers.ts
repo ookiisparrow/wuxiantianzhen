@@ -1,12 +1,12 @@
 import {
   evaluateFourDispatchGates,
+  hasUrgentDoudianRiskTag,
   validateDoubleSnapshotEqual,
   type DoudianDispatchGroupItem,
+  type ParsedClosedRefundEntry,
 } from "@wxtz/shared";
 import type { DispatchPageSnapshot } from "./egoDriver.ts";
 import { chunkArray } from "./fsUtils.ts";
-
-const URGENT_TAG_RE = /催发货|明日达|优先发货|超时未发货/;
 
 export function parseGroupOrderIds(group: DoudianDispatchGroupItem, stripChildSuffix = false): string[] {
   return String(group.unscheduledCommaOrderIds ?? group.commaOrderIds ?? "")
@@ -16,15 +16,25 @@ export function parseGroupOrderIds(group: DoudianDispatchGroupItem, stripChildSu
 }
 
 export function isUrgentDispatchGroup(group: DoudianDispatchGroupItem, nowMs: number = Date.now()): boolean {
+  const unscheduledIds = new Set(parseGroupOrderIds(group));
+  const pkgs = group.packages ?? [];
+  const relevantPkgs = unscheduledIds.size > 0
+    ? pkgs.filter((p) => (p.externalOrderIds ?? []).some((id) => unscheduledIds.has(String(id).trim())))
+    : pkgs;
+  if (relevantPkgs.length > 0) {
+    const pkgUrgent = relevantPkgs.some(
+      (p) =>
+        Boolean(p.preferJdUrgentRelay) ||
+        (typeof p.promisedShipDeadlineAt === "number" && p.promisedShipDeadlineAt <= nowMs + 12 * 3600_000) ||
+        hasUrgentDoudianRiskTag(p.doudianRiskTags),
+    );
+    if (pkgUrgent) return true;
+    if (relevantPkgs.length < pkgs.length) return false;
+  }
   const rawRisk = String(group.riskLevel ?? "");
   if (rawRisk === "urgent" || rawRisk === "deadline_urgent" || group.preferJdUrgentRelay) return true;
   if (typeof group.earliestDeadlineAt === "number" && group.earliestDeadlineAt <= nowMs + 12 * 3600_000) return true;
-  return (group.packages ?? []).some(
-    (p) =>
-      Boolean(p.preferJdUrgentRelay) ||
-      (typeof p.promisedShipDeadlineAt === "number" && p.promisedShipDeadlineAt <= nowMs + 12 * 3600_000) ||
-      (p.doudianRiskTags ?? []).some((t) => URGENT_TAG_RE.test(t)),
-  );
+  return false;
 }
 
 export function filterDispatchGroups(
@@ -41,22 +51,43 @@ export function filterDispatchGroups(
   return out;
 }
 
+export function buildParentOrderIdByTarget(group: Pick<DoudianDispatchGroupItem, "packages">): Record<string, string> {
+  const parentOrderIdByTarget: Record<string, string> = {};
+  for (const pkg of group.packages ?? []) {
+    const exts = pkg.externalOrderIds ?? [];
+    const parents = pkg.parentExternalOrderIds ?? [];
+    for (let i = 0; i < exts.length; i++) {
+      const child = String(exts[i] ?? "").trim();
+      const parent = String(parents[i] ?? "").trim();
+      if (child && parent && parent !== child) parentOrderIdByTarget[child] = parent;
+    }
+  }
+  return parentOrderIdByTarget;
+}
+
 export function evaluateDispatchSnapshots(params: {
   targetOrderIds: readonly string[]; group: DoudianDispatchGroupItem;
   primaryCarrier: string; fallbackCarrier: string; maxFreightFen: number;
   liveRefundedOrderIds: readonly string[]; excludedCarriers?: readonly string[];
+  parentOrderIdByTarget?: Record<string, string>;
   firstSnapshot: DispatchPageSnapshot; secondSnapshot?: DispatchPageSnapshot;
   checkSecondEvenIfFirstFailed?: boolean;
 }): { gate1: ReturnType<typeof evaluateFourDispatchGates>; doubleSnapshotFailReason?: string } {
+  const parentMap = params.parentOrderIdByTarget ?? buildParentOrderIdByTarget(params.group);
+  const hasParentMap = Object.keys(parentMap).length > 0;
   const evalOne = (snap: DispatchPageSnapshot) =>
     evaluateFourDispatchGates({
       targetOrderIds: params.targetOrderIds, selectedOrderIds: snap.selectedOrderIds,
       weaverNo: params.group.weaverNo, matchedAddressOptions: snap.matchedAddressOptions,
       duplicateAddressDetected: snap.duplicateAddressDetected, verifiedUniqueCount: snap.verifiedUniqueAddressCount,
-      selectedAddressText: snap.selectedAddressText, selectedCarrierText: snap.selectedCarrierText,
+      selectedAddressText: snap.selectedAddressText,
+      ...(params.group.expectedSenderAddress ? { expectedSenderAddress: params.group.expectedSenderAddress } : {}),
+      selectedCarrierText: snap.selectedCarrierText,
+      ...(snap.unavailableCarriers?.length ? { unavailableCarriers: snap.unavailableCarriers } : {}),
       primaryCarrier: params.primaryCarrier, fallbackCarrier: params.fallbackCarrier,
       blockedCarriers: params.group.blockedCarriers,
       ...(params.excludedCarriers?.length ? { excludedCarriers: params.excludedCarriers } : {}),
+      ...(hasParentMap ? { parentOrderIdByTarget: parentMap } : {}),
       preferJdUrgentRelay: params.group.preferJdUrgentRelay,
       estimatedFreightFen: snap.estimatedFreightFen, perPackageFreightFen: snap.perPackageFreightFen,
       maxFreightFen: params.maxFreightFen, blockingAlerts: snap.blockingAlerts,
@@ -87,47 +118,105 @@ export interface CommitDouyinBatchSummary {
   autoDispatchedCount?: number; cancelPickupPendingPackageIds?: string[];
 }
 
+export function chunkOrdersByParent<TOrder extends { externalOrderId: string; parentExternalOrderId?: string }>(
+  orderRows: readonly TOrder[],
+  maxChunkSize: number,
+): TOrder[][] {
+  if (orderRows.length === 0) return [];
+  const limit = Math.max(1, Math.floor(maxChunkSize));
+  const groups: TOrder[][] = [];
+  const groupIdxByParent = new Map<string, number>();
+  for (const row of orderRows) {
+    const key = row.parentExternalOrderId?.trim() || row.externalOrderId.trim();
+    if (!key) {
+      groups.push([row]);
+      continue;
+    }
+    const idx = groupIdxByParent.get(key);
+    if (idx !== undefined) groups[idx]!.push(row);
+    else {
+      groupIdxByParent.set(key, groups.length);
+      groups.push([row]);
+    }
+  }
+  const chunks: TOrder[][] = [];
+  let current: TOrder[] = [];
+  for (const group of groups) {
+    if (current.length > 0 && current.length + group.length > limit) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(...group);
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 export async function commitDouyinBatchToCloud<
   TOrder extends { externalOrderId: string; parentExternalOrderId?: string },
   TRefund extends { externalOrderId: string; parentExternalOrderId?: string },
 >(params: {
   cloud: { invoke<T = unknown>(action: string, payload?: Record<string, unknown>): Promise<T> };
-  orderRows: readonly TOrder[]; refundRows: readonly TRefund[]; closedRefundExternalIds?: readonly string[];
+  orderRows: readonly TOrder[]; refundRows: readonly TRefund[];
+  closedRefundExternalIds?: readonly string[];
+  closedRefundEntries?: readonly ParsedClosedRefundEntry[];
   doudianShopId?: string; chunkSize?: number; closedChunkSize?: number;
   autoDispatchNow?: boolean; skipWhenAllEmpty?: boolean; shouldAbort?: () => boolean;
 }): Promise<CommitDouyinBatchSummary> {
   const chunkSize = Math.max(1, params.chunkSize ?? 250);
-  const orderChunks = chunkArray(params.orderRows, chunkSize);
+  const orderChunks = chunkOrdersByParent(params.orderRows, chunkSize);
   const refundChunks = chunkArray(params.refundRows, chunkSize);
 
   const activeRefundIdSet = new Set<string>();
+  const parentLevelRefundIdSet = new Set<string>();
   const refundsByKey = new Map<string, TRefund[]>();
-  const addRefundKey = (key: string | undefined, row: TRefund) => {
+  const indexRefundKey = (key: string | undefined, row: TRefund) => {
     const clean = key?.trim();
     if (!clean) return;
-    activeRefundIdSet.add(clean);
     const list = refundsByKey.get(clean);
     if (list) list.push(row); else refundsByKey.set(clean, [row]);
   };
   for (const r of params.refundRows) {
-    addRefundKey(r.externalOrderId, r);
-    addRefundKey(r.parentExternalOrderId, r);
+    const extId = r.externalOrderId.trim();
+    const parentId = r.parentExternalOrderId?.trim();
+    const isParentLevel = !parentId || extId === parentId;
+    if (extId) {
+      activeRefundIdSet.add(extId);
+      indexRefundKey(extId, r);
+    }
+    if (parentId) {
+      activeRefundIdSet.add(parentId);
+      indexRefundKey(parentId, r);
+    }
+    if (isParentLevel) {
+      if (extId) parentLevelRefundIdSet.add(extId);
+      if (parentId) parentLevelRefundIdSet.add(parentId);
+    }
   }
   for (const o of params.orderRows) {
     const oid = o.externalOrderId.trim();
     const opid = o.parentExternalOrderId?.trim();
-    if (oid && opid && (activeRefundIdSet.has(oid) || activeRefundIdSet.has(opid))) {
+    if (oid && opid && parentLevelRefundIdSet.has(opid)) {
       activeRefundIdSet.add(oid);
-      activeRefundIdSet.add(opid);
     }
   }
-  const cleanClosedIds = [...new Set(
-    (params.closedRefundExternalIds ?? [])
-      .map((s) => String(s ?? "").trim())
-      .filter((id) => Boolean(id) && !activeRefundIdSet.has(id)),
-  )];
-  const closedChunks = chunkArray(cleanClosedIds, Math.max(1, params.closedChunkSize ?? chunkSize));
-  if (params.skipWhenAllEmpty && !orderChunks.length && !refundChunks.length && !closedChunks.length) {
+  const cleanClosedEntryMap = new Map<string, ParsedClosedRefundEntry>();
+  for (const ce of params.closedRefundEntries ?? []) {
+    const extId = String(ce?.externalOrderId ?? "").trim();
+    const parentId = String(ce?.parentExternalOrderId ?? "").trim() || undefined;
+    if (!extId || activeRefundIdSet.has(extId) || (parentId && parentLevelRefundIdSet.has(parentId))) continue;
+    const key = `${extId}::${parentId ?? ""}`;
+    if (!cleanClosedEntryMap.has(key)) cleanClosedEntryMap.set(key, { externalOrderId: extId, ...(parentId ? { parentExternalOrderId: parentId } : {}) });
+  }
+  for (const rawId of params.closedRefundExternalIds ?? []) {
+    const extId = String(rawId ?? "").trim();
+    if (!extId || activeRefundIdSet.has(extId)) continue;
+    if ([...cleanClosedEntryMap.values()].some((e) => e.externalOrderId === extId)) continue;
+    cleanClosedEntryMap.set(`${extId}::`, { externalOrderId: extId });
+  }
+  const cleanClosedEntries = [...cleanClosedEntryMap.values()];
+  const closedEntryChunks = chunkArray(cleanClosedEntries, Math.max(1, params.closedChunkSize ?? chunkSize));
+  if (params.skipWhenAllEmpty && !orderChunks.length && !refundChunks.length && !closedEntryChunks.length) {
     return { createdPackages: 0, mergedOrders: 0, cancelledPreMake: 0 };
   }
 
@@ -154,14 +243,30 @@ export async function commitDouyinBatchToCloud<
     }
   };
 
-  if (!orderChunks.length && !refundChunks.length && !closedChunks.length) {
+  if (!orderChunks.length && !refundChunks.length && !closedEntryChunks.length) {
     await send({ orderRows: [], refundRows: [], confirmZeroRefundsToday: true, ...autoOpt(Boolean(params.autoDispatchNow)) });
   } else {
     for (const rc of refundChunks) {
       await send({ orderRows: [], refundRows: rc, confirmZeroRefundsToday: false, ...autoOpt(false) });
     }
-    for (const cc of closedChunks) {
-      await send({ orderRows: [], refundRows: [], closedRefundExternalIds: cc, confirmZeroRefundsToday, ...autoOpt(false) });
+    for (const cc of closedEntryChunks) {
+      const hasStructuredParent = cc.some((e) => Boolean(e.parentExternalOrderId));
+      const matchedRefundSet = new Set<TRefund>();
+      for (const ce of cc) {
+        for (const r of refundsByKey.get(ce.externalOrderId) ?? []) matchedRefundSet.add(r);
+        if (ce.parentExternalOrderId) {
+          for (const r of refundsByKey.get(ce.parentExternalOrderId) ?? []) matchedRefundSet.add(r);
+        }
+      }
+      const matchedRefunds = [...matchedRefundSet];
+      await send({
+        orderRows: [],
+        refundRows: matchedRefunds,
+        closedRefundExternalIds: [...new Set(cc.map((e) => e.externalOrderId))],
+        ...(hasStructuredParent ? { closedRefundEntries: cc } : {}),
+        confirmZeroRefundsToday: matchedRefunds.length === 0 && confirmZeroRefundsToday,
+        ...autoOpt(false),
+      });
     }
     for (let i = 0; i < orderChunks.length; i++) {
       const chunk = orderChunks[i]!;

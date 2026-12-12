@@ -6,6 +6,15 @@ export const STOCK_RESERVE_TTL_MS = 15 * MINUTE_MS;
 export function isRestockableStyle(style?: Pick<StyleDoc, "riskClass"> | null): boolean {
   return Boolean(style) && style!.riskClass !== "trial";
 }
+export function isRestockablePackageItem(
+  item: Pick<OrderPackageDoc["itemsSnapshot"][number], "skuCode" | "customSpec">,
+  style?: Pick<StyleDoc, "riskClass"> | null,
+): boolean {
+  if (!isRestockableStyle(style)) return false;
+  if (item.customSpec?.text && item.customSpec.text.trim().length > 0) return false;
+  if (/-CUST$/i.test(String(item.skuCode || "").trim())) return false;
+  return true;
+}
 type Reservation = WeaverStockDoc["reservations"][number];
 const computeOldestCreatedAt = (items: readonly WeaverStockDoc["items"][number][], fallbackMs: number): number =>
   items.reduce((m, it) => (it.createdAt < m ? it.createdAt : m), items[0]?.createdAt ?? fallbackMs);
@@ -16,24 +25,195 @@ function partitionReservations(reservations: readonly Reservation[], pred: (r: R
   return { keep, matchedQty };
 }
 const isExpiredUnpaidAt = (now: number, excludeOrderId?: string) => (r: Reservation) => !r.paid && r.expireAt <= now && r.orderId !== excludeOrderId;
+function totalClawbackDebt(cur: WeaverStockDoc): number {
+  let sum = 0;
+  for (const v of Object.values(cur.clawbackDebtByPkg ?? {})) {
+    if (typeof v === "number" && v > 0) sum += v;
+  }
+  return sum;
+}
+function absorbFreedIntoClawbackDebt(
+  cur: WeaverStockDoc,
+  freedQty: number,
+): { netAvailableGain: number; nextClawedBackByPkg?: Record<string, number>; nextClawbackDebtByPkg?: Record<string, number>; absorbedQty: number } {
+  if (freedQty <= 0 || !cur.clawbackDebtByPkg) {
+    return { netAvailableGain: freedQty, nextClawedBackByPkg: cur.clawedBackByPkg, nextClawbackDebtByPkg: cur.clawbackDebtByPkg, absorbedQty: 0 };
+  }
+  const debtMap: Record<string, number> = { ...cur.clawbackDebtByPkg };
+  const clawedMap: Record<string, number> = { ...(cur.clawedBackByPkg ?? {}) };
+  let rem = freedQty;
+  let absorbedQty = 0;
+  for (const [pkgId, debt] of Object.entries(debtMap)) {
+    if (rem <= 0) break;
+    if (typeof debt !== "number" || debt <= 0) { delete debtMap[pkgId]; continue; }
+    const take = Math.min(rem, debt);
+    rem -= take;
+    absorbedQty += take;
+    clawedMap[pkgId] = (clawedMap[pkgId] ?? 0) + take;
+    const left = debt - take;
+    if (left > 0) debtMap[pkgId] = left;
+    else delete debtMap[pkgId];
+  }
+  return {
+    netAvailableGain: rem,
+    nextClawedBackByPkg: Object.keys(clawedMap).length > 0 ? clawedMap : undefined,
+    nextClawbackDebtByPkg: Object.keys(debtMap).length > 0 ? debtMap : undefined,
+    absorbedQty,
+  };
+}
 function applyReclaimAndReserve(cur: WeaverStockDoc, expired: (r: Reservation) => boolean, newRes: Reservation, now: number): WeaverStockDoc {
   const { keep, matchedQty: freed } = partitionReservations(cur.reservations, expired);
-  return { ...cur, availableQty: cur.availableQty + freed - newRes.qty, reservedQty: Math.max(0, cur.reservedQty - freed) + newRes.qty, reservations: [...keep, newRes], version: cur.version + 1, updatedAt: now };
+  const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, freed);
+  return {
+    ...cur,
+    availableQty: cur.availableQty + netAvailableGain - newRes.qty,
+    reservedQty: Math.max(0, cur.reservedQty - freed) + newRes.qty,
+    reservations: [...keep, newRes],
+    ...(nextClawedBackByPkg ? { clawedBackByPkg: nextClawedBackByPkg } : { clawedBackByPkg: undefined }),
+    ...(nextClawbackDebtByPkg ? { clawbackDebtByPkg: nextClawbackDebtByPkg } : { clawbackDebtByPkg: undefined }),
+    version: cur.version + 1, updatedAt: now,
+  };
 }
 export async function registerCancelledPackageToWeaverStock(db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number): Promise<void> {
   if (!pkg.assignedWeaverId) return;
+  const qtyBySku = new Map<string, number>();
   for (const item of pkg.itemsSnapshot) {
     if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
-    const id = weaverStockId(pkg.assignedWeaverId, item.skuCode);
-    const newItems: WeaverStockDoc["items"] = Array.from({ length: item.qty }, () => ({ sourceType: "cancelled_order" as const, sourcePkgId: pkg._id, createdAt: nowUtcMs }));
-    if (!(await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id))) {
-      if ((await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { _id: id, weaverId: pkg.assignedWeaverId, skuCode: item.skuCode, availableQty: item.qty, reservedQty: 0, reservations: [], items: newItems, oldestCreatedAt: nowUtcMs, version: 1, updatedAt: nowUtcMs })).inserted) continue;
-    }
-    await db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id, (cur) => !cur.items.some((i) => i.sourcePkgId === pkg._id), (cur) => {
-      const mergedItems = [...cur.items, ...newItems], wasEmpty = cur.availableQty + cur.reservedQty === 0 || cur.items.length === 0;
-      return { ...cur, availableQty: cur.availableQty + item.qty, items: mergedItems, oldestCreatedAt: wasEmpty ? nowUtcMs : computeOldestCreatedAt(mergedItems, nowUtcMs), version: cur.version + 1, updatedAt: nowUtcMs };
-    });
+    qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
   }
+  for (const [skuCode, totalQty] of qtyBySku.entries()) {
+    const id = weaverStockId(pkg.assignedWeaverId, skuCode);
+    const newItems: WeaverStockDoc["items"] = Array.from({ length: totalQty }, () => ({ sourceType: "cancelled_order" as const, sourcePkgId: pkg._id, createdAt: nowUtcMs }));
+    if (!(await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id))) {
+      if ((await db.insert<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, {
+        _id: id, weaverId: pkg.assignedWeaverId, skuCode, availableQty: totalQty, reservedQty: 0, reservations: [], items: newItems,
+        creditedByPkg: { [pkg._id]: totalQty }, oldestCreatedAt: nowUtcMs, version: 1, updatedAt: nowUtcMs,
+      })).inserted) continue;
+    }
+    await db.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, id,
+      (cur) => !cur.items.some((i) => i.sourcePkgId === pkg._id) && !(cur.creditedByPkg && (cur.creditedByPkg[pkg._id] ?? 0) > 0),
+      (cur) => {
+        const mergedItems = [...cur.items, ...newItems], wasEmpty = cur.availableQty + cur.reservedQty === 0 || cur.items.length === 0;
+        return {
+          ...cur,
+          availableQty: cur.availableQty + totalQty,
+          items: mergedItems,
+          creditedByPkg: { ...(cur.creditedByPkg ?? {}), [pkg._id]: totalQty },
+          oldestCreatedAt: wasEmpty ? nowUtcMs : computeOldestCreatedAt(mergedItems, nowUtcMs),
+          version: cur.version + 1, updatedAt: nowUtcMs,
+        };
+      },
+    );
+  }
+}
+export async function reverseCancelledPackageWeaverStock(
+  db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number,
+): Promise<{ reversedQty: number; shortageQty: number }> {
+  if (!pkg.assignedWeaverId) return { reversedQty: 0, shortageQty: 0 };
+  const qtyBySku = new Map<string, number>();
+  for (const item of pkg.itemsSnapshot) {
+    if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
+    qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
+  }
+  let reversedQty = 0, shortageQty = 0;
+  for (const [skuCode] of qtyBySku.entries()) {
+    const id = weaverStockId(pkg.assignedWeaverId, skuCode);
+    let skuReversed = 0, skuShortage = 0;
+    await db.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, id,
+      (cur) => {
+        const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
+        const alreadyClawed = cur.clawedBackByPkg?.[pkg._id] ?? 0;
+        const alreadyDebt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
+        return credited > alreadyClawed + alreadyDebt;
+      },
+      (cur) => {
+        const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
+        const alreadyClawed = cur.clawedBackByPkg?.[pkg._id] ?? 0;
+        const alreadyDebt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
+        const remainingToClaw = Math.max(0, credited - alreadyClawed - alreadyDebt);
+        const canRemove = Math.min(cur.availableQty, remainingToClaw);
+        skuReversed = canRemove;
+        skuShortage = remainingToClaw - canRemove;
+        let toDrop = canRemove;
+        const remainingItems = cur.items.filter((i) => {
+          if (i.sourcePkgId === pkg._id && toDrop > 0) { toDrop--; return false; }
+          return true;
+        });
+        const nextClawed = { ...(cur.clawedBackByPkg ?? {}), [pkg._id]: alreadyClawed + canRemove };
+        const nextDebt = skuShortage > 0
+          ? { ...(cur.clawbackDebtByPkg ?? {}), [pkg._id]: alreadyDebt + skuShortage }
+          : cur.clawbackDebtByPkg;
+        return {
+          ...cur,
+          availableQty: Math.max(0, cur.availableQty - canRemove),
+          items: remainingItems,
+          clawedBackByPkg: nextClawed,
+          ...(nextDebt && Object.keys(nextDebt).length > 0 ? { clawbackDebtByPkg: nextDebt } : {}),
+          oldestCreatedAt: computeOldestCreatedAt(remainingItems, nowUtcMs),
+          version: cur.version + 1,
+          updatedAt: nowUtcMs,
+        };
+      },
+    );
+    reversedQty += skuReversed;
+    shortageQty += skuShortage;
+  }
+  return { reversedQty, shortageQty };
+}
+export async function restoreClawedBackWeaverStockTx(db: DbAdapter, pkg: OrderPackageDoc, nowUtcMs: number): Promise<number> {
+  if (!pkg.assignedWeaverId) return 0;
+  const qtyBySku = new Map<string, number>();
+  for (const item of pkg.itemsSnapshot) {
+    if (!Number.isInteger(item.qty) || item.qty <= 0) continue;
+    qtyBySku.set(item.skuCode, (qtyBySku.get(item.skuCode) ?? 0) + item.qty);
+  }
+  let restoredTotal = 0;
+  for (const [skuCode, totalQty] of qtyBySku.entries()) {
+    const id = weaverStockId(pkg.assignedWeaverId, skuCode);
+    const existing = await db.get<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id);
+    if (!existing) {
+      await registerCancelledPackageToWeaverStock(db, { ...pkg, itemsSnapshot: pkg.itemsSnapshot.filter((i) => i.skuCode === skuCode) }, nowUtcMs);
+      restoredTotal += totalQty;
+      continue;
+    }
+    let skuRestored = 0;
+    const res = await db.atomicUpdate<WeaverStockDoc>(
+      COLLECTIONS.WEAVER_STOCK, id,
+      (cur) => {
+        const clawed = cur.clawedBackByPkg?.[pkg._id] ?? 0;
+        const debt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
+        const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
+        return clawed > 0 || debt > 0 || credited === 0;
+      },
+      (cur) => {
+        const clawed = cur.clawedBackByPkg?.[pkg._id] ?? 0;
+        const debt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
+        const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
+        const toAdd = credited === 0 ? totalQty : clawed;
+        skuRestored = toAdd;
+        const newItems: WeaverStockDoc["items"] = Array.from({ length: toAdd }, () => ({ sourceType: "cancelled_order" as const, sourcePkgId: pkg._id, createdAt: nowUtcMs }));
+        const mergedItems = [...cur.items, ...newItems];
+        const wasEmpty = cur.availableQty + cur.reservedQty === 0 || cur.items.length === 0;
+        const nextClawed = { ...(cur.clawedBackByPkg ?? {}) }; delete nextClawed[pkg._id];
+        const nextDebt = { ...(cur.clawbackDebtByPkg ?? {}) }; delete nextDebt[pkg._id];
+        return {
+          ...cur,
+          availableQty: cur.availableQty + toAdd,
+          items: mergedItems,
+          creditedByPkg: { ...(cur.creditedByPkg ?? {}), [pkg._id]: credited === 0 ? totalQty : credited },
+          clawedBackByPkg: Object.keys(nextClawed).length > 0 ? nextClawed : undefined,
+          clawbackDebtByPkg: Object.keys(nextDebt).length > 0 ? nextDebt : undefined,
+          oldestCreatedAt: wasEmpty ? nowUtcMs : computeOldestCreatedAt(mergedItems, nowUtcMs),
+          version: cur.version + 1,
+          updatedAt: nowUtcMs,
+        };
+      },
+    );
+    if (res.updated) restoredTotal += skuRestored;
+  }
+  return restoredTotal;
 }
 export async function restockFilteredItemsTx(
   db: DbAdapter, pkg: OrderPackageDoc, pred: (item: OrderPackageDoc["itemsSnapshot"][number]) => boolean, nowUtcMs: number,
@@ -48,7 +228,11 @@ export async function reserveReadyStock(db: DbAdapter, params: { weaverId: strin
   const now = params.nowUtcMs ?? Date.now(), expired = isExpiredUnpaidAt(now);
   const res = await db.atomicUpdate<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK, weaverStockId(params.weaverId, params.skuCode),
-    (cur) => !cur.reservations.some((r) => r.orderId === params.orderId) && cur.availableQty + partitionReservations(cur.reservations, expired).matchedQty >= params.qty,
+    (cur) => {
+      const freed = partitionReservations(cur.reservations, expired).matchedQty;
+      const netGain = Math.max(0, freed - totalClawbackDebt(cur));
+      return !cur.reservations.some((r) => r.orderId === params.orderId) && cur.availableQty + netGain >= params.qty;
+    },
     (cur) => applyReclaimAndReserve(cur, expired, { orderId: params.orderId, qty: params.qty, expireAt: now + STOCK_RESERVE_TTL_MS }, now),
   );
   return { reserved: res.updated, doc: res.doc };
@@ -66,7 +250,13 @@ export async function commitPaidStockReservationStrict(
   let outcome: "committed" | "reclaimed" | "exhausted" = "exhausted";
   const res = await db.atomicUpdate<WeaverStockDoc>(
     COLLECTIONS.WEAVER_STOCK, targetId,
-    (cur) => cur.reservations.some((r) => r.orderId === params.orderId) || (fallbackQty !== undefined && cur.availableQty + partitionReservations(cur.reservations, expired).matchedQty >= fallbackQty),
+    (cur) => {
+      if (cur.reservations.some((r) => r.orderId === params.orderId)) return true;
+      if (fallbackQty === undefined) return false;
+      const freed = partitionReservations(cur.reservations, expired).matchedQty;
+      const netGain = Math.max(0, freed - totalClawbackDebt(cur));
+      return cur.availableQty + netGain >= fallbackQty;
+    },
     (cur) => {
       if (cur.reservations.some((r) => r.orderId === params.orderId)) {
         outcome = "committed";
@@ -89,7 +279,16 @@ export async function releaseReservationsByDocIdsTx(db: DbAdapter, docIds: reado
     const res = await db.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, id, (cur) => cur.reservations.some(matches), (cur) => {
       const { keep, matchedQty } = partitionReservations(cur.reservations, matches);
       freed = matchedQty;
-      return { ...cur, availableQty: cur.availableQty + matchedQty, reservedQty: Math.max(0, cur.reservedQty - matchedQty), reservations: keep, version: cur.version + 1, updatedAt: nowUtcMs };
+      const { netAvailableGain, nextClawedBackByPkg, nextClawbackDebtByPkg } = absorbFreedIntoClawbackDebt(cur, matchedQty);
+      return {
+        ...cur,
+        availableQty: cur.availableQty + netAvailableGain,
+        reservedQty: Math.max(0, cur.reservedQty - matchedQty),
+        reservations: keep,
+        clawedBackByPkg: nextClawedBackByPkg,
+        clawbackDebtByPkg: nextClawbackDebtByPkg,
+        version: cur.version + 1, updatedAt: nowUtcMs,
+      };
     });
     if (res.updated && freed > 0) { releasedUnits += freed; touchedDocs++; }
   }
