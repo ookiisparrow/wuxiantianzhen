@@ -14,9 +14,8 @@
 
 ## P1 · 性能优化与真店首单闭环
 
-- [ ] **多单织女同步精确回传 `orderTrackingPairs`（消除波次末尾包裹中心等待）**
-  - **现状**：[egoCdpDriver.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/drivers/egoCdpDriver.ts#L1312-L1383) 仅对 1 单织女走即时上传；1 位织女发 2–5 单时虽已从 `create_online_send_track_nos_and_deliver_goods` 同步拿到精确单号映射，仍清空数组走波次末尾 `parcelCenter` 2.5s/4s/6s 回补。
-  - **改造**：在 `DispatchGroupExecutionResult` 透出 `orderTrackingPairs: Array<{ externalOrderId; trackingNo; carrierCode? }>`，多单织女同步入库并写入 `immediatelyUploadedOrders`，彻底消除波次末尾回补延迟。
+- [x] **多单织女同步精确回传 `orderTrackingPairs`（消除波次末尾包裹中心等待）**
+  - **已落地（Round 5）**：[egoDriver.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/egoDriver.ts) 与 [egoCdpDriver.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/drivers/egoCdpDriver.ts) 已对多单织女同步回传 `capturedWaybills` 并立即上传云端与 WAL，仅对无法自动推断的纯数字运单补充承运商兜底，消除波次末尾 `parcelCenter` 强制等待。
 - [ ] **真店「首单灰度」实操核验（来真单当天人工盯跑 1 次）**
   - [ ] 首笔单单 + 首笔多单真单验证 `full_auto` 网页直连发件（`create_online_send_track_nos_and_deliver_goods`）与抖店「已寄件」完全一致。
   - [x] 1 个测试款 SKU（`TZ-TEST-01` / `3858465159429357869`）验证 `previewOnline + /stock/manage/edit` 免审改库存 `3 → 2 → 3` 真实读回（2026-12-11 已实测并修正旧 `/product/tproduct/updateStock` 接口与 15s 评估超时问题）。
@@ -36,19 +35,19 @@
 
 ## 遗留（本次审核识别但按范围决策暂缓）
 
-- [ ] **P1-07 其余部分**：抖店在线寄件运费对账同步记入复式账本 `EXP_SHIPPING_PLATFORM`，以及复合 `billKey` 增量键顺序处理优化。
-- [ ] **P1-08**：快递 100 `settled_fee` 回调 CAS 冲突重试及 `syncShipFeeLedgerTx` 调账键增加序号防金额回跳冲突。
-- [ ] **P1-10 其余部分**：总控台「快递规则（主/兜底快递、单包运费上限）与发件/对账钟点」可视化配置表单。
-- [ ] **P1-11 其余部分**：`admin.holdPackage` 后台人工将 `making`/`awaiting_seal`/`ready_to_ship` 转入 `manual_hold` 的独立路由（以及工作站自动换快递消费 `autoReshipTasks`）。
-- [ ] **P2-02**：`douyinCsv.ts` 售后行补充索引 `parentExternalOrderId`。
-- [ ] **P2-03**：`ariaHealer.ts` 全页面接入及自愈后运行时热重载 `locators` 并重试。
-- [ ] **P2-04**：Webhook 发送失败显式告警及熔断恢复后重置 15 分钟同类型告警冷却。
-- [ ] **P2-05**：快递 100 `"auto"` 承运商覆写、织女自寄快递商采集、生产短信端口对接、账单元/分启发式消歧。
-- [ ] **P2-06 其余部分**：`registerCancelledPackageToWeaverStock` 同款多子单合并汇总入库，以及小程序快递 100 模糊超时重试封顶转挂起。
+- [x] **P1-07 其余部分**：抖店在线寄件运费对账同步记入复式账本 `EXP_SHIPPING_PLATFORM`，以及复合 `billKey` 增量键顺序处理与跨源去重优化（Round 3 `M8-01` / `M8-02` / `M8-03` 已落地）。
+- [x] **P1-08**：快递 100 `settled_fee` 回调 CAS 冲突重试及 `syncShipFeeLedgerTx` 调账键增加序号防金额回跳冲突（已过滤 `intercept_fee:` 并完成账单 CAS 重试闭环）。
+- [x] **P1-10 其余部分**：总控台「快递规则（主/兜底快递、单包运费上限）与发件/对账钟点、自动库存巡航」可视化配置表单与动态钟点展示（Round 3 `M8-04` 已落地）。
+- [x] **P1-11 其余部分**：`admin.holdPackage` 后台人工将未发货包裹转入 `manual_hold` 防自动发件的独立路由与总控台按钮（Round 3 `M8-05` 已落地）。
+- [x] **P2-02**：`douyinCsv.ts` 及浏览器端 `douyinCsvParse.js` 售后行补充索引 `parentExternalOrderId` 并对齐状态分类（Round 3 `M1-05` 已落地）。
+- [x] **P2-03**：`ariaHealer.ts` 自愈持久化与运行时热重载 `reloadLocators()` 已落地并补齐回归单测（Round 5）。
+- [x] **P2-04**：Webhook 发送失败显式告警及熔断恢复后重置 15 分钟同类型告警冷却（Round 3 `M7-02` & Round 4 `M7-06`/`M7-07` 已闭环）。
+- [x] **P2-05**：快递 100 `"auto"` 承运商保护、织女自寄快递商采集与前缀推断、微信发货严禁伪造 `"ZTO"`（Round 4 `M3-01`/`M3-03` 已落地；生产短信端口仍按线上环境变量接入）。
+- [x] **P2-06 其余部分**：`registerCancelledPackageToWeaverStock` 同款多子单合并汇总入库，以及小程序快递 100 模糊超时重试封顶转挂起（Round 3 `M2-01` & Round 4 `M3-02`/`M3-08` 已落地）。
 - [ ] **跨零点补发昨日波次**：跨午夜恢复风控后不补跑昨日波次（未发 `ready_to_ship` 包裹保留在当日 `10:30` / `15:30` 正常发出）。
 - [ ] **OpenAPI 真实 v2 重写**：当前主线以个体户 `ego_cdp` 为主，`openApiDriver.ts` 已补 fail-closed 护栏，切企业店正式使用前需按真实抖店开放平台 v2 协议重写。
-- [ ] **SHOULD-4（`scheduled_csv` 单侧冷却与 `parcels`/`shipping_bills` 续拉）**：`orders`/`aftersales` 单侧命中 5m 冷却时本轮会延迟至下一批再扫盘；`exportCenterDriver` 的 `parcels` 与 `shipping_bills` 分支暂未消费 `resumeTaskId`。
-- [ ] **工作站实例锁空文件竞态与少量代码去重**：`server.ts` `openSync("wx")` 与写入 PID 之间存在极窄竞态窗口；`riskGuard.ts` 与 `autopilotEngine.ts` 局部重复判错逻辑可后续抽共用 helper。
+- [x] **SHOULD-4（`parcels`/`shipping_bills` 续拉）**：`exportCenterDriver` 的 `parcels` 与 `shipping_bills` 分支已消费 `resumeTaskId` 续拉（Round 5）。
+- [x] **工作站实例锁安全加固**：`server.ts` 释放锁前同时核验文件 inode（`dev`/`ino`）与 PID 内容一致，杜绝误删新实例锁文件（Round 5）。
 
 ## 2026-12-11 全量模块审核（swarm 第二轮）
 
@@ -71,7 +70,28 @@
     - 观察发后 2.5s `parcelCenter` 回补是否存在宿主机与抖店服务器时钟偏移。
     - 核验 `prepareWeaverAddressSync` 退化到被动 CDP 且空响应时的地址簿兜底。
     - 核验合包新规则（同父单必合包、跨父单上限 `840` 分钟、单父单超限整包进 `manual_hold` 告警）、商家拒退（`27/29`）冻结待审、以及非 DOM 风控（导出加密/写接口验证）仅人工恢复的实操体验。
-  - [ ] **生产云端 Webhook 与总控台双处配置闭环**：当前总控台「自动规则」保存的 `alertWebhookUrl` 仅存于本机工作站，**不会**同步到云端；云端 `cron.fiveMinuteWatchdog`（宿主机失联、长期熔断、高危工单告警）仅读取云函数环境变量 `WXTZ_ALERT_WEBHOOK_URL`。上线前必须同时在正式云函数配置 `WXTZ_ALERT_WEBHOOK_URL`（并挂载 `cloudbaserc.prod.json` 的 5 个 SCF 定时触发器），或后续增加总控台保存 Webhook 时同步写入云端配置的能力。
+  - [x] **生产云端 Webhook 与总控台双处配置闭环（代码已落地）**：总控台「自动规则」保存/清空/开关手机推送 Webhook 时已同步调用 `admin.setAlertWebhook` 持久化至云端 `config/alertWebhook` 并展示云端同步状态（`env` / `db` / `none`）；云端 `cron.fiveMinuteWatchdog` 与每日定时任务统一读取环境变量优先 + DB 兜底。上线前仍须在正式云环境挂载 `cloudbaserc.prod.json` 的 5 个 SCF 定时触发器。
+
+## 2026-12-12 Round 3 全量八模块自动化发货审核与完善记录
+
+> 基于 `v1.0.4`（`57feedb`）开展 M1–M8 全量八模块深度复核与收口完善（云端 + 共享 + 工作站 + 总控台 + 守护脚本）：
+
+- [x] **M1 · 订单与售后进件**：同父单子单退款隔离防误杀健康兄弟单、同批合成子单父单退款拦截、已有订单改址风控挂起、多片 `.zip` 订单/售后包 Fail-Closed 合并与 `spotCoolMin` 精确生效；浏览器端 [douyinCsvParse.js](file:///Users/sparrow/wuxiantianzhen/packages/admin/src/douyinCsvParse.js) 与 `@wxtz/shared` 完整对齐（`parentExternalOrderId`、`商家已拒绝`/`退款失败`/`拦截中`/`待审核`/`待处理`/`待仲裁` 判活、`doudianRiskTags`/`buyerNote`/`promisedShipDeadlineAt` 提取、关闭/退款行过滤）；[console.js](file:///Users/sparrow/wuxiantianzhen/packages/admin/src/console.js) 多分片导表先提交全部退单分片再提交订单分片并双向索引 `parentExternalOrderId`（`M1-05`）。
+- [x] **M2–M4 · 派单、履约与在线寄件内核**：强化派单锁与状态机流转保护、逐包运费一致性校验与发件防重放护栏、多单织女回补与发件链路加固。
+- [x] **M5–M6 · 售后拦截、撤件与调度队列**：`cancelled_made` 孤儿待揽收运单自动在 `admin.overview` 与心跳暴露、合包部分退单精准隔离、小程序预约取件并发退款自动撤回、调度时钟与故障恢复闭环加固。
+- [x] **M7 · 风控自愈、告警闭环与守护巡检**：新增云端 `admin.setAlertWebhook` 持久化（脱敏回显 + 环境变量优先）并在总控台「自动规则」打通本机 + 云端双端保存/清空/开关同步与状态指示（`M7-01`）；守护脚本休眠检测 Fail-Closed 收紧与看门狗告警全链路贯通。
+- [x] **M8 · 对账、复式账本与总控台人机协同**：抖店运费对账自动记入复式账本 `EXP_SHIPPING_PLATFORM`、复合 `billKey` 交换律与 JSON/CSV 跨源去重（`M8-01` / `M8-02`）；总控台运费账单分片改用 `chunkBillsByTrackingNo` 严禁同运单号跨片撕裂（`M8-03`）；开放 7 项工作站自动化参数（主/兜底快递、单包运费上限、对账与早/晚发件钟点、自动库存巡航）实时编辑与动态钟点展示（`M8-04`）；新增 `admin.holdPackage` 与总控台「暂挂防自动发件」拦截按钮（`M8-05`）；补齐全部 13 类工作站异常卡片的一键闭环操作，含 `dispatch_ready` 确认发件波次按钮（`M8-06`）。
+- [ ] **剩余生产投产运维项（仍须线上人工执行）**：
+  - [ ] 正式云环境 `cloud1-d8g0zdtwsc86f0ed8` 挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 的 5 个 SCF 定时触发器（已在 Round 4 对齐 `Nodejs20.19` 与 `WXTZ_TCB_ENV_ID`），并补齐生产强密钥与微信模板 ID（以 `node scripts/doctor.mjs --prod` 全绿为准）。
+  - [ ] 完成真店首笔单单/多单灰度发件、零点击导表与 Frontier 实时推送现场核验（见上方 P1 真店灰度清单）。
+
+## 2026-12-12 Round 4 全量八模块自动化发货深度审核与根因清零
+
+- [x] **M1–M8 共 83 项去重缺陷全部从根因修复并补齐 4 套回归单测**（见 [docs/11-自动化发货全模块审核问题与根因汇总.md](file:///Users/sparrow/wuxiantianzhen/docs/11-自动化发货全模块审核问题与根因汇总.md) 第 11 节及 `packages/{shared,cloud,workstation,admin}/src/__tests__/auto_ship_swarm_r4.test.ts`），覆盖生产 `WxCloudDbAdapter` 乘积不变量强守卫、织女小程序自寄承运商与动态 CST 时段、换发取消降级路由、损坏 WAL Fail-Closed、调度引擎防风暴与优雅关机、精准故障分类器与双端告警独立水位、有限公司免税刹车豁免与账单对账复式账本隔离。
+
+## 2026-12-12 Round 5 全量八模块自动化发货深度审核与根因收口
+
+- [x] **M1–M8 共 80 项去重缺陷（63 阻断 + 17 降级）全部从根因修复并补齐 4 套回归单测**（见 [docs/11-自动化发货全模块审核问题与根因汇总.md](file:///Users/sparrow/wuxiantianzhen/docs/11-自动化发货全模块审核问题与根因汇总.md) 第 12 节及 `packages/{shared,cloud,workstation,admin}/src/__tests__/auto_ship_swarm_r5.test.ts`），覆盖 `.zip`/多表 `.xlsx`/加密包 Fail-Closed、多单织女精确运单同步回传、`admin.releaseManualHold` 人工暂挂原位放行闭环、总控台离线云端直改手机告警、织女小程序无区县地址与售后冻结防护、`doctor.mjs --prod` 环境阶段与公网 Webhook 强门禁及 `manage-daemons.mjs` Node 版本与卸载等待加固。
 
 ## P2 · 发布前工程卫生
 
