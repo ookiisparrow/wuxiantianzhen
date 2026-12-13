@@ -1,0 +1,1931 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#FFFFFF" />
+<title>无限天真 · 织女端减步防错 UX 优化提案 v12</title>
+<style>
+  :root {
+    --bg: #F5F6F8;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --stage-bg: #EAEDF2;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --wx-green: #07C160;
+    --wx-green-btn: #148048;
+    --wx-green-soft: #E9F9F0;
+    --focus-ring: #293B63;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #B8DCC5;
+    --warn: #945610;
+    --warn-soft: #FCF4E6;
+    --warn-line: #E8CFA2;
+    --bad: #C43626;
+    --bad-soft: #FCECE9;
+    --bad-line: #EABBB4;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.64);
+    --ink-sub: rgba(17, 24, 39, 0.46);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --l0-bg: #FFFFFF;
+    --l0-paused-bg: #FDF5E6;
+    --l1-shadow: 0 1px 2px rgba(17, 24, 39, 0.04), 0 6px 20px rgba(41, 59, 99, 0.07);
+    --l2-bg: #EAEFF5;
+
+    --font-hero: 34px;
+    --font-h1: 22px;
+    --font-body: 17px;
+    --font-sub: 15px;
+    --font-desc: 14px;
+    --font-cap: 12px;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --dur-press: 120ms;
+    --dur-enter: 180ms;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    background: var(--stage-bg);
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior: none;
+  }
+
+  button, [role="radio"], [role="switch"], [role="tab"] {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    touch-action: manipulation;
+  }
+  input, a { touch-action: manipulation; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+  .stage {
+    height: 100vh; height: 100dvh; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    gap: 28px; padding: 16px 24px;
+  }
+
+  /* ===== 375x812 Phone Frame ===== */
+  .phone {
+    width: 375px; height: min(812px, calc(100vh - 32px)); min-height: 667px;
+    background: var(--bg); color: var(--ink); border-radius: 44px;
+    box-shadow: 0 0 0 8px #1E222B, 0 24px 56px rgba(17, 24, 39, 0.20);
+    overflow: hidden; overflow: clip;
+    position: relative; display: flex; flex-direction: column; flex-shrink: 0;
+    transition: background-color var(--dur-enter) var(--ease-out);
+  }
+  .phone.dark-pattern {
+    --bg: #151922;
+    --card: #1E2430;
+    --soft: #262E3D;
+    --brand: #5C83D6;
+    --brand-dark: #4368B8;
+    --brand-soft: rgba(92, 131, 214, 0.22);
+    --brand-line: rgba(142, 178, 245, 0.36);
+    --line: rgba(255, 255, 255, 0.11);
+    --line-strong: rgba(255, 255, 255, 0.22);
+    --ink: rgba(255, 255, 255, 0.94);
+    --ink-mid: rgba(255, 255, 255, 0.68);
+    --ink-sub: rgba(255, 255, 255, 0.48);
+  }
+
+  .wx-top {
+    height: 52px; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    background: var(--l0-bg); border-bottom: 1px solid var(--line);
+    flex-shrink: 0; position: relative; z-index: 4;
+  }
+  .phone.dark-pattern .wx-top { background: #151922; }
+  .wx-top.paused-chrome { background: var(--l0-paused-bg); }
+  .wx-back {
+    min-width: 68px; height: 40px; border: 0; background: transparent;
+    color: var(--ink); font-size: var(--font-sub); font-weight: 500;
+    display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; cursor: pointer;
+  }
+  .wx-title {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    font-size: var(--font-body); font-weight: 600; white-space: nowrap;
+  }
+  .wx-capsule {
+    width: 78px; height: 28px; border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    display: flex; align-items: center; justify-content: space-evenly;
+    opacity: 0.72;
+  }
+  .wx-capsule span { width: 4px; height: 4px; border-radius: 50%; background: var(--ink); }
+  .wx-capsule .cap-ring { width: 12px; height: 12px; border: 1.5px solid var(--ink); border-radius: 50%; background: transparent; }
+
+  /* ===== Main Screen Viewport ===== */
+  .screen {
+    flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    display: flex; flex-direction: column;
+    padding: 14px 16px 16px; gap: 12px;
+    animation: fadeIn 140ms var(--ease-out);
+  }
+  @keyframes fadeIn { from { opacity: 0.25; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  .screen.flush-top { padding-top: 0; }
+  .screen-inner { flex: 1; display: flex; flex-direction: column; gap: 12px; min-height: 100%; }
+
+  /* ===== L0 Status Strip ===== */
+  .l0-bar {
+    margin: 0 -16px; padding: 10px 16px;
+    background: var(--l0-bg); border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .l0-bar.paused { background: var(--l0-paused-bg); }
+  .status-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--wx-green); flex-shrink: 0; }
+  .status-dot.paused { background: var(--warn); }
+  .keep-pill {
+    height: 32px; padding: 0 10px; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: var(--bg);
+    color: var(--ink); font-size: var(--font-desc); font-weight: 500;
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  }
+  .wx-switch {
+    width: 48px; height: 28px; border-radius: 999px; border: 0; padding: 2px;
+    background: #D1D5DB; display: inline-flex; align-items: center; cursor: pointer;
+    transition: background-color 160ms var(--ease-out);
+  }
+  .wx-switch.on { background: var(--wx-green); }
+  .wx-switch-thumb {
+    width: 24px; height: 24px; border-radius: 50%; background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transform: translateX(0); transition: transform 160ms var(--ease-out);
+  }
+  .wx-switch.on .wx-switch-thumb { transform: translateX(20px); }
+
+  /* ===== Typography ===== */
+  .h1 { margin: 0; font-size: var(--font-h1); font-weight: 700; line-height: 1.3; letter-spacing: -0.01em; }
+  .t-body { font-size: var(--font-body); line-height: 1.5; font-weight: 600; }
+  .t-sub { font-size: var(--font-sub); line-height: 1.48; color: var(--ink-mid); }
+  .t-desc { font-size: var(--font-desc); line-height: 1.45; color: var(--ink-mid); }
+  .t-cap { font-size: var(--font-cap); line-height: 1.4; color: var(--ink-sub); }
+  .tnum { font-variant-numeric: tabular-nums; }
+  .c-brand { color: var(--brand); }
+  .c-ok { color: var(--ok); }
+  .c-warn { color: var(--warn); }
+  .c-bad { color: var(--bad); }
+
+  /* ===== Cards & Strips ===== */
+  .l1-card {
+    background: var(--card); border-radius: 16px; padding: 16px;
+    border: 1px solid rgba(17, 24, 39, 0.06); box-shadow: var(--l1-shadow);
+    display: flex; flex-direction: column; gap: 12px; flex-shrink: 0;
+  }
+  .l2-card {
+    background: var(--card); border-radius: 12px; padding: 14px;
+    border: 1px solid var(--line);
+    display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .l2-recess {
+    background: var(--l2-bg); border-radius: 12px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+  }
+  .strip {
+    border-radius: 12px; padding: 11px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: var(--font-sub); font-weight: 600; flex-shrink: 0;
+    border: 1px solid transparent; cursor: pointer; text-align: left; width: 100%;
+  }
+  .strip-ok { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
+  .strip-warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
+  .strip-brand { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); }
+  .strip-bad { background: var(--bad-soft); border-color: var(--bad-line); color: var(--bad); }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 9px; border-radius: 999px;
+    font-size: var(--font-cap); font-weight: 600; white-space: nowrap;
+  }
+  .badge-brand { background: var(--brand-soft); color: var(--brand); }
+  .badge-ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-warn { background: var(--warn-soft); color: var(--warn); }
+  .badge-bad { background: var(--bad-soft); color: var(--bad); }
+
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .row-center { display: flex; align-items: center; gap: 8px; }
+  .col { display: flex; flex-direction: column; gap: 8px; }
+  .mt-auto { margin-top: auto; }
+
+  /* ===== Primary & Secondary Buttons ===== */
+  .screen-cta {
+    width: 100%; min-height: 50px; padding: 12px 16px; border: 0; border-radius: 12px;
+    background: var(--brand); color: #FFFFFF;
+    font-size: var(--font-body); font-weight: 600;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    cursor: pointer; flex-shrink: 0;
+    transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-press) var(--ease-out);
+  }
+  .screen-cta:active { transform: scale(0.98); background: var(--brand-dark); }
+  .screen-cta.wx-cta { background: var(--wx-green-btn); }
+  .screen-cta.ok-cta { background: var(--ok); }
+  .screen-cta.bad-cta { background: var(--bad); }
+  .screen-cta.muted { background: #9CA3AF; }
+
+  .btn-ghost {
+    width: 100%; min-height: 46px; padding: 10px 14px; border-radius: 12px;
+    border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    font-size: var(--font-body); font-weight: 500;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .btn-ghost:active { transform: scale(0.98); }
+  .btn-pair { display: flex; gap: 10px; width: 100%; flex-shrink: 0; }
+  .btn-pair .btn-ghost { flex: 1; }
+  .btn-pair .screen-cta { flex: 1.6; }
+
+  .link-btn {
+    min-height: 42px; padding: 6px 10px; border: 0; background: transparent;
+    color: var(--brand); font-size: var(--font-sub); font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .link-btn.sub { color: var(--ink-mid); font-weight: 500; }
+
+  .pill-btn {
+    min-height: 36px; padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--brand-line); background: var(--brand-soft); color: var(--brand);
+    font-size: var(--font-desc); font-weight: 600;
+    display: inline-flex; align-items: center; gap: 5px; cursor: pointer; flex-shrink: 0;
+  }
+
+  /* ===== Inline Alert ===== */
+  .inline-alert {
+    border-radius: 12px; padding: 11px 13px;
+    background: var(--bad-soft); border: 1px solid var(--bad-line); color: var(--bad);
+    font-size: var(--font-sub); line-height: 1.48; font-weight: 600;
+    display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0;
+  }
+  .inline-ok {
+    border-radius: 12px; padding: 11px 13px;
+    background: var(--ok-soft); border: 1px solid var(--ok-line); color: var(--ok);
+    font-size: var(--font-sub); line-height: 1.48; font-weight: 600;
+    display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0;
+  }
+
+  /* ===== Inputs ===== */
+  .field-label { font-size: var(--font-sub); font-weight: 600; color: var(--ink); margin-bottom: 6px; display: block; }
+  .big-input {
+    width: 100%; height: 50px; padding: 0 14px; border-radius: 12px;
+    border: 1.5px solid var(--line-strong); background: var(--card); color: var(--ink);
+    font-size: 17px; font-weight: 600; letter-spacing: 0.02em;
+  }
+  .big-input.card-input { font-size: 22px; letter-spacing: 0.04em; height: 56px; }
+  .big-input:focus { border-color: var(--brand); outline: none; }
+
+  /* ===== Yarn Dots & Swatches ===== */
+  .yarn-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(17, 24, 39, 0.16); flex-shrink: 0; }
+  .yarn-swatch { width: 28px; height: 28px; border-radius: 50%; border: 1px solid rgba(17, 24, 39, 0.15); flex-shrink: 0; }
+
+  /* ===== Progress Bar & Stepper ===== */
+  .prog-track { height: 7px; border-radius: 999px; background: var(--soft); overflow: hidden; }
+  .prog-fill { height: 100%; border-radius: 999px; background: var(--brand); transition: width 180ms var(--ease-out); }
+
+  /* ===== Photo Preview & Guide ===== */
+  .guide-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; flex-shrink: 0; }
+  .guide-box {
+    border-radius: 12px; border: 1.5px solid var(--line); background: var(--card);
+    padding: 8px; display: flex; flex-direction: column; gap: 6px; align-items: center;
+  }
+  .guide-box.good { border-color: var(--ok-line); background: var(--ok-soft); }
+  .guide-box.bad { border-color: var(--bad-line); background: var(--bad-soft); }
+
+  .photo-stage {
+    border-radius: 14px; border: 2px dashed var(--brand-line); background: var(--card);
+    min-height: 158px; padding: 14px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    cursor: pointer; position: relative; overflow: hidden; flex-shrink: 0;
+  }
+  .photo-stage.has-photo { border-style: solid; border-color: var(--ok-line); background: var(--ok-soft); padding: 10px; }
+  .photo-stage.locked { border-style: solid; border-color: var(--ok-line); background: var(--ok-soft); cursor: default; }
+  .photo-stage.rejected { border-style: solid; border-color: var(--bad); background: var(--bad-soft); }
+  .photo-thumb-wrap {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .photo-retake-chip {
+    min-height: 36px; padding: 6px 12px; border-radius: 999px;
+    border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    font-size: var(--font-desc); font-weight: 600; cursor: pointer; flex-shrink: 0;
+  }
+
+  /* ===== Seal Step Cards ===== */
+  .step-card {
+    border-radius: 14px; border: 1.5px solid var(--line); background: var(--card);
+    padding: 13px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    cursor: pointer; text-align: left; width: 100%; flex-shrink: 0;
+  }
+  .step-card.active { border-color: var(--brand); background: var(--brand-soft); }
+  .step-card.done { border-color: var(--ok-line); background: var(--ok-soft); }
+  .step-num {
+    width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
+    background: var(--soft); color: var(--ink); font-size: var(--font-sub); font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .step-card.active .step-num { background: var(--brand); color: #FFFFFF; }
+  .step-card.done .step-num { background: var(--ok); color: #FFFFFF; }
+
+  /* ===== Pattern Lyric Rows ===== */
+  .lyric-row {
+    border-radius: 14px; padding: 13px 14px; border: 1px solid var(--line);
+    background: var(--card); display: flex; flex-direction: column; gap: 6px;
+    cursor: pointer; transition: transform 140ms var(--ease-out);
+  }
+  .lyric-row.adj { opacity: 0.52; }
+  .lyric-row.cur { border: 2px solid var(--brand); opacity: 1; padding: 16px; }
+  .lyric-text { font-size: var(--font-body); line-height: 1.5; font-weight: 600; }
+  .lyric-row.cur .lyric-text { font-size: var(--font-h1); line-height: 1.4; }
+
+  /* ===== Waybill Big Match Result ===== */
+  .match-hero {
+    border-radius: 16px; padding: 18px 16px;
+    background: var(--ok-soft); border: 2px solid var(--ok);
+    display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;
+    flex-shrink: 0;
+  }
+  .match-bag-big { font-size: var(--font-hero); font-weight: 800; color: var(--ok); line-height: 1.15; }
+
+  /* ===== Yarn List ===== */
+  .yarn-row {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .yarn-row.picked { border-color: var(--brand-line); background: var(--brand-soft); }
+  .stepper { display: inline-flex; align-items: center; gap: 8px; }
+  .step-btn {
+    width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line-strong);
+    background: var(--card); color: var(--ink); font-size: var(--font-body); font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .step-btn.plus { background: var(--brand); border-color: var(--brand); color: #FFFFFF; }
+
+  /* ===== Income Hero & Cells ===== */
+  .brand-hero {
+    border-radius: 16px; padding: 18px 16px;
+    background: linear-gradient(145deg, #293B63 0%, #1D2B4A 100%); color: #FFFFFF;
+    display: flex; flex-direction: column; gap: 10px; flex-shrink: 0;
+  }
+  .hero-amt { font-size: var(--font-hero); font-weight: 800; line-height: 1.1; }
+  .cell-group {
+    background: var(--card); border-radius: 14px; border: 1px solid var(--line);
+    overflow: hidden; flex-shrink: 0;
+  }
+  .cell-row {
+    width: 100%; border: 0; background: transparent; padding: 14px 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: var(--font-body); color: var(--ink); text-align: left; cursor: pointer;
+  }
+  .cell-row + .cell-row { border-top: 1px solid var(--line); }
+
+  /* ===== Bottom TabBar ===== */
+  .wx-tabbar {
+    height: 60px; background: var(--l0-bg); border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(4, 1fr); flex-shrink: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .tab-btn {
+    border: 0; background: transparent; color: var(--ink-mid);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    font-size: var(--font-cap); font-weight: 600; cursor: pointer; position: relative;
+  }
+  .tab-btn.active { color: var(--brand); }
+  .tab-badge {
+    position: absolute; top: 5px; right: calc(50% - 22px);
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: var(--bad); color: #FFFFFF; font-size: 12px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  /* ===== Bottom Sheets & Popovers ===== */
+  .sheet-mask, .pop-mask {
+    position: absolute; inset: 0; z-index: 30;
+    background: rgba(17, 24, 39, 0.44);
+    display: flex; align-items: flex-end; justify-content: center;
+    opacity: 0; pointer-events: none; transition: opacity 160ms var(--ease-out);
+  }
+  .sheet-mask.open, .pop-mask.open { opacity: 1; pointer-events: auto; }
+  .sheet-box {
+    width: 100%; background: var(--card); border-radius: 20px 20px 0 0;
+    padding: 20px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 12px;
+    transform: translateY(100%); transition: transform 200ms var(--ease-out);
+  }
+  .sheet-mask.open .sheet-box, .pop-mask.open .sheet-box { transform: translateY(0); }
+
+  /* ===== Toast ===== */
+  .toast {
+    position: absolute; left: 50%; top: 68px; transform: translateX(-50%) scale(0.96);
+    background: rgba(17, 24, 39, 0.90); color: #FFFFFF;
+    padding: 9px 16px; border-radius: 10px; font-size: var(--font-desc); font-weight: 600;
+    white-space: nowrap; z-index: 40; opacity: 0; pointer-events: none;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) scale(1); }
+
+  /* ===== Right-Hand Reviewer Sidebar (Hidden on Mobile <= 460px) ===== */
+  .reviewer {
+    width: 340px; max-height: min(812px, calc(100vh - 32px)); overflow-y: auto;
+    background: #FFFFFF; border-radius: 20px; border: 1px solid rgba(17, 24, 39, 0.08);
+    box-shadow: 0 12px 32px rgba(17, 24, 39, 0.08);
+    padding: 18px; display: flex; flex-direction: column; gap: 14px; flex-shrink: 0;
+  }
+  .rev-title { margin: 0; font-size: var(--font-body); font-weight: 700; color: var(--brand); }
+  .rev-sec-head { font-size: var(--font-cap); font-weight: 700; color: var(--ink-sub); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+  .rev-var-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .rev-var-btn {
+    padding: 10px; border-radius: 12px; border: 1.5px solid var(--line-strong);
+    background: var(--bg); color: var(--ink); text-align: left; cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .rev-var-btn.active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+  .rev-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .rev-jump {
+    padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
+    background: #FFFFFF; color: var(--ink); font-size: var(--font-desc); font-weight: 500;
+    text-align: left; cursor: pointer;
+  }
+  .rev-jump.active { background: var(--brand); color: #FFFFFF; border-color: var(--brand); font-weight: 600; }
+  .rev-sim-btn {
+    width: 100%; padding: 9px 12px; border-radius: 10px;
+    border: 1px solid var(--brand-line); background: var(--brand-soft); color: var(--brand);
+    font-size: var(--font-desc); font-weight: 600; text-align: left; cursor: pointer;
+  }
+  .rev-note {
+    background: var(--bg); border-radius: 12px; padding: 10px 12px;
+    font-size: var(--font-desc); line-height: 1.5; color: var(--ink-mid);
+  }
+
+  @media (hover: hover) {
+    .screen-cta:hover { background: var(--brand-dark); }
+    .screen-cta.wx-cta:hover { background: #0E6B3A; }
+    .rev-jump:hover { border-color: var(--brand); }
+    .rev-sim-btn:hover { background: #E3E9F5; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+
+  @media (max-width: 460px) {
+    .stage { padding: 0; gap: 0; height: 100dvh; }
+    .reviewer { display: none; }
+    .phone {
+      width: 100%; height: 100dvh; min-height: 100dvh;
+      border-radius: 0; box-shadow: none;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="phone" id="phoneRoot" role="application" aria-label="织女端减步防错交互提案">
+    <div class="wx-top" id="wxTop"></div>
+    <div class="screen" id="screen"></div>
+    <nav class="wx-tabbar" id="wxTabbar" aria-label="底部导航"></nav>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <!-- Bottom Sheet: Pause / Scan / Guarantee / Queue / Release -->
+    <div class="sheet-mask" id="sheetMask" onclick="onMaskClick(event)">
+      <div class="sheet-box" id="sheetBox" onclick="event.stopPropagation()"></div>
+    </div>
+  </div>
+
+  <aside class="reviewer" aria-label="提案评审切换与跳页目录">
+    <div>
+      <h2 class="rev-title">织女端减步防错 UX 提案 v12</h2>
+      <div class="t-desc" style="margin-top:4px;">聚焦 6 处真实高频失误与多余步骤：自动记圈、实拍回显与单张重拍、双向扫码防呆、免找单连扫认袋、一键配齐毛线、卡号分段防错。</div>
+    </div>
+
+    <div>
+      <div class="rev-sec-head">实质布局方案对比（支持刷新保态）</div>
+      <div class="rev-var-grid">
+        <button class="rev-var-btn" id="btnVarA" type="button" onclick="simSetVariant('a')">
+          <span class="t-sub" style="font-weight:700;color:inherit;">方案 A · 推荐</span>
+          <span class="t-cap">底部单键推进 + 轻绿条入口</span>
+        </button>
+        <button class="rev-var-btn" id="btnVarB" type="button" onclick="simSetVariant('b')">
+          <span class="t-sub" style="font-weight:700;color:inherit;">方案 B · 熟手总览</span>
+          <span class="t-cap">正侧双格同屏 + 待寄展开卡</span>
+        </button>
+      </div>
+    </div>
+
+    <div>
+      <div class="rev-sec-head">页面速览跳页目录（12 屏全闭环）</div>
+      <div class="rev-list" id="revScreenList"></div>
+    </div>
+
+    <div class="col">
+      <div class="rev-sec-head" style="margin-bottom:0;">一键触发防错演示场景</div>
+      <button class="rev-sim-btn" type="button" onclick="simTriggerSingleReject()">场景 1 · 模拟侧面照驳回（锁正面只重拍 1 张）</button>
+      <button class="rev-sim-btn" type="button" onclick="simWrongBagScan()">场景 2 · 模拟装袋误扫快递条码（当场拦截）</button>
+      <button class="rev-sim-btn" type="button" onclick="simWrongWaybillScan()">场景 3 · 模拟寄件误扫包装袋码（当场拦截）</button>
+      <button class="rev-sim-btn" type="button" onclick="simBankTypo()">场景 4 · 模拟储蓄卡输错 1 位（校验拦截）</button>
+      <button class="rev-sim-btn" type="button" onclick="simResetDemo()">恢复初始演示状态</button>
+    </div>
+
+    <div class="rev-note" id="revCurrentNote"></div>
+  </aside>
+</div>
+
+<script>
+const ROOT_TABS = new Set(["tab_offers", "tab_work", "tab_yarn", "tab_mine"]);
+
+const SCREENS = [
+  { id: "tab_offers", name: "1. 接单首页", parent: "tab_offers" },
+  { id: "offer_detail", name: "2. 新单详情", parent: "tab_offers" },
+  { id: "tab_work", name: "3. 干活首页", parent: "tab_work" },
+  { id: "pattern", name: "4. 断点记圈图解", parent: "tab_work" },
+  { id: "photo_submit", name: "5. 实拍回显交照", parent: "tab_work" },
+  { id: "photo_wait", name: "6. 照片审核结果", parent: "tab_work" },
+  { id: "pack_seal", name: "7. 装袋双向防呆", parent: "tab_work" },
+  { id: "waybill_match", name: "8. 任意扫认袋", parent: "tab_work" },
+  { id: "tab_yarn", name: "9. 一键领毛线", parent: "tab_yarn" },
+  { id: "tab_mine", name: "10. 我的收入", parent: "tab_mine" },
+  { id: "addr_edit", name: "11. 极简选地址", parent: "tab_mine" },
+  { id: "bank_bind", name: "12. 分段绑卡防错", parent: "tab_mine" }
+];
+
+const PATTERN_ROUNDS = [
+  { r: 17, text: "12X（不加不减 12 针）", note: "保持松紧一致，头部收口前记得塞满珍珠棉。" },
+  { r: 18, text: "6A（连续 6 次隐形减针，共 6 针）", note: "只挑前半针做隐形减针，表面平整不露棉花。" },
+  { r: 19, text: "留 15 厘米长线尾，穿针收口藏线", note: "拉紧线头后从底部穿出剪断，兔耳朵缝在对称位置。" }
+];
+
+const YARN_CATALOG = [
+  { code: "milk", name: "奶白", hex: "#FBF8F1", inUse: "奶白小兔" },
+  { code: "pink", name: "浅粉", hex: "#F7C8D4", inUse: "奶白小兔" },
+  { code: "red", name: "大红", hex: "#D64545", inUse: "郁金香" },
+  { code: "green", name: "浅绿", hex: "#8FC59B", inUse: "郁金香" },
+  { code: "yellow", name: "鹅黄", hex: "#F6D96B", inUse: "" },
+  { code: "tan", name: "浅棕", hex: "#C89D76", inUse: "" }
+];
+
+const state = {
+  variant: "a",
+  view: "tab_work",
+  backStack: [],
+  accepting: true,
+  pauseLabel: "",
+  maxKeep: 3,
+  selectedOfferId: "off_1",
+  offers: [
+    { id: "off_1", title: "爆款·奶白小兔挂件", fee: 24, due: "明天 18:00 前做好", isReady: false, yarns: [{ name: "奶白", hex: "#FBF8F1" }, { name: "浅粉", hex: "#F7C8D4" }] },
+    { id: "off_2", title: "爆款·郁金香胸针", fee: 20, due: "今天 18:00 前装袋寄出", isReady: true, yarns: [] }
+  ],
+  activeOrder: {
+    id: "pkg_101", title: "爆款·奶白小兔挂件", fee: 24, due: "明天 18:00 前做好",
+    status: "making", savedRoundIdx: 1, totalRounds: 19
+  },
+  queuedOrders: [
+    { id: "pkg_102", title: "常规·鹅黄小鸭挂件", fee: 28, due: "后天 18:00 前做好" }
+  ],
+  darkPattern: true,
+  photoStep: "front",
+  frontPhotoDone: false,
+  sidePhotoDone: false,
+  frontLockedPassed: false,
+  photoState: "waiting",
+  rejectTag: "",
+  rejectReason: "",
+  subscribed: false,
+  bagCode: "",
+  sealPhotoDone: false,
+  sealError: "",
+  manualBagOpen: false,
+  readyBags: [
+    { bagNo: "001", fullCode: "ZJ26101-S01", title: "爆款·奶白小兔挂件", trackNo: "YT990000000001", verified: false },
+    { bagNo: "002", fullCode: "ZJ26101-S02", title: "爆款·郁金香胸针", trackNo: "YT990000000002", verified: false }
+  ],
+  lastMatchedBag: null,
+  waybillError: "",
+  manualWaybillOpen: false,
+  manualWaybillVal: "",
+  redeemableSkeins: 6,
+  yarnCart: { milk: 0, pink: 0, red: 0, green: 0, yellow: 0, tan: 0 },
+  yarnClaimed: false,
+  addrText: "浙江省嘉兴市南湖区桂花新村 12 幢 1 单元",
+  addrName: "林织巧",
+  addrPhone: "13910002601",
+  manualAddrOpen: false,
+  addrSavedHint: "",
+  bankHolder: "林织巧",
+  editHolderOpen: false,
+  bankCardDigits: "",
+  bankName: "",
+  bankErr: "",
+  bankBoundTail: ""
+};
+
+function syncUrl() {
+  try {
+    const u = new URL(window.location.href);
+    u.searchParams.set("s", state.view);
+    u.searchParams.set("v", state.variant);
+    window.history.replaceState(null, "", u.pathname + u.search);
+  } catch (_) {}
+}
+
+function go(viewId, pushHistory = true) {
+  if (pushHistory && state.view !== viewId && !ROOT_TABS.has(viewId)) {
+    state.backStack.push(state.view);
+  }
+  if (ROOT_TABS.has(viewId)) state.backStack = [];
+  state.view = viewId;
+  closeAllSheets();
+  syncUrl();
+  render();
+}
+
+function goBack() {
+  const prev = state.backStack.pop();
+  if (prev) {
+    state.view = prev;
+  } else {
+    const meta = SCREENS.find((s) => s.id === state.view);
+    state.view = meta ? meta.parent : "tab_work";
+  }
+  closeAllSheets();
+  syncUrl();
+  render();
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+}
+
+function openSheet(html) {
+  const mask = document.getElementById("sheetMask");
+  const box = document.getElementById("sheetBox");
+  box.innerHTML = html;
+  mask.classList.add("open");
+}
+
+function closeAllSheets() {
+  document.querySelectorAll(".sheet-mask.open, .pop-mask.open").forEach((m) => m.classList.remove("open"));
+}
+
+function onMaskClick(e) {
+  if (e.target === e.currentTarget) closeAllSheets();
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const top = [...document.querySelectorAll(".sheet-mask.open, .pop-mask.open")].pop();
+    if (top) top.classList.remove("open");
+  }
+});
+
+/* ===== Clean Inline SVG Helpers (Zero Emoji) ===== */
+function svgIcon(kind, color = "currentColor", size = 20) {
+  if (kind === "camera") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
+  if (kind === "scan") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"><path d="M4 7V5a1 1 0 0 1 1-1h2M20 7V5a1 1 0 0 0-1-1h-2M4 17v2a1 1 0 0 0 1 1h2M20 17v2a1 1 0 0 1-1 1h-2M4 12h16"/></svg>`;
+  if (kind === "check") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+  if (kind === "alert") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+  if (kind === "truck") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="3" width="15" height="13" rx="2"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>`;
+  if (kind === "spark") return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/></svg>`;
+}
+
+function svgDollThumb(mode) {
+  if (mode === "front") {
+    return `<svg width="96" height="74" viewBox="0 0 96 74" aria-label="正面实拍缩略图"><rect x="1" y="1" width="94" height="72" rx="10" fill="#F8FAFC" stroke="#B8DCC5" stroke-width="1.5"/><rect x="8" y="8" width="80" height="58" rx="6" fill="#FFFFFF" stroke="#CFD7E8" stroke-dasharray="3 2"/><ellipse cx="42" cy="22" rx="5" ry="11" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><ellipse cx="54" cy="22" rx="5" ry="11" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><circle cx="48" cy="43" r="15" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><circle cx="43" cy="41" r="2" fill="#293B63"/><circle cx="53" cy="41" r="2" fill="#293B63"/><ellipse cx="48" cy="46" rx="3" ry="2" fill="#F7C8D4"/><text x="12" y="61" font-size="8" fill="#293B63" font-family="sans-serif">ZJ26101</text></svg>`;
+  }
+  if (mode === "side") {
+    return `<svg width="96" height="74" viewBox="0 0 96 74" aria-label="侧面实拍缩略图"><rect x="1" y="1" width="94" height="72" rx="10" fill="#F8FAFC" stroke="#B8DCC5" stroke-width="1.5"/><ellipse cx="46" cy="20" rx="5" ry="10" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><circle cx="48" cy="42" r="16" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><path d="M35 37c4-5 12-6 18-3" stroke="#177245" stroke-width="1.5" fill="none" stroke-linecap="round"/><circle cx="56" cy="40" r="2" fill="#293B63"/><text x="14" y="66" font-size="8" fill="#177245" font-family="sans-serif">圆鼓饱满</text></svg>`;
+  }
+  return `<svg width="96" height="74" viewBox="0 0 96 74" aria-label="封口实拍缩略图"><rect x="1" y="1" width="94" height="72" rx="10" fill="#F8FAFC" stroke="#B8DCC5" stroke-width="1.5"/><rect x="20" y="10" width="56" height="54" rx="8" fill="#FFFFFF" stroke="#293B63" stroke-width="1.5"/><line x1="20" y1="22" x2="76" y2="22" stroke="#177245" stroke-width="3"/><circle cx="48" cy="42" r="11" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><rect x="55" y="48" width="14" height="10" rx="2" fill="#293B63"/></svg>`;
+}
+
+function svgGuideBox(kind, isGood) {
+  const stroke = isGood ? "#177245" : "#C43626";
+  const body = kind === "front"
+    ? (isGood
+        ? `<rect x="12" y="8" width="76" height="44" rx="5" fill="#FFF" stroke="${stroke}" stroke-dasharray="3 2"/><circle cx="50" cy="32" r="12" fill="#FBF8F1" stroke="#293B63" stroke-width="1.5"/><circle cx="46" cy="30" r="1.8" fill="#293B63"/><circle cx="54" cy="30" r="1.8" fill="#293B63"/>`
+        : `<circle cx="50" cy="30" r="11" fill="#FBF8F1" stroke="#9CA3AF" stroke-width="1.5" opacity="0.5"/><line x1="16" y1="48" x2="84" y2="12" stroke="${stroke}" stroke-width="1.8"/>`)
+    : (isGood
+        ? `<circle cx="50" cy="30" r="14" fill="#FBF8F1" stroke="${stroke}" stroke-width="1.8"/><text x="34" y="54" font-size="9" fill="${stroke}" font-family="sans-serif">圆圆鼓鼓的</text>`
+        : `<ellipse cx="50" cy="30" rx="16" ry="7" fill="#FBF8F1" stroke="${stroke}" stroke-width="1.8"/><text x="30" y="54" font-size="9" fill="${stroke}" font-family="sans-serif">扁扁的发皱</text>`);
+  return `<svg width="100" height="58" viewBox="0 0 100 58" aria-hidden="true">${body}</svg>`;
+}
+
+/* ===== Card Formatting & Luhn Check ===== */
+function formatCardGroups(digits) {
+  return String(digits || "").replace(/\D+/g, "").slice(0, 19).replace(/(\d{4})(?=\d)/g, "$1 ");
+}
+
+function passesLuhn(digits) {
+  const s = String(digits || "").replace(/\D+/g, "");
+  if (s.length < 16 || s.length > 19) return false;
+  let sum = 0;
+  let alt = false;
+  for (let i = s.length - 1; i >= 0; i--) {
+    let n = Number(s[i]);
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+function detectBank(digits) {
+  if (digits.startsWith("622848") || digits.startsWith("6228")) return "中国农业银行";
+  if (digits.startsWith("622202") || digits.startsWith("6222")) return "中国工商银行";
+  if (digits.startsWith("621700") || digits.startsWith("6227")) return "中国建设银行";
+  if (digits.startsWith("621483") || digits.startsWith("6225")) return "招商银行";
+  if (digits.startsWith("622325")) return "浙江农信";
+  return digits.length >= 6 ? "银联储蓄卡" : "";
+}
+
+/* ===== Weaver Interactive Actions ===== */
+function toggleAcceptSwitch() {
+  if (!state.accepting) {
+    state.accepting = true;
+    state.pauseLabel = "";
+    showToast("已恢复接单");
+    render();
+    return;
+  }
+  openSheet(`
+    <div class="h1">想休息多久？</div>
+    <button class="btn-ghost" type="button" onclick="applyPause('明早 8 点自动恢复')">只歇今天（明早 8 点自动开）</button>
+    <button class="btn-ghost" type="button" onclick="applyPause('周一自动恢复')">歇这个周末（周一自动开）</button>
+    <button class="btn-ghost" type="button" onclick="applyPause('手动恢复前暂停')">一直休息（想接时再手动打开）</button>
+    <button class="link-btn sub" type="button" onclick="closeAllSheets()">先不关</button>
+  `);
+}
+
+function applyPause(label) {
+  state.accepting = false;
+  state.pauseLabel = label;
+  closeAllSheets();
+  showToast("已暂停接单");
+  render();
+}
+
+function openKeepPicker() {
+  openSheet(`
+    <div class="h1">手里最多同时留几单？</div>
+    ${[2, 3, 4].map((n) => `<button class="btn-ghost" style="${state.maxKeep === n ? "border-color:var(--brand);background:var(--brand-soft);color:var(--brand);font-weight:700;" : ""}" type="button" onclick="pickKeep(${n})">最多同时留 ${n} 单 ${state.maxKeep === n ? "✓" : ""}</button>`).join("")}
+  `);
+}
+
+function pickKeep(n) {
+  state.maxKeep = n;
+  closeAllSheets();
+  showToast(`最多同时留 ${n} 单`);
+  render();
+}
+
+function openOfferDetail(id) {
+  state.selectedOfferId = id;
+  go("offer_detail");
+}
+
+function acceptOffer(id) {
+  const offer = state.offers.find((o) => o.id === id) || state.offers[0];
+  state.offers = state.offers.filter((o) => o.id !== offer.id);
+  if (offer.isReady) {
+    state.activeOrder = { id: "pkg_rdy", title: offer.title, fee: offer.fee, due: offer.due, status: "awaiting_seal", savedRoundIdx: 0, totalRounds: 1 };
+    state.bagCode = "";
+    state.sealPhotoDone = false;
+    state.sealError = "";
+    showToast("现成款式，直接去装袋封口");
+    go("pack_seal");
+    return;
+  }
+  state.activeOrder = { id: "pkg_new", title: offer.title, fee: offer.fee, due: offer.due, status: "making", savedRoundIdx: 0, totalRounds: 19 };
+  showToast("已接单，开始干活");
+  go("tab_work");
+}
+
+function skipOffer(id) {
+  state.offers = state.offers.filter((o) => o.id !== id);
+  showToast("已跳过这单");
+  if (state.view === "offer_detail") go("tab_offers");
+  else render();
+}
+
+function openGuaranteeSheet() {
+  openSheet(`
+    <div class="h1">接单保障说明</div>
+    <div class="t-body" style="font-weight:500;">1. 手工费按件足额打到你本人储蓄卡；做单用线免费领取。</div>
+    <div class="t-body" style="font-weight:500;">2. 接单 12 小时内家里有急事，点一下就能完全免费退回。</div>
+    <div class="t-body" style="font-weight:500;">3. 买家签收满 7 天自动计入待打款，每两周自动打款。</div>
+    <button class="screen-cta" type="button" onclick="closeAllSheets()">我知道了</button>
+  `);
+}
+
+function stepPattern(delta) {
+  const next = Math.max(0, Math.min(PATTERN_ROUNDS.length - 1, state.activeOrder.savedRoundIdx + delta));
+  state.activeOrder.savedRoundIdx = next;
+  render();
+}
+
+function toggleDarkPattern() {
+  state.darkPattern = !state.darkPattern;
+  render();
+}
+
+function openTipSheet() {
+  const cur = PATTERN_ROUNDS[state.activeOrder.savedRoundIdx] || PATTERN_ROUNDS[0];
+  openSheet(`
+    <div class="h1">第 ${cur.r} 圈重点提示</div>
+    <div class="t-body" style="font-weight:500;">${cur.note}</div>
+    <button class="screen-cta" type="button" onclick="closeAllSheets()">知道了，继续钩</button>
+  `);
+}
+
+function openQueueSheet() {
+  openSheet(`
+    <div class="h1">后面排队的订单</div>
+    <div class="t-sub">前 1 单交完照片或装袋寄出后自动解锁；接单 12 小时内有急事可完全免费退回。</div>
+    ${state.queuedOrders.map((q) => `
+      <div class="l2-card">
+        <div class="row-between"><span class="t-body">${q.title}</span><span class="t-body c-brand tnum">¥${q.fee}</span></div>
+        <div class="row-between"><span class="t-desc">${q.due}</span><button class="pill-btn" type="button" onclick="openReleaseSheet('${q.id}')">12小时内退回</button></div>
+      </div>
+    `).join("") || `<div class="t-sub">当前没有排队的单</div>`}
+    <button class="btn-ghost" type="button" onclick="closeAllSheets()">关闭</button>
+  `);
+}
+
+function openReleaseSheet(id) {
+  openSheet(`
+    <div class="h1">临时有事退回这一单？</div>
+    <div class="t-body" style="font-weight:500;">接单 12 小时内退回完全免费，系统会立即转给其他有空的姐妹。</div>
+    <div class="btn-pair">
+      <button class="btn-ghost" type="button" onclick="closeAllSheets()">我继续做</button>
+      <button class="screen-cta bad-cta" type="button" onclick="confirmRelease('${id}')">确认退回</button>
+    </div>
+  `);
+}
+
+function confirmRelease(id) {
+  state.queuedOrders = state.queuedOrders.filter((q) => q.id !== id);
+  closeAllSheets();
+  showToast("已免费退回这单");
+  render();
+}
+
+/* ===== Upgrade 2: Photo Preview + Single-Slot Retake ===== */
+function capturePhoto(slot) {
+  if (slot === "front") {
+    state.frontPhotoDone = true;
+    if (state.variant === "a" && !state.sidePhotoDone) state.photoStep = "side";
+    showToast("正面照已拍好，可看图核对");
+  } else {
+    state.sidePhotoDone = true;
+    showToast("侧面照已拍好，可看图核对");
+  }
+  render();
+}
+
+function submitPhotos() {
+  if (!state.frontPhotoDone || !state.sidePhotoDone) return;
+  state.photoState = "waiting";
+  state.rejectTag = "";
+  state.rejectReason = "";
+  state.activeOrder.status = "photo_review";
+  go("photo_wait");
+}
+
+function enableSubscribe() {
+  state.subscribed = true;
+  showToast("已开启微信消息提醒");
+  render();
+}
+
+function approvePhotosAndGoSeal() {
+  state.photoState = "approved";
+  state.activeOrder.status = "awaiting_seal";
+  render();
+}
+
+function startTargetedRetake() {
+  // Upgrade 2: keep the passed front photo locked green, only retake the rejected side photo!
+  state.frontPhotoDone = true;
+  state.frontLockedPassed = true;
+  state.sidePhotoDone = false;
+  state.photoStep = "side";
+  go("photo_submit");
+}
+
+/* ===== Upgrade 3: Bidirectional Scan Anti-Swap ===== */
+function isCourierBarcode(code) {
+  return /^(?:YT|YD|SF|JT|JD|75|77|78|31|43|46)\d{8,}/i.test(String(code || "").trim());
+}
+function isBagQrCode(code) {
+  return /^(?:[A-Z]{2}\d{5}-S\d+|BAG-[A-Z0-9-]+)/i.test(String(code || "").trim());
+}
+
+function openBagScanSheet() {
+  openSheet(`
+    <div class="h1">扫一扫包装袋二维码</div>
+    <div class="t-sub">请选择下方模拟扫码结果，体验防错拦截效果：</div>
+    <button class="screen-cta ok-cta" type="button" onclick="handleBagScanResult('ZJ26101-S03')">正常扫到：包装袋二维码 ZJ26101-S03</button>
+    <button class="btn-ghost" style="border-color:var(--bad-line);color:var(--bad);" type="button" onclick="handleBagScanResult('YT990000000001')">误扫测试：扫成了快递面单条码 YT990000000001</button>
+    <button class="link-btn sub" type="button" onclick="closeAllSheets()">取消</button>
+  `);
+}
+
+function handleBagScanResult(code) {
+  closeAllSheets();
+  if (isCourierBarcode(code)) {
+    state.sealError = "你扫的是快递面单条码，请改扫透明包装袋上的方形二维码。";
+    render();
+    return;
+  }
+  state.bagCode = code;
+  state.sealError = "";
+  showToast("包装袋二维码已扫好");
+  render();
+}
+
+function captureSealPhoto() {
+  state.sealPhotoDone = true;
+  state.sealError = "";
+  showToast("封口照已拍好，可看图核对");
+  render();
+}
+
+function finishPackSeal() {
+  if (!state.bagCode) {
+    openBagScanSheet();
+    return;
+  }
+  if (!state.sealPhotoDone) {
+    captureSealPhoto();
+    return;
+  }
+  const exists = state.readyBags.some((b) => b.fullCode === state.bagCode);
+  if (!exists) {
+    state.readyBags.unshift({
+      bagNo: "003", fullCode: state.bagCode, title: state.activeOrder.title, trackNo: "YT990000000003", verified: false
+    });
+  }
+  state.activeOrder.status = "ready_to_ship";
+  showToast("已封好，快递上门时扫面单即可");
+  go("waybill_match");
+}
+
+/* ===== Upgrade 4: Scan Any Waybill -> Auto-Identify Bag ===== */
+function openWaybillScanSheet() {
+  const nextBag = state.readyBags.find((b) => !b.verified) || state.readyBags[0];
+  openSheet(`
+    <div class="h1">扫一扫快递员手里的面单</div>
+    <div class="t-sub">不用先选订单，随便拿起哪张快递面单直接扫，系统立刻报出该贴哪一袋：</div>
+    ${state.readyBags.filter((b) => !b.verified).map((b) => `
+      <button class="screen-cta ok-cta" type="button" onclick="handleWaybillScanResult('${b.trackNo}')">扫快递面单 ${b.trackNo}（自动认出 ${b.bagNo} 号袋）</button>
+    `).join("") || `<button class="screen-cta" type="button" onclick="handleWaybillScanResult('${nextBag.trackNo}')">重扫 ${nextBag.trackNo}</button>`}
+    <button class="btn-ghost" style="border-color:var(--bad-line);color:var(--bad);" type="button" onclick="handleWaybillScanResult('ZJ26101-S01')">误扫测试：扫成了包装袋二维码 ZJ26101-S01</button>
+    <button class="link-btn sub" type="button" onclick="closeAllSheets()">取消</button>
+  `);
+}
+
+function handleWaybillScanResult(code) {
+  closeAllSheets();
+  const clean = String(code || "").trim().toUpperCase();
+  if (isBagQrCode(clean)) {
+    state.waybillError = "你扫的是包装袋二维码，请改扫快递员打出来的白色条形码面单。";
+    state.lastMatchedBag = null;
+    render();
+    return;
+  }
+  const found = state.readyBags.find((b) => b.trackNo === clean);
+  if (!found) {
+    state.waybillError = "这张快递单号不在你今天的待寄列表里，请让快递员核对是不是拿错单了。";
+    state.lastMatchedBag = null;
+    render();
+    return;
+  }
+  found.verified = true;
+  state.lastMatchedBag = found;
+  state.waybillError = "";
+  showToast(`已核对：贴在 ${found.bagNo} 号袋上`);
+  render();
+}
+
+function submitManualWaybill() {
+  if (!state.manualWaybillVal.trim()) {
+    state.waybillError = "请输入快递面单上的完整单号。";
+    render();
+    return;
+  }
+  handleWaybillScanResult(state.manualWaybillVal);
+}
+
+/* ===== Upgrade 5: 1-Tap Yarn Auto-Fill ===== */
+function totalYarnSelected() {
+  return Object.values(state.yarnCart).reduce((s, n) => s + n, 0);
+}
+
+function autoFillYarn() {
+  state.yarnCart = { milk: 4, pink: 2, red: 0, green: 0, yellow: 0, tan: 0 };
+  state.yarnClaimed = false;
+  showToast("已按在钩款式选满 6 团");
+  render();
+}
+
+function adjustYarn(code, delta) {
+  const cur = state.yarnCart[code] || 0;
+  const tot = totalYarnSelected();
+  if (delta > 0 && tot >= state.redeemableSkeins) {
+    showToast(`最多可选 ${state.redeemableSkeins} 团`);
+    return;
+  }
+  state.yarnCart[code] = Math.max(0, cur + delta);
+  render();
+}
+
+function submitYarnClaim() {
+  if (totalYarnSelected() < 3) {
+    showToast("请至少选满 3 团再寄出");
+    return;
+  }
+  state.yarnClaimed = true;
+  showToast("已提交，免费毛线将尽快寄出");
+  render();
+}
+
+/* ===== Upgrade 6: One-Tap Address & Grouped Luhn Bank Card ===== */
+function pickWeChatAddr() {
+  state.addrName = "林织巧";
+  state.addrPhone = "13910002601";
+  state.addrText = "浙江省嘉兴市南湖区桂花新村 12 幢 1 单元";
+  state.addrSavedHint = "已保存微信收货地址，正在返回...";
+  render();
+  setTimeout(() => {
+    state.addrSavedHint = "";
+    showToast("地址已自动保存");
+    goBack();
+  }, 500);
+}
+
+function saveManualAddr() {
+  const el = document.getElementById("inpManualAddr");
+  const val = el ? el.value.trim() : state.addrText;
+  if (val.length < 5) {
+    showToast("请填完整街道和门牌号");
+    return;
+  }
+  state.addrText = val;
+  state.manualAddrOpen = false;
+  showToast("收货地址已保存");
+  goBack();
+}
+
+function onBankCardInput(rawVal) {
+  const digits = String(rawVal || "").replace(/\D+/g, "").slice(0, 19);
+  state.bankCardDigits = digits;
+  state.bankName = detectBank(digits);
+  if (digits.length >= 16) {
+    state.bankErr = passesLuhn(digits) ? "" : "卡号有 1 位可能输错了，请对照银行卡正面再核对一遍。";
+  } else {
+    state.bankErr = "";
+  }
+  const inp = document.getElementById("inpBankCard");
+  if (inp) inp.value = formatCardGroups(digits);
+  updateBankLiveHint();
+}
+
+function updateBankLiveHint() {
+  const hint = document.getElementById("bankLiveHint");
+  const errBox = document.getElementById("bankErrBox");
+  const btn = document.getElementById("btnSaveBank");
+  const ok = state.bankCardDigits.length >= 16 && passesLuhn(state.bankCardDigits);
+  if (hint) {
+    hint.textContent = state.bankName
+      ? `已识别：${state.bankName}${ok ? " · 卡号校验通过 ✓" : ""}`
+      : `已输入 ${state.bankCardDigits.length} 位（每 4 位自动隔开，方便核对）`;
+  }
+  if (errBox) {
+    errBox.style.display = state.bankErr ? "flex" : "none";
+    const span = errBox.querySelector(".err-txt");
+    if (span) span.textContent = state.bankErr;
+  }
+  if (btn) {
+    btn.className = `screen-cta mt-auto ${ok ? "" : "muted"}`;
+  }
+}
+
+function saveBankCard() {
+  if (state.bankCardDigits.length < 16) {
+    state.bankErr = "请输入完整的 16 到 19 位本人储蓄卡号。";
+    render();
+    return;
+  }
+  if (!passesLuhn(state.bankCardDigits)) {
+    state.bankErr = "卡号有 1 位可能输错了，请对照银行卡正面再核对一遍。";
+    render();
+    return;
+  }
+  state.bankBoundTail = state.bankCardDigits.slice(-4);
+  state.bankErr = "";
+  showToast("储蓄卡绑定成功");
+  go("tab_mine");
+}
+
+/* ===== Screen Renderers ===== */
+function renderTopAndTabs() {
+  const phone = document.getElementById("phoneRoot");
+  phone.classList.toggle("dark-pattern", state.view === "pattern" && state.darkPattern);
+
+  const titles = {
+    tab_offers: "接单", offer_detail: "新单详情", tab_work: "干活", pattern: "边看边钩",
+    photo_submit: "交成品照", photo_wait: "看照片结果", pack_seal: "装袋并封口",
+    waybill_match: "快递面单核对", tab_yarn: "领毛线", tab_mine: "我的",
+    addr_edit: "收货与取件地址", bank_bind: "绑定本人储蓄卡"
+  };
+  const isRoot = ROOT_TABS.has(state.view);
+  const top = document.getElementById("wxTop");
+  top.className = `wx-top${state.view === "tab_offers" && !state.accepting ? " paused-chrome" : ""}`;
+  top.innerHTML = `
+    ${isRoot ? `<div style="width:68px;"></div>` : `<button class="wx-back" type="button" onclick="goBack()">‹ 返回</button>`}
+    <div class="wx-title">${titles[state.view] || "无限天真"}</div>
+    <div class="wx-capsule" aria-hidden="true"><span></span><span></span><span class="cap-ring"></span></div>
+  `;
+
+  const tabbar = document.getElementById("wxTabbar");
+  tabbar.style.display = isRoot ? "grid" : "none";
+  const pendingBags = state.readyBags.filter((b) => !b.verified).length;
+  const tabDefs = [
+    { id: "tab_offers", label: "接单", badge: state.offers.length },
+    { id: "tab_work", label: "干活", badge: pendingBags },
+    { id: "tab_yarn", label: "领毛线", badge: state.yarnClaimed ? 0 : state.redeemableSkeins },
+    { id: "tab_mine", label: "我的", badge: 0 }
+  ];
+  tabbar.innerHTML = tabDefs.map((t) => `
+    <button class="tab-btn${state.view === t.id ? " active" : ""}" role="tab" aria-selected="${state.view === t.id}" type="button" onclick="go('${t.id}', false)">
+      <span>${t.label}</span>
+      ${t.badge > 0 ? `<span class="tab-badge tnum">${t.badge}</span>` : ""}
+    </button>
+  `).join("");
+}
+
+function renderOffers() {
+  const primary = state.offers[0];
+  const others = state.offers.slice(1);
+  return `
+    <div class="l0-bar${state.accepting ? "" : " paused"}">
+      <div class="row-center">
+        <span class="status-dot${state.accepting ? "" : " paused"}"></span>
+        <span class="t-sub" style="font-weight:700;color:var(--ink);">${state.accepting ? "接单中" : "已暂停"}</span>
+        <button class="keep-pill tnum" type="button" onclick="openKeepPicker()">最多留 ${state.maxKeep} 单 ▾</button>
+      </div>
+      <button class="wx-switch${state.accepting ? " on" : ""}" role="switch" aria-checked="${state.accepting}" aria-label="接单开关" type="button" onclick="toggleAcceptSwitch()">
+        <span class="wx-switch-thumb"></span>
+      </button>
+    </div>
+    <div class="screen-inner">
+      ${!state.accepting ? `
+        <div class="l1-card" style="align-items:center;text-align:center;padding:28px 18px;margin:auto 0;">
+          <div class="h1">休息中，不会发新单打扰你</div>
+          <div class="t-sub">${state.pauseLabel || "想继续接单时点下方按钮即可恢复。"}</div>
+          <button class="screen-cta wx-cta" type="button" onclick="toggleAcceptSwitch()">恢复接单</button>
+        </div>
+      ` : primary ? `
+        <div class="l1-card">
+          <div class="col" style="cursor:pointer;" onclick="openOfferDetail('${primary.id}')">
+            <div class="row-between">
+              <span class="h1" style="font-size:22px;">${primary.title}</span>
+              <span class="h1 c-brand tnum">¥${primary.fee}</span>
+            </div>
+            <div class="row-between">
+              ${primary.isReady
+                ? `<span class="badge badge-ok">现成款式 · 直接装袋</span>`
+                : `<div class="row-center">${primary.yarns.map((y) => `<span class="yarn-dot" style="background:${y.hex};"></span>`).join("")}<span class="t-desc">用线：${primary.yarns.map((y) => y.name).join(" / ")}</span></div>`}
+              <span class="t-desc c-brand" style="font-weight:600;">详情 ›</span>
+            </div>
+            <div class="t-desc tnum">${primary.due}</div>
+          </div>
+          <div class="btn-pair">
+            <button class="btn-ghost" type="button" onclick="skipOffer('${primary.id}')">先不接</button>
+            <button class="screen-cta" type="button" onclick="acceptOffer('${primary.id}')">${primary.isReady ? "接下直接装袋" : "有线，接这单"}</button>
+          </div>
+        </div>
+        ${others.map((o) => `
+          <div class="l2-card">
+            <div class="row-between">
+              <div class="col" style="gap:4px;cursor:pointer;" onclick="openOfferDetail('${o.id}')">
+                <div class="t-body">${o.title}</div>
+                <div class="t-desc">${o.isReady ? "现成款式 · 接下跳过图解直接装袋" : o.due}</div>
+              </div>
+              <span class="t-body c-brand tnum">¥${o.fee}</span>
+            </div>
+            <div class="row-between" style="margin-top:4px;">
+              <button class="link-btn" style="padding-left:0;" type="button" onclick="openOfferDetail('${o.id}')">看详情 ›</button>
+              <button class="pill-btn" type="button" onclick="acceptOffer('${o.id}')">${o.isReady ? "接下直接装袋" : "有线，接这单"}</button>
+            </div>
+          </div>
+        `).join("")}
+      ` : `
+        <div class="l1-card" style="align-items:center;text-align:center;padding:28px 18px;margin:auto 0;">
+          <div class="h1">暂时没有新单了</div>
+          <div class="t-sub">有合适的新单会发微信通知你。</div>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+function renderOfferDetail() {
+  const offer = state.offers.find((o) => o.id === state.selectedOfferId) || state.offers[0] || {
+    id: "off_1", title: "爆款·奶白小兔挂件", fee: 24, due: "明天 18:00 前做好", isReady: false, yarns: [{ name: "奶白", hex: "#FBF8F1" }, { name: "浅粉", hex: "#F7C8D4" }]
+  };
+  return `
+    <div class="screen-inner">
+      <div class="h1">${offer.title}</div>
+      <div class="l1-card">
+        <div class="row-between"><span class="t-desc">这一单你到手</span><span class="badge badge-warn">剩 28 分钟确认</span></div>
+        <div class="row-center" style="align-items:baseline;gap:12px;">
+          <span class="tnum" style="font-size:34px;font-weight:800;color:var(--brand);">¥${offer.fee}</span>
+          <span class="badge badge-ok">${offer.isReady ? "现成款式，直接装袋" : "毛线免费领"}</span>
+        </div>
+        <div class="row-between"><span class="t-desc">最晚完成</span><span class="t-sub" style="color:var(--ink);font-weight:600;">${offer.due}</span></div>
+        <div class="row-between"><span class="t-desc">成品尺寸</span><span class="t-sub" style="color:var(--ink);font-weight:600;">高约 6 厘米</span></div>
+        ${offer.isReady
+          ? `<div class="row-between"><span class="t-desc">发货方式</span><span class="t-sub c-ok" style="font-weight:600;">不用现钩，接单直达装袋</span></div>`
+          : `<div class="row-between"><span class="t-desc">所需毛线</span><span class="t-sub" style="color:var(--ink);font-weight:600;">${offer.yarns.map((y) => y.name).join(" / ")}</span></div>`}
+        <button class="link-btn" style="justify-content:space-between;width:100%;border-top:1px solid var(--line);padding-top:10px;" type="button" onclick="openGuaranteeSheet()">
+          <span>本单接单保障说明</span><span>›</span>
+        </button>
+      </div>
+      <div class="col mt-auto">
+        <button class="screen-cta" type="button" onclick="acceptOffer('${offer.id}')">${offer.isReady ? "接下这一单，直接装袋" : "手头有线，接下这一单"}</button>
+        <button class="btn-ghost" type="button" onclick="skipOffer('${offer.id}')">先不接</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderWork() {
+  const curRound = PATTERN_ROUNDS[state.activeOrder.savedRoundIdx] || PATTERN_ROUNDS[0];
+  const pendingBags = state.readyBags.filter((b) => !b.verified);
+  const pct = Math.round((curRound.r / state.activeOrder.totalRounds) * 100);
+
+  const courierBanner = pendingBags.length > 0
+    ? (state.variant === "a"
+      ? `<button class="strip strip-ok" type="button" onclick="go('waybill_match')">
+          <span class="row-center">${svgIcon("truck", "#177245", 18)}<span>待交快递 ${pendingBags.length} 袋 · 快递到了点此扫面单</span></span>
+          <span>›</span>
+        </button>`
+      : `<div class="l2-card" style="border-color:var(--ok-line);background:var(--ok-soft);">
+          <div class="row-between">
+            <span class="t-body c-ok">待交快递（${pendingBags.length} 袋待扫面单）</span>
+            <span class="badge badge-ok">预计 16:00 上门</span>
+          </div>
+          <div class="t-desc" style="color:var(--ink);">${pendingBags.map((b) => `${b.bagNo} 号袋（${b.title.replace("爆款·", "")}）`).join(" · ")}</div>
+          <button class="screen-cta ok-cta" style="min-height:44px;" type="button" onclick="go('waybill_match')">${svgIcon("scan", "#FFFFFF", 18)} <span>快递到了，扫面单自动认袋</span></button>
+        </div>`)
+    : "";
+
+  return `
+    <div class="screen-inner">
+      ${!state.accepting ? `<button class="strip strip-warn" type="button" onclick="toggleAcceptSwitch()"><span>休息中 · 不会发新单打扰你</span><span>恢复接单 ›</span></button>` : ""}
+      ${courierBanner}
+
+      <div class="l1-card" style="flex:1;">
+        <div class="row-between">
+          <span class="badge badge-brand">正在做 · 已自动记住进度</span>
+          <button class="link-btn sub" style="min-height:32px;padding:2px 4px;font-size:14px;" type="button" onclick="openReleaseSheet('${state.activeOrder.id}')">有急事退回 ›</button>
+        </div>
+        <div class="h1">${state.activeOrder.title}</div>
+        <div class="t-sub tnum">上次钩到 <strong style="color:var(--brand);">第 ${curRound.r} / ${state.activeOrder.totalRounds} 圈</strong> · 到手 ¥${state.activeOrder.fee}</div>
+        <div class="prog-track"><div class="prog-fill" style="width:${pct}%;"></div></div>
+        <div class="t-desc">${state.activeOrder.due}</div>
+
+        <div class="col mt-auto">
+          <button class="screen-cta" type="button" onclick="go('pattern')">接着第 ${curRound.r} 圈继续钩</button>
+          <button class="link-btn" type="button" onclick="go('photo_submit')">已钩好？跳过图解，直接拍成品照 ›</button>
+        </div>
+      </div>
+
+      <button class="strip strip-brand" style="background:var(--card);border-color:var(--line);color:var(--ink);" type="button" onclick="openQueueSheet()">
+        <span class="t-desc" style="color:var(--ink);font-weight:600;">后面排 ${state.queuedOrders.length} 单 · ${state.queuedOrders[0]?.title || "暂无"}</span>
+        <span class="t-desc c-brand">查看/退回 ›</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderPattern() {
+  const idx = state.activeOrder.savedRoundIdx;
+  const prev = idx > 0 ? PATTERN_ROUNDS[idx - 1] : null;
+  const cur = PATTERN_ROUNDS[idx];
+  const next = idx + 1 < PATTERN_ROUNDS.length ? PATTERN_ROUNDS[idx + 1] : null;
+  const isLast = idx === PATTERN_ROUNDS.length - 1;
+  return `
+    <div class="screen-inner">
+      <div class="row-between" style="padding-right:112px;">
+        <button class="pill-btn" type="button" onclick="toggleDarkPattern()">${state.darkPattern ? "白底显示" : "黑底护眼"}</button>
+        <span class="badge badge-ok">自动记圈中</span>
+      </div>
+      <div class="row-between">
+        <span class="t-body">${state.activeOrder.title}</span>
+        <span class="t-sub tnum">第 ${cur.r} / ${state.activeOrder.totalRounds} 圈</span>
+      </div>
+      <div class="prog-track"><div class="prog-fill" style="width:${Math.round((cur.r / state.activeOrder.totalRounds) * 100)}%;"></div></div>
+
+      <div class="col" style="margin:auto 0;gap:12px;">
+        ${prev ? `<div class="lyric-row adj" onclick="stepPattern(-1)"><span class="t-desc tnum">第 ${prev.r} 圈</span><span class="lyric-text">${prev.text}</span></div>` : ""}
+        <div class="lyric-row cur">
+          <div class="row-between">
+            <span class="t-desc c-brand tnum" style="font-weight:700;">第 ${cur.r} 圈 · 当前圈</span>
+            <button class="pill-btn" type="button" onclick="openTipSheet()">本圈提示</button>
+          </div>
+          <div class="lyric-text">${cur.text}</div>
+        </div>
+        ${next ? `<div class="lyric-row adj" onclick="stepPattern(1)"><span class="t-desc tnum">第 ${next.r} 圈</span><span class="lyric-text">${next.text}</span></div>` : ""}
+      </div>
+
+      <div class="btn-pair mt-auto">
+        <button class="btn-ghost" type="button" onclick="stepPattern(-1)">上一圈</button>
+        ${isLast
+          ? `<button class="screen-cta ok-cta" type="button" onclick="go('photo_submit')">钩好了，去拍成品照</button>`
+          : `<button class="screen-cta" type="button" onclick="stepPattern(1)">下一圈</button>`}
+      </div>
+    </div>
+  `;
+}
+
+function renderPhotoSubmit() {
+  const isVarB = state.variant === "b";
+  if (isVarB) {
+    const bothDone = state.frontPhotoDone && state.sidePhotoDone;
+    return `
+      <div class="screen-inner">
+        <div class="row-between">
+          <span class="h1">拍正侧 2 张成品照</span>
+          <span class="badge badge-brand">双格总览</span>
+        </div>
+        ${state.rejectTag ? `<div class="inline-alert" role="alert">${svgIcon("alert", "#C43626", 18)}<span>仅需重拍侧面（${state.rejectTag}），正面已合格不用重拍。</span></div>` : ""}
+
+        <div class="photo-stage${state.frontLockedPassed ? " locked" : state.frontPhotoDone ? " has-photo" : ""}" onclick="${state.frontLockedPassed ? "" : "capturePhoto('front')"}">
+          ${state.frontPhotoDone ? `
+            <div class="photo-thumb-wrap">
+              ${svgDollThumb("front")}
+              <div class="col" style="flex:1;gap:4px;">
+                <span class="t-body c-ok">1. 正面照${state.frontLockedPassed ? "（已合格锁定）" : "已拍好"}</span>
+                <span class="t-desc">可看清纸卡片与正脸</span>
+              </div>
+              ${state.frontLockedPassed ? `<span class="badge badge-ok">不用重拍</span>` : `<button class="photo-retake-chip" type="button" onclick="event.stopPropagation();capturePhoto('front')">重拍</button>`}
+            </div>
+          ` : `
+            ${svgIcon("camera", "#293B63", 28)}
+            <span class="t-body">点这里拍第 1 张：正面放纸卡片</span>
+            <span class="t-desc">拍完当场显示清晰照片核对</span>
+          `}
+        </div>
+
+        <div class="photo-stage${state.sidePhotoDone ? " has-photo" : state.rejectTag ? " rejected" : ""}" onclick="capturePhoto('side')">
+          ${state.sidePhotoDone ? `
+            <div class="photo-thumb-wrap">
+              ${svgDollThumb("side")}
+              <div class="col" style="flex:1;gap:4px;">
+                <span class="t-body c-ok">2. 侧面照已拍好</span>
+                <span class="t-desc">圆鼓饱满、收口清晰</span>
+              </div>
+              <button class="photo-retake-chip" type="button" onclick="event.stopPropagation();capturePhoto('side')">重拍</button>
+            </div>
+          ` : `
+            ${svgIcon("camera", state.rejectTag ? "#C43626" : "#293B63", 28)}
+            <span class="t-body">${state.rejectTag ? "点这里重拍第 2 张：侧面照" : "点这里拍第 2 张：侧面轻捏"}</span>
+            <span class="t-desc">拍清圆圆鼓鼓的手感与收口</span>
+          `}
+        </div>
+
+        <div class="col mt-auto">
+          <button class="screen-cta${bothDone ? " ok-cta" : ""}" type="button" onclick="${!state.frontPhotoDone ? "capturePhoto('front')" : !state.sidePhotoDone ? "capturePhoto('side')" : "submitPhotos()"}">
+            ${!state.frontPhotoDone ? "第 1 步：拍正面照" : !state.sidePhotoDone ? "第 2 步：拍侧面照" : "确认提交这 2 张照"}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // Variant A: Strictly 1 photo per screen + fixed bottom CTA drives every step
+  const onFront = state.photoStep === "front" && !state.frontLockedPassed;
+  const done = onFront ? state.frontPhotoDone : state.sidePhotoDone;
+  return `
+    <div class="screen-inner">
+      <div class="row-between">
+        <span class="badge badge-brand tnum">第 ${onFront ? "1" : "2"} / 2 张</span>
+        ${state.frontLockedPassed ? `<span class="badge badge-ok">正面已合格 · 只拍这一张</span>` : ""}
+      </div>
+      ${state.rejectTag ? `<div class="inline-alert" role="alert">${svgIcon("alert", "#C43626", 18)}<span>${state.rejectReason || "请调整侧面圆鼓程度后重拍这一张，正面不用重拍。"}</span></div>` : ""}
+      <div class="h1">${onFront ? "正面放纸卡片拍一张" : "侧面轻捏拍一张"}</div>
+      <div class="t-desc">${onFront ? "平放在纸卡片上，拍完当场显示照片核对糊不糊" : "轻捏侧面，拍清圆圆鼓鼓的样子与收口"}</div>
+
+      <div class="guide-pair">
+        <div class="guide-box good">
+          <span class="badge badge-ok">✓ 合格示例</span>
+          ${svgGuideBox(onFront ? "front" : "side", true)}
+        </div>
+        <div class="guide-box bad">
+          <span class="badge badge-bad">× 不合格</span>
+          ${svgGuideBox(onFront ? "front" : "side", false)}
+        </div>
+      </div>
+
+      <div class="photo-stage${done ? " has-photo" : ""}" onclick="capturePhoto('${onFront ? "front" : "side"}')">
+        ${done ? `
+          <div class="photo-thumb-wrap">
+            ${svgDollThumb(onFront ? "front" : "side")}
+            <div class="col" style="flex:1;gap:4px;">
+              <span class="t-body c-ok">已拍好，看图核对</span>
+              <span class="t-desc">清楚不发糊就可以提交</span>
+            </div>
+            <button class="photo-retake-chip" type="button" onclick="event.stopPropagation();capturePhoto('${onFront ? "front" : "side"}')">重拍</button>
+          </div>
+        ` : `
+          ${svgIcon("camera", "#293B63", 30)}
+          <span class="t-body">点这里或点下方大按钮拍照</span>
+        `}
+      </div>
+
+      <div class="col mt-auto">
+        ${onFront
+          ? (state.frontPhotoDone
+              ? `<button class="screen-cta" type="button" onclick="state.photoStep='side';render()">清楚，继续拍第 2 张</button>`
+              : `<button class="screen-cta" type="button" onclick="capturePhoto('front')">${svgIcon("camera", "#FFFFFF", 18)}<span>拍第 1 张：正面照</span></button>`)
+          : (state.sidePhotoDone
+              ? `<button class="screen-cta ok-cta" type="button" onclick="submitPhotos()">确认提交这 2 张成品照</button>`
+              : `<button class="screen-cta" type="button" onclick="capturePhoto('side')">${svgIcon("camera", "#FFFFFF", 18)}<span>${state.frontLockedPassed ? "重拍侧面这一张" : "拍第 2 张：侧面照"}</span></button>`)}
+        ${!onFront && !state.frontLockedPassed ? `<button class="link-btn sub" type="button" onclick="state.photoStep='front';render()">回去重拍正面</button>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderPhotoWait() {
+  if (state.photoState === "approved") {
+    return `
+      <div class="screen-inner">
+        <div class="l1-card" style="align-items:center;text-align:center;padding:28px 18px;margin:auto 0;">
+          <div class="badge badge-ok" style="padding:6px 14px;font-size:15px;">✓ 照片已通过</div>
+          <div class="h1">做得真好看，可以装袋啦</div>
+          <div class="t-sub">装进透明包装袋封好口，等快递员上门拿走。</div>
+        </div>
+        <button class="screen-cta mt-auto" type="button" onclick="go('pack_seal')">去装袋封口</button>
+      </div>
+    `;
+  }
+  if (state.photoState === "rejected") {
+    return `
+      <div class="screen-inner">
+        <div class="row-between"><span class="h1">侧面照需要重拍 1 张</span><span class="badge badge-bad">${state.rejectTag || "塞棉偏少"}</span></div>
+        <div class="l2-recess" style="background:var(--ok-soft);border:1px solid var(--ok-line);">
+          <span class="t-sub c-ok" style="font-weight:700;">✓ 正面照已合格（不用重拍）</span>
+          <span class="t-desc">只需再补一点棉花，单独重拍侧面这一张即可。</span>
+        </div>
+        <div class="guide-pair">
+          <div class="guide-box good"><span class="badge badge-ok">✓ 合格</span>${svgGuideBox("side", true)}</div>
+          <div class="guide-box bad"><span class="badge badge-bad">× 偏扁</span>${svgGuideBox("side", false)}</div>
+        </div>
+        <button class="screen-cta bad-cta mt-auto" type="button" onclick="startTargetedRetake()">只重拍侧面这一张</button>
+      </div>
+    `;
+  }
+  return `
+    <div class="screen-inner">
+      <div class="l1-card" style="align-items:center;text-align:center;padding:28px 18px;margin:auto 0;">
+        <div class="h1">照片已收到</div>
+        <div class="t-sub">${state.subscribed ? "一般 2 小时内看完并发微信通知你。" : "开启消息提醒后，看完照片第一时间微信叫你装袋。"}</div>
+        ${state.subscribed ? `<span class="badge badge-ok">已开启消息提醒</span>` : ""}
+      </div>
+      <div class="col mt-auto">
+        ${!state.subscribed ? `<button class="screen-cta wx-cta" type="button" onclick="enableSubscribe()">开启消息提醒</button>` : ""}
+        <button class="${state.subscribed ? "screen-cta" : "btn-ghost"}" type="button" onclick="approvePhotosAndGoSeal()">刷新查看结果</button>
+        <button class="link-btn sub" type="button" onclick="go('tab_work')">回到「干活」页</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderPackSeal() {
+  const step1Done = Boolean(state.bagCode);
+  const step2Done = Boolean(state.sealPhotoDone);
+  const ctaText = !step1Done
+    ? "第 1 步：扫一扫包装袋二维码"
+    : !step2Done
+      ? "第 2 步：拍封口照"
+      : "封好了，等快递上门";
+
+  return `
+    <div class="screen-inner">
+      <div class="h1">装袋并封口</div>
+      <div class="t-desc">底部按钮一步步带你做，扫错条码会当场提醒。</div>
+
+      <button class="step-card${step1Done ? " done" : " active"}" type="button" onclick="openBagScanSheet()">
+        <div class="row-center" style="flex:1;">
+          <span class="step-num">${step1Done ? "✓" : "1"}</span>
+          <div class="col" style="gap:2px;">
+            <span class="t-body">${step1Done ? `包装袋已扫好（${state.bagCode}）` : "扫一扫透明包装袋二维码"}</span>
+            <span class="t-desc">${step1Done ? "已核验为包装袋贴码" : "不要扫白色快递单哦"}</span>
+          </div>
+        </div>
+        <span class="t-desc c-brand" style="font-weight:700;">${step1Done ? "重扫" : "去扫 ›"}</span>
+      </button>
+
+      ${state.sealError ? `<div class="inline-alert" role="alert">${svgIcon("alert", "#C43626", 18)}<span>${state.sealError}</span></div>` : ""}
+
+      <button class="step-card${step2Done ? " done" : step1Done ? " active" : ""}" type="button" onclick="captureSealPhoto()">
+        <div class="row-center" style="flex:1;">
+          <span class="step-num">${step2Done ? "✓" : "2"}</span>
+          <div class="col" style="gap:2px;">
+            <span class="t-body">${step2Done ? "封口照已拍好（看下方缩略图）" : "贴封条并拍封口照"}</span>
+            <span class="t-desc">${step2Done ? "袋口清晰，点此可重拍" : "把袋口和贴码一起拍进去"}</span>
+          </div>
+        </div>
+        <span class="t-desc c-brand" style="font-weight:700;">${step2Done ? "重拍" : "去拍 ›"}</span>
+      </button>
+
+      ${step2Done ? `
+        <div class="l2-card" style="flex-direction:row;align-items:center;border-color:var(--ok-line);background:var(--ok-soft);">
+          ${svgDollThumb("seal")}
+          <div class="col" style="flex:1;gap:3px;">
+            <span class="t-sub c-ok" style="font-weight:700;">封口实拍图已核对</span>
+            <span class="t-desc">确认装的是「${state.activeOrder.title.replace("爆款·", "")}」</span>
+          </div>
+        </div>
+      ` : ""}
+
+      ${state.manualBagOpen ? `
+        <div class="l2-card">
+          <label class="field-label" for="inpManualBag">手填每袋贴码</label>
+          <input id="inpManualBag" class="big-input" value="${state.bagCode}" placeholder="例如 ZJ26101-S03" onchange="handleBagScanResult(this.value)" />
+        </div>
+      ` : `<button class="link-btn sub" type="button" onclick="state.manualBagOpen=true;render()">扫不出二维码？手动输入编号 ›</button>`}
+
+      <div class="col mt-auto">
+        <button class="screen-cta${step1Done && step2Done ? " ok-cta" : ""}" type="button" onclick="finishPackSeal()">
+          ${!step1Done ? svgIcon("scan", "#FFFFFF", 18) : !step2Done ? svgIcon("camera", "#FFFFFF", 18) : svgIcon("check", "#FFFFFF", 18)}
+          <span>${ctaText}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderWaybillMatch() {
+  const remaining = state.readyBags.filter((b) => !b.verified).length;
+  return `
+    <div class="screen-inner">
+      <div class="row-between">
+        <span class="h1">快递到了，扫面单认袋</span>
+        <span class="badge ${remaining === 0 ? "badge-ok" : "badge-brand"} tnum">${remaining === 0 ? "全部核对完" : `还剩 ${remaining} 袋`}</span>
+      </div>
+      <div class="t-desc">不用先找订单！拿起快递员手里的任意一张白色面单直接扫，立刻告诉你要贴哪一袋。</div>
+
+      ${state.lastMatchedBag ? `
+        <div class="match-hero" role="status">
+          <span class="t-sub c-ok" style="font-weight:700;">✓ 核对一致！这张面单请贴在</span>
+          <div class="match-bag-big tnum">${state.lastMatchedBag.bagNo} 号袋</div>
+          <span class="t-body" style="color:var(--ink);">里面是：${state.lastMatchedBag.title}</span>
+          <span class="t-desc tnum">单号后 4 位 ${state.lastMatchedBag.trackNo.slice(-4)}</span>
+        </div>
+      ` : ""}
+
+      ${state.waybillError ? `<div class="inline-alert" role="alert">${svgIcon("alert", "#C43626", 18)}<span>${state.waybillError}</span></div>` : ""}
+
+      <div class="col" style="gap:8px;">
+        ${state.readyBags.map((b) => `
+          <div class="l2-card" style="flex-direction:row;align-items:center;justify-content:space-between;${b.verified ? "border-color:var(--ok-line);background:var(--ok-soft);" : ""}">
+            <div class="col" style="gap:2px;">
+              <span class="t-body tnum">${b.bagNo} 号袋 · ${b.title.replace("爆款·", "")}</span>
+              <span class="t-desc tnum">贴码 ${b.fullCode} · 面单尾号 ${b.trackNo.slice(-4)}</span>
+            </div>
+            <span class="badge ${b.verified ? "badge-ok" : "badge-warn"}">${b.verified ? "✓ 已贴好" : "待扫面单"}</span>
+          </div>
+        `).join("")}
+      </div>
+
+      ${state.manualWaybillOpen ? `
+        <div class="l2-card">
+          <label class="field-label" for="inpWaybill">手填快递单号</label>
+          <input id="inpWaybill" class="big-input" value="${state.manualWaybillVal}" placeholder="输入快递单号如 YT990000000001" oninput="state.manualWaybillVal=this.value" />
+        </div>
+      ` : ""}
+
+      <div class="col mt-auto">
+        ${remaining === 0
+          ? `<button class="screen-cta ok-cta" type="button" onclick="go('tab_work')">全部贴好了，回「干活」页</button>`
+          : (state.manualWaybillOpen
+              ? `<button class="screen-cta" type="button" onclick="submitManualWaybill()">确认核对单号</button>`
+              : `<button class="screen-cta" type="button" onclick="openWaybillScanSheet()">${svgIcon("scan", "#FFFFFF", 18)}<span>${state.lastMatchedBag ? "继续扫下一张快递面单" : "扫一扫快递面单"}</span></button>`)}
+        <button class="link-btn sub" type="button" onclick="state.manualWaybillOpen=!state.manualWaybillOpen;render()">${state.manualWaybillOpen ? "改回扫一扫" : "条码扫不出？手动输入单号 ›"}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderYarn() {
+  const tot = totalYarnSelected();
+  const rem = Math.max(0, state.redeemableSkeins - tot);
+  return `
+    <div class="screen-inner">
+      <div class="l1-card" style="padding:14px 16px;">
+        <div class="row-between">
+          <span class="h1 tnum">可领 <span class="c-brand">${state.redeemableSkeins} 团</span>免费毛线</span>
+          <span class="badge badge-brand tnum">已选 ${tot} 团</span>
+        </div>
+        <button class="strip strip-brand" style="padding:10px 12px;" type="button" onclick="autoFillYarn()">
+          <span class="row-center">${svgIcon("spark", "#293B63", 18)}<span>按手里在做的款式一键选满 ${state.redeemableSkeins} 团</span></span>
+          <span>一键填 ›</span>
+        </button>
+      </div>
+
+      ${state.yarnClaimed ? `<div class="inline-ok" role="status">${svgIcon("check", "#177245", 18)}<span>已登记免费寄出 ${tot} 团毛线，寄出后会微信通知你。</span></div>` : ""}
+
+      <div class="col" style="gap:8px;">
+        ${YARN_CATALOG.map((y) => {
+          const qty = state.yarnCart[y.code] || 0;
+          return `
+            <div class="yarn-row${qty > 0 ? " picked" : ""}">
+              <div class="row-center">
+                <span class="yarn-swatch" style="background:${y.hex};"></span>
+                <span class="t-body">${y.name}</span>
+                ${y.inUse ? `<span class="badge badge-brand">${y.inUse}在用</span>` : ""}
+              </div>
+              <div class="stepper">
+                ${qty > 0 ? `<button class="step-btn" type="button" aria-label="减1团" onclick="adjustYarn('${y.code}', -1)">−</button><span class="t-body c-brand tnum" style="min-width:34px;text-align:center;">${qty}团</span>` : ""}
+                <button class="step-btn plus" type="button" aria-label="加1团" onclick="adjustYarn('${y.code}', 1)">+</button>
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+
+      <div class="col mt-auto" style="padding-top:6px;">
+        <div class="row-between" style="padding:0 2px;">
+          <span class="t-desc" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">寄到：${state.addrText}</span>
+          <button class="link-btn" style="min-height:32px;padding:2px 4px;font-size:14px;" type="button" onclick="go('addr_edit')">改地址 ›</button>
+        </div>
+        <button class="screen-cta${tot >= 3 ? " ok-cta" : " muted"}" type="button" onclick="submitYarnClaim()">
+          ${tot >= 3 ? `确认免费寄出这 ${tot} 团` : `还差 ${Math.max(0, 3 - tot)} 团起寄（剩 ${rem} 团可选）`}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderMine() {
+  return `
+    <div class="screen-inner">
+      <div class="brand-hero">
+        <span class="t-desc" style="color:rgba(255,255,255,0.78);">待打款手工费（每两周自动打款）</span>
+        <div class="hero-amt tnum">¥368.00</div>
+        <div class="row-between" style="border-top:1px solid rgba(255,255,255,0.16);padding-top:10px;">
+          <div><div class="t-cap" style="color:rgba(255,255,255,0.72);">签收满 7 天入账</div><div class="t-body tnum">¥72.00</div></div>
+          <div><div class="t-cap" style="color:rgba(255,255,255,0.72);">本月已赚手工费</div><div class="t-body tnum">¥612.00</div></div>
+        </div>
+      </div>
+
+      <button class="strip ${state.bankBoundTail ? "strip-ok" : "strip-warn"}" type="button" onclick="go('bank_bind')">
+        <div class="col" style="gap:2px;">
+          <span>${state.bankBoundTail ? `已绑本人储蓄卡（尾号 ${state.bankBoundTail}）` : "还没绑收款储蓄卡"}</span>
+          <span class="t-desc" style="color:inherit;opacity:0.86;">${state.bankBoundTail ? "到打款日自动打入这张卡" : "4 位分段核对防输错，绑好自动打款"}</span>
+        </div>
+        <span>${state.bankBoundTail ? "修改 ›" : "去绑定 ›"}</span>
+      </button>
+
+      <div class="cell-group">
+        <button class="cell-row" type="button" onclick="go('addr_edit')">
+          <div class="col" style="gap:2px;"><span>收货与取件地址</span><span class="t-desc">${state.addrText}</span></div>
+          <span class="t-desc c-brand">修改 ›</span>
+        </button>
+        <button class="cell-row" type="button" onclick="go('waybill_match')">
+          <div class="col" style="gap:2px;"><span>待交快递面单核对</span><span class="t-desc">扫面单自动认袋，防贴错</span></div>
+          <span class="t-desc c-brand">去扫 ›</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderAddrEdit() {
+  return `
+    <div class="screen-inner">
+      <div class="h1">收货与取件地址</div>
+      <div class="t-sub">领免费毛线和快递员上门取件都用这一个地址。</div>
+      <div class="l1-card">
+        <div class="t-desc">当前地址</div>
+        <div class="t-body">${state.addrName} · ${state.addrPhone.slice(0, 3)}****${state.addrPhone.slice(-4)}</div>
+        <div class="t-sub" style="color:var(--ink);">${state.addrText}</div>
+        <button class="screen-cta wx-cta" type="button" onclick="pickWeChatAddr()">选择微信收货地址（选完自动保存）</button>
+      </div>
+      ${state.addrSavedHint ? `<div class="inline-ok" role="status">${svgIcon("check", "#177245", 18)}<span>${state.addrSavedHint}</span></div>` : ""}
+
+      ${state.manualAddrOpen ? `
+        <div class="l2-card">
+          <label class="field-label" for="inpManualAddr">手动修改详细地址</label>
+          <input id="inpManualAddr" class="big-input" value="${state.addrText}" placeholder="街道、小区、楼栋和门牌号" />
+          <button class="screen-cta" style="margin-top:6px;" type="button" onclick="saveManualAddr()">保存地址</button>
+        </div>
+      ` : `<button class="link-btn sub" type="button" onclick="state.manualAddrOpen=true;render()">微信里没存地址？手动填写 ›</button>`}
+    </div>
+  `;
+}
+
+function renderBankBind() {
+  const ok = state.bankCardDigits.length >= 16 && passesLuhn(state.bankCardDigits);
+  return `
+    <div class="screen-inner">
+      <div class="h1">绑定本人收款储蓄卡</div>
+      <div class="t-sub">每 4 位自动隔开显示，输错 1 位当场提醒，避免发工资退票。</div>
+
+      <div class="l2-recess">
+        <div class="row-between">
+          <span class="t-sub" style="color:var(--ink);font-weight:600;">持卡人姓名：${state.bankHolder}</span>
+          <button class="link-btn" style="min-height:30px;padding:2px 6px;font-size:14px;" type="button" onclick="state.editHolderOpen=!state.editHolderOpen;render()">${state.editHolderOpen ? "收起" : "改名字"}</button>
+        </div>
+        ${state.editHolderOpen ? `<input class="big-input" style="margin-top:6px;" value="${state.bankHolder}" onchange="state.bankHolder=this.value.trim()||'林织巧';render()" />` : ""}
+      </div>
+
+      <div class="l1-card">
+        <label class="field-label" for="inpBankCard">本人储蓄卡卡号</label>
+        <input id="inpBankCard" class="big-input card-input tnum" inputmode="numeric" value="${formatCardGroups(state.bankCardDigits)}" placeholder="6228 4804 0012 3456 789" oninput="onBankCardInput(this.value)" />
+        <div id="bankLiveHint" class="t-desc ${ok ? "c-ok" : "c-brand"}" style="font-weight:600;">
+          ${state.bankName ? `已识别：${state.bankName}${ok ? " · 卡号校验通过 ✓" : ""}` : "输入卡号自动识别银行，不用手写开户行"}
+        </div>
+        <div class="row-center" style="gap:8px;flex-wrap:wrap;">
+          <button class="pill-btn" type="button" onclick="onBankCardInput('6228480400123456788')">填入正确农行卡演示</button>
+          <button class="pill-btn" style="border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad);" type="button" onclick="onBankCardInput('6228480400123456789')">故意输错 1 位测试</button>
+        </div>
+      </div>
+
+      <div id="bankErrBox" class="inline-alert" role="alert" style="display:${state.bankErr ? "flex" : "none"};">
+        ${svgIcon("alert", "#C43626", 18)}
+        <span class="err-txt">${state.bankErr}</span>
+      </div>
+
+      <button id="btnSaveBank" class="screen-cta mt-auto ${ok ? "" : "muted"}" type="button" onclick="saveBankCard()">确认绑定这张储蓄卡</button>
+    </div>
+  `;
+}
+
+function render() {
+  renderTopAndTabs();
+  const screen = document.getElementById("screen");
+  screen.className = `screen${state.view === "tab_offers" ? " flush-top" : ""}`;
+
+  let html = "";
+  if (state.view === "tab_offers") html = renderOffers();
+  else if (state.view === "offer_detail") html = renderOfferDetail();
+  else if (state.view === "tab_work") html = renderWork();
+  else if (state.view === "pattern") html = renderPattern();
+  else if (state.view === "photo_submit") html = renderPhotoSubmit();
+  else if (state.view === "photo_wait") html = renderPhotoWait();
+  else if (state.view === "pack_seal") html = renderPackSeal();
+  else if (state.view === "waybill_match") html = renderWaybillMatch();
+  else if (state.view === "tab_yarn") html = renderYarn();
+  else if (state.view === "tab_mine") html = renderMine();
+  else if (state.view === "addr_edit") html = renderAddrEdit();
+  else if (state.view === "bank_bind") html = renderBankBind();
+  else html = renderWork();
+  screen.innerHTML = html;
+  renderReviewer();
+}
+
+/* Reviewer Simulators */
+function renderReviewer() {
+  const btnA = document.getElementById("btnVarA");
+  const btnB = document.getElementById("btnVarB");
+  if (btnA) btnA.classList.toggle("active", state.variant === "a");
+  if (btnB) btnB.classList.toggle("active", state.variant === "b");
+
+  const list = document.getElementById("revScreenList");
+  if (list) {
+    list.innerHTML = SCREENS.map((s) => `
+      <button class="rev-jump${state.view === s.id ? " active" : ""}" type="button" onclick="switchScreenFromRev('${s.id}')">${s.name}</button>
+    `).join("");
+  }
+
+  const notes = {
+    tab_offers: "亮点：现成款式标绿并支持一键接单直达装袋，砍掉图解与干活页中转 3 步。",
+    offer_detail: "亮点：单屏聚焦到手金额、用线与最晚时间，接单保障收入底部抽屉不占主视线。",
+    tab_work: "亮点：1）记住真实断点「第 18 / 19 圈」，不再每次退回第 1 圈；2）待交快递袋子顶置露出，不再藏在底部锁头抽屉；3）熟手 1 步跳过图解直达拍照。",
+    pattern: "亮点：切圈自动本地存进度，中途回微信/锁屏回来直接回到第 18 圈，减少重复翻圈与钩错圈。",
+    photo_submit: "亮点：拍完立显真实缩略图防糊图盲交；方案 A 固定底部单键直进，方案 B 双格同屏对比；驳回只重拍坏掉的那 1 张。",
+    photo_wait: "亮点：审核驳回明确锁绿已合格的正面照，一键直达单独补拍侧面，重拍步骤减半。",
+    pack_seal: "亮点：扫到快递条码当场拦截提醒「改扫透明包装袋二维码」；底部按钮自动随步骤推进，零灰按钮误点。",
+    waybill_match: "亮点：快递员上门拿多张面单时，不用先找订单，随便扫哪张面单直接大字报出「请贴在 002 号袋上」。",
+    tab_yarn: "亮点：新增「按在钩款式一键选满 6 团」+ 地址外露直寄，从连戳 9 下缩减到 2 步。",
+    tab_mine: "亮点：未绑卡醒目引导，入口直达极简地址与分段防错绑卡。",
+    addr_edit: "亮点：默认只露绿色「选择微信收货地址」选完自动保存返回，4 项手填表单折叠收起消除畏难。",
+    bank_bind: "亮点：隐藏已知姓名与自动识别银行输入，只填 1 串 4 位分段卡号，实时校验防输错 1 位退票。"
+  };
+  const noteEl = document.getElementById("revCurrentNote");
+  if (noteEl) noteEl.textContent = notes[state.view] || "";
+}
+
+function switchScreenFromRev(id) {
+  if (!ROOT_TABS.has(id)) {
+    const meta = SCREENS.find((s) => s.id === id);
+    state.backStack = [meta ? meta.parent : "tab_work"];
+  } else {
+    state.backStack = [];
+  }
+  state.view = id;
+  closeAllSheets();
+  syncUrl();
+  render();
+}
+
+function simSetVariant(v) {
+  state.variant = v === "b" ? "b" : "a";
+  syncUrl();
+  render();
+}
+
+function simTriggerSingleReject() {
+  state.photoState = "rejected";
+  state.rejectTag = "侧面充棉偏少";
+  state.rejectReason = "侧面有点扁，请补一点棉花后只重拍侧面这一张。";
+  state.frontPhotoDone = true;
+  state.frontLockedPassed = true;
+  state.sidePhotoDone = false;
+  switchScreenFromRev("photo_wait");
+}
+
+function simWrongBagScan() {
+  state.bagCode = "";
+  state.sealPhotoDone = false;
+  state.sealError = "你扫的是快递面单条码，请改扫透明包装袋上的方形二维码。";
+  switchScreenFromRev("pack_seal");
+}
+
+function simWrongWaybillScan() {
+  state.lastMatchedBag = null;
+  state.waybillError = "你扫的是包装袋二维码，请改扫快递员打出来的白色条形码面单。";
+  switchScreenFromRev("waybill_match");
+}
+
+function simBankTypo() {
+  state.bankCardDigits = "6228480400123456789";
+  state.bankName = "中国农业银行";
+  state.bankErr = "卡号有 1 位可能输错了，请对照银行卡正面再核对一遍。";
+  switchScreenFromRev("bank_bind");
+}
+
+function simResetDemo() {
+  state.accepting = true;
+  state.pauseLabel = "";
+  state.activeOrder.savedRoundIdx = 1;
+  state.frontPhotoDone = false;
+  state.sidePhotoDone = false;
+  state.frontLockedPassed = false;
+  state.photoStep = "front";
+  state.photoState = "waiting";
+  state.rejectTag = "";
+  state.rejectReason = "";
+  state.bagCode = "";
+  state.sealPhotoDone = false;
+  state.sealError = "";
+  state.readyBags.forEach((b) => { b.verified = false; });
+  state.lastMatchedBag = null;
+  state.waybillError = "";
+  state.yarnCart = { milk: 0, pink: 0, red: 0, green: 0, yellow: 0, tan: 0 };
+  state.yarnClaimed = false;
+  state.bankCardDigits = "";
+  state.bankErr = "";
+  state.bankBoundTail = "";
+  switchScreenFromRev("tab_work");
+  showToast("已恢复初始演示状态");
+}
+
+(() => {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const v = sp.get("v");
+    if (v === "a" || v === "b") state.variant = v;
+    const s = sp.get("s");
+    if (s && SCREENS.some((x) => x.id === s)) {
+      if (!ROOT_TABS.has(s)) {
+        const meta = SCREENS.find((x) => x.id === s);
+        state.backStack = [meta ? meta.parent : "tab_work"];
+      }
+      state.view = s;
+    }
+  } catch (_) {}
+  render();
+})();
+</script>
+</body>
+</html>
