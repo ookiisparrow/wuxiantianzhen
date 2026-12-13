@@ -58,9 +58,7 @@ git tag vX.Y.Z
 
 1. 运营总控台（每次 `release:bump` 后均需同步发布，保证线上顶栏版本号与 `CHANGELOG.md` 一致）：
    ```bash
-   rm -rf .local-dev/admin-dist && mkdir -p .local-dev/admin-dist/src
-   cp packages/admin/index.html .local-dev/admin-dist/
-   cp packages/admin/src/*.js packages/admin/src/*.css .local-dev/admin-dist/src/
+   npm run build:admin
    tcb hosting deploy .local-dev/admin-dist /admin -e cloud1-d8g0zdtwsc86f0ed8
    ```
 2. 后端（仅当 `packages/cloud`、`packages/shared` 或 `cloudbaserc.prod.json` 有改动时执行）。先确认 `.local-dev/cloudbaserc.prod.deploy.json` 存在且 `runtime` / `triggers` 与 [cloudbaserc.prod.json](../../../cloudbaserc.prod.json) 一致（缺失时基于 `cloudbaserc.prod.json` 补齐生产密钥生成，权限设 `0600`）：

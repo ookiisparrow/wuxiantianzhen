@@ -21,9 +21,13 @@ function walkFiles(dir: string, exts: ReadonlySet<string>, excludeDirs = new Set
 }
 
 test("Architecture guard: WeChat openid/unionid never appears as PK or FK outside UserDoc", () => {
-  const src = fs.readFileSync(path.join(ROOT, "packages/shared/src/schemas.ts"), "utf8");
+  const schemaFiles = [
+    path.join(ROOT, "packages/shared/src/schemas.ts"),
+    ...walkFiles(path.join(ROOT, "packages/shared/src/schemas"), new Set([".ts"]), new Set(["__tests__"])),
+  ].filter((p) => fs.existsSync(p));
+  const src = schemaFiles.map((p) => fs.readFileSync(p, "utf8")).join("\n");
   const ifaceMatches = [...src.matchAll(/export interface (\w+Doc)\s*\{([\s\S]*?)^\}/gm)];
-  assert.ok(ifaceMatches.length >= 20, `Expected >=20 *Doc interfaces in schemas.ts, found ${ifaceMatches.length}`);
+  assert.ok(ifaceMatches.length >= 20, `Expected >=20 *Doc interfaces in schemas*.ts, found ${ifaceMatches.length}`);
 
   const violations: string[] = [];
   for (const m of ifaceMatches) {
@@ -56,12 +60,11 @@ test("Architecture guard: production code uses bagQrCode/袋码, never legacy it
 });
 
 test("Doc guard: every DOM #id, data-tab, and cloud action in verify-wxtz exists in live packages/admin and router.ts", () => {
-  const adminSources = [
-    "packages/admin/index.html",
-    "packages/admin/src/f3b3Core.js",
-    "packages/admin/src/f3b3Views.js",
-    "packages/admin/src/console.js",
-  ].map((rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")).join("\n");
+  const adminFiles = [
+    path.join(ROOT, "packages/admin/index.html"),
+    ...walkFiles(path.join(ROOT, "packages/admin/src"), new Set([".js"]), new Set(["node_modules", "dist", "__tests__"])),
+  ].filter((p) => fs.existsSync(p));
+  const adminSources = adminFiles.map((p) => fs.readFileSync(p, "utf8")).join("\n");
 
   const realIds = new Set([...adminSources.matchAll(/\bid=["']([A-Za-z_][A-Za-z0-9_-]*)["']/g)].map((m) => m[1] ?? "").filter(Boolean));
   const navMatch = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Core.js"), "utf8")
@@ -209,6 +212,37 @@ test("Architecture guard: workstation production code never imports @wxtz/cloud 
         || /(?:^|\/)packages\/(?:cloud|admin|mp-weaver|mp-buyer)(?:\/|$)/.test(spec)
       ) {
         violations.push(`${rel}: forbidden cross-package import '${spec}' (move shared DTOs to @wxtz/shared)`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Architecture guard: no forbidden high-CVE or copyleft dependencies in package manifests", () => {
+  const FORBIDDEN_DEPS: Readonly<Record<string, string>> = {
+    xlsx: "Unpatched npm 0.18.5 CVE-2023-30533 / ReDoS; use @wxtz/shared zero-dep parser or workstation xlsxFallback.ts",
+    exceljs: "Stagnant 4.4.0 with 2026 CVEs; do not install",
+    pm2: "AGPL-3.0 copyleft; use macOS launchd via scripts/manage-daemons.mjs",
+    vendure: "GPL-3.0 / commercial VCL license",
+    "@vendure/core": "GPL-3.0 / commercial VCL license",
+  };
+  const manifests = [
+    path.join(ROOT, "package.json"),
+    ...fs.readdirSync(path.join(ROOT, "packages"), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(ROOT, "packages", d.name, "package.json"))
+      .filter((p) => fs.existsSync(p)),
+  ];
+  const violations: string[] = [];
+  for (const manifest of manifests) {
+    const pkg = JSON.parse(fs.readFileSync(manifest, "utf8")) as Record<string, unknown>;
+    for (const field of ["dependencies", "devDependencies", "optionalDependencies"] as const) {
+      const bag = pkg[field];
+      if (!bag || typeof bag !== "object") continue;
+      for (const name of Object.keys(bag as Record<string, unknown>)) {
+        if (Object.prototype.hasOwnProperty.call(FORBIDDEN_DEPS, name)) {
+          violations.push(`${path.relative(ROOT, manifest)} (${field}.${name}): ${FORBIDDEN_DEPS[name]}`);
+        }
       }
     }
   }

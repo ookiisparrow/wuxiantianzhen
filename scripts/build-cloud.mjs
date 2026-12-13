@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { stripTypeScriptTypes } from "node:module";
+import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -48,6 +48,53 @@ function computeDirBytes(dir) {
   return total;
 }
 
+const NODE_BUILTINS = new Set(builtinModules.flatMap((m) => (m.startsWith("node:") ? [m, m.slice(5)] : [m, `node:${m}`])));
+
+function readExternalRuntimeDeps(pkgPaths) {
+  const deps = { "@cloudbase/node-sdk": "^4.2.1", "wx-server-sdk": "~2.6.3" };
+  for (const rel of pkgPaths) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8"));
+    for (const [name, ver] of Object.entries(pkg.dependencies ?? {})) {
+      if (name.startsWith("@wxtz/")) continue;
+      deps[name] = String(ver);
+    }
+  }
+  return deps;
+}
+
+function packageNameFromSpecifier(spec) {
+  if (spec.startsWith("@")) {
+    const parts = spec.split("/");
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : spec;
+  }
+  return spec.split("/")[0] ?? spec;
+}
+
+function assertNoUndeclaredBareImports(outDir, declaredDeps) {
+  const missing = [];
+  const walkMjs = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkMjs(full);
+      else if (ent.isFile() && ent.name.endsWith(".mjs")) {
+        const src = fs.readFileSync(full, "utf8");
+        for (const m of src.matchAll(/(?:^|\n)\s*(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+          const spec = m[1] ?? m[2] ?? "";
+          if (!spec || spec.startsWith(".") || spec.startsWith("/") || NODE_BUILTINS.has(spec)) continue;
+          const pkgName = packageNameFromSpecifier(spec);
+          if (!Object.prototype.hasOwnProperty.call(declaredDeps, pkgName)) {
+            missing.push(`${path.relative(outDir, full)} -> ${spec}`);
+          }
+        }
+      }
+    }
+  };
+  walkMjs(outDir);
+  if (missing.length > 0) {
+    throw new Error(`Cloud bundle imports undeclared bare package(s) missing from dist/cloud/wxtz-api/package.json:\n${missing.join("\n")}`);
+  }
+}
+
 export function buildCloudArtifact() {
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -65,9 +112,12 @@ exports.doctor = async function doctor() { return (await loadEntry()).doctor(); 
 exports.main = async function main(event, context) { return (await loadEntry()).main(event, context); };
 `, "utf8");
 
+  const declaredDeps = readExternalRuntimeDeps(["packages/shared/package.json", "packages/cloud/package.json"]);
+  assertNoUndeclaredBareImports(OUT_DIR, declaredDeps);
+
   fs.writeFileSync(path.join(OUT_DIR, "package.json"), JSON.stringify({
     name: "wxtz-api", version: "0.1.0", private: true, main: "index.js", engines: { node: ">=18.0.0" },
-    dependencies: { "@cloudbase/node-sdk": "^4.2.1", "wx-server-sdk": "~2.6.3" },
+    dependencies: declaredDeps,
   }, null, 2) + "\n", "utf8");
 
   const totalBytes = computeDirBytes(OUT_DIR), maxBytes = Math.floor(1.5 * 1024 * 1024);

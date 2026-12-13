@@ -18,6 +18,12 @@ function walkTsFiles(dir: string): string[] {
   return out;
 }
 
+function serviceDomainKey(absFile: string): string {
+  const rel = path.relative(SERVICES_DIR, absFile);
+  const first = rel.split(path.sep)[0] ?? "";
+  return first.replace(/\.ts$/, "");
+}
+
 test("Modularity architecture guard: zero relative cross-package imports and zero horizontal service-to-service imports", () => {
   for (const file of walkTsFiles(CLOUD_SRC).filter((f) => !f.endsWith("modularity.test.ts"))) {
     assert.equal(/from\s+["'](?:\.\.\/)+shared\//.test(fs.readFileSync(file, "utf8")), false, `${path.relative(CLOUD_SRC, file)} must import from "@wxtz/shared", not relative ../shared/*`);
@@ -25,7 +31,19 @@ test("Modularity architecture guard: zero relative cross-package imports and zer
   const serviceFiles = walkTsFiles(SERVICES_DIR);
   assert.ok(serviceFiles.length >= 6);
   for (const file of serviceFiles) {
-    assert.equal(/from\s+["']\.\/[^"']+["']/.test(fs.readFileSync(file, "utf8")), false, `Service ${path.relative(SERVICES_DIR, file)} must not horizontally import another service; push shared primitives to kit/ or @wxtz/shared`);
+    const myDomain = serviceDomainKey(file);
+    const src = fs.readFileSync(file, "utf8");
+    for (const m of src.matchAll(/from\s+["'](\.\.?\/[^"']+)["']/g)) {
+      const spec = m[1] ?? "";
+      const target = path.resolve(path.dirname(file), spec);
+      if (!target.startsWith(SERVICES_DIR + path.sep)) continue;
+      const targetDomain = serviceDomainKey(target);
+      assert.equal(
+        targetDomain,
+        myDomain,
+        `Service ${path.relative(SERVICES_DIR, file)} must not horizontally import service ${path.relative(SERVICES_DIR, target)}; push shared primitives to kit/ or @wxtz/shared`,
+      );
+    }
   }
 });
 
