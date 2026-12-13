@@ -4,6 +4,7 @@ Verifies `data-tab="settings"` for operator auth, 30-day revocable device sessio
 
 ## Sub-features
 
+- **Dual-end env capsule & anti-hijack rescue**: topbar `#btnEnvCapsule` opens `#envCapsulePopover` (browser vs workstation `:3881` comparison, `#swProdEndpointLock` production anti-hijack lock, DB switcher hiding duplicate `staging` when equal to `prod`, `#envAutopilotModeGroup` 4-button gear `暂停 / 只填单 / 确认后发 / 全自动` with 1-click pause/wake & loopback auto-boot, online HTTPS workstation pairing); top-edge `#envRescueBanner` exposes `#btnOneClickSwitchProd` for 1-click atomic recovery to production via `POST /api/workstation/switch-env`.
 - **Auth & 30-day devices**: `#btnOpenAuth` / `#authModal` (`#inpAuthPasscode`, `#btnAdminLoginSubmit`, `#btnAdminLogout`), `#inpDevName` + `#btnIssueDevice` (`admin.issueDeviceSession`, one-time `#issuedDeviceBanner`), `#authorizedDevicesList`, `#btnPruneOtherDevices`, and `admin.revokeDeviceSession`.
 - **Policy & alerts**: `#btnSaveAllCfg` (`admin.updateSettings`), `#inpWsAlertWebhook` + `#btnSaveAlertWebhook` / `#btnTestAlertWebhook`, and `#btnRunFullSelfCheck` -> `#selfCheckModal` (`#btnSelfCheckRerunFull`).
 - **Bag stickers & entity/legal**: `#selBagWeaver` + `#btnGenBagStickers` (`admin.generateBagStickers`), `#bagLowStockList` (`admin.recordBagStickerReplenish`), `#cfgTaxRow` / `#cfgRetAddr` / `#cfgOpenidRebind` / `#btnSaveEntityCfg`, and `#btnToggleLegalEditor` (`#cfgLegalTitle`, `#cfgLegalBody`, `#btnSaveLegalCfg`).

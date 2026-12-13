@@ -6,7 +6,7 @@ import {
   CLOUD_JWT_SESSION_KEY, DB_MODE_META, DB_MODE_STORAGE_KEY, DEFAULT_STAGING_API_URL, ENDPOINT_SESSION_KEY,
   HHMM_RE, JWT_SESSION_KEY, NAV_TABS, PROD_JWT_SESSION_KEY, STAGING_JWT_SESSION_KEY, STATE, WORKSTATION_HTTP,
   WS_TOKEN_STORAGE_KEY, addLog, bootstrapEndpoint, calcProductEconomics, callAdmin, callWorkstation,
-  connectWorkstationWs, copyTextSafe, defaultProdDraft, downloadBlobFile, downloadTextFile, encodePairingCode,
+  computeDispatchWaveTimeoutMs, computeDualEnvState, connectWorkstationWs, copyTextSafe, defaultProdDraft, downloadBlobFile, downloadTextFile, encodePairingCode,
   errMsg, escHtml, fenToYuan, formatWorkstationError, getActiveDbMode, getStoredStageJwt, isAdminAuthed,
   isLoopbackOriginPage, isValidHttpUrl, loadCatalogStudio, loadRecruitState, loadSettings, loadStyleIntoStudio,
   loadSystemHealth, loadTabData, loadTickets, loadWeaversAndReviewers, loadWorkstationRiskIncidents,
@@ -69,10 +69,54 @@ export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
     const savedKey = typeof parsed.activeProdKey === "string" ? parsed.activeProdKey : "";
     if (onlyUnsavedNew && savedKey) return false;
     const base = defaultProdDraft(), sp = parsed.prod;
+    const finiteNum = (v, fb, min = 0) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= min ? n : fb;
+    };
+    const finiteInt = (v, fb, min = 0) => Math.floor(finiteNum(v, fb, min));
+    const cleanSelectedYarns = {};
+    if (sp.selectedYarns && typeof sp.selectedYarns === "object" && !Array.isArray(sp.selectedYarns)) {
+      for (const [k, v] of Object.entries(sp.selectedYarns)) {
+        const g = Number(v);
+        if (typeof k === "string" && k.trim() && Number.isFinite(g) && g > 0) cleanSelectedYarns[k] = g;
+      }
+    }
+    const cleanParts = Array.isArray(sp.parts) && sp.parts.length
+      ? sp.parts
+        .filter((pt) => pt && typeof pt === "object")
+        .map((pt, idx) => ({
+          name: typeof pt.name === "string" && pt.name.trim() ? pt.name : `部位${idx + 1}`,
+          rounds: Array.isArray(pt.rounds) && pt.rounds.length
+            ? pt.rounds
+              .filter((rd) => rd && typeof rd === "object")
+              .map((rd, rIdx) => ({
+                r: typeof rd.r === "string" ? rd.r : `R${rIdx + 1}`,
+                text: typeof rd.text === "string" ? rd.text : "",
+                sts: finiteInt(rd.sts, 0, 0),
+                note: typeof rd.note === "string" ? rd.note : "",
+                videoId: typeof rd.videoId === "string" ? rd.videoId : "",
+              }))
+            : base.parts[0].rounds,
+        }))
+      : base.parts;
+    const safeParts = cleanParts.length ? cleanParts : base.parts;
     STATE.prod = {
       ...base, ...sp,
-      selectedYarns: sp.selectedYarns && typeof sp.selectedYarns === "object" && Object.keys(sp.selectedYarns).length ? sp.selectedYarns : base.selectedYarns,
-      parts: Array.isArray(sp.parts) && sp.parts.length ? sp.parts : base.parts,
+      standardMin: finiteInt(sp.standardMin, base.standardMin, 1),
+      priceYuan: finiteNum(sp.priceYuan, base.priceYuan, 0),
+      craftFeeYuan: finiteNum(sp.craftFeeYuan, base.craftFeeYuan, 0),
+      yarnPoolYuan: finiteNum(sp.yarnPoolYuan, base.yarnPoolYuan, 0),
+      wasteRateBp: finiteInt(sp.wasteRateBp, base.wasteRateBp, 0),
+      shipShareYuan: finiteNum(sp.shipShareYuan, base.shipShareYuan, 0),
+      accessoryYuan: finiteNum(sp.accessoryYuan, base.accessoryYuan, 0),
+      customExtraYuan: finiteNum(sp.customExtraYuan, base.customExtraYuan, 0),
+      customCraftBonusYuan: finiteNum(sp.customCraftBonusYuan, base.customCraftBonusYuan, 0),
+      royaltyYuan: finiteNum(sp.royaltyYuan, base.royaltyYuan, 0),
+      trafficPct: finiteNum(sp.trafficPct, base.trafficPct, 0),
+      activePartIdx: Math.min(safeParts.length - 1, finiteInt(sp.activePartIdx, 0, 0)),
+      curPreviewRound: finiteInt(sp.curPreviewRound, 0, 0),
+      selectedYarns: Object.keys(cleanSelectedYarns).length ? cleanSelectedYarns : base.selectedYarns,
+      parts: safeParts,
     };
     STATE.activeProdKey = savedKey; STATE.prodDraftSavedAt = Number(parsed.savedAt) || Date.now();
     STATE.prodDraftRestored = true; STATE.prodNameError = "";
@@ -95,14 +139,24 @@ function maybeAutoRetryBlockedWeaver(userId, weaverNo) {
     .then(async () => { await refreshOverview(); safeRenderAll(); }).catch(() => {});
 }
 
+let authCloseBoundEl = null;
+function resetAuthModalTransientState() {
+  STATE.pendingProdSwitchAfterLogin = false;
+  STATE.authInlineError = "";
+}
 function openDialog(id) {
   const dlg = $(id);
   if (!dlg) return;
-  lastDialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (id === "authModal" && authCloseBoundEl !== dlg) {
+    authCloseBoundEl = dlg;
+    dlg.addEventListener?.("close", resetAuthModalTransientState);
+  }
+  lastDialogTrigger = typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (!dlg.open) dlg.showModal();
 }
 function closeDialog(id) {
   const dlg = $(id);
+  if (id === "authModal") resetAuthModalTransientState();
   if (!dlg?.open) return;
   dlg.close();
   if (lastDialogTrigger && document.contains(lastDialogTrigger)) lastDialogTrigger.focus();
@@ -159,8 +213,8 @@ async function runAdminAction(label, action, payload, msg, opts = {}) {
     if (toastTxt) showToast(toastTxt);
     if (opts.reload) await opts.reload(res);
     else if (opts.refresh !== false) await refreshOverview();
+    if (opts.after) await opts.after(res);
     renderAll();
-    if (opts.after) opts.after(res);
   }, label);
 }
 async function applySettingsPatch(patch, log, toast, opts = {}) {
@@ -186,10 +240,21 @@ const wsCfgPatch = (label, patch, log, toast, railOnly = false, ms) => runAction
   if (toast) showToast(toast, ms);
   (railOnly ? renderWorkstationRailOnly : renderAll)();
 }, label);
-const lookupSpotlightOrder = (id) => id.trim() && runAction(async () => {
-  STATE.spotlightLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: id.trim() });
+async function fetchSpotlightCard(id) {
+  const ext = String(id || "").trim();
+  if (!ext) return;
+  STATE.spotlightLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: ext });
   renderSpotlightBody();
-}, "查订单进度");
+}
+const lookupSpotlightOrder = (id) => String(id || "").trim() && runAction(() => fetchSpotlightCard(id), "查订单进度");
+async function refreshOpenLookupCardsForPackage(packageId) {
+  if (STATE.spotlightLookupCard?.packageId === packageId && STATE.spotlightLookupCard.externalOrderId) {
+    await fetchSpotlightCard(STATE.spotlightLookupCard.externalOrderId).catch(() => {});
+  }
+  if (STATE.csLookupCard?.packageId === packageId && STATE.csLookupCard.externalOrderId) {
+    STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: STATE.csLookupCard.externalOrderId }).catch(() => STATE.csLookupCard);
+  }
+}
 
 async function switchTab(nextTab) {
   if (!VALID_TABS.has(nextTab)) return;
@@ -481,6 +546,7 @@ function handleSaveAllScheduleSettings() {
   const pI = (id, l, lo, hi) => parseBoundedInt($(id)?.value, l, lo, hi);
   const pF = (id, l, minFen, maxFen) => yuanToFenInt($(id)?.value, l, { minFen, maxFen });
   const retAddr = val("cfgRetAddr");
+  if ($("cfgRetAddr") && !retAddr) throw new Error("退货收件地址不能为空");
   const wsAutoPatch = STATE.wsOnline && hasWsAutoConfigInputs() ? readWsAutoConfigPatch() : null;
   return applySettingsPatch({
     dispatch: {
@@ -515,11 +581,12 @@ function handleSaveEntitySettings() {
   if (monthlyRevenueTaxAlertFen >= taxBrakeFen) throw new Error("免税提醒阈值必须低于免税刹车线");
   if (legalEntityId !== "ltd" && taxBrakeFen > ceiling) throw new Error(`免税刹车线不得超过月免税上限 ¥${fenToYuan(ceiling, 0)}`);
   const allowOpenidRebind = Boolean($("cfgOpenidRebind")?.checked), returnAddr = val("cfgRetAddr", STATE.settings?.warehouse?.returnAddr || "");
-  if (!returnAddr) throw new Error("退货与考级收样地址不能为空");
+  if ($("cfgRetAddr") && !returnAddr) throw new Error("退货与考级收样地址不能为空");
   return applySettingsPatch({
     finance: { legalEntityId, monthlyRevenueTaxAlertFen, taxBrakeFen },
     payment: { oldMchId: val("cfgOldMch"), newMchId: val("cfgNewMch"), selfShipReimbFen },
-    authMigration: { allowOpenidRebind, allowUnionidRebind: allowOpenidRebind }, warehouse: { returnAddr },
+    authMigration: { allowOpenidRebind, allowUnionidRebind: allowOpenidRebind },
+    ...(returnAddr ? { warehouse: { returnAddr } } : {}),
   }, `已更新主体配置 (${legalEntityId}) 与免税刹车线 ¥${fenToYuan(taxBrakeFen, 0)}`, "主体迁移、免税阈值与退货址已保存并即时同步顶栏", { reloadOnMiss: true, extra: refreshOverview });
 }
 
@@ -552,10 +619,12 @@ export async function handleDispatchWave(waveKind, singleWeaverId, explicitWeave
   }
   const wsMode = MODE_TO_WS[STATE.mode] || "confirm_once";
   const basePayload = { ...(singleWeaverId ? { singleWeaverId } : {}), ...(isUrgent ? { urgentOnly: true, weaverIds: urgentIds } : {}), ...(isRetry ? { weaverIds: retryIds } : {}), mode: wsMode };
+  const targetWeavers = singleWeaverId ? 1 : isUrgent ? urgentIds.length : isRetry ? retryIds.length : rs.weavers;
+  const dispatchT = { timeoutMs: computeDispatchWaveTimeoutMs(targetWeavers) };
   const runNow = async (humanConfirmed = false) => {
     const stopSeqAtStart = manualStopSeq;
     const payload = humanConfirmed ? { ...basePayload, humanConfirmed: true } : basePayload;
-    const res = await callWorkstation("/api/workstation/dispatch", payload, T);
+    const res = await callWorkstation("/api/workstation/dispatch", payload, dispatchT);
     await refreshOverview();
     if (manualStopSeq !== stopSeqAtStart) return safeRenderAll();
     const blk = Number(res?.blockedExceptions || 0), done = Number(res?.dispatchedWeavers || 0), wb = Number(res?.capturedWaybills || 0);
@@ -578,30 +647,34 @@ export async function handleDispatchWave(waveKind, singleWeaverId, explicitWeave
 async function handleCsvFileSelection(inputEl) {
   const file = inputEl.files?.[0];
   if (!file) return;
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const ok = (p) => { if (p.errors.length) throw new Error(p.errors.slice(0, 2).join("；")); return p; };
-  const csv = () => parseCsvText(decodeCsvBytes(bytes));
-  const handlers = {
-    csvOrderFile: async () => {
-      const p = ok(mapDouyinOrderRows(await parseSpreadsheetBytes(bytes)));
-      STATE.csvOrderRows = p.rows; STATE.csvOrderFileName = file.name;
-      return `已解析订单表 ${p.rows.length} 行`;
-    },
-    csvRefundFile: async () => {
-      const p = ok(mapDouyinRefundRows(await parseSpreadsheetBytes(bytes))), closed = (STATE.csvClosedRefundExternalIds = p.closedRefundExternalIds || []);
-      STATE.csvClosedRefundEntries = p.closedRefundEntries || [];
-      STATE.csvRefundRows = p.rows; STATE.csvRefundFileName = file.name; STATE.csvZeroRefund = false;
-      return `已解析退单表 ${p.rows.length} 行${closed.length ? `，关闭撤回 ${closed.length} 单` : ""}`;
-    },
-    csvLogFile: async () => {
-      const p = ok(mapDouyinParcelCenterRows(await parseSpreadsheetBytes(bytes)));
-      STATE.csvLogRows = p.rows; STATE.csvLogFileName = file.name;
-      return `已解析包裹中心 ${p.rows.length} 单（合并重复 ${p.mergedDuplicatesCount} 行）`;
-    },
-    csvBillFile: async () => { const p = ok(mapDouyinShippingBillRows(await parseSpreadsheetBytes(bytes))); STATE.csvBills = p.bills; STATE.csvBillFileName = file.name; return `已解析在线寄件账单 ${p.bills.length} 笔明细`; },
-  };
-  if (handlers[inputEl.id]) showToast(await handlers[inputEl.id]());
-  renderAll();
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const ok = (p) => { if (p.errors.length) throw new Error(p.errors.slice(0, 2).join("；")); return p; };
+    const handlers = {
+      csvOrderFile: async () => {
+        const p = ok(mapDouyinOrderRows(await parseSpreadsheetBytes(bytes)));
+        STATE.csvOrderRows = p.rows; STATE.csvOrderFileName = file.name;
+        return `已解析订单表 ${p.rows.length} 行`;
+      },
+      csvRefundFile: async () => {
+        const p = ok(mapDouyinRefundRows(await parseSpreadsheetBytes(bytes))), closed = (STATE.csvClosedRefundExternalIds = p.closedRefundExternalIds || []);
+        STATE.csvClosedRefundEntries = p.closedRefundEntries || [];
+        STATE.csvRefundRows = p.rows; STATE.csvRefundFileName = file.name; STATE.csvZeroRefund = false;
+        return `已解析退单表 ${p.rows.length} 行${closed.length ? `，关闭撤回 ${closed.length} 单` : ""}`;
+      },
+      csvLogFile: async () => {
+        const p = ok(mapDouyinParcelCenterRows(await parseSpreadsheetBytes(bytes)));
+        STATE.csvLogRows = p.rows; STATE.csvLogFileName = file.name;
+        return `已解析包裹中心 ${p.rows.length} 单（合并重复 ${p.mergedDuplicatesCount} 行）`;
+      },
+      csvBillFile: async () => { const p = ok(mapDouyinShippingBillRows(await parseSpreadsheetBytes(bytes))); STATE.csvBills = p.bills; STATE.csvBillFileName = file.name; return `已解析在线寄件账单 ${p.bills.length} 笔明细`; },
+    };
+    if (handlers[inputEl.id]) showToast(await handlers[inputEl.id]());
+    renderAll();
+  } catch (err) {
+    inputEl.value = "";
+    throw err;
+  }
 }
 
 export async function performAdminLogout() {
@@ -843,30 +916,234 @@ export function buildCourierClaimPayload({ refundId, isBad, rawYuan, claimRefNo 
   return { refundId, claimedFen: yuanToFenInt(rawYuan, "实收赔付元", { minFen: 1, maxFen: 1_000_000 }), claimRefNo: ref };
 }
 
-async function finishAuthedSession(logMsg, toastMsg) {
+async function finishAuthedSession(logMsg, toastMsg, opts = {}) {
   STATE.autoSelfCheckTriggered = true;
-  await refreshLoopbackWorkstationToken(true); await syncCredentialsToWorkstation(); await loadTabData(STATE.tab);
+  await refreshLoopbackWorkstationToken(true);
+  if (!opts.skipWsSync) await syncCredentialsToWorkstation();
+  await loadTabData(STATE.tab);
   if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
   addLog(logMsg); showToast(toastMsg); renderAll();
-  if (STATE.wsOnline) void triggerSelfCheck("light", false); else STATE.autoSelfCheckTriggered = false;
+  if (!opts.skipAutoSelfCheck && STATE.wsOnline) void triggerSelfCheck("light", false);
+  else if (!STATE.wsOnline) STATE.autoSelfCheckTriggered = false;
+}
+
+function buildProdRecoveredBannerText(res) {
+  const cleared = Number(res?.purged?.clearedExceptionsCount || 0);
+  const resetSlots = Boolean(res?.purged?.resetDailySlots);
+  const parts = [
+    cleared > 0 ? `已清扫 ${cleared} 条测试残留报错` : "",
+    resetSlots ? "已重置今日对账停跑锁" : "",
+    res?.heartbeatOk ? "正式云端心跳已恢复" : "",
+    res?.selfCheck?.summaryText ? `自检：${res.selfCheck.summaryText}` : "",
+  ].filter(Boolean);
+  return `已切回线上正式云端并开启生产防劫持锁${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+}
+
+async function probeLoopbackWorkstationStatus(timeoutMs = 1800, { markOnline = true } = {}) {
+  if (!isLoopbackOriginPage()) return null;
+  if (!STATE.workstationToken && (STATE.localDevAdminToken || isAdminAuthed())) {
+    await refreshLoopbackWorkstationToken(true);
+  }
+  try {
+    const snap = await callWorkstation("/api/workstation/status", undefined, { timeoutMs });
+    if (snap && typeof snap === "object" && "running" in snap && snap.config && typeof snap.config === "object") {
+      if (markOnline) STATE.wsOnline = true;
+      STATE.wsSnapshot = snap;
+      if (snap.lastSelfCheck) STATE.selfCheckReport = snap.lastSelfCheck;
+      if (snap.config.autopilotMode === "assist_fill") STATE.mode = "assist";
+      else if (snap.config.autopilotMode === "full_auto") STATE.mode = "full";
+      else if (snap.config.autopilotMode === "confirm_once") STATE.mode = "confirm";
+      return snap;
+    }
+  } catch {}
+  return null;
+}
+
+async function ensureLoopbackWorkstationOnline() {
+  if (STATE.wsOnline) return true;
+  if (!isLoopbackOriginPage()) return false;
+  if (!STATE.localDevAdminToken) {
+    try {
+      const r = await fetch("/__dev/bootstrap");
+      const i = r.ok ? await r.json() : null;
+      if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
+      if (i?.adminToken) STATE.localDevAdminToken = i.adminToken;
+      if (typeof i?.prodApiUrl === "string" && isValidHttpUrl(i.prodApiUrl)) STATE.prodApiUrl = i.prodApiUrl;
+    } catch {}
+  }
+  if (await probeLoopbackWorkstationStatus(2000, { markOnline: true })) {
+    connectWorkstationWs(handleWorkstationWsUpdate);
+    return true;
+  }
+  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
+  try {
+    const res = await fetch("/__dev/restart-workstation", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
+      body: "{}",
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.ok) return false;
+  } catch {
+    return false;
+  }
+  await refreshLoopbackWorkstationToken(true);
+  connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
+  return Boolean(await probeLoopbackWorkstationStatus(5000, { markOnline: true }));
+}
+
+async function trySilentProdHydrateFromWorkstation({ runSelfCheck = false, ensureAutopilot = false, ignoreStoredJwt = false, snapOverride = null } = {}) {
+  if (!isLoopbackOriginPage() || !STATE.prodApiUrl) return false;
+  const snap = snapOverride || (STATE.wsOnline ? STATE.wsSnapshot : null);
+  if (!snap) return false;
+  const ps = snap.prodSwitchStatus;
+  const hasProdCreds = Boolean(
+    ps?.hasProdDeviceRefreshToken
+    || ps?.hasProdToken
+    || (snap.cloudEnvStage === "prod" && snap.config?.hasCloudToken),
+  );
+  if (!hasProdCreds) return false;
+  try {
+    if (ignoreStoredJwt) storageSet(PROD_JWT_SESSION_KEY, "");
+    const storedProdJwt = ignoreStoredJwt ? "" : getStoredStageJwt("prod");
+    const res = await callWorkstation("/api/workstation/switch-env", {
+      target: "prod",
+      cloudEndpointUrl: STATE.prodApiUrl,
+      ...(storedProdJwt ? { cloudAdminToken: storedProdJwt } : {}),
+      lockProdEndpoint: true,
+      runSelfCheck,
+      ...(ensureAutopilot ? { ensureAutopilot: true } : {}),
+    }, { timeoutMs: 20_000 });
+    const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
+    const nextTok = res?.cloudAdminToken || storedProdJwt || "";
+    if (!isValidHttpUrl(nextUrl) || !nextTok) return false;
+    STATE.authEpoch++; tabLoadSeq++;
+    resetSensitiveAdminState();
+    STATE.endpointUrl = nextUrl;
+    STATE.adminToken = nextTok;
+    storageSet(PROD_JWT_SESSION_KEY, nextTok);
+    storageSet(ENDPOINT_SESSION_KEY, nextUrl);
+    storageSet(JWT_SESSION_KEY, nextTok);
+    localStorageSet(DB_MODE_STORAGE_KEY, "prod");
+    syncAdminUserFromToken();
+    if (res?.snapshot && typeof res.snapshot === "object") STATE.wsSnapshot = res.snapshot;
+    if (res?.selfCheck) STATE.selfCheckReport = res.selfCheck;
+    return isAdminAuthed();
+  } catch {
+    return false;
+  }
+}
+
+export async function handleOneClickSwitchToProd() {
+  if (!STATE.prodApiUrl) {
+    return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
+  }
+  if (!STATE.wsOnline && isLoopbackOriginPage()) {
+    STATE.envSwitching = true;
+    STATE.envPopoverOpen = false;
+    STATE.envSwitchStepText = "正在自动唤醒本机电脑助手…";
+    renderAll();
+    await ensureLoopbackWorkstationOnline();
+    STATE.envSwitching = false;
+    STATE.envSwitchStepText = "";
+  }
+  if (!STATE.wsOnline) {
+    STATE.envPopoverOpen = false;
+    if (isLoopbackOriginPage()) return handleSwitchDbMode("prod");
+    renderAll();
+    openModal("authModal", renderAuthModalBody);
+    setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
+    return showToast("本机电脑助手未连接，请先在环境面板配对或直接登录正式后台");
+  }
+  await runAction(async () => {
+    STATE.envSwitching = true;
+    STATE.envPopoverOpen = false;
+    STATE.envRecoveredBannerText = "";
+    STATE.envSwitchStepText = "正在校验 30 天设备凭证、清理测试残留并执行自检…";
+    renderAll();
+    try {
+      const storedProdJwt = getStoredStageJwt("prod");
+      const res = await callWorkstation("/api/workstation/switch-env", {
+        target: "prod",
+        cloudEndpointUrl: STATE.prodApiUrl,
+        ...(storedProdJwt ? { cloudAdminToken: storedProdJwt } : {}),
+        lockProdEndpoint: true,
+        ensureAutopilot: true,
+        runSelfCheck: true,
+      }, { timeoutMs: 45_000 });
+      const nextUrl = res?.cloudEndpointUrl || STATE.prodApiUrl;
+      const nextTok = res?.cloudAdminToken || storedProdJwt || (getActiveDbMode() === "prod" ? STATE.adminToken : "");
+      STATE.envSwitching = false;
+      STATE.envSwitchStepText = "";
+      STATE.pendingProdSwitchAfterLogin = false;
+      STATE.authInlineError = "";
+      STATE.authEpoch++; tabLoadSeq++;
+      resetSensitiveAdminState();
+      STATE.endpointUrl = nextUrl;
+      STATE.adminToken = nextTok;
+      storageSet(PROD_JWT_SESSION_KEY, nextTok);
+      storageSet(ENDPOINT_SESSION_KEY, nextUrl);
+      storageSet(JWT_SESSION_KEY, nextTok);
+      localStorageSet(DB_MODE_STORAGE_KEY, "prod");
+      syncAdminUserFromToken();
+      if (res?.snapshot && typeof res.snapshot === "object") STATE.wsSnapshot = res.snapshot;
+      if (res?.selfCheck) STATE.selfCheckReport = res.selfCheck;
+      STATE.envRecoveredBannerText = buildProdRecoveredBannerText(res);
+      await finishAuthedSession(
+        "已一键切回线上正式云端并开启生产防劫持锁",
+        "已切回线上正式云端 · 生产防劫持锁已开启",
+        { skipWsSync: true, skipAutoSelfCheck: Boolean(res?.selfCheck) },
+      );
+    } catch (err) {
+      STATE.envSwitching = false;
+      STATE.envSwitchStepText = "";
+      if (err && typeof err === "object" && "code" in err && err.code === "PROD_AUTH_REQUIRED") {
+        STATE.authEpoch++; tabLoadSeq++;
+        resetSensitiveAdminState();
+        storageSet(PROD_JWT_SESSION_KEY, "");
+        STATE.endpointUrl = STATE.prodApiUrl;
+        STATE.adminToken = "";
+        storageSet(ENDPOINT_SESSION_KEY, STATE.prodApiUrl);
+        storageSet(JWT_SESSION_KEY, "");
+        syncAdminUserFromToken();
+        STATE.pendingProdSwitchAfterLogin = true;
+        STATE.authInlineError = "";
+        renderAll();
+        openModal("authModal", renderAuthModalBody);
+        setTimeout(() => $("inpAuthPasscode")?.focus(), 40);
+        showToast("正式凭证尚未授权或已过期，请输入运营口令完成切回", 4500);
+        return;
+      }
+      renderAll();
+      throw err;
+    }
+  }, "切回正式云端");
 }
 
 async function handleSwitchDbMode(targetMode) {
-  if (!isLoopbackOriginPage()) return;
+  STATE.envPopoverOpen = false;
   const nextMode = targetMode === "cloud" ? "staging" : targetMode;
   if (!["local", "staging", "prod"].includes(nextMode)) return;
   if (nextMode === "prod" && !STATE.prodApiUrl) {
     return showToast("正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）", 4500);
   }
+  if (!STATE.wsOnline && isLoopbackOriginPage() && (nextMode === "prod" || nextMode === "local")) {
+    await ensureLoopbackWorkstationOnline();
+  }
+  if (nextMode === "prod" && STATE.wsOnline) {
+    return handleOneClickSwitchToProd();
+  }
+  if (!isLoopbackOriginPage()) return;
   const curMode = getActiveDbMode();
+  const dual = computeDualEnvState();
   const nextMeta = DB_MODE_META[nextMode] || DB_MODE_META.local;
-  if (nextMode === curMode && isAdminAuthed()) return showToast(`当前已在「${nextMeta.shortLabel}」`);
+  const splitNeedsResync = (nextMode === "local" && (dual.kind === "split_web_local_ws_prod" || dual.kind === "split_ws_on_local"))
+    || (nextMode === "prod" && dual.wsOnline && dual.wsStage !== "prod");
+  if (nextMode === curMode && isAdminAuthed() && !splitNeedsResync) {
+    renderAll();
+    return showToast(`当前已在「${nextMeta.shortLabel}」`);
+  }
   await runAction(async () => {
-    if (curMode === "staging" && STATE.adminToken) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
-    if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
-    STATE.authEpoch++; tabLoadSeq++;
-    Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false });
-    localStorageSet(DB_MODE_STORAGE_KEY, nextMode);
     if (nextMode === "local" && (!STATE.localDevApiUrl || !STATE.localDevAdminToken)) {
       const r = await fetch("/__dev/bootstrap"), i = r.ok ? await r.json() : null;
       if (i?.apiUrl) STATE.localDevApiUrl = i.apiUrl;
@@ -880,12 +1157,30 @@ async function handleSwitchDbMode(targetMode) {
         ? (STATE.stagingApiUrl || DEFAULT_STAGING_API_URL)
         : (STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
     const nextTok = getStoredStageJwt(nextMode) || "";
+    let switchedWsViaEndpoint = false;
+    let nextWsSnapshot = null;
+    if (nextMode === "local" && STATE.wsOnline) {
+      const swRes = await callWorkstation("/api/workstation/switch-env", {
+        target: "local",
+        cloudEndpointUrl: nextUrl,
+        ...(nextTok ? { cloudAdminToken: nextTok } : {}),
+      });
+      if (swRes?.snapshot && typeof swRes.snapshot === "object") nextWsSnapshot = swRes.snapshot;
+      switchedWsViaEndpoint = true;
+    }
+    if (curMode === "staging" && STATE.adminToken) storageSet(STAGING_JWT_SESSION_KEY, STATE.adminToken);
+    if (curMode === "prod" && STATE.adminToken) storageSet(PROD_JWT_SESSION_KEY, STATE.adminToken);
+    STATE.authEpoch++; tabLoadSeq++;
+    Object.assign(STATE, { selfCheckReport: null, selfCheckError: "", autoSelfCheckTriggered: false, envRecoveredBannerText: "" });
+    localStorageSet(DB_MODE_STORAGE_KEY, nextMode);
     resetSensitiveAdminState(); STATE.endpointUrl = nextUrl; STATE.adminToken = nextTok;
+    if (nextWsSnapshot) STATE.wsSnapshot = nextWsSnapshot;
     storageSet(ENDPOINT_SESSION_KEY, nextUrl); storageSet(JWT_SESSION_KEY, nextTok); syncAdminUserFromToken();
     if (isAdminAuthed()) {
       return finishAuthedSession(
         `已切换至「${nextMeta.label}」`,
         nextMode === "local" ? "已切换至「本机测试」（不影响真实店铺）" : `已切换至「${nextMeta.shortLabel}」`,
+        { skipWsSync: switchedWsViaEndpoint },
       );
     }
     await refreshLoopbackWorkstationToken(true); renderAll(); openModal("authModal", renderAuthModalBody);
@@ -1024,7 +1319,7 @@ const STATE_ATTR_RENDER = {
   "data-cs-f": (v) => { STATE.csFilter = v; }, "data-cs-mode": (v) => { STATE.csViewMode = v === "aftersales" ? "aftersales" : "tickets"; },
   "data-cs-pick": (v) => { STATE.csSelectedId = v; STATE.csDraft = ""; }, "data-load-prod": (v) => loadStyleIntoStudio(v),
   "data-toggle-weavers": () => { STATE.showWeaverRows = !STATE.showWeaverRows; },
-  "data-prod-part": (v) => { STATE.prod.activePartIdx = Number(v || 0); STATE.prod.curPreviewRound = 0; },
+  "data-prod-part": (v) => { STATE.prod.activePartIdx = Number(v || 0); STATE.prod.curPreviewRound = 0; if ($("phonePreviewModal")?.open) renderPhonePreviewModalBody(); },
   "data-people-page": (v) => { const n = Number(v || 1); if (Number.isFinite(n) && n >= 1) STATE.peoplePage = Math.floor(n); },
 };
 const runFullSelfCheck = () => { openModal("selfCheckModal", renderSelfCheckModalBody); return triggerSelfCheck("full", true); };
@@ -1055,10 +1350,27 @@ const downloadCsvAdmin = (label, action, payload, fileFn, msg, opts = {}) =>
     ...opts,
     after: (r) => { const f = fileFn(r); if (f && (opts.requireContent ? r.csvContent : true)) downloadTextFile(f, r.csvContent || ""); opts.after?.(r); },
   });
+const grantWorkstation30d = () => runAction(async () => {
+  if (!STATE.wsOnline) throw new Error("请先连接本机电脑助手再授权");
+  const d = await callAdmin("admin.issueDeviceSession", { deviceLabel: "本机自动值守工作站", deviceType: "win11_helper", replaceExisting: true });
+  await callWorkstation("/api/workstation/config", { cloudEndpointUrl: STATE.endpointUrl, cloudAdminToken: d.token || STATE.adminToken, deviceId: d.deviceId, deviceRefreshToken: d.refreshToken });
+  await loadSettings().catch(() => {});
+  addLog(`已为本机工作站签发 30 天无人值守凭证（${d.deviceId}）`); showToast("已授权本机 30 天无人值守，关掉网页也不会掉线", 4500);
+  renderAll(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+}, "授权 30 天值守");
+const restartLocalDaemon = () => isLoopbackOriginPage() && runAction(async () => {
+  const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
+  const res = await fetch("/__dev/restart-workstation", { method: "POST", headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) }, body: "{}" });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.ok) throw new Error(json.message || "重启本机助手失败");
+  showToast("本机助手已重启，正在重新连接…"); await refreshLoopbackWorkstationToken(true); STATE.autoSelfCheckTriggered = true;
+  connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
+  setTimeout(() => { if (STATE.wsOnline) void triggerSelfCheck("light", true); }, 1500);
+}, "重启本机助手");
 const CLICK_BY_ID = {
   toastUndo: undoLastAction, toastCloseBtn: hideToast, btnCloseCfm: closeConfirm, btnCfmCancel: closeConfirm,
   btnCfmOk: async () => { const fn = pendingConfirmAction; closeConfirm(); if (typeof fn === "function") await fn(); },
-  btnOpenSpotlight: openSpotlight, btnReconnectHelper: reconnectWsWithToast, btnModalReconnectWs: reconnectWsWithToast,
+  btnOpenSpotlight: openSpotlight, btnReconnectHelper: reconnectWsWithToast, btnModalReconnectWs: reconnectWsWithToast, btnDevReconnectWs: reconnectWsWithToast,
   btnWsStopNow: async () => {
     try {
       manualStopSeq++;
@@ -1071,32 +1383,40 @@ const CLICK_BY_ID = {
   btnAdminLogout: performAdminLogout, btnRunFullSelfCheck: runFullSelfCheck, btnSelfCheckRerunFull: runFullSelfCheck,
   btnPrevRoleToggle: () => { STATE.previewRole = STATE.previewRole === "weaver" ? "buyer" : "weaver"; renderPhonePreviewModalBody(); },
   btnHelperStatus: () => { if (!STATE.wsOnline) connectWorkstationWs(handleWorkstationWsUpdate); openModal("selfCheckModal", renderSelfCheckModalBody); },
-  btnGrantWorkstation30d: () => runAction(async () => {
-    if (!STATE.wsOnline) throw new Error("请先连接本机电脑助手再授权");
-    const d = await callAdmin("admin.issueDeviceSession", { deviceLabel: "本机自动值守工作站", deviceType: "win11_helper", replaceExisting: true });
-    await callWorkstation("/api/workstation/config", { cloudEndpointUrl: STATE.endpointUrl, cloudAdminToken: d.token || STATE.adminToken, deviceId: d.deviceId, deviceRefreshToken: d.refreshToken });
-    await loadSettings().catch(() => {});
-    addLog(`已为本机工作站签发 30 天无人值守凭证（${d.deviceId}）`); showToast("已授权本机 30 天无人值守，关掉网页也不会掉线", 4500);
-    renderAll(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
-  }, "授权 30 天值守"),
-  btnRestartLocalDaemon: () => isLoopbackOriginPage() && runAction(async () => {
-    const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
-    const res = await fetch("/__dev/restart-workstation", { method: "POST", headers: { "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) }, body: "{}" });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json.ok) throw new Error(json.message || "重启本机助手失败");
-    showToast("本机助手已重启，正在重新连接…"); await refreshLoopbackWorkstationToken(true); STATE.autoSelfCheckTriggered = true;
-    connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
-    setTimeout(() => { if (STATE.wsOnline) void triggerSelfCheck("light", true); }, 1500);
-  }, "重启本机助手"),
+  btnGrantWorkstation30d: grantWorkstation30d, btnDevGrantWorkstation30d: grantWorkstation30d,
+  btnRestartLocalDaemon: restartLocalDaemon, btnDevRestartLocalDaemon: restartLocalDaemon,
   btnAuthGoSettings: () => { closeDialog("authModal"); return switchTab("settings"); },
   btnAdminLoginSubmit: () => runAction(async () => {
     const ep = val("inpAuthEndpoint", STATE.endpointUrl || ""), passcode = val("inpAuthPasscode");
-    if (!isValidHttpUrl(ep)) throw new Error("请输入合法的 http(s) 后台网关地址");
-    if (!passcode) throw new Error("请输入运营口令");
+    if (!isValidHttpUrl(ep)) {
+      STATE.authInlineError = "请输入合法的 http(s) 后台网关地址";
+      renderAuthModalBody();
+      $("inpAuthEndpoint")?.focus();
+      return;
+    }
+    if (passcode.length < 8) {
+      STATE.authInlineError = passcode ? "运营口令至少需要 8 位字符，请核对后重试" : "请输入运营口令（至少 8 位）";
+      renderAuthModalBody();
+      $("inpAuthPasscode")?.focus();
+      return;
+    }
+    STATE.authInlineError = "";
     STATE.endpointUrl = ep; storageSet(ENDPOINT_SESSION_KEY, ep);
-    const data = await callAdmin("admin.login", { passcode, deviceLabel: "admin-web", persistDevice: false }, { skipAuth: true });
-    STATE.authEpoch++; STATE.adminToken = data.token; storageSet(JWT_SESSION_KEY, data.token);
     const activeMode = getActiveDbMode();
+    const chkEl = $("chkAuthPersist30d");
+    const persistDevice = Boolean(chkEl ? chkEl.checked : (activeMode !== "local" || STATE.pendingProdSwitchAfterLogin));
+    let data;
+    try {
+      data = await callAdmin("admin.login", { passcode, deviceLabel: "admin-web", persistDevice }, { skipAuth: true });
+    } catch (err) {
+      STATE.authInlineError = errMsg(err);
+      renderAuthModalBody();
+      $("inpAuthPasscode")?.focus();
+      showToast(`登录失败：${STATE.authInlineError}`, 4500);
+      return;
+    }
+    STATE.authEpoch++; tabLoadSeq++; resetSensitiveAdminState();
+    STATE.adminToken = data.token; storageSet(JWT_SESSION_KEY, data.token);
     if (activeMode === "staging") {
       storageSet(STAGING_JWT_SESSION_KEY, data.token);
       if (isLoopbackOriginPage()) localStorageSet(DB_MODE_STORAGE_KEY, "staging");
@@ -1107,7 +1427,41 @@ const CLICK_BY_ID = {
       localStorageSet(DB_MODE_STORAGE_KEY, "local");
     }
     const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
+    const shouldSwitchWsProd = STATE.wsOnline && (STATE.pendingProdSwitchAfterLogin || activeMode === "prod");
+    STATE.pendingProdSwitchAfterLogin = false;
     syncAdminUserFromToken(); closeDialog("authModal");
+    if (shouldSwitchWsProd) {
+      STATE.envSwitching = true;
+      STATE.envSwitchStepText = "正在写入正式凭证、开启生产防劫持锁并执行自检…";
+      renderAll();
+      try {
+        const swRes = await callWorkstation("/api/workstation/switch-env", {
+          target: "prod",
+          cloudEndpointUrl: STATE.endpointUrl,
+          cloudAdminToken: data.token,
+          ...(data.deviceId ? { deviceId: data.deviceId } : {}),
+          ...(data.refreshToken ? { deviceRefreshToken: data.refreshToken } : {}),
+          lockProdEndpoint: true,
+          runSelfCheck: true,
+        }, { timeoutMs: 45_000 });
+        if (swRes?.snapshot && typeof swRes.snapshot === "object") STATE.wsSnapshot = swRes.snapshot;
+        if (swRes?.selfCheck) STATE.selfCheckReport = swRes.selfCheck;
+        STATE.envRecoveredBannerText = buildProdRecoveredBannerText(swRes);
+        STATE.envSwitching = false;
+        STATE.envSwitchStepText = "";
+        await finishAuthedSession(
+          `运营口令登录并切回正式云端成功（${STATE.adminUser}）`,
+          `欢迎回来，${STATE.adminUser} · 已切回正式云端`,
+          { skipWsSync: true, skipAutoSelfCheck: Boolean(swRes?.selfCheck) },
+        );
+        return;
+      } catch (swErr) {
+        STATE.envSwitching = false;
+        STATE.envSwitchStepText = "";
+        addLog(`登录后同步切回助手失败：${errMsg(swErr)}`);
+        showToast(`网页已登录，但切回助手失败：${errMsg(swErr)}`, 5000);
+      }
+    }
     await finishAuthedSession(`运营口令登录成功（${STATE.adminUser} · ${modeLabel}）`, `欢迎回来，${STATE.adminUser}`);
   }, "登录"),
   btnSsCalc: () => runAction(async () => {
@@ -1124,7 +1478,11 @@ const CLICK_BY_ID = {
     addLog(`已通过助手推送安全库存至抖店（H=${horizonDays}天）`); showToast("安全库存已通过本机助手同步至抖店"); closeDialog("safeStockModal");
   }, "推送库存"),
   btnSsXlsx: () => runAction(async () => {
-    const plan = STATE.safeStock.plan || await callAdmin("admin.liveSafeStockPlan", { horizonDays: STATE.safeStock.horizonDays });
+    if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
+    const { horizonDays, sasaPct, payload } = safeStockPayload();
+    STATE.safeStock.horizonDays = horizonDays; STATE.safeStock.sasaWeightPct = sasaPct;
+    const plan = await callAdmin("admin.liveSafeStockPlan", payload);
+    STATE.safeStock.plan = plan;
     const targets = buildStockXlsxTargets(plan);
     await downloadWorkstationXlsx("/api/workstation/xlsx/stock", { targets }, `doudian_safe_stock_${Date.now()}.xlsx`, "下载库存表失败", "已下载抖店安全库存官方 .xlsx");
   }, "下载库存表"),
@@ -1139,7 +1497,8 @@ const CLICK_BY_ID = {
     });
   },
   btnCsLookupOrder: () => runAction(async () => {
-    const externalOrderId = val("inpCsLookupOrder");
+    const externalOrderId = val("inpCsLookupOrder", STATE.csLookupQuery);
+    STATE.csLookupQuery = externalOrderId;
     if (!externalOrderId) throw new Error("请输入抖店订单号");
     STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId }); renderAll();
   }, "订单透视"),
@@ -1229,7 +1588,8 @@ const syncWsSettingsIfOnline = () => (STATE.wsOnline ? callWorkstation("/api/wor
 const updateDoudianCool = (field, mins, label) =>
   saveSettingsPatch(`保存${label}`, { doudian: { [field]: mins } }, `调整${label}：${mins} 分钟`, `${label}已保存为 ${mins} 分钟`, { extra: syncWsSettingsIfOnline });
 async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
-  const res = await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs: 120_000 });
+  const timeoutMs = payload?.singleWeaverId ? 120_000 : computeDispatchWaveTimeoutMs(readyStats().weavers);
+  const res = await callWorkstation("/api/workstation/dispatch", payload, { timeoutMs });
   const dispatched = Number(res?.dispatchedWeavers || 0);
   const blocked = Number(res?.blockedExceptions || 0);
   if (dispatched > 0 && blocked === 0) {
@@ -1265,7 +1625,7 @@ async function dispatchSingleFromExceptionCard({ excId, payload, toastMsg }) {
 }
 const runRecruitCfg = (label, patch, log, toast) => runAdminAction(label, "admin.setConfig", {
   key: "recruitPolicy", value: { passPercentile: STATE.recruitState.passPercentile, regionGates: STATE.recruitState.regionGates, quizBank: STATE.recruitState.quizBank, ...patch },
-}, toast, { refresh: false, log, after: () => { Object.assign(STATE.recruitState, patch); renderAll(); } });
+}, toast, { refresh: false, log, after: () => { Object.assign(STATE.recruitState, patch); } });
 /** @type {Array<[string, string, string, Record<string, unknown>, string, string]>} */
 const PKG_DIRECT_ROWS = [
   ["data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", { outcome: "return_to_station" }, "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"],
@@ -1287,6 +1647,17 @@ const CLICK_BY_ATTR = {
   },
   "data-say": (v) => showToast(v),
   "data-switch-db": handleSwitchDbMode, "data-tab": switchTab, "data-ws-action": handleWsAction,
+  "data-toggle-env-popover": () => { STATE.envPopoverOpen = !STATE.envPopoverOpen; renderAll(); },
+  "data-one-click-prod": () => handleOneClickSwitchToProd(),
+  "data-dismiss-env-recovered": () => { STATE.envRecoveredBannerText = ""; renderAll(); },
+  "data-save-pair-ws-token": () => {
+    const tok = val("inpPairWsToken");
+    STATE.workstationToken = tok; localStorageSet(WS_TOKEN_STORAGE_KEY, tok);
+    addLog(tok ? "已通过环境面板保存本机工作站令牌" : "已清空本机工作站令牌");
+    showToast(tok ? "已保存配对令牌，正在连接本机助手…" : "已清空工作站令牌");
+    connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
+    renderAll();
+  },
   "data-toggle-manual-menu": () => { STATE.manualMenuOpen = !STATE.manualMenuOpen; renderWorkstationRailOnly(); },
   "data-open-ticket": (v) => { STATE.csSelectedId = v; STATE.csViewMode = "tickets"; return switchTab("cs"); },
   "data-open-aftersales": () => { STATE.csViewMode = "aftersales"; return switchTab("cs"); },
@@ -1304,10 +1675,10 @@ const CLICK_BY_ATTR = {
     if (!await copyTextSafe(v)) return showToast("复制失败，请手动选中复制");
     const orig = btn.dataset.origLabel || btn.textContent || "复制";
     btn.dataset.origLabel = orig; btn.textContent = "✓ 已复制";
-    setTimeout(() => { if (document.contains(btn)) btn.textContent = orig; }, 1200);
+    setTimeout(() => { if (typeof document !== "undefined" && document.contains(btn)) btn.textContent = orig; }, 1200);
   },
   "data-settings-sec": async (v) => {
-    STATE.settingsSection = v || "auto"; STATE.tab = "settings"; renderAll();
+    STATE.settingsSection = v || "auto"; STATE.tab = "settings"; syncUrlFromState(); renderAll();
     if (isAdminAuthed()) await runAction(async () => { await loadTabData("settings"); renderAll(); }, "加载设置");
     else if (STATE.settingsSection === "device" && STATE.wsOnline) { await loadWorkstationRiskIncidents(); renderAll(); }
   },
@@ -1332,7 +1703,10 @@ const CLICK_BY_ATTR = {
       }, "保存手机推送开关");
     }
     if (!STATE.wsOnline) return showToast("本机电脑助手未连接，无法修改自动开关");
-    return wsCfgPatch("保存开关", { [k]: nextVal }, "", nextVal ? "已开启" : "已关闭", false, 2200);
+    const toastMsg = k === "prodEndpointLocked"
+      ? (nextVal ? "已开启生产防劫持锁：本地测试页不会静默改写助手" : "已关闭生产防劫持锁（仅建议临时排查时关闭）")
+      : (nextVal ? "已开启" : "已关闭");
+    return wsCfgPatch("保存开关", { [k]: nextVal }, "", toastMsg, false, 2600);
   },
   "data-copy-txt": async (v, btn) => showToast(await copyTextSafe(v) ? `已复制${btn.getAttribute("data-copy-lbl") || "内容"}` : "复制失败，请手动选中复制"),
   "data-jump-health": async () => {
@@ -1355,7 +1729,25 @@ const CLICK_BY_ATTR = {
       showToast(res?.detail || "已在抖店填好地址，请切到浏览器收短信验证码保存后回这里点确认", 6000);
     }, "抖店自动填址");
   },
-  "data-mode": (m) => { STATE.mode = m; renderAll(); if (STATE.wsOnline) return wsCfgPatch("同步档位", { autopilotMode: MODE_TO_WS[m] || "confirm_once" }, "", `发件自动档位已同步至助手：${m}`); },
+  "data-mode": async (m) => {
+    if (m === "pause") {
+      if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
+      if (!STATE.wsOnline) return showToast("本机电脑助手未连接");
+      return wsCfgPatch("暂停自动运行", { autopilotEnabled: false }, "已暂停自动处理", "已暂停自动运行");
+    }
+    const lbl = { assist: "只填单", confirm: "确认后发", full: "全自动" }[m] || m;
+    STATE.mode = m; renderAll();
+    if (!STATE.wsOnline && isLoopbackOriginPage()) await ensureLoopbackWorkstationOnline();
+    if (STATE.wsOnline) {
+      const wasPaused = STATE.wsSnapshot?.config?.autopilotEnabled === false;
+      const shouldWake = wasPaused && getActiveDbMode() !== "local";
+      const patch = { autopilotMode: MODE_TO_WS[m] || "confirm_once", ...(shouldWake ? { autopilotEnabled: true } : {}) };
+      const toast = shouldWake
+        ? `已启动自动运行并切至：${lbl}`
+        : (wasPaused && getActiveDbMode() === "local" ? `已切换发件档位：${lbl}（本机测试期间暂停抓真店订单）` : `已切换自动发件档位：${lbl}`);
+      return wsCfgPatch("同步档位", patch, "", toast);
+    }
+  },
   "data-resolve-ws-exc": (id) => runAction(async () => {
     await callWsSnap("/api/workstation/resolve-exception", { id });
     if (Array.isArray(STATE.wsSnapshot?.exceptions)) {
@@ -1401,6 +1793,7 @@ const CLICK_BY_ATTR = {
       }
       return handleDownloadProductXlsx();
     }
+    if (!STATE.studioAssets?.styles?.length) await loadCatalogStudio();
     const plan = STATE.safeStock.plan || await callAdmin("admin.liveSafeStockPlan", { horizonDays: STATE.safeStock.horizonDays });
     const targets = buildStockXlsxTargets(plan);
     await downloadWorkstationXlsx("/api/workstation/xlsx/stock", { targets }, `doudian_safe_stock_${Date.now()}.xlsx`, "下载库存表失败", "已下载抖店安全库存官方 .xlsx");
@@ -1419,7 +1812,7 @@ const CLICK_BY_ATTR = {
       `包裹 ${packageId} 已暂挂防自动发件（转入人工改派）`,
       {
         log: `手动暂挂包裹防自动发件：${packageId}`,
-        after: () => { if ($("coolingModal")?.open) renderCoolingModalBody(); },
+        after: async () => { if ($("coolingModal")?.open) renderCoolingModalBody(); await refreshOpenLookupCardsForPackage(packageId); },
       },
     );
     if ($("confirmModal") && $("cfmTitle") && $("btnCfmOk")) {
@@ -1444,14 +1837,7 @@ const CLICK_BY_ATTR = {
       `包裹 ${packageId} 已解除暂挂，恢复原状态`,
       {
         log: `解除包裹人工暂挂：${packageId}`,
-        after: async () => {
-          if (STATE.spotlightLookupCard?.packageId === packageId && STATE.spotlightLookupCard.externalOrderId) {
-            await lookupSpotlightOrder(STATE.spotlightLookupCard.externalOrderId).catch(() => {});
-          }
-          if (STATE.csLookupCard?.packageId === packageId && STATE.csLookupCard.externalOrderId) {
-            STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: STATE.csLookupCard.externalOrderId }).catch(() => STATE.csLookupCard);
-          }
-        },
+        after: () => refreshOpenLookupCardsForPackage(packageId),
       },
     );
   },
@@ -1464,14 +1850,7 @@ const CLICK_BY_ATTR = {
       `包裹 ${packageId} 已重置回公共派单池改派`,
       {
         log: `暂挂包裹改派他人：${packageId}`,
-        after: async () => {
-          if (STATE.spotlightLookupCard?.packageId === packageId && STATE.spotlightLookupCard.externalOrderId) {
-            await lookupSpotlightOrder(STATE.spotlightLookupCard.externalOrderId).catch(() => {});
-          }
-          if (STATE.csLookupCard?.packageId === packageId && STATE.csLookupCard.externalOrderId) {
-            STATE.csLookupCard = await callAdmin("admin.lookupOrderFulfillmentCard", { externalOrderId: STATE.csLookupCard.externalOrderId }).catch(() => STATE.csLookupCard);
-          }
-        },
+        after: () => refreshOpenLookupCardsForPackage(packageId),
       },
     );
   },
@@ -1575,7 +1954,10 @@ const CLICK_BY_ATTR = {
         { externalOrderId: `DY${ts}01`, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "林*", maskedPhone: "138****0001" },
         { externalOrderId: `DY${ts}02`, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "江苏省", city: "苏州市", maskedName: "周*", maskedPhone: "139****0002" },
       ];
-      STATE.csvOrderFileName = "测试订单样例(2笔)"; STATE.csvZeroRefund = true; renderAll(); showToast("已载入 2 笔测试抖店订单（已勾今日零退单）");
+      STATE.csvOrderFileName = "测试订单样例(2笔)"; STATE.csvZeroRefund = true;
+      STATE.csvRefundRows = undefined; STATE.csvRefundFileName = "";
+      STATE.csvClosedRefundExternalIds = []; STATE.csvClosedRefundEntries = [];
+      renderAll(); showToast("已载入 2 笔测试抖店订单（已勾今日零退单）");
     } else if (op === "step12") return runAction(commitCsvStep12, "导入订单/退单");
     else if (op === "step3") return runAction(commitCsvStep3, "回导包裹物流");
     else if (op === "step4") return runAction(commitCsvStep4, "运费账单对账");
@@ -1713,9 +2095,25 @@ const CLICK_BY_ATTR = {
 };
 
 export async function handleGlobalClick(e) {
-  if (STATE.manualMenuOpen && !e.target.closest("#manualMenuPopover, [data-toggle-manual-menu]")) { STATE.manualMenuOpen = false; renderWorkstationRailOnly(); }
-  const btn = e.target.closest("button, [data-tab]");
+  const btn = e.target?.closest?.("button, [data-tab]");
+  if (STATE.manualMenuOpen && !e.target?.closest?.("#manualMenuPopover, [data-toggle-manual-menu]")) {
+    STATE.manualMenuOpen = false;
+    if (!btn) { renderWorkstationRailOnly(); return; }
+    const mp = $("manualMenuPopover");
+    if (mp) mp.hidden = true;
+    $("btnManualMenu")?.setAttribute?.("aria-expanded", "false");
+  }
+  const clickedInEnv = Boolean(e.target?.closest?.("#envCapsuleWrap"));
+  const hadEnvPop = STATE.envPopoverOpen;
+  if (hadEnvPop && !clickedInEnv) {
+    STATE.envPopoverOpen = false;
+    if (!btn) { renderAll(); return; }
+    const pop = $("envCapsulePopover");
+    if (pop) pop.hidden = true;
+    $("btnEnvCapsule")?.setAttribute?.("aria-expanded", "false");
+  }
   if (!btn) return;
+  if (btn.disabled || btn.hasAttribute?.("disabled")) return;
   if (btn.closest("#manualMenuPopover") && !btn.hasAttribute("data-toggle-manual-menu")) STATE.manualMenuOpen = false;
   if (btn.id && CLOSE_DIALOGS[btn.id]) return closeDialog(CLOSE_DIALOGS[btn.id]);
   if (btn.id && MODAL_BY_ID[btn.id]) return openModal(...MODAL_BY_ID[btn.id]);
@@ -1728,7 +2126,7 @@ export async function handleGlobalClick(e) {
     if (CLICK_BY_ATTR[attr]) return void await CLICK_BY_ATTR[attr](btn.getAttribute(attr) || "", btn);
   }
 }
-const DIRECT_STATE_INPUT = { csInputBox: "csDraft", inpDevName: "newDeviceName", yarnWeekKey: "yarnWeekKey" };
+const DIRECT_STATE_INPUT = { csInputBox: "csDraft", inpCsLookupOrder: "csLookupQuery", inpDevName: "newDeviceName", yarnWeekKey: "yarnWeekKey" };
 const PROD_INPUT_BIND = {
   inpProdSku: ["skuCode", "str", true], inpProdCreatorName: ["creatorName", "str", true],
   inpProdDyTpl: ["douyinTemplateId", "str", false], inpProdLeafCid: ["leafCategoryId", "str", false],
@@ -1739,10 +2137,18 @@ const PROD_INPUT_BIND = {
   inpProdRoyalty: ["royaltyYuan", "num", true], inpProdTraffic: ["trafficPct", "num", true],
 };
 
-function handleGlobalInput(e) {
+export function handleGlobalInput(e) {
   const el = e.target;
   if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)) return;
   if (el.id === "spotlightInput") { STATE.spotlightQuery = el.value; STATE.spotlightLookupCard = null; return renderSpotlightBody(); }
+  if (el.id === "inpAuthPasscode" && STATE.authInlineError) {
+    STATE.authInlineError = "";
+    const errEl = $("authInlineError");
+    if (errEl) errEl.remove();
+    el.classList?.remove?.("has-err");
+    el.setAttribute?.("aria-invalid", "false");
+    return;
+  }
   if (el.hasAttribute("data-kit-track")) {
     const tid = el.getAttribute("data-kit-track") || "";
     if (tid) { STATE.kitTrackingById[tid] = el.value; if (STATE.kitTrackErrorById[tid]) { delete STATE.kitTrackErrorById[tid]; $(`kitTrackErr_${tid}`)?.remove(); } }
@@ -1774,6 +2180,7 @@ const CHANGE_BY_ID = {
   selProdShip: (el) => { STATE.prod.shipMode = el.value; saveProductDraftLocally(); patchProductDerivedUI(); }, selProdPubMode: (el) => { STATE.prod.publishMode = el.value; saveProductDraftLocally(); },
   chkProdZeroProfit: (el) => { STATE.prod.isZeroProfitSku = el.checked; commitProd(); }, chkProdCustom: (el) => { STATE.prod.enableCustom = el.checked; commitProd(); },
   chkProdCreator: (el) => { STATE.prod.isCreatorCollab = el.checked; commitProd(); },
+  chkAuthPersist30d: (el) => { STATE.authIssue30dDevice = el.checked; },
 };
 export async function handleGlobalChange(e) {
   const el = e.target;
@@ -1815,7 +2222,7 @@ async function triggerSelfCheck(mode = "light", force = false) {
   } finally { renderWorkstationRailOnly(); if ($("selfCheckModal")?.open) renderSelfCheckModalBody(); }
 }
 const maybeRunAutoLightSelfCheck = () => { if (!STATE.autoSelfCheckTriggered && STATE.wsOnline && isAdminAuthed()) { STATE.autoSelfCheckTriggered = true; void triggerSelfCheck("light", false); } };
-let lastWsExcSig = "", lastWsOnline = null, lastWsCfgSig = "";
+let lastWsExcSig = "", lastWsOnline = null, lastWsCfgSig = "", lastWsDualSig = "";
 function isEditingTextInput(root) {
   /** @type {any} */
   const el = typeof document !== "undefined" ? document.activeElement : null;
@@ -1838,6 +2245,8 @@ function wsConfigSignature(snap) {
     c.autoReconcileDaily, c.desktopNotifyEnabled,
     c.alertWebhookEnabled, c.hasAlertWebhook, c.alertWebhookMasked,
     c.hasDeviceRefreshToken, c.deviceId,
+    snap?.cloudEnvStage, c.cloudEndpointUrl, c.prodEndpointLocked,
+    snap?.prodSwitchStatus?.prodEndpointLocked, snap?.prodSwitchStatus?.hasProdDeviceRefreshToken,
   ].map((v) => String(v ?? "")).join("|");
 }
 const handleWorkstationWsUpdate = () => {
@@ -1846,20 +2255,24 @@ const handleWorkstationWsUpdate = () => {
     .join("|");
   const onlineNow = Boolean(STATE.wsOnline);
   const cfgSig = wsConfigSignature(STATE.wsSnapshot);
+  const dual = computeDualEnvState();
+  const dualSig = `${dual.kind}|${dual.wsEndpointShort}|${dual.prodLocked}|${dual.hasProdRefresh}`;
   const excChanged = excSig !== lastWsExcSig;
   const onlineChanged = lastWsOnline !== null ? onlineNow !== lastWsOnline : true;
   const cfgChanged = cfgSig !== lastWsCfgSig;
+  const dualChanged = dualSig !== lastWsDualSig;
   const onWatchTab = STATE.tab === "inbox" || STATE.tab === "settings";
   const root = $("appRoot");
   const editing = isEditingTextInput(root);
-  const needFullRender = isAdminAuthed() && (
+  const needFullRender = (dualChanged && !editing) || (isAdminAuthed() && (
     (onlineChanged && onWatchTab)
     || (!editing && onWatchTab && (cfgChanged || (excChanged && STATE.tab === "inbox")))
-  );
+  ));
   if (needFullRender) {
     lastWsOnline = onlineNow;
     lastWsCfgSig = cfgSig;
     lastWsExcSig = excSig;
+    lastWsDualSig = dualSig;
     const webhookDraft = String($("inpWsAlertWebhook")?.value ?? "");
     /** @type {any} */
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
@@ -1885,12 +2298,39 @@ const handleWorkstationWsUpdate = () => {
     if (!editing || !onWatchTab) {
       lastWsCfgSig = cfgSig;
       lastWsExcSig = excSig;
+      lastWsDualSig = dualSig;
     }
     renderWorkstationRailOnly();
   }
   if ($("selfCheckModal")?.open) renderSelfCheckModalBody();
+  if ($("safeStockModal")?.open) renderSafeStockModalBody();
   maybeRunAutoLightSelfCheck();
 };
+
+export function handleGlobalKeydown(e) {
+  if (e.key === "Escape" && STATE.envPopoverOpen) {
+    e.preventDefault?.();
+    STATE.envPopoverOpen = false;
+    renderAll();
+    $("btnEnvCapsule")?.focus?.();
+    return;
+  }
+  if ((e.metaKey || e.ctrlKey) && String(e.key || "").toLowerCase() === "k") {
+    e.preventDefault?.();
+    if ($("spotlightModal")?.open) closeDialog("spotlightModal"); else openSpotlight();
+    return;
+  }
+  if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
+  if (e.target.id === "spotlightInput" && e.target.value.trim().length >= 6) { e.preventDefault(); void lookupSpotlightOrder(e.target.value); }
+  else if (e.target.getAttribute("data-rd-enter") === "1") {
+    e.preventDefault();
+    const pt = getActivePart(), n = pt.rounds.length;
+    pt.rounds.push({ r: `R${n + 1}`, text: "", sts: pt.rounds[n - 1]?.sts || 12, note: "", videoId: "" }); commitProd();
+    const inputs = document.querySelectorAll("[data-rd-enter='1']"), last = inputs[inputs.length - 1];
+    if (last instanceof HTMLElement) last.focus();
+  } else if (e.target.id === "inpAuthPasscode") { e.preventDefault(); $("btnAdminLoginSubmit")?.click(); }
+  else if (e.target.id === "inpCsLookupOrder") { e.preventDefault(); void CLICK_BY_ID.btnCsLookupOrder(); }
+}
 
 async function boot() {
   readInitialUrlState();
@@ -1903,23 +2343,38 @@ async function boot() {
   document.addEventListener("input", handleGlobalInput);
   document.addEventListener("change", (e) => { void handleGlobalChange(e); });
   document.addEventListener("compositionend", (e) => { if (e.target instanceof HTMLInputElement && e.target.id === "inpPeopleSearch") { STATE.peopleSearch = e.target.value; STATE.peoplePage = 1; renderAll(); } });
-  document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if ($("spotlightModal")?.open) closeDialog("spotlightModal"); else openSpotlight(); return; }
-    if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
-    if (e.target.id === "spotlightInput" && e.target.value.trim().length >= 6) { e.preventDefault(); void lookupSpotlightOrder(e.target.value); }
-    else if (e.target.getAttribute("data-rd-enter") === "1") {
-      e.preventDefault();
-      const pt = getActivePart(), n = pt.rounds.length;
-      pt.rounds.push({ r: `R${n + 1}`, text: "", sts: pt.rounds[n - 1]?.sts || 12, note: "", videoId: "" }); commitProd();
-      const inputs = document.querySelectorAll("[data-rd-enter='1']"), last = inputs[inputs.length - 1];
-      if (last instanceof HTMLElement) last.focus();
-    } else if (e.target.id === "inpAuthPasscode") { e.preventDefault(); $("btnAdminLoginSubmit")?.click(); }
-  });
-  renderAll(); await bootstrapEndpoint(); connectWorkstationWs(handleWorkstationWsUpdate);
+  document.addEventListener("keydown", handleGlobalKeydown);
+  renderAll(); await bootstrapEndpoint();
+  let bootedWsSnap = null;
+  if (isLoopbackOriginPage()) {
+    const savedBeforeProbe = localStorageGet(DB_MODE_STORAGE_KEY);
+    bootedWsSnap = await probeLoopbackWorkstationStatus(1800, { markOnline: false });
+    if (bootedWsSnap) {
+      const shouldAlignFreshToProd = !savedBeforeProbe && bootedWsSnap.cloudEnvStage === "prod";
+      const shouldHydrateMissingProd = getActiveDbMode() === "prod" && !isAdminAuthed();
+      if (shouldAlignFreshToProd || shouldHydrateMissingProd) {
+        await trySilentProdHydrateFromWorkstation({ runSelfCheck: false, ensureAutopilot: false, snapOverride: bootedWsSnap });
+      }
+    }
+  }
+  connectWorkstationWs(handleWorkstationWsUpdate);
   if (!isAdminAuthed()) { renderAll(); return openModal("authModal", renderAuthModalBody); }
   await runAction(async () => {
     if ((STATE.tab === "product" || STATE.tab === "media") && !STATE.activeProdKey && !STATE.prodDraftRestored) restoreProductDraftLocally({ onlyUnsavedNew: true });
-    await loadTabData(STATE.tab);
+    try {
+      await loadTabData(STATE.tab);
+    } catch (err) {
+      if (
+        isLoopbackOriginPage()
+        && getActiveDbMode() === "prod"
+        && !isAdminAuthed()
+        && await trySilentProdHydrateFromWorkstation({ runSelfCheck: false, ensureAutopilot: false, ignoreStoredJwt: true, snapOverride: bootedWsSnap })
+      ) {
+        await loadTabData(STATE.tab);
+      } else {
+        throw err;
+      }
+    }
     if (STATE.tab !== "settings" && !STATE.settings) await loadSettings();
     addLog(`运营总控台已连上云端（${STATE.adminUser}）`); renderAll();
   }, "初始化加载");

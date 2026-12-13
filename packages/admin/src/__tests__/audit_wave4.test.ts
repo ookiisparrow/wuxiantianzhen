@@ -15,7 +15,7 @@ const [csvMod, coreMod, viewsMod, consoleMod, daemonMod] = await Promise.all([
   "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js", "../../../../scripts/manage-daemons.mjs",
 ].map((u) => import(new URL(u, import.meta.url).href)));
 const { isBadOrderId } = csvMod, { renderAll, renderLightboxContent, renderPhonePreviewHtml, readyStats } = viewsMod, { evaluateDaemonPortStatus, parseLsofPids } = daemonMod;
-const { STATE, buildInboxTasksFromOverview, buildWorkstationWsUrl, calcProductEconomics, callAdmin, callWorkstation, isAuthFailureResponse, resetSensitiveAdminState } = coreMod;
+const { STATE, buildInboxTasksFromOverview, buildWorkstationWsUrl, calcProductEconomics, callAdmin, callWorkstation, isAuthFailureResponse, resetSensitiveAdminState, resolveLoopbackWorkstationPort } = coreMod;
 const { buildCourierClaimPayload, buildProductXlsxSpec, commitCsvStep12, handleDispatchWave, handleDownloadProductXlsx, handleGlobalClick, performAdminLogout } = consoleMod;
 const FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfYWRtaW5fdGVzdCIsInJvbGUiOiJhZG1pbiJ9.sig_test_123";
 const jsonResp = (data: unknown, ok = true, status = 200) => ({ ok, status, text: async () => JSON.stringify(data) }) as Response;
@@ -142,6 +142,16 @@ test("[A-01 & F-02] Workstation calls & WS carry X-Workstation-Token; product .x
     STATE.workstationToken = "ws_secret_tok_987";
     await callWorkstation("/api/workstation/status");
     assert.deepEqual([buildWorkstationWsUrl(), seenWsHdr], ["ws://127.0.0.1:3881?token=ws_secret_tok_987", "ws_secret_tok_987"]);
+    assert.deepEqual([
+      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=3989" }),
+      resolveLoopbackWorkstationPort({ hostname: "localhost", search: "?wsPort=3989" }),
+      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=80" }),
+      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=70000" }),
+      resolveLoopbackWorkstationPort({ hostname: "127.0.0.1", search: "?wsPort=abc" }),
+      resolveLoopbackWorkstationPort({ hostname: "evil.example", search: "?wsPort=3989" }),
+      resolveLoopbackWorkstationPort({ hostname: "wxtz.tcloudbaseapp.com", search: "?wsPort=3989" }),
+      resolveLoopbackWorkstationPort(null),
+    ], [3989, 3989, 3881, 3881, 3881, 3881, 3881, 3881]);
     STATE.studioAssets.yarns = [{ _id: "YARN-WHITE-01", name: "奶白棉", unitWeightG: 50, unitCostFen: 400, status: "active" }];
     Object.assign(STATE.prod, {
       skuCode: "TZ-MOMO-01", title: "原创手工钩织毛线小挂件包包挂饰", priceYuan: 58, yarnPoolYuan: 5.0,
@@ -190,6 +200,22 @@ test("[A-03] dev-server uses ephemeral random secrets, enforces JSON Content-Typ
     assert.ok(boot.adminToken);
     const wsTok = await fetch(`${baseUrl}/__dev/workstation-token`, { headers: { Authorization: `Bearer ${boot.adminToken}` } });
     assert.deepEqual([wsTok.status, await wsTok.json()], [200, { ok: true, token: "dev_ws_token_live_test" }]);
+    const [upFront, upSide] = await Promise.all([
+      fetch(`${baseUrl}/__dev/upload`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fileName: "front.png", base64: "" }) }).then((r) => r.json() as Promise<{ ok: boolean; fileID: string; url: string }>),
+      fetch(`${baseUrl}/__dev/upload`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fileName: "side.png", base64: "" }) }).then((r) => r.json() as Promise<{ ok: boolean; fileID: string; url: string }>),
+    ]);
+    assert.ok(upFront.ok && upFront.fileID.startsWith("cloud://local-uploads/") && upSide.ok && upSide.fileID.startsWith("cloud://local-uploads/"));
+    const submitRes = await fetch(`${baseUrl}/wxtz-api`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "weaver.submitFinishedWork", app: "mp-weaver", openid: "oid_w_live_01",
+        payload: { packageId: "pkg_making_demo_01", photoSlots: { frontOnScaleCard: upFront.fileID, sidePlumpness: upSide.fileID }, imageHashes: ["h_dev_f", "h_dev_s"] },
+      }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data?: { nextStatus: string } }>);
+    assert.deepEqual([submitRes.ok, submitRes.data?.nextStatus], [true, "photo_review"]);
+    const imgRes = await fetch(upFront.url);
+    const imgBuf = new Uint8Array(await imgRes.arrayBuffer());
+    assert.deepEqual([imgRes.status, imgBuf[0], imgBuf[1], imgBuf[2], imgBuf[3]], [200, 0x89, 0x50, 0x4e, 0x47]);
   } finally { child.kill("SIGTERM"); await new Promise((r) => setTimeout(r, 200)); fs.rmSync(tmpDir, { recursive: true, force: true }); }
 });
 
@@ -352,4 +378,67 @@ test("Interrogate regression: btnSaveAllCfg/btnSaveEntityCfg invoke admin.update
     assert.equal((globalThis as any).document.getElementById("btnLbApprove").disabled, true);
     assert.match((globalThis as any).document.getElementById("btnLbApprove").textContent, /已选 1 项瑕疵/);
   });
+});
+
+test("computeDispatchWaveTimeoutMs scales safely for 50-weaver waves and caps at 40 minutes", () => {
+  assert.equal(coreMod.computeDispatchWaveTimeoutMs(1), 120_000);
+  assert.equal(coreMod.computeDispatchWaveTimeoutMs(0), 120_000);
+  assert.equal(coreMod.computeDispatchWaveTimeoutMs(10), 410_000);
+  assert.equal(coreMod.computeDispatchWaveTimeoutMs(50), 1_810_000);
+  assert.equal(coreMod.computeDispatchWaveTimeoutMs(100), 2_400_000);
+});
+
+test("[S-F3, S-F4, S-F5] Admin preview escapes numeric draft fields and mp-weaver yarn/funnel enforce safe fallbacks & address validation", async () => {
+  await withEnv({ dom: true }, () => {
+    const store = new Map<string, string>();
+    const prevLS = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, String(v)),
+      removeItem: (k: string) => store.delete(k),
+    };
+    try {
+      store.set(
+        "wxtz_prod_draft_v1",
+        JSON.stringify({
+          prod: {
+            craftFeeYuan: "<img src=x onerror=alert(1)>",
+            priceYuan: "<script>alert(2)</script>",
+            standardMin: "<b>90</b>",
+            parts: [{ name: "头部", rounds: [{ r: "R1", text: "短针", sts: "<svg onload=alert(3)>" }] }],
+          },
+          activeProdKey: "",
+          savedAt: Date.now(),
+        }),
+      );
+      assert.equal(consoleMod.restoreProductDraftLocally(), true);
+      assert.equal(typeof STATE.prod.craftFeeYuan, "number");
+      assert.equal(typeof STATE.prod.priceYuan, "number");
+      assert.equal(typeof STATE.prod.parts[0].rounds[0].sts, "number");
+
+      STATE.prod.craftFeeYuan = "<img src=x onerror=1>";
+      STATE.prod.priceYuan = "<script>x</script>";
+      STATE.previewRole = "weaver";
+      const weaverHtml = renderPhonePreviewHtml();
+      assert.equal(weaverHtml.includes("<img"), false);
+      assert.equal(weaverHtml.includes("&lt;img"), true);
+
+      STATE.previewRole = "buyer";
+      STATE.prod.isZeroProfitSku = true;
+      const buyerHtml = renderPhonePreviewHtml();
+      assert.equal(buyerHtml.includes("<script>"), false);
+      assert.equal(buyerHtml.includes("&lt;script&gt;"), true);
+    } finally {
+      (globalThis as any).localStorage = prevLS;
+    }
+  });
+
+  const yarnSrc = fs.readFileSync(path.resolve("packages/mp-weaver/pages/yarn/index.ts"), "utf8");
+  assert.match(yarnSrc, /defaultSendAddrId:\s*data\.user\?\.defaultSendAddrId\s*\|\|\s*data\.defaultAddress\?\._id\s*\|\|\s*""/);
+
+  const funnelSrc = fs.readFileSync(path.resolve("packages/mp-weaver/pages/funnel/index.ts"), "utf8");
+  assert.doesNotMatch(funnelSrc, /funnel-portfolio\/\$\{uid\}/);
+  assert.doesNotMatch(funnelSrc, /funnel-trial\/\$\{uid\}/);
+  assert.match(funnelSrc, /minDetailLen:\s*5/);
+  assert.match(funnelSrc, /\/\[\*<>\]\//);
 });

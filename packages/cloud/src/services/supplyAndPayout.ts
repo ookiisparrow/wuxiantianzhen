@@ -201,11 +201,12 @@ export async function submitWeeklyYarnClaim(
     const actualShippingFen = asNonNegativeFen(params.shippingFeeFen);
     let poolDebitFen: Fen;
     if (params.skeinRedeemUnitFen !== undefined) {
+      const redeemUnit = asPositiveFen(params.skeinRedeemUnitFen);
       if (!hasNonYarn) {
-        const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, params.skeinRedeemUnitFen);
+        const redeemable = computeRedeemableSkeins(acc?.yarnPoolBalanceFen ?? 0, redeemUnit);
         if (yarnSkeinQty > redeemable) throw new AppError(ERROR_CODES.INSUFFICIENT_YARN_POOL, `当前可领 ${redeemable} 团免费毛线，无法提交 ${yarnSkeinQty} 团`);
       }
-      const yarnChargeFen = yarnSkeinQty > 0 ? mulFen(params.skeinRedeemUnitFen, yarnSkeinQty) : ZERO_FEN;
+      const yarnChargeFen = yarnSkeinQty > 0 ? mulFen(redeemUnit, yarnSkeinQty) : ZERO_FEN;
       const needsExplicitShip = !hasMaterialPack ? yarnSkeinQty < minShipSkeins : yarnSkeinQty === 0;
       poolDebitFen = asPositiveFen(addFen(addFen(yarnChargeFen, nonYarnCostFen), needsExplicitShip ? actualShippingFen : ZERO_FEN));
     } else poolDebitFen = asPositiveFen(addFen(materialsCost, actualShippingFen));
@@ -364,18 +365,24 @@ export async function createSettlementBatchAndExportBankCsv(
   const [userMap, ledgerMap, payeeLedgers, subLedgers] = await Promise.all([
     getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds),
     getManyByIds<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, allReadyPkgs.flatMap((p) => [ledgerKeyAccrue(p._id), ledgerKeyLossComp(p._id)])),
-    scopeEntity && weaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "payeeId", weaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
-    scopeEntity && weaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "subAccountIds", weaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
+    weaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "payeeId", weaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
+    weaverIds.length > 0 ? findWhereChunked<LedgerEntryDoc>(db, COLLECTIONS.LEDGER_ENTRIES, "subAccountIds", weaverIds) : Promise.resolve([] as LedgerEntryDoc[]),
   ]);
   const entityLedgerNetByWeaver = new Map<string, number>(), hasPayableLedgerByWeaver = new Set<string>();
-  if (scopeEntity) {
+  const entityNetsByWeaver = new Map<string, Map<string, number>>();
+  {
     const dedupLedgers = new Map<string, LedgerEntryDoc>([...payeeLedgers, ...subLedgers].map((e) => [e._id, e]));
     for (const entry of dedupLedgers.values()) {
+      const entKey = entry.legalEntityId?.trim() || "sole_prop";
       for (const line of entry.lines) {
         if (line.accountCode !== LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE || !line.subAccountId) continue;
         hasPayableLedgerByWeaver.add(line.subAccountId);
-        if (matchesLegalEntityScope(entry.legalEntityId, scopeEntity)) {
-          entityLedgerNetByWeaver.set(line.subAccountId, (entityLedgerNetByWeaver.get(line.subAccountId) ?? 0) + (line.creditFen as number) - (line.debitFen as number));
+        const delta = (line.creditFen as number) - (line.debitFen as number);
+        let entMap = entityNetsByWeaver.get(line.subAccountId);
+        if (!entMap) { entMap = new Map<string, number>(); entityNetsByWeaver.set(line.subAccountId, entMap); }
+        entMap.set(entKey, (entMap.get(entKey) ?? 0) + delta);
+        if (scopeEntity && matchesLegalEntityScope(entry.legalEntityId, scopeEntity)) {
+          entityLedgerNetByWeaver.set(line.subAccountId, (entityLedgerNetByWeaver.get(line.subAccountId) ?? 0) + delta);
         }
       }
     }
@@ -411,7 +418,36 @@ export async function createSettlementBatchAndExportBankCsv(
     if (!row) continue;
     totalFen = addFen(totalFen, payoutAmountFen);
     csvRows.push(row);
-    items.push({ weaverId: acc.userId, weaverNo: user.weaverNo, realName: user.realName, bankCard: maskBankCard(user.bankCardLast4 ?? row.plainBankCard), amountFen: payoutAmountFen, packageIds: includedPkgIds, status: "pending" });
+    let entityAmounts: Record<string, Fen> | undefined;
+    let soleEntity: string | undefined;
+    if (!scopeEntity) {
+      const posEnts = [...(entityNetsByWeaver.get(acc.userId)?.entries() ?? [])]
+        .filter(([, net]) => net > 0)
+        .sort(([a], [b]) => a.localeCompare(b));
+      if (posEnts.length === 1) {
+        soleEntity = posEnts[0]![0];
+      } else if (posEnts.length > 1) {
+        let remaining = payoutAmountFen as number;
+        const alloc: Record<string, Fen> = {};
+        for (const [ent, net] of posEnts) {
+          if (remaining <= 0) break;
+          const take = Math.min(net, remaining);
+          if (take > 0) { alloc[ent] = asPositiveFen(take); remaining -= take; }
+        }
+        if (remaining > 0) {
+          alloc.sole_prop = asPositiveFen((alloc.sole_prop ? (alloc.sole_prop as number) : 0) + remaining);
+        }
+        const allocKeys = Object.keys(alloc);
+        if (allocKeys.length > 1) entityAmounts = alloc;
+        else if (allocKeys.length === 1) soleEntity = allocKeys[0];
+      }
+    }
+    items.push({
+      weaverId: acc.userId, weaverNo: user.weaverNo, realName: user.realName, bankCard: maskBankCard(user.bankCardLast4 ?? row.plainBankCard),
+      amountFen: payoutAmountFen, packageIds: includedPkgIds, status: "pending",
+      ...(entityAmounts ? { entityAmounts } : {}),
+      ...(soleEntity ? { soleEntity } : {}),
+    });
   }
   await db.transaction(async (tx) => {
     if (await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, batchId)) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `结款批次并发冲突：${batchId}`);
@@ -446,6 +482,14 @@ export async function redownloadBankPayoutCsv(
   }
   return { batchId: batch._id, status: batch.status, payeeCount: csvRows.length, totalAmountFen: includedTotalFen, ...buildBankCsvOutputs(csvRows, params.excelSafeBankCard), decryptFailedWeavers };
 }
+async function hasPayoutLedgerEntryTx(tx: DbAdapter, batchId: string, item: SettlementBatchItem): Promise<boolean> {
+  const baseKey = ledgerKeyPayout(batchId, item.weaverId);
+  if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, baseKey)) return true;
+  for (const [ent, amt] of Object.entries(item.entityAmounts ?? {})) {
+    if ((amt as number) > 0 && (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, `${baseKey}:${ent}`))) return true;
+  }
+  return false;
+}
 export async function voidSettlementBatch(db: DbAdapter, params: { batchId: string; reason: string; now?: number }): Promise<SettlementBatchDoc> {
   const cleanBatchId = requireString(params.batchId, "batchId"), reason = requireString(params.reason, "reason"), now = params.now ?? Date.now();
   return db.transaction(async (tx) => {
@@ -456,7 +500,7 @@ export async function voidSettlementBatch(db: DbAdapter, params: { batchId: stri
     if (batch.status !== "exported" && !isStaleConfirming) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 exported 或超时滞留的 confirming 状态且未发生打款的批次可作废（当前：${batch.status}）`);
     if (batch.items.some((it) => it.status === "paid")) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该批次已存在已打款收款人，禁止整批作废");
     for (const it of batch.items) {
-      if (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyPayout(batch._id, it.weaverId))) {
+      if (await hasPayoutLedgerEntryTx(tx, batch._id, it)) {
         throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `收款人 ${it.weaverId} 已登记本批打款凭证，禁止整批作废`);
       }
     }
@@ -490,7 +534,7 @@ export async function confirmSettlementBatchPaid(
         nextItems = [];
         for (const item of cur.items) {
           if (failedSet.has(item.weaverId) && item.status !== "failed") {
-            if (item.status === "paid" || (await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyPayout(cleanBatchId, item.weaverId)))) {
+            if (item.status === "paid" || (await hasPayoutLedgerEntryTx(tx, cleanBatchId, item))) {
               throw new AppError(ERROR_CODES.CAS_CONFLICT, `收款人 ${item.weaverId} 已完成打款入账，不可标记为失败`);
             }
             if (item.status === "pending") { nextItems.push(markFailedItem(item)); continue; }
@@ -509,22 +553,67 @@ export async function confirmSettlementBatchPaid(
   let paidPayees = 0, failedPayees = 0, settledPackages = 0;
   const updatedItems: SettlementBatchItem[] = new Array(batch.items.length);
   try {
-    const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, batch.items.filter((i) => i.status !== "failed").flatMap((i) => i.packageIds));
     await runBounded(batch.items, BATCH_CONCURRENCY, async (item, idx) => {
       if (item.status === "failed") { failedPayees++; updatedItems[idx] = item; return; }
-      if (item.status !== "paid") {
-        const postRes = await postLedgerPair(db, {
-          _id: ledgerKeyPayout(cleanBatchId, item.weaverId), eventType: "payout", bizId: cleanBatchId, legalEntityId: batch.legalEntityId, payeeId: item.weaverId,
-          settlementBatchId: cleanBatchId, debitAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitSubAccountId: item.weaverId,
-          creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: item.amountFen, memo: `14天批量结款批次 ${cleanBatchId} 委托加工费汇出`, createdAt: nowUtcMs,
-        });
-        if (postRes.posted) paidPayees++;
-      }
-      const eligiblePkgs = item.packageIds.map((id) => pkgMap.get(id)).filter((pkg): pkg is OrderPackageDoc => Boolean(pkg && (pkg.status === "settled_ready" || pkg.status === "lost_compensated")));
-      if (eligiblePkgs.length > 0) {
-        await runBounded(eligiblePkgs, 8, async (pkg) => { if ((await transitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "settled", { settledBatchId: cleanBatchId }, nowUtcMs)).moved) settledPackages++; });
-      }
-      updatedItems[idx] = item.status === "paid" ? item : { ...item, status: "paid", paidAt: nowUtcMs };
+      const itemRes = await db.transaction(async (tx) => {
+        const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId);
+        if (!curBatch || curBatch.status !== "confirming" || curBatch.confirmLeaseOwner !== leaseOwner) {
+          throw new AppError(ERROR_CODES.CAS_CONFLICT, "结款批次核销租约已变更或已作废，请刷新核对");
+        }
+        const curItem = curBatch.items[idx]?.weaverId === item.weaverId
+          ? curBatch.items[idx]!
+          : curBatch.items.find((it) => it.weaverId === item.weaverId);
+        if (!curItem || curItem.status === "failed") {
+          return { failed: true as const, paidDelta: 0, settledDelta: 0, nextItem: curItem ?? item };
+        }
+        let paidDelta = 0;
+        if (curItem.status !== "paid") {
+          const splitEntries = !batch.legalEntityId && curItem.entityAmounts
+            ? Object.entries(curItem.entityAmounts).filter(([, v]) => (v as number) > 0).sort(([a], [b]) => a.localeCompare(b))
+            : [];
+          if (splitEntries.length > 1) {
+            let anyPosted = false;
+            for (const [ent, amtFen] of splitEntries) {
+              const postRes = await postLedgerPair(tx, {
+                _id: `${ledgerKeyPayout(cleanBatchId, curItem.weaverId)}:${ent}`,
+                eventType: "payout", bizId: cleanBatchId, legalEntityId: ent, payeeId: curItem.weaverId,
+                settlementBatchId: cleanBatchId, debitAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitSubAccountId: curItem.weaverId,
+                creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: asPositiveFen(amtFen),
+                memo: `14天批量结款批次 ${cleanBatchId} 委托加工费汇出（主体 ${ent}）`, createdAt: nowUtcMs,
+              });
+              if (postRes.posted) anyPosted = true;
+            }
+            if (anyPosted) paidDelta = 1;
+          } else {
+            const resolvedEntity = batch.legalEntityId ?? curItem.soleEntity;
+            const postRes = await postLedgerPair(tx, {
+              _id: ledgerKeyPayout(cleanBatchId, curItem.weaverId), eventType: "payout", bizId: cleanBatchId,
+              ...(resolvedEntity ? { legalEntityId: resolvedEntity } : {}), payeeId: curItem.weaverId,
+              settlementBatchId: cleanBatchId, debitAccount: LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, debitSubAccountId: curItem.weaverId,
+              creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: curItem.amountFen,
+              memo: `14天批量结款批次 ${cleanBatchId} 委托加工费汇出`, createdAt: nowUtcMs,
+            });
+            if (postRes.posted) paidDelta = 1;
+          }
+        }
+        let settledDelta = 0;
+        for (const pkgId of curItem.packageIds) {
+          const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkgId);
+          if (freshPkg && (freshPkg.status === "settled_ready" || freshPkg.status === "lost_compensated")) {
+            if ((await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled", { settledBatchId: cleanBatchId }, nowUtcMs)).moved) settledDelta++;
+          }
+        }
+        return {
+          failed: false as const,
+          paidDelta,
+          settledDelta,
+          nextItem: curItem.status === "paid" ? curItem : { ...curItem, status: "paid" as const, paidAt: nowUtcMs },
+        };
+      });
+      if (itemRes.failed) failedPayees++;
+      paidPayees += itemRes.paidDelta;
+      settledPackages += itemRes.settledDelta;
+      updatedItems[idx] = itemRes.nextItem;
     });
     await db.transaction(async (tx) => {
       const curBatch = await tx.get<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId);

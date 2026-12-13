@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
-  DAY_MS, HOUR_MS, MINUTE_MS, computeTaxBrakeSafeStock, evaluatePageCaptureOverflow, inferRegionFromProvince,
+  DAY_MS, HOUR_MS, MINUTE_MS, computeTaxBrakeSafeStock, evaluatePageCaptureOverflow, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
   type DispatchOfferDoc, type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc,
   type OrdersPullResult, type RegionCode, type ShipmentDoc, type StockSyncTarget, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc,
@@ -184,14 +184,19 @@ async function main(): Promise<void> {
     assert.equal((await api.adminExpectError("admin.upsertStyle", { ...tightBase, yarnPoolAccrualFen: 420 })).ok, false);
     await upsertTightYarn(550, "active");
 
+    let nextWeaverSeq = 101;
     const weavers: SeededWeaver[] = Array.from({ length: 150 }, (_, idx) => {
       const i = idx + 1, group: SeededWeaver["group"] = i <= 70 ? "jzh" : i <= 140 ? "national" : "remote";
       const [province, city, district] = group === "jzh" ? JZH_CITIES[(i - 1) % JZH_CITIES.length]! : group === "national" ? NATIONAL_CITIES[(i - 71) % NATIONAL_CITIES.length]! : REMOTE_CITIES[(i - 141) % REMOTE_CITIES.length]!;
       const isSeniorSkip = i % 3 !== 0;
+      const regionCode = inferRegionFromProvince(province);
+      const seq = nextNonFourShortSeq(nextWeaverSeq);
+      nextWeaverSeq = seq + 1;
+      const weaverNo = formatWeaverShortCode(inferProvinceShortCode(province, regionCode), 26, seq);
       return {
         userId: `usr_sim_w_${String(i).padStart(3, "0")}`, openid: `oid_sim_w_${String(i).padStart(3, "0")}`, phone: `138${String(30000000 + i)}`,
-        weaverNo: `SIM${group === "jzh" ? "J" : group === "national" ? "N" : "R"}${String(i).padStart(3, "0")}`, realName: chineseWeaverName(i),
-        province, city, district, regionCode: inferRegionFromProvince(province), group,
+        weaverNo, realName: chineseWeaverName(i),
+        province, city, district, regionCode, group,
         creditScore: group === "remote" ? 100 : isSeniorSkip ? 125 : i % 6 === 0 ? 94 : 110,
         dailyCapacityMin: isSeniorSkip ? 480 + (i % 3) * 60 : 240 + (i % 3) * 60, stickers: [],
       };
@@ -521,7 +526,7 @@ async function main(): Promise<void> {
     assert.ok(stage6HoldScan.errors.length === 0 && stage6HoldScan.committedRefunds === stage6RejectTargetExtIds.length);
     const dbFrozen = readDbJson(dbFilePath), idxMapFrozen = new Map(dbFrozen.collections.externalOrderIndex.map((x) => [x._id, x])), pkgMapFrozen = new Map(dbFrozen.collections.orderPackages.map((p) => [p._id, p]));
     for (const extId of stage6RejectTargetExtIds) assert.equal(pkgMapFrozen.get(idxMapFrozen.get(`douyin_online:${extId}`)!.packageId)?.aftersaleState, "pending_review");
-    fs.writeFileSync(path.join(tmpHotFolder, "day13-stage6-rejected.xlsx"), buildRefundsXlsx("退款拒绝解冻Stage6", stage6RejectTargetExtIds.map((extId) => ({ extId, statusText: "商家已拒绝", reason: "定制已排产协商留单" }))));
+    fs.writeFileSync(path.join(tmpHotFolder, "day13-stage6-rejected.xlsx"), buildRefundsXlsx("退款拒绝解冻Stage6", stage6RejectTargetExtIds.map((extId) => ({ extId, statusText: "商家已拒绝，售后关闭", reason: "定制已排产协商留单" }))));
     assert.equal((await engine.scanCsvHotFolder()).errors.length, 0);
     const pkgMapUnfrozen = new Map(readDbJson(dbFilePath).collections.orderPackages.map((p) => [p._id, p]));
     for (const extId of stage6RejectTargetExtIds) assert.equal(pkgMapUnfrozen.get(idxMapFrozen.get(`douyin_online:${extId}`)!.packageId)?.aftersaleState, undefined);

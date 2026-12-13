@@ -3,7 +3,7 @@ import {
   AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS, CARRIER_AUTO_BLOCK_THRESHOLD, COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, LEDGER_ACCOUNT_CODES, ORDER_PACKAGE_STATUS_SPEC,
   REGION_PROTECT_WINDOW_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen, SHIPMENT_STATUS_SPEC, buildNormalizedPackageAftersalePatch, canTransition,
   classifyDoudianPreDispatchAction, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, hasUrgentDoudianRiskTag, isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
-  normalizeCstBillTimeText, normalizeDoudianShopId, normalizeProvinceBase, resolveDoudianRefundTargets, type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type Fen, type ParsedClosedRefundEntry,
+  normalizeCstBillTimeText, normalizeDoudianShopId, normalizeProvinceBase, resolveDoudianRefundTargets, type AddressDoc, type DoudianInternalFlagColor, type DouyinLogisticsCsvRow, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type DouyinShippingBillInputRow, type ExpectedSenderAddress, type Fen, type ParsedClosedRefundEntry,
   type ExternalOrderIndexDoc, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PhotoReviewDoc, type ShipmentDoc, type StyleDoc,
   type TicketDoc, type UserDoc
 } from "@wxtz/shared";
@@ -23,28 +23,11 @@ import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx, reverseCancelledPackageWeaverStock } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 
-export interface DouyinOrderCsvRow {
-  externalOrderId: string; parentExternalOrderId?: string; skuCode: string; qty: number; paidFen: number;
-  province: string; city: string; maskedName: string; maskedPhone: string;
-  doudianShopId?: string; trackingNo?: string; pickedUpAtMs?: number; signedAtMs?: number;
-  anomalyTypes?: string[]; shippingCostFen?: number; promisedShipDeadlineAt?: number; saleMode?: "presale" | "spot";
-  parentTotalSkuCount?: number; aftersaleHoldStage?: "pending_review" | "confirmed";
-  doudianRiskTags?: string[]; buyerNote?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
-}
-export interface DouyinRefundCsvRow {
-  externalOrderId: string; parentExternalOrderId?: string; refundStatus: "refunding" | "refunded";
-  stage?: "pending_review" | "confirmed"; returnTrackingNo?: string; reason?: string;
-}
+export type { DouyinLogisticsCsvRow, DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinShippingBillInputRow };
 export interface DouyinImportPreview {
   valid: boolean; blockingErrors: string[]; newOrderCount: number;
   mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number;
 }
-export interface DouyinLogisticsCsvRow {
-  externalOrderId: string; parentExternalOrderId?: string; trackingNo?: string; carrierCode?: string;
-  courierName?: string; courierPhone?: string; stationPhone?: string;
-  pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[]; shippingCostFen?: number;
-}
-export interface DouyinShippingBillInputRow { trackingNo: string; totalCostFen: number; billKey?: string }
 export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
 export interface DoudianDispatchGroup {
   weaverId: string; weaverNo: string; doudianShopId: string; doudianAddressAlias: string;
@@ -417,7 +400,7 @@ async function syncDouyinPackageLogistics(
             if (yarnAccrualTotal > 0) {
               await accrueYarnOnShippedTx(tx, {
                 packageId: curPkg._id, weaverId: curPkg.assignedWeaverId,
-                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, nowUtcMs: now,
+                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: curPkg.isReadyStockReuse, nowUtcMs: now,
               });
             }
           }
@@ -440,7 +423,7 @@ async function syncDouyinPackageLogistics(
             if (yarnAccrualTotal > 0) {
               await accrueYarnOnShippedTx(tx, {
                 packageId: curPkg._id, weaverId: curPkg.assignedWeaverId,
-                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, nowUtcMs: now,
+                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: curPkg.isReadyStockReuse, nowUtcMs: now,
               });
             }
           }
@@ -1496,16 +1479,19 @@ export async function reconcileDouyinShippingBills(
           const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, s._id);
           if (!freshShip) return { kind: "noop" as const };
           const calc = computeDeltaForShip(freshShip);
+          if (calc.partialOverlapConflict) {
+            return { kind: "overlap_conflict" as const };
+          }
           const ledgerTargetFen = isPrimaryShipForTrack ? calc.finalNet : 0;
           const currentLedgerNet = typeof freshShip.shipFeeLedgerNetFen === "number" ? freshShip.shipFeeLedgerNetFen : (freshShip.reconciledBillKeys?.length ? (freshShip.shippingCostFen ?? 0) : 0);
           const needsPrimaryShiftSync = ships.length > 1 && calc.finalNet >= 0 && (currentLedgerNet !== ledgerTargetFen || freshShip.reconciledWaybillNetFen !== calc.finalNet);
           if ((!calc.changed || calc.newKeys.length === 0) && !needsPrimaryShiftSync) {
-            return calc.partialOverlapConflict ? { kind: "overlap_conflict" as const } : { kind: "noop" as const };
+            return { kind: "noop" as const };
           }
           if (!Number.isSafeInteger(calc.finalNet)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `运费账单运单 ${trackingNo} 累计总运费溢出`);
           if (calc.finalNet < 0) {
             const curExistingTotal = typeof freshShip.reconciledWaybillNetFen === "number" ? freshShip.reconciledWaybillNetFen : (freshShip.reconciledBillKeys?.length ? (freshShip.shippingCostFen ?? 0) : 0);
-            if (curExistingTotal === 0 && !calc.usedSuperset && calc.batchDelta < 0) return { kind: "skip_reversal" as const };
+            if (curExistingTotal === 0 && !calc.usedSuperset && calc.batchDelta < 0 && !billItems.some((it) => it.costFen > 0)) return { kind: "skip_reversal" as const };
             return { kind: "neg_error" as const, message: `运费账单运单 ${trackingNo} 对账后净运费为负：${calc.finalNet}` };
           }
           const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, freshShip.packageId);

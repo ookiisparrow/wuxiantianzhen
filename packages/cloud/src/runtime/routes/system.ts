@@ -25,7 +25,8 @@ function isAlertWebhookActive(rawUrl: string): boolean {
   const cleanUrl = trimmedStr(rawUrl);
   if (!cleanUrl) return false;
   if (process.env.WXTZ_SIM_ONLY === "1" && !isLocalhostEndpointUrl(cleanUrl)) return false;
-  return isAllowedExternalEndpointUrl(cleanUrl);
+  const allowHttpLoopback = resolveEnvStageFromEnv(process.env) !== "prod" && process.env.NODE_ENV !== "production";
+  return isAllowedExternalEndpointUrl(cleanUrl, { allowHttpLoopback });
 }
 async function postAlertWebhook(rawUrl: string, input: AlertWebhookPayloadInput): Promise<{ active: boolean; sent: boolean; reason?: string }> {
   const cleanUrl = trimmedStr(rawUrl);
@@ -36,6 +37,7 @@ async function postAlertWebhook(rawUrl: string, input: AlertWebhookPayloadInput)
       method: req.method,
       headers: req.headers,
       body: JSON.stringify(req.body),
+      redirect: "error",
       signal: AbortSignal.timeout(6_000),
     });
     const rawText = await res.text();

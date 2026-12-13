@@ -195,13 +195,19 @@ if (PROD_MODE) {
   const alertUrl = env("WXTZ_ALERT_WEBHOOK_URL");
   const alertEnabledEnv = env("WXTZ_ALERT_WEBHOOK_ENABLED").toLowerCase();
   let wsAlertDisabled = false;
-  try {
-    const wsCfgPath = path.join(os.homedir(), ".wxtz-workstation", "config.json");
-    if (fs.existsSync(wsCfgPath)) {
+  for (const wsCfgPath of [
+    path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
+    path.join(os.homedir(), ".wxtz-workstation", "config.json"),
+  ]) {
+    try {
+      if (!fs.existsSync(wsCfgPath)) continue;
       const wsCfg = JSON.parse(fs.readFileSync(wsCfgPath, "utf8"));
-      if (wsCfg?.alertWebhookEnabled === false) wsAlertDisabled = true;
-    }
-  } catch {}
+      if (wsCfg?.config?.alertWebhookEnabled === false || wsCfg?.alertWebhookEnabled === false) {
+        wsAlertDisabled = true;
+        break;
+      }
+    } catch {}
+  }
   let alertUrlOk = false;
   let alertReason = "未配置 WXTZ_ALERT_WEBHOOK_URL";
   if (alertEnabledEnv === "false" || alertEnabledEnv === "0" || wsAlertDisabled) {

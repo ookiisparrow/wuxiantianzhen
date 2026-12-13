@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isValidWeaverShortCode } from "@wxtz/shared";
 import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -180,6 +181,34 @@ test("Architecture guard: cloud production code never discards transitionDoc or 
       const trimmed = lines[i]!.trim();
       if (/^await\s+(?:[\w.]+\.)?(?:transitionDoc|casPatchDoc)\b/.test(trimmed)) {
         violations.push(`${rel}:${i + 1}: discarded return value of non-throwing CAS helper (${trimmed.slice(0, 90)}); use mustTransitionDoc/mustCasPatchDoc or check .moved/.updated`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Architecture guard: E2E seed weavers satisfy isValidWeaverShortCode", async () => {
+  const seedUrl = pathToFileURL(path.join(ROOT, "scripts/seed-e2e-experiment.mjs")).href;
+  const { E2E_WEAVERS } = (await import(seedUrl)) as { E2E_WEAVERS: ReadonlyArray<{ userId: string; weaverNo: string }> };
+  assert.ok(E2E_WEAVERS.length >= 4, `Expected >=4 E2E_WEAVERS, found ${E2E_WEAVERS.length}`);
+  const invalid = E2E_WEAVERS.filter((w) => !isValidWeaverShortCode(w.weaverNo)).map((w) => `${w.userId}:${w.weaverNo}`);
+  assert.deepEqual(invalid, [], `Invalid E2E_WEAVERS short codes: ${invalid.join(", ")}`);
+});
+
+test("Architecture guard: workstation production code never imports @wxtz/cloud or sibling client packages", () => {
+  const wsFiles = walkFiles(path.join(ROOT, "packages/workstation/src"), new Set([".ts", ".js", ".mjs"]), new Set(["node_modules", "dist", "__tests__"]));
+  const violations: string[] = [];
+  for (const f of wsFiles) {
+    const rel = path.relative(ROOT, f);
+    const src = fs.readFileSync(f, "utf8");
+    for (const m of src.matchAll(/(?:from|import)\s*\(?["']([^"']+)["']\)?/g)) {
+      const spec = m[1] ?? "";
+      if (
+        spec === "@wxtz/cloud"
+        || spec.startsWith("@wxtz/cloud/")
+        || /(?:^|\/)packages\/(?:cloud|admin|mp-weaver|mp-buyer)(?:\/|$)/.test(spec)
+      ) {
+        violations.push(`${rel}: forbidden cross-package import '${spec}' (move shared DTOs to @wxtz/shared)`);
       }
     }
   }

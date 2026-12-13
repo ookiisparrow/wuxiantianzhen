@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { formatWeaverShortCode, isValidWeaverShortCode, nextNonFourShortSeq } from "@wxtz/shared";
 import type {
   TwinAddress,
   TwinAftersale,
@@ -44,9 +45,14 @@ export function makeSimWeavers(opts: {
   addrPrefix: string;
   streetBase: number;
 }): SimWeaverSpec[] {
+  const yearTwo = Math.floor(opts.noBase / 1000) % 100;
+  let nextSeq = (opts.noBase % 1000) + 1;
   return WEAVER_BASE_ROWS.map(([realName, province, city, district, road], i) => {
     const n = i + 1;
-    const no = `ZJ${opts.noBase + n}`;
+    const seq = nextNonFourShortSeq(nextSeq);
+    nextSeq = seq + 1;
+    const no = formatWeaverShortCode("ZJ", yearTwo, seq);
+    assert(isValidWeaverShortCode(no), `invalid weaver short code: ${no}`);
     return {
       userId: `usr_${opts.idPrefix}_w${n}`,
       weaverNo: no,

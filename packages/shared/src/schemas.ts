@@ -259,6 +259,8 @@ export interface StyleEnrollmentDoc {
 export interface SettlementBatchItem {
   weaverId: string; weaverNo?: string; realName: string; bankCard: string; amountFen: Fen; packageIds: string[];
   status?: "pending" | "paid" | "failed"; failReason?: string; paidAt?: number;
+  entityAmounts?: Record<string, Fen>;
+  soleEntity?: string;
 }
 export interface SettlementBatchDoc {
   _id: string; batchDate: string; legalEntityId?: string; payeeCount: number; totalAmountFen: Fen;

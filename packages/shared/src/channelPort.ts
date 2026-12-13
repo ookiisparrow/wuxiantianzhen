@@ -223,26 +223,53 @@ export interface TaxBrakeStockResult {
 export function computeTaxBrakeSafeStock(input: {
   baseSafeQty: number; readyStockQty: number; currentMonthSalesFen: number;
   unitPriceFen: number; warnThresholdFen?: number; hardStopFen?: number;
+  remainingBudgetOverrideFen?: number;
 }): TaxBrakeStockResult {
-  const ready = Math.max(0, Math.floor(input.readyStockQty));
+  const ready = Number.isFinite(input.readyStockQty) ? Math.max(0, Math.floor(input.readyStockQty)) : 0;
+  const allFinite =
+    Number.isFinite(input.baseSafeQty) &&
+    Number.isFinite(input.readyStockQty) &&
+    Number.isFinite(input.currentMonthSalesFen) &&
+    Number.isFinite(input.unitPriceFen) &&
+    (input.warnThresholdFen === undefined || Number.isFinite(input.warnThresholdFen)) &&
+    (input.hardStopFen === undefined || Number.isFinite(input.hardStopFen)) &&
+    (input.remainingBudgetOverrideFen === undefined || Number.isFinite(input.remainingBudgetOverrideFen));
+  if (!allFinite || Math.floor(input.unitPriceFen) <= 0) {
+    return {
+      adjustedSafeQty: ready, craftCapQty: 0, readyStockQty: ready, brakeLevel: "hard_stop",
+      reason: "免税刹车参数非法（单价<=0或非有限数），按 Fail-Closed 压零新增排产水位",
+    };
+  }
   const baseCraft = Math.max(0, Math.floor(input.baseSafeQty) - ready);
   const sales = Math.max(0, Math.floor(input.currentMonthSalesFen));
-  const warn = input.warnThresholdFen ?? 8_000_000;
-  const hardStop = input.hardStopFen ?? 9_500_000;
-  const price = Math.max(1, Math.floor(input.unitPriceFen));
+  const warn = Math.max(0, Math.floor(input.warnThresholdFen ?? 8_000_000));
+  const hardStop = Math.max(0, Math.floor(input.hardStopFen ?? 9_500_000));
+  const price = Math.floor(input.unitPriceFen);
+  const rawRemainingFen = Math.max(0, hardStop - sales);
+  const budgetFen = input.remainingBudgetOverrideFen !== undefined
+    ? Math.max(0, Math.min(rawRemainingFen, Math.floor(input.remainingBudgetOverrideFen)))
+    : rawRemainingFen;
+  const affordableCap = Math.floor(budgetFen / price);
 
-  if (sales >= hardStop) {
+  if (sales >= hardStop || (input.remainingBudgetOverrideFen !== undefined && budgetFen <= 0)) {
     return {
       adjustedSafeQty: ready, craftCapQty: 0, readyStockQty: ready, brakeLevel: "hard_stop",
       reason: `本月已确认销售额 ¥${(sales / 100).toFixed(2)} 已达免税硬刹线 ¥${(hardStop / 100).toFixed(2)}，新增排产水位已自动压至 0（仅售现货或请切企业店）`,
     };
   }
   if (sales >= warn) {
-    const remainingFen = Math.max(0, hardStop - sales);
-    const craftCapQty = Math.max(0, Math.min(baseCraft, Math.floor(baseCraft * (remainingFen / Math.max(1, hardStop - warn))), Math.floor(remainingFen / price)));
+    const linearCap = Math.floor(baseCraft * (rawRemainingFen / Math.max(1, hardStop - warn)));
+    const craftCapQty = Math.max(0, Math.min(baseCraft, linearCap, affordableCap));
     return {
       adjustedSafeQty: ready + craftCapQty, craftCapQty, readyStockQty: ready, brakeLevel: "throttle",
       reason: `本月已确认销售额 ¥${(sales / 100).toFixed(2)} 超过 80% 预警线，排产挂车上限已按剩余额度自动收窄至 ${craftCapQty} 件`,
+    };
+  }
+  const craftCapQty = Math.max(0, Math.min(baseCraft, affordableCap));
+  if (craftCapQty < baseCraft) {
+    return {
+      adjustedSafeQty: ready + craftCapQty, craftCapQty, readyStockQty: ready, brakeLevel: "throttle",
+      reason: `按剩余免税额度 ¥${(budgetFen / 100).toFixed(2)} 折算，排产挂车上限已自动收窄至 ${craftCapQty} 件`,
     };
   }
   return { adjustedSafeQty: ready + baseCraft, craftCapQty: baseCraft, readyStockQty: ready, brakeLevel: "normal" };

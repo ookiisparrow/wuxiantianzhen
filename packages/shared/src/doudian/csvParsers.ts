@@ -467,7 +467,16 @@ function parseWorksheetXml(xml: string, sharedStrings: readonly string[]): strin
   }
   return rows;
 }
-function readZipEntriesSync(u8: Uint8Array, inflateRaw?: (buf: Uint8Array) => Uint8Array): Map<string, Uint8Array> {
+interface ZipBudget {
+  remainingBytes: number;
+}
+const MAX_NESTED_ZIP_DEPTH = 2;
+
+function readZipEntriesSync(
+  u8: Uint8Array,
+  inflateRaw?: (buf: Uint8Array, maxBytes?: number) => Uint8Array,
+  budget?: ZipBudget,
+): Map<string, Uint8Array> {
   const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const u16 = (o: number) => view.getUint16(o, true), u32 = (o: number) => view.getUint32(o, true);
   let eocd = -1;
@@ -478,7 +487,8 @@ function readZipEntriesSync(u8: Uint8Array, inflateRaw?: (buf: Uint8Array) => Ui
   if (cdOffset + cdSize > u8.byteLength) throw new Error("无效的 .xlsx 文件（ZIP 中央目录越界）");
 
   const dec = new TextDecoder("utf-8"), files = new Map<string, Uint8Array>();
-  let total = 0, pos = cdOffset;
+  const sharedBudget = budget ?? { remainingBytes: MAX_XLSX_INFLATE_BYTES };
+  let pos = cdOffset;
   while (pos + 46 <= cdOffset + cdSize && pos + 46 <= u8.byteLength && u32(pos) === 0x02014b50) {
     const flags = u16(pos + 8), method = u16(pos + 10), compSize = u32(pos + 20), uncompSize = u32(pos + 24), nameLen = u16(pos + 28), localOff = u32(pos + 42);
     if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOff === 0xffffffff) throw new Error("暂不支持 ZIP64 格式 .xlsx 文件");
@@ -493,9 +503,17 @@ function readZipEntriesSync(u8: Uint8Array, inflateRaw?: (buf: Uint8Array) => Ui
     const dataStart = localOff + 30 + u16(localOff + 26) + u16(localOff + 28);
     if (dataStart < localOff + 30 || dataStart + compSize > u8.byteLength) throw new Error("无效的 .xlsx 文件（ZIP 数据区越界）");
     const rawSlice = u8.subarray(dataStart, dataStart + compSize);
-    const bytes = method === 0 ? rawSlice : (inflateRaw ? inflateRaw(rawSlice) : inflateRawPure(rawSlice, MAX_XLSX_INFLATE_BYTES - total));
-    total += bytes.byteLength;
-    if (total > MAX_XLSX_INFLATE_BYTES) throw new Error(`${method === 0 ? "未压缩" : "解压后"} .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+    const remaining = Math.max(0, sharedBudget.remainingBytes);
+    if (method === 0 && rawSlice.byteLength > remaining) {
+      throw new Error(`未压缩 .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+    }
+    const bytes = method === 0
+      ? rawSlice
+      : (inflateRaw ? inflateRaw(rawSlice, remaining) : inflateRawPure(rawSlice, remaining));
+    if (bytes.byteLength > sharedBudget.remainingBytes) {
+      throw new Error(`${method === 0 ? "未压缩" : "解压后"} .xlsx 内容累计超过 ${MAX_XLSX_MB}MB 限制`);
+    }
+    sharedBudget.remainingBytes -= bytes.byteLength;
     files.set(name, bytes);
   }
   return files;
@@ -506,11 +524,20 @@ function decodeCsvBytes(bytes: Uint8Array): string {
   }
   return new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
 }
-export function parseDouyinSpreadsheetBuffer(input: Uint8Array, fileName?: string, inflateRaw?: (buf: Uint8Array) => Uint8Array): ParsedDouyinCsvBundle {
+function parseDouyinSpreadsheetBufferInternal(
+  input: Uint8Array,
+  fileName: string | undefined,
+  inflateRaw: ((buf: Uint8Array, maxBytes?: number) => Uint8Array) | undefined,
+  budget: ZipBudget,
+  depth: number,
+): ParsedDouyinCsvBundle {
   const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (!(u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) return parseDouyinCsvText(decodeCsvBytes(u8), fileName);
   try {
-    const files = readZipEntriesSync(u8, inflateRaw), sheetNum = (k: string) => Number(/sheet(\d+)\.xml$/i.exec(k)?.[1] ?? 0);
+    if (depth > MAX_NESTED_ZIP_DEPTH) {
+      throw new Error(`压缩包嵌套层级超过 ${MAX_NESTED_ZIP_DEPTH} 层限制，按 Fail-Closed 拦截`);
+    }
+    const files = readZipEntriesSync(u8, inflateRaw, budget), sheetNum = (k: string) => Number(/sheet(\d+)\.xml$/i.exec(k)?.[1] ?? 0);
     const sheetKeys = [...files.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort((a, b) => sheetNum(a) - sheetNum(b));
     const mergeParsedBundles = (bundles: ParsedDouyinCsvBundle[], labels: string[], scopeLabel: string): ParsedDouyinCsvBundle => {
       if (bundles.length === 1) return bundles[0]!;
@@ -578,9 +605,16 @@ export function parseDouyinSpreadsheetBuffer(input: Uint8Array, fileName?: strin
     const bundles: ParsedDouyinCsvBundle[] = nestedKeys.map((k) => {
       const bytes = files.get(k)!;
       return k.toLowerCase().endsWith(".xlsx")
-        ? parseDouyinSpreadsheetBuffer(bytes, k, inflateRaw)
+        ? parseDouyinSpreadsheetBufferInternal(bytes, k, inflateRaw, budget, depth + 1)
         : parseDouyinCsvText(decodeCsvBytes(bytes), nestedKeys.length === 1 ? (fileName ?? k) : k);
     });
     return mergeParsedBundles(bundles, nestedKeys, "压缩包内文件");
   } catch (err) { return { kind: "unknown", headers: [], rowCount: 0, warnings: [err instanceof Error ? err.message : String(err)] }; }
+}
+export function parseDouyinSpreadsheetBuffer(
+  input: Uint8Array,
+  fileName?: string,
+  inflateRaw?: (buf: Uint8Array, maxBytes?: number) => Uint8Array,
+): ParsedDouyinCsvBundle {
+  return parseDouyinSpreadsheetBufferInternal(input, fileName, inflateRaw, { remainingBytes: MAX_XLSX_INFLATE_BYTES }, 0);
 }

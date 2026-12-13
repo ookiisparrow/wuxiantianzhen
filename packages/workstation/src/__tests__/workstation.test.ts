@@ -7,7 +7,7 @@ import { COLLECTIONS, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/share
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import {
   DoudianEgoCdpDriver, DoudianOpenApiDriver, SalesChannelAdapter, WorkstationTaskQueue,
-  attemptAriaSelectorHeal, createWorkstationServer, evaluateJsonAddressDeleteLocks,
+  attemptAriaSelectorHeal, createEgoCliTransport, createWorkstationServer, evaluateJsonAddressDeleteLocks,
   generateProductImportXlsx, generateStockUpdateXlsx, isAllowedWorkstationOrigin,
   loadEffectiveLocators, mergeDoudianAddressBookResponses, parseDoudianAddressListJson,
   parseDoudianAftersaleListJson, parseDoudianOrderSearchListJson, parseDoudianParcelCenterJson,
@@ -784,5 +784,80 @@ test("Fix1: confirm_once with humanConfirmed submits all clean groups, unconfirm
     assert.equal(unconfirmed.awaitingConfirmWeaverId, "usr_w1");
     assert.deepEqual(unconfirmed.awaitingConfirmWeaverIds, ["usr_w1", "usr_w2"]);
     assert.deepEqual(seenModes, ["confirm_once", "confirm_once"]);
+  });
+});
+
+test("Address modal prefill readback accepts nested region inputs and rejects empty or placeholder regions", async () => {
+  await withTempDir("wxtz-addr-region-readback-", async (dir) => {
+    const capturePath = path.join(dir, "captured-script.js");
+    const fakeBin = path.join(dir, "fake-ego.mjs");
+    fs.writeFileSync(
+      fakeBin,
+      `#!${process.execPath}
+import fs from "node:fs";
+let script = ""; process.stdin.setEncoding("utf8"); for await (const c of process.stdin) script += c;
+fs.writeFileSync(${JSON.stringify(capturePath)}, script, "utf8");
+const m = /fs\\.writeFileSync\\("([^"]*wxtz-ego-res-[^"]*\\.json)"/.exec(script);
+if (m) fs.writeFileSync(m[1], JSON.stringify({ ok: true, readyForSmsInput: true }), "utf8");
+`,
+      { mode: 0o755 },
+    );
+    const transport = createEgoCliTransport({ egoBinPath: fakeBin, persistentSession: false, doudianOrigin: "http://127.0.0.1:3905" });
+    await transport.executeAddressModalPrefill({
+      input: {
+        alias: "D1-ZJ26299-预填演练", contactPhone: "13822001999", province: "浙江省", city: "嘉兴市", district: "南湖区",
+        detail: "凌公塘路 299 号 3 单元", smartFillLine: "D1-ZJ26299-预填演练 13822001999 浙江省嘉兴市南湖区凌公塘路 299 号 3 单元",
+      },
+      locators: loadEffectiveLocators().writers.addressModal,
+    });
+    const script = fs.readFileSync(capturePath, "utf8");
+    const m = /const res = await page\.evaluate\(async \(\{ inp, loc \}\) => \{([\s\S]*?)\n\}, \{ inp: INPUT, loc: LOC \}\);/.exec(script);
+    assert.ok(m?.[1], "expected page.evaluate body in executeAddressModalPrefill script");
+    const evalBody = m[1]!;
+
+    const runModalCheck = async (regionWrapper: { value?: string; innerText: string; childInputValues: string[] }) => {
+      class FakeEl {
+        value = ""; innerText = ""; textContent = "";
+        getBoundingClientRect() { return { width: 120, height: 32 }; }
+        dispatchEvent() { return true; }
+        focus() {}
+        click() {}
+        querySelectorAll(_sel: string): FakeEl[] { return []; }
+      }
+      const makeBox = (extra: Record<string, unknown> = {}) => Object.assign(new FakeEl(), extra);
+      const nameEl = makeBox(), phoneEl = makeBox(), detailEl = makeBox(), remarkEl = makeBox(), smsEl = makeBox();
+      const childInputs = regionWrapper.childInputValues.map((v) => makeBox({ value: v }));
+      const regionDiv = makeBox({ value: regionWrapper.value ?? "", innerText: regionWrapper.innerText, textContent: regionWrapper.innerText, querySelectorAll: (sel: string) => (sel === "input" ? childInputs : []) });
+      const modal = makeBox({
+        innerText: "新建地址 联系人 详细地址",
+        getBoundingClientRect: () => ({ width: 500, height: 400 }),
+        querySelector: (sel: string) => {
+          if (sel === "#name") return nameEl;
+          if (sel === "#phone") return phoneEl;
+          if (sel === "#detail") return detailEl;
+          if (sel === "#remark") return remarkEl;
+          if (sel === "#sms") return smsEl;
+          return null;
+        },
+        querySelectorAll: (sel: string) => (sel.includes("region") ? [regionDiv] : []),
+      });
+      const fakeDoc = { querySelectorAll: () => [modal] };
+      const fakeWin = {
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+        HTMLInputElement: FakeEl,
+        HTMLTextAreaElement: FakeEl,
+      };
+      const fn = new Function("document", "window", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement", "Event", "inp", "loc", `return (async () => { ${evalBody} })();`);
+      return (await fn(fakeDoc, fakeWin, FakeEl, FakeEl, FakeEl, class { constructor(_t: string, _o?: unknown) {} }, {
+        alias: "D1-ZJ26299-预填演练", contactPhone: "13822001999", detail: "凌公塘路 299 号 3 单元", smartFillLine: "",
+      }, {
+        drawerContainer: "#modal", contactNameInput: "#name", contactPhoneInput: "#phone", detailAddressInput: "#detail",
+        aftersaleRemarkInput: "#remark", smsCodeInput: "#sms", smartFillTextarea: "#smart",
+      })) as { ok: boolean };
+    };
+
+    assert.equal((await runModalCheck({ innerText: "", childInputValues: ["浙江省", "嘉兴市", "南湖区"] })).ok, true);
+    assert.equal((await runModalCheck({ innerText: "", childInputValues: ["", "", ""] })).ok, false);
+    assert.equal((await runModalCheck({ innerText: "请选择省市区", childInputValues: [] })).ok, false);
   });
 });

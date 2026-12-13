@@ -146,7 +146,7 @@ async function finalizeSealAndDispatchShipment(
       if (yarnAccrualTotal > 0) {
         await accrueYarnOnShippedTx(tx, {
           packageId: shippedPkg._id, weaverId: p.weaverId,
-          legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, nowUtcMs: p.now,
+          legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: shippedPkg.isReadyStockReuse, nowUtcMs: p.now,
         });
       }
       return { status: "shipped", latestPkg: shippedPkg, latestShip: shipDoc };
@@ -813,7 +813,7 @@ export async function handleKuaidi100Webhook(
             if (yarnAccrualTotal > 0) {
               await accrueYarnOnShippedTx(tx, {
                 packageId: curPkg._id, weaverId: curPkg.assignedWeaverId,
-                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, nowUtcMs: now,
+                legalEntityId: curPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: curPkg.isReadyStockReuse, nowUtcMs: now,
               });
             }
           }
@@ -1106,7 +1106,7 @@ export async function sweepSettleEligiblePackages(db: DbAdapter, nowUtcMs: numbe
         const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
         if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg)) return false;
         if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
-        await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}), craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, nowUtcMs });
+        await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}), craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, isReadyStockReuse: freshPkg.isReadyStockReuse, nowUtcMs });
         if (!reworkedPkgIds.has(pkg._id)) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId!, () => true, (u) => ({ ...u, creditScore: Math.min(MAX_WEAVER_CREDIT_SCORE, (u.creditScore ?? 100) + 1), updatedAt: nowUtcMs }));
         return true;
       });

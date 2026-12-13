@@ -127,8 +127,15 @@ async function runD6ClockAndScheduleTorture(): Promise<Record<string, unknown>> 
       },
     }),
     egoDriver: new DoudianEgoCdpDriver({ transport: dummyTransport, dispatchCheckpointPath: null }),
+    cloud: {
+      invoke: async <T>(action: string) =>
+        (action === "admin.getSettingsSnapshot"
+          ? { envStage: "local", doudian: { shipPolicy: "single", driver: "ego_cdp" } }
+          : { groups: [] }) as T,
+    },
+    doudianOrigin: "http://127.0.0.1:3905",
     nowFn: () => fakeNowMs,
-    initialConfig: { autopilotEnabled: true, enableFrontierPush: false, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30", syncMode: "auto" },
+    initialConfig: { autopilotEnabled: true, autopilotMode: "full_auto", enableFrontierPush: false, reconcileTimeCst: "09:30", dispatchTimeCst: "15:30", syncMode: "auto" },
     onDailySchedulePersist: (sched) => { persistedSchedule = { ...sched }; },
   });
 
@@ -139,9 +146,10 @@ async function runD6ClockAndScheduleTorture(): Promise<Record<string, unknown>> 
     await assert.rejects(() => tickAt("2026-12-10", "09:30"), /transient network error/);
     assert.equal(persistedSchedule.lastReconcileDateKey, undefined);
 
-    assert.equal(await tickAt("2026-12-10", "09:30"), "reconcile");
-    assert.equal(persistedSchedule.lastReconcileDateKey, "2026-12-10");
     assert.equal(await tickAt("2026-12-10", "09:31"), "none");
+    assert.equal(await tickAt("2026-12-10", "09:35"), "reconcile");
+    assert.equal(persistedSchedule.lastReconcileDateKey, "2026-12-10");
+    assert.equal(await tickAt("2026-12-10", "09:36"), "none");
     assert.equal(await tickAt("2026-12-10", "15:29"), "none");
     assert.equal(await tickAt("2026-12-10", "15:30"), "dispatch");
     assert.equal(persistedSchedule.lastDispatchDateKey, "2026-12-10");
@@ -361,7 +369,7 @@ async function main(): Promise<void> {
 
         // mp-buyer order + idempotencyKey double-tap + wxpay replay
         await s.cloudInvoke("admin.manageWeaverStatus", { userId: "usr_w_mp_02", acceptingOrders: true });
-        await s.cloudInvoke("admin.upsertWeaverProfile", { userId: "usr_w_mp_02", phone: "13800002222", realName: "沈巧手", weaverNo: "WV-JZH-002", pool: "mp", acceptingOrders: true, sendAddress: { province: "江苏省", city: "苏州市", district: "吴中区", detail: "东吴北路 66 号" }, stockBySku: { "TZ-SASA-01": 3 } });
+        await s.cloudInvoke("admin.upsertWeaverProfile", { userId: "usr_w_mp_02", phone: "13800002222", realName: "沈巧手", weaverNo: "JS26902", pool: "mp", acceptingOrders: true, sendAddress: { province: "江苏省", city: "苏州市", district: "吴中区", detail: "东吴北路 66 号" }, stockBySku: { "TZ-SASA-01": 3 } });
         const buyerOpenid = "oid_simd_buyer_d2";
         await s.cloudInvoke("auth.login", { phone: "13922008801", nickname: "D2买家" }, { app: "mp-buyer", openid: buyerOpenid });
         const buyerAddr = await s.cloudInvoke<{ _id: string }>("buyer.saveAddress", { contactName: "林买家", contactPhone: "13922008801", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路 88 号", isDefault: true }, { app: "mp-buyer", openid: buyerOpenid });
@@ -465,7 +473,7 @@ async function main(): Promise<void> {
         for (const onlinePostDirectRpc of [true, false]) {
           await s.wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc, autopilotMode: "full_auto" });
           const r = await s.wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", singleWeaverId: w1.userId });
-          assert(r.ok && r.json.data?.dispatchedWeavers === 0 && (r.json.data.blockedExceptions ?? 0) >= 1);
+          assert(r.ok && r.json.data?.dispatchedWeavers === 0 && (r.json.data.blockedExceptions ?? 0) >= 1, `D4.dupBlock(rpc=${onlinePostDirectRpc}): ${JSON.stringify(r)}`);
           assert.equal((await s.chaosState()).submittedOnlinePosts.length, beforePosts);
         }
         await s.wsApi("POST", "/api/workstation/config", { onlinePostDirectRpc: true });
@@ -474,21 +482,23 @@ async function main(): Promise<void> {
         const capCheck = await s.wsApi<{ items: Array<{ id: string; status: string; summary: string }> }>("POST", "/api/workstation/self-check", { mode: "light", force: true });
         const capItem = capCheck.json.data?.items.find((i) => i.id === "address_book_capacity");
         const reportedSlots = Number(/(\d+)\/500/.exec(capItem?.summary ?? "")?.[1] ?? 0);
-        assert(capItem && (capItem.status === "warn" || capItem.status === "fail") && reportedSlots >= 490);
+        assert(capItem && (capItem.status === "warn" || capItem.status === "fail") && reportedSlots >= 490, `D4.capacity: ${JSON.stringify(capCheck.json.data?.items)}`);
         await s.chaosConfig({ extraDummyAddressCount: 0 });
 
         const prefill = { alias: "D1-ZJ26299-预填演练", contactPhone: "13822001999", province: "浙江省", city: "嘉兴市", district: "南湖区", detail: "凌公塘路 299 号 3 单元" };
         const smartFillLine = `${prefill.alias} ${prefill.contactPhone} ${prefill.province}${prefill.city}${prefill.district}${prefill.detail}`;
-        assert.equal((await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "prefill_new", weaverId: w1.userId, weaverNo: "ZJ26299", ...prefill, smartFillLine })).json.data?.readyForSmsInput, true);
+        const prefillApiRes = await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "prefill_new", weaverId: w1.userId, weaverNo: "ZJ26299", ...prefill, smartFillLine });
+        assert.equal(prefillApiRes.json.data?.readyForSmsInput, true, `D4.prefillApi: ${JSON.stringify(prefillApiRes)}`);
 
         const dryPrefill = await createEgoCliTransport({ spaceName: EGO_SPACE_NAME, doudianOrigin: s.twin.origin, persistentSession: true })
           .executeAddressModalPrefill({ input: { ...prefill, smartFillLine, dryRunCloseModal: true }, locators: loadEffectiveLocators().writers.addressModal });
-        assert(dryPrefill.ok && dryPrefill.readback?.alias === prefill.alias && dryPrefill.readback.contactPhone === prefill.contactPhone && dryPrefill.readback.detail === prefill.detail && dryPrefill.readback.aftersaleRemark === "");
+        assert(dryPrefill.ok && dryPrefill.readback?.alias === prefill.alias && dryPrefill.readback.contactPhone === prefill.contactPhone && dryPrefill.readback.detail === prefill.detail && dryPrefill.readback.aftersaleRemark === "", `D4.dryPrefill: ${JSON.stringify(dryPrefill)}`);
 
-        assert.equal((await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "verify_delete_3locks", weaverId: w1.userId, weaverNo: w1.weaverNo })).json.data?.safeToDelete, false);
+        const del3Res = await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "verify_delete_3locks", weaverId: w1.userId, weaverNo: w1.weaverNo });
+        assert.equal(del3Res.json.data?.safeToDelete, false, `D4.del3: ${JSON.stringify(del3Res)}`);
         const lock1Addr = await s.cloudInvokeRaw("admin.upsertWeaverProfile", { userId: w1.userId, phone: w1.phone, realName: w1.realName, weaverNo: w1.weaverNo, pool: "live", doudianShopId: "D1", doudianAddrSyncState: "synced", sendAddress: { province: w1.province, city: w1.city, district: w1.district, detail: "非法改址测试 999 号" } });
         const lock1Demote = await s.cloudInvokeRaw("admin.upsertWeaverProfile", { userId: w1.userId, phone: w1.phone, realName: w1.realName, weaverNo: w1.weaverNo, pool: "mp", sendAddress: { province: w1.province, city: w1.city, district: w1.district, detail: w1.detail } });
-        assert(!lock1Addr.json.ok && !lock1Demote.json.ok);
+        assert(!lock1Addr.json.ok && !lock1Demote.json.ok, `D4.lock1: addr=${JSON.stringify(lock1Addr.json)} demote=${JSON.stringify(lock1Demote.json)}`);
         return { dupBlockedRpc: true, dupBlockedDom: true, capacityStatus: capItem.status, capacityReportedSlots: reportedSlots, prefillReadback: dryPrefill.readback, delete3LocksBlocked: true, lock1AddressMutateRejectedCode: lock1Addr.json.code, lock1PoolDemoteRejectedCode: lock1Demote.json.code };
       } finally {
         await s.chaosConfig({ duplicateAddressWeaverNo: null, extraDummyAddressCount: 0 });

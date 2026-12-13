@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, REGION_LABELS, isAllowedExternalEndpointUrl, maskAlertWebhookUrl, toCstDate, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, REGION_LABELS, isAllowedExternalEndpointUrl, maskAlertWebhookUrl, resolveEnvStageFromEnv, toCstDate, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -177,7 +177,7 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
 };
 export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => { CRITICAL_VALIDATORS[key]?.(merged); };
 const PROTECTED_EXACT = new Set(["settlementBatchLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
-const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_"];
+const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
 export interface CloudAlertWebhookConfigValue {
   url: string;
@@ -201,7 +201,8 @@ export async function saveCloudAlertWebhookConfig(
   let nextUrl = prevUrl;
   if (patch.url !== undefined) {
     const clean = String(patch.url ?? "").trim();
-    if (clean && !isAllowedExternalEndpointUrl(clean)) {
+    const allowHttpLoopback = resolveEnvStageFromEnv(process.env) !== "prod" && process.env.NODE_ENV !== "production";
+    if (clean && !isAllowedExternalEndpointUrl(clean, { allowHttpLoopback })) {
       badCfg("告警 Webhook 地址必须为公网可访问的 https://（或本机调试）有效 URL");
     }
     nextUrl = clean;

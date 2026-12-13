@@ -87,7 +87,7 @@ createWeaverPage({
       const confirmed = (data.yarnClaims || []).find((c) => c.status === "confirmed"), dispatched = (data.yarnClaims || []).find((c) => c.status === "dispatched");
       syncWeaverTabBadges(packages.filter((p) => p.status === "offered").length, redeemable);
       this.setData({
-        redeemableSkeins: redeemable, minShipSkeins: minShip, defaultSendAddrId: data.user?.defaultSendAddrId || "",
+        redeemableSkeins: redeemable, minShipSkeins: minShip, defaultSendAddrId: data.user?.defaultSendAddrId || data.defaultAddress?._id || "",
         defaultAddrSummary: formatAddrLine(data.defaultAddress), colorList, ...computeYarnSummary(colorList, minShip, redeemable, false),
         pendingClaim: confirmed ? { _id: confirmed._id, totalSkeins: sumItems(confirmed.items), itemsText: (confirmed.items || []).map((it) => `${resolveYarnSwatch(String(it.yarnCode || "")).name}×${Number(it.qty || 0)}`).join("、") } : null,
         inTransitClaim: dispatched ? { _id: dispatched._id, totalSkeins: sumItems(dispatched.items) } : null, inlineError: "",

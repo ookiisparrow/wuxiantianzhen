@@ -217,8 +217,8 @@ async function scenarioS3() {
     { chargeNo: "79210000222222", settlementAmount: 300, extendMap: { biz_no: "79210000222222" } },
     { chargeNo: "79210000222222", settlementAmount: 80, extendMap: { biz_no: "79210000222222" } },
   ] } });
-  const splitBillNetFen = billParse.bills.reduce((s, b) => s + b.totalCostFen, 0);
-  assert(billParse.cancelledRefundRowsSkipped === 1 && billParse.bills.length === 2 && splitBillNetFen === 380);
+  const splitBillNetFen = billParse.bills.filter((b) => b.trackingNo === "79210000222222").reduce((s, b) => s + b.totalCostFen, 0);
+  assert(billParse.cancelledRefundRowsSkipped === 0 && billParse.bills.length === 3 && splitBillNetFen === 380 && billParse.bills.find((b) => b.trackingNo === "79210000111111")?.totalCostFen === -300);
   return { forgedWebhookRejected: true, outOfOrderFinalStatus: "signed", settledFreightFen: 350, cutoffChecksPassed: true, lossAndClaimRecoveryOk: true, splitBillNetFen };
 }
 
@@ -305,6 +305,7 @@ async function scenarioS7() {
   const { db, seedCatalog, cloudClient } = createHarness();
   await seedCatalog();
   await db.insert(COLLECTIONS.USERS, makeWeaverDoc("usr_w_s7", 701));
+  await db.insert<AddressDoc>(COLLECTIONS.ADDRESSES, { _id: "addr_s7_w", ownerUserId: "usr_w_s7", type: "weaver_send", contactName: "林织701", contactPhone: "13810000701", province: "浙江省", city: "杭州市", district: "西湖区", detail: "文三路701号", isDefault: true, updatedAt: T0 } as AddressDoc);
   await db.insert(COLLECTIONS.ORDER_PACKAGES, makePkg("pkg_s7_1", { assignedWeaverId: "usr_w_s7", status: "ready_to_ship", externalOrderIds: ["DY_S7_CLEAN"] }));
   await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { _id: "ship_pkg_s7_1", packageId: "pkg_s7_1", fulfillMode: "douyin_online", doudianAddressAlias: "D1-ZJ261701-林织701", dispatchEligibleAt: T0 - 1000, status: "ready_to_ship", pickupRetryCount: 0, version: 1, updatedAt: T0 } as ShipmentDoc);
 
@@ -527,7 +528,7 @@ async function scenarioS11() {
   const fakeTransport: EgoBrowserTransport = {
     async capturePassiveJson({ pageUrl }) {
       if (!hangInjected) { hangInjected = true; throw new Error(`page.goto: Timeout 35000ms exceeded. navigating to "${pageUrl}", had not committed`); }
-      const resp = pageUrl.includes("address") ? [{ url: "https://fxg.jinritemai.com/address/list", status: 200, body: { data: { total: 1, list: [{ id: "a1", user_name: "D1-ZJ263101-林织3101" }] } } }]
+      const resp = pageUrl.includes("address") ? [{ url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList", status: 200, body: { code: 0, data: { total: 1, list: [{ id: "a1", user_name: "D1-ZJ264101-林织3101", is_default: 0, is_send_default: 0, province: "浙江省", city: "杭州市", mobile: "13810003101" }] } } }]
         : pageUrl.includes("aftersale") ? [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { code: 0, data: { total: 0, list: [] } } }]
         : pageUrl.includes("order/list") ? [{ url: "https://fxg.jinritemai.com/api/order/searchlist", status: 200, body: { code: 0, data: [] } }] : [];
       return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, responses: resp };

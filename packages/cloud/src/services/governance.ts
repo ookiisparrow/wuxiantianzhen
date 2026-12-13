@@ -187,6 +187,9 @@ export async function requestWeaverExit(
     await assertExitPreconditions(db, params.weaverId);
     const prevExitStatus = user.exitStatus, prevAcceptingOrders = user.acceptingOrders;
     const phase1 = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, (u) => u.exitStatus !== "exiting" && u.exitStatus !== "exited", (u) => ({ ...u, acceptingOrders: false, exitStatus: "exiting", updatedAt: now }));
+    if (!phase1.updated) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, "退团申请正在处理中或状态已并发变更，请刷新后重试");
+    }
     try {
       const verified = await assertExitPreconditions(db, params.weaverId);
       funnel = verified.funnel;
@@ -326,11 +329,22 @@ export async function sweepOfferPreExpirySmsReminders(
 }
 export async function computeCurrentMonthSalesFen(db: DbAdapter, nowUtcMs: number = Date.now(), legalEntityId?: string): Promise<Fen> {
   const { startUtcMs, endUtcMs } = cstMonthBounds(nowUtcMs), scopeEntity = legalEntityId?.trim() || undefined;
-  const paidOrders = await db.findWhere<OrderDoc>(
-    COLLECTIONS.ORDERS, { status: { $in: ["paid", "fulfilled", "refunding"] }, createdAt: { $gte: startUtcMs - 7 * DAY_MS, $lt: endUtcMs } },
-    (o) => { const ts = o.paidAt ?? o.createdAt; return ts >= startUtcMs && ts < endUtcMs && matchesLegalEntityScope(o.legalEntityId, scopeEntity); },
-  );
-  return paidOrders.reduce<Fen>((total, ord) => addFen(total, ord.totalPaidFen), ZERO_FEN);
+  const [paidByPaidAt, paidByCreatedAt] = await Promise.all([
+    db.findWhere<OrderDoc>(
+      COLLECTIONS.ORDERS, { status: { $in: ["paid", "fulfilled", "refunding"] }, paidAt: { $gte: startUtcMs, $lt: endUtcMs } },
+      (o) => typeof o.paidAt === "number" && o.paidAt >= startUtcMs && o.paidAt < endUtcMs && matchesLegalEntityScope(o.legalEntityId, scopeEntity),
+    ),
+    db.findWhere<OrderDoc>(
+      COLLECTIONS.ORDERS, { status: { $in: ["paid", "fulfilled", "refunding"] }, createdAt: { $gte: startUtcMs, $lt: endUtcMs } },
+      (o) => o.paidAt === undefined && o.createdAt >= startUtcMs && o.createdAt < endUtcMs && matchesLegalEntityScope(o.legalEntityId, scopeEntity),
+    ),
+  ]);
+  const dedup = new Map<string, OrderDoc>();
+  for (const ord of paidByPaidAt) dedup.set(ord._id, ord);
+  for (const ord of paidByCreatedAt) dedup.set(ord._id, ord);
+  let total = ZERO_FEN;
+  for (const ord of dedup.values()) total = addFen(total, ord.totalPaidFen);
+  return total;
 }
 export async function runDailyDueAndStockAlerts(
   db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { legalEntityId?: string; notifyPort?: Pick<NotificationPort, "sendUrgentSms">; alertPhone?: string },
@@ -348,7 +362,8 @@ export async function runDailyDueAndStockAlerts(
   const currentMonthSalesFen = await computeCurrentMonthSalesFen(db, nowUtcMs, activeEntityId);
   const taxAlertThresholdFen = asNonNegativeFen(readPositiveIntConfig(finCfg, "monthlyRevenueTaxAlertFen", 8_000_000));
   const solePropMonthlyCeilingFen = asNonNegativeFen(readPositiveIntConfig(finCfg, "solePropMonthlyCeilingFen", 10_000_000));
-  const isLtdDefaultTaxExempt = activeEntityId === "ltd" && (taxAlertThresholdFen as number) === DEFAULT_SETTINGS_VALUES.finance.monthlyRevenueTaxAlertFen;
+  const rawTaxBrakeFen = typeof finCfg?.value?.taxBrakeFen === "number" ? finCfg.value.taxBrakeFen : undefined;
+  const isLtdDefaultTaxExempt = activeEntityId === "ltd" && (rawTaxBrakeFen === undefined || rawTaxBrakeFen === DEFAULT_SETTINGS_VALUES.finance.taxBrakeFen);
   const taxAlertTriggered = !isLtdDefaultTaxExempt && currentMonthSalesFen >= taxAlertThresholdFen;
   const nearDuePackageIds = nearDuePkgs.map((p) => p._id), staleStockDocIds = staleStocks.map((s) => s._id), ymd = formatCstCompactYmd(nowUtcMs);
   const alertNotificationId = taxAlertTriggered || nearDuePackageIds.length > 0 || staleStockDocIds.length > 0

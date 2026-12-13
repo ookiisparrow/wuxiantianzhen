@@ -149,6 +149,7 @@ export class WorkstationAlertNotifier {
             method: req.method,
             headers: req.headers,
             body: JSON.stringify(req.body),
+            redirect: "error",
             signal: AbortSignal.timeout(6_000),
           });
           const rawText = await readResponseTextCapped(res);

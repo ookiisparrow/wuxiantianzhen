@@ -140,7 +140,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     const isDuplicateHash = Object.prototype.hasOwnProperty.call(workingHashes, sha256);
     let bundle;
-    try { bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf) => zlib.inflateRawSync(buf)); }
+    try { bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf, maxBytes) => zlib.inflateRawSync(buf, { maxOutputLength: maxBytes ?? 50 * 1024 * 1024 })); }
     catch (err) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
       errors.push(`${c.fileName}: 解析表格失败 (${errMsg(err)})`);
@@ -202,7 +202,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
         const bytes = fs.readFileSync(c.filePath);
         const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
         if (seenRefundHashes.has(sha256)) continue;
-        const bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf) => zlib.inflateRawSync(buf));
+        const bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf, maxBytes) => zlib.inflateRawSync(buf, { maxOutputLength: maxBytes ?? 50 * 1024 * 1024 }));
         if (bundle.kind !== "refunds") continue;
         const bundleErrors = Array.isArray((bundle as { errors?: unknown }).errors) ? ((bundle as { errors?: unknown[] }).errors ?? []).map(String).filter(Boolean) : [];
         if (bundleErrors.length > 0 || bundle.warnings.some((w) => FATAL_WARN_RE.test(w))) continue;

@@ -9,7 +9,9 @@ import {
   DoudianEgoCdpDriver, createWorkstationServer,
   type EgoBrowserTransport, type WorkstationCloudClient,
 } from "../packages/workstation/src/index.ts";
-import { computeTaxBrakeSafeStock } from "@wxtz/shared";
+import {
+  computeTaxBrakeSafeStock, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
+} from "@wxtz/shared";
 import { BASE_YARNS } from "./dev/catalog.mjs";
 import {
   REPO_ROOT, SimHttpClient, percentile, readDbSnapshot as readPersistedDb,
@@ -121,7 +123,6 @@ const JZH_CITIES: ReadonlyArray<[string, string, string]> = [
 const SC_CITIES: ReadonlyArray<[string, string, string]> = [
   ["安徽省", "合肥市", "蜀山区"], ["山东省", "济南市", "历下区"], ["福建省", "福州市", "鼓楼区"], ["广东省", "广州市", "天河区"],
 ];
-const PROV_CODES: Record<string, string> = { 浙江: "ZJ", 江苏: "JS", 上海: "SH", 安徽: "AH", 山东: "SD", 福建: "FJ" };
 
 async function runPhaseASeed(): Promise<{ weavers: SimWeaver[]; reviewerTokens: string[]; styles: string[] }> {
   console.log("\n=== Phase A: Seeding realistic long-tail dataset (120 weavers, 15 styles, 16 yarns) ===");
@@ -171,14 +172,21 @@ async function runPhaseASeed(): Promise<{ weavers: SimWeaver[]; reviewerTokens: 
   }
 
   const weavers: SimWeaver[] = [];
+  let nextWeaverSeq = 101;
   for (let i = 1; i <= 120; i++) {
     const isLive = i <= 80, isJzh = i <= 65 || (i > 80 && i <= 105);
     const [province, city, district] = i <= 10 ? JZH_CITIES[0]! : isJzh ? JZH_CITIES[i % JZH_CITIES.length]! : SC_CITIES[i % SC_CITIES.length]!;
-    const weaverNo = `${PROV_CODES[province.slice(0, 2)] ?? "GD"}26${String(100 + i).padStart(3, "0")}`;
+    const seq = nextNonFourShortSeq(nextWeaverSeq);
+    nextWeaverSeq = seq + 1;
+    const weaverNo = formatWeaverShortCode(inferProvinceShortCode(province, inferRegionFromProvince(province)), 26, seq);
     const userId = `usr_sim_w_${String(i).padStart(3, "0")}`, phone = `1391000${String(1000 + i).slice(-4)}`, openid = `oid_sim_w_${String(i).padStart(3, "0")}`;
     const doudianAddrSyncState: "synced" | "pending_sync" | "dirty_addr_changed" | undefined = !isLive ? undefined : i <= 60 || i > 74 ? "synced" : i <= 68 ? "pending_sync" : "dirty_addr_changed";
     const acceptingOrders = !isLive || i <= 74;
-    const stockBySku: Record<string, number> = i % 5 === 0 && i <= 60 ? { "TZ-HOT-01": 2, "TZ-HOT-02": 1 } : i % 7 === 0 && i > 80 && i <= 105 ? { "TZ-HOT-01": 1 } : {};
+    const stockBySku: Record<string, number> = {
+      ...(i % 5 === 0 && i <= 60 ? { "TZ-HOT-01": 2 } : {}),
+      ...(i % 7 === 0 && i > 80 && i <= 105 ? { "TZ-HOT-01": 1 } : {}),
+      ...(i > 80 && i <= 92 ? { "TZ-HOT-02": 1 } : {}),
+    };
 
     await mustAdmin("admin.upsertWeaverProfile", {
       userId, phone, realName: `压测织女${String(i).padStart(3, "0")}`, nickname: `压测织女${String(i).padStart(3, "0")}`,
@@ -211,14 +219,15 @@ async function runPhaseASeed(): Promise<{ weavers: SimWeaver[]; reviewerTokens: 
 
 async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
   console.log("\n=== Phase B: L2 Multi-Page Real-Shaped Doudian JSON Replay & Chaos Probes ===");
-  const makeOrderPage = (pageNo: number, size: number, total: number) => ({
+  const makeOrderPage = (pageNo: number, size: number, total: number, includeMissingSku = true) => ({
     code: 0, total,
     data: Array.from({ length: size }, (_, idx) => {
       const seq = (pageNo - 1) * size + idx + 1, oid = `6932900000000${String(seq).padStart(6, "0")}`;
+      const missingSku = includeMissingSku && seq % 10 === 0;
       return {
         shop_order_id: oid, order_status: 2, pay_amount: 5900,
         receiver_info: { post_receiver: `买家${seq}*`, post_tel: `138****${String(1000 + seq).slice(-4)}`, post_addr: { province: { name: "浙江省" }, city: { name: "杭州市" } } },
-        product_item: [{ item_order_id: oid, product_id: seq % 10 === 0 ? "3858900000009999" : "3858900000000001", product_name: "爆款·奶白小兔挂件", merchant_sku_code: seq % 10 === 0 ? "" : "TZ-HOT-01", combo_num: 1, pay_amount: 5900 }],
+        product_item: [{ item_order_id: oid, product_id: missingSku ? "3858900000009999" : "3858900000000001", product_name: "爆款·奶白小兔挂件", merchant_sku_code: missingSku ? "" : "TZ-HOT-01", combo_num: 1, pay_amount: 5900 }],
       };
     }),
   });
@@ -244,6 +253,7 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
   const createReplayTransport = (opts: {
     aftersaleMode?: "none" | "conservative_keyword" | "true_unknown"; overFreight?: boolean; duplicateAddress?: boolean;
     asyncWaybillPollState?: { attempt: number; targetOrderId: string }; productOutIdEmpty?: boolean; legacyOversellStock?: number;
+    includeMissingSku?: boolean;
   }): EgoBrowserTransport => ({
     async capturePassiveJson({ pageUrl, paginate }) {
       const multi = paginate === true;
@@ -257,7 +267,7 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
           ...(opts.legacyOversellStock !== undefined ? [{ product_id: "3858900000000098", name: "历史旧款·引流花02", out_product_id: "SKU-LEG-02", stock_num: opts.legacyOversellStock, market_price: 1990, discount_price: 1990 }] : []),
         ] } }], 1);
       }
-      if (pageUrl.includes("/morder/order/list")) return wrap(Array.from({ length: multi ? 6 : 1 }, (_, p) => ({ url: `https://fxg.jinritemai.com/api/order/searchlist?page=${p}&pageSize=10`, status: 200, body: makeOrderPage(p + 1, 10, 60) })));
+      if (pageUrl.includes("/morder/order/list")) return wrap(Array.from({ length: multi ? 6 : 1 }, (_, p) => ({ url: `https://fxg.jinritemai.com/api/order/searchlist?page=${p}&pageSize=10`, status: 200, body: makeOrderPage(p + 1, 10, 60, opts.includeMissingSku !== false) })));
       if (pageUrl.includes("aftersale") || pageUrl.includes("after_sale")) {
         const list = opts.aftersaleMode === "conservative_keyword" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_CONS_1", after_sale_status_desc: "平台新发明的未知仲裁态XYZ" } }]
           : opts.aftersaleMode === "true_unknown" ? [{ order_info: { shop_order_id: "6932900000000000001" }, after_sale_info: { aftersale_id: "AS_UNK_1", after_sale_status_desc: "平台新发明的神秘状态XYZ" } }] : [];
@@ -332,12 +342,12 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
   if (actOf("SKU-LEG-01") === "updated") flagAnomaly("P0", "L2-StockSync", "已售罄历史旧款 SKU-LEG-01 被免审自动从 0 补货上架", "autoSyncDoudianStock 白名单未拦住", stockAfterRestart.details);
   if (actOf("SKU-LEG-02") !== "updated") flagAnomaly("P0", "L2-StockSync", "非白名单旧款 SKU-LEG-02 超卖在架 999 件未触发应急下调", "非白名单款式仍必须允许防超卖下调", stockAfterRestart.details);
 
-  const consPull = await new DoudianEgoCdpDriver({ transport: createReplayTransport({ aftersaleMode: "conservative_keyword" }) }).pullOrdersAndAftersales();
+  const consPull = await new DoudianEgoCdpDriver({ transport: createReplayTransport({ aftersaleMode: "conservative_keyword", includeMissingSku: false }) }).pullOrdersAndAftersales();
   l2Results.conservativeAftersaleMapped = consPull.aftersalesCount === 1;
   if (consPull.aftersalesCount !== 1) flagAnomaly("P0", "L2-Chaos", "含「仲裁」关键词的保守售后状态未被归入拦退列表", JSON.stringify(consPull));
 
   let failClosedBlocked = false;
-  try { await new DoudianEgoCdpDriver({ transport: createReplayTransport({ aftersaleMode: "true_unknown" }) }).pullOrdersAndAftersales(); }
+  try { await new DoudianEgoCdpDriver({ transport: createReplayTransport({ aftersaleMode: "true_unknown", includeMissingSku: false }) }).pullOrdersAndAftersales(); }
   catch (e) { failClosedBlocked = /Fail-Closed|未识别/.test(String(e)); }
   l2Results.unrecognizedAftersaleFailClosed = failClosedBlocked;
   if (!failClosedBlocked) flagAnomaly("P0", "L2-Chaos", "完全未知的售后状态未触发 Fail-Closed 中止", "可能漏拦退单");

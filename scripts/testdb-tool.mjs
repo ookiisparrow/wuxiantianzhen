@@ -6,6 +6,7 @@
  *   node scripts/testdb-tool.mjs prepare --target=local|staging
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -33,19 +34,22 @@ function normalizeUrl(raw) {
 }
 
 function readWorkstationStagingToken(stagingApiUrl) {
-  const wsStateFile = path.join(REPO_ROOT, ".local-dev", "workstation-state.json");
-  try {
-    if (!fs.existsSync(wsStateFile)) return "";
-    const parsed = JSON.parse(fs.readFileSync(wsStateFile, "utf8"));
-    const cfg = parsed && typeof parsed.config === "object" && parsed.config ? parsed.config : {};
-    const endpoint = cfg.cloudEndpointUrl || cfg.cloudApiUrl || parsed.cloudEndpointUrl || parsed.apiUrl || "";
-    const token = cfg.cloudAdminToken || cfg.adminToken || parsed.cloudAdminToken || parsed.adminToken || "";
-    if (!endpoint || !token) return "";
-    if (normalizeUrl(endpoint) !== normalizeUrl(stagingApiUrl)) return "";
-    return String(token).trim();
-  } catch {
-    return "";
+  for (const wsStateFile of [
+    path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
+    path.join(REPO_ROOT, ".local-dev", "workstation-state.json"),
+  ]) {
+    try {
+      if (!fs.existsSync(wsStateFile)) continue;
+      const parsed = JSON.parse(fs.readFileSync(wsStateFile, "utf8"));
+      const cfg = parsed && typeof parsed.config === "object" && parsed.config ? parsed.config : {};
+      const endpoint = cfg.cloudEndpointUrl || cfg.cloudApiUrl || parsed.cloudEndpointUrl || parsed.apiUrl || "";
+      const token = cfg.cloudAdminToken || cfg.adminToken || parsed.cloudAdminToken || parsed.adminToken || "";
+      if (!endpoint || !token) continue;
+      if (normalizeUrl(endpoint) !== normalizeUrl(stagingApiUrl)) continue;
+      return String(token).trim();
+    } catch {}
   }
+  return "";
 }
 
 async function callAdminRaw(apiUrl, action, payload = {}, token = "") {

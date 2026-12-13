@@ -101,6 +101,7 @@ function readLocalWorkstationToken(): string {
   const envTok = process.env.WXTZ_WORKSTATION_TOKEN?.trim();
   if (envTok) return envTok;
   for (const file of [
+    path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
     path.join(os.homedir(), ".wuxiantianzhen", "workstation-state.json"),
     path.join(REPO_ROOT, ".local-dev", "workstation-state.json"),
   ]) {
@@ -136,6 +137,17 @@ function readEnvUrlFromFile(filePath: string, keys: readonly string[]): string {
   return "";
 }
 
+function normalizeEndpointKey(rawUrl: string): string {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return clean.toLowerCase().replace(/\/+$/, "");
+  }
+}
+
 function readConfiguredEnvUrls(): { stagingApiUrl: string; prodApiUrl: string } {
   const cloudFile = path.join(REPO_ROOT, ".env.cloud.local");
   const prodFile = path.join(REPO_ROOT, ".env.prod.local");
@@ -146,17 +158,22 @@ function readConfiguredEnvUrls(): { stagingApiUrl: string; prodApiUrl: string } 
     }
     return "";
   };
-  const stagingApiUrl =
-    pickUrl([
-      process.env.WXTZ_STAGING_API_URL,
-      process.env.WXTZ_CLOUD_API_URL,
-      readEnvUrlFromFile(cloudFile, ["WXTZ_STAGING_API_URL", "WXTZ_CLOUD_API_URL"]),
-    ]) || DEFAULT_STAGING_API_URL;
   const prodApiUrl = pickUrl([
     process.env.WXTZ_PROD_API_URL,
     readEnvUrlFromFile(prodFile, ["WXTZ_PROD_API_URL"]),
     readEnvUrlFromFile(cloudFile, ["WXTZ_PROD_API_URL", "WXTZ_CLOUD_API_URL"]),
   ]) || DEFAULT_PROD_API_URL;
+  const rawStagingApiUrl = pickUrl([
+    process.env.WXTZ_STAGING_API_URL,
+    readEnvUrlFromFile(cloudFile, ["WXTZ_STAGING_API_URL"]),
+  ]);
+  const normRawStaging = normalizeEndpointKey(rawStagingApiUrl);
+  const stagingApiUrl =
+    !rawStagingApiUrl
+    || normRawStaging === normalizeEndpointKey(prodApiUrl)
+    || normRawStaging === normalizeEndpointKey(DEFAULT_PROD_API_URL)
+      ? DEFAULT_STAGING_API_URL
+      : rawStagingApiUrl;
   return { stagingApiUrl, prodApiUrl };
 }
 
@@ -263,11 +280,18 @@ function configuredWebhookSecrets(): WebhookSecretsConfig | undefined {
   };
 }
 
+function mapLocalCloudFileIdToHttpUrl(fileId: string, origin: string): string {
+  if (fileId.startsWith("cloud://local/")) {
+    return `${origin}/__dev/demo/${encodeURIComponent(fileId.slice("cloud://local/".length).replace(/^\/+/, ""))}`;
+  }
+  if (fileId.startsWith("cloud://local-uploads/")) {
+    return `${origin}/__dev/uploads/${encodeURIComponent(fileId.slice("cloud://local-uploads/".length).replace(/^\/+/, ""))}`;
+  }
+  return fileId;
+}
+
 function makeMediaResolvers(origin: string): Pick<CloudRequestContext, "resolveMediaUrl" | "resolveMediaUrls"> {
-  const resolveMediaUrl = async (fileId: string): Promise<string> =>
-    fileId.startsWith("cloud://local/")
-      ? `${origin}/__dev/demo/${encodeURIComponent(fileId.slice("cloud://local/".length).replace(/^\/+/, ""))}`
-      : fileId;
+  const resolveMediaUrl = async (fileId: string): Promise<string> => mapLocalCloudFileIdToHttpUrl(fileId, origin);
   const resolveMediaUrls = async (fileIds: readonly string[]): Promise<Record<string, string>> => {
     const out: Record<string, string> = {};
     for (const fid of new Set(fileIds)) if (fid) out[fid] = await resolveMediaUrl(fid);
@@ -387,7 +411,7 @@ function resolveLocalDemoAssetPath(rawName: string): string {
 
 function rewriteLocalCloudUrls<T>(value: T, origin: string): T {
   if (typeof value === "string") {
-    return (value.startsWith("cloud://local/") ? `${origin}/__dev/demo/${encodeURIComponent(value.slice("cloud://local/".length).replace(/^\/+/, ""))}` : value) as unknown as T;
+    return mapLocalCloudFileIdToHttpUrl(value, origin) as unknown as T;
   }
   if (Array.isArray(value)) {
     let copy: unknown[] | null = null;
@@ -526,9 +550,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
       crossSite: "禁止跨站重启本机助手", auth: "需要有效的本地管理员凭证才能重启助手",
     }))) return;
     try {
-      await new Promise<void>((resolve, reject) => {
-        execFile(process.execPath, [path.join(REPO_ROOT, "scripts", "manage-daemons.mjs"), "restart", "workstation"], { cwd: REPO_ROOT, timeout: 25_000 }, (err) => (err ? reject(err) : resolve()));
-      });
+      const runDaemonCmd = (action: "restart" | "install") =>
+        new Promise<void>((resolve, reject) => {
+          execFile(
+            process.execPath,
+            [path.join(REPO_ROOT, "scripts", "manage-daemons.mjs"), action, "workstation"],
+            { cwd: REPO_ROOT, timeout: 30_000 },
+            (err) => (err ? reject(err) : resolve()),
+          );
+        });
+      try {
+        await runDaemonCmd("restart");
+      } catch {
+        await runDaemonCmd("install");
+      }
       return sendJson(res, 200, { ok: true, message: "本机助手已重启在线" });
     } catch (err) {
       return sendJson(res, 500, { ok: false, message: `重启本机助手失败：${(err instanceof Error ? err.message : String(err)).slice(0, 180)}` });
@@ -595,12 +630,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
 
   if (req.method === "POST" && p === "/__dev/upload") {
     const body = await readJsonBody(req);
-    const ext = path.extname(String(body.fileName || "photo.jpg")).toLowerCase();
-    const outName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${[".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg"}`;
-    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    const rawFileName = String(body.fileName || "photo.png");
+    const ext = path.extname(rawFileName).toLowerCase();
     const b64 = String(body.base64 || "").replace(/^data:[^;]+;base64,/, "");
-    fs.writeFileSync(path.join(UPLOAD_DIR, outName), b64 ? Buffer.from(b64, "base64") : Buffer.from("wxtz-placeholder"));
-    return sendJson(res, 200, { ok: true, fileID: `${reqOrigin(req)}/__dev/uploads/${outName}` });
+    const safeExt = b64 ? ([".jpg", ".jpeg", ".png", ".webp"].includes(ext) ? ext : ".jpg") : ".png";
+    const outName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${safeExt}`;
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    const bytes = b64 ? Buffer.from(b64, "base64") : fs.readFileSync(resolveLocalDemoAssetPath(rawFileName));
+    fs.writeFileSync(path.join(UPLOAD_DIR, outName), bytes);
+    return sendJson(res, 200, { ok: true, fileID: `cloud://local-uploads/${outName}`, url: `${reqOrigin(req)}/__dev/uploads/${outName}` });
   }
   if (isGetOrHead && p.startsWith("/__dev/uploads/")) {
     const base = path.basename(decodePathOrThrow(p.slice("/__dev/uploads/".length), "Malformed upload path"));

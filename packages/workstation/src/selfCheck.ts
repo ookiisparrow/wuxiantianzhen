@@ -31,6 +31,7 @@ export interface RunWorkstationSelfCheckInput {
   doudianShopId?: string; usesBrowserForDispatch?: boolean; hasCloudToken: boolean;
   cloud?: WorkstationCloudClient; egoDriver: DoudianEgoCdpDriver;
   syncCloudSettings: () => Promise<{ drifted: boolean; synced: boolean; note?: string }>;
+  sendCloudHeartbeat?: () => Promise<boolean>;
   queueSnapshot?: TaskQueueSnapshot; activeCriticalExceptionCount: number; healedNotes?: string[]; nowFn?: () => number;
 }
 
@@ -101,15 +102,42 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   await runCheck("cloud_health", "L1", "云端账本与死信探针", async () => {
     if (!cloudReachable || !input.cloud) return { status: "skipped", summary: "云端未连通，已跳过探针" };
     try {
+      await input.sendCloudHeartbeat?.().catch(() => false);
       const health = await input.cloud.invoke<{
         status?: "green" | "yellow" | "red";
-        checks?: { ledgerReconcile?: { summary?: string }; deadLetters?: { metrics?: { openCount?: number } }; taxHeadroom?: { summary?: string } };
+        checks?: Record<string, { status?: "green" | "yellow" | "red"; summary?: string; metrics?: Record<string, unknown> } | undefined>;
       }>("admin.systemHealthCheck", {});
       const st = health?.status ?? "green";
-      const openDlq = Number(health?.checks?.deadLetters?.metrics?.openCount ?? 0);
-      const detail = [health?.checks?.ledgerReconcile?.summary, health?.checks?.taxHeadroom?.summary].filter(Boolean).join("；");
-      if (st === "red") return { status: "fail", summary: `云端健康告警（red · 死信 ${openDlq} 条）`, detail, hint: "请前往「系统配置 → 5. 系统健康巡检与死信队列」查看并处理。" };
-      if (st === "yellow" || openDlq > 0) return { status: "warn", summary: `云端预警（yellow · 死信 ${openDlq} 条）`, detail, hint: "可正常发件，但建议尽快在系统配置页核查预警原因。" };
+      const checks = health?.checks ?? {};
+      const openDlq = Number(checks.deadLetters?.metrics?.openCount ?? 0);
+      const redSummaries = Object.values(checks)
+        .filter((c): c is { status: "red"; summary: string } => c?.status === "red" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c.summary.trim());
+      const yellowSummaries = Object.values(checks)
+        .filter((c): c is { status: "yellow"; summary: string } => c?.status === "yellow" && typeof c.summary === "string" && c.summary.trim().length > 0)
+        .map((c) => c.summary.trim());
+      const detail = [...new Set([
+        ...redSummaries,
+        ...yellowSummaries,
+        checks.ledgerReconcile?.summary,
+        checks.taxHeadroom?.summary,
+      ].filter((s): s is string => typeof s === "string" && s.trim().length > 0))].join("；");
+      if (st === "red") {
+        return {
+          status: "fail",
+          summary: redSummaries.length > 0 ? `云端健康告警（${redSummaries.join("；")}）` : `云端健康告警（red · 死信 ${openDlq} 条）`,
+          detail,
+          hint: "可点弹窗上方「查看云端健康与异常记录」（或前往「设置 → 更多设置」）查看并处理。",
+        };
+      }
+      if (st === "yellow" || openDlq > 0) {
+        return {
+          status: "warn",
+          summary: yellowSummaries.length > 0 ? `云端预警（${yellowSummaries.join("；")}）` : `云端预警（yellow · 死信 ${openDlq} 条）`,
+          detail,
+          hint: "可正常发件，建议点弹窗上方「查看云端健康与异常记录」（设置 → 更多设置）核查预警原因。",
+        };
+      }
       return { status: "pass", summary: "云端健康 green，账本与死信正常", detail };
     } catch (err) {
       const msg = errMsg(err);

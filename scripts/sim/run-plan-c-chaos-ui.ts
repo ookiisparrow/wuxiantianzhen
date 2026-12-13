@@ -376,7 +376,7 @@ async function runC2(dev: IsolatedServerHandle, client: SimHttpClient) {
     const trackNo = "YT998877665544";
     assert.equal((await client.admin<{ shippedUpdated: number }>("admin.importDouyinLogistics", { rows: [{ externalOrderId: "DY_SEED_READY_01", trackingNo: trackNo, carrierCode: "yuantong", pickedUpAtMs: Date.now() - 3600_000 }] })).shippedUpdated, 1);
     const revJson = parseDoudianShippingBillJson({ data: { list: [{ id: "CANCEL_REV_01", logisticsNo: "YT000000000001", settlementAmount: "-5.50", extendMap: { charge_node: "Order_Canceled" } }] } });
-    assert(revJson.cancelledRefundRowsSkipped === 1 && revJson.bills.length === 0);
+    assert(revJson.cancelledRefundRowsSkipped === 0 && revJson.bills.length === 1 && revJson.bills[0]!.totalCostFen === -550);
     const billCsv = `账单编号,运单号,费用项,结算金额(元),计费时间\nBL_BASE_01,${trackNo},基础运费,5.50,2026-12-09 10:00:00\nBL_WEIGHT_02,${trackNo},续重尾差,+2.30,2026-12-09 14:00:00\nBL_REV_03,${trackNo},取消冲红,-1.50,2026-12-09 16:00:00`;
     const parsedBills = parseDouyinSpreadsheetBuffer(Buffer.from(billCsv, "utf8"), "shipping_bills_fuzz.csv");
     assert.deepEqual(parsedBills.shippingBillRows?.map((b) => b.totalCostFen), [550, 230, -150]);

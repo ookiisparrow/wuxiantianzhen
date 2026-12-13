@@ -184,9 +184,17 @@ test("Interrogate B1/B2/B3/B6: Refund gateway failure -> retryable failed, makin
   const wB6 = (await loginOrMergeUser(db, { app: "mp-weaver", openid: "oid_w_b6", phone: "13940000009", nowUtcMs: T0 })).user;
   await db.insert(COLLECTIONS.PAYMENTS, mkPayment("DEP_b6", { buyerUserId: wB6._id, mchId: "MCH_PROD", amountFen: WEAVER_DEPOSIT_FEN, status: "paid", paidAt: T0 - DAY_MS }));
   await recordWeaverDeposit(db, wB6._id, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0 - DAY_MS);
-  const okPort = { async initiateRefund() { return { wxRefundId: "WX_DEP_B6" }; } };
-  const [e1, e2] = await Promise.all([requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 }), requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 })]);
-  assert.deepEqual([e1.refundedFen + e2.refundedFen, (await reconcileWeaverAccount(db, wB6._id)).ok], [WEAVER_DEPOSIT_FEN, true]);
+  let refundCalls = 0;
+  const okPort = { async initiateRefund() { refundCalls++; return { wxRefundId: "WX_DEP_B6" }; } };
+  const exitRace = await Promise.allSettled([
+    requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 }),
+    requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 }),
+  ]);
+  const exitOk = exitRace.filter((r): r is PromiseFulfilledResult<{ refundedFen: any; wxRefundId?: string }> => r.status === "fulfilled");
+  const exitErr = exitRace.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.deepEqual([exitOk.length, exitErr.length, exitErr[0]?.reason?.code], [1, 1, ERROR_CODES.CAS_CONFLICT]);
+  assert.deepEqual([exitOk[0]!.value.refundedFen, refundCalls, (await db.get<UserDoc>(COLLECTIONS.USERS, wB6._id))?.exitStatus, (await reconcileWeaverAccount(db, wB6._id)).ok], [WEAVER_DEPOSIT_FEN, 1, "exited", true]);
+  assert.deepEqual([(await requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 500 })).refundedFen, refundCalls], [ZERO_FEN, 1]);
 });
 
 test("Defect #1 regression: confirmSettlementBatchPaid vs voidSettlementBatch race and confirming crash-recovery", async () => {

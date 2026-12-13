@@ -46,3 +46,25 @@ export type SafeModelRecoveryProposal =
   | { action: "close_benign_popup"; buttonText: string; confidence: number; reason: string }
   | { action: "switch_carrier"; carrierName: string; confidence: number; reason: string }
   | { action: "escalate_human"; kind: string; title: string; detail: string; confidence: number };
+
+export interface DouyinOrderCsvRow {
+  externalOrderId: string; parentExternalOrderId?: string; skuCode: string; qty: number; paidFen: number;
+  province: string; city: string; maskedName: string; maskedPhone: string;
+  doudianShopId?: string; trackingNo?: string; pickedUpAtMs?: number; signedAtMs?: number;
+  anomalyTypes?: string[]; shippingCostFen?: number; promisedShipDeadlineAt?: number; saleMode?: "presale" | "spot";
+  parentTotalSkuCount?: number; aftersaleHoldStage?: "pending_review" | "confirmed";
+  doudianRiskTags?: string[]; buyerNote?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
+}
+
+export interface DouyinRefundCsvRow {
+  externalOrderId: string; parentExternalOrderId?: string; refundStatus: "refunding" | "refunded";
+  stage?: "pending_review" | "confirmed"; returnTrackingNo?: string; reason?: string;
+}
+
+export interface DouyinLogisticsCsvRow {
+  externalOrderId: string; parentExternalOrderId?: string; trackingNo?: string; carrierCode?: string;
+  courierName?: string; courierPhone?: string; stationPhone?: string;
+  pickedUpAtMs?: number; signedAtMs?: number; anomalyTypes?: string[]; shippingCostFen?: number;
+}
+
+export interface DouyinShippingBillInputRow { trackingNo: string; totalCostFen: number; billKey?: string }

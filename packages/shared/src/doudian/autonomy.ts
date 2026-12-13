@@ -1,3 +1,4 @@
+import { isPrivateOrTunnelHostname } from "../envStage.ts";
 import { AUTH_REDIRECT_ALERT_RE, normalizeCarrierCode } from "./extractors.ts";
 import { classifyWorkstationFault } from "./faultClassifier.ts";
 import type { FourGateAssertionReport, SafeModelRecoveryProposal } from "./types.ts";
@@ -27,9 +28,16 @@ export function isLocalhostEndpointUrl(rawUrl: string): boolean {
   return Boolean(u && u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname.toLowerCase()));
 }
 
-export function isAllowedExternalEndpointUrl(rawUrl: string): boolean {
+export function isAllowedExternalEndpointUrl(rawUrl: string, opts?: { allowHttpLoopback?: boolean }): boolean {
   const u = tryParseUrl(rawUrl);
-  return Boolean(u && ((u.protocol === "https:" && u.hostname) || (u.protocol === "http:" && LOCAL_HOSTS.has(u.hostname.toLowerCase()))));
+  if (!u) return false;
+  if (u.protocol === "https:") {
+    return Boolean(u.hostname) && !isPrivateOrTunnelHostname(u.hostname);
+  }
+  if (u.protocol === "http:") {
+    return opts?.allowHttpLoopback !== false && LOCAL_HOSTS.has(u.hostname.toLowerCase());
+  }
+  return false;
 }
 
 function extractCloudbaseEnvPrefix(rawUrl: string | undefined): string | null {

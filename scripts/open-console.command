@@ -34,5 +34,10 @@ else
   echo "后台服务均在线。"
 fi
 
+if [ -d "/Applications/ego lite.app" ] && ! pgrep -x "ego lite" >/dev/null 2>&1; then
+  echo "正在后台预热抖店专用浏览器 (ego lite)..."
+  open -g -a "/Applications/ego lite.app" >/dev/null 2>&1 || true
+fi
+
 open "http://127.0.0.1:3880/"
 echo "已打开无限天真统一总控台：http://127.0.0.1:3880/"

@@ -12,14 +12,12 @@ import {
   normalizeCstBillTimeText,
   normalizeProvinceName,
   parseYuanTextToFen,
+  type DouyinLogisticsCsvRow,
+  type DouyinOrderCsvRow,
+  type DouyinRefundCsvRow,
+  type DouyinShippingBillInputRow,
   type ParsedClosedRefundEntry,
 } from "@wxtz/shared";
-import type {
-  DouyinLogisticsCsvRow,
-  DouyinOrderCsvRow,
-  DouyinRefundCsvRow,
-  DouyinShippingBillInputRow,
-} from "@wxtz/cloud";
 import { asInt, asStr, isRecord } from "./fsUtils.ts";
 
 export function normalizeDoudianEpochMs(raw: unknown): number | undefined {
@@ -595,6 +593,8 @@ export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddr
     if (!id && !userName) continue;
     const pre = isRecord(item.operation_pre_check_info) ? item.operation_pre_check_info : {};
     const weaverNo = extractWeaverShortCode(userName);
+    const isExplicitZero = (v: unknown): boolean => v === 0 || v === false || (typeof v === "string" && v.trim() === "0");
+    const isExplicitFalse = (v: unknown): boolean => v === false || v === 0 || (typeof v === "string" && (v.trim() === "0" || v.trim().toLowerCase() === "false"));
     addresses.push({
       id, userName, ...(weaverNo ? { weaverNo } : {}),
       mobile: asStr(item.mobile ?? item.phone),
@@ -602,10 +602,10 @@ export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddr
       city: asStr(item.city_name ?? item.city),
       district: asStr(item.town_name ?? item.district_name ?? item.district),
       detail: asStr(item.detail_address ?? item.detail),
-      isDefaultReturn: asInt(item.is_default) === 1 || item.is_default === true,
-      isSendDefault: asInt(item.is_send_default) === 1 || item.is_send_default === true,
+      isDefaultReturn: !isExplicitZero(item.is_default),
+      isSendDefault: !isExplicitZero(item.is_send_default),
       afterSaleNote: asStr(item.after_sale_note ?? item.remark),
-      canDeleteByPlatform: pre.can_delete !== false && pre.allow_delete !== false,
+      canDeleteByPlatform: !isExplicitFalse(pre.can_delete) && !isExplicitFalse(pre.allow_delete),
     });
   }
   return {

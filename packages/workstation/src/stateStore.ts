@@ -1,9 +1,10 @@
 import fs from "node:fs";
-import type { DoudianDeltaProbeSnapshot, DoudianExportReportKind } from "@wxtz/shared";
+import { DEFAULT_PROD_API_URL, inferEnvStageFromUrl, type DoudianDeltaProbeSnapshot, type DoudianExportReportKind } from "@wxtz/shared";
 import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
 import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
 import { asNonNegInt, asPosInt, asStr, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
+export const DEFAULT_PROD_CLOUD_ENDPOINT_URL = DEFAULT_PROD_API_URL;
 export const MAX_PROCESSED_CSV_HASHES = 500;
 export const MAX_LEARNED_PRODUCT_IDS = 500;
 
@@ -32,8 +33,36 @@ export interface PersistedRiskPauseState {
   triggerSource?: string;
 }
 
+export interface PersistedProdCloudProfile {
+  cloudEndpointUrl: string;
+  cloudAdminToken?: string;
+  deviceId?: string;
+  deviceRefreshToken?: string;
+  autopilotEnabled?: boolean;
+  autopilotMode?: "assist_fill" | "confirm_once" | "full_auto";
+  updatedAt: number;
+}
+
+export type EnvRuntimeSlotKey = "prod" | "local" | "staging";
+
+export interface PersistedEnvRuntimeSlot {
+  dailySchedule?: {
+    lastReconcileDateKey?: string;
+    lastMorningDispatchDateKey?: string;
+    lastDispatchDateKey?: string;
+  };
+  syncCursors?: SyncCursorsState;
+  lastDeltaProbe?: DoudianDeltaProbeSnapshot;
+  lastAutoStockCruiseAt?: number;
+  lastSyncedTargetStockBySku?: Record<string, number>;
+  cloudSettings?: CloudWorkstationSettings;
+  processedCsvHashes?: Record<string, number>;
+}
+
 export interface PersistedWorkstationState {
   config?: Partial<WorkstationConfig>;
+  prodProfile?: PersistedProdCloudProfile;
+  envSlots?: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>>;
   cloudSettings?: CloudWorkstationSettings;
   learnedProductIdBySku?: Record<string, string>;
   workstationToken?: string;
@@ -120,7 +149,7 @@ const VALID_TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const PERSISTED_BOOL_CONFIG_KEYS = new Set<string>([
   "autopilotEnabled", "enableAutoStockCruise", "onlinePostDirectRpc", "enableFrontierPush",
   "autoCancelUnpickedRefunds", "autoSkipBadAddress", "autoResumeAfterVerify",
-  "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
+  "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled", "prodEndpointLocked",
 ]);
 const PERSISTED_TIME_CONFIG_KEYS = new Set<string>(["reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst"]);
 const PERSISTED_POS_INT_CONFIG_KEYS = new Set<string>(["syncIntervalMin", "maxFreightFen"]);
@@ -250,9 +279,69 @@ function sanitizePendingExportTaskMeta(raw: unknown): Partial<Record<DoudianExpo
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeProdCloudProfile(raw: unknown): PersistedProdCloudProfile | undefined {
+  if (!isRecord(raw)) return undefined;
+  const cloudEndpointUrl = optTrimmed(raw.cloudEndpointUrl, 1024);
+  if (!cloudEndpointUrl || inferEnvStageFromUrl(cloudEndpointUrl) !== "prod") return undefined;
+  const updatedAt = asPosInt(raw.updatedAt);
+  if (updatedAt === undefined) return undefined;
+  const cloudAdminToken = optTrimmed(raw.cloudAdminToken, 4096);
+  const deviceId = optTrimmed(raw.deviceId, 256);
+  const deviceRefreshToken = optTrimmed(raw.deviceRefreshToken, 4096);
+  const autopilotEnabled = typeof raw.autopilotEnabled === "boolean" ? raw.autopilotEnabled : undefined;
+  const autopilotMode =
+    raw.autopilotMode === "assist_fill" || raw.autopilotMode === "confirm_once" || raw.autopilotMode === "full_auto"
+      ? raw.autopilotMode
+      : undefined;
+  return {
+    cloudEndpointUrl,
+    ...(cloudAdminToken ? { cloudAdminToken } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    ...(deviceRefreshToken ? { deviceRefreshToken } : {}),
+    ...(autopilotEnabled !== undefined ? { autopilotEnabled } : {}),
+    ...(autopilotMode ? { autopilotMode } : {}),
+    updatedAt,
+  };
+}
+
+const ENV_RUNTIME_SLOT_KEYS: readonly EnvRuntimeSlotKey[] = ["prod", "local", "staging"];
+
+function sanitizeEnvRuntimeSlot(raw: unknown): PersistedEnvRuntimeSlot | undefined {
+  if (!isRecord(raw)) return undefined;
+  const dailySchedule = pickFields(raw.dailySchedule, ["lastReconcileDateKey", "lastMorningDispatchDateKey", "lastDispatchDateKey"], (v) => optTrimmed(v));
+  const syncCursors = pickFields(raw.syncCursors, ["aftersaleWatermarkSec", "parcelWatermarkSec", "shippingBillWatermarkSec"], asPosInt);
+  const lastDeltaProbe = sanitizeDeltaProbeSnapshot(raw.lastDeltaProbe);
+  const lastAutoStockCruiseAt = asPosInt(raw.lastAutoStockCruiseAt);
+  const lastSyncedTargetStockBySku = sanitizeSyncedTargetStockBySku(raw.lastSyncedTargetStockBySku);
+  const cloudSettings = sanitizeCloudSettings(raw.cloudSettings);
+  const processedCsvHashes = sanitizeProcessedCsvHashes(raw.processedCsvHashes);
+  const out: PersistedEnvRuntimeSlot = {
+    ...(dailySchedule ? { dailySchedule } : {}),
+    ...(syncCursors ? { syncCursors } : {}),
+    ...(lastDeltaProbe ? { lastDeltaProbe } : {}),
+    ...(lastAutoStockCruiseAt !== undefined ? { lastAutoStockCruiseAt } : {}),
+    ...(lastSyncedTargetStockBySku ? { lastSyncedTargetStockBySku } : {}),
+    ...(cloudSettings ? { cloudSettings } : {}),
+    ...(processedCsvHashes ? { processedCsvHashes } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeEnvRuntimeSlots(raw: unknown): Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = {};
+  for (const key of ENV_RUNTIME_SLOT_KEYS) {
+    const slot = sanitizeEnvRuntimeSlot(raw[key]);
+    if (slot) out[key] = slot;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt: boolean): PersistedWorkstationState {
   const fields: Partial<PersistedWorkstationState> = {
     config: sanitizeWorkstationConfig(obj.config),
+    prodProfile: sanitizeProdCloudProfile(obj.prodProfile),
+    envSlots: sanitizeEnvRuntimeSlots(obj.envSlots),
     cloudSettings: sanitizeCloudSettings(obj.cloudSettings),
     learnedProductIdBySku: sanitizeLearnedProductIds(obj.learnedProductIdBySku),
     workstationToken: asStr(obj.workstationToken) || undefined,
@@ -319,13 +408,20 @@ export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaver
       "发件 WAL 检查点文件结构损坏（非数组），按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销",
     );
   }
-  return parsed.filter(
+  const valid = parsed.filter(
     (item): item is DispatchWeaverCheckpoint =>
       isRecord(item) &&
       typeof item.weaverId === "string" &&
       Array.isArray(item.targetOrderIds) &&
       (item.status === "submitting" || item.status === "pending_waybill_upload" || item.status === "submitted"),
   );
+  if (valid.length !== parsed.length) {
+    throw new DispatchWalStuckError(
+      [{ weaverId: "wal_corrupt", weaverNo: "WAL损坏", orderIds: [] }],
+      `发件 WAL 检查点含 ${parsed.length - valid.length} 条格式损坏记录，按 Fail-Closed 拦截防重复打单，请先执行包裹对账并人工核销`,
+    );
+  }
+  return valid;
 }
 
 export interface DispatchWalStuckEntry {

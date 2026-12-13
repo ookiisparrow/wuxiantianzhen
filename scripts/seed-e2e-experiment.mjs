@@ -193,7 +193,7 @@ export const E2E_WEAVERS = [
   }),
   mkE2eWeaver({
     userId: "usr_e2e_weaver_dirty04", phone: "13900026904", realName: "测试织女丁", nickname: "测试织女丁（改址熔断对照）",
-    weaverNo: "ZJ26904", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "dirty_addr_changed",
+    weaverNo: "ZJ26905", pool: "live", doudianShopId: "D1", doudianAddrSyncState: "dirty_addr_changed",
     dailyCapacityMin: 240, creditScore: 105, bankName: "农业银行杭州拱墅支行", bankCardNo: "6214830026904004",
     tags: ["e2e_exp", "dirty_addr_control"],
     sendAddress: { contactName: "测试织女丁", contactPhone: e2ePhone, province: "浙江省", city: "杭州市", district: "拱墅区", detail: "湖墅南路120号测试点" },

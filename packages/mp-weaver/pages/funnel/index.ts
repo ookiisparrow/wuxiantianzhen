@@ -148,8 +148,8 @@ createWeaverPage({
   onSelectDailyTime(e: any) { this.goStep("portfolio", { dailyCapacityMin: Number(e.currentTarget?.dataset?.min || 240) }); },
 
   async onUploadPortfolio() {
-    const uid = (this._userId || "u").replace(/[^A-Za-z0-9_-]/g, ""), ts = Date.now();
-    const up = await chooseAndUploadPhoto(this, { count: 3, makeCloudPath: (i) => `funnel-portfolio/${uid}-${ts}-${i}-${Math.random().toString(36).slice(2, 7)}.jpg` });
+    const ts = Date.now();
+    const up = await chooseAndUploadPhoto(this, { count: 3, makeCloudPath: (i) => `funnel-portfolio/p-${ts}-${i}-${Math.random().toString(36).slice(2, 9)}.jpg` });
     if (up?.fileIds.length) this.setData({ portfolioPhotoFileIds: [...this.data.portfolioPhotoFileIds, ...up.fileIds].slice(-3) });
   },
 
@@ -169,8 +169,8 @@ createWeaverPage({
   },
 
   async onPickTrialPhoto(e: any) {
-    const slot = String(e.currentTarget?.dataset?.slot || "front"), uid = (this._userId || "u").replace(/[^A-Za-z0-9_-]/g, "");
-    const up = await chooseAndUploadPhoto(this, { makeCloudPath: () => `funnel-trial/${uid}-${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg` });
+    const slot = String(e.currentTarget?.dataset?.slot || "front");
+    const up = await chooseAndUploadPhoto(this, { makeCloudPath: () => `funnel-trial/${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.jpg` });
     if (up?.fileIds[0]) this.setData(slot === "front" ? { trialFrontPhoto: up.fileIds[0] } : { trialSidePhoto: up.fileIds[0] });
   },
 
@@ -196,7 +196,12 @@ createWeaverPage({
   },
 
   _validateCurrentAddr(minNameLen: number, nameMsg?: string) {
-    return validateAddressFields({ contactName: this.data.contactName, contactPhone: this.data.contactPhone, detail: this.data.addrDetail }, { minNameLen, minDetailLen: 4, nameMsg });
+    const v = validateAddressFields({ contactName: this.data.contactName, contactPhone: this.data.contactPhone, detail: this.data.addrDetail }, { minNameLen, minDetailLen: 5, nameMsg, detailMsg: "请填写完整街道、小区和门牌号（至少 5 个字）。" });
+    if (!v.ok) return v;
+    if (/[*<>]/.test(v.contactName) || /[*<>]/.test(v.detail)) {
+      return { ok: false as const, error: "姓名和详细地址不能包含 *、<、> 等特殊符号。" };
+    }
+    return v;
   },
   _addrPayload(v: { contactName: string; contactPhone: string; detail: string }) {
     const { addressId, province, city, district } = this.data;

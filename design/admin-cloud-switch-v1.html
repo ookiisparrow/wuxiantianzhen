@@ -1,0 +1,1360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#EFF2F6" />
+<title>无限天真 · 一键切回正式云端与双端防脑裂提案 v1</title>
+<style>
+  :root {
+    --bg: #EFF2F6;
+    --mist: #EDF1F7;
+    --card: #FFFFFF;
+    --soft: #EEF0F4;
+    --soft-2: #E2E7EF;
+    --brand: #293B63;
+    --brand-dark: #1D2B4A;
+    --brand-soft: #F0F3F9;
+    --brand-line: #CFD7E8;
+    --ok: #177245;
+    --ok-soft: #EAF5EE;
+    --ok-line: #BCE0C9;
+    --warn: #8A4F0E;
+    --warn-soft: #FCF4E6;
+    --warn-line: #ECD2A8;
+    --err: #BD3122;
+    --err-soft: #FDF0EE;
+    --err-line: #F2C5BF;
+    --ink: rgba(17, 24, 39, 0.92);
+    --ink-mid: rgba(17, 24, 39, 0.72);
+    --ink-sub: rgba(17, 24, 39, 0.56);
+    --line: rgba(17, 24, 39, 0.09);
+    --line-strong: rgba(17, 24, 39, 0.16);
+    --shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.05);
+    --shadow-pop: 0 14px 36px rgba(17, 24, 39, 0.18);
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 16px;
+    --fs-xl: 20px;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: #E3E8F0; font-size: var(--fs-sm); line-height: 1.48;
+    -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+    overflow-x: hidden;
+  }
+  button, a, input, select, [role="tab"], [role="switch"] {
+    font-family: inherit;
+    touch-action: manipulation;
+  }
+  button:focus-visible, input:focus-visible, select:focus-visible, [role="switch"]:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--soft); color: var(--brand-dark);
+    padding: 1px 5px; border-radius: 5px; font-size: 11px;
+    word-break: break-all;
+  }
+
+  /* ==================== Review Workbench Shell ==================== */
+  .review-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 292px;
+    min-height: 100vh;
+    gap: 14px;
+    padding: 14px;
+    max-width: 1520px;
+    margin: 0 auto;
+    align-items: start;
+  }
+  .canvas-frame {
+    background: var(--bg);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 10px 30px rgba(17, 24, 39, 0.08);
+    position: relative;
+    min-height: 680px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ==================== Right Review Inspector Rail ==================== */
+  .review-rail {
+    position: sticky;
+    top: 14px;
+    background: var(--card);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: var(--shadow-sm);
+  }
+  .rail-head {
+    display: flex; flex-direction: column; gap: 3px;
+    padding-bottom: 10px; border-bottom: 1px solid var(--line);
+  }
+  .rail-kicker {
+    font-size: 11px; font-weight: 700; color: var(--brand); letter-spacing: 0.02em;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .rail-title { font-size: var(--fs-md); font-weight: 700; margin: 0; color: var(--ink); }
+  .rail-sub { font-size: var(--fs-xs); color: var(--ink-sub); margin: 0; }
+  .rail-sec-lbl {
+    font-size: 11px; font-weight: 700; color: var(--ink-sub);
+    margin: 0 0 6px; display: flex; align-items: center; justify-content: space-between;
+  }
+
+  .variant-list, .screen-list { display: flex; flex-direction: column; gap: 5px; }
+  .variant-btn {
+    appearance: none; width: 100%; text-align: left; cursor: pointer;
+    border: 1px solid var(--line-strong); background: var(--card); border-radius: 10px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 2px;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), transform 100ms var(--ease-out);
+  }
+  .variant-btn:active, .screen-btn:active, .btn:active, .env-capsule:active { transform: scale(0.982); }
+  .variant-btn.active {
+    background: var(--brand-soft); border-color: var(--brand);
+    box-shadow: inset 3px 0 0 var(--brand);
+  }
+  .variant-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: var(--fs-xs); font-weight: 700; color: var(--ink); }
+  .variant-btn.active .variant-top { color: var(--brand-dark); }
+  .variant-desc { font-size: 11px; color: var(--ink-sub); line-height: 1.38; }
+
+  .screen-btn {
+    appearance: none; width: 100%; text-align: left; cursor: pointer;
+    border: 1px solid var(--line); background: var(--bg); border-radius: 9px;
+    padding: 7px 9px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: var(--fs-xs); color: var(--ink-mid);
+    transition: background-color 130ms var(--ease-out), border-color 130ms var(--ease-out);
+  }
+  .screen-btn.active {
+    background: var(--brand); color: #FFFFFF; border-color: var(--brand); font-weight: 600;
+  }
+  .screen-btn .dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+  }
+  .screen-btn.active .dot { box-shadow: 0 0 0 2px rgba(255,255,255,0.45); }
+  .dot-err { background: var(--err); }
+  .dot-brand { background: #3B63B8; }
+  .dot-ok { background: var(--ok); }
+  .dot-warn { background: #C27814; }
+
+  .sim-toggle-box {
+    background: var(--mist); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .chk-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: var(--fs-xs); color: var(--ink-mid); cursor: pointer;
+  }
+  .chk-row input { accent-color: var(--brand); width: 15px; height: 15px; cursor: pointer; }
+  .origin-seg {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 3px;
+    padding: 2px; background: rgba(17, 24, 39, 0.06); border-radius: 8px;
+  }
+  .origin-seg button {
+    appearance: none; border: none; background: transparent; border-radius: 6px;
+    min-height: 26px; font-size: 11px; font-weight: 600; color: var(--ink-sub); cursor: pointer;
+    transition: background-color 130ms var(--ease-out), color 130ms var(--ease-out);
+  }
+  .origin-seg button.active {
+    background: var(--card); color: var(--brand-dark); box-shadow: var(--shadow-sm);
+  }
+
+  .tradeoff-mini {
+    background: var(--brand-soft); border: 1px solid var(--brand-line); border-radius: 9px;
+    padding: 8px 10px; font-size: 11px; color: var(--brand-dark); line-height: 1.48;
+  }
+  .tradeoff-mini strong { display: block; margin-bottom: 3px; font-size: var(--fs-xs); }
+
+  /* ==================== Simulated Admin Console Chrome ==================== */
+  .app-topbar {
+    background: var(--card);
+    border-bottom: 1px solid var(--line-strong);
+    padding: 0 14px;
+    min-height: 50px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    position: relative; z-index: 30;
+  }
+  .app-topbar.is-local { background: #FFFBF3; border-bottom-color: var(--warn-line); }
+  .app-topbar.is-split { border-bottom-color: var(--err-line); }
+
+  .topbar-brand-group { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+  .brand-title { font-size: var(--fs-md); font-weight: 700; color: var(--brand); white-space: nowrap; }
+  .ver-tag {
+    font-size: 11px; font-weight: 600; color: var(--ink-sub); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; white-space: nowrap;
+  }
+
+  .seg-nav {
+    display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+    background: rgba(17, 24, 39, 0.05); border: 1px solid var(--line); border-radius: 10px;
+  }
+  .seg-nav-btn {
+    appearance: none; border: 1px solid transparent; background: transparent;
+    color: var(--ink-sub); border-radius: 7px; font-size: var(--fs-xs); font-weight: 500;
+    min-height: 28px; padding: 0 12px; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .seg-nav-btn.active {
+    background: var(--card); color: var(--ink); font-weight: 600;
+    border-color: var(--line); box-shadow: 0 1px 2px rgba(17, 24, 39, 0.08);
+  }
+  .nav-pill-cnt {
+    background: var(--err); color: #FFF; font-size: 10px; font-weight: 700;
+    padding: 0 5px; border-radius: 999px; line-height: 1.5;
+  }
+
+  .topbar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .topbar-chip {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--card);
+    color: var(--ink-mid); border-radius: 8px; min-height: 30px; padding: 0 9px;
+    font-size: var(--fs-xs); font-weight: 500; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .topbar-chip.is-ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); font-weight: 600; }
+  .topbar-chip.is-err { border-color: var(--err-line); background: var(--err-soft); color: var(--err); font-weight: 600; }
+  .topbar-chip.is-warn { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+
+  /* ==================== Unified Dual-End Capsule (Variant A / C) ==================== */
+  .env-anchor { position: relative; display: inline-flex; align-items: center; }
+  .env-capsule {
+    appearance: none; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 30px; padding: 0 10px; border-radius: 999px;
+    font-size: var(--fs-xs); font-weight: 600; white-space: nowrap;
+    border: 1px solid var(--line-strong); background: var(--card); color: var(--ink);
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out), transform 100ms var(--ease-out);
+  }
+  .env-capsule.st-prod { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
+  .env-capsule.st-split {
+    background: var(--err-soft); border-color: var(--err-line); color: var(--err);
+    box-shadow: 0 0 0 2px rgba(189, 49, 34, 0.12);
+  }
+  .env-capsule.st-switching { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand); }
+  .env-capsule.st-local { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
+  .env-capsule.st-readonly { cursor: default; }
+
+  .pulse-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: currentColor;
+  }
+  .st-split .pulse-dot { animation: pulseErr 1.4s ease-in-out infinite; }
+  @keyframes pulseErr {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.82); }
+  }
+
+  /* Popover (Variant A) */
+  .env-popover {
+    position: absolute; top: calc(100% + 7px); left: 0; z-index: 60;
+    width: 348px; max-width: calc(100vw - 40px);
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 12px;
+    box-shadow: var(--shadow-pop); padding: 12px;
+    display: flex; flex-direction: column; gap: 10px;
+    transform-origin: top left;
+    animation: popIn 150ms var(--ease-out);
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  /* ==================== Top Strip Banners (Variant A Rescue / Local Guard) ==================== */
+  .rescue-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; font-size: var(--fs-xs);
+    animation: fadeDown 160ms var(--ease-out);
+  }
+  @keyframes fadeDown {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .rescue-banner.is-err { background: #FCECE9; border-bottom: 1px solid var(--err-line); color: #8F1F14; }
+  .rescue-banner.is-brand { background: var(--brand-soft); border-bottom: 1px solid var(--brand-line); color: var(--brand-dark); }
+  .rescue-banner.is-ok { background: var(--ok-soft); border-bottom: 1px solid var(--ok-line); color: var(--ok); }
+  .rescue-banner.is-warn { background: var(--warn-soft); border-bottom: 1px solid var(--warn-line); color: var(--warn); }
+  .rescue-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .rescue-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .rescue-title { font-weight: 700; font-size: var(--fs-xs); }
+  .rescue-sub { font-size: 11px; opacity: 0.88; }
+
+  /* ==================== Buttons & Badges ==================== */
+  .btn {
+    appearance: none; border: 1px solid transparent; border-radius: 9px;
+    min-height: 34px; padding: 0 13px; font-size: var(--fs-xs); font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), opacity 130ms ease, transform 95ms var(--ease-out);
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--brand); color: #FFF; }
+  .btn-ok { background: var(--ok); color: #FFF; }
+  .btn-err-solid { background: var(--err); color: #FFF; }
+  .btn-soft { background: var(--brand-soft); color: var(--brand); border-color: var(--brand-line); }
+  .btn-ghost { background: var(--card); color: var(--ink); border-color: var(--line-strong); font-weight: 500; }
+  .btn-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); }
+  .btn-sm { min-height: 30px; padding: 0 10px; border-radius: 8px; }
+  .btn-full { width: 100%; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; white-space: nowrap; line-height: 1.35;
+  }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-err { background: var(--err-soft); color: var(--err); }
+  .b-brand { background: var(--brand-soft); color: var(--brand); }
+  .b-muted { background: var(--soft); color: var(--ink-mid); }
+
+  /* ==================== Main Two-Column Console Workspace ==================== */
+  .console-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 338px;
+    gap: 12px;
+    padding: 12px 14px 18px;
+    flex: 1;
+    align-items: start;
+  }
+  .col-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--line-strong); border-radius: 11px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 9px;
+    box-shadow: var(--shadow-sm);
+  }
+  .card.is-err-card { border-color: var(--err-line); background: #FFFAF9; }
+  .card.is-ok-card { border-color: var(--ok-line); background: #F9FDFB; }
+  .card.is-warn-card { border-color: var(--warn-line); background: #FFFDF8; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .card-title { font-size: var(--fs-md); font-weight: 700; margin: 0; color: var(--ink); }
+  .q-sub { font-size: var(--fs-xs); color: var(--ink-sub); line-height: 1.45; }
+
+  .kpi-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .kpi-tile {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .kpi-lbl { font-size: 11px; color: var(--ink-sub); }
+  .kpi-val { font-size: var(--fs-lg); font-weight: 700; color: var(--ink); }
+
+  .exc-item {
+    border: 1px solid var(--line-strong); border-radius: 9px; padding: 9px 10px;
+    background: var(--card); display: flex; flex-direction: column; gap: 5px;
+  }
+  .exc-item.sev-err { border-color: var(--err-line); background: var(--err-soft); }
+  .exc-item.sev-warn { border-color: var(--warn-line); background: var(--warn-soft); }
+  .exc-item.sev-brand { border-color: var(--brand-line); background: var(--brand-soft); }
+  .exc-title { font-size: var(--fs-xs); font-weight: 700; color: var(--ink); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .exc-desc { font-size: 11px; color: var(--ink-mid); line-height: 1.42; }
+
+  /* Dual Endpoint Comparison Rows */
+  .dual-box {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .dual-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    font-size: var(--fs-xs);
+  }
+  .dual-row + .dual-row { padding-top: 7px; border-top: 1px dashed var(--line-strong); }
+  .dual-k { color: var(--ink-sub); font-weight: 600; flex-shrink: 0; }
+  .dual-v { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; text-align: right; min-width: 0; }
+
+  /* Native Switch Control */
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--mist); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 10px;
+  }
+  .switch-btn {
+    appearance: none; border: none; padding: 2px; width: 38px; height: 22px; border-radius: 999px;
+    background: rgba(17, 24, 39, 0.22); cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center;
+    transition: background-color 160ms var(--ease-out);
+  }
+  .switch-btn[aria-checked="true"] { background: var(--ok); }
+  .switch-knob {
+    width: 18px; height: 18px; border-radius: 50%; background: #FFF;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+    transform: translateX(0); transition: transform 160ms var(--ease-out);
+  }
+  .switch-btn[aria-checked="true"] .switch-knob { transform: translateX(16px); }
+
+  /* 5-Step Pipeline Checklist */
+  .step-list { display: flex; flex-direction: column; gap: 6px; }
+  .step-row {
+    display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px;
+    border-radius: 8px; border: 1px solid var(--line); background: var(--card);
+    font-size: var(--fs-xs); transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out);
+  }
+  .step-row.done { background: var(--ok-soft); border-color: var(--ok-line); }
+  .step-row.running { background: var(--brand-soft); border-color: var(--brand-line); }
+  .step-ico {
+    width: 18px; height: 18px; border-radius: 50%; flex-shrink: 0; margin-top: 1px;
+    display: grid; place-items: center; font-size: 11px; font-weight: 700;
+    background: var(--soft); color: var(--ink-sub);
+  }
+  .step-row.done .step-ico { background: var(--ok); color: #FFF; }
+  .step-row.running .step-ico { background: var(--brand); color: #FFF; }
+  .step-main { flex: 1; min-width: 0; }
+  .step-name { font-weight: 600; color: var(--ink); }
+  .step-meta { font-size: 11px; color: var(--ink-sub); }
+  .step-time { font-size: 11px; color: var(--ink-sub); white-space: nowrap; }
+
+  /* Inline Auth Form & Persistent Field Error */
+  .auth-panel {
+    border: 1px solid var(--brand-line); background: var(--brand-soft); border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .fld { display: flex; flex-direction: column; gap: 4px; }
+  .fld label { font-size: var(--fs-xs); font-weight: 600; color: var(--ink-mid); }
+  .fld input {
+    width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--line-strong); background: var(--card); color: var(--ink); font-size: var(--fs-sm);
+  }
+  .fld input.has-err { border-color: var(--err); background: #FFF8F7; }
+  .field-err { font-size: var(--fs-xs); font-weight: 600; color: var(--err); }
+
+  /* ==================== Centered Wizard Modal (Variant C & Auth Modal) ==================== */
+  .modal-backdrop {
+    position: absolute; inset: 0; z-index: 50;
+    background: rgba(17, 24, 39, 0.46);
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+    animation: fadeIn 140ms var(--ease-out);
+  }
+  @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+  .modal-card {
+    width: min(620px, 100%); max-height: calc(100% - 20px); overflow-y: auto;
+    background: var(--card); border-radius: 14px; padding: 16px 18px;
+    box-shadow: var(--shadow-pop); display: flex; flex-direction: column; gap: 12px;
+    animation: modalPop 180ms var(--ease-out);
+  }
+  @keyframes modalPop {
+    from { opacity: 0; transform: scale(0.965); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .env-choice-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .env-choice-card {
+    appearance: none; text-align: left; cursor: pointer;
+    border: 1.5px solid var(--line-strong); border-radius: 11px; padding: 11px 12px;
+    background: var(--card); display: flex; flex-direction: column; gap: 5px;
+    transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  }
+  .env-choice-card.is-selected-prod { border-color: var(--ok); background: var(--ok-soft); }
+  .env-choice-card.is-selected-local { border-color: #C27814; background: var(--warn-soft); }
+  .env-choice-title { font-size: var(--fs-sm); font-weight: 700; color: var(--ink); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+  .toast-bar {
+    position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 90;
+    background: #1D2B4A; color: #FFF; padding: 8px 14px; border-radius: 999px;
+    font-size: var(--fs-xs); font-weight: 600; box-shadow: var(--shadow-pop);
+    opacity: 0; pointer-events: none; transition: opacity 160ms var(--ease-out);
+  }
+  .toast-bar.show { opacity: 1; }
+
+  /* ==================== Responsive Mobile / Tablet Adaptation ==================== */
+  @media (max-width: 1080px) {
+    .review-layout { grid-template-columns: 1fr; padding: 10px; gap: 10px; }
+    .review-rail { position: static; order: -1; }
+    .variant-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .screen-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  }
+  @media (max-width: 760px) {
+    .console-body { grid-template-columns: 1fr; padding: 10px; }
+    .kpi-row { grid-template-columns: 1fr; }
+    .env-choice-grid { grid-template-columns: 1fr; }
+    .seg-nav { display: none; }
+    .variant-list { grid-template-columns: 1fr; }
+    .app-topbar { padding: 8px 10px; flex-wrap: wrap; }
+  }
+  @media (max-width: 460px) {
+    .review-layout { padding: 6px; }
+    .canvas-frame { border-radius: 10px; min-height: 540px; }
+    .rescue-banner { padding: 8px 10px; }
+    .env-popover { width: calc(100vw - 28px); left: -8px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="review-layout">
+  <!-- Main Interactive Admin Console Proposal Stage -->
+  <section class="canvas-frame" id="consoleStage" aria-label="运营总控台一键切回正式云端交互原型"></section>
+
+  <!-- Right Review Switcher & Screen Directory -->
+  <aside class="review-rail" aria-label="设计提案与状态切换栏">
+    <div class="rail-head">
+      <div class="rail-kicker">
+        <span>UX-DRAFT · 提案比选</span>
+        <span class="badge b-brand">3 方案 × 5 状态</span>
+      </div>
+      <h1 class="rail-title">一键切回正式云端 &amp; 防劫持</h1>
+      <p class="rail-sub">沿「布局结构 / 信息密度 / 引导方式」提供 3 套实质不同方案，所有按钮均可实点流转。</p>
+    </div>
+
+    <div>
+      <div class="rail-sec-lbl"><span>切换设计方案</span><span class="tabular" id="curVariantTag">方案 A</span></div>
+      <div class="variant-list" id="variantList" role="tablist" aria-label="设计方案切换"></div>
+    </div>
+
+    <div>
+      <div class="rail-sec-lbl"><span>页面速览跳页目录（5 态闭环）</span></div>
+      <div class="screen-list" id="screenList"></div>
+    </div>
+
+    <div class="sim-toggle-box">
+      <div class="rail-sec-lbl" style="margin-bottom:0"><span>模拟运行条件</span></div>
+      <div>
+        <div style="font-size:11px;color:var(--ink-sub);margin-bottom:4px">当前打开的网页来源</div>
+        <div class="origin-seg" id="originSeg" role="group" aria-label="模拟网页来源">
+          <button type="button" data-origin="https" class="active">线上 HTTPS 总控台</button>
+          <button type="button" data-origin="local">本机 :3880 总控台</button>
+        </div>
+      </div>
+      <label class="chk-row">
+        <span>模拟「30 天设备凭证已过期」</span>
+        <input type="checkbox" id="chkExpiredToken" />
+      </label>
+    </div>
+
+    <div class="tradeoff-mini" id="tradeoffBox"></div>
+  </aside>
+</div>
+
+<div class="toast-bar" id="toastBar" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  const VARIANTS = [
+    {
+      id: "a",
+      name: "方案 A · 顶栏合一胶囊 + 脑裂横幅",
+      tag: "推荐",
+      desc: "平时仅占顶栏 1 枚紧凑胶囊；一旦脑裂立即在顶栏下弹出单行红条 + 一键切回。",
+      pros: "日常 0 额外纵向占用；线上 HTTPS 与本机 :3880 统一可见；发生 :50080 劫持时 1 次点击直救并原地显示 5 步微进度。",
+      cons: "正常态下双端网关 URL、防劫持锁和 30 天设备剩余天数收在胶囊点击浮层内，需点 1 次展开查看。",
+    },
+    {
+      id: "b",
+      name: "方案 B · 右栏首卡常驻双端控制台",
+      tag: "全摊开",
+      desc: "顶栏只留只读徽章，把双端状态、防劫持锁与切换按钮常驻置顶在右侧电脑助手栏。",
+      pros: "网页库 vs 电脑助手库上下对照最直观，30 天授权与防劫持开关零隐藏层级，适合首波真单盯跑期。",
+      cons: "常驻占用右侧栏约 130px 纵向高度，挤压下方发件待确认卡首屏数量；切去「设置/产品」页时不如顶栏醒目。",
+    },
+    {
+      id: "c",
+      name: "方案 C · 顶栏入口 + 居中切换向导弹窗",
+      tag: "强防呆",
+      desc: "点顶栏状态胶囊弹出居中双环境对比向导，列出 5 项切换影响清单后确认执行。",
+      pros: "防误切仪式感最强，切换前透明预告清理哪几张报错卡、是否开启抖店禁写，并在弹窗内逐条打勾验收。",
+      cons: "每次来回切换需「点入口 → 点确认」2 步操作，高频联调场景下略重。",
+    },
+  ];
+
+  const SCREENS = [
+    { id: "split", label: "1. 脑裂失联态（今日 :50080 现场）", dot: "dot-err" },
+    { id: "switching", label: "2. 一键切回中（5 步原子流水线）", dot: "dot-brand" },
+    { id: "healthy", label: "3. 正式值守全绿态（已防劫持）", dot: "dot-ok" },
+    { id: "auth", label: "4. 凭证过期 / 首次补口令态", dot: "dot-warn" },
+    { id: "local", label: "5. 本机演练态（抖店禁写保护）", dot: "dot-warn" },
+  ];
+
+  const PIPELINE_STEPS = [
+    { title: "复用 30 天设备凭证免密换取正式 JWT", detail: "匹配 prodProfile · 设备 dev_8759eed9****（剩余 29 天）", ms: "180ms" },
+    { title: "写回正式网关并开启「生产防劫持锁」", detail: "cloud1-d8g0zdtwsc86f0ed8 · 拒绝本地测试页静默改写", ms: "110ms" },
+    { title: "自动清扫 :50080 残留报错与对账停跑锁", detail: "清除 2 张 fetch failed 异常卡，重置今日 reconcile 失败计数", ms: "40ms" },
+    { title: "上报正式云端心跳，解除 142 分钟失联红灯", detail: "admin.workstationHeartbeat → 云端健康恢复 green", ms: "310ms" },
+    { title: "执行 L1–L3 轻量寄件自检", detail: "抖店登录有效 · TZ-TEST-01 与织女 ZJ26101 地址 1:1 匹配", ms: "890ms" },
+  ];
+
+  const state = {
+    v: "a",
+    s: "split",
+    origin: "https",
+    expiredToken: false,
+    prodLock: true,
+    popoverOpen: false,
+    wizardOpen: false,
+    wizardTarget: "prod",
+    stepIdx: 2,
+    autoPlaying: false,
+    passcode: "",
+    passcodeErr: "",
+    grant30d: true,
+    bannerJustRecovered: false,
+  };
+
+  let stepTimer = null;
+  let toastTimer = null;
+
+  function parseInitialUrl() {
+    const q = new URLSearchParams(location.search);
+    const v = q.get("v");
+    const s = q.get("s");
+    if (VARIANTS.some((x) => x.id === v)) state.v = v;
+    if (SCREENS.some((x) => x.id === s)) state.s = s;
+    if (state.v === "c" && (state.s === "switching" || state.s === "auth")) state.wizardOpen = true;
+  }
+
+  function syncUrl() {
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set("v", state.v);
+      url.searchParams.set("s", state.s);
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    } catch {}
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById("toastBar");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  function clearStepTimer() {
+    if (stepTimer) {
+      clearTimeout(stepTimer);
+      stepTimer = null;
+    }
+    state.autoPlaying = false;
+  }
+
+  function startSwitchToProdFlow() {
+    state.popoverOpen = false;
+    state.passcodeErr = "";
+    if (state.expiredToken) {
+      state.s = "auth";
+      if (state.v === "c") state.wizardOpen = true;
+      syncUrl();
+      render();
+      showToast("30 天设备凭证已过期，请补充一次运营口令");
+      return;
+    }
+    runFiveStepPipeline();
+  }
+
+  function runFiveStepPipeline() {
+    clearStepTimer();
+    state.s = "switching";
+    state.stepIdx = 0;
+    state.autoPlaying = true;
+    state.prodLock = true;
+    state.wizardTarget = "prod";
+    if (state.v === "c") state.wizardOpen = true;
+    syncUrl();
+    render();
+    advanceStep();
+  }
+
+  function advanceStep() {
+    if (!state.autoPlaying || state.s !== "switching") return;
+    stepTimer = setTimeout(() => {
+      if (state.stepIdx < PIPELINE_STEPS.length - 1) {
+        state.stepIdx += 1;
+        render();
+        advanceStep();
+      } else {
+        state.autoPlaying = false;
+        state.s = "healthy";
+        state.bannerJustRecovered = true;
+        state.wizardOpen = false;
+        syncUrl();
+        render();
+        showToast("已切回正式云端 · 5 项恢复与自检全部通过");
+      }
+    }, 520);
+  }
+
+  function switchToLocalFlow() {
+    clearStepTimer();
+    state.popoverOpen = false;
+    state.wizardOpen = false;
+    state.bannerJustRecovered = false;
+    state.s = "local";
+    syncUrl();
+    render();
+    showToast("已切至本机测试演练 · 真实抖店写操作已物理锁定拦截");
+  }
+
+  function setScreen(nextS) {
+    clearStepTimer();
+    state.s = nextS;
+    state.popoverOpen = false;
+    state.passcodeErr = "";
+    state.bannerJustRecovered = false;
+    if (nextS === "switching") state.stepIdx = 2;
+    if (state.v === "c") {
+      state.wizardOpen = nextS === "switching" || nextS === "auth";
+      state.wizardTarget = nextS === "local" ? "local" : "prod";
+    } else {
+      state.wizardOpen = false;
+    }
+    syncUrl();
+    render();
+  }
+
+  function setVariant(nextV) {
+    state.v = nextV;
+    state.popoverOpen = false;
+    state.wizardOpen = nextV === "c" && (state.s === "switching" || state.s === "auth");
+    syncUrl();
+    render();
+  }
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function getDualMeta() {
+    const webIsLocal = state.s === "local";
+    const wsIsSplit = state.s === "split";
+    const wsIsLocal = state.s === "local";
+    const isSwitching = state.s === "switching";
+    const isAuth = state.s === "auth";
+
+    const webLabel = webIsLocal ? "本机测试库 (:3880)" : "线上正式库 (cloud1-d8g0...)";
+    const webBadge = webIsLocal ? ["b-warn", "本机测试"] : ["b-ok", "线上正式"];
+
+    let wsLabel = "线上正式库 (cloud1-d8g0...)";
+    let wsBadge = ["b-ok", "同步在线"];
+    if (wsIsSplit) {
+      wsLabel = "已关闭的测试口 (127.0.0.1:50080)";
+      wsBadge = ["b-err", "失联 142 分"];
+    } else if (wsIsLocal) {
+      wsLabel = "本机测试库 (127.0.0.1:3880)";
+      wsBadge = ["b-warn", "抖店禁写"];
+    } else if (isSwitching) {
+      wsLabel = "正在写回正式网关并自检…";
+      wsBadge = ["b-brand", `第 ${state.stepIdx + 1}/5 步`];
+    } else if (isAuth) {
+      wsLabel = "待补运营口令签发正式凭证";
+      wsBadge = ["b-warn", "待鉴权"];
+    }
+    return { webLabel, webBadge, wsLabel, wsBadge };
+  }
+
+  function renderIcon(name) {
+    if (name === "lock") {
+      return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+    }
+    if (name === "alert") {
+      return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+    }
+    if (name === "chev") {
+      return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+    }
+    if (name === "shield") {
+      return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>';
+    }
+    return "";
+  }
+
+  function renderTopbarEnvControl() {
+    const s = state.s;
+    let cls = "st-prod";
+    let label = `线上正式 · 助手同步${state.prodLock ? " · 已锁" : ""}`;
+    if (s === "split") {
+      cls = "st-split";
+      label = "脑裂异常 · 助手掉在 :50080";
+    } else if (s === "switching") {
+      cls = "st-switching";
+      label = `正在切回正式云端 (${state.stepIdx + 1}/5)…`;
+    } else if (s === "auth") {
+      cls = "st-local";
+      label = "正式云端 · 待补口令鉴权";
+    } else if (s === "local") {
+      cls = "st-local";
+      label = "本机演练 · 抖店禁写";
+    }
+
+    if (state.v === "b") {
+      return `<span class="env-capsule ${cls} st-readonly" title="方案 B：切换控件位于右侧电脑助手首卡"><span class="pulse-dot"></span><span>${esc(label)}</span></span>`;
+    }
+
+    if (state.v === "c") {
+      return `<button type="button" class="env-capsule ${cls}" id="btnOpenWizard" aria-haspopup="dialog">
+        <span class="pulse-dot"></span>
+        <span>${esc(label)}</span>
+        ${state.prodLock && s === "healthy" ? renderIcon("lock") : ""}
+        ${renderIcon("chev")}
+      </button>`;
+    }
+
+    // Variant A: Capsule + Popover
+    return `<div class="env-anchor">
+      <button type="button" class="env-capsule ${cls}" id="btnTogglePopover" aria-expanded="${state.popoverOpen}">
+        <span class="pulse-dot"></span>
+        <span>${esc(label)}</span>
+        ${state.prodLock && s === "healthy" ? renderIcon("lock") : ""}
+        ${renderIcon("chev")}
+      </button>
+      ${state.popoverOpen ? renderVariantAPopover() : ""}
+    </div>`;
+  }
+
+  function renderVariantAPopover() {
+    const dual = getDualMeta();
+    const isProdOk = state.s === "healthy";
+    return `<div class="env-popover" role="dialog" aria-label="双端环境连接控制浮层">
+      <div class="card-head">
+        <strong style="font-size:13px">双端环境连接状态</strong>
+        <span class="badge ${state.origin === "https" ? "b-brand" : "b-muted"}">${state.origin === "https" ? "线上 HTTPS 域名" : "本机 :3880 入口"}</span>
+      </div>
+      <div class="dual-box">
+        <div class="dual-row">
+          <span class="dual-k">网页总控台</span>
+          <div class="dual-v"><span class="badge ${dual.webBadge[0]}">${dual.webBadge[1]}</span><span class="mono">${esc(dual.webLabel)}</span></div>
+        </div>
+        <div class="dual-row">
+          <span class="dual-k">本机电脑助手</span>
+          <div class="dual-v"><span class="badge ${dual.wsBadge[0]}">${dual.wsBadge[1]}</span><span class="mono">${esc(dual.wsLabel)}</span></div>
+        </div>
+      </div>
+      <div class="switch-row">
+        <div>
+          <div style="font-size:12px;font-weight:700">生产防劫持锁</div>
+          <div style="font-size:11px;color:var(--ink-sub)">锁定后，本地测试页打开不再静默改写助手网关</div>
+        </div>
+        <button type="button" class="switch-btn" role="switch" aria-checked="${state.prodLock}" data-toggle-prod-lock aria-label="生产防劫持锁"><span class="switch-knob"></span></button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        ${!isProdOk
+          ? `<button type="button" class="btn btn-ok btn-full" data-act="switch-prod">一键切回正式云端（免重输口令）</button>`
+          : `<button type="button" class="btn btn-warn btn-full" data-act="switch-local">切至本机测试演练（保留正式 30 天凭证）</button>`}
+        <button type="button" class="btn btn-ghost btn-sm btn-full" data-act="close-popover">收起面板</button>
+      </div>
+    </div>`;
+  }
+
+  function renderTopBanner() {
+    if (state.v !== "a") {
+      // Variant B & C still show subtle local safety bar when in local mode
+      if (state.s === "local") {
+        return `<div class="rescue-banner is-warn">
+          <div class="rescue-left">${renderIcon("shield")}<div class="rescue-text"><span class="rescue-title">当前处于本机测试演练（127.0.0.1:3880）</span><span class="rescue-sub">真实抖店发件、改库存、撤件已物理拦截 · 正式云端 30 天凭证独立保留未覆盖</span></div></div>
+          <button type="button" class="btn btn-ok btn-sm" data-act="${state.v === "c" ? "open-wizard-prod" : "switch-prod"}">一键切回正式云端</button>
+        </div>`;
+      }
+      return "";
+    }
+
+    if (state.s === "split") {
+      return `<div class="rescue-banner is-err" role="alert">
+        <div class="rescue-left">
+          ${renderIcon("alert")}
+          <div class="rescue-text">
+            <span class="rescue-title">电脑助手当前连在已关闭的测试端口（127.0.0.1:50080），正式店新单已暂停入库（失联 142 分钟）</span>
+            <span class="rescue-sub">检测到本机持有未过期 30 天正式凭证 dev_8759eed9**** · 点击右侧按钮将自动切回、清 2 条报错卡并重置今日对账停跑锁</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-err-solid btn-sm" data-act="switch-prod">一键切回正式云端</button>
+      </div>`;
+    }
+
+    if (state.s === "switching") {
+      const cur = PIPELINE_STEPS[state.stepIdx] || PIPELINE_STEPS[0];
+      return `<div class="rescue-banner is-brand">
+        <div class="rescue-left">
+          <div class="rescue-text">
+            <span class="rescue-title">正在切回正式云端（第 ${state.stepIdx + 1}/5 步）：${esc(cur.title)}</span>
+            <span class="rescue-sub">${esc(cur.detail)}</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn btn-soft btn-sm" data-act="toggle-play">${state.autoPlaying ? "暂停查看" : "继续推进"}</button>
+          <button type="button" class="btn btn-primary btn-sm" data-act="finish-switch">立即完成</button>
+        </div>
+      </div>`;
+    }
+
+    if (state.s === "local") {
+      return `<div class="rescue-banner is-warn">
+        <div class="rescue-left">
+          ${renderIcon("shield")}
+          <div class="rescue-text">
+            <span class="rescue-title">当前为本机测试演练 · 真实抖店写操作已物理锁定拦截</span>
+            <span class="rescue-sub">正式云端 30 天凭证独立存放在 prodProfile，不会因本地测试被覆盖，随时可一键切回</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ok btn-sm" data-act="switch-prod">一键切回正式云端</button>
+      </div>`;
+    }
+
+    if (state.s === "healthy" && state.bannerJustRecovered) {
+      return `<div class="rescue-banner is-ok">
+        <div class="rescue-left">
+          <div class="rescue-text">
+            <span class="rescue-title">已恢复线上正式云端值守（cloud1-d8g0zdtwsc86f0ed8）· 生产防劫持锁已开启</span>
+            <span class="rescue-sub">已自动清扫 2 张 fetch failed 报错卡、解除今日对账停跑锁并完成 L1–L3 自检（TZ-TEST-01 / ZJ26101 就绪）</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-act="dismiss-ok-banner">知道了</button>
+      </div>`;
+    }
+    return "";
+  }
+
+  function renderPipelineCard() {
+    return `<div class="card">
+      <div class="card-head">
+        <h2 class="card-title">切回正式云端 · 5 步原子恢复流水线</h2>
+        <span class="badge b-brand tabular">进度 ${state.stepIdx + 1} / 5</span>
+      </div>
+      <div class="step-list">
+        ${PIPELINE_STEPS.map((st, idx) => {
+          const stCls = idx < state.stepIdx ? "done" : idx === state.stepIdx ? "running" : "";
+          const mark = idx < state.stepIdx ? "✓" : String(idx + 1);
+          return `<div class="step-row ${stCls}">
+            <span class="step-ico tabular">${mark}</span>
+            <div class="step-main">
+              <div class="step-name">${esc(st.title)}</div>
+              <div class="step-meta">${esc(st.detail)}</div>
+            </div>
+            <span class="step-time tabular">${idx <= state.stepIdx ? st.ms : "待执行"}</span>
+          </div>`;
+        }).join("")}
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-ghost btn-sm" data-act="toggle-play">${state.autoPlaying ? "暂停观察单步" : "自动播完剩余步骤"}</button>
+        <button type="button" class="btn btn-primary btn-sm" data-act="finish-switch">跳至完成全绿态 →</button>
+      </div>
+    </div>`;
+  }
+
+  function renderAuthCard(inModal = false) {
+    return `<div class="${inModal ? "" : "card"}">
+      <div class="auth-panel">
+        <div class="card-head">
+          <strong style="font-size:14px;color:var(--brand-dark)">补充运营口令以切回线上正式云端</strong>
+          <span class="badge b-warn">${state.origin === "https" ? "HTTPS 首次配对 / 凭证过期" : "30 天凭证已过期"}</span>
+        </div>
+        <div class="q-sub">
+          目标正式网关：<span class="mono">https://cloud1-d8g0zdtwsc86f0ed8-1557746601.ap-shanghai.app.tcloudbase.com/wxtz-api</span>
+        </div>
+        <div class="fld">
+          <label for="inpProdPasscode">正式环境运营口令（Passcode，至少 8 位）</label>
+          <input id="inpProdPasscode" type="password" value="${esc(state.passcode)}" placeholder="输入任意 8 位以上字符体验切回流程" class="${state.passcodeErr ? "has-err" : ""}" />
+          ${state.passcodeErr ? `<div class="field-err" role="alert">${esc(state.passcodeErr)}</div>` : ""}
+        </div>
+        <label class="chk-row" style="justify-content:flex-start;gap:8px">
+          <input type="checkbox" id="chkGrant30d" ${state.grant30d ? "checked" : ""} />
+          <span>同时签发 <strong>30 天免密设备凭证</strong> 并写入电脑助手独立 prodProfile（以后切回 1 键直达）</span>
+        </label>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-ghost btn-sm" data-act="cancel-auth">返回当前态</button>
+          <button type="button" class="btn btn-ok btn-sm" data-act="submit-auth">验证口令并一键切回正式云端</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderVariantBRailCard() {
+    const dual = getDualMeta();
+    const isSplit = state.s === "split";
+    const isLocal = state.s === "local";
+    const isHealthy = state.s === "healthy";
+    const cardCls = isSplit ? "card is-err-card" : isLocal ? "card is-warn-card" : "card is-ok-card";
+
+    return `<div class="${cardCls}">
+      <div class="card-head">
+        <strong style="font-size:13px">双端连接控制台（方案 B 置顶首卡）</strong>
+        <span class="badge ${isSplit ? "b-err" : isLocal ? "b-warn" : "b-ok"}">${isSplit ? "双端脑裂" : isLocal ? "本机演练" : "正式同步"}</span>
+      </div>
+      <div class="dual-box">
+        <div class="dual-row">
+          <span class="dual-k">网页后台</span>
+          <div class="dual-v"><span class="badge ${dual.webBadge[0]}">${dual.webBadge[1]}</span><span class="mono">${esc(dual.webLabel)}</span></div>
+        </div>
+        <div class="dual-row">
+          <span class="dual-k">电脑助手</span>
+          <div class="dual-v"><span class="badge ${dual.wsBadge[0]}">${dual.wsBadge[1]}</span><span class="mono">${esc(dual.wsLabel)}</span></div>
+        </div>
+      </div>
+      <div class="switch-row">
+        <div>
+          <div style="font-size:12px;font-weight:700">生产防劫持锁</div>
+          <div style="font-size:11px;color:var(--ink-sub)">开启后禁止本地测试页静默切走助手</div>
+        </div>
+        <button type="button" class="switch-btn" role="switch" aria-checked="${state.prodLock}" data-toggle-prod-lock aria-label="生产防劫持锁"><span class="switch-knob"></span></button>
+      </div>
+      ${isSplit
+        ? `<button type="button" class="btn btn-err-solid btn-full" data-act="switch-prod">一键切回正式云端并清残留报错</button>`
+        : isLocal
+          ? `<button type="button" class="btn btn-ok btn-full" data-act="switch-prod">一键切回正式云端（免重输口令）</button>`
+          : isHealthy
+            ? `<div style="display:flex;gap:6px">
+                <button type="button" class="btn btn-soft btn-sm" style="flex:1" data-act="run-selfcheck-toast">复跑 L1–L3 自检</button>
+                <button type="button" class="btn btn-warn btn-sm" style="flex:1" data-act="switch-local">切本机演练</button>
+              </div>`
+            : `<div class="q-sub">请在左侧完成当前切回步骤。</div>`}
+    </div>`;
+  }
+
+  function renderVariantCWizardModal() {
+    const isProdTarget = state.wizardTarget !== "local";
+    return `<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="双环境切换向导弹窗">
+      <div class="modal-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">环境切换向导（方案 C · 强防呆门禁）</h2>
+            <div class="q-sub">明确核对网页总控台与本机电脑助手（:3881）的目标数据库与写操作权限</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-act="close-wizard">关闭</button>
+        </div>
+
+        ${state.s === "switching"
+          ? renderPipelineCard()
+          : state.s === "auth"
+            ? renderAuthCard(true)
+            : `
+              <div class="env-choice-grid">
+                <button type="button" class="env-choice-card ${isProdTarget ? "is-selected-prod" : ""}" data-wizard-target="prod">
+                  <div class="env-choice-title"><span>线上正式生产库</span><span class="badge b-ok">允许真单发货</span></div>
+                  <div class="q-sub">环境 <span class="mono">cloud1-d8g0zdtwsc86f0ed8</span></div>
+                  <div class="q-sub">自动恢复心跳、挂载 5 个定时任务，启用生产防劫持锁（设备 dev_8759eed9**** 有效）。</div>
+                </button>
+                <button type="button" class="env-choice-card ${!isProdTarget ? "is-selected-local" : ""}" data-wizard-target="local">
+                  <div class="env-choice-title"><span>本机测试演练库</span><span class="badge b-warn">物理禁写抖店</span></div>
+                  <div class="q-sub">环境 <span class="mono">127.0.0.1:3880</span></div>
+                  <div class="q-sub">写入防火墙硬拦截全部真实抖店操作，正式 30 天设备凭证独立保留不被覆盖。</div>
+                </button>
+              </div>
+
+              <div class="dual-box">
+                <div style="font-size:12px;font-weight:700;color:var(--ink)">${isProdTarget ? "本次切回正式云端将自动执行以下 5 项动作：" : "本次切至本机演练将执行以下保护动作："}</div>
+                ${isProdTarget
+                  ? `<div class="q-sub">1. 复用本地独立 prodProfile 30 天设备凭证免密换取正式 JWT<br/>2. 绑定正式网关并开启「生产防劫持锁」，屏蔽本地测试页静默改写<br/>3. 自动清扫 :50080 遗留的 2 张 fetch failed 报错卡与今日对账停跑锁<br/>4. 立即发送正式库心跳，解除 142 分钟失联红灯<br/>5. 自动执行 L1–L3 轻量寄件自检（核验 TZ-TEST-01 与 ZJ26101）</div>`
+                  : `<div class="q-sub">1. 将网页与本机助手切至 localProfile（127.0.0.1:3880）<br/>2. 启用 LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB 物理禁写护栏<br/>3. 保留 prodProfile 30 天续期凭证，后续可一键免密切回</div>`}
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn btn-ghost btn-sm" data-act="close-wizard">取消</button>
+                ${isProdTarget
+                  ? `<button type="button" class="btn btn-ok btn-sm" data-act="switch-prod">确认并执行 5 步切回正式云端</button>`
+                  : `<button type="button" class="btn btn-warn btn-sm" data-act="switch-local">确认切至本机测试演练</button>`}
+              </div>
+            `}
+      </div>
+    </div>`;
+  }
+
+  function renderConsoleStage() {
+    const stage = document.getElementById("consoleStage");
+    const isSplit = state.s === "split";
+    const isLocal = state.s === "local";
+    const isHealthy = state.s === "healthy";
+    const openExcCnt = isSplit ? 4 : 1;
+
+    const statusChipCls = isSplit ? "is-err" : isLocal ? "is-warn" : "is-ok";
+    const statusChipTxt = isSplit ? "助手失联 142 分" : isLocal ? "演练保护中" : "运行正常";
+
+    const topbarCls = `app-topbar${isLocal ? " is-local" : ""}${isSplit ? " is-split" : ""}`;
+
+    const leftMainHtml = `
+      ${state.s === "switching" && state.v !== "c" ? renderPipelineCard() : ""}
+      ${state.s === "auth" && state.v !== "c" ? renderAuthCard(false) : ""}
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">今日待处理与线上正式状态总览</h2>
+            <div class="q-sub">${isLocal ? "当前为本机演练库（假数据沙盒），与真实店铺完全隔离" : "正式库 cloud1-d8g0zdtwsc86f0ed8 · 已上线 1 款正式测试 SKU 与 1 名正式池织女"}</div>
+          </div>
+          <span class="badge ${isSplit ? "b-err" : isLocal ? "b-warn" : "b-ok"}">${isSplit ? "云端心跳红灯" : isLocal ? "沙盒演练" : "正式库全绿"}</span>
+        </div>
+        <div class="kpi-row tabular">
+          <div class="kpi-tile">
+            <span class="kpi-lbl">云端工作站心跳</span>
+            <span class="kpi-val" style="color:${isSplit ? "var(--err)" : isLocal ? "var(--warn)" : "var(--ok)"}">${isSplit ? "失联 142 分" : isLocal ? "已挂起演练" : "刚刚在线"}</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-lbl">正式库激活款 / 织女</span>
+            <span class="kpi-val">${isLocal ? "演练 4 款 / 3 人" : "1 款 / 1 人"}</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-lbl">当前发件档位</span>
+            <span class="kpi-val" style="font-size:14px;padding-top:2px">确认后发 (confirm_once)</span>
+          </div>
+        </div>
+        <div class="dual-box">
+          <div class="dual-row">
+            <span class="dual-k">激活款式</span>
+            <div class="dual-v"><strong>${isLocal ? "TZ-SASA-01（本地模拟）" : "TZ-TEST-01 · 全链路实测款"}</strong><span class="q-sub">${isLocal ? "仅用于仿真抖店测试" : "抖店商品 3858465159429357869"}</span></div>
+          </div>
+          <div class="dual-row">
+            <span class="dual-k">正式池织女</span>
+            <div class="dual-v"><strong>${isLocal ? "WV-JZH-001（本地测试）" : "ZJ26101 · 接单已开"}</strong><span class="q-sub">${isLocal ? "本地测试地址（未同步真店）" : "抖店 D1 地址已同步 · 剩余 19 枚袋码"}</span></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const rightRailHtml = `
+      ${state.v === "b" ? renderVariantBRailCard() : ""}
+      <div class="card">
+        <div class="card-head">
+          <strong style="font-size:13px">本机电脑助手（:3881）</strong>
+          <span class="badge ${isSplit ? "b-err" : isLocal ? "b-warn" : "b-ok"}">${isSplit ? "卡在死端口 :50080" : isLocal ? "本机禁写模式" : "自动巡航在线"}</span>
+        </div>
+        <div class="q-sub">
+          ego-browser 抖店登录态有效 · Frontier 实时推送已连接（wsReadyState: 1）· 自动巡航每 20 分钟
+        </div>
+        ${isSplit ? `
+          <div class="exc-item sev-err">
+            <div class="exc-title"><span>每日对账连续失败 3 次，当日已停跑</span><span class="badge b-err">高危</span></div>
+            <div class="exc-desc">原因：工作站指向已关闭的测试口 127.0.0.1:50080（fetch failed）。切回正式云端时将自动重置当日停跑锁。</div>
+          </div>
+          <div class="exc-item sev-warn">
+            <div class="exc-title"><span>旁路抓单与实时拦退受阻（×2）</span><span class="badge b-warn">测试残留</span></div>
+            <div class="exc-desc">16:38 / 16:18 抓单报 fetch failed。切回正式云端时将自动清扫。</div>
+          </div>
+        ` : `
+          <div class="exc-item ${isLocal ? "sev-warn" : "sev-brand"}">
+            <div class="exc-title"><span>${isLocal ? "抖店写入防火墙已生效" : "L1–L3 轻量寄件自检全绿"}</span><span class="badge ${isLocal ? "b-warn" : "b-ok"}">${isLocal ? "禁写真店" : "通过"}</span></div>
+            <div class="exc-desc">${isLocal ? "所有真实抖店发件、改库存、撤件请求均会被本地防火墙硬拦截，可放心演练。" : "正式库连接有效 · 抖店无滑块拦截 · 地址簿 11/500 · 织女 ZJ26101 地址 1:1 匹配。"}</div>
+          </div>
+        `}
+        <div class="exc-item">
+          <div class="exc-title"><span>15:30 定时发件档位说明</span><span class="badge b-muted">confirm_once</span></div>
+          <div class="exc-desc">首波真单盯跑期间保持「确认后发」，织女封袋后待你点「确认发出」再向抖店取号。</div>
+        </div>
+      </div>
+    `;
+
+    stage.innerHTML = `
+      <header class="${topbarCls}">
+        <div class="topbar-brand-group">
+          <span class="brand-title">无限天真</span>
+          <span class="ver-tag tabular">v1.0.4</span>
+          ${renderTopbarEnvControl()}
+        </div>
+        <nav class="seg-nav" aria-label="主导航">
+          <button type="button" class="seg-nav-btn active"><span>待处理</span><span class="nav-pill-cnt tabular">${openExcCnt}</span></button>
+          <button type="button" class="seg-nav-btn"><span>产品管理</span></button>
+          <button type="button" class="seg-nav-btn"><span>设置</span></button>
+        </nav>
+        <div class="topbar-actions">
+          <button type="button" class="topbar-chip ${statusChipCls}" id="btnTopStatus">${esc(statusChipTxt)}</button>
+          <button type="button" class="topbar-chip" id="btnTopAccount">账号</button>
+        </div>
+      </header>
+      ${renderTopBanner()}
+      <div class="console-body">
+        <div class="col-stack">${leftMainHtml}</div>
+        <div class="col-stack">${rightRailHtml}</div>
+      </div>
+      ${state.v === "c" && state.wizardOpen ? renderVariantCWizardModal() : ""}
+    `;
+  }
+
+  function renderReviewRail() {
+    const vList = document.getElementById("variantList");
+    const sList = document.getElementById("screenList");
+    const curV = VARIANTS.find((x) => x.id === state.v) || VARIANTS[0];
+
+    document.getElementById("curVariantTag").textContent = `方案 ${curV.id.toUpperCase()}`;
+
+    vList.innerHTML = VARIANTS.map((v) => `
+      <button type="button" role="tab" aria-selected="${v.id === state.v}" class="variant-btn ${v.id === state.v ? "active" : ""}" data-variant="${v.id}">
+        <div class="variant-top"><span>${esc(v.name)}</span><span class="badge ${v.id === "a" ? "b-ok" : "b-muted"}">${esc(v.tag)}</span></div>
+        <div class="variant-desc">${esc(v.desc)}</div>
+      </button>
+    `).join("");
+
+    sList.innerHTML = SCREENS.map((sc) => `
+      <button type="button" class="screen-btn ${sc.id === state.s ? "active" : ""}" data-screen="${sc.id}">
+        <span>${esc(sc.label)}</span>
+        <span class="dot ${sc.dot}" aria-hidden="true"></span>
+      </button>
+    `).join("");
+
+    document.getElementById("chkExpiredToken").checked = state.expiredToken;
+    for (const b of document.querySelectorAll("#originSeg button")) {
+      b.classList.toggle("active", b.getAttribute("data-origin") === state.origin);
+    }
+
+    document.getElementById("tradeoffBox").innerHTML = `
+      <strong>${esc(curV.name)} · 决策取舍</strong>
+      <div><b>亮点：</b>${esc(curV.pros)}</div>
+      <div style="margin-top:4px"><b>代价：</b>${esc(curV.cons)}</div>
+    `;
+  }
+
+  function render() {
+    renderReviewRail();
+    renderConsoleStage();
+  }
+
+  // Event delegation
+  document.addEventListener("click", (e) => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+
+    const vBtn = t.closest("[data-variant]");
+    if (vBtn) return setVariant(vBtn.getAttribute("data-variant"));
+
+    const sBtn = t.closest("[data-screen]");
+    if (sBtn) return setScreen(sBtn.getAttribute("data-screen"));
+
+    const oBtn = t.closest("[data-origin]");
+    if (oBtn) {
+      state.origin = oBtn.getAttribute("data-origin");
+      render();
+      showToast(state.origin === "https" ? "已切换模拟：线上 HTTPS 总控台（全端均可见防脑裂入口）" : "已切换模拟：本机 :3880 总控台");
+      return;
+    }
+
+    if (t.closest("#btnTogglePopover")) {
+      state.popoverOpen = !state.popoverOpen;
+      render();
+      return;
+    }
+
+    if (t.closest("#btnOpenWizard")) {
+      state.wizardTarget = state.s === "healthy" ? "local" : "prod";
+      state.wizardOpen = true;
+      render();
+      return;
+    }
+
+    if (t.closest("[data-toggle-prod-lock]")) {
+      state.prodLock = !state.prodLock;
+      render();
+      showToast(state.prodLock ? "已开启生产防劫持锁：本地测试页无法静默改写助手" : "已关闭生产防劫持锁（仅建议临时排查使用）");
+      return;
+    }
+
+    const wTarget = t.closest("[data-wizard-target]");
+    if (wTarget) {
+      state.wizardTarget = wTarget.getAttribute("data-wizard-target");
+      render();
+      return;
+    }
+
+    const actBtn = t.closest("[data-act]");
+    if (actBtn) {
+      const act = actBtn.getAttribute("data-act");
+      if (act === "switch-prod") return startSwitchToProdFlow();
+      if (act === "switch-local") return switchToLocalFlow();
+      if (act === "open-wizard-prod") {
+        state.wizardTarget = "prod";
+        state.wizardOpen = true;
+        render();
+        return;
+      }
+      if (act === "close-popover") { state.popoverOpen = false; render(); return; }
+      if (act === "close-wizard") { state.wizardOpen = false; render(); return; }
+      if (act === "dismiss-ok-banner") { state.bannerJustRecovered = false; render(); return; }
+      if (act === "toggle-play") {
+        if (state.autoPlaying) { clearStepTimer(); render(); }
+        else { state.autoPlaying = true; render(); advanceStep(); }
+        return;
+      }
+      if (act === "finish-switch") {
+        clearStepTimer();
+        state.s = "healthy";
+        state.bannerJustRecovered = true;
+        state.wizardOpen = false;
+        syncUrl();
+        render();
+        showToast("已完成 5 步切回与 L1–L3 自检 · 正式云端值守中");
+        return;
+      }
+      if (act === "cancel-auth") {
+        state.s = "split";
+        state.wizardOpen = false;
+        syncUrl();
+        render();
+        return;
+      }
+      if (act === "submit-auth") {
+        const inp = document.getElementById("inpProdPasscode");
+        const val = inp ? inp.value.trim() : state.passcode.trim();
+        state.passcode = val;
+        if (val.length < 8) {
+          state.passcodeErr = "运营口令至少需要 8 位字符（请重新输入后重试）";
+          render();
+          document.getElementById("inpProdPasscode")?.focus();
+          return;
+        }
+        state.passcodeErr = "";
+        state.expiredToken = false;
+        runFiveStepPipeline();
+        return;
+      }
+      if (act === "run-selfcheck-toast") {
+        showToast("L1–L3 轻量自检全绿 · 正式库在线 · ZJ26101 地址 1:1 匹配");
+        return;
+      }
+    }
+
+    if (t.closest("#btnTopStatus")) {
+      if (state.s === "split") return startSwitchToProdFlow();
+      showToast(state.s === "local" ? "当前处于本机演练库（真实抖店已物理禁写）" : "线上正式库与本机助手心跳全绿");
+      return;
+    }
+
+    if (t.closest("#btnTopAccount")) {
+      setScreen("auth");
+      return;
+    }
+
+    // Click outside popover closes popover
+    if (state.popoverOpen && !t.closest(".env-anchor")) {
+      state.popoverOpen = false;
+      render();
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement)) return;
+    if (t.id === "chkExpiredToken") {
+      state.expiredToken = t.checked;
+      showToast(t.checked ? "已开启模拟：点击「一键切回」将先走口令续期弹窗" : "已关闭模拟：点击「一键切回」将复用 30 天凭证免密直达");
+    } else if (t.id === "chkGrant30d") {
+      state.grant30d = t.checked;
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t instanceof HTMLInputElement && t.id === "inpProdPasscode") {
+      state.passcode = t.value;
+      if (state.passcodeErr && t.value.trim().length >= 8) {
+        state.passcodeErr = "";
+        render();
+        const el = document.getElementById("inpProdPasscode");
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      }
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.popoverOpen) { state.popoverOpen = false; render(); }
+      else if (state.wizardOpen) { state.wizardOpen = false; render(); }
+    }
+  });
+
+  parseInitialUrl();
+  syncUrl();
+  render();
+})();
+</script>
+</body>
+</html>

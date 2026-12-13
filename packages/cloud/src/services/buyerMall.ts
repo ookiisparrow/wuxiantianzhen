@@ -114,7 +114,8 @@ async function accrueLostPackageForWeaverTx(tx: DbAdapter, pkg: OrderPackageDoc,
   await accrueSettledPackage(tx, {
     packageId: pkg._id, weaverId: pkg.assignedWeaverId, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
     craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal,
-    selfShipReimbFen: shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN, nowUtcMs: now,
+    selfShipReimbFen: shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN,
+    isReadyStockReuse: pkg.isReadyStockReuse, nowUtcMs: now,
   });
 }
 const sumOrdersPaidFen = (orderIds: readonly string[], orderMap: ReadonlyMap<string, OrderDoc>): Fen =>
@@ -702,7 +703,7 @@ export async function confirmDouyinPickupCancelled(
         if (yarnAccrualTotal > 0) {
           await accrueYarnOnShippedTx(tx, {
             packageId: nextPkg._id, weaverId: nextPkg.assignedWeaverId,
-            legalEntityId: nextPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, nowUtcMs: now,
+            legalEntityId: nextPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: nextPkg.isReadyStockReuse, nowUtcMs: now,
           });
         }
       }
@@ -889,7 +890,36 @@ export async function resolveInTransitReturn(
     await transitionShipmentIfAllowedTx(tx, fresh._id, "cancelled", now);
     if (fresh.assignedWeaverId) {
       const restockItems = moved.itemsSnapshot.filter((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
-      if (restockItems.length > 0) await restoreClawedBackWeaverStockTx(tx, { ...moved, itemsSnapshot: restockItems }, now);
+      if (restockItems.length > 0) {
+        await restoreClawedBackWeaverStockTx(tx, { ...moved, itemsSnapshot: restockItems }, now);
+        const priorYarnEntry = await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(fresh._id));
+        const priorLedgerYarnFen = (priorYarnEntry?.lines ?? []).reduce(
+          (sum, line) => (line.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL && line.subAccountId === fresh.assignedWeaverId ? sum + (line.creditFen as number) - (line.debitFen as number) : sum),
+          0,
+        );
+        const priorUsedDoc = await tx.get<{ _id: string; value?: { usedFen?: number } }>(COLLECTIONS.CONFIG, `yarn_prepaid_used:${fresh._id}`);
+        const priorUsedFen = Math.max(0, Math.floor(Number(priorUsedDoc?.value?.usedFen ?? 0)));
+        const restockYarnCapFen = restockItems.reduce((sum, it) => sum + (mulFen(it.yarnPoolAccrualFen, it.qty) as number), 0);
+        const priorYarnFen = Math.min(priorLedgerYarnFen + priorUsedFen, restockYarnCapFen);
+        if (priorYarnFen > 0) {
+          const retKey = `yarn_prepaid_ret:${fresh._id}`;
+          if (!(await tx.get(COLLECTIONS.CONFIG, retKey))) {
+            await tx.put(COLLECTIONS.CONFIG, {
+              _id: retKey,
+              value: { packageId: fresh._id, weaverId: fresh.assignedWeaverId, amountFen: priorYarnFen },
+              updatedAt: now,
+            });
+            const balKey = `yarn_prepaid_bal:${fresh.assignedWeaverId}`;
+            const curBalDoc = await tx.get<{ _id: string; value?: { balanceFen?: number } }>(COLLECTIONS.CONFIG, balKey);
+            const curBal = Math.max(0, Math.floor(Number(curBalDoc?.value?.balanceFen ?? 0)));
+            await tx.put(COLLECTIONS.CONFIG, {
+              _id: balKey,
+              value: { weaverId: fresh.assignedWeaverId, balanceFen: curBal + priorYarnFen },
+              updatedAt: now,
+            });
+          }
+        }
+      }
     }
     await markPackageOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
     if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) {

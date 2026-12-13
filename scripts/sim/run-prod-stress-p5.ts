@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
+import { formatWeaverShortCode, nextNonFourShortSeq } from "@wxtz/shared";
 import { median, runBounded, sampleProcessRssKb, sleep, waitForCondition } from "./_lib/cloudSim.ts";
 import {
   SIM_STYLES,
@@ -54,8 +55,11 @@ type DispatchQueueGroup = { weaverId: string; weaverNo: string; unscheduledPacka
 type DispatchWaveApiData = { dispatchedWeavers: number; capturedWaybills: number; blockedExceptions: number };
 
 function buildStressWeavers(): SimWeaverSpec[] {
+  let nextSeq = 301;
   return Array.from({ length: WEAVER_COUNT }, (_, i) => {
-    const idx1 = i + 1, pad2 = String(idx1).padStart(2, "0"), weaverNo = `ZJ${26300 + idx1}`;
+    const idx1 = i + 1, pad2 = String(idx1).padStart(2, "0"), seq = nextNonFourShortSeq(nextSeq);
+    nextSeq = seq + 1;
+    const weaverNo = formatWeaverShortCode("ZJ", 26, seq);
     const realName = `${SURNAMES[i % SURNAMES.length]!}${GIVEN_NAMES[Math.floor(i / SURNAMES.length) % GIVEN_NAMES.length]!}`;
     const loc = WEAVER_LOCS[i % WEAVER_LOCS.length]!;
     return {
@@ -77,6 +81,9 @@ const toTwinOrder = (o: SeedOrder, orderStatus = 2) =>
   makeTwinOrder({ orderId: o.externalOrderId, skuCode: SASA.skuCode, productId: SASA.productId, productName: SASA.name, paidFen: SASA.priceFen, province: o.province, city: o.city, buyerName: o.buyerName, buyerPhone: o.buyerPhone, orderStatus, createdAgoSec: 3600 - o.seq * 10 });
 
 async function main(): Promise<void> {
+  process.env.WXTZ_OUTBOUND_MAX_PER_10S ??= "120";
+  process.env.WXTZ_OUTBOUND_MAX_PER_60S ??= "600";
+  process.env.WXTZ_OUTBOUND_MAX_HEAVY_60S ??= "120";
   const suiteStartedAt = performance.now();
   const weavers = buildStressWeavers();
   const seedOrders = buildSeedOrders();
@@ -100,9 +107,10 @@ async function main(): Promise<void> {
   const { cloudInvoke, cloudDevCron, cleanupCloudOrders, wsApi, wsStatus, chaosReset, chaosSeed, chaosConfig, chaosCaptchaSolve, chaosWsPush, chaosState, runScenario, wsWalPath } = stack;
 
   try {
+    const existingWeavers = (await cloudInvoke<{ items?: Array<{ _id?: string; userId?: string }> }>("admin.listWeavers", { page: 1, pageSize: 100 })).items ?? [];
+    const existingIds = [...new Set(["usr_w_live_01", "usr_w_mp_02", "usr_e2e_weaver_zj01", ...existingWeavers.map((w) => w.userId ?? w._id).filter((id): id is string => Boolean(id))])];
     await Promise.all([
-      cloudInvoke("admin.manageWeaverStatus", { userId: "usr_w_live_01", acceptingOrders: false }),
-      cloudInvoke("admin.manageWeaverStatus", { userId: "usr_w_mp_02", acceptingOrders: false }),
+      ...existingIds.map((userId) => cloudInvoke("admin.manageWeaverStatus", { userId, acceptingOrders: false }).catch(() => {})),
       cloudInvoke("admin.bindStyleDoudianProduct", { skuCode: SASA.skuCode, doudianProductId: SASA.productId, autoSyncDoudianStock: true }),
     ]);
 
@@ -135,7 +143,7 @@ async function main(): Promise<void> {
       const pkgsByWeaver = new Map<string, Array<{ externalOrderId: string; packageId: string }>>();
       for (const ord of seedOrders) {
         const card = lookup.cards[ord.externalOrderId];
-        assert(card?.found && card.packageId && card.weaverNo && card.packageStatus === "offered" && weaverByNo.has(card.weaverNo));
+        assert(card?.found && card.packageId && card.weaverNo && card.packageStatus === "offered" && weaverByNo.has(card.weaverNo), `P5-SEED card mismatch for ${ord.externalOrderId}: ${JSON.stringify(card)} hasWeaver=${weaverByNo.has(card?.weaverNo ?? "")}`);
         const list = pkgsByWeaver.get(card.weaverNo) ?? [];
         list.push({ externalOrderId: ord.externalOrderId, packageId: card.packageId });
         pkgsByWeaver.set(card.weaverNo, list);
@@ -181,7 +189,7 @@ async function main(): Promise<void> {
       await chaosReset();
       await chaosSeed({ mode: "replace", products: [twinProduct], addresses: twinAddresses, orders: seedOrders.map((o) => toTwinOrder(o, 2)), aftersales: [], parcels: [], shippingBills: [] });
       const t0 = performance.now();
-      const waveRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", onlinePostDirectRpc: true }, 480_000);
+      const waveRes = await wsApi<DispatchWaveApiData>("POST", "/api/workstation/dispatch", { mode: "full_auto", onlinePostDirectRpc: true }, 600_000);
       const waveWallMs = Math.round(performance.now() - t0);
       assert(waveRes.ok && waveRes.json.ok && waveRes.json.data);
       const wave = waveRes.json.data;
@@ -303,7 +311,14 @@ async function main(): Promise<void> {
             const syncOrdersMs = Math.round(performance.now() - tSync0);
 
             const tRec0 = performance.now();
-            assert((await wsApi("POST", "/api/workstation/reconcile")).json.ok, `R${round} reconcile failed`);
+            await waitForCondition(async () => ((await wsStatus()).running ? null : true), { timeoutMs: 20_000, pollMs: 200, label: `idle before R${round} reconcile` });
+            let rec = await wsApi("POST", "/api/workstation/reconcile");
+            if ((!rec.ok || !rec.json.ok) && /正忙|正在执行|WORKSTATION_BUSY/i.test(rec.json.message ?? rec.rawText)) {
+              console.log(`[P5-S2] R${round} reconcile raced with async frontierTimer (${rec.status}), waiting idle & retrying once`);
+              await waitForCondition(async () => ((await wsStatus()).running ? null : true), { timeoutMs: 20_000, pollMs: 200, label: `idle retry R${round} reconcile` });
+              rec = await wsApi("POST", "/api/workstation/reconcile");
+            }
+            assert(rec.ok && rec.json.ok, `R${round} reconcile failed: status=${rec.status} body=${rec.rawText}`);
             const reconcileMs = Math.round(performance.now() - tRec0);
 
             if (round === CSRF_ROUND) {

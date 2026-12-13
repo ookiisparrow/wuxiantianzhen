@@ -210,10 +210,44 @@ export async function syncShipFeeLedgerTx(
   });
   return { nextSeq, nextNetFen: asNonNegativeFen(target), posted: res.posted };
 }
+async function consumePrepaidYarnCreditTx(
+  db: DbAdapter,
+  params: { packageId: string; weaverId: string; yarnAccrual: Fen; isReadyStockReuse?: boolean; nowUtcMs: number },
+): Promise<Fen> {
+  if (!params.isReadyStockReuse || params.yarnAccrual <= 0) return params.yarnAccrual;
+  const usedKey = `yarn_prepaid_used:${params.packageId}`;
+  const existingUsed = await db.get<{ _id: string; value?: { usedFen?: number } }>(COLLECTIONS.CONFIG, usedKey);
+  if (existingUsed) {
+    const alreadyUsed = Math.max(0, Math.floor(Number(existingUsed.value?.usedFen ?? 0)));
+    return asNonNegativeFen(Math.max(0, (params.yarnAccrual as number) - alreadyUsed));
+  }
+  const balKey = `yarn_prepaid_bal:${params.weaverId}`;
+  const balDoc = await db.get<{ _id: string; value?: { balanceFen?: number } }>(COLLECTIONS.CONFIG, balKey);
+  const balFen = Math.max(0, Math.floor(Number(balDoc?.value?.balanceFen ?? 0)));
+  if (balFen <= 0) return params.yarnAccrual;
+  const usedFen = Math.min(params.yarnAccrual as number, balFen);
+  await db.put(COLLECTIONS.CONFIG, {
+    _id: usedKey,
+    value: { packageId: params.packageId, weaverId: params.weaverId, usedFen },
+    updatedAt: params.nowUtcMs,
+  });
+  await db.put(COLLECTIONS.CONFIG, {
+    _id: balKey,
+    value: { weaverId: params.weaverId, balanceFen: balFen - usedFen },
+    updatedAt: params.nowUtcMs,
+  });
+  return asNonNegativeFen((params.yarnAccrual as number) - usedFen);
+}
+
 export async function accrueYarnOnShippedTx(tx: DbAdapter, params: {
-  packageId: string; weaverId: string; legalEntityId?: string; yarnPoolAccrualFen: Fen; nowUtcMs?: number;
+  packageId: string; weaverId: string; legalEntityId?: string; yarnPoolAccrualFen: Fen; isReadyStockReuse?: boolean; nowUtcMs?: number;
 }): Promise<{ posted: boolean; alreadyExists: boolean }> {
-  const yarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
+  const now = params.nowUtcMs ?? Date.now();
+  const rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen);
+  if (rawYarnAccrual <= 0) return { posted: false, alreadyExists: false };
+  const yarnAccrual = await consumePrepaidYarnCreditTx(tx, {
+    packageId: params.packageId, weaverId: params.weaverId, yarnAccrual: rawYarnAccrual, isReadyStockReuse: params.isReadyStockReuse, nowUtcMs: now,
+  });
   if (yarnAccrual <= 0) return { posted: false, alreadyExists: false };
   return postLedgerPair(tx, {
     _id: ledgerKeyAccrueYarn(params.packageId),
@@ -226,28 +260,34 @@ export async function accrueYarnOnShippedTx(tx: DbAdapter, params: {
     creditSubAccountId: params.weaverId,
     amountFen: asPositiveFen(yarnAccrual),
     memo: `订单包 ${params.packageId} 发货即刻计提独立线材池额度`,
-    createdAt: params.nowUtcMs ?? Date.now(),
+    createdAt: now,
   });
 }
 export async function accrueSettledPackage(db: DbAdapter, params: {
   packageId: string; weaverId: string; legalEntityId?: string; craftFeeFen: Fen; weaverShipShareFen?: Fen;
-  yarnPoolAccrualFen: Fen; selfShipReimbFen?: Fen; nowUtcMs?: number;
+  yarnPoolAccrualFen: Fen; selfShipReimbFen?: Fen; isReadyStockReuse?: boolean; nowUtcMs?: number;
 }): Promise<{ posted: boolean; alreadyExists: boolean }> {
-  const craftFee = asPositiveFen(params.craftFeeFen), yarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen), selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
-  const yarnAlreadyAccrued = yarnAccrual > 0 && Boolean(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
+  const now = params.nowUtcMs ?? Date.now();
+  const craftFee = asPositiveFen(params.craftFeeFen), rawYarnAccrual = asNonNegativeFen(params.yarnPoolAccrualFen), selfShipReimb = asNonNegativeFen(params.selfShipReimbFen ?? ZERO_FEN);
+  const yarnAlreadyAccrued = rawYarnAccrual > 0 && Boolean(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(params.packageId)));
+  const yarnAccrual = yarnAlreadyAccrued
+    ? ZERO_FEN
+    : await consumePrepaidYarnCreditTx(db, {
+        packageId: params.packageId, weaverId: params.weaverId, yarnAccrual: rawYarnAccrual, isReadyStockReuse: params.isReadyStockReuse, nowUtcMs: now,
+      });
   const lines: LedgerLine[] = [
     mkLine(LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST, craftFee, ZERO_FEN),
     ...(selfShipReimb > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, selfShipReimb, ZERO_FEN)] : []),
     mkLine(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, ZERO_FEN, addFen(craftFee, selfShipReimb), params.weaverId),
-    ...(yarnAccrual > 0 && !yarnAlreadyAccrued ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrual, ZERO_FEN), mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, yarnAccrual, params.weaverId)] : []),
+    ...(yarnAccrual > 0 ? [mkLine(LEDGER_ACCOUNT_CODES.EXP_MATERIAL_COST, yarnAccrual, ZERO_FEN), mkLine(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, ZERO_FEN, yarnAccrual, params.weaverId)] : []),
   ];
   return postLedgerEntry(db, {
     _id: ledgerKeyAccrue(params.packageId), eventType: "pkg_accrue", bizId: params.packageId,
     ...(params.legalEntityId ? { legalEntityId: params.legalEntityId } : {}), payeeId: params.weaverId, lines,
-    memo: yarnAlreadyAccrued
-      ? `订单包 ${params.packageId} 满7天全额计提净到手纯工价（线材池已于发货时计提）`
+    memo: yarnAlreadyAccrued || yarnAccrual <= 0
+      ? `订单包 ${params.packageId} 满7天全额计提净到手纯工价（线材池已于发货时计提或已由回库预付抵扣）`
       : `订单包 ${params.packageId} 满7天全额计提净到手纯工价与独立线材池额度`,
-    createdAt: params.nowUtcMs ?? Date.now(),
+    createdAt: now,
   });
 }
 export async function debitYarnPoolAtomic(db: DbAdapter, params: {

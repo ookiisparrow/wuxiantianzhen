@@ -582,10 +582,12 @@ export function parseDeltaProbeBodies(
   const captchaDetected = Boolean(raw.captchaDetected || all.some((r) => r?.captchaDetected));
   const isBizOkBody = (r?: RawFetchResult): boolean => {
     if (!r?.ok || !isRecord(r.body)) return false;
-    const rc = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;
-    if (rc === undefined || rc === null) return true;
-    const cs = String(rc).trim();
-    return cs === "" || cs === "0";
+    for (const rc of [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]) {
+      if (rc === undefined || rc === null) continue;
+      const cs = String(rc).trim();
+      if (cs !== "" && cs !== "0") return false;
+    }
+    return true;
   };
   const tabOk = isBizOkBody(tabCnt), afOk = isBizOkBody(afCnt), fastOk = isBizOkBody(fastTag), afPeekOk = isBizOkBody(afPeek);
   const excOk = isBizOkBody(excAggr);
@@ -863,11 +865,6 @@ export function processRpcBookingResult(
       if (!CANCELLED_DOUDIAN_TRACK_STATUSES.has(st)) recordBox(pkg, ["order_list", "shop_order_list"], false);
     }
     localSteps.push(`已完成 searchPackageList 主表事务回读核验（捕获运单 ${trackNos.size} 条）`);
-  }
-  if (hasFail && !verifyAuth && !verifyCaptcha) {
-    for (const tid of cleanTargets) {
-      if (!waybillByOrderId.has(tid)) failedIdSet.add(tid);
-    }
   }
   const failedOrderIds = [...failedIdSet];
   const capturedWaybills = [...waybillByOrderId.entries()].map(([externalOrderId, v]) => ({
@@ -3296,7 +3293,8 @@ const res = await page.evaluate(async ({ inp, loc }) => {
   if (remarkEl) setNative(remarkEl, "", true);
   if (smsEl && isVis(smsEl)) smsEl.focus();
   const regionEl = [...modal.querySelectorAll("[class*='cascader'], [class*='region'], [class*='area'], input[placeholder*='省'], input[placeholder*='地区']")].find(isVis);
-  const regionText = regionEl ? (String(regionEl.value || "").trim() || norm(regionEl)) : "";
+  const regionInputVals = regionEl ? [...regionEl.querySelectorAll("input")].filter(isVis).map((el) => String(el.value || "").trim()).filter(Boolean) : [];
+  const regionText = regionEl ? (String(regionEl.value || "").trim() || regionInputVals.join("/") || norm(regionEl)) : "";
   const hasRegionValue = !regionEl || (Boolean(regionText) && !/^请选择/.test(regionText));
   const readback = { alias: String(nameEl?.value || "").trim(), contactPhone: String(phoneEl?.value || "").trim(), detail: String(detailEl?.value || "").trim(), aftersaleRemark: String(remarkEl?.value || "").trim(), hasSmsCodeInput: Boolean(smsEl && isVis(smsEl)), smartFillClicked };
   if (inp.dryRunCloseModal) {

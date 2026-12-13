@@ -141,14 +141,11 @@ export function applyTaxBrakeToPlanEntry(
     };
   }
   const effectiveHardStop = typeof finCfg.taxBrakeFen === "number" ? finCfg.taxBrakeFen : 9_500_000;
-  const effectiveMonthSales =
-    opts?.remainingBudgetOverrideFen !== undefined
-      ? Math.max(Number(currentMonthSalesFen), effectiveHardStop - Math.max(0, Math.floor(opts.remainingBudgetOverrideFen)))
-      : Number(currentMonthSalesFen);
   const taxBrake = computeTaxBrakeSafeStock({
-    baseSafeQty: entry.totalSafeQty, readyStockQty: entry.readyStock, currentMonthSalesFen: effectiveMonthSales, unitPriceFen,
+    baseSafeQty: entry.totalSafeQty, readyStockQty: entry.readyStock, currentMonthSalesFen: Number(currentMonthSalesFen), unitPriceFen,
     ...(typeof finCfg.monthlyRevenueTaxAlertFen === "number" ? { warnThresholdFen: finCfg.monthlyRevenueTaxAlertFen } : {}),
     hardStopFen: effectiveHardStop,
+    ...(opts?.remainingBudgetOverrideFen !== undefined ? { remainingBudgetOverrideFen: opts.remainingBudgetOverrideFen } : {}),
   });
   return { readyStock: entry.readyStock, craftCapacity: taxBrake.craftCapQty, totalSafeQty: taxBrake.adjustedSafeQty, taxBrake };
 }

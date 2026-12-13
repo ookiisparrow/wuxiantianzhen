@@ -1,7 +1,7 @@
 import {
   APP_BUILD_DATE, APP_VERSION, DB_MODE_META, DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
-  byteLen, calcProductEconomics, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
-  getActiveDbMode, getParentNavKey, getYarnLib, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
+  byteLen, calcProductEconomics, computeDualEnvState, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
+  formatEndpointShort, getActiveDbMode, getParentNavKey, getYarnLib, hasDistinctStagingEndpoint, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
 } from "./f3b3Core.js";
 /** @type {(id: string) => any} */
 const byId = (id) => document.getElementById(id);
@@ -238,14 +238,14 @@ export function renderPhonePreviewHtml() {
     return `<div class="phone-nav"><span>← 返回</span><span>歌词式图解 · ${esc(part.name)}</span><span class="c-ok">防截屏</span></div>
       <div class="phone-body">
         <div class="row-item sm col g4" style="align-items:stretch">
-          <div class="fx-b g6"><strong class="fs-sm">${esc(p.skuCode)} · 工价 ¥${p.craftFeeYuan}${p.enableCustom ? `（绣字+¥${p.customCraftBonusYuan}）` : ""}</strong>${badge("b-brand", `${p.standardMin} 分钟`)}</div>
-          <div class="fx g4">${yarns.map((y) => `<span class="badge b-muted" style="font-weight:400"><span class="swatch-dot" style="background:${y.hex}"></span>${esc(y.name)} ${y.g}g</span>`).join("")}</div>
+          <div class="fx-b g6"><strong class="fs-sm">${esc(p.skuCode)} · 工价 ¥${esc(p.craftFeeYuan)}${p.enableCustom ? `（绣字+¥${esc(p.customCraftBonusYuan)}）` : ""}</strong>${badge("b-brand", `${esc(p.standardMin)} 分钟`)}</div>
+          <div class="fx g4">${yarns.map((y) => `<span class="badge b-muted" style="font-weight:400"><span class="swatch-dot" style="background:${esc(y.hex)}"></span>${esc(y.name)} ${esc(y.g)}g</span>`).join("")}</div>
         </div>
         <div class="fx g4">${(p.parts || []).map((pt, idx) => segBtn(idx === p.activePartIdx, `data-prod-part="${idx}"`, esc(pt.name))).join("")}</div>
         <div class="col g4">${(part.rounds || []).map((rd, i) => {
           const vObj = rd.videoId ? STITCH_VIDEOS.find((v) => v.id === rd.videoId) : null;
           return `<button class="lyric-line${i === p.curPreviewRound ? " cur" : ""}" data-prev-round="${i}" aria-pressed="${i === p.curPreviewRound}" type="button">
-            <div class="fx-b g4"><strong>${esc(rd.r)}</strong><span>${vObj ? "▶ 针法视频 · " : ""}${rd.sts} 针</span></div>
+            <div class="fx-b g4"><strong>${esc(rd.r)}</strong><span>${vObj ? "▶ 针法视频 · " : ""}${esc(rd.sts)} 针</span></div>
             <div>${esc(rd.text)}</div>${rd.note ? `<div class="fs-xs" style="opacity:0.88;margin-top:2px">提示：${esc(rd.note)}</div>` : ""}</button>`;
         }).join("")}</div>
         <div class="fx g4" style="margin-top:auto">
@@ -262,14 +262,14 @@ export function renderPhonePreviewHtml() {
         <div class="fs-sm" style="font-weight:600;margin-top:2px;line-height:1.38">${esc(p.title)}</div></div>
       <div class="fx g4">
         ${badge("b-muted", String(p.shipMode).startsWith("presale") ? "纯手工预售 5 天发" : "48h 现货直发")}
-        ${p.enableCustom ? badge("b-warn", `直绣字母 +¥${p.customExtraYuan}`) : ""}
+        ${p.enableCustom ? badge("b-warn", `直绣字母 +¥${esc(p.customExtraYuan)}`) : ""}
         ${p.isZeroProfitSku ? badge("b-ok", "公开透明账目") : ""}
         ${p.isCreatorCollab && p.creatorName ? badge("b-brand", `联名：${esc(p.creatorName)}`) : ""}
       </div>
       ${p.isZeroProfitSku
-        ? `<div class="transparent-box tabular"><strong>公开透明成本拆解（无利润专款）：</strong><br/>手艺人净工价 ¥${p.craftFeeYuan} · 毛线与辅料 ¥${matYuan} · 运费补贴 ¥${p.shipShareYuan} · 通道费 ¥${eco.platformFee.toFixed(1)}</div>`
+        ? `<div class="transparent-box tabular"><strong>公开透明成本拆解（无利润专款）：</strong><br/>手艺人净工价 ¥${esc(p.craftFeeYuan)} · 毛线与辅料 ¥${esc(matYuan)} · 运费补贴 ¥${esc(p.shipShareYuan)} · 通道费 ¥${esc(eco.platformFee.toFixed(1))}</div>`
         : `<div class="row-item sm fs-xs c-mid">手艺人纯手工制作 · 随袋附工号护照卡 · 配色：${yarns.map((y) => esc(y.name)).join(" / ") || "基础配色"}</div>`}
-      ${btn("btn-ok btn-sm w100", `微信立即支付 ¥${p.priceYuan}`, 'style="margin-top:auto"')}
+      ${btn("btn-ok btn-sm w100", `微信立即支付 ¥${esc(p.priceYuan)}`, 'data-say="模拟预览：买家点击后将拉起微信支付" style="margin-top:auto"')}
     </div>`;
 }
 
@@ -286,20 +286,21 @@ export function patchProductDerivedUI() {
       + (eco.yarnPoolDeficit ? `<div class="guard-note" role="alert">毛线补贴（¥${Number(p.yarnPoolYuan || 0).toFixed(2)}）低于实际用线成本（¥${eco.materialCostWithWaste.toFixed(2)}），请调高毛线补贴。</div>` : "");
   }
   const blocked = eco.yarnPoolDeficit || hasOut || !titleOk;
-  for (const id of ["btnProdPubAll", "btnProdPubMini", "btnProdDownloadXlsx"]) if (byId(id)) byId(id).disabled = blocked;
+  for (const id of ["btnProdPubAll", "btnProdPubMini"]) if (byId(id)) byId(id).disabled = blocked;
+  if (byId("btnProdDownloadXlsx")) byId("btnProdDownloadXlsx").disabled = blocked || !STATE.wsOnline;
   const mb = byId("marginBarMount");
   if (mb) {
     const warn = (!p.isZeroProfitSku && eco.marginPct < 20) || eco.yarnPoolDeficit;
     const head = p.isZeroProfitSku ? `零利润款结余 ¥${eco.netProfit.toFixed(2)}` : `每件毛利 ¥${eco.netProfit.toFixed(2)}（${eco.marginPct.toFixed(1)}%）`;
-    mb.innerHTML = `<strong class="${warn ? "c-err" : "c-ok"}">${head}</strong>
-      <span class="q-sub">工钱 ¥${p.craftFeeYuan} · 线费 ¥${p.yarnPoolYuan} · 运费 ¥${p.shipShareYuan} · 辅料 ¥${p.accessoryYuan}</span>`;
+    mb.innerHTML = `<strong class="${warn ? "c-err" : "c-ok"}">${esc(head)}</strong>
+      <span class="q-sub">工钱 ¥${esc(p.craftFeeYuan)} · 线费 ¥${esc(p.yarnPoolYuan)} · 运费 ¥${esc(p.shipShareYuan)} · 辅料 ¥${esc(p.accessoryYuan)}</span>`;
   }
   const pm = byId("phonePreviewMount") || byId("phonePreviewBody");
   if (pm && (!byId("phonePreviewModal") || byId("phonePreviewModal").open)) pm.innerHTML = `<div class="phone-frame">${renderPhonePreviewHtml()}</div>`;
 }
 const renderUnauthedCard = () => `<main class="col-center"><div class="secondary-wrap"><div class="card tc" style="align-items:center;padding:36px 20px">
   ${badge("b-warn", "尚未登录运营后台")}
-  <h2 class="fs-lg" style="margin:6px 0 0">请点击右上角「未登录」输入运营口令鉴权</h2>
+  <h2 class="fs-lg" style="margin:6px 0 0">请点击右上角「登录」输入运营口令鉴权</h2>
   <p class="q-sub" style="margin:4px 0 0">支持直连本地开发服或正式 CloudBase HTTP 网关。</p>
   ${btn("btn-primary btn-sm", "打开运营登录弹窗", 'id="btnOpenAuthInline" style="margin-top:8px"')}
 </div></div></main>`;
@@ -358,6 +359,7 @@ function renderAutopilotBanner() {
   }).join("")}</div>` : "";
   const blockedTxt = blocked.slice(0, 2).map((d) => `${d.weaverNo || d.weaverId}：${d.reason || "地址或规则受阻"}`).join("；");
   const retryAttr = `data-wave="dispatch_blocked_retry" data-blocked-weavers="${esc(retryIds.join(","))}"`;
+  const modeLabel = STATE.mode === "full" ? "全自动" : STATE.mode === "assist" ? "只填单" : "确认后发";
   return `<section class="auto-banner ${isRed ? "state-red" : isGreen ? "state-green" : ""}" id="dispatchCard" aria-label="自动运行状态">
     <div class="auto-banner-row">
       <div class="fx f1 min0" style="align-items:flex-start;gap:14px">
@@ -365,7 +367,7 @@ function renderAutopilotBanner() {
         <div class="col g6 min0">
           <div class="fx"><h1 class="type-title">${esc(headline)}</h1>${frontierOn ? badge("b-ok", "实时推送在线", ' id="wsFrontierBadge"') : ""}</div>
           <div class="banner-metrics tabular">
-            <span>下次发件 <strong>${esc(nextShip)}</strong></span><span>待发 <strong>${rs.totalPkgs}</strong></span>
+            <span>档位 <strong>${autoOn ? modeLabel : `已暂停（${modeLabel}）`}</strong></span><span>下次发件 <strong>${esc(nextShip)}</strong></span><span>待发 <strong>${rs.totalPkgs}</strong></span>
             ${ws?.lastOrderPull ? `<span>拉单 <strong>${Number(ws.lastOrderPull.ordersCount || 0)}</strong></span>` : ""}
             ${coolingCnt > 0 ? `<button class="copy-pill" data-open-cooling type="button">待派 ${coolingCnt}</button>` : ""}
             <span>对账 <strong class="${reconOk ? "c-ok" : "c-err"}">${reconOk ? "平账" : "有差"}</strong></span>
@@ -464,7 +466,7 @@ function renderInboxView() {
     const copyVal = t.addrSmartText || t.raw?.externalOrderIds?.[0] || t.raw?.trackingNo || "";
     const copyLbl = t.kind === "aftersale" ? (t.raw?.trackingNo ? `单号 ${t.raw.trackingNo}` : "复制话术")
       : t.addrSmartText ? "复制地址" : (t.raw?.trackingNo ? `单号 ${t.raw.trackingNo}` : "复制单号");
-    const photoStrip = t.photos ? fx6(btn("btn-ghost btn-xs tap-btn", "看大图对比", `data-zoom-idx="0" data-zoom-task="${tid}"`) + (t.rejectChips || []).slice(0, 4).map((r) => {
+    const photoStrip = t.photos ? fx6(btn("btn-ghost btn-xs tap-btn", "看大图对比", `data-zoom-idx="0" data-zoom-task="${tid}"`) + (t.rejectChips || []).map((r) => {
       const picked = isSel && STATE.rejectChips.has(r);
       return btn(`${picked ? "btn-err" : "btn-ghost"} btn-xs tap-btn`, esc(r), `data-chip-task="${tid}" data-chip="${esc(r)}"${picked ? "" : ' style="font-weight:400"'}`);
     }).join("")) : "";
@@ -633,7 +635,7 @@ function renderCsView() {
     </section>
     <aside class="pane-box col" style="padding:11px 12px" aria-label="订单履约透视卡">
       <div class="sec-lbl"><span>抖店订单 X 光履约透视</span>${badge("b-muted", "只读无敏")}</div>
-      <div class="filter-bar"><input id="inpCsLookupOrder" class="f1" placeholder="输入抖店订单号查询…" />${btn("btn-soft btn-xs", "透视", 'id="btnCsLookupOrder"')}</div>
+      <div class="filter-bar"><input id="inpCsLookupOrder" class="f1" value="${esc(STATE.csLookupQuery || "")}" placeholder="输入抖店订单号查询…" />${btn("btn-soft btn-xs", "透视", 'id="btnCsLookupOrder"')}</div>
       ${card ? `${csRow("查询结果", `<strong>${card.found ? esc(card.externalOrderId || "命中") : "未找到对应订单"}</strong>`)}${card.found ? `${csRow("包裹状态", `<strong class="c-brand">${esc(card.packageStatus || "-")}</strong>`)}
           ${csRow("匿名手艺人（无敏）", `<strong>${esc(card.weaverRegion || "江浙沪")} · ${esc(card.weaverNo || "待派")}</strong>`)}
           ${btn("btn-soft btn-sm", "一键复制无敏举证", `data-copy-txt="${esc(card.safeProofText || `订单 ${card.externalOrderId} 当前状态：${card.packageStatus}`)}" data-copy-lbl="无敏举证话术"`)}
@@ -754,7 +756,7 @@ function renderProductStudioView() {
         <div class="fx-b g10" style="padding-top:4px">
           <span class="q-sub" id="prodDraftStatus">${STATE.prodDraftRestored ? `已恢复本地草稿 ${draftBtn("重置")}` : STATE.prodDraftSavedAt ? `刚刚已自动存草稿 ${draftBtn("清空草稿")}` : "草稿会自动保存在本地"}</span>
           <div class="fx">
-            <button class="btn btn-ghost tap-btn" id="btnProdDownloadXlsx" ${blocked ? "disabled" : ""} type="button">下载表格</button>
+            <button class="btn btn-ghost tap-btn" id="btnProdDownloadXlsx" ${blocked || !STATE.wsOnline ? "disabled" : ""} type="button"${!STATE.wsOnline ? ' title="需先连接本机电脑助手"' : ""}>下载表格</button>
             <button class="btn btn-card tap-btn" id="btnProdPubMini" ${blocked ? "disabled" : ""} type="button">仅发小程序</button>
             <button class="btn btn-primary tap-btn" id="btnProdPubAll" ${blocked ? "disabled" : ""} type="button">保存并上架</button>
           </div>
@@ -901,7 +903,7 @@ function renderSettingsWeaverSection(cfg) {
       <div class="col g6">${revs.length ? revs.map((r) => ri(
         `<div><strong>${esc(r.displayName)}</strong> <span class="q-sub">${esc(r.username)}</span> ${badge(r.status === "active" ? "b-ok" : "b-muted", r.status === "active" ? "启用" : "停用")}</div>`,
         fx6(btnSet([["btn-ghost", "编辑", `data-open-reviewer="${esc(r._id)}"`], ["btn-soft", r.status === "active" ? "停用" : "恢复", `data-toggle-rev="${esc(r._id)}"`]])),
-      )).join("") : `<div class="q-sub">暂无专职审照员，当前全部由运营审核。</div>`}</div>`)}
+      )).join("") : `<div class="q-sub">暂无专职审照员，当前全部由运营审核。</div>`}</div>`, `class="apple-card p14" id="foldWeaverRecruit"${STATE.showWeaverRecruitFold ? " open" : ""}`)}
   </div>`;
 }
 
@@ -987,9 +989,9 @@ function renderSettingsDeviceSection(cfg) {
     <h2 class="type-title">本机与表格</h2>
     <div class="grouped-list">
       ${grpRow(`<div><span class="grouped-row-label">本机自动登录</span><span class="grouped-row-desc ${STATE.wsOnline ? "c-ok" : "c-warn"}">${devStatus}</span></div>`,
-        `<div class="fx g6">${STATE.wsOnline && getActiveDbMode() !== "local" ? btn("btn-primary btn-sm tap-btn", has30d ? "续期 30 天" : "授权 30 天", 'id="btnGrantWorkstation30d"') : ""}
-          ${btn("btn-ghost btn-sm tap-btn", "重新连接", 'id="btnModalReconnectWs"')}
-          ${isLoopbackOriginPage() ? btn("btn-ghost btn-sm tap-btn", "重启助手", 'id="btnRestartLocalDaemon"') : ""}</div>`)}
+        `<div class="fx g6">${STATE.wsOnline && getActiveDbMode() !== "local" ? btn("btn-primary btn-sm tap-btn", has30d ? "续期 30 天" : "授权 30 天", 'id="btnDevGrantWorkstation30d"') : ""}
+          ${btn("btn-ghost btn-sm tap-btn", "重新连接", 'id="btnDevReconnectWs"')}
+          ${isLoopbackOriginPage() ? btn("btn-ghost btn-sm tap-btn", "重启助手", 'id="btnDevRestartLocalDaemon"') : ""}</div>`)}
       ${grpRow('<span class="grouped-row-label">自动操作方式</span>', `<div class="fx g6">
         ${pillBar([["ego_cdp", "浏览器直连"], ["doudian_openapi", "官方接口"]], cfg.doudian.driver === "doudian_openapi" ? "doudian_openapi" : "ego_cdp", "data-driver")}</div>`)}
       ${grpRow('<label for="inpWorkstationToken">本机助手连接密钥</label>',
@@ -1140,9 +1142,213 @@ export function renderWorkstationRailOnly() {
   if (banner && isAdminAuthed() && STATE.tab === "inbox") { const snap = captureActiveFocus(banner); banner.outerHTML = renderAutopilotBanner(); restoreActiveFocus(snap); }
 }
 
+const ICO_LOCK = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const ICO_CHEV = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>';
+const ICO_ALERT = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+const ICO_SHIELD = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>';
+const ICO_CHECK = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M20 6 9 17l-5-5"/></svg>';
+
+function renderEnvCapsuleAndPopover(dual, hasProd, hasStaging) {
+  const dbMode = dual.webMode;
+  const prodTitle = hasProd
+    ? "线上正式库（生产环境，允许全部真实抖店写操作）"
+    : "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
+  let capCls = "st-prod";
+  let capLabel = dual.wsOnline ? "线上正式 · 助手同步" : "线上正式";
+  if (STATE.envSwitching) {
+    capCls = "st-switching";
+    capLabel = "正在切回正式云端…";
+  } else if (dual.kind === "split_ws_on_local") {
+    capCls = "st-split";
+    capLabel = `脑裂异常 · 助手卡在 ${dual.wsEndpointShort || "测试口"}`;
+  } else if (dual.kind === "prod_heartbeat_stale") {
+    capCls = "st-split";
+    capLabel = `线上正式 · 助手失联 ${dual.heartbeatAgeMin} 分`;
+  } else if (dual.kind === "split_web_local_ws_prod") {
+    capCls = "st-brand";
+    capLabel = "网页本机 · 助手锁在正式";
+  } else if (dual.kind === "local_drill") {
+    capCls = "st-local";
+    capLabel = "本机测试 · 抖店禁写";
+  } else if (dual.kind === "staging_drill") {
+    capCls = "st-brand";
+    capLabel = "线上测试 · 云端预发";
+  }
+  const showLock = !STATE.envSwitching && dual.prodLocked && (dual.kind === "prod_synced" || dual.kind === "split_web_local_ws_prod");
+  const webMeta = DB_MODE_META[dbMode] || DB_MODE_META.local;
+  const webShort = formatEndpointShort(STATE.endpointUrl);
+  let wsBadgeCls = "b-muted";
+  let wsBadgeTxt = "未连接";
+  if (STATE.envSwitching) {
+    wsBadgeCls = "b-brand"; wsBadgeTxt = "切换中";
+  } else if (!dual.wsOnline) {
+    wsBadgeCls = dual.heartbeatStale ? "b-err" : "b-muted";
+    wsBadgeTxt = dual.heartbeatStale ? `失联 ${dual.heartbeatAgeMin} 分` : "未连接";
+  } else if (dual.kind === "split_ws_on_local") {
+    wsBadgeCls = "b-err"; wsBadgeTxt = "脑裂异常";
+  } else if (dual.wsStage === "prod") {
+    wsBadgeCls = "b-ok"; wsBadgeTxt = "正式在线";
+  } else if (dual.wsStage === "local") {
+    wsBadgeCls = "b-warn"; wsBadgeTxt = "本机演练";
+  } else if (dual.wsStage === "staging") {
+    wsBadgeCls = "b-brand"; wsBadgeTxt = "线上测试";
+  } else {
+    wsBadgeCls = "b-ok"; wsBadgeTxt = "在线";
+  }
+  const lockRow = STATE.wsOnline
+    ? `<div class="env-lock-row">
+        <div class="min0">
+          <div class="fs-xs" style="font-weight:700;color:var(--ink)">生产防劫持锁</div>
+          <div class="q-sub" style="font-size:11px">锁定后，本地测试页不再静默改写助手网关</div>
+        </div>
+        ${swBtn(dual.prodLocked, 'id="swProdEndpointLock" data-ws-bool="prodEndpointLocked" aria-label="生产防劫持锁"')}
+      </div>`
+    : "";
+  const switchGroupHtml = isLoopbackOriginPage()
+    ? `<div class="env-switch env-switch-full" id="envSwitchGroup" role="group" aria-label="切换数据库环境">
+        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local"}" type="button" title="本机测试库（演练环境，严禁向真实抖店写操作）">本机测试</button>
+        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging"}" type="button"${hasStaging ? "" : " hidden disabled"} title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
+        <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod"}" type="button"${hasProd ? "" : " disabled"} title="${esc(prodTitle)}">线上正式</button>
+      </div>`
+    : "";
+  const curMode = STATE.mode === "full" ? "full" : STATE.mode === "assist" ? "assist" : "confirm";
+  const wsAutoOn = STATE.wsSnapshot ? STATE.wsSnapshot.config?.autopilotEnabled !== false : true;
+  const canClickGear = STATE.wsOnline || isLoopbackOriginPage();
+  const modeHint = dbMode === "local" && STATE.wsOnline && !wsAutoOn
+    ? "本机测试期已暂停抓真店单"
+    : STATE.wsOnline
+      ? (wsAutoOn ? "运行中 · 一键切档" : "已暂停 · 点档位一键启动")
+      : isLoopbackOriginPage()
+        ? "点击自动唤醒本机助手"
+        : "连接助手后可切换";
+  const pauseActive = STATE.wsOnline && !wsAutoOn;
+  const gearActive = (key) => (!STATE.wsOnline || wsAutoOn) && curMode === key;
+  const modeSwitchHtml = `<div class="col g4">
+      <div class="kv-line"><span class="q-sub" style="font-size:11px;font-weight:600">自动发件档位</span><span class="q-sub" style="font-size:11px">${modeHint}</span></div>
+      <div class="env-switch env-switch-full" id="envAutopilotModeGroup" role="group" aria-label="切换自动发件档位">
+        <button class="env-btn is-local${pauseActive ? " active" : ""}" data-mode="pause" aria-pressed="${pauseActive}" type="button"${canClickGear ? "" : " disabled"} title="暂停定时抓单、库存巡航与自动发件">暂停</button>
+        <button class="env-btn${gearActive("assist") ? " active" : ""}" data-mode="assist" aria-pressed="${gearActive("assist")}" type="button"${canClickGear ? "" : " disabled"} title="助手只帮你在抖店填好地址选好快递，不点提交">只填单</button>
+        <button class="env-btn${gearActive("confirm") ? " active" : ""}" data-mode="confirm" aria-pressed="${gearActive("confirm")}" type="button"${canClickGear ? "" : " disabled"} title="自动抓单拦退单，到点弹卡片等你点一次确认再发件">确认后发</button>
+        <button class="env-btn is-prod${gearActive("full") ? " active" : ""}" data-mode="full" aria-pressed="${gearActive("full")}" type="button"${canClickGear ? "" : " disabled"} title="抓单、拦退单、到点检查无误后全自动下单发件">全自动</button>
+      </div>
+    </div>`;
+  const showOneClickCta = hasProd && (dual.kind !== "prod_synced" || !STATE.wsOnline);
+  const oneClickCta = showOneClickCta
+    ? `<button class="btn ${dual.kind === "split_ws_on_local" ? "btn-danger" : "btn-ok"} btn-sm w100 tap-btn" data-one-click-prod type="button"${STATE.envSwitching ? " disabled" : ""}>${STATE.envSwitching ? "正在切回正式云端…" : "一键切回正式云端"}</button>`
+    : "";
+  const pairRow = !isLoopbackOriginPage() && !STATE.wsOnline
+    ? `<div class="env-pair-box">
+        <div class="q-sub" style="font-size:11px">线上 HTTPS 绑定本机电脑助手（:3881）</div>
+        <div class="env-pair-row">
+          <input id="inpPairWsToken" class="grouped-input" type="password" value="${esc(STATE.workstationToken || "")}" placeholder="粘贴本机 wxtz_ws_token" aria-label="本机电脑助手访问令牌" />
+          <button class="btn btn-primary btn-xs shrink0 tap-btn" id="btnSavePairWsToken" data-save-pair-ws-token type="button">配对</button>
+        </div>
+      </div>`
+    : "";
+  return `<div class="env-capsule-wrap" id="envCapsuleWrap">
+    <button class="env-capsule tap-btn ${capCls}" id="btnEnvCapsule" data-toggle-env-popover aria-expanded="${STATE.envPopoverOpen}" aria-haspopup="dialog" aria-controls="envCapsulePopover" type="button" title="点击查看或切换双端环境状态">
+      <span class="env-pulse-dot" aria-hidden="true"></span>
+      <span class="env-capsule-lbl">${esc(capLabel)}</span>
+      ${showLock ? ICO_LOCK : ""}
+      ${ICO_CHEV}
+    </button>
+    <div class="env-popover glass-popover" id="envCapsulePopover" role="dialog" aria-label="双端环境连接状态"${STATE.envPopoverOpen ? "" : " hidden"}>
+      <div class="kv-line">
+        <strong class="fs-xs">双端环境连接状态</strong>
+        ${badge(isLoopbackOriginPage() ? "b-muted" : "b-brand", isLoopbackOriginPage() ? "本机入口" : "线上 HTTPS")}
+      </div>
+      <div class="env-dual-box">
+        <div class="env-dual-row">
+          <span class="env-dual-k">网页总控台</span>
+          <div class="env-dual-v">
+            ${badge(webMeta.badgeCls, esc(webMeta.shortLabel))}
+            <span class="mono-code">${esc(webShort)}</span>
+          </div>
+        </div>
+        <div class="env-dual-row">
+          <span class="env-dual-k">本机电脑助手 (:3881)</span>
+          <div class="env-dual-v">
+            <div class="fx g4" style="justify-content:flex-end">
+              ${badge(wsBadgeCls, esc(wsBadgeTxt))}
+              ${dual.hasProdRefresh ? badge("b-ok", "30 天免密") : ""}
+            </div>
+            <span class="mono-code">${esc(dual.wsOnline ? (dual.wsEndpointShort || "未配置") : "未连接")}</span>
+          </div>
+        </div>
+      </div>
+      ${lockRow}
+      ${switchGroupHtml}
+      ${modeSwitchHtml}
+      ${oneClickCta}
+      ${pairRow}
+    </div>
+  </div>`;
+}
+
+function renderEnvRescueBanner(dual, hasProd) {
+  if (STATE.envSwitching) {
+    return `<div id="envRescueBanner" class="env-rescue-banner is-brand" role="status" aria-live="polite">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_SHIELD}<div class="env-rescue-text"><strong class="env-rescue-title">正在一键切回正式云端：${esc(STATE.envSwitchStepText || "正在校验凭证并执行自检…")}</strong></div></div>
+      </div>
+    </div>`;
+  }
+  if (dual.kind === "split_ws_on_local") {
+    const portLabel = esc(dual.wsEndpointShort || dual.wsEndpointUrl || "测试端口");
+    const staleNote = dual.heartbeatAgeMin > 0 ? `，云端心跳已失联 ${dual.heartbeatAgeMin} 分钟` : "";
+    const subNote = dual.hasProdRefresh
+      ? "检测到本机持有 30 天正式凭证，点击右侧将自动切回正式云端、开启生产防劫持锁、清扫测试残留并自检。"
+      : "点击右侧将切回正式云端、开启生产防劫持锁并执行 L1–L3 轻量自检。";
+    return `<div id="envRescueBanner" class="env-rescue-banner is-err" role="alert">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_ALERT}<div class="env-rescue-text"><strong class="env-rescue-title">双端脑裂异常：本机电脑助手当前卡在 ${portLabel}${staleNote}</strong><span class="env-rescue-sub">${subNote}</span></div></div>
+        <div class="fx g6 shrink0"><button class="btn btn-danger btn-xs tap-btn" id="btnOneClickSwitchProd" data-one-click-prod type="button"${hasProd ? "" : " disabled"}>一键切回正式云端</button></div>
+      </div>
+    </div>`;
+  }
+  if (dual.kind === "prod_heartbeat_stale") {
+    return `<div id="envRescueBanner" class="env-rescue-banner is-warn" role="alert">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_ALERT}<div class="env-rescue-text"><strong class="env-rescue-title">正式云端检测到电脑助手已失联 ${dual.heartbeatAgeMin} 分钟</strong><span class="env-rescue-sub">助手可能未启动、掉在测试端口或尚未完成本机配对，请点右侧面板检查连接。</span></div></div>
+        <div class="fx g6 shrink0"><button class="btn btn-warn btn-xs tap-btn" data-toggle-env-popover type="button">打开环境面板连接助手</button></div>
+      </div>
+    </div>`;
+  }
+  if (dual.kind === "local_drill") {
+    return `<div id="envRescueBanner" class="env-rescue-banner is-warn">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_SHIELD}<div class="env-rescue-text"><strong class="env-rescue-title">当前为本机测试演练 · 真实抖店巡航与写操作已自动暂停隔离（正式 30 天免密凭证独立保留）</strong></div></div>
+        ${hasProd ? `<div class="fx g6 shrink0"><button class="btn btn-ok btn-xs tap-btn" id="btnOneClickSwitchProd" data-one-click-prod type="button">一键切回正式云端</button></div>` : ""}
+      </div>
+    </div>`;
+  }
+  if (dual.kind === "split_web_local_ws_prod") {
+    return `<div id="envRescueBanner" class="env-rescue-banner is-brand">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_SHIELD}<div class="env-rescue-text"><strong class="env-rescue-title">当前网页查看本机测试库 · 本机电脑助手仍安全锁定在线上正式云端</strong></div></div>
+        <div class="fx g6 shrink0">
+          ${hasProd ? `<button class="btn btn-ok btn-xs tap-btn" id="btnOneClickSwitchProd" data-one-click-prod type="button">网页切回线上正式</button>` : ""}
+          <button class="btn btn-ghost btn-xs tap-btn" data-switch-db="local" type="button">助手也切来本机演练</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  if (STATE.envRecoveredBannerText) {
+    return `<div id="envRescueBanner" class="env-rescue-banner is-ok" role="status">
+      <div class="env-rescue-inner">
+        <div class="env-rescue-left">${ICO_CHECK}<div class="env-rescue-text"><strong class="env-rescue-title">${esc(STATE.envRecoveredBannerText)}</strong></div></div>
+        <div class="fx g6 shrink0"><button class="btn btn-ghost btn-xs tap-btn" data-dismiss-env-recovered type="button">知道了</button></div>
+      </div>
+    </div>`;
+  }
+  return "";
+}
+
 export function renderAll() {
   document.body.classList.toggle("helper-offline", !STATE.wsOnline);
   const root = byId("appRoot"), focusSnap = root ? captureActiveFocus(root) : null;
+  const recFold = byId("foldWeaverRecruit");
+  if (recFold) STATE.showWeaverRecruitFold = Boolean(recFold.open);
   const openCnt = STATE.tasks.length + (Array.isArray(STATE.wsSnapshot?.exceptions) ? STATE.wsSnapshot.exceptions.length : 0) + getDedupedOpenTickets().length;
   const st = computeUnifiedStatus(), short = st.label === "运行正常" ? "正常" : st.label;
   const tabs = {
@@ -1154,21 +1360,15 @@ export function renderAll() {
   const tabHtml = (tabs[STATE.tab] || renderSettingsHub)();
   const primaryTabs = NAV_TABS.filter((x) => x.primary), activeParent = getParentNavKey(STATE.tab), dbMode = getActiveDbMode();
   const hasProd = Boolean(STATE.prodApiUrl);
-  const hasStaging = Boolean(STATE.stagingApiUrl) && !String(STATE.stagingApiUrl).includes("wxtz-staging-disabled");
-  const prodTitle = hasProd
-    ? "线上正式库（生产环境，允许全部真实抖店写操作）"
-    : "正式云环境尚未配置（在 .env.prod.local 填入 WXTZ_PROD_API_URL 后启用）";
-  const envHtml = isLoopbackOriginPage()
-    ? `<div class="env-switch" id="envSwitchGroup" role="group" aria-label="切换数据库环境">
-        <button class="env-btn is-local${dbMode === "local" ? " active" : ""}" data-switch-db="local" aria-pressed="${dbMode === "local"}" type="button" title="本机测试库（演练环境，严禁向真实抖店写操作）">本机测试</button>
-        <button class="env-btn is-staging${dbMode === "staging" ? " active" : ""}" data-switch-db="staging" aria-pressed="${dbMode === "staging"}" type="button"${hasStaging ? "" : " hidden disabled"} title="线上测试库（云端预发，仅白名单测试款可写真实抖店）">线上测试</button>
-        <button class="env-btn is-prod${dbMode === "prod" ? " active" : ""}" data-switch-db="prod" aria-pressed="${dbMode === "prod"}" type="button"${hasProd ? "" : " disabled"} title="${esc(prodTitle)}">线上正式</button></div>`
-    : `<span class="env-pill-static ${dbMode === "staging" ? "is-staging" : "is-prod"}" title="${dbMode === "staging" ? "当前连接线上测试库（云端预发）" : "当前连接线上正式库（生产环境）"}">${dbMode === "staging" ? "线上测试" : "线上正式"}</span>`;
+  const hasStaging = hasDistinctStagingEndpoint();
+  const dual = computeDualEnvState();
+  const envHtml = renderEnvCapsuleAndPopover(dual, hasProd, hasStaging);
+  const rescueBannerHtml = renderEnvRescueBanner(dual, hasProd);
   const navBtns = primaryTabs.map((item) => {
     const act = activeParent === item.key, pill = item.key === "inbox" && openCnt > 0 ? `<span class="nav-count-pill tabular">${openCnt}</span>` : "";
     return `<button class="seg-nav-btn tap-btn${act ? " active" : ""}" data-tab="${item.key}" aria-current="${act ? "page" : "false"}" type="button"><span>${esc(item.lbl)}</span>${pill}</button>`;
   }).join("");
-  root.innerHTML = `<header class="glass-topbar app-topbar env-is-${esc(dbMode)} tabular" id="topChromeHeader">
+  root.innerHTML = `<header class="glass-topbar app-topbar env-is-${esc(dbMode)}${dual.kind === "split_ws_on_local" ? " env-is-split" : ""} tabular" id="topChromeHeader">
     <div class="glass-topbar-inner">
       <div class="topbar-brand-group"><span class="topbar-brand-title">无限天真</span><span class="topbar-version-tag tabular" id="appVersionBadge" title="前端版本 v${esc(APP_VERSION)} · 构建日期 ${esc(APP_BUILD_DATE)} · 当前：${dbMode === "local" ? "开发版" : "正式版"}">v${esc(APP_VERSION)}</span>${envHtml}</div>
       <nav class="seg-nav desktop-nav-seg" aria-label="主导航">${navBtns}</nav>
@@ -1182,7 +1382,7 @@ export function renderAll() {
       </div>
     </div>
     <nav class="mobile-nav-row" aria-label="移动端主导航"><div class="seg-nav">${navBtns}</div></nav>
-  </header><div class="main-shell"><div class="workspace-pane">${tabHtml}</div></div>`;
+  </header>${rescueBannerHtml}<div class="main-shell"><div class="workspace-pane">${tabHtml}</div></div>`;
   if (typeof window !== "undefined" && window.scrollY > 4) byId("topChromeHeader")?.classList.add("is-scrolled");
   restoreActiveFocus(focusSnap);
 }
@@ -1201,6 +1401,14 @@ export function renderAuthModalBody() {
   const el = byId("authModalBody"), cfg = getSettingsDefaults(), dbMode = getActiveDbMode();
   const modeMeta = DB_MODE_META[dbMode] || DB_MODE_META.local;
   const envBadge = badge(modeMeta.badgeCls, modeMeta.label);
+  const showPersist30d = dbMode !== "local" || STATE.pendingProdSwitchAfterLogin;
+  const errHtml = STATE.authInlineError
+    ? `<div id="authInlineError" class="field-error" role="alert">${esc(STATE.authInlineError)}</div>`
+    : "";
+  const persistHtml = showPersist30d
+    ? `<label class="inline-chk fs-xs"><input type="checkbox" id="chkAuthPersist30d" ${STATE.authIssue30dDevice !== false ? "checked" : ""} /><span>同时签发 30 天免密设备凭证并写入本机电脑助手</span></label>`
+    : "";
+  const submitLabel = STATE.pendingProdSwitchAfterLogin ? "验证口令并切回正式云端" : "验证口令并登录";
   el.innerHTML = isAdminAuthed()
     ? `${subBox(`${kv("当前数据库", envBadge)}${kv("当前登录账号", `<strong>${esc(STATE.adminUser)}</strong>`)}
         ${kv("后台网关地址", `<span class="mono-code">${esc(STATE.endpointUrl)}</span>`)}
@@ -1208,24 +1416,26 @@ export function renderAuthModalBody() {
         ${kv("有效授权设备", `<strong>${cfg.devices.filter((d) => d.active).length} 台</strong>`)}`)}
       <div class="fx-e">${btn("btn-soft btn-sm", "去管理设备配对", 'id="btnAuthGoSettings"')}${btn("btn-danger btn-sm", "退出登录 / 锁屏", 'id="btnAdminLogout"')}</div>`
     : `<div class="kv-line"><span class="q-sub">目标数据库</span>${envBadge}</div>
-      ${dlgFld("inpAuthPasscode", "运营口令（Passcode）", '<input id="inpAuthPasscode" type="password" placeholder="输入运营口令" autocomplete="current-password" />')}
+      ${dlgFld("inpAuthPasscode", "运营口令（Passcode）", `<input id="inpAuthPasscode" type="password" placeholder="输入运营口令（至少 8 位）" autocomplete="current-password"${STATE.authInlineError ? ' class="has-err" aria-invalid="true"' : ""} />${errHtml}`)}
+      ${persistHtml}
       <details><summary class="q-sub" style="cursor:pointer;user-select:none">高级：查看或修改后台网关地址</summary>
         <div style="margin-top:6px">${dlgFld("inpAuthEndpoint", "CloudBase / 本地 HTTP 网关地址", `<input id="inpAuthEndpoint" value="${esc(STATE.endpointUrl || `${location.origin}/wxtz-api`)}" />`)}</div></details>
-      <div class="fx-e">${btn("btn-primary btn-sm", "验证口令并登录", 'id="btnAdminLoginSubmit"')}</div>`;
+      <div class="fx-e">${btn("btn-primary btn-sm", submitLabel, 'id="btnAdminLoginSubmit"')}</div>`;
 }
 
 export function renderSafeStockModalBody() {
   const s = STATE.safeStock, tax = getTaxMetrics(), entries = s.plan ? Object.entries(s.plan) : [];
   const rem = Math.max(0, tax.brakeYuan - tax.salesYuan), fmt = (n, d = 0) => n.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const wsDis = !STATE.wsOnline ? ' disabled title="需先连接本机电脑助手"' : "";
   const planHtml = entries.length ? `<div class="section-split">${entries.map(([sku, v]) =>
     subBox(`<div class="kv-line"><strong>${esc(sku)}</strong>${badge("b-brand", `推荐可售 ${v.totalSafeQty} 件`)}</div><div class="q-sub">现货余货 ${v.readyStock} + 排产净产能 ${v.craftCapacity}</div>`),
-  ).join("")}</div>` : `<div class="q-sub">点击「立即从云端演算」读取实时产能与余货上限。</div>`;
+  ).join("")}</div>` : `<div class="q-sub">点击「重新实时演算可售库存」读取实时产能与余货上限。</div>`;
   byId("safeStockBody").innerHTML = `<div class="form-grid-2">
-      ${dlgFld("inpSsHorizon", "制作窗口天数 H（天）", `<input id="inpSsHorizon" type="number" min="1" max="15" value="${s.horizonDays}" />`)}
+      ${dlgFld("inpSsHorizon", "制作窗口天数 H（天）", `<input id="inpSsHorizon" type="number" min="1" max="30" value="${s.horizonDays}" />`)}
       ${dlgFld("inpSsWeight", `主款 sasa 工时占比（%，papa 自动 ${100 - s.sasaWeightPct}%）`, `<input id="inpSsWeight" type="number" min="0" max="100" step="5" value="${s.sasaWeightPct}" />`)}
-    </div><div class="fx">${btn("btn-soft btn-xs", "重新实时演算可售库存", 'id="btnSsCalc"')}${btn("btn-ghost btn-xs", "下载官方 .xlsx 库存表", 'id="btnSsXlsx"')}</div>${planHtml}
+    </div><div class="fx">${btn("btn-soft btn-xs", "重新实时演算可售库存", 'id="btnSsCalc"')}${btn("btn-ghost btn-xs", "下载官方 .xlsx 库存表", `id="btnSsXlsx"${wsDis}`)}</div>${planHtml}
     <div class="${tax.salesYuan >= tax.warnYuan ? "guard-note" : "transparent-box"}">本月已卖 ¥${fmt(tax.salesYuan, 2)} · 提醒线 ¥${fmt(tax.warnYuan)} · 刹车线 ¥${fmt(tax.brakeYuan)}（距刹车还剩 ¥${fmt(rem)}）</div>
-    <div class="modal-foot">${btn("btn-ghost btn-sm", "关闭", 'id="btnSsCancel"')}${btn("btn-primary btn-sm", "通过本机助手同步库存到抖店", 'id="btnSsPush"')}</div>`;
+    <div class="modal-foot">${btn("btn-ghost btn-sm", "关闭", 'id="btnSsCancel"')}${btn("btn-primary btn-sm", "通过本机助手同步库存到抖店", `id="btnSsPush"${wsDis}`)}</div>`;
 }
 
 export function renderOfflineShipModalBody() {

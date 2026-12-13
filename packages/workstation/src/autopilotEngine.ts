@@ -4,6 +4,7 @@ import {
   classifyWorkstationFault,
   computeTaxBrakeSafeStock,
   evaluateAftersaleGuard,
+  extractWeaverShortCode,
   formatCstHm,
   formatCstYmd,
   inferEnvStageFromUrl,
@@ -50,7 +51,7 @@ import {
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import { errMsg } from "./fsUtils.ts";
 import { LIGHT_SELF_CHECK_COOLDOWN_MS, runWorkstationSelfCheck, type SelfCheckMode, type SelfCheckReport } from "./selfCheck.ts";
-import { DispatchWalStuckError, sanitizeCloudSettings } from "./stateStore.ts";
+import { DispatchWalStuckError, sanitizeCloudSettings, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 
@@ -86,7 +87,14 @@ export interface WorkstationConfig {
   dispatchTimeCst?: string; syncMode?: WorkstationSyncMode; csvHotFolderDir?: string;
   onlinePostDirectRpc?: boolean; enableFrontierPush?: boolean; autoCancelUnpickedRefunds?: boolean;
   autoSkipBadAddress?: boolean; autoResumeAfterVerify?: boolean; autoReconcileDaily?: boolean; desktopNotifyEnabled?: boolean;
-  alertWebhookUrl?: string; alertWebhookEnabled?: boolean;
+  alertWebhookUrl?: string; alertWebhookEnabled?: boolean; prodEndpointLocked?: boolean;
+}
+export interface ProdSwitchStatusSnapshot {
+  prodEndpointUrl: string;
+  hasProdToken: boolean;
+  hasProdDeviceRefreshToken: boolean;
+  prodDeviceId?: string;
+  prodEndpointLocked: boolean;
 }
 export interface CloudWorkstationSettings {
   doudian?: { driver?: ChannelDriverKind; shipPolicy?: "dual" | "single" | "manual"; presaleCoolMin?: number; spotCoolMin?: number };
@@ -104,6 +112,7 @@ export interface WorkstationStateSnapshot {
     hasAlertWebhook: boolean;
     alertWebhookMasked: string;
   };
+  prodSwitchStatus?: ProdSwitchStatusSnapshot;
   cloudSettings?: CloudWorkstationSettings;
   riskPaused?: {
     kind: "captcha" | "auth_expired";
@@ -192,7 +201,7 @@ const VALID_TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const BOOL_CONFIG_KEY_SET: ReadonlySet<keyof WorkstationConfig> = new Set([
   "autopilotEnabled", "enableAutoStockCruise", "onlinePostDirectRpc", "enableFrontierPush",
   "autoCancelUnpickedRefunds", "autoSkipBadAddress", "autoResumeAfterVerify",
-  "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled",
+  "autoReconcileDaily", "desktopNotifyEnabled", "alertWebhookEnabled", "prodEndpointLocked",
 ]);
 const TIME_CST_CONFIG_KEY_SET: ReadonlySet<keyof WorkstationConfig> = new Set([
   "reconcileTimeCst", "morningDispatchTimeCst", "dispatchTimeCst",
@@ -311,6 +320,7 @@ export class WorkstationAutopilotEngine {
   private lastAlertDelivery?: WorkstationStateSnapshot["lastAlertDelivery"];
   private lastHeartbeatHadCriticalHalt = false;
   private exceptions: WorkstationExceptionCard[] = []; private recentLogs: WorkstationLogEntry[] = [];
+  private stashedProdExceptions: WorkstationExceptionCard[] | null = null;
   private timer?: NodeJS.Timeout; private dailyClockTimer?: NodeJS.Timeout;
   private frontierTimer?: NodeJS.Timeout; private riskRecoveryTimer?: NodeJS.Timeout;
   private heartbeatTimer?: NodeJS.Timeout; private riskClearedDailyTimer?: NodeJS.Timeout;
@@ -387,7 +397,7 @@ export class WorkstationAutopilotEngine {
       ...(opts.defaultHotFolderDir ? { csvHotFolderDir: opts.defaultHotFolderDir } : {}),
       onlinePostDirectRpc: true, enableFrontierPush: true, autoCancelUnpickedRefunds: true,
       autoSkipBadAddress: true, autoResumeAfterVerify: true, autoReconcileDaily: true, desktopNotifyEnabled: true,
-      alertWebhookUrl: "", alertWebhookEnabled: true,
+      alertWebhookUrl: "", alertWebhookEnabled: true, prodEndpointLocked: true,
       ...opts.initialConfig,
     };
     if (!opts.deferAutostart) this.restartScheduleIfNeeded();
@@ -521,7 +531,7 @@ export class WorkstationAutopilotEngine {
     this.emit();
   }
 
-  updateConfig(patch: Partial<WorkstationConfig>): WorkstationStateSnapshot {
+  updateConfig(patch: Partial<WorkstationConfig>, opts?: { deferSideEffects?: boolean }): WorkstationStateSnapshot {
     const changedKeys: Array<keyof WorkstationConfig> = [];
     const nextPatch: Partial<WorkstationConfig> = {};
     for (const key of Object.keys(patch) as Array<keyof WorkstationConfig>) {
@@ -583,6 +593,11 @@ export class WorkstationAutopilotEngine {
     this.config = { ...this.config, ...nextPatch };
     if (changedKeys.some((k) => SELF_CHECK_RELEVANT_KEYS.has(k))) this.lastSelfCheck = undefined;
     this.opts.onConfigPersist?.(this.getConfig());
+    if (opts?.deferSideEffects) {
+      this.clearTimers();
+      this.log("info", `工作站配置已更新（驱动：${this.config.channelDriver}，档位：${this.config.autopilotMode}）`);
+      return this.getSnapshot();
+    }
     const timerAffectingChanged = changedKeys.some(
       (k) => k === "autopilotEnabled" || k === "syncIntervalMin" || k === "enableFrontierPush" || k === "autoResumeAfterVerify" || k === "deviceRefreshToken",
     );
@@ -637,8 +652,15 @@ export class WorkstationAutopilotEngine {
     this.emit();
   }
 
+  private syncHeartbeatAfterCriticalClear(): void {
+    if (this.lastHeartbeatHadCriticalHalt && !this.exceptions.some((e) => e.kind === "dispatch_wal_stuck" || e.kind === "daily_slot_exhausted")) {
+      void this.sendCloudHeartbeat();
+    }
+  }
+
   resolveException(id: string): WorkstationStateSnapshot {
     this.exceptions = this.exceptions.filter((e) => e.id !== id);
+    this.syncHeartbeatAfterCriticalClear();
     this.emit();
     return this.getSnapshot();
   }
@@ -652,6 +674,7 @@ export class WorkstationAutopilotEngine {
       delete this.dailySlotFailures.dispatch;
       this.exceptions = this.exceptions.filter((e) => !(e.kind === "daily_slot_exhausted" && !e.detail.includes("（reconcile）")));
     }
+    this.syncHeartbeatAfterCriticalClear();
     this.log(
       "warn",
       removedCheckpoint
@@ -670,6 +693,139 @@ export class WorkstationAutopilotEngine {
       this.riskClearedDailyTimer.unref?.();
     }
     return this.getSnapshot();
+  }
+
+  resetEnvironmentTransientState(
+    targetStage: "prod" | "local" | "staging",
+    opts?: { fromStage?: "prod" | "local" | "staging"; deferScheduleWake?: boolean },
+  ): { clearedExceptionsCount: number; resetDailySlots: boolean } {
+    this.dailySlotFailures = {};
+    this.missedDispatchCatchupFailures = { dateKey: "", count: 0 };
+    this.missedDispatchCatchupNextRetryAt = 0;
+    this.missedCatchupExhaustedDateKey = undefined;
+    const isDoudianOnlyPause = this.riskPaused?.source === "doudian";
+    const beforeCount = this.exceptions.length;
+    this.exceptions = this.exceptions.filter((e) => {
+      if (e.kind === "daily_slot_exhausted") return false;
+      if (e.kind === "auth_expired" && !isDoudianOnlyPause) return false;
+      if (
+        e.kind === "system_error" &&
+        (e.sourcePhase === "sync_orders" ||
+          e.sourcePhase === "reconciling" ||
+          e.sourcePhase === "sync_stock" ||
+          /fetch failed|ECONNREFUSED|Cloud HTTP|127\.0\.0\.1|localhost/i.test(e.detail))
+      ) {
+        return false;
+      }
+      return true;
+    });
+    let clearedExceptionsCount = beforeCount - this.exceptions.length;
+    const envScopedBizKinds = new Set<WorkstationExceptionCard["kind"]>([
+      "making_refund_alert",
+      "dispatch_ready",
+      "awaiting_confirm",
+      "freight_over_limit",
+      "dispatch_blocked",
+    ]);
+    if (targetStage === "local" && opts?.fromStage === "prod") {
+      this.stashedProdExceptions = this.exceptions
+        .filter((e) => envScopedBizKinds.has(e.kind))
+        .map((e) => ({ ...e }));
+      this.exceptions = this.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
+    } else if (targetStage === "prod" && this.stashedProdExceptions !== null) {
+      if (opts?.fromStage !== "prod") {
+        const beforeLocalPrune = this.exceptions.length;
+        this.exceptions = this.exceptions.filter((e) => !envScopedBizKinds.has(e.kind));
+        clearedExceptionsCount += beforeLocalPrune - this.exceptions.length;
+      }
+      const existingIds = new Set(this.exceptions.map((e) => e.id));
+      for (const saved of this.stashedProdExceptions) {
+        if (!existingIds.has(saved.id)) {
+          this.exceptions.push({ ...saved });
+          existingIds.add(saved.id);
+        }
+      }
+      this.stashedProdExceptions = null;
+    }
+    if (this.riskPaused?.source === "cloud") {
+      const preservedCaptchas = this.exceptions.filter((e) => e.kind === "captcha");
+      this.clearRiskPause("manual_resume", { deferWake: opts?.deferScheduleWake === true });
+      if (preservedCaptchas.length > 0) {
+        const existingIds = new Set(this.exceptions.map((e) => e.id));
+        for (const cap of preservedCaptchas) {
+          if (!existingIds.has(cap.id)) this.exceptions.push(cap);
+        }
+      }
+    }
+    this.log("info", `已切换云端环境至 ${targetStage}，清理 ${clearedExceptionsCount} 条瞬态异常并重置当日槽位锁`);
+    this.emit();
+    return { clearedExceptionsCount, resetDailySlots: true };
+  }
+
+  finalizeEnvironmentSwitch(opts?: { skipHeartbeat?: boolean }): void {
+    this.restartScheduleIfNeeded(opts?.skipHeartbeat === true);
+    this.emit();
+    if (!this.isRunning() && !this.riskPaused && !this.manualStopped && this.config.autopilotEnabled) {
+      this.fireOnIdleIfReady();
+    }
+  }
+
+  exportEnvironmentRuntimeSlot(): Omit<PersistedEnvRuntimeSlot, "syncCursors"> {
+    const dailySchedule: NonNullable<PersistedEnvRuntimeSlot["dailySchedule"]> = {
+      ...(this.dailySuccessDateKeys.reconcile ? { lastReconcileDateKey: this.dailySuccessDateKeys.reconcile } : {}),
+      ...(this.dailySuccessDateKeys.morning_dispatch ? { lastMorningDispatchDateKey: this.dailySuccessDateKeys.morning_dispatch } : {}),
+      ...(this.dailySuccessDateKeys.dispatch ? { lastDispatchDateKey: this.dailySuccessDateKeys.dispatch } : {}),
+    };
+    const syncedStock = Object.fromEntries(this.lastSyncedTargetStockBySku.entries());
+    const hashes = { ...this.processedCsvHashes };
+    return {
+      ...(Object.keys(dailySchedule).length > 0 ? { dailySchedule } : {}),
+      ...(this.lastDeltaProbe ? { lastDeltaProbe: { ...this.lastDeltaProbe } } : {}),
+      ...(this.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: this.lastAutoStockCruiseAt } : {}),
+      ...(Object.keys(syncedStock).length > 0 ? { lastSyncedTargetStockBySku: syncedStock } : {}),
+      ...(this.cloudSettings ? { cloudSettings: { ...this.cloudSettings } } : {}),
+      ...(Object.keys(hashes).length > 0 ? { processedCsvHashes: hashes } : {}),
+    };
+  }
+
+  swapEnvironmentRuntimeSlot(slot?: PersistedEnvRuntimeSlot): void {
+    this.dailySuccessDateKeys = {
+      ...(slot?.dailySchedule?.lastReconcileDateKey ? { reconcile: slot.dailySchedule.lastReconcileDateKey } : {}),
+      ...(slot?.dailySchedule?.lastMorningDispatchDateKey ? { morning_dispatch: slot.dailySchedule.lastMorningDispatchDateKey } : {}),
+      ...(slot?.dailySchedule?.lastDispatchDateKey ? { dispatch: slot.dailySchedule.lastDispatchDateKey } : {}),
+    };
+    this.dailyAnnouncedDateKeys = {};
+    this.lastMissedDispatchCatchupDateKey = undefined;
+    this.lastMissedDispatchAnnouncedDateKey = undefined;
+    this.missedDispatchCatchupNextRetryAt = 0;
+    this.missedDispatchCatchupFailures = { dateKey: "", count: 0 };
+    this.missedCatchupExhaustedDateKey = undefined;
+    this.lastUrgentRelayCheckAt = 0;
+    this.lastUrgentAnnouncedSignature = undefined;
+    this.urgentRelayFailures = { dateKey: "", count: 0, nextRetryAt: 0 };
+    this.urgentRelayExhaustedDateKey = undefined;
+    this.urgentBlockedWeaverDateById.clear();
+    this.cancelPickupCooldownUntil.clear();
+    this.cloudHasPendingCancelPickup = false;
+    this.hasPendingAutoCancelRetry = false;
+    this.cloudSettings = slot?.cloudSettings ? sanitizeCloudSettings(slot.cloudSettings) : undefined;
+    this.lastCloudSettingsSyncedAt = 0;
+    this.processedCsvHashes = { ...(slot?.processedCsvHashes ?? {}) };
+    this.lastHotFolderScan = undefined;
+    this.lastDeltaProbe = slot?.lastDeltaProbe ? { ...slot.lastDeltaProbe } : undefined;
+    this.lastSyncedDeltaProbe = undefined;
+    this.lastAutoStockCruiseAt = typeof slot?.lastAutoStockCruiseAt === "number" && slot.lastAutoStockCruiseAt > 0 ? slot.lastAutoStockCruiseAt : 0;
+    this.nextAutoStockCruiseAt = this.lastAutoStockCruiseAt > 0 ? this.lastAutoStockCruiseAt + 60 * 60_000 : 0;
+    this.lastSyncedTargetStockBySku.clear();
+    if (slot?.lastSyncedTargetStockBySku) {
+      for (const [sku, qty] of Object.entries(slot.lastSyncedTargetStockBySku)) {
+        const cleanSku = String(sku ?? "").trim().toUpperCase();
+        if (cleanSku && typeof qty === "number" && Number.isFinite(qty) && qty >= 0) {
+          this.lastSyncedTargetStockBySku.set(cleanSku, Math.floor(qty));
+        }
+      }
+    }
+    this.emit();
   }
 
   private recordAlertDelivery(kind: string, res: WorkstationAlertDeliveryResult): void {
@@ -1061,7 +1217,7 @@ export class WorkstationAutopilotEngine {
     this.emit();
   }
 
-  clearRiskPause(recoveryMethod: "auto_probe" | "manual_resume" = "manual_resume"): void {
+  clearRiskPause(recoveryMethod: "auto_probe" | "manual_resume" = "manual_resume", opts?: { deferWake?: boolean }): void {
     const wasDoudianRisk = Boolean(this.riskPaused && this.riskPaused.source !== "cloud");
     if (this.riskPaused?.incidentId) this.opts.forensics?.markIncidentResolved(this.riskPaused.incidentId, recoveryMethod);
     this.riskPaused = undefined;
@@ -1079,7 +1235,7 @@ export class WorkstationAutopilotEngine {
       void this.sendCloudHeartbeat().catch(() => {});
     }
     this.emit();
-    if (!this.isRunning()) {
+    if (!this.isRunning() && !opts?.deferWake) {
       this.fireOnIdleIfReady();
       if (this.riskClearedDailyTimer) clearTimeout(this.riskClearedDailyTimer);
       this.riskClearedDailyTimer = setTimeout(() => {
@@ -1444,7 +1600,7 @@ export class WorkstationAutopilotEngine {
     return snap;
   }
 
-  private restartScheduleIfNeeded(): void {
+  private restartScheduleIfNeeded(skipImmediateHeartbeat = false): void {
     this.clearTimers();
     if (this.disposed || !this.config.autopilotEnabled) return;
     const mkTimer = (fn: () => Promise<unknown>, ms: number) => {
@@ -1457,7 +1613,7 @@ export class WorkstationAutopilotEngine {
     const hb = setInterval(() => { if (!this.disposed) void this.sendCloudHeartbeat().catch(() => {}); }, CLOUD_HEARTBEAT_INTERVAL_MS);
     hb.unref();
     this.heartbeatTimer = hb;
-    void this.sendCloudHeartbeat().catch(() => {});
+    if (!skipImmediateHeartbeat) void this.sendCloudHeartbeat().catch(() => {});
     this.scheduleNextRiskRecoveryProbe();
   }
 
@@ -2698,6 +2854,9 @@ export class WorkstationAutopilotEngine {
           return emptyRes;
         }
         const weaverNos = (queuedGroups ?? []).map((g) => String(g.weaverNo ?? "").trim()).filter(Boolean);
+        if (isStagingLive && (queuedGroups ?? []).some((g) => !String(g.weaverNo ?? "").trim())) {
+          weaverNos.push("__MISSING_WEAVER_NO__");
+        }
         this.assertEngineWriteAllowed("dispatch_submit", {
           sourceCloudEndpointUrl: dispatchSrc,
           sourceEnvStage: dispatchSrcStage,
@@ -2778,6 +2937,7 @@ export class WorkstationAutopilotEngine {
             e.kind !== "dispatch_blocked" &&
             !(e.kind === "daily_slot_exhausted" && !e.detail.includes("（reconcile）")),
         );
+        this.syncHeartbeatAfterCriticalClear();
         if (submitMode === "full_auto") {
           const doneMs = this.nowFn();
           const doneDateKey = formatCstYmd(doneMs);
@@ -2915,6 +3075,7 @@ export class WorkstationAutopilotEngine {
             !(e.kind === "daily_slot_exhausted" && e.detail.includes("（reconcile）")) &&
             !(e.kind === "dispatch_blocked" && e.title.includes("未回传运单")),
         );
+        this.syncHeartbeatAfterCriticalClear();
       }
       this.notifyHumanAlert(
         "reconcile_done",
@@ -2935,9 +3096,12 @@ export class WorkstationAutopilotEngine {
       async () => {
         if (!String(action.kind).startsWith("verify_")) {
           await this.ensureCloudEnvStageResolved();
-          const weaverNo = String(action.weaverNo ?? "").trim();
+          const weaverNos = [...new Set([
+            String(action.weaverNo ?? "").trim(),
+            "alias" in action ? (extractWeaverShortCode(action.alias ?? "") ?? "") : "",
+          ].filter(Boolean))];
           this.assertEngineWriteAllowed("address_sync", {
-            ...(weaverNo ? { target: { weaverNos: [weaverNo] } } : {}),
+            ...(weaverNos.length > 0 ? { target: { weaverNos } } : {}),
           });
         }
         const res = await this.opts.adapter.prepareWeaverAddressSync(action);
@@ -2977,6 +3141,7 @@ export class WorkstationAutopilotEngine {
               synced: true, ...(driverChanged ? { note: `已自动同步渠道驱动至 ${this.config.channelDriver}` } : {}),
             };
           },
+          sendCloudHeartbeat: () => this.sendCloudHeartbeat(),
           queueSnapshot: opts.queueSnapshot,
           activeCriticalExceptionCount: this.exceptions.filter((e) => e.severity === "critical" && e.kind !== "auth_expired" && e.kind !== "captcha").length,
           healedNotes: opts.healedNotes, nowFn,

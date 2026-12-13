@@ -286,20 +286,26 @@ export function assertValidOrderCapture(orderCap: PassiveCaptureResult, label: s
   assertCaptureHealthy(orderCap, label);
   const failMsg = "按 Fail-Closed 中止防漏抓待发单";
   const matched = assertMatchedJson(orderCap, "/api/order/searchlist", label, "订单", failMsg);
-  let maxTotal = 0, totalRawItems = 0;
+  let maxTotal = 0;
+  const seenOrderKeys = new Set<string>();
   for (const r of matched) {
     const body = r.body as Record<string, unknown>;
     const rawItems = Array.isArray(body.data) ? body.data : isRecord(body.data) && Array.isArray(body.data.list) ? body.data.list : null;
     if (!rawItems) {
       throw new Error(`${label}订单接口响应缺少 data/list 列表字段，${failMsg}`);
     }
-    totalRawItems += rawItems.length;
+    for (const item of rawItems) {
+      const rec = isRecord(item) ? item : {};
+      const oid = String(rec.sku_order_id ?? rec.order_id ?? rec.shop_order_id ?? rec.id ?? "").trim();
+      seenOrderKeys.add(oid || JSON.stringify(item));
+    }
     const t = Number((isRecord(body.data) ? (body.data.total ?? body.data.count) : undefined) ?? body.total ?? body.count ?? 0);
     if (Number.isFinite(t) && t > maxTotal) maxTotal = t;
   }
+  const uniqueOrderCount = seenOrderKeys.size;
   const cleanWatermark = orderCap.stopReason === "watermark_reached" && !orderCap.truncated;
-  if (orderCap.truncated || (!cleanWatermark && maxTotal > 0 && totalRawItems < maxTotal)) {
-    throw new Error(`${label}订单分页采集不完整（已读 ${totalRawItems} / 总计 ${maxTotal || "?"}，truncated=${Boolean(orderCap.truncated)}），${failMsg}（建议切定时导出 CSV 模式）`);
+  if (orderCap.truncated || (!cleanWatermark && maxTotal > 0 && uniqueOrderCount < maxTotal)) {
+    throw new Error(`${label}订单分页采集不完整（已读 ${uniqueOrderCount} / 总计 ${maxTotal || "?"}，truncated=${Boolean(orderCap.truncated)}），${failMsg}（建议切定时导出 CSV 模式）`);
   }
   return matched;
 }
@@ -307,13 +313,21 @@ export function assertValidOrderCapture(orderCap: PassiveCaptureResult, label: s
 export function assertValidAftersaleCapture(afterCap: PassiveCaptureResult, label: string): PassiveCaptureResult["responses"] {
   const failMsg = "按 Fail-Closed 中止防漏拦退单";
   const matched = assertMatchedJson(afterCap, "/after_sale/pc/list", label, "售后", failMsg);
-  let maxTotal = 0, totalRawItems = 0, sumFirstPageTotals = 0, firstPageCount = 0;
+  let maxTotal = 0, sumFirstPageTotals = 0, firstPageCount = 0;
+  const seenAftersaleKeys = new Set<string>();
   for (const r of matched) {
     const body = r.body as Record<string, unknown>;
     const data = isRecord(body.data) ? body.data : body;
     const rawItems = Array.isArray(data.items) ? data.items : Array.isArray(data.list) ? data.list : Array.isArray(body.data) ? body.data : null;
     if (!rawItems) throw new Error(`${label}售后接口响应缺少 items/list 列表字段，${failMsg}`);
-    totalRawItems += rawItems.length;
+    for (const item of rawItems) {
+      const rec = isRecord(item) ? item : {};
+      const afInfo = isRecord(rec.after_sale_info) ? rec.after_sale_info : isRecord(rec.aftersale_info) ? rec.aftersale_info : {};
+      const aid = String(
+        afInfo.after_sale_id ?? afInfo.aftersale_id ?? rec.after_sale_id ?? rec.aftersale_id ?? rec.id ?? rec.related_id ?? rec.sku_order_id ?? rec.order_id ?? "",
+      ).trim();
+      seenAftersaleKeys.add(aid || JSON.stringify(item));
+    }
     const t = Number(data.total ?? data.count ?? body.total ?? body.count ?? 0);
     const validT = Number.isFinite(t) && t > 0 ? t : 0;
     if (validT > maxTotal) maxTotal = validT;
@@ -322,12 +336,13 @@ export function assertValidAftersaleCapture(afterCap: PassiveCaptureResult, labe
       sumFirstPageTotals += validT;
     }
   }
+  const uniqueAftersaleCount = seenAftersaleKeys.size;
   const reportedTotal = typeof afterCap.totalReported === "number" && Number.isFinite(afterCap.totalReported) ? afterCap.totalReported : 0;
   const expectedTotal = Math.max(maxTotal, reportedTotal, firstPageCount > 1 ? sumFirstPageTotals : 0);
   const cleanWatermark = afterCap.stopReason === "watermark_reached" && !afterCap.truncated;
-  if (afterCap.truncated || (!cleanWatermark && expectedTotal > 0 && totalRawItems < expectedTotal)) {
+  if (afterCap.truncated || (!cleanWatermark && expectedTotal > 0 && uniqueAftersaleCount < expectedTotal)) {
     const csvHint = afterCap.overflowSuggestedCsv || expectedTotal > 800 ? "（单量超页面直抓阈值，建议切定时导出 CSV 模式）" : "";
-    throw new Error(`${label}售后分页采集不完整（已读 ${totalRawItems} / 总计 ${expectedTotal || "?"}，truncated=${Boolean(afterCap.truncated)}），${failMsg}${csvHint}`);
+    throw new Error(`${label}售后分页采集不完整（已读 ${uniqueAftersaleCount} / 总计 ${expectedTotal || "?"}，truncated=${Boolean(afterCap.truncated)}），${failMsg}${csvHint}`);
   }
   return matched;
 }
@@ -414,6 +429,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         try { await this.opts.cloud.invoke("admin.bindStyleDoudianProduct", item); } catch {}
       }
     }
+  }
+
+  getSyncCursors(): SyncCursorsState {
+    return { ...this.syncCursors };
+  }
+
+  setSyncCursors(next?: SyncCursorsState): void {
+    this.syncCursors = { ...(next ?? {}) };
   }
 
   private updateSyncCursors(patch: SyncCursorsState): void {

@@ -37,11 +37,15 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : null;
     if (body.login_code === 1 || String(body.login_code ?? "").trim() === "1") return { kind: "auth_expired", reason: "login_code_1" };
-    const rawCode = body.code ?? body.err_no ?? body.errno ?? body.st ?? body.status_code;
-    const codeStr = rawCode === undefined || rawCode === null ? "" : String(rawCode).trim();
-    if (codeStr && (AUTH_CODE_SET.has(codeStr) || AUTH_CODE_RE.test(codeStr))) return { kind: "auth_expired", reason: "biz_code_" + codeStr };
-    if (codeStr === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
-    if (codeStr === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
+    const codeCandidates = [body.code, body.err_no, body.errno, body.st, body.status_code, body.sub_code];
+    for (const rc of codeCandidates) {
+      if (rc === undefined || rc === null) continue;
+      const cs = String(rc).trim();
+      if (!cs || cs === "0") continue;
+      if (AUTH_CODE_SET.has(cs) || AUTH_CODE_RE.test(cs)) return { kind: "auth_expired", reason: "biz_code_" + cs };
+      if (cs === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
+      if (cs === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
+    }
     const rawVt = String(data?.verify_type ?? body.verify_type ?? "").trim();
     if (rawVt && rawVt !== "0") return { kind: "captcha", reason: "verify_type_" + rawVt, verifyType: rawVt };
     const isNonEmptyVerifyPayload = (v) => {

@@ -26,7 +26,7 @@ const SERVICES = {
   admin: {
     key: "admin", label: "com.wxtz.admin-dev", title: "本地网页运营总控台 (:3880)",
     port: 3880, scriptRel: "scripts/dev-server.ts", healthUrl: "http://127.0.0.1:3880/",
-    env: { WXTZ_DEV_HOST: process.env.WXTZ_DEV_HOST?.trim() || "127.0.0.1" },
+    env: { WXTZ_DEV_HOST: process.env.WXTZ_DEV_HOST?.trim() || "127.0.0.1", WXTZ_DEV_AUTO_CRON: "1" },
   },
 };
 

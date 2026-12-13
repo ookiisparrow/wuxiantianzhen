@@ -1,7 +1,16 @@
 export const APP_VERSION = "1.0.4";
 export const APP_BUILD_DATE = "2026-12-12";
-export const WORKSTATION_HTTP = "http://127.0.0.1:3881";
-export const WORKSTATION_WS = "ws://127.0.0.1:3881";
+export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
+  try {
+    if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return 3881;
+    const raw = new URLSearchParams(String(loc.search || "")).get("wsPort") || "";
+    const p = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : 3881;
+  } catch { return 3881; }
+}
+const _WS_PORT = resolveLoopbackWorkstationPort();
+export const WORKSTATION_HTTP = `http://127.0.0.1:${_WS_PORT}`;
+export const WORKSTATION_WS = `ws://127.0.0.1:${_WS_PORT}`;
 export const JWT_SESSION_KEY = "wxtz_admin_jwt_v2";
 export const CLOUD_JWT_SESSION_KEY = "wxtz_admin_cloud_jwt_v2";
 export const STAGING_JWT_SESSION_KEY = "wxtz_admin_staging_jwt_v2";
@@ -150,7 +159,7 @@ function initialAuthedState() {
     },
     analytics: { styleMetrics: [], excessStock: { weaverExcessQty: 0, returnStationQty: 0, totalQty: 0 }, auditLogs: [] },
     tickets: [], tasks: [], resolvedToday: [], selectedId: "",
-    kitTrackingById: {}, kitTrackErrorById: {}, csSelectedId: "", csDraft: "", csLookupCard: null,
+    kitTrackingById: {}, kitTrackErrorById: {}, csSelectedId: "", csDraft: "", csLookupQuery: "", csLookupCard: null,
     activeSettleBatchId: "", csvOrderRows: [], csvRefundRows: undefined, csvClosedRefundExternalIds: [], csvClosedRefundEntries: [],
     csvOrderFileName: "", csvRefundFileName: "", csvStep12Summary: "", csvLogRows: [], csvLogFileName: "",
     csvStep3Summary: "", csvBills: [], csvBillFileName: "", csvStep4Summary: "",
@@ -172,8 +181,10 @@ export const STATE = {
   yarnWeekKey: "2026W48", csvZeroRefund: false, csvAutoDispatchNow: false,
   safeStock: { horizonDays: 5, sasaWeightPct: 70, plan: null, pushedSummary: "" },
   offlineShipWeaverId: "", newDeviceType: "win11_helper", newDeviceName: "",
-  bagBindWeaver: "", bagBindQty: 50, showLegalEditor: false, showAllLowBagQueue: false,
+  bagBindWeaver: "", bagBindQty: 50, showLegalEditor: false, showAllLowBagQueue: false, showWeaverRecruitFold: false,
   lbTaskId: "", lbPhotoIdx: 0, lbCompareRef: false, wsSyncWarning: "", healthError: "",
+  envPopoverOpen: false, envSwitching: false, envSwitchStepText: "", envRecoveredBannerText: "",
+  authIssue30dDevice: true, authInlineError: "", pendingProdSwitchAfterLogin: false,
 };
 
 export function addLog(txt) { STATE.logs.unshift({ t: formatCstHHMM(Date.now()), txt }); if (STATE.logs.length > 20) STATE.logs.length = 20; }
@@ -245,13 +256,20 @@ function isEquivalentLoopbackApi(configuredUrl, sameOriginApi) {
   } catch { return false; }
 }
 
-function normalizeComparableEndpoint(rawUrl) {
+export function normalizeComparableEndpoint(rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "";
   try {
     const u = new URL(clean);
     return `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
   } catch { return clean.toLowerCase().replace(/\/+$/, ""); }
+}
+
+export function hasDistinctStagingEndpoint() {
+  const st = String(STATE.stagingApiUrl || "").trim();
+  if (!isValidHttpUrl(st) || st.includes(DEFAULT_STAGING_ENV_ID)) return false;
+  const pr = String(STATE.prodApiUrl || DEFAULT_PROD_API_URL).trim();
+  return normalizeComparableEndpoint(st) !== normalizeComparableEndpoint(pr);
 }
 
 function isLoopbackApiUrl(rawUrl) {
@@ -287,6 +305,84 @@ export function getActiveDbMode() {
   return "prod";
 }
 
+export function formatEndpointShort(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return "未配置";
+  try {
+    const u = new URL(clean);
+    const h = u.hostname.toLowerCase();
+    if (h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1") {
+      return u.port ? `:${u.port}` : h;
+    }
+    const cloudMatch = h.match(/^([a-z0-9-]+?)(?:-\d+)?\.ap-[a-z0-9-]+\.app\.tcloudbase\.com$/);
+    if (cloudMatch) return cloudMatch[1];
+    return u.host.length > 28 ? `${u.host.slice(0, 26)}…` : u.host;
+  } catch {
+    return clean.length > 28 ? `${clean.slice(0, 26)}…` : clean;
+  }
+}
+
+export function inferEndpointStage(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean) return "";
+  if (isLoopbackApiUrl(clean)) return "local";
+  const norm = normalizeComparableEndpoint(clean);
+  const normProd = normalizeComparableEndpoint(STATE.prodApiUrl);
+  if (normProd && norm === normProd) return "prod";
+  const normStaging = normalizeComparableEndpoint(STATE.stagingApiUrl || DEFAULT_STAGING_API_URL);
+  if (norm.includes(DEFAULT_STAGING_ENV_ID) || (normStaging && norm === normStaging && normStaging !== normProd)) return "staging";
+  return isValidHttpUrl(clean) ? "prod" : "";
+}
+
+export function isWorkstationProdLockedAgainstLocal() {
+  const snap = STATE.wsSnapshot;
+  if (!snap || snap.cloudEnvStage !== "prod") return false;
+  const locked = snap.prodSwitchStatus?.prodEndpointLocked ?? (snap.config?.prodEndpointLocked !== false);
+  return Boolean(locked && getActiveDbMode() !== "prod");
+}
+
+export function computeDualEnvState() {
+  const webMode = getActiveDbMode();
+  const wsOnline = Boolean(STATE.wsOnline);
+  const snap = STATE.wsSnapshot;
+  const wsEndpointUrl = String(snap?.config?.cloudEndpointUrl || "").trim();
+  const wsEndpointShort = wsEndpointUrl ? formatEndpointShort(wsEndpointUrl) : "";
+  const rawStage = snap?.cloudEnvStage;
+  const wsStage = (rawStage === "prod" || rawStage === "staging" || rawStage === "local")
+    ? rawStage
+    : inferEndpointStage(wsEndpointUrl);
+  const prodLocked = Boolean(snap?.prodSwitchStatus?.prodEndpointLocked ?? (snap?.config?.prodEndpointLocked !== false));
+  const hasProdRefresh = Boolean(snap?.prodSwitchStatus?.hasProdDeviceRefreshToken || snap?.config?.hasDeviceRefreshToken);
+  const hbCheck = STATE.health?.checks?.workstationHeartbeat;
+  const heartbeatStale = hbCheck?.status === "red";
+  const heartbeatAgeMin = Math.round(Number(hbCheck?.metrics?.ageMin || 0));
+  const localRef = STATE.localDevApiUrl
+    || (typeof location !== "undefined" && isLoopbackOriginPage() ? `${location.origin}/wxtz-api` : "")
+    || (isLoopbackApiUrl(STATE.endpointUrl) ? STATE.endpointUrl : "http://127.0.0.1:3880/wxtz-api");
+  const hasWsInfo = wsOnline && Boolean(snap);
+  let kind = "local_drill";
+  if (hasWsInfo && wsStage !== "prod" && (
+    webMode === "prod"
+    || (webMode === "local" && Boolean(wsEndpointUrl) && !isEquivalentLoopbackApi(wsEndpointUrl, localRef))
+  )) {
+    kind = "split_ws_on_local";
+  } else if (webMode === "local" && hasWsInfo && wsStage === "prod") {
+    kind = "split_web_local_ws_prod";
+  } else if (webMode === "prod" && !wsOnline && heartbeatStale) {
+    kind = "prod_heartbeat_stale";
+  } else if (webMode === "prod") {
+    kind = "prod_synced";
+  } else if (webMode === "staging") {
+    kind = "staging_drill";
+  } else {
+    kind = "local_drill";
+  }
+  return {
+    kind, webMode, wsOnline, wsStage, wsEndpointUrl, wsEndpointShort,
+    prodLocked, hasProdRefresh, heartbeatStale, heartbeatAgeMin,
+  };
+}
+
 export async function refreshLoopbackWorkstationToken(force = false) {
   const bearer = String(STATE.localDevAdminToken || STATE.adminToken || "").trim();
   if (!isLoopbackOriginPage() || !bearer) return "";
@@ -302,6 +398,12 @@ export async function refreshLoopbackWorkstationToken(force = false) {
   return "";
 }
 
+/** @param {number | undefined} [weaverCount] */
+export function computeDispatchWaveTimeoutMs(weaverCount = 1) {
+  const n = Math.max(1, Math.floor(Number(weaverCount) || 1));
+  return Math.max(120_000, Math.min(2_400_000, 60_000 + n * 35_000));
+}
+
 export async function callWorkstation(route, body, reqOpts = {}) {
   const headers = workstationHeaders(body !== undefined ? { "Content-Type": "application/json" } : {});
   const signal = timeoutSignal(reqOpts.timeoutMs ?? 15_000, reqOpts.signal);
@@ -309,12 +411,31 @@ export async function callWorkstation(route, body, reqOpts = {}) {
   let res;
   try { res = await fetch(`${WORKSTATION_HTTP}${route}`, opts); }
   catch (err) { throw new Error(formatWorkstationError(err)); }
-  if ((res.status === 401 || res.status === 403) && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
+  let json;
+  try { json = await parseJsonResponse(res); }
+  catch (parseErr) {
+    if ((res.status === 401 || res.status === 403) && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
+      STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
+      if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
+    }
+    throw parseErr;
+  }
+  const errCode = typeof json?.code === "string" ? json.code : "";
+  const isWsAuthErr = (res.status === 401 || res.status === 403)
+    && errCode !== "PROD_AUTH_REQUIRED"
+    && errCode !== "PROD_ENDPOINT_LOCKED"
+    && (!errCode || errCode === "UNAUTHORIZED" || errCode === "FORBIDDEN");
+  if (isWsAuthErr && !reqOpts._retried && isLoopbackOriginPage() && isAdminAuthed()) {
     STATE.workstationToken = ""; localStorageSet(WS_TOKEN_STORAGE_KEY, "");
     if (await refreshLoopbackWorkstationToken(true)) return callWorkstation(route, body, { ...reqOpts, _retried: true });
   }
-  const json = await parseJsonResponse(res);
-  if (!json.ok) throw new Error(json.message || "本机工作站调用失败");
+  if (!json.ok) {
+    /** @type {Error & { code?: string, status?: number }} */
+    const err = new Error(json.message || "本机工作站调用失败");
+    if (errCode) err.code = errCode;
+    err.status = res.status;
+    throw err;
+  }
   return json.data;
 }
 let lastSyncedCredentialKey = "", pendingVisibilitySync = false, visibilityListenerBound = false;
@@ -329,6 +450,7 @@ function ensureVisibilitySyncListener() {
 /** @param {boolean | { force?: boolean }} [force] */
 export async function syncCredentialsToWorkstation(force = false) {
   if (!STATE.wsOnline || !isAdminAuthed()) return false;
+  if (isWorkstationProdLockedAgainstLocal()) return false;
   const credKey = `${STATE.endpointUrl}|${STATE.adminToken}`;
   const isForced = force === true || Boolean(typeof force === "object" && force?.force);
   if (!isForced && credKey === lastSyncedCredentialKey) return false;
@@ -406,11 +528,18 @@ export async function bootstrapEndpoint() {
       if (info?.mode === "local-dev" && info.apiUrl) {
         STATE.localDevApiUrl = info.apiUrl;
         if (info.adminToken) STATE.localDevAdminToken = info.adminToken;
+        if (typeof info.prodApiUrl === "string" && isValidHttpUrl(info.prodApiUrl)) {
+          STATE.prodApiUrl = info.prodApiUrl;
+        }
         const nextStaging = typeof info.stagingApiUrl === "string" && isValidHttpUrl(info.stagingApiUrl)
           ? info.stagingApiUrl
           : (typeof info.cloudApiUrl === "string" && isValidHttpUrl(info.cloudApiUrl) ? info.cloudApiUrl : "");
-        if (nextStaging) { STATE.stagingApiUrl = nextStaging; STATE.cloudApiUrl = nextStaging; }
-        STATE.prodApiUrl = typeof info.prodApiUrl === "string" && isValidHttpUrl(info.prodApiUrl) ? info.prodApiUrl : "";
+        const prodRef = STATE.prodApiUrl || DEFAULT_PROD_API_URL;
+        if (nextStaging && normalizeComparableEndpoint(nextStaging) !== normalizeComparableEndpoint(prodRef)) {
+          STATE.stagingApiUrl = nextStaging; STATE.cloudApiUrl = nextStaging;
+        } else {
+          STATE.stagingApiUrl = DEFAULT_STAGING_API_URL; STATE.cloudApiUrl = prodRef;
+        }
       }
     } catch {}
   }
@@ -561,7 +690,13 @@ export const loadSettings = () => authedLoad(() => callAdmin("admin.getSettingsS
   if (!STATE.bagBindWeaver && snap?.bagStickers?.weavers?.[0]) STATE.bagBindWeaver = snap.bagStickers.weavers[0].weaverId;
 }, null);
 export const loadCatalogStudio = () => authedLoad(() => callAdmin("admin.listCatalogStudioAssets", {}), (assets) => {
-  STATE.studioAssets = assets || { patterns: [], styles: [], products: [], yarns: [] };
+  const a = assets && typeof assets === "object" ? assets : {};
+  STATE.studioAssets = {
+    patterns: Array.isArray(a.patterns) ? a.patterns : [],
+    styles: Array.isArray(a.styles) ? a.styles : [],
+    products: Array.isArray(a.products) ? a.products : [],
+    yarns: Array.isArray(a.yarns) ? a.yarns : [],
+  };
   if (!STATE.activeProdKey && !STATE.prodDraftRestored && STATE.studioAssets.styles.length) loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
 }, null);
 export function loadStyleIntoStudio(skuCode) {
@@ -625,9 +760,11 @@ export async function runWorkstationSelfCheckApi({ mode = "light", force = false
   if (!STATE.wsOnline) throw new Error("本机电脑助手未连接，请先启动 npm run workstation");
   STATE.selfCheckRunning = true; STATE.selfCheckError = "";
   try {
+    const skipCredPush = isWorkstationProdLockedAgainstLocal();
     const report = await callWorkstation("/api/workstation/self-check", {
-      mode, force, ...(STATE.endpointUrl ? { cloudEndpointUrl: STATE.endpointUrl } : {}),
-      ...(STATE.adminToken ? { cloudAdminToken: STATE.adminToken } : {}),
+      mode, force,
+      ...(!skipCredPush && STATE.endpointUrl ? { cloudEndpointUrl: STATE.endpointUrl } : {}),
+      ...(!skipCredPush && STATE.adminToken ? { cloudAdminToken: STATE.adminToken } : {}),
     });
     if (report) STATE.selfCheckReport = report;
     return report;
@@ -654,12 +791,12 @@ export async function loadTabData(tab) {
     people: () => (STATE.settingsSection = "weaver", [loadWeaversAndReviewers(), st(), ov()]),
     funnel_cfg: () => (STATE.settingsSection = "weaver", [loadRecruitState(), loadWeaversAndReviewers(), ov()]),
     finance: () => (STATE.settingsSection = "money", [refreshOverview(), loadAnalytics(), st()]),
-    analytics: () => (STATE.settingsSection = "money", [refreshOverview(), loadAnalytics(), st()]),
+    analytics: () => (STATE.settingsSection = "more", [refreshOverview(), loadAnalytics(), st(), hl()]),
     csv: () => (STATE.settingsSection = "device", [refreshOverview(), st(), hl()]),
     settings: () => {
       const sec = STATE.settingsSection || "auto";
       const extra = sec === "weaver" ? [loadWeaversAndReviewers(), loadRecruitState()]
-        : sec === "money" ? [loadAnalytics()] : sec === "device" && STATE.wsOnline ? [loadWorkstationRiskIncidents()] : [];
+        : (sec === "money" || sec === "more") ? [loadAnalytics()] : sec === "device" && STATE.wsOnline ? [loadWorkstationRiskIncidents()] : [];
       return [loadSettings(), loadSystemHealth(), ov(), ...extra];
     },
   };

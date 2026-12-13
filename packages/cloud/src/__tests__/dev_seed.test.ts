@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { COLLECTIONS, type UserDoc } from "@wxtz/shared";
+import { COLLECTIONS, isValidWeaverShortCode, type UserDoc } from "@wxtz/shared";
 import { reconcileWeaverAccount } from "../index.ts";
 import { SEED, seedDevBaseline } from "../../../../scripts/dev/seed.ts";
+import { makeSimWeavers } from "../../../../scripts/sim/_lib/twinFixtures.ts";
 import { createHarness } from "./_helpers.ts";
 
 test("Dev seed drives every admin workspace and the core mini-program flows without errors", async () => {
@@ -40,4 +41,35 @@ test("Dev seed drives every admin workspace and the core mini-program flows with
   await h.internal("webhook.wxpay", { orderId: order.order._id, wxTransactionId: "WX_SEED_TEST" });
   assert.ok((await h.cron<{ dispatchedCount: number }>("cron.dispatchTick")).dispatchedCount >= 1);
   assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, SEED.candidate.userId))?.funnelStage, "approved");
+});
+
+test("makeSimWeavers generates non-4 short codes accepted by admin.upsertWeaverProfile", async () => {
+  const now = Date.UTC(2026, 11, 12, 3, 0, 0);
+  const h = createHarness({ now });
+  const batchA = makeSimWeavers({ idPrefix: "sim", noBase: 26100, phonePrefix: "1381100", addrPrefix: "addr_twin", streetBase: 100 });
+  const batchB = makeSimWeavers({ idPrefix: "simd", noBase: 26200, phonePrefix: "1382200", addrPrefix: "addr_simd", streetBase: 200 });
+  assert.deepEqual(batchA.map((w) => w.weaverNo), ["ZJ26101", "ZJ26102", "ZJ26103", "ZJ26105", "ZJ26106"]);
+  assert.deepEqual(batchB.map((w) => w.weaverNo), ["ZJ26201", "ZJ26202", "ZJ26203", "ZJ26205", "ZJ26206"]);
+  for (const w of [...batchA, ...batchB]) {
+    assert.equal(isValidWeaverShortCode(w.weaverNo), true, `invalid weaverNo: ${w.weaverNo}`);
+  }
+  for (const w of batchA) {
+    const res = await h.admin<{ user: UserDoc }>("admin.upsertWeaverProfile", {
+      userId: w.userId,
+      phone: w.phone,
+      realName: w.realName,
+      nickname: w.realName,
+      weaverNo: w.weaverNo,
+      regionCode: "jzh",
+      pool: "live",
+      shippingMode: "auto_pickup",
+      doudianShopId: "D1",
+      doudianAddrSyncState: "synced",
+      acceptingOrders: true,
+      dailyCapacityMin: 480,
+      creditScore: 120,
+      sendAddress: { province: w.province, city: w.city, district: w.district, detail: w.detail, contactName: w.realName, contactPhone: w.phone },
+    });
+    assert.equal(res.user.weaverNo, w.weaverNo);
+  }
 });

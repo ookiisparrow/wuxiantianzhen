@@ -4,6 +4,7 @@ import {
   extractWeaverShortCode,
   matchesWeaverAddressOption,
   validateDoudianListingDraft,
+  validateNewAddressForm,
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
@@ -77,7 +78,23 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
         method: "POST", headers: { "Content-Type": "application/json" }, body: paramJson, signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) throw new Error(`Doudian OpenAPI HTTP_${res.status}`);
-      const json = (await res.json()) as { data?: T };
+      let json: { data?: T };
+      if (typeof res.text === "function") {
+        const rawText = await res.text();
+        try {
+          json = JSON.parse(rawText) as { data?: T };
+        } catch {
+          const snippet = rawText.slice(0, 240);
+          const isCaptcha = /captcha|verify|bdturing|滑动|安全验证|风控/i.test(snippet);
+          throw new Error(`${isCaptcha ? "CAPTCHA_REQUIRED" : "AUTH_EXPIRED"}: Doudian OpenAPI ${method} 返回非 JSON 响应（可能触发登录失效或风控验证）`);
+        }
+      } else {
+        try {
+          json = (await res.json()) as { data?: T };
+        } catch {
+          throw new Error(`AUTH_EXPIRED: Doudian OpenAPI ${method} 返回非 JSON 响应（可能触发登录失效或风控验证）`);
+        }
+      }
       assertOpenApiResponseOk(json, method);
       return (json.data !== undefined ? json.data : (json as unknown as T)) as T;
     },
@@ -141,8 +158,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
   private getCurrentShopId(): string | undefined { return this.opts.getLiveShopId?.()?.trim() || this.opts.config.shopId?.trim() || undefined; }
 
   private checkWriteAllowed(action: DoudianOutboundWriteAction, target?: LiveDoudianWriteTarget): void {
+    if (!this.usesHttpTransport && !this.opts.getCloudEndpointUrl && !this.opts.getEnvStage) return;
     const cloudUrl = this.opts.getCloudEndpointUrl?.()?.trim() ?? "";
-    if (!cloudUrl) return;
     assertLiveDoudianWriteAllowed({
       cloudEndpointUrl: cloudUrl,
       doudianOrigin: this.getBaseUrl(),
@@ -249,6 +266,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
 
   async pullOrdersAndAftersales(): Promise<OrdersPullResult> {
     const rawOrders: OpenApiOrderRaw[] = [], seenIds = new Set<string>();
+    let missingOrderIdCount = 0;
     const ordPage = await this.paginatePages<{ shop_order_list?: OpenApiOrderRaw[]; list?: OpenApiOrderRaw[]; total?: number }>(
       "order.searchList", { order_status: 2 }, "紧急急停已触发，OpenAPI 订单拉取已中止",
       (d) => {
@@ -257,7 +275,8 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         let added = 0;
         for (const o of batch) {
           const oid = String(o.sku_order_id ?? o.order_id ?? o.shop_order_id ?? "").trim();
-          if (oid && !seenIds.has(oid)) { seenIds.add(oid); rawOrders.push(o); added++; }
+          if (!oid) { missingOrderIdCount++; continue; }
+          if (!seenIds.has(oid)) { seenIds.add(oid); rawOrders.push(o); added++; }
         }
         return { count: batch.length, added, total: d.total };
       },
@@ -265,13 +284,27 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     if (ordPage.truncated) throw new Error(`OpenAPI 订单分页不完整（已读 ${rawOrders.length} / 总计 ${ordPage.total ?? "?"}），按 Fail-Closed 中止`);
 
     const afterPages: Array<{ body: unknown }> = [];
+    const seenAftersaleKeys = new Set<string>();
     const afterPage = await this.paginatePages<{ items?: unknown[]; list?: unknown[]; total?: number; count?: number }>(
       "afterSale.List", {}, "紧急急停已触发，OpenAPI 售后拉取已中止",
       (d) => {
         const batch = Array.isArray(d?.items) ? d.items : Array.isArray(d?.list) ? d.list : null;
         if (!batch) throw new Error("OpenAPI afterSale.List 响应缺少售后数组，按 Fail-Closed 中止");
-        afterPages.push({ body: d });
-        return { count: batch.length, added: batch.length, total: d.total ?? d.count };
+        let added = 0;
+        for (const item of batch) {
+          const rec = isRecord(item) ? item : {};
+          const afInfo = isRecord(rec.after_sale_info) ? rec.after_sale_info : isRecord(rec.aftersale_info) ? rec.aftersale_info : {};
+          const rawKey = String(
+            afInfo.after_sale_id ?? afInfo.aftersale_id ?? rec.after_sale_id ?? rec.aftersale_id ?? rec.id ?? rec.related_id ?? rec.sku_order_id ?? rec.order_id ?? "",
+          ).trim();
+          const key = rawKey || JSON.stringify(item);
+          if (!seenAftersaleKeys.has(key)) {
+            seenAftersaleKeys.add(key);
+            added++;
+          }
+        }
+        if (added > 0) afterPages.push({ body: d });
+        return { count: batch.length, added, total: d.total ?? d.count };
       },
     );
     if (afterPage.truncated) throw new Error(`OpenAPI 售后分页不完整（已读 ${afterPage.collected} / 总计 ${afterPage.total ?? "?"}），按 Fail-Closed 中止防漏拦退单`);
@@ -304,6 +337,22 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       };
     });
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
+    const missingSkuOrders = orderRows.filter((r) => !r.skuCode).map((r) => r.externalOrderId);
+    if (missingOrderIdCount > 0 || missingSkuOrders.length > 0) {
+      if (this.opts.cloud && (refundRows.length > 0 || (afterMerged.closedOrderIds?.length ?? 0) > 0)) {
+        await commitDouyinBatchToCloud({
+          cloud: this.opts.cloud, orderRows: [], refundRows,
+          closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
+          closedRefundEntries: afterMerged.closedEntries ?? [],
+          doudianShopId: this.getCurrentShopId(), chunkSize: 250, closedChunkSize: 250,
+          autoDispatchNow: false, shouldAbort: this.shouldAbortFn,
+        });
+      }
+      const reasons: string[] = [];
+      if (missingOrderIdCount > 0) reasons.push(`${missingOrderIdCount} 笔订单缺少订单号`);
+      if (missingSkuOrders.length > 0) reasons.push(`${missingSkuOrders.length} 笔订单缺少商家编码（${missingSkuOrders.slice(0, 5).join(",")}）`);
+      throw new Error(`OpenAPI 订单数据异常（${reasons.join("；")}），已优先入库售后退单并按 Fail-Closed 中止订单入库`);
+    }
     let committedSummary: OrdersPullResult["committedSummary"];
     if (this.opts.cloud) {
       if (refundRows.length > 0) {
@@ -439,21 +488,41 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     };
   }
 
-  async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
-    if (action.kind === "prefill_new") {
-      const weaverToken = extractWeaverShortCode(action.alias ?? "") || action.weaverNo?.trim() || "";
-      this.checkWriteAllowed("address_sync", weaverToken ? { weaverNos: [weaverToken] } : undefined);
-      await this.callChecked("address.create", {
-        user_name: action.alias ?? "", mobile: action.contactPhone ?? "", province: action.province ?? "",
-        city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "",
-      });
-      return { driver: "doudian_openapi", readyForSmsInput: false };
-    }
-    const addresses: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }> = [];
+  private async fetchAllOpenApiAddresses(): Promise<{
+    addresses: Array<{
+      id: string;
+      user_name: string;
+      is_default?: unknown;
+      is_send_default?: unknown;
+      can_delete?: unknown;
+      allow_delete?: unknown;
+      operation_pre_check_info?: Record<string, unknown>;
+    }>;
+    total: number;
+  }> {
+    const addresses: Array<{
+      id: string;
+      user_name: string;
+      is_default?: unknown;
+      is_send_default?: unknown;
+      can_delete?: unknown;
+      allow_delete?: unknown;
+      operation_pre_check_info?: Record<string, unknown>;
+    }> = [];
     const seenAddrIds = new Set<string>();
     const addrPage = await this.paginatePages<{
-      addresses?: Array<{ id: string; user_name: string; is_default: number; is_send_default: number }>;
-      total?: number; count?: number; has_more?: boolean;
+      addresses?: Array<{
+        id: string;
+        user_name: string;
+        is_default?: unknown;
+        is_send_default?: unknown;
+        can_delete?: unknown;
+        allow_delete?: unknown;
+        operation_pre_check_info?: Record<string, unknown>;
+      }>;
+      total?: number;
+      count?: number;
+      has_more?: boolean;
     }>(
       "address.list", {}, "紧急急停已触发，OpenAPI 地址库拉取已中止",
       (d) => {
@@ -474,6 +543,47 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       { pageKey: "page_no", sizeKey: "page_size", startPage: 1 },
     );
     if (addrPage.truncated) throw new Error(`OpenAPI 地址库分页不完整（已读 ${addresses.length} / 总计 ${addrPage.total ?? "?"}），按 Fail-Closed 中止`);
+    return { addresses, total: Math.max(addresses.length, addrPage.total ?? 0) };
+  }
+
+  async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
+    if (action.kind === "prefill_new") {
+      const aliasCode = extractWeaverShortCode(action.alias ?? "");
+      const cleanWeaverNo = String(action.weaverNo ?? "").trim().toUpperCase();
+      const targetNos = [...new Set([cleanWeaverNo, aliasCode ?? ""].filter(Boolean))];
+      this.checkWriteAllowed("address_sync", targetNos.length > 0 ? { weaverNos: targetNos } : undefined);
+      if (!aliasCode) {
+        return { driver: "doudian_openapi", readyForSmsInput: false, blockReason: "新址联系人别名（alias）必须包含有效织女短码（如 8801），否则发件门禁无法精确匹配" };
+      }
+      if (cleanWeaverNo && aliasCode !== cleanWeaverNo) {
+        return { driver: "doudian_openapi", readyForSmsInput: false, blockReason: `新址联系人别名短码（${aliasCode}）与目标织女短码（${cleanWeaverNo}）不一致，已拦截新建` };
+      }
+      const formCheck = validateNewAddressForm({
+        alias: action.alias ?? "", contactPhone: action.contactPhone ?? "", province: action.province ?? "",
+        city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "", aftersaleRemark: "",
+      });
+      if (!formCheck.valid) {
+        return { driver: "doudian_openapi", readyForSmsInput: false, blockReason: `新址表单前置拦截（防触发抖店 5 次报错锁死）：${formCheck.errors.join("；")}` };
+      }
+      const { addresses, total } = await this.fetchAllOpenApiAddresses();
+      if (total >= 500 || addresses.length >= 500) {
+        return { driver: "doudian_openapi", readyForSmsInput: false, normalAddressCount: total, blockReason: `抖店地址库已达 ${Math.max(total, addresses.length)}/500 上限，请先通过 3 锁核验清理冷淘汰织女旧址` };
+      }
+      const duplicate = addresses.some((a) => {
+        const userName = String(a.user_name ?? "");
+        const parsedCode = extractWeaverShortCode(userName);
+        return targetNos.some((code) => (parsedCode ? parsedCode === code : matchesWeaverAddressOption(userName, code)));
+      });
+      if (duplicate) {
+        return { driver: "doudian_openapi", readyForSmsInput: false, normalAddressCount: total, blockReason: "抖店已存在同短码旧地址，请先删旧址再新建" };
+      }
+      await this.callChecked("address.create", {
+        user_name: action.alias ?? "", mobile: action.contactPhone ?? "", province: action.province ?? "",
+        city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "",
+      });
+      return { driver: "doudian_openapi", readyForSmsInput: false, normalAddressCount: total + 1 };
+    }
+    const { addresses } = await this.fetchAllOpenApiAddresses();
     const rawNo = action.weaverNo.trim();
     const cleanNo = rawNo.toUpperCase();
     const matches = addresses.filter((a) => {
@@ -498,9 +608,13 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       const failClosedNull = pre?.userExists === false || (pre?.canDelete === false && (!Array.isArray(pre?.inFlightPackageIds) || pre.inFlightPackageIds.length === 0));
       inFlightCount = failClosedNull ? null : (Array.isArray(pre?.inFlightPackageIds) ? pre.inFlightPackageIds.length : null);
     }
+    const isExplicitZero = (v: unknown): boolean => v === 0 || v === false || (typeof v === "string" && v.trim() === "0");
+    const isExplicitFalse = (v: unknown): boolean => v === false || v === 0 || (typeof v === "string" && (v.trim() === "0" || v.trim().toLowerCase() === "false"));
+    const preCheck = single && isRecord(single.operation_pre_check_info) ? single.operation_pre_check_info : {};
+    const canDeleteByPlatform = !isExplicitFalse(single?.can_delete) && !isExplicitFalse(single?.allow_delete) && !isExplicitFalse(preCheck.can_delete) && !isExplicitFalse(preCheck.allow_delete);
     const known = inFlightCount !== null;
     const lock1 = known && inFlightCount === 0;
-    const lock2 = Boolean(single) && single!.is_default === 0 && single!.is_send_default === 0;
+    const lock2 = Boolean(single) && isExplicitZero(single!.is_default) && isExplicitZero(single!.is_send_default) && canDeleteByPlatform;
     const lock3 = matches.length === 1;
     return {
       driver: "doudian_openapi", safeToDelete: lock1 && lock2 && lock3,
@@ -509,7 +623,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
           lockNo: 1, label: "锁 1 · 后台零在途包裹", passed: lock1,
           detail: !known ? "⛔ 无法确认后台在途包裹数，按安全默认禁止删除" : lock1 ? "✅ 零在途" : `⛔ 仍有 ${inFlightCount} 笔在途包裹`,
         },
-        { lockNo: 2, label: "锁 2 · 非默认发/退货地址", passed: lock2, detail: lock2 ? "✅ 非默认地址" : "⛔ 默认地址禁止删除" },
+        { lockNo: 2, label: "锁 2 · 非默认发/退货地址", passed: lock2, detail: lock2 ? "✅ 非默认地址" : "⛔ 默认地址或平台禁删地址，禁止删除" },
         { lockNo: 3, label: "锁 3 · 短码唯一命中", passed: lock3, detail: lock3 ? "✅ 唯一命中" : `⛔ 命中 ${matches.length} 条` },
       ],
     };

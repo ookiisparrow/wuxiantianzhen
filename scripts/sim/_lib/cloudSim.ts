@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -161,6 +163,36 @@ export async function fetchJson<T = Record<string, unknown>>(
   init: RequestInit = {},
   timeoutMs = 90_000,
 ): Promise<HttpJsonResult<T>> {
+  if (timeoutMs > 240_000 && /^https?:\/\//i.test(url)) {
+    return new Promise<HttpJsonResult<T>>((resolve, reject) => {
+      const target = new URL(url);
+      const client = target.protocol === "https:" ? https : http;
+      const bodyStr = typeof init.body === "string" ? init.body : undefined;
+      const headers: Record<string, string> = {};
+      if (init.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) headers[k] = String(v);
+      }
+      if (bodyStr !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+        headers["Content-Length"] = String(Buffer.byteLength(bodyStr, "utf8"));
+      }
+      const req = client.request(target, { method: init.method ?? "GET", headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          clearTimeout(timer);
+          const rawText = Buffer.concat(chunks).toString("utf8");
+          let json: unknown = {};
+          try { json = rawText ? JSON.parse(rawText) : {}; } catch { json = { rawText }; }
+          const status = res.statusCode ?? 0;
+          resolve({ status, ok: status >= 200 && status < 300, json: json as T, rawText });
+        });
+      });
+      const timer = setTimeout(() => { req.destroy(new Error(`HTTP request timed out after ${timeoutMs}ms`)); }, timeoutMs);
+      req.on("error", (err) => { clearTimeout(timer); reject(err); });
+      if (bodyStr !== undefined) req.write(bodyStr, "utf8");
+      req.end();
+    });
+  }
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   const rawText = await res.text();
   let json: unknown = {};
