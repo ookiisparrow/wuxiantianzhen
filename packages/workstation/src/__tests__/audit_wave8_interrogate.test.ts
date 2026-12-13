@@ -426,11 +426,12 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
   const origFetch = globalThis.fetch;
   const openApiSyncSkus: string[] = [];
   let wsRef: ReturnType<typeof createWorkstationServer> | undefined;
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const u = String(input);
     if (u.includes("sku/syncStockBatch")) {
       const parsed = new URL(u);
-      const paramJson = JSON.parse(parsed.searchParams.get("param_json") ?? "{}") as { out_sku_id?: string };
+      assert.equal(parsed.searchParams.has("param_json"), false, "param_json must be sent in POST body only, never duplicated in URL query string");
+      const paramJson = JSON.parse(String(init?.body ?? "{}")) as { out_sku_id?: string };
       const sku = String(paramJson.out_sku_id ?? "");
       openApiSyncSkus.push(sku);
       if (sku === "TZ-SASA-01") wsRef?.engine.stop();

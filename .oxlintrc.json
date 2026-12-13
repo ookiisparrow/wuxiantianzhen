@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript"],
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "style": "off",
+    "restriction": "off",
+    "nursery": "off"
+  },
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/no-for-in-array": "error",
+    "no-dupe-keys": "error",
+    "no-const-assign": "error",
+    "no-self-compare": "error",
+    "no-loss-of-precision": "error",
+    "no-unreachable": "error",
+    "no-unsafe-negation": "error",
+    "no-duplicate-case": "error"
+  },
+  "ignorePatterns": [
+    "**/__tests__/**",
+    "packages/workstation/src/ego/sharedRulesSnippet.ts",
+    "packages/admin/src/sharedDoudianRules.js"
+  ]
+}

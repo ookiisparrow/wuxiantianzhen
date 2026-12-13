@@ -34,7 +34,7 @@ const ORDER_COLUMNS: Record<string, readonly string[]> = {
   trackingNo: ["快递单号", "运单号", "物流单号"], promisedShipDeadlineAt: ["承诺发货时间", "最晚发货时间", "应发货时间"],
   buyerNote: ["买家留言", "买家备注"], doudianRiskTags: ["订单标签", "风险标签", "标签"],
   orderStatus: ["订单状态"], aftersaleStatus: ["售后状态"], addressModified: ["是否修改过地址"],
-  orderType: ["订单类型", "商品类型", "发货模式", "预售类型"],
+  orderType: ["订单类型", "商品类型", "发货模式", "预售类型", "销售模式", "履约类型"],
 };
 const REFUND_COLUMNS: Record<string, readonly string[]> = {
   externalOrderId: ["子订单编号", "子订单号", "订单编号", "订单号", "商品单号"],
@@ -181,7 +181,7 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       if (ORDER_ROW_SKIP_STATUS_RE.test(orderStatus) || (!AFTERSALE_CLOSED_SUCCESS_RE.test(aftersaleStatus) && ORDER_ROW_AFTERSALE_REFUNDED_RE.test(aftersaleStatus))) continue;
       const line = i + 1, externalOrderId = col(cells, idx, "externalOrderId"), parentRaw = col(cells, idx, "parentExternalOrderId");
       let aftersaleHoldStage: "pending_review" | undefined;
-      if (aftersaleStatus && !/^(?:-|无|未售后|无售后|暂无)$/.test(aftersaleStatus)) {
+      if (aftersaleStatus && !/^(?:-|–|—|--|无|未售后|无售后|暂无|未申请)$/.test(aftersaleStatus)) {
         const asCls = classifyDoudianAftersaleStage(undefined, aftersaleStatus);
         if (asCls.kind === "active") {
           if (asCls.refundStatus === "refunded") continue;
@@ -208,7 +208,7 @@ function parseDouyinTable(table: readonly (readonly string[])[], fileName?: stri
       const modeHintText = `${orderType} ${rawTags}`.trim();
       const saleMode: "presale" | "spot" | undefined = /预售|presale|presell/i.test(modeHintText)
         ? "presale"
-        : /普通订单|现货|\bspot\b/i.test(modeHintText)
+        : /普通订单|现货|当日发|48小时内发货|\bspot\b/i.test(modeHintText)
           ? "spot"
           : undefined;
       const riskTagList: string[] = rawTags ? [...rawTags.split(/[,，、;|/]+/).map((t) => t.trim()).filter(Boolean), ...extractDoudianOrderTags(rawTags)] : [];
@@ -518,11 +518,45 @@ function readZipEntriesSync(
   }
   return files;
 }
-function decodeCsvBytes(bytes: Uint8Array): string {
-  for (const [enc, opts] of [["utf-8", { fatal: true }], ["gb18030", undefined], ["gbk", undefined]] as const) {
-    try { return new TextDecoder(enc, opts).decode(bytes).replace(/^\uFEFF/, ""); } catch {}
+function decodeCsvBytes(bytes: Uint8Array): { text: string; hadReplacement: boolean } {
+  if (bytes.byteLength >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+      const text = new TextDecoder("utf-16le").decode(bytes).replace(/^\uFEFF/, "");
+      return { text, hadReplacement: text.includes("\uFFFD") };
+    }
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+      const text = new TextDecoder("utf-16be").decode(bytes).replace(/^\uFEFF/, "");
+      return { text, hadReplacement: text.includes("\uFFFD") };
+    }
   }
-  return new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
+  for (const enc of ["utf-8", "gb18030"] as const) {
+    try {
+      return { text: new TextDecoder(enc, { fatal: true }).decode(bytes).replace(/^\uFEFF/, ""), hadReplacement: false };
+    } catch {}
+  }
+  try {
+    const text = new TextDecoder("gb18030").decode(bytes).replace(/^\uFEFF/, "");
+    return { text, hadReplacement: text.includes("\uFFFD") };
+  } catch {
+    const text = new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
+    return { text, hadReplacement: text.includes("\uFFFD") };
+  }
+}
+function parseDecodedCsvBytes(bytes: Uint8Array, fileName?: string): ParsedDouyinCsvBundle {
+  const decoded = decodeCsvBytes(bytes);
+  const parsed = parseDouyinCsvText(decoded.text, fileName);
+  if (decoded.hadReplacement) {
+    const corruptedHeader = parsed.headers.some((h) => h.includes("\uFFFD"));
+    const corruptedKey = (parsed.orderRows ?? []).some((r) => r.externalOrderId.includes("\uFFFD") || r.skuCode.includes("\uFFFD"))
+      || (parsed.refundRows ?? []).some((r) => r.externalOrderId.includes("\uFFFD"))
+      || (parsed.logisticsRows ?? []).some((r) => r.trackingNo.includes("\uFFFD") || r.externalOrderId.includes("\uFFFD"))
+      || (parsed.shippingBillRows ?? []).some((r) => r.trackingNo.includes("\uFFFD"));
+    if (corruptedHeader || corruptedKey) {
+      return { kind: "unknown", headers: parsed.headers, rowCount: 0, warnings: [...parsed.warnings, "文件解码后在表头或关键编号列出现乱码字符（U+FFFD），按 Fail-Closed 拦截"] };
+    }
+    parsed.warnings.push("文件含少量异常字节，已按 GB18030 容错解码，请核对备注/姓名生僻字");
+  }
+  return parsed;
 }
 function parseDouyinSpreadsheetBufferInternal(
   input: Uint8Array,
@@ -532,7 +566,9 @@ function parseDouyinSpreadsheetBufferInternal(
   depth: number,
 ): ParsedDouyinCsvBundle {
   const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (!(u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) return parseDouyinCsvText(decodeCsvBytes(u8), fileName);
+  if (!(u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04)) {
+    return parseDecodedCsvBytes(u8, fileName);
+  }
   try {
     if (depth > MAX_NESTED_ZIP_DEPTH) {
       throw new Error(`压缩包嵌套层级超过 ${MAX_NESTED_ZIP_DEPTH} 层限制，按 Fail-Closed 拦截`);
@@ -606,7 +642,7 @@ function parseDouyinSpreadsheetBufferInternal(
       const bytes = files.get(k)!;
       return k.toLowerCase().endsWith(".xlsx")
         ? parseDouyinSpreadsheetBufferInternal(bytes, k, inflateRaw, budget, depth + 1)
-        : parseDouyinCsvText(decodeCsvBytes(bytes), nestedKeys.length === 1 ? (fileName ?? k) : k);
+        : parseDecodedCsvBytes(bytes, nestedKeys.length === 1 ? (fileName ?? k) : k);
     });
     return mergeParsedBundles(bundles, nestedKeys, "压缩包内文件");
   } catch (err) { return { kind: "unknown", headers: [], rowCount: 0, warnings: [err instanceof Error ? err.message : String(err)] }; }

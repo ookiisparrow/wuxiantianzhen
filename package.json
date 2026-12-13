@@ -26,19 +26,25 @@
     "typecheck": "node scripts/link-workspaces.mjs && tsc -p tsconfig.json --noEmit && tsc -p packages/admin/tsconfig.json --noEmit && tsc -p packages/mp-buyer/tsconfig.json --noEmit && tsc -p packages/mp-weaver/tsconfig.json --noEmit",
     "check:indexes": "node scripts/link-workspaces.mjs && node scripts/ensure-indexes.mjs --check",
     "check:html-preview": "node scripts/check-html-preview.mjs --changed",
+    "build:admin": "node scripts/build-admin-dist.mjs",
     "build:cloud": "node scripts/link-workspaces.mjs && node scripts/build-cloud.mjs",
     "preview:html": "node scripts/preview-html.mjs",
     "testdb:check": "node scripts/testdb-tool.mjs check --target=all",
     "testdb:prepare:local": "node scripts/testdb-tool.mjs prepare --target=local",
     "testdb:prepare:staging": "node scripts/testdb-tool.mjs prepare --target=staging",
+    "lint": "oxlint --type-aware -c .oxlintrc.json packages/shared/src packages/cloud/src packages/workstation/src",
     "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/workstation/src/__tests__/*.test.ts",
-    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
+    "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts",
+    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run lint && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
   },
   "engines": {
     "node": ">=22.9.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "fast-check": "^4.11.0",
+    "oxlint": "^1.97.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "typescript": "^7.0.2"
   }
 }

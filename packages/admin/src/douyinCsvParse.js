@@ -16,7 +16,7 @@ const ORDER_COLS = cols({
   maskedName: "收件人|收件人姓名|收货人", maskedPhone: "收件人手机号|收件人电话|联系电话|手机号",
   trackingNo: "快递单号|运单号|物流单号", promisedShipDeadlineAt: "承诺发货时间|最晚发货时间|应发货时间",
   buyerNote: "买家留言|买家备注", doudianRiskTags: "订单标签|风险标签|标签",
-  orderType: "订单类型|预售类型|发货模式|销售模式|履约类型",
+  orderType: "订单类型|商品类型|预售类型|发货模式|销售模式|履约类型",
   orderStatus: "订单状态", aftersaleStatus: "售后状态", addressModified: "是否修改过地址",
 });
 const REFUND_COLS = cols({
@@ -57,8 +57,15 @@ const optCell = (cells, col) => (col !== undefined ? clean(cells[col]) : "");
 
 export function decodeCsvBytes(bytes) {
   const u8 = toU8(bytes);
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(u8).replace(/^\uFEFF/, ""); }
-  catch { return new TextDecoder("gbk").decode(u8); }
+  if (u8.byteLength >= 2) {
+    if (u8[0] === 0xff && u8[1] === 0xfe) return new TextDecoder("utf-16le").decode(u8).replace(/^\uFEFF/, "");
+    if (u8[0] === 0xfe && u8[1] === 0xff) return new TextDecoder("utf-16be").decode(u8).replace(/^\uFEFF/, "");
+  }
+  for (const enc of ["utf-8", "gb18030"]) {
+    try { return new TextDecoder(enc, { fatal: true }).decode(u8).replace(/^\uFEFF/, ""); } catch {}
+  }
+  try { return new TextDecoder("gb18030").decode(u8).replace(/^\uFEFF/, ""); }
+  catch { return new TextDecoder("gbk").decode(u8).replace(/^\uFEFF/, ""); }
 }
 
 export function parseCsvText(text) {

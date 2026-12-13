@@ -30,6 +30,7 @@ export interface CsvHotFolderScanOptions {
   hotFolderDir: string; cloud?: CsvHotFolderCloudClient; doudianShopId?: string;
   processedHashes?: Record<string, number>; onProcessedHashesChange?: (next: Record<string, number>) => void;
   maxPairAgeDiffMs?: number; chunkSize?: number; archiveProcessed?: boolean; nowFn?: () => number;
+  minFileStabilityMs?: number;
 }
 export interface CsvHotFolderIngestedFile { fileName: string; sha256: string; kind: DetectedDouyinCsvKind; rowCount: number; warnings?: string[]; }
 export interface CsvHotFolderDeferredOrderFile { fileName: string; sha256: string; rowCount: number; reason: string; }
@@ -122,6 +123,8 @@ function listCandidateFiles(dir: string): Array<{ fileName: string; filePath: st
 
 export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): Promise<CsvHotFolderScanResult> {
   const nowFn = opts.nowFn ?? Date.now;
+  const minFileStabilityMs = typeof opts.minFileStabilityMs === "number" && Number.isFinite(opts.minFileStabilityMs) && opts.minFileStabilityMs > 0
+    ? Math.floor(opts.minFileStabilityMs) : 0;
   const maxPairAgeDiffMs = typeof opts.maxPairAgeDiffMs === "number" && Number.isFinite(opts.maxPairAgeDiffMs) && opts.maxPairAgeDiffMs >= 0
     ? Math.floor(opts.maxPairAgeDiffMs) : DEFAULT_MAX_PAIR_AGE_DIFF_MS;
   const chunkSize = typeof opts.chunkSize === "number" && Number.isFinite(opts.chunkSize) && opts.chunkSize >= 1
@@ -136,7 +139,20 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
 
   for (const c of candidates) {
     let bytes: Buffer;
-    try { bytes = fs.readFileSync(c.filePath); } catch (err) { errors.push(`${c.fileName}: 读取文件失败 (${errMsg(err)})`); continue; }
+    try {
+      const stBefore = fs.statSync(c.filePath);
+      if (stBefore.size === 0) { warnings.push(`${c.fileName}: 文件当前为 0 字节，疑似仍在写入，已跳过待下次扫描`); continue; }
+      if (minFileStabilityMs > 0 && nowFn() - stBefore.mtimeMs < minFileStabilityMs) {
+        warnings.push(`${c.fileName}: 文件刚写入（< ${minFileStabilityMs}ms），暂缓本轮扫描防读到半写入数据`);
+        continue;
+      }
+      bytes = fs.readFileSync(c.filePath);
+      const stAfter = fs.statSync(c.filePath);
+      if (bytes.byteLength !== stBefore.size || stAfter.size !== stBefore.size || stAfter.mtimeMs !== stBefore.mtimeMs) {
+        warnings.push(`${c.fileName}: 读取期间文件大小或修改时间发生变化，疑似仍在写入，已跳过待下次扫描`);
+        continue;
+      }
+    } catch (err) { errors.push(`${c.fileName}: 读取文件失败 (${errMsg(err)})`); continue; }
     const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     const isDuplicateHash = Object.prototype.hasOwnProperty.call(workingHashes, sha256);
     let bundle;

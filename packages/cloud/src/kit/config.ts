@@ -176,7 +176,7 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
   },
 };
 export const validateConfigPayload = (key: string, merged: Record<string, unknown>): void => { CRITICAL_VALIDATORS[key]?.(merged); };
-const PROTECTED_EXACT = new Set(["settlementBatchLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
+const PROTECTED_EXACT = new Set(["settlementBatchLock", "dispatchTickLock", "ledgerReconcileCheckpoint", "analyticsSnapshot", "alertWebhook"]);
 const PROTECTED_PREFIXES = ["admin_device_session:", "bag_sticker_replenish:", "weaverNo_", "weaverSeq_", "yarnExport_", "samplePickupResched_", "yarn_prepaid_"];
 export const isHardProtectedConfigKey = (k: string): boolean => PROTECTED_EXACT.has(k) || PROTECTED_PREFIXES.some((p) => k.startsWith(p));
 export interface CloudAlertWebhookConfigValue {

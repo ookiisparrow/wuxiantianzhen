@@ -72,10 +72,10 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
       const timestamp = new Date(Date.now() + 8 * 3600_000).toISOString().replace("T", " ").slice(0, 19);
       const sign = signDoudianOpenApiRequest({ appKey: config.appKey, appSecret: config.appSecret, method, paramJson, timestamp });
       const qs = new URLSearchParams({
-        app_key: config.appKey, method, param_json: paramJson, timestamp, v: "2", sign, sign_method: "hmac-sha256", access_token: config.accessToken,
+        app_key: config.appKey, method, timestamp, v: "2", sign, sign_method: "hmac-sha256", access_token: config.accessToken,
       });
       const res = await fetchImpl(`${baseUrl}/${method.replace(/\./g, "/")}?${qs.toString()}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: paramJson, signal: AbortSignal.timeout(15_000),
+        method: "POST", headers: { "Content-Type": "application/json;charset=UTF-8" }, body: paramJson, signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) throw new Error(`Doudian OpenAPI HTTP_${res.status}`);
       let json: { data?: T };
