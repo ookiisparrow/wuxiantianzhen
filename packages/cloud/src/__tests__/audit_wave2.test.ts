@@ -133,20 +133,33 @@ test("S-13: Kuaidi100 ambiguous timeout preserves thirdOrderId retry key and web
   ports.logistics.scheduleDoorstepPickup = async (req) => {
     seenThirdOrderIds.push(req.thirdOrderId ?? ""); callIdx++;
     if (callIdx === 1) { const e = new Error("The operation was aborted due to timeout"); e.name = "AbortError"; throw e; }
-    if (callIdx === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=500): 地址超区", { returnCode: "500" });
+    if (callIdx === 2) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=500): 重复单号", { returnCode: "500" });
     return { taskId: "task_new_13", orderId: "ord_new_13", carrierCode: "yuantong", trackingNo: "YT130001" };
   };
   const r1 = await scheduleMpPickupForShipment(db, "pkg_s13", ports.logistics, T0);
   assert.equal(r1.scheduled, false); assert.equal(r1.retries, 0);
   const r2 = await scheduleMpPickupForShipment(db, "pkg_s13", ports.logistics, T0 + 1000);
-  assert.equal(r2.scheduled, false); assert.equal(r2.retries, 1);
-  assert.equal((await scheduleMpPickupForShipment(db, "pkg_s13", ports.logistics, T0 + 2000)).scheduled, true);
-  assert.deepEqual(seenThirdOrderIds, ["pkg_s13_r0", "pkg_s13_r0", "pkg_s13_r1"]);
+  assert.equal(r2.scheduled, false); assert.equal(r2.retries, 0); assert.equal(r2.movedToManualHold, true);
+  assert.deepEqual(seenThirdOrderIds, ["pkg_s13_r0", "pkg_s13_r0"]);
+  await putMany(db, [
+    [COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_s13_b", { orderIds: ["ord_s13"], status: "ready_to_ship", assignedWeaverId: w._id })],
+    [COLLECTIONS.SHIPMENTS, mkShipment("pkg_s13_b", { status: "ready_to_ship", senderAddrId: "addr_send_13", receiverAddrId: "addr_recv_13", pickupRetryCount: 0 })],
+  ]);
+  const seenB: string[] = [];
+  let bIdx = 0;
+  ports.logistics.scheduleDoorstepPickup = async (req) => {
+    seenB.push(req.thirdOrderId ?? ""); bIdx++;
+    if (bIdx === 1) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "快递100业务受理失败 (bOrder, code=500): 地址超区", { returnCode: "500" });
+    return { taskId: "task_new_13", orderId: "ord_new_13", carrierCode: "yuantong", trackingNo: "YT130001" };
+  };
+  assert.equal((await scheduleMpPickupForShipment(db, "pkg_s13_b", ports.logistics, T0 + 1500)).retries, 1);
+  assert.equal((await scheduleMpPickupForShipment(db, "pkg_s13_b", ports.logistics, T0 + 2000)).scheduled, true);
+  assert.deepEqual(seenB, ["pkg_s13_b_r0", "pkg_s13_b_r1"]);
   for (const state of ["picked_up", "signed", "lost", "settled_fee", "pickup_failed", "cancelled"] as const) {
-    const stale = await handleKuaidi100Webhook(db, { packageId: "pkg_s13", taskId: "task_old_superseded", state, shippingCostFen: 700, nowUtcMs: T0 + 3000 });
+    const stale = await handleKuaidi100Webhook(db, { packageId: "pkg_s13_b", taskId: "task_old_superseded", state, shippingCostFen: 700, nowUtcMs: T0 + 3000 });
     assert.equal(stale.handled, false); assert.equal(stale.shipmentStatus, "pickup_scheduled"); assert.equal(stale.packageStatus, "ready_to_ship");
   }
-  assert.equal(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyShipFee("pkg_s13")), null);
+  assert.equal(await db.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyShipFee("pkg_s13_b")), null);
 });
 
 test("F-04: 2-day Douyin bill dedup (per-line & composite) and Kuaidi100 ledger fee delta after early signoff & repricing", async () => {

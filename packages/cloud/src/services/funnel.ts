@@ -6,12 +6,14 @@ import {
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { readConfigValue } from "../kit/config.ts";
 import type { BaseDoc, DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
 import { recruitFunnelId } from "../kit/ids.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
+import { recordDeadLetter } from "../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
@@ -55,7 +57,29 @@ async function assertNoBlockingReviewTx(tx: DbAdapter, reviewId: string | undefi
   if (prevRev && (prevRev.status === "pending" || prevRev.status === "needs_admin")) throw new AppError(ERROR_CODES.CAS_CONFLICT, pendingMsg);
   if (prevRev?.status === "approved") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, approvedMsg);
 }
-const bestEffortCancelPickup = (logistics: LogisticsPort, taskId: string, reason: string, orderId?: string) => logistics.cancelPickup(taskId, reason, orderId, "sender_cod").catch(() => {});
+async function cancelSamplePickupWithAlert(
+  db: DbAdapter, logistics: LogisticsPort,
+  p: { taskId: string; reason: string; orderId?: string; funnelId: string; userId: string; nowUtcMs: number },
+): Promise<void> {
+  try {
+    await logistics.cancelPickup(p.taskId, p.reason, p.orderId, "sender_cod");
+  } catch (cancelErr: unknown) {
+    const msg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
+    await recordDeadLetter(db, {
+      service: "kuaidi100", operation: "cancel_sample_pickup", targetId: p.taskId,
+      errorMessage: msg, payload: { funnelId: p.funnelId, userId: p.userId, orderId: p.orderId, reason: p.reason }, nowUtcMs: p.nowUtcMs,
+    });
+    await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_kd100_sample_cancel_${p.funnelId}_${p.taskId}`, userId: p.userId, role: "weaver", type: "order_issue", relatedId: p.funnelId,
+      nowUtcMs: p.nowUtcMs, alertSeverity: "critical",
+      content: `考级寄样快递单（任务 ${p.taskId}，漏斗 ${p.funnelId}，原因 ${p.reason}）自动取消失败：${msg}，请人工核实避免快递员空跑`,
+    });
+    await emitAdminSystemAlert(db, {
+      alertId: `alert_kd100_sample_cancel_${p.funnelId}_${p.taskId}`, scene: "kuaidi100_sample_cancel_failed", nowUtcMs: p.nowUtcMs,
+      payload: { funnelId: p.funnelId, userId: p.userId, taskId: p.taskId, orderId: p.orderId, reason: p.reason, error: msg },
+    });
+  }
+}
 export async function submitFunnelEntryStep1(
   db: DbAdapter,
   params: { userId: string; province: string; city: string; activeRecruitRegions: readonly RegionCode[]; ageConfirmed?: boolean; quizCorrectCount: number; portfolioPhotoFileIds: string[]; nowUtcMs?: number },
@@ -151,33 +175,39 @@ export async function scheduleFunnelSampleShipment(
       return { funnel: cur, trackingNo: cur.sampleTrackingNo, pickupCode: cur.samplePickupCode, taskId: cur.samplePickupTaskId };
     }
     let nextReschedCount = 0;
-    if (cur.samplePickupTaskId) {
+    const prevTaskId = cur.samplePickupTaskId, prevOrderId = cur.samplePickupOrderId;
+    if (prevTaskId) {
       const prevCount = readConfigValue<number>(await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, reschedCfgId), "count", 0);
       if (prevCount >= MAX_SAMPLE_PICKUP_RESCHEDULES) throw new AppError(ERROR_CODES.FORBIDDEN, `单次实物寄样改约次数已达上限（最多 ${MAX_SAMPLE_PICKUP_RESCHEDULES} 次），请联系运营协助`);
       nextReschedCount = prevCount + 1;
-      await bestEffortCancelPickup(logistics, cur.samplePickupTaskId, "reschedule_sample_pickup", cur.samplePickupOrderId);
     }
     const pickup = await logistics.scheduleDoorstepPickup({
       packageId: nextReschedCount > 0 ? `${fId}_sample_r${nextReschedCount}` : `${fId}_sample`, sender: params.senderAddress, receiver: params.receiverAddress,
       pickupWindow, privacyWaybill: false, billingMode: "sender_cod", cargoName: "手工钩织考级小样", weightKg: "0.2",
     });
+    let next: RecruitFunnelDoc;
     try {
-      const next = await commitShipmentTx("寄样预约状态并发冲突，请刷新重试", (doc) => ({
+      next = await commitShipmentTx("寄样预约状态并发冲突，请刷新重试", (doc) => ({
         sampleShippingMode: "auto_pickup", sampleTrackingNo: pickup.trackingNo ?? doc.sampleTrackingNo, samplePickupWindow: pickupWindow,
         samplePickupTaskId: pickup.taskId, samplePickupOrderId: pickup.orderId, samplePickupCode: pickup.pickupCode, sampleShippedAt: now,
       }), { shippingMode: "auto_pickup", defaultSendAddrId: params.senderAddress._id }, nextReschedCount);
-      return { funnel: next, trackingNo: pickup.trackingNo, pickupCode: pickup.pickupCode, taskId: pickup.taskId, carrierCode: pickup.carrierCode };
     } catch (err) {
-      await bestEffortCancelPickup(logistics, pickup.taskId, "duplicate_sample_pickup", pickup.orderId);
+      await cancelSamplePickupWithAlert(db, logistics, { taskId: pickup.taskId, reason: "duplicate_sample_pickup", orderId: pickup.orderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
       throw err;
     }
+    if (prevTaskId && prevTaskId !== pickup.taskId) {
+      await cancelSamplePickupWithAlert(db, logistics, { taskId: prevTaskId, reason: "reschedule_sample_pickup", orderId: prevOrderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
+    }
+    return { funnel: next, trackingNo: pickup.trackingNo, pickupCode: pickup.pickupCode, taskId: pickup.taskId, carrierCode: pickup.carrierCode };
   }
   const trackingNo = String(params.trackingNo ?? "").trim();
   if (trackingNo.length < 6) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请填写完整的快递单号（至少 6 位）");
-  if (cur.samplePickupTaskId) await bestEffortCancelPickup(logistics, cur.samplePickupTaskId, "switch_to_self_dropoff", cur.samplePickupOrderId);
   const next = await commitShipmentTx("寄样单号保存并发冲突，请刷新重试", () => ({
     sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, samplePickupTaskId: undefined, samplePickupOrderId: undefined, samplePickupCode: undefined, samplePickupWindow: undefined, sampleShippedAt: now,
   }), { shippingMode: "self_dropoff" });
+  if (cur.samplePickupTaskId) {
+    await cancelSamplePickupWithAlert(db, logistics, { taskId: cur.samplePickupTaskId, reason: "switch_to_self_dropoff", orderId: cur.samplePickupOrderId, funnelId: fId, userId: params.userId, nowUtcMs: now });
+  }
   return { funnel: next, trackingNo };
 }
 export async function passTrialPhotosToSampleInspect(db: DbAdapter, userId: string, nowUtcMs: number = Date.now()): Promise<RecruitFunnelDoc> {

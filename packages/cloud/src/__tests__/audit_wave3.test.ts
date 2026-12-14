@@ -188,7 +188,7 @@ test("F-06 & F-07: MP manual_hold refund, pending_review seal freeze, strict can
   await assert.rejects(() => recordPackageLogisticsLoss(h.db, { packageId: "pkg_ml_loss", adminUserId: "usr_admin", paymentPort: flakyPort, nowUtcMs: h.now + 700 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.EXTERNAL_GATEWAY_ERROR);
   const lossRef1 = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_loss_pkg_ml_loss"), lossRef2 = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, "ref_loss_pkg_ml_loss_1");
   assert.equal(lossRef1?.status, "succeeded"); assert.equal(lossRef1?.amountFen, asFen(4000));
-  assert.equal(lossRef2?.status, "failed"); assert.equal(lossRef2?.amountFen, asFen(6000)); assert.equal(lossRef2?.orderId, "ord_ml_2");
+  assert.equal(lossRef2?.status, "refunding"); assert.equal(lossRef2?.amountFen, asFen(6000)); assert.equal(lossRef2?.orderId, "ord_ml_2");
   assert.equal((await resolvePendingRefundByAdmin(h.db, { refundId: "ref_loss_pkg_ml_loss_1", adminUserId: "usr_admin", approve: true, paymentPort: flakyPort, nowUtcMs: h.now + 800 })).status, "succeeded");
   assert.equal((await h.db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_ml_2"))?.status, "refunded");
   await h.db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rel_hold", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", aftersaleOrderIds: ["DY_REL_1"] }));

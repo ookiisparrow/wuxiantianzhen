@@ -110,7 +110,7 @@ export function createWxPayV3PaymentPort(config: WxPayV3Config, deps?: { fetchIm
         try { errBody = rawText ? JSON.parse(rawText) : {}; }
         catch {
           if (opts?.allowNotFound && status === 404) return null;
-          throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付接口响应非合法 JSON (${endpointPath}, HTTP ${status})`, { provider: "wxpay_v3", endpointPath, httpStatus: status });
+          throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付接口响应非合法 JSON (${endpointPath}, HTTP ${status})`, { provider: "wxpay_v3", endpointPath, httpStatus: status, parseError: true });
         }
         const errRec = isPlainRecord(errBody) ? errBody : {}, wxCode = typeof errRec.code === "string" ? errRec.code : String(status);
         if (opts?.allowNotFound && (status === 404 || wxCode === "RESOURCE_NOT_EXISTS")) return null;
@@ -126,7 +126,7 @@ export function createWxPayV3PaymentPort(config: WxPayV3Config, deps?: { fetchIm
       const timeExpire = params.timeExpireIso?.trim();
       const data = (await requestV3Json(merchant, "POST", "/v3/pay/transactions/jsapi", { appid: merchant.appId, mchid: merchant.mchId, description, out_trade_no: outTradeNo, notify_url: config.notifyUrl, amount: { total: totalFen, currency: "CNY" }, payer: { openid: buyerOpenid }, ...(timeExpire ? { time_expire: timeExpire } : {}) }))!;
       const prepayId = pickNonEmptyString(data.prepay_id);
-      if (!prepayId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付统一下单响应缺少 prepay_id", { provider: "wxpay_v3" });
+      if (!prepayId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付统一下单响应缺少 prepay_id", { provider: "wxpay_v3", parseError: true });
       return { prepayId, payParams: buildWxPayMiniProgramPayParams({ appId: merchant.appId, prepayId, timestampSec: String(Math.floor(nowUtcMs() / 1000)), nonceStr: nonceGenerator(), privateKeyPem: merchant.privateKeyObj }) };
     },
     async initiateRefund(params) {
@@ -137,11 +137,12 @@ export function createWxPayV3PaymentPort(config: WxPayV3Config, deps?: { fetchIm
       const refundNotifyUrl = params.notifyUrl?.trim() || config.refundNotifyUrl?.trim() || config.notifyUrl.trim(), reason = params.reason.trim();
       const data = (await requestV3Json(merchant, "POST", "/v3/refund/domestic/refunds", { out_trade_no: outTradeNo, out_refund_no: outRefundNo, ...(refundNotifyUrl ? { notify_url: refundNotifyUrl } : {}), amount: { refund: refundFen, total: totalFen, currency: "CNY" }, ...(reason ? { reason: reason.slice(0, 80) } : {}) }))!;
       const rawStatus = pickNonEmptyString(data.status) ?? "";
-      if (rawStatus === "ABNORMAL" || rawStatus === "CLOSED") throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款状态异常 (${rawStatus})`, { provider: "wxpay_v3", status: rawStatus });
-      const wxRefundId = pickNonEmptyString(data.refund_id);
-      if (!wxRefundId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付退款响应缺少 refund_id", { provider: "wxpay_v3" });
+      if (rawStatus === "ABNORMAL" || rawStatus === "CLOSED") throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款状态异常 (${rawStatus})`, { provider: "wxpay_v3", status: rawStatus, definitiveFailure: true });
       const status = parseRefundStatus(rawStatus);
-      return { wxRefundId, refundId: wxRefundId, ...(status ? { status } : {}) };
+      if (!status) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款响应状态非法 (${String(data.status ?? "")})`, { provider: "wxpay_v3", outRefundNo, rawStatus, parseError: true });
+      const wxRefundId = pickNonEmptyString(data.refund_id);
+      if (!wxRefundId) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "微信支付退款响应缺少 refund_id", { provider: "wxpay_v3", parseError: true });
+      return { wxRefundId, refundId: wxRefundId, status };
     },
     async queryRefund(params) {
       const outRefundNo = params.outRefundNo.trim();
@@ -149,7 +150,7 @@ export function createWxPayV3PaymentPort(config: WxPayV3Config, deps?: { fetchIm
       const data = await requestV3Json(resolveMerchant(params.mchId ?? "", true), "GET", `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`, undefined, { allowNotFound: true });
       if (!data) return { status: "NOT_FOUND" };
       const status = parseRefundStatus(data.status);
-      if (!status) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款查询响应状态非法 (${String(data.status ?? "")})`, { provider: "wxpay_v3", outRefundNo });
+      if (!status) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付退款查询响应状态非法 (${String(data.status ?? "")})`, { provider: "wxpay_v3", outRefundNo, parseError: true });
       const refundId = pickNonEmptyString(data.refund_id), amountObj = isPlainRecord(data.amount) ? data.amount : undefined;
       const amountFen = typeof amountObj?.refund === "number" && Number.isSafeInteger(amountObj.refund) && amountObj.refund >= 0 ? asNonNegativeFen(amountObj.refund) : undefined;
       return { ...(refundId ? { refundId, wxRefundId: refundId } : {}), status, ...(amountFen !== undefined ? { amountFen } : {}) };

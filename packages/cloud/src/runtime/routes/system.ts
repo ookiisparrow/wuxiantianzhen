@@ -382,12 +382,14 @@ export const routes: RouteMap = {
         const outRefundNo = trimmedStr(dec.out_refund_no), refundStatus = trimmedStr(dec.refund_status);
         let handled: { refundId: string; refundStatus: RefundDoc["status"] } | undefined;
         const refDoc = outRefundNo ? await ctx.db.get<RefundDoc>(COLLECTIONS.REFUNDS, outRefundNo) : null;
-        if (refDoc?.status === "refunding") {
+        if (refDoc && (refDoc.status === "refunding" || refDoc.status === "failed")) {
           if (eventType === "REFUND.SUCCESS" || refundStatus === "SUCCESS") {
             const amt = dec.amount && typeof dec.amount === "object" && !Array.isArray(dec.amount) ? (dec.amount as Record<string, unknown>) : undefined;
             const refundFen = typeof amt?.refund === "number" && Number.isSafeInteger(amt.refund) ? amt.refund : undefined;
             if (refundFen !== refDoc.amountFen) throw new AppError(ERROR_CODES.FORBIDDEN, `微信退款回调金额不匹配 (回调 ${refundFen ?? "missing"} 分 != 退款单 ${refDoc.amountFen} 分)`);
-            const decOutTradeNo = trimmedStr(dec.out_trade_no), payDoc = await ctx.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(refDoc.orderId));
+            const decOutTradeNo = trimmedStr(dec.out_trade_no);
+            const depPayId = refDoc._id.startsWith("REF_DEP_") ? refDoc._id.slice("REF_DEP_".length) : "";
+            const payDoc = (depPayId ? await ctx.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, depPayId) : null) ?? (await ctx.db.get<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(refDoc.orderId)));
             if (decOutTradeNo && !((payDoc?.outTradeNo && decOutTradeNo === payDoc.outTradeNo) || decOutTradeNo.replace(/^WXTZ_/, "") === refDoc.orderId)) {
               throw new AppError(ERROR_CODES.FORBIDDEN, `微信退款回调原商户订单号不匹配 (${decOutTradeNo} != ${refDoc.orderId})`);
             }
@@ -395,17 +397,26 @@ export const routes: RouteMap = {
             if (decMchId && payDoc?.mchId && payDoc.mchId !== "MCH_DEFAULT" && decMchId !== payDoc.mchId) {
               throw new AppError(ERROR_CODES.FORBIDDEN, `微信退款回调商户号与支付单不匹配 (${decMchId} != ${payDoc.mchId})`);
             }
-            const upd = await mall.resolvePendingRefundByAdmin(ctx.db, {
-              refundId: refDoc._id, adminUserId: "wxpay_refund_webhook", approve: true, paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics,
-              confirmedFromWebhook: true, wxRefundIdHint: trimmedStr(dec.refund_id) || undefined, nowUtcMs: now,
-            }).catch(async (err: unknown) => {
-              await recordDeadLetter(ctx.db, { service: "wxpay", operation: "refund_webhook_resolve", targetId: refDoc._id, errorMessage: errMsgOf(err), nowUtcMs: now }).catch(() => {});
-              return null;
-            });
-            if (upd) handled = { refundId: upd._id, refundStatus: upd.status };
+            try {
+              const upd = await mall.resolvePendingRefundByAdmin(ctx.db, {
+                refundId: refDoc._id, adminUserId: "wxpay_refund_webhook", approve: true, paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics,
+                confirmedFromWebhook: true, wxRefundIdHint: trimmedStr(dec.refund_id) || undefined, nowUtcMs: now,
+              });
+              handled = { refundId: upd._id, refundStatus: upd.status };
+            } catch (err: unknown) {
+              const msg = errMsgOf(err);
+              await recordDeadLetter(ctx.db, { service: "wxpay", operation: "refund_webhook_resolve", targetId: refDoc._id, errorMessage: msg, nowUtcMs: now });
+              await mall.raiseRefundFailedAlert(ctx.db, refDoc, `REFUND.SUCCESS 回调入账失败：${msg}`, now);
+              throw err;
+            }
           } else if (eventType === "REFUND.ABNORMAL" || eventType === "REFUND.CLOSED" || refundStatus === "ABNORMAL" || refundStatus === "CLOSED") {
-            const tr = await transitionDoc(ctx.db, COLLECTIONS.REFUNDS, refDoc, "failed", { completedAt: now }, now);
-            if (tr.moved && tr.doc) handled = { refundId: tr.doc._id, refundStatus: tr.doc.status };
+            let finalDoc = refDoc;
+            if (refDoc.status === "refunding") {
+              const tr = await transitionDoc(ctx.db, COLLECTIONS.REFUNDS, refDoc, "failed", { completedAt: now }, now);
+              if (tr.moved && tr.doc) finalDoc = tr.doc;
+            }
+            await mall.raiseRefundFailedAlert(ctx.db, finalDoc, `微信退款回调状态异常 (${eventType || refundStatus})`, now);
+            handled = { refundId: finalDoc._id, refundStatus: finalDoc.status };
           }
         }
         return { ignoredEventType: eventType, ...(handled ? { refundHandled: handled } : {}) };

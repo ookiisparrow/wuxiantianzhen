@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, REVIEW_REJECT_PART_TAGS, ZERO_FEN, asNonNegativeFen,
-  asPositiveFen, computeDoudianPickupSchedule, formatCstYmd, inferCarrierCodeFromTrackingNo, normalizeCarrierCode, type AddressDoc, type Fen, type BagStickerDoc, type LedgerEntryDoc,
+  asPositiveFen, classifyGatewayError, computeDoudianPickupSchedule, formatCstYmd, inferCarrierCodeFromTrackingNo, normalizeCarrierCode, type AddressDoc, type Fen, type BagStickerDoc, type LedgerEntryDoc,
   type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type ReviewVerdict, type ShipmentDoc, type StyleDoc, type UserDoc
 } from "@wxtz/shared";
@@ -61,7 +61,6 @@ const CLEAR_PICKUP_TASK_PATCH = {
   trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
   labelVerifiedAt: undefined, pickupScheduledAt: undefined,
 } as const;
-const AMBIGUOUS_SYS_CODES = new Set(["ETIMEDOUT", "ECONNRESET", "EPIPE", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "ERR_SOCKET_CLOSED"]);
 export interface BlindPendingReviewItem {
   _id: string; scene: PhotoReviewDoc["scene"]; skuCode?: string; skuName?: string; customEmbroideryText?: string;
   photoSlots?: PhotoReviewDoc["photoSlots"]; photoFileIds: string[]; createdAt: number; slaDeadlineAt: number;
@@ -407,17 +406,30 @@ export async function sealAndSubmitShipment(
   });
   return { status: res.status, ...(res.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}), ...(res.dispatchEligibleAt !== undefined ? { dispatchEligibleAt: res.dispatchEligibleAt } : {}) };
 }
-function isAmbiguousPickupNetworkError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { name?: unknown; code?: unknown; message?: unknown; details?: Record<string, unknown> };
-  if (err instanceof AppError) {
-    if (err.code === ERROR_CODES.VALIDATION_ERROR || err.code === ERROR_CODES.FORBIDDEN) return false;
-    const d = (err.details && typeof err.details === "object" ? err.details : undefined) as Record<string, unknown> | undefined;
-    if (d?.returnCode !== undefined || d?.state === "open") return false;
-    if (typeof d?.httpStatus === "number") return d.httpStatus === 504 || d.httpStatus === 408;
-  }
-  return e.name === "AbortError" || e.name === "TimeoutError" || (typeof e.code === "string" && AMBIGUOUS_SYS_CODES.has(e.code.toUpperCase())) ||
-    (typeof e.message === "string" && /timeout|timed?\s*out|aborted|aborterror|econnreset|epipe|socket hang up|network\s*error|fetch failed|请求失败/i.test(e.message));
+async function alertOrphanPickupCancelFailure(
+  db: DbAdapter,
+  p: { pkg: OrderPackageDoc; taskId: string; orderId?: string; reason: string; errorMessage: string; nowUtcMs: number },
+): Promise<void> {
+  await recordDeadLetter(db, {
+    service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: p.taskId,
+    errorMessage: p.errorMessage, payload: { packageId: p.pkg._id, orderId: p.orderId, reason: p.reason }, nowUtcMs: p.nowUtcMs,
+  });
+  await ensureIdempotentAlertTicket(db, {
+    _id: `tkt_kd100_orphan_cancel_${p.pkg._id}_${p.taskId}`,
+    userId: p.pkg.assignedWeaverId ?? p.pkg.buyerUserId ?? "admin",
+    role: p.pkg.assignedWeaverId ? "weaver" : "buyer",
+    type: "order_issue",
+    relatedId: p.pkg._id,
+    nowUtcMs: p.nowUtcMs,
+    alertSeverity: "critical",
+    content: `包裹 ${p.pkg._id} 快递100孤儿预约单（任务 ${p.taskId}，原因 ${p.reason}）自动取消失败：${p.errorMessage}，请人工取消以防快递员误揽收`,
+  });
+  await emitAdminSystemAlert(db, {
+    alertId: `alert_kd100_orphan_cancel_${p.pkg._id}_${p.taskId}`,
+    scene: "kuaidi100_orphan_cancel_failed",
+    nowUtcMs: p.nowUtcMs,
+    payload: { packageId: p.pkg._id, taskId: p.taskId, orderId: p.orderId, reason: p.reason, error: p.errorMessage },
+  });
 }
 async function cancelShipmentAndEscalateManualHold(
   db: DbAdapter,
@@ -501,10 +513,20 @@ export async function scheduleMpPickupForShipment(
   try {
     gw = await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: `${pkg._id}_r${lockedShip.pickupRetryCount}`, sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" });
   } catch (err: unknown) {
-    const ambiguous = isAmbiguousPickupNetworkError(err);
-    const nextRetry = Boolean(hints?.skipRetryIncrementOnError) || ambiguous ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
-    const nextAmbiguous = ambiguous && !hints?.skipRetryIncrementOnError ? (lockedShip.pickupAmbiguousRetryCount ?? 0) + 1 : (lockedShip.pickupAmbiguousRetryCount ?? 0);
+    const ambiguous = classifyGatewayError(err) === "unknown";
+    const prevAmbiguous = lockedShip.pickupAmbiguousRetryCount ?? 0;
     const errText = err instanceof Error ? err.message : String(err);
+    if (!ambiguous && prevAmbiguous > 0) {
+      const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
+        ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry: lockedShip.pickupRetryCount, extraShipPatch: { pickupAmbiguousRetryCount: prevAmbiguous },
+        requireShipMoved: true, useExactShipVersion: true,
+        reason: `此前存在 ${prevAmbiguous} 次超时/模糊约件尝试，重试返回业务拒绝（${errText}），疑似原约件已生效，禁止换单重约，已转人工核实防双单`,
+        now: nowUtcMs,
+      });
+      return { scheduled: false, retries: lockedShip.pickupRetryCount, movedToManualHold: movedHold };
+    }
+    const nextRetry = Boolean(hints?.skipRetryIncrementOnError) || ambiguous ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
+    const nextAmbiguous = ambiguous && !hints?.skipRetryIncrementOnError ? prevAmbiguous + 1 : prevAmbiguous;
     if (nextRetry > 2 || nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES) {
       const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
         ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry, extraShipPatch: { pickupAmbiguousRetryCount: nextAmbiguous },
@@ -540,16 +562,26 @@ export async function scheduleMpPickupForShipment(
       return { moved: sTr.moved, doc: sTr.doc };
     });
   } catch (dbErr) {
-    await logisticsPort.cancelPickup(gw.taskId, "db_commit_failed_orphan_cleanup", gw.orderId, "platform_prepaid").catch(async (cancelErr: unknown) => {
-      await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: gw.taskId, errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), payload: { packageId: pkg._id, orderId: gw.orderId }, nowUtcMs }).catch(() => {});
-    });
+    try {
+      await logisticsPort.cancelPickup(gw.taskId, "db_commit_failed_orphan_cleanup", gw.orderId, "platform_prepaid");
+    } catch (cancelErr: unknown) {
+      await alertOrphanPickupCancelFailure(db, {
+        pkg, taskId: gw.taskId, orderId: gw.orderId, reason: "db_commit_failed_orphan_cleanup",
+        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
+      });
+    }
     throw dbErr;
   }
   if (!tr.moved) {
     const cancelReason = tr.blockedByAftersale ? "aftersale_frozen_concurrent_pickup" : "duplicate_concurrent_pickup";
-    await logisticsPort.cancelPickup(gw.taskId, cancelReason, gw.orderId, "platform_prepaid").catch(async (cancelErr: unknown) => {
-      await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_orphan_pickup", targetId: gw.taskId, errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), payload: { packageId: pkg._id, orderId: gw.orderId, reason: cancelReason }, nowUtcMs }).catch(() => {});
-    });
+    try {
+      await logisticsPort.cancelPickup(gw.taskId, cancelReason, gw.orderId, "platform_prepaid");
+    } catch (cancelErr: unknown) {
+      await alertOrphanPickupCancelFailure(db, {
+        pkg, taskId: gw.taskId, orderId: gw.orderId, reason: cancelReason,
+        errorMessage: cancelErr instanceof Error ? cancelErr.message : String(cancelErr), nowUtcMs,
+      });
+    }
   }
   return { scheduled: tr.moved, taskId: gw.taskId, orderId: gw.orderId, pickupCode: gw.pickupCode, carrierCode: gw.carrierCode, trackingNo: gw.trackingNo, retries: lockedShip.pickupRetryCount, movedToManualHold: false };
 }
@@ -750,20 +782,22 @@ export async function handleKuaidi100Webhook(
   }
   if (params.state === "picked_up" || params.state === "in_transit" || params.state === "signed") {
     const isSigned = params.state === "signed";
-    if (ship.status === "cancelled" || ship.status === "lost_or_damaged" || (!isSigned && ship.status === "signed")) return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status };
+    const allowCancelledReconcile = params.state === "picked_up" || params.state === "signed";
+    if (ship.status === "lost_or_damaged" || (!isSigned && ship.status === "signed") || (ship.status === "cancelled" && !allowCancelledReconcile)) return { packageId: pkg._id, shipmentStatus: ship.status, packageStatus: pkg.status };
     const costFen = params.shippingCostFen !== undefined ? asNonNegativeFen(params.shippingCostFen) : ship.shippingCostFen;
     const legacyEntries = costFen && costFen > 0 && ship.shipFeeLedgerNetFen === undefined
       ? await db.findWhere<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, { eventType: "ship_fee", bizId: pkg._id })
       : undefined;
-    type PickupTxRes = { latestShip: ShipmentDoc; latestPkg: OrderPackageDoc; pkgShippedMoved: boolean; cancelledInterceptEscalated: boolean; phantomStockShortage: number };
+    type PickupTxRes = { latestShip: ShipmentDoc; latestPkg: OrderPackageDoc; pkgShippedMoved: boolean; cancelledInterceptEscalated: boolean; phantomStockShortage: number; wasCancelledShip: boolean };
     let txRes: PickupTxRes | null = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         txRes = await db.transaction(async (tx): Promise<PickupTxRes> => {
           let curShip = (await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id)) ?? ship, curPkg = (await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id)) ?? pkg, shipUpdated = false;
-          if (curShip.status === "cancelled" || curShip.status === "lost_or_damaged") {
-            return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0 };
+          if (curShip.status === "lost_or_damaged" || (curShip.status === "cancelled" && !allowCancelledReconcile)) {
+            return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved: false, cancelledInterceptEscalated: false, phantomStockShortage: 0, wasCancelledShip: false };
           }
+          const wasCancelledShip = curShip.status === "cancelled";
           const metaPatch = (s: ShipmentDoc) => ({
             trackingNo: params.trackingNo ?? s.trackingNo,
             carrierCode: mergeCarrierCode(params.carrierCode, s.carrierCode),
@@ -774,6 +808,28 @@ export async function handleKuaidi100Webhook(
             kuaidi100OrderId: params.orderId ?? s.kuaidi100OrderId,
             shippingCostFen: costFen ?? s.shippingCostFen,
           });
+          if (wasCancelledShip) {
+            const targetShipStatus: ShipmentDoc["status"] = isSigned ? "signed" : "in_transit";
+            const reconciled = await tx.atomicUpdate<ShipmentDoc>(
+              COLLECTIONS.SHIPMENTS,
+              curShip._id,
+              (c) => c.version === curShip.version && c.status === "cancelled",
+              (c) => ({
+                ...c,
+                ...metaPatch(c),
+                ...computeWxPatch(curPkg, c),
+                status: targetShipStatus,
+                pickedUpAt: c.pickedUpAt ?? now,
+                pickupSchedulingLockAt: undefined,
+                anomalyTypes: [...new Set([...(c.anomalyTypes ?? []), "picked_up_after_cancelled"])],
+                version: c.version + 1,
+                updatedAt: now,
+              }),
+            );
+            if (!reconciled.updated || !reconciled.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "已取消运单实测揽收/签收对账并发冲突");
+            curShip = reconciled.doc;
+            shipUpdated = true;
+          }
           if (curShip.status === "ready_to_ship" || curShip.status === "pickup_scheduled") {
             curShip = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "in_transit", { ...metaPatch(curShip), pickedUpAt: curShip.pickedUpAt ?? now, pickupSchedulingLockAt: undefined, ...computeWxPatch(curPkg, curShip) }, now, "快递揽收运单流转并发冲突");
             shipUpdated = true;
@@ -841,7 +897,7 @@ export async function handleKuaidi100Webhook(
             }
           }
           if (pkgSignedMoved) await markPackageOrdersFulfilledTx(tx, curPkg, now);
-          return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved, cancelledInterceptEscalated, phantomStockShortage };
+          return { latestShip: curShip, latestPkg: curPkg, pkgShippedMoved, cancelledInterceptEscalated, phantomStockShortage, wasCancelledShip };
         });
         break;
       } catch (err: unknown) {
@@ -850,6 +906,24 @@ export async function handleKuaidi100Webhook(
       }
     }
     if (!txRes) throw new AppError(ERROR_CODES.CAS_CONFLICT, "快递100揽收/签收回调并发冲突超过重试上限");
+    if (txRes.wasCancelledShip) {
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_kd100_cancelled_ship_reconciled_${pkg._id}`,
+        userId: txRes.latestPkg.assignedWeaverId ?? txRes.latestPkg.buyerUserId ?? "admin",
+        role: txRes.latestPkg.assignedWeaverId ? "weaver" : "buyer",
+        type: "order_issue",
+        relatedId: pkg._id,
+        nowUtcMs: now,
+        alertSeverity: "critical",
+        content: `原已取消运单（包裹 ${pkg._id}，运单 ${txRes.latestShip.trackingNo ?? "-"}，任务 ${txRes.latestShip.kuaidi100TaskId ?? "-"}）实测收到快递100 ${isSigned ? "签收" : "揽收"}回调，已自动恢复并同步包裹状态 (${txRes.latestPkg.status})，请人工核实履约与防重发`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alert_kd100_cancelled_ship_reconciled_${pkg._id}`,
+        scene: "cancelled_shipment_picked_up_reconciled",
+        nowUtcMs: now,
+        payload: { packageId: pkg._id, shipmentId: txRes.latestShip._id, trackingNo: txRes.latestShip.trackingNo, taskId: txRes.latestShip.kuaidi100TaskId, state: params.state, packageStatus: txRes.latestPkg.status },
+      });
+    }
     if (txRes.cancelledInterceptEscalated || txRes.phantomStockShortage > 0) {
       const shortageHint = txRes.phantomStockShortage > 0 ? `；原回库现货已有 ${txRes.phantomStockShortage} 件被占用，请立即核销防超卖` : "";
       await ensureIdempotentAlertTicket(db, {
@@ -957,7 +1031,9 @@ export async function handleKuaidi100Webhook(
     const nextCourierPhone = params.courierPhone ?? curMetaShip.courierPhone;
     const nextPickupCode = params.pickupCode ?? curMetaShip.pickupCode;
     const nextWx = !isPrePickup ? computeWxPatch(pkg, curMetaShip) : {};
+    const shouldPromoteToScheduled = curMetaShip.status === "ready_to_ship" && Boolean(nextTaskId);
     const changed =
+      shouldPromoteToScheduled ||
       nextTrack !== curMetaShip.trackingNo ||
       nextCarrier !== curMetaShip.carrierCode ||
       nextTaskId !== curMetaShip.kuaidi100TaskId ||
@@ -967,23 +1043,25 @@ export async function handleKuaidi100Webhook(
       nextPickupCode !== curMetaShip.pickupCode ||
       Object.keys(nextWx).length > 0;
     if (!changed) break;
-    const upd = await casPatchDoc(
-      db,
-      COLLECTIONS.SHIPMENTS,
-      curMetaShip,
-      {
-        trackingNo: nextTrack,
-        carrierCode: nextCarrier,
-        kuaidi100TaskId: nextTaskId,
-        kuaidi100OrderId: nextOrderId,
-        courierName: nextCourierName,
-        courierPhone: nextCourierPhone,
-        pickupCode: nextPickupCode,
-        ...(nextTrack !== curMetaShip.trackingNo ? { labelVerifiedAt: undefined } : {}),
-        ...nextWx,
-      },
-      now,
-    );
+    const metaPatch = {
+      trackingNo: nextTrack,
+      carrierCode: nextCarrier,
+      kuaidi100TaskId: nextTaskId,
+      kuaidi100OrderId: nextOrderId,
+      courierName: nextCourierName,
+      courierPhone: nextCourierPhone,
+      pickupCode: nextPickupCode,
+      ...(nextTrack !== curMetaShip.trackingNo ? { labelVerifiedAt: undefined } : {}),
+      ...nextWx,
+    };
+    const upd = shouldPromoteToScheduled
+      ? await transitionDoc(db, COLLECTIONS.SHIPMENTS, curMetaShip, "pickup_scheduled", {
+          ...metaPatch,
+          pickupScheduledAt: curMetaShip.pickupScheduledAt ?? now,
+          pickupSchedulingLockAt: undefined,
+          pickupAmbiguousRetryCount: 0,
+        }, now).then((tr) => ({ updated: tr.moved, doc: tr.doc }))
+      : await casPatchDoc(db, COLLECTIONS.SHIPMENTS, curMetaShip, metaPatch, now);
     if (upd.updated && upd.doc) { curMetaShip = upd.doc; break; }
     const reloaded = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
     if (!reloaded) break;
@@ -996,9 +1074,10 @@ export async function handleKuaidi100Webhook(
 }
 export async function sweepUnscheduledMpPickups(db: DbAdapter, logisticsPort: LogisticsPort, nowUtcMs: number = Date.now()) {
   const pendingShips = await db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { fulfillMode: "kuaidi100_pickup", status: "ready_to_ship" }, (s) => !s.kuaidi100TaskId);
-  if (pendingShips.length === 0) return { retriedCount: 0, scheduledCount: 0, escalatedToManualHold: 0 };
+  if (pendingShips.length === 0) return { retriedCount: 0, scheduledCount: 0, escalatedToManualHold: 0, errors: [] as Array<{ packageId: string; error: string }> };
   const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, pendingShips.map((s) => s.packageId));
   let retriedCount = 0, scheduledCount = 0, escalatedToManualHold = 0;
+  const errors: Array<{ packageId: string; error: string }> = [];
   for (const s of pendingShips) {
     const pkg = pkgMap.get(s.packageId);
     if (!pkg || pkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(pkg)) continue;
@@ -1007,13 +1086,31 @@ export async function sweepUnscheduledMpPickups(db: DbAdapter, logisticsPort: Lo
       const res = await scheduleMpPickupForShipment(db, s.packageId, logisticsPort, nowUtcMs, { pkg, ship: s });
       if (res.scheduled) scheduledCount++; if (res.movedToManualHold) escalatedToManualHold++;
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push({ packageId: s.packageId, error: msg });
       await recordDeadLetter(db, {
         service: "kuaidi100", operation: "sweep_schedule_mp_pickup", targetId: s.packageId,
-        errorMessage: err instanceof Error ? err.message : String(err), payload: { shipmentId: s._id }, nowUtcMs,
-      }).catch(() => {});
+        errorMessage: msg, payload: { shipmentId: s._id }, nowUtcMs,
+      });
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_kd100_sweep_err_${s.packageId}`,
+        userId: pkg.assignedWeaverId ?? pkg.buyerUserId ?? "admin",
+        role: pkg.assignedWeaverId ? "weaver" : "buyer",
+        type: "order_issue",
+        relatedId: s.packageId,
+        nowUtcMs,
+        alertSeverity: "critical",
+        content: `小程序包裹 ${s.packageId} 定时补约快递100发生异常：${msg}，请及时核实发件状态`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alert_kd100_sweep_err_${s.packageId}`,
+        scene: "kuaidi100_sweep_schedule_error",
+        nowUtcMs,
+        payload: { packageId: s.packageId, shipmentId: s._id, error: msg },
+      });
     }
   }
-  return { retriedCount, scheduledCount, escalatedToManualHold };
+  return { retriedCount, scheduledCount, escalatedToManualHold, errors };
 }
 export async function sweepPendingWeChatShippingUploads(db: DbAdapter, shippingPort?: WeChatShippingPort, nowUtcMs: number = Date.now()) {
   if (!shippingPort) return { checkedCount: 0, uploadedCount: 0, failedCount: 0 };
@@ -1237,18 +1334,38 @@ export async function weaverReportCourierNoShow(
         return { mode: "escalated_to_admin", expectedPickupText: "已通知客服为您加急处理，请留意电话" };
       }
     }
-    const sTr = await transitionDoc(db, COLLECTIONS.SHIPMENTS, ship, "ready_to_ship", {
-      pickupRetryCount: nextRetry, autoReshipCount: (ship.autoReshipCount ?? 0) + 1,
-      reshipRequestedAt: now, reshipReason: cleanReason, ...CLEAR_PICKUP_TASK_PATCH,
-      ...(prevTrackingNo ? { voidedTrackingNos: [...new Set([...(ship.voidedTrackingNos ?? []), prevTrackingNo])] } : {}),
-      expectedPickupText: "已为您取消原约件并重新安排上门取件",
-    }, now);
-    if (!sTr.moved || !sTr.doc) {
+    let resetShipDoc: ShipmentDoc | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const curShip = attempt === 0 ? ship : await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
+      if (!curShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
+      if (curShip.status === "ready_to_ship" && !curShip.kuaidi100TaskId) {
+        resetShipDoc = curShip;
+        break;
+      }
+      if (curShip.status !== "pickup_scheduled") {
+        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `运单状态已变更为 ${curShip.status}，无法重新安排上门取件`);
+      }
+      if (prevTaskId && curShip.kuaidi100TaskId && curShip.kuaidi100TaskId !== prevTaskId) {
+        throw new AppError(ERROR_CODES.CAS_CONFLICT, "运单任务已更新，请刷新后重试");
+      }
+      const trackToVoid = curShip.trackingNo ?? prevTrackingNo;
+      const sTr = await transitionDoc(db, COLLECTIONS.SHIPMENTS, curShip, "ready_to_ship", {
+        pickupRetryCount: curShip.pickupRetryCount + 1, autoReshipCount: (curShip.autoReshipCount ?? 0) + 1,
+        reshipRequestedAt: now, reshipReason: cleanReason, ...CLEAR_PICKUP_TASK_PATCH,
+        ...(trackToVoid ? { voidedTrackingNos: [...new Set([...(curShip.voidedTrackingNos ?? []), trackToVoid])] } : {}),
+        expectedPickupText: "已为您取消原约件并重新安排上门取件",
+      }, now);
+      if (sTr.moved && sTr.doc) {
+        resetShipDoc = sTr.doc;
+        break;
+      }
+    }
+    if (!resetShipDoc) {
       throw new AppError(ERROR_CODES.CAS_CONFLICT, "运单状态已并发变更，请刷新后重试");
     }
     let escalated = false;
     if (params.logisticsPort) {
-      const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { pkg, ship: sTr.doc, skipRetryIncrementOnError: true });
+      const reSched = await scheduleMpPickupForShipment(db, pkg._id, params.logisticsPort, now, { pkg, ship: resetShipDoc, skipRetryIncrementOnError: true });
       if (reSched.movedToManualHold) escalated = true;
     }
     await ensureIdempotentAlertTicket(db, {

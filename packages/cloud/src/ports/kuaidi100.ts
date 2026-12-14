@@ -168,12 +168,18 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
   const borderUrl = config.borderUrl || KUAIDI100_DEFAULT_BORDER_URL, corderUrl = config.corderUrl || KUAIDI100_DEFAULT_CORDER_URL;
   const defaultCargo = config.defaultCargo || KUAIDI100_DEFAULT_CARGO, defaultWeightKg = config.defaultWeightKg || KUAIDI100_DEFAULT_WEIGHT_KG;
   const timeoutMs = config.timeoutMs ?? KUAIDI100_DEFAULT_TIMEOUT_MS;
-  async function postSignedForm(endpointUrl: string, method: "bOrder" | "cOrder" | "cancel", paramObj: Record<string, unknown>, idempotent: boolean): Promise<Kuaidi100ApiEnvelope> {
+  const ALREADY_CANCELLED_RE = /已取消|已经取消|重复取消|无需重复取消|already\s*cancel|order\s*cancel(?:led|ed)/i;
+  async function postSignedForm(endpointUrl: string, method: "bOrder" | "cOrder" | "cancel", paramObj: Record<string, unknown>, idempotent: boolean, opts?: { allowAlreadyCancelled?: boolean }): Promise<Kuaidi100ApiEnvelope> {
     const t = String(nowUtcMs()), paramJson = JSON.stringify(paramObj);
     const form = new URLSearchParams({ method, key: config.key, sign: computeKuaidi100ApiSign(paramJson, t, config.key, config.secret), t, param: paramJson });
     const env = (await fetchJsonChecked(fetchImpl, endpointUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: form.toString() }, { provider: "kuaidi100", label: method, errorPrefix: "快递100接口", detailKey: "method", timeoutMs, idempotent })) as Kuaidi100ApiEnvelope;
     const returnCode = env.returnCode !== undefined ? String(env.returnCode) : "200";
-    if (env.result !== true || returnCode !== "200") throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100业务受理失败 (${method}, code=${returnCode}): ${env.message ?? "未知错误"}`, { provider: "kuaidi100", method, returnCode });
+    if (env.result !== true || returnCode !== "200") {
+      if (opts?.allowAlreadyCancelled && typeof env.message === "string" && ALREADY_CANCELLED_RE.test(env.message)) {
+        return env;
+      }
+      throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `快递100业务受理失败 (${method}, code=${returnCode}): ${env.message ?? "未知错误"}`, { provider: "kuaidi100", method, returnCode });
+    }
     return env;
   }
   return {
@@ -207,7 +213,7 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
     async cancelPickup(taskId, reason, orderId, billingMode = "platform_prepaid") {
       const cleanTaskId = taskId.trim();
       if (!cleanTaskId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "取消快递100预约缺少 taskId");
-      await postSignedForm(billingMode === "sender_cod" ? corderUrl : borderUrl, "cancel", { taskId: cleanTaskId, cancelMsg: reason.trim() || "平台取消寄件", ...(orderId?.trim() ? { orderId: orderId.trim() } : {}) }, true);
+      await postSignedForm(billingMode === "sender_cod" ? corderUrl : borderUrl, "cancel", { taskId: cleanTaskId, cancelMsg: reason.trim() || "平台取消寄件", ...(orderId?.trim() ? { orderId: orderId.trim() } : {}) }, true, { allowAlreadyCancelled: true });
     },
   };
 }

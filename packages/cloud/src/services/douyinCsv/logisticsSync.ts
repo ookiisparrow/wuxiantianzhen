@@ -298,7 +298,7 @@ export function deduplicateDouyinLogisticsRows(rows: readonly DouyinLogisticsCsv
 
 export async function importDouyinLogisticsCsv(
   db: DbAdapter, params: { rows: readonly DouyinLogisticsCsvRow[]; nowUtcMs?: number },
-): Promise<{ pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; mergedDuplicatesCount: number; notFoundIds: string[]; casConflictIds: string[] }> {
+): Promise<{ pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; mergedDuplicatesCount: number; notFoundIds: string[]; casConflictIds: string[]; casConflictExternalOrderIds: string[] }> {
   assertBatchArray(params.rows, "物流回导表 rows", "物流回导");
   const now = params.nowUtcMs ?? Date.now(), blockingErrors: string[] = [];
   for (let i = 0; i < params.rows.length; i++) {
@@ -313,7 +313,7 @@ export async function importDouyinLogisticsCsv(
     }
   }
   if (blockingErrors.length > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, blockingErrors.join("；"), { errors: blockingErrors });
-  if (params.rows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [], casConflictIds: [] };
+  if (params.rows.length === 0) return { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [], casConflictIds: [], casConflictExternalOrderIds: [] };
   const { rows: dedupedRows, mergedDuplicatesCount } = deduplicateDouyinLogisticsRows(params.rows);
   const lookupIds = dedupedRows.flatMap((r) => (r.parentExternalOrderId ? [r.externalOrderId, r.parentExternalOrderId] : [r.externalOrderId]));
   const resolvedIdxMap = await resolveDouyinExternalOrderIndices(db, lookupIds);
@@ -322,7 +322,7 @@ export async function importDouyinLogisticsCsv(
     getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, allTargetPkgIds),
     getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, allTargetPkgIds.map((pid) => shipmentId(pid))),
   ]);
-  const counts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 }, notFoundIds: string[] = [], casConflictIds: string[] = [], rowsByPkgId = new Map<string, DouyinLogisticsCsvRow[]>();
+  const counts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 }, notFoundIds: string[] = [], casConflictIds: string[] = [], casConflictExternalOrderIds: string[] = [], rowsByPkgId = new Map<string, DouyinLogisticsCsvRow[]>();
   for (const r of dedupedRows) {
     const directMatches = resolvedIdxMap.get(r.externalOrderId) ?? [];
     const matchedIndices = directMatches.length > 0 ? directMatches : (r.parentExternalOrderId ? (resolvedIdxMap.get(r.parentExternalOrderId) ?? []) : []);
@@ -334,9 +334,12 @@ export async function importDouyinLogisticsCsv(
   await runBounded([...rowsByPkgId.entries()], 16, async ([pid, pkgRows]) => {
     for (const r of pkgRows) {
       const outcome = await syncDouyinPackageLogistics(db, pkgCache, pid, r, now, counts, shipCache, deferredWeaverStats);
-      if (outcome.casConflict && !casConflictIds.includes(pid)) casConflictIds.push(pid);
+      if (outcome.casConflict) {
+        if (!casConflictIds.includes(pid)) casConflictIds.push(pid);
+        if (r.externalOrderId && !casConflictExternalOrderIds.includes(r.externalOrderId)) casConflictExternalOrderIds.push(r.externalOrderId);
+      }
     }
   });
   if (deferredWeaverStats.length > 0) await applyShippedWeaverStatsBatch(db, deferredWeaverStats);
-  return { ...counts, mergedDuplicatesCount, notFoundIds, casConflictIds };
+  return { ...counts, mergedDuplicatesCount, notFoundIds, casConflictIds, casConflictExternalOrderIds };
 }

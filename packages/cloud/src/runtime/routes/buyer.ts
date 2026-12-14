@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
+  AppError, COLLECTIONS, ERROR_CODES, classifyGatewayError, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
   type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
 import { pickDefaultAddress } from "../../kit/address.ts";
@@ -63,20 +63,35 @@ export const routes: RouteMap = {
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
     const res = await mall.createMpBuyerOrder(ctx.db, { buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId, ...(idempotencyKey ? { idempotencyKey } : {}), legalEntityId, mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now });
+    if (res.reused && res.payment.prepayId) {
+      const cachedPayParams = res.payment.prepayPayParams ?? { package: `prepay_id=${res.payment.prepayId}` };
+      return { ...res, prepay: { prepayId: res.payment.prepayId, payParams: cachedPayParams } };
+    }
     try {
       const prepay = await ctx.ports.payment.createJsapiPrepay({ mchId: res.payment.mchId, outTradeNo: res.payment.outTradeNo, buyerOpenid: ctx.openid!, amountFen: res.payment.amountFen, description: `无限天真手作·${res.order.skuCode}`, timeExpireIso: res.timeExpireIso });
-      return { ...res, prepay };
+      const cachedPay = await ctx.db.atomicUpdate<PaymentDoc>(
+        COLLECTIONS.PAYMENTS,
+        res.payment._id,
+        (c) => c.status === "init" && !c.prepayId,
+        (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams }),
+      );
+      return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams }, prepay };
     } catch (prepayErr: unknown) {
-      const closedOrder = await ctx.db
-        .atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now }))
-        .catch(() => ({ updated: false }));
-      const cleanupTasks: Promise<unknown>[] = [
-        ctx.db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
-      ];
-      if (closedOrder.updated) {
-        cleanupTasks.push(releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }));
+      if (!res.reused && classifyGatewayError(prepayErr) === "failed") {
+        const closedOrder = await ctx.db.atomicUpdate<OrderDoc>(
+          COLLECTIONS.ORDERS,
+          res.order._id,
+          (c) => c.status === "unpaid",
+          (c) => ({ ...c, status: "closed", updatedAt: now }),
+        );
+        const cleanupTasks: Promise<unknown>[] = [
+          ctx.db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
+        ];
+        if (closedOrder.updated) {
+          cleanupTasks.push(releaseStockReservationForOrderOrPackage(ctx.db, { orderIds: [res.order._id], nowUtcMs: now }));
+        }
+        await Promise.allSettled(cleanupTasks);
       }
-      await Promise.allSettled(cleanupTasks);
       throw prepayErr;
     }
   }),

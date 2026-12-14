@@ -62,7 +62,7 @@ export function createMockExternalPorts(): ExternalPorts & { logs: MockExternalP
     },
     payment: {
       async createJsapiPrepay(p) { logs.prepays.push(p); return { prepayId: `prepay_${p.outTradeNo}`, payParams: { package: `prepay_id=prepay_${p.outTradeNo}` } }; },
-      async initiateRefund(p) { logs.refunds.push(p); return { wxRefundId: `wxref_${p.outRefundNo}` }; },
+      async initiateRefund(p) { logs.refunds.push(p); return { wxRefundId: `wxref_${p.outRefundNo}`, status: "SUCCESS" }; },
     },
     logistics: {
       async scheduleDoorstepPickup(p) { logs.pickups.push(p); return { taskId: `kd100_${p.packageId}`, orderId: `kd100_ord_${p.packageId}`, carrierCode: p.carrierCode ?? "zhongtong", pickupCode: "2241" }; },

@@ -19,23 +19,33 @@ export async function recordAutoReshipOutcome(
   if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
   if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹存在进行中的售后或退单，禁止自动换发新快递");
   if (pkg.status !== "ready_to_ship") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许自动换发新快递`);
-  const reshipPatch = {
-    trackingNo: cleanTrack, carrierCode: nextCarrier ?? ship.carrierCode, courierName: safeTrimStr(params.courierName) || undefined,
-    courierPhone: safeTrimStr(params.courierPhone) || undefined, stationPhone: safeTrimStr(params.stationPhone) || undefined,
-    labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: now,
-    ...(ship.trackingNo && ship.trackingNo !== cleanTrack ? { voidedTrackingNos: [...new Set([...(ship.voidedTrackingNos ?? []), ship.trackingNo])] } : {}),
-    expectedPickupText: params.courierName ? `已换发${nextCarrier || "快递"}，预计今日上门（${params.courierName}）` : "已自动换发另一家快递，预计今日上门取件",
-    excludedCarriers: [...new Set([...(ship.excludedCarriers ?? []), ...(failedCarrier ? [failedCarrier] : [])])],
-    autoReshipCount: (ship.autoReshipCount ?? 0) + 1, reshipRequestedAt: undefined, reshipReason: undefined,
-  };
-  const updatedShip = await db.transaction(async (tx) => {
-    const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+  if (ship.status === "pickup_scheduled" && ship.trackingNo === cleanTrack) {
+    return { shipment: ship };
+  }
+  const { shipment: updatedShip, transitioned } = await db.transaction(async (tx) => {
+    const [freshPkg, freshShip] = await Promise.all([
+      tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id),
+      tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id),
+    ]);
     if (!freshPkg || freshPkg.status !== "ready_to_ship" || hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "包裹状态已变更或存在进行中售后，禁止自动换发新快递");
-    const baseShip = ship.status === "pickup_scheduled" ? await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, ship, "ready_to_ship", undefined, now, "更新换发运单发生并发冲突") : ship;
-    return mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, baseShip, "pickup_scheduled", reshipPatch, now, "更新换发运单发生并发冲突");
+    if (!freshShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
+    if (freshShip.status === "pickup_scheduled" && freshShip.trackingNo === cleanTrack) {
+      return { shipment: freshShip, transitioned: false };
+    }
+    const reshipPatch = {
+      trackingNo: cleanTrack, carrierCode: nextCarrier ?? freshShip.carrierCode, courierName: safeTrimStr(params.courierName) || undefined,
+      courierPhone: safeTrimStr(params.courierPhone) || undefined, stationPhone: safeTrimStr(params.stationPhone) || undefined,
+      labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: now,
+      ...(freshShip.trackingNo && freshShip.trackingNo !== cleanTrack ? { voidedTrackingNos: [...new Set([...(freshShip.voidedTrackingNos ?? []), freshShip.trackingNo])] } : {}),
+      expectedPickupText: params.courierName ? `已换发${nextCarrier || "快递"}，预计今日上门（${params.courierName}）` : "已自动换发另一家快递，预计今日上门取件",
+      excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(failedCarrier ? [failedCarrier] : [])])],
+      autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1, reshipRequestedAt: undefined, reshipReason: undefined,
+    };
+    const baseShip = freshShip.status === "pickup_scheduled" ? await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", undefined, now, "更新换发运单发生并发冲突") : freshShip;
+    return { shipment: await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, baseShip, "pickup_scheduled", reshipPatch, now, "更新换发运单发生并发冲突"), transitioned: true };
   });
   let carrierAutoBlocked: string | undefined;
-  if (failedCarrier && pkg.assignedWeaverId) {
+  if (transitioned && failedCarrier && pkg.assignedWeaverId) {
     const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
       const nextCount = (u.carrierNoShowCounts?.[failedCarrier] ?? 0) + 1, prevBlocked = u.blockedCarriers ?? [];
       const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(failedCarrier);
@@ -56,24 +66,24 @@ export async function recordAutoReshipCancelOnly(
   const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
   if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
   if (pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许释放已撤件运单`);
-  const effectiveFailedCarrier = failedCarrier ?? ship.carrierCode;
-  const resetPatch = {
-    trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
-    labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: undefined, reshipRequestedAt: undefined, reshipReason: undefined,
-    ...(ship.trackingNo ? { voidedTrackingNos: [...new Set([...(ship.voidedTrackingNos ?? []), ship.trackingNo])] } : {}),
-    expectedPickupText: safeTrimStr(params.reason) || "原快递已取消，等待重新安排上门取件",
-    excludedCarriers: [...new Set([...(ship.excludedCarriers ?? []), ...(effectiveFailedCarrier ? [effectiveFailedCarrier] : [])])],
-    autoReshipCount: (ship.autoReshipCount ?? 0) + 1,
-  };
-  const updatedShip = await db.transaction(async (tx) => {
+  const { shipment: updatedShip, transitioned, effectiveFailedCarrier } = await db.transaction(async (tx) => {
     const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
     if (!freshShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
-    if (freshShip.status === "ready_to_ship" && !freshShip.trackingNo) return freshShip;
+    if (freshShip.status === "ready_to_ship" && !freshShip.trackingNo) return { shipment: freshShip, transitioned: false, effectiveFailedCarrier: failedCarrier };
     if (freshShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `运单当前状态 ${freshShip.status} 不可释放为待重发`);
-    return mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", resetPatch, now, "释放换发运单发生并发冲突");
+    const effCarrier = failedCarrier ?? freshShip.carrierCode;
+    const resetPatch = {
+      trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
+      labelVerifiedAt: undefined, anomalyTypes: undefined, pickupScheduledAt: undefined, reshipRequestedAt: undefined, reshipReason: undefined,
+      ...(freshShip.trackingNo ? { voidedTrackingNos: [...new Set([...(freshShip.voidedTrackingNos ?? []), freshShip.trackingNo])] } : {}),
+      expectedPickupText: safeTrimStr(params.reason) || "原快递已取消，等待重新安排上门取件",
+      excludedCarriers: [...new Set([...(freshShip.excludedCarriers ?? []), ...(effCarrier ? [effCarrier] : [])])],
+      autoReshipCount: (freshShip.autoReshipCount ?? 0) + 1,
+    };
+    return { shipment: await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, "ready_to_ship", resetPatch, now, "释放换发运单发生并发冲突"), transitioned: true, effectiveFailedCarrier: effCarrier };
   });
   let carrierAutoBlocked: string | undefined;
-  if (effectiveFailedCarrier && pkg.assignedWeaverId) {
+  if (transitioned && effectiveFailedCarrier && pkg.assignedWeaverId) {
     const updUser = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
       const nextCount = (u.carrierNoShowCounts?.[effectiveFailedCarrier] ?? 0) + 1, prevBlocked = u.blockedCarriers ?? [];
       const shouldBlock = nextCount >= CARRIER_AUTO_BLOCK_THRESHOLD && !prevBlocked.includes(effectiveFailedCarrier);
