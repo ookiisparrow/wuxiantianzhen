@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,6 +41,13 @@ function scanFile(filePath) {
         token: "localDev.enabled: true",
       });
     }
+  }
+  if (rel !== "AGENTS.md" && /(?:from|import)\s*\(?["'][^"']*archive\/|(?:\.\.\/)+archive\//.test(content)) {
+    hits.push({
+      file: rel,
+      label: "Forbidden reference into read-only archive/ directory (see AGENTS.md §1)",
+      token: "archive/",
+    });
   }
 }
 
@@ -91,6 +99,24 @@ function findManifestDiffFields(a, b, prefix = "") {
         token: diffs[0],
       });
     }
+  }
+}
+
+if (fs.existsSync(path.join(ROOT, ".git")) && fs.existsSync(path.join(ROOT, "archive"))) {
+  try {
+    const archiveDirty = execFileSync("git", ["status", "--porcelain=v1", "-uall", "--", "archive"], {
+      cwd: ROOT,
+      encoding: "utf8",
+    }).trim();
+    if (archiveDirty) {
+      hits.push({
+        file: "archive/",
+        label: "Read-only historical archive modified or has untracked files (revert changes to archive/ per AGENTS.md §1)",
+        token: archiveDirty.split(/\r?\n/)[0],
+      });
+    }
+  } catch {
+    // Non-git export environment: skip git status check cleanly.
   }
 }
 

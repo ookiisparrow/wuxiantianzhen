@@ -36,7 +36,7 @@ createWeaverPage({
   onShow() {
     const dev = isWeaverLocalDev(), oid = getWeaverLocalOpenid(), saved = readMaxKeep();
     if (dev !== this.data.isLocalDev || oid !== this.data.localOpenid || saved !== this.data.maxKeepOrders) this.setData({ isLocalDev: dev, localOpenid: oid, maxKeepOrders: saved });
-    this.refreshDashboard({ useCache: true });
+    void this.refreshDashboard({ useCache: true });
   },
 
   onTapStatusDot() {
@@ -52,7 +52,7 @@ createWeaverPage({
     switchWeaverLocalOpenid(openid);
     this.setData({ localOpenid: openid, showDevSheet: false });
     wx?.showToast?.({ title: "已切换测试账号", icon: "none" });
-    this.refreshDashboard();
+    void this.refreshDashboard();
   },
   syncNavChrome(accepting: boolean) { wx?.setNavigationBarColor?.({ frontColor: "#000000", backgroundColor: accepting ? "#FFFFFF" : "#FDF5E6" }); },
 

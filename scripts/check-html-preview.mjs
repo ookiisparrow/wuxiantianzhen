@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { checkWeaverUxStaticSource } from "../.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ALLOWED_PREFIXES = ["design/", "docs/"];
@@ -67,6 +68,12 @@ export function checkHtmlPreviewFile(absPath) {
       issues.push(
         `${rel}: HTML_PHONE_SHELL_MOBILE_ADAPT — 含手机壳的 design/*.html 缺少 @media (max-width: 460px) 真机全屏去壳去评审栏适配`
       );
+    }
+  }
+
+  if (/^design\/[^/]*weaver[^/]*\.html$/i.test(rel)) {
+    for (const failure of checkWeaverUxStaticSource(src)) {
+      issues.push(`${rel}: ${failure}`);
     }
   }
 

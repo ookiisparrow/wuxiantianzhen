@@ -45,7 +45,7 @@ export function initBuyerCloudRuntime(gd: Record<string, any>): void {
     gd._cloudInitPromise = Promise.resolve(shared.init()).then(() => shared).catch((err) => { gd._cloudInitPromise = gd._cloudInstance = null; throw err; });
     return;
   }
-  wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
+  void wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
 }
 
 async function getBuyerCloudClient(): Promise<any> {
@@ -83,7 +83,7 @@ export function requestBuyerPayment(params: { orderId: string; payParams?: Recor
     if (!wx?.showModal) return sim();
     return new Promise<boolean>((resolve) => wx.showModal!({
       title: "本机联调模拟微信支付", content: `确认模拟支付单号 ${params.orderId} 并触发 webhook.wxpay？`, confirmText: "模拟付款",
-      success: (r: any) => (r?.confirm ? sim().then(resolve, () => resolve(false)) : resolve(fail("已取消支付", false))),
+      success: (r: any) => { if (r?.confirm) { void sim().then(resolve, () => resolve(false)); } else { resolve(fail("已取消支付", false)); } },
       fail: () => resolve(fail("已取消支付", false)),
     }));
   }

@@ -14,7 +14,7 @@ App({
     try { platform = wx?.getDeviceInfo?.()?.platform || wx?.getSystemInfoSync?.()?.platform || ""; } catch { platform = ""; }
     if (dev.enabled && platform && platform !== "devtools" && dev.lanOrigin) { dev.devOrigin = dev.lanOrigin; dev.apiUrl = `${dev.lanOrigin}/wxtz-api`; }
     if (!dev.enabled && wx.cloud) initWeaverCloudRuntime(this.globalData);
-    refreshWeaverSubscribeState();
+    void refreshWeaverSubscribeState();
   },
-  onShow() { refreshWeaverSubscribeState(); },
+  onShow() { void refreshWeaverSubscribeState(); },
 });

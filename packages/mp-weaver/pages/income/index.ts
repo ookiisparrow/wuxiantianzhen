@@ -9,7 +9,7 @@ createWeaverPage({
     loading: false, payableYuan: "0.00", pendingConfirmYuan: "0.00", monthEarnedYuan: "0.00",
     hasBankCard: false, hasAddress: false, realName: "", bankName: "", cardTail: "", entries: [] as IncomeEntryView[], loadError: "",
   },
-  onShow() { this.loadIncome({ useCache: true }); },
+  onShow() { void this.loadIncome({ useCache: true }); },
 
   async loadIncome(opts: { useCache?: boolean } = {}) {
     const isStale = nextReqSeq(this);

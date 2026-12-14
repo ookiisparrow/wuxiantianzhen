@@ -108,7 +108,7 @@ createWeaverPage({
     if (this.data.activeCard && !this.data.minDwellReady) this._scheduleDwellReady(Math.max(0, MIN_DWELL_MS - (Date.now() - Number(this.data.cardOpenedAt || 0))));
     if (this._previewing) { this._previewing = false; return; }
     if (this.data.activeCard) return;
-    if (this.data.activeTab === "history") this.loadHistory(); else this.loadPending();
+    if (this.data.activeTab === "history") void this.loadHistory(); else void this.loadPending();
   },
   onHide() { this._timer = clearTimer(this._timer); },
   onUnload() { this._timer = clearTimer(this._timer); },
@@ -130,9 +130,9 @@ createWeaverPage({
     if ((tab !== "queue" && tab !== "history") || tab === this.data.activeTab) return;
     if (tab === "history") { this._exitedCardSeq++; this._timer = clearTimer(this._timer); }
     this.setData({ activeTab: tab, loadError: "", inlineError: "" });
-    if (tab === "history") this.loadHistory(); else this.loadPending();
+    if (tab === "history") void this.loadHistory(); else void this.loadPending();
   },
-  onRefreshPending() { if (!this.data.loading) this.loadPending(); },
+  onRefreshPending() { if (!this.data.loading) void this.loadPending(); },
 
   async _fetchList(action: string, payload: Record<string, unknown>, errMsg: string, onData: (res: any) => Promise<void> | void, silentLoading = false) {
     const isStale = this._nextListSeq();

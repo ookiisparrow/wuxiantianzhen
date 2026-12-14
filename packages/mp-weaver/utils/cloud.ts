@@ -65,7 +65,7 @@ export function initWeaverCloudRuntime(gd: Record<string, any>): void {
     gd._cloudInitPromise = Promise.resolve(shared.init()).then(() => shared).catch((err) => { gd._cloudInitPromise = gd._cloudInstance = null; throw err; });
     return;
   }
-  wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
+  void wx.cloud.init({ ...(resourceEnv ? { env: resourceEnv } : {}), traceUser: true });
 }
 
 async function getCloudClient(): Promise<any> {
@@ -198,7 +198,7 @@ export function accumulateWeaverSubscribeQuota(options: { force?: boolean; coold
     const activeIds = allIds.filter((id) => items[id] !== "reject" && items[id] !== "ban");
     if ((cache?.synced === true && cache.mainSwitch === false) || !activeIds.length) {
       if (options.force && wx?.openSetting) {
-        try { wx.openSetting({ withSubscriptions: true, complete: () => { refreshWeaverSubscribeState(); resolve(false); } }); return; } catch {}
+        try { wx.openSetting({ withSubscriptions: true, complete: () => { void refreshWeaverSubscribeState(); resolve(false); } }); return; } catch {}
       }
       return resolve(false);
     }
@@ -211,7 +211,7 @@ export function accumulateWeaverSubscribeQuota(options: { force?: boolean; coold
       try { wx?.setStorageSync?.(SUB_LAST_PROMPT_KEY, now); } catch {}
     }
     let settled = false;
-    const finish = (accepted: boolean) => { if (!settled) { settled = true; refreshWeaverSubscribeState(); resolve(accepted); } };
+    const finish = (accepted: boolean) => { if (!settled) { settled = true; void refreshWeaverSubscribeState(); resolve(accepted); } };
     try {
       wx.requestSubscribeMessage({
         tmplIds: activeIds,

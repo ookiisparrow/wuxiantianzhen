@@ -88,7 +88,7 @@ createWeaverPage({
       windowOptions: winState.windowOptions, pickupWindow: winState.defaultWindow,
     });
     this.syncTitle(step);
-    this.hydrateContext({ useCache: true });
+    void this.hydrateContext({ useCache: true });
   },
 
   onShow() {
@@ -100,7 +100,7 @@ createWeaverPage({
       windowOptions: winState.windowOptions,
       pickupWindow: keepWindow,
     });
-    this.hydrateContext({ useCache: true });
+    void this.hydrateContext({ useCache: true });
   },
 
   syncTitle(step: SubmitStep) { wx?.setNavigationBarTitle?.({ title: STEP_TITLES[step] || "交成品照" }); },

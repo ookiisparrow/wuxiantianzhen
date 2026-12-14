@@ -11,7 +11,7 @@ createWeaverPage({
     otherWork: [] as FormattedPackage[], showQueueDrawer: false, showAbandonSheet: false, abandonPackageId: "",
     showEarlyRefundSheet: false, earlyRefundPkg: null as FormattedPackage | null, loadError: "",
   },
-  onShow() { this.loadWork({ useCache: true }); },
+  onShow() { void this.loadWork({ useCache: true }); },
 
   async loadWork(opts: { useCache?: boolean } = {}) {
     const isStale = nextReqSeq(this);

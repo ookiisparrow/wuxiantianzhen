@@ -231,8 +231,8 @@ if (m) {
 
       const simTransport = createEgoCliTransport({ egoBinPath: fakeBin, persistentSession: false, doudianOrigin: "http://127.0.0.1:3905" });
       await simTransport.runDeltaProbe!();
-      const cfgMatch = /const WXTZ_RATE_CFG = \{[^}]*\}/.exec(fs.readFileSync(scriptCapture, "utf8"));
-      assert.ok(cfgMatch, "WXTZ_RATE_CFG must be embedded in generated script");
+      const cfgMatch = /const _NET_RATE_CFG = \{[^}]*\}/.exec(fs.readFileSync(scriptCapture, "utf8"));
+      assert.ok(cfgMatch, "_NET_RATE_CFG must be embedded in generated script");
       assert.match(cfgMatch[0], /maxPer10s:\s*6\b/);
       assert.match(cfgMatch[0], /maxPer60s:\s*25\b/);
       assert.match(cfgMatch[0], /maxHeavyGoodsPer60s:\s*4\b/);
@@ -243,8 +243,8 @@ if (m) {
       await seedTransport.runDeltaProbe!();
       delete process.env.WXTZ_TEST_RATE_DELTA;
       await seedTransport.runDeltaProbe!();
-      const seedMatch = /const WXTZ_RATE_SEED = \{\s*timestamps:\s*(\[[^\]]*\])/.exec(fs.readFileSync(scriptCapture, "utf8"));
-      assert.ok(seedMatch, "WXTZ_RATE_SEED must be injected into subsequent script");
+      const seedMatch = /const _NET_RATE_SEED = \{\s*timestamps:\s*(\[[^\]]*\])/.exec(fs.readFileSync(scriptCapture, "utf8"));
+      assert.ok(seedMatch, "_NET_RATE_SEED must be injected into subsequent script");
       const seededTs = JSON.parse(seedMatch[1]!) as number[];
       assert.ok(seededTs.includes(now - 50) && seededTs.includes(now - 10), "Node limiter must propagate prior in-page rateDelta into fresh realms");
 
@@ -372,7 +372,7 @@ test("Rate-limiter guard band keeps Node and in-page bursts strictly outside inc
   assert.equal(single.getWindowCounts(t0 + 60_000).reqLast60s, 0, "getWindowCounts keeps exact 60s metric");
 
   const snippet = buildInPageRiskFetchSnippet({ maxPer10s: 2, maxPer60s: 10, maxHeavyGoodsPer60s: 5 });
-  assert.match(snippet, new RegExp(`const WXTZ_RATE_CFG = \\{[^}]*\\};\\nconst WXTZ_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};`));
+  assert.match(snippet, new RegExp(`const _NET_RATE_CFG = \\{[^}]*\\};\\nconst _NET_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};`));
 
   let pageClock = t0;
   const pageWin: Record<string, unknown> = { location: { href: "https://fxg.jinritemai.com/ffa/morder/order/list", origin: "https://fxg.jinritemai.com" } };

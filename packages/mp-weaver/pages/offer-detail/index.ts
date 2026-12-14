@@ -11,7 +11,7 @@ createWeaverPage({
   onLoad(query: Record<string, string>) {
     const packageId = safeDecodeQueryParam(query?.packageId);
     this.setData({ packageId });
-    this.loadOffer(packageId);
+    void this.loadOffer(packageId);
   },
 
   async loadOffer(packageId: string) {

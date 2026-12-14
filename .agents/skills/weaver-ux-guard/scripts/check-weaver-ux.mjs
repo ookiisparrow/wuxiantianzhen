@@ -2,181 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const args = process.argv.slice(2);
-const runBrowser = args.includes("--browser");
-const targetArg = args.find((a) => !a.startsWith("--")) || "design/weaver-funnel-prototype-v2.html";
-const absTarget = path.resolve(process.cwd(), targetArg);
-
-if (!fs.existsSync(absTarget)) {
-  console.error(`[weaver-ux-guard] File not found: ${absTarget}`);
-  process.exit(1);
-}
-
-const src = fs.readFileSync(absTarget, "utf8");
-const failures = [];
-
-/* ===== 1. Static Checks (Emil Motion + /mobile-native + Emoji Ban) ===== */
-const styleBlocks = [...src.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]).join("\n");
-const cssNoComments = styleBlocks.replace(/\/\*[\s\S]*?\*\//g, "");
-
-if (/\bease-in\b(?![-a-z])/i.test(cssNoComments)) {
-  failures.push("STATIC_EASE_IN: Found forbidden 'ease-in' timing function; use custom ease-out (<300ms).");
-}
-
-if (/\bscale\(\s*0(?:\.0+)?\s*\)/i.test(cssNoComments)) {
-  failures.push("STATIC_SCALE_ZERO: Found forbidden 'scale(0)'; start from scale(0.92..0.96) instead.");
-}
-
-function stripHoverMediaBlocks(css) {
-  let out = "";
-  let i = 0;
-  while (i < css.length) {
-    const m = css.slice(i).match(/^@media[^{]*hover:\s*hover[^{]*\{/i);
-    if (m) {
-      let depth = 1;
-      i += m[0].length;
-      while (i < css.length && depth > 0) {
-        if (css[i] === "{") depth++;
-        else if (css[i] === "}") depth--;
-        i++;
-      }
-    } else {
-      out += css[i++];
-    }
-  }
-  return out;
-}
-
-if (/:hover\b/.test(stripHoverMediaBlocks(cssNoComments))) {
-  failures.push("STATIC_UNPROTECTED_HOVER: Found ':hover' outside '@media (hover: hover)', which sticks on touch screens.");
-}
-
-if (!/prefers-reduced-motion:\s*reduce/i.test(cssNoComments)) {
-  failures.push("STATIC_REDUCED_MOTION: Missing '@media (prefers-reduced-motion: reduce)' rule.");
-}
-
-if (!/<meta\b[^>]*name=["']viewport["'][^>]*viewport-fit=cover/i.test(src) &&
-    !/<meta\b[^>]*viewport-fit=cover[^>]*name=["']viewport["']/i.test(src)) {
-  failures.push(
-    "STATIC_VIEWPORT_FIT_COVER: Missing viewport-fit=cover; add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover\" />."
-  );
-}
-
-if (/\.(?:phone|device-frame)\b|#phoneRoot\b/.test(src) && !/@media[^{]*max-width\s*:\s*460px/i.test(cssNoComments)) {
-  failures.push(
-    "STATIC_MOBILE_FULLSCREEN_SHELL: Phone-frame prototype missing '@media (max-width: 460px)' full-screen rule (hide desktop phone border & reviewer sidebar on real phones)."
-  );
-}
-
-if (!/touch-action:\s*manipulation/i.test(cssNoComments)) {
-  failures.push("STATIC_TOUCH_ACTION: Missing 'touch-action: manipulation' on interactive controls.");
-}
-
-const inputFontMatches = [...cssNoComments.matchAll(/\binput\b[^{]*\{([^}]*)\}/gi)];
-for (const m of inputFontMatches) {
-  const fsMatch = m[1].match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
-  if (fsMatch && parseFloat(fsMatch[1]) < 16) {
-    failures.push(
-      `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${fsMatch[1]}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
-    );
-    break;
-  }
-}
-
-const srcNoComments = src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
-if (/[\u{1F300}-\u{1FAFF}]/u.test(srcNoComments)) {
-  failures.push("STATIC_EMOJI_BAN: Found pictographic emoji in UI source; use clean SVG strokes instead.");
-}
-
-if (!/--font-body:\s*17px/i.test(cssNoComments) || !/--font-h1:\s*22px/i.test(cssNoComments)) {
-  failures.push("STATIC_WEUI_TOKENS: Missing WeUI font scale tokens (--font-h1: 22px, --font-body: 17px).");
-}
-
-const ctaBlocks = [...cssNoComments.matchAll(/\.screen-cta\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
-if (ctaBlocks && !/flex-shrink\s*:\s*0\b/i.test(ctaBlocks)) {
-  failures.push(
-    "STATIC_FLEX_SHRINK_CTA: '.screen-cta' must declare 'flex-shrink: 0' so short viewports never crush primary buttons below 48px."
-  );
-}
-
-const phoneBlocks = [...cssNoComments.matchAll(/\.phone\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
-if (phoneBlocks && /translate(?:Y|3d)\([^)]*100%/i.test(cssNoComments) && !/overflow\s*:\s*clip\b/i.test(phoneBlocks)) {
-  failures.push(
-    "STATIC_PHONE_OVERFLOW_CLIP: '.phone' with off-screen bottom sheets (translateY(100%)) must declare 'overflow: clip' so programmatic focus() never scrolls #phoneRoot.scrollTop and clips the top half of the screen."
-  );
-}
-
-/* Rule 7 ("四不出现" Copy Leak Guard): scan weaver-facing UI surface only (exclude reviewer sidebar & reviewer script BEFORE stripping block comments) */
-const weaverFacingRaw = src
-  .replace(/<!--[\s\S]*?-->/g, "")
-  .replace(/<aside[^>]*class=["'][^"']*reviewer[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "")
-  .replace(/\/\*\s*Reviewer Simulators[\s\S]*?(?=<\/script>|$)/g, "");
-
-const weaverFacingSrc = weaverFacingRaw
-  .replace(/\/\*[\s\S]*?\*\//g, "")
-  .replace(/function\s+renderReviewer\s*\([\s\S]*?(?=\nfunction\s+(?!renderReviewer))/g, "")
-  .replace(/function\s+switchScreenFromRev\s*\([\s\S]*?(?=\nfunction\s+(?!switchScreenFromRev))/g, "")
-  .replace(/const\s+SCREENS\s*=\s*\[[\s\S]*?\];/g, "")
-  .replace(/const\s+POOL_MODES\s*=\s*\[[\s\S]*?\];/g, "");
-
-const simLeakMatch = weaverFacingSrc.match(/\bsim[A-Z]\w*\s*\(/g);
-if (simLeakMatch) {
-  failures.push(
-    `STATIC_SIM_LEAK_IN_UI: Found reviewer simulator call(s) leaked into weaver-facing UI: ${[...new Set(simLeakMatch)].join(", ")}`
-  );
-}
-
-if (/Escape[\s\S]{0,180}?document\.querySelector\(\s*["'][^"']*\.open/.test(weaverFacingSrc)) {
-  failures.push(
-    "STATIC_OVERLAY_TOP_CLOSE: Escape handler uses document.querySelector('.open') which closes the first DOM overlay instead of the topmost open layer; use an explicit stack or [...document.querySelectorAll(...)].pop()."
-  );
-}
-
-/* Dead Screen Route Guard: ensure every declared screen in SCREENS is reachable from weaver-facing UI */
-const screensDeclMatch = srcNoComments.match(/const\s+SCREENS\s*=\s*\[([\s\S]*?)\];/);
-if (screensDeclMatch) {
-  const declaredIds = [...screensDeclMatch[1].matchAll(/\bid\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]);
-  const entryIds = new Set();
-  if (declaredIds[0]) entryIds.add(declaredIds[0]);
-  const initViewMatch = weaverFacingSrc.match(/\bview\s*:\s*["']([^"']+)["']/);
-  if (initViewMatch) entryIds.add(initViewMatch[1]);
-  const rootTabsMatch = weaverFacingSrc.match(/const\s+ROOT_TABS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
-  if (rootTabsMatch) {
-    for (const m of rootTabsMatch[1].matchAll(/["']([^"']+)["']/g)) entryIds.add(m[1]);
-  }
-
-  // Strip top-level helper functions in weaverFacingSrc that have zero call sites outside their own declaration
-  let reachableSrc = weaverFacingSrc.replace(
-    /\nfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[\s\S]*?\n\}/g,
-    (block, fnName) => {
-      const calls = weaverFacingSrc.match(new RegExp(`\\b${fnName}\\s*\\(`, "g")) || [];
-      return calls.length <= 1 ? "\n" : block;
-    }
-  );
-  reachableSrc = reachableSrc
-    .replace(/const\s+titles\s*=\s*\{[\s\S]*?\};/g, "")
-    .replace(/const\s+prev\s*=\s*\{[\s\S]*?\}\s*\[[^\]]+\];/g, "")
-    .replace(/(?:state\.view|\bv)\s*[!=]==\s*["'][^"']+["']/g, "");
-
-  const deadScreens = declaredIds.filter((id) => {
-    if (entryIds.has(id)) return false;
-    return !new RegExp(`["']${id}["']`).test(reachableSrc);
-  });
-  if (deadScreens.length > 0) {
-    failures.push(
-      `STATIC_DEAD_SCREEN_ROUTE: Declared screen(s) unreachable from weaver UI (only accessible via reviewer): ${deadScreens.join(", ")}`
-    );
-  }
-}
-
-if (/<select\b/i.test(weaverFacingSrc)) {
-  failures.push(
-    "STATIC_SELECT_BANNED: Found '<select>' dropdown in weaver-facing UI; replace with flat radio cards or buttons (<=6 options)."
-  );
-}
-
-const FORBIDDEN_WEAVER_COPY = [
+export const FORBIDDEN_WEAVER_COPY = [
   { term: "织女入驻", replace: "报名接单" },
   { term: "毛线周转保证金", replace: "押金（或新手免押金）" },
   { term: "周转保证金", replace: "押金（或新手免押金）" },
@@ -228,23 +56,188 @@ const FORBIDDEN_WEAVER_COPY = [
   { term: "交期", replace: "最晚寄出时间" },
   { term: "垫付", replace: "自己先出" },
   { term: "户名", replace: "姓名" },
+  { term: "线材库", replace: "毛线颜色 / 领毛线" },
+  { term: "准入认证", replace: "报名接单 / 试钩" },
 ];
 
-const leakedEntries = FORBIDDEN_WEAVER_COPY.filter(({ term }) => weaverFacingSrc.includes(term));
-if (leakedEntries.length > 0) {
-  const details = leakedEntries.map(({ term, replace }) => `「${term}」→ ${replace}`).join("；");
-  failures.push(`STATIC_WEAVER_COPY_LEAK: Found forbidden weaver copy: ${details}`);
+export function findWeaverCopyLeaks(text) {
+  return FORBIDDEN_WEAVER_COPY.filter(({ term }) => text.includes(term));
 }
 
-const weaverWithoutStyle = weaverFacingSrc.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
-const metricUnitMatches = [
-  ...weaverWithoutStyle.matchAll(/[\u4e00-\u9fff]\s*(\d+(?:\.\d+)?\s*(?:cm|mm))\b|(\d+(?:\.\d+)?\s*(?:cm|mm))(?=\s*[\u4e00-\u9fff，。、；！？」）])/gi),
-].map((m) => m[1] || m[2]);
-if (metricUnitMatches.length > 0) {
-  failures.push(
-    `STATIC_METRIC_ABBR_UNIT: Found English length unit(s) in weaver copy (${[...new Set(metricUnitMatches)].join(", ")}); replace with 中文「厘米 / 毫米」.`
-  );
+export function findWeaverMetricUnitLeaks(text) {
+  const withoutStyle = String(text || "").replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
+  return [
+    ...withoutStyle.matchAll(/[\u4e00-\u9fff]\s*(\d+(?:\.\d+)?\s*(?:cm|mm))\b|(\d+(?:\.\d+)?\s*(?:cm|mm))(?=\s*[\u4e00-\u9fff，。、；！？」）])/gi),
+  ].map((m) => m[1] || m[2]);
 }
+
+function stripHoverMediaBlocks(css) {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const m = css.slice(i).match(/^@media[^{]*hover:\s*hover[^{]*\{/i);
+    if (m) {
+      let depth = 1;
+      i += m[0].length;
+      while (i < css.length && depth > 0) {
+        if (css[i] === "{") depth++;
+        else if (css[i] === "}") depth--;
+        i++;
+      }
+    } else {
+      out += css[i++];
+    }
+  }
+  return out;
+}
+
+export function checkWeaverUxStaticSource(src) {
+  const failures = [];
+  const styleBlocks = [...src.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => m[1]).join("\n");
+  const cssNoComments = styleBlocks.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  if (/\bease-in\b(?![-a-z])/i.test(cssNoComments)) {
+    failures.push("STATIC_EASE_IN: Found forbidden 'ease-in' timing function; use custom ease-out (<300ms).");
+  }
+  if (/\bscale\(\s*0(?:\.0+)?\s*\)/i.test(cssNoComments)) {
+    failures.push("STATIC_SCALE_ZERO: Found forbidden 'scale(0)'; start from scale(0.92..0.96) instead.");
+  }
+  if (/:hover\b/.test(stripHoverMediaBlocks(cssNoComments))) {
+    failures.push("STATIC_UNPROTECTED_HOVER: Found ':hover' outside '@media (hover: hover)', which sticks on touch screens.");
+  }
+  if (!/prefers-reduced-motion:\s*reduce/i.test(cssNoComments)) {
+    failures.push("STATIC_REDUCED_MOTION: Missing '@media (prefers-reduced-motion: reduce)' rule.");
+  }
+  if (!/<meta\b[^>]*name=["']viewport["'][^>]*viewport-fit=cover/i.test(src) &&
+      !/<meta\b[^>]*viewport-fit=cover[^>]*name=["']viewport["']/i.test(src)) {
+    failures.push(
+      "STATIC_VIEWPORT_FIT_COVER: Missing viewport-fit=cover; add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover\" />."
+    );
+  }
+  if (/\.(?:phone|device-frame)\b|#phoneRoot\b/.test(src) && !/@media[^{]*max-width\s*:\s*460px/i.test(cssNoComments)) {
+    failures.push(
+      "STATIC_MOBILE_FULLSCREEN_SHELL: Phone-frame prototype missing '@media (max-width: 460px)' full-screen rule (hide desktop phone border & reviewer sidebar on real phones)."
+    );
+  }
+  if (!/touch-action:\s*manipulation/i.test(cssNoComments)) {
+    failures.push("STATIC_TOUCH_ACTION: Missing 'touch-action: manipulation' on interactive controls.");
+  }
+  const inputFontMatches = [...cssNoComments.matchAll(/\binput\b[^{]*\{([^}]*)\}/gi)];
+  for (const m of inputFontMatches) {
+    const fsMatch = m[1].match(/font-size\s*:\s*(\d+(?:\.\d+)?)px/i);
+    if (fsMatch && parseFloat(fsMatch[1]) < 16) {
+      failures.push(
+        `STATIC_INPUT_FONT_SIZE: Found <input> font-size ${fsMatch[1]}px (<16px triggers iOS auto-zoom); set font-size: 17px (var(--font-body)).`
+      );
+      break;
+    }
+  }
+  const srcNoComments = src.replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  if (/[\u{1F300}-\u{1FAFF}]/u.test(srcNoComments)) {
+    failures.push("STATIC_EMOJI_BAN: Found pictographic emoji in UI source; use clean SVG strokes instead.");
+  }
+  if (!/--font-body:\s*17px/i.test(cssNoComments) || !/--font-h1:\s*22px/i.test(cssNoComments)) {
+    failures.push("STATIC_WEUI_TOKENS: Missing WeUI font scale tokens (--font-h1: 22px, --font-body: 17px).");
+  }
+  const ctaBlocks = [...cssNoComments.matchAll(/\.screen-cta\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  if (ctaBlocks && !/flex-shrink\s*:\s*0\b/i.test(ctaBlocks)) {
+    failures.push(
+      "STATIC_FLEX_SHRINK_CTA: '.screen-cta' must declare 'flex-shrink: 0' so short viewports never crush primary buttons below 48px."
+    );
+  }
+  const phoneBlocks = [...cssNoComments.matchAll(/\.phone\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  if (phoneBlocks && /translate(?:Y|3d)\([^)]*100%/i.test(cssNoComments) && !/overflow\s*:\s*clip\b/i.test(phoneBlocks)) {
+    failures.push(
+      "STATIC_PHONE_OVERFLOW_CLIP: '.phone' with off-screen bottom sheets (translateY(100%)) must declare 'overflow: clip' so programmatic focus() never scrolls #phoneRoot.scrollTop and clips the top half of the screen."
+    );
+  }
+
+  const weaverFacingRaw = src
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<aside[^>]*class=["'][^"']*reviewer[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "")
+    .replace(/\/\*\s*Reviewer Simulators[\s\S]*?(?=<\/script>|$)/g, "");
+  const weaverFacingSrc = weaverFacingRaw
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/function\s+renderReviewer\s*\([\s\S]*?(?=\nfunction\s+(?!renderReviewer))/g, "")
+    .replace(/function\s+switchScreenFromRev\s*\([\s\S]*?(?=\nfunction\s+(?!switchScreenFromRev))/g, "")
+    .replace(/const\s+SCREENS\s*=\s*\[[\s\S]*?\];/g, "")
+    .replace(/const\s+POOL_MODES\s*=\s*\[[\s\S]*?\];/g, "");
+
+  const simLeakMatch = weaverFacingSrc.match(/\bsim[A-Z]\w*\s*\(/g);
+  if (simLeakMatch) {
+    failures.push(
+      `STATIC_SIM_LEAK_IN_UI: Found reviewer simulator call(s) leaked into weaver-facing UI: ${[...new Set(simLeakMatch)].join(", ")}`
+    );
+  }
+  if (/Escape[\s\S]{0,180}?document\.querySelector\(\s*["'][^"']*\.open/.test(weaverFacingSrc)) {
+    failures.push(
+      "STATIC_OVERLAY_TOP_CLOSE: Escape handler uses document.querySelector('.open') which closes the first DOM overlay instead of the topmost open layer; use an explicit stack or [...document.querySelectorAll(...)].pop()."
+    );
+  }
+  const screensDeclMatch = srcNoComments.match(/const\s+SCREENS\s*=\s*\[([\s\S]*?)\];/);
+  if (screensDeclMatch) {
+    const declaredIds = [...screensDeclMatch[1].matchAll(/\bid\s*:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+    const entryIds = new Set();
+    if (declaredIds[0]) entryIds.add(declaredIds[0]);
+    const initViewMatch = weaverFacingSrc.match(/\bview\s*:\s*["']([^"']+)["']/);
+    if (initViewMatch) entryIds.add(initViewMatch[1]);
+    const rootTabsMatch = weaverFacingSrc.match(/const\s+ROOT_TABS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
+    if (rootTabsMatch) {
+      for (const m of rootTabsMatch[1].matchAll(/["']([^"']+)["']/g)) entryIds.add(m[1]);
+    }
+    let reachableSrc = weaverFacingSrc.replace(
+      /\nfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[\s\S]*?\n\}/g,
+      (block, fnName) => {
+        const calls = weaverFacingSrc.match(new RegExp(`\\b${fnName}\\s*\\(`, "g")) || [];
+        return calls.length <= 1 ? "\n" : block;
+      }
+    );
+    reachableSrc = reachableSrc
+      .replace(/const\s+titles\s*=\s*\{[\s\S]*?\};/g, "")
+      .replace(/const\s+prev\s*=\s*\{[\s\S]*?\}\s*\[[^\]]+\];/g, "")
+      .replace(/(?:state\.view|\bv)\s*[!=]==\s*["'][^"']+["']/g, "");
+    const deadScreens = declaredIds.filter((id) => {
+      if (entryIds.has(id)) return false;
+      return !new RegExp(`["']${id}["']`).test(reachableSrc);
+    });
+    if (deadScreens.length > 0) {
+      failures.push(
+        `STATIC_DEAD_SCREEN_ROUTE: Declared screen(s) unreachable from weaver UI (only accessible via reviewer): ${deadScreens.join(", ")}`
+      );
+    }
+  }
+  if (/<select\b/i.test(weaverFacingSrc)) {
+    failures.push(
+      "STATIC_SELECT_BANNED: Found '<select>' dropdown in weaver-facing UI; replace with flat radio cards or buttons (<=6 options)."
+    );
+  }
+  const leakedEntries = findWeaverCopyLeaks(weaverFacingSrc);
+  if (leakedEntries.length > 0) {
+    const details = leakedEntries.map(({ term, replace }) => `「${term}」→ ${replace}`).join("；");
+    failures.push(`STATIC_WEAVER_COPY_LEAK: Found forbidden weaver copy: ${details}`);
+  }
+  const metricUnitMatches = findWeaverMetricUnitLeaks(weaverFacingSrc);
+  if (metricUnitMatches.length > 0) {
+    failures.push(
+      `STATIC_METRIC_ABBR_UNIT: Found English length unit(s) in weaver copy (${[...new Set(metricUnitMatches)].join(", ")}); replace with 中文「厘米 / 毫米」.`
+    );
+  }
+  return failures;
+}
+
+function runCli() {
+const args = process.argv.slice(2);
+const runBrowser = args.includes("--browser");
+const targetArg = args.find((a) => !a.startsWith("--")) || "design/weaver-funnel-prototype-v2.html";
+const absTarget = path.resolve(process.cwd(), targetArg);
+
+if (!fs.existsSync(absTarget)) {
+  console.error(`[weaver-ux-guard] File not found: ${absTarget}`);
+  process.exit(1);
+}
+
+const src = fs.readFileSync(absTarget, "utf8");
+const failures = checkWeaverUxStaticSource(src);
 
 console.log(`[weaver-ux-guard] Static check scanned ${path.relative(process.cwd(), absTarget)} (${failures.length} issue(s))`);
 
@@ -460,3 +453,9 @@ if (failures.length > 0) {
 }
 
 console.log("[weaver-ux-guard] OK — all low-literacy, older-adult, WeUI, and Emil motion guards passed.");
+}
+
+const isCli = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCli) {
+  runCli();
+}

@@ -24,7 +24,7 @@ createWeaverPage({
     this._initialStep = initialStep;
     if (!packageId) return this.setData({ packageId: "", loadError: "未找到当前订单，请返回重试。" });
     this.setData({ packageId });
-    this.loadHeadPattern(packageId, initialStep);
+    void this.loadHeadPattern(packageId, initialStep);
   },
   onShow() {
     if (wx?.setKeepScreenOn) wx.setKeepScreenOn({ keepScreenOn: true });

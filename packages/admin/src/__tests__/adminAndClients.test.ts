@@ -144,7 +144,12 @@ test("Admin API client integrates end-to-end with router JWT, Bearer auth, dual-
   await assert.rejects(() => htmlErr.getOverview(), /\[HTTP_502\].*非 JSON/);
 });
 
-test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", () => {
+test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
+  const uxGuardUrl = pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
+  const { FORBIDDEN_WEAVER_COPY, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
+    FORBIDDEN_WEAVER_COPY: ReadonlyArray<{ term: string; replace: string }>;
+    findWeaverMetricUnitLeaks: (text: string) => string[];
+  };
   const p = (...parts: string[]) => path.join(ROOT, ...parts), read = (rel: string) => fs.readFileSync(p(rel), "utf8");
   const assertPages = (dir: string, pages: string[]) => { for (const pg of pages) for (const ext of [".ts", ".wxml", ".wxss", ".json"]) assert.ok(fs.existsSync(p(dir, `${pg}${ext}`)), `Missing ${dir}/${pg}${ext}`); };
   const wApp = JSON.parse(read("packages/mp-weaver/app.json")), bApp = JSON.parse(read("packages/mp-buyer/app.json"));
@@ -153,11 +158,7 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   for (const t of wApp.tabBar?.list ?? []) assert.ok(t.iconPath && fs.existsSync(p("packages/mp-weaver", t.iconPath)) && t.selectedIconPath && fs.existsSync(p("packages/mp-weaver", t.selectedIconPath)));
   for (const g of ["front-ok.png", "front-bad.png", "side-ok.png", "side-bad.png"]) assert.ok(fs.existsSync(p("packages/mp-weaver/assets/guides", g)));
   assertPages("packages/mp-weaver", wApp.pages); assertPages("packages/mp-buyer", bApp.pages);
-  const FORBIDDEN = (
-    "防盗图|免拍身份证|仓库扫码|无需写纸条|免纸条|不设门槛|无门槛|纳入织女库|自动绑定|排期评估|开单排期|已入档|拉起|手艺人档案|防损专户|"
-    + "在途订单|不计入平台收费|证明本人作品|防重号|绝不丢件|织女入驻|毛线周转保证金|派单进度|收线地址|起步毛线|质检组|挺括|茜红|免费配线|"
-    + "随时退押|正式开单|新名额|回报完成|袋码|兜底|封签|比对卡|不扣分|保持常亮中|识别码号|用现货发|期望上门|核对余线|线材库|准入认证"
-  ).split("|");
+  assert.ok(FORBIDDEN_WEAVER_COPY.length >= 50, `Expected >=50 unified FORBIDDEN_WEAVER_COPY entries, found ${FORBIDDEN_WEAVER_COPY.length}`);
   const wFiles = [
     ...["app.json", "app.wxss", "utils/cloud.ts", "utils/format.ts"].map((f) => p("packages/mp-weaver", f)),
     ...wApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-weaver", `${pg}${e}`))),
@@ -165,7 +166,13 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   for (const abs of wFiles) {
     const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, ""), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
-    for (const term of FORBIDDEN) assert.equal(raw.includes(term), false, `${rel} leaked: ${term}`);
+    for (const { term, replace } of FORBIDDEN_WEAVER_COPY) {
+      assert.equal(raw.includes(term), false, `${rel} leaked forbidden copy 「${term}」 (replace with: ${replace}; single source: check-weaver-ux.mjs)`);
+    }
+    if (rel.endsWith(".wxml")) {
+      const metricLeaks = findWeaverMetricUnitLeaks(raw);
+      assert.deepEqual(metricLeaks, [], `${rel} leaked English length unit(s): ${metricLeaks.join(", ")} (use 厘米/毫米)`);
+    }
   }
   const patTs = read("packages/mp-weaver/pages/pattern/index.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   for (const re of [/setKeepScreenOn\(\{\s*keepScreenOn:\s*true\s*\}\)/, /vibrateShort\(\{\s*type:\s*"light"\s*\}\)/, /setVisualEffectOnCapture/]) assert.match(patTs, re);

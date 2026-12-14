@@ -44,7 +44,7 @@ createWeaverPage({
     inTransitClaim: null as { _id: string; totalSkeins: number } | null,
   },
 
-  onShow() { this.loadYarnState({ useCache: true, preserveDraft: this._dirtyDraft }); },
+  onShow() { void this.loadYarnState({ useCache: true, preserveDraft: this._dirtyDraft }); },
   onYarnScroll(e: WxEvent<{ scrollTop?: number }>) { const next = Number(e?.detail?.scrollTop || 0) > 52; if (next !== this.data.yarnScrolled) this.setData({ yarnScrolled: next }); },
   onToggleBasket() { if (this.data.pickedList.length) this.setData({ basketOpen: !this.data.basketOpen }); },
   onOpenArriveSheet() { if (this.data.inTransitClaim) this.setData({ showArriveSheet: true }); },
@@ -120,7 +120,7 @@ createWeaverPage({
     if (selectedTotal === 0) return this.setData({ inlineError: `请点颜色右侧「+」号挑选，满 ${minShipSkeins} 团免费寄出` });
     if (redeemableSkeins >= minShipSkeins && selectedTotal < minShipSkeins) return this.setData({ inlineError: `还差 ${minShipSkeins - selectedTotal} 团满 ${minShipSkeins} 团，请继续点「+」号挑选` });
     if (selectedTotal >= minShipSkeins) return this.setData({ showConfirmSheet: true, basketOpen: false, inlineError: "" });
-    this.onSaveDraft();
+    void this.onSaveDraft();
   },
 
   onSaveDraft() {
