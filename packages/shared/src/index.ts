@@ -9,6 +9,7 @@ export * from "./packageInvariants.ts";
 export * from "./regions.ts";
 export * from "./capacity.ts";
 export * from "./patternComposer.ts";
+export * from "./crochetValidator.ts";
 export * from "./shippingSchedule.ts";
 export * from "./channelPort.ts";
 export * from "./doudian/types.ts";

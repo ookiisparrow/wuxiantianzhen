@@ -90,3 +90,54 @@ export const computeStyleMaterialCostFen = (
   wasteRateBp = 1000,
   extraAccessoryCostFen: Fen = ZERO_FEN,
 ): Fen => calculateBomMaterialCost(yarnBom, catalog, wasteRateBp, extraAccessoryCostFen).totalMaterialCostFen;
+
+/**
+ * Exact integer Fen allocation using the largest-remainder (Hamilton) method with BigInt arithmetic.
+ * Guarantees sum(result) === totalFen, zero floating-point drift, and deterministic left-to-right tie-breaking.
+ */
+export function allocateFen(totalFen: Fen, weights: readonly number[]): Fen[] {
+  const safeTotal = asFen(totalFen) as number;
+  if (!Array.isArray(weights) || weights.length === 0) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "allocateFen requires at least one weight");
+  }
+  let weightSum = 0n;
+  const bigWeights: bigint[] = [];
+  for (let i = 0; i < weights.length; i++) {
+    const w = weights[i];
+    if (typeof w !== "number" || !Number.isSafeInteger(w) || w < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `allocateFen weight[${i}] must be a non-negative safe integer, got: ${w}`);
+    }
+    const bw = BigInt(w);
+    bigWeights.push(bw);
+    weightSum += bw;
+  }
+  if (weightSum <= 0n) {
+    throw new AppError(ERROR_CODES.VALIDATION_ERROR, "allocateFen requires positive total weight");
+  }
+  if (safeTotal === 0) return weights.map(() => ZERO_FEN);
+
+  const sign = safeTotal < 0 ? -1 : 1;
+  const absTotal = BigInt(Math.abs(safeTotal));
+  const shares: bigint[] = new Array(weights.length).fill(0n);
+  const remainders: Array<{ idx: number; rem: bigint }> = [];
+  let allocated = 0n;
+
+  for (let i = 0; i < bigWeights.length; i++) {
+    const bw = bigWeights[i]!;
+    if (bw === 0n) continue;
+    const numer = absTotal * bw;
+    const q = numer / weightSum;
+    const r = numer % weightSum;
+    shares[i] = q;
+    allocated += q;
+    remainders.push({ idx: i, rem: r });
+  }
+
+  let left = Number(absTotal - allocated);
+  remainders.sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.idx - b.idx));
+  for (let i = 0; i < left && i < remainders.length; i++) {
+    shares[remainders[i]!.idx] = shares[remainders[i]!.idx]! + 1n;
+  }
+
+  return shares.map((s) => (s === 0n ? ZERO_FEN : asFen(sign * Number(s))));
+}

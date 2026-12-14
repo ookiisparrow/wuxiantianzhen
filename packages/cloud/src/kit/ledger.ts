@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   COLLECTIONS, AppError, ERROR_CODES, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asFen, asNonNegativeFen, asPositiveFen, subFen, LEDGER_ACCOUNT_CODES,
   type Fen, type LedgerEntryDoc, type LedgerLine, type SystemConfigDoc, type WeaverAccountDoc
@@ -23,6 +24,18 @@ export interface BatchReconciliationSummary {
 }
 interface LedgerReconcileCheckpointValue {
   upToCreatedAt: number; boundaryEntryIds: string[]; balancesByUser: Record<string, LiabilityDelta>; totalEntriesVerified: number; updatedAt: number;
+  snapshotDigest?: string;
+}
+export function computeLedgerCheckpointDigest(cp: Omit<LedgerReconcileCheckpointValue, "updatedAt" | "snapshotDigest">): string {
+  const canonical = {
+    upToCreatedAt: cp.upToCreatedAt,
+    boundaryEntryIds: [...cp.boundaryEntryIds].sort(),
+    balancesByUser: Object.entries(cp.balancesByUser)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([uid, d]) => [uid, d.yarn, d.payable, d.deposit]),
+    totalEntriesVerified: cp.totalEntriesVerified,
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
 }
 const LEDGER_CHECKPOINT_DOC_ID = "ledgerReconcileCheckpoint";
 const mkLine = (accountCode: LedgerLine["accountCode"], debitFen: Fen, creditFen: Fen, subAccountId?: string): LedgerLine =>
@@ -344,12 +357,18 @@ function parseLedgerCheckpoint(doc: SystemConfigDoc | null | undefined): LedgerR
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const raw = v as Record<string, unknown>;
   if (typeof raw.upToCreatedAt !== "number" || !Number.isFinite(raw.upToCreatedAt) || !Array.isArray(raw.boundaryEntryIds) || !raw.balancesByUser || typeof raw.balancesByUser !== "object" || Array.isArray(raw.balancesByUser)) return null;
-  return {
+  const parsed: LedgerReconcileCheckpointValue = {
     upToCreatedAt: raw.upToCreatedAt, boundaryEntryIds: raw.boundaryEntryIds.filter((s): s is string => typeof s === "string"),
     balancesByUser: raw.balancesByUser as Record<string, LiabilityDelta>,
     totalEntriesVerified: typeof raw.totalEntriesVerified === "number" ? raw.totalEntriesVerified : 0,
     updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+    ...(typeof raw.snapshotDigest === "string" && raw.snapshotDigest ? { snapshotDigest: raw.snapshotDigest } : {}),
   };
+  if (parsed.snapshotDigest !== undefined) {
+    const expected = computeLedgerCheckpointDigest(parsed);
+    if (parsed.snapshotDigest !== expected) return null;
+  }
+  return parsed;
 }
 export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: readonly string[], opts?: { incremental?: boolean; nowUtcMs?: number; forceFullScan?: boolean }): Promise<BatchReconciliationSummary> {
   const isFullBatch = !weaverIds, useIncremental = isFullBatch && opts?.incremental === true && opts?.forceFullScan !== true, now = opts?.nowUtcMs ?? Date.now();
@@ -400,10 +419,15 @@ export async function reconcileAllWeaverAccounts(db: DbAdapter, weaverIds?: read
         }
         for (const [uid, d] of neg) { const c = cpMap.get(uid); if (c) { c.yarn -= d.yarn; c.payable -= d.payable; c.deposit -= d.deposit; } }
       }
-      const nextCp: LedgerReconcileCheckpointValue = {
+      const nextCpCore = {
         upToCreatedAt: maxCreatedAt, boundaryEntryIds: overflow ? [] : boundaryIds,
         balancesByUser: Object.fromEntries([...cpMap.entries()].filter(([, d]) => d.yarn !== 0 || d.payable !== 0 || d.deposit !== 0)),
-        totalEntriesVerified: Math.max(0, (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied - excluded), updatedAt: now,
+        totalEntriesVerified: Math.max(0, (checkpoint?.totalEntriesVerified ?? 0) + newEntriesApplied - excluded),
+      };
+      const nextCp: LedgerReconcileCheckpointValue = {
+        ...nextCpCore,
+        updatedAt: now,
+        snapshotDigest: computeLedgerCheckpointDigest(nextCpCore),
       };
       await db.put<SystemConfigDoc>(COLLECTIONS.CONFIG, { _id: LEDGER_CHECKPOINT_DOC_ID, value: { ...nextCp }, updatedBy: "system_reconcile", updatedAt: now });
     }

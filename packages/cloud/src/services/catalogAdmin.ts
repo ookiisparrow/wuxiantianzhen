@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import {
   AppError, COLLECTIONS, DAY_MS, DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, ERROR_CODES, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC, REGION_LABELS, ZERO_FEN, addFen, asNonNegativeFen, asPositiveFen,
   canTransition, composeModularPatternAndBom, computeStyleMaterialCostFen, formatCstCompactYmd, formatDoudianAddressAlias, isValidWeaverShortCode, normalizeDoudianShopId,
-  validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
-  type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep,
+  validateCrochetPattern, validateDoudianListingDraft, type AddressDoc, type BagStickerDoc, type DispatchOfferDoc, type DoudianAddrSyncState, type DoudianListingDraftSpec,
+  type DoudianPublishAction, type DoudianShipMode, type Fen, type OrderPackageDoc, type PatternDoc, type PatternModuleDoc, type PatternStep, type PatternValidationWarning,
   type PhotoReviewDoc, type ProductDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc,
   type YarnBomEntry, type YarnCatalogDoc, type YarnPriceSpec, type RegionCode
 } from "@wxtz/shared";
@@ -131,7 +131,7 @@ export async function upsertPatternModule(
 export async function upsertPattern(
   db: DbAdapter, pat: Omit<PatternDoc, "_id" | "updatedAt" | "version" | "parts"> & { _id?: string; version?: number; parts?: PatternDoc["parts"]; colorSlotOverridesByModule?: Record<string, Record<string, string>> },
   nowUtcMs: number = Date.now(),
-): Promise<PatternDoc> {
+): Promise<PatternDoc & { validationWarnings?: PatternValidationWarning[] }> {
   requirePlainObject(pat, "pat");
   const id = pat._id !== undefined ? requireString(pat._id, "_id") : newPatternId(), skuCode = requireString(pat.skuCode, "skuCode");
   const version = requirePositiveInt(pat.version ?? 1, "version"), status = requireEnum(pat.status ?? "approved", "status", ["draft", "approved"] as const);
@@ -161,7 +161,8 @@ export async function upsertPattern(
   const copyrightDocId = optionalString(pat.copyrightDocId, "copyrightDocId");
   const doc: PatternDoc = { _id: id, skuCode, version, ...(sourceModuleIds ? { sourceModuleIds } : {}), parts: resolvedParts, authorUserId: optionalString(pat.authorUserId, "authorUserId") ?? "usr_admin", ...(copyrightDocId ? { copyrightDocId } : {}), status, updatedAt: nowUtcMs };
   await db.put(COLLECTIONS.PATTERNS, doc);
-  return doc;
+  const validationWarnings: PatternValidationWarning[] = validateCrochetPattern(doc.parts);
+  return validationWarnings.length > 0 ? { ...doc, validationWarnings } : doc;
 }
 export interface UpsertStyleInput
   extends Pick<StyleDoc, "name" | "standardMin" | "patternId" | "yarnBom">,

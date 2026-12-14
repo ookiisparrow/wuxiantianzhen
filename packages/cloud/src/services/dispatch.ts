@@ -30,7 +30,55 @@ interface PreparedWeaver {
   weaver: UserDoc; provinceNorm: string; grossBudgetMp: number; grossBudgetLive: number;
   maxNoRestBudgetMp: number; maxNoRestBudgetLive: number; certifiedSet?: ReadonlySet<string>;
 }
-interface ScoredCandidate { weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; tierRank: number; isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string }
+export type DispatchCandidateRankTuple = readonly [
+  priorAccepted: 0 | 1,
+  baseTier: 0 | 1 | 2 | 4,
+  livePoolPenalty: 0 | 1,
+  affinityRank: 0 | 1 | 2,
+  freightTieBreak: number,
+  negCreditScore: number,
+];
+export function computeDispatchCandidateRankTuple(input: {
+  tier: DispatchOfferDoc["matchTier"];
+  holdsReadyStock: boolean;
+  sameBuyer: boolean;
+  sameSku: boolean;
+  isMpLivePool: boolean;
+  priorAccepted: boolean;
+  freightTieBreak: number;
+  creditScore: number;
+}): DispatchCandidateRankTuple {
+  const baseTier: 0 | 1 | 2 | 4 =
+    input.tier === "stock" ? 0
+    : input.tier === "same_province" ? 1
+    : input.tier === "same_region" ? 2
+    : 4;
+  const livePoolPenalty: 0 | 1 = !input.holdsReadyStock && input.isMpLivePool ? 1 : 0;
+  const affinityRank: 0 | 1 | 2 = input.holdsReadyStock
+    ? 2
+    : input.sameBuyer ? 0
+    : input.sameSku ? 1
+    : 2;
+  return [
+    input.priorAccepted ? 1 : 0,
+    baseTier,
+    livePoolPenalty,
+    affinityRank,
+    input.freightTieBreak,
+    -input.creditScore,
+  ];
+}
+export function compareDispatchRankTuples(a: DispatchCandidateRankTuple, b: DispatchCandidateRankTuple): number {
+  for (let i = 0; i < 6; i++) {
+    const diff = a[i]! - b[i]!;
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+interface ScoredCandidate {
+  weaver: UserDoc; tier: DispatchOfferDoc["matchTier"]; rankTuple: DispatchCandidateRankTuple;
+  isStockReuse: boolean; usesPaidReservation: boolean; stockDocId?: string;
+}
 const isCasAbort = (err: unknown): boolean => err instanceof TxAbortSentinel || (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT);
 async function acquireDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<boolean> {
   const expiresAt = now + DISPATCH_TICK_LOCK_TTL_MS;
@@ -287,25 +335,29 @@ async function dispatchPoolTickLocked(
       return pkg.totalMin > 0 && (isMp ? cand.grossBudgetMp : cand.grossBudgetLive) >= pkg.totalMin;
     });
     const inRegionProtectWindow = Boolean(pkg.regionProtectUntilAt && now < pkg.regionProtectUntilAt && !isUrgentBreakRegionProtect(pkg, now)) && hasEligibleLocalOrRegion;
-    let chosen: (ScoredCandidate & { freightTieBreak: number }) | null = null;
+    let chosen: ScoredCandidate | null = null;
     for (const { cand, holdsReadyStock, usesPaidReservation, stockDocId } of remainingEligible) {
       const w = cand.weaver;
       if ((pendingOfferCountByWeaver.get(w._id) ?? 0) >= maxOffersPerWeaver) continue;
       if (!holdsReadyStock && (pkg.totalMin <= 0 || Math.max(0, (isMp ? cand.grossBudgetMp : cand.grossBudgetLive) - (backlogByWeaver.get(w._id) ?? 0)) < pkg.totalMin)) continue;
-      let tier: DispatchOfferDoc["matchTier"] = "national", tierRank = 4;
-      if (holdsReadyStock) { tier = "stock"; tierRank = 0; }
-      else if (cand.provinceNorm && buyerProvNorm && buyerProvNorm === cand.provinceNorm) { tier = "same_province"; tierRank = 1; }
-      else if (buyerRegion !== undefined && w.regionCode === buyerRegion) { tier = "same_region"; tierRank = 2; }
+      let tier: DispatchOfferDoc["matchTier"] = "national";
+      if (holdsReadyStock) tier = "stock";
+      else if (cand.provinceNorm && buyerProvNorm && buyerProvNorm === cand.provinceNorm) tier = "same_province";
+      else if (buyerRegion !== undefined && w.regionCode === buyerRegion) tier = "same_region";
       if (inRegionProtectWindow && tier === "national") continue;
-      if (!holdsReadyStock) {
-        if (sameBuyerWeavers?.has(w._id)) tierRank -= 0.4;
-        else if (pkgSkus.some((sku) => activeSkusByWeaver.get(w._id)?.has(sku))) tierRank -= 0.2;
-      }
-      if (isMp && w.pool === "live" && !holdsReadyStock) tierRank += 0.5;
-      if (priorAccepted.has(w._id)) tierRank += 10;
       const freightTieBreak = buyerProvNorm ? (freightAvgByWeaverProv.get(`${w._id}::${buyerProvNorm}`) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
-      if (!chosen || tierRank < chosen.tierRank || (tierRank === chosen.tierRank && (freightTieBreak < chosen.freightTieBreak || (freightTieBreak === chosen.freightTieBreak && w.creditScore > chosen.weaver.creditScore)))) {
-        chosen = { weaver: w, tier, tierRank, isStockReuse: holdsReadyStock, usesPaidReservation, stockDocId, freightTieBreak };
+      const rankTuple = computeDispatchCandidateRankTuple({
+        tier,
+        holdsReadyStock,
+        sameBuyer: Boolean(!holdsReadyStock && sameBuyerWeavers?.has(w._id)),
+        sameSku: Boolean(!holdsReadyStock && pkgSkus.some((sku) => activeSkusByWeaver.get(w._id)?.has(sku))),
+        isMpLivePool: isMp && w.pool === "live",
+        priorAccepted: priorAccepted.has(w._id),
+        freightTieBreak,
+        creditScore: w.creditScore,
+      });
+      if (!chosen || compareDispatchRankTuples(rankTuple, chosen.rankTuple) < 0) {
+        chosen = { weaver: w, tier, rankTuple, isStockReuse: holdsReadyStock, usesPaidReservation, stockDocId };
       }
     }
     if (!chosen) {
