@@ -698,12 +698,19 @@ export const routes: RouteMap = {
       if (anomalyTypes.length === 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `异常项第 ${i + 1} 条缺少 anomalyTypes`);
       return { externalOrderId: reqStr(o, "externalOrderId", 64), parentExternalOrderId: optStr(o, "parentExternalOrderId", 64), trackingNo: optStr(o, "trackingNo", 64), carrierCode: optStr(o, "carrierCode", 32), anomalyTypes, anomalyDesc: optStr(o, "anomalyDesc", 300) };
     });
-    const logisticsRes = await douyin.importDouyinLogisticsCsv(ctx.db, { rows: normalized.map(({ externalOrderId, parentExternalOrderId, trackingNo, carrierCode, anomalyTypes }) => ({ externalOrderId, ...(parentExternalOrderId ? { parentExternalOrderId } : {}), trackingNo, carrierCode, anomalyTypes })), nowUtcMs: now });
-    const activeRelated = new Set((await ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } })).map((t) => t.relatedId).filter(Boolean));
     const RESOLVED_ANOMALY_DESC_RE = /^(?:已完结|已处理|已忽略|已解决|已关闭|resolved|handled|processed|closed|ignored)$/i;
-    let ticketsCreated = 0, ticketsSkippedExisting = 0;
-    for (const item of normalized) {
-      if (item.anomalyDesc && RESOLVED_ANOMALY_DESC_RE.test(item.anomalyDesc.trim())) { ticketsSkippedExisting++; continue; }
+    const isResolvedDesc = (desc?: string): boolean => {
+      const parts = String(desc ?? "").split(/[；;,，]/).map((s) => s.trim()).filter(Boolean);
+      return parts.length > 0 && parts.every((part) => RESOLVED_ANOMALY_DESC_RE.test(part));
+    };
+    const activeItems = normalized.filter((item) => !isResolvedDesc(item.anomalyDesc));
+    const skippedResolvedCount = normalized.length - activeItems.length;
+    const logisticsRes = activeItems.length > 0
+      ? await douyin.importDouyinLogisticsCsv(ctx.db, { rows: activeItems.map(({ externalOrderId, parentExternalOrderId, trackingNo, carrierCode, anomalyTypes }) => ({ externalOrderId, ...(parentExternalOrderId ? { parentExternalOrderId } : {}), trackingNo, carrierCode, anomalyTypes })), nowUtcMs: now })
+      : { pickupScheduledUpdated: 0, shippedUpdated: 0 };
+    const activeRelated = new Set((await ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } })).map((t) => t.relatedId).filter(Boolean));
+    let ticketsCreated = 0, ticketsSkippedExisting = skippedResolvedCount;
+    for (const item of activeItems) {
       const key = item.trackingNo || item.externalOrderId;
       if (activeRelated.has(key)) { ticketsSkippedExisting++; continue; }
       const content = [`[抖店包裹异常] 订单 ${item.externalOrderId}`, item.trackingNo ? `运单 ${item.trackingNo}` : "", `异常：${item.anomalyTypes.join(" / ")}`, item.anomalyDesc ? `说明：${item.anomalyDesc}` : ""].filter(Boolean).join(" | ");

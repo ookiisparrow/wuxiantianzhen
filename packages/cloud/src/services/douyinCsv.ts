@@ -1859,24 +1859,29 @@ export async function resetCancelledDouyinPickup(
   if (reqTrack && ship.trackingNo && ship.trackingNo !== reqTrack) {
     throw new AppError(ERROR_CODES.CAS_CONFLICT, `当前绑定运单 ${ship.trackingNo} 与待重置运单 ${reqTrack} 不一致`);
   }
-  const voidedTrack = ship.trackingNo?.trim() || reqTrack || undefined;
-  const nextVoided = voidedTrack ? [...new Set([...(ship.voidedTrackingNos ?? []), voidedTrack])] : ship.voidedTrackingNos;
   const updated = await db.transaction(async (tx) => {
     const curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id);
     if (!curShip) throw new AppError(ERROR_CODES.NOT_FOUND, `运单不存在 (${ship!._id})`);
-    if (curShip.status === "ready_to_ship" && !curShip.trackingNo) return { reset: false, ship: curShip };
+    if (curShip.status === "ready_to_ship" && !curShip.trackingNo) return { reset: false, ship: curShip, voidedTrack: reqTrack || undefined };
     if (curShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单状态已变更为 ${curShip.status}`);
     if (reqTrack && curShip.trackingNo && curShip.trackingNo !== reqTrack) throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单号已更新为 ${curShip.trackingNo}`);
+    const txVoidedTrack = curShip.trackingNo?.trim() || reqTrack || undefined;
+    const txNextVoided = txVoidedTrack ? [...new Set([...(curShip.voidedTrackingNos ?? []), txVoidedTrack])] : curShip.voidedTrackingNos;
     const moved = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "ready_to_ship", {
       trackingNo: undefined,
       carrierCode: undefined,
+      courierName: undefined,
+      courierPhone: undefined,
+      stationPhone: undefined,
+      anomalyTypes: undefined,
+      expectedPickupText: undefined,
       pickupScheduledAt: undefined,
       labelVerifiedAt: undefined,
       reshipRequestedAt: undefined,
       reshipReason: undefined,
-      ...(nextVoided ? { voidedTrackingNos: nextVoided } : {}),
+      ...(txNextVoided ? { voidedTrackingNos: txNextVoided } : {}),
     }, now);
-    return { reset: true, ship: moved };
+    return { reset: true, ship: moved, voidedTrack: txVoidedTrack };
   });
-  return { reset: updated.reset, alreadyReset: !updated.reset, packageId: pkg._id, ...(voidedTrack ? { voidedTrackingNo: voidedTrack } : {}), shipment: updated.ship };
+  return { reset: updated.reset, alreadyReset: !updated.reset, packageId: pkg._id, ...(updated.voidedTrack ? { voidedTrackingNo: updated.voidedTrack } : {}), shipment: updated.ship };
 }

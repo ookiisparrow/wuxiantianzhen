@@ -20,6 +20,10 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
     status: "pickup_scheduled",
     trackingNo: "321524506485241",
     carrierCode: "STO",
+    courierName: "张快递",
+    courierPhone: "13800138000",
+    expectedPickupText: "预计今日上门",
+    anomalyTypes: ["揽收超时"],
     pickupScheduledAt: h.now - 10_000,
     labelVerifiedAt: h.now - 10_000,
   });
@@ -46,6 +50,10 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
   assert.equal(updatedShip?.status, "ready_to_ship");
   assert.equal(updatedShip?.trackingNo, undefined);
   assert.equal(updatedShip?.carrierCode, undefined);
+  assert.equal(updatedShip?.courierName, undefined);
+  assert.equal(updatedShip?.courierPhone, undefined);
+  assert.equal(updatedShip?.expectedPickupText, undefined);
+  assert.equal(updatedShip?.anomalyTypes, undefined);
   assert.equal(updatedShip?.pickupScheduledAt, undefined);
   assert.deepEqual(updatedShip?.voidedTrackingNos, ["321524506485241"]);
 
@@ -80,7 +88,7 @@ test("P1-2: admin.reportDoudianAnomalies skips resolved anomalyDesc while openin
   const res = await h.admin("admin.reportDoudianAnomalies", {
     items: [
       { externalOrderId: "DY_ANOM_RESOLVED", trackingNo: "TRK_RES_1", anomalyTypes: ["未按时揽收"], anomalyDesc: "已完结" },
-      { externalOrderId: "DY_ANOM_RESOLVED", trackingNo: "TRK_RES_2", anomalyTypes: ["未按时揽收"], anomalyDesc: "已处理" },
+      { externalOrderId: "DY_ANOM_RESOLVED", trackingNo: "TRK_RES_2", anomalyTypes: ["未按时揽收"], anomalyDesc: "已处理；已完结" },
       { externalOrderId: "DY_ANOM_OPEN", trackingNo: "TRK_OPEN_1", anomalyTypes: ["未按时揽收"], anomalyDesc: "网点反馈未联系上发件人" },
     ],
   });
