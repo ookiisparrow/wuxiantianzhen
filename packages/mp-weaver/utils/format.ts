@@ -32,10 +32,17 @@ export function resolveYarnSwatch(code: string, fallbackName?: string): YarnColo
   return row ? { code, name: fallbackName || row[2], hex: row[3] } : { code, name: fallbackName || code, hex: "#D4DCE8" };
 }
 
+export const PICKUP_OPEN_MINUTE_OF_DAY_CST = 8 * 60 + 30;
+export const STANDARD_PICKUP_CUTOFF_MINUTE_OF_DAY_CST = 15 * 60 + 25;
+
 export function computeLocalDouyinPickupEtaText(nowMs = Date.now()): string {
   const cst = new Date(nowMs + 8 * 3600_000);
   const m = cst.getUTCHours() * 60 + cst.getUTCMinutes();
-  return m < 510 ? "预计今天上午 9 点后上门取件" : m <= 1005 ? "预计今天下午 5 点前上门取件" : "已过今天取件时间，明天上午上门取件";
+  return m < PICKUP_OPEN_MINUTE_OF_DAY_CST
+    ? "预计今天上午 9 点后上门取件"
+    : m <= STANDARD_PICKUP_CUTOFF_MINUTE_OF_DAY_CST
+      ? "预计今天下午 5 点前上门取件"
+      : "已过今天取件时间，明天上午上门取件";
 }
 
 export function formatDueDateText(dueAt?: number, isReadyStockReuse?: boolean): string {

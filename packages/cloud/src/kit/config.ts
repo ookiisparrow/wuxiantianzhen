@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, ERROR_CODES, REGION_LABELS, isAllowedExternalEndpointUrl, maskAlertWebhookUrl, resolveEnvStageFromEnv, toCstDate, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -31,7 +31,7 @@ export const DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS: Readonly<WarehouseAddressValu
 };
 export const DEFAULT_SETTINGS_VALUES = Object.freeze({
   doudian: Object.freeze({ driver: "ego_cdp" as ChannelDriverKind, shipPolicy: "dual" as DoudianShipPolicy, presaleCoolMin: 120, spotCoolMin: 30 }),
-  dispatch: Object.freeze({ dispatchStart: "08:00", dispatchEnd: "21:00", reviewSlaHours: 2, miniappHorizonDays: 3, douyinHorizonDays: 5, cancelFreeHours: 12, stallPingHours: 24, stallReclaimHours: 6, stockClearDays: 7 }),
+  dispatch: Object.freeze({ dispatchStart: DEFAULT_DISPATCH_WINDOW_START_CST, dispatchEnd: DEFAULT_DISPATCH_WINDOW_END_CST, reviewSlaHours: 2, miniappHorizonDays: 3, douyinHorizonDays: 5, cancelFreeHours: 12, stallPingHours: 24, stallReclaimHours: 6, stockClearDays: 7 }),
   yarn: Object.freeze({ skeinRedeemUnitFen: 510, minShipSkeins: 3, shippingFeeFen: 250, shippingFeeInProvFen: 250, shippingFeeCrossProvFen: 400 }),
   settlementPolicy: Object.freeze({ douyinReturnAdvanceBp: 5000 }),
   finance: Object.freeze({ legalEntityId: "sole_prop", monthlyRevenueTaxAlertFen: 8_000_000, taxBrakeFen: 9_500_000, solePropMonthlyCeilingFen: 10_000_000 }),
@@ -44,19 +44,15 @@ const VALID_REGION_CODES: ReadonlySet<string> = new Set(Object.keys(REGION_LABEL
 const RESERVED_META_KEYS = new Set(["_id", "value", "updatedBy", "updatedAt"]);
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const PHONE_RE = /^1\d{10}$/;
-const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const HHMM_RE = HHMM_CST_RE;
 const WAREHOUSE_FIELDS = ["contactName", "contactPhone", "province", "city", "district", "detail"] as const;
 const AUTO_BACKFILL_EXCLUDED_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   payment: new Set(["mchId", "oldMchId", "newMchId"]), finance: new Set(["legalEntityId"]), yarn: new Set(["shippingFeeInProvFen", "shippingFeeCrossProvFen"]),
 };
-const parseHHMMToMinutes = (val: string) => { const [h, m] = val.split(":").map(Number) as [number, number]; return h * 60 + m; };
+const parseHHMMToMinutes = (val: string) => parseCstHmToMinutes(val) ?? 0;
 const isPlainRecord = (val: unknown): val is Record<string, unknown> => Boolean(val) && typeof val === "object" && !Array.isArray(val);
 export function isWithinDispatchWindowCst(nowUtcMs: number, startHHMM: string, endHHMM: string): boolean {
-  if (!HHMM_RE.test(startHHMM) || !HHMM_RE.test(endHHMM)) return true;
-  const s = parseHHMMToMinutes(startHHMM), e = parseHHMMToMinutes(endHHMM);
-  if (s >= e) return true;
-  const cst = toCstDate(nowUtcMs), cur = cst.getUTCHours() * 60 + cst.getUTCMinutes();
-  return cur >= s && cur < e;
+  return isWithinDispatchWindowInclusiveCst(nowUtcMs, startHHMM, endHHMM);
 }
 export const resolveDispatchWindow = (cfg: Partial<KnownSystemConfigMap["dispatch"]>) =>
   typeof cfg.dispatchStart === "string" && cfg.dispatchStart && typeof cfg.dispatchEnd === "string" && cfg.dispatchEnd
