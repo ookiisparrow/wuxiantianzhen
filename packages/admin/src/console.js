@@ -15,7 +15,7 @@ import {
   storageGet, storageSet, syncAdminUserFromToken, syncCredentialsToWorkstation, workstationHeaders, yuanToFenInt,
 } from "./f3b3Core.js";
 import {
-  getActivePart, patchProductDerivedUI, readyStats, renderAll, renderAuthModalBody,
+  getActivePart, patchProductDerivedUI, readyStats, renderAll, renderAuthModalBody, renderBagStickerQrModalBody,
   renderCoolingModalBody, renderLightboxContent, renderOfflineShipModalBody, renderPhonePreviewModalBody,
   renderReviewerModalBody, renderSafeStockModalBody, renderSelfCheckModalBody, renderSettlementModalBody,
   renderSpotlightBody, renderVideoPickerModalBody, renderWeaverDrawerBody, renderWorkstationRailOnly,
@@ -1236,6 +1236,7 @@ const CLOSE_DIALOGS = {
   btnCloseRevModal: "reviewerModal", btnRevCancel: "reviewerModal", btnCloseVidPick: "videoPickerModal",
   btnVidPickDone: "videoPickerModal", btnCloseSelfCheck: "selfCheckModal", btnCloseSpotlight: "spotlightModal",
   btnCloseYarnModal: "yarnModal", btnClosePhonePreview: "phonePreviewModal", btnCloseWeaverDrawer: "weaverDrawerModal",
+  btnCloseBagQrModal: "bagStickerQrModal",
 };
 const confirmVoidBatch = (batchId) => openConfirmDialog({
   title: `作废未打款工资批次 ${batchId}`, desc: "作废后该批次所有织女金额将原路退回待结余额，不会写入已打款复式账本。", okLabel: "确认作废", danger: true,
@@ -1556,6 +1557,18 @@ const CLICK_BY_ID = {
     connectWorkstationWs(handleWorkstationWsUpdate, { forceReconnect: true });
   },
   btnDismissIssuedBanner: () => { STATE.issuedDeviceBanner = null; renderAll(); },
+  btnViewUnusedBagStickers: () => {
+    const weaverId = val("selBagWeaver", STATE.bagBindWeaver);
+    if (!weaverId) return handleActionError(new Error("请先选择织女"), "查看未用袋码");
+    return runAction(async () => {
+      const res = await callAdmin("admin.listWeaverUnusedBagStickers", { weaverId, limit: 50 });
+      STATE.bagStickerModal = {
+        ...res,
+        selectedCode: Array.isArray(res?.items) && res.items[0]?.code ? res.items[0].code : "",
+      };
+      openModal("bagStickerQrModal", renderBagStickerQrModalBody);
+    }, "查看未用袋码");
+  },
   btnGenBagStickers: () => {
     const weaverId = val("selBagWeaver", STATE.bagBindWeaver);
     if (!weaverId) return handleActionError(new Error("请先选择织女"), "生成袋码");
@@ -1853,6 +1866,36 @@ const CLICK_BY_ATTR = {
         after: () => refreshOpenLookupCardsForPackage(packageId),
       },
     );
+  },
+  "data-reset-cancelled-pickup": (packageId, btn) => {
+    if (!packageId) return;
+    const trackingNo = String(btn?.getAttribute?.("data-tracking-no") || "").trim();
+    const execReset = () => runAdminAction(
+      "重置已取消运单",
+      "admin.resetCancelledDouyinPickup",
+      { packageId, ...(trackingNo ? { trackingNo } : {}), reason: "运营确认抖店已手动取消寄件，重置待重发" },
+      (r) => r?.alreadyReset ? `包裹 ${packageId} 已是待重发状态` : `已解绑作废运单 ${trackingNo || r?.voidedTrackingNo || ""}，包裹重回待发队列`,
+      {
+        log: `重置抖店已取消运单：${packageId}${trackingNo ? ` (${trackingNo})` : ""}`,
+        after: () => refreshOpenLookupCardsForPackage(packageId),
+      },
+    );
+    if ($("confirmModal") && $("cfmTitle") && $("btnCfmOk")) {
+      return openConfirmDialog({
+        title: `确认重置已取消运单（${packageId}）`,
+        desc: "仅在确认该运单已在抖店手动取消寄件后执行。重置后旧运单号将记入作废列表，包裹重新回到待发队列，可重新自动预约取件。",
+        details: [{ k: "包裹编号", v: packageId }, ...(trackingNo ? [{ k: "已取消运单号", v: trackingNo }] : [])],
+        okLabel: "确认重置待重发",
+        danger: true,
+        onConfirm: execReset,
+      });
+    }
+    return execReset();
+  },
+  "data-pick-bag-qr": (code) => {
+    if (!code || !STATE.bagStickerModal) return;
+    STATE.bagStickerModal.selectedCode = code;
+    renderBagStickerQrModalBody();
   },
   "data-ws-confirm-weaver": (weaverId, btn) => runAction(async () => {
     if (!weaverId) throw new Error("没找到这位织女的发件记录，请刷新后重试");

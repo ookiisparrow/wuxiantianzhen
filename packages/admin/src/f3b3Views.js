@@ -1,7 +1,7 @@
 import {
   APP_BUILD_DATE, APP_VERSION, DB_MODE_META, DEVICE_TYPE_LABELS, FORBIDDEN_TITLE_WORDS, NAV_TABS, STATE, STITCH_VIDEOS,
   byteLen, calcProductEconomics, computeDualEnvState, escHtml as esc, fenToInputYuan, fenToYuan, formatCstDateTime,
-  formatEndpointShort, getActiveDbMode, getParentNavKey, getYarnLib, hasDistinctStagingEndpoint, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl,
+  formatEndpointShort, getActiveDbMode, getParentNavKey, getYarnLib, hasDistinctStagingEndpoint, isAdminAuthed, isLoopbackOriginPage, isValidHttpUrl, renderQrSvg,
 } from "./f3b3Core.js";
 /** @type {(id: string) => any} */
 const byId = (id) => document.getElementById(id);
@@ -357,6 +357,21 @@ function renderAutopilotBanner() {
       `<div class="fx g6">${btn("btn-primary btn-xs tap-btn", "解除暂挂", `data-release-hold-pkg="${pid}"`)}${btn("btn-soft btn-xs tap-btn", "改派其他人", `data-reassign-hold-pkg="${pid}"`)}</div>`,
     );
   }).join("")}</div>` : "";
+  const scheduledPickups = (STATE.overview?.doudianDispatchGroups || []).flatMap((g) =>
+    (g.packages || [])
+      .filter((p) => p.shipmentStatus === "pickup_scheduled" && p.trackingNo)
+      .map((p) => ({ ...p, weaverId: g.weaverId, weaverNo: g.weaverNo || g.weaverId })),
+  );
+  const scheduledPickupStrip = scheduledPickups.length ? `<div class="bt col g6" id="scheduledPickupStrip">
+    <div class="fx-b"><span class="q-sub">已约取件待揽收 · <strong class="tabular">${scheduledPickups.length}</strong> 包（若在抖店手动取消寄件，可一键重置待重发）</span></div>
+    ${scheduledPickups.slice(0, 8).map((p) => {
+      const pid = esc(p.packageId || ""), trk = esc(p.trackingNo || "");
+      const ext = esc((p.externalOrderIds || []).join(" / ") || pid);
+      return ri(
+        `<div class="q-sub mono-code"><strong>${esc(p.weaverNo)}</strong> · ${ext} · 运单 ${trk}${p.bagQrCode ? ` · 袋码 ${esc(p.bagQrCode)}` : ""}</div>`,
+        `<div class="fx g6">${copyPill(p.trackingNo, "复制单号")}${btn("btn-warn btn-xs tap-btn", "抖店已取消·重置重发", `data-reset-cancelled-pickup="${pid}" data-tracking-no="${trk}"`)}</div>`,
+      );
+    }).join("")}</div>` : "";
   const blockedTxt = blocked.slice(0, 2).map((d) => `${d.weaverNo || d.weaverId}：${d.reason || "地址或规则受阻"}`).join("；");
   const retryAttr = `data-wave="dispatch_blocked_retry" data-blocked-weavers="${esc(retryIds.join(","))}"`;
   const modeLabel = STATE.mode === "full" ? "全自动" : STATE.mode === "assist" ? "只填单" : "确认后发";
@@ -411,7 +426,7 @@ function renderAutopilotBanner() {
       <span>单量已达网页读取负荷 ${Number(ws.lastOrderPull.overflowWarning.utilizationPct || 100)}%，建议改用表格导入</span>${btn("btn-soft btn-xs", "去导入表格", 'data-tab="csv"')}</div>` : ""}
     ${blocked.length > 0 ? `<div class="fx-b fs-xs warn-strip">
       <span class="c-warn">上次发件成功 ${Number(ld?.dispatchedWeavers || 0)} 人，跳过 ${blocked.length} 人（${esc(blockedTxt)}）</span>
-      ${retryIds.length > 0 && STATE.wsOnline ? btn("btn-warn btn-xs", `只重发被跳过的 ${retryIds.length} 人`, retryAttr) : ""}</div>` : ""}${weaverQuick}${manualHoldStrip}
+      ${retryIds.length > 0 && STATE.wsOnline ? btn("btn-warn btn-xs", `只重发被跳过的 ${retryIds.length} 人`, retryAttr) : ""}</div>` : ""}${weaverQuick}${manualHoldStrip}${scheduledPickupStrip}
   </section>`;
 }
 const TASK_CAT_MAP = {
@@ -885,6 +900,7 @@ function renderSettingsWeaverSection(cfg) {
         ${badge(`${pendLow.length ? "b-warn" : "b-ok"} tabular`, pendLow.length ? `${pendLow.length} 人待补寄` : "余量充足")}</div>
       <div class="fx"><select id="selBagWeaver" class="grouped-select f1" aria-label="选择织女" style="min-width:180px">${bagOpts}</select>
         ${selBox("selBagQty", [[20, "20 枚"], [50, "50 枚"], [100, "100 枚"]], STATE.bagBindQty, ' aria-label="生成数量"')}
+        <button class="btn btn-soft btn-sm tap-btn" id="btnViewUnusedBagStickers" ${bagW.length ? "" : "disabled"} type="button">查看未用袋码 / 二维码</button>
         <button class="btn btn-primary btn-sm tap-btn" id="btnGenBagStickers" ${bagW.length ? "" : "disabled"} type="button">生成并下载袋码表</button></div>
       <div id="bagLowStockList" class="col g6">${visLow.length ? visLow.map((x) => {
         const wid = esc(x.weaverId), right = x.status === "pending"
@@ -1633,4 +1649,37 @@ export function renderSpotlightBody() {
   ].filter(([, , l, d]) => !ql || `${l} ${d}`.toLowerCase().includes(ql));
   for (const [tab, sec, l, d] of shortcuts.slice(0, 5)) rows.push(sRow(`data-spot-nav="${esc(tab)}:${esc(sec)}"`, `<strong>${esc(l)}</strong>`, esc(d), `<span class="q-sub">前往 ▸</span>`));
   el.innerHTML = rows.length ? rows.join("") : emptyRow("没有找到匹配项，可输入完整抖店订单号按回车查询", "18px");
+}
+
+export function renderBagStickerQrModalBody() {
+  const titleEl = byId("bagQrTitle"), bodyEl = byId("bagStickerQrBody");
+  if (!bodyEl) return;
+  const data = STATE.bagStickerModal;
+  if (!data) {
+    bodyEl.innerHTML = `<div class="q-sub">请先选择一位织女查看未用袋码。</div>`;
+    return;
+  }
+  const items = Array.isArray(data.items) ? data.items : [];
+  if (titleEl) titleEl.textContent = `${data.weaverNo || data.weaverId || "织女"} 未用袋码（余 ${Number(data.unusedCount || 0)} 枚）`;
+  if (!items.length) {
+    bodyEl.innerHTML = `<div class="sub-panel"><div class="q-sub">这位织女当前没有未使用的专属袋码，请先点「生成并下载袋码表」。</div></div>`;
+    return;
+  }
+  const selectedCode = items.some((x) => x.code === data.selectedCode) ? data.selectedCode : items[0].code;
+  data.selectedCode = selectedCode;
+  const listHtml = items.map((it) => {
+    const active = it.code === selectedCode;
+    return `<button class="row-item sm tap-btn" data-pick-bag-qr="${esc(it.code)}" type="button" style="width:100%;text-align:left;cursor:pointer;${active ? "border-color:var(--brand);background:var(--brand-soft)" : ""}">
+      <span class="mono-code fs-xs"><strong>${esc(it.code)}</strong></span>
+      <span class="q-sub fs-xs">${esc(it.batchId || "")}${active ? " · 当前显示" : ""}</span>
+    </button>`;
+  }).join("");
+  bodyEl.innerHTML = `
+    <div class="sub-panel col g8" style="align-items:center;padding:14px">
+      ${renderQrSvg(selectedCode, 220)}
+      <div class="mono-code fs-md"><strong>${esc(selectedCode)}</strong></div>
+      <div class="fx g6">${copyPill(selectedCode, "复制当前袋码")}<span class="q-sub fs-xs">织女小程序直接扫此码即可完成封袋</span></div>
+    </div>
+    <div class="q-sub fs-xs">点击下方任意未用袋码可切换二维码（共显示前 ${items.length} / ${Number(data.unusedCount || items.length)} 枚）：</div>
+    <div class="col g4" style="max-height:220px;overflow-y:auto">${listHtml}</div>`;
 }

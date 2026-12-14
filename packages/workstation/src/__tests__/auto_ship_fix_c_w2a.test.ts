@@ -224,7 +224,7 @@ test("[S1-7 / S3-7] runDirectPagination and queryAftersalesByOrderIds fail-close
   });
 });
 
-test("[S1-8] runDeltaProbe uses 30d update_time desc for afPeek and populates aftersaleCategoryCounts", async () => {
+test("[S1-8] runDeltaProbe uses 30d apply_time desc for afPeek, rejects unsupported update_time desc, and populates aftersaleCategoryCounts", async () => {
   const capturedAfPeekBodies: Array<Record<string, unknown>> = [];
   await withTempDir("wxtz-w2a-s1-8-", async (dir) => {
     await withHttpOrigin(async (req, res, url) => {
@@ -257,7 +257,13 @@ test("[S1-8] runDeltaProbe uses 30d update_time desc for afPeek and populates af
       if (url.pathname === "/after_sale/pc/list") {
         const chunks: Buffer[] = [];
         for await (const c of req) chunks.push(Buffer.from(c));
-        capturedAfPeekBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+        const bodyObj = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+        capturedAfPeekBodies.push(bodyObj);
+        const ob = Array.isArray(bodyObj.order_by) ? bodyObj.order_by : [];
+        if (ob.length !== 1 || ob[0] !== "apply_time desc") {
+          res.end(JSON.stringify({ code: 5199999, st: 5199999, msg: "参数错误", data: { items: [], has_more: false } }));
+          return;
+        }
         res.end(JSON.stringify({ code: 0, data: { total: 15, items: [] } }));
         return;
       }
@@ -277,7 +283,7 @@ test("[S1-8] runDeltaProbe uses 30d update_time desc for afPeek and populates af
       assert.equal(capturedAfPeekBodies.length, 1);
       const body = capturedAfPeekBodies[0]!;
       const orderBy = body.order_by as string[];
-      assert.equal(orderBy[0], "update_time desc");
+      assert.deepEqual(orderBy, ["apply_time desc"]);
       const windowSec = Number(body.apply_time_end) - Number(body.apply_time_start);
       assert.ok(windowSec >= 29 * 86400 && windowSec <= 31 * 86400, `expected 30d window, got ${windowSec}s`);
     });

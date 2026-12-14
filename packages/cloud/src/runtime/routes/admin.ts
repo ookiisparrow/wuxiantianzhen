@@ -509,6 +509,8 @@ export const routes: RouteMap = {
       : { weaverId, qty: optionalBoundedInt(p.qty, "qty", 1, 1000), batchId: optStr(p, "batchId", 80), nowUtcMs: now });
     return { data: res, targetId: res.batchId, summary: `为织女 ${weaverId} 生成封袋贴纸批次 ${res.batchId} (${res.createdCount} 张)` };
   }),
+  "admin.listWeaverUnusedBagStickers": adminRead(({ ctx }, p) =>
+    catalog.listWeaverUnusedBagStickers(ctx.db, { weaverId: reqStr(p, "weaverId", 80), limit: optionalBoundedInt(p.limit, "limit", 1, 100) })),
   "admin.confirmPackageSigned": auditedAdmin("confirmPackageSigned", async ({ ctx, now }, p, adm) => {
     const res = await fulfillment.confirmPackageSigned(ctx.db, { packageId: reqStr(p, "packageId"), signedAtMs: optionalPositiveInt(p.signedAtMs, "signedAtMs"), operatorId: adm.sub, now });
     return { data: res, targetId: res.packageId, summary: `运营确认包裹 ${res.packageId} 已签收（7天后自动进入待结款）` };
@@ -698,8 +700,10 @@ export const routes: RouteMap = {
     });
     const logisticsRes = await douyin.importDouyinLogisticsCsv(ctx.db, { rows: normalized.map(({ externalOrderId, parentExternalOrderId, trackingNo, carrierCode, anomalyTypes }) => ({ externalOrderId, ...(parentExternalOrderId ? { parentExternalOrderId } : {}), trackingNo, carrierCode, anomalyTypes })), nowUtcMs: now });
     const activeRelated = new Set((await ctx.db.findWhere<TicketDoc>(COLLECTIONS.TICKETS, { status: { $in: ["open", "processing"] } })).map((t) => t.relatedId).filter(Boolean));
+    const RESOLVED_ANOMALY_DESC_RE = /^(?:已完结|已处理|已忽略|已解决|已关闭|resolved|handled|processed|closed|ignored)$/i;
     let ticketsCreated = 0, ticketsSkippedExisting = 0;
     for (const item of normalized) {
+      if (item.anomalyDesc && RESOLVED_ANOMALY_DESC_RE.test(item.anomalyDesc.trim())) { ticketsSkippedExisting++; continue; }
       const key = item.trackingNo || item.externalOrderId;
       if (activeRelated.has(key)) { ticketsSkippedExisting++; continue; }
       const content = [`[抖店包裹异常] 订单 ${item.externalOrderId}`, item.trackingNo ? `运单 ${item.trackingNo}` : "", `异常：${item.anomalyTypes.join(" / ")}`, item.anomalyDesc ? `说明：${item.anomalyDesc}` : ""].filter(Boolean).join(" | ");
@@ -707,6 +711,21 @@ export const routes: RouteMap = {
       activeRelated.add(key); ticketsCreated++;
     }
     return { data: { ticketsCreated, ticketsSkippedExisting, logisticsSynced: logisticsRes.pickupScheduledUpdated + logisticsRes.shippedUpdated }, summary: `包裹中心异常推送：新建工单 ${ticketsCreated} 条，跳过已开 ${ticketsSkippedExisting} 条` };
+  }),
+  "admin.resetCancelledDouyinPickup": auditedAdmin("resetCancelledDouyinPickup", async ({ ctx, now }, p) => {
+    const res = await douyin.resetCancelledDouyinPickup(ctx.db, {
+      packageId: optStr(p, "packageId", 80),
+      trackingNo: optStr(p, "trackingNo", 64),
+      reason: optStr(p, "reason", 300),
+      nowUtcMs: now,
+    });
+    return {
+      data: res,
+      targetId: res.packageId,
+      summary: res.alreadyReset
+        ? `包裹 ${res.packageId} 运单已处于待重发状态`
+        : `重置已取消抖店运单 ${res.voidedTrackingNo ?? ""}（包裹 ${res.packageId} 已回退待重发）`,
+    };
   }),
   "admin.importDouyinLogistics": auditedAdmin("importDouyinLogistics", async ({ ctx, now }, p) => {
     const res = await douyin.importDouyinLogisticsCsv(ctx.db, { rows: (p.rows !== undefined ? requireArray(p.rows, "rows", 5000) : []) as douyin.DouyinLogisticsCsvRow[], nowUtcMs: now });

@@ -119,6 +119,157 @@ export function downloadBlobFile(filename, blob) {
 export const downloadTextFile = (filename, content) =>
   downloadBlobFile(filename, new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8;" }));
 
+/** @type {ReadonlyArray<[number, number, number, number, ReadonlyArray<number>] | null>} */
+const QR_EC_M_TABLE = [
+  null,
+  [16, 10, 1, 16, []],
+  [28, 16, 1, 28, [6, 18]],
+  [44, 26, 1, 44, [6, 22]],
+  [64, 18, 2, 32, [6, 26]],
+  [86, 24, 2, 43, [6, 30]],
+  [108, 16, 4, 27, [6, 34]],
+];
+const QR_GF_EXP = new Uint8Array(512);
+const QR_GF_LOG = new Uint8Array(256);
+for (let i = 0, x = 1; i < 255; i++) {
+  QR_GF_EXP[i] = x;
+  QR_GF_EXP[i + 255] = x;
+  QR_GF_LOG[x] = i;
+  x <<= 1;
+  if (x & 0x100) x ^= 0x11d;
+}
+/** @param {number} a @param {number} b */
+const qrGfMul = (a, b) => (a && b ? QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]] : 0);
+/** @param {number[]} data @param {number} ecLen */
+function qrRsCompute(data, ecLen) {
+  let gen = [1];
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) {
+      next[j] ^= gen[j];
+      next[j + 1] ^= qrGfMul(gen[j], QR_GF_EXP[i]);
+    }
+    gen = next;
+  }
+  const rem = new Uint8Array(ecLen);
+  for (const b of data) {
+    const f = b ^ rem[0];
+    for (let i = 0; i < ecLen - 1; i++) rem[i] = rem[i + 1];
+    rem[ecLen - 1] = 0;
+    if (f) for (let i = 0; i < ecLen; i++) rem[i] ^= qrGfMul(gen[i + 1], f);
+  }
+  return rem;
+}
+/**
+ * Pure-JS ISO/IEC 18004 Byte-mode EC-M QR SVG renderer (Versions 1-6, up to 106 UTF-8 bytes).
+ * @param {string} text
+ * @param {number} [sizePx]
+ */
+export function renderQrSvg(text, sizePx = 220) {
+  const clean = String(text ?? "").trim();
+  if (!clean) return `<div class="q-sub">暂无二维码内容</div>`;
+  const bytes = new TextEncoder().encode(clean);
+  let ver = 1;
+  while (ver <= 6 && bytes.length + 2 > /** @type {[number, number, number, number, ReadonlyArray<number>]} */ (QR_EC_M_TABLE[ver])[0]) ver++;
+  if (ver > 6) return `<div class="q-sub">二维码内容过长（上限 106 字节）</div>`;
+  const [totalData, ecPerBlock, blocks, blockData, align] = /** @type {[number, number, number, number, ReadonlyArray<number>]} */ (QR_EC_M_TABLE[ver]);
+  /** @type {number[]} */
+  const bits = [];
+  /** @param {number} v @param {number} len */
+  const pushBits = (v, len) => { for (let i = len - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+  pushBits(0b0100, 4);
+  pushBits(bytes.length, 8);
+  for (const b of bytes) pushBits(b, 8);
+  for (let i = 0; i < 4 && bits.length < totalData * 8; i++) bits.push(0);
+  while (bits.length % 8) bits.push(0);
+  /** @type {number[]} */
+  const codewords = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let byte = 0;
+    for (let j = 0; j < 8; j++) byte = (byte << 1) | bits[i + j];
+    codewords.push(byte);
+  }
+  for (let pad = 0; codewords.length < totalData; pad++) codewords.push(pad % 2 === 0 ? 0xec : 0x11);
+  /** @type {number[][]} */
+  const dataBlocks = [];
+  /** @type {Uint8Array[]} */
+  const ecBlocks = [];
+  for (let b = 0; b < blocks; b++) {
+    const chunk = codewords.slice(b * blockData, (b + 1) * blockData);
+    dataBlocks.push(chunk);
+    ecBlocks.push(qrRsCompute(chunk, ecPerBlock));
+  }
+  /** @type {number[]} */
+  const finalBytes = [];
+  for (let i = 0; i < blockData; i++) for (let b = 0; b < blocks; b++) finalBytes.push(dataBlocks[b][i]);
+  for (let i = 0; i < ecPerBlock; i++) for (let b = 0; b < blocks; b++) finalBytes.push(ecBlocks[b][i]);
+  const n = ver * 4 + 17;
+  const mat = Array.from({ length: n }, () => new Int8Array(n));
+  const func = Array.from({ length: n }, () => new Uint8Array(n));
+  /** @param {number} r @param {number} c @param {boolean} dark */
+  const setFunc = (r, c, dark) => {
+    if (r >= 0 && r < n && c >= 0 && c < n) {
+      mat[r][c] = dark ? 1 : -1;
+      func[r][c] = 1;
+    }
+  };
+  for (const [fr, fc] of [[0, 0], [0, n - 7], [n - 7, 0]]) {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const dark = inBox && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setFunc(fr + dr, fc + dc, dark);
+      }
+    }
+  }
+  for (let i = 8; i < n - 8; i++) { setFunc(6, i, i % 2 === 0); setFunc(i, 6, i % 2 === 0); }
+  for (const ar of align) {
+    for (const ac of align) {
+      if (func[ar][ac]) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) setFunc(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+      }
+    }
+  }
+  setFunc(n - 8, 8, true);
+  for (let i = 0; i <= 8; i++) { if (!func[8][i]) func[8][i] = 1; if (!func[i][8]) func[i][8] = 1; }
+  for (let i = n - 8; i < n; i++) { if (!func[8][i]) func[8][i] = 1; if (!func[i][8]) func[i][8] = 1; }
+  let bitIdx = 0;
+  for (let col = n - 1; col > 0; col -= 2) {
+    if (col === 6) col--;
+    const upward = (((n - 1 - col) >> 1) & 1) === 0;
+    for (let step = 0; step < n; step++) {
+      const r = upward ? n - 1 - step : step;
+      for (const c of [col, col - 1]) {
+        if (func[r][c]) continue;
+        const bit = bitIdx < finalBytes.length * 8 ? (finalBytes[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1 : 0;
+        bitIdx++;
+        mat[r][c] = (bit ^ (((r + c) % 2) === 0 ? 1 : 0)) ? 1 : -1;
+      }
+    }
+  }
+  const fmt = 0x5412;
+  /** @param {number} i */
+  const fBit = (i) => ((fmt >>> i) & 1) === 1;
+  for (let i = 0; i <= 5; i++) setFunc(8, i, fBit(14 - i));
+  setFunc(8, 7, fBit(8));
+  setFunc(8, 8, fBit(7));
+  setFunc(7, 8, fBit(6));
+  for (let i = 0; i <= 5; i++) setFunc(5 - i, 8, fBit(5 - i));
+  for (let i = 0; i < 7; i++) setFunc(n - 1 - i, 8, fBit(14 - i));
+  for (let i = 0; i < 8; i++) setFunc(8, n - 8 + i, fBit(7 - i));
+  const quiet = 4, dim = n + quiet * 2;
+  /** @type {string[]} */
+  const segs = [];
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (mat[r][c] === 1) segs.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+    }
+  }
+  const px = Math.max(96, Math.min(480, Math.round(Number(sizePx) || 220)));
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" role="img" aria-label="袋码二维码 ${escHtml(clean)}" style="display:block;border-radius:8px;background:#fff"><rect width="${dim}" height="${dim}" fill="#fff"/><path fill="#111" d="${segs.join("")}"/></svg>`;
+}
+
 export function encodePairingCode(url, d) {
   const raw = JSON.stringify({
     e: url, d: d.deviceId, r: d.refreshToken, ...(d.token ? { t: d.token } : {}),
@@ -163,7 +314,7 @@ function initialAuthedState() {
     activeSettleBatchId: "", csvOrderRows: [], csvRefundRows: undefined, csvClosedRefundExternalIds: [], csvClosedRefundEntries: [],
     csvOrderFileName: "", csvRefundFileName: "", csvStep12Summary: "", csvLogRows: [], csvLogFileName: "",
     csvStep3Summary: "", csvBills: [], csvBillFileName: "", csvStep4Summary: "",
-    issuedDeviceBanner: null, lastDeletePreflight: null, wsRiskIncidents: [], wsRiskIncidentsLoading: false, logs: [],
+    issuedDeviceBanner: null, lastDeletePreflight: null, bagStickerModal: null, wsRiskIncidents: [], wsRiskIncidentsLoading: false, logs: [],
   };
 }
 export const STATE = {

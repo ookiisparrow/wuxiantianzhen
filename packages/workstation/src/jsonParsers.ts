@@ -461,6 +461,7 @@ export interface ParsedParcelCenterResult {
   logisticsRows: ParsedParcelLogisticsRow[];
   anomalyItems: Array<{ externalOrderId: string; parentExternalOrderId?: string; trackingNo: string; carrierCode?: string; anomalyTypes: string[]; anomalyDesc?: string }>;
   pickupScheduledOnlyCount: number; pickedUpCount: number; signedCount: number; cancelledSkipped?: number;
+  cancelledTrackingNos?: string[];
 }
 
 const PARCEL_EXCEPTION_LABELS: Readonly<Record<string, string>> = {
@@ -481,19 +482,24 @@ function isCancelledParcel(pkg: Record<string, unknown>, pkgState: number | unde
 
 function isResolvedEx(ex: Record<string, unknown>): boolean {
   return asInt(ex.dealState) === 2 || asInt(ex.exceptionStatus) === 2 ||
-    [ex.statusDesc, ex.handleStatusDesc, ex.stateDesc, ex.dealState, ex.exceptionStatus].some((v) => RESOLVED_EX_RE.test(asStr(v)));
+    [ex.statusDesc, ex.handleStatusDesc, ex.stateDesc, ex.dealState, ex.exceptionStatus, ex.exceptionDesc, ex.detail, ex.reason, ex.desc].some((v) => RESOLVED_EX_RE.test(asStr(v)));
 }
 
 export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCenterResult {
   const logisticsRows: ParsedParcelLogisticsRow[] = [];
   const anomalyItems: ParsedParcelCenterResult["anomalyItems"] = [];
+  const cancelledTrackingSet = new Set<string>();
   let pickupScheduledOnlyCount = 0, pickedUpCount = 0, signedCount = 0, cancelledSkipped = 0;
 
   for (const pkg of extractPayloadList(payload, "list")) {
     if (!isRecord(pkg)) continue;
     const pkgState = asInt(pkg.packageState);
-    if (isCancelledParcel(pkg, pkgState)) { cancelledSkipped++; continue; }
     const trackNo = asStr(pkg.trackNo ?? pkg.trackingNo ?? pkg.logistics_no);
+    if (isCancelledParcel(pkg, pkgState)) {
+      cancelledSkipped++;
+      if (trackNo) cancelledTrackingSet.add(trackNo);
+      continue;
+    }
     if (!trackNo) continue;
 
     const carrierCode = normalizeCarrierCode(asStr(pkg.express) || asStr(pkg.expressName));
@@ -568,7 +574,10 @@ export function parseDoudianParcelCenterJson(payload: unknown): ParsedParcelCent
       }
     }
   }
-  return { logisticsRows, anomalyItems, pickupScheduledOnlyCount, pickedUpCount, signedCount, cancelledSkipped };
+  return {
+    logisticsRows, anomalyItems, pickupScheduledOnlyCount, pickedUpCount, signedCount, cancelledSkipped,
+    ...(cancelledTrackingSet.size > 0 ? { cancelledTrackingNos: [...cancelledTrackingSet] } : {}),
+  };
 }
 
 // ============================================================================
@@ -822,10 +831,12 @@ export function mergeDoudianAftersaleResponses(responses: ReadonlyArray<{ url?: 
 export function mergeDoudianParcelResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedParcelCenterResult {
   const byKey = new Map<string, ParsedParcelLogisticsRow>();
   const anomalyByKey = new Map<string, ParsedParcelCenterResult["anomalyItems"][number]>();
+  const cancelledTrackSet = new Set<string>();
   let cancelledSkipped = 0;
   for (const r of responses) {
     const p = parseDoudianParcelCenterJson(r.body);
     cancelledSkipped += p.cancelledSkipped ?? 0;
+    for (const ct of p.cancelledTrackingNos ?? []) cancelledTrackSet.add(ct);
     for (const row of p.logisticsRows) {
       const key = `${row.externalOrderId}|${row.trackingNo}`;
       const prev = byKey.get(key);
@@ -870,7 +881,13 @@ export function mergeDoudianParcelResponses(responses: ReadonlyArray<{ url?: str
     else if (st === "picked_up") pickedUpCount++;
     else pickupScheduledOnlyCount++;
   }
-  return { logisticsRows, anomalyItems: [...anomalyByKey.values()], pickupScheduledOnlyCount, pickedUpCount, signedCount, cancelledSkipped };
+  for (const row of logisticsRows) {
+    if (row.trackingNo) cancelledTrackSet.delete(row.trackingNo);
+  }
+  return {
+    logisticsRows, anomalyItems: [...anomalyByKey.values()], pickupScheduledOnlyCount, pickedUpCount, signedCount, cancelledSkipped,
+    ...(cancelledTrackSet.size > 0 ? { cancelledTrackingNos: [...cancelledTrackSet] } : {}),
+  };
 }
 
 export function mergeDoudianShippingBillResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedShippingBillResult {

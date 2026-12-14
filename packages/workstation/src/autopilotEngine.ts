@@ -37,7 +37,7 @@ import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from ".
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { filterDispatchGroups, isUrgentDispatchGroup } from "./domainHelpers.ts";
-import { batchLookupFulfillmentCards, type DoudianEgoCdpDriver, type ReadonlyAuditSummary, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
+import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type DoudianEgoCdpDriver, type ReadonlyAuditSummary, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import {
   assertLiveDoudianWriteAllowed,
   isLoopbackHttpUrl,
@@ -1047,20 +1047,52 @@ export class WorkstationAutopilotEngine {
           return { recovered: false, reason: classifyRiskOrAuthError(err)?.kind === "auth_expired" ? "cloud_auth_expired" : "probe_error" };
         }
       }
-      const snap = await this.opts.egoDriver.runDeltaProbe();
+      const snap = await this.opts.egoDriver.runDeltaProbe(
+        opts?.humanConfirmed ? { forceRevalidateAuth: true } : undefined,
+      );
       if (snap?.ok && !snap.authRedirected && !snap.captchaDetected) {
         this.resetBrowserFailures();
         this.saveDeltaProbe(snap);
         if (this.riskPaused !== capturedPause) {
           return { recovered: false, reason: this.riskPaused ? "superseded" : "already_cleared" };
         }
+        const shouldImmediatePull =
+          this.config.autopilotEnabled &&
+          !this.disposed &&
+          ((snap.stockUpOrders ?? 0) > 0 || (snap.aftersaleWaitAuditCount ?? 0) > 0);
         this.riskProbeInFlight = false;
-        this.clearRiskPause("auto_probe");
+        this.clearRiskPause("auto_probe", shouldImmediatePull ? { deferWake: true } : undefined);
         this.log("ok", "检测到抖店验证已通过，工作站自动恢复运行");
         this.emit();
+        if (shouldImmediatePull) {
+          const t = setTimeout(() => {
+            if (this.disposed || this.riskPaused || !this.config.autopilotEnabled || this.isRunning()) return;
+            this.log("info", `验证恢复探针检测到待发单 ${snap.stockUpOrders ?? 0} / 待审售后 ${snap.aftersaleWaitAuditCount ?? 0}，立即触发同步`);
+            void this.runOrdersAndStockCruise({ pullOnly: true, forceFull: true })
+              .catch(() => {})
+              .finally(() => {
+                if (!this.disposed && !this.riskPaused && !this.isRunning() && !this.riskProbeInFlight) {
+                  void this.tickDailySchedule().catch(() => {});
+                }
+              });
+          }, 0);
+          t.unref?.();
+        }
         return { recovered: true };
       }
-      return { recovered: false, reason: snap?.authRedirected ? "auth_expired" : snap?.captchaDetected ? "captcha" : "probe_unavailable" };
+      if (!snap?.authRedirected && !snap?.captchaDetected && snap?.errorDetail) {
+        this.log("warn", `风控复检探针接口异常：${snap.errorDetail}`);
+      }
+      return {
+        recovered: false,
+        reason: snap?.authRedirected
+          ? "auth_expired"
+          : snap?.captchaDetected
+            ? "captcha"
+            : snap?.errorDetail
+              ? `probe_unavailable (${snap.errorDetail})`
+              : "probe_unavailable",
+      };
     } catch { return { recovered: false, reason: "probe_error" }; }
     finally { this.riskProbeInFlight = false; }
   }
@@ -1276,9 +1308,9 @@ export class WorkstationAutopilotEngine {
       const cardMap = await batchLookupFulfillmentCards(this.cloud, scan.committedRefundExternalIds, () => this.isAborting());
       for (const oid of scan.committedRefundExternalIds) {
         const card = cardMap.get(oid);
-        if (card?.found && card.isMakingOrPast) {
+        if (isActiveHighRiskMakingCard(card)) {
           highRiskMakingRefunds.push(oid);
-          highRiskMakingRefundCards[oid] = card;
+          highRiskMakingRefundCards[oid] = card!;
         }
       }
     }
@@ -1881,12 +1913,21 @@ export class WorkstationAutopilotEngine {
           if (readyGroups.length === 0) {
             this.missedDispatchCatchupNextRetryAt = nowMs + 10 * 60_000;
           } else {
+            const todayStartMs = Date.parse(`${dateKey}T00:00:00+08:00`);
+            const hasOvernightPkg = readyGroups.some((g) => {
+              const pkgs = g.packages ?? [];
+              if (pkgs.length === 0) return true;
+              return pkgs.some((p) => typeof p.dispatchEligibleAt !== "number" || p.dispatchEligibleAt < todayStartMs);
+            });
+            const catchupLabel = hasOvernightPkg ? "跨夜补发" : "待发波次";
             if (isConfirmOnce) {
               this.lastMissedDispatchAnnouncedDateKey = dateKey;
-              this.announceDispatchReady("跨夜补发", nowMs, "confirm_once");
+              this.announceDispatchReady(catchupLabel, nowMs, "confirm_once");
               return { triggered: "dispatch" };
             }
-            this.log("info", `检测到昨日（${yesterdayDateKey}）定时发件遗漏且当前有 ${readyGroups.length} 组待发分组，触发跨夜补发波次`);
+            this.log("info", hasOvernightPkg
+              ? `检测到昨日（${yesterdayDateKey}）定时发件遗漏且当前有 ${readyGroups.length} 组待发分组，触发跨夜补发波次`
+              : `检测到当前有 ${readyGroups.length} 组今日待发分组（早班尚未发件），触发待发波次`);
             try {
               const dRes = await this.executeDispatchWave();
               const clean =
@@ -1903,7 +1944,7 @@ export class WorkstationAutopilotEngine {
                 this.missedCatchupExhaustedDateKey = undefined;
                 if (isAssistFill) {
                   this.lastMissedDispatchAnnouncedDateKey = dateKey;
-                  this.announceDispatchReady("跨夜补发", nowMs, "assist_fill");
+                  this.announceDispatchReady(catchupLabel, nowMs, "assist_fill");
                 } else {
                   this.lastMissedDispatchCatchupDateKey = dateKey;
                   if (!this.dailySuccessDateKeys.dispatch || this.dailySuccessDateKeys.dispatch < yesterdayDateKey) {

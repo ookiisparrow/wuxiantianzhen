@@ -287,7 +287,7 @@ async function runWithVerifySentinel(timeoutMs, work) {
   stop();
   return out;
 }
-async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = false) {
+async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = false, _allowLoginPage = false) {
   let reqUrl = String(url || "");
   if (!_csrfRetried && !/[?&]__token=/.test(reqUrl) && !hasTokenInInit(init)) {
     const t = getDoudianInitialToken();
@@ -315,7 +315,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     return (r.captchaDetected || r.authRedirected)
       ? { ...r, pageUrl: sanitizeFlightUrl(String(location.href || "")), triggerPath: safeReqPath, flightLog: getWxtzFlightLog().slice(-60) } : r;
   };
-  if (/\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
+  if (!_allowLoginPage && /\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
   if (isVerifyCenterActive()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_preflight", verifyType: "captcha" }));
   const rateSlot = await acquireInPageRateSlot(reqUrl);
   if (rateSlot.abortedByCaptcha) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_during_rate_wait", verifyType: "captcha" }));
@@ -404,7 +404,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
           const remainingMs = timeoutMs - (Date.now() - reqStartedAt);
           if (remainingMs <= 0) { settle(); return fail({ reason: "fetch_timeout" }); }
           settle();
-          return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), remainingMs, true) };
+          return { __alreadyFinalized: true, result: await safeFetchJson(withDoudianToken(reqUrl, freshToken), replaceTokenInInit(init, freshToken), remainingMs, true, _allowLoginPage) };
         }
       } catch {}
     }

@@ -11,7 +11,7 @@ export interface DoudianDeltaProbeSnapshot {
   aftersaleCategoryCounts?: Record<string, number>;
   aftersaleListTotal?: number; latestAftersaleId?: string;
   parcelTotal?: number; parcelShippedCount?: number; parcelSignedCount?: number; parcelAnomalyCount?: number;
-  authRedirected?: boolean; captchaDetected?: boolean; durationMs?: number;
+  authRedirected?: boolean; captchaDetected?: boolean; durationMs?: number; errorDetail?: string;
 }
 export interface FrontierPushEvent {
   id: string; ts: number;

@@ -248,6 +248,8 @@ export interface AddressPrefillExecutionResult {
   error?: string; ariaSnapshot?: string;
 }
 
+export interface DeltaProbeOptions { forceRevalidateAuth?: boolean; }
+
 export interface EgoBrowserTransport {
   capturePassiveJson(params: {
     pageUrl: string; urlPatterns: readonly string[]; waitMs?: number; paginate?: boolean; maxPages?: number;
@@ -255,7 +257,7 @@ export interface EgoBrowserTransport {
     minPagesBeforeWatermarkStop?: number; directFetchKind?: DirectFetchEndpointKind; packageState?: string;
     searchOrderIds?: readonly string[]; applyTimeStartSec?: number;
   }): Promise<PassiveCaptureResult>;
-  runDeltaProbe?(): Promise<DoudianDeltaProbeSnapshot>;
+  runDeltaProbe?(opts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot>;
   captureMultiplexedSweep?(params: { lookbackDays?: number; parcelSignedLookbackDays?: number }): Promise<{
     authRedirected: boolean; captchaDetected: boolean; durationMs: number;
     goods: PassiveCaptureResult; orders: PassiveCaptureResult; aftersales: PassiveCaptureResult;
@@ -592,6 +594,25 @@ export function parseDeltaProbeBodies(
   const tabOk = isBizOkBody(tabCnt), afOk = isBizOkBody(afCnt), fastOk = isBizOkBody(fastTag), afPeekOk = isBizOkBody(afPeek);
   const excOk = isBizOkBody(excAggr);
   const ok = !authRedirected && !captchaDetected && tabOk && afOk && fastOk && afPeekOk && (!excAggr || !excAggr.ok || excOk);
+  const describeEndpointFail = (name: string, r?: RawFetchResult): string => {
+    if (!r) return `${name}(missing)`;
+    if (isRecord(r.body)) {
+      const code = [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]
+        .find((v) => v !== undefined && v !== null && String(v).trim() !== "" && String(v).trim() !== "0");
+      const msg = typeof r.body.msg === "string" ? r.body.msg.trim() : typeof r.body.message === "string" ? r.body.message.trim() : "";
+      if (code !== undefined) return `${name}(code=${String(code)}${msg ? `:${msg}` : ""})`;
+    }
+    return `${name}(${r.reason || "failed"})`;
+  };
+  const failedDetails: string[] = [];
+  if (!ok && !authRedirected && !captchaDetected) {
+    if (!tabOk) failedDetails.push(describeEndpointFail("tabCnt", tabCnt));
+    if (!afOk) failedDetails.push(describeEndpointFail("afCnt", afCnt));
+    if (!fastOk) failedDetails.push(describeEndpointFail("fastTag", fastTag));
+    if (!afPeekOk) failedDetails.push(describeEndpointFail("afPeek", afPeek));
+    if (excAggr && excAggr.ok && !excOk) failedDetails.push(describeEndpointFail("excAggr", excAggr));
+  }
+  const errorDetail = failedDetails.length > 0 ? failedDetails.join(", ") : undefined;
   const toNum = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : undefined; };
   const dataOf = (r?: RawFetchResult) => (isRecord(r?.body) && isRecord(r.body.data) ? r.body.data : {});
   const ordData = tabOk ? dataOf(tabCnt) : {}, afData = afOk ? dataOf(afCnt) : {}, tagData = fastOk ? dataOf(fastTag) : {};
@@ -630,6 +651,7 @@ export function parseDeltaProbeBodies(
   const aftersaleListTotal = afPeekOk ? toNum(afPeekBody.total ?? afPeekData?.total ?? afPeekItems.length) : undefined;
   return {
     ok, checkedAt: raw.checkedAt ?? Date.now(), durationMs, authRedirected, captchaDetected,
+    ...(errorDetail ? { errorDetail } : {}),
     ...(toNum(ordData.stock_up) !== undefined ? { stockUpOrders: toNum(ordData.stock_up) } : {}),
     ...(toNum(ordData.exp_ship) !== undefined ? { expShipOrders: toNum(ordData.exp_ship) } : {}),
     ...(waitAudit !== undefined ? { aftersaleWaitAuditCount: waitAudit } : {}),
@@ -1107,6 +1129,78 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
   ${waitMs > 0 ? `await sleep(${waitMs});` : ""}
 }`;
 
+  const buildRecoverDoudianOriginSnippet = (
+    gotoUrl: string,
+    recoveryOpts: { forceNavigateOnLogin?: boolean; requireSubstring?: string; postGotoWaitMs?: number } = {},
+  ) => `
+const LOGIN_URL_RE = /login|passport|sso\\.|account\\.jinritemai/i;
+const _RECOVERY_TARGET_URL = ${JSON.stringify(gotoUrl)};
+const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
+const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
+const _POST_GOTO_WAIT_MS = ${Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs ?? 0))};
+const _isAuthProbeBizOk = (r) => {
+  if (!r?.ok || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) return false;
+  for (const rc of [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]) {
+    if (rc === undefined || rc === null) continue;
+    const cs = String(rc).trim();
+    if (cs !== "" && cs !== "0") return false;
+  }
+  return true;
+};
+let curHref = await page.evaluate(() => location.href).catch(() => "");
+let authBlocked = LOGIN_URL_RE.test(curHref);
+let preCaptcha = false;
+let onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+let navigatedToTarget = false;
+if (authBlocked || !onDoudianOrigin) {
+  const _tabs = typeof task?.tabs === "function" ? await task.tabs().catch(() => []) : [];
+  for (const _t of Array.isArray(_tabs) ? _tabs : []) {
+    if (!_t?.page) continue;
+    const _samePage = _t.page === page || (_t.label && page?.label && _t.label === page.label) || (_t.targetId && page?.targetId && _t.targetId === page.targetId);
+    if (_samePage) continue;
+    const _u = String(_t.url || (typeof _t.page.url === "function" ? await _t.page.url().catch(() => "") : "") || "");
+    if (_u.startsWith("https://fxg.jinritemai.com/") && !LOGIN_URL_RE.test(_u)) {
+      const _adopted = _t.label ? _t.page : (typeof task?.adopt === "function" ? await task.adopt(_t.page).catch(() => null) : _t.page);
+      if (_adopted) {
+        page = _adopted;
+        if (globalThis.__wxtzSessions) globalThis.__wxtzSessions[SPACE_NAME] = { task, page };
+        curHref = await page.evaluate(() => location.href).catch(() => _u);
+        authBlocked = LOGIN_URL_RE.test(curHref);
+        onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+        break;
+      }
+    }
+  }
+}
+if (!authBlocked && (!onDoudianOrigin || (_REQUIRE_SUBSTR && !curHref.includes(_REQUIRE_SUBSTR)))) {
+  await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
+  if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
+  navigatedToTarget = true;
+  curHref = await page.evaluate(() => location.href).catch(() => "");
+  authBlocked = LOGIN_URL_RE.test(curHref);
+  onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+}
+if (authBlocked && !navigatedToTarget) {
+  let _shouldGoto = _FORCE_NAV_ON_LOGIN;
+  if (onDoudianOrigin) {
+    const _cookieProbe = await safeFetchJson("/api/order/tabcnt?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 8000, true);
+    if (_cookieProbe?.captchaDetected) {
+      preCaptcha = true;
+      _shouldGoto = false;
+    } else if (_isAuthProbeBizOk(_cookieProbe)) {
+      _shouldGoto = true;
+    }
+  }
+  if (_shouldGoto) {
+    await page.goto(_RECOVERY_TARGET_URL, { timeout: 35000 });
+    if (_POST_GOTO_WAIT_MS > 0) await sleep(_POST_GOTO_WAIT_MS);
+    navigatedToTarget = true;
+    curHref = await page.evaluate(() => location.href).catch(() => "");
+    authBlocked = LOGIN_URL_RE.test(curHref);
+    onDoudianOrigin = curHref.startsWith("https://fxg.jinritemai.com/");
+  }
+}`;
+
   async function runEgoPage<T extends object>(cfg: {
     timeoutMs: number; ratePath?: string; forensicsSource?: string; captchaExpr?: string;
     retryOnSleep?: boolean; skipFinish?: boolean; customFinishSnippet?: string;
@@ -1232,18 +1326,18 @@ const waitNodeRateSlot = async (url) => {
   }
   return { abortedByCaptcha: false };
 };
-const _runSinglePageFetch = async (url, init, timeoutMs = 10000) => {
+const _runSinglePageFetch = async (url, init, timeoutMs = 10000, allowLoginPage = false) => {
   const slot = await waitNodeRateSlot(url);
   if (slot?.abortedByCaptcha) {
     return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", captchaDetected: true, authRedirected: false, body: null };
   }
-  return await page.evaluate(async ({ u, i, t }) => {
+  return await page.evaluate(async ({ u, i, t, a }) => {
     ${inPageRisk}
-    return await safeFetchJson(u, i, t);
-  }, { u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000) });
+    return await safeFetchJson(u, i, t, false, a);
+  }, { u: url, i: init || undefined, t: Math.min(timeoutMs || 10000, 11000), a: Boolean(allowLoginPage) });
 };
-const safeFetchJson = (url, init, timeoutMs = 10000) => {
-  const next = _wxtzFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs));
+const safeFetchJson = (url, init, timeoutMs = 10000, allowLoginPage = false) => {
+  const next = _wxtzFetchChain.then(() => _runSinglePageFetch(url, init, timeoutMs, allowLoginPage));
   _wxtzFetchChain = next.then(() => undefined, () => undefined);
   return next;
 };`;
@@ -1536,7 +1630,7 @@ return {
       }
     },
 
-    async runDeltaProbe(): Promise<DoudianDeltaProbeSnapshot> {
+    async runDeltaProbe(probeOpts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot> {
       const runOnce = async (): Promise<DoudianDeltaProbeSnapshot> => {
         const startedAt = Date.now();
         const raw = await runEgoPage<{
@@ -1548,14 +1642,11 @@ return {
           captchaExpr: "Boolean(_out?.captchaDetected)",
           riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
           buildBody: () => `
-const startedAt = Date.now(), LOGIN_URL_RE = /login|passport|account\\.jinritemai/i;
-let curHref = await page.evaluate(() => location.href).catch(() => ""), authBlocked = LOGIN_URL_RE.test(curHref);
-if (!authBlocked && (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/"))) {
-  await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 35000 });
-  curHref = await page.evaluate(() => location.href).catch(() => ""); authBlocked = LOGIN_URL_RE.test(curHref);
-}
-if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
+const startedAt = Date.now();
 ${buildNodePacedFetchSnippet()}
+${buildRecoverDoudianOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { forceNavigateOnLogin: Boolean(probeOpts?.forceRevalidateAuth) })}
+if (preCaptcha) return { ok: false, authRedirected: false, captchaDetected: true, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
+if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 const exceptionSubTypes = ${JSON.stringify(ALL_PARCEL_EXCEPTION_SUBTYPES)};
 const nowSec = Math.floor(Date.now() / 1000), start14d = nowSec - 14 * 86400, start30d = nowSec - 30 * 86400;
 const [tabCnt, afCnt] = await Promise.all([
@@ -1571,7 +1662,7 @@ const [fastTag, excAggr, afPeek] = await Promise.all([
   safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + (nowSec + 300) + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=50&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
   safeFetchJson("/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=1&pageSize=5", {
     method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["update_time desc", "apply_time desc"], apply_time_start: start30d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
+    body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["apply_time desc"], apply_time_start: start30d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
   }, 10000),
 ]);
 const all = [tabCnt, afCnt, fastTag, excAggr, afPeek];
@@ -1615,22 +1706,18 @@ return { checkedAt: Date.now(), authRedirected: all.some((r) => Boolean(r?.authR
         captchaExpr: "Boolean(_out?.captchaDetected)",
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         buildBody: () => `
-const startedAt = Date.now(), LOGIN_URL_RE = /login|passport|account\\.jinritemai/i;
-let curHref = await page.evaluate(() => location.href).catch(() => ""), authBlocked = LOGIN_URL_RE.test(curHref);
-if (!authBlocked && (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/"))) {
-  await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 35000 });
-  curHref = await page.evaluate(() => location.href).catch(() => ""); authBlocked = LOGIN_URL_RE.test(curHref);
-}
-if (authBlocked) {
-  const mk = (pageUrl) => ({ pageUrl, finalUrl: curHref || pageUrl, authRedirected: true, captchaDetected: false, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page", overflowSuggestedCsv: false });
+const startedAt = Date.now();
+${buildNodePacedFetchSnippet()}
+${buildRecoverDoudianOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { forceNavigateOnLogin: true })}
+if (preCaptcha || authBlocked) {
+  const mk = (pageUrl) => ({ pageUrl, finalUrl: curHref || pageUrl, authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page", overflowSuggestedCsv: false });
   return {
-    authRedirected: true, captchaDetected: false, durationMs: Date.now() - startedAt,
+    authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, durationMs: Date.now() - startedAt,
     goods: mk("https://fxg.jinritemai.com/ffa/g/list"), orders: mk("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up"),
     aftersales: mk("https://fxg.jinritemai.com/ffa/maftersale/aftersale/list"), parcels: mk("https://fxg.jinritemai.com/ffa/morder/logistics/parcelcenter"),
     addresses: mk("https://fxg.jinritemai.com/ffa/morder/logistics/address-list"), bills: mk("https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping"),
   };
 }
-${buildNodePacedFetchSnippet()}
 ${META_PARSER_JS}
 ${DOUDIAN_DIRECT_REQUEST_JS}
 const lookbackDays = ${clampedLookback}, signedLookbackDays = ${clampedSignedLookback};
@@ -3317,11 +3404,13 @@ return { ok: res.ok, readyForSmsInput: res.ok && !INPUT.dryRunCloseModal, readba
         riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
         customFinishSnippet: sessionId ? "" : `await task.finish({ keep: [] });`,
         buildBody: () => `
-const LOC = ${JSON.stringify(locators)}, curHref = await page.evaluate(() => location.href).catch(() => "");
-if (!/login|passport|sso\\.|account\\.jinritemai/i.test(curHref)) {
-  if (!curHref || !curHref.includes("/logistics/online-post")) { await page.goto(${JSON.stringify(pageUrl)}, { waitUntil: "domcontentloaded" }).catch(() => {}); await sleep(2500); }
-  else await sleep(300);
+const LOC = ${JSON.stringify(locators)};
+${buildNodePacedFetchSnippet()}
+${buildRecoverDoudianOriginSnippet(pageUrl, { forceNavigateOnLogin: true, requireSubstring: "/logistics/online-post", postGotoWaitMs: 2500 })}
+if (preCaptcha) {
+  return { ok: false, finalUrl: curHref || ${JSON.stringify(pageUrl)}, authRedirected: false, captchaDetected: true, foundSelectors: [], missingSelectors: [], visibleRowCount: 0 };
 }
+if (!authBlocked && !navigatedToTarget) await sleep(300);
 const finalUrl = String(await page.url());
 const probe = await page.evaluate(({ loc }) => {
   ${DOM_HELPERS_JS}

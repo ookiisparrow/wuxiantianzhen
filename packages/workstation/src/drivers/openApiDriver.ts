@@ -23,7 +23,7 @@ import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction, type Li
 import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
-import { batchLookupFulfillmentCards, type WorkstationCloudClient } from "./egoCdpDriver.ts";
+import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type WorkstationCloudClient } from "./egoCdpDriver.ts";
 
 export interface DoudianOpenApiConfig { appKey: string; appSecret: string; accessToken: string; shopId?: string; baseUrl?: string; }
 export interface DoudianOpenApiTransport { call<T = Record<string, unknown>>(method: string, paramJson: Record<string, unknown>): Promise<T>; }
@@ -357,7 +357,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     if (this.opts.cloud) {
       if (refundRows.length > 0) {
         const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, refundRows.map((rr) => rr.externalOrderId), this.shouldAbortFn);
-        for (const rr of refundRows) if (cardMap.get(rr.externalOrderId)?.found && cardMap.get(rr.externalOrderId)?.isMakingOrPast) highRiskMakingRefunds.push(rr.externalOrderId);
+        for (const rr of refundRows) if (isActiveHighRiskMakingCard(cardMap.get(rr.externalOrderId))) highRiskMakingRefunds.push(rr.externalOrderId);
       }
       committedSummary = await commitDouyinBatchToCloud({
         cloud: this.opts.cloud, orderRows, refundRows,

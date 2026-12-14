@@ -1831,3 +1831,52 @@ export async function batchLookupDoudianOrderFulfillmentCards(db: DbAdapter, par
   await runBounded(uniqueIds, 20, async (externalOrderId) => { cards[externalOrderId] = await lookupDoudianOrderFulfillmentCard(db, { externalOrderId }); });
   return { cards };
 }
+export async function resetCancelledDouyinPickup(
+  db: DbAdapter,
+  params: { packageId?: string; trackingNo?: string; reason?: string; nowUtcMs?: number },
+): Promise<{ reset: boolean; alreadyReset: boolean; packageId: string; voidedTrackingNo?: string; shipment: ShipmentDoc }> {
+  const now = params.nowUtcMs ?? Date.now();
+  const reqPkgId = safeTrimStr(params.packageId), reqTrack = safeTrimStr(params.trackingNo);
+  if (!reqPkgId && !reqTrack) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请提供 packageId 或 trackingNo");
+  let ship: ShipmentDoc | null = reqPkgId ? await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(reqPkgId)) : null;
+  if (!ship && reqTrack) {
+    ship = await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { trackingNo: reqTrack });
+    if (!ship) ship = await findFirst<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, { voidedTrackingNos: reqTrack });
+  }
+  const targetPkgId = reqPkgId || ship?.packageId || "";
+  if (!targetPkgId) throw new AppError(ERROR_CODES.NOT_FOUND, `未找到对应运单或包裹（${reqTrack || reqPkgId}）`);
+  const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, targetPkgId);
+  if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `包裹不存在 (${targetPkgId})`);
+  if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "仅支持抖店在线寄件包裹重置已取消运单");
+  if (!ship) ship = await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  if (!ship) throw new AppError(ERROR_CODES.NOT_FOUND, `运单不存在 (${pkg._id})`);
+  if (ship.status === "ready_to_ship" && !ship.trackingNo) {
+    return { reset: false, alreadyReset: true, packageId: pkg._id, ...(reqTrack ? { voidedTrackingNo: reqTrack } : {}), shipment: ship };
+  }
+  if (pkg.status !== "ready_to_ship" || ship.status !== "pickup_scheduled") {
+    throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前状态不可重置待重发（包裹 ${pkg.status} / 运单 ${ship.status}）`);
+  }
+  if (reqTrack && ship.trackingNo && ship.trackingNo !== reqTrack) {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, `当前绑定运单 ${ship.trackingNo} 与待重置运单 ${reqTrack} 不一致`);
+  }
+  const voidedTrack = ship.trackingNo?.trim() || reqTrack || undefined;
+  const nextVoided = voidedTrack ? [...new Set([...(ship.voidedTrackingNos ?? []), voidedTrack])] : ship.voidedTrackingNos;
+  const updated = await db.transaction(async (tx) => {
+    const curShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship!._id);
+    if (!curShip) throw new AppError(ERROR_CODES.NOT_FOUND, `运单不存在 (${ship!._id})`);
+    if (curShip.status === "ready_to_ship" && !curShip.trackingNo) return { reset: false, ship: curShip };
+    if (curShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单状态已变更为 ${curShip.status}`);
+    if (reqTrack && curShip.trackingNo && curShip.trackingNo !== reqTrack) throw new AppError(ERROR_CODES.CAS_CONFLICT, `运单号已更新为 ${curShip.trackingNo}`);
+    const moved = await mustTransitionDoc(tx, COLLECTIONS.SHIPMENTS, curShip, "ready_to_ship", {
+      trackingNo: undefined,
+      carrierCode: undefined,
+      pickupScheduledAt: undefined,
+      labelVerifiedAt: undefined,
+      reshipRequestedAt: undefined,
+      reshipReason: undefined,
+      ...(nextVoided ? { voidedTrackingNos: nextVoided } : {}),
+    }, now);
+    return { reset: true, ship: moved };
+  });
+  return { reset: updated.reset, alreadyReset: !updated.reset, packageId: pkg._id, ...(voidedTrack ? { voidedTrackingNo: voidedTrack } : {}), shipment: updated.ship };
+}

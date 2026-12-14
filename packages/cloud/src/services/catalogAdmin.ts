@@ -363,6 +363,26 @@ export async function listBagStickerInventoryAndLowStock(db: DbAdapter, opts?: {
   lowStockQueue.sort((a, b) => (a.status !== b.status ? (a.status === "pending" ? -1 : 1) : a.status === "pending" ? a.remainingCount - b.remainingCount || a.weaverNo.localeCompare(b.weaverNo) : (b.replenishedAt ?? 0) - (a.replenishedAt ?? 0)));
   return { bagStockTotal: unusedStickers.length, lowStockThreshold: threshold, weavers, lowStockQueue };
 }
+export async function listWeaverUnusedBagStickers(
+  db: DbAdapter,
+  params: { weaverId: string; limit?: number },
+): Promise<{ weaverId: string; weaverNo: string; realName: string; unusedCount: number; items: Array<{ code: string; batchId: string }> }> {
+  const weaverId = requireString(params.weaverId, "weaverId", 80);
+  const limit = Math.max(1, Math.min(100, Math.floor(params.limit ?? 50)));
+  const [user, stickers] = await Promise.all([
+    db.get<UserDoc>(COLLECTIONS.USERS, weaverId),
+    db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, status: "unused" }),
+  ]);
+  if (!user) throw new AppError(ERROR_CODES.NOT_FOUND, `织女不存在 (${weaverId})`);
+  const sorted = [...stickers].sort((a, b) => a.code.localeCompare(b.code));
+  return {
+    weaverId,
+    weaverNo: user.weaverNo ?? weaverId,
+    realName: user.realName || user.nickname || user.weaverNo || weaverId,
+    unusedCount: sorted.length,
+    items: sorted.slice(0, limit).map((s) => ({ code: s.code, batchId: s.batchId })),
+  };
+}
 async function buildBagStickerReplenishReplay(db: DbAdapter, p: { weaverId: string; weaverNo: string; mode: "solo" | "yarn"; qty: number; batchId: string }) {
   const [batchStickers, unusedStickers] = await Promise.all([
     db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: p.weaverId, batchId: p.batchId }),

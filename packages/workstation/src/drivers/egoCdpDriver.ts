@@ -34,6 +34,7 @@ import {
 import type {
   BrowserRecoveryResult,
   CancelPickupExecutionResult,
+  DeltaProbeOptions,
   DirectFetchEndpointKind,
   EgoBrowserTransport,
   OnlinePostDomProbeResult,
@@ -124,6 +125,15 @@ const DIRECT_FETCH_KEYS = new Set<DirectFetchEndpointKind>(["goodsList", "orderL
 function assertCaptureHealthy(cap: PassiveCaptureResult, label: string): void {
   if (cap.authRedirected) throw new Error(`AUTH_EXPIRED: 抖店「${label}」登录已失效（${cap.finalUrl}），请在 ego lite 中重新扫码登录`);
   if (cap.captchaDetected) throw new Error(`CAPTCHA_REQUIRED: 抖店「${label}」弹出安全验证，请人工处理后重试`);
+}
+
+export function isActiveHighRiskMakingCard(card: OrderFulfillmentCard | undefined): boolean {
+  if (!card?.found || !card.isMakingOrPast) return false;
+  const st = String(card.packageStatus ?? "");
+  const shipSt = String(card.shipmentStatus ?? "");
+  if (st === "refunded" || st === "quality_refunded" || st === "returned") return false;
+  if (st === "cancelled_made" && (!shipSt || shipSt === "cancelled")) return false;
+  return true;
 }
 
 export async function batchLookupFulfillmentCards(
@@ -474,7 +484,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return cap;
   }
 
-  async runDeltaProbe(): Promise<DoudianDeltaProbeSnapshot | null> { return this.opts.transport.runDeltaProbe?.() ?? null; }
+  async runDeltaProbe(opts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot | null> { return this.opts.transport.runDeltaProbe?.(opts) ?? null; }
   async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> {
     return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] };
   }
@@ -814,9 +824,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         for (const rr of refundRows) {
           const directCard = cardMap.get(rr.externalOrderId);
           const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
-          if (card?.found && card.isMakingOrPast) {
+          if (isActiveHighRiskMakingCard(card)) {
             if (!highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
-            highRiskMakingRefundCards[rr.externalOrderId] = card;
+            highRiskMakingRefundCards[rr.externalOrderId] = card!;
           }
         }
       }
@@ -1474,6 +1484,31 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         if (typeof r?.ticketsCreated === "number") { sawAnom = true; sumAnom += r.ticketsCreated; }
       });
       if (sawAnom) anomaliesReported = sumAnom;
+      if ((parcelMerged.cancelledTrackingNos?.length ?? 0) > 0) {
+        try {
+          const cancelledSet = new Set(parcelMerged.cancelledTrackingNos);
+          const activeOrderSet = new Set(parcelMerged.logisticsRows.map((r) => r.externalOrderId));
+          const shopId = this.getCurrentShopId();
+          const qRes = await this.opts.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+            ...(shopId ? { doudianShopId: shopId } : {}),
+            onlyEligibleNow: false,
+          });
+          for (const g of qRes?.groups ?? []) {
+            for (const p of g.packages ?? []) {
+              const tNo = String(p.trackingNo ?? "").trim();
+              if (!tNo || p.shipmentStatus !== "pickup_scheduled" || !cancelledSet.has(tNo)) continue;
+              if ((p.externalOrderIds ?? []).some((oid) => activeOrderSet.has(oid))) continue;
+              try {
+                await this.opts.cloud.invoke("admin.resetCancelledDouyinPickup", {
+                  packageId: p.packageId,
+                  trackingNo: tNo,
+                  reason: "抖店包裹中心检测到运单已取消寄件，自动重置待重发",
+                });
+              } catch { /* ignore concurrent state change */ }
+            }
+          }
+        } catch { /* non-blocking best-effort cancelled pickup reset */ }
+      }
       for (const chunk of chunkShippingBillsByTrackingNo(billMerged.bills, 250)) {
         if (chunk.length === 0) continue;
         try {
