@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -31,6 +31,7 @@ import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoC
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
+import { attachCliLifecycleGuards, recordBootAndCheckRestartStorm } from "./engine/processGuards.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import {
@@ -172,6 +173,7 @@ export interface WorkstationServerOptions {
   statePath?: string | null; queuePath?: string | null; dispatchCheckpointPath?: string | null;
   incidentsDir?: string | null; doudianOrigin?: string; workstationToken?: string; waybillRetryDelaysMs?: readonly number[];
   deferAutostart?: boolean;
+  nowFn?: () => number;
 }
 
 const nonEmptyStr = (...candidates: Array<string | undefined>): string => {
@@ -672,7 +674,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
     lastAutoStockCruiseAt: undefined as number | undefined,
     lastSyncedTargetStockBySku: undefined as Record<string, number> | undefined,
+    bootTimestamps: persisted.bootTimestamps ? [...persisted.bootTimestamps] : ([] as number[]),
   };
+  const nowFn = opts.nowFn ?? Date.now;
+  const restartStormCheck = resolvedStatePath ? recordBootAndCheckRestartStorm(persisted.bootTimestamps, nowFn()) : undefined;
+  if (restartStormCheck) state.bootTimestamps = restartStormCheck.bootTimestamps;
   const applyEnvSlotToState = (slot: PersistedEnvRuntimeSlot) => {
     const stateRecord = state as Record<EnvSlotFieldKey, unknown>;
     const slotRecord = slot as Record<EnvSlotFieldKey, unknown>;
@@ -727,8 +733,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     });
   };
 
+  const pendingStateSaveErrors: Array<{ statePath: string; reason: string }> = [];
   const persistNow = (cfgOverride?: WorkstationConfig) => {
-    saveWorkstationState(resolvedStatePath, {
+    const ok = saveWorkstationState(resolvedStatePath, {
       config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
       ...(state.prodProfile ? { prodProfile: state.prodProfile } : {}),
       ...(Object.keys(state.envSlots).length ? { envSlots: state.envSlots } : {}),
@@ -739,7 +746,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       ...(Object.keys(state.pendingExportTasks).length ? { pendingExportTasks: state.pendingExportTasks } : {}),
       ...(Object.keys(state.pendingExportTaskMeta).length ? { pendingExportTaskMeta: state.pendingExportTaskMeta } : {}),
       ...(state.riskPaused ? { riskPaused: state.riskPaused } : {}),
+      ...(state.bootTimestamps.length ? { bootTimestamps: state.bootTimestamps } : {}),
+    }, {
+      onWriteError: (info) => {
+        if (engineRef) engineRef.recordPersistenceFailure("state_save", info.statePath, info.reason);
+        else pendingStateSaveErrors.push(info);
+      },
     });
+    return ok;
   };
   const patchState = <K extends keyof typeof state>(key: K, val: (typeof state)[K]) => {
     state[key] = val;
@@ -748,7 +762,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     }
     persistNow();
   };
-  if (resolvedStatePath && (persisted.workstationToken !== workstationToken || hydratedProdProfile)) persistNow();
+  if (resolvedStatePath) persistNow();
 
   let inflightRefreshSession: { endpoint: string; promise: Promise<SharedRefreshResult> } | null = null;
   const runSharedRefreshSession: RunSharedRefreshSessionFn = async (params) => {
@@ -891,6 +905,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const engine = new WorkstationAutopilotEngine({
     adapter, egoDriver, cloud, forensics,
     ...(opts.alertNotifier ? { alertNotifier: opts.alertNotifier } : {}),
+    ...(opts.nowFn ? { nowFn: opts.nowFn } : {}),
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     usesBrowserForDispatch: true,
     initialDailySchedule: state.dailySchedule,
@@ -957,10 +972,17 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   });
   engineRef = engine;
   openApiDriver?.setShouldAbort(() => engine.isAborting());
+  for (const errInfo of pendingStateSaveErrors.splice(0)) {
+    engine.recordPersistenceFailure("state_save", errInfo.statePath, errInfo.reason);
+  }
   if (corruptBackupPath) {
+    engine.recordStartupWarning("工作站状态文件损坏，已备份并重置", `原状态文件解析失败，已备份至 ${corruptBackupPath}；本次以安全默认（自动驾驶关闭）启动，请核查后重新开启。`);
+  }
+  if (restartStormCheck?.isRestartStorm) {
     engine.recordStartupWarning(
-      "工作站状态文件损坏，已备份并重置",
-      `原状态文件解析失败，已备份至 ${corruptBackupPath}；本次以安全默认（自动驾驶关闭）启动，请核查后重新开启。`,
+      "工作站短时重启风暴告警",
+      `10 分钟内已连续启动 ${restartStormCheck.recentBootCount} 次（阈值 5 次），疑似崩溃循环，请立即排查日志与运行环境。`,
+      { kind: "restart_storm", severity: "critical", entityKey: "restart_storm" },
     );
   }
 
@@ -971,6 +993,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     getRiskPauseKind: () => engine.getSnapshot().riskPaused?.kind,
     isBusy: () => engine.isRunning() || Boolean(engine.getSnapshot().riskPaused) || engine.isManuallyStopped(),
     onChange: () => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
+    onCorrupt: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_corrupt", queuePath, reason),
+    onPersistError: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_persist", queuePath, reason),
     executor: async (task) => {
       const p = task.payload;
       switch (task.kind) {
@@ -1873,32 +1897,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     releaseInstanceLock = lockRes.release;
     process.on("exit", () => releaseInstanceLock?.());
   }
-  let shuttingDown = false;
-  let caffeinateProc: ChildProcess | undefined;
-  let caffeinateRespawnTimer: NodeJS.Timeout | undefined;
-  const spawnCaffeinate = () => {
-    if (shuttingDown || process.platform !== "darwin" || env.WXTZ_SIM_ONLY === "1" || env.WXTZ_DISABLE_CAFFEINATE === "1") return;
-    try {
-      const child = spawn("/usr/bin/caffeinate", ["-i", "-s", "-w", String(process.pid)], {
-        stdio: "ignore",
-        detached: false,
-      });
-      child.on("error", () => {});
-      child.on("exit", () => {
-        if (caffeinateProc === child) caffeinateProc = undefined;
-        if (!shuttingDown && !caffeinateRespawnTimer) {
-          caffeinateRespawnTimer = setTimeout(() => {
-            caffeinateRespawnTimer = undefined;
-            spawnCaffeinate();
-          }, 5_000);
-          caffeinateRespawnTimer.unref?.();
-        }
-      });
-      child.unref();
-      caffeinateProc = child;
-    } catch {}
-  };
-  spawnCaffeinate();
   const { server, engine, taskQueue, wsHub, start, waitForCloudIdle, closeTransport } = createWorkstationServer({
     port, host,
     deferAutostart: true,
@@ -1908,48 +1906,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     ...(env.WXTZ_OVERRIDE_PATH?.trim() ? { overridePath: env.WXTZ_OVERRIDE_PATH.trim() } : {}),
     ...(env.WXTZ_HOT_FOLDER_DIR?.trim() ? { initialConfig: { csvHotFolderDir: env.WXTZ_HOT_FOLDER_DIR.trim() } } : {}),
   });
-  server.on("error", (err: NodeJS.ErrnoException) => {
-    console.error(`[wxtz-workstation] HTTP 服务监听失败（${err.code ?? err.message}）：${err.message}`);
-    shuttingDown = true;
-    if (caffeinateRespawnTimer) clearTimeout(caffeinateRespawnTimer);
-    try { caffeinateProc?.kill(); } catch {}
-    try { wsHub.closeAll(); } catch {}
-    void Promise.resolve().then(() => closeTransport?.()).catch(() => {}).finally(() => {
-      releaseInstanceLock?.();
-      process.exit(1);
-    });
-    setTimeout(() => { releaseInstanceLock?.(); process.exit(1); }, 1000).unref();
-  });
+  attachCliLifecycleGuards({ env, server, engine, taskQueue, wsHub, waitForCloudIdle, closeTransport, releaseInstanceLock });
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
     start();
     console.log(`[wxtz-workstation] READY http://${host}:${actualPort} (ws://${host}:${actualPort})`);
   });
-  const shutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (caffeinateRespawnTimer) clearTimeout(caffeinateRespawnTimer);
-    try { caffeinateProc?.kill(); } catch {}
-    try { engine.dispose(); } catch {}
-    try { taskQueue.dispose(); } catch {}
-    wsHub.closeAll();
-    try { server.closeIdleConnections?.(); } catch {}
-    const closeServer = () => new Promise<void>((resolve) => {
-      if (!server.listening) return resolve();
-      server.close(() => resolve());
-    });
-    void closeServer()
-      .catch(() => {})
-      .then(() => Promise.allSettled([engine.waitForIdle(2_000), taskQueue.waitForIdle(2_000), waitForCloudIdle(2_000)]))
-      .then(() => closeTransport?.())
-      .catch(() => {})
-      .finally(() => {
-        releaseInstanceLock?.();
-        process.exit(0);
-      });
-    setTimeout(() => { releaseInstanceLock?.(); process.exit(0); }, 3500).unref();
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }

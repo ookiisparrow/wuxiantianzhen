@@ -33,7 +33,7 @@ import {
   type WeaverAddressSyncResult,
   type WorkstationSyncMode,
 } from "@wxtz/shared";
-import { WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from "./alertNotifier.ts";
+import { buildAlertCooldownKey, WorkstationAlertNotifier, type WorkstationAlertDeliveryResult } from "./alertNotifier.ts";
 import { BrowserSession, type BrowserLockToken } from "./browserSession.ts";
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
@@ -50,6 +50,19 @@ import {
   type RiskForensicsStore,
 } from "./ego/riskForensics.ts";
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
+import {
+  CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD,
+  DESKTOP_NOTIFY_COOLDOWN_MS,
+  MAX_DESKTOP_NOTIFY_KEYS,
+  buildCloudHeartbeatPayload,
+  evaluateCloudCronStaleness,
+  formatAlertDeliveryRecord,
+  isBrowserDisconnectError,
+  isCriticalHaltException,
+  isManualOnlyRiskPause,
+  pruneBoundedTimestampMap,
+  type CloudCronTimestamps,
+} from "./engine/livenessGuard.ts";
 import { errMsg } from "./fsUtils.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import { LIGHT_SELF_CHECK_COOLDOWN_MS, runWorkstationSelfCheck, type SelfCheckMode, type SelfCheckReport } from "./selfCheck.ts";
@@ -70,6 +83,8 @@ export interface WorkstationExceptionCard {
     | "freight_over_limit"
     | "dispatch_wal_stuck"
     | "daily_slot_exhausted"
+    | "browser_disconnected"
+    | "restart_storm"
     | "stock_mismatch"
     | "listing_fallback"
     | "tax_redline"
@@ -175,31 +190,6 @@ const CLOUD_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
 const URGENT_RELAY_CHECK_INTERVAL_MS = 10 * 60_000;
 const PENDING_EXPORT_TASK_TTL_MS = 30 * 60_000;
 const BROWSER_DISCONNECT_ALERT_THRESHOLD = 3;
-const NON_DOM_VERIFY_CHALLENGE_RE =
-  /(?:verify_center|verify_data|need_verify|bdturing|biz_code_40001[23]|40001[23]\b|decision_|password_zip|not_allowed|sms_verify|sms|slide|rate_limit|block|verify_type)/i;
-const MUTATING_TRIGGER_SOURCE_RE = /(?:export_center|stock|clone|dispatch|cancel|address|reship|write)/i;
-const isBrowserDisconnectError = (errOrText: unknown): boolean => {
-  const { code } = classifyWorkstationFault(errOrText);
-  switch (code) {
-    case "CDP_BROWSER_DISCONNECTED":
-    case "CDP_EVAL_TIMEOUT":
-      return true;
-    case "DOUDIAN_AUTH_EXPIRED":
-    case "DOUDIAN_RISK_CHALLENGE":
-    case "DOUDIAN_RATE_LIMITED":
-    case "CLOUD_AUTH_EXPIRED":
-    case "WRITE_FIREWALL_BLOCKED":
-    case "WORKSTATION_BUSY":
-    case "ABORTED":
-    case "BIZ_VALIDATION":
-    case "TRANSIENT_OR_UNKNOWN":
-      return false;
-    default: {
-      const _exhaustive: never = code;
-      return _exhaustive;
-    }
-  }
-};
 const VALID_TIME_CST_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const BOOL_CONFIG_KEY_SET: ReadonlySet<keyof WorkstationConfig> = new Set([
   "autopilotEnabled", "enableAutoStockCruise", "onlinePostDirectRpc", "enableFrontierPush",
@@ -325,6 +315,9 @@ export class WorkstationAutopilotEngine {
   private lastDispatch?: DispatchWaveResult; private lastReconcile?: ParcelsReconcileResult;
   private lastAlertDelivery?: WorkstationStateSnapshot["lastAlertDelivery"];
   private lastHeartbeatHadCriticalHalt = false;
+  private lastHeartbeatHadPendingHumanConfirm = false;
+  private lastHeartbeatHadAlertDeliveryFailure = false;
+  private consecutiveCloudHeartbeatFailures = 0;
   private exceptions: WorkstationExceptionCard[] = []; private recentLogs: WorkstationLogEntry[] = [];
   private stashedProdExceptions: WorkstationExceptionCard[] | null = null;
   private timer?: NodeJS.Timeout; private dailyClockTimer?: NodeJS.Timeout;
@@ -355,7 +348,7 @@ export class WorkstationAutopilotEngine {
     this.engineCreatedAt = this.nowFn();
     this.usesBrowserForDispatch = opts.usesBrowserForDispatch ?? true;
     this.doudianOrigin = opts.doudianOrigin ?? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined);
-    this.alertNotifier = opts.alertNotifier ?? new WorkstationAlertNotifier({ nowFn: this.nowFn });
+    this.alertNotifier = opts.alertNotifier ?? new WorkstationAlertNotifier({ nowFn: this.nowFn, onDelivery: (k, res) => this.recordAlertDelivery(k, res) });
     this.browserSession = new BrowserSession({ nowFn: this.nowFn });
     this.cloudSettings = opts.initialCloudSettings ? sanitizeCloudSettings(opts.initialCloudSettings) : undefined;
     this.dailySuccessDateKeys = {
@@ -427,6 +420,7 @@ export class WorkstationAutopilotEngine {
   dispose(): void {
     this.disposed = true;
     this.abortRequested = true;
+    this.alertNotifier.dispose?.();
     this.clearTimers();
   }
 
@@ -678,14 +672,37 @@ export class WorkstationAutopilotEngine {
     return this.getSnapshot();
   }
 
-  recordStartupWarning(title: string, detail: string): void {
-    this.pushException({ kind: "system_error", severity: "warn", title, detail });
-    this.log("warn", `${title}：${detail}`);
+  getAlertNotifier(): WorkstationAlertNotifier { return this.alertNotifier; }
+
+  recordStartupWarning(
+    title: string,
+    detail: string,
+    opts?: { kind?: WorkstationExceptionCard["kind"]; severity?: "critical" | "warn"; entityKey?: string },
+  ): void {
+    const kind = opts?.kind ?? "system_error";
+    const severity = opts?.severity ?? "warn";
+    this.pushException({ kind, severity, title, detail });
+    this.log(severity === "critical" ? "error" : "warn", `${title}：${detail}`);
+    this.notifyHumanAlert(
+      kind === "restart_storm" ? "restart_storm" : "startup_warning",
+      `无限天真 · ${title}`,
+      detail,
+      "critical",
+      opts?.entityKey ?? title.slice(0, 64),
+    );
+    this.emit();
+  }
+
+  recordPersistenceFailure(source: "state_save" | "queue_persist" | "queue_corrupt", filePath: string, detail: string): void {
+    const title = source === "state_save" ? "工作站状态持久化写入失败" : source === "queue_persist" ? "工作站任务队列写入失败" : "工作站任务队列文件损坏";
+    this.pushException({ kind: "system_error", severity: "critical", title, detail: `${detail}（${filePath}）` });
+    this.log("error", `${title}：${detail}`);
+    this.notifyHumanAlert(source, `无限天真 · ${title}`, detail, "critical", source);
     this.emit();
   }
 
   private syncHeartbeatAfterCriticalClear(): void {
-    if (this.lastHeartbeatHadCriticalHalt && !this.exceptions.some((e) => e.kind === "dispatch_wal_stuck" || e.kind === "daily_slot_exhausted")) {
+    if (this.lastHeartbeatHadCriticalHalt && !this.exceptions.some(isCriticalHaltException)) {
       void this.sendCloudHeartbeat();
     }
   }
@@ -894,97 +911,93 @@ export class WorkstationAutopilotEngine {
   }
 
   private recordAlertDelivery(kind: string, res: WorkstationAlertDeliveryResult): void {
-    if (res.sent) {
-      this.lastAlertDelivery = {
-        kind,
-        sent: true,
-        ...(res.provider ? { provider: res.provider } : {}),
-        ...(typeof res.status === "number" ? { statusCode: res.status } : {}),
-        at: this.nowFn(),
-      };
+    const out = formatAlertDeliveryRecord(kind, res, this.nowFn());
+    if (out.action === "ignore") return;
+    this.lastAlertDelivery = out.record;
+    if (out.action === "sent") {
       this.exceptions = this.exceptions.filter((e) => !(e.kind === "system_error" && e.title === "手机告警 Webhook 推送失败"));
-      this.emit();
-      return;
+    } else {
+      this.log("warn", `手机告警 Webhook 推送失败（${kind}）：${out.errText}`);
+      this.pushException({
+        kind: "system_error", severity: "warn", title: "手机告警 Webhook 推送失败",
+        detail: `最近一次告警推送（${kind}）失败：${out.errText}。请检查飞书/企微/钉钉机器人地址与网络连通性。`,
+      });
     }
-    if (res.skippedReason && res.skippedReason !== "invalid_url") return;
-    const errText = redactSensitiveText(res.error ?? res.reason ?? "Webhook 推送失败");
-    this.lastAlertDelivery = {
-      kind,
-      sent: false,
-      ...(res.provider ? { provider: res.provider } : {}),
-      ...(typeof res.status === "number" ? { statusCode: res.status } : {}),
-      error: errText,
-      at: this.nowFn(),
-    };
-    this.log("warn", `手机告警 Webhook 推送失败（${kind}）：${errText}`);
-    this.pushException({
-      kind: "system_error",
-      severity: "warn",
-      title: "手机告警 Webhook 推送失败",
-      detail: `最近一次告警推送（${kind}）失败：${errText}。请检查飞书/企微/钉钉机器人地址与网络连通性。`,
-    });
     this.emit();
   }
 
-  private notifyHumanAlert(kind: string, title: string, message: string, severity: AlertWebhookSeverity = "warn"): void {
+  private notifyHumanAlert(kind: string, title: string, message: string, severity: AlertWebhookSeverity = "warn", entityKey?: string): void {
+    const cooldownKey = buildAlertCooldownKey(kind, entityKey);
     if (this.opts.notifyDesktop && this.config.desktopNotifyEnabled !== false) {
-      const now = this.nowFn(), lastAt = this.lastDesktopNotifyAtByKind.get(kind) ?? 0;
-      if (lastAt === 0 || now - lastAt >= 5 * 60_000) {
-        this.lastDesktopNotifyAtByKind.set(kind, now);
-        try { this.opts.notifyDesktop({ kind, title: redactSensitiveText(title), message: redactSensitiveText(message) }); } catch {}
+      const now = this.nowFn();
+      pruneBoundedTimestampMap(this.lastDesktopNotifyAtByKind, now, DESKTOP_NOTIFY_COOLDOWN_MS, MAX_DESKTOP_NOTIFY_KEYS);
+      const lastAt = this.lastDesktopNotifyAtByKind.get(cooldownKey) ?? 0;
+      if (lastAt === 0 || now - lastAt >= DESKTOP_NOTIFY_COOLDOWN_MS) {
+        this.lastDesktopNotifyAtByKind.set(cooldownKey, now);
+        try { this.opts.notifyDesktop({ kind, title: redactSensitiveText(title), message: redactSensitiveText(message) }); } catch (err) { this.log("warn", `桌面通知发送异常：${errMsg(err)}`); }
       }
     }
     void this.alertNotifier.send({
-      webhookUrl: this.config.alertWebhookUrl,
-      enabled: this.config.alertWebhookEnabled,
-      kind,
-      severity,
-      title,
-      message,
-      shopId: this.config.doudianShopId,
-    }).then(
-      (res) => this.recordAlertDelivery(kind, res),
-      (err) => this.recordAlertDelivery(kind, { sent: false, error: errMsg(err) }),
-    );
+      webhookUrl: this.config.alertWebhookUrl, enabled: this.config.alertWebhookEnabled,
+      kind, ...(entityKey ? { entityKey } : {}), severity, title, message, shopId: this.config.doudianShopId,
+    }).then((res) => this.recordAlertDelivery(kind, res), (err) => this.recordAlertDelivery(kind, { sent: false, error: errMsg(err) }));
+  }
+
+  private clearBrowserDisconnectedCards(): void {
+    const before = this.exceptions.length;
+    this.exceptions = this.exceptions.filter((e) => e.kind !== "browser_disconnected");
+    if (this.exceptions.length !== before) this.syncHeartbeatAfterCriticalClear();
   }
 
   private resetBrowserFailures(): void {
     this.consecutiveBrowserFailures = 0;
     this.alertNotifier.clearCooldown?.("browser_disconnected");
-    this.lastDesktopNotifyAtByKind.delete("browser_disconnected");
+    for (const k of [...this.lastDesktopNotifyAtByKind.keys()]) {
+      if (k === "browser_disconnected" || k.startsWith("browser_disconnected:")) this.lastDesktopNotifyAtByKind.delete(k);
+    }
+    this.clearBrowserDisconnectedCards();
+  }
+
+  private escalateBrowserDisconnected(title: string, detail: string): void {
+    this.pushException({ kind: "browser_disconnected", severity: "critical", title, detail });
+    this.emit();
+    if (!this.disposed && this.cloud && this.hasCloudCredentials()) void this.sendCloudHeartbeat();
   }
 
   private recordBrowserFailure(): void {
     this.consecutiveBrowserFailures++;
-    if (this.consecutiveBrowserFailures >= BROWSER_DISCONNECT_ALERT_THRESHOLD) {
-      this.notifyHumanAlert(
-        "browser_disconnected",
-        "无限天真 · 浏览器连续失联",
-        `浏览器已连续 ${this.consecutiveBrowserFailures} 次连接失败，请检查 ego lite 是否在线`,
-        "critical",
-      );
-      if (!this.disposed && !this.browserRecoveryPromise && typeof this.opts.egoDriver.recoverBrowserNetwork === "function") {
-        this.log("warn", `浏览器已连续 ${this.consecutiveBrowserFailures} 次连接失败，触发自动网络自愈与浏览器重启恢复`);
-        const run = Promise.resolve()
-          .then(() => this.opts.egoDriver.recoverBrowserNetwork({ allowAppRestart: true }))
-          .then((recRes) => {
-            if (recRes?.recovered) {
-              this.log("ok", `浏览器自动自愈恢复成功（阶段：${recRes.stage}）：${recRes.detail}`);
-              this.emit();
-            } else if (recRes) {
-              this.log("warn", `浏览器自动自愈未完全恢复（阶段：${recRes.stage}）：${recRes.detail}`);
-            }
-          })
-          .catch((err) => {
-            this.log("warn", `浏览器自动自愈异常：${errMsg(err)}`);
-          })
-          .finally(() => {
-            if (this.browserRecoveryPromise === run) this.browserRecoveryPromise = undefined;
-            this.fireOnIdleIfReady();
-          });
-        this.browserRecoveryPromise = run;
-      }
+    if (this.consecutiveBrowserFailures < BROWSER_DISCONNECT_ALERT_THRESHOLD) return;
+    const summary = `浏览器已连续 ${this.consecutiveBrowserFailures} 次连接失败，请检查 ego lite 是否在线`;
+    this.notifyHumanAlert("browser_disconnected", "无限天真 · 浏览器连续失联", summary, "critical", "ego_browser");
+    if (this.disposed || this.browserRecoveryPromise) return;
+    if (typeof this.opts.egoDriver.recoverBrowserNetwork !== "function") {
+      this.escalateBrowserDisconnected("浏览器连续失联且无自动恢复通道", summary);
+      return;
     }
+    this.log("warn", `浏览器已连续 ${this.consecutiveBrowserFailures} 次连接失败，触发自动网络自愈与浏览器重启恢复`);
+    const run = Promise.resolve()
+      .then(() => this.opts.egoDriver.recoverBrowserNetwork({ allowAppRestart: true }))
+      .then((recRes) => {
+        if (recRes?.recovered) {
+          this.log("ok", `浏览器自动自愈恢复成功（阶段：${recRes.stage}）：${recRes.detail}`);
+          this.clearBrowserDisconnectedCards();
+          this.emit();
+        } else {
+          const detail = recRes ? `自动自愈失败（阶段：${recRes.stage}）：${recRes.detail}` : summary;
+          this.log("warn", `浏览器自动自愈未完全恢复：${detail}`);
+          this.escalateBrowserDisconnected(recRes?.stage === "skipped" ? "浏览器自动恢复已耗尽，待人工介入" : "浏览器连续失联且自动恢复失败", detail);
+        }
+      })
+      .catch((err) => {
+        const msg = errMsg(err);
+        this.log("warn", `浏览器自动自愈异常：${msg}`);
+        this.escalateBrowserDisconnected("浏览器连续失联且自动恢复异常", msg);
+      })
+      .finally(() => {
+        if (this.browserRecoveryPromise === run) this.browserRecoveryPromise = undefined;
+        this.fireOnIdleIfReady();
+      });
+    this.browserRecoveryPromise = run;
   }
 
   async sendTestAlertWebhook(overrideUrl?: string): Promise<WorkstationAlertDeliveryResult> {
@@ -1005,56 +1018,70 @@ export class WorkstationAutopilotEngine {
 
   async sendCloudHeartbeat(): Promise<boolean> {
     if (!this.cloud || !this.hasCloudCredentials() || this.riskPaused?.source === "cloud") return false;
-    const safeRiskReason = this.riskPaused?.reason ? redactSensitiveText(this.riskPaused.reason).trim().slice(0, 300) : "";
-    const criticalHaltEx = this.exceptions.find((e) => e.kind === "dispatch_wal_stuck" || e.kind === "daily_slot_exhausted");
-    const criticalHaltReason = criticalHaltEx ? redactSensitiveText(criticalHaltEx.title).trim().slice(0, 300) : "";
-    const includeCriticalHaltField = Boolean(criticalHaltReason) || this.lastHeartbeatHadCriticalHalt;
+    const hbBuilt = buildCloudHeartbeatPayload({
+      shopId: this.config.doudianShopId, autopilotEnabled: this.config.autopilotEnabled, running: this.isRunning(),
+      phase: this.phase, riskPaused: this.riskPaused,
+      hasAlertWebhook: Boolean((this.config.alertWebhookUrl ?? "").trim() && this.config.alertWebhookEnabled !== false),
+      exceptions: this.exceptions, lastHeartbeatHadCriticalHalt: this.lastHeartbeatHadCriticalHalt,
+      lastHeartbeatHadPendingHumanConfirm: this.lastHeartbeatHadPendingHumanConfirm,
+      lastHeartbeatHadAlertDeliveryFailure: this.lastHeartbeatHadAlertDeliveryFailure,
+      lastAlertDelivery: this.lastAlertDelivery,
+    });
     try {
-      const hbRes = await this.cloud.invoke<{ ok?: boolean; pendingCancelPickupCount?: number }>("admin.workstationHeartbeat", {
-        shopId: this.config.doudianShopId,
-        autopilotEnabled: this.config.autopilotEnabled,
-        running: this.isRunning(),
-        phase: this.phase,
-        riskPaused: Boolean(this.riskPaused),
-        ...(this.riskPaused ? { riskPausedAt: this.riskPaused.pausedAt } : {}),
-        ...(safeRiskReason ? { riskReason: safeRiskReason } : {}),
-        hasAlertWebhook: Boolean((this.config.alertWebhookUrl ?? "").trim() && this.config.alertWebhookEnabled !== false),
-        ...(includeCriticalHaltField ? { criticalHaltReason } : {}),
-        ...(criticalHaltEx ? { criticalHaltSinceAt: criticalHaltEx.createdAt } : {}),
-      });
-      this.lastHeartbeatHadCriticalHalt = Boolean(criticalHaltReason);
+      const hbRes = await this.cloud.invoke<{ ok?: boolean; pendingCancelPickupCount?: number; cloudCron?: CloudCronTimestamps }>(
+        "admin.workstationHeartbeat",
+        hbBuilt.payload,
+      );
+      if (this.consecutiveCloudHeartbeatFailures > 0) {
+        this.consecutiveCloudHeartbeatFailures = 0;
+        this.alertNotifier.clearCooldown?.("cloud_heartbeat_failed");
+        this.exceptions = this.exceptions.filter((e) => !(e.kind === "system_error" && e.title === "云端心跳连续失联"));
+      }
+      this.lastHeartbeatHadCriticalHalt = hbBuilt.hasCriticalHalt;
+      this.lastHeartbeatHadPendingHumanConfirm = hbBuilt.hasPendingHumanConfirm;
+      this.lastHeartbeatHadAlertDeliveryFailure = hbBuilt.hasAlertDeliveryFailure;
+      const nowHbMs = this.nowFn();
+      const cronHealth = evaluateCloudCronStaleness({ cloudCron: hbRes?.cloudCron, nowMs: nowHbMs, engineCreatedAt: this.engineCreatedAt });
+      for (const key of cronHealth.recoveredKeys) {
+        this.alertNotifier.clearCooldown?.(`cloud_cron_stale:${key}`);
+        this.exceptions = this.exceptions.filter((e) => !(e.kind === "system_error" && e.title.includes(key === "fiveMinuteWatchdog" ? "5 分钟巡检" : "整点派单")));
+      }
+      for (const alert of cronHealth.alerts) {
+        this.pushException({ kind: "system_error", severity: "critical", title: alert.title, detail: alert.message });
+        this.notifyHumanAlert("cloud_cron_stale", alert.title, alert.message, alert.severity, alert.entityKey);
+      }
       const pendingCount = Number(hbRes?.pendingCancelPickupCount ?? 0);
       if (Number.isFinite(pendingCount) && pendingCount > 0) {
         this.cloudHasPendingCancelPickup = true;
-        const nowHbMs = this.nowFn();
         this.pruneCancelPickupCooldowns(nowHbMs);
         const allInCooldown =
           this.cancelPickupCooldownUntil.size >= pendingCount &&
           [...this.cancelPickupCooldownUntil.values()].every((until) => until > nowHbMs);
         if (
-          !allInCooldown &&
-          this.config.autopilotEnabled &&
-          !this.isRunning() &&
-          !this.riskPaused &&
-          !this.manualStopped &&
-          !this.disposed &&
-          this.config.autoCancelUnpickedRefunds !== false &&
+          !allInCooldown && this.config.autopilotEnabled && !this.isRunning() && !this.riskPaused && !this.manualStopped &&
+          !this.disposed && this.config.autoCancelUnpickedRefunds !== false &&
           (this.config.channelDriver === "ego_cdp" || this.usesBrowserForDispatch)
         ) {
-          void this.runPendingAutoCancelsExclusive().catch(() => {});
+          void this.runPendingAutoCancelsExclusive().catch((err) => this.log("warn", `心跳触发自动撤件失败：${errMsg(err)}`));
         }
       } else if (typeof hbRes?.pendingCancelPickupCount === "number") {
         this.cloudHasPendingCancelPickup = false;
       }
       return true;
     } catch (err) {
+      const msg = errMsg(err);
       const rk = classifyRiskOrAuthError(err);
       if (rk?.kind === "auth_expired" && rk.source === "cloud") {
-        this.tripRisk("auth_expired", errMsg(err), {
-          title: "运营后台登录已过期，自动任务已暂停",
-          pauseOpts: { source: "cloud" },
-          skipPauseIfAlreadyPaused: true,
-        });
+        this.tripRisk("auth_expired", msg, { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" }, skipPauseIfAlreadyPaused: true });
+      } else {
+        this.consecutiveCloudHeartbeatFailures++;
+        this.log("warn", `云端心跳上报失败（连续第 ${this.consecutiveCloudHeartbeatFailures} 次）：${msg}`);
+        if (this.consecutiveCloudHeartbeatFailures >= CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD) {
+          const detail = `云端心跳已连续 ${this.consecutiveCloudHeartbeatFailures} 次失败（${redactSensitiveText(msg).slice(0, 160)}），请检查云函数 API 与网络连通性`;
+          this.pushException({ kind: "system_error", severity: "critical", title: "云端心跳连续失联", detail });
+          this.notifyHumanAlert("cloud_heartbeat_failed", "无限天真 · 云端 API 心跳连续失联", detail, "critical", "cloud_api");
+          this.emit();
+        }
       }
       return false;
     }
@@ -1280,14 +1307,9 @@ export class WorkstationAutopilotEngine {
     const ctx = source === "doudian" ? this.opts.forensics?.consumeRecentRiskContext(30_000) : undefined;
     const effectiveVerifyType = opts.verifyType ?? ctx?.verifyType;
     const effectiveTriggerSource = opts.triggerSource ?? ctx?.triggerSource;
-    const isNonDomManualVerify =
-      opts.manualOnly === true ||
-      (kind !== "auth_expired" && (
-        (Boolean(effectiveTriggerSource) && MUTATING_TRIGGER_SOURCE_RE.test(effectiveTriggerSource!)) ||
-        (Boolean(effectiveVerifyType) && NON_DOM_VERIFY_CHALLENGE_RE.test(effectiveVerifyType!)) ||
-        NON_DOM_VERIFY_CHALLENGE_RE.test(safeReason) ||
-        (Boolean(ctx?.reason) && NON_DOM_VERIFY_CHALLENGE_RE.test(ctx!.reason!))
-      ));
+    const isNonDomManualVerify = isManualOnlyRiskPause({
+      kind, manualOnly: opts.manualOnly, verifyType: effectiveVerifyType, triggerSource: effectiveTriggerSource, reason: safeReason, ctxReason: ctx?.reason,
+    });
     const incident = source === "doudian"
       ? this.opts.forensics?.recordIncident({
         kind, reason: safeReason, verifyType: effectiveVerifyType, triggerPhase: this.phase,
@@ -1316,9 +1338,7 @@ export class WorkstationAutopilotEngine {
     const notifyTitle = source === "cloud" ? "无限天真 · 运营后台登录已过期" : kind === "captcha" ? "无限天真 · 抖店触发验证" : "无限天真 · 抖店登录已失效";
     const notifyBody = source === "cloud" ? `${safeReason}，请在运营总控台重新登录后自动恢复` : `${safeReason}，请尽快前往浏览器处理后恢复自动巡航`;
     this.notifyHumanAlert(`risk_${pauseTag}`, notifyTitle, notifyBody, "critical");
-    if (source !== "cloud" && !this.disposed && this.config.autopilotEnabled && this.cloud && this.hasCloudCredentials()) {
-      void this.sendCloudHeartbeat().catch(() => {});
-    }
+    if (source !== "cloud" && !this.disposed && this.config.autopilotEnabled && this.cloud && this.hasCloudCredentials()) void this.sendCloudHeartbeat();
     this.emit();
   }
 
@@ -1336,9 +1356,7 @@ export class WorkstationAutopilotEngine {
     }
     this.exceptions = this.exceptions.filter((e) => e.kind !== "auth_expired" && e.kind !== "captcha");
     this.log("info", recoveryMethod === "auto_probe" ? "自动复检通过，工作站解除熔断恢复巡航" : "人工已确认解除风控熔断，工作站恢复自动巡航");
-    if (wasDoudianRisk && !this.disposed && this.config.autopilotEnabled && this.cloud && this.hasCloudCredentials()) {
-      void this.sendCloudHeartbeat().catch(() => {});
-    }
+    if (wasDoudianRisk && !this.disposed && this.config.autopilotEnabled && this.cloud && this.hasCloudCredentials()) void this.sendCloudHeartbeat();
     this.emit();
     if (!this.isRunning() && !opts?.deferWake) {
       this.fireOnIdleIfReady();
@@ -1411,12 +1429,7 @@ export class WorkstationAutopilotEngine {
           detail: guard.headline, externalOrderId: oid, evidenceCopy: [guard.headline, ...guard.bullets].join("\n"),
         });
       }
-      this.notifyHumanAlert(
-        "making_refund",
-        "无限天真 · 制作中紧急退单",
-        `检测到 ${highRiskMakingRefunds.length} 笔制作中退单（${highRiskMakingRefunds[0]}），已自动冻结待核实`,
-        "critical",
-      );
+      this.notifyHumanAlert("making_refund", "无限天真 · 制作中紧急退单", `检测到 ${highRiskMakingRefunds.length} 笔制作中退单（${highRiskMakingRefunds[0]}），已自动冻结待核实`, "critical", [...highRiskMakingRefunds].sort().join(","));
       this.emit();
     }
     if (
@@ -1459,7 +1472,7 @@ export class WorkstationAutopilotEngine {
             detail,
             sourcePhase: "sync_orders",
           });
-          this.notifyHumanAlert("csv_unpaired_orders", "无限天真 · 表格订单连续未配对售后", detail, severity);
+          this.notifyHumanAlert("csv_unpaired_orders", "无限天真 · 表格订单连续未配对售后", detail, severity, res.deferredUnpairedOrders.map((d) => d.fileName).sort().slice(0, 3).join(","));
         }
       } else {
         this.consecutiveDeferredUnpairedScans = 0;
@@ -1596,7 +1609,7 @@ export class WorkstationAutopilotEngine {
       const scan = await this.scanCsvHotFolder();
       if (scan.errors.length > 0) {
         const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
-        this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical");
+        this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
         throw new Error(errText);
       }
       return;
@@ -1627,7 +1640,7 @@ export class WorkstationAutopilotEngine {
       const allErrors = [...resumeErrors, ...scanErrors];
       if (allErrors.length > 0) {
         const errText = allErrors.join("；");
-        this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical");
+        this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", entries.map(([k]) => k).sort().join(","));
         throw new Error(errText);
       }
     });
@@ -1823,12 +1836,7 @@ export class WorkstationAutopilotEngine {
         detail: `今日 ${slotLabel}（${slot}）已连续失败 ${failures} 次并达到上限，当日不再自动重试，请排查异常后在总控台手动执行。`,
         sourcePhase: slot === "reconcile" ? "reconciling" : "dispatching",
       });
-      this.notifyHumanAlert(
-        "daily_slot_exhausted",
-        `无限天真 · ${slotLabel}当日已停跑`,
-        `${dateKey} ${slotLabel}连续失败 ${failures} 次，当日不再自动重试，请人工介入排查`,
-        "critical",
-      );
+      this.notifyHumanAlert("daily_slot_exhausted", `无限天真 · ${slotLabel}当日已停跑`, `${dateKey} ${slotLabel}连续失败 ${failures} 次，当日不再自动重试，请人工介入排查`, "critical", `${slot}:${dateKey}`);
       this.log("warn", `今日定时任务（${slot}）已连续失败 ${failures} 次，当日不再自动重试，请排查后手动执行`);
       this.emit();
     }
@@ -1847,12 +1855,7 @@ export class WorkstationAutopilotEngine {
         ? "当前是「辅助预填」档位，系统已预填但不会自动提交。请人工核对后提交，或在总控台切换为全自动补发。"
         : "当前是「确认后发」档位，系统不会自己提交。点「确认发出」后会逐位发完并回传运单。",
     });
-    this.notifyHumanAlert(
-      "dispatch_ready",
-      isAssist ? "无限天真 · 辅助预填已完成，等你确认" : "无限天真 · 发件已就绪，等你确认",
-      isAssist ? "已完成抖店在线寄件预填，请核对后提交或切换全自动发出" : "打开总控台点「确认发出」开始今天的发件",
-      "warn",
-    );
+    this.notifyHumanAlert("dispatch_ready", isAssist ? "无限天真 · 辅助预填已完成，等你确认" : "无限天真 · 发件已就绪，等你确认", isAssist ? "已完成抖店在线寄件预填，请核对后提交或切换全自动发出" : "打开总控台点「确认发出」开始今天的发件", "warn", `${slotLabel}:${dateKey}`);
     this.log("info", `${dateKey} ${slotLabel} 定时发件已就绪（${isAssist ? "辅助预填" : "确认后发"}档位，等待运营确认发出）`);
     this.emit();
   }
@@ -1878,12 +1881,7 @@ export class WorkstationAutopilotEngine {
       detail: `今日 ${kindLabel} 已连续失败 ${count} 次并达到上限，当日不再自动重试，请排查异常后在总控台手动发件。`,
       sourcePhase: "dispatching",
     });
-    this.notifyHumanAlert(
-      "daily_slot_exhausted",
-      `无限天真 · ${kindLabel}当日已停跑`,
-      `${dateKey} ${kindLabel}连续失败 ${count} 次，当日不再自动重试，请人工介入排查`,
-      "critical",
-    );
+    this.notifyHumanAlert("daily_slot_exhausted", `无限天真 · ${kindLabel}当日已停跑`, `${dateKey} ${kindLabel}连续失败 ${count} 次，当日不再自动重试，请人工介入排查`, "critical", `${kindLabel}:${dateKey}`);
     this.log("warn", `今日${kindLabel}已连续失败 ${count} 次，当日不再自动重试，请排查后手动执行`);
     this.emit();
   }
@@ -1940,12 +1938,7 @@ export class WorkstationAutopilotEngine {
                 detail: `今日运费账单对账有 ${casConflicts} 笔 CAS 冲突，未标记当日完成，系统将自动退避重试。`,
                 sourcePhase: "reconciling",
               });
-              this.notifyHumanAlert(
-                "reconcile_cas_conflict",
-                "无限天真 · 运费账单对账并发冲突",
-                `${dateKey} 运费账单对账存在 ${casConflicts} 笔 CAS 冲突，未标记当日完成，将自动退避重试`,
-                "warn",
-              );
+              this.notifyHumanAlert("reconcile_cas_conflict", "无限天真 · 运费账单对账并发冲突", `${dateKey} 运费账单对账存在 ${casConflicts} 笔 CAS 冲突，未标记当日完成，将自动退避重试`, "warn", dateKey);
               this.emit();
             }
             if (!this.riskPaused) this.recordDailySlotFailure(s.slot, dateKey, nowMs);
@@ -2438,7 +2431,7 @@ export class WorkstationAutopilotEngine {
         let scan = await this.executeHotFolderScanWithLock(token, { deferPostIngest: true });
         if (scan.errors.length > 0) {
           const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
-          this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical");
+          this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
           throw new Error(errText);
         }
         let totalCommittedOrders = scan.committedOrders;
@@ -2457,7 +2450,7 @@ export class WorkstationAutopilotEngine {
           });
           if (ordRes.status === "failed") {
             const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`;
-            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical");
+            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders");
             throw new Error(errText);
           }
           const validAfterResume = this.getValidPendingExportTaskId("aftersales");
@@ -2469,7 +2462,7 @@ export class WorkstationAutopilotEngine {
             : undefined;
           if (afterRes?.status === "failed") {
             const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`;
-            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical");
+            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales");
             throw new Error(errText);
           }
           const waitingQueuedOrders =
@@ -2499,7 +2492,7 @@ export class WorkstationAutopilotEngine {
             for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
             if (scan.errors.length > 0) {
               const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
-              this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical");
+              this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
               throw new Error(errText);
             }
           }
@@ -2567,7 +2560,7 @@ export class WorkstationAutopilotEngine {
             detail: guard.headline, externalOrderId: oid, evidenceCopy: [guard.headline, ...guard.bullets].join("\n"),
           });
         }
-        this.notifyHumanAlert("making_refund", "无限天真 · 制作中紧急退单", `检测到 ${res.highRiskMakingRefunds.length} 笔制作中退单（${res.highRiskMakingRefunds[0]}），已自动冻结待核实`, "critical");
+        this.notifyHumanAlert("making_refund", "无限天真 · 制作中紧急退单", `检测到 ${res.highRiskMakingRefunds.length} 笔制作中退单（${res.highRiskMakingRefunds[0]}），已自动冻结待核实`, "critical", [...res.highRiskMakingRefunds].sort().join(","));
       }
       if (res.overflowWarning?.overflow) {
         this.lastOverflowAt = this.nowFn();
@@ -2688,12 +2681,7 @@ export class WorkstationAutopilotEngine {
           detail: failLines || `共尝试 ${res.attempted} 笔自动改派重发，其中 ${res.failed} 笔失败，请核查原运单与重发状态。`,
           sourcePhase: "auto_reship",
         });
-        this.notifyHumanAlert(
-          "auto_reship_failed",
-          `无限天真 · 自动改派重发 ${res.failed} 笔失败`,
-          failLines || `共 ${res.failed} 笔自动改派重发失败，请尽快核查`,
-          "warn",
-        );
+        this.notifyHumanAlert("auto_reship_failed", `无限天真 · 自动改派重发 ${res.failed} 笔失败`, failLines || `共 ${res.failed} 笔自动改派重发失败，请尽快核查`, "warn", (res.details ?? []).filter((d) => d.outcome === "cancel_failed" || d.outcome === "rebook_failed").map((d) => d.packageId).sort().join(",") || "batch");
         this.emit();
       } else if (res.attempted > 0) {
         const before = this.exceptions.length;
@@ -2853,10 +2841,11 @@ export class WorkstationAutopilotEngine {
               detail: combinedDetail, externalOrderId: displayOid,
             });
             this.notifyHumanAlert(
-              pkgOutcome === "already_picked_up" ? `auto_cancel_picked_up_${item.packageId}` : `auto_cancel_failed_${item.packageId}`,
+              pkgOutcome === "already_picked_up" ? "auto_cancel_picked_up" : "auto_cancel_failed",
               pkgOutcome === "already_picked_up" ? `无限天真 · 退单 ${displayOid} 已被揽收需在途拦截` : `无限天真 · 退单 ${displayOid} 自动取消寄件失败`,
               combinedDetail || "请立即前往运营总控台与抖店核查处理",
               "critical",
+              item.packageId,
             );
           }
         } catch (itemErr) {
@@ -2871,12 +2860,7 @@ export class WorkstationAutopilotEngine {
           this.pruneCancelPickupCooldowns(n);
           this.cancelPickupCooldownUntil.set(item.packageId, n + 30 * 60_000);
           this.log("warn", `自动取消未揽收寄件单异常（包裹 ${item.packageId} · 单号 ${displayOid}）：${itemMsg}`);
-          this.notifyHumanAlert(
-            `auto_cancel_error_${item.packageId}`,
-            `无限天真 · 退单 ${displayOid} 自动撤件异常`,
-            `包裹 ${item.packageId} 自动撤件或回执写入异常（${itemMsg.slice(0, 120)}），请尽快在后台人工核实拦截`,
-            "critical",
-          );
+          this.notifyHumanAlert("auto_cancel_error", `无限天真 · 退单 ${displayOid} 自动撤件异常`, `包裹 ${item.packageId} 自动撤件或回执写入异常（${itemMsg.slice(0, 120)}），请尽快在后台人工核实拦截`, "critical", item.packageId);
           continue;
         }
       }
@@ -3015,7 +2999,7 @@ export class WorkstationAutopilotEngine {
         this.nextAutoStockCruiseAt = syncedAt + 10 * 60_000;
         const mismatchDetail = res.readbackMismatches.slice(0, 3).join("；");
         this.pushException({ kind: "stock_mismatch", severity: "warn", title: `库存自动校准存在 ${res.readbackMismatches.length} 项未对齐`, detail: mismatchDetail, fallbackXlsxAction: "stock" });
-        this.notifyHumanAlert("stock_mismatch", `无限天真 · 库存校准 ${res.readbackMismatches.length} 项未对齐`, mismatchDetail, "critical");
+        this.notifyHumanAlert("stock_mismatch", `无限天真 · 库存校准 ${res.readbackMismatches.length} 项未对齐`, mismatchDetail, "critical", [...res.readbackMismatches].sort().slice(0, 5).join(","));
         for (const d of res.details ?? []) {
           if (d.action === "updated" || d.action === "skipped_aligned") {
             const target = effectiveTargets.find((t) => t.skuCode === d.skuCode);
@@ -3093,7 +3077,7 @@ export class WorkstationAutopilotEngine {
             const abortedRes: DispatchWaveResult = { driver: this.config.channelDriver, dispatchedWeavers: 0, capturedWaybills: 0, blockedExceptions: badGroups.length, haltedEarly: true, details };
             this.lastDispatch = abortedRes;
             this.pushException({ kind: "dispatch_blocked", severity: "warn", title: `检测到 ${badGroups.length} 位织女地址未就绪，已中止本波发件`, detail: `已关闭「有人地址不对时先发其他人」，本波未发出任何包裹：${summary}` });
-            this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`, "warn");
+            this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次已中止", `检测到 ${badGroups.length} 位织女地址异常（${summary.slice(0, 80)}），已整波暂停等待处理`, "warn", badGroups.map((g) => g.weaverId || g.weaverNo).sort().join(","));
             this.log("warn", `已关闭自动跳过异常地址（autoSkipBadAddress=false），检测到 ${badGroups.length} 位织女地址异常，已中止整波发件：${summary}`);
             return abortedRes;
           }
@@ -3151,7 +3135,8 @@ export class WorkstationAutopilotEngine {
               evidenceCopy: `weaverId=${entry.weaverId}\nweaverNo=${entry.weaverNo}\norderIds=${oids.join(",")}`,
             });
           }
-          this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 发件 WAL 卡单阻断", err.message, "critical");
+          const walEntityKey = err.entries.map((e) => e.checkpointKey || `${e.weaverId}:${e.orderIds.join(",")}`).sort().join("|");
+          this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 发件 WAL 卡单阻断", err.message, "critical", walEntityKey);
         }
         throw err;
       }
@@ -3262,12 +3247,8 @@ export class WorkstationAutopilotEngine {
           });
         }
         const blockedSummary = blockedDetails.map((d) => `${d.weaverNo || d.weaverId}: ${d.reason ?? "受阻"}`).join("；");
-        this.notifyHumanAlert(
-          "dispatch_blocked",
-          "无限天真 · 发件波次有拦停项",
-          `成功 ${res.dispatchedWeavers} 人，拦截 ${Math.max(res.blockedExceptions, blockedDetails.length)} 人（${blockedSummary.slice(0, 80) || "请在总控台查看"}）`,
-          "warn",
-        );
+        const blockedEntityKey = blockedDetails.map((d) => `${d.weaverId || d.weaverNo}:${d.blockKind ?? "blocked"}`).sort().join(",") || `count:${res.blockedExceptions}`;
+        this.notifyHumanAlert("dispatch_blocked", "无限天真 · 发件波次有拦停项", `成功 ${res.dispatchedWeavers} 人，拦截 ${Math.max(res.blockedExceptions, blockedDetails.length)} 人（${blockedSummary.slice(0, 80) || "请在总控台查看"}）`, "warn", blockedEntityKey);
       }
       const awaitingIds = res.awaitingConfirmWeaverIds?.length
         ? res.awaitingConfirmWeaverIds
@@ -3287,12 +3268,7 @@ export class WorkstationAutopilotEngine {
             ...(hit?.weaverNo ? { weaverNo: hit.weaverNo } : {}),
           });
         }
-        this.notifyHumanAlert(
-          "awaiting_confirm",
-          "无限天真 · 撞单风险待确认发出",
-          `有 ${awaitingIds.length} 位织女的单子存在撞单风险，已完成 5 锁预检，请在总控台点「确认发出」后自动发件并回传运单`,
-          "warn",
-        );
+        this.notifyHumanAlert("awaiting_confirm", "无限天真 · 撞单风险待确认发出", `有 ${awaitingIds.length} 位织女的单子存在撞单风险，已完成 5 锁预检，请在总控台点「确认发出」后自动发件并回传运单`, "warn", [...awaitingIds].sort().join(","));
       }
       if (res.unresolvedWaybillOrderIds && res.unresolvedWaybillOrderIds.length > 0) {
         const unresolvedIds = [...res.unresolvedWaybillOrderIds];
@@ -3305,12 +3281,7 @@ export class WorkstationAutopilotEngine {
           orderIds: unresolvedIds,
           evidenceCopy: unresolvedIds.join("\n"),
         });
-        this.notifyHumanAlert(
-          "waybill_unresolved",
-          "无限天真 · 部分已发订单未回传运单",
-          `有 ${unresolvedIds.length} 笔已发订单（${unresolvedIds.slice(0, 3).join("、")}）未回传运单，请点击「现在对账」`,
-          "warn",
-        );
+        this.notifyHumanAlert("waybill_unresolved", "无限天真 · 部分已发订单未回传运单", `有 ${unresolvedIds.length} 笔已发订单（${unresolvedIds.slice(0, 3).join("、")}）未回传运单，请点击「现在对账」`, "warn", [...unresolvedIds].sort().slice(0, 5).join(","));
       }
       if (!opts?.dryRunReset && res.dispatchedWeavers > 0) {
         this.notifyHumanAlert(

@@ -254,6 +254,7 @@ test("WorkstationAlertNotifier: real loopback delivery for Feishu/WeCom/DingTalk
     });
     assert.equal(simLoopback.sent, true);
 
+    nowMs += 61_000;
     setResponseStatus(502);
     const errHttp = await directNotifier.send({
       webhookUrl: `${baseUrl}/hook-502`,
@@ -513,6 +514,7 @@ test("AutopilotEngine alerts: risk_captcha, risk_auth_expired, making_refund, 3x
         assert.equal(hits[before + 2]!.body.severity, "info");
         assert.match(String(hits[before + 2]!.body.message), /新实揽 4，签收 2，异常 0，回填运费 4/);
 
+        nowMs += 61_000;
         failReadonly = true;
         for (let i = 0; i < 3; i++) {
           await assert.rejects(() => engine.runReadonlySixPageSweep(), /ECONNREFUSED/);
