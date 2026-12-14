@@ -1008,18 +1008,21 @@ test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/inva
   });
   await assert.rejects(
     () =>
-      localTransport.executeAddressModalPrefill({
-        input: {
-          alias: "D1-ZJ26108-林姨",
-          contactPhone: "13800001111",
-          province: "浙江省",
-          city: "杭州市",
-          district: "西湖区",
-          detail: "文三路100号1栋101室",
-          smartFillLine: "D1-ZJ26108-林姨 13800001111 浙江省杭州市西湖区文三路100号1栋101室",
-        },
-        locators: { pageUrl: `${LIVE_DOUDIAN}/ffa/morder/logistics/address-list` } as never,
-      }),
+      withTestBrowserLock((lockToken) =>
+        localTransport.executeAddressModalPrefill({
+          input: {
+            alias: "D1-ZJ26108-林姨",
+            contactPhone: "13800001111",
+            province: "浙江省",
+            city: "杭州市",
+            district: "西湖区",
+            detail: "文三路100号1栋101室",
+            smartFillLine: "D1-ZJ26108-林姨 13800001111 浙江省杭州市西湖区文三路100号1栋101室",
+          },
+          locators: { pageUrl: `${LIVE_DOUDIAN}/ffa/morder/logistics/address-list` } as never,
+          lockToken,
+        }),
+      ),
     /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB.*address_sync/,
   );
 
@@ -1029,18 +1032,21 @@ test("[M7-05] resolveEffectiveWriteStage fails closed to local on non-HTTPS/inva
   });
   await assert.rejects(
     () =>
-      stagingTransport.executeAddressModalPrefill({
-        input: {
-          alias: "D1-ZJ26108-林姨",
-          contactPhone: "13800001111",
-          province: "浙江省",
-          city: "杭州市",
-          district: "西湖区",
-          detail: "文三路100号1栋101室",
-          smartFillLine: "D1-ZJ26108-林姨 13800001111 浙江省杭州市西湖区文三路100号1栋101室",
-        },
-        locators: { pageUrl: `${LIVE_DOUDIAN}/ffa/morder/logistics/address-list` } as never,
-      }),
+      withTestBrowserLock((lockToken) =>
+        stagingTransport.executeAddressModalPrefill({
+          input: {
+            alias: "D1-ZJ26108-林姨",
+            contactPhone: "13800001111",
+            province: "浙江省",
+            city: "杭州市",
+            district: "西湖区",
+            detail: "文三路100号1栋101室",
+            smartFillLine: "D1-ZJ26108-林姨 13800001111 浙江省杭州市西湖区文三路100号1栋101室",
+          },
+          locators: { pageUrl: `${LIVE_DOUDIAN}/ffa/morder/logistics/address-list` } as never,
+          lockToken,
+        }),
+      ),
     /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB.*ZJ26108/,
   );
 });

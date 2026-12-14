@@ -200,8 +200,9 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
     // 1. Initial CAPTCHA_REQUIRED
     await assert.rejects(
       () =>
-        runProductCloneWriter(spec, {
+        withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
           locators,
+          lockToken,
           fallbackOutputDir: dir,
           transport: makeTransport({
             async executeCloneListing() {
@@ -215,15 +216,16 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
               };
             },
           }),
-        }),
+        })),
       /CAPTCHA_REQUIRED/,
     );
 
     // 2. Initial raw risk error without CAPTCHA_REQUIRED prefix -> normalized with CAPTCHA_REQUIRED:
     await assert.rejects(
       () =>
-        runProductCloneWriter(spec, {
+        withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
           locators,
+          lockToken,
           fallbackOutputDir: dir,
           transport: makeTransport({
             async executeCloneListing() {
@@ -237,15 +239,16 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
               };
             },
           }),
-        }),
+        })),
       /^Error: CAPTCHA_REQUIRED: biz_code_400012 verify_center$|^CAPTCHA_REQUIRED: biz_code_400012 verify_center$/,
     );
 
     // 3. Initial raw auth risk error -> normalized with AUTH_EXPIRED:
     await assert.rejects(
       () =>
-        runProductCloneWriter(spec, {
+        withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
           locators,
+          lockToken,
           fallbackOutputDir: dir,
           transport: makeTransport({
             async executeCloneListing() {
@@ -259,7 +262,7 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
               };
             },
           }),
-        }),
+        })),
       /AUTH_EXPIRED: auth_login_page redirected/,
     );
 
@@ -274,8 +277,9 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
     try {
       await assert.rejects(
         () =>
-          runProductCloneWriter(spec, {
+          withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
             locators,
+            lockToken,
             healerUrl: `http://127.0.0.1:${healerPort}/heal`,
             fallbackOutputDir: dir,
             transport: makeTransport({
@@ -311,7 +315,7 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
                 };
               },
             }),
-          }),
+          })),
         /AUTH_EXPIRED: 登录已失效/,
       );
     } finally {
@@ -319,8 +323,9 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
     }
 
     // 5. Non-risk selector/readback failure still falls back to XlsxFallback
-    const fb = await runProductCloneWriter(spec, {
+    const fb = await withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
       locators,
+      lockToken,
       fallbackOutputDir: dir,
       transport: makeTransport({
         async executeCloneListing() {
@@ -334,7 +339,7 @@ void test("RC1-e: 建品遇到 CAPTCHA/AUTH 风控错误（含自愈重试后）
           };
         },
       }),
-    });
+    }));
     assert.equal(fb.ok, false);
     assert.equal(fb.mode, "XlsxFallback");
     assert.ok(fb.fallbackXlsxFilePath && fs.existsSync(fb.fallbackXlsxFilePath));

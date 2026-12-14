@@ -610,13 +610,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return mergeDoudianProductResponses(matched);
   }
 
-  async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
-    const res = await runProductCloneWriter(spec, {
-      transport: this.opts.transport, locators: this.getLocators(),
-      healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath,
+  async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult> {
+    return this.withBrowserLock("creating_product", opts?.lockToken, async (lockToken) => {
+      const res = await runProductCloneWriter(spec, { transport: this.opts.transport, locators: this.getLocators(), lockToken, healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath });
+      if (res.productId && spec.skuCode) await this.rememberSkuProductIds({ [spec.skuCode]: res.productId });
+      return res;
     });
-    if (res.productId && spec.skuCode) await this.rememberSkuProductIds({ [spec.skuCode]: res.productId });
-    return res;
   }
 
   async syncProductSafeStocks(targets: StockSyncTarget[], opts?: { lockToken?: BrowserLockToken }): Promise<StockSyncResult> {
@@ -1559,24 +1558,24 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     };
   }
 
-  async prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> {
-    const cap = await this.captureEndpoint("addressList", "地址库");
-    if (cap.truncated) throw new Error(`地址库分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
-    assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库", "地址", "按 Fail-Closed 中止地址同步");
-    const addressBook = mergeDoudianAddressBookResponses(cap.responses);
-    let enriched = action;
-    if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
-      const shopId = this.getCurrentShopId();
-      const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
-        ...(action.weaverId ? { userId: action.weaverId } : {}),
-        ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
-        ...(shopId ? { doudianShopId: shopId } : {}),
-        ...(action.allowDirtyAddressReplace ? { allowDirtyAddressReplace: true } : {}),
-      });
-      const failClosedNull = pre?.userExists === false || (pre?.canDelete === false && (!Array.isArray(pre?.inFlightPackageIds) || pre.inFlightPackageIds.length === 0));
-      enriched = { ...action, inFlightPackageCount: failClosedNull ? null : (Array.isArray(pre?.inFlightPackageIds) ? pre.inFlightPackageIds.length : null) };
-    }
-    return runWeaverAddressSyncWriter(enriched, { transport: this.opts.transport, locators: this.getLocators(), addressBook });
+  async prepareWeaverAddressSync(action: WeaverAddressSyncAction, opts?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult> {
+    return this.withBrowserLock("address_sync", opts?.lockToken, async (lockToken) => {
+      const cap = await this.captureEndpoint("addressList", "地址库");
+      if (cap.truncated) throw new Error(`地址库分页采集不完整（truncated，已读 ${cap.pagesCaptured ?? 0} 页），按 Fail-Closed 中止`);
+      assertMatchedJson(cap, "/shopuser/tshopuser/getAfterSaleList", "地址库", "地址", "按 Fail-Closed 中止地址同步");
+      const addressBook = mergeDoudianAddressBookResponses(cap.responses);
+      let enriched = action;
+      if (action.kind === "verify_delete_3locks" && action.inFlightPackageCount === undefined && (action.weaverId || action.weaverNo) && this.opts.cloud) {
+        const shopId = this.getCurrentShopId();
+        const pre = await this.opts.cloud.invoke<{ userExists?: boolean; canDelete?: boolean; inFlightPackageIds?: string[] }>("admin.checkWeaverAddressDeletePreflight", {
+          ...(action.weaverId ? { userId: action.weaverId } : {}), ...(!action.weaverId && action.weaverNo ? { weaverNo: action.weaverNo } : {}),
+          ...(shopId ? { doudianShopId: shopId } : {}), ...(action.allowDirtyAddressReplace ? { allowDirtyAddressReplace: true } : {}),
+        });
+        const failClosedNull = pre?.userExists === false || (pre?.canDelete === false && (!Array.isArray(pre?.inFlightPackageIds) || pre.inFlightPackageIds.length === 0));
+        enriched = { ...action, inFlightPackageCount: failClosedNull ? null : (Array.isArray(pre?.inFlightPackageIds) ? pre.inFlightPackageIds.length : null) };
+      }
+      return runWeaverAddressSyncWriter(enriched, { transport: this.opts.transport, locators: this.getLocators(), addressBook, lockToken });
+    });
   }
 
   async probeSessionAndAddressBook(): Promise<{ authRedirected: boolean; captchaDetected: boolean; finalUrl: string; addressBook: ParsedDoudianAddressBook }> {

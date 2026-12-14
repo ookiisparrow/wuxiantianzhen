@@ -279,11 +279,14 @@ test("[A-F3] staging allowlist validates spec.skuCode plus all spec.skus[i].skuC
     });
     await assert.rejects(
       () =>
-        transport.executeCloneListing({
-          cloneUrl: "https://fxg.jinritemai.com/ffa/g/create",
-          spec: mixedSpec,
-          locators: loadEffectiveLocators().writers.productClone,
-        }),
+        withTestBrowserLock((lockToken) =>
+          transport.executeCloneListing({
+            cloneUrl: "https://fxg.jinritemai.com/ffa/g/create",
+            spec: mixedSpec,
+            locators: loadEffectiveLocators().writers.productClone,
+            lockToken,
+          }),
+        ),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB.*TZ-SASA-01/,
     );
     assert.equal(fs.existsSync(spawnLog), false);

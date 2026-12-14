@@ -134,11 +134,14 @@ void test("RC1-e: 建品遇到 CAPTCHA_REQUIRED 错误时应上抛风控信号�
 
     await assert.rejects(
       () =>
-        runProductCloneWriter(makeDraftSpec("TZ-RC1E-01"), {
-          transport,
-          locators,
-          fallbackOutputDir: dir,
-        }),
+        withTestBrowserLock((lockToken) =>
+          runProductCloneWriter(makeDraftSpec("TZ-RC1E-01"), {
+            transport,
+            locators,
+            lockToken,
+            fallbackOutputDir: dir,
+          }),
+        ),
       /CAPTCHA_REQUIRED/,
       "建品触发验证码时必须上抛风控信号触发熔断，不得静默吞错转为 XlsxFallback",
     );

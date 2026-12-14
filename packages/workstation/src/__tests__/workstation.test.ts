@@ -16,7 +16,7 @@ import {
 } from "../index.ts";
 import {
   makeCapture, makeCaptureByRoute, makeDispatchGroup, makeDraftSpec, makeGoodSnap, makeMockCloud, makeOrderJson,
-  makeParcelJson, makeSeededCloud, makeSubmitRes, makeTransport, withTempDir, withWorkstationServer,
+  makeParcelJson, makeSeededCloud, makeSubmitRes, makeTransport, withTempDir, withTestBrowserLock, withWorkstationServer,
 } from "./_helpers.ts";
 
 test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes and critical invariants", () => {
@@ -809,13 +809,14 @@ if (m) fs.writeFileSync(m[1], JSON.stringify({ ok: true, readyForSmsInput: true 
       { mode: 0o755 },
     );
     const transport = createEgoCliTransport({ egoBinPath: fakeBin, persistentSession: false, doudianOrigin: "http://127.0.0.1:3905" });
-    await transport.executeAddressModalPrefill({
+    await withTestBrowserLock((lockToken) => transport.executeAddressModalPrefill({
       input: {
         alias: "D1-ZJ26299-预填演练", contactPhone: "13822001999", province: "浙江省", city: "嘉兴市", district: "南湖区",
         detail: "凌公塘路 299 号 3 单元", smartFillLine: "D1-ZJ26299-预填演练 13822001999 浙江省嘉兴市南湖区凌公塘路 299 号 3 单元",
       },
       locators: loadEffectiveLocators().writers.addressModal,
-    });
+      lockToken,
+    }));
     const script = fs.readFileSync(capturePath, "utf8");
     const m = /const res = await page\.evaluate\(async \(\{ inp, loc \}\) => \{([\s\S]*?)\n\}, \{ inp: INPUT, loc: LOC \}\);/.exec(script);
     assert.ok(m?.[1], "expected page.evaluate body in executeAddressModalPrefill script");

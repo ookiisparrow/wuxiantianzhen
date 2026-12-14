@@ -359,7 +359,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
-      () => transport.executeCloneListing({ cloneUrl: "https://fxg.jinritemai.com/ffa/g/create", spec: makeDraftSpec("TZ-SASA-01"), locators: {} as never }),
+      () => withTestBrowserLock((lockToken) => transport.executeCloneListing({ cloneUrl: "https://fxg.jinritemai.com/ffa/g/create", spec: makeDraftSpec("TZ-SASA-01"), locators: {} as never, lockToken })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(

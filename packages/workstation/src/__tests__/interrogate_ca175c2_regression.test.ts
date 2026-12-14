@@ -10,7 +10,7 @@ import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { assertLiveDoudianWriteAllowed, DEFAULT_OUTBOUND_RATE_BUDGET, DoudianOutboundLimiter, isLoopbackHttpUrl, OUTBOUND_RATE_WINDOW_GUARD_MS, redactSensitiveText, RiskForensicsStore, sanitizeDoudianUrlPath } from "../ego/riskForensics.ts";
 import { buildInPageRiskFetchSnippet } from "../ego/riskGuard.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
-import { createFakeEgoBin, makeDeltaProbe, makeDraftSpec, makeMockAdapter, makeTransport, withTempDir, withWorkstationServer } from "./_helpers.ts";
+import { createFakeEgoBin, makeDeltaProbe, makeDraftSpec, makeMockAdapter, makeTransport, withTempDir, withTestBrowserLock, withWorkstationServer } from "./_helpers.ts";
 
 interface WireHit { ts: number; method: string; path: string; }
 
@@ -256,10 +256,11 @@ if (m) {
       await Promise.all([
         queuedTransport.runDeltaProbe!(),
         queuedTransport.probeOnlinePostDom!({ locators: { pageUrl: "http://127.0.0.1:3905/ffa/morder/logistics/online-post" } as never }),
-        queuedTransport.executeAddressModalPrefill({
+        withTestBrowserLock((lockToken) => queuedTransport.executeAddressModalPrefill({
           input: { alias: "D1-W01", contactPhone: "13800000000", province: "浙江省", city: "嘉兴市", district: "南湖区", detail: "测试地址", smartFillLine: "D1-W01 13800000000 浙江省嘉兴市南湖区测试地址", dryRunCloseModal: true },
           locators: { pageUrl: "http://127.0.0.1:3905/ffa/morder/logistics/address" } as never,
-        }),
+          lockToken,
+        })),
         queuedTransport.runDeltaProbe!(),
       ]);
       const starts = fs.readFileSync(spawnLog, "utf8").trim().split("\n").map(Number);

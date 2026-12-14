@@ -3,6 +3,7 @@ import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import { evaluateStockSyncNeed } from "../domainHelpers.ts";
 import { toStockWriteOutcome } from "../ego/bookingOutcome.ts";
+import { rethrowIfDoudianRiskError } from "../rules/doudianRiskRules.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 import type { ParsedDoudianProduct } from "../jsonParsers.ts";
 
@@ -83,8 +84,7 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
       skuCode: target.skuCode, ...(productId ? { productId } : {}), targetStock: target.targetStock,
       locators: opts.locators.writers.stockDrawer, lockToken: opts.lockToken,
     });
-    if (res.error && /AUTH_EXPIRED|登录已失效|登录失效/i.test(res.error)) throw new Error(/AUTH_EXPIRED/i.test(res.error) ? res.error : `AUTH_EXPIRED: ${res.error}`);
-    if (res.error && /CAPTCHA_REQUIRED|滑块|安全验证|verify_center/i.test(res.error)) throw new Error(/CAPTCHA_REQUIRED/i.test(res.error) ? res.error : `CAPTCHA_REQUIRED: ${res.error}`);
+    rethrowIfDoudianRiskError(res.error);
 
     const writeOutcome = toStockWriteOutcome(res, target.targetStock);
     if (writeOutcome.status === "ok" && writeOutcome.value.readbackStock === target.targetStock) {

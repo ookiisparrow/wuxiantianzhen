@@ -19,6 +19,7 @@ import type {
 } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../../packages/workstation/src/ariaHealer.ts";
 import { WorkstationAutopilotEngine } from "../../packages/workstation/src/autopilotEngine.ts";
+import { BrowserSession } from "../../packages/workstation/src/browserSession.ts";
 import { SalesChannelAdapter } from "../../packages/workstation/src/channelRouter.ts";
 import { DoudianEgoCdpDriver } from "../../packages/workstation/src/drivers/egoCdpDriver.ts";
 import {
@@ -490,8 +491,10 @@ async function main(): Promise<void> {
         const prefillApiRes = await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "prefill_new", weaverId: w1.userId, weaverNo: "ZJ26299", ...prefill, smartFillLine });
         assert.equal(prefillApiRes.json.data?.readyForSmsInput, true, `D4.prefillApi: ${JSON.stringify(prefillApiRes)}`);
 
-        const dryPrefill = await createEgoCliTransport({ spaceName: EGO_SPACE_NAME, doudianOrigin: s.twin.origin, persistentSession: true })
-          .executeAddressModalPrefill({ input: { ...prefill, smartFillLine, dryRunCloseModal: true }, locators: loadEffectiveLocators().writers.addressModal });
+        const dryPrefill = await new BrowserSession().runExclusive("sim_d4_dry_prefill", (lockToken) =>
+          createEgoCliTransport({ spaceName: EGO_SPACE_NAME, doudianOrigin: s.twin.origin, persistentSession: true })
+            .executeAddressModalPrefill({ input: { ...prefill, smartFillLine, dryRunCloseModal: true }, locators: loadEffectiveLocators().writers.addressModal, lockToken }),
+        );
         assert(dryPrefill.ok && dryPrefill.readback?.alias === prefill.alias && dryPrefill.readback.contactPhone === prefill.contactPhone && dryPrefill.readback.detail === prefill.detail && dryPrefill.readback.aftersaleRemark === "", `D4.dryPrefill: ${JSON.stringify(dryPrefill)}`);
 
         const del3Res = await s.wsApi<WeaverAddressSyncResult>("POST", "/api/workstation/address-sync", { kind: "verify_delete_3locks", weaverId: w1.userId, weaverNo: w1.weaverNo });

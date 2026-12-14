@@ -5,24 +5,13 @@ import {
   type DoudianListingResult,
 } from "@wxtz/shared";
 import { attemptAriaSelectorHeal, loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
+import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
+import { rethrowIfDoudianRiskError } from "../rules/doudianRiskRules.ts";
 import { DEFAULT_XLSX_FALLBACK_DIR, generateProductImportXlsx, writeFallbackXlsxToDisk } from "../xlsxFallback.ts";
 
-const AUTH_RISK_ERROR_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|http_401|登录已失效|登录失效|登录已过期/i;
-const CAPTCHA_RISK_ERROR_RE = /CAPTCHA_REQUIRED|安全验证|验证码|滑块|CAPTCHA|verify_center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\bbiz_code_400012\b|http_429|http_403/i;
-
-function rethrowCloneRiskError(error?: string): void {
-  if (!error) return;
-  if (AUTH_RISK_ERROR_RE.test(error)) {
-    throw new Error(/AUTH_EXPIRED/i.test(error) ? error : `AUTH_EXPIRED: ${error}`);
-  }
-  if (CAPTCHA_RISK_ERROR_RE.test(error)) {
-    throw new Error(/CAPTCHA_REQUIRED/i.test(error) ? error : `CAPTCHA_REQUIRED: ${error}`);
-  }
-}
-
 export interface ProductCloneWriterOptions {
-  transport: EgoBrowserTransport; locators: DoudianLocatorsConfig;
+  transport: EgoBrowserTransport; locators: DoudianLocatorsConfig; lockToken: BrowserLockToken;
   healerUrl?: string; healerApiKey?: string; overridePath?: string; screenshotPath?: string; fallbackOutputDir?: string;
 }
 
@@ -30,6 +19,7 @@ export async function runProductCloneWriter(
   spec: DoudianListingDraftSpec,
   opts: ProductCloneWriterOptions,
 ): Promise<DoudianListingResult & { fallbackXlsxFilePath?: string }> {
+  assertBrowserLockToken(opts.lockToken, "runProductCloneWriter");
   const precheck = validateDoudianListingDraft(spec);
   if (!precheck.valid) throw new Error(`建品前置校验拦截：${precheck.errors.join("；")}`);
 
@@ -44,9 +34,9 @@ export async function runProductCloneWriter(
   };
 
   let execRes = await opts.transport.executeCloneListing({
-    cloneUrl, spec, locators: opts.locators.writers.productClone, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
+    cloneUrl, spec, locators: opts.locators.writers.productClone, lockToken: opts.lockToken, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
   });
-  rethrowCloneRiskError(execRes.error);
+  rethrowIfDoudianRiskError(execRes.error);
   let check = evalReadback(execRes);
 
   if (!check.allOk && execRes.ariaSnapshot && opts.healerUrl) {
@@ -57,7 +47,7 @@ export async function runProductCloneWriter(
       ariaSnapshot: execRes.ariaSnapshot,
       verifyCandidate: async (candidateSelector) => {
         try {
-          return Boolean((await opts.transport.executeCloneListing({ cloneUrl, spec, locators: opts.locators.writers.productClone, verifySelectorOnly: { fieldKey: targetFieldKey, candidateSelector } })).ok);
+          return Boolean((await opts.transport.executeCloneListing({ cloneUrl, spec, locators: opts.locators.writers.productClone, lockToken: opts.lockToken, verifySelectorOnly: { fieldKey: targetFieldKey, candidateSelector } })).ok);
         } catch { return false; }
       },
     });
@@ -66,9 +56,9 @@ export async function runProductCloneWriter(
         ? loadEffectiveLocators(opts.overridePath).writers.productClone
         : { ...opts.locators.writers.productClone, [targetFieldKey]: healed.selector };
       execRes = await opts.transport.executeCloneListing({
-        cloneUrl, spec, locators: nextLoc, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
+        cloneUrl, spec, locators: nextLoc, lockToken: opts.lockToken, ...(opts.screenshotPath ? { screenshotPath: opts.screenshotPath } : {}),
       });
-      rethrowCloneRiskError(execRes.error);
+      rethrowIfDoudianRiskError(execRes.error);
       check = evalReadback(execRes);
     }
   }

@@ -76,10 +76,15 @@ export class SalesChannelAdapter implements SalesChannelPort {
   }
   private current(): SalesChannelPort { return this.activeKind === "doudian_openapi" && this.openApiDriver ? this.openApiDriver : this.egoDriver; }
 
-  async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult & { fallbackXlsxFilePath?: string }> {
+  async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult & { fallbackXlsxFilePath?: string }> {
     const precheck = validateDoudianListingDraft(spec);
     if (!precheck.valid) throw new Error(`建品前置校验拦截：${precheck.errors.join("；")}`);
-    try { return await this.current().createProductFromTemplate(spec); }
+    try {
+      const cur = this.current() as SalesChannelPort & {
+        createProductFromTemplate(s: DoudianListingDraftSpec, o?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult>;
+      };
+      return await cur.createProductFromTemplate(spec, opts);
+    }
     catch (err) {
       if (shouldRethrowWithoutXlsxFallback(err)) throw err;
       const fallback = generateProductImportXlsx([spec]);
@@ -116,5 +121,10 @@ export class SalesChannelAdapter implements SalesChannelPort {
   pullOrdersAndAftersales(): Promise<OrdersPullResult> { return this.current().pullOrdersAndAftersales(); }
   executeDispatchWave(opts?: DispatchWaveOptions): Promise<DispatchWaveResult> { return this.current().executeDispatchWave(opts); }
   reconcileParcelsAndBills(): Promise<ParcelsReconcileResult> { return this.current().reconcileParcelsAndBills(); }
-  prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult> { return this.current().prepareWeaverAddressSync(action); }
+  prepareWeaverAddressSync(action: WeaverAddressSyncAction, opts?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult> {
+    const cur = this.current() as SalesChannelPort & {
+      prepareWeaverAddressSync(a: WeaverAddressSyncAction, o?: { lockToken?: BrowserLockToken }): Promise<WeaverAddressSyncResult>;
+    };
+    return cur.prepareWeaverAddressSync(action, opts);
+  }
 }

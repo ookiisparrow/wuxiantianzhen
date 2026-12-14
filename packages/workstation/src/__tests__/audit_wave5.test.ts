@@ -354,14 +354,14 @@ test("F-01: Multi-SKU clone listing rejects missing -CUST SKU in readback and st
 
   await withTempDir("wxtz-f01-", async (tmpDir) => {
     const spec = makeDraftSpec("TZ-MOMO-01", { skus: [{ specLabel: "常规款", skuCode: "TZ-MOMO-01", priceFen: 5800, initialSafeStock: 6 }, { specLabel: "定制款", skuCode: "TZ-MOMO-01-CUST", priceFen: 6800, initialSafeStock: 4 }] });
-    const failRes = await runProductCloneWriter(spec, {
-      locators: loadEffectiveLocators(), fallbackOutputDir: tmpDir,
+    const failRes = await withTestBrowserLock((lockToken) => runProductCloneWriter(spec, {
+      locators: loadEffectiveLocators(), fallbackOutputDir: tmpDir, lockToken,
       transport: makeTransport({ async executeCloneListing({ spec: s }) { return { ok: true, mode: "SaveDraft", readback: { title: s.title, skuCodes: ["TZ-MOMO-01"], pricesFen: [5800], stocks: [6] }, checkPassed: true, checkMessages: [] }; } }),
-    });
+    }));
     assert.equal(failRes.ok, false); assert.equal(failRes.mode, "XlsxFallback");
     assert.ok(failRes.fallbackXlsxFilePath && fs.existsSync(failRes.fallbackXlsxFilePath));
 
-    const okRes = await runProductCloneWriter(spec, { locators: loadEffectiveLocators(), fallbackOutputDir: tmpDir, transport: makeTransport() });
+    const okRes = await withTestBrowserLock((lockToken) => runProductCloneWriter(spec, { locators: loadEffectiveLocators(), fallbackOutputDir: tmpDir, lockToken, transport: makeTransport() }));
     assert.equal(okRes.ok, true);
   });
 });
@@ -594,10 +594,10 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
   const healerPort = (healerServer.address() as net.AddressInfo).port;
   let misaligned: Awaited<ReturnType<typeof runProductCloneWriter>>;
   try {
-    misaligned = await runProductCloneWriter(
+    misaligned = await withTestBrowserLock((lockToken) => runProductCloneWriter(
       makeDraftSpec("W3-SKU-01", { title: "手工钩织波浪花束毛线包挂件测试款", skus: [{ specLabel: "常规", skuCode: "W3-SKU-01", priceFen: 5800, initialSafeStock: 6 }, { specLabel: "定制", skuCode: "W3-SKU-02", priceFen: 6800, initialSafeStock: 6 }] }),
       {
-        locators: loadEffectiveLocators(), healerUrl: `http://127.0.0.1:${healerPort}/heal`, fallbackOutputDir: os.tmpdir(),
+        locators: loadEffectiveLocators(), healerUrl: `http://127.0.0.1:${healerPort}/heal`, fallbackOutputDir: os.tmpdir(), lockToken,
         transport: makeTransport({
           async executeCloneListing(params) {
             if (params.verifySelectorOnly) { verifiedProbeCalled = params.verifySelectorOnly.candidateSelector === "#real-title"; return { ok: verifiedProbeCalled, mode: "ReadyForHumanPublish", readback: { title: "", skuCodes: [], pricesFen: [], stocks: [] }, checkPassed: verifiedProbeCalled, checkMessages: [] }; }
@@ -605,7 +605,7 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
           },
         }),
       },
-    );
+    ));
   } finally { await new Promise<void>((r) => healerServer.close(() => r())); }
   assert.equal(misaligned.ok, false); assert.equal(misaligned.mode, "XlsxFallback"); assert.equal(verifiedProbeCalled, true);
   if (misaligned.fallbackXlsxFilePath && fs.existsSync(misaligned.fallbackXlsxFilePath)) fs.unlinkSync(misaligned.fallbackXlsxFilePath);

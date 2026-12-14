@@ -287,7 +287,7 @@ export interface EgoBrowserTransport {
   triggerExportReport?(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string }): Promise<DoudianExportTriggerResult>;
   executeCloneListing(params: {
     cloneUrl: string; spec: DoudianListingDraftSpec; locators: DoudianLocatorsConfig["writers"]["productClone"];
-    screenshotPath?: string; verifySelectorOnly?: { fieldKey: string; candidateSelector: string };
+    screenshotPath?: string; verifySelectorOnly?: { fieldKey: string; candidateSelector: string }; lockToken: BrowserLockToken;
   }): Promise<CloneListingExecutionResult>;
   executeStockDrawerUpdate(params: {
     skuCode: string; productId?: string; targetStock: number; locators: DoudianLocatorsConfig["writers"]["stockDrawer"];
@@ -300,7 +300,7 @@ export interface EgoBrowserTransport {
     lockToken: BrowserLockToken;
   }): Promise<DispatchGroupExecutionResult>;
   executeAddressModalPrefill(params: {
-    input: AddressPrefillExecutionInput; locators: DoudianLocatorsConfig["writers"]["addressModal"];
+    input: AddressPrefillExecutionInput; locators: DoudianLocatorsConfig["writers"]["addressModal"]; lockToken: BrowserLockToken;
   }): Promise<AddressPrefillExecutionResult>;
   probeOnlinePostDom?(params: { locators: DoudianLocatorsConfig["writers"]["onlinePost"] }): Promise<OnlinePostDomProbeResult>;
   recoverBrowserNetwork?(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
@@ -1655,8 +1655,8 @@ return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind,
       return finalizeExportTriggerResult(raw, reportKind, saveDir);
     },
 
-    async executeCloneListing({ cloneUrl, spec, locators, screenshotPath, verifySelectorOnly }) {
-      const cloneSkus = [...new Set([spec?.skuCode, ...(spec?.skus ?? []).map((s) => s?.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
+    async executeCloneListing({ cloneUrl, spec, locators, screenshotPath, verifySelectorOnly, lockToken }) {
+      assertBrowserLockToken(lockToken, "executeCloneListing"); const cloneSkus = [...new Set([spec?.skuCode, ...(spec?.skus ?? []).map((s) => s?.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
       checkWriteAllowed("product_clone", cloneSkus.length > 0 ? { skuCodes: cloneSkus } : undefined);
       return runEgoPage<CloneListingExecutionResult>({
         timeoutMs: 110_000, ratePath: "/product/tproduct/create", forensicsSource: "executeCloneListing",
@@ -3119,10 +3119,9 @@ return {
       };
     },
 
-    async executeAddressModalPrefill({ input, locators }) {
-      const alias = String(input.alias ?? "").trim();
-      const shortCode = extractWeaverShortCode(alias);
-      const weaverToken = shortCode || alias;
+    async executeAddressModalPrefill({ input, locators, lockToken }) {
+      assertBrowserLockToken(lockToken, "executeAddressModalPrefill");
+      const alias = String(input.alias ?? "").trim(), weaverToken = extractWeaverShortCode(alias) || alias;
       checkWriteAllowed("address_sync", weaverToken ? { weaverNos: [weaverToken] } : undefined);
       return runEgoPage<AddressPrefillExecutionResult>({
         timeoutMs: 75_000, ratePath: locators.pageUrl || "/ffa/morder/logistics/address", forensicsSource: "executeAddressModalPrefill",

@@ -19,11 +19,9 @@ import { toDispatchExecutionOutcome } from "../ego/bookingOutcome.ts";
 import { AbortedBeforeSubmitError, type EgoBrowserTransport } from "../egoDriver.ts";
 import { errMsg } from "../fsUtils.ts";
 import { outcomeFromPostSubmitError } from "../outcome.ts";
+import { formatDoudianRiskError } from "../rules/doudianRiskRules.ts";
 
 export { isUrgentDispatchGroup };
-
-const AUTH_SIGNAL_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|http_401|登录已失效|登录失效|登录已过期|重新扫码登录/i;
-const CAPTCHA_SIGNAL_RE = /CAPTCHA_REQUIRED|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|滑块|安全验证|人机验证|请完成验证|bdturing|verify_center|\bbiz_code_400012\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;
 
 function detectDispatchRiskError(
   execError?: string,
@@ -33,13 +31,11 @@ function detectDispatchRiskError(
   execFlags?: { authRedirected?: boolean; captchaDetected?: boolean },
 ): string | null {
   for (const raw of [execError, doubleSnapshotFailReason, ...(firstAlerts ?? []), ...(secondAlerts ?? [])]) {
-    const text = String(raw ?? "").trim();
-    if (!text) continue;
-    if (AUTH_SIGNAL_RE.test(text)) return /AUTH_EXPIRED/i.test(text) ? text : `AUTH_EXPIRED: ${text}`;
-    if (CAPTCHA_SIGNAL_RE.test(text)) return /CAPTCHA_REQUIRED/i.test(text) ? text : `CAPTCHA_REQUIRED: ${text}`;
+    const riskErr = formatDoudianRiskError(raw);
+    if (riskErr) return riskErr;
   }
-  if (execFlags?.authRedirected) return execError && /AUTH_EXPIRED/i.test(execError) ? execError : `AUTH_EXPIRED: ${execError || "抖店登录已失效"}`;
-  if (execFlags?.captchaDetected) return execError && /CAPTCHA_REQUIRED/i.test(execError) ? execError : `CAPTCHA_REQUIRED: ${execError || "触发抖店安全验证"}`;
+  if (execFlags?.authRedirected) return formatDoudianRiskError(execError) ?? `AUTH_EXPIRED: ${execError || "抖店登录已失效"}`;
+  if (execFlags?.captchaDetected) return formatDoudianRiskError(execError) ?? `CAPTCHA_REQUIRED: ${execError || "触发抖店安全验证"}`;
   return null;
 }
 

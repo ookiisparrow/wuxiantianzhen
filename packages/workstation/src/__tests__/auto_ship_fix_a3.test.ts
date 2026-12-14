@@ -23,6 +23,7 @@ import {
   makeTransport,
   withEngine,
   withTempDir,
+  withTestBrowserLock,
   withWorkstationServer,
 } from "./_helpers.ts";
 
@@ -928,7 +929,7 @@ test("[A3-12] P1-10 tickDailySchedule refreshes cloudSettings after 5m and addre
     },
   };
 
-  const dupByNo = await runWeaverAddressSyncWriter(
+  const dupByNo = await withTestBrowserLock((lockToken) => runWeaverAddressSyncWriter(
     {
       kind: "prefill_new",
       weaverId: "usr_w1",
@@ -940,12 +941,12 @@ test("[A3-12] P1-10 tickDailySchedule refreshes cloudSettings after 5m and addre
       district: "西湖区",
       detail: "文三路200号",
     },
-    baseOpts,
-  );
+    { ...baseOpts, lockToken },
+  ));
   assert.equal(dupByNo.readyForSmsInput, false);
   assert.equal(dupByNo.blockReason, "抖店已存在同短码旧地址，请先删旧址再新建");
 
-  const dupByAliasOnly = await runWeaverAddressSyncWriter(
+  const dupByAliasOnly = await withTestBrowserLock((lockToken) => runWeaverAddressSyncWriter(
     {
       kind: "prefill_new",
       weaverId: "usr_w1",
@@ -956,13 +957,13 @@ test("[A3-12] P1-10 tickDailySchedule refreshes cloudSettings after 5m and addre
       district: "西湖区",
       detail: "文三路200号",
     },
-    baseOpts,
-  );
+    { ...baseOpts, lockToken },
+  ));
   assert.equal(dupByAliasOnly.readyForSmsInput, false);
   assert.equal(dupByAliasOnly.blockReason, "抖店已存在同短码旧地址，请先删旧址再新建");
   assert.equal(prefillCalled, 0);
 
-  const uniqueRes = await runWeaverAddressSyncWriter(
+  const uniqueRes = await withTestBrowserLock((lockToken) => runWeaverAddressSyncWriter(
     {
       kind: "prefill_new",
       weaverId: "usr_w2",
@@ -974,8 +975,8 @@ test("[A3-12] P1-10 tickDailySchedule refreshes cloudSettings after 5m and addre
       district: "西湖区",
       detail: "文三路300号",
     },
-    baseOpts,
-  );
+    { ...baseOpts, lockToken },
+  ));
   assert.equal(uniqueRes.readyForSmsInput, true);
   assert.equal(prefillCalled, 1);
 });

@@ -3,10 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadEffectiveLocators } from "../ariaHealer.ts";
+import { type BrowserLockToken } from "../browserSession.ts";
+import { createEgoCliTransport } from "../egoDriver.ts";
 import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
 import { DOUDIAN_PICKED_UP_ROW_RE } from "../rules/doudianRiskRules.ts";
 import { DEFAULT_PRIMARY_CARRIER } from "../rules/shipDefaults.ts";
 import { TASK_POLICIES, type WorkstationTaskKind } from "../taskQueue.ts";
+import { runDispatchWaveWriter } from "../writers/dispatchWriter.ts";
+import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
+import { runStockDrawerSyncWriter } from "../writers/stockDrawerWriter.ts";
+import { makeDispatchGroup, makeDraftSpec, makeGoodSnap, makeTransport, withTestBrowserLock } from "./_helpers.ts";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist"]);
@@ -113,6 +120,104 @@ void test("Workstation ratchet guard: watched file line counts and 1200-line cei
     (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
   );
   assert.deepEqual(lineViolations, [], lineViolations.join("\n"));
+});
+
+void test("Workstation architecture guard: writers/*.ts never define local AUTH/CAPTCHA regexes and delegate to rules/doudianRiskRules.ts", () => {
+  const writersDir = path.join(SRC_DIR, "writers");
+  const violations: string[] = [];
+  for (const abs of walkProdTsFiles(writersDir)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    const src = fs.readFileSync(abs, "utf8");
+    const localRiskRegex = src.match(/\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|登录已失效)[^/\n]*\/[gimsuy]*/g);
+    if (localRiskRegex) {
+      violations.push(
+        `${rel}: found duplicated risk/auth regex literal (${localRiskRegex[0].slice(0, 60)}); import formatDoudianRiskError / rethrowIfDoudianRiskError from rules/doudianRiskRules.ts instead`,
+      );
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+void test("Workstation architecture guard: every browser write method on EgoBrowserTransport enforces assertBrowserLockToken", () => {
+  const egoDriverSrc = fs.readFileSync(path.join(SRC_DIR, "egoDriver.ts"), "utf8");
+  const requiredWriteMethods = [
+    "executeDirectStockUpdate",
+    "executeStockDrawerUpdate",
+    "executeOnlinePostGroup",
+    "cancelOnlinePostPickup",
+    "executeCloneListing",
+    "executeAddressModalPrefill",
+  ] as const;
+  const missing: string[] = [];
+  for (const method of requiredWriteMethods) {
+    if (!egoDriverSrc.includes(`assertBrowserLockToken(lockToken, "${method}")`)) {
+      missing.push(`egoDriver.ts: ${method} must require lockToken: BrowserLockToken and call assertBrowserLockToken(lockToken, "${method}")`);
+    }
+  }
+  assert.deepEqual(missing, [], missing.join("\n"));
+});
+
+void test("Workstation behavior guard: unified doudianRiskRules catches biz_code_400013 across all 3 writers and rejects forged BrowserLockToken", async () => {
+  const locators = loadEffectiveLocators();
+  const forgedToken = { opName: "forged", acquiredAt: Date.now() } as unknown as BrowserLockToken;
+  const cliTransport = createEgoCliTransport({ doudianOrigin: "http://127.0.0.1:3905" });
+
+  await assert.rejects(
+    () => cliTransport.executeCloneListing({ cloneUrl: "http://127.0.0.1:3905/ffa/g/create", spec: makeDraftSpec("TZ-LOCK-01"), locators: locators.writers.productClone, lockToken: forgedToken }),
+    /BROWSER_LOCK_REQUIRED/,
+  );
+  await assert.rejects(
+    () => cliTransport.executeAddressModalPrefill({
+      input: { alias: "D1-ZJ26001-林姨", contactPhone: "13800001111", province: "浙江省", city: "杭州市", district: "西湖区", detail: "测试路1号", smartFillLine: "D1-ZJ26001-林姨 13800001111 浙江省杭州市西湖区测试路1号" },
+      locators: locators.writers.addressModal,
+      lockToken: forgedToken,
+    }),
+    /BROWSER_LOCK_REQUIRED/,
+  );
+
+  // Past drift proof: biz_code_400013 previously missed CAPTCHA_REQUIRED in productCloneWriter, stockDrawerWriter, and dispatchWriter
+  await assert.rejects(
+    () => withTestBrowserLock((lockToken) => runProductCloneWriter(makeDraftSpec("TZ-RISK-400013"), {
+      locators,
+      lockToken,
+      transport: makeTransport({
+        async executeCloneListing() {
+          return { ok: false, mode: "SaveDraft", readback: { title: "", skuCodes: [], pricesFen: [], stocks: [] }, checkPassed: false, checkMessages: [], error: "biz_code_400013" };
+        },
+      }),
+    })),
+    /CAPTCHA_REQUIRED: biz_code_400013/,
+  );
+  await assert.rejects(
+    () => withTestBrowserLock((lockToken) => runStockDrawerSyncWriter([{ skuCode: "TZ-RISK-400013", targetStock: 5, currentShelfStock: 1 }], {
+      locators,
+      lockToken,
+      currentProducts: [],
+      transport: makeTransport({
+        async executeStockDrawerUpdate({ skuCode }) {
+          return { ok: false, skuCode, error: "biz_code_400013" };
+        },
+      }),
+    })),
+    /CAPTCHA_REQUIRED: biz_code_400013/,
+  );
+  await assert.rejects(
+    () => withTestBrowserLock((lockToken) => runDispatchWaveWriter({
+      locators,
+      lockToken,
+      groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26001", orderIds: ["6963000000000010001"] })],
+      liveRefundedOrderIds: [],
+      primaryCarrier: "韵达快递",
+      fallbackCarrier: "中通快递",
+      maxFreightFen: 600,
+      transport: makeTransport({
+        async executeOnlinePostGroup() {
+          return { ok: false, firstSnapshot: makeGoodSnap(["6963000000000010001"], "ZJ26001"), submitted: false, capturedTrackingNos: [], steps: [], error: "biz_code_400013" };
+        },
+      }),
+    }, { mode: "full_auto" })),
+    /CAPTCHA_REQUIRED: biz_code_400013/,
+  );
 });
 
 void test("Workstation ratchet guard: R6 class bans stay <= scripts/audit/ratchet-baseline.json", async () => {

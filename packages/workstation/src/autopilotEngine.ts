@@ -3029,13 +3029,13 @@ export class WorkstationAutopilotEngine {
 
   async createProductFromTemplate(spec: DoudianListingDraftSpec): Promise<DoudianListingResult> {
     this.assertNotRiskPaused("product_clone");
-    return this.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async () => {
+    return this.runExclusive("creating_product", `正在克隆母版建品 ${spec.skuCode}...`, async (token) => {
       await this.ensureCloudEnvStageResolved();
       const skuCodes = [...new Set([spec.skuCode, ...(spec.skus ?? []).map((s) => s.skuCode)].map((s) => String(s ?? "").trim()).filter(Boolean))];
       this.assertEngineWriteAllowed("product_clone", {
         ...(skuCodes.length > 0 ? { target: { skuCodes } } : {}),
       });
-      const res = await this.opts.adapter.createProductFromTemplate(spec);
+      const res = await this.opts.adapter.createProductFromTemplate(spec, { lockToken: token });
       if (!res.ok) {
         this.pushException({
           kind: "listing_fallback", severity: "warn", title: `自动建品 ${spec.skuCode} 已降级为官方 .xlsx 模板`,
@@ -3329,7 +3329,7 @@ export class WorkstationAutopilotEngine {
     return this.runExclusive(
       "address_sync",
       action.kind === "prefill_new" ? `正在预填织女新址 ${action.alias ?? action.weaverId}...` : `正在 3 锁核验旧址 ${action.weaverNo}...`,
-      async () => {
+      async (token) => {
         if (!String(action.kind).startsWith("verify_")) {
           await this.ensureCloudEnvStageResolved();
           const weaverNos = [...new Set([
@@ -3340,7 +3340,7 @@ export class WorkstationAutopilotEngine {
             ...(weaverNos.length > 0 ? { target: { weaverNos } } : {}),
           });
         }
-        const res = await this.opts.adapter.prepareWeaverAddressSync(action);
+        const res = await this.opts.adapter.prepareWeaverAddressSync(action, { lockToken: token });
         this.log(
           res.readyForSmsInput || res.safeToDelete ? "ok" : "warn",
           action.kind === "prefill_new"

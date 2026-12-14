@@ -64,10 +64,10 @@ test("R4-M1-06 & M1-09 & M2-10: hotFolder processed/ refund pairing, parcel sign
     },
   });
   assert.equal(lockCheck.safeToDelete, false);
-  const prefillBad = await runWeaverAddressSyncWriter(
+  const prefillBad = await withTestBrowserLock((lockToken) => runWeaverAddressSyncWriter(
     { kind: "prefill_new", weaverId: "usr_1", weaverNo: "ZJ26001", alias: "纯姓名无短码", contactPhone: "13800138000", province: "浙江省", city: "杭州市", district: "西湖区", detail: "1号" },
-    { transport: makeTransport(), locators: LOCATORS, addressBook: { addAddressBlockedToday: false, normalAddressCount: 0, addresses: [] } },
-  );
+    { transport: makeTransport(), locators: LOCATORS, addressBook: { addAddressBlockedToday: false, normalAddressCount: 0, addresses: [] }, lockToken },
+  ));
   assert.equal(prefillBad.readyForSmsInput, false);
   assert.match(prefillBad.blockReason ?? "", /短码/);
 });

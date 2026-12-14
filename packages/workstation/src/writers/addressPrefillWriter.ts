@@ -6,14 +6,16 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
+import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 import { evaluateJsonAddressDeleteLocks, type ParsedDoudianAddressBook } from "../jsonParsers.ts";
 
 export interface AddressWriterOptions {
-  transport: EgoBrowserTransport; locators: DoudianLocatorsConfig; addressBook: ParsedDoudianAddressBook;
+  transport: EgoBrowserTransport; locators: DoudianLocatorsConfig; addressBook: ParsedDoudianAddressBook; lockToken: BrowserLockToken;
 }
 
 export async function runWeaverAddressSyncWriter(action: WeaverAddressSyncAction, opts: AddressWriterOptions): Promise<WeaverAddressSyncResult> {
+  assertBrowserLockToken(opts.lockToken, "runWeaverAddressSyncWriter");
   const { addressBook: book } = opts;
   const base = { driver: "ego_cdp" as const, addAddressBlockedToday: book.addAddressBlockedToday, normalAddressCount: book.normalAddressCount };
   if (action.kind === "verify_delete_3locks") {
@@ -60,7 +62,7 @@ export async function runWeaverAddressSyncWriter(action: WeaverAddressSyncAction
       district: action.district ?? "", detail: action.detail!,
       smartFillLine: action.smartFillLine ?? `${action.alias!} ${action.contactPhone!} ${action.province!}${action.city!}${action.district ?? ""}${action.detail!}`,
     },
-    locators: opts.locators.writers.addressModal,
+    locators: opts.locators.writers.addressModal, lockToken: opts.lockToken,
   });
   return { ...base, readyForSmsInput: exec.readyForSmsInput, ...(!exec.readyForSmsInput ? { blockReason: exec.error ?? "新建地址弹窗预填失败" } : {}) };
 }
