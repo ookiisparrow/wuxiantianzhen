@@ -1,4 +1,5 @@
 import type { FrontierPushEvent } from "@wxtz/shared";
+import { isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "./riskGuard.ts";
 
 const FRONTIER_EVENT_PRIORITY: Readonly<Record<FrontierPushEvent["kind"], number>> = {
   aftersale_alert: 6,
@@ -162,11 +163,25 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
 }
 
 export function buildFrontierInstallAndDrainSnippet(): string {
+  const stealth = isStealthSessionStateEnabled();
   return `(() => {
   const MAX_QUEUE = 100;
+  const _STEALTH = ${Boolean(stealth)};
+  const _SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
+  const _holder = _STEALTH ? (() => {
+    let st = window[_SYM];
+    if (!st || typeof st !== "object") {
+      st = {};
+      try { Object.defineProperty(window, _SYM, { value: st, enumerable: false, configurable: true, writable: true }); }
+      catch { window[_SYM] = st; }
+    }
+    return st;
+  })() : window;
+  const _qKey = _STEALTH ? "frontierQueue" : "__wxtzFrontierQueue";
+  const _hKey = _STEALTH ? "frontierHook" : "__wxtzFrontierHook";
 ${FRONTIER_CLASSIFIER_JS}
-  if (!Array.isArray(window.__wxtzFrontierQueue)) window.__wxtzFrontierQueue = [];
-  let hook = window.__wxtzFrontierHook;
+  if (!Array.isArray(_holder[_qKey])) _holder[_qKey] = [];
+  let hook = _holder[_hKey];
   if (!hook) {
     const onMessage = (evt) => {
       try {
@@ -180,10 +195,10 @@ ${FRONTIER_CLASSIFIER_JS}
         if (!parsed) return;
         const evs = classifyAll(parsed);
         if (!evs || evs.length === 0) return;
-        if (!Array.isArray(window.__wxtzFrontierQueue)) window.__wxtzFrontierQueue = [];
-        window.__wxtzFrontierQueue.push(...evs);
-        if (window.__wxtzFrontierQueue.length > MAX_QUEUE) {
-          window.__wxtzFrontierQueue.splice(0, window.__wxtzFrontierQueue.length - MAX_QUEUE);
+        if (!Array.isArray(_holder[_qKey])) _holder[_qKey] = [];
+        _holder[_qKey].push(...evs);
+        if (_holder[_qKey].length > MAX_QUEUE) {
+          _holder[_qKey].splice(0, _holder[_qKey].length - MAX_QUEUE);
         }
       } catch {}
     };
@@ -202,12 +217,12 @@ ${FRONTIER_CLASSIFIER_JS}
       },
     };
     hook.timerId = window.setInterval(() => hook.ensureAttached(), 10000);
-    window.__wxtzFrontierHook = hook;
+    _holder[_hKey] = hook;
   }
   hook.ensureAttached();
   const fws = window.frontierInstance?.fws || null;
   const wsReadyState = fws && typeof fws.readyState === "number" ? fws.readyState : null;
-  const events = window.__wxtzFrontierQueue.splice(0, window.__wxtzFrontierQueue.length);
+  const events = _holder[_qKey].splice(0, _holder[_qKey].length);
   return { installed: Boolean(hook.hookedFws && hook.hookedFws === fws), wsReadyState, events };
 })()`;
 }

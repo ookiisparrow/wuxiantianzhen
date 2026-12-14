@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
+import { buildFrontierInstallAndDrainSnippet } from "../ego/frontierListener.ts";
 import { buildInPageRiskFetchSnippet, isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "../ego/riskGuard.ts";
 import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
 
@@ -47,11 +48,17 @@ test("Wave 2-A: default stealth mode leaves zero wxtz keys on window/globalThis 
       ${SHARED_DOUDIAN_RULES_JS}
       ${snippet}
       const r = await safeFetchJson("/api/order/tabcnt");
-      return { ok: r.ok, matched: globalThis[Symbol.for("app.rules.v1")].matchKnownCarrierCode("申通快递") };
-    })()`, ctx) as { ok: boolean; matched: string };
+      const fr = ${buildFrontierInstallAndDrainSnippet()};
+      return { ok: r.ok, matched: globalThis[Symbol.for("app.rules.v1")].matchKnownCarrierCode("申通快递"), frInstalled: fr.installed };
+    })()`, ctx) as { ok: boolean; matched: string; frInstalled: boolean };
 
     assert.equal(res.ok, true);
     assert.equal(res.matched, "shentong");
+    assert.equal(res.frInstalled, false);
+
+    // Clear interval created by frontier hook so Node test exits cleanly
+    const symHook = (win[Symbol.for(STEALTH_PAGE_STATE_SYMBOL_KEY)] as { frontierHook?: { timerId?: ReturnType<typeof setInterval> } })?.frontierHook;
+    if (symHook?.timerId) clearInterval(symHook.timerId);
 
     // Zero string keys or symbols containing "wxtz" on window/globalThis
     const allNames = [...Object.keys(win), ...Object.getOwnPropertyNames(win)];

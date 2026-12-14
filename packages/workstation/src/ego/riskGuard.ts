@@ -392,8 +392,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     if (!_csrfRetried && (cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
-        if (!window.__wxtzCsrfRefreshInFlight) {
-          window.__wxtzCsrfRefreshInFlight = (async () => {
+        const _csrfHolder = _STEALTH_MODE ? _getStealthStore() : window;
+        const _csrfKey = _STEALTH_MODE ? "csrfRefreshInFlight" : "__wxtzCsrfRefreshInFlight";
+        if (!_csrfHolder[_csrfKey]) {
+          _csrfHolder[_csrfKey] = (async () => {
             try {
               if ((await acquireInPageRateSlot("/common/index/index")).abortedByCaptcha) {
                 return { token: "", captchaDetected: true, reason: "vc_is_render_during_csrf_rate_wait", verifyType: "captcha" };
@@ -430,10 +432,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 else window.__INITIAL_USER_INFO__.data.token = tok;
               } catch {}
               return { token: tok, status: csrfResp.status };
-            } catch (err) { return { token: "", error: err }; } finally { window.__wxtzCsrfRefreshInFlight = null; }
+            } catch (err) { return { token: "", error: err }; } finally { _csrfHolder[_csrfKey] = null; }
           })();
         }
-        const csrfOut = await window.__wxtzCsrfRefreshInFlight;
+        const csrfOut = await _csrfHolder[_csrfKey];
         if (isSettled()) return null;
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_after_csrf_refresh", verifyType: "captcha" }); }
         if (csrfOut?.captchaDetected) { settle(); return fail({ status: csrfOut.status || resp.status, body, captchaDetected: true, reason: csrfOut.reason, verifyType: csrfOut.verifyType }); }
