@@ -13,6 +13,8 @@ export * from "./ego/frontierListener.ts";
 export * from "./ego/riskForensics.ts";
 export * from "./ego/riskGuard.ts";
 export * from "./egoDriver.ts";
+export * from "./engine/livenessGuard.ts";
+export * from "./engine/processGuards.ts";
 export * from "./jsonParsers.ts";
 export * from "./outcome.ts";
 export * from "./rules/doudianRiskRules.ts";

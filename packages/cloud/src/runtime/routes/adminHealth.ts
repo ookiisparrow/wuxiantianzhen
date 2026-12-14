@@ -30,6 +30,19 @@ export const adminHealthRoutes: RouteMap = {
     const riskReason = typeof p.riskReason === "string" ? redactSensitiveText(p.riskReason).trim().slice(0, 300) : "";
     const criticalHaltReason = typeof p.criticalHaltReason === "string" ? redactSensitiveText(p.criticalHaltReason).trim().slice(0, 300) : "";
     const hasAlertWebhook = p.hasAlertWebhook === true;
+    const hasPendingConfirmFields = p.pendingHumanConfirmCount !== undefined || p.pendingHumanConfirmOldestAt !== undefined;
+    const pendingHumanConfirmCount = optionalBoundedInt(p.pendingHumanConfirmCount, "pendingHumanConfirmCount", 0, 10_000) ?? 0;
+    const rawConfirmOldest = p.pendingHumanConfirmOldestAt;
+    const pendingHumanConfirmOldestAt =
+      pendingHumanConfirmCount > 0 && typeof rawConfirmOldest === "number" && Number.isFinite(rawConfirmOldest) && rawConfirmOldest > 0
+        ? Math.floor(rawConfirmOldest)
+        : null;
+    const hasAlertDeliveryFields = p.alertDeliveryFailed !== undefined || p.alertDeliveryError !== undefined;
+    const alertDeliveryFailed = p.alertDeliveryFailed === true;
+    const alertDeliveryError =
+      alertDeliveryFailed && typeof p.alertDeliveryError === "string"
+        ? redactSensitiveText(p.alertDeliveryError).trim().slice(0, 300)
+        : null;
     const normalizedShop = normalizeDoudianShopId(shopId);
     const [prevHbDoc, pendingCancelPkgs, scheduledShips, watchdogCronDoc, dispatchCronDoc] = await Promise.all([
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
@@ -109,6 +122,8 @@ export const adminHealthRoutes: RouteMap = {
             }
           : {}),
         hasAlertWebhook,
+        ...(hasPendingConfirmFields ? { pendingHumanConfirmCount, pendingHumanConfirmOldestAt } : {}),
+        ...(hasAlertDeliveryFields ? { alertDeliveryFailed, alertDeliveryError } : {}),
         lastHeartbeatAt: now,
         updatedAt: now,
       },

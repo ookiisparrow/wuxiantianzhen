@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { DEFAULT_PROD_API_URL, inferEnvStageFromUrl, type DoudianDeltaProbeSnapshot, type DoudianExportReportKind } from "@wxtz/shared";
 import type { CloudWorkstationSettings, WorkstationConfig } from "./autopilotEngine.ts";
 import { redactSensitiveText, sanitizeExportPageUrl } from "./ego/riskForensics.ts";
+import { sanitizeBootTimestamps } from "./engine/processGuards.ts";
 import { asNonNegInt, asPosInt, asStr, errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
 export const DEFAULT_PROD_CLOUD_ENDPOINT_URL = DEFAULT_PROD_API_URL;
@@ -90,6 +91,7 @@ export interface PersistedWorkstationState {
   riskPaused?: PersistedRiskPauseState;
   lastAutoStockCruiseAt?: number;
   lastSyncedTargetStockBySku?: Record<string, number>;
+  bootTimestamps?: number[];
   updatedAt?: number;
 }
 
@@ -415,6 +417,7 @@ function sanitizeWorkstationState(obj: Record<string, unknown>, includeUpdatedAt
     riskPaused: sanitizeRiskPaused(obj.riskPaused),
     lastAutoStockCruiseAt: asPosInt(obj.lastAutoStockCruiseAt),
     lastSyncedTargetStockBySku: sanitizeSyncedTargetStockBySku(obj.lastSyncedTargetStockBySku),
+    bootTimestamps: sanitizeBootTimestamps(obj.bootTimestamps),
     updatedAt: includeUpdatedAt ? Date.now() : typeof obj.updatedAt === "number" ? obj.updatedAt : undefined,
   };
   return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) as PersistedWorkstationState;
@@ -446,9 +449,26 @@ export function loadWorkstationStateWithBackup(statePath?: string | null): {
   return { state: {}, corruptBackupPath };
 }
 
-export function saveWorkstationState(statePath: string | null | undefined, state: PersistedWorkstationState): void {
-  if (!statePath) return;
-  writeFileAtomic0600(statePath, JSON.stringify(sanitizeWorkstationState(state as Record<string, unknown>, true), null, 2));
+export function saveWorkstationState(
+  statePath: string | null | undefined,
+  state: PersistedWorkstationState,
+  opts?: { onWriteError?: (info: { statePath: string; reason: string }) => void },
+): boolean {
+  if (!statePath) return true;
+  const ok = writeFileAtomic0600(
+    statePath,
+    JSON.stringify(sanitizeWorkstationState(state as Record<string, unknown>, true), null, 2),
+  );
+  if (!ok) {
+    const reason = `工作站状态文件写入失败（${statePath}），请检查磁盘空间或文件权限`;
+    console.error(`[wxtz-workstation] ${reason}`);
+    try {
+      opts?.onWriteError?.({ statePath, reason });
+    } catch (cbErr) {
+      console.error(`[wxtz-workstation] saveWorkstationState onWriteError 回调异常：${errMsg(cbErr)}`);
+    }
+  }
+  return ok;
 }
 
 export function loadDispatchCheckpoints(walPath?: string | null): DispatchWeaverCheckpoint[] {

@@ -21,8 +21,10 @@ export interface WorkstationTaskQueueOptions {
   reconcileBeforeDispatch?: (task: WorkstationQueuedTask) => Promise<void>; isBusy?: () => boolean;
   getRiskPauseKind?: () => "auth_expired" | "captcha" | undefined;
   busyRetryDelayMs?: number; executor: (task: WorkstationQueuedTask) => Promise<unknown>;
-  retryBackoffMs?: readonly number[]; maxAttempts?: number; maxRetainedTasks?: number;
+  retryBackoffMs?: readonly number[]; maxAttempts?: number; maxRetainedTasks?: number; maxDeadLetterTasks?: number;
   nowFn?: () => number; onChange?: (snapshot: TaskQueueSnapshot) => void;
+  onCorrupt?: (info: { queuePath: string; backupPath?: string; reason: string }) => void;
+  onPersistError?: (info: { queuePath: string; reason: string }) => void;
 }
 
 export interface TaskKindPolicy {
@@ -154,26 +156,47 @@ export class WorkstationTaskQueue {
     this.retryTimer.unref?.();
   }
 
+  private handleCorruptQueue(queuePath: string, reason: string): void {
+    const backupPath = `${queuePath}.corrupt-${Date.now()}`;
+    let backupSucceeded = false;
+    try {
+      fs.copyFileSync(queuePath, backupPath);
+      backupSucceeded = true;
+      try {
+        fs.chmodSync(backupPath, 0o600);
+      } catch (chmodErr) {
+        console.warn(`[wxtz-workstation] 损坏队列备份权限设置失败（${backupPath}）：${errMsg(chmodErr)}`);
+      }
+    } catch (copyErr) {
+      console.warn(`[wxtz-workstation] 损坏队列文件备份失败（${queuePath}）：${errMsg(copyErr)}`);
+    }
+    const detail = backupSucceeded
+      ? `队列文件损坏（${reason}），已备份至 ${backupPath} 并以空队列启动，请核查是否有未完成任务丢失`
+      : `队列文件损坏（${reason}）且备份失败，已以空队列启动，请立即核查磁盘与任务状态`;
+    console.error(`[wxtz-workstation] ${detail}`);
+    try {
+      this.opts.onCorrupt?.({
+        queuePath,
+        ...(backupSucceeded ? { backupPath } : {}),
+        reason: detail,
+      });
+    } catch (cbErr) {
+      console.error(`[wxtz-workstation] onCorrupt 回调执行失败：${errMsg(cbErr)}`);
+    }
+  }
+
   private loadFromDisk(): void {
     const queuePath = this.opts.queuePath;
     if (!queuePath || !fs.existsSync(queuePath)) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(fs.readFileSync(queuePath, "utf8")) as unknown;
-    } catch {
-      const backupPath = `${queuePath}.corrupt-${Date.now()}`;
-      try {
-        fs.copyFileSync(queuePath, backupPath);
-        try { fs.chmodSync(backupPath, 0o600); } catch {}
-      } catch {}
+    } catch (err) {
+      this.handleCorruptQueue(queuePath, `JSON 解析失败：${errMsg(err)}`);
       return;
     }
     if (!isRecord(parsed)) {
-      const backupPath = `${queuePath}.corrupt-${Date.now()}`;
-      try {
-        fs.copyFileSync(queuePath, backupPath);
-        try { fs.chmodSync(backupPath, 0o600); } catch {}
-      } catch {}
+      this.handleCorruptQueue(queuePath, "根结构不是合法对象");
       return;
     }
     if (typeof parsed.breakerState === "string" && BREAKER_STATES.has(parsed.breakerState as QueueBreakerState)) {
@@ -254,11 +277,31 @@ export class WorkstationTaskQueue {
   }
 
   private persist(): void {
-    const cap = this.opts.maxRetainedTasks ?? 100;
-    if (this.tasks.length > cap) {
-      const active = this.tasks.filter((t) => t.status !== "succeeded");
-      const done = this.tasks.filter((t) => t.status === "succeeded").slice(0, Math.max(0, cap - active.length));
-      this.tasks = [...active, ...done];
+    const cap = Math.max(2, this.opts.maxRetainedTasks ?? 100);
+    const deadCap = Math.max(
+      1,
+      Math.min(
+        cap - 1,
+        typeof this.opts.maxDeadLetterTasks === "number" &&
+          Number.isInteger(this.opts.maxDeadLetterTasks) &&
+          this.opts.maxDeadLetterTasks >= 1
+          ? this.opts.maxDeadLetterTasks
+          : Math.min(50, Math.floor(cap / 2)),
+      ),
+    );
+    const live: WorkstationQueuedTask[] = [];
+    const deadLetters: WorkstationQueuedTask[] = [];
+    const succeeded: WorkstationQueuedTask[] = [];
+    for (const t of this.tasks) {
+      if (t.status === "succeeded") succeeded.push(t);
+      else if (t.status === "dead_letter") deadLetters.push(t);
+      else live.push(t);
+    }
+    const keptDead = deadLetters.slice(0, deadCap);
+    const succeededCap = Math.max(0, cap - live.length - keptDead.length);
+    const keptSucceeded = succeeded.slice(0, succeededCap);
+    if (keptDead.length !== deadLetters.length || keptSucceeded.length !== succeeded.length) {
+      this.tasks = [...live, ...keptDead, ...keptSucceeded];
     }
     if (this.opts.queuePath) {
       const ok = writeFileAtomic0600(
@@ -266,10 +309,20 @@ export class WorkstationTaskQueue {
         JSON.stringify({ breakerState: this.breakerState, tasks: this.tasks }, null, 2),
       );
       if (!ok) {
-        console.error(`[wxtz-workstation] 队列持久化写入失败（${this.opts.queuePath}），请检查磁盘空间或文件权限`);
+        const reason = `队列持久化写入失败（${this.opts.queuePath}），请检查磁盘空间或文件权限`;
+        console.error(`[wxtz-workstation] ${reason}`);
+        try {
+          this.opts.onPersistError?.({ queuePath: this.opts.queuePath, reason });
+        } catch (cbErr) {
+          console.error(`[wxtz-workstation] onPersistError 回调执行失败：${errMsg(cbErr)}`);
+        }
       }
     }
-    try { this.opts.onChange?.(this.getSnapshot()); } catch {}
+    try {
+      this.opts.onChange?.(this.getSnapshot());
+    } catch (cbErr) {
+      console.warn(`[wxtz-workstation] taskQueue onChange 回调异常：${errMsg(cbErr)}`);
+    }
   }
 
   getSnapshot(): TaskQueueSnapshot {
