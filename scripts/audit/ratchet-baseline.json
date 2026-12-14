@@ -4,13 +4,13 @@
   "swallowedErrors": {
     "shared": 1,
     "cloud": 16,
-    "workstation": 130
+    "workstation": 101
   },
   "watchedFileLines": {
-    "packages/workstation/src/egoDriver.ts": 3677,
-    "packages/workstation/src/autopilotEngine.ts": 3472,
-    "packages/workstation/src/drivers/egoCdpDriver.ts": 2254,
-    "packages/workstation/src/server.ts": 1955,
+    "packages/workstation/src/egoDriver.ts": 3394,
+    "packages/workstation/src/autopilotEngine.ts": 3437,
+    "packages/workstation/src/drivers/egoCdpDriver.ts": 2203,
+    "packages/workstation/src/server.ts": 1916,
     "packages/cloud/src/runtime/routes/system.ts": 1353,
     "packages/cloud/src/services/fulfillment.ts": 1417,
     "packages/cloud/src/services/buyerMall.ts": 1209
