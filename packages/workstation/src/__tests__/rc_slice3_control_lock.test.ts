@@ -443,6 +443,7 @@ void test("Targeted dispatch_blocked cleanup preserves unresolved-waybill and au
   await withEngine(
     {
       egoDriver,
+      nowFn: () => Date.parse("2026-12-14T14:00:00+08:00"),
       initialConfig: { autopilotMode: "full_auto", channelDriver: "ego_cdp", enableAutoStockCruise: false },
       adapterOverrides: {
         async executeDispatchWave() {

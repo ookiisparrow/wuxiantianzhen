@@ -4,6 +4,14 @@ export const DOUDIAN_WAYBILL_CANCELLED_ROW_RE = /已取消寄件|取消寄件成
 
 export const DOUDIAN_LOGIN_URL_RE = /login|登录|passport|sso\.|account\.jinritemai/i;
 
-export const DOUDIAN_CAPTCHA_ERR_RE = /安全验证|验证码|滑块|CAPTCHA|verify_center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\bbiz_code_400012\b|http_429|http_403/i;
+export const DOUDIAN_AUTH_REDIRECT_URL_RE = /\/login|passport|sso\.|account\.jinritemai|verifycenter/i;
+
+export const DOUDIAN_VERIFY_REDIRECT_URL_RE = /verifycenter|verify_center|bdturing/i;
+
+export const DOUDIAN_STOCK_WRITE_URL_RE = /(?:editStock|updateStock)/i;
+
+export const DOUDIAN_CLOCK_SKEW_HEADROOM_SEC = 300;
+
+export const DOUDIAN_CAPTCHA_ERR_RE = /安全验证|验证码|滑块|CAPTCHA|verify_center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\bbiz_code_40001[23]\b|http_429|http_403/i;
 
 export const DOUDIAN_AUTH_ERR_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|http_401|登录已失效|登录失效|登录已过期/i;

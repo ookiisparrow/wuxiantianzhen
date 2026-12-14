@@ -680,6 +680,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
         return {} as never;
       },
     },
+    nowFn: () => Date.parse("2026-12-14T03:00:00Z"),
     deferAutostart: true,
     initialConfig: {
       channelDriver: "ego_cdp",

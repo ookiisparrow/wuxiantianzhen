@@ -1,6 +1,7 @@
 import {
   AFTERSALE_CLOSED_SUCCESS_RE,
   classifyDoudianAftersaleStage,
+  classifyDoudianOrderStatus,
   extractDoudianOrderTags,
   isCorruptedExcelOrderId,
   normalizeCarrierCodeForCsv,
@@ -39,7 +40,6 @@ const RE = {
   yuanExact: /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/, yuanFloat: /^[+-]?\d+\.\d+$/,
   closedOk: AFTERSALE_CLOSED_SUCCESS_RE,
   summaryLabel: /^(?:合计|总计|小计|汇总)[:：]?$/,
-  orderSkipStatus: /已关闭|已取消|退款成功/,
   orderAftersaleRefunded: /退款成功|已退款|退货退款成功|仅退款成功/,
   addrModYes: /^(?:是|已修改|true|1)$/i,
   rph: /<rPh\b[^>]*>[\s\S]*?<\/rPh>/g, xmlT: /<t\b[^>]*>([\s\S]*?)<\/t>/g,
@@ -139,12 +139,21 @@ export function mapDouyinOrderRows(table) {
   const req = ["externalOrderId", "skuCode", "qty", "paid", "province", "city", "maskedName", "maskedPhone"];
   const { idx, missing } = resolveCols(table[0], ORDER_COLS, req, "订单表缺少列：");
   if (missing.length) return { rows: [], errors: missing };
-  const rows = [], errors = [];
+  const rows = [], errors = [], warnings = [];
+  let skippedNonPendingCount = 0;
+  const nonPendingSamples = [];
   for (let i = 1; i < table.length; i++) {
     const c = table[i], line = i + 1;
     if (isSummaryRow(c)) continue;
     const orderStatus = optCell(c, idx.orderStatus), aftersaleStatus = optCell(c, idx.aftersaleStatus);
-    if (RE.orderSkipStatus.test(orderStatus) || (!RE.closedOk.test(aftersaleStatus) && RE.orderAftersaleRefunded.test(aftersaleStatus))) continue;
+    const statusDecision = classifyDoudianOrderStatus(undefined, orderStatus);
+    if (statusDecision === "closed") continue;
+    if (statusDecision === "non_pending") {
+      skippedNonPendingCount++;
+      if (orderStatus && nonPendingSamples.length < 5 && !nonPendingSamples.includes(orderStatus)) nonPendingSamples.push(orderStatus);
+      continue;
+    }
+    if (!RE.closedOk.test(aftersaleStatus) && RE.orderAftersaleRefunded.test(aftersaleStatus)) continue;
     let aftersaleHoldStage;
     if (aftersaleStatus && !/^(?:-|–|—|--|无|无售后|未申请|暂无)$/i.test(aftersaleStatus)) {
       const asCls = classifyDoudianAftersaleStage(undefined, aftersaleStatus);
@@ -194,7 +203,17 @@ export function mapDouyinOrderRows(table) {
       ...(trackingNo ? { trackingNo } : {}),
     });
   }
-  return errors.length ? { rows: [], errors } : { rows, errors: [] };
+  if (skippedNonPendingCount > 0) {
+    const sampleText = nonPendingSamples.join("/") || "未知状态";
+    const warnMsg = rows.length === 0
+      ? `订单表全部 ${skippedNonPendingCount} 行均为非待发货状态（${sampleText}），疑似抖店导出筛选条件漂移，已按 Fail-Closed 拦截`
+      : `订单表已按待发货白名单跳过 ${skippedNonPendingCount} 行非待发货订单（${sampleText}）`;
+    warnings.push(warnMsg);
+    if (rows.length === 0 && errors.length === 0) errors.push(warnMsg);
+  }
+  return errors.length
+    ? { rows: [], errors, ...(warnings.length ? { warnings } : {}) }
+    : { rows, errors: [], ...(warnings.length ? { warnings } : {}) };
 }
 
 export function classifyRefundStatus(raw) {

@@ -1,11 +1,16 @@
 import { asPosInt } from "../fsUtils.ts";
+import {
+  DOUDIAN_AUTH_REDIRECT_URL_RE,
+  DOUDIAN_LOGIN_URL_RE,
+  DOUDIAN_VERIFY_REDIRECT_URL_RE,
+} from "../rules/doudianRiskRules.ts";
 import { DEFAULT_OUTBOUND_RATE_BUDGET, OUTBOUND_RATE_WINDOW_GUARD_MS, SENSITIVE_QUERY_KEYS } from "./riskForensics.ts";
 
 export type DoudianApiRiskKind = "ok" | "captcha" | "auth_expired";
 export interface DoudianApiRiskClassification { kind: DoudianApiRiskKind; reason?: string; verifyType?: string; }
 export interface DoudianApiRiskInput { status?: number; verifyHeader?: string | null; body?: unknown; vcIsRender?: boolean; }
 
-const RISK_CLASSIFIER_JS = `
+export const RISK_CLASSIFIER_JS = `
 const AUTH_CODE_SET = new Set(["10005", "10008", "401", "80200", "80302"]);
 const AUTH_CODE_RE = /^6\\d{4}0901$/;
 function parseVerifyHeaderType(rawHeader) {
@@ -105,6 +110,9 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
   return `
 const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']";
 const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
+const WXTZ_AUTH_REDIRECT_URL_RE = ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()};
+const WXTZ_VERIFY_REDIRECT_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
+const WXTZ_LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
 const WXTZ_RATE_CFG = {
   maxPer10s: ${maxPer10s},
   maxPer60s: ${maxPer60s},
@@ -354,7 +362,8 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     return (r.captchaDetected || r.authRedirected)
       ? { ...r, pageUrl: sanitizeFlightUrl(String(location.href || "")), triggerPath: safeReqPath, flightLog: getWxtzFlightLog().slice(-60) } : r;
   };
-  if (!_allowLoginPage && /\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
+  if (!_allowLoginPage && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ captchaDetected: true, reason: "verify_center_page", verifyType: "verify_center" }));
+  if (!_allowLoginPage && WXTZ_AUTH_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
   if (isVerifyCenterActive()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_preflight", verifyType: "captcha" }));
   const rateSlot = await acquireInPageRateSlot(reqUrl);
   if (rateSlot.abortedByCaptcha) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_during_rate_wait", verifyType: "captcha" }));
@@ -366,8 +375,11 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     if (isSettled()) return null;
     const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
     const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
-    if (hr.kind === "captcha") { settle(); return fail({ status: resp.status, captchaDetected: true, reason: hr.reason, verifyType: hr.verifyType }); }
-    if (hr.kind === "auth_expired" || (resp.redirected && /\\/login|passport|sso\\./i.test(String(resp.url || "")))) {
+    if (hr.kind === "captcha" || (resp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+      settle();
+      return fail({ status: resp.status, captchaDetected: true, reason: hr.kind === "captcha" ? hr.reason : "verify_center_redirected", verifyType: hr.kind === "captcha" ? hr.verifyType : "verify_center" });
+    }
+    if (hr.kind === "auth_expired" || (resp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
       settle();
       return fail({ status: resp.status, authRedirected: true, reason: hr.reason || "auth_redirected" });
     }
@@ -381,7 +393,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
         return fail({ status: resp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" });
       }
-      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && /login|登录|passport/i.test(head);
+      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && WXTZ_LOGIN_URL_RE.test(head);
       return fail({ status: resp.status, authRedirected: isLoginHtml, reason: isLoginHtml ? "auth_html_response" : "invalid_json" });
     }
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
@@ -406,8 +418,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
               });
               const csrfVh = csrfResp.headers.get("bdturing-verify") || csrfResp.headers.get("x-vc-bdturing-parameters") || null;
               const csrfHr = classifyInPageRisk(csrfResp.status, csrfVh, null, isVerifyCenterActive());
-              if (csrfHr.kind === "captcha") return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfHr.reason, verifyType: csrfHr.verifyType };
-              if (csrfHr.kind === "auth_expired" || (csrfResp.redirected && /\\/login|passport|sso\\./i.test(String(csrfResp.url || "")))) {
+              if (csrfHr.kind === "captcha" || (csrfResp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
+                return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfHr.kind === "captcha" ? csrfHr.reason : "verify_center_redirected", verifyType: csrfHr.kind === "captcha" ? csrfHr.verifyType : "verify_center" };
+              }
+              if (csrfHr.kind === "auth_expired" || (csrfResp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
                 return { token: "", status: csrfResp.status, authRedirected: true, reason: csrfHr.reason || "auth_redirected" };
               }
               if (csrfResp.status !== 200) return { token: "", status: csrfResp.status, reason: "csrf_http_" + csrfResp.status };
@@ -418,7 +432,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
                   return { token: "", status: csrfResp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" };
                 }
-                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && /login|登录|passport/i.test(head);
+                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && WXTZ_LOGIN_URL_RE.test(head);
                 if (isLoginHtml) return { token: "", status: csrfResp.status, authRedirected: true, reason: "auth_html_response" };
                 return { token: "", status: csrfResp.status };
               }
