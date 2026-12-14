@@ -4,7 +4,14 @@ import {
   DOUDIAN_LOGIN_URL_RE,
   DOUDIAN_VERIFY_REDIRECT_URL_RE,
 } from "../rules/doudianRiskRules.ts";
-import { DEFAULT_OUTBOUND_RATE_BUDGET, OUTBOUND_RATE_WINDOW_GUARD_MS, SENSITIVE_QUERY_KEYS } from "./riskForensics.ts";
+import {
+  DEFAULT_OUTBOUND_RATE_BUDGET,
+  OUTBOUND_RATE_WINDOW_GUARD_MS,
+  SENSITIVE_QUERY_KEYS,
+  STEALTH_PAGE_STATE_SYMBOL_KEY,
+  isStealthSessionStateEnabled,
+} from "./riskForensics.ts";
+export { STEALTH_PAGE_STATE_SYMBOL_KEY, isStealthSessionStateEnabled };
 
 export type DoudianApiRiskKind = "ok" | "captcha" | "auth_expired";
 export interface DoudianApiRiskClassification { kind: DoudianApiRiskKind; reason?: string; verifyType?: string; }
@@ -88,11 +95,6 @@ export function classifyDoudianApiRisk(input: DoudianApiRiskInput): DoudianApiRi
   return compiledClassifyRisk(input.status, input.verifyHeader, input.body, input.vcIsRender);
 }
 
-export const STEALTH_PAGE_STATE_SYMBOL_KEY = "app.net.state.v1";
-export function isStealthSessionStateEnabled(): boolean {
-  return process.env.WXTZ_STEALTH_SESSION_STATE !== "0";
-}
-
 export interface InPageRiskFetchOptions {
   maxPer10s?: number; maxPer60s?: number; maxHeavyGoodsPer60s?: number;
   heavyPathPrefixes?: readonly string[]; initialTimestamps?: readonly number[]; initialHeavyTimestamps?: readonly number[];
@@ -107,25 +109,51 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
   const stealthState = opts.stealthState ?? isStealthSessionStateEnabled();
   const cleanArr = (arr?: readonly number[]) => (Array.isArray(arr) ? arr.filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0) : []);
 
+  const legacyRateKeyExpr = stealthState ? `["__wx", "tz_rate_limiter_v1"].join("")` : `"__wxtz_rate_limiter_v1"`;
+  const deltaInitExpr = stealthState
+    ? `(() => {
+      const st = _getStealthStore();
+      if (!st.rateLimiterDelta || typeof st.rateLimiterDelta !== "object") st.rateLimiterDelta = { timestamps: [], heavyTimestamps: [] };
+      return st.rateLimiterDelta;
+    })()`
+    : `((window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object")
+      ? window.__wxtzRateLimiterDelta
+      : (window.__wxtzRateLimiterDelta = { timestamps: [], heavyTimestamps: [] }))`;
+  const flightLogBody = stealthState
+    ? `const st = _getStealthStore();
+  if (!Array.isArray(st.flightLog)) st.flightLog = [];
+  return st.flightLog;`
+    : `if (!Array.isArray(window.__wxtzFlightLog)) window.__wxtzFlightLog = [];
+  return window.__wxtzFlightLog;`;
+  const rateHolderExpr = stealthState ? `_getStealthStore()` : `window`;
+  const rateKeyExpr = stealthState ? `"rateLimiter"` : `"__wxtzRateLimiter"`;
+  const storagePurgeStmt = stealthState
+    ? `if (raw && typeof localStorage !== "undefined" && localStorage && typeof localStorage.removeItem === "function") { localStorage.removeItem(_LEGACY_RATE_KEY); }`
+    : ``;
+  const storagePersistStmt = stealthState
+    ? ``
+    : `try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(_LEGACY_RATE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}`;
+  const csrfHolderExpr = stealthState ? `_getStealthStore()` : `window`;
+  const csrfKeyExpr = stealthState ? `"csrfRefreshInFlight"` : `"__wxtzCsrfRefreshInFlight"`;
+
   return `
 const CAPTCHA_DOM_SELECTOR = "#captcha_container, #vc_captcha_wrapper, #vc_loading, .captcha_verify_container, iframe[src*='verifycenter'], iframe[src*='bdturing'], [class*='secsdk-captcha'], [id*='secsdk-captcha']";
 const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
-const WXTZ_AUTH_REDIRECT_URL_RE = ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()};
-const WXTZ_VERIFY_REDIRECT_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
-const WXTZ_LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
-const WXTZ_RATE_CFG = {
+const _NET_AUTH_REDIRECT_URL_RE = ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()};
+const _NET_VERIFY_REDIRECT_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
+const _NET_LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
+const _NET_RATE_CFG = {
   maxPer10s: ${maxPer10s},
   maxPer60s: ${maxPer60s},
   maxHeavyGoodsPer60s: ${maxHeavyGoodsPer60s},
   heavyPathPrefixes: ${JSON.stringify([...heavyPrefixes])},
 };
-const WXTZ_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};
-const WXTZ_RATE_SEED = {
+const _NET_RATE_GUARD_MS = ${OUTBOUND_RATE_WINDOW_GUARD_MS};
+const _NET_RATE_SEED = {
   timestamps: ${JSON.stringify(cleanArr(opts.initialTimestamps))},
   heavyTimestamps: ${JSON.stringify(cleanArr(opts.initialHeavyTimestamps))},
 };
-const WXTZ_RATE_STORAGE_KEY = "__wxtz_rate_limiter_v1";
-const _STEALTH_MODE = ${Boolean(stealthState)};
+const _LEGACY_RATE_KEY = ${legacyRateKeyExpr};
 const _STEALTH_SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
 function _getStealthStore() {
   let st = window[_STEALTH_SYM];
@@ -136,27 +164,21 @@ function _getStealthStore() {
   }
   return st;
 }
-const _wxtzCallRateDelta = _STEALTH_MODE
-  ? (() => {
-      const st = _getStealthStore();
-      if (!st.rateLimiterDelta || typeof st.rateLimiterDelta !== "object") st.rateLimiterDelta = { timestamps: [], heavyTimestamps: [] };
-      return st.rateLimiterDelta;
-    })()
-  : ((window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object")
-      ? window.__wxtzRateLimiterDelta
-      : (window.__wxtzRateLimiterDelta = { timestamps: [], heavyTimestamps: [] }));
-if (!Array.isArray(_wxtzCallRateDelta.timestamps)) _wxtzCallRateDelta.timestamps = [];
-if (!Array.isArray(_wxtzCallRateDelta.heavyTimestamps)) _wxtzCallRateDelta.heavyTimestamps = [];
+const _netCallRateDelta = ${deltaInitExpr};
+if (!Array.isArray(_netCallRateDelta.timestamps)) _netCallRateDelta.timestamps = [];
+if (!Array.isArray(_netCallRateDelta.heavyTimestamps)) _netCallRateDelta.heavyTimestamps = [];
 const SENSITIVE_QUERY_KEY_SET = new Set(${JSON.stringify([...SENSITIVE_QUERY_KEYS])});
 const _originBase = () => (typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "https://fxg.jinritemai.com");
 ${RISK_CLASSIFIER_JS}
 
+const _RT_TOKEN_RE = new RegExp("\\\\b" + "wx" + "tzrt_[A-Za-z0-9_-]{8,}\\\\b", "g");
+const _PAIR_TOKEN_RE = new RegExp("\\\\b" + "wx" + "tz-pair:[A-Za-z0-9_+=/\\\\-]{12,}", "g");
 function redactInPageValue(v) {
   return String(v || "")
     .replace(/\\b(Bearer)\\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
     .replace(/\\beyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]{4,})?\\b/g, "[REDACTED_JWT]")
-    .replace(/\\bwxtzrt_[A-Za-z0-9_-]{8,}\\b/g, "[REDACTED_RT]")
-    .replace(/\\bwxtz-pair:[A-Za-z0-9_+=/\\-]{12,}/g, "[REDACTED_PAIR]")
+    .replace(_RT_TOKEN_RE, "[REDACTED_RT]")
+    .replace(_PAIR_TOKEN_RE, "[REDACTED_PAIR]")
     .replace(/((?:["']?[A-Za-z0-9_-]*(?:__token|token|secret|password|passcode|cookie|authorization|csrf|xsrf|session_?id|sid_tt|sid_guard|uid_tt|ttwid|a_bogus|x-bogus|x_bogus|verifyfp|_?signature|api_?key)["']?)(?:\\s*[:=]\\s*["']?|%3[dDaA](?:%22|%27)?))((?:(?!(?:%26|%23|%20|%22|%27))[^&\\s"',;}{])+)/gi, "$1[REDACTED]")
     .replace(/(?<!\\d)((?:\\+?86[\\s-]?)?)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)/g, "$1$2****$3");
 }
@@ -181,34 +203,26 @@ function sanitizeFlightUrl(rawUrl) {
 function isHeavyGoodsPathInPage(rawUrl) {
   let p = String(rawUrl || "");
   try { p = new URL(p, _originBase()).pathname; } catch {}
-  return WXTZ_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
+  return _NET_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
 }
-function getWxtzFlightLog() {
-  if (_STEALTH_MODE) {
-    const st = _getStealthStore();
-    if (!Array.isArray(st.flightLog)) st.flightLog = [];
-    return st.flightLog;
-  }
-  if (!Array.isArray(window.__wxtzFlightLog)) window.__wxtzFlightLog = [];
-  return window.__wxtzFlightLog;
+function _getNetFlightLog() {
+  ${flightLogBody}
 }
-function pushWxtzFlightRecord(rec) { try { const log = getWxtzFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch {} }
+function _pushNetFlightRecord(rec) { try { const log = _getNetFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch {} }
 
-function getWxtzRateLimiterState() {
+function _getNetRateState() {
   const now = Date.now();
-  const win60 = 60000 + WXTZ_RATE_GUARD_MS;
+  const win60 = 60000 + _NET_RATE_GUARD_MS;
   const filt = (a) => (Array.isArray(a) ? a.filter((t) => typeof t === "number" && Number.isFinite(t) && t >= now - win60 && t <= now) : []);
-  const seedTs = filt(WXTZ_RATE_SEED.timestamps), seedHts = filt(WXTZ_RATE_SEED.heavyTimestamps);
-  const holder = _STEALTH_MODE ? _getStealthStore() : window;
-  const key = _STEALTH_MODE ? "rateLimiter" : "__wxtzRateLimiter";
+  const seedTs = filt(_NET_RATE_SEED.timestamps), seedHts = filt(_NET_RATE_SEED.heavyTimestamps);
+  const holder = ${rateHolderExpr};
+  const key = ${rateKeyExpr};
   if (!holder[key] || typeof holder[key] !== "object") {
     let stored = null;
     try {
-      const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(WXTZ_RATE_STORAGE_KEY) : null;
+      const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(_LEGACY_RATE_KEY) : null;
       if (raw) { const p = JSON.parse(raw); if (p && typeof p === "object") stored = { timestamps: filt(p.timestamps), heavyTimestamps: filt(p.heavyTimestamps) }; }
-      if (_STEALTH_MODE && raw && typeof localStorage !== "undefined" && localStorage && typeof localStorage.removeItem === "function") {
-        localStorage.removeItem(WXTZ_RATE_STORAGE_KEY);
-      }
+      ${storagePurgeStmt}
     } catch {}
     const mergeUnion = (a, b) => [...new Set([...(a || []), ...(b || [])])].sort((x, y) => x - y);
     const baseTs = mergeUnion(stored?.timestamps, seedTs);
@@ -226,31 +240,29 @@ function getWxtzRateLimiterState() {
   }
   return holder[key];
 }
-function peekWxtzRateWaitMs(rawUrl) {
+function _peekNetRateWaitMs(rawUrl) {
   if (isVerifyCenterActive()) return { abortedByCaptcha: true, waitMs: 0 };
-  const st = getWxtzRateLimiterState(), isHeavy = isHeavyGoodsPathInPage(rawUrl), now = Date.now();
-  const win10 = 10000 + WXTZ_RATE_GUARD_MS, win60 = 60000 + WXTZ_RATE_GUARD_MS;
+  const st = _getNetRateState(), isHeavy = isHeavyGoodsPathInPage(rawUrl), now = Date.now();
+  const win10 = 10000 + _NET_RATE_GUARD_MS, win60 = 60000 + _NET_RATE_GUARD_MS;
   st.timestamps = st.timestamps.filter((t) => t >= now - win60 && t <= now);
   st.heavyTimestamps = st.heavyTimestamps.filter((t) => t >= now - win60 && t <= now);
-  const checks = [[st.timestamps.filter((t) => t >= now - win10), win10, WXTZ_RATE_CFG.maxPer10s], [st.timestamps, win60, WXTZ_RATE_CFG.maxPer60s]];
-  if (isHeavy) checks.push([st.heavyTimestamps, win60, WXTZ_RATE_CFG.maxHeavyGoodsPer60s]);
+  const checks = [[st.timestamps.filter((t) => t >= now - win10), win10, _NET_RATE_CFG.maxPer10s], [st.timestamps, win60, _NET_RATE_CFG.maxPer60s]];
+  if (isHeavy) checks.push([st.heavyTimestamps, win60, _NET_RATE_CFG.maxHeavyGoodsPer60s]);
   let waitMs = 0;
   for (const [arr, win, lim] of checks) if (arr.length >= lim) waitMs = Math.max(waitMs, Math.max(1, arr[arr.length - lim] + win - now + 1));
   return { abortedByCaptcha: false, waitMs };
 }
 async function acquireInPageRateSlot(rawUrl) {
-  const st = getWxtzRateLimiterState(), isHeavy = isHeavyGoodsPathInPage(rawUrl);
+  const st = _getNetRateState(), isHeavy = isHeavyGoodsPathInPage(rawUrl);
   const recordSlot = (now) => {
-    st.timestamps.push(now); _wxtzCallRateDelta.timestamps.push(now);
-    if (isHeavy) { st.heavyTimestamps.push(now); _wxtzCallRateDelta.heavyTimestamps.push(now); }
+    st.timestamps.push(now); _netCallRateDelta.timestamps.push(now);
+    if (isHeavy) { st.heavyTimestamps.push(now); _netCallRateDelta.heavyTimestamps.push(now); }
     st.syncedMaxTs = Math.max(st.syncedMaxTs || 0, now);
-    if (!_STEALTH_MODE) {
-      try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(WXTZ_RATE_STORAGE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}
-    }
+    ${storagePersistStmt}
     return { abortedByCaptcha: false };
   };
   for (let guard = 0; guard < 1200; guard++) {
-    const peek = peekWxtzRateWaitMs(rawUrl);
+    const peek = _peekNetRateWaitMs(rawUrl);
     if (peek.abortedByCaptcha) return { abortedByCaptcha: true };
     if (peek.waitMs <= 0) return recordSlot(Date.now());
     await new Promise((r) => setTimeout(r, Math.min(peek.waitMs, 250)));
@@ -353,17 +365,17 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
         if (rc !== undefined && rc !== null && String(rc).trim()) bizCode = String(rc).trim();
       }
     } catch {}
-    pushWxtzFlightRecord({
+    _pushNetFlightRecord({
       ts: Date.now(), method: reqMethod, path: safeReqPath, status: Number(r.status || 0),
       durationMs: Math.max(0, Date.now() - reqStartedAt), ...(bizCode ? { bizCode } : {}),
       riskKind: r.captchaDetected ? "captcha" : r.authRedirected ? "auth_expired" : "ok",
       ...(r.verifyType ? { verifyType: String(r.verifyType) } : {}),
     });
     return (r.captchaDetected || r.authRedirected)
-      ? { ...r, pageUrl: sanitizeFlightUrl(String(location.href || "")), triggerPath: safeReqPath, flightLog: getWxtzFlightLog().slice(-60) } : r;
+      ? { ...r, pageUrl: sanitizeFlightUrl(String(location.href || "")), triggerPath: safeReqPath, flightLog: _getNetFlightLog().slice(-60) } : r;
   };
-  if (!_allowLoginPage && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ captchaDetected: true, reason: "verify_center_page", verifyType: "verify_center" }));
-  if (!_allowLoginPage && WXTZ_AUTH_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
+  if (!_allowLoginPage && _NET_VERIFY_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ captchaDetected: true, reason: "verify_center_page", verifyType: "verify_center" }));
+  if (!_allowLoginPage && _NET_AUTH_REDIRECT_URL_RE.test(String(location.href || ""))) return finalize(fail({ authRedirected: true, reason: "auth_login_page" }));
   if (isVerifyCenterActive()) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_preflight", verifyType: "captcha" }));
   const rateSlot = await acquireInPageRateSlot(reqUrl);
   if (rateSlot.abortedByCaptcha) return finalize(fail({ captchaDetected: true, reason: "vc_is_render_during_rate_wait", verifyType: "captcha" }));
@@ -375,11 +387,11 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     if (isSettled()) return null;
     const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
     const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
-    if (hr.kind === "captcha" || (resp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+    if (hr.kind === "captcha" || (resp.redirected && _NET_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
       settle();
       return fail({ status: resp.status, captchaDetected: true, reason: hr.kind === "captcha" ? hr.reason : "verify_center_redirected", verifyType: hr.kind === "captcha" ? hr.verifyType : "verify_center" });
     }
-    if (hr.kind === "auth_expired" || (resp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+    if (hr.kind === "auth_expired" || (resp.redirected && _NET_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
       settle();
       return fail({ status: resp.status, authRedirected: true, reason: hr.reason || "auth_redirected" });
     }
@@ -393,7 +405,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
       if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
         return fail({ status: resp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" });
       }
-      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && WXTZ_LOGIN_URL_RE.test(head);
+      const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
       return fail({ status: resp.status, authRedirected: isLoginHtml, reason: isLoginHtml ? "auth_html_response" : "invalid_json" });
     }
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
@@ -404,8 +416,8 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     if (!_csrfRetried && (cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
-        const _csrfHolder = _STEALTH_MODE ? _getStealthStore() : window;
-        const _csrfKey = _STEALTH_MODE ? "csrfRefreshInFlight" : "__wxtzCsrfRefreshInFlight";
+        const _csrfHolder = ${csrfHolderExpr};
+        const _csrfKey = ${csrfKeyExpr};
         if (!_csrfHolder[_csrfKey]) {
           _csrfHolder[_csrfKey] = (async () => {
             try {
@@ -418,10 +430,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
               });
               const csrfVh = csrfResp.headers.get("bdturing-verify") || csrfResp.headers.get("x-vc-bdturing-parameters") || null;
               const csrfHr = classifyInPageRisk(csrfResp.status, csrfVh, null, isVerifyCenterActive());
-              if (csrfHr.kind === "captcha" || (csrfResp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
+              if (csrfHr.kind === "captcha" || (csrfResp.redirected && _NET_VERIFY_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
                 return { token: "", status: csrfResp.status, captchaDetected: true, reason: csrfHr.kind === "captcha" ? csrfHr.reason : "verify_center_redirected", verifyType: csrfHr.kind === "captcha" ? csrfHr.verifyType : "verify_center" };
               }
-              if (csrfHr.kind === "auth_expired" || (csrfResp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
+              if (csrfHr.kind === "auth_expired" || (csrfResp.redirected && _NET_AUTH_REDIRECT_URL_RE.test(String(csrfResp.url || "")))) {
                 return { token: "", status: csrfResp.status, authRedirected: true, reason: csrfHr.reason || "auth_redirected" };
               }
               if (csrfResp.status !== 200) return { token: "", status: csrfResp.status, reason: "csrf_http_" + csrfResp.status };
@@ -432,7 +444,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
                 if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
                   return { token: "", status: csrfResp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" };
                 }
-                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && WXTZ_LOGIN_URL_RE.test(head);
+                const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
                 if (isLoginHtml) return { token: "", status: csrfResp.status, authRedirected: true, reason: "auth_html_response" };
                 return { token: "", status: csrfResp.status };
               }

@@ -15,6 +15,63 @@ export type DoudianOutboundWriteAction = "dispatch_submit" | "cancel_pickup" | "
 export interface OutboundRateBudgetConfig {
   maxPer10s: number; maxPer60s: number; maxHeavyGoodsPer60s: number; heavyPathPrefixes?: readonly string[];
 }
+export const STEALTH_PAGE_STATE_SYMBOL_KEY = "app.net.state.v1";
+export function isStealthSessionStateEnabled(): boolean {
+  return process.env.WXTZ_STEALTH_SESSION_STATE !== "0";
+}
+
+export function buildForensicsDrainAndScreenshotSnippet(
+  incidentsDir: string | null | undefined,
+  captchaCondExpr: string,
+  stealthState = isStealthSessionStateEnabled(),
+): string {
+  const cleanDir = incidentsDir?.trim() || "";
+  const drainExpr = stealthState
+    ? `const _st = window[Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)})];
+      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : [];
+      const d = _st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object" ? _st.rateLimiterDelta : null;`
+    : `const _st = window[Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)})];
+      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : (Array.isArray(window["__wx" + "tzFlightLog"]) ? window["__wx" + "tzFlightLog"] : []);
+      const _legDelta = window["__wx" + "tzRateLimiterDelta"];
+      const d = _st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object" ? _st.rateLimiterDelta : (_legDelta && typeof _legDelta === "object" ? _legDelta : null);`;
+  return `
+const _forensicsSnap = await (async () => {
+  let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
+  try {
+    const drained = await page.evaluate(() => {
+      ${drainExpr}
+      const log = rawLog.slice(-60);
+      const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
+      const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
+      if (d) { d.timestamps = []; d.heavyTimestamps = []; }
+      const lastRisk = [...log].reverse().find((r) => r && (r.riskKind === "captcha" || r.riskKind === "auth_expired")) || null;
+      return {
+        flightLog: log,
+        rateDelta: { timestamps: deltaTimestamps, heavyTimestamps: deltaHeavyTimestamps },
+        pageUrl: String(location.href || ""), triggerPath: lastRisk?.path ? String(lastRisk.path) : "", verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
+      };
+    });
+    if (drained && typeof drained === "object") {
+      if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
+      if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
+      if (typeof drained.pageUrl === "string") pageUrl = drained.pageUrl;
+      if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
+      if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
+    }
+  } catch {}
+  if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
+    try {
+      const pathMod = await import("node:path"), tsNow = Date.now();
+      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + 8 * 3600_000).toISOString().slice(0, 10));
+      fs.mkdirSync(shotDir, { recursive: true });
+      const shotFile = pathMod.join(shotDir, "cap_" + tsNow + ".png");
+      if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
+    } catch {}
+  }
+  return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}) };
+})();`;
+}
+
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,

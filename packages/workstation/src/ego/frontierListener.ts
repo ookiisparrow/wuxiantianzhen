@@ -164,11 +164,9 @@ export function classifyFrontierPayload(rawPayload: unknown, nowMs?: number): Fr
 
 export function buildFrontierInstallAndDrainSnippet(): string {
   const stealth = isStealthSessionStateEnabled();
-  return `(() => {
-  const MAX_QUEUE = 100;
-  const _STEALTH = ${Boolean(stealth)};
-  const _SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
-  const _holder = _STEALTH ? (() => {
+  const holderExpr = stealth
+    ? `(() => {
+    const _SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
     let st = window[_SYM];
     if (!st || typeof st !== "object") {
       st = {};
@@ -176,9 +174,15 @@ export function buildFrontierInstallAndDrainSnippet(): string {
       catch { window[_SYM] = st; }
     }
     return st;
-  })() : window;
-  const _qKey = _STEALTH ? "frontierQueue" : "__wxtzFrontierQueue";
-  const _hKey = _STEALTH ? "frontierHook" : "__wxtzFrontierHook";
+  })()`
+    : `window`;
+  const qKey = stealth ? "frontierQueue" : "__wxtzFrontierQueue";
+  const hKey = stealth ? "frontierHook" : "__wxtzFrontierHook";
+  return `(() => {
+  const MAX_QUEUE = 100;
+  const _holder = ${holderExpr};
+  const _qKey = ${JSON.stringify(qKey)};
+  const _hKey = ${JSON.stringify(hKey)};
 ${FRONTIER_CLASSIFIER_JS}
   if (!Array.isArray(_holder[_qKey])) _holder[_qKey] = [];
   let hook = _holder[_hKey];

@@ -113,7 +113,7 @@ export function buildExportTriggerScriptSnippet(params: {
     if (isVerifyCenterActive()) return { ok: false, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证" };
     if ((await acquireInPageRateSlot(reqUrl)).abortedByCaptcha) return { ok: false, status: "needs_human_verify", verifyType: "captcha", reason: "下载等待限流期间触发抖店安全验证" };
     const started = Date.now();
-    const recFlight = (st, riskKind, verifyType) => pushWxtzFlightRecord({
+    const recFlight = (st, riskKind, verifyType) => _pushNetFlightRecord({
       ts: Date.now(), method: String((init && typeof init === "object" && init.method) || "GET").toUpperCase(),
       path: safeReqPath, status: Number(st || 0), durationMs: Math.max(0, Date.now() - started), riskKind, ...(verifyType ? { verifyType } : {}),
     });
@@ -122,14 +122,14 @@ export function buildExportTriggerScriptSnippet(params: {
       if (isSettled()) return null;
       const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
       const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
-      if (hr.kind === "captcha" || (resp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+      if (hr.kind === "captcha" || (resp.redirected && _NET_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
         settle();
         const vt = hr.kind === "captcha" ? hr.verifyType : "verify_center";
         const rs = hr.kind === "captcha" ? hr.reason : "verify_center_redirected";
         recFlight(resp.status, "captcha", vt);
         return { ok: false, status: "needs_human_verify", verifyType: vt, reason: "下载返回触发验证 (" + rs + ")" };
       }
-      if (hr.kind === "auth_expired" || (resp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+      if (hr.kind === "auth_expired" || (resp.redirected && _NET_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
         settle();
         recFlight(resp.status, "auth_expired", "auth_expired");
         return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效" };
@@ -179,7 +179,7 @@ export function buildExportTriggerScriptSnippet(params: {
       }
       const looksLikeHtml = ct.includes("text/html") || trimmedHead.startsWith("<");
       if (looksLikeHtml) {
-        const isLoginHtml = (ct.includes("text/html") || /<html|<!doctype/i.test(trimmedHead.slice(0, 300))) && WXTZ_LOGIN_URL_RE.test(headText.slice(0, 2000));
+        const isLoginHtml = (ct.includes("text/html") || /<html|<!doctype/i.test(trimmedHead.slice(0, 300))) && _NET_LOGIN_URL_RE.test(headText.slice(0, 2000));
         if (isLoginHtml) {
           recFlight(resp.status, "auth_expired", "auth_expired");
           return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效（下载返回登录页 HTML）" };

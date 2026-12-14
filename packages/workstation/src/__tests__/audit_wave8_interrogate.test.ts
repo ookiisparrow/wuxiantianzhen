@@ -1310,7 +1310,7 @@ test("[C-4] getWxtzRateLimiterState takes union of localStorage and WXTZ_RATE_SE
       Headers, AbortController, TextDecoder, URL, URLSearchParams, btoa, atob, setTimeout, clearTimeout, setInterval, clearInterval,
     });
 
-    const res = await vm.runInContext(`(async () => {\n${snippet}\nconst initSt = getWxtzRateLimiterState();\nconst initialTimestamps = initSt.timestamps.slice();\nconst initialHeavyTimestamps = initSt.heavyTimestamps.slice();\nconst r1 = await safeFetchJson("/api/order/tabcnt");\nconst r2 = await safeFetchJson("/api/order/tabcnt");\nreturn { initialTimestamps, initialHeavyTimestamps, r1, r2 };\n})()`, ctx) as {
+    const res = await vm.runInContext(`(async () => {\n${snippet}\nconst initSt = _getNetRateState();\nconst initialTimestamps = initSt.timestamps.slice();\nconst initialHeavyTimestamps = initSt.heavyTimestamps.slice();\nconst r1 = await safeFetchJson("/api/order/tabcnt");\nconst r2 = await safeFetchJson("/api/order/tabcnt");\nreturn { initialTimestamps, initialHeavyTimestamps, r1, r2 };\n})()`, ctx) as {
       initialTimestamps: number[];
       initialHeavyTimestamps: number[];
       r1: { ok: boolean; captchaDetected: boolean };

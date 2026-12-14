@@ -26,7 +26,11 @@ export function buildSharedBrowserArtifacts() {
   const strippedEsm = cleanStripped(stripTypeScriptTypes(tsSource, { mode: "strip" }));
   const adminJs = `// AUTO-GENERATED FROM packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\n${strippedEsm}`;
 
-  const strippedBody = cleanStripped(strippedEsm.replace(/^export\s+(?=(?:const|let|var|function|async\s+function)\b)/gm, ""));
+  const strippedBody = cleanStripped(
+    strippedEsm
+      .replace(/^\/\/[^\n]*$/gm, "")
+      .replace(/^export\s+(?=(?:const|let|var|function|async\s+function)\b)/gm, ""),
+  );
   const rulesVersion = crypto.createHash("sha256").update(strippedBody).digest("hex").slice(0, 12);
   const inPageBody = `(() => {\n  const _rk = Symbol.for("app.rules.v1");\n  const _rv = ${JSON.stringify(rulesVersion)};\n  if (globalThis[_rk] && globalThis[_rk].__version === _rv) return;\n  const _mod = (() => {\n${strippedBody}\nreturn {\n  __version: _rv,\n  DOUDIAN_FALLBACK_CARRIER_ALLOWLIST,\n  CANCELLED_DOUDIAN_TRACK_STATUSES,\n  AFTERSALE_CLOSED_TEXT_STRIP_RE,\n  matchKnownCarrierCode,\n  normalizeCarrierCodeRaw,\n  normalizeCarrierCode,\n  normalizeCarrierCodeForCsv,\n  inferCarrierCodeFromTrackingNo,\n  extractDoudianOrderTags,\n  isCorruptedExcelOrderId,\n  classifyDoudianAftersaleStage,\n  classifyAftersaleStatusText,\n  isClosedDoudianChildSkuItem,\n  hasActiveDoudianItemAftersale,\n};\n  })();\n  try { Object.defineProperty(globalThis, _rk, { value: _mod, enumerable: false, configurable: true }); }\n  catch { globalThis[_rk] = _mod; }\n})();\n`;
   const inPageTs = `// AUTO-GENERATED FROM packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.\n// Run: node scripts/sync-shared-browser.mjs\n\nexport const SHARED_DOUDIAN_RULES_JS: string = ${JSON.stringify(inPageBody)};\n`;

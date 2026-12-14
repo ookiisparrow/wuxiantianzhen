@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { buildFrontierInstallAndDrainSnippet } from "../ego/frontierListener.ts";
+import { DOM_HELPERS_JS } from "../ego/inPageSnippets.ts";
+import { buildForensicsDrainAndScreenshotSnippet } from "../ego/riskForensics.ts";
 import { buildInPageRiskFetchSnippet, isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "../ego/riskGuard.ts";
 import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
 
@@ -101,6 +107,72 @@ test("Wave 2-A: WXTZ_STEALTH_SESSION_STATE=0 rollback switch cleanly restores le
     assert.ok(Array.isArray(win.__wxtzFlightLog) && win.__wxtzFlightLog.length === 1);
     assert.equal(getSetItemCalls(), 1);
     assert.equal(typeof storageData.__wxtz_rate_limiter_v1, "string");
+  } finally {
+    if (prevEnv === undefined) delete process.env.WXTZ_STEALTH_SESSION_STATE;
+    else process.env.WXTZ_STEALTH_SESSION_STATE = prevEnv;
+  }
+});
+
+function walkWorkstationProdTs(dir: string): string[] {
+  const out: string[] = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (["__tests__", "__repro__", "node_modules", "dist"].includes(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...walkWorkstationProdTs(full));
+    else if (ent.isFile() && ent.name.endsWith(".ts")) out.push(full);
+  }
+  return out.sort();
+}
+
+function extractBalancedCallBody(src: string, openParenIdx: number): string {
+  let depth = 0;
+  for (let i = openParenIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return src.slice(openParenIdx + 1, i);
+    }
+  }
+  return src.slice(openParenIdx + 1);
+}
+
+test("Wave 2-A architecture guard: zero /wxtz/i tokens appear in any default-stealth in-page snippet or page.evaluate body", () => {
+  const prevEnv = process.env.WXTZ_STEALTH_SESSION_STATE;
+  delete process.env.WXTZ_STEALTH_SESSION_STATE;
+  try {
+    const snippets: Array<[string, string]> = [
+      ["SHARED_DOUDIAN_RULES_JS", SHARED_DOUDIAN_RULES_JS],
+      ["DOM_HELPERS_JS", DOM_HELPERS_JS],
+      ["buildInPageRiskFetchSnippet", buildInPageRiskFetchSnippet({ maxPer10s: 10, maxPer60s: 30 })],
+      ["buildFrontierInstallAndDrainSnippet", buildFrontierInstallAndDrainSnippet()],
+      ["buildExportTriggerScriptSnippet", buildExportTriggerScriptSnippet({ reportKind: "orders", startSec: 1700000000, endSec: 1700003600, saveDir: "/tmp" })],
+      ["buildForensicsDrainAndScreenshotSnippet", buildForensicsDrainAndScreenshotSnippet("/tmp", "false")],
+    ];
+    const violations: string[] = [];
+    for (const [label, body] of snippets) {
+      const m = body.match(/[^\s"'`()[\]{};,:]*wxtz[^\s"'`()[\]{};,:]*/gi);
+      if (m) {
+        violations.push(`${label}: leaked wxtz token(s) in default-stealth in-page JS (${[...new Set(m)].slice(0, 6).join(", ")}) — store page state under STEALTH_PAGE_STATE_SYMBOL_KEY (${STEALTH_PAGE_STATE_SYMBOL_KEY}) in packages/workstation/src/ego/riskGuard.ts`);
+      }
+    }
+
+    const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    for (const abs of walkWorkstationProdTs(srcRoot)) {
+      const rel = path.relative(srcRoot, abs).replace(/\\/g, "/");
+      const src = fs.readFileSync(abs, "utf8");
+      const re = /\bpage\.evaluate\s*\(/g;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(src)) !== null) {
+        const body = extractBalancedCallBody(src, match.index + match[0].length - 1);
+        const leak = body.match(/(?:window|globalThis)\.__wxtz\w*|["']__wxtz\w*["']/g);
+        if (leak) {
+          violations.push(`${rel}: raw page.evaluate() references ${[...new Set(leak)].join(", ")} — resolve stealth vs legacy outside page.evaluate using STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
+        }
+      }
+    }
+
+    assert.deepEqual(violations, [], violations.join("\n"));
   } finally {
     if (prevEnv === undefined) delete process.env.WXTZ_STEALTH_SESSION_STATE;
     else process.env.WXTZ_STEALTH_SESSION_STATE = prevEnv;

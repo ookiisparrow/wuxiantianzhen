@@ -51,6 +51,7 @@ import {
 } from "./ego/inPageSnippets.ts";
 import {
   assertLiveDoudianWriteAllowed,
+  buildForensicsDrainAndScreenshotSnippet,
   DEFAULT_OUTBOUND_RATE_BUDGET,
   DoudianOutboundLimiter,
   type DoudianOutboundWriteAction,
@@ -530,53 +531,6 @@ function resolveInPageRateBudget(explicit?: Partial<OutboundRateBudgetConfig>): 
   };
 }
 
-function buildForensicsDrainAndScreenshotSnippet(incidentsDir: string | null | undefined, captchaCondExpr: string): string {
-  const cleanDir = incidentsDir?.trim() || "";
-  return `
-const _wxtzForensics = await (async () => {
-  let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
-  try {
-    const drained = await page.evaluate(() => {
-      const _st = window[Symbol.for("app.net.state.v1")];
-      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : (Array.isArray(window.__wxtzFlightLog) ? window.__wxtzFlightLog : []);
-      const log = rawLog.slice(-60);
-      const d = (_st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object")
-        ? _st.rateLimiterDelta
-        : (window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object" ? window.__wxtzRateLimiterDelta : null);
-      const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
-      const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
-      if (d) {
-        d.timestamps = [];
-        d.heavyTimestamps = [];
-      }
-      const lastRisk = [...log].reverse().find((r) => r && (r.riskKind === "captcha" || r.riskKind === "auth_expired")) || null;
-      return {
-        flightLog: log,
-        rateDelta: { timestamps: deltaTimestamps, heavyTimestamps: deltaHeavyTimestamps },
-        pageUrl: String(location.href || ""), triggerPath: lastRisk?.path ? String(lastRisk.path) : "", verifyType: lastRisk?.verifyType ? String(lastRisk.verifyType) : "",
-      };
-    });
-    if (drained && typeof drained === "object") {
-      if (Array.isArray(drained.flightLog)) flightLog = drained.flightLog;
-      if (drained.rateDelta && typeof drained.rateDelta === "object") rateDelta = drained.rateDelta;
-      if (typeof drained.pageUrl === "string") pageUrl = drained.pageUrl;
-      if (typeof drained.triggerPath === "string") triggerPath = drained.triggerPath;
-      if (typeof drained.verifyType === "string") verifyType = drained.verifyType;
-    }
-  } catch {}
-  if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
-    try {
-      const pathMod = await import("node:path"), tsNow = Date.now();
-      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + 8 * 3600_000).toISOString().slice(0, 10));
-      fs.mkdirSync(shotDir, { recursive: true });
-      const shotFile = pathMod.join(shotDir, "cap_" + tsNow + ".png");
-      if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
-    } catch {}
-  }
-  return { flightLog, rateDelta, ...(pageUrl ? { pageUrl } : {}), ...(triggerPath ? { triggerPath } : {}), ...(verifyType ? { verifyType } : {}), ...(screenshotPath ? { screenshotPath } : {}) };
-})();`;
-}
-
 export function parseDeltaProbeBodies(
   raw: {
     authBlockedBeforeProbe?: boolean; ok?: boolean; checkedAt?: number; durationMs?: number;
@@ -965,7 +919,7 @@ let _keepPage = false;
 const _out = await (async () => {\n${cfg.buildBody()}\n})();
 ${cfg.captchaExpr !== undefined ? buildForensicsDrainAndScreenshotSnippet(incidentsDir, cfg.captchaExpr) : ""}
 ${cfg.customFinishSnippet ?? (cfg.skipFinish ? "" : `if (_keepPage) { if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME]; await task.finish({ keep: [page.label] }); } else { ${finishSnippet} }`)}
-fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !== undefined ? "{ ..._out, _forensics: _wxtzForensics }" : "_out"}), "utf8");`,
+fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !== undefined ? "{ ..._out, _forensics: _forensicsSnap }" : "_out"}), "utf8");`,
       { timeoutMs: cfg.timeoutMs, retryOnSleep: cfg.retryOnSleep, ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}) },
     );
     return cfg.forensicsSource ? ingestTransportForensics(cfg.forensicsSource, raw, cfg.riskFlags?.(raw)) : raw;
@@ -1067,7 +1021,7 @@ const waitNodeRateSlot = async (url) => {
   for (let g = 0; g < 240; g++) {
     const peek = await page.evaluate((u) => {
       ${inPageRisk}
-      return peekWxtzRateWaitMs(u);
+      return _peekNetRateWaitMs(u);
     }, url);
     if (peek?.abortedByCaptcha) return { abortedByCaptcha: true };
     if (!peek || !(peek.waitMs > 0)) return { abortedByCaptcha: false };
