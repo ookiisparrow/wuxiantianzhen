@@ -31,10 +31,12 @@ export const adminHealthRoutes: RouteMap = {
     const criticalHaltReason = typeof p.criticalHaltReason === "string" ? redactSensitiveText(p.criticalHaltReason).trim().slice(0, 300) : "";
     const hasAlertWebhook = p.hasAlertWebhook === true;
     const normalizedShop = normalizeDoudianShopId(shopId);
-    const [prevHbDoc, pendingCancelPkgs, scheduledShips] = await Promise.all([
+    const [prevHbDoc, pendingCancelPkgs, scheduledShips, watchdogCronDoc, dispatchCronDoc] = await Promise.all([
       ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", aftersaleState: "cancel_pickup_pending" }),
       ctx.db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { status: "pickup_scheduled" }),
+      ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog"),
+      ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
     ]);
     const matchedCancelIds = new Set(
       pendingCancelPkgs
@@ -52,21 +54,27 @@ export const adminHealthRoutes: RouteMap = {
     }
     const prevRiskPaused = readConfigValue<boolean>(prevHbDoc, "riskPaused", false);
     const prevRiskPausedSinceAt = readConfigValue<unknown>(prevHbDoc, "riskPausedSinceAt", undefined);
-    const incomingRiskPausedAt = typeof p.riskPausedAt === "number" && Number.isSafeInteger(p.riskPausedAt) && p.riskPausedAt > 0
-      ? Math.min(p.riskPausedAt, now)
-      : undefined;
+    // Anchor riskPausedSinceAt exclusively to cloud server `now` on state transition (ignore client wall clock).
     const riskPausedSinceAt = riskPaused
-      ? (incomingRiskPausedAt ?? (prevRiskPaused && typeof prevRiskPausedSinceAt === "number" ? prevRiskPausedSinceAt : now))
+      ? (prevRiskPaused && typeof prevRiskPausedSinceAt === "number" && Number.isFinite(prevRiskPausedSinceAt) && prevRiskPausedSinceAt > 0
+          ? prevRiskPausedSinceAt
+          : now)
       : null;
     const prevCriticalHaltReason = readConfigValue<string>(prevHbDoc, "criticalHaltReason", "");
     const prevCriticalHaltAt = readConfigValue<unknown>(prevHbDoc, "criticalHaltAt", undefined) ?? readConfigValue<unknown>(prevHbDoc, "criticalHaltSinceAt", undefined);
-    const rawIncomingHaltAt = p.criticalHaltSinceAt ?? p.criticalHaltAt;
-    const incomingCriticalHaltAt = typeof rawIncomingHaltAt === "number" && Number.isSafeInteger(rawIncomingHaltAt) && rawIncomingHaltAt > 0
-      ? Math.min(rawIncomingHaltAt, now)
-      : undefined;
+    // Anchor criticalHaltAt exclusively to cloud server `now` on state transition (ignore client wall clock).
     const criticalHaltAt = criticalHaltReason
-      ? (incomingCriticalHaltAt ?? (prevCriticalHaltReason && typeof prevCriticalHaltAt === "number" ? prevCriticalHaltAt : now))
+      ? (prevCriticalHaltReason && typeof prevCriticalHaltAt === "number" && Number.isFinite(prevCriticalHaltAt) && prevCriticalHaltAt > 0
+          ? prevCriticalHaltAt
+          : now)
       : null;
+    const prevAutopilotEnabled = readConfigValue<unknown>(prevHbDoc, "autopilotEnabled", undefined);
+    const prevAutopilotDisabledSinceAt = readConfigValue<unknown>(prevHbDoc, "autopilotDisabledSinceAt", undefined);
+    const autopilotDisabledSinceAt = autopilotEnabled
+      ? null
+      : (prevAutopilotEnabled === false && typeof prevAutopilotDisabledSinceAt === "number" && Number.isFinite(prevAutopilotDisabledSinceAt) && prevAutopilotDisabledSinceAt > 0
+          ? prevAutopilotDisabledSinceAt
+          : now);
     await mergeSystemConfig(
       ctx.db,
       "workstationHeartbeat",
@@ -74,15 +82,32 @@ export const adminHealthRoutes: RouteMap = {
         shopId,
         phase,
         autopilotEnabled,
+        autopilotDisabledSinceAt,
         running,
         riskPaused,
         riskPausedSinceAt,
-        ...(!riskPaused || riskPausedSinceAt !== prevRiskPausedSinceAt ? { riskPauseAlertedSinceAt: null, riskPauseSmsAlertedSinceAt: null, riskPauseWebhookAlertedSinceAt: null } : {}),
+        ...(!riskPaused || riskPausedSinceAt !== prevRiskPausedSinceAt
+          ? {
+              riskPauseAlertedSinceAt: null,
+              riskPauseSmsAlertedSinceAt: null,
+              riskPauseWebhookAlertedSinceAt: null,
+              riskPauseSmsLastAlertedAt: null,
+              riskPauseWebhookLastAlertedAt: null,
+            }
+          : {}),
         riskReason,
         criticalHaltReason: criticalHaltReason || null,
         criticalHaltAt,
         criticalHaltSinceAt: criticalHaltAt,
-        ...(!criticalHaltReason || criticalHaltAt !== prevCriticalHaltAt ? { criticalHaltAlertedAt: null, criticalHaltSmsAlertedAt: null, criticalHaltWebhookAlertedAt: null } : {}),
+        ...(!criticalHaltReason || criticalHaltAt !== prevCriticalHaltAt
+          ? {
+              criticalHaltAlertedAt: null,
+              criticalHaltSmsAlertedAt: null,
+              criticalHaltWebhookAlertedAt: null,
+              criticalHaltSmsLastAlertedAt: null,
+              criticalHaltWebhookLastAlertedAt: null,
+            }
+          : {}),
         hasAlertWebhook,
         lastHeartbeatAt: now,
         updatedAt: now,
@@ -91,7 +116,15 @@ export const adminHealthRoutes: RouteMap = {
       undefined,
       "workstation",
     );
-    return { ok: true, shopId, lastHeartbeatAt: now, pendingCancelPickupCount: matchedCancelIds.size };
+    const readLastOkAt = (doc: SystemConfigDoc | null): number | null => {
+      const raw = readConfigValue<unknown>(doc, "lastSucceededAt", null);
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null;
+    };
+    const cloudCron = {
+      fiveMinuteWatchdogLastOkAt: readLastOkAt(watchdogCronDoc),
+      dispatchTickLastOkAt: readLastOkAt(dispatchCronDoc),
+    };
+    return { ok: true, shopId, lastHeartbeatAt: now, pendingCancelPickupCount: matchedCancelIds.size, cloudCron };
   },
   "admin.listDeadLetters": async ({ ctx, now }, p) => {
     await requireAdminSession(ctx, now);

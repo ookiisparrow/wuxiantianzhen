@@ -4,7 +4,7 @@ import {
   checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
   type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SettlementBatchDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "./config.ts";
+import { DEFAULT_SETTINGS_VALUES, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
 import type { DbAdapter } from "./db.ts";
 
@@ -128,11 +128,15 @@ export async function resolveDeadLetter(db: DbAdapter, p: { id: string; resolved
   return toDeadLetterRecord(updated);
 }
 export const WORKSTATION_HEARTBEAT_STALE_MS = 30 * 60_000;
+export const WORKSTATION_PROD_STANDBY_MAX_MS = 2 * HOUR_MS;
+export const FIVE_MINUTE_WATCHDOG_STALE_MS = 20 * MINUTE_MS;
+export const DISPATCH_TICK_STALE_MS = 90 * MINUTE_MS;
+export const DISPATCH_TICK_OFFHOURS_STALE_MS = 14 * HOUR_MS;
 export type HealthSeverity = "green" | "yellow" | "red";
 export interface HealthCheckItem { status: HealthSeverity; summary: string; metrics: Record<string, unknown> }
 export interface SystemHealthReport {
   healthy: boolean; status: HealthSeverity; checkedAt: number;
-  checks: { ledgerReconcile: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem; workstationHeartbeat: HealthCheckItem };
+  checks: { ledgerReconcile: HealthCheckItem; cloudCrons: HealthCheckItem; deadLetters: HealthCheckItem; manualBacklog: HealthCheckItem; analyticsFreshness: HealthCheckItem; doudianSlots: HealthCheckItem; taxHeadroom: HealthCheckItem; workstationHeartbeat: HealthCheckItem };
 }
 const SEVERITY_RANK: Record<HealthSeverity, number> = { green: 0, yellow: 1, red: 2 };
 function isActiveAdminDeviceSession(doc: SystemConfigDoc, now: number): boolean {
@@ -156,25 +160,39 @@ function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {
 export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: number; currentMonthSalesFen: number; envStage?: EnvStage }): Promise<SystemHealthReport> {
   const now = opts.nowUtcMs ?? Date.now();
   const [
-    reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, d1Used, d2Used, workstationHbDoc,
-    deviceSessionDocs, cronSettleDoc, cronDueDoc, cronWeeklyDoc,
+    reconcileDoc, analyticsDoc, openDlq, manualHoldPkgs, needsAdminReviews, finCfg, dispCfg, d1Used, d2Used, workstationHbDoc,
+    deviceSessionDocs, cronSettleDoc, cronDueDoc, cronWeeklyDoc, cronDispatchDoc, cronWatchdogDoc,
   ] = await Promise.all([
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile"), db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "analyticsSnapshot"),
     listOpenDeadLetters(db, 50), db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }, undefined, { limit: 100 }),
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }, undefined, { limit: 100 }),
-    getTypedConfig(db, "finance"), countOccupiedDoudianShopSlots(db, "D1"), countOccupiedDoudianShopSlots(db, "D2"),
+    getTypedConfig(db, "finance"), getTypedConfig(db, "dispatch"), countOccupiedDoudianShopSlots(db, "D1"), countOccupiedDoudianShopSlots(db, "D2"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat"),
     db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, (d) => d._id.startsWith("admin_device_session:")),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dailySettleAndReconcile"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dailyDueAndStockAlert"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_weeklyGovernance"),
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
+    db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_fiveMinuteWatchdog"),
   ]);
   const recVal = (reconcileDoc?.value ?? {}) as Record<string, unknown>;
-  const recMismatch = typeof recVal.mismatchCount === "number" ? recVal.mismatchCount : 0, recOk = recVal.ok !== false && recMismatch === 0;
+  const recMismatch = typeof recVal.mismatchCount === "number" ? recVal.mismatchCount : 0;
+  const recSettleFailed = typeof recVal.failedCount === "number" ? recVal.failedCount : 0;
+  const recOk = recVal.ok !== false && recMismatch === 0 && recSettleFailed === 0;
   const recAt = typeof recVal.reconciledAt === "number" ? recVal.reconciledAt : null, recAgeHours = recAt !== null ? Number(((now - recAt) / HOUR_MS).toFixed(1)) : null;
   let ledgerStatus: HealthSeverity = !recOk ? "red" : recAgeHours !== null && recAgeHours > 36 ? "yellow" : "green";
-  let ledgerSummary = !recOk ? `日终对账发现 ${recMismatch} 处账实差异` : recAt === null ? "尚未执行首次日终对账" : recAgeHours! > 36 ? `最近对账已超过 ${recAgeHours} 小时` : "复式账本 0 差额";
-  const ledgerMetrics: Record<string, unknown> = { ok: recOk, mismatchCount: recMismatch, reconciledAt: recAt, ageHours: recAgeHours };
+  let ledgerSummary = !recOk
+    ? (recMismatch > 0 && recSettleFailed > 0
+        ? `日终对账发现 ${recMismatch} 处账实差异且 ${recSettleFailed} 个包裹结算失败`
+        : recSettleFailed > 0
+          ? `日终结算存在 ${recSettleFailed} 个包裹结算失败`
+          : `日终对账发现 ${recMismatch} 处账实差异`)
+    : recAt === null
+      ? "尚未执行首次日终对账"
+      : recAgeHours! > 36
+        ? `最近对账已超过 ${recAgeHours} 小时`
+        : "复式账本 0 差额";
+  const ledgerMetrics: Record<string, unknown> = { ok: recOk, mismatchCount: recMismatch, settleFailedCount: recSettleFailed, reconciledAt: recAt, ageHours: recAgeHours };
   const summarizeCronDoc = (doc: SystemConfigDoc | null) => {
     if (!doc) return undefined;
     const v = (doc.value && typeof doc.value === "object" && !Array.isArray(doc.value) ? doc.value : doc) as Record<string, unknown>;
@@ -184,38 +202,119 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
       attempts: typeof v.attempts === "number" ? v.attempts : 0,
       startedAt: typeof v.startedAt === "number" ? v.startedAt : null,
       lastSucceededPeriodKey: typeof v.lastSucceededPeriodKey === "string" ? v.lastSucceededPeriodKey : null,
+      lastSucceededAt: typeof v.lastSucceededAt === "number" && Number.isFinite(v.lastSucceededAt) ? v.lastSucceededAt : null,
       lastError: typeof v.lastError === "string" ? v.lastError : null,
     };
   };
   const cronSettleInfo = summarizeCronDoc(cronSettleDoc);
   const cronDueInfo = summarizeCronDoc(cronDueDoc);
   const cronWeeklyInfo = summarizeCronDoc(cronWeeklyDoc);
-  if (cronSettleInfo || cronDueInfo || cronWeeklyInfo) {
+  const cronDispatchInfo = summarizeCronDoc(cronDispatchDoc);
+  const cronWatchdogInfo = summarizeCronDoc(cronWatchdogDoc);
+  if (cronSettleInfo || cronDueInfo || cronWeeklyInfo || cronDispatchInfo || cronWatchdogInfo) {
     ledgerMetrics.cronJobs = {
       ...(cronSettleInfo ? { dailySettleAndReconcile: cronSettleInfo } : {}),
       ...(cronDueInfo ? { dailyDueAndStockAlert: cronDueInfo } : {}),
       ...(cronWeeklyInfo ? { weeklyGovernance: cronWeeklyInfo } : {}),
+      ...(cronDispatchInfo ? { dispatchTick: cronDispatchInfo } : {}),
+      ...(cronWatchdogInfo ? { fiveMinuteWatchdog: cronWatchdogInfo } : {}),
     };
   }
-  if (cronSettleInfo) {
-    const isFailed = cronSettleInfo.status === "failed";
-    const isStaleRunning = cronSettleInfo.status === "running" && cronSettleInfo.startedAt !== null && now - cronSettleInfo.startedAt > 10 * MINUTE_MS;
+  const trackedScheduledCrons: ReadonlyArray<{ key: string; label: string; info: ReturnType<typeof summarizeCronDoc> }> = [
+    { key: "dailySettleAndReconcile", label: "日终结算对账", info: cronSettleInfo },
+    { key: "dailyDueAndStockAlert", label: "每日临期与税务告警", info: cronDueInfo },
+    { key: "weeklyGovernance", label: "每周治理", info: cronWeeklyInfo },
+  ];
+  const cronIssues: string[] = [];
+  let cloudCronsStatus: HealthSeverity = "green";
+  const escalateCloudCrons = (sev: HealthSeverity, msg: string) => {
+    cronIssues.push(msg);
+    if (SEVERITY_RANK[sev] > SEVERITY_RANK[cloudCronsStatus]) cloudCronsStatus = sev;
+  };
+  for (const item of trackedScheduledCrons) {
+    if (!item.info) continue;
+    const isFailed = item.info.status === "failed";
+    const isStaleRunning = item.info.status === "running" && item.info.startedAt !== null && now - item.info.startedAt > 10 * MINUTE_MS;
     if (isFailed || isStaleRunning) {
-      const escalated: HealthSeverity = cronSettleInfo.attempts >= 3 ? "red" : "yellow";
+      const escalated: HealthSeverity = item.info.attempts >= 3 ? "red" : "yellow";
+      const issueMsg = isFailed
+        ? `${item.label}定时任务失败（第 ${item.info.attempts} 次）：${item.info.lastError || "未知错误"}`
+        : `${item.label}定时任务执行超时卡滞（已运行超过 10 分钟）`;
+      escalateCloudCrons(escalated, issueMsg);
       if (SEVERITY_RANK[escalated] > SEVERITY_RANK[ledgerStatus]) {
         ledgerStatus = escalated;
-        if (recOk) {
-          ledgerSummary = isFailed
-            ? `日终结算对账定时任务失败（第 ${cronSettleInfo.attempts} 次）：${cronSettleInfo.lastError || "未知错误"}`
-            : "日终结算对账定时任务执行超时卡滞（已运行超过 10 分钟）";
-        }
+        if (recOk) ledgerSummary = issueMsg;
       }
-      ledgerMetrics.cronJobStatus = cronSettleInfo.status;
-      ledgerMetrics.cronJobPeriodKey = cronSettleInfo.periodKey;
-      ledgerMetrics.cronJobAttempts = cronSettleInfo.attempts;
-      ledgerMetrics.cronJobLastError = cronSettleInfo.lastError;
+      if (ledgerMetrics.cronJobStatus === undefined || item.key === "dailySettleAndReconcile") {
+        ledgerMetrics.cronJobKey = item.key;
+        ledgerMetrics.cronJobStatus = item.info.status;
+        ledgerMetrics.cronJobPeriodKey = item.info.periodKey;
+        ledgerMetrics.cronJobAttempts = item.info.attempts;
+        ledgerMetrics.cronJobLastError = item.info.lastError;
+      }
     }
   }
+  const isProdStage = opts.envStage === "prod";
+  const wdLastOkAt = cronWatchdogInfo?.lastSucceededAt ?? null;
+  const wdAgeMin = wdLastOkAt !== null ? Number((Math.max(0, now - wdLastOkAt) / MINUTE_MS).toFixed(1)) : null;
+  if (!cronWatchdogInfo || wdLastOkAt === null) {
+    if (cronWatchdogInfo?.status === "failed") {
+      escalateCloudCrons("red", `5 分钟云端巡检执行失败：${cronWatchdogInfo.lastError || "未知错误"}`);
+    } else if (isProdStage) {
+      escalateCloudCrons("red", "缺少 5 分钟云端巡检成功信号（cronJob_fiveMinuteWatchdog 未上报）");
+    }
+  } else if (cronWatchdogInfo.status === "failed") {
+    escalateCloudCrons("red", `5 分钟云端巡检最近一次失败：${cronWatchdogInfo.lastError || "未知错误"}`);
+  } else if (now - wdLastOkAt > FIVE_MINUTE_WATCHDOG_STALE_MS) {
+    escalateCloudCrons("red", `5 分钟云端巡检已失联 ${wdAgeMin} 分钟（超 20 分钟阈值）`);
+  }
+  const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
+  const inDispatchWindow = isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end);
+  const dtLastOkAt = cronDispatchInfo?.lastSucceededAt ?? null;
+  const dtAgeMin = dtLastOkAt !== null ? Number((Math.max(0, now - dtLastOkAt) / MINUTE_MS).toFixed(1)) : null;
+  if (!cronDispatchInfo || dtLastOkAt === null) {
+    if (cronDispatchInfo?.status === "failed") {
+      escalateCloudCrons(cronDispatchInfo.attempts >= 3 ? "red" : "yellow", `整点派单定时任务失败（第 ${cronDispatchInfo.attempts} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
+    } else if (isProdStage) {
+      escalateCloudCrons("red", "缺少整点派单定时任务成功信号（cronJob_dispatchTick 未上报）");
+    }
+  } else {
+    const dtFailed = cronDispatchInfo.status === "failed";
+    const dtStaleRunning = cronDispatchInfo.status === "running" && cronDispatchInfo.startedAt !== null && now - cronDispatchInfo.startedAt > 10 * MINUTE_MS;
+    if (dtFailed) {
+      escalateCloudCrons(cronDispatchInfo.attempts >= 3 ? "red" : "yellow", `整点派单定时任务失败（第 ${cronDispatchInfo.attempts} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
+    } else if (dtStaleRunning) {
+      escalateCloudCrons("yellow", "整点派单定时任务执行超时卡滞（已运行超过 10 分钟）");
+    }
+    const dtStaleThreshold = inDispatchWindow ? DISPATCH_TICK_STALE_MS : DISPATCH_TICK_OFFHOURS_STALE_MS;
+    if (now - dtLastOkAt > dtStaleThreshold) {
+      escalateCloudCrons("red", `整点派单定时任务已超过 ${dtAgeMin} 分钟未成功`);
+    }
+  }
+  const cloudCrons: HealthCheckItem = {
+    status: cloudCronsStatus,
+    summary: cronIssues.length > 0 ? cronIssues[0]! : "云端定时任务心跳与执行均正常",
+    metrics: {
+      inDispatchWindow,
+      issues: cronIssues,
+      fiveMinuteWatchdog: {
+        status: cronWatchdogInfo?.status ?? "missing",
+        lastSucceededAt: wdLastOkAt,
+        ageMin: wdAgeMin,
+        lastError: cronWatchdogInfo?.lastError ?? null,
+      },
+      dispatchTick: {
+        status: cronDispatchInfo?.status ?? "missing",
+        lastSucceededAt: dtLastOkAt,
+        ageMin: dtAgeMin,
+        attempts: cronDispatchInfo?.attempts ?? 0,
+        lastError: cronDispatchInfo?.lastError ?? null,
+      },
+      dailySettleAndReconcile: cronSettleInfo ?? null,
+      dailyDueAndStockAlert: cronDueInfo ?? null,
+      weeklyGovernance: cronWeeklyInfo ?? null,
+    },
+  };
   const ledgerReconcile: HealthCheckItem = {
     status: ledgerStatus,
     summary: ledgerSummary,
@@ -329,6 +428,10 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     const criticalHaltReason = typeof hb.criticalHaltReason === "string" ? hb.criticalHaltReason.trim() : "";
     const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
     const hasAlertWebhook = hb.hasAlertWebhook === true;
+    const autopilotDisabledSinceAt = typeof hb.autopilotDisabledSinceAt === "number" && Number.isFinite(hb.autopilotDisabledSinceAt)
+      ? hb.autopilotDisabledSinceAt
+      : lastHeartbeatAt;
+    const disabledMs = !autopilotEnabled ? Math.max(0, now - autopilotDisabledSinceAt) : 0;
     if (criticalHaltReason) {
       workstationHeartbeat = {
         status: "red",
@@ -340,6 +443,19 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
         status: "red",
         summary: `自动发件工作站已失联 ${ageMin} 分钟（超 30 分钟阈值）`,
         metrics: { state: "stale", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: true, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
+      };
+    } else if (!autopilotEnabled && isProdStage && ageMs > WORKSTATION_PROD_STANDBY_MAX_MS) {
+      workstationHeartbeat = {
+        status: "red",
+        summary: `生产环境自动发件工作站已停用且失联 ${ageMin} 分钟（超 2 小时阈值）`,
+        metrics: { state: "stale_standby", lastHeartbeatAt, ageMin, shopId, phase, autopilotEnabled: false, autopilotDisabledSinceAt, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
+      };
+    } else if (!autopilotEnabled && isProdStage && disabledMs > WORKSTATION_PROD_STANDBY_MAX_MS) {
+      const disabledMin = Number((disabledMs / 60_000).toFixed(1));
+      workstationHeartbeat = {
+        status: "yellow",
+        summary: `生产环境自动发件工作站已停用 ${disabledMin} 分钟（超 2 小时阈值）`,
+        metrics: { state: "autopilot_disabled_prolonged", lastHeartbeatAt, ageMin, disabledMin, shopId, phase, autopilotEnabled: false, autopilotDisabledSinceAt, running, riskPaused, riskReason, ...(riskPausedAt !== undefined ? { riskPausedAt } : {}), hasAlertWebhook },
       };
     } else if (riskPaused) {
       workstationHeartbeat = {
@@ -355,7 +471,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
       };
     }
   }
-  const checks = { ledgerReconcile, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom, workstationHeartbeat };
+  const checks = { ledgerReconcile, cloudCrons, deadLetters, manualBacklog, analyticsFreshness, doudianSlots, taxHeadroom, workstationHeartbeat };
   const status = Object.values(checks).map((c) => c.status).reduce<HealthSeverity>((w, s) => (SEVERITY_RANK[s] > SEVERITY_RANK[w] ? s : w), "green");
   return { healthy: status !== "red", status, checkedAt: now, checks };
 }
