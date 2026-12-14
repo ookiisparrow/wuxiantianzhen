@@ -248,3 +248,81 @@ test("Architecture guard: no forbidden high-CVE or copyleft dependencies in pack
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+type RatchetCheckResult = {
+  ok: boolean;
+  violations: string[];
+  measured: {
+    swallowedErrors: Record<string, number>;
+    watchedFileLines: Record<string, number>;
+    allFileLines: Record<string, number>;
+    r6ClassBans: Record<string, number>;
+  };
+  baseline: {
+    defaultMaxFileLines: number;
+    swallowedErrors: Record<string, number>;
+    watchedFileLines: Record<string, number>;
+    fileLineAllowlist: Record<string, number>;
+    r6ClassBans: Record<string, number>;
+  };
+};
+
+type RatchetModule = {
+  checkRatchet: (opts?: { packages?: readonly string[]; checkR6?: boolean }) => RatchetCheckResult;
+  buildUpdatedBaseline: (opts?: { baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
+  loadBaseline: () => RatchetCheckResult["baseline"];
+};
+
+async function loadRatchetModule(): Promise<RatchetModule> {
+  const url = pathToFileURL(path.join(ROOT, "scripts/audit/ratchet.mjs")).href;
+  return (await import(url)) as RatchetModule;
+}
+
+test("Ratchet guard (shared+cloud): swallowed-error counts stay <= scripts/audit/ratchet-baseline.json", async () => {
+  const { checkRatchet } = await loadRatchetModule();
+  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  const swallowedViolations = res.violations.filter((v) => v.startsWith("swallowedErrors."));
+  assert.deepEqual(swallowedViolations, [], swallowedViolations.join("\n"));
+});
+
+test("Ratchet guard (shared+cloud): watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
+  const { checkRatchet } = await loadRatchetModule();
+  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: false });
+  const lineViolations = res.violations.filter(
+    (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
+  );
+  assert.deepEqual(lineViolations, [], lineViolations.join("\n"));
+});
+
+test("Ratchet guard (R6 class bans): ORDER_PACKAGES status $in literals outside stateWatch.ts and direct postAlertWebhook calls stay <= baseline", async () => {
+  const { checkRatchet } = await loadRatchetModule();
+  const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: true });
+  const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
+  assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
+});
+
+test("Ratchet guard (audit script): --update refuses to raise baseline numbers without --allow-increase", async () => {
+  const os = await import("node:os");
+  const { buildUpdatedBaseline, loadBaseline } = await loadRatchetModule();
+  const realBase = loadBaseline();
+  const tmpFile = path.join(os.tmpdir(), `wxtz-ratchet-test-${process.pid}-${Date.now()}.json`);
+  try {
+    const stricter = {
+      ...realBase,
+      swallowedErrors: {
+        ...realBase.swallowedErrors,
+        cloud: Math.max(0, (realBase.swallowedErrors.cloud ?? 1) - 1),
+      },
+    };
+    fs.writeFileSync(tmpFile, JSON.stringify(stricter, null, 2), "utf8");
+    if ((realBase.swallowedErrors.cloud ?? 0) > 0) {
+      const blocked = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: false });
+      assert.equal(blocked.ok, false, "Expected upward baseline update to be refused without allowIncrease");
+      assert.ok(blocked.increases.some((s) => s.includes("swallowedErrors.cloud")));
+      const allowed = buildUpdatedBaseline({ baselinePath: tmpFile, allowIncrease: true });
+      assert.equal(allowed.ok, true, "Expected allowIncrease=true to permit baseline update");
+    }
+  } finally {
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+  }
+});

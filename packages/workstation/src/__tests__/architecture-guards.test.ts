@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
 import { DOUDIAN_PICKED_UP_ROW_RE } from "../rules/doudianRiskRules.ts";
 import { DEFAULT_PRIMARY_CARRIER } from "../rules/shipDefaults.ts";
@@ -84,4 +84,40 @@ void test("Workstation architecture guard: server.ts task executor enforces exha
   const serverSrc = fs.readFileSync(path.join(SRC_DIR, "server.ts"), "utf8");
   assert.match(serverSrc, /switch\s*\(\s*task\.kind\s*\)/);
   assert.match(serverSrc, /const\s+_exhaustive:\s*never\s*=\s*task\.kind/);
+});
+
+type WorkstationRatchetModule = {
+  checkRatchet: (opts?: { packages?: readonly string[]; checkR6?: boolean }) => {
+    ok: boolean;
+    violations: string[];
+  };
+};
+
+async function loadWorkstationRatchet(): Promise<WorkstationRatchetModule> {
+  const rootDir = path.resolve(SRC_DIR, "../../..");
+  const url = pathToFileURL(path.join(rootDir, "scripts/audit/ratchet.mjs")).href;
+  return (await import(url)) as WorkstationRatchetModule;
+}
+
+void test("Workstation ratchet guard: swallowed-error count stays <= scripts/audit/ratchet-baseline.json", async () => {
+  const { checkRatchet } = await loadWorkstationRatchet();
+  const res = checkRatchet({ packages: ["workstation"], checkR6: false });
+  const swallowedViolations = res.violations.filter((v) => v.startsWith("swallowedErrors."));
+  assert.deepEqual(swallowedViolations, [], swallowedViolations.join("\n"));
+});
+
+void test("Workstation ratchet guard: watched file line counts and 1200-line ceiling stay <= scripts/audit/ratchet-baseline.json", async () => {
+  const { checkRatchet } = await loadWorkstationRatchet();
+  const res = checkRatchet({ packages: ["workstation"], checkR6: false });
+  const lineViolations = res.violations.filter(
+    (v) => v.startsWith("watchedFileLines[") || v.startsWith("maxFileLines[") || v.startsWith("fileLineAllowlist["),
+  );
+  assert.deepEqual(lineViolations, [], lineViolations.join("\n"));
+});
+
+void test("Workstation ratchet guard: R6 class bans stay <= scripts/audit/ratchet-baseline.json", async () => {
+  const { checkRatchet } = await loadWorkstationRatchet();
+  const res = checkRatchet({ packages: ["workstation"], checkR6: true });
+  const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
+  assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
 });
