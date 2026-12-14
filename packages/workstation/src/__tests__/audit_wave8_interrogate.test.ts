@@ -1107,9 +1107,14 @@ const pageWindow = {
     return fetch(abs, rest);
   },
 };
-if (saved.delta) pageWindow.__wxtzRateLimiterDelta = saved.delta;
-if (saved.limiter) pageWindow.__wxtzRateLimiter = saved.limiter;
-if (saved.flightLog) pageWindow.__wxtzFlightLog = saved.flightLog;
+const _stealthSym = Symbol.for("app.net.state.v1");
+if (saved.delta || saved.limiter || saved.flightLog) {
+  pageWindow[_stealthSym] = {
+    rateLimiter: saved.limiter || null,
+    rateLimiterDelta: saved.delta || { timestamps: [], heavyTimestamps: [] },
+    flightLog: saved.flightLog || [],
+  };
+}
 
 const mkEl = (text, opts = {}) => ({
   tagName: opts.tagName || "DIV",
@@ -1207,10 +1212,11 @@ const cleaned = src.replace(/const fs = await import\\("node:fs"\\);/, "");
 const fn = new AsyncFunction("fs", "listTaskSpaces", "taskSpace", "claimTaskSpace", "takeOverTaskSpace", cleaned);
 await fn(fs, async () => [{ name: "wxtz-c3-test", id: "1", ownership: "agent" }], async () => task, async () => task, async () => task);
 
+const _stOut = pageWindow[Symbol.for("app.net.state.v1")] || {};
 fs.writeFileSync(stateFile, JSON.stringify({
-  delta: pageWindow.__wxtzRateLimiterDelta,
-  limiter: pageWindow.__wxtzRateLimiter,
-  flightLog: pageWindow.__wxtzFlightLog,
+  delta: _stOut.rateLimiterDelta ?? pageWindow.__wxtzRateLimiterDelta,
+  limiter: _stOut.rateLimiter ?? pageWindow.__wxtzRateLimiter,
+  flightLog: _stOut.flightLog ?? pageWindow.__wxtzFlightLog,
 }));
 `);
 
@@ -1607,7 +1613,8 @@ test("[C-10] in-page redactInPageValue masks wxtzrt_ tokens, Bearer, and nested 
     `(async () => {\n${snippet}\nreturn await safeFetchJson("/api/x?extra=wxtzrt_LEAK_RT_999&auth=Bearer+tok_BEARER_333&next=" + encodeURIComponent("https://fxg.jinritemai.com/?__token=tok_URL_LEAK_888&token=tok_INNER_111"));\n})()`,
     ctx,
   ) as { triggerPath?: string; pageUrl?: string; flightLog?: Array<{ path: string }> };
-  const blob = JSON.stringify({ out, log: win.__wxtzFlightLog });
+  const _stLog = (win as any)[Symbol.for("app.net.state.v1")]?.flightLog ?? win.__wxtzFlightLog;
+  const blob = JSON.stringify({ out, log: _stLog });
   for (const secret of ["tok_NEXT_LEAK_777", "csrf_REDIR_555", "wxtzrt_LEAK_RT_999", "tok_BEARER_333", "tok_URL_LEAK_888", "tok_INNER_111"]) {
     assert.equal(blob.includes(secret), false, `in-page flight log / triggerPath leaked ${secret}: ${blob}`);
   }

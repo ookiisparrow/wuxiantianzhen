@@ -522,8 +522,12 @@ const _wxtzForensics = await (async () => {
   let flightLog = [], rateDelta = { timestamps: [], heavyTimestamps: [] }, pageUrl = "", triggerPath = "", verifyType = "", screenshotPath = "";
   try {
     const drained = await page.evaluate(() => {
-      const log = Array.isArray(window.__wxtzFlightLog) ? window.__wxtzFlightLog.slice(-60) : [];
-      const d = window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object" ? window.__wxtzRateLimiterDelta : null;
+      const _st = window[Symbol.for("app.net.state.v1")];
+      const rawLog = Array.isArray(_st?.flightLog) ? _st.flightLog : (Array.isArray(window.__wxtzFlightLog) ? window.__wxtzFlightLog : []);
+      const log = rawLog.slice(-60);
+      const d = (_st?.rateLimiterDelta && typeof _st.rateLimiterDelta === "object")
+        ? _st.rateLimiterDelta
+        : (window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object" ? window.__wxtzRateLimiterDelta : null);
       const deltaTimestamps = Array.isArray(d?.timestamps) ? d.timestamps.slice(-60) : [];
       const deltaHeavyTimestamps = Array.isArray(d?.heavyTimestamps) ? d.heavyTimestamps.slice(-60) : [];
       if (d) {
@@ -2652,7 +2656,7 @@ if (reuseCheck?.reused) {
 
 const prepRows = await page.evaluate(async ({ inp, loc }) => {
   ${DOM_HELPERS_JS}
-  const AFTERSALE_CLOSED_RE = globalThis.__wxtzSharedRules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
+  const AFTERSALE_CLOSED_RE = globalThis[Symbol.for("app.rules.v1")].AFTERSALE_CLOSED_TEXT_STRIP_RE;
   const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|换货中|拦截中|补寄|仲裁|退款失败|订单已关闭|交易关闭|已取消/;
   const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/, localSteps = [];
   for (const dlg of document.querySelectorAll("[role='dialog'], [class*='-modal-content']")) {
@@ -2895,7 +2899,7 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds, parentOrde
     }
     return [...out];
   };
-  const AFTERSALE_CLOSED_RE = globalThis.__wxtzSharedRules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
+  const AFTERSALE_CLOSED_RE = globalThis[Symbol.for("app.rules.v1")].AFTERSALE_CLOSED_TEXT_STRIP_RE;
   const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|换货中|拦截中|补寄|仲裁|退款失败|订单已关闭|交易关闭|已取消/;
   let selectedOrderIds = [];
   if (drawer) {

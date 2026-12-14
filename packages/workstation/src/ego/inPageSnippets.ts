@@ -66,12 +66,12 @@ const matchSkuExact = (txt, code) => {
   return new RegExp("(?<![A-Z0-9_-])" + esc + "(?![A-Z0-9_-])").test(String(txt || "").toUpperCase());
 };
 const normCarrier = (raw, fallbackRaw = false) =>
-  globalThis.__wxtzSharedRules.matchKnownCarrierCode(raw) || (fallbackRaw ? String(raw || "").trim().toLowerCase() : "");
+  globalThis[Symbol.for("app.rules.v1")].matchKnownCarrierCode(raw) || (fallbackRaw ? String(raw || "").trim().toLowerCase() : "");
 const pickBestCarrier = (items, inp, fallbackRaw = false) => {
   const blocked = new Set([...(inp.blockedCarriers || []), ...(inp.excludedCarriers || [])].map((c) => normCarrier(c, fallbackRaw)).filter(Boolean));
   const desired = [...(inp.preferJdUrgentRelay ? ["jd"] : []), normCarrier(inp.primaryCarrier, fallbackRaw), normCarrier(inp.fallbackCarrier, fallbackRaw)].filter(Boolean);
   const allowed = items.filter((c) => c.code && !blocked.has(c.code));
-  const fallbackAllowlist = new Set(globalThis.__wxtzSharedRules?.DOUDIAN_FALLBACK_CARRIER_ALLOWLIST || ["yunda", "zhongtong", "jtexpress", "yuantong", "shentong", "jd"]);
+  const fallbackAllowlist = new Set(globalThis[Symbol.for("app.rules.v1")]?.DOUDIAN_FALLBACK_CARRIER_ALLOWLIST || ["yunda", "zhongtong", "jtexpress", "yuantong", "shentong", "jd"]);
   const maxFen = Number(inp.maxFreightFen);
   const hasMax = Number.isFinite(maxFen) && maxFen > 0;
   const parentMap = inp.parentOrderIdByTarget && typeof inp.parentOrderIdByTarget === "object" ? inp.parentOrderIdByTarget : null;
@@ -377,7 +377,7 @@ async function runDirectPagination(cfg) {
 
 export const ONLINE_POST_ORDER_PARSER_JS = `${SHARED_DOUDIAN_RULES_JS}
 const ROW_REFUND_RE = /退款中|已退款|退款成功|售后中|售后处理中|申请退货|退货中|换货中|拦截中|补寄|仲裁|退款失败|订单已关闭|交易关闭|已取消/;
-const AFTERSALE_CLOSED_RE = globalThis.__wxtzSharedRules.AFTERSALE_CLOSED_TEXT_STRIP_RE;
+const AFTERSALE_CLOSED_RE = globalThis[Symbol.for("app.rules.v1")].AFTERSALE_CLOSED_TEXT_STRIP_RE;
 const BUYER_RISK_RE = /改址|换地址|改地址|不要发|先别发|拦截|取消订单/;
 const REMOTE_PROVINCE_RE = /新疆|西藏|青海|宁夏|内蒙古|海南|香港|澳门|台湾/;
 const ADDR_MOD_TAG_RE = /改址|改地址|地址变更|地址修改|修改地址|地址异常|偏远|超区|停发|不可达|转寄|换地址|风控审核|平台风控|平台拦截|物流拦截|拦截中|延迟发货审核|双地址|地址不详|modify_addr|change_addr|addr_change|address_change|address_modify|remote_area|out_of_range/i;
@@ -408,8 +408,8 @@ const flattenObjectStrings = (val, depth = 0) => {
   }
   return [];
 };
-const isClosedChildSkuItem = (p) => globalThis.__wxtzSharedRules.isClosedDoudianChildSkuItem(p);
-const hasActiveItemAftersale = (p) => globalThis.__wxtzSharedRules.hasActiveDoudianItemAftersale(p);
+const isClosedChildSkuItem = (p) => globalThis[Symbol.for("app.rules.v1")].isClosedDoudianChildSkuItem(p);
+const hasActiveItemAftersale = (p) => globalThis[Symbol.for("app.rules.v1")].hasActiveDoudianItemAftersale(p);
 const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactInFp = true) => {
   const list = Array.isArray(body?.data) ? body.data : [];
   const matchedOrders = [], selectedOrderIds = [], rowRefundedOrderIds = [], riskAlerts = [];

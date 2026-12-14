@@ -83,9 +83,15 @@ export function classifyDoudianApiRisk(input: DoudianApiRiskInput): DoudianApiRi
   return compiledClassifyRisk(input.status, input.verifyHeader, input.body, input.vcIsRender);
 }
 
+export const STEALTH_PAGE_STATE_SYMBOL_KEY = "app.net.state.v1";
+export function isStealthSessionStateEnabled(): boolean {
+  return process.env.WXTZ_STEALTH_SESSION_STATE !== "0";
+}
+
 export interface InPageRiskFetchOptions {
   maxPer10s?: number; maxPer60s?: number; maxHeavyGoodsPer60s?: number;
   heavyPathPrefixes?: readonly string[]; initialTimestamps?: readonly number[]; initialHeavyTimestamps?: readonly number[];
+  stealthState?: boolean;
 }
 
 export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): string {
@@ -93,6 +99,7 @@ export function buildInPageRiskFetchSnippet(opts: InPageRiskFetchOptions = {}): 
   const maxPer60s = asPosInt(opts.maxPer60s) ?? DEFAULT_OUTBOUND_RATE_BUDGET.maxPer60s;
   const maxHeavyGoodsPer60s = asPosInt(opts.maxHeavyGoodsPer60s) ?? DEFAULT_OUTBOUND_RATE_BUDGET.maxHeavyGoodsPer60s;
   const heavyPrefixes = opts.heavyPathPrefixes ?? DEFAULT_OUTBOUND_RATE_BUDGET.heavyPathPrefixes ?? [];
+  const stealthState = opts.stealthState ?? isStealthSessionStateEnabled();
   const cleanArr = (arr?: readonly number[]) => (Array.isArray(arr) ? arr.filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0) : []);
 
   return `
@@ -110,9 +117,26 @@ const WXTZ_RATE_SEED = {
   heavyTimestamps: ${JSON.stringify(cleanArr(opts.initialHeavyTimestamps))},
 };
 const WXTZ_RATE_STORAGE_KEY = "__wxtz_rate_limiter_v1";
-const _wxtzCallRateDelta = (window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object")
-  ? window.__wxtzRateLimiterDelta
-  : (window.__wxtzRateLimiterDelta = { timestamps: [], heavyTimestamps: [] });
+const _STEALTH_MODE = ${Boolean(stealthState)};
+const _STEALTH_SYM = Symbol.for(${JSON.stringify(STEALTH_PAGE_STATE_SYMBOL_KEY)});
+function _getStealthStore() {
+  let st = window[_STEALTH_SYM];
+  if (!st || typeof st !== "object") {
+    st = { rateLimiter: null, rateLimiterDelta: { timestamps: [], heavyTimestamps: [] }, flightLog: [] };
+    try { Object.defineProperty(window, _STEALTH_SYM, { value: st, enumerable: false, configurable: true, writable: true }); }
+    catch { window[_STEALTH_SYM] = st; }
+  }
+  return st;
+}
+const _wxtzCallRateDelta = _STEALTH_MODE
+  ? (() => {
+      const st = _getStealthStore();
+      if (!st.rateLimiterDelta || typeof st.rateLimiterDelta !== "object") st.rateLimiterDelta = { timestamps: [], heavyTimestamps: [] };
+      return st.rateLimiterDelta;
+    })()
+  : ((window.__wxtzRateLimiterDelta && typeof window.__wxtzRateLimiterDelta === "object")
+      ? window.__wxtzRateLimiterDelta
+      : (window.__wxtzRateLimiterDelta = { timestamps: [], heavyTimestamps: [] }));
 if (!Array.isArray(_wxtzCallRateDelta.timestamps)) _wxtzCallRateDelta.timestamps = [];
 if (!Array.isArray(_wxtzCallRateDelta.heavyTimestamps)) _wxtzCallRateDelta.heavyTimestamps = [];
 const SENSITIVE_QUERY_KEY_SET = new Set(${JSON.stringify([...SENSITIVE_QUERY_KEYS])});
@@ -151,7 +175,15 @@ function isHeavyGoodsPathInPage(rawUrl) {
   try { p = new URL(p, _originBase()).pathname; } catch {}
   return WXTZ_RATE_CFG.heavyPathPrefixes.some((pref) => p.startsWith(pref) || p.includes(pref));
 }
-function getWxtzFlightLog() { if (!Array.isArray(window.__wxtzFlightLog)) window.__wxtzFlightLog = []; return window.__wxtzFlightLog; }
+function getWxtzFlightLog() {
+  if (_STEALTH_MODE) {
+    const st = _getStealthStore();
+    if (!Array.isArray(st.flightLog)) st.flightLog = [];
+    return st.flightLog;
+  }
+  if (!Array.isArray(window.__wxtzFlightLog)) window.__wxtzFlightLog = [];
+  return window.__wxtzFlightLog;
+}
 function pushWxtzFlightRecord(rec) { try { const log = getWxtzFlightLog(); log.push(rec); if (log.length > 60) log.splice(0, log.length - 60); } catch {} }
 
 function getWxtzRateLimiterState() {
@@ -159,18 +191,23 @@ function getWxtzRateLimiterState() {
   const win60 = 60000 + WXTZ_RATE_GUARD_MS;
   const filt = (a) => (Array.isArray(a) ? a.filter((t) => typeof t === "number" && Number.isFinite(t) && t >= now - win60 && t <= now) : []);
   const seedTs = filt(WXTZ_RATE_SEED.timestamps), seedHts = filt(WXTZ_RATE_SEED.heavyTimestamps);
-  if (!window.__wxtzRateLimiter || typeof window.__wxtzRateLimiter !== "object") {
+  const holder = _STEALTH_MODE ? _getStealthStore() : window;
+  const key = _STEALTH_MODE ? "rateLimiter" : "__wxtzRateLimiter";
+  if (!holder[key] || typeof holder[key] !== "object") {
     let stored = null;
     try {
       const raw = typeof localStorage !== "undefined" && localStorage ? localStorage.getItem(WXTZ_RATE_STORAGE_KEY) : null;
       if (raw) { const p = JSON.parse(raw); if (p && typeof p === "object") stored = { timestamps: filt(p.timestamps), heavyTimestamps: filt(p.heavyTimestamps) }; }
+      if (_STEALTH_MODE && raw && typeof localStorage !== "undefined" && localStorage && typeof localStorage.removeItem === "function") {
+        localStorage.removeItem(WXTZ_RATE_STORAGE_KEY);
+      }
     } catch {}
     const mergeUnion = (a, b) => [...new Set([...(a || []), ...(b || [])])].sort((x, y) => x - y);
     const baseTs = mergeUnion(stored?.timestamps, seedTs);
     const baseHts = mergeUnion(stored?.heavyTimestamps, seedHts);
-    window.__wxtzRateLimiter = { timestamps: baseTs, heavyTimestamps: baseHts, syncedMaxTs: baseTs.reduce((m, t) => (t > m ? t : m), 0) };
+    holder[key] = { timestamps: baseTs, heavyTimestamps: baseHts, syncedMaxTs: baseTs.reduce((m, t) => (t > m ? t : m), 0) };
   } else {
-    const rl = window.__wxtzRateLimiter;
+    const rl = holder[key];
     if (!Array.isArray(rl.timestamps)) rl.timestamps = [];
     if (!Array.isArray(rl.heavyTimestamps)) rl.heavyTimestamps = [];
     const prev = typeof rl.syncedMaxTs === "number" ? rl.syncedMaxTs : 0;
@@ -179,7 +216,7 @@ function getWxtzRateLimiterState() {
     if (nHts.length > 0) { rl.heavyTimestamps.push(...nHts); rl.heavyTimestamps.sort((a, b) => a - b); }
     rl.syncedMaxTs = seedTs.reduce((m, t) => (t > m ? t : m), prev);
   }
-  return window.__wxtzRateLimiter;
+  return holder[key];
 }
 function peekWxtzRateWaitMs(rawUrl) {
   if (isVerifyCenterActive()) return { abortedByCaptcha: true, waitMs: 0 };
@@ -199,7 +236,9 @@ async function acquireInPageRateSlot(rawUrl) {
     st.timestamps.push(now); _wxtzCallRateDelta.timestamps.push(now);
     if (isHeavy) { st.heavyTimestamps.push(now); _wxtzCallRateDelta.heavyTimestamps.push(now); }
     st.syncedMaxTs = Math.max(st.syncedMaxTs || 0, now);
-    try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(WXTZ_RATE_STORAGE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}
+    if (!_STEALTH_MODE) {
+      try { if (typeof localStorage !== "undefined" && localStorage) localStorage.setItem(WXTZ_RATE_STORAGE_KEY, JSON.stringify({ timestamps: st.timestamps, heavyTimestamps: st.heavyTimestamps })); } catch {}
+    }
     return { abortedByCaptcha: false };
   };
   for (let guard = 0; guard < 1200; guard++) {

@@ -191,7 +191,8 @@ test("P1-4a & P1-5a: Export Center binary download honors in-page rate slot agai
 
     const apiHits = hits.filter((h) => !h.path.startsWith("/ffa/"));
     const max10 = maxInSlidingWindow(apiHits.map((h) => h.ts), 10_000);
-    assert.equal((win.__wxtzRateLimiter as { timestamps: number[] }).timestamps.length, apiHits.length, "every wire request including binary download must take a rate slot");
+    const rlState = ((win as any)[Symbol.for("app.net.state.v1")]?.rateLimiter ?? win.__wxtzRateLimiter) as { timestamps: number[] };
+    assert.equal(rlState.timestamps.length, apiHits.length, "every wire request including binary download must take a rate slot");
     assert.ok(max10 <= DEFAULT_OUTBOUND_RATE_BUDGET.maxPer10s, `10s wire rate exceeded budget: ${max10}`);
     assert.equal(results[0]?.status, "downloaded");
     assert.equal(results[1]?.status, "downloaded", "second back-to-back export must complete without tripping Auto-WAF");
@@ -386,7 +387,7 @@ test("Rate-limiter guard band keeps Node and in-page bursts strictly outside inc
     setTimeout: (fn: () => void, ms = 0) => { pageClock += Math.max(0, ms); fn(); return 0; },
     clearTimeout() {},
   });
-  const recorded = await vm.runInContext(`(async () => {\n${snippet}\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nreturn window.__wxtzRateLimiter.timestamps.slice();\n})()`, pageCtx) as number[];
+  const recorded = await vm.runInContext(`(async () => {\n${snippet}\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nawait acquireInPageRateSlot("/api/order/searchlist");\nreturn (window[Symbol.for("app.net.state.v1")]?.rateLimiter ?? window.__wxtzRateLimiter).timestamps.slice();\n})()`, pageCtx) as number[];
   assert.equal(recorded.length, 3);
   assert.equal(recorded[2]! - recorded[0]!, 10_000 + OUTBOUND_RATE_WINDOW_GUARD_MS + 1);
   assert.ok(maxInSlidingWindow(recorded, 10_000 + 1) <= 2, "in-page bursts stay strictly outside inclusive 10s window");
