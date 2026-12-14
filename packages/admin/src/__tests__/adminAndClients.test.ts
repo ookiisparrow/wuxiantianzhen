@@ -165,10 +165,14 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
   assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
   assert.doesNotMatch(read("packages/mp-weaver/pages/reviewer/index.ts"), /countdownSec:\s*8|Math\.max\(8000,/);
-  for (const rel of ["packages/admin/index.html", "packages/admin/src/f3b3Views.js", "packages/mp-buyer/pages/mall/index.wxml"]) assert.doesNotMatch(read(rel), /零抽佣/);
+  const adminViewSources = [
+    "packages/admin/src/f3b3Views.js",
+    ...fs.readdirSync(p("packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/views/${f}`),
+  ];
+  for (const rel of ["packages/admin/index.html", ...adminViewSources, "packages/mp-buyer/pages/mall/index.wxml"]) assert.doesNotMatch(read(rel), /零抽佣/);
   assert.doesNotMatch(read("packages/mp-weaver/pages/funnel/index.wxml"), /零抽佣|首期面向【江浙沪/);
   assert.match(read("packages/admin/src/f3b3Core.js"), /yarnWeekKey:\s*"2026W48"/);
-  assert.match(read("packages/admin/src/f3b3Views.js"), /id="yarnWeekKey"/);
+  assert.match(adminViewSources.map((rel) => read(rel)).join("\n"), /id="yarnWeekKey"/);
   for (const f of ["console.js", "f3b3Core.js", "f3b3Views.js"]) assert.ok(fs.existsSync(p("packages/admin/src", f)));
 });
 
@@ -406,12 +410,14 @@ test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwel
 });
 
 test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal, HEAD/ETag/304, and 413 limits", async () => {
-  for (const rel of ["packages/admin/src/console.js", "packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/douyinCsvParse.js"]) {
+  const viewFiles = fs.readdirSync(path.join(ROOT, "packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/views/${f}`);
+  const ctrlFiles = fs.readdirSync(path.join(ROOT, "packages/admin/src/controllers")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/controllers/${f}`);
+  for (const rel of ["packages/admin/src/console.js", "packages/admin/src/f3b3Core.js", "packages/admin/src/f3b3Views.js", "packages/admin/src/douyinCsvParse.js", ...viewFiles, ...ctrlFiles]) {
     execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
     assert.doesNotMatch(fs.readFileSync(path.join(ROOT, rel), "utf8"), /document\.querySelector\(`input\[data-/);
   }
   const html = fs.readFileSync(path.join(ROOT, "packages/admin/index.html"), "utf8");
-  const views = fs.readFileSync(path.join(ROOT, "packages/admin/src/f3b3Views.js"), "utf8");
+  const views = ["packages/admin/src/f3b3Views.js", ...viewFiles].map((rel) => fs.readFileSync(path.join(ROOT, rel), "utf8")).join("\n");
   const htmlIds = (
     "appRoot btnReconnectHelper lightbox coolingModal confirmModal spotlightModal authModal safeStockModal "
     + "offlineShipModal settlementModal reviewerModal videoPickerModal weaverDrawerModal yarnModal phonePreviewModal toast"

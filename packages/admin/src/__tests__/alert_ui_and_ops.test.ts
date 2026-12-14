@@ -105,15 +105,18 @@ test("node scripts/doctor.mjs --prod validates prod cloudbaserc/AppID and detect
 });
 
 test("f3b3Views.js and console.js pass node --check and expose mobile alert webhook controls & handlers", () => {
-  const viewsPath = path.join(REPO_ROOT, "packages/admin/src/f3b3Views.js");
+  const viewsPaths = [
+    path.join(REPO_ROOT, "packages/admin/src/f3b3Views.js"),
+    ...fs.readdirSync(path.join(REPO_ROOT, "packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(REPO_ROOT, "packages/admin/src/views", f)),
+  ];
   const consolePath = path.join(REPO_ROOT, "packages/admin/src/console.js");
-  execFileSync(process.execPath, ["--check", viewsPath], { stdio: "pipe" });
+  for (const vp of viewsPaths) execFileSync(process.execPath, ["--check", vp], { stdio: "pipe" });
   execFileSync(process.execPath, ["--check", consolePath], { stdio: "pipe" });
 
-  const viewsSrc = fs.readFileSync(viewsPath, "utf8");
+  const viewsSrc = viewsPaths.map((vp) => fs.readFileSync(vp, "utf8")).join("\n");
   const consoleSrc = fs.readFileSync(consolePath, "utf8");
   for (const token of ["inpWsAlertWebhook", "btnSaveAlertWebhook", "btnTestAlertWebhook", "btnClearAlertWebhook", "alertWebhookEnabled"]) {
-    assert.ok(viewsSrc.includes(token), `f3b3Views.js should include ${token}`);
+    assert.ok(viewsSrc.includes(token), `admin views should include ${token}`);
   }
   for (const token of ["inpWsAlertWebhook", "btnSaveAlertWebhook", "btnTestAlertWebhook", "btnClearAlertWebhook", "/api/workstation/alert/test"]) {
     assert.ok(consoleSrc.includes(token), `console.js should include ${token}`);
