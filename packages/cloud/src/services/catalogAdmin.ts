@@ -512,17 +512,31 @@ export async function releaseManualHoldPackage(
 ): Promise<{ package: OrderPackageDoc }> {
   const now = params.nowUtcMs ?? Date.now();
   const cleanNote = (params.reason ?? "").trim() || `已由 ${params.adminUserId ?? "admin"} 人工核实放行`;
+  const candidateReviewIds = (await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, {
+    targetId: params.packageId,
+    scene: "shipment_qc",
+    status: { $in: ["pending", "needs_admin", "approved", "archived_skip"] },
+  })).map((r) => r._id);
   let compactWeaverId: string | undefined;
   const released = await db.transaction(async (tx) => {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${params.packageId}`);
     if (pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `仅 manual_hold 状态包裹可执行原位放行（当前：${pkg.status}）`);
     if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该包裹处于售后/退款冻结中，请先解除售后冻结后再放行");
-    const ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+    const [ship, liveReviews] = await Promise.all([
+      tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id)),
+      candidateReviewIds.length > 0
+        ? Promise.all(candidateReviewIds.map((id) => tx.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, id)))
+        : Promise.resolve([] as Array<PhotoReviewDoc | null>),
+    ]);
+    const hasOpenQc = liveReviews.some((r) => r !== null && (r.status === "pending" || r.status === "needs_admin"));
+    const hasApprovedQc = liveReviews.some((r) => r !== null && (r.status === "approved" || r.status === "archived_skip"));
     let targetStatus: OrderPackageDoc["status"];
     if (pkg.preHoldStatus && canTransition(ORDER_PACKAGE_STATUS_SPEC, "manual_hold", pkg.preHoldStatus)) {
       if (pkg.preHoldStatus === "ready_to_ship" && (!pkg.assignedWeaverId || !pkg.bagQrCode || ship?.status === "cancelled")) {
         targetStatus = pkg.assignedWeaverId ? "awaiting_seal" : "waiting_dispatch";
+      } else if (pkg.preHoldStatus === "photo_review") {
+        targetStatus = !pkg.assignedWeaverId ? "waiting_dispatch" : hasOpenQc ? "photo_review" : "making";
       } else if (pkg.preHoldStatus === "awaiting_seal" && !pkg.assignedWeaverId) {
         targetStatus = "waiting_dispatch";
       } else if (pkg.preHoldStatus === "making" && !pkg.assignedWeaverId) {
@@ -534,6 +548,8 @@ export async function releaseManualHoldPackage(
       }
     } else if (pkg.assignedWeaverId && pkg.bagQrCode && ship && ship.status !== "cancelled") {
       targetStatus = "ready_to_ship";
+    } else if (pkg.assignedWeaverId && (hasApprovedQc || ship?.status === "cancelled")) {
+      targetStatus = "awaiting_seal";
     } else if (pkg.assignedWeaverId && pkg.acceptedAt) {
       targetStatus = "making";
     } else {

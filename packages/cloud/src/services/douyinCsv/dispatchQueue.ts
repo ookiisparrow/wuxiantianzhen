@@ -1,5 +1,5 @@
 import {
-  AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
+  ACTIVE_PRE_SHIP, AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
   COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES,
   computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, hasUrgentDoudianRiskTag, normalizeDoudianShopId,
   type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type ExternalOrderIndexDoc,
@@ -95,7 +95,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const now = params.nowUtcMs ?? Date.now(), targetShopId = params.shopId ? normalizeDoudianShopId(params.shopId) : undefined;
   const matchShop = (p: OrderPackageDoc) => !targetShopId || normalizeDoudianShopId(p.doudianShopId) === targetShopId;
   const [activePkgs, pickupScheduledShips, allReadyGroups] = await Promise.all([
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: { $in: ACTIVE_PRE_SHIP } }),
     db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { status: "pickup_scheduled" }),
     buildDoudianDispatchQueue(db, { shopId: targetShopId, nowUtcMs: now, onlyEligibleNow: false }),
   ]);
@@ -112,6 +112,9 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   ]);
   const scopedCancelled = [...scheduledOtherPkgMap.values()].filter(
     (p) => p.channel === "douyin_online" && (p.status === "cancelled_full" || p.status === "cancelled_made") && matchShop(p),
+  );
+  const scopedManualHoldScheduled = [...scheduledOtherPkgMap.values()].filter(
+    (p) => p.channel === "douyin_online" && p.status === "manual_hold" && matchShop(p),
   );
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
@@ -166,6 +169,22 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   for (const pkg of scopedCancelled) {
     const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
     if (s?.status === "pickup_scheduled" && s.trackingNo) urgentCancelShipments.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo, reason: "包裹已取消但抖店运单仍处于待揽收，需取消寄件退回预扣" });
+  }
+  for (const pkg of scopedManualHoldScheduled) {
+    const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
+    if (s?.status === "pickup_scheduled" && s.trackingNo) {
+      pickupTrackingOrderIds.push(...pkg.externalOrderIds);
+      if (pkg.aftersaleState === "cancel_pickup_pending" || Boolean(pkg.earlyRefundPendingAt)) {
+        urgentCancelShipments.push({
+          packageId: pkg._id,
+          externalOrderIds: pkg.externalOrderIds,
+          trackingNo: s.trackingNo,
+          reason: pkg.aftersaleState === "cancel_pickup_pending"
+            ? (pkg.aftersaleNote || "人工挂起包裹存在已确认退单，需取消未揽收寄件退预扣")
+            : "人工挂起包裹存在买家退单，需取消未揽收寄件退预扣",
+        });
+      }
+    }
   }
   const readyDispatchGroups = allReadyGroups.map((g) => {
     const eligiblePkgs = g.packages.filter((p) => !(p.shipmentStatus === "pickup_scheduled" || Boolean(p.trackingNo)) && !(typeof p.dispatchEligibleAt === "number" && p.dispatchEligibleAt > now));

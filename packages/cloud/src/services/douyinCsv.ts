@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, ORDER_PACKAGE_STATUS_SPEC,
+  COLLECTIONS, DAY_MS, EARLY_MAKE_REFUND_WINDOW_MS, HOUR_MS, NEAR_DUE_WATCHED, ORDER_PACKAGE_STATUS_SPEC,
   REGION_PROTECT_WINDOW_MS, AppError, ERROR_CODES, ZERO_FEN, asNonNegativeFen,
   buildNormalizedPackageAftersalePatch, canTransition, classifyDoudianPreDispatchAction,
   isCorruptedExcelOrderId, isSyntheticChildOfParent, isUrgentBreakRegionProtect,
@@ -313,7 +313,21 @@ export async function commitDouyinImport(
             now,
             note: "买家已撤销抖店退款申请，已自动解冻恢复履约",
           });
-          return { ...cur, ...normalized, version: cur.version + 1, updatedAt: now };
+          const shouldAutoRestoreAwaitingSeal =
+            cur.status === "manual_hold" &&
+            !normalized.aftersaleState &&
+            cur.preHoldStatus === "awaiting_seal" &&
+            !cur.pendingRiskHoldReason &&
+            Boolean(cur.assignedWeaverId) &&
+            (!shipStatus || shipStatus === "cancelled" || shipStatus === "awaiting_seal" || shipStatus === "ready_to_ship") &&
+            canTransition(ORDER_PACKAGE_STATUS_SPEC, cur.status, "awaiting_seal");
+          return {
+            ...cur,
+            ...normalized,
+            ...(shouldAutoRestoreAwaitingSeal ? { status: "awaiting_seal" as const, preHoldStatus: undefined } : {}),
+            version: cur.version + 1,
+            updatedAt: now,
+          };
         },
       );
       if (upd.updated && !upd.doc?.aftersaleState) autoUnfrozenCount++;
@@ -530,7 +544,7 @@ export async function commitDouyinImport(
           now,
         });
         const splitBasePatch = {
-          ...(breaksSealedBag ? { bagQrCode: undefined } : {}),
+          ...(breaksSealedBag ? { bagQrCode: undefined, ...(pkg.assignedWeaverId ? { preHoldStatus: "awaiting_seal" as const } : {}) } : {}),
           orderIds: nextOrderIds,
           externalOrderIds: nextExtIds,
           itemsSnapshot: nextItems,
@@ -666,7 +680,7 @@ export async function commitDouyinImport(
     const existingIdx = existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()));
     pushToMapList(orderRowGroups, existingIdx ? `pkg:${existingIdx.packageId}` : `mk:${buildCustomerMergeKey(r)}`, r);
   }
-  const UNSHIPPED_UPDATE_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "manual_hold"]);
+  const UNSHIPPED_UPDATE_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(NEAR_DUE_WATCHED);
   const PRE_MAKE_HOLD_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(["confirming", "waiting_dispatch", "offered"]);
   const MID_MAKE_DEFERRED_HOLD_STATUSES: ReadonlySet<OrderPackageDoc["status"]> = new Set(["making", "photo_review", "awaiting_seal"]);
   const deferredCommitWeaverStats: Array<{ pkg: OrderPackageDoc; shippedAtMs: number; resetCarrier?: string }> = [];

@@ -624,7 +624,7 @@ export async function releaseAftersaleHold(
     }
     const patch = { ...CLEAR_AFTERSALE_PATCH, pendingRiskHoldReason: undefined, aftersaleNote: params.reason?.trim() || `已由 ${params.adminUserId} 解除售后冻结`, ...clearedBagPatch };
     return ship?.status === "cancelled" && pkg.status === "ready_to_ship"
-      ? mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", patch, now, "包裹状态竞争冲突，请刷新重试")
+      ? mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "manual_hold", { ...patch, preHoldStatus: "awaiting_seal" as const }, now, "包裹状态竞争冲突，请刷新重试")
       : mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, "包裹状态竞争冲突，请刷新重试");
   });
 }
@@ -746,6 +746,7 @@ export async function confirmDouyinPickupCancelled(
       await cancelPackageShipmentAndStickerTx(tx, fresh, now);
       const holdPatch = {
         bagQrCode: undefined,
+        ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
         aftersaleState: "pending_review" as const,
         aftersaleNote: params.reason?.trim() || "抖店预约快递单已撤件止损，当前仅存在待审核退款申请，保留包裹于人工挂起待退款终态确认",
       };
@@ -796,6 +797,7 @@ export async function confirmDouyinPickupCancelled(
           };
       const survivingPatch = {
         orderIds: survivingOrderIds, externalOrderIds: survivingExtIds, itemsSnapshot: nextItems, totalMin: sumItemsMin(nextItems), bagQrCode: undefined,
+        ...(fresh.status === "ready_to_ship" ? { preHoldStatus: "awaiting_seal" as const } : {}),
         ...survivingAftersalePatch,
       };
       const survivingPkg = fresh.status === "manual_hold"
