@@ -18,7 +18,7 @@ import { runWorkstationSelfCheck } from "../selfCheck.ts";
 import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
 import { runStockDrawerSyncWriter } from "../writers/stockDrawerWriter.ts";
 import { generateStockUpdateXlsx } from "../xlsxFallback.ts";
-import { makeDraftSpec, makeMockCloud, makeTransport, withTempDir } from "./_helpers.ts";
+import { makeDraftSpec, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 // ---------------------------------------------------------------------------
 // RC1-a: csvHotFolder fail-closed without cloud client
@@ -483,9 +483,10 @@ void test("RC5-c: generateStockUpdateXlsx 与 stockDrawerWriter 对未设置 all
     { skuCode: "TZ-NO-INC-UNK", productId: "prod_6", targetStock: 10, allowAutoIncrease: false }, // unknown + disabled -> skip
   ];
 
-  const drawerRes = await runStockDrawerSyncWriter(targets, {
+  const drawerRes = await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(targets, {
     transport: makeTransport(),
     locators: loadEffectiveLocators(),
+    lockToken,
     currentProducts: [
       { productId: "prod_1", title: "1", skuCode: "TZ-INC-BIG", marketPriceFen: 5800, discountPriceFen: 5800, stockNum: 2, presellType: 0, deliveryDelayDay: 0, checkStatus: 3, status: 0 },
       { productId: "prod_2", title: "2", skuCode: "TZ-INC-TINY", marketPriceFen: 5800, discountPriceFen: 5800, stockNum: 8, presellType: 0, deliveryDelayDay: 0, checkStatus: 3, status: 0 },
@@ -495,7 +496,7 @@ void test("RC5-c: generateStockUpdateXlsx 与 stockDrawerWriter 对未设置 all
       { productId: "prod_6", title: "6", skuCode: "TZ-NO-INC-UNK", marketPriceFen: 5800, discountPriceFen: 5800, stockNum: 2, presellType: 0, deliveryDelayDay: 0, checkStatus: 3, status: 0 },
     ],
     interSkuDelayMs: 0,
-  });
+  }));
 
   const xlsxRes = generateStockUpdateXlsx(targets);
   assert.equal(drawerRes.updated, 3);

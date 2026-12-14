@@ -31,6 +31,7 @@ import {
   makeSubmitRes,
   makeTransport,
   withTempDir,
+  withTestBrowserLock,
 } from "./_helpers.ts";
 
 const LOCAL_DOUDIAN = "http://127.0.0.1:3905";
@@ -56,7 +57,8 @@ test("[P0-01] processRpcBookingResult & dispatchWriter & isAuthExpiredError clas
   );
   assert.equal(capBook.ok, false);
   assert.equal(capBook.submitted, false);
-  assert.equal(capBook.ambiguous, true);
+  assert.equal(capBook.ambiguous, false);
+  assert.equal(capBook.outcome.status, "failed");
   assert.equal(capBook.captchaDetected, true);
   assert.match(capBook.error ?? "", /^CAPTCHA_REQUIRED:\s/);
 
@@ -112,7 +114,7 @@ test("[P0-01] processRpcBookingResult & dispatchWriter & isAuthExpiredError clas
   ] as const) {
     await assert.rejects(
       () =>
-        runDispatchWaveWriter(
+        withTestBrowserLock((lockToken) => runDispatchWaveWriter(
           {
             transport: makeTransport({
               async executeOnlinePostGroup({ input }) {
@@ -121,6 +123,7 @@ test("[P0-01] processRpcBookingResult & dispatchWriter & isAuthExpiredError clas
               },
             }),
             locators,
+            lockToken,
             groups: [makeDispatchGroup()],
             liveRefundedOrderIds: [],
             primaryCarrier: "韵达快递",
@@ -128,7 +131,7 @@ test("[P0-01] processRpcBookingResult & dispatchWriter & isAuthExpiredError clas
             maxFreightFen: 600,
           },
           { mode: "full_auto" },
-        ),
+        )),
       { message: expectedPrefix },
       `dispatchWriter should throw ${expectedPrefix} on ${rawErr}`,
     );
@@ -208,20 +211,22 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
 
     // Verify Track B phase3 script emits isVcDomActive + login URL check inside the waiting loop
     process.env.A2_DOM_SCENARIO = "cancel_captcha";
-    const capCancel = await transport.cancelOnlinePostPickup!({
+    const capCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
       externalOrderId: "6948000000000000001",
       weaverNo: "ZJ26108",
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(capCancel.outcome, "cancel_failed");
     assert.match(capCancel.detail, /^CAPTCHA_REQUIRED:/);
 
     process.env.A2_DOM_SCENARIO = "cancel_login";
-    const authCancel = await transport.cancelOnlinePostPickup!({
+    const authCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
       externalOrderId: "6948000000000000001",
       weaverNo: "ZJ26108",
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(authCancel.outcome, "cancel_failed");
     assert.match(authCancel.detail, /^AUTH_EXPIRED:/);
 
@@ -291,14 +296,15 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
       getCloudEndpointUrl: () => LOCAL_CLOUD,
       rateBudget: { maxPer10s: 200, maxPer60s: 600, maxHeavyGoodsPer60s: 200 },
     });
-    const domRes = await p3Transport.executeOnlinePostGroup({
+    const domRes = await withTestBrowserLock((lockToken) => p3Transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
         targetOrderIds: ["6948000000000000001"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto", preferDirectRpc: false,
       },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(domRes.ok, false);
     assert.equal(domRes.submitted, false);
     assert.equal(domRes.captchaDetected, true);
@@ -342,7 +348,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
   const seen: Array<{ weaverId: string; mode: string }> = [];
 
   // 1) collision_high_risk with humanConfirmed=true runs full_auto
-  const resConfirmed = await runDispatchWaveWriter(
+  const resConfirmed = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -351,6 +357,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
         },
       }),
       locators,
+      lockToken,
       groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", riskLevel: "collision_high_risk" })],
       liveRefundedOrderIds: [],
       primaryCarrier: "韵达快递",
@@ -358,13 +365,13 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
       maxFreightFen: 600,
     },
     { mode: "full_auto", humanConfirmed: true, interWeaverDelayMs: 0 },
-  );
+  ));
   assert.deepEqual(seen, [{ weaverId: "usr_w1", mode: "full_auto" }]);
   assert.equal(resConfirmed.dispatchedWeavers, 1);
 
   // 2) confirm_once accumulates awaitingConfirmWeaverIds without breaking
   seen.length = 0;
-  const resConfirm = await runDispatchWaveWriter(
+  const resConfirm = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -374,6 +381,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
         },
       }),
       locators,
+      lockToken,
       groups: [
         makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948000000000000001"] }),
         makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26102", orderIds: ["6948000000000000002"] }),
@@ -384,14 +392,14 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
       maxFreightFen: 600,
     },
     { mode: "confirm_once", interWeaverDelayMs: 0 },
-  );
+  ));
   assert.equal(resConfirm.awaitingConfirmWeaverId, "usr_w1");
   assert.deepEqual(resConfirm.awaitingConfirmWeaverIds, ["usr_w1", "usr_w2"]);
   assert.equal(seen.length, 2);
 
   // 3) assist_fill breaks after the 1st weaver
   seen.length = 0;
-  const resAssist = await runDispatchWaveWriter(
+  const resAssist = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -401,6 +409,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
         },
       }),
       locators,
+      lockToken,
       groups: [
         makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: ["6948000000000000001"] }),
         makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26102", orderIds: ["6948000000000000002"] }),
@@ -411,13 +420,13 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
       maxFreightFen: 600,
     },
     { mode: "assist_fill", interWeaverDelayMs: 0 },
-  );
+  ));
   assert.equal(seen.length, 1);
   assert.deepEqual(resAssist.details?.map((d) => d.outcome), ["assist_filled"]);
 
   // 4) Consecutive non-risk failure threshold (default 2): cloud blockedReason & freight_over_limit do NOT trip systemic breaker; success resets counter; 2nd consecutive systemic failure breaks
   seen.length = 0;
-  const resBreaker = await runDispatchWaveWriter(
+  const resBreaker = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -433,6 +442,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
         },
       }),
       locators,
+      lockToken,
       groups: [
         makeDispatchGroup({ weaverId: "usr_cloud_blk", weaverNo: "ZJ26100", blockedReason: "not_synced" }),
         makeDispatchGroup({ weaverId: "usr_f1", weaverNo: "ZJ26101", orderIds: ["6948000000000000001"] }),
@@ -447,7 +457,7 @@ test("[P0-03 & P1-04] dispatchWriter: humanConfirmed collision_high_risk, confir
       maxFreightFen: 600,
     },
     { mode: "full_auto", interWeaverDelayMs: 0 },
-  );
+  ));
   assert.deepEqual(seen.map((s) => s.weaverId), ["usr_f1", "usr_ok", "usr_f2", "usr_f3"]);
   assert.equal(resBreaker.dispatchedWeavers, 1);
   assert.equal(resBreaker.blockedExceptions, 4);
@@ -873,7 +883,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
       text: async () => JSON.stringify(body),
       json: async () => body,
     });
-    if (u.pathname === "/api/order/getPackageConfig") return jsonRes({ code: 0, data: { package_config: { config_value: "{}" } } });
+    if (u.pathname === "/api/order/getPackageConfig") return jsonRes({ code: 0, data: { package_config: { config_value: JSON.stringify({ auto_combine: false }) } } });
     if (u.pathname === "/api/order/searchlist") return jsonRes({ code: 0, data: [{ shop_order_id: "6948100000000000001", order_status: 2, receiver_info: { post_receiver: "A*", post_tel: "138****0000", post_addr: { province: "浙江省", city: "杭州市" } }, product_item: [{ item_order_id: "6948100000000000001" }] }], total: 1 });
     if (u.pathname === "/shopuser/tshopuser/getAfterSaleList") {
       const kw = u.searchParams.get("keyword") || "";
@@ -933,14 +943,15 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     assert.notEqual(capAf.stopReason, "watermark_reached");
 
     process.env.A2_P11_MODE = "fetch_addr";
-    const addrRes = await transport.executeOnlinePostGroup({
+    const addrRes = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
         targetOrderIds: ["6948100000000000001"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "assist_fill", dryRunReset: true,
       },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(addrRes.firstSnapshot.blockingAlerts.some((a) => /发件地址分页/.test(a)), false);
     assert.equal(addrRes.firstSnapshot.verifiedUniqueAddressCount, 1);
     delete process.env.A2_P11_MODE;
@@ -1057,14 +1068,15 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
       getCloudEndpointUrl: () => LOCAL_CLOUD,
       rateBudget: { maxPer10s: 200, maxPer60s: 600, maxHeavyGoodsPer60s: 200 },
     });
-    const res = await transport.executeOnlinePostGroup({
+    const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
         targetOrderIds: ["6948000000000000888"], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
         maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
       },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(res.submitted, true);
     assert.deepEqual(res.capturedTrackingNos, ["YD8888888888"]);
   });
@@ -1164,7 +1176,7 @@ test("[MUST-1] processRpcBookingResult marks ambiguous=true when verifyRes hits 
     let rolledBack = false;
     await assert.rejects(
       () =>
-        runDispatchWaveWriter(
+        withTestBrowserLock((lockToken) => runDispatchWaveWriter(
           {
             transport: makeTransport({
               async executeOnlinePostGroup({ input }) {
@@ -1178,6 +1190,7 @@ test("[MUST-1] processRpcBookingResult marks ambiguous=true when verifyRes hits 
               },
             }),
             locators: loadEffectiveLocators(),
+            lockToken,
             groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ001", orderIds: ["690000000000000001", "690000000000000002"] })],
             liveRefundedOrderIds: [], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
             onBeforeWeaverSubmit: ({ weaverId, weaverNo, targetOrderIds }) => {
@@ -1186,7 +1199,7 @@ test("[MUST-1] processRpcBookingResult marks ambiguous=true when verifyRes hits 
             onWeaverNotSubmitted: ({ weaverId }) => { rolledBack = removeDispatchCheckpoint(walPath, weaverId); },
           },
           { mode: "full_auto", interWeaverDelayMs: 0 },
-        ),
+        )),
       /CAPTCHA_REQUIRED/,
     );
     assert.equal(rolledBack, false);
@@ -1223,7 +1236,7 @@ test("[MUST-2] processRpcBookingResult parent mapping never overwrites explicitl
 });
 
 test("[MUST-3 & SHOULD-2a] postal code 400012 does not trip CAPTCHA_REQUIRED and removeDispatchCheckpoint never removes submitted WAL", async () => {
-  const resZip = await runDispatchWaveWriter(
+  const resZip = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -1232,17 +1245,18 @@ test("[MUST-3 & SHOULD-2a] postal code 400012 does not trip CAPTCHA_REQUIRED and
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups: [makeDispatchGroup({ weaverId: "usr_zip", weaverNo: "ZJ26199", orderIds: ["6948000000000000199"] })],
       liveRefundedOrderIds: [], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
     },
     { mode: "full_auto", interWeaverDelayMs: 0 },
-  );
+  ));
   assert.equal(resZip.blockedExceptions, 1);
   assert.equal(resZip.haltedEarly, undefined);
 
   await assert.rejects(
     () =>
-      runDispatchWaveWriter(
+      withTestBrowserLock((lockToken) => runDispatchWaveWriter(
         {
           transport: makeTransport({
             async executeOnlinePostGroup({ input }) {
@@ -1251,11 +1265,12 @@ test("[MUST-3 & SHOULD-2a] postal code 400012 does not trip CAPTCHA_REQUIRED and
             },
           }),
           locators: loadEffectiveLocators(),
+          lockToken,
           groups: [makeDispatchGroup({ weaverId: "usr_biz", weaverNo: "ZJ26198", orderIds: ["6948000000000000198"] })],
           liveRefundedOrderIds: [], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
         },
         { mode: "full_auto", interWeaverDelayMs: 0 },
-      ),
+      )),
     /CAPTCHA_REQUIRED/,
   );
 

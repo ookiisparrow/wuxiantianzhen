@@ -28,7 +28,7 @@ import {
   DEFAULT_PRIMARY_CARRIER,
 } from "../rules/shipDefaults.ts";
 import { runDispatchWaveWriter } from "../writers/dispatchWriter.ts";
-import { createFakeEgoBin, makeDispatchGroup, makeGoodSnap, makeTransport, withTempDir } from "./_helpers.ts";
+import { createFakeEgoBin, makeDispatchGroup, makeGoodSnap, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 void test("Outcome<T> helpers produce discriminated ok / failed / unknown shapes", () => {
   const ok: Outcome<number> = okOutcome(42);
@@ -102,10 +102,11 @@ void test("RC1-d (writer): post-submit CDP_EVAL_TIMEOUT fails closed and preserv
       },
     });
 
-    const result = await runDispatchWaveWriter(
+    const result = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
       {
         transport,
         locators,
+        lockToken,
         groups: [
           makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26108", orderIds: ["6948000000000003001"] }),
           makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26109", orderIds: ["6948000000000003002"] }),
@@ -123,7 +124,7 @@ void test("RC1-d (writer): post-submit CDP_EVAL_TIMEOUT fails closed and preserv
         },
       },
       { mode: "full_auto", interWeaverDelayMs: 0 },
-    );
+    ));
 
     assert.equal(result.haltedEarly, true);
     assert.equal(result.blockedExceptions, 1);
@@ -145,7 +146,7 @@ void test("RC1-d (writer): rethrows CAPTCHA_REQUIRED, AUTH_EXPIRED, LIVE_DOUDIAN
   ]) {
     await assert.rejects(
       () =>
-        runDispatchWaveWriter(
+        withTestBrowserLock((lockToken) => runDispatchWaveWriter(
           {
             transport: makeTransport({
               async executeOnlinePostGroup() {
@@ -153,6 +154,7 @@ void test("RC1-d (writer): rethrows CAPTCHA_REQUIRED, AUTH_EXPIRED, LIVE_DOUDIAN
               },
             }),
             locators,
+            lockToken,
             groups: [baseGroup],
             primaryCarrier: DEFAULT_PRIMARY_CARRIER,
             fallbackCarrier: DEFAULT_FALLBACK_CARRIER,
@@ -160,14 +162,14 @@ void test("RC1-d (writer): rethrows CAPTCHA_REQUIRED, AUTH_EXPIRED, LIVE_DOUDIAN
             liveRefundedOrderIds: [],
           },
           { mode: "full_auto", interWeaverDelayMs: 0 },
-        ),
+        )),
       new RegExp(errText.split(":")[0]!),
     );
   }
 
   await assert.rejects(
     () =>
-      runDispatchWaveWriter(
+      withTestBrowserLock((lockToken) => runDispatchWaveWriter(
         {
           transport: makeTransport({
             supportsPipelinedSubmitHook: true,
@@ -178,6 +180,7 @@ void test("RC1-d (writer): rethrows CAPTCHA_REQUIRED, AUTH_EXPIRED, LIVE_DOUDIAN
             },
           }),
           locators,
+          lockToken,
           groups: [baseGroup],
           primaryCarrier: DEFAULT_PRIMARY_CARRIER,
           fallbackCarrier: DEFAULT_FALLBACK_CARRIER,
@@ -188,7 +191,7 @@ void test("RC1-d (writer): rethrows CAPTCHA_REQUIRED, AUTH_EXPIRED, LIVE_DOUDIAN
           },
         },
         { mode: "full_auto", interWeaverDelayMs: 0 },
-      ),
+      )),
     /CLOUD_UPLOAD_TIMEOUT/,
   );
 });
@@ -257,7 +260,7 @@ process.exit(0);
       doudianOrigin: "http://127.0.0.1:3905",
       getCloudEndpointUrl: () => "http://127.0.0.1:3880/wxtz-api",
     });
-    const rpcRes = await rpcTransport.executeOnlinePostGroup({
+    const rpcRes = await withTestBrowserLock((lockToken) => rpcTransport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1",
         weaverNo: "ZJ26108",
@@ -271,7 +274,8 @@ process.exit(0);
         preferDirectRpc: true,
       },
       locators: locators.writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(rpcRes.ok, false);
     assert.equal(rpcRes.submitted, false);
     assert.equal(rpcRes.ambiguous, true);
@@ -288,7 +292,7 @@ process.exit(0);
     });
     await assert.rejects(
       () =>
-        rpcCaptchaTransport.executeOnlinePostGroup({
+        withTestBrowserLock((lockToken) => rpcCaptchaTransport.executeOnlinePostGroup({
           input: {
             weaverId: "usr_w1",
             weaverNo: "ZJ26108",
@@ -302,7 +306,8 @@ process.exit(0);
             preferDirectRpc: true,
           },
           locators: locators.writers.onlinePost,
-        }),
+          lockToken,
+        })),
       /CAPTCHA_REQUIRED|verify_center/,
     );
 
@@ -314,7 +319,7 @@ process.exit(0);
       doudianOrigin: "http://127.0.0.1:3905",
       getCloudEndpointUrl: () => "http://127.0.0.1:3880/wxtz-api",
     });
-    const domRes = await domTransport.executeOnlinePostGroup({
+    const domRes = await withTestBrowserLock((lockToken) => domTransport.executeOnlinePostGroup({
       input: {
         weaverId: "usr_w1",
         weaverNo: "ZJ26108",
@@ -328,7 +333,8 @@ process.exit(0);
         preferDirectRpc: false,
       },
       locators: locators.writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(domRes.ok, false);
     assert.equal(domRes.submitted, false);
     assert.equal(domRes.ambiguous, true);

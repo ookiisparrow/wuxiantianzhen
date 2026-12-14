@@ -17,6 +17,7 @@ import {
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
+import type { BrowserLockToken } from "../browserSession.ts";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import { commitDouyinBatchToCloud, evaluateStockSyncNeed } from "../domainHelpers.ts";
 import { assertLiveDoudianWriteAllowed, type DoudianOutboundWriteAction, type LiveDoudianWriteTarget } from "../ego/riskForensics.ts";
@@ -24,6 +25,7 @@ import { chunkArray, isRecord } from "../fsUtils.ts";
 import { mergeDoudianAftersaleResponses, normalizeDoudianEpochMs } from "../jsonParsers.ts";
 import type { WorkstationDispatchWaveOptions } from "../writers/dispatchWriter.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type WorkstationCloudClient } from "./egoCdpDriver.ts";
+import { extractFailedLogisticsImportIds, type DouyinLogisticsImportResponse } from "./dispatchWalReconciler.ts";
 
 export interface DoudianOpenApiConfig { appKey: string; appSecret: string; accessToken: string; shopId?: string; baseUrl?: string; }
 export interface DoudianOpenApiTransport { call<T = Record<string, unknown>>(method: string, paramJson: Record<string, unknown>): Promise<T>; }
@@ -124,8 +126,8 @@ export interface DoudianOpenApiDriverOptions {
   config: DoudianOpenApiConfig; transport?: DoudianOpenApiTransport; cloud?: WorkstationCloudClient;
   dispatchFallback?: {
     executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult>;
-    cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
-    executeAutoReshipTasks?(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
+    cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+    executeAutoReshipTasks?(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean; lockToken?: BrowserLockToken }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
   };
   fetchImpl?: typeof fetch; getLiveShopId?: () => string | undefined;
   getCloudEndpointUrl?: () => string;
@@ -385,14 +387,14 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     throw new Error("OpenAPI 驱动尚未配置 dispatchFallback 浏览器发件执行器，按 Fail-Closed 中止");
   }
 
-  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }) {
+  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }) {
     if (this.opts.dispatchFallback?.cancelScheduledPickup) {
       return this.opts.dispatchFallback.cancelScheduledPickup(params);
     }
     return { outcome: "cancel_failed" as const, detail: "OpenAPI 驱动尚未配置浏览器撤件执行器，请人工去抖店取消" };
   }
 
-  async executeAutoReshipTasks(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean }) {
+  async executeAutoReshipTasks(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean; lockToken?: BrowserLockToken }) {
     if (this.opts.dispatchFallback?.executeAutoReshipTasks) {
       return this.opts.dispatchFallback.executeAutoReshipTasks(opts);
     }
@@ -453,17 +455,18 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     );
     if (billPage.truncated) throw new Error(`OpenAPI 运费账单分页不完整（已读 ${bills.length} / 总计 ${billPage.total ?? "?"}），按 Fail-Closed 中止`);
     let newlyPickedUp = rows.filter((r) => r.pickedUpAtMs && !r.signedAtMs).length, newlySigned = rows.filter((r) => Boolean(r.signedAtMs)).length;
-    let billsReconciled = bills.length, billsNotFound = 0, parcelsNotFound = 0, billCasConflictCount = 0;
+    let billsReconciled = bills.length, billsNotFound = 0, parcelsNotFound = 0, parcelCasConflictCount = 0, billCasConflictCount = 0;
     if (this.opts.cloud) {
       if (rows.length > 0) {
         let sumS = 0, sumSg = 0, sawS = false, sawSg = false;
         for (const chunk of chunkArray(rows, 250)) {
           if (this.shouldAbortFn?.()) throw new Error("紧急急停已触发，OpenAPI 物流对账已中止");
-          const r = await this.opts.cloud.invoke<{ shippedUpdated?: number; signedUpdated?: number; notFoundIds?: string[]; casConflictIds?: string[] }>("admin.importDouyinLogistics", { rows: chunk });
+          const r = await this.opts.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", { rows: chunk });
           if (typeof r?.shippedUpdated === "number") { sawS = true; sumS += r.shippedUpdated; }
           if (typeof r?.signedUpdated === "number") { sawSg = true; sumSg += r.signedUpdated; }
           if (Array.isArray(r?.notFoundIds)) parcelsNotFound += r.notFoundIds.length;
-          if (Array.isArray(r?.casConflictIds)) parcelsNotFound += r.casConflictIds.length;
+          const importErrors = extractFailedLogisticsImportIds(r, chunk.map((row) => row.externalOrderId));
+          parcelCasConflictCount += importErrors.casConflictCount;
         }
         if (sawS) newlyPickedUp = sumS;
         if (sawSg) newlySigned = sumSg;
@@ -484,7 +487,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     return {
       driver: "doudian_openapi", newlyPickedUp, newlySigned,
       pickupScheduledOnly: rows.filter((r) => !r.pickedUpAtMs && !r.signedAtMs).length,
-      anomaliesReported: 0, billsReconciled, billsNotFound, parcelsNotFound, billCasConflictCount,
+      anomaliesReported: 0, billsReconciled, billsNotFound, parcelsNotFound, parcelCasConflictCount, billCasConflictCount,
     };
   }
 

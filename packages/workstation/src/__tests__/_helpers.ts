@@ -6,6 +6,7 @@ import { DEFAULT_DOUDIAN_GOLDEN_TEMPLATE, type DoudianDeltaProbeSnapshot, type D
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, signAdminJwt } from "@wxtz/cloud";
 import { seedDevBaseline } from "../../../../scripts/dev/seed.ts";
 import { WorkstationAutopilotEngine, type WorkstationAutopilotEngineOptions } from "../autopilotEngine.ts";
+import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
 import { SalesChannelAdapter } from "../channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "../drivers/egoCdpDriver.ts";
 import type { DispatchPageSnapshot, EgoBrowserTransport, PassiveCaptureResult } from "../egoDriver.ts";
@@ -13,6 +14,13 @@ import { createWorkstationServer, type WorkstationServerOptions } from "../serve
 
 export const TEST_SECRET = "wxtz-workstation-test-secret-2026-min32";
 export const TEST_BANK_KEY = "wxtz-workstation-bank-key-2026-min32";
+
+export function withTestBrowserLock<T>(
+  fn: (lockToken: BrowserLockToken) => Promise<T>,
+  opName = "test_browser_write",
+): Promise<T> {
+  return new BrowserSession().runExclusive(opName, fn);
+}
 
 export function makeCloudClient(db: InMemoryDb, now: number, sub = "usr_admin_ws"): WorkstationCloudClient {
   const ports = createMockExternalPorts();

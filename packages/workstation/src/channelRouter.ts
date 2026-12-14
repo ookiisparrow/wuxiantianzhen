@@ -14,6 +14,7 @@ import {
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
+import type { BrowserLockToken } from "./browserSession.ts";
 import { errMsg } from "./fsUtils.ts";
 import { DEFAULT_XLSX_FALLBACK_DIR, generateProductImportXlsx, generateStockUpdateXlsx, writeFallbackXlsxToDisk } from "./xlsxFallback.ts";
 
@@ -92,8 +93,13 @@ export class SalesChannelAdapter implements SalesChannelPort {
     }
   }
 
-  async syncProductSafeStocks(targets: StockSyncTarget[]): Promise<StockSyncResult & { fallbackXlsxFileName?: string; fallbackXlsxFilePath?: string }> {
-    try { return await this.current().syncProductSafeStocks(targets); }
+  async syncProductSafeStocks(targets: StockSyncTarget[], opts?: { lockToken?: BrowserLockToken }): Promise<StockSyncResult & { fallbackXlsxFileName?: string; fallbackXlsxFilePath?: string }> {
+    try {
+      const cur = this.current() as SalesChannelPort & {
+        syncProductSafeStocks(t: StockSyncTarget[], o?: { lockToken?: BrowserLockToken }): Promise<StockSyncResult>;
+      };
+      return await cur.syncProductSafeStocks(targets, opts);
+    }
     catch (err) {
       if (shouldRethrowWithoutXlsxFallback(err)) throw err;
       const fallback = generateStockUpdateXlsx(targets);

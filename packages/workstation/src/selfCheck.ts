@@ -1,4 +1,5 @@
 import { classifyWorkstationFault, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import type { BrowserLockToken } from "./browserSession.ts";
 import { buildParentOrderIdByTarget, parseGroupOrderIds } from "./domainHelpers.ts";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
@@ -34,6 +35,7 @@ export interface RunWorkstationSelfCheckInput {
   sendCloudHeartbeat?: () => Promise<boolean>;
   queueSnapshot?: TaskQueueSnapshot; activeCriticalExceptionCount: number; healedNotes?: string[]; nowFn?: () => number;
   riskPaused?: { kind: "auth_expired" | "captcha"; source?: "doudian" | "cloud"; reason: string; manualOnly?: boolean } | null;
+  lockToken?: BrowserLockToken;
 }
 
 function findAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGroupItem) {
@@ -425,7 +427,10 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       }
       if (!candidate) return { status: "skipped", summary: "当前无待发单，已跳过填单演练" };
       try {
-        const drill = await input.egoDriver.dryRunOnlinePostSingleOrder({ group: candidate.group, orderId: candidate.orderId, liveRefundedOrderIds });
+        const drill = await input.egoDriver.dryRunOnlinePostSingleOrder({
+          group: candidate.group, orderId: candidate.orderId, liveRefundedOrderIds,
+          ...(input.lockToken ? { lockToken: input.lockToken } : {}),
+        });
         const { ok: _ok, ...readback } = drill;
         dryRunReadback = readback;
         if (drill.ok && !drill.submitted) {

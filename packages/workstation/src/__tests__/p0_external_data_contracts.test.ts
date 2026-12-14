@@ -18,7 +18,7 @@ import {
   parseDoudianShippingBillJson,
 } from "../jsonParsers.ts";
 import { DispatchWalStuckError, saveDispatchCheckpoints } from "../stateStore.ts";
-import { createFakeEgoBin, makeAftersaleJson, makeCaptureByRoute, makeMockCloud, makeTransport, withTempDir } from "./_helpers.ts";
+import { createFakeEgoBin, makeAftersaleJson, makeCaptureByRoute, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 void test("P0-5.1: parseDoudianShippingBillJson enforces strict Fail-Closed unit contract across number and string payloads", () => {
   const bareRes = parseDoudianShippingBillJson({
@@ -615,7 +615,7 @@ await runner(async () => [], async () => task, async () => task, async () => tas
 `,
       );
       const transport = createEgoCliTransport({ egoBinPath: egoBin, doudianOrigin: origin, persistentSession: false, rateBudget: { maxPer10s: 200, maxPer60s: 600 } });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
@@ -628,7 +628,8 @@ await runner(async () => [], async () => task, async () => task, async () => tas
           mode: "full_auto",
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
-      });
+        lockToken,
+      }));
       assert.equal(res.submitted, false);
       assert.equal(sendCheckPayloads.length, 0, "/api/order/sendcheck MUST NOT be called when real item_order_id/sku_order_id is missing");
       assert.ok(res.firstSnapshot.blockingAlerts.some((a) => /缺少真实子订单号.*Fail-Closed/.test(a)));

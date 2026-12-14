@@ -24,7 +24,7 @@ import {
 import {
   makeAftersaleJson, makeCapture, makeCaptureByRoute, makeDeltaProbe, makeDispatchGroup,
   makeDraftSpec, makeGoodSnap, makeMockAdapter, makeMockCloud, makeParcelJson, makeSeededCloud,
-  makeSubmitRes, makeTransport, withEngine, withTempDir, withWorkstationServer,
+  makeSubmitRes, makeTransport, withEngine, withTempDir, withTestBrowserLock, withWorkstationServer,
 } from "./_helpers.ts";
 
 test("S-01: Multi-SKU order emits parentExternalOrderId and aftersale/parcel parsers prioritize child order IDs", () => {
@@ -225,13 +225,13 @@ test("S-09: stop() halts mid-wave dispatch & stock sync immediately, and urgentO
 
   let abortStock = false;
   const touchedSkus: string[] = [];
-  const stockRes = await runStockDrawerSyncWriter(
+  const stockRes = await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(
     [{ skuCode: "TZ-SASA-01", currentShelfStock: 20, targetStock: 5 }, { skuCode: "TZ-PAPA-01", currentShelfStock: 20, targetStock: 5 }],
     {
-      locators: loadEffectiveLocators(), currentProducts: [], shouldAbort: () => abortStock,
+      locators: loadEffectiveLocators(), lockToken, currentProducts: [], shouldAbort: () => abortStock,
       transport: makeTransport({ async executeStockDrawerUpdate({ skuCode, targetStock }) { touchedSkus.push(skuCode); abortStock = true; return { ok: true, skuCode, readbackStock: targetStock }; } }),
     },
-  );
+  ));
   assert.deepEqual(touchedSkus, ["TZ-SASA-01"]);
   assert.equal(stockRes.updated, 1);
 });
@@ -687,8 +687,8 @@ test("Page-JSON optimization: overflow evaluator, time-bounds, watermark fail-cl
   assert.equal(afterCall?.preferMaxPageSize, true); assert.ok((afterCall?.stopBeforeEpochSec ?? 0) > 0);
 
   const reuseFlags: Array<boolean | undefined> = [];
-  await runDispatchWaveWriter({
-    locators: loadEffectiveLocators(),
+  await withTestBrowserLock((lockToken) => runDispatchWaveWriter({
+    locators: loadEffectiveLocators(), lockToken,
     groups: [makeDispatchGroup({ weaverId: "usr_ZJ26101", weaverNo: "ZJ26101", orderIds: ["6959111111111111111"] }), makeDispatchGroup({ weaverId: "usr_ZJ26102", weaverNo: "ZJ26102", orderIds: ["6959222222222222222"] })],
     liveRefundedOrderIds: [], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
     transport: makeTransport({
@@ -697,7 +697,7 @@ test("Page-JSON optimization: overflow evaluator, time-bounds, watermark fail-cl
         return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`YD${input.targetOrderIds[0]!.slice(-6)}`]);
       },
     }),
-  }, { mode: "full_auto" });
+  }, { mode: "full_auto" }));
   assert.deepEqual(reuseFlags, [false, true]);
 
   const cap2Calls: Array<{ url: string; preferMaxPageSize?: boolean; stopBeforeEpochSec?: number; maxPages?: number }> = [];

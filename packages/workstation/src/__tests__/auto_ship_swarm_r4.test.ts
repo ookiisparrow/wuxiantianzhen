@@ -21,6 +21,7 @@ import {
   makeTransport,
   withEngine,
   withTempDir,
+  withTestBrowserLock,
   withWorkstationServer,
 } from "./_helpers.ts";
 
@@ -133,17 +134,18 @@ test("R4-M4 & M8-11: processRpcBookingResult verifyRes non-overwrite, OpenAPI st
 
   // M8-11: multi-SKU stockDrawerWriter with allowAutoIncrease=true does NOT skip sold-out SKU using aggregate stockNum
   let drawerUpdated = 0;
-  const stockRes = await runStockDrawerSyncWriter(
+  const stockRes = await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(
     [{ productId: "prod_multi", skuCode: "TZ-MOMO-01", targetStock: 10, allowAutoIncrease: true }],
     {
       transport: makeTransport({
         async executeStockDrawerUpdate() { drawerUpdated++; return { ok: true, skuCode: "TZ-MOMO-01", previousStock: 0, readbackStock: 10 }; },
       }),
       locators: LOCATORS,
+      lockToken,
       currentProducts: [{ productId: "prod_multi", skuCode: "TZ-MOMO-ROOT", title: "多规格", stockNum: 10, marketPriceFen: 3900, discountPriceFen: 3900, presellType: 0, deliveryDelayDay: 3, checkStatus: 3, status: 0 }],
       interSkuDelayMs: 0,
     },
-  );
+  ));
   assert.equal(drawerUpdated, 1);
   assert.equal(stockRes.updated, 1);
 });

@@ -6,6 +6,18 @@ export interface BrowserLockToken {
   readonly acquiredAt: number;
 }
 
+const ACTIVE_LOCK_TOKENS = new WeakSet<BrowserLockToken>();
+
+export function isActiveBrowserLockToken(token: unknown): token is BrowserLockToken {
+  return Boolean(token && typeof token === "object" && ACTIVE_LOCK_TOKENS.has(token as BrowserLockToken));
+}
+
+export function assertBrowserLockToken(token: BrowserLockToken, opLabel = "browser_write"): void {
+  if (!isActiveBrowserLockToken(token)) {
+    throw new Error(`BROWSER_LOCK_REQUIRED: ${opLabel} 必须在 BrowserSession.runExclusive 持锁上下文内调用`);
+  }
+}
+
 export class BrowserSession {
   private readonly nowFn: () => number;
   private locked = false;
@@ -35,9 +47,11 @@ export class BrowserSession {
       opName,
       acquiredAt: this.nowFn(),
     }) as BrowserLockToken;
+    ACTIVE_LOCK_TOKENS.add(token);
     try {
       return await fn(token);
     } finally {
+      ACTIVE_LOCK_TOKENS.delete(token);
       this.locked = false;
       this.currentOp = undefined;
     }
