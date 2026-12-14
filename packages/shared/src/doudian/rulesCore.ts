@@ -54,6 +54,23 @@ export const AFTERSALE_ACTIVE_STATUS_CODES: ReadonlySet<number> = new Set([6, 7,
 export const AFTERSALE_CLOSED_TEXT_STRIP_RE = /售后(?:已)?关闭|退款(?:已)?关闭|维权关闭|已撤销/g;
 export const CLOSED_CHILD_SKU_STATUS_RE = /已关闭|退款成功|已取消/;
 export const ORDER_CLOSED_TEXT_RE = /订单已关闭|交易关闭|已取消/;
+export const DOUDIAN_PENDING_ORDER_STATUS_CODE = 2;
+export const DOUDIAN_PENDING_ORDER_STATUS_RE = /备货中|待发货/;
+export const DOUDIAN_ORDER_CLOSED_STATUS_RE = /已关闭|已取消|退款成功/;
+
+export type DoudianOrderStatusDecision = "pending" | "closed" | "non_pending";
+
+export function classifyDoudianOrderStatus(statusCode?: unknown, statusText?: unknown): DoudianOrderStatusDecision {
+  const text = String(statusText ?? "").trim();
+  const hasCode = statusCode !== undefined && statusCode !== null && String(statusCode).trim() !== "";
+  const codeNum = hasCode ? Number(statusCode) : Number.NaN;
+  const validCode = Number.isInteger(codeNum);
+  if (validCode && codeNum === 4) return "closed";
+  if (text && DOUDIAN_ORDER_CLOSED_STATUS_RE.test(text)) return "closed";
+  if (validCode && codeNum !== DOUDIAN_PENDING_ORDER_STATUS_CODE) return "non_pending";
+  if (text && !DOUDIAN_PENDING_ORDER_STATUS_RE.test(text)) return "non_pending";
+  return "pending";
+}
 
 export function matchKnownCarrierCode(raw: string | undefined): string {
   const trimmed = String(raw ?? "").trim();

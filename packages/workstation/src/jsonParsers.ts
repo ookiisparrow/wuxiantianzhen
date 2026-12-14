@@ -1,6 +1,7 @@
 import {
   CANCELLED_DOUDIAN_TRACK_STATUSES,
   classifyDoudianAftersaleStage,
+  classifyDoudianOrderStatus,
   extractActiveParcelAnomalies,
   extractDoudianOrderTags,
   extractSkuCodeFromOrderRowText,
@@ -199,6 +200,10 @@ export interface ParsedOrderListResult {
   missingChildIdOrderIds?: string[];
   skippedInvalidFieldCount?: number;
   invalidFieldOrderIds?: string[];
+  skippedNonPendingStatusCount?: number;
+  nonPendingStatusSamples?: string[];
+  allNonPendingExport?: boolean;
+  warnings?: string[];
   skuProductIds?: Record<string, string>;
 }
 
@@ -314,11 +319,24 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
   const missingChildIdOrderIds: string[] = [];
   let skippedInvalidFieldCount = 0;
   const invalidFieldOrderIds: string[] = [];
+  let skippedNonPendingStatusCount = 0;
+  const nonPendingStatusSamples: string[] = [];
 
   for (const order of extractPayloadList(payload, "list")) {
     if (!isRecord(order)) continue;
     const shopOrderId = asStr(order.shop_order_id ?? order.order_id);
-    if (!shopOrderId || asInt(order.order_status) === 4) continue;
+    if (!shopOrderId) continue;
+    const osi = isRecord(order.order_status_info) ? order.order_status_info : undefined;
+    const orderStatusCode = asInt(order.order_status);
+    const orderStatusText = asStr(osi?.order_status_text ?? order.order_status_text ?? osi?.status_text);
+    const statusDecision = classifyDoudianOrderStatus(orderStatusCode, orderStatusText);
+    if (statusDecision === "closed") continue;
+    if (statusDecision === "non_pending") {
+      skippedNonPendingStatusCount++;
+      const sample = orderStatusText || (orderStatusCode !== undefined ? `order_status=${orderStatusCode}` : "unknown");
+      if (nonPendingStatusSamples.length < 5 && !nonPendingStatusSamples.includes(sample)) nonPendingStatusSamples.push(sample);
+      continue;
+    }
 
     const receiver = isRecord(order.receiver_info) ? order.receiver_info : {};
     const rawTransfer = order.transfer_receiver_info ?? receiver.transfer_receiver_info;
@@ -336,7 +354,6 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     const maskedName = asStr(receiver.post_receiver ?? receiver.receiver_name) || `买家_${shopOrderId.slice(-6)}*`;
     const maskedPhone = asStr(receiver.post_tel ?? receiver.receiver_tel);
     const buyerWords = asStr(order.buyer_words), greetWords = asStr(order.greet_words);
-    const osi = isRecord(order.order_status_info) ? order.order_status_info : undefined;
     const orderDeadline = normalizeDoudianEpochMs(
       order.exp_ship_time ?? order.promise_ship_time ?? order.latest_ship_time ??
       osi?.dead_line_time ?? osi?.dead_line_time_v3 ?? osi?.early_promise_deadline_time,
@@ -446,12 +463,23 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       });
     }
   }
+  const allNonPendingExport = rows.length === 0 && skippedNonPendingStatusCount > 0;
+  const warnings: string[] = [];
+  if (skippedNonPendingStatusCount > 0) {
+    const sampleText = nonPendingStatusSamples.join("/") || "未知状态";
+    warnings.push(
+      allNonPendingExport
+        ? `订单接口全部 ${skippedNonPendingStatusCount} 条均为非待发货状态（${sampleText}），疑似抖店筛选参数漂移，已按 Fail-Closed 拦截`
+        : `订单接口已按待发货白名单跳过 ${skippedNonPendingStatusCount} 条非待发货订单（${sampleText}）`,
+    );
+  }
   return {
     rows,
     ...(totalCount !== undefined ? { totalCount } : {}),
     skippedMissingSkuCount,
     ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
     ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
+    ...(skippedNonPendingStatusCount > 0 ? { skippedNonPendingStatusCount, nonPendingStatusSamples, ...(allNonPendingExport ? { allNonPendingExport: true } : {}), warnings } : {}),
     skuProductIds,
   };
 }
@@ -951,7 +979,8 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
   const skuProductIds: Record<string, string> = {};
   const missingChildIdOrderIdSet = new Set<string>();
   const invalidFieldOrderIdSet = new Set<string>();
-  let skippedMissingSkuCount = 0, skippedMissingChildIdCount = 0, skippedInvalidFieldCount = 0, totalCount: number | undefined;
+  const nonPendingSampleSet = new Set<string>();
+  let skippedMissingSkuCount = 0, skippedMissingChildIdCount = 0, skippedInvalidFieldCount = 0, skippedNonPendingStatusCount = 0, totalCount: number | undefined;
   for (const r of responses) {
     const p = parseDoudianOrderSearchListJson(r.body);
     if (p.totalCount !== undefined) totalCount = totalCount === undefined ? p.totalCount : Math.max(totalCount, p.totalCount);
@@ -960,17 +989,32 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
     for (const oid of p.missingChildIdOrderIds ?? []) if (oid) missingChildIdOrderIdSet.add(oid);
     skippedInvalidFieldCount += p.skippedInvalidFieldCount ?? 0;
     for (const oid of p.invalidFieldOrderIds ?? []) if (oid) invalidFieldOrderIdSet.add(oid);
+    skippedNonPendingStatusCount += p.skippedNonPendingStatusCount ?? 0;
+    for (const s of p.nonPendingStatusSamples ?? []) if (s && nonPendingSampleSet.size < 5) nonPendingSampleSet.add(s);
     for (const [k, v] of Object.entries(p.skuProductIds ?? {})) if (k && v) skuProductIds[k] = v;
     for (const row of p.rows) byOrderId.set(row.externalOrderId, row);
   }
   const missingChildIdOrderIds = [...missingChildIdOrderIdSet];
   const invalidFieldOrderIds = [...invalidFieldOrderIdSet];
+  const nonPendingStatusSamples = [...nonPendingSampleSet];
+  const rows = [...byOrderId.values()];
+  const allNonPendingExport = rows.length === 0 && skippedNonPendingStatusCount > 0;
+  const warnings: string[] = [];
+  if (skippedNonPendingStatusCount > 0) {
+    const sampleText = nonPendingStatusSamples.join("/") || "未知状态";
+    warnings.push(
+      allNonPendingExport
+        ? `订单接口全部 ${skippedNonPendingStatusCount} 条均为非待发货状态（${sampleText}），疑似抖店筛选参数漂移，已按 Fail-Closed 拦截`
+        : `订单接口已按待发货白名单跳过 ${skippedNonPendingStatusCount} 条非待发货订单（${sampleText}）`,
+    );
+  }
   return {
-    rows: [...byOrderId.values()],
+    rows,
     ...(totalCount !== undefined ? { totalCount } : {}),
     skippedMissingSkuCount,
     ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
     ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
+    ...(skippedNonPendingStatusCount > 0 ? { skippedNonPendingStatusCount, nonPendingStatusSamples, ...(allNonPendingExport ? { allNonPendingExport: true } : {}), warnings } : {}),
     skuProductIds,
   };
 }

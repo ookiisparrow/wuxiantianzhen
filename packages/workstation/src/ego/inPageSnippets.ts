@@ -1,3 +1,8 @@
+import {
+  DOUDIAN_AUTH_REDIRECT_URL_RE,
+  DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
+  DOUDIAN_VERIFY_REDIRECT_URL_RE,
+} from "../rules/doudianRiskRules.ts";
 import { SHARED_DOUDIAN_RULES_JS } from "./sharedRulesSnippet.ts";
 
 export const DOM_HELPERS_JS = `${SHARED_DOUDIAN_RULES_JS}
@@ -110,7 +115,8 @@ const isVcDomActive = () =>
   );
 const checkPageRiskDom = () => {
   const href = String(location?.href || "");
-  const isAuthUrl = /\\/login|passport|sso\\.|account\\.jinritemai/i.test(href);
+  const isVerifyUrl = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()}.test(href);
+  const isAuthUrl = !isVerifyUrl && ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()}.test(href);
   const hasFfaChrome = /\\/ffa\\//i.test(href) && Boolean(document.querySelector("[class*='sidebar'], [class*='header'], [class*='layout'], nav, [role='navigation']"));
   const modalNodes = [...document.querySelectorAll("[role='dialog'], [class*='modal'], [class*='login'], [class*='captcha'], [class*='verify']")].filter(isVis);
   const modalTxt = modalNodes.map((el) => (el.textContent || "").slice(0, 600)).join(" ");
@@ -120,7 +126,7 @@ const checkPageRiskDom = () => {
   return {
     finalUrl: href,
     authRedirected: isAuthUrl || /扫码登录|账号登录|手机号登录/.test(scanTxt),
-    captchaDetected: hasCaptchaDom || (Boolean(scanTxt) && /安全验证|滑块验证|请完成验证|人机验证/.test(scanTxt)),
+    captchaDetected: isVerifyUrl || hasCaptchaDom || (Boolean(scanTxt) && /安全验证|滑块验证|请完成验证|人机验证/.test(scanTxt)),
   };
 };
 `;
@@ -226,19 +232,23 @@ const buildDoudianDirectReq = (kind, idx, o) => {
       : "/api/order/searchlist?page=" + idx + "&pageSize=100&order_status=stock_up&order_by=create_time&order=desc&tab=stock_up&source=shop_order_view_upgrade",
     init: { credentials: "include" },
   };
-  if (kind === "aftersaleList") return {
-    url: "/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=" + p1 + "&pageSize=100",
-    init: {
-      method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        pageSize: 100, page: p1, order_by: ["apply_time desc"], conf_version: "v13",
-        search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } },
-        ...(searchIds.length > 0 ? { search_id: searchIds.join(",") } : { apply_time_start: o.applyStartSec, apply_time_end: nowSec }),
-      }),
-    },
-  };
+  if (kind === "aftersaleList") {
+    const afEndSec = nowSec + ${DOUDIAN_CLOCK_SKEW_HEADROOM_SEC};
+    const afStartSec = Math.max(o.applyStartSec, afEndSec - 30 * 86400);
+    return {
+      url: "/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=" + p1 + "&pageSize=100",
+      init: {
+        method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pageSize: 100, page: p1, order_by: ["apply_time desc"], conf_version: "v13",
+          search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } },
+          ...(searchIds.length > 0 ? { search_id: searchIds.join(",") } : { apply_time_start: afStartSec, apply_time_end: afEndSec }),
+        }),
+      },
+    };
+  }
   if (kind === "parcelCenter") return {
-    url: "/shopuser/power/getPackageList?deliveryTimeStart=" + o.parcelStartSec + "&deliveryTimeEnd=" + (nowSec + 300) + "&orderColumn=delivery_time&orderType=2&queryType=0&hasCompensationAmount=0&exceptionSubType=" + (o.pkgState ? "&packageState=" + encodeURIComponent(o.pkgState) : "") + "&page=" + p1 + "&pageSize=100&appid=1",
+    url: "/shopuser/power/getPackageList?deliveryTimeStart=" + o.parcelStartSec + "&deliveryTimeEnd=" + (nowSec + ${DOUDIAN_CLOCK_SKEW_HEADROOM_SEC}) + "&orderColumn=delivery_time&orderType=2&queryType=0&hasCompensationAmount=0&exceptionSubType=" + (o.pkgState ? "&packageState=" + encodeURIComponent(o.pkgState) : "") + "&page=" + p1 + "&pageSize=100&appid=1",
     init: { credentials: "include", headers: { "Package-Version": "v4" } },
   };
   if (kind === "addressList") return {
@@ -246,7 +256,7 @@ const buildDoudianDirectReq = (kind, idx, o) => {
     init: { credentials: "include" },
   };
   if (kind === "shippingBill") return {
-    url: "/api/sc/onlinedeliver/settlement/QuerySettlementList?page=" + p1 + "&pageSize=200&bizCodes=ONLINE-DELIVER" + (o.billStartSec > 0 ? "&settleTimeStart=" + o.billStartSec + "&settleTimeEnd=" + nowSec : "") + "&_bid=settlement_fxg",
+    url: "/api/sc/onlinedeliver/settlement/QuerySettlementList?page=" + p1 + "&pageSize=200&bizCodes=ONLINE-DELIVER" + (o.billStartSec > 0 ? "&settleTimeStart=" + o.billStartSec + "&settleTimeEnd=" + (nowSec + ${DOUDIAN_CLOCK_SKEW_HEADROOM_SEC}) : "") + "&_bid=settlement_fxg",
     init: { credentials: "include" },
   };
   return null;

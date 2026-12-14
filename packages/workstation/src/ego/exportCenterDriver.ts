@@ -1,6 +1,32 @@
-import type { DoudianExportReportKind } from "@wxtz/shared";
-import { isRecord } from "../fsUtils.ts";
+import path from "node:path";
+import type { DoudianExportReportKind, DoudianExportTriggerResult } from "@wxtz/shared";
+import { isRecord, writeFileAtomic0600 } from "../fsUtils.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
+
+export function finalizeExportTriggerResult(
+  raw: DoudianExportTriggerResult & { fileBase64?: string },
+  reportKind: DoudianExportReportKind,
+  saveDir: string,
+): DoudianExportTriggerResult {
+  const { fileBase64, ...clean } = raw;
+  if (clean.status === "downloaded") {
+    if (!fileBase64 || !fileBase64.trim()) {
+      return {
+        ...clean,
+        ok: false,
+        status: "failed",
+        reason: clean.reason || "导出文件下载成功但内容为空（缺少 fileBase64）",
+      };
+    }
+    const safeName = path
+      .basename(clean.fileName || `${reportKind}_${Date.now()}${reportKind === "orders" ? ".csv" : ".xlsx"}`)
+      .replace(/[\\/:*?"<>|]+/g, "_");
+    const savedPath = path.join(saveDir, safeName);
+    writeFileAtomic0600(savedPath, Buffer.from(fileBase64, "base64"), { throwOnError: true });
+    return { ...clean, ok: true, fileName: safeName, savedPath };
+  }
+  return clean;
+}
 
 export interface ExportVerifyGateClassification { blocked: boolean; verifyType?: string; reason?: string; }
 
@@ -94,18 +120,40 @@ export function buildExportTriggerScriptSnippet(params: {
     const out = await runWithVerifySentinel(timeoutMs, async (ctrl, isSettled, settle) => {
       const resp = await window.fetch(reqUrl, { credentials: "include", ...(init && typeof init === "object" ? init : {}), ...(ctrl ? { signal: ctrl.signal } : {}) });
       if (isSettled()) return null;
-      settle();
       const vh = resp.headers.get("bdturing-verify") || resp.headers.get("x-vc-bdturing-parameters") || null;
       const hr = classifyInPageRisk(resp.status, vh, null, isVerifyCenterActive());
-      if (hr.kind === "captcha") { recFlight(resp.status, "captcha", hr.verifyType); return { ok: false, status: "needs_human_verify", verifyType: hr.verifyType, reason: "下载返回触发验证 (" + hr.reason + ")" }; }
-      if (hr.kind === "auth_expired" || (resp.redirected && /\\/login|passport|sso\\.|account\\.jinritemai/i.test(String(resp.url || "")))) {
-        recFlight(resp.status, "auth_expired", "auth_expired"); return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效" };
+      if (hr.kind === "captcha" || (resp.redirected && WXTZ_VERIFY_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+        settle();
+        const vt = hr.kind === "captcha" ? hr.verifyType : "verify_center";
+        const rs = hr.kind === "captcha" ? hr.reason : "verify_center_redirected";
+        recFlight(resp.status, "captcha", vt);
+        return { ok: false, status: "needs_human_verify", verifyType: vt, reason: "下载返回触发验证 (" + rs + ")" };
       }
-      if (resp.status !== 200) { recFlight(resp.status, "ok"); return { ok: false, status: "failed", reason: "下载文件返回 HTTP " + resp.status }; }
-      const ct = String(resp.headers.get("content-type") || "").toLowerCase(), bytes = new Uint8Array(await resp.arrayBuffer());
-      if (ct.includes("application/json")) {
-        try {
-          const parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes));
+      if (hr.kind === "auth_expired" || (resp.redirected && WXTZ_AUTH_REDIRECT_URL_RE.test(String(resp.url || "")))) {
+        settle();
+        recFlight(resp.status, "auth_expired", "auth_expired");
+        return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效" };
+      }
+      if (resp.status !== 200) { settle(); recFlight(resp.status, "ok"); return { ok: false, status: "failed", reason: "下载文件返回 HTTP " + resp.status }; }
+      const ct = String(resp.headers.get("content-type") || "").toLowerCase();
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (isSettled()) return null;
+      settle();
+      if (isVerifyCenterActive()) {
+        recFlight(resp.status, "captcha", "captcha");
+        return { ok: false, status: "needs_human_verify", verifyType: "captcha", reason: "下载正文期间触发抖店安全验证" };
+      }
+      if (bytes.length === 0) {
+        recFlight(resp.status, "ok");
+        return { ok: false, status: "failed", reason: "下载文件为空（0 字节）" };
+      }
+      const headText = new TextDecoder("utf-8").decode(bytes.subarray(0, 4096));
+      const trimmedHead = headText.replace(/^\\uFEFF/, "").trimStart();
+      const looksLikeJson = ct.includes("application/json") || trimmedHead.startsWith("{");
+      if (looksLikeJson && bytes.length <= 262144) {
+        let parsed = null;
+        try { parsed = JSON.parse(new TextDecoder("utf-8").decode(bytes)); } catch (parseErr) { parsed = null; void parseErr; }
+        if (parsed && typeof parsed === "object") {
           const br = classifyInPageRisk(resp.status, vh, parsed, false);
           if (br.kind !== "ok") {
             recFlight(resp.status, br.kind === "auth_expired" ? "auth_expired" : "captcha", br.verifyType || br.kind);
@@ -121,23 +169,30 @@ export function buildExportTriggerScriptSnippet(params: {
             recFlight(resp.status, flKind, g.verifyType);
             return { ok: false, status: g.status, verifyType: g.verifyType, reason: g.reason };
           }
-        } catch {}
-        recFlight(resp.status, "ok"); return { ok: false, status: "failed", reason: "下载接口返回 JSON 而非文件内容" };
+          recFlight(resp.status, "ok");
+          return { ok: false, status: "failed", reason: "下载接口返回 JSON 而非文件内容" };
+        }
+        if (ct.includes("application/json")) {
+          recFlight(resp.status, "ok");
+          return { ok: false, status: "failed", reason: "下载接口返回 JSON 而非文件内容" };
+        }
       }
-      if (ct.includes("text/html")) {
-        const htmlText = new TextDecoder("utf-8").decode(bytes.subarray(0, 4096));
-        const isLoginHtml = /<html|<!doctype/i.test(htmlText.slice(0, 300)) && /login|登录|passport|sso\\.|account\\.jinritemai/i.test(htmlText.slice(0, 2000));
+      const looksLikeHtml = ct.includes("text/html") || trimmedHead.startsWith("<");
+      if (looksLikeHtml) {
+        const isLoginHtml = (ct.includes("text/html") || /<html|<!doctype/i.test(trimmedHead.slice(0, 300))) && WXTZ_LOGIN_URL_RE.test(headText.slice(0, 2000));
         if (isLoginHtml) {
           recFlight(resp.status, "auth_expired", "auth_expired");
           return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效（下载返回登录页 HTML）" };
         }
-        const isCaptchaHtml = /bdturing|verifycenter|secsdk-captcha|安全验证|滑块验证|人机验证/i.test(htmlText);
+        const isCaptchaHtml = /bdturing|verifycenter|verify_center|secsdk-captcha|安全验证|滑块验证|人机验证/i.test(headText);
         if (isCaptchaHtml) {
           recFlight(resp.status, "captcha", "captcha_html_response");
           return { ok: false, status: "needs_human_verify", verifyType: "captcha_html_response", reason: "触发抖店安全验证（下载返回验证页 HTML）" };
         }
-        recFlight(resp.status, "ok");
-        return { ok: false, status: "failed", reason: "下载接口返回 HTML 页面而非导出文件" };
+        if (ct.includes("text/html") || /^<(?:!doctype\\s+html|html\\b|head\\b|body\\b|script\\b)/i.test(trimmedHead)) {
+          recFlight(resp.status, "ok");
+          return { ok: false, status: "failed", reason: "下载接口返回 HTML 页面而非导出文件" };
+        }
       }
       recFlight(resp.status, "ok");
       if (bytes.length >= 8 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04 && (bytes[6] & 1) === 1) {
@@ -158,7 +213,9 @@ export function buildExportTriggerScriptSnippet(params: {
   const downloadOut = async (url, init, taskId, fileName, failLabel) => {
     const bin = await safeFetchBinary(url, init);
     if (!bin.ok) return failOut(bin.status || "failed", bin.reason || failLabel, { verifyType: bin.verifyType, taskId, fileName });
-    return { ok: true, reportKind: REPORT_KIND, status: "downloaded", exportPageUrl: EXPORT_PAGE_URL, saveDir: SAVE_DIR, taskId, fileName, fileBase64: bytesToBase64(bin.bytes) };
+    const fileBase64 = bytesToBase64(bin.bytes);
+    if (!fileBase64) return failOut("failed", "导出文件编码为空", { taskId, fileName });
+    return { ok: true, reportKind: REPORT_KIND, status: "downloaded", exportPageUrl: EXPORT_PAGE_URL, saveDir: SAVE_DIR, taskId, fileName, fileBase64 };
   };
   const fetchChecked = async (url, init, extra = {}) => {
     const res = await safeFetchJson(url, init), gate = checkExportGate(res);

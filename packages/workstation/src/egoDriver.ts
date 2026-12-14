@@ -22,8 +22,9 @@ import {
   type FrontierPushEvent,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "./ariaHealer.ts";
-import { buildExportTriggerScriptSnippet, classifyExportVerifyGate } from "./ego/exportCenterDriver.ts";
+import { buildExportTriggerScriptSnippet, classifyExportVerifyGate, finalizeExportTriggerResult } from "./ego/exportCenterDriver.ts";
 import { buildFrontierInstallAndDrainSnippet, classifyFrontierPayload } from "./ego/frontierListener.ts";
+import { CDP_PASSIVE_DRAIN_SNIPPET_JS, CDP_RESPONSE_GUARD_JS } from "./ego/responseGuard.ts";
 import {
   DOM_HELPERS_JS,
   DOUDIAN_DIRECT_REQUEST_JS,
@@ -42,11 +43,12 @@ import {
   type RiskForensicsStore,
 } from "./ego/riskForensics.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./ego/riskGuard.ts";
-import { errMsg, isRecord, writeFileAtomic0600 } from "./fsUtils.ts";
+import { errMsg, isRecord } from "./fsUtils.ts";
 import { outcomeFromPostSubmitError } from "./outcome.ts";
 import {
   DOUDIAN_AUTH_ERR_RE,
   DOUDIAN_CAPTCHA_ERR_RE,
+  DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
   DOUDIAN_LOGIN_URL_RE,
   DOUDIAN_PICKED_UP_ROW_RE,
   DOUDIAN_WAYBILL_CANCELLED_ROW_RE,
@@ -194,7 +196,7 @@ export function resolveAllowedDoudianOrigin(raw?: string): string {
   throw new Error(`不允许的抖店来源地址（仅允许官方域名或本机回环仿真地址）：${clean}`);
 }
 
-export interface CapturedJsonResponse { url: string; status: number; body: unknown; }
+export interface CapturedJsonResponse { url: string; status: number; headers?: Record<string, string>; body: unknown; }
 export type CaptureStopReason = "completed" | "watermark_reached" | "max_pages_reached" | "next_button_missing" | "empty_page";
 export type DirectFetchEndpointKind = "goodsList" | "orderList" | "aftersaleList" | "parcelCenter" | "addressList" | "shippingBill";
 export interface PassiveCaptureResult {
@@ -275,7 +277,7 @@ export interface EgoBrowserTransport {
     productId: string; skuId: string; skuCode: string; specDetailIds: string;
     stepStockNum: number; currentStock: number; targetStock: number; reqToken: string;
   }): Promise<StockDrawerExecutionResult>;
-  drainFrontierEvents?(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }>;
+  drainFrontierEvents?(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[]; authRedirected?: boolean }>;
   triggerExportReport?(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string }): Promise<DoudianExportTriggerResult>;
   executeCloneListing(params: {
     cloneUrl: string; spec: DoudianListingDraftSpec; locators: DoudianLocatorsConfig["writers"]["productClone"];
@@ -1465,36 +1467,7 @@ if (directCaptured && directCaptured.ok) {
 await page.cdp("Network.enable", { maxTotalBufferSize: 33554432, maxResourceBufferSize: 8388608 });
 await page.events();
 await page.goto(TARGET_URL, { timeout: 35000 });
-const seenReqIds = new Set();
-let responses = [];
-const drainResponses = async (waitWindowMs, minNewReqs = 1) => {
-  const batchReqs = new Map(), finishedReqIds = new Set(), deadline = Date.now() + waitWindowMs;
-  let lastMatchedAt = 0;
-  while (Date.now() < deadline) {
-    await sleep(200);
-    for (const ev of await page.events()) {
-      if (ev?.method === "Network.loadingFinished" && ev.params?.requestId) finishedReqIds.add(String(ev.params.requestId));
-      else if (ev?.method === "Network.responseReceived" && ev.params?.response) {
-        const reqId = String(ev.params.requestId), u = String(ev.params.response.url || "");
-        if (!seenReqIds.has(reqId) && matchesEndpoint(u)) { seenReqIds.add(reqId); batchReqs.set(reqId, { url: u, status: Number(ev.params.response.status || 0) }); lastMatchedAt = Date.now(); }
-      }
-    }
-    if (batchReqs.size >= minNewReqs && [...batchReqs.keys()].every((id) => finishedReqIds.has(id)) && lastMatchedAt > 0 && Date.now() - lastMatchedAt >= 350) break;
-  }
-  const added = [];
-  for (const [requestId, meta] of batchReqs.entries()) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await page.cdp("Network.getResponseBody", { requestId }, { timeout: 6000 });
-        const rawText = res?.base64Encoded ? Buffer.from(res.body, "base64").toString("utf8") : String(res?.body ?? "");
-        let parsed = null; try { parsed = JSON.parse(rawText); } catch { parsed = { raw: rawText.slice(0, 500) }; }
-        const entry = { url: meta.url, status: meta.status, body: parsed };
-        responses.push(entry); added.push(entry); break;
-      } catch { if (attempt === 0) await sleep(200); }
-    }
-  }
-  return added;
-};
+${CDP_PASSIVE_DRAIN_SNIPPET_JS}
 
 let currentBatch = await drainResponses(WAIT_MS, URL_PATTERNS.length);
 let pagesCaptured = 1, truncated = false, stopReason = "completed", pageSizeObserved = 0, maxTotal = 0, accCount = 0;
@@ -1606,8 +1579,8 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
 const pageDiag = await page.evaluate(() => { ${DOM_HELPERS_JS} return checkPageRiskDom(); });
 return {
   pageUrl: TARGET_URL, ...pageDiag,
-  authRedirected: Boolean(pageDiag.authRedirected || paginationAuthRedirected),
-  captchaDetected: Boolean(pageDiag.captchaDetected || paginationCaptchaDetected),
+  authRedirected: Boolean(pageDiag.authRedirected || paginationAuthRedirected || passiveApiAuthRedirected),
+  captchaDetected: Boolean(pageDiag.captchaDetected || paginationCaptchaDetected || passiveApiCaptchaDetected),
   captureMethod: "passive_cdp", responses, pagesCaptured, truncated, stopReason,
   ...(pageSizeObserved > 0 ? { pageSizeObserved } : {}), ...(maxTotal > 0 ? { totalReported: maxTotal } : {}),
   ...(newestItemEpochSec > 0 ? { newestItemEpochSec } : {}), ...(oldestItemEpochSec > 0 ? { oldestItemEpochSec } : {}),
@@ -1656,7 +1629,7 @@ ${buildRecoverDoudianOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/
 if (preCaptcha) return { ok: false, authRedirected: false, captchaDetected: true, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 const exceptionSubTypes = ${JSON.stringify(ALL_PARCEL_EXCEPTION_SUBTYPES)};
-const nowSec = Math.floor(Date.now() / 1000), start14d = nowSec - 14 * 86400, start30d = nowSec - 30 * 86400;
+const nowSec = Math.floor(Date.now() / 1000), endSec = nowSec + ${DOUDIAN_CLOCK_SKEW_HEADROOM_SEC}, start14d = nowSec - 14 * 86400, start30d = endSec - 30 * 86400;
 const [tabCnt, afCnt] = await Promise.all([
   safeFetchJson("/api/order/tabcnt?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 10000),
   safeFetchJson("/shopuser/aftersale/counts?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg", { credentials: "include" }, 10000),
@@ -1666,11 +1639,11 @@ const b1Auth = Boolean(tabCnt?.authRedirected || afCnt?.authRedirected || midDom
 if (b1Auth || b1Cap) return { ok: false, checkedAt: Date.now(), authRedirected: b1Auth, captchaDetected: b1Cap, durationMs: Date.now() - startedAt };
 await sleep(120);
 const [fastTag, excAggr, afPeek] = await Promise.all([
-  safeFetchJson("/shopuser/power/getPackageFastTagInfo?action=0&deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + (nowSec + 300) + "&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
-  safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + (nowSec + 300) + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=50&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
+  safeFetchJson("/shopuser/power/getPackageFastTagInfo?action=0&deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + endSec + "&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
+  safeFetchJson("/shopuser/power/getExceptionPackageAggr?deliveryTimeStart=" + start14d + "&deliveryTimeEnd=" + endSec + "&exceptionSubType=" + encodeURIComponent(exceptionSubTypes) + "&dealState=PENDING&exceptionStatus=work&packageState=&hasCompensationAmount=0&specialTag=0&page=1&pageSize=50&appid=1", { credentials: "include", headers: { "Package-Version": "v4" } }, 10000),
   safeFetchJson("/after_sale/pc/list?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg&page=1&pageSize=5", {
     method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["apply_time desc"], apply_time_start: start30d, apply_time_end: nowSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
+    body: JSON.stringify({ pageSize: 5, page: 1, order_by: ["apply_time desc"], apply_time_start: start30d, apply_time_end: endSec, conf_version: "v13", search_receiver: "", after_sale_status: "", after_sale_type: "", shop_hit_gray_info: { list_v1: { hit: true } } }),
   }, 10000),
 ]);
 const all = [tabCnt, afCnt, fastTag, excAggr, afPeek];
@@ -1900,12 +1873,13 @@ return {};`,
     },
 
     async drainFrontierEvents() {
-      return runEgoPage<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }>({
+      return runEgoPage<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[]; authRedirected?: boolean }>({
         timeoutMs: 15_000, retryOnSleep: true,
         buildBody: () => `
 const curHref = await page.evaluate(() => location.href).catch(() => "");
+if (curHref && ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
 const out = { installed: false, wsReadyState: null, events: [] };
-return curHref && curHref.startsWith("https://fxg.jinritemai.com/") && !${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)
+return curHref && curHref.startsWith("https://fxg.jinritemai.com/")
   ? await page.evaluate(() => ${buildFrontierInstallAndDrainSnippet()}).catch(() => out) : out;`,
       });
     },
@@ -1934,14 +1908,7 @@ return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind,
         raw = await runExportStep(activeTaskId);
         if (raw.taskId) activeTaskId = raw.taskId;
       }
-      const { fileBase64, ...clean } = raw;
-      if (clean.status === "downloaded" && fileBase64) {
-        const safeName = path.basename(clean.fileName || `${reportKind}_${Date.now()}${reportKind === "orders" ? ".csv" : ".xlsx"}`).replace(/[\\/:*?"<>|]+/g, "_");
-        const savedPath = path.join(saveDir, safeName);
-        writeFileAtomic0600(savedPath, Buffer.from(fileBase64, "base64"), { throwOnError: true });
-        return { ...clean, ok: true, fileName: safeName, savedPath };
-      }
-      return clean;
+      return finalizeExportTriggerResult(raw, reportKind, saveDir);
     },
 
     async executeCloneListing({ cloneUrl, spec, locators, screenshotPath, verifySelectorOnly }) {
@@ -2147,20 +2114,22 @@ const res = await page.evaluate(({ drawerSel, inputSel, saveRegexStr, target, sk
   saveBtn.click(); return { ok: true, previousStock: Number.isFinite(prev) ? prev : undefined, isMultiSkuDrawer: tbodyRows.length > 1 };
 }, { drawerSel: LOC.drawerContainer, inputSel: LOC.stockNumberInput, saveRegexStr: LOC.saveButtonRegex, target: TARGET, sku: SKU });
 
+${CDP_RESPONSE_GUARD_JS}
 let saveApiConfirmed = false, saveApiError = undefined, observedStock = undefined;
 if (res.ok) {
   for (let i = 0; i < 10 && !saveApiConfirmed && !saveApiError; i++) {
     await sleep(250);
     for (const ev of await page.events()) {
-      if (ev?.method === "Network.responseReceived" && ev.params?.requestId && /stock|editStock|updateStock|sku/i.test(String(ev.params.response?.url || ""))) {
-        try {
-          const rb = await page.cdp("Network.getResponseBody", { requestId: String(ev.params.requestId) }, { timeout: 4000 });
-          const p = JSON.parse(rb?.base64Encoded ? Buffer.from(rb.body, "base64").toString("utf8") : String(rb?.body ?? ""));
-          const code = p?.code ?? p?.err_no ?? p?.status_code;
-          if (code === 0 || code === "0" || p?.st === 0) saveApiConfirmed = true;
-          else if (code !== undefined) saveApiError = String(p?.msg || p?.message || "抖店库存保存返回错误码 " + code);
-        } catch {}
-      }
+      const evResp = ev?.method === "Network.responseReceived" && ev.params?.requestId ? ev.params.response : null;
+      const evUrl = String(evResp?.url || "");
+      if (!evResp || !STOCK_WRITE_URL_RE.test(evUrl)) continue;
+      let p = null;
+      try {
+        const rb = await page.cdp("Network.getResponseBody", { requestId: String(ev.params.requestId) }, { timeout: 4000 });
+        p = JSON.parse(rb?.base64Encoded ? Buffer.from(rb.body, "base64").toString("utf8") : String(rb?.body ?? ""));
+      } catch (readErr) { p = { _parseError: String(readErr?.message || readErr || "parse_failed") }; }
+      const v = evaluateStockDrawerSaveResponse({ url: evUrl, status: Number(evResp.status || 0), headers: evResp.headers || {}, body: p });
+      if (v.confirmed) saveApiConfirmed = true; else if (v.error) saveApiError = v.error;
     }
   }
   const riskAfterSave = await checkDrawerRisk("保存后");

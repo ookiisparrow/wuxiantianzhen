@@ -248,6 +248,7 @@ test("M4-02: full_auto ego_cdp invokes executeAutoReshipTasks during cruise/disp
   await withEngine(
     {
       egoDriver,
+      nowFn: () => Date.parse("2026-12-14T14:00:00+08:00"),
       adapterOverrides: {
         executeDispatchWave: async () => ({ driver: "ego_cdp", dispatchedWeavers: 1, capturedWaybills: 1, blockedExceptions: 0, details: [] }),
       },
@@ -317,8 +318,34 @@ test("M2-04 & M6-01: tickDailySchedule performs cross-midnight missed-slot catch
       assert.equal(waveOpts.length, 3);
       assert.equal(waveOpts[2]?.urgentOnly, true);
 
-      // 4) After 17:50 CST (e.g. 18:05 CST), urgent window closes
+      // 4) After 17:50 CST (e.g. 18:05 CST), urgent relay still fires for eligible near-deadline groups (L5-02/M2-04),
+      //    and skips groups whose dispatchEligibleAt is still in the future.
       nowMs = Date.parse("2026-12-11T18:05:00+08:00");
+      assert.equal((await engine.tickDailySchedule(nowMs)).triggered, "dispatch");
+      assert.equal(waveOpts.length, 4);
+      assert.equal(waveOpts[3]?.urgentOnly, true);
+
+      queueGroups = [
+        {
+          ...makeDispatchGroup({
+            weaverId: "usr_w3",
+            weaverNo: "ZJ26103",
+            orderIds: ["6948000000000003003"],
+            preferJdUrgentRelay: true,
+          }),
+          packages: [
+            {
+              packageId: "pkg_future",
+              externalOrderIds: ["6948000000000003003"],
+              skuSummary: "TZ-001×1",
+              buyerCity: "杭州市",
+              dispatchEligibleAt: Date.parse("2026-12-11T18:30:00+08:00"),
+              preferJdUrgentRelay: true,
+            },
+          ],
+        },
+      ];
+      nowMs = Date.parse("2026-12-11T18:20:00+08:00");
       assert.equal((await engine.tickDailySchedule(nowMs)).triggered, "none");
     },
   );

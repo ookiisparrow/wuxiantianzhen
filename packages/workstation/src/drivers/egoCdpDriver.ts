@@ -41,6 +41,7 @@ import type {
   PassiveCaptureResult,
 } from "../egoDriver.ts";
 import { chunkArray, errMsg, isRecord } from "../fsUtils.ts";
+import { assertCapturedResponseHealthy } from "../ego/responseGuard.ts";
 import {
   mergeDoudianAddressBookResponses,
   mergeDoudianAftersaleResponses,
@@ -168,17 +169,6 @@ export async function batchLookupFulfillmentCards(
   return cards;
 }
 
-function assertBizOk(obj: Record<string, unknown>, label: string, noun: string, failMsg: string): void {
-  for (const errCode of [obj.err_no, obj.errno, obj.st, obj.code, obj.status_code, obj.sub_code]) {
-    if (errCode === undefined || errCode === null) continue;
-    const codeStr = String(errCode).trim();
-    if (codeStr && codeStr !== "0") {
-      const msg = String(obj.msg ?? obj.message ?? obj.sub_msg ?? `错误码 ${codeStr}`);
-      throw new Error(`${label}${noun}接口返回错误（${msg}），${failMsg}`);
-    }
-  }
-}
-
 function isSkuLocked(skuLockInfos: Record<string, unknown>, skuId: string): boolean {
   const raw = skuLockInfos[skuId];
   if (!raw) return false;
@@ -201,9 +191,7 @@ function assertMatchedJson(
   const matched = cap.responses.filter((r) => r.url.includes(urlPart));
   if (matched.length === 0) throw new Error(`${label}未捕获到有效的${noun}列表 JSON 响应（可能超时或页面未加载），${failMsg}`);
   for (const r of matched) {
-    if (r.status !== 200) throw new Error(`${label}${noun}接口返回 HTTP ${r.status}，${failMsg}`);
-    if (!isRecord(r.body)) throw new Error(`${label}${noun}接口返回非 JSON 对象，${failMsg}`);
-    assertBizOk(r.body, label, noun, failMsg);
+    assertCapturedResponseHealthy(r, label, noun, failMsg);
   }
   return matched;
 }
