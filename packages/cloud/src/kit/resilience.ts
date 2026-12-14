@@ -1,5 +1,9 @@
 import crypto from "node:crypto";
-import { AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SystemConfigDoc } from "@wxtz/shared";
+import {
+  AppError, COLLECTIONS, ERROR_CODES, HOUR_MS, MINUTE_MS, OPEN_SETTLEMENT_BATCH_STATUSES,
+  checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
+  type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SettlementBatchDoc, type SystemConfigDoc,
+} from "@wxtz/shared";
 import { DEFAULT_SETTINGS_VALUES, getTypedConfig } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
 import type { DbAdapter } from "./db.ts";
@@ -219,8 +223,36 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   };
   const dlqCount = openDlq.length;
   const deadLetters: HealthCheckItem = { status: dlqCount >= 10 ? "red" : dlqCount > 0 ? "yellow" : "green", summary: dlqCount === 0 ? "外部调用死信队列为空" : `存在 ${dlqCount} 条待处理外部调用死信`, metrics: { openCount: dlqCount } };
-  const manualHoldCount = manualHoldPkgs.length, needsAdminCount = needsAdminReviews.length, backlogTotal = manualHoldCount + needsAdminCount;
-  const manualBacklog: HealthCheckItem = { status: backlogTotal >= 20 ? "red" : backlogTotal >= 5 ? "yellow" : "green", summary: backlogTotal === 0 ? "人工介入积压为 0" : `人工待处理 ${backlogTotal} 项（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}）`, metrics: { manualHoldCount, needsAdminCount, total: backlogTotal } };
+  const openSettlementBatches = await db.findWhere<SettlementBatchDoc>(
+    COLLECTIONS.SETTLEMENT_BATCHES,
+    { status: { $in: OPEN_SETTLEMENT_BATCH_STATUSES } },
+    undefined,
+    { limit: 50 },
+  );
+  const overdueManualHoldIds = manualHoldPkgs.filter((p) => checkManualHoldOverdue(p, now).overdue).map((p) => p._id);
+  const overdueNeedsAdminIds = needsAdminReviews.filter((r) => isNeedsAdminReviewOverdue(r, now)).map((r) => r._id);
+  const staleSettlementBatchIds = openSettlementBatches.filter((b) => isSettlementBatchOverdue(b, now)).map((b) => b._id);
+  const manualHoldCount = manualHoldPkgs.length, needsAdminCount = needsAdminReviews.length, staleSettlementBatchCount = staleSettlementBatchIds.length;
+  const overdueCount = overdueManualHoldIds.length + overdueNeedsAdminIds.length + staleSettlementBatchCount;
+  const backlogTotal = manualHoldCount + needsAdminCount + staleSettlementBatchCount;
+  const manualBacklog: HealthCheckItem = {
+    status: backlogTotal >= 20 ? "red" : (backlogTotal >= 5 || overdueCount > 0) ? "yellow" : "green",
+    summary: backlogTotal === 0
+      ? "人工介入积压为 0"
+      : overdueCount > 0
+        ? `人工待处理 ${backlogTotal} 项，其中 ${overdueCount} 项已超时/临期（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}${staleSettlementBatchCount > 0 ? ` / 滞留结款批次 ${staleSettlementBatchCount}` : ""}）`
+        : `人工待处理 ${backlogTotal} 项（滞留单 ${manualHoldCount} / 复审 ${needsAdminCount}）`,
+    metrics: {
+      manualHoldCount,
+      needsAdminCount,
+      staleSettlementBatchCount,
+      staleSettlementBatchIds,
+      overdueManualHoldCount: overdueManualHoldIds.length,
+      overdueNeedsAdminCount: overdueNeedsAdminIds.length,
+      overdueCount,
+      total: backlogTotal,
+    },
+  };
   const snapAt = typeof analyticsDoc?.value?.computedAt === "number" ? analyticsDoc.value.computedAt : null, snapAgeHours = snapAt !== null ? Number(((now - snapAt) / HOUR_MS).toFixed(1)) : null;
   const analyticsFreshness: HealthCheckItem = {
     status: snapAgeHours !== null && snapAgeHours > 24 ? "yellow" : "green",

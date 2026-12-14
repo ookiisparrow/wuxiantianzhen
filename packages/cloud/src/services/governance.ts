@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, NEAR_DUE_WATCHED, UNSETTLED, WEAVER_DEPOSIT_FEN, ZERO_FEN, addFen, asNonNegativeFen,
   classifyGatewayError, cstMonthBounds, formatCstCompactYmd, type DispatchOfferDoc, type Fen, type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type TicketStatus, type UserDoc,
   type WeaverAccountDoc, type WeaverStockDoc, type YarnClaimDoc
@@ -22,7 +22,7 @@ const TICKET_STATUSES = ["open", "processing", "resolved"] as const;
 const TICKET_ROLES = ["buyer", "weaver"] as const;
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_TICKET_CONTENT_LEN = 5000, MAX_TICKET_PHOTOS = 20, MAX_REST_DAYS = 366, DEFAULT_LIST_LIMIT = 100, MAX_LIST_LIMIT = 500, SWEEP_CONCURRENCY = 8, MAX_CREDIT_SCORE = 10_000;
-const UNSETTLED_PACKAGE_STATUSES: readonly OrderPackageDoc["status"][] = ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "shipped", "signed", "settled_ready", "lost_compensated", "manual_hold"];
+const UNSETTLED_PACKAGE_STATUSES: readonly OrderPackageDoc["status"][] = UNSETTLED;
 function isValidCalendarYmd(ymd: string): boolean {
   if (!YMD_RE.test(ymd)) return false;
   const [y, m, d] = ymd.split("-").map(Number) as [number, number, number];
@@ -418,7 +418,7 @@ export async function runDailyDueAndStockAlerts(
   taxAlertThresholdFen: Fen; solePropMonthlyCeilingFen: Fen; taxAlertTriggered: boolean; alertNotificationId?: string; taxAlertSmsSent?: boolean;
 }> {
   const [nearDuePkgs, finCfg, dispCfg] = await Promise.all([
-    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["confirming", "waiting_dispatch", "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] }, dueAt: { $lte: nowUtcMs + 48 * HOUR_MS } }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: { $in: NEAR_DUE_WATCHED }, dueAt: { $lte: nowUtcMs + 48 * HOUR_MS } }),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "finance"),
     db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dispatch"),
   ]);

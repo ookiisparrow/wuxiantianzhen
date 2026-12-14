@@ -7,6 +7,7 @@ export * from "./cst.ts";
 export * from "./businessClock.ts";
 export * from "./status.ts";
 export * from "./schemas.ts";
+export * from "./stateWatch.ts";
 export * from "./packageInvariants.ts";
 export * from "./regions.ts";
 export * from "./capacity.ts";

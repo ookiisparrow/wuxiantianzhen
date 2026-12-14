@@ -7,6 +7,7 @@ import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
 import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
 import { recordDeadLetter, resolveDeadLetter, WORKSTATION_HEARTBEAT_STALE_MS } from "../../kit/resilience.ts";
+import { sweepStaleStates } from "../../kit/stateWatch.ts";
 import { releaseExpiredReservations } from "../../kit/stockLock.ts";
 import { transitionDoc } from "../../kit/transition.ts";
 import { normalizeKuaidi100WebhookPayload, verifyAndDecryptWxPayV3EnvelopeWithKeys, verifyKuaidi100Signature, type WxPayWebhookVerifierKey } from "../../ports/index.ts";
@@ -484,6 +485,7 @@ export const routes: RouteMap = {
       ["pickupRetries", () => fulfillment.sweepUnscheduledMpPickups(ctx.db, ctx.ports.logistics, now)],
       ["wxShippingRetries", () => fulfillment.sweepPendingWeChatShippingUploads(ctx.db, ctx.ports.shipping, now)],
       ["stuckRefunds", () => mall.reconcileStuckRefundingDocs(ctx.db, ctx.ports.payment, now, { logisticsPort: ctx.ports.logistics })],
+      ["stateWatch", () => sweepStaleStates(ctx.db, now)],
       ["workstationHeartbeat", async () => {
         const hbDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
         const hb = (hbDoc?.value && typeof hbDoc.value === "object" && !Array.isArray(hbDoc.value) ? hbDoc.value : hbDoc ?? {}) as Record<string, unknown>;

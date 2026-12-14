@@ -19,6 +19,7 @@ export * from "./kit/alerts.ts";
 export * from "./kit/analytics.ts";
 export * from "./kit/doudian.ts";
 export * from "./kit/resilience.ts";
+export * from "./kit/stateWatch.ts";
 export * from "./ports/index.ts";
 export * from "./services/douyinCsv.ts";
 export * from "./services/dispatch.ts";
