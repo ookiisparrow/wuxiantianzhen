@@ -19,7 +19,7 @@ const withBuyer = (fn: (rc: RouteContext, p: Record<string, unknown>, u: UserDoc
   async (rc, p) => fn(rc, p, await requireMiniProgramUser(rc.ctx, "mp-buyer"));
 const anonCatalogCacheByDb = new WeakMap<object, { expiresAt: number; payload: unknown }>();
 export const invalidateBuyerCatalogCache = (db: object): void => { anonCatalogCacheByDb.delete(db); };
-export const routes: RouteMap = {
+export const routes = {
   "buyer.listCatalog": async ({ ctx, now }, p) => {
     const includeSellability = optionalBoolean(p.includeSellability, "includeSellability") ?? false;
     const isAnonSellable = includeSellability && !(ctx.openid && ctx.app === "mp-buyer");
@@ -118,4 +118,4 @@ export const routes: RouteMap = {
   "buyer.subscribeRestock": withBuyer(({ ctx, now }, p, u) => subscribeProductRestockReminder(ctx.db, { userId: u._id, productId: requireString(p.productId, "productId", 80), nowUtcMs: now })),
   "buyer.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "buyer", "after_sale"),
   "buyer.myTickets": (rc, p) => handleTicketList(rc, p, "buyer"),
-};
+} satisfies RouteMap;

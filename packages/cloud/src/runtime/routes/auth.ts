@@ -5,7 +5,7 @@ import { sanitizeUserForClient } from "../../kit/crypto.ts";
 import { optionalString } from "../../kit/parse.ts";
 import type { RouteMap } from "./types.ts";
 
-export const routes: RouteMap = {
+export const routes = {
   "auth.login": async ({ ctx, now }, payload) => {
     if (!ctx.app || !ctx.openid) throw new AppError(ERROR_CODES.FORBIDDEN, "Missing MiniProgram context");
     const phoneCode = optionalString(payload.phoneCode, "phoneCode"), rawPhone = optionalString(payload.phone, "phone");
@@ -27,4 +27,4 @@ export const routes: RouteMap = {
     });
     return { ...res, user: sanitizeUserForClient(res.user) };
   },
-};
+} satisfies RouteMap;

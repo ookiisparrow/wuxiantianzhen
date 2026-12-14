@@ -214,7 +214,7 @@ function buildSyncedPaymentSettingsPatch(p: { rawPayPatch?: Record<string, unkno
   }
   return Object.keys(payPatch).length > 0 ? payPatch : null;
 }
-export const routes: RouteMap = {
+export const routes = {
   "admin.login": async ({ ctx, now }, p) => {
     assertNotMiniProgramClient(ctx);
     const expected = resolveExpectedAdminPasscode(ctx);
@@ -912,4 +912,4 @@ export const routes: RouteMap = {
   }),
   "admin.getAnalyticsSummary": adminRead(({ ctx, now }, p) => getAnalyticsSummaryFast(ctx.db, now, { forceRefresh: optionalBoolean(p.refresh, "refresh") ?? false })),
   ...adminHealthRoutes,
-};
+} satisfies RouteMap;

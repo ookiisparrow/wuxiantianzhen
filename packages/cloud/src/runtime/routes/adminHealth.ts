@@ -7,7 +7,7 @@ import * as governance from "../../services/governance.ts";
 import { auditedAdmin, requireAdminSession } from "./guards.ts";
 import type { RouteMap } from "./types.ts";
 
-export const adminHealthRoutes: RouteMap = {
+export const adminHealthRoutes = {
   "admin.systemHealthCheck": async ({ ctx, now }) => {
     await requireAdminSession(ctx, now);
     const finCfg = await getTypedConfig(ctx.db, "finance");
@@ -150,4 +150,4 @@ export const adminHealthRoutes: RouteMap = {
     const id = requireString(p.id, "id", 120);
     return { data: await resolveDeadLetter(ctx.db, { id, resolvedBy: adm.sub, note: optionalString(p.note, "note", 300), nowUtcMs: now }), targetId: id, summary: `归档外部死信 ${id}` };
   }),
-};
+} satisfies RouteMap;

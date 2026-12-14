@@ -9,9 +9,22 @@ function memoizeChunk(importer: () => Promise<{ routes: RouteMap }>): ChunkLoade
   let cached: Promise<RouteMap> | null = null;
   return () => (cached ??= importer().then((m) => m.routes).catch((err: unknown) => { cached = null; throw err; }));
 }
-const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[]]> = [
-  [memoizeChunk(() => import("./routes/auth.ts")), ["auth.login"]],
-  [memoizeChunk(() => import("./routes/weaver.ts")), [
+type MissingChunkActions<Expected extends string, Actual extends readonly string[]> = Exclude<Expected, Actual[number]>;
+function defineActionChunk<
+  M extends { readonly routes: RouteMap },
+  const A extends readonly (keyof M["routes"] & string)[],
+>(
+  importer: () => Promise<M>,
+  actions: A,
+  ..._missing: [MissingChunkActions<keyof M["routes"] & string, A>] extends [never]
+    ? []
+    : [missingActions: readonly ["MISSING_ACTION_IN_ROUTER_CHUNK_TABLE:", MissingChunkActions<keyof M["routes"] & string, A>]]
+): readonly [ChunkLoader, A] {
+  return [memoizeChunk(importer), actions] as const;
+}
+const CHUNK_ACTION_GROUPS = [
+  defineActionChunk(() => import("./routes/auth.ts"), ["auth.login"]),
+  defineActionChunk(() => import("./routes/weaver.ts"), [
     "weaver.funnelStep1", "weaver.unlockExamSample", "weaver.submitTrialPhotos", "weaver.scheduleSampleShipment",
     "weaver.signContract", "weaver.confirmStarterKitReceived", "weaver.dashboard", "weaver.saveBankCard",
     "weaver.saveAddress", "weaver.reportTrackingNo", "weaver.verifyWaybillByTrackingNo", "weaver.reportCourierNoShow", "weaver.resolveEarlyRefundChoice",
@@ -19,13 +32,13 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "weaver.submitFinishedWork", "weaver.sealAndSubmit", "weaver.saveYarnDraft", "weaver.submitYarnClaim",
     "weaver.cancelYarnClaim", "weaver.confirmYarnReceived", "weaver.setAcceptingOrders", "weaver.requestExit",
     "weaver.submitTicket", "weaver.myTickets",
-  ]],
-  [memoizeChunk(() => import("./routes/reviewer.ts")), ["reviewer.login", "reviewer.listPending", "reviewer.getCard", "reviewer.decide", "reviewer.listHistory"]],
-  [memoizeChunk(() => import("./routes/buyer.ts")), [
+  ]),
+  defineActionChunk(() => import("./routes/reviewer.ts"), ["reviewer.login", "reviewer.listPending", "reviewer.getCard", "reviewer.decide", "reviewer.listHistory"]),
+  defineActionChunk(() => import("./routes/buyer.ts"), [
     "buyer.listCatalog", "buyer.saveAddress", "buyer.checkSellability", "buyer.createOrder", "buyer.listOrders",
     "buyer.confirmReceipt", "buyer.requestRefund", "buyer.subscribeRestock", "buyer.submitTicket", "buyer.myTickets",
-  ]],
-  [memoizeChunk(() => import("./routes/admin.ts")), [
+  ]),
+  defineActionChunk(() => import("./routes/admin.ts"), [
     "admin.login", "admin.refreshSession", "admin.issueDeviceSession", "admin.listDeviceSessions", "admin.revokeDeviceSession",
     "admin.overview", "admin.shipStarterKit", "admin.funnelPassPortfolio", "admin.funnelApproveContract",
     "admin.funnelSampleInspect", "admin.funnelReleaseWaitCapacity", "admin.funnelPassTrialPhotos", "admin.arbitratePhotoReview",
@@ -46,16 +59,17 @@ const CHUNK_ACTION_GROUPS: ReadonlyArray<readonly [ChunkLoader, readonly string[
     "admin.bindStyleDoudianProduct", "admin.upsertProduct", "admin.listCatalogStudioAssets", "admin.publishUnifiedCatalogItem",
     "admin.listWeavers", "admin.toggleStyleEnrollment", "admin.getRecruitAdminState", "admin.getAnalyticsSummary",
     "admin.systemHealthCheck", "admin.workstationHeartbeat", "admin.listDeadLetters", "admin.resolveDeadLetter",
-  ]],
-  [memoizeChunk(() => import("./routes/system.ts")), [
+  ]),
+  defineActionChunk(() => import("./routes/system.ts"), [
     "system.health", "webhook.wxpay", "webhook.kuaidi100", "cron.dispatchTick", "cron.fiveMinuteWatchdog",
     "cron.dailySettleAndReconcile", "cron.dailyDueAndStockAlert", "cron.weeklyGovernance",
-  ]],
-];
+  ]),
+] as const;
+export type CloudActionName = (typeof CHUNK_ACTION_GROUPS)[number][1][number];
 const ACTION_CHUNK_LOADERS: Readonly<Record<string, ChunkLoader>> = Object.freeze(
   Object.fromEntries(CHUNK_ACTION_GROUPS.flatMap(([loader, actions]) => actions.map((a) => [a, loader] as const))),
 );
-export const REGISTERED_CLOUD_ACTIONS: readonly string[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS));
+export const REGISTERED_CLOUD_ACTIONS: readonly CloudActionName[] = Object.freeze(Object.keys(ACTION_CHUNK_LOADERS) as CloudActionName[]);
 export async function dispatchCloudAction(ctx: CloudRequestContext, action: string, payload: Record<string, any> = {}): Promise<ApiResponse> {
   const now = ctx.nowUtcMs ?? Date.now();
   const requestId = `req_${now.toString(36)}_${crypto.randomBytes(4).toString("hex")}`;

@@ -548,7 +548,7 @@ async function executeDailyDueAndStockAlert(ctx: CloudRequestContext, now: numbe
 async function executeWeeklyGovernance(ctx: CloudRequestContext, now: number) {
   return governance.runWeeklyGovernance(ctx.db, now);
 }
-export const routes: RouteMap = {
+export const routes = {
   "system.health": async ({ ctx }) => ({
     ok: true,
     service: "wxtz-api",
@@ -1350,4 +1350,4 @@ export const routes: RouteMap = {
   "cron.weeklyGovernance": cronRoute(({ ctx, now }) =>
     runTrackedCronJob(ctx, now, { jobKey: "weeklyGovernance", periodKey: currentCstMondayCompactYmd(now) }, () => executeWeeklyGovernance(ctx, now)),
   ),
-};
+} satisfies RouteMap;

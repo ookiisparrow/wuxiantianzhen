@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAdminApiClient } from "../api.ts";
 import {
-  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, accrueSettledPackage, bagStickerId,
+  DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
 import { COLLECTIONS, ZERO_FEN, asFen } from "@wxtz/shared";
@@ -86,7 +86,14 @@ function createMockMpRuntime(opts: MockMpOptions = {}) {
     getSetting: (o?: any) => o?.success?.({ subscriptionsSetting: rt.subSetting }), openSetting: (o?: any) => { rt.counts.openSetting++; o?.complete?.(); },
     requestSubscribeMessage: (o?: any) => { rt.counts.subscribe++; rt.lastSubscribedIds = [...(o?.tmplIds || [])]; o?.complete?.(); },
     showModal: (o?: any) => o?.success?.({ confirm: true, cancel: false }), requestPayment: (o?: any) => o?.success?.(),
-    request: (o: any) => { rt.httpLog.push({ url: o.url, data: o.data }); o?.success?.({ data: { ok: true, data: { echoedAction: o.data?.action ?? "wxpay", echoed: o.data } } }); },
+    request: (o: any) => {
+      rt.httpLog.push({ url: o.url, data: o.data });
+      if (typeof o?.data?.action === "string" && !(REGISTERED_CLOUD_ACTIONS as readonly string[]).includes(o.data.action)) {
+        o?.success?.({ statusCode: 404, data: { ok: false, code: "NOT_FOUND", message: `Unknown cloud action: ${o.data.action}` } });
+        return;
+      }
+      o?.success?.({ data: { ok: true, data: { echoedAction: o.data?.action ?? "wxpay", echoed: o.data } } });
+    },
     ...(opts.address ? { chooseAddress: (o?: any) => o?.success?.(opts.address) } : {}),
     cloud: {
       init: () => { rt.counts.cloudInit++; },
@@ -252,11 +259,11 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {
   const { callWeaverCloud } = await import("../../../mp-weaver/utils/cloud.ts"), { callBuyerCloud, requestBuyerPayment } = await import("../../../mp-buyer/utils/cloud.ts");
   const rt = createMockMpRuntime({ globalData: { localDev: { enabled: true, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", openid: "oid_local_test" } } });
-  const r1 = await callWeaverCloud("weaver.dashboard", {}), r2 = await callBuyerCloud("buyer.catalog", {});
+  const r1 = await callWeaverCloud("weaver.dashboard", {}), r2 = await callBuyerCloud("buyer.listCatalog", {});
   let paid = false;
   await requestBuyerPayment({ orderId: "ord_local_test_1", onPaid: () => { paid = true; } });
   assert.deepEqual([r1.echoedAction, rt.httpLog[0]?.url, rt.httpLog[0]?.data.app, rt.httpLog[0]?.data.openid, r2.echoedAction, rt.httpLog[1]?.data.app, paid, rt.httpLog[2]?.url, rt.httpLog[2]?.data.orderId],
-    ["weaver.dashboard", "http://127.0.0.1:3880/wxtz-api", "mp-weaver", "oid_local_test", "buyer.catalog", "mp-buyer", true, "http://127.0.0.1:3880/__dev/simulate-wxpay", "ord_local_test_1"]);
+    ["weaver.dashboard", "http://127.0.0.1:3880/wxtz-api", "mp-weaver", "oid_local_test", "buyer.listCatalog", "mp-buyer", true, "http://127.0.0.1:3880/__dev/simulate-wxpay", "ord_local_test_1"]);
 });
 
 test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty address checkout, and prevent double-tap duplicate orders", async () => {

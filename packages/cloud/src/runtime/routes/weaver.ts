@@ -51,7 +51,7 @@ async function prepareShipmentSubmit(
   const standardSelfShipReimbFen = u.shippingMode === "self_dropoff" && trackingNo ? await getConfigFen(ctx.db, "payment", "selfShipReimbFen", DEFAULT_SELF_SHIP_REIMB_FEN, 0) : undefined;
   return { trackingNo, standardSelfShipReimbFen };
 }
-export const routes: RouteMap = {
+export const routes = {
   "weaver.funnelStep1": withWeaver(async ({ ctx, now }, p, u) => {
     const province = requireString(p.province, "province", 64), city = requireString(p.city, "city", 64);
     const ageConfirmed = optionalBoolean(p.ageConfirmed, "ageConfirmed") ?? true;
@@ -289,4 +289,4 @@ export const routes: RouteMap = {
   "weaver.requestExit": withWeaver(({ ctx, now }, _p, u) => governance.requestWeaverExit(ctx.db, { weaverId: u._id, paymentPort: ctx.ports.payment, nowUtcMs: now })),
   "weaver.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "weaver", "other"),
   "weaver.myTickets": (rc, p) => handleTicketList(rc, p, "weaver"),
-};
+} satisfies RouteMap;

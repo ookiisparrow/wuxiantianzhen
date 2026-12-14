@@ -72,7 +72,7 @@ test("Doc guard: every DOM #id, data-tab, and cloud action in verify-wxtz exists
   const navBody = navMatch?.[1];
   assert.ok(navBody, "Could not locate NAV_TABS in packages/admin/src/f3b3Core.js");
   const realTabs = new Set([...navBody.matchAll(/\[\s*"([a-z0-9_]+)"\s*,/g)].map((m) => m[1] ?? "").filter(Boolean));
-  const realActions = new Set(REGISTERED_CLOUD_ACTIONS);
+  const realActions = new Set<string>(REGISTERED_CLOUD_ACTIONS);
 
   const verifyDocs = walkFiles(path.join(ROOT, ".agents/skills/verify-wxtz"), new Set([".md"]));
   assert.ok(verifyDocs.length >= 2, "Expected verify-wxtz markdown docs");
@@ -299,6 +299,30 @@ test("Ratchet guard (R6 class bans): ORDER_PACKAGES status $in literals outside 
   const res = checkRatchet({ packages: ["shared", "cloud"], checkR6: true });
   const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
   assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
+});
+
+test("Architecture guard: every cloud action string called across admin, workstation, mp-weaver, and mp-buyer is registered in router.ts", () => {
+  const registered = new Set<string>(REGISTERED_CLOUD_ACTIONS);
+  const scanRoots = [
+    path.join(ROOT, "packages/admin/src"),
+    path.join(ROOT, "packages/workstation/src"),
+    path.join(ROOT, "packages/mp-weaver"),
+    path.join(ROOT, "packages/mp-buyer"),
+  ];
+  const violations: string[] = [];
+  for (const dir of scanRoots) {
+    for (const file of walkFiles(dir, new Set([".ts", ".js"]), new Set(["node_modules", "dist", "__tests__", "__repro__"]))) {
+      const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+      const src = fs.readFileSync(file, "utf8");
+      for (const m of src.matchAll(/["']((?:auth|weaver|reviewer|buyer|admin|system|webhook|cron)\.[A-Za-z0-9_]+)["']/g)) {
+        const action = m[1] ?? "";
+        if (action && !registered.has(action)) {
+          violations.push(`${rel}: unknown cloud action "${action}" — register it in packages/cloud/src/runtime/routes/*.ts and packages/cloud/src/runtime/router.ts CHUNK_ACTION_GROUPS`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
 });
 
 test("Ratchet guard (audit script): --update refuses to raise baseline numbers without --allow-increase", async () => {

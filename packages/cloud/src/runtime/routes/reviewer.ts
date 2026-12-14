@@ -9,7 +9,7 @@ import type { RouteContext, RouteHandler, RouteMap } from "./types.ts";
 
 const withReviewer = (fn: (rc: RouteContext, p: Record<string, unknown>, s: VerifiedReviewerSession) => Promise<unknown>): RouteHandler =>
   async (rc, p) => fn(rc, p, await requireReviewerSession(rc.ctx, p, rc.now));
-export const routes: RouteMap = {
+export const routes = {
   "reviewer.login": async ({ ctx, now }, payload) => {
     assertReviewerChannel(ctx);
     const username = requireString(payload.username, "username", 64), password = requireString(payload.password, "password", 128);
@@ -40,4 +40,4 @@ export const routes: RouteMap = {
   "reviewer.listHistory": withReviewer(({ ctx, now }, p, s) => fulfillment.listReviewerHistory(ctx.db, {
     reviewerId: s.reviewerId, tokenVersion: s.claims.tv, limit: optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50, nowUtcMs: now,
   })),
-};
+} satisfies RouteMap;
