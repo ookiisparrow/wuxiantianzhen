@@ -1,7 +1,7 @@
 import {
   AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS, AUTO_RESHIP_MAX_COUNT, AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS,
-  COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES,
-  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, hasUrgentDoudianRiskTag, normalizeDoudianShopId,
+  AUTO_RESHIP_OVERDUE_PICKUP_HOURS, COLLECTIONS, HOUR_MS, URGENT_JD_RELAY_HORIZON_MS, AppError, ERROR_CODES,
+  computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, elapsedPickupHoursCst, hasUrgentDoudianRiskTag, normalizeDoudianShopId,
   type AddressDoc, type DoudianInternalFlagColor, type ExpectedSenderAddress, type ExternalOrderIndexDoc,
   type OrderPackageDoc, type PhotoReviewDoc, type ShipmentDoc, type UserDoc,
 } from "@wxtz/shared";
@@ -128,7 +128,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
         const scheduledAt = s.pickupScheduledAt ?? s.updatedAt;
         const elapsedWait = Math.max(0, now - scheduledAt);
         const minNearDeadlineWait = s.carrierCode === "jd" ? AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS : AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS;
-        const overdue = elapsedWait >= 6 * HOUR_MS;
+        const overdue = elapsedPickupHoursCst(scheduledAt, now) >= AUTO_RESHIP_OVERDUE_PICKUP_HOURS;
         const nearDeadline = typeof pkg.promisedShipDeadlineAt === "number" && pkg.promisedShipDeadlineAt - now <= 6 * HOUR_MS && elapsedWait >= minNearDeadlineWait;
         if (s.reshipRequestedAt || overdue || nearDeadline) {
           const w = weaverMap.get(pkg.assignedWeaverId);

@@ -1,3 +1,14 @@
+import {
+  JD_URGENT_CUTOFF_HOUR_CST,
+  JD_URGENT_CUTOFF_LEAD_MINUTES,
+  JD_URGENT_CUTOFF_MINUTE_CST,
+  PICKUP_OPEN_MINUTE_OF_DAY_CST,
+  STANDARD_PICKUP_CUTOFF_HOUR_CST,
+  STANDARD_PICKUP_CUTOFF_MINUTE_CST,
+  STANDARD_PICKUP_CUTOFF_MINUTE_OF_DAY_CST,
+  STANDARD_PICKUP_ETA_HOUR_CST,
+  STANDARD_PICKUP_ETA_MINUTE_CST,
+} from "./businessClock.ts";
 import { CST_OFFSET_MS, HOUR_MS, MINUTE_MS, toCstDate } from "./cst.ts";
 import type { OrderPackageDoc } from "./schemas.ts";
 export const REGION_PROTECT_WINDOW_MS = 2 * HOUR_MS;
@@ -43,13 +54,20 @@ export function computeDoudianPickupSchedule(params: {
   const cst = toCstDate(now);
   const minuteOfDay = cst.getUTCHours() * 60 + cst.getUTCMinutes();
   const dayStart = Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) - CST_OFFSET_MS;
-  const openMinute = 8 * 60 + 30;
-  const stdH = params.standardCutoffHourCst ?? 17;
-  const stdM = params.standardCutoffMinuteCst ?? 0;
-  const stdStop = stdH * 60 + stdM - 15;
-  const jdH = params.jdCutoffHourCst ?? 18;
-  const jdM = params.jdCutoffMinuteCst ?? 0;
-  const jdStop = jdH * 60 + jdM - 10;
+  const openMinute = PICKUP_OPEN_MINUTE_OF_DAY_CST;
+  const hasCustomStdCutoff = params.standardCutoffHourCst !== undefined || params.standardCutoffMinuteCst !== undefined;
+  const stdStop = hasCustomStdCutoff
+    ? (params.standardCutoffHourCst ?? STANDARD_PICKUP_CUTOFF_HOUR_CST) * 60 + (params.standardCutoffMinuteCst ?? STANDARD_PICKUP_CUTOFF_MINUTE_CST)
+    : STANDARD_PICKUP_CUTOFF_MINUTE_OF_DAY_CST;
+  const etaH = hasCustomStdCutoff
+    ? Math.max(params.standardCutoffHourCst ?? STANDARD_PICKUP_CUTOFF_HOUR_CST, STANDARD_PICKUP_ETA_HOUR_CST)
+    : STANDARD_PICKUP_ETA_HOUR_CST;
+  const etaM = hasCustomStdCutoff && etaH === params.standardCutoffHourCst
+    ? (params.standardCutoffMinuteCst ?? STANDARD_PICKUP_ETA_MINUTE_CST)
+    : STANDARD_PICKUP_ETA_MINUTE_CST;
+  const jdH = params.jdCutoffHourCst ?? JD_URGENT_CUTOFF_HOUR_CST;
+  const jdM = params.jdCutoffMinuteCst ?? JD_URGENT_CUTOFF_MINUTE_CST;
+  const jdStop = jdH * 60 + jdM - JD_URGENT_CUTOFF_LEAD_MINUTES;
 
   const hasDeadline = typeof params.promisedShipDeadlineAt === "number" && Number.isFinite(params.promisedShipDeadlineAt);
   const urgentByTag = hasUrgentDoudianRiskTag(params.doudianRiskTags);
@@ -65,7 +83,7 @@ export function computeDoudianPickupSchedule(params: {
   }
   if (minuteOfDay <= stdStop) {
     const preferJd = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - now < URGENT_JD_RELAY_HORIZON_MS);
-    return { dispatchEligibleAt: now, preferJdUrgentRelay: preferJd, expectedPickupText: `预计${formatCstClockLabel(stdH, stdM)}快递员上门取件`, isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
+    return { dispatchEligibleAt: now, preferJdUrgentRelay: preferJd, expectedPickupText: `预计${formatCstClockLabel(etaH, etaM)}快递员上门取件`, isDeferredToTomorrow: false, cutoffMinuteOfDayCst: stdStop };
   }
   const isUrgent = urgentByTag || (hasDeadline && params.promisedShipDeadlineAt! - now < URGENT_JD_RELAY_HORIZON_MS);
   if (isUrgent && minuteOfDay <= jdStop) {

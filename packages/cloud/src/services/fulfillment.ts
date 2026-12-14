@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, REVIEW_REJECT_PART_TAGS, ZERO_FEN, asNonNegativeFen,
+  AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, LEDGER_ACCOUNT_CODES, REVIEW_REJECT_PART_TAGS, ZERO_FEN, addAwakeHoursCst, asNonNegativeFen,
   asPositiveFen, computeDoudianPickupSchedule, formatCstYmd, inferCarrierCodeFromTrackingNo, normalizeCarrierCode, type AddressDoc, type Fen, type BagStickerDoc, type LedgerEntryDoc,
   type NotificationDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type PhotoReviewDoc, type RecruitFunnelDoc, type RefundDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type ReviewVerdict, type ShipmentDoc, type StyleDoc, type UserDoc
@@ -223,7 +223,7 @@ export async function submitFinishedWork(
   const revId = newReviewId(), slaH = typeof params.reviewSlaHours === "number" && Number.isSafeInteger(params.reviewSlaHours) && params.reviewSlaHours >= 1 && params.reviewSlaHours <= 12 ? params.reviewSlaHours : 2;
   await db.transaction(async (tx) => {
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "photo_review", { queueSeq: undefined, stallPromptedAt: undefined, lastProgressAt: now }, now, "包裹状态已变更，请勿重复提交审核");
-    await tx.insert(COLLECTIONS.PHOTO_REVIEWS, { ...baseReview, _id: revId, duplicateFlag, requiredVotes: 1, slaDeadlineAt: now + slaH * HOUR_MS, status: duplicateFlag ? "needs_admin" : "pending" });
+    await tx.insert(COLLECTIONS.PHOTO_REVIEWS, { ...baseReview, _id: revId, duplicateFlag, requiredVotes: 1, slaDeadlineAt: addAwakeHoursCst(now, slaH), status: duplicateFlag ? "needs_admin" : "pending" });
   });
   if (duplicateFlag) {
     await ensureIdempotentAlertTicket(db, {
