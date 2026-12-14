@@ -10,7 +10,8 @@ export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; 
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
-export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; pushClaimedAt?: number };
+export * from "./alertExit.ts";
+export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; lastAlertedAt?: number; pushClaimedAt?: number };
 
 export async function ensureIdempotentAlertTicket(
   db: DbAdapter,
@@ -36,6 +37,7 @@ export async function ensureIdempotentAlertTicket(
         (cur) => {
           const next: AlertTicketDoc = { ...cur, alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
           delete next.pushedAt;
+          delete next.lastAlertedAt;
           delete next.pushClaimedAt;
           return next;
         },
@@ -56,6 +58,7 @@ export async function ensureIdempotentAlertTicket(
           version: cur.version + 1, updatedAt: p.nowUtcMs,
         };
         delete next.pushedAt;
+        delete next.lastAlertedAt;
         delete next.pushClaimedAt;
         delete next.reply;
         delete next.handlerId;
@@ -83,6 +86,9 @@ export async function sendDedupAdminUrgentSms(
       return true;
     }
     await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId);
-  } catch { await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId); }
+  } catch (err: unknown) {
+    console.error(JSON.stringify({ level: "error", service: "wxtz-api", action: "sendDedupAdminUrgentSms", dedupId: p.dedupId, scene: p.scene, message: err instanceof Error ? err.message : String(err) }));
+    await db.remove(COLLECTIONS.NOTIFICATIONS, p.dedupId);
+  }
   return false;
 }

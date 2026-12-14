@@ -1,12 +1,13 @@
-import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, DAY_MS, ERROR_CODES, MINUTE_MS, formatAlertWebhookRequest, formatCstCompactYmd, isAllowedExternalEndpointUrl, isLocalhostEndpointUrl, parseAlertWebhookResponse, resolveEnvStageFromEnv, toCstDate, type AlertWebhookPayloadInput, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
-import { emitAdminSystemAlert, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../../kit/alerts.ts";
+import { ALL_COLLECTION_NAMES, AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, formatCstCompactYmd, resolveEnvStageFromEnv, toCstDate, type AlertWebhookPayloadInput, type NotificationDoc, type PaymentDoc, type RefundDoc, type SystemConfigDoc } from "@wxtz/shared";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgentSms, type AlertTicketDoc } from "../../kit/alerts.ts";
+import { drainAlertOutbox, evaluateIncidentAlert, resolveAlertWebhookChannels, sendOperatorAlert } from "../../kit/alertExit.ts";
 import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
 import { runBounded } from "../../kit/concurrency.ts";
-import { extractConfigPayload, getTypedConfig, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl, resolveDispatchWindow } from "../../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, extractConfigPayload, getTypedConfig, isWithinDispatchWindowCst, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
 import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
-import { recordDeadLetter, resolveDeadLetter, WORKSTATION_HEARTBEAT_STALE_MS } from "../../kit/resilience.ts";
+import { DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS, recordDeadLetter } from "../../kit/resilience.ts";
 import { releaseExpiredReservations } from "../../kit/stockLock.ts";
 import { transitionDoc } from "../../kit/transition.ts";
 import { normalizeKuaidi100WebhookPayload, verifyAndDecryptWxPayV3EnvelopeWithKeys, verifyKuaidi100Signature, type WxPayWebhookVerifierKey } from "../../ports/index.ts";
@@ -21,7 +22,7 @@ import type { CloudRequestContext, RouteHandler, RouteMap } from "./types.ts";
 const errMsgOf = (r: unknown): string => (r instanceof Error ? r.message : String(r));
 const trimmedStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const cronRoute = (fn: RouteHandler): RouteHandler => async (rc, p) => { await assertCronCaller(rc.ctx, rc.now); return fn(rc, p); };
-type TrackedCronJobKey = "dailySettleAndReconcile" | "dailyDueAndStockAlert" | "weeklyGovernance";
+type TrackedCronJobKey = "dailySettleAndReconcile" | "dailyDueAndStockAlert" | "weeklyGovernance" | "dispatchTick";
 function currentCstMondayCompactYmd(nowUtcMs: number): string {
   const cst = toCstDate(nowUtcMs);
   const dow = cst.getUTCDay();
@@ -51,97 +52,168 @@ function readDeviceSessionCreatedAt(doc: SystemConfigDoc): number | undefined {
   if (typeof doc.updatedAt === "number" && Number.isFinite(doc.updatedAt)) return doc.updatedAt;
   return undefined;
 }
-function isAlertWebhookActive(rawUrl: string): boolean {
-  const cleanUrl = trimmedStr(rawUrl);
-  if (!cleanUrl) return false;
-  if (process.env.WXTZ_SIM_ONLY === "1" && !isLocalhostEndpointUrl(cleanUrl)) return false;
-  const allowHttpLoopback = resolveEnvStageFromEnv(process.env) !== "prod" && process.env.NODE_ENV !== "production";
-  return isAllowedExternalEndpointUrl(cleanUrl, { allowHttpLoopback });
-}
-async function postAlertWebhook(rawUrl: string, input: AlertWebhookPayloadInput): Promise<{ active: boolean; sent: boolean; reason?: string }> {
-  const cleanUrl = trimmedStr(rawUrl);
-  if (!isAlertWebhookActive(cleanUrl)) return { active: false, sent: false };
-  try {
-    const req = formatAlertWebhookRequest(cleanUrl, input);
-    const res = await fetch(req.url, {
-      method: req.method,
-      headers: req.headers,
-      body: JSON.stringify(req.body),
-      redirect: "error",
-      signal: AbortSignal.timeout(6_000),
-    });
-    const rawText = await res.text();
-    const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
-    return { active: true, sent: parsed.ok, ...(parsed.reason ? { reason: parsed.reason } : {}) };
-  } catch (err: unknown) {
-    return { active: true, sent: false, reason: errMsgOf(err) };
-  }
-}
 const CRON_JOB_LEASE_TTL_MS = 3 * MINUTE_MS;
-function parseStoredAlertWebhookPayload(raw: unknown): AlertWebhookPayloadInput | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const kind = trimmedStr(obj.kind);
-  const title = trimmedStr(obj.title);
-  const message = trimmedStr(obj.message);
-  const severity = obj.severity;
-  if (!kind || !title || !message) return null;
-  if (severity !== "critical" && severity !== "warn" && severity !== "info") return null;
-  const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : undefined;
-  const shopId = trimmedStr(obj.shopId) || undefined;
-  return { kind, severity, title, message, ...(ts !== undefined ? { ts } : {}), ...(shopId ? { shopId } : {}) };
-}
-async function deliverDailyAlertWebhookWithOutbox(
-  ctx: CloudRequestContext,
-  now: number,
-  dedupKey: string,
-  ymd: string,
-  webhookPayload: AlertWebhookPayloadInput,
-): Promise<boolean> {
-  const existingDedup = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dedupKey);
-  if (readConfigValue<boolean>(existingDedup, "sent", false)) return false;
-  const prevAttemptsRaw = readConfigValue<unknown>(existingDedup, "attempts", 0);
-  const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
-  const prevFirstFailedRaw = readConfigValue<unknown>(existingDedup, "firstFailedAt", 0);
-  const prevFirstFailedAt = typeof prevFirstFailedRaw === "number" && Number.isFinite(prevFirstFailedRaw) && prevFirstFailedRaw > 0 ? prevFirstFailedRaw : 0;
-  const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
-  const whRes = await postAlertWebhook(webhookUrl, webhookPayload);
-  if (whRes.sent) {
-    await mergeSystemConfig(
-      ctx.db,
-      dedupKey,
-      { sent: true, pending: false, sentAt: now, attempts: prevAttempts + 1, lastAttemptAt: now, lastError: null, payload: webhookPayload },
-      now,
-      undefined,
-      "system_cron",
-    );
-    await resolveDeadLetter(ctx.db, {
-      id: `dlq_${dedupKey}`,
-      resolvedBy: "system_cron",
-      note: "alert webhook delivered",
-      nowUtcMs: now,
-    }).catch(() => {});
-    return true;
-  }
-  await mergeSystemConfig(
-    ctx.db,
-    dedupKey,
-    {
-      sent: false,
-      pending: true,
-      ymd,
-      kind: webhookPayload.kind,
-      payload: webhookPayload,
-      attempts: prevAttempts + 1,
-      firstFailedAt: prevFirstFailedAt || now,
-      lastAttemptAt: now,
-      lastError: whRes.reason ?? (whRes.active ? "WEBHOOK_SEND_FAILED" : "WEBHOOK_NOT_CONFIGURED"),
-    },
-    now,
-    undefined,
-    "system_cron",
+
+function logSystemError(action: string, subtask: string, err: unknown, extra: Record<string, unknown> = {}): void {
+  console.error(
+    JSON.stringify({
+      level: "error",
+      service: "wxtz-api",
+      action,
+      subtask,
+      message: errMsgOf(err),
+      ...extra,
+      ...(err instanceof Error && err.stack ? { stack: err.stack } : {}),
+    }),
   );
-  return false;
+}
+
+interface WorkstationIncidentAlertSpec {
+  ctx: CloudRequestContext;
+  now: number;
+  hb: Record<string, unknown>;
+  anchorAt: number;
+  incidentKey: string;
+  legacyField: string;
+  smsField: string;
+  webhookField: string;
+  smsLastField: string;
+  webhookLastField: string;
+  alertIdPrefix: string;
+  alertScene: string;
+  smsScene: string;
+  smsTemplateCode: string;
+  smsParams: Record<string, string>;
+  webhookKind: string;
+  webhookTitle: string;
+  webhookMessage: string;
+  shopId: string;
+  alertPayload: Record<string, unknown>;
+}
+
+async function deliverWorkstationIncidentAlert(spec: WorkstationIncidentAlertSpec): Promise<{
+  alerted: boolean;
+  deduped: boolean;
+  smsSent: boolean;
+  webhookSent: boolean;
+  alertError?: string;
+}> {
+  const { ctx, now, hb, anchorAt } = spec;
+  const [alertPhone, channels] = await Promise.all([
+    resolveAdminAlertPhone(ctx.db),
+    resolveAlertWebhookChannels(ctx.db),
+  ]);
+  const webhookActive = channels.hasActiveChannel;
+  const legacyAlerted = typeof hb[spec.legacyField] === "number" && (hb[spec.legacyField] as number) >= anchorAt;
+  const smsInitiallySent = legacyAlerted || (typeof hb[spec.smsField] === "number" && (hb[spec.smsField] as number) >= anchorAt);
+  const webhookInitiallySent = legacyAlerted || (typeof hb[spec.webhookField] === "number" && (hb[spec.webhookField] as number) >= anchorAt);
+
+  const readLastAt = (field: string, initiallySent: boolean): number | undefined => {
+    if (!initiallySent) return undefined;
+    const raw = hb[field];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= anchorAt) return raw;
+    return anchorAt;
+  };
+  const smsLastAlertedAt = readLastAt(spec.smsLastField, smsInitiallySent);
+  const webhookLastAlertedAt = readLastAt(spec.webhookLastField, webhookInitiallySent);
+
+  const smsDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_sms`, lastAlertedAt: smsLastAlertedAt, nowUtcMs: now });
+  const webhookDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_wh`, lastAlertedAt: webhookLastAlertedAt, nowUtcMs: now });
+
+  const smsDue = Boolean(alertPhone) && smsDecision.shouldAlert;
+  const webhookDue = webhookActive && webhookDecision.shouldAlert;
+  const noExternalChannels = !alertPhone && !webhookActive;
+
+  if (!smsDue && !webhookDue && !noExternalChannels) {
+    return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
+  }
+  if (noExternalChannels && legacyAlerted) {
+    const sysDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_sys`, lastAlertedAt: readLastAt(spec.webhookLastField, true), nowUtcMs: now });
+    if (!sysDecision.shouldAlert) {
+      return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
+    }
+  }
+
+  const isRealert = smsDecision.isRealert || webhookDecision.isRealert;
+  const sysAlertId = isRealert
+    ? `${spec.alertIdPrefix}_${anchorAt}_re_${webhookLastAlertedAt ?? smsLastAlertedAt ?? anchorAt}`
+    : `${spec.alertIdPrefix}_${anchorAt}`;
+  await emitAdminSystemAlert(ctx.db, {
+    alertId: sysAlertId,
+    scene: spec.alertScene,
+    nowUtcMs: now,
+    payload: { ...spec.alertPayload, ...(isRealert ? { realert: true } : {}) },
+  });
+
+  let smsSent = false;
+  if (smsDue && alertPhone) {
+    const smsDedupId = smsDecision.isRealert
+      ? `${spec.alertIdPrefix}_sms_${anchorAt}_re_${smsLastAlertedAt}`
+      : `${spec.alertIdPrefix}_sms_${anchorAt}`;
+    smsSent = await sendDedupAdminUrgentSms(ctx.db, {
+      dedupId: smsDedupId,
+      scene: spec.smsScene,
+      payload: spec.alertPayload,
+      phone: alertPhone,
+      templateCode: spec.smsTemplateCode,
+      smsParams: spec.smsParams,
+      notifyPort: ctx.ports.notify,
+      nowUtcMs: now,
+    });
+  }
+
+  let webhookSent = false;
+  let webhookDeduped = false;
+  let alertError: string | undefined;
+  if (webhookDue) {
+    const whRes = await sendOperatorAlert({
+      db: ctx.db,
+      nowUtcMs: now,
+      dedupKey: webhookDecision.dedupKey,
+      persistOutbox: false,
+      payload: {
+        kind: spec.webhookKind,
+        severity: "critical",
+        title: webhookDecision.isRealert ? `${spec.webhookTitle}（持续未恢复提醒）` : spec.webhookTitle,
+        message: spec.webhookMessage,
+        ts: now,
+        shopId: spec.shopId,
+      },
+      meta: spec.alertPayload,
+    });
+    webhookSent = whRes.sent;
+    webhookDeduped = whRes.deduped;
+    alertError = whRes.error;
+  }
+
+  if (webhookDeduped && !smsSent && !smsDue) {
+    return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
+  }
+
+  const wmPatch: Record<string, unknown> = {};
+  if (smsSent) {
+    wmPatch[spec.smsField] = anchorAt;
+    wmPatch[spec.smsLastField] = now;
+  }
+  if (webhookSent) {
+    wmPatch[spec.webhookField] = anchorAt;
+    wmPatch[spec.webhookLastField] = now;
+  }
+  const smsDoneNow = !alertPhone || smsInitiallySent || smsSent;
+  const webhookDoneNow = !webhookActive || webhookInitiallySent || webhookSent;
+  if (smsDoneNow && webhookDoneNow && (smsSent || webhookSent)) {
+    wmPatch[spec.legacyField] = anchorAt;
+  }
+  if (Object.keys(wmPatch).length > 0) {
+    await mergeSystemConfig(ctx.db, "workstationHeartbeat", wmPatch, now, undefined, "system_cron");
+  }
+  return {
+    alerted: true,
+    deduped: false,
+    smsSent,
+    webhookSent,
+    ...(alertError ? { alertError } : {}),
+  };
 }
 async function runTrackedCronJob<T>(
   ctx: CloudRequestContext,
@@ -258,31 +330,38 @@ async function runTrackedCronJob<T>(
       failedAt: now,
       attempts,
       lastError: errText,
-    }).catch(() => {});
+    }).catch((finalizeErr: unknown) => {
+      logSystemError("runTrackedCronJob", "finalizeCronLease", finalizeErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
+    });
     await emitAdminSystemAlert(ctx.db, {
       alertId: `alert_cron_fail_${opts.jobKey}_${opts.periodKey}`,
       scene: "cron_job_failed",
       nowUtcMs: now,
       payload: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, error: errText },
-    }).catch(() => {});
+    }).catch((alertErr: unknown) => {
+      logSystemError("runTrackedCronJob", "emitAdminSystemAlert", alertErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
+    });
     try {
-      const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
-      const dedupKey = `cronFailWebhook_${opts.jobKey}_${opts.periodKey}`;
-      const existingDedup = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dedupKey);
-      const sentAttempt = readConfigValue<number>(existingDedup, "sentAttempt", 0);
-      if (sentAttempt < attempts) {
-        const whRes = await postAlertWebhook(webhookUrl, {
+      const outboxKey = `cronFailWebhook_${opts.jobKey}_${opts.periodKey}`;
+      await sendOperatorAlert({
+        db: ctx.db,
+        nowUtcMs: now,
+        dedupKey: `${outboxKey}_a${attempts}`,
+        outboxConfigKey: outboxKey,
+        persistOutbox: true,
+        outboxExtra: { sentAttempt: attempts, jobKey: opts.jobKey, periodKey: opts.periodKey },
+        payload: {
           kind: "cron_job_failed",
           severity: "critical",
           title: `无限天真 · 定时任务执行失败（${opts.jobKey} / ${opts.periodKey}）`,
           message: `定时任务 ${opts.jobKey}（周期 ${opts.periodKey}，第 ${attempts} 次尝试）执行失败：${errText}`,
           ts: now,
-        });
-        if (whRes.sent) {
-          await mergeSystemConfig(ctx.db, dedupKey, { sent: true, sentAttempt: attempts, sentAt: now }, now, undefined, "system_cron").catch(() => {});
-        }
-      }
-    } catch {}
+        },
+        meta: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts },
+      });
+    } catch (whErr: unknown) {
+      logSystemError("runTrackedCronJob", "sendOperatorAlert", whErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
+    }
     try {
       const alertPhone = await resolveAdminAlertPhone(ctx.db);
       if (alertPhone) {
@@ -297,44 +376,148 @@ async function runTrackedCronJob<T>(
           nowUtcMs: now,
         });
       }
-    } catch {}
+    } catch (smsErr: unknown) {
+      logSystemError("runTrackedCronJob", "sendDedupAdminUrgentSms", smsErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
+    }
     throw err;
   }
 }
 async function executeDailySettleAndReconcile(ctx: CloudRequestContext, now: number, p: Record<string, unknown> = {}) {
+  const ymd = formatCstCompactYmd(now);
   const settle = await fulfillment.sweepSettleEligiblePackages(ctx.db, now);
   const rec = await reconcileAllWeaverAccounts(ctx.db, undefined, { incremental: true, nowUtcMs: now, forceFullScan: p.forceFullScan === true });
-  await computeAndPersistAnalyticsSnapshot(ctx.db, now).catch(() => null);
-  const ymd = formatCstCompactYmd(now);
-  await mergeSystemConfig(ctx.db, "dailyReconcile", { ymd, reconciledAt: now, ok: rec.ok, settledReadyCount: settle.settledReadyCount, failedCount: settle.failedCount, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches }, now, undefined, "system_cron");
+  let analyticsError: string | undefined;
+  try {
+    await computeAndPersistAnalyticsSnapshot(ctx.db, now);
+  } catch (err: unknown) {
+    analyticsError = errMsgOf(err);
+    logSystemError("cron.dailySettleAndReconcile", "computeAndPersistAnalyticsSnapshot", err, { ymd });
+    await emitAdminSystemAlert(ctx.db, {
+      alertId: `alert_analytics_snapshot_fail_${ymd}`,
+      scene: "analytics_snapshot_failed",
+      nowUtcMs: now,
+      payload: { ymd, error: analyticsError },
+    });
+    await sendOperatorAlert({
+      db: ctx.db,
+      nowUtcMs: now,
+      dedupKey: `analyticsSnapshotFail_${ymd}`,
+      persistOutbox: true,
+      payload: {
+        kind: "analytics_snapshot_failed",
+        severity: "warn",
+        title: `无限天真 · 经营快照生成失败（${ymd}）`,
+        message: `日终经营快照生成异常：${analyticsError}`,
+        ts: now,
+      },
+      meta: { ymd },
+    });
+  }
+  const hasReconcileIssue = !rec.ok || rec.mismatches.length > 0;
+  const hasSettleFailure = settle.failedCount > 0;
+  await mergeSystemConfig(ctx.db, "dailyReconcile", { ymd, reconciledAt: now, ok: rec.ok && !hasSettleFailure, settledReadyCount: settle.settledReadyCount, failedCount: settle.failedCount, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches }, now, undefined, "system_cron");
   let alertNotificationId: string | undefined, alertSmsSent = false, alertWebhookSent = false;
-  if (!rec.ok || rec.mismatches.length > 0) {
-    alertNotificationId = await emitAdminSystemAlert(ctx.db, { alertId: `alert_reconcile_${ymd}`, scene: "daily_reconcile_mismatch", nowUtcMs: now, payload: { ymd, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches } });
+  if (hasReconcileIssue || hasSettleFailure) {
+    const alertScene = hasReconcileIssue ? "daily_reconcile_mismatch" : "daily_settle_failed";
+    alertNotificationId = await emitAdminSystemAlert(ctx.db, {
+      alertId: `alert_reconcile_${ymd}`,
+      scene: alertScene,
+      nowUtcMs: now,
+      payload: { ymd, reconciledWeavers: rec.reconciledWeavers, mismatchCount: rec.mismatches.length, mismatches: rec.mismatches, settleFailedCount: settle.failedCount },
+    });
+    if (hasSettleFailure) {
+      await ensureIdempotentAlertTicket(ctx.db, {
+        _id: `tkt_daily_settle_fail_${ymd}`,
+        userId: "usr_admin",
+        role: "weaver",
+        type: "order_issue",
+        relatedId: `dailySettle_${ymd}`,
+        content: `日终结算（${ymd}）存在 ${settle.failedCount} 个签收包裹结算失败，请立即核查织女账户与包裹状态`,
+        nowUtcMs: now,
+        alertSeverity: "critical",
+      });
+    }
     const alertPhone = await resolveAdminAlertPhone(ctx.db);
     if (alertPhone) {
-      alertSmsSent = await sendDedupAdminUrgentSms(ctx.db, { dedupId: `alert_reconcile_sms_${ymd}`, scene: "daily_reconcile_mismatch_sms", payload: { ymd, mismatchCount: rec.mismatches.length }, phone: alertPhone, templateCode: "SMS_LEDGER_RECONCILE_MISMATCH", smsParams: { ymd, mismatchCount: String(rec.mismatches.length) }, notifyPort: ctx.ports.notify, nowUtcMs: now });
+      alertSmsSent = await sendDedupAdminUrgentSms(ctx.db, {
+        dedupId: `alert_reconcile_sms_${ymd}`,
+        scene: hasReconcileIssue ? "daily_reconcile_mismatch_sms" : "daily_settle_failed_sms",
+        payload: { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount },
+        phone: alertPhone,
+        templateCode: "SMS_LEDGER_RECONCILE_MISMATCH",
+        smsParams: { ymd, mismatchCount: String(hasReconcileIssue ? rec.mismatches.length : settle.failedCount) },
+        notifyPort: ctx.ports.notify,
+        nowUtcMs: now,
+      });
     }
     const dedupKey = `dailyReconcileWebhook_${ymd}`;
+    const msgParts: string[] = [];
+    if (hasReconcileIssue) msgParts.push(`检测到 ${rec.mismatches.length} 位织女账户复式账本存在差异（涉及：${rec.mismatches.slice(0, 5).join("、")}）`);
+    if (hasSettleFailure) msgParts.push(`有 ${settle.failedCount} 个已签收包裹结算失败`);
     const webhookPayload: AlertWebhookPayloadInput = {
-      kind: "daily_reconcile_mismatch",
+      kind: hasReconcileIssue ? "daily_reconcile_mismatch" : "daily_settle_failed",
       severity: "critical",
-      title: `无限天真 · 每日复式账本对账差异告警（${ymd}）`,
-      message: `检测到 ${rec.mismatches.length} 位织女账户复式账本存在差异（涉及：${rec.mismatches.slice(0, 5).join("、")}），请立即核查账本明细`,
+      title: hasReconcileIssue ? `无限天真 · 每日复式账本对账差异告警（${ymd}）` : `无限天真 · 每日织女结算失败告警（${ymd}）`,
+      message: `${msgParts.join("；")}，请立即核查账本与结算明细`,
       ts: now,
     };
-    alertWebhookSent = await deliverDailyAlertWebhookWithOutbox(ctx, now, dedupKey, ymd, webhookPayload);
+    const whRes = await sendOperatorAlert({
+      db: ctx.db,
+      nowUtcMs: now,
+      dedupKey,
+      outboxConfigKey: dedupKey,
+      persistOutbox: true,
+      outboxExtra: { ymd },
+      payload: webhookPayload,
+      meta: { ymd, mismatchCount: rec.mismatches.length, settleFailedCount: settle.failedCount },
+    });
+    alertWebhookSent = whRes.sent;
   }
-  return { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches, ...(alertNotificationId ? { alertNotificationId } : {}), ...(alertSmsSent ? { alertSmsSent } : {}), ...(alertWebhookSent ? { alertWebhookSent } : {}) };
+  return { ...settle, reconciledWeavers: rec.reconciledWeavers, mismatches: rec.mismatches, ...(analyticsError ? { analyticsError } : {}), ...(alertNotificationId ? { alertNotificationId } : {}), ...(alertSmsSent ? { alertSmsSent } : {}), ...(alertWebhookSent ? { alertWebhookSent } : {}) };
 }
 async function executeDailyDueAndStockAlert(ctx: CloudRequestContext, now: number) {
-  const legalEntityId = await getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId);
-  const [alerts, restockWatch] = await Promise.all([
-    governance.runDailyDueAndStockAlerts(ctx.db, now, { legalEntityId, notifyPort: ctx.ports.notify, alertPhone: process.env.WXTZ_ALERT_PHONE?.trim() || undefined }),
-    governance.sweepRestockWatchNotifications(ctx.db, { notifyPort: ctx.ports.notify, now }).catch((err: unknown) => ({ checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 1, error: errMsgOf(err) })),
+  const ymd = formatCstCompactYmd(now);
+  const [legalEntityId, resolvedAlertPhone] = await Promise.all([
+    getConfigString(ctx.db, "finance", "legalEntityId", ctx.legalEntityId),
+    resolveAdminAlertPhone(ctx.db),
   ]);
+  let restockWatchError: string | undefined;
+  const [alerts, restockWatch] = await Promise.all([
+    governance.runDailyDueAndStockAlerts(ctx.db, now, { legalEntityId, notifyPort: ctx.ports.notify, alertPhone: resolvedAlertPhone || undefined }),
+    governance.sweepRestockWatchNotifications(ctx.db, { notifyPort: ctx.ports.notify, now }).catch((err: unknown) => {
+      restockWatchError = errMsgOf(err);
+      logSystemError("cron.dailyDueAndStockAlert", "sweepRestockWatchNotifications", err, { ymd });
+      return { checkedCount: 0, notifiedCount: 0, skippedNoCapacityCount: 0, failedCount: 1, error: restockWatchError };
+    }),
+  ]);
+  if (restockWatchError || restockWatch.failedCount > 0) {
+    const errDetail = restockWatchError ?? `共 ${restockWatch.failedCount} 条补货提醒发送失败`;
+    if (!restockWatchError) {
+      logSystemError("cron.dailyDueAndStockAlert", "sweepRestockWatchNotifications", new Error(errDetail), { ymd, failedCount: restockWatch.failedCount });
+    }
+    await emitAdminSystemAlert(ctx.db, {
+      alertId: `alert_restock_watch_fail_${ymd}`,
+      scene: "restock_watch_failed",
+      nowUtcMs: now,
+      payload: { ymd, failedCount: restockWatch.failedCount, error: errDetail },
+    });
+    await sendOperatorAlert({
+      db: ctx.db,
+      nowUtcMs: now,
+      dedupKey: `restockWatchFail_${ymd}`,
+      persistOutbox: true,
+      payload: {
+        kind: "restock_watch_failed",
+        severity: "warn",
+        title: `无限天真 · 补货提醒发送异常（${ymd}）`,
+        message: `每日补货提醒任务失败：${errDetail}`,
+        ts: now,
+      },
+      meta: { ymd, failedCount: restockWatch.failedCount },
+    });
+  }
   let alertWebhookSent = false;
   if (alerts.taxAlertTriggered || alerts.nearDuePackageIds.length > 0 || alerts.staleStockDocIds.length > 0) {
-    const ymd = formatCstCompactYmd(now);
     const dedupKey = `dailyDueWebhook_${ymd}`;
     const parts: string[] = [];
     if (alerts.taxAlertTriggered) parts.push("月度销售额已触发税务/额度预警红线");
@@ -347,7 +530,17 @@ async function executeDailyDueAndStockAlert(ctx: CloudRequestContext, now: numbe
       message: parts.join("；"),
       ts: now,
     };
-    alertWebhookSent = await deliverDailyAlertWebhookWithOutbox(ctx, now, dedupKey, ymd, webhookPayload);
+    const whRes = await sendOperatorAlert({
+      db: ctx.db,
+      nowUtcMs: now,
+      dedupKey,
+      outboxConfigKey: dedupKey,
+      persistOutbox: true,
+      outboxExtra: { ymd },
+      payload: webhookPayload,
+      meta: { ymd },
+    });
+    alertWebhookSent = whRes.sent;
   }
   return { ...alerts, restockWatch, ...(alertWebhookSent ? { alertWebhookSent } : {}) };
 }
@@ -453,17 +646,22 @@ export const routes: RouteMap = {
     });
   },
   "cron.dispatchTick": cronRoute(async ({ ctx, now }, p) => {
-    const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
     const maxWaitingPerTick = optionalBoundedInt(p.maxWaitingPerTick, "maxWaitingPerTick", 1, 500);
-    return dispatch.dispatchPoolTick(ctx.db, {
-      nowUtcMs: now,
-      ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}),
-      ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}),
-      ...(maxWaitingPerTick !== undefined ? { maxWaitingPerTick } : {}), ...(dispatchWindow ? { dispatchWindow } : {}),
+    const cst = toCstDate(now);
+    const periodKey = `${formatCstCompactYmd(now)}H${String(cst.getUTCHours()).padStart(2, "0")}`;
+    return runTrackedCronJob(ctx, now, { jobKey: "dispatchTick", periodKey }, async () => {
+      const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
+      return dispatch.dispatchPoolTick(ctx.db, {
+        nowUtcMs: now,
+        ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}),
+        ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}),
+        ...(maxWaitingPerTick !== undefined ? { maxWaitingPerTick } : {}), ...(dispatchWindow ? { dispatchWindow } : {}),
+      });
     });
   }),
   "cron.fiveMinuteWatchdog": cronRoute(async ({ ctx, now, requestId }) => {
     const dispCfg = await getTypedConfig(ctx.db, "dispatch");
+    const alertDeliveryErrors: Record<string, string> = {};
     const tasks = [
       ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
       ["stock", () => releaseExpiredReservations(ctx.db, now)],
@@ -478,10 +676,9 @@ export const routes: RouteMap = {
         const hb = (hbDoc?.value && typeof hbDoc.value === "object" && !Array.isArray(hbDoc.value) ? hbDoc.value : hbDoc ?? {}) as Record<string, unknown>;
         const lastHeartbeatAt = typeof hb.lastHeartbeatAt === "number" ? hb.lastHeartbeatAt : undefined;
         const shopId = trimmedStr(hb.shopId) || "D1";
-        const resolveAlertPhone = () => resolveAdminAlertPhone(ctx.db);
-        const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
+        const isProdEnv = ctx.envStage === "prod" || process.env.NODE_ENV === "production";
         if (!hbDoc || lastHeartbeatAt === undefined) {
-          if (hb.autopilotEnabled === false) {
+          if (hb.autopilotEnabled === false && !isProdEnv) {
             return { checked: true, stale: false, alerted: false };
           }
           const deviceDocs = await ctx.db.findWhere<SystemConfigDoc>(
@@ -490,7 +687,7 @@ export const routes: RouteMap = {
             (d) => d._id.startsWith("admin_device_session:"),
           );
           const activeDevices = deviceDocs.filter((d) => isActiveAdminDeviceSession(d, now));
-          const expectHeartbeat = ctx.envStage === "prod" || activeDevices.length > 0 || hb.autopilotEnabled === true;
+          const expectHeartbeat = isProdEnv || activeDevices.length > 0 || hb.autopilotEnabled === true;
           if (!expectHeartbeat) {
             return { checked: true, stale: false, alerted: false };
           }
@@ -511,215 +708,134 @@ export const routes: RouteMap = {
             return { checked: true, stale: false, neverSeen: true, alerted: false };
           }
           const ageMin = Number((ageMs / 60_000).toFixed(1));
-          const alertPhone = await resolveAlertPhone();
-          const webhookActive = isAlertWebhookActive(webhookUrl);
-          const legacyNeverSeenAlerted = typeof hb.neverSeenAlertedAt === "number" && hb.neverSeenAlertedAt >= firstExpectedAt;
-          const neverSeenSmsDone = legacyNeverSeenAlerted || (typeof hb.neverSeenSmsAlertedAt === "number" && hb.neverSeenSmsAlertedAt >= firstExpectedAt) || !alertPhone;
-          const neverSeenWebhookDone = legacyNeverSeenAlerted || (typeof hb.neverSeenWebhookAlertedAt === "number" && hb.neverSeenWebhookAlertedAt >= firstExpectedAt) || !webhookActive;
-          if (neverSeenSmsDone && neverSeenWebhookDone && (legacyNeverSeenAlerted || alertPhone || webhookActive)) {
-            return { checked: true, stale: true, neverSeen: true, ageMin, alerted: false, deduped: true };
-          }
-          await emitAdminSystemAlert(ctx.db, {
-            alertId: `alert_ws_never_seen_${firstExpectedAt}`,
-            scene: "workstation_heartbeat_never_seen",
-            nowUtcMs: now,
-            payload: { shopId, firstExpectedAt, ageMin },
+          const res = await deliverWorkstationIncidentAlert({
+            ctx,
+            now,
+            hb,
+            anchorAt: firstExpectedAt,
+            incidentKey: `ws_never_seen_${firstExpectedAt}`,
+            legacyField: "neverSeenAlertedAt",
+            smsField: "neverSeenSmsAlertedAt",
+            webhookField: "neverSeenWebhookAlertedAt",
+            smsLastField: "neverSeenSmsLastAlertedAt",
+            webhookLastField: "neverSeenWebhookLastAlertedAt",
+            alertIdPrefix: "alert_ws_never_seen",
+            alertScene: "workstation_heartbeat_never_seen",
+            smsScene: "workstation_heartbeat_never_seen_sms",
+            smsTemplateCode: "SMS_WORKSTATION_OFFLINE",
+            smsParams: { shopId, ageMin: String(ageMin) },
+            webhookKind: "heartbeat_never_seen",
+            webhookTitle: "无限天真 · 发件工作站首次接入超时未上报心跳",
+            webhookMessage: `工作站（${shopId}）自部署接入起已超过 ${ageMin} 分钟未收到首次心跳，请检查常驻电脑与本机助手是否已正常启动`,
+            shopId,
+            alertPayload: { shopId, firstExpectedAt, ageMin },
           });
-          let smsSent = false;
-          if (alertPhone && !neverSeenSmsDone) {
-            smsSent = await sendDedupAdminUrgentSms(ctx.db, {
-              dedupId: `alert_ws_never_seen_sms_${firstExpectedAt}`,
-              scene: "workstation_heartbeat_never_seen_sms",
-              payload: { shopId, firstExpectedAt, ageMin },
-              phone: alertPhone,
-              templateCode: "SMS_WORKSTATION_OFFLINE",
-              smsParams: { shopId, ageMin: String(ageMin) },
-              notifyPort: ctx.ports.notify,
-              nowUtcMs: now,
-            });
-          }
-          const webhookRes = webhookActive && !neverSeenWebhookDone
-            ? await postAlertWebhook(webhookUrl, {
-                kind: "heartbeat_never_seen",
-                severity: "critical",
-                title: "无限天真 · 发件工作站首次接入超时未上报心跳",
-                message: `工作站（${shopId}）自部署接入起已超过 ${ageMin} 分钟未收到首次心跳，请检查常驻电脑与本机助手是否已正常启动`,
-                ts: now,
-                shopId,
-              })
-            : { active: webhookActive, sent: false };
-          const neverSeenPatch: Record<string, unknown> = {};
-          if (smsSent) neverSeenPatch.neverSeenSmsAlertedAt = firstExpectedAt;
-          if (webhookRes.sent) neverSeenPatch.neverSeenWebhookAlertedAt = firstExpectedAt;
-          if ((neverSeenSmsDone || smsSent) && (neverSeenWebhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
-            neverSeenPatch.neverSeenAlertedAt = firstExpectedAt;
-          }
-          if (Object.keys(neverSeenPatch).length > 0) {
-            await mergeSystemConfig(ctx.db, "workstationHeartbeat", neverSeenPatch, now, undefined, "system_cron");
-          }
-          return { checked: true, stale: true, neverSeen: true, alerted: true, smsSent, webhookSent: webhookRes.sent };
-        }
-        if (hb.autopilotEnabled === false) {
-          return { checked: true, stale: false, alerted: false };
+          if (res.alertError) alertDeliveryErrors.workstationHeartbeatAlert = res.alertError;
+          if (res.deduped) return { checked: true, stale: true, neverSeen: true, ageMin, alerted: false, deduped: true };
+          return { checked: true, stale: true, neverSeen: true, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
         }
         const ageMs = Math.max(0, now - lastHeartbeatAt);
         const ageMin = Number((ageMs / 60_000).toFixed(1));
-        if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
-          const criticalHaltReason = trimmedStr(hb.criticalHaltReason);
-          const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
-          if (criticalHaltReason && criticalHaltAt !== undefined) {
-            const alertPhone = await resolveAlertPhone();
-            const webhookActive = isAlertWebhookActive(webhookUrl);
-            const legacyHaltAlerted = typeof hb.criticalHaltAlertedAt === "number" && hb.criticalHaltAlertedAt >= criticalHaltAt;
-            const haltSmsDone = legacyHaltAlerted || (typeof hb.criticalHaltSmsAlertedAt === "number" && hb.criticalHaltSmsAlertedAt >= criticalHaltAt) || !alertPhone;
-            const haltWebhookDone = legacyHaltAlerted || (typeof hb.criticalHaltWebhookAlertedAt === "number" && hb.criticalHaltWebhookAlertedAt >= criticalHaltAt) || !webhookActive;
-            if (!(haltSmsDone && haltWebhookDone && (legacyHaltAlerted || alertPhone || webhookActive))) {
-              await emitAdminSystemAlert(ctx.db, {
-                alertId: `alert_ws_critical_halt_${criticalHaltAt}`,
-                scene: "workstation_critical_halt",
-                nowUtcMs: now,
-                payload: { shopId, criticalHaltAt, criticalHaltReason },
-              });
-              let smsSent = false;
-              if (alertPhone && !haltSmsDone) {
-                smsSent = await sendDedupAdminUrgentSms(ctx.db, {
-                  dedupId: `alert_ws_critical_halt_sms_${criticalHaltAt}`,
-                  scene: "workstation_critical_halt_sms",
-                  payload: { shopId, criticalHaltAt, criticalHaltReason },
-                  phone: alertPhone,
-                  templateCode: "SMS_WORKSTATION_CRITICAL_HALT",
-                  smsParams: { shopId, criticalHaltReason },
-                  notifyPort: ctx.ports.notify,
-                  nowUtcMs: now,
-                });
-              }
-              const webhookRes = webhookActive && !haltWebhookDone
-                ? await postAlertWebhook(webhookUrl, {
-                    kind: "critical_halt",
-                    severity: "critical",
-                    title: "无限天真 · 工作站严重异常停机告警",
-                    message: `工作站（${shopId}）触发严重异常熔断停机（原因：${criticalHaltReason}），自动化发货已停止，请立即核查`,
-                    ts: now,
-                    shopId,
-                  })
-                : { active: webhookActive, sent: false };
-              const haltPatch: Record<string, unknown> = {};
-              if (smsSent) haltPatch.criticalHaltSmsAlertedAt = criticalHaltAt;
-              if (webhookRes.sent) haltPatch.criticalHaltWebhookAlertedAt = criticalHaltAt;
-              if ((haltSmsDone || smsSent) && (haltWebhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
-                haltPatch.criticalHaltAlertedAt = criticalHaltAt;
-              }
-              if (Object.keys(haltPatch).length > 0) {
-                await mergeSystemConfig(ctx.db, "workstationHeartbeat", haltPatch, now, undefined, "system_cron");
-              }
-              return { checked: true, stale: false, ageMin, criticalHalt: true, alerted: true, smsSent, webhookSent: webhookRes.sent };
-            }
+        const criticalHaltReason = trimmedStr(hb.criticalHaltReason);
+        const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
+        if (criticalHaltReason && criticalHaltAt !== undefined) {
+          const res = await deliverWorkstationIncidentAlert({
+            ctx,
+            now,
+            hb,
+            anchorAt: criticalHaltAt,
+            incidentKey: `ws_critical_halt_${criticalHaltAt}`,
+            legacyField: "criticalHaltAlertedAt",
+            smsField: "criticalHaltSmsAlertedAt",
+            webhookField: "criticalHaltWebhookAlertedAt",
+            smsLastField: "criticalHaltSmsLastAlertedAt",
+            webhookLastField: "criticalHaltWebhookLastAlertedAt",
+            alertIdPrefix: "alert_ws_critical_halt",
+            alertScene: "workstation_critical_halt",
+            smsScene: "workstation_critical_halt_sms",
+            smsTemplateCode: "SMS_WORKSTATION_CRITICAL_HALT",
+            smsParams: { shopId, criticalHaltReason },
+            webhookKind: "critical_halt",
+            webhookTitle: "无限天真 · 工作站严重异常停机告警",
+            webhookMessage: `工作站（${shopId}）触发严重异常熔断停机（原因：${criticalHaltReason}），自动化发货已停止，请立即核查`,
+            shopId,
+            alertPayload: { shopId, criticalHaltAt, criticalHaltReason },
+          });
+          if (res.alertError) alertDeliveryErrors.workstationHeartbeatAlert = res.alertError;
+          if (res.deduped) {
+            return { checked: true, stale: ageMs > WORKSTATION_HEARTBEAT_STALE_MS, ageMin, criticalHalt: true, alerted: false, deduped: true };
           }
+          return { checked: true, stale: ageMs > WORKSTATION_HEARTBEAT_STALE_MS, ageMin, criticalHalt: true, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
+        }
+        const prodStandbyStale = hb.autopilotEnabled === false && isProdEnv && ageMs > WORKSTATION_PROD_STANDBY_MAX_MS;
+        if (hb.autopilotEnabled === false && !prodStandbyStale) {
+          return { checked: true, stale: false, alerted: false };
+        }
+        if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
           const riskPausedSinceAt = typeof hb.riskPausedSinceAt === "number" ? hb.riskPausedSinceAt : undefined;
           if (hb.riskPaused === true && riskPausedSinceAt !== undefined && now - riskPausedSinceAt >= 30 * MINUTE_MS) {
-            const alertPhone = await resolveAlertPhone();
-            const webhookActive = isAlertWebhookActive(webhookUrl);
-            const legacyAlerted = typeof hb.riskPauseAlertedSinceAt === "number" && hb.riskPauseAlertedSinceAt >= riskPausedSinceAt;
-            const smsDone = legacyAlerted || (typeof hb.riskPauseSmsAlertedSinceAt === "number" && hb.riskPauseSmsAlertedSinceAt >= riskPausedSinceAt) || !alertPhone;
-            const webhookDone = legacyAlerted || (typeof hb.riskPauseWebhookAlertedSinceAt === "number" && hb.riskPauseWebhookAlertedSinceAt >= riskPausedSinceAt) || !webhookActive;
-            if (smsDone && webhookDone && (legacyAlerted || alertPhone || webhookActive)) {
-              return { checked: true, stale: false, ageMin, riskPaused: true, alerted: false, deduped: true };
-            }
             const pausedMin = Number((Math.max(0, now - riskPausedSinceAt) / 60_000).toFixed(1));
             const riskReason = trimmedStr(hb.riskReason) || "风控熔断";
-            await emitAdminSystemAlert(ctx.db, {
-              alertId: `alert_ws_risk_pause_${riskPausedSinceAt}`,
-              scene: "workstation_risk_pause_prolonged",
-              nowUtcMs: now,
-              payload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
+            const res = await deliverWorkstationIncidentAlert({
+              ctx,
+              now,
+              hb,
+              anchorAt: riskPausedSinceAt,
+              incidentKey: `ws_risk_pause_${riskPausedSinceAt}`,
+              legacyField: "riskPauseAlertedSinceAt",
+              smsField: "riskPauseSmsAlertedSinceAt",
+              webhookField: "riskPauseWebhookAlertedSinceAt",
+              smsLastField: "riskPauseSmsLastAlertedAt",
+              webhookLastField: "riskPauseWebhookLastAlertedAt",
+              alertIdPrefix: "alert_ws_risk_pause",
+              alertScene: "workstation_risk_pause_prolonged",
+              smsScene: "workstation_risk_pause_prolonged_sms",
+              smsTemplateCode: "SMS_WORKSTATION_RISK_PAUSED",
+              smsParams: { shopId, pausedMin: String(pausedMin), riskReason },
+              webhookKind: "risk_pause_prolonged",
+              webhookTitle: "无限天真 · 工作站长期风控熔断告警",
+              webhookMessage: `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`,
+              shopId,
+              alertPayload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
             });
-            let smsSent = false;
-            if (alertPhone && !smsDone) {
-              smsSent = await sendDedupAdminUrgentSms(ctx.db, {
-                dedupId: `alert_ws_risk_pause_sms_${riskPausedSinceAt}`,
-                scene: "workstation_risk_pause_prolonged_sms",
-                payload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
-                phone: alertPhone,
-                templateCode: "SMS_WORKSTATION_RISK_PAUSED",
-                smsParams: { shopId, pausedMin: String(pausedMin), riskReason },
-                notifyPort: ctx.ports.notify,
-                nowUtcMs: now,
-              });
-            }
-            const webhookRes = webhookActive && !webhookDone
-              ? await postAlertWebhook(webhookUrl, {
-                  kind: "risk_pause_prolonged",
-                  severity: "critical",
-                  title: "无限天真 · 工作站长期风控熔断告警",
-                  message: `工作站（${shopId}）已持续风控熔断暂停 ${pausedMin} 分钟（原因：${riskReason}），请及时处理滑块验证或重新登录后恢复`,
-                  ts: now,
-                  shopId,
-                })
-              : { active: webhookActive, sent: false };
-            const wmPatch: Record<string, unknown> = {};
-            if (smsSent) wmPatch.riskPauseSmsAlertedSinceAt = riskPausedSinceAt;
-            if (webhookRes.sent) wmPatch.riskPauseWebhookAlertedSinceAt = riskPausedSinceAt;
-            if ((smsDone || smsSent) && (webhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
-              wmPatch.riskPauseAlertedSinceAt = riskPausedSinceAt;
-            }
-            if (Object.keys(wmPatch).length > 0) {
-              await mergeSystemConfig(ctx.db, "workstationHeartbeat", wmPatch, now, undefined, "system_cron");
-            }
-            return { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
+            if (res.alertError) alertDeliveryErrors.workstationHeartbeatAlert = res.alertError;
+            if (res.deduped) return { checked: true, stale: false, ageMin, riskPaused: true, alerted: false, deduped: true };
+            return { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
           }
           if (hb.autopilotEnabled !== true) return { checked: true, stale: false, alerted: false };
           return { checked: true, stale: false, ageMin, alerted: false };
         }
-        if (hb.autopilotEnabled !== true) {
+        if (hb.autopilotEnabled !== true && !prodStandbyStale) {
           return { checked: true, stale: false, alerted: false };
         }
-        const alertPhone = await resolveAlertPhone();
-        const webhookActive = isAlertWebhookActive(webhookUrl);
-        const legacyOutageAlerted = typeof hb.outageAlertedForHeartbeatAt === "number" && hb.outageAlertedForHeartbeatAt >= lastHeartbeatAt;
-        const outageSmsDone = legacyOutageAlerted || (typeof hb.outageSmsAlertedAt === "number" && hb.outageSmsAlertedAt >= lastHeartbeatAt) || !alertPhone;
-        const outageWebhookDone = legacyOutageAlerted || (typeof hb.outageWebhookAlertedAt === "number" && hb.outageWebhookAlertedAt >= lastHeartbeatAt) || !webhookActive;
-        if (outageSmsDone && outageWebhookDone && (legacyOutageAlerted || alertPhone || webhookActive)) {
-          return { checked: true, stale: true, ageMin, alerted: false, deduped: true };
-        }
-        await emitAdminSystemAlert(ctx.db, {
-          alertId: `alert_ws_offline_${lastHeartbeatAt}`,
-          scene: "workstation_heartbeat_stale",
-          nowUtcMs: now,
-          payload: { shopId, lastHeartbeatAt, ageMin },
+        const staleMsg = prodStandbyStale
+          ? `生产环境工作站（${shopId}）处于停用待命状态且已超过 ${ageMin} 分钟无心跳（超 2 小时阈值），请立即核查常驻电脑与自动值守开关`
+          : `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`;
+        const outageRes = await deliverWorkstationIncidentAlert({
+          ctx,
+          now,
+          hb,
+          anchorAt: lastHeartbeatAt,
+          incidentKey: `ws_offline_${lastHeartbeatAt}`,
+          legacyField: "outageAlertedForHeartbeatAt",
+          smsField: "outageSmsAlertedAt",
+          webhookField: "outageWebhookAlertedAt",
+          smsLastField: "outageSmsLastAlertedAt",
+          webhookLastField: "outageWebhookLastAlertedAt",
+          alertIdPrefix: "alert_ws_offline",
+          alertScene: "workstation_heartbeat_stale",
+          smsScene: "workstation_heartbeat_stale_sms",
+          smsTemplateCode: "SMS_WORKSTATION_OFFLINE",
+          smsParams: { shopId, ageMin: String(ageMin) },
+          webhookKind: "heartbeat_stale",
+          webhookTitle: "无限天真 · 发件工作站失联告警",
+          webhookMessage: staleMsg,
+          shopId,
+          alertPayload: { shopId, lastHeartbeatAt, ageMin, ...(prodStandbyStale ? { prodStandbyStale: true } : {}) },
         });
-        let smsSent = false;
-        if (alertPhone && !outageSmsDone) {
-          smsSent = await sendDedupAdminUrgentSms(ctx.db, {
-            dedupId: `alert_ws_offline_sms_${lastHeartbeatAt}`,
-            scene: "workstation_heartbeat_stale_sms",
-            payload: { shopId, lastHeartbeatAt, ageMin },
-            phone: alertPhone,
-            templateCode: "SMS_WORKSTATION_OFFLINE",
-            smsParams: { shopId, ageMin: String(ageMin) },
-            notifyPort: ctx.ports.notify,
-            nowUtcMs: now,
-          });
-        }
-        const webhookRes = webhookActive && !outageWebhookDone
-          ? await postAlertWebhook(webhookUrl, {
-              kind: "heartbeat_stale",
-              severity: "critical",
-              title: "无限天真 · 发件工作站失联告警",
-              message: `工作站（${shopId}）已超过 ${ageMin} 分钟无心跳，请检查常驻电脑是否休眠、断网或进程退出`,
-              ts: now,
-              shopId,
-            })
-          : { active: webhookActive, sent: false };
-        const outageWmPatch: Record<string, unknown> = {};
-        if (smsSent) outageWmPatch.outageSmsAlertedAt = lastHeartbeatAt;
-        if (webhookRes.sent) outageWmPatch.outageWebhookAlertedAt = lastHeartbeatAt;
-        if ((outageSmsDone || smsSent) && (outageWebhookDone || webhookRes.sent) && (smsSent || webhookRes.sent)) {
-          outageWmPatch.outageAlertedForHeartbeatAt = lastHeartbeatAt;
-        }
-        if (Object.keys(outageWmPatch).length > 0) {
-          await mergeSystemConfig(ctx.db, "workstationHeartbeat", outageWmPatch, now, undefined, "system_cron");
-        }
-        return { checked: true, stale: true, ageMin, alerted: true, smsSent, webhookSent: webhookRes.sent };
+        if (outageRes.alertError) alertDeliveryErrors.workstationHeartbeatAlert = outageRes.alertError;
+        if (outageRes.deduped) return { checked: true, stale: true, ageMin, alerted: false, deduped: true };
+        return { checked: true, stale: true, ageMin, alerted: true, smsSent: outageRes.smsSent, webhookSent: outageRes.webhookSent };
       }],
       ["scheduledCronCatchup", async () => {
         const ymd = formatCstCompactYmd(now);
@@ -772,24 +888,32 @@ export const routes: RouteMap = {
               scene: "cron_job_exhausted",
               nowUtcMs: now,
               payload: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, lastError },
-            }).catch(() => {});
+            }).catch((alertErr: unknown) => {
+              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.emitAlert", alertErr, { jobKey: spec.jobKey });
+            });
             try {
-              const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
               const exDedupKey = `cronExhaustedWebhook_${spec.jobKey}_${spec.periodKey}`;
-              const exExisting = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, exDedupKey);
-              if (!readConfigValue<boolean>(exExisting, "sent", false)) {
-                const whRes = await postAlertWebhook(webhookUrl, {
+              const whRes = await sendOperatorAlert({
+                db: ctx.db,
+                nowUtcMs: now,
+                dedupKey: exDedupKey,
+                outboxConfigKey: exDedupKey,
+                persistOutbox: true,
+                outboxExtra: { jobKey: spec.jobKey, periodKey: spec.periodKey },
+                payload: {
                   kind: "cron_job_exhausted",
                   severity: "critical",
                   title: `无限天真 · 定时任务补跑耗尽告警（${spec.jobKey} / ${spec.periodKey}）`,
                   message: `定时任务 ${spec.jobKey}（周期 ${spec.periodKey}）已连续失败 ${attempts} 次并停止自动补跑，最近错误：${lastError}`,
                   ts: now,
-                });
-                if (whRes.sent) {
-                  await mergeSystemConfig(ctx.db, exDedupKey, { sent: true, sentAt: now }, now, undefined, "system_cron").catch(() => {});
-                }
-              }
-            } catch {}
+                },
+                meta: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts },
+              });
+              if (whRes.error) alertDeliveryErrors[`cronExhausted_${spec.jobKey}`] = whRes.error;
+            } catch (whErr: unknown) {
+              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendOperatorAlert", whErr, { jobKey: spec.jobKey });
+              alertDeliveryErrors[`cronExhausted_${spec.jobKey}`] = errMsgOf(whErr);
+            }
             try {
               const alertPhone = await resolveAdminAlertPhone(ctx.db);
               if (alertPhone) {
@@ -804,7 +928,9 @@ export const routes: RouteMap = {
                   nowUtcMs: now,
                 });
               }
-            } catch {}
+            } catch (smsErr: unknown) {
+              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendSms", smsErr, { jobKey: spec.jobKey });
+            }
             continue;
           }
 
@@ -832,151 +958,90 @@ export const routes: RouteMap = {
         };
       }],
       ["pendingAlertWebhooks", async () => {
-        const ymds = [...new Set([formatCstCompactYmd(now), formatCstCompactYmd(now - DAY_MS)])];
-        const prefixes = ["dailyReconcileWebhook_", "dailyDueWebhook_"] as const;
-        let checkedCount = 0;
-        let retriedCount = 0;
-        let deliveredCount = 0;
-        let stillPendingCount = 0;
-        for (const ymd of ymds) {
-          for (const prefix of prefixes) {
-            const dedupKey = `${prefix}${ymd}`;
-            const doc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, dedupKey);
-            if (!doc) continue;
-            checkedCount += 1;
-            if (readConfigValue<boolean>(doc, "sent", false) === true) continue;
-            if (readConfigValue<boolean>(doc, "pending", false) !== true) continue;
-            const prevAttemptsRaw = readConfigValue<unknown>(doc, "attempts", 0);
-            const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
-            if (prevAttempts >= 12) continue;
-            const storedPayload = parseStoredAlertWebhookPayload(readConfigValue<unknown>(doc, "payload", null));
-            if (!storedPayload) continue;
-            const claimed = await ctx.db.atomicUpdate<SystemConfigDoc>(
-              COLLECTIONS.CONFIG,
-              dedupKey,
-              (cur) => {
-                if (readConfigValue<boolean>(cur, "sent", false) === true) return false;
-                if (readConfigValue<boolean>(cur, "pending", false) !== true) return false;
-                const curAttemptsRaw = readConfigValue<unknown>(cur, "attempts", 0);
-                const curAttempts = typeof curAttemptsRaw === "number" && Number.isSafeInteger(curAttemptsRaw) && curAttemptsRaw >= 0 ? curAttemptsRaw : 0;
-                if (curAttempts >= 12) return false;
-                const claimedAtRaw = readConfigValue<unknown>(cur, "retryClaimedAt", 0);
-                const claimedAt = typeof claimedAtRaw === "number" && Number.isFinite(claimedAtRaw) ? claimedAtRaw : 0;
-                return now - claimedAt >= 2 * MINUTE_MS;
-              },
-              (cur) => {
-                const merged: Record<string, unknown> = { ...extractConfigPayload(cur), retryClaimedAt: now };
-                return { ...merged, _id: dedupKey, value: merged, updatedBy: "system_cron", updatedAt: now };
-              },
-            );
-            if (!claimed.updated || !claimed.doc) continue;
-            retriedCount += 1;
-            const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
-            const whRes = await postAlertWebhook(webhookUrl, storedPayload);
-            const claimedAttemptsRaw = readConfigValue<unknown>(claimed.doc, "attempts", 0);
-            const claimedAttempts = typeof claimedAttemptsRaw === "number" && Number.isSafeInteger(claimedAttemptsRaw) && claimedAttemptsRaw >= 0 ? claimedAttemptsRaw : 0;
-            const nextAttempts = claimedAttempts + 1;
-            if (whRes.sent) {
-              await mergeSystemConfig(
-                ctx.db,
-                dedupKey,
-                { sent: true, pending: false, sentAt: now, attempts: nextAttempts, lastAttemptAt: now, retryClaimedAt: 0, lastError: null },
-                now,
-                undefined,
-                "system_cron",
-              );
-              await resolveDeadLetter(ctx.db, {
-                id: `dlq_${dedupKey}`,
-                resolvedBy: "system_cron",
-                note: "alert webhook delivered",
-                nowUtcMs: now,
-              }).catch(() => {});
-              deliveredCount += 1;
-            } else {
-              await mergeSystemConfig(
-                ctx.db,
-                dedupKey,
-                {
-                  sent: false,
-                  pending: true,
-                  attempts: nextAttempts,
-                  lastAttemptAt: now,
-                  retryClaimedAt: 0,
-                  lastError: whRes.reason ?? (whRes.active ? "WEBHOOK_SEND_FAILED" : "WEBHOOK_NOT_CONFIGURED"),
-                },
-                now,
-                undefined,
-                "system_cron",
-              );
-              if (nextAttempts >= 3 && whRes.active) {
-                await recordDeadLetter(ctx.db, {
-                  id: `dlq_${dedupKey}`,
-                  service: "alert_webhook",
-                  operation: dedupKey,
-                  targetId: dedupKey,
-                  errorMessage: whRes.reason ?? "WEBHOOK_RETRY_EXHAUSTED",
-                  payload: { dedupKey, kind: storedPayload.kind, attempts: nextAttempts },
-                  nowUtcMs: now,
-                }).catch(() => {});
-              }
-              stillPendingCount += 1;
-            }
-          }
+        const drainRes = await drainAlertOutbox(ctx.db, now);
+        if (drainRes.errors.length > 0) {
+          alertDeliveryErrors.pendingAlertWebhooks = drainRes.errors.join("; ").slice(0, 500);
         }
-        return { checkedCount, retriedCount, deliveredCount, stillPendingCount };
+        return {
+          checkedCount: drainRes.checkedCount,
+          retriedCount: drainRes.retriedCount,
+          deliveredCount: drainRes.deliveredCount,
+          stillPendingCount: drainRes.stillPendingCount,
+          ...(drainRes.expiredCount > 0 ? { expiredCount: drainRes.expiredCount } : {}),
+          ...(drainRes.backoffSkippedCount > 0 ? { backoffSkippedCount: drainRes.backoffSkippedCount } : {}),
+        };
       }],
     ] as const;
     const settled = await Promise.allSettled(tasks.map(([, fn]) => fn()));
-    const out: Record<string, unknown> = {}, errors: Record<string, string> = {};
+    const out: Record<string, unknown> = {}, subtaskErrors: Record<string, string> = {};
     tasks.forEach(([name], i) => {
       const res = settled[i]!;
       if (res.status === "fulfilled") { out[name] = res.value; return; }
       const message = errMsgOf(res.reason);
-      errors[name] = message; out[name] = { error: message };
+      subtaskErrors[name] = message; out[name] = { error: message };
       console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action: "cron.fiveMinuteWatchdog", subtask: name, message, ...(res.reason instanceof Error && res.reason.stack ? { stack: res.reason.stack } : {}) }));
     });
     try {
       const PUSH_CLAIM_LEASE_MS = 2 * MINUTE_MS;
-      const pendingCritical = await ctx.db.findWhere<AlertTicketDoc>(
+      const openCritical = await ctx.db.findWhere<AlertTicketDoc>(
         COLLECTIONS.TICKETS,
         { status: "open" },
-        (t) => t.alertSeverity === "critical" && !t.pushedAt && (!t.pushClaimedAt || now - t.pushClaimedAt >= PUSH_CLAIM_LEASE_MS),
+        (t) => {
+          if (t.alertSeverity !== "critical") return false;
+          if (t.pushClaimedAt && now - t.pushClaimedAt < PUSH_CLAIM_LEASE_MS) return false;
+          const lastAt = t.lastAlertedAt ?? t.pushedAt;
+          return evaluateIncidentAlert({ incidentKey: `critical_ticket_${t._id}`, lastAlertedAt: lastAt, nowUtcMs: now }).shouldAlert;
+        },
       );
-      if (pendingCritical.length === 0) {
+      if (openCritical.length === 0) {
         out.criticalTicketAlerts = { scanned: 0, pushed: 0, failed: 0 };
       } else {
-        const webhookUrl = await resolveCloudAlertWebhookUrl(ctx.db);
-        if (!isAlertWebhookActive(webhookUrl)) {
-          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed: 0, failed: 0, skippedNoWebhook: true };
+        const channels = await resolveAlertWebhookChannels(ctx.db);
+        if (!channels.hasActiveChannel) {
+          out.criticalTicketAlerts = { scanned: openCritical.length, pushed: 0, failed: 0, skippedNoWebhook: true };
         } else {
           const claimed: AlertTicketDoc[] = [];
-          await runBounded(pendingCritical, 6, async (tkt) => {
+          await runBounded(openCritical, 6, async (tkt) => {
             const claimRes = await ctx.db.atomicUpdate<AlertTicketDoc>(
               COLLECTIONS.TICKETS,
               tkt._id,
-              (cur) => cur.status === "open" && !cur.pushedAt && (!cur.pushClaimedAt || now - cur.pushClaimedAt >= PUSH_CLAIM_LEASE_MS),
+              (cur) => {
+                if (cur.status !== "open") return false;
+                if (cur.pushClaimedAt && now - cur.pushClaimedAt < PUSH_CLAIM_LEASE_MS) return false;
+                const lastAt = cur.lastAlertedAt ?? cur.pushedAt;
+                return evaluateIncidentAlert({ incidentKey: `critical_ticket_${cur._id}`, lastAlertedAt: lastAt, nowUtcMs: now }).shouldAlert;
+              },
               (cur) => ({ ...cur, pushClaimedAt: now, updatedAt: now }),
             );
             if (claimRes.updated && claimRes.doc) claimed.push(claimRes.doc);
           });
           let pushed = 0, failed = 0;
+          const ticketAlertErrors: string[] = [];
           if (claimed.length > 5) {
             const lines = claimed.slice(0, 8).map((t, i) => `${i + 1}. [${t.relatedId ?? t._id}] ${t.content.slice(0, 120)}`);
             if (claimed.length > 8) lines.push(`... 其余 ${claimed.length - 8} 条高危工单请登录总控台查看`);
-            const res = await postAlertWebhook(webhookUrl, {
-              kind: "critical_ticket",
-              severity: "critical",
-              title: `无限天真 · 高危工单批量告警（共 ${claimed.length} 条）`,
-              message: lines.join("\n"),
-              ts: now,
+            const batchKey = `critical_ticket_batch_${claimed.map((t) => `${t._id}:${t.lastAlertedAt ?? t.pushedAt ?? 0}`).sort().join(",")}`;
+            const res = await sendOperatorAlert({
+              db: ctx.db,
+              nowUtcMs: now,
+              dedupKey: batchKey,
+              persistOutbox: false,
+              payload: {
+                kind: "critical_ticket",
+                severity: "critical",
+                title: `无限天真 · 高危工单批量告警（共 ${claimed.length} 条）`,
+                message: lines.join("\n"),
+                ts: now,
+              },
+              meta: { count: claimed.length, ticketIds: claimed.map((t) => t._id).slice(0, 10) },
             });
             if (res.sent) {
               await runBounded(claimed, 6, async (tkt) => {
                 await ctx.db.atomicUpdate<AlertTicketDoc>(
                   COLLECTIONS.TICKETS,
                   tkt._id,
-                  (cur) => cur.status === "open" && !cur.pushedAt,
-                  (cur) => ({ ...cur, pushedAt: now, pushClaimedAt: undefined, updatedAt: now }),
+                  (cur) => cur.status === "open",
+                  (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }),
                 );
               });
               pushed = claimed.length;
@@ -985,48 +1050,280 @@ export const routes: RouteMap = {
                 await ctx.db.atomicUpdate<AlertTicketDoc>(
                   COLLECTIONS.TICKETS,
                   tkt._id,
-                  (cur) => cur.pushClaimedAt === now && !cur.pushedAt,
+                  (cur) => cur.pushClaimedAt === now,
                   (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
                 );
               });
-              failed = claimed.length;
+              if (!res.deduped) {
+                failed = claimed.length;
+                if (res.error) ticketAlertErrors.push(res.error);
+              }
             }
           } else {
             await runBounded(claimed, 6, async (tkt) => {
-              const res = await postAlertWebhook(webhookUrl, {
-                kind: "critical_ticket",
-                severity: "critical",
-                title: `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`,
-                message: tkt.content,
-                ts: now,
+              const lastAt = tkt.lastAlertedAt ?? tkt.pushedAt;
+              const decision = evaluateIncidentAlert({ incidentKey: `critical_ticket_${tkt._id}`, lastAlertedAt: lastAt, nowUtcMs: now });
+              const res = await sendOperatorAlert({
+                db: ctx.db,
+                nowUtcMs: now,
+                dedupKey: decision.dedupKey,
+                persistOutbox: false,
+                payload: {
+                  kind: "critical_ticket",
+                  severity: "critical",
+                  title: decision.isRealert
+                    ? `无限天真 · 高危工单持续未处理提醒（${tkt.relatedId ?? tkt._id}）`
+                    : `无限天真 · 高危工单告警（${tkt.relatedId ?? tkt._id}）`,
+                  message: tkt.content,
+                  ts: now,
+                },
+                meta: { ticketId: tkt._id, relatedId: tkt.relatedId, realert: decision.isRealert },
               });
               if (res.sent) {
                 await ctx.db.atomicUpdate<AlertTicketDoc>(
                   COLLECTIONS.TICKETS,
                   tkt._id,
-                  (cur) => cur.status === "open" && !cur.pushedAt,
-                  (cur) => ({ ...cur, pushedAt: now, pushClaimedAt: undefined, updatedAt: now }),
+                  (cur) => cur.status === "open",
+                  (cur) => ({ ...cur, pushedAt: cur.pushedAt ?? now, lastAlertedAt: now, pushClaimedAt: undefined, updatedAt: now }),
                 );
                 pushed++;
               } else {
                 await ctx.db.atomicUpdate<AlertTicketDoc>(
                   COLLECTIONS.TICKETS,
                   tkt._id,
-                  (cur) => cur.pushClaimedAt === now && !cur.pushedAt,
+                  (cur) => cur.pushClaimedAt === now,
                   (cur) => ({ ...cur, pushClaimedAt: undefined, updatedAt: now }),
                 );
-                failed++;
+                if (!res.deduped) {
+                  failed++;
+                  if (res.error) ticketAlertErrors.push(`${tkt._id}: ${res.error}`);
+                }
               }
             });
           }
-          out.criticalTicketAlerts = { scanned: pendingCritical.length, pushed, failed, ...(claimed.length > 5 ? { batched: true } : {}) };
+          if (ticketAlertErrors.length > 0) {
+            alertDeliveryErrors.criticalTicketAlerts = ticketAlertErrors.join("; ").slice(0, 500);
+          }
+          out.criticalTicketAlerts = { scanned: openCritical.length, pushed, failed, ...(claimed.length > 5 ? { batched: true } : {}) };
         }
       }
     } catch (err: unknown) {
       const message = errMsgOf(err);
-      errors.criticalTicketAlerts = message;
+      subtaskErrors.criticalTicketAlerts = message;
       out.criticalTicketAlerts = { error: message };
       console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action: "cron.fiveMinuteWatchdog", subtask: "criticalTicketAlerts", message, ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
+    }
+    // Watchdog check/alert for newly created dlq_external_call records (L3-06 / L4-11).
+    try {
+      const DLQ_CLAIM_LEASE_MS = 2 * MINUTE_MS;
+      const openDlqDocs = await ctx.db.findWhere<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        { channel: "system_alert", scene: DLQ_SCENE, status: "queued" },
+        undefined,
+        { orderBy: { field: "updatedAt", direction: "desc" }, limit: 100 },
+      );
+      const alertPhone = await resolveAdminAlertPhone(ctx.db);
+      const channels = await resolveAlertWebhookChannels(ctx.db);
+      let dlqAlerted = 0;
+      let dlqSmsEscalated = 0;
+      for (const doc of openDlqDocs) {
+        const pl = (doc.payload ?? {}) as Record<string, unknown>;
+        const service = trimmedStr(pl.service) || "unknown";
+        const operation = trimmedStr(pl.operation) || "unknown";
+        const errorMessage = trimmedStr(pl.errorMessage) || "未知外部调用异常";
+        if (service === "alert_webhook") {
+          // Escalate broken alert webhook DLQs via SMS only (avoid infinite webhook self-loop).
+          if (alertPhone && !pl.smsEscalatedAt) {
+            const smsOk = await sendDedupAdminUrgentSms(ctx.db, {
+              dedupId: `alert_dlq_wh_sms_${doc._id}`,
+              scene: "dlq_alert_webhook_sms",
+              payload: { dlqId: doc._id, service, operation, errorMessage },
+              phone: alertPhone,
+              templateCode: "SMS_ALERT_WEBHOOK_DLQ",
+              smsParams: { dlqId: doc._id, operation },
+              notifyPort: ctx.ports.notify,
+              nowUtcMs: now,
+            });
+            if (smsOk) {
+              await ctx.db.atomicUpdate<NotificationDoc>(
+                COLLECTIONS.NOTIFICATIONS,
+                doc._id,
+                (cur) => cur.status === "queued",
+                (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), smsEscalatedAt: now }, updatedAt: now }),
+              );
+              dlqSmsEscalated += 1;
+            }
+          }
+          continue;
+        }
+        if (pl.alertedAt) continue;
+        const claimedAt = typeof pl.alertClaimedAt === "number" ? pl.alertClaimedAt : 0;
+        if (claimedAt > 0 && now - claimedAt < DLQ_CLAIM_LEASE_MS) continue;
+        if (!channels.hasActiveChannel && !alertPhone) continue;
+        const claimRes = await ctx.db.atomicUpdate<NotificationDoc>(
+          COLLECTIONS.NOTIFICATIONS,
+          doc._id,
+          (cur) => {
+            const cpl = (cur.payload ?? {}) as Record<string, unknown>;
+            if (cur.status !== "queued" || cpl.alertedAt) return false;
+            const cAt = typeof cpl.alertClaimedAt === "number" ? cpl.alertClaimedAt : 0;
+            return cAt === 0 || now - cAt >= DLQ_CLAIM_LEASE_MS;
+          },
+          (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertClaimedAt: now }, updatedAt: now }),
+        );
+        if (!claimRes.updated) continue;
+        let sentOrQueued = false;
+        if (channels.hasActiveChannel) {
+          const whRes = await sendOperatorAlert({
+            db: ctx.db,
+            nowUtcMs: now,
+            dedupKey: `dlq_new_${doc._id}`,
+            persistOutbox: true,
+            payload: {
+              kind: "dlq_external_call",
+              severity: "critical",
+              title: `无限天真 · 外部调用死信告警（${service} / ${operation}）`,
+              message: `检测到新增外部调用死信 ${doc._id}（通道：${service}，操作：${operation}，错误：${errorMessage}），请及时核查并处理`,
+              ts: now,
+            },
+            meta: { dlqId: doc._id, service, operation },
+          });
+          if (whRes.sent || whRes.queuedForRetry || whRes.deduped) sentOrQueued = true;
+          if (whRes.error) alertDeliveryErrors[`dlqWatch_${doc._id}`] = whRes.error;
+        }
+        if (alertPhone) {
+          const smsOk = await sendDedupAdminUrgentSms(ctx.db, {
+            dedupId: `alert_dlq_sms_${doc._id}`,
+            scene: "dlq_external_call_sms",
+            payload: { dlqId: doc._id, service, operation, errorMessage },
+            phone: alertPhone,
+            templateCode: "SMS_DLQ_EXTERNAL_CALL",
+            smsParams: { service, operation },
+            notifyPort: ctx.ports.notify,
+            nowUtcMs: now,
+          });
+          if (smsOk) {
+            dlqSmsEscalated += 1;
+            sentOrQueued = true;
+          }
+        }
+        if (sentOrQueued) {
+          await ctx.db.atomicUpdate<NotificationDoc>(
+            COLLECTIONS.NOTIFICATIONS,
+            doc._id,
+            (cur) => cur.status === "queued",
+            (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertedAt: now, alertClaimedAt: 0 }, updatedAt: now }),
+          );
+          dlqAlerted += 1;
+        } else {
+          await ctx.db.atomicUpdate<NotificationDoc>(
+            COLLECTIONS.NOTIFICATIONS,
+            doc._id,
+            (cur) => cur.status === "queued",
+            (cur) => ({ ...cur, payload: { ...(cur.payload ?? {}), alertClaimedAt: 0 }, updatedAt: now }),
+          );
+        }
+      }
+      out.dlqWatch = { scanned: openDlqDocs.length, alerted: dlqAlerted, smsEscalated: dlqSmsEscalated };
+    } catch (err: unknown) {
+      const message = errMsgOf(err);
+      subtaskErrors.dlqWatch = message;
+      out.dlqWatch = { error: message };
+      logSystemError("cron.fiveMinuteWatchdog", "dlqWatch", err, { requestId });
+    }
+    // Check dispatchTick freshness during active dispatch window (L8-11).
+    try {
+      const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
+      if (isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end)) {
+        const dtDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
+        const dtLastOk = readConfigValue<unknown>(dtDoc, "lastSucceededAt", null);
+        if (typeof dtLastOk === "number" && Number.isFinite(dtLastOk) && now - dtLastOk > DISPATCH_TICK_STALE_MS) {
+          const staleMin = Number(((now - dtLastOk) / MINUTE_MS).toFixed(1));
+          const bucket = Math.floor(now / (2 * 60 * MINUTE_MS));
+          const whRes = await sendOperatorAlert({
+            db: ctx.db,
+            nowUtcMs: now,
+            dedupKey: `dispatch_tick_stale_${dtLastOk}_${bucket}`,
+            persistOutbox: true,
+            payload: {
+              kind: "dispatch_tick_stale",
+              severity: "critical",
+              title: "无限天真 · 云端整点派单任务停滞告警",
+              message: `派单窗口（${dispatchWindow.start}-${dispatchWindow.end} CST）内 cron.dispatchTick 已超过 ${staleMin} 分钟未成功执行，请立即检查云函数定时触发器`,
+              ts: now,
+            },
+            meta: { lastSucceededAt: dtLastOk, staleMin },
+          });
+          if (whRes.error) alertDeliveryErrors.dispatchTickStaleAlert = whRes.error;
+        }
+      }
+    } catch (err: unknown) {
+      const message = errMsgOf(err);
+      subtaskErrors.dispatchTickWatch = message;
+      logSystemError("cron.fiveMinuteWatchdog", "dispatchTickWatch", err, { requestId });
+    }
+    // L3-01: Any non-empty fiveMinuteWatchdog subtask errors raise a deduplicated alert through alertExit.
+    if (Object.keys(subtaskErrors).length > 0) {
+      const failedKeys = Object.keys(subtaskErrors).sort();
+      const errSummary = failedKeys.map((k) => `${k}: ${subtaskErrors[k]}`).join("；").slice(0, 400);
+      const bucket = Math.floor(now / (30 * MINUTE_MS));
+      const dedupKey = `watchdog_subtask_err_${formatCstCompactYmd(now)}_${bucket}_${failedKeys.join("_")}`;
+      try {
+        await emitAdminSystemAlert(ctx.db, {
+          alertId: `alert_${dedupKey}`,
+          scene: "watchdog_subtask_failed",
+          nowUtcMs: now,
+          payload: { failedSubtasks: failedKeys, errors: subtaskErrors },
+        });
+      } catch (alertErr: unknown) {
+        logSystemError("cron.fiveMinuteWatchdog", "subtaskErrorAlert.emitAdmin", alertErr, { requestId });
+      }
+      try {
+        const whRes = await sendOperatorAlert({
+          db: ctx.db,
+          nowUtcMs: now,
+          dedupKey,
+          persistOutbox: true,
+          payload: {
+            kind: "watchdog_subtask_failed",
+            severity: "critical",
+            title: `无限天真 · 云端 5 分钟巡检子任务异常（${failedKeys.join(", ")}）`,
+            message: `cron.fiveMinuteWatchdog 出现子任务异常：${errSummary}`,
+            ts: now,
+          },
+          meta: { failedSubtasks: failedKeys },
+        });
+        if (whRes.error) alertDeliveryErrors.watchdogSubtaskAlert = whRes.error;
+      } catch (whErr: unknown) {
+        logSystemError("cron.fiveMinuteWatchdog", "subtaskErrorAlert.sendOperatorAlert", whErr, { requestId });
+        alertDeliveryErrors.watchdogSubtaskAlert = errMsgOf(whErr);
+      }
+    }
+    const errors: Record<string, string> = { ...subtaskErrors, ...alertDeliveryErrors };
+    // Persist cronJob_fiveMinuteWatchdog last-success / failure timestamp for B2 contract & resilience.ts.
+    try {
+      if (Object.keys(errors).length === 0) {
+        await mergeSystemConfig(
+          ctx.db,
+          "cronJob_fiveMinuteWatchdog",
+          { jobKey: "fiveMinuteWatchdog", status: "succeeded", lastSucceededAt: now, finishedAt: now, lastError: null },
+          now,
+          undefined,
+          "system_cron",
+        );
+      } else {
+        await mergeSystemConfig(
+          ctx.db,
+          "cronJob_fiveMinuteWatchdog",
+          { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: now, lastError: JSON.stringify(errors).slice(0, 500) },
+          now,
+          undefined,
+          "system_cron",
+        );
+      }
+    } catch (persistErr: unknown) {
+      logSystemError("cron.fiveMinuteWatchdog", "persistWatchdogTimestamp", persistErr, { requestId });
+      errors.persistWatchdogTimestamp = errMsgOf(persistErr);
     }
     if (Object.keys(errors).length > 0) out.errors = errors;
     return out;

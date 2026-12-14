@@ -1,0 +1,731 @@
+import crypto from "node:crypto";
+import {
+  COLLECTIONS,
+  DAY_MS,
+  HOUR_MS,
+  MINUTE_MS,
+  formatAlertWebhookRequest,
+  isAllowedExternalEndpointUrl,
+  isLocalhostEndpointUrl,
+  parseAlertWebhookResponse,
+  resolveEnvStageFromEnv,
+  toCstDate,
+  type AlertWebhookPayloadInput,
+  type NotificationDoc,
+  type SystemConfigDoc,
+} from "@wxtz/shared";
+import { extractConfigPayload, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl } from "./config.ts";
+import type { DbAdapter } from "./db.ts";
+import { recordDeadLetter, resolveDeadLetter } from "./resilience.ts";
+
+export const ALERT_REALERT_INTERVAL_MS = 4 * HOUR_MS;
+export const ALERT_REALERT_START_HOUR_CST = 8;
+export const ALERT_REALERT_END_HOUR_CST = 22;
+export const ALERT_OUTBOX_MAX_WINDOW_MS = DAY_MS;
+export const ALERT_OUTBOX_CLAIM_LEASE_MS = 2 * MINUTE_MS;
+export const ALERT_CLAIM_SCENE = "alert_webhook_claim";
+export const ALERT_OUTBOX_SCENE = "alert_webhook_outbox";
+
+const LEGACY_OUTBOX_CONFIG_PREFIXES = [
+  "dailyReconcileWebhook_",
+  "dailyDueWebhook_",
+  "cronFailWebhook_",
+  "cronExhaustedWebhook_",
+] as const;
+
+const errMsgOf = (r: unknown): string => (r instanceof Error ? r.message : String(r));
+const trimmedStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
+function sanitizeKey(raw: string): string {
+  const clean = raw.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return clean.length <= 48 ? clean : `${clean.slice(0, 39)}_${crypto.createHash("sha256").update(raw).digest("hex").slice(0, 8)}`;
+}
+
+export function alertClaimDocId(dedupKey: string): string {
+  return `alert_claim_${sanitizeKey(dedupKey)}`;
+}
+
+export function alertOutboxDocId(dedupKey: string): string {
+  return `alert_outbox_${sanitizeKey(dedupKey)}`;
+}
+
+export function isAlertWebhookActive(rawUrl: string): boolean {
+  const cleanUrl = trimmedStr(rawUrl);
+  if (!cleanUrl) return false;
+  if (process.env.WXTZ_SIM_ONLY === "1" && !isLocalhostEndpointUrl(cleanUrl)) return false;
+  const allowHttpLoopback = resolveEnvStageFromEnv(process.env) !== "prod" && process.env.NODE_ENV !== "production";
+  return isAllowedExternalEndpointUrl(cleanUrl, { allowHttpLoopback });
+}
+
+export async function resolveAlertWebhookChannels(db: DbAdapter): Promise<{
+  primaryUrl: string;
+  backupUrl: string;
+  primaryActive: boolean;
+  backupActive: boolean;
+  hasActiveChannel: boolean;
+}> {
+  const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
+  if (doc && readConfigValue<boolean>(doc, "enabled", true) === false) {
+    return { primaryUrl: "", backupUrl: "", primaryActive: false, backupActive: false, hasActiveChannel: false };
+  }
+  const primaryUrl = await resolveCloudAlertWebhookUrl(db);
+  const rawBackup = trimmedStr(process.env.WXTZ_ALERT_WEBHOOK_URL_BACKUP);
+  const backupUrl = rawBackup && rawBackup !== primaryUrl ? rawBackup : "";
+  const primaryActive = isAlertWebhookActive(primaryUrl);
+  const backupActive = isAlertWebhookActive(backupUrl);
+  return {
+    primaryUrl,
+    backupUrl,
+    primaryActive,
+    backupActive,
+    hasActiveChannel: primaryActive || backupActive,
+  };
+}
+
+export function isWithinAlertDaytimeCst(nowUtcMs: number): boolean {
+  const cstHour = toCstDate(nowUtcMs).getUTCHours();
+  return cstHour >= ALERT_REALERT_START_HOUR_CST && cstHour < ALERT_REALERT_END_HOUR_CST;
+}
+
+export interface IncidentAlertDecision {
+  shouldAlert: boolean;
+  isRealert: boolean;
+  dedupKey: string;
+}
+
+export function evaluateIncidentAlert(params: {
+  incidentKey: string;
+  lastAlertedAt: number | undefined;
+  nowUtcMs: number;
+  intervalMs?: number;
+}): IncidentAlertDecision {
+  const intervalMs = params.intervalMs ?? ALERT_REALERT_INTERVAL_MS;
+  if (typeof params.lastAlertedAt !== "number" || !Number.isFinite(params.lastAlertedAt) || params.lastAlertedAt <= 0) {
+    return {
+      shouldAlert: true,
+      isRealert: false,
+      dedupKey: `${params.incidentKey}_init`,
+    };
+  }
+  const elapsed = params.nowUtcMs - params.lastAlertedAt;
+  if (elapsed >= intervalMs && isWithinAlertDaytimeCst(params.nowUtcMs)) {
+    return {
+      shouldAlert: true,
+      isRealert: true,
+      dedupKey: `${params.incidentKey}_re_${params.lastAlertedAt}`,
+    };
+  }
+  return {
+    shouldAlert: false,
+    isRealert: false,
+    dedupKey: `${params.incidentKey}_re_${params.lastAlertedAt}`,
+  };
+}
+
+export function computeAlertBackoffMs(attempts: number): number {
+  const safeAttempts = Math.max(1, Math.floor(attempts));
+  if (safeAttempts <= 3) return 5 * MINUTE_MS;
+  const expStep = safeAttempts - 3;
+  const minutes = Math.min(240, 15 * 2 ** (expStep - 1));
+  return minutes * MINUTE_MS;
+}
+
+export function parseStoredAlertWebhookPayload(raw: unknown): AlertWebhookPayloadInput | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const kind = trimmedStr(obj.kind);
+  const title = trimmedStr(obj.title);
+  const message = trimmedStr(obj.message);
+  const severity = obj.severity;
+  if (!kind || !title || !message) return null;
+  if (severity !== "critical" && severity !== "warn" && severity !== "info") return null;
+  const ts = typeof obj.ts === "number" && Number.isFinite(obj.ts) ? obj.ts : undefined;
+  const shopId = trimmedStr(obj.shopId) || undefined;
+  return { kind, severity, title, message, ...(ts !== undefined ? { ts } : {}), ...(shopId ? { shopId } : {}) };
+}
+
+async function postSingleWebhook(cleanUrl: string, input: AlertWebhookPayloadInput): Promise<{ sent: boolean; reason?: string }> {
+  try {
+    const req = formatAlertWebhookRequest(cleanUrl, input);
+    const res = await fetch(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      redirect: "error",
+      signal: AbortSignal.timeout(6_000),
+    });
+    const rawText = await res.text();
+    const parsed = parseAlertWebhookResponse(req.url, res.status, rawText);
+    return { sent: parsed.ok, ...(parsed.reason ? { reason: parsed.reason } : {}) };
+  } catch (err: unknown) {
+    return { sent: false, reason: errMsgOf(err) };
+  }
+}
+
+async function dispatchToChannels(
+  db: DbAdapter,
+  input: AlertWebhookPayloadInput,
+): Promise<{ active: boolean; sent: boolean; channel?: "primary" | "backup"; reason?: string }> {
+  const channels = await resolveAlertWebhookChannels(db);
+  if (!channels.hasActiveChannel) return { active: false, sent: false };
+
+  let primaryReason: string | undefined;
+  if (channels.primaryActive) {
+    const primaryRes = await postSingleWebhook(channels.primaryUrl, input);
+    if (primaryRes.sent) return { active: true, sent: true, channel: "primary" };
+    primaryReason = primaryRes.reason ?? "PRIMARY_WEBHOOK_FAILED";
+    if (channels.backupActive) {
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          service: "wxtz-api",
+          action: "alertExit.primaryFailedFallbackBackup",
+          kind: input.kind,
+          primaryReason,
+        }),
+      );
+    }
+  }
+
+  if (channels.backupActive) {
+    const backupRes = await postSingleWebhook(channels.backupUrl, input);
+    if (backupRes.sent) return { active: true, sent: true, channel: "backup" };
+    const backupReason = backupRes.reason ?? "BACKUP_WEBHOOK_FAILED";
+    return {
+      active: true,
+      sent: false,
+      reason: primaryReason ? `primary: ${primaryReason}; backup: ${backupReason}` : backupReason,
+    };
+  }
+
+  return { active: true, sent: false, reason: primaryReason ?? "WEBHOOK_SEND_FAILED" };
+}
+
+async function resolveDlqIfOpen(db: DbAdapter, dlqId: string, nowUtcMs: number, note: string): Promise<void> {
+  const existing = await db.get<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, dlqId);
+  if (!existing || existing.status !== "queued") return;
+  await resolveDeadLetter(db, { id: dlqId, resolvedBy: "system_cron", note, nowUtcMs });
+}
+
+export interface OperatorAlertResult {
+  active: boolean;
+  sent: boolean;
+  deduped: boolean;
+  channel?: "primary" | "backup";
+  queuedForRetry?: boolean;
+  dlqId?: string;
+  error?: string;
+}
+
+export interface SendOperatorAlertParams {
+  db: DbAdapter;
+  nowUtcMs: number;
+  dedupKey: string;
+  payload: AlertWebhookPayloadInput;
+  /** Optional COLLECTIONS.CONFIG key (e.g. dailyReconcileWebhook_YYYYMMDD) for legacy-compatible outbox persistence. */
+  outboxConfigKey?: string;
+  /** Persist failed delivery into the 24h exponential-backoff outbox. Defaults to true when outboxConfigKey is set. */
+  persistOutbox?: boolean;
+  /** Optional explicit DLQ ID. Defaults to dlq_<outboxConfigKey || sanitized dedupKey>. */
+  dlqId?: string;
+  /** Extra config fields merged when outboxConfigKey is written (e.g. ymd, sentAttempt). */
+  outboxExtra?: Record<string, unknown>;
+  /** Extra metadata attached to DLQ entries on failure. */
+  meta?: Record<string, unknown>;
+}
+
+/**
+ * Single cloud exit for operator webhook alerts.
+ * Guarantees:
+ * 1. Atomic dedup claim inserted before HTTP send (prevents concurrent duplicate pushes).
+ * 2. Optional persistent outbox with 24h exponential backoff.
+ * 3. DLQ entry (`recordDeadLetter`) + surfaced `error` on every delivery failure.
+ * 4. Primary webhook with automatic `WXTZ_ALERT_WEBHOOK_URL_BACKUP` fallback.
+ */
+export async function sendOperatorAlert(params: SendOperatorAlertParams): Promise<OperatorAlertResult> {
+  const { db, nowUtcMs: now, dedupKey, payload, outboxConfigKey, outboxExtra, meta } = params;
+  const shouldPersistOutbox = params.persistOutbox ?? Boolean(outboxConfigKey);
+  const effectiveDlqId = params.dlqId ?? (outboxConfigKey ? `dlq_${outboxConfigKey}` : `dlq_alert_${sanitizeKey(dedupKey)}`);
+
+  let prevConfigDoc: SystemConfigDoc | null = null;
+  if (outboxConfigKey) {
+    prevConfigDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, outboxConfigKey);
+    if (readConfigValue<boolean>(prevConfigDoc, "sent", false) === true) {
+      const prevSentAttempt = readConfigValue<number>(prevConfigDoc, "sentAttempt", 0);
+      const nextAttemptMarker = typeof outboxExtra?.sentAttempt === "number" ? outboxExtra.sentAttempt : undefined;
+      if (nextAttemptMarker === undefined || prevSentAttempt >= nextAttemptMarker) {
+        return { active: true, sent: false, deduped: true };
+      }
+    }
+  }
+
+  const channels = await resolveAlertWebhookChannels(db);
+  if (!channels.hasActiveChannel) {
+    if (outboxConfigKey && shouldPersistOutbox) {
+      const prevAttemptsRaw = readConfigValue<unknown>(prevConfigDoc, "attempts", 0);
+      const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
+      const prevFirstFailedRaw = readConfigValue<unknown>(prevConfigDoc, "firstFailedAt", 0);
+      const prevFirstFailedAt = typeof prevFirstFailedRaw === "number" && Number.isFinite(prevFirstFailedRaw) && prevFirstFailedRaw > 0 ? prevFirstFailedRaw : 0;
+      const nextAttempts = prevAttempts + 1;
+      await mergeSystemConfig(
+        db,
+        outboxConfigKey,
+        {
+          ...(outboxExtra ?? {}),
+          alertOutbox: true,
+          dedupKey,
+          sent: false,
+          pending: true,
+          kind: payload.kind,
+          payload,
+          attempts: nextAttempts,
+          firstFailedAt: prevFirstFailedAt || now,
+          lastAttemptAt: now,
+          nextRetryAt: now + computeAlertBackoffMs(nextAttempts),
+          lastError: "WEBHOOK_NOT_CONFIGURED",
+          dlqId: effectiveDlqId,
+        },
+        now,
+        undefined,
+        "system_cron",
+      );
+      return { active: false, sent: false, deduped: false, queuedForRetry: true };
+    }
+    return { active: false, sent: false, deduped: false };
+  }
+
+  const claimId = alertClaimDocId(dedupKey);
+  const claimIns = await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+    _id: claimId,
+    userId: "usr_admin",
+    channel: "system_alert",
+    scene: ALERT_CLAIM_SCENE,
+    status: "queued",
+    payload: { dedupKey, kind: payload.kind, claimedAt: now },
+    createdAt: now,
+    updatedAt: now,
+  });
+  if (!claimIns.inserted) {
+    return { active: true, sent: false, deduped: true };
+  }
+
+  const prevAttemptsRaw = outboxConfigKey ? readConfigValue<unknown>(prevConfigDoc, "attempts", 0) : 0;
+  const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
+  const prevFirstFailedRaw = outboxConfigKey ? readConfigValue<unknown>(prevConfigDoc, "firstFailedAt", 0) : 0;
+  const prevFirstFailedAt = typeof prevFirstFailedRaw === "number" && Number.isFinite(prevFirstFailedRaw) && prevFirstFailedRaw > 0 ? prevFirstFailedRaw : 0;
+
+  const delivery = await dispatchToChannels(db, payload);
+  if (delivery.sent) {
+    await db.atomicUpdate<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      claimId,
+      () => true,
+      (cur) => ({
+        ...cur,
+        status: "sent",
+        payload: { ...(cur.payload ?? {}), sentAt: now, channel: delivery.channel ?? "primary" },
+        updatedAt: now,
+      }),
+    );
+    if (outboxConfigKey) {
+      await mergeSystemConfig(
+        db,
+        outboxConfigKey,
+        {
+          ...(outboxExtra ?? {}),
+          alertOutbox: true,
+          dedupKey,
+          sent: true,
+          pending: false,
+          sentAt: now,
+          channel: delivery.channel ?? "primary",
+          attempts: prevAttempts + 1,
+          lastAttemptAt: now,
+          nextRetryAt: 0,
+          lastError: null,
+          payload,
+          dlqId: effectiveDlqId,
+        },
+        now,
+        undefined,
+        "system_cron",
+      );
+    }
+    await resolveDlqIfOpen(db, effectiveDlqId, now, `alert webhook delivered via ${delivery.channel ?? "primary"}`);
+    return { active: true, sent: true, deduped: false, channel: delivery.channel };
+  }
+
+  const reason = delivery.reason ?? "WEBHOOK_SEND_FAILED";
+  const nextAttempts = prevAttempts + 1;
+  console.error(
+    JSON.stringify({
+      level: "error",
+      service: "wxtz-api",
+      action: "alertExit.sendFailed",
+      dedupKey,
+      kind: payload.kind,
+      dlqId: effectiveDlqId,
+      reason,
+      attempts: nextAttempts,
+    }),
+  );
+
+  await recordDeadLetter(db, {
+    id: effectiveDlqId,
+    service: "alert_webhook",
+    operation: outboxConfigKey ?? payload.kind,
+    targetId: outboxConfigKey ?? dedupKey,
+    errorMessage: reason,
+    payload: { dedupKey, kind: payload.kind, attempts: nextAttempts, ...(meta ?? {}) },
+    nowUtcMs: now,
+  });
+
+  if (shouldPersistOutbox) {
+    const nextRetryAt = now + computeAlertBackoffMs(nextAttempts);
+    if (outboxConfigKey) {
+      await mergeSystemConfig(
+        db,
+        outboxConfigKey,
+        {
+          ...(outboxExtra ?? {}),
+          alertOutbox: true,
+          dedupKey,
+          sent: false,
+          pending: true,
+          kind: payload.kind,
+          payload,
+          attempts: nextAttempts,
+          firstFailedAt: prevFirstFailedAt || now,
+          lastAttemptAt: now,
+          nextRetryAt,
+          lastError: reason,
+          dlqId: effectiveDlqId,
+        },
+        now,
+        undefined,
+        "system_cron",
+      );
+    } else {
+      const outboxId = alertOutboxDocId(dedupKey);
+      await db.put<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+        _id: outboxId,
+        userId: "usr_admin",
+        channel: "system_alert",
+        scene: ALERT_OUTBOX_SCENE,
+        status: "queued",
+        payload: {
+          dedupKey,
+          kind: payload.kind,
+          payload,
+          attempts: nextAttempts,
+          firstFailedAt: now,
+          lastAttemptAt: now,
+          nextRetryAt,
+          retryClaimedAt: 0,
+          lastError: reason,
+          dlqId: effectiveDlqId,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    await db.atomicUpdate<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      claimId,
+      () => true,
+      (cur) => ({
+        ...cur,
+        status: "queued",
+        payload: { ...(cur.payload ?? {}), lastError: reason, queuedForRetry: true },
+        updatedAt: now,
+      }),
+    );
+    return { active: true, sent: false, deduped: false, queuedForRetry: true, dlqId: effectiveDlqId, error: reason };
+  }
+
+  // Non-outbox incident alert (re-evaluated every 5m tick): release claim so next tick retries cleanly.
+  await db.remove(COLLECTIONS.NOTIFICATIONS, claimId);
+  return { active: true, sent: false, deduped: false, dlqId: effectiveDlqId, error: reason };
+}
+
+function isOutboxConfigDoc(doc: SystemConfigDoc): boolean {
+  if (readConfigValue<boolean>(doc, "sent", false) === true) return false;
+  if (readConfigValue<boolean>(doc, "pending", false) !== true) return false;
+  if (readConfigValue<boolean>(doc, "alertOutbox", false) === true) return true;
+  return LEGACY_OUTBOX_CONFIG_PREFIXES.some((prefix) => doc._id.startsWith(prefix));
+}
+
+export interface DrainAlertOutboxResult {
+  checkedCount: number;
+  retriedCount: number;
+  deliveredCount: number;
+  stillPendingCount: number;
+  expiredCount: number;
+  backoffSkippedCount: number;
+  errors: string[];
+}
+
+export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise<DrainAlertOutboxResult> {
+  let checkedCount = 0;
+  let retriedCount = 0;
+  let deliveredCount = 0;
+  let stillPendingCount = 0;
+  let expiredCount = 0;
+  let backoffSkippedCount = 0;
+  const errors: string[] = [];
+
+  // 1. Config-backed outbox entries (dailyReconcileWebhook_*, dailyDueWebhook_*, cronFailWebhook_*, cronExhaustedWebhook_*, etc.)
+  const configOutboxDocs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, isOutboxConfigDoc);
+  for (const doc of configOutboxDocs) {
+    checkedCount += 1;
+    const dedupKey = doc._id;
+    const storedPayload = parseStoredAlertWebhookPayload(readConfigValue<unknown>(doc, "payload", null));
+    if (!storedPayload) continue;
+
+    const prevAttemptsRaw = readConfigValue<unknown>(doc, "attempts", 0);
+    const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
+    const firstFailedRaw = readConfigValue<unknown>(doc, "firstFailedAt", 0);
+    const firstFailedAt = typeof firstFailedRaw === "number" && Number.isFinite(firstFailedRaw) && firstFailedRaw > 0 ? firstFailedRaw : doc.updatedAt;
+    const lastAttemptRaw = readConfigValue<unknown>(doc, "lastAttemptAt", 0);
+    const lastAttemptAt = typeof lastAttemptRaw === "number" && Number.isFinite(lastAttemptRaw) && lastAttemptRaw > 0 ? lastAttemptRaw : 0;
+    const storedNextRetryRaw = readConfigValue<unknown>(doc, "nextRetryAt", 0);
+    const nextRetryAt =
+      typeof storedNextRetryRaw === "number" && Number.isFinite(storedNextRetryRaw) && storedNextRetryRaw > 0
+        ? storedNextRetryRaw
+        : lastAttemptAt > 0
+          ? lastAttemptAt + computeAlertBackoffMs(Math.max(1, prevAttempts))
+          : 0;
+    const effectiveDlqId = trimmedStr(readConfigValue<unknown>(doc, "dlqId", "")) || `dlq_${dedupKey}`;
+
+    if (firstFailedAt > 0 && nowUtcMs - firstFailedAt > ALERT_OUTBOX_MAX_WINDOW_MS) {
+      await mergeSystemConfig(
+        db,
+        dedupKey,
+        { pending: false, expired: true, expiredAt: nowUtcMs, retryClaimedAt: 0 },
+        nowUtcMs,
+        undefined,
+        "system_cron",
+      );
+      await recordDeadLetter(db, {
+        id: effectiveDlqId,
+        service: "alert_webhook",
+        operation: dedupKey,
+        targetId: dedupKey,
+        errorMessage: trimmedStr(readConfigValue<unknown>(doc, "lastError", "")) || "ALERT_OUTBOX_24H_EXPIRED",
+        payload: { dedupKey, kind: storedPayload.kind, attempts: prevAttempts, expired24h: true },
+        nowUtcMs,
+      });
+      expiredCount += 1;
+      continue;
+    }
+
+    if (nextRetryAt > nowUtcMs) {
+      backoffSkippedCount += 1;
+      stillPendingCount += 1;
+      continue;
+    }
+
+    const claimed = await db.atomicUpdate<SystemConfigDoc>(
+      COLLECTIONS.CONFIG,
+      dedupKey,
+      (cur) => {
+        if (readConfigValue<boolean>(cur, "sent", false) === true) return false;
+        if (readConfigValue<boolean>(cur, "pending", false) !== true) return false;
+        const claimedAtRaw = readConfigValue<unknown>(cur, "retryClaimedAt", 0);
+        const claimedAt = typeof claimedAtRaw === "number" && Number.isFinite(claimedAtRaw) ? claimedAtRaw : 0;
+        return nowUtcMs - claimedAt >= ALERT_OUTBOX_CLAIM_LEASE_MS;
+      },
+      (cur) => {
+        const merged: Record<string, unknown> = { ...extractConfigPayload(cur), retryClaimedAt: nowUtcMs };
+        return { ...merged, _id: dedupKey, value: merged, updatedBy: "system_cron", updatedAt: nowUtcMs };
+      },
+    );
+    if (!claimed.updated || !claimed.doc) continue;
+
+    retriedCount += 1;
+    const whRes = await dispatchToChannels(db, storedPayload);
+    const claimedAttemptsRaw = readConfigValue<unknown>(claimed.doc, "attempts", 0);
+    const claimedAttempts = typeof claimedAttemptsRaw === "number" && Number.isSafeInteger(claimedAttemptsRaw) && claimedAttemptsRaw >= 0 ? claimedAttemptsRaw : 0;
+    const nextAttempts = claimedAttempts + 1;
+
+    if (whRes.sent) {
+      await mergeSystemConfig(
+        db,
+        dedupKey,
+        {
+          sent: true,
+          pending: false,
+          sentAt: nowUtcMs,
+          channel: whRes.channel ?? "primary",
+          attempts: nextAttempts,
+          lastAttemptAt: nowUtcMs,
+          nextRetryAt: 0,
+          retryClaimedAt: 0,
+          lastError: null,
+        },
+        nowUtcMs,
+        undefined,
+        "system_cron",
+      );
+      await resolveDlqIfOpen(db, effectiveDlqId, nowUtcMs, `alert webhook delivered via ${whRes.channel ?? "primary"}`);
+      deliveredCount += 1;
+    } else {
+      const reason = whRes.reason ?? (whRes.active ? "WEBHOOK_SEND_FAILED" : "WEBHOOK_NOT_CONFIGURED");
+      const nextRetry = nowUtcMs + computeAlertBackoffMs(nextAttempts);
+      await mergeSystemConfig(
+        db,
+        dedupKey,
+        {
+          sent: false,
+          pending: true,
+          attempts: nextAttempts,
+          lastAttemptAt: nowUtcMs,
+          nextRetryAt: nextRetry,
+          retryClaimedAt: 0,
+          lastError: reason,
+        },
+        nowUtcMs,
+        undefined,
+        "system_cron",
+      );
+      if (whRes.active) {
+        await recordDeadLetter(db, {
+          id: effectiveDlqId,
+          service: "alert_webhook",
+          operation: dedupKey,
+          targetId: dedupKey,
+          errorMessage: reason,
+          payload: { dedupKey, kind: storedPayload.kind, attempts: nextAttempts },
+          nowUtcMs,
+        });
+        errors.push(`${dedupKey}: ${reason}`);
+      }
+      stillPendingCount += 1;
+    }
+  }
+
+  // 2. Notification-backed outbox entries (watchdog errors, DLQ alerts, analytics/restock alerts, etc.)
+  const notifOutboxDocs = await db.findWhere<NotificationDoc>(
+    COLLECTIONS.NOTIFICATIONS,
+    { channel: "system_alert", scene: ALERT_OUTBOX_SCENE, status: "queued" },
+    undefined,
+    { limit: 100 },
+  );
+  for (const doc of notifOutboxDocs) {
+    checkedCount += 1;
+    const pl = (doc.payload ?? {}) as Record<string, unknown>;
+    const dedupKey = trimmedStr(pl.dedupKey) || doc._id;
+    const storedPayload = parseStoredAlertWebhookPayload(pl.payload);
+    if (!storedPayload) continue;
+
+    const prevAttempts = typeof pl.attempts === "number" && Number.isSafeInteger(pl.attempts) && pl.attempts >= 0 ? pl.attempts : 0;
+    const firstFailedAt = typeof pl.firstFailedAt === "number" && Number.isFinite(pl.firstFailedAt) && pl.firstFailedAt > 0 ? pl.firstFailedAt : doc.createdAt;
+    const lastAttemptAt = typeof pl.lastAttemptAt === "number" && Number.isFinite(pl.lastAttemptAt) && pl.lastAttemptAt > 0 ? pl.lastAttemptAt : 0;
+    const nextRetryAt =
+      typeof pl.nextRetryAt === "number" && Number.isFinite(pl.nextRetryAt) && pl.nextRetryAt > 0
+        ? pl.nextRetryAt
+        : lastAttemptAt > 0
+          ? lastAttemptAt + computeAlertBackoffMs(Math.max(1, prevAttempts))
+          : 0;
+    const effectiveDlqId = trimmedStr(pl.dlqId) || `dlq_alert_${sanitizeKey(dedupKey)}`;
+
+    if (firstFailedAt > 0 && nowUtcMs - firstFailedAt > ALERT_OUTBOX_MAX_WINDOW_MS) {
+      await db.atomicUpdate<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        doc._id,
+        (cur) => cur.status === "queued",
+        (cur) => ({
+          ...cur,
+          status: "sent",
+          payload: { ...(cur.payload ?? {}), expired: true, expiredAt: nowUtcMs, retryClaimedAt: 0 },
+          updatedAt: nowUtcMs,
+        }),
+      );
+      await recordDeadLetter(db, {
+        id: effectiveDlqId,
+        service: "alert_webhook",
+        operation: storedPayload.kind,
+        targetId: dedupKey,
+        errorMessage: trimmedStr(pl.lastError) || "ALERT_OUTBOX_24H_EXPIRED",
+        payload: { dedupKey, kind: storedPayload.kind, attempts: prevAttempts, expired24h: true },
+        nowUtcMs,
+      });
+      expiredCount += 1;
+      continue;
+    }
+
+    if (nextRetryAt > nowUtcMs) {
+      backoffSkippedCount += 1;
+      stillPendingCount += 1;
+      continue;
+    }
+
+    const claimed = await db.atomicUpdate<NotificationDoc>(
+      COLLECTIONS.NOTIFICATIONS,
+      doc._id,
+      (cur) => {
+        if (cur.status !== "queued") return false;
+        const curPl = (cur.payload ?? {}) as Record<string, unknown>;
+        const claimedAt = typeof curPl.retryClaimedAt === "number" && Number.isFinite(curPl.retryClaimedAt) ? curPl.retryClaimedAt : 0;
+        return nowUtcMs - claimedAt >= ALERT_OUTBOX_CLAIM_LEASE_MS;
+      },
+      (cur) => ({
+        ...cur,
+        payload: { ...(cur.payload ?? {}), retryClaimedAt: nowUtcMs },
+        updatedAt: nowUtcMs,
+      }),
+    );
+    if (!claimed.updated || !claimed.doc) continue;
+
+    retriedCount += 1;
+    const whRes = await dispatchToChannels(db, storedPayload);
+    const claimedPl = (claimed.doc.payload ?? {}) as Record<string, unknown>;
+    const claimedAttempts = typeof claimedPl.attempts === "number" && Number.isSafeInteger(claimedPl.attempts) && claimedPl.attempts >= 0 ? claimedPl.attempts : 0;
+    const nextAttempts = claimedAttempts + 1;
+
+    if (whRes.sent) {
+      await db.atomicUpdate<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        doc._id,
+        () => true,
+        (cur) => ({
+          ...cur,
+          status: "sent",
+          payload: { ...(cur.payload ?? {}), sentAt: nowUtcMs, channel: whRes.channel ?? "primary", attempts: nextAttempts, lastAttemptAt: nowUtcMs, nextRetryAt: 0, retryClaimedAt: 0, lastError: null },
+          updatedAt: nowUtcMs,
+        }),
+      );
+      await resolveDlqIfOpen(db, effectiveDlqId, nowUtcMs, `alert webhook delivered via ${whRes.channel ?? "primary"}`);
+      deliveredCount += 1;
+    } else {
+      const reason = whRes.reason ?? (whRes.active ? "WEBHOOK_SEND_FAILED" : "WEBHOOK_NOT_CONFIGURED");
+      const nextRetry = nowUtcMs + computeAlertBackoffMs(nextAttempts);
+      await db.atomicUpdate<NotificationDoc>(
+        COLLECTIONS.NOTIFICATIONS,
+        doc._id,
+        () => true,
+        (cur) => ({
+          ...cur,
+          status: "queued",
+          payload: { ...(cur.payload ?? {}), attempts: nextAttempts, lastAttemptAt: nowUtcMs, nextRetryAt: nextRetry, retryClaimedAt: 0, lastError: reason },
+          updatedAt: nowUtcMs,
+        }),
+      );
+      if (whRes.active) {
+        await recordDeadLetter(db, {
+          id: effectiveDlqId,
+          service: "alert_webhook",
+          operation: storedPayload.kind,
+          targetId: dedupKey,
+          errorMessage: reason,
+          payload: { dedupKey, kind: storedPayload.kind, attempts: nextAttempts },
+          nowUtcMs,
+        });
+        errors.push(`${dedupKey}: ${reason}`);
+      }
+      stillPendingCount += 1;
+    }
+  }
+
+  return { checkedCount, retriedCount, deliveredCount, stillPendingCount, expiredCount, backoffSkippedCount, errors };
+}
