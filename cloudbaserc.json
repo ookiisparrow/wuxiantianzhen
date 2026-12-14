@@ -6,7 +6,7 @@
     {
       "name": "wxtz-api",
       "handler": "index.main",
-      "timeout": 20,
+      "timeout": 120,
       "memorySize": 1024,
       "envVariables": {
         "NODE_ENV": "production",

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isValidWeaverShortCode } from "@wxtz/shared";
+import { REQUIRED_SCF_TIMER_TRIGGERS, TIMER_TRIGGER_TO_ACTION } from "../main.ts";
 import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -323,6 +324,27 @@ test("Architecture guard: every cloud action string called across admin, worksta
     }
   }
   assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Architecture guard: cloudbaserc manifests stay identical and all SCF timer triggers map to REGISTERED_CLOUD_ACTIONS", () => {
+  const registered = new Set<string>(REGISTERED_CLOUD_ACTIONS);
+  for (const [triggerName, action] of Object.entries(TIMER_TRIGGER_TO_ACTION)) {
+    assert.ok(registered.has(action), `TIMER_TRIGGER_TO_ACTION["${triggerName}"] targets unregistered action "${action}"`);
+  }
+  const readManifest = (rel: string) => {
+    const raw = JSON.parse(fs.readFileSync(path.join(ROOT, rel), "utf8")) as Record<string, unknown>;
+    const { $comment: _ignored, ...rest } = raw;
+    return rest;
+  };
+  const rc = readManifest("cloudbaserc.json");
+  const prodRc = readManifest("cloudbaserc.prod.json");
+  assert.deepEqual(rc, prodRc, "cloudbaserc.json drifted from cloudbaserc.prod.json — keep both manifests synchronized");
+  const fn = (prodRc.functions as Array<{ name?: string; triggers?: Array<{ name?: string; type?: string; config?: string }> }>)[0];
+  const triggerNames = (fn?.triggers ?? []).filter((t) => t.type === "timer" && t.config?.trim()).map((t) => t.name ?? "");
+  assert.deepEqual([...triggerNames].sort(), [...REQUIRED_SCF_TIMER_TRIGGERS].sort(), "cloudbaserc.prod.json timer triggers drifted from REQUIRED_SCF_TIMER_TRIGGERS in packages/cloud/src/main.ts");
+  for (const name of triggerNames) {
+    assert.ok(Object.hasOwn(TIMER_TRIGGER_TO_ACTION, name), `cloudbaserc trigger "${name}" missing from TIMER_TRIGGER_TO_ACTION in packages/cloud/src/main.ts`);
+  }
 });
 
 test("Ratchet guard (audit script): --update refuses to raise baseline numbers without --allow-increase", async () => {

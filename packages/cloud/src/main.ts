@@ -5,7 +5,7 @@ import {
   loadWxPayV3LegacyMerchantsFromEnv, normalizePemEnv, parseKuaidi100FormBody, type ExternalPorts, type WxPayWebhookVerifierKey
 } from "./ports/index.ts";
 import { isPlainRecord, pickNonEmptyString } from "./ports/http.ts";
-import { dispatchCloudAction, type ApiResponse, type CloudRequestContext, type WebhookSecretsConfig } from "./runtime/router.ts";
+import { dispatchCloudAction, type ApiResponse, type CloudActionName, type CloudRequestContext, type WebhookSecretsConfig } from "./runtime/router.ts";
 import { WxCloudDbAdapter, type CloudDatabaseLike, type CloudSdkFlavor } from "./runtime/wxCloudAdapter.ts";
 import { CircuitBreaker, defaultShouldCountCircuitFailure } from "./kit/resilience.ts";
 import type { MiniProgramApp } from "./kit/auth.ts";
@@ -32,11 +32,18 @@ export interface CloudBaseSdkLike {
   getTempFileURL?(opts: { fileList: string[] }): Promise<{ fileList?: Array<{ fileID?: string; tempFileURL?: string }> }>;
 }
 const JSON_HEADERS: Record<string, string> = { "Content-Type": "application/json; charset=utf-8" };
-const TIMER_TRIGGER_TO_ACTION: Record<string, string> = {
+export const REQUIRED_SCF_TIMER_TRIGGERS = [
+  "dispatchHourly",
+  "fiveMinWatchdog",
+  "dailySettle0200",
+  "dueAndStockAlertDaily9am",
+  "weeklyGovernanceMonday9am",
+] as const;
+export const TIMER_TRIGGER_TO_ACTION: Readonly<Record<string, CloudActionName>> = Object.freeze({
   dispatchTickEveryMinute: "cron.dispatchTick", dispatchHourly: "cron.dispatchTick",
   fiveMinWatchdog: "cron.fiveMinuteWatchdog", dailySettle0200: "cron.dailySettleAndReconcile",
   dueAndStockAlertDaily9am: "cron.dailyDueAndStockAlert", weeklyGovernanceMonday9am: "cron.weeklyGovernance",
-};
+});
 class VerifiedTimerFailureError extends Error {
   constructor(message: string) {
     super(message);

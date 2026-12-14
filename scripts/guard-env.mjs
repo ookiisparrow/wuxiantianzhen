@@ -60,6 +60,40 @@ for (const entry of SCAN_DIRS) {
   walk(path.join(ROOT, entry));
 }
 
+function normalizeCloudbaseManifest(raw) {
+  const { $comment: _ignored, ...rest } = raw ?? {};
+  return rest;
+}
+
+function findManifestDiffFields(a, b, prefix = "") {
+  if (JSON.stringify(a) === JSON.stringify(b)) return [];
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+    return keys.flatMap((k) => findManifestDiffFields(a[k], b[k], prefix ? `${prefix}.${k}` : k));
+  }
+  if (Array.isArray(a) && Array.isArray(b) && a.length === b.length) {
+    return a.flatMap((item, idx) => findManifestDiffFields(item, b[idx], `${prefix}[${idx}]`));
+  }
+  return [`${prefix || "root"} (${JSON.stringify(a)} !== ${JSON.stringify(b)})`];
+}
+
+{
+  const devRcPath = path.join(ROOT, "cloudbaserc.json");
+  const prodRcPath = path.join(ROOT, "cloudbaserc.prod.json");
+  if (fs.existsSync(devRcPath) && fs.existsSync(prodRcPath)) {
+    const devRc = normalizeCloudbaseManifest(JSON.parse(fs.readFileSync(devRcPath, "utf8")));
+    const prodRc = normalizeCloudbaseManifest(JSON.parse(fs.readFileSync(prodRcPath, "utf8")));
+    const diffs = findManifestDiffFields(devRc, prodRc);
+    if (diffs.length > 0) {
+      hits.push({
+        file: "cloudbaserc.json <-> cloudbaserc.prod.json",
+        label: `CloudBase manifests drifted — keep cloudbaserc.json and cloudbaserc.prod.json identical on wxtz-api config: ${diffs.join("; ")}`,
+        token: diffs[0],
+      });
+    }
+  }
+}
+
 const releaseMode = process.argv.includes("--release");
 const releaseIssues = [];
 
