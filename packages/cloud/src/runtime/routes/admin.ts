@@ -45,10 +45,11 @@ const optStr = (p: Record<string, unknown>, k: string, max = 64) => optionalStri
 const DEVICE_SESSION_PREFIX = "admin_device_session:";
 const DEVICE_SESSION_TTL_MS = 30 * DAY_MS;
 const ADMIN_JWT_TTL_MS = 12 * HOUR_MS;
+const REFRESH_TOKEN_GRACE_MS = 5 * MINUTE_MS;
 const ADMIN_DEVICE_TYPES = ["win11_helper", "chrome_ext"] as const;
 type AdminDeviceType = (typeof ADMIN_DEVICE_TYPES)[number];
 interface AdminDeviceSessionValue {
-  sub: string; tokenHash: string; passcodeFingerprint?: string; deviceLabel: string; deviceType?: AdminDeviceType;
+  sub: string; tokenHash: string; prevTokenHash?: string; prevTokenGraceUntil?: number; passcodeFingerprint?: string; deviceLabel: string; deviceType?: AdminDeviceType;
   tokenPreview?: string; expiresAt: number; revoked: boolean; createdAt: number; lastRefreshedAt: number;
 }
 const SETTINGS_SECTION_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -255,7 +256,9 @@ export const routes: RouteMap = {
     const incomingHash = sha256Hex(refreshToken), key = `${DEVICE_SESSION_PREFIX}${deviceId}`;
     const val = (await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, key))?.value as Partial<AdminDeviceSessionValue> | undefined;
     if (!val || val.revoked || typeof val.tokenHash !== "string" || typeof val.expiresAt !== "number" || val.expiresAt <= now) { recordLoginFailure(ctx, "admin", rateKey, now); throw new AppError(ERROR_CODES.FORBIDDEN, "设备免密续期凭证已过期或已吊销，请重新登录"); }
-    if (!timingSafeHexEqual(incomingHash, val.tokenHash)) { recordLoginFailure(ctx, "admin", rateKey, now); throw new AppError(ERROR_CODES.FORBIDDEN, "设备续期凭证校验失败，请重新登录"); }
+    const matchedCurrent = timingSafeHexEqual(incomingHash, val.tokenHash);
+    const matchedPrev = !matchedCurrent && typeof val.prevTokenHash === "string" && typeof val.prevTokenGraceUntil === "number" && now <= val.prevTokenGraceUntil && timingSafeHexEqual(incomingHash, val.prevTokenHash);
+    if (!matchedCurrent && !matchedPrev) { recordLoginFailure(ctx, "admin", rateKey, now); throw new AppError(ERROR_CODES.FORBIDDEN, "设备续期凭证校验失败，请重新登录"); }
     const expected = resolveExpectedAdminPasscode(ctx);
     let expectedFp: string | undefined;
     if (Boolean(val.passcodeFingerprint) || process.env.NODE_ENV === "production" || ctx.adminPasscode !== undefined || process.env.WXTZ_ADMIN_PASSCODE !== undefined) {
@@ -267,11 +270,19 @@ export const routes: RouteMap = {
     const nextHash = sha256Hex(nextRefreshToken), nextPreview = maskRefreshToken(nextRefreshToken);
     const rotated = await ctx.db.atomicUpdate<SystemConfigDoc>(
       COLLECTIONS.CONFIG, key,
-      (cur) => { const cv = cur.value as Partial<AdminDeviceSessionValue> | undefined; return Boolean(cv && cv.revoked !== true && typeof cv.tokenHash === "string" && timingSafeHexEqual(incomingHash, cv.tokenHash) && typeof cv.expiresAt === "number" && cv.expiresAt > now); },
+      (cur) => {
+        const cv = cur.value as Partial<AdminDeviceSessionValue> | undefined;
+        if (!cv || cv.revoked === true || typeof cv.tokenHash !== "string" || typeof cv.expiresAt !== "number" || cv.expiresAt <= now) return false;
+        return matchedCurrent
+          ? timingSafeHexEqual(incomingHash, cv.tokenHash)
+          : Boolean(typeof cv.prevTokenHash === "string" && typeof cv.prevTokenGraceUntil === "number" && now <= cv.prevTokenGraceUntil && timingSafeHexEqual(incomingHash, cv.prevTokenHash));
+      },
       (cur) => {
         const cv = cur.value as Partial<AdminDeviceSessionValue>;
         const nextVal: AdminDeviceSessionValue = {
           sub: typeof cv.sub === "string" && cv.sub ? cv.sub : "usr_admin_01", tokenHash: nextHash,
+          prevTokenHash: matchedCurrent ? cv.tokenHash : cv.prevTokenHash,
+          prevTokenGraceUntil: matchedCurrent ? now + REFRESH_TOKEN_GRACE_MS : cv.prevTokenGraceUntil,
           ...(expectedFp ? { passcodeFingerprint: expectedFp } : cv.passcodeFingerprint ? { passcodeFingerprint: cv.passcodeFingerprint } : {}),
           deviceLabel: typeof cv.deviceLabel === "string" ? cv.deviceLabel : "win11-workstation",
           deviceType: cv.deviceType === "chrome_ext" ? "chrome_ext" : "win11_helper",

@@ -187,11 +187,12 @@ export interface ShipmentDoc {
 export interface PaymentDoc {
   _id: string; orderId: string; buyerUserId: string; legalEntityId?: string;
   mchId: string; outTradeNo: string; wxTransactionId?: string; amountFen: Fen; wxFeeFen?: Fen;
+  prepayId?: string; prepayPayParams?: Record<string, string>;
   status: "init" | "paid" | "closed"; paidAt?: number; rawNotifyAt?: number;
 }
 export interface RefundDoc {
   _id: string; orderId: string; packageId: string; channel: OrderChannel;
-  trigger: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" | "logistics_loss";
+  trigger: "buyer_pre_dispatch" | "buyer_in_making" | "in_transit_intercept" | "buyer_return_7d" | "quality_defect" | "logistics_loss" | "pilot_deposit";
   autoApproved: boolean; amountFen: Fen; wxRefundId?: string;
   weaverCraftPolicy: "none" | "keep_as_stock" | "keep_paid" | "forfeit_craft_only";
   status: RefundStatus; operatorId?: string; reason: string;

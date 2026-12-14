@@ -111,7 +111,7 @@ test("#13: Legacy deposit exit uses deterministic outRefundNo (no timestamp) acr
   await db.insert(COLLECTIONS.PAYMENTS, mkPayment("DEP_r13", { buyerUserId: weaver._id, mchId: "MCH_PROD", amountFen: WEAVER_DEPOSIT_FEN, status: "paid", paidAt: T0 - DAY_MS }));
   await recordWeaverDeposit(db, weaver._id, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0 - DAY_MS);
   const seen: string[] = []; let failOnce = true;
-  const flakyPort = { async initiateRefund(req: { outRefundNo: string }) { seen.push(req.outRefundNo); if (failOnce) { failOnce = false; throw new Error("Simulated WeChat Pay timeout"); } return { wxRefundId: "WX_REF_DEP_OK" }; } };
+  const flakyPort = { async initiateRefund(req: { outRefundNo: string }) { seen.push(req.outRefundNo); if (failOnce) { failOnce = false; throw new Error("Simulated WeChat Pay timeout"); } return { wxRefundId: "WX_REF_DEP_OK", status: "SUCCESS" as const }; } };
   await assert.rejects(() => requestWeaverExit(db, { weaverId: weaver._id, paymentPort: flakyPort, nowUtcMs: T0 }), /Simulated WeChat Pay timeout/);
   assert.equal((await requestWeaverExit(db, { weaverId: weaver._id, paymentPort: flakyPort, nowUtcMs: T0 + 60_000 })).refundedFen, WEAVER_DEPOSIT_FEN);
   assert.deepEqual(seen, ["REF_DEP_pay_DEP_r13", "REF_DEP_pay_DEP_r13"]);
@@ -172,10 +172,10 @@ test("Interrogate B1/B2/B3/B6: Refund gateway failure -> retryable failed, makin
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b1", { buyerUserId: buyer._id }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b1", { orderIds: ["ord_b1"], buyerUserId: buyer._id, itemsSnapshot: [], status: "waiting_dispatch", attemptCount: 0 }));
   let failOnce = true;
-  const flakyPort = { async initiateRefund() { if (failOnce) { failOnce = false; throw new Error("WX_PAY_502"); } return { wxRefundId: "WX_REF_RETRY_OK" }; } };
+  const flakyPort = { async initiateRefund() { if (failOnce) { failOnce = false; throw new Error("WX_PAY_502"); } return { wxRefundId: "WX_REF_RETRY_OK", status: "SUCCESS" as const }; } };
   await assert.rejects(() => requestMpBuyerRefund(db, { orderId: "ord_b1", buyerUserId: buyer._id, reason: "拍错了", paymentPort: flakyPort, nowUtcMs: T0 + 100 }), /WX_PAY_502/);
   const refs = await db.find<any>(COLLECTIONS.REFUNDS, (r) => r.orderId === "ord_b1");
-  assert.deepEqual([(await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_b1"))?.status, refs.length, refs[0]!.status], ["paid", 1, "failed"]);
+  assert.deepEqual([(await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_b1"))?.status, refs.length, refs[0]!.status], ["paid", 1, "refunding"]);
   const retried = await resolvePendingRefundByAdmin(db, { refundId: refs[0]!._id, adminUserId: "usr_admin", approve: true, paymentPort: flakyPort, nowUtcMs: T0 + 200 });
   assert.deepEqual([retried.status, retried.wxRefundId, (await db.get<OrderDoc>(COLLECTIONS.ORDERS, "ord_b1"))?.status], ["succeeded", "WX_REF_RETRY_OK", "refunded"]);
   await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_b3", { buyerUserId: buyer._id }));
@@ -185,7 +185,7 @@ test("Interrogate B1/B2/B3/B6: Refund gateway failure -> retryable failed, makin
   await db.insert(COLLECTIONS.PAYMENTS, mkPayment("DEP_b6", { buyerUserId: wB6._id, mchId: "MCH_PROD", amountFen: WEAVER_DEPOSIT_FEN, status: "paid", paidAt: T0 - DAY_MS }));
   await recordWeaverDeposit(db, wB6._id, LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, T0 - DAY_MS);
   let refundCalls = 0;
-  const okPort = { async initiateRefund() { refundCalls++; return { wxRefundId: "WX_DEP_B6" }; } };
+  const okPort = { async initiateRefund() { refundCalls++; return { wxRefundId: "WX_DEP_B6", status: "SUCCESS" as const }; } };
   const exitRace = await Promise.allSettled([
     requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 }),
     requestWeaverExit(db, { weaverId: wB6._id, paymentPort: okPort, nowUtcMs: T0 + 400 }),
