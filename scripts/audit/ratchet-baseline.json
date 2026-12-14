@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "defaultMaxFileLines": 1200,
+  "swallowedErrors": {
+    "shared": 1,
+    "cloud": 34,
+    "workstation": 130
+  },
+  "watchedFileLines": {
+    "packages/workstation/src/egoDriver.ts": 3677,
+    "packages/workstation/src/autopilotEngine.ts": 3472,
+    "packages/workstation/src/drivers/egoCdpDriver.ts": 2254,
+    "packages/workstation/src/server.ts": 1955,
+    "packages/cloud/src/runtime/routes/system.ts": 1043,
+    "packages/cloud/src/services/fulfillment.ts": 1300,
+    "packages/cloud/src/services/buyerMall.ts": 1053
+  },
+  "fileLineAllowlist": {},
+  "r6ClassBans": {
+    "orderPackageStatusInLiteralOutsideRegistry": 18,
+    "directPostAlertWebhookOutsideAlertExit": 10
+  }
+}
