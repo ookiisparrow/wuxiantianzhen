@@ -43,6 +43,14 @@ import {
 } from "./ego/riskForensics.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./ego/riskGuard.ts";
 import { errMsg, isRecord, writeFileAtomic0600 } from "./fsUtils.ts";
+import { outcomeFromPostSubmitError } from "./outcome.ts";
+import {
+  DOUDIAN_AUTH_ERR_RE,
+  DOUDIAN_CAPTCHA_ERR_RE,
+  DOUDIAN_LOGIN_URL_RE,
+  DOUDIAN_PICKED_UP_ROW_RE,
+  DOUDIAN_WAYBILL_CANCELLED_ROW_RE,
+} from "./rules/doudianRiskRules.ts";
 
 export {
   buildExportTriggerScriptSnippet,
@@ -56,14 +64,10 @@ export {
 const SKU_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
 const MOBILE_NUMBER_RE = /^1[3-9]\d{9}$/;
 const EPOCH_MS_RE = /^1[6-9]\d{11}$/;
-const TRACKING_VALUE_RE = /^(?:SF|JT|YT|ZT|YD|JD(?:V[A-Z]?|X)?|STO|EMS|DPK)?\d{10,18}$/i;
-const PICKED_UP_ROW_RE = /已揽收|运输中|派送中|派件中|已签收|已发出/;
-const WAYBILL_CANCELLED_ROW_RE = /已取消寄件|取消寄件成功|运单已取消|运单已作废|商家取消/;
+const TRACKING_VALUE_RE = /^(?:SF|JT|YT|ZT|YD|JD[A-Z]{0,2}|STO|EMS|DPK)?\d{10,18}$/i;
 const TRACKING_KEY_RE = /^(?:track_?nos?|tracking_?nos?|waybill_?nos?|waybill_?codes?|logistics_?codes?|logistics_?nos?|mail_?nos?|express_?nos?)$/i;
 const DEFAULT_DOUDIAN_ORIGIN = "https://fxg.jinritemai.com";
 const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{2,5}$/;
-const CAPTCHA_ERR_RE = /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\bbiz_code_400012\b|http_429|http_403/i;
-const AUTH_ERR_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|http_401|登录已失效|登录失效|登录已过期/i;
 const ALL_PARCEL_EXCEPTION_SUBTYPES = [
   "GOT_PRE_TIMEOUT", "GOT_EXCEPTION", "GOT_SERIOUS_EXCEPTION", "DISPATCH_PRE_TRANS_EXCEPTION", "DISPATCH_TRANS_EXCEPTION",
   "DISPATCH_PRE_SERIOUS_EXCEPTION", "DISPATCH_SERIOUS_EXCEPTION", "TRANS_PRE_EXCEPTION", "TRANS_EXCEPTION",
@@ -135,10 +139,10 @@ export function evaluateCancelPickupAfterState(obs: {
   afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number;
 }): { outcome: "cancelled" | "already_picked_up" | "cancel_failed"; detail: string } {
   const rowTxt = String(obs.afterRowText ?? "").trim();
-  if (rowTxt && PICKED_UP_ROW_RE.test(rowTxt)) {
+  if (rowTxt && DOUDIAN_PICKED_UP_ROW_RE.test(rowTxt)) {
     return { outcome: "already_picked_up", detail: "取消时发现快递已被揽收，自动升格在途拦截" };
   }
-  if (obs.pageCancelledText || (rowTxt && WAYBILL_CANCELLED_ROW_RE.test(rowTxt))) {
+  if (obs.pageCancelledText || (rowTxt && DOUDIAN_WAYBILL_CANCELLED_ROW_RE.test(rowTxt))) {
     return { outcome: "cancelled", detail: "已在抖店「已寄件」确认取消预约快递单" };
   }
   if (!rowTxt) {
@@ -1128,7 +1132,7 @@ export function createEgoCliTransport(opts: {
   const finishSnippet = persistent ? `/* persistent */` : opts.keepSpaceOpen ? `await task.finish({ keep: [page.label] });` : `await task.finish({ keep: [] });`;
   const ensureOriginSnippet = (gotoUrl: string, waitMs = 0) => `
 let curHref = await page.evaluate(() => location.href).catch(() => "");
-if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|passport/i.test(curHref)) {
+if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
   await page.goto(${JSON.stringify(gotoUrl)}, { timeout: 35000 });
   ${waitMs > 0 ? `await sleep(${waitMs});` : ""}
 }`;
@@ -1137,7 +1141,7 @@ if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|
     gotoUrl: string,
     recoveryOpts: { forceNavigateOnLogin?: boolean; requireSubstring?: string; postGotoWaitMs?: number } = {},
   ) => `
-const LOGIN_URL_RE = /login|passport|sso\\.|account\\.jinritemai/i;
+const LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
 const _RECOVERY_TARGET_URL = ${JSON.stringify(gotoUrl)};
 const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
 const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
@@ -1413,7 +1417,7 @@ let directCaptured = null;
 if (DIRECT_FETCH_KIND) {
   try {
     let curHref = await page.evaluate(() => location.href).catch(() => "");
-    if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || /\\/login|passport/i.test(curHref)) {
+    if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
       await page.goto(TARGET_URL, { timeout: 35000 });
       await page.evaluate(async () => { const d = Date.now() + 2500; while (document.readyState === "loading" && Date.now() < d) await new Promise((r) => setTimeout(r, 60)); });
       curHref = await page.evaluate(() => location.href).catch(() => TARGET_URL);
@@ -1560,7 +1564,7 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
     while (needMore() && pagesCaptured < MAX_PAGES) {
       const step = await page.evaluate(() => {
         ${DOM_HELPERS_JS}
-        if (/\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) return { clicked: false, authRedirected: true, captchaDetected: false };
+        if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || ""))) return { clicked: false, authRedirected: true, captchaDetected: false };
         if (isVcDomActive()) return { clicked: false, authRedirected: false, captchaDetected: true };
         for (const sel of ["li.ecom-g-pagination-next", "li.aurora-pagination-next", "li.ant-pagination-next", "button.btn-next", "[class*='pagination-next']", "button[aria-label*='下一页']"]) {
           for (const el of document.querySelectorAll(sel)) {
@@ -1578,7 +1582,7 @@ if (currentBatch.some((r) => r.status === 0 || r.status >= 400) && accCount === 
       if (!step.clicked) { stopReason = "next_button_missing"; truncated = true; break; }
       await sleep(250);
       const nextBatch = await drainResponses(4000, 1);
-      const postRisk = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authRedirected: /\\/login|passport|account\\.jinritemai/i.test(String(location.href || "")), captchaDetected: isVcDomActive() }; }).catch(() => ({ authRedirected: false, captchaDetected: false }));
+      const postRisk = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authRedirected: ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || "")), captchaDetected: isVcDomActive() }; }).catch(() => ({ authRedirected: false, captchaDetected: false }));
       if (postRisk.authRedirected || postRisk.captchaDetected) { paginationAuthRedirected ||= postRisk.authRedirected; paginationCaptchaDetected ||= postRisk.captchaDetected; stopReason = "empty_page"; truncated = true; break; }
       if (nextBatch.length === 0 || nextBatch.some((r) => r.status === 0 || r.status >= 400)) { stopReason = "empty_page"; truncated = true; break; }
       pagesCaptured++;
@@ -1657,7 +1661,7 @@ const [tabCnt, afCnt] = await Promise.all([
   safeFetchJson("/api/order/tabcnt?tabcnt_version=v1&tab=stock_up", { credentials: "include" }, 10000),
   safeFetchJson("/shopuser/aftersale/counts?appid=1&_bid=ffa_aftersale&aid=4272&aftersale_platform_source=fxg", { credentials: "include" }, 10000),
 ]);
-const midDom = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authNow: /login|passport|account\\.jinritemai/i.test(String(location.href || "")), vcActive: isVcDomActive() }; }).catch(() => ({ authNow: false, vcActive: false }));
+const midDom = await page.evaluate(() => { ${DOM_HELPERS_JS} return { authNow: ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || "")), vcActive: isVcDomActive() }; }).catch(() => ({ authNow: false, vcActive: false }));
 const b1Auth = Boolean(tabCnt?.authRedirected || afCnt?.authRedirected || midDom.authNow), b1Cap = Boolean(tabCnt?.captchaDetected || afCnt?.captchaDetected || midDom.vcActive);
 if (b1Auth || b1Cap) return { ok: false, checkedAt: Date.now(), authRedirected: b1Auth, captchaDetected: b1Cap, durationMs: Date.now() - startedAt };
 await sleep(120);
@@ -1844,7 +1848,7 @@ return { pageUrl, finalUrl: curHref || pageUrl, authRedirected: false, captchaDe
       const raw = await runEgoPage<{ error?: string }>({
         timeoutMs: 95_000, ratePath: "/stock/manage/edit", forensicsSource: "executeDirectStockUpdate",
         captchaExpr: "Boolean(_out?.error && /CAPTCHA|安全验证/.test(String(_out.error)))",
-        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && /CAPTCHA|安全验证/.test(r.error)), authRedirected: Boolean(r.error && /AUTH_EXPIRED|登录已失效|登录失效/.test(r.error)) }),
+        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
 ${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
 ${buildNodePacedFetchSnippet()}
@@ -1901,7 +1905,7 @@ return {};`,
         buildBody: () => `
 const curHref = await page.evaluate(() => location.href).catch(() => "");
 const out = { installed: false, wsReadyState: null, events: [] };
-return curHref && curHref.startsWith("https://fxg.jinritemai.com/") && !/\\/login|passport/i.test(curHref)
+return curHref && curHref.startsWith("https://fxg.jinritemai.com/") && !${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)
   ? await page.evaluate(() => ${buildFrontierInstallAndDrainSnippet()}).catch(() => out) : out;`,
       });
     },
@@ -1946,7 +1950,7 @@ return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind,
       return runEgoPage<CloneListingExecutionResult>({
         timeoutMs: 110_000, ratePath: "/product/tproduct/create", forensicsSource: "executeCloneListing",
         captchaExpr: "Boolean(_out?.error && /CAPTCHA|安全验证/.test(String(_out.error)))",
-        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && /CAPTCHA|安全验证/.test(r.error)), authRedirected: Boolean(r.error && /AUTH_EXPIRED|登录已失效|登录失效/.test(r.error)) }),
+        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
 const SPEC = ${JSON.stringify(spec)}, LOC = ${JSON.stringify(locators)}, SHOT_PATH = ${JSON.stringify(screenshotPath ?? "")}, VERIFY_ONLY = ${JSON.stringify(verifySelectorOnly ?? null)};
 await page.goto(${JSON.stringify(cloneUrl)}, { timeout: 45000 });
@@ -2079,8 +2083,8 @@ return {
         timeoutMs: 75_000, ratePath: "/stock/manage/edit", forensicsSource: "executeStockDrawerUpdate",
         captchaExpr: "Boolean(_out?.error && /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\\bbiz_code_400012\\b|http_429|http_403/i.test(String(_out.error)))",
         riskFlags: (r) => ({
-          captchaDetected: Boolean(r.error && CAPTCHA_ERR_RE.test(r.error)),
-          authRedirected: Boolean(r.error && AUTH_ERR_RE.test(r.error)),
+          captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)),
+          authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)),
         }),
         buildBody: () => `
 const SKU = ${JSON.stringify(skuCode)}, PROD_ID = ${JSON.stringify(productId ?? "")}, TARGET = ${Math.max(0, Math.floor(targetStock))}, LOC = ${JSON.stringify(locators)};
@@ -2209,7 +2213,7 @@ return {
           buildBody: () => `
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, inp = INPUT;
 let curHref = await page.evaluate(() => location.href).catch(() => "");
-if (!curHref || !curHref.includes("/logistics/online-post") || /\\/login|passport/i.test(curHref)) {
+if (!curHref || !curHref.includes("/logistics/online-post") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
   await page.goto(LOC.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", { timeout: 35000 }); await sleep(600);
 }
 ${buildNodePacedFetchSnippet()}
@@ -2357,56 +2361,67 @@ if (matchedAddrRecord && snap1.matchedOrders.length > 0 && snap1.rowRefundedOrde
   for (const ord of snap1.matchedOrders) {
     const sid = String(ord.shop_order_id || "").trim();
     if (!sid || seen.has(sid)) continue;
-    seen.add(sid); matchedShopOrderIds.push(sid);
+    seen.add(sid);
     const items = (Array.isArray(ord.product_item) ? ord.product_item : []).filter((p) => !isClosedChildSkuItem(p));
-    sendList.push({ orderId: sid, productItem: items.length ? items.map((p) => ({ skuOrderId: String(p?.item_order_id || p?.sku_order_id || sid) })) : [{ skuOrderId: sid }], companyCode: "", logisticsCode: "" });
+    const rawSkuIds = items.map((p) => String(p?.item_order_id || p?.sku_order_id || p?.sub_order_id || "").trim());
+    const validSkuIds = items.length > 0
+      && rawSkuIds.every((cid) => Boolean(cid))
+      && (items.length === 1 || (rawSkuIds.every((cid) => cid !== sid) && new Set(rawSkuIds).size === rawSkuIds.length));
+    if (!validSkuIds) {
+      blockingAlerts.push("父单 " + sid + " 缺少真实子订单号（item_order_id / sku_order_id），已拦截发货预检（Fail-Closed）");
+      continue;
+    }
+    matchedShopOrderIds.push(sid);
+    sendList.push({ orderId: sid, productItem: rawSkuIds.map((skuOrderId) => ({ skuOrderId })), companyCode: "", logisticsCode: "" });
     shopOrderList.push({ package_weight: 1000, insure_amount: 0, combine_id: "", order_base: [{ shop_order_id: sid, is_cancel_combine: false }] });
   }
-  const [scRes, qRes] = await Promise.all([
-    safeFetchJson("/api/order/sendcheck?_bid=ffa_order&aid=4272", { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ checkType: 17, scene: "online_express", delivery_source_page: "online_post", orderIds: matchedShopOrderIds, sendList }) }),
-    fetchQuote(),
-  ]);
-  if (scRes.captchaDetected || scRes.authRedirected || qRes.captchaDetected || qRes.authRedirected) {
-    const authHit = Boolean(scRes.authRedirected || qRes.authRedirected);
-    return buildRiskAbort(authHit, authHit ? "运费试算或发货校验期间抖店登录已失效" : "运费试算或发货校验触发抖店安全验证", "⛔ 运费试算/发货校验触发风控/登录门禁");
-  }
-  const scErr = getBizErr(scRes, "发货预检 sendcheck");
-  if (scErr) blockingAlerts.push(scErr);
-  else {
-    const sc = scRes.body?.data || {}, dc = Array.isArray(sc.doubleCheckDetail) ? sc.doubleCheckDetail : [];
-    if (dc.length || sc.dis_continue_btn) blockingAlerts.push(dc.map((x) => [x?.title, x?.subTitle].filter(Boolean).join("：")).filter(Boolean).join("；") || "sendcheck 返回发货拦截提示");
-    if (Array.isArray(sc.needSerialNoShopOrders) && sc.needSerialNoShopOrders.length) blockingAlerts.push("存在需录入序列号的订单：" + sc.needSerialNoShopOrders.join(","));
-  }
-  const qErr = getBizErr(qRes, "运费试算 get_online_send_express_info");
-  if (qErr) blockingAlerts.push(qErr);
-  const qData = !qErr && qRes.body?.data ? qRes.body.data : {};
-  if (qData.send_address_uncovered) blockingAlerts.push(String(qData.send_address_uncovered?.hint || "发件地址不在在线寄件揽收覆盖范围"));
-  if (Array.isArray(qData.fail_order_ids) && qData.fail_order_ids.length) blockingAlerts.push("以下订单运费计价失败：" + qData.fail_order_ids.join(","));
-  const expressList = Array.isArray(qData.express_info) ? qData.express_info : [];
-  unavailableCarriers = [...new Set(expressList.filter((c) => c && (c.cant_send || !(Number(c.total_cost ?? c.total_logistics_cost ?? 0) > 0))).map((c) => normCarrier(c.logistics_company_code || c.logistics_company_name, true)).filter(Boolean))];
-  const eligible = expressList.filter((c) => c && !c.cant_send).map((c) => ({
-    code: normCarrier(c.logistics_company_code || c.logistics_company_name, true), rawCode: String(c.logistics_company_code || "").trim(),
-    name: String(c.logistics_company_name || c.logistics_company_code || "").trim(), priceFen: Number(c.total_cost ?? c.total_logistics_cost ?? 0), priceInfos: c.price_infos,
-  })).filter((c) => Number.isFinite(c.priceFen) && c.priceFen > 0);
-  const chosen = pickBestCarrier(eligible, inp, true);
-  if (chosen) {
-    selectedCarrierCode = chosen.rawCode || chosen.code; selectedCarrierText = chosen.name || selectedCarrierCode;
-    estimatedFreightFen = Math.round(chosen.priceFen); perPackageFreightFen = parsePerPkg(chosen.priceInfos);
-    steps.push("直连报价命中合规物流商「" + selectedCarrierText + "」，总报价 ¥" + (estimatedFreightFen / 100).toFixed(2));
-    const matchRes = await safeFetchJson("/api/order/is_tracking_no_and_logistics_company_match?shop_order_ids=" + encodeURIComponent(matchedShopOrderIds.join(",")) + "&logistics_company=" + encodeURIComponent(selectedCarrierCode) + "&appid=1&_bid=ffa_order&aid=4272", { credentials: "include" });
-    if (matchRes.captchaDetected || matchRes.authRedirected) {
-      const authHit = Boolean(matchRes.authRedirected);
-      return buildRiskAbort(authHit, authHit ? "快递承诺匹配校验期间抖店登录已失效" : "快递承诺匹配校验触发抖店安全验证", "⛔ 快递承诺匹配校验触发风控/登录门禁");
+  if (blockingAlerts.length === 0 && sendList.length > 0) {
+    const [scRes, qRes] = await Promise.all([
+      safeFetchJson("/api/order/sendcheck?_bid=ffa_order&aid=4272", { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ checkType: 17, scene: "online_express", delivery_source_page: "online_post", orderIds: matchedShopOrderIds, sendList }) }),
+      fetchQuote(),
+    ]);
+    if (scRes.captchaDetected || scRes.authRedirected || qRes.captchaDetected || qRes.authRedirected) {
+      const authHit = Boolean(scRes.authRedirected || qRes.authRedirected);
+      return buildRiskAbort(authHit, authHit ? "运费试算或发货校验期间抖店登录已失效" : "运费试算或发货校验触发抖店安全验证", "⛔ 运费试算/发货校验触发风控/登录门禁");
     }
-    const matchErr = getBizErr(matchRes, "快递承诺匹配 is_tracking_no_and_logistics_company_match");
-    if (matchErr) blockingAlerts.push(matchErr);
+    const scErr = getBizErr(scRes, "发货预检 sendcheck");
+    if (scErr) blockingAlerts.push(scErr);
     else {
-      const notices = Array.isArray(matchRes.body?.data?.notice_message_list) ? matchRes.body.data.notice_message_list : [];
-      if (notices.length) blockingAlerts.push("快递服务承诺不匹配：" + notices.join("；"));
+      const sc = scRes.body?.data || {}, dc = Array.isArray(sc.doubleCheckDetail) ? sc.doubleCheckDetail : [];
+      if (dc.length || sc.dis_continue_btn) blockingAlerts.push(dc.map((x) => [x?.title, x?.subTitle].filter(Boolean).join("：")).filter(Boolean).join("；") || "sendcheck 返回发货拦截提示");
+      if (Array.isArray(sc.needSerialNoShopOrders) && sc.needSerialNoShopOrders.length) blockingAlerts.push("存在需录入序列号的订单：" + sc.needSerialNoShopOrders.join(","));
     }
-  } else {
-    const remarks = expressList.filter((c) => c?.express_remark).map((c) => (c.logistics_company_name || c.logistics_company_code) + ":" + c.express_remark).slice(0, 3);
-    blockingAlerts.push(remarks.length ? "无可用合规快递（" + remarks.join("；") + "）" : "未获取到可用合规快递报价");
+    const qErr = getBizErr(qRes, "运费试算 get_online_send_express_info");
+    if (qErr) blockingAlerts.push(qErr);
+    const qData = !qErr && qRes.body?.data ? qRes.body.data : {};
+    if (qData.send_address_uncovered) blockingAlerts.push(String(qData.send_address_uncovered?.hint || "发件地址不在在线寄件揽收覆盖范围"));
+    if (Array.isArray(qData.fail_order_ids) && qData.fail_order_ids.length) blockingAlerts.push("以下订单运费计价失败：" + qData.fail_order_ids.join(","));
+    const expressList = Array.isArray(qData.express_info) ? qData.express_info : [];
+    unavailableCarriers = [...new Set(expressList.filter((c) => c && (c.cant_send || !(Number(c.total_cost ?? c.total_logistics_cost ?? 0) > 0))).map((c) => normCarrier(c.logistics_company_code || c.logistics_company_name, true)).filter(Boolean))];
+    const eligible = expressList.filter((c) => c && !c.cant_send).map((c) => ({
+      code: normCarrier(c.logistics_company_code || c.logistics_company_name, true), rawCode: String(c.logistics_company_code || "").trim(),
+      name: String(c.logistics_company_name || c.logistics_company_code || "").trim(), priceFen: Number(c.total_cost ?? c.total_logistics_cost ?? 0), priceInfos: c.price_infos,
+    })).filter((c) => Number.isFinite(c.priceFen) && c.priceFen > 0);
+    const chosen = pickBestCarrier(eligible, inp, true);
+    if (chosen) {
+      selectedCarrierCode = chosen.rawCode || chosen.code; selectedCarrierText = chosen.name || selectedCarrierCode;
+      estimatedFreightFen = Math.round(chosen.priceFen); perPackageFreightFen = parsePerPkg(chosen.priceInfos);
+      steps.push("直连报价命中合规物流商「" + selectedCarrierText + "」，总报价 ¥" + (estimatedFreightFen / 100).toFixed(2));
+      const matchRes = await safeFetchJson("/api/order/is_tracking_no_and_logistics_company_match?shop_order_ids=" + encodeURIComponent(matchedShopOrderIds.join(",")) + "&logistics_company=" + encodeURIComponent(selectedCarrierCode) + "&appid=1&_bid=ffa_order&aid=4272", { credentials: "include" });
+      if (matchRes.captchaDetected || matchRes.authRedirected) {
+        const authHit = Boolean(matchRes.authRedirected);
+        return buildRiskAbort(authHit, authHit ? "快递承诺匹配校验期间抖店登录已失效" : "快递承诺匹配校验触发抖店安全验证", "⛔ 快递承诺匹配校验触发风控/登录门禁");
+      }
+      const matchErr = getBizErr(matchRes, "快递承诺匹配 is_tracking_no_and_logistics_company_match");
+      if (matchErr) blockingAlerts.push(matchErr);
+      else {
+        const notices = Array.isArray(matchRes.body?.data?.notice_message_list) ? matchRes.body.data.notice_message_list : [];
+        if (notices.length) blockingAlerts.push("快递服务承诺不匹配：" + notices.join("；"));
+      }
+    } else {
+      const remarks = expressList.filter((c) => c?.express_remark).map((c) => (c.logistics_company_name || c.logistics_company_code) + ":" + c.express_remark).slice(0, 3);
+      blockingAlerts.push(remarks.length ? "无可用合规快递（" + remarks.join("；") + "）" : "未获取到可用合规快递报价");
+    }
   }
 }
 const firstSnapshot = {
@@ -2545,18 +2560,20 @@ return {
           };
         }
 
-        const rpcPhase3Raw = await runEgoPage<{ bookRes: RawFetchResult; verifyRes?: RawFetchResult }>({
-          timeoutMs: 95_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:rpcPhase3",
-          captchaExpr: "Boolean(_out?.bookRes?.captchaDetected || _out?.verifyRes?.captchaDetected)",
-          riskFlags: (r) => ({
-            captchaDetected: Boolean(r.bookRes?.captchaDetected || r.verifyRes?.captchaDetected || (r.bookRes?.reason && CAPTCHA_ERR_RE.test(r.bookRes.reason))),
-            authRedirected: Boolean(r.bookRes?.authRedirected || r.verifyRes?.authRedirected || (r.bookRes?.reason && AUTH_ERR_RE.test(r.bookRes.reason))),
-          }),
-          buildBody: () => `
+        let rpcPhase3Raw: { bookRes: RawFetchResult; verifyRes?: RawFetchResult };
+        try {
+          rpcPhase3Raw = await runEgoPage<{ bookRes: RawFetchResult; verifyRes?: RawFetchResult }>({
+            timeoutMs: 95_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:rpcPhase3",
+            captchaExpr: "Boolean(_out?.bookRes?.captchaDetected || _out?.verifyRes?.captchaDetected)",
+            riskFlags: (r) => ({
+              captchaDetected: Boolean(r.bookRes?.captchaDetected || r.verifyRes?.captchaDetected || (r.bookRes?.reason && DOUDIAN_CAPTCHA_ERR_RE.test(r.bookRes.reason))),
+              authRedirected: Boolean(r.bookRes?.authRedirected || r.verifyRes?.authRedirected || (r.bookRes?.reason && DOUDIAN_AUTH_ERR_RE.test(r.bookRes.reason))),
+            }),
+            buildBody: () => `
 const booking = ${JSON.stringify(rpcPhase1.bookingPayload)};
 ${ensureOriginSnippet(locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", 600)}
 const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await page.evaluate(() => location.href).catch(() => ""));
-if (/login|passport|account\\.jinritemai/i.test(_p3Url)) {
+if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(_p3Url)) {
   return { bookRes: { ok: false, authRedirected: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
 }
 ${buildNodePacedFetchSnippet()}
@@ -2589,7 +2606,29 @@ if (verifyRes?.ok && verifyRes.body && typeof verifyRes.body === "object") {
   verifyRes = { ...verifyRes, body: { ...verifyRes.body, data: verifyRows, ...(vTotal > 0 ? { total: vTotal } : {}) } };
 }
 return { bookRes, verifyRes };`,
-        });
+          });
+        } catch (err) {
+          const msg = errMsg(err);
+          if (
+            DOUDIAN_AUTH_ERR_RE.test(msg)
+            || DOUDIAN_CAPTCHA_ERR_RE.test(msg)
+            || /LIVE_DOUDIAN_WRITE_BLOCKED/.test(msg)
+          ) {
+            throw err;
+          }
+          const outcome = outcomeFromPostSubmitError(err);
+          await finishNonPersistentSpace();
+          return {
+            ok: false,
+            firstSnapshot: rpcPhase1.firstSnapshot,
+            secondSnapshot: rpcPhase1.secondSnapshot,
+            submitted: false,
+            ambiguous: true,
+            capturedTrackingNos: [],
+            steps: [...rpcSteps, `⚠️ Phase 3 下单结果未确认（${outcome.reason}），已按不确定态 Fail-Closed 暂停防重发`],
+            error: `Phase 3 下单结果未确认（${outcome.reason}）`,
+          };
+        }
         const parsed = processRpcBookingResult(
           input.targetOrderIds,
           rpcPhase1.bookingPayload.shopOrderToTargetIds,
@@ -3121,20 +3160,28 @@ return {
         }
       }
 
-      const phase3 = await runEgoPage<{
+      let phase3: {
         ok: boolean; submitted: boolean; ambiguous?: boolean; awaitingHumanConfirm?: boolean; resetDone?: boolean;
         authRedirected?: boolean; captchaDetected?: boolean;
         cdpJsonBodies?: unknown[]; scrapedTrackingNos?: string[];
         scrapedWaybillRows?: Array<{ orderIds: string[]; trackingNos: string[]; carrierCode?: string }>;
         steps: string[]; error?: string;
-      }>({
-        timeoutMs: 75_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:domPhase3",
-        captchaExpr: "Boolean(_out?.captchaDetected || (_out?.error && /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\\bbiz_code_400012\\b|http_429|http_403/i.test(String(_out.error))))",
-        riskFlags: (r) => ({
-          captchaDetected: Boolean(r.captchaDetected || (r.error && CAPTCHA_ERR_RE.test(r.error))),
-          authRedirected: Boolean(r.authRedirected || (r.error && AUTH_ERR_RE.test(r.error))),
-        }),
-        buildBody: () => `
+      };
+      try {
+        phase3 = await runEgoPage<{
+          ok: boolean; submitted: boolean; ambiguous?: boolean; awaitingHumanConfirm?: boolean; resetDone?: boolean;
+          authRedirected?: boolean; captchaDetected?: boolean;
+          cdpJsonBodies?: unknown[]; scrapedTrackingNos?: string[];
+          scrapedWaybillRows?: Array<{ orderIds: string[]; trackingNos: string[]; carrierCode?: string }>;
+          steps: string[]; error?: string;
+        }>({
+          timeoutMs: 75_000, ratePath: onlinePostRatePath, forensicsSource: "executeOnlinePostGroup:domPhase3",
+          captchaExpr: "Boolean(_out?.captchaDetected || (_out?.error && /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\\bbiz_code_400012\\b|http_429|http_403/i.test(String(_out.error))))",
+          riskFlags: (r) => ({
+            captchaDetected: Boolean(r.captchaDetected || (r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error))),
+            authRedirected: Boolean(r.authRedirected || (r.error && DOUDIAN_AUTH_ERR_RE.test(r.error))),
+          }),
+          buildBody: () => `
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, localSteps = [], cdpJsonBodies = [], scrapedTrackingNos = [], scrapedWaybillRows = [];
 const TARGET_IDS = (INPUT.targetOrderIds || []).map((s) => String(s).trim()).filter(Boolean);
 const PARENT_MAP = INPUT.parentOrderIdByTarget && typeof INPUT.parentOrderIdByTarget === "object" ? INPUT.parentOrderIdByTarget : {};
@@ -3204,7 +3251,7 @@ if (INPUT.dryRunReset) {
       for (const rid of [...pendingBodyReqIds.keys()]) await tryReadBody(rid);
       const probe = await page.evaluate(({ loc, targetIds, parentMap }) => {
         ${DOM_HELPERS_JS}
-        if (/\\/login|passport|account\\.jinritemai/i.test(String(location.href || ""))) {
+        if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || ""))) {
           return { state: "auth", reason: "AUTH_EXPIRED: 下单等待期间页面跳转至登录页" };
         }
         if (isVcDomActive()) {
@@ -3287,7 +3334,7 @@ if (INPUT.dryRunReset) {
           if (!t || cancelledRe.test(t) || !matchTokens.some((tok) => t.includes(tok) || rk === tok)) continue;
           const rowIds = [...new Set([...(/^\\d{18,22}$/.test(rk) ? [rk] : []), ...extractIds(t)])];
           const rowTracks = [];
-          for (const m of t.matchAll(/\\b((?:SF|JT|YT|ZT|YD|JD(?:V[A-Z]?|X)?|STO|EMS|DPK)?\\d{10,18})\\b/gi)) {
+          for (const m of t.matchAll(/\\b((?:SF|JT|YT|ZT|YD|JD[A-Z]{0,2}|STO|EMS|DPK)?\\d{10,18})\\b/gi)) {
             if (!/^1[3-9]\\d{9}$/.test(m[1]) && !/^1[6-9]\\d{11}$/.test(m[1]) && !targetTokenSet.has(m[1])) {
               foundTracks.push(m[1]);
               rowTracks.push(m[1]);
@@ -3314,7 +3361,31 @@ return {
   ...(awaitingHumanConfirm ? { awaitingHumanConfirm: true } : {}), cdpJsonBodies, scrapedTrackingNos, scrapedWaybillRows, steps: localSteps,
   ...(submitError ? { error: submitError } : {}),
 };`,
-      });
+        });
+      } catch (err) {
+        const msg = errMsg(err);
+        if (
+          input.mode !== "full_auto"
+          || Boolean(input.dryRunReset)
+          || DOUDIAN_AUTH_ERR_RE.test(msg)
+          || DOUDIAN_CAPTCHA_ERR_RE.test(msg)
+          || /LIVE_DOUDIAN_WRITE_BLOCKED/.test(msg)
+        ) {
+          throw err;
+        }
+        const outcome = outcomeFromPostSubmitError(err);
+        await finishNonPersistentSpace();
+        return {
+          ok: false,
+          firstSnapshot: phase1.firstSnapshot,
+          secondSnapshot: phase1.secondSnapshot,
+          submitted: false,
+          ambiguous: true,
+          capturedTrackingNos: [],
+          steps: [...steps, `⚠️ Phase 3 下单结果未确认（${outcome.reason}），已按不确定态 Fail-Closed 暂停防重发`],
+          error: `Phase 3 下单结果未确认（${outcome.reason}）`,
+        };
+      }
       const domWaybills = extractDomWaybillsFromCdpAndRows({
         targetOrderIds: input.targetOrderIds,
         ...(input.parentOrderIdByTarget ? { parentOrderIdByTarget: input.parentOrderIdByTarget } : {}),
@@ -3351,7 +3422,7 @@ return {
       return runEgoPage<AddressPrefillExecutionResult>({
         timeoutMs: 75_000, ratePath: locators.pageUrl || "/ffa/morder/logistics/address", forensicsSource: "executeAddressModalPrefill",
         captchaExpr: "Boolean(_out?.error && /CAPTCHA|安全验证/.test(String(_out.error)))",
-        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && /CAPTCHA|安全验证/.test(r.error)), authRedirected: Boolean(r.error && /AUTH_EXPIRED|登录已失效|登录失效/.test(r.error)) }),
+        riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         customFinishSnippet: `if (globalThis.__wxtzSessions) delete globalThis.__wxtzSessions[SPACE_NAME]; await task.finish({ keep: ${input.dryRunCloseModal ? "[]" : "[page.label]"} });`,
         buildBody: () => `
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)};
@@ -3431,7 +3502,7 @@ const probe = await page.evaluate(({ loc }) => {
   else if (visibleRowCount > 0) missingSelectors.push("openDrawerButton");
   return { authRedirected, captchaDetected, foundSelectors, missingSelectors, visibleRowCount };
 }, { loc: LOC });
-const authRedirected = Boolean(probe.authRedirected || /login|passport|sso\\.|account\\.jinritemai/i.test(finalUrl));
+const authRedirected = Boolean(probe.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(finalUrl));
 return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors.length === 0, finalUrl, authRedirected, captchaDetected: probe.captchaDetected, foundSelectors: probe.foundSelectors, missingSelectors: probe.missingSelectors, visibleRowCount: probe.visibleRowCount };`,
       });
     },
@@ -3445,11 +3516,11 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
       >({
         timeoutMs: 85_000, ratePath: "/api/order/cancel_online_send_track_nos", forensicsSource: "cancelOnlinePostPickup",
         captchaExpr: "Boolean(_out?.detail && /安全验证|CAPTCHA/i.test(String(_out.detail)))",
-        riskFlags: (r) => ({ captchaDetected: Boolean(r.detail && /安全验证|CAPTCHA/i.test(r.detail)), authRedirected: Boolean(r.detail && /登录已失效|登录失效|AUTH_EXPIRED/i.test(r.detail)) }),
+        riskFlags: (r) => ({ captchaDetected: Boolean(r.detail && DOUDIAN_CAPTCHA_ERR_RE.test(r.detail)), authRedirected: Boolean(r.detail && DOUDIAN_AUTH_ERR_RE.test(r.detail)) }),
         buildBody: () => `
 const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(externalOrderId.trim().replace(/_\d+$/, ""))}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
 ${ensureOriginSnippet(pageUrl, 2200)}
-if (/login|passport|account\\.jinritemai/i.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
+if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
 ${buildNodePacedFetchSnippet()}
 const rpcCancel = await (async ({ oid, track }) => {
   const PICKED_UP = new Set(["collected", "on_the_way", "delivering", "wait_pick", "signed", "returned"]);
@@ -3535,7 +3606,7 @@ const domRisk = await page.evaluate(() => {
   const risk = checkPageRiskDom();
   return { ...risk, vcActive: isVcDomActive() };
 }).catch(() => ({ finalUrl: "", authRedirected: false, captchaDetected: false, vcActive: false }));
-if (domRisk.authRedirected || /login|passport|account\\.jinritemai/i.test(String(domRisk.finalUrl || ""))) {
+if (domRisk.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(domRisk.finalUrl || ""))) {
   return { outcome: "cancel_failed", ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}), detail: "AUTH_EXPIRED: 取消寄件页面已跳转登录页，抖店登录已失效" };
 }
 if (domRisk.captchaDetected || domRisk.vcActive) {
@@ -3553,7 +3624,7 @@ const res = await page.evaluate(async ({ loc, oid, track }) => {
     if (qBtn) { qBtn.click(); await sleepIn(1100); }
   }
   const postRisk = checkPageRiskDom();
-  if (postRisk.authRedirected || /login|passport|sso\\.|account\\.jinritemai/i.test(String(location.href || ""))) {
+  if (postRisk.authRedirected || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(location.href || ""))) {
     return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 取消寄件查询期间抖店登录已失效" };
   }
   if (postRisk.captchaDetected || isVcDomActive()) {

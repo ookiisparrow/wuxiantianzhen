@@ -1675,7 +1675,9 @@ const CLICK_BY_ATTR = {
   "data-ws-wal-resolve": (weaverId, btn) => {
     const excId = btn.getAttribute("data-ws-exc-id") || "";
     if (!weaverId) return handleActionError(new Error("没找到这位织女的记录，请刷新后重试"), "解除发件锁定");
-    const ex = (STATE.wsSnapshot?.exceptions || []).find((e) => e.id === excId || (e.kind === "dispatch_wal_stuck" && e.weaverId === weaverId));
+    const exceptions = STATE.wsSnapshot?.exceptions || [];
+    const ex = (excId ? exceptions.find((e) => e.id === excId) : undefined)
+      || exceptions.find((e) => e.kind === "dispatch_wal_stuck" && e.weaverId === weaverId);
     const details = [
       { k: "织女编号", v: ex?.weaverNo || weaverId },
       ...(Array.isArray(ex?.orderIds) && ex.orderIds.length ? [{ k: "涉及单号", v: ex.orderIds.join("、") }] : []),
@@ -1687,7 +1689,15 @@ const CLICK_BY_ATTR = {
       okLabel: "确认未发出，解除锁定",
       danger: true,
       onConfirm: () => runAction(async () => {
-        const res = await callWsSnap("/api/workstation/dispatch-wal/resolve", { weaverId });
+        const payload = {
+          weaverId,
+          ...(ex?.checkpointKey ? { checkpointKey: ex.checkpointKey } : {}),
+          ...(Array.isArray(ex?.orderIds) && ex.orderIds.length ? { orderIds: ex.orderIds } : {}),
+        };
+        if (weaverId !== "wal_corrupt" && !payload.checkpointKey && !payload.orderIds) {
+          throw new Error("该锁定记录缺少检查点单号信息，请先刷新工作站状态后再试");
+        }
+        const res = await callWsSnap("/api/workstation/dispatch-wal/resolve", payload);
         const stillHas = excId && Array.isArray(STATE.wsSnapshot?.exceptions) && STATE.wsSnapshot.exceptions.some((e) => e.id === excId);
         if (excId && (!res?.snapshot || stillHas)) {
           await callWsSnap("/api/workstation/resolve-exception", { id: excId }).catch(() => {});

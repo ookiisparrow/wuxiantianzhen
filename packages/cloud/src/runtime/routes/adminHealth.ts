@@ -12,10 +12,11 @@ export const adminHealthRoutes: RouteMap = {
     await requireAdminSession(ctx, now);
     const finCfg = await getTypedConfig(ctx.db, "finance");
     const legalEntityId = (typeof finCfg.legalEntityId === "string" && finCfg.legalEntityId.trim()) || ctx.legalEntityId?.trim() || DEFAULT_SETTINGS_VALUES.finance.legalEntityId;
-    const report = await runSystemHealthCheck(ctx.db, { nowUtcMs: now, currentMonthSalesFen: await governance.computeCurrentMonthSalesFen(ctx.db, now, legalEntityId) });
+    const envStage = ctx.envStage ?? resolveEnvStageFromEnv(process.env);
+    const report = await runSystemHealthCheck(ctx.db, { nowUtcMs: now, currentMonthSalesFen: await governance.computeCurrentMonthSalesFen(ctx.db, now, legalEntityId), envStage });
     return {
       ...report,
-      envStage: ctx.envStage ?? resolveEnvStageFromEnv(process.env),
+      envStage,
       ...(ctx.envId ? { envId: ctx.envId } : {}),
     };
   },

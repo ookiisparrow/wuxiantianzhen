@@ -71,7 +71,12 @@ export async function dispatchCloudAction(ctx: CloudRequestContext, action: stri
     if (!handler) throw new AppError(ERROR_CODES.NOT_FOUND, `Unknown cloud action: ${action}`);
     return { ok: true, data: await handler({ ctx, now, bankCryptoSecret, requestId, legalEntityId: ctx.legalEntityId }, (payload ?? {}) as Record<string, unknown>) };
   } catch (err: unknown) {
-    if (err instanceof AppError) return { ok: false, code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}), requestId };
+    if (err instanceof AppError) {
+      if (ctx.invocationSource === "timer") {
+        console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: "timer", code: err.code, message: err.message }));
+      }
+      return { ok: false, code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}), requestId };
+    }
     console.error(JSON.stringify({ level: "error", service: "wxtz-api", requestId, action, source: ctx.invocationSource ?? "unknown", code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err), ...(err instanceof Error && err.stack ? { stack: err.stack } : {}) }));
     return { ok: false, code: "INTERNAL_ERROR", message: "系统繁忙，请稍后重试", requestId };
   }

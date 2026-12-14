@@ -728,8 +728,14 @@ test("[A3-9 & A3-11] P1-01 queue auto-resumes from paused_auth/paused_captcha an
         const badResolve = await req("/api/workstation/dispatch-wal/resolve", { body: { weaverId: "  " } });
         assert.equal(badResolve.status, 400);
 
-        // Resolve usr_w1 -> removes usr_w1 checkpoint & card, keeps usr_w2
-        const okResolve = await req("/api/workstation/dispatch-wal/resolve", { body: { weaverId: "usr_w1" } });
+        // Validation: weaverId alone without checkpointKey or orderIds -> 400 (no blanket weaver-wide release)
+        const untargetedResolve = await req("/api/workstation/dispatch-wal/resolve", { body: { weaverId: "usr_w1" } });
+        assert.equal(untargetedResolve.status, 400);
+
+        // Resolve usr_w1 with targeted orderIds -> removes usr_w1 checkpoint & card, keeps usr_w2
+        const okResolve = await req("/api/workstation/dispatch-wal/resolve", {
+          body: { weaverId: "usr_w1", orderIds: ["6948000000000000001"] },
+        });
         assert.equal(okResolve.status, 200);
         const body = (await okResolve.json()) as { ok: boolean; data: { exceptions: Array<{ kind: string; weaverId?: string }>; recentLogs: Array<{ text: string }> } };
         assert.equal(body.ok, true);
@@ -1086,7 +1092,7 @@ test("[SHOULD-2b] POST /api/workstation/dispatch-wal/resolve returns 409 when en
             if (waitTimer) clearTimeout(waitTimer);
           });
           assert.ok(loadDispatchCheckpoints(walPath).some((c) => c.weaverId === "usr_w1" && c.status === "submitting"));
-          const busyRes = await req("/api/workstation/dispatch-wal/resolve", { body: { weaverId: "usr_w1" } });
+          const busyRes = await req("/api/workstation/dispatch-wal/resolve", { body: { weaverId: "usr_w1", orderIds: ["O1"] } });
           assert.equal(busyRes.status, 409);
           const busyBody = (await busyRes.json()) as { code?: string };
           assert.equal(busyBody.code, "WORKSTATION_BUSY");

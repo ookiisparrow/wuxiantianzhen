@@ -70,7 +70,7 @@ test("M1: All 6 Doudian native JSON passive-mirror parsers handle real shapes an
       add_address_block: false, normal_address_count: 2,
       address_list: [
         { id: "addr_1", user_name: "平台退货仓", mobile: "13800000001", is_default: 1, is_send_default: 0 },
-        { id: "addr_2", user_name: "D1-ZJ26108-林织巧", mobile: "13800001111", is_default: 0, is_send_default: 0 },
+        { id: "addr_2", user_name: "D1-ZJ26108-林织巧", mobile: "13800001111", is_default: 0, is_send_default: 0, operation_pre_check_info: { can_delete: true } },
         { id: "addr_3", user_name: "D1-ZJ26109-默认发", mobile: "13800002222", is_default: 0, is_send_default: 1 },
       ],
     },
@@ -397,7 +397,8 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
         if (pageUrl.includes("aftersale")) return makeCapture(pageUrl, [{ url: "https://fxg.jinritemai.com/after_sale/pc/list", status: 200, body: { data: { items: [] } } }]);
         if (pageUrl.includes("getAfterSaleList") || pageUrl.includes("address")) return makeCapture(pageUrl, [
           { url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=1", status: 200, body: { data: { normal_address_count: 25, address_list: [{ id: "a_1", user_name: "熊熊", is_default: 1, is_send_default: 0 }] } } },
-          { url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=3", status: 200, body: { data: { normal_address_count: 25, address_list: [{ id: "a_25", user_name: "D1-ZJ26125-分页织女", is_default: 0, is_send_default: 0 }] } } },
+          { url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=2", status: 200, body: { data: { normal_address_count: 25, address_list: Array.from({ length: 23 }, (_, idx) => ({ id: `a_${idx + 2}`, user_name: `D1-ZJ26${String(idx + 2).padStart(3, "0")}-织女`, is_default: 0, is_send_default: 0 })) } } },
+          { url: "https://fxg.jinritemai.com/shopuser/tshopuser/getAfterSaleList?page=3", status: 200, body: { data: { normal_address_count: 25, address_list: [{ id: "a_25", user_name: "D1-ZJ26125-分页织女", is_default: 0, is_send_default: 0, operation_pre_check_info: { can_delete: true } }] } } },
         ], { pagesCaptured: 3 });
         if (pageUrl.includes("package") || pageUrl.includes("parcel") || pageUrl.includes("onlinepost")) {
           const list = [{ trackNo: "YD_UNRELATED_999", express: "yunda", collectTime: 0, orderList: [{ orderId: "OTHER_ORDER_999" }] }, ...(++parcelPollAttempt > 1 ? [{ trackNo: "YD_TARGET_777", express: "yunda", collectTime: 0, orderList: [{ orderId: "69489990001" }] }] : [])];
@@ -612,6 +613,11 @@ test("M10: Workstation self-check enforces L1-L4, 5-min light cache, silent cred
     assert.equal(authBad.items.find((i: any) => i.id === "doudian_session")?.status, "fail");
 
     simAuthExpired = false; simMissingAddr = false; simRefundOrder = false; simMissingDom = false; simGroups = []; simHangOnce = true;
+    const pausedNoProbe = await callSC({ mode: "light", force: true });
+    assert.equal(pausedNoProbe.status, "red");
+    assert.equal(recoverCalls, 0);
+    const resumeRes = await req("/api/workstation/risk-pause/resume", { headers: { Origin: "http://127.0.0.1:3880" }, body: {} });
+    assert.equal(resumeRes.status, 200);
     const healedHang = await callSC({ mode: "light", force: true });
     assert.equal(healedHang.status, "green"); assert.equal(recoverCalls, 1);
     assert.equal(healedHang.items.find((i: any) => i.id === "doudian_session")?.status, "healed");

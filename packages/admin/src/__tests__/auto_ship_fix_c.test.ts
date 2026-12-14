@@ -262,7 +262,10 @@ test("workstation dispatch_wal_stuck requires confirm dialog before dispatch-wal
     // Confirming triggers /api/workstation/dispatch-wal/resolve
     await clickButton({ id: "btnCfmOk" });
     assert.equal(dom.confirmModal.open, false);
-    assert.deepEqual(wsCalls[0], { path: "/api/workstation/dispatch-wal/resolve", body: { weaverId: "usr_w_wal" } });
+    assert.deepEqual(wsCalls[0], {
+      path: "/api/workstation/dispatch-wal/resolve",
+      body: { weaverId: "usr_w_wal", orderIds: ["6948001", "6948002"] },
+    });
     assert.match(dom.toastText.textContent, /已解除发件锁定/);
 
     // Fallback to weaverId when weaverNo is absent

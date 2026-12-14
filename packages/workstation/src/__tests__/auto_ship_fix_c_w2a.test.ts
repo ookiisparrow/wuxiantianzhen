@@ -567,12 +567,15 @@ if (src.includes("create_online_send_track_nos_and_deliver_goods")) {
   });
 });
 
-test("[S3-4] parseOnlinePostOrders maps synthetic child order IDs (${shopOrderId}_1 / _2) when all active items are covered and blocks partial coverage", () => {
+test("[S3-4] parseOnlinePostOrders rejects synthetic child order IDs (${shopOrderId}_1 / _2) fail-closed and requires real distinct item_order_id with full active sibling coverage", () => {
   const parentId = "6948400000000000001";
   const syntheticIds = [`${parentId}_1`, `${parentId}_2`];
+  const realChild1 = "6948400000000000011";
+  const realChild2 = "6948400000000000012";
   const { parseOnlinePostOrders } = compileParseOnlinePostOrders();
 
-  const full = parseOnlinePostOrders(
+  // Legacy synthetic targets MUST fail closed when product_item lacks real item_order_id / sku_order_id
+  const rejectedSynthetic = parseOnlinePostOrders(
     {
       data: [{
         shop_order_id: parentId,
@@ -585,25 +588,51 @@ test("[S3-4] parseOnlinePostOrders maps synthetic child order IDs (${shopOrderId
     new Set(),
     true,
   );
-  assert.deepEqual([...full.selectedOrderIds].sort(), [...syntheticIds].sort());
-  assert.deepEqual([...(full.shopOrderToTargetIds[parentId] ?? [])].sort(), [...syntheticIds].sort());
-  assert.deepEqual(full.riskAlerts, []);
+  assert.deepEqual(rejectedSynthetic.selectedOrderIds, []);
+  assert.equal(rejectedSynthetic.matchedOrders.length, 0);
+  assert.ok(rejectedSynthetic.riskAlerts.length > 0);
+  assert.match(rejectedSynthetic.riskAlerts[0] ?? "", /历史合成子单号.*Fail-Closed/);
 
-  const partial = parseOnlinePostOrders(
+  // Real distinct item_order_id succeeds when all active items are covered
+  const fullReal = parseOnlinePostOrders(
     {
       data: [{
         shop_order_id: parentId,
         order_status: 2,
         receiver_info: { post_receiver: "王*", post_tel: "139****1234", post_addr: { province: "浙江省", city: "杭州市" } },
-        product_item: [{ aftersale_status: 0 }, { aftersale_status: 0 }],
+        product_item: [
+          { item_order_id: realChild1, aftersale_status: 0 },
+          { item_order_id: realChild2, aftersale_status: 0 },
+        ],
       }],
     },
-    new Set([`${parentId}_1`]),
+    new Set([realChild1, realChild2]),
     new Set(),
     true,
   );
-  assert.equal(partial.selectedOrderIds.length, 0);
-  assert.ok(partial.riskAlerts.length > 0);
+  assert.deepEqual([...fullReal.selectedOrderIds].sort(), [realChild1, realChild2]);
+  assert.deepEqual([...(fullReal.shopOrderToTargetIds[parentId] ?? [])].sort(), [realChild1, realChild2]);
+  assert.deepEqual(fullReal.riskAlerts, []);
+
+  // Partial coverage of active real sibling items is still blocked
+  const partialReal = parseOnlinePostOrders(
+    {
+      data: [{
+        shop_order_id: parentId,
+        order_status: 2,
+        receiver_info: { post_receiver: "王*", post_tel: "139****1234", post_addr: { province: "浙江省", city: "杭州市" } },
+        product_item: [
+          { item_order_id: realChild1, aftersale_status: 0 },
+          { item_order_id: realChild2, aftersale_status: 0 },
+        ],
+      }],
+    },
+    new Set([realChild1]),
+    new Set(),
+    true,
+  );
+  assert.equal(partialReal.selectedOrderIds.length, 0);
+  assert.ok(partialReal.riskAlerts.length > 0);
 });
 
 test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit non-ambiguous rejection and halts immediately on ambiguous=true", async () => {

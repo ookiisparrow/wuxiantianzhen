@@ -188,19 +188,14 @@ export function buildExportTriggerScriptSnippet(params: {
       });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
-      if (!taskId) {
-        const h = await fetchChecked("/order/torder/exportHistory?page=1&size=10&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" });
-        if (h.blocked) return h.blocked;
-        taskId = String((Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [])[0]?.task_id ?? "").trim();
-      }
-      if (!taskId) return failOut("failed", "订单导出已提交但未在 exportHistory 中找到 task_id");
+      if (!taskId) return failOut("failed", "订单导出未返回 task_id");
     }
     let foundOrderTask = false, missingOrderTries = 0;
     const polled = await pollLoop(12, 2500, async () => {
       const p = await fetchChecked("/order/torder/queryDownloadStatus?task_id_list=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs, { credentials: "include" }, { taskId });
       if (p.blocked) return { out: p.blocked };
       const rd = p.res.body?.data, tasks = Array.isArray(rd) ? rd : Array.isArray(rd?.task_list) ? rd.task_list : rd && typeof rd === "object" ? [rd] : [];
-      const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || (RESUME_TASK_ID ? null : tasks[0]);
+      const matched = tasks.find((t) => String(t?.task_id ?? "") === taskId) || null;
       if (!matched) {
         if (RESUME_TASK_ID && ++missingOrderTries >= 2) return { out: failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId }) };
         return null;
@@ -237,13 +232,14 @@ export function buildExportTriggerScriptSnippet(params: {
       });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
+      if (!taskId) return failOut("failed", "售后导出未返回 task_id");
     }
     let foundAftersaleTask = false, missingAftersaleTries = 0, lastAftersaleStatus = 0;
     const polled = await pollLoop(12, 2500, async () => {
       const h = await fetchChecked("/shopuser/aftersale/export/history" + qs, { credentials: "include" }, { taskId });
       if (h.blocked) return { out: h.blocked };
       const list = Array.isArray(h.res.body?.data?.task_list) ? h.res.body.data.task_list : [];
-      const cur = taskId ? (list.find((t) => String(t?.task_id ?? "") === taskId) || null) : (list[0] || null);
+      const cur = list.find((t) => String(t?.task_id ?? "") === taskId) || null;
       if (!cur) {
         if (RESUME_TASK_ID && ++missingAftersaleTries >= 2) return { out: failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId }) };
         return null;
@@ -280,7 +276,7 @@ export function buildExportTriggerScriptSnippet(params: {
       const p = await fetchChecked("/shopuser/power/queryExceptionExportStatus?task_id_list=" + encodeURIComponent(taskId) + "&appid=1", hdrs, { taskId });
       if (p.blocked) return { out: p.blocked };
       const arr = Array.isArray(p.res.body?.data) ? p.res.body.data : [];
-      const matched = arr.find((t) => String(t?.task_id ?? t?.taskId ?? "") === taskId) || (RESUME_TASK_ID ? null : arr[0] || null);
+      const matched = arr.find((t) => String(t?.task_id ?? t?.taskId ?? "") === taskId) || null;
       if (!matched) {
         if (RESUME_TASK_ID && ++missingParcelTries >= 2) return { out: failOut("failed", "未在包裹中心导出状态查询中找到任务 " + taskId, { taskId }) };
         return null;
@@ -305,15 +301,14 @@ export function buildExportTriggerScriptSnippet(params: {
       const cr = await fetchChecked("/api/sc/onlinedeliver/settlement/ExportSettlementList?exportType=113&bizCodes=ONLINE-DELIVER&settleTimeStart=" + START_SEC + "&settleTimeEnd=" + END_SEC + "&_bid=settlement_fxg", { credentials: "include" });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.taskId ?? cr.res.body?.data?.id ?? "").trim();
+      if (!taskId) return failOut("failed", "运费账单导出未返回 taskId");
     }
     let foundBillTask = false, missingBillTries = 0, lastBillStatus = 0;
     const polled = await pollLoop(12, 2500, async () => {
       const l = await fetchChecked("/api/sc/onlinedeliver/settlement/ListExportSettlementTask?page=1&pageSize=10&exportType=113&_bid=settlement_fxg", { credentials: "include" }, { taskId });
       if (l.blocked) return { out: l.blocked };
       const list = Array.isArray(l.res.body?.data?.list) ? l.res.body.data.list : (Array.isArray(l.res.body?.data) ? l.res.body.data : []);
-      const cur = taskId
-        ? (list.find((t) => String(t?.taskId ?? t?.id ?? "") === taskId) || (RESUME_TASK_ID ? null : list[0] || null))
-        : (list[0] || null);
+      const cur = list.find((t) => String(t?.taskId ?? t?.id ?? "") === taskId) || null;
       if (!cur) {
         if (RESUME_TASK_ID && ++missingBillTries >= 2) return { out: failOut("failed", "未在运费账单导出历史中找到任务 " + taskId, { taskId }) };
         return null;

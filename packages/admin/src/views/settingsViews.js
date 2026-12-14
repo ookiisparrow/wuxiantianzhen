@@ -23,7 +23,7 @@ function renderSettingsAutoSection(cfg) {
   const webhookPh = wsCfg.hasAlertWebhook ? `已配置（${wsCfg.alertWebhookMasked || "已脱敏"}），留空不改` : "https://open.feishu.cn/open-apis/bot/v2/hook/...";
   const cloudWhSrc = cloudWh?.source === "env" ? "env" : cloudWh?.source === "db" ? "db" : "none";
   const cloudWhBadge = cloudWhSrc === "env"
-    ? badge("b-ok", "云端已启用（env）")
+    ? badge(cloudWh?.enabled === false ? "b-warn" : "b-ok", cloudWh?.enabled === false ? "云端已关闭（env）" : "云端已启用（env）")
     : cloudWhSrc === "db" && cloudWh?.hasUrl
       ? badge(cloudWh.enabled ? "b-ok" : "b-warn", cloudWh.enabled ? "云端已同步（db）" : "云端已关闭（db）")
       : badge("b-muted", "云端未配置（none）");

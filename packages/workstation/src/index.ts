@@ -1,6 +1,7 @@
 export * from "./alertNotifier.ts";
 export * from "./ariaHealer.ts";
 export * from "./autopilotEngine.ts";
+export * from "./browserSession.ts";
 export * from "./channelRouter.ts";
 export * from "./csvHotFolder.ts";
 export * from "./drivers/egoCdpDriver.ts";
@@ -11,6 +12,9 @@ export * from "./ego/riskForensics.ts";
 export * from "./ego/riskGuard.ts";
 export * from "./egoDriver.ts";
 export * from "./jsonParsers.ts";
+export * from "./outcome.ts";
+export * from "./rules/doudianRiskRules.ts";
+export * from "./rules/shipDefaults.ts";
 export * from "./selfCheck.ts";
 export * from "./server.ts";
 export * from "./stateStore.ts";

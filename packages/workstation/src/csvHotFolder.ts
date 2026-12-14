@@ -255,7 +255,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   }
 
   let committedRefundExternalIds: string[] = [];
-  if (activeRefundsFiles.length > 0) {
+  if (pairedOrdersFiles.length > 0 || activeRefundsFiles.length > 0) {
     const orderByExt = new Map<string, ParsedDouyinOrderCsvRow>();
     for (const f of pairedOrdersFiles) for (const r of f.rows) { const id = r.externalOrderId.trim(); if (id) { orderByExt.delete(id); orderByExt.set(id, r); } }
     const mergedOrders = [...orderByExt.values()];
@@ -298,7 +298,10 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     }
     const closedIds = [...new Set(closedEntries.map((e) => e.externalOrderId))];
     let pairCommitOk = true;
-    if (opts.cloud && (mergedOrders.length > 0 || mergedRefunds.length > 0 || closedEntries.length > 0)) {
+    if (!opts.cloud) {
+      pairCommitOk = false;
+      errors.push("缺少云端客户端（cloud 未配置），拒绝入库与归档表格文件");
+    } else if (mergedOrders.length > 0 || mergedRefunds.length > 0 || closedEntries.length > 0) {
       try {
         const summary = await commitDouyinBatchToCloud({
           cloud: opts.cloud, orderRows: mergedOrders, refundRows: mergedRefunds,
@@ -333,9 +336,12 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     for (const f of files) {
       let ok = true;
       const chunkFailures: string[] = [];
-      try {
-        const chunks = getChunks(f);
-        if (opts.cloud) {
+      if (!opts.cloud) {
+        ok = false;
+        errors.push(`${f.fileName}: 缺少云端客户端（cloud 未配置），拒绝入库与归档表格文件`);
+      } else {
+        try {
+          const chunks = getChunks(f);
           for (const chunk of chunks) {
             if (chunk.length === 0) continue;
             const res = await opts.cloud.invoke(action, { [payloadKey]: chunk, ...(extraPayload ?? {}) });
@@ -343,10 +349,10 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
             const resErr = checkRes?.(res);
             if (resErr) { ok = false; chunkFailures.push(resErr); }
           }
+        } catch (err) {
+          ok = false;
+          errors.push(`${f.fileName}: ${failLabel} (${errMsg(err)})`);
         }
-      } catch (err) {
-        ok = false;
-        errors.push(`${f.fileName}: ${failLabel} (${errMsg(err)})`);
       }
       if (chunkFailures.length > 0) errors.push(`${f.fileName}: ${failLabel} (${chunkFailures.join("；")})`);
       if (ok) markCommitted(f);

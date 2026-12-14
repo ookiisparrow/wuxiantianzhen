@@ -5,11 +5,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const PROD_MODE = process.argv.includes("--prod");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
-const results = [];
-const record = (ok, label, detail, hint) => results.push({ ok, label, detail, hint });
 
 function loadFallbackEnvMap() {
   const map = new Map();
@@ -50,9 +46,6 @@ function loadFallbackEnvMap() {
   return map;
 }
 
-const FALLBACK_ENV = loadFallbackEnvMap();
-const env = (k) => (process.env[k] ?? FALLBACK_ENV.get(k) ?? "").trim();
-
 function isPrivateOrTunnelHostname(hostname) {
   const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!h) return true;
@@ -66,7 +59,86 @@ function isPrivateOrTunnelHostname(hostname) {
   }
   return false;
 }
+
+function readEnvInput(envInput, key) {
+  if (typeof envInput === "function") return String(envInput(key) ?? "").trim();
+  if (envInput && typeof envInput === "object") return String(envInput[key] ?? "").trim();
+  return "";
+}
+
+export function evaluateProdAlertWebhookReadiness({ env = {}, wsConfigs = [], cloudAlertWebhook = null } = {}) {
+  const alertUrl = readEnvInput(env, "WXTZ_ALERT_WEBHOOK_URL");
+  const alertEnabledEnv = readEnvInput(env, "WXTZ_ALERT_WEBHOOK_ENABLED").toLowerCase();
+  const cfgList = Array.isArray(wsConfigs) ? wsConfigs : [];
+  let wsAlertDisabled = false;
+  let cachedCloudWh = null;
+  for (const wsCfg of cfgList) {
+    if (!wsCfg || typeof wsCfg !== "object") continue;
+    if (wsCfg?.config?.alertWebhookEnabled === false || wsCfg?.alertWebhookEnabled === false) {
+      wsAlertDisabled = true;
+    }
+    if (!cachedCloudWh) {
+      const candidate = wsCfg?.cloudSettings?.alertWebhook ?? wsCfg?.config?.cloudSettings?.alertWebhook;
+      if (candidate && typeof candidate === "object") cachedCloudWh = candidate;
+    }
+  }
+  if (alertEnabledEnv === "false" || alertEnabledEnv === "0" || wsAlertDisabled) {
+    return {
+      ok: false,
+      detail: wsAlertDisabled ? "本机工作站 alertWebhookEnabled=false（告警开关被关闭）" : "WXTZ_ALERT_WEBHOOK_ENABLED 已禁用",
+    };
+  }
+  const effectiveCloudWh = cloudAlertWebhook && typeof cloudAlertWebhook === "object" ? cloudAlertWebhook : cachedCloudWh;
+  if (effectiveCloudWh) {
+    const source = String(effectiveCloudWh.source ?? "unknown").trim() || "unknown";
+    if (effectiveCloudWh.enabled === false) {
+      return {
+        ok: false,
+        detail: `云端 alertWebhook 已被关闭（source=${source}），即使配置了环境变量也不会推送`,
+      };
+    }
+    if (effectiveCloudWh.hasUrl === false) {
+      return {
+        ok: false,
+        detail: `云端 alertWebhook 未配置有效地址（source=${source}）`,
+      };
+    }
+    if (effectiveCloudWh.enabled === true && effectiveCloudWh.hasUrl === true) {
+      return {
+        ok: true,
+        detail: `云端告警通道已生效（source=${source}）`,
+      };
+    }
+  }
+  if (/^https:\/\//i.test(alertUrl)) {
+    try {
+      const u = new URL(alertUrl);
+      if (u.protocol !== "https:") {
+        return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+      }
+      if (isPrivateOrTunnelHostname(u.hostname)) {
+        return { ok: false, detail: `WXTZ_ALERT_WEBHOOK_URL 不能指向本机/内网/临时隧道地址（${u.hostname}）` };
+      }
+      return { ok: true, detail: "已配置公网 https:// 手机提醒机器人地址且告警已启用" };
+    } catch {
+      return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+    }
+  }
+  if (alertUrl) {
+    return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+  }
+  return { ok: false, detail: "未配置 WXTZ_ALERT_WEBHOOK_URL" };
+}
+
 const sh = (cmd) => { try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; } };
+
+async function runDoctorCli() {
+  const PROD_MODE = process.argv.includes("--prod");
+  const PORT = Number(process.env.WXTZ_DEV_PORT ?? 3880);
+  const results = [];
+  const record = (ok, label, detail, hint) => results.push({ ok, label, detail, hint });
+  const FALLBACK_ENV = loadFallbackEnvMap();
+  const env = (k) => (process.env[k] ?? FALLBACK_ENV.get(k) ?? "").trim();
 
 const [major, minor] = process.versions.node.split(".").map(Number);
 const nvmrcPath = path.join(ROOT, ".nvmrc");
@@ -192,47 +264,61 @@ if (PROD_MODE) {
     "在生产环境 / CloudBase 环境变量中配置 WXTZ_ADMIN_JWT_SECRET(>=16)、WXTZ_ADMIN_PASSCODE(>=8)、WXTZ_BANK_CRYPTO_KEY(>=16)",
   );
 
-  const alertUrl = env("WXTZ_ALERT_WEBHOOK_URL");
-  const alertEnabledEnv = env("WXTZ_ALERT_WEBHOOK_ENABLED").toLowerCase();
-  let wsAlertDisabled = false;
+  const wsConfigs = [];
   for (const wsCfgPath of [
     path.join(os.homedir(), ".wxtz-workstation", "workstation-state.json"),
     path.join(os.homedir(), ".wxtz-workstation", "config.json"),
   ]) {
     try {
       if (!fs.existsSync(wsCfgPath)) continue;
-      const wsCfg = JSON.parse(fs.readFileSync(wsCfgPath, "utf8"));
-      if (wsCfg?.config?.alertWebhookEnabled === false || wsCfg?.alertWebhookEnabled === false) {
-        wsAlertDisabled = true;
-        break;
+      const parsed = JSON.parse(fs.readFileSync(wsCfgPath, "utf8"));
+      if (parsed && typeof parsed === "object") wsConfigs.push(parsed);
+    } catch {}
+  }
+  const cloudEndpointUrl =
+    env("WXTZ_CLOUD_ENDPOINT_URL") ||
+    wsConfigs
+      .map((c) => c?.prodProfile?.cloudEndpointUrl ?? c?.config?.prodProfile?.cloudEndpointUrl)
+      .find((v) => typeof v === "string" && v.trim())
+      ?.trim() ||
+    "";
+  const cloudAdminToken =
+    env("WXTZ_ADMIN_TOKEN") ||
+    wsConfigs
+      .map((c) => c?.prodProfile?.cloudAdminToken ?? c?.config?.prodProfile?.cloudAdminToken)
+      .find((v) => typeof v === "string" && v.trim())
+      ?.trim() ||
+    "";
+  let liveCloudAlertWebhook = null;
+  if (cloudEndpointUrl && cloudAdminToken) {
+    try {
+      const resp = await fetch(cloudEndpointUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          Authorization: `Bearer ${cloudAdminToken}`,
+        },
+        body: JSON.stringify({ action: "admin.getSettingsSnapshot", payload: {} }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        const snap = await resp.json().catch(() => null);
+        if (snap?.ok && snap?.data?.alertWebhook && typeof snap.data.alertWebhook === "object") {
+          liveCloudAlertWebhook = snap.data.alertWebhook;
+        }
       }
     } catch {}
   }
-  let alertUrlOk = false;
-  let alertReason = "未配置 WXTZ_ALERT_WEBHOOK_URL";
-  if (alertEnabledEnv === "false" || alertEnabledEnv === "0" || wsAlertDisabled) {
-    alertReason = wsAlertDisabled ? "本机工作站 alertWebhookEnabled=false（告警开关被关闭）" : "WXTZ_ALERT_WEBHOOK_ENABLED 已禁用";
-  } else if (/^https:\/\//i.test(alertUrl)) {
-    try {
-      const u = new URL(alertUrl);
-      if (u.protocol !== "https:") {
-        alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
-      } else if (isPrivateOrTunnelHostname(u.hostname)) {
-        alertReason = `WXTZ_ALERT_WEBHOOK_URL 不能指向本机/内网/临时隧道地址（${u.hostname}）`;
-      } else {
-        alertUrlOk = true;
-      }
-    } catch {
-      alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
-    }
-  } else if (alertUrl) {
-    alertReason = "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址";
-  }
+  const alertEval = evaluateProdAlertWebhookReadiness({
+    env,
+    wsConfigs,
+    cloudAlertWebhook: liveCloudAlertWebhook,
+  });
   record(
-    alertUrlOk,
+    alertEval.ok,
     "[prod] 手机告警推送",
-    alertUrlOk ? "已配置公网 https:// 手机提醒机器人地址且告警已启用" : alertReason,
-    "为无人值守生产告警配置公网飞书 / 企微 / 钉钉 / Bark 的 https:// Webhook 地址，并确保告警开关处于开启状态",
+    alertEval.detail,
+    "为无人值守生产告警配置公网飞书 / 企微 / 钉钉 / Bark 的 https:// Webhook 地址，并确保本机与云端告警开关处于开启状态",
   );
 
   const weaverCfgPath = path.join(ROOT, "packages/mp-weaver/project.config.json");
@@ -280,5 +366,19 @@ for (const r of results) {
   console.log(`${r.ok ? "✔" : "✖"} ${r.label.padEnd(14)} ${r.detail}`);
   if (!r.ok && r.hint) console.log(`  → ${r.hint}`);
 }
-console.log(failed ? `\n${failed} 项需要处理` : "\n环境正常");
-process.exitCode = failed ? 1 : 0;
+  console.log(failed ? `\n${failed} 项需要处理` : "\n环境正常");
+  process.exitCode = failed ? 1 : 0;
+}
+
+function isDirectCliRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectCliRun()) {
+  await runDoctorCli();
+}

@@ -68,7 +68,7 @@ export const resolveDoudianSettings = (cfg: Partial<KnownSystemConfigMap["doudia
   presaleCoolMin: cfg.presaleCoolMin ?? DEFAULT_SETTINGS_VALUES.doudian.presaleCoolMin,
   spotCoolMin: cfg.spotCoolMin ?? DEFAULT_SETTINGS_VALUES.doudian.spotCoolMin,
 });
-function extractConfigPayload(doc: SystemConfigDoc | Record<string, unknown> | null | undefined): Record<string, unknown> {
+export function extractConfigPayload(doc: SystemConfigDoc | Record<string, unknown> | null | undefined): Record<string, unknown> {
   if (!isPlainRecord(doc)) return {};
   const merged: Record<string, unknown> = {};
   for (const src of [isPlainRecord(doc.value) ? doc.value : {}, doc]) {
@@ -222,23 +222,29 @@ export async function resolveCloudAlertWebhookUrl(db: DbAdapter): Promise<string
   if (doc) {
     const enabled = readConfigValue<boolean>(doc, "enabled", true);
     if (enabled === false) return "";
-    return readTrimmedConfigString(doc, "url") ?? "";
+    const dbUrl = readTrimmedConfigString(doc, "url") ?? "";
+    if (dbUrl) return dbUrl;
   }
   return String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
 }
 export async function readMaskedCloudAlertWebhook(db: DbAdapter): Promise<MaskedCloudAlertWebhookView> {
   const doc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "alertWebhook");
-  if (doc) {
-    const url = readTrimmedConfigString(doc, "url") ?? "";
-    const enabled = readConfigValue<boolean>(doc, "enabled", true);
-    return {
-      enabled: Boolean(enabled),
-      hasUrl: Boolean(url),
-      maskedUrl: url ? maskAlertWebhookUrl(url) : "",
-      source: url ? "db" : "none",
-    };
-  }
   const envUrl = String(process.env.WXTZ_ALERT_WEBHOOK_URL ?? "").trim();
+  if (doc) {
+    const dbUrl = readTrimmedConfigString(doc, "url") ?? "";
+    const enabled = Boolean(readConfigValue<boolean>(doc, "enabled", true));
+    if (dbUrl) {
+      return { enabled, hasUrl: true, maskedUrl: maskAlertWebhookUrl(dbUrl), source: "db" };
+    }
+    if (!enabled) {
+      return {
+        enabled: false,
+        hasUrl: Boolean(envUrl),
+        maskedUrl: envUrl ? maskAlertWebhookUrl(envUrl) : "",
+        source: envUrl ? "env" : "none",
+      };
+    }
+  }
   if (envUrl) {
     return { enabled: true, hasUrl: true, maskedUrl: maskAlertWebhookUrl(envUrl), source: "env" };
   }
@@ -252,6 +258,12 @@ export async function mergeSystemConfig(
   if (
     isHardProtectedConfigKey(cleanKey) ||
     (cleanKey === "dailyReconcile" && updatedBy !== "system_cron") ||
+    (cleanKey.startsWith("cronJob_") && updatedBy !== "system_cron") ||
+    ((cleanKey.startsWith("dailyReconcileWebhook_") ||
+      cleanKey.startsWith("dailyDueWebhook_") ||
+      cleanKey.startsWith("cronFailWebhook_") ||
+      cleanKey.startsWith("cronExhaustedWebhook_")) &&
+      updatedBy !== "system_cron") ||
     (cleanKey === "workstationHeartbeat" && updatedBy !== "workstation" && updatedBy !== "system_cron")
   ) {
     throw new AppError(ERROR_CODES.FORBIDDEN, "系统内部受保护配置项禁止通过普通配置接口覆写");

@@ -32,10 +32,12 @@ import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openA
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
 import { createEgoCliTransport, type EgoBrowserTransport } from "./egoDriver.ts";
 import { errMsg, isRecord } from "./fsUtils.ts";
+import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import {
   DEFAULT_PROD_CLOUD_ENDPOINT_URL,
   PERSISTED_STRING_CONFIG_KEYS,
-  loadDispatchCheckpoints,
+  clearSubmittedAuditCheckpoints,
+  loadPendingDispatchCheckpoints,
   loadWorkstationStateWithBackup,
   removeDispatchCheckpoint,
   saveWorkstationState,
@@ -128,6 +130,36 @@ const POS_INT_CONFIG_KEYS = ["syncIntervalMin", "maxFreightFen"] as const;
 const VALID_AUTOPILOT_MODES = new Set<string>(["assist_fill", "confirm_once", "full_auto"]);
 const VALID_TASK_KINDS: readonly WorkstationTaskKind[] = ["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"];
 const VALID_EXPORT_KINDS: readonly DoudianExportReportKind[] = ["orders", "aftersales", "parcels", "shipping_bills"];
+const ENV_SLOT_FIELD_KEYS = [
+  "dailySchedule",
+  "dailySlotFailures",
+  "syncCursors",
+  "lastDeltaProbe",
+  "lastAutoStockCruiseAt",
+  "lastSyncedTargetStockBySku",
+  "cloudSettings",
+  "processedCsvHashes",
+] as const;
+type EnvSlotFieldKey = (typeof ENV_SLOT_FIELD_KEYS)[number];
+const ENV_SLOT_FIELD_KEY_SET: ReadonlySet<string> = new Set<string>(ENV_SLOT_FIELD_KEYS);
+const ENV_SLOT_RECORD_DEFAULT_KEYS = new Set<EnvSlotFieldKey>(["dailySchedule", "dailySlotFailures", "syncCursors", "processedCsvHashes"]);
+
+function buildEnvRuntimeSlotFromSource(source: Partial<Record<EnvSlotFieldKey, unknown>>): PersistedEnvRuntimeSlot {
+  const slot: PersistedEnvRuntimeSlot = {};
+  const slotRecord = slot as Record<EnvSlotFieldKey, unknown>;
+  for (const key of ENV_SLOT_FIELD_KEYS) {
+    const val = source[key];
+    if (key === "lastAutoStockCruiseAt") {
+      if (typeof val === "number" && val > 0) slotRecord[key] = val;
+    } else if (key === "lastDeltaProbe" || key === "cloudSettings") {
+      if (val && typeof val === "object") slotRecord[key] = { ...(val as Record<string, unknown>) };
+    } else if (val && typeof val === "object" && Object.keys(val as Record<string, unknown>).length > 0) {
+      slotRecord[key] = { ...(val as Record<string, unknown>) };
+    }
+  }
+  return slot;
+}
+
 const KNOWN_CONFIG_KEYS = new Set<string>([
   "channelDriver", "autopilotMode", "syncMode",
   ...BOOL_CONFIG_KEYS, ...TIME_CST_CONFIG_KEYS, ...POS_INT_CONFIG_KEYS, ...PERSISTED_STRING_CONFIG_KEYS,
@@ -198,14 +230,25 @@ function extractCloudErrorInfo(err: unknown): { code?: string; message: string }
   return m ? { code: m[1]!.trim(), message: m[2]!.trim() || message } : { message };
 }
 
+type SharedRefreshResult =
+  | { ok: true; token: string; refreshToken: string; deviceId: string }
+  | { ok: false; isAuthRejection: boolean; message: string };
+
+type RunSharedRefreshSessionFn = (params: {
+  endpoint: string;
+  deviceId: string;
+  refreshToken: string;
+  invokeRefresh: () => Promise<SharedRefreshResult>;
+}) => Promise<SharedRefreshResult>;
+
 function createHttpCloudClient(opts: {
   getEndpoint: () => string;
   getToken: () => string;
   getDeviceId: () => string;
   getRefreshToken: () => string;
+  runSharedRefreshSession: RunSharedRefreshSessionFn;
   onTokenRefreshed: (next: { token: string; refreshToken?: string; deviceId?: string }) => void;
 }): WorkstationCloudClient & { waitForIdle(timeoutMs?: number): Promise<void> } {
-  let inflightRefresh: { endpoint: string; promise: Promise<string | null> } | null = null;
   const inflightCalls = new Set<Promise<unknown>>();
   const track = <T>(p: Promise<T>): Promise<T> => {
     inflightCalls.add(p);
@@ -217,32 +260,60 @@ function createHttpCloudClient(opts: {
     if (opts.getEndpoint().trim() !== endpoint) return null;
     const currentToken = opts.getToken().trim();
     if (currentToken && currentToken !== failedToken) return currentToken;
-    if (inflightRefresh && inflightRefresh.endpoint === endpoint) return inflightRefresh.promise;
-    const promise = track((async () => {
-      if (opts.getEndpoint().trim() !== endpoint) return null;
-      const latestToken = opts.getToken().trim();
-      if (latestToken && latestToken !== failedToken) return latestToken;
-      const sentDeviceId = opts.getDeviceId().trim(), sentRefreshToken = opts.getRefreshToken().trim();
-      if (!sentDeviceId || !sentRefreshToken) return null;
-      const refreshed = await callOnce<{ token?: string; refreshToken?: string; deviceId?: string }>(
-        endpoint, "", "admin.refreshSession", { deviceId: sentDeviceId, refreshToken: sentRefreshToken },
-      ).catch(() => null);
-      if (
-        opts.getEndpoint().trim() !== endpoint ||
-        opts.getDeviceId().trim() !== sentDeviceId ||
-        opts.getRefreshToken().trim() !== sentRefreshToken
-      ) {
-        return null;
-      }
-      const nextToken = typeof refreshed?.data?.token === "string" ? refreshed.data.token.trim() : "";
-      if (!refreshed?.ok || !nextToken) return null;
-      const nextRefresh = typeof refreshed.data?.refreshToken === "string" ? refreshed.data.refreshToken.trim() : undefined;
-      const nextDevId = typeof refreshed.data?.deviceId === "string" ? refreshed.data.deviceId.trim() : sentDeviceId;
-      opts.onTokenRefreshed({ token: nextToken, ...(nextRefresh ? { refreshToken: nextRefresh } : {}), deviceId: nextDevId });
-      return nextToken;
-    })()).finally(() => { if (inflightRefresh?.promise === promise) inflightRefresh = null; });
-    inflightRefresh = { endpoint, promise };
-    return promise;
+    const sentDeviceId = opts.getDeviceId().trim();
+    const sentRefreshToken = opts.getRefreshToken().trim();
+    if (!sentDeviceId || !sentRefreshToken) return null;
+
+    const refreshed = await track(
+      opts.runSharedRefreshSession({
+        endpoint,
+        deviceId: sentDeviceId,
+        refreshToken: sentRefreshToken,
+        invokeRefresh: async () => {
+          try {
+            const json = await callOnce<{ token?: string; refreshToken?: string; deviceId?: string }>(
+              endpoint, "", "admin.refreshSession", { deviceId: sentDeviceId, refreshToken: sentRefreshToken },
+            );
+            if (!json.ok) {
+              const msg = typeof json.message === "string" && json.message.trim() ? json.message.trim() : "云端免密续期失败";
+              return { ok: false, isAuthRejection: isCloudAuthRejection(json.code, msg), message: redactSensitiveText(msg) };
+            }
+            const nextToken = typeof json.data?.token === "string" ? json.data.token.trim() : "";
+            if (!nextToken) {
+              return { ok: false, isAuthRejection: true, message: "云端免密续期未返回有效令牌" };
+            }
+            const nextRefresh =
+              typeof json.data?.refreshToken === "string" && json.data.refreshToken.trim()
+                ? json.data.refreshToken.trim()
+                : sentRefreshToken;
+            const nextDevId =
+              typeof json.data?.deviceId === "string" && json.data.deviceId.trim()
+                ? json.data.deviceId.trim()
+                : sentDeviceId;
+            return { ok: true, token: nextToken, refreshToken: nextRefresh, deviceId: nextDevId };
+          } catch (err) {
+            return { ok: false, isAuthRejection: false, message: redactSensitiveText(errMsg(err)) };
+          }
+        },
+      }),
+    );
+
+    if (opts.getEndpoint().trim() !== endpoint) return null;
+    if (!refreshed.ok) return null;
+    const curDevId = opts.getDeviceId().trim();
+    const curRefresh = opts.getRefreshToken().trim();
+    if (curDevId === sentDeviceId && curRefresh === sentRefreshToken) {
+      opts.onTokenRefreshed({
+        token: refreshed.token,
+        ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+        deviceId: refreshed.deviceId,
+      });
+      return refreshed.token;
+    }
+    if (curDevId === refreshed.deviceId && curRefresh === refreshed.refreshToken && opts.getToken().trim() === refreshed.token) {
+      return refreshed.token;
+    }
+    return null;
   };
 
   return {
@@ -579,15 +650,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   };
   const initialSlotKey = toEnvSlotKey(cloudEndpointUrl);
   const initialEnvSlots: Partial<Record<EnvRuntimeSlotKey, PersistedEnvRuntimeSlot>> = { ...(persisted.envSlots ?? {}) };
-  const legacyBootSlot: PersistedEnvRuntimeSlot = {
-    ...(persisted.dailySchedule && Object.keys(persisted.dailySchedule).length ? { dailySchedule: { ...persisted.dailySchedule } } : {}),
-    ...(persisted.syncCursors && Object.keys(persisted.syncCursors).length ? { syncCursors: { ...persisted.syncCursors } } : {}),
-    ...(persisted.lastDeltaProbe ? { lastDeltaProbe: { ...persisted.lastDeltaProbe } } : {}),
-    ...(typeof persisted.lastAutoStockCruiseAt === "number" && persisted.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: persisted.lastAutoStockCruiseAt } : {}),
-    ...(persisted.lastSyncedTargetStockBySku && Object.keys(persisted.lastSyncedTargetStockBySku).length ? { lastSyncedTargetStockBySku: { ...persisted.lastSyncedTargetStockBySku } } : {}),
-    ...(persisted.cloudSettings ? { cloudSettings: { ...persisted.cloudSettings } } : {}),
-    ...(persisted.processedCsvHashes && Object.keys(persisted.processedCsvHashes).length ? { processedCsvHashes: { ...persisted.processedCsvHashes } } : {}),
-  };
+  const legacyBootSlot: PersistedEnvRuntimeSlot = buildEnvRuntimeSlotFromSource(persisted);
   const activeBootSlot: PersistedEnvRuntimeSlot = initialEnvSlots[initialSlotKey] ?? legacyBootSlot;
   if (!initialEnvSlots[initialSlotKey] && Object.keys(activeBootSlot).length > 0) {
     initialEnvSlots[initialSlotKey] = activeBootSlot;
@@ -596,51 +659,69 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const state = {
     prodProfile: initialProdProfile,
     envSlots: initialEnvSlots,
-    cloudSettings: activeBootSlot.cloudSettings ? { ...activeBootSlot.cloudSettings } : (undefined as CloudWorkstationSettings | undefined),
+    cloudSettings: undefined as CloudWorkstationSettings | undefined,
     learnedProductIdBySku: { ...(persisted.learnedProductIdBySku ?? {}) } as Record<string, string>,
-    dailySchedule: { ...(activeBootSlot.dailySchedule ?? {}) },
-    syncCursors: { ...(activeBootSlot.syncCursors ?? {}) },
-    processedCsvHashes: { ...(activeBootSlot.processedCsvHashes ?? {}) } as Record<string, number>,
-    lastDeltaProbe: activeBootSlot.lastDeltaProbe ? { ...activeBootSlot.lastDeltaProbe } : (undefined as DoudianDeltaProbeSnapshot | undefined),
+    dailySchedule: {} as NonNullable<PersistedEnvRuntimeSlot["dailySchedule"]>,
+    dailySlotFailures: {} as NonNullable<PersistedEnvRuntimeSlot["dailySlotFailures"]>,
+    syncCursors: {} as NonNullable<PersistedEnvRuntimeSlot["syncCursors"]>,
+    processedCsvHashes: {} as Record<string, number>,
+    lastDeltaProbe: undefined as DoudianDeltaProbeSnapshot | undefined,
     exportCooldownUntil: { ...(persisted.exportCooldownUntil ?? {}) } as Partial<Record<DoudianExportReportKind, number>>,
     pendingExportTasks: { ...(persisted.pendingExportTasks ?? {}) } as Partial<Record<DoudianExportReportKind, string>>,
     pendingExportTaskMeta: { ...(persisted.pendingExportTaskMeta ?? {}) } as Partial<Record<DoudianExportReportKind, { taskId: string; createdAt: number }>>,
     riskPaused: persisted.riskPaused ? { ...persisted.riskPaused } : (undefined as PersistedRiskPauseState | undefined),
-    lastAutoStockCruiseAt: activeBootSlot.lastAutoStockCruiseAt,
-    lastSyncedTargetStockBySku: activeBootSlot.lastSyncedTargetStockBySku ? { ...activeBootSlot.lastSyncedTargetStockBySku } : undefined,
+    lastAutoStockCruiseAt: undefined as number | undefined,
+    lastSyncedTargetStockBySku: undefined as Record<string, number> | undefined,
   };
+  const applyEnvSlotToState = (slot: PersistedEnvRuntimeSlot) => {
+    const stateRecord = state as Record<EnvSlotFieldKey, unknown>;
+    const slotRecord = slot as Record<EnvSlotFieldKey, unknown>;
+    for (const key of ENV_SLOT_FIELD_KEYS) {
+      const val = slotRecord[key];
+      if (key === "lastAutoStockCruiseAt") {
+        stateRecord[key] = typeof val === "number" ? val : undefined;
+      } else if (ENV_SLOT_RECORD_DEFAULT_KEYS.has(key)) {
+        stateRecord[key] = val && typeof val === "object" ? { ...(val as Record<string, unknown>) } : {};
+      } else {
+        stateRecord[key] = val && typeof val === "object" ? { ...(val as Record<string, unknown>) } : undefined;
+      }
+    }
+  };
+  applyEnvSlotToState(activeBootSlot);
   let engineRef: WorkstationAutopilotEngine | undefined;
+  let preserveProdProfileCredsInPersist = false;
 
   const syncActiveEnvSlot = (explicitKey?: EnvRuntimeSlotKey) => {
     const key = explicitKey ?? toEnvSlotKey(engineRef?.getConfig().cloudEndpointUrl ?? cloudEndpointUrl);
-    const slot: PersistedEnvRuntimeSlot = {
-      ...(Object.keys(state.dailySchedule).length ? { dailySchedule: { ...state.dailySchedule } } : {}),
-      ...(Object.keys(state.syncCursors).length ? { syncCursors: { ...state.syncCursors } } : {}),
-      ...(state.lastDeltaProbe ? { lastDeltaProbe: { ...state.lastDeltaProbe } } : {}),
-      ...(typeof state.lastAutoStockCruiseAt === "number" && state.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: state.lastAutoStockCruiseAt } : {}),
-      ...(state.lastSyncedTargetStockBySku && Object.keys(state.lastSyncedTargetStockBySku).length ? { lastSyncedTargetStockBySku: { ...state.lastSyncedTargetStockBySku } } : {}),
-      ...(state.cloudSettings ? { cloudSettings: { ...state.cloudSettings } } : {}),
-      ...(Object.keys(state.processedCsvHashes).length ? { processedCsvHashes: { ...state.processedCsvHashes } } : {}),
-    };
+    const slot = buildEnvRuntimeSlotFromSource(state);
     if (Object.keys(slot).length > 0) state.envSlots[key] = slot;
     else delete state.envSlots[key];
   };
 
-  const syncProdProfileFromLiveConfig = (cfg: {
-    cloudEndpointUrl: string;
-    cloudAdminToken?: string;
-    deviceId?: string;
-    deviceRefreshToken?: string;
-    autopilotEnabled?: boolean;
-    autopilotMode?: WorkstationConfig["autopilotMode"];
-  }) => {
+  const syncProdProfileFromLiveConfig = (
+    cfg: {
+      cloudEndpointUrl: string;
+      cloudAdminToken?: string;
+      deviceId?: string;
+      deviceRefreshToken?: string;
+      autopilotEnabled?: boolean;
+      autopilotMode?: WorkstationConfig["autopilotMode"];
+    },
+    syncOpts?: { preserveRotatedCreds?: boolean },
+  ) => {
     const ep = cfg.cloudEndpointUrl.trim();
     if (inferEnvStageFromUrl(ep) !== "prod") return;
+    const keepProfileCreds = Boolean(
+      syncOpts?.preserveRotatedCreds &&
+      state.prodProfile &&
+      state.prodProfile.cloudEndpointUrl === ep &&
+      state.prodProfile.deviceRefreshToken?.trim(),
+    );
     state.prodProfile = buildProdProfile({
       cloudEndpointUrl: ep,
-      cloudAdminToken: cfg.cloudAdminToken,
-      deviceId: cfg.deviceId,
-      deviceRefreshToken: cfg.deviceRefreshToken,
+      cloudAdminToken: keepProfileCreds ? (state.prodProfile!.cloudAdminToken ?? cfg.cloudAdminToken) : cfg.cloudAdminToken,
+      deviceId: keepProfileCreds ? (state.prodProfile!.deviceId ?? cfg.deviceId) : cfg.deviceId,
+      deviceRefreshToken: keepProfileCreds ? state.prodProfile!.deviceRefreshToken : cfg.deviceRefreshToken,
       autopilotEnabled: typeof cfg.autopilotEnabled === "boolean" ? cfg.autopilotEnabled : state.prodProfile?.autopilotEnabled,
       autopilotMode: cfg.autopilotMode ?? state.prodProfile?.autopilotMode,
     });
@@ -651,35 +732,43 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       config: cfgOverride ?? engineRef?.getConfig() ?? { ...mergedInit, cloudEndpointUrl, cloudAdminToken, deviceId, deviceRefreshToken, alertWebhookUrl: initialAlertWebhookUrl },
       ...(state.prodProfile ? { prodProfile: state.prodProfile } : {}),
       ...(Object.keys(state.envSlots).length ? { envSlots: state.envSlots } : {}),
-      ...(state.cloudSettings ? { cloudSettings: state.cloudSettings } : {}),
+      ...buildEnvRuntimeSlotFromSource(state),
       learnedProductIdBySku: state.learnedProductIdBySku,
       workstationToken,
-      ...(Object.keys(state.dailySchedule).length ? { dailySchedule: state.dailySchedule } : {}),
-      ...(Object.keys(state.syncCursors).length ? { syncCursors: state.syncCursors } : {}),
-      ...(Object.keys(state.processedCsvHashes).length ? { processedCsvHashes: state.processedCsvHashes } : {}),
-      ...(state.lastDeltaProbe ? { lastDeltaProbe: state.lastDeltaProbe } : {}),
       ...(Object.keys(state.exportCooldownUntil).length ? { exportCooldownUntil: state.exportCooldownUntil } : {}),
       ...(Object.keys(state.pendingExportTasks).length ? { pendingExportTasks: state.pendingExportTasks } : {}),
       ...(Object.keys(state.pendingExportTaskMeta).length ? { pendingExportTaskMeta: state.pendingExportTaskMeta } : {}),
       ...(state.riskPaused ? { riskPaused: state.riskPaused } : {}),
-      ...(typeof state.lastAutoStockCruiseAt === "number" && state.lastAutoStockCruiseAt > 0 ? { lastAutoStockCruiseAt: state.lastAutoStockCruiseAt } : {}),
-      ...(state.lastSyncedTargetStockBySku && Object.keys(state.lastSyncedTargetStockBySku).length ? { lastSyncedTargetStockBySku: state.lastSyncedTargetStockBySku } : {}),
     });
   };
   const patchState = <K extends keyof typeof state>(key: K, val: (typeof state)[K]) => {
     state[key] = val;
-    if (key === "dailySchedule" || key === "syncCursors" || key === "lastDeltaProbe" || key === "cloudSettings" || key === "processedCsvHashes") {
+    if (ENV_SLOT_FIELD_KEY_SET.has(key)) {
       syncActiveEnvSlot();
     }
     persistNow();
   };
   if (resolvedStatePath && (persisted.workstationToken !== workstationToken || hydratedProdProfile)) persistNow();
 
+  let inflightRefreshSession: { endpoint: string; promise: Promise<SharedRefreshResult> } | null = null;
+  const runSharedRefreshSession: RunSharedRefreshSessionFn = async (params) => {
+    const endpoint = params.endpoint.trim();
+    if (inflightRefreshSession && inflightRefreshSession.endpoint === endpoint) {
+      return inflightRefreshSession.promise;
+    }
+    const promise = params.invokeRefresh().finally(() => {
+      if (inflightRefreshSession?.promise === promise) inflightRefreshSession = null;
+    });
+    inflightRefreshSession = { endpoint, promise };
+    return promise;
+  };
+
   const httpCloudClient = opts.cloudClient ? undefined : createHttpCloudClient({
     getEndpoint: () => cloudEndpointUrl,
     getToken: () => cloudAdminToken,
     getDeviceId: () => deviceId,
     getRefreshToken: () => deviceRefreshToken,
+    runSharedRefreshSession,
     onTokenRefreshed: (next) => {
       cloudAdminToken = next.token;
       if (next.refreshToken) deviceRefreshToken = next.refreshToken;
@@ -725,9 +814,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const egoDriver = new DoudianEgoCdpDriver({
     transport, cloud,
     doudianShopId: mergedInit.doudianShopId ?? "D1",
-    primaryCarrier: mergedInit.primaryCarrier ?? "韵达快递",
-    fallbackCarrier: mergedInit.fallbackCarrier ?? "中通快递",
-    maxFreightFen: mergedInit.maxFreightFen ?? 600,
+    primaryCarrier: mergedInit.primaryCarrier ?? DEFAULT_PRIMARY_CARRIER,
+    fallbackCarrier: mergedInit.fallbackCarrier ?? DEFAULT_FALLBACK_CARRIER,
+    maxFreightFen: mergedInit.maxFreightFen ?? DEFAULT_MAX_FREIGHT_FEN,
     getLiveConfig: () => {
       const c = engineRef?.getConfig();
       return c ? { doudianShopId: c.doudianShopId, primaryCarrier: c.primaryCarrier, fallbackCarrier: c.fallbackCarrier, maxFreightFen: c.maxFreightFen, onlinePostDirectRpc: c.onlinePostDirectRpc } : {};
@@ -805,6 +894,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),
     usesBrowserForDispatch: true,
     initialDailySchedule: state.dailySchedule,
+    initialDailySlotFailures: state.dailySlotFailures,
     initialCloudSettings: state.cloudSettings,
     initialDeltaProbe: state.lastDeltaProbe,
     initialProcessedCsvHashes: state.processedCsvHashes,
@@ -829,11 +919,12 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       channelDriver: initialDriver,
     },
     onConfigPersist: (cfg) => {
-      syncProdProfileFromLiveConfig(cfg);
+      syncProdProfileFromLiveConfig(cfg, { preserveRotatedCreds: preserveProdProfileCredsInPersist });
       persistNow(cfg);
     },
     onCloudSettingsPersist: (cs) => patchState("cloudSettings", cs ? { ...cs } : undefined),
     onDailySchedulePersist: (s) => patchState("dailySchedule", { ...s }),
+    onDailySlotFailuresPersist: (f) => patchState("dailySlotFailures", { ...f }),
     notifyDesktop: opts.transport ? undefined : sendMacDesktopNotification,
     onDeltaProbePersist: (s) => patchState("lastDeltaProbe", { ...s }),
     onProcessedCsvHashesPersist: (h) => patchState("processedCsvHashes", { ...h }),
@@ -882,21 +973,37 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onChange: () => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
     executor: async (task) => {
       const p = task.payload;
-      if (task.kind === "sync_orders") return engine.runOrdersAndStockCruise({ pullOnly: p.pullOnly === true });
-      if (task.kind === "sync_stock") {
-        return engine.runSafeStockCruise({
-          ...(typeof p.horizonDays === "number" ? { horizonDays: p.horizonDays } : {}),
-          ...(isRecord(p.shareWeights) ? { shareWeights: p.shareWeights as Record<string, number> } : {}),
-        });
+      switch (task.kind) {
+        case "sync_orders":
+          return engine.runOrdersAndStockCruise({ pullOnly: p.pullOnly === true });
+        case "sync_stock":
+          return engine.runSafeStockCruise({
+            ...(typeof p.horizonDays === "number" ? { horizonDays: p.horizonDays } : {}),
+            ...(isRecord(p.shareWeights) ? { shareWeights: p.shareWeights as Record<string, number> } : {}),
+          });
+        case "dispatch":
+          return engine.executeDispatchWave(parseDispatchOptions(p, true));
+        case "reconcile":
+          return engine.reconcileParcelsAndBills();
+        case "address_sync": {
+          const parsed = parseWeaverAddressSyncAction(p);
+          if (!parsed.ok) throw new Error(parsed.message);
+          return engine.prepareWeaverAddressSync(parsed.action);
+        }
+        case "create_product": {
+          const spec = (p.spec ?? p) as unknown as DoudianListingDraftSpec;
+          if (!spec || typeof spec !== "object" || !Array.isArray(spec.skus)) {
+            throw new Error("建品任务缺少合法的 spec 与 skus 数组");
+          }
+          const check = validateDoudianListingDraft(spec);
+          if (!check.valid) throw new Error(check.errors.join("；"));
+          return engine.createProductFromTemplate(spec);
+        }
+        default: {
+          const _exhaustive: never = task.kind;
+          throw new Error(`未知的工作站任务类型：${String(_exhaustive)}`);
+        }
       }
-      if (task.kind === "dispatch") return engine.executeDispatchWave(parseDispatchOptions(p, true));
-      if (task.kind === "reconcile") return engine.reconcileParcelsAndBills();
-      if (task.kind === "address_sync") {
-        const parsed = parseWeaverAddressSyncAction(p);
-        if (!parsed.ok) throw new Error(parsed.message);
-        return engine.prepareWeaverAddressSync(parsed.action);
-      }
-      return engine.createProductFromTemplate((p.spec ?? p) as unknown as DoudianListingDraftSpec);
     },
   });
   taskQueueRef = taskQueue;
@@ -1009,17 +1116,39 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         message: "生产防劫持锁已开启，禁止测试页静默改写工作站网关；如需本地演练请使用环境切换功能显式切换",
       });
     }
+    if (
+      typeof body.cloudEndpointUrl === "string" &&
+      body.cloudEndpointUrl.trim() !== "" &&
+      liveBefore.cloudEndpointUrl.trim() !== "" &&
+      inferEnvStageFromUrl(body.cloudEndpointUrl) !== inferEnvStageFromUrl(liveBefore.cloudEndpointUrl)
+    ) {
+      return sendJson(res, 409, {
+        ok: false,
+        code: "ENV_STAGE_SWITCH_REQUIRED",
+        message: "跨环境阶段切换请通过 /api/workstation/switch-env 执行，以保障待跑队列、WAL 与运行时槽位隔离",
+      });
+    }
     if (typeof body.cloudAdminToken === "string") body.cloudAdminToken = body.cloudAdminToken.trim();
     if (typeof body.deviceId === "string") body.deviceId = body.deviceId.trim();
     if (typeof body.deviceRefreshToken === "string") body.deviceRefreshToken = body.deviceRefreshToken.trim();
-    const snap = engine.updateConfig(body as Partial<WorkstationConfig>);
+    const preserveProdProfileCreds =
+      body.cloudAdminToken === undefined &&
+      body.deviceRefreshToken === undefined &&
+      body.deviceId === undefined;
+    let snap: ReturnType<WorkstationAutopilotEngine["updateConfig"]>;
+    preserveProdProfileCredsInPersist = preserveProdProfileCreds;
+    try {
+      snap = engine.updateConfig(body as Partial<WorkstationConfig>);
+    } finally {
+      preserveProdProfileCredsInPersist = false;
+    }
     const liveAfter = engine.getConfig();
     cloudEndpointUrl = liveAfter.cloudEndpointUrl.trim();
     cloudAdminToken = liveAfter.cloudAdminToken.trim();
     deviceId = (liveAfter.deviceId ?? "").trim();
     deviceRefreshToken = (liveAfter.deviceRefreshToken ?? "").trim();
     if (inferEnvStageFromUrl(cloudEndpointUrl) === "prod") {
-      syncProdProfileFromLiveConfig(liveAfter);
+      syncProdProfileFromLiveConfig(liveAfter, { preserveRotatedCreds: preserveProdProfileCreds });
       persistNow(liveAfter);
     }
     if (body.autopilotEnabled === true) {
@@ -1090,22 +1219,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
   const swapEnvRuntimeSlot = (fromStage: EnvRuntimeSlotKey, toStage: EnvRuntimeSlotKey) => {
     if (fromStage === toStage) return;
-    const outgoing: PersistedEnvRuntimeSlot = {
+    const outgoing = buildEnvRuntimeSlotFromSource({
       ...engine.exportEnvironmentRuntimeSlot(),
       ...(Object.keys(egoDriver.getSyncCursors()).length ? { syncCursors: egoDriver.getSyncCursors() } : {}),
-    };
+    });
     if (Object.keys(outgoing).length > 0) state.envSlots[fromStage] = outgoing;
     else delete state.envSlots[fromStage];
     const incoming: PersistedEnvRuntimeSlot = state.envSlots[toStage] ?? {};
     egoDriver.setSyncCursors(incoming.syncCursors);
     engine.swapEnvironmentRuntimeSlot(incoming);
-    state.dailySchedule = { ...(incoming.dailySchedule ?? {}) };
-    state.syncCursors = { ...(incoming.syncCursors ?? {}) };
-    state.lastDeltaProbe = incoming.lastDeltaProbe ? { ...incoming.lastDeltaProbe } : undefined;
-    state.lastAutoStockCruiseAt = incoming.lastAutoStockCruiseAt;
-    state.lastSyncedTargetStockBySku = incoming.lastSyncedTargetStockBySku ? { ...incoming.lastSyncedTargetStockBySku } : undefined;
-    state.cloudSettings = incoming.cloudSettings ? { ...incoming.cloudSettings } : undefined;
-    state.processedCsvHashes = { ...(incoming.processedCsvHashes ?? {}) };
+    applyEnvSlotToState(incoming);
   };
 
   type SwitchEnvStepRecord = { id: string; label: string; ok: boolean; durationMs: number };
@@ -1170,35 +1293,42 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       return sendJson(res, 409, { ok: false, code: "SWITCH_ENV_IN_PROGRESS", message: "正在切换云端环境，请稍候完成后再试" });
     }
     const prevStage = engine.getCloudEnvStage();
-    const queueCounts = taskQueue.getSnapshot().counts;
-    if (engine.isRunning() || queueCounts.running > 0) {
-      return sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行任务，请等待当前任务完成后再切换云端环境" });
-    }
-    if (target !== prevStage) {
-      const pendingCrossEnvCount = queueCounts.queued + queueCounts.retrying + queueCounts.paused_auth + queueCounts.paused_captcha;
-      if (pendingCrossEnvCount > 0) {
-        return sendJson(res, 409, {
-          ok: false,
-          code: "WORKSTATION_BUSY",
-          message: `当前环境队列仍有 ${pendingCrossEnvCount} 条待处理任务，请先执行完或清空队列后再切换云端环境`,
-        });
+    const rejectIfSwitchEnvBlocked = (): boolean => {
+      const queueCounts = taskQueue.getSnapshot().counts;
+      if (engine.isRunning() || queueCounts.running > 0) {
+        sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行任务，请等待当前任务完成后再切换云端环境" });
+        return true;
       }
-      if (resolvedDispatchWalPath) {
-        let hasUnresolvedWal = false;
-        try {
-          hasUnresolvedWal = Object.keys(loadDispatchCheckpoints(resolvedDispatchWalPath)).length > 0;
-        } catch {
-          hasUnresolvedWal = true;
-        }
-        if (hasUnresolvedWal) {
-          return sendJson(res, 409, {
+      if (target !== prevStage) {
+        const pendingCrossEnvCount = queueCounts.queued + queueCounts.retrying + queueCounts.paused_auth + queueCounts.paused_captcha;
+        if (pendingCrossEnvCount > 0) {
+          sendJson(res, 409, {
             ok: false,
-            code: "DISPATCH_WAL_STUCK",
-            message: "当前环境存在未核销的发件 WAL 检查点，请先在当前环境核实并解除后再切换云端环境",
+            code: "WORKSTATION_BUSY",
+            message: `当前环境队列仍有 ${pendingCrossEnvCount} 条待处理任务，请先执行完或清空队列后再切换云端环境`,
           });
+          return true;
+        }
+        if (resolvedDispatchWalPath) {
+          let hasUnresolvedWal = false;
+          try {
+            hasUnresolvedWal = loadPendingDispatchCheckpoints(resolvedDispatchWalPath).length > 0;
+          } catch {
+            hasUnresolvedWal = true;
+          }
+          if (hasUnresolvedWal) {
+            sendJson(res, 409, {
+              ok: false,
+              code: "DISPATCH_WAL_STUCK",
+              message: "当前环境存在未核销的发件 WAL 检查点，请先在当前环境核实并解除后再切换云端环境",
+            });
+            return true;
+          }
         }
       }
-    }
+      return false;
+    };
+    if (rejectIfSwitchEnvBlocked()) return;
     switchEnvInFlight = true;
     try {
       if (target === "prod") {
@@ -1266,12 +1396,37 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
               message: "正式云端登录凭证已过期，请输入一次运营口令完成切换",
             });
           }
-          const refreshed = await probeSwitchCloud<{ token?: string; refreshToken?: string; deviceId?: string }>(
-            targetEndpoint,
-            "",
-            "admin.refreshSession",
-            { deviceId: candidateDeviceId, refreshToken: candidateRefreshToken },
-          );
+          const refreshed = await runSharedRefreshSession({
+            endpoint: targetEndpoint,
+            deviceId: candidateDeviceId,
+            refreshToken: candidateRefreshToken,
+            invokeRefresh: async () => {
+              const r = await probeSwitchCloud<{ token?: string; refreshToken?: string; deviceId?: string }>(
+                targetEndpoint,
+                "",
+                "admin.refreshSession",
+                { deviceId: candidateDeviceId, refreshToken: candidateRefreshToken },
+              );
+              if (!r.ok) return r;
+              const nextToken = typeof r.data?.token === "string" ? r.data.token.trim() : "";
+              if (!nextToken) {
+                return {
+                  ok: false,
+                  isAuthRejection: true,
+                  message: "30 天免密设备凭证已过期或已吊销，请输入一次运营口令重新授权",
+                };
+              }
+              const nextRefresh =
+                typeof r.data?.refreshToken === "string" && r.data.refreshToken.trim()
+                  ? r.data.refreshToken.trim()
+                  : candidateRefreshToken;
+              const nextDevId =
+                typeof r.data?.deviceId === "string" && r.data.deviceId.trim()
+                  ? r.data.deviceId.trim()
+                  : candidateDeviceId;
+              return { ok: true, token: nextToken, refreshToken: nextRefresh, deviceId: nextDevId };
+            },
+          });
           if (!refreshed.ok) {
             if (refreshed.isAuthRejection) {
               clearInvalidProdProfileCreds();
@@ -1287,26 +1442,9 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
               message: `正式云端免密续期请求失败：${refreshed.message}`,
             });
           }
-          const nextToken = typeof refreshed.data?.token === "string" ? refreshed.data.token.trim() : "";
-          if (!nextToken) {
-            clearInvalidProdProfileCreds();
-            return sendJson(res, 401, {
-              ok: false,
-              code: "PROD_AUTH_REQUIRED",
-              message: "30 天免密设备凭证已过期或已吊销，请输入一次运营口令重新授权",
-            });
-          }
-          const nextRefresh =
-            typeof refreshed.data?.refreshToken === "string" && refreshed.data.refreshToken.trim()
-              ? refreshed.data.refreshToken.trim()
-              : candidateRefreshToken;
-          const nextDevId =
-            typeof refreshed.data?.deviceId === "string" && refreshed.data.deviceId.trim()
-              ? refreshed.data.deviceId.trim()
-              : candidateDeviceId;
-          validToken = nextToken;
-          validDeviceId = nextDevId;
-          validRefreshToken = nextRefresh;
+          validToken = refreshed.token;
+          validDeviceId = refreshed.deviceId;
+          validRefreshToken = refreshed.refreshToken;
           state.prodProfile = buildProdProfile({
             cloudEndpointUrl: targetEndpoint,
             cloudAdminToken: validToken,
@@ -1315,6 +1453,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
             autopilotEnabled: state.prodProfile?.autopilotEnabled,
             autopilotMode: state.prodProfile?.autopilotMode,
           });
+          if (inferEnvStageFromUrl(engine.getConfig().cloudEndpointUrl) === "prod") {
+            cloudAdminToken = validToken;
+            deviceId = validDeviceId;
+            deviceRefreshToken = validRefreshToken;
+            engine.applyRefreshedCloudToken({
+              cloudAdminToken: validToken,
+              deviceId: validDeviceId,
+              deviceRefreshToken: validRefreshToken,
+            });
+          }
           persistNow();
 
           const verifyProbe = await probeSwitchCloud(targetEndpoint, validToken, "admin.getSettingsSnapshot", {});
@@ -1338,9 +1486,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
 
         const s2Start = Date.now();
         await httpCloudClient?.waitForIdle(2_000);
-        if (engine.isRunning() || taskQueue.getSnapshot().counts.running > 0) {
-          return sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行任务，请等待当前任务完成后再切换云端环境" });
-        }
+        if (rejectIfSwitchEnvBlocked()) return;
         const desiredAutopilot: boolean | undefined =
           typeof body.autopilotEnabled === "boolean"
             ? body.autopilotEnabled
@@ -1372,6 +1518,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
           autopilotMode: liveAfterBind.autopilotMode,
         });
         swapEnvRuntimeSlot(prevStage, "prod");
+        if (prevStage !== "prod" && resolvedDispatchWalPath) {
+          try {
+            clearSubmittedAuditCheckpoints(resolvedDispatchWalPath);
+          } catch {}
+        }
         persistNow();
         steps.push({ id: "bind_and_lock", label: "绑定正式网关并开启防劫持锁", ok: true, durationMs: Date.now() - s2Start });
 
@@ -1427,9 +1578,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       const steps: SwitchEnvStepRecord[] = [];
       const s1Start = Date.now();
       await httpCloudClient?.waitForIdle(2_000);
-      if (engine.isRunning() || taskQueue.getSnapshot().counts.running > 0) {
-        return sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行任务，请等待当前任务完成后再切换云端环境" });
-      }
+      if (rejectIfSwitchEnvBlocked()) return;
       const liveBefore = engine.getConfig();
       if (inferEnvStageFromUrl(liveBefore.cloudEndpointUrl) === "prod") {
         syncProdProfileFromLiveConfig(liveBefore);
@@ -1448,6 +1597,11 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         ...(pauseLiveAutopilot ? { autopilotEnabled: false } : {}),
       }, { deferSideEffects: true });
       swapEnvRuntimeSlot(prevStage, "local");
+      if (prevStage !== "local" && resolvedDispatchWalPath) {
+        try {
+          clearSubmittedAuditCheckpoints(resolvedDispatchWalPath);
+        } catch {}
+      }
       persistNow();
       steps.push({ id: "bind_local", label: "切换至本地演练网关（保留正式凭证）", ok: true, durationMs: Date.now() - s1Start });
 
@@ -1510,6 +1664,16 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
       if (!ignoreNonProdHijack) {
         if (rawCandidateUrl && rawCandidateUrl !== liveCfg.cloudEndpointUrl.trim()) {
           if (!isAllowedCloudEndpointUrl(rawCandidateUrl)) return badReq(res, `云端网关地址不在受信任白名单内：${rawCandidateUrl}`);
+          if (
+            liveCfg.cloudEndpointUrl.trim() !== "" &&
+            inferEnvStageFromUrl(rawCandidateUrl) !== inferEnvStageFromUrl(liveCfg.cloudEndpointUrl)
+          ) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: "ENV_STAGE_SWITCH_REQUIRED",
+              message: "自检接口禁止直接跨环境阶段切换云端网关，请使用 /api/workstation/switch-env",
+            });
+          }
           patch.cloudEndpointUrl = rawCandidateUrl; healedNotes.push("已自动更新云端网关地址");
         }
         if (typeof body.cloudAdminToken === "string" && body.cloudAdminToken.trim() && body.cloudAdminToken.trim() !== liveCfg.cloudAdminToken.trim()) {
@@ -1551,12 +1715,38 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     "POST /api/workstation/dispatch-wal/resolve": async (req, res) => {
       const body = await readJsonBody(req);
       const weaverId = typeof body.weaverId === "string" ? body.weaverId.trim() : "";
+      const checkpointKey = typeof body.checkpointKey === "string" ? body.checkpointKey.trim() : "";
+      const orderIds = Array.isArray(body.orderIds)
+        ? body.orderIds.map((x) => String(x ?? "").trim()).filter(Boolean)
+        : [];
       if (!weaverId) return badReq(res, "解除发件 WAL 卡单缺少必填字段 weaverId");
+      if (weaverId !== "wal_corrupt" && !checkpointKey && orderIds.length === 0) {
+        return badReq(res, "解除发件 WAL 卡单必须指定 checkpointKey 或 orderIds，禁止按织女 ID 全量解除");
+      }
       if (engine.isRunning()) {
         return sendJson(res, 409, { ok: false, code: "WORKSTATION_BUSY", message: "工作站正在执行发件或对账任务，请等待当前任务结束后再解除锁定" });
       }
-      const removed = removeDispatchCheckpoint(resolvedDispatchWalPath, weaverId);
-      engine.resolveDispatchWalStuck(weaverId, removed);
+      let removed: boolean;
+      try {
+        removed = removeDispatchCheckpoint(
+          resolvedDispatchWalPath,
+          weaverId,
+          weaverId === "wal_corrupt" ? undefined : (checkpointKey ? { checkpointKey } : { orderIds }),
+        );
+      } catch (err) {
+        if (errMsg(err).includes("AMBIGUOUS_WAL_CHECKPOINT")) {
+          return sendJson(res, 409, { ok: false, code: "AMBIGUOUS_WAL_CHECKPOINT", message: errMsg(err) });
+        }
+        throw err;
+      }
+      (engine.resolveDispatchWalStuck as (w: string, r?: boolean, o?: { checkpointKey?: string; orderIds?: readonly string[] }) => unknown)(
+        weaverId,
+        removed,
+        {
+          ...(checkpointKey ? { checkpointKey } : {}),
+          ...(orderIds.length > 0 ? { orderIds } : {}),
+        },
+      );
       okJson(res, buildStatePayload());
     },
     "GET /api/workstation/queue": (_req, res) => okJson(res, taskQueue.getSnapshot()),

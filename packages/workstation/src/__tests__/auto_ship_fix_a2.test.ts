@@ -979,7 +979,12 @@ test("[P0-13 & Crash Recovery & P1-06 & P2-01] saveDispatchCheckpoints throws on
       (err: unknown) => {
         assert.ok(err instanceof DispatchWalStuckError);
         assert.match(err.message, /^DISPATCH_WAL_STUCK:/);
-        assert.deepEqual(err.entries, [{ weaverId: "usr_stuck", weaverNo: "ZJ26108", orderIds: ["6948000000000000902"] }]);
+        assert.deepEqual(err.entries, [{
+          weaverId: "usr_stuck",
+          weaverNo: "ZJ26108",
+          orderIds: ["6948000000000000902"],
+          checkpointKey: "dispatch:usr_stuck:6948000000000000901,6948000000000000902",
+        }]);
         return true;
       },
     );

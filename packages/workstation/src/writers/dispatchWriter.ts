@@ -1,4 +1,5 @@
 import {
+  classifyWorkstationFault,
   decideDispatchRecovery,
   normalizeCarrierCode,
   type DispatchWaveOptions,
@@ -14,6 +15,8 @@ import {
   parseGroupOrderIds,
 } from "../domainHelpers.ts";
 import { AbortedBeforeSubmitError, type EgoBrowserTransport } from "../egoDriver.ts";
+import { errMsg } from "../fsUtils.ts";
+import { outcomeFromPostSubmitError } from "../outcome.ts";
 
 export { isUrgentDispatchGroup };
 
@@ -173,7 +176,26 @@ export async function runDispatchWaveWriter(
           haltedEarly = true;
           break;
         }
-        throw err;
+        const msg = errMsg(err);
+        if (/LIVE_DOUDIAN_WRITE_BLOCKED/.test(msg) || Boolean(detectDispatchRiskError(msg))) {
+          throw err;
+        }
+        const faultCode = classifyWorkstationFault(err).code;
+        const isPhase3OrPostBooking = /Phase\s*3|after\s+booking/i.test(msg);
+        const isUncertainPostSubmit =
+          isPhase3OrPostBooking
+          || (beforeSubmitCalled && (
+            faultCode === "CDP_EVAL_TIMEOUT"
+            || faultCode === "CDP_BROWSER_DISCONNECTED"
+            || /CDP_EVAL_TIMEOUT|CDP_BROWSER_DISCONNECTED/i.test(msg)
+          ));
+        if (!isUncertainPostSubmit) {
+          throw err;
+        }
+        const out = outcomeFromPostSubmitError(err);
+        block(`下单结果未确认（${out.reason}），已按不确定态 Fail-Closed 暂停本波防重发`);
+        haltedEarly = true;
+        break;
       }
 
       const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({

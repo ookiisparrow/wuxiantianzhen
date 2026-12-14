@@ -37,8 +37,10 @@ test("S-01: Multi-SKU order emits parentExternalOrderId and aftersale/parcel par
   });
   assert.deepEqual(
     parsedOrders.rows.map((r) => [r.externalOrderId, r.parentExternalOrderId]),
-    [[child1, parentId], [child2, parentId], ["6948123456789020000_1", "6948123456789020000"], ["6948123456789020000_2", "6948123456789020000"]],
+    [[child1, parentId], [child2, parentId]],
   );
+  assert.equal(parsedOrders.skippedMissingChildIdCount, 1);
+  assert.deepEqual(parsedOrders.missingChildIdOrderIds, ["6948123456789020000"]);
 
   const parsedAfter = parseDoudianAftersaleListJson({ data: { items: [makeAftersaleJson(parentId, "退款中", {}, { sku_order_id: child1 })] } });
   assert.equal(parsedAfter.rows.length, 1);
@@ -499,6 +501,9 @@ test("Q-08: Self-check never caches red reports, bypasses cache on heal, reads d
     const r2 = await ws.engine.runSelfCheck({ mode: "light", force: false });
     assert.equal(r2.fromCache, false); assert.equal(r2.status, "red");
     simAuthExpired = false;
+    const rPaused = await ws.engine.runSelfCheck({ mode: "light", force: false });
+    assert.equal(rPaused.status, "red");
+    ws.engine.clearRiskPause();
     const r3 = await ws.engine.runSelfCheck({ mode: "light", force: false });
     assert.equal(r3.fromCache, false); assert.equal(r3.status, "green");
     assert.equal(ws.engine.getSnapshot().config.channelDriver, "doudian_openapi");
@@ -623,7 +628,11 @@ test("Wave 3 (P1-20..P1-24): Workstation queue idempotency/retry reconcile, clon
   const oa = new DoudianOpenApiDriver({ config: { appKey: "k_test", appSecret: "sec_test", accessToken: "tok_test" }, transport: oaTransport });
   assert.equal((await oa.prepareWeaverAddressSync({ kind: "verify_delete_3locks", weaverNo: "ZJ2601", inFlightPackageCount: 0 })).safeToDelete, false);
 
-  const billParsed = parseDoudianShippingBillJson({ data: { list: [{ id: "r_cancel", chargeNo: "77001", settlementAmount: -300, settlementAmountYuan: "-3", extendMap: { charge_node: "ONLINE-DELIVER_Order_Canceled" } }, { id: "r_adj", logisticsNo: "YT999", settlementAmountYuan: "-1.20" }, { id: "r_bad_unit", logisticsNo: "YT999", settlementAmount: 5 }] } });
+  const bareBadUnitParsed = parseDoudianShippingBillJson({ data: { list: [{ id: "r_bad_unit", logisticsNo: "YT999", settlementAmount: 5 }] } });
+  assert.equal(bareBadUnitParsed.bills.length, 0);
+  assert.equal(bareBadUnitParsed.errors.length, 1);
+
+  const billParsed = parseDoudianShippingBillJson({ data: { list: [{ id: "r_cancel", chargeNo: "77001", settlementAmount: -300, settlementAmountYuan: "-3", extendMap: { charge_node: "ONLINE-DELIVER_Order_Canceled" } }, { id: "r_adj", logisticsNo: "YT999", settlementAmountYuan: "-1.20" }, { id: "r_yuan_explicit", logisticsNo: "YT999", settlementAmount: 5, amountUnit: "yuan" }] } });
   assert.equal(billParsed.cancelledRefundRowsSkipped, 0); assert.equal(billParsed.bills.length, 3);
   const ytBills = billParsed.bills.filter((b) => b.trackingNo === "YT999");
   assert.equal(ytBills[0]?.totalCostFen, 500); assert.equal(ytBills[1]?.totalCostFen, -120);

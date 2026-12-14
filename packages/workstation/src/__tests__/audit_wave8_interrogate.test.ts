@@ -602,7 +602,8 @@ test("[A-F7a] concurrent runDeltaProbe setting riskPaused aborts in-flight runSa
     async ({ engine }) => {
       const cruiseP = engine.runSafeStockCruise();
       await sku1StartedP;
-      await engine.runDeltaProbe();
+      await assert.rejects(() => engine.runDeltaProbe(), /工作站正忙/);
+      (engine as unknown as { tripRisk: (k: "captcha", d: string) => void }).tripRisk("captcha", "mid-cruise captcha risk");
       assert.equal(engine.getSnapshot().riskPaused?.kind, "captcha");
       releaseSku1();
       await cruiseP;
@@ -672,7 +673,8 @@ test("[A-F7a] concurrent runDeltaProbe setting riskPaused aborts in-flight runSa
   try {
     const cruiseP = oaEngine.runSafeStockCruise();
     await openApiSku1StartedP;
-    await oaEngine.runDeltaProbe();
+    await assert.rejects(() => oaEngine.runDeltaProbe(), /工作站正忙/);
+    (oaEngine as unknown as { tripRisk: (k: "captcha", d: string) => void }).tripRisk("captcha", "mid-cruise captcha risk");
     assert.equal(oaEngine.getSnapshot().riskPaused?.kind, "captcha");
     releaseOpenApiSku1();
     await cruiseP;
@@ -1820,8 +1822,9 @@ test("[B-B4] probeRiskRecovery checks riskPaused identity before clearing and ru
 
     await assert.rejects(() => engine.runOrdersAndStockCruise({ pullOnly: true }), /工作站正忙|WORKSTATION_BUSY/);
 
-    // Trip a newer auth_expired pause via runDeltaProbe while probeRiskRecovery is still in flight
-    await engine.runDeltaProbe();
+    // Concurrent runDeltaProbe is rejected while riskPaused / riskProbeInFlight; simulate a newer auth_expired trip mid-probe
+    await assert.rejects(() => engine.runDeltaProbe(), /RISK_PAUSED|工作站正忙/);
+    (engine as unknown as { tripRisk: (k: "auth_expired", d: string) => void }).tripRisk("auth_expired", "newer auth expiry during probe");
     assert.equal(engine.getSnapshot().riskPaused?.kind, "auth_expired");
 
     releaseProbe();

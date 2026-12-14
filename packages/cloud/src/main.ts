@@ -37,6 +37,12 @@ const TIMER_TRIGGER_TO_ACTION: Record<string, string> = {
   fiveMinWatchdog: "cron.fiveMinuteWatchdog", dailySettle0200: "cron.dailySettleAndReconcile",
   dueAndStockAlertDaily9am: "cron.dailyDueAndStockAlert", weeklyGovernanceMonday9am: "cron.weeklyGovernance",
 };
+class VerifiedTimerFailureError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VerifiedTimerFailureError";
+  }
+}
 const jsonHttp = (statusCode: number, bodyObj: unknown): CloudBaseHttpResponse => ({ isBase64Encoded: false, statusCode, headers: JSON_HEADERS, body: JSON.stringify(bodyObj) });
 const decodeEventBody = (e: Partial<CloudBaseHttpEvent>): string => (e.isBase64Encoded ? Buffer.from(e.body ?? "", "base64").toString("utf8") : String(e.body ?? ""));
 const errorCodeToHttpStatus = (code?: string): number => (code === ERROR_CODES.FORBIDDEN ? 403 : code === ERROR_CODES.VALIDATION_ERROR ? 400 : code === ERROR_CODES.NOT_FOUND ? 404 : 500);
@@ -181,11 +187,28 @@ export function createCloudMainHandler(deps: {
       }
       const resolvedAction = isKnownTimerTrigger ? TIMER_TRIGGER_TO_ACTION[triggerName]! : String(maybeRpc?.action ?? "");
       const resolvedApp: MiniProgramApp | undefined = resolvedAppid ? resolvedAppByAppId[resolvedAppid] : isProd ? undefined : maybeRpc?.app;
-      return await dispatchCloudAction(
+      const apiRes = await dispatchCloudAction(
         buildCtx({ app: resolvedApp, openid: resolvedOpenid, unionid: resolvedUnionid, invocationSource: hasMpContext ? "mp_client" : isVerifiedTimer ? "timer" : "http_gateway", adminToken: maybeRpc?.adminToken, reviewerToken: maybeRpc?.reviewerToken }),
         resolvedAction, (maybeRpc?.payload as Record<string, unknown>) ?? {},
       );
+      if (isVerifiedTimer) {
+        const hasSubtaskErrors = apiRes.ok && isPlainRecord(apiRes.data) && isPlainRecord(apiRes.data.errors) && Object.keys(apiRes.data.errors).length > 0;
+        if (!apiRes.ok || hasSubtaskErrors) {
+          const detail = !apiRes.ok
+            ? `${apiRes.code}: ${apiRes.message}`
+            : `subtask errors: ${JSON.stringify((apiRes.data as Record<string, unknown>).errors)}`;
+          throw new VerifiedTimerFailureError(`[CRON_FAILED] ${resolvedAction}: ${detail}`);
+        }
+      }
+      return apiRes;
     } catch (err: unknown) {
+      if (err instanceof VerifiedTimerFailureError) {
+        console.error(JSON.stringify({
+          level: "error", service: "wxtz-api", event: "cron_timer_failed",
+          triggerName: maybeRpc?.TriggerName, message: err.message,
+        }));
+        throw err;
+      }
       console.error(JSON.stringify({
         level: "error", service: "wxtz-api", event: "unhandled_main_error", isHttp: isHttpShape,
         ...(isHttpShape ? { httpMethod: maybeHttp?.httpMethod, path: maybeHttp?.path } : { action: maybeRpc?.action, triggerName: maybeRpc?.TriggerName }),

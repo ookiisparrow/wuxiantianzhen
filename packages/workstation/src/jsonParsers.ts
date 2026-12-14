@@ -27,14 +27,51 @@ export function normalizeDoudianEpochMs(raw: unknown): number | undefined {
   return ms >= Date.UTC(2020, 0, 1) ? ms : undefined;
 }
 
-function parseDoudianMoneyToFen(raw: unknown, assumeFenIfInt = true): number {
-  if (typeof raw === "number" && Number.isFinite(raw)) return assumeFenIfInt && Number.isSafeInteger(raw) ? raw : Math.round(raw * 100);
+function isPresentRaw(v: unknown): boolean {
+  return v !== undefined && v !== null && !(typeof v === "string" && v.trim() === "");
+}
+
+function parseStrictPositiveInt(raw: unknown, defaultWhenAbsent: number): number | null {
+  if (!isPresentRaw(raw)) return defaultWhenAbsent;
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 1 ? raw : null;
   if (typeof raw === "string") {
     const clean = raw.trim();
-    if (!clean) return 0;
-    return assumeFenIfInt && /^-?\d+$/.test(clean) ? Number.parseInt(clean, 10) : (parseYuanTextToFen(clean) ?? 0);
+    if (!/^\d+$/.test(clean)) return null;
+    const n = Number.parseInt(clean, 10);
+    return Number.isSafeInteger(n) && n >= 1 ? n : null;
   }
-  return 0;
+  return null;
+}
+
+function parseStrictNonNegInt(raw: unknown, defaultWhenAbsent: number | null): number | null {
+  if (!isPresentRaw(raw)) return defaultWhenAbsent;
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    if (!/^\d+$/.test(clean)) return null;
+    const n = Number.parseInt(clean, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function parseStrictOptionalMoneyFen(raw: unknown, assumeFenIfInt = true): number | null {
+  if (!isPresentRaw(raw)) return 0;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    if (assumeFenIfInt && !Number.isSafeInteger(raw)) return null;
+    return assumeFenIfInt ? raw : Math.round(raw * 100);
+  }
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    if (assumeFenIfInt && /^\d+$/.test(clean)) {
+      const n = Number.parseInt(clean, 10);
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    }
+    const fen = parseYuanTextToFen(clean);
+    return fen !== null && fen >= 0 ? fen : null;
+  }
+  return null;
 }
 
 function extractPayloadList(payload: unknown, ...dataKeys: string[]): unknown[] {
@@ -69,28 +106,41 @@ export function parseDoudianProductListJson(payload: unknown): ParsedDoudianProd
     if (!isRecord(item)) continue;
     const productId = asStr(item.product_id ?? item.id);
     if (!productId) continue;
+    const stockNum = parseStrictNonNegInt(item.stock_num ?? item.stock, 0);
+    const marketPriceFen = parseStrictOptionalMoneyFen(item.market_price, true);
+    const discountPriceFen = parseStrictOptionalMoneyFen(item.discount_price ?? item.price, true);
+    if (stockNum === null || marketPriceFen === null || discountPriceFen === null) continue;
     const title = asStr(item.name ?? item.title);
     const rawSkus = Array.isArray(item.skus) ? item.skus : Array.isArray(item.spec_prices) ? item.spec_prices : [];
     const skus: ParsedDoudianProductSku[] = [];
+    let invalidSkuField = false;
     for (const s of rawSkus) {
       if (!isRecord(s)) continue;
       const skuId = asStr(s.id ?? s.sku_id);
       if (!skuId) continue;
+      const skuStockNum = parseStrictNonNegInt(s.stock_num ?? s.stock, 0);
+      const rawSkuPrice = s.price ?? s.discount_price;
+      const parsedSkuPriceFen = parseStrictOptionalMoneyFen(rawSkuPrice, true);
+      if (skuStockNum === null || parsedSkuPriceFen === null) {
+        invalidSkuField = true;
+        break;
+      }
       const code = asStr(s.code ?? s.out_sku_id ?? s.merchant_sku_code);
-      const priceFen = s.price !== undefined || s.discount_price !== undefined ? Math.max(0, parseDoudianMoneyToFen(s.price ?? s.discount_price, true)) : undefined;
+      const priceFen = isPresentRaw(rawSkuPrice) ? parsedSkuPriceFen : undefined;
       const specText = Array.isArray(s.sell_properties)
         ? s.sell_properties.map((p) => (isRecord(p) ? asStr(p.value_name ?? p.name) : "")).filter(Boolean).join("/") : "";
-      skus.push({ skuId, ...(code ? { code } : {}), stockNum: Math.max(0, asInt(s.stock_num ?? s.stock) ?? 0), ...(priceFen !== undefined ? { priceFen } : {}), ...(specText ? { specText } : {}) });
+      skus.push({ skuId, ...(code ? { code } : {}), stockNum: skuStockNum, ...(priceFen !== undefined ? { priceFen } : {}), ...(specText ? { specText } : {}) });
     }
+    if (invalidSkuField) continue;
     const skuCode = asStr(item.out_product_id) || asStr(item.merchant_sku_code) || asStr(item.outer_product_id) || asStr(item.sku_code) ||
       (skus.length === 1 ? (skus[0]?.code ?? "") : "") || extractSkuCodeFromOrderRowText(title);
     const leafCid = asStr(item.leaf_cid ?? item.fourth_cid ?? item.third_cid);
     out.push({
       productId, title, skuCode,
       ...(asStr(item.img) ? { img: asStr(item.img) } : {}),
-      marketPriceFen: parseDoudianMoneyToFen(item.market_price, true),
-      discountPriceFen: parseDoudianMoneyToFen(item.discount_price ?? item.price, true),
-      stockNum: Math.max(0, asInt(item.stock_num ?? item.stock) ?? 0),
+      marketPriceFen,
+      discountPriceFen,
+      stockNum,
       presellType: asInt(item.presell_type) ?? 0,
       deliveryDelayDay: asInt(item.delivery_delay_day) ?? 0,
       ...(asStr(item.first_cid) ? { firstCid: asStr(item.first_cid) } : {}),
@@ -118,15 +168,20 @@ export function parseDoudianPreviewOnlineJson(payload: unknown): ParsedDoudianSk
     if (!isRecord(s)) continue;
     const skuId = asStr(s.id ?? s.sku_id);
     if (!skuId) continue;
+    const stockNum = parseStrictNonNegInt(s.stock_num ?? s.stock, null);
+    const stepStockNum = parseStrictNonNegInt(s.step_stock_num, 0);
+    const lockStockNum = parseStrictNonNegInt(s.lock_stock_num, 0);
+    const priceFen = parseStrictOptionalMoneyFen(s.price ?? s.discount_price, true);
+    if (stockNum === null || stepStockNum === null || lockStockNum === null || priceFen === null) return null;
     skus.push({
       skuId,
       code: asStr(s.code ?? s.out_sku_id ?? s.merchant_sku_code),
-      stockNum: Math.max(0, asInt(s.stock_num ?? s.stock) ?? 0),
-      stepStockNum: Math.max(0, asInt(s.step_stock_num) ?? 0),
-      lockStockNum: Math.max(0, asInt(s.lock_stock_num) ?? 0),
+      stockNum,
+      stepStockNum,
+      lockStockNum,
       skuType: asInt(s.sku_type) ?? 0,
       specDetailIds: Array.isArray(s.spec_detail_ids) ? s.spec_detail_ids.map(asInt).filter((n): n is number => n !== undefined) : [],
-      priceFen: Math.max(0, parseDoudianMoneyToFen(s.price ?? s.discount_price, true)),
+      priceFen,
       ...(typeof s.sku_status === "boolean" ? { skuStatus: s.sku_status } : {}),
     });
   }
@@ -140,6 +195,10 @@ export interface ParsedOrderListResult {
   rows: DouyinOrderCsvRow[];
   totalCount?: number;
   skippedMissingSkuCount: number;
+  skippedMissingChildIdCount?: number;
+  missingChildIdOrderIds?: string[];
+  skippedInvalidFieldCount?: number;
+  invalidFieldOrderIds?: string[];
   skuProductIds?: Record<string, string>;
 }
 
@@ -251,6 +310,10 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
   const rows: DouyinOrderCsvRow[] = [];
   const skuProductIds: Record<string, string> = {};
   let skippedMissingSkuCount = 0;
+  let skippedMissingChildIdCount = 0;
+  const missingChildIdOrderIds: string[] = [];
+  let skippedInvalidFieldCount = 0;
+  const invalidFieldOrderIds: string[] = [];
 
   for (const order of extractPayloadList(payload, "list")) {
     if (!isRecord(order)) continue;
@@ -289,9 +352,52 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
         ...(hasTransferReceiver ? ["已改地址"] : []),
       ]),
     ];
-    const totalPayFen = Math.max(0, parseDoudianMoneyToFen(order.pay_amount, true));
+    const parsedTotalPayFen = parseStrictOptionalMoneyFen(order.pay_amount, true);
     const items = Array.isArray(order.product_item) ? order.product_item.filter(isRecord)
       : Array.isArray(order.sku_order_list) ? order.sku_order_list.filter(isRecord) : [order];
+
+    if (items.length > 1) {
+      const activeItems = items.filter((it) => !isClosedDoudianChildSkuItem(it));
+      const seenChildIds = new Set<string>();
+      let invalidChildId = false;
+      for (const it of activeItems) {
+        const rawChildId = asStr(it.item_order_id ?? it.sku_order_id ?? it.sub_order_id ?? it.order_id);
+        if (!rawChildId || rawChildId === shopOrderId || seenChildIds.has(rawChildId)) {
+          invalidChildId = true;
+          break;
+        }
+        seenChildIds.add(rawChildId);
+      }
+      if (invalidChildId) {
+        skippedMissingChildIdCount++;
+        missingChildIdOrderIds.push(shopOrderId);
+        continue;
+      }
+    }
+
+    const activeItemNums = new Map<Record<string, unknown>, { qty: number; itemPayFen: number; comboAmtFen: number; hasItemPay: boolean; hasComboAmt: boolean }>();
+    let hasInvalidField = parsedTotalPayFen === null;
+    if (!hasInvalidField) {
+      for (const it of items) {
+        if (isClosedDoudianChildSkuItem(it)) continue;
+        const qty = parseStrictPositiveInt(it.combo_num ?? it.item_num ?? it.qty, 1);
+        const hasItemPay = isPresentRaw(it.pay_amount);
+        const itemPayFen = parseStrictOptionalMoneyFen(it.pay_amount, true);
+        const hasComboAmt = isPresentRaw(it.combo_amount);
+        const comboAmtFen = parseStrictOptionalMoneyFen(it.combo_amount, true);
+        if (qty === null || itemPayFen === null || comboAmtFen === null) {
+          hasInvalidField = true;
+          break;
+        }
+        activeItemNums.set(it, { qty, itemPayFen, comboAmtFen, hasItemPay, hasComboAmt });
+      }
+    }
+    if (hasInvalidField) {
+      skippedInvalidFieldCount++;
+      invalidFieldOrderIds.push(shopOrderId);
+      continue;
+    }
+    const totalPayFen = parsedTotalPayFen!;
 
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx]!;
@@ -307,16 +413,14 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       const itemPid = asStr(it.product_id ?? it.product_id_str);
       if (itemPid) skuProductIds[skuCode.trim().toUpperCase()] = itemPid;
       const rawChildId = asStr(it.item_order_id ?? it.sku_order_id ?? it.sub_order_id ?? it.order_id);
-      const itemOrderId = items.length === 1 ? (rawChildId || shopOrderId) : (rawChildId && rawChildId !== shopOrderId ? rawChildId : `${shopOrderId}_${idx + 1}`);
-      const qty = Math.max(1, asInt(it.combo_num ?? it.item_num ?? it.qty) ?? 1);
-      const hasItemPay = it.pay_amount !== undefined && it.pay_amount !== null && String(it.pay_amount).trim() !== "";
-      const hasComboAmt = it.combo_amount !== undefined && it.combo_amount !== null && String(it.combo_amount).trim() !== "";
-      const paidFen = Math.max(0,
-        hasItemPay ? parseDoudianMoneyToFen(it.pay_amount, true)
+      const itemOrderId = items.length === 1 ? (rawChildId || shopOrderId) : rawChildId;
+      const parsedNums = activeItemNums.get(it)!;
+      const qty = parsedNums.qty;
+      const paidFen =
+        parsedNums.hasItemPay ? parsedNums.itemPayFen
           : items.length === 1 && totalPayFen > 0 ? totalPayFen
-            : hasComboAmt ? parseDoudianMoneyToFen(it.combo_amount, true) * qty
-              : items.length === 1 ? totalPayFen : Math.round(totalPayFen / items.length),
-      );
+            : parsedNums.hasComboAmt ? parsedNums.comboAmtFen * qty
+              : items.length === 1 ? totalPayFen : Math.round(totalPayFen / items.length);
       const ssi = isRecord(it.sku_order_status_info) ? it.sku_order_status_info : undefined;
       const deadline = orderDeadline ?? normalizeDoudianEpochMs(ssi?.dead_line_time ?? ssi?.dead_line_time_v3 ?? ssi?.early_promise_deadline_time);
       const buyerNote = extractCustomNote(it, buyerWords, greetWords);
@@ -342,7 +446,14 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       });
     }
   }
-  return { rows, ...(totalCount !== undefined ? { totalCount } : {}), skippedMissingSkuCount, skuProductIds };
+  return {
+    rows,
+    ...(totalCount !== undefined ? { totalCount } : {}),
+    skippedMissingSkuCount,
+    ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
+    ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
+    skuProductIds,
+  };
 }
 
 // ============================================================================
@@ -589,21 +700,22 @@ export interface ParsedDoudianAddressEntry {
   isDefaultReturn: boolean; isSendDefault: boolean; afterSaleNote: string; canDeleteByPlatform: boolean;
 }
 export interface ParsedDoudianAddressBook {
-  addAddressBlockedToday: boolean; normalAddressCount: number; addresses: ParsedDoudianAddressEntry[];
+  addAddressBlockedToday: boolean; normalAddressCount: number; normalAddressCountKnown?: boolean; addresses: ParsedDoudianAddressEntry[];
 }
 
 export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddressBook {
-  if (!isRecord(payload)) return { addAddressBlockedToday: false, normalAddressCount: 0, addresses: [] };
+  if (!isRecord(payload)) return { addAddressBlockedToday: false, normalAddressCount: 0, normalAddressCountKnown: false, addresses: [] };
   const data = isRecord(payload.data) ? payload.data : payload;
   const addresses: ParsedDoudianAddressEntry[] = [];
+  const isExplicitZero = (v: unknown): boolean => v === 0 || v === false || (typeof v === "string" && v.trim() === "0");
+  const isExplicitFalse = (v: unknown): boolean => v === false || v === 0 || (typeof v === "string" && (v.trim() === "0" || v.trim().toLowerCase() === "false"));
+  const isExplicitTruthyFlag = (v: unknown): boolean => v === true || v === 1 || (typeof v === "string" && (v.trim() === "1" || v.trim().toLowerCase() === "true"));
   for (const item of extractPayloadList(payload, "address_list", "list")) {
     if (!isRecord(item)) continue;
     const id = asStr(item.id ?? item.address_id), userName = asStr(item.user_name ?? item.contact_name);
     if (!id && !userName) continue;
-    const pre = isRecord(item.operation_pre_check_info) ? item.operation_pre_check_info : {};
+    const pre = isRecord(item.operation_pre_check_info) ? item.operation_pre_check_info : null;
     const weaverNo = extractWeaverShortCode(userName);
-    const isExplicitZero = (v: unknown): boolean => v === 0 || v === false || (typeof v === "string" && v.trim() === "0");
-    const isExplicitFalse = (v: unknown): boolean => v === false || v === 0 || (typeof v === "string" && (v.trim() === "0" || v.trim().toLowerCase() === "false"));
     addresses.push({
       id, userName, ...(weaverNo ? { weaverNo } : {}),
       mobile: asStr(item.mobile ?? item.phone),
@@ -614,31 +726,42 @@ export function parseDoudianAddressListJson(payload: unknown): ParsedDoudianAddr
       isDefaultReturn: !isExplicitZero(item.is_default),
       isSendDefault: !isExplicitZero(item.is_send_default),
       afterSaleNote: asStr(item.after_sale_note ?? item.remark),
-      canDeleteByPlatform: !isExplicitFalse(pre.can_delete) && !isExplicitFalse(pre.allow_delete),
+      canDeleteByPlatform: pre !== null && (isExplicitTruthyFlag(pre.can_delete) || isExplicitTruthyFlag(pre.allow_delete)) && !isExplicitFalse(pre.can_delete) && !isExplicitFalse(pre.allow_delete),
     });
   }
+  const parsedNormalCount = asInt(data.normal_address_count ?? payload.normal_address_count ?? data.total ?? payload.total);
+  const normalAddressCountKnown = parsedNormalCount !== undefined && parsedNormalCount >= 0;
   return {
     addAddressBlockedToday: Boolean(data.add_address_block ?? payload.add_address_block),
-    normalAddressCount: asInt(data.normal_address_count ?? payload.normal_address_count ?? data.total ?? payload.total) ?? addresses.length,
+    normalAddressCount: normalAddressCountKnown ? parsedNormalCount : addresses.length,
+    normalAddressCountKnown,
     addresses,
   };
 }
 
 export function mergeDoudianAddressBookResponses(responses: ReadonlyArray<{ url: string; body: unknown }>): ParsedDoudianAddressBook {
   let addAddressBlockedToday = false, normalAddressCount = 0;
+  let sawListResponse = false, allCountsKnown = true;
   const byKey = new Map<string, ParsedDoudianAddressEntry>();
   for (const res of responses) {
     if (!res || !isRecord(res.body)) continue;
     const data = isRecord(res.body.data) ? res.body.data : res.body;
     if (Boolean(data.add_address_block ?? res.body.add_address_block)) addAddressBlockedToday = true;
     if (res.url.includes("shopAddressPreCheck")) continue;
+    sawListResponse = true;
     const parsed = parseDoudianAddressListJson(res.body);
+    if (parsed.normalAddressCountKnown === false) allCountsKnown = false;
     if (parsed.addAddressBlockedToday) addAddressBlockedToday = true;
     if (parsed.normalAddressCount > normalAddressCount) normalAddressCount = parsed.normalAddressCount;
     for (const addr of parsed.addresses) byKey.set(addr.id || `${addr.userName}|${addr.mobile}`, addr);
   }
   const addresses = [...byKey.values()];
-  return { addAddressBlockedToday, normalAddressCount: Math.max(normalAddressCount, addresses.length), addresses };
+  return {
+    addAddressBlockedToday,
+    normalAddressCount: Math.max(normalAddressCount, addresses.length),
+    normalAddressCountKnown: sawListResponse && allCountsKnown,
+    addresses,
+  };
 }
 
 export function evaluateJsonAddressDeleteLocks(input: {
@@ -654,11 +777,13 @@ export function evaluateJsonAddressDeleteLocks(input: {
   const matches = input.book.addresses.filter(
     (a) => cleanNo.length > 0 && (a.weaverNo?.toUpperCase() === cleanNo || extractWeaverShortCode(a.userName) === cleanNo || matchesWeaverAddressOption(a.userName, input.targetWeaverNo.trim())),
   );
+  const countUnknown = input.book.normalAddressCountKnown === false;
+  const bookIncomplete = countUnknown || input.book.normalAddressCount > input.book.addresses.length;
   const single = matches.length === 1 ? matches[0] : undefined;
   const known = typeof input.inFlightPackageCount === "number" && Number.isSafeInteger(input.inFlightPackageCount) && input.inFlightPackageCount >= 0;
   const lock1 = known && input.inFlightPackageCount === 0;
   const lock2 = Boolean(single) && !single!.isDefaultReturn && !single!.isSendDefault && single!.canDeleteByPlatform;
-  const lock3 = matches.length === 1;
+  const lock3 = !bookIncomplete && matches.length === 1;
   const locks: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }> = [
     {
       lockNo: 1, label: "锁 1 · 后台零在途抖店包裹", passed: lock1,
@@ -667,12 +792,16 @@ export function evaluateJsonAddressDeleteLocks(input: {
     {
       lockNo: 2, label: "锁 2 · JSON 精确核验非默认发/退货地址且平台允许删除 (is_default===0 && is_send_default===0 && can_delete)", passed: lock2,
       detail: !single ? "等待锁 3 唯一命中目标记录后核验" : lock2 ? "✅ is_default=0、is_send_default=0 且平台预检允许删除"
-        : !single.canDeleteByPlatform ? `⛔ 危险：抖店平台预检禁止删除地址 ${single.id}（operation_pre_check_info.can_delete=false）`
+        : !single.canDeleteByPlatform ? `⛔ 危险：抖店平台预检未放行或缺少 operation_pre_check_info.can_delete 显式许可，禁止删除地址 ${single.id}`
         : `⛔ 危险：地址 ${single.id} 为默认${single.isDefaultReturn ? "退货" : ""}${single.isSendDefault ? "发货" : ""}地址，严禁删除`,
     },
     {
       lockNo: 3, label: "锁 3 · 短码唯一命中 1 条地址记录", passed: lock3,
-      detail: lock3 ? `✅ 唯一命中 addressId=${single!.id}（${single!.userName}）` : matches.length === 0 ? `未在地址库 JSON 中找到短码 ${cleanNo}` : `⛔ 危险：短码 ${cleanNo} 命中 ${matches.length} 条重复记录，禁止删除`,
+      detail: countUnknown
+        ? `⛔ 地址簿缺少 normal_address_count/total 总数元数据，无法确认分页完整性，按 Fail-Closed 禁止删除`
+        : bookIncomplete
+          ? `⛔ 地址簿分页采集不完整（已抓 ${input.book.addresses.length} / 总计 ${input.book.normalAddressCount} 条），无法确认无重复地址，禁止删除`
+          : lock3 ? `✅ 唯一命中 addressId=${single!.id}（${single!.userName}）` : matches.length === 0 ? `未在地址库 JSON 中找到短码 ${cleanNo}` : `⛔ 危险：短码 ${cleanNo} 命中 ${matches.length} 条重复记录，禁止删除`,
     },
   ];
   return { safeToDelete: locks.every((l) => l.passed), ...(single ? { targetAddressId: single.id } : {}), locks };
@@ -712,12 +841,61 @@ export function parseDoudianShippingBillJson(payload: unknown): ParsedShippingBi
 
     const explicitYuan = asStr(row.settlementAmountYuan ?? row.settlementYuanAmount);
     const rawAmt = row.settlementAmount ?? row.amount ?? row.feeAmount;
+    const rawUnit = row.amountUnit === undefined || row.amountUnit === null || String(row.amountUnit).trim() === ""
+      ? undefined
+      : String(row.amountUnit).trim().toLowerCase();
+    if (rawUnit !== undefined && rawUnit !== "fen" && rawUnit !== "yuan") {
+      errors.push(`运单 ${trackingNo} 包含非法金额单位：${rawUnit}`);
+      continue;
+    }
+
+    const parseExplicitFen = (v: unknown): number | null => {
+      if (typeof v === "number") return Number.isSafeInteger(v) ? v : null;
+      if (typeof v === "string") {
+        const clean = v.trim();
+        if (!/^-?\d+$/.test(clean)) return null;
+        const parsedInt = Number.parseInt(clean, 10);
+        return Number.isSafeInteger(parsedInt) ? parsedInt : null;
+      }
+      return null;
+    };
+
     let amountFen: number | null = null;
-    if (explicitYuan) amountFen = parseYuanTextToFen(explicitYuan);
-    else if (typeof rawAmt === "string") amountFen = parseYuanTextToFen(rawAmt);
-    else if (typeof rawAmt === "number" && Number.isFinite(rawAmt)) {
-      const isFen = row.amountUnit === "fen" || (row.amountUnit !== "yuan" && (row.settlementAmountYuan !== undefined || row.settlementYuanAmount !== undefined || (row.chargeNo !== undefined && typeof row.settlementAmount === "number")));
-      amountFen = Number.isInteger(rawAmt) && isFen ? rawAmt : Math.round(rawAmt * 100);
+    if (explicitYuan) {
+      const yuanFen = parseYuanTextToFen(explicitYuan);
+      if (yuanFen === null) {
+        errors.push(`运单 ${trackingNo} 金额字段无效，无法解析运费`);
+        continue;
+      }
+      if (rawUnit === "fen" && rawAmt !== undefined && rawAmt !== null) {
+        const rawFen = parseExplicitFen(rawAmt);
+        if (rawFen === null || rawFen !== yuanFen) {
+          errors.push(`运单 ${trackingNo} 分/元金额字段冲突：settlementAmount=${String(rawAmt)} 与 settlementAmountYuan=${explicitYuan} 不一致`);
+          continue;
+        }
+      }
+      amountFen = yuanFen;
+    } else if (rawUnit === "fen") {
+      amountFen = parseExplicitFen(rawAmt);
+    } else if (rawUnit === "yuan") {
+      if (typeof rawAmt === "number" && Number.isFinite(rawAmt)) {
+        amountFen = parseYuanTextToFen(String(rawAmt));
+      } else if (typeof rawAmt === "string") {
+        amountFen = parseYuanTextToFen(rawAmt.trim());
+      }
+    } else {
+      if (typeof rawAmt === "string") {
+        const clean = rawAmt.trim();
+        if (/^-?\d+\.\d+$/.test(clean)) {
+          amountFen = parseYuanTextToFen(clean);
+        } else if (/^-?\d+$/.test(clean)) {
+          errors.push(`运单 ${trackingNo} 金额字段缺少显式单位（amountUnit 或 settlementAmountYuan），拒绝猜测整数金额：${String(rawAmt)}`);
+          continue;
+        }
+      } else if (typeof rawAmt === "number" && Number.isFinite(rawAmt)) {
+        errors.push(`运单 ${trackingNo} 金额字段缺少显式单位（amountUnit 或 settlementAmountYuan），拒绝猜测整数金额：${String(rawAmt)}`);
+        continue;
+      }
     }
     if (amountFen === null) { errors.push(`运单 ${trackingNo} 金额字段无效，无法解析运费`); continue; }
 
@@ -771,15 +949,30 @@ export function mergeDoudianProductResponses(responses: ReadonlyArray<{ url?: st
 export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedOrderListResult {
   const byOrderId = new Map<string, DouyinOrderCsvRow>();
   const skuProductIds: Record<string, string> = {};
-  let skippedMissingSkuCount = 0, totalCount: number | undefined;
+  const missingChildIdOrderIdSet = new Set<string>();
+  const invalidFieldOrderIdSet = new Set<string>();
+  let skippedMissingSkuCount = 0, skippedMissingChildIdCount = 0, skippedInvalidFieldCount = 0, totalCount: number | undefined;
   for (const r of responses) {
     const p = parseDoudianOrderSearchListJson(r.body);
     if (p.totalCount !== undefined) totalCount = totalCount === undefined ? p.totalCount : Math.max(totalCount, p.totalCount);
     skippedMissingSkuCount += p.skippedMissingSkuCount;
+    skippedMissingChildIdCount += p.skippedMissingChildIdCount ?? 0;
+    for (const oid of p.missingChildIdOrderIds ?? []) if (oid) missingChildIdOrderIdSet.add(oid);
+    skippedInvalidFieldCount += p.skippedInvalidFieldCount ?? 0;
+    for (const oid of p.invalidFieldOrderIds ?? []) if (oid) invalidFieldOrderIdSet.add(oid);
     for (const [k, v] of Object.entries(p.skuProductIds ?? {})) if (k && v) skuProductIds[k] = v;
-    for (const row of p.rows) if (!byOrderId.has(row.externalOrderId)) byOrderId.set(row.externalOrderId, row);
+    for (const row of p.rows) byOrderId.set(row.externalOrderId, row);
   }
-  return { rows: [...byOrderId.values()], ...(totalCount !== undefined ? { totalCount } : {}), skippedMissingSkuCount, skuProductIds };
+  const missingChildIdOrderIds = [...missingChildIdOrderIdSet];
+  const invalidFieldOrderIds = [...invalidFieldOrderIdSet];
+  return {
+    rows: [...byOrderId.values()],
+    ...(totalCount !== undefined ? { totalCount } : {}),
+    skippedMissingSkuCount,
+    ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
+    ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
+    skuProductIds,
+  };
 }
 
 export function mergeDoudianAftersaleResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedAftersaleListResult {

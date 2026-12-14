@@ -1,13 +1,13 @@
 # 抖店自动化系统上线待办清单（TODO）
 
-> 记录时间：2026-12-10 · 对应基线：Wave A + Wave B + Wave C 全量落地并完成 236 单测与 17 项隔离压测
+> 记录时间：2026-12-10 · 对应基线：Wave A + Wave B + Wave C 全量落地并完成 236 单测与 17 项隔离压测（截至当前版本，全仓已扩充至 600+ 单测，其中 `packages/workstation` 单测超过 260 项）
 
 ## P0 · 长期无人值守生产硬伤补齐
 
 - [x] **熔断停机与高危异常手机强提醒（防「静默停摆」）**
   - **已落地**：共享脱敏格式化模块 [alertWebhook.ts](file:///Users/sparrow/wuxiantianzhen/packages/shared/src/doudian/alertWebhook.ts) + 工作站 [alertNotifier.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/alertNotifier.ts)（支持飞书 / 企微 / 钉钉 / Bark / 自定义 Webhook，15 分钟同类型防轰炸冷却与脱敏）+ 总控台 `自动规则` 填址与一键测试按钮；覆盖 `riskPaused`、高危制作中退单、浏览器连续 3 次失联、发件拦停与每日发件/对账完成摘要。上线前仅需在总控台或环境变量 `WXTZ_ALERT_WEBHOOK_URL` 填入真实机器人地址并点 1 次「发测试提醒」。
 - [ ] **线上云端 5 个 SCF 定时触发器接入**
-  - **现状**：当前联调环境 `gengduomi-d2gx44r3jda1fb1c4` 使用 [cloudbaserc.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.json)，未挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 中的 5 个定时任务（`dispatchHourly`、`fiveMinWatchdog`、`dailySettle0200`、`dueAndStockAlertDaily9am`、`weeklyGovernanceMonday9am`）；已新增 `node scripts/doctor.mjs --prod` 生产前置门禁自检。
+  - **现状**：早期联调/预发环境 `gengduomi-d2gx44r3jda1fb1c4` 使用 [cloudbaserc.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.json)，未挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 中的 5 个定时任务（`dispatchHourly`、`fiveMinWatchdog`、`dailySettle0200`、`dueAndStockAlertDaily9am`、`weeklyGovernanceMonday9am`）；唯一正式微信云生产环境已确定为 `cloud1-d8g0zdtwsc86f0ed8`（与下方第 85 行及 `.agents/skills/release-wxtz/SKILL.md` 一致），且已新增 `node scripts/doctor.mjs --prod` 生产前置门禁自检。
   - **待线上执行**：正式投产前迁移至支持定时触发器的正式小程序云环境，替换 `cloudbaserc.prod.json` `envId` 与生产微信支付、快递 100 及强密钥环境变量（`WXTZ_ADMIN_JWT_SECRET`、`WXTZ_ADMIN_PASSCODE`、`WXTZ_BANK_CRYPTO_KEY`、`WXTZ_ALERT_WEBHOOK_URL`）。
 - [x] **常驻宿主机防休眠与离线心跳守卫（代码与脚本已落地，常驻机执行 1 条电源命令即可）**
   - **已落地**：[server.ts](file:///Users/sparrow/wuxiantianzhen/packages/workstation/src/server.ts) macOS 启动自动挂接 `caffeinate -i -s -w <pid>` 防休眠；[manage-daemons.mjs](file:///Users/sparrow/wuxiantianzhen/scripts/manage-daemons.mjs) `status` 自动检测 `pmset -g` 休眠策略并给出修复命令（`sudo pmset -c sleep 0 disksleep 0`）；工作站每 5 分钟上报 `admin.workstationHeartbeat`，云端 `cron.fiveMinuteWatchdog` 超过 30 分钟无心跳自动触发站内告警 + 短信 + Webhook 手机提醒，并在 `admin.systemHealthCheck` 展示在线状态。
@@ -40,7 +40,7 @@
 - [x] **P1-10 其余部分**：总控台「快递规则（主/兜底快递、单包运费上限）与发件/对账钟点、自动库存巡航」可视化配置表单与动态钟点展示（Round 3 `M8-04` 已落地）。
 - [x] **P1-11 其余部分**：`admin.holdPackage` 后台人工将未发货包裹转入 `manual_hold` 防自动发件的独立路由与总控台按钮（Round 3 `M8-05` 已落地）。
 - [x] **P2-02**：`douyinCsv.ts` 及浏览器端 `douyinCsvParse.js` 售后行补充索引 `parentExternalOrderId` 并对齐状态分类（Round 3 `M1-05` 已落地）。
-- [x] **P2-03**：`ariaHealer.ts` 自愈持久化与运行时热重载 `reloadLocators()` 已落地并补齐回归单测（Round 5）。
+- [x] **P2-03**：`ariaHealer.ts` 自愈持久化与基于文件 `mtime` 自动热重载（`DoudianEgoCdpDriver.getLocators()` / `loadEffectiveLocators()`）已落地并补齐回归单测（Round 5）。
 - [x] **P2-04**：Webhook 发送失败显式告警及熔断恢复后重置 15 分钟同类型告警冷却（Round 3 `M7-02` & Round 4 `M7-06`/`M7-07` 已闭环）。
 - [x] **P2-05**：快递 100 `"auto"` 承运商保护、织女自寄快递商采集与前缀推断、微信发货严禁伪造 `"ZTO"`（Round 4 `M3-01`/`M3-03` 已落地；生产短信端口仍按线上环境变量接入）。
 - [x] **P2-06 其余部分**：`registerCancelledPackageToWeaverStock` 同款多子单合并汇总入库，以及小程序快递 100 模糊超时重试封顶转挂起（Round 3 `M2-01` & Round 4 `M3-02`/`M3-08` 已落地）。
@@ -70,7 +70,8 @@
     - 观察发后 2.5s `parcelCenter` 回补是否存在宿主机与抖店服务器时钟偏移。
     - 核验 `prepareWeaverAddressSync` 退化到被动 CDP 且空响应时的地址簿兜底。
     - 核验合包新规则（同父单必合包、跨父单上限 `840` 分钟、单父单超限整包进 `manual_hold` 告警）、商家拒退（`27/29`）冻结待审、以及非 DOM 风控（导出加密/写接口验证）仅人工恢复的实操体验。
-  - [x] **生产云端 Webhook 与总控台双处配置闭环（代码已落地）**：总控台「自动规则」保存/清空/开关手机推送 Webhook 时已同步调用 `admin.setAlertWebhook` 持久化至云端 `config/alertWebhook` 并展示云端同步状态（`env` / `db` / `none`）；云端 `cron.fiveMinuteWatchdog` 与每日定时任务统一读取环境变量优先 + DB 兜底。上线前仍须在正式云环境挂载 `cloudbaserc.prod.json` 的 5 个 SCF 定时触发器。
+    - 上线无人值守前，在已登录抖店宿主执行一次运费账单只读抓包（`QuerySettlementList`），归档 1 份脱敏真实样本，核验线上报文是否稳定携带 `amountUnit` 或 `settlementAmountYuan`（若线上仅返回无单位整数 `settlementAmount`，先按实测字段补齐显式契约再切全自动）。
+  - [x] **生产云端 Webhook 与总控台双处配置闭环（代码已落地）**：总控台「自动规则」保存/清空/开关手机推送 Webhook 时已同步调用 `admin.setAlertWebhook` 持久化至云端 `config/alertWebhook` 并展示云端同步状态（`env` / `db` / `none`）；云端 `cron.fiveMinuteWatchdog` 与每日定时任务统一采用 DB 非空地址优先、清空地址自动回退环境变量 `WXTZ_ALERT_WEBHOOK_URL`、`enabled=false` 显式关闭，且生产 `doctor` 强校验。上线前仍须在正式云环境挂载 `cloudbaserc.prod.json` 的 5 个 SCF 定时触发器。
 
 ## 2026-12-12 Round 3 全量八模块自动化发货审核与完善记录
 
@@ -79,7 +80,7 @@
 - [x] **M1 · 订单与售后进件**：同父单子单退款隔离防误杀健康兄弟单、同批合成子单父单退款拦截、已有订单改址风控挂起、多片 `.zip` 订单/售后包 Fail-Closed 合并与 `spotCoolMin` 精确生效；浏览器端 [douyinCsvParse.js](file:///Users/sparrow/wuxiantianzhen/packages/admin/src/douyinCsvParse.js) 与 `@wxtz/shared` 完整对齐（`parentExternalOrderId`、`商家已拒绝`/`退款失败`/`拦截中`/`待审核`/`待处理`/`待仲裁` 判活、`doudianRiskTags`/`buyerNote`/`promisedShipDeadlineAt` 提取、关闭/退款行过滤）；[console.js](file:///Users/sparrow/wuxiantianzhen/packages/admin/src/console.js) 多分片导表先提交全部退单分片再提交订单分片并双向索引 `parentExternalOrderId`（`M1-05`）。
 - [x] **M2–M4 · 派单、履约与在线寄件内核**：强化派单锁与状态机流转保护、逐包运费一致性校验与发件防重放护栏、多单织女回补与发件链路加固。
 - [x] **M5–M6 · 售后拦截、撤件与调度队列**：`cancelled_made` 孤儿待揽收运单自动在 `admin.overview` 与心跳暴露、合包部分退单精准隔离、小程序预约取件并发退款自动撤回、调度时钟与故障恢复闭环加固。
-- [x] **M7 · 风控自愈、告警闭环与守护巡检**：新增云端 `admin.setAlertWebhook` 持久化（脱敏回显 + 环境变量优先）并在总控台「自动规则」打通本机 + 云端双端保存/清空/开关同步与状态指示（`M7-01`）；守护脚本休眠检测 Fail-Closed 收紧与看门狗告警全链路贯通。
+- [x] **M7 · 风控自愈、告警闭环与守护巡检**：新增云端 `admin.setAlertWebhook` 持久化（脱敏回显，DB 非空地址优先、清空地址自动回退环境变量 `WXTZ_ALERT_WEBHOOK_URL`、`enabled=false` 显式关闭，且生产 `doctor` 强校验）并在总控台「自动规则」打通本机 + 云端双端保存/清空/开关同步与状态指示（`M7-01`）；守护脚本休眠检测 Fail-Closed 收紧与看门狗告警全链路贯通。
 - [x] **M8 · 对账、复式账本与总控台人机协同**：抖店运费对账自动记入复式账本 `EXP_SHIPPING_PLATFORM`、复合 `billKey` 交换律与 JSON/CSV 跨源去重（`M8-01` / `M8-02`）；总控台运费账单分片改用 `chunkBillsByTrackingNo` 严禁同运单号跨片撕裂（`M8-03`）；开放 7 项工作站自动化参数（主/兜底快递、单包运费上限、对账与早/晚发件钟点、自动库存巡航）实时编辑与动态钟点展示（`M8-04`）；新增 `admin.holdPackage` 与总控台「暂挂防自动发件」拦截按钮（`M8-05`）；补齐全部 13 类工作站异常卡片的一键闭环操作，含 `dispatch_ready` 确认发件波次按钮（`M8-06`）。
 - [ ] **剩余生产投产运维项（仍须线上人工执行）**：
   - [ ] 正式云环境 `cloud1-d8g0zdtwsc86f0ed8` 挂载 [cloudbaserc.prod.json](file:///Users/sparrow/wuxiantianzhen/cloudbaserc.prod.json) 的 5 个 SCF 定时触发器（已在 Round 4 对齐 `Nodejs20.19` 与 `WXTZ_TCB_ENV_ID`），并补齐生产强密钥与微信模板 ID（以 `node scripts/doctor.mjs --prod` 全绿为准）。

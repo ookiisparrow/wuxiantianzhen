@@ -525,8 +525,10 @@ test("W2B-10 (S3-4 part 2): WAL recovery & post-dispatch backfill match syntheti
       ],
     }],
   });
-  const syntheticIds = parsed.rows.map((r) => r.externalOrderId);
-  assert.deepEqual(syntheticIds, [`${parentId}_1`, `${parentId}_2`]);
+  assert.equal(parsed.rows.length, 0);
+  assert.equal(parsed.skippedMissingChildIdCount, 1);
+  assert.deepEqual(parsed.missingChildIdOrderIds, [parentId]);
+  const syntheticIds = [`${parentId}_1`, `${parentId}_2`];
 
   await t.test("WAL crash recovery clears synthetic IDs when parcelCenter returns parent shop_order_id", async () => {
     await withTempDir("wxtz-w2b-s3-4a-", async (dir) => {

@@ -33,6 +33,7 @@ export interface RunWorkstationSelfCheckInput {
   syncCloudSettings: () => Promise<{ drifted: boolean; synced: boolean; note?: string }>;
   sendCloudHeartbeat?: () => Promise<boolean>;
   queueSnapshot?: TaskQueueSnapshot; activeCriticalExceptionCount: number; healedNotes?: string[]; nowFn?: () => number;
+  riskPaused?: { kind: "auth_expired" | "captcha"; source?: "doudian" | "cloud"; reason: string; manualOnly?: boolean } | null;
 }
 
 function findAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGroupItem) {
@@ -166,16 +167,26 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
       (g) => (!activeShopId || !g.doudianShopId || g.doudianShopId === activeShopId) && (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0,
     );
   };
+  let dispatchQueueFetchError: string | undefined;
   if (cloudReachable && input.cloud) {
+    let qRes: { groups?: DoudianDispatchGroupItem[] } | undefined;
+    let qErr: unknown;
     try {
-      const qRes = await input.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
+      qRes = await input.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
         ...(activeShopId ? { doudianShopId: activeShopId } : {}), onlyEligibleNow: false,
       });
-      overviewGroups = Array.isArray(qRes?.groups)
-        ? qRes.groups.filter((g) => (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0)
-        : await loadOverviewGroups();
-    } catch {
-      try { overviewGroups = await loadOverviewGroups(); } catch { overviewGroups = []; }
+    } catch (err) {
+      qErr = err;
+    }
+    if (!qErr && Array.isArray(qRes?.groups)) {
+      overviewGroups = qRes.groups.filter((g) => (g.unscheduledPackageCount ?? g.packageCount ?? parseGroupOrderIds(g).length) > 0);
+    } else {
+      try {
+        overviewGroups = await loadOverviewGroups();
+      } catch (ovErr) {
+        overviewGroups = [];
+        dispatchQueueFetchError = errMsg(ovErr) || (qErr ? errMsg(qErr) : "拉取云端待发队列失败");
+      }
     }
   }
 
@@ -191,6 +202,16 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     addItem("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", { status: "skipped", summary: "纯 OpenAPI 模式下由发件波次直调接口核对" });
   } else {
     await runCheck("doudian_session", "L2", "抖店会话与风控状态", async () => {
+      if (input.riskPaused && input.riskPaused.source !== "cloud") {
+        return {
+          status: "fail",
+          summary: input.riskPaused.manualOnly
+            ? "工作站处于人工风控熔断暂停态，已跳过抖店页面探测"
+            : "工作站处于风控熔断暂停态，已跳过抖店页面探测",
+          detail: input.riskPaused.reason,
+          hint: "请在 ego lite 完成登录/安全验证后，点击总控台「我已完成验证，恢复自动巡航」复核恢复。",
+        };
+      }
       let healedNote = "";
       try {
         let probe: Awaited<ReturnType<DoudianEgoCdpDriver["probeSessionAndAddressBook"]>>;
@@ -245,6 +266,14 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
 
     await runCheck("dispatch_weaver_aliases", "L3", "待发织女地址 1:1 匹配", () => {
       if (!doudianSessionOk || !addressBook) return { status: "skipped", summary: "抖店地址簿未就绪，已跳过匹配检查" };
+      if (dispatchQueueFetchError) {
+        return {
+          status: "fail",
+          summary: "拉取云端待发队列失败，无法核对待发织女地址匹配",
+          detail: dispatchQueueFetchError,
+          hint: "请检查云端网关连通性后重试。",
+        };
+      }
       if (overviewGroups.length === 0) return { status: "pass", summary: "当前 0 位待发织女，无需地址匹配" };
       const missing: string[] = [], duplicated: string[] = [], blocked: string[] = [], mismatched: string[] = [];
       for (const g of overviewGroups) {
@@ -276,6 +305,14 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
     await runCheck("dispatch_refund_collision", "L3", "待发单退货/售后碰撞核对", async () => {
       const allPendingOrderIds = [...new Set(overviewGroups.flatMap((g) => parseGroupOrderIds(g)))];
       if (!doudianSessionOk) return { status: "skipped", summary: "抖店会话未就绪，已跳过退单核对" };
+      if (dispatchQueueFetchError) {
+        return {
+          status: "fail",
+          summary: "拉取云端待发队列失败，无法核对待发单退货/售后碰撞",
+          detail: dispatchQueueFetchError,
+          hint: "请检查云端网关连通性后重试。",
+        };
+      }
       if (allPendingOrderIds.length === 0) return { status: "pass", summary: "当前 0 笔待发订单，无退单碰撞风险" };
       try {
         const af = await input.egoDriver.probeActiveAftersalesFast();
@@ -371,6 +408,14 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         });
       const candidate = eligible.find((x) => /^\d{15,22}$/.test(x.orderId));
       if (!domOk) return { status: "skipped", summary: "在线寄件页控件未通过校验，已跳过真单演练" };
+      if (dispatchQueueFetchError) {
+        return {
+          status: "fail",
+          summary: "拉取云端待发队列失败，无法核对真单填单演练候选订单",
+          detail: dispatchQueueFetchError,
+          hint: "请检查云端网关连通性后重试。",
+        };
+      }
       if (!candidate && eligible.length > 0) {
         return {
           status: "skipped",

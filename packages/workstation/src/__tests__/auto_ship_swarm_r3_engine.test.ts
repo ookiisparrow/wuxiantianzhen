@@ -739,7 +739,7 @@ test("M7-01, M7-02, M7-03, M7-04 & M8-06: cloud webhook sync, clearCooldown life
           await assert.rejects(() => engine.runDeltaProbe(), /CDP disconnected/);
           assert.equal(recoverCalls, 0);
           await assert.rejects(() => engine.runDeltaProbe(), /CDP disconnected/);
-          await assert.rejects(() => engine.runDeltaProbe(), /CDP disconnected/);
+          await assert.rejects(() => engine.runDeltaProbe(), /工作站正忙.*浏览器自动自愈恢复/);
           await new Promise((r) => setTimeout(r, 20));
           assert.equal(recoverCalls, 1, "concurrent disconnect failures must be single-flight guarded");
           resolveRecover({ recovered: true, stage: "app_restart", detail: "restarted cleanly" });

@@ -426,28 +426,31 @@ const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactIn
     if (!ord || typeof ord !== "object") continue;
     const shopOrderId = String(ord.shop_order_id || "").trim();
     const items = Array.isArray(ord.product_item) ? ord.product_item : [];
-    const itemEntries = items.map((p, idx) => {
-      const rawCid = String(p?.item_order_id || p?.sku_order_id || "").trim();
-      const syntheticId = shopOrderId ? shopOrderId + "_" + (idx + 1) : "";
-      const effId = rawCid && rawCid !== shopOrderId ? rawCid : (items.length > 1 && syntheticId ? syntheticId : (rawCid || shopOrderId));
-      return { item: p, rawCid, syntheticId, effId, closed: isClosedChildSkuItem(p), activeAftersale: hasActiveItemAftersale(p) };
+    const itemEntries = items.map((p) => {
+      const rawCid = String(p?.item_order_id || p?.sku_order_id || p?.sub_order_id || p?.order_id || "").trim();
+      const effId = rawCid || (items.length === 1 ? shopOrderId : "");
+      return { item: p, rawCid, effId, closed: isClosedChildSkuItem(p), activeAftersale: hasActiveItemAftersale(p) };
     });
     const matchedEntrySet = new Set();
     const matchedChildIds = [];
     for (const e of itemEntries) {
-      let hit = false;
-      if (e.rawCid && targetSet.has(e.rawCid)) { matchedChildIds.push(e.rawCid); hit = true; }
-      if (e.syntheticId && targetSet.has(e.syntheticId)) { matchedChildIds.push(e.syntheticId); hit = true; }
-      if (hit) matchedEntrySet.add(e);
+      if (e.rawCid && targetSet.has(e.rawCid)) {
+        matchedChildIds.push(e.rawCid);
+        matchedEntrySet.add(e);
+      }
     }
     const uniqueMatchedChildIds = [...new Set(matchedChildIds)];
     const matchedParent = Boolean(shopOrderId && targetSet.has(shopOrderId));
     const strippedTargets = shopOrderId ? (targetsByStrippedParent.get(shopOrderId) || []) : [];
-    const hitBySyntheticOnly = !matchedParent && uniqueMatchedChildIds.length === 0 && items.length === 0 && strippedTargets.length > 0;
-    if (!matchedParent && uniqueMatchedChildIds.length === 0 && !hitBySyntheticOnly) continue;
+    const unmatchedSyntheticTargets = strippedTargets.filter((tid) => !itemEntries.some((e) => e.rawCid === tid));
+    if (unmatchedSyntheticTargets.length > 0) {
+      riskAlerts.push("父单 " + (shopOrderId || unmatchedSyntheticTargets[0]) + " 命中历史合成子单号（" + unmatchedSyntheticTargets.join(",") + "），缺少真实子单号映射，禁止在线寄件提交（Fail-Closed）");
+      continue;
+    }
+    if (!matchedParent && uniqueMatchedChildIds.length === 0) continue;
     const hitIds = matchedParent
       ? [...new Set([...uniqueMatchedChildIds, shopOrderId])]
-      : (uniqueMatchedChildIds.length > 0 ? uniqueMatchedChildIds : [...strippedTargets]);
+      : uniqueMatchedChildIds;
     const ordStatusText = String(ord.order_status_info?.order_status_text || "");
     const cleanOrdStatusText = ordStatusText.replace(AFTERSALE_CLOSED_RE, "");
     const checkedEntries = !matchedParent && matchedEntrySet.size > 0 ? [...matchedEntrySet] : itemEntries;
@@ -457,6 +460,22 @@ const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactIn
       || (knownRefundSet && (hitIds.some((id) => knownRefundSet.has(id) || knownRefundSet.has(id.replace(/_\\d+$/, ""))) || (shopOrderId && knownRefundSet.has(shopOrderId))));
     if (isRefunded) { rowRefundedOrderIds.push(...hitIds); continue; }
     const labelId = shopOrderId || hitIds[0] || "";
+    if (items.length > 1) {
+      const activeEntries = itemEntries.filter((e) => !e.closed);
+      const seenActiveCids = new Set();
+      let invalidMultiChildIds = false;
+      for (const e of activeEntries) {
+        if (!e.rawCid || e.rawCid === shopOrderId || seenActiveCids.has(e.rawCid)) {
+          invalidMultiChildIds = true;
+          break;
+        }
+        seenActiveCids.add(e.rawCid);
+      }
+      if (invalidMultiChildIds) {
+        riskAlerts.push("多商品父单 " + labelId + " 缺少唯一真实子订单号（item_order_id / sku_order_id），禁止在线寄件提交（Fail-Closed）");
+        continue;
+      }
+    }
     if (!matchedParent && itemEntries.length > 0) {
       const uncoveredSiblings = itemEntries.filter((e) => !matchedEntrySet.has(e) && !e.closed);
       if (uncoveredSiblings.length > 0) {

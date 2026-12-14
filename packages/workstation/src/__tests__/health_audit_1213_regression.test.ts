@@ -426,13 +426,13 @@ test("[W-F4, W-F5, W-F6, W-F7ab, W-F10, W-F11b] Ambiguous RPC targets, WAL corru
     (ws.engine as unknown as { isRunning: () => boolean }).isRunning = () => flipped || origIsRunning();
     const res = await req("/api/workstation/dispatch-wal/resolve", {
       method: "POST",
-      body: { weaverId: "usr_w1" },
+      body: { weaverId: "usr_w1", checkpointKey: "reship:pkg_1" },
     });
     assert.equal(res.status, 200);
     flipped = true;
     const busyRes = await req("/api/workstation/dispatch-wal/resolve", {
       method: "POST",
-      body: { weaverId: "usr_w1" },
+      body: { weaverId: "usr_w1", checkpointKey: "reship:pkg_1" },
     });
     assert.equal(busyRes.status, 409);
   });

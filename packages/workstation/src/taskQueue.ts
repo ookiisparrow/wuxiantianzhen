@@ -25,6 +25,42 @@ export interface WorkstationTaskQueueOptions {
   nowFn?: () => number; onChange?: (snapshot: TaskQueueSnapshot) => void;
 }
 
+export interface TaskKindPolicy {
+  readonly retryable: boolean;
+  readonly defaultMaxAttempts: number;
+  readonly onCrash: "requeue" | "reconcile_first" | "dead_letter";
+  readonly confirmationTtlMs?: number;
+}
+
+export const TASK_POLICIES = {
+  sync_orders: { retryable: true, defaultMaxAttempts: 3, onCrash: "requeue" },
+  sync_stock: { retryable: true, defaultMaxAttempts: 3, onCrash: "requeue" },
+  reconcile: { retryable: true, defaultMaxAttempts: 3, onCrash: "requeue" },
+  address_sync: { retryable: true, defaultMaxAttempts: 2, onCrash: "requeue" },
+  dispatch: { retryable: true, defaultMaxAttempts: 3, onCrash: "reconcile_first", confirmationTtlMs: 2 * 60 * 60_000 },
+  create_product: { retryable: false, defaultMaxAttempts: 1, onCrash: "dead_letter" },
+} as const satisfies Record<WorkstationTaskKind, TaskKindPolicy>;
+
+function sanitizeExpiredConfirmation(task: WorkstationQueuedTask, now: number): WorkstationQueuedTask {
+  if (task.kind !== "dispatch" || task.payload.humanConfirmed !== true) return task;
+  const ttl = TASK_POLICIES.dispatch.confirmationTtlMs;
+  const confirmedAt =
+    typeof task.payload.humanConfirmedAt === "number" && Number.isFinite(task.payload.humanConfirmedAt)
+      ? task.payload.humanConfirmedAt
+      : task.createdAt;
+  if (now - confirmedAt > ttl) {
+    return {
+      ...task,
+      payload: {
+        ...task.payload,
+        humanConfirmed: false,
+        expiredHumanConfirmation: true,
+      },
+    };
+  }
+  return task;
+}
+
 const DEFAULT_BACKOFF_MS = [5_000, 15_000, 45_000] as const;
 const TASK_KINDS = new Set<WorkstationTaskKind>(["sync_orders", "sync_stock", "dispatch", "reconcile", "address_sync", "create_product"]);
 const TASK_STATUSES = new Set<WorkstationTaskStatus>(["queued", "running", "succeeded", "retrying", "paused_auth", "paused_captcha", "dead_letter"]);
@@ -157,14 +193,20 @@ export class WorkstationTaskQueue {
       ) {
         continue;
       }
-      const t: WorkstationQueuedTask = {
+      const kind = raw.kind as WorkstationTaskKind;
+      const policy = TASK_POLICIES[kind];
+      const parsedMaxAttempts =
+        typeof raw.maxAttempts === "number" && Number.isInteger(raw.maxAttempts) && raw.maxAttempts >= 1
+          ? raw.maxAttempts
+          : policy.defaultMaxAttempts;
+      const rawTask: WorkstationQueuedTask = {
         id: raw.id.trim(),
-        kind: raw.kind as WorkstationTaskKind,
+        kind,
         idempotencyKey: raw.idempotencyKey.trim(),
         payload: isRecord(raw.payload) ? raw.payload : {},
         status: raw.status as WorkstationTaskStatus,
         attempts: typeof raw.attempts === "number" && Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
-        maxAttempts: typeof raw.maxAttempts === "number" && Number.isInteger(raw.maxAttempts) && raw.maxAttempts >= 1 ? raw.maxAttempts : 3,
+        maxAttempts: policy.retryable ? parsedMaxAttempts : 1,
         createdAt: typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt) ? raw.createdAt : now,
         updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
         ...(typeof raw.nextRetryAt === "number" && Number.isFinite(raw.nextRetryAt) ? { nextRetryAt: raw.nextRetryAt } : {}),
@@ -172,23 +214,40 @@ export class WorkstationTaskQueue {
         ...(typeof raw.resultSummary === "string" ? { resultSummary: raw.resultSummary } : {}),
         ...(raw.requiresReconcileBeforeRetry === true ? { requiresReconcileBeforeRetry: true } : {}),
       };
+      const t = rawTask.status === "succeeded" ? rawTask : sanitizeExpiredConfirmation(rawTask, now);
       if (t.status !== "running") {
         validTasks.push(t);
         continue;
       }
-      if (t.kind === "dispatch") {
-        validTasks.push({
-          ...t,
-          status: "queued",
-          requiresReconcileBeforeRetry: true,
-          payload: { ...(t.payload ?? {}), reconcileBeforeDispatch: true },
-          updatedAt: now,
-          lastError: submitting
-            ? "recovered mid-submit: parcel-center reconciliation required before re-dispatch"
-            : t.lastError ?? "recovered dispatch task: reconcile parcel-center before re-dispatch",
-        });
-      } else {
-        validTasks.push({ ...t, status: "queued", updatedAt: now, lastError: t.lastError ?? "recovered after process restart" });
+      const onCrash: TaskKindPolicy["onCrash"] = policy.onCrash;
+      switch (onCrash) {
+        case "reconcile_first":
+          validTasks.push({
+            ...t,
+            status: "queued",
+            requiresReconcileBeforeRetry: true,
+            payload: { ...(t.payload ?? {}), reconcileBeforeDispatch: true },
+            updatedAt: now,
+            lastError: submitting
+              ? "recovered mid-submit: parcel-center reconciliation required before re-dispatch"
+              : t.lastError ?? "recovered dispatch task: reconcile parcel-center before re-dispatch",
+          });
+          break;
+        case "dead_letter":
+          validTasks.push({
+            ...t,
+            status: "dead_letter",
+            updatedAt: now,
+            lastError: "进程重启时不可幂等任务处于执行中，已移入死信队列防重复执行",
+          });
+          break;
+        case "requeue":
+          validTasks.push({ ...t, status: "queued", updatedAt: now, lastError: t.lastError ?? "recovered after process restart" });
+          break;
+        default: {
+          const _exhaustive: never = onCrash;
+          throw new Error(`Unsupported onCrash policy: ${String(_exhaustive)}`);
+        }
       }
     }
     this.tasks = validTasks;
@@ -231,10 +290,22 @@ export class WorkstationTaskQueue {
     const existing = this.tasks.find((t) => t.idempotencyKey === key && DEDUP_STATUSES.has(t.status));
     if (existing) return { task: { ...existing }, deduplicated: true };
     const now = this.now();
+    const policy = TASK_POLICIES[input.kind];
+    const maxAttempts = policy.retryable
+      ? Math.max(1, input.maxAttempts ?? this.opts.maxAttempts ?? policy.defaultMaxAttempts)
+      : 1;
+    let payload: Record<string, unknown> = input.payload ? { ...input.payload } : {};
+    if (
+      input.kind === "dispatch" &&
+      payload.humanConfirmed === true &&
+      (typeof payload.humanConfirmedAt !== "number" || !Number.isFinite(payload.humanConfirmedAt))
+    ) {
+      payload = { ...payload, humanConfirmedAt: now };
+    }
     const task: WorkstationQueuedTask = {
       id: `tsk_${now.toString(36)}_${crypto.randomBytes(3).toString("hex")}`, kind: input.kind,
-      idempotencyKey: key, payload: input.payload ?? {}, status: "queued", attempts: 0,
-      maxAttempts: Math.max(1, input.maxAttempts ?? this.opts.maxAttempts ?? 3), createdAt: now, updatedAt: now,
+      idempotencyKey: key, payload, status: "queued", attempts: 0,
+      maxAttempts, createdAt: now, updatedAt: now,
     };
     this.tasks.unshift(task);
     this.persist();
@@ -264,6 +335,13 @@ export class WorkstationTaskQueue {
     let resumedCount = 0;
     for (const t of this.tasks) {
       if (filterSet && !filterSet.has(t.id)) continue;
+      if (t.status !== "succeeded") {
+        const sanitized = sanitizeExpiredConfirmation(t, now);
+        if (sanitized !== t) {
+          t.payload = sanitized.payload;
+          t.updatedAt = now;
+        }
+      }
       if (!RESUMABLE_STATUSES.has(t.status)) continue;
       if (!includeDeadLetter && t.status === "dead_letter") continue;
       t.status = "queued";
@@ -306,6 +384,12 @@ export class WorkstationTaskQueue {
             await this.opts.reconcileBeforeDispatch({ ...next });
             delete next.requiresReconcileBeforeRetry;
           }
+          const sanitizedBeforeExec = sanitizeExpiredConfirmation(next, this.now());
+          if (sanitizedBeforeExec !== next) {
+            next.payload = sanitizedBeforeExec.payload;
+            next.updatedAt = this.now();
+            this.persist();
+          }
           const out = await this.opts.executor({ ...next });
           next.status = "succeeded";
           next.updatedAt = this.now();
@@ -316,6 +400,7 @@ export class WorkstationTaskQueue {
           succeeded++;
         } catch (err) {
           const kind = classifyTaskError(err);
+          const taskPolicy = TASK_POLICIES[next.kind];
           next.updatedAt = this.now();
           if (kind === "busy") {
             next.attempts = Math.max(0, next.attempts - 1);
@@ -326,8 +411,17 @@ export class WorkstationTaskQueue {
             break;
           }
           if (kind === "aborted") {
-            next.attempts = Math.max(0, next.attempts - 1);
             next.lastError = errMsg(err).slice(0, 300);
+            if (!taskPolicy.retryable) {
+              next.status = "dead_letter";
+              if (!this.disposed) {
+                const rk = this.opts.getRiskPauseKind?.();
+                this.breakerState = rk ? (rk === "auth_expired" ? "paused_auth" : "paused_captcha") : "paused_manual";
+              }
+              this.persist();
+              break;
+            }
+            next.attempts = Math.max(0, next.attempts - 1);
             if (next.kind === "dispatch") {
               next.requiresReconcileBeforeRetry = true;
               next.payload = { ...(next.payload ?? {}), reconcileBeforeDispatch: true };
@@ -356,7 +450,7 @@ export class WorkstationTaskQueue {
           if (kind === "auth" || kind === "captcha") {
             next.status = kind === "auth" ? "paused_auth" : "paused_captcha";
             this.breakerState = next.status;
-          } else if (kind === "fatal" || next.attempts >= next.maxAttempts) {
+          } else if (!taskPolicy.retryable || kind === "fatal" || next.attempts >= next.maxAttempts) {
             next.status = "dead_letter";
           } else {
             const backoffs = this.opts.retryBackoffMs ?? DEFAULT_BACKOFF_MS;
