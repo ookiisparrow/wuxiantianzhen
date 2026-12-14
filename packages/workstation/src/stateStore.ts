@@ -102,6 +102,8 @@ export interface DispatchWeaverCheckpoint {
   status: "submitting" | "pending_waybill_upload" | "submitted";
   trackingNos?: string[];
   waybills?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
+  packageId?: string;
+  failedCarrierCode?: string;
   updatedAt: number;
 }
 

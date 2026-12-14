@@ -8,7 +8,7 @@ import { batchLookupFulfillmentCards, DoudianEgoCdpDriver } from "../drivers/ego
 import { runWorkstationSelfCheck } from "../selfCheck.ts";
 import { runDispatchWaveWriter } from "../writers/dispatchWriter.ts";
 import { runProductCloneWriter } from "../writers/productCloneWriter.ts";
-import { makeDispatchGroup, makeDraftSpec, makeMockCloud, makeTransport, withTempDir } from "./_helpers.ts";
+import { makeDispatchGroup, makeDraftSpec, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 void test("RC1-a: 无云端客户端时热文件夹不得把订单表归档为已处理且必须报错", async () => {
   await withTempDir("wxtz-repro-rc1a-", async (dir) => {
@@ -98,10 +98,11 @@ void test("RC1-d: 发件 Phase 3 抛出 CDP_EVAL_TIMEOUT 时应按不确定态 f
     },
   });
 
-  const result = await runDispatchWaveWriter(
+  const result = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport,
       locators,
+      lockToken,
       groups: [makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26108", orderIds: ["6948000000000003001"] })],
       primaryCarrier: "韵达快递",
       fallbackCarrier: "中通快递",
@@ -109,7 +110,7 @@ void test("RC1-d: 发件 Phase 3 抛出 CDP_EVAL_TIMEOUT 时应按不确定态 f
       liveRefundedOrderIds: [],
     },
     { mode: "full_auto" },
-  );
+  ));
 
   assert.equal(result.haltedEarly, true, "Phase 3 超时不确定态应触发 haltedEarly fail-closed");
   assert.ok(result.blockedExceptions >= 1, "Phase 3 超时不确定态应记录阻断异常而非直接裸抛");

@@ -5,7 +5,7 @@ import { DoudianOpenApiDriver, type DoudianOpenApiTransport } from "../drivers/o
 import { DOUDIAN_DIRECT_REQUEST_JS, META_PARSER_JS } from "../ego/inPageSnippets.ts";
 import { createEgoCliTransport } from "../egoDriver.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
-import { createFakeEgoBin, makeCapture, makeMockCloud, makeTransport, withTempDir } from "./_helpers.ts";
+import { createFakeEgoBin, makeCapture, makeMockCloud, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 const TWIN_DOUDIAN = "http://127.0.0.1:3899";
 
@@ -295,11 +295,12 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     // 1) dryRunReset with mode="assist_fill" (L4 full self-check path) runs Track A RPC Phase 1, merges page 2 address & page 1+2 orders, never submits!
     process.env.PG3_SCENARIO = "multipage_ok";
     let beforeSubmitCalled = false;
-    const dryRes = await cliTransport.executeOnlinePostGroup({
+    const dryRes = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, mode: "assist_fill", dryRunReset: true },
       locators: loadEffectiveLocators().writers.onlinePost,
+      lockToken,
       beforeSubmitClick: async () => { beforeSubmitCalled = true; },
-    });
+    }));
     assert.equal(dryRes.ok, true);
     assert.equal(dryRes.submitted, false);
     assert.equal(dryRes.resetDone, true);
@@ -309,41 +310,45 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     assert.match(dryRes.firstSnapshot.selectedAddressText, /ZJ26108/);
 
     // 2) confirm_once runs Track A RPC Phase 1 and stops awaiting human confirmation
-    const confirmRes = await cliTransport.executeOnlinePostGroup({
+    const confirmRes = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, mode: "confirm_once" },
       locators: loadEffectiveLocators().writers.onlinePost,
+      lockToken,
       beforeSubmitClick: async () => { beforeSubmitCalled = true; },
-    });
+    }));
     assert.equal(confirmRes.ok, true);
     assert.equal(confirmRes.submitted, false);
     assert.equal(confirmRes.awaitingHumanConfirm, true);
     assert.equal(beforeSubmitCalled, false);
 
     // 3) full_auto runs Phase 1 + Phase 3 and harvests waybills from page 0 AND page 1 of searchPackageList!
-    const fullRes = await cliTransport.executeOnlinePostGroup({
+    const fullRes = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, mode: "full_auto" },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(fullRes.ok, true);
     assert.equal(fullRes.submitted, true);
     assert.deepEqual(fullRes.capturedTrackingNos.sort(), ["YD1000000001", "YD1000000002"]);
 
     // 4) Page 2 duplicate address is detected (never missed!) and blocks submit
     process.env.PG3_SCENARIO = "addr_page2_dup";
-    const dupRes = await cliTransport.executeOnlinePostGroup({
+    const dupRes = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, mode: "full_auto" },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(dupRes.submitted, false);
     assert.equal(dupRes.firstSnapshot.duplicateAddressDetected, true);
     assert.equal(dupRes.firstSnapshot.verifiedUniqueAddressCount, 2);
 
     // 5) Address pagination truncation pushes blockingAlert and blocks submit
     process.env.PG3_SCENARIO = "addr_truncated";
-    const truncRes = await cliTransport.executeOnlinePostGroup({
+    const truncRes = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, mode: "full_auto" },
       locators: loadEffectiveLocators().writers.onlinePost,
-    });
+      lockToken,
+    }));
     assert.equal(truncRes.submitted, false);
     assert.equal(truncRes.firstSnapshot.blockingAlerts.some((a) => /发件地址分页拉取不完整/.test(a)), true);
 

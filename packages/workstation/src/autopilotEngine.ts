@@ -38,6 +38,7 @@ import { BrowserSession, type BrowserLockToken } from "./browserSession.ts";
 import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { filterDispatchGroups, isUrgentDispatchGroup } from "./domainHelpers.ts";
+import { buildWalStuckExceptionPayloads } from "./drivers/dispatchWalReconciler.ts";
 import { batchLookupFulfillmentCards, isActiveHighRiskMakingCard, type DoudianEgoCdpDriver, type ReadonlyAuditSummary, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import {
   assertLiveDoudianWriteAllowed,
@@ -53,7 +54,7 @@ import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import { errMsg } from "./fsUtils.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "./rules/shipDefaults.ts";
 import { LIGHT_SELF_CHECK_COOLDOWN_MS, runWorkstationSelfCheck, type SelfCheckMode, type SelfCheckReport } from "./selfCheck.ts";
-import { DispatchWalStuckError, sanitizeCloudSettings, type PersistedDailySchedule, type PersistedDailySlotFailure, type PersistedDailySlotFailures, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
+import { DispatchWalStuckError, sanitizeCloudSettings, type DispatchWalStuckEntry, type PersistedDailySchedule, type PersistedDailySlotFailure, type PersistedDailySlotFailures, type PersistedEnvRuntimeSlot } from "./stateStore.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 import type { WorkstationDispatchWaveOptions } from "./writers/dispatchWriter.ts";
 
@@ -152,6 +153,7 @@ interface AutoReshipTasksResult {
     outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed";
     reason?: string;
   }>;
+  pendingWalEntries?: DispatchWalStuckEntry[];
 }
 
 type EgoDriverWithR3Extensions = DoudianEgoCdpDriver & {
@@ -159,8 +161,9 @@ type EgoDriverWithR3Extensions = DoudianEgoCdpDriver & {
     shouldAbort?: () => boolean;
     assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void;
     checkSameCloudEnv?: () => boolean;
+    lockToken?: BrowserLockToken;
   }) => Promise<AutoReshipTasksResult>;
-  cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): ReturnType<DoudianEgoCdpDriver["cancelScheduledPickup"]>;
+  cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): ReturnType<DoudianEgoCdpDriver["cancelScheduledPickup"]>;
 };
 
 const RISK_RECOVERY_BACKOFF_MS = [60_000, 120_000, 300_000] as const;
@@ -2595,7 +2598,7 @@ export class WorkstationAutopilotEngine {
         await this.processPendingAutoCancels(token, hasDueAutoCancel || triggeredByCloudPending ? undefined : pendingCancelIds);
       }
       if (!this.riskPaused && !this.isAborting()) {
-        await this.runAutoReshipIfEligible();
+        await this.runAutoReshipIfEligible(this.config.autopilotMode, token);
       }
       this.log("ok", res.captureMetrics?.deltaProbeShortCircuited
         ? `订单售后轻探针命中零增量短路（${res.captureMetrics.durationMs ?? 0}ms），已跳过全量翻页`
@@ -2647,7 +2650,7 @@ export class WorkstationAutopilotEngine {
     }
   }
 
-  private async runAutoReshipIfEligible(effectiveMode: WorkstationAutopilotMode = this.config.autopilotMode): Promise<AutoReshipTasksResult | null> {
+  private async runAutoReshipIfEligible(effectiveMode: WorkstationAutopilotMode = this.config.autopilotMode, lockToken?: BrowserLockToken): Promise<AutoReshipTasksResult | null> {
     if (effectiveMode !== "full_auto" || this.config.channelDriver !== "ego_cdp") return null;
     if (this.riskPaused || this.isAborting() || this.manualStopped) return null;
     const driver = this.opts.egoDriver as EgoDriverWithR3Extensions;
@@ -2661,6 +2664,7 @@ export class WorkstationAutopilotEngine {
       const res = await driver.executeAutoReshipTasks({
         shouldAbort: () => this.isAborting() || !checkSameCloudEnv(),
         checkSameCloudEnv,
+        ...(lockToken ? { lockToken } : {}),
         assertWriteAllowed: (action, weaverNo) => {
           this.assertEngineWriteAllowed(action, {
             sourceCloudEndpointUrl: srcEndpoint,
@@ -2674,6 +2678,10 @@ export class WorkstationAutopilotEngine {
           res.failed > 0 ? "warn" : "ok",
           `自动改派重发执行完成：尝试 ${res.attempted} 笔，成功改派 ${res.reshipped} 笔，已实揽跳过 ${res.alreadyPickedUp} 笔，失败 ${res.failed} 笔`,
         );
+      }
+      if (res.pendingWalEntries?.length) {
+        for (const card of buildWalStuckExceptionPayloads(res.pendingWalEntries)) this.pushException(card);
+        this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动换发 WAL 卡单阻断", `自动换发遗留 ${res.pendingWalEntries.length} 条未落库 WAL 检查点，已 Fail-Closed 锁止发件`, "critical");
       }
       if (res.failed > 0) {
         const failLines = (res.details ?? [])
@@ -2706,7 +2714,11 @@ export class WorkstationAutopilotEngine {
     } catch (err) {
       const msg = errMsg(err);
       const rk = classifyRiskOrAuthError(err);
-      if (rk) {
+      if (err instanceof DispatchWalStuckError) {
+        for (const card of buildWalStuckExceptionPayloads(err.entries)) this.pushException(card);
+        this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 自动换发 WAL 卡单阻断", err.message, "critical");
+        this.emit();
+      } else if (rk) {
         this.tripRisk(rk.kind, msg, rk.source === "cloud" ? { title: "运营后台登录已过期，自动任务已暂停", pauseOpts: { source: "cloud" } } : undefined);
       } else {
         this.log("warn", `自动改派重发执行异常：${msg}`);
@@ -2802,6 +2814,7 @@ export class WorkstationAutopilotEngine {
                   externalOrderId: oid,
                   trackingNo: item.trackingNo,
                   ...(weaverNo ? { weaverNo } : {}),
+                  lockToken: _token,
                 });
               } finally {
                 this.activeCancelPickupWeaverNo = undefined;
@@ -2900,7 +2913,7 @@ export class WorkstationAutopilotEngine {
 
   async runSafeStockCruise(opts?: { horizonDays?: number; shareWeights?: Record<string, number> }): Promise<StockSyncResult> {
     this.assertNotRiskPaused("stock_update");
-    return this.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async () => {
+    return this.runExclusive("sync_stock", "正在按产能水位与免税红线校准抖店库存...", async (token) => {
       const planSrc = this.config.cloudEndpointUrl.trim();
       const initialStage = this.activeRunEnvStage ?? this.getCloudEnvStage();
       const stockOrigin = this.resolveFirewallDoudianOrigin("stock_update");
@@ -3007,7 +3020,7 @@ export class WorkstationAutopilotEngine {
           skuCodes: effectiveTargets.map((t) => t.skuCode).filter(Boolean),
         },
       });
-      const res = await this.opts.adapter.syncProductSafeStocks(effectiveTargets);
+      const res = await this.opts.adapter.syncProductSafeStocks(effectiveTargets, { lockToken: token });
       const syncedAt = this.nowFn();
       this.lastStockSync = res;
       this.lastAutoStockCruiseAt = syncedAt;
@@ -3059,7 +3072,7 @@ export class WorkstationAutopilotEngine {
 
   async executeDispatchWave(opts?: WorkstationDispatchWaveOptions & { dryRunReset?: boolean }): Promise<DispatchWaveResult> {
     this.assertNotRiskPaused("dispatch_submit");
-    return this.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async () => {
+    return this.runExclusive("dispatching", "正在执行发前退单巡检与 5 锁在线寄件...", async (token) => {
       const dispatchSrc = this.config.cloudEndpointUrl.trim();
       const effectiveMode = opts?.mode ?? this.config.autopilotMode;
       const submitMode = effectiveMode === "confirm_once" && opts?.humanConfirmed ? "full_auto" : effectiveMode;
@@ -3130,27 +3143,11 @@ export class WorkstationAutopilotEngine {
             (Boolean(this.activeRunEnvStage) && this.getCloudEnvStage() !== this.activeRunEnvStage),
           ...opts,
           mode: opts?.dryRunReset ? "assist_fill" : submitMode,
-        });
+          lockToken: token,
+        } as WorkstationDispatchWaveOptions);
       } catch (err) {
         if (err instanceof DispatchWalStuckError) {
-          for (const entry of err.entries) {
-            const label = entry.weaverNo || entry.weaverId;
-            const oids = [...entry.orderIds];
-            const cpKey = typeof (entry as { checkpointKey?: unknown }).checkpointKey === "string"
-              ? (entry as { checkpointKey: string }).checkpointKey.trim()
-              : "";
-            this.pushException({
-              kind: "dispatch_wal_stuck",
-              severity: "critical",
-              title: `发件 WAL 卡单阻断：${label}（${oids.length} 笔未确认）`,
-              detail: `${label} 仍有 ${oids.length} 笔订单在崩恢复对账后未确认运单（${oids.join("、")}），已 Fail-Closed 锁止全站发件防重发；请核实抖店实际发货后解除卡点。`,
-              weaverId: entry.weaverId,
-              ...(entry.weaverNo ? { weaverNo: entry.weaverNo } : {}),
-              ...(cpKey ? { checkpointKey: cpKey } : {}),
-              orderIds: oids,
-              evidenceCopy: `weaverId=${entry.weaverId}\nweaverNo=${entry.weaverNo}\norderIds=${oids.join(",")}`,
-            });
-          }
+          for (const card of buildWalStuckExceptionPayloads(err.entries)) this.pushException(card);
           this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 发件 WAL 卡单阻断", err.message, "critical");
         }
         throw err;
@@ -3321,7 +3318,7 @@ export class WorkstationAutopilotEngine {
         );
       }
       if (!opts?.dryRunReset && !this.riskPaused && !this.isAborting()) {
-        await this.runAutoReshipIfEligible(submitMode);
+        await this.runAutoReshipIfEligible(submitMode, token);
       }
       this.log("ok", `发件波次完成：成功 ${res.dispatchedWeavers} 人，回读运单 ${res.capturedWaybills} 笔，拦截 ${res.blockedExceptions} 项`);
       return res;
@@ -3333,7 +3330,7 @@ export class WorkstationAutopilotEngine {
     return this.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async () => {
       const res = await this.opts.adapter.reconcileParcelsAndBills();
       this.lastReconcile = res;
-      if (Number(res.billCasConflictCount ?? 0) === 0 && !this.abortRequested && !this.riskPaused) {
+      if (Number(res.billCasConflictCount ?? 0) === 0 && Number(res.parcelCasConflictCount ?? 0) === 0 && !this.abortRequested && !this.riskPaused) {
         const doneDateKey = formatCstYmd(this.nowFn());
         const hadReconcileFailure = Boolean(this.dailySlotFailures.reconcile);
         delete this.dailySlotFailures.reconcile;
@@ -3398,7 +3395,7 @@ export class WorkstationAutopilotEngine {
     return this.runExclusive(
       "self_check",
       mode === "full" ? "正在执行寄件全量自检（L1-L4 含真单演练）..." : "正在执行开屏寄件轻量自检（L1-L3）...",
-      async () => {
+      async (token) => {
         const activeDoudianRiskPause = this.riskPaused && this.riskPaused.source !== "cloud" ? this.riskPaused : undefined;
         const selfCheckDriver: DoudianEgoCdpDriver = activeDoudianRiskPause
           ? new Proxy(this.opts.egoDriver, {
@@ -3436,6 +3433,7 @@ export class WorkstationAutopilotEngine {
           activeCriticalExceptionCount: this.exceptions.filter((e) => e.severity === "critical" && e.kind !== "auth_expired" && e.kind !== "captcha").length,
           healedNotes: opts.healedNotes, nowFn,
           riskPaused: this.riskPaused ?? null,
+          lockToken: token,
         });
         this.lastSelfCheck = report;
         let hitRiskInCheck = false;

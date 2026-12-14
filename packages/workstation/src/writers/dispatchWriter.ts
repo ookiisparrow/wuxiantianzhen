@@ -7,6 +7,7 @@ import {
   type DoudianDispatchGroupItem,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
+import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import {
   buildParentOrderIdByTarget,
   evaluateDispatchSnapshots,
@@ -14,6 +15,7 @@ import {
   isUrgentDispatchGroup,
   parseGroupOrderIds,
 } from "../domainHelpers.ts";
+import { toDispatchExecutionOutcome } from "../ego/bookingOutcome.ts";
 import { AbortedBeforeSubmitError, type EgoBrowserTransport } from "../egoDriver.ts";
 import { errMsg } from "../fsUtils.ts";
 import { outcomeFromPostSubmitError } from "../outcome.ts";
@@ -45,6 +47,7 @@ export interface WorkstationDispatchWaveOptions extends DispatchWaveOptions {
   urgentOnly?: boolean; weaverIds?: string[]; reconcileBeforeDispatch?: boolean;
   shouldAbort?: () => boolean; interWeaverDelayMs?: number; dryRunReset?: boolean;
   humanConfirmed?: boolean; maxConsecutiveFailures?: number;
+  lockToken?: BrowserLockToken;
 }
 
 export interface WeaverSubmitHookInfo {
@@ -54,6 +57,7 @@ export interface WeaverSubmitHookInfo {
 
 export interface DispatchWriterOptions {
   transport: EgoBrowserTransport; locators: DoudianLocatorsConfig;
+  lockToken: BrowserLockToken;
   groups: readonly DoudianDispatchGroupItem[]; liveRefundedOrderIds: readonly string[];
   primaryCarrier: string; fallbackCarrier: string; maxFreightFen: number;
   l1MinConfidence?: number; nowFn?: () => number; interWeaverDelayMs?: number; shouldAbort?: () => boolean;
@@ -74,6 +78,7 @@ export async function runDispatchWaveWriter(
   opts: DispatchWriterOptions,
   waveOpts: WorkstationDispatchWaveOptions = {},
 ): Promise<DispatchWaveResult> {
+  assertBrowserLockToken(opts.lockToken, "runDispatchWaveWriter");
   const mode = waveOpts.mode ?? "confirm_once";
   const maxFreightFen = waveOpts.overrideMaxFreightFen ?? opts.maxFreightFen;
   const shouldAbort = waveOpts.shouldAbort ?? opts.shouldAbort;
@@ -157,6 +162,7 @@ export async function runDispatchWaveWriter(
             reuseCurrentPage: shouldReusePage,
           },
           locators: opts.locators.writers.onlinePost,
+          lockToken: opts.lockToken,
           ...(shouldAbort ? { shouldAbort } : {}),
           ...(effectiveMode === "full_auto" && pipelinedSubmit
             ? {
@@ -245,7 +251,9 @@ export async function runDispatchWaveWriter(
         continue;
       }
 
-      if (beforeSubmitCalled && !exec.ambiguous) {
+      const execOutcome = toDispatchExecutionOutcome(exec);
+      const isAmbiguous = Boolean(exec.ambiguous) || execOutcome.status === "unknown";
+      if (beforeSubmitCalled && !isAmbiguous) {
         await opts.onWeaverNotSubmitted?.(submitHookInfo);
       }
 
@@ -257,7 +265,7 @@ export async function runDispatchWaveWriter(
         { authRedirected: exec.authRedirected, captchaDetected: exec.captchaDetected },
       );
       if (riskErr) throw new Error(riskErr);
-      if (exec.ok && !exec.ambiguous && shouldAbort?.()) { haltedEarly = true; break; }
+      if (exec.ok && !isAmbiguous && shouldAbort?.()) { haltedEarly = true; break; }
 
       if (!gate1.allGreen) {
         const esc = decideDispatchRecovery({
@@ -285,8 +293,8 @@ export async function runDispatchWaveWriter(
         if (consecutiveNonRiskFailures >= maxConsecutiveFailures) { haltedEarly = true; break; }
         continue;
       }
-      if (exec.ambiguous) {
-        block(exec.error ?? "下单结果未确认，已 Fail-Closed 暂停本波防重发");
+      if (isAmbiguous) {
+        block(exec.error ?? (execOutcome.status === "unknown" ? execOutcome.reason : "下单结果未确认，已 Fail-Closed 暂停本波防重发"));
         haltedEarly = true;
         break;
       }

@@ -7,7 +7,7 @@ import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { RiskForensicsStore } from "../ego/riskForensics.ts";
 import { createEgoCliTransport, isBrowserNetworkHangError } from "../egoDriver.ts";
 import { loadWorkstationState, saveWorkstationState } from "../stateStore.ts";
-import { createFakeEgoBin, makeDeltaProbe, makeMockAdapter, makeTransport, withTempDir } from "./_helpers.ts";
+import { createFakeEgoBin, makeDeltaProbe, makeMockAdapter, makeTransport, withTempDir, withTestBrowserLock } from "./_helpers.ts";
 
 test("Sleep-wake resilience: read-only delta probe retries once after OS sleep jump; write stock update never retries", async () => {
   await withTempDir("wxtz-sleep-resilience-", async (tmpDir) => {
@@ -157,7 +157,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
 
     let writeErr: unknown;
     try {
-      await writeTransport.executeDirectStockUpdate!({
+      await withTestBrowserLock((lockToken) => writeTransport.executeDirectStockUpdate!({
         productId: "3858030749064233873",
         skuId: "1001",
         skuCode: "TZ-SASA-01",
@@ -166,7 +166,8 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
         currentStock: 5,
         targetStock: 4,
         reqToken: "tok_1",
-      });
+        lockToken,
+      }));
     } catch (err) {
       writeErr = err;
     }

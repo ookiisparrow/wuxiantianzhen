@@ -30,6 +30,7 @@ import {
   makeMockCloud,
   makeTransport,
   withTempDir,
+  withTestBrowserLock,
 } from "./_helpers.ts";
 
 async function withHttpOrigin<T>(
@@ -403,14 +404,15 @@ test("[S3-1] parseOnlinePostOrders blocks whole parent submission when active si
     }, async (origin) => {
       const egoBin = makeVmEgoBin(dir, origin);
       const transport = createEgoCliTransport({ egoBinPath: egoBin, doudianOrigin: origin, persistentSession: false, rateBudget: { maxPer10s: 200, maxPer60s: 600 } });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
           targetOrderIds: [child1], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
           maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
-      });
+        lockToken,
+      }));
       assert.equal(res.submitted, false);
       assert.equal(bookedPayloads.length, 0);
       assert.ok(res.firstSnapshot.blockingAlerts.length > 0);
@@ -640,7 +642,7 @@ test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit n
   const w2Order = "6948500000000000002";
   const attempted: string[] = [];
 
-  const wave = await runDispatchWaveWriter(
+  const wave = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -669,6 +671,7 @@ test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit n
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups: [
         makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: [w1Order] }),
         makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26102", orderIds: [w2Order] }),
@@ -680,14 +683,14 @@ test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit n
       interWeaverDelayMs: 0,
     },
     { mode: "full_auto" },
-  );
+  ));
   assert.deepEqual(attempted, ["usr_w1", "usr_w2"]);
   assert.equal(wave.haltedEarly, undefined);
   assert.equal(wave.dispatchedWeavers, 1);
   assert.deepEqual(wave.details?.find((d) => d.weaverId === "usr_w1")?.failedOrderIds, [w1Order]);
 
   const ambAttempted: string[] = [];
-  const ambWave = await runDispatchWaveWriter(
+  const ambWave = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -705,6 +708,7 @@ test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit n
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups: [
         makeDispatchGroup({ weaverId: "usr_w1", weaverNo: "ZJ26101", orderIds: [w1Order] }),
         makeDispatchGroup({ weaverId: "usr_w2", weaverNo: "ZJ26102", orderIds: [w2Order] }),
@@ -716,7 +720,7 @@ test("[S3-5] dispatchWriter continues to subsequent weavers on single explicit n
       interWeaverDelayMs: 0,
     },
     { mode: "full_auto" },
-  );
+  ));
   assert.deepEqual(ambAttempted, ["usr_w1"]);
   assert.equal(ambWave.haltedEarly, true);
 });
@@ -751,7 +755,7 @@ test("[S3-6 / S6-11] dispatchWriter passes parentOrderIdByTarget and verifyOnlin
     orderIds: [childId],
     packages: [{ packageId: "pkg_1", externalOrderIds: [childId], parentExternalOrderIds: [parentId], skuSummary: "TZ-SASA-01 × 1", buyerCity: "杭州市" }],
   });
-  await runDispatchWaveWriter(
+  await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -760,6 +764,7 @@ test("[S3-6 / S6-11] dispatchWriter passes parentOrderIdByTarget and verifyOnlin
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups: [group],
       liveRefundedOrderIds: [parentId],
       primaryCarrier: "韵达快递",
@@ -768,7 +773,7 @@ test("[S3-6 / S6-11] dispatchWriter passes parentOrderIdByTarget and verifyOnlin
       interWeaverDelayMs: 0,
     },
     { mode: "full_auto" },
-  );
+  ));
   assert.deepEqual(seenParentMap, { [childId]: parentId });
 });
 
@@ -824,14 +829,15 @@ test("[S3-9] Track A RPC Phase 1 fails closed when getPackageConfig / sendcheck 
     }, async (origin) => {
       const egoBin = makeVmEgoBin(dir, origin);
       const transport = createEgoCliTransport({ egoBinPath: egoBin, doudianOrigin: origin, persistentSession: false, rateBudget: { maxPer10s: 200, maxPer60s: 600 } });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
           targetOrderIds: [orderId], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
           maxFreightFen: 600, knownRefundedOrderIds: [], mode: "confirm_once",
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
-      });
+        lockToken,
+      }));
       assert.notEqual(res.awaitingHumanConfirm, true);
       assert.ok(res.firstSnapshot.blockingAlerts.length > 0);
     });
@@ -951,7 +957,7 @@ test("[S6-12] dispatchWriter does not trip haltedEarly or consecutiveNonRiskFail
   const g3 = makeDispatchGroup({ weaverId: "usr_w3", weaverNo: "ZJ26103", orderIds: ["6948000000000009203"] });
   const submittedWeavers: string[] = [];
 
-  const wave = await runDispatchWaveWriter(
+  const wave = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -966,6 +972,7 @@ test("[S6-12] dispatchWriter does not trip haltedEarly or consecutiveNonRiskFail
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups: [g1, g2, g3],
       liveRefundedOrderIds: ["6948000000000009201", "6948000000000009202"],
       primaryCarrier: "韵达快递",
@@ -974,7 +981,7 @@ test("[S6-12] dispatchWriter does not trip haltedEarly or consecutiveNonRiskFail
       interWeaverDelayMs: 0,
     },
     { mode: "full_auto" },
-  );
+  ));
   assert.deepEqual(submittedWeavers, ["usr_w3"]);
   assert.equal(wave.haltedEarly, undefined);
 });
@@ -1015,10 +1022,10 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     const transport = createEgoCliTransport({ egoBinPath: fakeBin, doudianOrigin: "http://127.0.0.1:3905" });
     const locators = loadEffectiveLocators();
     await assert.rejects(
-      () => runStockDrawerSyncWriter(
+      () => withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(
         [{ skuCode: "TZ-SASA-01", productId: "P1", currentShelfStock: 10, targetStock: 0 }],
-        { transport, locators, currentProducts: [], interSkuDelayMs: 0 },
-      ),
+        { transport, locators, lockToken, currentProducts: [], interSkuDelayMs: 0 },
+      )),
       /AUTH_EXPIRED|CAPTCHA_REQUIRED/,
     );
   });
@@ -1047,7 +1054,7 @@ test("[S3-6 / S6-4 / S6-9] Track B DOM queryLiveBackend uses knownRefundSet, pre
     }, async (origin) => {
       const egoBin = makeVmEgoBin(dir, origin);
       const transport = createEgoCliTransport({ egoBinPath: egoBin, doudianOrigin: origin, persistentSession: false });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
@@ -1062,7 +1069,8 @@ test("[S3-6 / S6-4 / S6-9] Track B DOM queryLiveBackend uses knownRefundSet, pre
           preferDirectRpc: false,
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
-      });
+        lockToken,
+      }));
       assert.equal(res.submitted, false);
       assert.ok(res.firstSnapshot.rowRefundedOrderIds.includes(childId));
     });

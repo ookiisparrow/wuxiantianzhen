@@ -40,6 +40,7 @@ import {
   makeSubmitRes,
   makeTransport,
   withTempDir,
+  withTestBrowserLock,
 } from "./_helpers.ts";
 
 const PROD_DB = "https://wxtz-prod-001.ap-shanghai.app.tcloudbase.com/wxtz-api";
@@ -543,10 +544,11 @@ test("[M4-05] runDispatchWaveWriter fails closed in full_auto when !exec.submitt
       capturedTrackingNos: [],
     }),
   });
-  const res = await runDispatchWaveWriter(
+  const res = await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport,
       locators: { writers: { onlinePost: {} } } as never,
+      lockToken,
       groups: [group],
       liveRefundedOrderIds: [],
       primaryCarrier: "韵达快递",
@@ -554,7 +556,7 @@ test("[M4-05] runDispatchWaveWriter fails closed in full_auto when !exec.submitt
       maxFreightFen: 600,
     },
     { mode: "full_auto", maxConsecutiveFailures: 1 },
-  );
+  ));
   assert.equal(res.dispatchedWeavers, 0);
   assert.equal(res.blockedExceptions, 1);
   assert.equal(res.haltedEarly, true);
@@ -697,12 +699,13 @@ test("[M4-02][M5-05] cancelOnlinePostPickup generated script strips synthetic _\
       doudianOrigin: "http://127.0.0.1:3905",
       persistentSession: false,
     });
-    await transport.cancelOnlinePostPickup!({
+    await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
       externalOrderId: "6958000000000000001_2",
       trackingNo: "YD123456789012",
       weaverNo: "ZJ26108",
       locators: { pageUrl: "http://127.0.0.1:3905/ffa/morder/logistics/online-post" } as never,
-    });
+      lockToken,
+    }));
     const script = fs.readFileSync(capturePath, "utf8");
     assert.ok(script.includes('TARGET_OID = "6958000000000000001"'), "synthetic _2 suffix must be stripped");
     for (const tok of ["canceled", "cancelled", "buyer_canceled", "platform_canceled", "courier_canceled"]) {
@@ -1053,11 +1056,12 @@ test("[M8-07] stockDrawerWriter refuses blind write on multi-SKU unknown stock w
       return { ok: true, skuCode: p.skuCode, productId: p.productId, readbackStock: p.targetStock };
     },
   });
-  const drawerRes = await runStockDrawerSyncWriter(
+  const drawerRes = await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(
     [{ skuCode: "TZ-MULTI-B", productId: "prod_multi_1", targetStock: 5, allowAutoIncrease: false }],
     {
       transport: drawerTransport,
       locators: { writers: { stockDrawer: {} } } as never,
+      lockToken,
       currentProducts: [
         {
           productId: "prod_multi_1",
@@ -1073,7 +1077,7 @@ test("[M8-07] stockDrawerWriter refuses blind write on multi-SKU unknown stock w
         },
       ],
     },
-  );
+  ));
   assert.equal(drawerCalled, false, "must NOT blindly write whole-product stock when per-SKU stock is unknown & allowAutoIncrease=false");
   assert.equal(drawerRes.updated, 0);
   assert.equal(drawerRes.details[0]?.action, "mismatch");

@@ -12,6 +12,7 @@ import {
   makeMockCloud,
   withEngine,
   withTempDir,
+  withTestBrowserLock,
 } from "./_helpers.ts";
 
 const LOCAL_DB = "http://127.0.0.1:3880/wxtz-api";
@@ -347,14 +348,14 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
     });
 
     await assert.rejects(
-      () => transport.executeStockDrawerUpdate({ skuCode: "TZ-SASA-01", productId: "3858030749064233873", targetStock: 5, locators: {} as never }),
+      () => withTestBrowserLock((lockToken) => transport.executeStockDrawerUpdate({ skuCode: "TZ-SASA-01", productId: "3858030749064233873", targetStock: 5, locators: {} as never, lockToken })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
-      () => transport.executeDirectStockUpdate!({
+      () => withTestBrowserLock((lockToken) => transport.executeDirectStockUpdate!({
         productId: "3858030749064233873", skuId: "sku1", skuCode: "TZ-SASA-01",
-        specDetailIds: "", stepStockNum: 1, currentStock: 2, targetStock: 5, reqToken: "tok",
-      }),
+        specDetailIds: "", stepStockNum: 1, currentStock: 2, targetStock: 5, reqToken: "tok", lockToken,
+      })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
@@ -362,22 +363,23 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
-      () => transport.executeOnlinePostGroup({
+      () => withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108", targetOrderIds: ["6948123456789012345"],
           primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
         },
         locators: {} as never,
-      }),
+        lockToken,
+      })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     await assert.rejects(
-      () => transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26108", locators: {} as never }),
+      () => withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26108", locators: {} as never, lockToken })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_STAGING_DB/,
     );
     assert.equal(fs.existsSync(spawnLog), false, "blocked staging writes must NEVER spawn ego-browser");
 
-    const allowedCancel = await transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26901", locators: {} as never });
+    const allowedCancel = await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({ externalOrderId: "6948123456789012345", weaverNo: "ZJ26901", locators: {} as never, lockToken }));
     assert.equal(allowedCancel.outcome, "cancelled");
     assert.equal(fs.readFileSync(spawnLog, "utf8").trim(), "spawned");
   });

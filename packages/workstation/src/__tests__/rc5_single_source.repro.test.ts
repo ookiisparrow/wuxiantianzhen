@@ -10,7 +10,7 @@ import { DEFAULT_PROD_CLOUD_ENDPOINT_URL } from "../server.ts";
 import { loadWorkstationState, saveWorkstationState } from "../stateStore.ts";
 import { runStockDrawerSyncWriter } from "../writers/stockDrawerWriter.ts";
 import { generateStockUpdateXlsx } from "../xlsxFallback.ts";
-import { makeMockCloud, makeTransport, withTempDir, withWorkstationServer } from "./_helpers.ts";
+import { makeMockCloud, makeTransport, withTempDir, withTestBrowserLock, withWorkstationServer } from "./_helpers.ts";
 
 void test("RC5-a: 已取件/已收件/待自提在页面内 PICKED_UP_RE 与 Node 端 evaluateCancelPickupAfterState 判定应一致", () => {
   const egoDriverPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../egoDriver.ts");
@@ -92,9 +92,10 @@ void test("RC5-b: jsonParsers 对运费账单执行显式 Fail-Closed 单位契�
 void test("RC5-c: xlsx 兜底改库存与抽屉改库存对未设置 allowAutoIncrease 的补库决策应一致", async () => {
   const targets = [{ skuCode: "TZ-SASA-01", productId: "prod_1", currentShelfStock: 2, targetStock: 10 }];
 
-  const drawerRes = await runStockDrawerSyncWriter(targets, {
+  const drawerRes = await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(targets, {
     transport: makeTransport(),
     locators: loadEffectiveLocators(),
+    lockToken,
     currentProducts: [
       {
         productId: "prod_1",
@@ -110,7 +111,7 @@ void test("RC5-c: xlsx 兜底改库存与抽屉改库存对未设置 allowAutoIn
       },
     ],
     interSkuDelayMs: 0,
-  });
+  }));
 
   const xlsxRes = generateStockUpdateXlsx(targets);
   assert.equal(drawerRes.updated, 1, "抽屉写入在 allowAutoIncrease 未设置时默认允许补库");

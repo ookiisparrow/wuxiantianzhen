@@ -1,16 +1,20 @@
 import type { StockSyncResult, StockSyncTarget } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
+import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
 import { evaluateStockSyncNeed } from "../domainHelpers.ts";
+import { toStockWriteOutcome } from "../ego/bookingOutcome.ts";
 import type { EgoBrowserTransport } from "../egoDriver.ts";
 import type { ParsedDoudianProduct } from "../jsonParsers.ts";
 
 export interface StockDrawerWriterOptions {
   transport: EgoBrowserTransport; locators: DoudianLocatorsConfig;
+  lockToken: BrowserLockToken;
   currentProducts: readonly ParsedDoudianProduct[]; minIncreaseDelta?: number;
   interSkuDelayMs?: number; shouldAbort?: () => boolean;
 }
 
 export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget[], opts: StockDrawerWriterOptions): Promise<StockSyncResult> {
+  assertBrowserLockToken(opts.lockToken, "runStockDrawerSyncWriter");
   const minInc = opts.minIncreaseDelta ?? 3;
   const bySku = new Map<string, ParsedDoudianProduct>(), byProdId = new Map<string, ParsedDoudianProduct>();
   for (const p of opts.currentProducts) {
@@ -76,17 +80,19 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
     attempted++;
 
     const res = await opts.transport.executeStockDrawerUpdate({
-      skuCode: target.skuCode, ...(productId ? { productId } : {}), targetStock: target.targetStock, locators: opts.locators.writers.stockDrawer,
+      skuCode: target.skuCode, ...(productId ? { productId } : {}), targetStock: target.targetStock,
+      locators: opts.locators.writers.stockDrawer, lockToken: opts.lockToken,
     });
     if (res.error && /AUTH_EXPIRED|登录已失效|登录失效/i.test(res.error)) throw new Error(/AUTH_EXPIRED/i.test(res.error) ? res.error : `AUTH_EXPIRED: ${res.error}`);
     if (res.error && /CAPTCHA_REQUIRED|滑块|安全验证|verify_center/i.test(res.error)) throw new Error(/CAPTCHA_REQUIRED/i.test(res.error) ? res.error : `CAPTCHA_REQUIRED: ${res.error}`);
 
-    if (res.ok && res.readbackStock === target.targetStock) {
+    const writeOutcome = toStockWriteOutcome(res, target.targetStock);
+    if (writeOutcome.status === "ok" && writeOutcome.value.readbackStock === target.targetStock) {
       updated++;
-      const prev = res.previousStock ?? currentStock;
+      const prev = writeOutcome.value.previousStock ?? currentStock;
       details.push({ ...baseDetail, previousStock: prev, action: "updated", message: `免审抽屉改库存成功：${prev} -> ${target.targetStock}` });
     } else {
-      const msg = res.error ?? `读回库存 ${res.readbackStock ?? "未知"} !== 目标 ${target.targetStock}`;
+      const msg = res.error ?? (writeOutcome.status !== "ok" ? writeOutcome.reason : `读回库存 ${res.readbackStock ?? "未知"} !== 目标 ${target.targetStock}`);
       readbackMismatches.push(`${target.skuCode}: ${msg}`);
       details.push({ ...baseDetail, previousStock: currentStock, action: "mismatch", message: msg });
     }

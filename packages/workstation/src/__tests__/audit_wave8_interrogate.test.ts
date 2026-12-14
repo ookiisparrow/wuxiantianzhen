@@ -37,6 +37,7 @@ import {
   makeTransport,
   withEngine,
   withTempDir,
+  withTestBrowserLock,
   withWorkstationServer,
 } from "./_helpers.ts";
 
@@ -208,7 +209,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
         doudianOrigin: TWIN_DOUDIAN,
         shouldAbort: () => aborted,
       });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
@@ -222,10 +223,11 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           preferDirectRpc,
         },
         locators: loadEffectiveLocators().writers.onlinePost,
+        lockToken,
         beforeSubmitClick: async () => {
           aborted = true;
         },
-      });
+      }));
       assert.equal(res.submitted, false, `preferDirectRpc=${preferDirectRpc} must not submit on abort`);
       assert.equal(res.ambiguous ?? false, false, `preferDirectRpc=${preferDirectRpc} abort must not mark ambiguous`);
       assert.equal(res.ok, true);
@@ -315,11 +317,12 @@ test("[A-F4] resolveEffectiveWriteStage fails closed to local when cloudEndpoint
     });
     await assert.rejects(
       () =>
-        transport.cancelOnlinePostPickup!({
+        withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
           externalOrderId: "6948123456789012345",
           weaverNo: "ZJ26108",
           locators: loadEffectiveLocators().writers.onlinePost,
-        }),
+          lockToken,
+        })),
       /LIVE_DOUDIAN_WRITE_BLOCKED_ON_LOCAL_DB/,
     );
     assert.equal(fs.existsSync(spawnLog), false);
@@ -705,7 +708,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
         persistentSession: false,
         doudianOrigin: TWIN_DOUDIAN,
       });
-      const res = await transport.executeOnlinePostGroup({
+      const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
@@ -719,7 +722,8 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           preferDirectRpc: false,
         },
         locators: loadEffectiveLocators().writers.onlinePost,
-      });
+        lockToken,
+      }));
       assert.equal(res.ok, false);
       assert.equal(res.submitted, false);
       assert.match(res.error ?? "", kind === "captcha" ? /CAPTCHA_REQUIRED/ : /AUTH_EXPIRED/);
@@ -729,10 +733,11 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
 
 test("[A-F8] stockDrawerWriter uses per-SKU stock from matched.skus and previewOnline single-SKU fallback applies only when SKU code is empty", async () => {
   const editedSkus: string[] = [];
-  await runStockDrawerSyncWriter(
+  await withTestBrowserLock((lockToken) => runStockDrawerSyncWriter(
     [{ productId: "P1", skuCode: "TZ-SASA-01", targetStock: 5, allowAutoIncrease: false }],
     {
       locators: loadEffectiveLocators(),
+      lockToken,
       currentProducts: [
         {
           productId: "P1",
@@ -758,7 +763,7 @@ test("[A-F8] stockDrawerWriter uses per-SKU stock from matched.skus and previewO
         },
       }),
     },
-  );
+  ));
   assert.deepEqual(editedSkus, [], "TZ-SASA-01 actual stock is 2 < 5 with allowAutoIncrease=false; must NOT overwrite");
 
   const directWrites: string[] = [];
@@ -861,7 +866,7 @@ test("[B-B1] dryRunReset forces assist_fill mode past opts, forwards dryRunReset
 
   // Direct runDispatchWaveWriter forwards dryRunReset and forces assist_fill
   const writerCalls: Array<{ mode: string; dryRunReset?: boolean }> = [];
-  await runDispatchWaveWriter(
+  await withTestBrowserLock((lockToken) => runDispatchWaveWriter(
     {
       transport: makeTransport({
         async executeOnlinePostGroup({ input }) {
@@ -871,6 +876,7 @@ test("[B-B1] dryRunReset forces assist_fill mode past opts, forwards dryRunReset
         },
       }),
       locators: loadEffectiveLocators(),
+      lockToken,
       groups,
       liveRefundedOrderIds: [],
       primaryCarrier: "韵达快递",
@@ -879,7 +885,7 @@ test("[B-B1] dryRunReset forces assist_fill mode past opts, forwards dryRunReset
       interWeaverDelayMs: 0,
     },
     { mode: "full_auto", dryRunReset: true },
-  );
+  ));
   assert.deepEqual(writerCalls, [{ mode: "assist_fill", dryRunReset: true }]);
 
   // Real egoDriver runs Track A RPC Phase 1 (skipping beforeSubmitClick + Phase 3 submit) and Track B DOM reset when preferDirectRpc: false
@@ -929,11 +935,12 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       mode: "full_auto" as const,
       dryRunReset: true,
     };
-    const resRpc = await cliTransport.executeOnlinePostGroup({
+    const resRpc = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: baseInput,
       locators: loadEffectiveLocators().writers.onlinePost,
+      lockToken,
       beforeSubmitClick: async () => { beforeSubmitCalled = true; },
-    });
+    }));
     assert.equal(resRpc.ok, true);
     assert.equal((resRpc.steps ?? []).includes("rpc_phase1_ok"), true);
     assert.equal((resRpc.steps ?? []).includes("unexpected_rpc_submit"), false);
@@ -941,11 +948,12 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
     assert.equal(resRpc.submitted, false);
     assert.equal(resRpc.resetDone, true);
 
-    const resDom = await cliTransport.executeOnlinePostGroup({
+    const resDom = await withTestBrowserLock((lockToken) => cliTransport.executeOnlinePostGroup({
       input: { ...baseInput, preferDirectRpc: false },
       locators: loadEffectiveLocators().writers.onlinePost,
+      lockToken,
       beforeSubmitClick: async () => { beforeSubmitCalled = true; },
-    });
+    }));
     assert.equal(beforeSubmitCalled, false);
     assert.equal(resDom.submitted, false);
     assert.equal(resDom.resetDone, true);
@@ -1036,10 +1044,11 @@ test("[C-2] doubleSnapshotFailReason on CAPTCHA or AUTH_EXPIRED throws and halts
 
   await assert.rejects(
     () =>
-      runDispatchWaveWriter(
+      withTestBrowserLock((lockToken) => runDispatchWaveWriter(
         {
           transport,
           locators,
+          lockToken,
           groups: [
             makeDispatchGroup({ weaverId: "w1", weaverNo: "WV-01", orderIds: ["6948100000000001001"] }),
             makeDispatchGroup({ weaverId: "w2", weaverNo: "WV-02", orderIds: ["6948100000000001002"] }),
@@ -1051,7 +1060,7 @@ test("[C-2] doubleSnapshotFailReason on CAPTCHA or AUTH_EXPIRED throws and halts
           interWeaverDelayMs: 0,
         },
         { mode: "full_auto" },
-      ),
+      )),
     /CAPTCHA_REQUIRED/,
   );
   assert.deepEqual(calls, ["WV-01"]);
@@ -1228,7 +1237,7 @@ fs.writeFileSync(stateFile, JSON.stringify({
         doudianOrigin: twin.origin,
         rateBudget: { maxPer10s: 3, maxPer60s: 25, maxHeavyGoodsPer60s: 4 },
       });
-      await transport.executeOnlinePostGroup({
+      await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "w1", weaverNo: "WV-HN-001", doudianAddressAlias: "WV-HN-001",
           targetOrderIds: ["6948100000000001001"],
@@ -1236,7 +1245,8 @@ fs.writeFileSync(stateFile, JSON.stringify({
           knownRefundedOrderIds: [], mode: "full_auto", preferDirectRpc: false,
         },
         locators: loadEffectiveLocators().writers.onlinePost,
-      });
+        lockToken,
+      }));
 
       const preview = await transport.fetchProductSkuPreview!("3858030749064233873");
       const hits = fs.readFileSync(hitsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { ts: number; path: string });

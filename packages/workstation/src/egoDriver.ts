@@ -22,6 +22,22 @@ import {
   type FrontierPushEvent,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "./ariaHealer.ts";
+import { assertBrowserLockToken, type BrowserLockToken } from "./browserSession.ts";
+import {
+  EVALUATE_PACKAGE_COMBINE_CONFIG_JS,
+  evaluateCancelPickupAfterState,
+  evaluatePackageCombineConfig,
+  finalizeTrackBDomBooking,
+  processRpcBookingResult,
+  toCancelPickupOutcome,
+  toDispatchExecutionOutcome,
+  toStockWriteOutcome,
+  type CancelPickupOutcomeValue,
+  type DispatchBookingOutcomeValue,
+  type RawFetchResult,
+  type RpcBookingResult,
+  type StockWriteOutcomeValue,
+} from "./ego/bookingOutcome.ts";
 import { buildExportTriggerScriptSnippet, classifyExportVerifyGate } from "./ego/exportCenterDriver.ts";
 import { buildFrontierInstallAndDrainSnippet, classifyFrontierPayload } from "./ego/frontierListener.ts";
 import {
@@ -43,13 +59,11 @@ import {
 } from "./ego/riskForensics.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./ego/riskGuard.ts";
 import { errMsg, isRecord, writeFileAtomic0600 } from "./fsUtils.ts";
-import { outcomeFromPostSubmitError } from "./outcome.ts";
+import { outcomeFromPostSubmitError, type Outcome } from "./outcome.ts";
 import {
   DOUDIAN_AUTH_ERR_RE,
   DOUDIAN_CAPTCHA_ERR_RE,
   DOUDIAN_LOGIN_URL_RE,
-  DOUDIAN_PICKED_UP_ROW_RE,
-  DOUDIAN_WAYBILL_CANCELLED_ROW_RE,
 } from "./rules/doudianRiskRules.ts";
 
 export {
@@ -59,6 +73,10 @@ export {
   classifyDoudianApiRisk,
   classifyExportVerifyGate,
   classifyFrontierPayload,
+  evaluateCancelPickupAfterState,
+  evaluatePackageCombineConfig,
+  processRpcBookingResult,
+  type RpcBookingResult,
 };
 
 const SKU_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
@@ -135,26 +153,6 @@ export function verifyOnlinePostSnapshotsBeforeSubmit(
   return dbl.valid ? { passed: true } : { passed: false, reason: dbl.reason };
 }
 
-export function evaluateCancelPickupAfterState(obs: {
-  afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number;
-}): { outcome: "cancelled" | "already_picked_up" | "cancel_failed"; detail: string } {
-  const rowTxt = String(obs.afterRowText ?? "").trim();
-  if (rowTxt && DOUDIAN_PICKED_UP_ROW_RE.test(rowTxt)) {
-    return { outcome: "already_picked_up", detail: "取消时发现快递已被揽收，自动升格在途拦截" };
-  }
-  if (obs.pageCancelledText || (rowTxt && DOUDIAN_WAYBILL_CANCELLED_ROW_RE.test(rowTxt))) {
-    return { outcome: "cancelled", detail: "已在抖店「已寄件」确认取消预约快递单" };
-  }
-  if (!rowTxt) {
-    if (obs.isLoading) return { outcome: "cancel_failed", detail: "取消后列表仍在加载骨架/转圈，无法确认取消结果，请人工核对" };
-    if (obs.hasExplicitEmptyState || obs.renderedRowCount > 0) {
-      return { outcome: "cancelled", detail: "抖店「已寄件」列表已加载完成且目标单已移出，确认取消成功" };
-    }
-    return { outcome: "cancel_failed", detail: "取消后列表既无明确空态也无已渲染行，无法确认取消结果，请人工核对" };
-  }
-  return { outcome: "cancel_failed", detail: "点击取消寄件后状态未变为已取消，请人工核对" };
-}
-
 export const filterActiveShippedWaybillTexts = (rows: readonly string[]): string[] => rows.filter((t) => !isCancelledShippedWaybillText(t));
 export const parseDoudianTimestampToSec = (v: unknown): number | null => parseDoudianTimestampToSecShared(v);
 export const extractCaptureItemTimeBounds = (body: unknown, kind?: string) => extractCaptureItemTimeBoundsShared(body, kind);
@@ -212,6 +210,7 @@ export interface CloneListingExecutionResult {
 export interface StockDrawerExecutionResult {
   ok: boolean; skuCode: string; productId?: string; previousStock?: number; readbackStock?: number;
   error?: string; ariaSnapshot?: string;
+  outcome?: Outcome<StockWriteOutcomeValue>;
 }
 export interface DispatchGroupExecutionInput {
   weaverId: string; weaverNo: string; doudianAddressAlias: string; targetOrderIds: string[];
@@ -235,9 +234,15 @@ export interface DispatchGroupExecutionResult {
   capturedWaybills?: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
   failedOrderIds?: string[];
   steps?: string[]; resetDone?: boolean; error?: string;
+  outcome?: Outcome<DispatchBookingOutcomeValue>;
 }
 export interface BrowserRecoveryResult { recovered: boolean; stage: "network_service" | "app_restart" | "skipped"; detail: string; }
-export interface CancelPickupExecutionResult { outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string; }
+export interface CancelPickupExecutionResult {
+  outcome: "cancelled" | "already_picked_up" | "cancel_failed";
+  trackingNo?: string;
+  detail: string;
+  writeOutcome?: Outcome<CancelPickupOutcomeValue>;
+}
 export interface OnlinePostDomProbeResult {
   ok: boolean; finalUrl: string; authRedirected: boolean; captchaDetected: boolean;
   foundSelectors: string[]; missingSelectors: string[]; visibleRowCount: number; error?: string;
@@ -274,6 +279,7 @@ export interface EgoBrowserTransport {
   executeDirectStockUpdate?(params: {
     productId: string; skuId: string; skuCode: string; specDetailIds: string;
     stepStockNum: number; currentStock: number; targetStock: number; reqToken: string;
+    lockToken: BrowserLockToken;
   }): Promise<StockDrawerExecutionResult>;
   drainFrontierEvents?(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }>;
   triggerExportReport?(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string }): Promise<DoudianExportTriggerResult>;
@@ -283,11 +289,13 @@ export interface EgoBrowserTransport {
   }): Promise<CloneListingExecutionResult>;
   executeStockDrawerUpdate(params: {
     skuCode: string; productId?: string; targetStock: number; locators: DoudianLocatorsConfig["writers"]["stockDrawer"];
+    lockToken: BrowserLockToken;
   }): Promise<StockDrawerExecutionResult>;
   readonly supportsPipelinedSubmitHook?: boolean;
   executeOnlinePostGroup(params: {
     input: DispatchGroupExecutionInput; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
     beforeSubmitClick?: () => Promise<void>; shouldAbort?: () => boolean;
+    lockToken: BrowserLockToken;
   }): Promise<DispatchGroupExecutionResult>;
   executeAddressModalPrefill(params: {
     input: AddressPrefillExecutionInput; locators: DoudianLocatorsConfig["writers"]["addressModal"];
@@ -296,6 +304,7 @@ export interface EgoBrowserTransport {
   recoverBrowserNetwork?(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
   cancelOnlinePostPickup?(params: {
     externalOrderId: string; trackingNo?: string; weaverNo?: string; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+    lockToken: BrowserLockToken;
   }): Promise<CancelPickupExecutionResult>;
   close?(): Promise<void>;
 }
@@ -566,8 +575,6 @@ const _wxtzForensics = await (async () => {
 })();`;
 }
 
-interface RawFetchResult { ok?: boolean; body?: unknown; reason?: string; authRedirected?: boolean; captchaDetected?: boolean; }
-
 export function parseDeltaProbeBodies(
   raw: {
     authBlockedBeforeProbe?: boolean; ok?: boolean; checkedAt?: number; durationMs?: number;
@@ -673,274 +680,6 @@ export function parseDeltaProbeBodies(
     ...(toNum(tagData.SignedCount) !== undefined ? { parcelSignedCount: toNum(tagData.SignedCount) } : {}),
     ...(parcelAnomalyCount !== undefined ? { parcelAnomalyCount } : {}),
   };
-}
-
-export interface RpcBookingResult {
-  ok: boolean;
-  submitted: boolean;
-  ambiguous?: boolean;
-  authRedirected?: boolean;
-  captchaDetected?: boolean;
-  capturedTrackingNos: string[];
-  capturedWaybills: Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>;
-  failedOrderIds?: string[];
-  steps: string[];
-  error?: string;
-}
-
-export function processRpcBookingResult(
-  targetOrderIds: readonly string[],
-  shopOrderToTargetIds: Record<string, string[]> | undefined,
-  bookRes: RawFetchResult,
-  verifyRes?: RawFetchResult,
-  fallbackCarrierCode?: string,
-): RpcBookingResult {
-  const bookAuth = Boolean(bookRes.authRedirected);
-  const bookCaptcha = Boolean(bookRes.captchaDetected);
-  const verifyAuth = Boolean(verifyRes?.authRedirected);
-  const verifyCaptcha = Boolean(verifyRes?.captchaDetected);
-  if (bookAuth || bookCaptcha || !bookRes.ok || !isRecord(bookRes.body)) {
-    const authHit = bookAuth || verifyAuth;
-    const capHit = bookCaptcha || verifyCaptcha;
-    const reason = bookRes.reason || verifyRes?.reason || "unknown";
-    const prefix = authHit ? "AUTH_EXPIRED: " : capHit ? "CAPTCHA_REQUIRED: " : "";
-    return {
-      ok: false, submitted: false, ambiguous: true,
-      ...(authHit ? { authRedirected: true } : {}),
-      ...(capHit ? { captchaDetected: true } : {}),
-      capturedTrackingNos: [] as string[],
-      capturedWaybills: [] as Array<{ externalOrderId: string; trackingNo: string; carrierCode?: string }>,
-      steps: ["⚠️ 直连下单请求未收到明确响应，结果待核验防重发"],
-      error: prefix
-        ? (reason.startsWith(prefix) ? reason : `${prefix}直连下单触发${authHit ? "登录失效" : "安全验证"}（${reason}）`)
-        : `直连下单响应异常（结果未确认，请人工核验防重发）：${reason}`,
-    };
-  }
-  const defaultCarrierCode = normalizeCarrierCode(fallbackCarrierCode);
-  const extractCarrierCode = (obj: unknown, fallback?: string): string | undefined => {
-    if (isRecord(obj)) {
-      const raw = String(
-        obj.logistics_company_code ?? obj.company_code ?? obj.express_code ?? obj.express ?? obj.logistics_company_name ?? obj.express_name ?? "",
-      ).trim();
-      const norm = normalizeCarrierCode(raw);
-      if (norm) return norm;
-    }
-    return fallback ? normalizeCarrierCode(fallback) : undefined;
-  };
-  const localSteps: string[] = [], trackNos = new Set<string>(), waybillByOrderId = new Map<string, { trackingNo: string; carrierCode?: string }>(), failedIdSet = new Set<string>(), failedRawIdSet = new Set<string>();
-  const cleanTargets = targetOrderIds.map((s) => String(s).trim()).filter(Boolean);
-  const targetSet = new Set(cleanTargets);
-  const targetsByParent = new Map<string, string[]>(), targetsByShopOrder = new Map<string, string[]>();
-  for (const tid of cleanTargets) {
-    const p = tid.replace(/_\d+$/, "");
-    targetsByParent.set(p, [...(targetsByParent.get(p) ?? []), tid]);
-  }
-  for (const [sid, ids] of Object.entries(shopOrderToTargetIds ?? {})) {
-    const cleanSid = sid.trim();
-    const valid = cleanSid && Array.isArray(ids) ? [...new Set(ids.map((x) => String(x || "").trim()).filter((x) => targetSet.has(x)))] : [];
-    if (valid.length > 0) targetsByShopOrder.set(cleanSid, valid);
-  }
-  const extractEntryOrderIds = (entry: Record<string, unknown>) => {
-    const childIds: string[] = [], parentIds: string[] = [];
-    const push = (arr: string[], v: unknown) => { const s = String(v ?? "").trim(); if (s) arr.push(s); };
-    for (const k of ["sku_order_id", "item_order_id"]) push(childIds, entry[k]);
-    for (const k of ["sku_order_ids", "item_order_ids"]) if (Array.isArray(entry[k])) (entry[k] as unknown[]).forEach((v) => push(childIds, v));
-    if (Array.isArray(entry.product_item)) {
-      for (const p of entry.product_item) if (isRecord(p)) { push(childIds, p.item_order_id); push(childIds, p.sku_order_id); push(childIds, p.order_id); }
-    }
-    for (const k of ["shop_order_id", "order_id"]) push(parentIds, entry[k]);
-    for (const k of ["shop_order_ids", "order_ids"]) if (Array.isArray(entry[k])) (entry[k] as unknown[]).forEach((v) => push(parentIds, v));
-    return { uChild: [...new Set(childIds)], uParent: [...new Set(parentIds)] };
-  };
-  const resolveEntryTargets = (entry: unknown, out: Set<string>, rawOut?: Set<string>): void => {
-    if (!isRecord(entry)) return;
-    const { uChild, uParent } = extractEntryOrderIds(entry);
-    if (rawOut) for (const id of [...uChild, ...uParent]) rawOut.add(id);
-    const hitChildren = uChild.filter((id) => targetSet.has(id));
-    if (hitChildren.length > 0) {
-      for (const cid of hitChildren) out.add(cid);
-      for (const pid of uParent) if (targetSet.has(pid)) out.add(pid);
-    } else {
-      for (const id of [...uChild, ...uParent]) {
-        if (targetSet.has(id)) { out.add(id); continue; }
-        const byShop = targetsByShopOrder.get(id);
-        if (byShop?.length) { for (const tid of byShop) out.add(tid); continue; }
-        const parent = id.replace(/_\d+$/, "");
-        const byShopParent = targetsByShopOrder.get(parent);
-        if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); continue; }
-        const byParent = targetsByParent.get(parent);
-        if (byParent?.length) for (const tid of byParent) out.add(tid);
-      }
-    }
-    for (const nk of ["shop_order_list", "order_list"]) {
-      if (Array.isArray(entry[nk])) for (const sub of entry[nk] as unknown[]) resolveEntryTargets(sub, out, rawOut);
-    }
-  };
-  const resolveOrderIdToTargets = (oid: string, allowParentMap: boolean): string[] => {
-    const out = new Set<string>();
-    let matched = false;
-    if (targetSet.has(oid)) { out.add(oid); matched = true; }
-    if (!allowParentMap) return [...out];
-    const byShop = targetsByShopOrder.get(oid);
-    if (byShop?.length) { for (const tid of byShop) out.add(tid); matched = true; }
-    if (!matched) {
-      const parent = oid.replace(/_\d+$/, "");
-      const byShopParent = targetsByShopOrder.get(parent);
-      if (byShopParent?.length) { for (const tid of byShopParent) out.add(tid); }
-      else { const m = targetsByParent.get(parent); if (m?.length) for (const tid of m) out.add(tid); }
-    }
-    return [...out];
-  };
-  const addTrack = (raw: unknown, rawOrderId?: unknown, allowParentMap = true, carrierCode?: string, overwriteExisting = true): boolean => {
-    const clean = String(raw || "").trim();
-    if (!clean || !TRACKING_VALUE_RE.test(clean) || MOBILE_NUMBER_RE.test(clean) || EPOCH_MS_RE.test(clean) || targetSet.has(clean)) return false;
-    const oid = String(rawOrderId || "").trim();
-    if (!oid) { trackNos.add(clean); return true; }
-    const candidates = resolveOrderIdToTargets(oid, allowParentMap);
-    if (candidates.length > 0) {
-      const nonFailed = candidates.filter((tid) => !failedIdSet.has(tid));
-      if (nonFailed.length === 0) return false;
-      let recordedAny = false;
-      for (const tid of nonFailed) {
-        const prev = waybillByOrderId.get(tid);
-        if (prev && !overwriteExisting) {
-          if (!prev.carrierCode && carrierCode) {
-            waybillByOrderId.set(tid, { trackingNo: prev.trackingNo, carrierCode });
-          }
-          continue;
-        }
-        const effCarrier = carrierCode ?? prev?.carrierCode;
-        waybillByOrderId.set(tid, { trackingNo: clean, ...(effCarrier ? { carrierCode: effCarrier } : {}) });
-        recordedAny = true;
-      }
-      if (recordedAny) trackNos.add(clean);
-      return recordedAny;
-    }
-    if (failedRawIdSet.has(oid)) return false;
-    if (overwriteExisting) trackNos.add(clean);
-    return overwriteExisting;
-  };
-  const recordEntry = (trackNo: unknown, entry: unknown, carrierCode?: string, overwriteExisting = true): boolean => {
-    if (!isRecord(entry)) return false;
-    const effCarrier = extractCarrierCode(entry, carrierCode);
-    const { uChild, uParent } = extractEntryOrderIds(entry);
-    const hitChildren = uChild.filter((id) => targetSet.has(id));
-    if (hitChildren.length > 0) {
-      for (const cid of hitChildren) addTrack(trackNo, cid, false, effCarrier, overwriteExisting);
-      for (const pid of uParent) if (targetSet.has(pid)) addTrack(trackNo, pid, false, effCarrier, overwriteExisting);
-      return true;
-    }
-    for (const cid of uChild) addTrack(trackNo, cid, true, effCarrier, overwriteExisting);
-    for (const pid of uParent) addTrack(trackNo, pid, true, effCarrier, overwriteExisting);
-    return uChild.length > 0 || uParent.length > 0;
-  };
-  const recordBox = (item: Record<string, unknown>, nestedKeys: readonly string[], overwriteExisting = true) => {
-    const itemTrack = item.tracking_no ?? item.track_no ?? item.logistics_code;
-    const itemCarrier = extractCarrierCode(item, defaultCarrierCode);
-    let rec = false;
-    for (const nk of nestedKeys) {
-      if (!Array.isArray(item[nk])) continue;
-      for (const sub of item[nk] as unknown[]) {
-        const subTrack = isRecord(sub) ? (sub.tracking_no ?? sub.track_no ?? sub.logistics_code ?? itemTrack) : itemTrack;
-        const subCarrier = extractCarrierCode(sub, itemCarrier);
-        if (recordEntry(subTrack, sub, subCarrier, overwriteExisting)) rec = true;
-      }
-    }
-    if (recordEntry(itemTrack, item, itemCarrier, overwriteExisting)) rec = true;
-    if (!rec && itemTrack && overwriteExisting) addTrack(itemTrack, undefined, true, itemCarrier, overwriteExisting);
-  };
-  const hasNonFailedBox = (item: unknown): boolean => {
-    if (!isRecord(item)) return false;
-    const targets = new Set<string>(), rawIds = new Set<string>();
-    resolveEntryTargets(item, targets, rawIds);
-    if (targets.size > 0) return [...targets].some((tid) => !failedIdSet.has(tid));
-    if (rawIds.size > 0) return [...rawIds].some((rid) => !failedRawIdSet.has(rid));
-    return true;
-  };
-
-  const body = bookRes.body, rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
-  const data = isRecord(body.data) ? body.data : {};
-  const successFetch = Array.isArray(data.success_fetch_tracking_no_list) ? data.success_fetch_tracking_no_list : [];
-  const successDeliver = Array.isArray(data.success_deliver_list) ? data.success_deliver_list : [];
-  const failFetch = [
-    ...(Array.isArray(data.fail_fetch_list) ? data.fail_fetch_list : []),
-    ...(Array.isArray(data.fail_fetch_tracking_no_list) ? data.fail_fetch_tracking_no_list : []),
-  ];
-  const failDeliver = Array.isArray(data.fail_deliver_list) ? data.fail_deliver_list : [];
-  for (const f of [...failFetch, ...failDeliver]) resolveEntryTargets(f, failedIdSet, failedRawIdSet);
-  let effectiveSuccessCount = 0;
-  for (const item of [...successFetch, ...successDeliver]) {
-    if (!isRecord(item)) continue;
-    recordBox(item, ["shop_order_list", "order_list"]);
-    if (hasNonFailedBox(item)) effectiveSuccessCount++;
-  }
-  const hasSuccess = effectiveSuccessCount > 0 || trackNos.size > 0;
-  const hasFail = failFetch.length > 0 || failDeliver.length > 0;
-  if (rawCode !== undefined && rawCode !== null && String(rawCode) !== "0" && !hasSuccess) {
-    const errPrefix = verifyAuth ? "AUTH_EXPIRED: " : verifyCaptcha ? "CAPTCHA_REQUIRED: " : "";
-    const baseMsg = String(body.msg || body.message || `直连下单失败，错误码 ${String(rawCode)}`);
-    return {
-      ok: false, submitted: false, ambiguous: false,
-      ...(verifyAuth ? { authRedirected: true } : {}),
-      ...(verifyCaptcha ? { captchaDetected: true } : {}),
-      capturedTrackingNos: [], capturedWaybills: [],
-      steps: [`⛔ 直连下单返回错误码 ${String(rawCode)}`],
-      error: errPrefix && !baseMsg.startsWith(errPrefix) ? `${errPrefix}${baseMsg}` : baseMsg,
-    };
-  }
-  if (verifyRes?.ok && isRecord(verifyRes.body) && Array.isArray(verifyRes.body.data)) {
-    for (const pkg of verifyRes.body.data) {
-      if (!isRecord(pkg)) continue;
-      const st = String(pkg.online_send_track_status || "").trim().toLowerCase();
-      if (!CANCELLED_DOUDIAN_TRACK_STATUSES.has(st)) recordBox(pkg, ["order_list", "shop_order_list"], false);
-    }
-    localSteps.push(`已完成 searchPackageList 主表事务回读核验（捕获运单 ${trackNos.size} 条）`);
-  }
-  const failedOrderIds = [...failedIdSet];
-  const capturedWaybills = [...waybillByOrderId.entries()].map(([externalOrderId, v]) => ({
-    externalOrderId,
-    trackingNo: v.trackingNo,
-    ...(v.carrierCode ? { carrierCode: v.carrierCode } : {}),
-  }));
-  const anySuccess = hasSuccess || trackNos.size > 0;
-  const allExplicitlyFailed = !anySuccess && cleanTargets.length > 0 && cleanTargets.every((id) => failedIdSet.has(id));
-  const hasUnaccountedTargets = cleanTargets.some((id) => !waybillByOrderId.has(id) && !failedIdSet.has(id));
-
-  if (verifyAuth || verifyCaptcha) {
-    const prefix = verifyAuth ? "AUTH_EXPIRED: " : "CAPTCHA_REQUIRED: ";
-    const vReason = verifyRes?.reason || (verifyAuth ? "直连下单回读核验期间抖店登录已失效" : "直连下单回读核验期间触发抖店安全验证");
-    const verifyAmbiguous = (!anySuccess && !allExplicitlyFailed) || (anySuccess && hasUnaccountedTargets) || (!anySuccess && !hasFail);
-    return {
-      ok: false, submitted: anySuccess,
-      ...(verifyAmbiguous ? { ambiguous: true } : {}),
-      ...(verifyAuth ? { authRedirected: true } : {}),
-      ...(verifyCaptcha ? { captchaDetected: true } : {}),
-      capturedTrackingNos: [...trackNos], capturedWaybills,
-      ...(failedOrderIds.length > 0 ? { failedOrderIds } : {}),
-      steps: [...localSteps, `⛔ searchPackageList 回读核验触发${verifyAuth ? "登录失效" : "安全验证"}`],
-      error: vReason.startsWith(prefix) ? vReason : `${prefix}${vReason}`,
-    };
-  }
-  if (hasFail) {
-    const failMsgs = [...failFetch, ...failDeliver].map((f) => (isRecord(f) ? String(f.fail_msg || f.rich_fail_msg || "").trim() : "")).filter(Boolean).slice(0, 3).join("；");
-    return {
-      ok: false, submitted: anySuccess, ambiguous: (!anySuccess && !allExplicitlyFailed) || (anySuccess && hasUnaccountedTargets),
-      capturedTrackingNos: [...trackNos], capturedWaybills,
-      ...(failedOrderIds.length > 0 ? { failedOrderIds } : {}),
-      steps: [...localSteps, `⚠️ 本批次部分下单失败：${failMsgs || "存在失败单"}`],
-      error: `${anySuccess ? "本批次部分下单失败（已保留成功单运单，请人工核查失败单）：" : "直连下单失败："}${failMsgs || "存在失败单"}`,
-    };
-  }
-  if (!anySuccess) {
-    return {
-      ok: false, submitted: false, ambiguous: true,
-      capturedTrackingNos: [], capturedWaybills: [],
-      steps: [...localSteps, "⚠️ 直连下单返回无错误码但既无成功单也无失败单，结果未确认（Fail-Closed）"],
-      error: "直连下单响应未返回成功或失败订单列表（结果未确认，请人工核验防重发）",
-    };
-  }
-  localSteps.unshift("Node 双快照 5 锁全绿，已通过直连 RPC 完成原子批量下单并回读运单");
-  return { ok: true, submitted: true, capturedTrackingNos: [...trackNos], capturedWaybills, steps: localSteps };
 }
 
 export function extractDomWaybillsFromCdpAndRows(params: {
@@ -1337,7 +1076,7 @@ const waitNodeRateSlot = async (url) => {
 const _runSinglePageFetch = async (url, init, timeoutMs = 10000, allowLoginPage = false) => {
   const slot = await waitNodeRateSlot(url);
   if (slot?.abortedByCaptcha) {
-    return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", captchaDetected: true, authRedirected: false, body: null };
+    return { ok: false, status: 0, reason: "captcha_dom_active_before_fetch", preflightAborted: true, captchaDetected: true, authRedirected: false, body: null };
   }
   return await page.evaluate(async ({ u, i, t, a }) => {
     ${inPageRisk}
@@ -1831,15 +1570,20 @@ return { pageUrl, finalUrl: curHref || pageUrl, authRedirected: false, captchaDe
 
     fetchProductSkuPreview,
 
-    async executeDirectStockUpdate({ productId, skuId, skuCode, currentStock, targetStock, reqToken }) {
+    async executeDirectStockUpdate({ productId, skuId, skuCode, currentStock, targetStock, reqToken, lockToken }) {
+      assertBrowserLockToken(lockToken, "executeDirectStockUpdate");
       const cleanPid = String(productId ?? "").trim(), cleanSkuId = String(skuId ?? "").trim(), cleanCode = String(skuCode ?? "").trim(), cleanTok = String(reqToken ?? "").trim();
       checkWriteAllowed("stock_update", {
         ...(cleanPid ? { productIds: [cleanPid] } : {}),
         ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
       });
       const safeCur = Math.max(0, Math.floor(currentStock)), safeTarget = Math.max(0, Math.floor(targetStock));
-      if (!cleanPid || !cleanSkuId) return { ok: false, skuCode: cleanCode, ...(cleanPid ? { productId: cleanPid } : {}), previousStock: safeCur, error: "直连改库存缺少 productId / skuId" };
-      if (safeTarget === safeCur) return { ok: true, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, readbackStock: safeCur };
+      const wrapStock = (r: Omit<StockDrawerExecutionResult, "outcome">): StockDrawerExecutionResult => ({
+        ...r,
+        outcome: toStockWriteOutcome(r, safeTarget),
+      });
+      if (!cleanPid || !cleanSkuId) return wrapStock({ ok: false, skuCode: cleanCode, ...(cleanPid ? { productId: cleanPid } : {}), previousStock: safeCur, error: "直连改库存缺少 productId / skuId" });
+      if (safeTarget === safeCur) return wrapStock({ ok: true, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, readbackStock: safeCur });
       const payload = {
         stock_list: [{ sku_id: cleanSkuId, stock_base_num: safeCur, stock_incr_num: safeTarget - safeCur, product_id: cleanPid }],
         scene: "商品管理页-编辑库存",
@@ -1881,22 +1625,22 @@ if (codeNum === 30001) {
 } else if (codeNum !== 0) return { error: String(updRes.body.msg || updRes.body.message || ("stock/manage/edit 返回错误码 " + rawCode)) };
 return {};`,
       });
-      if (raw.error) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: raw.error };
+      if (raw.error) return wrapStock({ ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: raw.error });
       await new Promise((r) => setTimeout(r, 500));
       const rb = await fetchProductSkuPreview(cleanPid);
-      if (rb.authRedirected) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "AUTH_EXPIRED: 改后 previewOnline 读回时抖店登录已失效" };
-      if (rb.captchaDetected) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "CAPTCHA_REQUIRED: 改后 previewOnline 读回时触发抖店安全验证" };
-      if (!rb.ok || !rb.body) return { ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: rb.error || "改后 previewOnline 读回校验失败" };
+      if (rb.authRedirected) return wrapStock({ ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "AUTH_EXPIRED: 改后 previewOnline 读回时抖店登录已失效" });
+      if (rb.captchaDetected) return wrapStock({ ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: "CAPTCHA_REQUIRED: 改后 previewOnline 读回时触发抖店安全验证" });
+      if (!rb.ok || !rb.body) return wrapStock({ ok: false, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur, error: rb.error || "改后 previewOnline 读回校验失败" });
       const data = isRecord(rb.body) && isRecord(rb.body.data) ? rb.body.data : {};
       const specs = Array.isArray(data.spec_prices) ? data.spec_prices.filter(isRecord) : [];
       const hit = specs.find((s) => String(s.id ?? s.sku_id ?? "") === cleanSkuId) ?? specs.find((s) => String(s.code ?? "").trim().toUpperCase() === cleanCode.toUpperCase());
       const readbackStock = hit && Number.isFinite(Number(hit.stock_num)) ? Number(hit.stock_num) : undefined;
       const ok = readbackStock === safeTarget;
-      return {
+      return wrapStock({
         ok, skuCode: cleanCode, productId: cleanPid, previousStock: safeCur,
         ...(readbackStock !== undefined ? { readbackStock } : {}),
         ...(!ok ? { error: `previewOnline 读回库存不一致（期望 ${safeTarget}，实际 ${String(readbackStock)}）` } : {}),
-      };
+      });
     },
 
     async drainFrontierEvents() {
@@ -2073,13 +1817,14 @@ return {
       });
     },
 
-    async executeStockDrawerUpdate({ skuCode, productId, targetStock, locators }) {
+    async executeStockDrawerUpdate({ skuCode, productId, targetStock, locators, lockToken }) {
+      assertBrowserLockToken(lockToken, "executeStockDrawerUpdate");
       const cleanPid = String(productId ?? "").trim(), cleanCode = String(skuCode ?? "").trim();
       checkWriteAllowed("stock_update", {
         ...(cleanPid ? { productIds: [cleanPid] } : {}),
         ...(cleanCode ? { skuCodes: [cleanCode] } : {}),
       });
-      return runEgoPage<StockDrawerExecutionResult>({
+      const drawerRes = await runEgoPage<StockDrawerExecutionResult>({
         timeoutMs: 75_000, ratePath: "/stock/manage/edit", forensicsSource: "executeStockDrawerUpdate",
         captchaExpr: "Boolean(_out?.error && /安全验证|验证码|滑块|CAPTCHA|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\\bbiz_code_400012\\b|http_429|http_403/i.test(String(_out.error)))",
         riskFlags: (r) => ({
@@ -2190,9 +1935,11 @@ return {
   ...(!finalOk ? { error: saveApiError || res.error || "未观察到库存保存成功确认或读回值与目标不一致" } : {}),
 };`,
       });
+      return { ...drawerRes, outcome: toStockWriteOutcome(drawerRes, Math.max(0, Math.floor(targetStock))) };
     },
 
-    async executeOnlinePostGroup({ input, locators, beforeSubmitClick, shouldAbort: callShouldAbort }) {
+    async executeOnlinePostGroup({ input, locators, beforeSubmitClick, shouldAbort: callShouldAbort, lockToken }) {
+      assertBrowserLockToken(lockToken, "executeOnlinePostGroup");
       const checkAborted = () => Boolean(callShouldAbort?.() || opts.shouldAbort?.());
       if (input.mode !== "assist_fill" && !input.dryRunReset) {
         const wNo = String(input.weaverNo ?? "").trim();
@@ -2326,15 +2073,14 @@ if ([cfgRes, listRes1, addrRes].some((r) => r?.captchaDetected || r?.authRedirec
   return buildRiskAbort(authHit, authHit ? "抖店登录已失效，已中止直连发件" : "触发抖店安全验证，已中止直连发件", "⛔ 直连预检触发风控/登录门禁");
 }
 const cfgErr = getBizErr(cfgRes, "合并寄件配置 getPackageConfig");
+${EVALUATE_PACKAGE_COMBINE_CONFIG_JS}
 if (cfgErr) blockingAlerts.push(cfgErr);
+else {
+  const combineAlert = evaluatePackageCombineConfigAlert(cfgRes.body);
+  if (combineAlert) blockingAlerts.push(combineAlert);
+}
 if (!listRes1.ok && listRes1.reason) blockingAlerts.push(listRes1.reason);
 if (!addrRes.ok && addrRes.reason) blockingAlerts.push(addrRes.reason);
-else {
-  const rawCfgVal = cfgRes.body?.package_config?.config_value ?? cfgRes.body?.data?.package_config?.config_value;
-  if (typeof rawCfgVal === "string" && rawCfgVal.trim().startsWith("{")) {
-    try { if (JSON.parse(rawCfgVal)?.auto_combine === true) blockingAlerts.push("合并寄件设置 auto_combine=true，严禁自动发件"); } catch {}
-  }
-}
 if (listRes1.truncated) blockingAlerts.push("待寄件列表 searchlist 分页不完整，已中止直连发件");
 if (addrRes.truncated) blockingAlerts.push("发件地址分页拉取不完整（可能遗漏第 2 页及之后地址或重复地址），已中止自动发件");
 let matchedAddrRecs = (addrRes.rows || []).filter((a) => matchesAddrOption(formatAddr(a), cleanNo));
@@ -2484,41 +2230,45 @@ return {
 };`,
         });
 
+        const wrapDispatchRes = (r: Omit<DispatchGroupExecutionResult, "outcome">): DispatchGroupExecutionResult => ({
+          ...r,
+          outcome: toDispatchExecutionOutcome(r),
+        });
         const rpcSteps = [...(rpcPhase1.steps ?? [])];
         const gateVerdict = verifyOnlinePostSnapshotsBeforeSubmit(input, rpcPhase1.firstSnapshot, rpcPhase1.secondSnapshot);
         if (rpcPhase1.authRedirected || rpcPhase1.captchaDetected || !gateVerdict.passed || !rpcPhase1.rpcReady || !rpcPhase1.bookingPayload) {
           rpcSteps.push(`⛔ Node 5 锁校验未通过（直连 RPC 未提交）：${rpcPhase1.error ?? gateVerdict.reason ?? "直连预检拦截"}`);
           await finishNonPersistentSpace();
           const riskBlocked = Boolean(rpcPhase1.authRedirected || rpcPhase1.captchaDetected);
-          return {
+          return wrapDispatchRes({
             ok: !riskBlocked, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
             submitted: false, ...(input.dryRunReset && !riskBlocked ? { resetDone: true } : {}),
             ...(rpcPhase1.authRedirected ? { authRedirected: true } : {}),
             ...(rpcPhase1.captchaDetected ? { captchaDetected: true } : {}),
             capturedTrackingNos: [], steps: rpcSteps,
             ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
-          };
+          });
         }
         if (input.dryRunReset) {
           rpcSteps.push("🧪 dryRunReset 直连 RPC Phase 1 演练已通过全部 5 道安全锁，跳过 Phase 3 下单并复位（未提交）");
           await finishNonPersistentSpace();
-          return {
+          return wrapDispatchRes({
             ok: true, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
             submitted: false, resetDone: true, capturedTrackingNos: [], steps: rpcSteps,
-          };
+          });
         }
         if (input.mode === "confirm_once") {
           rpcSteps.push("⏸ confirm_once 直连预检已通过全部 5 道安全锁，等待人工点「确认发出」后再提交");
           await finishNonPersistentSpace();
-          return {
+          return wrapDispatchRes({
             ok: true, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
             submitted: false, awaitingHumanConfirm: true, capturedTrackingNos: [], steps: rpcSteps,
-          };
+          });
         }
         if (checkAborted()) {
           rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
           await finishNonPersistentSpace();
-          return {
+          return wrapDispatchRes({
             ok: true,
             firstSnapshot: rpcPhase1.firstSnapshot,
             secondSnapshot: rpcPhase1.secondSnapshot,
@@ -2526,7 +2276,7 @@ return {
             ambiguous: false,
             capturedTrackingNos: [],
             steps: rpcSteps,
-          };
+          });
         }
         try {
           if (beforeSubmitClick) await beforeSubmitClick();
@@ -2534,7 +2284,7 @@ return {
           if (err instanceof AbortedBeforeSubmitError || checkAborted()) {
             rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
             await finishNonPersistentSpace();
-            return {
+            return wrapDispatchRes({
               ok: true,
               firstSnapshot: rpcPhase1.firstSnapshot,
               secondSnapshot: rpcPhase1.secondSnapshot,
@@ -2542,14 +2292,14 @@ return {
               ambiguous: false,
               capturedTrackingNos: [],
               steps: rpcSteps,
-            };
+            });
           }
           throw err;
         }
         if (checkAborted()) {
           rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
           await finishNonPersistentSpace();
-          return {
+          return wrapDispatchRes({
             ok: true,
             firstSnapshot: rpcPhase1.firstSnapshot,
             secondSnapshot: rpcPhase1.secondSnapshot,
@@ -2557,7 +2307,7 @@ return {
             ambiguous: false,
             capturedTrackingNos: [],
             steps: rpcSteps,
-          };
+          });
         }
 
         let rpcPhase3Raw: { bookRes: RawFetchResult; verifyRes?: RawFetchResult };
@@ -2574,7 +2324,7 @@ const booking = ${JSON.stringify(rpcPhase1.bookingPayload)};
 ${ensureOriginSnippet(locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", 600)}
 const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await page.evaluate(() => location.href).catch(() => ""));
 if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(_p3Url)) {
-  return { bookRes: { ok: false, authRedirected: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
+  return { bookRes: { ok: false, authRedirected: true, preflightAborted: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
 }
 ${buildNodePacedFetchSnippet()}
 const bookRes = await safeFetchJson("/api/order/create_online_send_track_nos_and_deliver_goods?_bid=ffa_order&aid=4272", {
@@ -2627,6 +2377,7 @@ return { bookRes, verifyRes };`,
             capturedTrackingNos: [],
             steps: [...rpcSteps, `⚠️ Phase 3 下单结果未确认（${outcome.reason}），已按不确定态 Fail-Closed 暂停防重发`],
             error: `Phase 3 下单结果未确认（${outcome.reason}）`,
+            outcome,
           };
         }
         const parsed = processRpcBookingResult(
@@ -2654,13 +2405,14 @@ return { bookRes, verifyRes };`,
           : new Set<string>(parsed.capturedTrackingNos);
         return {
           ok: parsed.ok, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
-          submitted: parsed.submitted, ...(parsed.ambiguous ? { ambiguous: true } : {}),
+          submitted: parsed.submitted, ...(parsed.ambiguous !== undefined ? { ambiguous: parsed.ambiguous } : {}),
           ...(parsed.authRedirected ? { authRedirected: true } : {}),
           ...(parsed.captchaDetected ? { captchaDetected: true } : {}),
           capturedTrackingNos: [...harvested],
           ...(parsed.capturedWaybills.length ? { capturedWaybills: parsed.capturedWaybills } : {}),
           ...(parsed.failedOrderIds?.length ? { failedOrderIds: parsed.failedOrderIds } : {}),
           steps: [...rpcSteps, ...parsed.steps], ...(parsed.error ? { error: parsed.error } : {}),
+          outcome: parsed.outcome,
         };
       }
 
@@ -3090,6 +2842,10 @@ return {
 };`,
       });
 
+      const wrapTrackB = (r: Omit<DispatchGroupExecutionResult, "outcome">): DispatchGroupExecutionResult => ({
+        ...r,
+        outcome: toDispatchExecutionOutcome(r),
+      });
       const gateVerdict = verifyOnlinePostSnapshotsBeforeSubmit(input, phase1.firstSnapshot, phase1.secondSnapshot);
       const steps = [...(phase1.steps ?? [])];
       const riskBlocked = Boolean(phase1.authRedirected || phase1.captchaDetected);
@@ -3101,7 +2857,7 @@ return {
             : undefined;
         steps.push(`⛔ Node 5 锁校验未通过（未点击提交）：${riskErr ?? gateVerdict.reason ?? "安全锁拦截"}`);
         await finishNonPersistentSpace();
-        return {
+        return wrapTrackB({
           ok: !riskBlocked,
           firstSnapshot: phase1.firstSnapshot,
           secondSnapshot: phase1.secondSnapshot,
@@ -3111,13 +2867,13 @@ return {
           capturedTrackingNos: [],
           steps,
           ...(riskErr ? { error: riskErr } : {}),
-        };
+        });
       }
       if (input.mode === "full_auto" && !input.dryRunReset) {
-        if (checkAborted()) {
+        const abortTrackB = async (): Promise<DispatchGroupExecutionResult> => {
           steps.push("⛔ 收到停止/熔断指令，DOM Phase 3 下单前已中止（未提交）");
           await finishNonPersistentSpace();
-          return {
+          return wrapTrackB({
             ok: true,
             firstSnapshot: phase1.firstSnapshot,
             secondSnapshot: phase1.secondSnapshot,
@@ -3125,39 +2881,16 @@ return {
             ambiguous: false,
             capturedTrackingNos: [],
             steps,
-          };
-        }
+          });
+        };
+        if (checkAborted()) return abortTrackB();
         try {
           if (beforeSubmitClick) await beforeSubmitClick();
         } catch (err) {
-          if (err instanceof AbortedBeforeSubmitError || checkAborted()) {
-            steps.push("⛔ 收到停止/熔断指令，DOM Phase 3 下单前已中止（未提交）");
-            await finishNonPersistentSpace();
-            return {
-              ok: true,
-              firstSnapshot: phase1.firstSnapshot,
-              secondSnapshot: phase1.secondSnapshot,
-              submitted: false,
-              ambiguous: false,
-              capturedTrackingNos: [],
-              steps,
-            };
-          }
+          if (err instanceof AbortedBeforeSubmitError || checkAborted()) return abortTrackB();
           throw err;
         }
-        if (checkAborted()) {
-          steps.push("⛔ 收到停止/熔断指令，DOM Phase 3 下单前已中止（未提交）");
-          await finishNonPersistentSpace();
-          return {
-            ok: true,
-            firstSnapshot: phase1.firstSnapshot,
-            secondSnapshot: phase1.secondSnapshot,
-            submitted: false,
-            ambiguous: false,
-            capturedTrackingNos: [],
-            steps,
-          };
-        }
+        if (checkAborted()) return abortTrackB();
       }
 
       let phase3: {
@@ -3384,6 +3117,7 @@ return {
           capturedTrackingNos: [],
           steps: [...steps, `⚠️ Phase 3 下单结果未确认（${outcome.reason}），已按不确定态 Fail-Closed 暂停防重发`],
           error: `Phase 3 下单结果未确认（${outcome.reason}）`,
+          outcome,
         };
       }
       const domWaybills = extractDomWaybillsFromCdpAndRows({
@@ -3394,14 +3128,15 @@ return {
         scrapedTrackingNos: phase3.scrapedTrackingNos,
         fallbackCarrierCode: phase1.secondSnapshot?.selectedCarrierText || phase1.firstSnapshot.selectedCarrierText,
       });
-      const failedIds = new Set(domWaybills.failedOrderIds ?? []);
-      if (!phase3.ok && phase3.submitted && !phase3.ambiguous) {
-        const coveredSet = new Set(domWaybills.capturedWaybills.map((w) => w.externalOrderId));
-        for (const tid of input.targetOrderIds) {
-          const clean = String(tid ?? "").trim();
-          if (clean && !coveredSet.has(clean)) failedIds.add(clean);
-        }
-      }
+      const finalizedTrackB = finalizeTrackBDomBooking({
+        ok: phase3.ok,
+        submitted: phase3.submitted,
+        ambiguous: phase3.ambiguous,
+        authRedirected: phase3.authRedirected,
+        captchaDetected: phase3.captchaDetected,
+        domWaybills,
+        error: phase3.error,
+      });
       return {
         ok: phase3.ok, firstSnapshot: phase1.firstSnapshot, secondSnapshot: phase1.secondSnapshot,
         submitted: phase3.submitted, ...(phase3.resetDone ? { resetDone: true } : {}),
@@ -3409,8 +3144,9 @@ return {
         ...(phase3.authRedirected ? { authRedirected: true } : {}), ...(phase3.captchaDetected ? { captchaDetected: true } : {}),
         capturedTrackingNos: domWaybills.capturedTrackingNos,
         ...(domWaybills.capturedWaybills.length ? { capturedWaybills: domWaybills.capturedWaybills } : {}),
-        ...(failedIds.size ? { failedOrderIds: [...failedIds] } : {}),
+        ...(finalizedTrackB.failedOrderIds?.length ? { failedOrderIds: finalizedTrackB.failedOrderIds } : {}),
         steps: [...steps, ...(phase3.steps ?? [])], ...(phase3.error ? { error: phase3.error } : {}),
+        outcome: finalizedTrackB.outcome,
       };
     },
 
@@ -3507,7 +3243,8 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
       });
     },
 
-    async cancelOnlinePostPickup({ externalOrderId, trackingNo, weaverNo, locators }) {
+    async cancelOnlinePostPickup({ externalOrderId, trackingNo, weaverNo, locators, lockToken }) {
+      assertBrowserLockToken(lockToken, "cancelOnlinePostPickup");
       const wNo = String(weaverNo ?? opts.getPendingCancelWeaverNo?.() ?? "").trim();
       checkWriteAllowed("cancel_pickup", wNo ? { weaverNos: [wNo] } : undefined);
       const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", cleanTrack = (trackingNo ?? "").trim();
@@ -3669,9 +3406,20 @@ return { ...res, ...(TARGET_TRACK ? { trackingNo: TARGET_TRACK } : {}) };`,
       });
       if (raw.finalObs) {
         const verdict = evaluateCancelPickupAfterState(raw.finalObs);
-        return { ...verdict, ...(raw.trackingNo || cleanTrack ? { trackingNo: raw.trackingNo || cleanTrack } : {}) };
+        const track = raw.trackingNo || cleanTrack;
+        const out: CancelPickupExecutionResult = {
+          outcome: verdict.outcome,
+          ...(track ? { trackingNo: track } : {}),
+          detail: verdict.detail,
+        };
+        return { ...out, writeOutcome: toCancelPickupOutcome(out) };
       }
-      return { outcome: raw.outcome ?? "cancel_failed", ...(raw.trackingNo || cleanTrack ? { trackingNo: raw.trackingNo || cleanTrack } : {}), detail: raw.detail ?? "取消寄件失败" };
+      const out: CancelPickupExecutionResult = {
+        outcome: raw.outcome ?? "cancel_failed",
+        ...(raw.trackingNo || cleanTrack ? { trackingNo: raw.trackingNo || cleanTrack } : {}),
+        detail: raw.detail ?? "取消寄件失败",
+      };
+      return { ...out, writeOutcome: toCancelPickupOutcome(out) };
     },
   };
 }
