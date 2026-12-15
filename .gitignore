@@ -54,6 +54,7 @@ next-env.d.ts
 /.verify-artifacts/
 /.local-dev/
 /.perf-sim/
+/.tools/
 project.private.config.json
 
 # design workbench runtime artifacts

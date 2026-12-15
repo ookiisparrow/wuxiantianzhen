@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { COLLECTIONS, ERROR_CODES, type OrderPackageDoc, type ShipmentDoc, type TicketDoc } from "@wxtz/shared";
-import { shipmentId } from "../index.ts";
+import { externalOrderIndexId, shipmentId } from "../index.ts";
 import { createHarness, mkDyRow, mkPkg, mkShipment, mkWeaver, seedCatalog } from "./_helpers.ts";
 
 test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to_ship idempotently and enforces guards", async () => {
@@ -121,4 +121,110 @@ test("P1-3: admin.listWeaverUnusedBagStickers returns sorted unused codes with l
 
   const listAll = await h.admin("admin.listWeaverUnusedBagStickers", { weaverId: "usr_w_bag", limit: 20 });
   assert.deepEqual(listAll.items.map((x: { code: string }) => x.code), ["ZJ26101-B261214-002", "ZJ26101-B261214-003"]);
+});
+
+test("F1: admin.importDouyinLogistics ignores stale voided trackingNo without pickup and preserves live reship", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 14, 7, 0, 0) });
+  await seedCatalog(h.db, { now: h.now });
+  await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_f1", { weaverNo: "ZJ26109", pool: "live", doudianAddrSyncState: "synced" }));
+  const extId = "6932425771616600099";
+  const oldTrack = "321524506485101";
+  const liveTrack = "773399881122334";
+  const pkg = mkPkg("pkg_dy_f1_stale", {
+    channel: "douyin_online",
+    status: "ready_to_ship",
+    assignedWeaverId: "usr_w_f1",
+    externalOrderIds: [extId],
+    bagQrCode: "ZJ26109-B261214-001",
+  });
+  await h.db.put(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+    _id: externalOrderIndexId("douyin_online", extId),
+    orderId: "ord_f1_1",
+    packageId: pkg._id,
+    createdAt: h.now,
+  });
+  await h.db.put(
+    COLLECTIONS.SHIPMENTS,
+    mkShipment(pkg._id, {
+      status: "pickup_scheduled",
+      trackingNo: liveTrack,
+      carrierCode: "JD",
+      courierName: "李京东",
+      voidedTrackingNos: [oldTrack],
+      autoReshipCount: 1,
+      pickupScheduledAt: h.now - 10_000,
+    }),
+  );
+
+  const res = await h.admin("admin.importDouyinLogistics", {
+    rows: [
+      {
+        externalOrderId: extId,
+        trackingNo: oldTrack,
+        carrierCode: "STO",
+        courierName: "旧申通",
+      },
+    ],
+  });
+  assert.deepEqual(res.casConflictIds, []);
+  assert.deepEqual(res.notFoundIds, []);
+
+  const ship = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  assert.equal(ship?.status, "pickup_scheduled");
+  assert.equal(ship?.trackingNo, liveTrack);
+  assert.deepEqual(ship?.voidedTrackingNos, [oldTrack]);
+  assert.equal(ship?.courierName, "李京东");
+});
+
+test("F1: admin.importDouyinLogistics still advances package to shipped when a voided trackingNo has real pickup", async () => {
+  const h = createHarness({ now: Date.UTC(2026, 11, 14, 7, 30, 0) });
+  await seedCatalog(h.db, { now: h.now });
+  await h.db.put(COLLECTIONS.USERS, mkWeaver("usr_w_f1_pick", { weaverNo: "ZJ26110", pool: "live", doudianAddrSyncState: "synced" }));
+  const extId = "6932425771616600100";
+  const oldTrack = "321524506485202";
+  const liveTrack = "773399881122445";
+  const pkg = mkPkg("pkg_dy_f1_pickup", {
+    channel: "douyin_online",
+    status: "ready_to_ship",
+    assignedWeaverId: "usr_w_f1_pick",
+    externalOrderIds: [extId],
+    bagQrCode: "ZJ26110-B261214-001",
+  });
+  await h.db.put(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+    _id: externalOrderIndexId("douyin_online", extId),
+    orderId: "ord_f1_2",
+    packageId: pkg._id,
+    createdAt: h.now,
+  });
+  await h.db.put(
+    COLLECTIONS.SHIPMENTS,
+    mkShipment(pkg._id, {
+      status: "pickup_scheduled",
+      trackingNo: liveTrack,
+      carrierCode: "JD",
+      courierName: "李京东",
+      voidedTrackingNos: [oldTrack],
+      autoReshipCount: 1,
+      pickupScheduledAt: h.now - 10_000,
+    }),
+  );
+
+  const res = await h.admin("admin.importDouyinLogistics", {
+    rows: [
+      {
+        externalOrderId: extId,
+        trackingNo: oldTrack,
+        carrierCode: "STO",
+        pickedUpAtMs: h.now - 1_000,
+      },
+    ],
+  });
+  assert.equal(res.shippedUpdated, 1);
+
+  const nextPkg = await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+  const nextShip = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkg._id));
+  assert.equal(nextPkg?.status, "shipped");
+  assert.equal(nextShip?.status, "in_transit");
 });

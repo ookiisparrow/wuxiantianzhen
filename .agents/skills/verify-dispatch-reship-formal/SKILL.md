@@ -1,0 +1,174 @@
+---
+name: verify-dispatch-reship-formal
+description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / admin.ts）时，必须读取并运行本技能。"
+---
+
+# 抖店发件 WAL × 售后退单撤件 × 换快递 — 形式化验证技能
+
+本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
+
+- **SYNC_COMMIT**：`f2760d6`（已核对 `f2760d6` 对应的业务代码；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
+- **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
+
+---
+
+## 1. 何时使用（覆盖文件与函数清单）
+
+以下任一文件或函数发生改动时，运行本技能；`scripts/formal/check-dispatch-reship.mjs` 也会在每次运行时基于 `SYNC_COMMIT` 自动打印受覆盖文件的 Git 漂移报告：
+
+| 文件 | 覆盖函数 / 范围 |
+| :--- | :--- |
+| `packages/workstation/src/drivers/dispatchWalReconciler.ts` | `reconcilePendingDispatchWalCore`, `reconcileWalAfterParcelsImport` |
+| `packages/workstation/src/drivers/egoCdpDriver.ts` | `executeDispatchWave`, `executeAutoReshipTasks`, `cancelScheduledPickup` |
+| `packages/workstation/src/egoDriver.ts` | `cancelOnlinePostPickup`（`:3168-3345`） |
+| `packages/workstation/src/writers/dispatchWriter.ts` | `runDispatchWaveWriter`（发件提交流程与 WAL 钩子顺序） |
+| `packages/workstation/src/stateStore.ts` | `upsertDispatchCheckpoint`, `removeDispatchCheckpoint`, `isPendingDispatchCheckpoint`, `hasSubmittingDispatchCheckpoint` |
+| `packages/workstation/src/autopilotEngine.ts` | `processPendingAutoCancels`, `runAutoReshipIfEligible` |
+| `packages/workstation/src/server.ts` | `createHttpCloudClient.invoke`（`:322-339` 错误码前缀 `[${code}]` 透传） |
+| `packages/cloud/src/services/douyinCsv/reshipAndReset.ts` | `recordAutoReshipOutcome`, `recordAutoReshipCancelOnly` |
+| `packages/cloud/src/services/douyinCsv/logisticsSync.ts` | `syncDouyinPackageLogistics`, `computeShipmentPatch`, `upsertOrAdvanceShipmentTx`, `isLogisticsSyncNoOp` |
+| `packages/cloud/src/services/douyinCsv/dispatchQueue.ts` | `buildDoudianDispatchQueue`, `getDoudianCopilotStateSnapshot` |
+| `packages/cloud/src/services/douyinCsv.ts` | 退单事务分支（`:445-591`） |
+| `packages/cloud/src/services/buyerMall.ts` | `confirmDouyinPickupCancelled`（`:785-987`） |
+| `packages/cloud/src/runtime/routes/admin.ts` | `admin.overview` 售后列表与孤儿单重标（`:399-412`），`admin.recordAutoReship*`（`:680-687`），`admin.confirmDouyinPickupCancelled`（`:786`） |
+
+---
+
+## 2. 一键运行命令与工具链锁定
+
+```bash
+npm run formal:dispatch-reship
+```
+
+常用调试参数：
+- `node scripts/formal/check-dispatch-reship.mjs --bootstrap-only`：仅下载并校验工具链（仅首次联网需要）。
+- `node scripts/formal/check-dispatch-reship.mjs --main-only --trace`：仅跑主配置并打印原始反例轨迹。
+- `node scripts/formal/check-dispatch-reship.mjs --mutant <name> --trace`：单独复现某个突变体反例。
+
+**锁定工具链版本**（自动缓存于被 `.gitignore` 忽略的 `.tools/formal/`）：
+- **JDK**：Adoptium Temurin `jdk-21.0.5+11`（优先使用环境变量 `JAVA_HOME` 或 `PATH` 上已安装的 JDK ≥ 11，否则自动下载解压）。
+- **TLC**：`tlaplus/tlaplus` `v1.7.4` (`tla2tools.jar`)，每次运行强制校验 SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`。
+
+**健康基线输出示例**（耗时约 1–2 秒，退出码 `0`）：
+
+```text
+=== Drift Check (SYNC_COMMIT=f2760d6) ===
+Clean: no changes in covered files since SYNC_COMMIT.
+
+=== Main Model (DispatchReship.cfg) ===
+  [PASS] TypeOK [35399 generated, 9097 distinct, 00s]
+  [KNOWN FINDING] NoSilentLiveBooking: violated (documented baseline) [10132 generated, 2876 distinct, 00s]
+  [PASS] AtMostOneLiveBooking [35399 generated, 9097 distinct, 00s]
+
+=== Control Baseline (control.cfg — must PASS all invariants) ===
+  [PASS] control: all invariants hold [20697 generated, 5531 distinct (00s)]
+
+=== Mutants (4) ===
+  [PASS] no_cancelled_live_track_alert: caught (NoSilentLiveBooking) [232 distinct, 00s]
+  [PASS] no_pre_gate_wal_reconcile: caught (AtMostOneLiveBooking) [1815 distinct, 00s]
+  [PASS] no_reship_cancel_before_book: caught (AtMostOneLiveBooking) [1708 distinct, 00s]
+  [PASS] no_wal_stuck_fail_closed: caught (NoSilentLiveBooking) [206 distinct, 00s]
+```
+
+---
+
+## 3. 验证性质与业务危害
+
+模型 `formal/dispatch-reship/DispatchReship.tla` 检验两条安全性质（外加类型健全性 `TypeOK` 与非空闲无死锁 `NoDeadlock`）：
+
+1. **`NoSilentLiveBooking`（无静默活跃寄件单）**
+   - **性质**：每当工作站处于空闲态时，抖店上该包裹的每一张仍处于待揽收（`live`）的预约快递单，都必须被至少一方盯防——云端 `shipments` 正在跟踪该单号（`shipTrack = t ∧ shipStatus = "pickup_scheduled"`）、或本地持久化 WAL 仍挂着该单（`pending_waybill_upload(t)` 或 `submitting`）、或已触发明确带该单号的人工告警/工单（`t ∈ alerted`）。
+   - **危害**：快递员按预约上门取走无人跟踪的包裹；若订单已退款则货被寄走造成资损，或被无记录地扣走运费。
+
+2. **`AtMostOneLiveBooking`（同包至多一张活跃寄件单）**
+   - **性质**：每当工作站处于空闲态时，抖店上该包裹处于待揽收（`live`）的预约快递单数量不超过 1 张。
+   - **危害**：两家快递员同时上门抢揽、重复扣双份运费或引发织女错交包裹。
+
+---
+
+## 4. 主配置、对照基线（`control.cfg`）与突变体语义
+
+为避免主配置中已确认的真实缺陷掩盖突变体校验，本模型拆分为三层配置：
+
+1. **主配置 `formal/dispatch-reship/DispatchReship.cfg`**：全部真实守卫开启，全部真实并发交错开启（含 `Env_StaleCsvRows = TRUE`）。这是对当前代码的如实建模；主配置中出现的违例即待修复的真实发现，记录在 runner 的 `EXPECTED_MAIN_VIOLATIONS` 中。
+2. **对照基线 `formal/dispatch-reship/control.cfg`**：所有真实守卫开启，但将已确认发现的窄场景开关置为 `FALSE`（当前仅 `Env_StaleCsvRows = FALSE`，即让运营 CSV 回导原子读取抖店最新单号而不带过期滞后，但不删掉 CSV 回导本身）。**`control.cfg` 必须全性质 PASS**，否则 runner 直接以非零退出。这证明后续突变体的违例确实来自关闭该守卫，而非被已知基线缺陷撞出。
+3. **突变体 `formal/dispatch-reship/mutants/*.cfg`**：每个突变体与 `control.cfg` 完全一致，仅把一个守卫开关改为 `FALSE`，且**必须触发预期性质违例**：
+   - `no_wal_stuck_fail_closed.cfg`（关闭 `G_WalStuckFailClosed`）：验证移除 `dispatchWalReconciler.ts:324-348` 的 Fail-Closed 留存检查点机制会违背 `NoSilentLiveBooking`。
+   - `no_cancelled_live_track_alert.cfg`（关闭 `G_CancelledLiveTrackAlert`）：验证移除 `logisticsSync.ts:141-182, 251-258` 的已取消包裹活跃运单复活告警会违背 `NoSilentLiveBooking`。
+   - `no_pre_gate_wal_reconcile.cfg`（关闭 `G_PreGateWalReconcile`）：验证移除 `egoCdpDriver.ts:974, 1708-1710` 发前/换发前 WAL 门禁会违背 `AtMostOneLiveBooking`。
+   - `no_reship_cancel_before_book.cfg`（关闭 `G_ReshipCancelBeforeBook`）：验证移除 `egoCdpDriver.ts:1901-1910` 取消旧单失败即中止重约的门禁会违背 `AtMostOneLiveBooking`。
+
+**已忠实建模但未单独做突变测试的守卫**（当前均按真实代码常开）：
+- `G_DispatchPreRefundCheck`（`egoCdpDriver.ts:1044-1143` + `dispatchWriter.ts:156,203-208`）：防止对已退单的包裹新下单浪费运费；即使移除，新单仍被 WAL 和云端跟踪，不违背上述两条「静默/双单」性质。
+- `G_ReshipLiveRefundCheck`（`egoCdpDriver.ts:1770-1848`）：防止对已退单包裹换快递重约浪费运费；即使移除，云端仍跟踪新单，不违背上述两条性质。
+- `G_RecordAutoReshipFreezeCheck`（`reshipAndReset.ts:20-21,30`）：防止在售后冻结态覆盖换发记录；即使移除，云端仍跟踪新单，不违背上述两条性质。
+- `G_ReshipRollbackCancelNew`（`egoCdpDriver.ts:2087-2102`）：在 `recordAutoReship` 被拒后立刻退掉新单并解卡 WAL；即使移除，`reship:` WAL 仍挂起且 `autopilotEngine.ts:2722` 会带新单号发告警，仍处于「被盯防」状态。若后续新增第三条性质（如「禁止对已知退单保留未撤新单 / WAL 活性」），可直接为这 4 条守卫补突变体。
+
+---
+
+## 5. 当前已知真实发现（Baseline Finding）
+
+### 发现 F1：`NoSilentLiveBooking` 违例 — 运营延迟回导旧物流 CSV 覆盖换快递新单并误将活跃新单加入 `voidedTrackingNos`（R3）
+
+- **当前基线状态**：主配置 `DispatchReship.cfg` 中 `NoSilentLiveBooking` **违例**；`TypeOK`、`AtMostOneLiveBooking`、`NoDeadlock` **通过**。
+- **最短反例路径（代码视角，经 `/statechart` 验证，共 16 步；无崩溃路径同样成立）**：
+  1. 工作站执行 `executeDispatchWave`（`egoCdpDriver.ts:967-1290`），在抖店为包裹生成预约运单 `T1`（`dd[T1] = live`），并经 `admin.importDouyinLogistics` 将云端写为 `ready_to_ship / pickup_scheduled: T1`。
+  2. 运营在抖店导出包含旧运单 `T1` 的物流表（尚未立即回导总控台）。
+  3. `T1` 超时未揽收（或织女通过 `weaverReportCourierNoShow` 反馈未上门），进入 `admin.getCopilotStateSnapshot` 的 `autoReshipTasks`（`dispatchQueue.ts:122-149`）。
+  4. 工作站执行 `executeAutoReshipTasks`（`egoCdpDriver.ts:1636-2073`）：在抖店取消 `T1`（`dd[T1] = cancelled`）、重约生成新单 `T2`（`dd[T2] = live`），并调用 `admin.recordAutoReship(T2)`（`reshipAndReset.ts:11-58`）；云端落库 `shipTrack = T2`，并把 `T1` 记入 `voidedTrackingNos`（`reshipAndReset.ts:39`），工作站清空 `reship:` WAL 回到空闲。
+  5. 运营回导步骤 2 导出的旧物流 CSV（含 `T1`），触发 `admin.importDouyinLogistics` → `syncDouyinPackageLogistics`（`logisticsSync.ts:187-190`）。因为 `curPkg.status === "ready_to_ship"` 分支设置了 `overwriteTracking: true` 且**没有过滤 `curShip.voidedTrackingNos`**，`computeShipmentPatch`（`logisticsSync.ts:34-36`）将云端 `shipTrack` 反向覆盖回已取消的 `T1`，同时把抖店上真正活跃的 `T2` 推入 `voidedTrackingNos`！
+  6. 工作站空闲态违例：抖店真实活跃运单为 `T2`，云端却跟踪已取消的 `T1`，本地 WAL 为空且无任何告警——`T2` 成为无人盯防的静默活跃单。更严重的是 `T2` 已被误加入 `voidedTrackingNos`，若后续买家退单，工作站按云端去撤 `T1` 会因 `T1` 本就已取消而直接返回 `cancelled`（`egoDriver.ts:3225`）并把包裹收口为 `cancelled_made / resolved`，后续任何携带 `T2` 的物流回导也会在 `logisticsSync.ts:142` 因命中 `voidedTrackingNos` 而被永久静默丢弃。
+- **触发入口说明**：上述旧物流 CSV 来源不限于运营在总控台手动上传（`admin.importDouyinLogistics`，`admin.ts:748`），工作站热文件夹扫描（`packages/workstation/src/csvHotFolder.ts`）若吸入早先导出的物流表同样会走此路径触发。
+- **建议修复方向（本技能不自动改业务代码）**：在 `packages/cloud/src/services/douyinCsv/logisticsSync.ts:187-190` 的 `ready_to_ship` 分支（以及 `isLogisticsSyncNoOp` 的对应前置判断）中，对命中 `curShip?.voidedTrackingNos?.includes(cleanTracking)` 的历史已作废单号直接跳过，与 `:142` 已取消包裹分支保持一致。
+
+---
+
+## 6. TLA+ 动作与真实代码对照表
+
+| TLA+ 动作 / 算子 | 对应代码路径 |
+| :--- | :--- |
+| `ApplyCloudRefundImport` / `CloudImportsRefund` | `packages/cloud/src/services/douyinCsv.ts:445-591`（单订单退单事务） |
+| `ApplyImportLogistics` / `AdminCsv*` | `packages/cloud/src/services/douyinCsv/logisticsSync.ts:22-77, 137-258` |
+| `ApplyRecordAutoReship` / `WsReshipRecord*` | `packages/cloud/src/services/douyinCsv/reshipAndReset.ts:11-58`；`egoCdpDriver.ts:2063-2115`；`server.ts:333` |
+| `WsReshipCancelOnly` / `WsReshipNotSubmitted` | `packages/cloud/src/services/douyinCsv/reshipAndReset.ts:60-96`；`egoCdpDriver.ts:1913-1950, 2118-2126` |
+| `WsReconcileDisp*` / `WsReconcileReship*` | `packages/workstation/src/drivers/dispatchWalReconciler.ts:136-349` |
+| `WsDispStart` .. `WsDispImportCloud` | `packages/workstation/src/drivers/egoCdpDriver.ts:967-1293`；`dispatchWriter.ts:73-335`；`dispatchQueue.ts:19-62` |
+| `WsCancelStart` .. `WsCancelConfirmCloud` | `packages/workstation/src/autopilotEngine.ts:2758-2928`；`egoDriver.ts:3168-3345`；`buyerMall.ts:785-987`；`admin.ts:399-412` |
+| `WsReshipStart` .. `WsReshipRollback*` | `packages/workstation/src/drivers/egoCdpDriver.ts:1636-2145`；`dispatchQueue.ts:122-149`；`autopilotEngine.ts:2675-2756` |
+| `PickupOverdue` | `packages/cloud/src/services/douyinCsv/dispatchQueue.ts:134-136`；`packages/cloud/src/services/fulfillment.ts:1277-1393` |
+
+---
+
+## 7. 验证边界、假设与未覆盖范围
+
+**建模边界与假设**：
+- 单包裹、单子订单（`douyin_online` 渠道），初始位于 `ready_to_ship / ready_to_ship`。
+- 运单号上限 `Tracks = {"T1", "T2", "T3"}`（顺序分配，允许至多 3 次下单），崩溃次数上限 `MaxCrashes = 1`，运营 CSV 捕获上限 `MaxCsvCaptures = 1`，单次不可逆退单周期（`none -> pending -> confirmed`，不含买家撤回退款）。
+- 假设**每家抖店店铺仅运行 1 台工作站**，且发件、换快递、退单撤件均由工作站内 `runExclusive` / `BrowserLockToken` 串行互斥（`autopilotEngine.ts:2379`）；运营 Web CSV 回导与云端退单导入可在任意步骤并发交错。
+
+**明确未覆盖的范围**（通过本检验不代表以下场景无竞态）：
+- **多订单合包拆单路径（R4）**：合包部分退单拆出 `cancelled_made` 后留存单转 `manual_hold` 且旧运单置 `cancelled`，此时并发到达的物流回导在 `logisticsSync.ts:93, 183` 静默忽略（建议作为下一个独立形式化验证目标）。
+- **小程序 / 快递 100 渠道**（`fulfillment.ts` `handleKuaidi100Webhook`）。
+- **人工解锁 WAL**（运维在工作站手动清除卡住的 WAL 检查点）及**人工在总控台对 `pending_review` 包裹直接触发撤件收口**（`buyerMall.ts:899-910`）。
+- **多台工作站同时连接同一抖店店铺**（若未来支持多工作站并发操作同店，无 lease 的 `autoReshipTasks` 与无单号校验的 `confirmDouyinPickupCancelled` 会立刻引入双单/误撤，需扩展为多进程模型）。
+- **流水线异步回传**（`supportsPipelinedSubmitHook` 的 `pendingUpload` 重叠执行）。
+- **定时巡检兜底告警**（`stateWatch.ts` cron 告警）。
+
+---
+
+## 8. 区分真实 Bug 与建模误差、以及更新模型的流程
+
+### 如何区分真实 Bug 与建模误差
+1. 先用 `/statechart` 读取违例的最短反例路径。
+2. 对照第 6 节对照表，逐一打开路径中每一步引用的源码行号，核对前置条件、事务/CAS 锁粒度与真实写库字段：
+   - 若某一步在真实代码中会被守卫/CAS/锁拦截，则属于**建模误差**——修正 `DispatchReship.tla` 动作前置条件后重跑，切勿弱化不变式。
+   - 若每一步都能在真实代码中真实发生，则属于**真实缺陷**——保留发现并按代码术语向用户报告（在修复前不要删减模型动作来凑绿）。
+
+### 代码有意变更时如何同步更新模型
+1. 运行 `npm run formal:dispatch-reship` 查看 Drift Check 列出的变更文件。
+2. 在 `formal/dispatch-reship/DispatchReship.tla` 中同步修改对应动作及行号注释。
+3. 若本次改动修复了已知发现（如修复 `logisticsSync.ts:187` 跳过 `voidedTrackingNos`），将对应动作更新为真实新逻辑、从 `scripts/formal/check-dispatch-reship.mjs` 的 `EXPECTED_MAIN_VIOLATIONS` 移除 `NoSilentLiveBooking`（保留 `Env_StaleCsvRows` 或新增对应守卫突变体证明去掉该修复会复现违例！）。
+4. 若新增了保护 `NoSilentLiveBooking` 或 `AtMostOneLiveBooking` 的守卫，在 `formal/dispatch-reship/mutants/` 新增对应突变体并在 runner 的 `MUTANT_EXPECTATIONS` 注册。
+5. 重新运行 `npm run formal:dispatch-reship` 确认主配置、对照基线与全部突变体符合预期，并用 `/statechart` 复核结果。
+6. 确认无误后，将本文件与 `scripts/formal/check-dispatch-reship.mjs` 的 `SYNC_COMMIT` 同步推进到新的已验证提交哈希。

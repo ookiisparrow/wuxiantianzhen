@@ -24,6 +24,7 @@
 - **UI 草稿提案（`design/*` 默认模式）**：新增或迭代原型且未点名「精修 / 定稿」时，仅读取 `.agents/skills/ux-draft/SKILL.md`（涉及织女端同时遵守 `.agents/rules/design-copy-rules.md`），完结前跑毫秒级静态自检，免 `--browser` 矩阵与 `npm test`。
 - **精修定稿与生产前端落包（点名「精修 / 定稿」或修改 `packages/mp-*`、`packages/admin`）**：读取 `.agents/skills/weaver-ux-guard/SKILL.md` 与 `.agents/rules/design-copy-rules.md`，按需串联 `mobile-native`、`gestures`、`emil-design-eng`、`choreograph`、`better-ui`、`better-accessibility`、`break-ui`，完结前实跑 `node .agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs <target> --browser`。
 - **规范冲突裁决优先级**：`AGENTS.md` 与项目规范（`design-copy-rules.md` / `ux-draft` / `weaver-ux-guard`） > 专项触控与无障碍约束（Emil / WCAG） > 通用视觉审美建议（`impeccable` / `frontend-design`）。
+- **抖店发件 WAL / 退单撤件 / 自动换快递形式化验证**：修改 `dispatchWalReconciler.ts`、`egoCdpDriver.ts`、`dispatchWriter.ts`、`stateStore.ts`、`autopilotEngine.ts`、`reshipAndReset.ts`、`logisticsSync.ts`、`dispatchQueue.ts`、`douyinCsv.ts`（退单分支）、`buyerMall.ts`（`confirmDouyinPickupCancelled`）或 `admin.ts` 相关路由时，按 `.agents/skills/verify-dispatch-reship-formal/SKILL.md` 同步核对并运行 `npm run formal:dispatch-reship`。
 - **日常研发协作**：遵循已安装的全局 `pstack` 工作流（非平凡任务用 `/poteto-mode`，跨包/外部适配器设计先 `/architect`，多模块合入前 `/interrogate`，改底层公共函数先 `/blast-radius`）。
 
 ## 5. 规则与强制执行器对照表
