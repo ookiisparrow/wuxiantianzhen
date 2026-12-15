@@ -16,13 +16,12 @@ CONSTANTS
   NoTrack,                    \* "NONE"
   MaxCrashes,                 \* 1
   MaxCsvCaptures,             \* 1
-  \* --- Guard flags (all TRUE in main DispatchReship.cfg & control.cfg; flipped FALSE in mutants) ---
+  \* --- Guard flags (all TRUE in main DispatchReship.cfg; flipped FALSE in mutants) ---
   G_WalStuckFailClosed,       \* packages/workstation/src/drivers/dispatchWalReconciler.ts:324-348
-  G_CancelledLiveTrackAlert,  \* packages/cloud/src/services/douyinCsv/logisticsSync.ts:141-182, 251-258
+  G_CancelledLiveTrackAlert,  \* packages/cloud/src/services/douyinCsv/logisticsSync.ts:142-183, 255-262
   G_PreGateWalReconcile,      \* packages/workstation/src/drivers/egoCdpDriver.ts:974, 1708-1710
   G_ReshipCancelBeforeBook,   \* packages/workstation/src/drivers/egoCdpDriver.ts:1850-1910 before :1958
-  \* --- Narrow finding-isolation toggles (TRUE in main DispatchReship.cfg; FALSE in control.cfg & mutants) ---
-  Env_StaleCsvRows            \* TRUE allows admin CSV capture & delayed import (R3); FALSE makes CSV import atomic with fresh Doudian state
+  G_SkipVoidedTrackOnActive   \* packages/cloud/src/services/douyinCsv/logisticsSync.ts:92, 184-186
 
 VARIABLES
   \* Doudian external truth
@@ -189,12 +188,12 @@ ApplyCloudRefundImport ==
       /\ overdue' = FALSE
       /\ UNCHANGED <<shipTrack, voided, reshipCount>>
 
-\* packages/cloud/src/services/douyinCsv/logisticsSync.ts:137-258 (syncDouyinPackageLogistics tx)
+\* packages/cloud/src/services/douyinCsv/logisticsSync.ts:138-262 (syncDouyinPackageLogistics tx)
 ApplyImportLogistics(t, isPicked) ==
   IF t = NoTrack THEN
     UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
   ELSE IF pkgStatus = "cancelled_made" THEN
-    \* logisticsSync.ts:141-182, 251-258
+    \* logisticsSync.ts:142-183, 255-262
     IF ~G_CancelledLiveTrackAlert THEN
       UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
     ELSE IF t \in voided THEN
@@ -209,11 +208,14 @@ ApplyImportLogistics(t, isPicked) ==
       /\ alerted' = alerted \cup {t}
       /\ overdue' = FALSE
       /\ UNCHANGED <<pkgStatus, hasConfirmedRefund, reshipCount>>
+  ELSE IF G_SkipVoidedTrackOnActive /\ ~isPicked /\ t \in voided THEN
+    \* logisticsSync.ts:92, 184-186: skip stale non-pickup rows carrying already-voided trackingNo
+    UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
   ELSE IF shipStatus = "cancelled" THEN
-    \* logisticsSync.ts:183-185: silent no-op on cancelled shipment of non-cancelled package
+    \* logisticsSync.ts:187-189: silent no-op on cancelled shipment of non-cancelled package
     UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
   ELSE IF ~isPicked /\ pkgStatus = "ready_to_ship" THEN
-    \* logisticsSync.ts:187-190: overwriteTracking=true, NO freeze check, NO voided check!
+    \* logisticsSync.ts:191-194: overwriteTracking=true (non-voided trackingNo only when G_SkipVoidedTrackOnActive=TRUE)
     IF shipStatus \in {"ready_to_ship", "pickup_scheduled"} THEN
       /\ shipStatus' = "pickup_scheduled"
       /\ shipTrack' = t
@@ -223,7 +225,7 @@ ApplyImportLogistics(t, isPicked) ==
     ELSE
       UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
   ELSE IF isPicked /\ (pkgStatus = "ready_to_ship" \/ (pkgStatus = "manual_hold" /\ shipStatus = "pickup_scheduled")) THEN
-    \* logisticsSync.ts:191-206: real pickup advances package to shipped & escalates aftersale
+    \* logisticsSync.ts:195-210: real pickup advances package to shipped & escalates aftersale
     /\ pkgStatus' = "shipped"
     /\ shipStatus' = "in_transit"
     /\ shipTrack' = t
@@ -232,11 +234,11 @@ ApplyImportLogistics(t, isPicked) ==
     /\ overdue' = FALSE
     /\ UNCHANGED <<hasConfirmedRefund, reshipCount, alerted>>
   ELSE IF pkgStatus = "shipped" /\ aft \in {"pending_review", "cancel_pickup_pending"} THEN
-    \* logisticsSync.ts:231-232
+    \* logisticsSync.ts:235-236
     /\ aft' = "in_transit_intercept"
     /\ UNCHANGED <<pkgStatus, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
   ELSE
-    \* logisticsSync.ts:93: manual_hold without pickup or already shipped/in_transit -> no-op
+    \* logisticsSync.ts:94: manual_hold without pickup or already shipped/in_transit -> no-op
     UNCHANGED <<pkgStatus, aft, hasConfirmedRefund, shipStatus, shipTrack, voided, reshipCount, overdue, alerted>>
 
 \* packages/cloud/src/services/douyinCsv/reshipAndReset.ts:25-46 (recordAutoReshipOutcome tx)
@@ -302,9 +304,8 @@ CloudImportsRefund ==
 \*    packages/cloud/src/runtime/routes/admin.ts:748 -> logisticsSync.ts:299-345
 \* ---------------------------------------------------------------------------
 
-\* Captures a live or picked Doudian row for later CSV upload (models stale export -> delayed import, R3)
+\* Captures a live or picked Doudian row for later CSV upload (admin upload or hot-folder scan)
 AdminCsvCapture(t) ==
-  /\ Env_StaleCsvRows
   /\ csvRow = NoTrack
   /\ csvCaptures < MaxCsvCaptures
   /\ dd[t] \in {"live", "picked"}
@@ -316,24 +317,12 @@ AdminCsvCapture(t) ==
                  wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, alerted, walStuckAlert>>
 
 AdminCsvImportBuffered ==
-  /\ Env_StaleCsvRows
   /\ csvRow # NoTrack
   /\ ApplyImportLogistics(csvRow, csvPicked)
   /\ csvRow' = NoTrack
   /\ csvPicked' = FALSE
   /\ UNCHANGED <<dd, nextIdx, refund, walDispStatus, walDispTrack, walReshipStatus, walReshipTrack,
                  wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvCaptures, walStuckAlert>>
-
-\* When Env_StaleCsvRows = FALSE (control.cfg / mutants), CSV import still exists,
-\* but reads fresh live/picked Doudian state atomically (no stale track lag).
-AdminCsvFreshImport(t) ==
-  /\ ~Env_StaleCsvRows
-  /\ csvCaptures < MaxCsvCaptures
-  /\ dd[t] \in {"live", "picked"}
-  /\ ApplyImportLogistics(t, dd[t] = "picked")
-  /\ csvCaptures' = csvCaptures + 1
-  /\ UNCHANGED <<dd, nextIdx, refund, walDispStatus, walDispTrack, walReshipStatus, walReshipTrack,
-                 wsPc, wsOldTrack, wsNewTrack, wsOutcome, crashes, csvRow, csvPicked, walStuckAlert>>
 
 \* ---------------------------------------------------------------------------
 \* 4. Workstation Crash (resets wsPc & locals; persistent WAL & alerts survive)
@@ -821,7 +810,6 @@ Next ==
   \* Concurrent Admin CSV logistics upload
   \/ \E t \in Tracks : AdminCsvCapture(t)
   \/ AdminCsvImportBuffered
-  \/ \E t \in Tracks : AdminCsvFreshImport(t)
   \* Workstation crash
   \/ WsCrash
   \* Workstation WAL reconcile

@@ -53,7 +53,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 
 // Known findings documented in .agents/skills/verify-dispatch-reship-formal/SKILL.md.
 // Updated only when a finding is confirmed against real code or fixed in product code.
-const EXPECTED_MAIN_VIOLATIONS = new Set(["NoSilentLiveBooking"]);
+const EXPECTED_MAIN_VIOLATIONS = new Set([]);
 
 // Expected invariant violations for each mutant config (filename without .cfg)
 const MUTANT_EXPECTATIONS = Object.freeze({
@@ -61,6 +61,7 @@ const MUTANT_EXPECTATIONS = Object.freeze({
   no_cancelled_live_track_alert: ["NoSilentLiveBooking"],
   no_pre_gate_wal_reconcile: ["AtMostOneLiveBooking"],
   no_reship_cancel_before_book: ["AtMostOneLiveBooking"],
+  no_skip_voided_track_on_active: ["NoSilentLiveBooking"],
 });
 
 const args = new Set(process.argv.slice(2));

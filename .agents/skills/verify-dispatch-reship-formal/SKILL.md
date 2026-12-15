@@ -53,22 +53,20 @@ npm run formal:dispatch-reship
 **健康基线输出示例**（耗时约 1–2 秒，退出码 `0`）：
 
 ```text
-=== Drift Check (SYNC_COMMIT=f2760d6) ===
+=== Drift Check (SYNC_COMMIT=<hash>) ===
 Clean: no changes in covered files since SYNC_COMMIT.
 
 === Main Model (DispatchReship.cfg) ===
-  [PASS] TypeOK [35399 generated, 9097 distinct, 00s]
-  [KNOWN FINDING] NoSilentLiveBooking: violated (documented baseline) [10132 generated, 2876 distinct, 00s]
-  [PASS] AtMostOneLiveBooking [35399 generated, 9097 distinct, 00s]
+  [PASS] TypeOK [31550 generated, 8020 distinct, 00s]
+  [PASS] NoSilentLiveBooking [31550 generated, 8020 distinct, 00s]
+  [PASS] AtMostOneLiveBooking [31550 generated, 8020 distinct, 00s]
 
-=== Control Baseline (control.cfg — must PASS all invariants) ===
-  [PASS] control: all invariants hold [20697 generated, 5531 distinct (00s)]
-
-=== Mutants (4) ===
-  [PASS] no_cancelled_live_track_alert: caught (NoSilentLiveBooking) [232 distinct, 00s]
-  [PASS] no_pre_gate_wal_reconcile: caught (AtMostOneLiveBooking) [1815 distinct, 00s]
-  [PASS] no_reship_cancel_before_book: caught (AtMostOneLiveBooking) [1708 distinct, 00s]
-  [PASS] no_wal_stuck_fail_closed: caught (NoSilentLiveBooking) [206 distinct, 00s]
+=== Mutants (5) ===
+  [PASS] no_cancelled_live_track_alert: caught (NoSilentLiveBooking) [269 distinct, 00s]
+  [PASS] no_pre_gate_wal_reconcile: caught (AtMostOneLiveBooking) [2228 distinct, 00s]
+  [PASS] no_reship_cancel_before_book: caught (AtMostOneLiveBooking) [2105 distinct, 00s]
+  [PASS] no_skip_voided_track_on_active: caught (NoSilentLiveBooking) [2538 distinct, 00s]
+  [PASS] no_wal_stuck_fail_closed: caught (NoSilentLiveBooking) [137 distinct, 00s]
 ```
 
 ---
@@ -87,15 +85,13 @@ Clean: no changes in covered files since SYNC_COMMIT.
 
 ---
 
-## 4. 主配置、对照基线（`control.cfg`）与突变体语义
+## 4. 主配置与突变体语义
 
-为避免主配置中已确认的真实缺陷掩盖突变体校验，本模型拆分为三层配置：
-
-1. **主配置 `formal/dispatch-reship/DispatchReship.cfg`**：全部真实守卫开启，全部真实并发交错开启（含 `Env_StaleCsvRows = TRUE`）。这是对当前代码的如实建模；主配置中出现的违例即待修复的真实发现，记录在 runner 的 `EXPECTED_MAIN_VIOLATIONS` 中。
-2. **对照基线 `formal/dispatch-reship/control.cfg`**：所有真实守卫开启，但将已确认发现的窄场景开关置为 `FALSE`（当前仅 `Env_StaleCsvRows = FALSE`，即让运营 CSV 回导原子读取抖店最新单号而不带过期滞后，但不删掉 CSV 回导本身）。**`control.cfg` 必须全性质 PASS**，否则 runner 直接以非零退出。这证明后续突变体的违例确实来自关闭该守卫，而非被已知基线缺陷撞出。
-3. **突变体 `formal/dispatch-reship/mutants/*.cfg`**：每个突变体与 `control.cfg` 完全一致，仅把一个守卫开关改为 `FALSE`，且**必须触发预期性质违例**：
+1. **主配置 `formal/dispatch-reship/DispatchReship.cfg`**：全部真实守卫开启，全部真实并发交错开启（含运营延迟导入旧物流 CSV）。**所有不变式必须全绿 PASS**；若未来出现尚未修复的基线违例需要与突变体隔离，可按需临时引入 `formal/dispatch-reship/control.cfg`（runner 已支持条件执行）并在 `EXPECTED_MAIN_VIOLATIONS` 登记。
+2. **突变体 `formal/dispatch-reship/mutants/*.cfg`**：每个突变体与主配置完全一致，仅把一个守卫开关改为 `FALSE`，且**必须触发预期性质违例**：
    - `no_wal_stuck_fail_closed.cfg`（关闭 `G_WalStuckFailClosed`）：验证移除 `dispatchWalReconciler.ts:324-348` 的 Fail-Closed 留存检查点机制会违背 `NoSilentLiveBooking`。
-   - `no_cancelled_live_track_alert.cfg`（关闭 `G_CancelledLiveTrackAlert`）：验证移除 `logisticsSync.ts:141-182, 251-258` 的已取消包裹活跃运单复活告警会违背 `NoSilentLiveBooking`。
+   - `no_cancelled_live_track_alert.cfg`（关闭 `G_CancelledLiveTrackAlert`）：验证移除 `logisticsSync.ts:142-183, 255-262` 的已取消包裹活跃运单复活告警会违背 `NoSilentLiveBooking`。
+   - `no_skip_voided_track_on_active.cfg`（关闭 `G_SkipVoidedTrackOnActive`）：验证移除 `logisticsSync.ts:92, 184-186` 的非揽收旧作废单号拦截守卫会复现 F1 并违背 `NoSilentLiveBooking`。
    - `no_pre_gate_wal_reconcile.cfg`（关闭 `G_PreGateWalReconcile`）：验证移除 `egoCdpDriver.ts:974, 1708-1710` 发前/换发前 WAL 门禁会违背 `AtMostOneLiveBooking`。
    - `no_reship_cancel_before_book.cfg`（关闭 `G_ReshipCancelBeforeBook`）：验证移除 `egoCdpDriver.ts:1901-1910` 取消旧单失败即中止重约的门禁会违背 `AtMostOneLiveBooking`。
 
@@ -107,20 +103,16 @@ Clean: no changes in covered files since SYNC_COMMIT.
 
 ---
 
-## 5. 当前已知真实发现（Baseline Finding）
+## 5. 历史发现与修复记录
 
-### 发现 F1：`NoSilentLiveBooking` 违例 — 运营延迟回导旧物流 CSV 覆盖换快递新单并误将活跃新单加入 `voidedTrackingNos`（R3）
+### 发现 F1（已修复）：运营延迟回导旧物流 CSV 覆盖换快递新单并误将活跃新单加入 `voidedTrackingNos`（R3）
 
-- **当前基线状态**：主配置 `DispatchReship.cfg` 中 `NoSilentLiveBooking` **违例**；`TypeOK`、`AtMostOneLiveBooking`、`NoDeadlock` **通过**。
-- **最短反例路径（代码视角，经 `/statechart` 验证，共 16 步；无崩溃路径同样成立）**：
-  1. 工作站执行 `executeDispatchWave`（`egoCdpDriver.ts:967-1290`），在抖店为包裹生成预约运单 `T1`（`dd[T1] = live`），并经 `admin.importDouyinLogistics` 将云端写为 `ready_to_ship / pickup_scheduled: T1`。
-  2. 运营在抖店导出包含旧运单 `T1` 的物流表（尚未立即回导总控台）。
-  3. `T1` 超时未揽收（或织女通过 `weaverReportCourierNoShow` 反馈未上门），进入 `admin.getCopilotStateSnapshot` 的 `autoReshipTasks`（`dispatchQueue.ts:122-149`）。
-  4. 工作站执行 `executeAutoReshipTasks`（`egoCdpDriver.ts:1636-2073`）：在抖店取消 `T1`（`dd[T1] = cancelled`）、重约生成新单 `T2`（`dd[T2] = live`），并调用 `admin.recordAutoReship(T2)`（`reshipAndReset.ts:11-58`）；云端落库 `shipTrack = T2`，并把 `T1` 记入 `voidedTrackingNos`（`reshipAndReset.ts:39`），工作站清空 `reship:` WAL 回到空闲。
-  5. 运营回导步骤 2 导出的旧物流 CSV（含 `T1`），触发 `admin.importDouyinLogistics` → `syncDouyinPackageLogistics`（`logisticsSync.ts:187-190`）。因为 `curPkg.status === "ready_to_ship"` 分支设置了 `overwriteTracking: true` 且**没有过滤 `curShip.voidedTrackingNos`**，`computeShipmentPatch`（`logisticsSync.ts:34-36`）将云端 `shipTrack` 反向覆盖回已取消的 `T1`，同时把抖店上真正活跃的 `T2` 推入 `voidedTrackingNos`！
-  6. 工作站空闲态违例：抖店真实活跃运单为 `T2`，云端却跟踪已取消的 `T1`，本地 WAL 为空且无任何告警——`T2` 成为无人盯防的静默活跃单。更严重的是 `T2` 已被误加入 `voidedTrackingNos`，若后续买家退单，工作站按云端去撤 `T1` 会因 `T1` 本就已取消而直接返回 `cancelled`（`egoDriver.ts:3225`）并把包裹收口为 `cancelled_made / resolved`，后续任何携带 `T2` 的物流回导也会在 `logisticsSync.ts:142` 因命中 `voidedTrackingNos` 而被永久静默丢弃。
-- **触发入口说明**：上述旧物流 CSV 来源不限于运营在总控台手动上传（`admin.importDouyinLogistics`，`admin.ts:748`），工作站热文件夹扫描（`packages/workstation/src/csvHotFolder.ts`）若吸入早先导出的物流表同样会走此路径触发。
-- **建议修复方向（本技能不自动改业务代码）**：在 `packages/cloud/src/services/douyinCsv/logisticsSync.ts:187-190` 的 `ready_to_ship` 分支（以及 `isLogisticsSyncNoOp` 的对应前置判断）中，对命中 `curShip?.voidedTrackingNos?.includes(cleanTracking)` 的历史已作废单号直接跳过，与 `:142` 已取消包裹分支保持一致。
+- **当前状态**：**已修复**。主配置 `DispatchReship.cfg` 全性质（`TypeOK`、`NoSilentLiveBooking`、`AtMostOneLiveBooking`、`NoDeadlock`）均通过；突变体 `no_skip_voided_track_on_active` 证明拆除修复会立刻复现 `NoSilentLiveBooking` 违例。
+- **修复位置**：`packages/cloud/src/services/douyinCsv/logisticsSync.ts:184-186`（事务内主守卫）及 `:92`（`isLogisticsSyncNoOp` 缓存前置过滤）——对非取消包裹的无实揽（`!hasRealPickup`）物流行，若 `cleanTracking` 命中 `curShip.voidedTrackingNos` 则直接跳过；若该旧单号带有真实揽收/签收时间（`pickedUpAtMs` / `signedAtMs`），仍按原逻辑推进至 `shipped` 并触发售后升格。回归测试见 `packages/cloud/src/__tests__/real_order_optimizations.test.ts`。
+- **原反例历史（供回归排查参考）**：
+  1. 工作站发件在抖店生成 `T1`，云端落库 `ready_to_ship / pickup_scheduled: T1`；此时一份含 `T1` 的物流表被导出（总控台手动上传 `admin.importDouyinLogistics` 或工作站热文件夹 `csvHotFolder.ts` 均可能延迟吸入）。
+  2. `T1` 超时未揽收，工作站 `executeAutoReshipTasks` 取消 `T1`、重约 `T2` 并调用 `admin.recordAutoReship(T2)`，云端记为 `shipTrack = T2`、`voidedTrackingNos = [T1]`。
+  3. 修复前，延迟回导的旧物流行 `T1` 进入 `logisticsSync.ts` 的 `ready_to_ship` 分支（`overwriteTracking: true` 且未检查 `voidedTrackingNos`），将云端反向覆盖回已取消的 `T1` 并把活跃的 `T2` 推入 `voidedTrackingNos`，导致 `T2` 沦为无人盯防的静默活跃单。
 
 ---
 
@@ -129,7 +121,7 @@ Clean: no changes in covered files since SYNC_COMMIT.
 | TLA+ 动作 / 算子 | 对应代码路径 |
 | :--- | :--- |
 | `ApplyCloudRefundImport` / `CloudImportsRefund` | `packages/cloud/src/services/douyinCsv.ts:445-591`（单订单退单事务） |
-| `ApplyImportLogistics` / `AdminCsv*` | `packages/cloud/src/services/douyinCsv/logisticsSync.ts:22-77, 137-258` |
+| `ApplyImportLogistics` / `AdminCsv*` | `packages/cloud/src/services/douyinCsv/logisticsSync.ts:22-77, 92, 138-262` |
 | `ApplyRecordAutoReship` / `WsReshipRecord*` | `packages/cloud/src/services/douyinCsv/reshipAndReset.ts:11-58`；`egoCdpDriver.ts:2063-2115`；`server.ts:333` |
 | `WsReshipCancelOnly` / `WsReshipNotSubmitted` | `packages/cloud/src/services/douyinCsv/reshipAndReset.ts:60-96`；`egoCdpDriver.ts:1913-1950, 2118-2126` |
 | `WsReconcileDisp*` / `WsReconcileReship*` | `packages/workstation/src/drivers/dispatchWalReconciler.ts:136-349` |

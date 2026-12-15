@@ -89,6 +89,7 @@ function isLogisticsSyncNoOp(
     if (ship && ship.trackingNo === meta.trackingNo && !hasRealPickup && ship.status === "pickup_scheduled" && pkg.aftersaleState === "cancel_pickup_pending") return true;
     return false;
   }
+  if (meta.trackingNo && !hasRealPickup && ship?.voidedTrackingNos?.includes(meta.trackingNo)) return true;
   const isManualHoldPickup = st === "manual_hold" && hasRealPickup && ship?.status === "pickup_scheduled";
   if ((!isManualHoldPickup && st !== "ready_to_ship" && st !== "shipped" && st !== "signed") || (ship && (ship.status === "cancelled" || ship.status === "lost_or_damaged"))) return true;
   if (isManualHoldPickup) return false;
@@ -179,6 +180,9 @@ export async function syncDouyinPackageLogistics(
             pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip ?? undefined,
             cancelledLiveTrackAlert: { trackingNo: cleanTracking, pkgStatus: curPkg.status, weaverId: curPkg.assignedWeaverId, phantomStockShortage },
           };
+        }
+        if (cleanTracking && !hasRealPickup && curShip?.voidedTrackingNos?.includes(cleanTracking)) {
+          return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip, cancelledLiveTrackAlert: undefined };
         }
         if (curShip && (curShip.status === "cancelled" || curShip.status === "lost_or_damaged")) {
           return { pickupScheduledMoved: false, shippedMoved: false, signedMoved: false, latestPkg: curPkg, latestShip: curShip, cancelledLiveTrackAlert: undefined };
