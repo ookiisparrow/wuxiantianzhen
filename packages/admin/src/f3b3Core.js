@@ -1,5 +1,5 @@
-export const APP_VERSION = "1.0.8";
-export const APP_BUILD_DATE = "2026-12-14";
+export const APP_VERSION = "1.0.9";
+export const APP_BUILD_DATE = "2026-12-15";
 export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
   try {
     if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return 3881;
