@@ -28,7 +28,7 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "f2760d6";
+export const SYNC_COMMIT = "b2a15d1";
 export const COVERED_FILES = Object.freeze([
   "packages/workstation/src/drivers/dispatchWalReconciler.ts",
   "packages/workstation/src/drivers/egoCdpDriver.ts",
