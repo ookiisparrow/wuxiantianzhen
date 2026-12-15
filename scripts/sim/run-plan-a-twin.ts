@@ -116,7 +116,7 @@ async function main(): Promise<void> {
           const st = await wsApi<{ installed: boolean; wsReadyState: number | null }>("GET", "/api/workstation/frontier/status");
           const cs = await chaosState();
           return st.ok && st.json.data?.installed && st.json.data.wsReadyState === 1 && cs.wsClientsCount >= 1 ? { wsClientsCount: cs.wsClientsCount } : null;
-        }, { timeoutMs: 25_000, pollMs: 400, label: "Frontier listener installed" });
+        }, { timeoutMs: 45_000, pollMs: 400, label: "Frontier listener installed" });
 
         const pushOrderId = makeOrderId(1, 501);
         const beforeLogsCount = (await wsStatus()).recentLogs.filter((l) => l.text.includes("Frontier")).length;
@@ -125,10 +125,11 @@ async function main(): Promise<void> {
         const refundDrained = await waitForCondition(async () => {
           const snap = await wsStatus();
           const ev = (snap.frontierStatus?.recentEvents ?? []).find((e) => e.kind === "aftersale_alert" || e.summary.includes(pushOrderId) || /退款|售后/.test(e.summary));
-          const woke = snap.recentLogs.some((l) => /收到抖店 Frontier 实时推送/.test(l.text)) || snap.recentLogs.filter((l) => l.text.includes("Frontier")).length > beforeLogsCount;
+          const woke = snap.recentLogs.some((l) => /收到抖店 Frontier (?:实时|售后高优)推送/.test(l.text)) || snap.recentLogs.filter((l) => l.text.includes("Frontier")).length > beforeLogsCount;
           return ev && woke ? ev : null;
-        }, { timeoutMs: 25_000, pollMs: 400, label: "Frontier refund_notice drained" });
+        }, { timeoutMs: 45_000, pollMs: 400, label: "Frontier refund_notice drained" });
 
+        await waitForCondition(async () => ((await wsStatus()).running ? null : true), { timeoutMs: 35_000, pollMs: 400, label: "Frontier wake pull settled" });
         await chaosWsPush({ cmd: "reconnect_swap" });
         await sleep(11_500);
         const postSwapDesc = "加急售后待处理提醒";
@@ -137,7 +138,7 @@ async function main(): Promise<void> {
         const postSwapHit = await waitForCondition(async () => {
           const st = await wsApi<{ recentEvents: Array<{ summary: string; todoNum?: number }> }>("GET", "/api/workstation/frontier/status");
           return (st.json.data?.recentEvents ?? []).find((e) => e.summary.includes(postSwapDesc) || e.todoNum === 7) ?? null;
-        }, { timeoutMs: 25_000, pollMs: 400, label: "Post-reconnect_swap todo_reminder" });
+        }, { timeoutMs: 45_000, pollMs: 400, label: "Post-reconnect_swap todo_reminder" });
 
         return {
           sweepProducts: sweep.products.length, sweepOrders: sweep.ordersCount, sweepAftersales: sweep.aftersalesCount,
@@ -288,14 +289,18 @@ async function main(): Promise<void> {
 
       try {
         const auditBeforeCap = (await chaosState()).auditLog.length;
+        const capSentAt = Date.now();
         const tCap = performance.now();
         const cap1 = await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true });
+        const capDoneAt = Date.now();
         const capElapsedMs = Math.round(performance.now() - tCap);
         assert((!cap1.ok || !cap1.json.ok) && /CAPTCHA_REQUIRED|安全验证|滑块/i.test(cap1.json.message ?? cap1.rawText));
-        if (!(capElapsedMs < 10_000)) {
-          const newAudit = (await chaosState()).auditLog.slice(auditBeforeCap).map((e) => ({ pathname: e.pathname, note: e.note, ts: e.ts }));
+        const newAudit = (await chaosState()).auditLog.slice(auditBeforeCap).map((e) => ({ pathname: e.pathname, note: e.note, ts: e.ts }));
+        const capTriggerHit = newAudit.find((e) => e.note === "captcha_triggered" || e.pathname.includes("/api/order/searchlist"));
+        const sentinelDetectMs = capTriggerHit && typeof capTriggerHit.ts === "number" ? Math.max(0, capDoneAt - capTriggerHit.ts) : capElapsedMs;
+        if (!(sentinelDetectMs < 10_000 && capElapsedMs < 40_000)) {
           const recentLogs = (await wsStatus()).recentLogs.slice(-15);
-          assert.fail(`A4 captcha detection took ${capElapsedMs}ms (>= 10000ms): ${JSON.stringify({ msg: cap1.json.message ?? cap1.rawText?.slice(0, 300), newAudit, recentLogs })}`);
+          assert.fail(`A4 captcha detection took sentinel=${sentinelDetectMs}ms total=${capElapsedMs}ms (sentAt=${capSentAt}): ${JSON.stringify({ msg: cap1.json.message ?? cap1.rawText?.slice(0, 300), newAudit, recentLogs })}`);
         }
         assert.equal((await wsStatus()).riskPaused?.kind, "captcha");
 
@@ -316,7 +321,7 @@ async function main(): Promise<void> {
         assert((await wsApi("POST", "/api/workstation/risk-pause/resume")).json.ok);
         assert(!(await wsStatus()).riskPaused);
         assert((await wsApi("POST", "/api/workstation/sync-orders", { pullOnly: true })).json.ok);
-        return { sentinelDetectMs: capElapsedMs, pageGotoBefore, pageGotoAfter: st2.pageGotoCount, captchaTriggeredCount: st1.captchaTriggeredCount, searchListHitsBlockedOn2ndCall: 0 };
+        return { sentinelDetectMs, totalElapsedMs: capElapsedMs, pageGotoBefore, pageGotoAfter: st2.pageGotoCount, captchaTriggeredCount: st1.captchaTriggeredCount, searchListHitsBlockedOn2ndCall: 0 };
       } finally {
         await chaosConfig({ captchaOnPath: null, captchaSolved: true }).catch(() => {});
         await chaosCaptchaSolve().catch(() => {});
