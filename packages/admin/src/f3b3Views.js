@@ -452,7 +452,7 @@ function renderProductStudioView() {
               ${eco.yarnPoolDeficit ? `<div class="guard-note" role="alert">毛线补贴（¥${Number(p.yarnPoolYuan || 0).toFixed(2)}）低于用线成本（¥${eco.materialCostWithWaste.toFixed(2)}），请在下方展开调高毛线补贴。</div>` : ""}
             </div>
           </div>
-          ${[["lblProdCustom", `支持绣字母定制（+¥${p.customExtraYuan}）`, "chkProdCustom", p.enableCustom], ["lblProdZero", "设为引流测试款（零利润）", "chkProdZeroProfit", p.isZeroProfitSku]]
+          ${[["lblProdCustom", `支持绣字母定制（+¥${p.customExtraYuan}）`, "chkProdCustom", p.enableCustom], ["lblProdZero", "设为引流测试款（零利润）", "chkProdZeroProfit", p.isZeroProfitSku], ["lblProdAutoSyncStock", "抖店安全库存自动补库", "chkProdAutoSyncStock", p.autoSyncDoudianStock !== false]]
             .map(([lid, lbl, cid, on]) => grpRow(
               `<span id="${lid}" class="grouped-row-label">${lbl}</span><input type="checkbox" id="${cid}" class="sr-only" ${on ? "checked" : ""} />`,
               swBtn(on, `aria-labelledby="${lid}" data-prod-switch="${cid}"`),

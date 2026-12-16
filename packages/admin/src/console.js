@@ -1776,7 +1776,7 @@ const CLICK_BY_ATTR = {
     });
   },
   "data-prod-switch": (tid) => {
-    if (tid === "chkProdZeroProfit") STATE.prod.isZeroProfitSku = !STATE.prod.isZeroProfitSku;
+    if (tid === "chkProdZeroProfit") STATE.prod.isZeroProfitSku = !STATE.prod.isZeroProfitSku; else if (tid === "chkProdAutoSyncStock") STATE.prod.autoSyncDoudianStock = STATE.prod.autoSyncDoudianStock === false;
     else if (tid === "chkProdCustom") STATE.prod.enableCustom = !STATE.prod.enableCustom;
     commitProd();
   },
@@ -1983,7 +1983,7 @@ const CHANGE_BY_ID = {
   selPeoplePool: (el) => { STATE.peoplePoolFilter = el.value; STATE.peoplePage = 1; renderAll(); }, selDevType: (el) => { STATE.newDeviceType = el.value; },
   selBagWeaver: (el) => { STATE.bagBindWeaver = el.value; renderAll(); }, selBagQty: (el) => { STATE.bagBindQty = Number(el.value || 50); renderAll(); },
   selProdShip: (el) => { STATE.prod.shipMode = el.value; saveProductDraftLocally(); patchProductDerivedUI(); }, selProdPubMode: (el) => { STATE.prod.publishMode = el.value; saveProductDraftLocally(); },
-  chkProdZeroProfit: (el) => { STATE.prod.isZeroProfitSku = el.checked; commitProd(); }, chkProdCustom: (el) => { STATE.prod.enableCustom = el.checked; commitProd(); },
+  chkProdZeroProfit: (el) => { STATE.prod.isZeroProfitSku = el.checked; commitProd(); }, chkProdCustom: (el) => { STATE.prod.enableCustom = el.checked; commitProd(); }, chkProdAutoSyncStock: (el) => { STATE.prod.autoSyncDoudianStock = el.checked; commitProd(); },
   chkProdCreator: (el) => { STATE.prod.isCreatorCollab = el.checked; commitProd(); },
   chkAuthPersist30d: (el) => { STATE.authIssue30dDevice = el.checked; },
 };

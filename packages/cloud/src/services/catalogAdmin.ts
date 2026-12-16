@@ -192,7 +192,7 @@ export async function upsertStyleWithBom(db: DbAdapter, input: UpsertStyleInput)
   const craftFeeFen = requireFen(input.craftFeeFen, "craftFeeFen", "positive"), weaverShipShareFen = optionalNonNegFen(input.weaverShipShareFen, "weaverShipShareFen");
   if (weaverShipShareFen > craftFeeFen) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女分摊邮费不得超过单件纯工价");
   const doudianProductId = input.doudianProductId !== undefined ? optionalString(input.doudianProductId, "doudianProductId", 64) : existingStyle?.doudianProductId;
-  const autoSyncDoudianStock = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : existingStyle?.autoSyncDoudianStock;
+  const autoSyncDoudianStock = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : (existingStyle?.autoSyncDoudianStock ?? (doudianProductId ? true : undefined));
   const doc: StyleDoc = {
     _id: skuCode, name, riskClass, standardMin, patternId, yarnBom, wasteRateBp, extraAccessoryCostFen, materialCostFen, yarnPoolAccrualFen, craftFeeFen, weaverShipShareFen,
     ownerType, creatorUserId, tutorialVideoUrl: optionalString(input.tutorialVideoUrl, "tutorialVideoUrl"), qcOwner, royaltyFen: optionalNonNegFen(input.royaltyFen, "royaltyFen"),
@@ -219,6 +219,7 @@ export async function bindStyleDoudianProduct(db: DbAdapter, params: { skuCode: 
     const next: StyleDoc = { ...cur };
     if (params.doudianProductId !== undefined) { if (nextProductId) next.doudianProductId = nextProductId; else delete next.doudianProductId; }
     if (hasAutoSync) next.autoSyncDoudianStock = Boolean(params.autoSyncDoudianStock);
+    else if (nextProductId && cur.autoSyncDoudianStock === undefined) next.autoSyncDoudianStock = true;
     return next;
   });
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, `款式 ${skuCode} 绑定抖店商品并发冲突`);
@@ -723,7 +724,7 @@ export async function publishUnifiedCatalogItem(db: DbAdapter, input: PublishUni
   const customCraftBonusFen = input.customCraftBonusFen !== undefined ? asNonNegativeFen(input.customCraftBonusFen) : (existingStyle?.customCraftBonusFen ?? ZERO_FEN);
   const resolvedCreatorId = input.isCreatorCollab === false ? undefined : (optionalString(input.creatorName, "creatorName", 64) ?? existingStyle?.creatorUserId);
   const resolvedDoudianPid = optionalString(input.doudianProductId, "doudianProductId", 64) ?? existingStyle?.doudianProductId;
-  const resolvedAutoSync = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : existingStyle?.autoSyncDoudianStock;
+  const resolvedAutoSync = input.autoSyncDoudianStock !== undefined ? Boolean(input.autoSyncDoudianStock) : (existingStyle?.autoSyncDoudianStock ?? true);
   const resolvedZeroProfit = input.isZeroProfitSku !== undefined ? Boolean(input.isZeroProfitSku) : existingStyle?.isZeroProfitSku;
   const { style, customStyle, product } = await db.transaction(async (tx) => {
     if (resolvedPatternId !== sourcePattern._id) await tx.put(COLLECTIONS.PATTERNS, { ...sourcePattern, _id: resolvedPatternId, skuCode, updatedAt: nowUtcMs });

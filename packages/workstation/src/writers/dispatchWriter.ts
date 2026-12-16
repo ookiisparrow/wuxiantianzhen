@@ -111,12 +111,47 @@ export async function runDispatchWaveWriter(
         block(group.blockedReason === "dirty_addr_changed" ? "织女改址待同步，已熔断" : "织女地址尚未同步到抖店");
         continue;
       }
-      const targetOrderIds = parseGroupOrderIds(group);
-      if (targetOrderIds.length === 0) { pushDetail("skipped", { reason: "无待约取件订单" }); continue; }
+      const rawTargetOrderIds = parseGroupOrderIds(group);
+      if (rawTargetOrderIds.length === 0) { pushDetail("skipped", { reason: "无待约取件订单" }); continue; }
 
-      const effectiveMode = waveOpts.dryRunReset
+      const rawTargetSet = new Set(rawTargetOrderIds);
+      const allUnscheduledPkgs = (group.packages ?? []).filter((p) => (p.externalOrderIds ?? []).some((id) => rawTargetSet.has(String(id).trim())));
+      let targetOrderIds = rawTargetOrderIds;
+      let effectiveMode = waveOpts.dryRunReset
         ? "assist_fill"
         : (mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed ? "confirm_once" : mode);
+      if (!waveOpts.dryRunReset && mode === "full_auto" && group.riskLevel === "collision_high_risk" && !waveOpts.humanConfirmed && allUnscheduledPkgs.length > 0) {
+        const citySkuSets = new Map<string, Set<string>>();
+        for (const p of allUnscheduledPkgs) {
+          const cityKey = String(p.buyerCity ?? "").trim();
+          const skuKey = String(p.skuSummary ?? "").trim();
+          if (!cityKey) continue;
+          const set = citySkuSets.get(cityKey) ?? new Set<string>();
+          set.add(skuKey);
+          citySkuSets.set(cityKey, set);
+        }
+        const collidingOrderIds: string[] = [];
+        const cleanOrderIds: string[] = [];
+        for (const p of allUnscheduledPkgs) {
+          const cityKey = String(p.buyerCity ?? "").trim();
+          const isColliding = cityKey && (citySkuSets.get(cityKey)?.size ?? 0) > 1;
+          for (const oid of p.externalOrderIds ?? []) {
+            const clean = String(oid).trim();
+            if (!clean || !rawTargetSet.has(clean)) continue;
+            if (isColliding) collidingOrderIds.push(clean);
+            else cleanOrderIds.push(clean);
+          }
+        }
+        if (cleanOrderIds.length > 0 && collidingOrderIds.length > 0) {
+          targetOrderIds = [...new Set(cleanOrderIds)];
+          effectiveMode = "full_auto";
+          awaitingConfirmWeaverIds.push(group.weaverId);
+          pushDetail("awaiting_confirm", {
+            reason: `同城异款撞单高危包裹已隔离待人工确认（${collidingOrderIds.slice(0, 4).join("、")}），其余 ${targetOrderIds.length} 笔无冲突订单继续自动发件`,
+            failedOrderIds: collidingOrderIds,
+          });
+        }
+      }
       const targetOrderSet = new Set(targetOrderIds);
       const unscheduledPkgs = (group.packages ?? []).filter((p) => (p.externalOrderIds ?? []).some((id) => targetOrderSet.has(String(id).trim())));
       const groupExcludedCarriers = [...new Set((unscheduledPkgs.length > 0 ? unscheduledPkgs : (group.packages ?? [])).flatMap((p) => p.excludedCarriers ?? []))];

@@ -64,7 +64,7 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
       allExtIds.push(...p.externalOrderIds);
       const parentExternalOrderIds = p.externalOrderIds.map((extId) => safeTrimStr(extIdxMap.get(externalOrderIndexId("douyin_online", extId))?.parentExternalOrderId) || extId);
       const sig = p.itemsSnapshot.map((i) => `${i.skuCode}x${i.qty}`).join("+");
-      skuSignatures.add(sig); addToMapSet(citySkuMap, `${p.buyerProvince}-${p.buyerCity}`, sig);
+      if (!isScheduled) { skuSignatures.add(sig); addToMapSet(citySkuMap, `${p.buyerProvince}-${p.buyerCity}`, sig); }
       return {
         packageId: p._id, externalOrderIds: p.externalOrderIds, parentExternalOrderIds, bagQrCode: p.bagQrCode, skuSummary: sig, buyerCity: `${p.buyerProvince}${p.buyerCity}`,
         trackingNo: s?.trackingNo, shipmentStatus: s?.status, ...(effectiveEligibleAt !== undefined ? { dispatchEligibleAt: effectiveEligibleAt } : {}),
@@ -75,7 +75,8 @@ export async function buildDoudianDispatchQueue(db: DbAdapter, params: { shopId?
       };
     });
     if (params.onlyEligibleNow && unscheduledPackageCount === 0) continue;
-    const riskLevel: MultiPackageRiskLevel = pkgs.length <= 1 ? "single" : [...citySkuMap.values()].some((set) => set.size > 1) ? "collision_high_risk" : skuSignatures.size > 1 ? "mixed_sku" : "same_sku";
+    const riskPackageCount = pkgs.filter((p) => { const s = shipMap.get(shipmentId(p._id)); return !(s?.status === "pickup_scheduled" || Boolean(s?.trackingNo)); }).length;
+    const riskLevel: MultiPackageRiskLevel = riskPackageCount <= 1 ? "single" : [...citySkuMap.values()].some((set) => set.size > 1) ? "collision_high_risk" : skuSignatures.size > 1 ? "mixed_sku" : "same_sku";
     const syncState = w?.doudianAddrSyncState ?? "pending_sync", groupShopId = normalizeDoudianShopId(w?.doudianShopId ?? pkgs[0]?.doudianShopId);
     const blockedReason: DoudianDispatchGroup["blockedReason"] = syncState === "dirty_addr_changed" ? "dirty_addr_changed" : (syncState !== "synced" || !expectedSenderAddress) ? "not_synced" : undefined;
     groups.push({

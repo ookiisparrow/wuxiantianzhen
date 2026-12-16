@@ -613,7 +613,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   async createProductFromTemplate(spec: DoudianListingDraftSpec, opts?: { lockToken?: BrowserLockToken }): Promise<DoudianListingResult> {
     return this.withBrowserLock("creating_product", opts?.lockToken, async (lockToken) => {
       const res = await runProductCloneWriter(spec, { transport: this.opts.transport, locators: this.getLocators(), lockToken, healerUrl: this.opts.healerUrl, healerApiKey: this.opts.healerApiKey, overridePath: this.opts.overridePath });
-      if (res.productId && spec.skuCode) await this.rememberSkuProductIds({ [spec.skuCode]: res.productId });
+      if (res.productId) {
+        const bindMap: Record<string, string> = {};
+        if (spec.skuCode) bindMap[spec.skuCode] = res.productId;
+        for (const sku of spec.skus ?? []) if (sku.skuCode) bindMap[sku.skuCode] = res.productId;
+        if (Object.keys(bindMap).length > 0) await this.rememberSkuProductIds(bindMap);
+      }
       return res;
     });
   }
@@ -683,7 +688,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (negUntil > 0 && nowMs >= negUntil) this.unmatchedSkuUntil.delete(cleanSku);
 
       let hitBlindCap = false;
-      if (!productId && target.allowAutoIncrease !== false && nowMs >= negUntil) {
+      if (!productId && (target.allowAutoIncrease !== false || target.targetStock === 0) && nowMs >= negUntil) {
         for (const p of products) {
           if (this.shouldAbortFn?.()) break;
           if (previewCache.has(p.productId)) continue;
@@ -698,12 +703,13 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
       if (!productId) {
         if (target.currentShelfStock !== undefined) fallbackTargets.push(target);
-        else details.push({
-          skuCode: target.skuCode, targetStock: target.targetStock, action: "skipped_not_found",
-          message: hitBlindCap ? `本轮盲查已达防风控上限（${maxBlindProbes} 款），跳过未绑定商家编码 ${target.skuCode}`
+        else {
+          const msg = hitBlindCap ? `本轮盲查已达防风控上限（${maxBlindProbes} 款），跳过未绑定商家编码 ${target.skuCode}`
             : nowMs < negUntil ? `未绑定商家编码 ${target.skuCode} 处于 6 小时防重复盲查冷却期`
-              : `商品列表与 previewOnline 中均未匹配到商家编码 ${target.skuCode}`,
-        });
+              : `商品列表与 previewOnline 中均未匹配到商家编码 ${target.skuCode}`;
+          if (target.targetStock === 0) { readbackMismatches.push(`${target.skuCode}: ${msg}`); details.push({ skuCode: target.skuCode, targetStock: target.targetStock, action: "mismatch", message: msg }); }
+          else details.push({ skuCode: target.skuCode, targetStock: target.targetStock, action: "skipped_not_found", message: msg });
+        }
         continue;
       }
 
@@ -715,7 +721,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (!preview) { fallbackTargets.push({ ...target, productId }); continue; }
       if (!matchedSku) {
         if (preview.skus.every((s) => Boolean(s.code.trim()))) {
-          details.push({ skuCode: target.skuCode, productId, targetStock: target.targetStock, action: "skipped_not_found", message: `商品 ${productId} 的 previewOnline 中未匹配到商家编码 ${target.skuCode}` });
+          const msg = `商品 ${productId} 的 previewOnline 中未匹配到商家编码 ${target.skuCode}`;
+          if (target.targetStock === 0) { readbackMismatches.push(`${target.skuCode}: ${msg}`); details.push({ skuCode: target.skuCode, productId, targetStock: target.targetStock, action: "mismatch", message: msg }); }
+          else details.push({ skuCode: target.skuCode, productId, targetStock: target.targetStock, action: "skipped_not_found", message: msg });
         } else {
           fallbackTargets.push({ ...target, productId });
         }
@@ -1435,28 +1443,13 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     assertCaptureHealthy(signedCap, "包裹中心(21天签收)");
     const signedResps = assertMatchedJson(signedCap, "/shopuser/power/getPackageList", "包裹中心(21天签收)", "已签收包裹", "按 Fail-Closed 中止对账");
     if (signedCap.truncated) throw new Error("包裹中心 21 天签收分页采集不完整（truncated），按 Fail-Closed 中止对账");
-    checkAbort();
-    const billCap = await this.captureEndpoint("shippingBill", "运费账单", { paginate: true, maxPages: 60, preferMaxPageSize: true, stopBeforeEpochSec: this.cutoffSec(nowSec, 14, this.syncCursors.shippingBillWatermarkSec) });
-    assertCaptureHealthy(billCap, "运费账单");
-    const billResps = assertMatchedJson(billCap, "QuerySettlementList", "运费账单", "运费账单", "按 Fail-Closed 中止核对运费");
-    if (billCap.truncated) throw new Error("运费账单分页采集不完整（truncated），按 Fail-Closed 中止核对运费");
-
     const parcelMerged = mergeDoudianParcelResponses([...parcelResps, ...signedResps]);
-    const billMerged = mergeDoudianShippingBillResponses(billResps);
-    if (billMerged.errors.length > 0) throw new Error(`运费账单解析失败（${billMerged.errors.slice(0, 3).join("；")}）`);
-
     let newlyPickedUp = parcelMerged.pickedUpCount, newlySigned = parcelMerged.signedCount;
-    let anomaliesReported = parcelMerged.anomalyItems.length, billsReconciled = billMerged.bills.length, billsNotFound = 0;
+    let anomaliesReported = parcelMerged.anomalyItems.length, billsReconciled = 0, billsNotFound = 0;
     let parcelsNotFound = 0, parcelCasConflictCount = 0, billCasConflictCount = 0, billSkippedReversals = 0, billNegativeNetCount = 0;
 
     if (this.opts.cloud) {
-      const uploadChunks = async <T, R>(chunks: readonly (readonly T[])[], action: string, key: string, onRes: (r: R) => void) => {
-        for (const chunk of chunks) {
-          if (chunk.length === 0) continue;
-          onRes(await this.opts.cloud!.invoke<R>(action, { [key]: chunk }));
-        }
-      };
-      let sumS = 0, sumSg = 0, sawS = false, sawSg = false, sumAnom = 0, sawAnom = false, sumUpd = 0, sawUpd = false;
+      let sumS = 0, sumSg = 0, sawS = false, sawSg = false, sumAnom = 0, sawAnom = false;
       const failedLogisticsOrderIds = new Set<string>();
       for (const chunk of chunkArray(parcelMerged.logisticsRows, 250)) {
         if (chunk.length === 0) continue;
@@ -1470,77 +1463,60 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }
       if (sawS) newlyPickedUp = sumS;
       if (sawSg) newlySigned = sumSg;
-      await reconcileWalAfterParcelsImport({
-        walPath: this.opts.dispatchCheckpointPath,
-        logisticsRows: parcelMerged.logisticsRows,
-        failedLogisticsOrderIds,
-        cloud: this.opts.cloud,
-      });
-      await uploadChunks(chunkArray(parcelMerged.anomalyItems, 200), "admin.reportDoudianAnomalies", "items", (r: { ticketsCreated?: number }) => {
+      await reconcileWalAfterParcelsImport({ walPath: this.opts.dispatchCheckpointPath, logisticsRows: parcelMerged.logisticsRows, failedLogisticsOrderIds, cloud: this.opts.cloud });
+      for (const chunk of chunkArray(parcelMerged.anomalyItems, 200)) {
+        if (chunk.length === 0) continue;
+        const r = await this.opts.cloud.invoke<{ ticketsCreated?: number }>("admin.reportDoudianAnomalies", { items: chunk });
         if (typeof r?.ticketsCreated === "number") { sawAnom = true; sumAnom += r.ticketsCreated; }
-      });
+      }
       if (sawAnom) anomaliesReported = sumAnom;
       if ((parcelMerged.cancelledTrackingNos?.length ?? 0) > 0) {
         try {
-          const cancelledSet = new Set(parcelMerged.cancelledTrackingNos);
-          const activeOrderSet = new Set(parcelMerged.logisticsRows.map((r) => r.externalOrderId));
+          const cancelledSet = new Set(parcelMerged.cancelledTrackingNos), activeOrderSet = new Set(parcelMerged.logisticsRows.map((r) => r.externalOrderId));
           const shopId = this.getCurrentShopId();
-          const qRes = await this.opts.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", {
-            ...(shopId ? { doudianShopId: shopId } : {}),
-            onlyEligibleNow: false,
-          });
+          const qRes = await this.opts.cloud.invoke<{ groups?: DoudianDispatchGroupItem[] }>("admin.listDoudianDispatchQueue", { ...(shopId ? { doudianShopId: shopId } : {}), onlyEligibleNow: false });
           for (const g of qRes?.groups ?? []) {
             for (const p of g.packages ?? []) {
               const tNo = String(p.trackingNo ?? "").trim();
-              if (!tNo || p.shipmentStatus !== "pickup_scheduled" || !cancelledSet.has(tNo)) continue;
-              if ((p.externalOrderIds ?? []).some((oid) => activeOrderSet.has(oid))) continue;
-              try {
-                await this.opts.cloud.invoke("admin.resetCancelledDouyinPickup", {
-                  packageId: p.packageId,
-                  trackingNo: tNo,
-                  reason: "抖店包裹中心检测到运单已取消寄件，自动重置待重发",
-                });
-              } catch { /* ignore concurrent state change */ }
+              if (!tNo || p.shipmentStatus !== "pickup_scheduled" || !cancelledSet.has(tNo) || (p.externalOrderIds ?? []).some((oid) => activeOrderSet.has(oid))) continue;
+              try { await this.opts.cloud.invoke("admin.resetCancelledDouyinPickup", { packageId: p.packageId, trackingNo: tNo, reason: "抖店包裹中心检测到运单已取消寄件，自动重置待重发" }); } catch { /* ignore concurrent state change */ }
             }
           }
         } catch { /* non-blocking best-effort cancelled pickup reset */ }
       }
+    }
+    const nextParcelWm = parcelsNotFound > 0 || parcelCasConflictCount > 0 ? undefined : (parcelCap.newestItemEpochSec ?? signedCap.newestItemEpochSec);
+    if (nextParcelWm) this.updateSyncCursors({ parcelWatermarkSec: nextParcelWm });
+
+    checkAbort();
+    const billCap = await this.captureEndpoint("shippingBill", "运费账单", { paginate: true, maxPages: 60, preferMaxPageSize: true, stopBeforeEpochSec: this.cutoffSec(nowSec, 14, this.syncCursors.shippingBillWatermarkSec) });
+    assertCaptureHealthy(billCap, "运费账单");
+    const billResps = assertMatchedJson(billCap, "QuerySettlementList", "运费账单", "运费账单", "按 Fail-Closed 中止核对运费");
+    if (billCap.truncated) throw new Error("运费账单分页采集不完整（truncated），按 Fail-Closed 中止核对运费");
+    const billMerged = mergeDoudianShippingBillResponses(billResps);
+    if (billMerged.errors.length > 0) throw new Error(`运费账单解析失败（${billMerged.errors.slice(0, 3).join("；")}）`);
+    billsReconciled = billMerged.bills.length;
+
+    if (this.opts.cloud) {
+      let sumUpd = 0, sawUpd = false;
       for (const chunk of chunkShippingBillsByTrackingNo(billMerged.bills, 250)) {
         if (chunk.length === 0) continue;
         try {
-          const r = await this.opts.cloud.invoke<{
-            updatedCount?: number;
-            notFoundTrackingNos?: string[];
-            casConflictTrackingNos?: string[];
-            skippedReversalCount?: number;
-            negativeNetTrackingNos?: string[];
-          }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
+          const r = await this.opts.cloud.invoke<{ updatedCount?: number; notFoundTrackingNos?: string[]; casConflictTrackingNos?: string[]; skippedReversalCount?: number; negativeNetTrackingNos?: string[] }>("admin.reconcileDouyinShippingBills", { bills: chunk, tolerateNegativeNet: true });
           if (typeof r?.updatedCount === "number") { sawUpd = true; sumUpd += r.updatedCount; }
           if (Array.isArray(r?.notFoundTrackingNos)) billsNotFound += r.notFoundTrackingNos.length;
           if (Array.isArray(r?.casConflictTrackingNos)) billCasConflictCount += r.casConflictTrackingNos.length;
           if (typeof r?.skippedReversalCount === "number") billSkippedReversals += r.skippedReversalCount;
           if (Array.isArray(r?.negativeNetTrackingNos)) billNegativeNetCount += r.negativeNetTrackingNos.length;
         } catch (err) {
-          if (/对账后净运费为负/.test(errMsg(err))) {
-            billNegativeNetCount++;
-            billCasConflictCount++;
-            continue;
-          }
+          if (/对账后净运费为负/.test(errMsg(err))) { billNegativeNetCount++; billCasConflictCount++; continue; }
           throw err;
         }
       }
       if (sawUpd) billsReconciled = sumUpd;
     }
-
-    const nextParcelWm = parcelsNotFound > 0 || parcelCasConflictCount > 0
-      ? undefined
-      : (parcelCap.newestItemEpochSec ?? signedCap.newestItemEpochSec);
-    const nextBillWm = billsNotFound > 0 || billCasConflictCount > 0 || billSkippedReversals > 0 || billNegativeNetCount > 0
-      ? undefined
-      : billCap.newestItemEpochSec;
-    if (nextParcelWm || nextBillWm) {
-      this.updateSyncCursors({ ...(nextParcelWm ? { parcelWatermarkSec: nextParcelWm } : {}), ...(nextBillWm ? { shippingBillWatermarkSec: nextBillWm } : {}) });
-    }
+    const nextBillWm = billsNotFound > 0 || billCasConflictCount > 0 || billSkippedReversals > 0 || billNegativeNetCount > 0 ? undefined : billCap.newestItemEpochSec;
+    if (nextBillWm) this.updateSyncCursors({ shippingBillWatermarkSec: nextBillWm });
     return {
       driver: "ego_cdp", newlyPickedUp, newlySigned, pickupScheduledOnly: parcelMerged.pickupScheduledOnlyCount,
       anomaliesReported, billsReconciled, billsNotFound, parcelsNotFound,

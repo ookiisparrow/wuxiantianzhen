@@ -1510,26 +1510,19 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         const s2Start = Date.now();
         await httpCloudClient?.waitForIdle(2_000);
         if (rejectIfSwitchEnvBlocked()) return;
-        const desiredAutopilot: boolean | undefined =
-          typeof body.autopilotEnabled === "boolean"
-            ? body.autopilotEnabled
-            : body.ensureAutopilot === true
-              ? true
-              : typeof state.prodProfile?.autopilotEnabled === "boolean"
-                ? state.prodProfile.autopilotEnabled
-                : undefined;
+        const isFreshProdBind = prevStage !== "prod" && !state.prodProfile;
+        const desiredAutopilot: boolean | undefined = typeof body.autopilotEnabled === "boolean" ? body.autopilotEnabled
+          : body.ensureAutopilot === true ? true
+            : typeof state.prodProfile?.autopilotEnabled === "boolean" ? state.prodProfile.autopilotEnabled
+              : isFreshProdBind ? true : undefined;
+        const desiredMode = isFreshProdBind && !body.autopilotMode ? ("full_auto" as const) : undefined;
         if (desiredAutopilot === true) engine.clearManualStop();
-        cloudEndpointUrl = targetEndpoint;
-        cloudAdminToken = validToken;
-        deviceId = validDeviceId;
-        deviceRefreshToken = validRefreshToken;
+        cloudEndpointUrl = targetEndpoint; cloudAdminToken = validToken; deviceId = validDeviceId; deviceRefreshToken = validRefreshToken;
         engine.updateConfig({
-          cloudEndpointUrl: targetEndpoint,
-          cloudAdminToken: validToken,
-          deviceId: validDeviceId,
-          deviceRefreshToken: validRefreshToken,
+          cloudEndpointUrl: targetEndpoint, cloudAdminToken: validToken, deviceId: validDeviceId, deviceRefreshToken: validRefreshToken,
           prodEndpointLocked: body.lockProdEndpoint !== false,
           ...(typeof desiredAutopilot === "boolean" ? { autopilotEnabled: desiredAutopilot } : {}),
+          ...(desiredMode ? { autopilotMode: desiredMode } : {}),
         }, { deferSideEffects: true });
         const liveAfterBind = engine.getConfig();
         state.prodProfile = buildProdProfile({

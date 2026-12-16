@@ -104,7 +104,11 @@ export function generateStockUpdateXlsx(targets: readonly StockSyncTarget[]): { 
   const rows: Array<Array<string | number>> = [["商品ID", "商家编码", "原在架库存", "改后安全库存"]];
   for (const t of targets) {
     if (t.allowAutoIncrease === false) {
-      if (typeof t.currentShelfStock !== "number" || t.targetStock >= t.currentShelfStock) continue;
+      if (typeof t.currentShelfStock === "number") {
+        if (t.targetStock >= t.currentShelfStock) continue;
+      } else if (t.targetStock > 0) {
+        continue;
+      }
     } else if (typeof t.currentShelfStock === "number") {
       if (!evaluateStockSyncNeed(t.currentShelfStock, t.targetStock, true).shouldUpdate) continue;
     }

@@ -46,7 +46,13 @@ export async function runStockDrawerSyncWriter(targets: readonly StockSyncTarget
     const matched = (target.productId ? byProdId.get(target.productId.trim()) : undefined) ?? bySku.get(cleanTargetSku);
     const matchedSkuItem = matched?.skus?.find((s) => (s.code ?? "").trim().toUpperCase() === cleanTargetSku);
     if (!matched && target.currentShelfStock === undefined) {
-      details.push({ skuCode: target.skuCode, targetStock: target.targetStock, action: "skipped_not_found", message: `商品列表 JSON 中未匹配到商家编码 ${target.skuCode}` });
+      const msg = `商品列表 JSON 中未匹配到商家编码 ${target.skuCode}`;
+      if (target.targetStock === 0) {
+        readbackMismatches.push(`${target.skuCode}: ${msg}`);
+        details.push({ skuCode: target.skuCode, ...(target.productId ? { productId: target.productId } : {}), targetStock: target.targetStock, action: "mismatch", message: msg });
+      } else {
+        details.push({ skuCode: target.skuCode, targetStock: target.targetStock, action: "skipped_not_found", message: msg });
+      }
       continue;
     }
 

@@ -1974,7 +1974,7 @@ export class WorkstationAutopilotEngine {
         const out = await s.run();
         if (s.slot === "reconcile") {
           const rRes = out as ParcelsReconcileResult | undefined;
-          const casConflicts = Number(rRes?.billCasConflictCount ?? 0);
+          const casConflicts = Number(rRes?.billCasConflictCount ?? 0) + Number(rRes?.parcelCasConflictCount ?? 0);
           if (casConflicts > 0 || this.lastRunAborted || this.abortRequested || this.manualStopped || this.riskPaused) {
             if (casConflicts > 0) {
               this.pushException({
@@ -2021,14 +2021,7 @@ export class WorkstationAutopilotEngine {
             this.announceDispatchReady(s.slotTime, nowMs, "assist_fill");
             return { triggered: s.result };
           }
-          const isCleanDispatch =
-            Boolean(dRes) &&
-            !dRes!.haltedEarly &&
-            !(dRes!.unresolvedWaybillOrderIds?.length) &&
-            !this.lastRunAborted &&
-            !this.abortRequested &&
-            !this.manualStopped &&
-            !this.riskPaused;
+          const isCleanDispatch = Boolean(dRes) && !dRes!.haltedEarly && !(dRes!.unresolvedWaybillOrderIds?.length) && !dRes!.awaitingConfirmWeaverId && !(dRes!.awaitingConfirmWeaverIds?.length) && !(dRes!.details?.some((d) => d.outcome === "awaiting_confirm")) && !this.lastRunAborted && !this.abortRequested && !this.manualStopped && !this.riskPaused;
           if (!isCleanDispatch) {
             if (!this.riskPaused) this.recordDailySlotFailure(s.slot, dateKey, nowMs);
             return { triggered: s.result };

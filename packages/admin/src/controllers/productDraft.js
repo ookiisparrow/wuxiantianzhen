@@ -104,7 +104,7 @@ export function buildUnifiedCatalogPayload() {
       extraAccessoryCostFen: fen(p.accessoryYuan, 0), craftFeeFen: fen(p.craftFeeYuan, 28, 100), yarnPoolAccrualFen: fen(p.yarnPoolYuan, 4),
       weaverShipShareFen: fen(p.shipShareYuan, 3), priceFen: fen(p.priceYuan, 58, 100), enableCustomEmbroiderySku: Boolean(p.enableCustom),
       customEmbroideryExtraFen: fen(p.customExtraYuan, 0), customCraftBonusFen: fen(p.customCraftBonusYuan, 0),
-      isZeroProfitSku: Boolean(p.isZeroProfitSku), isCreatorCollab: Boolean(p.isCreatorCollab), creatorName: String(p.creatorName || "").trim() || undefined,
+      isZeroProfitSku: Boolean(p.isZeroProfitSku), autoSyncDoudianStock: p.autoSyncDoudianStock !== false, isCreatorCollab: Boolean(p.isCreatorCollab), creatorName: String(p.creatorName || "").trim() || undefined,
       royaltyFen: fen(p.royaltyYuan, 0), trafficCommissionBp: Math.max(0, Math.min(10000, Math.round(num(p.trafficPct, 0) * 100))),
       templateProductId: String(p.douyinTemplateId || "").trim() || undefined, leafCategoryId: String(p.leafCategoryId || "").trim() || undefined,
       publishAction: ["save_draft", "pause_before_publish", "submit_publish"].includes(p.publishMode) ? p.publishMode : "save_draft",
@@ -140,13 +140,15 @@ export function buildStockXlsxTargets(plan) {
   const shelfBySku = new Map();
   for (const d of Array.isArray(STATE.wsSnapshot?.lastStockSync?.details) ? STATE.wsSnapshot.lastStockSync.details : []) {
     const code = String(d?.skuCode || "").trim();
-    const qty = Number(d?.currentShelfStock ?? d?.afterStock ?? d?.shelfStock);
+    const qty = Number(d?.currentShelfStock ?? d?.previousStock ?? d?.afterStock ?? d?.shelfStock);
     if (code && Number.isFinite(qty) && qty >= 0) shelfBySku.set(code, Math.floor(qty));
   }
   for (const p of Array.isArray(STATE.wsSnapshot?.lastReadonlySweep?.products) ? STATE.wsSnapshot.lastReadonlySweep.products : []) {
-    const code = String(p?.skuCode || "").trim();
-    const qty = Number(p?.stock ?? p?.shelfStock ?? p?.currentShelfStock);
-    if (code && !shelfBySku.has(code) && Number.isFinite(qty) && qty >= 0) shelfBySku.set(code, Math.floor(qty));
+    for (const sku of Array.isArray(p?.skus) && p.skus.length > 0 ? p.skus : [null]) {
+      const code = String(sku?.code ?? p?.skuCode ?? "").trim();
+      const qty = Number(sku?.stockNum ?? p?.stockNum ?? p?.stock ?? p?.shelfStock ?? p?.currentShelfStock);
+      if (code && !shelfBySku.has(code) && Number.isFinite(qty) && qty >= 0) shelfBySku.set(code, Math.floor(qty));
+    }
   }
   return Object.entries(plan || {}).map(([skuCode, v]) => {
     const baseCode = skuCode.endsWith("-CUST") ? skuCode.slice(0, -5) : skuCode;
