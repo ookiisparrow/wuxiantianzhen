@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import {
-  ACTIVE_PRE_SHIP, COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
-  type BagStickerDoc, type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShippingMode,
+  type BagStickerDoc, type CollectionName, type Fen, type OrderPackageDoc, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShipmentDoc, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
@@ -11,7 +11,8 @@ import { readConfigValue } from "../kit/config.ts";
 import type { BaseDoc, DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
-import { bagStickerId, recruitFunnelId } from "../kit/ids.ts";
+import { bagStickerId, recruitFunnelId, shipmentId } from "../kit/ids.ts";
+import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
@@ -314,9 +315,19 @@ export async function signContractAndApproveWeaver(
           .filter((u) => u._id !== params.userId && (u.doudianShopId ?? "D1") === "D1" && u.doudianAddrSyncState === "synced")
           .sort((a, b) => a.updatedAt - b.updatedAt);
         let evictedId: string | undefined;
+        const lock1Set = new Set<string>(LOCK1_IN_FLIGHT_DOUYIN_STATUSES);
         for (const cand of pausedLive.slice(0, 10)) {
-          const activeDy = await db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: cand._id, channel: "douyin_online", status: { $in: ACTIVE_PRE_SHIP } }, undefined, { limit: 1 });
-          if (activeDy.length > 0) continue;
+          const candDyPkgs = await db.findWhere<OrderPackageDoc>(
+            COLLECTIONS.ORDER_PACKAGES,
+            { assignedWeaverId: cand._id, channel: "douyin_online" },
+            (p) => lock1Set.has(p.status) || p.status === "cancelled_full" || p.status === "cancelled_made",
+            { limit: 60 },
+          );
+          if (candDyPkgs.some((p) => lock1Set.has(p.status))) continue;
+          if (candDyPkgs.length > 0) {
+            const ships = await Promise.all(candDyPkgs.map((p) => db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(p._id))));
+            if (ships.some((s) => s?.status === "pickup_scheduled")) continue;
+          }
           const ev = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, cand._id, (u) => u.pool === "live" && !u.acceptingOrders && u.doudianAddrSyncState === "synced", (u) => ({ ...u, pool: "mp", doudianAddrSyncState: "cold_evicted", updatedAt: now }));
           if (ev.updated) { evictedId = cand._id; break; }
         }

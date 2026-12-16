@@ -10,6 +10,9 @@ import { transitionDoc } from "./transition.ts";
 export const TERMINAL_PACKAGE_STATUSES: ReadonlySet<OrderPackageStatus> = new Set([
   "settled", "cancelled_full", "cancelled_made", "returned", "quality_refunded", "lost_compensated",
 ]);
+export const LOCK1_IN_FLIGHT_DOUYIN_STATUSES: readonly OrderPackageStatus[] = [
+  "offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "manual_hold",
+];
 export const CLEAR_AFTERSALE_PATCH = { aftersaleState: undefined, aftersaleOrderIds: undefined, confirmedRefundOrderIds: undefined, pendingAftersaleOrderIds: undefined, orderAftersaleMap: undefined, aftersaleRequestedAt: undefined } as const;
 export const sumItemsMin = (arr: readonly PackageItemSnapshot[]): number => arr.reduce((s, it) => s + it.standardMin * it.qty, 0);
 export const hasActiveAftersaleFreeze = (pkg: Pick<OrderPackageDoc, "aftersaleState" | "earlyRefundPendingAt">): boolean =>
@@ -184,7 +187,7 @@ export async function insertSplitCancelledPackageTx(
   basePkg: OrderPackageDoc,
   p: {
     orderIds: string[]; externalOrderIds: string[]; itemsSnapshot: PackageItemSnapshot[];
-    totalMin: number; status: "cancelled_full" | "cancelled_made"; aftersaleNote?: string; now: number;
+    totalMin: number; status: "cancelled_full" | "cancelled_made" | "returned"; aftersaleNote?: string; now: number;
   },
 ): Promise<OrderPackageDoc> {
   const splitPkg: OrderPackageDoc = {

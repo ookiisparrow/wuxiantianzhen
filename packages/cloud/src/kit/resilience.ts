@@ -4,7 +4,7 @@ import {
   checkManualHoldOverdue, isNeedsAdminReviewOverdue, isSettlementBatchOverdue,
   type EnvStage, type NotificationDoc, type OrderPackageDoc, type PhotoReviewDoc, type SettlementBatchDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
-import { DEFAULT_SETTINGS_VALUES, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
+import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, getTypedConfig, isWithinDispatchWindowCst, resolveDispatchWindow } from "./config.ts";
 import { countOccupiedDoudianShopSlots } from "./doudian.ts";
 import type { DbAdapter } from "./db.ts";
 
@@ -204,6 +204,7 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
       status: typeof v.status === "string" ? v.status : "unknown",
       periodKey: typeof v.periodKey === "string" ? v.periodKey : null,
       attempts: typeof v.attempts === "number" ? v.attempts : 0,
+      consecutiveFailures: typeof v.consecutiveFailures === "number" ? v.consecutiveFailures : 0,
       startedAt: typeof v.startedAt === "number" ? v.startedAt : null,
       lastSucceededPeriodKey: typeof v.lastSucceededPeriodKey === "string" ? v.lastSucceededPeriodKey : null,
       lastSucceededAt: typeof v.lastSucceededAt === "number" && Number.isFinite(v.lastSucceededAt) ? v.lastSucceededAt : null,
@@ -278,7 +279,8 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
   const dtAgeMin = dtLastOkAt !== null ? Number((Math.max(0, now - dtLastOkAt) / MINUTE_MS).toFixed(1)) : null;
   if (!cronDispatchInfo || dtLastOkAt === null) {
     if (cronDispatchInfo?.status === "failed") {
-      escalateCloudCrons(cronDispatchInfo.attempts >= 3 ? "red" : "yellow", `整点派单定时任务失败（第 ${cronDispatchInfo.attempts} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
+      const failCount = Math.max(cronDispatchInfo.attempts, cronDispatchInfo.consecutiveFailures);
+      escalateCloudCrons(failCount >= 3 ? "red" : "yellow", `整点派单定时任务失败（连续第 ${failCount} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
     } else if (isProdStage) {
       escalateCloudCrons("red", "缺少整点派单定时任务成功信号（cronJob_dispatchTick 未上报）");
     }
@@ -286,13 +288,15 @@ export async function runSystemHealthCheck(db: DbAdapter, opts: { nowUtcMs?: num
     const dtFailed = cronDispatchInfo.status === "failed";
     const dtStaleRunning = cronDispatchInfo.status === "running" && cronDispatchInfo.startedAt !== null && now - cronDispatchInfo.startedAt > 10 * MINUTE_MS;
     if (dtFailed) {
-      escalateCloudCrons(cronDispatchInfo.attempts >= 3 ? "red" : "yellow", `整点派单定时任务失败（第 ${cronDispatchInfo.attempts} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
+      const failCount = Math.max(cronDispatchInfo.attempts, cronDispatchInfo.consecutiveFailures);
+      escalateCloudCrons(failCount >= 3 ? "red" : "yellow", `整点派单定时任务失败（连续第 ${failCount} 次）：${cronDispatchInfo.lastError || "未知错误"}`);
     } else if (dtStaleRunning) {
       escalateCloudCrons("yellow", "整点派单定时任务执行超时卡滞（已运行超过 10 分钟）");
     }
     const dtStaleThreshold = inDispatchWindow ? DISPATCH_TICK_STALE_MS : DISPATCH_TICK_OFFHOURS_STALE_MS;
-    if (now - dtLastOkAt > dtStaleThreshold) {
-      escalateCloudCrons("red", `整点派单定时任务已超过 ${dtAgeMin} 分钟未成功`);
+    const effectiveDtLastOk = inDispatchWindow ? Math.max(dtLastOkAt, computeTodayDispatchWindowStartUtcMs(now, dispatchWindow.start)) : dtLastOkAt;
+    if (now - effectiveDtLastOk > dtStaleThreshold) {
+      escalateCloudCrons("red", `整点派单定时任务已超过 ${Number((Math.max(0, now - effectiveDtLastOk) / MINUTE_MS).toFixed(1))} 分钟未成功`);
     }
   }
   const cloudCrons: HealthCheckItem = {

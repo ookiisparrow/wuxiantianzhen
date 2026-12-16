@@ -324,14 +324,15 @@ createWeaverPage({
   async _submitPackage(kind: "work" | "seal", rawShipWay?: "pickup" | "self" | WxEvent) {
     const d = this.data;
     if (d.aftersaleFrozen) return this.setData({ inlineError: d.aftersaleNoticeText || "买家已申请售后，当前暂不可提交" });
+    const isKeptStockQc = d.status === "cancelled_made";
     const reqWay: "pickup" | "self" = rawShipWay === "pickup" || rawShipWay === "self" ? rawShipWay : d.shipWay;
-    if ((kind === "seal" || d.reviewMode === "skip") && d.channel === "mp_wechat" && d.shippingMode === "self_dropoff" && reqWay === "pickup") {
+    if (!isKeptStockQc && (kind === "seal" || d.reviewMode === "skip") && d.channel === "mp_wechat" && d.shippingMode === "self_dropoff" && reqWay === "pickup") {
       this.setData({ inlineError: "你当前需要自己去驿站寄，请填好快递单号后再提交。" });
       if (d.step !== "self_ship" && d.step !== "front" && d.step !== "side") this.setStep("self_ship", { shipWay: "self" });
       return;
     }
     const shipWay: "pickup" | "self" = reqWay === "self" && d.shippingMode === "self_dropoff" ? "self" : "pickup";
-    const tracking = d.selfDropoffTrackingNo.trim(), needsSeal = kind === "seal" || d.reviewMode === "skip";
+    const tracking = d.selfDropoffTrackingNo.trim(), needsSeal = !isKeptStockQc && (kind === "seal" || d.reviewMode === "skip");
     const resolvedSelfCarrier = d.selfDropoffCarrierCode.trim() || inferCarrierCodeFromTracking(tracking);
     if (kind === "work" && (!d.frontOnScaleCard || !d.sidePlumpness)) return this.setData({ inlineError: "请补齐正面与侧面 2 张成品照。" });
     if (kind === "seal" && (!d.bagStickerCode || !d.sealedPhotoFileId)) return this.setData({ inlineError: "请先完成装袋扫码与封口照。" });
@@ -355,11 +356,12 @@ createWeaverPage({
             selfDropoffTrackingNo: shipWay === "self" ? tracking : undefined,
             ...(shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
           };
-      const res = await callWeaverCloud<{ nextStatus?: string; status?: string; expectedPickupText?: string }>(kind === "work" ? "weaver.submitFinishedWork" : "weaver.sealAndSubmit", payload);
+      const res = await callWeaverCloud<{ nextStatus?: string; status?: string; reviewId?: string; stockRegistered?: boolean; expectedPickupText?: string }>(kind === "work" ? "weaver.submitFinishedWork" : "weaver.sealAndSubmit", payload);
       if (this._unloaded) return;
       const nextStatus = res?.nextStatus || res?.status || (needsSeal ? "ready_to_ship" : "photo_review");
       const nextStep: SubmitStep =
-        nextStatus === "photo_review" ? "photo_wait"
+        nextStatus === "photo_review" || (isKeptStockQc && Boolean(res?.reviewId) && !res?.stockRegistered) ? "photo_wait"
+          : isKeptStockQc ? "done"
           : nextStatus === "awaiting_seal" ? "seal"
           : nextStatus === "manual_hold" ? "done"
           : d.channel === "douyin_online" ? "douyin_wait" : "done";

@@ -1040,17 +1040,26 @@ export async function commitDouyinImport(
     }
   }
   if (preview.skippedOrderErrors?.length) {
-    const sample = preview.skippedOrderErrors.slice(0, 6).map((e) => `${e.externalOrderId}(${e.reason})`).join("；");
-    const firstKey = preview.skippedOrderErrors[0]!.parentExternalOrderId || preview.skippedOrderErrors[0]!.externalOrderId;
-    await ensureCriticalAlertTicket(db, {
-      _id: `tkt_dy_poison_sku_${firstKey}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: firstKey, nowUtcMs: now,
-      content: `抖店进件已整父单隔离 ${preview.skippedOrderErrors.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`,
-    });
-    await emitAdminSystemAlert(db, {
-      alertId: `alrt_dy_poison_sku_${firstKey}`,
-      scene: "douyin_poison_sku",
-      payload: { relatedId: firstKey, isolatedCount: preview.skippedOrderErrors.length, detail: sample },
-      nowUtcMs: now,
+    const byParent = new Map<string, typeof preview.skippedOrderErrors>();
+    for (const errItem of preview.skippedOrderErrors) {
+      const parentKey = errItem.parentExternalOrderId || errItem.externalOrderId;
+      const list = byParent.get(parentKey) ?? [];
+      list.push(errItem);
+      byParent.set(parentKey, list);
+    }
+    const parentEntries = [...byParent.entries()].slice(0, 50);
+    await runBounded(parentEntries, 8, async ([parentKey, items]) => {
+      const sample = items.slice(0, 6).map((e) => `${e.externalOrderId}(${e.reason})`).join("；");
+      await ensureCriticalAlertTicket(db, {
+        _id: `tkt_dy_poison_sku_${parentKey}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: parentKey, nowUtcMs: now,
+        content: `抖店进件已整父单隔离 ${items.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alrt_dy_poison_sku_${parentKey}`,
+        scene: "douyin_poison_sku",
+        payload: { relatedId: parentKey, isolatedCount: items.length, detail: sample },
+        nowUtcMs: now,
+      });
     });
   }
   return {

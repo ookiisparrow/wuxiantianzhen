@@ -381,7 +381,7 @@ export async function sweepPhotoReviewSla(db: DbAdapter, nowUtcMs: number = Date
   let escalatedToAdmin = 0, autoClosedCancelled = 0;
   await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
     const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;
-    if (targetPkg && (targetPkg.status === "cancelled_full" || targetPkg.status === "cancelled_made")) {
+    if (targetPkg && (targetPkg.status === "cancelled_full" || (targetPkg.status === "cancelled_made" && !targetPkg.pendingStockQcAt))) {
       if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "rejected", { finalDecisionBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", decidedAt: nowUtcMs }, nowUtcMs)).moved) autoClosedCancelled++;
     } else if (!rev.slaAlertedAt && (await casPatchDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, { slaAlertedAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "pending" && !cur.slaAlertedAt)).updated) {
       escalatedToAdmin++;

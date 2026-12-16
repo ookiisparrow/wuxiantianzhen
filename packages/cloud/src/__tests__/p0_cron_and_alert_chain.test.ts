@@ -686,16 +686,18 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
     const openDlqsAfter = await listOpenDeadLetters(h.db, 20);
     assert.equal(openDlqsAfter.filter((d) => d.id === `dlq_${recKey}` || d.id === `dlq_${dueKey}`).length, 0);
 
-    const deliveredCount = requests.filter((r) => r.status === 200).length;
-    assert.equal(deliveredCount, 2);
+    const deliveredDailyEvents = requests.filter((r) => r.status === 200 && (r.body.event === "daily_reconcile_mismatch" || r.body.event === "tax_redline"));
+    assert.equal(deliveredDailyEvents.length, 2);
     assert.ok(requests.some((r) => r.status === 200 && r.body.event === "daily_reconcile_mismatch"));
     assert.ok(requests.some((r) => r.status === 200 && r.body.event === "tax_redline"));
+    assert.ok(requests.some((r) => r.status === 200 && r.body.event === "cron_job_exhausted"), "unresolved mismatch across 3 catchup retries must also emit cron_job_exhausted");
 
     // 4. Subsequent watchdog tick deduplicates and sends 0 additional requests
+    const countBeforeDedup = requests.filter((r) => r.status === 200).length;
     const wdDedup = await h.cron("cron.fiveMinuteWatchdog", {}, cst0900 + 20 * MINUTE_MS);
     assert.equal(wdDedup.pendingAlertWebhooks.retriedCount, 0);
     assert.equal(wdDedup.pendingAlertWebhooks.deliveredCount, 0);
-    assert.equal(requests.filter((r) => r.status === 200).length, 2);
+    assert.equal(requests.filter((r) => r.status === 200).length, countBeforeDedup);
   } finally {
     if (prevWh === undefined) delete process.env.WXTZ_ALERT_WEBHOOK_URL;
     else process.env.WXTZ_ALERT_WEBHOOK_URL = prevWh;

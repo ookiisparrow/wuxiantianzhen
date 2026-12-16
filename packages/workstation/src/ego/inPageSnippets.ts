@@ -270,7 +270,18 @@ async function runDirectPagination(cfg) {
   const pageSize = kind === "shippingBill" || kind === "addressList" ? 200 : 100;
   const pageLimit = paginate ? Math.max(1, maxPages) : 1;
   const responses = [];
+  const seenOrderIds = new Set();
   let accCount = 0, maxTotal = 0, pagesCaptured = 0, newestItemEpochSec = 0, oldestItemEpochSec = 0, prevPageMaxSec = null, descendingMonotonic = true, truncated = false, stopReason = "completed";
+  const collectOrderIds = (body) => {
+    if (kind !== "orderList" || !body || typeof body !== "object") return;
+    const rawItems = Array.isArray(body.data) ? body.data : body.data && typeof body.data === "object" && Array.isArray(body.data.list) ? body.data.list : null;
+    if (!rawItems) return;
+    for (const item of rawItems) {
+      if (!item || typeof item !== "object") continue;
+      const oid = String(item.sku_order_id ?? item.order_id ?? item.shop_order_id ?? item.id ?? "").trim();
+      if (oid) seenOrderIds.add(oid);
+    }
+  };
   const riskOut = (auth, cap, reason) => {
     if (sharedStop) { if (cap) sharedStop.captcha = true; if (auth) sharedStop.auth = true; }
     return { ok: false, finalUrl: curHref, authRedirected: Boolean(auth), captchaDetected: Boolean(cap), reason, responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page" };
@@ -282,6 +293,7 @@ async function runDirectPagination(cfg) {
   };
   const recordPage = (reqUrl, body, meta) => {
     responses.push({ url: new URL(reqUrl, curOrigin).href, status: 200, body });
+    collectOrderIds(body);
     pagesCaptured++; accCount += meta.count;
     if (meta.total > maxTotal) maxTotal = meta.total;
     if (meta.maxSec !== null && (newestItemEpochSec === 0 || meta.maxSec > newestItemEpochSec)) newestItemEpochSec = meta.maxSec;
@@ -363,10 +375,20 @@ async function runDirectPagination(cfg) {
       if (maxTotal - accCount <= 3) {
         const sp0 = buildDoudianDirectReq(kind, 0, reqOpts);
         const r0Fresh = sp0 ? await safeFetchJson(sp0.url, sp0.init) : null;
-        if (r0Fresh && !r0Fresh.captchaDetected && !r0Fresh.authRedirected && r0Fresh.ok && checkBizOk(r0Fresh.body)) {
+        if (r0Fresh && (r0Fresh.captchaDetected || r0Fresh.authRedirected)) {
+          return riskOut(r0Fresh.authRedirected, r0Fresh.captchaDetected, r0Fresh.reason || "jitter_recheck_risk");
+        }
+        if (r0Fresh && r0Fresh.ok && checkBizOk(r0Fresh.body)) {
           const m0Fresh = parseMeta(r0Fresh.body, kind);
-          if (m0Fresh?.isList && m0Fresh.total > 0 && accCount >= m0Fresh.total) {
-            maxTotal = m0Fresh.total; truncated = false; stopReason = "completed"; jitterResolved = true;
+          if (m0Fresh?.isList && m0Fresh.total > 0) {
+            const pagesBeforeRecheck = pagesCaptured;
+            const shrinkDelta = maxTotal - m0Fresh.total;
+            responses.push({ url: new URL(sp0.url, curOrigin).href, status: 200, body: r0Fresh.body });
+            collectOrderIds(r0Fresh.body);
+            const observedUnique = seenOrderIds.size > 0 ? seenOrderIds.size : accCount;
+            if (observedUnique >= m0Fresh.total && (pagesBeforeRecheck <= 2 || shrinkDelta <= 1)) {
+              maxTotal = m0Fresh.total; truncated = false; stopReason = "completed"; jitterResolved = true;
+            }
           }
         }
       }

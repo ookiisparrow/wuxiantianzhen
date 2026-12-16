@@ -598,16 +598,22 @@ function ensureVisibilitySyncListener() {
   });
 }
 
-/** @param {boolean | { force?: boolean }} [force] */
+/** @param {boolean | { force?: boolean; deviceId?: string; deviceRefreshToken?: string }} [force] */
 export async function syncCredentialsToWorkstation(force = false) {
   if (!STATE.wsOnline || !isAdminAuthed()) return false;
   if (isWorkstationProdLockedAgainstLocal()) return false;
-  const credKey = `${STATE.endpointUrl}|${STATE.adminToken}`;
-  const isForced = force === true || Boolean(typeof force === "object" && force?.force);
+  const opts = typeof force === "object" && force ? force : {};
+  const credKey = `${STATE.endpointUrl}|${STATE.adminToken}|${opts.deviceId || ""}`;
+  const isForced = force === true || Boolean(opts.force);
   if (!isForced && credKey === lastSyncedCredentialKey) return false;
   pendingVisibilitySync = false;
   try {
-    await callWorkstation("/api/workstation/config", { cloudEndpointUrl: STATE.endpointUrl, cloudAdminToken: STATE.adminToken });
+    await callWorkstation("/api/workstation/config", {
+      cloudEndpointUrl: STATE.endpointUrl,
+      cloudAdminToken: STATE.adminToken,
+      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+      ...(opts.deviceRefreshToken ? { deviceRefreshToken: opts.deviceRefreshToken } : {}),
+    });
     lastSyncedCredentialKey = credKey; STATE.wsSyncWarning = "";
     return true;
   } catch (err) {

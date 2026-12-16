@@ -324,8 +324,9 @@ export function assertValidOrderCapture(orderCap: PassiveCaptureResult, label: s
   }
   const uniqueOrderCount = seenOrderKeys.size;
   const cleanWatermark = orderCap.stopReason === "watermark_reached" && !orderCap.truncated;
-  if (orderCap.truncated || (!cleanWatermark && maxTotal > 0 && uniqueOrderCount < maxTotal)) {
-    throw new Error(`${label}订单分页采集不完整（已读 ${uniqueOrderCount} / 总计 ${maxTotal || "?"}，truncated=${Boolean(orderCap.truncated)}），${failMsg}（建议切定时导出 CSV 模式）`);
+  const jitterVerifiedTotal = !orderCap.truncated && orderCap.stopReason === "completed" && typeof orderCap.totalReported === "number" && orderCap.totalReported > 0 && orderCap.totalReported < maxTotal && uniqueOrderCount >= orderCap.totalReported ? orderCap.totalReported : maxTotal;
+  if (orderCap.truncated || (!cleanWatermark && jitterVerifiedTotal > 0 && uniqueOrderCount < jitterVerifiedTotal)) {
+    throw new Error(`${label}订单分页采集不完整（已读 ${uniqueOrderCount} / 总计 ${jitterVerifiedTotal || "?"}，${orderCap.truncated ? "分页已截断(truncated)" : "分页未满页"}），${failMsg}（建议切定时导出 CSV 模式）`);
   }
   return matched;
 }
@@ -1153,6 +1154,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
     const immediateWaybillByOid = new Map<string, { trackingNo: string; carrierCode?: string }>();
     const failedOrdersByWeaver = new Map<string, Set<string>>();
+    const submittedOrdersByWeaver = new Map<string, string[]>();
     const pipelineEnabled = Boolean(this.opts.transport.supportsPipelinedSubmitHook);
     let pendingUpload: Promise<void> | null = null;
     const flushPending = async () => { if (!pendingUpload) return; const p = pendingUpload; pendingUpload = null; await p; };
@@ -1228,6 +1230,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           const failedSet = new Set([...failedSetRaw].filter((id) => !immediateSet.has(id)));
           if (failedSet.size > 0) failedOrdersByWeaver.set(weaverId, failedSet);
           const effectiveTargetOrderIds = targetOrderIds.filter((oid) => !failedSet.has(oid));
+          submittedOrdersByWeaver.set(weaverId, effectiveTargetOrderIds);
           if (effectiveTargetOrderIds.length === 0) {
             const pendingCp = walPath
               ? findPendingDispatchCheckpoint(walPath, weaverId, { checkpointKey: origCpKey, orderIds: targetOrderIds })
@@ -1300,14 +1303,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         parentByTarget.set(childId, parentId);
       }
     }
+    const resolveSubmittedOids = (weaverId: string, g: DoudianDispatchGroupItem | undefined): string[] =>
+      submittedOrdersByWeaver.get(weaverId) ?? (() => { const oids = g ? parseGroupOrderIds(g) : []; const f = failedOrdersByWeaver.get(weaverId); return f ? oids.filter((oid) => !f.has(oid)) : oids; })();
     const details = res.details ?? [];
     for (let idx = 0; idx < details.length; idx++) {
       const d = details[idx]!;
       if (d.outcome !== "submitted") continue;
       const g = groupsForWave.find((x) => x.weaverId === d.weaverId);
-      const oids = g ? parseGroupOrderIds(g) : [];
-      const failedSet = failedOrdersByWeaver.get(d.weaverId);
-      const effectiveOids = failedSet ? oids.filter((oid) => !failedSet.has(oid)) : oids;
+      const effectiveOids = resolveSubmittedOids(d.weaverId, g);
       if (effectiveOids.length === 0 || effectiveOids.every((oid) => immediateWaybillByOid.has(oid))) continue;
       if (!effectiveOids.some((oid) => immediateWaybillByOid.has(oid))) d.trackingNos = [];
       for (const oid of effectiveOids) if (!immediateWaybillByOid.has(oid)) pendingToDetail.set(oid, idx);
@@ -1363,16 +1366,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         }
         const confirmedRecovered = recoveredRows.filter((r) => !failedBackfillIds.has(r.externalOrderId));
         for (const badId of failedBackfillIds) {
-          const dIdx = details.findIndex((d) => d.outcome === "submitted" && groupsForWave.some((x) => x.weaverId === d.weaverId && parseGroupOrderIds(x).includes(badId)));
+          const dIdx = details.findIndex((d) => d.outcome === "submitted" && resolveSubmittedOids(d.weaverId, groupsForWave.find((x) => x.weaverId === d.weaverId)).includes(badId));
           if (dIdx >= 0) pendingToDetail.set(badId, dIdx);
         }
         const recByOid = new Map(confirmedRecovered.map((r) => [r.externalOrderId, { trackingNo: r.trackingNo, ...(r.carrierCode ? { carrierCode: r.carrierCode } : {}) }]));
         for (const d of details) {
           if (d.outcome !== "submitted") continue;
           const g = groupsForWave.find((x) => x.weaverId === d.weaverId);
-          const oids = g ? parseGroupOrderIds(g) : [];
-          const failedSet = failedOrdersByWeaver.get(d.weaverId);
-          const effectiveOids = failedSet ? oids.filter((oid) => !failedSet.has(oid)) : oids;
+          const effectiveOids = resolveSubmittedOids(d.weaverId, g);
           if (effectiveOids.length === 0) continue;
           const allRecovered = effectiveOids.every((oid) => immediateWaybillByOid.has(oid) || recByOid.has(oid));
           const anyRecovered = effectiveOids.some((oid) => recByOid.has(oid));
@@ -1517,7 +1518,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }
       if (sawUpd) billsReconciled = sumUpd;
     }
-    const nextBillWm = billCasConflictCount > 0 || billNegativeNetCount > 0 ? undefined : billCap.newestItemEpochSec;
+    const nextBillWm = billCasConflictCount > 0 || billSkippedReversals > 0 || billNegativeNetCount > 0 ? undefined : billCap.newestItemEpochSec;
     if (nextBillWm) this.updateSyncCursors({ shippingBillWatermarkSec: nextBillWm });
     return {
       driver: "ego_cdp", newlyPickedUp, newlySigned, pickupScheduledOnly: parcelMerged.pickupScheduledOnlyCount,

@@ -3,7 +3,7 @@ import { emitAdminSystemAlert, ensureIdempotentAlertTicket, sendDedupAdminUrgent
 import { drainAlertOutbox, evaluateIncidentAlert, resolveAlertWebhookChannels, sendOperatorAlert } from "../../kit/alertExit.ts";
 import { computeAndPersistAnalyticsSnapshot } from "../../kit/analytics.ts";
 import { runBounded } from "../../kit/concurrency.ts";
-import { DEFAULT_SETTINGS_VALUES, extractConfigPayload, getTypedConfig, isWithinDispatchWindowCst, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
+import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, extractConfigPayload, getTypedConfig, isWithinDispatchWindowCst, mergeSystemConfig, readConfigValue, resolveDispatchWindow } from "../../kit/config.ts";
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
 import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
@@ -90,6 +90,10 @@ async function runTrackedCronJob<T>(
         : (typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt + CRON_JOB_LEASE_TTL_MS : 0);
     return effectiveExpiry <= now;
   };
+  const cronFailureWindowKey = (jobKey: TrackedCronJobKey, periodKey: string): string =>
+    jobKey === "dispatchTick" ? periodKey.slice(0, 8) : periodKey;
+  const cronAlertPeriodKey = (jobKey: TrackedCronJobKey, periodKey: string): string =>
+    jobKey === "dispatchTick" ? periodKey.slice(0, 11) : periodKey;
   let acquiredAttempts = 1;
   let prevConsecutiveFailures = 0;
   const buildRunningDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
@@ -99,7 +103,8 @@ async function runTrackedCronJob<T>(
     const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
     const prevFailRaw = readConfigValue<unknown>(prevDoc, "consecutiveFailures", undefined);
     const prevStatus = trimmedStr(readConfigValue<unknown>(prevDoc, "status", ""));
-    const prevFails = prevPeriod !== opts.periodKey ? 0 : typeof prevFailRaw === "number" && Number.isSafeInteger(prevFailRaw) && prevFailRaw >= 0 ? prevFailRaw : (prevStatus === "failed" ? prevAttempts : 0);
+    const sameFailWindow = Boolean(prevPeriod) && cronFailureWindowKey(opts.jobKey, prevPeriod) === cronFailureWindowKey(opts.jobKey, opts.periodKey);
+    const prevFails = !sameFailWindow ? 0 : typeof prevFailRaw === "number" && Number.isSafeInteger(prevFailRaw) && prevFailRaw >= 0 ? prevFailRaw : (prevStatus === "failed" ? prevAttempts : 0);
     const attempts = prevPeriod === opts.periodKey ? prevAttempts + 1 : 1;
     acquiredAttempts = attempts;
     prevConsecutiveFailures = prevFails;
@@ -174,52 +179,23 @@ async function runTrackedCronJob<T>(
     await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "failed", startedAt: now, failedAt: now, attempts, consecutiveFailures: prevConsecutiveFailures + 1, lastError: errText }).catch((finalizeErr: unknown) => {
       logSystemError("runTrackedCronJob", "finalizeCronLease", finalizeErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
     });
-    await emitAdminSystemAlert(ctx.db, {
-      alertId: `alert_cron_fail_${opts.jobKey}_${opts.periodKey}`,
-      scene: "cron_job_failed",
-      nowUtcMs: now,
-      payload: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, error: errText },
-    }).catch((alertErr: unknown) => {
-      logSystemError("runTrackedCronJob", "emitAdminSystemAlert", alertErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
-    });
+    const alertPeriod = cronAlertPeriodKey(opts.jobKey, opts.periodKey), nextConsecFails = prevConsecutiveFailures + 1;
+    await emitAdminSystemAlert(ctx.db, { alertId: `alert_cron_fail_${opts.jobKey}_${alertPeriod}`, scene: "cron_job_failed", nowUtcMs: now, payload: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, consecutiveFailures: nextConsecFails, error: errText } }).catch((e: unknown) => { logSystemError("runTrackedCronJob", "emitAdminSystemAlert", e, { jobKey: opts.jobKey, periodKey: opts.periodKey }); });
     try {
-      const outboxKey = `cronFailWebhook_${opts.jobKey}_${opts.periodKey}`;
+      const outboxKey = `cronFailWebhook_${opts.jobKey}_${alertPeriod}`;
       await sendOperatorAlert({
-        db: ctx.db,
-        nowUtcMs: now,
-        dedupKey: `${outboxKey}_a${attempts}`,
-        outboxConfigKey: outboxKey,
-        persistOutbox: true,
+        db: ctx.db, nowUtcMs: now, dedupKey: opts.jobKey === "dispatchTick" ? outboxKey : `${outboxKey}_a${attempts}`, outboxConfigKey: outboxKey, persistOutbox: true,
         outboxExtra: { sentAttempt: attempts, jobKey: opts.jobKey, periodKey: opts.periodKey },
-        payload: {
-          kind: "cron_job_failed",
-          severity: "critical",
-          title: `无限天真 · 定时任务执行失败（${opts.jobKey} / ${opts.periodKey}）`,
-          message: `定时任务 ${opts.jobKey}（周期 ${opts.periodKey}，第 ${attempts} 次尝试）执行失败：${errText}`,
-          ts: now,
-        },
-        meta: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts },
+        payload: { kind: "cron_job_failed", severity: "critical", title: `无限天真 · 定时任务执行失败（${opts.jobKey} / ${alertPeriod}）`, message: `定时任务 ${opts.jobKey}（周期 ${opts.periodKey}，连续失败 ${nextConsecFails} 次）执行失败：${errText}`, ts: now },
+        meta: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, consecutiveFailures: nextConsecFails },
       });
-    } catch (whErr: unknown) {
-      logSystemError("runTrackedCronJob", "sendOperatorAlert", whErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
-    }
+    } catch (whErr: unknown) { logSystemError("runTrackedCronJob", "sendOperatorAlert", whErr, { jobKey: opts.jobKey, periodKey: opts.periodKey }); }
     try {
       const alertPhone = await resolveAdminAlertPhone(ctx.db);
       if (alertPhone) {
-        await sendDedupAdminUrgentSms(ctx.db, {
-          dedupId: `alert_cron_fail_sms_${opts.jobKey}_${opts.periodKey}`,
-          scene: "cron_job_failed_sms",
-          payload: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, error: errText },
-          phone: alertPhone,
-          templateCode: "SMS_CRON_JOB_FAILED",
-          smsParams: { jobKey: opts.jobKey, periodKey: opts.periodKey },
-          notifyPort: ctx.ports.notify,
-          nowUtcMs: now,
-        });
+        await sendDedupAdminUrgentSms(ctx.db, { dedupId: `alert_cron_fail_sms_${opts.jobKey}_${alertPeriod}`, scene: "cron_job_failed_sms", payload: { jobKey: opts.jobKey, periodKey: opts.periodKey, attempts, consecutiveFailures: nextConsecFails, error: errText }, phone: alertPhone, templateCode: "SMS_CRON_JOB_FAILED", smsParams: { jobKey: opts.jobKey, periodKey: alertPeriod }, notifyPort: ctx.ports.notify, nowUtcMs: now });
       }
-    } catch (smsErr: unknown) {
-      logSystemError("runTrackedCronJob", "sendDedupAdminUrgentSms", smsErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
-    }
+    } catch (smsErr: unknown) { logSystemError("runTrackedCronJob", "sendDedupAdminUrgentSms", smsErr, { jobKey: opts.jobKey, periodKey: opts.periodKey }); }
     throw err;
   }
 }
@@ -523,7 +499,13 @@ export const routes = {
       ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { notifyPort: ctx.ports.notify, ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
       ["stock", () => releaseExpiredReservations(ctx.db, now)],
       ["sla", () => fulfillment.sweepPhotoReviewSla(ctx.db, now)],
-      ["unpaidOrders", () => mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment })],
+      ["unpaidOrders", async () => {
+        const res = await mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment });
+        if ((res.healFailedOrders ?? 0) > 0) {
+          throw new Error(`已支付订单自动补单失败 ${res.healFailedOrders} 笔：${(res.healErrors ?? []).slice(0, 3).join("；")}`);
+        }
+        return res;
+      }],
       ["smsReminders", () => governance.sweepOfferPreExpirySmsReminders(ctx.db, ctx.ports.notify, now)],
       ["pickupRetries", () => fulfillment.sweepUnscheduledMpPickups(ctx.db, ctx.ports.logistics, now)],
       ["overdueMpPickups", () => fulfillmentSweeps.sweepOverdueMpPickups(ctx.db, ctx.ports.logistics, now)],
@@ -729,10 +711,14 @@ export const routes = {
           dtPreStatus === "failed" ||
           (ctx.envStage === "prod" && typeof preWatchdogDtLastOk === "number" && Number.isFinite(preWatchdogDtLastOk) && now - preWatchdogDtLastOk >= 10 * MINUTE_MS)
         );
-        const specs: ReadonlyArray<{ jobKey: TrackedCronJobKey; periodKey: string; due: boolean; run: () => Promise<unknown> }> = [
+        const dailySettlePartialReason = (r: Awaited<ReturnType<typeof executeDailySettleAndReconcile>>) =>
+          r.failedCount > 0 ? `settle_failed:${r.failedCount}` : r.mismatches.length > 0 ? `reconcile_mismatch:${r.mismatches.length}` : r.analyticsError ? `analytics_error:${r.analyticsError}` : undefined;
+        const dailyDuePartialReason = (r: Awaited<ReturnType<typeof executeDailyDueAndStockAlert>>) =>
+          r.restockWatch.failedCount > 0 ? `restock_watch_failed:${r.restockWatch.failedCount}` : undefined;
+        const specs: ReadonlyArray<{ jobKey: TrackedCronJobKey; periodKey: string; due: boolean; run: () => Promise<unknown>; partialFailureReason?: (result: unknown) => string | undefined }> = [
           { jobKey: "dispatchTick", periodKey: dtPeriodKey, due: dtDue, run: () => dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, notifyPort: ctx.ports.notify, ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}), ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}), ...(typeof dispCfg.offerWindowMin === "number" ? { offerWindowMin: dispCfg.offerWindowMin } : {}), dispatchWindow }) },
-          { jobKey: "dailySettleAndReconcile", periodKey: ymd, due: hm >= "02:15", run: () => executeDailySettleAndReconcile(ctx, now, {}) },
-          { jobKey: "dailyDueAndStockAlert", periodKey: ymd, due: hm >= "09:15", run: () => executeDailyDueAndStockAlert(ctx, now) },
+          { jobKey: "dailySettleAndReconcile", periodKey: ymd, due: hm >= "02:15", run: () => executeDailySettleAndReconcile(ctx, now, {}), partialFailureReason: (r) => dailySettlePartialReason(r as Awaited<ReturnType<typeof executeDailySettleAndReconcile>>) },
+          { jobKey: "dailyDueAndStockAlert", periodKey: ymd, due: hm >= "09:15", run: () => executeDailyDueAndStockAlert(ctx, now), partialFailureReason: (r) => dailyDuePartialReason(r as Awaited<ReturnType<typeof executeDailyDueAndStockAlert>>) },
           { jobKey: "weeklyGovernance", periodKey: weekYmd, due: dow !== 1 || hm >= "09:15", run: () => executeWeeklyGovernance(ctx, now) },
         ];
         const caughtUp: string[] = [], failed: Record<string, string> = {}, exhausted: string[] = [], skippedBackoff: string[] = [];
@@ -744,7 +730,8 @@ export const routes = {
           const startedAt = typeof startedAtRaw === "number" ? startedAtRaw : undefined, failedAt = typeof failedAtRaw === "number" ? failedAtRaw : undefined;
           const attemptsRaw = readConfigValue<unknown>(jobDoc, "attempts", 0), failsRaw = readConfigValue<unknown>(jobDoc, "consecutiveFailures", undefined);
           const attempts = docPeriod === spec.periodKey && typeof attemptsRaw === "number" && Number.isSafeInteger(attemptsRaw) && attemptsRaw >= 0 ? attemptsRaw : 0;
-          const consecutiveFailures = docPeriod !== spec.periodKey ? 0 : typeof failsRaw === "number" && Number.isSafeInteger(failsRaw) && failsRaw >= 0 ? failsRaw : (docStatus === "failed" ? attempts : 0);
+          const sameFailWindow = Boolean(docPeriod) && (spec.jobKey === "dispatchTick" ? docPeriod.slice(0, 8) === spec.periodKey.slice(0, 8) : docPeriod === spec.periodKey);
+          const consecutiveFailures = !sameFailWindow ? 0 : typeof failsRaw === "number" && Number.isSafeInteger(failsRaw) && failsRaw >= 0 ? failsRaw : (docStatus === "failed" ? attempts : 0);
           const lastSucceededPeriodKey = trimmedStr(readConfigValue<unknown>(jobDoc, "lastSucceededPeriodKey", ""));
 
           const isSucceededForPeriod = lastSucceededPeriodKey === spec.periodKey && (spec.jobKey !== "dailySettleAndReconcile" || dailyRecYmd === spec.periodKey);
@@ -763,55 +750,24 @@ export const routes = {
 
           if (consecutiveFailures >= 3) {
             exhausted.push(spec.jobKey);
+            const exAlertPeriod = spec.jobKey === "dispatchTick" ? spec.periodKey.slice(0, 11) : spec.periodKey;
             const lastError = trimmedStr(readConfigValue<unknown>(jobDoc, "lastError", "")) || "已达最大自动补跑次数";
-            await emitAdminSystemAlert(ctx.db, {
-              alertId: `alert_cron_exhausted_${spec.jobKey}_${spec.periodKey}`,
-              scene: "cron_job_exhausted",
-              nowUtcMs: now,
-              payload: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, lastError },
-            }).catch((alertErr: unknown) => {
-              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.emitAlert", alertErr, { jobKey: spec.jobKey });
-            });
+            await emitAdminSystemAlert(ctx.db, { alertId: `alert_cron_exhausted_${spec.jobKey}_${exAlertPeriod}`, scene: "cron_job_exhausted", nowUtcMs: now, payload: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, consecutiveFailures, lastError } }).catch((e: unknown) => { logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.emitAlert", e, { jobKey: spec.jobKey }); });
             try {
-              const exDedupKey = `cronExhaustedWebhook_${spec.jobKey}_${spec.periodKey}`;
+              const exDedupKey = `cronExhaustedWebhook_${spec.jobKey}_${exAlertPeriod}`;
               const whRes = await sendOperatorAlert({
-                db: ctx.db,
-                nowUtcMs: now,
-                dedupKey: exDedupKey,
-                outboxConfigKey: exDedupKey,
-                persistOutbox: true,
-                outboxExtra: { jobKey: spec.jobKey, periodKey: spec.periodKey },
-                payload: {
-                  kind: "cron_job_exhausted",
-                  severity: "critical",
-                  title: `无限天真 · 定时任务补跑耗尽告警（${spec.jobKey} / ${spec.periodKey}）`,
-                  message: `定时任务 ${spec.jobKey}（周期 ${spec.periodKey}）已连续失败 ${attempts} 次并停止自动补跑，最近错误：${lastError}`,
-                  ts: now,
-                },
-                meta: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts },
+                db: ctx.db, nowUtcMs: now, dedupKey: exDedupKey, outboxConfigKey: exDedupKey, persistOutbox: true, outboxExtra: { jobKey: spec.jobKey, periodKey: spec.periodKey },
+                payload: { kind: "cron_job_exhausted", severity: "critical", title: `无限天真 · 定时任务补跑耗尽告警（${spec.jobKey} / ${exAlertPeriod}）`, message: `定时任务 ${spec.jobKey}（周期 ${spec.periodKey}）已连续失败 ${consecutiveFailures} 次并停止自动补跑，最近错误：${lastError}`, ts: now },
+                meta: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, consecutiveFailures },
               });
               if (whRes.error) alertDeliveryErrors[`cronExhausted_${spec.jobKey}`] = whRes.error;
-            } catch (whErr: unknown) {
-              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendOperatorAlert", whErr, { jobKey: spec.jobKey });
-              alertDeliveryErrors[`cronExhausted_${spec.jobKey}`] = errMsgOf(whErr);
-            }
+            } catch (whErr: unknown) { logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendOperatorAlert", whErr, { jobKey: spec.jobKey }); alertDeliveryErrors[`cronExhausted_${spec.jobKey}`] = errMsgOf(whErr); }
             try {
               const alertPhone = await resolveAdminAlertPhone(ctx.db);
               if (alertPhone) {
-                await sendDedupAdminUrgentSms(ctx.db, {
-                  dedupId: `alert_cron_exhausted_sms_${spec.jobKey}_${spec.periodKey}`,
-                  scene: "cron_job_exhausted_sms",
-                  payload: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, lastError },
-                  phone: alertPhone,
-                  templateCode: "SMS_CRON_JOB_EXHAUSTED",
-                  smsParams: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts: String(attempts) },
-                  notifyPort: ctx.ports.notify,
-                  nowUtcMs: now,
-                });
+                await sendDedupAdminUrgentSms(ctx.db, { dedupId: `alert_cron_exhausted_sms_${spec.jobKey}_${exAlertPeriod}`, scene: "cron_job_exhausted_sms", payload: { jobKey: spec.jobKey, periodKey: spec.periodKey, attempts, consecutiveFailures, lastError }, phone: alertPhone, templateCode: "SMS_CRON_JOB_EXHAUSTED", smsParams: { jobKey: spec.jobKey, periodKey: exAlertPeriod, attempts: String(consecutiveFailures) }, notifyPort: ctx.ports.notify, nowUtcMs: now });
               }
-            } catch (smsErr: unknown) {
-              logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendSms", smsErr, { jobKey: spec.jobKey });
-            }
+            } catch (smsErr: unknown) { logSystemError("cron.fiveMinuteWatchdog", "scheduledCronCatchup.sendSms", smsErr, { jobKey: spec.jobKey }); }
             continue;
           }
 
@@ -821,8 +777,14 @@ export const routes = {
           }
 
           try {
-            await runTrackedCronJob(ctx, now, { jobKey: spec.jobKey, periodKey: spec.periodKey }, spec.run);
-            caughtUp.push(spec.jobKey);
+            const catchupRes = await runTrackedCronJob(ctx, now, {
+              jobKey: spec.jobKey,
+              periodKey: spec.periodKey,
+              ...(spec.partialFailureReason ? { partialFailureReason: spec.partialFailureReason } : {}),
+            }, spec.run);
+            const partialFail = spec.partialFailureReason?.(catchupRes);
+            if (partialFail) failed[spec.jobKey] = partialFail;
+            else caughtUp.push(spec.jobKey);
           } catch (err: unknown) {
             if (err instanceof AppError && err.code === ERROR_CODES.CAS_CONFLICT) {
               continue;
@@ -1117,21 +1079,15 @@ export const routes = {
       const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
       if (isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end)) {
         const dtLastOk = preWatchdogDtLastOk;
-        if (typeof dtLastOk === "number" && Number.isFinite(dtLastOk) && now - dtLastOk > DISPATCH_TICK_STALE_MS) {
-          const staleMin = Number(((now - dtLastOk) / MINUTE_MS).toFixed(1));
+        const effectiveLastOk = typeof dtLastOk === "number" && Number.isFinite(dtLastOk)
+          ? Math.max(dtLastOk, computeTodayDispatchWindowStartUtcMs(now, dispatchWindow.start))
+          : null;
+        if (effectiveLastOk !== null && now - effectiveLastOk > DISPATCH_TICK_STALE_MS) {
+          const staleMin = Number(((now - effectiveLastOk) / MINUTE_MS).toFixed(1));
           const bucket = Math.floor(now / (2 * 60 * MINUTE_MS));
           const whRes = await sendOperatorAlert({
-            db: ctx.db,
-            nowUtcMs: now,
-            dedupKey: `dispatch_tick_stale_${dtLastOk}_${bucket}`,
-            persistOutbox: true,
-            payload: {
-              kind: "dispatch_tick_stale",
-              severity: "critical",
-              title: "无限天真 · 云端整点派单任务停滞告警",
-              message: `派单窗口（${dispatchWindow.start}-${dispatchWindow.end} CST）内 cron.dispatchTick 已超过 ${staleMin} 分钟未成功执行，请立即检查云函数定时触发器`,
-              ts: now,
-            },
+            db: ctx.db, nowUtcMs: now, dedupKey: `dispatch_tick_stale_${dtLastOk}_${bucket}`, persistOutbox: true,
+            payload: { kind: "dispatch_tick_stale", severity: "critical", title: "无限天真 · 云端整点派单任务停滞告警", message: `派单窗口（${dispatchWindow.start}-${dispatchWindow.end} CST）内 cron.dispatchTick 已超过 ${staleMin} 分钟未成功执行，请立即检查云函数定时触发器`, ts: now },
             meta: { lastSucceededAt: dtLastOk, staleMin },
           });
           if (whRes.error) alertDeliveryErrors.dispatchTickStaleAlert = whRes.error;

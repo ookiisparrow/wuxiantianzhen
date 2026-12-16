@@ -415,6 +415,7 @@ async function dispatchPoolTickLocked(
         ));
       const theoreticalPool = allApprovedWeavers.filter((w) => {
         if (rejectedOrExpired.has(w._id)) return false;
+        if (isReadyStockOnly && !checkReadyStock(w._id, pkg, pkgOrderSet, singleItem, skuStockByWeaver).holdsReadyStock) return false;
         if (!isCapacityEligibleWeaver(w, now, pkg.buyerUserId)) return false;
         if ((w.creditScore ?? 100) < DEFAULT_DISPATCH_MIN_CREDIT_SCORE) return false;
         if (!isMp) {

@@ -17,6 +17,7 @@ import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { evaluateWeaverPackageEligibility, type WeaverIneligibilityReason } from "../kit/eligibility.ts";
 import { bagStickerId, dispatchOfferId, newPatternId, newProductId, newUserId, shipmentId, styleEnrollmentId, weaverStockId } from "../kit/ids.ts";
 import { cancelPackageShipmentAndStickerTx, cancelPendingDispatchOfferTx, closeOpenQcReviewsTx, escapeCsvCell, hasActiveAftersaleFreeze } from "../kit/orderLifecycle.ts";
+import { LOCK1_IN_FLIGHT_DOUYIN_STATUSES } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import {
   allowEmptyString, optionalBoundedInt, optionalNonNegativeInt, optionalString, optionalStringArray, requireArray, requireBoundedInt, requireEnum,
@@ -26,7 +27,6 @@ import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFiltere
 import { mustTransitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort } from "../ports/index.ts";
 
-const LOCK1_IN_FLIGHT_DOUYIN_STATUSES: readonly OrderPackageDoc["status"][] = ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship", "manual_hold"];
 const MAX_DOUDIAN_SHOP_ACTIVE_SLOTS = 500, MAX_STICKER_BATCH_SIZE = 1000, STICKER_CONCURRENCY = 16, BAG_REPLENISH_RAPID_DEDUP_MS = 30_000;
 const VALID_REGION_CODES = Object.keys(REGION_LABELS) as readonly RegionCode[];
 const BAG_REPLENISH_PREFIX = "bag_sticker_replenish:";

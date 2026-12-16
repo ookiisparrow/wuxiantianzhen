@@ -1156,8 +1156,9 @@ const CLICK_BY_ID = {
     STATE.authInlineError = "";
     STATE.endpointUrl = ep; storageSet(ENDPOINT_SESSION_KEY, ep);
     const activeMode = getActiveDbMode(), chkEl = $("chkAuthPersist30d");
-    const persistDevice = Boolean(chkEl ? chkEl.checked : (STATE.wsOnline && (activeMode !== "local" || STATE.pendingProdSwitchAfterLogin)));
-    const shouldWriteWsSession = Boolean(persistDevice && STATE.wsOnline);
+    const shouldSwitchWsProd = STATE.wsOnline && (STATE.pendingProdSwitchAfterLogin || activeMode === "prod");
+    const persistDevice = Boolean(chkEl ? chkEl.checked : shouldSwitchWsProd);
+    const shouldWriteWsSession = Boolean(persistDevice && shouldSwitchWsProd);
     let data;
     try {
       data = await callAdmin("admin.login", { passcode, deviceLabel: shouldWriteWsSession ? "workstation-host" : "admin-web", persistDevice, replaceExisting: shouldWriteWsSession }, { skipAuth: true });
@@ -1180,7 +1181,6 @@ const CLICK_BY_ID = {
       localStorageSet(DB_MODE_STORAGE_KEY, "local");
     }
     const modeLabel = (DB_MODE_META[activeMode] || DB_MODE_META.local).shortLabel;
-    const shouldSwitchWsProd = STATE.wsOnline && (STATE.pendingProdSwitchAfterLogin || activeMode === "prod");
     STATE.pendingProdSwitchAfterLogin = false;
     syncAdminUserFromToken(); closeDialog("authModal");
     if (shouldSwitchWsProd) {
@@ -1209,9 +1209,9 @@ const CLICK_BY_ID = {
         );
         return;
       } catch (swErr) {
-        STATE.envSwitching = false;
-        STATE.envSwitchStepText = "";
+        STATE.envSwitching = false; STATE.envSwitchStepText = "";
         addLog(`登录后同步切回助手失败：${errMsg(swErr)}`);
+        if (shouldWriteWsSession && data.deviceId && data.refreshToken) await syncCredentialsToWorkstation({ force: true, deviceId: data.deviceId, deviceRefreshToken: data.refreshToken });
         showToast(`网页已登录，但切回助手失败：${errMsg(swErr)}`, 5000);
       }
     }

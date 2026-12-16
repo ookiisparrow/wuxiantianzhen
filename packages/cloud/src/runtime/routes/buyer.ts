@@ -63,7 +63,7 @@ export const routes = {
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
     const res = await mall.createMpBuyerOrder(ctx.db, { buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId, ...(idempotencyKey ? { idempotencyKey } : {}), legalEntityId, mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now });
-    const prepayAgeMs = res.payment.prepayCreatedAt !== undefined ? now - res.payment.prepayCreatedAt : 0;
+    const prepayAgeMs = now - (res.payment.prepayCreatedAt ?? res.order.createdAt);
     if (res.reused && res.payment.prepayId && prepayAgeMs < 15 * MINUTE_MS) {
       const cachedPayParams = res.payment.prepayPayParams ?? { package: `prepay_id=${res.payment.prepayId}` };
       return { ...res, prepay: { prepayId: res.payment.prepayId, payParams: cachedPayParams } };
@@ -73,7 +73,7 @@ export const routes = {
       const cachedPay = await ctx.db.atomicUpdate<PaymentDoc>(
         COLLECTIONS.PAYMENTS,
         res.payment._id,
-        (c) => c.status === "init" && (!c.prepayId || (c.prepayCreatedAt !== undefined && now - c.prepayCreatedAt >= 15 * MINUTE_MS)),
+        (c) => c.status === "init" && (!c.prepayId || now - (c.prepayCreatedAt ?? res.order.createdAt) >= 15 * MINUTE_MS),
         (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }),
       );
       return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };

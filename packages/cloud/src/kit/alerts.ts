@@ -36,7 +36,7 @@ export async function ensureIdempotentAlertTicket(
         COLLECTIONS.TICKETS, p._id,
         (cur) => (cur.status === "open" || cur.status === "processing") && (cur.alertSeverity !== "critical" || (cur.status === "processing" && p.nowUtcMs - cur.updatedAt >= 4 * HOUR_MS)),
         (cur) => {
-          const next: AlertTicketDoc = { ...cur, status: processingCriticalStale ? "open" : cur.status, alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
+          const next: AlertTicketDoc = { ...cur, status: "open", alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
           delete next.pushedAt;
           delete next.lastAlertedAt;
           delete next.pushClaimedAt;

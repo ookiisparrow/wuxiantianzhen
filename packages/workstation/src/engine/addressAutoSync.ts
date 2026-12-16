@@ -1,4 +1,5 @@
 import type { WeaverAddressSyncAction, WeaverAddressSyncResult } from "@wxtz/shared";
+import { formatDoudianRiskError, isCloudAuthExpiredError } from "../rules/doudianRiskRules.ts";
 
 export interface AddressSyncTodoItem {
   userId: string;
@@ -18,11 +19,24 @@ export interface AddressSyncTodoItem {
 
 export interface AddressAutoSyncState {
   waitingForSms: Set<string>;
+  waitingSignatures?: Map<string, string>;
   lastRunAt: number;
 }
 
 export function createAddressAutoSyncState(): AddressAutoSyncState {
-  return { waitingForSms: new Set<string>(), lastRunAt: 0 };
+  return { waitingForSms: new Set<string>(), waitingSignatures: new Map<string, string>(), lastRunAt: 0 };
+}
+
+function addressTodoSignature(todo: AddressSyncTodoItem): string {
+  const a = todo.address;
+  return [
+    todo.doudianAddrSyncState ?? "pending_sync",
+    a?.contactPhone ?? "",
+    a?.province ?? "",
+    a?.city ?? "",
+    a?.district ?? "",
+    a?.detail ?? "",
+  ].join("|");
 }
 
 export async function autoSyncPendingWeaverAddresses(opts: {
@@ -35,18 +49,37 @@ export async function autoSyncPendingWeaverAddresses(opts: {
   onAlert: (title: string, detail: string, weaverId: string) => void;
 }): Promise<{ attempted: number; synced: number; failed: number; deleted: number }> {
   const waitingForSms = opts.state?.waitingForSms ?? new Set<string>();
+  const waitingSignatures = opts.state
+    ? (opts.state.waitingSignatures ?? (opts.state.waitingSignatures = new Map<string, string>()))
+    : new Map<string, string>();
   const snap = await opts.cloud.invoke<{
     addressTodos?: AddressSyncTodoItem[];
     addressDeletionTodos?: AddressSyncTodoItem[];
   }>("admin.getCopilotStateSnapshot", opts.shopId ? { doudianShopId: opts.shopId } : {});
   const todos = (snap?.addressTodos ?? []).filter((t) => t.doudianAddrSyncState !== "synced" && Boolean(t.address));
   const deletionTodos = snap?.addressDeletionTodos ?? [];
+
+  const activeTodoSigByUser = new Map(todos.map((t) => [t.userId, addressTodoSignature(t)]));
+  for (const uid of [...waitingForSms]) {
+    const activeSig = activeTodoSigByUser.get(uid);
+    const prevSig = waitingSignatures.get(uid);
+    if (!activeSig || (prevSig !== undefined && prevSig !== activeSig)) {
+      waitingForSms.delete(uid);
+      waitingSignatures.delete(uid);
+    }
+  }
+
   if (todos.length === 0 && deletionTodos.length === 0) return { attempted: 0, synced: 0, failed: 0, deleted: 0 };
 
   const maxBatch = opts.channelDriver === "doudian_openapi" ? 3 : 1;
+  const maxDeletionScan = Math.max(maxBatch * 5, 10);
   let attempted = 0, synced = 0, failed = 0, deleted = 0;
 
-  for (const todo of deletionTodos.slice(0, maxBatch)) {
+  let handledDeletions = 0;
+  let scannedDeletions = 0;
+  for (const todo of deletionTodos) {
+    if (handledDeletions >= maxBatch || scannedDeletions >= maxDeletionScan) break;
+    scannedDeletions++;
     attempted++;
     const res = await opts.prepare({
       kind: "verify_delete_3locks",
@@ -60,15 +93,19 @@ export async function autoSyncPendingWeaverAddresses(opts: {
         markAddressDeleted: true,
       });
       deleted++;
+      handledDeletions++;
     } else if (res.safeToDelete) {
       opts.onAlert("冷淘汰织女旧址待清理", `织女 ${todo.weaverNo ?? todo.userId} 已通过 3 重删址核验，请在抖店地址库删除旧址后标记清理完成`, todo.userId);
+      handledDeletions++;
     } else {
       opts.onAlert("冷淘汰织女旧址删址受阻", `织女 ${todo.weaverNo ?? todo.userId} 旧址未通过 3 重删址锁：${res.blockReason ?? "仍有在途或默认地址保护"}`, todo.userId);
       failed++;
     }
   }
 
-  for (const todo of todos.slice(0, maxBatch)) {
+  let handledTodos = 0;
+  for (const todo of todos) {
+    if (handledTodos >= maxBatch) break;
     if (waitingForSms.has(todo.userId)) continue;
     const isDirty = (todo.doudianAddrSyncState ?? "pending_sync") === "dirty_addr_changed";
     if (isDirty) {
@@ -101,7 +138,9 @@ export async function autoSyncPendingWeaverAddresses(opts: {
     if (res.syncedDirectly) {
       await opts.cloud.invoke("admin.syncWeaverDoudianAddress", { userId: todo.userId, state: "synced" });
       waitingForSms.delete(todo.userId);
+      waitingSignatures.delete(todo.userId);
       synced++;
+      handledTodos++;
       continue;
     }
     if (!res.readyForSmsInput) {
@@ -110,6 +149,7 @@ export async function autoSyncPendingWeaverAddresses(opts: {
       continue;
     }
     waitingForSms.add(todo.userId);
+    waitingSignatures.set(todo.userId, addressTodoSignature(todo));
     opts.onAlert("织女地址预填已就绪", `织女 ${todo.weaverNo ?? todo.userId} 的抖店新址已自动预填，请在浏览器完成短信验证保存后到总控台点确认`, todo.userId);
     break;
   }
@@ -130,7 +170,9 @@ export async function maybeAutoSyncPendingWeaverAddresses(opts: {
   try {
     return await autoSyncPendingWeaverAddresses(opts);
   } catch (err) {
-    opts.onAlert("织女地址自动同步异常", err instanceof Error ? err.message : String(err), "address-sync");
+    const msg = err instanceof Error ? err.message : String(err);
+    if (formatDoudianRiskError(msg) || isCloudAuthExpiredError(msg)) throw err;
+    opts.onAlert("织女地址自动同步异常", msg, "address-sync");
     return { attempted: 0, synced: 0, failed: 1, deleted: 0 };
   }
 }

@@ -6,14 +6,14 @@ import {
 } from "@wxtz/shared";
 import {
   CircuitBreaker, bagStickerId, listPendingReviewsForReviewer, mapCarrierToWeChatExpressCompany,
-  paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, sealAndSubmitShipment, shipmentId,
+  paymentId, recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin, sealAndSubmitShipment, shipmentId,
   signContractAndApproveWeaver, submitFinishedWork, submitReviewerDecision, sweepExpiredUnpaidOrders,
   sweepOverdueMpPickups, sweepOverdueSelfShipAutoConfirm, sweepPendingWeChatShippingUploads, sweepPhotoReviewSla,
   upsertReviewerAccount, weaverReportCourierNoShow,
 } from "../index.ts";
 import { createHarness, mkOrder, mkPkg, mkWeaver, putMany, seedBuyerWithAddr, seedCatalog, T0 } from "./_helpers.ts";
 
-test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx non-trip circuit, and circuit-open transient unknown", async () => {
+test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx non-trip circuit, and circuit-open refund retryability", async () => {
   // M3-01 carrier aliases
   assert.equal(mapCarrierToWeChatExpressCompany("kuayuesuyun"), "KYE");
   assert.equal(mapCarrierToWeChatExpressCompany("cainiaosudi"), "DNWL");
@@ -27,9 +27,25 @@ test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx
   }
   assert.equal(cb.getState().state, "closed", "4xx details.httpStatus must never trip circuit breaker");
 
-  // M3-02: circuit open must classify as retryable transient "unknown" (not terminal "failed")
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "unknown");
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "half open", { state: "half_open", probeInFlight: true })), "unknown");
+  // M3-02 + F23: local circuit open is definitively not-sent ("failed"), while refund execution keeps RefundDoc in "refunding" for retry
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "half open", { state: "half_open", probeInFlight: true })), "failed");
+
+  const hCb = createHarness();
+  await seedCatalog(hCb.db, { now: T0 });
+  const { buyerId: cbBuyerId } = await seedBuyerWithAddr(hCb, "oid_b_cb_ref", "13900040199");
+  const ordCb = mkOrder("ord_cb_ref", { buyerUserId: cbBuyerId, status: "paid", totalPaidFen: 5800 as any });
+  const pkgCb = mkPkg("pkg_cb_ref", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: cbBuyerId, orderIds: [ordCb._id], status: "making", assignedWeaverId: "usr_w_cb" });
+  const refCb: RefundDoc = { _id: "ref_cb_open", orderId: ordCb._id, packageId: pkgCb._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "熔断重试测试", version: 1, createdAt: T0 };
+  await putMany(hCb.db, [[COLLECTIONS.ORDERS, ordCb], [COLLECTIONS.ORDER_PACKAGES, pkgCb], [COLLECTIONS.REFUNDS, refCb]]);
+  await assert.rejects(
+    () => resolvePendingRefundByAdmin(hCb.db, {
+      refundId: refCb._id, adminUserId: "usr_admin", approve: true, nowUtcMs: T0 + 500,
+      paymentPort: { initiateRefund: async () => { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "熔断器打开", { state: "open" }); } } as any,
+    }),
+    /熔断器打开/,
+  );
+  assert.equal((await hCb.db.get<RefundDoc>(COLLECTIONS.REFUNDS, refCb._id))?.status, "refunding", "circuit-open during refund must keep RefundDoc in refunding for automatic retry");
 
   // M3-01: carrierCode="auto" infers carrier from trackingNo prefix on WeChat shipping upload
   const h = createHarness();
@@ -84,10 +100,12 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   const ref2: RefundDoc = { _id: "ref_w4_m502_2", orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.SHIPMENTS, ship2], [COLLECTIONS.REFUNDS, ref2]]);
 
-  const resolved = await resolveInTransitReturn(h.db, { packageId: pkg2._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", nowUtcMs: T0 + 400 });
+  const resolved = await resolveInTransitReturn(h.db, { packageId: pkg2._id, outcome: "return_to_weaver_stock", adminUserId: "usr_admin", paymentPort: h.ports.payment, nowUtcMs: T0 + 400 });
   assert.equal(resolved.packageStatus, "cancelled_made");
   const ref2After = await h.db.get<RefundDoc>(COLLECTIONS.REFUNDS, ref2._id);
-  assert.equal(ref2After?.status, "succeeded", "existing open MP refund must transition cleanly without deadlock");
+  assert.equal(ref2After?.status, "succeeded", "existing open MP refund must execute WxPay refund and transition cleanly");
+  assert.equal(h.ports.logs.refunds.length, 1, "MP resolveInTransitReturn must invoke WxPay initiateRefund");
+  assert.ok(ref2After?.wxRefundId, "MP resolveInTransitReturn must persist wxRefundId");
 });
 
 test("Wave 4 [M3-03 & M3-04]: self-ship subscribes tracking & 10d fallback confirms; unpaid sweep queries WxPay first; cancelPickup timeout avoids immediate manual_hold", async () => {

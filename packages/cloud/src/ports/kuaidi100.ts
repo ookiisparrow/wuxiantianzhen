@@ -115,8 +115,15 @@ export function parseKuaidi100FormBody(rawBody: string): { paramRaw: string; sig
 }
 export const formatKuaidi100Ack = (ok: boolean, message?: string, returnCode?: string): Kuaidi100AckResponse =>
   ({ result: ok, returnCode: returnCode ?? (ok ? "200" : "500"), message: message ?? (ok ? "成功" : "失败") });
+const POLL_WEBHOOK_STATUSES = new Set(["polling", "shutdown", "abort", "updateall"]);
+const POLL_LAST_RESULT_STATE_MAP: Readonly<Record<string, string>> = {
+  "0": "in_transit", "1": "picked_up", "2": "transit_alert", "3": "signed",
+  "4": "transit_alert", "5": "in_transit", "6": "transit_alert", "7": "in_transit",
+  "8": "in_transit", "14": "transit_alert",
+};
 export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): NormalizedKuaidi100Webhook {
   const dataObj = isPlainRecord(raw.data) ? raw.data : undefined;
+  const lastResultObj = isPlainRecord(raw.lastResult) ? raw.lastResult : undefined;
   let state = pickNonEmptyString(raw.state), rawStatusCode: string | undefined;
   if (state) {
     if (!CANONICAL_WEBHOOK_STATES.has(state)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `不支持的快递100回调状态 state: ${state}`, { state });
@@ -124,7 +131,16 @@ export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): 
     const sv = dataObj?.status ?? raw.status;
     if (typeof sv === "number" && Number.isInteger(sv)) rawStatusCode = String(sv);
     else if (typeof sv === "string" && sv.trim()) rawStatusCode = sv.trim();
-    if (rawStatusCode !== undefined) {
+    const pollStatusLower = rawStatusCode?.toLowerCase() ?? "";
+    if (lastResultObj && (!rawStatusCode || POLL_WEBHOOK_STATUSES.has(pollStatusLower))) {
+      const lrState = pickNonEmptyString(lastResultObj.state);
+      const isChecked = pickNonEmptyString(lastResultObj.ischeck) === "1";
+      state = isChecked || lrState === "3"
+        ? "signed"
+        : (lrState ? POLL_LAST_RESULT_STATE_MAP[lrState] : undefined)
+          ?? (pollStatusLower === "abort" ? "transit_alert" : "in_progress");
+      rawStatusCode = lrState ? `poll:${pollStatusLower || "push"}:${lrState}` : `poll:${pollStatusLower || "push"}`;
+    } else if (rawStatusCode !== undefined) {
       state = SPECIAL_STATUS_TO_STATE[rawStatusCode] ?? (IN_PROGRESS_STATUS_CODES.has(rawStatusCode) ? "in_progress" : undefined);
       if (!state) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `不支持的快递100回调状态码: ${rawStatusCode}`, { rawStatusCode });
     }
@@ -148,8 +164,8 @@ export function normalizeKuaidi100WebhookPayload(raw: Record<string, unknown>): 
   return {
     packageId, ...(thirdOrderId ? { thirdOrderId } : {}), taskId: pickNonEmptyString(dataObj?.taskId, raw.taskId),
     orderId: pickNonEmptyString(dataObj?.orderId, raw.orderId), state,
-    trackingNo: pickNonEmptyString(raw.trackingNo, dataObj?.kuaidinum, raw.kuaidinum, dataObj?.nu, raw.nu),
-    carrierCode: pickNonEmptyString(raw.carrierCode, dataObj?.kuaidicom, raw.kuaidicom, dataObj?.com, raw.com),
+    trackingNo: pickNonEmptyString(raw.trackingNo, lastResultObj?.nu, dataObj?.kuaidinum, raw.kuaidinum, dataObj?.nu, raw.nu),
+    carrierCode: pickNonEmptyString(raw.carrierCode, lastResultObj?.com, dataObj?.kuaidicom, raw.kuaidicom, dataObj?.com, raw.com),
     ...(courierName ? { courierName } : {}),
     ...(courierPhone ? { courierPhone } : {}),
     ...(pickupCode ? { pickupCode } : {}),
@@ -231,8 +247,8 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
       const env = (await fetchJsonChecked(fetchImpl, "https://poll.kuaidi100.com/poll", {
         method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: body.toString(),
       }, { provider: "kuaidi100", label: "poll_subscribe", errorPrefix: "快递100轨迹订阅", detailKey: "method", timeoutMs, idempotent: true })) as Kuaidi100ApiEnvelope;
-      const rc = String(env.returnCode ?? "200");
-      return { subscribed: env.result === true || rc === "200" || rc === "501" };
+      const rc = env.returnCode !== undefined ? String(env.returnCode).trim() : "";
+      return { subscribed: env.result === true || rc === "501" };
     },
   };
 }

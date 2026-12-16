@@ -381,7 +381,9 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     let total = 0;
     for (const f of files) {
       let ok = true;
-      let quarantineNow = false;
+      let threwError = false;
+      let anyQuarantinableFailure = false;
+      let anyNonQuarantinableFailure = false;
       const chunkFailures: string[] = [];
       if (!opts.cloud) {
         ok = false;
@@ -394,16 +396,22 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
             const res = await opts.cloud.invoke(action, { [payloadKey]: chunk, ...(extraPayload ?? {}) });
             total += chunk.length;
             const resErr = checkRes?.(res);
-            if (resErr) { ok = false; chunkFailures.push(resErr); if (shouldQuarantine?.(res)) quarantineNow = true; }
+            if (resErr) {
+              ok = false;
+              chunkFailures.push(resErr);
+              if (shouldQuarantine?.(res)) anyQuarantinableFailure = true;
+              else anyNonQuarantinableFailure = true;
+            }
           }
         } catch (err) {
           ok = false;
+          threwError = true;
           errors.push(`${f.fileName}: ${failLabel} (${errMsg(err)})`);
         }
       }
       if (chunkFailures.length > 0) {
         const reason = `${failLabel} (${chunkFailures.join("；")})`;
-        if (quarantineNow) recordQuarantine(f.filePath, f.fileName, f.sha256, reason);
+        if (anyQuarantinableFailure && !anyNonQuarantinableFailure && !threwError) recordQuarantine(f.filePath, f.fileName, f.sha256, reason);
         else errors.push(`${f.fileName}: ${reason}`);
       }
       if (ok) markCommitted(f);
@@ -444,17 +452,20 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       if (conflicts.length > 0) reasons.push(`并发冲突运单 ${conflicts.length} 笔（${conflicts.slice(0, 5).join(", ")}）`);
       if (negs.length > 0) reasons.push(`净运费为负运单 ${negs.length} 笔（${negs.slice(0, 5).join(", ")}）`);
       if (skippedRev > 0) reasons.push(`待配对冲销行 ${skippedRev} 笔`);
-      if (notFound.length > 0 && deferredUnpairedOrders.length > 0) reasons.push(`未命中运单 ${notFound.length} 笔（本批次有待配对订单表暂缓）`);
-      return reasons.length > 0 ? `${reasons.join("；")}，${negs.length > 0 && conflicts.length === 0 && skippedRev === 0 ? "已移入 quarantine/ 隔离" : "保留原文件待重试"}` : undefined;
+      const hasDeferredNotFound = notFound.length > 0 && deferredUnpairedOrders.length > 0;
+      if (hasDeferredNotFound) reasons.push(`未命中运单 ${notFound.length} 笔（本批次有待配对订单表暂缓）`);
+      return reasons.length > 0 ? `${reasons.join("；")}，${negs.length > 0 && conflicts.length === 0 && skippedRev === 0 && !hasDeferredNotFound ? "已移入 quarantine/ 隔离" : "保留原文件待重试"}` : undefined;
     },
     { tolerateNegativeNet: true },
     (res) => {
       if (!res || typeof res !== "object") return false;
-      const r = res as { casConflictTrackingNos?: unknown; skippedReversalCount?: unknown; negativeNetTrackingNos?: unknown };
+      const r = res as { casConflictTrackingNos?: unknown; skippedReversalCount?: unknown; negativeNetTrackingNos?: unknown; notFoundTrackingNos?: unknown };
       const conflicts = Array.isArray(r.casConflictTrackingNos) ? r.casConflictTrackingNos.filter(Boolean) : [];
       const negs = Array.isArray(r.negativeNetTrackingNos) ? r.negativeNetTrackingNos.filter(Boolean) : [];
+      const notFound = Array.isArray(r.notFoundTrackingNos) ? r.notFoundTrackingNos.filter(Boolean) : [];
       const skippedRev = typeof r.skippedReversalCount === "number" ? r.skippedReversalCount : 0;
-      return negs.length > 0 && conflicts.length === 0 && skippedRev === 0;
+      const hasDeferredNotFound = notFound.length > 0 && deferredUnpairedOrders.length > 0;
+      return negs.length > 0 && conflicts.length === 0 && skippedRev === 0 && !hasDeferredNotFound;
     },
   );
 

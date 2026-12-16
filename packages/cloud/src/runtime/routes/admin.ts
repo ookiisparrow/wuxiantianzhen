@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
+  AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, classifyDoudianPreDispatchAction, normalizeDoudianShopId, resolveEnvStageFromEnv, type AddressDoc, type DoudianAddrSyncState, type ExternalOrderIndexDoc, type OrderPackageDoc, type PhotoReviewDoc,
   type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type RegionCode, type ReviewerAccountDoc, type SettlementBatchDoc, type ShipmentDoc,
   type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type TicketDoc, type UserDoc, type YarnCatalogDoc
 } from "@wxtz/shared";
@@ -796,7 +796,7 @@ export const routes = {
   "admin.recordCourierClaimRecovery": auditedCall("recordCourierClaimRecovery", ({ ctx, now }, p, adm) => mall.recordCourierClaimRecovery(ctx.db, { refundId: reqStr(p, "refundId"), adminUserId: adm.sub, claimedFen: optionalPositiveInt(p.claimedFen, "claimedFen"), claimRefNo: optStr(p, "claimRefNo", 80), writeOff: optionalBoolean(p.writeOff, "writeOff"), nowUtcMs: now }), (r) => `快递丢件理赔结案 ${r._id} -> ${r.courierClaimStatus} (${r.courierClaimedFen ?? 0} 分)`, (r) => r._id),
   "admin.releaseAftersaleHold": auditedCall("releaseAftersaleHold", ({ ctx, now }, p, adm) => mall.releaseAftersaleHold(ctx.db, { packageId: reqStr(p, "packageId"), adminUserId: adm.sub, reason: optStr(p, "reason", 300), resetScheduledWaybill: optionalBoolean(p.resetScheduledWaybill, "resetScheduledWaybill"), logisticsPort: ctx.ports.logistics, nowUtcMs: now }), (r) => `解除包裹 ${r._id} 售后冻结，恢复正常履约`, (r) => r._id),
   "admin.confirmDouyinPickupCancelled": auditedCall("confirmDouyinPickupCancelled", ({ ctx, now }, p, adm) => mall.confirmDouyinPickupCancelled(ctx.db, { packageId: reqStr(p, "packageId"), outcome: requireEnum(p.outcome, "outcome", ["cancelled", "already_picked_up", "cancel_failed"] as const), adminUserId: adm.sub, reason: optStr(p, "reason", 300), nowUtcMs: now }), (r, p) => `抖店已打单退货撤件结果 (${r.package._id}) -> ${p.outcome}`, (r) => r.package._id),
-  "admin.resolveInTransitReturn": auditedCall("resolveInTransitReturn", ({ ctx, now }, p, adm) => mall.resolveInTransitReturn(ctx.db, { packageId: reqStr(p, "packageId"), outcome: requireEnum(p.outcome, "outcome", ["return_to_weaver_stock", "return_to_station", "failed_to_signed_return"] as const), adminUserId: adm.sub, interceptFeeFen: optionalInt(p.interceptFeeFen, "interceptFeeFen"), returnTrackingNo: optStr(p, "returnTrackingNo", 64), advanceRatioBp: optionalInt(p.advanceRatioBp, "advanceRatioBp"), advanceFen: optionalPositiveInt(p.advanceFen, "advanceFen"), reason: optStr(p, "reason", 300), nowUtcMs: now }), (r, p) => `在途退货拦截收口 (${r.packageId}) -> ${p.outcome}`, (r) => r.packageId),
+  "admin.resolveInTransitReturn": auditedCall("resolveInTransitReturn", ({ ctx, now }, p, adm) => mall.resolveInTransitReturn(ctx.db, { packageId: reqStr(p, "packageId"), outcome: requireEnum(p.outcome, "outcome", ["return_to_weaver_stock", "return_to_station", "failed_to_signed_return"] as const), adminUserId: adm.sub, interceptFeeFen: optionalInt(p.interceptFeeFen, "interceptFeeFen"), returnTrackingNo: optStr(p, "returnTrackingNo", 64), advanceRatioBp: optionalInt(p.advanceRatioBp, "advanceRatioBp"), advanceFen: optionalPositiveInt(p.advanceFen, "advanceFen"), reason: optStr(p, "reason", 300), paymentPort: ctx.ports.payment, nowUtcMs: now }), (r, p) => `在途退货拦截收口 (${r.packageId}) -> ${p.outcome}`, (r) => r.packageId),
   "admin.confirmPendingAftersaleRefund": auditedAdmin("confirmPendingAftersaleRefund", async ({ ctx, now }, p) => {
     const packageId = reqStr(p, "packageId"), pkg = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
@@ -860,7 +860,7 @@ export const routes = {
               aftersaleOrderIds: undefined,
               pendingAftersaleOrderIds: undefined,
               aftersaleNote: undefined,
-              ...(cur.status === "manual_hold" && !cur.assignedWeaverId && !cur.pendingRiskHoldReason ? { status: "confirming" as const } : {}),
+              ...(cur.status === "manual_hold" && !cur.assignedWeaverId && !cur.pendingRiskHoldReason && classifyDoudianPreDispatchAction({ buyerNote: cur.buyerNote, doudianRiskTags: cur.doudianRiskTags }) !== "hold_for_review" ? { status: "confirming" as const } : {}),
               version: cur.version + 1,
               updatedAt: now,
             }),

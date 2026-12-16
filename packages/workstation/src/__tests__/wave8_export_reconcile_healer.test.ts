@@ -144,7 +144,7 @@ test("Wave 8 [M8-03]: external notFound does not freeze reconcile watermarks, an
   });
 });
 
-test("Wave 8 [M7-07]: ariaHealer reports disabled boundary explicitly and dispatchWriter retries once on L1 recovery", async () => {
+test("Wave 8 [M7-07]: ariaHealer reports disabled boundary explicitly and dispatchWriter stays fail-closed on Gate 1 miss", async () => {
   assert.equal(isAriaHealerConfigured(""), false);
   const healRes = await attemptAriaSelectorHeal({
     healerUrl: "", section: "onlinePost", fieldKey: "searchInput", failedSelector: "#x", ariaSnapshot: "",
@@ -158,20 +158,15 @@ test("Wave 8 [M7-07]: ariaHealer reports disabled boundary explicitly and dispat
   const transport = makeTransport({
     async executeOnlinePostGroup({ input }) {
       execAttempts++;
-      if (execAttempts === 1) {
-        // Transient Gate 1 miss (0 orders selected) -> decideDispatchRecovery returns retry_after_l0_action
-        const emptySnap = makeGoodSnap([], input.weaverNo, "韵达快递");
-        return { ok: false, firstSnapshot: emptySnap, secondSnapshot: emptySnap, submitted: false, capturedTrackingNos: [], error: "列表尚未渲染" };
-      }
-      return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD_L1_RETRY_OK"], "韵达快递");
+      const emptySnap = makeGoodSnap([], input.weaverNo, "韵达快递");
+      return { ok: false, firstSnapshot: emptySnap, secondSnapshot: emptySnap, submitted: false, capturedTrackingNos: [], error: "列表尚未渲染" };
     },
   });
   const res = await withTestBrowserLock((lockToken) => runDispatchWaveWriter({
     groups: [group], liveRefundedOrderIds: [], primaryCarrier: "yunda", fallbackCarrier: "zhongtong", maxFreightFen: 600,
     transport, locators: { writers: { onlinePost: {} } } as any, lockToken,
-    proposeL1Recovery: () => ({ action: "close_benign_popup", buttonText: "知道了", confidence: 0.99, reason: "关闭遮挡弹窗" }),
   }, { mode: "full_auto" }));
-  assert.equal(execAttempts, 2, "dispatchWriter must retry once when decideDispatchRecovery routes to retry_after_l0_action");
-  assert.equal(res.dispatchedWeavers, 1);
-  assert.equal(res.capturedWaybills, 1);
+  assert.equal(execAttempts, 1, "dispatchWriter must stay single-attempt fail-closed without unwired bypass retry");
+  assert.equal(res.dispatchedWeavers, 0);
+  assert.equal(res.blockedExceptions, 1);
 });

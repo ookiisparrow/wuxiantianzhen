@@ -1,4 +1,4 @@
-import { AppError, COLLECTIONS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, CST_OFFSET_MS, DAY_MS, DEFAULT_DISPATCH_WINDOW_END_CST, DEFAULT_DISPATCH_WINDOW_START_CST, ERROR_CODES, HHMM_CST_RE, MINUTE_MS, REGION_LABELS, isAllowedExternalEndpointUrl, isWithinDispatchWindowInclusiveCst, maskAlertWebhookUrl, parseCstHmToMinutes, resolveEnvStageFromEnv, type ChannelDriverKind, type RegionCode, type SystemConfigDoc } from "@wxtz/shared";
 import type { DbAdapter } from "./db.ts";
 
 export type DoudianShipPolicy = "dual" | "single" | "manual";
@@ -53,6 +53,10 @@ const parseHHMMToMinutes = (val: string) => parseCstHmToMinutes(val) ?? 0;
 const isPlainRecord = (val: unknown): val is Record<string, unknown> => Boolean(val) && typeof val === "object" && !Array.isArray(val);
 export function isWithinDispatchWindowCst(nowUtcMs: number, startHHMM: string, endHHMM: string): boolean {
   return isWithinDispatchWindowInclusiveCst(nowUtcMs, startHHMM, endHHMM);
+}
+export function computeTodayDispatchWindowStartUtcMs(nowUtcMs: number, startHHMM: string): number {
+  const cstDayStartUtc = Math.floor((nowUtcMs + CST_OFFSET_MS) / DAY_MS) * DAY_MS - CST_OFFSET_MS;
+  return cstDayStartUtc + parseHHMMToMinutes(startHHMM) * MINUTE_MS;
 }
 export const resolveDispatchWindow = (cfg: Partial<KnownSystemConfigMap["dispatch"]>) =>
   typeof cfg.dispatchStart === "string" && cfg.dispatchStart && typeof cfg.dispatchEnd === "string" && cfg.dispatchEnd

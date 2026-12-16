@@ -21,6 +21,12 @@ export const READ_PATH_RATE_LIMIT_RE = /(?:rate_limit|http_429|biz_code_400013|\
 
 export const DOUDIAN_AUTH_ERR_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|\bhttp[_ ]?401\b|登录已失效|登录失效|登录已过期|重新扫码登录/i;
 
+export const CLOUD_AUTH_EXPIRED_ERR_RE = /CLOUD_AUTH_EXPIRED/i;
+
+export function isCloudAuthExpiredError(raw?: string): boolean {
+  return CLOUD_AUTH_EXPIRED_ERR_RE.test(String(raw ?? ""));
+}
+
 export function formatDoudianRiskError(raw?: string): string | null {
   const text = String(raw ?? "").trim();
   if (!text) return null;

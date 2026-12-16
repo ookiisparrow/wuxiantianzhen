@@ -1,7 +1,74 @@
-import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type ShipmentDoc } from "@wxtz/shared";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, ZERO_FEN, addFen, type ExternalOrderIndexDoc, type Fen, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PaymentDoc, type RefundDoc, type ShipmentDoc } from "@wxtz/shared";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
 import { externalOrderIndexId, paymentId, shipmentId } from "../../kit/ids.ts";
+import { detachOrderFromItems, sumItemsMin } from "../../kit/orderLifecycle.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
+
+export function isLocalCircuitOpenError(err: unknown): boolean {
+  if (!(err instanceof AppError)) return false;
+  const d = err.details && typeof err.details === "object" && !Array.isArray(err.details)
+    ? (err.details as Record<string, unknown>)
+    : undefined;
+  return Boolean(d && (d.state === "open" || d.state === "half_open" || d.probeInFlight === true));
+}
+
+export interface PartialReturnPartition {
+  isSplit: boolean;
+  returnedOrderIds: string[];
+  survivingOrderIds: string[];
+  returnedExternalIds: string[];
+  survivingExternalIds: string[];
+  returnedItems: PackageItemSnapshot[];
+  survivingItems: PackageItemSnapshot[];
+  returnedMin: number;
+  survivingMin: number;
+  returnedPaidTotalFen: Fen;
+}
+
+export function partitionPackageForPartialReturn(
+  pkg: OrderPackageDoc,
+  refundedOrderIds: readonly string[],
+  orderMap: ReadonlyMap<string, OrderDoc>,
+): PartialReturnPartition {
+  const retOrderSet = new Set(refundedOrderIds);
+  const returnedOrderIds = pkg.orderIds.filter((oid) => retOrderSet.has(oid));
+  const survivingOrderIds = pkg.orderIds.filter((oid) => !retOrderSet.has(oid));
+  const returnedPaidTotalFen = returnedOrderIds.reduce<Fen>((s, oid) => addFen(s, orderMap.get(oid)?.totalPaidFen ?? ZERO_FEN), ZERO_FEN);
+  if (returnedOrderIds.length === 0 || survivingOrderIds.length === 0) {
+    return {
+      isSplit: false, returnedOrderIds: [...pkg.orderIds], survivingOrderIds: [],
+      returnedExternalIds: [...pkg.externalOrderIds], survivingExternalIds: [],
+      returnedItems: [...pkg.itemsSnapshot], survivingItems: [],
+      returnedMin: pkg.totalMin, survivingMin: 0, returnedPaidTotalFen,
+    };
+  }
+  let curItems = [...pkg.itemsSnapshot];
+  const returnedItems: PackageItemSnapshot[] = [];
+  const retExtSet = new Set<string>();
+  for (const oid of returnedOrderIds) {
+    const ord = orderMap.get(oid);
+    if (ord?.externalOrderId?.trim()) retExtSet.add(ord.externalOrderId.trim());
+    if (!ord) continue;
+    const det = detachOrderFromItems(curItems, ord.skuCode, ord.qty);
+    curItems = det.nextItems;
+    returnedItems.push(...det.detachedItems);
+  }
+  const survivingItems = curItems;
+  const returnedExternalIds = pkg.externalOrderIds.filter((ext) => retExtSet.has(ext.trim()));
+  const survivingExternalIds = pkg.externalOrderIds.filter((ext) => !retExtSet.has(ext.trim()));
+  const canSplit = returnedItems.length > 0 && survivingItems.length > 0;
+  return canSplit
+    ? {
+        isSplit: true, returnedOrderIds, survivingOrderIds, returnedExternalIds, survivingExternalIds,
+        returnedItems, survivingItems, returnedMin: sumItemsMin(returnedItems), survivingMin: sumItemsMin(survivingItems), returnedPaidTotalFen,
+      }
+    : {
+        isSplit: false, returnedOrderIds, survivingOrderIds: [],
+        returnedExternalIds: [...pkg.externalOrderIds], survivingExternalIds: [],
+        returnedItems: [...pkg.itemsSnapshot], survivingItems: [],
+        returnedMin: pkg.totalMin, survivingMin: 0, returnedPaidTotalFen,
+      };
+}
 
 export async function cancelScheduledMpPickupForRefund(
   db: DbAdapter,
@@ -37,6 +104,7 @@ export async function cancelScheduledMpPickupForRefund(
       kuaidi100TaskId: undefined, kuaidi100OrderId: undefined, pickupCode: undefined,
       trackingNo: undefined, carrierCode: undefined, courierName: undefined, courierPhone: undefined, stationPhone: undefined,
       pickupScheduledAt: undefined, expectedPickupText: "买家申请退款，已自动取消上门取件",
+      pickupRetryCount: (cur.pickupRetryCount ?? 0) + 1,
       ...(cur.trackingNo ? { voidedTrackingNos: [...new Set([...(cur.voidedTrackingNos ?? []), cur.trackingNo])] } : {}),
       version: cur.version + 1,
       updatedAt: now,
