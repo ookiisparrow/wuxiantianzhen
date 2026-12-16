@@ -7,7 +7,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`63aa2fb`（已核对 `63aa2fb` 对应的业务代码与 `DispatchReship.tla` 模型，含 Wave 8 并发翻页抖动防误判、导出任务恢复容忍与售后列强制、对账水位不因外部未命中冻结与孤立负净运费账单隔离、结算全量排空、stateWatch 盲区与 4h critical 重开、ariaHealer 显式关闭态及 dispatchWriter 提交前 L1 重试（不改变提交/WAL/撤件/换发状态转移）；TLC 3/3 不变量与 5/5 突变体全绿；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`3e1323d`（已核对 `3e1323d` 对应的业务代码与 `DispatchReship.tla` 模型，含 Wave 9 5 分钟派单定时触发器与连续失败独立计数、180s 派单锁与现货尊重休息日/不降级、退单转成品库 `pendingStockQcAt` 审照入库闭环、队首到 `ready_to_ship` 才解锁下一单、丢件织女记账原子解耦、未计提禁入结款批、空哈希降级复核、买家预付单续签及稀疏唯一索引默认开启（均不改变发件/WAL/撤件/换发核心状态转移）；TLC 3/3 不变量与 5/5 突变体全绿；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
 
