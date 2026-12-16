@@ -123,6 +123,10 @@ test("R4-M4 & M8-11: processRpcBookingResult verifyRes non-overwrite, OpenAPI st
     async queryAftersalesByOrderIds() { return makeCapture("/aftersale", [{ url: "/after_sale/pc/list?page=1", status: 200, body: { code: 0, data: { items: [], total: 0 } } }]); },
     async cancelOnlinePostPickup() { return { outcome: "cancelled", detail: "已取消原单" }; },
     async executeOnlinePostGroup({ input }) {
+      if (input.dryRunReset) {
+        const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+        return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+      }
       const snap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递", { estimatedFreightFen: 950, perPackageFreightFen: [950] });
       return { ok: false, firstSnapshot: snap, secondSnapshot: snap, submitted: false, capturedTrackingNos: [], error: "运费超限" };
     },

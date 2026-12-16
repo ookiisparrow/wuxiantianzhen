@@ -16,6 +16,7 @@ import {
 import {
   makeCaptureByRoute,
   makeDispatchGroup,
+  makeGoodSnap,
   makeMockCloud,
   makeOrderJson,
   makeSubmitRes,
@@ -353,6 +354,10 @@ void test("executeAutoReshipTasks: recordCancelOnly surfaces cloud error, isolat
         return { outcome: "cancelled", detail: "已取消原运单" };
       },
       async executeOnlinePostGroup({ input }) {
+        if (input.dryRunReset) {
+          const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+          return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+        }
         return {
           ok: false,
           firstSnapshot: makeSubmitRes(input.targetOrderIds, input.weaverNo, []).firstSnapshot,
@@ -409,6 +414,10 @@ void test("executeAutoReshipTasks: recordCancelOnly surfaces cloud error, isolat
         return { outcome: "cancelled", detail: "已取消" };
       },
       async executeOnlinePostGroup({ input, beforeSubmitClick }) {
+        if (input.dryRunReset) {
+          const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+          return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+        }
         await beforeSubmitClick?.();
         rebookSeq++;
         return makeSubmitRes(input.targetOrderIds, input.weaverNo, [`ZT_NEW_${rebookSeq}`], "中通快递");

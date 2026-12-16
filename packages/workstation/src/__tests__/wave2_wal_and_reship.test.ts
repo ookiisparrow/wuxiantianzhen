@@ -5,6 +5,7 @@ import test from "node:test";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { upsertDispatchCheckpoint } from "../stateStore.ts";
 import {
+  makeGoodSnap,
   makeMockCloud,
   makeTransport,
   withEngine,
@@ -108,6 +109,10 @@ test("Wave 2 [M4-03b]: executeAutoReshipTasks passes expectedTrackingNo when fal
         },
         async cancelOnlinePostPickup() {
           return { ok: true, outcome: "cancelled", detail: "已取消原单" };
+        },
+        async executeOnlinePostGroup({ input }) {
+          const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+          return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
         },
       }),
       initialConfig: { cloudAdminToken: "tok_ok", autopilotEnabled: false },

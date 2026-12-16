@@ -197,9 +197,9 @@ export function evaluateFourDispatchGates(input: {
   const unavailable = new Set((input.unavailableCarriers ?? []).map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c)));
   const baseAllowed = [input.primaryCarrier, input.fallbackCarrier, ...(input.preferJdUrgentRelay ? ["jd"] : [])]
     .map((c) => normalizeCarrierCode(c)).filter((c): c is string => Boolean(c) && !forbidden.has(c!) && !unavailable.has(c!));
-  const allowedCarriers = baseAllowed.length > 0 ? baseAllowed : DOUDIAN_FALLBACK_CARRIER_ALLOWLIST.filter((c) => !forbidden.has(c) && !unavailable.has(c));
+  const allowlistAllowed = DOUDIAN_FALLBACK_CARRIER_ALLOWLIST.filter((c) => !forbidden.has(c) && !unavailable.has(c));
+  const allowedCarriers = baseAllowed.length > 0 ? baseAllowed : allowlistAllowed;
   const carrierCode = normalizeCarrierCode(input.selectedCarrierText);
-  const gate3 = Boolean(carrierCode) && !forbidden.has(carrierCode!) && allowedCarriers.includes(carrierCode!);
 
   const cleanAlerts = input.blockingAlerts.map((a) => a.trim()).filter(Boolean);
   const fen = input.estimatedFreightFen;
@@ -232,6 +232,7 @@ export function evaluateFourDispatchGates(input: {
     freightOk = true;
     freightDetail = pkgCount > 1 ? `总报价 ¥${fmtYuan(fen ?? perPkgSum)}（${pkgCount} 包，单包最高 ¥${fmtYuan(maxSingleFen ?? 0)} ≤ 上限 ¥${limitYuan}），无拦截弹窗` : `预估运费 ¥${fmtYuan(fen ?? perPkgSum)} ≤ 上限 ¥${limitYuan}，无拦截弹窗`;
   }
+  const gate3 = Boolean(carrierCode) && !forbidden.has(carrierCode!) && (allowedCarriers.includes(carrierCode!) || (freightOk && allowlistAllowed.includes(carrierCode!)));
   const gate4 = freightOk && cleanAlerts.length === 0;
 
   const refundSet = new Set([...toSet(input.knownRefundedOrderIds), ...toSet(input.rowRefundedOrderIds)]);

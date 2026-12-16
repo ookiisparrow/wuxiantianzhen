@@ -140,7 +140,7 @@ export const adminHealthRoutes = {
       fiveMinuteWatchdogLastOkAt: readLastOkAt(watchdogCronDoc),
       dispatchTickLastOkAt: readLastOkAt(dispatchCronDoc),
     };
-    return { ok: true, shopId, lastHeartbeatAt: now, pendingCancelPickupCount: matchedCancelIds.size, cloudCron };
+    return { ok: true, shopId, lastHeartbeatAt: now, pendingCancelPickupCount: matchedCancelIds.size, pendingCancelPickupPackageIds: [...matchedCancelIds].slice(0, 50), cloudCron };
   },
   "admin.listDeadLetters": async ({ ctx, now }, p) => {
     await requireAdminSession(ctx, now);

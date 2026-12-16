@@ -190,6 +190,16 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
     executeCloneListing: stubCloneListing,
     executeStockDrawerUpdate: async () => ({ ok: true, skuCode: "S1", targetStock: 1 }),
     executeOnlinePostGroup: async (p) => {
+      if (p.input.dryRunReset) {
+        return {
+          ok: true,
+          submitted: false,
+          resetDone: true,
+          ...makePassSnapshots(["ORD_RESHIP_1"], "圆通快递"),
+          capturedTrackingNos: [],
+          steps: ["prequote ok"],
+        };
+      }
       await p.beforeSubmitClick?.();
       return execRes;
     },
@@ -567,6 +577,16 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
     executeCloneListing: stubCloneListing,
     executeStockDrawerUpdate: async () => ({ ok: true, skuCode: "S1", targetStock: 1 }),
     executeOnlinePostGroup: async (p) => {
+      if (p.input.dryRunReset) {
+        return {
+          ok: true,
+          submitted: false,
+          resetDone: true,
+          ...makePassSnapshots(["ORD_RESHIP_1"], "圆通快递"),
+          capturedTrackingNos: [],
+          steps: ["prequote ok"],
+        };
+      }
       await p.beforeSubmitClick?.();
       return {
         ok: true,

@@ -35,7 +35,7 @@ VARIABLES
   shipStatus,         \* {"ready_to_ship", "pickup_scheduled", "in_transit", "cancelled"}
   shipTrack,          \* Tracks \cup {NoTrack}
   voided,             \* SUBSET Tracks (ship.voidedTrackingNos)
-  reshipCount,        \* 0..1 (ship.autoReshipCount, AUTO_RESHIP_MAX_COUNT = 1)
+  reshipCount,        \* 0..2 (ship.autoReshipCount, AUTO_RESHIP_MAX_COUNT = 2)
   overdue,            \* BOOLEAN (6h CST overdue or weaverReportCourierNoShow)
   \* Workstation persistent WAL (survives crashes)
   walDispStatus,      \* {"none", "submitting", "pending_waybill_upload"}
@@ -81,7 +81,7 @@ InAutoReshipQueue ==
   /\ ~HasFreeze
   /\ shipStatus = "pickup_scheduled"
   /\ shipTrack # NoTrack
-  /\ reshipCount < 1
+  /\ reshipCount < 2
   /\ overdue
 
 \* Packages surfaced in admin.overview aftersaleCases with cancel_pickup_pending
@@ -134,7 +134,7 @@ TypeOK ==
   /\ shipStatus \in {"ready_to_ship", "pickup_scheduled", "in_transit", "cancelled"}
   /\ shipTrack \in TrackOrNone
   /\ voided \subseteq Tracks
-  /\ reshipCount \in 0..1
+  /\ reshipCount \in 0..2
   /\ overdue \in BOOLEAN
   /\ walDispStatus \in {"none", "submitting", "pending_waybill_upload"}
   /\ walDispTrack \in TrackOrNone
@@ -250,7 +250,7 @@ ApplyRecordAutoReship(t) ==
     /\ shipStatus' = "pickup_scheduled"
     /\ shipTrack' = t
     /\ voided' = voided \cup (IF shipTrack # NoTrack /\ shipTrack # t THEN {shipTrack} ELSE {})
-    /\ reshipCount' = 1
+    /\ reshipCount' = reshipCount + 1
     /\ overdue' = FALSE
     /\ UNCHANGED <<pkgStatus, aft, hasConfirmedRefund>>
 
@@ -681,7 +681,7 @@ WsReshipCancelOnly ==
        /\ shipStatus' = "ready_to_ship"
        /\ shipTrack' = NoTrack
        /\ voided' = voided \cup (IF shipTrack # NoTrack THEN {shipTrack} ELSE {})
-       /\ reshipCount' = 1
+       /\ reshipCount' = reshipCount + 1
        /\ overdue' = FALSE
        /\ UNCHANGED <<pkgStatus, aft, hasConfirmedRefund>>
      ELSE
@@ -724,7 +724,7 @@ WsReshipNotSubmitted ==
        /\ shipStatus' = "ready_to_ship"
        /\ shipTrack' = NoTrack
        /\ voided' = voided \cup (IF shipTrack # NoTrack THEN {shipTrack} ELSE {})
-       /\ reshipCount' = 1
+       /\ reshipCount' = reshipCount + 1
        /\ overdue' = FALSE
        /\ UNCHANGED <<pkgStatus, aft, hasConfirmedRefund>>
      ELSE

@@ -25,6 +25,7 @@ export interface WorkstationTaskQueueOptions {
   nowFn?: () => number; onChange?: (snapshot: TaskQueueSnapshot) => void;
   onCorrupt?: (info: { queuePath: string; backupPath?: string; reason: string }) => void;
   onPersistError?: (info: { queuePath: string; reason: string }) => void;
+  onDeadLetter?: (task: WorkstationQueuedTask) => void;
 }
 
 export interface TaskKindPolicy {
@@ -467,6 +468,7 @@ export class WorkstationTaskQueue {
             next.lastError = errMsg(err).slice(0, 300);
             if (!taskPolicy.retryable) {
               next.status = "dead_letter";
+              this.opts.onDeadLetter?.({ ...next });
               if (!this.disposed) {
                 const rk = this.opts.getRiskPauseKind?.();
                 this.breakerState = rk ? (rk === "auth_expired" ? "paused_auth" : "paused_captcha") : "paused_manual";
@@ -505,6 +507,7 @@ export class WorkstationTaskQueue {
             this.breakerState = next.status;
           } else if (!taskPolicy.retryable || kind === "fatal" || next.attempts >= next.maxAttempts) {
             next.status = "dead_letter";
+            this.opts.onDeadLetter?.({ ...next });
           } else {
             const backoffs = this.opts.retryBackoffMs ?? DEFAULT_BACKOFF_MS;
             const delay = backoffs[Math.min(next.attempts - 1, backoffs.length - 1)] ?? 5000;

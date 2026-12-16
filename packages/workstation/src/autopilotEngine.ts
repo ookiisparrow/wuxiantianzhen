@@ -418,6 +418,8 @@ export class WorkstationAutopilotEngine {
   }
 
   private readonly addressAutoSyncState = createAddressAutoSyncState();
+  private initialCruiseCompleted = false;
+  recordTaskDeadLetter(task: { id: string; kind: string; lastError?: string }): void { const detail = `后台任务 ${task.kind} (${task.id}) 重试耗尽进入死信：${task.lastError || "未知错误"}`; this.log("error", detail); this.pushException({ kind: "system_error", severity: "critical", title: `后台任务进入死信 (${task.kind})`, detail }); this.notifyHumanAlert("task_dead_letter", `无限天真 · 后台任务失败 (${task.kind})`, detail, "critical", task.id); this.emit(); }
   start(): void {
     if (this.disposed) return;
     this.restartScheduleIfNeeded();
@@ -1070,12 +1072,13 @@ export class WorkstationAutopilotEngine {
         this.notifyHumanAlert("cloud_cron_stale", alert.title, alert.message, alert.severity, alert.entityKey);
       }
       const pendingCount = Number(hbRes?.pendingCancelPickupCount ?? 0);
+      const pendingIds = Array.isArray((hbRes as { pendingCancelPickupPackageIds?: unknown })?.pendingCancelPickupPackageIds) ? ((hbRes as { pendingCancelPickupPackageIds: string[] }).pendingCancelPickupPackageIds).filter((id) => typeof id === "string" && id.trim()) : null;
       if (Number.isFinite(pendingCount) && pendingCount > 0) {
         this.cloudHasPendingCancelPickup = true;
         this.pruneCancelPickupCooldowns(nowHbMs);
-        const allInCooldown =
-          this.cancelPickupCooldownUntil.size >= pendingCount &&
-          [...this.cancelPickupCooldownUntil.values()].every((until) => until > nowHbMs);
+        const allInCooldown = pendingIds && pendingIds.length > 0
+          ? pendingIds.every((id) => (this.cancelPickupCooldownUntil.get(id) ?? 0) > nowHbMs)
+          : this.cancelPickupCooldownUntil.size >= pendingCount && [...this.cancelPickupCooldownUntil.values()].every((until) => until > nowHbMs);
         if (
           !allInCooldown && this.config.autopilotEnabled && !this.isRunning() && !this.riskPaused && !this.manualStopped &&
           !this.disposed && this.config.autoCancelUnpickedRefunds !== false &&
@@ -1823,7 +1826,7 @@ export class WorkstationAutopilotEngine {
     if (!this.config.autopilotEnabled) return;
     const mkTimer = (fn: () => Promise<unknown>, ms: number) => { const t = setInterval(() => { if (!this.disposed && !this.isRunning() && !this.riskPaused) void fn().catch(() => {}); }, ms); t.unref(); return t; };
     this.timer = mkTimer(() => this.runOrdersAndStockCruise(), Math.max(5, Math.min(120, this.config.syncIntervalMin)) * 60_000);
-    this.dailyClockTimer = mkTimer(() => this.tickDailySchedule(), 60_000);
+    this.dailyClockTimer = mkTimer(() => this.tickDailySchedule(this.nowFn(), { requireInitialCruise: true }), 60_000);
     if (this.config.enableFrontierPush !== false) this.frontierTimer = mkTimer(() => this.pollFrontierPush(), 15_000);
     if (!skipImmediateHeartbeat) void this.sendCloudHeartbeat().catch(() => {});
     this.scheduleNextRiskRecoveryProbe();
@@ -1928,8 +1931,9 @@ export class WorkstationAutopilotEngine {
     this.emit();
   }
 
-  async tickDailySchedule(nowMs = this.nowFn()): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> {
+  async tickDailySchedule(nowMs = this.nowFn(), opts?: { requireInitialCruise?: boolean }): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> {
     if (this.disposed || !this.config.autopilotEnabled || this.isRunning() || this.riskPaused) return { triggered: "none" };
+    if (opts?.requireInitialCruise && !this.initialCruiseCompleted && this.cloud) { await this.runOrdersAndStockCruise({ pullOnly: true }); if (this.disposed || this.riskPaused || this.manualStopped) return { triggered: "none" }; }
     const filteredEx = filterActiveExceptionsAfterMaintenance(this.exceptions, nowMs);
     if (filteredEx.length !== this.exceptions.length) { this.exceptions = filteredEx; this.emit(); }
     let cloudSyncErr: unknown;
@@ -2465,20 +2469,12 @@ export class WorkstationAutopilotEngine {
         if (!(scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds")) && !this.riskPaused) {
           const validOrdResume = this.getValidPendingExportTaskId("orders");
           const ordRes = await this.runExportAndIngestInternal(token, "orders", undefined, { skipHotFolderScan: true, ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}) });
-          if (ordRes.status === "failed") {
-            const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`;
-            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders");
-            throw new Error(errText);
-          }
+          if (ordRes.status === "needs_human_verify") throw new Error(`${ordRes.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"}: ${ordRes.reason ?? "抖店 orders 导出触发人工验证"}`);
+          if (ordRes.status === "failed") { const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`; this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders"); throw new Error(errText); }
           const validAfterResume = this.getValidPendingExportTaskId("aftersales");
-          const afterRes = !this.riskPaused
-            ? await this.runExportAndIngestInternal(token, "aftersales", 30, { skipHotFolderScan: true, ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}) })
-            : undefined;
-          if (afterRes?.status === "failed") {
-            const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`;
-            this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales");
-            throw new Error(errText);
-          }
+          const afterRes = !this.riskPaused ? await this.runExportAndIngestInternal(token, "aftersales", 30, { skipHotFolderScan: true, ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}) }) : undefined;
+          if (afterRes?.status === "needs_human_verify") throw new Error(`${afterRes.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"}: ${afterRes.reason ?? "抖店 aftersales 导出触发人工验证"}`);
+          if (afterRes?.status === "failed") { const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`; this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales"); throw new Error(errText); }
           const waitingQueuedOrders = ordRes.status === "queued" && scan.deferredUnpairedOrders.length === 0 && !scan.ingestedFiles.some((f) => f.kind === "orders");
           const waitingQueuedAftersales = afterRes?.status === "queued" && !scan.ingestedFiles.some((f) => f.kind === "refunds");
           if ((ordRes.status === "downloaded" || afterRes?.status === "downloaded") && !waitingQueuedOrders && !waitingQueuedAftersales && !this.riskPaused) {
@@ -2537,6 +2533,7 @@ export class WorkstationAutopilotEngine {
       }
 
       this.resetBrowserFailures();
+      this.initialCruiseCompleted = true;
       this.clearResolvedDispatchWalCardsIfDiskClean();
       this.lastOrderPull = res;
       if (res.highRiskMakingRefunds.length > 0 && !csvPostIngestHandled) {

@@ -381,9 +381,11 @@ export async function commitDouyinImport(
             Boolean(cur.assignedWeaverId) &&
             (!shipStatus || shipStatus === "cancelled" || shipStatus === "awaiting_seal" || shipStatus === "ready_to_ship") &&
             canTransition(ORDER_PACKAGE_STATUS_SPEC, cur.status, "awaiting_seal");
+          const resetStallOnMakingUnfreeze = cur.status === "making" && !normalized.aftersaleState;
           return {
             ...cur,
             ...normalized,
+            ...(resetStallOnMakingUnfreeze ? { lastProgressAt: now, stallPromptedAt: undefined } : {}),
             ...(shouldAutoRestoreAwaitingSeal ? { status: "awaiting_seal" as const, preHoldStatus: undefined } : {}),
             version: cur.version + 1,
             updatedAt: now,

@@ -118,6 +118,7 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
   const autoReshipDirtyAlerts: Array<{ pkgId: string; weaverId: string; syncState: string }> = [];
+  const expectedAddrByWeaver = new Map(allReadyGroups.filter((g) => g.expectedSenderAddress).map((g) => [g.weaverId, g.expectedSenderAddress!]));
   for (const pkg of scopedActive) {
     const s = pkg.status === "ready_to_ship" ? (shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id)) : undefined;
     const isScheduled = s?.status === "pickup_scheduled" && Boolean(s.trackingNo);
@@ -148,7 +149,9 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
             } else {
               autoReshipTasks.push({
                 packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, weaverId: pkg.assignedWeaverId, weaverNo: w?.weaverNo ?? pkg.assignedWeaverId,
-                doudianAddressAlias: w?.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId, trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
+                doudianAddressAlias: w?.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId,
+                ...(expectedAddrByWeaver.get(pkg.assignedWeaverId) ? { expectedSenderAddress: expectedAddrByWeaver.get(pkg.assignedWeaverId) } : {}),
+                trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
                 excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w?.blockedCarriers ?? [],
                 preferJdUrgentRelay: Boolean(nearDeadline), reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : "超过 6 小时未揽收自动换快递"),
               });

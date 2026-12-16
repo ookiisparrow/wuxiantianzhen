@@ -641,6 +641,10 @@ test("[M4-02][M5-05] cancelScheduledPickup threads weaverNo and executeAutoReshi
       return { outcome: "cancelled", trackingNo: p.trackingNo, detail: "已取消" };
     },
     executeOnlinePostGroup: async ({ input }) => {
+      if (input.dryRunReset) {
+        const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
+        return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
+      }
       if (input.targetOrderIds.includes("6957000000000000004")) {
         const badSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "京东物流", { blockingAlerts: ["运费超上限"] });
         return { ok: false, firstSnapshot: badSnap, secondSnapshot: badSnap, submitted: false, capturedTrackingNos: [], error: "运费超上限" };

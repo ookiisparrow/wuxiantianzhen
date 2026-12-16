@@ -996,6 +996,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     onChange: () => { wsHub.broadcastJson({ type: "workstation_state", data: buildStatePayload() }); },
     onCorrupt: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_corrupt", queuePath, reason),
     onPersistError: ({ queuePath, reason }) => engine.recordPersistenceFailure("queue_persist", queuePath, reason),
+    onDeadLetter: (task) => engine.recordTaskDeadLetter(task),
     executor: async (task) => {
       const p = task.payload;
       switch (task.kind) {

@@ -40,6 +40,7 @@ export interface DoudianDispatchGroup {
 }
 export interface AutoReshipTaskItem {
   packageId: string; externalOrderIds: string[]; parentExternalOrderIds?: string[]; weaverId: string; weaverNo: string; doudianAddressAlias: string;
+  expectedSenderAddress?: ExpectedSenderAddress;
   trackingNo: string; failedCarrierCode?: string; excludedCarriers: string[]; blockedCarriers: string[];
   preferJdUrgentRelay: boolean; cancelOnly?: boolean; reason: string;
 }

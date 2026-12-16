@@ -11,6 +11,7 @@ import {
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type DispatchWaveResult,
+  type ExpectedSenderAddress,
   type FrontierPushEvent,
   type OrderFulfillmentCard,
   type OrdersPullResult,
@@ -21,6 +22,7 @@ import {
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
+import { buildAutoReshipBaseInput, runAutoReshipPrequote } from "./autoReshipPrequote.ts";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
@@ -1663,6 +1665,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         weaverId: string;
         weaverNo: string;
         doudianAddressAlias: string;
+        expectedSenderAddress?: ExpectedSenderAddress;
         trackingNo: string;
         failedCarrierCode?: string;
         excludedCarriers?: string[];
@@ -1813,6 +1816,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         continue;
       }
 
+      const excludedCarriers = [...new Set([...(task.excludedCarriers ?? []), ...(task.failedCarrierCode ? [task.failedCarrierCode] : [])].map((s) => String(s ?? "").trim()).filter(Boolean))];
+      const blockedCarriers = [...new Set((task.blockedCarriers ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
+      const reshipInput = !task.cancelOnly ? buildAutoReshipBaseInput({ task, targetOrderIds, taskParentMap, hasTaskParentMap, cfg, liveRefundedOrderIds, excludedCarriers, blockedCarriers }) : undefined;
+      if (reshipInput) {
+        const pre = await runAutoReshipPrequote({ transport: this.opts.transport, input: reshipInput, locators: this.getLocators().writers.onlinePost, lockToken, shouldAbort, preferDirectRpc: cfg.onlinePostDirectRpc });
+        if (pre.verdict === "risk") throw new Error(pre.reason || "CAPTCHA_REQUIRED: 自动换发报价预检触发风控");
+        if (pre.verdict === "block") {
+          failed++;
+          const reason = `自动换发报价预检拦截（未取消原运单）：${pre.reason || "无合规替补快递"}`;
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "cancel_failed", reason, writeOutcome: failedOutcome(reason) });
+          continue;
+        }
+      }
+
       opts?.assertWriteAllowed?.("cancel_pickup", weaverNo);
       const cancelTargetOrderId = taskParentMap[targetOrderIds[0]!] ?? targetOrderIds[0]!;
       const cRes = await this.cancelScheduledPickup({
@@ -1928,29 +1945,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         throw err;
       }
 
-      const excludedCarriers = [...new Set([
-        ...(task.excludedCarriers ?? []),
-        ...(task.failedCarrierCode ? [task.failedCarrierCode] : []),
-      ].map((s) => String(s ?? "").trim()).filter(Boolean))];
-      const blockedCarriers = [...new Set((task.blockedCarriers ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
-
       const exec = await this.opts.transport.executeOnlinePostGroup({
-        input: {
-          weaverId: task.weaverId,
-          weaverNo,
-          doudianAddressAlias: task.doudianAddressAlias,
-          targetOrderIds,
-          ...(hasTaskParentMap ? { parentOrderIdByTarget: taskParentMap } : {}),
-          primaryCarrier: cfg.primaryCarrier,
-          fallbackCarrier: cfg.fallbackCarrier,
-          ...(blockedCarriers.length > 0 ? { blockedCarriers } : {}),
-          ...(excludedCarriers.length > 0 ? { excludedCarriers } : {}),
-          preferJdUrgentRelay: Boolean(task.preferJdUrgentRelay),
-          maxFreightFen: cfg.maxFreightFen,
-          knownRefundedOrderIds: liveRefundedOrderIds,
-          mode: "full_auto",
-          preferDirectRpc: cfg.onlinePostDirectRpc,
-        },
+        input: reshipInput!,
         locators: this.getLocators().writers.onlinePost,
         lockToken,
         shouldAbort,

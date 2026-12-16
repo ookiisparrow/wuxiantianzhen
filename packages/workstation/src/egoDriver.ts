@@ -2154,19 +2154,23 @@ return {
         });
         const rpcSteps = [...(rpcPhase1.steps ?? [])];
         const gateVerdict = verifyOnlinePostSnapshotsBeforeSubmit(input, rpcPhase1.firstSnapshot, rpcPhase1.secondSnapshot);
-        if (rpcPhase1.authRedirected || rpcPhase1.captchaDetected || !gateVerdict.passed || !rpcPhase1.rpcReady || !rpcPhase1.bookingPayload) {
-          rpcSteps.push(`⛔ Node 5 锁校验未通过（直连 RPC 未提交）：${rpcPhase1.error ?? gateVerdict.reason ?? "直连预检拦截"}`);
-          await finishNonPersistentSpace();
-          const riskBlocked = Boolean(rpcPhase1.authRedirected || rpcPhase1.captchaDetected);
-          return wrapDispatchRes({
-            ok: !riskBlocked, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
-            submitted: false, ...(input.dryRunReset && !riskBlocked ? { resetDone: true } : {}),
-            ...(rpcPhase1.authRedirected ? { authRedirected: true } : {}),
-            ...(rpcPhase1.captchaDetected ? { captchaDetected: true } : {}),
-            capturedTrackingNos: [], steps: rpcSteps,
-            ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
-          });
-        }
+        const rpcTransportFallback = !rpcPhase1.authRedirected && !rpcPhase1.captchaDetected && !rpcPhase1.rpcReady && !input.dryRunReset
+          && rpcPhase1.firstSnapshot.selectedOrderIds.length === 0 && rpcPhase1.firstSnapshot.rowRefundedOrderIds.length === 0 && !rpcPhase1.firstSnapshot.duplicateAddressDetected
+          && (rpcPhase1.firstSnapshot.blockingAlerts ?? []).some((a) => /接口|RPC|HTTP|超时|未返回|响应/i.test(a));
+        if (!rpcTransportFallback) {
+          if (rpcPhase1.authRedirected || rpcPhase1.captchaDetected || !gateVerdict.passed || !rpcPhase1.rpcReady || !rpcPhase1.bookingPayload) {
+            rpcSteps.push(`⛔ Node 5 锁校验未通过（直连 RPC 未提交）：${rpcPhase1.error ?? gateVerdict.reason ?? "直连预检拦截"}`);
+            await finishNonPersistentSpace();
+            const riskBlocked = Boolean(rpcPhase1.authRedirected || rpcPhase1.captchaDetected);
+            return wrapDispatchRes({
+              ok: !riskBlocked, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot,
+              submitted: false, ...(input.dryRunReset && !riskBlocked ? { resetDone: true } : {}),
+              ...(rpcPhase1.authRedirected ? { authRedirected: true } : {}),
+              ...(rpcPhase1.captchaDetected ? { captchaDetected: true } : {}),
+              capturedTrackingNos: [], steps: rpcSteps,
+              ...(riskBlocked ? { error: rpcPhase1.error ?? (rpcPhase1.authRedirected ? "AUTH_EXPIRED: 抖店登录已失效" : "CAPTCHA_REQUIRED: 触发抖店安全验证") } : {}),
+            });
+          }
         if (input.dryRunReset) {
           rpcSteps.push("🧪 dryRunReset 直连 RPC Phase 1 演练已通过全部 5 道安全锁，跳过 Phase 3 下单并复位（未提交）");
           await finishNonPersistentSpace();
@@ -2183,50 +2187,17 @@ return {
             submitted: false, awaitingHumanConfirm: true, capturedTrackingNos: [], steps: rpcSteps,
           });
         }
-        if (checkAborted()) {
+        const abortRpcPhase3 = async (): Promise<DispatchGroupExecutionResult> => {
           rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
           await finishNonPersistentSpace();
-          return wrapDispatchRes({
-            ok: true,
-            firstSnapshot: rpcPhase1.firstSnapshot,
-            secondSnapshot: rpcPhase1.secondSnapshot,
-            submitted: false,
-            ambiguous: false,
-            capturedTrackingNos: [],
-            steps: rpcSteps,
-          });
-        }
-        try {
-          if (beforeSubmitClick) await beforeSubmitClick();
-        } catch (err) {
-          if (err instanceof AbortedBeforeSubmitError || checkAborted()) {
-            rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
-            await finishNonPersistentSpace();
-            return wrapDispatchRes({
-              ok: true,
-              firstSnapshot: rpcPhase1.firstSnapshot,
-              secondSnapshot: rpcPhase1.secondSnapshot,
-              submitted: false,
-              ambiguous: false,
-              capturedTrackingNos: [],
-              steps: rpcSteps,
-            });
-          }
+          return wrapDispatchRes({ ok: true, firstSnapshot: rpcPhase1.firstSnapshot, secondSnapshot: rpcPhase1.secondSnapshot, submitted: false, ambiguous: false, capturedTrackingNos: [], steps: rpcSteps });
+        };
+        if (checkAborted()) return abortRpcPhase3();
+        try { if (beforeSubmitClick) await beforeSubmitClick(); } catch (err) {
+          if (err instanceof AbortedBeforeSubmitError || checkAborted()) return abortRpcPhase3();
           throw err;
         }
-        if (checkAborted()) {
-          rpcSteps.push("⛔ 收到停止/熔断指令，直连 RPC Phase 3 下单前已中止（未提交）");
-          await finishNonPersistentSpace();
-          return wrapDispatchRes({
-            ok: true,
-            firstSnapshot: rpcPhase1.firstSnapshot,
-            secondSnapshot: rpcPhase1.secondSnapshot,
-            submitted: false,
-            ambiguous: false,
-            capturedTrackingNos: [],
-            steps: rpcSteps,
-          });
-        }
+        if (checkAborted()) return abortRpcPhase3();
 
         let rpcPhase3Raw: { bookRes: RawFetchResult; verifyRes?: RawFetchResult };
         try {
@@ -2332,6 +2303,7 @@ return { bookRes, verifyRes };`,
           steps: [...rpcSteps, ...parsed.steps], ...(parsed.error ? { error: parsed.error } : {}),
           outcome: parsed.outcome,
         };
+        }
       }
 
       // Track B (Visual DOM)
@@ -2667,6 +2639,7 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds, parentOrde
       || norm(scope.querySelector(drawer ? ".aurora-select-selection-item, [class*='sender'] [class*='-select-selection-item'], [class*='address'] [class*='-select-selection-item'], .aurora-select" : "[class*='sender'] [class*='-select-selection-item'], [class*='address'] [class*='-select-selection-item']")));
   const CARRIER_RE = /(中通快递|韵达快递|圆通快递|申通快递|极兔速递|京东物流|顺丰速运|邮政快递|中通|韵达|圆通|申通|极兔|京东|顺丰|邮政)/;
   let selectedCarrierText = "";
+  const unavailableCarriers = [...new Set([...scope.querySelectorAll("[class*='expressCard__'], [class*='express-card'], [class*='carrier'], [role='radio']")].filter((el) => isVis(el) && (/disabled/i.test(String(el.className || "")) || !/[¥￥]\\s*\\d+/.test(norm(el)))).map((el) => normCarrier(norm(el), false)).filter(Boolean))];
   for (const el of scope.querySelectorAll("[class*='expressCardActive' i], [class*='express'][class*='active' i], [class*='carrier'][class*='selected' i], [aria-checked='true']")) {
     const hit = isVis(el) ? CARRIER_RE.exec(norm(el))?.[1] : null;
     if (hit) { selectedCarrierText = hit; break; }
@@ -2682,7 +2655,7 @@ const readSnapshot = () => page.evaluate(({ loc, addrScan, targetIds, parentOrde
     matchedAddressOptions: hasVerifiedAddr && addrScan.matchedAddressOptions?.length ? addrScan.matchedAddressOptions : [],
     duplicateAddressDetected: Boolean(addrScan.duplicateAddressDetected),
     verifiedUniqueAddressCount: addrScan.verifiedUniqueAddressCount ?? 0,
-    selectedAddressText, selectedCarrierText, estimatedFreightFen: fm ? Math.round(Number.parseFloat(fm[1]) * 100) : null,
+    selectedAddressText, selectedCarrierText, ...(unavailableCarriers.length ? { unavailableCarriers } : {}), estimatedFreightFen: fm ? Math.round(Number.parseFloat(fm[1]) * 100) : null,
     ...(perPackageFreightFen.length ? { perPackageFreightFen } : {}), blockingAlerts: [...new Set(blockingAlerts)], rowRefundedOrderIds, _domRowDigest: domRowDigestParts.sort().join("||"),
   };
 }, { loc: LOC, addrScan: prepDrawer, targetIds: INPUT.targetOrderIds || [], parentOrderIdByTarget: INPUT.parentOrderIdByTarget || {}, knownRefundIds: INPUT.knownRefundedOrderIds || [] });

@@ -103,8 +103,8 @@ const pickBestCarrier = (items, inp, fallbackRaw = false) => {
   const fallbackAllowed = allowed.filter((c) => fallbackAllowlist.has(c.code));
   const sortedAllowed = [...fallbackAllowed].sort((a, b) => a.priceFen - b.priceFen);
   return desiredMatched.find(fitsBudget)
-    || desiredMatched[0]
     || sortedAllowed.find(fitsBudget)
+    || desiredMatched[0]
     || sortedAllowed[0]
     || null;
 };

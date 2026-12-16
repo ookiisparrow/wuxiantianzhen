@@ -18,7 +18,7 @@ export const URGENT_JD_RELAY_HORIZON_MS = 18 * HOUR_MS;
 export const OPEN_PICKUP_URGENT_BUFFER_MS = 3 * HOUR_MS;
 export const AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS = 90 * MINUTE_MS;
 export const AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS = 3 * HOUR_MS;
-export const AUTO_RESHIP_MAX_COUNT = 1;
+export const AUTO_RESHIP_MAX_COUNT = 2;
 export const CARRIER_AUTO_BLOCK_THRESHOLD = 2;
 export type DoudianInternalFlagColor = "none" | "yellow" | "red" | "green";
 export interface DoudianPickupSchedule {
