@@ -610,7 +610,7 @@ export async function commitCsvStep12() {
                 closedRefundEntries: closedEntryChunks[0],
               }
             : {}),
-          autoDispatchNow: STATE.csvAutoDispatchNow,
+          autoDispatchNow: STATE.csvAutoDispatchNow, skipCoolingOff: Boolean(STATE.csvAutoDispatchNow),
         },
         ...closedEntryChunks.slice(1).map(closedPayloadOf),
       ]
@@ -623,7 +623,7 @@ export async function commitCsvStep12() {
             orderRows: c,
             ...(refundPayload !== undefined || matchedRefunds.length > 0 ? { refundRows: matchedRefunds } : {}),
             confirmZeroRefundsToday: matchedRefunds.length === 0 ? (refundPayload !== undefined ? true : Boolean(STATE.csvZeroRefund)) : false,
-            autoDispatchNow: Boolean(STATE.csvAutoDispatchNow) && isLastOrderChunk,
+            autoDispatchNow: Boolean(STATE.csvAutoDispatchNow) && isLastOrderChunk, skipCoolingOff: Boolean(STATE.csvAutoDispatchNow),
           };
         }),
         ...closedEntryChunks.map(closedPayloadOf),

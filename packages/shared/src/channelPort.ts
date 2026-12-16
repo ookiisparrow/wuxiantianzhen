@@ -52,6 +52,8 @@ export interface OrdersPullResult {
   driver: ChannelDriverKind; ordersCount: number; aftersalesCount: number;
   skippedClosedAftersales: number; highRiskMakingRefunds: string[];
   highRiskMakingRefundCards?: Record<string, OrderFulfillmentCard>;
+  missingSkuOrderIds?: string[];
+  isolatedOrderIds?: string[];
   captureMetrics?: {
     orderPagesCaptured?: number; orderPageSize?: number; orderStopReason?: string;
     orderCaptureMethod?: "direct_fetch" | "passive_cdp" | "scheduled_csv" | "delta_skipped";
@@ -63,6 +65,7 @@ export interface OrdersPullResult {
   committedSummary?: {
     createdPackages: number; mergedOrders: number; cancelledPreMake: number;
     autoDispatchedCount?: number; cancelPickupPendingPackageIds?: string[];
+    skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
   };
 }
 export interface DispatchWaveOptions {

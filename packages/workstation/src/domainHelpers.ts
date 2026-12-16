@@ -116,6 +116,7 @@ export function evaluateStockSyncNeed(
 export interface CommitDouyinBatchSummary {
   createdPackages: number; mergedOrders: number; cancelledPreMake: number;
   autoDispatchedCount?: number; cancelPickupPendingPackageIds?: string[];
+  skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
 }
 
 export function chunkOrdersByParent<TOrder extends { externalOrderId: string; parentExternalOrderId?: string }>(
@@ -161,7 +162,8 @@ export async function commitDouyinBatchToCloud<
   closedRefundExternalIds?: readonly string[];
   closedRefundEntries?: readonly ParsedClosedRefundEntry[];
   doudianShopId?: string; chunkSize?: number; closedChunkSize?: number;
-  autoDispatchNow?: boolean; skipWhenAllEmpty?: boolean; shouldAbort?: () => boolean;
+  autoDispatchNow?: boolean; skipCoolingOff?: boolean; skipWhenAllEmpty?: boolean; shouldAbort?: () => boolean;
+  onRefundPhaseCommitted?: () => void;
 }): Promise<CommitDouyinBatchSummary> {
   const chunkSize = Math.max(1, params.chunkSize ?? 250);
   const orderChunks = chunkOrdersByParent(params.orderRows, chunkSize);
@@ -223,7 +225,9 @@ export async function commitDouyinBatchToCloud<
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, autoDispatchedCount = 0;
   let sawAutoDispatched = false, sawCancelPickupIds = false;
   const cancelPickupSet = new Set<string>();
+  const skippedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }> = [];
   const autoOpt = (v: boolean) => (params.autoDispatchNow !== undefined ? { autoDispatchNow: v } : {});
+  const coolOpt = params.skipCoolingOff !== undefined ? { skipCoolingOff: params.skipCoolingOff } : {};
   const confirmZeroRefundsToday = params.refundRows.length === 0;
 
   const send = async (payload: Record<string, unknown>) => {
@@ -231,6 +235,7 @@ export async function commitDouyinBatchToCloud<
     const res = await params.cloud.invoke<{
       createdPackages?: number; mergedOrders?: number; cancelledPreMake?: number;
       autoDispatchedCount?: number; cancelPickupPendingPackageIds?: unknown;
+      skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
     }>("admin.commitDouyinCsv", { ...payload, ...(params.doudianShopId ? { doudianShopId: params.doudianShopId } : {}) });
     if (!res || typeof res !== "object") return;
     createdPackages += Number(res.createdPackages ?? 0);
@@ -241,14 +246,18 @@ export async function commitDouyinBatchToCloud<
       sawCancelPickupIds = true;
       for (const id of res.cancelPickupPendingPackageIds) if (typeof id === "string" && id.trim()) cancelPickupSet.add(id.trim());
     }
+    if (Array.isArray(res.skippedOrderErrors)) {
+      for (const e of res.skippedOrderErrors) if (e && typeof e.externalOrderId === "string") skippedOrderErrors.push(e);
+    }
   };
 
   if (!orderChunks.length && !refundChunks.length && !closedEntryChunks.length) {
-    await send({ orderRows: [], refundRows: [], confirmZeroRefundsToday: true, ...autoOpt(Boolean(params.autoDispatchNow)) });
+    await send({ orderRows: [], refundRows: [], confirmZeroRefundsToday: true, ...autoOpt(Boolean(params.autoDispatchNow)), ...coolOpt });
   } else {
     for (const rc of refundChunks) {
       await send({ orderRows: [], refundRows: rc, confirmZeroRefundsToday: false, ...autoOpt(false) });
     }
+    if (refundChunks.length > 0) params.onRefundPhaseCommitted?.();
     for (const cc of closedEntryChunks) {
       const hasStructuredParent = cc.some((e) => Boolean(e.parentExternalOrderId));
       const matchedRefundSet = new Set<TRefund>();
@@ -284,6 +293,7 @@ export async function commitDouyinBatchToCloud<
         refundRows: chunkRefunds,
         confirmZeroRefundsToday: chunkRefunds.length === 0 && confirmZeroRefundsToday,
         ...autoOpt(Boolean(params.autoDispatchNow) && isLastOrderChunk),
+        ...coolOpt,
       });
     }
   }
@@ -292,5 +302,6 @@ export async function commitDouyinBatchToCloud<
     createdPackages, mergedOrders, cancelledPreMake,
     ...(sawAutoDispatched ? { autoDispatchedCount } : {}),
     ...(sawCancelPickupIds ? { cancelPickupPendingPackageIds: [...cancelPickupSet] } : {}),
+    ...(skippedOrderErrors.length > 0 ? { skippedOrderErrors } : {}),
   };
 }

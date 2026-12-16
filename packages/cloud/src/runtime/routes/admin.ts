@@ -588,12 +588,12 @@ export const routes = {
   }),
   "admin.previewDouyinCsv": adminRead(({ ctx }, p) => douyin.previewDouyinImport(ctx.db, parseDouyinCsvArgs(p))),
   "admin.commitDouyinCsv": auditedAdmin("commitDouyinCsv", async ({ ctx, now }, p) => {
-    const autoDispatchNow = optionalBoolean(p.autoDispatchNow, "autoDispatchNow") ?? false, explicitDispatchableAt = optionalInt(p.dispatchableAtMs, "dispatchableAtMs");
+    const autoDispatchNow = optionalBoolean(p.autoDispatchNow, "autoDispatchNow") ?? false, skipCoolingOff = optionalBoolean(p.skipCoolingOff, "skipCoolingOff") ?? false, explicitDispatchableAt = optionalInt(p.dispatchableAtMs, "dispatchableAtMs");
     const saleMode = optionalEnum(p.saleMode, "saleMode", ["presale", "spot"] as const) ?? "presale";
     let dispatchableAtMs = explicitDispatchableAt ?? now;
     let spotDispatchableAtMs: number | undefined;
     if (explicitDispatchableAt === undefined) {
-      if (autoDispatchNow) {
+      if (skipCoolingOff) {
         dispatchableAtMs = now;
         spotDispatchableAtMs = now;
       } else {

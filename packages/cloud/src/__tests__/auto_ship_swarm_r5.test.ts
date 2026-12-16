@@ -118,7 +118,7 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
   const weaver = mkWeaver("usr_w_r5_3", { weaverNo: "ZJ26503", doudianAddrSyncState: "synced", pool: "live" });
   await putMany(h.db, [[COLLECTIONS.USERS, weaver]]);
 
-  // M1: admin.commitDouyinCsv with autoDispatchNow: true uses server now (bypassing cooling even when client omits dispatchableAtMs)
+  // M1: admin.commitDouyinCsv with skipCoolingOff: true uses server now (bypassing cooling even when client omits dispatchableAtMs)
   const imp = await h.admin<{ createdPackages: number }>("admin.commitDouyinCsv", {
     orderRows: [{
       externalOrderId: "6965000000000050003",
@@ -134,6 +134,7 @@ test("R5-M1 & M7 & M8: commitDouyinImport autoDispatchNow overrides future clien
     refundRows: [],
     confirmZeroRefundsToday: true,
     autoDispatchNow: true,
+    skipCoolingOff: true,
   }, T0);
   assert.equal(imp.createdPackages, 1);
   const allPkgs = await h.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {});

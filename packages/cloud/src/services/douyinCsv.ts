@@ -100,7 +100,9 @@ async function validateAndPreloadDouyinImport(
     if (rParentId) allIdxKeys.push(externalOrderIndexId("douyin_online", rParentId));
   }
   const uniqueSkus: string[] = [], seenBatchExtIds = new Map<string, number>();
-  const parsedRows: Array<{ idx: number; row: DouyinOrderCsvRow; extId: string; idxKey: string; skuCode: string }> = [];
+  const directBadRows = new Map<object, { extId: string; parentId?: string; reason: string }>();
+  const poisonParentIds = new Set<string>();
+  const parsedRows: Array<{ idx: number; row: DouyinOrderCsvRow; extId: string; parentId?: string; idxKey: string; skuCode: string }> = [];
   for (let i = 0; i < orderRows.length; i++) {
     const r = orderRows[i], rowLabel = `第 ${i + 1} 行`;
     if (!isPlainRowObject(r)) { blockingErrors.push(`${rowLabel}订单格式非法`); continue; }
@@ -111,32 +113,65 @@ async function validateAndPreloadDouyinImport(
       : firstBatchIdx !== undefined ? `${rowLabel}订单号与第 ${firstBatchIdx + 1} 行重复：${id}` : undefined;
     if (idErr) { blockingErrors.push(idErr); continue; }
     seenBatchExtIds.set(id, i);
-    const fieldErr = !skuCode ? `${rowLabel}未知或未上架的商家编码(款号)：${String(r.skuCode ?? "")}`
-      : typeof r.qty !== "number" || !Number.isInteger(r.qty) || r.qty <= 0 ? `${rowLabel}数量非法：${String(r.qty)}`
+    if (!skuCode) {
+      directBadRows.set(r as object, { extId: id || `row_${i + 1}`, ...(parentId ? { parentId } : {}), reason: `${rowLabel}缺少商家编码(款号)` });
+      if (parentId) poisonParentIds.add(parentId);
+      continue;
+    }
+    const fieldErr = typeof r.qty !== "number" || !Number.isInteger(r.qty) || r.qty <= 0 ? `${rowLabel}数量非法：${String(r.qty)}`
       : typeof r.paidFen !== "number" || !Number.isSafeInteger(r.paidFen) || r.paidFen < 0 ? `${rowLabel}实付金额(分)须为非负整数：${String(r.paidFen)}` : undefined;
     if (fieldErr) { blockingErrors.push(fieldErr); continue; }
     if (!validateLogisticsTimestamps(r, rowLabel, blockingErrors, true)) continue;
     const idxKey = externalOrderIndexId("douyin_online", id);
     uniqueSkus.push(skuCode); allIdxKeys.push(idxKey);
-    parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, idxKey, skuCode });
+    parsedRows.push({ idx: i, row: r as unknown as DouyinOrderCsvRow, extId: id, ...(parentId ? { parentId } : {}), idxKey, skuCode });
   }
   const [styleMap, existingIdxMap] = await Promise.all([
     getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus),
     getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, allIdxKeys),
   ]);
+  for (const item of parsedRows) {
+    if (existingIdxMap.has(item.idxKey)) continue;
+    const style = styleMap.get(item.skuCode);
+    if (!style || style.status !== "active") {
+      directBadRows.set(item.row as object, {
+        extId: item.extId,
+        ...(item.parentId ? { parentId: item.parentId } : {}),
+        reason: `第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`,
+      });
+      if (item.parentId) poisonParentIds.add(item.parentId);
+    }
+  }
+  const skippedOrderRowSet = new Set<object>(directBadRows.keys());
+  const skippedOrderErrors: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }> = [];
+  for (const entry of directBadRows.values()) {
+    skippedOrderErrors.push({
+      externalOrderId: entry.extId,
+      ...(entry.parentId ? { parentExternalOrderId: entry.parentId } : {}),
+      reason: entry.reason,
+    });
+  }
   let newOrderCount = 0, mergedIntoExistingPkgCount = 0, logisticsUpdatesCount = 0;
   const newRowMergeEntries: Array<{ mergeKey: string; hasParent: boolean }> = [], seenExtIds = new Set<string>();
   for (const item of parsedRows) {
+    if (skippedOrderRowSet.has(item.row as object)) continue;
     const exists = existingIdxMap.has(item.idxKey) || seenExtIds.has(item.extId);
     seenExtIds.add(item.extId);
     if (exists) {
       if (safeTrimStr(item.row.trackingNo) || item.row.pickedUpAtMs || item.row.signedAtMs) logisticsUpdatesCount++;
       continue;
     }
-    const style = styleMap.get(item.skuCode);
-    if (!style || style.status !== "active") { blockingErrors.push(`第 ${item.idx + 1} 行未知或未上架的商家编码(款号)：${item.row.skuCode}`); continue; }
+    if (item.parentId && poisonParentIds.has(item.parentId)) {
+      skippedOrderRowSet.add(item.row as object);
+      skippedOrderErrors.push({
+        externalOrderId: item.extId,
+        parentExternalOrderId: item.parentId,
+        reason: `同父单 ${item.parentId} 含缺码或未上架款号，整父单隔离防拆包`,
+      });
+      continue;
+    }
     newOrderCount++;
-    newRowMergeEntries.push({ mergeKey: buildCustomerMergeKey(item.row), hasParent: Boolean(safeTrimStr(item.row.parentExternalOrderId)) });
+    newRowMergeEntries.push({ mergeKey: buildCustomerMergeKey(item.row), hasParent: Boolean(item.parentId) });
   }
   const confirmingByMergeKey = new Map<string, OrderPackageDoc[]>();
   if (newRowMergeEntries.length > 0) {
@@ -151,8 +186,11 @@ async function validateAndPreloadDouyinImport(
     }
   }
   return {
-    preview: { valid: blockingErrors.length === 0, blockingErrors, newOrderCount, mergedIntoExistingPkgCount, refundSignalsCount: refundRows?.length ?? 0, logisticsUpdatesCount },
-    styleMap, existingIdxMap, confirmingByMergeKey,
+    preview: {
+      valid: blockingErrors.length === 0, blockingErrors, newOrderCount, mergedIntoExistingPkgCount, refundSignalsCount: refundRows?.length ?? 0, logisticsUpdatesCount,
+      ...(skippedOrderErrors.length > 0 ? { skippedOrderErrors } : {}),
+    },
+    styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet,
   };
 }
 export async function previewDouyinImport(
@@ -192,8 +230,9 @@ export async function commitDouyinImport(
   earlyRefundChoiceQueued: number; heldForRiskReview: number; pendingReviewHeld: number; autoUnfrozenCount: number;
   cancelPickupPendingPackageIds: string[]; inTransitInterceptPackageIds: string[]; signedReturnPendingPackageIds: string[];
   pickupScheduledUpdated: number; shippedUpdated: number; signedUpdated: number; needsAdminRefundExternalIds: string[];
+  skippedOrderErrors?: Array<{ externalOrderId: string; parentExternalOrderId?: string; reason: string }>;
 }> {
-  const { preview, styleMap, existingIdxMap, confirmingByMergeKey } = await validateAndPreloadDouyinImport(db, params);
+  const { preview, styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet } = await validateAndPreloadDouyinImport(db, params);
   if (!preview.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), { errors: preview.blockingErrors });
   const now = params.nowUtcMs ?? Date.now(), maxMin = params.maxSingleCustomerMin ?? DEFAULT_MAX_SINGLE_CUSTOMER_MIN;
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, cancelledInMake = 0;
@@ -690,12 +729,13 @@ export async function commitDouyinImport(
       }
     }
   }
-  const existingPkgIdsToCheck = [...new Set(params.orderRows.map((r) => existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()))?.packageId).filter((id): id is string => Boolean(id)))];
+  const admittedOrderRows = params.orderRows.filter((r) => !skippedOrderRowSet.has(r as object));
+  const existingPkgIdsToCheck = [...new Set(admittedOrderRows.map((r) => existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()))?.packageId).filter((id): id is string => Boolean(id)))];
   const [logisticsPkgCache, logisticsShipCache] = existingPkgIdsToCheck.length > 0
     ? await Promise.all([getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, existingPkgIdsToCheck), getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, existingPkgIdsToCheck.map((pid) => shipmentId(pid)))])
     : [new Map<string, OrderPackageDoc>(), new Map<string, ShipmentDoc>()];
   const orderRowGroups = new Map<string, DouyinOrderCsvRow[]>();
-  for (const r of params.orderRows) {
+  for (const r of admittedOrderRows) {
     const existingIdx = existingIdxMap.get(externalOrderIndexId("douyin_online", r.externalOrderId.trim()));
     pushToMapList(orderRowGroups, existingIdx ? `pkg:${existingIdx.packageId}` : `mk:${buildCustomerMergeKey(r)}`, r);
   }
@@ -992,9 +1032,24 @@ export async function commitDouyinImport(
       }
     }
   }
+  if (preview.skippedOrderErrors?.length) {
+    const sample = preview.skippedOrderErrors.slice(0, 6).map((e) => `${e.externalOrderId}(${e.reason})`).join("；");
+    const firstKey = preview.skippedOrderErrors[0]!.parentExternalOrderId || preview.skippedOrderErrors[0]!.externalOrderId;
+    await ensureCriticalAlertTicket(db, {
+      _id: `tkt_dy_poison_sku_${firstKey}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: firstKey, nowUtcMs: now,
+      content: `抖店进件已整父单隔离 ${preview.skippedOrderErrors.length} 条缺码/未上架款号订单（其余健康订单正常入库）：${sample}`,
+    });
+    await emitAdminSystemAlert(db, {
+      alertId: `alrt_dy_poison_sku_${firstKey}`,
+      scene: "douyin_poison_sku",
+      payload: { relatedId: firstKey, isolatedCount: preview.skippedOrderErrors.length, detail: sample },
+      nowUtcMs: now,
+    });
+  }
   return {
     createdPackages, mergedOrders, cancelledPreMake, cancelledInMake, earlyRefundChoiceQueued, heldForRiskReview, pendingReviewHeld, autoUnfrozenCount,
     cancelPickupPendingPackageIds: [...new Set(cancelPickupPendingPackageIds)], inTransitInterceptPackageIds: [...new Set(inTransitInterceptPackageIds)],
     signedReturnPendingPackageIds: [...new Set(signedReturnPendingPackageIds)], ...logCounts, needsAdminRefundExternalIds,
+    ...(preview.skippedOrderErrors?.length ? { skippedOrderErrors: preview.skippedOrderErrors } : {}),
   };
 }

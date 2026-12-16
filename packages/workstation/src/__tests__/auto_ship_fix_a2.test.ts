@@ -724,7 +724,9 @@ test("[P0-06 & P0-10] fixed 30d aftersale window, >160 queryAftersalesByOrderIds
       }),
     }),
   });
-  await assert.rejects(() => drvMissingSku.pullOrdersAndAftersales(), /缺商家编码/);
+  const missingRes = await drvMissingSku.pullOrdersAndAftersales();
+  assert.equal(missingRes.ordersCount, 0);
+  assert.deepEqual(missingRes.missingSkuOrderIds, ["6948999000000000001"]);
   assert.equal(cloudCommitted, false);
 });
 

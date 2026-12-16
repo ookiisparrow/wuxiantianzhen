@@ -11,9 +11,15 @@ import { pushToMapList } from "../../kit/orderLifecycle.ts";
 
 export type { DouyinLogisticsCsvRow, DouyinOrderCsvRow, DouyinRefundCsvRow, DouyinShippingBillInputRow };
 
+export interface DouyinSkippedOrderError {
+  externalOrderId: string;
+  parentExternalOrderId?: string;
+  reason: string;
+}
 export interface DouyinImportPreview {
   valid: boolean; blockingErrors: string[]; newOrderCount: number;
   mergedIntoExistingPkgCount: number; refundSignalsCount: number; logisticsUpdatesCount: number;
+  skippedOrderErrors?: DouyinSkippedOrderError[];
 }
 export type MultiPackageRiskLevel = "single" | "same_sku" | "mixed_sku" | "collision_high_risk";
 export interface DoudianDispatchGroup {

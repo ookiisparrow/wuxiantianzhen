@@ -43,7 +43,7 @@ export function createAdminApiClient(opts: AdminClientOptions) {
       }),
     getOverview: () => invoke("admin.overview"),
     previewDouyinCsv: (p: DouyinCsvParams) => invoke("admin.previewDouyinCsv", p),
-    commitDouyinCsv: (p: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number; autoDispatchNow?: boolean }) =>
+    commitDouyinCsv: (p: DouyinCsvParams & { doudianShopId?: string; dispatchableAtMs?: number; autoDispatchNow?: boolean; skipCoolingOff?: boolean }) =>
       invoke("admin.commitDouyinCsv", p),
     holdPackage: (p: { packageId: string; reason?: string }) => invoke("admin.holdPackage", p),
     releaseManualHold: (p: { packageId: string; reason?: string }) => invoke("admin.releaseManualHold", p),

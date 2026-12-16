@@ -59,6 +59,7 @@ import {
   type LiveDoudianWriteTarget,
   type RiskForensicsStore,
 } from "./ego/riskForensics.ts";
+import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./engine/poisonOrderAlerts.ts";
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import {
   CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD,
@@ -2454,25 +2455,21 @@ export class WorkstationAutopilotEngine {
       let csvPostIngestHandled = false;
       if (useScheduledCsv) {
         let scan = await this.executeHotFolderScanWithLock(token, { deferPostIngest: true });
+        const qAlert1 = scan.quarantinedFiles?.length ? buildQuarantinedCsvAlertSpec(scan.quarantinedFiles) : null;
+        if (qAlert1) { this.pushException({ kind: "system_error", severity: "critical", title: qAlert1.cardTitle, detail: qAlert1.detail }); this.notifyHumanAlert(qAlert1.alertType, qAlert1.alertTitle, qAlert1.detail, "critical", qAlert1.dedupeKey); }
         if (scan.errors.length > 0) {
+          if (scan.committedRefundExternalIds.length > 0) await this.handleCsvHotFolderPostIngest(token, scan, { skipAutoCancel: true });
           const errText = `热文件夹 CSV 解析或入库失败：${scan.errors.slice(0, 3).join("；")}`;
           this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "hotfolder_scan");
           throw new Error(errText);
         }
-        let totalCommittedOrders = scan.committedOrders;
-        let totalCommittedRefunds = scan.committedRefunds;
-        let anyCsvCommitted =
-          scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") ||
-          scan.committedOrders > 0 ||
-          scan.committedRefunds > 0;
+        let totalCommittedOrders = scan.committedOrders, totalCommittedRefunds = scan.committedRefunds;
+        let anyCsvCommitted = scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0;
         const mergedRefundExternalIds = new Set<string>(scan.committedRefundExternalIds);
         const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
         if (!(scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds")) && !this.riskPaused) {
           const validOrdResume = this.getValidPendingExportTaskId("orders");
-          const ordRes = await this.runExportAndIngestInternal(token, "orders", undefined, {
-            skipHotFolderScan: true,
-            ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}),
-          });
+          const ordRes = await this.runExportAndIngestInternal(token, "orders", undefined, { skipHotFolderScan: true, ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}) });
           if (ordRes.status === "failed") {
             const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`;
             this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders");
@@ -2480,55 +2477,32 @@ export class WorkstationAutopilotEngine {
           }
           const validAfterResume = this.getValidPendingExportTaskId("aftersales");
           const afterRes = !this.riskPaused
-            ? await this.runExportAndIngestInternal(token, "aftersales", 30, {
-                skipHotFolderScan: true,
-                ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}),
-              })
+            ? await this.runExportAndIngestInternal(token, "aftersales", 30, { skipHotFolderScan: true, ...(validAfterResume ? { resumeTaskId: validAfterResume } : {}) })
             : undefined;
           if (afterRes?.status === "failed") {
             const errText = `抖店 aftersales 导出失败：${afterRes.reason ?? "未知原因"}`;
             this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "aftersales");
             throw new Error(errText);
           }
-          const waitingQueuedOrders =
-            ordRes.status === "queued" &&
-            scan.deferredUnpairedOrders.length === 0 &&
-            !scan.ingestedFiles.some((f) => f.kind === "orders");
-          const waitingQueuedAftersales =
-            afterRes?.status === "queued" &&
-            !scan.ingestedFiles.some((f) => f.kind === "refunds");
-          if (
-            (ordRes.status === "downloaded" || afterRes?.status === "downloaded") &&
-            !waitingQueuedOrders &&
-            !waitingQueuedAftersales &&
-            !this.riskPaused
-          ) {
+          const waitingQueuedOrders = ordRes.status === "queued" && scan.deferredUnpairedOrders.length === 0 && !scan.ingestedFiles.some((f) => f.kind === "orders");
+          const waitingQueuedAftersales = afterRes?.status === "queued" && !scan.ingestedFiles.some((f) => f.kind === "refunds");
+          if ((ordRes.status === "downloaded" || afterRes?.status === "downloaded") && !waitingQueuedOrders && !waitingQueuedAftersales && !this.riskPaused) {
             scan = await this.executeHotFolderScanWithLock(token, { deferPostIngest: true });
-            totalCommittedOrders += scan.committedOrders;
-            totalCommittedRefunds += scan.committedRefunds;
-            if (
-              scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") ||
-              scan.committedOrders > 0 ||
-              scan.committedRefunds > 0
-            ) {
-              anyCsvCommitted = true;
-            }
+            totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
+            if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
             for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
             for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
+            const qAlert2 = scan.quarantinedFiles?.length ? buildQuarantinedCsvAlertSpec(scan.quarantinedFiles) : null;
+            if (qAlert2) { this.pushException({ kind: "system_error", severity: "critical", title: qAlert2.cardTitle, detail: qAlert2.detail }); this.notifyHumanAlert(qAlert2.alertType, qAlert2.alertTitle, qAlert2.detail, "critical", qAlert2.dedupeKey); }
             if (scan.errors.length > 0) {
+              if (mergedRefundExternalIds.size > 0) await this.handleCsvHotFolderPostIngest(token, { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], cancelPickupPendingPackageIds: [...mergedCancelPickupIds] }, { skipAutoCancel: true });
               const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
               this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
               throw new Error(errText);
             }
           }
         }
-        const combinedScan: CsvHotFolderScanResult = {
-          ...scan,
-          committedOrders: totalCommittedOrders,
-          committedRefunds: totalCommittedRefunds,
-          committedRefundExternalIds: [...mergedRefundExternalIds],
-          cancelPickupPendingPackageIds: [...mergedCancelPickupIds],
-        };
+        const combinedScan: CsvHotFolderScanResult = { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], cancelPickupPendingPackageIds: [...mergedCancelPickupIds] };
         const { highRiskMakingRefunds, highRiskMakingRefundCards } = await this.handleCsvHotFolderPostIngest(token, combinedScan, { skipAutoCancel: true });
         csvPostIngestHandled = true;
         res = {
@@ -2536,14 +2510,7 @@ export class WorkstationAutopilotEngine {
           skippedClosedAftersales: 0, highRiskMakingRefunds,
           ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
           captureMetrics: { orderPagesCaptured: 0, orderCaptureMethod: "scheduled_csv", aftersalePagesCaptured: 0, aftersaleCaptureMethod: "scheduled_csv", durationMs: Math.max(0, this.nowFn() - startedAt) },
-          committedSummary: {
-            createdPackages: totalCommittedOrders,
-            mergedOrders: 0,
-            cancelledPreMake: 0,
-            ...(anyCsvCommitted || mergedCancelPickupIds.size > 0
-              ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] }
-              : {}),
-          },
+          committedSummary: { createdPackages: totalCommittedOrders, mergedOrders: 0, cancelledPreMake: 0, ...(anyCsvCommitted || mergedCancelPickupIds.size > 0 ? { cancelPickupPendingPackageIds: [...mergedCancelPickupIds] } : {}) },
         };
       } else {
         try {
@@ -2623,6 +2590,7 @@ export class WorkstationAutopilotEngine {
         : `订单售后同步完成：订单 ${res.ordersCount}，有效售后 ${res.aftersalesCount}，高危制作中退单 ${res.highRiskMakingRefunds.length}`);
       return res;
     }, { suppressOnIdleOnSuccess: suppressFirstIdle });
+    for (const sp of buildPoisonOrderAlertSpecs(orders)) { this.log("warn", sp.detail); this.pushException({ kind: "system_error", severity: "critical", title: sp.cardTitle, detail: sp.detail }); this.notifyHumanAlert(sp.alertType, sp.alertTitle, sp.detail, "critical", sp.dedupeKey); this.emit(); }
     if (opts?.pullOnly) return { orders };
     if (!this.config.enableAutoStockCruise || !this.cloud || this.riskPaused || this.manualStopped || this.isRunning()) {
       this.fireOnIdleIfReady();

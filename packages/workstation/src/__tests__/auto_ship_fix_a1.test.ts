@@ -141,7 +141,9 @@ test("[P0-08a] csvHotFolder fails closed without archiving or committing when an
 
       assert.equal(res.errors.length, 1, `${tc.name}: expected 1 error`);
       assert.match(res.errors[0]!, tc.warnPat, tc.name);
-      assert.equal(fs.existsSync(badPath), true, `${tc.name}: bad file must NOT be archived`);
+      assert.equal(fs.existsSync(badPath), false, `${tc.name}: bad file must be moved out of hot folder into quarantine`);
+      const qEntry = res.quarantinedFiles?.find((q) => q.fileName === tc.fileName);
+      assert.ok(qEntry && fs.existsSync(qEntry.targetPath), `${tc.name}: bad file must be preserved in quarantine/`);
       assert.equal(fs.existsSync(path.join(tmpDir, "processed", tc.fileName)), false, tc.name);
       assert.equal(committedOrdersSeen, 0, `${tc.name}: bad file must NOT partially commit orders`);
       assert.equal(res.committedOrders, 0);

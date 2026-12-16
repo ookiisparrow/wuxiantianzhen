@@ -475,7 +475,9 @@ test("W2B-08 (S1-9): order missing skuCode still fetches aftersaleList and commi
     }),
   });
 
-  await assert.rejects(() => driver.pullOrdersAndAftersales({ forceFull: true }), /缺商家编码/);
+  const missingPullRes = await driver.pullOrdersAndAftersales({ forceFull: true });
+  assert.equal(missingPullRes.ordersCount, 0);
+  assert.deepEqual(missingPullRes.missingSkuOrderIds, ["6950000000000009999"]);
   const pkgAfter = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
   const missingIdx = await db.get(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6950000000000009999"));
   assert.equal(aftersaleCalls, 1);

@@ -37,6 +37,7 @@ export interface CsvHotFolderDeferredOrderFile { fileName: string; sha256: strin
 export interface CsvHotFolderScanResult {
   scannedFiles: number; skippedDuplicateFiles: number; ingestedFiles: CsvHotFolderIngestedFile[];
   deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[]; warnings: string[]; errors: string[];
+  quarantinedFiles?: Array<{ fileName: string; targetPath: string; reason: string }>;
   committedOrders: number; committedRefunds: number; committedLogistics: number; committedBills: number;
   committedRefundExternalIds: string[];
   cancelPickupPendingPackageIds: string[]; nextProcessedHashes: Record<string, number>;
@@ -68,6 +69,27 @@ function archiveFileSafely(hotFolderDir: string, filePath: string, fileName: str
   catch (err) {
     if (err && typeof err === "object" && (err as { code?: unknown }).code === "EXDEV") { fs.copyFileSync(filePath, targetPath); fs.unlinkSync(filePath); return; }
     throw err;
+  }
+}
+
+function quarantineFileSafely(
+  hotFolderDir: string, filePath: string, fileName: string, sha256: string, nowMs: number,
+): { targetPath?: string; error?: string } {
+  if (!fs.existsSync(filePath)) return {};
+  const quarantineDir = path.join(hotFolderDir, "quarantine");
+  const parsed = path.parse(fileName), stamp = new Date(nowMs).toISOString().replace(/[-:.TZ]/g, "");
+  let targetPath = path.join(quarantineDir, `${parsed.name}.${stamp}.${sha256.slice(0, 8)}${parsed.ext}`);
+  for (let i = 1; fs.existsSync(targetPath); i++) targetPath = path.join(quarantineDir, `${parsed.name}.${stamp}.${sha256.slice(0, 8)}.${i}${parsed.ext}`);
+  try {
+    fs.mkdirSync(quarantineDir, { recursive: true });
+    try { fs.renameSync(filePath, targetPath); }
+    catch (err) {
+      if (err && typeof err === "object" && (err as { code?: unknown }).code === "EXDEV") { fs.copyFileSync(filePath, targetPath); fs.unlinkSync(filePath); }
+      else throw err;
+    }
+    return { targetPath };
+  } catch (err) {
+    return { error: errMsg(err) };
   }
 }
 
@@ -133,7 +155,14 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   const workingHashes: Record<string, number> = { ...(sanitizeProcessedCsvHashes(opts.processedHashes, MAX_PROCESSED_CSV_HASHES) ?? {}) };
   let hashesChanged = false, skippedDuplicateFiles = 0, committedOrders = 0, committedRefunds = 0, committedLogistics = 0, committedBills = 0;
   const ingestedFiles: CsvHotFolderIngestedFile[] = [], deferredUnpairedOrders: CsvHotFolderDeferredOrderFile[] = [];
+  const quarantinedFiles: Array<{ fileName: string; targetPath: string; reason: string }> = [];
   const warnings: string[] = [], errors: string[] = [], cancelPickupSet = new Set<string>();
+  const recordQuarantine = (filePath: string, fileName: string, sha256: string, reason: string) => {
+    errors.push(`${fileName}: ${reason}`);
+    const q = quarantineFileSafely(opts.hotFolderDir, filePath, fileName, sha256, nowFn());
+    if (q.targetPath) quarantinedFiles.push({ fileName, targetPath: q.targetPath, reason });
+    else if (q.error) errors.push(`${fileName}: 隔离失败 (${q.error})`);
+  };
   const candidates = listCandidateFiles(opts.hotFolderDir);
   const ordersFiles: ParsedOrdersFile[] = [], refundsFiles: ParsedRefundsFile[] = [], logisticsFiles: ParsedLogisticsFile[] = [], shippingBillFiles: ParsedBillsFile[] = [];
 
@@ -159,11 +188,11 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     try { bundle = parseDouyinSpreadsheetBuffer(bytes, c.fileName, (buf, maxBytes) => zlib.inflateRawSync(buf, { maxOutputLength: maxBytes ?? 50 * 1024 * 1024 })); }
     catch (err) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
-      errors.push(`${c.fileName}: 解析表格失败 (${errMsg(err)})`);
+      recordQuarantine(c.filePath, c.fileName, sha256, `解析表格失败 (${errMsg(err)})`);
       continue;
     }
     if (isDuplicateHash && bundle.kind !== "refunds") { skippedDuplicateFiles++; continue; }
-    if (bundle.kind === "unknown") { errors.push(`${c.fileName}: ${bundle.warnings.length ? bundle.warnings.join("；") : "未能识别抖店导出表类型"}`); continue; }
+    if (bundle.kind === "unknown") { recordQuarantine(c.filePath, c.fileName, sha256, bundle.warnings.length ? bundle.warnings.join("；") : "未能识别抖店导出表类型"); continue; }
     const parsedRowCount = bundle.kind === "orders" ? (bundle.orderRows ?? []).length
       : bundle.kind === "refunds" ? (bundle.refundRows ?? []).length + (bundle.closedRefundExternalIds ?? []).length
       : bundle.kind === "logistics" ? (bundle.logisticsRows ?? []).length : (bundle.shippingBillRows ?? []).length;
@@ -171,12 +200,12 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     const fatalWarnings = bundle.warnings.filter((w) => FATAL_WARN_RE.test(w));
     if (bundleErrors.length > 0 || fatalWarnings.length > 0) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
-      errors.push(`${c.fileName}: ${[...bundleErrors, ...fatalWarnings, ...bundle.warnings.filter((w) => !FATAL_WARN_RE.test(w))].join("；")}`);
+      recordQuarantine(c.filePath, c.fileName, sha256, [...bundleErrors, ...fatalWarnings, ...bundle.warnings.filter((w) => !FATAL_WARN_RE.test(w))].join("；"));
       continue;
     }
     if (bundle.warnings.length > 0 && parsedRowCount === 0) {
       if (isDuplicateHash) { skippedDuplicateFiles++; continue; }
-      errors.push(`${c.fileName}: 无有效可入库行 (${bundle.warnings.join("；")})`);
+      recordQuarantine(c.filePath, c.fileName, sha256, `无有效可入库行 (${bundle.warnings.join("；")})`);
       continue;
     }
     const fileWarnings = bundle.warnings.length > 0 ? [...bundle.warnings] : undefined;
@@ -256,9 +285,16 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
 
   let committedRefundExternalIds: string[] = [];
   if (pairedOrdersFiles.length > 0 || activeRefundsFiles.length > 0) {
-    const orderByExt = new Map<string, ParsedDouyinOrderCsvRow>();
-    for (const f of pairedOrdersFiles) for (const r of f.rows) { const id = r.externalOrderId.trim(); if (id) { orderByExt.delete(id); orderByExt.set(id, r); } }
-    const mergedOrders = [...orderByExt.values()];
+    const mergedOrders: ParsedDouyinOrderCsvRow[] = [];
+    const seenExactOrderRows = new Set<string>();
+    for (const f of pairedOrdersFiles) for (const r of f.rows) {
+      const id = r.externalOrderId.trim();
+      if (!id) continue;
+      const exactKey = [id, r.parentExternalOrderId?.trim() ?? "", r.skuCode.trim(), r.qty, r.paidFen].join("|");
+      if (seenExactOrderRows.has(exactKey)) continue;
+      seenExactOrderRows.add(exactKey);
+      mergedOrders.push(r);
+    }
     const seenRefund = new Set<string>(), activeDirectIds = new Set<string>(), activeAllIds = new Set<string>(), closedEntryMap = new Map<string, ParsedClosedRefundEntry>(), mergedRefunds: ParsedDouyinRefundCsvRow[] = [];
     for (const f of activeRefundsFiles) {
       for (const r of f.rows) {
@@ -302,16 +338,25 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       pairCommitOk = false;
       errors.push("缺少云端客户端（cloud 未配置），拒绝入库与归档表格文件");
     } else if (mergedOrders.length > 0 || mergedRefunds.length > 0 || closedEntries.length > 0) {
+      let refundPhaseCommitted = false;
       try {
         const summary = await commitDouyinBatchToCloud({
           cloud: opts.cloud, orderRows: mergedOrders, refundRows: mergedRefunds,
           closedRefundExternalIds: closedIds, closedRefundEntries: closedEntries,
           doudianShopId, chunkSize, closedChunkSize: chunkSize, skipWhenAllEmpty: true,
+          onRefundPhaseCommitted: () => { refundPhaseCommitted = true; },
         });
         for (const id of summary.cancelPickupPendingPackageIds ?? []) cancelPickupSet.add(id);
         committedOrders += mergedOrders.length; committedRefunds += mergedRefunds.length;
         committedRefundExternalIds = [...activeAllIds];
-      } catch (err) { pairCommitOk = false; errors.push(`订单/售后批次入库失败: ${errMsg(err)}`); }
+      } catch (err) {
+        pairCommitOk = false;
+        errors.push(`订单/售后批次入库失败: ${errMsg(err)}`);
+        if (refundPhaseCommitted) {
+          committedRefunds += mergedRefunds.length;
+          committedRefundExternalIds = [...activeAllIds];
+        }
+      }
     }
     if (pairCommitOk) {
       for (const f of pairedOrdersFiles) markCommitted(f);
@@ -403,6 +448,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   if (hashesChanged) opts.onProcessedHashesChange?.(nextProcessedHashes);
   return {
     scannedFiles: candidates.length, skippedDuplicateFiles, ingestedFiles, deferredUnpairedOrders, warnings, errors,
+    ...(quarantinedFiles.length > 0 ? { quarantinedFiles } : {}),
     committedOrders, committedRefunds, committedLogistics, committedBills,
     committedRefundExternalIds,
     cancelPickupPendingPackageIds: [...cancelPickupSet], nextProcessedHashes,

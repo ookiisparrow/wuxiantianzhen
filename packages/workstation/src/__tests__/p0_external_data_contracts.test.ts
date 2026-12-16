@@ -230,14 +230,17 @@ void test("P0-5.2: multi-item orders forbid fabricated _1/_2 child IDs and pullO
     }),
   });
   const driver = new DoudianEgoCdpDriver({ transport, cloud });
-  await assert.rejects(
-    () => driver.pullOrdersAndAftersales(),
-    /多商品订单缺少唯一子订单号.*6960000000000007000.*Fail-Closed/,
-  );
-  assert.equal(commitCalls.length, 1, "refundRows MUST still be committed before throwing Fail-Closed");
-  assert.deepEqual(commitCalls[0]?.orderRows, [], "orderRows must NOT be committed when any multi-item order lacks unique child IDs");
-  assert.equal(commitCalls[0]?.autoDispatchNow, false);
+  const pullRes = await driver.pullOrdersAndAftersales();
+  assert.equal(pullRes.ordersCount, 1, "healthy order 6001 must still be admitted while poison order 7000 is isolated");
+  assert.deepEqual(pullRes.isolatedOrderIds, ["6960000000000007000"]);
+  assert.equal(commitCalls.length, 2, "refundRows commit first, followed by healthy orderRows chunk");
   assert.equal(commitCalls[0]?.refundRows?.[0]?.externalOrderId, "6960000000000009999");
+  assert.equal(commitCalls[0]?.autoDispatchNow, false);
+  assert.deepEqual(
+    ((commitCalls[1]?.orderRows as Array<{ externalOrderId: string }>) ?? []).map((r) => r.externalOrderId),
+    ["6960000000000006001"],
+    "only healthy order 6001 is committed; bad multi-item order 7000 is isolated",
+  );
 });
 
 void test("P0-5.3: orders export script in node:vm fails closed when /order/torder/export omits task_id and never touches /order/torder/exportHistory", async () => {

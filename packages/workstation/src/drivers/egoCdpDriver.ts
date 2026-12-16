@@ -843,6 +843,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     let orderCap: PassiveCaptureResult | undefined;
     let orderRows: ReturnType<typeof mergeDoudianOrderResponses>["rows"] = [];
     let skippedMissingSkuCount = 0;
+    let missingSkuOrderIds: string[] = [];
     let skippedMissingChildIdCount = 0;
     let missingChildIdOrderIds: string[] = [];
     let skippedInvalidFieldCount = 0;
@@ -850,14 +851,15 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     if (!skipOrderList) {
       orderCap = await this.captureEndpoint("orderList", "订单列表", { paginate: true, maxPages: 50, preferMaxPageSize: true });
       const merged = mergeDoudianOrderResponses(assertValidOrderCapture(orderCap, "抓单拦退"));
-      const mergedExtra = merged as { skippedInvalidFieldCount?: number; invalidFieldOrderIds?: string[] };
       skippedMissingSkuCount = merged.skippedMissingSkuCount;
+      missingSkuOrderIds = merged.missingSkuOrderIds ?? [];
       skippedMissingChildIdCount = merged.skippedMissingChildIdCount ?? 0;
       missingChildIdOrderIds = merged.missingChildIdOrderIds ?? [];
-      skippedInvalidFieldCount = mergedExtra.skippedInvalidFieldCount ?? 0;
-      invalidFieldOrderIds = mergedExtra.invalidFieldOrderIds ?? [];
+      skippedInvalidFieldCount = merged.skippedInvalidFieldCount ?? 0;
+      invalidFieldOrderIds = merged.invalidFieldOrderIds ?? [];
       await this.rememberSkuProductIds(merged.skuProductIds);
-      if (skippedMissingSkuCount === 0 && skippedMissingChildIdCount === 0 && skippedInvalidFieldCount === 0) orderRows = merged.rows;
+      const poisonSet = new Set([...missingSkuOrderIds, ...missingChildIdOrderIds, ...invalidFieldOrderIds]);
+      orderRows = merged.rows.filter((r) => !poisonSet.has(r.externalOrderId) && !(r.parentExternalOrderId && poisonSet.has(r.parentExternalOrderId)));
     }
 
     const afterStart30dSec = nowSec - 30 * 86400;
@@ -874,7 +876,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     const highRiskMakingRefundCards: Record<string, OrderFulfillmentCard> = {};
     let committedSummary: OrdersPullResult["committedSummary"];
 
-    const hasOrderBlockingError = skippedMissingSkuCount > 0 || skippedMissingChildIdCount > 0 || skippedInvalidFieldCount > 0;
+    const hasOrderPoison = skippedMissingSkuCount > 0 || skippedMissingChildIdCount > 0 || skippedInvalidFieldCount > 0;
     if (this.opts.cloud) {
       if (refundRows.length > 0) {
         const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
@@ -890,29 +892,21 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }
       committedSummary = await commitDouyinBatchToCloud({
         cloud: this.opts.cloud,
-        orderRows: hasOrderBlockingError ? [] : orderRows,
+        orderRows,
         refundRows,
         closedRefundExternalIds: afterMerged.closedOrderIds ?? [],
         closedRefundEntries: afterMerged.closedEntries ?? [],
         doudianShopId: this.getCurrentShopId(),
         chunkSize: 250,
         closedChunkSize: 500,
-        autoDispatchNow: !hasOrderBlockingError,
-        skipWhenAllEmpty: hasOrderBlockingError,
+        autoDispatchNow: !hasOrderPoison || orderRows.length > 0,
+        skipWhenAllEmpty: hasOrderPoison,
       });
     }
 
     const nextWm = afterCap.newestItemEpochSec;
     if (nextWm) this.updateSyncCursors({ aftersaleWatermarkSec: nextWm });
-    if (skippedMissingSkuCount > 0) {
-      throw new Error(`抓单发现 ${skippedMissingSkuCount} 笔订单缺商家编码，按 Fail-Closed 中止入库，请先到抖店补全商品商家编码`);
-    }
-    if (skippedMissingChildIdCount > 0) {
-      throw new Error(`抓单发现 ${skippedMissingChildIdCount} 笔多商品订单缺少唯一子订单号（${missingChildIdOrderIds.slice(0, 3).join("、")}），按 Fail-Closed 中止订单入库，禁止按数组下标伪造子单号`);
-    }
-    if (skippedInvalidFieldCount > 0) {
-      throw new Error(`抓单发现 ${skippedInvalidFieldCount} 笔订单存在非法数量或金额字段（${invalidFieldOrderIds.slice(0, 3).join("、")}），按 Fail-Closed 中止订单入库`);
-    }
+    const isolatedOrderIds = [...new Set([...missingChildIdOrderIds, ...invalidFieldOrderIds])];
     this.completedInitialAftersalePull = true;
     if (currentProbe?.ok) opts?.onSyncedDeltaProbe?.(currentProbe);
 
@@ -932,6 +926,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       aftersalesCount: refundRows.length,
       skippedClosedAftersales: afterMerged.skippedClosedCount,
       highRiskMakingRefunds,
+      ...(missingSkuOrderIds.length > 0 ? { missingSkuOrderIds } : {}),
+      ...(isolatedOrderIds.length > 0 ? { isolatedOrderIds } : {}),
       ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
       captureMetrics: {
         orderPagesCaptured: skipOrderList ? 0 : (orderCap?.pagesCaptured ?? 1),

@@ -196,6 +196,7 @@ export interface ParsedOrderListResult {
   rows: DouyinOrderCsvRow[];
   totalCount?: number;
   skippedMissingSkuCount: number;
+  missingSkuOrderIds?: string[];
   skippedMissingChildIdCount?: number;
   missingChildIdOrderIds?: string[];
   skippedInvalidFieldCount?: number;
@@ -315,6 +316,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
   const rows: DouyinOrderCsvRow[] = [];
   const skuProductIds: Record<string, string> = {};
   let skippedMissingSkuCount = 0;
+  const missingSkuOrderIds: string[] = [];
   let skippedMissingChildIdCount = 0;
   const missingChildIdOrderIds: string[] = [];
   let skippedInvalidFieldCount = 0;
@@ -416,8 +418,9 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     }
     const totalPayFen = parsedTotalPayFen!;
 
-    for (let idx = 0; idx < items.length; idx++) {
-      const it = items[idx]!;
+    const itemSkuCodes = new Map<Record<string, unknown>, string>();
+    let parentMissingSku = false;
+    for (const it of items) {
       if (isClosedDoudianChildSkuItem(it)) continue;
       const propSku = Array.isArray(it.properties)
         ? (it.properties.find((p) => isRecord(p) && asStr(p.key ?? p.name) === "merchant_sku_code") as Record<string, unknown> | undefined)
@@ -425,7 +428,19 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
       const propSkuVal = propSku ? asStr(propSku.value ?? propSku.text ?? propSku.content).replace(/^(?:商家编码|SKU编码|货号)[：:\s]*/i, "").trim() : "";
       const skuCode = asStr(it.merchant_sku_code) || asStr(it.code) || asStr(it.out_sku_id) || asStr(it.out_product_id) ||
         propSkuVal || extractSkuCodeFromOrderRowText(asStr(it.product_name ?? it.name ?? it.title));
-      if (!skuCode) { skippedMissingSkuCount++; continue; }
+      if (!skuCode) { parentMissingSku = true; break; }
+      itemSkuCodes.set(it, skuCode);
+    }
+    if (parentMissingSku) {
+      skippedMissingSkuCount++;
+      missingSkuOrderIds.push(shopOrderId);
+      continue;
+    }
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx]!;
+      if (isClosedDoudianChildSkuItem(it)) continue;
+      const skuCode = itemSkuCodes.get(it)!;
 
       const itemPid = asStr(it.product_id ?? it.product_id_str);
       if (itemPid) skuProductIds[skuCode.trim().toUpperCase()] = itemPid;
@@ -477,6 +492,7 @@ export function parseDoudianOrderSearchListJson(payload: unknown): ParsedOrderLi
     rows,
     ...(totalCount !== undefined ? { totalCount } : {}),
     skippedMissingSkuCount,
+    ...(missingSkuOrderIds.length > 0 ? { missingSkuOrderIds } : {}),
     ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
     ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
     ...(skippedNonPendingStatusCount > 0 ? { skippedNonPendingStatusCount, nonPendingStatusSamples, ...(allNonPendingExport ? { allNonPendingExport: true } : {}), warnings } : {}),
@@ -977,6 +993,7 @@ export function mergeDoudianProductResponses(responses: ReadonlyArray<{ url?: st
 export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: string; body: unknown }>): ParsedOrderListResult {
   const byOrderId = new Map<string, DouyinOrderCsvRow>();
   const skuProductIds: Record<string, string> = {};
+  const missingSkuOrderIdSet = new Set<string>();
   const missingChildIdOrderIdSet = new Set<string>();
   const invalidFieldOrderIdSet = new Set<string>();
   const nonPendingSampleSet = new Set<string>();
@@ -985,6 +1002,7 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
     const p = parseDoudianOrderSearchListJson(r.body);
     if (p.totalCount !== undefined) totalCount = totalCount === undefined ? p.totalCount : Math.max(totalCount, p.totalCount);
     skippedMissingSkuCount += p.skippedMissingSkuCount;
+    for (const oid of p.missingSkuOrderIds ?? []) if (oid) missingSkuOrderIdSet.add(oid);
     skippedMissingChildIdCount += p.skippedMissingChildIdCount ?? 0;
     for (const oid of p.missingChildIdOrderIds ?? []) if (oid) missingChildIdOrderIdSet.add(oid);
     skippedInvalidFieldCount += p.skippedInvalidFieldCount ?? 0;
@@ -994,10 +1012,12 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
     for (const [k, v] of Object.entries(p.skuProductIds ?? {})) if (k && v) skuProductIds[k] = v;
     for (const row of p.rows) byOrderId.set(row.externalOrderId, row);
   }
+  const missingSkuOrderIds = [...missingSkuOrderIdSet];
   const missingChildIdOrderIds = [...missingChildIdOrderIdSet];
   const invalidFieldOrderIds = [...invalidFieldOrderIdSet];
   const nonPendingStatusSamples = [...nonPendingSampleSet];
-  const rows = [...byOrderId.values()];
+  const poisonParentSet = new Set([...missingSkuOrderIdSet, ...missingChildIdOrderIdSet, ...invalidFieldOrderIdSet]);
+  const rows = [...byOrderId.values()].filter((r) => !poisonParentSet.has(r.externalOrderId) && !(r.parentExternalOrderId && poisonParentSet.has(r.parentExternalOrderId)));
   const allNonPendingExport = rows.length === 0 && skippedNonPendingStatusCount > 0;
   const warnings: string[] = [];
   if (skippedNonPendingStatusCount > 0) {
@@ -1012,6 +1032,7 @@ export function mergeDoudianOrderResponses(responses: ReadonlyArray<{ url?: stri
     rows,
     ...(totalCount !== undefined ? { totalCount } : {}),
     skippedMissingSkuCount,
+    ...(missingSkuOrderIds.length > 0 ? { missingSkuOrderIds } : {}),
     ...(skippedMissingChildIdCount > 0 ? { skippedMissingChildIdCount, missingChildIdOrderIds } : {}),
     ...(skippedInvalidFieldCount > 0 ? { skippedInvalidFieldCount, invalidFieldOrderIds } : {}),
     ...(skippedNonPendingStatusCount > 0 ? { skippedNonPendingStatusCount, nonPendingStatusSamples, ...(allNonPendingExport ? { allNonPendingExport: true } : {}), warnings } : {}),
