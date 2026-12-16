@@ -494,3 +494,66 @@ test("Ratchet guard (all 6 packages): swallowed-error scanner catches silent ret
   );
   assert.equal(malformedEx.invalidExemptions.length, 1);
 });
+
+test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green tests both statically and at runtime", async () => {
+  const os = await import("node:os");
+  const hygieneUrl = pathToFileURL(path.join(ROOT, "scripts/audit/test-hygiene.mjs")).href;
+  const runnerUrl = pathToFileURL(path.join(ROOT, "scripts/run-tests.mjs")).href;
+  const { checkTestHygiene, scanTestFileHygiene } = (await import(hygieneUrl)) as {
+    checkTestHygiene: () => { ok: boolean; scannedFiles: number; violations: string[] };
+    scanTestFileHygiene: (src: string, rel?: string) => string[];
+  };
+  const { runStrictTests } = (await import(runnerUrl)) as {
+    runStrictTests: (files: string[], opts?: { quiet?: boolean }) => { ok: boolean; summary: { skipped: number | null; pass: number | null }; reasons: string[] };
+  };
+
+  // 1) Live repo passes cleanly
+  const live = checkTestHygiene();
+  assert.equal(live.ok, true, live.violations.join("\n"));
+  assert.ok(live.scannedFiles >= 100);
+
+  // 2) Static RED proofs on real historical patterns from wip/pre-correct-20261216
+  assert.ok(scanTestFileHygiene(`test.skip("bug", () => { assert.equal(1, 2); });`, "a.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`test("x", (t) => { t.skip("darwin only"); assert.equal(1, 1); });`, "b.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`test("x", { skip: true }, () => { assert.equal(1, 1); });`, "c.test.ts").length >= 1);
+  assert.ok(
+    scanTestFileHygiene(
+      `// M4-01 是产品拍板项，这里只做当前行为刻画，不断言“应当降级”。\ntest("m4", () => { assert.equal(1, 1, "当前实现把 collision_high_risk 按 full_auto 下发"); });`,
+      "d.test.ts",
+    ).length >= 2,
+  );
+  assert.ok(
+    scanTestFileHygiene(
+      `test("M3-06 观察：签约预置袋码（产品选择，未断言拒绝）", () => { assert.equal(1, 1); });`,
+      "e.test.ts",
+    ).length >= 2,
+  );
+  assert.ok(scanTestFileHygiene(`test("empty", () => { const x = 1; void x; });`, "f.test.ts").length >= 1);
+
+  // 3) Runtime RED -> GREEN proof via strict runner
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-strict-test-"));
+  try {
+    const skippedFile = path.join(tmpDir, "skipped.test.mjs");
+    fs.writeFileSync(
+      skippedFile,
+      `import test from "node:test"; import assert from "node:assert/strict";\ntest("ok", () => assert.equal(1, 1));\ntest.skip("hidden bug", () => assert.equal(1, 2));\n`,
+      "utf8",
+    );
+    const badRun = runStrictTests([skippedFile], { quiet: true });
+    assert.equal(badRun.ok, false, "Strict test runner must fail when any test is skipped");
+    assert.equal(badRun.summary.skipped, 1);
+
+    const cleanFile = path.join(tmpDir, "clean.test.mjs");
+    fs.writeFileSync(
+      cleanFile,
+      `import test from "node:test"; import assert from "node:assert/strict";\ntest("ok", () => assert.equal(1, 1));\n`,
+      "utf8",
+    );
+    const goodRun = runStrictTests([cleanFile], { quiet: true });
+    assert.equal(goodRun.ok, true, goodRun.reasons.join("\n"));
+    assert.equal(goodRun.summary.pass, 1);
+    assert.equal(goodRun.summary.skipped, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

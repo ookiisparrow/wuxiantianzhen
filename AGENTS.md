@@ -47,3 +47,4 @@
 | 30 集合数据库索引完整性 | [scripts/ensure-indexes.mjs](scripts/ensure-indexes.mjs)（`npm run check:indexes`） |
 | 织女端禁用词/英文单位单一真源与 `design/**`/`docs/**` HTML 手机预览规范 | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs) + [scripts/check-html-preview.mjs](scripts/check-html-preview.mjs) + [adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
 | `verify-wxtz` 选择器/Tab/Action 与真实代码同步及文档本地链接有效 | [architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| 严禁 `__tests__/` 出现 `test.skip`/`t.skip`/`.todo`/`.only`、零断言测试或“刻画坏现状/观察未断言”假绿测试（未修缺陷复现统一放 `__repro__/`） | [scripts/audit/test-hygiene.mjs](scripts/audit/test-hygiene.mjs)（`npm run check:test-hygiene`）+ [scripts/run-tests.mjs](scripts/run-tests.mjs)（`npm run test` 运行时 `skipped/todo > 0` 硬红）+ [architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |

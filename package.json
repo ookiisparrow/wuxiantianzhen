@@ -33,12 +33,13 @@
     "testdb:prepare:local": "node scripts/testdb-tool.mjs prepare --target=local",
     "testdb:prepare:staging": "node scripts/testdb-tool.mjs prepare --target=staging",
     "lint": "oxlint --type-aware -c .oxlintrc.json packages/shared/src packages/cloud/src packages/workstation/src packages/admin/src packages/mp-weaver packages/mp-buyer",
-    "test": "node scripts/link-workspaces.mjs && node --test packages/shared/src/__tests__/*.test.ts packages/cloud/src/__tests__/*.test.ts packages/admin/src/__tests__/*.test.ts packages/workstation/src/__tests__/*.test.ts",
+    "check:test-hygiene": "node scripts/audit/test-hygiene.mjs",
+    "test": "node scripts/link-workspaces.mjs && node scripts/run-tests.mjs",
     "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts",
     "audit:ratchet": "node scripts/audit/ratchet.mjs",
     "formal:dispatch-reship": "node scripts/formal/check-dispatch-reship.mjs",
     "sim:soak": "node scripts/link-workspaces.mjs && node scripts/sim/run-unattended-soak.ts",
-    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run audit:ratchet && npm run lint && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
+    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run audit:ratchet && npm run check:test-hygiene && npm run lint && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
   },
   "engines": {
     "node": ">=22.9.0"
