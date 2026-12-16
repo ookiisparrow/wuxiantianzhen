@@ -1592,7 +1592,7 @@ ${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stoc
 ${buildNodePacedFetchSnippet()}
 const preSlot = await waitNodeRateSlot("/api/order/export");
 if (preSlot?.abortedByCaptcha) return { ok: false, reportKind: ${JSON.stringify(reportKind)}, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证", exportPageUrl: "", saveDir: ${JSON.stringify(saveDir)} };
-return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, ...(curTaskId ? { resumeTaskId: curTaskId } : {}), maxPollTries: 1, pollDelayMs: 0, inPageRateOpts: getSeededInPageRateOpts() })});`,
+return await page.evaluate(() => ${buildExportTriggerScriptSnippet({ reportKind, startSec, endSec, saveDir, ...(curTaskId ? { resumeTaskId: curTaskId } : {}), maxPollTries: curTaskId ? 2 : 1, pollDelayMs: curTaskId ? 500 : 0, inPageRateOpts: getSeededInPageRateOpts() })});`,
       });
       let raw = await runExportStep(resumeTaskId);
       let activeTaskId = raw.taskId || resumeTaskId;

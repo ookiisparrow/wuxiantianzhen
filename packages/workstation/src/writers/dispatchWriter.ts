@@ -5,6 +5,8 @@ import {
   type DispatchWaveOptions,
   type DispatchWaveResult,
   type DoudianDispatchGroupItem,
+  type FourGateAssertionReport,
+  type SafeModelRecoveryProposal,
 } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import { assertBrowserLockToken, type BrowserLockToken } from "../browserSession.ts";
@@ -57,6 +59,7 @@ export interface DispatchWriterOptions {
   groups: readonly DoudianDispatchGroupItem[]; liveRefundedOrderIds: readonly string[];
   primaryCarrier: string; fallbackCarrier: string; maxFreightFen: number;
   l1MinConfidence?: number; nowFn?: () => number; interWeaverDelayMs?: number; shouldAbort?: () => boolean;
+  proposeL1Recovery?: (ctx: { report: FourGateAssertionReport; weaverAlias: string }) => SafeModelRecoveryProposal | null;
   onBeforeWeaverSubmit?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onWeaverNotSubmitted?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
   onBeforeSubmitClick?: (info: WeaverSubmitHookInfo) => Promise<void> | void;
@@ -176,21 +179,20 @@ export async function runDispatchWaveWriter(
       }
       onlinePostAttempts++;
 
-      let exec: Awaited<ReturnType<EgoBrowserTransport["executeOnlinePostGroup"]>>;
-      try {
-        exec = await opts.transport.executeOnlinePostGroup({
+      const runGroupExec = (execPrimaryCarrier: string, reusePage: boolean) =>
+        opts.transport.executeOnlinePostGroup({
           input: {
             weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
             targetOrderIds,
             ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
             ...(group.expectedSenderAddress ? { expectedSenderAddress: group.expectedSenderAddress } : {}),
-            primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
+            primaryCarrier: execPrimaryCarrier, fallbackCarrier: opts.fallbackCarrier,
             blockedCarriers: group.blockedCarriers,
             ...(groupExcludedCarriers.length > 0 ? { excludedCarriers: groupExcludedCarriers } : {}),
             preferJdUrgentRelay: group.preferJdUrgentRelay, maxFreightFen,
             knownRefundedOrderIds: [...opts.liveRefundedOrderIds], mode: effectiveMode,
             ...(waveOpts.dryRunReset ? { dryRunReset: true } : {}),
-            reuseCurrentPage: shouldReusePage,
+            reuseCurrentPage: reusePage,
           },
           locators: opts.locators.writers.onlinePost,
           lockToken: opts.lockToken,
@@ -207,6 +209,9 @@ export async function runDispatchWaveWriter(
               }
             : {}),
         });
+      let exec: Awaited<ReturnType<EgoBrowserTransport["executeOnlinePostGroup"]>>;
+      try {
+        exec = await runGroupExec(opts.primaryCarrier, shouldReusePage);
       } catch (err) {
         if (err instanceof AbortedBeforeSubmitError) {
           if (beforeSubmitCalled) await opts.onWeaverNotSubmitted?.(submitHookInfo);
@@ -284,8 +289,10 @@ export async function runDispatchWaveWriter(
 
       const execOutcome = toDispatchExecutionOutcome(exec);
       const isAmbiguous = Boolean(exec.ambiguous) || execOutcome.status === "unknown";
+      const pipelinedSubmitReached = pipelinedSubmit && beforeSubmitCalled;
       if (beforeSubmitCalled && !isAmbiguous) {
         await opts.onWeaverNotSubmitted?.(submitHookInfo);
+        beforeSubmitCalled = false;
       }
 
       const riskErr = detectDispatchRiskError(
@@ -302,7 +309,34 @@ export async function runDispatchWaveWriter(
         const esc = decideDispatchRecovery({
           report: gate1, weaverAlias: group.doudianAddressAlias, primaryCarrier: opts.primaryCarrier,
           fallbackCarrier: opts.fallbackCarrier, maxFreightFen, l1MinConfidence: opts.l1MinConfidence ?? 0.95,
+          modelProposal: opts.proposeL1Recovery?.({ report: gate1, weaverAlias: group.doudianAddressAlias }) ?? null,
         });
+        if (esc.route === "retry_after_l0_action" && !pipelinedSubmitReached && !isAmbiguous && !waveOpts.dryRunReset && !shouldAbort?.()) {
+          const retryCarrier = esc.action === "switch_carrier" ? esc.value : opts.primaryCarrier;
+          if (effectiveMode === "full_auto" && !pipelinedSubmit) {
+            await opts.onBeforeWeaverSubmit?.(submitHookInfo);
+            beforeSubmitCalled = true;
+          }
+          const retryExec = await runGroupExec(retryCarrier, false);
+          if (retryExec.submitted) {
+            consecutiveNonRiskFailures = 0;
+            dispatchedWeavers++;
+            capturedWaybills += retryExec.capturedTrackingNos.length;
+            pushDetail("submitted", { trackingNos: [...retryExec.capturedTrackingNos] });
+            const retryCarrierCode = normalizeCarrierCode(retryExec.secondSnapshot?.selectedCarrierText || retryExec.firstSnapshot?.selectedCarrierText);
+            await opts.onAfterWeaverSubmitted?.({
+              weaverId: group.weaverId, weaverNo: group.weaverNo, targetOrderIds, trackingNos: [...retryExec.capturedTrackingNos],
+              ...(retryCarrierCode ? { selectedCarrierCode: retryCarrierCode } : {}),
+              ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
+              ...(retryExec.capturedWaybills?.length ? { capturedWaybills: retryExec.capturedWaybills } : {}),
+            });
+            continue;
+          }
+          if (beforeSubmitCalled && !retryExec.ambiguous) {
+            await opts.onWeaverNotSubmitted?.(submitHookInfo);
+            beforeSubmitCalled = false;
+          }
+        }
         const isNonSystemicSingleGroupBlock =
           esc.route === "escalate_l3" && (esc.kind === "refund_blocked" || esc.kind === "freight_over_limit");
         if (!isNonSystemicSingleGroupBlock) consecutiveNonRiskFailures++;

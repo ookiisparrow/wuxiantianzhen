@@ -106,7 +106,7 @@ const FRONTIER_CLASSIFIER_JS = `
         const kind = pos && AFTERSALE_RE.test(combined) ? "aftersale_alert" : pos && URGENT_RE.test(combined) ? "urgent_ship" : "todo_update";
         const summary = t.todoDesc || (t.todoNum !== undefined ? "抖店待办更新（当前 " + t.todoNum + " 条）" : "抖店待办数量更新");
         return {
-          id: t.rawId ? "todo_" + t.rawId : todos.length > 1 ? "todo_" + ts + "_" + idx + "_" + (t.todoNum ?? 0) : "todo_" + ts + "_" + (t.todoNum ?? 0),
+          id: t.rawId ? "todo_" + t.rawId + (t.todoNum !== undefined ? "_" + t.todoNum : "") : todos.length > 1 ? "todo_" + ts + "_" + idx + "_" + (t.todoNum ?? 0) : "todo_" + ts + "_" + (t.todoNum ?? 0),
           ts, kind, summary: summary.slice(0, 160), rawType,
           ...(t.todoNum !== undefined ? { todoNum: t.todoNum } : {}),
         };

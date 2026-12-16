@@ -359,8 +359,21 @@ async function runDirectPagination(cfg) {
       }
     }
     if (stopReason !== "watermark_reached" && maxTotal > 0 && accCount < maxTotal) {
-      truncated = true;
-      if (stopReason === "completed") stopReason = pagesCaptured >= pageLimit ? "max_pages_reached" : "empty_page";
+      let jitterResolved = false;
+      if (maxTotal - accCount <= 3) {
+        const sp0 = buildDoudianDirectReq(kind, 0, reqOpts);
+        const r0Fresh = sp0 ? await safeFetchJson(sp0.url, sp0.init) : null;
+        if (r0Fresh && !r0Fresh.captchaDetected && !r0Fresh.authRedirected && r0Fresh.ok && checkBizOk(r0Fresh.body)) {
+          const m0Fresh = parseMeta(r0Fresh.body, kind);
+          if (m0Fresh?.isList && m0Fresh.total > 0 && accCount >= m0Fresh.total) {
+            maxTotal = m0Fresh.total; truncated = false; stopReason = "completed"; jitterResolved = true;
+          }
+        }
+      }
+      if (!jitterResolved) {
+        truncated = true;
+        if (stopReason === "completed") stopReason = pagesCaptured >= pageLimit ? "max_pages_reached" : "empty_page";
+      }
     }
   } else if (!done) {
     for (let idx = 1; idx < pageLimit; idx++) {

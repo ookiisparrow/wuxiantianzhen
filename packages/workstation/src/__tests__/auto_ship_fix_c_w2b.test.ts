@@ -698,7 +698,7 @@ test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentE
     assert.equal(parsed.anomalyItems[0]?.parentExternalOrderId, "6948111111111111001");
   });
 
-  await t.test("reconcileParcelsAndBills resolves parentExternalOrderId in cloud and freezes parcelWatermarkSec when parcelsNotFound > 0", async () => {
+  await t.test("reconcileParcelsAndBills resolves parentExternalOrderId in cloud, advances parcelWatermarkSec on external notFound, and freezes on CAS conflict", async () => {
     const { db, cloud } = await makeSeededCloud(NOW);
     await cloud.invoke("admin.commitDouyinCsv", {
       orderRows: [{
@@ -756,7 +756,27 @@ test("W2B-13 (S7-1): parcel anomalyItems & reconcileParcelsAndBills pass parentE
     });
     const recMiss = await notFoundDriver.reconcileParcelsAndBills();
     assert.equal(recMiss.parcelsNotFound, 1);
-    assert.equal(savedCursors.parcelWatermarkSec, undefined);
+    assert.equal(savedCursors.parcelWatermarkSec, parcelSec);
+
+    let casCursors: { parcelWatermarkSec?: number } = {};
+    const casDriver = new DoudianEgoCdpDriver({
+      onSyncCursors: (c) => { casCursors = c; },
+      cloud: makeMockCloud({
+        "admin.importDouyinLogistics": () => ({ shippedUpdated: 0, signedUpdated: 0, notFoundIds: [], casConflictIds: ["6948999999999999999"] }),
+        "admin.reportDoudianAnomalies": () => ({ ticketsCreated: 0 }),
+        "admin.reconcileDouyinShippingBills": () => ({ updatedCount: 0, notFoundTrackingNos: [], casConflictTrackingNos: [] }),
+      }),
+      transport: makeTransport({
+        capturePassiveJson: makeCaptureByRoute({
+          parcels: { code: 0, data: { list: [makeParcelJson("YT_CAS_1", ["6948999999999999999"])] } },
+          bills: { code: 0, data: { list: [] } },
+          extra: { newestItemEpochSec: parcelSec },
+        }),
+      }),
+    });
+    const recCas = await casDriver.reconcileParcelsAndBills();
+    assert.equal(recCas.parcelCasConflictCount, 1);
+    assert.equal(casCursors.parcelWatermarkSec, undefined);
   });
 });
 
@@ -882,7 +902,7 @@ test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCoun
     assert.equal(afterShip?.shippingCostFen ?? 0, 0);
   });
 
-  await t.test("reconcileParcelsAndBills returns billCasConflictCount and freezes shippingBillWatermarkSec on billsNotFound or CAS conflict", async () => {
+  await t.test("reconcileParcelsAndBills returns billCasConflictCount, advances shippingBillWatermarkSec on external billsNotFound, and freezes on CAS conflict", async () => {
     const billEpoch = Math.floor(NOW / 1000) - 600;
     let savedCursors: { shippingBillWatermarkSec?: number } = {};
     let attempt = 0;
@@ -909,8 +929,10 @@ test("W2B-16 (S7-7): Order_Canceled negative bill preserved, billCasConflictCoun
     const rec1 = await driver.reconcileParcelsAndBills();
     assert.equal(rec1.billsNotFound, 1);
     assert.equal(rec1.billCasConflictCount, 0);
-    assert.equal(savedCursors.shippingBillWatermarkSec, undefined);
+    assert.equal(savedCursors.shippingBillWatermarkSec, billEpoch);
 
+    savedCursors = {};
+    driver.setSyncCursors({});
     const rec2 = await driver.reconcileParcelsAndBills();
     assert.equal(rec2.billsNotFound, 0);
     assert.equal(rec2.billCasConflictCount, 2);

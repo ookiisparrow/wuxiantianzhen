@@ -74,7 +74,7 @@ function logSystemError(action: string, subtask: string, err: unknown, extra: Re
 async function runTrackedCronJob<T>(
   ctx: CloudRequestContext,
   now: number,
-  opts: { jobKey: TrackedCronJobKey; periodKey: string },
+  opts: { jobKey: TrackedCronJobKey; periodKey: string; partialFailureReason?: (res: T) => string | undefined },
   fn: () => Promise<T>,
 ): Promise<T> {
   const ledgerKey = `cronJob_${opts.jobKey}`;
@@ -164,17 +164,12 @@ async function runTrackedCronJob<T>(
   };
   try {
     const result = await fn();
-    await finalizeCronLease({
-      jobKey: opts.jobKey,
-      periodKey: opts.periodKey,
-      status: "succeeded",
-      startedAt: now,
-      finishedAt: now,
-      attempts,
-      lastSucceededPeriodKey: opts.periodKey,
-      lastSucceededAt: now,
-      lastError: null,
-    });
+    const partialReason = opts.partialFailureReason?.(result);
+    if (partialReason) {
+      await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "failed", startedAt: now, failedAt: now, attempts, lastError: partialReason.slice(0, 500) });
+      return result;
+    }
+    await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "succeeded", startedAt: now, finishedAt: now, attempts, lastSucceededPeriodKey: opts.periodKey, lastSucceededAt: now, lastError: null });
     return result;
   } catch (err: unknown) {
     const errText = errMsgOf(err).slice(0, 500);
@@ -1198,14 +1193,7 @@ export const routes = {
           "system_cron",
         );
       } else {
-        await mergeSystemConfig(
-          ctx.db,
-          "cronJob_fiveMinuteWatchdog",
-          { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: now, lastError: JSON.stringify(errors).slice(0, 500) },
-          now,
-          undefined,
-          "system_cron",
-        );
+        await mergeSystemConfig(ctx.db, "cronJob_fiveMinuteWatchdog", { jobKey: "fiveMinuteWatchdog", status: "failed", failedAt: now, lastError: JSON.stringify(errors).slice(0, 500) }, now, undefined, "system_cron");
       }
     } catch (persistErr: unknown) {
       logSystemError("cron.fiveMinuteWatchdog", "persistWatchdogTimestamp", persistErr, { requestId });
@@ -1215,10 +1203,16 @@ export const routes = {
     return out;
   }),
   "cron.dailySettleAndReconcile": cronRoute(({ ctx, now }, p) =>
-    runTrackedCronJob(ctx, now, { jobKey: "dailySettleAndReconcile", periodKey: formatCstCompactYmd(now) }, () => executeDailySettleAndReconcile(ctx, now, p)),
+    runTrackedCronJob(ctx, now, {
+      jobKey: "dailySettleAndReconcile", periodKey: formatCstCompactYmd(now),
+      partialFailureReason: (r) => r.failedCount > 0 ? `settle_failed:${r.failedCount}` : r.mismatches.length > 0 ? `reconcile_mismatch:${r.mismatches.length}` : r.analyticsError ? `analytics_error:${r.analyticsError}` : undefined,
+    }, () => executeDailySettleAndReconcile(ctx, now, p)),
   ),
   "cron.dailyDueAndStockAlert": cronRoute(({ ctx, now }) =>
-    runTrackedCronJob(ctx, now, { jobKey: "dailyDueAndStockAlert", periodKey: formatCstCompactYmd(now) }, () => executeDailyDueAndStockAlert(ctx, now)),
+    runTrackedCronJob(ctx, now, {
+      jobKey: "dailyDueAndStockAlert", periodKey: formatCstCompactYmd(now),
+      partialFailureReason: (r) => r.restockWatch.failedCount > 0 ? `restock_watch_failed:${r.restockWatch.failedCount}` : undefined,
+    }, () => executeDailyDueAndStockAlert(ctx, now)),
   ),
   "cron.weeklyGovernance": cronRoute(({ ctx, now }) =>
     runTrackedCronJob(ctx, now, { jobKey: "weeklyGovernance", periodKey: currentCstMondayCompactYmd(now) }, () => executeWeeklyGovernance(ctx, now)),

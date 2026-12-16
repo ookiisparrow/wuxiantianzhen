@@ -266,7 +266,7 @@ export function buildExportTriggerScriptSnippet(params: {
     });
     if (polled?.out) return polled.out;
     if (!polled?.ready) {
-      if (RESUME_TASK_ID && !foundOrderTask) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
+      if (RESUME_TASK_ID && !foundOrderTask && missingOrderTries >= 2) return failOut("failed", "未在订单导出状态查询中找到任务 " + taskId, { taskId });
       return failOut("queued", "订单导出任务仍在排队生成，请等待 Frontier export_ready 通知或在导出中心下载", { taskId });
     }
     const dlUrl = "/order/torder/exportHistory/downloadfile?task_id=" + encodeURIComponent(taskId) + "&come_from=pc&aid=4272&appid=1&_bid=ffa_order" + tokenQs;
@@ -282,10 +282,12 @@ export function buildExportTriggerScriptSnippet(params: {
       const cfg = await fetchChecked("/shopuser/aftersale/export/config" + qs, { credentials: "include" });
       if (cfg.blocked) return cfg.blocked;
       const cd = cfg.res.body?.data || {};
-      const fields = Array.isArray(cd.remembered_fields) && cd.remembered_fields.length > 0 ? cd.remembered_fields : (Array.isArray(cd.default_selected_fields) ? cd.default_selected_fields : []);
+      const defaults = Array.isArray(cd.default_selected_fields) ? cd.default_selected_fields : [];
+      const remembered = Array.isArray(cd.remembered_fields) ? cd.remembered_fields : [];
+      const fields = [...new Set([...(remembered.length > 0 ? remembered : defaults), "order_id"])];
       const cr = await fetchChecked("/shopuser/aftersale/export" + qs, {
         method: "POST", credentials: "include", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ apply_time_start: START_SEC, apply_time_end: END_SEC, order_by: ["apply_time desc"], conf_version: "v13", after_sale_status: "", after_sale_type: "", ...(Number(cd.export_version ?? 2) === 2 && fields.length > 0 ? { custom_export_fields: fields, remember_choice: true } : {}) }),
+        body: JSON.stringify({ apply_time_start: START_SEC, apply_time_end: END_SEC, order_by: ["apply_time desc"], conf_version: "v13", after_sale_status: "", after_sale_type: "", ...(Number(cd.export_version ?? 2) === 2 && fields.length > 0 ? { custom_export_fields: fields, remember_choice: false } : {}) }),
       });
       if (cr.blocked) return cr.blocked;
       taskId = String(cr.res.body?.data?.task_id ?? cr.res.body?.task_id ?? "").trim();
@@ -312,7 +314,7 @@ export function buildExportTriggerScriptSnippet(params: {
     });
     if (polled?.out) return polled.out;
     if (!polled?.url) {
-      if (RESUME_TASK_ID && !foundAftersaleTask) return failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId });
+      if (RESUME_TASK_ID && !foundAftersaleTask && missingAftersaleTries >= 2) return failOut("failed", "未在售后导出历史中找到任务 " + taskId, { taskId });
       if (lastAftersaleStatus === 2 || lastAftersaleStatus === 20) return failOut("failed", "售后导出任务已完成但缺少下载链接", { taskId });
       if (!taskId) return failOut("failed", "售后导出任务未返回 task_id 且未在历史中命中任务");
       return failOut("queued", "售后导出任务仍在生成中，请稍后在售后导出历史查看", { taskId });
@@ -347,7 +349,7 @@ export function buildExportTriggerScriptSnippet(params: {
     });
     if (polled?.out) return polled.out;
     if (!polled?.ready) {
-      if (RESUME_TASK_ID && !foundParcelTask) return failOut("failed", "未在包裹中心导出状态查询中找到任务 " + taskId, { taskId });
+      if (RESUME_TASK_ID && !foundParcelTask && missingParcelTries >= 2) return failOut("failed", "未在包裹中心导出状态查询中找到任务 " + taskId, { taskId });
       return failOut("queued", "包裹中心导出任务仍在生成中", { taskId });
     }
     return downloadOut("/shopuser/power/downloadPackageException?task_id=" + encodeURIComponent(taskId) + "&appid=1", hdrs, taskId, "parcels_export_" + taskId + ".xlsx", "包裹导出文件下载失败");
@@ -384,7 +386,7 @@ export function buildExportTriggerScriptSnippet(params: {
     });
     if (polled?.out) return polled.out;
     if (!polled?.url) {
-      if (RESUME_TASK_ID && !foundBillTask) return failOut("failed", "未在运费账单导出历史中找到任务 " + taskId, { taskId });
+      if (RESUME_TASK_ID && !foundBillTask && missingBillTries >= 2) return failOut("failed", "未在运费账单导出历史中找到任务 " + taskId, { taskId });
       if (lastBillStatus === 60) return failOut("failed", "运费账单导出任务已完成但缺少下载链接", { taskId });
       if (!taskId) return failOut("failed", "运费账单导出任务未返回 taskId 且未在历史中命中任务");
       return failOut("queued", "运费账单导出任务仍在生成中", { taskId });

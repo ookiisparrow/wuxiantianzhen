@@ -1188,37 +1188,38 @@ export async function confirmPackageSigned(db: DbAdapter, params: { packageId: s
   });
 }
 export async function sweepSettleEligiblePackages(db: DbAdapter, nowUtcMs: number = Date.now(), params: { limit?: number } = {}) {
-  const openRefundPkgIds = new Set((await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "refunding"] } })).map((r) => r.packageId)), seenSkippedIds = new Set<string>();
-  const eligible = await db.findWhere<OrderPackageDoc>(
-    COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },
-    (p) => { if (!p.assignedWeaverId) return false; if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p)) { seenSkippedIds.add(p._id); return false; } return true; },
-    { orderBy: { field: "settleEligibleAt", direction: "asc" }, limit: Math.max(1, Math.trunc(params.limit ?? DEFAULT_SETTLE_SWEEP_LIMIT)) },
-  );
-  const skippedOpenRefundCount = seenSkippedIds.size;
-  if (eligible.length === 0) return { settledReadyCount: 0, failedCount: 0, failedPackages: [] as Array<{ packageId: string; error: string }>, skippedOpenRefundCount };
-  const eligiblePkgIds = eligible.map((p) => p._id);
-  const [shipMap, rejectedReviews] = await Promise.all([
-    getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, eligiblePkgIds.map((id) => shipmentId(id))),
-    findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", eligiblePkgIds, { scene: "shipment_qc", status: "rejected" }),
-  ]);
-  const reworkedPkgIds = new Set(rejectedReviews.map((r) => r.targetId)), failedPackages: Array<{ packageId: string; error: string }> = [];
+  const openRefundPkgIds = new Set((await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "refunding"] } })).map((r) => r.packageId)), seenSkippedIds = new Set<string>(), attemptedFailIds = new Set<string>();
+  const batchLimit = Math.max(1, Math.trunc(params.limit ?? DEFAULT_SETTLE_SWEEP_LIMIT)), maxBatches = params.limit !== undefined ? 1 : 20;
+  const failedPackages: Array<{ packageId: string; error: string }> = [];
   let settledReadyCount = 0;
-  for (const pkg of eligible) {
-    const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg), shipDoc = shipMap.get(shipmentId(pkg._id));
-    const selfShipReimb = shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN;
-    try {
-      const moved = await db.transaction(async (tx) => {
-        const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
-        if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg)) return false;
-        if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
-        await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}), craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, isReadyStockReuse: freshPkg.isReadyStockReuse, nowUtcMs });
-        if (!reworkedPkgIds.has(pkg._id)) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId!, () => true, (u) => ({ ...u, creditScore: Math.min(MAX_WEAVER_CREDIT_SCORE, (u.creditScore ?? 100) + 1), updatedAt: nowUtcMs }));
-        return true;
-      });
-      if (moved) settledReadyCount++;
-    } catch (err: unknown) { failedPackages.push({ packageId: pkg._id, error: err instanceof Error ? err.message : String(err) }); }
+  for (let batch = 0; batch < maxBatches; batch++) {
+    const eligible = await db.findWhere<OrderPackageDoc>(
+      COLLECTIONS.ORDER_PACKAGES, { status: "signed", settleEligibleAt: { $lte: nowUtcMs } },
+      (p) => { if (!p.assignedWeaverId || attemptedFailIds.has(p._id)) return false; if (openRefundPkgIds.has(p._id) || hasActiveAftersaleFreeze(p)) { seenSkippedIds.add(p._id); return false; } return true; },
+      { orderBy: { field: "settleEligibleAt", direction: "asc" }, limit: batchLimit },
+    );
+    if (eligible.length === 0) break;
+    const eligiblePkgIds = eligible.map((p) => p._id);
+    const [shipMap, rejectedReviews] = await Promise.all([getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, eligiblePkgIds.map((id) => shipmentId(id))), findWhereChunked<PhotoReviewDoc>(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", eligiblePkgIds, { scene: "shipment_qc", status: "rejected" })]);
+    const reworkedPkgIds = new Set(rejectedReviews.map((r) => r.targetId));
+    let batchSettled = 0;
+    for (const pkg of eligible) {
+      const { craftTotal, yarnAccrualTotal } = sumPackageCraftAndYarn(pkg), shipDoc = shipMap.get(shipmentId(pkg._id));
+      const selfShipReimb = shipDoc?.fulfillMode === "weaver_self_ship" && shipDoc.selfShipReimbFen ? shipDoc.selfShipReimbFen : ZERO_FEN;
+      try {
+        const moved = await db.transaction(async (tx) => {
+          const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+          if (!freshPkg || freshPkg.status !== "signed" || hasActiveAftersaleFreeze(freshPkg) || !(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "settled_ready", undefined, nowUtcMs)).moved) return false;
+          await accrueSettledPackage(tx, { packageId: pkg._id, weaverId: pkg.assignedWeaverId!, ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}), craftFeeFen: craftTotal, weaverShipShareFen: ZERO_FEN, yarnPoolAccrualFen: yarnAccrualTotal, selfShipReimbFen: selfShipReimb, isReadyStockReuse: freshPkg.isReadyStockReuse, nowUtcMs });
+          if (!reworkedPkgIds.has(pkg._id)) await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId!, () => true, (u) => ({ ...u, creditScore: Math.min(MAX_WEAVER_CREDIT_SCORE, (u.creditScore ?? 100) + 1), updatedAt: nowUtcMs }));
+          return true;
+        });
+        if (moved) { settledReadyCount++; batchSettled++; }
+      } catch (err: unknown) { attemptedFailIds.add(pkg._id); failedPackages.push({ packageId: pkg._id, error: err instanceof Error ? err.message : String(err) }); }
+    }
+    if (eligible.length < batchLimit || batchSettled === 0) break;
   }
-  return { settledReadyCount, failedCount: failedPackages.length, failedPackages, skippedOpenRefundCount };
+  return { settledReadyCount, failedCount: failedPackages.length, failedPackages, skippedOpenRefundCount: seenSkippedIds.size };
 }
 export async function weaverReportTrackingNo(db: DbAdapter, params: { packageId: string; weaverId: string; trackingNo: string; carrierCode?: string; nowUtcMs?: number }): Promise<{ shipment: ShipmentDoc; labelVerifiedAt: number }> {
   const now = params.nowUtcMs ?? Date.now(), cleanTrack = String(params.trackingNo ?? "").trim(), cleanCarrier = params.carrierCode?.trim() || undefined;
@@ -1231,19 +1232,10 @@ export async function weaverReportTrackingNo(db: DbAdapter, params: { packageId:
     const sId = shipmentId(pkg._id);
     let ship = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, sId);
     if (pkg.channel === "douyin_online" || ship?.fulfillMode === "douyin_online") {
-      if (!ship || ship.status === "ready_to_ship" || (ship.status === "pickup_scheduled" && !ship.trackingNo)) {
-        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "系统尚未完成抖店叫快递下单，请等待运单回传后再核对");
-      }
-      if (ship.status !== "pickup_scheduled") {
-        throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
-      }
-      if (normalizeTrackCmp(ship.trackingNo) !== normalizeTrackCmp(cleanTrack)) {
-        throw new AppError(ERROR_CODES.VALIDATION_ERROR, `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`);
-      }
-      return {
-        shipment: await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, ship, { carrierCode: mergeCarrierCode(cleanCarrier, ship.carrierCode), labelVerifiedAt: now }, now, "面单核验写入冲突，请重试"),
-        labelVerifiedAt: now,
-      };
+      if (!ship || ship.status === "ready_to_ship" || (ship.status === "pickup_scheduled" && !ship.trackingNo)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "系统尚未完成抖店叫快递下单，请等待运单回传后再核对");
+      if (ship.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前运单状态 ${ship.status} 无需重复上报单号`);
+      if (normalizeTrackCmp(ship.trackingNo) !== normalizeTrackCmp(cleanTrack)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, `扫到的面单号 ${cleanTrack} 与系统已绑定单号 ${ship.trackingNo} 不一致，请停手核对防贴错！`);
+      return { shipment: await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, ship, { carrierCode: mergeCarrierCode(cleanCarrier, ship.carrierCode), labelVerifiedAt: now }, now, "面单核验写入冲突，请重试"), labelVerifiedAt: now };
     }
     if (!ship || ship.status === "ready_to_ship" || (ship.fulfillMode === "kuaidi100_pickup" && !ship.kuaidi100TaskId)) {
       throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "系统尚未完成预约上门取件下单，请等待运单回传后再核对");

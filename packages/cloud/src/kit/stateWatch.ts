@@ -2,7 +2,7 @@ import {
   AUTO_RESHIP_MAX_COUNT, COLLECTIONS, DAY_MS, HOUR_MS, OPEN_AFTERSALE_STATES, OPEN_SETTLEMENT_BATCH_STATUSES,
   PICKUP_SCHEDULED_NEAR_DEADLINE_MS, PICKUP_SCHEDULED_RESHIP_GRACE_MS, STATE_WATCH_RULES,
   checkManualHoldOverdue, getStateWatchRule, isNeedsAdminReviewOverdue, isSettlementBatchOverdue, resolveNeedsAdminSinceMs,
-  type OrderPackageDoc, type OrderPackageStatus, type PhotoReviewDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
+  type OrderPackageDoc, type OrderPackageStatus, type PhotoReviewDoc, type RefundDoc, type SettlementBatchDoc, type ShipmentDoc, type SystemConfigDoc,
 } from "@wxtz/shared";
 import { ensureIdempotentAlertTicket } from "./alerts.ts";
 import { runBounded } from "./concurrency.ts";
@@ -32,6 +32,9 @@ export interface StateWatchSweepResult {
   overduePickupAlerted: number;
   staleSettlementBatchAlerted: number;
   staleNeedsAdminQcAlerted: number;
+  staleReadyToShipAlerted: number;
+  staleSettledReadyAlerted: number;
+  staleSignedRefundAlerted: number;
   totalAlerted: number;
 }
 
@@ -51,6 +54,10 @@ export async function sweepStaleStates(
     aftersalePkgs,
     manualHoldPkgs,
     shippedPkgs,
+    readyToShipPkgs,
+    settledReadyPkgs,
+    signedPkgs,
+    openRefunds,
     pickupScheduledShips,
     openSettlementBatches,
     needsAdminReviews,
@@ -59,6 +66,10 @@ export async function sweepStaleStates(
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { aftersaleState: { $in: OPEN_AFTERSALE_STATES } }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "manual_hold" }),
     db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "shipped" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "ready_to_ship" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "settled_ready" }),
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { status: "signed" }),
+    db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: { $in: ["pending_review", "refunding"] } }),
     db.findWhere<ShipmentDoc>(COLLECTIONS.SHIPMENTS, { status: "pickup_scheduled" }),
     db.findWhere<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, { status: { $in: OPEN_SETTLEMENT_BATCH_STATUSES } }),
     db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "needs_admin" }),
@@ -76,6 +87,9 @@ export async function sweepStaleStates(
   let overduePickupAlerted = 0;
   let staleSettlementBatchAlerted = 0;
   let staleNeedsAdminQcAlerted = 0;
+  let staleReadyToShipAlerted = 0;
+  let staleSettledReadyAlerted = 0;
+  let staleSignedRefundAlerted = 0;
 
   const agedAftersaleTargets: Array<{ pkg: OrderPackageDoc; state: NonNullable<OrderPackageDoc["aftersaleState"]>; slaMs: number; ageHours: number; severity: "warn" | "critical" }> = [];
   for (const pkg of aftersalePkgs) {
@@ -269,6 +283,41 @@ export async function sweepStaleStates(
     if (createdOrReopened) staleNeedsAdminQcAlerted++;
   });
 
+  const readyRule = STATE_WATCH_RULES["orderPackages:status:ready_to_ship"];
+  const readySlaMs = readyRule.slaMs!;
+  const pickupByPkgId = new Set(pickupScheduledShips.map((s) => s.packageId));
+  await runBounded(readyToShipPkgs.filter((p) => !pickupByPkgId.has(p._id) && nowUtcMs - p.updatedAt >= readySlaMs), SWEEP_CONCURRENCY, async (pkg) => {
+    const ageHours = Number(((nowUtcMs - pkg.updatedAt) / HOUR_MS).toFixed(1));
+    if (await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_watch_ready_to_ship_${pkg._id}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: readyRule.ticketType, relatedId: pkg._id,
+      nowUtcMs, alertSeverity: readyRule.alertSeverity, reopenOnlyAfterMs: nowUtcMs - readySlaMs,
+      content: `待发包裹 ${pkg._id}（渠道 ${pkg.channel}）滞留 ready_to_ship 已达 ${ageHours} 小时未发件，请核查是否卡单或未约件`,
+    })) staleReadyToShipAlerted++;
+  });
+
+  const settledReadyRule = STATE_WATCH_RULES["orderPackages:status:settled_ready"];
+  const settledReadySlaMs = settledReadyRule.slaMs!;
+  await runBounded(settledReadyPkgs.filter((p) => nowUtcMs - p.updatedAt >= settledReadySlaMs), SWEEP_CONCURRENCY, async (pkg) => {
+    const ageDays = Number(((nowUtcMs - pkg.updatedAt) / DAY_MS).toFixed(1));
+    if (await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_watch_settled_ready_${pkg._id}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: settledReadyRule.ticketType, relatedId: pkg._id,
+      nowUtcMs, alertSeverity: settledReadyRule.alertSeverity, reopenOnlyAfterMs: nowUtcMs - 3 * DAY_MS,
+      content: `待结款包裹 ${pkg._id} 已滞留 settled_ready 达 ${ageDays} 天未入批次打款，请管理员核查结款批次`,
+    })) staleSettledReadyAlerted++;
+  });
+
+  const signedRule = STATE_WATCH_RULES["orderPackages:status:signed"];
+  const signedSlaMs = signedRule.slaMs!;
+  const openRefundPkgSet = new Set(openRefunds.map((r) => r.packageId));
+  await runBounded(signedPkgs.filter((p) => openRefundPkgSet.has(p._id) && nowUtcMs - (p.signedAt ?? p.updatedAt) >= signedSlaMs), SWEEP_CONCURRENCY, async (pkg) => {
+    const ageDays = Number(((nowUtcMs - (pkg.signedAt ?? pkg.updatedAt)) / DAY_MS).toFixed(1));
+    if (await ensureIdempotentAlertTicket(db, {
+      _id: `tkt_watch_signed_refund_${pkg._id}`, userId: pkg.assignedWeaverId ?? "admin", role: "weaver", type: signedRule.ticketType, relatedId: pkg._id,
+      nowUtcMs, alertSeverity: signedRule.alertSeverity, reopenOnlyAfterMs: nowUtcMs - 3 * DAY_MS,
+      content: `已签收包裹 ${pkg._id} 因挂起未完结退款单滞留 signed 已达 ${ageDays} 天无法结算，请尽快处理退款仲裁`,
+    })) staleSignedRefundAlerted++;
+  });
+
   return {
     staleAftersaleAlerted,
     staleManualHoldAlerted,
@@ -276,12 +325,18 @@ export async function sweepStaleStates(
     overduePickupAlerted,
     staleSettlementBatchAlerted,
     staleNeedsAdminQcAlerted,
+    staleReadyToShipAlerted,
+    staleSettledReadyAlerted,
+    staleSignedRefundAlerted,
     totalAlerted:
       staleAftersaleAlerted +
       staleManualHoldAlerted +
       staleShippedAlerted +
       overduePickupAlerted +
       staleSettlementBatchAlerted +
-      staleNeedsAdminQcAlerted,
+      staleNeedsAdminQcAlerted +
+      staleReadyToShipAlerted +
+      staleSettledReadyAlerted +
+      staleSignedRefundAlerted,
   };
 }

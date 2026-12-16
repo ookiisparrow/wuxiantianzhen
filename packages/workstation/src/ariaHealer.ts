@@ -79,12 +79,17 @@ export interface AriaHealOptions {
   fieldKey: string; failedSelector: string; ariaSnapshot: string;
   verifyCandidate: (candidateSelector: string) => Promise<boolean>; fetchImpl?: typeof fetch;
 }
-export interface AriaHealResult { healed: boolean; selector?: string; reason: string; }
+export interface AriaHealResult { healed: boolean; disabled?: boolean; selector?: string; reason: string; }
+
+export function isAriaHealerConfigured(url?: string): boolean {
+  const clean = String(url ?? "").trim();
+  return Boolean(clean && isAllowedExternalEndpointUrl(clean));
+}
 
 export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<AriaHealResult> {
   const url = String(opts.healerUrl ?? "").trim();
-  if (!url || !isAllowedExternalEndpointUrl(url)) {
-    return { healed: false, reason: "未配置自愈模型接口，已触发 Fail-Closed 降级至官方 .xlsx / 人工接管" };
+  if (!isAriaHealerConfigured(url)) {
+    return { healed: false, disabled: true, reason: "未配置自愈模型接口，已触发 Fail-Closed 降级至官方 .xlsx / 人工接管" };
   }
   if (/url$/i.test(opts.fieldKey)) {
     return { healed: false, reason: `禁止通过自愈模型覆盖 URL 配置键 ${opts.fieldKey}` };

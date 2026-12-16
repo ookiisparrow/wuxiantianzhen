@@ -1,4 +1,4 @@
-import { COLLECTIONS, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
+import { COLLECTIONS, HOUR_MS, type NotificationDoc, type TicketDoc } from "@wxtz/shared";
 import type { NotificationPort } from "../ports/index.ts";
 import type { DbAdapter } from "./db.ts";
 
@@ -29,12 +29,14 @@ export async function ensureIdempotentAlertTicket(
     })).inserted;
   }
   if (existing.status === "open" || existing.status === "processing") {
-    if (p.alertSeverity === "critical" && existing.alertSeverity !== "critical") {
+    const needsSeverityUpgrade = p.alertSeverity === "critical" && existing.alertSeverity !== "critical";
+    const processingCriticalStale = existing.status === "processing" && p.alertSeverity === "critical" && p.nowUtcMs - existing.updatedAt >= 4 * HOUR_MS;
+    if (needsSeverityUpgrade || processingCriticalStale) {
       const res = await db.atomicUpdate<AlertTicketDoc>(
         COLLECTIONS.TICKETS, p._id,
-        (cur) => (cur.status === "open" || cur.status === "processing") && cur.alertSeverity !== "critical",
+        (cur) => (cur.status === "open" || cur.status === "processing") && (cur.alertSeverity !== "critical" || (cur.status === "processing" && p.nowUtcMs - cur.updatedAt >= 4 * HOUR_MS)),
         (cur) => {
-          const next: AlertTicketDoc = { ...cur, alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
+          const next: AlertTicketDoc = { ...cur, status: processingCriticalStale ? "open" : cur.status, alertSeverity: "critical", content: p.content, version: cur.version + 1, updatedAt: p.nowUtcMs };
           delete next.pushedAt;
           delete next.lastAlertedAt;
           delete next.pushClaimedAt;

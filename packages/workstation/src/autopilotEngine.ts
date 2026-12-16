@@ -2468,7 +2468,7 @@ export class WorkstationAutopilotEngine {
         const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
         if (!(scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds")) && !this.riskPaused) {
           const validOrdResume = this.getValidPendingExportTaskId("orders");
-          const ordRes = await this.runExportAndIngestInternal(token, "orders", undefined, { skipHotFolderScan: true, ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}) });
+          const ordRes = await this.runExportAndIngestInternal(token, "orders", 15, { skipHotFolderScan: true, ...(validOrdResume ? { resumeTaskId: validOrdResume } : {}) });
           if (ordRes.status === "needs_human_verify") throw new Error(`${ordRes.verifyType === "auth_expired" ? "AUTH_EXPIRED" : "CAPTCHA_REQUIRED"}: ${ordRes.reason ?? "抖店 orders 导出触发人工验证"}`);
           if (ordRes.status === "failed") { const errText = `抖店 orders 导出失败：${ordRes.reason ?? "未知原因"}`; this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单导出失败", errText, "critical", "orders"); throw new Error(errText); }
           const validAfterResume = this.getValidPendingExportTaskId("aftersales");

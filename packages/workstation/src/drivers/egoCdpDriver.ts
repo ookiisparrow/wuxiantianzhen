@@ -1487,7 +1487,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         } catch { /* non-blocking best-effort cancelled pickup reset */ }
       }
     }
-    const nextParcelWm = parcelsNotFound > 0 || parcelCasConflictCount > 0 ? undefined : (parcelCap.newestItemEpochSec ?? signedCap.newestItemEpochSec);
+    const nextParcelWm = parcelCasConflictCount > 0 ? undefined : (parcelCap.newestItemEpochSec ?? signedCap.newestItemEpochSec);
     if (nextParcelWm) this.updateSyncCursors({ parcelWatermarkSec: nextParcelWm });
 
     checkAbort();
@@ -1517,7 +1517,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }
       if (sawUpd) billsReconciled = sumUpd;
     }
-    const nextBillWm = billsNotFound > 0 || billCasConflictCount > 0 || billSkippedReversals > 0 || billNegativeNetCount > 0 ? undefined : billCap.newestItemEpochSec;
+    const nextBillWm = billCasConflictCount > 0 || billNegativeNetCount > 0 ? undefined : billCap.newestItemEpochSec;
     if (nextBillWm) this.updateSyncCursors({ shippingBillWatermarkSec: nextBillWm });
     return {
       driver: "ego_cdp", newlyPickedUp, newlySigned, pickupScheduledOnly: parcelMerged.pickupScheduledOnlyCount,
