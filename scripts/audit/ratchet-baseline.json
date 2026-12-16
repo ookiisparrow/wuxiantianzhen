@@ -1,10 +1,13 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "defaultMaxFileLines": 1200,
   "swallowedErrors": {
-    "shared": 1,
-    "cloud": 16,
-    "workstation": 101
+    "shared": 4,
+    "cloud": 19,
+    "workstation": 151,
+    "admin": 44,
+    "mp-weaver": 15,
+    "mp-buyer": 0
   },
   "watchedFileLines": {
     "packages/workstation/src/egoDriver.ts": 3347,

@@ -269,9 +269,13 @@ type RatchetCheckResult = {
 };
 
 type RatchetModule = {
-  checkRatchet: (opts?: { rootDir?: string; baseline?: RatchetCheckResult["baseline"]; packages?: readonly string[]; checkR6?: boolean }) => RatchetCheckResult;
+  checkRatchet: (opts?: { rootDir?: string; baseline?: RatchetCheckResult["baseline"]; packages?: readonly string[]; checkR6?: boolean; todayIso?: string }) => RatchetCheckResult;
   buildUpdatedBaseline: (opts?: { rootDir?: string; baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
   loadBaseline: () => RatchetCheckResult["baseline"];
+  scanSwallowedErrors: (src: string, opts?: { todayIso?: string }) => {
+    hits: Array<{ line: number; kind: string; snippet: string }>;
+    invalidExemptions: Array<{ line: number; reason: string }>;
+  };
 };
 
 async function loadRatchetModule(): Promise<RatchetModule> {
@@ -396,7 +400,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
     const zeroBaseline = {
       schemaVersion: 1,
       defaultMaxFileLines: 1200,
-      swallowedErrors: { shared: 0, cloud: 0, workstation: 0 },
+      swallowedErrors: { shared: 0, cloud: 0, workstation: 0, admin: 0, "mp-weaver": 0, "mp-buyer": 0 },
       watchedFileLines: {
         "packages/workstation/src/egoDriver.ts": 9999,
         "packages/workstation/src/autopilotEngine.ts": 9999,
@@ -431,4 +435,62 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("Ratchet guard (all 6 packages): swallowed-error scanner catches silent return/void/object-fallback catches, template-literal .catch, and expired exemptions", async () => {
+  const { checkRatchet, scanSwallowedErrors } = await loadRatchetModule();
+
+  // 1) Live repo stays <= baseline across ALL 6 packages (including admin, mp-weaver, mp-buyer)
+  const live = checkRatchet({ checkR6: false });
+  const liveSwallow = live.violations.filter((v) => v.startsWith("swallowedErrors.") || v.startsWith("swallowExemption:"));
+  assert.deepEqual(liveSwallow, [], liveSwallow.join("\n"));
+
+  // 2) Real historical bypass #1: buyerMall/sweeps.ts `catch { return; }`
+  const sweepHit = scanSwallowedErrors(`try { await queryOrder(); } catch {\n  return;\n}\n`, { todayIso: "2026-12-16" });
+  assert.equal(sweepHit.hits.length, 1);
+  assert.equal(sweepHit.hits[0]?.kind, "silent_return_void");
+
+  // 3) Real historical bypass #2: addressDeleteSnippet.ts template-literal `.catch(() => ({ authRedirected: false, captchaDetected: false }))`
+  const snippetHit = scanSwallowedErrors(
+    "export const body = `const preRisk = await page.evaluate(() => check()).catch(() => ({ authRedirected: false, captchaDetected: false }));`;\n",
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(snippetHit.hits.length, 1);
+  assert.equal(snippetHit.hits[0]?.kind, "dot_catch_literal");
+
+  // 4) Other bypass shapes: catch (e) { void e; }, catch { continue; }, .catch(function() {})
+  const otherHits = scanSwallowedErrors(
+    `try { a(); } catch (e) { void e; }\nfor (const x of xs) { try { b(x); } catch { continue; } }\np.catch(function () { return ""; });\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(otherHits.hits.length, 3);
+
+  // 5) Real error handling (logging/rethrowing/returning error message) passes GREEN
+  const cleanHandling = scanSwallowedErrors(
+    `try { a(); } catch (err) { console.warn("failed", err); return { ok: false, error: String(err) }; }\np.catch((err) => { throw err; });\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(cleanHandling.hits.length, 0);
+  assert.equal(cleanHandling.invalidExemptions.length, 0);
+
+  // 6) Structured exemptions: valid unexpired passes; expired or malformed fails RED
+  const validEx = scanSwallowedErrors(
+    `// @wxtz-allow-swallow(reason="URL syntax probe", expires="2027-06-01", approvedBy="sparrow")\ntry { new URL(s); return true; } catch { return false; }\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(validEx.hits.length, 0);
+  assert.equal(validEx.invalidExemptions.length, 0);
+
+  const expiredEx = scanSwallowedErrors(
+    `// @wxtz-allow-swallow(reason="URL syntax probe", expires="2026-01-01", approvedBy="sparrow")\ntry { new URL(s); return true; } catch { return false; }\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(expiredEx.hits.length, 1);
+  assert.equal(expiredEx.invalidExemptions.length, 1);
+
+  const malformedEx = scanSwallowedErrors(
+    `// @wxtz-allow-swallow(reason="missing expiry")\ntry { x(); } catch {}\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(malformedEx.invalidExemptions.length, 1);
 });

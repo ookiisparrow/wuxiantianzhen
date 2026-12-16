@@ -7,7 +7,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
 export const DEFAULT_MAX_FILE_LINES = 1200;
 
-export const RATCHET_PACKAGES = Object.freeze(["shared", "cloud", "workstation"]);
+export const RATCHET_PACKAGES = Object.freeze(["shared", "cloud", "workstation", "admin", "mp-weaver", "mp-buyer"]);
 export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
   { name: "shared", relDir: "packages/shared/src" },
   { name: "cloud", relDir: "packages/cloud/src" },
@@ -31,8 +31,9 @@ export const WATCHED_FILES = Object.freeze([
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
 const WATCHED_FILE_SET = new Set(WATCHED_FILES);
 
-const SWALLOWED_ERROR_RE =
-  /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\.catch\(\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?:\{\s*\}|null|undefined|false|\[\s*\])\s*\)/g;
+const ALLOW_SWALLOW_MARKER_RE = /@wxtz-allow-swallow\b/;
+const ALLOW_SWALLOW_STRICT_RE =
+  /@wxtz-allow-swallow\(\s*reason="([^"]+)"\s*,\s*expires="(\d{4}-\d{2}-\d{2})"\s*,\s*approvedBy="([^"]+)"\s*\)/;
 
 const DIRECT_POST_ALERT_WEBHOOK_RE = /\bpostAlertWebhook\s*\(/g;
 const FIND_WHERE_CALL_RE = /\bfindWhere(?:Chunked)?\s*(?:<[^>()]*>)?\s*\(/g;
@@ -112,6 +113,158 @@ function walkProdSourceFiles(dir) {
   return out.sort();
 }
 
+function extractBalanced(src, openIdx, openCh, closeCh) {
+  let depth = 0;
+  let i = openIdx;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return { body: src.slice(openIdx + 1, i), endIdx: i };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function isTrivialLiteralExpr(exprRaw) {
+  let e = exprRaw.trim();
+  while (e.startsWith("(") && e.endsWith(")")) {
+    const b = extractBalanced(e, 0, "(", ")");
+    if (b && b.endIdx === e.length - 1) e = b.body.trim();
+    else break;
+  }
+  if (!e) return true;
+  if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|\[\s*\]|\{\s*\})$/.test(e)) return true;
+  if (/^(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\$])*`)$/.test(e)) return true;
+  if (e.startsWith("{") && e.endsWith("}")) {
+    const b = extractBalanced(e, 0, "{", "}");
+    if (b && b.endIdx === e.length - 1) {
+      const inner = b.body.trim();
+      if (!inner) return true;
+      const parts = inner.split(",").map((s) => s.trim()).filter(Boolean);
+      return parts.every((p) => {
+        const idx = p.indexOf(":");
+        if (idx < 0) return false;
+        const k = p.slice(0, idx).trim();
+        const v = p.slice(idx + 1).trim();
+        return /^(?:[A-Za-z_$][\w$]*|["'][^"']+["'])$/.test(k) && isTrivialLiteralExpr(v);
+      });
+    }
+  }
+  return false;
+}
+
+function isSilentCatchBody(bodyRaw) {
+  const body = bodyRaw.trim().replace(/^;+|;+$/g, "").trim();
+  if (!body) return "empty_catch";
+  if (/^(?:continue|break)$/.test(body)) return "silent_jump";
+  if (/^void\s+[A-Za-z_$][\w$]*$/.test(body)) return "silent_void";
+  const retM = body.match(/^return(?:\s+([\s\S]*))?$/);
+  if (retM) {
+    const expr = (retM[1] ?? "").trim();
+    if (!expr) return "silent_return_void";
+    if (isTrivialLiteralExpr(expr)) return "silent_return_literal";
+  }
+  return null;
+}
+
+export function scanSwallowedErrors(rawSrc, opts = {}) {
+  const todayIso = opts.todayIso ?? new Date().toISOString().slice(0, 10);
+  const rawLines = rawSrc.split(/\r?\n/);
+  const stripped = stripComments(rawSrc);
+  const hits = [];
+  const invalidExemptions = [];
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const lineText = rawLines[idx] ?? "";
+    if (!ALLOW_SWALLOW_MARKER_RE.test(lineText)) continue;
+    const m = lineText.match(ALLOW_SWALLOW_STRICT_RE);
+    if (!m) {
+      invalidExemptions.push({ line: idx + 1, reason: 'Malformed @wxtz-allow-swallow — required format: @wxtz-allow-swallow(reason="...", expires="YYYY-MM-DD", approvedBy="...")' });
+      continue;
+    }
+    const expires = m[2];
+    if (expires < todayIso) {
+      invalidExemptions.push({ line: idx + 1, reason: `Expired @wxtz-allow-swallow (expires="${expires}" < today "${todayIso}")` });
+    }
+  }
+
+  const hasValidExemptionNear = (lineNo) => {
+    for (const candidate of [lineNo - 1, lineNo - 2]) {
+      if (candidate < 0 || candidate >= rawLines.length) continue;
+      const m = (rawLines[candidate] ?? "").match(ALLOW_SWALLOW_STRICT_RE);
+      if (m && m[2] >= todayIso) return true;
+    }
+    return false;
+  };
+
+  const catchRe = /\bcatch\s*(?:\([^)]*\))?\s*\{/g;
+  let m;
+  while ((m = catchRe.exec(stripped)) !== null) {
+    const before = stripped.slice(Math.max(0, m.index - 2), m.index);
+    if (before.endsWith(".")) continue;
+    const braceIdx = m.index + m[0].length - 1;
+    const bal = extractBalanced(stripped, braceIdx, "{", "}");
+    if (!bal) continue;
+    const kind = isSilentCatchBody(bal.body);
+    if (kind) {
+      const line = stripped.slice(0, m.index).split("\n").length;
+      if (!hasValidExemptionNear(line)) {
+        hits.push({ line, kind, snippet: stripped.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90) });
+      }
+    }
+  }
+
+  const dotCatchRe = /\.catch\s*\(/g;
+  while ((m = dotCatchRe.exec(stripped)) !== null) {
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalanced(stripped, parenIdx, "(", ")");
+    if (!bal) continue;
+    const arg = bal.body.trim();
+    let kind = null;
+    const arrowM = arg.match(/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*([\s\S]*)$/);
+    if (arrowM) {
+      const rhs = arrowM[1].trim();
+      if (rhs.startsWith("{") && rhs.endsWith("}")) {
+        const b = extractBalanced(rhs, 0, "{", "}");
+        if (b && b.endIdx === rhs.length - 1) kind = isSilentCatchBody(b.body);
+      } else if (isTrivialLiteralExpr(rhs)) {
+        kind = "dot_catch_literal";
+      }
+    } else {
+      const fnM = arg.match(/^(?:async\s+)?function\s*[A-Za-z_$]?[\w$]*\s*\([^)]*\)\s*\{([\s\S]*)\}$/);
+      if (fnM) kind = isSilentCatchBody(fnM[1]);
+    }
+    if (kind) {
+      const line = stripped.slice(0, m.index).split("\n").length;
+      if (!hasValidExemptionNear(line)) {
+        hits.push({ line, kind, snippet: stripped.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90) });
+      }
+    }
+  }
+
+  return { hits, invalidExemptions };
+}
+
 function extractBalancedParenBody(src, openParenIdx) {
   let depth = 0;
   let i = openParenIdx;
@@ -178,9 +331,10 @@ function isAllowedAlertExitFile(relPath) {
   return relPath === "packages/shared/src/doudian/alertWebhook.ts" || relPath === "packages/cloud/src/kit/alertExit.ts";
 }
 
-export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX_FILE_LINES) {
-  const swallowedErrors = { shared: 0, cloud: 0, workstation: 0 };
+export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX_FILE_LINES, opts = {}) {
+  const swallowedErrors = Object.fromEntries(RATCHET_PACKAGES.map((p) => [p, 0]));
   const swallowedByFile = {};
+  const invalidSwallowExemptions = [];
   const watchedFileLines = {};
   const allFileLines = {};
   const oversizedNonWatchedFiles = {};
@@ -188,13 +342,13 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
   const directWebhookByFile = {};
   let orderPackageStatusInLiteralOutsideRegistry = 0;
   let directPostAlertWebhookOutsideAlertExit = 0;
+  const r6PkgSet = new Set(["shared", "cloud", "workstation"]);
 
   for (const rel of WATCHED_FILES) {
     const abs = path.join(rootDir, rel);
     watchedFileLines[rel] = fs.existsSync(abs) ? countLines(fs.readFileSync(abs, "utf8")) : 0;
   }
 
-  const swallowedPkgSet = new Set(RATCHET_PACKAGES);
   for (const pkgSpec of ALL_LINE_GUARD_PACKAGES) {
     const srcRoot = path.join(rootDir, pkgSpec.relDir);
     for (const abs of walkProdSourceFiles(srcRoot)) {
@@ -207,14 +361,17 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
         oversizedNonWatchedFiles[rel] = lines;
       }
 
-      if (!swallowedPkgSet.has(pkgSpec.name)) continue;
-      const stripped = stripComments(raw);
-      const swMatches = stripped.match(SWALLOWED_ERROR_RE);
-      const swCount = swMatches ? swMatches.length : 0;
-      if (swCount > 0) {
-        swallowedErrors[pkgSpec.name] += swCount;
-        swallowedByFile[rel] = swCount;
+      const swScan = scanSwallowedErrors(raw, { todayIso: opts.todayIso });
+      if (swScan.hits.length > 0) {
+        swallowedErrors[pkgSpec.name] += swScan.hits.length;
+        swallowedByFile[rel] = swScan.hits;
       }
+      for (const ex of swScan.invalidExemptions) {
+        invalidSwallowExemptions.push(`${rel}:${ex.line}: ${ex.reason}`);
+      }
+
+      if (!r6PkgSet.has(pkgSpec.name)) continue;
+      const stripped = stripComments(raw);
 
       if (!isStateRegistryFile(rel)) {
         const statusHits = countOrderPackageStatusInLiterals(stripped);
@@ -236,6 +393,7 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
 
   return {
     swallowedErrors,
+    invalidSwallowExemptions,
     watchedFileLines,
     oversizedNonWatchedFiles,
     allFileLines,
@@ -266,9 +424,14 @@ export function checkRatchet(opts = {}) {
   const pkgSet = new Set(packages);
   const checkR6 = opts.checkR6 !== false;
 
-  const measured = measureRatchetMetrics(rootDir, maxFileLines);
+  const measured = measureRatchetMetrics(rootDir, maxFileLines, { todayIso: opts.todayIso });
   const violations = [];
   const improvements = [];
+
+  for (const inv of measured.invalidSwallowExemptions) {
+    const pkg = inv.split("/")[1];
+    if (pkgSet.has(pkg)) violations.push(`swallowExemption: ${inv}`);
+  }
 
   for (const pkg of RATCHET_PACKAGES) {
     if (!pkgSet.has(pkg)) continue;
@@ -277,7 +440,12 @@ export function checkRatchet(opts = {}) {
     if (typeof base !== "number") {
       violations.push(`Missing swallowedErrors.${pkg} in ratchet-baseline.json`);
     } else if (cur > base) {
-      violations.push(`swallowedErrors.${pkg}: ${cur} > baseline ${base} (+${cur - base})`);
+      const sampleLocs = Object.entries(measured.details.swallowedByFile)
+        .filter(([rel]) => rel.startsWith(`packages/${pkg}/`))
+        .flatMap(([rel, hits]) => hits.map((h) => `${rel}:${h.line}[${h.kind}]`))
+        .slice(0, 6)
+        .join(", ");
+      violations.push(`swallowedErrors.${pkg}: ${cur} > baseline ${base} (+${cur - base}) — log/rethrow/propagate Outcome<T> instead (sample: ${sampleLocs})`);
     } else if (cur < base) {
       improvements.push(`swallowedErrors.${pkg}: ${base} -> ${cur}`);
     }
@@ -382,7 +550,7 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
   }
 
   const nextBaseline = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     defaultMaxFileLines: maxFileLines,
     swallowedErrors: nextSwallowed,
     watchedFileLines: nextWatched,
