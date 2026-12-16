@@ -23,6 +23,7 @@ import { updateWeaverSpeedFactorOnShipped } from "../kit/speed.ts";
 import { isRestockablePackageItem, restockFilteredItemsTx, reverseCancelledPackageWeaverStock } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, NotificationPort, WeChatShippingPort } from "../ports/index.ts";
+import { finalizeKeptStockQcApprovalTx, submitKeptStockQcWork } from "./fulfillment/keptStock.ts";
 
 export const MIN_REVIEWER_DWELL_MS = 2000;
 const REVIEWER_USERNAME_RE = /^[a-z0-9_-]{3,32}$/;
@@ -185,14 +186,13 @@ export async function submitFinishedWork(
 ): Promise<{ nextStatus: OrderPackageDoc["status"]; reviewId?: string; duplicateFlagged?: boolean; expectedPickupText?: string; dispatchEligibleAt?: number }> {
   const now = params.nowUtcMs ?? Date.now();
   let pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-  if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
-  if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, pkg.earlyRefundPendingAt ? "该订单已收到买家退单，请先确认退单去向，暂不可提交成品" : "该订单当前处于买家退款售后审核冻结中，暂不可提交成品");
-  if (pkg.queueSeq !== 1) {
+  const isKeptStockQc = Boolean(pkg && pkg.assignedWeaverId === params.weaverId && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
+  if (!pkg || pkg.assignedWeaverId !== params.weaverId || (!isKeptStockQc && pkg.status !== "making")) throw new AppError(ERROR_CODES.FORBIDDEN, "Package is not in making state for this weaver");
+  if (!isKeptStockQc && hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, pkg.earlyRefundPendingAt ? "该订单已收到买家退单，请先确认退单去向，暂不可提交成品" : "该订单当前处于买家退款售后审核冻结中，暂不可提交成品");
+  if (!isKeptStockQc && pkg.queueSeq !== 1) {
     await compactWeaverQueue(db, params.weaverId, now);
     pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
-    if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making" || pkg.queueSeq !== 1) {
-      throw new AppError(ERROR_CODES.FORBIDDEN, "请先完成队首（第 1 单）制作并提交成品，再推进后续订单");
-    }
+    if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making" || pkg.queueSeq !== 1) throw new AppError(ERROR_CODES.FORBIDDEN, "请先完成队首（第 1 单）制作并提交成品，再推进后续订单");
   }
   if (!params.photoSlots?.frontOnScaleCard || !params.photoSlots?.sidePlumpness) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "必须上传齐 2 张标准机位照（正面压刻度比对卡 / 侧面饱满度）");
   const cleanHashes = (Array.isArray(params.imageHashes) ? params.imageHashes : []).map((h) => String(h ?? "").trim()).filter(Boolean);
@@ -204,7 +204,8 @@ export async function submitFinishedWork(
     photoSlots: { frontOnScaleCard: params.photoSlots.frontOnScaleCard, sidePlumpness: params.photoSlots.sidePlumpness },
     photoFileIds: [params.photoSlots.frontOnScaleCard, params.photoSlots.sidePlumpness], imageHashes: cleanHashes, isCalibrationSample: false, voteCount: 0, version: 1, createdAt: now,
   };
-  const canSkipReview = pkg.reviewMode === "skip" || (pkg.reviewMode === "sampled" && !isSampledForFullQc(pkg._id));
+  const canSkipReview = cleanHashes.length > 0 && (pkg.reviewMode === "skip" || (pkg.reviewMode === "sampled" && !isSampledForFullQc(pkg._id)));
+  if (isKeptStockQc) return submitKeptStockQcWork(db, { pkg, baseReview, canSkipReview, duplicateFlag, reviewSlaHours: params.reviewSlaHours, now });
   if (canSkipReview && !duplicateFlag) {
     const hasSticker = Boolean(params.bagStickerCode), hasSealPhoto = Boolean(params.sealedPhotoFileId);
     if (hasSticker !== hasSealPhoto) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "免审直发需同时扫袋码贴纸并上传封签留底照");
@@ -292,6 +293,10 @@ export async function getBlindReviewCardForReviewer(db: DbAdapter, params: { rev
 async function dispatchReviewOutcomeTx(tx: DbAdapter, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number): Promise<string | undefined> {
   if (rev.scene === "shipment_qc") {
     const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rev.targetId);
+    if (pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt) {
+      if (approved) await finalizeKeptStockQcApprovalTx(tx, pkg, now);
+      return undefined;
+    }
     if (!pkg || pkg.status !== "photo_review") return undefined;
     const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
@@ -1393,9 +1398,11 @@ export async function weaverResolveEarlyRefundChoice(
       uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
     ]);
   }
+  const hasRestockable = targetStatus === "cancelled_made" && pkg.itemsSnapshot.some((it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)));
   let stockRegistered = false;
   await db.transaction(async (tx) => {
-    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }, now, "订单状态已变更，请刷新");
+    const keptQcPatch = targetStatus === "cancelled_made" && approvedQcReviews.length === 0 && hasRestockable ? { pendingStockQcAt: now } : {};
+    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, targetStatus, { ...(targetStatus === "cancelled_full" ? { assignedWeaverId: undefined } : {}), queueSeq: undefined, stallPromptedAt: undefined, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const, ...keptQcPatch }, now, "订单状态已变更，请刷新");
     if (targetStatus === "cancelled_made" && approvedQcReviews.length > 0) stockRegistered = await restockFilteredItemsTx(tx, pkg, (it) => isRestockablePackageItem(it, styleMap.get(it.skuCode)), now);
   });
   await compactWeaverQueue(db, params.weaverId, now);

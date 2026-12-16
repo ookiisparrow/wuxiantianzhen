@@ -132,7 +132,7 @@ export interface OrderPackageDoc {
   assignedWeaverId?: string; queueSeq?: number; isReadyStockReuse: boolean; reservedStockDocId?: string;
   attemptCount: number; lastManualResetAttempt?: number; reviewMode: "required" | "sampled" | "skip";
   bagQrCode?: string; dispatchableAt: number; promisedShipDeadlineAt?: number;
-  doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number;
+  doudianRiskTags?: string[]; buyerNote?: string; regionProtectUntilAt?: number; earlyRefundPendingAt?: number; pendingStockQcAt?: number;
   aftersaleState?: PackageAftersaleState; aftersaleOrderIds?: string[]; aftersaleRequestedAt?: number;
   confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
   orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
@@ -187,7 +187,7 @@ export interface ShipmentDoc {
 export interface PaymentDoc {
   _id: string; orderId: string; buyerUserId: string; legalEntityId?: string;
   mchId: string; outTradeNo: string; wxTransactionId?: string; amountFen: Fen; wxFeeFen?: Fen;
-  prepayId?: string; prepayPayParams?: Record<string, string>;
+  prepayId?: string; prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
   status: "init" | "paid" | "closed"; paidAt?: number; rawNotifyAt?: number;
 }
 export interface RefundDoc {

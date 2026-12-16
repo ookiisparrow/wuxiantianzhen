@@ -219,7 +219,7 @@ async function cmdApi(args) {
     reqBody.openid = args.openid ?? (role === "mp-weaver" ? "oid_w_live_01" : "oid_b_verify_01");
     if (args.unionid) reqBody.unionid = args.unionid;
   } else if (role === "internal") {
-    reqBody.internalKey = INTERNAL_KEY;
+    reqBody.internalKey = meta.internalKey || INTERNAL_KEY;
   }
   if (args["now-ms"]) {
     reqBody.nowUtcMs = Number(args["now-ms"]);

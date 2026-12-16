@@ -42,8 +42,9 @@ async function prepareShipmentSubmit(
   const trackingNo = rawTrackingNo ? validateTrackingNo(rawTrackingNo, "selfDropoffTrackingNo") : undefined;
   assertApprovedWeaver(u);
   const pkg = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
-  if (!pkg || pkg.assignedWeaverId !== u._id || pkg.status !== expectedStatus) throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
-  if (hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
+  const isKeptStockQc = expectedStatus === "making" && Boolean(pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt);
+  if (!pkg || pkg.assignedWeaverId !== u._id || (!isKeptStockQc && pkg.status !== expectedStatus)) throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
+  if (!isKeptStockQc && hasActiveAftersaleFreeze(pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
   if (sealingNow && pkg.channel === "mp_wechat" && u.shippingMode === "self_dropoff" && !trackingNo) {
     throw new AppError(ERROR_CODES.VALIDATION_ERROR, "自寄模式封袋发货必须填写快递单号");
   }
@@ -104,22 +105,25 @@ export const routes = {
   "weaver.confirmStarterKitReceived": withWeaver(({ ctx, now }, _p, u) => funnelSvc.confirmStarterKitReceived(ctx.db, { userId: u._id, nowUtcMs: now })),
   "weaver.dashboard": withWeaver(async ({ ctx, now }, _p, u) => {
     const { startUtcMs: monthStart, endUtcMs: nextMonthStart } = cstMonthBounds(now);
-    const [account, funnel, rawPackages, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] = await Promise.all([
+    const [account, funnel, rawPackages, keptStockPkgs, yarnClaims, baseYarns, skeinUnitFen, minShipSkeins, defaultAddress, allIncomePkgs] = await Promise.all([
       ctx.db.get<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, weaverAccountId(u._id)),
       ctx.db.get<RecruitFunnelDoc>(COLLECTIONS.RECRUIT_FUNNEL, recruitFunnelId(u._id)),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } }),
+      ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: "cancelled_made" }, (p) => Boolean(p.pendingStockQcAt)),
       ctx.db.findWhere<YarnClaimDoc>(COLLECTIONS.YARN_CLAIMS, { weaverId: u._id }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: 50 }),
       ctx.db.findWhere<YarnCatalogDoc>(COLLECTIONS.YARN_CATALOG, { status: "active" }),
       getSkeinUnitFen(ctx.db), getConfigInt(ctx.db, "yarn", "minShipSkeins", 3, 1, 100), resolveDefaultWeaverSendAddress(ctx.db, u),
       ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["signed", "settled_ready", "settled", "lost_compensated"] } }, undefined, { orderBy: { field: "updatedAt", direction: "desc" }, limit: 200 }),
     ]);
-    let packages = rawPackages;
+    let packages = [...rawPackages, ...keptStockPkgs];
     const makingPkgs = packages.filter((p) => p.status === "making");
     const activeMakingPkgs = makingPkgs.filter((p) => !hasActiveAftersaleFreeze(p));
     const headMaking = makingPkgs.find((p) => p.queueSeq === 1);
-    if ((headMaking && hasActiveAftersaleFreeze(headMaking)) || (activeMakingPkgs.length > 0 && !activeMakingPkgs.some((p) => p.queueSeq === 1))) {
+    const hasUnsealedHead = packages.some((p) => (p.status === "photo_review" || p.status === "awaiting_seal") && !hasActiveAftersaleFreeze(p));
+    if ((headMaking && hasActiveAftersaleFreeze(headMaking)) || (!hasUnsealedHead && activeMakingPkgs.length > 0 && !activeMakingPkgs.some((p) => p.queueSeq === 1))) {
       await compactWeaverQueue(ctx.db, u._id, now);
-      packages = await ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } });
+      const refreshed = await ctx.db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: u._id, status: { $in: ["offered", "making", "photo_review", "awaiting_seal", "ready_to_ship"] } });
+      packages = [...refreshed, ...keptStockPkgs];
     }
     packages.sort((a, b) => (a.queueSeq ?? 999) - (b.queueSeq ?? 999));
     const readyShipIds = packages.filter((p) => p.status === "ready_to_ship").map((p) => shipmentId(p._id));

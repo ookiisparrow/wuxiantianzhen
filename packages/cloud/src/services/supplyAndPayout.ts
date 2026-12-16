@@ -335,14 +335,12 @@ export async function bindWeaverBankCard(
   }
   return { weaverId: upd.doc._id, realName, bankName, bankCardLast4: last4, bankCardMasked: maskBankCard(last4), verifyLevel: upd.doc.verifyLevel };
 }
-function getPackageAccruedPayableFen(pkg: OrderPackageDoc, weaverId: string, ledgerMap: ReadonlyMap<string, LedgerEntryDoc>): Fen {
+function getPackageAccruedPayableFen(pkg: OrderPackageDoc, weaverId: string, ledgerMap: ReadonlyMap<string, LedgerEntryDoc>): Fen | null {
   const entry = ledgerMap.get(ledgerKeyAccrue(pkg._id)) ?? ledgerMap.get(ledgerKeyLossComp(pkg._id));
-  if (entry) {
-    let credited = 0;
-    for (const l of entry.lines) if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE && l.subAccountId === weaverId) credited += (l.creditFen as number) - (l.debitFen as number);
-    if (credited > 0 && Number.isSafeInteger(credited)) return asFen(credited);
-  }
-  return sumPackageCraftFen(pkg);
+  if (!entry) return null;
+  let credited = 0;
+  for (const l of entry.lines) if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE && l.subAccountId === weaverId) credited += (l.creditFen as number) - (l.debitFen as number);
+  return credited > 0 && Number.isSafeInteger(credited) ? asFen(credited) : null;
 }
 export async function createSettlementBatchAndExportBankCsv(
   db: DbAdapter, nowUtcMs: number = Date.now(), bankCryptoSecret?: string, legalEntityId?: string, opts?: { excelSafeBankCard?: boolean },
@@ -408,6 +406,7 @@ export async function createSettlementBatchAndExportBankCsv(
     let includedPkgSum = ZERO_FEN;
     for (const p of myScopedPkgs) {
       const pkgPayable = getPackageAccruedPayableFen(p, acc.userId, ledgerMap);
+      if (pkgPayable === null) continue;
       if ((includedPkgSum as number) + (pkgPayable as number) <= (ledgerScopedCapFen as number)) { includedPkgIds.push(p._id); includedPkgSum = addFen(includedPkgSum, pkgPayable); }
     }
     const payoutAmountFen: Fen = scopeEntity

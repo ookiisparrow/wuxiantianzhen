@@ -9,7 +9,7 @@ export interface KnownSystemConfigMap {
   doudian: { driver?: ChannelDriverKind; shipPolicy?: DoudianShipPolicy; presaleCoolMin?: number; spotCoolMin?: number };
   dispatch: {
     dispatchStart?: string; dispatchEnd?: string; reviewSlaHours?: number; miniappHorizonDays?: number;
-    douyinHorizonDays?: number; cancelFreeHours?: number; stallPingHours?: number; stallReclaimHours?: number; stockClearDays?: number;
+    douyinHorizonDays?: number; cancelFreeHours?: number; stallPingHours?: number; stallReclaimHours?: number; stockClearDays?: number; offerWindowMin?: number;
   };
   finance: { legalEntityId?: string; monthlyRevenueTaxAlertFen?: number; taxBrakeFen?: number; solePropMonthlyCeilingFen?: number };
   yarn: { skeinRedeemUnitFen?: number; shippingFeeFen?: number; shippingFeeInProvFen?: number; shippingFeeCrossProvFen?: number; minShipSkeins?: number };
@@ -31,7 +31,7 @@ export const DEV_DEFAULT_SAMPLE_WAREHOUSE_ADDRESS: Readonly<WarehouseAddressValu
 };
 export const DEFAULT_SETTINGS_VALUES = Object.freeze({
   doudian: Object.freeze({ driver: "ego_cdp" as ChannelDriverKind, shipPolicy: "dual" as DoudianShipPolicy, presaleCoolMin: 120, spotCoolMin: 30 }),
-  dispatch: Object.freeze({ dispatchStart: DEFAULT_DISPATCH_WINDOW_START_CST, dispatchEnd: DEFAULT_DISPATCH_WINDOW_END_CST, reviewSlaHours: 2, miniappHorizonDays: 3, douyinHorizonDays: 5, cancelFreeHours: 12, stallPingHours: 24, stallReclaimHours: 6, stockClearDays: 7 }),
+  dispatch: Object.freeze({ dispatchStart: DEFAULT_DISPATCH_WINDOW_START_CST, dispatchEnd: DEFAULT_DISPATCH_WINDOW_END_CST, reviewSlaHours: 2, miniappHorizonDays: 3, douyinHorizonDays: 5, cancelFreeHours: 12, stallPingHours: 24, stallReclaimHours: 6, stockClearDays: 7, offerWindowMin: 60 }),
   yarn: Object.freeze({ skeinRedeemUnitFen: 510, minShipSkeins: 3, shippingFeeFen: 250, shippingFeeInProvFen: 250, shippingFeeCrossProvFen: 400 }),
   settlementPolicy: Object.freeze({ douyinReturnAdvanceBp: 5000 }),
   finance: Object.freeze({ legalEntityId: "sole_prop", monthlyRevenueTaxAlertFen: 8_000_000, taxBrakeFen: 9_500_000, solePropMonthlyCeilingFen: 10_000_000 }),
@@ -128,7 +128,7 @@ const CRITICAL_VALIDATORS: Readonly<Record<string, ConfigValidator>> = {
     const start = m.dispatchStart !== undefined ? assertHHMM(m.dispatchStart, "dispatch.dispatchStart") : undefined;
     const end = m.dispatchEnd !== undefined ? assertHHMM(m.dispatchEnd, "dispatch.dispatchEnd") : undefined;
     if (start && end && parseHHMMToMinutes(start) >= parseHHMMToMinutes(end)) badCfg(`配置项 dispatch.dispatchStart (${start}) 必须早于 dispatch.dispatchEnd (${end})`);
-    checkInts(m, "dispatch", [["reviewSlaHours", 1, 12], ["miniappHorizonDays", 1, 14], ["douyinHorizonDays", 1, 20], ["cancelFreeHours", 1, 48], ["stallPingHours", 6, 72], ["stallReclaimHours", 1, 24], ["stockClearDays", 1, 30]]);
+    checkInts(m, "dispatch", [["reviewSlaHours", 1, 12], ["miniappHorizonDays", 1, 14], ["douyinHorizonDays", 1, 20], ["cancelFreeHours", 1, 48], ["stallPingHours", 6, 72], ["stallReclaimHours", 1, 24], ["stockClearDays", 1, 30], ["offerWindowMin", 15, 60]]);
   },
   finance: (m) => {
     if (m.legalEntityId !== undefined) assertStr(m.legalEntityId, "finance.legalEntityId", 64);

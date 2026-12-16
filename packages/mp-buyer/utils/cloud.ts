@@ -12,8 +12,9 @@ export type BuyerAddressRaw = {
   _id?: string; contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
 };
 export type BuyerOrderHistoryItem = {
-  order: { _id: string; productId?: string; skuCode?: string; qty?: number; totalPaidFen?: number; status: string };
+  order: { _id: string; productId?: string; receiverAddrId?: string; skuCode?: string; qty?: number; totalPaidFen?: number; status: string; createdAt?: number };
   packageId?: string; packageStatus?: string; trackingNo?: string; carrierCode?: string; latestRefund?: { status: string };
+  prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
 };
 type CloudResult<T = any> = { ok: boolean; data?: T; code?: string; message?: string };
 

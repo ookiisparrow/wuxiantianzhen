@@ -7,7 +7,7 @@ export type NormalizedWeChatAddress = Required<Omit<WeaverAddressDoc, "_id">>;
 export type WeaverPackageRaw = {
   _id: string; channel?: "mp_wechat" | "douyin_online"; status: string; queueSeq?: number; reviewMode?: string;
   isReadyStockReuse?: boolean; bagQrCode?: string; dueAt?: number; offerExpireAt?: number; buyerProvince?: string; buyerCity?: string;
-  latestRejectPartTags?: string[]; latestRejectReason?: string; earlyRefundPendingAt?: number; stallPromptedAt?: number; aftersaleState?: string; aftersaleNote?: string;
+  latestRejectPartTags?: string[]; latestRejectReason?: string; earlyRefundPendingAt?: number; pendingStockQcAt?: number; stallPromptedAt?: number; aftersaleState?: string; aftersaleNote?: string;
   shipmentPreview?: {
     status?: string; trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
     pickupCode?: string; expectedPickupText?: string; dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;

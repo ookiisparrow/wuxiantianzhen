@@ -91,23 +91,21 @@ async function runTrackedCronJob<T>(
     return effectiveExpiry <= now;
   };
   let acquiredAttempts = 1;
+  let prevConsecutiveFailures = 0;
   const buildRunningDoc = (prevDoc: SystemConfigDoc | null): SystemConfigDoc => {
     const prevPayload = extractConfigPayload(prevDoc);
     const prevPeriod = trimmedStr(readConfigValue<unknown>(prevDoc, "periodKey", ""));
     const prevAttemptsRaw = readConfigValue<unknown>(prevDoc, "attempts", 0);
     const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
+    const prevFailRaw = readConfigValue<unknown>(prevDoc, "consecutiveFailures", undefined);
+    const prevStatus = trimmedStr(readConfigValue<unknown>(prevDoc, "status", ""));
+    const prevFails = prevPeriod !== opts.periodKey ? 0 : typeof prevFailRaw === "number" && Number.isSafeInteger(prevFailRaw) && prevFailRaw >= 0 ? prevFailRaw : (prevStatus === "failed" ? prevAttempts : 0);
     const attempts = prevPeriod === opts.periodKey ? prevAttempts + 1 : 1;
     acquiredAttempts = attempts;
+    prevConsecutiveFailures = prevFails;
     const merged: Record<string, unknown> = {
-      ...prevPayload,
-      jobKey: opts.jobKey,
-      periodKey: opts.periodKey,
-      status: "running",
-      holderId: leaseId,
-      leaseExpiresAt: now + CRON_JOB_LEASE_TTL_MS,
-      startedAt: now,
-      attempts,
-      lastError: null,
+      ...prevPayload, jobKey: opts.jobKey, periodKey: opts.periodKey, status: "running", holderId: leaseId,
+      leaseExpiresAt: now + CRON_JOB_LEASE_TTL_MS, startedAt: now, attempts, consecutiveFailures: prevFails, lastError: null,
     };
     return { ...merged, _id: ledgerKey, value: merged, updatedBy: "system_cron", updatedAt: now };
   };
@@ -166,22 +164,14 @@ async function runTrackedCronJob<T>(
     const result = await fn();
     const partialReason = opts.partialFailureReason?.(result);
     if (partialReason) {
-      await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "failed", startedAt: now, failedAt: now, attempts, lastError: partialReason.slice(0, 500) });
+      await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "failed", startedAt: now, failedAt: now, attempts, consecutiveFailures: prevConsecutiveFailures + 1, lastError: partialReason.slice(0, 500) });
       return result;
     }
-    await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "succeeded", startedAt: now, finishedAt: now, attempts, lastSucceededPeriodKey: opts.periodKey, lastSucceededAt: now, lastError: null });
+    await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "succeeded", startedAt: now, finishedAt: now, attempts, consecutiveFailures: 0, lastSucceededPeriodKey: opts.periodKey, lastSucceededAt: now, lastError: null });
     return result;
   } catch (err: unknown) {
     const errText = errMsgOf(err).slice(0, 500);
-    await finalizeCronLease({
-      jobKey: opts.jobKey,
-      periodKey: opts.periodKey,
-      status: "failed",
-      startedAt: now,
-      failedAt: now,
-      attempts,
-      lastError: errText,
-    }).catch((finalizeErr: unknown) => {
+    await finalizeCronLease({ jobKey: opts.jobKey, periodKey: opts.periodKey, status: "failed", startedAt: now, failedAt: now, attempts, consecutiveFailures: prevConsecutiveFailures + 1, lastError: errText }).catch((finalizeErr: unknown) => {
       logSystemError("runTrackedCronJob", "finalizeCronLease", finalizeErr, { jobKey: opts.jobKey, periodKey: opts.periodKey });
     });
     await emitAdminSystemAlert(ctx.db, {
@@ -510,19 +500,24 @@ export const routes = {
   "cron.dispatchTick": cronRoute(async ({ ctx, now }, p) => {
     const maxWaitingPerTick = optionalBoundedInt(p.maxWaitingPerTick, "maxWaitingPerTick", 1, 500);
     const cst = toCstDate(now);
-    const periodKey = `${formatCstCompactYmd(now)}H${String(cst.getUTCHours()).padStart(2, "0")}`;
+    const periodKey = `${formatCstCompactYmd(now)}H${String(cst.getUTCHours()).padStart(2, "0")}M${String(Math.floor(cst.getUTCMinutes() / 5) * 5).padStart(2, "0")}`;
     return runTrackedCronJob(ctx, now, { jobKey: "dispatchTick", periodKey }, async () => {
       const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
       return dispatch.dispatchPoolTick(ctx.db, {
         nowUtcMs: now, notifyPort: ctx.ports.notify,
         ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}),
         ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}),
+        ...(typeof dispCfg.offerWindowMin === "number" ? { offerWindowMin: dispCfg.offerWindowMin } : {}),
         ...(maxWaitingPerTick !== undefined ? { maxWaitingPerTick } : {}), ...(dispatchWindow ? { dispatchWindow } : {}),
       });
     });
   }),
   "cron.fiveMinuteWatchdog": cronRoute(async ({ ctx, now, requestId }) => {
-    const dispCfg = await getTypedConfig(ctx.db, "dispatch");
+    const [dispCfg, preWatchdogDtDoc] = await Promise.all([
+      getTypedConfig(ctx.db, "dispatch"),
+      ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick"),
+    ]);
+    const preWatchdogDtLastOk = readConfigValue<unknown>(preWatchdogDtDoc, "lastSucceededAt", null);
     const alertDeliveryErrors: Record<string, string> = {};
     const tasks = [
       ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { notifyPort: ctx.ports.notify, ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
@@ -726,25 +721,30 @@ export const routes = {
         const weekYmd = currentCstMondayCompactYmd(now);
         const dailyRecDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "dailyReconcile");
         const dailyRecYmd = trimmedStr(readConfigValue<unknown>(dailyRecDoc, "ymd", ""));
+        const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
+        const inDispatchWin = isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end);
+        const dtPeriodKey = `${ymd}H${String(cst.getUTCHours()).padStart(2, "0")}M${String(Math.floor(cst.getUTCMinutes() / 5) * 5).padStart(2, "0")}`;
+        const dtPreStatus = trimmedStr(readConfigValue<unknown>(preWatchdogDtDoc, "status", ""));
+        const dtDue = inDispatchWin && (
+          dtPreStatus === "failed" ||
+          (ctx.envStage === "prod" && typeof preWatchdogDtLastOk === "number" && Number.isFinite(preWatchdogDtLastOk) && now - preWatchdogDtLastOk >= 10 * MINUTE_MS)
+        );
         const specs: ReadonlyArray<{ jobKey: TrackedCronJobKey; periodKey: string; due: boolean; run: () => Promise<unknown> }> = [
+          { jobKey: "dispatchTick", periodKey: dtPeriodKey, due: dtDue, run: () => dispatch.dispatchPoolTick(ctx.db, { nowUtcMs: now, notifyPort: ctx.ports.notify, ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}), ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}), ...(typeof dispCfg.offerWindowMin === "number" ? { offerWindowMin: dispCfg.offerWindowMin } : {}), dispatchWindow }) },
           { jobKey: "dailySettleAndReconcile", periodKey: ymd, due: hm >= "02:15", run: () => executeDailySettleAndReconcile(ctx, now, {}) },
           { jobKey: "dailyDueAndStockAlert", periodKey: ymd, due: hm >= "09:15", run: () => executeDailyDueAndStockAlert(ctx, now) },
           { jobKey: "weeklyGovernance", periodKey: weekYmd, due: dow !== 1 || hm >= "09:15", run: () => executeWeeklyGovernance(ctx, now) },
         ];
-        const caughtUp: string[] = [];
-        const failed: Record<string, string> = {};
-        const exhausted: string[] = [];
-        const skippedBackoff: string[] = [];
+        const caughtUp: string[] = [], failed: Record<string, string> = {}, exhausted: string[] = [], skippedBackoff: string[] = [];
         for (const spec of specs) {
           const jobDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, `cronJob_${spec.jobKey}`);
           const docPeriod = trimmedStr(readConfigValue<unknown>(jobDoc, "periodKey", ""));
           const docStatus = trimmedStr(readConfigValue<unknown>(jobDoc, "status", ""));
-          const startedAtRaw = readConfigValue<unknown>(jobDoc, "startedAt", undefined);
-          const failedAtRaw = readConfigValue<unknown>(jobDoc, "failedAt", undefined);
-          const startedAt = typeof startedAtRaw === "number" ? startedAtRaw : undefined;
-          const failedAt = typeof failedAtRaw === "number" ? failedAtRaw : undefined;
-          const attemptsRaw = readConfigValue<unknown>(jobDoc, "attempts", 0);
+          const startedAtRaw = readConfigValue<unknown>(jobDoc, "startedAt", undefined), failedAtRaw = readConfigValue<unknown>(jobDoc, "failedAt", undefined);
+          const startedAt = typeof startedAtRaw === "number" ? startedAtRaw : undefined, failedAt = typeof failedAtRaw === "number" ? failedAtRaw : undefined;
+          const attemptsRaw = readConfigValue<unknown>(jobDoc, "attempts", 0), failsRaw = readConfigValue<unknown>(jobDoc, "consecutiveFailures", undefined);
           const attempts = docPeriod === spec.periodKey && typeof attemptsRaw === "number" && Number.isSafeInteger(attemptsRaw) && attemptsRaw >= 0 ? attemptsRaw : 0;
+          const consecutiveFailures = docPeriod !== spec.periodKey ? 0 : typeof failsRaw === "number" && Number.isSafeInteger(failsRaw) && failsRaw >= 0 ? failsRaw : (docStatus === "failed" ? attempts : 0);
           const lastSucceededPeriodKey = trimmedStr(readConfigValue<unknown>(jobDoc, "lastSucceededPeriodKey", ""));
 
           const isSucceededForPeriod = lastSucceededPeriodKey === spec.periodKey && (spec.jobKey !== "dailySettleAndReconcile" || dailyRecYmd === spec.periodKey);
@@ -761,7 +761,7 @@ export const routes = {
           const triggerByMissedSchedule = (ctx.envStage === "prod" || Boolean(lastSucceededPeriodKey)) && spec.due && !isSucceededForPeriod;
           if (!triggerByCurrentFailure && !triggerByMissedSchedule) continue;
 
-          if (attempts >= 3) {
+          if (consecutiveFailures >= 3) {
             exhausted.push(spec.jobKey);
             const lastError = trimmedStr(readConfigValue<unknown>(jobDoc, "lastError", "")) || "已达最大自动补跑次数";
             await emitAdminSystemAlert(ctx.db, {
@@ -1116,8 +1116,7 @@ export const routes = {
     try {
       const dispatchWindow = resolveDispatchWindow(dispCfg) ?? { start: DEFAULT_SETTINGS_VALUES.dispatch.dispatchStart, end: DEFAULT_SETTINGS_VALUES.dispatch.dispatchEnd };
       if (isWithinDispatchWindowCst(now, dispatchWindow.start, dispatchWindow.end)) {
-        const dtDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "cronJob_dispatchTick");
-        const dtLastOk = readConfigValue<unknown>(dtDoc, "lastSucceededAt", null);
+        const dtLastOk = preWatchdogDtLastOk;
         if (typeof dtLastOk === "number" && Number.isFinite(dtLastOk) && now - dtLastOk > DISPATCH_TICK_STALE_MS) {
           const staleMin = Number(((now - dtLastOk) / MINUTE_MS).toFixed(1));
           const bucket = Math.floor(now / (2 * 60 * MINUTE_MS));

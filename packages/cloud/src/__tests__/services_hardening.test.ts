@@ -251,7 +251,7 @@ test("S2/S4 Kuaidi100 webhook hardening (stale taskId, cancelled revert, transit
   });
   const pStale = compactWeaverQueue(racingDb, "usr_w_qconc", T0 + 1000);
   await waitSnap;
-  await qDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q1", () => true, (c) => ({ ...c, status: "photo_review", queueSeq: undefined, version: c.version + 1 }));
+  await qDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q1", () => true, (c) => ({ ...c, status: "ready_to_ship", queueSeq: undefined, version: c.version + 1 }));
   await compactWeaverQueue(qDb, "usr_w_qconc", T0 + 2000);
   assert.equal((await qDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q2"))?.version, 2);
   resumeStale();

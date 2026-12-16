@@ -29,7 +29,8 @@ import {
 } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
-import { cancelScheduledMpPickupForRefund, selectReturnedPackageOrderIds } from "./buyerMall/helpers.ts";
+import { cancelScheduledMpPickupForRefund, listBuyerOrders, selectReturnedPackageOrderIds, type BuyerOrderHistoryItem } from "./buyerMall/helpers.ts";
+export { listBuyerOrders, type BuyerOrderHistoryItem };
 import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
 
 const BATCH_CONCURRENCY = 16, DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000, UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
@@ -1133,8 +1134,8 @@ export async function recordPackageLogisticsLoss(
       if (buyerRefundFen > 0) {
         await postLedgerPair(tx, { _id: ledgerKeyLossComp(freshPkg._id), eventType: "loss_comp", bizId: freshPkg._id, legalEntityId: freshPkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, creditAccount: freshPkg.channel === "mp_wechat" ? LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH : LEDGER_ACCOUNT_CODES.ASSET_DOUYIN_AR, amountFen: buyerRefundFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now });
       }
-      await accrueLostPackageForWeaverTx(tx, freshPkg, now, shipDoc);
     }
+    await accrueLostPackageForWeaverTx(tx, freshPkg, now, shipDoc);
   });
   if (!shouldCallWxGateway) return plannedRefDocs[0]!;
   const finalizedDocs: RefundDoc[] = [];
@@ -1151,7 +1152,6 @@ export async function recordPackageLogisticsLoss(
       finalizedDoc = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, curRef, "succeeded", { ...(gwRes.wxRefundId ? { wxRefundId: gwRes.wxRefundId } : {}), completedAt: now }, now, "丢件理赔单状态竞争冲突");
       if (orderMap.has(refDoc.orderId)) await markPackageOrdersRefundedTx(tx, [refDoc.orderId], now);
       await postLedgerPair(tx, { _id: idx === 0 ? ledgerKeyLossComp(pkg._id) : `${ledgerKeyLossComp(pkg._id)}:${refDoc._id}`, eventType: "loss_comp", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_WXPAY_CASH, amountFen: refDoc.amountFen, memo: "快递丢件赔付买家（照常给织女结全额工价，待快递理赔）", createdAt: now });
-      await accrueLostPackageForWeaverTx(tx, pkg, now, shipDoc);
     });
     finalizedDocs.push(finalizedDoc);
   }
@@ -1175,31 +1175,5 @@ export async function recordCourierClaimRecovery(
       await postLedgerPair(tx, { _id: ledgerKeyCourierClaim(ref._id), eventType: "courier_claim", bizId: ref._id, legalEntityId: pkg?.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, creditAccount: LEDGER_ACCOUNT_CODES.EXP_LOSS_COMP, amountFen: claimedFen, memo: `快递公司丢件理赔到账 (${claimRefNo}) 冲减平台丢件垫付`, createdAt: now });
     }
     return upd.doc;
-  });
-}
-export interface BuyerOrderHistoryItem {
-  order: OrderDoc; packageId?: string; packageStatus?: OrderPackageDoc["status"]; dueAt?: number; shippedAt?: number; signedAt?: number;
-  trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentDoc["status"];
-  latestRefund?: Pick<RefundDoc, "_id" | "status" | "trigger" | "amountFen" | "createdAt" | "completedAt">;
-}
-export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit: number = 50): Promise<BuyerOrderHistoryItem[]> {
-  const cleanBuyerId = String(buyerUserId ?? "").trim();
-  if (!cleanBuyerId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "buyerUserId 不能为空");
-  const orders = await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { buyerUserId: cleanBuyerId }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: Math.min(Math.max(Math.trunc(limit), 1), 100) });
-  if (orders.length === 0) return [];
-  const [pkgs, refunds] = await Promise.all([db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { buyerUserId: cleanBuyerId }), findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "orderId", orders.map((o) => o._id))]);
-  const pkgByOrderId = new Map<string, OrderPackageDoc>(), latestRefundByOrderId = new Map<string, RefundDoc>();
-  for (const pkg of pkgs) for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
-  const relevantPkgIds = [...new Set([...pkgByOrderId.values()].map((p) => p._id))];
-  const shipMap = relevantPkgIds.length > 0 ? await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, relevantPkgIds.map((id) => shipmentId(id))) : new Map<string, ShipmentDoc>();
-  for (const r of refunds) { const prev = latestRefundByOrderId.get(r.orderId); if (!prev || r.createdAt > prev.createdAt) latestRefundByOrderId.set(r.orderId, r); }
-  return orders.map((order) => {
-    const pkg = pkgByOrderId.get(order._id), ship = pkg ? shipMap.get(shipmentId(pkg._id)) : undefined, latestRef = latestRefundByOrderId.get(order._id);
-    return {
-      order,
-      ...(pkg ? { packageId: pkg._id, packageStatus: pkg.status, dueAt: pkg.dueAt, shippedAt: pkg.shippedAt, signedAt: pkg.signedAt } : {}),
-      ...(ship ? { trackingNo: ship.trackingNo, carrierCode: ship.carrierCode, shipmentStatus: ship.status } : {}),
-      ...(latestRef ? { latestRefund: { _id: latestRef._id, status: latestRef.status, trigger: latestRef.trigger, amountFen: latestRef.amountFen, createdAt: latestRef.createdAt, completedAt: latestRef.completedAt } } : {}),
-    };
   });
 }

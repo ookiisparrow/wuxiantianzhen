@@ -438,7 +438,7 @@ test("L3-12: cronFailWebhook_* and cronExhaustedWebhook_* persist to outbox on f
     const failRes = await dispatchCloudAction(makeCloudCtx(brokenDb, now), "cron.dispatchTick", {});
     assert.equal(failRes.ok, false);
 
-    const failKey = "cronFailWebhook_dispatchTick_20261214H10";
+    const failKey = "cronFailWebhook_dispatchTick_20261214H10M00";
     const failDoc = await db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, failKey);
     assert.equal(failDoc?.value?.pending, true, "cronFailWebhook_* must be persisted as pending in outbox");
 

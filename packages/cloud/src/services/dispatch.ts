@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin,
+  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -22,7 +22,7 @@ import type { NotificationPort } from "../ports/index.ts";
 const BATCH_CONCURRENCY = 16;
 const DEFAULT_MAX_WAITING_PER_TICK = 300;
 const DISPATCH_TICK_LOCK_ID = "dispatchTickLock";
-const DISPATCH_TICK_LOCK_TTL_MS = 60_000;
+const DISPATCH_TICK_LOCK_TTL_MS = 180_000;
 const UNASSIGN_OFFERED_PATCH = { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined } as const;
 const RECLAIM_MAKING_PATCH = { assignedWeaverId: undefined, queueSeq: undefined, stallPromptedAt: undefined, acceptedAt: undefined, lastProgressAt: undefined } as const;
 class TxAbortSentinel extends Error { constructor() { super("TX_ABORT_SENTINEL"); } }
@@ -192,14 +192,14 @@ export async function dispatchPoolTick(
   db: DbAdapter,
   params: {
     nowUtcMs?: number; mpHorizonDays?: number; liveHorizonDays?: number; dispatchWindow?: { start: string; end: string };
-    maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number;
+    maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number; offerWindowMin?: number;
     notifyPort?: NotificationPort;
   } = {},
-): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean }> {
+): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean; lockContended?: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
   const lockHolderId = `dtl_${now}_${crypto.randomBytes(4).toString("hex")}`;
   if (!(await acquireDispatchTickLock(db, lockHolderId, now))) {
-    return { promotedConfirming: 0, dispatchedCount: 0, movedToManualHold: 0 };
+    return { promotedConfirming: 0, dispatchedCount: 0, movedToManualHold: 0, lockContended: true };
   }
   try {
     return await dispatchPoolTickLocked(db, params, now);
@@ -211,13 +211,16 @@ async function dispatchPoolTickLocked(
   db: DbAdapter,
   params: {
     nowUtcMs?: number; mpHorizonDays?: number; liveHorizonDays?: number; dispatchWindow?: { start: string; end: string };
-    maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number;
+    maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number; offerWindowMin?: number;
     notifyPort?: NotificationPort;
   },
   now: number,
-): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean }> {
+): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean; lockContended?: boolean }> {
   const mpHorizon = params.mpHorizonDays ?? 3, liveHorizon = params.liveHorizonDays ?? 5;
   const maxOffersPerWeaver = params.maxSimultaneousOffersPerWeaver ?? 3, maxAttempts = params.maxDispatchAttempts ?? 5, maxWaiting = params.maxWaitingPerTick ?? DEFAULT_MAX_WAITING_PER_TICK;
+  const offerWindowMin = typeof params.offerWindowMin === "number" && Number.isSafeInteger(params.offerWindowMin) && params.offerWindowMin >= 15 && params.offerWindowMin <= 60 ? params.offerWindowMin : 60;
+  const offerWindowMs = offerWindowMin * MINUTE_MS;
+  const todayCstYmd = formatCstYmd(now);
   let promotedConfirming = 0, dispatchedCount = 0, movedToManualHold = 0;
   await resumeExpiredTimedPauses(db, now);
   const isDispatchEligiblePkg = (pkg: OrderPackageDoc): boolean => !hasActiveAftersaleFreeze(pkg);
@@ -356,12 +359,16 @@ async function dispatchPoolTickLocked(
     const requiredEnrollmentSkus = pkg.itemsSnapshot.filter((i) => styleMap.get(i.skuCode)?.requiresEnrollment).map((i) => i.skuCode);
     const singleItem = pkg.itemsSnapshot.length === 1 ? pkg.itemsSnapshot[0]! : null;
     const skuStockByWeaver = singleItem ? stockBySkuAndWeaver.get(singleItem.skuCode) : undefined;
+    const isReadyStockOnly = pkg.isReadyStockReuse || (pkg.itemsSnapshot.length > 0 && pkg.itemsSnapshot.every((i) => i.saleType === "ready_stock"));
     const candidates = isMp ? allPrepared : livePrepared;
     const sameBuyerWeavers = pkg.mergeKey ? activeWeaversByMergeKey.get(pkg.mergeKey) : undefined;
     const pkgSkus = pkg.itemsSnapshot.map((i) => i.skuCode);
     const eligibleForPkg: Array<{ cand: PreparedWeaver; holdsReadyStock: boolean; usesPaidReservation: boolean; stockDocId?: string }> = [];
     for (const cand of candidates) {
-      const stockInfo = checkReadyStock(cand.weaver._id, pkg, pkgOrderSet, singleItem, skuStockByWeaver);
+      const restingToday = Array.isArray(cand.weaver.restDays) && cand.weaver.restDays.includes(todayCstYmd);
+      const rawStockInfo = checkReadyStock(cand.weaver._id, pkg, pkgOrderSet, singleItem, skuStockByWeaver);
+      const stockInfo = restingToday ? { holdsReadyStock: false, usesPaidReservation: false, stockDocId: undefined as string | undefined } : rawStockInfo;
+      if (isReadyStockOnly && !stockInfo.holdsReadyStock) continue;
       if (!isWeaverReadyForPackage(cand.weaver, pkg, {
         nowUtcMs: now, isStalledHead: false, certifiedStyleCodes: cand.certifiedSet,
         requiredEnrollmentSkus: requiredEnrollmentSkus.length > 0 ? requiredEnrollmentSkus : undefined, skipEnrollmentCheck: stockInfo.holdsReadyStock,
@@ -461,7 +468,7 @@ async function dispatchPoolTickLocked(
     const nextAttempt = pkg.attemptCount + 1;
     const offerDoc: DispatchOfferDoc = {
       _id: dispatchOfferId(pkg._id, nextAttempt), packageId: pkg._id, attemptNo: nextAttempt, weaverId: chosen.weaver._id,
-      matchTier: chosen.tier, status: "pending", offeredAt: now, expireAt: now + HOUR_MS, yarnAvailabilityConfirmed: false, version: 1,
+      matchTier: chosen.tier, status: "pending", offeredAt: now, expireAt: now + offerWindowMs, yarnAvailabilityConfirmed: false, version: 1,
     };
     pendingOfferCountByWeaver.set(chosen.weaver._id, (pendingOfferCountByWeaver.get(chosen.weaver._id) ?? 0) + 1);
     if (chosen.isStockReuse) {

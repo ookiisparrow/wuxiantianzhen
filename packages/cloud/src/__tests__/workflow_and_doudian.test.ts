@@ -50,7 +50,7 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV -> dispatch 
   await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + 3000 }), /head-of-queue/);
   const sub = await submitFinishedWork(db, { packageId: pkg1._id, weaverId: weaver._id, photoSlots: { frontOnScaleCard: "f_front", sidePlumpness: "f_side" }, imageHashes: ["h_a", "h_c"], nowUtcMs: dispatchAt + HOUR_MS });
   assert.equal(sub.nextStatus, "photo_review");
-  assert.equal((await getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + HOUR_MS + 1000 })).pattern._id, "pat_sasa_01");
+  await assert.rejects(() => getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + HOUR_MS + 1000 }), /head-of-queue/);
   const rev = await upsertReviewerAccount(db, { username: "rev_wf_01", displayName: "流程审照员", password: "password123", nowUtcMs: dispatchAt });
   const card = await getBlindReviewCardForReviewer(db, { reviewId: sub.reviewId!, reviewerId: rev._id });
   assert.equal("weaverId" in card, false); assert.equal(card.skuName, "天真宝宝·sasa挂件");
@@ -59,6 +59,7 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV -> dispatch 
   const hist = await listReviewerHistory(db, { reviewerId: rev._id, nowUtcMs: dispatchAt + HOUR_MS + 11_000 });
   assert.equal(hist.decisions.length, 1); assert.equal(hist.stats.exquisiteCount, 1);
   assert.equal((await sealAndSubmitShipment(db, { packageId: pkg1._id, weaverId: weaver._id, bagStickerCode: "BAG001", sealedPhotoFileId: "f_sealed_1", nowUtcMs: dispatchAt + 3 * HOUR_MS })).status, "ready_to_ship");
+  assert.equal((await getHeadPatternForWeaver(db, { packageId: pkg2._id, weaverId: weaver._id, nowUtcMs: dispatchAt + 3 * HOUR_MS + 1000 })).pattern._id, "pat_sasa_01");
   const signTime = dispatchAt + 2 * DAY_MS;
   await commitDouyinImport(db, { orderRows: [mkDyRow("DY202611240001", { city: "宁波市", maskedName: "张*", maskedPhone: "138****1234", trackingNo: "ZT99887766", signedAtMs: signTime })], confirmZeroRefundsToday: true, dispatchableAtMs: signTime, nowUtcMs: signTime });
   const settleTime = signTime + 7 * DAY_MS + 1000;
@@ -141,7 +142,7 @@ test("Ready-stock reuse -> awaiting_seal, <=12h voluntary release, 24h+6h stall 
   const qp1 = (await createAcceptMp("WX_QP_0", t0 + 5000)).pkgId, qp2 = (await createAcceptMp("WX_QP_1", t0 + 6000)).pkgId;
   await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 8000 }), /head-of-queue/);
   const subQ = await submitFinishedWork(db2, { packageId: qp1, weaverId: wMp._id, photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f2" }, imageHashes: ["hq1", "hq2"], nowUtcMs: t0 + 9000 });
-  assert.equal((await getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 9500 })).pattern._id, "pat_sasa_01");
+  await assert.rejects(() => getHeadPatternForWeaver(db2, { packageId: qp2, weaverId: wMp._id, nowUtcMs: t0 + 9500 }), /head-of-queue/);
   await sweepPhotoReviewSla(db2, t0 + 3 * HOUR_MS);
   await adminArbitratePhotoReview(db2, { reviewId: subQ.reviewId!, adminUserId: "usr_admin", approve: false, nowUtcMs: t0 + 3 * HOUR_MS + 1000 });
   assert.equal((await db2.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, qp1))?.queueSeq, 1);

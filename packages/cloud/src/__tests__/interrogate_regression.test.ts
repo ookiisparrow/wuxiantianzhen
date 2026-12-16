@@ -65,7 +65,7 @@ test("R04-R07: Server-controlled self-ship tariff & EXP_SHIPPING_PLATFORM split,
   assert.equal(accrue?.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_CRAFT_COST)?.debitFen, 2800);
   assert.equal(accrue?.lines.find((l) => l.accountCode === LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM)?.debitFen, 500);
   await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_r04_skip", { assignedWeaverId: wId, queueSeq: 1, status: "making", reviewMode: "skip", itemsSnapshot: [] }));
-  await h.weaver("oid_w_r04", "weaver.submitFinishedWork", { packageId: "pkg_r04_skip", photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f3" }, bagStickerCode: "BAG_R04_B", sealedPhotoFileId: "cloud://seal_b.jpg", selfDropoffTrackingNo: "ZT_SKIP_2" }, h.now + 600);
+  await h.weaver("oid_w_r04", "weaver.submitFinishedWork", { packageId: "pkg_r04_skip", photoSlots: { frontOnScaleCard: "f1", sidePlumpness: "f3" }, imageHashes: ["h_r04_1", "h_r04_2"], bagStickerCode: "BAG_R04_B", sealedPhotoFileId: "cloud://seal_b.jpg", selfDropoffTrackingNo: "ZT_SKIP_2" }, h.now + 600);
   const shipB = await h.db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_r04_skip"));
   assert.equal(shipB?.trackingNo, "ZT_SKIP_2"); assert.equal(shipB?.selfShipReimbFen, 500);
 });

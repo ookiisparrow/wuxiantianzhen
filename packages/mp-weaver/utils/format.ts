@@ -10,7 +10,7 @@ export type YarnColorMeta = { code: string; name: string; hex: string };
 export type FormattedPackage = {
   _id: string; channel: "mp_wechat" | "douyin_online"; status: string; queueSeq?: number; reviewMode: string;
   isReadyStockReuse: boolean; bagQrCode: string; bagShortDisplay: string; shipmentStatus: string; boundTrackingNo: string; trackingLast4: string;
-  expectedPickupText: string; courierName: string; courierPhone: string; reshipRequested: boolean; earlyRefundPending: boolean; isStallPrompted: boolean;
+  expectedPickupText: string; courierName: string; courierPhone: string; reshipRequested: boolean; earlyRefundPending: boolean; pendingStockQc: boolean; isStallPrompted: boolean;
   aftersaleState: string; aftersaleNoticeText: string; isFrozen: boolean; hasRejectionHint: boolean; rejectTagsText: string; rejectReasonText: string;
   labelVerified: boolean; buyerProvince: string; buyerCity: string; title: string; totalQty: number; craftFen: number;
   craftYuan: string; craftYuanShort: string; colorDots: YarnColorMeta[]; yarnNamesText: string; dueText: string;
@@ -94,7 +94,13 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
   const boundTrackingNo = String(sp?.trackingNo || "").trim(), labelVerified = Boolean(sp?.labelVerifiedAt);
   const statusMap: Record<string, string> = {
     offered: "待确认", making: p.queueSeq === 1 ? "正在做" : `排在第 ${p.queueSeq || 2} 位`, photo_review: "照片查看中",
-    awaiting_seal: "照片已通过", ready_to_ship: channel === "douyin_online" ? (labelVerified ? "面单已核对" : "等快递上门") : "已约上门取件",
+    awaiting_seal: "照片已通过",
+    cancelled_made: p.pendingStockQcAt ? "待交图入成品库" : "已取消",
+    ready_to_ship: channel === "douyin_online"
+      ? (labelVerified ? "面单已核对" : "等快递上门")
+      : String(sp?.status || "") === "pickup_scheduled" ? "已约上门取件"
+        : String(sp?.status || "") === "in_transit" ? "已寄出"
+          : "待预约上门取件",
   };
   const asState = String(p.aftersaleState || "");
   const isFrozen = Boolean(p.earlyRefundPendingAt) || Boolean(asState && asState !== "resolved");
@@ -108,7 +114,7 @@ export function formatPackageForV10(p: WeaverPackageRaw): FormattedPackage {
     trackingLast4: boundTrackingNo.length >= 4 ? boundTrackingNo.slice(-4) : boundTrackingNo,
     expectedPickupText: String(sp?.expectedPickupText || "").trim() || (channel === "douyin_online" && p.status === "ready_to_ship" ? computeLocalDouyinPickupEtaText() : ""),
     courierName: String(sp?.courierName || "").trim(), courierPhone: String(sp?.courierPhone || sp?.stationPhone || "").trim(),
-    reshipRequested: Boolean(sp?.reshipRequestedAt), earlyRefundPending: Boolean(p.earlyRefundPendingAt), isStallPrompted: Boolean(p.stallPromptedAt),
+    reshipRequested: Boolean(sp?.reshipRequestedAt), earlyRefundPending: Boolean(p.earlyRefundPendingAt), pendingStockQc: Boolean(p.pendingStockQcAt), isStallPrompted: Boolean(p.stallPromptedAt),
     aftersaleState: asState, aftersaleNoticeText, isFrozen, hasRejectionHint: Boolean(rejectTagsText || rejectReasonText),
     rejectTagsText, rejectReasonText, labelVerified, buyerProvince: p.buyerProvince || "", buyerCity: p.buyerCity || "",
     title, totalQty, craftFen, craftYuan: fenToYuanText(craftFen), craftYuanShort: formatShortYuan(craftFen),

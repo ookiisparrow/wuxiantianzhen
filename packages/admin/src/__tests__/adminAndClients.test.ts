@@ -528,7 +528,33 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_b_shipped", now, { channel: "mp_wechat", buyerUserId: bId, orderIds: ["ord_b_shipped"], status: "shipped", totalMin: 60 }));
   const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w2" }).loadB("order"); await bOrd.loadOrderHistory();
   const vShip = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_shipped"), vClosed = bOrd.data.orders.find((o: any) => o.orderId === "ord_b_closed");
-  assert.deepEqual([vShip.canPostShipAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, "已关闭", false]); bOrd.onUnload();
+  assert.deepEqual([vShip.canPostShipAfterSale, vShip.canInTransitAfterSale, vClosed.orderStatusLabel, vClosed.canPreDispatchCancel], [false, true, "已关闭", false]); bOrd.onUnload();
+});
+
+test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled pickup & pendingStockQc, and mp-buyer hydrates unpaid prepayPayParams", async () => {
+  const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.now();
+  const wId = await loginUser(db, ports, "mp-weaver", "oid_w_w9_cli", "13688889991", now, { funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26991" });
+  const item = mkItem("SKU-W9", "小萨萨");
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: ["ord_w9_1"], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
+  await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: "pkg_w9_unsched", fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: ["ord_w9_2"], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));
+  const wk = await createMockMpRuntime({ db, ports, now, openid: "oid_w_w9_cli" }).loadW("work");
+  await wk.loadWork({ useCache: false });
+  const allWk = [wk.data.headWork, ...(wk.data.otherWork || [])].filter(Boolean);
+  const fmtUnsched = allWk.find((p: any) => p._id === "pkg_w9_unsched");
+  const fmtKept = allWk.find((p: any) => p._id === "pkg_w9_kept");
+  assert.equal(fmtUnsched?.statusText, "待预约上门取件");
+  assert.equal(fmtKept?.statusText, "待交图入成品库");
+  wk.onUnload();
+
+  const bId = await loginUser(db, ports, "mp-buyer", "oid_b_w9_cli", "13966669991", now);
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_unpaid", channel: "mp_wechat", buyerUserId: bId, productId: "prod_1", skuCode: "SKU-W9", qty: 1, totalPaidFen: asFen(4900), buyerShipFeeFen: 0, paymentId: "pay_ord_w9_unpaid", status: "unpaid", createdAt: now - 60_000, updatedAt: now - 60_000 });
+  await db.insert(COLLECTIONS.PAYMENTS, { _id: "pay_ord_w9_unpaid", orderId: "ord_w9_unpaid", buyerUserId: bId, mchId: "MCH_DEFAULT", outTradeNo: "WXTZ_ord_w9_unpaid", amountFen: asFen(4900), prepayId: "prepay_w9_1", prepayPayParams: { package: "prepay_id=prepay_w9_1" }, prepayCreatedAt: now - 60_000, status: "init" });
+  const bOrd = await createMockMpRuntime({ db, ports, now, openid: "oid_b_w9_cli" }).loadB("order");
+  await bOrd.loadOrderHistory();
+  const vUnpaid = bOrd.data.orders.find((o: any) => o.orderId === "ord_w9_unpaid");
+  assert.equal(vUnpaid?.canRetryPay, true, "unpaid order with valid server prepayPayParams must allow resuming payment after reload");
+  bOrd.onUnload();
 });
 
 test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI controls, disabled unconfigured prod & getActiveDbMode", async () => {

@@ -4,7 +4,15 @@ import { hasActiveAftersaleFreeze } from "./orderLifecycle.ts";
 
 export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtcMs: number): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
-    const remaining = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "making" });
+    const [remaining, inReview, inSeal] = await Promise.all([
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "making" }),
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "photo_review" }),
+      db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: weaverId, status: "awaiting_seal" }),
+    ]);
+    const hasUnsealedHead =
+      inReview.some((p) => !hasActiveAftersaleFreeze(p)) ||
+      inSeal.some((p) => !hasActiveAftersaleFreeze(p));
+    const baseOffset = hasUnsealedHead ? 1 : 0;
     remaining.sort((a, b) =>
       (hasActiveAftersaleFreeze(a) ? 1 : 0) - (hasActiveAftersaleFreeze(b) ? 1 : 0) ||
       (a.queueSeq ?? Number.MAX_SAFE_INTEGER) - (b.queueSeq ?? Number.MAX_SAFE_INTEGER) ||
@@ -12,7 +20,7 @@ export async function compactWeaverQueue(db: DbAdapter, weaverId: string, nowUtc
       a._id.localeCompare(b._id),
     );
     const updates = remaining
-      .map((item, i) => ({ item, targetSeq: i + 1 }))
+      .map((item, i) => ({ item, targetSeq: baseOffset + i + 1 }))
       .filter(({ item, targetSeq }) => item.queueSeq !== targetSeq)
       .map(({ item, targetSeq }) =>
         db.atomicUpdate<OrderPackageDoc>(

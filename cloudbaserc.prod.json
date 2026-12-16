@@ -21,7 +21,7 @@
         {
           "name": "dispatchHourly",
           "type": "timer",
-          "config": "0 0 8-21 * * * *"
+          "config": "0 */5 8-21 * * * *"
         },
         {
           "name": "fiveMinWatchdog",

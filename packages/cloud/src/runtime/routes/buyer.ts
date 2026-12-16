@@ -1,5 +1,5 @@
 import {
-  AppError, COLLECTIONS, ERROR_CODES, classifyGatewayError, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
+  AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, classifyGatewayError, type AddressDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type ProductDoc, type StyleDoc,
   type StyleEnrollmentDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
 import { pickDefaultAddress } from "../../kit/address.ts";
@@ -63,7 +63,8 @@ export const routes = {
       getConfigInt(ctx.db, "dispatch", "miniappHorizonDays", 3, 1, 14),
     ]);
     const res = await mall.createMpBuyerOrder(ctx.db, { buyerUserId: u._id, productId, receiverAddrId, qty, referrerCreatorId, ...(idempotencyKey ? { idempotencyKey } : {}), legalEntityId, mchId: cfgMchId ?? "MCH_DEFAULT", mpHorizonDays, nowUtcMs: now });
-    if (res.reused && res.payment.prepayId) {
+    const prepayAgeMs = res.payment.prepayCreatedAt !== undefined ? now - res.payment.prepayCreatedAt : 0;
+    if (res.reused && res.payment.prepayId && prepayAgeMs < 15 * MINUTE_MS) {
       const cachedPayParams = res.payment.prepayPayParams ?? { package: `prepay_id=${res.payment.prepayId}` };
       return { ...res, prepay: { prepayId: res.payment.prepayId, payParams: cachedPayParams } };
     }
@@ -72,10 +73,10 @@ export const routes = {
       const cachedPay = await ctx.db.atomicUpdate<PaymentDoc>(
         COLLECTIONS.PAYMENTS,
         res.payment._id,
-        (c) => c.status === "init" && !c.prepayId,
-        (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams }),
+        (c) => c.status === "init" && (!c.prepayId || (c.prepayCreatedAt !== undefined && now - c.prepayCreatedAt >= 15 * MINUTE_MS)),
+        (c) => ({ ...c, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }),
       );
-      return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams }, prepay };
+      return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
     } catch (prepayErr: unknown) {
       if (!res.reused && classifyGatewayError(prepayErr) === "failed") {
         const closedOrder = await ctx.db.atomicUpdate<OrderDoc>(
@@ -95,9 +96,9 @@ export const routes = {
       throw prepayErr;
     }
   }),
-  "buyer.listOrders": withBuyer(async ({ ctx }, p, u) => {
+  "buyer.listOrders": withBuyer(async ({ ctx, now }, p, u) => {
     const [orders, buyerAddrs] = await Promise.all([
-      mall.listBuyerOrders(ctx.db, u._id, optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50),
+      mall.listBuyerOrders(ctx.db, u._id, optionalBoundedInt(p.limit, "limit", 1, 100) ?? 50, now),
       ctx.db.findWhere<AddressDoc>(COLLECTIONS.ADDRESSES, { ownerUserId: u._id, type: "buyer_recv" }, undefined, { limit: 20 }),
     ]);
     return { orders, defaultAddress: pickDefaultAddress(buyerAddrs) };

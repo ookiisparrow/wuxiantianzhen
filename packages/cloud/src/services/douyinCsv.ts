@@ -621,15 +621,18 @@ export async function commitDouyinImport(
         if (isPreMake && pkg.reservedStockDocId) {
           await releaseReservationsByDocIdsTx(tx, [pkg.reservedStockDocId], (r) => r.orderId === ord._id, now);
         }
+        const splitPendingQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && detachedItems.some(isRestockableItem);
         const splitPkg = await insertSplitCancelledPackageTx(tx, pkg, { orderIds: [ord._id], externalOrderIds: [childExtId], itemsSnapshot: detachedItems, totalMin: detachedMin, status: isPreMake ? "cancelled_full" : "cancelled_made", now });
+        if (splitPendingQc) await tx.put<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { ...splitPkg, pendingStockQcAt: now });
         await tx.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, { ...idx, packageId: splitPkg._id });
         await markPackageOrdersRefundedTx(tx, [ord._id], now);
         if (!isPreMake && pkg.assignedWeaverId && passedQc) await restockFilteredItemsTx(tx, splitPkg, isRestockableItem, now);
         return { kind: isPreMake ? "pre" : "post", weaverId: pkg.assignedWeaverId, ...(breaksSealedBag ? { splitSealedHoldPkgId: pkg._id } : {}) };
       }
+      const needsKeptStockQc = !isPreMake && Boolean(pkg.assignedWeaverId) && !passedQc && pkg.itemsSnapshot.some(isRestockableItem);
       const pkgPatch = isPreMake
         ? { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined, aftersaleState: "resolved" as const }
-        : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const };
+        : { queueSeq: undefined, stallPromptedAt: undefined, aftersaleState: "resolved" as const, ...(needsKeptStockQc ? { pendingStockQcAt: now } : {}) };
       if (!(await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, isPreMake ? "cancelled_full" : "cancelled_made", pkgPatch, now)).moved) return { kind: "none" };
       if (isPreMake) {
         if ((pkg.status === "offered" || pkg.status === "manual_hold") && pkg.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, pkg._id, now, pkg.attemptCount);

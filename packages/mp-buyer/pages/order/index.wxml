@@ -4,6 +4,7 @@
     <view wx:if="{{canConfirmReceipt}}" class="btn-primary" data-package-id="{{packageId}}" data-order-id="{{orderId}}" bindtap="onConfirmReceipt">确认收货</view>
     <view wx:if="{{canPreDispatchCancel}}" class="btn-ghost" data-order-id="{{orderId}}" bindtap="onInstantCancelPreDispatch">{{compact ? '一键秒退' : '未接单前 · 一键秒退'}}</view>
     <view wx:if="{{canInMakingRefund}}" class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_in_making" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '申请售后' : '制作中协商售后'}}</view>
+    <view wx:if="{{canInTransitAfterSale}}" class="btn-ghost" data-order-id="{{orderId}}" data-trigger="logistics_loss" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">在途物流异常售后</view>
     <block wx:if="{{canPostShipAfterSale}}">
       <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="quality_defect" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">{{compact ? '质量问题' : '质量问题售后'}}</view>
       <view class="btn-ghost" data-order-id="{{orderId}}" data-trigger="buyer_return_7d" data-pkg-status="{{packageStatus}}" bindtap="onAfterSaleApply">7天无理由退货</view>

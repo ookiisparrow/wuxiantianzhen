@@ -1,6 +1,6 @@
-import { AppError, COLLECTIONS, ERROR_CODES, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
-import { getManyByIds, type DbAdapter } from "../../kit/db.ts";
-import { externalOrderIndexId, shipmentId } from "../../kit/ids.ts";
+import { AppError, COLLECTIONS, ERROR_CODES, MINUTE_MS, type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PaymentDoc, type RefundDoc, type ShipmentDoc } from "@wxtz/shared";
+import { findWhereChunked, getManyByIds, type DbAdapter } from "../../kit/db.ts";
+import { externalOrderIndexId, paymentId, shipmentId } from "../../kit/ids.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
 
 export async function cancelScheduledMpPickupForRefund(
@@ -72,4 +72,42 @@ export async function selectReturnedPackageOrderIds(
     }
   }
   return matched.size > 0 ? existingOrderIds.filter((oid) => matched.has(oid)) : existingOrderIds;
+}
+
+export interface BuyerOrderHistoryItem {
+  order: OrderDoc; packageId?: string; packageStatus?: OrderPackageDoc["status"]; dueAt?: number; shippedAt?: number; signedAt?: number;
+  trackingNo?: string; carrierCode?: string; shipmentStatus?: ShipmentDoc["status"];
+  prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
+  latestRefund?: Pick<RefundDoc, "_id" | "status" | "trigger" | "amountFen" | "createdAt" | "completedAt">;
+}
+
+export async function listBuyerOrders(db: DbAdapter, buyerUserId: string, limit: number = 50, nowUtcMs: number = Date.now()): Promise<BuyerOrderHistoryItem[]> {
+  const cleanBuyerId = String(buyerUserId ?? "").trim();
+  if (!cleanBuyerId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "buyerUserId 不能为空");
+  const orders = await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { buyerUserId: cleanBuyerId }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: Math.min(Math.max(Math.trunc(limit), 1), 100) });
+  if (orders.length === 0) return [];
+  const unpaidPayIds = orders.filter((o) => o.status === "unpaid").map((o) => o.paymentId ?? paymentId(o._id));
+  const [pkgs, refunds, unpaidPayMap] = await Promise.all([
+    db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { buyerUserId: cleanBuyerId }),
+    findWhereChunked<RefundDoc>(db, COLLECTIONS.REFUNDS, "orderId", orders.map((o) => o._id)),
+    unpaidPayIds.length > 0 ? getManyByIds<PaymentDoc>(db, COLLECTIONS.PAYMENTS, unpaidPayIds) : Promise.resolve(new Map<string, PaymentDoc>()),
+  ]);
+  const pkgByOrderId = new Map<string, OrderPackageDoc>(), latestRefundByOrderId = new Map<string, RefundDoc>();
+  for (const pkg of pkgs) for (const oid of pkg.orderIds) if (!pkgByOrderId.has(oid)) pkgByOrderId.set(oid, pkg);
+  const relevantPkgIds = [...new Set([...pkgByOrderId.values()].map((p) => p._id))];
+  const shipMap = relevantPkgIds.length > 0 ? await getManyByIds<ShipmentDoc>(db, COLLECTIONS.SHIPMENTS, relevantPkgIds.map((id) => shipmentId(id))) : new Map<string, ShipmentDoc>();
+  for (const r of refunds) { const prev = latestRefundByOrderId.get(r.orderId); if (!prev || r.createdAt > prev.createdAt) latestRefundByOrderId.set(r.orderId, r); }
+  return orders.map((order) => {
+    const pkg = pkgByOrderId.get(order._id), ship = pkg ? shipMap.get(shipmentId(pkg._id)) : undefined, latestRef = latestRefundByOrderId.get(order._id);
+    const payDoc = order.status === "unpaid" ? unpaidPayMap.get(order.paymentId ?? paymentId(order._id)) : undefined;
+    const payTs = payDoc?.prepayCreatedAt ?? order.createdAt;
+    const validPrepay = payDoc?.status === "init" && payDoc.prepayPayParams && nowUtcMs - payTs < 15 * MINUTE_MS;
+    return {
+      order,
+      ...(pkg ? { packageId: pkg._id, packageStatus: pkg.status, dueAt: pkg.dueAt, shippedAt: pkg.shippedAt, signedAt: pkg.signedAt } : {}),
+      ...(ship ? { trackingNo: ship.trackingNo, carrierCode: ship.carrierCode, shipmentStatus: ship.status } : {}),
+      ...(validPrepay ? { prepayPayParams: payDoc!.prepayPayParams, prepayCreatedAt: payTs } : {}),
+      ...(latestRef ? { latestRefund: { _id: latestRef._id, status: latestRef.status, trigger: latestRef.trigger, amountFen: latestRef.amountFen, createdAt: latestRef.createdAt, completedAt: latestRef.completedAt } } : {}),
+    };
+  });
 }

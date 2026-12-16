@@ -741,7 +741,7 @@ async function main(): Promise<void> {
     const baseUrl = `http://127.0.0.1:${ARGS.port}`;
     writeFileAtomic(INSTANCE_FILE, JSON.stringify({
       runId: ARGS.runId, pid: process.pid, port: ARGS.port, baseUrl, apiUrl: `${baseUrl}/wxtz-api`,
-      dataDir: ARGS.dataDir, adminToken, gitHead: GIT_HEAD, startedAt: Date.now(),
+      dataDir: ARGS.dataDir, adminToken, internalKey: INTERNAL_KEY, gitHead: GIT_HEAD, startedAt: Date.now(),
     }, null, 2), { mode: 0o600 });
     console.log(`\n[wxtz-dev] 已启动（run ${ARGS.runId}，数据 ${hydrated ? "已加载" : "已重置为种子"}）`);
     console.log(`  运营总控台   ${baseUrl}/\n  联调控制台   ${baseUrl}/dev\n  HTML 预览    ${baseUrl}/preview`);

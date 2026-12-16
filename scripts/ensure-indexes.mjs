@@ -161,8 +161,9 @@ export function applyIndexesToCloudBase(opts) {
     else throw new Error(`CreateTable(${tableName}) failed: ${cr.out}`);
 
     for (const spec of indexes) {
-      const isUnique = Boolean(spec.unique && (!spec.sparse || opts.includeSparseUnique));
-      if (spec.unique && spec.sparse && !opts.includeSparseUnique) degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
+      const includeSparseUnique = opts.includeSparseUnique !== false;
+      const isUnique = Boolean(spec.unique && (!spec.sparse || includeSparseUnique));
+      if (spec.unique && spec.sparse && !includeSparseUnique) degradedSparseUniqueIndexes.push(`${tableName}.${spec.name}`);
       const ir = callTcb("UpdateTable", {
         EnvId: envId, TableName: tableName,
         CreateIndexes: [{ IndexName: spec.name, MgoKeySchema: { MgoIsUnique: isUnique, MgoIndexKeys: spec.keys.map((k) => ({ Name: k.field, Direction: String(k.direction) })) } }],
@@ -173,7 +174,7 @@ export function applyIndexesToCloudBase(opts) {
     }
   }
   if (degradedSparseUniqueIndexes.length) {
-    console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique for CloudBase pgdoc (${degradedSparseUniqueIndexes.join(", ")}); pass --include-sparse-unique to force MgoIsUnique:true.`);
+    console.warn(`[ensure-indexes] WARN: sparse+unique degraded to non-unique for CloudBase pgdoc (${degradedSparseUniqueIndexes.join(", ")}); omit --no-sparse-unique to enforce MgoIsUnique:true.`);
   }
   return { ok: true, envId, collectionCount: summary.collectionCount, totalIndexes: summary.totalIndexes, createdTables, existingTables, createdIndexes, existingIndexes, degradedSparseUniqueIndexes };
 }
@@ -183,7 +184,8 @@ if (isCli || process.argv.includes("--check")) {
   if (process.argv.includes("--apply")) {
     const i = process.argv.indexOf("--env-id");
     const envId = (i >= 0 ? process.argv[i + 1] : "") || process.env.WXTZ_TCB_ENV_ID || "";
-    console.log(JSON.stringify(applyIndexesToCloudBase({ envId, includeSparseUnique: process.argv.includes("--include-sparse-unique") }), null, 2));
+    const includeSparseUnique = !process.argv.includes("--no-sparse-unique");
+    console.log(JSON.stringify(applyIndexesToCloudBase({ envId, includeSparseUnique }), null, 2));
   } else {
     const summary = validateIndexSpec();
     console.log(`[check:indexes] OK — ${summary.collectionCount} collections, ${summary.totalIndexes} indexes verified.`);

@@ -275,6 +275,8 @@ test("C-09: compactWeaverQueue retries up to 8x on CAS conflict; getHeadPatternF
   assert.equal((await baseDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_b"))?.queueSeq, 2);
   await assert.rejects(() => getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 3000 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
   await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", () => true, (p) => ({ ...p, status: "photo_review", queueSeq: undefined, version: p.version + 1 }));
+  await assert.rejects(() => getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 3500 }), (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.FORBIDDEN);
+  await baseDb.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_a", () => true, (p) => ({ ...p, status: "ready_to_ship", queueSeq: undefined, version: p.version + 1 }));
   assert.equal((await getHeadPatternForWeaver(baseDb, { packageId: "pkg_c09_b", weaverId: w._id, nowUtcMs: T0 + 4000 })).pattern.skuCode, "TZ-SASA-01");
   assert.equal((await baseDb.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_c09_b"))?.queueSeq, 1);
   const w2 = mkWeaver("usr_w_c09b");
