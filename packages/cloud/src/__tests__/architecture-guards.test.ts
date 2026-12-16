@@ -493,6 +493,36 @@ test("Ratchet guard (all 6 packages): swallowed-error scanner catches silent ret
     { todayIso: "2026-12-16" },
   );
   assert.equal(malformedEx.invalidExemptions.length, 1);
+
+  // 7) Interrogate hardening: regex literals never blind scanner; template comments stripped; TS generics/return types/nested objects/assignments caught; invalid dates & multi-catch exemptions blocked; string/method/multiline-try FPs eliminated
+  const regexBlind = scanSwallowedErrors(
+    `const clean = s.replace(/\\/*$/, "");\ntry { a(); } catch {}\np.catch(() => null);\n`,
+    { todayIso: "2026-12-16" },
+  );
+  assert.equal(regexBlind.hits.length, 2, "regex literal containing /* must not blind scanner");
+  assert.equal(scanSwallowedErrors("export const body = `try { f(); } catch { /* ignore */ }`;", { todayIso: "2026-12-16" }).hits.length, 1);
+  assert.equal(scanSwallowedErrors(`try { a(); } catch { stillStockUp = undefined; }`, { todayIso: "2026-12-16" }).hits.length, 1);
+  assert.equal(scanSwallowedErrors(`try { a(); } catch (e) { const _ = e; return; }`, { todayIso: "2026-12-16" }).hits.length, 1);
+  assert.equal(scanSwallowedErrors(`try { a(); } catch { return { result: { ok: false, msg: "a, b" } }; }`, { todayIso: "2026-12-16" }).hits.length, 1);
+  assert.equal(scanSwallowedErrors(`p.catch<void>(() => {});\np.catch((): null => null);\np.catch(() => void 0);\np.catch(() => ({ ok: false } as const));\np.then(undefined, () => {});\n`, { todayIso: "2026-12-16" }).hits.length, 5);
+
+  const badDateEx = scanSwallowedErrors(`// @wxtz-allow-swallow(reason="x", expires="9999-99-99", approvedBy="me")\ntry { a(); } catch {}\n`, { todayIso: "2026-12-16" });
+  assert.equal(badDateEx.invalidExemptions.length, 1);
+  assert.equal(badDateEx.hits.length, 1);
+
+  const wsEx = scanSwallowedErrors(`// @wxtz-allow-swallow(reason="   ", expires="2027-01-01", approvedBy="   ")\ntry { a(); } catch {}\n`, { todayIso: "2026-12-16" });
+  assert.equal(wsEx.invalidExemptions.length, 1);
+
+  const multiEx = scanSwallowedErrors(`try { a(); } catch {} try { b(); } catch {} // @wxtz-allow-swallow(reason="one", expires="2027-01-01", approvedBy="me")\ntry { c(); } catch {} p.catch(() => null);\n`, { todayIso: "2026-12-16" });
+  assert.equal(multiEx.hits.length, 3, "1 exemption comment may exempt at most 1 catch");
+
+  // False-positive elimination
+  assert.equal(scanSwallowedErrors(`export const HELP = "Never write catch {} or .catch(() => null)";`, { todayIso: "2026-12-16" }).hits.length, 0);
+  assert.equal(scanSwallowedErrors(`export const api = { catch() { return null; } };`, { todayIso: "2026-12-16" }).hits.length, 0);
+  assert.equal(
+    scanSwallowedErrors(`// @wxtz-allow-swallow(reason="URL probe", expires="2027-06-01", approvedBy="sparrow")\ntry {\n  const u = new URL(s);\n  return u.origin;\n} catch {\n  return null;\n}\n`, { todayIso: "2026-12-16" }).hits.length,
+    0,
+  );
 });
 
 test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green tests both statically and at runtime", async () => {

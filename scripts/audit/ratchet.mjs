@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractBalancedAligned, lexJsTs, splitTopLevelCommasAligned } from "./js-lexer.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.json");
@@ -31,9 +32,10 @@ export const WATCHED_FILES = Object.freeze([
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
 const WATCHED_FILE_SET = new Set(WATCHED_FILES);
 
-const ALLOW_SWALLOW_MARKER_RE = /@wxtz-allow-swallow\b/;
+const ALLOW_SWALLOW_MARKER_RE = /@wxtz-allow-swallow\b/g;
 const ALLOW_SWALLOW_STRICT_RE =
-  /@wxtz-allow-swallow\(\s*reason="([^"]+)"\s*,\s*expires="(\d{4}-\d{2}-\d{2})"\s*,\s*approvedBy="([^"]+)"\s*\)/;
+  /^@wxtz-allow-swallow\(\s*reason="([^"]+)"\s*,\s*expires="(\d{4}-\d{2}-\d{2})"\s*,\s*approvedBy="([^"]+)"\s*\)/;
+const MAX_SWALLOW_EXEMPTION_DAYS = 366;
 
 const DIRECT_POST_ALERT_WEBHOOK_RE = /\bpostAlertWebhook\s*\(/g;
 const FIND_WHERE_CALL_RE = /\bfindWhere(?:Chunked)?\s*(?:<[^>()]*>)?\s*\(/g;
@@ -50,52 +52,452 @@ export function countLines(src) {
  * Preserves newlines so line numbers remain stable if callers inspect offsets.
  */
 export function stripComments(src) {
-  let out = "";
-  let i = 0;
-  const n = src.length;
-  while (i < n) {
-    const ch = src[i];
-    const next = src[i + 1];
+  return lexJsTs(src).codeNoComments;
+}
 
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < n) {
-        const c = src[i];
-        out += c;
-        i += 1;
-        if (c === "\\" && i < n) {
-          out += src[i];
-          i += 1;
-          continue;
-        }
-        if (c === quote) break;
-      }
-      continue;
-    }
+function isValidCalendarIsoDate(iso) {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
 
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < n && src[i] !== "\n") i += 1;
-      continue;
-    }
+function addDaysIso(iso, days) {
+  const [y, mo, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
 
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
-        if (src[i] === "\n") out += "\n";
-        i += 1;
-      }
-      i += 2;
-      out += " ";
-      continue;
-    }
-
-    out += ch;
-    i += 1;
+function lineNumberAt(src, idx) {
+  let line = 1;
+  for (let i = 0; i < idx && i < src.length; i += 1) {
+    if (src[i] === "\n") line += 1;
   }
-  return out;
+  return line;
+}
+
+function trimAligned(codeOnly, raw) {
+  let start = 0;
+  let end = codeOnly.length;
+  while (start < end && /\s/.test(codeOnly[start])) start += 1;
+  while (end > start && /\s/.test(codeOnly[end - 1])) end -= 1;
+  return { codeOnly: codeOnly.slice(start, end), raw: raw.slice(start, end) };
+}
+
+function stripOuterParensAndTsCasts(codeOnly, raw) {
+  let cur = trimAligned(codeOnly, raw);
+  while (true) {
+    let changed = false;
+    while (cur.codeOnly.startsWith("(") && cur.codeOnly.endsWith(")")) {
+      const b = extractBalancedAligned(cur.codeOnly, cur.raw, 0, "(", ")");
+      if (b && b.endIdx === cur.codeOnly.length - 1) {
+        cur = trimAligned(b.bodyCodeOnly, b.bodyRaw);
+        changed = true;
+      } else {
+        break;
+      }
+    }
+    // Strip trailing top-level TypeScript `as <Type>` or `satisfies <Type>`
+    let depthParen = 0;
+    let depthBrace = 0;
+    let depthBracket = 0;
+    let castIdx = -1;
+    for (let i = 0; i < cur.codeOnly.length; i += 1) {
+      const ch = cur.codeOnly[i];
+      if (ch === "(") depthParen += 1;
+      else if (ch === ")") depthParen -= 1;
+      else if (ch === "{") depthBrace += 1;
+      else if (ch === "}") depthBrace -= 1;
+      else if (ch === "[") depthBracket += 1;
+      else if (ch === "]") depthBracket -= 1;
+      else if (depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+        const tail = cur.codeOnly.slice(i);
+        const m = tail.match(/^\s+(?:as|satisfies)\s+\S/);
+        if (m && i > 0) {
+          castIdx = i;
+          break;
+        }
+      }
+    }
+    if (castIdx > 0) {
+      cur = trimAligned(cur.codeOnly.slice(0, castIdx), cur.raw.slice(0, castIdx));
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  return cur;
+}
+
+function isTrivialLiteralExprAligned(codeOnlyRaw, rawAligned) {
+  const cur = stripOuterParensAndTsCasts(codeOnlyRaw, rawAligned);
+  const c = cur.codeOnly;
+  const r = cur.raw;
+  if (!c) return true;
+  if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|void\s+0|void\s+[A-Za-z_$][\w$]*)$/.test(c)) return true;
+  // Quoted string or no-substitution template literal (codeOnly has quotes with spaces inside)
+  if (/^(?:' *'|" *"|` *`)$/.test(c)) return true;
+  // Promise.resolve(<trivial>)
+  const prMatch = c.match(/^Promise\s*\.\s*resolve\s*\(/);
+  if (prMatch) {
+    const openIdx = prMatch[0].length - 1;
+    const b = extractBalancedAligned(c, r, openIdx, "(", ")");
+    if (b && b.endIdx === c.length - 1) {
+      return !b.bodyCodeOnly.trim() || isTrivialLiteralExprAligned(b.bodyCodeOnly, b.bodyRaw);
+    }
+  }
+  // Array literal of trivial literals: [], [null], [0, ""]
+  if (c.startsWith("[") && c.endsWith("]")) {
+    const b = extractBalancedAligned(c, r, 0, "[", "]");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const elems = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return elems.every((p) => isTrivialLiteralExprAligned(p.codeOnly, p.raw));
+    }
+  }
+  // Object literal (nested allowed) of trivial literals: { ok: false, result: { stage: "skipped" } }
+  if (c.startsWith("{") && c.endsWith("}")) {
+    const b = extractBalancedAligned(c, r, 0, "{", "}");
+    if (b && b.endIdx === c.length - 1) {
+      if (!b.bodyCodeOnly.trim()) return true;
+      const props = splitTopLevelCommasAligned(b.bodyCodeOnly, b.bodyRaw).filter((p) => p.codeOnly.trim().length > 0);
+      return props.every((p) => {
+        const trimmed = trimAligned(p.codeOnly, p.raw);
+        // Find top-level `:` separating key and value
+        let colonIdx = -1;
+        let dp = 0;
+        let db = 0;
+        let dk = 0;
+        for (let i = 0; i < trimmed.codeOnly.length; i += 1) {
+          const ch = trimmed.codeOnly[i];
+          if (ch === "(") dp += 1;
+          else if (ch === ")") dp -= 1;
+          else if (ch === "{") db += 1;
+          else if (ch === "}") db -= 1;
+          else if (ch === "[") dk += 1;
+          else if (ch === "]") dk -= 1;
+          else if (ch === ":" && dp === 0 && db === 0 && dk === 0) {
+            colonIdx = i;
+            break;
+          }
+        }
+        if (colonIdx < 0) return false;
+        const keyCode = trimmed.codeOnly.slice(0, colonIdx).trim();
+        if (!/^(?:[A-Za-z_$][\w$]*|' *'|" *")$/.test(keyCode)) return false;
+        return isTrivialLiteralExprAligned(trimmed.codeOnly.slice(colonIdx + 1), trimmed.raw.slice(colonIdx + 1));
+      });
+    }
+  }
+  return false;
+}
+
+function splitTopLevelStatementsAligned(codeOnly, raw) {
+  const stmts = [];
+  let dp = 0;
+  let db = 0;
+  let dk = 0;
+  let start = 0;
+  for (let i = 0; i < codeOnly.length; i += 1) {
+    const ch = codeOnly[i];
+    if (ch === "(") dp += 1;
+    else if (ch === ")") dp -= 1;
+    else if (ch === "{") db += 1;
+    else if (ch === "}") db -= 1;
+    else if (ch === "[") dk += 1;
+    else if (ch === "]") dk -= 1;
+    else if (ch === ";" && dp === 0 && db === 0 && dk === 0) {
+      const seg = trimAligned(codeOnly.slice(start, i), raw.slice(start, i));
+      if (seg.codeOnly.length > 0) stmts.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = trimAligned(codeOnly.slice(start), raw.slice(start));
+  if (tail.codeOnly.length > 0) stmts.push(tail);
+  return stmts;
+}
+
+function isSilentCatchBodyAligned(bodyCodeOnly, bodyRaw) {
+  const stmts = splitTopLevelStatementsAligned(bodyCodeOnly, bodyRaw);
+  if (stmts.length === 0) return "empty_catch";
+
+  let lastKind = null;
+  for (const s of stmts) {
+    const c = s.codeOnly;
+    const r = s.raw;
+    if (/^(?:continue|break)$/.test(c)) {
+      lastKind = "silent_jump";
+      continue;
+    }
+    if (/^void\s+(?:0|[A-Za-z_$][\w$]*)$/.test(c)) {
+      lastKind = "silent_void";
+      continue;
+    }
+    if (/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*[A-Za-z_$][\w$]*$/.test(c)) {
+      lastKind = "silent_void";
+      continue;
+    }
+    const assignM = c.match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*=\s*([\s\S]+)$/);
+    if (assignM) {
+      const eqIdx = c.indexOf("=");
+      if (isTrivialLiteralExprAligned(c.slice(eqIdx + 1), r.slice(eqIdx + 1))) {
+        lastKind = "silent_assign_literal";
+        continue;
+      }
+      return null;
+    }
+    const retM = c.match(/^return(?:\s+([\s\S]*))?$/);
+    if (retM) {
+      const restCode = c.slice("return".length);
+      const restRaw = r.slice("return".length);
+      if (!restCode.trim()) {
+        lastKind = "silent_return_void";
+        continue;
+      }
+      if (isTrivialLiteralExprAligned(restCode, restRaw)) {
+        lastKind = "silent_return_literal";
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+  return lastKind;
+}
+
+function classifyPromiseRejectionHandlerAligned(argCodeOnly, argRaw) {
+  const cur = stripOuterParensAndTsCasts(argCodeOnly, argRaw);
+  const c = cur.codeOnly;
+  const r = cur.raw;
+  if (!c) return null;
+
+  // Bare `noop` identifier
+  if (/^noop$/i.test(c)) return "dot_catch_noop";
+
+  // Arrow function: `(async )? ( (...) | ident ) ( : ReturnType )? => body`
+  let idx = 0;
+  const asyncM = c.match(/^async\s+/);
+  if (asyncM) idx = asyncM[0].length;
+
+  let afterParamsIdx = -1;
+  if (c[idx] === "(") {
+    const pBal = extractBalancedAligned(c, r, idx, "(", ")");
+    if (pBal) afterParamsIdx = pBal.endIdx + 1;
+  } else {
+    const idM = c.slice(idx).match(/^[A-Za-z_$][\w$]*/);
+    if (idM) afterParamsIdx = idx + idM[0].length;
+  }
+  if (afterParamsIdx >= 0) {
+    // Find top-level `=>` after optional TS return type annotation `: ...`
+    let dp = 0;
+    let db = 0;
+    let dk = 0;
+    let da = 0;
+    let arrowIdx = -1;
+    for (let j = afterParamsIdx; j < c.length - 1; j += 1) {
+      const ch = c[j];
+      if (ch === "(") dp += 1;
+      else if (ch === ")") dp -= 1;
+      else if (ch === "{") db += 1;
+      else if (ch === "}") db -= 1;
+      else if (ch === "[") dk += 1;
+      else if (ch === "]") dk -= 1;
+      else if (ch === "<") da += 1;
+      else if (ch === ">" && c[j - 1] !== "=") da = Math.max(0, da - 1);
+      else if (ch === "=" && c[j + 1] === ">" && dp === 0 && db === 0 && dk === 0 && da === 0) {
+        arrowIdx = j;
+        break;
+      }
+    }
+    if (arrowIdx >= 0) {
+      const rhs = trimAligned(c.slice(arrowIdx + 2), r.slice(arrowIdx + 2));
+      if (rhs.codeOnly.startsWith("{") && rhs.codeOnly.endsWith("}")) {
+        const b = extractBalancedAligned(rhs.codeOnly, rhs.raw, 0, "{", "}");
+        if (b && b.endIdx === rhs.codeOnly.length - 1) return isSilentCatchBodyAligned(b.bodyCodeOnly, b.bodyRaw);
+      } else if (isTrivialLiteralExprAligned(rhs.codeOnly, rhs.raw)) {
+        return "dot_catch_literal";
+      }
+      return null;
+    }
+  }
+
+  // Function expression: `(async )? function [name](...) [ : ReturnType ] { ... }`
+  const fnHead = c.match(/^(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\(/);
+  if (fnHead) {
+    const pBal = extractBalancedAligned(c, r, fnHead[0].length - 1, "(", ")");
+    if (pBal) {
+      const openBrace = c.indexOf("{", pBal.endIdx + 1);
+      if (openBrace >= 0) {
+        const bBal = extractBalancedAligned(c, r, openBrace, "{", "}");
+        if (bBal && bBal.endIdx === c.length - 1) {
+          return isSilentCatchBodyAligned(bBal.bodyCodeOnly, bBal.bodyRaw);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function findEnclosingTryLine(codeOnly, catchIdx) {
+  // Walk backwards over whitespace to find the `}` closing the `try { ... }` block
+  let i = catchIdx - 1;
+  while (i >= 0 && /\s/.test(codeOnly[i])) i -= 1;
+  if (i < 0 || codeOnly[i] !== "}") return null;
+  // Find matching `{`
+  let depth = 0;
+  let openBraceIdx = -1;
+  for (let j = i; j >= 0; j -= 1) {
+    if (codeOnly[j] === "}") depth += 1;
+    else if (codeOnly[j] === "{") {
+      depth -= 1;
+      if (depth === 0) {
+        openBraceIdx = j;
+        break;
+      }
+    }
+  }
+  if (openBraceIdx < 0) return null;
+  const beforeBrace = codeOnly.slice(0, openBraceIdx);
+  const tryMatch = beforeBrace.match(/\btry\s*$/);
+  if (!tryMatch) return null;
+  const tryIdx = openBraceIdx - tryMatch[0].length;
+  return lineNumberAt(codeOnly, tryIdx);
+}
+
+function scanLexedSwallowed(lex, baseLineOffset, validExemptions, hits) {
+  const { codeOnly, codeNoComments } = lex;
+
+  const consumeExemption = (candidateLines) => {
+    for (const ex of validExemptions) {
+      if (ex.used) continue;
+      if (candidateLines.includes(ex.line)) {
+        ex.used = true;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 1. try { ... } catch (...) { ... }
+  const catchRe = /\bcatch\b/g;
+  let m;
+  while ((m = catchRe.exec(codeOnly)) !== null) {
+    const before = codeOnly.slice(Math.max(0, m.index - 2), m.index);
+    if (before.endsWith(".")) continue;
+    const tryLineLocal = findEnclosingTryLine(codeOnly, m.index);
+    if (tryLineLocal === null) continue; // skips object/class methods like `{ catch() {} }`
+
+    let braceSearchStart = m.index + m[0].length;
+    while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
+    if (codeOnly[braceSearchStart] === "(") {
+      const pBal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "(", ")");
+      if (!pBal) continue;
+      braceSearchStart = pBal.endIdx + 1;
+      while (braceSearchStart < codeOnly.length && /\s/.test(codeOnly[braceSearchStart])) braceSearchStart += 1;
+    }
+    if (codeOnly[braceSearchStart] !== "{") continue;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, braceSearchStart, "{", "}");
+    if (!bal) continue;
+    const kind = isSilentCatchBodyAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    if (kind) {
+      const catchLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      const tryLine = baseLineOffset + tryLineLocal - 1;
+      if (!consumeExemption([catchLine, catchLine - 1, tryLine, tryLine - 1])) {
+        hits.push({
+          line: catchLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+
+  // 2. .catch<...>(handler) and .then<...>(onFulfilled, onRejected)
+  const promiseHandlerRe = /\.\s*(catch|then)\s*(?:<[^>()]*>)?\s*\(/g;
+  while ((m = promiseHandlerRe.exec(codeOnly)) !== null) {
+    const method = m[1];
+    const parenIdx = m.index + m[0].length - 1;
+    const bal = extractBalancedAligned(codeOnly, codeNoComments, parenIdx, "(", ")");
+    if (!bal) continue;
+    const args = splitTopLevelCommasAligned(bal.bodyCodeOnly, bal.bodyRaw);
+    const handlerArg = method === "catch" ? args[0] : args.length >= 2 ? args[1] : null;
+    if (!handlerArg) continue;
+    const kind = classifyPromiseRejectionHandlerAligned(handlerArg.codeOnly, handlerArg.raw);
+    if (kind) {
+      const hitLine = baseLineOffset + lineNumberAt(codeOnly, m.index) - 1;
+      if (!consumeExemption([hitLine, hitLine - 1])) {
+        hits.push({
+          line: hitLine,
+          kind,
+          snippet: codeNoComments.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90),
+        });
+      }
+    }
+  }
+}
+
+export function scanSwallowedErrors(rawSrc, opts = {}) {
+  const todayIso = opts.todayIso ?? new Date().toISOString().slice(0, 10);
+  const maxIso = addDaysIso(todayIso, MAX_SWALLOW_EXEMPTION_DAYS);
+  const lex = lexJsTs(rawSrc);
+  const hits = [];
+  const invalidExemptions = [];
+  const validExemptions = [];
+
+  // Parse @wxtz-allow-swallow STRICTLY inside real JS/TS comments (every occurrence per comment)
+  for (const c of lex.comments) {
+    ALLOW_SWALLOW_MARKER_RE.lastIndex = 0;
+    let m;
+    while ((m = ALLOW_SWALLOW_MARKER_RE.exec(c.text)) !== null) {
+      const rest = c.text.slice(m.index);
+      const strict = rest.match(ALLOW_SWALLOW_STRICT_RE);
+      if (!strict) {
+        invalidExemptions.push({
+          line: c.line,
+          reason: 'Malformed @wxtz-allow-swallow — required format: @wxtz-allow-swallow(reason="...", expires="YYYY-MM-DD", approvedBy="...")',
+        });
+        continue;
+      }
+      const reason = strict[1].trim();
+      const expires = strict[2];
+      const approvedBy = strict[3].trim();
+      if (!reason || !approvedBy) {
+        invalidExemptions.push({ line: c.line, reason: "Empty/whitespace reason or approvedBy in @wxtz-allow-swallow" });
+        continue;
+      }
+      if (!isValidCalendarIsoDate(expires)) {
+        invalidExemptions.push({ line: c.line, reason: `Invalid calendar date in @wxtz-allow-swallow (expires="${expires}")` });
+        continue;
+      }
+      if (expires < todayIso) {
+        invalidExemptions.push({ line: c.line, reason: `Expired @wxtz-allow-swallow (expires="${expires}" < today "${todayIso}")` });
+        continue;
+      }
+      if (expires > maxIso) {
+        invalidExemptions.push({
+          line: c.line,
+          reason: `Overly distant @wxtz-allow-swallow expiry (expires="${expires}" > max ${MAX_SWALLOW_EXEMPTION_DAYS}d "${maxIso}")`,
+        });
+        continue;
+      }
+      validExemptions.push({ line: c.line, used: false });
+    }
+  }
+
+  scanLexedSwallowed(lex, 1, validExemptions, hits);
+
+  // Also scan JS embedded inside template literals (e.g. in-page ego browser scripts) with full comment stripping
+  for (const tpl of lex.templateBodies) {
+    if (!/\bcatch\b|\.\s*then\b/.test(tpl.raw)) continue;
+    const innerLex = lexJsTs(tpl.raw);
+    scanLexedSwallowed(innerLex, tpl.startLine, validExemptions, hits);
+  }
+
+  hits.sort((a, b) => a.line - b.line);
+  return { hits, invalidExemptions };
 }
 
 function walkProdSourceFiles(dir) {
@@ -113,188 +515,9 @@ function walkProdSourceFiles(dir) {
   return out.sort();
 }
 
-function extractBalanced(src, openIdx, openCh, closeCh) {
-  let depth = 0;
-  let i = openIdx;
-  const n = src.length;
-  while (i < n) {
-    const ch = src[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      i += 1;
-      while (i < n) {
-        if (src[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (src[i] === quote) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === openCh) depth += 1;
-    else if (ch === closeCh) {
-      depth -= 1;
-      if (depth === 0) return { body: src.slice(openIdx + 1, i), endIdx: i };
-    }
-    i += 1;
-  }
-  return null;
-}
-
-function isTrivialLiteralExpr(exprRaw) {
-  let e = exprRaw.trim();
-  while (e.startsWith("(") && e.endsWith(")")) {
-    const b = extractBalanced(e, 0, "(", ")");
-    if (b && b.endIdx === e.length - 1) e = b.body.trim();
-    else break;
-  }
-  if (!e) return true;
-  if (/^(?:null|undefined|false|true|NaN|Infinity|-?\d+(?:\.\d+)?|\[\s*\]|\{\s*\})$/.test(e)) return true;
-  if (/^(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\$])*`)$/.test(e)) return true;
-  if (e.startsWith("{") && e.endsWith("}")) {
-    const b = extractBalanced(e, 0, "{", "}");
-    if (b && b.endIdx === e.length - 1) {
-      const inner = b.body.trim();
-      if (!inner) return true;
-      const parts = inner.split(",").map((s) => s.trim()).filter(Boolean);
-      return parts.every((p) => {
-        const idx = p.indexOf(":");
-        if (idx < 0) return false;
-        const k = p.slice(0, idx).trim();
-        const v = p.slice(idx + 1).trim();
-        return /^(?:[A-Za-z_$][\w$]*|["'][^"']+["'])$/.test(k) && isTrivialLiteralExpr(v);
-      });
-    }
-  }
-  return false;
-}
-
-function isSilentCatchBody(bodyRaw) {
-  const body = bodyRaw.trim().replace(/^;+|;+$/g, "").trim();
-  if (!body) return "empty_catch";
-  if (/^(?:continue|break)$/.test(body)) return "silent_jump";
-  if (/^void\s+[A-Za-z_$][\w$]*$/.test(body)) return "silent_void";
-  const retM = body.match(/^return(?:\s+([\s\S]*))?$/);
-  if (retM) {
-    const expr = (retM[1] ?? "").trim();
-    if (!expr) return "silent_return_void";
-    if (isTrivialLiteralExpr(expr)) return "silent_return_literal";
-  }
-  return null;
-}
-
-export function scanSwallowedErrors(rawSrc, opts = {}) {
-  const todayIso = opts.todayIso ?? new Date().toISOString().slice(0, 10);
-  const rawLines = rawSrc.split(/\r?\n/);
-  const stripped = stripComments(rawSrc);
-  const hits = [];
-  const invalidExemptions = [];
-
-  for (let idx = 0; idx < rawLines.length; idx += 1) {
-    const lineText = rawLines[idx] ?? "";
-    if (!ALLOW_SWALLOW_MARKER_RE.test(lineText)) continue;
-    const m = lineText.match(ALLOW_SWALLOW_STRICT_RE);
-    if (!m) {
-      invalidExemptions.push({ line: idx + 1, reason: 'Malformed @wxtz-allow-swallow — required format: @wxtz-allow-swallow(reason="...", expires="YYYY-MM-DD", approvedBy="...")' });
-      continue;
-    }
-    const expires = m[2];
-    if (expires < todayIso) {
-      invalidExemptions.push({ line: idx + 1, reason: `Expired @wxtz-allow-swallow (expires="${expires}" < today "${todayIso}")` });
-    }
-  }
-
-  const hasValidExemptionNear = (lineNo) => {
-    for (const candidate of [lineNo - 1, lineNo - 2]) {
-      if (candidate < 0 || candidate >= rawLines.length) continue;
-      const m = (rawLines[candidate] ?? "").match(ALLOW_SWALLOW_STRICT_RE);
-      if (m && m[2] >= todayIso) return true;
-    }
-    return false;
-  };
-
-  const catchRe = /\bcatch\s*(?:\([^)]*\))?\s*\{/g;
-  let m;
-  while ((m = catchRe.exec(stripped)) !== null) {
-    const before = stripped.slice(Math.max(0, m.index - 2), m.index);
-    if (before.endsWith(".")) continue;
-    const braceIdx = m.index + m[0].length - 1;
-    const bal = extractBalanced(stripped, braceIdx, "{", "}");
-    if (!bal) continue;
-    const kind = isSilentCatchBody(bal.body);
-    if (kind) {
-      const line = stripped.slice(0, m.index).split("\n").length;
-      if (!hasValidExemptionNear(line)) {
-        hits.push({ line, kind, snippet: stripped.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90) });
-      }
-    }
-  }
-
-  const dotCatchRe = /\.catch\s*\(/g;
-  while ((m = dotCatchRe.exec(stripped)) !== null) {
-    const parenIdx = m.index + m[0].length - 1;
-    const bal = extractBalanced(stripped, parenIdx, "(", ")");
-    if (!bal) continue;
-    const arg = bal.body.trim();
-    let kind = null;
-    const arrowM = arg.match(/^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*([\s\S]*)$/);
-    if (arrowM) {
-      const rhs = arrowM[1].trim();
-      if (rhs.startsWith("{") && rhs.endsWith("}")) {
-        const b = extractBalanced(rhs, 0, "{", "}");
-        if (b && b.endIdx === rhs.length - 1) kind = isSilentCatchBody(b.body);
-      } else if (isTrivialLiteralExpr(rhs)) {
-        kind = "dot_catch_literal";
-      }
-    } else {
-      const fnM = arg.match(/^(?:async\s+)?function\s*[A-Za-z_$]?[\w$]*\s*\([^)]*\)\s*\{([\s\S]*)\}$/);
-      if (fnM) kind = isSilentCatchBody(fnM[1]);
-    }
-    if (kind) {
-      const line = stripped.slice(0, m.index).split("\n").length;
-      if (!hasValidExemptionNear(line)) {
-        hits.push({ line, kind, snippet: stripped.slice(m.index, bal.endIdx + 1).replace(/\s+/g, " ").slice(0, 90) });
-      }
-    }
-  }
-
-  return { hits, invalidExemptions };
-}
-
 function extractBalancedParenBody(src, openParenIdx) {
-  let depth = 0;
-  let i = openParenIdx;
-  const n = src.length;
-  while (i < n) {
-    const ch = src[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      i += 1;
-      while (i < n) {
-        if (src[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (src[i] === quote) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      depth -= 1;
-      if (depth === 0) return src.slice(openParenIdx + 1, i);
-    }
-    i += 1;
-  }
-  return src.slice(openParenIdx + 1);
+  const b = extractBalancedAligned(src, src, openParenIdx, "(", ")");
+  return b ? b.bodyRaw : src.slice(openParenIdx + 1);
 }
 
 function countOrderPackageStatusInLiterals(strippedSrc) {
@@ -545,12 +768,21 @@ export function buildUpdatedBaseline({ rootDir = ROOT, baselinePath = BASELINE_P
     nextR6[key] = typeof old === "number" && !allowIncrease ? Math.min(old, cur) : cur;
   }
 
+  if (measured.invalidSwallowExemptions.length > 0) {
+    return {
+      ok: false,
+      increases: measured.invalidSwallowExemptions.map((s) => `swallowExemption: ${s}`),
+      nextBaseline: null,
+      measured,
+    };
+  }
+
   if (increases.length > 0 && !allowIncrease) {
     return { ok: false, increases, nextBaseline: null, measured };
   }
 
   const nextBaseline = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     defaultMaxFileLines: maxFileLines,
     swallowedErrors: nextSwallowed,
     watchedFileLines: nextWatched,
