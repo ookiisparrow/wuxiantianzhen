@@ -800,11 +800,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
   async pullOrdersAndAftersales(opts?: {
     forceFull?: boolean;
+    skipPrePullWalReconcile?: boolean;
     priorDeltaProbe?: DoudianDeltaProbeSnapshot;
     onDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
     onSyncedDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
   }): Promise<OrdersPullResult> {
-    if (this.hasPendingDispatchCheckpoint()) await this.reconcilePendingDispatchWal(false);
+    if (!opts?.skipPrePullWalReconcile && this.hasPendingDispatchCheckpoint()) await this.reconcilePendingDispatchWal(false);
     const startedAt = Date.now(), nowSec = Math.floor(Date.now() / 1000);
     let skipOrderList = false;
     let currentProbe: DoudianDeltaProbeSnapshot | undefined;

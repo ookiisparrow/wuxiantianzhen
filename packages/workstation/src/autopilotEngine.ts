@@ -2548,9 +2548,16 @@ export class WorkstationAutopilotEngine {
       } else {
         try {
           if (this.config.channelDriver === "ego_cdp" && !Object.prototype.hasOwnProperty.call(this.opts.adapter, "pullOrdersAndAftersales")) {
+            let preWalOk = false;
+            if (this.opts.egoDriver.hasPendingDispatchCheckpoint?.()) {
+              try { await this.opts.egoDriver.reconcilePendingDispatchWal?.(false); preWalOk = true; } catch (walErr) {
+                if (!(walErr instanceof DispatchWalStuckError)) throw walErr;
+                for (const card of buildWalStuckExceptionPayloads(walErr.entries)) this.pushException(card);
+                this.notifyHumanAlert("dispatch_wal_stuck", "无限天真 · 抓单前发件 WAL 卡单阻断", walErr.message, "critical"); preWalOk = true;
+              }
+            }
             res = await this.opts.egoDriver.pullOrdersAndAftersales({
-              forceFull: opts?.forceFull,
-              priorDeltaProbe: this.lastSyncedDeltaProbe,
+              forceFull: opts?.forceFull, priorDeltaProbe: this.lastSyncedDeltaProbe, skipPrePullWalReconcile: preWalOk,
               onDeltaProbe: (s) => { this.lastDeltaProbe = s; },
               onSyncedDeltaProbe: (s) => { this.lastSyncedDeltaProbe = s; this.saveDeltaProbe(s); },
             });
@@ -2561,12 +2568,7 @@ export class WorkstationAutopilotEngine {
           if ((this.config.syncMode ?? "auto") === "auto" && /truncated|截断/i.test(errMsg(err))) {
             this.lastOverflowAt = this.nowFn();
             this.log("warn", `页面直抓触发分页截断，已记录溢出时间戳以自动切换定时导出 CSV：${errMsg(err)}`);
-            this.notifyHumanAlert(
-              "overflow_csv",
-              "无限天真 · 已触发自动切换表格导单",
-              `页面直抓分页截断（${errMsg(err).slice(0, 80)}），工作站将在后续巡航自动切换定时导出 CSV`,
-              "warn",
-            );
+            this.notifyHumanAlert("overflow_csv", "无限天真 · 已触发自动切换表格导单", `页面直抓分页截断（${errMsg(err).slice(0, 80)}），工作站将在后续巡航自动切换定时导出 CSV`, "warn");
           }
           throw err;
         }

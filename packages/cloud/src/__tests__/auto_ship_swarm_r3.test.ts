@@ -394,7 +394,7 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   // M5-02: Combined package with EXT_A pending_review + EXT_B confirmed -> cancel_pickup only refunds EXT_B and keeps EXT_A pending_review
   const extA = "6952000000000000501", extB = "6952000000000000502";
   await commitDouyinImport(h.db, {
-    orderRows: [mkDyRow(extA, { maskedName: "周*", maskedPhone: "138****5201" }), mkDyRow(extB, { maskedName: "周*", maskedPhone: "138****5201" })],
+    orderRows: [mkDyRow(extA, { parentExternalOrderId: "6952000000000000500", maskedName: "周*", maskedPhone: "138****5201" }), mkDyRow(extB, { parentExternalOrderId: "6952000000000000500", maskedName: "周*", maskedPhone: "138****5201" })],
     confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0,
   });
   const combPkgId = (await h.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extA)))!.packageId;
