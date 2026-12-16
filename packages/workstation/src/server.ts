@@ -26,7 +26,7 @@ import {
   type ProdSwitchStatusSnapshot,
   type WorkstationConfig,
 } from "./autopilotEngine.ts";
-import { SalesChannelAdapter } from "./channelRouter.ts";
+import { BrowserSession } from "./browserSession.ts"; import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
 import { RiskForensicsStore, isLoopbackHttpUrl, redactSensitiveText } from "./ego/riskForensics.ts";
@@ -825,8 +825,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   const resolvedDispatchWalPath =
     opts.dispatchCheckpointPath !== undefined ? opts.dispatchCheckpointPath : resolvedStatePath ? `${resolvedStatePath}.dispatch-wal.json` : null;
 
-  const egoDriver = new DoudianEgoCdpDriver({
-    transport, cloud,
+  const browserSession = new BrowserSession({ nowFn: opts.nowFn });
+  const egoDriver = new DoudianEgoCdpDriver({ transport, cloud, browserSession,
     doudianShopId: mergedInit.doudianShopId ?? "D1",
     primaryCarrier: mergedInit.primaryCarrier ?? DEFAULT_PRIMARY_CARRIER,
     fallbackCarrier: mergedInit.fallbackCarrier ?? DEFAULT_FALLBACK_CARRIER,
@@ -903,7 +903,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   });
 
   const engine = new WorkstationAutopilotEngine({
-    adapter, egoDriver, cloud, forensics,
+    adapter, egoDriver, cloud, forensics, browserSession,
     ...(opts.alertNotifier ? { alertNotifier: opts.alertNotifier } : {}),
     ...(opts.nowFn ? { nowFn: opts.nowFn } : {}),
     ...(resolvedDoudianOrigin ? { doudianOrigin: resolvedDoudianOrigin } : {}),

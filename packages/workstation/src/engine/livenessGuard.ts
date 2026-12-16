@@ -6,16 +6,16 @@ import {
   type AlertWebhookSeverity,
 } from "@wxtz/shared";
 import { redactSensitiveText } from "../ego/riskForensics.ts";
+import { NON_DOM_VERIFY_CHALLENGE_RE } from "../rules/doudianRiskRules.ts";
 import type { WorkstationExceptionCard } from "../autopilotEngine.ts";
+
+export { NON_DOM_VERIFY_CHALLENGE_RE };
 
 export const CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD = 3;
 export const CLOUD_WATCHDOG_STALE_MS = 20 * 60_000;
 export const CLOUD_DISPATCH_TICK_STALE_MS = 90 * 60_000;
 export const DESKTOP_NOTIFY_COOLDOWN_MS = 5 * 60_000;
 export const MAX_DESKTOP_NOTIFY_KEYS = 200;
-
-export const NON_DOM_VERIFY_CHALLENGE_RE =
-  /(?:verify_center|verify_data|need_verify|bdturing|biz_code_400012|400012\b|decision_|password_zip|not_allowed|sms_verify|sms|slide|block|verify_type)/i;
 
 export const MUTATING_TRIGGER_SOURCE_RE = /(?:export_center|stock|clone|dispatch|cancel|address|reship|write)/i;
 

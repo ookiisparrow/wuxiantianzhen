@@ -345,12 +345,13 @@ await runWithPage(page);
 `,
     );
     const transport = createEgoCliTransport({ egoBinPath: egoBin, persistentSession: false });
-    const trigRes = await transport.triggerExportReport!({
+    const trigRes = await withTestBrowserLock((lockToken) => transport.triggerExportReport!({
       reportKind: "orders",
       startSec: 1700000000,
       endSec: 1700086400,
       saveDir: tmpDir,
-    });
+      lockToken,
+    }));
     assert.equal(trigRes.ok, false);
     assert.equal(trigRes.status, "failed");
   } finally {

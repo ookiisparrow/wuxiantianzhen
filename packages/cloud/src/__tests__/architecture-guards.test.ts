@@ -269,8 +269,8 @@ type RatchetCheckResult = {
 };
 
 type RatchetModule = {
-  checkRatchet: (opts?: { packages?: readonly string[]; checkR6?: boolean }) => RatchetCheckResult;
-  buildUpdatedBaseline: (opts?: { baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
+  checkRatchet: (opts?: { rootDir?: string; baseline?: RatchetCheckResult["baseline"]; packages?: readonly string[]; checkR6?: boolean }) => RatchetCheckResult;
+  buildUpdatedBaseline: (opts?: { rootDir?: string; baselinePath?: string; allowIncrease?: boolean }) => { ok: boolean; increases: string[] };
   loadBaseline: () => RatchetCheckResult["baseline"];
 };
 
@@ -370,5 +370,65 @@ test("Ratchet guard (audit script): --update refuses to raise baseline numbers w
     }
   } finally {
     if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+  }
+});
+
+test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stateWatch.ts/alertExit.ts sidecars and enforce 1200-line cap across all 6 packages", async () => {
+  const os = await import("node:os");
+  const { checkRatchet } = await loadRatchetModule();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-ratchet-sidecar-"));
+  try {
+    // 1) Spoofed services/stateWatch.ts attempting to bypass basename === "stateWatch.ts" allowlist
+    const spoofStateWatch = path.join(tmpRoot, "packages/cloud/src/services/stateWatch.ts");
+    fs.mkdirSync(path.dirname(spoofStateWatch), { recursive: true });
+    fs.writeFileSync(spoofStateWatch, `const rows = await db.findWhere(COLLECTIONS.ORDER_PACKAGES, { status: { $in: ["making"] } });\n`, "utf8");
+
+    // 2) Spoofed workstation/kit/alertExit.ts attempting to bypass endsWith("/kit/alertExit.ts") allowlist
+    const spoofAlertExit = path.join(tmpRoot, "packages/workstation/src/kit/alertExit.ts");
+    fs.mkdirSync(path.dirname(spoofAlertExit), { recursive: true });
+    fs.writeFileSync(spoofAlertExit, `await postAlertWebhook("https://example.invalid", { text: "hi" });\n`, "utf8");
+
+    // 3) Oversized sidecar file in packages/admin/src/ (previously unscanned by ratchet)
+    const oversizedAdmin = path.join(tmpRoot, "packages/admin/src/sidecar.js");
+    fs.mkdirSync(path.dirname(oversizedAdmin), { recursive: true });
+    fs.writeFileSync(oversizedAdmin, `${"export const x = 1;\n".repeat(1250)}`, "utf8");
+
+    const zeroBaseline = {
+      schemaVersion: 1,
+      defaultMaxFileLines: 1200,
+      swallowedErrors: { shared: 0, cloud: 0, workstation: 0 },
+      watchedFileLines: {
+        "packages/workstation/src/egoDriver.ts": 9999,
+        "packages/workstation/src/autopilotEngine.ts": 9999,
+        "packages/workstation/src/drivers/egoCdpDriver.ts": 9999,
+        "packages/workstation/src/server.ts": 9999,
+        "packages/cloud/src/runtime/routes/system.ts": 9999,
+        "packages/cloud/src/services/fulfillment.ts": 9999,
+        "packages/cloud/src/services/buyerMall.ts": 9999,
+        "packages/admin/src/console.js": 9999,
+      },
+      fileLineAllowlist: {},
+      r6ClassBans: {
+        orderPackageStatusInLiteralOutsideRegistry: 0,
+        directPostAlertWebhookOutsideAlertExit: 0,
+      },
+    };
+
+    const res = checkRatchet({ rootDir: tmpRoot, baseline: zeroBaseline, checkR6: true });
+    assert.equal(res.ok, false, "Expected spoofed sidecars and oversized admin file to fail ratchet");
+    assert.ok(
+      res.violations.some((v) => v.includes("orderPackageStatusInLiteralOutsideRegistry")),
+      `Expected spoofed services/stateWatch.ts to trip orderPackageStatusInLiteralOutsideRegistry; got: ${JSON.stringify(res.violations)}`,
+    );
+    assert.ok(
+      res.violations.some((v) => v.includes("directPostAlertWebhookOutsideAlertExit")),
+      `Expected spoofed workstation/kit/alertExit.ts to trip directPostAlertWebhookOutsideAlertExit; got: ${JSON.stringify(res.violations)}`,
+    );
+    assert.ok(
+      res.violations.some((v) => v.includes('maxFileLines["packages/admin/src/sidecar.js"]')),
+      `Expected oversized admin sidecar.js to trip maxFileLines across all 6 packages; got: ${JSON.stringify(res.violations)}`,
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

@@ -285,7 +285,7 @@ export interface EgoBrowserTransport {
     lockToken: BrowserLockToken;
   }): Promise<StockDrawerExecutionResult>;
   drainFrontierEvents?(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[]; authRedirected?: boolean }>;
-  triggerExportReport?(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string }): Promise<DoudianExportTriggerResult>;
+  triggerExportReport?(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; lockToken: BrowserLockToken }): Promise<DoudianExportTriggerResult>;
   executeCloneListing(params: {
     cloneUrl: string; spec: DoudianListingDraftSpec; locators: DoudianLocatorsConfig["writers"]["productClone"];
     screenshotPath?: string; verifySelectorOnly?: { fieldKey: string; candidateSelector: string }; lockToken: BrowserLockToken;
@@ -1582,8 +1582,8 @@ return curHref && curHref.startsWith("https://fxg.jinritemai.com/")
       });
     },
 
-    async triggerExportReport({ reportKind, startSec, endSec, saveDir, resumeTaskId }): Promise<DoudianExportTriggerResult> {
-      const maxSteps = reportKind === "parcels" ? 15 : 12;
+    async triggerExportReport({ reportKind, startSec, endSec, saveDir, resumeTaskId, lockToken }): Promise<DoudianExportTriggerResult> {
+      assertBrowserLockToken(lockToken, "triggerExportReport"); const maxSteps = reportKind === "parcels" ? 15 : 12;
       const stepDelayMs = reportKind === "parcels" ? 1500 : 2500;
       const runExportStep = (curTaskId?: string) => runEgoPage<DoudianExportTriggerResult & { fileBase64?: string }>({
         timeoutMs: 45_000, ratePath: "/api/order/export", forensicsSource: `triggerExportReport:${reportKind}`,

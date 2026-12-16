@@ -8,6 +8,14 @@ export const BASELINE_PATH = path.join(ROOT, "scripts/audit/ratchet-baseline.jso
 export const DEFAULT_MAX_FILE_LINES = 1200;
 
 export const RATCHET_PACKAGES = Object.freeze(["shared", "cloud", "workstation"]);
+export const ALL_LINE_GUARD_PACKAGES = Object.freeze([
+  { name: "shared", relDir: "packages/shared/src" },
+  { name: "cloud", relDir: "packages/cloud/src" },
+  { name: "workstation", relDir: "packages/workstation/src" },
+  { name: "admin", relDir: "packages/admin/src" },
+  { name: "mp-weaver", relDir: "packages/mp-weaver" },
+  { name: "mp-buyer", relDir: "packages/mp-buyer" },
+]);
 
 export const WATCHED_FILES = Object.freeze([
   "packages/workstation/src/egoDriver.ts",
@@ -17,6 +25,7 @@ export const WATCHED_FILES = Object.freeze([
   "packages/cloud/src/runtime/routes/system.ts",
   "packages/cloud/src/services/fulfillment.ts",
   "packages/cloud/src/services/buyerMall.ts",
+  "packages/admin/src/console.js",
 ]);
 
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", ".git"]);
@@ -88,15 +97,15 @@ export function stripComments(src) {
   return out;
 }
 
-function walkProdTsFiles(dir) {
+function walkProdSourceFiles(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      out.push(...walkProdTsFiles(full));
-    } else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
+      out.push(...walkProdSourceFiles(full));
+    } else if (/\.(?:ts|js|mjs)$/.test(entry.name) && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
       out.push(full);
     }
   }
@@ -162,11 +171,11 @@ function countDirectPostAlertWebhookCalls(strippedSrc) {
 }
 
 function isStateRegistryFile(relPath) {
-  return path.posix.basename(relPath) === "stateWatch.ts";
+  return relPath === "packages/cloud/src/kit/stateWatch.ts";
 }
 
 function isAllowedAlertExitFile(relPath) {
-  return relPath === "packages/shared/src/doudian/alertWebhook.ts" || relPath.endsWith("/kit/alertExit.ts");
+  return relPath === "packages/shared/src/doudian/alertWebhook.ts" || relPath === "packages/cloud/src/kit/alertExit.ts";
 }
 
 export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX_FILE_LINES) {
@@ -185,9 +194,10 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
     watchedFileLines[rel] = fs.existsSync(abs) ? countLines(fs.readFileSync(abs, "utf8")) : 0;
   }
 
-  for (const pkg of RATCHET_PACKAGES) {
-    const srcRoot = path.join(rootDir, "packages", pkg, "src");
-    for (const abs of walkProdTsFiles(srcRoot)) {
+  const swallowedPkgSet = new Set(RATCHET_PACKAGES);
+  for (const pkgSpec of ALL_LINE_GUARD_PACKAGES) {
+    const srcRoot = path.join(rootDir, pkgSpec.relDir);
+    for (const abs of walkProdSourceFiles(srcRoot)) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
       const raw = fs.readFileSync(abs, "utf8");
       const lines = countLines(raw);
@@ -197,11 +207,12 @@ export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX
         oversizedNonWatchedFiles[rel] = lines;
       }
 
+      if (!swallowedPkgSet.has(pkgSpec.name)) continue;
       const stripped = stripComments(raw);
       const swMatches = stripped.match(SWALLOWED_ERROR_RE);
       const swCount = swMatches ? swMatches.length : 0;
       if (swCount > 0) {
-        swallowedErrors[pkg] += swCount;
+        swallowedErrors[pkgSpec.name] += swCount;
         swallowedByFile[rel] = swCount;
       }
 
@@ -251,7 +262,7 @@ export function checkRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const baseline = opts.baseline ?? loadBaseline(opts.baselinePath ?? BASELINE_PATH);
   const maxFileLines = typeof baseline.defaultMaxFileLines === "number" ? baseline.defaultMaxFileLines : DEFAULT_MAX_FILE_LINES;
-  const packages = opts.packages ?? RATCHET_PACKAGES;
+  const packages = opts.packages ?? ALL_LINE_GUARD_PACKAGES.map((p) => p.name);
   const pkgSet = new Set(packages);
   const checkR6 = opts.checkR6 !== false;
 

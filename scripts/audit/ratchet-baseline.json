@@ -8,12 +8,13 @@
   },
   "watchedFileLines": {
     "packages/workstation/src/egoDriver.ts": 3347,
-    "packages/workstation/src/autopilotEngine.ts": 3437,
+    "packages/workstation/src/autopilotEngine.ts": 3435,
     "packages/workstation/src/drivers/egoCdpDriver.ts": 2202,
     "packages/workstation/src/server.ts": 1916,
     "packages/cloud/src/runtime/routes/system.ts": 1353,
     "packages/cloud/src/services/fulfillment.ts": 1417,
-    "packages/cloud/src/services/buyerMall.ts": 1209
+    "packages/cloud/src/services/buyerMall.ts": 1209,
+    "packages/admin/src/console.js": 2190
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {

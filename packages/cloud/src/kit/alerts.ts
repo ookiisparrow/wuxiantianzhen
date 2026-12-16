@@ -10,7 +10,6 @@ export async function emitAdminSystemAlert(db: DbAdapter, p: { alertId: string; 
   await insertAdminNotice(db, p.alertId, "system_alert", p.scene, "sent", p.payload, p.nowUtcMs);
   return p.alertId;
 }
-export * from "./alertExit.ts";
 export type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number; lastAlertedAt?: number; pushClaimedAt?: number };
 
 export async function ensureIdempotentAlertTicket(

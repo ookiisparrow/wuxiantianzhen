@@ -158,6 +158,16 @@ test("Wave 2-A architecture guard: zero /wxtz/i tokens appear in any default-ste
     }
 
     const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const LEGACY_STEALTH_ROLLBACK_FILES = new Set(["ego/riskGuard.ts", "ego/frontierListener.ts"]);
+    for (const abs of walkWorkstationProdTs(path.join(srcRoot, "ego"))) {
+      const rel = path.relative(srcRoot, abs).replace(/\\/g, "/");
+      if (LEGACY_STEALTH_ROLLBACK_FILES.has(rel)) continue;
+      const src = fs.readFileSync(abs, "utf8");
+      const rawLeak = src.match(/(?:window|globalThis)\.__wxtz\w*|["'`]__wxtz\w*["'`]|localStorage\.(?:getItem|setItem|removeItem)\s*\(\s*["'`][^"'`]*wxtz[^"'`]*["'`]/gi);
+      if (rawLeak) {
+        violations.push(`${rel}: sidecar ego snippet references ${[...new Set(rawLeak)].join(", ")} — store page state under STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
+      }
+    }
     for (const abs of walkWorkstationProdTs(srcRoot)) {
       const rel = path.relative(srcRoot, abs).replace(/\\/g, "/");
       const src = fs.readFileSync(abs, "utf8");

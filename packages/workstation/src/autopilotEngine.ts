@@ -255,7 +255,7 @@ type RiskPauseOpts = string | { source?: "doudian" | "cloud"; exportPageUrl?: st
 
 export interface WorkstationAutopilotEngineOptions {
   adapter: SalesChannelAdapter; egoDriver: DoudianEgoCdpDriver; cloud?: WorkstationCloudClient;
-  alertNotifier?: WorkstationAlertNotifier;
+  alertNotifier?: WorkstationAlertNotifier; browserSession?: BrowserSession;
   initialConfig?: Partial<WorkstationConfig>; initialDailySchedule?: DailySchedulePersist;
   initialDailySlotFailures?: PersistedDailySlotFailures;
   initialCloudSettings?: CloudWorkstationSettings;
@@ -361,13 +361,11 @@ export class WorkstationAutopilotEngine {
     this.usesBrowserForDispatch = opts.usesBrowserForDispatch ?? true;
     this.doudianOrigin = opts.doudianOrigin ?? (process.env.WXTZ_DOUDIAN_ORIGIN?.trim() || undefined);
     this.alertNotifier = opts.alertNotifier ?? new WorkstationAlertNotifier({ nowFn: this.nowFn, onDelivery: (k, res) => this.recordAlertDelivery(k, res) });
-    this.browserSession = new BrowserSession({ nowFn: this.nowFn });
+    const driverSession = typeof opts.egoDriver.getBrowserSession === "function" ? opts.egoDriver.getBrowserSession() : undefined;
+    if (opts.browserSession && driverSession && opts.browserSession !== driverSession) throw new Error("BROWSER_SESSION_SPLIT_OWNER: WorkstationAutopilotEngine 与 DoudianEgoCdpDriver 必须共享同一个 BrowserSession");
+    this.browserSession = opts.browserSession ?? driverSession ?? new BrowserSession({ nowFn: this.nowFn });
     this.cloudSettings = opts.initialCloudSettings ? sanitizeCloudSettings(opts.initialCloudSettings) : undefined;
-    this.dailySuccessDateKeys = {
-      ...(opts.initialDailySchedule?.lastReconcileDateKey ? { reconcile: opts.initialDailySchedule.lastReconcileDateKey } : {}),
-      ...(opts.initialDailySchedule?.lastMorningDispatchDateKey ? { morning_dispatch: opts.initialDailySchedule.lastMorningDispatchDateKey } : {}),
-      ...(opts.initialDailySchedule?.lastDispatchDateKey ? { dispatch: opts.initialDailySchedule.lastDispatchDateKey } : {}),
-    };
+    this.dailySuccessDateKeys = { ...(opts.initialDailySchedule?.lastReconcileDateKey ? { reconcile: opts.initialDailySchedule.lastReconcileDateKey } : {}), ...(opts.initialDailySchedule?.lastMorningDispatchDateKey ? { morning_dispatch: opts.initialDailySchedule.lastMorningDispatchDateKey } : {}), ...(opts.initialDailySchedule?.lastDispatchDateKey ? { dispatch: opts.initialDailySchedule.lastDispatchDateKey } : {}) };
     this.hydrateDailySlotFailures(opts.initialDailySlotFailures);
     this.lastDeltaProbe = opts.initialDeltaProbe;
     this.processedCsvHashes = { ...(opts.initialProcessedCsvHashes ?? {}) };
@@ -1581,7 +1579,7 @@ export class WorkstationAutopilotEngine {
     const { startSec, endSec } = computeExportWindowSec(nowMs, lookbackDays);
     const saveDir = (this.config.csvHotFolderDir ?? this.opts.defaultHotFolderDir ?? ".local-dev/csv-hotfolder").trim();
     const res = await this.opts.egoDriver.triggerExportReport({
-      reportKind, startSec, endSec, saveDir, ...(resumeTaskId ? { resumeTaskId } : {}),
+      reportKind, startSec, endSec, saveDir, ...(resumeTaskId ? { resumeTaskId } : {}), lockToken: token,
     });
     const cooldownMs = res.status !== "failed" && (reportKind === "orders" || reportKind === "aftersales") ? 5 * 60_000 : 3 * 60_000;
     if (res.status === "downloaded" || res.status === "queued" || res.status === "cooldown" || res.status === "failed") {

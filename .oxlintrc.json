@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript"],
+  "plugins": ["typescript", "import"],
   "categories": {
     "correctness": "off",
     "suspicious": "off",
@@ -21,7 +21,8 @@
     "no-loss-of-precision": "error",
     "no-unreachable": "error",
     "no-unsafe-negation": "error",
-    "no-duplicate-case": "error"
+    "no-duplicate-case": "error",
+    "import/no-cycle": "error"
   },
   "ignorePatterns": [
     "**/__tests__/**",

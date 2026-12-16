@@ -389,6 +389,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       if (sku && pid) this.learnedProductIdBySku.set(sku, pid);
     }
   }
+  getBrowserSession(): BrowserSession { return this.browserSession; }
 
   private async withBrowserLock<T>(
     opName: string,
@@ -529,11 +530,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async runDeltaProbe(opts?: DeltaProbeOptions): Promise<DoudianDeltaProbeSnapshot | null> { return this.opts.transport.runDeltaProbe?.(opts) ?? null; }
-  async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> {
-    return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] };
-  }
-  async triggerExportReport(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string }): Promise<DoudianExportTriggerResult> {
-    return this.opts.transport.triggerExportReport?.(params) ?? { ok: false, reportKind: params.reportKind, status: "failed", reason: "当前传输层未启用抖店导出中心直连能力" };
+  async drainFrontierEvents(): Promise<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[] }> { return this.opts.transport.drainFrontierEvents?.() ?? { installed: false, wsReadyState: null, events: [] }; }
+  async triggerExportReport(params: { reportKind: DoudianExportReportKind; startSec: number; endSec: number; saveDir: string; resumeTaskId?: string; lockToken?: BrowserLockToken }): Promise<DoudianExportTriggerResult> {
+    if (!this.opts.transport.triggerExportReport) return { ok: false, reportKind: params.reportKind, status: "failed", reason: "当前传输层未启用抖店导出中心直连能力" };
+    return this.withBrowserLock("trigger_export_report", params.lockToken, (lockToken) => this.opts.transport.triggerExportReport!({ ...params, lockToken }));
   }
 
   async runReadonlySixPageSweep(): Promise<ReadonlyAuditSummary> {
