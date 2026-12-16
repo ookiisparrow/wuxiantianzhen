@@ -128,7 +128,10 @@ test("Courier no-show triggers zero-human auto-reship, pushes courier phone to w
   const snap = await getDoudianCopilotStateSnapshot(db, { shopId: "D1", nowUtcMs: t0 + HOUR_MS + 1000 });
   assert.deepEqual([snap.autoReshipTasks.length, snap.autoReshipTasks[0]!.failedCarrierCode], [1, "YUNDA"]);
   assert.equal((await recordAutoReshipOutcome(db, { packageId: pkgs[0]!._id, failedCarrierCode: "YUNDA", newTrackingNo: "JT999000111222", newCarrierCode: "JITU", courierName: "陈师傅", courierPhone: "13900009999", nowUtcMs: t0 + HOUR_MS + 5000 })).carrierAutoBlocked, undefined);
-  assert.equal((await weaverReportCourierNoShow(db, { packageId: pkgs[0]!._id, weaverId: w._id, nowUtcMs: t0 + 2 * HOUR_MS })).mode, "escalated_to_admin");
+  // D8c / AUTO_RESHIP_MAX_COUNT = 2: 2nd no-show queues 2nd reship, 3rd escalates to admin
+  assert.equal((await weaverReportCourierNoShow(db, { packageId: pkgs[0]!._id, weaverId: w._id, nowUtcMs: t0 + 2 * HOUR_MS })).mode, "auto_reship_queued");
+  assert.equal((await recordAutoReshipOutcome(db, { packageId: pkgs[0]!._id, failedCarrierCode: "JITU", newTrackingNo: "YT999000111222", newCarrierCode: "YUANTONG", courierName: "陈师傅", courierPhone: "13900009999", nowUtcMs: t0 + 2 * HOUR_MS + 2000 })).carrierAutoBlocked, undefined);
+  assert.equal((await weaverReportCourierNoShow(db, { packageId: pkgs[0]!._id, weaverId: w._id, nowUtcMs: t0 + 2 * HOUR_MS + 3000 })).mode, "escalated_to_admin");
   assert.equal((await recordAutoReshipOutcome(db, { packageId: pkgs[1]!._id, failedCarrierCode: "YUNDA", newTrackingNo: "JT999000111333", newCarrierCode: "JITU", courierName: "陈师傅", courierPhone: "13900009999", nowUtcMs: t0 + 2 * HOUR_MS + 5000 })).carrierAutoBlocked, "YUNDA");
   assert.deepEqual((await db.get<UserDoc>(COLLECTIONS.USERS, w._id))?.blockedCarriers, ["YUNDA"]);
   const ports = createMockExternalPorts();
@@ -139,5 +142,5 @@ test("Courier no-show triggers zero-human auto-reship, pushes courier phone to w
   assert.deepEqual([firstPkgView?.shipmentPreview?.courierName, firstPkgView?.shipmentPreview?.courierPhone], ["陈师傅", "13900009999"]);
   assert.equal((await dispatchCloudAction({ db, ports, adminToken: token, adminJwtSecret: "secret_test_key_01", nowUtcMs: t0 + 2 * HOUR_MS + 7000 }, "admin.getCopilotStateSnapshot", { doudianShopId: "D1" })).ok, true);
   const syncFlagViaRoute = await dispatchCloudAction({ db, ports, adminToken: token, adminJwtSecret: "secret_test_key_01", nowUtcMs: t0 + 2 * HOUR_MS + 8000 }, "admin.recordSyncedDoudianFlags", { items: [{ packageId: pkgs[0]!._id, flagColor: "green" }] });
-  assert.deepEqual([syncFlagViaRoute.ok, syncFlagViaRoute.ok && (syncFlagViaRoute.data as { updatedCount: number }).updatedCount, (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgs[0]!._id)))?.trackingNo], [true, 1, "JT999000111222"]);
+  assert.deepEqual([syncFlagViaRoute.ok, syncFlagViaRoute.ok && (syncFlagViaRoute.data as { updatedCount: number }).updatedCount, (await db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(pkgs[0]!._id)))?.trackingNo], [true, 1, "YT999000111222"]);
 });

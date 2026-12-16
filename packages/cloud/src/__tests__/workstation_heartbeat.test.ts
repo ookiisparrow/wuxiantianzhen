@@ -54,6 +54,7 @@ test("admin.workstationHeartbeat requires admin JWT and persists heartbeat state
     shopId: "D2",
     lastHeartbeatAt: h.now + 1000,
     pendingCancelPickupCount: 0,
+    pendingCancelPickupPackageIds: [],
     cloudCron: { fiveMinuteWatchdogLastOkAt: null, dispatchTickLastOkAt: null },
   });
 
@@ -75,6 +76,7 @@ test("admin.workstationHeartbeat requires admin JWT and persists heartbeat state
     shopId: "D1",
     lastHeartbeatAt: h.now + 2000,
     pendingCancelPickupCount: 0,
+    pendingCancelPickupPackageIds: [],
     cloudCron: { fiveMinuteWatchdogLastOkAt: null, dispatchTickLastOkAt: null },
   });
   const doc2 = await h.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
@@ -105,6 +107,7 @@ test("admin.workstationHeartbeat defensively redacts PII/JWT and truncates >300-
     shopId: "D1",
     lastHeartbeatAt: h.now + 1000,
     pendingCancelPickupCount: 0,
+    pendingCancelPickupPackageIds: [],
     cloudCron: { fiveMinuteWatchdogLastOkAt: null, dispatchTickLastOkAt: null },
   });
 

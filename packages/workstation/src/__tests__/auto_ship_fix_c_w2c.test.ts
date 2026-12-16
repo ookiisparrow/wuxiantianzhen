@@ -190,7 +190,7 @@ test("W2C-1 (S4-1/S5-1/S8-1): re-enabling autopilot after stop() restarts all ti
     assert.equal(heartbeatsAfterResume[0]?.autopilotEnabled, true);
     assert.deepEqual(
       { dispatchCalls, orderCruiseCalls, resumedHeartbeats: heartbeatsAfterResume.length },
-      { dispatchCalls: 1, orderCruiseCalls: 2, resumedHeartbeats: 3 },
+      { dispatchCalls: 1, orderCruiseCalls: 3, resumedHeartbeats: 3 },
     );
   } finally {
     engine.dispose();
