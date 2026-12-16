@@ -7,7 +7,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`b85f24a`（已核对 `b85f24a` 对应的业务代码，含 Wave 5 发件冲突隔离、包裹与运费对账解耦、安全库存双向巡航与生产首绑默认配置，未改动发件 WAL / 退单撤件 / 换快递状态机跃迁；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`05e03ce`（已核对 `05e03ce` 对应的业务代码，含 Wave 6 织女地址自动闭环、`dirty_addr_changed` `cancelOnly` 撤旧单释放锁、派单通知与停接撤邀约、只计 `synced` 织女动态合包预算及 OpenAPI 实验态保护，发件 WAL / 退单撤件 / 换快递状态机跃迁满足不变量；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
 
