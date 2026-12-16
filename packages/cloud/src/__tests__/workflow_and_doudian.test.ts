@@ -36,7 +36,7 @@ test("End-to-end closed loop: silent-pool funnel -> Douyin dual-CSV -> dispatch 
   assert.equal(badPrev.valid, false); assert.equal(badPrev.blockingErrors.length, 2);
   const dispatchAt = t0 + 30 * MINUTE_MS;
   const imp = await commitDouyinImport(db, {
-    orderRows: [mkDyRow("DY202611240001", { city: "宁波市", maskedName: "张*", maskedPhone: "138****1234" }), mkDyRow("DY202611240002", { city: "宁波市", maskedName: "张*", maskedPhone: "138****1234" }), mkDyRow("DY202611240003", { province: "江苏省", city: "苏州市", maskedName: "王*", maskedPhone: "139****9999" }), mkDyRow("DY202611240004", { city: "温州市", maskedName: "李*", maskedPhone: "137****5678" })],
+    orderRows: [mkDyRow("DY202611240001", { parentExternalOrderId: "DY202611240000", city: "宁波市", maskedName: "张*", maskedPhone: "138****1234" }), mkDyRow("DY202611240002", { parentExternalOrderId: "DY202611240000", city: "宁波市", maskedName: "张*", maskedPhone: "138****1234" }), mkDyRow("DY202611240003", { province: "江苏省", city: "苏州市", maskedName: "王*", maskedPhone: "139****9999" }), mkDyRow("DY202611240004", { city: "温州市", maskedName: "李*", maskedPhone: "137****5678" })],
     refundRows: [{ externalOrderId: "DY202611240003", refundStatus: "refunded" }], dispatchableAtMs: dispatchAt, nowUtcMs: t0,
   });
   assert.equal(imp.createdPackages, 2); assert.equal(imp.mergedOrders, 1); assert.equal(imp.cancelledPreMake, 1);

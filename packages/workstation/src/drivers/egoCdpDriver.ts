@@ -804,6 +804,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     onDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
     onSyncedDeltaProbe?: (snap: DoudianDeltaProbeSnapshot) => void;
   }): Promise<OrdersPullResult> {
+    if (this.hasPendingDispatchCheckpoint()) await this.reconcilePendingDispatchWal(false);
     const startedAt = Date.now(), nowSec = Math.floor(Date.now() / 1000);
     let skipOrderList = false;
     let currentProbe: DoudianDeltaProbeSnapshot | undefined;
@@ -948,19 +949,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     };
   }
 
-  private async reconcilePendingDispatchWal(forceReconcile = false): Promise<void> {
+  async reconcilePendingDispatchWal(forceReconcile = false): Promise<void> {
     if (!this.opts.cloud) return;
     await reconcilePendingDispatchWalCore({
-      walPath: this.opts.dispatchCheckpointPath,
-      forceReconcile,
-      nowFn: this.opts.nowFn ?? Date.now,
-      cloud: this.opts.cloud,
-      captureParcelCenter: (stopBeforeEpochSec) =>
-        this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", {
-          paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec,
-        }),
-      assertMatchedParcelJson: (cap) =>
-        assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
+      walPath: this.opts.dispatchCheckpointPath, forceReconcile, nowFn: this.opts.nowFn ?? Date.now, cloud: this.opts.cloud,
+      captureParcelCenter: (stopBeforeEpochSec) => this.captureEndpoint("parcelCenter", "崩恢复发前包裹对账", { paginate: true, maxPages: 15, preferMaxPageSize: true, stopBeforeEpochSec }),
+      assertMatchedParcelJson: (cap) => assertMatchedJson(cap, "/shopuser/power/getPackageList", "崩恢复", "包裹对账", "Fail-Closed：禁止清空发件 WAL 检查点，请重试对账"),
     });
   }
 
@@ -1684,6 +1678,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     if (opts?.checkSameCloudEnv && !opts.checkSameCloudEnv()) {
       throw new Error("CLOUD_ENV_MISMATCH: 云端环境已切换，中止自动换发");
     }
+    if (this.hasPendingDispatchCheckpoint() || hasSubmittingDispatchCheckpoint(this.opts.dispatchCheckpointPath)) {
+      await this.reconcilePendingDispatchWal(false);
+    }
     const cfg = this.getDispatchConfig();
     const snap = await this.opts.cloud.invoke<{
       autoReshipTasks?: Array<{
@@ -1702,12 +1699,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       }>;
     }>("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
     const tasks = Array.isArray(snap?.autoReshipTasks) ? snap.autoReshipTasks : [];
-    if (tasks.length === 0) {
-      return finishReship();
-    }
-    if (hasSubmittingDispatchCheckpoint(this.opts.dispatchCheckpointPath)) {
-      await this.reconcilePendingDispatchWal(false);
-    }
+    if (tasks.length === 0) return finishReship();
 
     const parentMapByOrderId = new Map<string, string>();
     try {
@@ -1913,9 +1905,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const recordCancelOnly = async (reason: string): Promise<{ ok: true } | { ok: false; error: string }> => {
         try {
           await this.opts.cloud!.invoke("admin.recordAutoReshipCancelOnly", {
-            packageId: task.packageId,
-            ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
-            reason,
+            packageId: task.packageId, ...(task.failedCarrierCode ? { failedCarrierCode: task.failedCarrierCode } : {}),
+            expectedTrackingNo: oldTrackingNo, reason,
           });
           return { ok: true };
         } catch (err) {

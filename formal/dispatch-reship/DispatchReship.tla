@@ -519,10 +519,10 @@ WsDispImportCloud ==
 \*    packages/cloud/src/services/buyerMall.ts:785-987
 \* ---------------------------------------------------------------------------
 
-\* Reads admin.overview aftersaleCases (autopilotEngine.ts:2761-2806; admin.ts:399-412)
-\* Note: processPendingAutoCancels does NOT check hasSubmittingDispatchCheckpoint.
+\* Pre-gate WAL reconcile + reads admin.overview aftersaleCases (autopilotEngine.ts:2760-2806; admin.ts:399-412)
 WsCancelStart ==
   /\ wsPc = "idle"
+  /\ (G_PreGateWalReconcile => ~HasPendingWal)
   /\ InAutoCancelQueue
   /\ wsOldTrack' = shipTrack
   /\ wsPc' = "canc_dd"
@@ -677,7 +677,7 @@ WsReshipCancelOldFailed ==
 \* egoCdpDriver.ts:1913-1950, 2118-2126; reshipAndReset.ts:60-96 (NO freeze check!)
 WsReshipCancelOnly ==
   /\ wsPc = "reship_after_cancel"
-  /\ IF pkgStatus \in {"ready_to_ship", "manual_hold"} /\ shipStatus = "pickup_scheduled" THEN
+  /\ IF pkgStatus \in {"ready_to_ship", "manual_hold"} /\ shipStatus = "pickup_scheduled" /\ (wsOldTrack = NoTrack \/ shipTrack = wsOldTrack) THEN
        /\ shipStatus' = "ready_to_ship"
        /\ shipTrack' = NoTrack
        /\ voided' = voided \cup (IF shipTrack # NoTrack THEN {shipTrack} ELSE {})
@@ -720,7 +720,7 @@ WsReshipNotSubmitted ==
   /\ wsPc = "reship_book"
   /\ walReshipStatus' = "none"
   /\ walReshipTrack' = NoTrack
-  /\ IF pkgStatus \in {"ready_to_ship", "manual_hold"} /\ shipStatus = "pickup_scheduled" THEN
+  /\ IF pkgStatus \in {"ready_to_ship", "manual_hold"} /\ shipStatus = "pickup_scheduled" /\ (wsOldTrack = NoTrack \/ shipTrack = wsOldTrack) THEN
        /\ shipStatus' = "ready_to_ship"
        /\ shipTrack' = NoTrack
        /\ voided' = voided \cup (IF shipTrack # NoTrack THEN {shipTrack} ELSE {})

@@ -29,6 +29,7 @@ import {
 } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
+import { selectReturnedPackageOrderIds } from "./buyerMall/helpers.ts";
 
 const BATCH_CONCURRENCY = 16, DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000, UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
 const IN_MAKING_STATUSES: readonly OrderPackageDoc["status"][] = ["making", "photo_review", "awaiting_seal", "ready_to_ship"];
@@ -677,6 +678,7 @@ export async function recordDouyinReturnAtStation(
   }
   const remainingBalanceFen = subFen(safeCraftTotal, advanceFen), weaverId = pkg.assignedWeaverId!;
   const { primaryOrderId, orderMap, orderPaidTotalFen, rId } = await loadPkgRefundContext(db, pkg);
+  const refundedOrderIds = await selectReturnedPackageOrderIds(db, pkg, orderMap);
   const refDoc: RefundDoc = {
     _id: rId, orderId: primaryOrderId, packageId: pkg._id, channel: "douyin_online", trigger: "buyer_return_7d", autoApproved: false,
     amountFen: orderPaidTotalFen > 0 ? orderPaidTotalFen : safeCraftTotal, weaverCraftPolicy: "keep_paid", status: "succeeded", operatorId: params.adminUserId,
@@ -690,7 +692,7 @@ export async function recordDouyinReturnAtStation(
       await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, "returned", { aftersaleState: "resolved", aftersaleNote: params.reason?.trim() || "已退回平台退货站点并先付预付工价" }, now, "包裹状态已变更，退货登记冲突");
       if (pkg.status === "shipped") await transitionShipmentIfAllowedTx(tx, pkg._id, "cancelled", now);
     }
-    await markPackageOrdersRefundedTx(tx, pkg.orderIds.filter((oid) => orderMap.has(oid)), now);
+    await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
     if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在退货单：${rId}`);
     const yarnAlreadyAccrued = yarnAccrualTotal > 0 && Boolean(await tx.get<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, ledgerKeyAccrueYarn(pkg._id)));
     const lines: LedgerLine[] = [
@@ -1024,6 +1026,7 @@ export async function resolveInTransitReturn(
     loadPkgRefundContext(db, pkg),
     uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
   ]);
+  const refundedOrderIds = await selectReturnedPackageOrderIds(db, pkg, orderMap);
   const refDoc: RefundDoc = {
     _id: rId, orderId: primaryOrderId, packageId: pkg._id, channel: pkg.channel, trigger: "in_transit_intercept", autoApproved: false,
     amountFen: orderPaidTotalFen > 0 ? orderPaidTotalFen : sumPackageCraftAndYarn(pkg).craftTotal, weaverCraftPolicy: "keep_as_stock", status: "succeeded",
@@ -1076,13 +1079,9 @@ export async function resolveInTransitReturn(
         }
       }
     }
-    await markPackageOrdersRefundedTx(tx, fresh.orderIds.filter((oid) => orderMap.has(oid)), now);
-    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) {
-      throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
-    }
-    if (interceptFeeFen > 0) {
-      await postLedgerPair(tx, { _id: `intercept_fee:${pkg._id}`, eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
-    }
+    await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
+    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
+    if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: `intercept_fee:${pkg._id}`, eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
   });
   return { outcome: "return_to_weaver_stock", packageId: pkg._id, packageStatus: isCancelledIntercept ? pkg.status : "cancelled_made", refund: refDoc, interceptFeeFen };
 }

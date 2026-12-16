@@ -2573,6 +2573,7 @@ export class WorkstationAutopilotEngine {
       }
 
       this.resetBrowserFailures();
+      this.clearResolvedDispatchWalCardsIfDiskClean();
       this.lastOrderPull = res;
       if (res.highRiskMakingRefunds.length > 0 && !csvPostIngestHandled) {
         const prefetched = res.highRiskMakingRefundCards ?? {};
@@ -2748,8 +2749,17 @@ export class WorkstationAutopilotEngine {
     }
   }
 
+  private clearResolvedDispatchWalCardsIfDiskClean(): void {
+    if (this.opts.egoDriver?.hasPendingDispatchCheckpoint?.()) return;
+    const before = this.exceptions.length;
+    this.exceptions = this.exceptions.filter((e) => e.kind !== "dispatch_wal_stuck");
+    if (this.exceptions.length !== before) { this.syncHeartbeatAfterCriticalClear(); this.emit(); }
+  }
+
   private async processPendingAutoCancels(_token: BrowserLockToken, pendingCancelIds?: readonly string[]): Promise<void> {
     try {
+      if (this.config.channelDriver === "ego_cdp" && this.opts.egoDriver.hasPendingDispatchCheckpoint()) await this.opts.egoDriver.reconcilePendingDispatchWal(false);
+      this.clearResolvedDispatchWalCardsIfDiskClean();
       const srcEndpoint = this.config.cloudEndpointUrl.trim();
       const ov = await this.cloud!.invoke<{
         envStage?: EnvStage;
@@ -3287,6 +3297,7 @@ export class WorkstationAutopilotEngine {
     return this.runExclusive("reconciling", "正在旁路对账包裹揽收与双笔运费账单...", async () => {
       const res = await this.opts.adapter.reconcileParcelsAndBills();
       this.lastReconcile = res;
+      this.clearResolvedDispatchWalCardsIfDiskClean();
       if (Number(res.billCasConflictCount ?? 0) === 0 && Number(res.parcelCasConflictCount ?? 0) === 0 && !this.abortRequested && !this.riskPaused) {
         const doneMs = this.nowFn();
         const doneDateKey = formatCstYmd(doneMs);
@@ -3299,19 +3310,10 @@ export class WorkstationAutopilotEngine {
             this.persistDailySchedule();
           }
         }
-        this.exceptions = this.exceptions.filter(
-          (e) =>
-            !(e.kind === "daily_slot_exhausted" && e.detail.includes("（reconcile）")) &&
-            !(e.kind === "dispatch_blocked" && e.title.includes("未回传运单")),
-        );
+        this.exceptions = this.exceptions.filter((e) => !(e.kind === "daily_slot_exhausted" && e.detail.includes("（reconcile）")) && !(e.kind === "dispatch_blocked" && e.title.includes("未回传运单")));
         this.syncHeartbeatAfterCriticalClear();
       }
-      this.notifyHumanAlert(
-        "reconcile_done",
-        "无限天真 · 包裹与运费对账完成",
-        `新实揽 ${res.newlyPickedUp}，签收 ${res.newlySigned}，异常 ${res.anomaliesReported}，回填运费 ${res.billsReconciled}`,
-        "info",
-      );
+      this.notifyHumanAlert("reconcile_done", "无限天真 · 包裹与运费对账完成", `新实揽 ${res.newlyPickedUp}，签收 ${res.newlySigned}，异常 ${res.anomaliesReported}，回填运费 ${res.billsReconciled}`, "info");
       this.log("ok", `包裹与运费对账完成：新实揽 ${res.newlyPickedUp}，签收 ${res.newlySigned}，仅待揽 ${res.pickupScheduledOnly}，异常 ${res.anomaliesReported}，回填运费 ${res.billsReconciled}`);
       return res;
     });

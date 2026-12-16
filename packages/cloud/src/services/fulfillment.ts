@@ -130,27 +130,23 @@ async function finalizeSealAndDispatchShipment(
     if (!stk || stk.weaverId !== p.weaverId || stk.status !== "unused") throw new AppError(ERROR_CODES.FORBIDDEN, `袋码贴纸不可用或不属于当前织女：${p.bagStickerCode}`);
     await mustTransitionDoc(tx, COLLECTIONS.BAG_STICKERS, stk, "bound", { boundPackageId: p.pkg._id, boundAt: p.now }, p.now, `袋码贴纸已被并发绑定：${p.bagStickerCode}`);
     if (p.archivedReview) await tx.insert(COLLECTIONS.PHOTO_REVIEWS, p.archivedReview);
+    const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);
+    const mergedVoided = [...new Set([...(prevShip?.voidedTrackingNos ?? []), ...(prevShip?.trackingNo && prevShip.trackingNo !== shipDoc.trackingNo ? [prevShip.trackingNo] : []), ...(shipDoc.voidedTrackingNos ?? [])])];
+    const finalShipDoc: ShipmentDoc = mergedVoided.length > 0 ? { ...shipDoc, voidedTrackingNos: mergedVoided } : shipDoc;
     if (freshPkg.pendingRiskHoldReason) {
-      const heldShipDoc: ShipmentDoc = isSelfShipped
-        ? { ...shipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined }
-        : shipDoc;
+      const heldShipDoc: ShipmentDoc = isSelfShipped ? { ...finalShipDoc, status: "ready_to_ship", pickedUpAt: undefined, wxShippingSyncStatus: undefined } : finalShipDoc;
       await tx.put(COLLECTIONS.SHIPMENTS, heldShipDoc);
       const heldPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, p.now, p.conflictMsg);
       return { status: "manual_hold", heldRiskReason: freshPkg.pendingRiskHoldReason, latestPkg: heldPkg, latestShip: heldShipDoc };
     }
-    await tx.put(COLLECTIONS.SHIPMENTS, shipDoc);
+    await tx.put(COLLECTIONS.SHIPMENTS, finalShipDoc);
     if (isSelfShipped) {
       const shippedPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "shipped", { shippedAt: p.now }, p.now, p.conflictMsg);
       const { yarnAccrualTotal } = sumPackageCraftAndYarn(shippedPkg);
-      if (yarnAccrualTotal > 0) {
-        await accrueYarnOnShippedTx(tx, {
-          packageId: shippedPkg._id, weaverId: p.weaverId,
-          legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: shippedPkg.isReadyStockReuse, nowUtcMs: p.now,
-        });
-      }
-      return { status: "shipped", latestPkg: shippedPkg, latestShip: shipDoc };
+      if (yarnAccrualTotal > 0) await accrueYarnOnShippedTx(tx, { packageId: shippedPkg._id, weaverId: p.weaverId, legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: shippedPkg.isReadyStockReuse, nowUtcMs: p.now });
+      return { status: "shipped", latestPkg: shippedPkg, latestShip: finalShipDoc };
     }
-    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: shipDoc };
+    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: finalShipDoc };
   });
   let finalStatus: OrderPackageDoc["status"] = txOutcome.status;
   if (txOutcome.heldRiskReason) {

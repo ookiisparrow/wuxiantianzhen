@@ -77,7 +77,7 @@ test("Dispatch, DouyinCsv & BuyerMall P0: ready-stock accept race, double releas
   assert.ok((await sweepOffersAndStalledPackages(db, T0 + 2 * HOUR_MS)).timedOutOffers >= 1);
   const badPrev = await previewDouyinImport(db, { orderRows: [null as any, mkDyRow("DY_BAD_TS", { paidFen: asFen(5800), maskedPhone: "139****6666", signedAtMs: "2026-11-29" as any })], refundRows: [] });
   assert.ok(!badPrev.valid && badPrev.blockingErrors.length >= 2);
-  const c1 = await commitDouyinImport(db, { orderRows: ["DY_M_1", "DY_M_2", "DY_M_3"].map((id) => mkDyRow(id, { paidFen: asFen(5800), maskedPhone: "139****6666" })), confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 });
+  const c1 = await commitDouyinImport(db, { orderRows: ["DY_M_1", "DY_M_2", "DY_M_3"].map((id) => mkDyRow(id, { parentExternalOrderId: "DY_M_PARENT", paidFen: asFen(5800), maskedPhone: "139****6666" })), confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 });
   assert.deepEqual([c1.createdPackages, c1.mergedOrders], [1, 2]);
   assert.equal((await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "DY_M_1", refundStatus: "refunded" }], dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 1000 })).cancelledPreMake, 1);
   const dyPkg = (await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { channel: "douyin_online", status: "confirming" }))[0]!;

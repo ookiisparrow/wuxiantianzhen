@@ -59,16 +59,20 @@ export async function recordAutoReshipOutcome(
 
 export async function recordAutoReshipCancelOnly(
   db: DbAdapter,
-  params: { packageId: string; failedCarrierCode?: string; reason?: string; nowUtcMs?: number },
+  params: { packageId: string; failedCarrierCode?: string; expectedTrackingNo?: string; reason?: string; nowUtcMs?: number },
 ): Promise<{ shipment: ShipmentDoc; carrierAutoBlocked?: string }> {
   const now = params.nowUtcMs ?? Date.now();
   const failedCarrier = safeTrimStr(params.failedCarrierCode) || undefined;
+  const expectedTrackingNo = safeTrimStr(params.expectedTrackingNo) || undefined;
   const [pkg, ship] = await Promise.all([db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId), db.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId(params.packageId))]);
   if (!pkg || !ship) throw new AppError(ERROR_CODES.NOT_FOUND, "未找到对应包裹或运单");
   if (pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 ${pkg.status} 不允许释放已撤件运单`);
   const { shipment: updatedShip, transitioned, effectiveFailedCarrier } = await db.transaction(async (tx) => {
     const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
     if (!freshShip) throw new AppError(ERROR_CODES.NOT_FOUND, "运单不存在");
+    if (expectedTrackingNo && safeTrimStr(freshShip.trackingNo) !== expectedTrackingNo) {
+      throw new AppError(ERROR_CODES.CAS_CONFLICT, `当前绑定运单 ${freshShip.trackingNo ?? "空"} 与待释放原运单 ${expectedTrackingNo} 不一致，禁止释放新运单`);
+    }
     if (freshShip.status === "ready_to_ship" && !freshShip.trackingNo) return { shipment: freshShip, transitioned: false, effectiveFailedCarrier: failedCarrier };
     if (freshShip.status !== "pickup_scheduled") throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `运单当前状态 ${freshShip.status} 不可释放为待重发`);
     const effCarrier = failedCarrier ?? freshShip.carrierCode;

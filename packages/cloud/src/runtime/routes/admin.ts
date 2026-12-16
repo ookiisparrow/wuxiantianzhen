@@ -684,7 +684,7 @@ export const routes = {
     return { data: res, targetId: res.shipment._id, summary: `自动换快递重约成功 ${res.shipment.packageId} -> ${res.shipment.carrierCode ?? ""} ${res.shipment.trackingNo ?? ""}${res.carrierAutoBlocked ? `（已自动拉黑 ${res.carrierAutoBlocked}）` : ""}` };
   }),
   "admin.recordAutoReshipCancelOnly": auditedAdmin("recordAutoReshipCancelOnly", async ({ ctx, now }, p) => {
-    const res = await douyin.recordAutoReshipCancelOnly(ctx.db, { packageId: reqStr(p, "packageId", 80), failedCarrierCode: optStr(p, "failedCarrierCode", 32), reason: optStr(p, "reason", 300), nowUtcMs: now });
+    const res = await douyin.recordAutoReshipCancelOnly(ctx.db, { packageId: reqStr(p, "packageId", 80), failedCarrierCode: optStr(p, "failedCarrierCode", 32), expectedTrackingNo: optStr(p, "expectedTrackingNo", 64), reason: optStr(p, "reason", 300), nowUtcMs: now });
     return { data: res, targetId: res.shipment._id, summary: `自动换快递已撤旧单并回退待发 ${res.shipment.packageId}${res.carrierAutoBlocked ? `（已自动拉黑 ${res.carrierAutoBlocked}）` : ""}` };
   }),
   "admin.recordSyncedDoudianFlags": auditedAdmin("recordSyncedDoudianFlags", async ({ ctx, now }, p) => {
@@ -792,6 +792,18 @@ export const routes = {
     if (!pkg) throw new AppError(ERROR_CODES.NOT_FOUND, `订单包不存在：${packageId}`);
     if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "该操作仅适用于抖店渠道包裹，小程序退款请走 admin.resolveRefund");
     const explicitIds = p.confirmedExternalOrderIds !== undefined ? optionalStringArray(p.confirmedExternalOrderIds, "confirmedExternalOrderIds", 50, 64) : undefined;
+    const explicitRealIds = p.resolvedRealRefundIds !== undefined ? optionalStringArray(p.resolvedRealRefundIds, "resolvedRealRefundIds", 50, 64) : [];
+    const noteRealIds = typeof pkg.aftersaleNote === "string"
+      ? [...pkg.aftersaleNote.matchAll(/真实退单\s*([A-Za-z0-9_-]+)/g)].map((m) => m[1]!).filter(Boolean)
+      : [];
+    const isAmbiguousSynthPkg =
+      pkg.externalOrderIds.length > 1 &&
+      (pkg.externalOrderIds.some((id) => /_\d+$/.test(id)) &&
+        ((typeof pkg.aftersaleNote === "string" && pkg.aftersaleNote.includes("多SKU合成子单")) ||
+          (pkg.aftersaleOrderIds !== undefined && pkg.aftersaleOrderIds.length === pkg.externalOrderIds.length)));
+    if ((!explicitIds || explicitIds.length === 0) && isAmbiguousSynthPkg) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, "多SKU合成子单局部退单必须通过 confirmedExternalOrderIds 指定要确认退单的子单号，防止误杀健康子单");
+    }
     let extIds: string[];
     if (explicitIds && explicitIds.length > 0) {
       const allowed = new Set(pkg.externalOrderIds);
@@ -809,6 +821,46 @@ export const routes = {
     }
     if (!extIds.length) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "该包裹缺少关联抖店外部订单号");
     const res = await douyin.commitDouyinImport(ctx.db, { orderRows: [], refundRows: extIds.map((externalOrderId) => ({ externalOrderId, refundStatus: "refunded" as const, stage: "confirmed" as const, reason: optStr(p, "reason", 300) ?? "运营后台确认已退单" })), dispatchableAtMs: now, nowUtcMs: now });
+    const realIdsToTombstone = [...new Set([...explicitRealIds, ...noteRealIds])].filter((id) => !pkg.externalOrderIds.includes(id));
+    if (realIdsToTombstone.length > 0) {
+      const confirmedIdx = await ctx.db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extIds[0]!));
+      for (const realId of realIdsToTombstone) {
+        const tombKey = externalOrderIndexId("douyin_online", realId);
+        if (!(await ctx.db.get(COLLECTIONS.EXTERNAL_ORDER_INDEX, tombKey))) {
+          await ctx.db.put<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+            _id: tombKey,
+            orderId: confirmedIdx?.orderId ?? `resolved_refund_${realId}`,
+            packageId: confirmedIdx?.packageId ?? "resolved_synthetic_refund",
+            ...(confirmedIdx?.parentExternalOrderId ? { parentExternalOrderId: confirmedIdx.parentExternalOrderId } : {}),
+            createdAt: now,
+          });
+        }
+      }
+      if (isAmbiguousSynthPkg) {
+        const surviving = await ctx.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, packageId);
+        if (surviving && surviving.aftersaleState === "pending_review" && surviving.externalOrderIds.length > 0) {
+          const cleared = await ctx.db.atomicUpdate<OrderPackageDoc>(
+            COLLECTIONS.ORDER_PACKAGES,
+            packageId,
+            (cur) => cur.aftersaleState === "pending_review",
+            (cur) => ({
+              ...cur,
+              aftersaleState: undefined,
+              orderAftersaleMap: undefined,
+              aftersaleOrderIds: undefined,
+              pendingAftersaleOrderIds: undefined,
+              aftersaleNote: undefined,
+              ...(cur.status === "manual_hold" && !cur.assignedWeaverId && !cur.pendingRiskHoldReason ? { status: "confirming" as const } : {}),
+              version: cur.version + 1,
+              updatedAt: now,
+            }),
+          );
+          if (!cleared.updated) {
+            throw new AppError(ERROR_CODES.CAS_CONFLICT, "解冻合成子单健康兄弟包发生并发冲突，请重试");
+          }
+        }
+      }
+    }
     return { data: res, targetId: packageId, summary: `确认待审核退单 (${packageId})，已转正式退单流转` };
   }),
   "admin.updateAftersaleReturnTracking": auditedCall("updateAftersaleReturnTracking", ({ ctx, now }, p) => mall.updateAftersaleReturnTracking(ctx.db, { packageId: reqStr(p, "packageId"), returnTrackingNo: reqStr(p, "returnTrackingNo", 64), note: optStr(p, "note", 300), nowUtcMs: now }), (r) => `登记包裹 ${r._id} 退货物流单号 ${r.aftersaleReturnTrackingNo}`, (r) => r._id),

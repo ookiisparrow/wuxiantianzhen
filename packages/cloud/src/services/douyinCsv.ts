@@ -49,6 +49,8 @@ const CLOSED_AFTERSALE_UNFREEZE_STATES: ReadonlySet<string> = new Set(["pending_
 const REFUND_TERMINAL_STATUSES: ReadonlySet<string> = new Set(["cancelled_full", "cancelled_made", "returned", "quality_refunded"]);
 const DEFAULT_MAX_SINGLE_CUSTOMER_MIN = 840;
 const isAddressPlaceholder = (v: string): boolean => !v || v === "待核对" || v === "-" || v === "未知";
+// D2/M4-04: unify preview and commit to same-parent-order merge only so Douyin online-post never splits one package into two live waybills.
+const allowDouyinRowMerge = (hasParent: boolean): boolean => hasParent;
 const canMergeIntoConfirming = (
   p: OrderPackageDoc, now: number, itemMin: number, maxMin: number, shopId: string, entityId?: string, sameParent = false,
 ): boolean => {
@@ -143,7 +145,9 @@ async function validateAndPreloadDouyinImport(
       if (pkg.mergeKey && (pkg.status === "confirming" || !pkg.assignedWeaverId)) pushToMapList(confirmingByMergeKey, pkg.mergeKey, pkg);
     }
     for (const { mergeKey, hasParent } of newRowMergeEntries) {
-      if (confirmingByMergeKey.get(mergeKey)?.some((p) => p.status === "confirming" || (hasParent && !p.assignedWeaverId))) mergedIntoExistingPkgCount++;
+      if (allowDouyinRowMerge(hasParent) && confirmingByMergeKey.get(mergeKey)?.some((p) => p.status === "confirming" || !p.assignedWeaverId)) {
+        mergedIntoExistingPkgCount++;
+      }
     }
   }
   return {
@@ -261,7 +265,16 @@ export async function commitDouyinImport(
         lookupById: (id) => closedResolvedMap.get(id) ?? [],
         extractExtId: extractDouyinExtIdFromIndex,
       });
-      if (resolved.kind === "ambiguous_synthetic_partial") continue;
+      if (resolved.kind === "ambiguous_synthetic_partial") {
+        if (!activeRefundParentIds.has(resolved.parentId) && !anyActiveRefundParentIds.has(resolved.parentId)) {
+          for (const idx of resolved.docs) {
+            const childExtId = extractDouyinExtIdFromIndex(idx);
+            if (!idx.packageId || isProtectedActiveRefundId(childExtId)) continue;
+            addToMapSet(closedByPkg, idx.packageId, childExtId);
+          }
+        }
+        continue;
+      }
       for (const idx of resolved.docs) {
         const childExtId = extractDouyinExtIdFromIndex(idx);
         const idxParentId = safeTrimStr(idx.parentExternalOrderId);
@@ -281,17 +294,20 @@ export async function commitDouyinImport(
         COLLECTIONS.ORDER_PACKAGES, pkgId,
         (cur) => {
           if (!cur.aftersaleState || !CLOSED_AFTERSALE_UNFREEZE_STATES.has(cur.aftersaleState) || REFUND_TERMINAL_STATUSES.has(cur.status)) return false;
+          const allowConfirmedReturnUnfreeze = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
+          const canCloseEntry = (id: string, st: string): boolean =>
+            closedSet.has(id) && !isProtectedActiveRefundId(id) && (st === "pending_review" || (allowConfirmedReturnUnfreeze && st === "confirmed"));
           const mapEntries = cur.orderAftersaleMap ? Object.entries(cur.orderAftersaleMap) : [];
           const hasMatchingPending = mapEntries.length > 0
-            ? mapEntries.some(([id, st]) => st === "pending_review" && closedSet.has(id) && !isProtectedActiveRefundId(id))
-            : (cur.aftersaleOrderIds ?? []).some((id) => closedSet.has(id) && !isProtectedActiveRefundId(id) && !(cur.confirmedRefundOrderIds ?? []).includes(id));
+            ? mapEntries.some(([id, st]) => canCloseEntry(id, st))
+            : (cur.aftersaleOrderIds ?? []).some((id) => closedSet.has(id) && !isProtectedActiveRefundId(id) && (allowConfirmedReturnUnfreeze || !(cur.confirmedRefundOrderIds ?? []).includes(id)));
           if (!hasMatchingPending) return false;
           if (pkgHasOtherActiveRefund) {
             const probe = buildNormalizedPackageAftersalePatch({
               pkg: cur,
               mutateMap: (m) => {
                 for (const id of Object.keys(m)) {
-                  if (m[id] === "pending_review" && closedSet.has(id) && !isProtectedActiveRefundId(id)) delete m[id];
+                  if (canCloseEntry(id, m[id]!)) delete m[id];
                 }
               },
               shipStatus,
@@ -302,16 +318,19 @@ export async function commitDouyinImport(
           return true;
         },
         (cur) => {
+          const allowConfirmedReturnUnfreeze = cur.status === "signed" && cur.aftersaleState === "signed_return_pending";
           const normalized = buildNormalizedPackageAftersalePatch({
             pkg: cur,
             mutateMap: (m) => {
               for (const id of Object.keys(m)) {
-                if (m[id] === "pending_review" && closedSet.has(id) && !isProtectedActiveRefundId(id)) delete m[id];
+                if (closedSet.has(id) && !isProtectedActiveRefundId(id) && (m[id] === "pending_review" || (allowConfirmedReturnUnfreeze && m[id] === "confirmed"))) {
+                  delete m[id];
+                }
               }
             },
             shipStatus,
             now,
-            note: "买家已撤销抖店退款申请，已自动解冻恢复履约",
+            note: allowConfirmedReturnUnfreeze ? "抖店退货/仲裁已关闭，已自动解冻恢复 D+7 结算" : "买家已撤销抖店退款申请，已自动解冻恢复履约",
           });
           const shouldAutoRestoreAwaitingSeal =
             cur.status === "manual_hold" &&
@@ -821,7 +840,7 @@ export async function commitDouyinImport(
       const baseDispatchableAt = isSpotRow && typeof params.spotDispatchableAtMs === "number" ? params.spotDispatchableAtMs : params.dispatchableAtMs;
       const effectiveDispatchableAt = preAction === "defer_dispatch" ? Math.max(baseDispatchableAt, now + 24 * HOUR_MS) : baseDispatchableAt;
       const regionProtectUntilAt = preAction === "dispatch_now" && !isUrgentBreakRegionProtect({ promisedShipDeadlineAt: promisedDeadline, doudianRiskTags: cleanRiskTags }, now) ? now + REGION_PROTECT_WINDOW_MS : undefined;
-      const mergeCandidateIds = isAlreadyRefunded || (!sameParent && (Boolean(pendingRefundRow) || preAction !== "dispatch_now"))
+      const mergeCandidateIds = isAlreadyRefunded || !allowDouyinRowMerge(sameParent)
         ? [] : (confirmingByMergeKey.get(mergeKey) ?? []).filter((p) => canMergeIntoConfirming(p, now, itemMin, maxMin, rowShopId, rowEntityId, sameParent)).map((p) => p._id);
       const rowResult = await db.transaction(async (tx): Promise<{ outcome: "skipped" | "cancelled_pre" | "merged" | "created" | "held_risk"; idxDoc?: ExternalOrderIndexDoc; pkgDoc?: OrderPackageDoc; overBudgetHold?: boolean; mergedHeldRisk?: boolean }> => {
         const existingTxIdx = await tx.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, idxKey);

@@ -171,6 +171,7 @@ test("W1A-3 (S1-5 + S2-5b): same-parent merges across masked phone & coolMin=0; 
     const tick = await dispatchPoolTick(db, { nowUtcMs: T0 + 2 * HOUR_MS + 1000 });
     assert.ok(tick.dispatchedCount > 0 && tick.movedToManualHold === 0);
 
+    // D2/M4-04: distinct parent orders without shared parentExternalOrderId never merge even with higher maxSingleCustomerMin.
     const overrideImp = await commitDouyinImport(db, {
       orderRows: [
         mkDyRow("DY_OVR_1", { skuCode: "SKU-LARGE", qty: 1, maskedName: "赵*", maskedPhone: "139****5555" }),
@@ -182,8 +183,8 @@ test("W1A-3 (S1-5 + S2-5b): same-parent merges across masked phone & coolMin=0; 
       dispatchableAtMs: T0 + 2 * HOUR_MS,
       nowUtcMs: T0,
     });
-    assert.equal(overrideImp.createdPackages, 1);
-    assert.equal(overrideImp.mergedOrders, 1);
+    assert.equal(overrideImp.createdPackages, 2);
+    assert.equal(overrideImp.mergedOrders, 0);
   });
 
   await t.test("over-budget same parent order stays in 1 manual_hold package with critical alert ticket even across 3 children", async () => {

@@ -42,7 +42,12 @@ test("S-02 & C-08: getTypedConfig / mergeSystemConfig merge defaults and masked 
     assert.notEqual(buildCustomerMergeKey({ province: "浙江省", city: "杭州市", maskedName: "王*", maskedPhone: phone, externalOrderId: a }), buildCustomerMergeKey({ province: "浙江省", city: "杭州市", maskedName: "王*", maskedPhone: phone, externalOrderId: b }));
   }
   const imp = await commitDouyinImport(db, {
-    orderRows: [mkDyRow("6941000000000000201", { maskedName: "王*", maskedPhone: "1**********" }), mkDyRow("6941000000000000202", { maskedName: "王*", maskedPhone: "1**********" }), mkDyRow("6941000000000000203", { maskedName: "张*", maskedPhone: "139****5678" }), mkDyRow("6941000000000000204", { maskedName: "张*", maskedPhone: "139****5678" })],
+    orderRows: [
+      mkDyRow("6941000000000000201", { maskedName: "王*", maskedPhone: "1**********" }),
+      mkDyRow("6941000000000000202", { maskedName: "王*", maskedPhone: "1**********" }),
+      mkDyRow("6941000000000000203", { parentExternalOrderId: "6941000000000000200", maskedName: "张*", maskedPhone: "139****5678" }),
+      mkDyRow("6941000000000000204", { parentExternalOrderId: "6941000000000000200", maskedName: "张*", maskedPhone: "139****5678" }),
+    ],
     confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0,
   });
   assert.equal(imp.createdPackages, 3); assert.equal(imp.mergedOrders, 1);
@@ -85,7 +90,7 @@ test("S-06: earlyRefundPendingAt guards across fulfillment/dispatch/queue and me
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_er_rts", { channel: "douyin_online", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w._id, externalOrderIds: ["6941000000000000601"], earlyRefundPendingAt: T0 }));
   assert.equal((await dispatchPoolTick(db, { nowUtcMs: T0 })).dispatchedCount, 0);
   assert.equal((await buildDoudianDispatchQueue(db, { nowUtcMs: T0 })).length, 0);
-  const imp = await commitDouyinImport(db, { orderRows: [mkDyRow("6941000000000000611", { maskedName: "陈*", maskedPhone: "138****6611" }), mkDyRow("6941000000000000612", { maskedName: "陈*", maskedPhone: "138****6611" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 });
+  const imp = await commitDouyinImport(db, { orderRows: [mkDyRow("6941000000000000611", { parentExternalOrderId: "6941000000000000610", maskedName: "陈*", maskedPhone: "138****6611" }), mkDyRow("6941000000000000612", { parentExternalOrderId: "6941000000000000610", maskedName: "陈*", maskedPhone: "138****6611" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 });
   assert.equal(imp.createdPackages, 1); assert.equal(imp.mergedOrders, 1);
   const mergedPkgId = (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6941000000000000611")))!.packageId;
   await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "6941000000000000611", refundStatus: "refunding", stage: "pending_review" }], dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 1000 });
@@ -93,7 +98,7 @@ test("S-06: earlyRefundPendingAt guards across fulfillment/dispatch/queue and me
   await commitDouyinImport(db, { orderRows: [], refundRows: [{ externalOrderId: "6941000000000000611", refundStatus: "refunded" }], dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 2000 });
   const surviving = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedPkgId);
   assert.deepEqual(surviving?.externalOrderIds, ["6941000000000000612"]); assert.equal(surviving?.aftersaleState, undefined); assert.equal(surviving?.aftersaleOrderIds, undefined);
-  assert.equal((await commitDouyinImport(db, { orderRows: [mkDyRow("6941000000000000621", { maskedName: "赵*", maskedPhone: "138****6622" }), mkDyRow("6941000000000000622", { maskedName: "赵*", maskedPhone: "138****6622" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 3000 })).mergedOrders, 1);
+  assert.equal((await commitDouyinImport(db, { orderRows: [mkDyRow("6941000000000000621", { parentExternalOrderId: "6941000000000000620", maskedName: "赵*", maskedPhone: "138****6622" }), mkDyRow("6941000000000000622", { parentExternalOrderId: "6941000000000000620", maskedName: "赵*", maskedPhone: "138****6622" })], confirmZeroRefundsToday: true, dispatchableAtMs: T0 + 2 * HOUR_MS, nowUtcMs: T0 + 3000 })).mergedOrders, 1);
   const mergedPkg2Id = (await db.get<ExternalOrderIndexDoc>(COLLECTIONS.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", "6941000000000000621")))!.packageId;
   await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mergedPkg2Id, () => true, (p) => ({ ...p, status: "ready_to_ship", assignedWeaverId: w._id, version: p.version + 1 }));
   await db.insert(COLLECTIONS.SHIPMENTS, mkShipment(mergedPkg2Id, { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "YD621000111" }));
