@@ -432,6 +432,114 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
       res.violations.some((v) => v.includes('maxFileLines["packages/admin/src/sidecar.js"]')),
       `Expected oversized admin sidecar.js to trip maxFileLines across all 6 packages; got: ${JSON.stringify(res.violations)}`,
     );
+
+    // 4) Interrogate Finding 10: .mts/.cjs sidecars, real formatAlertWebhookRequest bypass, and local filter-var ORDER_PACKAGES $in bypass
+    const mtsBypass = path.join(tmpRoot, "packages/cloud/src/services/oversizedBypass.mts");
+    fs.writeFileSync(mtsBypass, `try { x(); } catch {}\n${"export const a = 1;\n".repeat(1250)}`, "utf8");
+    const realWebhookBypass = path.join(tmpRoot, "packages/cloud/src/services/webhookBypass.ts");
+    fs.writeFileSync(
+      realWebhookBypass,
+      `import { COLLECTIONS, formatAlertWebhookRequest } from "@wxtz/shared";\nexport async function b(db: any) {\n  const req = formatAlertWebhookRequest("https://example.invalid", { kind: "x", severity: "critical", title: "t", message: "m" });\n  void req;\n  const filter = { status: { $in: ["making"] } };\n  return db.findWhere(COLLECTIONS.ORDER_PACKAGES, filter);\n}\n`,
+      "utf8",
+    );
+    const res2 = checkRatchet({ rootDir: tmpRoot, baseline: zeroBaseline, checkR6: true });
+    assert.ok(res2.violations.some((v) => v.includes('maxFileLines["packages/cloud/src/services/oversizedBypass.mts"]')), `Expected .mts oversized file to fail ratchet; got ${JSON.stringify(res2.violations)}`);
+    assert.ok(res2.violations.some((v) => v.includes("swallowedErrors.cloud")), `Expected .mts catch{} to trip swallowedErrors.cloud; got ${JSON.stringify(res2.violations)}`);
+    assert.equal(res2.measured.r6ClassBans.directPostAlertWebhookOutsideAlertExit, 2, "Expected both spoofed postAlertWebhook and real formatAlertWebhookRequest to be caught");
+    assert.equal(res2.measured.r6ClassBans.orderPackageStatusInLiteralOutsideRegistry, 2, "Expected both inline and local-var ORDER_PACKAGES status $in to be caught");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Architecture guard: zero static or dynamic import() dependency cycles across all 6 packages", async () => {
+  const { lexJsTs } = (await import(pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href)) as {
+    lexJsTs: (src: string) => { codeNoComments: string };
+  };
+  const scanDirs = [
+    path.join(ROOT, "packages/shared/src"),
+    path.join(ROOT, "packages/cloud/src"),
+    path.join(ROOT, "packages/workstation/src"),
+    path.join(ROOT, "packages/admin/src"),
+    path.join(ROOT, "packages/mp-weaver"),
+    path.join(ROOT, "packages/mp-buyer"),
+  ];
+  const exts = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
+
+  function findCycles(rootDir: string, dirs: string[]): string[][] {
+    const files: string[] = [];
+    for (const d of dirs) {
+      files.push(...walkFiles(d, exts, new Set(["node_modules", "dist", ".git", "__tests__", "__repro__"])));
+    }
+    const edges = new Map<string, string[]>();
+    const staticImportRe = /(?:^|[;\n])\s*(import|export)\s+(?!type\b)([^;]*?)\bfrom\s*["'](\.\.?\/[^"']+)["']|(?:^|[;\n])\s*import\s*["'](\.\.?\/[^"']+)["']/gm;
+    const dynamicImportRe = /\bimport\s*\(\s*["'`](\.\.?\/[^"'`$]+)["'`]\s*\)/g;
+    const isAllTypeSpecifiers = (clause: string) => {
+      const clean = clause.trim();
+      if (!clean.startsWith("{") || !clean.endsWith("}")) return false;
+      const items = clean.slice(1, -1).split(",").map((s) => s.trim()).filter(Boolean);
+      return items.length > 0 && items.every((item) => /^type\s+/.test(item));
+    };
+    for (const abs of files) {
+      const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
+      const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+      const deps: string[] = [];
+      const specs: string[] = [];
+      for (const m of codeNoComments.matchAll(staticImportRe)) {
+        if (m[4]) { specs.push(m[4]); continue; }
+        if (m[3] && !isAllTypeSpecifiers(m[2] ?? "")) specs.push(m[3]);
+      }
+      for (const m of codeNoComments.matchAll(dynamicImportRe)) if (m[1]) specs.push(m[1]);
+      for (const spec of specs) {
+        const base = path.resolve(path.dirname(abs), spec);
+        const strippedJs = base.endsWith(".js") ? base.slice(0, -3) : base.endsWith(".mjs") ? base.slice(0, -4) : null;
+        const candidates = [
+          base,
+          ...(strippedJs ? [`${strippedJs}.ts`, `${strippedJs}.mts`, `${strippedJs}.tsx`] : []),
+          `${base}.ts`,
+          `${base}.mts`,
+          `${base}.js`,
+          `${base}.mjs`,
+          path.join(base, "index.ts"),
+          path.join(base, "index.js"),
+        ];
+        const hit = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
+        if (hit) deps.push(path.relative(rootDir, hit).replace(/\\/g, "/"));
+      }
+      edges.set(rel, deps);
+    }
+    const color = new Map<string, number>();
+    const cycles: string[][] = [];
+    const dfs = (u: string, stack: string[]) => {
+      color.set(u, 1);
+      stack.push(u);
+      for (const v of edges.get(u) ?? []) {
+        const c = color.get(v) ?? 0;
+        if (c === 1) cycles.push([...stack.slice(stack.indexOf(v)), v]);
+        else if (c === 0) dfs(v, stack);
+      }
+      stack.pop();
+      color.set(u, 2);
+    };
+    for (const rel of edges.keys()) {
+      if ((color.get(rel) ?? 0) === 0) dfs(rel, []);
+    }
+    return cycles;
+  }
+
+  // 1) Live repo has zero static or dynamic import() cycles
+  const liveCycles = findCycles(ROOT, scanDirs);
+  assert.deepEqual(liveCycles, [], `Detected dependency cycle(s) (including dynamic import()): ${JSON.stringify(liveCycles)}`);
+
+  // 2) Interrogate Finding 10 proof: dynamic import() circular sidecar (buyerMall <-> buyerMall/sweeps) is caught
+  const os = await import("node:os");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-dyn-cycle-"));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, "packages/cloud/src/services/buyerMall"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "packages/cloud/src/services/buyerMall.ts"), 'import { s } from "./buyerMall/sweeps.ts"; export const f = () => s();\n', "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "packages/cloud/src/services/buyerMall/sweeps.ts"), 'export async function s() { const m = await import("../buyerMall.ts"); return m.f; }\n', "utf8");
+    const caught = findCycles(tmpRoot, [path.join(tmpRoot, "packages/cloud/src")]);
+    assert.ok(caught.length >= 1, "Expected dynamic import() cycle buyerMall.ts <-> buyerMall/sweeps.ts to be caught");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

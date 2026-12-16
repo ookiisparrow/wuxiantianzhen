@@ -267,8 +267,8 @@ test("L3-09: global burst cap batches >3 alerts/min into one summary including p
           },
         }),
       },
-      async ({ engine }) => {
-        await withTestBrowserLock((tok) =>
+      async ({ engine, egoDriver }) => {
+        await egoDriver.getBrowserSession().runExclusive("test_storm_cancel", (tok) =>
           (engine as unknown as { processPendingAutoCancels: (t: unknown) => Promise<void> }).processPendingAutoCancels(tok),
         );
         await new Promise((r) => setTimeout(r, 80));

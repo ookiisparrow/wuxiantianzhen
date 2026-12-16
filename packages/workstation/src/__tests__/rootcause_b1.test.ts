@@ -362,6 +362,7 @@ process.stdin.on("end", () => {
   const walPath = path.join(tmpDir, "dispatch-wal.json");
   const uploadedRows: Array<{ externalOrderId: string; trackingNo: string }> = [];
   const driver = new DoudianEgoCdpDriver({
+    browserSession: session,
     transport: {
       capturePassiveJson: async ({ urlPatterns }) =>
         makePassiveCaptureByPatterns(urlPatterns, {
@@ -412,6 +413,7 @@ test("[L4-01] applyUploadRes, reconcilePendingDispatchWal, and reconcileParcelsA
   // 1) executeDispatchWave (applyUploadRes): casConflictExternalOrderIds keeps conflicted order in WAL while clearing succeeded order.
   const walWave = path.join(tmpDir, "wal-wave.json");
   const waveDriver = new DoudianEgoCdpDriver({
+    browserSession: session,
     transport: {
       capturePassiveJson: async ({ urlPatterns }) => makePassiveCaptureByPatterns(urlPatterns),
       executeCloneListing: stubCloneListing,
@@ -613,6 +615,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
   };
 
   const driver = new DoudianEgoCdpDriver({
+    browserSession: session,
     transport,
     cloud,
     dispatchCheckpointPath: walPath,
@@ -948,7 +951,7 @@ process.stdin.on("end", () => {
     /BROWSER_LOCK_REQUIRED/,
     "executeOnlinePostGroup must reject forged BrowserLockToken",
   );
-  const driver = new DoudianEgoCdpDriver({ transport });
+  const driver = new DoudianEgoCdpDriver({ transport, browserSession: session });
   await assert.rejects(
     () =>
       driver.cancelScheduledPickup({

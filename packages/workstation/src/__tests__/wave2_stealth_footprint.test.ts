@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { buildFrontierInstallAndDrainSnippet } from "../ego/frontierListener.ts";
@@ -124,23 +124,28 @@ function walkWorkstationProdTs(dir: string): string[] {
   return out.sort();
 }
 
-function extractBalancedCallBody(src: string, openParenIdx: number): string {
-  let depth = 0;
-  for (let i = openParenIdx; i < src.length; i++) {
-    const ch = src[i];
-    if (ch === "(") depth++;
-    else if (ch === ")") {
-      depth--;
-      if (depth === 0) return src.slice(openParenIdx + 1, i);
-    }
-  }
-  return src.slice(openParenIdx + 1);
-}
-
-test("Wave 2-A architecture guard: zero /wxtz/i tokens appear in any default-stealth in-page snippet or page.evaluate body", () => {
+test("Wave 2-A architecture guard: zero /wxtz/i tokens appear in any default-stealth in-page snippet or page.evaluate/addInitScript body", async () => {
   const prevEnv = process.env.WXTZ_STEALTH_SESSION_STATE;
   delete process.env.WXTZ_STEALTH_SESSION_STATE;
   try {
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+    const { lexJsTs, extractBalancedAligned } = (await import(
+      pathToFileURL(path.join(rootDir, "scripts/audit/js-lexer.mjs")).href,
+    )) as {
+      lexJsTs: (src: string) => {
+        codeNoComments: string;
+        codeOnly: string;
+        templateBodies: Array<{ startLine: number; raw: string }>;
+      };
+      extractBalancedAligned: (
+        codeOnly: string,
+        rawAligned: string,
+        openIdx: number,
+        openCh: string,
+        closeCh: string,
+      ) => { bodyCodeOnly: string; bodyRaw: string; endIdx: number } | null;
+    };
+
     const snippets: Array<[string, string]> = [
       ["SHARED_DOUDIAN_RULES_JS", SHARED_DOUDIAN_RULES_JS],
       ["DOM_HELPERS_JS", DOM_HELPERS_JS],
@@ -162,22 +167,26 @@ test("Wave 2-A architecture guard: zero /wxtz/i tokens appear in any default-ste
     for (const abs of walkWorkstationProdTs(path.join(srcRoot, "ego"))) {
       const rel = path.relative(srcRoot, abs).replace(/\\/g, "/");
       if (LEGACY_STEALTH_ROLLBACK_FILES.has(rel)) continue;
-      const src = fs.readFileSync(abs, "utf8");
-      const rawLeak = src.match(/(?:window|globalThis)\.__wxtz\w*|["'`]__wxtz\w*["'`]|localStorage\.(?:getItem|setItem|removeItem)\s*\(\s*["'`][^"'`]*wxtz[^"'`]*["'`]/gi);
-      if (rawLeak) {
-        violations.push(`${rel}: sidecar ego snippet references ${[...new Set(rawLeak)].join(", ")} — store page state under STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
+      const lex = lexJsTs(fs.readFileSync(abs, "utf8"));
+      // Scan ALL template-literal in-page JS bodies inside ego/*.ts for ANY /wxtz/i token (not just __wxtz)
+      for (const tpl of lex.templateBodies) {
+        const leak = tpl.raw.match(/[^\s"'`()[\]{};,:]*wxtz[^\s"'`()[\]{};,:]*/gi);
+        if (leak) {
+          violations.push(`${rel}:${tpl.startLine}: ego sidecar template leaks /wxtz/i token(s) (${[...new Set(leak)].slice(0, 6).join(", ")}) — store page state under STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
+        }
       }
     }
     for (const abs of walkWorkstationProdTs(srcRoot)) {
       const rel = path.relative(srcRoot, abs).replace(/\\/g, "/");
-      const src = fs.readFileSync(abs, "utf8");
-      const re = /\bpage\.evaluate\s*\(/g;
+      const lex = lexJsTs(fs.readFileSync(abs, "utf8"));
+      const re = /\bpage\.(?:evaluate|evaluateHandle|addInitScript)\s*\(/g;
       let match: RegExpExecArray | null;
-      while ((match = re.exec(src)) !== null) {
-        const body = extractBalancedCallBody(src, match.index + match[0].length - 1);
-        const leak = body.match(/(?:window|globalThis)\.__wxtz\w*|["']__wxtz\w*["']/g);
+      while ((match = re.exec(lex.codeOnly)) !== null) {
+        const bal = extractBalancedAligned(lex.codeOnly, lex.codeNoComments, match.index + match[0].length - 1, "(", ")");
+        const body = bal?.bodyRaw ?? "";
+        const leak = body.match(/(?:window|globalThis|self)\.__wxtz\w*|["'`][^"'`]*wxtz[^"'`]*["'`]/gi);
         if (leak) {
-          violations.push(`${rel}: raw page.evaluate() references ${[...new Set(leak)].join(", ")} — resolve stealth vs legacy outside page.evaluate using STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
+          violations.push(`${rel}: browser injection call references ${[...new Set(leak)].join(", ")} — resolve stealth vs legacy outside page.evaluate/addInitScript using STEALTH_PAGE_STATE_SYMBOL_KEY in packages/workstation/src/ego/riskGuard.ts`);
         }
       }
     }

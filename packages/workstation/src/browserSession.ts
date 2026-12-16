@@ -6,10 +6,10 @@ export interface BrowserLockToken {
   readonly acquiredAt: number;
 }
 
-const ACTIVE_LOCK_TOKENS = new WeakSet<BrowserLockToken>();
+const ACTIVE_LOCK_OWNERS = new WeakMap<BrowserLockToken, BrowserSession>();
 
 export function isActiveBrowserLockToken(token: unknown): token is BrowserLockToken {
-  return Boolean(token && typeof token === "object" && ACTIVE_LOCK_TOKENS.has(token as BrowserLockToken));
+  return Boolean(token && typeof token === "object" && ACTIVE_LOCK_OWNERS.has(token as BrowserLockToken));
 }
 
 export function assertBrowserLockToken(token: BrowserLockToken, opLabel = "browser_write"): void {
@@ -35,6 +35,22 @@ export class BrowserSession {
     return this.currentOp;
   }
 
+  isOwnedLockToken(token: unknown): token is BrowserLockToken {
+    return Boolean(token && typeof token === "object" && ACTIVE_LOCK_OWNERS.get(token as BrowserLockToken) === this);
+  }
+
+  assertOwnedLockToken(token: BrowserLockToken, opLabel = "browser_write"): void {
+    const owner = token && typeof token === "object" ? ACTIVE_LOCK_OWNERS.get(token) : undefined;
+    if (!owner) {
+      throw new Error(`BROWSER_LOCK_REQUIRED: ${opLabel} 必须在 BrowserSession.runExclusive 持锁上下文内调用`);
+    }
+    if (owner !== this) {
+      throw new Error(
+        `BROWSER_SESSION_SPLIT_OWNER: ${opLabel} 收到了由其他 BrowserSession 实例签发的锁令牌（当前共享锁${this.locked ? `正被「${this.currentOp ?? "unknown"}」持有` : "未持有"}）`,
+      );
+    }
+  }
+
   async runExclusive<T>(opName: string, fn: (token: BrowserLockToken) => Promise<T>): Promise<T> {
     if (this.locked) {
       throw new Error(
@@ -47,11 +63,11 @@ export class BrowserSession {
       opName,
       acquiredAt: this.nowFn(),
     }) as BrowserLockToken;
-    ACTIVE_LOCK_TOKENS.add(token);
+    ACTIVE_LOCK_OWNERS.set(token, this);
     try {
       return await fn(token);
     } finally {
-      ACTIVE_LOCK_TOKENS.delete(token);
+      ACTIVE_LOCK_OWNERS.delete(token);
       this.locked = false;
       this.currentOp = undefined;
     }

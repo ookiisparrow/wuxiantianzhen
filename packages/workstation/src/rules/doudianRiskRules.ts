@@ -17,6 +17,8 @@ export const DOUDIAN_CAPTCHA_ERR_RE = /CAPTCHA_REQUIRED|安全验证|验证码|�
 export const NON_DOM_VERIFY_CHALLENGE_RE =
   /(?:verify_center|verify_data|need_verify|bdturing|biz_code_400012|400012\b|decision_|password_zip|not_allowed|sms_verify|sms|slide|block|verify_type)/i;
 
+export const READ_PATH_RATE_LIMIT_RE = /(?:rate_limit|http_429|biz_code_400013|\b400013\b|\b429\b)/i;
+
 export const DOUDIAN_AUTH_ERR_RE = /AUTH_EXPIRED|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:10005|10008|80200|80302)|\bhttp[_ ]?401\b|登录已失效|登录失效|登录已过期|重新扫码登录/i;
 
 export function formatDoudianRiskError(raw?: string): string | null {

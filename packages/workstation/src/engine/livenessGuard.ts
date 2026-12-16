@@ -6,10 +6,10 @@ import {
   type AlertWebhookSeverity,
 } from "@wxtz/shared";
 import { redactSensitiveText } from "../ego/riskForensics.ts";
-import { NON_DOM_VERIFY_CHALLENGE_RE } from "../rules/doudianRiskRules.ts";
+import { NON_DOM_VERIFY_CHALLENGE_RE, READ_PATH_RATE_LIMIT_RE } from "../rules/doudianRiskRules.ts";
 import type { WorkstationExceptionCard } from "../autopilotEngine.ts";
 
-export { NON_DOM_VERIFY_CHALLENGE_RE };
+export { NON_DOM_VERIFY_CHALLENGE_RE, READ_PATH_RATE_LIMIT_RE };
 
 export const CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD = 3;
 export const CLOUD_WATCHDOG_STALE_MS = 20 * 60_000;
@@ -18,8 +18,6 @@ export const DESKTOP_NOTIFY_COOLDOWN_MS = 5 * 60_000;
 export const MAX_DESKTOP_NOTIFY_KEYS = 200;
 
 export const MUTATING_TRIGGER_SOURCE_RE = /(?:export_center|stock|clone|dispatch|cancel|address|reship|write)/i;
-
-export const READ_PATH_RATE_LIMIT_RE = /(?:rate_limit|http_429|biz_code_400013|\b400013\b|\b429\b)/i;
 
 export const CRITICAL_HALT_EXCEPTION_KINDS: ReadonlySet<WorkstationExceptionCard["kind"]> = new Set([
   "dispatch_wal_stuck",

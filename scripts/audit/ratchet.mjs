@@ -37,9 +37,10 @@ const ALLOW_SWALLOW_STRICT_RE =
   /^@wxtz-allow-swallow\(\s*reason="([^"]+)"\s*,\s*expires="(\d{4}-\d{2}-\d{2})"\s*,\s*approvedBy="([^"]+)"\s*\)/;
 const MAX_SWALLOW_EXEMPTION_DAYS = 366;
 
-const DIRECT_POST_ALERT_WEBHOOK_RE = /\bpostAlertWebhook\s*\(/g;
+const DIRECT_POST_ALERT_WEBHOOK_RE = /\b(?:postAlertWebhook|formatAlertWebhookRequest)\s*\(/g;
 const FIND_WHERE_CALL_RE = /\bfindWhere(?:Chunked)?\s*(?:<[^>()]*>)?\s*\(/g;
 const ORDER_PACKAGES_STATUS_IN_LITERAL_RE = /\bORDER_PACKAGES\b[\s\S]*?\bstatus\s*:\s*\{\s*\$in\s*:\s*\[/;
+const STATUS_IN_VAR_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*\{[^;{}]*\bstatus\s*:\s*\{\s*\$in\s*:\s*\[/g;
 
 export function countLines(src) {
   if (!src) return 0;
@@ -508,7 +509,7 @@ function walkProdSourceFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...walkProdSourceFiles(full));
-    } else if (/\.(?:ts|js|mjs)$/.test(entry.name) && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
+    } else if (/\.(?:[cm]?[tj]s|[tj]sx)$/.test(entry.name) && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) {
       out.push(full);
     }
   }
@@ -522,6 +523,12 @@ function extractBalancedParenBody(src, openParenIdx) {
 
 function countOrderPackageStatusInLiterals(strippedSrc) {
   let count = 0;
+  const statusInFilterVars = new Set();
+  STATUS_IN_VAR_DECL_RE.lastIndex = 0;
+  let vm;
+  while ((vm = STATUS_IN_VAR_DECL_RE.exec(strippedSrc)) !== null) {
+    statusInFilterVars.add(vm[1]);
+  }
   FIND_WHERE_CALL_RE.lastIndex = 0;
   let match;
   while ((match = FIND_WHERE_CALL_RE.exec(strippedSrc)) !== null) {
@@ -529,6 +536,15 @@ function countOrderPackageStatusInLiterals(strippedSrc) {
     const argsBody = extractBalancedParenBody(strippedSrc, openParenIdx);
     if (ORDER_PACKAGES_STATUS_IN_LITERAL_RE.test(argsBody)) {
       count += 1;
+      continue;
+    }
+    if (/\bORDER_PACKAGES\b/.test(argsBody) && statusInFilterVars.size > 0) {
+      for (const varName of statusInFilterVars) {
+        if (new RegExp(`,\\s*${varName}\\b`).test(argsBody)) {
+          count += 1;
+          break;
+        }
+      }
     }
   }
   return count;
@@ -551,7 +567,11 @@ function isStateRegistryFile(relPath) {
 }
 
 function isAllowedAlertExitFile(relPath) {
-  return relPath === "packages/shared/src/doudian/alertWebhook.ts" || relPath === "packages/cloud/src/kit/alertExit.ts";
+  return (
+    relPath === "packages/shared/src/doudian/alertWebhook.ts"
+    || relPath === "packages/cloud/src/kit/alertExit.ts"
+    || relPath === "packages/workstation/src/alertNotifier.ts"
+  );
 }
 
 export function measureRatchetMetrics(rootDir = ROOT, maxFileLines = DEFAULT_MAX_FILE_LINES, opts = {}) {

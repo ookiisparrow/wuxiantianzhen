@@ -138,117 +138,178 @@ void test("Workstation ratchet guard: watched file line counts and 1200-line cei
   assert.deepEqual(lineViolations, [], lineViolations.join("\n"));
 });
 
-void test("Workstation architecture guard: writers/*.ts and engine/*.ts never define local AUTH/CAPTCHA regexes and delegate to rules/doudianRiskRules.ts", () => {
+type LexerModule = {
+  lexJsTs: (src: string) => {
+    codeNoComments: string;
+    codeOnly: string;
+    comments: Array<{ line: number; text: string; kind: string }>;
+    templateBodies: Array<{ startLine: number; raw: string }>;
+  };
+  extractBalancedAligned: (
+    codeOnly: string,
+    rawAligned: string,
+    openIdx: number,
+    openCh: string,
+    closeCh: string,
+  ) => { bodyCodeOnly: string; bodyRaw: string; endIdx: number } | null;
+};
+
+async function loadJsLexer(): Promise<LexerModule> {
+  const rootDir = path.resolve(SRC_DIR, "../../..");
+  return (await import(pathToFileURL(path.join(rootDir, "scripts/audit/js-lexer.mjs")).href)) as LexerModule;
+}
+
+void test("Workstation architecture guard: writers/*.ts, engine/*.ts, and new drivers/*.ts never duplicate AUTH/CAPTCHA regexes and delegate to rules/doudianRiskRules.ts", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const LEGACY_DRIVER_FILES = new Set(["drivers/egoCdpDriver.ts", "drivers/openApiDriver.ts"]);
+  const RISK_TOKEN_RE = /(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|biz_code_40001[23]|登录已失效|登录失效|安全验证|滑块)/;
   const violations: string[] = [];
-  for (const sub of ["writers", "engine"]) {
+  for (const sub of ["writers", "engine", "drivers"]) {
     const dir = path.join(SRC_DIR, sub);
     if (!fs.existsSync(dir)) continue;
     for (const abs of walkProdTsFiles(dir)) {
       const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
-      const src = fs.readFileSync(abs, "utf8");
-      const localRiskRegex = src.match(/\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|登录已失效)[^/\n]*\/[gimsuy]*/g);
+      if (LEGACY_DRIVER_FILES.has(rel)) continue;
+      const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+      const localRiskRegex = codeNoComments.match(
+        /\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|biz_code_40001[23]|登录已失效|登录失效|安全验证|滑块)[^/\n]*\/[gimsuy]*/g,
+      );
       if (localRiskRegex) {
         violations.push(
           `${rel}: found duplicated risk/auth regex literal (${localRiskRegex[0].slice(0, 60)}); import formatDoudianRiskError / rethrowIfDoudianRiskError from rules/doudianRiskRules.ts instead`,
         );
+      }
+      for (const m of codeNoComments.matchAll(/\bnew\s+RegExp\s*\(\s*([^)]+)\)/g)) {
+        if (RISK_TOKEN_RE.test(m[1] ?? "")) {
+          violations.push(
+            `${rel}: found duplicated risk/auth new RegExp(${(m[1] ?? "").slice(0, 60)}); delegate to rules/doudianRiskRules.ts instead`,
+          );
+        }
       }
     }
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 
-function extractBalancedBraces(src: string, openBraceIdx: number): string {
-  let depth = 0;
-  for (let i = openBraceIdx; i < src.length; i++) {
-    const ch = src[i];
-    if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) return src.slice(openBraceIdx + 1, i);
-    }
-  }
-  return src.slice(openBraceIdx + 1);
-}
+void test("Workstation architecture guard: EVERY non-readonly method on EgoBrowserTransport (incl. merged interfaces & arrow props) requires non-optional BrowserLockToken and enforces assertBrowserLockToken", async () => {
+  const { lexJsTs, extractBalancedAligned } = await loadJsLexer();
+  const READONLY_OR_LIFECYCLE_METHODS = new Set([
+    "capturePassiveJson",
+    "runDeltaProbe",
+    "captureMultiplexedSweep",
+    "queryAftersalesByOrderIds",
+    "fetchProductSkuPreview",
+    "drainFrontierEvents",
+    "probeOnlinePostDom",
+    "recoverBrowserNetwork",
+    "close",
+  ]);
 
-void test("Workstation architecture guard: EVERY mutating method on EgoBrowserTransport (wherever declared) requires non-optional BrowserLockToken and enforces assertBrowserLockToken", () => {
   const allProdFiles = walkProdTsFiles(SRC_DIR);
-  const allSources = allProdFiles.map((abs) => ({
-    rel: path.relative(SRC_DIR, abs).replace(/\\/g, "/"),
-    src: fs.readFileSync(abs, "utf8"),
-  }));
+  const allSources = allProdFiles.map((abs) => {
+    const raw = fs.readFileSync(abs, "utf8");
+    const lex = lexJsTs(raw);
+    return { rel: path.relative(SRC_DIR, abs).replace(/\\/g, "/"), raw, codeNoComments: lex.codeNoComments, codeOnly: lex.codeOnly };
+  });
 
-  let ifaceBody = "";
-  let ifaceFile = "";
+  // Collect ALL export interface EgoBrowserTransport declarations (handles declaration merging across blocks/files)
+  const ifaceBlocks: Array<{ rel: string; bodyCodeOnly: string; bodyRaw: string }> = [];
   for (const f of allSources) {
-    const m = f.src.match(/export\s+interface\s+EgoBrowserTransport\s*\{/);
-    if (m && m.index !== undefined) {
-      ifaceFile = f.rel;
-      ifaceBody = extractBalancedBraces(f.src, m.index + m[0].length - 1);
-      break;
+    const ifaceRe = /\bexport\s+interface\s+EgoBrowserTransport\b[^{]*\{/g;
+    let m: RegExpExecArray | null;
+    while ((m = ifaceRe.exec(f.codeOnly)) !== null) {
+      const openBrace = m.index + m[0].length - 1;
+      const bal = extractBalancedAligned(f.codeOnly, f.codeNoComments, openBrace, "{", "}");
+      if (bal) ifaceBlocks.push({ rel: f.rel, bodyCodeOnly: bal.bodyCodeOnly, bodyRaw: bal.bodyRaw });
     }
   }
-  assert.ok(ifaceBody, "Could not locate export interface EgoBrowserTransport anywhere in packages/workstation/src");
+  assert.ok(ifaceBlocks.length >= 1, "Could not locate export interface EgoBrowserTransport anywhere in packages/workstation/src");
 
-  // Extract top-level method signatures from EgoBrowserTransport interface body
-  const mutatingNameRe = /^(?:execute|cancel|delete|trigger|write|submit|create|update)[A-Z]\w*$/;
-  const mutatingMethods: Array<{ name: string; paramsBlock: string }> = [];
-  let braceDepth = 0;
-  let i = 0;
-  while (i < ifaceBody.length) {
-    const ch = ifaceBody[i];
-    if (ch === "{") { braceDepth++; i++; continue; }
-    if (ch === "}") { braceDepth--; i++; continue; }
-    if (braceDepth === 0) {
-      const rest = ifaceBody.slice(i);
-      const m = rest.match(/^\s*([A-Za-z_]\w*)\??\s*\(/);
-      if (m && m[1]) {
-        const name = m[1];
-        const openParen = i + m[0].length - 1;
-        let pDepth = 0;
-        let closeParen = openParen;
-        for (let j = openParen; j < ifaceBody.length; j++) {
-          if (ifaceBody[j] === "(") pDepth++;
-          else if (ifaceBody[j] === ")") {
-            pDepth--;
-            if (pDepth === 0) { closeParen = j; break; }
+  const mutatingMethods: Array<{ rel: string; name: string; paramsBlock: string }> = [];
+  for (const block of ifaceBlocks) {
+    let braceDepth = 0;
+    let i = 0;
+    const c = block.bodyCodeOnly;
+    const r = block.bodyRaw;
+    while (i < c.length) {
+      const ch = c[i];
+      if (ch === "{") { braceDepth++; i++; continue; }
+      if (ch === "}") { braceDepth--; i++; continue; }
+      if (braceDepth === 0) {
+        const rest = c.slice(i);
+        // Match BOTH method signature `name?(params)` AND arrow property `name?: (params) => ...`
+        const m = rest.match(/^\s*(?:readonly\s+)?([A-Za-z_]\w*)\??\s*(?::\s*)?\(/);
+        if (m && m[1]) {
+          const name = m[1];
+          const openParen = i + m[0].length - 1;
+          const pBal = extractBalancedAligned(c, r, openParen, "(", ")");
+          if (pBal) {
+            if (!READONLY_OR_LIFECYCLE_METHODS.has(name)) {
+              mutatingMethods.push({ rel: block.rel, name, paramsBlock: pBal.bodyRaw });
+            }
+            i = pBal.endIdx + 1;
+            continue;
           }
         }
-        const paramsBlock = ifaceBody.slice(openParen + 1, closeParen);
-        if (mutatingNameRe.test(name)) {
-          mutatingMethods.push({ name, paramsBlock });
-        }
-        i = closeParen + 1;
-        continue;
       }
+      i++;
     }
-    i++;
   }
 
-  assert.ok(mutatingMethods.length >= 7, `Expected >=7 mutating methods on EgoBrowserTransport (${ifaceFile}), found ${mutatingMethods.map((m) => m.name).join(", ")}`);
-  const combinedProdSrc = allSources.map((s) => s.src).join("\n");
+  assert.ok(mutatingMethods.length >= 7, `Expected >=7 mutating methods on EgoBrowserTransport, found ${mutatingMethods.map((m) => m.name).join(", ")}`);
+  // Strip comments before checking assertBrowserLockToken so `// assertBrowserLockToken(...)` cannot spoof the check
+  const combinedCodeNoComments = allSources.map((s) => s.codeNoComments).join("\n");
   const violations: string[] = [];
   for (const method of mutatingMethods) {
     if (/\blockToken\s*\?:/.test(method.paramsBlock)) {
-      violations.push(`${ifaceFile}: ${method.name} declares optional 'lockToken?:' — BrowserLockToken MUST be required`);
+      violations.push(`${method.rel}: ${method.name} declares optional 'lockToken?:' — BrowserLockToken MUST be required`);
+    } else if (/\blockToken\s*:\s*(?:BrowserLockToken\s*\|\s*(?:undefined|null)|(?:undefined|null)\s*\|\s*BrowserLockToken)/.test(method.paramsBlock)) {
+      violations.push(`${method.rel}: ${method.name} declares nullable/optional union 'lockToken: BrowserLockToken | undefined' — BrowserLockToken MUST be required`);
     } else if (!/\blockToken\s*:\s*BrowserLockToken\b/.test(method.paramsBlock)) {
-      violations.push(`${ifaceFile}: ${method.name} is missing required 'lockToken: BrowserLockToken' parameter`);
+      violations.push(`${method.rel}: ${method.name} is missing required 'lockToken: BrowserLockToken' parameter (if read-only, add to READONLY_OR_LIFECYCLE_METHODS)`);
     }
     const assertRe = new RegExp(`assertBrowserLockToken\\s*\\(\\s*[^,]+,\\s*["']${method.name}["']\\s*\\)`);
-    if (!assertRe.test(combinedProdSrc)) {
+    if (!assertRe.test(combinedCodeNoComments)) {
       violations.push(`packages/workstation/src: implementation of ${method.name} must call assertBrowserLockToken(lockToken, "${method.name}")`);
     }
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 
-void test("Workstation architecture guard: BrowserSession has single-owner wiring in server.ts and rejects split sessions at runtime", async () => {
+void test("Workstation architecture guard: BrowserSession has single-owner wiring, forbids rogue instantiations, and rejects cross-session tokens at runtime", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const ALLOWED_SESSION_CTORS = new Set([
+    "browserSession.ts",
+    "autopilotEngine.ts",
+    "drivers/egoCdpDriver.ts",
+    "server.ts",
+  ]);
+  const ctorViolations: string[] = [];
+  for (const abs of walkProdTsFiles(SRC_DIR)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
+    const matches = codeNoComments.match(/\bnew\s+BrowserSession\s*\(/g) ?? [];
+    if (matches.length > 0 && !ALLOWED_SESSION_CTORS.has(rel)) {
+      ctorViolations.push(`${rel}: forbidden new BrowserSession() outside composition root (share the single session owned by server.ts/engine)`);
+    }
+    if (rel === "server.ts" && matches.length !== 1) {
+      ctorViolations.push(`server.ts: expected exactly 1 new BrowserSession(), found ${matches.length}`);
+    }
+  }
+  assert.deepEqual(ctorViolations, [], ctorViolations.join("\n"));
+
   const serverSrc = fs.readFileSync(path.join(SRC_DIR, "server.ts"), "utf8");
-  assert.match(serverSrc, /new\s+BrowserSession\s*\(/, "server.ts must construct one shared BrowserSession");
   assert.match(serverSrc, /new\s+DoudianEgoCdpDriver\s*\(\{[\s\S]{0,600}\bbrowserSession\b/, "server.ts must pass shared browserSession into DoudianEgoCdpDriver");
   assert.match(serverSrc, /new\s+WorkstationAutopilotEngine\s*\(\{[\s\S]{0,600}\bbrowserSession\b/, "server.ts must pass shared browserSession into WorkstationAutopilotEngine");
 
-  // Runtime behavior proof: engine inherits egoDriver's single BrowserSession and blocks concurrent driver/engine access
-  const sharedDriver = new DoudianEgoCdpDriver({ transport: makeTransport() });
+  // Runtime behavior proof: engine inherits egoDriver's single BrowserSession, blocks concurrent access, AND rejects tokens minted by a rogue BrowserSession
+  const sharedDriver = new DoudianEgoCdpDriver({
+    transport: makeTransport({
+      async triggerExportReport({ reportKind }) {
+        return { ok: true, reportKind, status: "queued" };
+      },
+    }),
+  });
   const adapter = new SalesChannelAdapter({ activeDriver: "ego_cdp", egoDriver: sharedDriver });
   const engine = new WorkstationAutopilotEngine({ adapter, egoDriver: sharedDriver, deferAutostart: true });
   try {
@@ -259,6 +320,29 @@ void test("Workstation architecture guard: BrowserSession has single-owner wirin
         /工作站正忙|BROWSER_BUSY|正在执行/,
         "concurrent engine browser op must fail while egoDriver holds the shared BrowserSession lock",
       );
+      // Interrogate Finding 5 proof: token from a rogue BrowserSession must be rejected with BROWSER_SESSION_SPLIT_OWNER
+      await new BrowserSession().runExclusive("rogue_sidecar", async (rogueToken) => {
+        await assert.rejects(
+          () => sharedDriver.triggerExportReport({
+            reportKind: "orders",
+            startSec: 1700000000,
+            endSec: 1700003600,
+            saveDir: "/tmp",
+            lockToken: rogueToken,
+          }),
+          /BROWSER_SESSION_SPLIT_OWNER/,
+          "egoDriver.triggerExportReport must reject a lockToken minted by a different BrowserSession",
+        );
+        await assert.rejects(
+          () => sharedDriver.cancelScheduledPickup({
+            externalOrderId: "ORD_ROGUE",
+            trackingNo: "YT_ROGUE",
+            lockToken: rogueToken,
+          }),
+          /BROWSER_SESSION_SPLIT_OWNER/,
+          "egoDriver.cancelScheduledPickup must reject a lockToken minted by a different BrowserSession",
+        );
+      });
     });
   } finally {
     await engine.dispose();

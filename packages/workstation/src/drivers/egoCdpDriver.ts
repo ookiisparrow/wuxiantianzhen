@@ -22,7 +22,7 @@ import {
   type WeaverAddressSyncResult,
 } from "@wxtz/shared";
 import { loadEffectiveLocators, type DoudianLocatorsConfig } from "../ariaHealer.ts";
-import { assertBrowserLockToken, BrowserSession, type BrowserLockToken } from "../browserSession.ts";
+import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
 import { chunkShippingBillsByTrackingNo } from "../csvHotFolder.ts";
 import {
   buildParentOrderIdByTarget,
@@ -397,7 +397,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     fn: (lockToken: BrowserLockToken) => Promise<T>,
   ): Promise<T> {
     if (providedToken) {
-      assertBrowserLockToken(providedToken, opName);
+      this.browserSession.assertOwnedLockToken(providedToken, opName);
       return fn(providedToken);
     }
     return this.browserSession.runExclusive(opName, fn);
@@ -1622,7 +1622,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
   }
 
   async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<CancelPickupExecutionResult> {
-    assertBrowserLockToken(params.lockToken, "cancelScheduledPickup");
+    this.browserSession.assertOwnedLockToken(params.lockToken, "cancelScheduledPickup");
     const raw: CancelPickupExecutionResult = (await this.opts.transport.cancelOnlinePostPickup?.({
       externalOrderId: params.externalOrderId,
       trackingNo: params.trackingNo,
