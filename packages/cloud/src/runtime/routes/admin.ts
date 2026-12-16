@@ -13,7 +13,7 @@ import {
 } from "../../kit/config.ts";
 import { sanitizeReviewerForClient, sanitizeUserForClient, timingSafeHexEqual } from "../../kit/crypto.ts";
 import { findFirst, findWhereChunked, getManyByIds } from "../../kit/db.ts";
-import { buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers } from "../../kit/doudian.ts";
+import { buildDoudianAddressDeletionTodos, buildDoudianAddressTodosDetailed, countOccupiedDoudianShopSlots, countOccupiedSlotsFromWeavers } from "../../kit/doudian.ts";
 import { externalOrderIndexId, recruitFunnelId, styleEnrollmentId } from "../../kit/ids.ts";
 import { hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
 import {
@@ -666,7 +666,7 @@ export const routes = {
   }),
   "admin.syncWeaverDoudianAddress": auditedAdmin("syncWeaverDoudianAddress", async ({ ctx, now }, p) => {
     const state = requireEnum(p.state, "state", ["pending_sync", "synced", "dirty_addr_changed", "cold_evicted", "retired"] as const) as DoudianAddrSyncState;
-    const doc = await catalog.syncWeaverDoudianAddressService(ctx.db, { userId: reqStr(p, "userId"), state, doudianShopId: optStr(p, "doudianShopId", 32), fallbackCarrierTag: optStr(p, "fallbackCarrierTag", 16), now });
+    const doc = await catalog.syncWeaverDoudianAddressService(ctx.db, { userId: reqStr(p, "userId"), state, doudianShopId: optStr(p, "doudianShopId", 32), fallbackCarrierTag: optStr(p, "fallbackCarrierTag", 16), markAddressDeleted: optionalBoolean(p.markAddressDeleted, "markAddressDeleted"), now });
     return { data: sanitizeUserForClient(doc), targetId: doc._id, summary: `抖店地址态更新 ${doc.weaverNo ?? doc._id} (${doc.doudianAddressAlias ?? ""}) -> ${state}` };
   }),
   "admin.listDoudianDispatchQueue": adminRead(async ({ ctx, now }, p) => {
@@ -676,8 +676,18 @@ export const routes = {
   }),
   "admin.getCopilotStateSnapshot": adminRead(async ({ ctx, now }, p) => {
     const shopId = optStr(p, "doudianShopId", 32);
-    const [snap, liveWeavers, doudianCfg] = await Promise.all([douyin.getDoudianCopilotStateSnapshot(ctx.db, { shopId, nowUtcMs: now }), ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }), getTypedConfig(ctx.db, "doudian")]);
-    return { ...snap, addressTodos: await buildDoudianAddressTodosDetailed(ctx.db, liveWeavers, shopId), doudianSettings: resolveDoudianSettings(doudianCfg) };
+    const [snap, liveWeavers, evictedWeavers, doudianCfg] = await Promise.all([
+      douyin.getDoudianCopilotStateSnapshot(ctx.db, { shopId, nowUtcMs: now }),
+      ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved" }),
+      ctx.db.findWhere<UserDoc>(COLLECTIONS.USERS, { doudianAddrSyncState: { $in: ["cold_evicted", "retired"] } }),
+      getTypedConfig(ctx.db, "doudian"),
+    ]);
+    return {
+      ...snap,
+      addressTodos: await buildDoudianAddressTodosDetailed(ctx.db, liveWeavers, shopId),
+      addressDeletionTodos: buildDoudianAddressDeletionTodos(evictedWeavers, shopId),
+      doudianSettings: resolveDoudianSettings(doudianCfg),
+    };
   }),
   "admin.recordAutoReship": auditedAdmin("recordAutoReship", async ({ ctx, now }, p) => {
     const res = await douyin.recordAutoReshipOutcome(ctx.db, { packageId: reqStr(p, "packageId", 80), failedCarrierCode: optStr(p, "failedCarrierCode", 32), newTrackingNo: reqStr(p, "newTrackingNo", 64), newCarrierCode: optStr(p, "newCarrierCode", 32), courierName: optStr(p, "courierName", 40), courierPhone: optStr(p, "courierPhone", 32), stationPhone: optStr(p, "stationPhone", 32), nowUtcMs: now });

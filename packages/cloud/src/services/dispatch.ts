@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin,
-  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type OrderPackageDoc,
+  isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
 import { assertNotSelfOrder } from "../kit/auth.ts";
@@ -12,11 +12,12 @@ import { isWithinDispatchWindowCst } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { resumeExpiredTimedPauses } from "../kit/doudian.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE, isWeaverReadyForPackage } from "../kit/eligibility.ts";
-import { dispatchOfferId, weaverStockId } from "../kit/ids.ts";
+import { dispatchOfferId, newNotificationId, weaverStockId } from "../kit/ids.ts";
 import { addToMapSet, hasActiveAftersaleFreeze, pushToMapList } from "../kit/orderLifecycle.ts";
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { commitPaidStockReservationStrict, consumeReadyStockForAcceptedOffer, releaseReservationsByDocIdsTx, releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import type { NotificationPort } from "../ports/index.ts";
 
 const BATCH_CONCURRENCY = 16;
 const DEFAULT_MAX_WAITING_PER_TICK = 300;
@@ -149,11 +150,50 @@ async function revertOfferedPackageToWaiting(
   }
   return pTr.doc;
 }
+async function notifyWeaverEvent(
+  db: DbAdapter,
+  notifyPort: NotificationPort | undefined,
+  opts: {
+    weaver: UserDoc | null | undefined; scene: string; packageId: string;
+    subscribeTemplateId?: string; page: string; subscribeData: Record<string, { value: string }>;
+    smsTemplateCode: string; smsParams: Record<string, string>; nowUtcMs: number;
+  },
+): Promise<{ delivered: boolean; error?: string }> {
+  if (!notifyPort || !opts.weaver) return { delivered: false };
+  let delivered = false;
+  let channel: "subscribe" | "sms" = "subscribe";
+  let lastError: string | undefined;
+  const tplId = opts.subscribeTemplateId?.trim() || "";
+  if (opts.weaver.weaverOpenid && tplId && !tplId.includes("PLACEHOLDER")) {
+    try {
+      delivered = Boolean((await notifyPort.sendMiniProgramSubscribe({ app: "mp-weaver", openid: opts.weaver.weaverOpenid, templateId: tplId, page: opts.page, data: opts.subscribeData })).delivered);
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  if (!delivered && opts.weaver.phone) {
+    channel = "sms";
+    try {
+      const smsRes = await notifyPort.sendUrgentSms({ phone: opts.weaver.phone, templateCode: opts.smsTemplateCode, params: opts.smsParams });
+      delivered = smsRes.delivered !== false;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  if (delivered) {
+    await db.insert<NotificationDoc>(COLLECTIONS.NOTIFICATIONS, {
+      _id: newNotificationId(), userId: opts.weaver._id, channel, scene: opts.scene, status: "sent",
+      payload: { packageId: opts.packageId }, createdAt: opts.nowUtcMs, updatedAt: opts.nowUtcMs,
+    });
+  }
+  return { delivered, ...(lastError ? { error: lastError } : {}) };
+}
 export async function dispatchPoolTick(
   db: DbAdapter,
   params: {
     nowUtcMs?: number; mpHorizonDays?: number; liveHorizonDays?: number; dispatchWindow?: { start: string; end: string };
     maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number;
+    notifyPort?: NotificationPort;
   } = {},
 ): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean }> {
   const now = params.nowUtcMs ?? Date.now();
@@ -172,6 +212,7 @@ async function dispatchPoolTickLocked(
   params: {
     nowUtcMs?: number; mpHorizonDays?: number; liveHorizonDays?: number; dispatchWindow?: { start: string; end: string };
     maxSimultaneousOffersPerWeaver?: number; maxDispatchAttempts?: number; maxWaitingPerTick?: number;
+    notifyPort?: NotificationPort;
   },
   now: number,
 ): Promise<{ promotedConfirming: number; dispatchedCount: number; movedToManualHold: number; outsideDispatchWindow?: boolean }> {
@@ -361,34 +402,34 @@ async function dispatchPoolTickLocked(
       }
     }
     if (!chosen) {
-      if (rejectedOrExpired.size > 0 && remainingEligible.length === 0) {
-        holdPlans.push({ pkg, reason: `合格织女候选池已耗尽（${eligibleForPkg.length} 位合格织女均已拒单或超时）` });
-        continue;
-      }
       const hasEligibleReadyStock = remainingEligible.some(({ holdsReadyStock }) => holdsReadyStock)
         || Boolean(pkg.isReadyStockReuse && pkg.reservedStockDocId && relevantStocks.some((s) =>
           s._id === pkg.reservedStockDocId && !rejectedOrExpired.has(s.weaverId) && sumReservedForPkg(s, pkgOrderSet, pkg._id) > 0,
         ));
+      const theoreticalPool = allApprovedWeavers.filter((w) => {
+        if (rejectedOrExpired.has(w._id)) return false;
+        if (!isCapacityEligibleWeaver(w, now, pkg.buyerUserId)) return false;
+        if ((w.creditScore ?? 100) < DEFAULT_DISPATCH_MIN_CREDIT_SCORE) return false;
+        if (!isMp) {
+          if (w.pool !== "live" || (w.shippingMode ?? "auto_pickup") !== "auto_pickup") return false;
+          if (w.doudianAddrSyncState !== "synced" && w.doudianAddrSyncState !== "dirty_addr_changed") return false;
+          if (normalizeDoudianShopId(w.doudianShopId) !== normalizeDoudianShopId(pkg.doudianShopId)) return false;
+        }
+        if (requiredEnrollmentSkus.length > 0) {
+          const c = certifiedByWeaver.get(w._id);
+          if (!c || requiredEnrollmentSkus.some((sku) => !c.has(sku))) return false;
+        }
+        return true;
+      });
+      if (rejectedOrExpired.size > 0 && remainingEligible.length === 0 && theoreticalPool.length === 0 && !hasEligibleReadyStock) {
+        holdPlans.push({ pkg, reason: `合格织女候选池已耗尽（${eligibleForPkg.length} 位合格织女均已拒单或超时）` });
+        continue;
+      }
       if (!hasEligibleReadyStock) {
         if (pkg.totalMin <= 0) {
           holdPlans.push({ pkg, reason: `包裹标准工时非法 (${pkg.totalMin})` });
           continue;
         }
-        const theoreticalPool = allApprovedWeavers.filter((w) => {
-          if (rejectedOrExpired.has(w._id)) return false;
-          if (!isCapacityEligibleWeaver(w, now, pkg.buyerUserId)) return false;
-          if ((w.creditScore ?? 100) < DEFAULT_DISPATCH_MIN_CREDIT_SCORE) return false;
-          if (!isMp) {
-            if (w.pool !== "live" || (w.shippingMode ?? "auto_pickup") !== "auto_pickup") return false;
-            if (w.doudianAddrSyncState !== "synced" && w.doudianAddrSyncState !== "dirty_addr_changed") return false;
-            if (normalizeDoudianShopId(w.doudianShopId) !== normalizeDoudianShopId(pkg.doudianShopId)) return false;
-          }
-          if (requiredEnrollmentSkus.length > 0) {
-            const c = certifiedByWeaver.get(w._id);
-            if (!c || requiredEnrollmentSkus.some((sku) => !c.has(sku))) return false;
-          }
-          return true;
-        });
         if (remainingEligible.length > 0 || theoreticalPool.length > 0) {
           const maxNoRestBudget = Math.max(
             0,
@@ -464,6 +505,18 @@ async function dispatchPoolTickLocked(
       } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
       if (!moved) continue;
       dispatchedCount++;
+      if (params.notifyPort) {
+        const skuTitle = pkg.itemsSnapshot[0]?.skuName || pkg.itemsSnapshot[0]?.skuCode || "手工挂件";
+        await notifyWeaverEvent(db, params.notifyPort, {
+          weaver: chosen.weaver, scene: "dispatch_offer_assigned", packageId: pkg._id,
+          subscribeTemplateId: process.env.WXTZ_WEAVER_OFFER_TPL_ID,
+          page: "pages/workbench/index",
+          subscribeData: { thing1: { value: skuTitle.slice(0, 20) }, thing2: { value: "请在1小时内确认接单" } },
+          smsTemplateCode: "SMS_WEAVER_DISPATCH_OFFER",
+          smsParams: { packageId: pkg._id, skuName: skuTitle.slice(0, 20) },
+          nowUtcMs: now,
+        });
+      }
       if (singleItem && paidReservedStocksBySku.get(singleItem.skuCode)?.some((s) => s.weaverId !== chosen.weaver._id && s.reservations.some((r) => r.paid && (pkgOrderSet.has(r.orderId) || r.packageId === pkg._id)))) {
         await releaseStockReservationForOrderOrPackage(db, { orderIds: pkg.orderIds, packageId: pkg._id, ...(chosen.stockDocId ? { excludeStockDocIds: [chosen.stockDocId] } : {}), nowUtcMs: now });
       }
@@ -607,7 +660,7 @@ export async function releaseMakingOrderVoluntarily(
   return { penaltyApplied: penalty };
 }
 export async function sweepOffersAndStalledPackages(
-  db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { stallPingHours?: number; stallReclaimHours?: number },
+  db: DbAdapter, nowUtcMs: number = Date.now(), opts?: { stallPingHours?: number; stallReclaimHours?: number; notifyPort?: NotificationPort },
 ): Promise<{ timedOutOffers: number; promptedStalls: number; reclaimedStalls: number; awaitingSealAlerts: number }> {
   const stallPingHours = typeof opts?.stallPingHours === "number" && Number.isSafeInteger(opts.stallPingHours) && opts.stallPingHours >= 1 ? opts.stallPingHours : 24;
   const stallReclaimHours = typeof opts?.stallReclaimHours === "number" && Number.isSafeInteger(opts.stallReclaimHours) && opts.stallReclaimHours >= 1 ? opts.stallReclaimHours : 6;
@@ -656,14 +709,20 @@ export async function sweepOffersAndStalledPackages(
           const skipPenalty = frozen || addrBlockedDouyin;
           if (!(await revertOfferedPackageToWaiting(tx, off, curPkg!, skipPenalty ? "cancelled" : "timeout", nowUtcMs))) return false;
           if (!skipPenalty) {
+            let hitTimeoutStreak = false;
             await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, off.weaverId, () => true, (u) => {
               const nextTo = u.consecutiveTimeouts + 1;
-              if (nextTo >= 3) {
-                const suspendUntil = nowUtcMs + 7 * DAY_MS;
-                return { ...u, consecutiveTimeouts: 0, pauseUntil: Math.max(u.pauseUntil ?? 0, suspendUntil), penaltyPauseUntil: Math.max(u.penaltyPauseUntil ?? 0, suspendUntil), updatedAt: nowUtcMs };
-              }
+              if (nextTo >= 3) hitTimeoutStreak = true;
               return { ...u, consecutiveTimeouts: nextTo, updatedAt: nowUtcMs };
             });
+            if (hitTimeoutStreak) {
+              await emitAdminSystemAlert(tx, {
+                alertId: `alert_weaver_timeout_streak_${off.weaverId}_${nowUtcMs}`,
+                scene: "weaver_consecutive_timeouts",
+                payload: { weaverId: off.weaverId, packageId: off.packageId },
+                nowUtcMs,
+              });
+            }
           }
           return true;
         });
@@ -671,11 +730,28 @@ export async function sweepOffersAndStalledPackages(
       } catch (err: unknown) { if (!isCasAbort(err)) throw err; }
     }
   }
+  const stallWeaverMap = opts?.notifyPort && stallCandidates.length > 0
+    ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, stallCandidates.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))
+    : new Map<string, UserDoc>();
   await runBounded(stallCandidates, BATCH_CONCURRENCY, async (pkg) => {
     if (hasActiveAftersaleFreeze(pkg) && !pkg.earlyRefundPendingAt) return;
     const lastActive = pkg.earlyRefundPendingAt ?? pkg.lastProgressAt ?? pkg.acceptedAt ?? pkg.updatedAt;
     if (!pkg.stallPromptedAt && nowUtcMs - lastActive >= stallPingHours * HOUR_MS) {
-      if ((await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && !cur.stallPromptedAt && cur.version === pkg.version && (!hasActiveAftersaleFreeze(cur) || Boolean(cur.earlyRefundPendingAt)), (cur) => ({ ...cur, stallPromptedAt: nowUtcMs, version: cur.version + 1, updatedAt: nowUtcMs }))).updated) promptedStalls++;
+      if ((await db.atomicUpdate<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id, (cur) => cur.status === "making" && !cur.stallPromptedAt && cur.version === pkg.version && (!hasActiveAftersaleFreeze(cur) || Boolean(cur.earlyRefundPendingAt)), (cur) => ({ ...cur, stallPromptedAt: nowUtcMs, version: cur.version + 1, updatedAt: nowUtcMs }))).updated) {
+        promptedStalls++;
+        if (opts?.notifyPort && pkg.assignedWeaverId) {
+          const skuTitle = pkg.itemsSnapshot[0]?.skuName || pkg.itemsSnapshot[0]?.skuCode || "手工挂件";
+          await notifyWeaverEvent(db, opts.notifyPort, {
+            weaver: stallWeaverMap.get(pkg.assignedWeaverId), scene: "making_stall_prompt", packageId: pkg._id,
+            subscribeTemplateId: process.env.WXTZ_WEAVER_OFFER_TPL_ID,
+            page: "pages/work/index",
+            subscribeData: { thing1: { value: skuTitle.slice(0, 20) }, thing2: { value: "请点开图解确认制作进度" } },
+            smsTemplateCode: "SMS_WEAVER_STALL_PROMPT",
+            smsParams: { packageId: pkg._id, skuName: skuTitle.slice(0, 20) },
+            nowUtcMs,
+          });
+        }
+      }
     } else if (pkg.stallPromptedAt && nowUtcMs >= addAwakeHoursCst(pkg.stallPromptedAt, stallReclaimHours)) {
       const weaverId = pkg.assignedWeaverId;
       const effectiveAttempt = Math.max(1, pkg.attemptCount);

@@ -584,7 +584,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         user_name: action.alias ?? "", mobile: action.contactPhone ?? "", province: action.province ?? "",
         city: action.city ?? "", district: action.district ?? "", detail: action.detail ?? "",
       });
-      return { driver: "doudian_openapi", readyForSmsInput: false, normalAddressCount: total + 1 };
+      return { driver: "doudian_openapi", readyForSmsInput: false, syncedDirectly: true, normalAddressCount: total + 1 };
     }
     const { addresses } = await this.fetchAllOpenApiAddresses();
     const rawNo = action.weaverNo.trim();

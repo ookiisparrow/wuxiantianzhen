@@ -1489,9 +1489,9 @@ const CLICK_BY_ATTR = {
         contactPhone: a.contactPhone || "", province: a.province || "", city: a.city || "", district: a.district || "", detail: a.detail || "", smartFillLine: w.smartFillLine || "",
         ...(w?.doudianAddrSyncState === "dirty_addr_changed" ? { allowDirtyAddressReplace: true } : {}),
       }, { timeoutMs: 60_000 });
-      if (!res?.readyForSmsInput) throw new Error(res?.blockReason || "抖店新址弹窗预填未就绪，请先核查地址库或老地址");
-      addLog(`已在抖店预填新织女地址：${w.doudianAddressAlias || w.weaverNo}`);
-      showToast(res?.detail || "已在抖店填好地址，请切到浏览器收短信验证码保存后回这里点确认", 6000);
+      if (!res?.readyForSmsInput && !res?.syncedDirectly) throw new Error(res?.blockReason || "抖店新址弹窗预填未就绪，请先核查地址库或老地址");
+      if (res?.syncedDirectly) { await callAdmin("admin.syncWeaverDoudianAddress", { userId: uid, state: "synced" }); addLog(`已通过接口直建并同步织女地址：${w.doudianAddressAlias || w.weaverNo}`); showToast("已直接同步到抖店地址库并标记就绪", 5000); await refreshOverview(); return; }
+      addLog(`已在抖店预填新织女地址：${w.doudianAddressAlias || w.weaverNo}`); showToast(res?.detail || "已在抖店填好地址，请切到浏览器收短信验证码保存后回这里点确认", 6000);
     }, "抖店自动填址");
   },
   "data-mode": async (m) => {

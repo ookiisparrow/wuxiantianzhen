@@ -385,6 +385,25 @@ test("[P1-10] data-inbox-autofill-addr blocks on readyForSmsInput: false instead
     assert.match(dom.toastText.textContent, /已在抖店填好地址/);
     assert.ok(STATE.logs.some((l: any) => l.txt.includes("已在抖店预填新织女地址")));
   });
+
+  // M2-02: syncedDirectly: true (OpenAPI) auto-marks synced without requiring readyForSmsInput: true
+  const syncedActions: Array<{ action: string; payload: any }> = [];
+  await withEnv((async (u: any, init?: RequestInit) => {
+    if (String(u).includes("/api/workstation/address-sync")) {
+      return jsonResp({ ok: true, data: { readyForSmsInput: false, syncedDirectly: true, driver: "doudian_openapi" } });
+    }
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    if (body.action) syncedActions.push({ action: body.action, payload: body.payload });
+    return jsonResp({ ok: true, data: {} });
+  }) as typeof fetch, async (dom) => {
+    STATE.tasks = [{
+      id: "addr:usr_w_oa1", kind: "address_sync",
+      raw: { userId: "usr_w_oa1", weaverNo: "ZJ26112", doudianAddressAlias: "D1-ZJ26112", address: { contactPhone: "13800001112", province: "浙江省", city: "杭州市", district: "余杭区", detail: "良渚2号" } },
+    }];
+    await clickButton({ attrs: { "data-inbox-autofill-addr": "usr_w_oa1" } });
+    assert.ok(syncedActions.some((a) => a.action === "admin.syncWeaverDoudianAddress" && a.payload?.userId === "usr_w_oa1" && a.payload?.state === "synced"));
+    assert.match(dom.toastText.textContent, /已直接同步到抖店地址库/);
+  });
 });
 
 test("[P1-10] cooling modal renders 立即放行派单 and calls admin.releaseCoolingPackage", async () => {

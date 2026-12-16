@@ -9,6 +9,9 @@
       <text class="t-sm flex-1-w">「{{earlyRefundPkg.title}}」买家刚退单，请选处理方式</text><text class="t-sm fw-600 shrink-0">去选择 ›</text>
     </view>
     <view class="strip-bar strip-warn mb-16" wx:if="{{headWork && headWork.aftersaleNoticeText}}"><text class="t-sm flex-1-w">{{headWork.aftersaleNoticeText}}</text></view>
+    <view class="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.isStallPrompted}}" bindtap="onOpenPattern">
+      <text class="t-sm flex-1-w">这单有一阵子没更新啦，点一下确认还在做，免得被自动转走</text><text class="t-sm fw-600 shrink-0">继续看图解 ›</text>
+    </view>
     <view class="strip-bar strip-warn mb-16" wx:elif="{{headWork && headWork.status === 'making' && headWork.hasRejectionHint}}">
       <text class="t-sm flex-1-w">照片需重拍：{{headWork.rejectTagsText ? headWork.rejectTagsText + ' · ' : ''}}{{headWork.rejectReasonText || '请调整后重拍上传'}}</text>
     </view>

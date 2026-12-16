@@ -129,6 +129,16 @@ function formatTodoBase(w: UserDoc, fallbackName?: string): DoudianAddressTodoIt
 }
 export const buildDoudianAddressTodos = (liveWeavers: readonly UserDoc[], shopId?: string): DoudianAddressTodoItem[] =>
   pendingSyncWeavers(liveWeavers, shopId).map((w) => formatTodoBase(w));
+export const buildDoudianAddressDeletionTodos = (weavers: readonly UserDoc[], shopId?: string): DoudianAddressTodoItem[] => {
+  const normalizedShop = shopId ? normalizeDoudianShopId(shopId) : undefined;
+  return weavers
+    .filter((w) =>
+      (w.doudianAddrSyncState === "cold_evicted" || w.doudianAddrSyncState === "retired")
+      && !w.doudianAddressDeletedAt
+      && (!normalizedShop || normalizeDoudianShopId(w.doudianShopId) === normalizedShop),
+    )
+    .map((w) => formatTodoBase(w));
+};
 export async function buildDoudianAddressTodosDetailed(db: DbAdapter, liveWeavers: readonly UserDoc[], shopId?: string): Promise<DoudianAddressTodoDetailed[]> {
   const todoWeavers = pendingSyncWeavers(liveWeavers, shopId);
   if (todoWeavers.length === 0) return [];

@@ -1668,6 +1668,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         excludedCarriers?: string[];
         blockedCarriers?: string[];
         preferJdUrgentRelay?: boolean;
+        cancelOnly?: boolean;
         reason?: string;
       }>;
     }>("admin.getCopilotStateSnapshot", cfg.doudianShopId ? { doudianShopId: cfg.doudianShopId } : {});
@@ -1871,6 +1872,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           outcome: "cancel_failed", reason: cRes.detail,
           writeOutcome: cancelOut.status === "unknown" ? cancelOut : failedOutcome(cRes.detail || "取消原运单失败"),
         });
+        continue;
+      }
+
+      if (task.cancelOnly) {
+        try {
+          await this.opts.cloud!.invoke("admin.resetCancelledDouyinPickup", { packageId: task.packageId, trackingNo: oldTrackingNo, reason: task.reason || "织女抖店地址变更自动撤旧单释放替换锁" });
+          reshipped++;
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "reshipped", reason: task.reason || "已自动取消旧址待揽收运单并释放地址替换锁", writeOutcome: okOutcome({ outcome: "reshipped" }) });
+        } catch (err) {
+          if (classifyWorkstationFault(err).code === "CLOUD_AUTH_EXPIRED") throw err;
+          failed++;
+          const reason = `已取消旧址运单 ${oldTrackingNo} 但云端重置失败：${errMsg(err)}`;
+          details.push({ packageId: task.packageId, weaverNo, oldTrackingNo, outcome: "rebook_failed", reason, writeOutcome: unknownOutcome(reason) });
+        }
         continue;
       }
 

@@ -106,17 +106,15 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
   for (const s of pickupScheduledShips) if (s.packageId) shipByPkgId.set(s.packageId, s);
   const activePkgIdSet = new Set(activePkgs.map((p) => p._id));
   const scheduledOtherPkgIds = [...new Set(pickupScheduledShips.map((s) => s.packageId).filter((id): id is string => Boolean(id) && !activePkgIdSet.has(id)))];
-  const weaverIds = [...new Set(scopedActive.map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
-  const [scheduledOtherPkgMap, weaverMap] = await Promise.all([
-    scheduledOtherPkgIds.length > 0 ? getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds) : Promise.resolve(new Map<string, OrderPackageDoc>()),
-    weaverIds.length > 0 ? getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : Promise.resolve(new Map<string, UserDoc>()),
-  ]);
+  const scheduledOtherPkgMap = scheduledOtherPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, scheduledOtherPkgIds) : new Map<string, OrderPackageDoc>();
   const scopedCancelled = [...scheduledOtherPkgMap.values()].filter(
     (p) => p.channel === "douyin_online" && (p.status === "cancelled_full" || p.status === "cancelled_made") && matchShop(p),
   );
   const scopedManualHoldScheduled = [...scheduledOtherPkgMap.values()].filter(
     (p) => p.channel === "douyin_online" && p.status === "manual_hold" && matchShop(p),
   );
+  const weaverIds = [...new Set([...scopedActive, ...scopedManualHoldScheduled].map((p) => p.assignedWeaverId).filter((v): v is string => Boolean(v)))];
+  const weaverMap = weaverIds.length > 0 ? await getManyByIds<UserDoc>(db, COLLECTIONS.USERS, weaverIds) : new Map<string, UserDoc>();
   const knownActiveExternalOrderIds: string[] = [], pickupTrackingOrderIds: string[] = [];
   const autoReshipTasks: AutoReshipTaskItem[] = [], urgentCancelShipments: UrgentCancelShipmentTaskItem[] = [], flagSyncTasks: FlagSyncTaskItem[] = [];
   const autoReshipDirtyAlerts: Array<{ pkgId: string; weaverId: string; syncState: string }> = [];
@@ -128,44 +126,39 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
       pickupTrackingOrderIds.push(...pkg.externalOrderIds);
       if (pkg.aftersaleState === "cancel_pickup_pending" || Boolean(pkg.earlyRefundPendingAt)) {
         urgentCancelShipments.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, trackingNo: s.trackingNo, reason: pkg.aftersaleState === "cancel_pickup_pending" ? (pkg.aftersaleNote || "买家已确认退单，需取消未揽收寄件退预扣") : "买家退单需取消未揽收寄件退预扣" });
-      } else if (!(pkg.aftersaleState && pkg.aftersaleState !== "resolved") && (s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT && pkg.assignedWeaverId) {
-        const scheduledAt = s.pickupScheduledAt ?? s.updatedAt;
-        const elapsedWait = Math.max(0, now - scheduledAt);
-        const minNearDeadlineWait = s.carrierCode === "jd" ? AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS : AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS;
-        const overdue = elapsedPickupHoursCst(scheduledAt, now) >= AUTO_RESHIP_OVERDUE_PICKUP_HOURS;
-        const nearDeadline = typeof pkg.promisedShipDeadlineAt === "number" && pkg.promisedShipDeadlineAt - now <= 6 * HOUR_MS && elapsedWait >= minNearDeadlineWait;
-        if (s.reshipRequestedAt || overdue || nearDeadline) {
-          const w = weaverMap.get(pkg.assignedWeaverId);
-          if (w?.doudianAddrSyncState !== "synced") {
-            autoReshipDirtyAlerts.push({ pkgId: pkg._id, weaverId: pkg.assignedWeaverId, syncState: w?.doudianAddrSyncState ?? "pending_sync" });
-          } else {
-            autoReshipTasks.push({
-              packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, weaverId: pkg.assignedWeaverId, weaverNo: w?.weaverNo ?? pkg.assignedWeaverId,
-              doudianAddressAlias: w?.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId, trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
-              excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w?.blockedCarriers ?? [],
-              preferJdUrgentRelay: Boolean(nearDeadline), reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : "超过 6 小时未揽收自动换快递"),
-            });
+      } else if (!(pkg.aftersaleState && pkg.aftersaleState !== "resolved") && pkg.assignedWeaverId) {
+        const w = weaverMap.get(pkg.assignedWeaverId);
+        if (w?.doudianAddrSyncState === "dirty_addr_changed") {
+          autoReshipDirtyAlerts.push({ pkgId: pkg._id, weaverId: pkg.assignedWeaverId, syncState: w.doudianAddrSyncState });
+          autoReshipTasks.push({
+            packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, weaverId: pkg.assignedWeaverId, weaverNo: w.weaverNo ?? pkg.assignedWeaverId,
+            doudianAddressAlias: w.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId, trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
+            excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w.blockedCarriers ?? [],
+            preferJdUrgentRelay: false, cancelOnly: true, reason: s.reshipReason || "织女抖店地址已变更，先自动取消旧址待揽收运单以释放地址替换锁",
+          });
+        } else if ((s.autoReshipCount ?? 0) < AUTO_RESHIP_MAX_COUNT) {
+          const scheduledAt = s.pickupScheduledAt ?? s.updatedAt;
+          const elapsedWait = Math.max(0, now - scheduledAt);
+          const minNearDeadlineWait = s.carrierCode === "jd" ? AUTO_RESHIP_JD_NEAR_DEADLINE_MIN_WAIT_MS : AUTO_RESHIP_NEAR_DEADLINE_MIN_WAIT_MS;
+          const overdue = elapsedPickupHoursCst(scheduledAt, now) >= AUTO_RESHIP_OVERDUE_PICKUP_HOURS;
+          const nearDeadline = typeof pkg.promisedShipDeadlineAt === "number" && pkg.promisedShipDeadlineAt - now <= 6 * HOUR_MS && elapsedWait >= minNearDeadlineWait;
+          if (s.reshipRequestedAt || overdue || nearDeadline) {
+            if (w?.doudianAddrSyncState !== "synced") {
+              autoReshipDirtyAlerts.push({ pkgId: pkg._id, weaverId: pkg.assignedWeaverId, syncState: w?.doudianAddrSyncState ?? "pending_sync" });
+            } else {
+              autoReshipTasks.push({
+                packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, weaverId: pkg.assignedWeaverId, weaverNo: w?.weaverNo ?? pkg.assignedWeaverId,
+                doudianAddressAlias: w?.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId, trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
+                excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w?.blockedCarriers ?? [],
+                preferJdUrgentRelay: Boolean(nearDeadline), reason: s.reshipReason || (nearDeadline ? "临近揽收超时红线自动换快递" : "超过 6 小时未揽收自动换快递"),
+              });
+            }
           }
         }
       }
     }
     const desiredFlag = computeDesiredDoudianFlagColor(pkg);
     if (desiredFlag !== (pkg.syncedDoudianFlagColor ?? "none") && pkg.externalOrderIds.length > 0 && !isScheduled) flagSyncTasks.push({ packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, flagColor: desiredFlag });
-  }
-  if (autoReshipDirtyAlerts.length > 0) {
-    await runBounded(autoReshipDirtyAlerts, 8, async (al) => {
-      await ensureCriticalAlertTicket(db, {
-        _id: `tkt_reship_addr_dirty_${al.pkgId}`, userId: al.weaverId, role: "weaver", type: "order_issue", relatedId: al.pkgId, nowUtcMs: now,
-        content: `包裹 ${al.pkgId} 触发自动换快递，但承接织女（${al.weaverId}）的抖店退换货地址同步状态为 ${al.syncState}（非 synced），已拦截自动换发防寄回旧址，请先完成抖店地址同步后再换发`,
-      });
-    });
-  }
-  if (autoReshipTasks.length > 0) {
-    const reshipExtKeys = [...new Set(autoReshipTasks.flatMap((t) => t.externalOrderIds).map((id) => externalOrderIndexId("douyin_online", id)))];
-    const reshipIdxMap = reshipExtKeys.length > 0 ? await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, reshipExtKeys) : new Map<string, ExternalOrderIndexDoc>();
-    for (const task of autoReshipTasks) {
-      task.parentExternalOrderIds = task.externalOrderIds.map((extId) => safeTrimStr(reshipIdxMap.get(externalOrderIndexId("douyin_online", extId))?.parentExternalOrderId) || extId);
-    }
   }
   for (const pkg of scopedCancelled) {
     const s = shipMap.get(shipmentId(pkg._id)) ?? shipByPkgId.get(pkg._id);
@@ -184,7 +177,33 @@ export async function getDoudianCopilotStateSnapshot(db: DbAdapter, params: { sh
             ? (pkg.aftersaleNote || "人工挂起包裹存在已确认退单，需取消未揽收寄件退预扣")
             : "人工挂起包裹存在买家退单，需取消未揽收寄件退预扣",
         });
+      } else if (!(pkg.aftersaleState && pkg.aftersaleState !== "resolved") && pkg.assignedWeaverId) {
+        const w = weaverMap.get(pkg.assignedWeaverId);
+        if (w?.doudianAddrSyncState === "dirty_addr_changed") {
+          autoReshipDirtyAlerts.push({ pkgId: pkg._id, weaverId: pkg.assignedWeaverId, syncState: w.doudianAddrSyncState });
+          autoReshipTasks.push({
+            packageId: pkg._id, externalOrderIds: pkg.externalOrderIds, weaverId: pkg.assignedWeaverId, weaverNo: w.weaverNo ?? pkg.assignedWeaverId,
+            doudianAddressAlias: w.doudianAddressAlias ?? s.doudianAddressAlias ?? pkg.assignedWeaverId, trackingNo: s.trackingNo, failedCarrierCode: s.carrierCode,
+            excludedCarriers: [...new Set([...(s.excludedCarriers ?? []), ...(s.carrierCode ? [s.carrierCode] : [])])], blockedCarriers: w.blockedCarriers ?? [],
+            preferJdUrgentRelay: false, cancelOnly: true, reason: "人工挂起包裹所属织女抖店地址已变更，先自动取消旧址待揽收运单释放替换锁",
+          });
+        }
       }
+    }
+  }
+  if (autoReshipDirtyAlerts.length > 0) {
+    await runBounded(autoReshipDirtyAlerts, 8, async (al) => {
+      await ensureCriticalAlertTicket(db, {
+        _id: `tkt_reship_addr_dirty_${al.pkgId}`, userId: al.weaverId, role: "weaver", type: "order_issue", relatedId: al.pkgId, nowUtcMs: now,
+        content: `包裹 ${al.pkgId} 触发自动换快递，但承接织女（${al.weaverId}）的抖店退换货地址同步状态为 ${al.syncState}（非 synced），已拦截自动换发防寄回旧址，请先完成抖店地址同步后再换发`,
+      });
+    });
+  }
+  if (autoReshipTasks.length > 0) {
+    const reshipExtKeys = [...new Set(autoReshipTasks.flatMap((t) => t.externalOrderIds).map((id) => externalOrderIndexId("douyin_online", id)))];
+    const reshipIdxMap = reshipExtKeys.length > 0 ? await getManyByIds<ExternalOrderIndexDoc>(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, reshipExtKeys) : new Map<string, ExternalOrderIndexDoc>();
+    for (const task of autoReshipTasks) {
+      task.parentExternalOrderIds = task.externalOrderIds.map((extId) => safeTrimStr(reshipIdxMap.get(externalOrderIndexId("douyin_online", extId))?.parentExternalOrderId) || extId);
     }
   }
   const readyDispatchGroups = allReadyGroups.map((g) => {

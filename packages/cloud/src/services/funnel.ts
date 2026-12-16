@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
+  ACTIVE_PRE_SHIP, COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
   type BagStickerDoc, type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
@@ -304,7 +304,30 @@ export async function signContractAndApproveWeaver(
   const resolvedShippingMode: ShippingMode = isReapplying ? (cur.sampleShippingMode ?? "auto_pickup") : (existingUser.shippingMode ?? cur.sampleShippingMode ?? "auto_pickup");
   let resolvedPool = isReapplying ? undefined : existingUser.pool, resolvedShopId = isReapplying ? undefined : existingUser.doudianShopId, resolvedSyncState = isReapplying ? undefined : existingUser.doudianAddrSyncState;
   if (!resolvedPool) {
-    const canJoinD1 = Boolean(primaryAddr) && resolvedShippingMode === "auto_pickup" && (await countOccupiedDoudianShopSlots(db, "D1", params.userId)) < MAX_D1_AUTO_SLOTS;
+    let canJoinD1 = false;
+    if (primaryAddr && resolvedShippingMode === "auto_pickup") {
+      const occupied = await countOccupiedDoudianShopSlots(db, "D1", params.userId);
+      if (occupied < MAX_D1_AUTO_SLOTS) {
+        canJoinD1 = true;
+      } else {
+        const pausedLive = (await db.findWhere<UserDoc>(COLLECTIONS.USERS, { pool: "live", funnelStage: "approved", acceptingOrders: false }))
+          .filter((u) => u._id !== params.userId && (u.doudianShopId ?? "D1") === "D1" && u.doudianAddrSyncState === "synced")
+          .sort((a, b) => a.updatedAt - b.updatedAt);
+        let evictedId: string | undefined;
+        for (const cand of pausedLive.slice(0, 10)) {
+          const activeDy = await db.findWhere(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: cand._id, channel: "douyin_online", status: { $in: ACTIVE_PRE_SHIP } }, undefined, { limit: 1 });
+          if (activeDy.length > 0) continue;
+          const ev = await db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, cand._id, (u) => u.pool === "live" && !u.acceptingOrders && u.doudianAddrSyncState === "synced", (u) => ({ ...u, pool: "mp", doudianAddrSyncState: "cold_evicted", updatedAt: now }));
+          if (ev.updated) { evictedId = cand._id; break; }
+        }
+        if (evictedId) {
+          canJoinD1 = true;
+          await emitAdminSystemAlert(db, { alertId: `alert_d1_cold_evict_${evictedId}_${now}`, scene: "doudian_slot_cold_evicted", payload: { evictedUserId: evictedId, incomingUserId: params.userId, shopId: "D1" }, nowUtcMs: now });
+        } else {
+          await ensureIdempotentAlertTicket(db, { _id: `tkt_d1_slots_full_${params.userId}`, userId: "admin", role: "weaver", type: "order_issue", relatedId: params.userId, content: `D1 抖店地址槽位已满 ${MAX_D1_AUTO_SLOTS} 且无零在途停接织女可冷淘汰，新签约织女 ${params.userId} 已暂入小程序池`, nowUtcMs: now, alertSeverity: "critical" });
+        }
+      }
+    }
     resolvedPool = canJoinD1 ? "live" : "mp"; resolvedShopId = canJoinD1 ? "D1" : undefined; resolvedSyncState = canJoinD1 ? "pending_sync" : undefined;
   }
   const resolvedRealName = existingUser.realName || primaryAddr?.contactName || existingUser.nickname || "织女";

@@ -95,10 +95,10 @@ export interface ParcelsReconcileResult {
   billNegativeNetCount?: number;
 }
 export type WeaverAddressSyncAction =
-  | { kind: "prefill_new"; weaverId: string; weaverNo?: string; alias?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string; smartFillLine?: string }
+  | { kind: "prefill_new"; weaverId: string; weaverNo?: string; alias?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string; smartFillLine?: string; allowDirtyAddressReplace?: boolean }
   | { kind: "verify_delete_3locks"; weaverId?: string; weaverNo: string; inFlightPackageCount?: number | null; allowDirtyAddressReplace?: boolean };
 export interface WeaverAddressSyncResult {
-  driver: ChannelDriverKind; readyForSmsInput?: boolean; safeToDelete?: boolean; blockReason?: string;
+  driver: ChannelDriverKind; readyForSmsInput?: boolean; syncedDirectly?: boolean; safeToDelete?: boolean; deleted?: boolean; blockReason?: string;
   addAddressBlockedToday?: boolean; normalAddressCount?: number;
   locks?: Array<{ lockNo: 1 | 2 | 3; label: string; passed: boolean; detail: string }>;
 }

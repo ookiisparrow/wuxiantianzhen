@@ -41,7 +41,7 @@ export interface DoudianDispatchGroup {
 export interface AutoReshipTaskItem {
   packageId: string; externalOrderIds: string[]; parentExternalOrderIds?: string[]; weaverId: string; weaverNo: string; doudianAddressAlias: string;
   trackingNo: string; failedCarrierCode?: string; excludedCarriers: string[]; blockedCarriers: string[];
-  preferJdUrgentRelay: boolean; reason: string;
+  preferJdUrgentRelay: boolean; cancelOnly?: boolean; reason: string;
 }
 export interface UrgentCancelShipmentTaskItem { packageId: string; externalOrderIds: string[]; trackingNo: string; reason: string }
 export interface FlagSyncTaskItem { packageId: string; externalOrderIds: string[]; flagColor: DoudianInternalFlagColor }

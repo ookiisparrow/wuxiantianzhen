@@ -37,6 +37,7 @@ import type { SalesChannelAdapter } from "./channelRouter.ts";
 import { scanAndIngestCsvHotFolder, type CsvHotFolderScanResult } from "./csvHotFolder.ts";
 import { filterDispatchGroups } from "./domainHelpers.ts";
 import { buildWalStuckExceptionPayloads } from "./drivers/dispatchWalReconciler.ts";
+import { createAddressAutoSyncState, maybeAutoSyncPendingWeaverAddresses } from "./engine/addressAutoSync.ts";
 import {
   buildHotFolderErrorAlert,
   computeExportWindowSec,
@@ -416,6 +417,7 @@ export class WorkstationAutopilotEngine {
     if (!opts.deferAutostart) this.restartScheduleIfNeeded();
   }
 
+  private readonly addressAutoSyncState = createAddressAutoSyncState();
   start(): void {
     if (this.disposed) return;
     this.restartScheduleIfNeeded();
@@ -2439,7 +2441,7 @@ export class WorkstationAutopilotEngine {
 
   async runOrdersAndStockCruise(opts?: { pullOnly?: boolean; forceFull?: boolean }): Promise<{ orders: OrdersPullResult; stock?: StockSyncResult }> {
     if (!this.running && !this.riskProbeInFlight) this.assertNotRiskPaused("sync_orders");
-    const suppressFirstIdle = !opts?.pullOnly;
+    const suppressFirstIdle = !opts?.pullOnly, runStartEndpoint = this.config.cloudEndpointUrl.trim();
     const orders = await this.runExclusive("sync_orders", "正在旁路抓单与实时拦退...", async (token) => {
       const startedAt = this.nowFn();
       const useScheduledCsv = this.config.syncMode === "scheduled_csv" ||
@@ -2577,6 +2579,9 @@ export class WorkstationAutopilotEngine {
       }
       if (!this.riskPaused && !this.isAborting()) {
         await this.runAutoReshipIfEligible(this.config.autopilotMode, token);
+        if (!opts?.pullOnly && this.config.autopilotEnabled && this.cloud && !this.riskPaused && !this.isAborting() && this.config.cloudEndpointUrl.trim() === runStartEndpoint) {
+          await maybeAutoSyncPendingWeaverAddresses({ cloud: this.cloud, now: this.nowFn(), channelDriver: this.config.channelDriver, shopId: this.config.doudianShopId, state: this.addressAutoSyncState, prepare: (a) => this.opts.adapter.prepareWeaverAddressSync(a, { lockToken: token }), onAlert: (title, detail, key) => { this.pushException({ kind: "system_error", severity: "warn", title, detail, sourcePhase: "address_sync" }); this.notifyHumanAlert("address_sync", title, detail, "warn", key); } });
+        }
       }
       this.log("ok", res.captureMetrics?.deltaProbeShortCircuited
         ? `订单售后轻探针命中零增量短路（${res.captureMetrics.durationMs ?? 0}ms），已跳过全量翻页`
@@ -2630,6 +2635,7 @@ export class WorkstationAutopilotEngine {
   }
 
   private async runAutoReshipIfEligible(effectiveMode: WorkstationAutopilotMode = this.config.autopilotMode, lockToken?: BrowserLockToken): Promise<AutoReshipTasksResult | null> {
+    if (effectiveMode === "full_auto" && this.config.channelDriver === "doudian_openapi") { this.pushException({ kind: "system_error", severity: "warn", title: "企业 OpenAPI 通道处于实验态，全自动换发已按 Fail-Closed 保护", detail: "doudian_openapi 通道尚未完成企业真凭证联调（实验态），无人值守自动换发已拦截，请切回 ego_cdp 或改用确认档位。", sourcePhase: "auto_reship" }); return null; }
     if (effectiveMode !== "full_auto" || this.config.channelDriver !== "ego_cdp") return null;
     if (this.riskPaused || this.isAborting() || this.manualStopped) return null;
     if (!shouldRunAutoReshipAt(this.nowFn())) return null;
@@ -3300,9 +3306,9 @@ export class WorkstationAutopilotEngine {
         }
         const res = await this.opts.adapter.prepareWeaverAddressSync(action, { lockToken: token });
         this.log(
-          res.readyForSmsInput || res.safeToDelete ? "ok" : "warn",
+          res.readyForSmsInput || res.syncedDirectly || res.safeToDelete ? "ok" : "warn",
           action.kind === "prefill_new"
-            ? res.readyForSmsInput ? "抖店新址弹窗已预填完毕，等待运营输入短信验证码" : `新址预填拦截：${res.blockReason ?? "失败"}`
+            ? res.syncedDirectly ? "抖店新址已通过接口直接创建完成" : res.readyForSmsInput ? "抖店新址弹窗已预填完毕，等待运营输入短信验证码" : `新址预填拦截：${res.blockReason ?? "失败"}`
             : res.safeToDelete ? `旧址 ${action.weaverNo} 通过 3 重安全锁，可安全删除` : `旧址 ${action.weaverNo} 禁止删除：${res.blockReason ?? "未过 3 锁"}`,
         );
         return res;

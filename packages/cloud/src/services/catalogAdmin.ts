@@ -607,15 +607,20 @@ export async function promoteWeaverPoolService(db: DbAdapter, params: { userId: 
     ...u, pool: "mp", ...(u.doudianAddrSyncState && u.doudianAddrSyncState !== "cold_evicted" && u.doudianAddrSyncState !== "retired" ? { doudianAddrSyncState: "cold_evicted" as const } : {}), updatedAt: now,
   }), "切换小程序 mp 池状态并发冲突，请重试");
 }
-export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { userId: string; state: DoudianAddrSyncState; doudianShopId?: string; fallbackCarrierTag?: string; now?: number }): Promise<UserDoc> {
+export async function syncWeaverDoudianAddressService(db: DbAdapter, params: { userId: string; state: DoudianAddrSyncState; doudianShopId?: string; fallbackCarrierTag?: string; markAddressDeleted?: boolean; now?: number }): Promise<UserDoc> {
   const now = params.now ?? Date.now(), userId = requireString(params.userId, "userId"), state = requireEnum(params.state, "state", ["pending_sync", "synced", "dirty_addr_changed", "cold_evicted", "retired"] as const);
   if (state === "cold_evicted" || state === "retired") await assertLock1ZeroInFlightDouyin(db, userId, "删除抖店地址或冷降级");
   const existingUser = await loadApprovedWeaver(db, userId, "织女尚未通过准入漏斗，无法同步抖店地址态");
   const primaryAddr = await resolveDefaultWeaverSendAddress(db, existingUser), resolvedShop = normalizeDoudianShopId(params.doudianShopId ?? existingUser.doudianShopId);
   if (state === "synced") await assertDoudianLiveSlotReady(db, existingUser, resolvedShop, primaryAddr);
   const resolvedFallbackTag = params.fallbackCarrierTag !== undefined ? params.fallbackCarrierTag.trim() || undefined : existingUser.fallbackCarrierTag;
+  const deletedAtPatch = (state === "cold_evicted" || state === "retired") && params.markAddressDeleted
+    ? { doudianAddressDeletedAt: now }
+    : state === "synced"
+      ? { doudianAddressDeletedAt: undefined }
+      : {};
   return updateApprovedWeaver(db, userId, (u) => u.funnelStage === "approved", (u) => ({
-    ...u, pool: state === "synced" ? "live" : u.pool, doudianShopId: resolvedShop, doudianAddrSyncState: state, doudianAddressAlias: buildDoudianAlias(existingUser, resolvedShop, primaryAddr, resolvedFallbackTag), fallbackCarrierTag: resolvedFallbackTag, updatedAt: now,
+    ...u, pool: state === "synced" ? "live" : u.pool, doudianShopId: resolvedShop, doudianAddrSyncState: state, doudianAddressAlias: buildDoudianAlias(existingUser, resolvedShop, primaryAddr, resolvedFallbackTag), fallbackCarrierTag: resolvedFallbackTag, ...deletedAtPatch, updatedAt: now,
   }), "抖店地址态更新冲突，请重试");
 }
 export async function checkWeaverAddressDeletePreflight(db: DbAdapter, params: { userId: string; doudianShopId?: string; allowDirtyAddressReplace?: boolean }) {

@@ -29,6 +29,7 @@ import {
   type DouyinImportPreview, type LogisticsUpdateCounts,
 } from "./douyinCsv/shared.ts";
 import { syncDouyinPackageLogistics } from "./douyinCsv/logisticsSync.ts";
+import { resolvePoolMergeMin } from "./douyinCsv/mergeBudget.ts";
 
 export type {
   AutoReshipTaskItem, DoudianDispatchGroup, DouyinImportPreview, DouyinLogisticsCsvRow,
@@ -234,7 +235,8 @@ export async function commitDouyinImport(
 }> {
   const { preview, styleMap, existingIdxMap, confirmingByMergeKey, skippedOrderRowSet } = await validateAndPreloadDouyinImport(db, params);
   if (!preview.valid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, preview.blockingErrors.join("；"), { errors: preview.blockingErrors });
-  const now = params.nowUtcMs ?? Date.now(), maxMin = params.maxSingleCustomerMin ?? DEFAULT_MAX_SINGLE_CUSTOMER_MIN;
+  const now = params.nowUtcMs ?? Date.now();
+  const maxMin = params.maxSingleCustomerMin ?? await resolvePoolMergeMin(db, now, DEFAULT_MAX_SINGLE_CUSTOMER_MIN, params.doudianShopId);
   let createdPackages = 0, mergedOrders = 0, cancelledPreMake = 0, cancelledInMake = 0;
   let earlyRefundChoiceQueued = 0, heldForRiskReview = 0, pendingReviewHeld = 0, autoUnfrozenCount = 0;
   const logCounts: LogisticsUpdateCounts = { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0 };

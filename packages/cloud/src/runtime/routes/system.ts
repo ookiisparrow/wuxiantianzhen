@@ -519,7 +519,7 @@ export const routes = {
     return runTrackedCronJob(ctx, now, { jobKey: "dispatchTick", periodKey }, async () => {
       const dispCfg = await getTypedConfig(ctx.db, "dispatch"), dispatchWindow = resolveDispatchWindow(dispCfg);
       return dispatch.dispatchPoolTick(ctx.db, {
-        nowUtcMs: now,
+        nowUtcMs: now, notifyPort: ctx.ports.notify,
         ...(typeof dispCfg.miniappHorizonDays === "number" ? { mpHorizonDays: dispCfg.miniappHorizonDays } : {}),
         ...(typeof dispCfg.douyinHorizonDays === "number" ? { liveHorizonDays: dispCfg.douyinHorizonDays } : {}),
         ...(maxWaitingPerTick !== undefined ? { maxWaitingPerTick } : {}), ...(dispatchWindow ? { dispatchWindow } : {}),
@@ -530,7 +530,7 @@ export const routes = {
     const dispCfg = await getTypedConfig(ctx.db, "dispatch");
     const alertDeliveryErrors: Record<string, string> = {};
     const tasks = [
-      ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
+      ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { notifyPort: ctx.ports.notify, ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
       ["stock", () => releaseExpiredReservations(ctx.db, now)],
       ["sla", () => fulfillment.sweepPhotoReviewSla(ctx.db, now)],
       ["unpaidOrders", () => mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment })],

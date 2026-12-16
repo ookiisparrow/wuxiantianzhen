@@ -121,7 +121,7 @@ export async function resetCancelledDouyinPickup(
   if (ship.status === "ready_to_ship" && !ship.trackingNo) {
     return { reset: false, alreadyReset: true, packageId: pkg._id, ...(reqTrack ? { voidedTrackingNo: reqTrack } : {}), shipment: ship };
   }
-  if (pkg.status !== "ready_to_ship" || ship.status !== "pickup_scheduled") {
+  if ((pkg.status !== "ready_to_ship" && pkg.status !== "manual_hold") || ship.status !== "pickup_scheduled") {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前状态不可重置待重发（包裹 ${pkg.status} / 运单 ${ship.status}）`);
   }
   if (reqTrack && ship.trackingNo && ship.trackingNo !== reqTrack) {

@@ -274,7 +274,10 @@ test("F07-F12: 7d suspension immutability, legacy deposit & zero-deposit re-onbo
   await h.cron("cron.dispatchTick", {}, h.now + 300);
   const tSweep = h.now + 2 * HOUR_MS;
   await h.cron("cron.fiveMinuteWatchdog", {}, tSweep);
-  assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, w7))?.pauseUntil, tSweep + 7 * DAY_MS);
+  // D5b/M2-04: 3 timeouts no longer impose a 7-day auto-ban (per docs/07), while admin-issued penaltyPauseUntil remains immutable by weaver
+  assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, w7))?.consecutiveTimeouts, 3);
+  assert.equal((await h.db.get<UserDoc>(COLLECTIONS.USERS, w7))?.pauseUntil, undefined);
+  await h.admin("admin.manageWeaverStatus", { userId: w7, penaltyPauseUntil: tSweep + 7 * DAY_MS }, tSweep + 1000);
   await h.weaver("oid_w_f07", "weaver.setAcceptingOrders", { acceptingOrders: true, pauseUntil: 0 }, tSweep + MINUTE_MS);
   assert.ok(((await h.db.get<UserDoc>(COLLECTIONS.USERS, w7))?.pauseUntil ?? 0) >= tSweep + 7 * DAY_MS);
   const w8Id = (await h.weaver("oid_w_f08", "auth.login", { phone: "13810000011", nickname: "织女F08" })).user._id as string;

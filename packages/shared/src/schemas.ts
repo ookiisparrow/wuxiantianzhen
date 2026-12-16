@@ -33,7 +33,7 @@ export interface UserDoc {
   exitStatus?: "active" | "exiting" | "exited";
   doudianShopId?: string; doudianAddressAlias?: string; fallbackCarrierTag?: string;
   blockedCarriers?: string[]; carrierNoShowCounts?: Record<string, number>;
-  doudianAddrSyncState?: DoudianAddrSyncState; defaultSendAddrId?: string;
+  doudianAddrSyncState?: DoudianAddrSyncState; doudianAddressDeletedAt?: number; defaultSendAddrId?: string;
   orgId?: string; creatorLevel?: number;
   createdAt: number; updatedAt: number;
 }

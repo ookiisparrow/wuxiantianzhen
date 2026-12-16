@@ -10,10 +10,11 @@ import { runBoundedSettled } from "../kit/concurrency.ts";
 import { DEFAULT_SETTINGS_VALUES, mergeSystemConfig, readConfigValue, readPositiveIntConfig, readTrimmedConfigString } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope } from "../kit/doudian.ts";
-import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId } from "../kit/ids.ts";
+import { newNotificationId, newTicketId, paymentId, recruitFunnelId, restockReminderId, weaverAccountId, weaverStockId } from "../kit/ids.ts";
 import { refundWeaverDeposit } from "../kit/ledger.ts";
-import { sumPackageCraftFen } from "../kit/orderLifecycle.ts";
+import { cancelPendingDispatchOfferTx, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
 import { optionalBoundedInt, optionalFiniteNumber, optionalString, requireArray, requireEnum, requireString } from "../kit/parse.ts";
+import { releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { NotificationPort, PaymentPort } from "../ports/index.ts";
 
@@ -113,6 +114,28 @@ export async function setWeaverOrderAcceptance(
     },
   );
   if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "织女尚未通过准入漏斗或处于退出状态，不可设置接单开关");
+  const pausedNow = !upd.doc.acceptingOrders || (typeof upd.doc.pauseUntil === "number" && upd.doc.pauseUntil > now);
+  if (pausedNow) {
+    const pendingOffered = await db.findWhere<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, { assignedWeaverId: params.weaverId, status: "offered" });
+    for (const offeredPkg of pendingOffered) {
+      await db.transaction(async (tx) => {
+        const fresh = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, offeredPkg._id);
+        if (!fresh || fresh.status !== "offered" || fresh.assignedWeaverId !== params.weaverId) return;
+        const tr = await transitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, fresh, "waiting_dispatch", { assignedWeaverId: undefined, isReadyStockReuse: false, reservedStockDocId: undefined }, now);
+        if (!tr.moved) return;
+        if (fresh.attemptCount > 0) await cancelPendingDispatchOfferTx(tx, fresh._id, now, fresh.attemptCount);
+        if (fresh.reservedStockDocId || fresh.isReadyStockReuse) {
+          const stockDocIds = new Set<string>();
+          if (fresh.reservedStockDocId) stockDocIds.add(fresh.reservedStockDocId);
+          if (fresh.isReadyStockReuse) for (const item of fresh.itemsSnapshot) stockDocIds.add(weaverStockId(params.weaverId, item.skuCode));
+          if (stockDocIds.size > 0) {
+            const orderSet = new Set(fresh.orderIds);
+            await releaseReservationsByDocIdsTx(tx, [...stockDocIds], (rv) => orderSet.has(rv.orderId) || rv.packageId === fresh._id || rv.orderId === fresh._id, now);
+          }
+        }
+      });
+    }
+  }
   return upd.doc;
 }
 export async function adminManageWeaverStatus(
