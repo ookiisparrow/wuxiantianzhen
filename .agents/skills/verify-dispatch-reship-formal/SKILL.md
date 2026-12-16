@@ -7,7 +7,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`d1ce524`（已核对 `d1ce524` 对应的业务代码；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`d81d96e`（已核对 `d81d96e` 对应的业务代码，含 `egoCdpDriver.ts` 单会话锁归属加固；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
 
@@ -20,19 +20,24 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 | 文件 | 覆盖函数 / 范围 |
 | :--- | :--- |
 | `packages/shared/src/shippingSchedule.ts` | `AUTO_RESHIP_MAX_COUNT` 与 `DispatchReship.tla` 换发次数上界一致性 |
+| `packages/shared/src/doudian/extractors.ts` | 抖店订单/运单号字段提取真源 |
 | `packages/workstation/src/drivers/dispatchWalReconciler.ts` | `reconcilePendingDispatchWalCore`, `reconcileWalAfterParcelsImport` |
 | `packages/workstation/src/drivers/egoCdpDriver.ts` | `executeDispatchWave`, `executeAutoReshipTasks`, `cancelScheduledPickup` |
+| `packages/workstation/src/ego/bookingOutcome.ts` | 抖店下单/撤件页面结果解析 |
+| `packages/workstation/src/csvHotFolder.ts` | 本地热文件夹延迟物流 CSV 自动回导 |
 | `packages/workstation/src/egoDriver.ts` | `cancelOnlinePostPickup`（`:3168-3345`） |
 | `packages/workstation/src/writers/dispatchWriter.ts` | `runDispatchWaveWriter`（发件提交流程与 WAL 钩子顺序） |
 | `packages/workstation/src/stateStore.ts` | `upsertDispatchCheckpoint`, `removeDispatchCheckpoint`, `isPendingDispatchCheckpoint`, `hasSubmittingDispatchCheckpoint` |
 | `packages/workstation/src/autopilotEngine.ts` | `processPendingAutoCancels`, `runAutoReshipIfEligible` |
 | `packages/workstation/src/server.ts` | `createHttpCloudClient.invoke`（`:322-339` 错误码前缀 `[${code}]` 透传） |
+| `packages/cloud/src/services/fulfillment.ts` | `PickupOverdue` 超时换发判定（`:1277-1393`） |
 | `packages/cloud/src/services/douyinCsv/reshipAndReset.ts` | `recordAutoReshipOutcome`, `recordAutoReshipCancelOnly` |
 | `packages/cloud/src/services/douyinCsv/logisticsSync.ts` | `syncDouyinPackageLogistics`, `computeShipmentPatch`, `upsertOrAdvanceShipmentTx`, `isLogisticsSyncNoOp` |
 | `packages/cloud/src/services/douyinCsv/dispatchQueue.ts` | `buildDoudianDispatchQueue`, `getDoudianCopilotStateSnapshot` |
 | `packages/cloud/src/services/douyinCsv.ts` | 退单事务分支（`:445-591`） |
 | `packages/cloud/src/services/buyerMall.ts` | `confirmDouyinPickupCancelled`（`:785-987`） |
 | `packages/cloud/src/runtime/routes/admin.ts` | `admin.overview` 售后列表与孤儿单重标（`:399-412`），`admin.recordAutoReship*`（`:680-687`），`admin.confirmDouyinPickupCancelled`（`:786`） |
+| `formal/dispatch-reship/{DispatchReship.tla,DispatchReship.cfg,mutants/*.cfg}` | 模型本身、主配置必填不变式与全部 5 个突变体配置防篡改 |
 
 ---
 

@@ -15,6 +15,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { lexJsTs } from "../audit/js-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MODEL_DIR = path.join(ROOT, "formal/dispatch-reship");
@@ -28,29 +29,69 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "d1ce524";
+export const SYNC_COMMIT = "d81d96e";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
+  "packages/shared/src/doudian/extractors.ts",
   "packages/workstation/src/drivers/dispatchWalReconciler.ts",
   "packages/workstation/src/drivers/egoCdpDriver.ts",
+  "packages/workstation/src/ego/bookingOutcome.ts",
+  "packages/workstation/src/csvHotFolder.ts",
   "packages/workstation/src/egoDriver.ts",
   "packages/workstation/src/writers/dispatchWriter.ts",
   "packages/workstation/src/stateStore.ts",
   "packages/workstation/src/autopilotEngine.ts",
   "packages/workstation/src/server.ts",
+  "packages/cloud/src/services/fulfillment.ts",
   "packages/cloud/src/services/douyinCsv/reshipAndReset.ts",
   "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
   "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
   "packages/cloud/src/services/douyinCsv.ts",
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/runtime/routes/admin.ts",
+  "formal/dispatch-reship/DispatchReship.tla",
+  "formal/dispatch-reship/DispatchReship.cfg",
 ]);
 
 const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
-  "packages/workstation/src/drivers/",
-  "packages/workstation/src/writers/",
-  "packages/cloud/src/services/douyinCsv/",
-  "packages/cloud/src/services/buyerMall/",
+  "packages/workstation/src/",
+  "packages/cloud/src/",
+  "packages/shared/src/",
+]);
+
+// Existing unrelated modules imported by monolithic hubs (admin.ts / egoCdpDriver.ts / server.ts).
+// Traversal stops at these known non-dispatch subtrees to avoid false-positive drift when editing
+// payouts, catalog, funnel, wxpay, or product/stock writers, while ANY newly created sidecar
+// imported by a covered file is still captured automatically (fail-closed).
+const UNRELATED_HUB_IMPORTS = new Set([
+  "packages/cloud/src/services/supplyAndPayout.ts",
+  "packages/cloud/src/services/catalogAdmin.ts",
+  "packages/cloud/src/services/funnel.ts",
+  "packages/cloud/src/services/governance.ts",
+  "packages/cloud/src/services/dispatch.ts",
+  "packages/cloud/src/runtime/routes/buyer.ts",
+  "packages/cloud/src/runtime/routes/adminHealth.ts",
+  "packages/cloud/src/ports/wxpay.ts",
+  "packages/cloud/src/ports/kuaidi100.ts",
+  "packages/cloud/src/ports/wechat.ts",
+  "packages/cloud/src/kit/ledger.ts",
+  "packages/cloud/src/kit/capacity.ts",
+  "packages/cloud/src/kit/speed.ts",
+  "packages/cloud/src/kit/analytics.ts",
+  "packages/cloud/src/kit/funnelTransition.ts",
+  "packages/cloud/src/kit/eligibility.ts",
+  "packages/cloud/src/kit/stockLock.ts",
+  "packages/workstation/src/writers/productCloneWriter.ts",
+  "packages/workstation/src/writers/stockDrawerWriter.ts",
+  "packages/workstation/src/writers/addressPrefillWriter.ts",
+  "packages/workstation/src/ego/exportCenterDriver.ts",
+  "packages/workstation/src/wsServer.ts",
+]);
+
+export const REQUIRED_MAIN_INVARIANTS = Object.freeze([
+  "TypeOK",
+  "NoSilentLiveBooking",
+  "AtMostOneLiveBooking",
 ]);
 
 // Pinned toolchain versions
@@ -64,7 +105,7 @@ const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e05
 const EXPECTED_MAIN_VIOLATIONS = new Set([]);
 
 // Expected invariant violations for each mutant config (filename without .cfg)
-const MUTANT_EXPECTATIONS = Object.freeze({
+export const MUTANT_EXPECTATIONS = Object.freeze({
   no_wal_stuck_fail_closed: ["NoSilentLiveBooking", "AtMostOneLiveBooking"],
   no_cancelled_live_track_alert: ["NoSilentLiveBooking"],
   no_pre_gate_wal_reconcile: ["AtMostOneLiveBooking"],
@@ -200,26 +241,71 @@ async function ensureTlaJar() {
   return { jar: TLA_JAR, sha256: actualHash };
 }
 
+function stripTlaComments(src) {
+  // Strip TLA+ block comments `(* ... *)` and line comments `\* ...`
+  return src.replace(/\(\*[\s\S]*?\*\)/g, " ").replace(/\\\*[^\n]*/g, "");
+}
+
+function resolveLocalModule(fromAbs, spec) {
+  const base = path.resolve(path.dirname(fromAbs), spec);
+  const candidates = [base];
+  // NodeNext .js/.mjs/.cjs specifier -> .ts/.mts/.cts source resolution
+  if (/\.[cm]?js$/.test(base)) {
+    candidates.push(
+      base.replace(/\.js$/, ".ts"),
+      base.replace(/\.js$/, ".tsx"),
+      base.replace(/\.mjs$/, ".mts"),
+      base.replace(/\.cjs$/, ".cts"),
+    );
+  }
+  candidates.push(
+    `${base}.ts`,
+    `${base}.mts`,
+    `${base}.cts`,
+    `${base}.js`,
+    `${base}.mjs`,
+    `${base}.cjs`,
+    path.join(base, "index.ts"),
+    path.join(base, "index.mts"),
+    path.join(base, "index.js"),
+  );
+  return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
+}
+
 export function collectEffectiveCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
   const seen = new Set(rootFiles);
   const queue = [...rootFiles];
-  const importRe = /(?:from|import)\s*\(?["'](\.\.?\/[^"']+)["']\)?/g;
+
+  // Always track mutant configs on disk so tampering/deleting mutants trips drift
+  const mutantsDir = path.join(rootDir, "formal/dispatch-reship/mutants");
+  if (fs.existsSync(mutantsDir)) {
+    for (const f of fs.readdirSync(mutantsDir).sort()) {
+      if (f.endsWith(".cfg")) {
+        seen.add(`formal/dispatch-reship/mutants/${f}`);
+      }
+    }
+  }
+
+  // Matches static `from "..."`, side-effect `import "..."`, and dynamic `import("...")` or ``import(`...`)`` (multiline safe)
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(?:["'](\.\.?\/[^"']+)["']|`(\.\.?\/[^`$]+)`)/g;
 
   while (queue.length > 0) {
     const rel = queue.shift();
+    if (!/\.(?:[cm]?[tj]s|[tj]sx)$/.test(rel)) continue;
     const abs = path.join(rootDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const src = fs.readFileSync(abs, "utf8");
+    const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
     importRe.lastIndex = 0;
     let m;
-    while ((m = importRe.exec(src)) !== null) {
-      const spec = m[1];
-      const base = path.resolve(path.dirname(abs), spec);
-      const candidates = [base, `${base}.ts`, `${base}.js`, `${base}.mjs`, path.join(base, "index.ts")];
-      const resolved = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
+    while ((m = importRe.exec(codeNoComments)) !== null) {
+      const spec = m[1] ?? m[2];
+      if (!spec) continue;
+      const resolved = resolveLocalModule(abs, spec);
       if (!resolved) continue;
       const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
       if (seen.has(targetRel)) continue;
+      if (targetRel.includes("/__tests__/") || targetRel.includes("/__repro__/")) continue;
+      if (UNRELATED_HUB_IMPORTS.has(targetRel)) continue;
       if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
         seen.add(targetRel);
         queue.push(targetRel);
@@ -237,37 +323,150 @@ export function checkModelConstantParity(rootDir = ROOT) {
     mismatches.push("Missing shippingSchedule.ts or DispatchReship.tla for constant parity check");
     return mismatches;
   }
-  const schedSrc = fs.readFileSync(schedPath, "utf8");
-  const tlaSrc = fs.readFileSync(tlaPath, "utf8");
-  const codeMatch = schedSrc.match(/export\s+const\s+AUTO_RESHIP_MAX_COUNT\s*=\s*(\d+)\s*;/);
-  const tlaRangeMatch = tlaSrc.match(/reshipCount\s*\\in\s*0\.\.(\d+)/);
-  const tlaGuardMatch = tlaSrc.match(/reshipCount\s*<\s*(\d+)/);
+  const schedCode = lexJsTs(fs.readFileSync(schedPath, "utf8")).codeNoComments;
+  const tlaCode = stripTlaComments(fs.readFileSync(tlaPath, "utf8"));
+  const codeMatch = schedCode.match(/export\s+const\s+AUTO_RESHIP_MAX_COUNT(?:\s*:\s*[^=]+)?\s*=\s*(\d+)(?:\s+as\s+const)?\s*;/);
+  const tlaRangeMatches = [...tlaCode.matchAll(/reshipCount\s*\\in\s*0\.\.(\d+)/g)].map((m) => Number(m[1]));
+  const tlaGuardMatches = [...tlaCode.matchAll(/reshipCount\s*<\s*(\d+)/g)].map((m) => Number(m[1]));
 
   if (!codeMatch) {
     mismatches.push("Could not parse AUTO_RESHIP_MAX_COUNT from packages/shared/src/shippingSchedule.ts");
   } else {
     const codeVal = Number(codeMatch[1]);
-    const tlaRangeVal = tlaRangeMatch ? Number(tlaRangeMatch[1]) : null;
-    const tlaGuardVal = tlaGuardMatch ? Number(tlaGuardMatch[1]) : null;
-    if (tlaRangeVal !== codeVal || tlaGuardVal !== codeVal) {
+    const rangeOk = tlaRangeMatches.length > 0 && tlaRangeMatches.every((v) => v === codeVal);
+    const guardOk = tlaGuardMatches.length > 0 && tlaGuardMatches.every((v) => v === codeVal);
+    if (!rangeOk || !guardOk) {
       mismatches.push(
-        `AUTO_RESHIP_MAX_COUNT mismatch: packages/shared/src/shippingSchedule.ts=${codeVal}, DispatchReship.tla has TypeOK 0..${String(tlaRangeVal)} and InAutoReshipQueue < ${String(tlaGuardVal)} — update DispatchReship.tla and rerun npm run formal:dispatch-reship`,
+        `AUTO_RESHIP_MAX_COUNT mismatch: packages/shared/src/shippingSchedule.ts=${codeVal}, DispatchReship.tla has TypeOK 0..[${tlaRangeMatches.join(",")}] and InAutoReshipQueue <[${tlaGuardMatches.join(",")}] — update DispatchReship.tla and rerun npm run formal:dispatch-reship`,
+      );
+    }
+    if (codeVal > 1 && /\breshipCount'\s*=\s*1\b/.test(tlaCode)) {
+      mismatches.push(
+        `DispatchReship.tla still hardcodes reshipCount' = 1 while AUTO_RESHIP_MAX_COUNT=${codeVal} — update transitions to reshipCount' = reshipCount + 1`,
       );
     }
   }
   return mismatches;
 }
 
-export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT) {
+export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, opts = {}) {
   const skillPath = path.join(rootDir, ".agents/skills/verify-dispatch-reship-formal/SKILL.md");
   if (!fs.existsSync(skillPath)) return [`Missing ${path.relative(rootDir, skillPath)}`];
   const src = fs.readFileSync(skillPath, "utf8");
-  const m = src.match(/SYNC_COMMIT[^`]*`([0-9a-f]{7,40})`/);
-  if (!m) return ["Could not parse SYNC_COMMIT from .agents/skills/verify-dispatch-reship-formal/SKILL.md"];
-  if (m[1] !== syncCommit) {
-    return [`SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" vs SKILL.md="${m[1]}" — keep both synchronized`];
+  const m = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COMMIT\*\*[:：]\s*`([0-9a-f]{7,40})`/m);
+  if (!m) return ["Could not parse anchored `- **SYNC_COMMIT**：`<hash>`` from .agents/skills/verify-dispatch-reship-formal/SKILL.md"];
+  const skillHash = m[1];
+  if (opts.skipGit) {
+    if (skillHash !== syncCommit) {
+      return [`SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" vs SKILL.md="${skillHash}" — keep both synchronized`];
+    }
+    return [];
   }
-  return [];
+  try {
+    const resolvedScript = execFileSync("git", ["rev-parse", "--verify", `${syncCommit}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const resolvedSkill = execFileSync("git", ["rev-parse", "--verify", `${skillHash}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (resolvedScript !== resolvedSkill) {
+      return [
+        `SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" (${resolvedScript.slice(0, 12)}) vs SKILL.md="${skillHash}" (${resolvedSkill.slice(0, 12)}) — keep both synchronized`,
+      ];
+    }
+    return [];
+  } catch (err) {
+    return [
+      `SYNC_COMMIT git resolution failed (script="${syncCommit}", SKILL.md="${skillHash}"): ${err instanceof Error ? err.message : String(err)}`,
+    ];
+  }
+}
+
+export function readInvariantsFromCfg(cfgPath) {
+  if (!fs.existsSync(cfgPath)) return [];
+  const raw = stripTlaComments(fs.readFileSync(cfgPath, "utf8"));
+  const lines = raw.split(/\r?\n/);
+  const invs = [];
+  let inInvariantsBlock = false;
+  const CFG_SECTION_RE =
+    /^\s*(?:SPECIFICATION|INIT|NEXT|CONSTANTS?|PROPERTIES|PROPERTY|SYMMETRY|VIEW|CONSTRAINTS?|ACTION_CONSTRAINTS?|CHECK_DEADLOCK|POSTCONDITION|ALIAS|INVARIANT|INVARIANTS)\b/;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const singleM = trimmed.match(/^INVARIANT\s+(\w+)/);
+    if (singleM) {
+      invs.push(singleM[1]);
+      inInvariantsBlock = false;
+      continue;
+    }
+    const blockM = trimmed.match(/^INVARIANTS(?:\s+(.*))?$/);
+    if (blockM) {
+      inInvariantsBlock = true;
+      const rest = (blockM[1] ?? "").trim();
+      if (rest) {
+        for (const tok of rest.split(/\s+/)) {
+          if (/^\w+$/.test(tok)) invs.push(tok);
+        }
+      }
+      continue;
+    }
+    if (CFG_SECTION_RE.test(trimmed)) {
+      inInvariantsBlock = false;
+      continue;
+    }
+    if (inInvariantsBlock) {
+      for (const tok of trimmed.split(/\s+/)) {
+        if (/^\w+$/.test(tok)) invs.push(tok);
+      }
+    }
+  }
+  return [...new Set(invs)];
+}
+
+export function validateMainInvariants(mainInvs) {
+  const errors = [];
+  if (mainInvs.length === 0) {
+    errors.push("DispatchReship.cfg declares 0 invariants — refusing silent pass");
+  }
+  for (const req of REQUIRED_MAIN_INVARIANTS) {
+    if (!mainInvs.includes(req)) {
+      errors.push(`DispatchReship.cfg missing required invariant '${req}' (found: [${mainInvs.join(", ")}])`);
+    }
+  }
+  return errors;
+}
+
+export function validateMutantConfigs(mutantsDir, targetMutant = null) {
+  const errors = [];
+  if (!fs.existsSync(mutantsDir)) {
+    return { ok: false, files: [], errors: [`Missing mutants directory: ${mutantsDir}`] };
+  }
+  const allCfgFiles = fs
+    .readdirSync(mutantsDir)
+    .filter((f) => f.endsWith(".cfg"))
+    .sort();
+  if (targetMutant) {
+    const matched = allCfgFiles.filter((f) => f === `${targetMutant}.cfg` || f === targetMutant);
+    if (matched.length === 0) {
+      errors.push(`--mutant '${targetMutant}' matched 0 mutant configs in ${mutantsDir}`);
+    }
+    return { ok: errors.length === 0, files: matched, errors };
+  }
+  const presentNames = new Set(allCfgFiles.map((f) => f.replace(/\.cfg$/, "")));
+  for (const expectedName of Object.keys(MUTANT_EXPECTATIONS)) {
+    if (!presentNames.has(expectedName)) {
+      errors.push(`Missing required mutant config '${expectedName}.cfg' in ${mutantsDir}`);
+    }
+  }
+  if (allCfgFiles.length === 0) {
+    errors.push(`No mutant .cfg files found in ${mutantsDir}`);
+  }
+  return { ok: errors.length === 0, files: allCfgFiles, errors };
 }
 
 export function evaluateFormalDrift(opts = {}) {
@@ -275,13 +474,23 @@ export function evaluateFormalDrift(opts = {}) {
   const syncCommit = opts.syncCommit ?? SYNC_COMMIT;
   const effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir, opts.coveredFiles ?? COVERED_FILES);
   const constantMismatches = checkModelConstantParity(rootDir);
-  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit);
+  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, { skipGit: opts.skipGit });
+  const cfgMismatches = [
+    ...validateMainInvariants(readInvariantsFromCfg(path.join(rootDir, "formal/dispatch-reship/DispatchReship.cfg"))),
+    ...validateMutantConfigs(path.join(rootDir, "formal/dispatch-reship/mutants")).errors,
+  ];
   let committedDiff = "";
   let workingDiff = "";
   let gitError = null;
 
   if (!opts.skipGit) {
     try {
+      // Fail closed if SYNC_COMMIT is not a real ancestor of HEAD (prevents spoofing future/side-branch commits)
+      execFileSync("git", ["merge-base", "--is-ancestor", syncCommit, "HEAD"], {
+        cwd: rootDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       committedDiff = execFileSync("git", ["diff", "--stat", `${syncCommit}..HEAD`, "--", ...effectiveCoveredFiles], {
         cwd: rootDir,
         encoding: "utf8",
@@ -295,7 +504,14 @@ export function evaluateFormalDrift(opts = {}) {
     }
   }
 
-  const hasDrift = Boolean(committedDiff || workingDiff || gitError || constantMismatches.length > 0 || skillMismatches.length > 0);
+  const hasDrift = Boolean(
+    committedDiff
+    || workingDiff
+    || gitError
+    || constantMismatches.length > 0
+    || skillMismatches.length > 0
+    || cfgMismatches.length > 0,
+  );
   return {
     ok: !hasDrift,
     hasDrift,
@@ -305,6 +521,7 @@ export function evaluateFormalDrift(opts = {}) {
     workingDiff,
     constantMismatches,
     skillMismatches,
+    cfgMismatches,
     gitError,
   };
 }
@@ -322,11 +539,12 @@ function printDriftReport() {
   }
   for (const m of report.constantMismatches) console.error(`[PARITY] ${m}`);
   for (const m of report.skillMismatches) console.error(`[PARITY] ${m}`);
+  for (const m of report.cfgMismatches) console.error(`[CONFIG] ${m}`);
   if (report.gitError) {
-    console.error(`[DRIFT] Unable to run git diff/status (${report.gitError}) — failing closed`);
+    console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
   }
   if (report.ok) {
-    console.log("Clean: zero drift in covered files (including transitive sidecars) and full model/constant/SKILL parity.");
+    console.log("Clean: zero drift in covered files (including transitive sidecars & model files) and full model/constant/config/SKILL parity.");
   }
   return report;
 }
@@ -383,19 +601,30 @@ function runTlc(javaBin, cfgPath, label) {
   return { status: res.status, output, parsed: parseTlcOutput(output) };
 }
 
-function readInvariantsFromCfg(cfgPath) {
-  const lines = fs.readFileSync(cfgPath, "utf8").split(/\r?\n/);
-  const invs = [];
-  for (const line of lines) {
-    const m = line.match(/^\s*INVARIANT\s+(\w+)/);
-    if (m) invs.push(m[1]);
-  }
-  return invs;
-}
-
 function makeSingleInvariantCfg(baseCfgPath, invName, outPath) {
   const lines = fs.readFileSync(baseCfgPath, "utf8").split(/\r?\n/);
-  const kept = lines.filter((l) => !/^\s*INVARIANT\s+/.test(l));
+  const kept = [];
+  let skippingInvariantsBlock = false;
+  const CFG_SECTION_RE =
+    /^\s*(?:SPECIFICATION|INIT|NEXT|CONSTANTS?|PROPERTIES|PROPERTY|SYMMETRY|VIEW|CONSTRAINTS?|ACTION_CONSTRAINTS?|CHECK_DEADLOCK|POSTCONDITION|ALIAS|INVARIANT|INVARIANTS)\b/;
+  for (const l of lines) {
+    if (/^\s*INVARIANT\s+/.test(l)) {
+      skippingInvariantsBlock = false;
+      continue;
+    }
+    if (/^\s*INVARIANTS\b/.test(l)) {
+      skippingInvariantsBlock = true;
+      continue;
+    }
+    if (skippingInvariantsBlock) {
+      if (CFG_SECTION_RE.test(l)) {
+        skippingInvariantsBlock = false;
+        kept.push(l);
+      }
+      continue;
+    }
+    kept.push(l);
+  }
   kept.push(`INVARIANT ${invName}`);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, `${kept.join("\n")}\n`, "utf8");
@@ -436,6 +665,11 @@ async function main() {
   if (!onlyMutant) {
     console.log("\n=== Main Model (DispatchReship.cfg) ===");
     const mainInvs = readInvariantsFromCfg(MAIN_CFG);
+    const invErrors = validateMainInvariants(mainInvs);
+    if (invErrors.length > 0) {
+      for (const e of invErrors) console.error(`  [FAIL] ${e}`);
+      exitCode = 1;
+    }
     for (const inv of mainInvs) {
       const singleCfg = path.join(STATES_DIR, `main-${inv}-${process.pid}.cfg`);
       makeSingleInvariantCfg(MAIN_CFG, inv, singleCfg);
@@ -497,14 +731,14 @@ async function main() {
     }
   }
 
-  if (!mainOnly && fs.existsSync(MUTANTS_DIR)) {
-    const mutantFiles = fs
-      .readdirSync(MUTANTS_DIR)
-      .filter((f) => f.endsWith(".cfg"))
-      .sort()
-      .filter((f) => !onlyMutant || f === `${onlyMutant}.cfg` || f === onlyMutant);
-
+  if (!mainOnly) {
+    const mutantValidation = validateMutantConfigs(MUTANTS_DIR, onlyMutant);
+    const mutantFiles = mutantValidation.files;
     console.log(`\n=== Mutants (${mutantFiles.length}) ===`);
+    if (!mutantValidation.ok) {
+      for (const e of mutantValidation.errors) console.error(`  [FAIL] ${e}`);
+      exitCode = 1;
+    }
     for (const file of mutantFiles) {
       const name = file.replace(/\.cfg$/, "");
       const cfgPath = path.join(MUTANTS_DIR, file);
