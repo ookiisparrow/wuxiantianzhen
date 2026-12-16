@@ -1,22 +1,17 @@
 #!/usr/bin/env node
 /**
  * Strict test runner for `npm run test`.
- * Runs `node --test` and FAILS CLOSED if any test is skipped, todo, cancelled, failed, or if zero tests ran.
+ * Runs `node --test` across the exact same recursive file set as `test-hygiene.mjs`
+ * and FAILS CLOSED if ANY test or suite is skipped, todo, cancelled, only-marked, failed, or if zero tests ran.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { walkTestFiles } from "./audit/test-hygiene.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-const DEFAULT_TEST_DIRS = Object.freeze([
-  "packages/shared/src/__tests__",
-  "packages/cloud/src/__tests__",
-  "packages/admin/src/__tests__",
-  "packages/workstation/src/__tests__",
-]);
 
 export function parseTapSummary(tapText) {
   const readNum = (key) => {
@@ -24,7 +19,12 @@ export function parseTapSummary(tapText) {
     if (matches.length === 0) return null;
     return Number(matches[matches.length - 1][1]);
   };
-  const skippedLines = [...tapText.matchAll(/^(?:ok|not ok)\s+\d+\s+-\s+(.+?#\s*(?:SKIP|TODO).*)$/gm)].map((m) => m[1].trim());
+  // Match BOTH top-level AND indented subtest / nested describe / suite `# SKIP` and `# TODO` TAP lines
+  const skippedLines = [...tapText.matchAll(/^\s*(?:ok|not ok)\s+\d+\s+-\s+(.+?#\s*(?:SKIP|TODO).*)$/gm)].map((m) =>
+    m[1].trim(),
+  );
+  // Match Node 22 TAP diagnostic when `.only` / `only()` is used without `--test-only`
+  const onlyDiagnostics = [...tapText.matchAll(/^\s*#\s+.*'only'.*--test-only.*$/gm)].map((m) => m[0].trim());
   return {
     tests: readNum("tests"),
     pass: readNum("pass"),
@@ -33,6 +33,7 @@ export function parseTapSummary(tapText) {
     skipped: readNum("skipped"),
     todo: readNum("todo"),
     skippedLines,
+    onlyDiagnostics,
   };
 }
 
@@ -46,30 +47,25 @@ export function evaluateTestRun(exitCode, tapText) {
     if (summary.pass <= 0) reasons.push(`Expected >=1 passing test, got pass=${summary.pass}`);
     if ((summary.fail ?? 0) > 0) reasons.push(`fail=${summary.fail}`);
     if ((summary.cancelled ?? 0) > 0) reasons.push(`cancelled=${summary.cancelled}`);
-    if ((summary.skipped ?? 0) > 0) {
+    if ((summary.skipped ?? 0) > 0 || summary.skippedLines.length > 0) {
       reasons.push(
-        `skipped=${summary.skipped} (FORBIDDEN — never leave skipped tests in __tests__/; move unfixed repros to __repro__/)${summary.skippedLines.length ? `\n    Skipped tests:\n      - ${summary.skippedLines.join("\n      - ")}` : ""}`,
+        `skipped=${summary.skipped ?? 0} (skippedLines=${summary.skippedLines.length}) — FORBIDDEN: never skip tests/suites/subtests in __tests__/; move unfixed repros to __repro__/${summary.skippedLines.length ? `\n    Skipped/TODO entries:\n      - ${summary.skippedLines.join("\n      - ")}` : ""}`,
       );
     }
     if ((summary.todo ?? 0) > 0) {
       reasons.push(`todo=${summary.todo} (FORBIDDEN — never leave todo tests in __tests__/)`);
+    }
+    if (summary.onlyDiagnostics.length > 0) {
+      reasons.push(
+        `only=${summary.onlyDiagnostics.length} (FORBIDDEN — never commit .only / only() in __tests__/)\n    Diagnostics:\n      - ${summary.onlyDiagnostics.join("\n      - ")}`,
+      );
     }
   }
   return { ok: reasons.length === 0, summary, reasons };
 }
 
 function collectDefaultTestFiles() {
-  const files = [];
-  for (const relDir of DEFAULT_TEST_DIRS) {
-    const absDir = path.join(ROOT, relDir);
-    if (!fs.existsSync(absDir)) continue;
-    for (const entry of fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.isFile() && entry.name.endsWith(".test.ts")) {
-        files.push(path.join(relDir, entry.name));
-      }
-    }
-  }
-  return files;
+  return walkTestFiles(ROOT).map((abs) => path.relative(ROOT, abs));
 }
 
 export function runStrictTests(testFiles, opts = {}) {

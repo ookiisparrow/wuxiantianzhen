@@ -650,10 +650,18 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
   assert.equal(live.ok, true, live.violations.join("\n"));
   assert.ok(live.scannedFiles >= 100);
 
-  // 2) Static RED proofs on real historical patterns from wip/pre-correct-20261216
+  // 2) Static RED proofs on real historical patterns from wip/pre-correct-20261216 + interrogate bypasses
   assert.ok(scanTestFileHygiene(`test.skip("bug", () => { assert.equal(1, 2); });`, "a.test.ts").length >= 1);
-  assert.ok(scanTestFileHygiene(`test("x", (t) => { t.skip("darwin only"); assert.equal(1, 1); });`, "b.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`const re = /\\/*$/;\ntest.skip("after regex", () => { assert.equal(1, 1); });`, "a2.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`import { suite } from "node:test"; suite.skip("s", () => {});`, "a3.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`import { skip } from "node:test"; skip("s", () => { assert.equal(1, 1); });`, "a4.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`import { only } from "node:test"; only("s", () => { assert.equal(1, 1); });`, "a5.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`test("x", (tc) => { tc.skip("darwin only"); assert.equal(1, 1); });`, "b.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`test("x", ({ skip }) => { skip(); assert.equal(1, 1); });`, "b2.test.ts").length >= 1);
   assert.ok(scanTestFileHygiene(`test("x", { skip: true }, () => { assert.equal(1, 1); });`, "c.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`const skip = true; test("x", { skip }, () => { assert.equal(1, 1); });`, "c2.test.ts").length >= 1);
+  assert.ok(scanTestFileHygiene(`const opts = { skip: true }; test("x", opts, () => { assert.equal(1, 1); });`, "c3.test.ts").length >= 1);
+  assert.deepEqual(scanTestFileHygiene(`test("active", { skip: false }, () => { assert.equal(1, 1); });`, "c4.test.ts"), []);
   assert.ok(
     scanTestFileHygiene(
       `// M4-01 是产品拍板项，这里只做当前行为刻画，不断言“应当降级”。\ntest("m4", () => { assert.equal(1, 1, "当前实现把 collision_high_risk 按 full_auto 下发"); });`,
@@ -666,9 +674,27 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
       "e.test.ts",
     ).length >= 2,
   );
-  assert.ok(scanTestFileHygiene(`test("empty", () => { const x = 1; void x; });`, "f.test.ts").length >= 1);
+  assert.ok(
+    scanTestFileHygiene(`test("M2 [BLOCKED_EXTERNAL]", () => { assert.equal(1, 1); });`, "e2.test.ts").length >= 1,
+  );
+  assert.ok(
+    scanTestFileHygiene(`test("M3-03 无轨迹订阅/主动查单", () => { assert.equal(1, 1); });`, "e3.test.ts").length >= 1,
+  );
+  assert.ok(
+    scanTestFileHygiene(
+      `test("ok", () => { assert.equal(1, 1); });\ntest("empty", () => { const x = 1; void x; });`,
+      "f.test.ts",
+    ).length >= 1,
+  );
+  assert.ok(
+    scanTestFileHygiene(
+      `// SKIPPED: broken\ntest("ok", () => { assert.equal(1, 1); });`,
+      "packages/workstation/src/__tests__/architecture-guards.test.ts",
+    ).length >= 1,
+    "Only exact cloud architecture-guards.test.ts may be exempted for bad-status-quo self-tests",
+  );
 
-  // 3) Runtime RED -> GREEN proof via strict runner
+  // 3) Runtime RED -> GREEN proof via strict runner (including suite.skip, suite.todo, describe.skip, only())
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-strict-test-"));
   try {
     const skippedFile = path.join(tmpDir, "skipped.test.mjs");
@@ -680,6 +706,24 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
     const badRun = runStrictTests([skippedFile], { quiet: true });
     assert.equal(badRun.ok, false, "Strict test runner must fail when any test is skipped");
     assert.equal(badRun.summary.skipped, 1);
+
+    const suiteSkipFile = path.join(tmpDir, "suite_skip.test.mjs");
+    fs.writeFileSync(
+      suiteSkipFile,
+      `import { suite, test } from "node:test"; import assert from "node:assert/strict";\ntest("ok", () => assert.equal(1, 1));\nsuite.skip("skipped suite", () => { test("inner", () => assert.equal(1, 2)); });\n`,
+      "utf8",
+    );
+    const suiteSkipRun = runStrictTests([suiteSkipFile], { quiet: true });
+    assert.equal(suiteSkipRun.ok, false, "Strict test runner must fail when suite.skip() is used");
+
+    const onlyFile = path.join(tmpDir, "only.test.mjs");
+    fs.writeFileSync(
+      onlyFile,
+      `import { only } from "node:test"; import assert from "node:assert/strict";\nonly("focused", () => assert.equal(1, 1));\n`,
+      "utf8",
+    );
+    const onlyRun = runStrictTests([onlyFile], { quiet: true });
+    assert.equal(onlyRun.ok, false, "Strict test runner must fail when only() is used");
 
     const cleanFile = path.join(tmpDir, "clean.test.mjs");
     fs.writeFileSync(
