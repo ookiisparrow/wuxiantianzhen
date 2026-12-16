@@ -532,12 +532,10 @@ async function handleCsvFileSelection(inputEl) {
 
 export async function performAdminLogout() {
   STATE.authEpoch++; tabLoadSeq++;
-  const hadWs = STATE.wsOnline;
   storageSet(JWT_SESSION_KEY, ""); storageSet(CLOUD_JWT_SESSION_KEY, "");
   storageSet(STAGING_JWT_SESSION_KEY, ""); storageSet(PROD_JWT_SESSION_KEY, "");
   resetSensitiveAdminState(); syncAdminUserFromToken(); closeDialog("authModal");
   showToast("已锁屏退出运营后台"); safeRenderAll();
-  if (hadWs || STATE.workstationToken) void callWorkstation("/api/workstation/config", { cloudAdminToken: "" }, { timeoutMs: 2000 }).catch(() => {});
 }
 
 async function previewCsvChunk(payload, fallbackMsg) {
@@ -1157,12 +1155,12 @@ const CLICK_BY_ID = {
     }
     STATE.authInlineError = "";
     STATE.endpointUrl = ep; storageSet(ENDPOINT_SESSION_KEY, ep);
-    const activeMode = getActiveDbMode();
-    const chkEl = $("chkAuthPersist30d");
-    const persistDevice = Boolean(chkEl ? chkEl.checked : (activeMode !== "local" || STATE.pendingProdSwitchAfterLogin));
+    const activeMode = getActiveDbMode(), chkEl = $("chkAuthPersist30d");
+    const persistDevice = Boolean(chkEl ? chkEl.checked : (STATE.wsOnline && (activeMode !== "local" || STATE.pendingProdSwitchAfterLogin)));
+    const shouldWriteWsSession = Boolean(persistDevice && STATE.wsOnline);
     let data;
     try {
-      data = await callAdmin("admin.login", { passcode, deviceLabel: "admin-web", persistDevice }, { skipAuth: true });
+      data = await callAdmin("admin.login", { passcode, deviceLabel: shouldWriteWsSession ? "workstation-host" : "admin-web", persistDevice, replaceExisting: shouldWriteWsSession }, { skipAuth: true });
     } catch (err) {
       STATE.authInlineError = errMsg(err);
       renderAuthModalBody();

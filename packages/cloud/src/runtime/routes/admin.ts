@@ -234,7 +234,8 @@ export const routes = {
       await recordAdminAudit(ctx.db, { actorUserId: operatorSub, action: "admin.login", summary: "运营后台网页口令登录签发短效管理凭证（不落库 30 天设备会话）", nowUtcMs: now });
       return { token, expiresAt: exp, sub: operatorSub };
     }
-    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? true;
+    const isWebConsoleLabel = Boolean(deviceLabel && /^(admin[-_]?web|web[-_]?console|browser)/i.test(deviceLabel));
+    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? !isWebConsoleLabel;
     const dev = await persistNewDeviceSession(ctx, operatorSub, expected, now, deviceName ?? deviceLabel, deviceType ?? "win11_helper");
     const replacedDeviceIds = replaceExisting
       ? await revokeMatchingActiveDeviceSessions(ctx.db, { now, keepDeviceId: dev.deviceId, sub: operatorSub, deviceType: dev.deviceType, deviceLabel: dev.deviceLabel })
@@ -299,7 +300,8 @@ export const routes = {
   "admin.issueDeviceSession": auditedAdmin("issueDeviceSession", async ({ ctx, now }, p, adm) => {
     const expected = resolveExpectedAdminPasscode(ctx), deviceLabel = optStr(p, "deviceLabel", 64) ?? "win11-workstation";
     const deviceType = optionalEnum(p.deviceType, "deviceType", ADMIN_DEVICE_TYPES) ?? "win11_helper";
-    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? true;
+    const isWebConsoleLabel = Boolean(deviceLabel && /^(admin[-_]?web|web[-_]?console|browser)/i.test(deviceLabel));
+    const replaceExisting = optionalBoolean(p.replaceExisting, "replaceExisting") ?? !isWebConsoleLabel;
     const dev = await persistNewDeviceSession(ctx, adm.sub, expected, now, deviceLabel, deviceType), exp = now + ADMIN_JWT_TTL_MS;
     const replacedDeviceIds = replaceExisting
       ? await revokeMatchingActiveDeviceSessions(ctx.db, { now, keepDeviceId: dev.deviceId, sub: adm.sub, deviceType: dev.deviceType, deviceLabel: dev.deviceLabel })

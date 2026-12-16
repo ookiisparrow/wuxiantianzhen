@@ -18,6 +18,7 @@ import * as fulfillment from "../../services/fulfillment.ts";
 import * as governance from "../../services/governance.ts";
 import { assertCronCaller, assertNotMiniProgramClient } from "./guards.ts";
 import { getConfigString } from "./helpers.ts";
+import { deliverWorkstationIncidentAlert, deliverWorkstationPulseAttention, runStuckRefundDrain } from "./workstationPulse.ts";
 import type { CloudRequestContext, RouteHandler, RouteMap } from "./types.ts";
 
 const errMsgOf = (r: unknown): string => (r instanceof Error ? r.message : String(r));
@@ -69,153 +70,6 @@ function logSystemError(action: string, subtask: string, err: unknown, extra: Re
   );
 }
 
-interface WorkstationIncidentAlertSpec {
-  ctx: CloudRequestContext;
-  now: number;
-  hb: Record<string, unknown>;
-  anchorAt: number;
-  incidentKey: string;
-  legacyField: string;
-  smsField: string;
-  webhookField: string;
-  smsLastField: string;
-  webhookLastField: string;
-  alertIdPrefix: string;
-  alertScene: string;
-  smsScene: string;
-  smsTemplateCode: string;
-  smsParams: Record<string, string>;
-  webhookKind: string;
-  webhookTitle: string;
-  webhookMessage: string;
-  shopId: string;
-  alertPayload: Record<string, unknown>;
-}
-
-async function deliverWorkstationIncidentAlert(spec: WorkstationIncidentAlertSpec): Promise<{
-  alerted: boolean;
-  deduped: boolean;
-  smsSent: boolean;
-  webhookSent: boolean;
-  alertError?: string;
-}> {
-  const { ctx, now, hb, anchorAt } = spec;
-  const [alertPhone, channels] = await Promise.all([
-    resolveAdminAlertPhone(ctx.db),
-    resolveAlertWebhookChannels(ctx.db),
-  ]);
-  const webhookActive = channels.hasActiveChannel;
-  const legacyAlerted = typeof hb[spec.legacyField] === "number" && (hb[spec.legacyField] as number) >= anchorAt;
-  const smsInitiallySent = legacyAlerted || (typeof hb[spec.smsField] === "number" && (hb[spec.smsField] as number) >= anchorAt);
-  const webhookInitiallySent = legacyAlerted || (typeof hb[spec.webhookField] === "number" && (hb[spec.webhookField] as number) >= anchorAt);
-
-  const readLastAt = (field: string, initiallySent: boolean): number | undefined => {
-    if (!initiallySent) return undefined;
-    const raw = hb[field];
-    if (typeof raw === "number" && Number.isFinite(raw) && raw >= anchorAt) return raw;
-    return anchorAt;
-  };
-  const smsLastAlertedAt = readLastAt(spec.smsLastField, smsInitiallySent);
-  const webhookLastAlertedAt = readLastAt(spec.webhookLastField, webhookInitiallySent);
-
-  const smsDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_sms`, lastAlertedAt: smsLastAlertedAt, nowUtcMs: now });
-  const webhookDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_wh`, lastAlertedAt: webhookLastAlertedAt, nowUtcMs: now });
-
-  const smsDue = Boolean(alertPhone) && smsDecision.shouldAlert;
-  const webhookDue = webhookActive && webhookDecision.shouldAlert;
-  const noExternalChannels = !alertPhone && !webhookActive;
-
-  if (!smsDue && !webhookDue && !noExternalChannels) {
-    return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
-  }
-  if (noExternalChannels && legacyAlerted) {
-    const sysDecision = evaluateIncidentAlert({ incidentKey: `${spec.incidentKey}_sys`, lastAlertedAt: readLastAt(spec.webhookLastField, true), nowUtcMs: now });
-    if (!sysDecision.shouldAlert) {
-      return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
-    }
-  }
-
-  const isRealert = smsDecision.isRealert || webhookDecision.isRealert;
-  const sysAlertId = isRealert
-    ? `${spec.alertIdPrefix}_${anchorAt}_re_${webhookLastAlertedAt ?? smsLastAlertedAt ?? anchorAt}`
-    : `${spec.alertIdPrefix}_${anchorAt}`;
-  await emitAdminSystemAlert(ctx.db, {
-    alertId: sysAlertId,
-    scene: spec.alertScene,
-    nowUtcMs: now,
-    payload: { ...spec.alertPayload, ...(isRealert ? { realert: true } : {}) },
-  });
-
-  let smsSent = false;
-  if (smsDue && alertPhone) {
-    const smsDedupId = smsDecision.isRealert
-      ? `${spec.alertIdPrefix}_sms_${anchorAt}_re_${smsLastAlertedAt}`
-      : `${spec.alertIdPrefix}_sms_${anchorAt}`;
-    smsSent = await sendDedupAdminUrgentSms(ctx.db, {
-      dedupId: smsDedupId,
-      scene: spec.smsScene,
-      payload: spec.alertPayload,
-      phone: alertPhone,
-      templateCode: spec.smsTemplateCode,
-      smsParams: spec.smsParams,
-      notifyPort: ctx.ports.notify,
-      nowUtcMs: now,
-    });
-  }
-
-  let webhookSent = false;
-  let webhookDeduped = false;
-  let alertError: string | undefined;
-  if (webhookDue) {
-    const whRes = await sendOperatorAlert({
-      db: ctx.db,
-      nowUtcMs: now,
-      dedupKey: webhookDecision.dedupKey,
-      persistOutbox: false,
-      payload: {
-        kind: spec.webhookKind,
-        severity: "critical",
-        title: webhookDecision.isRealert ? `${spec.webhookTitle}（持续未恢复提醒）` : spec.webhookTitle,
-        message: spec.webhookMessage,
-        ts: now,
-        shopId: spec.shopId,
-      },
-      meta: spec.alertPayload,
-    });
-    webhookSent = whRes.sent;
-    webhookDeduped = whRes.deduped;
-    alertError = whRes.error;
-  }
-
-  if (webhookDeduped && !smsSent && !smsDue) {
-    return { alerted: false, deduped: true, smsSent: false, webhookSent: false };
-  }
-
-  const wmPatch: Record<string, unknown> = {};
-  if (smsSent) {
-    wmPatch[spec.smsField] = anchorAt;
-    wmPatch[spec.smsLastField] = now;
-  }
-  if (webhookSent) {
-    wmPatch[spec.webhookField] = anchorAt;
-    wmPatch[spec.webhookLastField] = now;
-  }
-  const smsDoneNow = !alertPhone || smsInitiallySent || smsSent;
-  const webhookDoneNow = !webhookActive || webhookInitiallySent || webhookSent;
-  if (smsDoneNow && webhookDoneNow && (smsSent || webhookSent)) {
-    wmPatch[spec.legacyField] = anchorAt;
-  }
-  if (Object.keys(wmPatch).length > 0) {
-    await mergeSystemConfig(ctx.db, "workstationHeartbeat", wmPatch, now, undefined, "system_cron");
-  }
-  return {
-    alerted: true,
-    deduped: false,
-    smsSent,
-    webhookSent,
-    ...(alertError ? { alertError } : {}),
-  };
-}
 async function runTrackedCronJob<T>(
   ctx: CloudRequestContext,
   now: number,
@@ -682,7 +536,7 @@ export const routes = {
       ["smsReminders", () => governance.sweepOfferPreExpirySmsReminders(ctx.db, ctx.ports.notify, now)],
       ["pickupRetries", () => fulfillment.sweepUnscheduledMpPickups(ctx.db, ctx.ports.logistics, now)],
       ["wxShippingRetries", () => fulfillment.sweepPendingWeChatShippingUploads(ctx.db, ctx.ports.shipping, now)],
-      ["stuckRefunds", () => mall.reconcileStuckRefundingDocs(ctx.db, ctx.ports.payment, now, { logisticsPort: ctx.ports.logistics })],
+      ["stuckRefunds", () => runStuckRefundDrain(ctx, now, 25_000)],
       ["stateWatch", () => sweepStaleStates(ctx.db, now)],
       ["workstationHeartbeat", async () => {
         const hbDoc = await ctx.db.get<SystemConfigDoc>(COLLECTIONS.CONFIG, "workstationHeartbeat");
@@ -749,10 +603,13 @@ export const routes = {
         }
         const ageMs = Math.max(0, now - lastHeartbeatAt);
         const ageMin = Number((ageMs / 60_000).toFixed(1));
+        const pulseRes = await deliverWorkstationPulseAttention({ ctx, now, hb, shopId });
+        if (pulseRes.errors.length > 0) alertDeliveryErrors.workstationPulse = pulseRes.errors.join("; ").slice(0, 400);
         const criticalHaltReason = trimmedStr(hb.criticalHaltReason);
         const criticalHaltAt = typeof hb.criticalHaltAt === "number" ? hb.criticalHaltAt : undefined;
+        let criticalHaltRes: { alerted: boolean; deduped: boolean; smsSent: boolean; webhookSent: boolean; alertError?: string } | undefined;
         if (criticalHaltReason && criticalHaltAt !== undefined) {
-          const res = await deliverWorkstationIncidentAlert({
+          criticalHaltRes = await deliverWorkstationIncidentAlert({
             ctx,
             now,
             hb,
@@ -774,15 +631,18 @@ export const routes = {
             shopId,
             alertPayload: { shopId, criticalHaltAt, criticalHaltReason },
           });
-          if (res.alertError) alertDeliveryErrors.workstationHeartbeatAlert = res.alertError;
-          if (res.deduped) {
-            return { checked: true, stale: ageMs > WORKSTATION_HEARTBEAT_STALE_MS, ageMin, criticalHalt: true, alerted: false, deduped: true };
+          if (criticalHaltRes.alertError) alertDeliveryErrors.workstationHeartbeatAlert = criticalHaltRes.alertError;
+          // Only return early when heartbeat is still fresh; if workstation also went offline (stale), fall through to offline outage alerting.
+          if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
+            if (criticalHaltRes.deduped) {
+              return { checked: true, stale: false, ageMin, criticalHalt: true, alerted: pulseRes.alerted, deduped: !pulseRes.alerted };
+            }
+            return { checked: true, stale: false, ageMin, criticalHalt: true, alerted: true, smsSent: criticalHaltRes.smsSent, webhookSent: criticalHaltRes.webhookSent };
           }
-          return { checked: true, stale: ageMs > WORKSTATION_HEARTBEAT_STALE_MS, ageMin, criticalHalt: true, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
         }
         const prodStandbyStale = hb.autopilotEnabled === false && isProdEnv && ageMs > WORKSTATION_PROD_STANDBY_MAX_MS;
-        if (hb.autopilotEnabled === false && !prodStandbyStale) {
-          return { checked: true, stale: false, alerted: false };
+        if (hb.autopilotEnabled === false && !prodStandbyStale && !criticalHaltRes) {
+          return { checked: true, stale: false, alerted: pulseRes.alerted };
         }
         if (ageMs <= WORKSTATION_HEARTBEAT_STALE_MS) {
           const riskPausedSinceAt = typeof hb.riskPausedSinceAt === "number" ? hb.riskPausedSinceAt : undefined;
@@ -812,13 +672,13 @@ export const routes = {
               alertPayload: { shopId, riskPausedSinceAt, pausedMin, riskReason },
             });
             if (res.alertError) alertDeliveryErrors.workstationHeartbeatAlert = res.alertError;
-            if (res.deduped) return { checked: true, stale: false, ageMin, riskPaused: true, alerted: false, deduped: true };
+            if (res.deduped) return { checked: true, stale: false, ageMin, riskPaused: true, alerted: pulseRes.alerted, deduped: !pulseRes.alerted };
             return { checked: true, stale: false, ageMin, riskPaused: true, pausedMin, alerted: true, smsSent: res.smsSent, webhookSent: res.webhookSent };
           }
-          if (hb.autopilotEnabled !== true) return { checked: true, stale: false, alerted: false };
-          return { checked: true, stale: false, ageMin, alerted: false };
+          if (hb.autopilotEnabled !== true) return { checked: true, stale: false, alerted: pulseRes.alerted };
+          return { checked: true, stale: false, ageMin, alerted: pulseRes.alerted };
         }
-        if (hb.autopilotEnabled !== true && !prodStandbyStale) {
+        if (hb.autopilotEnabled !== true && !prodStandbyStale && !criticalHaltRes) {
           return { checked: true, stale: false, alerted: false };
         }
         const staleMsg = prodStandbyStale
@@ -844,11 +704,21 @@ export const routes = {
           webhookTitle: "无限天真 · 发件工作站失联告警",
           webhookMessage: staleMsg,
           shopId,
-          alertPayload: { shopId, lastHeartbeatAt, ageMin, ...(prodStandbyStale ? { prodStandbyStale: true } : {}) },
+          alertPayload: { shopId, lastHeartbeatAt, ageMin, ...(prodStandbyStale ? { prodStandbyStale: true } : {}), ...(criticalHaltRes ? { criticalHaltReason } : {}) },
         });
         if (outageRes.alertError) alertDeliveryErrors.workstationHeartbeatAlert = outageRes.alertError;
-        if (outageRes.deduped) return { checked: true, stale: true, ageMin, alerted: false, deduped: true };
-        return { checked: true, stale: true, ageMin, alerted: true, smsSent: outageRes.smsSent, webhookSent: outageRes.webhookSent };
+        if (outageRes.deduped && !(criticalHaltRes && !criticalHaltRes.deduped)) {
+          return { checked: true, stale: true, ageMin, ...(criticalHaltRes ? { criticalHalt: true } : {}), alerted: false, deduped: true };
+        }
+        return {
+          checked: true,
+          stale: true,
+          ageMin,
+          ...(criticalHaltRes ? { criticalHalt: true } : {}),
+          alerted: true,
+          smsSent: outageRes.smsSent || Boolean(criticalHaltRes?.smsSent),
+          webhookSent: outageRes.webhookSent || Boolean(criticalHaltRes?.webhookSent),
+        };
       }],
       ["scheduledCronCatchup", async () => {
         const ymd = formatCstCompactYmd(now);

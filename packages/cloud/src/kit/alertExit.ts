@@ -14,6 +14,7 @@ import {
   type NotificationDoc,
   type SystemConfigDoc,
 } from "@wxtz/shared";
+import { runBounded } from "./concurrency.ts";
 import { extractConfigPayload, mergeSystemConfig, readConfigValue, resolveCloudAlertWebhookUrl } from "./config.ts";
 import type { DbAdapter } from "./db.ts";
 import { recordDeadLetter, resolveDeadLetter } from "./resilience.ts";
@@ -465,7 +466,35 @@ export interface DrainAlertOutboxResult {
   errors: string[];
 }
 
-export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise<DrainAlertOutboxResult> {
+function resolveNotificationOutboxSchedule(pl: Record<string, unknown>, createdAt: number): {
+  prevAttempts: number;
+  firstFailedAt: number;
+  nextRetryAt: number;
+} {
+  const prevAttempts = typeof pl.attempts === "number" && Number.isSafeInteger(pl.attempts) && pl.attempts >= 0 ? pl.attempts : 0;
+  const firstFailedAt = typeof pl.firstFailedAt === "number" && Number.isFinite(pl.firstFailedAt) && pl.firstFailedAt > 0 ? pl.firstFailedAt : createdAt;
+  const lastAttemptAt = typeof pl.lastAttemptAt === "number" && Number.isFinite(pl.lastAttemptAt) && pl.lastAttemptAt > 0 ? pl.lastAttemptAt : 0;
+  const nextRetryAt =
+    typeof pl.nextRetryAt === "number" && Number.isFinite(pl.nextRetryAt) && pl.nextRetryAt > 0
+      ? pl.nextRetryAt
+      : lastAttemptAt > 0
+        ? lastAttemptAt + computeAlertBackoffMs(Math.max(1, prevAttempts))
+        : 0;
+  return { prevAttempts, firstFailedAt, nextRetryAt };
+}
+
+function isNotificationOutboxDue(doc: NotificationDoc, nowUtcMs: number): boolean {
+  const pl = (doc.payload ?? {}) as Record<string, unknown>;
+  const { firstFailedAt, nextRetryAt } = resolveNotificationOutboxSchedule(pl, doc.createdAt);
+  if (firstFailedAt > 0 && nowUtcMs - firstFailedAt > ALERT_OUTBOX_MAX_WINDOW_MS) return true;
+  return nextRetryAt <= nowUtcMs;
+}
+
+export async function drainAlertOutbox(
+  db: DbAdapter,
+  nowUtcMs: number,
+  opts: { maxDurationMs?: number; concurrency?: number } = {},
+): Promise<DrainAlertOutboxResult> {
   let checkedCount = 0;
   let retriedCount = 0;
   let deliveredCount = 0;
@@ -473,14 +502,17 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
   let expiredCount = 0;
   let backoffSkippedCount = 0;
   const errors: string[] = [];
+  const deadline = Date.now() + Math.max(1_000, opts.maxDurationMs ?? 35_000);
+  const concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 4)));
 
   // 1. Config-backed outbox entries (dailyReconcileWebhook_*, dailyDueWebhook_*, cronFailWebhook_*, cronExhaustedWebhook_*, etc.)
   const configOutboxDocs = await db.findWhere<SystemConfigDoc>(COLLECTIONS.CONFIG, {}, isOutboxConfigDoc);
-  for (const doc of configOutboxDocs) {
+  await runBounded(configOutboxDocs, concurrency, async (doc) => {
+    if (Date.now() >= deadline) return;
     checkedCount += 1;
     const dedupKey = doc._id;
     const storedPayload = parseStoredAlertWebhookPayload(readConfigValue<unknown>(doc, "payload", null));
-    if (!storedPayload) continue;
+    if (!storedPayload) return;
 
     const prevAttemptsRaw = readConfigValue<unknown>(doc, "attempts", 0);
     const prevAttempts = typeof prevAttemptsRaw === "number" && Number.isSafeInteger(prevAttemptsRaw) && prevAttemptsRaw >= 0 ? prevAttemptsRaw : 0;
@@ -516,13 +548,13 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
         nowUtcMs,
       });
       expiredCount += 1;
-      continue;
+      return;
     }
 
     if (nextRetryAt > nowUtcMs) {
       backoffSkippedCount += 1;
       stillPendingCount += 1;
-      continue;
+      return;
     }
 
     const claimed = await db.atomicUpdate<SystemConfigDoc>(
@@ -540,7 +572,7 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
         return { ...merged, _id: dedupKey, value: merged, updatedBy: "system_cron", updatedAt: nowUtcMs };
       },
     );
-    if (!claimed.updated || !claimed.doc) continue;
+    if (!claimed.updated || !claimed.doc) return;
 
     retriedCount += 1;
     const whRes = await dispatchToChannels(db, storedPayload);
@@ -602,31 +634,24 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
       }
       stillPendingCount += 1;
     }
-  }
+  });
 
   // 2. Notification-backed outbox entries (watchdog errors, DLQ alerts, analytics/restock alerts, etc.)
   const notifOutboxDocs = await db.findWhere<NotificationDoc>(
     COLLECTIONS.NOTIFICATIONS,
     { channel: "system_alert", scene: ALERT_OUTBOX_SCENE, status: "queued" },
-    undefined,
+    (doc) => isNotificationOutboxDue(doc, nowUtcMs),
     { limit: 100 },
   );
-  for (const doc of notifOutboxDocs) {
+  await runBounded(notifOutboxDocs, concurrency, async (doc) => {
+    if (Date.now() >= deadline) return;
     checkedCount += 1;
     const pl = (doc.payload ?? {}) as Record<string, unknown>;
     const dedupKey = trimmedStr(pl.dedupKey) || doc._id;
     const storedPayload = parseStoredAlertWebhookPayload(pl.payload);
-    if (!storedPayload) continue;
+    if (!storedPayload) return;
 
-    const prevAttempts = typeof pl.attempts === "number" && Number.isSafeInteger(pl.attempts) && pl.attempts >= 0 ? pl.attempts : 0;
-    const firstFailedAt = typeof pl.firstFailedAt === "number" && Number.isFinite(pl.firstFailedAt) && pl.firstFailedAt > 0 ? pl.firstFailedAt : doc.createdAt;
-    const lastAttemptAt = typeof pl.lastAttemptAt === "number" && Number.isFinite(pl.lastAttemptAt) && pl.lastAttemptAt > 0 ? pl.lastAttemptAt : 0;
-    const nextRetryAt =
-      typeof pl.nextRetryAt === "number" && Number.isFinite(pl.nextRetryAt) && pl.nextRetryAt > 0
-        ? pl.nextRetryAt
-        : lastAttemptAt > 0
-          ? lastAttemptAt + computeAlertBackoffMs(Math.max(1, prevAttempts))
-          : 0;
+    const { prevAttempts, firstFailedAt, nextRetryAt } = resolveNotificationOutboxSchedule(pl, doc.createdAt);
     const effectiveDlqId = trimmedStr(pl.dlqId) || `dlq_alert_${sanitizeKey(dedupKey)}`;
 
     if (firstFailedAt > 0 && nowUtcMs - firstFailedAt > ALERT_OUTBOX_MAX_WINDOW_MS) {
@@ -651,13 +676,13 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
         nowUtcMs,
       });
       expiredCount += 1;
-      continue;
+      return;
     }
 
     if (nextRetryAt > nowUtcMs) {
       backoffSkippedCount += 1;
       stillPendingCount += 1;
-      continue;
+      return;
     }
 
     const claimed = await db.atomicUpdate<NotificationDoc>(
@@ -675,7 +700,7 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
         updatedAt: nowUtcMs,
       }),
     );
-    if (!claimed.updated || !claimed.doc) continue;
+    if (!claimed.updated || !claimed.doc) return;
 
     retriedCount += 1;
     const whRes = await dispatchToChannels(db, storedPayload);
@@ -725,7 +750,7 @@ export async function drainAlertOutbox(db: DbAdapter, nowUtcMs: number): Promise
       }
       stillPendingCount += 1;
     }
-  }
+  });
 
   return { checkedCount, retriedCount, deliveredCount, stillPendingCount, expiredCount, backoffSkippedCount, errors };
 }

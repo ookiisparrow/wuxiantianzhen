@@ -230,3 +230,24 @@ ${FRONTIER_CLASSIFIER_JS}
   return { installed: Boolean(hook.hookedFws && hook.hookedFws === fws), wsReadyState, events };
 })()`;
 }
+
+export function buildFrontierDrainPageBody(loginUrlRegexLiteral: string): string {
+  return `
+let curHref = "";
+try { curHref = await page.evaluate(() => location.href); } catch (err) { console.warn("[frontier] read href failed:", err?.message || err); }
+if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
+if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/")) {
+  try {
+    await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 15000 });
+    await sleep(600);
+    curHref = await page.evaluate(() => location.href);
+  } catch (err) {
+    console.warn("[frontier] recover doudian page failed:", err?.message || err);
+  }
+  if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
+}
+const out = { installed: false, wsReadyState: null, events: [] };
+if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/")) return out;
+try { return await page.evaluate(() => ${buildFrontierInstallAndDrainSnippet()}); }
+catch (err) { console.warn("[frontier] drain failed:", err?.message || err); return out; }`;
+}

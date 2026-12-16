@@ -429,9 +429,17 @@ test("P0-2.3: scripts/doctor.mjs evaluateProdAlertWebhookReadiness detects cloud
   assert.equal(cachedCloudOff.ok, false);
   assert.match(cachedCloudOff.detail, /source=env/);
 
-  // Live cloud enabled: true && hasUrl: true passes
-  const cloudOk = evaluateProdAlertWebhookReadiness({
+  // Live cloud enabled: true && hasUrl: true requires local workstation webhook URL too (M7-04)
+  const cloudOnlyNoLocal = evaluateProdAlertWebhookReadiness({
     env: {},
+    wsConfigs: [],
+    cloudAlertWebhook: { enabled: true, hasUrl: true, source: "db" },
+  });
+  assert.equal(cloudOnlyNoLocal.ok, false);
+  assert.match(cloudOnlyNoLocal.detail, /本机工作站未配置 alertWebhookUrl/);
+
+  const cloudOk = evaluateProdAlertWebhookReadiness({
+    env: validEnv,
     wsConfigs: [],
     cloudAlertWebhook: { enabled: true, hasUrl: true, source: "db" },
   });

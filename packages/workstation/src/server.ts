@@ -26,6 +26,7 @@ import {
   type ProdSwitchStatusSnapshot,
   type WorkstationConfig,
 } from "./autopilotEngine.ts";
+import { isBlockedProdCredentialWipe } from "./engine/livenessGuard.ts";
 import { BrowserSession } from "./browserSession.ts"; import { SalesChannelAdapter } from "./channelRouter.ts";
 import { DoudianEgoCdpDriver, type WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiConfig } from "./drivers/openApiDriver.ts";
@@ -1155,10 +1156,8 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
     if (typeof body.cloudAdminToken === "string") body.cloudAdminToken = body.cloudAdminToken.trim();
     if (typeof body.deviceId === "string") body.deviceId = body.deviceId.trim();
     if (typeof body.deviceRefreshToken === "string") body.deviceRefreshToken = body.deviceRefreshToken.trim();
-    const preserveProdProfileCreds =
-      body.cloudAdminToken === undefined &&
-      body.deviceRefreshToken === undefined &&
-      body.deviceId === undefined;
+    if (isBlockedProdCredentialWipe({ prodEndpointLocked: liveBefore.prodEndpointLocked, isProdEndpoint: inferEnvStageFromUrl(liveBefore.cloudEndpointUrl) === "prod", bodyProdEndpointLocked: body.prodEndpointLocked, allowCredentialClear: body.allowCredentialClear, liveAdminToken: liveBefore.cloudAdminToken, liveRefreshToken: liveBefore.deviceRefreshToken, bodyAdminToken: body.cloudAdminToken, bodyRefreshToken: body.deviceRefreshToken })) return sendJson(res, 409, { ok: false, code: "PROD_ENDPOINT_LOCKED", message: "生产防劫持锁已开启，禁止直接清空运行中工作站的正式云端凭证" });
+    const preserveProdProfileCreds = body.cloudAdminToken === undefined && body.deviceRefreshToken === undefined && body.deviceId === undefined;
     let snap: ReturnType<WorkstationAutopilotEngine["updateConfig"]>;
     preserveProdProfileCredsInPersist = preserveProdProfileCreds;
     try {

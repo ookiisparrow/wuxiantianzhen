@@ -96,8 +96,10 @@ export function renderAuthModalBody() {
   const errHtml = STATE.authInlineError
     ? `<div id="authInlineError" class="field-error" role="alert">${esc(STATE.authInlineError)}</div>`
     : "";
+  const defaultPersist30d = Boolean(STATE.wsOnline || STATE.pendingProdSwitchAfterLogin);
+  const persistChecked = STATE.authIssue30dDevice === true || (STATE.authIssue30dDevice === undefined && defaultPersist30d);
   const persistHtml = showPersist30d
-    ? `<label class="inline-chk fs-xs"><input type="checkbox" id="chkAuthPersist30d" ${STATE.authIssue30dDevice !== false ? "checked" : ""} /><span>同时签发 30 天免密设备凭证并写入本机电脑助手</span></label>`
+    ? `<label class="inline-chk fs-xs"><input type="checkbox" id="chkAuthPersist30d" ${persistChecked ? "checked" : ""} /><span>同时签发 30 天免密设备凭证并写入本机电脑助手</span></label>`
     : "";
   const submitLabel = STATE.pendingProdSwitchAfterLogin ? "验证口令并切回正式云端" : "验证口令并登录";
   el.innerHTML = isAdminAuthed()

@@ -71,11 +71,16 @@ export function evaluateProdAlertWebhookReadiness({ env = {}, wsConfigs = [], cl
   const alertEnabledEnv = readEnvInput(env, "WXTZ_ALERT_WEBHOOK_ENABLED").toLowerCase();
   const cfgList = Array.isArray(wsConfigs) ? wsConfigs : [];
   let wsAlertDisabled = false;
+  let wsAlertUrl = "";
   let cachedCloudWh = null;
   for (const wsCfg of cfgList) {
     if (!wsCfg || typeof wsCfg !== "object") continue;
     if (wsCfg?.config?.alertWebhookEnabled === false || wsCfg?.alertWebhookEnabled === false) {
       wsAlertDisabled = true;
+    }
+    if (!wsAlertUrl) {
+      const candidate = wsCfg?.config?.alertWebhookUrl ?? wsCfg?.alertWebhookUrl;
+      if (typeof candidate === "string" && candidate.trim()) wsAlertUrl = candidate.trim();
     }
     if (!cachedCloudWh) {
       const candidate = wsCfg?.cloudSettings?.alertWebhook ?? wsCfg?.config?.cloudSettings?.alertWebhook;
@@ -89,6 +94,25 @@ export function evaluateProdAlertWebhookReadiness({ env = {}, wsConfigs = [], cl
     };
   }
   const effectiveCloudWh = cloudAlertWebhook && typeof cloudAlertWebhook === "object" ? cloudAlertWebhook : cachedCloudWh;
+  const effectiveLocalUrl = alertUrl || wsAlertUrl;
+  const localUrlCheck = (() => {
+    if (!effectiveLocalUrl) {
+      return { ok: false, detail: "本机工作站未配置 alertWebhookUrl（或 WXTZ_ALERT_WEBHOOK_URL），工作站独有高危告警会被丢弃" };
+    }
+    if (!/^https:\/\//i.test(effectiveLocalUrl)) {
+      return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+    }
+    try {
+      const u = new URL(effectiveLocalUrl);
+      if (u.protocol !== "https:") return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+      if (isPrivateOrTunnelHostname(u.hostname)) {
+        return { ok: false, detail: `WXTZ_ALERT_WEBHOOK_URL 不能指向本机/内网/临时隧道地址（${u.hostname}）` };
+      }
+      return { ok: true, detail: "本机工作站告警通道地址有效" };
+    } catch {
+      return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
+    }
+  })();
   if (effectiveCloudWh) {
     const source = String(effectiveCloudWh.source ?? "unknown").trim() || "unknown";
     if (effectiveCloudWh.enabled === false) {
@@ -104,30 +128,17 @@ export function evaluateProdAlertWebhookReadiness({ env = {}, wsConfigs = [], cl
       };
     }
     if (effectiveCloudWh.enabled === true && effectiveCloudWh.hasUrl === true) {
+      if (!localUrlCheck.ok) {
+        return { ok: false, detail: `云端告警通道已生效（source=${source}），但${localUrlCheck.detail}` };
+      }
       return {
         ok: true,
-        detail: `云端告警通道已生效（source=${source}）`,
+        detail: `云端告警通道已生效（source=${source}），本机工作站告警通道地址有效`,
       };
     }
   }
-  if (/^https:\/\//i.test(alertUrl)) {
-    try {
-      const u = new URL(alertUrl);
-      if (u.protocol !== "https:") {
-        return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
-      }
-      if (isPrivateOrTunnelHostname(u.hostname)) {
-        return { ok: false, detail: `WXTZ_ALERT_WEBHOOK_URL 不能指向本机/内网/临时隧道地址（${u.hostname}）` };
-      }
-      return { ok: true, detail: "已配置公网 https:// 手机提醒机器人地址且告警已启用" };
-    } catch {
-      return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
-    }
-  }
-  if (alertUrl) {
-    return { ok: false, detail: "WXTZ_ALERT_WEBHOOK_URL 必须为合法 https:// 地址" };
-  }
-  return { ok: false, detail: "未配置 WXTZ_ALERT_WEBHOOK_URL" };
+  if (!localUrlCheck.ok) return { ok: false, detail: localUrlCheck.detail };
+  return { ok: true, detail: "已配置公网 https:// 手机提醒机器人地址且告警已启用" };
 }
 
 const sh = (cmd) => { try { return execSync(cmd, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return ""; } };

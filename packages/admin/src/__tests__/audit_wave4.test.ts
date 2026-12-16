@@ -219,7 +219,7 @@ test("[A-03] dev-server uses ephemeral random secrets, enforces JSON Content-Typ
   } finally { child.kill("SIGTERM"); await new Promise((r) => setTimeout(r, 200)); fs.rmSync(tmpDir, { recursive: true, force: true }); }
 });
 
-test("[A-05] performAdminLogout scrubs STATE & clears workstation cloudAdminToken; logged-out view hides right autopilot sidebar; web login sets persistDevice: false", async () => {
+test("[A-05] performAdminLogout scrubs browser STATE without wiping workstation daemon token; logged-out view hides right autopilot sidebar; web login sets persistDevice: false", async () => {
   const wsPayloads: any[] = [];
   await withEnv({
     dom: true,
@@ -234,7 +234,7 @@ test("[A-05] performAdminLogout scrubs STATE & clears workstation cloudAdminToke
       tickets: [{ _id: "t1", content: "敏感工单" }], tasks: [{ id: "rev:1", title: "审照" }], logs: [{ t: "10:00", txt: "敏感日志" }],
     });
     await performAdminLogout();
-    assert.deepEqual([wsPayloads, STATE.adminToken, STATE.overview, STATE.settings, STATE.weavers, STATE.tickets, STATE.tasks, STATE.logs], [[{ cloudAdminToken: "" }], "", null, null, [], [], [], []]);
+    assert.deepEqual([wsPayloads, STATE.adminToken, STATE.overview, STATE.settings, STATE.weavers, STATE.tickets, STATE.tasks, STATE.logs], [[], "", null, null, [], [], [], []]);
     assert.doesNotMatch(dom!.appRoot.innerHTML, /rightAutopilotAside|data-wave=/);
     const db = new InMemoryDb(), ports = createMockExternalPorts();
     const res = await dispatchCloudAction(

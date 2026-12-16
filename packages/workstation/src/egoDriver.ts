@@ -39,7 +39,7 @@ import {
   type StockWriteOutcomeValue,
 } from "./ego/bookingOutcome.ts";
 import { buildExportTriggerScriptSnippet, classifyExportVerifyGate, finalizeExportTriggerResult } from "./ego/exportCenterDriver.ts";
-import { buildFrontierInstallAndDrainSnippet, classifyFrontierPayload } from "./ego/frontierListener.ts";
+import { buildFrontierDrainPageBody, buildFrontierInstallAndDrainSnippet, classifyFrontierPayload } from "./ego/frontierListener.ts";
 import { CDP_PASSIVE_DRAIN_SNIPPET_JS, CDP_RESPONSE_GUARD_JS } from "./ego/responseGuard.ts";
 import {
   DOM_HELPERS_JS,
@@ -922,6 +922,7 @@ ${cfg.customFinishSnippet ?? (cfg.skipFinish ? "" : `if (_keepPage) { if (global
 fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(${cfg.captchaExpr !== undefined ? "{ ..._out, _forensics: _forensicsSnap }" : "_out"}), "utf8");`,
       { timeoutMs: cfg.timeoutMs, retryOnSleep: cfg.retryOnSleep, ...(cfg.ratePath ? { beforeInvoke: () => nodeLimiter.acquire(cfg.ratePath!) } : {}) },
     );
+    if (consecutiveUnverifiedRestarts > 0) consecutiveUnverifiedRestarts = 0;
     return cfg.forensicsSource ? ingestTransportForensics(cfg.forensicsSource, raw, cfg.riskFlags?.(raw)) : raw;
   }
 
@@ -1572,13 +1573,7 @@ return {};`,
 
     async drainFrontierEvents() {
       return runEgoPage<{ installed: boolean; wsReadyState: number | null; events: FrontierPushEvent[]; authRedirected?: boolean }>({
-        timeoutMs: 15_000, retryOnSleep: true,
-        buildBody: () => `
-const curHref = await page.evaluate(() => location.href).catch(() => "");
-if (curHref && ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
-const out = { installed: false, wsReadyState: null, events: [] };
-return curHref && curHref.startsWith("https://fxg.jinritemai.com/")
-  ? await page.evaluate(() => ${buildFrontierInstallAndDrainSnippet()}).catch(() => out) : out;`,
+        timeoutMs: 25_000, retryOnSleep: true, buildBody: () => buildFrontierDrainPageBody(DOUDIAN_LOGIN_URL_RE.toString()),
       });
     },
 

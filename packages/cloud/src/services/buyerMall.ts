@@ -311,21 +311,7 @@ export async function handleWxPaySuccessWebhook(
   }
   return txResult ?? findExistingMpPackageOrThrow(db, params.orderId, deterministicPkgId);
 }
-export async function sweepExpiredUnpaidOrders(
-  db: DbAdapter, nowUtcMs: number = Date.now(), opts: { ttlMs?: number; limit?: number } = {},
-): Promise<{ closedOrders: number; releasedStockUnits: number }> {
-  const cutoff = nowUtcMs - (opts.ttlMs ?? (STOCK_RESERVE_TTL_MS + UNPAID_ORDER_CLOSE_GRACE_MS));
-  const expiredOrders = await db.findWhere<OrderDoc>(COLLECTIONS.ORDERS, { status: "unpaid", createdAt: { $lte: cutoff } }, undefined, { orderBy: { field: "createdAt", direction: "asc" }, limit: Math.max(1, Math.trunc(opts.limit ?? 100)) });
-  if (expiredOrders.length === 0) return { closedOrders: 0, releasedStockUnits: 0 };
-  let closedOrders = 0, releasedStockUnits = 0;
-  await runBounded(expiredOrders, BATCH_CONCURRENCY, async (ord) => {
-    if (!(await db.atomicUpdate<OrderDoc>(COLLECTIONS.ORDERS, ord._id, (cur) => cur.status === "unpaid" && cur.createdAt <= cutoff, (cur) => ({ ...cur, status: "closed", updatedAt: nowUtcMs }))).updated) return;
-    closedOrders++;
-    await db.atomicUpdate<PaymentDoc>(COLLECTIONS.PAYMENTS, paymentId(ord._id), (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
-    if (ord.reservedStockDocId) releasedStockUnits += await releaseStockReservationForOrderOrPackage(db, { orderIds: [ord._id], nowUtcMs });
-  });
-  return { closedOrders, releasedStockUnits };
-}
+export { sweepExpiredUnpaidOrders } from "./buyerMall/sweeps.ts";
 export async function requestMpBuyerRefund(
   db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: RefundDoc["trigger"]; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
 ): Promise<RefundDoc> {
@@ -606,12 +592,25 @@ export async function resolvePendingRefundByAdmin(
   return completedRef;
 }
 export async function reconcileStuckRefundingDocs(
-  db: DbAdapter, paymentPort: Pick<PaymentPort, "initiateRefund" | "queryRefund">, nowUtcMs: number = Date.now(), opts: { minAgeMs?: number; limit?: number; logisticsPort?: LogisticsPort } = {},
-): Promise<{ checked: number; completed: number; failed: number; stillProcessing: number; errors: Array<{ refundId: string; error: string }> }> {
-  const stuck = await db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { status: "refunding", createdAt: { $lte: nowUtcMs - (opts.minAgeMs ?? 5 * MINUTE_MS) } }, undefined, { orderBy: { field: "createdAt", direction: "asc" }, limit: Math.max(1, Math.trunc(opts.limit ?? 50)) });
+  db: DbAdapter,
+  paymentPort: Pick<PaymentPort, "initiateRefund" | "queryRefund">,
+  nowUtcMs: number = Date.now(),
+  opts: { minAgeMs?: number; limit?: number; logisticsPort?: LogisticsPort; excludeIds?: ReadonlySet<string>; maxDurationMs?: number } = {},
+): Promise<{ checked: number; completed: number; failed: number; stillProcessing: number; errors: Array<{ refundId: string; error: string }>; processedIds: string[] }> {
+  const limit = Math.max(1, Math.trunc(opts.limit ?? 50));
+  const stuck = await db.findWhere<RefundDoc>(
+    COLLECTIONS.REFUNDS,
+    { status: "refunding", createdAt: { $lte: nowUtcMs - (opts.minAgeMs ?? 5 * MINUTE_MS) } },
+    opts.excludeIds?.size ? (r) => !opts.excludeIds!.has(r._id) : undefined,
+    { orderBy: { field: "createdAt", direction: "asc" }, limit },
+  );
+  const deadline = opts.maxDurationMs ? Date.now() + Math.max(500, opts.maxDurationMs) : undefined;
   let completed = 0, failed = 0, stillProcessing = 0;
   const errors: Array<{ refundId: string; error: string }> = [];
+  const processedIds: string[] = [];
   for (const ref of stuck) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
+    processedIds.push(ref._id);
     try {
       const res = await resolvePendingRefundByAdmin(db, { refundId: ref._id, adminUserId: "system_refund_reconciler", approve: true, paymentPort, logisticsPort: opts.logisticsPort, nowUtcMs });
       if (res.status === "succeeded") completed++; else if (res.status === "refunding") stillProcessing++; else failed++;
@@ -651,7 +650,7 @@ export async function reconcileStuckRefundingDocs(
       });
     }
   }
-  return { checked: stuck.length, completed, failed, stillProcessing, errors };
+  return { checked: processedIds.length, completed, failed, stillProcessing, errors, processedIds };
 }
 export async function recordDouyinReturnAtStation(
   db: DbAdapter, params: { packageId: string; adminUserId: string; advanceRatioBp?: number; advanceFen?: number; reason?: string; nowUtcMs?: number },

@@ -66,6 +66,7 @@ import {
   MAX_DESKTOP_NOTIFY_KEYS,
   buildCloudHeartbeatPayload,
   evaluateCloudCronStaleness,
+  filterActiveExceptionsAfterMaintenance,
   formatAlertDeliveryRecord,
   isBrowserDisconnectError,
   isCriticalHaltException,
@@ -635,7 +636,7 @@ export class WorkstationAutopilotEngine {
       return this.getSnapshot();
     }
     const timerAffectingChanged = changedKeys.some(
-      (k) => k === "autopilotEnabled" || k === "syncIntervalMin" || k === "enableFrontierPush" || k === "autoResumeAfterVerify" || k === "deviceRefreshToken",
+      (k) => k === "autopilotEnabled" || k === "syncIntervalMin" || k === "enableFrontierPush" || k === "autoResumeAfterVerify" || k === "deviceRefreshToken" || k === "cloudAdminToken",
     );
     if (timerAffectingChanged) this.restartScheduleIfNeeded();
     if (switchedToFullAuto && this.config.autopilotEnabled && !this.riskPaused && !this.manualStopped && !this.disposed) {
@@ -667,8 +668,8 @@ export class WorkstationAutopilotEngine {
   stop(): WorkstationStateSnapshot {
     const wasAutopilot = this.config.autopilotEnabled;
     this.manualStopped = true;
-    this.clearTimers();
     this.config.autopilotEnabled = false;
+    this.restartScheduleIfNeeded(true);
     this.abortRequested = this.running;
     if (!this.running) this.phase = "idle";
     this.currentTaskText = this.running ? "正在安全中止当前任务..." : "已暂停自动巡航";
@@ -928,10 +929,12 @@ export class WorkstationAutopilotEngine {
       this.exceptions = this.exceptions.filter((e) => !(e.kind === "system_error" && e.title === "手机告警 Webhook 推送失败"));
     } else {
       this.log("warn", `手机告警 Webhook 推送失败（${kind}）：${out.errText}`);
-      this.pushException({
-        kind: "system_error", severity: "warn", title: "手机告警 Webhook 推送失败",
-        detail: `最近一次告警推送（${kind}）失败：${out.errText}。请检查飞书/企微/钉钉机器人地址与网络连通性。`,
-      });
+      if (res.skippedReason !== "no_url" || this.hasCloudCredentials()) {
+        this.pushException({
+          kind: "system_error", severity: "warn", title: "手机告警 Webhook 推送失败",
+          detail: `最近一次告警推送（${kind}）失败：${out.errText}。请检查飞书/企微/钉钉机器人地址与网络连通性。`,
+        });
+      }
     }
     this.emit();
   }
@@ -989,6 +992,7 @@ export class WorkstationAutopilotEngine {
       .then(() => this.opts.egoDriver.recoverBrowserNetwork({ allowAppRestart: true }))
       .then((recRes) => {
         if (recRes?.recovered) {
+          this.consecutiveBrowserFailures = 0;
           this.log("ok", `浏览器自动自愈恢复成功（阶段：${recRes.stage}）：${recRes.detail}`);
           this.clearBrowserDisconnectedCards();
           this.emit();
@@ -1028,6 +1032,8 @@ export class WorkstationAutopilotEngine {
 
   async sendCloudHeartbeat(): Promise<boolean> {
     if (!this.cloud || !this.hasCloudCredentials() || this.riskPaused?.source === "cloud") return false;
+    const filteredEx = filterActiveExceptionsAfterMaintenance(this.exceptions, this.nowFn());
+    if (filteredEx.length !== this.exceptions.length) { this.exceptions = filteredEx; this.emit(); }
     const hbBuilt = buildCloudHeartbeatPayload({
       shopId: this.config.doudianShopId, autopilotEnabled: this.config.autopilotEnabled, running: this.isRunning(),
       phase: this.phase, riskPaused: this.riskPaused,
@@ -1809,37 +1815,24 @@ export class WorkstationAutopilotEngine {
   }
 
   private restartScheduleIfNeeded(skipImmediateHeartbeat = false): void {
-    this.clearTimers();
-    if (this.disposed || !this.config.autopilotEnabled) return;
-    const mkTimer = (fn: () => Promise<unknown>, ms: number) => {
-      const t = setInterval(() => { if (!this.disposed && !this.isRunning() && !this.riskPaused) void fn().catch(() => {}); }, ms);
-      t.unref(); return t;
-    };
+    this.clearTimers(); if (this.disposed) return;
+    if (this.cloud && this.hasCloudCredentials()) { const hb = setInterval(() => { if (!this.disposed) void this.sendCloudHeartbeat().catch(() => {}); }, CLOUD_HEARTBEAT_INTERVAL_MS); hb.unref(); this.heartbeatTimer = hb; }
+    if (!this.config.autopilotEnabled) return;
+    const mkTimer = (fn: () => Promise<unknown>, ms: number) => { const t = setInterval(() => { if (!this.disposed && !this.isRunning() && !this.riskPaused) void fn().catch(() => {}); }, ms); t.unref(); return t; };
     this.timer = mkTimer(() => this.runOrdersAndStockCruise(), Math.max(5, Math.min(120, this.config.syncIntervalMin)) * 60_000);
     this.dailyClockTimer = mkTimer(() => this.tickDailySchedule(), 60_000);
     if (this.config.enableFrontierPush !== false) this.frontierTimer = mkTimer(() => this.pollFrontierPush(), 15_000);
-    const hb = setInterval(() => { if (!this.disposed) void this.sendCloudHeartbeat().catch(() => {}); }, CLOUD_HEARTBEAT_INTERVAL_MS);
-    hb.unref();
-    this.heartbeatTimer = hb;
     if (!skipImmediateHeartbeat) void this.sendCloudHeartbeat().catch(() => {});
     this.scheduleNextRiskRecoveryProbe();
   }
 
   private hydrateDailySlotFailures(raw?: Partial<Record<DailyScheduleSlot, PersistedDailySlotFailure>>): void {
-    this.dailySlotFailures = {};
-    if (!raw) return;
+    this.dailySlotFailures = {}; if (!raw) return;
     for (const slot of ["reconcile", "morning_dispatch", "dispatch"] as const) {
-      const st = raw[slot];
-      if (!st) continue;
-      const dateKey = typeof st.dateKey === "string" ? st.dateKey.trim() : "";
-      if (dateKey && isPosNum(st.failures) && isPosNum(st.nextRetryAt)) {
+      const st = raw[slot]; const dateKey = typeof st?.dateKey === "string" ? st.dateKey.trim() : "";
+      if (st && dateKey && isPosNum(st.failures) && isPosNum(st.nextRetryAt)) {
         const failures = Math.floor(st.failures);
-        this.dailySlotFailures[slot] = {
-          dateKey,
-          failures,
-          nextRetryAt: Math.floor(st.nextRetryAt),
-          exhaustedLogged: failures >= MAX_DAILY_SLOT_FAILURES,
-        };
+        this.dailySlotFailures[slot] = { dateKey, failures, nextRetryAt: Math.floor(st.nextRetryAt), exhaustedLogged: failures >= MAX_DAILY_SLOT_FAILURES };
       }
     }
   }
@@ -1934,6 +1927,8 @@ export class WorkstationAutopilotEngine {
 
   async tickDailySchedule(nowMs = this.nowFn()): Promise<{ triggered: "reconcile" | "dispatch" | "none" }> {
     if (this.disposed || !this.config.autopilotEnabled || this.isRunning() || this.riskPaused) return { triggered: "none" };
+    const filteredEx = filterActiveExceptionsAfterMaintenance(this.exceptions, nowMs);
+    if (filteredEx.length !== this.exceptions.length) { this.exceptions = filteredEx; this.emit(); }
     let cloudSyncErr: unknown;
     if (
       this.cloud &&

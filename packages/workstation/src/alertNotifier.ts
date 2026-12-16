@@ -19,7 +19,7 @@ export const DEFAULT_ALERT_BURST_WINDOW_MS = 60_000;
 export const DEFAULT_ALERT_BURST_FLUSH_DELAY_MS = 150;
 export const DEFAULT_MAX_COOLDOWN_ENTRIES = 200;
 export const DEFAULT_MAX_OUTBOX_SIZE = 50;
-export const DEFAULT_OUTBOX_RETRY_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
+export const DEFAULT_OUTBOX_RETRY_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000, 900_000, 1_800_000, 3_600_000] as const;
 
 export function buildAlertCooldownKey(kind: string, entityKey?: string): string {
   const cleanKind = String(kind ?? "").trim();

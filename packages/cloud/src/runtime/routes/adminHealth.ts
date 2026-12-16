@@ -75,9 +75,10 @@ export const adminHealthRoutes = {
       : null;
     const prevCriticalHaltReason = readConfigValue<string>(prevHbDoc, "criticalHaltReason", "");
     const prevCriticalHaltAt = readConfigValue<unknown>(prevHbDoc, "criticalHaltAt", undefined) ?? readConfigValue<unknown>(prevHbDoc, "criticalHaltSinceAt", undefined);
-    // Anchor criticalHaltAt exclusively to cloud server `now` on state transition (ignore client wall clock).
+    // Anchor criticalHaltAt exclusively to cloud server `now` on state transition or reason escalation (ignore client wall clock).
+    const sameCriticalHaltReason = Boolean(criticalHaltReason) && criticalHaltReason === prevCriticalHaltReason;
     const criticalHaltAt = criticalHaltReason
-      ? (prevCriticalHaltReason && typeof prevCriticalHaltAt === "number" && Number.isFinite(prevCriticalHaltAt) && prevCriticalHaltAt > 0
+      ? (sameCriticalHaltReason && typeof prevCriticalHaltAt === "number" && Number.isFinite(prevCriticalHaltAt) && prevCriticalHaltAt > 0
           ? prevCriticalHaltAt
           : now)
       : null;

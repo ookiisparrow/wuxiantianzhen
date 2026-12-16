@@ -2,6 +2,7 @@ import {
   DEFAULT_DISPATCH_WINDOW_END_CST,
   DEFAULT_DISPATCH_WINDOW_START_CST,
   classifyWorkstationFault,
+  formatCstYmd,
   isWithinDispatchWindowInclusiveCst,
   type AlertWebhookSeverity,
 } from "@wxtz/shared";
@@ -17,7 +18,10 @@ export const CLOUD_DISPATCH_TICK_STALE_MS = 90 * 60_000;
 export const DESKTOP_NOTIFY_COOLDOWN_MS = 5 * 60_000;
 export const MAX_DESKTOP_NOTIFY_KEYS = 200;
 
-export const MUTATING_TRIGGER_SOURCE_RE = /(?:export_center|stock|clone|dispatch|cancel|address|reship|write)/i;
+export const READONLY_TRIGGER_SOURCE_RE = /^(?:self_check|readonly_|capturePassive|runDeltaProbe|captureMultiplexed|drainFrontier)/i;
+
+export const MUTATING_TRIGGER_SOURCE_RE =
+  /(?:executeOnlinePost|rpcPhase3|domPhase3|online_post|export_center|stock|clone|dispatch|cancel|address_prefill|address_delete|address_sync|reship|write)/i;
 
 export const CRITICAL_HALT_EXCEPTION_KINDS: ReadonlySet<WorkstationExceptionCard["kind"]> = new Set([
   "dispatch_wal_stuck",
@@ -66,7 +70,11 @@ export function isManualOnlyRiskPause(params: {
 }): boolean {
   if (params.manualOnly === true) return true;
   if (params.kind === "auth_expired") return false;
-  if (Boolean(params.triggerSource) && MUTATING_TRIGGER_SOURCE_RE.test(params.triggerSource!)) {
+  if (
+    Boolean(params.triggerSource) &&
+    !READONLY_TRIGGER_SOURCE_RE.test(params.triggerSource!) &&
+    MUTATING_TRIGGER_SOURCE_RE.test(params.triggerSource!)
+  ) {
     return true;
   }
   const hasHardChallenge =
@@ -76,6 +84,40 @@ export function isManualOnlyRiskPause(params: {
   if (hasHardChallenge) return true;
   // Pure read-path rate_limit / http_429 / biz_code_400013 stays auto-recoverable via backoff probes.
   return false;
+}
+
+export function filterActiveExceptionsAfterMaintenance(
+  exceptions: readonly WorkstationExceptionCard[],
+  nowMs: number,
+): WorkstationExceptionCard[] {
+  const todayCst = formatCstYmd(nowMs);
+  return exceptions.filter((e) => {
+    if (e.kind === "daily_slot_exhausted" && formatCstYmd(e.createdAt) < todayCst) {
+      return false;
+    }
+    if (e.kind === "restart_storm" && nowMs - e.createdAt >= 15 * 60_000) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function isBlockedProdCredentialWipe(params: {
+  prodEndpointLocked?: boolean;
+  isProdEndpoint: boolean;
+  bodyProdEndpointLocked?: unknown;
+  allowCredentialClear?: unknown;
+  liveAdminToken: string;
+  liveRefreshToken?: string;
+  bodyAdminToken?: unknown;
+  bodyRefreshToken?: unknown;
+}): boolean {
+  if (params.prodEndpointLocked === false || !params.isProdEndpoint) return false;
+  if (params.bodyProdEndpointLocked === false || params.allowCredentialClear === true) return false;
+  return (
+    (params.bodyAdminToken === "" && Boolean(params.liveAdminToken.trim())) ||
+    (params.bodyRefreshToken === "" && Boolean((params.liveRefreshToken ?? "").trim()))
+  );
 }
 
 export function isCriticalHaltException(e: WorkstationExceptionCard): boolean {
@@ -299,10 +341,16 @@ export function formatAlertDeliveryRecord(
       },
     };
   }
-  if (res.skippedReason && res.skippedReason !== "invalid_url") {
+  if (res.skippedReason && res.skippedReason !== "invalid_url" && res.skippedReason !== "no_url" && res.skippedReason !== "disabled") {
     return { action: "ignore" };
   }
-  const errText = redactSensitiveText(res.error ?? res.reason ?? "Webhook 推送失败");
+  const fallbackErr =
+    res.skippedReason === "no_url"
+      ? "本机工作站未配置告警 Webhook 地址"
+      : res.skippedReason === "disabled"
+        ? "本机工作站告警推送已被禁用"
+        : "Webhook 推送失败";
+  const errText = redactSensitiveText(res.error ?? res.reason ?? fallbackErr);
   return {
     action: "failed",
     errText,

@@ -15,7 +15,7 @@ export const DOUDIAN_CLOCK_SKEW_HEADROOM_SEC = 300;
 export const DOUDIAN_CAPTCHA_ERR_RE = /CAPTCHA_REQUIRED|安全验证|验证码|滑块|人机验证|请完成验证|CAPTCHA|verify_center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|bdturing|\bbiz_code_40001[23]\b|\bhttp[_ ]?429\b|\bhttp[_ ]?403\b/i;
 
 export const NON_DOM_VERIFY_CHALLENGE_RE =
-  /(?:verify_center|verify_data|need_verify|bdturing|biz_code_400012|400012\b|decision_|password_zip|not_allowed|sms_verify|sms|slide|block|verify_type)/i;
+  /(?:verify_center|vc_is_render|verify_data|need_verify|bdturing|biz_code_400012|400012\b|decision_|password_zip|not_allowed|sms_verify|sms|slide|risk_block|captcha_block|blocked_by_risk|verify_type)/i;
 
 export const READ_PATH_RATE_LIMIT_RE = /(?:rate_limit|http_429|biz_code_400013|\b400013\b|\b429\b)/i;
 
