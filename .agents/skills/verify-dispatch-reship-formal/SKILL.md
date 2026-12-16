@@ -7,7 +7,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`b2a15d1`（已核对 `b2a15d1` 对应的业务代码；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`d1ce524`（已核对 `d1ce524` 对应的业务代码；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
 
@@ -19,6 +19,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 | 文件 | 覆盖函数 / 范围 |
 | :--- | :--- |
+| `packages/shared/src/shippingSchedule.ts` | `AUTO_RESHIP_MAX_COUNT` 与 `DispatchReship.tla` 换发次数上界一致性 |
 | `packages/workstation/src/drivers/dispatchWalReconciler.ts` | `reconcilePendingDispatchWalCore`, `reconcileWalAfterParcelsImport` |
 | `packages/workstation/src/drivers/egoCdpDriver.ts` | `executeDispatchWave`, `executeAutoReshipTasks`, `cancelScheduledPickup` |
 | `packages/workstation/src/egoDriver.ts` | `cancelOnlinePostPickup`（`:3168-3345`） |
@@ -42,6 +43,8 @@ npm run formal:dispatch-reship
 ```
 
 常用调试参数：
+- `node scripts/formal/check-dispatch-reship.mjs --drift-only`：仅跑源码漂移、传递子模块覆盖、模型常量与 `SKILL.md` 对齐检查（已接入 `npm run verify`，无需启动 Java）。
+- `node scripts/formal/check-dispatch-reship.mjs --allow-drift`：仅在本地迭代修改模型期间临时忽略漂移（默认严格 fail-closed，任何漂移必退出 1）。
 - `node scripts/formal/check-dispatch-reship.mjs --bootstrap-only`：仅下载并校验工具链（仅首次联网需要）。
 - `node scripts/formal/check-dispatch-reship.mjs --main-only --trace`：仅跑主配置并打印原始反例轨迹。
 - `node scripts/formal/check-dispatch-reship.mjs --mutant <name> --trace`：单独复现某个突变体反例。

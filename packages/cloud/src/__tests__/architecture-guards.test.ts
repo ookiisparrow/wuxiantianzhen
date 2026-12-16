@@ -557,3 +557,64 @@ test("Test-hygiene guard: bans test.skip/t.skip/todo/only and bad-state-as-green
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar drift, AUTO_RESHIP_MAX_COUNT mismatch, and SKILL.md SYNC_COMMIT mismatch", async () => {
+  const os = await import("node:os");
+  const formalUrl = pathToFileURL(path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs")).href;
+  const {
+    SYNC_COMMIT,
+    collectEffectiveCoveredFiles,
+    checkModelConstantParity,
+    checkSkillSyncParity,
+    evaluateFormalDrift,
+  } = (await import(formalUrl)) as {
+    SYNC_COMMIT: string;
+    collectEffectiveCoveredFiles: (rootDir?: string, rootFiles?: readonly string[]) => string[];
+    checkModelConstantParity: (rootDir?: string) => string[];
+    checkSkillSyncParity: (rootDir?: string, syncCommit?: string) => string[];
+    evaluateFormalDrift: (opts?: { rootDir?: string; syncCommit?: string; skipGit?: boolean }) => {
+      ok: boolean;
+      hasDrift: boolean;
+      effectiveCoveredFiles: string[];
+      constantMismatches: string[];
+      skillMismatches: string[];
+    };
+  };
+
+  // 1) Live repo passes drift, transitive coverage, constant parity, and SKILL.md parity
+  const live = evaluateFormalDrift();
+  assert.equal(live.ok, true, `Unexpected formal drift on clean repo: ${JSON.stringify(live)}`);
+  assert.ok(live.effectiveCoveredFiles.includes("packages/shared/src/shippingSchedule.ts"));
+
+  // 2) RED proof on real wip/pre-correct-20261216 bugs: AUTO_RESHIP_MAX_COUNT=2 drift + sidecar driver split + SKILL mismatch
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-formal-drift-"));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, "packages/shared/src"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, "formal/dispatch-reship"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRoot, "packages/workstation/src/drivers"), { recursive: true });
+
+    fs.writeFileSync(path.join(tmpRoot, "packages/shared/src/shippingSchedule.ts"), "export const AUTO_RESHIP_MAX_COUNT = 2;\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "formal/dispatch-reship/DispatchReship.tla"), "TypeOK == reshipCount \\in 0..1\nInAutoReshipQueue == reshipCount < 1\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md"), "- **SYNC_COMMIT**：`deadbeef`\n", "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/drivers/egoCdpDriver.ts"), 'import { x } from "./autoReshipCancelOnly.ts"; export { x };\n', "utf8");
+    fs.writeFileSync(path.join(tmpRoot, "packages/workstation/src/drivers/autoReshipCancelOnly.ts"), "export const x = 1;\n", "utf8");
+
+    const covered = collectEffectiveCoveredFiles(tmpRoot, ["packages/workstation/src/drivers/egoCdpDriver.ts"]);
+    assert.ok(
+      covered.includes("packages/workstation/src/drivers/autoReshipCancelOnly.ts"),
+      `Transitive sidecar import must be pulled into covered files; got ${JSON.stringify(covered)}`,
+    );
+
+    const constErrs = checkModelConstantParity(tmpRoot);
+    assert.ok(constErrs.some((e) => e.includes("AUTO_RESHIP_MAX_COUNT mismatch")), `Expected AUTO_RESHIP_MAX_COUNT mismatch; got ${JSON.stringify(constErrs)}`);
+
+    const skillErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT);
+    assert.ok(skillErrs.some((e) => e.includes("SYNC_COMMIT mismatch")), `Expected SKILL.md SYNC_COMMIT mismatch; got ${JSON.stringify(skillErrs)}`);
+
+    const drifted = evaluateFormalDrift({ rootDir: tmpRoot, syncCommit: SYNC_COMMIT, skipGit: true });
+    assert.equal(drifted.ok, false, "evaluateFormalDrift must fail closed on constant & SKILL mismatch");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

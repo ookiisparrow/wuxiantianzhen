@@ -10,7 +10,7 @@
 
 ## 2. 提交前验证门禁
 
-- **代码与预览静态门禁**：提交前必须运行 `npm run verify` 且全绿（涵盖旧环境/`archive/`/双清单隔离 `guard:env`、四端版本号 `check:version`、抖店共享规则同步 `check:shared-browser`、架构棘轮 `audit:ratchet`、全仓 6 包 `oxlint --type-aware` `lint`、4 套 `typecheck`、30 集合索引 `check:indexes`、变更 HTML 与织女端静态预览 `check:html-preview` 及全量单测 `test`）。
+- **代码与预览静态门禁**：提交前必须运行 `npm run verify` 且全绿（涵盖旧环境/`archive/`/双清单隔离 `guard:env`、四端版本号 `check:version`、抖店共享规则同步 `check:shared-browser`、全仓 6 包架构棘轮 `audit:ratchet`、测试卫生 `check:test-hygiene`、形式化模型漂移 `check:formal-drift`、全仓 6 包 `oxlint --type-aware` + `import/no-cycle` `lint`、4 套 `typecheck`、30 集合索引 `check:indexes`、变更 HTML 与织女端静态预览 `check:html-preview` 及禁跳过严格单测 `test`）。
 - **端到端实操取证**：改动涉及 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，必须按 `.agents/skills/verify-wxtz/SKILL.md` 用独立 `--run-id` 启服、跑 `doctor`、留存截图与只读库快照至 `.verify-artifacts/<RUN_ID>/`，并在结束时执行 `cleanup`。接口或页面选择器变动时同步更新 `.agents/skills/verify-wxtz/features/`。
 
 ## 3. 本机环境与 HTML 手机预览交付
@@ -48,3 +48,4 @@
 | 织女端禁用词/英文单位单一真源与 `design/**`/`docs/**` HTML 手机预览规范 | [check-weaver-ux.mjs](.agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs) + [scripts/check-html-preview.mjs](scripts/check-html-preview.mjs) + [adminAndClients.test.ts](packages/admin/src/__tests__/adminAndClients.test.ts) |
 | `verify-wxtz` 选择器/Tab/Action 与真实代码同步及文档本地链接有效 | [architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
 | 严禁 `__tests__/` 出现 `test.skip`/`t.skip`/`.todo`/`.only`、零断言测试或“刻画坏现状/观察未断言”假绿测试（未修缺陷复现统一放 `__repro__/`） | [scripts/audit/test-hygiene.mjs](scripts/audit/test-hygiene.mjs)（`npm run check:test-hygiene`）+ [scripts/run-tests.mjs](scripts/run-tests.mjs)（`npm run test` 运行时 `skipped/todo > 0` 硬红）+ [architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |
+| 抖店发件/撤件/换快递形式化模型与源码/传递子模块/`AUTO_RESHIP_MAX_COUNT` 常量/`SKILL.md` `SYNC_COMMIT` 零漂移（漂移必退出 1） | [scripts/formal/check-dispatch-reship.mjs](scripts/formal/check-dispatch-reship.mjs)（`npm run check:formal-drift` + `npm run formal:dispatch-reship`）+ [architecture-guards.test.ts](packages/cloud/src/__tests__/architecture-guards.test.ts) |

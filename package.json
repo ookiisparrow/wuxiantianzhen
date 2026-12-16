@@ -37,9 +37,10 @@
     "test": "node scripts/link-workspaces.mjs && node scripts/run-tests.mjs",
     "test:fuzz": "FC_NUM_RUNS=500 node scripts/link-workspaces.mjs && FC_NUM_RUNS=500 node --test packages/shared/src/__tests__/wave1_properties.test.ts packages/cloud/src/__tests__/fast_check_invariants.test.ts",
     "audit:ratchet": "node scripts/audit/ratchet.mjs",
+    "check:formal-drift": "node scripts/formal/check-dispatch-reship.mjs --drift-only",
     "formal:dispatch-reship": "node scripts/formal/check-dispatch-reship.mjs",
     "sim:soak": "node scripts/link-workspaces.mjs && node scripts/sim/run-unattended-soak.ts",
-    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run audit:ratchet && npm run check:test-hygiene && npm run lint && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
+    "verify": "npm run guard:env && npm run check:version && npm run check:shared-browser && npm run audit:ratchet && npm run check:test-hygiene && npm run check:formal-drift && npm run lint && npm run typecheck && npm run check:indexes && npm run check:html-preview && npm run test"
   },
   "engines": {
     "node": ">=22.9.0"

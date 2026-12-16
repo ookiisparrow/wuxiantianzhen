@@ -28,8 +28,9 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "b2a15d1";
+export const SYNC_COMMIT = "d1ce524";
 export const COVERED_FILES = Object.freeze([
+  "packages/shared/src/shippingSchedule.ts",
   "packages/workstation/src/drivers/dispatchWalReconciler.ts",
   "packages/workstation/src/drivers/egoCdpDriver.ts",
   "packages/workstation/src/egoDriver.ts",
@@ -43,6 +44,13 @@ export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/douyinCsv.ts",
   "packages/cloud/src/services/buyerMall.ts",
   "packages/cloud/src/runtime/routes/admin.ts",
+]);
+
+const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
+  "packages/workstation/src/drivers/",
+  "packages/workstation/src/writers/",
+  "packages/cloud/src/services/douyinCsv/",
+  "packages/cloud/src/services/buyerMall/",
 ]);
 
 // Pinned toolchain versions
@@ -66,6 +74,8 @@ const MUTANT_EXPECTATIONS = Object.freeze({
 
 const args = new Set(process.argv.slice(2));
 const bootstrapOnly = args.has("--bootstrap-only");
+const driftOnly = args.has("--drift-only");
+const allowDrift = args.has("--allow-drift");
 const mainOnly = args.has("--main-only");
 const showTrace = args.has("--trace");
 const mutantArgIdx = process.argv.indexOf("--mutant");
@@ -190,34 +200,135 @@ async function ensureTlaJar() {
   return { jar: TLA_JAR, sha256: actualHash };
 }
 
-function printDriftReport() {
-  console.log(`\n=== Drift Check (SYNC_COMMIT=${SYNC_COMMIT}) ===`);
-  let hasDrift = false;
-  try {
-    const committedDiff = execFileSync("git", ["diff", "--stat", `${SYNC_COMMIT}..HEAD`, "--", ...COVERED_FILES], {
-      cwd: ROOT,
-      encoding: "utf8",
-    }).trim();
-    if (committedDiff) {
-      hasDrift = true;
-      console.log("[DRIFT] Committed changes since SYNC_COMMIT:");
-      console.log(committedDiff);
+export function collectEffectiveCoveredFiles(rootDir = ROOT, rootFiles = COVERED_FILES) {
+  const seen = new Set(rootFiles);
+  const queue = [...rootFiles];
+  const importRe = /(?:from|import)\s*\(?["'](\.\.?\/[^"']+)["']\)?/g;
+
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    const abs = path.join(rootDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const src = fs.readFileSync(abs, "utf8");
+    importRe.lastIndex = 0;
+    let m;
+    while ((m = importRe.exec(src)) !== null) {
+      const spec = m[1];
+      const base = path.resolve(path.dirname(abs), spec);
+      const candidates = [base, `${base}.ts`, `${base}.js`, `${base}.mjs`, path.join(base, "index.ts")];
+      const resolved = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (!resolved) continue;
+      const targetRel = path.relative(rootDir, resolved).replace(/\\/g, "/");
+      if (seen.has(targetRel)) continue;
+      if (TRANSITIVE_COVERED_PREFIXES.some((prefix) => targetRel.startsWith(prefix))) {
+        seen.add(targetRel);
+        queue.push(targetRel);
+      }
     }
-    const workingDiff = execFileSync("git", ["status", "--short", "--", ...COVERED_FILES], {
-      cwd: ROOT,
-      encoding: "utf8",
-    }).trim();
-    if (workingDiff) {
-      hasDrift = true;
-      console.log("[DRIFT] Uncommitted working-tree changes in covered files:");
-      console.log(workingDiff);
-    }
-    if (!hasDrift) {
-      console.log("Clean: no changes in covered files since SYNC_COMMIT.");
-    }
-  } catch (err) {
-    console.log(`[DRIFT] Unable to run git diff (${err instanceof Error ? err.message : String(err)})`);
   }
+  return [...seen].sort();
+}
+
+export function checkModelConstantParity(rootDir = ROOT) {
+  const mismatches = [];
+  const schedPath = path.join(rootDir, "packages/shared/src/shippingSchedule.ts");
+  const tlaPath = path.join(rootDir, "formal/dispatch-reship/DispatchReship.tla");
+  if (!fs.existsSync(schedPath) || !fs.existsSync(tlaPath)) {
+    mismatches.push("Missing shippingSchedule.ts or DispatchReship.tla for constant parity check");
+    return mismatches;
+  }
+  const schedSrc = fs.readFileSync(schedPath, "utf8");
+  const tlaSrc = fs.readFileSync(tlaPath, "utf8");
+  const codeMatch = schedSrc.match(/export\s+const\s+AUTO_RESHIP_MAX_COUNT\s*=\s*(\d+)\s*;/);
+  const tlaRangeMatch = tlaSrc.match(/reshipCount\s*\\in\s*0\.\.(\d+)/);
+  const tlaGuardMatch = tlaSrc.match(/reshipCount\s*<\s*(\d+)/);
+
+  if (!codeMatch) {
+    mismatches.push("Could not parse AUTO_RESHIP_MAX_COUNT from packages/shared/src/shippingSchedule.ts");
+  } else {
+    const codeVal = Number(codeMatch[1]);
+    const tlaRangeVal = tlaRangeMatch ? Number(tlaRangeMatch[1]) : null;
+    const tlaGuardVal = tlaGuardMatch ? Number(tlaGuardMatch[1]) : null;
+    if (tlaRangeVal !== codeVal || tlaGuardVal !== codeVal) {
+      mismatches.push(
+        `AUTO_RESHIP_MAX_COUNT mismatch: packages/shared/src/shippingSchedule.ts=${codeVal}, DispatchReship.tla has TypeOK 0..${String(tlaRangeVal)} and InAutoReshipQueue < ${String(tlaGuardVal)} — update DispatchReship.tla and rerun npm run formal:dispatch-reship`,
+      );
+    }
+  }
+  return mismatches;
+}
+
+export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT) {
+  const skillPath = path.join(rootDir, ".agents/skills/verify-dispatch-reship-formal/SKILL.md");
+  if (!fs.existsSync(skillPath)) return [`Missing ${path.relative(rootDir, skillPath)}`];
+  const src = fs.readFileSync(skillPath, "utf8");
+  const m = src.match(/SYNC_COMMIT[^`]*`([0-9a-f]{7,40})`/);
+  if (!m) return ["Could not parse SYNC_COMMIT from .agents/skills/verify-dispatch-reship-formal/SKILL.md"];
+  if (m[1] !== syncCommit) {
+    return [`SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" vs SKILL.md="${m[1]}" — keep both synchronized`];
+  }
+  return [];
+}
+
+export function evaluateFormalDrift(opts = {}) {
+  const rootDir = opts.rootDir ?? ROOT;
+  const syncCommit = opts.syncCommit ?? SYNC_COMMIT;
+  const effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir, opts.coveredFiles ?? COVERED_FILES);
+  const constantMismatches = checkModelConstantParity(rootDir);
+  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit);
+  let committedDiff = "";
+  let workingDiff = "";
+  let gitError = null;
+
+  if (!opts.skipGit) {
+    try {
+      committedDiff = execFileSync("git", ["diff", "--stat", `${syncCommit}..HEAD`, "--", ...effectiveCoveredFiles], {
+        cwd: rootDir,
+        encoding: "utf8",
+      }).trim();
+      workingDiff = execFileSync("git", ["status", "--short", "--", ...effectiveCoveredFiles], {
+        cwd: rootDir,
+        encoding: "utf8",
+      }).trim();
+    } catch (err) {
+      gitError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const hasDrift = Boolean(committedDiff || workingDiff || gitError || constantMismatches.length > 0 || skillMismatches.length > 0);
+  return {
+    ok: !hasDrift,
+    hasDrift,
+    syncCommit,
+    effectiveCoveredFiles,
+    committedDiff,
+    workingDiff,
+    constantMismatches,
+    skillMismatches,
+    gitError,
+  };
+}
+
+function printDriftReport() {
+  const report = evaluateFormalDrift();
+  console.log(`\n=== Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  if (report.committedDiff) {
+    console.error("[DRIFT] Committed changes in covered files since SYNC_COMMIT:");
+    console.error(report.committedDiff);
+  }
+  if (report.workingDiff) {
+    console.error("[DRIFT] Uncommitted working-tree changes in covered files:");
+    console.error(report.workingDiff);
+  }
+  for (const m of report.constantMismatches) console.error(`[PARITY] ${m}`);
+  for (const m of report.skillMismatches) console.error(`[PARITY] ${m}`);
+  if (report.gitError) {
+    console.error(`[DRIFT] Unable to run git diff/status (${report.gitError}) — failing closed`);
+  }
+  if (report.ok) {
+    console.log("Clean: zero drift in covered files (including transitive sidecars) and full model/constant/SKILL parity.");
+  }
+  return report;
 }
 
 function parseTlcOutput(output) {
@@ -291,6 +402,15 @@ function makeSingleInvariantCfg(baseCfgPath, invName, outPath) {
 }
 
 async function main() {
+  if (driftOnly) {
+    const driftReport = printDriftReport();
+    if (!driftReport.ok) {
+      console.error("\n[FAIL] Formal dispatch-reship drift/parity check failed. Update formal/dispatch-reship/DispatchReship.tla, run `npm run formal:dispatch-reship`, and advance SYNC_COMMIT in both scripts/formal/check-dispatch-reship.mjs and .agents/skills/verify-dispatch-reship-formal/SKILL.md.");
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+
   const java = await ensureJava();
   const tla = await ensureTlaJar();
   console.log(`[toolchain] Java: ${java.source}`);
@@ -301,9 +421,17 @@ async function main() {
     return;
   }
 
-  printDriftReport();
+  const driftReport = printDriftReport();
 
   let exitCode = 0;
+  if (!driftReport.ok) {
+    if (allowDrift) {
+      console.warn("[WARN] --allow-drift active; proceeding with TLC for iterative modeling ONLY (NOT valid for gate pass).");
+    } else {
+      console.error("[FAIL] Covered source/model drift detected — refusing to exit 0 until DispatchReship.tla & SYNC_COMMIT are reconciled (pass --allow-drift only while editing the model).");
+      exitCode = 1;
+    }
+  }
 
   if (!onlyMutant) {
     console.log("\n=== Main Model (DispatchReship.cfg) ===");
@@ -414,7 +542,10 @@ async function main() {
   process.exit(exitCode);
 }
 
-main().catch((err) => {
-  console.error(`[error] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(`[error] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
