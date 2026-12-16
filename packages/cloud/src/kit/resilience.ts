@@ -16,7 +16,11 @@ export function defaultShouldCountCircuitFailure(err: unknown): boolean {
   if (err instanceof AppError && NON_TRIP_CIRCUIT_ERROR_CODES.has(err.code)) return false;
   if (err && typeof err === "object" && typeof (err as { code?: unknown }).code === "string" && NON_TRIP_CIRCUIT_ERROR_CODES.has((err as { code: string }).code)) return false;
   const details = (err instanceof AppError ? err.details : (err && typeof err === "object" ? (err as { details?: Record<string, unknown> }).details : undefined)) as Record<string, unknown> | undefined;
-  const httpStatus = typeof details?.status === "number" ? details.status : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
+  const httpStatus = typeof details?.httpStatus === "number"
+    ? details.httpStatus
+    : typeof details?.status === "number"
+      ? details.status
+      : (typeof details?.statusCode === "number" ? details.statusCode : undefined);
   if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 429) return false;
   if (details?.provider === "kuaidi100" && details.returnCode !== undefined) {
     const rc = String(details.returnCode).trim();

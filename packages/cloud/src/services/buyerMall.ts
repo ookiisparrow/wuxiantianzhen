@@ -29,7 +29,8 @@ import {
 } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
-import { selectReturnedPackageOrderIds } from "./buyerMall/helpers.ts";
+import { cancelScheduledMpPickupForRefund, selectReturnedPackageOrderIds } from "./buyerMall/helpers.ts";
+import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
 
 const BATCH_CONCURRENCY = 16, DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000, UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
 const IN_MAKING_STATUSES: readonly OrderPackageDoc["status"][] = ["making", "photo_review", "awaiting_seal", "ready_to_ship"];
@@ -312,9 +313,10 @@ export async function handleWxPaySuccessWebhook(
   }
   return txResult ?? findExistingMpPackageOrThrow(db, params.orderId, deterministicPkgId);
 }
-export { sweepExpiredUnpaidOrders } from "./buyerMall/sweeps.ts";
+export const sweepExpiredUnpaidOrders = (db: DbAdapter, nowUtcMs: number = Date.now(), opts: SweepExpiredUnpaidOrdersOptions = {}) =>
+  sweepExpiredUnpaidOrdersCore(db, nowUtcMs, { ...opts, healPaidOrder: opts.healPaidOrder ?? ((p) => handleWxPaySuccessWebhook(db, { orderId: p.orderId, wxTransactionId: p.wxTransactionId, nowUtcMs: p.nowUtcMs })) });
 export async function requestMpBuyerRefund(
-  db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: RefundDoc["trigger"]; paymentPort?: Pick<PaymentPort, "initiateRefund">; nowUtcMs?: number },
+  db: DbAdapter, params: { orderId: string; buyerUserId: string; reason: string; trigger?: RefundDoc["trigger"]; paymentPort?: Pick<PaymentPort, "initiateRefund">; logisticsPort?: Pick<LogisticsPort, "cancelPickup">; nowUtcMs?: number },
 ): Promise<RefundDoc> {
   const now = params.nowUtcMs ?? Date.now();
   const ord = await db.get<OrderDoc>(COLLECTIONS.ORDERS, params.orderId);
@@ -354,6 +356,9 @@ export async function requestMpBuyerRefund(
   }
   const inferredTrigger: RefundDoc["trigger"] = params.trigger ?? (IN_MAKING_STATUSES.includes(pkg.status) || pkg.status === "manual_hold" ? "buyer_in_making" : pkg.status === "shipped" ? "logistics_loss" : "quality_defect");
   assertRefundTriggerAllowed(inferredTrigger, pkg.status);
+  if (inferredTrigger === "buyer_in_making" && (pkg.status === "ready_to_ship" || pkg.status === "manual_hold")) {
+    await cancelScheduledMpPickupForRefund(db, pkg, params.logisticsPort, now);
+  }
   const refDoc: RefundDoc = {
     _id: rId, orderId: ord._id, packageId: pkg._id, channel: "mp_wechat", trigger: inferredTrigger, autoApproved: false, amountFen: ord.totalPaidFen,
     weaverCraftPolicy: inferredTrigger === "buyer_in_making" ? "keep_as_stock" : inferredTrigger === "logistics_loss" ? "keep_paid" : "forfeit_craft_only",
@@ -388,14 +393,8 @@ export async function requestMpBuyerRefund(
     }
   });
   if (pkg.status === "making" && pkg.assignedWeaverId) await compactWeaverQueue(db, pkg.assignedWeaverId, now);
-  await ensureIdempotentAlertTicket(db, {
-    _id: `tkt_mp_refund_req_${rId}`, userId: params.buyerUserId, role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-    content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${pkg.status}）：${params.reason || "未填写原因"}，请尽快审核处理`,
-  });
-  await emitAdminSystemAlert(db, {
-    alertId: `alert_mp_refund_req_${rId}`, scene: "mp_buyer_refund_requested", nowUtcMs: now,
-    payload: { refundId: rId, orderId: ord._id, packageId: pkg._id, pkgStatus: pkg.status, trigger: inferredTrigger },
-  });
+  await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_refund_req_${rId}`, userId: params.buyerUserId, role: "buyer", type: "after_sale", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `小程序买家申请退款（退款单 ${rId}，订单 ${ord._id}，包裹 ${pkg._id} 状态 ${pkg.status}）：${params.reason || "未填写原因"}，请尽快审核处理` });
+  await emitAdminSystemAlert(db, { alertId: `alert_mp_refund_req_${rId}`, scene: "mp_buyer_refund_requested", nowUtcMs: now, payload: { refundId: rId, orderId: ord._id, packageId: pkg._id, pkgStatus: pkg.status, trigger: inferredTrigger } });
   return refDoc;
 }
 export async function resolvePendingRefundByAdmin(
@@ -991,12 +990,13 @@ export async function resolveInTransitReturn(
   params: { packageId: string; outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return"; adminUserId: string; interceptFeeFen?: number; returnTrackingNo?: string; advanceRatioBp?: number; advanceFen?: number; reason?: string; nowUtcMs?: number },
 ): Promise<{ outcome: "return_to_weaver_stock" | "return_to_station" | "failed_to_signed_return"; packageId: string; packageStatus: OrderPackageDoc["status"]; refund?: RefundDoc; interceptFeeFen?: Fen }> {
   const now = params.nowUtcMs ?? Date.now();
-  const pkg = await loadPackageChecked(db, params.packageId, { douyinOnlyMsg: "仅抖店渠道包裹支持取消寄件收口（当前渠道：{ch}）", statuses: ["shipped", "cancelled_made", "cancelled_full"], statusErr: (s) => `仅在途包裹 (shipped) 或并发拦截取消包裹可执行在途拦截收口，当前为 ${s}` });
+  const pkg = await loadPackageChecked(db, params.packageId, { statuses: ["shipped", "cancelled_made", "cancelled_full"], statusErr: (s) => `仅在途包裹 (shipped) 或并发拦截取消包裹可执行在途拦截收口，当前为 ${s}` });
   const isCancelledIntercept = pkg.status === "cancelled_made" || pkg.status === "cancelled_full";
   if (isCancelledIntercept && pkg.aftersaleState !== "in_transit_intercept") {
     throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `当前包裹状态 (${pkg.status}) 不在在途拦截状态，不可执行在途拦截收口`);
   }
   if (params.outcome === "return_to_station") {
+    if (pkg.channel !== "douyin_online") throw new AppError(ERROR_CODES.VALIDATION_ERROR, `仅抖店渠道包裹支持退回平台退货站点（当前渠道：${pkg.channel}）`);
     const res = await recordDouyinReturnAtStation(db, { packageId: pkg._id, adminUserId: params.adminUserId, advanceRatioBp: params.advanceRatioBp, advanceFen: params.advanceFen, reason: params.reason?.trim() || "在途拦截改退平台退货站点，先付部分工价待重售补尾款", nowUtcMs: now });
     return { outcome: "return_to_station", packageId: pkg._id, packageStatus: isCancelledIntercept ? pkg.status : "returned", refund: res.refund };
   }
@@ -1022,10 +1022,12 @@ export async function resolveInTransitReturn(
   }
   const interceptFeeFen = params.interceptFeeFen !== undefined ? asNonNegativeFen(params.interceptFeeFen) : ZERO_FEN;
   const uniqueSkus = [...new Set(pkg.itemsSnapshot.map((it) => it.skuCode).filter(Boolean))];
-  const [{ primaryOrderId, orderMap, orderPaidTotalFen, rId }, styleMap] = await Promise.all([
+  const [{ primaryOrderId, orderMap, orderPaidTotalFen, rId }, styleMap, openMpRefsPre] = await Promise.all([
     loadPkgRefundContext(db, pkg),
     uniqueSkus.length > 0 ? getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, uniqueSkus) : Promise.resolve(new Map<string, StyleDoc>()),
+    pkg.channel === "mp_wechat" ? db.findWhere<RefundDoc>(COLLECTIONS.REFUNDS, { packageId: pkg._id }, (r) => r.status === "pending_review" || r.status === "failed") : Promise.resolve([] as RefundDoc[]),
   ]);
+  const openMpRefId = openMpRefsPre[0]?._id;
   const refundedOrderIds = await selectReturnedPackageOrderIds(db, pkg, orderMap);
   const refDoc: RefundDoc = {
     _id: rId, orderId: primaryOrderId, packageId: pkg._id, channel: pkg.channel, trigger: "in_transit_intercept", autoApproved: false,
@@ -1062,25 +1064,21 @@ export async function resolveInTransitReturn(
         if (priorYarnFen > 0) {
           const retKey = `yarn_prepaid_ret:${fresh._id}`;
           if (!(await tx.get(COLLECTIONS.CONFIG, retKey))) {
-            await tx.put(COLLECTIONS.CONFIG, {
-              _id: retKey,
-              value: { packageId: fresh._id, weaverId: fresh.assignedWeaverId, amountFen: priorYarnFen },
-              updatedAt: now,
-            });
+            await tx.put(COLLECTIONS.CONFIG, { _id: retKey, value: { packageId: fresh._id, weaverId: fresh.assignedWeaverId, amountFen: priorYarnFen }, updatedAt: now });
             const balKey = `yarn_prepaid_bal:${fresh.assignedWeaverId}`;
             const curBalDoc = await tx.get<{ _id: string; value?: { balanceFen?: number } }>(COLLECTIONS.CONFIG, balKey);
             const curBal = Math.max(0, Math.floor(Number(curBalDoc?.value?.balanceFen ?? 0)));
-            await tx.put(COLLECTIONS.CONFIG, {
-              _id: balKey,
-              value: { weaverId: fresh.assignedWeaverId, balanceFen: curBal + priorYarnFen },
-              updatedAt: now,
-            });
+            await tx.put(COLLECTIONS.CONFIG, { _id: balKey, value: { weaverId: fresh.assignedWeaverId, balanceFen: curBal + priorYarnFen }, updatedAt: now });
           }
         }
       }
     }
     await markPackageOrdersRefundedTx(tx, refundedOrderIds, now);
-    if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
+    const openRef = openMpRefId ? await tx.get<RefundDoc>(COLLECTIONS.REFUNDS, openMpRefId) : null;
+    if (openRef && (openRef.status === "pending_review" || openRef.status === "failed")) {
+      const rMid = await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, openRef, "refunding", { trigger: "in_transit_intercept", weaverCraftPolicy: "keep_as_stock", operatorId: params.adminUserId, reason: refDoc.reason }, now, "关联退款单并发冲突");
+      await mustTransitionDoc(tx, COLLECTIONS.REFUNDS, rMid, "succeeded", { completedAt: now }, now, "关联退款单并发冲突");
+    } else if (!(await tx.insert<RefundDoc>(COLLECTIONS.REFUNDS, refDoc)).inserted) throw new AppError(ERROR_CODES.DUPLICATE_IDEMPOTENCY_KEY, `该订单包已存在在途拦截退款单：${rId}`);
     if (interceptFeeFen > 0) await postLedgerPair(tx, { _id: `intercept_fee:${pkg._id}`, eventType: "ship_fee", bizId: pkg._id, legalEntityId: pkg.legalEntityId, debitAccount: LEDGER_ACCOUNT_CODES.EXP_SHIPPING_PLATFORM, creditAccount: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, amountFen: interceptFeeFen, memo: `在途包裹拦截退回运费 ${pkg._id}`, createdAt: now });
   });
   return { outcome: "return_to_weaver_stock", packageId: pkg._id, packageStatus: isCancelledIntercept ? pkg.status : "cancelled_made", refund: refDoc, interceptFeeFen };

@@ -12,10 +12,10 @@ const CARRIER_TO_WECHAT_EXPRESS_COMPANY: Readonly<Record<string, string>> = {
   debangkuaidi: "DBL", debangwuliu: "DBL", debang: "DBL", dbwl: "DBL", dbl: "DBL",
   huitongkuaidi: "HTKY", baishiwuliu: "HTKY", baishikuaidi: "HTKY", baishi: "HTKY", best: "HTKY", htky: "HTKY",
   tiantian: "TTKDEX", ttkdex: "TTKDEX",
-  danniao: "DNWL", cainiao: "DNWL", dnwl: "DNWL",
+  danniao: "DNWL", cainiao: "DNWL", dnwl: "DNWL", cainiaosudi: "DNWL", cnsd: "DNWL",
   suning: "SNWL", snwl: "SNWL",
   annengwuliu: "ANE", anneng: "ANE", ane: "ANE",
-  kuayue: "KYE", kuayuekuaidi: "KYE", kye: "KYE",
+  kuayue: "KYE", kuayuekuaidi: "KYE", kye: "KYE", kuayuesuyun: "KYE",
   zhaijisong: "ZJS", zjs: "ZJS",
   fengwang: "FWX", fwx: "FWX",
 };

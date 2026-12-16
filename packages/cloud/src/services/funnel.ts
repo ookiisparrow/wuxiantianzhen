@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import {
   COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, AppError, ERROR_CODES, RECRUIT_FUNNEL_SPEC, asNonNegativeFen, canTransition, formatDoudianAddressAlias,
   formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, isValidWeaverShortCode, nextNonFourShortSeq, type AddressDoc,
-  type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShippingMode,
+  type BagStickerDoc, type CollectionName, type Fen, type PhotoReviewDoc, type ProvinceShortCode, type RecruitFunnelDoc, type RegionCode, type ShippingMode,
   type SilentPoolTier, type SystemConfigDoc, type UserDoc
 } from "@wxtz/shared";
 import { resolveDefaultWeaverSendAddress } from "../kit/address.ts";
@@ -11,7 +11,7 @@ import { readConfigValue } from "../kit/config.ts";
 import type { BaseDoc, DbAdapter } from "../kit/db.ts";
 import { countOccupiedDoudianShopSlots } from "../kit/doudian.ts";
 import { advanceFunnelStageTx } from "../kit/funnelTransition.ts";
-import { recruitFunnelId } from "../kit/ids.ts";
+import { bagStickerId, recruitFunnelId } from "../kit/ids.ts";
 import { optionalBoundedInt, requireArray, requireNonNegativeInt, requireString } from "../kit/parse.ts";
 import { recordDeadLetter } from "../kit/resilience.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
@@ -336,6 +336,12 @@ export async function signContractAndApproveWeaver(
           contractSignedAt: now, contractVersion, acceptingOrders: true, dailyCapacityMin: resolvedCapMin, updatedAt: now,
         }));
         if (!upd.doc) throw new AppError(ERROR_CODES.NOT_FOUND, "User not found");
+        const starterBatchId = `BAG_START_${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const prefix = candidateWeaverNo.toUpperCase().replace(/[^A-Z0-9_-]/g, "") || "WVR";
+        for (let seq = 1; seq <= 50; seq++) {
+          const code = `${prefix}-${starterBatchId}-${String(seq).padStart(3, "0")}`;
+          await tx.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(code), code, weaverId: params.userId, batchId: starterBatchId, status: "unused", version: 1 });
+        }
         return upd.doc;
       });
     } catch (err: unknown) {

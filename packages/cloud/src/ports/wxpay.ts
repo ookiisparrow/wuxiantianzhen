@@ -155,5 +155,23 @@ export function createWxPayV3PaymentPort(config: WxPayV3Config, deps?: { fetchIm
       const amountFen = typeof amountObj?.refund === "number" && Number.isSafeInteger(amountObj.refund) && amountObj.refund >= 0 ? asNonNegativeFen(amountObj.refund) : undefined;
       return { ...(refundId ? { refundId, wxRefundId: refundId } : {}), status, ...(amountFen !== undefined ? { amountFen } : {}) };
     },
+    async queryOrder(params) {
+      const outTradeNo = params.outTradeNo.trim();
+      if (!outTradeNo) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "查询微信订单缺少 outTradeNo");
+      const merchant = resolveMerchant(params.mchId ?? "", true);
+      const data = await requestV3Json(merchant, "GET", `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}?mchid=${encodeURIComponent(merchant.mchId)}`, undefined, { allowNotFound: true });
+      if (!data) return { tradeState: "NOT_FOUND" as const };
+      const rawState = (pickNonEmptyString(data.trade_state) ?? "").toUpperCase();
+      const validStates = new Set(["SUCCESS", "NOTPAY", "CLOSED", "REVOKED", "USERPAYING", "PAYERROR"]);
+      if (!validStates.has(rawState)) throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, `微信支付查单返回非法状态 (${rawState})`, { provider: "wxpay_v3", outTradeNo, parseError: true });
+      const wxTransactionId = pickNonEmptyString(data.transaction_id);
+      const amtObj = isPlainRecord(data.amount) ? data.amount : undefined;
+      const paidFen = typeof amtObj?.total === "number" && Number.isSafeInteger(amtObj.total) && amtObj.total >= 0 ? asNonNegativeFen(amtObj.total) : undefined;
+      return {
+        tradeState: rawState as "SUCCESS" | "NOTPAY" | "CLOSED" | "REVOKED" | "USERPAYING" | "PAYERROR",
+        ...(wxTransactionId ? { wxTransactionId } : {}),
+        ...(paidFen !== undefined ? { paidFen } : {}),
+      };
+    },
   };
 }

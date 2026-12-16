@@ -255,12 +255,22 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   const ticketsDay9 = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_self_a2" && /未签收/.test(t.content));
   assert.equal(ticketsDay9.length, 0);
 
-  // At day 11: raises critical stale-shipped alert ticket, status remains shipped (NO auto-confirm)
+  // At day 11: self-ship auto-confirms under D9a (M3-03) while non-self-ship aged shipped raises critical alert without auto-confirming
+  await db.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_a2", {
+    channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
+    orderIds: ["ord_kd_a2"], externalOrderIds: [], buyerUserId: "usr_b1",
+    status: "shipped", assignedWeaverId: "usr_self", shippedAt: T0, updatedAt: T0,
+  }));
+  await db.put(COLLECTIONS.SHIPMENTS, {
+    _id: shipmentId("pkg_kd_a2"), packageId: "pkg_kd_a2", fulfillMode: "kuaidi100_pickup",
+    trackingNo: "SF1099999999999", carrierCode: "shunfeng", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: T0,
+  } as ShipmentDoc);
   await runFiveMinuteWatchdog(db, T0 + 11 * DAY_MS);
-  const ticketsDay11 = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_self_a2" && /未签收/.test(t.content));
+  const ticketsDay11 = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_kd_a2" && /未签收/.test(t.content));
   assert.equal(ticketsDay11.length, 1);
   assert.equal(ticketsDay11[0]?.alertSeverity, "critical");
-  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_self_a2"))?.status, "shipped");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_kd_a2"))?.status, "shipped");
+  assert.equal((await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_self_a2"))?.status, "signed");
 });
 
 test("L2-07: getDoudianCopilotStateSnapshot includes manual_hold + pickup_scheduled in urgentCancelShipments & pickupTrackingOrderIds", async () => {

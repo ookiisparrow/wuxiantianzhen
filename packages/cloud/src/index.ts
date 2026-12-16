@@ -25,6 +25,7 @@ export * from "./ports/index.ts";
 export * from "./services/douyinCsv.ts";
 export * from "./services/dispatch.ts";
 export * from "./services/fulfillment.ts";
+export * from "./services/fulfillment/sweeps.ts";
 export * from "./services/supplyAndPayout.ts";
 export * from "./services/funnel.ts";
 export * from "./services/buyerMall.ts";

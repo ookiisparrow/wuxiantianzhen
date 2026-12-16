@@ -10,6 +10,7 @@ export interface PaymentPort {
   createJsapiPrepay(p: { mchId: string; outTradeNo: string; buyerOpenid: string; amountFen: Fen; description: string; timeExpireIso?: string }): Promise<{ prepayId: string; payParams: Record<string, string> }>;
   initiateRefund(p: { mchId: string; outTradeNo: string; outRefundNo: string; refundFen: Fen; totalFen: Fen; reason: string; notifyUrl?: string }): Promise<{ wxRefundId: string; refundId?: string; status?: PaymentRefundStatus }>;
   queryRefund?(p: { mchId?: string; outRefundNo: string }): Promise<{ refundId?: string; wxRefundId?: string; status: PaymentRefundStatus | "NOT_FOUND"; amountFen?: Fen }>;
+  queryOrder?(p: { mchId?: string; outTradeNo: string }): Promise<{ tradeState: "SUCCESS" | "NOTPAY" | "CLOSED" | "REVOKED" | "USERPAYING" | "PAYERROR" | "NOT_FOUND"; wxTransactionId?: string; paidFen?: Fen }>;
 }
 export interface LogisticsPort {
   scheduleDoorstepPickup(p: {
@@ -17,6 +18,7 @@ export interface LogisticsPort {
     privacyWaybill: boolean; insuredValueFen?: Fen; billingMode?: "platform_prepaid" | "sender_cod"; carrierCode?: string; cargoName?: string; weightKg?: string;
   }): Promise<{ taskId: string; orderId?: string; carrierCode: string; trackingNo?: string; pickupCode?: string }>;
   cancelPickup(taskId: string, reason: string, orderId?: string, billingMode?: "platform_prepaid" | "sender_cod"): Promise<void>;
+  subscribeTracking?(p: { packageId: string; trackingNo: string; carrierCode?: string; phone?: string }): Promise<{ subscribed: boolean }>;
 }
 export interface NotificationPort {
   sendMiniProgramSubscribe(p: { app?: "mp-buyer" | "mp-weaver"; openid: string; templateId: string; page: string; data: Record<string, { value: string }> }): Promise<{ delivered: boolean }>;
@@ -67,6 +69,7 @@ export function createMockExternalPorts(): ExternalPorts & { logs: MockExternalP
     logistics: {
       async scheduleDoorstepPickup(p) { logs.pickups.push(p); return { taskId: `kd100_${p.packageId}`, orderId: `kd100_ord_${p.packageId}`, carrierCode: p.carrierCode ?? "zhongtong", pickupCode: "2241" }; },
       async cancelPickup(taskId, reason, orderId) { logs.pickups.push({ cancel: taskId, reason, orderId }); },
+      async subscribeTracking() { return { subscribed: true }; },
     },
     notify: {
       async sendMiniProgramSubscribe(p) { logs.notifications.push({ type: "subscribe", ...p }); return { delivered: true }; },

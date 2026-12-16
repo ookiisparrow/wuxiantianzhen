@@ -157,7 +157,7 @@ export interface PhotoReviewDoc {
   photoSlots?: { frontOnScaleCard: string; sidePlumpness: string };
   photoFileIds: string[]; imageHashes: string[]; duplicateFlag: boolean; exifMeta?: Record<string, unknown>;
   isCalibrationSample: boolean; isPublicStandard?: boolean; requiredVotes: number;
-  slaDeadlineAt: number; voteCount: number; avgScore?: number; scoreSpread?: number;
+  slaDeadlineAt: number; slaAlertedAt?: number; voteCount: number; avgScore?: number; scoreSpread?: number;
   status: PhotoReviewStatus; verdict?: ReviewVerdict; rejectPartTags?: string[]; rejectReason?: string;
   finalDecisionBy?: string; claimedBy?: string; claimedAt?: number; claimExpireAt?: number;
   version: number; createdAt: number; decidedAt?: number;

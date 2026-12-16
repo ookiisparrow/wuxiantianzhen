@@ -15,6 +15,7 @@ import { normalizeKuaidi100WebhookPayload, verifyAndDecryptWxPayV3EnvelopeWithKe
 import * as mall from "../../services/buyerMall.ts";
 import * as dispatch from "../../services/dispatch.ts";
 import * as fulfillment from "../../services/fulfillment.ts";
+import * as fulfillmentSweeps from "../../services/fulfillment/sweeps.ts";
 import * as governance from "../../services/governance.ts";
 import { assertCronCaller, assertNotMiniProgramClient } from "./guards.ts";
 import { getConfigString } from "./helpers.ts";
@@ -532,9 +533,11 @@ export const routes = {
       ["offers", () => dispatch.sweepOffersAndStalledPackages(ctx.db, now, { ...(typeof dispCfg.stallPingHours === "number" ? { stallPingHours: dispCfg.stallPingHours } : {}), ...(typeof dispCfg.stallReclaimHours === "number" ? { stallReclaimHours: dispCfg.stallReclaimHours } : {}) })],
       ["stock", () => releaseExpiredReservations(ctx.db, now)],
       ["sla", () => fulfillment.sweepPhotoReviewSla(ctx.db, now)],
-      ["unpaidOrders", () => mall.sweepExpiredUnpaidOrders(ctx.db, now)],
+      ["unpaidOrders", () => mall.sweepExpiredUnpaidOrders(ctx.db, now, { paymentPort: ctx.ports.payment })],
       ["smsReminders", () => governance.sweepOfferPreExpirySmsReminders(ctx.db, ctx.ports.notify, now)],
       ["pickupRetries", () => fulfillment.sweepUnscheduledMpPickups(ctx.db, ctx.ports.logistics, now)],
+      ["overdueMpPickups", () => fulfillmentSweeps.sweepOverdueMpPickups(ctx.db, ctx.ports.logistics, now)],
+      ["selfShipAutoConfirm", () => fulfillmentSweeps.sweepOverdueSelfShipAutoConfirm(ctx.db, now)],
       ["wxShippingRetries", () => fulfillment.sweepPendingWeChatShippingUploads(ctx.db, ctx.ports.shipping, now)],
       ["stuckRefunds", () => runStuckRefundDrain(ctx, now, 25_000)],
       ["stateWatch", () => sweepStaleStates(ctx.db, now)],

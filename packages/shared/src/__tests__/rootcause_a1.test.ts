@@ -47,7 +47,7 @@ test("A1 outcome contract: Outcome<T> constructors and classifyGatewayError fail
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.VALIDATION_ERROR, "bad param")), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.FORBIDDEN, "forbidden")), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "unconfigured", { unconfigured: true })), "failed");
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "unknown");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "ABNORMAL", { status: "ABNORMAL" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "CLOSED", { status: "CLOSED" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" })), "failed");

@@ -90,7 +90,8 @@ export function classifyGatewayError(err: unknown): "failed" | "unknown" {
     : undefined;
   if (!d) return "unknown";
   if (d.parseError === true) return "unknown";
-  if (d.unconfigured === true || d.state === "open" || d.definitiveFailure === true) return "failed";
+  if (d.unconfigured === true || d.definitiveFailure === true) return "failed";
+  if (d.state === "open" || d.state === "half_open" || d.probeInFlight === true) return "unknown";
   if (d.status === "ABNORMAL" || d.status === "CLOSED") return "failed";
   if (typeof d.httpStatus === "number") {
     if (d.httpStatus === 408 || d.httpStatus === 429 || d.httpStatus >= 500) return "unknown";

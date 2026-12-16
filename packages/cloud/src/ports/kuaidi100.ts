@@ -215,5 +215,24 @@ export function createKuaidi100LogisticsPort(config: Kuaidi100Config, deps?: { f
       if (!cleanTaskId) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "取消快递100预约缺少 taskId");
       await postSignedForm(billingMode === "sender_cod" ? corderUrl : borderUrl, "cancel", { taskId: cleanTaskId, cancelMsg: reason.trim() || "平台取消寄件", ...(orderId?.trim() ? { orderId: orderId.trim() } : {}) }, true, { allowAlreadyCancelled: true });
     },
+    async subscribeTracking(params) {
+      const num = params.trackingNo.trim();
+      const com = params.carrierCode?.trim();
+      if (!num || !com) return { subscribed: false };
+      const body = new URLSearchParams({
+        schema: "json",
+        param: JSON.stringify({
+          company: com,
+          number: num,
+          key: config.key,
+          parameters: { callbackurl: config.callbackUrl, salt: config.webhookSalt, ...(params.phone?.trim() ? { phone: params.phone.trim() } : {}), resultv2: "4" },
+        }),
+      });
+      const env = (await fetchJsonChecked(fetchImpl, "https://poll.kuaidi100.com/poll", {
+        method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" }, body: body.toString(),
+      }, { provider: "kuaidi100", label: "poll_subscribe", errorPrefix: "快递100轨迹订阅", detailKey: "method", timeoutMs, idempotent: true })) as Kuaidi100ApiEnvelope;
+      const rc = String(env.returnCode ?? "200");
+      return { subscribed: env.result === true || rc === "200" || rc === "501" };
+    },
   };
 }

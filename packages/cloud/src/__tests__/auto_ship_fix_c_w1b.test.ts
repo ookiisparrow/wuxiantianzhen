@@ -327,7 +327,7 @@ test("S2-7 [BLOCKS]: QC SLA escalation, duplicateFlag needs_admin, and 5-attempt
   const slaRes = await sweepPhotoReviewSla(h.db, T0 + 3 * HOUR_MS);
   assert.equal(slaRes.escalatedToAdmin, 1);
   const revPending = await listPendingReviewsForReviewer(h.db, { reviewerId: reviewer._id, nowUtcMs: T0 + 3 * HOUR_MS });
-  assert.equal(revPending.pendingReviews.length, 0);
+  assert.equal(revPending.pendingReviews.length, 1, "D4: normal >2h SLA keeps review open to reviewers while alerting admin");
 
   const dupRes = await submitFinishedWork(h.db, {
     packageId: "pkg_s2_7_dup", weaverId: w1._id,

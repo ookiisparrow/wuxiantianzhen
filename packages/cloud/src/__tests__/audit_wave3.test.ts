@@ -246,12 +246,12 @@ test("C-03, C-05, C-07, C-08 & C-09: recruitPolicy region sync, weaverNo preflig
   const rep1 = await h.admin("admin.recordBagStickerReplenish", { weaverId: wPrefId, mode: "solo", qty: 30, idempotencyKey: "idem_bag_1" });
   const rep2 = await h.admin("admin.recordBagStickerReplenish", { weaverId: wPrefId, mode: "solo", qty: 30, idempotencyKey: "idem_bag_1" });
   assert.equal(rep1.batchId, rep2.batchId); assert.equal(rep2.idempotentReplay, true);
-  assert.equal((await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: wPrefId, status: "unused" })).length, 30);
+  assert.equal((await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: wPrefId, status: "unused" })).length, 80);
   const { userId: wDupId } = await onboardWeaver(h, { openid: "oid_w_c08b", phone: "13800005508", weaverNo: "ZJ26508" });
   const rFast1 = await h.admin("admin.recordBagStickerReplenish", { weaverId: wDupId, mode: "yarn", qty: 30 }, h.now + 10_000);
   const rFast2 = await h.admin("admin.recordBagStickerReplenish", { weaverId: wDupId, mode: "yarn", qty: 30 }, h.now + 15_000);
   assert.equal(rFast1.batchId, rFast2.batchId); assert.equal(rFast2.idempotentReplay, true);
-  assert.equal((await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: wDupId, status: "unused" })).length, 30);
+  assert.equal((await h.db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId: wDupId, status: "unused" })).length, 80);
   await h.db.put(COLLECTIONS.YARN_CATALOG, mkYarn("ACC-MIX-01", { itemType: "accessory_kit", isBase12: false, isMaterialPack: false, unitCostFen: asFen(300) }));
   await h.db.put<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wPrefId), userId: wPrefId, depositFen: ZERO_FEN, payableBalanceFen: ZERO_FEN, yarnPoolBalanceFen: asFen(5000), version: 1, updatedAt: h.now });
   const addrW = (await h.db.findWhere(COLLECTIONS.ADDRESSES, { ownerUserId: wPrefId, type: "weaver_send" }))[0]!;

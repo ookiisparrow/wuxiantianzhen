@@ -121,14 +121,23 @@ async function finalizeSealAndDispatchShipment(
 ): Promise<{ status: OrderPackageDoc["status"]; expectedPickupText?: string; dispatchEligibleAt?: number }> {
   if (hasActiveAftersaleFreeze(p.pkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
   const { shipDoc, isSelfShipped } = await prepareReadyShipmentDoc(db, p.pkg, p.weaverId, p.sealedPhotoFileId, p.pickupWindow, p.now, p.selfDropoffTrackingNo, p.standardSelfShipReimbFen, p.selfDropoffCarrierCode);
-  const txOutcome = await db.transaction(async (tx): Promise<{ status: OrderPackageDoc["status"]; heldRiskReason?: string; latestPkg: OrderPackageDoc; latestShip: ShipmentDoc }> => {
+  const txOutcome = await db.transaction(async (tx): Promise<{ status: OrderPackageDoc["status"]; heldRiskReason?: string; latestPkg: OrderPackageDoc; latestShip: ShipmentDoc; usedEmergencyBagCode?: boolean }> => {
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, p.pkg._id);
     if (!freshPkg || freshPkg.assignedWeaverId !== p.weaverId || freshPkg.status !== p.pkg.status) throw new AppError(ERROR_CODES.CAS_CONFLICT, p.conflictMsg);
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可封袋发货");
     const readyPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "ready_to_ship", { bagQrCode: p.bagStickerCode, queueSeq: undefined, ...p.extraPkgPatch }, p.now, p.conflictMsg);
     const stk = await tx.get<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, bagStickerId(p.bagStickerCode));
-    if (!stk || stk.weaverId !== p.weaverId || stk.status !== "unused") throw new AppError(ERROR_CODES.FORBIDDEN, `袋码贴纸不可用或不属于当前织女：${p.bagStickerCode}`);
-    await mustTransitionDoc(tx, COLLECTIONS.BAG_STICKERS, stk, "bound", { boundPackageId: p.pkg._id, boundAt: p.now }, p.now, `袋码贴纸已被并发绑定：${p.bagStickerCode}`);
+    const isEmergencyBagCode = /^EMG-[A-Z0-9_-]{4,40}$/i.test(p.bagStickerCode.trim());
+    let usedEmergencyBagCode = false;
+    if (stk) {
+      if (stk.weaverId !== p.weaverId || stk.status !== "unused") throw new AppError(ERROR_CODES.FORBIDDEN, `袋码贴纸不可用或不属于当前织女：${p.bagStickerCode}`);
+      await mustTransitionDoc(tx, COLLECTIONS.BAG_STICKERS, stk, "bound", { boundPackageId: p.pkg._id, boundAt: p.now }, p.now, `袋码贴纸已被并发绑定：${p.bagStickerCode}`);
+    } else if (isEmergencyBagCode) {
+      await tx.insert<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId(p.bagStickerCode), code: p.bagStickerCode.trim(), weaverId: p.weaverId, batchId: "EMERGENCY_HANDWRITTEN", status: "bound", boundPackageId: p.pkg._id, boundAt: p.now, version: 1 });
+      usedEmergencyBagCode = true;
+    } else {
+      throw new AppError(ERROR_CODES.FORBIDDEN, `袋码贴纸不可用或不属于当前织女：${p.bagStickerCode}`);
+    }
     if (p.archivedReview) await tx.insert(COLLECTIONS.PHOTO_REVIEWS, p.archivedReview);
     const prevShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipDoc._id);
     const mergedVoided = [...new Set([...(prevShip?.voidedTrackingNos ?? []), ...(prevShip?.trackingNo && prevShip.trackingNo !== shipDoc.trackingNo ? [prevShip.trackingNo] : []), ...(shipDoc.voidedTrackingNos ?? [])])];
@@ -144,22 +153,23 @@ async function finalizeSealAndDispatchShipment(
       const shippedPkg = await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, readyPkg, "shipped", { shippedAt: p.now }, p.now, p.conflictMsg);
       const { yarnAccrualTotal } = sumPackageCraftAndYarn(shippedPkg);
       if (yarnAccrualTotal > 0) await accrueYarnOnShippedTx(tx, { packageId: shippedPkg._id, weaverId: p.weaverId, legalEntityId: shippedPkg.legalEntityId, yarnPoolAccrualFen: yarnAccrualTotal, isReadyStockReuse: shippedPkg.isReadyStockReuse, nowUtcMs: p.now });
-      return { status: "shipped", latestPkg: shippedPkg, latestShip: finalShipDoc };
+      return { status: "shipped", latestPkg: shippedPkg, latestShip: finalShipDoc, usedEmergencyBagCode };
     }
-    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: finalShipDoc };
+    return { status: "ready_to_ship", latestPkg: readyPkg, latestShip: finalShipDoc, usedEmergencyBagCode };
   });
   let finalStatus: OrderPackageDoc["status"] = txOutcome.status;
+  if (txOutcome.usedEmergencyBagCode) {
+    await ensureIdempotentAlertTicket(db, { _id: `tkt_emg_bag_${p.pkg._id}`, userId: p.weaverId, role: "weaver", type: "order_issue", relatedId: p.pkg._id, nowUtcMs: p.now, alertSeverity: "warn", content: `织女在包裹 ${p.pkg._id} 使用应急手写袋码 ${p.bagStickerCode} 封袋，请运营复核并及时补寄袋码贴纸` });
+  }
   if (txOutcome.heldRiskReason) {
-    await ensureIdempotentAlertTicket(db, {
-      _id: `tkt_seal_risk_hold_${p.pkg._id}`, userId: p.weaverId, role: "weaver", type: "order_issue", relatedId: p.pkg._id, nowUtcMs: p.now, alertSeverity: "critical",
-      content: `包裹 ${p.pkg._id} 已封袋但制作期间存在未核销风险变更（${txOutcome.heldRiskReason}），已自动拦截并挂起为 manual_hold，请客服核实后再放行发件`,
-    });
-    await emitAdminSystemAlert(db, {
-      alertId: `alert_seal_risk_hold_${p.pkg._id}`, scene: "seal_pending_risk_hold", nowUtcMs: p.now,
-      payload: { packageId: p.pkg._id, weaverId: p.weaverId, reason: txOutcome.heldRiskReason },
-    });
+    await ensureIdempotentAlertTicket(db, { _id: `tkt_seal_risk_hold_${p.pkg._id}`, userId: p.weaverId, role: "weaver", type: "order_issue", relatedId: p.pkg._id, nowUtcMs: p.now, alertSeverity: "critical", content: `包裹 ${p.pkg._id} 已封袋但制作期间存在未核销风险变更（${txOutcome.heldRiskReason}），已自动拦截并挂起为 manual_hold，请客服核实后再放行发件` });
+    await emitAdminSystemAlert(db, { alertId: `alert_seal_risk_hold_${p.pkg._id}`, scene: "seal_pending_risk_hold", nowUtcMs: p.now, payload: { packageId: p.pkg._id, weaverId: p.weaverId, reason: txOutcome.heldRiskReason } });
   } else if (finalStatus === "shipped") {
     await updateWeaverSpeedFactorOnShipped(db, txOutcome.latestPkg, p.now);
+    if (isSelfShipped && p.logisticsPort?.subscribeTracking && txOutcome.latestShip.trackingNo) {
+      try { await p.logisticsPort.subscribeTracking({ packageId: txOutcome.latestPkg._id, trackingNo: txOutcome.latestShip.trackingNo, carrierCode: txOutcome.latestShip.carrierCode }); }
+      catch (subErr: unknown) { console.warn("[fulfillment] self-ship subscribeTracking failed:", txOutcome.latestPkg._id, subErr instanceof Error ? subErr.message : String(subErr)); }
+    }
     if (p.shippingPort && txOutcome.latestPkg.channel === "mp_wechat") {
       await syncWeChatShippingInfoBestEffort(db, { pkg: txOutcome.latestPkg, ship: txOutcome.latestShip, shippingPort: p.shippingPort, nowUtcMs: p.now });
     }
@@ -285,6 +295,14 @@ async function dispatchReviewOutcomeTx(tx: DbAdapter, rev: PhotoReviewDoc, appro
     if (!pkg || pkg.status !== "photo_review") return undefined;
     const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
+    if (pkg.assignedWeaverId) {
+      await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
+        if (!approved) return { ...u, qcTier: "required", updatedAt: now };
+        const nextCount = (u.completedOrderCount ?? 0) + 1;
+        const nextTier: UserDoc["qcTier"] = nextCount >= 20 ? (u.creditScore >= 120 ? "skip" : "sampled") : (u.qcTier ?? "required");
+        return { ...u, completedOrderCount: nextCount, qcTier: nextTier, updatedAt: now };
+      });
+    }
     return !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined;
   }
   if (rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial") await applyFunnelReviewOutcomeTx(tx, rev, { approved, rejectReason, now });
@@ -360,16 +378,10 @@ export async function sweepPhotoReviewSla(db: DbAdapter, nowUtcMs: number = Date
     const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;
     if (targetPkg && (targetPkg.status === "cancelled_full" || targetPkg.status === "cancelled_made")) {
       if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "rejected", { finalDecisionBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", decidedAt: nowUtcMs }, nowUtcMs)).moved) autoClosedCancelled++;
-    } else if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "needs_admin", undefined, nowUtcMs)).moved) {
+    } else if (!rev.slaAlertedAt && (await casPatchDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, { slaAlertedAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "pending" && !cur.slaAlertedAt)).updated) {
       escalatedToAdmin++;
-      await ensureIdempotentAlertTicket(db, {
-        _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical",
-        content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已升级管理员仲裁（needs_admin），请尽快处理`,
-      });
-      await emitAdminSystemAlert(db, {
-        alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs,
-        payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId },
-      });
+      await ensureIdempotentAlertTicket(db, { _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical", content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已强告警运营并保留审核员队列开放，请尽快跟进` });
+      await emitAdminSystemAlert(db, { alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs, payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId } });
     }
   });
   return { autoApproved: 0, escalatedToAdmin, autoClosedCancelled };
@@ -624,19 +636,24 @@ async function syncWeChatShippingInfoBestEffort(db: DbAdapter, { pkg, ship, ship
       content: `小程序合包 ${pkg._id}（运单 ${trackingNo}）缺少部分子单支付凭证（缺失：${missingOrders.join(", ")}），存在商户号部分资金冻结风险，请人工核查补录`,
     });
   }
+  const inferredCarrier = isAutoPlaceholderCarrier(ship.carrierCode) ? inferCarrierCodeFromTrackingNo(trackingNo) : undefined;
+  const effectiveCarrierCode = inferredCarrier ?? ship.carrierCode;
   const itemDesc = pkg.itemsSnapshot.map((i) => `${i.skuName || i.skuCode}×${i.qty}`).join("、").slice(0, 120) || "手工钩织作品";
   try {
     let deferredReason: string | undefined;
     for (const payDoc of validPayDocs) {
       const uploadRes = await shippingPort.uploadMiniProgramShippingInfo({
-        app: "mp-buyer", wxTransactionId: payDoc.wxTransactionId, mchId: payDoc.mchId, outTradeNo: payDoc.outTradeNo, trackingNo, carrierCode: ship.carrierCode, itemDesc, buyerOpenid,
+        app: "mp-buyer", wxTransactionId: payDoc.wxTransactionId, mchId: payDoc.mchId, outTradeNo: payDoc.outTradeNo, trackingNo, carrierCode: effectiveCarrierCode, itemDesc, buyerOpenid,
         receiverContactPhone: recvAddr?.contactPhone, consignorContactPhone: sendAddr?.contactPhone, uploadTimeMs: nowUtcMs,
       });
       if (!uploadRes.uploaded && !uploadRes.alreadyUploaded) { deferredReason = uploadRes.deferredReason ?? "deferred"; break; }
     }
-    if (deferredReason === "unresolved_carrier_auto") { await patchSync({ wxShippingSyncStatus: "pending", wxShippingLastError: deferredReason }); return "skipped"; }
+    if (deferredReason === "unresolved_carrier_auto") {
+      await db.atomicUpdate<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id, (cur) => cur.wxShippingSyncStatus !== "uploaded", (cur) => ({ ...cur, wxShippingSyncStatus: "pending", wxShippingRetryCount: (cur.wxShippingRetryCount ?? 0) + 1, wxShippingLastError: deferredReason, updatedAt: nowUtcMs }));
+      return "skipped";
+    }
     if (deferredReason) throw new Error(`微信发货信息录入未完成：${deferredReason}`);
-    await patchSync({ wxShippingSyncStatus: "uploaded", wxShippingUploadedAt: nowUtcMs, wxShippingLastError: undefined }, true);
+    await patchSync({ wxShippingSyncStatus: "uploaded", wxShippingUploadedAt: nowUtcMs, wxShippingLastError: undefined, ...(inferredCarrier ? { carrierCode: inferredCarrier } : {}) }, true);
     return "uploaded";
   } catch (err: unknown) {
     const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
@@ -1125,12 +1142,7 @@ export async function sweepPendingWeChatShippingUploads(db: DbAdapter, shippingP
     db.findWhere<ShipmentDoc>(
       COLLECTIONS.SHIPMENTS,
       { wxShippingSyncStatus: { $in: ["pending", "failed"] }, status: { $in: ["in_transit", "signed"] } },
-      (s) =>
-        s.fulfillMode !== "douyin_online" &&
-        s.fulfillMode !== "douyin_erp" &&
-        (s.wxShippingRetryCount ?? 0) < MAX_WX_SHIPPING_RETRIES &&
-        (!s.trackingNo?.trim() || isUnresolvedCarrierCode(s.carrierCode, s.trackingNo)) &&
-        nowUtcMs - (s.pickedUpAt ?? s.updatedAt) >= WX_SHIPPING_UNRESOLVED_ALERT_MS,
+      (s) => s.fulfillMode !== "douyin_online" && s.fulfillMode !== "douyin_erp" && (!s.trackingNo?.trim() || isUnresolvedCarrierCode(s.carrierCode, s.trackingNo)) && nowUtcMs - (s.pickedUpAt ?? s.updatedAt) >= WX_SHIPPING_UNRESOLVED_ALERT_MS,
       { orderBy: { field: "updatedAt", direction: "asc" }, limit: MAX_WX_SHIPPING_SWEEP_BATCH },
     ),
   ]);
@@ -1307,25 +1319,20 @@ export async function weaverReportCourierNoShow(
         await params.logisticsPort.cancelPickup(prevTaskId, `weaver_courier_noshow:${cleanReason}`, prevOrderId, "platform_prepaid");
       } catch (cancelErr: unknown) {
         const cancelMsg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
-        await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_noshow_pickup", targetId: prevTaskId, errorMessage: cancelMsg, payload: { packageId: pkg._id, reason: cleanReason }, nowUtcMs: now }).catch(() => {});
+        const isTransientCancelErr = classifyGatewayError(cancelErr) === "unknown";
+        await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_noshow_pickup", targetId: prevTaskId, errorMessage: cancelMsg, payload: { packageId: pkg._id, reason: cleanReason, transient: isTransientCancelErr }, nowUtcMs: now }).catch((dlErr) => console.warn("[fulfillment] dlq write failed:", dlErr));
+        if (isTransientCancelErr) {
+          const patchRes = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: `取消原单超时待重试：${cancelMsg}`, expectedPickupText: "正在为您重新安排快递上门，请稍候" }, now);
+          if (!patchRes.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "更新爽约运单并发冲突");
+          return { mode: "auto_reship_queued", expectedPickupText: "正在为您重新安排快递上门，请稍候" };
+        }
         await db.transaction(async (tx) => {
           const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
           const freshShip = await tx.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, ship._id);
-          if (freshShip && freshShip.status === "pickup_scheduled") {
-            await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, {
-              reshipRequestedAt: freshShip.reshipRequestedAt ?? now,
-              reshipReason: `取消原单失败：${cancelMsg}`,
-              expectedPickupText: "已通知客服为您加急处理，请留意电话",
-            }, now, "更新爽约运单并发冲突");
-          }
-          if (freshPkg && freshPkg.status === "ready_to_ship") {
-            await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, now, "包裹转人工挂起并发冲突");
-          }
+          if (freshShip && freshShip.status === "pickup_scheduled") await mustCasPatchDoc(tx, COLLECTIONS.SHIPMENTS, freshShip, { reshipRequestedAt: freshShip.reshipRequestedAt ?? now, reshipReason: `取消原单失败：${cancelMsg}`, expectedPickupText: "已通知客服为您加急处理，请留意电话" }, now, "更新爽约运单并发冲突");
+          if (freshPkg && freshPkg.status === "ready_to_ship") await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "manual_hold", { preHoldStatus: "ready_to_ship" }, now, "包裹转人工挂起并发冲突");
         });
-        await ensureIdempotentAlertTicket(db, {
-          _id: `tkt_mp_pickup_hold_${pkg._id}`, userId: params.weaverId, role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical",
-          content: `包裹 ${pkg._id}（原运单 ${prevTrackingNo ?? "-"}，任务 ${prevTaskId}）取消爽约原单失败（${cancelMsg}），已保留原运单并挂起人工处理防双单`,
-        });
+        await ensureIdempotentAlertTicket(db, { _id: `tkt_mp_pickup_hold_${pkg._id}`, userId: params.weaverId, role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `包裹 ${pkg._id}（原运单 ${prevTrackingNo ?? "-"}，任务 ${prevTaskId}）取消爽约原单失败（${cancelMsg}），已保留原运单并挂起人工处理防双单` });
         await emitAdminSystemAlert(db, { alertId: `alert_mp_pickup_hold_${pkg._id}`, scene: "mp_pickup_manual_hold", nowUtcMs: now, payload: { packageId: pkg._id, shipmentId: ship._id, taskId: prevTaskId, reason: cancelMsg } });
         return { mode: "escalated_to_admin", expectedPickupText: "已通知客服为您加急处理，请留意电话" };
       }
@@ -1375,16 +1382,7 @@ export async function weaverReportCourierNoShow(
   }
   const nextEta = "已通知客服为您加急处理，请留意电话";
   await mustCasPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: cleanReason, expectedPickupText: nextEta }, now, "运单状态已变更，请刷新后重试", (cur) => cur.status === "pickup_scheduled");
-  await ensureIdempotentAlertTicket(db, {
-    _id: `tkt_reship_noshow_${pkg._id}_${ship.autoReshipCount ?? 0}`,
-    userId: params.weaverId,
-    role: "weaver",
-    type: "order_issue",
-    relatedId: pkg._id,
-    nowUtcMs: now,
-    alertSeverity: "critical",
-    content: `包裹 ${pkg._id}（运单 ${ship.trackingNo ?? "-"}）织女反馈快递员未上门取件：${cleanReason}，已排队自动换快递并同步告警客服`,
-  });
+  await ensureIdempotentAlertTicket(db, { _id: `tkt_reship_noshow_${pkg._id}_${ship.autoReshipCount ?? 0}`, userId: params.weaverId, role: "weaver", type: "order_issue", relatedId: pkg._id, nowUtcMs: now, alertSeverity: "critical", content: `包裹 ${pkg._id}（运单 ${ship.trackingNo ?? "-"}）织女反馈快递员未上门取件：${cleanReason}，已排队自动换快递并同步告警客服` });
   await emitAdminSystemAlert(db, { alertId: `alert_reship_noshow_${pkg._id}_${ship.autoReshipCount ?? 0}`, scene: "courier_noshow_reship", nowUtcMs: now, payload: { packageId: pkg._id, weaverId: params.weaverId, trackingNo: ship.trackingNo, reason: cleanReason } });
   return { mode: "auto_reship_queued", expectedPickupText: nextEta };
 }

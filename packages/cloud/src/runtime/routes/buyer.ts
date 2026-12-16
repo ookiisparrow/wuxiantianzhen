@@ -113,7 +113,7 @@ export const routes = {
   "buyer.requestRefund": withBuyer(({ ctx, now }, p, u) => mall.requestMpBuyerRefund(ctx.db, {
     orderId: requireString(p.orderId, "orderId", 80), buyerUserId: u._id, reason: allowEmptyString(p.reason, "reason", "", 500),
     trigger: optionalEnum(p.trigger, "trigger", ["buyer_pre_dispatch", "buyer_in_making", "buyer_return_7d", "quality_defect", "logistics_loss"] as const),
-    paymentPort: ctx.ports.payment, nowUtcMs: now,
+    paymentPort: ctx.ports.payment, logisticsPort: ctx.ports.logistics, nowUtcMs: now,
   })),
   "buyer.subscribeRestock": withBuyer(({ ctx, now }, p, u) => subscribeProductRestockReminder(ctx.db, { userId: u._id, productId: requireString(p.productId, "productId", 80), nowUtcMs: now })),
   "buyer.submitTicket": (rc, p) => handleTicketSubmit(rc, p, "buyer", "after_sale"),

@@ -251,7 +251,7 @@ test("WeChat OpenAPI ports: stable_token caching/40001 singleflight/short TTL, p
   await autoDb.put(COLLECTIONS.USERS, mkWeaver("usr_b_auto", { roles: ["buyer"], buyerOpenid: "oid_b_auto" }));
   await autoDb.put(COLLECTIONS.PAYMENTS, mkPayment("ord_auto_1", { buyerUserId: "usr_b_auto", mchId: "1600000001", wxTransactionId: "420000111", status: "paid", paidAt: T0 - HOUR_MS }));
   await autoDb.put(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_auto_1", { orderIds: ["ord_auto_1"], buyerUserId: "usr_b_auto", status: "shipped", reviewMode: "skip" }));
-  await autoDb.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_auto_1", { trackingNo: "ZT_AUTO", carrierCode: "auto", wxShippingSyncStatus: "pending", status: "in_transit" }));
+  await autoDb.put(COLLECTIONS.SHIPMENTS, mkShipment("pkg_auto_1", { trackingNo: "UNKNOWN_AUTO_123", carrierCode: "auto", wxShippingSyncStatus: "pending", status: "in_transit" }));
   assert.equal((await sweepPendingWeChatShippingUploads(autoDb, hardPorts.shipping, T0)).failedCount, 0);
   const autoShip = await autoDb.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_auto_1"));
   assert.deepEqual([autoShip?.wxShippingSyncStatus, autoShip?.wxShippingRetryCount ?? 0], ["pending", 0]);
