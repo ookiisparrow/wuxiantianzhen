@@ -7,7 +7,7 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`990cce4`（已核对 `990cce4` 对应的业务代码与 `DispatchReship.tla` 模型，含 Wave 10–11 全部 23 条对抗审出缺陷修复：F01 撞城部分隔离仅将实提交单号写入回填与 WAL、F02 移除 `dispatchWriter.ts` 未接线且绕过风控/歧义门禁的 L1 旁路重试使代码恢复与 TLA+ 单次下单严格一致、F03–F23 涵盖地址同步/分页偏移合并/运费冲红水位线与热文件夹隔离/留库审照 SLA 与小程序端闭环/MP 在途拦截实调微信退款与账本/现货拒单升级/Lock-1 驱逐/退款撤件递增 `pickupRetryCount`/按父单隔离毒 SKU/已付补单 DLQ 与分页/合单部分退真拆包/日任务补跑保留 `partialFailureReason`/5m 派单跨窗连续失败与 08:00 CST 停滞钳位/快递100 `/poll` 回调/预付单刷新有效期/风控挂起守卫/工单升 `critical` 重开/控制台凭证隔离/熔断局部重试；TLC 3/3 不变量与 5/5 突变体全绿；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`9fa8199`（已核对 `9fa8199` 对应的业务代码与 `DispatchReship.tla` 模型：仅将 `classifyGatewayError` 拆为 `"failed" | "circuit_open" | "unknown"` 并移除 `buyerMall/helpers.ts` 局部补丁，修复小程序快递100约件、爽约撤件与织女退保证金在本地熔断保护时的误伤，不改变抖店发件/WAL/撤件/换发状态转移；TLC 3/3 不变量与 5/5 突变体全绿；仅在确认模型与新提交的真实代码逐行一致并跑通检查后，才同步推进本字段与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`）。
 - **结果解读约定**：凡读取本模型任意一次 TLC 检验结果（主配置违例反例、突变体反例或通过后的状态转移图），**必须使用 `/statechart` 技能解读**（以人类语言输出最短反例路径或状态图）。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对漂移并把模型拉回与代码一致。
 
