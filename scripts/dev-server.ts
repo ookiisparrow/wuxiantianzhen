@@ -205,7 +205,7 @@ class HttpRequestError extends Error {
 }
 
 const isLoopback = (addr?: string): boolean => addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
-const isDevControlPath = (p: string): boolean => p === "/dev" || p === "/__doctor" || p.startsWith("/__dev/") || p === "/api/issues-notes";
+const isDevControlPath = (p: string): boolean => p === "/dev" || p === "/__doctor" || p.startsWith("/__dev/");
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const reqOrigin = (req: http.IncomingMessage): string => `http://${req.headers.host || `127.0.0.1:${ARGS.port}`}`;
@@ -515,7 +515,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, lanIp
   if (isDevControlPath(p) && !ALLOW_LAN_ADMIN && !isLoopback(req.socket?.remoteAddress)) {
     return sendJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, message: "开发控制接口仅允许本机回环访问（如需局域网开放请设置 WXTZ_ALLOW_LAN_ADMIN=1）" });
   }
-  if (req.method === "POST" && (p === "/wxtz-api" || p === "/api/issues-notes" || p.startsWith("/__dev/")) && !isJsonContentType(req.headers["content-type"])) {
+  if (req.method === "POST" && (p === "/wxtz-api" || p.startsWith("/__dev/")) && !isJsonContentType(req.headers["content-type"])) {
     return sendJson(res, 415, { ok: false, code: ERROR_CODES.VALIDATION_ERROR, message: "POST 请求必须使用 Content-Type: application/json" });
   }
   if (req.method === "GET" && (cleanPath === "/health" || cleanPath === "/wxtz-api" || cleanPath === "/wxtz-api/health")) {

@@ -109,22 +109,26 @@ test("Doc guard: every DOM #id, data-tab, and cloud action in verify-wxtz exists
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 
-test("Doc guard: all local markdown links in agent-facing docs resolve to existing files and valid line numbers", () => {
+test("Doc guard: all local markdown links in agent-facing docs and docs/ resolve to existing files without machine-local file:// URLs", () => {
   const docs = [
     path.join(ROOT, "AGENTS.md"),
     path.join(ROOT, "README.md"),
     path.join(ROOT, "design/DESIGN.md"),
     ...walkFiles(path.join(ROOT, ".agents"), new Set([".md"])),
+    ...walkFiles(path.join(ROOT, "docs"), new Set([".md"])),
     ...walkFiles(path.join(ROOT, "packages"), new Set([".md"]), new Set(["node_modules", "dist"])),
   ].filter((p) => fs.existsSync(p));
 
-  const violations: string[] = [];
-  for (const docPath of docs) {
+  const scanDocLinks = (docPath: string, txt: string): string[] => {
+    const out: string[] = [];
     const relDoc = path.relative(ROOT, docPath);
-    const txt = fs.readFileSync(docPath, "utf8");
     const links = [...txt.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)].map((m) => m[1] ?? "").filter(Boolean);
     for (const rawHref of links) {
       if (/^(?:https?:|mailto:|#)/i.test(rawHref)) continue;
+      if (/^file:\/\//i.test(rawHref)) {
+        out.push(`${relDoc}: machine-local file:// link forbidden in repo docs -> ${rawHref} (use relative path)`);
+        continue;
+      }
       let targetStr: string = rawHref;
       let lineRange: [number, number] | null = null;
       const hashIdx = targetStr.indexOf("#");
@@ -136,24 +140,28 @@ test("Doc guard: all local markdown links in agent-facing docs resolve to existi
       }
       if (!targetStr) continue;
 
-      let absTarget: string;
-      if (targetStr.startsWith("file://")) {
-        absTarget = fileURLToPath(targetStr);
-      } else {
-        absTarget = path.resolve(path.dirname(docPath), targetStr);
-      }
-
+      const absTarget = path.resolve(path.dirname(docPath), targetStr);
       if (!fs.existsSync(absTarget)) {
-        violations.push(`${relDoc}: broken link target -> ${rawHref}`);
+        out.push(`${relDoc}: broken link target -> ${rawHref}`);
         continue;
       }
       if (lineRange && fs.statSync(absTarget).isFile()) {
         const lineCount = fs.readFileSync(absTarget, "utf8").split(/\r?\n/).length;
         if (lineRange[0] < 1 || lineRange[1] > lineCount) {
-          violations.push(`${relDoc}: out-of-range line anchor ${rawHref} (target has ${lineCount} lines)`);
+          out.push(`${relDoc}: out-of-range line anchor ${rawHref} (target has ${lineCount} lines)`);
         }
       }
     }
+    return out;
+  };
+
+  // RED self-tests: machine-local file:// URL and broken relative link must fail
+  assert.equal(scanDocLinks(path.join(ROOT, "docs/fake.md"), "[x](file:///Users/sparrow/wuxiantianzhen/AGENTS.md)").length, 1);
+  assert.equal(scanDocLinks(path.join(ROOT, "docs/fake.md"), "[x](./does-not-exist-999.md)").length, 1);
+
+  const violations: string[] = [];
+  for (const docPath of docs) {
+    violations.push(...scanDocLinks(docPath, fs.readFileSync(docPath, "utf8")));
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
@@ -860,4 +868,80 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", () => {
+  const MUTATE_RE = /\b(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc)\s*(?:<[^>]*>)?\s*\(\s*(?:[^,\n)]+,\s*)?(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
+  const INSERT_RE = /\binsert\s*(?:<[^>]*>)?\s*\(\s*(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
+  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = stripComments(content);
+      if (MUTATE_RE.test(clean)) out.push(`${rel}: forbidden mutation/delete on COLLECTIONS.LEDGER_ENTRIES (ledger is strictly append-only)`);
+      if (rel !== "packages/cloud/src/kit/ledger.ts" && INSERT_RE.test(clean)) {
+        out.push(`${rel}: direct insert into COLLECTIONS.LEDGER_ENTRIES outside packages/cloud/src/kit/ledger.ts`);
+      }
+    }
+    return out;
+  };
+
+  const prodFiles = walkFiles(path.join(ROOT, "packages/cloud/src"), new Set([".ts"]), new Set(["node_modules", "dist", "__tests__"]));
+  const realViolations = scan(prodFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })));
+  assert.deepEqual(realViolations, [], realViolations.join("\n"));
+
+  // Self-test against real violation shapes
+  assert.equal(scan([{ rel: "packages/cloud/src/kit/ledger.ts", content: "await tx.insert<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 0);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.put(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.remove(COLLECTIONS.LEDGER_ENTRIES, id);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await db.atomicUpdate<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, id, () => true, (d) => d);" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await casPatchDoc(db, COLLECTIONS.LEDGER_ENTRIES, id, 1, {});" }]).length, 1);
+  assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
+});
+
+test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", () => {
+  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;
+  const REVIEWER_ACTION_RE = /["']reviewer\.[A-Za-z0-9_]+["']/;
+
+  const scanClients = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
+    const out: string[] = [];
+    for (const { rel, content } of entries) {
+      const clean = stripComments(content);
+      if (DIRECT_DB_RE.test(clean)) {
+        out.push(`${rel}: forbidden direct CloudBase database() access from client (all DB I/O must go through wxtz-api cloud function)`);
+      }
+      if (rel.startsWith("packages/mp-buyer/") && REVIEWER_ACTION_RE.test(clean)) {
+        out.push(`${rel}: forbidden reviewer.* action reference inside packages/mp-buyer (reviewer desk belongs strictly to packages/mp-weaver)`);
+      }
+    }
+    return out;
+  };
+
+  // RED self-tests against real violation shapes
+  assert.equal(scanClients([{ rel: "packages/mp-weaver/pages/home/index.ts", content: "const db = wx.cloud.database();" }]).length, 1);
+  assert.equal(scanClients([{ rel: "packages/admin/src/console.js", content: "const db = cloudbase.database();" }]).length, 1);
+  assert.equal(scanClients([{ rel: "packages/mp-buyer/pages/me/index.ts", content: 'callBuyerCloud("reviewer.next", {});' }]).length, 1);
+  assert.equal(scanClients([{ rel: "packages/mp-weaver/pages/reviewer/index.ts", content: 'callReviewerCloud("reviewer.next", {});' }]).length, 0);
+
+  const clientDirs = [
+    path.join(ROOT, "packages/mp-weaver"),
+    path.join(ROOT, "packages/mp-buyer"),
+    path.join(ROOT, "packages/admin/src"),
+  ];
+  const clientFiles = clientDirs.flatMap((d) => walkFiles(d, new Set([".ts", ".js", ".wxml"]), new Set(["node_modules", "dist", "__tests__", "__repro__"])));
+  const liveViolations = scanClients(
+    clientFiles.map((f) => ({ rel: path.relative(ROOT, f).replace(/\\/g, "/"), content: fs.readFileSync(f, "utf8") })),
+  );
+  assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
+
+  // Shared CloudBase host invariant: mp-buyer must initialize shared env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })
+  const buyerCloudSrc = stripComments(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8"));
+  const SHARED_CLOUD_INIT_RE = /new\s+wx\s*\.\s*cloud\s*\.\s*Cloud\s*\(\s*\{\s*resourceAppid\b[\s\S]*?\bresourceEnv\b/;
+  assert.equal(SHARED_CLOUD_INIT_RE.test("wx.cloud.init({ env: resourceEnv });"), false);
+  assert.match(
+    buyerCloudSrc,
+    SHARED_CLOUD_INIT_RE,
+    "packages/mp-buyer/utils/cloud.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
+  );
 });

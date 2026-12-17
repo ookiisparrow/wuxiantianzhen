@@ -146,8 +146,9 @@ test("Admin API client integrates end-to-end with router JWT, Bearer auth, dual-
 
 test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
   const uxGuardUrl = pathToFileURL(path.join(ROOT, ".agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs")).href;
-  const { FORBIDDEN_WEAVER_COPY, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
+  const { FORBIDDEN_WEAVER_COPY, findWeaverCopyLeaks, findWeaverMetricUnitLeaks } = (await import(uxGuardUrl)) as {
     FORBIDDEN_WEAVER_COPY: ReadonlyArray<{ term: string; replace: string }>;
+    findWeaverCopyLeaks: (text: string) => ReadonlyArray<{ term: string; replace: string }>;
     findWeaverMetricUnitLeaks: (text: string) => string[];
   };
   const p = (...parts: string[]) => path.join(ROOT, ...parts), read = (rel: string) => fs.readFileSync(p(rel), "utf8");
@@ -159,13 +160,18 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   for (const g of ["front-ok.png", "front-bad.png", "side-ok.png", "side-bad.png"]) assert.ok(fs.existsSync(p("packages/mp-weaver/assets/guides", g)));
   assertPages("packages/mp-weaver", wApp.pages); assertPages("packages/mp-buyer", bApp.pages);
   assert.ok(FORBIDDEN_WEAVER_COPY.length >= 50, `Expected >=50 unified FORBIDDEN_WEAVER_COPY entries, found ${FORBIDDEN_WEAVER_COPY.length}`);
+  assert.equal(findWeaverCopyLeaks("<button>点这里听一遍</button>").some(({ term }) => term === "听一遍"), true, "findWeaverCopyLeaks must catch voice-button copy 「听一遍」");
   const wFiles = [
-    ...["app.json", "app.wxss", "utils/cloud.ts", "utils/format.ts"].map((f) => p("packages/mp-weaver", f)),
+    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts", "utils/format.ts"].map((f) => p("packages/mp-weaver", f)),
     ...wApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-weaver", `${pg}${e}`))),
   ];
+  const FORBIDDEN_GET_LOCATION_RE = /\bwx\.getLocation\s*\(/;
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test('wx.getLocation({ type: "wgs84" })'), true);
+  assert.equal(FORBIDDEN_GET_LOCATION_RE.test("wx.getFuzzyLocation({})"), false);
   for (const abs of wFiles) {
-    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, ""), rel = path.relative(ROOT, abs);
+    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
+    assert.equal(FORBIDDEN_GET_LOCATION_RE.test(raw), false, `${rel} must not call wx.getLocation (use wx.chooseAddress or wx.getFuzzyLocation)`);
     for (const { term, replace } of FORBIDDEN_WEAVER_COPY) {
       assert.equal(raw.includes(term), false, `${rel} leaked forbidden copy 「${term}」 (replace with: ${replace}; single source: check-weaver-ux.mjs)`);
     }
@@ -179,11 +185,23 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
   assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
   assert.doesNotMatch(read("packages/mp-weaver/pages/reviewer/index.ts"), /countdownSec:\s*8|Math\.max\(8000,/);
+  const bFiles = [
+    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts"].map((f) => p("packages/mp-buyer", f)),
+    ...bApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-buyer", `${pg}${e}`))),
+  ].filter((abs) => fs.existsSync(abs));
+  const FORBIDDEN_BUYER_COPY_RE = /公益|慈善|零抽佣/;
+  assert.equal(FORBIDDEN_BUYER_COPY_RE.test("公益手工挂件"), true);
+  assert.equal(FORBIDDEN_BUYER_COPY_RE.test("慈善义卖"), true);
+  assert.equal(FORBIDDEN_BUYER_COPY_RE.test("零抽佣直购"), true);
+  for (const abs of bFiles) {
+    const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    assert.equal(FORBIDDEN_BUYER_COPY_RE.test(raw), false, `${path.relative(ROOT, abs)} must not contain forbidden buyer copy (公益/慈善/零抽佣)`);
+  }
   const adminViewSources = [
     "packages/admin/src/f3b3Views.js",
     ...fs.readdirSync(p("packages/admin/src/views")).filter((f) => f.endsWith(".js")).sort().map((f) => `packages/admin/src/views/${f}`),
   ];
-  for (const rel of ["packages/admin/index.html", ...adminViewSources, "packages/mp-buyer/pages/mall/index.wxml"]) assert.doesNotMatch(read(rel), /零抽佣/);
+  for (const rel of ["packages/admin/index.html", ...adminViewSources]) assert.doesNotMatch(read(rel), /零抽佣/);
   assert.doesNotMatch(read("packages/mp-weaver/pages/funnel/index.wxml"), /零抽佣|首期面向【江浙沪/);
   assert.match(read("packages/admin/src/f3b3Core.js"), /yarnWeekKey:\s*"2026W48"/);
   assert.match(adminViewSources.map((rel) => read(rel)).join("\n"), /id="yarnWeekKey"/);
@@ -442,9 +460,9 @@ test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal
   ).split(" ");
   for (const id of htmlIds) assert.match(html, new RegExp(`id="${id}"`), `index.html missing #${id}`);
   for (const id of viewIds) assert.match(views, new RegExp(`id="${id}"`), `f3b3Views.js missing #${id}`);
-  const { handleHtmlPreviewRequest, collectLanIps } = await import("../../../../scripts/preview-html.mjs");
+  const { handleHtmlPreviewRequest, collectLanIps, readRequestBody } = await import("../../../../scripts/preview-html.mjs");
   const lan = collectLanIps(); assert.ok(Array.isArray(lan.wifi) && Array.isArray(lan.vpn));
-  const reqPrev = (method: string, url: string, headers: Record<string, string> = {}, chunks: Buffer[] = []) => new Promise<{ status: number; headers: Record<string, string>; body: string }>((resolve) => {
+  const reqPrev = (method: string, url: string, headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, string>; body: string }>((resolve) => {
     const req = Object.assign(new EventEmitter(), { method, url, headers, resume: noop }) as any, outH: Record<string, string> = {}, parts: Buffer[] = [];
     let status = 200; const push = (c: any) => parts.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)));
     const res = Object.assign(new EventEmitter(), {
@@ -453,18 +471,20 @@ test("Admin scripts syntax-check cleanly and preview-html.mjs enforces traversal
       end: (c?: any) => { if (c !== undefined) push(c); resolve({ status, headers: outH, body: Buffer.concat(parts).toString("utf8") }); },
     }) as any;
     if (!handleHtmlPreviewRequest(req, res, { repoRoot: ROOT, port: 3890, indexPaths: ["/", "/preview"] })) return resolve({ status: 404, headers: {}, body: "" });
-    if (method === "POST") queueMicrotask(() => { for (const c of chunks) req.emit("data", c); req.emit("end"); });
   });
   const ok1 = await reqPrev("HEAD", "/design/weaver-workbench-v10.html");
   assert.ok(ok1.status === 200 && ok1.headers.etag?.startsWith('W/"') && Number(ok1.headers["content-length"]) > 0);
   const statuses = await Promise.all([
     reqPrev("GET", "/design/../../package.json"), reqPrev("GET", "/design"),
     reqPrev("GET", "/design/weaver-workbench-v10.html", { "if-none-match": ok1.headers.etag! }),
-    reqPrev("POST", "/api/issues-notes", { "content-type": "text/plain" }, [Buffer.from("{}")]),
-    reqPrev("POST", "/api/issues-notes", { "content-type": "application/json", origin: "https://evil.example" }, [Buffer.from("{}")]),
-    reqPrev("POST", "/api/issues-notes", { "content-type": "application/json" }, [Buffer.alloc(70_000, 0x41)]),
+    reqPrev("GET", "/issues"),
+    reqPrev("POST", "/api/issues-notes"),
   ]);
-  assert.deepEqual(statuses.map((r) => r.status), [404, 404, 304, 415, 403, 413]);
+  assert.deepEqual(statuses.map((r) => r.status), [404, 404, 304, 404, 404]);
+  const bigReq = Object.assign(new EventEmitter(), { resume: noop }) as any;
+  const bigPromise = readRequestBody(bigReq, 65_536);
+  bigReq.emit("data", Buffer.alloc(70_000, 0x41));
+  await assert.rejects(() => bigPromise, (err: any) => err?.status === 413);
 });
 
 test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-reship, and early-refund choice E2E", async () => {

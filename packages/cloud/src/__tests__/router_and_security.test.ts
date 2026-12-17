@@ -370,3 +370,68 @@ test("Defect #4 regression: production Timer triggers require verified SCF timer
   const tcbSpoof = await tcbProd({ Type: "Timer", TriggerName: "dailySettle0200" });
   assert.equal(!tcbSpoof.ok && tcbSpoof.code, ERROR_CODES.FORBIDDEN);
 });
+
+test("Privacy boundary guard: weaver.* routes never leak buyer plaintext phone, name, or street address", async () => {
+  const h = createHarness();
+  await seedCatalog(h.db, { now: h.now, products: true });
+  const buyerSentinels = ["13987654321", "隐私买家林某", "隐私门牌999号808室"] as const;
+  const forbiddenKeys = new Set(["buyerUserId", "mergeKey", "receiverPhone", "receiverName", "receiverDetail"]);
+  const assertNoBuyerPiiLeak = (payload: unknown, label: string): void => {
+    const serialized = JSON.stringify(payload);
+    for (const s of buyerSentinels) {
+      assert.equal(serialized.includes(s), false, `${label}: leaked buyer PII sentinel "${s}"`);
+    }
+    const visit = (node: unknown, pathStr: string): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) { node.forEach((v, i) => visit(v, `${pathStr}[${i}]`)); return; }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        assert.equal(forbiddenKeys.has(k), false, `${label}: leaked forbidden key "${pathStr}.${k}"`);
+        visit(v, `${pathStr}.${k}`);
+      }
+    };
+    visit(payload, "$");
+  };
+
+  // Self-test that real PII or forbidden keys fail closed
+  assert.throws(() => assertNoBuyerPiiLeak({ packages: [{ buyerUserId: "usr_b" }] }, "self-test-key"));
+  assert.throws(() => assertNoBuyerPiiLeak({ packages: [{ note: "电话13987654321" }] }, "self-test-phone"));
+
+  const wId = (await h.weaver("oid_w_pii", "auth.login", { phone: "13600008881", nickname: "织女隐私测" })).user._id as string;
+  await h.db.atomicUpdate<UserDoc>(COLLECTIONS.USERS, wId, () => true, (u) => ({
+    ...u, pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300, weaverNo: "ZJ26881",
+  }));
+  await h.weaver("oid_w_pii", "weaver.saveAddress", {
+    contactName: "织女本人", contactPhone: "13600008881", province: "浙江省", city: "杭州市", district: "余杭区", detail: "织女自家地址1号", isDefault: true,
+  });
+
+  await h.buyer("oid_b_pii", "auth.login", { phone: "13987654321" });
+  const buyerAddr = await h.buyer("oid_b_pii", "buyer.saveAddress", {
+    contactName: "隐私买家林某", contactPhone: "13987654321", province: "上海市", city: "上海市", district: "徐汇区", detail: "隐私门牌999号808室",
+  });
+  const ord = await h.buyer("oid_b_pii", "buyer.createOrder", { productId: "prod_mto_01", receiverAddrId: buyerAddr._id, qty: 1 });
+  const wxCrypto = createWxPayTestCrypto();
+  const signedEvt = makeSignedWxPayEvent({
+    payload: { out_trade_no: ord.payment.outTradeNo, transaction_id: "wx_tx_pii_01", trade_state: "SUCCESS", mchid: ord.payment.mchId, amount: { total: ord.payment.amountFen } },
+    platformPrivateKeyPem: wxCrypto.privateKey, apiV3Key: wxCrypto.apiV3Key, nowUtcMs: h.now + 1000,
+  });
+  const wxData = await h.callOk("webhook.wxpay", signedEvt, {
+    nowUtcMs: h.now + 1000,
+    invocationSource: "http_gateway",
+    wxpayMchId: ord.payment.mchId,
+    webhookSecrets: { wxpayPlatformPublicKeyPem: wxCrypto.publicKey, wxpayApiV3Key: wxCrypto.apiV3Key },
+  });
+  const pkgId = wxData.packageId as string;
+  assert.ok(pkgId.startsWith("pkg_"));
+  await h.admin("admin.releaseCoolingPackage", { packageId: pkgId }, h.now + 1500);
+  await h.cron("cron.dispatchTick", {}, h.now + 2000);
+
+  const dashOffered = await h.weaver("oid_w_pii", "weaver.dashboard", {}, h.now + 3000);
+  assert.ok(dashOffered.packages.some((p: { _id: string }) => p._id === pkgId));
+  assertNoBuyerPiiLeak(dashOffered, "weaver.dashboard(offered)");
+
+  const accepted = await h.weaver("oid_w_pii", "weaver.respondOffer", { packageId: pkgId, decision: "accept" }, h.now + 4000);
+  assertNoBuyerPiiLeak(accepted, "weaver.respondOffer(accept)");
+
+  const dashMaking = await h.weaver("oid_w_pii", "weaver.dashboard", {}, h.now + 5000);
+  assertNoBuyerPiiLeak(dashMaking, "weaver.dashboard(making)");
+});

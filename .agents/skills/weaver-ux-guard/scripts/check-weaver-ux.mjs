@@ -58,6 +58,7 @@ export const FORBIDDEN_WEAVER_COPY = [
   { term: "户名", replace: "姓名" },
   { term: "线材库", replace: "毛线颜色 / 领毛线" },
   { term: "准入认证", replace: "报名接单 / 试钩" },
+  { term: "听一遍", replace: "（不设语音播报按钮，保持简明直白文字）" },
 ];
 
 export function findWeaverCopyLeaks(text) {

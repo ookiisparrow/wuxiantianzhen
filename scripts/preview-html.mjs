@@ -6,8 +6,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ALLOWED_ROOTS = ["design", "docs"];
-const ISSUE_NOTE_IDS = new Set(Array.from({ length: 9 }, (_, i) => `issue-0${i + 1}`));
-const ISSUE_STANCES = new Set(["", "adopt", "custom", "defer"]);
 
 export const MIME_MAP = {
   ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
@@ -125,17 +123,6 @@ export function sendStaticFile(req, res, filePath, precomputedStat) {
   return true;
 }
 
-const getIssueNotesPath = (repoRoot) => path.join(repoRoot, "docs", "review", "issues-visual", "notes.json");
-
-function readIssueNotes(repoRoot) {
-  const filePath = getIssueNotesPath(repoRoot);
-  if (!fs.existsSync(filePath)) return {};
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch { return {}; }
-}
-
 const titleCache = new Map();
 function readTitleFromHtml(filePath, fallback, mtimeMs, size) {
   const cached = titleCache.get(filePath);
@@ -184,9 +171,8 @@ function formatCstTime(ms) {
 
 export function renderHtmlPreviewIndex(repoRoot, port) {
   const files = scanHtmlFiles(repoRoot), ips = collectLanIps();
-  const issuesVisual = files.filter((f) => f.relPath.startsWith("docs/review/issues-visual/")).sort((a, b) => a.name.localeCompare(b.name));
   const designFiles = files.filter((f) => f.root === "design");
-  const otherDocs = files.filter((f) => f.root === "docs" && !f.relPath.startsWith("docs/review/issues-visual/"));
+  const otherDocs = files.filter((f) => f.root === "docs");
   const renderGroup = (title, items) => items.length
     ? `<section class="group" data-group><div class="group-title"><span>${title}</span><span>${items.length} 页</span></div><div class="card">${items
         .map((i) => `<a class="item" href="${i.urlPath}"><div class="item-main"><div class="item-title">${escapeHtml(i.title)}</div><div class="item-meta">${escapeHtml(i.relPath)} · ${formatCstTime(i.mtimeMs)}</div></div><span class="item-arrow" aria-hidden="true">›</span></a>`)
@@ -217,18 +203,12 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:-
 <p>自动收录仓库内 design/ 与 docs/ 全部 HTML 文件（共 ${files.length} 页），新建或改动后下拉刷新即出现在最前。</p>
 <div class="lan-row">${lanBadges || `<span>本机: <b>http://127.0.0.1:${port}/</b></span>`}</div></section>
 <input id="filterInput" class="search-box" type="search" placeholder="按标题或路径快速筛选 HTML..." />
-${renderGroup("最近更新", files.slice(0, 6))}${renderGroup("问题绘本图解（docs/review/issues-visual）", issuesVisual)}
-${renderGroup("界面交互原型（design/）", designFiles)}${renderGroup("复盘问卷与状态机图（docs/）", otherDocs)}
+${renderGroup("最近更新", files.slice(0, 6))}
+${renderGroup("界面交互原型（design/）", designFiles)}${renderGroup("文档与示意图（docs/）", otherDocs)}
 </main><script>
 const input=document.getElementById("filterInput"),groups=Array.from(document.querySelectorAll("[data-group]")).map((g)=>({g,items:Array.from(g.querySelectorAll(".item")).map((el)=>({el,t:(el.textContent||"").toLowerCase()}))}));
 input.addEventListener("input",()=>{const q=input.value.trim().toLowerCase();for(const{g,items}of groups){let v=0;for(const it of items){const h=!q||it.t.includes(q);it.el.classList.toggle("hidden",!h);if(h)v++}g.classList.toggle("hidden",v===0)}});
 </script></body></html>`;
-}
-
-function sendPreviewJson(res, status, body, noStore = false) {
-  if (res.headersSent) return;
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...(noStore ? { "Cache-Control": "no-store" } : {}) });
-  res.end(JSON.stringify(body));
 }
 
 function resolveSafePreviewAsset(repoRoot, rawPathname) {
@@ -246,48 +226,7 @@ export function handleHtmlPreviewRequest(req, res, { repoRoot, port, indexPaths 
   }
   const { pathname } = url;
 
-  if (pathname === "/api/issues-notes") {
-    if (req.method === "GET") { sendPreviewJson(res, 200, { ok: true, notes: readIssueNotes(repoRoot) }, true); return true; }
-    if (req.method === "POST") {
-      const addr = req.socket?.remoteAddress ?? "";
-      if (addr && addr !== "127.0.0.1" && addr !== "::1" && addr !== "::ffff:127.0.0.1") {
-        sendPreviewJson(res, 403, { ok: false, error: "Notes write endpoint is restricted to loopback" }); return true;
-      }
-      const rawCt = Array.isArray(req.headers["content-type"]) ? req.headers["content-type"][0] : req.headers["content-type"];
-      if (typeof rawCt !== "string" || rawCt.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
-        sendPreviewJson(res, 415, { ok: false, error: "POST /api/issues-notes requires Content-Type: application/json" }); return true;
-      }
-      const originHdr = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-      if (originHdr && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(originHdr)) {
-        sendPreviewJson(res, 403, { ok: false, error: "Cross-origin write rejected" }); return true;
-      }
-      const fetchSite = typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].trim().toLowerCase() : "";
-      if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
-        sendPreviewJson(res, 403, { ok: false, error: "Cross-site write rejected" }); return true;
-      }
-      readRequestBody(req, 65_536)
-        .then((body) => {
-          let payload;
-          try { payload = JSON.parse(body || "{}"); } catch { return sendPreviewJson(res, 400, { ok: false, error: "Invalid JSON" }); }
-          const issueId = String(payload.issueId ?? "");
-          if (!ISSUE_NOTE_IDS.has(issueId)) return sendPreviewJson(res, 400, { ok: false, error: "Invalid issueId" });
-          const stance = ISSUE_STANCES.has(String(payload.stance ?? "")) ? String(payload.stance ?? "") : "";
-          const text = String(payload.text ?? "").slice(0, 10_000);
-          const notes = readIssueNotes(repoRoot);
-          if (!text.trim() && !stance) delete notes[issueId];
-          else notes[issueId] = { stance, text, updatedAt: Date.now() };
-          writeFileAtomic(getIssueNotesPath(repoRoot), JSON.stringify(notes, null, 2) + "\n");
-          sendPreviewJson(res, 200, { ok: true, notes }, true);
-        })
-        .catch((err) => sendPreviewJson(res, err?.status === 413 ? 413 : 400, { ok: false, error: err?.status === 413 ? "Payload too large" : "Request stream error" }));
-      return true;
-    }
-    sendPreviewJson(res, 405, { ok: false, error: "Method Not Allowed" });
-    return true;
-  }
-
   if (req.method !== "GET" && req.method !== "HEAD") return false;
-  if (pathname === "/issues" || pathname === "/issues/") { res.writeHead(302, { Location: "/docs/review/issues-visual/index.html" }); res.end(); return true; }
   if (indexPaths.includes(pathname)) {
     const html = renderHtmlPreviewIndex(repoRoot, port);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": String(Buffer.byteLength(html, "utf8")), "Cache-Control": "no-store" });
