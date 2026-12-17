@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectChangedRepoFiles, parseBaseFlag } from "./diff-base.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".pdf", ".zip"]);
@@ -103,20 +103,20 @@ function findManifestDiffFields(a, b, prefix = "") {
 }
 
 if (fs.existsSync(path.join(ROOT, ".git")) && fs.existsSync(path.join(ROOT, "archive"))) {
-  try {
-    const archiveDirty = execFileSync("git", ["status", "--porcelain=v1", "-uall", "--", "archive"], {
-      cwd: ROOT,
-      encoding: "utf8",
-    }).trim();
-    if (archiveDirty) {
-      hits.push({
-        file: "archive/",
-        label: "Read-only historical archive modified or has untracked files (revert changes to archive/ per AGENTS.md §1)",
-        token: archiveDirty.split(/\r?\n/)[0],
-      });
-    }
-  } catch {
-    // Non-git export environment: skip git status check cleanly.
+  const explicitBase = parseBaseFlag(process.argv.slice(2), process.env);
+  const archiveChanged = collectChangedRepoFiles(ROOT, {
+    explicitBase,
+    env: process.env,
+    includeDeleted: true,
+    pathspecs: ["archive"],
+  });
+  if (archiveChanged.entries.length > 0) {
+    const first = archiveChanged.entries[0];
+    hits.push({
+      file: "archive/",
+      label: `Read-only historical archive modified in ${archiveChanged.scope} (revert changes to archive/ per AGENTS.md §1)`,
+      token: `${first.status} ${first.path} (${first.source})`,
+    });
   }
 }
 

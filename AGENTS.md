@@ -9,7 +9,7 @@
 
 ## 2. 验证与写验分离
 
-- **代码门禁**：提交前与推送前跑通 `npm run verify`。
+- **代码门禁**：提交前与推送前跑通 `npm run verify`；合入 `main` 走 PR 过远端 GitHub CI（[.github/workflows/verify.yml](.github/workflows/verify.yml)），发版前运行 `npm run check:remote-ci` 核验目标提交远端 CI 全绿。
 - **端到端实操取证**：改动涉及 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，按 [.agents/skills/verify-wxtz/SKILL.md](.agents/skills/verify-wxtz/SKILL.md) 实操取证；接口或选择器变动时同步更新 `.agents/skills/verify-wxtz/features/`。
 - **写验分离**：唯一总进度表为 [ROADMAP.md](ROADMAP.md)，防糊弄与末尾【主线导航】规范遵守 [.agents/rules/solo-workflow.md](.agents/rules/solo-workflow.md)。**开发窗口无权把任务标成已验收。**
 

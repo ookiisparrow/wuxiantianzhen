@@ -18,11 +18,13 @@ concurrency:
 
 jobs:
   verify:
-    name: 全仓 11 道门禁与严格单测
+    name: 全仓 11 道门禁、严格单测与压测仿真
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      WXTZ_DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
     steps:
-      - name: Checkout (full history for formal-drift ancestry check)
+      - name: Checkout (full history for formal-drift and diff-base checks)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -42,8 +44,45 @@ jobs:
       - name: Run full verify gate (11 checks + strict tests)
         run: npm run verify
 
+      - name: Run property-based fuzz invariants (500 runs)
+        run: npm run test:fuzz
+
+      - name: Run 72h unattended soak simulation
+        run: npm run sim:soak
+
       - name: Verify admin static bundle build
         run: npm run build:admin
+
+  cloud-node20:
+    name: 云函数构建与 Node 20.19 产物冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (.nvmrc) for TypeScript strip build
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build wxtz-api cloud artifact
+        run: npm run build:cloud
+
+      - name: Switch to production CloudBase runtime Node.js 20.19
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.19"
+
+      - name: Smoke-test all cloud .mjs modules and __doctor under Node 20.19
+        run: npm run smoke:cloud
 
   formal:
     name: 抖店发件/撤件/换快递 TLA+ 形式化校验
@@ -61,7 +100,7 @@ jobs:
           node-version-file: ".nvmrc"
 
       - name: Setup Java 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: "temurin"
           java-version: "21"
