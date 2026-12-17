@@ -4,14 +4,6 @@ import { externalOrderIndexId, paymentId, shipmentId } from "../../kit/ids.ts";
 import { detachOrderFromItems, sumItemsMin } from "../../kit/orderLifecycle.ts";
 import type { LogisticsPort } from "../../ports/index.ts";
 
-export function isLocalCircuitOpenError(err: unknown): boolean {
-  if (!(err instanceof AppError)) return false;
-  const d = err.details && typeof err.details === "object" && !Array.isArray(err.details)
-    ? (err.details as Record<string, unknown>)
-    : undefined;
-  return Boolean(d && (d.state === "open" || d.state === "half_open" || d.probeInFlight === true));
-}
-
 export interface PartialReturnPartition {
   isSplit: boolean;
   returnedOrderIds: string[];

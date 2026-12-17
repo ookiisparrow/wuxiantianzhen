@@ -78,7 +78,8 @@ export const routes = {
       );
       return { ...res, payment: cachedPay.doc ?? { ...res.payment, prepayId: prepay.prepayId, prepayPayParams: prepay.payParams, prepayCreatedAt: now }, prepay };
     } catch (prepayErr: unknown) {
-      if (!res.reused && classifyGatewayError(prepayErr) === "failed") {
+      const prepayErrClass = classifyGatewayError(prepayErr);
+      if (!res.reused && (prepayErrClass === "failed" || prepayErrClass === "circuit_open")) {
         const closedOrder = await ctx.db.atomicUpdate<OrderDoc>(
           COLLECTIONS.ORDERS,
           res.order._id,

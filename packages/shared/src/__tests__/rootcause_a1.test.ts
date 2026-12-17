@@ -43,16 +43,24 @@ test("A1 outcome contract: Outcome<T> constructors and classifyGatewayError fail
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "OUT_TRADE_NO_USED", { httpStatus: 400, wxCode: "OUT_TRADE_NO_USED" })), "unknown");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "SYSTEM_ERROR", { httpStatus: 400, wxCode: "SYSTEM_ERROR" })), "unknown");
 
+  const breakerOpenErr = new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" });
+  assert.equal(classifyGatewayError(breakerOpenErr), "circuit_open");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "half open", { state: "half_open", probeInFlight: true })), "circuit_open");
+
   // Definitive rejections MUST classify as "failed"
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.VALIDATION_ERROR, "bad param")), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.FORBIDDEN, "forbidden")), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "unconfigured", { unconfigured: true })), "failed");
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "ABNORMAL", { status: "ABNORMAL" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "CLOSED", { status: "CLOSED" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" })), "failed");
   assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "kd100 biz fail", { provider: "kuaidi100", returnCode: "500" })), "failed");
 
   assert.equal(outcomeFromGatewayError(abortErr).status, "unknown");
-  assert.equal(outcomeFromGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" })).status, "failed");
+  const breakerOutcome = outcomeFromGatewayError(breakerOpenErr);
+  assert.equal(breakerOutcome.status, "failed");
+  assert.equal(breakerOutcome.retryable, true);
+  const notEnoughOutcome = outcomeFromGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "NOT_ENOUGH", { httpStatus: 403, wxCode: "NOT_ENOUGH" }));
+  assert.equal(notEnoughOutcome.status, "failed");
+  assert.equal(notEnoughOutcome.retryable, false);
 });

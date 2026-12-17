@@ -78,11 +78,14 @@ const AMBIGUOUS_WXPAY_CODES: ReadonlySet<string> = new Set([
 
 const RESPONSE_PARSE_ERROR_RE = /非合法\s*JSON|结构非法|响应状态非法|响应缺少|parse\s*error|unexpected token|json/i;
 
+export type GatewayErrorClass = "failed" | "circuit_open" | "unknown";
+
 /**
- * Classify an external gateway error into definitive failure ("failed") vs ambiguous ("unknown").
+ * Classify an external gateway error into definitive failure ("failed"),
+ * local circuit-breaker protection ("circuit_open"), or ambiguous ("unknown").
  * Fail-closed: timeouts, aborts, 5xx, network errors, and response-parse errors after send are always "unknown".
  */
-export function classifyGatewayError(err: unknown): "failed" | "unknown" {
+export function classifyGatewayError(err: unknown): GatewayErrorClass {
   if (!(err instanceof AppError)) return "unknown";
   if (PRE_EXECUTION_ERROR_CODES.has(err.code)) return "failed";
   const d = err.details && typeof err.details === "object" && !Array.isArray(err.details)
@@ -91,7 +94,7 @@ export function classifyGatewayError(err: unknown): "failed" | "unknown" {
   if (!d) return "unknown";
   if (d.parseError === true) return "unknown";
   if (d.unconfigured === true || d.definitiveFailure === true) return "failed";
-  if (d.state === "open" || d.state === "half_open" || d.probeInFlight === true) return "failed";
+  if (d.state === "open" || d.state === "half_open" || d.probeInFlight === true) return "circuit_open";
   if (d.status === "ABNORMAL" || d.status === "CLOSED") return "failed";
   if (typeof d.httpStatus === "number") {
     if (d.httpStatus === 408 || d.httpStatus === 429 || d.httpStatus >= 500) return "unknown";
@@ -112,5 +115,5 @@ export function outcomeFromGatewayError(err: unknown): FailedOutcome | UnknownOu
   const kind = classifyGatewayError(err);
   if (kind === "unknown") return unknownOutcome(msg);
   const faultCode = err instanceof AppError ? err.code : undefined;
-  return failedOutcome(msg, { retryable: false, ...(faultCode ? { faultCode } : {}) });
+  return failedOutcome(msg, { retryable: kind === "circuit_open", ...(faultCode ? { faultCode } : {}) });
 }

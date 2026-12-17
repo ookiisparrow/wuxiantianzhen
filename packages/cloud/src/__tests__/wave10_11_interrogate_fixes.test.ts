@@ -2,16 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AppError, COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen,
-  type OrderPackageDoc, type PhotoReviewDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc,
+  type OrderPackageDoc, type PhotoReviewDoc, type RefundDoc, type ShipmentDoc, type TicketDoc, type UserDoc, type WeaverAccountDoc, type WeaverStockDoc,
 } from "@wxtz/shared";
 import {
   InMemoryDb, commitDouyinImport, createKuaidi100LogisticsPort, createMockExternalPorts,
   dispatchCloudAction, dispatchPoolTick, listOpenDeadLetters, loginOrMergeUser,
   normalizeKuaidi100WebhookPayload, paymentId, recordDouyinReturnAtStation,
-  recruitFunnelId, requestMpBuyerRefund, resolveInTransitReturn, resolvePendingRefundByAdmin,
-  respondDispatchOffer, shipmentId, signContractAndApproveWeaver, submitFinishedWork,
+  recruitFunnelId, requestMpBuyerRefund, requestWeaverExit, resolveInTransitReturn, resolvePendingRefundByAdmin,
+  respondDispatchOffer, scheduleMpPickupForShipment, shipmentId, signContractAndApproveWeaver, submitFinishedWork,
   sweepPhotoReviewSla, sweepSettleEligiblePackages, sweepUnscheduledMpPickups,
-  weaverAccountId, weaverResolveEarlyRefundChoice, weaverStockId,
+  weaverAccountId, weaverReportCourierNoShow, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
 import { ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 
@@ -206,4 +206,156 @@ test("Wave 10-11 [F08, F10, F13, F14, F17, F18, F19, F21, F23]: Lock-1 evict, pa
   await db08.insert(COLLECTIONS.ORDERS, { _id: "ord_08", channel: "mp_wechat", buyerUserId: bBuy._id, skuCode: "SKU_B", qty: 1, totalPaidFen: asFen(3900), buyerShipFeeFen: asFen(0), status: "paid", createdAt: T0, updatedAt: T0 });
   const r08 = await resolveInTransitReturn(db08, { packageId: "pkg_08", outcome: "return_to_weaver_stock", adminUserId: "adm", nowUtcMs: T0 + 1000 });
   assert.equal(r08.refund?.status, "refunding");
+});
+
+test("Wave 10-11 Group 1 regression: local circuit_open is separated from external failed across pickup, noshow, and deposit exit refund", async (t) => {
+  const breakerOpenErr = new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "外部通道熔断保护中", { state: "open", remainingCooldownMs: 30_000 });
+  const halfOpenProbeErr = new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "外部通道半开探测中", { state: "half_open", probeInFlight: true });
+
+  await t.test("scheduleMpPickupForShipment preserves status and counters on breaker open, but escalates on external rejection after prior ambiguous retry", async () => {
+    const dbA = new InMemoryDb();
+    await dbA.insert(COLLECTIONS.ADDRESSES, { _id: "addr_w", ownerUserId: "usr_w1", type: "weaver_send", contactName: "王", contactPhone: "13800138001", province: "浙江省", city: "杭州市", district: "西湖区", detail: "1号", isDefault: true, updatedAt: T0 });
+    await dbA.insert(COLLECTIONS.ADDRESSES, { _id: "addr_b", ownerUserId: "usr_b1", type: "buyer_recv", contactName: "李", contactPhone: "13900139001", province: "上海市", city: "上海市", district: "徐汇区", detail: "2号", isDefault: true, updatedAt: T0 });
+    await dbA.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: "pkg_cb_pickup", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_cb_1"], externalOrderIds: [],
+      buyerUserId: "usr_b1", buyerProvince: "上海市", buyerCity: "上海市",
+      itemsSnapshot: [{ skuCode: "SKU_1", skuName: "小猫", qty: 1, saleType: "made_to_order", standardMin: 60, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(500) }],
+      totalMin: 60, status: "ready_to_ship", assignedWeaverId: "usr_w1", bagQrCode: "BAG_1",
+      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
+    });
+    await dbA.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_cb_pickup"), packageId: "pkg_cb_pickup", fulfillMode: "kuaidi100_pickup",
+      senderAddrId: "addr_w", receiverAddrId: "addr_b", status: "ready_to_ship",
+      pickupRetryCount: 0, pickupAmbiguousRetryCount: 1, version: 1, updatedAt: T0,
+    });
+    const res1A = await scheduleMpPickupForShipment(dbA, "pkg_cb_pickup", {
+      async scheduleDoorstepPickup() { throw breakerOpenErr; },
+      async cancelPickup() {},
+    }, T0 + 10_000);
+    assert.deepEqual(res1A, { scheduled: false, retries: 0, movedToManualHold: false });
+    assert.equal((await dbA.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cb_pickup"))?.status, "ready_to_ship");
+    const ship1A = await dbA.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_cb_pickup"));
+    assert.equal(ship1A?.status, "ready_to_ship");
+    assert.equal(ship1A?.pickupRetryCount, 0);
+    assert.equal(ship1A?.pickupAmbiguousRetryCount, 1);
+    assert.equal(ship1A?.pickupSchedulingLockAt, undefined);
+    assert.equal(await dbA.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_mp_pickup_hold_pkg_cb_pickup"), null);
+
+    await dbA.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: "pkg_cb_pickup2", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_cb_1b"], externalOrderIds: [],
+      buyerUserId: "usr_b1", buyerProvince: "上海市", buyerCity: "上海市",
+      itemsSnapshot: [{ skuCode: "SKU_1", skuName: "小猫", qty: 1, saleType: "made_to_order", standardMin: 60, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(500) }],
+      totalMin: 60, status: "ready_to_ship", assignedWeaverId: "usr_w1", bagQrCode: "BAG_1B",
+      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
+    });
+    await dbA.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_cb_pickup2"), packageId: "pkg_cb_pickup2", fulfillMode: "kuaidi100_pickup",
+      senderAddrId: "addr_w", receiverAddrId: "addr_b", status: "ready_to_ship",
+      pickupRetryCount: 2, pickupAmbiguousRetryCount: 0, version: 1, updatedAt: T0,
+    });
+    const res1ABis = await scheduleMpPickupForShipment(dbA, "pkg_cb_pickup2", {
+      async scheduleDoorstepPickup() { throw halfOpenProbeErr; },
+      async cancelPickup() {},
+    }, T0 + 15_000);
+    assert.deepEqual(res1ABis, { scheduled: false, retries: 2, movedToManualHold: false });
+    const ship1ABis = await dbA.get<ShipmentDoc>(COLLECTIONS.SHIPMENTS, shipmentId("pkg_cb_pickup2"));
+    assert.equal(ship1ABis?.status, "ready_to_ship");
+    assert.equal(ship1ABis?.pickupRetryCount, 2);
+    assert.equal(ship1ABis?.pickupAmbiguousRetryCount, 0);
+
+    const res1AFail = await scheduleMpPickupForShipment(dbA, "pkg_cb_pickup", {
+      async scheduleDoorstepPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "duplicate thirdOrderId", { provider: "kuaidi100", returnCode: "500" }); },
+      async cancelPickup() {},
+    }, T0 + 20_000);
+    assert.equal(res1AFail.movedToManualHold, true);
+    assert.equal((await dbA.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cb_pickup"))?.status, "manual_hold");
+  });
+
+  await t.test("weaverReportCourierNoShow queues auto_reship_queued on breaker open, but escalates on external rejection", async () => {
+    const dbB = new InMemoryDb();
+    await dbB.insert(COLLECTIONS.ORDER_PACKAGES, {
+      _id: "pkg_cb_noshow", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_cb_2"], externalOrderIds: [],
+      buyerUserId: "usr_b1", buyerProvince: "上海市", buyerCity: "上海市",
+      itemsSnapshot: [{ skuCode: "SKU_1", skuName: "小猫", qty: 1, saleType: "made_to_order", standardMin: 60, craftFeeFen: asFen(2000), weaverShipShareFen: asFen(0), yarnPoolAccrualFen: asFen(500) }],
+      totalMin: 60, status: "ready_to_ship", assignedWeaverId: "usr_w1", bagQrCode: "BAG_2",
+      isReadyStockReuse: false, attemptCount: 1, reviewMode: "required", dispatchableAt: T0, dueAt: T0 + 5 * DAY_MS, version: 1, updatedAt: T0,
+    });
+    await dbB.insert(COLLECTIONS.SHIPMENTS, {
+      _id: shipmentId("pkg_cb_noshow"), packageId: "pkg_cb_noshow", fulfillMode: "kuaidi100_pickup",
+      senderAddrId: "addr_w", receiverAddrId: "addr_b", status: "pickup_scheduled",
+      kuaidi100TaskId: "kd_task_noshow", trackingNo: "ZT99999", carrierCode: "zhongtong",
+      pickupRetryCount: 0, pickupScheduledAt: T0 - 4 * HOUR_MS, version: 1, updatedAt: T0 - 4 * HOUR_MS,
+    });
+    const res1B = await weaverReportCourierNoShow(dbB, {
+      packageId: "pkg_cb_noshow", weaverId: "usr_w1", reason: "快递员未上门",
+      logisticsPort: {
+        async scheduleDoorstepPickup() { throw new Error("not expected"); },
+        async cancelPickup() { throw breakerOpenErr; },
+      },
+      nowUtcMs: T0,
+    });
+    assert.equal(res1B.mode, "auto_reship_queued");
+    assert.equal((await dbB.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cb_noshow"))?.status, "ready_to_ship");
+    assert.equal(await dbB.get<TicketDoc>(COLLECTIONS.TICKETS, "tkt_mp_pickup_hold_pkg_cb_noshow"), null);
+
+    const res1BFail = await weaverReportCourierNoShow(dbB, {
+      packageId: "pkg_cb_noshow", weaverId: "usr_w1", reason: "快递员未上门",
+      logisticsPort: {
+        async scheduleDoorstepPickup() { throw new Error("not expected"); },
+        async cancelPickup() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "已揽收无法取消", { provider: "kuaidi100", returnCode: "500" }); },
+      },
+      nowUtcMs: T0 + 1000,
+    });
+    assert.equal(res1BFail.mode, "escalated_to_admin");
+    assert.equal((await dbB.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_cb_noshow"))?.status, "manual_hold");
+  });
+
+  await t.test("requestWeaverExit keeps deposit RefundDoc in refunding on breaker open, but marks failed on external rejection", async () => {
+    const dbC = new InMemoryDb();
+    await dbC.insert(COLLECTIONS.USERS, {
+      _id: "usr_w_exit", roles: ["weaver"], funnelStage: "approved", pool: "mp",
+      acceptingOrders: true, dailyCapacityMin: 240, creditScore: 100, consecutiveTimeouts: 0,
+      weaverNo: "ZJ26999", createdAt: T0 - 30 * DAY_MS, updatedAt: T0 - DAY_MS,
+    });
+    await dbC.insert(COLLECTIONS.WEAVER_ACCOUNTS, {
+      _id: weaverAccountId("usr_w_exit"), weaverId: "usr_w_exit", payableBalanceFen: asFen(0),
+      yarnPoolBalanceFen: asFen(0), depositFen: asFen(20000), version: 1, updatedAt: T0 - DAY_MS,
+    });
+    await dbC.insert(COLLECTIONS.RECRUIT_FUNNEL, {
+      _id: recruitFunnelId("usr_w_exit"), userId: "usr_w_exit", stage: "approved",
+      depositStatus: "paid", depositFen: asFen(20000), depositRefId: "DEP_usr_w_exit",
+      sampleShippingMode: "auto_pickup", version: 1, createdAt: T0 - 30 * DAY_MS, updatedAt: T0 - DAY_MS,
+    });
+    await dbC.insert(COLLECTIONS.PAYMENTS, {
+      _id: paymentId("DEP_usr_w_exit"), orderId: "DEP_usr_w_exit", buyerUserId: "usr_w_exit",
+      mchId: "MCH_1", outTradeNo: "WXTZ_DEP_usr_w_exit", amountFen: asFen(20000),
+      status: "paid", wxTransactionId: "wx_tx_dep_1", paidAt: T0 - 30 * DAY_MS,
+    });
+    await assert.rejects(
+      () => requestWeaverExit(dbC, {
+        weaverId: "usr_w_exit",
+        paymentPort: {
+          async initiateRefund() { throw breakerOpenErr; },
+        },
+        nowUtcMs: T0,
+      }),
+      /外部通道熔断保护中/,
+    );
+    const depRefId = `REF_DEP_${paymentId("DEP_usr_w_exit")}`;
+    assert.equal((await dbC.get<RefundDoc>(COLLECTIONS.REFUNDS, depRefId))?.status, "refunding");
+    assert.equal(await dbC.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_wx_refund_failed_${depRefId}`), null);
+
+    await assert.rejects(
+      () => requestWeaverExit(dbC, {
+        weaverId: "usr_w_exit",
+        paymentPort: {
+          async initiateRefund() { throw new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "商户余额不足", { httpStatus: 403, wxCode: "NOT_ENOUGH" }); },
+        },
+        nowUtcMs: T0 + 1000,
+      }),
+      /商户余额不足/,
+    );
+    assert.equal((await dbC.get<RefundDoc>(COLLECTIONS.REFUNDS, depRefId))?.status, "failed");
+    assert.equal((await dbC.get<TicketDoc>(COLLECTIONS.TICKETS, `tkt_wx_refund_failed_${depRefId}`))?.alertSeverity, "critical");
+  });
 });

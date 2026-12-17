@@ -3,6 +3,7 @@ export {
   type FailedOutcome,
   type UnknownOutcome,
   type Outcome,
+  type GatewayErrorClass,
   okOutcome,
   failedOutcome,
   unknownOutcome,

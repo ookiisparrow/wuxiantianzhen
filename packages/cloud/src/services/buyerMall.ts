@@ -29,7 +29,7 @@ import {
 } from "../kit/stockLock.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 import type { LogisticsPort, PaymentPort, PaymentRefundStatus } from "../ports/index.ts";
-import { cancelScheduledMpPickupForRefund, isLocalCircuitOpenError, listBuyerOrders, partitionPackageForPartialReturn, selectReturnedPackageOrderIds, type BuyerOrderHistoryItem } from "./buyerMall/helpers.ts";
+import { cancelScheduledMpPickupForRefund, listBuyerOrders, partitionPackageForPartialReturn, selectReturnedPackageOrderIds, type BuyerOrderHistoryItem } from "./buyerMall/helpers.ts";
 export { listBuyerOrders, type BuyerOrderHistoryItem };
 import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
 
@@ -122,7 +122,7 @@ async function executeWxRefundWithRevert<T>(db: DbAdapter, refDoc: RefundDoc, no
   try {
     return await work();
   } catch (gwErr: unknown) {
-    if (classifyGatewayError(gwErr) === "failed" && !isLocalCircuitOpenError(gwErr)) {
+    if (classifyGatewayError(gwErr) === "failed") {
       let latest = (await db.get<RefundDoc>(COLLECTIONS.REFUNDS, refDoc._id)) ?? refDoc;
       if (latest.status === "refunding") {
         const tr = await transitionDoc(db, COLLECTIONS.REFUNDS, latest, "failed", { completedAt: now }, now);

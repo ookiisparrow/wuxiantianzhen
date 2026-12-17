@@ -526,10 +526,10 @@ export async function scheduleMpPickupForShipment(
   try {
     gw = await logisticsPort.scheduleDoorstepPickup({ packageId: pkg._id, thirdOrderId: `${pkg._id}_r${lockedShip.pickupRetryCount}`, sender: toPortAddr(senderAddr), receiver: toPortAddr(receiverAddr), pickupWindow: lockedShip.pickupWindow, privacyWaybill: true, billingMode: "platform_prepaid" });
   } catch (err: unknown) {
-    const ambiguous = classifyGatewayError(err) === "unknown";
+    const errClass = classifyGatewayError(err);
     const prevAmbiguous = lockedShip.pickupAmbiguousRetryCount ?? 0;
     const errText = err instanceof Error ? err.message : String(err);
-    if (!ambiguous && prevAmbiguous > 0) {
+    if (errClass === "failed" && prevAmbiguous > 0) {
       const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
         ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry: lockedShip.pickupRetryCount, extraShipPatch: { pickupAmbiguousRetryCount: prevAmbiguous },
         requireShipMoved: true, useExactShipVersion: true,
@@ -538,9 +538,9 @@ export async function scheduleMpPickupForShipment(
       });
       return { scheduled: false, retries: lockedShip.pickupRetryCount, movedToManualHold: movedHold };
     }
-    const nextRetry = Boolean(hints?.skipRetryIncrementOnError) || ambiguous ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
-    const nextAmbiguous = ambiguous && !hints?.skipRetryIncrementOnError ? prevAmbiguous + 1 : prevAmbiguous;
-    if (nextRetry > 2 || nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES) {
+    const nextRetry = Boolean(hints?.skipRetryIncrementOnError) || errClass !== "failed" ? lockedShip.pickupRetryCount : lockedShip.pickupRetryCount + 1;
+    const nextAmbiguous = errClass === "unknown" && !hints?.skipRetryIncrementOnError ? prevAmbiguous + 1 : prevAmbiguous;
+    if (errClass !== "circuit_open" && (nextRetry > 2 || nextAmbiguous >= MAX_AMBIGUOUS_PICKUP_RETRIES)) {
       const { movedHold } = await cancelShipmentAndEscalateManualHold(db, {
         ship: lockedShip, pkg, expectedShipStatus: "ready_to_ship", nextRetry, extraShipPatch: { pickupAmbiguousRetryCount: nextAmbiguous },
         requireShipMoved: true, useExactShipVersion: true,
@@ -1316,10 +1316,10 @@ export async function weaverReportCourierNoShow(
         await params.logisticsPort.cancelPickup(prevTaskId, `weaver_courier_noshow:${cleanReason}`, prevOrderId, "platform_prepaid");
       } catch (cancelErr: unknown) {
         const cancelMsg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
-        const isTransientCancelErr = classifyGatewayError(cancelErr) === "unknown";
+        const cancelErrClass = classifyGatewayError(cancelErr), isTransientCancelErr = cancelErrClass !== "failed";
         await recordDeadLetter(db, { service: "kuaidi100", operation: "cancel_noshow_pickup", targetId: prevTaskId, errorMessage: cancelMsg, payload: { packageId: pkg._id, reason: cleanReason, transient: isTransientCancelErr }, nowUtcMs: now }).catch((dlErr) => console.warn("[fulfillment] dlq write failed:", dlErr));
         if (isTransientCancelErr) {
-          const patchRes = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: `取消原单超时待重试：${cancelMsg}`, expectedPickupText: "正在为您重新安排快递上门，请稍候" }, now);
+          const patchRes = await casPatchDoc(db, COLLECTIONS.SHIPMENTS, ship, { reshipRequestedAt: ship.reshipRequestedAt ?? now, reshipReason: `${cancelErrClass === "circuit_open" ? "取消原单熔断暂缓待重试" : "取消原单超时待重试"}：${cancelMsg}`, expectedPickupText: "正在为您重新安排快递上门，请稍候" }, now);
           if (!patchRes.updated) throw new AppError(ERROR_CODES.CAS_CONFLICT, "更新爽约运单并发冲突");
           return { mode: "auto_reship_queued", expectedPickupText: "正在为您重新安排快递上门，请稍候" };
         }

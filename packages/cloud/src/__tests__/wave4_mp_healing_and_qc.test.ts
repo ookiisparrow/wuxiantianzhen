@@ -27,9 +27,8 @@ test("Wave 4 [M3-01 & M3-02]: wechat carrier aliases, auto prefix inference, 4xx
   }
   assert.equal(cb.getState().state, "closed", "4xx details.httpStatus must never trip circuit breaker");
 
-  // M3-02 + F23: local circuit open is definitively not-sent ("failed"), while refund execution keeps RefundDoc in "refunding" for retry
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "failed");
-  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "half open", { state: "half_open", probeInFlight: true })), "failed");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "breaker open", { state: "open" })), "circuit_open");
+  assert.equal(classifyGatewayError(new AppError(ERROR_CODES.EXTERNAL_GATEWAY_ERROR, "half open", { state: "half_open", probeInFlight: true })), "circuit_open");
 
   const hCb = createHarness();
   await seedCatalog(hCb.db, { now: T0 });
