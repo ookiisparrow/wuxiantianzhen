@@ -43,12 +43,14 @@ npm run verify
 - 改动抖店抓单、改库存、5 锁发件或风控熔断，执行 `node scripts/sim/run-plan-a-twin.ts`（大改可追加 `run-plan-b-30day.ts`、`run-plan-c-chaos-ui.ts`、`run-hyper-sim-d.ts`）。
 - 改动织女端生产界面，执行 `node .agents/skills/weaver-ux-guard/scripts/check-weaver-ux.mjs <target> --browser`。
 
-全部通过后提交并打 Tag，然后向运营汇报本次改动模块清单，确认后进入阶段 2：
+全部通过后提交、推送并打 Tag，运行 `npm run check:remote-ci` 核验目标提交的远端 GitHub CI（含全仓门禁、云函数 Node 20.19 产物冒烟与 TLA+ 形式化校验）全部变绿（仅紧急线上止血时允许显式传 `--allow-unverified-ci "<原因>"` 跳过），然后向运营汇报本次改动模块清单，确认后进入阶段 2：
 
 ```bash
 git status
 git add <本次发布相关文件>
 git commit -m "release: vX.Y.Z <简短说明>"
+git push origin HEAD
+npm run check:remote-ci
 git tag vX.Y.Z
 ```
 
