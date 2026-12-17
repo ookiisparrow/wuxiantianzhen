@@ -18,7 +18,7 @@
 | 编号 | 阶段 | 任务 | 状态 | 绑定提交 / Tag | 验收证据与阻塞说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | R0-1 | 第0站·工程防线 | 云端 GitHub Actions 全仓 11 道门禁与 TLA+ 形式化工作流 | 已上线 | `e695ff6` | GitHub `origin/main` CI 已跑通（见 [.github/workflows/verify.yml](./.github/workflows/verify.yml)） |
-| R0-2 | 第0站·工程防线 | 一人防糊弄主线推进系统（ROADMAP + verify 回执 + `project:status` + 写验分离规则 + `pre-push` 锁 + 清分支脚本） | 待验收 | `-` | 本轮落地完成后绑定提交号，交由新窗口按 `/blast-radius` 独立验收 |
+| R0-2 | 第0站·工程防线 | 一人防糊弄主线推进系统（ROADMAP + verify 回执 + `project:status` + 写验分离规则 + `pre-push` 锁 + 清分支脚本） | 已验收待上线 | `5c03680` | 已完成独立 `/blast-radius` 只读验收与真实 `git push` / `runAllVerifyGates` 实证 |
 | R0-3 | 第0站·工程防线 | 清理已合并的 `subagent-*/swarm/*` 残留分支与干净旧 worktree | 待做 | `-` | 先跑 `npm run branches:clean` 列清单经运营确认后，再带 `--apply` 执行 |
 | R1-1 | 第1站·正式发版 | Wave 1–11 无人值守加固与 23 项对抗缺陷修复代码收口（`v1.0.9..e695ff6` 共 32 笔提交） | 已验收待上线 | `e695ff6` | 经多轮对抗审计、TLA+ 同步与 GitHub Actions 全绿，尚未发到正式云 `cloud1-d8g0zdtwsc86f0ed8` |
 | R1-2 | 第1站·正式发版 | 正式云 `cloud1-d8g0zdtwsc86f0ed8` 前置配置与生产密钥核清 | 待做 | `-` | 补齐生产强密钥、`WXTZ_BANK_CRYPTO_KEY` 离线冷备、微信订阅模板 ID、手机告警 Webhook 真址测试、常驻机防休眠 `sudo pmset -c sleep 0 disksleep 0`，以 `node scripts/doctor.mjs --prod` 逐项核清 |

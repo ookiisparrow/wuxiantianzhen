@@ -82,6 +82,15 @@ type BranchCleanModule = {
     removedWorktrees: string[];
     errors: string[];
   };
+  formatCleanupReport: (
+    result: {
+      applied: boolean;
+      deletedBranches: string[];
+      removedWorktrees: string[];
+      errors: string[];
+    },
+    opts?: { withWorktrees?: boolean },
+  ) => string;
 };
 
 async function loadModules() {
@@ -289,6 +298,57 @@ test("Solo workflow guard: branch cleanup defaults to dry-run and protects unmer
 
     const remaining = runGit(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split(/\r?\n/).sort();
     assert.deepEqual(remaining, ["main", "subagent-dirty-wt", "swarm/unmerged-work", "wip/keep-me"]);
+  } finally {
+    fs.rmSync(wtRoot, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Solo workflow guard: branch cleanup --apply refuses to mutate when current branch is not baseBranch", async () => {
+  const { branchMod } = await loadModules();
+  const dir = initTempGitRepo();
+  const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-solo-wt-offbase-"));
+  try {
+    runGit(dir, ["branch", "wip/behind-main"]);
+
+    fs.writeFileSync(path.join(dir, "app.txt"), "v2\n", "utf8");
+    runGit(dir, ["add", "app.txt"]);
+    runGit(dir, ["commit", "-m", "advance main"]);
+
+    runGit(dir, ["branch", "subagent-merged-on-main"]);
+    const cleanWtDir = path.join(wtRoot, "clean-wt");
+    runGit(dir, ["worktree", "add", "-b", "swarm/clean-wt-on-main", cleanWtDir, "main"]);
+
+    runGit(dir, ["checkout", "wip/behind-main"]);
+
+    const dry = branchMod.executeBranchCleanup(dir, { apply: false });
+    assert.equal(dry.applied, false);
+    assert.deepEqual(dry.errors, []);
+
+    const blocked = branchMod.executeBranchCleanup(dir, { apply: true, withWorktrees: true });
+    assert.equal(blocked.applied, false);
+    assert.deepEqual(blocked.deletedBranches, []);
+    assert.deepEqual(blocked.removedWorktrees, []);
+    assert.equal(blocked.errors.length, 1);
+    assert.match(blocked.errors[0] ?? "", /git checkout main/);
+
+    const report = branchMod.formatCleanupReport(blocked, { withWorktrees: true });
+    assert.match(report, /前置校验未通过/);
+    assert.match(report, /git checkout main/);
+
+    assert.equal(fs.existsSync(cleanWtDir), true, "clean worktree must remain intact when aborted");
+    const branchesAfterAbort = runGit(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+      .split(/\r?\n/)
+      .sort();
+    assert.deepEqual(branchesAfterAbort, ["main", "subagent-merged-on-main", "swarm/clean-wt-on-main", "wip/behind-main"]);
+
+    runGit(dir, ["checkout", "main"]);
+    const applied = branchMod.executeBranchCleanup(dir, { apply: true, withWorktrees: true });
+    assert.equal(applied.applied, true);
+    assert.deepEqual(applied.errors, []);
+    assert.deepEqual(applied.deletedBranches.sort(), ["subagent-merged-on-main", "swarm/clean-wt-on-main"]);
+    assert.equal(applied.removedWorktrees.length, 1);
+    assert.equal(fs.existsSync(cleanWtDir), false, "clean worktree should be removed after switching to main");
   } finally {
     fs.rmSync(wtRoot, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });

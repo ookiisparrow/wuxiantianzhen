@@ -167,6 +167,14 @@ export function executeBranchCleanup(rootDir = ROOT, opts = {}) {
     return { applied: false, plan, deletedBranches, removedWorktrees, errors };
   }
 
+  if (plan.currentBranch !== plan.baseBranch) {
+    const currentLabel = !plan.currentBranch || plan.currentBranch === "HEAD" ? "(detached HEAD)" : plan.currentBranch;
+    errors.push(
+      `当前分支为「${currentLabel}」，并非基准分支「${plan.baseBranch}」；请先切回 ${plan.baseBranch}（git checkout ${plan.baseBranch}）后再执行 --apply，避免 git branch -d 因 HEAD 落后 ${plan.baseBranch} 留下删了 worktree 却留分支的半成品状态。`,
+    );
+    return { applied: false, plan, deletedBranches, removedWorktrees, errors };
+  }
+
   for (const item of plan.standaloneMerged) {
     const res = tryGit(rootDir, ["branch", "-d", item.name]);
     if (res.ok) deletedBranches.push(item.name);
@@ -205,10 +213,13 @@ export function formatCleanupReport(result, opts = {}) {
   const { plan } = result;
   const lines = [];
   lines.push("========================================================");
+  const blockedBeforeApply = !result.applied && result.errors.length > 0;
   lines.push(
     result.applied
       ? `临时分支安全清理结果（基准分支 ${plan.baseBranch}）`
-      : `临时分支安全清理预检清单 [只读 DRY-RUN，未做任何删除]（基准分支 ${plan.baseBranch}）`,
+      : blockedBeforeApply
+        ? `临时分支安全清理已中止 [前置校验未通过，未做任何删除]（基准分支 ${plan.baseBranch}）`
+        : `临时分支安全清理预检清单 [只读 DRY-RUN，未做任何删除]（基准分支 ${plan.baseBranch}）`,
   );
   lines.push("========================================================");
 
@@ -246,6 +257,9 @@ export function formatCleanupReport(result, opts = {}) {
       lines.push(`   - 失败项 (${result.errors.length})：`);
       for (const e of result.errors) lines.push(`     * ${e}`);
     }
+  } else if (blockedBeforeApply) {
+    lines.push(`\n--- 中止原因 (${result.errors.length}) ---`);
+    for (const e of result.errors) lines.push(`   * ${e}`);
   } else {
     lines.push("\n--- 下一步（确认清单无误后再执行） ---");
     lines.push("   - 仅删无 worktree 的已合并分支：npm run branches:clean -- --apply");
