@@ -179,7 +179,7 @@ export function buildExportTriggerScriptSnippet(params: {
           recFlight(resp.status, "auth_expired", "auth_expired");
           return { ok: false, status: "needs_human_verify", verifyType: "auth_expired", reason: "抖店登录已失效（下载返回登录页 HTML）" };
         }
-        const isCaptchaHtml = /bdturing|verifycenter|verify_center|secsdk-captcha|安全验证|滑块验证|人机验证/i.test(headText);
+        const isCaptchaHtml = _NET_CAPTCHA_HTML_RE.test(headText);
         if (isCaptchaHtml) {
           recFlight(resp.status, "captcha", "captcha_html_response");
           return { ok: false, status: "needs_human_verify", verifyType: "captcha_html_response", reason: "触发抖店安全验证（下载返回验证页 HTML）" };

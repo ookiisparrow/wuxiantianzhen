@@ -159,34 +159,96 @@ async function loadJsLexer(): Promise<LexerModule> {
   return (await import(pathToFileURL(path.join(rootDir, "scripts/audit/js-lexer.mjs")).href)) as LexerModule;
 }
 
-void test("Workstation architecture guard: writers/*.ts, engine/*.ts, and new drivers/*.ts never duplicate AUTH/CAPTCHA regexes and delegate to rules/doudianRiskRules.ts", async () => {
+void test("Workstation architecture guard: zero duplicated risk/auth regexes across workstation (incl. openApiDriver/selfCheck/ego) and 3-layer parity with @wxtz/shared riskTokens", async () => {
   const { lexJsTs } = await loadJsLexer();
-  const LEGACY_DRIVER_FILES = new Set(["drivers/openApiDriver.ts"]);
-  const RISK_TOKEN_RE = /(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|biz_code_40001[23]|登录已失效|登录失效|安全验证|滑块)/;
-  const violations: string[] = [];
-  for (const sub of ["writers", "engine", "drivers"]) {
-    const dir = path.join(SRC_DIR, sub);
-    if (!fs.existsSync(dir)) continue;
-    for (const abs of walkProdTsFiles(dir)) {
-      const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
-      if (LEGACY_DRIVER_FILES.has(rel)) continue;
-      const { codeNoComments } = lexJsTs(fs.readFileSync(abs, "utf8"));
-      const localRiskRegex = codeNoComments.match(
-        /\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|biz_code_40001[23]|登录已失效|登录失效|安全验证|滑块)[^/\n]*\/[gimsuy]*/g,
-      );
-      if (localRiskRegex) {
-        violations.push(
-          `${rel}: found duplicated risk/auth regex literal (${localRiskRegex[0].slice(0, 60)}); import formatDoudianRiskError / rethrowIfDoudianRiskError from rules/doudianRiskRules.ts instead`,
+  const {
+    DOUDIAN_CAPTCHA_BIZ_CODE,
+    DOUDIAN_RATE_LIMIT_BIZ_CODE,
+    DOUDIAN_WEB_AUTH_BIZ_CODES,
+    classifyWorkstationFault,
+  } = await import("@wxtz/shared");
+  const { classifyDoudianApiRisk } = await import("../ego/riskGuard.ts");
+  const { formatDoudianRiskError } = await import("../rules/doudianRiskRules.ts");
+
+  const STRICT_RISK_LITERAL_RE =
+    /\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_?center|bdturing|biz_code_40001[23]|登录已失效|登录失效|secsdk-captcha)[^/\n]*\/[gimsuy]*/g;
+  const BROAD_RISK_LITERAL_RE =
+    /\/[^/\n]*(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_?center|bdturing|biz_code_40001[23]|登录已失效|登录失效|secsdk-captcha|安全验证|滑块)[^/\n]*\/[gimsuy]*/g;
+  const STRICT_RISK_TOKEN_RE =
+    /(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_?center|bdturing|biz_code_40001[23]|登录已失效|登录失效|secsdk-captcha)/;
+  const BROAD_RISK_TOKEN_RE =
+    /(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_?center|bdturing|biz_code_40001[23]|登录已失效|登录失效|secsdk-captcha|安全验证|滑块)/;
+
+  const isBroadScope = (rel: string) =>
+    rel.startsWith("writers/")
+    || rel.startsWith("engine/")
+    || rel.startsWith("drivers/")
+    || rel === "selfCheck.ts"
+    || rel === "ego/riskGuard.ts"
+    || rel === "ego/exportCenterDriver.ts"
+    || rel === "ego/inPageSnippets.ts";
+
+  const scanRiskRegexDup = (rel: string, rawSrc: string): string[] => {
+    const out: string[] = [];
+    const literalRe = isBroadScope(rel) ? BROAD_RISK_LITERAL_RE : STRICT_RISK_LITERAL_RE;
+    const tokenRe = isBroadScope(rel) ? BROAD_RISK_TOKEN_RE : STRICT_RISK_TOKEN_RE;
+    const checkCode = (code: string, suffix = "") => {
+      const lit = code.match(literalRe);
+      if (lit) {
+        out.push(
+          `${rel}${suffix}: duplicated risk/auth regex literal (${lit[0].slice(0, 60)}); import single-source rules from @wxtz/shared (doudian/riskTokens.ts) or rules/doudianRiskRules.ts`,
         );
       }
-      for (const m of codeNoComments.matchAll(/\bnew\s+RegExp\s*\(\s*([^)]+)\)/g)) {
-        if (RISK_TOKEN_RE.test(m[1] ?? "")) {
-          violations.push(
-            `${rel}: found duplicated risk/auth new RegExp(${(m[1] ?? "").slice(0, 60)}); delegate to rules/doudianRiskRules.ts instead`,
+      for (const m of code.matchAll(/\bnew\s+RegExp\s*\(\s*([^)]+)\)/g)) {
+        if (tokenRe.test(m[1] ?? "")) {
+          out.push(
+            `${rel}${suffix}: duplicated risk/auth new RegExp(${(m[1] ?? "").slice(0, 60)}); delegate to @wxtz/shared riskTokens or rules/doudianRiskRules.ts`,
           );
         }
       }
+    };
+    const lex = lexJsTs(rawSrc);
+    checkCode(lex.codeNoComments);
+    for (const tpl of lex.templateBodies) {
+      checkCode(lexJsTs(tpl.raw).codeNoComments, `:${tpl.startLine}`);
     }
+    return out;
+  };
+
+  // RED proofs on real past mistakes across openApiDriver, selfCheck, ego/riskGuard, and egoDriver
+  assert.ok(scanRiskRegexDup("drivers/openApiDriver.ts", `const isCaptcha = /captcha|verify|bdturing|滑动|安全验证|风控/i.test(snippet);`).length >= 1);
+  assert.ok(scanRiskRegexDup("selfCheck.ts", `const isRisk = /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);`).length >= 1);
+  assert.ok(scanRiskRegexDup("ego/riskGuard.ts", "const s = `if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {}`;").length >= 1);
+  assert.ok(scanRiskRegexDup("egoDriver.ts", "const s = `if (/登录已失效|登录失效|登录已过期|重新扫码登录/.test(t)) {}`;").length >= 1);
+
+  // 3-layer parity proof: riskGuard -> doudianRiskRules -> faultClassifier stay aligned on all canonical codes & tokens
+  for (const authCode of [...DOUDIAN_WEB_AUTH_BIZ_CODES, "600010901"]) {
+    const apiRisk = classifyDoudianApiRisk({ status: 200, body: { sub_code: authCode } });
+    assert.equal(apiRisk.kind, "auth_expired", `riskGuard missed auth code ${authCode}`);
+    assert.match(formatDoudianRiskError(apiRisk.reason) ?? "", /^AUTH_EXPIRED:/, `doudianRiskRules missed ${apiRisk.reason}`);
+    assert.equal(classifyWorkstationFault(apiRisk.reason).code, "DOUDIAN_AUTH_EXPIRED", `faultClassifier missed ${apiRisk.reason}`);
+  }
+  const capRisk = classifyDoudianApiRisk({ status: 200, body: { status_code: DOUDIAN_CAPTCHA_BIZ_CODE } });
+  assert.equal(capRisk.kind, "captcha");
+  assert.match(formatDoudianRiskError(capRisk.reason) ?? "", /^CAPTCHA_REQUIRED:/);
+  assert.equal(classifyWorkstationFault(capRisk.reason).code, "DOUDIAN_RISK_CHALLENGE");
+
+  const rateRisk = classifyDoudianApiRisk({ status: 200, body: { st: DOUDIAN_RATE_LIMIT_BIZ_CODE } });
+  assert.equal(rateRisk.kind, "captcha");
+  assert.match(formatDoudianRiskError(rateRisk.reason) ?? "", /^CAPTCHA_REQUIRED:/);
+  assert.equal(classifyWorkstationFault(rateRisk.reason).code, "DOUDIAN_RATE_LIMITED");
+
+  for (const verifyToken of ["verifycenter", "verify_center", "decision_PRE_VERIFY_POST"]) {
+    assert.match(formatDoudianRiskError(verifyToken) ?? "", /^CAPTCHA_REQUIRED:/, `doudianRiskRules missed ${verifyToken}`);
+    assert.equal(classifyWorkstationFault(verifyToken).code, "DOUDIAN_RISK_CHALLENGE", `faultClassifier missed ${verifyToken}`);
+  }
+
+  // Live codebase scan across ALL workstation production files (zero legacy exemptions)
+  const violations: string[] = [];
+  for (const abs of walkProdTsFiles(SRC_DIR)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    if (rel === "rules/doudianRiskRules.ts") continue;
+    violations.push(...scanRiskRegexDup(rel, fs.readFileSync(abs, "utf8")));
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });

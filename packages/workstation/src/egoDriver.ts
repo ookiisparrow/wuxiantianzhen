@@ -2873,8 +2873,8 @@ if (INPUT.dryRunReset) {
         for (const m of document.querySelectorAll("[role='alert'], [role='status'], [class*='-message'], [class*='-notification'], [class*='-modal-content']")) {
           if (!isVis(m) || (drawer && (m === drawer || m.contains(drawer)))) continue;
           const t = norm(m);
-          if (/登录已失效|登录失效|登录已过期|重新扫码登录/.test(t)) return { state: "auth", reason: "AUTH_EXPIRED: " + t.slice(0, 100) };
-          if (/验证码|滑块|安全验证|人机验证/.test(t)) return { state: "captcha", reason: "CAPTCHA_REQUIRED: " + t.slice(0, 100) };
+          if (${DOUDIAN_AUTH_ERR_RE.toString()}.test(t)) return { state: "auth", reason: "AUTH_EXPIRED: " + t.slice(0, 100) };
+          if (${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(t)) return { state: "captcha", reason: "CAPTCHA_REQUIRED: " + t.slice(0, 100) };
           if (/(?:失败\\s*[1-9]\\d*\\s*单|部分失败|下单失败|寄件失败)/.test(t)) return { state: /成功\\s*[1-9]\\d*\\s*单/.test(t) ? "partial" : "ambiguous", reason: t.slice(0, 120) };
           if (/余额不足|欠费|超区|无法下单/.test(t)) return { state: "ambiguous", reason: t.slice(0, 100) };
         }

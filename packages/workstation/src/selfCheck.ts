@@ -5,6 +5,7 @@ import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoC
 import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import { errMsg } from "./fsUtils.ts";
 import type { ParsedDoudianAddressBook } from "./jsonParsers.ts";
+import { formatDoudianRiskError } from "./rules/doudianRiskRules.ts";
 import type { TaskQueueSnapshot } from "./taskQueue.ts";
 
 export type SelfCheckMode = "light" | "full";
@@ -352,7 +353,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           fault.code === "DOUDIAN_AUTH_EXPIRED" ||
           fault.code === "DOUDIAN_RISK_CHALLENGE" ||
           fault.code === "DOUDIAN_RATE_LIMITED" ||
-          /AUTH_EXPIRED|CAPTCHA_REQUIRED|滑块|安全验证|登录已失效/i.test(msg);
+          Boolean(formatDoudianRiskError(msg));
         const isUnrecognizedStatus = /未识别售后状态|未识别状态/i.test(msg);
         const isFailClosed = isUnrecognizedStatus || /Fail-Closed/i.test(msg);
         if (isRisk) doudianSessionOk = false;

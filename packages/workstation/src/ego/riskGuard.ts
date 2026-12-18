@@ -1,4 +1,12 @@
-import { DOUDIAN_BIZ_CODE_JS_SNIPPET } from "@wxtz/shared";
+import {
+  DOUDIAN_AUTH_BIZ_CODE_PATTERN_SRC,
+  DOUDIAN_BIZ_CODE_JS_SNIPPET,
+  DOUDIAN_CAPTCHA_BIZ_CODE,
+  DOUDIAN_CAPTCHA_HTML_SNIPPET_RE,
+  DOUDIAN_DECISION_KEYWORD_RE_SRC,
+  DOUDIAN_RATE_LIMIT_BIZ_CODE,
+  DOUDIAN_WEB_AUTH_BIZ_CODES,
+} from "@wxtz/shared";
 import { asPosInt } from "../fsUtils.ts";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
@@ -20,8 +28,11 @@ export interface DoudianApiRiskInput { status?: number; verifyHeader?: string | 
 
 export const RISK_CLASSIFIER_JS = `
 ${DOUDIAN_BIZ_CODE_JS_SNIPPET}
-const AUTH_CODE_SET = new Set(["10005", "10008", "401", "80200", "80302"]);
-const AUTH_CODE_RE = /^6\\d{4}0901$/;
+const AUTH_CODE_SET = new Set(${JSON.stringify(DOUDIAN_WEB_AUTH_BIZ_CODES)});
+const AUTH_CODE_RE = ${new RegExp(`^${DOUDIAN_AUTH_BIZ_CODE_PATTERN_SRC}$`).toString()};
+const CAPTCHA_BIZ_CODE = ${JSON.stringify(DOUDIAN_CAPTCHA_BIZ_CODE)};
+const RATE_LIMIT_BIZ_CODE = ${JSON.stringify(DOUDIAN_RATE_LIMIT_BIZ_CODE)};
+const DECISION_RISK_RE = ${new RegExp(DOUDIAN_DECISION_KEYWORD_RE_SRC, "i").toString()};
 function parseVerifyHeaderType(rawHeader) {
   const trimmed = String(rawHeader || "").trim();
   if (!trimmed) return "bdturing_header";
@@ -54,8 +65,8 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
     for (const cs of extractDoudianBizCodes(body)) {
       if (cs === "0") continue;
       if (AUTH_CODE_SET.has(cs) || AUTH_CODE_RE.test(cs)) return { kind: "auth_expired", reason: "biz_code_" + cs };
-      if (cs === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
-      if (cs === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
+      if (cs === CAPTCHA_BIZ_CODE) return { kind: "captcha", reason: "biz_code_" + CAPTCHA_BIZ_CODE, verifyType: "verify_center" };
+      if (cs === RATE_LIMIT_BIZ_CODE) return { kind: "captcha", reason: "biz_code_" + RATE_LIMIT_BIZ_CODE, verifyType: "rate_limit" };
     }
     const rawVt = String(data?.verify_type ?? body.verify_type ?? "").trim();
     if (rawVt && rawVt !== "0") return { kind: "captcha", reason: "verify_type_" + rawVt, verifyType: rawVt };
@@ -80,7 +91,7 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
     if (isNonEmptyVerifyPayload(body.verify_center) || isNonEmptyVerifyPayload(data?.verify_center)) return { kind: "captcha", reason: "verify_center", verifyType: "verify_center" };
     if (body.need_verify === true || data?.need_verify === true) return { kind: "captcha", reason: "need_verify", verifyType: "verify_center" };
     const decision = String(data?.decision ?? body.decision ?? "").trim();
-    if (decision && /(?:VERIFY|BLOCK|CAPTCHA|CHALLENGE|DENY|FORBID|SLIDE|SMS)/i.test(decision)) return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
+    if (decision && DECISION_RISK_RE.test(decision)) return { kind: "captcha", reason: "decision_" + decision, verifyType: decision };
   }
   return { kind: "ok" };
 }
@@ -141,6 +152,7 @@ const CSRF_REFRESH_RE = /^6\\d{4}0902$/;
 const _NET_AUTH_REDIRECT_URL_RE = ${DOUDIAN_AUTH_REDIRECT_URL_RE.toString()};
 const _NET_VERIFY_REDIRECT_URL_RE = ${DOUDIAN_VERIFY_REDIRECT_URL_RE.toString()};
 const _NET_LOGIN_URL_RE = ${DOUDIAN_LOGIN_URL_RE.toString()};
+const _NET_CAPTCHA_HTML_RE = ${DOUDIAN_CAPTCHA_HTML_SNIPPET_RE.toString()};
 const _NET_RATE_CFG = {
   maxPer10s: ${maxPer10s},
   maxPer60s: ${maxPer60s},
@@ -401,7 +413,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     try { body = JSON.parse(rawText); } catch {
       settle();
       const head = rawText.slice(0, 1500);
-      if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+      if (_NET_CAPTCHA_HTML_RE.test(head)) {
         return fail({ status: resp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" });
       }
       const isLoginHtml = /<html|<!doctype/i.test(rawText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);
@@ -439,7 +451,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
               let j = null;
               try { j = JSON.parse(csrfText); } catch {
                 const head = csrfText.slice(0, 1500);
-                if (/verifycenter|verify_center|bdturing|安全验证|滑块|captcha/i.test(head)) {
+                if (_NET_CAPTCHA_HTML_RE.test(head)) {
                   return { token: "", status: csrfResp.status, captchaDetected: true, reason: "captcha_html_response", verifyType: "captcha" };
                 }
                 const isLoginHtml = /<html|<!doctype/i.test(csrfText.slice(0, 200)) && _NET_LOGIN_URL_RE.test(head);

@@ -1,4 +1,4 @@
-import { DOUDIAN_BIZ_CODE_JS_SNIPPET } from "@wxtz/shared";
+import { DOUDIAN_BIZ_CODE_JS_SNIPPET, DOUDIAN_DOM_CAPTCHA_TEXT_RE } from "@wxtz/shared";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
   DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
@@ -127,7 +127,7 @@ const checkPageRiskDom = () => {
   return {
     finalUrl: href,
     authRedirected: isAuthUrl || /扫码登录|账号登录|手机号登录/.test(scanTxt),
-    captchaDetected: isVerifyUrl || hasCaptchaDom || (Boolean(scanTxt) && /安全验证|滑块验证|请完成验证|人机验证/.test(scanTxt)),
+    captchaDetected: isVerifyUrl || hasCaptchaDom || (Boolean(scanTxt) && ${DOUDIAN_DOM_CAPTCHA_TEXT_RE.toString()}.test(scanTxt)),
   };
 };
 `;

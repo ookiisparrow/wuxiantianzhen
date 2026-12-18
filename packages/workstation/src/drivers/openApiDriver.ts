@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE,
   extractDoudianBizCodeEntries,
   extractDoudianOrderTags,
   extractWeaverShortCode,
@@ -88,7 +89,7 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
           json = JSON.parse(rawText) as { data?: T };
         } catch {
           const snippet = rawText.slice(0, 240);
-          const isCaptcha = /captcha|verify|bdturing|滑动|安全验证|风控/i.test(snippet);
+          const isCaptcha = DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE.test(snippet);
           throw new Error(`${isCaptcha ? "CAPTCHA_REQUIRED" : "AUTH_EXPIRED"}: Doudian OpenAPI ${method} 返回非 JSON 响应（可能触发登录失效或风控验证）`);
         }
       } else {
