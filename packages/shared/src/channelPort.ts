@@ -1,5 +1,6 @@
 import { DOUDIAN_PAGE_URLS } from "./doudian/urls.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
+import type { DoudianOutboundOrderId } from "./doudian/orderIdentity.ts";
 import type { OrderFulfillmentCard } from "./doudian/types.ts";
 export type ChannelDriverKind = "ego_cdp" | "doudian_openapi";
 export type WorkstationSyncMode = "auto" | "page_json" | "scheduled_csv";
@@ -112,7 +113,7 @@ export interface SalesChannelPort {
   reconcileParcelsAndBills(): Promise<ParcelsReconcileResult>;
   prepareWeaverAddressSync(action: WeaverAddressSyncAction): Promise<WeaverAddressSyncResult>;
   triggerExportReport?(params: DoudianExportTriggerParams): Promise<DoudianExportTriggerResult>;
-  cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+  cancelScheduledPickup?(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
   executeAutoReshipTasks?(opts?: { assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo?: string) => void; checkSameCloudEnv?: () => boolean }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
 }
 export const DEFAULT_DOUDIAN_GOLDEN_TEMPLATE = Object.freeze({

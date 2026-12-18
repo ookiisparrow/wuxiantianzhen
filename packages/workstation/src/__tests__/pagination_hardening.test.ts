@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { toOutboundDoudianOrderId } from "@wxtz/shared";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { DoudianOpenApiDriver, type DoudianOpenApiTransport } from "../drivers/openApiDriver.ts";
 import { DOUDIAN_DIRECT_REQUEST_JS, META_PARSER_JS } from "../ego/inPageSnippets.ts";
@@ -285,7 +286,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
       weaverId: "usr_w1",
       weaverNo: "ZJ26108",
       doudianAddressAlias: "D1-ZJ26108-林姨",
-      targetOrderIds: ["6948100000000000001", "6948100000000000002"],
+      targetOrderIds: ["6948100000000000001", "6948100000000000002"].map((id) => toOutboundDoudianOrderId(id)),
       primaryCarrier: "韵达快递",
       fallbackCarrier: "中通快递",
       maxFreightFen: 600,
@@ -353,7 +354,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", a
     assert.equal(truncRes.firstSnapshot.blockingAlerts.some((a) => /发件地址分页拉取不完整/.test(a)), true);
 
     // 6) queryAftersalesByOrderIds marks truncated=true when page 5 finishes while more rows remain
-    const afRes = await cliTransport.queryAftersalesByOrderIds!(["6948100000000000001"]);
+    const afRes = await cliTransport.queryAftersalesByOrderIds!([toOutboundDoudianOrderId("6948100000000000001")]);
     assert.equal(afRes.pagesCaptured, 5);
     assert.equal(afRes.truncated, true);
     assert.equal(afRes.stopReason, "max_pages_reached");

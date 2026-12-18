@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {
   DOUDIAN_OPENAPI_NON_JSON_CAPTCHA_RE,
+  assertOutboundDoudianOrderId,
   extractDoudianBizCodeEntries,
   extractDoudianOrderTags,
   extractWeaverShortCode,
@@ -11,6 +12,7 @@ import {
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
+  type DoudianOutboundOrderId,
   type EnvStage,
   type OrderFulfillmentCard,
   type OrdersPullResult,
@@ -128,7 +130,7 @@ export interface DoudianOpenApiDriverOptions {
   config: DoudianOpenApiConfig; transport?: DoudianOpenApiTransport; cloud?: WorkstationCloudClient;
   dispatchFallback?: {
     executeDispatchWave(opts?: WorkstationDispatchWaveOptions): Promise<DispatchWaveResult>;
-    cancelScheduledPickup?(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
+    cancelScheduledPickup?(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<{ outcome: "cancelled" | "already_picked_up" | "cancel_failed"; trackingNo?: string; detail: string }>;
     executeAutoReshipTasks?(opts?: { shouldAbort?: () => boolean; assertWriteAllowed?: (action: "cancel_pickup" | "dispatch_submit", weaverNo: string) => void; checkSameCloudEnv?: () => boolean; lockToken?: BrowserLockToken }): Promise<{ attempted: number; reshipped: number; alreadyPickedUp: number; failed: number; details: Array<{ packageId: string; weaverNo: string; oldTrackingNo: string; newTrackingNo?: string; newCarrierCode?: string; outcome: "reshipped" | "already_picked_up" | "cancel_failed" | "rebook_failed"; reason?: string }> }>;
   };
   fetchImpl?: typeof fetch; getLiveShopId?: () => string | undefined;
@@ -398,9 +400,10 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     throw new Error("OpenAPI 驱动尚未配置 dispatchFallback 浏览器发件执行器，按 Fail-Closed 中止");
   }
 
-  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }) {
+  async cancelScheduledPickup(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }) {
+    const outboundOrderId = assertOutboundDoudianOrderId(params.externalOrderId);
     if (this.opts.dispatchFallback?.cancelScheduledPickup) {
-      return this.opts.dispatchFallback.cancelScheduledPickup(params);
+      return this.opts.dispatchFallback.cancelScheduledPickup({ ...params, externalOrderId: outboundOrderId });
     }
     return { outcome: "cancel_failed" as const, detail: "OpenAPI 驱动尚未配置浏览器撤件执行器，请人工去抖店取消" };
   }

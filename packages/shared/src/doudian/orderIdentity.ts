@@ -102,6 +102,18 @@ export function formatOutboundDoudianOrderIds(
   return out;
 }
 
+export function assertOutboundDoudianOrderId(raw: string): DoudianOutboundOrderId {
+  const clean = String(raw ?? "").trim();
+  if (!clean || hasSyntheticChildSuffix(clean)) {
+    throw new Error(`INVALID_DOUDIAN_OUTBOUND_ORDER_ID: ${clean || "<empty>"}`);
+  }
+  return clean as DoudianShopOrderId;
+}
+
+export function assertOutboundDoudianOrderIds(ids: readonly string[]): DoudianOutboundOrderId[] {
+  return ids.map((raw) => assertOutboundDoudianOrderId(raw));
+}
+
 export type DoudianRefundResolution<T> =
   | { readonly kind: "matched"; readonly docs: T[] }
   | { readonly kind: "ambiguous_synthetic_partial"; readonly docs: T[]; readonly parentId: DoudianShopOrderId }

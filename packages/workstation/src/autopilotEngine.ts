@@ -19,7 +19,7 @@ import {
   type DoudianExportReportKind,
   type DoudianExportTriggerResult,
   type DoudianListingDraftSpec,
-  type DoudianListingResult,
+  type DoudianListingResult, type DoudianOutboundOrderId,
   type EnvStage,
   type FrontierPushEvent,
   type OrderFulfillmentCard,
@@ -188,7 +188,7 @@ type EgoDriverWithR3Extensions = DoudianEgoCdpDriver & {
     checkSameCloudEnv?: () => boolean;
     lockToken?: BrowserLockToken;
   }) => Promise<AutoReshipTasksResult>;
-  cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): ReturnType<DoudianEgoCdpDriver["cancelScheduledPickup"]>;
+  cancelScheduledPickup(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): ReturnType<DoudianEgoCdpDriver["cancelScheduledPickup"]>;
 };
 
 const RISK_RECOVERY_BACKOFF_MS = [60_000, 120_000, 300_000] as const;

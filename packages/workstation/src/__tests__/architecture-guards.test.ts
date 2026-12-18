@@ -3,11 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type {
-  DoudianOutboundOrderId,
-  DoudianRealSkuOrderId,
-  DoudianShopOrderId,
-  DoudianSyntheticSlotId,
+import {
+  toOutboundDoudianOrderId,
+  type DoudianOutboundOrderId,
+  type DoudianRealSkuOrderId,
+  type DoudianShopOrderId,
+  type DoudianSyntheticSlotId,
 } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
@@ -403,7 +404,7 @@ void test("Workstation architecture guard: BrowserSession has single-owner wirin
         );
         await assert.rejects(
           () => sharedDriver.cancelScheduledPickup({
-            externalOrderId: "ORD_ROGUE",
+            externalOrderId: toOutboundDoudianOrderId("ORD_ROGUE"),
             trackingNo: "YT_ROGUE",
             lockToken: rogueToken,
           }),
@@ -780,4 +781,48 @@ void test("Workstation architecture guard: DoudianOutboundOrderId blocks Doudian
     ]),
     ["6948500000000000300", "6948500000000000399"],
   );
+
+  const guardSession = new BrowserSession();
+  const guardTransport = createEgoCliTransport({ egoBinPath: process.execPath, persistentSession: false });
+  const guardDriver = new DoudianEgoCdpDriver({ transport: guardTransport, browserSession: guardSession });
+  const onlineLocators = loadEffectiveLocators().writers.onlinePost;
+  await guardSession.runExclusive("guard_b16", async (lockToken) => {
+    await assert.rejects(
+      () => guardTransport.queryAftersalesByOrderIds!([synthId as unknown as DoudianOutboundOrderId]),
+      /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/,
+    );
+    await assert.rejects(
+      () => guardTransport.cancelOnlinePostPickup!({
+        externalOrderId: synthId as unknown as DoudianOutboundOrderId,
+        locators: onlineLocators,
+        lockToken,
+      }),
+      /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/,
+    );
+    await assert.rejects(
+      () => guardDriver.cancelScheduledPickup({
+        externalOrderId: "6951234567890_1" as unknown as DoudianOutboundOrderId,
+        lockToken,
+      }),
+      /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/,
+    );
+    await assert.rejects(
+      () => guardTransport.executeOnlinePostGroup({
+        input: {
+          weaverId: "usr_w1",
+          weaverNo: "ZJ26108",
+          doudianAddressAlias: "D1-ZJ26108",
+          targetOrderIds: ["6951234567890_1" as unknown as DoudianOutboundOrderId],
+          primaryCarrier: DEFAULT_PRIMARY_CARRIER,
+          fallbackCarrier: "中通快递",
+          maxFreightFen: 600,
+          knownRefundedOrderIds: [],
+          mode: "assist_fill",
+        },
+        locators: onlineLocators,
+        lockToken,
+      }),
+      /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/,
+    );
+  });
 });

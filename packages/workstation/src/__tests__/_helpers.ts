@@ -75,7 +75,7 @@ export const makeParcelJson = (trackNo: string, orderList: unknown[], extra: Rec
   trackNo, express: "yunda", collectTime: 1764210000, orderList, ...extra,
 });
 
-export const makeGoodSnap = (orderIds: string[], weaverNo = "ZJ26108", carrier = "韵达快递", extra: Partial<DispatchPageSnapshot> = {}): DispatchPageSnapshot => {
+export const makeGoodSnap = (orderIds: readonly string[], weaverNo = "ZJ26108", carrier = "韵达快递", extra: Partial<DispatchPageSnapshot> = {}): DispatchPageSnapshot => {
   const addr = `D1-${weaverNo}-林姨 浙江省杭州市`;
   return {
     selectedOrderIds: [...orderIds], matchedAddressOptions: [addr], duplicateAddressDetected: false,
@@ -110,7 +110,7 @@ export const makeDeltaProbe = (overrides: Partial<DoudianDeltaProbeSnapshot> & R
   parcelTotal: 0, parcelAnomalyCount: 0, ...overrides,
 });
 
-export const makeSubmitRes = (orderIds: string[], weaverNo: string, trackingNos: string[], carrier = "韵达快递", extra: Record<string, unknown> = {}) => {
+export const makeSubmitRes = (orderIds: readonly string[], weaverNo: string, trackingNos: string[], carrier = "韵达快递", extra: Record<string, unknown> = {}) => {
   const snap = makeGoodSnap(orderIds, weaverNo, carrier);
   return { ok: true, firstSnapshot: snap, secondSnapshot: snap, submitted: true, capturedTrackingNos: trackingNos, ...extra };
 };

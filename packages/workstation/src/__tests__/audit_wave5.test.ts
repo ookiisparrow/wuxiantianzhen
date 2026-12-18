@@ -5,7 +5,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { COLLECTIONS, asShipmentId, evaluatePageCaptureOverflow, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, asShipmentId, evaluatePageCaptureOverflow, toOutboundDoudianOrderId, type ShipmentDoc } from "@wxtz/shared";
 import { parseSpreadsheetBytes } from "../../../admin/src/douyinCsvParse.js";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import {
@@ -103,7 +103,7 @@ test("S-04: Status 27 maps to refunding, active refund strips closedOrderIds on 
 });
 
 test("S-07: Canonical Node 5-gate accepts jtexpress consistently and dispatchWriter NEVER drops captured waybills when submitted===true", async () => {
-  const input = { weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨", targetOrderIds: ["6948123456789012345"], primaryCarrier: "极兔速递", fallbackCarrier: "中通快递", maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto" as const };
+  const input = { weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨", targetOrderIds: [toOutboundDoudianOrderId("6948123456789012345")], primaryCarrier: "极兔速递", fallbackCarrier: "中通快递", maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto" as const };
   const snap = makeGoodSnap(["6948123456789012345"], "ZJ26108", "极兔速递");
   assert.equal(verifyOnlinePostSnapshotsBeforeSubmit(input, snap, snap).passed, true);
   assert.equal(verifyOnlinePostSnapshotsBeforeSubmit({ ...input, blockedCarriers: ["jtexpress"] }, snap, snap).passed, false);

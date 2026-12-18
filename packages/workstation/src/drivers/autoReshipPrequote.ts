@@ -1,4 +1,4 @@
-import { classifyWorkstationFault, evaluateFourDispatchGates, validateDoubleSnapshotEqual, type ExpectedSenderAddress } from "@wxtz/shared";
+import { classifyWorkstationFault, evaluateFourDispatchGates, validateDoubleSnapshotEqual, type DoudianOutboundOrderId, type ExpectedSenderAddress } from "@wxtz/shared";
 import type { DoudianLocatorsConfig } from "../ariaHealer.ts";
 import type { BrowserLockToken } from "../browserSession.ts";
 import type { DispatchGroupExecutionInput, DispatchPageSnapshot, EgoBrowserTransport } from "../egoDriver.ts";
@@ -14,7 +14,7 @@ interface ReshipDispatchConfig {
 }
 
 export function buildAutoReshipBaseInput(params: {
-  task: ReshipTaskInput; targetOrderIds: readonly string[]; taskParentMap: Readonly<Record<string, string>>;
+  task: ReshipTaskInput; targetOrderIds: readonly DoudianOutboundOrderId[]; taskParentMap: Readonly<Record<string, string>>;
   hasTaskParentMap: boolean; cfg: ReshipDispatchConfig; liveRefundedOrderIds: readonly string[];
   excludedCarriers: readonly string[]; blockedCarriers: readonly string[];
 }): DispatchGroupExecutionInput {

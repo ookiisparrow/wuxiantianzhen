@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { DoudianDispatchGroupItem } from "@wxtz/shared";
+import { toOutboundDoudianOrderId, type DoudianDispatchGroupItem } from "@wxtz/shared";
 import {
   BrowserSession,
   DispatchWalStuckError,
@@ -160,7 +160,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
   ];
 
   for (const bookRes of preFetchCases) {
-    const res = processRpcBookingResult(["ORD_L107_1"], {}, bookRes, undefined, "yuantong") as ReturnType<
+    const res = processRpcBookingResult(["ORD_L107_A"], {}, bookRes, undefined, "yuantong") as ReturnType<
       typeof processRpcBookingResult
     > & { outcome?: { status: string; reason?: string } };
     assert.equal(res.submitted, false, `expected submitted=false for ${bookRes.reason}`);
@@ -169,7 +169,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
   }
 
   const timeoutRes = processRpcBookingResult(
-    ["ORD_L107_1"],
+    ["ORD_L107_A"],
     {},
     { ok: false, reason: "Phase 3 请求超时（timeout）" },
     undefined,
@@ -183,7 +183,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
   const tmpDir = makeTempDir("wxtz-b1-l107-");
   const walPath = path.join(tmpDir, "wal.json");
   const session = new BrowserSession();
-  const group = makeDispatchGroup(["ORD_L107_1"]);
+  const group = makeDispatchGroup(["ORD_L107_A"]);
 
   const baseTransport = (execRes: DispatchGroupExecutionResult): EgoBrowserTransport => ({
     capturePassiveJson: async ({ urlPatterns }) => makePassiveCaptureByPatterns(urlPatterns),
@@ -195,7 +195,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
           ok: true,
           submitted: false,
           resetDone: true,
-          ...makePassSnapshots(["ORD_RESHIP_1"], "圆通快递"),
+          ...makePassSnapshots(["ORD_RESHIP_A"], "圆通快递"),
           capturedTrackingNos: [],
           steps: ["prequote ok"],
         };
@@ -208,7 +208,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
 
   // Case 1: pre-fetch abort => WAL must be rolled back via onWeaverNotSubmitted (then risk error is thrown).
   const preFetchRpc = processRpcBookingResult(
-    ["ORD_L107_1"],
+    ["ORD_L107_A"],
     {},
     { ok: false, captchaDetected: true, reason: "vc_is_render_preflight" },
     undefined,
@@ -221,7 +221,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
           {
             transport: baseTransport({
               ...preFetchRpc,
-              ...makePassSnapshots(["ORD_L107_1"]),
+              ...makePassSnapshots(["ORD_L107_A"]),
             }),
             locators: loadEffectiveLocators(),
             groups: [group],
@@ -256,7 +256,7 @@ test("[L1-07] processRpcBookingResult marks pre-fetch aborts failed (not-sent, W
       {
         transport: baseTransport({
           ...timeoutRes,
-          ...makePassSnapshots(["ORD_L107_1"]),
+          ...makePassSnapshots(["ORD_L107_A"]),
         }),
         locators: loadEffectiveLocators(),
         groups: [group],
@@ -344,7 +344,7 @@ process.stdin.on("end", () => {
         weaverId: "usr_w1",
         weaverNo: "ZJ26108",
         doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["ORD_A", "ORD_B", "ORD_C"],
+        targetOrderIds: ["ORD_A", "ORD_B", "ORD_C"].map((id) => toOutboundDoudianOrderId(id)),
         primaryCarrier: "yuantong",
         fallbackCarrier: "yunda",
         maxFreightFen: 1000,
@@ -582,7 +582,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
           ok: true,
           submitted: false,
           resetDone: true,
-          ...makePassSnapshots(["ORD_RESHIP_1"], "圆通快递"),
+          ...makePassSnapshots(["ORD_RESHIP_A"], "圆通快递"),
           capturedTrackingNos: [],
           steps: ["prequote ok"],
         };
@@ -591,9 +591,9 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
       return {
         ok: true,
         submitted: true,
-        ...makePassSnapshots(["ORD_RESHIP_1"], "圆通快递"),
+        ...makePassSnapshots(["ORD_RESHIP_A"], "圆通快递"),
         capturedTrackingNos: ["YT88800000001"],
-        capturedWaybills: [{ externalOrderId: "ORD_RESHIP_1", trackingNo: "YT88800000001", carrierCode: "yuantong" }],
+        capturedWaybills: [{ externalOrderId: "ORD_RESHIP_A", trackingNo: "YT88800000001", carrierCode: "yuantong" }],
         steps: ["rebook ok"],
       };
     },
@@ -613,7 +613,7 @@ test("[L2-06] [L4-07] reship WAL persists packageId & failedCarrierCode, replays
           autoReshipTasks: [
             {
               packageId: "pkg_reship_1",
-              externalOrderIds: ["ORD_RESHIP_1"],
+              externalOrderIds: ["ORD_RESHIP_A"],
               weaverId: "usr_w1",
               weaverNo: "ZJ26108",
               doudianAddressAlias: "D1-ZJ26108-林姨",
@@ -831,7 +831,7 @@ process.stdin.on("end", async () => {
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
           doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: ["6948100000000000001"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948100000000000001")],
           primaryCarrier: "yuantong",
           fallbackCarrier: "yunda",
           maxFreightFen: 1000,
@@ -958,7 +958,7 @@ process.stdin.on("end", () => {
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
           doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: ["ORD_1"],
+          targetOrderIds: [toOutboundDoudianOrderId("ORD_LOCK_A")],
           primaryCarrier: "yuantong",
           fallbackCarrier: "yunda",
           maxFreightFen: 1000,
@@ -975,7 +975,7 @@ process.stdin.on("end", () => {
   await assert.rejects(
     () =>
       driver.cancelScheduledPickup({
-        externalOrderId: "ORD_1",
+        externalOrderId: toOutboundDoudianOrderId("ORD_LOCK_A"),
         trackingNo: "YT12345678901",
         lockToken: expiredToken,
       }),
@@ -1010,7 +1010,7 @@ process.stdin.on("end", () => {
     assert.equal(stockDrawer.outcome?.status, "ok", "executeStockDrawerUpdate must return Outcome ok");
 
     const cancelRes = (await driver.cancelScheduledPickup({
-      externalOrderId: "ORD_1",
+      externalOrderId: toOutboundDoudianOrderId("ORD_LOCK_A"),
       trackingNo: "YT12345678901",
       lockToken,
     })) as Awaited<ReturnType<DoudianEgoCdpDriver["cancelScheduledPickup"]>> & {

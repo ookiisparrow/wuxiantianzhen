@@ -185,7 +185,7 @@ export async function runDispatchWaveWriter(
         opts.transport.executeOnlinePostGroup({
           input: {
             weaverId: group.weaverId, weaverNo: group.weaverNo, doudianAddressAlias: group.doudianAddressAlias,
-            targetOrderIds,
+            targetOrderIds: outboundOrderIds,
             outboundOrderIds,
             ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
             ...(group.expectedSenderAddress ? { expectedSenderAddress: group.expectedSenderAddress } : {}),
@@ -244,7 +244,7 @@ export async function runDispatchWaveWriter(
       }
 
       const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({
-        targetOrderIds, group, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
+        targetOrderIds: outboundOrderIds, group, primaryCarrier: opts.primaryCarrier, fallbackCarrier: opts.fallbackCarrier,
         maxFreightFen, liveRefundedOrderIds: opts.liveRefundedOrderIds, excludedCarriers: groupExcludedCarriers,
         ...(hasParentOrderMap ? { parentOrderIdByTarget } : {}),
         firstSnapshot: exec.firstSnapshot, secondSnapshot: exec.secondSnapshot,

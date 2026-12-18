@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { COLLECTIONS, WorkstationFaultError, classifyWorkstationFault } from "@wxtz/shared";
+import { COLLECTIONS, WorkstationFaultError, classifyWorkstationFault, toOutboundDoudianOrderId } from "@wxtz/shared";
 import { InMemoryDb, batchLookupDoudianOrderFulfillmentCards, externalOrderIndexId } from "@wxtz/cloud";
 import { attemptAriaSelectorHeal } from "../ariaHealer.ts";
 import { SalesChannelAdapter } from "../channelRouter.ts";
@@ -523,7 +523,7 @@ test("[014fa68-Fix4] Track A & Track B keep paginating multi-child parent orders
               weaverId: "usr_w1",
               weaverNo: "ZJ26108",
               doudianAddressAlias: "D1-ZJ26108-林姨",
-              targetOrderIds: [c1, c2, c3],
+              targetOrderIds: [c1, c2, c3].map((id) => toOutboundDoudianOrderId(id)),
               parentOrderIdByTarget: { [c1]: P1, [c2]: P1, [c3]: P2 },
               primaryCarrier: "韵达快递",
               fallbackCarrier: "中通快递",

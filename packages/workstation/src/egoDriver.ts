@@ -12,10 +12,10 @@ import {
   evaluateFourDispatchGates,
   extractWeaverShortCode,
   findFirstNonZeroDoudianBizCode,
-  formatOutboundDoudianOrderIds, hasSyntheticChildSuffix,
+  assertOutboundDoudianOrderId, assertOutboundDoudianOrderIds, hasSyntheticChildSuffix,
   isCancelledShippedWaybillText,
   normalizeCarrierCode,
-  stripSyntheticChildSuffix, toOutboundDoudianOrderId,
+  stripSyntheticChildSuffix,
   validateDoubleSnapshotEqual,
   type DoudianDeltaProbeSnapshot,
   type DoudianExportReportKind,
@@ -221,7 +221,7 @@ export interface StockDrawerExecutionResult {
   outcome?: Outcome<StockWriteOutcomeValue>;
 }
 export interface DispatchGroupExecutionInput {
-  weaverId: string; weaverNo: string; doudianAddressAlias: string; targetOrderIds: string[];
+  weaverId: string; weaverNo: string; doudianAddressAlias: string; targetOrderIds: readonly DoudianOutboundOrderId[];
   outboundOrderIds?: readonly DoudianOutboundOrderId[]; parentOrderIdByTarget?: Record<string, string>;
   expectedSenderAddress?: ExpectedSenderAddress;
   primaryCarrier: string; fallbackCarrier: string; blockedCarriers?: string[]; excludedCarriers?: string[];
@@ -280,7 +280,7 @@ export interface EgoBrowserTransport {
     goods: PassiveCaptureResult; orders: PassiveCaptureResult; aftersales: PassiveCaptureResult;
     parcels: PassiveCaptureResult; addresses: PassiveCaptureResult; bills: PassiveCaptureResult;
   }>;
-  queryAftersalesByOrderIds?(orderIds: readonly string[]): Promise<PassiveCaptureResult>;
+  queryAftersalesByOrderIds?(orderIds: readonly DoudianOutboundOrderId[]): Promise<PassiveCaptureResult>;
   fetchProductSkuPreview?(productId: string): Promise<{
     ok: boolean; productId: string; body?: unknown; authRedirected?: boolean; captchaDetected?: boolean; error?: string;
   }>;
@@ -311,7 +311,7 @@ export interface EgoBrowserTransport {
   probeOnlinePostDom?(params: { locators: DoudianLocatorsConfig["writers"]["onlinePost"] }): Promise<OnlinePostDomProbeResult>;
   recoverBrowserNetwork?(opts?: { allowAppRestart?: boolean }): Promise<BrowserRecoveryResult>;
   cancelOnlinePostPickup?(params: {
-    externalOrderId: string; trackingNo?: string; weaverNo?: string; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
+    externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; locators: DoudianLocatorsConfig["writers"]["onlinePost"];
     lockToken: BrowserLockToken;
   }): Promise<CancelPickupExecutionResult>;
   close?(): Promise<void>;
@@ -1430,8 +1430,8 @@ return { authRedirected: domains.some((d) => Boolean(d.authRedirected)), captcha
       });
     },
 
-    async queryAftersalesByOrderIds(orderIds: readonly string[]): Promise<PassiveCaptureResult> {
-      const cleanIds: DoudianOutboundOrderId[] = formatOutboundDoudianOrderIds(orderIds);
+    async queryAftersalesByOrderIds(orderIds: readonly DoudianOutboundOrderId[]): Promise<PassiveCaptureResult> {
+      const cleanIds: DoudianOutboundOrderId[] = [...new Set(assertOutboundDoudianOrderIds(orderIds))];
       const pageUrl = DOUDIAN_PAGE_URLS.aftersaleList;
       if (cleanIds.length === 0) {
         return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: false, stopReason: "completed" };
@@ -1847,7 +1847,7 @@ return {
     },
 
     async executeOnlinePostGroup({ input, locators, beforeSubmitClick, shouldAbort: callShouldAbort, lockToken }) {
-      assertBrowserLockToken(lockToken, "executeOnlinePostGroup");
+      assertBrowserLockToken(lockToken, "executeOnlinePostGroup"); assertOutboundDoudianOrderIds(input.targetOrderIds);
       const checkAborted = () => Boolean(callShouldAbort?.() || opts.shouldAbort?.());
       if (input.mode !== "assist_fill" && !input.dryRunReset) {
         const wNo = String(input.weaverNo ?? "").trim();
@@ -3125,7 +3125,7 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
     },
 
     async cancelOnlinePostPickup({ externalOrderId, trackingNo, weaverNo, locators, lockToken }) {
-      assertBrowserLockToken(lockToken, "cancelOnlinePostPickup");
+      assertBrowserLockToken(lockToken, "cancelOnlinePostPickup"); const outboundOid = assertOutboundDoudianOrderId(externalOrderId);
       const wNo = String(weaverNo ?? opts.getPendingCancelWeaverNo?.() ?? "").trim();
       checkWriteAllowed("cancel_pickup", wNo ? { weaverNos: [wNo] } : undefined);
       const pageUrl = locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost, cleanTrack = (trackingNo ?? "").trim();
@@ -3136,7 +3136,7 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
         captchaExpr: `Boolean(_out?.detail && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.detail)))`,
         riskFlags: (r) => ({ captchaDetected: Boolean(r.detail && DOUDIAN_CAPTCHA_ERR_RE.test(r.detail)), authRedirected: Boolean(r.detail && DOUDIAN_AUTH_ERR_RE.test(r.detail)) }),
         buildBody: () => `
-const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(externalOrderId.trim() ? toOutboundDoudianOrderId(externalOrderId) : "")}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
+const LOC = ${JSON.stringify(locators)}, TARGET_OID = ${JSON.stringify(outboundOid)}, TARGET_TRACK = ${JSON.stringify(cleanTrack)};
 ${ensureOriginSnippet(pageUrl, 2200)}
 if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(String(await page.url()))) return { outcome: "cancel_failed", detail: "AUTH_EXPIRED: 抖店登录已失效，无法自动取消寄件" };
 ${buildNodePacedFetchSnippet()}

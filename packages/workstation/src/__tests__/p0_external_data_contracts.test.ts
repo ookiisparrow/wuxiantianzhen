@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { toOutboundDoudianOrderId } from "@wxtz/shared";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { buildExportTriggerScriptSnippet } from "../ego/exportCenterDriver.ts";
 import { ONLINE_POST_ORDER_PARSER_JS } from "../ego/inPageSnippets.ts";
@@ -623,7 +624,7 @@ await runner(async () => [], async () => task, async () => task, async () => tas
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
           doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: [parentId],
+          targetOrderIds: [toOutboundDoudianOrderId(parentId)],
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
           maxFreightFen: 600,

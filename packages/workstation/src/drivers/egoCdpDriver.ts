@@ -4,7 +4,7 @@ import {
   classifyWorkstationFault,
   doesAftersaleRowMatchTargetOrder,
   evaluatePageCaptureOverflow,
-  formatOutboundDoudianOrderIds,
+  assertOutboundDoudianOrderId, formatOutboundDoudianOrderIds,
   inferCarrierCodeFromTrackingNo,
   normalizeCarrierCode,
   parseDoudianExternalOrderId,
@@ -1608,9 +1608,9 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return this.opts.transport.recoverBrowserNetwork?.(opts) ?? null;
   }
 
-  async cancelScheduledPickup(params: { externalOrderId: string; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<CancelPickupExecutionResult> {
+  async cancelScheduledPickup(params: { externalOrderId: DoudianOutboundOrderId; trackingNo?: string; weaverNo?: string; lockToken: BrowserLockToken }): Promise<CancelPickupExecutionResult> {
     this.browserSession.assertOwnedLockToken(params.lockToken, "cancelScheduledPickup");
-    const outboundOrderId: DoudianOutboundOrderId = toOutboundDoudianOrderId(params.externalOrderId);
+    const outboundOrderId: DoudianOutboundOrderId = assertOutboundDoudianOrderId(params.externalOrderId);
     const raw: CancelPickupExecutionResult = (await this.opts.transport.cancelOnlinePostPickup?.({
       externalOrderId: outboundOrderId,
       trackingNo: params.trackingNo,
@@ -1804,7 +1804,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
 
       const excludedCarriers = [...new Set([...(task.excludedCarriers ?? []), ...(task.failedCarrierCode ? [task.failedCarrierCode] : [])].map((s) => String(s ?? "").trim()).filter(Boolean))];
       const blockedCarriers = [...new Set((task.blockedCarriers ?? []).map((s) => String(s ?? "").trim()).filter(Boolean))];
-      const reshipInput = !task.cancelOnly ? buildAutoReshipBaseInput({ task, targetOrderIds, taskParentMap, hasTaskParentMap, cfg, liveRefundedOrderIds, excludedCarriers, blockedCarriers }) : undefined;
+      const outboundTargetIds: DoudianOutboundOrderId[] = [...new Set(targetOrderIds.map((oid) => toOutboundDoudianOrderId(oid, taskParentMap[oid])))];
+      const reshipInput = !task.cancelOnly ? buildAutoReshipBaseInput({ task, targetOrderIds: outboundTargetIds, taskParentMap, hasTaskParentMap, cfg, liveRefundedOrderIds, excludedCarriers, blockedCarriers }) : undefined;
       if (reshipInput) {
         const pre = await runAutoReshipPrequote({ transport: this.opts.transport, input: reshipInput, locators: this.getLocators().writers.onlinePost, lockToken, shouldAbort, preferDirectRpc: cfg.onlinePostDirectRpc });
         const preGate = decideAutoReshipPreCancelGate({ targetOrderIds, oldTrackingNo, unrecognizedAftersaleStatusCount: 0, usedFallbackAftersaleScan: false, matchedActiveRefundCount: 0, cancelOnly: false, prequoteVerdict: pre.verdict, prequoteReason: pre.reason });
@@ -1938,7 +1939,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       const execOutcome = toDispatchExecutionOutcome(exec);
       const isAmbiguousExec = Boolean(exec.ambiguous) || execOutcome.status === "unknown";
       const matchedWaybill = (exec.capturedWaybills ?? []).find(
-        (w) => targetOrderIds.includes(w.externalOrderId.trim()) && w.trackingNo.trim() && w.trackingNo.trim() !== oldTrackingNo,
+        (w) => (targetOrderIds.includes(w.externalOrderId.trim()) || outboundTargetIds.includes(w.externalOrderId.trim() as DoudianOutboundOrderId)) && w.trackingNo.trim() && w.trackingNo.trim() !== oldTrackingNo,
       );
       let newTrackingNo = matchedWaybill?.trackingNo.trim()
         || exec.capturedTrackingNos.map((t) => t.trim()).find((t) => Boolean(t) && t !== oldTrackingNo);
@@ -2062,12 +2063,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return this.withBrowserLock("dry_run_online_post", params.lockToken, async (lockToken) => {
     const cfg = this.getDispatchConfig();
     const excluded = [...new Set((params.group.packages ?? []).flatMap((p) => p.excludedCarriers ?? []))];
-    const groupParentMap = buildParentOrderIdByTarget(params.group);
-    const singleParentMap = groupParentMap[params.orderId] ? { [params.orderId]: groupParentMap[params.orderId]! } : undefined;
+    const groupParentMap = buildParentOrderIdByTarget(params.group); const outboundOrderId = toOutboundDoudianOrderId(params.orderId, groupParentMap[params.orderId]); const mappedParent = groupParentMap[params.orderId];
+    const singleParentMap = mappedParent && mappedParent !== outboundOrderId ? { [outboundOrderId]: mappedParent } : undefined;
     const exec = await this.opts.transport.executeOnlinePostGroup({
       input: {
         weaverId: params.group.weaverId, weaverNo: params.group.weaverNo, doudianAddressAlias: params.group.doudianAddressAlias,
-        targetOrderIds: [params.orderId],
+        targetOrderIds: [outboundOrderId],
         ...(singleParentMap ? { parentOrderIdByTarget: singleParentMap } : {}),
         primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
         blockedCarriers: params.group.blockedCarriers, ...(excluded.length > 0 ? { excludedCarriers: excluded } : {}),
@@ -2077,9 +2078,8 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       locators: this.getLocators().writers.onlinePost,
       lockToken,
     });
-
     const { gate1, doubleSnapshotFailReason } = evaluateDispatchSnapshots({
-      targetOrderIds: [params.orderId], group: params.group, primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
+      targetOrderIds: [outboundOrderId], group: params.group, primaryCarrier: cfg.primaryCarrier, fallbackCarrier: cfg.fallbackCarrier,
       maxFreightFen: cfg.maxFreightFen, liveRefundedOrderIds: params.liveRefundedOrderIds, excludedCarriers: excluded,
       ...(singleParentMap ? { parentOrderIdByTarget: singleParentMap } : {}),
       firstSnapshot: exec.firstSnapshot, secondSnapshot: exec.secondSnapshot, checkSecondEvenIfFirstFailed: true,

@@ -356,7 +356,7 @@ async function runPhaseBL2WorkstationChaos(): Promise<Record<string, unknown>> {
     async executeStockDrawerUpdate({ skuCode, productId, targetStock }) { return { ok: true, skuCode, productId, previousStock: skuCode === "SKU-LEG-02" && opts.legacyOversellStock !== undefined ? opts.legacyOversellStock : 0, readbackStock: targetStock }; },
     async executeOnlinePostGroup({ input }) {
       const snap = {
-        selectedOrderIds: input.targetOrderIds,
+        selectedOrderIds: [...input.targetOrderIds],
         matchedAddressOptions: opts.duplicateAddress ? [`D1-${input.weaverNo}-甲`, `D1-${input.weaverNo}-重复`] : [`D1-${input.weaverNo}-压测织女`],
         duplicateAddressDetected: Boolean(opts.duplicateAddress), verifiedUniqueAddressCount: opts.duplicateAddress ? 2 : 1,
         selectedAddressText: `D1-${input.weaverNo}-压测织女`, selectedCarrierText: "韵达快递",

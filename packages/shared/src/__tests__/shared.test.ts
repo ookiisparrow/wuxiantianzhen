@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPatternModuleId, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
+import { ALL_COLLECTION_NAMES, COLLECTIONS, ORDER_PACKAGE_STATUS_SPEC, RECRUIT_FUNNEL_SPEC, YARN_CLAIM_STATUS_SPEC, ZERO_FEN, addAwakeHoursCst, asFen, asPatternModuleId, assertOutboundDoudianOrderId, assertOutboundDoudianOrderIds, calculateBomMaterialCost, canTransition, classifyAftersaleStatusText, classifyDoudianPreDispatchAction, composeModularPatternAndBom, computeDesiredDoudianFlagColor, computeDoudianPickupSchedule, computeSafeLiveStockPlan, computeWeaverFreeMin, detectAlertWebhookProvider, evaluateFourDispatchGates, extractAllSkuCodesFromOrderRowText, formatAlertWebhookRequest, formatCstWeekKey, formatCstYmd, formatTrackingLast4, formatYuan, isCorruptedExcelOrderId, isTrustedCloudbaseHostname, isTrustedWorkstationOrigin, isUrgentBreakRegionProtect, maskAlertWebhookUrl, parseDouyinCsvText, validateDoubleSnapshotEqual } from "../index.ts";
 
 test("COLLECTIONS contains all 26 core + 4 system = 30 unique collections", () => {
   assert.deepEqual([ALL_COLLECTION_NAMES.length, new Set(ALL_COLLECTION_NAMES).size, COLLECTIONS.WEAVER_ACCOUNTS, COLLECTIONS.STYLE_ENROLLMENTS, COLLECTIONS.PATTERN_MODULES], [30, 30, "weaverAccounts", "styleEnrollments", "patternModules"]);
@@ -248,4 +248,15 @@ test("alertWebhook detects providers, formats payloads, redacts PII/JWT, masks s
   for (const badUrl of ["", "http://evil.example.com/hook", "http://10.0.0.5:8080/hook", "javascript:alert(1)", "ftp://example.com/hook"]) {
     assert.throws(() => formatAlertWebhookRequest(badUrl, { kind: "test", severity: "info", title: "t", message: "m" }));
   }
+});
+
+test("assertOutboundDoudianOrderId and assertOutboundDoudianOrderIds accept valid outbound IDs and reject empty or synthetic IDs", () => {
+  assert.equal(assertOutboundDoudianOrderId(" 6951234567890 "), "6951234567890");
+  assert.deepEqual(assertOutboundDoudianOrderIds([]), []);
+  assert.deepEqual(assertOutboundDoudianOrderIds(["6951234567890", " 6951234567899 "]), ["6951234567890", "6951234567899"]);
+  for (const badId of ["", "   ", "6951234567890_1", " 6951234567890_2 "]) {
+    assert.throws(() => assertOutboundDoudianOrderId(badId), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
+  }
+  assert.throws(() => assertOutboundDoudianOrderIds(["6951234567890", "6951234567890_2"]), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
+  assert.throws(() => assertOutboundDoudianOrderIds([""]), /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/);
 });

@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
-import { COLLECTIONS, DEFAULT_STAGING_API_URL, asShipmentId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
+import { COLLECTIONS, DEFAULT_STAGING_API_URL, asShipmentId, toOutboundDoudianOrderId, type DoudianListingDraftSpec, type OrderPackageDoc, type ShipmentDoc } from "@wxtz/shared";
 import { startDoudianDigitalTwin } from "../../../../scripts/sim/doudianDigitalTwin.ts";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
@@ -70,7 +70,7 @@ test("[A-F1] crash recovery treats non-ok getPackageList biz code as incomplete,
           parcels: { code: 0, data: { list: [] } },
         }),
         async executeOnlinePostGroup({ input }) {
-          submitCalls.push(input.targetOrderIds);
+          submitCalls.push([...input.targetOrderIds]);
           return makeSubmitRes(input.targetOrderIds, input.weaverNo, ["YD111", "YD222"]);
         },
       }),
@@ -214,7 +214,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
           doudianAddressAlias: "D1-ZJ26101-林姨",
-          targetOrderIds: ["6948111111111111111"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948111111111111111")],
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
           maxFreightFen: 600,
@@ -321,7 +321,7 @@ test("[A-F4] resolveEffectiveWriteStage fails closed to local when cloudEndpoint
     await assert.rejects(
       () =>
         withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
-          externalOrderId: "6948123456789012345",
+          externalOrderId: toOutboundDoudianOrderId("6948123456789012345"),
           weaverNo: "ZJ26108",
           locators: loadEffectiveLocators().writers.onlinePost,
           lockToken,
@@ -716,7 +716,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
           weaverId: "usr_w1",
           weaverNo: "ZJ26101",
           doudianAddressAlias: "D1-ZJ26101-林",
-          targetOrderIds: ["6948111111111111111"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948111111111111111")],
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
           maxFreightFen: 600,
@@ -930,7 +930,7 @@ let s = ""; process.stdin.on("data", (c) => (s += c)); process.stdin.on("end", (
       weaverId: "usr_w1",
       weaverNo: "ZJ26108",
       doudianAddressAlias: "D1-ZJ26108-林姨",
-      targetOrderIds: ["6948123456789012345"],
+      targetOrderIds: [toOutboundDoudianOrderId("6948123456789012345")],
       primaryCarrier: "韵达快递",
       fallbackCarrier: "中通快递",
       maxFreightFen: 600,
@@ -1243,7 +1243,7 @@ fs.writeFileSync(stateFile, JSON.stringify({
       await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "w1", weaverNo: "WV-HN-001", doudianAddressAlias: "WV-HN-001",
-          targetOrderIds: ["6948100000000001001"],
+          targetOrderIds: [toOutboundDoudianOrderId("6948100000000001001")],
           primaryCarrier: "韵达快递", fallbackCarrier: "中通快递", maxFreightFen: 600,
           knownRefundedOrderIds: [], mode: "full_auto", preferDirectRpc: false,
         },

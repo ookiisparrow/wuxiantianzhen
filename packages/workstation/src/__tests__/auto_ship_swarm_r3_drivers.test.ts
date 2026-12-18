@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_STAGING_API_URL, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import { DEFAULT_STAGING_API_URL, toOutboundDoudianOrderId, type DoudianDispatchGroupItem, type DoudianOutboundOrderId } from "@wxtz/shared";
 import { persistLocatorOverride } from "../ariaHealer.ts";
 import { scanAndIngestCsvHotFolder } from "../csvHotFolder.ts";
 import {
@@ -645,7 +645,7 @@ test("[M4-02][M5-05] cancelScheduledPickup threads weaverNo and executeAutoReshi
         const goodSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "中通快递");
         return { ok: true, firstSnapshot: goodSnap, secondSnapshot: goodSnap, submitted: false, resetDone: true, capturedTrackingNos: [] };
       }
-      if (input.targetOrderIds.includes("6957000000000000004")) {
+      if ((input.targetOrderIds as readonly string[]).includes("6957000000000000004")) {
         const badSnap = makeGoodSnap(input.targetOrderIds, input.weaverNo, "京东物流", { blockingAlerts: ["运费超上限"] });
         return { ok: false, firstSnapshot: badSnap, secondSnapshot: badSnap, submitted: false, capturedTrackingNos: [], error: "运费超上限" };
       }
@@ -703,8 +703,19 @@ test("[M4-02][M5-05] cancelOnlinePostPickup generated script strips synthetic _\
       doudianOrigin: "http://127.0.0.1:3905",
       persistentSession: false,
     });
+    await assert.rejects(
+      () =>
+        withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
+          externalOrderId: "6958000000000000001_2" as unknown as DoudianOutboundOrderId,
+          trackingNo: "YD123456789012",
+          weaverNo: "ZJ26108",
+          locators: { pageUrl: "http://127.0.0.1:3905/ffa/morder/logistics/online-post" } as never,
+          lockToken,
+        })),
+      /INVALID_DOUDIAN_OUTBOUND_ORDER_ID/,
+    );
     await withTestBrowserLock((lockToken) => transport.cancelOnlinePostPickup!({
-      externalOrderId: "6958000000000000001_2",
+      externalOrderId: toOutboundDoudianOrderId("6958000000000000001_2"),
       trackingNo: "YD123456789012",
       weaverNo: "ZJ26108",
       locators: { pageUrl: "http://127.0.0.1:3905/ffa/morder/logistics/online-post" } as never,

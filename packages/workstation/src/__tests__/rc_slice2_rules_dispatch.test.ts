@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { toOutboundDoudianOrderId } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { loadDispatchCheckpoints, removeDispatchCheckpoint, upsertDispatchCheckpoint } from "../stateStore.ts";
 import { SHARED_DOUDIAN_RULES_JS } from "../ego/sharedRulesSnippet.ts";
@@ -265,7 +266,7 @@ process.exit(0);
         weaverId: "usr_w1",
         weaverNo: "ZJ26108",
         doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948000000000004001"],
+        targetOrderIds: [toOutboundDoudianOrderId("6948000000000004001")],
         primaryCarrier: DEFAULT_PRIMARY_CARRIER,
         fallbackCarrier: DEFAULT_FALLBACK_CARRIER,
         maxFreightFen: DEFAULT_MAX_FREIGHT_FEN,
@@ -297,7 +298,7 @@ process.exit(0);
             weaverId: "usr_w1",
             weaverNo: "ZJ26108",
             doudianAddressAlias: "D1-ZJ26108-林姨",
-            targetOrderIds: ["6948000000000004001"],
+            targetOrderIds: [toOutboundDoudianOrderId("6948000000000004001")],
             primaryCarrier: DEFAULT_PRIMARY_CARRIER,
             fallbackCarrier: DEFAULT_FALLBACK_CARRIER,
             maxFreightFen: DEFAULT_MAX_FREIGHT_FEN,
@@ -324,7 +325,7 @@ process.exit(0);
         weaverId: "usr_w1",
         weaverNo: "ZJ26108",
         doudianAddressAlias: "D1-ZJ26108-林姨",
-        targetOrderIds: ["6948000000000004001"],
+        targetOrderIds: [toOutboundDoudianOrderId("6948000000000004001")],
         primaryCarrier: DEFAULT_PRIMARY_CARRIER,
         fallbackCarrier: DEFAULT_FALLBACK_CARRIER,
         maxFreightFen: DEFAULT_MAX_FREIGHT_FEN,

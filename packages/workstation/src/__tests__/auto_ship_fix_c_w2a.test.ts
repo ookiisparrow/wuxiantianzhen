@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { formatOutboundDoudianOrderIds, toOutboundDoudianOrderId } from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { assertValidAftersaleCapture, assertValidOrderCapture, DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import {
@@ -215,7 +216,7 @@ test("[S1-7 / S3-7] runDirectPagination and queryAftersalesByOrderIds fail-close
       }, async (origin) => {
         const egoBin = makeVmEgoBin(dir, origin, "/ffa/maftersale/aftersale/list");
         const transport = createEgoCliTransport({ egoBinPath: egoBin, doudianOrigin: origin, persistentSession: false });
-        const cap = await transport.queryAftersalesByOrderIds!(orderIds);
+        const cap = await transport.queryAftersalesByOrderIds!(formatOutboundDoudianOrderIds(orderIds));
         assert.equal(cap.truncated, true);
         assert.equal(cap.stopReason, "empty_page");
         assert.equal(cap.totalReported, 180);
@@ -407,7 +408,7 @@ test("[S3-1] parseOnlinePostOrders blocks whole parent submission when active si
       const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: [child1], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
+          targetOrderIds: [toOutboundDoudianOrderId(child1)], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
           maxFreightFen: 600, knownRefundedOrderIds: [], mode: "full_auto",
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
@@ -735,7 +736,7 @@ test("[S3-6 / S6-11] dispatchWriter passes parentOrderIdByTarget and verifyOnlin
       weaverId: "usr_w1",
       weaverNo: "ZJ26108",
       doudianAddressAlias: "D1-ZJ26108-林姨",
-      targetOrderIds: [childId],
+      targetOrderIds: [toOutboundDoudianOrderId(childId)],
       parentOrderIdByTarget: { [childId]: parentId },
       primaryCarrier: "韵达快递",
       fallbackCarrier: "中通快递",
@@ -832,7 +833,7 @@ test("[S3-9] Track A RPC Phase 1 fails closed when getPackageConfig / sendcheck 
       const res = await withTestBrowserLock((lockToken) => transport.executeOnlinePostGroup({
         input: {
           weaverId: "usr_w1", weaverNo: "ZJ26108", doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: [orderId], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
+          targetOrderIds: [toOutboundDoudianOrderId(orderId)], primaryCarrier: "韵达快递", fallbackCarrier: "中通快递",
           maxFreightFen: 600, knownRefundedOrderIds: [], mode: "confirm_once",
         },
         locators: { pageUrl: `${origin}/ffa/morder/logistics/online-post` } as never,
@@ -1059,7 +1060,7 @@ test("[S3-6 / S6-4 / S6-9] Track B DOM queryLiveBackend uses knownRefundSet, pre
           weaverId: "usr_w1",
           weaverNo: "ZJ26108",
           doudianAddressAlias: "D1-ZJ26108-林姨",
-          targetOrderIds: [childId],
+          targetOrderIds: [toOutboundDoudianOrderId(childId)],
           parentOrderIdByTarget: { [childId]: parentId },
           primaryCarrier: "韵达快递",
           fallbackCarrier: "中通快递",
