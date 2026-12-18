@@ -7,7 +7,8 @@ description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`9fa8199`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与新提交真实代码逐行一致并跑通全量 TLC 检验后，才同步推进本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COMMIT`）。
+- **SYNC_COMMIT**：`9fa8199`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`7abe1a469328e380f5191019c6ad357a967186c6a11f97124cfb30012788e3f3`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
 
@@ -60,7 +61,7 @@ npm run formal:dispatch-reship
 
 1. **区分真假缺陷**：先用 `/statechart` 读最短反例路径，按 `DispatchReship.tla` 动作注释核对真实代码前置条件、事务/CAS 锁粒度与写库字段——真实代码已拦截的属于**建模误差**（修正模型前置条件，切勿弱化不变式）；真实代码也能走通的属于**真实缺陷**（保留发现并报告，修前不删动作凑绿）。
 2. **代码有意变更后的同步步骤**：
-   1. 跑 `npm run formal:dispatch-reship` 看 Drift Check 变更文件；
+   1. 跑 `npm run formal:dispatch-reship -- --allow-drift` 看 Drift Check 变更文件并确认 TLC 全绿及输出的 `covered files SHA-256`；
    2. 同步更新 `formal/dispatch-reship/DispatchReship.tla`（如新增保护上述性质的守卫，补齐 `mutants/*.cfg` 并在 runner 的 `MUTANT_EXPECTATIONS` 注册）；
-   3. 重跑 `npm run formal:dispatch-reship` 确认主配置与全部突变体符合预期，并用 `/statechart` 复核；
-   4. 同步推进本文件与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COMMIT`。
+   3. 重跑 `npm run formal:dispatch-reship -- --allow-drift` 确认主配置与全部突变体符合预期，并用 `/statechart` 复核；
+   4. 同步更新本文件与 `scripts/formal/check-dispatch-reship.mjs` 中的 `SYNC_COVERED_SHA256`（必要时一并推进 `SYNC_COMMIT`），再跑 `npm run formal:dispatch-reship` 与 `npm run verify`。

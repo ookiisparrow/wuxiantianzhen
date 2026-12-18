@@ -53,8 +53,8 @@ export function classifyExportVerifyGate(body: unknown): ExportVerifyGateClassif
 
 export const EXPORT_PAGE_URLS: Readonly<Record<DoudianExportReportKind, string>> = Object.freeze({
   orders: "https://fxg.jinritemai.com/ffa/morder/order/export",
-  aftersales: "https://fxg.jinritemai.com/ffa/maftersale/aftersale/list",
-  parcels: "https://fxg.jinritemai.com/ffa/morder/logistics/parcelcenter",
+  aftersales: "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list",
+  parcels: "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
   shipping_bills: "https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping",
 });
 

@@ -109,7 +109,7 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
     if (body.ok === false || (typeof body.error === "string" && body.error.trim())) {
       return { healed: false, reason: `自愈接口返回错误：${String(body.error || "ok=false").slice(0, 120)}` };
     }
-    for (const rc of [body.code, body.errno, body.err_no, body.status_code]) {
+    for (const rc of [body.code, body.errno, body.err_no, body.status_code, body.sub_code]) {
       if (rc !== undefined && rc !== null && String(rc).trim() !== "" && String(rc).trim() !== "0") {
         return { healed: false, reason: `自愈接口返回业务异常码 ${String(rc)}` };
       }

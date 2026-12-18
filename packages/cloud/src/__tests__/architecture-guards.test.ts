@@ -753,8 +753,10 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   const formalUrl = pathToFileURL(path.join(ROOT, "scripts/formal/check-dispatch-reship.mjs")).href;
   const {
     SYNC_COMMIT,
+    SYNC_COVERED_SHA256,
     MUTANT_EXPECTATIONS,
     collectEffectiveCoveredFiles,
+    computeCoveredFilesHash,
     checkModelConstantParity,
     checkSkillSyncParity,
     readInvariantsFromCfg,
@@ -763,16 +765,21 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     evaluateFormalDrift,
   } = (await import(formalUrl)) as {
     SYNC_COMMIT: string;
+    SYNC_COVERED_SHA256: string;
     MUTANT_EXPECTATIONS: Record<string, string[]>;
     collectEffectiveCoveredFiles: (rootDir?: string, rootFiles?: readonly string[]) => string[];
+    computeCoveredFilesHash: (rootDir?: string, effectiveCoveredFiles?: readonly string[]) => string;
     checkModelConstantParity: (rootDir?: string) => string[];
-    checkSkillSyncParity: (rootDir?: string, syncCommit?: string, opts?: { skipGit?: boolean }) => string[];
+    checkSkillSyncParity: (rootDir?: string, syncCommit?: string, opts?: { skipGit?: boolean; syncCoveredSha256?: string }) => string[];
     readInvariantsFromCfg: (cfgPath: string) => string[];
     validateMainInvariants: (invs: string[]) => string[];
     validateMutantConfigs: (mutantsDir: string, targetMutant?: string | null) => { ok: boolean; files: string[]; errors: string[] };
-    evaluateFormalDrift: (opts?: { rootDir?: string; syncCommit?: string; skipGit?: boolean }) => {
+    evaluateFormalDrift: (opts?: { rootDir?: string; syncCommit?: string; syncCoveredSha256?: string; skipGit?: boolean }) => {
       ok: boolean;
       hasDrift: boolean;
+      actualCoveredSha256: string;
+      coveredHashMatched: boolean;
+      coveredHashMismatch: string | null;
       effectiveCoveredFiles: string[];
       constantMismatches: string[];
       skillMismatches: string[];
@@ -865,6 +872,19 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     const badAncestor = evaluateFormalDrift({ rootDir: ROOT, syncCommit: "0000000000000000000000000000000000000000" });
     assert.equal(badAncestor.ok, false);
     assert.ok(badAncestor.gitError);
+
+    // Tampered SYNC_COVERED_SHA256 must fail closed even on clean git state
+    const badHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "0".repeat(64) });
+    assert.equal(badHash.ok, false);
+    assert.equal(badHash.coveredHashMatched, false);
+    assert.ok(badHash.coveredHashMismatch);
+
+    // 1-byte mutation of a covered file must change computeCoveredFilesHash
+    const hashBefore = computeCoveredFilesHash(tmpRoot, covered);
+    fs.appendFileSync(path.join(tmpRoot, "packages/workstation/src/ego/newSidecar.ts"), " ", "utf8");
+    const hashAfter = computeCoveredFilesHash(tmpRoot, covered);
+    assert.notEqual(hashAfter, hashBefore);
+    assert.equal(SYNC_COVERED_SHA256.length, 64);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

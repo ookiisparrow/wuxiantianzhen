@@ -1434,13 +1434,13 @@ export class WorkstationAutopilotEngine {
     const highRiskMakingRefunds: string[] = [];
     const highRiskMakingRefundCards: Record<string, OrderFulfillmentCard> = {};
     if (this.cloud && scan.committedRefundExternalIds.length > 0) {
-      const cardMap = await batchLookupFulfillmentCards(this.cloud, scan.committedRefundExternalIds, () => this.isAborting());
+      const parentByExt = scan.committedRefundParentByExternalId ?? {};
+      const lookupIds = [...new Set(scan.committedRefundExternalIds.flatMap((oid) => (parentByExt[oid] ? [oid, parentByExt[oid]!] : [oid])))];
+      const cardMap = await batchLookupFulfillmentCards(this.cloud, lookupIds, () => this.isAborting());
       for (const oid of scan.committedRefundExternalIds) {
-        const card = cardMap.get(oid);
-        if (isActiveHighRiskMakingCard(card)) {
-          highRiskMakingRefunds.push(oid);
-          highRiskMakingRefundCards[oid] = card!;
-        }
+        const directCard = cardMap.get(oid);
+        const card = directCard?.found ? directCard : (parentByExt[oid] ? cardMap.get(parentByExt[oid]!) : undefined);
+        if (isActiveHighRiskMakingCard(card)) { highRiskMakingRefunds.push(oid); highRiskMakingRefundCards[oid] = card!; }
       }
     }
     if (highRiskMakingRefunds.length > 0) {
@@ -2465,6 +2465,7 @@ export class WorkstationAutopilotEngine {
         let totalCommittedOrders = scan.committedOrders, totalCommittedRefunds = scan.committedRefunds;
         let anyCsvCommitted = scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0;
         const mergedRefundExternalIds = new Set<string>(scan.committedRefundExternalIds);
+        const mergedRefundParents: Record<string, string> = { ...(scan.committedRefundParentByExternalId ?? {}) };
         const mergedCancelPickupIds = new Set<string>(scan.cancelPickupPendingPackageIds);
         if (!(scan.ingestedFiles.some((f) => f.kind === "orders") && scan.ingestedFiles.some((f) => f.kind === "refunds")) && !this.riskPaused) {
           const validOrdResume = this.getValidPendingExportTaskId("orders");
@@ -2482,18 +2483,19 @@ export class WorkstationAutopilotEngine {
             totalCommittedOrders += scan.committedOrders; totalCommittedRefunds += scan.committedRefunds;
             if (scan.ingestedFiles.some((f) => f.kind === "orders" || f.kind === "refunds") || scan.committedOrders > 0 || scan.committedRefunds > 0) anyCsvCommitted = true;
             for (const id of scan.committedRefundExternalIds) mergedRefundExternalIds.add(id);
+            if (scan.committedRefundParentByExternalId) Object.assign(mergedRefundParents, scan.committedRefundParentByExternalId);
             for (const id of scan.cancelPickupPendingPackageIds) mergedCancelPickupIds.add(id);
             const qAlert2 = scan.quarantinedFiles?.length ? buildQuarantinedCsvAlertSpec(scan.quarantinedFiles) : null;
             if (qAlert2) { this.pushException({ kind: "system_error", severity: "critical", title: qAlert2.cardTitle, detail: qAlert2.detail }); this.notifyHumanAlert(qAlert2.alertType, qAlert2.alertTitle, qAlert2.detail, "critical", qAlert2.dedupeKey); }
             if (scan.errors.length > 0) {
-              if (mergedRefundExternalIds.size > 0) await this.handleCsvHotFolderPostIngest(token, { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], cancelPickupPendingPackageIds: [...mergedCancelPickupIds] }, { skipAutoCancel: true });
+              if (mergedRefundExternalIds.size > 0) await this.handleCsvHotFolderPostIngest(token, { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds] }, { skipAutoCancel: true });
               const errText = `导出后热文件夹扫描入库失败：${scan.errors.slice(0, 3).join("；")}`;
               this.notifyHumanAlert("csv_ingest_failed", "无限天真 · 表格导单入库失败", errText, "critical", "post_export_scan");
               throw new Error(errText);
             }
           }
         }
-        const combinedScan: CsvHotFolderScanResult = { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], cancelPickupPendingPackageIds: [...mergedCancelPickupIds] };
+        const combinedScan: CsvHotFolderScanResult = { ...scan, committedOrders: totalCommittedOrders, committedRefunds: totalCommittedRefunds, committedRefundExternalIds: [...mergedRefundExternalIds], ...(Object.keys(mergedRefundParents).length > 0 ? { committedRefundParentByExternalId: mergedRefundParents } : {}), cancelPickupPendingPackageIds: [...mergedCancelPickupIds] };
         const { highRiskMakingRefunds, highRiskMakingRefundCards } = await this.handleCsvHotFolderPostIngest(token, combinedScan, { skipAutoCancel: true });
         csvPostIngestHandled = true;
         res = {

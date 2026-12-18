@@ -63,7 +63,7 @@ const SERIALIZED_CLOUD_FORBIDDEN_RE = /^\s*\[FORBIDDEN\]/i;
 const AUTH_EXPIRED_FAULT_RE =
   /UNAUTHORIZED|AUTH_EXPIRED|TOKEN_EXPIRED|access_token\s*(?:expired|invalid)|\bHTTP[_ ]?401\b|auth_login_page|auth_redirected|auth_html_response|login_code_1|biz_code_(?:401|10005|10008|80200|80302|6\d{4}0901)|Doudian\s+OpenAPI[^\n]*\[(?:err_?no=)?(?:10005|10008|30001|80200|80302)\]|未登录|登录(?:状态)?已?(?:过期|失效)|令牌已过期|凭证已?吊销|凭证(?:签名)?无效|凭证失效|缺少.*登录凭证|重新(?:扫码)?登录|跳转登录/i;
 const RISK_CHALLENGE_FAULT_RE =
-  /CAPTCHA(?:_REQUIRED)?|滑块|安全验证|人机验证|短信验证|安全风险.*验证|请完成验证|完成(?:安全|滑块|人机|图形|短信)验证|bdturing|verify_center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|RISK_PAUSED/i;
+  /CAPTCHA(?:_REQUIRED)?|滑块|安全验证|人机验证|短信验证|安全风险.*验证|请完成验证|完成(?:安全|滑块|人机|图形|短信)验证|bdturing|verify_?center|vc_is_render|verify_data|need_verify|verify_type_|captcha_html_response|\bdecision_(?:VERIFY|BLOCK|CAPTCHA|CHALLENGE|DENY|FORBID|SLIDE|SMS)\b|\bbiz_code_400012\b|RISK_PAUSED/i;
 const CLOUD_HTTP_PREFIX_RE = /^\s*Cloud\s+HTTP\s+\d+/i;
 const RATE_LIMIT_FAULT_RE =
   /频控|限流|\bbiz_code_40001[23]\b|\b(?:err_?no|code)\s*[:=]\s*40001[23]\b|\bHTTP[_ ]?429\b|\bHTTP[_ ]?403\b/i;

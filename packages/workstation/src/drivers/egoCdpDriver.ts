@@ -1577,7 +1577,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
       activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => {
         const ext = r.externalOrderId?.trim();
         const parent = r.parentExternalOrderId?.trim();
-        const isParentLevel = !parent || ext === parent;
+        const isParentLevel = !parent || !ext || ext === parent || ext.startsWith(`${parent}_`);
         return [ext, ...(isParentLevel ? [parent] : [])].filter((s): s is string => Boolean(s));
       }))],
     };
@@ -1781,22 +1781,20 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         const ext = r.externalOrderId?.trim();
         const parent = r.parentExternalOrderId?.trim();
         if (ext) liveRefundedOrderIds.push(ext);
-        if (parent && (!ext || ext === parent)) liveRefundedOrderIds.push(parent);
+        if (parent && (!ext || ext === parent || ext.startsWith(`${parent}_`))) liveRefundedOrderIds.push(parent);
       }
-      const refundSet = new Set(liveRefundedOrderIds);
-      const hasTargetRefund = targetOrderIds.some((oid) =>
-        refundSet.has(oid) || refundSet.has(stripSyntheticChildSuffix(oid)) || Boolean(taskParentMap[oid] && refundSet.has(taskParentMap[oid]!)),
-      );
-      if (hasTargetRefund) {
-        const matchedRows = activeRefundRows.filter((r) => {
-          const ext = r.externalOrderId?.trim() ?? "";
-          const parent = r.parentExternalOrderId?.trim() ?? "";
-          return targetOrderIds.some((oid) => {
-            const stripped = stripSyntheticChildSuffix(oid);
-            const mappedParent = taskParentMap[oid];
-            return ext === oid || ext === stripped || (Boolean(mappedParent) && (ext === mappedParent || parent === mappedParent));
-          });
+      const matchedRows = activeRefundRows.filter((r) => {
+        const ext = r.externalOrderId?.trim() ?? "";
+        const parent = r.parentExternalOrderId?.trim() ?? "";
+        const isParentLevel = !ext || ext === parent || (Boolean(parent) && ext.startsWith(`${parent}_`));
+        return targetOrderIds.some((oid) => {
+          const stripped = stripSyntheticChildSuffix(oid);
+          const mappedParent = taskParentMap[oid];
+          return ext === oid || ext === stripped || (Boolean(parent) && (parent === oid || parent === stripped))
+            || (Boolean(mappedParent) && (ext === mappedParent || (parent === mappedParent && (isParentLevel || stripped !== oid))));
         });
+      });
+      if (matchedRows.length > 0) {
         if (matchedRows.length > 0) {
           await commitDouyinBatchToCloud({
             cloud: this.opts.cloud,
@@ -1998,9 +1996,10 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
           if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
           try {
             const pcCap = await this.captureEndpoint("parcelCenter", "换发重约运单回补", {
-              paginate: true, maxPages: 3, noAutoRecover: true, skipHealthCheck: true,
+              paginate: true, maxPages: 3, noAutoRecover: true,
             });
-            const pcMerged = mergeDoudianParcelResponses(pcCap.responses);
+            const pcValid = assertMatchedJson(pcCap, "/shopuser/power/getPackageList", "换发重约运单回补", "包裹", "跳过无效响应并重试");
+            const pcMerged = mergeDoudianParcelResponses(pcValid);
             const recovered = pcMerged.logisticsRows.find((r) => {
               const tn = String(r.trackingNo ?? "").trim();
               const oidHit = candidateTokens.has(r.externalOrderId.trim()) || Boolean(r.parentExternalOrderId && candidateTokens.has(r.parentExternalOrderId.trim()));

@@ -28,8 +28,9 @@ const JDK_DIR = path.join(TOOLS_DIR, "jdk");
 const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
-// Keep SYNC_COMMIT and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
+// Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "9fa8199";
+export const SYNC_COVERED_SHA256 = "7abe1a469328e380f5191019c6ad357a967186c6a11f97124cfb30012788e3f3";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",
@@ -349,41 +350,69 @@ export function checkModelConstantParity(rootDir = ROOT) {
   return mismatches;
 }
 
+export function computeCoveredFilesHash(rootDir = ROOT, effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir)) {
+  const hash = crypto.createHash("sha256");
+  for (const rel of [...effectiveCoveredFiles].sort()) {
+    const abs = path.join(rootDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      hash.update(`${rel}\0MISSING\n`);
+      continue;
+    }
+    hash.update(`${rel}\0${sha256File(abs)}\n`);
+  }
+  return hash.digest("hex");
+}
+
 export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, opts = {}) {
   const skillPath = path.join(rootDir, ".agents/skills/verify-dispatch-reship-formal/SKILL.md");
   if (!fs.existsSync(skillPath)) return [`Missing ${path.relative(rootDir, skillPath)}`];
   const src = fs.readFileSync(skillPath, "utf8");
+  const errors = [];
   const m = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COMMIT\*\*[:：]\s*`([0-9a-f]{7,40})`/m);
-  if (!m) return ["Could not parse anchored `- **SYNC_COMMIT**：`<hash>`` from .agents/skills/verify-dispatch-reship-formal/SKILL.md"];
-  const skillHash = m[1];
-  if (opts.skipGit) {
-    if (skillHash !== syncCommit) {
-      return [`SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" vs SKILL.md="${skillHash}" — keep both synchronized`];
+  if (!m) {
+    errors.push("Could not parse anchored `- **SYNC_COMMIT**：`<hash>`` from .agents/skills/verify-dispatch-reship-formal/SKILL.md");
+  } else {
+    const skillHash = m[1];
+    if (opts.skipGit) {
+      if (skillHash !== syncCommit) {
+        errors.push(`SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" vs SKILL.md="${skillHash}" — keep both synchronized`);
+      }
+    } else {
+      try {
+        const resolvedScript = execFileSync("git", ["rev-parse", "--verify", `${syncCommit}^{commit}`], {
+          cwd: rootDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        const resolvedSkill = execFileSync("git", ["rev-parse", "--verify", `${skillHash}^{commit}`], {
+          cwd: rootDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        if (resolvedScript !== resolvedSkill) {
+          errors.push(
+            `SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" (${resolvedScript.slice(0, 12)}) vs SKILL.md="${skillHash}" (${resolvedSkill.slice(0, 12)}) — keep both synchronized`,
+          );
+        }
+      } catch (err) {
+        errors.push(
+          `SYNC_COMMIT git resolution failed (script="${syncCommit}", SKILL.md="${skillHash}"): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
-    return [];
   }
-  try {
-    const resolvedScript = execFileSync("git", ["rev-parse", "--verify", `${syncCommit}^{commit}`], {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    const resolvedSkill = execFileSync("git", ["rev-parse", "--verify", `${skillHash}^{commit}`], {
-      cwd: rootDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    if (resolvedScript !== resolvedSkill) {
-      return [
-        `SYNC_COMMIT mismatch: check-dispatch-reship.mjs="${syncCommit}" (${resolvedScript.slice(0, 12)}) vs SKILL.md="${skillHash}" (${resolvedSkill.slice(0, 12)}) — keep both synchronized`,
-      ];
+  const syncCoveredSha256 = opts.syncCoveredSha256;
+  if (typeof syncCoveredSha256 === "string" && syncCoveredSha256.length > 0) {
+    const hm = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`([0-9a-f]{64})`/m);
+    if (!hm) {
+      errors.push("Could not parse anchored `- **SYNC_COVERED_SHA256**：`<sha256>`` from .agents/skills/verify-dispatch-reship-formal/SKILL.md");
+    } else if (hm[1] !== syncCoveredSha256) {
+      errors.push(
+        `SYNC_COVERED_SHA256 mismatch: check-dispatch-reship.mjs="${syncCoveredSha256.slice(0, 12)}" vs SKILL.md="${hm[1].slice(0, 12)}" — keep both synchronized`,
+      );
     }
-    return [];
-  } catch (err) {
-    return [
-      `SYNC_COMMIT git resolution failed (script="${syncCommit}", SKILL.md="${skillHash}"): ${err instanceof Error ? err.message : String(err)}`,
-    ];
   }
+  return errors;
 }
 
 export function readInvariantsFromCfg(cfgPath) {
@@ -472,9 +501,15 @@ export function validateMutantConfigs(mutantsDir, targetMutant = null) {
 export function evaluateFormalDrift(opts = {}) {
   const rootDir = opts.rootDir ?? ROOT;
   const syncCommit = opts.syncCommit ?? SYNC_COMMIT;
+  const syncCoveredSha256 = opts.syncCoveredSha256 !== undefined ? opts.syncCoveredSha256 : SYNC_COVERED_SHA256;
   const effectiveCoveredFiles = collectEffectiveCoveredFiles(rootDir, opts.coveredFiles ?? COVERED_FILES);
+  const actualCoveredSha256 = computeCoveredFilesHash(rootDir, effectiveCoveredFiles);
+  const coveredHashMatched = Boolean(syncCoveredSha256) && actualCoveredSha256 === syncCoveredSha256;
   const constantMismatches = checkModelConstantParity(rootDir);
-  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, { skipGit: opts.skipGit });
+  const skillMismatches = checkSkillSyncParity(rootDir, syncCommit, {
+    skipGit: opts.skipGit,
+    syncCoveredSha256,
+  });
   const cfgMismatches = [
     ...validateMainInvariants(readInvariantsFromCfg(path.join(rootDir, "formal/dispatch-reship/DispatchReship.cfg"))),
     ...validateMutantConfigs(path.join(rootDir, "formal/dispatch-reship/mutants")).errors,
@@ -504,9 +539,12 @@ export function evaluateFormalDrift(opts = {}) {
     }
   }
 
+  const fileDrift = !coveredHashMatched && (Boolean(committedDiff) || Boolean(workingDiff) || Boolean(syncCoveredSha256));
+  const coveredHashMismatch = coveredHashMatched
+    ? null
+    : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;
   const hasDrift = Boolean(
-    committedDiff
-    || workingDiff
+    fileDrift
     || gitError
     || constantMismatches.length > 0
     || skillMismatches.length > 0
@@ -516,9 +554,13 @@ export function evaluateFormalDrift(opts = {}) {
     ok: !hasDrift,
     hasDrift,
     syncCommit,
+    syncCoveredSha256,
+    actualCoveredSha256,
+    coveredHashMatched,
+    coveredHashMismatch,
     effectiveCoveredFiles,
-    committedDiff,
-    workingDiff,
+    committedDiff: coveredHashMatched ? "" : committedDiff,
+    workingDiff: coveredHashMatched ? "" : workingDiff,
     constantMismatches,
     skillMismatches,
     cfgMismatches,
@@ -528,7 +570,10 @@ export function evaluateFormalDrift(opts = {}) {
 
 function printDriftReport() {
   const report = evaluateFormalDrift();
-  console.log(`\n=== Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  console.log(`\n=== Drift & Parity Check (SYNC_COMMIT=${report.syncCommit}, coveredSha256=${report.actualCoveredSha256.slice(0, 12)}, ${report.effectiveCoveredFiles.length} covered files) ===`);
+  if (report.coveredHashMismatch) {
+    console.error(`[DRIFT] ${report.coveredHashMismatch}`);
+  }
   if (report.committedDiff) {
     console.error("[DRIFT] Committed changes in covered files since SYNC_COMMIT:");
     console.error(report.committedDiff);
@@ -544,7 +589,7 @@ function printDriftReport() {
     console.error(`[DRIFT] Unable to verify SYNC_COMMIT ancestry / git diff (${report.gitError}) — failing closed`);
   }
   if (report.ok) {
-    console.log("Clean: zero drift in covered files (including transitive sidecars & model files) and full model/constant/config/SKILL parity.");
+    console.log("Clean: zero drift in covered files (content-hash verified across transitive sidecars & model files) and full model/constant/config/SKILL parity.");
   }
   return report;
 }
@@ -634,7 +679,7 @@ async function main() {
   if (driftOnly) {
     const driftReport = printDriftReport();
     if (!driftReport.ok) {
-      console.error("\n[FAIL] Formal dispatch-reship drift/parity check failed. Update formal/dispatch-reship/DispatchReship.tla, run `npm run formal:dispatch-reship`, and advance SYNC_COMMIT in both scripts/formal/check-dispatch-reship.mjs and .agents/skills/verify-dispatch-reship-formal/SKILL.md.");
+      console.error("\n[FAIL] Formal dispatch-reship drift/parity check failed. Update formal/dispatch-reship/DispatchReship.tla if needed, run `npm run formal:dispatch-reship -- --allow-drift`, and sync SYNC_COVERED_SHA256 in both scripts/formal/check-dispatch-reship.mjs and .agents/skills/verify-dispatch-reship-formal/SKILL.md.");
       process.exit(1);
     }
     process.exit(0);
@@ -773,6 +818,9 @@ async function main() {
     }
   }
 
+  if (exitCode === 0 && !onlyMutant && !mainOnly) {
+    console.log(`\n[formal] TLC verified covered files SHA-256: ${driftReport.actualCoveredSha256}`);
+  }
   process.exit(exitCode);
 }
 

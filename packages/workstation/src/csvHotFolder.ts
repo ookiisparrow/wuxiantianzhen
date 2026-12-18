@@ -40,6 +40,7 @@ export interface CsvHotFolderScanResult {
   quarantinedFiles?: Array<{ fileName: string; targetPath: string; reason: string }>;
   committedOrders: number; committedRefunds: number; committedLogistics: number; committedBills: number;
   committedRefundExternalIds: string[];
+  committedRefundParentByExternalId?: Record<string, string>;
   cancelPickupPendingPackageIds: string[]; nextProcessedHashes: Record<string, number>;
 }
 
@@ -284,6 +285,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
   }
 
   let committedRefundExternalIds: string[] = [];
+  let committedRefundParentByExternalId: Record<string, string> = {};
   if (pairedOrdersFiles.length > 0 || activeRefundsFiles.length > 0) {
     const mergedOrders: ParsedDouyinOrderCsvRow[] = [];
     const seenExactOrderRows = new Set<string>();
@@ -295,14 +297,18 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
       seenExactOrderRows.add(exactKey);
       mergedOrders.push(r);
     }
-    const seenRefund = new Set<string>(), activeDirectIds = new Set<string>(), activeAllIds = new Set<string>(), closedEntryMap = new Map<string, ParsedClosedRefundEntry>(), mergedRefunds: ParsedDouyinRefundCsvRow[] = [];
+    const seenRefund = new Set<string>(), activeDirectIds = new Set<string>(), activeAllIds = new Set<string>(), activeParentByExt: Record<string, string> = {}, closedEntryMap = new Map<string, ParsedClosedRefundEntry>(), mergedRefunds: ParsedDouyinRefundCsvRow[] = [];
     for (const f of activeRefundsFiles) {
       for (const r of f.rows) {
         const id = r.externalOrderId.trim();
         if (!id) continue;
+        const pid = r.parentExternalOrderId?.trim();
         activeDirectIds.add(id);
         activeAllIds.add(id);
-        if (r.parentExternalOrderId?.trim()) activeAllIds.add(r.parentExternalOrderId.trim());
+        if (pid) {
+          activeAllIds.add(pid);
+          if (pid !== id && !activeParentByExt[id]) activeParentByExt[id] = pid;
+        }
         const key = `${id}|${r.refundStatus}|${r.stage ?? ""}|${r.returnTrackingNo ?? ""}`;
         if (!seenRefund.has(key)) { seenRefund.add(key); mergedRefunds.push(r); }
       }
@@ -348,13 +354,15 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
         });
         for (const id of summary.cancelPickupPendingPackageIds ?? []) cancelPickupSet.add(id);
         committedOrders += mergedOrders.length; committedRefunds += mergedRefunds.length;
-        committedRefundExternalIds = [...activeAllIds];
+        committedRefundExternalIds = [...activeDirectIds];
+        committedRefundParentByExternalId = { ...activeParentByExt };
       } catch (err) {
         pairCommitOk = false;
         errors.push(`订单/售后批次入库失败: ${errMsg(err)}`);
         if (refundPhaseCommitted) {
           committedRefunds += mergedRefunds.length;
-          committedRefundExternalIds = [...activeAllIds];
+          committedRefundExternalIds = [...activeDirectIds];
+          committedRefundParentByExternalId = { ...activeParentByExt };
         }
       }
     }
@@ -476,6 +484,7 @@ export async function scanAndIngestCsvHotFolder(opts: CsvHotFolderScanOptions): 
     ...(quarantinedFiles.length > 0 ? { quarantinedFiles } : {}),
     committedOrders, committedRefunds, committedLogistics, committedBills,
     committedRefundExternalIds,
+    ...(Object.keys(committedRefundParentByExternalId).length > 0 ? { committedRefundParentByExternalId } : {}),
     cancelPickupPendingPackageIds: [...cancelPickupSet], nextProcessedHashes,
   };
 }

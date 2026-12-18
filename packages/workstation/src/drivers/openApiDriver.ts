@@ -358,8 +358,13 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     let committedSummary: OrdersPullResult["committedSummary"];
     if (this.opts.cloud) {
       if (refundRows.length > 0) {
-        const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, refundRows.map((rr) => rr.externalOrderId), this.shouldAbortFn);
-        for (const rr of refundRows) if (isActiveHighRiskMakingCard(cardMap.get(rr.externalOrderId))) highRiskMakingRefunds.push(rr.externalOrderId);
+        const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
+        const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, lookupIds, this.shouldAbortFn);
+        for (const rr of refundRows) {
+          const directCard = cardMap.get(rr.externalOrderId);
+          const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
+          if (isActiveHighRiskMakingCard(card) && !highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+        }
       }
       committedSummary = await commitDouyinBatchToCloud({
         cloud: this.opts.cloud, orderRows, refundRows,

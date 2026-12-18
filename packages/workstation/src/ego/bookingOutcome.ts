@@ -326,7 +326,9 @@ export function processRpcBookingResult(
   };
 
   const body = bookRes.body;
-  const rawCode = body.code ?? body.st ?? body.err_no ?? body.errno;
+  const rawCode = [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]
+    .map((v) => (v === undefined || v === null ? "" : String(v).trim()))
+    .find((s) => Boolean(s) && s !== "0");
   const data = isRecord(body.data) ? body.data : {};
   const successFetch = Array.isArray(data.success_fetch_tracking_no_list) ? data.success_fetch_tracking_no_list : [];
   const successDeliver = Array.isArray(data.success_deliver_list) ? data.success_deliver_list : [];
@@ -344,9 +346,9 @@ export function processRpcBookingResult(
   }
   const hasSuccess = effectiveSuccessCount > 0 || trackNos.size > 0;
   const hasFail = failFetch.length > 0 || failDeliver.length > 0;
-  if (rawCode !== undefined && rawCode !== null && String(rawCode) !== "0" && !hasSuccess) {
+  if (rawCode && !hasSuccess) {
     const errPrefix = verifyAuth ? "AUTH_EXPIRED: " : verifyCaptcha ? "CAPTCHA_REQUIRED: " : "";
-    const baseMsg = String(body.msg || body.message || `直连下单失败，错误码 ${String(rawCode)}`);
+    const baseMsg = String(body.msg || body.message || body.sub_msg || `直连下单失败，错误码 ${rawCode}`);
     const error = errPrefix && !baseMsg.startsWith(errPrefix) ? `${errPrefix}${baseMsg}` : baseMsg;
     return {
       ok: false, submitted: false, ambiguous: false,

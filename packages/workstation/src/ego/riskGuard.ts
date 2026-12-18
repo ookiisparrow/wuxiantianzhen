@@ -361,8 +361,11 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     let bizCode = "";
     try {
       if (r.body && typeof r.body === "object" && !Array.isArray(r.body)) {
-        const rc = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;
-        if (rc !== undefined && rc !== null && String(rc).trim()) bizCode = String(rc).trim();
+        const codes = [r.body.code, r.body.st, r.body.err_no, r.body.errno, r.body.status_code, r.body.sub_code]
+          .filter((v) => v !== undefined && v !== null)
+          .map((v) => String(v).trim())
+          .filter(Boolean);
+        bizCode = codes.find((c) => c !== "0") ?? codes[0] ?? "";
       }
     } catch {}
     _pushNetFlightRecord({
@@ -411,9 +414,10 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
     if (br.kind === "captcha") { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType }); }
     if (br.kind === "auth_expired") { settle(); return fail({ status: resp.status, body, authRedirected: true, reason: br.reason }); }
-    const rc = body && typeof body === "object" ? (body.code ?? body.st ?? body.err_no ?? body.errno) : undefined;
-    const cs = rc === undefined || rc === null ? "" : String(rc).trim();
-    if (!_csrfRetried && (cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
+    const csrfCodes = body && typeof body === "object"
+      ? [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code].filter((v) => v !== undefined && v !== null).map((v) => String(v).trim()).filter(Boolean)
+      : [];
+    if (!_csrfRetried && csrfCodes.some((cs) => cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }
         const _csrfHolder = ${csrfHolderExpr};
