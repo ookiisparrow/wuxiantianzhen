@@ -1,3 +1,5 @@
+import type { OrderFulfillmentCard } from "./types.ts";
+
 export type DoudianShopOrderId = string & { readonly __brand: "DoudianShopOrderId" };
 export type DoudianRealSkuOrderId = string & { readonly __brand: "DoudianRealSkuOrderId" };
 export type DoudianSyntheticSlotId = string & { readonly __brand: "DoudianSyntheticSlotId" };
@@ -85,4 +87,47 @@ export function resolveDoudianRefundTargets<T extends { _id: string; parentExter
     return { kind: "ambiguous_synthetic_partial", docs: synthOnly, parentId: rpid as DoudianShopOrderId };
   }
   return { kind: "matched", docs: parentOrSynth };
+}
+
+export function resolveRefundFulfillmentCard(
+  cardMap: ReadonlyMap<string, OrderFulfillmentCard>,
+  refundExternalOrderId: string,
+  refundParentOrderId?: string,
+): OrderFulfillmentCard | undefined {
+  const rid = String(refundExternalOrderId ?? "").trim();
+  const direct = rid ? cardMap.get(rid) : undefined;
+  if (direct?.found) return direct;
+  const parsedRid = rid ? parseDoudianExternalOrderId(rid, refundParentOrderId) : undefined;
+  const rpid = String(refundParentOrderId ?? "").trim()
+    || (parsedRid?.kind === "synthetic_slot" ? parsedRid.parentId : "");
+  if (!rpid || rpid === rid) return direct;
+  const parentCard = cardMap.get(rpid);
+  if (!parentCard?.found) return direct;
+  const matchedExt = String(parentCard.matchedExternalOrderId ?? "").trim();
+  const matchedViaParentIndex = parentCard.matchedBy === "parent" || (Boolean(matchedExt) && matchedExt !== rpid);
+  if (!matchedViaParentIndex) return parentCard;
+  if ((rid && isSyntheticChildOfParent(rid, rpid)) || (matchedExt && isSyntheticChildOfParent(matchedExt, rpid))) {
+    return parentCard;
+  }
+  return direct;
+}
+
+export function doesAftersaleRowMatchTargetOrder(
+  target: { externalOrderId: string; parentExternalOrderId?: string },
+  refund: { externalOrderId: string; parentExternalOrderId?: string },
+): boolean {
+  const tExt = String(target.externalOrderId ?? "").trim();
+  const rExt = String(refund.externalOrderId ?? "").trim();
+  if (!tExt) return false;
+  if (rExt && rExt === tExt) return true;
+  const tParsed = parseDoudianExternalOrderId(tExt, target.parentExternalOrderId);
+  const rParsed = parseDoudianExternalOrderId(rExt, refund.parentExternalOrderId);
+  const tParent = tParsed.parentId;
+  const rParent = rParsed.parentId;
+  if (rParent && rParent === tExt) return true;
+  if (tParsed.kind === "synthetic_slot" && tParent && (rExt === tParent || rParent === tParent)) return true;
+  if (tParent && rExt && rExt === tParent) return true;
+  const rIsParentLevel = !rExt || rParsed.kind === "parent_or_single" || rParsed.kind === "synthetic_slot";
+  if (rIsParentLevel && tParent && rParent && rParent === tParent) return true;
+  return false;
 }

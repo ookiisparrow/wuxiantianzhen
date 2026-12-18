@@ -30,7 +30,7 @@ const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
 export const SYNC_COMMIT = "9fa8199";
-export const SYNC_COVERED_SHA256 = "7abe1a469328e380f5191019c6ad357a967186c6a11f97124cfb30012788e3f3";
+export const SYNC_COVERED_SHA256 = "8e226f6c02e792e6cceb2c7b2f31908d84f1dec38729794bcb15ac86bc996f37";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",
@@ -401,8 +401,10 @@ export function checkSkillSyncParity(rootDir = ROOT, syncCommit = SYNC_COMMIT, o
       }
     }
   }
-  const syncCoveredSha256 = opts.syncCoveredSha256;
-  if (typeof syncCoveredSha256 === "string" && syncCoveredSha256.length > 0) {
+  const syncCoveredSha256 = opts.syncCoveredSha256 !== undefined ? opts.syncCoveredSha256 : SYNC_COVERED_SHA256;
+  if (typeof syncCoveredSha256 !== "string" || !/^[0-9a-f]{64}$/.test(syncCoveredSha256)) {
+    errors.push(`SYNC_COVERED_SHA256 is missing or invalid ("${String(syncCoveredSha256 ?? "")}") — refusing fail-open`);
+  } else {
     const hm = src.match(/^[ \t]*[-*]\s*\*\*SYNC_COVERED_SHA256\*\*[:：]\s*`([0-9a-f]{64})`/m);
     if (!hm) {
       errors.push("Could not parse anchored `- **SYNC_COVERED_SHA256**：`<sha256>`` from .agents/skills/verify-dispatch-reship-formal/SKILL.md");
@@ -539,7 +541,7 @@ export function evaluateFormalDrift(opts = {}) {
     }
   }
 
-  const fileDrift = !coveredHashMatched && (Boolean(committedDiff) || Boolean(workingDiff) || Boolean(syncCoveredSha256));
+  const fileDrift = !coveredHashMatched;
   const coveredHashMismatch = coveredHashMatched
     ? null
     : `Covered files SHA-256 mismatch: expected="${String(syncCoveredSha256).slice(0, 12)}" vs actual="${actualCoveredSha256.slice(0, 12)}"`;

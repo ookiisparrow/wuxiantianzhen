@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import {
   classifyWorkstationFault,
+  doesAftersaleRowMatchTargetOrder,
   evaluatePageCaptureOverflow,
   inferCarrierCodeFromTrackingNo,
   normalizeCarrierCode,
+  parseDoudianExternalOrderId,
+  resolveRefundFulfillmentCard,
   type DoudianDeltaProbeSnapshot,
   type DoudianDispatchGroupItem,
   type DoudianExportReportKind,
@@ -67,6 +70,7 @@ import {
   type ParsedDoudianProduct,
   type ParsedDoudianSkuPreview,
 } from "../jsonParsers.ts";
+import { formatDoudianRiskError, rethrowIfDoudianRiskError } from "../rules/doudianRiskRules.ts";
 import { DEFAULT_FALLBACK_CARRIER, DEFAULT_MAX_FREIGHT_FEN, DEFAULT_PRIMARY_CARRIER } from "../rules/shipDefaults.ts";
 import {
   deriveDispatchCheckpointKey,
@@ -142,6 +146,11 @@ export interface ReadonlyAuditSummary {
 }
 
 const DIRECT_FETCH_KEYS = new Set<DirectFetchEndpointKind>(["goodsList", "orderList", "aftersaleList", "parcelCenter", "addressList", "shippingBill"]);
+
+function isRiskOrAuthFault(err: unknown): boolean {
+  const fc = classifyWorkstationFault(err).code;
+  return fc === "DOUDIAN_AUTH_EXPIRED" || fc === "CLOUD_AUTH_EXPIRED" || fc === "DOUDIAN_RISK_CHALLENGE" || fc === "DOUDIAN_RATE_LIMITED" || Boolean(formatDoudianRiskError(errMsg(err)));
+}
 
 function assertCaptureHealthy(cap: PassiveCaptureResult, label: string): void {
   if (cap.authRedirected) throw new Error(`AUTH_EXPIRED: 抖店「${label}」登录已失效（${cap.finalUrl}），请在 ego lite 中重新扫码登录`);
@@ -760,8 +769,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         productId, skuId: matchedSku.skuId, skuCode: target.skuCode, specDetailIds: matchedSku.specDetailIds.join(","),
         stepStockNum: matchedSku.stepStockNum, currentStock, targetStock: effectiveTarget, reqToken: preview.reqToken, lockToken,
       });
-      if (upd.error && /AUTH_EXPIRED|登录已失效|登录失效/i.test(upd.error)) throw new Error(`AUTH_EXPIRED: ${upd.error}`);
-      if (upd.error && /CAPTCHA_REQUIRED|滑块|安全验证/i.test(upd.error)) throw new Error(`CAPTCHA_REQUIRED: ${upd.error}`);
+      rethrowIfDoudianRiskError(upd.error);
 
       const updOutcome = toStockWriteOutcome(upd, effectiveTarget);
       if (updOutcome.status === "ok" && updOutcome.value.readbackStock === effectiveTarget) {
@@ -893,8 +901,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
         const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, lookupIds, this.shouldAbortFn);
         for (const rr of refundRows) {
-          const directCard = cardMap.get(rr.externalOrderId);
-          const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
+          const card = resolveRefundFulfillmentCard(cardMap, rr.externalOrderId, rr.parentExternalOrderId);
           if (isActiveHighRiskMakingCard(card)) {
             if (!highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
             highRiskMakingRefundCards[rr.externalOrderId] = card!;
@@ -1354,7 +1361,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
             }
           }
         } catch (err) {
-          if (/CAPTCHA_REQUIRED|AUTH_EXPIRED/i.test(errMsg(err))) throw err;
+          if (isRiskOrAuthFault(err)) throw err;
         }
       }
       if (recoveredRows.length > 0) {
@@ -1560,13 +1567,18 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, finalUrl: cap.finalUrl, addressBook: mergeDoudianAddressBookResponses(cap.responses) };
   }
 
-  async probeActiveAftersalesFast(): Promise<{ authRedirected: boolean; captchaDetected: boolean; activeRefundOrderIds: string[] }> {
+  async probeActiveAftersalesFast(): Promise<{
+    authRedirected: boolean;
+    captchaDetected: boolean;
+    activeRefundOrderIds: string[];
+    activeRefundRows?: ParsedAftersaleRow[];
+  }> {
     const cap = await this.captureEndpoint("aftersaleList", "快速售后探针", {
       paginate: true, maxPages: 10, preferMaxPageSize: true, noAutoRecover: true, skipHealthCheck: true,
       applyTimeStartSec: Math.floor(Date.now() / 1000) - 30 * 86400,
     });
     if (cap.authRedirected || cap.captchaDetected) {
-      return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, activeRefundOrderIds: [] };
+      return { authRedirected: cap.authRedirected, captchaDetected: cap.captchaDetected, activeRefundOrderIds: [], activeRefundRows: [] };
     }
     const merged = mergeDoudianAftersaleResponses(assertValidAftersaleCapture(cap, "快速售后探针"));
     if (merged.unrecognizedStatusCount > 0) {
@@ -1574,11 +1586,12 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
     }
     return {
       authRedirected: false, captchaDetected: false,
+      activeRefundRows: merged.rows,
       activeRefundOrderIds: [...new Set(merged.rows.flatMap((r) => {
-        const ext = r.externalOrderId?.trim();
-        const parent = r.parentExternalOrderId?.trim();
-        const isParentLevel = !parent || !ext || ext === parent || ext.startsWith(`${parent}_`);
-        return [ext, ...(isParentLevel ? [parent] : [])].filter((s): s is string => Boolean(s));
+        const ext = r.externalOrderId?.trim() ?? "";
+        const parsed = parseDoudianExternalOrderId(ext, r.parentExternalOrderId);
+        const includeParent = parsed.kind === "parent_or_single" || parsed.kind === "synthetic_slot";
+        return [ext, ...(includeParent ? [parsed.parentId] : [])].filter(Boolean);
       }))],
     };
   }
@@ -1778,22 +1791,14 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         activeRefundRows = fallbackAftersaleScan.rows;
       }
       for (const r of activeRefundRows) {
-        const ext = r.externalOrderId?.trim();
-        const parent = r.parentExternalOrderId?.trim();
-        if (ext) liveRefundedOrderIds.push(ext);
-        if (parent && (!ext || ext === parent || ext.startsWith(`${parent}_`))) liveRefundedOrderIds.push(parent);
-      }
-      const matchedRows = activeRefundRows.filter((r) => {
         const ext = r.externalOrderId?.trim() ?? "";
-        const parent = r.parentExternalOrderId?.trim() ?? "";
-        const isParentLevel = !ext || ext === parent || (Boolean(parent) && ext.startsWith(`${parent}_`));
-        return targetOrderIds.some((oid) => {
-          const stripped = stripSyntheticChildSuffix(oid);
-          const mappedParent = taskParentMap[oid];
-          return ext === oid || ext === stripped || (Boolean(parent) && (parent === oid || parent === stripped))
-            || (Boolean(mappedParent) && (ext === mappedParent || (parent === mappedParent && (isParentLevel || stripped !== oid))));
-        });
-      });
+        const parsed = parseDoudianExternalOrderId(ext, r.parentExternalOrderId);
+        if (ext) liveRefundedOrderIds.push(ext);
+        if (parsed.kind === "parent_or_single" || parsed.kind === "synthetic_slot") liveRefundedOrderIds.push(parsed.parentId);
+      }
+      const matchedRows = activeRefundRows.filter((r) =>
+        targetOrderIds.some((oid) => doesAftersaleRowMatchTargetOrder({ externalOrderId: oid, parentExternalOrderId: taskParentMap[oid] }, r)),
+      );
       if (matchedRows.length > 0) {
         if (matchedRows.length > 0) {
           await commitDouyinBatchToCloud({
@@ -1837,9 +1842,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
         ...(weaverNo ? { weaverNo } : {}),
         lockToken,
       });
-      if (cRes.outcome !== "cancelled" && /AUTH_EXPIRED|CAPTCHA_REQUIRED/i.test(cRes.detail ?? "")) {
-        throw new Error(cRes.detail);
-      }
+      if (cRes.outcome !== "cancelled") rethrowIfDoudianRiskError(cRes.detail);
       if (cRes.outcome === "already_picked_up") {
         try {
           const up = await this.opts.cloud.invoke<DouyinLogisticsImportResponse>("admin.importDouyinLogistics", {
@@ -2010,7 +2013,7 @@ export class DoudianEgoCdpDriver implements SalesChannelPort {
               if (!newCarrierCode && recovered.carrierCode) newCarrierCode = recovered.carrierCode;
             }
           } catch (backfillErr) {
-            if (/CAPTCHA_REQUIRED|AUTH_EXPIRED/i.test(errMsg(backfillErr))) throw backfillErr;
+            if (isRiskOrAuthFault(backfillErr)) throw backfillErr;
           }
         }
       }

@@ -455,6 +455,20 @@ const flattenObjectStrings = (val, depth = 0) => {
 };
 const isClosedChildSkuItem = (p) => globalThis[Symbol.for("app.rules.v1")].isClosedDoudianChildSkuItem(p);
 const hasActiveItemAftersale = (p) => globalThis[Symbol.for("app.rules.v1")].hasActiveDoudianItemAftersale(p);
+const hasUnseenOnlinePostTargets = (rowsList, targetIds, searchIds) => {
+  const seenShop = new Set(), seenAny = new Set();
+  for (const o of rowsList) {
+    if (!o || typeof o !== "object") continue;
+    const sid = String(o.shop_order_id || o.order_id || "").trim();
+    if (sid) { seenShop.add(sid); seenAny.add(sid); }
+    for (const p of (Array.isArray(o.product_item) ? o.product_item : [])) {
+      const cid = String(p?.item_order_id || p?.sku_order_id || p?.sub_order_id || p?.order_id || "").trim();
+      if (cid) seenAny.add(cid);
+    }
+  }
+  return searchIds.some((id) => !seenShop.has(id))
+    || targetIds.some((id) => !seenAny.has(id) && !(/_\\d+$/.test(id) && seenShop.has(id.replace(/_\\d+$/, ""))));
+};
 const parseOnlinePostOrders = (body, targetSet, knownRefundSet, includeContactInFp = true) => {
   const list = Array.isArray(body?.data) ? body.data : [];
   const matchedOrders = [], selectedOrderIds = [], rowRefundedOrderIds = [], riskAlerts = [];

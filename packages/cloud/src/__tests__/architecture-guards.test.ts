@@ -873,11 +873,28 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
     assert.equal(badAncestor.ok, false);
     assert.ok(badAncestor.gitError);
 
-    // Tampered SYNC_COVERED_SHA256 must fail closed even on clean git state
+    // Tampered or empty SYNC_COVERED_SHA256 must fail closed even on clean git state or skipGit
     const badHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "0".repeat(64) });
     assert.equal(badHash.ok, false);
     assert.equal(badHash.coveredHashMatched, false);
     assert.ok(badHash.coveredHashMismatch);
+
+    const emptyHash = evaluateFormalDrift({ rootDir: ROOT, syncCoveredSha256: "", skipGit: true });
+    assert.equal(emptyHash.ok, false, "empty SYNC_COVERED_SHA256 must fail closed, never fail open");
+    assert.equal(emptyHash.hasDrift, true);
+    assert.equal(emptyHash.coveredHashMatched, false);
+    assert.ok(emptyHash.skillMismatches.length >= 1, "empty SYNC_COVERED_SHA256 must report SKILL parity error");
+
+    fs.writeFileSync(
+      path.join(tmpRoot, ".agents/skills/verify-dispatch-reship-formal/SKILL.md"),
+      `- **SYNC_COMMIT**：\`${SYNC_COMMIT}\`\n`,
+      "utf8",
+    );
+    const missingSkillShaErrs = checkSkillSyncParity(tmpRoot, SYNC_COMMIT, { skipGit: true });
+    assert.ok(
+      missingSkillShaErrs.some((e) => e.includes("SYNC_COVERED_SHA256")),
+      `SKILL.md missing SYNC_COVERED_SHA256 must fail closed even when opts.syncCoveredSha256 is omitted; got ${JSON.stringify(missingSkillShaErrs)}`,
+    );
 
     // 1-byte mutation of a covered file must change computeCoveredFilesHash
     const hashBefore = computeCoveredFilesHash(tmpRoot, covered);

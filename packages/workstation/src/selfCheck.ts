@@ -1,4 +1,4 @@
-import { classifyWorkstationFault, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
+import { classifyWorkstationFault, doesAftersaleRowMatchTargetOrder, extractWeaverShortCode, matchesWeaverAddressOption, normalizeProvinceBase, type DoudianDispatchGroupItem } from "@wxtz/shared";
 import type { BrowserLockToken } from "./browserSession.ts";
 import { buildParentOrderIdByTarget, parseGroupOrderIds } from "./domainHelpers.ts";
 import type { DoudianEgoCdpDriver, WorkstationCloudClient } from "./drivers/egoCdpDriver.ts";
@@ -47,9 +47,17 @@ function findAddressMatches(book: ParsedDoudianAddressBook, g: DoudianDispatchGr
   );
 }
 
-function isOrderHitByRefundSet(orderId: string, refundSet: ReadonlySet<string>, parentMap?: Record<string, string>): boolean {
+function isOrderHitByRefundSet(
+  orderId: string,
+  refundSet: ReadonlySet<string>,
+  parentMap?: Record<string, string>,
+  refundRows?: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string }>,
+): boolean {
   const clean = String(orderId || "").trim();
   if (!clean) return false;
+  if (refundRows) {
+    return refundRows.some((r) => doesAftersaleRowMatchTargetOrder({ externalOrderId: clean, parentExternalOrderId: parentMap?.[clean] }, r));
+  }
   if (refundSet.has(clean)) return true;
   const stripped = clean.replace(/_\d+$/, "");
   if (stripped !== clean && refundSet.has(stripped)) return true;
@@ -195,6 +203,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
   let doudianSessionOk = false;
   let addressBook: ParsedDoudianAddressBook | null = null;
   let liveRefundedOrderIds: string[] = [];
+  let liveRefundRows: ReadonlyArray<{ externalOrderId: string; parentExternalOrderId?: string }> | undefined;
   const runBrowserChecks = effectiveDriver === "ego_cdp" || input.usesBrowserForDispatch !== false;
 
   if (!runBrowserChecks) {
@@ -323,12 +332,13 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
           return { status: "fail", summary: af.authRedirected ? "售后页登录已失效" : "售后页弹出安全验证", hint: "请在 ego lite 处理登录或滑块后再试。" };
         }
         liveRefundedOrderIds = af.activeRefundOrderIds;
+        liveRefundRows = af.activeRefundRows;
         const refSet = new Set(liveRefundedOrderIds);
         const hits: string[] = [];
         for (const g of overviewGroups) {
           const parentMap = buildParentOrderIdByTarget(g);
           for (const id of parseGroupOrderIds(g)) {
-            if (isOrderHitByRefundSet(id, refSet, parentMap)) hits.push(id);
+            if (isOrderHitByRefundSet(id, refSet, parentMap, liveRefundRows)) hits.push(id);
           }
         }
         const uniqueHits = [...new Set(hits)];
@@ -406,7 +416,7 @@ export async function runWorkstationSelfCheck(input: RunWorkstationSelfCheckInpu
         .filter((g) => !g.blockedReason)
         .flatMap((g) => {
           const parentMap = buildParentOrderIdByTarget(g);
-          return parseGroupOrderIds(g).filter((id) => !isOrderHitByRefundSet(id, refundSet, parentMap)).map((orderId) => ({ group: g, orderId }));
+          return parseGroupOrderIds(g).filter((id) => !isOrderHitByRefundSet(id, refundSet, parentMap, liveRefundRows)).map((orderId) => ({ group: g, orderId }));
         });
       const candidate = eligible.find((x) => /^\d{15,22}$/.test(x.orderId));
       if (!domOk) return { status: "skipped", summary: "在线寄件页控件未通过校验，已跳过真单演练" };

@@ -1956,7 +1956,7 @@ const fetchAllAddresses = async (keyword) => {
   }
   return { ok: true, rows: acc, total, truncated };
 };
-const fetchAllOnlinePostOrders = async (ids) => {
+const fetchAllOnlinePostOrders = async (ids, targets = ids) => {
   const maxPages = 20, reqPageSize = 100, allRows = [];
   let total = 0, effectivePageSize = reqPageSize, truncated = false;
   for (let p = 0; p < maxPages; p++) {
@@ -1972,7 +1972,7 @@ const fetchAllOnlinePostOrders = async (ids) => {
     const pageTotal = Number(r.body?.total ?? r.body?.count ?? 0);
     if (Number.isFinite(pageTotal) && pageTotal > total) total = pageTotal;
     allRows.push(...rows);
-    if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && ids.length > rows.length))) effectivePageSize = rows.length;
+    if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && (ids.length > rows.length || targets.length > rows.length || hasUnseenOnlinePostTargets(allRows, targets, ids))))) effectivePageSize = rows.length;
     if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
     if (total > 0 && allRows.length >= total) break;
     if (total === 0 && rows.length < effectivePageSize) break;
@@ -1983,7 +1983,7 @@ const fetchAllOnlinePostOrders = async (ids) => {
 const cleanNo = String(inp.weaverNo || "").trim();
 const [cfgRes, listRes1, addrRes] = await Promise.all([
   safeFetchJson("/api/order/getPackageConfig?config_key=package_combine_config&with_default=true&_bid=ffa_order&aid=4272", { credentials: "include" }),
-  fetchAllOnlinePostOrders(searchIds),
+  fetchAllOnlinePostOrders(searchIds, targetIds),
   fetchAllAddresses(cleanNo),
 ]);
 if ([cfgRes, listRes1, addrRes].some((r) => r?.captchaDetected || r?.authRedirected)) {
@@ -2097,7 +2097,7 @@ const firstSnapshot = {
 
 await sleep(500);
 const shouldRequote2 = Boolean(matchedAddrRecord && shopOrderList.length > 0 && selectedCarrierCode);
-const [listRes2, quoteRes2] = await Promise.all([fetchAllOnlinePostOrders(searchIds), shouldRequote2 ? fetchQuote() : Promise.resolve(null)]);
+const [listRes2, quoteRes2] = await Promise.all([fetchAllOnlinePostOrders(searchIds, targetIds), shouldRequote2 ? fetchQuote() : Promise.resolve(null)]);
 const blockingAlerts2 = [...blockingAlerts];
 let selectedOrderIds2 = snap1.selectedOrderIds, rowRefundedOrderIds2 = snap1.rowRefundedOrderIds;
 if (listRes2.captchaDetected || listRes2.authRedirected) { blockingAlerts2.push(listRes2.authRedirected ? "二次快照期间登录失效" : "二次快照期间触发抖店安全验证"); selectedOrderIds2 = []; }
@@ -2687,7 +2687,7 @@ const queryLiveBackend = async () => {
       allRows.push(...rows);
       const pt = Number(res.body?.total ?? res.body?.count ?? 0);
       if (Number.isFinite(pt) && pt > total) total = pt;
-      if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && searchIds.length > rows.length))) effectivePageSize = rows.length;
+      if (p === 0 && rows.length > 0 && rows.length < effectivePageSize && (total > rows.length || (total === 0 && (searchIds.length > rows.length || cleanTargets.length > rows.length || hasUnseenOnlinePostTargets(allRows, cleanTargets, searchIds))))) effectivePageSize = rows.length;
       if (rows.length === 0) { if (total > 0 && allRows.length < total) truncated = true; break; }
       if (total > 0 && allRows.length >= total) break;
       if (total === 0 && rows.length < effectivePageSize) break;

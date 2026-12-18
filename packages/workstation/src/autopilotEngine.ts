@@ -11,6 +11,7 @@ import {
   maskAlertWebhookUrl,
   normalizeDoudianShopId,
   parseEnvStage,
+  resolveRefundFulfillmentCard,
   type AlertWebhookSeverity,
   type ChannelDriverKind,
   type DispatchWaveResult,
@@ -1438,8 +1439,7 @@ export class WorkstationAutopilotEngine {
       const lookupIds = [...new Set(scan.committedRefundExternalIds.flatMap((oid) => (parentByExt[oid] ? [oid, parentByExt[oid]!] : [oid])))];
       const cardMap = await batchLookupFulfillmentCards(this.cloud, lookupIds, () => this.isAborting());
       for (const oid of scan.committedRefundExternalIds) {
-        const directCard = cardMap.get(oid);
-        const card = directCard?.found ? directCard : (parentByExt[oid] ? cardMap.get(parentByExt[oid]!) : undefined);
+        const card = resolveRefundFulfillmentCard(cardMap, oid, parentByExt[oid]);
         if (isActiveHighRiskMakingCard(card)) { highRiskMakingRefunds.push(oid); highRiskMakingRefundCards[oid] = card!; }
       }
     }

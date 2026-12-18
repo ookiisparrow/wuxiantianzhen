@@ -3,12 +3,14 @@ import {
   extractDoudianOrderTags,
   extractWeaverShortCode,
   matchesWeaverAddressOption,
+  resolveRefundFulfillmentCard,
   validateDoudianListingDraft,
   validateNewAddressForm,
   type DispatchWaveResult,
   type DoudianListingDraftSpec,
   type DoudianListingResult,
   type EnvStage,
+  type OrderFulfillmentCard,
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type SalesChannelPort,
@@ -339,6 +341,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
       };
     });
     const refundRows = afterMerged.rows, highRiskMakingRefunds: string[] = [];
+    const highRiskMakingRefundCards: Record<string, OrderFulfillmentCard> = {};
     const missingSkuOrders = orderRows.filter((r) => !r.skuCode).map((r) => r.externalOrderId);
     if (missingOrderIdCount > 0 || missingSkuOrders.length > 0) {
       if (this.opts.cloud && (refundRows.length > 0 || (afterMerged.closedOrderIds?.length ?? 0) > 0)) {
@@ -361,9 +364,11 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
         const lookupIds = [...new Set(refundRows.flatMap((rr) => [rr.externalOrderId, rr.parentExternalOrderId].filter((id): id is string => Boolean(id?.trim()))))];
         const cardMap = await batchLookupFulfillmentCards(this.opts.cloud, lookupIds, this.shouldAbortFn);
         for (const rr of refundRows) {
-          const directCard = cardMap.get(rr.externalOrderId);
-          const card = directCard?.found ? directCard : (rr.parentExternalOrderId ? cardMap.get(rr.parentExternalOrderId) : undefined);
-          if (isActiveHighRiskMakingCard(card) && !highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+          const card = resolveRefundFulfillmentCard(cardMap, rr.externalOrderId, rr.parentExternalOrderId);
+          if (isActiveHighRiskMakingCard(card)) {
+            if (!highRiskMakingRefunds.includes(rr.externalOrderId)) highRiskMakingRefunds.push(rr.externalOrderId);
+            highRiskMakingRefundCards[rr.externalOrderId] = card!;
+          }
         }
       }
       committedSummary = await commitDouyinBatchToCloud({
@@ -377,6 +382,7 @@ export class DoudianOpenApiDriver implements SalesChannelPort {
     return {
       driver: "doudian_openapi", ordersCount: orderRows.length, aftersalesCount: refundRows.length,
       skippedClosedAftersales: afterMerged.skippedClosedCount, highRiskMakingRefunds,
+      ...(Object.keys(highRiskMakingRefundCards).length > 0 ? { highRiskMakingRefundCards } : {}),
       ...(committedSummary ? { committedSummary } : {}),
     };
   }

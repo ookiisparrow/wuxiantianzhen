@@ -161,7 +161,7 @@ async function loadJsLexer(): Promise<LexerModule> {
 
 void test("Workstation architecture guard: writers/*.ts, engine/*.ts, and new drivers/*.ts never duplicate AUTH/CAPTCHA regexes and delegate to rules/doudianRiskRules.ts", async () => {
   const { lexJsTs } = await loadJsLexer();
-  const LEGACY_DRIVER_FILES = new Set(["drivers/egoCdpDriver.ts", "drivers/openApiDriver.ts"]);
+  const LEGACY_DRIVER_FILES = new Set(["drivers/openApiDriver.ts"]);
   const RISK_TOKEN_RE = /(?:AUTH_EXPIRED|CAPTCHA_REQUIRED|verify_center|bdturing|biz_code_40001[23]|登录已失效|登录失效|安全验证|滑块)/;
   const violations: string[] = [];
   for (const sub of ["writers", "engine", "drivers"]) {
