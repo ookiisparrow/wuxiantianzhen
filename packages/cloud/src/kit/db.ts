@@ -3,6 +3,7 @@ import {
   COLLECTIONS,
   ERROR_CODES,
   assertPackageShipmentInvariant,
+  checkOrderPackageDisjointAftersaleSets,
   type AddressDoc,
   type BagStickerDoc,
   type CollectionName,
@@ -245,6 +246,50 @@ function getOrCreateMap<K, V>(outer: Map<CollectionName, Map<K, V>>, col: Collec
   if (!inner) outer.set(col, (inner = new Map<K, V>()));
   return inner;
 }
+function assertUniversalSingleDocInvariant(col: CollectionName, doc: BaseDoc): void {
+  if (col === COLLECTIONS.ORDER_PACKAGES) {
+    const pkg = doc as OrderPackageDoc;
+    const violations = checkOrderPackageDisjointAftersaleSets(pkg);
+    if (violations.length > 0) {
+      throw new AppError(
+        ERROR_CODES.INVALID_STATE_TRANSITION,
+        `包裹售后集合不变量违背 (${pkg._id})：${violations.join("；")}`,
+        { packageId: pkg._id, violations },
+      );
+    }
+    return;
+  }
+  if (col === COLLECTIONS.WEAVER_STOCK) {
+    const stock = doc as WeaverStockDoc;
+    if (!Number.isSafeInteger(stock.availableQty) || stock.availableQty < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} has invalid availableQty: ${String(stock.availableQty)}`);
+    }
+    if (!Number.isSafeInteger(stock.reservedQty) || stock.reservedQty < 0) {
+      throw new AppError(ERROR_CODES.VALIDATION_ERROR, `WeaverStockDoc ${stock._id} has invalid reservedQty: ${String(stock.reservedQty)}`);
+    }
+    return;
+  }
+  if (col === COLLECTIONS.LEDGER_ENTRIES) {
+    const entry = doc as LedgerEntryDoc;
+    if (!Array.isArray(entry.lines) || entry.lines.length < 2) {
+      throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} requires at least 2 lines`);
+    }
+    let totalDebit = 0;
+    let totalCredit = 0;
+    for (const line of entry.lines) {
+      const d = line.debitFen as number;
+      const c = line.creditFen as number;
+      if (!Number.isSafeInteger(d) || d < 0 || !Number.isSafeInteger(c) || c < 0) {
+        throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} contains non-integer or negative Fen on ${String(line.accountCode)}`);
+      }
+      totalDebit += d;
+      totalCredit += c;
+    }
+    if (!Number.isSafeInteger(totalDebit) || !Number.isSafeInteger(totalCredit) || totalDebit !== totalCredit || totalDebit <= 0) {
+      throw new AppError(ERROR_CODES.LEDGER_UNBALANCED, `LedgerEntryDoc ${entry._id} unbalanced: debit=${totalDebit}, credit=${totalCredit}`);
+    }
+  }
+}
 interface SingleDocOps { read(col: CollectionName, id: string): BaseDoc | null; write(col: CollectionName, id: string, doc: BaseDoc): void; del(col: CollectionName, id: string): boolean }
 class MemoryDocBase {
   protected readonly ops: SingleDocOps;
@@ -306,6 +351,12 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
         if (this.getVersion(col, id) !== expectedVer) throw new AppError(ERROR_CODES.CAS_CONFLICT, `Transaction conflict on ${col}/${id}: document modified concurrently`, { col, id });
       }
     }
+    for (const [col, sb] of this.staged) {
+      if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES) continue;
+      for (const [, val] of sb) {
+        if (val !== null) assertUniversalSingleDocInvariant(col, val);
+      }
+    }
     const touchedPkgIds = new Set<string>();
     const stagedPkgs = this.staged.get(COLLECTIONS.ORDER_PACKAGES);
     if (stagedPkgs) {
@@ -349,7 +400,11 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
   constructor() {
     super({
       read: (col, id) => this.store.get(col)?.get(id) ?? null,
-      write: (col, id, doc) => { getOrCreateMap(this.store, col).set(id, doc); this.bumpDocVersion(col, id); },
+      write: (col, id, doc) => {
+        assertUniversalSingleDocInvariant(col, doc);
+        getOrCreateMap(this.store, col).set(id, doc);
+        this.bumpDocVersion(col, id);
+      },
       del: (col, id) => { const d = getOrCreateMap(this.store, col).delete(id); if (d) this.bumpDocVersion(col, id); return d; },
     });
   }

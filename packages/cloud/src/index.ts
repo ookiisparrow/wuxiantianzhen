@@ -21,6 +21,12 @@ export * from "./kit/analytics.ts";
 export * from "./kit/doudian.ts";
 export * from "./kit/resilience.ts";
 export * from "./kit/stateWatch.ts";
+export {
+  checkWorldInvariants,
+  assertWorldInvariants,
+  type WorldInvariantOptions,
+  type DoudianTrackState,
+} from "./kit/worldInvariants.ts";
 export * from "./ports/index.ts";
 export * from "./services/douyinCsv.ts";
 export * from "./services/dispatch.ts";
