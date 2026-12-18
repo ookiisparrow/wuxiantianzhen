@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   CANCELLED_DOUDIAN_TRACK_STATUSES,
+  DOUDIAN_BIZ_CODE_JS_SNIPPET,
   WorkstationFaultError,
   classifyWorkstationFault,
   evaluateFourDispatchGates,
   extractWeaverShortCode,
+  findFirstNonZeroDoudianBizCode,
   isCancelledShippedWaybillText,
   normalizeCarrierCode,
   validateDoubleSnapshotEqual,
@@ -553,23 +555,15 @@ export function parseDeltaProbeBodies(
   const all = [tabCnt, afCnt, fastTag, excAggr, afPeek];
   const authRedirected = Boolean(raw.authRedirected || all.some((r) => r?.authRedirected));
   const captchaDetected = Boolean(raw.captchaDetected || all.some((r) => r?.captchaDetected));
-  const isBizOkBody = (r?: RawFetchResult): boolean => {
-    if (!r?.ok || !isRecord(r.body)) return false;
-    for (const rc of [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]) {
-      if (rc === undefined || rc === null) continue;
-      const cs = String(rc).trim();
-      if (cs !== "" && cs !== "0") return false;
-    }
-    return true;
-  };
+  const isBizOkBody = (r?: RawFetchResult): boolean =>
+    Boolean(r?.ok && isRecord(r.body) && !findFirstNonZeroDoudianBizCode(r.body));
   const tabOk = isBizOkBody(tabCnt), afOk = isBizOkBody(afCnt), fastOk = isBizOkBody(fastTag), afPeekOk = isBizOkBody(afPeek);
   const excOk = isBizOkBody(excAggr);
   const ok = !authRedirected && !captchaDetected && tabOk && afOk && fastOk && afPeekOk && (!excAggr || !excAggr.ok || excOk);
   const describeEndpointFail = (name: string, r?: RawFetchResult): string => {
     if (!r) return `${name}(missing)`;
     if (isRecord(r.body)) {
-      const code = [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]
-        .find((v) => v !== undefined && v !== null && String(v).trim() !== "" && String(v).trim() !== "0");
+      const code = findFirstNonZeroDoudianBizCode(r.body);
       const msg = typeof r.body.msg === "string" ? r.body.msg.trim() : typeof r.body.message === "string" ? r.body.message.trim() : "";
       if (code !== undefined) return `${name}(code=${String(code)}${msg ? `:${msg}` : ""})`;
     }
@@ -841,15 +835,7 @@ const _RECOVERY_TARGET_URL = ${JSON.stringify(gotoUrl)};
 const _FORCE_NAV_ON_LOGIN = ${Boolean(recoveryOpts.forceNavigateOnLogin)};
 const _REQUIRE_SUBSTR = ${JSON.stringify(recoveryOpts.requireSubstring ?? "")};
 const _POST_GOTO_WAIT_MS = ${Math.max(0, Math.floor(recoveryOpts.postGotoWaitMs ?? 0))};
-const _isAuthProbeBizOk = (r) => {
-  if (!r?.ok || !r.body || typeof r.body !== "object" || Array.isArray(r.body)) return false;
-  for (const rc of [r.body.code, r.body.err_no, r.body.errno, r.body.st, r.body.status_code, r.body.sub_code]) {
-    if (rc === undefined || rc === null) continue;
-    const cs = String(rc).trim();
-    if (cs !== "" && cs !== "0") return false;
-  }
-  return true;
-};
+const _isAuthProbeBizOk = (r) => Boolean(r?.ok && r.body && typeof r.body === "object" && !Array.isArray(r.body) && !firstNonZeroDoudianBizCode(r.body));
 let curHref = await page.evaluate(() => location.href).catch(() => "");
 let authBlocked = LOGIN_URL_RE.test(curHref);
 let preCaptcha = false;
@@ -915,6 +901,7 @@ if (authBlocked && !navigatedToTarget) {
 const fs = await import("node:fs");
 ${buildOpenSpaceSnippet(spaceName, persistent)}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+${DOUDIAN_BIZ_CODE_JS_SNIPPET}
 let _keepPage = false;
 const _out = await (async () => {\n${cfg.buildBody()}\n})();
 ${cfg.captchaExpr !== undefined ? buildForensicsDrainAndScreenshotSnippet(incidentsDir, cfg.captchaExpr) : ""}
@@ -1061,7 +1048,7 @@ const productId = ${JSON.stringify(cleanId)};
 const r = await safeFetchJson("/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
 if (r.captchaDetected || r.authRedirected) return { ok: false, productId, authRedirected: Boolean(r.authRedirected), captchaDetected: Boolean(r.captchaDetected), error: r.reason || (r.authRedirected ? "抖店登录已失效" : "触发抖店安全验证") };
 if (!r.ok || !r.body || typeof r.body !== "object") return { ok: false, productId, error: r.reason || "previewOnline 请求失败" };
-const code = [r.body.code, r.body.st, r.body.err_no, r.body.errno, r.body.status_code, r.body.sub_code].map((v) => (v === undefined || v === null ? "" : String(v).trim())).find((s) => Boolean(s) && s !== "0");
+const code = firstNonZeroDoudianBizCode(r.body);
 if (code) return { ok: false, productId, body: r.body, error: String(r.body.msg || r.body.message || r.body.sub_msg || ("previewOnline 返回错误码 " + code)) };
 return { ok: true, productId, body: r.body, authRedirected: false, captchaDetected: false };`,
     });
@@ -1532,7 +1519,7 @@ if (updRes.captchaDetected || updRes.authRedirected) {
   return { error: tag + ": " + (updRes.authRedirected ? "抖店登录已失效，已中止库存写入" : "触发抖店安全验证，已中止库存写入") + (detail ? "（" + detail + "）" : "") };
 }
 if (!updRes.ok || !updRes.body || typeof updRes.body !== "object") return { error: updRes.reason || "stock/manage/edit 请求失败" };
-const rawCode = [updRes.body.code, updRes.body.st, updRes.body.err_no, updRes.body.errno, updRes.body.status_code, updRes.body.sub_code].map((v) => (v === undefined || v === null ? "" : String(v).trim())).find((s) => Boolean(s) && s !== "0"), codeNum = Number(rawCode ?? 0);
+const rawCode = firstNonZeroDoudianBizCode(updRes.body), codeNum = Number(rawCode ?? 0);
 if (codeNum === 30001) {
   const pollTok = String(updRes.body?.data?.req_token || reqToken || "").trim();
   if (!pollTok) return { error: "抖店返回异步任务 30001 但缺少 req_token，无法确认库存生效" };
@@ -1912,12 +1899,9 @@ const getBizErr = (res, label) => {
   if (!res?.ok || !res.body || typeof res.body !== "object") {
     return label + "接口请求失败（" + (res?.reason || "HTTP " + (res?.status ?? "error")) + "），按 Fail-Closed 中止自动发件";
   }
-  for (const rc of [res.body.code, res.body.st, res.body.err_no, res.body.errno, res.body.status_code, res.body.sub_code]) {
-    if (rc === undefined || rc === null) continue;
-    const cs = String(rc).trim();
-    if (cs && cs !== "0") {
-      return label + "接口返回异常码 " + cs + "（" + String(res.body.msg || res.body.message || "未知错误") + "），按 Fail-Closed 中止自动发件";
-    }
+  const cs = firstNonZeroDoudianBizCode(res.body);
+  if (cs) {
+    return label + "接口返回异常码 " + cs + "（" + String(res.body.msg || res.body.message || "未知错误") + "），按 Fail-Closed 中止自动发件";
   }
   return null;
 };
@@ -2221,7 +2205,7 @@ const bookRes = await safeFetchJson("/api/order/create_online_send_track_nos_and
   body: JSON.stringify({ appid: 1, source: "online_send", deliver_type: 5, address: booking.address, fetch_type: 0, logistics_company_code: booking.logistics_company_code, shop_order_list: booking.shop_order_list }),
 }, 11000);
 if (bookRes.captchaDetected || bookRes.authRedirected || !bookRes.ok || !bookRes.body || typeof bookRes.body !== "object") return { bookRes };
-const rawCode = [bookRes.body.code, bookRes.body.st, bookRes.body.err_no, bookRes.body.errno, bookRes.body.status_code, bookRes.body.sub_code].map((v) => (v === undefined || v === null ? "" : String(v).trim())).find((s) => Boolean(s) && s !== "0"), d = bookRes.body.data || {};
+const rawCode = firstNonZeroDoudianBizCode(bookRes.body), d = bookRes.body.data || {};
 const hasSucc = (Array.isArray(d.success_deliver_list) && d.success_deliver_list.length > 0) || (Array.isArray(d.success_fetch_tracking_no_list) && d.success_fetch_tracking_no_list.length > 0);
 if (rawCode && !hasSucc) return { bookRes };
 const verifyRows = [];
@@ -2679,7 +2663,7 @@ const queryLiveBackend = async () => {
       if (res.captchaDetected || res.authRedirected) {
         return { supported: true, captchaDetected: Boolean(res.captchaDetected), authRedirected: Boolean(res.authRedirected), blockingAlerts: [res.authRedirected ? "DOM 双快照复核期间抖店登录失效" : "DOM 双快照复核期间触发抖店安全验证"], refundedIds: [], fingerprints: {} };
       }
-      const badCode = res.body && typeof res.body === "object" ? [res.body.code, res.body.st, res.body.err_no, res.body.errno, res.body.status_code, res.body.sub_code].find((c) => c !== undefined && c !== null && String(c).trim() !== "" && String(c).trim() !== "0") : undefined;
+      const badCode = firstNonZeroDoudianBizCode(res.body);
       if (!res.ok || !Array.isArray(res.body?.data) || badCode !== undefined) {
         return { supported: true, blockingAlerts: ["DOM 双快照后端复核接口异常（" + (badCode !== undefined ? "code=" + String(badCode) : (res.reason || "HTTP " + String(res.status ?? "error"))) + "），按 Fail-Closed 中止自动发件"], refundedIds: [], fingerprints: {} };
       }
@@ -3157,15 +3141,7 @@ const rpcCancel = await (async ({ oid, track }) => {
   const PICKED_UP = new Set(["collected", "on_the_way", "delivering", "wait_pick", "signed", "returned"]);
   const CANCELLED = new Set(${JSON.stringify([...CANCELLED_DOUDIAN_TRACK_STATUSES])});
   const queryTokens = [...new Set([track, oid].filter(Boolean))];
-  const isBizOkBody = (b) => {
-    if (!b || typeof b !== "object") return false;
-    for (const rc of [b.code, b.st, b.err_no, b.errno, b.status_code, b.sub_code]) {
-      if (rc === undefined || rc === null) continue;
-      const cs = String(rc).trim();
-      if (cs && cs !== "0") return false;
-    }
-    return true;
-  };
+  const isBizOkBody = (b) => Boolean(b && typeof b === "object" && !Array.isArray(b) && !firstNonZeroDoudianBizCode(b));
   const fmtRiskDetail = (r, prefix) => {
     const tag = r.authRedirected ? "AUTH_EXPIRED: " : "CAPTCHA_REQUIRED: ";
     const extra = [r.verifyType, r.reason].filter(Boolean).join(" / ");

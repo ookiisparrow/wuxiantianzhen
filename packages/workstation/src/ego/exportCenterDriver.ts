@@ -94,13 +94,8 @@ export function buildExportTriggerScriptSnippet(params: {
     if (COOLDOWN_RE.test(msg)) return { blocked: true, status: "cooldown", verifyType: "cooldown", reason: msg || "抖店导出处于冷却期，请稍后再试" };
     if (data?.is_allow === false || body?.is_allow === false) return { blocked: true, status: "needs_human_verify", verifyType: "not_allowed", reason: msg || "抖店暂不允许创建导出任务" };
     if (!res.ok) return { blocked: true, status: "failed", reason: res.reason || msg || "导出接口请求失败" };
-    if (body && typeof body === "object") {
-      for (const rc of [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]) {
-        if (rc === undefined || rc === null) continue;
-        const cs = String(rc).trim();
-        if (cs && cs !== "0") return { blocked: true, status: "failed", reason: msg || ("导出接口返回错误码 " + cs) };
-      }
-    }
+    const badCode = firstNonZeroDoudianBizCode(body);
+    if (badCode) return { blocked: true, status: "failed", reason: msg || ("导出接口返回错误码 " + badCode) };
     return { blocked: false };
   }
   const bytesToBase64 = (bytes) => {

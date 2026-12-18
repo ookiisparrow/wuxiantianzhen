@@ -1,3 +1,4 @@
+import { DOUDIAN_BIZ_CODE_JS_SNIPPET } from "@wxtz/shared";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
   DOUDIAN_CLOCK_SKEW_HEADROOM_SEC,
@@ -132,6 +133,7 @@ const checkPageRiskDom = () => {
 `;
 
 export const META_PARSER_JS = `
+${DOUDIAN_BIZ_CODE_JS_SNIPPET}
 const toSec = (v) => {
   if (v === null || v === undefined || v === "") return null;
   if (typeof v === "number") return Number.isFinite(v) && v > 0 ? Math.floor(v >= 1e12 ? v / 1000 : v) : null;
@@ -198,15 +200,7 @@ const parseMeta = (body, kind = "") => {
   }
   return { total: Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0, count: list.length, parsedCount, minSec, maxSec, hasMore, isList: true };
 };
-const checkBizOk = (body) => {
-  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  for (const rawCode of [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]) {
-    if (rawCode === undefined || rawCode === null) continue;
-    const codeStr = String(rawCode).trim();
-    if (codeStr && codeStr !== "0") return false;
-  }
-  return true;
-};
+const checkBizOk = (body) => Boolean(body && typeof body === "object" && !Array.isArray(body) && !firstNonZeroDoudianBizCode(body));
 `;
 
 const compiledMeta = new Function(`${META_PARSER_JS}\nreturn { toSec, parseMeta };`)() as {

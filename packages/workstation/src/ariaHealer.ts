@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAllowedExternalEndpointUrl, redactSensitiveText } from "@wxtz/shared";
+import { findFirstNonZeroDoudianBizCode, isAllowedExternalEndpointUrl, redactSensitiveText } from "@wxtz/shared";
 import { errMsg, isRecord, readJsonSafe, writeFileAtomic0600 } from "./fsUtils.ts";
 
 const BASE_LOCATORS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "playbooks", "doudian-locators.json");
@@ -109,11 +109,8 @@ export async function attemptAriaSelectorHeal(opts: AriaHealOptions): Promise<Ar
     if (body.ok === false || (typeof body.error === "string" && body.error.trim())) {
       return { healed: false, reason: `自愈接口返回错误：${String(body.error || "ok=false").slice(0, 120)}` };
     }
-    for (const rc of [body.code, body.st, body.errno, body.err_no, body.status_code, body.sub_code]) {
-      if (rc !== undefined && rc !== null && String(rc).trim() !== "" && String(rc).trim() !== "0") {
-        return { healed: false, reason: `自愈接口返回业务异常码 ${String(rc)}` };
-      }
-    }
+    const badCode = findFirstNonZeroDoudianBizCode(body);
+    if (badCode) return { healed: false, reason: `自愈接口返回业务异常码 ${badCode}` };
     const candidate = typeof body.selector === "string" ? body.selector.trim() : "";
     if (!candidate || candidate.length > 200) return { healed: false, reason: "自愈模型未返回有效候选定位器" };
     if (/regex$/i.test(opts.fieldKey)) {

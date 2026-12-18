@@ -1,4 +1,4 @@
-import { WorkstationFaultError } from "@wxtz/shared";
+import { WorkstationFaultError, findFirstNonZeroDoudianBizCode } from "@wxtz/shared";
 import { isRecord } from "../fsUtils.ts";
 import { DOUDIAN_STOCK_WRITE_URL_RE } from "../rules/doudianRiskRules.ts";
 import { RISK_CLASSIFIER_JS, classifyDoudianApiRisk } from "./riskGuard.ts";
@@ -70,24 +70,18 @@ function evaluateStockDrawerSaveResponse(resp) {
   if (typeof body._parseError === "string" && body._parseError) {
     return { matched: true, confirmed: false, error: "抖店库存保存响应解析失败：" + body._parseError };
   }
-  const fields = [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code];
-  let presentCount = 0;
-  for (const raw of fields) {
-    if (raw === undefined || raw === null) continue;
-    const cs = String(raw).trim();
-    if (!cs) continue;
-    presentCount++;
-    if (cs !== "0") {
-      const msg = String(body.msg ?? body.message ?? body.sub_msg ?? "").trim();
-      return {
-        matched: true,
-        confirmed: false,
-        error: msg ? (msg + " (biz_code_" + cs + ")") : ("抖店库存保存返回错误码 biz_code_" + cs),
-      };
-    }
-  }
-  if (presentCount === 0) {
+  const codes = extractDoudianBizCodes(body);
+  if (codes.length === 0) {
     return { matched: true, confirmed: false, error: "抖店库存保存接口响应缺少状态码字段" };
+  }
+  const badCode = firstNonZeroDoudianBizCode(body);
+  if (badCode) {
+    const msg = String(body.msg ?? body.message ?? body.sub_msg ?? "").trim();
+    return {
+      matched: true,
+      confirmed: false,
+      error: msg ? (msg + " (biz_code_" + badCode + ")") : ("抖店库存保存返回错误码 biz_code_" + badCode),
+    };
   }
   return { matched: true, confirmed: true };
 }
@@ -145,14 +139,11 @@ export const classifyCapturedResponseRisk = compiledGuards.classifyCapturedRespo
 export const evaluateStockDrawerSaveResponse = compiledGuards.evaluateStockDrawerSaveResponse;
 
 export function assertBizOk(obj: Record<string, unknown>, label: string, noun: string, failMsg: string): void {
-  for (const errCode of [obj.err_no, obj.errno, obj.st, obj.code, obj.status_code, obj.sub_code]) {
-    if (errCode === undefined || errCode === null) continue;
-    const codeStr = String(errCode).trim();
-    if (codeStr && codeStr !== "0") {
-      const msg = String(obj.msg ?? obj.message ?? obj.sub_msg ?? "").trim();
-      const codeTag = `biz_code_${codeStr}`;
-      throw new Error(`${label}${noun}接口返回错误（${msg ? `${msg} · ${codeTag}` : codeTag}），${failMsg}`);
-    }
+  const codeStr = findFirstNonZeroDoudianBizCode(obj);
+  if (codeStr) {
+    const msg = String(obj.msg ?? obj.message ?? obj.sub_msg ?? "").trim();
+    const codeTag = `biz_code_${codeStr}`;
+    throw new Error(`${label}${noun}接口返回错误（${msg ? `${msg} · ${codeTag}` : codeTag}），${failMsg}`);
   }
 }
 

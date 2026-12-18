@@ -16,6 +16,7 @@ export * from "./crochetValidator.ts";
 export * from "./shippingSchedule.ts";
 export * from "./channelPort.ts";
 export * from "./doudian/types.ts";
+export * from "./doudian/bizCode.ts";
 export * from "./doudian/rulesCore.ts";
 export * from "./doudian/faultClassifier.ts";
 export * from "./doudian/orderIdentity.ts";

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  extractDoudianBizCodeEntries,
   extractDoudianOrderTags,
   extractWeaverShortCode,
   matchesWeaverAddressOption,
@@ -54,15 +55,13 @@ function assertOpenApiResponseOk(res: unknown, method?: string): void {
   if (!res || typeof res !== "object" || Array.isArray(res)) {
     throw new Error(`${prefix} 响应体为空或非对象，按 Fail-Closed 中止`);
   }
-  const obj = res as { err_no?: unknown; errno?: unknown; st?: unknown; status_code?: unknown; code?: unknown; sub_code?: unknown; msg?: unknown; message?: unknown; sub_msg?: unknown };
+  const obj = res as { msg?: unknown; message?: unknown; sub_msg?: unknown };
   const detail = String(obj.sub_msg ?? obj.msg ?? obj.message ?? "调用失败");
-  for (const [label, val] of [["err_no", obj.err_no], ["errno", obj.errno], ["st", obj.st], ["status_code", obj.status_code], ["sub_code", obj.sub_code]] as const) {
-    if (val === undefined || val === null) continue;
-    const s = String(val).trim();
-    if (s !== "" && s !== "0") throw new Error(`${prefix} [${label}=${s}] ${detail}`);
-  }
-  const codeStr = obj.code === undefined || obj.code === null ? "" : String(obj.code).trim();
-  if (codeStr !== "" && codeStr !== "0" && codeStr !== "10000") throw new Error(`${prefix} [${codeStr}] ${detail}`);
+  const entries = extractDoudianBizCodeEntries(res);
+  const nonCodeFail = entries.find((e) => e.field !== "code" && e.value !== "0");
+  if (nonCodeFail) throw new Error(`${prefix} [${nonCodeFail.field}=${nonCodeFail.value}] ${detail}`);
+  const codeFail = entries.find((e) => e.field === "code" && e.value !== "0" && e.value !== "10000");
+  if (codeFail) throw new Error(`${prefix} [${codeFail.value}] ${detail}`);
 }
 
 export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, fetchImpl: typeof fetch = fetch): DoudianOpenApiTransport {

@@ -1,4 +1,4 @@
-import { CANCELLED_DOUDIAN_TRACK_STATUSES, normalizeCarrierCode } from "@wxtz/shared";
+import { CANCELLED_DOUDIAN_TRACK_STATUSES, findFirstNonZeroDoudianBizCode, normalizeCarrierCode } from "@wxtz/shared";
 import { isRecord } from "../fsUtils.ts";
 import { failedOutcome, okOutcome, unknownOutcome, type Outcome } from "../outcome.ts";
 import {
@@ -326,9 +326,7 @@ export function processRpcBookingResult(
   };
 
   const body = bookRes.body;
-  const rawCode = [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code]
-    .map((v) => (v === undefined || v === null ? "" : String(v).trim()))
-    .find((s) => Boolean(s) && s !== "0");
+  const rawCode = findFirstNonZeroDoudianBizCode(body);
   const data = isRecord(body.data) ? body.data : {};
   const successFetch = Array.isArray(data.success_fetch_tracking_no_list) ? data.success_fetch_tracking_no_list : [];
   const successDeliver = Array.isArray(data.success_deliver_list) ? data.success_deliver_list : [];

@@ -1,3 +1,4 @@
+import { DOUDIAN_BIZ_CODE_JS_SNIPPET } from "@wxtz/shared";
 import { asPosInt } from "../fsUtils.ts";
 import {
   DOUDIAN_AUTH_REDIRECT_URL_RE,
@@ -18,6 +19,7 @@ export interface DoudianApiRiskClassification { kind: DoudianApiRiskKind; reason
 export interface DoudianApiRiskInput { status?: number; verifyHeader?: string | null; body?: unknown; vcIsRender?: boolean; }
 
 export const RISK_CLASSIFIER_JS = `
+${DOUDIAN_BIZ_CODE_JS_SNIPPET}
 const AUTH_CODE_SET = new Set(["10005", "10008", "401", "80200", "80302"]);
 const AUTH_CODE_RE = /^6\\d{4}0901$/;
 function parseVerifyHeaderType(rawHeader) {
@@ -49,11 +51,8 @@ function classifyInPageRisk(status, verifyHeader, body, vcActive) {
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : null;
     if (body.login_code === 1 || String(body.login_code ?? "").trim() === "1") return { kind: "auth_expired", reason: "login_code_1" };
-    const codeCandidates = [body.code, body.err_no, body.errno, body.st, body.status_code, body.sub_code];
-    for (const rc of codeCandidates) {
-      if (rc === undefined || rc === null) continue;
-      const cs = String(rc).trim();
-      if (!cs || cs === "0") continue;
+    for (const cs of extractDoudianBizCodes(body)) {
+      if (cs === "0") continue;
       if (AUTH_CODE_SET.has(cs) || AUTH_CODE_RE.test(cs)) return { kind: "auth_expired", reason: "biz_code_" + cs };
       if (cs === "400012") return { kind: "captcha", reason: "biz_code_400012", verifyType: "verify_center" };
       if (cs === "400013") return { kind: "captcha", reason: "biz_code_400013", verifyType: "rate_limit" };
@@ -361,10 +360,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     let bizCode = "";
     try {
       if (r.body && typeof r.body === "object" && !Array.isArray(r.body)) {
-        const codes = [r.body.code, r.body.st, r.body.err_no, r.body.errno, r.body.status_code, r.body.sub_code]
-          .filter((v) => v !== undefined && v !== null)
-          .map((v) => String(v).trim())
-          .filter(Boolean);
+        const codes = extractDoudianBizCodes(r.body);
         bizCode = codes.find((c) => c !== "0") ?? codes[0] ?? "";
       }
     } catch {}
@@ -414,9 +410,7 @@ async function safeFetchJson(url, init = {}, timeoutMs = 15000, _csrfRetried = f
     const br = classifyInPageRisk(resp.status, vh, body, isVerifyCenterActive());
     if (br.kind === "captcha") { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: br.reason, verifyType: br.verifyType }); }
     if (br.kind === "auth_expired") { settle(); return fail({ status: resp.status, body, authRedirected: true, reason: br.reason }); }
-    const csrfCodes = body && typeof body === "object"
-      ? [body.code, body.st, body.err_no, body.errno, body.status_code, body.sub_code].filter((v) => v !== undefined && v !== null).map((v) => String(v).trim()).filter(Boolean)
-      : [];
+    const csrfCodes = extractDoudianBizCodes(body);
     if (!_csrfRetried && csrfCodes.some((cs) => cs === "10010" || CSRF_REFRESH_RE.test(cs))) {
       try {
         if (isVerifyCenterActive()) { settle(); return fail({ status: resp.status, body, captchaDetected: true, reason: "vc_is_render_before_csrf_refresh", verifyType: "captcha" }); }

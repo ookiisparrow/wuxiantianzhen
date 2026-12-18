@@ -435,3 +435,63 @@ void test("Workstation ratchet guard: R6 class bans stay <= scripts/audit/ratche
   const r6Violations = res.violations.filter((v) => v.startsWith("r6ClassBans."));
   assert.deepEqual(r6Violations, [], r6Violations.join("\n"));
 });
+
+void test("Workstation architecture guard: Doudian biz-code extraction uses single-source @wxtz/shared bizCode helpers everywhere", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const {
+    DOUDIAN_BIZ_CODE_FIELDS,
+    DOUDIAN_BIZ_CODE_JS_SNIPPET,
+    findFirstNonZeroDoudianBizCode,
+  } = await import("@wxtz/shared");
+
+  const HAND_ROLLED_BIZ_CODE_RE =
+    /\[\s*(?:[\w$?.]+\.(?:code|st|err_no|errno|status_code|sub_code)\s*,\s*){2,}[\w$?.]+\.(?:code|st|err_no|errno|status_code|sub_code)\s*\]|\b[\w$?.]+\.(?:code|st|err_no|errno|status_code|sub_code)\s*\?\?\s*[\w$?.]+\.(?:code|st|err_no|errno|status_code|sub_code)\s*\?\?\s*[\w$?.]+\.(?:code|st|err_no|errno|status_code|sub_code)/;
+
+  const scanBizCodeDup = (rel: string, rawSrc: string): string[] => {
+    const out: string[] = [];
+    const lex = lexJsTs(rawSrc);
+    const hitOuter = lex.codeNoComments.match(HAND_ROLLED_BIZ_CODE_RE);
+    if (hitOuter) {
+      out.push(`${rel}: hand-rolled Doudian biz-code list (${hitOuter[0].slice(0, 80)}); use findFirstNonZeroDoudianBizCode / extractDoudianBizCodeEntries / DOUDIAN_BIZ_CODE_JS_SNIPPET from "@wxtz/shared"`);
+    }
+    for (const tpl of lex.templateBodies) {
+      const inner = lexJsTs(tpl.raw).codeNoComments;
+      const hitInner = inner.match(HAND_ROLLED_BIZ_CODE_RE);
+      if (hitInner) {
+        out.push(`${rel}:${tpl.startLine}: hand-rolled in-page Doudian biz-code list (${hitInner[0].slice(0, 80)}); use firstNonZeroDoudianBizCode / extractDoudianBizCodes from DOUDIAN_BIZ_CODE_JS_SNIPPET`);
+      }
+    }
+    return out;
+  };
+
+  // RED proofs on real past mistakes from pre-014fa68 ariaHealer.ts and ego/riskGuard.ts
+  assert.ok(
+    scanBizCodeDup("ariaHealer.ts", `for (const rc of [body.code, body.errno, body.err_no, body.status_code]) { void rc; }`).length >= 1,
+    "Must catch hand-rolled [body.code, body.errno, body.err_no, body.status_code] array that dropped st/sub_code",
+  );
+  assert.ok(
+    scanBizCodeDup("ego/riskGuard.ts", "export const s = `const rc = r.body.code ?? r.body.st ?? r.body.err_no ?? r.body.errno;`;").length >= 1,
+    "Must catch hand-rolled in-page nullish chain that dropped status_code/sub_code",
+  );
+
+  // Behavior parity: Node & in-page snippet both detect non-zero across every canonical field
+  const inPageFn = new Function(`${DOUDIAN_BIZ_CODE_JS_SNIPPET}\nreturn firstNonZeroDoudianBizCode;`)() as (body: unknown) => string | undefined;
+  for (const field of DOUDIAN_BIZ_CODE_FIELDS) {
+    assert.equal(findFirstNonZeroDoudianBizCode({ [field]: 400012 }), "400012", `Node helper missed field ${field}`);
+    assert.equal(inPageFn({ [field]: 400012 }), "400012", `In-page snippet missed field ${field}`);
+  }
+
+  // Live codebase check across workstation + shared (excluding single-source bizCode.ts)
+  const violations: string[] = [];
+  for (const abs of walkProdTsFiles(SRC_DIR)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    violations.push(...scanBizCodeDup(`packages/workstation/src/${rel}`, fs.readFileSync(abs, "utf8")));
+  }
+  const sharedDir = path.resolve(SRC_DIR, "../../shared/src");
+  for (const abs of walkProdTsFiles(sharedDir)) {
+    const rel = path.relative(sharedDir, abs).replace(/\\/g, "/");
+    if (rel === "doudian/bizCode.ts") continue;
+    violations.push(...scanBizCodeDup(`packages/shared/src/${rel}`, fs.readFileSync(abs, "utf8")));
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
