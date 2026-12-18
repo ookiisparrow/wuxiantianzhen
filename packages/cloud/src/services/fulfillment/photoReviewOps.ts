@@ -1,0 +1,275 @@
+import {
+  COLLECTIONS, AppError, ERROR_CODES, REVIEW_REJECT_PART_TAGS, formatCstYmd,
+  type OrderPackageDoc, type PhotoReviewDoc, type ReviewDecisionDoc, type ReviewerAccountDoc,
+  type ReviewVerdict, type StyleDoc, type UserDoc,
+} from "@wxtz/shared";
+import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../../kit/alerts.ts";
+import { runBounded } from "../../kit/concurrency.ts";
+import { hashReviewerPassword, sanitizeReviewerForClient, verifyReviewerPasswordAsync, type ClientSafeReviewerDoc } from "../../kit/crypto.ts";
+import { getManyByIds, type DbAdapter, type DbReadWrite } from "../../kit/db.ts";
+import { applyFunnelReviewOutcomeTx } from "../../kit/funnelTransition.ts";
+import { reviewDecisionId, reviewerAccountId } from "../../kit/ids.ts";
+import { casPatchDoc, hasActiveAftersaleFreeze } from "../../kit/orderLifecycle.ts";
+import { compactWeaverQueue } from "../../kit/queue.ts";
+import { mustTransitionDoc, transitionDoc } from "../../kit/transition.ts";
+import type { NotificationPort } from "../../ports/index.ts";
+import { finalizeKeptStockQcApprovalTx } from "./keptStock.ts";
+
+export const MIN_REVIEWER_DWELL_MS = 2000;
+const REVIEWER_USERNAME_RE = /^[a-z0-9_-]{3,32}$/;
+const ALLOWED_REVIEW_VERDICTS: ReadonlySet<string> = new Set<ReviewVerdict>(["exquisite", "pass", "reject"]);
+const ALLOWED_REJECT_PART_TAGS: ReadonlySet<string> = new Set<string>(REVIEW_REJECT_PART_TAGS);
+const BATCH_CONCURRENCY = 16;
+
+export interface BlindPendingReviewItem {
+  _id: string;
+  scene: PhotoReviewDoc["scene"];
+  skuCode?: string;
+  skuName?: string;
+  customEmbroideryText?: string;
+  photoSlots?: PhotoReviewDoc["photoSlots"];
+  photoFileIds: string[];
+  createdAt: number;
+  slaDeadlineAt: number;
+}
+
+const isSelfReview = (reviewer: ReviewerAccountDoc, targetWeaverId: string | undefined, callerWeaverUserId?: string): boolean =>
+  Boolean(targetWeaverId && ((callerWeaverUserId && targetWeaverId === callerWeaverUserId) || (reviewer.boundUserId && targetWeaverId === reviewer.boundUserId)));
+
+async function assertReviewerActiveAndNoSelfReview(
+  db: DbAdapter, reviewerId: string, targetWeaverId?: string, callerWeaverUserId?: string, tokenVersion?: number,
+): Promise<ReviewerAccountDoc> {
+  const reviewer = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewerId);
+  if (!reviewer || reviewer.status !== "active") throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号无效或已停用");
+  if (tokenVersion !== undefined && reviewer.tokenVersion !== undefined && reviewer.tokenVersion !== tokenVersion) throw new AppError(ERROR_CODES.FORBIDDEN, "登录状态已失效，请重新登录");
+  if (isSelfReview(reviewer, targetWeaverId, callerWeaverUserId)) throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
+  return reviewer;
+}
+
+async function loadPendingReviewForReviewer(
+  db: DbAdapter, p: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number; distinguishNotFound?: boolean },
+) {
+  const [reviewer, rev] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, p.reviewerId, undefined, undefined, p.tokenVersion),
+    db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, p.reviewId),
+  ]);
+  if (p.distinguishNotFound) {
+    if (!rev) throw new AppError(ERROR_CODES.NOT_FOUND, "Review not found");
+    if (rev.status !== "pending") throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审核单已处理");
+  } else if (!rev || rev.status !== "pending") {
+    throw new AppError(ERROR_CODES.CAS_CONFLICT, "Review is no longer pending");
+  }
+  if (isSelfReview(reviewer, rev.weaverId, p.callerWeaverUserId)) throw new AppError(ERROR_CODES.FORBIDDEN, "不能审核本人提交的成品照片");
+  return { reviewer, rev };
+}
+
+const buildReviewerStats = (r: ReviewerAccountDoc, nowUtcMs: number) => ({
+  todayDone: r.todayDate === formatCstYmd(nowUtcMs) ? r.todayCount : 0,
+  totalDone: r.totalCount,
+  exquisiteCount: r.exquisiteCount,
+  passCount: r.passCount,
+  rejectCount: r.rejectCount,
+});
+
+export async function upsertReviewerAccount(
+  db: DbAdapter, params: { username: string; displayName: string; password?: string; status?: "active" | "disabled"; boundUserId?: string; nowUtcMs?: number },
+): Promise<ClientSafeReviewerDoc> {
+  const username = String(params.username ?? "").trim().toLowerCase(), displayName = String(params.displayName ?? "").trim();
+  if (!REVIEWER_USERNAME_RE.test(username)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员账号须为 3–32 位小写字母、数字、下划线或短横线");
+  if (!displayName) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员显示名称不能为空");
+  if (params.status !== undefined && params.status !== "active" && params.status !== "disabled") throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核员状态须为 active 或 disabled");
+  const now = params.nowUtcMs ?? Date.now(), id = reviewerAccountId(username), existing = await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, id);
+  if (!existing && !params.password) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "新建审核员账号须设置至少 6 位密码");
+  const nextPasswordHash = params.password !== undefined ? hashReviewerPassword(params.password) : undefined;
+  const hasBoundOverride = params.boundUserId !== undefined, nextBoundUserId = hasBoundOverride ? params.boundUserId!.trim() || undefined : undefined;
+  if (!existing) {
+    const freshDoc: ReviewerAccountDoc = {
+      _id: id, username, displayName, passwordHash: nextPasswordHash!, status: params.status ?? "active", tokenVersion: 1,
+      boundUserId: nextBoundUserId, todayCount: 0, todayDate: "", totalCount: 0, exquisiteCount: 0, passCount: 0, rejectCount: 0, createdAt: now, updatedAt: now,
+    };
+    if ((await db.insert(COLLECTIONS.REVIEWERS, freshDoc)).inserted) return sanitizeReviewerForClient(freshDoc);
+  }
+  const bumpToken = nextPasswordHash !== undefined || params.status === "disabled";
+  const upd = await db.atomicUpdate<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, id, () => true, (cur) => ({
+    ...cur, username, displayName, passwordHash: nextPasswordHash ?? cur.passwordHash, status: params.status ?? cur.status,
+    tokenVersion: bumpToken ? (cur.tokenVersion ?? 0) + 1 : (cur.tokenVersion ?? 1), boundUserId: hasBoundOverride ? nextBoundUserId : cur.boundUserId, updatedAt: now,
+  }));
+  if (!upd.updated || !upd.doc) throw new AppError(ERROR_CODES.CAS_CONFLICT, "审核员账号并发更新失败");
+  return sanitizeReviewerForClient(upd.doc);
+}
+
+export async function authenticateReviewerAccount(db: DbAdapter, params: { username: string; password: string }): Promise<ReviewerAccountDoc> {
+  const username = String(params.username ?? "").trim().toLowerCase();
+  const doc = username ? await db.get<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewerAccountId(username)) : null;
+  if (!doc || !(await verifyReviewerPasswordAsync(params.password, doc.passwordHash))) throw new AppError(ERROR_CODES.FORBIDDEN, "审核账号或密码错误");
+  if (doc.status !== "active") throw new AppError(ERROR_CODES.FORBIDDEN, "该审核账号已停用");
+  return doc;
+}
+
+export async function listPendingReviewsForReviewer(
+  db: DbAdapter, params: { reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number; nowUtcMs?: number },
+) {
+  const now = params.nowUtcMs ?? Date.now();
+  const [reviewer, allPending] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId, undefined, undefined, params.tokenVersion),
+    db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending" }),
+  ]);
+  const eligible = allPending.filter((rev) => !isSelfReview(reviewer, rev.weaverId, params.callerWeaverUserId)).sort((a, b) => a.createdAt - b.createdAt);
+  const styleMap = await getManyByIds<StyleDoc>(db, COLLECTIONS.STYLES, eligible.map((r) => r.skuCode).filter((c): c is string => Boolean(c)));
+  const pendingReviews: BlindPendingReviewItem[] = eligible.map((rev) => ({
+    _id: rev._id, scene: rev.scene, skuCode: rev.skuCode, skuName: rev.skuCode ? styleMap.get(rev.skuCode)?.name : undefined,
+    customEmbroideryText: rev.customEmbroideryText, photoSlots: rev.photoSlots, photoFileIds: rev.photoFileIds, createdAt: rev.createdAt, slaDeadlineAt: rev.slaDeadlineAt,
+  }));
+  return { reviewer: sanitizeReviewerForClient(reviewer), stats: { pendingCount: pendingReviews.length, ...buildReviewerStats(reviewer, now) }, pendingReviews };
+}
+
+export async function getBlindReviewCardForReviewer(
+  db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number },
+) {
+  const { rev } = await loadPendingReviewForReviewer(db, { ...params, distinguishNotFound: true });
+  const style = rev.skuCode ? await db.get<StyleDoc>(COLLECTIONS.STYLES, rev.skuCode) : null;
+  const { weaverId: _w, finalDecisionBy: _d, exifMeta: _e, ...safeCard } = rev;
+  return { ...safeCard, targetId: rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial" ? "funnel_redacted" : rev.targetId, skuName: style?.name };
+}
+
+async function dispatchReviewOutcomeTx(
+  tx: DbReadWrite, rev: PhotoReviewDoc, approved: boolean, rejectReason: string | undefined, now: number,
+): Promise<string | undefined> {
+  if (rev.scene === "shipment_qc") {
+    const pkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, rev.targetId);
+    if (pkg && pkg.status === "cancelled_made" && pkg.pendingStockQcAt) {
+      if (approved) await finalizeKeptStockQcApprovalTx(tx, pkg, now);
+      return undefined;
+    }
+    if (!pkg || pkg.status !== "photo_review") return undefined;
+    const rejectPatch = { queueSeq: hasActiveAftersaleFreeze(pkg) ? undefined : 0, stallPromptedAt: undefined, lastProgressAt: now };
+    await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, approved ? "awaiting_seal" : "making", approved ? { lastProgressAt: now } : rejectPatch, now, "包裹状态并发变更，请重试审核提交");
+    if (pkg.assignedWeaverId) {
+      const uUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, pkg.assignedWeaverId, () => true, (u) => {
+        if (!approved) return { ...u, qcTier: "required", updatedAt: now };
+        const nextCount = (u.completedOrderCount ?? 0) + 1;
+        return { ...u, completedOrderCount: nextCount, qcTier: nextCount >= 20 ? (u.creditScore >= 120 ? "skip" : "sampled") : (u.qcTier ?? "required"), updatedAt: now };
+      });
+      if (!uUpd.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "dispatchReviewOutcomeTx.weaverMissing", weaverId: pkg.assignedWeaverId }));
+    }
+    return !approved && pkg.assignedWeaverId ? pkg.assignedWeaverId : undefined;
+  }
+  if (rev.scene === "funnel_portfolio" || rev.scene === "funnel_trial") await applyFunnelReviewOutcomeTx(tx, rev, { approved, rejectReason, now });
+  return undefined;
+}
+
+async function notifyWeaverQcResultBestEffort(
+  db: DbAdapter,
+  notifyPort: NotificationPort | undefined,
+  rev: PhotoReviewDoc,
+  approved: boolean,
+  rejectReason?: string,
+): Promise<void> {
+  if (!notifyPort || rev.scene !== "shipment_qc" || !rev.weaverId) return;
+  const templateId = String(process.env.WXTZ_WX_TMPL_QC_RESULT ?? "").trim();
+  if (!templateId) return;
+  try {
+    const weaver = await db.get<UserDoc>(COLLECTIONS.USERS, rev.weaverId);
+    const openid = weaver?.weaverOpenid?.trim();
+    if (!openid) return;
+    await notifyPort.sendMiniProgramSubscribe({
+      app: "mp-weaver",
+      openid,
+      templateId,
+      page: approved ? `pages/submit/index?packageId=${encodeURIComponent(rev.targetId)}` : `pages/work/index?packageId=${encodeURIComponent(rev.targetId)}`,
+      data: {
+        thing1: { value: approved ? "成品审核已通过，请装袋封签" : "成品需微调返工" },
+        thing2: { value: (approved ? "请尽快贴袋码封袋寄出" : (rejectReason || "请按审核意见调整")).slice(0, 20) },
+      },
+    });
+  } catch (err) {
+    console.warn("[fulfillment] subscribe notification failed:", err);
+  }
+}
+
+export async function submitReviewerDecision(
+  db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; notifyPort?: NotificationPort; nowUtcMs?: number },
+): Promise<{ reviewStatus: PhotoReviewDoc["status"]; verdict: ReviewVerdict; decisionId: string }> {
+  if (!Number.isFinite(params.dwellMs) || params.dwellMs < MIN_REVIEWER_DWELL_MS) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "请先查看正侧两张成品图（约 2 秒）后再提交");
+  if (!ALLOWED_REVIEW_VERDICTS.has(params.verdict)) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "审核结论须为 exquisite、pass 或 reject");
+  let validTags: string[] = [];
+  if (params.verdict === "reject") {
+    if (!Array.isArray(params.partTags) || params.partTags.length === 0 || !params.partTags.every((t) => typeof t === "string" && ALLOWED_REJECT_PART_TAGS.has(t))) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "退回返工请至少勾选 1 项问题部位");
+    validTags = [...new Set(params.partTags)];
+  }
+  const now = params.nowUtcMs ?? Date.now(), { reviewer, rev } = await loadPendingReviewForReviewer(db, params);
+  const decisionId = reviewDecisionId(rev._id, reviewer._id), nextStatus: PhotoReviewDoc["status"] = params.verdict === "reject" ? "rejected" : "approved";
+  const rejectReason = params.verdict === "reject" ? validTags.join("、") : undefined, todayYmd = formatCstYmd(now);
+  const compactWeaverId = await db.transaction(async (tx) => {
+    await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, rev, nextStatus, {
+      voteCount: 1, verdict: params.verdict, rejectPartTags: params.verdict === "reject" ? validTags : undefined, rejectReason, finalDecisionBy: reviewer._id, decidedAt: now,
+    }, now, "该审照单已被其他审核员处理");
+    await tx.insert<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, {
+      _id: decisionId, reviewId: rev._id, reviewerId: reviewer._id, reviewerName: reviewer.displayName, skuCode: rev.skuCode, verdict: params.verdict, partTags: validTags, dwellMs: params.dwellMs, createdAt: now,
+    });
+    const revUpd = await tx.atomicUpdate<ReviewerAccountDoc>(COLLECTIONS.REVIEWERS, reviewer._id, () => true, (cur) => ({
+      ...cur, todayDate: todayYmd, todayCount: (cur.todayDate === todayYmd ? cur.todayCount : 0) + 1, totalCount: cur.totalCount + 1,
+      exquisiteCount: cur.exquisiteCount + (params.verdict === "exquisite" ? 1 : 0), passCount: cur.passCount + (params.verdict === "pass" ? 1 : 0), rejectCount: cur.rejectCount + (params.verdict === "reject" ? 1 : 0), updatedAt: now,
+    }));
+    if (!revUpd.updated) throw new AppError(ERROR_CODES.NOT_FOUND, `审核员账号不存在：${reviewer._id}`);
+    return dispatchReviewOutcomeTx(tx, rev, nextStatus === "approved", rejectReason, now);
+  });
+  if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
+  await notifyWeaverQcResultBestEffort(db, params.notifyPort, rev, nextStatus === "approved", rejectReason);
+  return { reviewStatus: nextStatus, verdict: params.verdict, decisionId };
+}
+
+export async function listReviewerHistory(db: DbAdapter, params: { reviewerId: string; tokenVersion?: number; limit?: number; nowUtcMs?: number }) {
+  const now = params.nowUtcMs ?? Date.now();
+  const [reviewer, decisions] = await Promise.all([
+    assertReviewerActiveAndNoSelfReview(db, params.reviewerId, undefined, undefined, params.tokenVersion),
+    db.findWhere<ReviewDecisionDoc>(COLLECTIONS.REVIEW_DECISIONS, { reviewerId: params.reviewerId }, undefined, { orderBy: { field: "createdAt", direction: "desc" }, limit: Math.min(Math.max(Math.trunc(params.limit ?? 30), 1), 100) }),
+  ]);
+  return { reviewer: sanitizeReviewerForClient(reviewer), stats: buildReviewerStats(reviewer, now), decisions };
+}
+
+export async function sweepPhotoReviewSla(
+  db: DbAdapter, nowUtcMs: number = Date.now(),
+): Promise<{ autoApproved: number; escalatedToAdmin: number; autoClosedCancelled?: number }> {
+  const overdue = await db.findWhere<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, { status: "pending", slaDeadlineAt: { $lte: nowUtcMs } });
+  if (overdue.length === 0) return { autoApproved: 0, escalatedToAdmin: 0, autoClosedCancelled: 0 };
+  const shipmentPkgIds = overdue.filter((r) => r.scene === "shipment_qc").map((r) => r.targetId);
+  const pkgMap = shipmentPkgIds.length > 0 ? await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, shipmentPkgIds) : new Map<string, OrderPackageDoc>();
+  let escalatedToAdmin = 0, autoClosedCancelled = 0;
+  await runBounded(overdue, BATCH_CONCURRENCY, async (rev) => {
+    const targetPkg = rev.scene === "shipment_qc" ? pkgMap.get(rev.targetId) : undefined;
+    if (targetPkg && (targetPkg.status === "cancelled_full" || (targetPkg.status === "cancelled_made" && !targetPkg.pendingStockQcAt))) {
+      if ((await transitionDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, "rejected", { finalDecisionBy: "system_pkg_cancelled", rejectReason: "关联订单包已取消", decidedAt: nowUtcMs }, nowUtcMs)).moved) autoClosedCancelled++;
+    } else if (!rev.slaAlertedAt && (await casPatchDoc(db, COLLECTIONS.PHOTO_REVIEWS, rev, { slaAlertedAt: nowUtcMs }, nowUtcMs, (cur) => cur.status === "pending" && !cur.slaAlertedAt)).updated) {
+      escalatedToAdmin++;
+      await ensureIdempotentAlertTicket(db, {
+        _id: `tkt_qc_sla_${rev._id}`, userId: rev.weaverId || "admin", role: "weaver", type: "order_issue", relatedId: rev.targetId, nowUtcMs, alertSeverity: "critical",
+        content: `审照单 ${rev._id}（目标 ${rev.targetId}，场景 ${rev.scene}）超过审核 SLA 未完成，已强告警运营并保留审核员队列开放，请尽快跟进`,
+      });
+      await emitAdminSystemAlert(db, {
+        alertId: `alert_qc_sla_${rev._id}`, scene: "photo_review_sla_escalated", nowUtcMs,
+        payload: { reviewId: rev._id, targetId: rev.targetId, scene: rev.scene, weaverId: rev.weaverId },
+      });
+    }
+  });
+  return { autoApproved: 0, escalatedToAdmin, autoClosedCancelled };
+}
+
+export async function adminArbitratePhotoReview(
+  db: DbAdapter, params: { reviewId: string; adminUserId: string; approve: boolean; rejectPartTags?: string[]; rejectReason?: string; notifyPort?: NotificationPort; nowUtcMs?: number },
+): Promise<{ reviewStatus: PhotoReviewDoc["status"] }> {
+  const now = params.nowUtcMs ?? Date.now(), rev = await db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, params.reviewId);
+  if (!rev || (rev.status !== "needs_admin" && rev.status !== "pending")) throw new AppError(ERROR_CODES.CAS_CONFLICT, "该审照单不在待审/待仲裁状态");
+  const nextStatus: PhotoReviewDoc["status"] = params.approve ? "approved" : "rejected";
+  const cleanRejectTags = !params.approve && Array.isArray(params.rejectPartTags) ? [...new Set(params.rejectPartTags.map((t) => String(t ?? "").trim()).filter(Boolean))] : undefined;
+  const cleanRejectReason = !params.approve ? params.rejectReason?.trim() || (cleanRejectTags?.length ? cleanRejectTags.join("、") : undefined) : undefined;
+  const compactWeaverId = await db.transaction(async (tx) => {
+    await mustTransitionDoc(tx, COLLECTIONS.PHOTO_REVIEWS, rev, nextStatus, {
+      finalDecisionBy: params.adminUserId, decidedAt: now, ...(cleanRejectTags?.length ? { rejectPartTags: cleanRejectTags } : {}), ...(cleanRejectReason ? { rejectReason: cleanRejectReason } : {}),
+    }, now, "该审照单已被其他运营人员仲裁");
+    return dispatchReviewOutcomeTx(tx, rev, params.approve, cleanRejectReason, now);
+  });
+  if (compactWeaverId) await compactWeaverQueue(db, compactWeaverId, now);
+  await notifyWeaverQcResultBestEffort(db, params.notifyPort, rev, params.approve, cleanRejectReason);
+  return { reviewStatus: nextStatus };
+}

@@ -1,13 +1,14 @@
 import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, getGd, getWeaverLocalOpenid, isWeaverLocalDev, readErrorMessage, switchWeaverLocalOpenid } from "../../utils/cloud";
 import { formatPackageForV10, formatPauseUntilLabel, shouldShowLoadError, syncWeaverTabBadges, type FormattedPackage } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
+import { toCstDate } from "../../utils/sharedPrimitives";
 
 const BLOCKING_STATUSES = new Set(["making", "photo_review", "awaiting_seal"]);
 const MAX_KEEP_KEY = "wxtz_weaver_max_keep_orders";
 
 function computePauseUntilCst(days: number, nowMs = Date.now()): number | undefined {
   if (days <= 0) return undefined;
-  const cst = new Date(nowMs + 8 * 3600_000), [y, m, d] = [cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()];
+  const cst = toCstDate(nowMs), [y, m, d] = [cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()];
   if (days === 1) return Date.UTC(y, m, d + 1, 0, 0, 0);
   const dow = cst.getUTCDay();
   return Date.UTC(y, m, d + (dow === 0 ? 1 : 8 - dow), 0, 0, 0);

@@ -119,7 +119,9 @@ export class WxCloudDbAdapter implements DbAdapter {
   private serializeIfTx<T>(op: () => Promise<T>): Promise<T> {
     if (!this.isTransaction) return op();
     const run = this.txChain.then(op, op);
-    this.txChain = run.then(() => undefined, () => undefined);
+    this.txChain = run.then(() => undefined, (err: unknown) => {
+      console.warn("[cloud:wxCloudAdapter] serialized tx op rejected:", err instanceof Error ? err.message : String(err));
+    });
     return run;
   }
   private async runTransactionWithRetry<T>(runner: (txDb: CloudDatabaseLike) => Promise<T>): Promise<T> {

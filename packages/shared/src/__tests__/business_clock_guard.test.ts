@@ -42,30 +42,19 @@ const RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {
 const MAX_TOTAL_RATCHET_COUNT = 24;
 
 const OFFSET_EXEMPT_FILES = new Set([
+  "packages/shared/src/clientPrimitives.ts",
   "packages/shared/src/cst.ts",
   "packages/shared/src/businessClock.ts",
   "packages/workstation/src/ego/sharedRulesSnippet.ts",
   "packages/admin/src/sharedDoudianRules.js",
 ]);
 
-// Exact ratchet allowlist for pre-existing hardcoded +8h CST millisecond offsets across all 6 packages.
-// Exact baseline total: 15 (measured directly from repo; Wave 4B burns to 0).
-const OFFSET_RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {
-  "packages/shared/src/doudian/csvParsers.ts": 2,
-  "packages/shared/src/doudian/extractors.ts": 1,
-  "packages/shared/src/doudian/rulesCore.ts": 2,
-  "packages/workstation/src/drivers/openApiDriver.ts": 1,
-  "packages/workstation/src/ego/riskForensics.ts": 2,
-  "packages/admin/src/douyinCsvParse.js": 2,
-  "packages/admin/src/f3b3Core.js": 1,
-  "packages/mp-weaver/pages/submit/index.ts": 1,
-  "packages/mp-weaver/pages/workbench/index.ts": 1,
-  "packages/mp-weaver/utils/format.ts": 2,
-};
-const MAX_OFFSET_RATCHET_COUNT = 15;
+// Exact ratchet allowlist for pre-existing hardcoded +8h CST millisecond offsets across all 6 packages (burned to 0).
+const OFFSET_RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {};
+const MAX_OFFSET_RATCHET_COUNT = 0;
 
 const SKIP_SCAN_DIRS = new Set(["node_modules", "dist", "__tests__", "__repro__", "miniprogram_npm"]);
-const SKIP_SCAN_FILES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js"]);
+const SKIP_SCAN_FILES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedPrimitives.ts"]);
 
 async function loadJsLexer(): Promise<{ lexJsTs: (src: string) => { codeNoComments: string } }> {
   const url = pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href;

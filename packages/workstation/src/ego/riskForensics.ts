@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  CST_OFFSET_MS,
+  DOUDIAN_API_ENDPOINTS,
+  formatCstYmd,
   inferEnvStageFromUrl,
   loadStagingDoudianAllowlistFromEnv,
   redactSensitiveText as sharedRedactSensitiveText,
@@ -62,7 +65,7 @@ const _forensicsSnap = await (async () => {
   if (${JSON.stringify(Boolean(cleanDir))} && (${captchaCondExpr})) {
     try {
       const pathMod = await import("node:path"), tsNow = Date.now();
-      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + 8 * 3600_000).toISOString().slice(0, 10));
+      const shotDir = pathMod.join(${JSON.stringify(cleanDir)}, new Date(tsNow + ${CST_OFFSET_MS}).toISOString().slice(0, 10));
       fs.mkdirSync(shotDir, { recursive: true });
       const shotFile = pathMod.join(shotDir, "cap_" + tsNow + ".png");
       if (typeof page.screenshot === "function") { await page.screenshot({ path: shotFile, timeout: 4000 }); if (fs.existsSync(shotFile)) screenshotPath = shotFile; }
@@ -75,7 +78,7 @@ const _forensicsSnap = await (async () => {
 export const OUTBOUND_RATE_WINDOW_GUARD_MS = 350;
 export const DEFAULT_OUTBOUND_RATE_BUDGET: Readonly<OutboundRateBudgetConfig> = {
   maxPer10s: 6, maxPer60s: 25, maxHeavyGoodsPer60s: 4,
-  heavyPathPrefixes: ["/product/tproduct/previewOnline", "/stock/manage/edit", "/product/tproduct/updateStock", "/product/tproduct/create"],
+  heavyPathPrefixes: [DOUDIAN_API_ENDPOINTS.productPreviewOnline, "/stock/manage/edit", "/product/tproduct/updateStock", DOUDIAN_API_ENDPOINTS.productCreate],
 };
 export interface FlightRecordEntry {
   ts: number; method: string; path: string; status: number; durationMs: number;
@@ -126,7 +129,6 @@ const EXACT_LOOPBACK_HOSTS = new Set([
 const finNum = (v: unknown, fb = 0): number => (typeof v === "number" && Number.isFinite(v) ? v : fb);
 const optNum = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 const decodeSafe = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
-const formatCstDateFolder = (tsMs: number): string => new Date(tsMs + 8 * 3600_000).toISOString().slice(0, 10);
 
 function isLoopbackOrUnspecifiedHostname(rawHostname: string): boolean {
   const norm = rawHostname.trim().toLowerCase().replace(/\.+$/, "");
@@ -610,7 +612,7 @@ export class RiskForensicsStore {
   getFlightBuffer(): FlightRecordEntry[] { return this.flightBuffer.map((e) => ({ ...e })); }
 
   private incidentPath(triggeredAt: number, incidentId: string): string {
-    return path.join(this.incidentsDir!, formatCstDateFolder(triggeredAt), `${incidentId}.json`);
+    return path.join(this.incidentsDir!, formatCstYmd(triggeredAt), `${incidentId}.json`);
   }
   private readIndexLines(indexPath: string): string[] {
     return fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8").split("\n").filter((l) => l.trim().length > 0) : [];

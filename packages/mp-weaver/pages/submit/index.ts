@@ -1,6 +1,7 @@
 import { accumulateWeaverSubscribeQuota, callWeaverCloud, fetchWeaverDashboard, isWeaverLocalDev, readErrorCode, readErrorMessage } from "../../utils/cloud";
 import { computeLocalDouyinPickupEtaText, formatPackageForV10, safeDecodeQueryParam, shortBagTail, shouldShowLoadError } from "../../utils/format";
 import { chooseAndUploadPhoto, createWeaverPage, formatAddrLine, nextReqSeq, runBusy, scanCodeWithFallback } from "../../utils/pageKit";
+import { toCstDate } from "../../utils/sharedPrimitives";
 
 type SubmitStep = "front" | "side" | "photo_wait" | "seal" | "pickup" | "self_ship" | "douyin_wait" | "done";
 type PhotoSlotKey = "frontOnScaleCard" | "sidePlumpness" | "sealedPhotoFileId";
@@ -46,7 +47,7 @@ function inferCarrierCodeFromTracking(rawTrackingNo: string): string {
 }
 
 function computeDynamicPickupWindows(nowMs = Date.now()): { windowOptions: string[]; defaultWindow: string } {
-  const cst = new Date(nowMs + 8 * 3600_000);
+  const cst = toCstDate(nowMs);
   const mins = cst.getUTCHours() * 60 + cst.getUTCMinutes();
   const options: string[] = [];
   if (mins < 9 * 60 + 30) options.push("今天 10:00-12:00");

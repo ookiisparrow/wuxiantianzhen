@@ -57,6 +57,11 @@ function ensureMpTsHooks() {
     },
   });
 }
+function importMpModule<T = any>(relFromTest: string): Promise<T> {
+  ensureMpTsHooks();
+  const abs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), relFromTest);
+  return import(pathToFileURL(abs).href) as Promise<T>;
+}
 function createRouterFetch(db: InMemoryDb, ports: ReturnType<typeof createMockExternalPorts>, secret: string, getNow: () => number, onReq?: (init?: RequestInit) => void): typeof fetch {
   return (async (_u: any, init?: RequestInit) => {
     onReq?.(init);
@@ -375,7 +380,8 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
 });
 
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {
-  const { callWeaverCloud } = await import("../../../mp-weaver/utils/cloud.ts"), { callBuyerCloud, requestBuyerPayment } = await import("../../../mp-buyer/utils/cloud.ts");
+  const { callWeaverCloud } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
+  const { callBuyerCloud, requestBuyerPayment } = await importMpModule("../../../mp-buyer/utils/cloud.ts");
   const rt = createMockMpRuntime({ globalData: { localDev: { enabled: true, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", openid: "oid_local_test" } } });
   const r1 = await callWeaverCloud("weaver.dashboard", {}) as unknown as { echoedAction?: string }, r2 = await callBuyerCloud("buyer.listCatalog", {}) as unknown as { echoedAction?: string };
   let paid = false;
@@ -401,7 +407,7 @@ test("#15, #16 & #17: MiniProgram apps gate localDev by envVersion, reject empty
 });
 
 test("mp-weaver deduplicates subscribe prompts, reuses address/phone/name across pages, and runs v3 onboarding cleanly", async () => {
-  const { accumulateWeaverSubscribeQuota, refreshWeaverSubscribeState } = await import("../../../mp-weaver/utils/cloud.ts");
+  const { accumulateWeaverSubscribeQuota, refreshWeaverSubscribeState } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
   const rt = createMockMpRuntime({
     globalData: { subscribeTemplates: { dispatchOffer: "TPL_OFFER", reviewResult: "TPL_REVIEW", yarnDispatched: "TPL_YARN" } },
     callFunction: async ({ action }) => action === "weaver.dashboard" ? { ok: true, data: {
@@ -475,7 +481,7 @@ test("Full mp-weaver funnel closure: signup -> trial 2 photos -> Kuaidi100 cOrde
 });
 
 test("W-03 Reviewer flow in mp-weaver: 5-tap entry, login session save, ~2s dwell & reject-tag guard, and exit modal cleanup", async () => {
-  const { getReviewerSession, callReviewerCloud } = await import("../../../mp-weaver/utils/cloud.ts");
+  const { getReviewerSession, callReviewerCloud } = await importMpModule("../../../mp-weaver/utils/cloud.ts");
   const meta = { _id: "rev_acc_01", username: "rev_01", displayName: "林审核" }, hist: any[] = [];
   let queue = [{
     _id: "rev_w03_1", scene: "shipment_qc", targetId: "pkg_w03_1", skuCode: "TZ-SASA-01", skuName: "天真宝宝·奶油小熊",
@@ -749,4 +755,66 @@ test("Admin Console 3-tier DB switcher (local / staging / prod): syntax, UI cont
     if (prevLocation === undefined) delete (globalThis as any).location;
     else (globalThis as any).location = prevLocation;
   }
+});
+
+test("Architecture guard: mp-weaver and mp-buyer never redefine clientPrimitives locally outside utils/sharedPrimitives.ts", () => {
+  const SHARED_MP_PRIMITIVES = [
+    "isRecord",
+    "readErrorMessage",
+    "readErrorCode",
+    "isWeChatCancelError",
+    "normalizePhoneDigits",
+    "fenToYuanText",
+  ] as const;
+  const LOCAL_DEF_RE = new RegExp(
+    `\\b(?:function\\s+(${SHARED_MP_PRIMITIVES.join("|")})\\b|(?:const|let|var)\\s+(${SHARED_MP_PRIMITIVES.join("|")})\\s*=)`,
+    "g",
+  );
+  const scanMpPrimitiveDup = (rel: string, rawSrc: string): string[] => {
+    const { codeNoComments } = lexJsTs(rawSrc);
+    const hits: string[] = [];
+    for (const m of codeNoComments.matchAll(LOCAL_DEF_RE)) {
+      const name = m[1] || m[2];
+      hits.push(`${rel}: local ${name} definition — import/re-export from utils/sharedPrimitives.ts (synced from @wxtz/shared clientPrimitives.ts) instead`);
+    }
+    return hits;
+  };
+
+  // Negative mutation self-tests
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-weaver/utils/cloud.ts", `export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;`).length === 1,
+  );
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-buyer/utils/cloud.ts", `export function readErrorMessage(err: unknown) { return String(err || ""); }`).length === 1,
+  );
+  assert.ok(
+    scanMpPrimitiveDup("packages/mp-weaver/pages/submit/index.ts", `const fenToYuanText = (n: number) => String(n);`).length === 1,
+  );
+  assert.deepEqual(
+    scanMpPrimitiveDup("packages/mp-weaver/utils/cloud.ts", `import { isRecord, readErrorMessage } from "./sharedPrimitives";\nexport { isRecord, readErrorMessage };`),
+    [],
+  );
+
+  const SKIP_DIRS = new Set(["node_modules", "dist", "typings", "__tests__", "__repro__", "miniprogram_npm"]);
+  const walkMpCodeFiles = (dir: string): string[] => {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (SKIP_DIRS.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkMpCodeFiles(full));
+      else if (ent.isFile() && (ent.name.endsWith(".ts") || ent.name.endsWith(".js")) && !ent.name.endsWith(".d.ts")) out.push(full);
+    }
+    return out;
+  };
+
+  const violations: string[] = [];
+  for (const pkgDir of ["packages/mp-weaver", "packages/mp-buyer"]) {
+    for (const abs of walkMpCodeFiles(path.join(ROOT, pkgDir))) {
+      const rel = path.relative(ROOT, abs).replace(/\\/g, "/");
+      if (rel === `${pkgDir}/utils/sharedPrimitives.ts`) continue;
+      violations.push(...scanMpPrimitiveDup(rel, fs.readFileSync(abs, "utf8")));
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
 });

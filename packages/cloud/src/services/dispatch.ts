@@ -97,12 +97,18 @@ async function acquireDispatchTickLock(db: DbAdapter, holderId: string, now: num
   return false;
 }
 async function releaseDispatchTickLock(db: DbAdapter, holderId: string, now: number): Promise<void> {
-  const rel = await db.atomicUpdate<DispatchTickLockDoc>(
-    COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,
-    (cur) => cur.holderId === holderId || cur.value?.holderId === holderId,
-    () => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: now }),
-  ).catch(() => ({ updated: false, doc: null }));
-  if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId }));
+  let rel: { updated: boolean; doc: DispatchTickLockDoc | null } = { updated: false, doc: null };
+  let releaseErr: string | undefined;
+  try {
+    rel = await db.atomicUpdate<DispatchTickLockDoc>(
+      COLLECTIONS.CONFIG, DISPATCH_TICK_LOCK_ID,
+      (cur) => cur.holderId === holderId || cur.value?.holderId === holderId,
+      () => ({ _id: DISPATCH_TICK_LOCK_ID, holderId: "", expiresAt: 0, value: { holderId: "", expiresAt: 0 }, updatedBy: "dispatch_tick", updatedAt: now }),
+    );
+  } catch (err: unknown) {
+    releaseErr = err instanceof Error ? err.message : String(err);
+  }
+  if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "releaseDispatchTickLock.missed", holderId, ...(releaseErr ? { error: releaseErr } : {}) }));
 }
 async function emitDispatchHoldAlert(db: DbAdapter, pkg: OrderPackageDoc, reason: string, now: number): Promise<void> {
   const ticketId = pkg.lastManualResetAttempt ? `tkt_dispatch_hold_${pkg._id}_r${pkg.lastManualResetAttempt}` : `tkt_dispatch_hold_${pkg._id}`;

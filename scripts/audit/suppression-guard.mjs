@@ -20,7 +20,7 @@ export const MIN_SUPPRESSION_REASON_LEN = 4;
 export const MIN_SUPPRESSION_APPROVER_LEN = 2;
 
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist", "miniprogram_npm", ".git"]);
-const EXCLUDE_BASENAMES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js"]);
+const EXCLUDE_BASENAMES = new Set(["sharedRulesSnippet.ts", "sharedDoudianRules.js", "sharedPrimitives.ts"]);
 const JS_TS_EXT_RE = /\.(?:[cm]?[tj]s|[tj]sx)$/;
 const TEST_OR_DECL_RE = /(?:\.d\.[cm]?ts|\.test\.(?:[cm]?[tj]s|[tj]sx))$/i;
 

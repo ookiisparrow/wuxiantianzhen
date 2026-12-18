@@ -1,4 +1,5 @@
 import { escHtml, setDictEntry } from "./safeHtml.js";
+import { toCstDate } from "./sharedDoudianRules.js";
 export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
@@ -9,7 +10,7 @@ export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefi
     const raw = new URLSearchParams(String(loc.search || "")).get("wsPort") || "";
     const p = /^\d+$/.test(raw) ? Number(raw) : NaN;
     return Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : 3881;
-  } catch { return 3881; }
+  } catch (err) { console.warn("[admin] resolveLoopbackWorkstationPort failed:", errMsg(err)); return 3881; }
 }
 const _WS_PORT = resolveLoopbackWorkstationPort();
 export const WORKSTATION_HTTP = `http://127.0.0.1:${_WS_PORT}`;
@@ -77,14 +78,13 @@ export function parseBoundedInt(/** @type {unknown} */ raw, /** @type {string} *
 export const parseHHMMMinutes = (/** @type {string} */ hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + m; };
 export const byteLen = (/** @type {unknown} */ str) => [...String(str || "").trim()].reduce((n, ch) => n + ((ch.codePointAt(0) || 0) <= 0x7f ? 1 : 2), 0);
 const pad2 = (/** @type {number} */ n) => String(n).padStart(2, "0");
-const cstDate = (/** @type {number | string} */ ms) => new Date(Number(ms) + 8 * 3600_000);
 export function formatCstDateTime(/** @type {unknown} */ ms) {
   const num = Number(ms);
   if (!Number.isFinite(num) || num <= 0) return "—";
-  const d = cstDate(num);
+  const d = toCstDate(num);
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
 }
-export const formatCstHHMM = (ms = Date.now()) => { const d = cstDate(ms); return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`; };
+export const formatCstHHMM = (ms = Date.now()) => { const d = toCstDate(Number(ms)); return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`; };
 
 export function decodeJwtSubject(/** @type {string | null | undefined} */ token) {
   try {
@@ -93,10 +93,14 @@ export function decodeJwtSubject(/** @type {string | null | undefined} */ token)
     const b64 = p[1].replace(/-/g, "+").replace(/_/g, "/");
     const parsed = JSON.parse(decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)))));
     return typeof parsed?.sub === "string" ? parsed.sub : "";
-  } catch { return ""; }
+  } catch (err) { console.warn("[admin] decodeJwtSubject failed:", errMsg(err)); return ""; }
 }
 export const looksLikeJwt = (/** @type {unknown} */ s) => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(String(s || "").trim());
-export const isValidHttpUrl = (/** @type {unknown} */ s) => { try { return /^https?:$/.test(new URL(String(s || "").trim()).protocol); } catch { return false; } };
+export const isValidHttpUrl = (/** @type {unknown} */ s) => {
+  const clean = String(s || "").trim();
+  if (!clean || (typeof URL.canParse === "function" && !URL.canParse(clean))) return false;
+  try { return /^https?:$/.test(new URL(clean).protocol); } catch (err) { console.warn("[admin] isValidHttpUrl failed:", errMsg(err)); return false; }
+};
 export const localStorageGet = (/** @type {string} */ k) => { try { return typeof localStorage !== "undefined" ? localStorage.getItem(k) || "" : ""; } catch (err) { console.warn("[admin] localStorageGet failed:", errMsg(err)); return ""; } };
 export const localStorageSet = (/** @type {string} */ k, /** @type {string} */ v) => { try { if (typeof localStorage === "undefined") return; if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (err) { console.warn("[admin] localStorageSet failed:", errMsg(err)); } };
 export const storageGet = (/** @type {string} */ k) => { try { return (typeof sessionStorage !== "undefined" ? sessionStorage.getItem(k) : "") || (typeof localStorage !== "undefined" ? localStorage.getItem(k) : "") || ""; } catch (err) { console.warn("[admin] storageGet failed:", errMsg(err)); return ""; } };
@@ -404,11 +408,12 @@ export const isLoopbackOriginPage = () =>
 
 function isEquivalentLoopbackApi(/** @type {string} */ configuredUrl, /** @type {string} */ sameOriginApi) {
   if (!configuredUrl || configuredUrl === sameOriginApi) return true;
+  if (!isValidHttpUrl(configuredUrl) || !isValidHttpUrl(sameOriginApi)) return false;
   try {
     const a = new URL(configuredUrl), b = new URL(sameOriginApi);
     const loop = (/** @type {string} */ h) => h === "127.0.0.1" || h === "localhost" || h === "[::1]";
     return a.protocol === b.protocol && a.port === b.port && a.pathname === b.pathname && loop(a.hostname) && loop(b.hostname);
-  } catch { return false; }
+  } catch (err) { console.warn("[admin] isEquivalentLoopbackApi failed:", errMsg(err)); return false; }
 }
 
 export function normalizeComparableEndpoint(/** @type {unknown} */ rawUrl) {
@@ -428,10 +433,12 @@ export function hasDistinctStagingEndpoint() {
 }
 
 function isLoopbackApiUrl(/** @type {unknown} */ rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!clean || (typeof URL.canParse === "function" && !URL.canParse(clean))) return false;
   try {
-    const h = new URL(String(rawUrl || "").trim()).hostname.toLowerCase();
+    const h = new URL(clean).hostname.toLowerCase();
     return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
-  } catch { return false; }
+  } catch (err) { console.warn("[admin] isLoopbackApiUrl failed:", errMsg(err)); return false; }
 }
 
 export function getStoredStageJwt(/** @type {string} */ mode) {

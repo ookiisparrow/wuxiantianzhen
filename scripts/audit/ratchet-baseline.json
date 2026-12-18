@@ -4,9 +4,9 @@
   "maxProseCommentLines": 108,
   "swallowedErrors": {
     "shared": 3,
-    "cloud": 13,
+    "cloud": 0,
     "workstation": 148,
-    "admin": 9,
+    "admin": 0,
     "mp-weaver": 3,
     "mp-buyer": 2
   },
@@ -15,9 +15,9 @@
     "packages/workstation/src/autopilotEngine.ts": 3395,
     "packages/workstation/src/drivers/egoCdpDriver.ts": 2107,
     "packages/workstation/src/server.ts": 1909,
-    "packages/cloud/src/services/fulfillment.ts": 1404,
-    "packages/cloud/src/services/buyerMall.ts": 1196,
-    "packages/admin/src/console.js": 2153
+    "packages/cloud/src/services/fulfillment.ts": 556,
+    "packages/cloud/src/services/buyerMall.ts": 384,
+    "packages/admin/src/console.js": 544
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {

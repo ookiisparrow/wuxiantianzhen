@@ -6,6 +6,14 @@ export * from "./errors.ts";
 export * from "./outcome.ts";
 export * from "./money.ts";
 export * from "./cst.ts";
+export {
+  fenToYuanText,
+  isRecord,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+  readErrorCode,
+  readErrorMessage,
+} from "./clientPrimitives.ts";
 export * from "./businessClock.ts";
 export * from "./status.ts";
 export * from "./schemas.ts";

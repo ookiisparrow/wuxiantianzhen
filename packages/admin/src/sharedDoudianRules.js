@@ -1,8 +1,44 @@
-// AUTO-GENERATED FROM packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.
+// AUTO-GENERATED FROM packages/shared/src/clientPrimitives.ts + packages/shared/src/doudian/rulesCore.ts — DO NOT EDIT.
 // Run: node scripts/sync-shared-browser.mjs
 
+export const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const HOUR_MS = 60 * 60 * 1000;
+export const MINUTE_MS = 60 * 1000;
+
+export const toCstDate = (utcMs        )       => new Date(utcMs + CST_OFFSET_MS);
+
+export const excelSerialToCstUtcMs = (serial        )         =>
+  Math.round((serial - 25569) * DAY_MS) - CST_OFFSET_MS;
+
+export const isRecord = (v         )                               =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+export function readErrorMessage(err         , fallback = "")         {
+  if (typeof err === "string" && err) return err;
+  if (isRecord(err)) {
+    if (typeof err.message === "string" && err.message) return err.message;
+    if (typeof err.errMsg === "string" && err.errMsg) return err.errMsg;
+  }
+  return fallback;
+}
+
+export const readErrorCode = (err         )         =>
+  isRecord(err) && typeof err.code === "string" ? err.code : "";
+
+export const isWeChatCancelError = (err         )          =>
+  isRecord(err) && String(err.errMsg || err.message || "").toLowerCase().includes("cancel");
+
+export const normalizePhoneDigits = (raw        )         => {
+  const d = String(raw || "").replace(/\D+/g, "");
+  return (d.length === 13 && d.startsWith("86") ? d.slice(2) : d).slice(0, 11);
+};
+
+export const fenToYuanText = (fen                           )         =>
+  (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
+
 // Single-source pure Doudian rules shared across @wxtz/shared, @wxtz/cloud, @wxtz/workstation (Node + Chromium in-page), and @wxtz/admin.
-// MUST remain zero-import so scripts/sync-shared-browser.mjs can strip types directly for browser ESM and in-page injection.
+// MUST only import from ../clientPrimitives.ts so scripts/sync-shared-browser.mjs can strip types directly for browser ESM and in-page injection.
 
 const RULES_REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 
@@ -120,7 +156,7 @@ export function normalizeCstBillTimeText(raw                             )      
   const s = String(raw ?? "").trim();
   if (!s || s === "-" || s === "--") return "";
   const fmtCst = (utcMs        )         => {
-    const d = new Date(utcMs + 8 * 3600_000);
+    const d = toCstDate(utcMs);
     const p2 = (n        ) => String(n).padStart(2, "0");
     return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
   };
@@ -135,8 +171,7 @@ export function normalizeCstBillTimeText(raw                             )      
   if (/^\d{5}(?:\.\d+)?$/.test(s)) {
     const serial = Number(s);
     if (Number.isFinite(serial) && serial > 30000 && serial < 80000) {
-      const utcMs = Math.round((serial - 25569) * 86400_000) - 8 * 3600_000;
-      return fmtCst(utcMs);
+      return fmtCst(excelSerialToCstUtcMs(serial));
     }
   }
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/.exec(s);

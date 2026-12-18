@@ -1,5 +1,22 @@
 /// <reference path="../typings/wx.d.ts" />
 import type { BuyerCloudAction, CloudActionInput, CloudActionOutput } from "../../shared/src/contracts/cloudContracts.ts";
+import {
+  fenToYuanText,
+  isRecord,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+  readErrorCode,
+  readErrorMessage,
+} from "./sharedPrimitives";
+
+export {
+  fenToYuanText,
+  isRecord,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+  readErrorCode,
+  readErrorMessage,
+};
 
 export type BuyerSellability = NonNullable<CloudActionOutput<"buyer.listCatalog">["sellabilityByProductId"]>[string];
 export type BuyerProductRaw = CloudActionOutput<"buyer.listCatalog">["products"][number];
@@ -15,23 +32,9 @@ export type BuyerProductView = {
 export type BuyerCloudRuntimeHost = Pick<BuyerGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 
-export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-export function readErrorMessage(err: unknown, fallback = ""): string {
-  if (typeof err === "string" && err) return err;
-  if (isRecord(err)) {
-    if (typeof err.message === "string" && err.message) return err.message;
-    if (typeof err.errMsg === "string" && err.errMsg) return err.errMsg;
-  }
-  return fallback;
-}
-export const readErrorCode = (err: unknown): string => (isRecord(err) && typeof err.code === "string" ? err.code : "");
-
 export const getAppGlobal = (): BuyerGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (message: string, code?: string): Error & { code?: string } => Object.assign(new Error(message), code ? { code } : {});
-export const isWeChatCancelError = (err: unknown): boolean => isRecord(err) && String(err.errMsg || err.message || "").toLowerCase().includes("cancel");
 export const isBuyerLocalDev = (): boolean => Boolean(getAppGlobal()?.localDev?.enabled);
-export const fenToYuanText = (fen: number | undefined | null): string => (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
-export const normalizePhoneDigits = (raw: string): string => { const d = String(raw || "").replace(/\D+/g, ""); return (d.length === 13 && d.startsWith("86") ? d.slice(2) : d).slice(0, 11); };
 
 function postLocalJson<T = Record<string, unknown>>(url: string, data: Record<string, unknown>): Promise<CloudResult<T>> {
   return new Promise((resolve, reject) => wx.request({

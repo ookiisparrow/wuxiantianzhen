@@ -1,4 +1,5 @@
 import type { ExpectedSenderAddress, FourGateAssertionReport, GateCheckItem, OrderFulfillmentCard } from "./types.ts";
+import { toCstDate } from "../cst.ts";
 import { hasSyntheticChildSuffix, stripSyntheticChildSuffix } from "./orderIdentity.ts";
 import { normalizeProvinceBase } from "../regions.ts";
 import {
@@ -305,8 +306,7 @@ export function validateNewAddressForm(form: {
   return { valid: errors.length === 0, errors };
 }
 
-const cstDate = (ms: number): Date => new Date(ms + 8 * 3_600_000);
 export const formatCstHm = (tsMs: number): string => {
-  const c = cstDate(tsMs);
+  const c = toCstDate(tsMs);
   return `${pad2(c.getUTCHours())}:${pad2(c.getUTCMinutes())}`;
 };

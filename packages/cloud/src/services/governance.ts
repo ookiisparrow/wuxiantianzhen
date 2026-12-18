@@ -382,7 +382,10 @@ export async function sweepRestockWatchNotifications(
             app: "mp-buyer", openid: buyer.buyerOpenid, templateId: params.templateId ?? "TPL_RESTOCK_READY", page: "/pages/mall/index",
             data: { thing1: { value: String(watch.payload?.title ?? watch.skuCode ?? "手工挂件").slice(0, 20) }, thing2: { value: "已补货，可前往下单" } },
           })).delivered);
-        } catch { delivered = false; }
+        } catch (err: unknown) {
+          console.warn("[cloud:governance] restock subscribe send failed:", watch._id, err instanceof Error ? err.message : String(err));
+          delivered = false;
+        }
       }
       if (!delivered) {
         failedCount++;
@@ -414,7 +417,11 @@ export async function sweepOfferPreExpirySmsReminders(
     if (!claimed.updated || !claimed.doc) { skippedCount++; return; }
     const minutesLeft = String(Math.max(1, Math.ceil((off.expireAt - nowUtcMs) / MINUTE_MS)));
     let smsRes: { messageId: string; delivered?: boolean; skippedReason?: string } | null = null;
-    try { smsRes = await notifyPort.sendUrgentSms({ phone: weaver.phone, templateCode: "SMS_OFFER_EXPIRING_10M", params: { packageId: off.packageId, minutesLeft } }); } catch { smsRes = null; }
+    try { smsRes = await notifyPort.sendUrgentSms({ phone: weaver.phone, templateCode: "SMS_OFFER_EXPIRING_10M", params: { packageId: off.packageId, minutesLeft } }); }
+    catch (err: unknown) {
+      console.warn("[cloud:governance] sendUrgentSms failed:", off._id, err instanceof Error ? err.message : String(err));
+      smsRes = null;
+    }
     if (!smsRes || smsRes.delivered === false) {
       failedCount++;
       const clearUpd = await db.atomicUpdate<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, off._id, (cur) => cur.version === claimed.doc!.version && cur.smsReminderSentAt === nowUtcMs, (cur) => ({ ...cur, smsReminderSentAt: undefined, version: cur.version + 1 }));

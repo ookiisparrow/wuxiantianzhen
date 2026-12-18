@@ -21,14 +21,16 @@ const MAIN_CFG_FILENAME = "OrderSplitStock.cfg";
 const TLA_RELEASE_TAG = "v1.7.4";
 const TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88";
 
-export const SYNC_COMMIT = "531b6bb";
-export const SYNC_COVERED_SHA256 = "0303f7d3a797796d8f35ef16a5d04e432047ba60dce194e79a81e493ac413260";
+export const SYNC_COMMIT = "01514ec";
+export const SYNC_COVERED_SHA256 = "f0eaac872271f27a389de412058b9c50859a8bf4fd72c4a58626d2d44e01f9ca";
 export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/kit/stockLock.ts",
   "packages/cloud/src/kit/orderLifecycle.ts",
   "packages/cloud/src/services/douyinCsv.ts",
   "packages/cloud/src/services/douyinCsv/logisticsSync.ts",
   "packages/cloud/src/services/buyerMall.ts",
+  "packages/cloud/src/services/buyerMall/helpers.ts",
+  "packages/cloud/src/services/buyerMall/douyinAftersaleOps.ts",
   "packages/cloud/src/services/buyerMall/sweeps.ts",
   "packages/cloud/src/services/buyerPortalService.ts",
   "packages/cloud/src/runtime/routes/buyer.ts",

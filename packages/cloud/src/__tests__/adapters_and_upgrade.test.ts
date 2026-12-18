@@ -2,12 +2,26 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { registerHooks } from "node:module";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, MINUTE_MS, asFen, type LedgerEntryDoc, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, buildAppByAppIdFromEnv, buildWxPayMiniProgramPayParams, commitDouyinImport, computeCurrentMonthSalesFen, computeKuaidi100ApiSign, computeKuaidi100Signature, computeWxPayV3AuthHeader, createCloudMainHandler, createKuaidi100LogisticsPort, createMockExternalPorts, createWeChatOpenApiPorts, createWxPayV3PaymentPort, formatFenToYuanString, formatRfc3339Cst, handleKuaidi100Webhook, ledgerKeyShipFee, loadKuaidi100ConfigFromEnv, loadWeChatMiniAppConfigFromEnv, loadWxPayV3ConfigFromEnv, loadWxPayV3LegacyMerchantsFromEnv, mapCarrierToWeChatExpressCompany, maskPhoneForWeChatShipping, normalizeKuaidi100WebhookPayload, normalizePemEnv, parseKuaidi100FormBody, parsePickupWindow, parseYuanStringToFen, runDailyDueAndStockAlerts, scheduleMpPickupForShipment, shipmentId, sweepPendingWeChatShippingUploads, verifyAndDecryptWxPayV3NotificationWithKeys } from "../index.ts";
-import { initBuyerCloudRuntime } from "../../../mp-buyer/utils/cloud.ts";
-import { initWeaverCloudRuntime } from "../../../mp-weaver/utils/cloud.ts";
 import { T0, createHarness, createWxPayTestCrypto, generateRsaKeyPair, makeJsonResponse, makeMockWxCloud, makeSignedWxPayEvent, mkAddr, mkDyRow, mkOrder, mkPayment, mkPkg, mkShipment, mkStyle, mkWeaver, seedDoc } from "./_helpers.ts";
+
+let mpHooksRegistered = false;
+function ensureMpTsHooks(): void {
+  if (mpHooksRegistered) return;
+  mpHooksRegistered = true;
+  registerHooks({
+    resolve(spec, ctx, next) {
+      const ts = spec.startsWith(".") && !path.extname(spec) && ctx.parentURL
+        ? path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), `${spec}.ts`)
+        : "";
+      return ts && fs.existsSync(ts) ? next(pathToFileURL(ts).href, ctx) : next(spec, ctx);
+    },
+  });
+}
 
 test("Kuaidi100 config loader, pure money/window/form/webhook normalizers (incl. numeric codes 3/102/200/600)", () => {
   assert.equal(loadKuaidi100ConfigFromEnv({}), null);
@@ -353,13 +367,20 @@ test("Company upgrade: legalEntityId tax cap isolation, doudianShopId merge isol
   const initCalls: unknown[] = []; const sharedCtors: unknown[] = []; let sharedInits = 0;
   class FakeSharedCloud { opts: unknown; constructor(opts: unknown) { this.opts = opts; sharedCtors.push(opts); } async init() { sharedInits++; } }
   const prevWx = (globalThis as any).wx;
+  ensureMpTsHooks();
+  const buyerCloud = (await import(new URL("../../../mp-buyer/utils/cloud.ts", import.meta.url).href)) as {
+    initBuyerCloudRuntime: (gd: Record<string, unknown>) => void;
+  };
+  const weaverCloud = (await import(new URL("../../../mp-weaver/utils/cloud.ts", import.meta.url).href)) as {
+    initWeaverCloudRuntime: (gd: Record<string, unknown>) => void;
+  };
   try {
     (globalThis as any).wx = { cloud: { init: (o: unknown) => { initCalls.push(o); }, Cloud: FakeSharedCloud } };
-    initWeaverCloudRuntime({ cloudEnvId: "prod-env-01", cloudResourceAppid: "" });
+    weaverCloud.initWeaverCloudRuntime({ cloudEnvId: "prod-env-01", cloudResourceAppid: "" });
     assert.deepEqual(initCalls, [{ env: "prod-env-01", traceUser: true }]);
     assert.equal(sharedCtors.length, 0);
     const secData: Record<string, any> = { cloudEnvId: "prod-env-01", cloudResourceAppid: "wx_host_appid_01" };
-    initBuyerCloudRuntime(secData);
+    buyerCloud.initBuyerCloudRuntime(secData);
     assert.deepEqual(sharedCtors, [{ resourceAppid: "wx_host_appid_01", resourceEnv: "prod-env-01" }]);
     assert.equal(await secData._cloudInitPromise, secData._cloudInstance);
     assert.equal(sharedInits, 1);

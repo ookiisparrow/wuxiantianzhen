@@ -98,7 +98,10 @@ export async function loadWeaverDashboardData(
     findWhereChunked(db, COLLECTIONS.PHOTO_REVIEWS, "targetId", makingPkgIds, { scene: "shipment_qc", status: "rejected" }),
     funnel && (funnel.portfolioReviewId || (funnel.stage === "apply_entry" && funnel.portfolioAttempts > 0)) ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.portfolioReviewId ?? `rev_portfolio_${u._id}_${funnel.portfolioAttempts}`) : undefined,
     funnel?.trialReviewId ? db.get(COLLECTIONS.PHOTO_REVIEWS, funnel.trialReviewId) : undefined,
-    funnel ? getDefaultSampleWarehouseAddress(db).catch(() => null) : null,
+    funnel ? getDefaultSampleWarehouseAddress(db).catch((err: unknown) => {
+      console.warn("[cloud:weaverPortalService] sampleWarehouse unavailable:", err instanceof Error ? err.message : String(err));
+      return null;
+    }) : null,
   ]);
   const latestRejectByPkgId = new Map<string, Rev>();
   for (const rev of rejectedReviews) { const prev = latestRejectByPkgId.get(rev.targetId); if (!prev || (rev.decidedAt ?? rev.createdAt) > (prev.decidedAt ?? prev.createdAt)) latestRejectByPkgId.set(rev.targetId, rev); }

@@ -106,7 +106,10 @@ export function verifyReviewerPassword(password: string, storedHash: string): bo
   const p = prepareScryptCheck(password, storedHash);
   if (!p) return false;
   try { return timingSafeBufEqual(crypto.scryptSync(password, p.saltHex, 64, SCRYPT_OPTIONS), p.expectedBuf); }
-  catch { return false; }
+  catch (err: unknown) {
+    console.warn("[cloud:crypto] verifyReviewerPassword failed:", err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 export async function verifyReviewerPasswordAsync(password: string, storedHash: string): Promise<boolean> {
   const p = prepareScryptCheck(password, storedHash);
@@ -114,7 +117,10 @@ export async function verifyReviewerPasswordAsync(password: string, storedHash: 
   try {
     const derived = await new Promise<Buffer>((res, rej) => crypto.scrypt(password, p.saltHex, 64, SCRYPT_OPTIONS, (e, k) => (e ? rej(e) : res(k))));
     return timingSafeBufEqual(derived, p.expectedBuf);
-  } catch { return false; }
+  } catch (err: unknown) {
+    console.warn("[cloud:crypto] verifyReviewerPasswordAsync failed:", err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 export type ClientSafeReviewerDoc = Omit<ReviewerAccountDoc, "passwordHash">;
 export const sanitizeReviewerForClient = ({ passwordHash: _p, ...rest }: ReviewerAccountDoc): ClientSafeReviewerDoc => rest;

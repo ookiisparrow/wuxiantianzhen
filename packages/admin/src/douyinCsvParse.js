@@ -1,7 +1,9 @@
 import {
   AFTERSALE_CLOSED_SUCCESS_RE,
+  CST_OFFSET_MS,
   classifyDoudianAftersaleStage,
   classifyDoudianOrderStatus,
+  excelSerialToCstUtcMs,
   extractDoudianOrderTags,
   isCorruptedExcelOrderId,
   normalizeCarrierCodeForCsv,
@@ -356,7 +358,7 @@ export function parseCstDateTimeMs(raw) {
   if (!s || s === "-" || s === "--") return undefined;
   if (/^\d+(?:\.\d+)?$/.test(s)) {
     const n = Number(s);
-    return Number.isFinite(n) && n > 40000 && n < 60000 ? Math.round((n - 25569) * 86400e3) - 28800e3 : NaN;
+    return Number.isFinite(n) && n > 40000 && n < 60000 ? excelSerialToCstUtcMs(n) : NaN;
   }
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.\d+)?)?)?$/.exec(s);
   if (!m) return NaN;
@@ -365,7 +367,7 @@ export function parseCstDateTimeMs(raw) {
   const utc = Date.UTC(y, mo - 1, d, hh, mm, ss), dt = new Date(utc);
   const ok = dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d
     && dt.getUTCHours() === hh && dt.getUTCMinutes() === mm && dt.getUTCSeconds() === ss;
-  return ok ? utc - 28800e3 : NaN;
+  return ok ? utc - CST_OFFSET_MS : NaN;
 }
 /** @param {string} s @returns {string} */
 const unescapeXml = (s) => s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (raw, ent) => {
@@ -388,12 +390,14 @@ async function inflateRaw(compressed) {
     for (let r = await reader.read(); !r.done; r = await reader.read()) {
       total += r.value.byteLength;
       if (total > MAX_XLSX_BYTES) {
-        writeP.catch(() => {}); await reader.cancel().catch(() => {}); await writer.abort().catch(() => {});
+        writeP.catch((e) => console.warn("[xlsx] writeP cancel:", e));
+        await reader.cancel().catch((e) => console.warn("[xlsx] reader cancel:", e));
+        await writer.abort().catch((e) => console.warn("[xlsx] writer abort:", e));
         throw new Error(`解压后 .xlsx 内容超过 ${MAX_XLSX_MB}MB 限制`);
       }
       chunks.push(r.value);
     }
-  } catch (err) { writeP.catch(() => {}); throw err; }
+  } catch (err) { writeP.catch((e) => console.warn("[xlsx] writeP cleanup:", e)); throw err; }
   await writeP;
   const out = new Uint8Array(total);
   for (let off = 0, k = 0; k < chunks.length; k++) { out.set(chunks[k], off); off += chunks[k].byteLength; }

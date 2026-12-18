@@ -28,13 +28,13 @@ import { makeDispatchGroup, makeDraftSpec, makeGoodSnap, makeTransport, withTest
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXCLUDE_DIRS = new Set(["__tests__", "__repro__", "node_modules", "dist"]);
 
-function walkProdTsFiles(dir: string): string[] {
+function walkProdTsFiles(dir: string, exts: readonly string[] = [".ts"]): string[] {
   const out: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (EXCLUDE_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...walkProdTsFiles(full));
-    else if (entry.name.endsWith(".ts")) out.push(full);
+    if (entry.isDirectory()) out.push(...walkProdTsFiles(full, exts));
+    else if (exts.some((ext) => entry.name.endsWith(ext))) out.push(full);
   }
   return out.sort();
 }
@@ -630,7 +630,7 @@ void test("Workstation architecture guard: synthetic child order ID suffix logic
   const { hasSyntheticChildSuffix, stripSyntheticChildSuffix } = await import("@wxtz/shared");
 
   const INLINE_SUFFIX_RE = /\/_\\d\+\$\//;
-  const LOCAL_STRIP_DEF_RE = /\b(?:function\s+stripSyntheticChildSuffix|const\s+stripSyntheticChildSuffix\s*=)/;
+  const LOCAL_STRIP_DEF_RE = /\b(?:function\s+(?:strip|has)SyntheticChildSuffix|const\s+(?:strip|has)SyntheticChildSuffix\s*=)/;
 
   const scanSyntheticChildDup = (rel: string, rawSrc: string): string[] => {
     const out: string[] = [];
@@ -649,24 +649,26 @@ void test("Workstation architecture guard: synthetic child order ID suffix logic
   assert.ok(scanSyntheticChildDup("drivers/egoCdpDriver.ts", `const stripSyntheticChildSuffix = (oid: string): string => oid.replace(/_\\d+$/, "");`).length >= 2);
   assert.ok(scanSyntheticChildDup("selfCheck.ts", `const stripped = clean.replace(/_\\d+$/, "");`).length === 1);
   assert.ok(scanSyntheticChildDup("routes/admin.ts", `pkg.externalOrderIds.some((id) => /_\\d+$/.test(id));`).length === 1);
+  assert.ok(scanSyntheticChildDup("packages/admin/src/douyinCsvParse.js", `const stripSyntheticChildSuffix = (id) => id.replace(/_\\d+$/, "");`).length >= 2);
 
   // Behavior sanity
   assert.equal(hasSyntheticChildSuffix("6948500000000000300_2"), true);
   assert.equal(hasSyntheticChildSuffix("6948500000000000300"), false);
   assert.equal(stripSyntheticChildSuffix(" 6948500000000000300_2 "), "6948500000000000300");
 
-  // Live codebase check across shared, cloud, and workstation (excluding single-source orderIdentity.ts)
+  // Live codebase check across shared, cloud, workstation, and admin (excluding single-source orderIdentity.ts and generated sharedDoudianRules.js)
   const rootDir = path.resolve(SRC_DIR, "../../..");
-  const scanDirs = [
-    path.join(rootDir, "packages/shared/src"),
-    path.join(rootDir, "packages/cloud/src"),
-    path.join(rootDir, "packages/workstation/src"),
+  const scanSpecs: Array<{ dir: string; exts: readonly string[] }> = [
+    { dir: path.join(rootDir, "packages/shared/src"), exts: [".ts"] },
+    { dir: path.join(rootDir, "packages/cloud/src"), exts: [".ts"] },
+    { dir: path.join(rootDir, "packages/workstation/src"), exts: [".ts"] },
+    { dir: path.join(rootDir, "packages/admin/src"), exts: [".js"] },
   ];
   const violations: string[] = [];
-  for (const dir of scanDirs) {
-    for (const abs of walkProdTsFiles(dir)) {
+  for (const { dir, exts } of scanSpecs) {
+    for (const abs of walkProdTsFiles(dir, exts)) {
       const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
-      if (rel === "packages/shared/src/doudian/orderIdentity.ts") continue;
+      if (rel === "packages/shared/src/doudian/orderIdentity.ts" || rel === "packages/admin/src/sharedDoudianRules.js") continue;
       violations.push(...scanSyntheticChildDup(rel, fs.readFileSync(abs, "utf8")));
     }
   }
@@ -722,12 +724,15 @@ void test("Workstation architecture guard: canonical Doudian API endpoints come 
     scanEndpointLiterals("egoDriver.ts", "const js = `await safeFetchJson(\"/api/order/searchlist?page=0\");`;", STRICT_ENDPOINTS).length === 1,
     "Must catch hardcoded /api/order/searchlist inside template literal",
   );
+  assert.ok(
+    scanEndpointLiterals("ego/riskForensics.ts", `heavyPathPrefixes: ["/product/tproduct/previewOnline", "/product/tproduct/create"]`, ALL_ENDPOINTS).length === 2,
+    "Must catch hardcoded productPreviewOnline/productCreate literals in ego/riskForensics.ts",
+  );
 
   const violations: string[] = [];
   for (const abs of walkProdTsFiles(SRC_DIR)) {
     const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
-    const endpoints = rel === "ego/riskForensics.ts" ? STRICT_ENDPOINTS : ALL_ENDPOINTS;
-    violations.push(...scanEndpointLiterals(`packages/workstation/src/${rel}`, fs.readFileSync(abs, "utf8"), endpoints));
+    violations.push(...scanEndpointLiterals(`packages/workstation/src/${rel}`, fs.readFileSync(abs, "utf8"), ALL_ENDPOINTS));
   }
   const sharedDir = path.resolve(SRC_DIR, "../../shared/src");
   for (const abs of walkProdTsFiles(sharedDir)) {

@@ -1,9 +1,21 @@
+import {
+  CST_OFFSET_MS,
+  DAY_MS,
+  HOUR_MS,
+  MINUTE_MS,
+  excelSerialToCstUtcMs,
+  toCstDate,
+} from "./clientPrimitives.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
-export const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
-export const DAY_MS = 24 * 60 * 60 * 1000;
-export const HOUR_MS = 60 * 60 * 1000;
-export const MINUTE_MS = 60 * 1000;
-export const toCstDate = (utcMs: number): Date => new Date(utcMs + CST_OFFSET_MS);
+
+export {
+  CST_OFFSET_MS,
+  DAY_MS,
+  HOUR_MS,
+  MINUTE_MS,
+  excelSerialToCstUtcMs,
+  toCstDate,
+};
 export function formatCstYmd(utcMs: number): string {
   const d = toCstDate(utcMs);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;

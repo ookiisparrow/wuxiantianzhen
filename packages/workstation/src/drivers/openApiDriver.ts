@@ -7,6 +7,7 @@ import {
   extractWeaverShortCode,
   matchesWeaverAddressOption,
   resolveRefundFulfillmentCard,
+  toCstDate,
   validateDoudianListingDraft,
   validateNewAddressForm,
   type DispatchWaveResult,
@@ -75,7 +76,7 @@ export function createHttpDoudianOpenApiTransport(config: DoudianOpenApiConfig, 
         throw new Error("企业店抖店 OpenAPI 尚未配置 appKey / appSecret / accessToken");
       }
       const paramJson = JSON.stringify(sortCanonicalValue(paramObj));
-      const timestamp = new Date(Date.now() + 8 * 3600_000).toISOString().replace("T", " ").slice(0, 19);
+      const timestamp = toCstDate(Date.now()).toISOString().replace("T", " ").slice(0, 19);
       const sign = signDoudianOpenApiRequest({ appKey: config.appKey, appSecret: config.appSecret, method, paramJson, timestamp });
       const qs = new URLSearchParams({
         app_key: config.appKey, method, timestamp, v: "2", sign, sign_method: "hmac-sha256", access_token: config.accessToken,

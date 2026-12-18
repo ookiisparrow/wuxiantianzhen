@@ -429,7 +429,14 @@ export async function recordBagStickerReplenishment(
   let batch: BagStickerBatchResult;
   const remainingBefore = (await db.findWhere<BagStickerDoc>(COLLECTIONS.BAG_STICKERS, { weaverId, status: "unused" })).length;
   try { batch = await generateBagStickerBatch(db, { weaverId, qty, ...(explicitBatchId ? { batchId: explicitBatchId } : {}), nowUtcMs: now }); }
-  catch (err) { if (idemDocId) await db.remove(COLLECTIONS.CONFIG, idemDocId).catch(() => {}); throw err; }
+  catch (err) {
+    if (idemDocId) {
+      await db.remove(COLLECTIONS.CONFIG, idemDocId).catch((rmErr: unknown) => {
+        console.warn("[cloud:catalogAdmin] cleanup idemDoc failed:", idemDocId, rmErr instanceof Error ? rmErr.message : String(rmErr));
+      });
+    }
+    throw err;
+  }
   const remainingCountAfter = remainingBefore + batch.createdCount;
   const record: BagStickerReplenishRecord = {
     weaverId, weaverNo: batch.weaverNo, mode, qty, batchId: batch.batchId, ...(idempotencyKey ? { idempotencyKey } : {}),
@@ -509,7 +516,11 @@ export async function reassignManualHoldPackage(
       offer: offerDoc,
     };
   });
-  if (cancelledPickupTaskId && params.logisticsPort) await params.logisticsPort.cancelPickup(cancelledPickupTaskId, "manual_hold_reassign", cancelledPickupOrderId).catch(() => {});
+  if (cancelledPickupTaskId && params.logisticsPort) {
+    await params.logisticsPort.cancelPickup(cancelledPickupTaskId, "manual_hold_reassign", cancelledPickupOrderId).catch((cancelErr: unknown) => {
+      console.warn("[cloud:catalogAdmin] reassignManualHoldPackage cancelPickup failed:", cancelledPickupTaskId, cancelErr instanceof Error ? cancelErr.message : String(cancelErr));
+    });
+  }
   return txResult;
 }
 export async function releaseManualHoldPackage(

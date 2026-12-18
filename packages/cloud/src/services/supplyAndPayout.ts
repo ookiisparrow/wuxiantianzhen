@@ -635,8 +635,14 @@ export async function confirmSettlementBatchPaid(
     });
     return { paidPayees, failedPayees, settledPackages };
   } catch (err) {
-    const rel = await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined })).catch(() => ({ updated: false, doc: null }));
-    if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "confirmSettlementBatch.releaseLeaseMissed", batchId: cleanBatchId, leaseOwner }));
+    let rel: { updated: boolean; doc: SettlementBatchDoc | null } = { updated: false, doc: null };
+    let releaseErr: string | undefined;
+    try {
+      rel = await db.atomicUpdate<SettlementBatchDoc>(COLLECTIONS.SETTLEMENT_BATCHES, cleanBatchId, (cur) => cur.status === "confirming" && cur.confirmLeaseOwner === leaseOwner, (cur) => ({ ...cur, confirmLeaseOwner: undefined, confirmLeaseExpiresAt: undefined }));
+    } catch (relErr: unknown) {
+      releaseErr = relErr instanceof Error ? relErr.message : String(relErr);
+    }
+    if (!rel.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "confirmSettlementBatch.releaseLeaseMissed", batchId: cleanBatchId, leaseOwner, ...(releaseErr ? { error: releaseErr } : {}) }));
     throw err;
   }
 }

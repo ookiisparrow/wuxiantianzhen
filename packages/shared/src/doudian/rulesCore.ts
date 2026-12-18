@@ -1,5 +1,6 @@
 // Single-source pure Doudian rules shared across @wxtz/shared, @wxtz/cloud, @wxtz/workstation (Node + Chromium in-page), and @wxtz/admin.
-// MUST remain zero-import so scripts/sync-shared-browser.mjs can strip types directly for browser ESM and in-page injection.
+// MUST only import from ../clientPrimitives.ts so scripts/sync-shared-browser.mjs can strip types directly for browser ESM and in-page injection.
+import { excelSerialToCstUtcMs, toCstDate } from "../clientPrimitives.ts";
 
 const RULES_REGEX_META_RE = /[.*+?^${}()|[\]\\]/g;
 
@@ -119,7 +120,7 @@ export function normalizeCstBillTimeText(raw: string | number | undefined): stri
   const s = String(raw ?? "").trim();
   if (!s || s === "-" || s === "--") return "";
   const fmtCst = (utcMs: number): string => {
-    const d = new Date(utcMs + 8 * 3600_000);
+    const d = toCstDate(utcMs);
     const p2 = (n: number) => String(n).padStart(2, "0");
     return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
   };
@@ -134,8 +135,7 @@ export function normalizeCstBillTimeText(raw: string | number | undefined): stri
   if (/^\d{5}(?:\.\d+)?$/.test(s)) {
     const serial = Number(s);
     if (Number.isFinite(serial) && serial > 30000 && serial < 80000) {
-      const utcMs = Math.round((serial - 25569) * 86400_000) - 8 * 3600_000;
-      return fmtCst(utcMs);
+      return fmtCst(excelSerialToCstUtcMs(serial));
     }
   }
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$/.exec(s);

@@ -6,6 +6,23 @@ import type {
   WeaverCloudAction,
   WeaverDashboardPackageView,
 } from "../../shared/src/contracts/cloudContracts.ts";
+import {
+  fenToYuanText,
+  isRecord,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+  readErrorCode,
+  readErrorMessage,
+} from "./sharedPrimitives";
+
+export {
+  fenToYuanText,
+  isRecord,
+  isWeChatCancelError,
+  normalizePhoneDigits,
+  readErrorCode,
+  readErrorMessage,
+};
 
 export type WeaverAddressDoc = {
   _id?: string; contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
@@ -21,17 +38,6 @@ export type WeaverCloudRuntimeHost = Pick<WeaverGlobalData, "cloudEnvId" | "clou
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 type SubscribeState = WxSubscribeState;
 
-export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-export function readErrorMessage(err: unknown, fallback = ""): string {
-  if (typeof err === "string" && err) return err;
-  if (isRecord(err)) {
-    if (typeof err.message === "string" && err.message) return err.message;
-    if (typeof err.errMsg === "string" && err.errMsg) return err.errMsg;
-  }
-  return fallback;
-}
-export const readErrorCode = (err: unknown): string => (isRecord(err) && typeof err.code === "string" ? err.code : "");
-
 const REVIEWER_SESSION_KEY = "wxtz_reviewer_session";
 const SUB_LAST_PROMPT_KEY = "wxtz_weaver_last_sub_prompt_at";
 const SUB_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -39,9 +45,6 @@ const READ_ONLY_ACTIONS = new Set<WeaverCloudAction>(["weaver.dashboard", "weave
 
 export const getGd = (): WeaverGlobalData | undefined => (typeof getApp === "function" ? getApp()?.globalData : undefined);
 const apiErr = (msg: string, code?: string): Error & { code?: string } => Object.assign(new Error(msg), code ? { code } : {});
-export const isWeChatCancelError = (err: unknown): boolean => isRecord(err) && String(err.errMsg || err.message || "").toLowerCase().includes("cancel");
-export const normalizePhoneDigits = (raw: string): string => { const d = String(raw || "").replace(/\D+/g, ""); return (d.length === 13 && d.startsWith("86") ? d.slice(2) : d).slice(0, 11); };
-export const fenToYuanText = (fen: number | undefined | null): string => (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
 export const isWeaverLocalDev = (): boolean => Boolean(getGd()?.localDev?.enabled);
 export const getWeaverLocalOpenid = (): string => String(getGd()?.localDev?.openid || "oid_w_live_01");
 export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<CloudActionOutput<"auth.login">> =>
