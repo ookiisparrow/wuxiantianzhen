@@ -242,6 +242,8 @@ export async function reserveReadyStock(db: DbReadWrite, params: { weaverId: str
 }
 export const findStockDocIdForOrderReservation = async (db: DbAdapter, orderId: string): Promise<string | undefined> =>
   (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId)))[0]?._id;
+export const findStockDocIdsForOrderReservation = async (db: DbAdapter, orderId: string): Promise<string[]> =>
+  (await db.findWhere<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, { reservedQty: { $gt: 0 } }, (d) => d.reservations.some((r) => r.orderId === orderId))).map((d) => d._id);
 export interface CommitPaidStockReservationStrictResult { status: "committed" | "reclaimed" | "exhausted"; stockDocId?: string; weaverId?: string }
 export async function commitPaidStockReservationStrict(
   db: DbReadWrite, params: { orderId: string; packageId: string; stockDocId?: string; qty?: number; nowUtcMs?: number },

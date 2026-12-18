@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "defaultMaxFileLines": 1200,
-  "maxProseCommentLines": 109,
+  "maxProseCommentLines": 108,
   "swallowedErrors": {
     "shared": 3,
     "cloud": 13,

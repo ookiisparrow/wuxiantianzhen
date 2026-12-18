@@ -11,11 +11,11 @@ import {
   shipmentId,
   submitFinishedWork,
 } from "../index.ts";
-import { createHarness, mkDyRow, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkOrder, mkPkg, mkRefundRow, mkShipment, mkSticker, mkWeaver, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 2 [M4-03]: recordAutoReshipCancelOnly rejects stale expectedTrackingNo with CAS_CONFLICT without wiping live T2", async () => {
   const h = createHarness();
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cas_1", { channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: "usr_w_1" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cas_1", { channel: "douyin_online", status: "ready_to_ship", assignedWeaverId: "usr_w_1" }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_cas_1", { fulfillMode: "douyin_online", status: "pickup_scheduled", trackingNo: "T2_LIVE", carrierCode: "zto" }));
 
   await assert.rejects(
@@ -82,8 +82,8 @@ test("Wave 2 [M5-01]: signed_return_pending (7/11 return or arbitration) auto-un
   const pkgId = "pkg_signed_ret_1";
   const ordId = "ord_signed_ret_1";
   await h.db.put(COLLECTIONS.ORDERS, mkOrder(ordId, { channel: "douyin_online", externalOrderId: extId }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extId), orderId: ordId, packageId: pkgId, createdAt: h.now });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", extId), orderId: ordId, packageId: pkgId, createdAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, {
     channel: "douyin_online",
     status: "signed",
     orderIds: [ordId],
@@ -170,7 +170,7 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   await h.db.insert(COLLECTIONS.BAG_STICKERS, mkSticker("BAG-NEW-02", "usr_w_seal"));
 
   // 1) Resealing a package that already had a cancelled shipment with voided/old tracking numbers must preserve voidedTrackingNos!
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reseal_1", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reseal_1", {
     channel: "douyin_online",
     status: "making",
     assignedWeaverId: "usr_w_seal",
@@ -200,9 +200,9 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   // 2) Post-ship partial return on a 2-order merged package must only mark the refunded order as refunded, not the healthy sibling!
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_ret_a", { channel: "douyin_online", externalOrderId: "696300000001", status: "paid" }));
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_keep_b", { channel: "douyin_online", externalOrderId: "696300000002", status: "paid" }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000001"), orderId: "ord_ret_a", packageId: "pkg_post_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000002"), orderId: "ord_keep_b", packageId: "pkg_post_partial", createdAt: h.now });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_post_partial", {
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000001"), orderId: "ord_ret_a", packageId: "pkg_post_partial", createdAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696300000002"), orderId: "ord_keep_b", packageId: "pkg_post_partial", createdAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_post_partial", {
     channel: "douyin_online",
     status: "signed",
     assignedWeaverId: "usr_w_seal",
@@ -221,9 +221,9 @@ test("Wave 2 [M5-04]: resealing a split bag preserves voidedTrackingNos and post
   // Also test resolveInTransitReturn (return_to_weaver_stock) on partial multi-order package.
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_a", { channel: "douyin_online", externalOrderId: "696400000001", status: "paid" }));
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_int_b", { channel: "douyin_online", externalOrderId: "696400000002", status: "paid" }));
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000001"), orderId: "ord_int_a", packageId: "pkg_int_partial", createdAt: h.now });
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000002"), orderId: "ord_int_b", packageId: "pkg_int_partial", createdAt: h.now });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_int_partial", {
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000001"), orderId: "ord_int_a", packageId: "pkg_int_partial", createdAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "696400000002"), orderId: "ord_int_b", packageId: "pkg_int_partial", createdAt: h.now });
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_int_partial", {
     channel: "douyin_online",
     status: "shipped",
     assignedWeaverId: "usr_w_seal",

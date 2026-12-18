@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, MINUTE_MS, asFen, type BagStickerDoc, type OrderPackageDoc, type PhotoReviewDoc, type UserDoc, type WeaverAccountDoc } from "@wxtz/shared";
 import { isWithinDispatchWindowCst, weaverAccountId } from "../index.ts";
-import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkStock, mkWeaver, onboardWeaver, patchDoc, seedBuyerWithAddr, seedCatalog } from "./_helpers.ts";
+import { createHarness, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPkg, mkStock, mkWeaver, onboardWeaver, patchDoc, seedBuyerWithAddr, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Settings snapshot defaults, atomic updateSettings validation, protected config keys, and RBAC isolation", async () => {
   const h = createHarness();
@@ -220,7 +220,7 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   const submitAt = tNextMorning + 5000;
   const subRes = await h.weaver(openidFor(pkgOffer2.assignedWeaverId!), "weaver.submitFinishedWork", { packageId: pkgOffer2._id, photoSlots: { frontOnScaleCard: "cloud://front_sla.jpg", sidePlumpness: "cloud://side_sla.jpg" }, imageHashes: ["sla_h1", "sla_h2"] }, submitAt);
   assert.equal((await h.db.get<PhotoReviewDoc>(COLLECTIONS.PHOTO_REVIEWS, subRes.reviewId))?.slaDeadlineAt, submitAt + 5 * HOUR_MS);
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_cfg", { status: "making", assignedWeaverId: w1Id, queueSeq: 1, acceptedAt: tNextMorning, lastProgressAt: tNextMorning }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_stall_cfg", { status: "making", assignedWeaverId: w1Id, queueSeq: 1, acceptedAt: tNextMorning, lastProgressAt: tNextMorning }));
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 8 * HOUR_MS + 1000)).offers.promptedStalls, 1);
   assert.equal((await h.cron("cron.fiveMinuteWatchdog", {}, tNextMorning + 10 * HOUR_MS + 2000)).offers.reclaimedStalls, 1);
   assert.equal((await h.db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_stall_cfg"))?.status, "waiting_dispatch");
@@ -228,10 +228,10 @@ test("Live runtime enforcement: dispatchWindow, reviewSlaHours, horizons, cancel
   assert.equal((await h.cron("cron.dailyDueAndStockAlert", {}, tNextMorning)).staleStockDocIds.length, 1);
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_zj_1", w1Id, "weaver_send", { province: "浙江省", city: "杭州市" }));
   await h.db.put(COLLECTIONS.ADDRESSES, mkAddr("addr_gd_1", w2Id, "weaver_send", { province: "广东省", city: "深圳市" }));
-  for (const wid of [w1Id, w2Id]) await h.db.put<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wid), userId: wid, depositFen: asFen(0), payableBalanceFen: asFen(0), yarnPoolBalanceFen: asFen(5000), version: 1, updatedAt: h.now });
+  for (const wid of [w1Id, w2Id]) await seedDoc(h.db, COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId(wid), userId: wid, depositFen: asFen(0), payableBalanceFen: asFen(0), yarnPoolBalanceFen: asFen(5000), version: 1, updatedAt: h.now });
   assert.equal((await h.weaver("oid_w_rt1", "weaver.submitYarnClaim", { sendAddrId: "addr_zj_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 300);
   assert.equal((await h.weaver("oid_w_rt2", "weaver.submitYarnClaim", { sendAddrId: "addr_gd_1", items: [{ yarnCode: "YARN-WHITE-01", qty: 2 }] })).shippingFeeFen, 700);
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_dy_ret_cfg", { channel: "douyin_online", status: "signed", assignedWeaverId: w1Id, legalEntityId: "ltd", itemsSnapshot: [{ skuCode: "TZ-SASA-01", skuName: "sasa", qty: 1, saleType: "made_to_order", standardMin: 120, yarnBomSnapshot: [{ yarnCode: "YARN-WHITE-01", consumedG: 20 }], materialCostFen: asFen(176), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(300), weaverShipShareFen: asFen(300) }] }));
   const retRes = await h.admin("admin.recordDouyinReturnAtStation", { packageId: "pkg_dy_ret_cfg" });
   assert.deepEqual([retRes.advanceFen, retRes.remainingBalanceFen], [1400, 600]);
   await h.db.put(COLLECTIONS.ORDERS, mkOrder("ord_tax_ltd_1", { legalEntityId: "ltd", status: "paid", totalPaidFen: asFen(210_000), paidAt: h.now, createdAt: h.now }));

@@ -367,7 +367,7 @@ test("R3-M4-06 & M5-01..M5-08 & M7-01/05/06 & M8-01/02/05: Lock4 partial freight
   assert.equal(inferEnvStageFromUrl("https://prod-env.tcloudbaseapp.com/wxtz-api"), "prod");
 
   // M5-01 & M5-02 & M5-06 & M5-08
-  const h = createHarness();
+  const h = createHarness({ db: new InMemoryDb({ enforceWorldInvariants: false }) });
   await seedCatalog(h.db, { now: T0 });
   const w = mkWeaver("usr_w_m5", { pool: "live", doudianAddrSyncState: "synced", doudianShopId: "D1" });
   await h.db.insert(COLLECTIONS.USERS, w);

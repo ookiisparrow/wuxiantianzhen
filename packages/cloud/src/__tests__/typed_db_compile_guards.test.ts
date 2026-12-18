@@ -145,13 +145,14 @@ test("PACKAGE_STATUS_GROUPS has frozen non-empty valid status arrays covering al
 });
 
 test("Typed DbAdapter infers doc types when <T> is omitted and executes transactions safely", async () => {
-  const db: DbAdapter = new InMemoryDb();
+  const db: DbAdapter = new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } });
   const weaver = mkWeaver("usr_typed_1", { phone: "13955550001" });
   await db.insert(COLLECTIONS.USERS, weaver);
 
   const fetchedUser = await db.get(COLLECTIONS.USERS, "usr_typed_1");
   assert.equal(fetchedUser?.phone, "13955550001");
 
+  await db.insert(COLLECTIONS.ORDERS, mkOrder("ord_pkg_typed_1"));
   const pkg: OrderPackageDoc = mkPkg("pkg_typed_1", { assignedWeaverId: "usr_typed_1", status: "making" });
   await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
 
@@ -185,12 +186,12 @@ test("Typed DbAdapter infers doc types when <T> is omitted and executes transact
 });
 
 test("Runtime B10/B11/B13 guards enforce state-table put/remove ban, index-only queries, and append-only immutability on InMemoryDb, tx, and WxCloudDbAdapter", async () => {
-  const mem = new InMemoryDb();
+  const mem = new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } });
   const wx = new WxCloudDbAdapter(makeMockWxDb(mem));
   const pkg = mkPkg("pkg_rt_guard_1", { status: "making" });
-  const ord = mkOrder("ord_rt_guard_1");
-  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  const ord = mkOrder("ord_pkg_rt_guard_1");
   await mem.insert(COLLECTIONS.ORDERS, ord);
+  await mem.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
   const entry: LedgerEntryDoc = {
     _id: asLedgerEntryId("adj:rt_guard_1"),
     eventType: "adjustment",

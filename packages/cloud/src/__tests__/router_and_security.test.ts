@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, asFen, type OrderDoc, type OrderPackageDoc, type ShipmentDoc, type SystemConfigDoc, type UserDoc } from "@wxtz/shared";
 import { InMemoryDb, REGISTERED_CLOUD_ACTIONS, WxCloudDbAdapter, computeKuaidi100Signature, createCloudEntryMain, createCloudMainHandler, createMockExternalPorts, createTcbCloudAdapter, dispatchCloudAction, encryptBankCard, loginOrMergeUser, requestContextStorage, shipmentId, signAdminJwt, signReviewerJwt, upsertReviewerAccount, verifyAdminJwt, verifyReviewerJwt, type AuditLogDoc, type CloudBaseSdkLike, type DbAdapter, type TcbSdkLike } from "../index.ts";
-import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, TEST_SECRET, createHarness, createWxPayTestCrypto, makeMockWxCloud, makeMockWxDb, makeSignedWxPayEvent, makeTcbDatabaseFromMemory, mkAddr, mkDyRow, mkFunnel, mkOrder, mkPattern, mkPayment, mkPkg, mkReview, mkShipment, mkWeaver, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("JWT verification enforces expiry, tampering, missing token, and HMAC check before malformed header JSON parse", () => {
   const now = 1_760_000_000_000;
@@ -122,7 +122,7 @@ test("Webhook security: fail-closed missing secrets, no unsigned field bleed, RS
   ] as const) {
     assert.equal((await h.callErr(act, pl, src ? { invocationSource: src } : {})).code, ERROR_CODES.FORBIDDEN);
   }
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_bleed", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_bleed", { status: "ready_to_ship", assignedWeaverId: "usr_w_kd", reviewMode: "skip" }));
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_kd_bleed", { status: "pickup_scheduled" }));
   const salt = "kd100_test_salt_2026";
   const paramRaw = JSON.stringify({ packageId: "pkg_kd_bleed", state: "in_transit", trackingNo: "ZT_REAL_01" });
@@ -201,19 +201,19 @@ test("Router boundary parsers, server-derived mchId, credential sanitization, da
   const promSan = await h.admin("admin.promoteWeaverPool", { userId: w1._id, pool: "live" });
   assert.deepEqual([promSan.bankCardEncrypted, promSan.idCardHash, promSan.pool], [undefined, undefined, "live"]);
   for (let i = 0; i < 15; i++) {
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_signed_${i}`, {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_signed_${i}`, {
       channel: "douyin_online", poolTarget: "live", status: "signed", assignedWeaverId: w1._id, reviewMode: "skip",
       itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(400), craftFeeFen: asFen(1000), yarnPoolAccrualFen: asFen(500), weaverShipShareFen: asFen(300), saleType: "made_to_order" }],
       signedAt: h.now - (20 - i) * 1000, updatedAt: h.now - (20 - i) * 1000,
     }));
   }
-  for (let i = 0; i < 5; i++) await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_settled_${i}`, { channel: "douyin_online", poolTarget: "live", status: "settled", assignedWeaverId: w1._id, reviewMode: "skip", updatedAt: h.now + (i + 1) * 1000 }));
+  for (let i = 0; i < 5; i++) await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_settled_${i}`, { channel: "douyin_online", poolTarget: "live", status: "settled", assignedWeaverId: w1._id, reviewMode: "skip", updatedAt: h.now + (i + 1) * 1000 }));
   await h.db.insert(COLLECTIONS.RECRUIT_FUNNEL, mkFunnel(w1._id, { stage: "trial_make", trialAttempts: 1, trialReviewId: "rev_trial_rej_1", sampleAttempts: 0 }));
   await h.db.insert(COLLECTIONS.PHOTO_REVIEWS, mkReview("rev_trial_rej_1", { scene: "funnel_trial", targetId: `funnel_${w1._id}`, weaverId: w1._id, status: "rejected", verdict: "reject", voteCount: 1, rejectPartTags: ["尺寸超差"], rejectReason: "尺寸超差", version: 2, decidedAt: h.now }));
   const dash = await h.weaver("oid_w_parse", "weaver.dashboard");
   assert.deepEqual([dash.account.pendingConfirmFen, dash.incomeEntries.length, dash.funnel.trialReviewStatus, dash.funnel.trialRejected, dash.funnel.trialRejectReason], [15000, 12, "rejected", true, "尺寸超差"]);
   await h.db.put(COLLECTIONS.PATTERNS, mkPattern("pat_sasa_01", "TZ-SASA-01", { parts: [{ partName: "主体", steps: [{ rowNo: 1, text: "R1", imageFileId: "cloud://env/pat/r1.png" }] }] }));
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_making_head", { assignedWeaverId: w1._id, queueSeq: 1, status: "making", reviewMode: "skip" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_making_head", { assignedWeaverId: w1._id, queueSeq: 1, status: "making", reviewMode: "skip" }));
   const patRes = await h.weaver("oid_w_parse", "weaver.getPatternSignedUrl", { packageId: "pkg_making_head" }, {
     resolveMediaUrls: async (ids) => Object.fromEntries(ids.map((id) => [id, `https://cdn.cloudbase.real/${encodeURIComponent(id)}`])),
   });

@@ -605,7 +605,7 @@ test("P0-3.2: daily reconcile/due webhook 502 persists pending outbox and fiveMi
   process.env.WXTZ_ALERT_WEBHOOK_URL = webhookUrl;
 
   try {
-    const h = createHarness();
+    const h = createHarness({ db: new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } }) });
     const cst0900 = Date.parse("2026-12-14T09:00:00+08:00");
     const ymd = formatCstCompactYmd(cst0900);
 

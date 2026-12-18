@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { COLLECTIONS, MINUTE_MS, asNotificationId, type NotificationDoc } from "@wxtz/shared";
 import { drainAlertOutbox } from "../kit/alertExit.ts";
 import { reconcileStuckRefundingDocs } from "../services/buyerMall.ts";
-import { createHarness, mkOrder, mkPkg, mkRefund } from "./_helpers.ts";
+import { createHarness, mkOrder, mkPkg, mkRefund, seedDoc } from "./_helpers.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -157,7 +157,7 @@ test("Wave 1 [M7-03]: drainAlertOutbox filters due items past 100 future-backoff
   const orderId = "ord_refund_page_1";
   const pkgId = "pkg_refund_page_1";
   await h.db.put(COLLECTIONS.ORDERS, mkOrder(orderId));
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [orderId], status: "waiting_dispatch" }));
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pkgId, { orderIds: [orderId], status: "waiting_dispatch" }));
   for (const rid of ["ref_page_a", "ref_page_b"]) {
     await h.db.insert(COLLECTIONS.REFUNDS, mkRefund(rid, orderId, pkgId, {
       trigger: "buyer_pre_dispatch",

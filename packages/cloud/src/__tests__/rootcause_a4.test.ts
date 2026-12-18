@@ -11,7 +11,7 @@ import {
   sweepPhotoReviewSla,
   upsertReviewerAccount,
 } from "../index.ts";
-import { mkPkg, mkWeaver } from "./_helpers.ts";
+import { mkPkg, mkWeaver, seedDoc } from "./_helpers.ts";
 
 test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship at 21:30/09:30 CST and triggers after 6 pickup business hours at 12:30 CST next day", async () => {
   const db = new InMemoryDb();
@@ -31,7 +31,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
     createdAt: booked1530,
     updatedAt: booked1530,
   }));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1530", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1530", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -66,7 +66,7 @@ test("L5-01 (cloud): 15:30 CST shipment does not trigger overnight auto-reship a
   assert.equal(overdueSnap.autoReshipTasks[0]!.failedCarrierCode, "zhongtong");
 
   const booked1030 = Date.parse("2026-12-14T10:30:00+08:00");
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1030", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_1030", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",
@@ -118,7 +118,7 @@ test("L5-05 (window): 21:00 CST dispatch window endpoint is inclusive and dispat
     createdAt: t2100 - HOUR_MS,
     updatedAt: t2100 - HOUR_MS,
   }));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2100", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2100", {
     channel: "mp_wechat",
     poolTarget: "mp",
     status: "waiting_dispatch",
@@ -132,7 +132,7 @@ test("L5-05 (window): 21:00 CST dispatch window endpoint is inclusive and dispat
   assert.equal(tick2100.outsideDispatchWindow, undefined);
   assert.equal(tick2100.dispatchedCount, 1);
 
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2101", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l505_2101", {
     channel: "mp_wechat",
     poolTarget: "mp",
     status: "waiting_dispatch",
@@ -154,7 +154,7 @@ test("L5-07: late-night QC submission at 22:30 CST uses awake-hour SLA so review
   const t0830 = Date.parse("2026-12-15T08:30:00+08:00");
 
   const rev = await upsertReviewerAccount(db, { username: "rev_l507", displayName: "审图小王", password: "password123", nowUtcMs: t2230 });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l507_night", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l507_night", {
     channel: "douyin_online",
     doudianShopId: "D1",
     poolTarget: "live",

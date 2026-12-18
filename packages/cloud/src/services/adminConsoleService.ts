@@ -248,10 +248,13 @@ export async function confirmPendingAftersaleRefundWorkflow<TRes>(db: DbAdapter,
   const realIds = [...new Set([...opts.resolvedRealRefundIds, ...noteRealIds])].filter((id) => !pkg.externalOrderIds.includes(id));
   if (realIds.length > 0) {
     const cIdx = await db.get<ExternalOrderIndexDoc>(C.EXTERNAL_ORDER_INDEX, externalOrderIndexId("douyin_online", extIds[0]!));
-    for (const rid of realIds) {
-      const tk = externalOrderIndexId("douyin_online", rid);
-      if (!(await db.get(C.EXTERNAL_ORDER_INDEX, tk))) {
-        await db.put<ExternalOrderIndexDoc>(C.EXTERNAL_ORDER_INDEX, { _id: tk, orderId: cIdx?.orderId ?? `resolved_refund_${rid}`, packageId: cIdx?.packageId ?? "resolved_synthetic_refund", ...(cIdx?.parentExternalOrderId ? { parentExternalOrderId: cIdx.parentExternalOrderId } : {}), createdAt: opts.now });
+    const resolvedOrderId = cIdx?.orderId ?? pkg.orderIds[0];
+    if (resolvedOrderId) {
+      for (const rid of realIds) {
+        const tk = externalOrderIndexId("douyin_online", rid);
+        if (!(await db.get(C.EXTERNAL_ORDER_INDEX, tk))) {
+          await db.put<ExternalOrderIndexDoc>(C.EXTERNAL_ORDER_INDEX, { _id: tk, orderId: resolvedOrderId, packageId: cIdx?.packageId ?? pkg._id, ...(cIdx?.parentExternalOrderId ? { parentExternalOrderId: cIdx.parentExternalOrderId } : {}), createdAt: opts.now });
+        }
       }
     }
     if (isAmbigSynth) {

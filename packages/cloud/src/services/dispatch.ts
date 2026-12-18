@@ -651,8 +651,22 @@ export async function releaseMakingOrderVoluntarily(
   const freeHours = typeof params.cancelFreeHours === "number" && Number.isSafeInteger(params.cancelFreeHours) && params.cancelFreeHours >= 1 ? params.cancelFreeHours : 12;
   const pkg = await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, params.packageId);
   if (!pkg || pkg.assignedWeaverId !== params.weaverId || pkg.status !== "making") throw new AppError(ERROR_CODES.FORBIDDEN, "Cannot release package");
+  const priorAcceptedOffers = await db.findWhere<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, { packageId: pkg._id }, (o) => o.status === "accepted");
+  const closeAcceptedOffersTx = async (tx: DbReadWrite, curPkg: OrderPackageDoc) => {
+    const offerIds = new Set<string>(priorAcceptedOffers.map((o) => o._id));
+    if (curPkg.attemptCount >= 1) offerIds.add(dispatchOfferId(curPkg._id, curPkg.attemptCount));
+    for (const offId of offerIds) {
+      const offUpd = await tx.atomicUpdate<DispatchOfferDoc>(COLLECTIONS.DISPATCH_OFFERS, offId, (cur) => cur.status === "accepted", (cur) => ({ ...cur, status: "cancelled", respondedAt: now, version: cur.version + 1 }));
+      if (!offUpd.updated && offUpd.doc?.status === "accepted") throw new AppError(ERROR_CODES.CAS_CONFLICT, "派单邀约关闭并发冲突");
+    }
+  };
   if (pkg.earlyRefundPendingAt) {
-    await mustTransitionDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg, "cancelled_full", { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }, now, "包裹状态已变更，无法重复退单释放");
+    await db.transaction(async (tx) => {
+      const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
+      if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复退单释放");
+      await closeAcceptedOffersTx(tx, freshPkg);
+      await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "cancelled_full", { ...RECLAIM_MAKING_PATCH, earlyRefundPendingAt: undefined, aftersaleState: "resolved" as const }, now, "包裹状态已变更，无法重复退单释放");
+    });
     await compactWeaverQueue(db, params.weaverId, now);
     return { penaltyApplied: 0 };
   }
@@ -664,6 +678,7 @@ export async function releaseMakingOrderVoluntarily(
     const freshPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, pkg._id);
     if (!freshPkg || freshPkg.assignedWeaverId !== params.weaverId || freshPkg.status !== "making") throw new AppError(ERROR_CODES.CAS_CONFLICT, "包裹状态已变更，无法重复转单");
     if (hasActiveAftersaleFreeze(freshPkg)) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, "该订单当前处于买家退款售后审核冻结中，暂不可主动退回派单池");
+    await closeAcceptedOffersTx(tx, freshPkg);
     await mustTransitionDoc(tx, COLLECTIONS.ORDER_PACKAGES, freshPkg, "waiting_dispatch", RECLAIM_MAKING_PATCH, now, "包裹状态已变更，无法重复转单");
     if (penalty > 0) {
       const penUpd = await tx.atomicUpdate<UserDoc>(COLLECTIONS.USERS, params.weaverId, () => true, (u) => ({ ...u, creditScore: Math.max(0, u.creditScore - penalty), updatedAt: now }));

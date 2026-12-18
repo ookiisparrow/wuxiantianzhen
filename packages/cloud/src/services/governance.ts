@@ -297,7 +297,7 @@ export async function requestWeaverExit(
         if (liveUser.exitStatus === "exited") return;
         if (liveAcc && liveAcc.payableBalanceFen > 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "仍有待汇出的已计提工价余额，请等待批次打款完成后再申请退出");
         for (const st of verified.availableStocks) {
-          if (!(await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, st._id, (cur) => cur.reservedQty === 0, (cur) => ({ ...cur, availableQty: 0, version: cur.version + 1, updatedAt: now }))).updated) {
+          if (!(await tx.atomicUpdate<WeaverStockDoc>(COLLECTIONS.WEAVER_STOCK, st._id, (cur) => cur.reservedQty === 0, (cur) => ({ ...cur, availableQty: 0, items: cur.items.map((it) => (it.clearedAt ? it : { ...it, clearedAt: now })), version: cur.version + 1, updatedAt: now }))).updated) {
             throw new AppError(ERROR_CODES.CAS_CONFLICT, "退出期间有买家刚刚锁定了在售余货，请刷新状态后重试");
           }
         }

@@ -95,7 +95,7 @@ test("Wave 4 [M5-02 & anti-P0-1#2]: MP refund validates trigger BEFORE cancellin
   // M5-02 3-way deadlock exit: MP package already shipped + in_transit_intercept + open pending_review refund can settle via resolveInTransitReturn
   const ord2 = mkOrder("ord_w4_m502_2", { buyerUserId: buyerId, status: "paid", totalPaidFen: 5800 as any });
   const pkg2 = mkPkg("pkg_w4_m502_2", { channel: "mp_wechat", poolTarget: "mp", buyerUserId: buyerId, assignedWeaverId: weaver._id, orderIds: [ord2._id], status: "shipped", shippedAt: T0, aftersaleState: "in_transit_intercept" });
-  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: T0 };
+  const ship2: ShipmentDoc = { _id: shipmentId(pkg2._id), packageId: pkg2._id, fulfillMode: "kuaidi100_pickup", trackingNo: "YT5020002", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0 };
   const ref2: RefundDoc = { _id: asRefundId("ref_w4_m502_2"), orderId: ord2._id, packageId: pkg2._id, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: 5800 as any, weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "在途申请拦截", version: 1, createdAt: T0 + 300 };
   await putMany(h.db, [[COLLECTIONS.ORDERS, ord2], [COLLECTIONS.ORDER_PACKAGES, pkg2], [COLLECTIONS.SHIPMENTS, ship2], [COLLECTIONS.REFUNDS, ref2]]);
 

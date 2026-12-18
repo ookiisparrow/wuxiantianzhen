@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { COLLECTIONS, ERROR_CODES, asPackageId, type OrderPackageDoc, type ShipmentDoc, type TicketDoc } from "@wxtz/shared";
 import { externalOrderIndexId, shipmentId } from "../index.ts";
-import { createHarness, mkDyRow, mkPkg, mkShipment, mkWeaver, patchDoc, seedCatalog } from "./_helpers.ts";
+import { createHarness, mkDyRow, mkPkg, mkShipment, mkWeaver, patchDoc, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to_ship idempotently and enforces guards", async () => {
   const h = createHarness({ now: Date.UTC(2026, 11, 14, 4, 0, 0) });
@@ -15,7 +15,7 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
     externalOrderIds: ["6932425771616600012"],
     bagQrCode: "ZJ26101-B261211-002",
   });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg);
   const ship = mkShipment("pkg_dy_reset_1", {
     status: "pickup_scheduled",
     trackingNo: "321524506485241",
@@ -66,7 +66,7 @@ test("P0-1: admin.resetCancelledDouyinPickup resets pickup_scheduled -> ready_to
   assert.equal(res2.packageId, "pkg_dy_reset_1");
 
   // Guard: in_transit shipment cannot be reset
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, { ...pkg, _id: asPackageId("pkg_dy_transit"), status: "shipped" } satisfies OrderPackageDoc);
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, { ...pkg, _id: asPackageId("pkg_dy_transit"), status: "shipped" } satisfies OrderPackageDoc);
   await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_dy_transit", { status: "in_transit", trackingNo: "321524506485999" }));
   const badState = await h.adminErr("admin.resetCancelledDouyinPickup", { packageId: "pkg_dy_transit" });
   assert.equal(badState.code, ERROR_CODES.INVALID_STATE_TRANSITION);
@@ -137,8 +137,8 @@ test("F1: admin.importDouyinLogistics ignores stale voided trackingNo without pi
     externalOrderIds: [extId],
     bagQrCode: "ZJ26109-B261214-001",
   });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg);
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", extId),
     orderId: "ord_f1_1",
     packageId: pkg._id,
@@ -191,8 +191,8 @@ test("F1: admin.importDouyinLogistics still advances package to shipped when a v
     externalOrderIds: [extId],
     bagQrCode: "ZJ26110-B261214-001",
   });
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
-  await h.db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, pkg);
+  await seedDoc(h.db, COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", extId),
     orderId: "ord_f1_2",
     packageId: pkg._id,

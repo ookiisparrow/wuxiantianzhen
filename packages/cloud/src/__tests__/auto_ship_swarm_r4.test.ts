@@ -5,6 +5,7 @@ import {
   type LedgerEntryDoc, type OrderPackageDoc, type PackageItemSnapshot, type ShipmentDoc, type TicketDoc,
 } from "@wxtz/shared";
 import {
+  InMemoryDb,
   WxCloudDbAdapter,
   applyTaxBrakeToPlanEntry,
   checkWeaverAddressDeletePreflight,
@@ -30,8 +31,7 @@ import {
   weaverStockId,
 } from "../index.ts";
 import {
-  T0, createHarness, makeMockWxDb, mkAddr, mkOffer, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog,
-} from "./_helpers.ts";
+  T0, createHarness, makeMockWxDb, mkAddr, mkOffer, mkOrder, mkPayment, mkPkg, mkShipment, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 const mkItem = (skuCode: string, skuName: string): PackageItemSnapshot => ({
   skuCode,
@@ -188,7 +188,7 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   // M3-05: 60 older unresolved auto shipments must NOT starve a newer healthy shipment
   for (let i = 0; i < 60; i++) {
     const pid = `pkg_stuck_${i}`;
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(pid, { channel: "mp_wechat", status: "shipped", assignedWeaverId: w._id, updatedAt: T0 + i }));
     await h.db.insert(COLLECTIONS.SHIPMENTS, mkShipment(pid, { fulfillMode: "kuaidi100_pickup", status: "in_transit", carrierCode: "auto", trackingNo: `AUTO${i}`, wxShippingSyncStatus: "pending", updatedAt: T0 + i }));
   }
   const buyerM305 = mkWeaver("usr_buyer_1", { roles: ["buyer"], buyerOpenid: "oid_buyer_m305" });
@@ -220,9 +220,9 @@ test("R4-M3 & M5-04: WeChat carrier normalization/deferral, Kuaidi100 past windo
   );
 
   // M5-04: WxCloudDbAdapter transaction enforces Package×Shipment invariant
-  const mockWx = makeMockWxDb(h.db);
+  const mockWx = makeMockWxDb(new InMemoryDb({ enforceWorldInvariants: false }));
   const wxAdapter = new WxCloudDbAdapter(mockWx);
-  await wxAdapter.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
+  await seedDoc(wxAdapter, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wx_inv", { status: "ready_to_ship", aftersaleState: "cancel_pickup_pending" }));
   await wxAdapter.insert(COLLECTIONS.SHIPMENTS, mkShipment("pkg_wx_inv", { status: "in_transit" }));
   await assert.rejects(
     () => wxAdapter.transaction(async (tx) => {

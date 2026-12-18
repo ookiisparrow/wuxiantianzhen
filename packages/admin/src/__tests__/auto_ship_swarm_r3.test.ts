@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt } from "@wxtz/cloud";
-import { COLLECTIONS } from "@wxtz/shared";
+import { COLLECTIONS, ZERO_FEN } from "@wxtz/shared";
 
 const [csvMod, coreMod, viewsMod, consoleMod] = await Promise.all([
   "../douyinCsvParse.js", "../f3b3Core.js", "../f3b3Views.js", "../console.js",
@@ -225,6 +225,8 @@ test("R3 M7-01 & M8-05: Admin callAdmin setAlertWebhook & holdPackage integrate 
     assert.equal(cleared.source, "none");
     assert.equal(cleared.hasUrl, false);
 
+    await db.insert(COLLECTIONS.ORDERS, { _id: "ord_1", channel: "douyin_online", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: 0, status: "paid", createdAt: now, updatedAt: now });
+    await db.insert(COLLECTIONS.ORDERS, { _id: "ord_2", channel: "douyin_online", skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: 0, status: "paid", createdAt: now, updatedAt: now });
     await db.insert(COLLECTIONS.ORDER_PACKAGES, {
       _id: "pkg_r3_hold_1", channel: "douyin_online", status: "ready_to_ship", reviewMode: "required", isReadyStockReuse: false,
       orderIds: ["ord_1"], externalOrderIds: ["695500001"], itemsSnapshot: [], dueAt: now + 86_400_000, version: 1, createdAt: now, updatedAt: now,

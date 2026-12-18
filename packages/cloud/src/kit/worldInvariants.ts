@@ -167,7 +167,7 @@ function checkLaw2ReadyStock(
     if (stock.reservedQty !== reservedSum) {
       violations.push(`Law2: stock ${stock._id} reservedQty=${stock.reservedQty} != sum(reservations.qty)=${reservedSum}`);
     }
-    if (strictStockItems && stock.items.length > 0) {
+    if (strictStockItems && Array.isArray(stock.items) && stock.items.length > 0) {
       const activeItems = stock.items.filter((it) => !it.clearedAt).length;
       if (stock.availableQty + stock.reservedQty !== activeItems) {
         violations.push(
@@ -194,6 +194,11 @@ function checkLaw3OrderPartition(
     }
   }
   for (const pkg of packages) {
+    for (const oid of pkg.orderIds ?? []) {
+      if (!orderById.has(oid)) {
+        violations.push(`Law3: orderPackage ${pkg._id} references missing order ${oid}`);
+      }
+    }
     for (const v of checkOrderPackageDisjointAftersaleSets(pkg)) {
       violations.push(`Law3: ${v}`);
     }
@@ -353,6 +358,51 @@ function checkLaw5OffersAndBagStickers(
   }
 }
 
+export interface WorldCollectionsSnapshot {
+  ledgerEntries: readonly LedgerEntryDoc[];
+  weaverAccounts: readonly WeaverAccountDoc[];
+  settlementBatches: readonly SettlementBatchDoc[];
+  stocks: readonly WeaverStockDoc[];
+  orders: readonly OrderDoc[];
+  packages: readonly OrderPackageDoc[];
+  externalIndices: readonly ExternalOrderIndexDoc[];
+  shipments: readonly ShipmentDoc[];
+  offers: readonly DispatchOfferDoc[];
+  stickers: readonly BagStickerDoc[];
+  openTickets: readonly TicketDoc[];
+}
+
+export function checkWorldInvariantsSync(
+  snap: WorldCollectionsSnapshot,
+  opts?: WorldInvariantOptions,
+): string[] {
+  const orderById = new Map<string, OrderDoc>(snap.orders.map((o) => [o._id, o]));
+  const pkgById = new Map<string, OrderPackageDoc>(snap.packages.map((p) => [p._id, p]));
+  const violations: string[] = [];
+
+  checkLaw1LedgerAndSettlements(snap.ledgerEntries, snap.weaverAccounts, snap.settlementBatches, opts?.skipLedgerReplay === true, violations);
+  checkLaw2ReadyStock(snap.stocks, orderById, opts?.strictStockItems !== false, violations);
+  checkLaw3OrderPartition(snap.externalIndices, orderById, pkgById, snap.packages, violations);
+  checkLaw4PackageShipmentAndTracks(snap.packages, snap.shipments, snap.openTickets, opts, violations);
+  checkLaw5OffersAndBagStickers(snap.offers, snap.stickers, snap.packages, pkgById, violations);
+
+  return violations;
+}
+
+export function assertWorldInvariantsSync(
+  snap: WorldCollectionsSnapshot,
+  opts?: WorldInvariantOptions,
+): void {
+  const violations = checkWorldInvariantsSync(snap, opts);
+  if (violations.length > 0) {
+    throw new AppError(
+      ERROR_CODES.INVALID_STATE_TRANSITION,
+      `World invariants violated (${violations.length}): ${violations.join(" ; ")}`,
+      { violations },
+    );
+  }
+}
+
 export async function checkWorldInvariants(
   db: DbAdapter,
   opts?: WorldInvariantOptions,
@@ -368,7 +418,7 @@ export async function checkWorldInvariants(
     shipments,
     offers,
     stickers,
-    tickets,
+    openTickets,
   ] = await Promise.all([
     db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true),
     db.find<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, () => true),
@@ -383,17 +433,22 @@ export async function checkWorldInvariants(
     db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.status === "open" || t.status === "processing"),
   ]);
 
-  const orderById = new Map<string, OrderDoc>(orders.map((o) => [o._id, o]));
-  const pkgById = new Map<string, OrderPackageDoc>(packages.map((p) => [p._id, p]));
-  const violations: string[] = [];
-
-  checkLaw1LedgerAndSettlements(ledgerEntries, weaverAccounts, settlementBatches, opts?.skipLedgerReplay === true, violations);
-  checkLaw2ReadyStock(stocks, orderById, opts?.strictStockItems !== false, violations);
-  checkLaw3OrderPartition(externalIndices, orderById, pkgById, packages, violations);
-  checkLaw4PackageShipmentAndTracks(packages, shipments, tickets, opts, violations);
-  checkLaw5OffersAndBagStickers(offers, stickers, packages, pkgById, violations);
-
-  return violations;
+  return checkWorldInvariantsSync(
+    {
+      ledgerEntries,
+      weaverAccounts,
+      settlementBatches,
+      stocks,
+      orders,
+      packages,
+      externalIndices,
+      shipments,
+      offers,
+      stickers,
+      openTickets,
+    },
+    opts,
+  );
 }
 
 export async function assertWorldInvariants(

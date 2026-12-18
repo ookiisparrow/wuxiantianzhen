@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asUserId, asWeaverStockId, asYarnCode, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
-import { APPEND_ONLY_COLLECTIONS, InMemoryDb, STATE_MACHINE_COLLECTIONS, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
+import { COLLECTIONS, DAY_MS, ERROR_CODES, HOUR_MS, LEDGER_ACCOUNT_CODES, ZERO_FEN, AppError, asAddressId, asBagStickerId, asDispatchOfferId, asFen, asLedgerEntryId, asOrderId, asPackageId, asPatternId, asPaymentId, asPhotoReviewId, asProductId, asRecruitFunnelId, asRefundId, asSkuCode, asUserId, asWeaverStockId, asYarnCode, type AddressDoc, type AddressId, type BagStickerDoc, type CollectionName, type DispatchOfferDoc, type LedgerEntryDoc, type LedgerLine, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type PatternDoc, type PaymentDoc, type PhotoReviewDoc, type ProductDoc, type RecruitFunnelDoc, type RefundDoc, type ShipmentDoc, type StyleDoc, type UserDoc, type UserId, type WeaverAccountDoc, type WeaverStockDoc, type YarnCatalogDoc } from "@wxtz/shared";
+import { APPEND_ONLY_COLLECTIONS, InMemoryDb, STATE_MACHINE_COLLECTIONS, bagStickerId, createMockExternalPorts, dispatchCloudAction, matchesDbFilter, paymentId, recruitFunnelId, shipmentId, signAdminJwt, weaverStockId, type ApiResponse, type BaseDoc, type CloudBaseSdkLike, type CloudRequestContext, type CollectionDocMap, type DbAdapter, type DbDocInput, type DbFilter, type DouyinOrderCsvRow, type DouyinRefundCsvRow, type PuttableCollectionName, type TcbCloudDatabase, type WritableCollectionName, type WxCloudDatabase } from "../index.ts";
 
 export const TEST_SECRET = "wxtz-test-admin-jwt-secret-key-2026", TEST_BANK_KEY = "wxtz-test-bank-aes256-key-2026-min32", T0 = Date.UTC(2026, 10, 25, 2, 0, 0);
 export type ExtraCtx = number | Partial<CloudRequestContext>;
@@ -16,21 +16,113 @@ export const patchDoc = <T extends BaseDoc = never, C extends WritableCollection
 export const seedDoc = async <C extends WritableCollectionName>(
   db: DbAdapter,
   col: C,
-  doc: CollectionDocMap[C],
+  doc: DbDocInput<CollectionDocMap[C]>,
 ): Promise<void> => {
-  if (APPEND_ONLY_COLLECTIONS.has(col)) {
-    await db.insert<any>(col, doc);
+  const runSeed = async () => {
+    const enforceParents = !(db instanceof InMemoryDb && !db.isEnforcingWorldInvariants());
+    if (enforceParents && col === COLLECTIONS.ORDER_PACKAGES) {
+      const pkg = doc as unknown as OrderPackageDoc;
+      const ordStatus = pkg.status === "cancelled_full" || pkg.status === "cancelled_made" || pkg.status === "returned" || pkg.status === "quality_refunded" ? "refunded" : "paid";
+      const ids = pkg.orderIds ?? [];
+      for (let i = 0; i < ids.length; i++) {
+        const oid = ids[i]!;
+        if (!(await db.get(COLLECTIONS.ORDERS, oid))) {
+          const extId = pkg.externalOrderIds?.[i];
+          await db.put(COLLECTIONS.ORDERS, mkOrder(oid, {
+            channel: pkg.channel,
+            totalPaidFen: asFen(5800),
+            status: ordStatus,
+            createdAt: T0 - 400 * DAY_MS,
+            updatedAt: T0 - 400 * DAY_MS,
+            ...(pkg.buyerUserId ? { buyerUserId: pkg.buyerUserId } : {}),
+            ...(pkg.legalEntityId ? { legalEntityId: pkg.legalEntityId } : {}),
+            ...(extId ? { externalOrderId: extId } : {}),
+          }));
+        }
+      }
+    } else if (enforceParents && col === COLLECTIONS.EXTERNAL_ORDER_INDEX) {
+      const idx = doc as unknown as { orderId: string; packageId: string; externalOrderId?: string };
+      if (!(await db.get(COLLECTIONS.ORDERS, idx.orderId))) {
+        await db.put(COLLECTIONS.ORDERS, mkOrder(idx.orderId, {
+          channel: "douyin_online",
+          totalPaidFen: ZERO_FEN,
+          ...(idx.externalOrderId ? { externalOrderId: idx.externalOrderId } : {}),
+        }));
+      }
+      if (!(await db.get(COLLECTIONS.ORDER_PACKAGES, idx.packageId))) {
+        await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(idx.packageId, {
+          channel: "douyin_online",
+          poolTarget: "live",
+          orderIds: [idx.orderId],
+          ...(idx.externalOrderId ? { externalOrderIds: [idx.externalOrderId] } : {}),
+          status: "confirming",
+        }));
+      }
+    } else if (enforceParents && col === COLLECTIONS.WEAVER_ACCOUNTS) {
+      const acc = doc as unknown as WeaverAccountDoc;
+      if (acc.userId) {
+        const existingEntries = await db.find<LedgerEntryDoc>(COLLECTIONS.LEDGER_ENTRIES, () => true);
+        let y = 0, p = 0, d = 0;
+        for (const e of existingEntries) {
+          for (const l of e.lines) {
+            if (l.subAccountId !== acc.userId) continue;
+            const net = (l.creditFen as number) - (l.debitFen as number);
+            if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL) y += net;
+            else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE) p += net;
+            else if (l.accountCode === LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT) d += net;
+          }
+        }
+        const adjLines: LedgerLine[] = [];
+        let cashDebit = 0;
+        const pushLiab = (accountCode: LedgerLine["accountCode"], diff: number) => {
+          if (diff === 0) return;
+          cashDebit += diff;
+          adjLines.push({ accountCode, subAccountId: acc.userId, debitFen: diff < 0 ? asFen(-diff) : ZERO_FEN, creditFen: diff > 0 ? asFen(diff) : ZERO_FEN });
+        };
+        pushLiab(LEDGER_ACCOUNT_CODES.LIAB_YARN_POOL, (acc.yarnPoolBalanceFen as number) - y);
+        pushLiab(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_PAYABLE, (acc.payableBalanceFen as number) - p);
+        pushLiab(LEDGER_ACCOUNT_CODES.LIAB_WEAVER_DEPOSIT, (acc.depositFen as number) - d);
+        if (adjLines.length > 0 && cashDebit !== 0) {
+          adjLines.unshift({ accountCode: LEDGER_ACCOUNT_CODES.ASSET_BANK_CASH, debitFen: cashDebit > 0 ? asFen(cashDebit) : ZERO_FEN, creditFen: cashDebit < 0 ? asFen(-cashDebit) : ZERO_FEN });
+          await db.insert(COLLECTIONS.LEDGER_ENTRIES, {
+            _id: asLedgerEntryId(`seed_open_${acc.userId}_${existingEntries.length + 1}`),
+            eventType: "pkg_accrue",
+            bizId: `seed_${acc.userId}`,
+            payeeId: acc.userId,
+            subAccountIds: [acc.userId],
+            lines: adjLines,
+            memo: "fixture opening balance",
+            createdAt: acc.updatedAt ?? T0,
+          });
+        }
+      }
+    }
+    if (APPEND_ONLY_COLLECTIONS.has(col)) {
+      await db.insert<any>(col, doc);
+      return;
+    }
+    if (STATE_MACHINE_COLLECTIONS.has(col)) {
+      const res = await db.insert<any>(col, doc);
+      if (!res.inserted) await db.atomicUpdate<any>(col, doc._id as never, () => true, () => doc);
+      return;
+    }
+    await db.put<any>(col as PuttableCollectionName, doc);
+  };
+  if (db instanceof InMemoryDb) {
+    await db.seedBatch(runSeed);
     return;
   }
-  if (STATE_MACHINE_COLLECTIONS.has(col)) {
-    const res = await db.insert<any>(col, doc);
-    if (!res.inserted) await db.atomicUpdate<any>(col, doc._id as never, () => true, () => doc);
-    return;
-  }
-  await db.put<any>(col as PuttableCollectionName, doc);
+  await runSeed();
 };
 export const putMany = async (db: DbAdapter, items: ReadonlyArray<readonly [CollectionName, BaseDoc & Record<string, any>]>) => {
-  for (const [col, doc] of items) await seedDoc(db, col as WritableCollectionName, doc as any);
+  const run = async () => {
+    for (const [col, doc] of items) await seedDoc(db, col as WritableCollectionName, doc as any);
+  };
+  if (db instanceof InMemoryDb) {
+    await db.seedBatch(run);
+    return;
+  }
+  await run();
 };
 export function createHarness<D extends DbAdapter = InMemoryDb>(opts?: { now?: number; secret?: string; bankKey?: string; db?: D; ports?: ReturnType<typeof createMockExternalPorts>; extra?: Partial<CloudRequestContext> }) {
   const db = (opts?.db ?? new InMemoryDb()) as D, ports = opts?.ports ?? createMockExternalPorts();
@@ -129,7 +221,9 @@ function makeCloudMemoryDb(db: DbAdapter, flavor: "wx" | "tcb", hooks?: TcbHooks
         },
       };
     },
-    async runTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> { return fn(cloudDb); },
+    async runTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+      return db instanceof InMemoryDb ? db.seedBatch(() => fn(cloudDb)) : fn(cloudDb);
+    },
   };
   return cloudDb;
 }
@@ -168,7 +262,11 @@ export const mkShipment = (pkgId: string, o: Partial<ShipmentDoc> = {}): Shipmen
 export const mkPayment = (orderId: string, o: Partial<PaymentDoc> = {}): PaymentDoc => ({ _id: paymentId(asOrderId(orderId)), orderId, buyerUserId: "usr_buyer_1", mchId: "MCH_01", outTradeNo: `WXTZ_${orderId}`, amountFen: asFen(5800), status: "init", ...o });
 export const mkRefund = (id: string, orderId: string, packageId: string, o: Partial<RefundDoc> = {}): RefundDoc => ({ _id: asRefundId(id), orderId, packageId, channel: "mp_wechat", trigger: "buyer_in_making", autoApproved: false, amountFen: asFen(5800), weaverCraftPolicy: "keep_as_stock", status: "pending_review", reason: "买家取消", version: 1, createdAt: T0, ...o });
 export const mkSticker = (code: string, weaverId: string, o: Partial<BagStickerDoc> = {}): BagStickerDoc => ({ _id: bagStickerId(code), code, weaverId, batchId: "B1", status: "unused", version: 1, ...o });
-export const mkStock = (weaverId: string, skuCode = "TZ-SASA-01", o: Partial<WeaverStockDoc> = {}): WeaverStockDoc => ({ _id: weaverStockId(weaverId, skuCode), weaverId, skuCode, availableQty: 1, reservedQty: 0, reservations: [], items: [{ sourceType: "cancelled_order", createdAt: T0 }], oldestCreatedAt: T0, version: 1, updatedAt: T0, ...o });
+export const mkStock = (weaverId: string, skuCode = "TZ-SASA-01", o: Partial<WeaverStockDoc> = {}): WeaverStockDoc => {
+  const totalActive = (o.availableQty ?? 1) + (o.reservedQty ?? 0);
+  const defaultItems = o.items ?? Array.from({ length: totalActive }, () => ({ sourceType: "cancelled_order" as const, createdAt: T0 }));
+  return { _id: weaverStockId(weaverId, skuCode), weaverId, skuCode, availableQty: 1, reservedQty: 0, reservations: [], items: defaultItems, oldestCreatedAt: T0, version: 1, updatedAt: T0, ...o };
+};
 export const mkFunnel = (userId: string, o: Partial<RecruitFunnelDoc> = {}): RecruitFunnelDoc => ({ _id: recruitFunnelId(userId), userId, stage: "pending_contract", silentPool: "priority", regionCheckPassed: true, ageConfirmed: true, quizAttempts: 1, portfolioAttempts: 1, trialAttempts: 1, sampleAttempts: 1, version: 3, updatedAt: T0, ...o });
 export const mkDyRow = (externalOrderId: string, o: Partial<DouyinOrderCsvRow> = {}): DouyinOrderCsvRow => ({ externalOrderId, skuCode: "TZ-SASA-01", qty: 1, paidFen: 5800, province: "浙江省", city: "杭州市", maskedName: "王*丽", maskedPhone: "138****8888", ...o });
 export const mkRefundRow = (externalOrderId: string, o: Partial<DouyinRefundCsvRow> = {}): DouyinRefundCsvRow => ({ externalOrderId, refundStatus: "refunding", stage: "confirmed", ...o });

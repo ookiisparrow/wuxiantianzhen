@@ -46,8 +46,9 @@ async function setupSeededPkg(opts: {
   aftersaleState?: OrderPackageDoc["aftersaleState"];
   aftersaleOrderIds?: string[];
   extraOrders?: Array<{ orderId: string; extOrderId: string }>;
+  enforceWorldInvariants?: boolean;
 }) {
-  const { db, cloud } = await makeSeededCloud(NOW);
+  const { db, cloud } = await makeSeededCloud(NOW, opts.enforceWorldInvariants !== undefined ? { enforceWorldInvariants: opts.enforceWorldInvariants } : undefined);
   const skuCode = "TZ-SASA-01";
   const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
@@ -66,12 +67,6 @@ async function setupSeededPkg(opts: {
       paidAt: NOW - 3600_000,
       createdAt: NOW - 3600_000,
       updatedAt: NOW - 3600_000,
-    });
-    await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-      _id: externalOrderIndexId("douyin_online", o.extOrderId),
-      orderId: o.orderId,
-      packageId: opts.pkgId,
-      createdAt: NOW - 3600_000,
     });
   }
   const style = (await db.get<StyleDoc>(COLLECTIONS.STYLES, skuCode))!;
@@ -111,6 +106,14 @@ async function setupSeededPkg(opts: {
     version: 1,
     updatedAt: NOW - 1800_000,
   })).inserted, true);
+  for (const o of allOrders) {
+    await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+      _id: externalOrderIndexId("douyin_online", o.extOrderId),
+      orderId: o.orderId,
+      packageId: opts.pkgId,
+      createdAt: NOW - 3600_000,
+    });
+  }
   if (opts.shipStatus) {
     assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
       _id: shipmentId(opts.pkgId),
@@ -832,6 +835,7 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     trackingNo: "YD5001",
     aftersaleState: "cancel_pickup_pending",
     aftersaleOrderIds: ["6948000000000005001"],
+    enforceWorldInvariants: false,
   });
   const weavers = await db.findWhere<{ _id: string }>(COLLECTIONS.USERS, { pool: "live" });
   const weaverId = weavers[0]!._id;
@@ -848,12 +852,6 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     paidAt: NOW - 3600_000,
     createdAt: NOW - 3600_000,
     updatedAt: NOW - 3600_000,
-  });
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
-    _id: externalOrderIndexId("douyin_online", "6948000000000005002"),
-    orderId: "ord_good",
-    packageId: "pkg_good",
-    createdAt: NOW - 3600_000,
   });
   assert.equal((await db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, {
     _id: asPackageId("pkg_good"),
@@ -879,6 +877,12 @@ test("W2C-11 (S6-6/S6-7/S6-8): processPendingAutoCancels isolates poison pills, 
     version: 1,
     updatedAt: NOW - 1000_000,
   })).inserted, true);
+  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+    _id: externalOrderIndexId("douyin_online", "6948000000000005002"),
+    orderId: "ord_good",
+    packageId: "pkg_good",
+    createdAt: NOW - 3600_000,
+  });
   assert.equal((await db.insert<ShipmentDoc>(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_good"),
     packageId: "pkg_good",

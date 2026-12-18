@@ -10,7 +10,7 @@ import {
   weaverStockId, type DbAdapter, type TxDbAdapter,
 } from "../index.ts";
 import {
-  T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkShipment, mkSnap, mkStock, mkWeaver, putMany, seedCatalog,
+  T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPkg, mkShipment, mkSnap, mkStock, mkWeaver, putMany, seedCatalog, seedDoc
 } from "./_helpers.ts";
 
 test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packages, keeps waited/near-deadline packages in waiting_dispatch with tkt_dispatch_wait_* alerts, respects dispatchWindow start for overnight packages, and governance scans pre-make statuses", async () => {
@@ -22,7 +22,7 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
   await db.insert(COLLECTIONS.USERS, weaver);
 
   // (a) totalMin = 1200 > live 5-day max budget (200 * 5 = 1000) -> immediate manual_hold + tkt_dispatch_hold_*
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_over_budget", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_over_budget", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     totalMin: 1200, dispatchableAt: T0, updatedAt: T0, externalOrderIds: ["DY_OVER_1"],
   }));
@@ -35,21 +35,21 @@ test("P0-14 & MUST-5: dispatchPoolTick holds only structurally over-budget packa
     ...(await db.get<any>(COLLECTIONS.STYLES, "TZ-SASA-01")),
     _id: "TZ-ENROLL-HOLD", requiresEnrollment: true,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_wait_2h", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
     isReadyStockReuse: true, reservedStockDocId: weaverStockId(weaver._id, "TZ-SASA-01"),
     dispatchableAt: T0 - 2 * HOUR_MS, updatedAt: T0 - 2 * HOUR_MS, externalOrderIds: ["DY_WAIT_2H"],
   }));
   // (c) promisedShipDeadlineAt < 24h away -> stays waiting_dispatch and creates tkt_dispatch_wait_* alert
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_near_ddl", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
     dispatchableAt: T0 - 10 * MINUTE_MS, promisedShipDeadlineAt: T0 + 23 * HOUR_MS, updatedAt: T0 - 10 * MINUTE_MS,
     externalOrderIds: ["DY_NEAR_DDL"],
   }));
   // Fresh unmatchable package (<2h, no <24h deadline, totalMin <= max budget) -> stays waiting_dispatch without alert
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_keep_waiting", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_keep_waiting", {
     channel: "douyin_online", poolTarget: "live", status: "waiting_dispatch", attemptCount: 0,
     itemsSnapshot: [mkSnap({ skuCode: "TZ-ENROLL-HOLD" })], totalMin: 90,
     dispatchableAt: T0 - 30 * MINUTE_MS, promisedShipDeadlineAt: T0 + 48 * HOUR_MS, updatedAt: T0 - 30 * MINUTE_MS,
@@ -256,7 +256,7 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
   await h.db.insert(COLLECTIONS.USERS, w);
 
   // Frozen cooling package must be rejected with INVALID_STATE_TRANSITION
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_frozen", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_frozen", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: h.now + HOUR_MS, aftersaleState: "pending_review",
   }));
@@ -265,12 +265,12 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
 
   // Seed 305 earlier confirming packages (> DEFAULT_MAX_WAITING_PER_TICK=300) so target package would starve without dispatchableAt=0
   for (let i = 0; i < 305; i++) {
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_cool_head_${i}`, {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_cool_head_${i}`, {
       channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
       dispatchableAt: h.now - 10_000 + i, updatedAt: h.now,
     }));
   }
-  await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_target", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_target", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: h.now + HOUR_MS, updatedAt: h.now,
   }));
@@ -285,7 +285,7 @@ test("P2-06: admin.releaseCoolingPackage blocks frozen packages and sets dispatc
   // When no weaver is available at release time, dispatchableAt=0 should NOT cause instant 2h manual_hold
   const hBusy = createHarness();
   await seedCatalog(hBusy.db, { now: hBusy.now });
-  await hBusy.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_noweaver", {
+  await seedDoc(hBusy.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cool_noweaver", {
     channel: "douyin_online", poolTarget: "live", status: "confirming", attemptCount: 0,
     dispatchableAt: hBusy.now + HOUR_MS, updatedAt: hBusy.now,
   }));

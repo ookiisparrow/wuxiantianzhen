@@ -4,11 +4,11 @@ import { COLLECTIONS, DAY_MS, ERROR_CODES, LEDGER_ACCOUNT_CODES, MINUTE_MS, ORDE
 import { DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, WxCloudDbAdapter, accrueSettledPackage, assertNotSelfOrder, commitPaidStockReservation, compactWeaverQueue, consumeReadyStockForAcceptedOffer, debitYarnPoolAtomic, decryptBankCard, encryptBankCard, encryptBankCardV2, findWhereChunked, getManyByIds, hashReviewerPassword, loginOrMergeUser, matchesDbFilter, postLedgerEntry, reconcileAllWeaverAccounts, reconcileWeaverAccount, recordWeaverDeposit, refundWeaverDeposit, registerCancelledPackageToWeaverStock, releaseExpiredReservations, reserveReadyStock, transitionStatus, verifyAdminJwt, verifyReviewerPassword, verifyReviewerPasswordAsync, weaverAccountId, weaverStockId, type DbAdapter, type DbFilter, type WxCloudCollection, type WxCloudDatabase } from "../index.ts";
 import { validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { buildCloudArtifact } from "../../../../scripts/build-cloud.mjs";
-import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn } from "./_helpers.ts";
+import { T0, TEST_BANK_KEY, createHarness, makeTcbDatabaseFromMemory, mkAddr, mkPkg, mkRefund, mkStock, mkWeaver, mkYarn, seedDoc } from "./_helpers.ts";
 
 test("CAS state transition succeeds once, rejects stale version, and throws on illegal edge", async () => {
   const db = new InMemoryDb();
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_001", { status: "offered", totalMin: 120, itemsSnapshot: [], dispatchableAt: 1000, updatedAt: 1000 }));
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_001", { status: "offered", totalMin: 120, itemsSnapshot: [], dispatchableAt: 1000, updatedAt: 1000 }));
   const r1 = await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, "pkg_001", ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1);
   assert.deepEqual([r1.moved, r1.doc?.status, r1.doc?.version], [true, "making", 2]);
   assert.equal((await transitionStatus(db, COLLECTIONS.ORDER_PACKAGES, "pkg_001", ORDER_PACKAGE_STATUS_SPEC, "offered", "making", 1)).moved, false);
@@ -115,8 +115,8 @@ test("StockLock atomic reservation, lazy expiry reclaim, partial consume, idempo
   assert.equal((await reserveReadyStock(lazyDb, { weaverId: "usr_w_lazy", skuCode: "TZ-SASA-01", orderId: "ord_b", qty: 1, nowUtcMs: T0 + 5 * MINUTE_MS })).reserved, false);
   const rLazy = await reserveReadyStock(lazyDb, { weaverId: "usr_w_lazy", skuCode: "TZ-SASA-01", orderId: "ord_b", qty: 1, nowUtcMs: T0 + 16 * MINUTE_MS });
   assert.deepEqual([rLazy.reserved, rLazy.doc?.availableQty, rLazy.doc?.reservedQty, rLazy.doc?.reservations.map((r) => r.orderId)], [true, 0, 1, ["ord_b"]]);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_b", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 200 }));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_a", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 100 }));
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_b", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 200 }));
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_q_a", { assignedWeaverId: "usr_w_q", queueSeq: 2, acceptedAt: T0 + 100 }));
   await compactWeaverQueue(db, "usr_w_q", T0 + 500);
   assert.deepEqual([(await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q_a"))?.queueSeq, (await db.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, "pkg_q_b"))?.queueSeq], [1, 2]);
 });
@@ -269,7 +269,7 @@ test("InMemoryDb OCC guard, batch helpers, single-pass reconcileAllWeaverAccount
   assert.ok(idx.ok && idx.collectionCount === 30 && idx.totalIndexes >= 75);
   const bundle = buildCloudArtifact();
   assert.ok(bundle.ok && bundle.collections === 30 && bundle.totalBytes < 1.5 * 1024 * 1024 && bundle.coldStartMs < 150);
-  const h = createHarness();
+  const h = createHarness({ db: new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } }) });
   await h.db.insert<WeaverAccountDoc>(COLLECTIONS.WEAVER_ACCOUNTS, { _id: weaverAccountId("usr_occ_1"), userId: "usr_occ_1", yarnPoolBalanceFen: asFen(1000), payableBalanceFen: ZERO_FEN, depositFen: ZERO_FEN, version: 1, updatedAt: h.now });
   let resume!: () => void;
   const txP = h.db.transaction(async (tx) => {

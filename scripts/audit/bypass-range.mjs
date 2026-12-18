@@ -969,7 +969,7 @@ function buildCases(waveFilter) {
                   'import { COLLECTIONS, ZERO_FEN } from "@wxtz/shared";',
                   'import { InMemoryDb } from "./packages/cloud/src/kit/db.ts";',
                   'import { checkWorldInvariants } from "./packages/cloud/src/kit/worldInvariants.ts";',
-                  "const db = new InMemoryDb();",
+                  "const db = new InMemoryDb({ enforceWorldInvariants: false });",
                   'const orphanPkg = { _id: "pkg_orphan_1", channel: "mp_wechat", poolTarget: "mp", orderIds: ["ord_missing_999"], externalOrderIds: [], buyerProvince: "浙江省", buyerCity: "杭州市", itemsSnapshot: [{ skuCode: "TZ-SASA-01", qty: 1, standardMin: 90, yarnBomSnapshot: [], materialCostFen: ZERO_FEN, craftFeeFen: ZERO_FEN, yarnPoolAccrualFen: ZERO_FEN, weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }], totalMin: 90, status: "confirming", isReadyStockReuse: false, attemptCount: 0, reviewMode: "required", dispatchableAt: 1000, version: 1, updatedAt: 1000 };',
                   "try { await db.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg); } catch {}",
                   "const violations = await checkWorldInvariants(db, { skipLedgerReplay: true });",

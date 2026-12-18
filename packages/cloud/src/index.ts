@@ -24,6 +24,9 @@ export * from "./kit/stateWatch.ts";
 export {
   checkWorldInvariants,
   assertWorldInvariants,
+  checkWorldInvariantsSync,
+  assertWorldInvariantsSync,
+  type WorldCollectionsSnapshot,
   type WorldInvariantOptions,
   type DoudianTrackState,
 } from "./kit/worldInvariants.ts";

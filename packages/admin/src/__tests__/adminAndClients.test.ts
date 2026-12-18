@@ -43,7 +43,7 @@ async function loginUser(
 }
 const mkPkg = (id: string, now: number, extra: Record<string, any>) => ({
   _id: id, channel: "douyin_online", status: "awaiting_seal", reviewMode: "required", isReadyStockReuse: false,
-  externalOrderIds: [], itemsSnapshot: [], dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now, ...extra,
+  orderIds: [], externalOrderIds: [], itemsSnapshot: [], dueAt: now + 72 * 3600_000, version: 1, createdAt: now, updatedAt: now, ...extra,
 });
 const mkItem = (skuCode: string, skuName: string, fen = 2800) => [{ skuCode, skuName, qty: 1, craftFeeFen: asFen(fen), yarnBomSnapshot: [] }];
 
@@ -320,7 +320,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_r18", "13618181818", now, { weaverNo: "WV-R18", pool: "mp", funnelStage: "approved", acceptingOrders: true, dailyCapacityMin: 300 });
   await db.insert(COLLECTIONS.WEAVER_STOCK, {
     _id: weaverStockId(wId, "TZ-SASA-01"), weaverId: wId, skuCode: "TZ-SASA-01", availableQty: 2, reservedQty: 0,
-    reservations: [], items: [{ sourceType: "cancelled_order", createdAt: now }], oldestCreatedAt: now, version: 1, updatedAt: now,
+    reservations: [], items: [{ sourceType: "cancelled_order", createdAt: now }, { sourceType: "cancelled_order", createdAt: now }], oldestCreatedAt: now, version: 1, updatedAt: now,
   });
   const accrue = (i: number) => accrueSettledPackage(db, {
     packageId: `pkg_r18_skein_${i}`, weaverId: wId, craftFeeFen: asFen(2800),
@@ -587,9 +587,11 @@ test("mp-weaver submit & work pages show Douyin pickup ETA, courier dial, auto-r
   });
   await db.insert(COLLECTIONS.BAG_STICKERS, { _id: bagStickerId("BAG-ETA-001"), code: "BAG-ETA-001", weaverId: wId, status: "unused", version: 1, createdAt: now, updatedAt: now });
   const item = mkItem("SKU-ETA", "小橘猫挂件", 2500);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderId: "ord_eta_1", assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_eta_1", channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_refund_early", channel: "douyin_online", skuCode: "SKU-ETA", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_eta_1", now, { orderIds: ["ord_eta_1"], assignedWeaverId: wId, itemsSnapshot: item, buyerProvince: "浙江省", buyerCity: "杭州市" }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_refund_early", now, {
-    orderId: "ord_refund_early", status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, createdAt: now - 600_000,
+    orderIds: ["ord_refund_early"], status: "making", queueSeq: 1, assignedWeaverId: wId, earlyRefundPendingAt: now - 60_000, itemsSnapshot: item, createdAt: now - 600_000,
   }));
   const rt = createMockMpRuntime({ db, ports, now, openid: "oid_w_eta", wx: { makePhoneCall: (o?: { phoneNumber?: string }) => { if (o?.phoneNumber) dialed.push(o.phoneNumber); } } });
   const sub = await rt.loadW("submit");
@@ -628,6 +630,8 @@ test("Wave2 P0-8 & P1-26: self_dropoff submit routing, aftersale freeze banner, 
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.UTC(2026, 11, 8, 6, 0, 0);
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_sd", "13688881111", now, { funnelStage: "approved", acceptingOrders: true, shippingMode: "self_dropoff", weaverNo: "ZJ26881" });
   await db.insert(COLLECTIONS.BAG_STICKERS, { _id: "stk_BAG-SD-001", code: "BAG-SD-001", weaverId: wId, status: "unused", version: 1, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_sd_1", channel: "mp_wechat", skuCode: "SKU-A", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_sd_2", channel: "mp_wechat", skuCode: "SKU-B", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_clean", now, { channel: "mp_wechat", orderIds: ["ord_sd_1"], assignedWeaverId: wId, itemsSnapshot: mkItem("SKU-A", "小丸子") }));
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_sd_frozen", now, {
     channel: "mp_wechat", orderIds: ["ord_sd_2"], assignedWeaverId: wId, aftersaleState: "pending_review", itemsSnapshot: mkItem("SKU-B", "小棉花"),
@@ -661,6 +665,8 @@ test("Wave 9 [M3-07 & M3-08 clients]: mp-weaver format distinguishes unscheduled
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = Date.now();
   const wId = await loginUser(db, ports, "mp-weaver", "oid_w_w9_cli", "13688889991", now, { funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26991" });
   const item = mkItem("SKU-W9", "小萨萨");
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_1", channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "paid", createdAt: now, updatedAt: now });
+  await db.insert(COLLECTIONS.ORDERS, { _id: "ord_w9_2", channel: "mp_wechat", skuCode: "SKU-W9", qty: 1, totalPaidFen: ZERO_FEN, buyerShipFeeFen: ZERO_FEN, status: "refunded", createdAt: now, updatedAt: now });
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_unsched", now, { channel: "mp_wechat", orderIds: ["ord_w9_1"], assignedWeaverId: wId, status: "ready_to_ship", itemsSnapshot: item }));
   await db.insert(COLLECTIONS.SHIPMENTS, { _id: shipmentId("pkg_w9_unsched"), packageId: "pkg_w9_unsched", fulfillMode: "kuaidi100_pickup", pickupRetryCount: 1, status: "ready_to_ship", version: 1, updatedAt: now });
   await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_w9_kept", now, { channel: "mp_wechat", orderIds: ["ord_w9_2"], assignedWeaverId: wId, status: "cancelled_made", pendingStockQcAt: now, itemsSnapshot: item }));

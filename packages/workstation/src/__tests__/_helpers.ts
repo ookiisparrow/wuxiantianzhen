@@ -34,8 +34,8 @@ export function makeCloudClient(db: InMemoryDb, now: number, sub = "usr_admin_ws
   };
 }
 
-export async function makeSeededCloud(now = 1_764_200_000_000) {
-  const db = new InMemoryDb();
+export async function makeSeededCloud(now = 1_764_200_000_000, dbOpts?: { enforceWorldInvariants?: boolean }) {
+  const db = new InMemoryDb(dbOpts);
   await seedDevBaseline(db, { nowUtcMs: now, bankCryptoSecret: TEST_BANK_KEY });
   return { db, cloud: makeCloudClient(db, now) };
 }

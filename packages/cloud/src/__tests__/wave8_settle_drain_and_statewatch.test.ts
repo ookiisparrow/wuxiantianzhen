@@ -7,7 +7,7 @@ import {
 import { ensureIdempotentAlertTicket, type AlertTicketDoc } from "../kit/alerts.ts";
 import { sweepStaleStates } from "../kit/stateWatch.ts";
 import { sweepSettleEligiblePackages } from "../services/fulfillment.ts";
-import { T0, createHarness, mkPkg, mkRefund, mkWeaver, putMany, seedCatalog } from "./_helpers.ts";
+import { T0, createHarness, mkPkg, mkRefund, mkWeaver, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("Wave 8 [M8-04]: sweepSettleEligiblePackages drains >500 packages in paged batches when limit is omitted", async () => {
   const h = createHarness();
@@ -15,7 +15,7 @@ test("Wave 8 [M8-04]: sweepSettleEligiblePackages drains >500 packages in paged 
   const w = mkWeaver("usr_w8_drain", { weaverNo: "ZJ26811", pool: "mp" });
   await h.db.insert(COLLECTIONS.USERS, w);
   for (let i = 0; i < 515; i++) {
-    await h.db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_w8_s_${i}`, {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_w8_s_${i}`, {
       assignedWeaverId: w._id, status: "signed", signedAt: T0 - 8 * DAY_MS, settleEligibleAt: T0 - DAY_MS + i,
     }));
   }

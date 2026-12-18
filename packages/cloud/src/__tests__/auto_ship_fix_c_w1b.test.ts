@@ -17,8 +17,7 @@ import {
 import { compactWeaverQueue } from "../kit/queue.ts";
 import {
   T0, createHarness, mkDyRow, mkOffer, mkOrder, mkPattern, mkPkg, mkProduct, mkReview,
-  mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, putMany, seedCatalog,
-} from "./_helpers.ts";
+  mkShipment, mkSnap, mkSticker, mkStock, mkStyle, mkWeaver, mkYarn, putMany, seedCatalog, seedDoc } from "./_helpers.ts";
 
 type AlertTicketDoc = TicketDoc & { alertSeverity?: "warn" | "critical"; pushedAt?: number };
 
@@ -396,7 +395,7 @@ test("S2-8 [BLOCKS]: reassignManualHoldPackage blocks aftersale-frozen packages 
     (e: unknown) => e instanceof AppError && e.code === ERROR_CODES.INVALID_STATE_TRANSITION,
   );
 
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_s2_8_mh_race", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_s2_8_mh_race", {
     channel: "douyin_online", poolTarget: "live", doudianShopId: "D1",
     status: "manual_hold", attemptCount: 1,
   }));
@@ -621,13 +620,13 @@ test("S7-2 [BLOCKS]: computeLiveSafeStockSnapshot deducts unassigned backlog onl
   ]);
 
   for (let i = 0; i < 4; i++) {
-    await h.db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_full_${i + 1}`, {
+    await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg(`pkg_full_${i + 1}`, {
       channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
       itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", qty: 7, standardMin: 120 })],
       totalMin: 840, assignedWeaverId: `usr_w${i + 1}`, status: "making",
     }));
   }
-  await h.db.insert<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_unassigned_1", {
+  await seedDoc(h.db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_unassigned_1", {
     channel: "douyin_online", doudianShopId: "D1", poolTarget: "live",
     itemsSnapshot: [mkSnap({ skuCode: "TZ-SASA-01", qty: 7, standardMin: 120 })],
     totalMin: 840, assignedWeaverId: undefined, status: "confirming", attemptCount: 0,

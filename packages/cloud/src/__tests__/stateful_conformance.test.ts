@@ -877,7 +877,7 @@ test("Suite 2: Ready-stock buyer.createOrder x gateway ok/failed/circuit_open x 
 // =============================================================================
 
 test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and duplicate package across active settlement batches", async () => {
-  const db = new InMemoryDb();
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
   const entry: LedgerEntryDoc = {
     _id: asLedgerEntryId("led_m1_accrue"),
     eventType: "pkg_accrue",
@@ -932,7 +932,7 @@ test("Suite 3 Mutant 1 (Law 1): rejects ledger vs WeaverAccountDoc drift and dup
 });
 
 test("Suite 3 Mutant 2 (Law 2): rejects leaked WeaverStockDoc reservation pointing to a closed OrderDoc", async () => {
-  const db = new InMemoryDb();
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
   const closedOrder = mkOrder("ord_m2_closed", { status: "closed" });
   const leakedStock = mkStock("usr_w_m2", "TZ-SASA-01", {
     availableQty: 0,
@@ -1023,7 +1023,7 @@ test("Suite 3 Mutant 4 (Law 4): rejects duplicate live Doudian tracks (AtMostOne
 });
 
 test("Suite 3 Mutant 5 (Law 5): rejects duplicate pending DispatchOfferDocs on the same package", async () => {
-  const db = new InMemoryDb();
+  const db = new InMemoryDb({ enforceWorldInvariants: false });
   const pkg = mkPkg("pkg_m5", { status: "offered" });
   const offer1: DispatchOfferDoc = mkOffer("off_m5_1", pkg._id, "usr_w1", { attemptNo: 1, status: "pending" });
   const offer2: DispatchOfferDoc = mkOffer("off_m5_2", pkg._id, "usr_w2", { attemptNo: 2, status: "pending" });
@@ -1036,4 +1036,17 @@ test("Suite 3 Mutant 5 (Law 5): rejects duplicate pending DispatchOfferDocs on t
   const violations = await checkWorldInvariants(db);
   assert.ok(violations.some((v) => v.includes("Law5") && v.includes("pkg_m5") && v.includes("pending dispatch offers")));
   await assert.rejects(() => assertWorldInvariants(db), /Law5/);
+});
+
+test("Suite 3 Mutant 6 (Law 3): detects orphan orderPackage references and InMemoryDb rejects orphan writes atomically", async () => {
+  const oracleDb = new InMemoryDb({ enforceWorldInvariants: false });
+  const orphanPkg = mkPkg("pkg_m6_orphan", { orderIds: ["ord_m6_missing"], status: "confirming" });
+  await oracleDb.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg);
+  const violations = await checkWorldInvariants(oracleDb, { skipLedgerReplay: true });
+  assert.ok(violations.some((v) => v.includes("Law3") && v.includes("pkg_m6_orphan") && v.includes("ord_m6_missing")));
+  await assert.rejects(() => assertWorldInvariants(oracleDb, { skipLedgerReplay: true }), /Law3/);
+
+  const strictDb = new InMemoryDb();
+  await assert.rejects(() => strictDb.insert(COLLECTIONS.ORDER_PACKAGES, orphanPkg), /Law3.*ord_m6_missing/);
+  assert.equal(await strictDb.get(COLLECTIONS.ORDER_PACKAGES, orphanPkg._id), null);
 });

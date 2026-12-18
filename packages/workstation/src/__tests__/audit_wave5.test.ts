@@ -537,6 +537,7 @@ test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pe
     await db.put(COLLECTIONS.USERS, { _id: w0Id, roles: ["weaver"], funnelStage: "approved", pool: "live", region: "jzh", weaverNo: "ZJ26888", name: "林测试", phone: "13800008888", acceptingOrders: true, doudianShopId: "D1", doudianAddrSyncState: "synced", doudianAddressAlias: "D1-ZJ26888-林测试", creditScore: 100, consecutiveTimeouts: 0, speedFactor: 1, capacityMinPerDay: 240, createdAt: now, updatedAt: now });
     await db.put(COLLECTIONS.ADDRESSES, { _id: "addr_w_wal_w1", ownerUserId: w0Id, type: "weaver_send", isDefault: true, contactName: "林测试", contactPhone: "13800008888", province: "浙江省", city: "杭州市", district: "西湖区", detail: "西溪路88号", updatedAt: now });
     for (const [idx, prov, city] of [["1", "浙江省", "杭州市"], ["2", "江苏省", "苏州市"]] as const) {
+      await db.put(COLLECTIONS.ORDERS, { _id: `ord_wal_m${idx}`, channel: "douyin_online", externalOrderId: `DY_WAL_M${idx}`, skuCode: "TZ-SASA-01", qty: 1, totalPaidFen: 0, buyerShipFeeFen: 0, status: "paid", createdAt: now, updatedAt: now });
       assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
         _id: `pkg_wal_m${idx}`, channel: "douyin_online", doudianShopId: "D1", poolTarget: "live", status: "ready_to_ship", assignedWeaverId: w0Id,
         orderIds: [`ord_wal_m${idx}`], externalOrderIds: [`DY_WAL_M${idx}`], totalMin: 60, attemptCount: 1, buyerProvince: prov, buyerCity: city,

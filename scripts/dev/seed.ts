@@ -3,16 +3,16 @@
  * Every document is typed against @wxtz/shared schemas so schema drift fails `npm run typecheck`.
  */
 import {
-  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asFen, asPackageId, asPatternId,
+  COLLECTIONS, DAY_MS, HOUR_MS, ZERO_FEN, asAddressId, asFen, asOrderId, asPackageId, asPatternId,
   asPhotoReviewId, asProductId, asSkuCode, asTicketId, asUserId, asYarnCode, formatCstYmd,
   type AddressDoc, type BagStickerDoc, type DispatchOfferDoc,
-  type ExternalOrderIndexDoc, type OrderPackageDoc, type PackageItemSnapshot,
+  type ExternalOrderIndexDoc, type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot,
   type PatternDoc, type PhotoReviewDoc, type ProductDoc,
   type ReviewDecisionDoc, type ReviewerAccountDoc, type StyleDoc, type SystemConfigDoc,
   type UserDoc, type WeaverStockDoc, type YarnCatalogDoc,
 } from "@wxtz/shared";
 import {
-  accrueSettledPackage, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
+  accrueSettledPackage, assertWorldInvariants, bagStickerId, dispatchOfferId, encryptBankCard, externalOrderIndexId,
   hashReviewerPassword, recruitFunnelId, reviewDecisionId, submitWeeklyYarnClaim, weaverStockId,
   type CollectionDocMap, type DbAdapter, type PuttableCollectionName, type WritableCollectionName,
 } from "@wxtz/cloud";
@@ -318,6 +318,31 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
     mkPkg("pkg_rev_demo_02", { orderId: "ord_rev_demo_02", buyerProvince: "浙江省", buyerCity: "杭州市", snap: "papa", status: "photo_review", assignedWeaverId: SEED.weaverMp.userId, dispatchableAt: now - DAY_MS, version: 2 }),
     mkPkg("pkg_rev_demo_03", { orderId: "ord_rev_demo_03", buyerProvince: "北京市", buyerCity: "北京市", status: "photo_review", assignedWeaverId: SEED.weaverMp.userId, dispatchableAt: now - DAY_MS, version: 2 }),
   ];
+  const seedOrders: OrderDoc[] = [];
+  const seenOrderIds = new Set<string>();
+  for (const pkg of packages) {
+    for (let i = 0; i < pkg.orderIds.length; i++) {
+      const oid = pkg.orderIds[i]!;
+      if (seenOrderIds.has(oid)) continue;
+      seenOrderIds.add(oid);
+      const item = pkg.itemsSnapshot[0] ?? SASA_SNAP[0]!;
+      const extId = pkg.externalOrderIds[i];
+      seedOrders.push({
+        _id: asOrderId(oid),
+        channel: pkg.channel,
+        buyerUserId: pkg.buyerUserId ?? SEED.buyer.userId,
+        skuCode: item.skuCode,
+        qty: item.qty,
+        totalPaidFen: asFen(5800),
+        buyerShipFeeFen: ZERO_FEN,
+        status: "paid",
+        ...(extId ? { externalOrderId: extId } : {}),
+        createdAt: pkg.dispatchableAt,
+        updatedAt: pkg.updatedAt,
+      });
+    }
+  }
+  await putAll(COLLECTIONS.ORDERS, seedOrders);
   await upsertStateAll(COLLECTIONS.ORDER_PACKAGES, packages);
   for (const p of packages) {
     for (let i = 0; i < p.externalOrderIds.length; i++) {
@@ -386,4 +411,5 @@ export async function seedDevBaseline(db: DbAdapter, opts: SeedOptions): Promise
   if (claim.weekKey !== SEED.yarnWeekKey) {
     throw new Error(`Seed yarn claim landed in ${claim.weekKey}, expected ${SEED.yarnWeekKey}`);
   }
+  await assertWorldInvariants(db);
 }

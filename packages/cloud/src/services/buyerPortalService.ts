@@ -7,7 +7,7 @@ import { getTypedConfig } from "../kit/config.ts";
 import { findWhereChunked, getManyByIds } from "../kit/db.ts";
 import type { DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
-import { releaseStockReservationForOrderOrPackage } from "../kit/stockLock.ts";
+import { findStockDocIdsForOrderReservation, releaseReservationsByDocIdsTx } from "../kit/stockLock.ts";
 import type { PaymentPort } from "../ports/index.ts";
 
 type Db = DbAdapter;
@@ -88,12 +88,17 @@ export async function createBuyerOrderWithPrepay<TCreated extends { reused: bool
   } catch (prepayErr) {
     const prepayErrClass = classifyGatewayError(prepayErr);
     if (!res.reused && (prepayErrClass === "failed" || prepayErrClass === "circuit_open")) {
-      const closedOrder = await db.atomicUpdate(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now }));
-      const [payClosed] = await Promise.allSettled([
-        db.atomicUpdate(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" })),
-        ...(closedOrder.updated ? [releaseStockReservationForOrderOrPackage(db, { orderIds: [res.order._id], nowUtcMs: now })] : []),
-      ]);
-      if (payClosed.status === "fulfilled" && !payClosed.value.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
+      const orderRec = res.order as { _id: string; reservedStockDocId?: string };
+      const stockDocIds = orderRec.reservedStockDocId ? [orderRec.reservedStockDocId] : await findStockDocIdsForOrderReservation(db, res.order._id);
+      const { payClosed } = await db.transaction(async (tx) => {
+        const closedOrder = await tx.atomicUpdate(COLLECTIONS.ORDERS, res.order._id, (c) => c.status === "unpaid", (c) => ({ ...c, status: "closed", updatedAt: now }));
+        const payRes = await tx.atomicUpdate(COLLECTIONS.PAYMENTS, res.payment._id, (c) => c.status === "init", (c) => ({ ...c, status: "closed" }));
+        if (closedOrder.updated && stockDocIds.length > 0) {
+          await releaseReservationsByDocIdsTx(tx, stockDocIds, (r) => r.orderId === res.order._id, now);
+        }
+        return { payClosed: payRes };
+      });
+      if (!payClosed.updated) console.warn(JSON.stringify({ level: "warn", service: "wxtz-api", action: "buyer.createOrder.closePaymentMissed", paymentId: res.payment._id }));
     }
     throw prepayErr;
   }

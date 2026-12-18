@@ -13,7 +13,7 @@ import {
   paymentId, recordPackageLogisticsLoss, sealAndSubmitShipment, submitFinishedWork, submitReviewerDecision,
   upsertReviewerAccount, weaverResolveEarlyRefundChoice, weaverStockId,
 } from "../index.ts";
-import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0 } from "./_helpers.ts";
+import { createHarness, mkOrder, mkPkg, mkProduct, mkShipment, mkSnap, mkWeaver, putMany, seedCatalog, T0, seedDoc } from "./_helpers.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 
@@ -228,7 +228,7 @@ test("Wave 9 [P0-6 #1 & #2, P0-4 #2]: loss accrual decoupled from wxpay, unaccru
 
   // P0-4 #2: reviewMode=skip with empty imageHashes downgrades to photo_review (pending) instead of archived_skip
   const pkgSkipEmpty = mkPkg("pkg_w9_skip_empty", { assignedWeaverId: w._id, status: "making", queueSeq: 1, reviewMode: "skip" });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, pkgSkipEmpty);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, pkgSkipEmpty);
   const subEmpty = await submitFinishedWork(db, {
     packageId: pkgSkipEmpty._id, weaverId: w._id,
     photoSlots: { frontOnScaleCard: "f_empty_1", sidePlumpness: "s_empty_1" },

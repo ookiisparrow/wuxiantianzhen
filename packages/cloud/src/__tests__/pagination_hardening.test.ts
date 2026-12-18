@@ -8,7 +8,7 @@ import {
   listTickets,
   sweepRestockWatchNotifications,
 } from "../index.ts";
-import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, seedCatalog } from "./_helpers.ts";
+import { T0, createHarness, mkPkg, mkShipment, mkSnap, mkStyle, mkWeaver, seedCatalog, seedDoc } from "./_helpers.ts";
 
 test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment beyond 100 newer cancelled packages", async () => {
   const db = new InMemoryDb();
@@ -18,9 +18,10 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
     doudianShopId: "shop_a",
     externalOrderIds: ["DY_OLD_001"],
     status: "cancelled_full",
+    aftersaleState: "cancel_pickup_pending",
     updatedAt: T0,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, oldPkg);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, oldPkg);
   await db.insert(
     COLLECTIONS.SHIPMENTS,
     mkShipment(oldPkg._id, {
@@ -37,9 +38,10 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
     doudianShopId: "shop_b",
     externalOrderIds: ["DY_OTHER_001"],
     status: "cancelled_made",
+    aftersaleState: "cancel_pickup_pending",
     updatedAt: T0 + 1,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, otherShopPkg);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, otherShopPkg);
   await db.insert(
     COLLECTIONS.SHIPMENTS,
     mkShipment(otherShopPkg._id, {
@@ -51,7 +53,8 @@ test("getDoudianCopilotStateSnapshot finds cancelled pickup_scheduled shipment b
   );
 
   for (let i = 1; i <= 110; i++) {
-    await db.insert(
+    await seedDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       mkPkg(`pkg_newer_cancel_${i}`, {
         channel: "douyin_online",
@@ -74,7 +77,8 @@ test("admin.overview returns oldest inTransitPackages first (updatedAt asc) beyo
   const h = createHarness({ now: T0 + 100_000 });
   for (let i = 0; i < 35; i++) {
     const pkgId = `pkg_ship_${String(i).padStart(2, "0")}`;
-    await h.db.insert(
+    await seedDoc(
+      h.db,
       COLLECTIONS.ORDER_PACKAGES,
       mkPkg(pkgId, {
         status: "shipped",
@@ -138,7 +142,8 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w_match_1", { pool: "mp", dailyCapacityMin: 300 }));
 
   for (let i = 1; i <= 5; i++) {
-    await db.insert(
+    await seedDoc(
+      db,
       COLLECTIONS.ORDER_PACKAGES,
       mkPkg(`pkg_unmatch_${i}`, {
         status: "waiting_dispatch",
@@ -149,7 +154,8 @@ test("dispatchPoolTick dispatches matchable package behind >maxWaiting unmatchab
       }),
     );
   }
-  await db.insert(
+  await seedDoc(
+    db,
     COLLECTIONS.ORDER_PACKAGES,
     mkPkg("pkg_match_tail", {
       status: "waiting_dispatch",

@@ -34,6 +34,8 @@ import {
 } from "@wxtz/shared";
 import {
   InMemoryDb,
+  assertWorldInvariants,
+  checkWorldInvariants,
   createMockExternalPorts,
   dispatchCloudAction,
   paymentId,
@@ -148,7 +150,7 @@ async function runSoak(): Promise<{
   simulation: Record<string, unknown>;
   invariants: Record<string, InvariantResult>;
 }> {
-  const db = new InMemoryDb();
+  const db = new InMemoryDb({ worldInvariantOptions: { skipLedgerReplay: true } });
   const ports = createMockExternalPorts();
   const rsa = crypto.generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -527,6 +529,20 @@ async function runSoak(): Promise<{
     };
 
     // Fault 6 seeds: aged open states (manual_hold > 24h, shipped > 10d, pending_review > 24h)
+    const agedManualHoldOrder: OrderDoc = {
+      _id: asOrderId("ord_aged_mh"),
+      channel: "douyin_online",
+      externalOrderId: "6948000000000001001",
+      buyerUserId: "usr_soak_buyer",
+      skuCode: "TZ-SOAK-01",
+      qty: 1,
+      totalPaidFen: asFen(5800),
+      buyerShipFeeFen: asFen(0),
+      status: "paid",
+      paidAt: T0,
+      createdAt: T0,
+      updatedAt: T0,
+    };
     const agedManualHoldPkg: OrderPackageDoc = {
       _id: asPackageId("pkg_aged_manual_hold"),
       channel: "douyin_online",
@@ -594,6 +610,20 @@ async function runSoak(): Promise<{
       version: 1,
       updatedAt: T0 - 10 * DAY_MS,
     };
+    const agedPendingReviewOrder: OrderDoc = {
+      _id: asOrderId("ord_aged_pr"),
+      channel: "douyin_online",
+      externalOrderId: "6948000000000001002",
+      buyerUserId: "usr_soak_buyer",
+      skuCode: "TZ-SOAK-01",
+      qty: 1,
+      totalPaidFen: asFen(5800),
+      buyerShipFeeFen: asFen(0),
+      status: "paid",
+      paidAt: T0,
+      createdAt: T0,
+      updatedAt: T0,
+    };
     const agedPendingReviewPkg: OrderPackageDoc = {
       _id: asPackageId("pkg_aged_pending_review"),
       channel: "douyin_online",
@@ -632,10 +662,12 @@ async function runSoak(): Promise<{
     await db.put(COLLECTIONS.ORDERS, refOrder);
     await db.put(COLLECTIONS.PAYMENTS, refPayment);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, refPkg)).inserted) throw new Error(`Failed to insert ${refPkg._id}`);
+    await db.put(COLLECTIONS.ORDERS, agedManualHoldOrder);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedManualHoldPkg)).inserted) throw new Error(`Failed to insert ${agedManualHoldPkg._id}`);
     await db.put(COLLECTIONS.ORDERS, agedShippedOrder);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedShippedPkg)).inserted) throw new Error(`Failed to insert ${agedShippedPkg._id}`);
     if (!(await db.insert(COLLECTIONS.SHIPMENTS, agedShippedShip)).inserted) throw new Error(`Failed to insert ${agedShippedShip._id}`);
+    await db.put(COLLECTIONS.ORDERS, agedPendingReviewOrder);
     if (!(await db.insert(COLLECTIONS.ORDER_PACKAGES, agedPendingReviewPkg)).inserted) throw new Error(`Failed to insert ${agedPendingReviewPkg._id}`);
 
     // Fault 1 setup: initial workstation device login at T0
@@ -958,6 +990,13 @@ async function runSoak(): Promise<{
       refresh_session_survives_response_drop: invRefreshSurvivesDrop,
       bounded_and_periodic_alerts: invBoundedAndPeriodicAlerts,
     };
+
+    await assertWorldInvariants(db, { skipLedgerReplay: true });
+    const fullViolations = await checkWorldInvariants(db, { skipLedgerReplay: false });
+    const unexpectedFullViolations = fullViolations.filter((v) => !v.includes("usr_w_mismatch"));
+    if (unexpectedFullViolations.length > 0) {
+      throw new Error(`Unexpected full world invariant violations: ${unexpectedFullViolations.join("; ")}`);
+    }
 
     const ok = Object.values(invariants).every((inv) => inv.passed);
     return {

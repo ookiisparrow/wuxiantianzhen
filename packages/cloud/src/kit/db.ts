@@ -43,6 +43,7 @@ import {
   type YarnClaimDoc,
 } from "@wxtz/shared";
 import { runBounded } from "./concurrency.ts";
+import { assertWorldInvariantsSync, type WorldCollectionsSnapshot, type WorldInvariantOptions } from "./worldInvariants.ts";
 
 export interface BaseDoc { _id: string }
 interface AuditLogDocShape {
@@ -395,20 +396,98 @@ class MemoryDocBase {
     return this.ops.del(col, id);
   }
 }
+const WORLD_INVARIANT_COLLECTIONS: ReadonlySet<CollectionName> = new Set<CollectionName>([
+  COLLECTIONS.LEDGER_ENTRIES,
+  COLLECTIONS.WEAVER_ACCOUNTS,
+  COLLECTIONS.SETTLEMENT_BATCHES,
+  COLLECTIONS.WEAVER_STOCK,
+  COLLECTIONS.ORDERS,
+  COLLECTIONS.ORDER_PACKAGES,
+  COLLECTIONS.EXTERNAL_ORDER_INDEX,
+  COLLECTIONS.SHIPMENTS,
+  COLLECTIONS.DISPATCH_OFFERS,
+  COLLECTIONS.BAG_STICKERS,
+  COLLECTIONS.TICKETS,
+]);
+export interface InMemoryDbOptions {
+  enforceWorldInvariants?: boolean;
+  worldInvariantOptions?: WorldInvariantOptions;
+}
+function collectWithOverlay<T extends BaseDoc>(
+  store: Map<CollectionName, Map<string, BaseDoc>>,
+  col: CollectionName,
+  overlay: Map<CollectionName, Map<string, BaseDoc | null>> | undefined,
+  singleCol: CollectionName | undefined,
+  singleId: string | undefined,
+  singleVal: BaseDoc | null | undefined,
+  filterFn?: (doc: T) => boolean,
+): T[] {
+  const bucket = store.get(col);
+  const stagedBucket = overlay?.get(col);
+  const singleMatch = singleCol === col && singleId !== undefined;
+  const out: T[] = [];
+  if (bucket) {
+    for (const [id, doc] of bucket) {
+      if (singleMatch && id === singleId) continue;
+      if (stagedBucket?.has(id)) continue;
+      const typed = doc as T;
+      if (!filterFn || filterFn(typed)) out.push(typed);
+    }
+  }
+  if (stagedBucket) {
+    for (const [, val] of stagedBucket) {
+      if (val === null) continue;
+      const typed = val as T;
+      if (!filterFn || filterFn(typed)) out.push(typed);
+    }
+  }
+  if (singleMatch && singleVal !== null && singleVal !== undefined) {
+    const typed = singleVal as T;
+    if (!filterFn || filterFn(typed)) out.push(typed);
+  }
+  return out;
+}
+function buildWorldSnapshotFromStore(
+  store: Map<CollectionName, Map<string, BaseDoc>>,
+  overlay?: Map<CollectionName, Map<string, BaseDoc | null>>,
+  singleCol?: CollectionName,
+  singleId?: string,
+  singleVal?: BaseDoc | null,
+): WorldCollectionsSnapshot {
+  return {
+    ledgerEntries: collectWithOverlay<LedgerEntryDoc>(store, COLLECTIONS.LEDGER_ENTRIES, overlay, singleCol, singleId, singleVal),
+    weaverAccounts: collectWithOverlay<WeaverAccountDoc>(store, COLLECTIONS.WEAVER_ACCOUNTS, overlay, singleCol, singleId, singleVal),
+    settlementBatches: collectWithOverlay<SettlementBatchDoc>(store, COLLECTIONS.SETTLEMENT_BATCHES, overlay, singleCol, singleId, singleVal),
+    stocks: collectWithOverlay<WeaverStockDoc>(store, COLLECTIONS.WEAVER_STOCK, overlay, singleCol, singleId, singleVal),
+    orders: collectWithOverlay<OrderDoc>(store, COLLECTIONS.ORDERS, overlay, singleCol, singleId, singleVal),
+    packages: collectWithOverlay<OrderPackageDoc>(store, COLLECTIONS.ORDER_PACKAGES, overlay, singleCol, singleId, singleVal),
+    externalIndices: collectWithOverlay<ExternalOrderIndexDoc>(store, COLLECTIONS.EXTERNAL_ORDER_INDEX, overlay, singleCol, singleId, singleVal),
+    shipments: collectWithOverlay<ShipmentDoc>(store, COLLECTIONS.SHIPMENTS, overlay, singleCol, singleId, singleVal),
+    offers: collectWithOverlay<DispatchOfferDoc>(store, COLLECTIONS.DISPATCH_OFFERS, overlay, singleCol, singleId, singleVal),
+    stickers: collectWithOverlay<BagStickerDoc>(store, COLLECTIONS.BAG_STICKERS, overlay, singleCol, singleId, singleVal),
+    openTickets: collectWithOverlay<TicketDoc>(store, COLLECTIONS.TICKETS, overlay, singleCol, singleId, singleVal, (t) => t.status === "open" || t.status === "processing"),
+  };
+}
 class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
   readonly isTransaction = true as const;
   private readonly parentStore: Map<CollectionName, Map<string, BaseDoc>>;
   private readonly getVersion: (col: CollectionName, id: string) => number;
   private readonly bumpVersion: (col: CollectionName, id: string) => void;
+  private readonly beforeCommit?: (staged: Map<CollectionName, Map<string, BaseDoc | null>>) => void;
   private readonly staged = new Map<CollectionName, Map<string, BaseDoc | null>>();
   private readonly readVersions = new Map<CollectionName, Map<string, number>>();
-  constructor(parentStore: Map<CollectionName, Map<string, BaseDoc>>, getVersion: (c: CollectionName, id: string) => number, bumpVersion: (c: CollectionName, id: string) => void) {
+  constructor(
+    parentStore: Map<CollectionName, Map<string, BaseDoc>>,
+    getVersion: (c: CollectionName, id: string) => number,
+    bumpVersion: (c: CollectionName, id: string) => void,
+    beforeCommit?: (staged: Map<CollectionName, Map<string, BaseDoc | null>>) => void,
+  ) {
     super({
       read: (col, id) => this.readCurrent(col, id),
       write: (col, id, doc) => getOrCreateMap(this.staged, col).set(id, doc),
       del: (col, id) => { const existed = this.readCurrent(col, id) !== null; getOrCreateMap(this.staged, col).set(id, null); return existed; },
     });
-    this.parentStore = parentStore; this.getVersion = getVersion; this.bumpVersion = bumpVersion;
+    this.parentStore = parentStore; this.getVersion = getVersion; this.bumpVersion = bumpVersion; this.beforeCommit = beforeCommit;
   }
   private readCurrent(col: CollectionName, id: string): BaseDoc | null {
     const sb = this.staged.get(col);
@@ -427,7 +506,7 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
       }
     }
     for (const [col, sb] of this.staged) {
-      if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES) continue;
+      if (col !== COLLECTIONS.WEAVER_STOCK && col !== COLLECTIONS.LEDGER_ENTRIES && col !== COLLECTIONS.ORDER_PACKAGES) continue;
       for (const [, val] of sb) {
         if (val !== null) assertUniversalSingleDocInvariant(col, val);
       }
@@ -458,6 +537,7 @@ class TxMemoryView extends MemoryDocBase implements TxDbAdapter {
         assertPackageShipmentInvariant(postPkg, postShip);
       }
     }
+    if (this.beforeCommit) this.beforeCommit(this.staged);
     for (const [col, sb] of this.staged) {
       const pb = getOrCreateMap(this.parentStore, col);
       for (const [id, val] of sb) {
@@ -472,16 +552,62 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
   private readonly versions = new Map<CollectionName, Map<string, number>>();
   private writeSeq = 0;
   private txTail: Promise<void> = Promise.resolve();
-  constructor() {
+  private readonly enforceWorldInvariantsEnabled: boolean;
+  private readonly worldInvariantOpts?: WorldInvariantOptions;
+  private seedBatchDepth = 0;
+  constructor(opts?: InMemoryDbOptions) {
     super({
       read: (col, id) => this.store.get(col)?.get(id) ?? null,
       write: (col, id, doc) => {
         assertUniversalSingleDocInvariant(col, doc);
+        if (this.shouldEnforceWorldInvariants(col)) {
+          assertWorldInvariantsSync(buildWorldSnapshotFromStore(this.store, undefined, col, id, doc), this.worldInvariantOpts);
+        }
         getOrCreateMap(this.store, col).set(id, doc);
         this.bumpDocVersion(col, id);
       },
-      del: (col, id) => { const d = getOrCreateMap(this.store, col).delete(id); if (d) this.bumpDocVersion(col, id); return d; },
+      del: (col, id) => {
+        const bucket = this.store.get(col);
+        if (!bucket || !bucket.has(id)) return false;
+        if (this.shouldEnforceWorldInvariants(col)) {
+          assertWorldInvariantsSync(buildWorldSnapshotFromStore(this.store, undefined, col, id, null), this.worldInvariantOpts);
+        }
+        bucket.delete(id);
+        this.bumpDocVersion(col, id);
+        return true;
+      },
     });
+    this.enforceWorldInvariantsEnabled = opts?.enforceWorldInvariants ?? true;
+    this.worldInvariantOpts = opts?.worldInvariantOptions;
+  }
+  isEnforcingWorldInvariants(): boolean { return this.enforceWorldInvariantsEnabled; }
+  private shouldEnforceWorldInvariants(col: CollectionName): boolean {
+    return this.enforceWorldInvariantsEnabled && this.seedBatchDepth === 0 && WORLD_INVARIANT_COLLECTIONS.has(col);
+  }
+  async seedBatch<T>(fn: () => Promise<T> | T): Promise<T> {
+    if (this.seedBatchDepth > 0) return await fn();
+    const storeSnap = new Map<CollectionName, Map<string, BaseDoc>>();
+    for (const [col, bucket] of this.store) storeSnap.set(col, new Map(bucket));
+    const versionSnap = new Map<CollectionName, Map<string, number>>();
+    for (const [col, bucket] of this.versions) versionSnap.set(col, new Map(bucket));
+    const seqSnap = this.writeSeq;
+    this.seedBatchDepth = 1;
+    try {
+      const res = await fn();
+      if (this.enforceWorldInvariantsEnabled) {
+        assertWorldInvariantsSync(buildWorldSnapshotFromStore(this.store), this.worldInvariantOpts);
+      }
+      return res;
+    } catch (err) {
+      this.store.clear();
+      for (const [col, bucket] of storeSnap) this.store.set(col, bucket);
+      this.versions.clear();
+      for (const [col, bucket] of versionSnap) this.versions.set(col, bucket);
+      this.writeSeq = seqSnap;
+      throw err;
+    } finally {
+      this.seedBatchDepth = 0;
+    }
   }
   private bumpDocVersion(col: CollectionName, id: string): void { getOrCreateMap(this.versions, col).set(id, ++this.writeSeq); }
   async find<T extends BaseDoc>(col: CollectionName, predicate: (doc: T) => boolean): Promise<T[]> {
@@ -519,7 +645,20 @@ export class InMemoryDb extends MemoryDocBase implements DbAdapter {
     const prev = this.txTail;
     this.txTail = new Promise<void>((r) => { release = r; });
     await prev;
-    const txView = new TxMemoryView(this.store, (c, id) => this.versions.get(c)?.get(id) ?? 0, (c, id) => this.bumpDocVersion(c, id));
+    const txView = new TxMemoryView(
+      this.store,
+      (c, id) => this.versions.get(c)?.get(id) ?? 0,
+      (c, id) => this.bumpDocVersion(c, id),
+      (staged) => {
+        if (!this.enforceWorldInvariantsEnabled || this.seedBatchDepth > 0) return;
+        let touchesWorld = false;
+        for (const col of staged.keys()) {
+          if (WORLD_INVARIANT_COLLECTIONS.has(col)) { touchesWorld = true; break; }
+        }
+        if (!touchesWorld) return;
+        assertWorldInvariantsSync(buildWorldSnapshotFromStore(this.store, staged), this.worldInvariantOpts);
+      },
+    );
     try { const result = await fn(txView); txView.commitToParent(); return result; }
     finally { release(); }
   }

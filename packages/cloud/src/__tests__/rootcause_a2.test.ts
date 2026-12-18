@@ -12,6 +12,7 @@ import {
   runDailyDueAndStockAlerts, runSystemHealthCheck, sealAndSubmitShipment, shipmentId, submitFinishedWork,
   weaverAccountId,
 } from "../index.ts";
+import { seedDoc } from "./_helpers.ts";
 
 const T0 = Date.UTC(2026, 11, 14, 10, 0, 0);
 
@@ -124,7 +125,7 @@ async function runFiveMinuteWatchdog(db: InMemoryDb, nowUtcMs: number) {
 test("L2-01: holdPackageByAdmin + releaseManualHoldPackage returns photo_review with no open review to making so weaver can resubmit", async () => {
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w1"));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l201", { status: "making" }));
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_l201", { status: "making" }));
 
   const sub = await submitFinishedWork(db, {
     packageId: "pkg_l201",
@@ -171,10 +172,10 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
     paidAt: T0 - DAY_MS, createdAt: T0 - DAY_MS, updatedAt: T0 - DAY_MS,
   };
   await db.put(COLLECTIONS.ORDERS, ord1);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p1", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p1", {
     orderIds: ["ord_p1"], externalOrderIds: ["EXT_P1"], status: "confirming", dueAt: T0 + 10 * DAY_MS,
   }));
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", "EXT_P1"), orderId: "ord_p1", packageId: "pkg_p1", createdAt: T0 - DAY_MS,
   } as ExternalOrderIndexDoc);
 
@@ -185,7 +186,7 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
     nowUtcMs: T0,
   });
 
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_aged", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_cancel_aged", {
     status: "ready_to_ship", aftersaleState: "cancel_pickup_pending", aftersaleRequestedAt: T0 - 3 * HOUR_MS,
     dueAt: T0 + 5 * DAY_MS,
   }));
@@ -204,10 +205,10 @@ test("L2-04 & L8-09: aged pending_review/cancel_pickup_pending raise critical ti
   // Pending-only pickup cancel -> buyer withdraws -> auto-restores awaiting_seal (not stranded in manual_hold)
   const ord2: OrderDoc = { ...ord1, _id: asOrderId("ord_p2"), externalOrderId: "EXT_P2" };
   await db.put(COLLECTIONS.ORDERS, ord2);
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, {
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, {
     _id: externalOrderIndexId("douyin_online", "EXT_P2"), orderId: "ord_p2", packageId: "pkg_p2", createdAt: T0 - DAY_MS,
   } as ExternalOrderIndexDoc);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p2", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_p2", {
     orderIds: ["ord_p2"], externalOrderIds: ["EXT_P2"], status: "ready_to_ship", bagQrCode: "BAG_P2",
     aftersaleState: "cancel_pickup_pending", pendingAftersaleOrderIds: ["EXT_P2"],
     orderAftersaleMap: { EXT_P2: "pending_review" }, aftersaleOrderIds: ["EXT_P2"],
@@ -237,7 +238,7 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   await db.insert(COLLECTIONS.BAG_STICKERS, {
     _id: bagStickerId("BAG_SELF_A2"), code: "BAG_SELF_A2", batchId: "b1", weaverId: "usr_self", status: "unused", version: 1,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_self_a2", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_self_a2", {
     channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
     orderIds: ["ord_self_a2"], externalOrderIds: [], buyerUserId: "usr_b1",
     status: "awaiting_seal", assignedWeaverId: "usr_self", queueSeq: undefined,
@@ -256,14 +257,14 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
   assert.equal(ticketsDay9.length, 0);
 
   // At day 11: self-ship auto-confirms under D9a (M3-03) while non-self-ship aged shipped raises critical alert without auto-confirming
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_a2", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_kd_a2", {
     channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
     orderIds: ["ord_kd_a2"], externalOrderIds: [], buyerUserId: "usr_b1",
     status: "shipped", assignedWeaverId: "usr_self", shippedAt: T0, updatedAt: T0,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
     _id: shipmentId("pkg_kd_a2"), packageId: "pkg_kd_a2", fulfillMode: "kuaidi100_pickup",
-    trackingNo: "SF1099999999999", carrierCode: "shunfeng", pickupRetryCount: 0, status: "in_transit", version: 1, updatedAt: T0,
+    trackingNo: "SF1099999999999", carrierCode: "shunfeng", pickupRetryCount: 0, pickedUpAt: T0, status: "in_transit", version: 1, updatedAt: T0,
   } as ShipmentDoc);
   await runFiveMinuteWatchdog(db, T0 + 11 * DAY_MS);
   const ticketsDay11 = await db.find<TicketDoc>(COLLECTIONS.TICKETS, (t) => t.relatedId === "pkg_kd_a2" && /未签收/.test(t.content));
@@ -276,7 +277,7 @@ test("L2-05: aged shipped package (>10 days) raises critical alert ticket via fi
 test("L2-07: getDoudianCopilotStateSnapshot includes manual_hold + pickup_scheduled in urgentCancelShipments & pickupTrackingOrderIds", async () => {
   const db = new InMemoryDb();
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w1"));
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mh_cancel", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mh_cancel", {
     externalOrderIds: ["EXT_MH_1"], status: "manual_hold", aftersaleState: "cancel_pickup_pending",
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
@@ -300,9 +301,9 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   const ord2: OrderDoc = { ...ord1, _id: asOrderId("ord_s2"), externalOrderId: "EXT_S2" };
   await db.put(COLLECTIONS.ORDERS, ord1);
   await db.put(COLLECTIONS.ORDERS, ord2);
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S1"), orderId: "ord_s1", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S2"), orderId: "ord_s2", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split", {
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S1"), orderId: "ord_s1", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S2"), orderId: "ord_s2", packageId: "pkg_split", createdAt: T0 } as ExternalOrderIndexDoc);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split", {
     orderIds: ["ord_s1", "ord_s2"], externalOrderIds: ["EXT_S1", "EXT_S2"],
     itemsSnapshot: [{ skuCode: "SKU-001", qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
     totalMin: 120, status: "ready_to_ship", bagQrCode: "BAG_SP_1",
@@ -322,7 +323,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   assert.equal(relSplit.package.status, "awaiting_seal");
 
   // Path 2: releaseAftersaleHold on ready_to_ship with cancelled shipment in buyerMall.ts
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rel_af", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_rel_af", {
     status: "ready_to_ship", bagQrCode: "BAG_AF_1", aftersaleState: "pending_review",
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
@@ -339,9 +340,9 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   const ord4: OrderDoc = { ...ord1, _id: asOrderId("ord_s4"), externalOrderId: "EXT_S4" };
   await db.put(COLLECTIONS.ORDERS, ord3);
   await db.put(COLLECTIONS.ORDERS, ord4);
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S3"), orderId: "ord_s3", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
-  await db.put(COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S4"), orderId: "ord_s4", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split_pickup", {
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S3"), orderId: "ord_s3", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
+  await seedDoc(db, COLLECTIONS.EXTERNAL_ORDER_INDEX, { _id: externalOrderIndexId("douyin_online", "EXT_S4"), orderId: "ord_s4", packageId: "pkg_split_pickup", createdAt: T0 } as ExternalOrderIndexDoc);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_split_pickup", {
     orderIds: ["ord_s3", "ord_s4"], externalOrderIds: ["EXT_S3", "EXT_S4"],
     itemsSnapshot: [{ skuCode: "SKU-001", qty: 2, standardMin: 60, yarnBomSnapshot: [], materialCostFen: asFen(500), craftFeeFen: asFen(2000), yarnPoolAccrualFen: asFen(600), weaverShipShareFen: ZERO_FEN, saleType: "made_to_order" }],
     totalMin: 120, status: "ready_to_ship", bagQrCode: "BAG_SP_2",
@@ -357,7 +358,7 @@ test("L2-08: partial split & pickup-cancel holds set preHoldStatus=awaiting_seal
   assert.equal(relSplitPickup.package.status, "awaiting_seal");
 
   // Path 4: legacy manual_hold without preHoldStatus but with cancelled shipment (voided bag) -> awaiting_seal
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_legacy_void", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_legacy_void", {
     status: "manual_hold", preHoldStatus: undefined, bagQrCode: undefined,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
@@ -373,7 +374,7 @@ test("L2-09: stale exported/confirming SettlementBatchDoc (>24h) raises critical
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w1", {
     bankName: "招商银行", bankCardEncrypted: encryptBankCardV2("6225880100001234", secret).encrypted, bankCardLast4: "1234",
   }));
-  await db.put(COLLECTIONS.WEAVER_ACCOUNTS, {
+  await seedDoc(db, COLLECTIONS.WEAVER_ACCOUNTS, {
     _id: weaverAccountId("usr_w1"), userId: "usr_w1", depositFen: ZERO_FEN,
     payableBalanceFen: asFen(2000), yarnPoolBalanceFen: ZERO_FEN, version: 1, updatedAt: T0,
   } as WeaverAccountDoc);
@@ -396,7 +397,7 @@ test("L2-09: stale exported/confirming SettlementBatchDoc (>24h) raises critical
 test("L8-06 & L3-11: manual_hold overdue/near-due included in dailyDueAndStockAlerts, alerts via watchdog, and turns manualBacklog yellow even for 1 item; stale needs_admin QC >12h also alerts and turns yellow", async () => {
   const db = new InMemoryDb();
   const now = Date.parse("2026-12-14T09:00:00+08:00");
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_held_overdue", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_held_overdue", {
     status: "manual_hold",
     dueAt: now - 2 * HOUR_MS,
     promisedShipDeadlineAt: now - 2 * HOUR_MS,
@@ -447,7 +448,7 @@ test("L8-07: overdue pickup_scheduled shipments (reship exhausted, confirm_once 
   await db.put(COLLECTIONS.USERS, mkWeaver("usr_w1"));
 
   // Case 1: Douyin reship exhausted (autoReshipCount >= 1) after 7h
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reship_exhausted", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_reship_exhausted", {
     status: "ready_to_ship", dueAt: now + 2 * DAY_MS, promisedShipDeadlineAt: now + 2 * DAY_MS,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
@@ -457,7 +458,7 @@ test("L8-07: overdue pickup_scheduled shipments (reship exhausted, confirm_once 
   } as ShipmentDoc);
 
   // Case 2: mp_wechat kuaidi100_pickup overdue 7h
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mp_kd100", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_mp_kd100", {
     channel: "mp_wechat", poolTarget: "mp", doudianShopId: undefined,
     status: "ready_to_ship", dueAt: now + 2 * DAY_MS,
   }));
@@ -473,7 +474,7 @@ test("L8-07: overdue pickup_scheduled shipments (reship exhausted, confirm_once 
     value: { shopId: "D1", autopilotEnabled: true, autopilotMode: "confirm_once", lastHeartbeatAt: now - 60_000 },
     updatedAt: now - 60_000,
   });
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_confirm_once", {
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_confirm_once", {
     status: "ready_to_ship", dueAt: now + 2 * DAY_MS, promisedShipDeadlineAt: now + 2 * DAY_MS,
   }));
   await db.insert(COLLECTIONS.SHIPMENTS, {
@@ -498,7 +499,7 @@ test("L8-07: overdue pickup_scheduled shipments (reship exhausted, confirm_once 
     value: { shopId: "D1", autopilotEnabled: true, autopilotMode: "full_auto", lastHeartbeatAt: now - 60_000 },
     updatedAt: now - 60_000,
   });
-  await dbGeneral.insert(COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_general_overdue", {
+  await seedDoc(dbGeneral, COLLECTIONS.ORDER_PACKAGES, mkPkg("pkg_general_overdue", {
     status: "ready_to_ship", dueAt: now + 2 * DAY_MS, promisedShipDeadlineAt: now + 2 * DAY_MS,
   }));
   await dbGeneral.insert(COLLECTIONS.SHIPMENTS, {

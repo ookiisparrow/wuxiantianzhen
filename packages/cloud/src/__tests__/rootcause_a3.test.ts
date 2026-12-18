@@ -26,6 +26,7 @@ import {
   type CloudRequestContext,
   type DbAdapter,
 } from "../index.ts";
+import { seedDoc } from "./_helpers.ts";
 
 const TEST_SECRET = "rootcause-a3-test-secret-0123456789";
 
@@ -294,7 +295,7 @@ test("L3-06: dailySettleAndReconcile alerts and turns ledgerReconcile red on set
     version: 1,
     updatedAt: now - 8 * DAY_MS,
   };
-  await db.insert(COLLECTIONS.ORDER_PACKAGES, pkg);
+  await seedDoc(db, COLLECTIONS.ORDER_PACKAGES, pkg);
 
   const failingTxDb = Object.create(db) as InMemoryDb;
   failingTxDb.transaction = async () => {

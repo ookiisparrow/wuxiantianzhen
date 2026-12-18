@@ -168,10 +168,12 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const parent1 = "6948500000000000100";
   const makingC1 = "6948500000000000101";
   const unimportedC2 = "6948500000000000102";
+  await db.put(COLLECTIONS.ORDERS, { _id: "ord_c1", channel: "douyin_online", externalOrderId: makingC1, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: "pkg_c1_making",
     status: "making",
     assignedWeaverId: "usr_w1",
+    orderIds: ["ord_c1"],
     externalOrderIds: [makingC1],
     itemsSnapshot: [{ skuCode: "TZ-MOMO-01", skuName: "毛毛挂件", qty: 1 }],
     acceptedAt: Date.now() - 3600_000,
@@ -188,10 +190,12 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   // Scenario B: Legacy single-ID order stored directly under parent P2; refund arrives as (child, P2) -> MUST alert
   const legacyParent2 = "6948500000000000200";
   const legacyChild2 = "6948500000000000201";
+  await db.put(COLLECTIONS.ORDERS, { _id: "ord_p2", channel: "douyin_online", externalOrderId: legacyParent2, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: "pkg_legacy_p2",
     status: "making",
     assignedWeaverId: "usr_w1",
+    orderIds: ["ord_p2"],
     externalOrderIds: [legacyParent2],
     itemsSnapshot: [{ skuCode: "TZ-MOMO-02", skuName: "云朵挂件", qty: 1 }],
     acceptedAt: Date.now() - 3600_000,
@@ -208,10 +212,12 @@ test("[014fa68-Fix2] Real InMemoryDb parent card fallback rejects unimported sib
   const synthParent3 = "6948500000000000300";
   const synthSlot3 = `${synthParent3}_1`;
   const realChild3 = "6948500000000000301";
+  await db.put(COLLECTIONS.ORDERS, { _id: "ord_p3", channel: "douyin_online", externalOrderId: synthSlot3, status: "paid", createdAt: Date.now() - 7200_000, updatedAt: Date.now() });
   assert.equal((await db.insert(COLLECTIONS.ORDER_PACKAGES, {
     _id: "pkg_synth_p3",
     status: "making",
     assignedWeaverId: "usr_w1",
+    orderIds: ["ord_p3"],
     externalOrderIds: [synthSlot3],
     itemsSnapshot: [{ skuCode: "TZ-MOMO-03", skuName: "星星挂件", qty: 1 }],
     acceptedAt: Date.now() - 3600_000,
