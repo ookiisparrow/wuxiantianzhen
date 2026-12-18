@@ -54,17 +54,6 @@ type PrePushModule = {
   ) => { ok: boolean; failures: Array<{ ref: string; reason: string }> };
 };
 
-type ProjectStatusModule = {
-  parseRoadmap: (md: string) => {
-    items: Array<{ id: string; stage: string; title: string; status: string; commits: string[]; tags: string[] }>;
-    schemaErrors: string[];
-  };
-  auditRoadmapBindings: (
-    rootDir: string,
-    parsed: ReturnType<ProjectStatusModule["parseRoadmap"]>,
-  ) => { ok: boolean; total: number; counts: Record<string, number>; issues: string[] };
-};
-
 type BranchCleanModule = {
   planBranchCleanup: (rootDir: string, opts?: { baseBranch?: string }) => {
     standaloneMerged: Array<{ name: string }>;
@@ -96,40 +85,12 @@ type BranchCleanModule = {
 async function loadModules() {
   const receiptMod = (await import(pathToFileURL(path.join(ROOT, "scripts/verify-receipt.mjs")).href)) as VerifyReceiptModule;
   const prePushMod = (await import(pathToFileURL(path.join(ROOT, "scripts/pre-push-guard.mjs")).href)) as PrePushModule;
-  const statusMod = (await import(pathToFileURL(path.join(ROOT, "scripts/project-status.mjs")).href)) as ProjectStatusModule;
   const branchMod = (await import(pathToFileURL(path.join(ROOT, "scripts/clean-merged-branches.mjs")).href)) as BranchCleanModule;
-  return { receiptMod, prePushMod, statusMod, branchMod };
+  return { receiptMod, prePushMod, branchMod };
 }
 
-test("Solo workflow guard: live ROADMAP.md, solo-workflow.md, and .githooks/pre-push stay valid and linked", async () => {
-  const { statusMod } = await loadModules();
-  const roadmapPath = path.join(ROOT, "ROADMAP.md");
-  const rulePath = path.join(ROOT, ".agents/rules/solo-workflow.md");
-  const hookPath = path.join(ROOT, ".githooks/pre-push");
-
-  assert.equal(fs.existsSync(roadmapPath), true, "ROADMAP.md must exist at repo root");
-  assert.equal(fs.existsSync(rulePath), true, ".agents/rules/solo-workflow.md must exist");
-  assert.equal(fs.existsSync(hookPath), true, ".githooks/pre-push must exist");
-
-  const roadmapText = fs.readFileSync(roadmapPath, "utf8");
-  const parsed = statusMod.parseRoadmap(roadmapText);
-  assert.ok(parsed.items.length >= 6, `Expected >=6 roadmap items, got ${parsed.items.length}`);
-  assert.deepEqual(parsed.schemaErrors, [], parsed.schemaErrors.join("\n"));
-
-  const audit = statusMod.auditRoadmapBindings(ROOT, parsed);
-  assert.equal(audit.ok, true, `ROADMAP.md binding audit failed:\n${audit.issues.join("\n")}`);
-
-  const links = [...roadmapText.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)].map((m) => m[1] ?? "").filter(Boolean);
-  const brokenLinks: string[] = [];
-  for (const href of links) {
-    if (/^(?:https?:|mailto:|#)/i.test(href)) continue;
-    const targetPath = path.resolve(ROOT, href.split("#")[0] ?? "");
-    if (!fs.existsSync(targetPath)) brokenLinks.push(href);
-  }
-  assert.deepEqual(brokenLinks, [], `Broken local links in ROADMAP.md: ${brokenLinks.join(", ")}`);
-});
-
-test("Solo workflow guard: verify receipt & pre-push guard block missing, tampered, dirty, and stale receipts", async () => {
+test("Pre-push guard: .githooks/pre-push exists and verify receipt blocks missing, tampered, dirty, and stale receipts", async () => {
+  assert.equal(fs.existsSync(path.join(ROOT, ".githooks/pre-push")), true, ".githooks/pre-push must exist");
   const { receiptMod, prePushMod } = await loadModules();
   const dir = initTempGitRepo();
   try {
@@ -210,44 +171,7 @@ test("Solo workflow guard: verify receipt & pre-push guard block missing, tamper
   }
 });
 
-test("Solo workflow guard: ROADMAP audit rejects non-4-state statuses and invalid/missing commit bindings", async () => {
-  const { statusMod } = await loadModules();
-  const dir = initTempGitRepo();
-  try {
-    const validHead = runGit(dir, ["rev-parse", "--short=7", "HEAD"]);
-    runGit(dir, ["tag", "v1.0.1"]);
-
-    const badMd = [
-      "| 编号 | 阶段 | 任务 | 状态 | 绑定提交 / Tag | 验收证据与阻塞说明 |",
-      "| :--- | :--- | :--- | :--- | :--- | :--- |",
-      `| R0-1 | 第0站 | 非法状态项 | 基本完成 | \`${validHead}\` | test |`,
-      "| R0-2 | 第0站 | 已验收却无提交号 | 已验收待上线 | `-` | test |",
-      "| R0-3 | 第0站 | 已验收绑假提交号 | 已验收待上线 | `deadbeef` | test |",
-      "| R0-4 | 第0站 | 已上线绑假Tag | 已上线 | `v9.9.9` | test |",
-    ].join("\n");
-    const badParsed = statusMod.parseRoadmap(badMd);
-    const badAudit = statusMod.auditRoadmapBindings(dir, badParsed);
-    assert.equal(badAudit.ok, false);
-    assert.ok(badAudit.issues.length >= 4, `Expected >=4 audit issues, got ${JSON.stringify(badAudit.issues)}`);
-
-    const goodMd = [
-      "| 编号 | 阶段 | 任务 | 状态 | 绑定提交 / Tag | 验收证据与阻塞说明 |",
-      "| :--- | :--- | :--- | :--- | :--- | :--- |",
-      "| R0-1 | 第0站 | 正式版上线 | 已上线 | `v1.0.1` | ok |",
-      `| R0-2 | 第0站 | 已验待上 | 已验收待上线 | \`${validHead}\` | ok |`,
-      "| R0-3 | 第0站 | 待验收 | 待验收 | `-` | ok |",
-      "| R0-4 | 第0站 | 待做 | 待做 | `-` | ok |",
-    ].join("\n");
-    const goodAudit = statusMod.auditRoadmapBindings(dir, statusMod.parseRoadmap(goodMd));
-    assert.equal(goodAudit.ok, true, goodAudit.issues.join("\n"));
-    assert.equal(goodAudit.counts["已上线"], 1);
-    assert.equal(goodAudit.counts["已验收待上线"], 1);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Solo workflow guard: branch cleanup defaults to dry-run and protects unmerged, non-temp, and dirty worktrees", async () => {
+test("Branch cleanup guard: defaults to dry-run and protects unmerged, non-temp, and dirty worktrees", async () => {
   const { branchMod } = await loadModules();
   const dir = initTempGitRepo();
   const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-solo-wt-"));

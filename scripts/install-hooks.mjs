@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 /**
- * Idempotently activates repository-tracked Git hooks (`.githooks/pre-push`).
+ * Idempotently activates repository-tracked Git hooks (`.githooks/pre-commit`
+ * and `.githooks/pre-push`).
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { ROOT, isMainModule } from "./verify-receipt.mjs";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REQUIRED_HOOKS = ["pre-commit", "pre-push"];
 
 export function installGitHooks(rootDir = ROOT) {
-  const prePushPath = path.join(rootDir, ".githooks/pre-push");
-  if (!fs.existsSync(prePushPath)) {
-    throw new Error(`Missing hook file: ${prePushPath}`);
+  const hookPaths = [];
+  for (const name of REQUIRED_HOOKS) {
+    const hookPath = path.join(rootDir, ".githooks", name);
+    if (!fs.existsSync(hookPath)) {
+      throw new Error(`Missing hook file: ${hookPath}`);
+    }
+    fs.chmodSync(hookPath, 0o755);
+    hookPaths.push(hookPath);
   }
-  fs.chmodSync(prePushPath, 0o755);
+
   execFileSync("git", ["config", "--local", "core.hooksPath", ".githooks"], {
     cwd: rootDir,
     stdio: "inherit",
@@ -26,11 +32,16 @@ export function installGitHooks(rootDir = ROOT) {
   if (actual !== ".githooks") {
     throw new Error(`Expected core.hooksPath=.githooks, got ${actual}`);
   }
-  return { ok: true, hooksPath: actual, prePushPath };
+  return {
+    ok: true,
+    hooksPath: actual,
+    preCommitPath: hookPaths[0],
+    prePushPath: hookPaths[1],
+    hookPaths,
+  };
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+if (isMainModule(import.meta.url)) {
   const res = installGitHooks(ROOT);
-  console.log(`[hooks:install] OK — core.hooksPath=${res.hooksPath}，已启用 .githooks/pre-push 防推坏代码锁。`);
+  console.log(`[hooks:install] OK — core.hooksPath=${res.hooksPath}，已启用 .githooks/pre-commit 与 .githooks/pre-push 门禁锁。`);
 }

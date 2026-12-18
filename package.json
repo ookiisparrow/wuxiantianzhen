@@ -42,10 +42,10 @@
     "check:formal-drift": "node scripts/formal/check-dispatch-reship.mjs --drift-only",
     "formal:dispatch-reship": "node scripts/formal/check-dispatch-reship.mjs",
     "sim:soak": "node scripts/link-workspaces.mjs && node scripts/sim/run-unattended-soak.ts",
-    "project:status": "node scripts/project-status.mjs",
     "branches:clean": "node scripts/clean-merged-branches.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
-    "verify": "node scripts/run-verify.mjs"
+    "verify": "node scripts/run-verify.mjs",
+    "review:ai": "node scripts/ai-review.mjs"
   },
   "engines": {
     "node": ">=22.9.0"

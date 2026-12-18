@@ -15,6 +15,7 @@ import {
   ROOT,
   clearStaleReceiptIfMatching,
   computeWorktreeState,
+  isMainModule,
   writeVerifyReceipt,
 } from "./verify-receipt.mjs";
 
@@ -93,8 +94,7 @@ export function runAllVerifyGates(rootDir = ROOT) {
   return { ok: true, exitCode: 0, steps, receipt };
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+if (isMainModule(import.meta.url)) {
   const result = runAllVerifyGates(ROOT);
   process.exit(result.exitCode);
 }

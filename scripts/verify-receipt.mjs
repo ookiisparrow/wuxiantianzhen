@@ -1,17 +1,24 @@
 #!/usr/bin/env node
 /**
  * Anti-forgery local verification receipt helper for `npm run verify`,
- * `npm run project:status`, and `.githooks/pre-push`.
+ * `.githooks/pre-commit`, and `.githooks/pre-push`.
+ *
+ * Uses Git's native tree hash (`git write-tree`) as the single source of truth
+ * for both the verified working tree and staged/committed trees, so:
+ * - `git add` without file edits never invalidates a valid verify receipt;
+ * - `.githooks/pre-commit` verifies the exact staged tree being committed;
+ * - `.githooks/pre-push` accepts any commit whose tree matches the verified tree.
  */
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const RECEIPT_REL_PATH = ".local-dev/verify-receipt.json";
-export const RECEIPT_SCHEMA_VERSION = 1;
+export const RECEIPT_SCHEMA_VERSION = 2;
 
 export const REQUIRED_VERIFY_STEPS = Object.freeze([
   "guard:env",
@@ -27,18 +34,43 @@ export const REQUIRED_VERIFY_STEPS = Object.freeze([
   "test",
 ]);
 
+export function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  const argPath = path.resolve(process.argv[1]);
+  const modPath = fileURLToPath(metaUrl);
+  if (argPath === modPath) return true;
+  try {
+    return fs.realpathSync(argPath) === fs.realpathSync(modPath);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGitToplevel(cwd) {
+  try {
+    return execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
 function gitExec(rootDir, args, opts = {}) {
   return execFileSync("git", ["-c", "core.quotepath=false", ...args], {
     cwd: rootDir,
+    env: opts.env ?? process.env,
     encoding: opts.buffer ? undefined : "utf8",
     maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
-function tryGitText(rootDir, args) {
+function tryGitText(rootDir, args, opts = {}) {
   try {
-    return { ok: true, out: gitExec(rootDir, args).trim() };
+    return { ok: true, out: gitExec(rootDir, args, opts).trim() };
   } catch (err) {
     const stderr = err && typeof err === "object" && "stderr" in err ? String(err.stderr ?? "") : String(err);
     return { ok: false, error: stderr.trim() || String(err) };
@@ -58,6 +90,50 @@ export function resolveCommitTreeHash(rootDir, commitRef) {
 export function resolveCommitSha(rootDir, ref) {
   const res = tryGitText(rootDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
   return res.ok ? res.out : null;
+}
+
+/**
+ * Computes the exact Git tree hash of the entire working tree (tracked edits,
+ * deletions, untracked non-ignored files, symlink targets, and executable bits)
+ * using an isolated temporary index so the real `.git/index` is never touched.
+ */
+export function computeWorktreeTreeHash(rootDir = ROOT) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-tree-"));
+  const tmpIndex = path.join(tmpDir, "index");
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+  try {
+    const hasHead = resolveCommitSha(rootDir, "HEAD") !== null;
+    if (hasHead) {
+      const readRes = tryGitText(rootDir, ["read-tree", "HEAD"], { env });
+      if (!readRes.ok) {
+        return { ok: false, treeHash: null, error: `Unable to read HEAD tree: ${readRes.error}` };
+      }
+    }
+    const addRes = tryGitText(rootDir, ["add", "-A"], { env });
+    if (!addRes.ok) {
+      return { ok: false, treeHash: null, error: `Unable to snapshot working tree: ${addRes.error}` };
+    }
+    const writeRes = tryGitText(rootDir, ["write-tree"], { env });
+    if (!writeRes.ok || !writeRes.out) {
+      return { ok: false, treeHash: null, error: `Unable to compute working tree hash: ${writeRes.error}` };
+    }
+    return { ok: true, treeHash: writeRes.out, error: null };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Computes the exact Git tree hash of the currently staged index.
+ * Inherits `process.env.GIT_INDEX_FILE` so git pre-commit hooks invoked by
+ * `git commit -a` or `git commit <paths>` inspect the exact tree being committed.
+ */
+export function computeStagedTreeHash(rootDir = ROOT) {
+  const writeRes = tryGitText(rootDir, ["write-tree"]);
+  if (!writeRes.ok || !writeRes.out) {
+    return { ok: false, treeHash: null, error: `Unable to compute staged tree hash: ${writeRes.error}` };
+  }
+  return { ok: true, treeHash: writeRes.out, error: null };
 }
 
 export function computeWorktreeState(rootDir = ROOT) {
@@ -82,41 +158,14 @@ export function computeWorktreeState(rootDir = ROOT) {
 
   const entries = statusRaw.split("\0").filter((item) => item.length > 0);
   const worktreeClean = entries.length === 0;
-  const hasher = crypto.createHash("sha256");
-  hasher.update(`commit:${commit}\ntree:${treeHash}\n`);
 
+  let worktreeTreeHash = treeHash;
   if (!worktreeClean) {
-    const sortedEntries = [...entries].sort();
-    hasher.update(`status:\n${sortedEntries.join("\n")}\n`);
-
-    const diffHead = gitExec(rootDir, ["diff", "HEAD", "--binary"], { buffer: true });
-    hasher.update("diff-head:\n");
-    hasher.update(diffHead);
-
-    const diffCached = gitExec(rootDir, ["diff", "--cached", "--binary"], { buffer: true });
-    hasher.update("\ndiff-cached:\n");
-    hasher.update(diffCached);
-
-    const untrackedPaths = sortedEntries
-      .filter((line) => line.startsWith("?? "))
-      .map((line) => line.slice(3));
-
-    for (const relPath of untrackedPaths) {
-      const absPath = path.join(rootDir, relPath);
-      hasher.update(`\nuntracked:${relPath}:`);
-      if (!fs.existsSync(absPath)) {
-        hasher.update("<missing>");
-        continue;
-      }
-      const st = fs.lstatSync(absPath);
-      if (st.isSymbolicLink()) {
-        hasher.update(`symlink:${fs.readlinkSync(absPath)}`);
-      } else if (st.isFile()) {
-        hasher.update(fs.readFileSync(absPath));
-      } else {
-        hasher.update(`mode:${st.mode}`);
-      }
+    const snap = computeWorktreeTreeHash(rootDir);
+    if (!snap.ok || !snap.treeHash) {
+      return { ok: false, error: snap.error ?? "Unable to compute working tree hash" };
     }
+    worktreeTreeHash = snap.treeHash;
   }
 
   return {
@@ -127,7 +176,8 @@ export function computeWorktreeState(rootDir = ROOT) {
     branch,
     worktreeClean,
     dirtyCount: entries.length,
-    worktreeFingerprint: hasher.digest("hex"),
+    worktreeTreeHash,
+    worktreeFingerprint: worktreeTreeHash,
   };
 }
 
@@ -143,6 +193,7 @@ export function computeReceiptDigest(receipt) {
     schemaVersion: receipt.schemaVersion,
     commit: receipt.commit,
     treeHash: receipt.treeHash,
+    verifiedTreeHash: receipt.verifiedTreeHash,
     worktreeClean: Boolean(receipt.worktreeClean),
     worktreeFingerprint: receipt.worktreeFingerprint,
     finishedAt: receipt.finishedAt,
@@ -162,14 +213,16 @@ export function writeVerifyReceipt(rootDir, { steps, startedAtMs, finishedAtMs =
     throw new Error(`Cannot write verify receipt: ${state.error}`);
   }
   const finishedDate = new Date(finishedAtMs);
+  const verifiedTreeHash = state.worktreeTreeHash ?? state.worktreeFingerprint;
   const receipt = {
     schemaVersion: RECEIPT_SCHEMA_VERSION,
     commit: state.commit,
     shortCommit: state.shortCommit,
     treeHash: state.treeHash,
+    verifiedTreeHash,
     branch: state.branch,
     worktreeClean: state.worktreeClean,
-    worktreeFingerprint: state.worktreeFingerprint,
+    worktreeFingerprint: verifiedTreeHash,
     finishedAt: finishedDate.toISOString(),
     finishedAtCst: formatCstIso(finishedDate),
     durationMs: Math.max(1, Math.round(finishedAtMs - startedAtMs)),
@@ -208,10 +261,88 @@ export function readVerifyReceipt(rootDir = ROOT) {
   }
 }
 
+export function validateVerifyReceiptIntegrity(rootDir = ROOT) {
+  const { exists, receipt, error } = readVerifyReceipt(rootDir);
+  if (!exists) {
+    return {
+      ok: false,
+      status: "missing",
+      reason: `缺少本地回执 ${RECEIPT_REL_PATH}，尚未跑通 npm run verify`,
+      receipt: null,
+    };
+  }
+  if (error || !receipt) {
+    return {
+      ok: false,
+      status: "corrupted",
+      reason: error ?? "回执损坏",
+      receipt: null,
+    };
+  }
+
+  if (receipt.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      status: "invalid_schema",
+      reason: `回执版本不匹配（期望 ${RECEIPT_SCHEMA_VERSION}，实得 ${String(receipt.schemaVersion)}）`,
+      receipt,
+    };
+  }
+
+  if (typeof receipt.verifiedTreeHash !== "string" || !/^[0-9a-f]{40,64}$/.test(receipt.verifiedTreeHash)) {
+    return {
+      ok: false,
+      status: "corrupted",
+      reason: "回执缺少合法的 verifiedTreeHash",
+      receipt,
+    };
+  }
+
+  const expectedDigest = computeReceiptDigest(receipt);
+  if (typeof receipt.digest !== "string" || receipt.digest !== expectedDigest) {
+    return {
+      ok: false,
+      status: "tampered_digest",
+      reason: "回执摘要校验失败（文件可能被手工改写或截断）",
+      receipt,
+    };
+  }
+
+  const finishedMs = Date.parse(String(receipt.finishedAt ?? ""));
+  if (!Number.isFinite(finishedMs) || finishedMs > Date.now() + 5 * 60 * 1000) {
+    return {
+      ok: false,
+      status: "invalid_timestamp",
+      reason: `回执时间戳异常（${String(receipt.finishedAt ?? "")}）`,
+      receipt,
+    };
+  }
+
+  const stepMap = new Map();
+  if (Array.isArray(receipt.steps)) {
+    for (const s of receipt.steps) {
+      if (s && typeof s.name === "string") stepMap.set(s.name, Boolean(s.ok));
+    }
+  }
+  const missingOrFailedSteps = REQUIRED_VERIFY_STEPS.filter((name) => stepMap.get(name) !== true);
+  if (missingOrFailedSteps.length > 0) {
+    return {
+      ok: false,
+      status: "incomplete_steps",
+      reason: `回执缺少或未通过必跑门禁：${missingOrFailedSteps.join(", ")}`,
+      receipt,
+    };
+  }
+
+  return { ok: true, status: "valid_receipt", reason: "", receipt };
+}
+
 export function clearStaleReceiptIfMatching(rootDir, currentState) {
   const { exists, receipt } = readVerifyReceipt(rootDir);
   if (!exists || !receipt || !currentState?.ok) return false;
-  if (receipt.commit === currentState.commit && receipt.worktreeFingerprint === currentState.worktreeFingerprint) {
+  const curTree = currentState.worktreeTreeHash ?? currentState.worktreeFingerprint;
+  const recTree = receipt.verifiedTreeHash ?? receipt.worktreeFingerprint;
+  if (recTree && curTree && recTree === curTree) {
     fs.rmSync(getReceiptPath(rootDir), { force: true });
     return true;
   }
@@ -244,95 +375,21 @@ export function evaluateVerifyReceipt(rootDir = ROOT, opts = {}) {
   }
   const targetTreeHash = resolveCommitTreeHash(rootDir, targetCommit);
 
-  const { exists, receipt, error } = readVerifyReceipt(rootDir);
-  if (!exists) {
+  const integrity = validateVerifyReceiptIntegrity(rootDir);
+  if (!integrity.ok || !integrity.receipt) {
     return {
       okForStatus: false,
       okForPush: false,
-      status: "missing",
-      reason: `缺少本地回执 ${RECEIPT_REL_PATH}，尚未跑通 npm run verify`,
-      receipt: null,
+      status: integrity.status,
+      reason: integrity.reason,
+      receipt: integrity.receipt,
       currentState,
     };
   }
-  if (error || !receipt) {
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "corrupted",
-      reason: error ?? "回执损坏",
-      receipt: null,
-      currentState,
-    };
-  }
+  const receipt = integrity.receipt;
 
-  if (receipt.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "invalid_schema",
-      reason: `回执版本不匹配（期望 ${RECEIPT_SCHEMA_VERSION}，实得 ${String(receipt.schemaVersion)}）`,
-      receipt,
-      currentState,
-    };
-  }
-
-  const expectedDigest = computeReceiptDigest(receipt);
-  if (typeof receipt.digest !== "string" || receipt.digest !== expectedDigest) {
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "tampered_digest",
-      reason: "回执摘要校验失败（文件可能被手工改写或截断）",
-      receipt,
-      currentState,
-    };
-  }
-
-  const finishedMs = Date.parse(String(receipt.finishedAt ?? ""));
-  if (!Number.isFinite(finishedMs) || finishedMs > Date.now() + 5 * 60 * 1000) {
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "invalid_timestamp",
-      reason: `回执时间戳异常（${String(receipt.finishedAt ?? "")}）`,
-      receipt,
-      currentState,
-    };
-  }
-
-  const stepMap = new Map();
-  if (Array.isArray(receipt.steps)) {
-    for (const s of receipt.steps) {
-      if (s && typeof s.name === "string") stepMap.set(s.name, Boolean(s.ok));
-    }
-  }
-  const missingOrFailedSteps = REQUIRED_VERIFY_STEPS.filter((name) => stepMap.get(name) !== true);
-  if (missingOrFailedSteps.length > 0) {
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "incomplete_steps",
-      reason: `回执缺少或未通过必跑门禁：${missingOrFailedSteps.join(", ")}`,
-      receipt,
-      currentState,
-    };
-  }
-
-  if (receipt.commit !== targetCommit || receipt.treeHash !== targetTreeHash) {
-    const recShort = typeof receipt.commit === "string" ? receipt.commit.slice(0, 7) : "unknown";
-    return {
-      okForStatus: false,
-      okForPush: false,
-      status: "commit_mismatch",
-      reason: `回执属于提交 ${recShort}，与目标提交 ${targetCommit.slice(0, 7)} 不一致`,
-      receipt,
-      currentState,
-    };
-  }
-
-  if (receipt.worktreeClean === true) {
-    if (currentState.commit === targetCommit && !currentState.worktreeClean) {
+  if (targetTreeHash && receipt.verifiedTreeHash === targetTreeHash) {
+    if (currentState.commit === targetCommit && !currentState.worktreeClean && currentState.worktreeTreeHash !== targetTreeHash) {
       return {
         okForStatus: false,
         okForPush: true,
@@ -346,28 +403,40 @@ export function evaluateVerifyReceipt(rootDir = ROOT, opts = {}) {
       okForStatus: true,
       okForPush: true,
       status: "valid_clean",
-      reason: `提交 ${targetCommit.slice(0, 7)} 已全绿（11/11 门禁通过，干净工作区）`,
+      reason: `提交 ${targetCommit.slice(0, 7)} 代码树已全绿（11/11 门禁通过）`,
       receipt,
       currentState,
     };
   }
 
-  if (currentState.commit === targetCommit && receipt.worktreeFingerprint === currentState.worktreeFingerprint) {
+  if (currentState.commit === targetCommit && receipt.verifiedTreeHash === currentState.worktreeTreeHash) {
     return {
       okForStatus: false,
       okForPush: false,
       status: "valid_dirty_uncommitted",
-      reason: `仅当前未提交工作区已全绿（提交 ${targetCommit.slice(0, 7)} + ${currentState.dirtyCount} 处本地改动）；提交后须重跑 npm run verify 才可推送`,
+      reason: `当前未提交工作区已全绿（基于 ${targetCommit.slice(0, 7)}，含 ${currentState.dirtyCount} 处本地改动）；直接完整提交后即可推送`,
       receipt,
       currentState,
     };
   }
 
+  if (currentState.commit === targetCommit && receipt.commit === targetCommit) {
+    return {
+      okForStatus: false,
+      okForPush: false,
+      status: "stale_after_edit",
+      reason: "上次 verify 后工作区内容已发生变化，回执已失效",
+      receipt,
+      currentState,
+    };
+  }
+
+  const recShort = typeof receipt.commit === "string" ? receipt.commit.slice(0, 7) : "unknown";
   return {
     okForStatus: false,
     okForPush: false,
-    status: "stale_after_edit",
-    reason: "上次 verify 后工作区内容已发生变化，回执已失效",
+    status: "commit_mismatch",
+    reason: `回执代码树（基于提交 ${recShort}）与目标提交 ${targetCommit.slice(0, 7)} 不一致`,
     receipt,
     currentState,
   };

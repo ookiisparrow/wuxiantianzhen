@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "Concise overall summary of the diff review."
+    },
+    "findings": {
+      "type": "array",
+      "description": "List of concrete review findings. Empty array if no issues found.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "category", "title", "detail", "suggestion"],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["blocker", "warning"]
+          },
+          "file": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "category": {
+            "type": "string",
+            "enum": ["security", "correctness", "data-integrity", "ux-copy", "test-or-docs", "other"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

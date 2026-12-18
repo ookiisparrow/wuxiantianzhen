@@ -414,13 +414,13 @@ test("M6: Stress-test P0/P1 regressions (multi-page merge, persisted SKU-product
       async executeOnlinePostGroup({ input }) { return makeSubmitRes(input.targetOrderIds, input.weaverNo, []); },
     });
 
-    const ws1 = createWorkstationServer({ transport: mkT(), cloudClient: cloud, statePath, waybillRetryDelaysMs: [0, 0] });
+    const ws1 = createWorkstationServer({ transport: mkT(), cloudClient: cloud, statePath, waybillRetryDelaysMs: [0, 0], nowFn: () => now, deferAutostart: true });
     ws1.engine.updateConfig({ cloudEndpointUrl: "https://persisted.example.com/wxtz-api", cloudAdminToken: "tok_persisted_123", deviceRefreshToken: "ref_persisted_456", autopilotMode: "full_auto" });
     assert.equal((await ws1.engine.runOrdersAndStockCruise({ pullOnly: true })).orders.ordersCount, 2);
     assert.equal((await ws1.engine.prepareWeaverAddressSync({ kind: "verify_delete_3locks", weaverNo: "ZJ26125", inFlightPackageCount: 0 })).safeToDelete, true);
     assert.equal((await ws1.engine.prepareWeaverAddressSync({ kind: "verify_delete_3locks", weaverNo: "熊熊", inFlightPackageCount: 0 })).safeToDelete, false);
 
-    const ws2 = createWorkstationServer({ transport: mkT(), cloudClient: cloud, statePath, waybillRetryDelaysMs: [0, 0] });
+    const ws2 = createWorkstationServer({ transport: mkT(), cloudClient: cloud, statePath, waybillRetryDelaysMs: [0, 0], nowFn: () => now, deferAutostart: true });
     const snap2 = ws2.engine.getSnapshot();
     assert.equal(snap2.config.cloudEndpointUrl, "https://persisted.example.com/wxtz-api");
     assert.equal(snap2.config.hasCloudToken, true);

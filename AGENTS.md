@@ -1,17 +1,16 @@
 # AGENTS.md
 
-仅保留自动门禁（`npm run verify` 与 [.githooks/pre-push](.githooks/pre-push)）无法覆盖的边界、本机路径与技能路由。
+仅保留自动门禁（`npm run verify`、[.githooks/pre-commit](.githooks/pre-commit) 与 [.githooks/pre-push](.githooks/pre-push)）无法覆盖的边界、本机路径与技能路由。
 
 ## 1. 权威边界与范围
 
 - **事实源**：Schema、状态机、账本科目、路由与门禁以源码为准；业务底线、外部平台限制与跨系统约束见 [docs/01-项目意图.md](docs/01-项目意图.md)、[docs/02-调研记录.md](docs/02-调研记录.md)、[docs/07-技术架构与全量Schema终稿.md](docs/07-技术架构与全量Schema终稿.md)。
 - **端形态边界**：全平台仅做微信小程序、运营 Web 总控台与本机工作站，不构建原生 iOS/Android 客户端。
 
-## 2. 验证与写验分离
+## 2. 提交前验证
 
 - **代码门禁**：提交前与推送前跑通 `npm run verify`；合入 `main` 走 PR 过远端 GitHub CI（[.github/workflows/verify.yml](.github/workflows/verify.yml)），发版前运行 `npm run check:remote-ci` 核验目标提交远端 CI 全绿。
 - **端到端实操取证**：改动涉及 `packages/admin`、`packages/cloud/src/runtime/router.ts` 或核心业务流转时，按 [.agents/skills/verify-wxtz/SKILL.md](.agents/skills/verify-wxtz/SKILL.md) 实操取证；接口或选择器变动时同步更新 `.agents/skills/verify-wxtz/features/`。
-- **写验分离**：唯一总进度表为 [ROADMAP.md](ROADMAP.md)，防糊弄与末尾【主线导航】规范遵守 [.agents/rules/solo-workflow.md](.agents/rules/solo-workflow.md)。**开发窗口无权把任务标成已验收。**
 
 ## 3. 本机环境与 HTML 手机预览
 

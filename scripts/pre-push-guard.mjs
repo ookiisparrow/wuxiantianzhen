@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROOT, evaluateVerifyReceipt, resolveCommitSha } from "./verify-receipt.mjs";
+import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";
 
@@ -75,8 +75,7 @@ function readStdinSync() {
   return fs.readFileSync(0, "utf8");
 }
 
-const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+if (isMainModule(import.meta.url)) {
   const checkHeadMode = process.argv.includes("--check-head");
   let refs;
   if (checkHeadMode) {
