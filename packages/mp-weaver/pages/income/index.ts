@@ -19,7 +19,7 @@ createWeaverPage({
       if (isStale()) return;
       const user = data.user, acc = data.account;
       const entries: IncomeEntryView[] = (data.incomeEntries || []).map((e) => {
-        const isSigned = e.status === "signed", isSettled = e.status === "settled" || e.status === "settled_paid";
+        const isSigned = e.status === "signed", isSettled = e.status === "settled";
         return {
           packageId: e.packageId, title: e.title || "手工挂件", qty: Number(e.qty || 1),
           craftYuanShort: formatShortYuan(Number(e.craftFeeFen || 0)),

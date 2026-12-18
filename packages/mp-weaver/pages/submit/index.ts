@@ -279,7 +279,7 @@ createWeaverPage({
     if (trackingNo.length < 6) return this.setData({ inlineError: "请输入完整的快递单号（至少 6 位）。" });
     await runBusy(this, async () => {
       try {
-        const res = await callWeaverCloud<{ shipment?: { trackingNo?: string } }>("weaver.reportTrackingNo", { packageId: this.data.packageId, trackingNo }, { silent: true });
+        const res = await callWeaverCloud("weaver.reportTrackingNo", { packageId: this.data.packageId, trackingNo }, { silent: true });
         if (this._unloaded) return;
         const resolved = res?.shipment?.trackingNo || trackingNo;
         this.setData({
@@ -297,15 +297,22 @@ createWeaverPage({
           return;
         }
         if (/不一致|尚未完成/.test(msg)) {
-          const rev = await callWeaverCloud<{ packageId: string; bagQrCode?: string; skuSummary?: string; aftersaleState?: string }>("weaver.verifyWaybillByTrackingNo", { trackingNo }, { silent: true }).catch(() => null);
-          if (this._unloaded) return;
+          let frozenHandled = false;
+          const rev = await callWeaverCloud("weaver.verifyWaybillByTrackingNo", { trackingNo }, { silent: true }).catch((revErr: unknown) => {
+            if (readErrorCode(revErr) === "INVALID_STATE_TRANSITION") {
+              const notice = readErrorMessage(revErr, "这笔订单已触发售后冻结，请勿贴单寄出，等待客服通知。");
+              this.setData({ inlineError: notice, aftersaleFrozen: true, aftersaleNoticeText: notice });
+              wx?.showToast?.({ title: "订单已冻结，请勿寄出", icon: "none" });
+              frozenHandled = true;
+            }
+            return null;
+          });
+          if (this._unloaded || frozenHandled) return;
           if (rev?.packageId && rev.packageId !== this.data.packageId) {
             const matchedBag = shortBagTail(rev.bagQrCode || rev.packageId);
-            const frozenWarn = rev.aftersaleState && rev.aftersaleState !== "resolved"
-              ? `这张面单属于另一袋（编号 ${matchedBag}），但那袋已触发售后冻结，请先别贴单寄出！`
-              : `这张面单属于另一袋（编号 ${matchedBag}${rev.skuSummary ? ` · ${rev.skuSummary}` : ""}），请改贴到那一袋，已为您核对标记。`;
+            const frozenWarn = `这张面单属于另一袋（编号 ${matchedBag}${rev.skuSummary ? ` · ${rev.skuSummary}` : ""}），请改贴到那一袋，已为您核对标记。`;
             this.setData({ inlineError: frozenWarn });
-            wx?.showToast?.({ title: rev.aftersaleState && rev.aftersaleState !== "resolved" ? `${matchedBag} 号袋已售后冻结` : `请贴到 ${matchedBag} 号袋`, icon: "none" });
+            wx?.showToast?.({ title: `请贴到 ${matchedBag} 号袋`, icon: "none" });
             return;
           }
         }
@@ -343,8 +350,8 @@ createWeaverPage({
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
       const hashes = [d.frontImageHash, d.sideImageHash].filter((h) => Boolean(h && h.trim()));
-      const payload = kind === "work"
-        ? {
+      const workRes = kind === "work"
+        ? await callWeaverCloud("weaver.submitFinishedWork", {
             packageId: d.packageId, photoSlots: { frontOnScaleCard: d.frontOnScaleCard, sidePlumpness: d.sidePlumpness },
             ...(hashes.length ? { imageHashes: hashes } : {}),
             bagStickerCode: d.reviewMode === "skip" ? d.bagStickerCode : undefined,
@@ -352,17 +359,20 @@ createWeaverPage({
             pickupWindow: d.pickupWindow,
             selfDropoffTrackingNo: d.reviewMode === "skip" && shipWay === "self" && tracking ? tracking : undefined,
             ...(d.reviewMode === "skip" && shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
-          }
-        : {
+          })
+        : null;
+      const sealRes = kind === "seal"
+        ? await callWeaverCloud("weaver.sealAndSubmit", {
             packageId: d.packageId, bagStickerCode: d.bagStickerCode, sealedPhotoFileId: d.sealedPhotoFileId, pickupWindow: d.pickupWindow,
             selfDropoffTrackingNo: shipWay === "self" ? tracking : undefined,
             ...(shipWay === "self" && resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
-          };
-      const res = await callWeaverCloud<{ nextStatus?: string; status?: string; reviewId?: string; stockRegistered?: boolean; expectedPickupText?: string }>(kind === "work" ? "weaver.submitFinishedWork" : "weaver.sealAndSubmit", payload);
+          })
+        : null;
       if (this._unloaded) return;
-      const nextStatus = res?.nextStatus || res?.status || (needsSeal ? "ready_to_ship" : "photo_review");
+      const nextStatus = (workRes?.nextStatus ?? sealRes?.status) || (needsSeal ? "ready_to_ship" : "photo_review");
+      const expectedPickupText = workRes?.expectedPickupText ?? sealRes?.expectedPickupText;
       const nextStep: SubmitStep =
-        nextStatus === "photo_review" || (isKeptStockQc && Boolean(res?.reviewId) && !res?.stockRegistered) ? "photo_wait"
+        nextStatus === "photo_review" || (isKeptStockQc && Boolean(workRes?.reviewId)) ? "photo_wait"
           : isKeptStockQc ? "done"
           : nextStatus === "awaiting_seal" ? "seal"
           : nextStatus === "manual_hold" ? "done"
@@ -370,7 +380,7 @@ createWeaverPage({
       this.setStep(nextStep, {
         status: nextStatus, ...(d.bagStickerCode ? { bagShortDisplay: shortBagTail(d.bagStickerCode) } : {}),
         ...(resolvedSelfCarrier ? { selfDropoffCarrierCode: resolvedSelfCarrier } : {}),
-        ...(res?.expectedPickupText ? { expectedPickupText: res.expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const } : {}),
+        ...(expectedPickupText ? { expectedPickupText } : {}), ...(nextStep === "photo_wait" ? { photoState: "waiting" as const } : {}),
       });
     }, { startPatch: { shipWay }, fallbackErr: kind === "work" ? "提交失败，已保留照片请重试。" : "提交失败，请重试。" });
   },
@@ -396,7 +406,7 @@ createWeaverPage({
     if (!this.data.packageId || this.data.reshipRequested || this.data.submitting) return;
     const isDouyin = this.data.channel === "douyin_online";
     const submit = () => void runBusy(this, async () => {
-      const res = await callWeaverCloud<{ mode?: string; expectedPickupText?: string }>("weaver.reportCourierNoShow", { packageId: this.data.packageId });
+      const res = await callWeaverCloud("weaver.reportCourierNoShow", { packageId: this.data.packageId });
       if (this._unloaded) return;
       this.setData({ reshipRequested: true, expectedPickupText: res?.expectedPickupText || "已通知客服为您加急处理，请留意电话", inlineError: "" });
       wx?.showToast?.({ title: res?.mode === "escalated_to_admin" || isDouyin ? "已通知客服加急处理" : "已重新安排上门取件", icon: "success" });

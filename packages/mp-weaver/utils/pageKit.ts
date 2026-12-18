@@ -1,3 +1,4 @@
+import type { CloudActionInput, CloudActionOutput } from "../../shared/src/contracts/cloudContracts.ts";
 import {
   callWeaverCloud, chooseWeChatAddressNormalized, isWeChatCancelError, normalizePhoneDigits, readErrorMessage, uploadWeaverImage,
   type NormalizedWeChatAddress, type WeaverAddressDoc,
@@ -174,8 +175,8 @@ export function validateAddressFields(
   return { ok: true, contactName, contactPhone, detail };
 }
 
-export function saveDefaultWeaverAddress(payload: Record<string, unknown>): Promise<{ _id?: string }> {
-  return callWeaverCloud<{ _id?: string }>("weaver.saveAddress", { ...payload, isDefault: true });
+export function saveDefaultWeaverAddress(payload: CloudActionInput<"weaver.saveAddress">): Promise<CloudActionOutput<"weaver.saveAddress">> {
+  return callWeaverCloud("weaver.saveAddress", { ...payload, isDefault: true });
 }
 
 export function createFiveTapTrigger(hintKey = "tapHint") {

@@ -1,4 +1,4 @@
-import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev, readErrorCode, readErrorMessage, type BuyerCatalogResponse, type BuyerProductRaw, type BuyerProductView, type BuyerSellability } from "../../utils/cloud";
+import { callBuyerCloud, ensureBuyerLoggedIn, fenToYuanText, getAppGlobal, isBuyerLocalDev, readErrorCode, readErrorMessage, type BuyerProductRaw, type BuyerProductView, type BuyerSellability } from "../../utils/cloud";
 import { BUYER_APP_VERSION_TEXT } from "../../utils/version";
 
 type SaleTab = "made_to_order" | "ready_stock";
@@ -8,7 +8,7 @@ const CATALOG_CACHE_TTL_MS = 15_000;
 
 function toProductView(p: BuyerProductRaw, sell: BuyerSellability | undefined, readyFallback: number): MallProductView {
   const sellable = sell ? Boolean(sell.sellable) : readyFallback > 0;
-  const availableUnits = Number(sell?.availableReadyUnits ?? sell?.availableUnits ?? readyFallback);
+  const availableUnits = Number(sell?.availableReadyUnits ?? readyFallback);
   const capacityLabel = p.saleType === "ready_stock"
     ? (sellable ? `当前可接 ${availableUnits} 件` : "暂时售罄")
     : (!sellable ? "当前排期已满" : availableUnits > 0 ? `当前可接 ${availableUnits} 件` : "手艺人排期可接");
@@ -40,11 +40,11 @@ Page({
     try {
       let req: Promise<MallProductView[]> | null = gd?._buyerCatalogInFlight?.key === cacheKey ? gd._buyerCatalogInFlight.promise : null;
       if (!req) {
-        req = callBuyerCloud<BuyerCatalogResponse>("buyer.listCatalog", { includeSellability: true }, { silent: true })
+        req = callBuyerCloud("buyer.listCatalog", { includeSellability: true }, { silent: true })
           .then((d) => {
             const list = (Array.isArray(d?.products) ? d.products : []).map((p) => toProductView(
               p,
-              d?.sellabilityByProductId?.[p._id] ?? p.sellability ?? (typeof p.sellable === "boolean" ? { sellable: p.sellable, availableReadyUnits: p.availableReadyUnits, availableUnits: p.availableUnits } : undefined),
+              d?.sellabilityByProductId?.[p._id],
               Number(d?.readyStockBySku?.[p.skuCode] ?? 0),
             ));
             if (gd) gd._buyerCatalogCache = { key: cacheKey, products: list, fetchedAt: Date.now() };

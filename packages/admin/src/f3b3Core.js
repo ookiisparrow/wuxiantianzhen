@@ -857,7 +857,8 @@ async function authedLoad(fetchFn, applyFn, fallback = /** @type {F} */ (undefin
 export const refreshOverview = () => authedLoad(() => callAdmin("admin.overview", {}), (ov) => {
   STATE.overview = ov;
   if (ov?.envStage === "local" || ov?.envStage === "staging" || ov?.envStage === "prod") STATE.serverEnvStage = ov.envStage;
-  STATE.d1SlotsUsed = ov.d1SlotsUsed ?? STATE.d1SlotsUsed; STATE.d2SlotsUsed = ov.d2SlotsUsed ?? STATE.d2SlotsUsed;
+  if (typeof ov?.d1SlotsUsed === "number") STATE.d1SlotsUsed = ov.d1SlotsUsed;
+  if (typeof ov?.d2SlotsUsed === "number") STATE.d2SlotsUsed = ov.d2SlotsUsed;
   STATE.tasks = buildInboxTasksFromOverview(ov);
   if (!STATE.tasks.some((t) => t.id === STATE.selectedId) && !STATE.resolvedToday.some((t) => t.id === STATE.selectedId)) STATE.selectedId = STATE.tasks[0]?.id || "";
 }, null);
@@ -866,12 +867,11 @@ export const loadSettings = () => authedLoad(() => callAdmin("admin.getSettingsS
   if (!STATE.bagBindWeaver && snap?.bagStickers?.weavers?.[0]) STATE.bagBindWeaver = snap.bagStickers.weavers[0].weaverId;
 }, null);
 export const loadCatalogStudio = () => authedLoad(() => callAdmin("admin.listCatalogStudioAssets", {}), (assets) => {
-  const a = assets && typeof assets === "object" ? assets : {};
   STATE.studioAssets = {
-    patterns: Array.isArray(a.patterns) ? a.patterns : [],
-    styles: Array.isArray(a.styles) ? a.styles : [],
-    products: Array.isArray(a.products) ? a.products : [],
-    yarns: Array.isArray(a.yarns) ? a.yarns : [],
+    patterns: Array.isArray(assets?.patterns) ? assets.patterns : [],
+    styles: Array.isArray(assets?.styles) ? assets.styles : [],
+    products: Array.isArray(assets?.products) ? assets.products : [],
+    yarns: Array.isArray(assets?.yarns) ? assets.yarns : [],
   };
   if (!STATE.activeProdKey && !STATE.prodDraftRestored && STATE.studioAssets.styles.length) loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
 }, null);
@@ -955,7 +955,7 @@ export const loadSystemHealth = () => authedLoad(async () => {
 }, ({ errors, healthRes, dlqRes }) => {
   STATE.healthError = errors.join("；");
   if (healthRes) STATE.health = healthRes;
-  STATE.deadLetters = Array.isArray(dlqRes) ? dlqRes : (dlqRes && "items" in dlqRes && Array.isArray(dlqRes.items)) ? dlqRes.items : STATE.deadLetters;
+  STATE.deadLetters = dlqRes && "items" in dlqRes && Array.isArray(dlqRes.items) ? dlqRes.items : STATE.deadLetters;
 });
 
 export async function loadTabData(/** @type {string} */ tab) {

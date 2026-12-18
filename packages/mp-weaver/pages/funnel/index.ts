@@ -158,7 +158,7 @@ createWeaverPage({
     if (this.data.portfolioPhotoFileIds.length < 3) return this.setData({ inlineError: `还需要再传 ${3 - this.data.portfolioPhotoFileIds.length} 张钩织作品照（共需 3 张）。` });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ passedQuizAndRegion?: boolean; reason?: string }>("weaver.funnelStep1", {
+      const res = await callWeaverCloud("weaver.funnelStep1", {
         province: this.data.province, city: this.data.city, ageConfirmed: true,
         quizCorrectCount: this.data.quizCorrectCount, portfolioPhotoFileIds: this.data.portfolioPhotoFileIds,
       });
@@ -189,7 +189,7 @@ createWeaverPage({
 
   onUnlockExamSample() {
     return runBusy(this, async () => {
-      const res = await callWeaverCloud<{ stage: string; examSampleCode?: string }>("weaver.unlockExamSample", {});
+      const res = await callWeaverCloud("weaver.unlockExamSample", {});
       if (this._unloaded) return;
       this.setData({ funnelStage: res.stage, examSampleCode: res.examSampleCode || "EXAM-SAMPLE-NON-SALE-01" });
       wx?.showToast?.({ title: "试钩图解已打开", icon: "success" });
@@ -249,10 +249,10 @@ createWeaverPage({
     if (!v.ok) return this.setData({ inlineError: "请先选择或填写完整的取件家庭地址" });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ addressId?: string; senderAddress?: { _id?: string }; trackingNo?: string; pickupCode?: string; funnel?: { sampleTrackingNo?: string; samplePickupCode?: string; sampleShippedAt?: number } }>("weaver.scheduleSampleShipment", { mode: "auto_pickup", pickupWindow: this.data.samplePickupWindow, ...this._addrPayload(v) });
+      const res = await callWeaverCloud("weaver.scheduleSampleShipment", { mode: "auto_pickup", pickupWindow: this.data.samplePickupWindow, ...this._addrPayload(v) });
       if (this._unloaded) return;
       this._userEdited = false;
-      const addrId = String(res?.addressId || res?.senderAddress?._id || "").trim();
+      const addrId = String(res?.addressId || "").trim();
       this.setData({
         ...(addrId ? { addressId: addrId } : {}), sampleShippingMode: "auto_pickup",
         sampleTrackingNo: res?.trackingNo || res?.funnel?.sampleTrackingNo || "",
@@ -280,7 +280,7 @@ createWeaverPage({
     if (trackingNo.length < 6) return this.setData({ inlineError: "请填写完整的快递单号（至少 6 位）" });
     await runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ funnel?: { sampleShippedAt?: number } }>("weaver.scheduleSampleShipment", { mode: "self_dropoff", trackingNo });
+      const res = await callWeaverCloud("weaver.scheduleSampleShipment", { mode: "self_dropoff", trackingNo });
       if (this._unloaded) return;
       this.setData({ sampleShippingMode: "self_dropoff", sampleTrackingNo: trackingNo, sampleShippedAt: Number(res?.funnel?.sampleShippedAt || Date.now()) });
       wx?.showToast?.({ title: "快递单号已提交", icon: "success" });
@@ -325,7 +325,7 @@ createWeaverPage({
   onSignContract() {
     return runBusy(this, async () => {
       await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ funnelStage?: string }>("weaver.signContract", { contractVersion: this.data.contractVersion, dailyCapacityMin: this.data.dailyCapacityMin });
+      const res = await callWeaverCloud("weaver.signContract", { contractVersion: this.data.contractVersion, dailyCapacityMin: this.data.dailyCapacityMin });
       if (this._unloaded) return;
       this.setData({ funnelStage: res.funnelStage || "approved" });
       wx?.showToast?.({ title: "开通成功，可以接单啦", icon: "success" });

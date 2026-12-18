@@ -377,7 +377,7 @@ test("R18: Mini-Program pages execute end-to-end against router (catalog sellabi
 test("Local-dev HTTP transport in mp-weaver and mp-buyer routes via wx.request and simulates wxpay cleanly", async () => {
   const { callWeaverCloud } = await import("../../../mp-weaver/utils/cloud.ts"), { callBuyerCloud, requestBuyerPayment } = await import("../../../mp-buyer/utils/cloud.ts");
   const rt = createMockMpRuntime({ globalData: { localDev: { enabled: true, apiUrl: "http://127.0.0.1:3880/wxtz-api", devOrigin: "http://127.0.0.1:3880", openid: "oid_local_test" } } });
-  const r1 = await callWeaverCloud("weaver.dashboard", {}), r2 = await callBuyerCloud("buyer.listCatalog", {});
+  const r1 = await callWeaverCloud("weaver.dashboard", {}) as unknown as { echoedAction?: string }, r2 = await callBuyerCloud("buyer.listCatalog", {}) as unknown as { echoedAction?: string };
   let paid = false;
   await requestBuyerPayment({ orderId: "ord_local_test_1", onPaid: () => { paid = true; } });
   assert.deepEqual([r1.echoedAction, rt.httpLog[0]?.url, rt.httpLog[0]?.data.app, rt.httpLog[0]?.data.openid, r2.echoedAction, rt.httpLog[1]?.data.app, paid, rt.httpLog[2]?.url, rt.httpLog[2]?.data.orderId],

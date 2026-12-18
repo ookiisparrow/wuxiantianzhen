@@ -128,20 +128,24 @@ export function buildUnifiedCatalogPayload() {
       ...(rd.note ? { note: String(rd.note).trim() } : {}), ...(rd.videoId ? { videoId: String(rd.videoId).trim() } : {}),
     })),
   }));
+  /** @type {Map<string, import("@wxtz/shared").DoudianShipMode>} */
   const shipModeMap = new Map([
     ["presale_7", { kind: "presale", days: 7 }],
     ["spot_48", { kind: "spot", hours: 48 }],
     ["spot_24", { kind: "spot", hours: 24 }],
   ]);
-  const shipMode = shipModeMap.get(p.shipMode) || { kind: "presale", days: 5 };
+  const shipMode = shipModeMap.get(p.shipMode) || /** @type {import("@wxtz/shared").DoudianShipMode} */ ({ kind: "presale", days: 5 });
+  /** @type {import("@wxtz/shared").DoudianPublishAction} */
+  const publishAction = p.publishMode === "pause_before_publish" || p.publishMode === "submit_publish" ? p.publishMode : "save_draft";
   /** @param {unknown} v @param {number} fb @returns {number} */
   const num = (v, fb) => (v === "" || v === null || v === undefined || !Number.isFinite(Number(v)) ? fb : Number(v));
   /** @param {unknown} v @param {number} fb @param {number} [min] @returns {number} */
   const fen = (v, fb, min = 0) => Math.max(min, Math.round(num(v, fb) * 100));
   return {
-    patternPayload: { _id: patternId, skuCode, version: 1, status: "approved", parts },
+    patternPayload: { _id: patternId, skuCode, version: 1, status: /** @type {"approved"} */ ("approved"), parts },
     publishPayload: {
-      skuCode, title, name: title.slice(0, 40), patternId, shipMode, saleType: shipMode.kind === "spot" ? "ready_stock" : "made_to_order",
+      skuCode, title, name: title.slice(0, 40), patternId, shipMode,
+      saleType: /** @type {"made_to_order" | "ready_stock"} */ (shipMode.kind === "spot" ? "ready_stock" : "made_to_order"),
       standardMin: Math.max(10, Math.round(num(p.standardMin, 90))), yarnBom, wasteRateBp: Math.max(0, Math.min(10000, Math.round(num(p.wasteRateBp, 1000)))),
       extraAccessoryCostFen: fen(p.accessoryYuan, 0), craftFeeFen: fen(p.craftFeeYuan, 28, 100), yarnPoolAccrualFen: fen(p.yarnPoolYuan, 4),
       weaverShipShareFen: fen(p.shipShareYuan, 3), priceFen: fen(p.priceYuan, 58, 100), enableCustomEmbroiderySku: Boolean(p.enableCustom),
@@ -149,7 +153,7 @@ export function buildUnifiedCatalogPayload() {
       isZeroProfitSku: Boolean(p.isZeroProfitSku), autoSyncDoudianStock: p.autoSyncDoudianStock !== false, isCreatorCollab: Boolean(p.isCreatorCollab), creatorName: String(p.creatorName || "").trim() || undefined,
       royaltyFen: fen(p.royaltyYuan, 0), trafficCommissionBp: Math.max(0, Math.min(10000, Math.round(num(p.trafficPct, 0) * 100))),
       templateProductId: String(p.douyinTemplateId || "").trim() || undefined, leafCategoryId: String(p.leafCategoryId || "").trim() || undefined,
-      publishAction: ["save_draft", "pause_before_publish", "submit_publish"].includes(p.publishMode) ? p.publishMode : "save_draft",
+      publishAction,
     },
   };
 }

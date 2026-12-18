@@ -122,11 +122,12 @@ createWeaverPage({
   },
 
   onRespondOffer(e: WxEvent) {
-    const ds = e?.currentTarget?.dataset, id = String(ds?.id || ""), decision = String(ds?.decision || "");
-    if (!id || !decision) return;
+    const ds = e?.currentTarget?.dataset, id = String(ds?.id || ""), rawDecision = String(ds?.decision || "");
+    if (!id || !rawDecision) return;
+    const decision: "accept" | "reject" = rawDecision === "accept" ? "accept" : "reject";
     return runBusy(this, async () => {
       if (decision === "accept") await accumulateWeaverSubscribeQuota();
-      const res = await callWeaverCloud<{ status?: string }>("weaver.respondOffer", { packageId: id, decision });
+      const res = await callWeaverCloud("weaver.respondOffer", { packageId: id, decision });
       if (this._unloaded) return;
       if (decision === "accept" && res?.status === "waiting_dispatch") {
         wx?.showToast?.({ title: "这单已被其他姐妹领走啦", icon: "none" });

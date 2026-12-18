@@ -34,8 +34,8 @@ export {
 const VALID_TABS = new Set(NAV_TABS.map((x) => x.key));
 /** @typedef {import("./adminTypes.d.ts").AdminInboxTask} AdminInboxTask */
 /** @typedef {HTMLElement & { disabled?: boolean }} ClickTargetEl */
-/** @typedef {{ close?: string; log?: string | false | ((res: Record<string, unknown>) => string); toast?: string | ((res: Record<string, unknown>) => string); reload?: (res: Record<string, unknown>) => unknown; refresh?: boolean; after?: (res: Record<string, unknown>) => unknown; requireContent?: boolean }} AdminActionOpts */
-/** @typedef {[string, Record<string, unknown>, string, string, string, boolean?]} InboxStep */
+/** @template R @typedef {{ close?: string; log?: string | false | ((res: R) => string); toast?: string | ((res: R) => string); reload?: (res: R) => unknown; refresh?: boolean; after?: (res: R) => unknown; requireContent?: boolean }} AdminActionOpts */
+/** @typedef {"admin.exportSupplierYarnCsv" | "admin.redownloadSupplierYarnCsv" | "admin.exportBankPayoutCsv" | "admin.redownloadBankPayoutCsv" | "admin.generateBagStickers" | "admin.recordBagStickerReplenish"} CsvAdminAction */
 /** @type {Record<string, string>} */
 const TAB_ALIASES = { orders: "inbox", dispatch: "inbox", qc: "inbox", catalog: "product", studio: "product", weavers: "people" };
 /** @type {Record<string, "assist_fill" | "confirm_once" | "full_auto">} */
@@ -148,8 +148,10 @@ async function runAction(/** @type {() => unknown} */ fn, label = "") {
   STATE.busy = true;
   try { await fn(); } catch (err) { handleActionError(err, label); } finally { STATE.busy = false; }
 }
-const evalMsg = (/** @type {string | ((res: Record<string, unknown>) => string) | false | undefined} */ m, /** @type {Record<string, unknown>} */ res) => (typeof m === "function" ? m(res) : m);
-async function runAdminAction(/** @type {string} */ label, /** @type {string} */ action, /** @type {Record<string, unknown>} */ payload, /** @type {string | ((res: Record<string, unknown>) => string)} */ msg, /** @type {AdminActionOpts} */ opts = {}) {
+/** @template R @param {string | ((res: R) => string) | false | undefined} m @param {R} res */
+const evalMsg = (m, res) => (typeof m === "function" ? m(res) : m);
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
+async function runAdminAction(label, action, payload, msg, opts = {}) {
   await runAction(async () => {
     const res = await callAdmin(action, payload);
     if (opts.close) closeDialog(opts.close);
@@ -223,91 +225,88 @@ async function finishInboxTask(/** @type {AdminInboxTask} */ task, /** @type {st
   if (syncSel && STATE.tasks.length && !STATE.tasks.some((t) => t.id === STATE.selectedId)) { STATE.selectedId = STATE.tasks[0].id; syncUrlFromState(); }
   renderAll();
 }
-const runInbox = async (/** @type {AdminInboxTask} */ task, /** @type {string} */ action, /** @type {Record<string, unknown>} */ payload, /** @type {string} */ done, /** @type {string} */ log, /** @type {string} */ toast, syncSel = true) => {
-  await callAdmin(action, payload);
-  return finishInboxTask(task, done, log, toast, syncSel);
-};
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] */
+const runInbox = async (task, action, payload, done, log, toast, syncSel = true) => { await callAdmin(action, payload); return finishInboxTask(task, done, log, toast, syncSel); };
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {AdminInboxTask} task @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} done @param {string} log @param {string} toast @param {boolean} [syncSel] @returns {() => Promise<void>} */
+const inboxStep = (task, action, payload, done, log, toast, syncSel = true) => () => runInbox(task, action, payload, done, log, toast, syncSel);
 
 async function executeInboxPrimary(/** @type {AdminInboxTask} */ task) {
-  const r = task.raw, pid = r.packageId || r._id;
-  /** @type {Record<string, InboxStep | undefined>} */
+  const r = task.raw, pkgId = String(r.packageId || ""), docId = String(r._id || ""), pid = pkgId || docId, uid = String(r.userId || "");
+  /** @type {Record<string, (() => Promise<void>) | undefined>} */
   const asDirect = {
-    pending_review: ["admin.confirmPendingAftersaleRefund", { packageId: r.packageId }, "已确认退单并按阶段流转止损", `确认待审退单：${r.externalOrderIds?.[0] || r.packageId}`, "已确认退单并按阶段止损"],
-    cancel_pickup_pending: ["admin.confirmDouyinPickupCancelled", { packageId: r.packageId, outcome: "cancelled" }, "已确认取消在线寄件，成品转入织女余货", `确认撤回在线寄件：${r.packageId}`, `已确认撤件并转余货 ${r.packageId}`],
-    in_transit_intercept: ["admin.resolveInTransitReturn", { packageId: r.packageId, outcome: "return_to_weaver_stock" }, "已拦截退回织女余货（100%保留工价）", `在途拦截退回织女余货：${r.packageId}`, `在途包裹 ${r.packageId} 已转织女余货`],
-    signed_return_pending: ["admin.recordDouyinReturnAtStation", { packageId: r.packageId }, "退货已到站，已预付 50% 工价并入待重售", `退货到站预付50%：${r.packageId}`, `已登记退货到站 ${r.packageId}`],
+    pending_review: inboxStep(task, "admin.confirmPendingAftersaleRefund", { packageId: pkgId }, "已确认退单并按阶段流转止损", `确认待审退单：${r.externalOrderIds?.[0] || pkgId}`, "已确认退单并按阶段止损"),
+    cancel_pickup_pending: inboxStep(task, "admin.confirmDouyinPickupCancelled", { packageId: pkgId, outcome: "cancelled" }, "已确认取消在线寄件，成品转入织女余货", `确认撤回在线寄件：${pkgId}`, `已确认撤件并转余货 ${pkgId}`),
+    in_transit_intercept: inboxStep(task, "admin.resolveInTransitReturn", { packageId: pkgId, outcome: "return_to_weaver_stock" }, "已拦截退回织女余货（100%保留工价）", `在途拦截退回织女余货：${pkgId}`, `在途包裹 ${pkgId} 已转织女余货`),
+    signed_return_pending: inboxStep(task, "admin.recordDouyinReturnAtStation", { packageId: pkgId }, "退货已到站，已预付 50% 工价并入待重售", `退货到站预付50%：${pkgId}`, `已登记退货到站 ${pkgId}`),
   };
-  /** @type {Record<string, InboxStep | undefined>} */
+  /** @type {Record<string, (() => Promise<void>) | undefined>} */
   const directMap = {
     aftersale: r.aftersaleState ? asDirect[r.aftersaleState] : undefined,
-    mp_refund: ["admin.resolveRefund", { refundId: r._id, approve: true }, "已同意小程序退款并执行打款", `同意小程序退款：${r._id}`, `已同意退款 ${r._id}`],
-    review: ["admin.arbitratePhotoReview", { reviewId: r._id, approve: true }, "已合格放行，进入待封袋/待发流转", `审照放行：${r._id}`, `已合格放行审照单 ${r._id}`],
-    manual_hold: ["admin.reassignManualHold", { packageId: r._id }, "已重置回公共派单池改派", `异常包裹改派：${r._id}`, `包裹 ${r._id} 已重放回派单池`],
-    ticket_alert: ["admin.resolveTicket", { ticketId: r._id, reply: "运营待办已确认处理", nextStatus: "resolved" }, "已标记工单办结", `办结异常工单：${r._id}`, "异常工单已标记办结"],
-    manual_sign: ["admin.confirmPackageSigned", { packageId: pid }, "已手动确认签收并解冻织女工价", `手动确认签收：${pid}`, `已确认签收 ${pid}`],
+    mp_refund: inboxStep(task, "admin.resolveRefund", { refundId: docId, approve: true }, "已同意小程序退款并执行打款", `同意小程序退款：${docId}`, `已同意退款 ${docId}`),
+    review: inboxStep(task, "admin.arbitratePhotoReview", { reviewId: docId, approve: true }, "已合格放行，进入待封袋/待发流转", `审照放行：${docId}`, `已合格放行审照单 ${docId}`),
+    manual_hold: inboxStep(task, "admin.reassignManualHold", { packageId: docId }, "已重置回公共派单池改派", `异常包裹改派：${docId}`, `包裹 ${docId} 已重放回派单池`),
+    ticket_alert: inboxStep(task, "admin.resolveTicket", { ticketId: docId, reply: "运营待办已确认处理", nextStatus: "resolved" }, "已标记工单办结", `办结异常工单：${docId}`, "异常工单已标记办结"),
+    manual_sign: inboxStep(task, "admin.confirmPackageSigned", { packageId: pid }, "已手动确认签收并解冻织女工价", `手动确认签收：${pid}`, `已确认签收 ${pid}`),
   };
   const direct = directMap[task.kind];
-  if (direct) return runInbox(task, ...direct);
+  if (direct) return direct();
   if (task.kind === "address_sync") {
-    await callAdmin("admin.syncWeaverDoudianAddress", { userId: r.userId, state: "synced" });
+    await callAdmin("admin.syncWeaverDoudianAddress", { userId: uid, state: "synced" });
     maybeAutoRetryBlockedWeaver(r.userId, r.weaverNo);
-    return finishInboxTask(task, "抖店地址态已标为 synced", `地址同步：${r.weaverNo || r.userId} -> synced`, "已确认地址同步，织女已恢复抖店派单");
+    return finishInboxTask(task, "抖店地址态已标为 synced", `地址同步：${r.weaverNo || uid} -> synced`, "已确认地址同步，织女已恢复抖店派单");
   }
   if (task.kind === "funnel") {
-    const { userId, stage, sampleTrackingNo } = r, shipMode = (userId && STATE.pickupChoices.get(userId)) || task.pickupChoice || "auto_pickup";
-    /** @type {Record<string, [string, Record<string, unknown>, string, string] | undefined>} */
+    const { stage, sampleTrackingNo } = r, rawChoice = (uid && STATE.pickupChoices.get(uid)) || task.pickupChoice;
+    const shipMode = /** @type {import("@wxtz/shared").ShippingMode} */ (rawChoice === "self_dropoff" ? "self_dropoff" : "auto_pickup");
+    /** @type {Record<string, (() => Promise<void>) | undefined>} */
     const stepMap = {
-      apply_entry: ["admin.funnelPassPortfolio", { userId }, "旧作初筛已通过，已下发试钩图解", `漏斗 1 通过：${userId}`],
-      trial_make: ["admin.funnelPassTrialPhotos", { userId }, "试钩审照已通过，已下发寄样地址", `漏斗 2 通过：${userId}`],
-      sample_inspect: [
-        "admin.funnelSampleInspect", { userId, trackingNo: String(sampleTrackingNo || "") || `SAMPLE_${Date.now()}`, passed: true, shippingModeConfirmed: shipMode },
-        `实物终验合格（${shipMode}），已发送签约`, `漏斗 3 终验通过：${userId} (${shipMode})`,
-      ],
-      wait_capacity: ["admin.funnelReleaseWaitCapacity", { userId }, "已开闸放行至待签约", `等候池放行：${userId}`],
+      apply_entry: inboxStep(task, "admin.funnelPassPortfolio", { userId: uid }, "旧作初筛已通过，已下发试钩图解", `漏斗 1 通过：${uid}`, `已推进候选织女 ${uid}`),
+      trial_make: inboxStep(task, "admin.funnelPassTrialPhotos", { userId: uid }, "试钩审照已通过，已下发寄样地址", `漏斗 2 通过：${uid}`, `已推进候选织女 ${uid}`),
+      sample_inspect: inboxStep(task, "admin.funnelSampleInspect", { userId: uid, trackingNo: String(sampleTrackingNo || "") || `SAMPLE_${Date.now()}`, passed: true, shippingModeConfirmed: shipMode }, `实物终验合格（${shipMode}），已发送签约`, `漏斗 3 终验通过：${uid} (${shipMode})`, `已推进候选织女 ${uid}`),
+      wait_capacity: inboxStep(task, "admin.funnelReleaseWaitCapacity", { userId: uid }, "已开闸放行至待签约", `等候池放行：${uid}`, `已推进候选织女 ${uid}`),
     };
-    const step = (stage && stepMap[stage]) || ["admin.funnelApproveContract", { userId }, "已正式开通织女资格", `正式开通织女：${userId}`];
-    return runInbox(task, ...step, `已推进候选织女 ${userId}`);
+    return ((stage && stepMap[stage]) || inboxStep(task, "admin.funnelApproveContract", { userId: uid }, "已正式开通织女资格", `正式开通织女：${uid}`, `已推进候选织女 ${uid}`))();
   }
   if (task.kind === "starter_kit") {
     const track = String(STATE.kitTrackingById[task.id] || "").trim();
     if (!track) { setDictEntry(STATE.kitTrackErrorById, task.id, "请先填写开工套装快递单号后再确认寄出"); renderAll(); $(`kitTrack_${task.id}`)?.focus(); return; }
-    return runInbox(task, "admin.shipStarterKit", { userId: r.userId, trackingNo: track }, `开工套装已寄出（单号 ${track}）`, `寄出新手包：${r.userId} (${track})`, `已标记寄出开工套装 ${track}`);
+    return runInbox(task, "admin.shipStarterKit", { userId: uid, trackingNo: track }, `开工套装已寄出（单号 ${track}）`, `寄出新手包：${uid} (${track})`, `已标记寄出开工套装 ${track}`);
   }
   if (task.kind === "payout") { STATE.activeSettleBatchId = task.batchId || ""; STATE.settleFailedMap.clear(); return openModal("settlementModal", renderSettlementModalBody); }
   await refreshOverview(); renderAll();
 }
 
 async function executeInboxSecondary(/** @type {AdminInboxTask} */ task, isRetakeOnly = false) {
-  const r = task.raw;
-  /** @type {Record<string, InboxStep | undefined>} */
+  const r = task.raw, pkgId = String(r.packageId || ""), docId = String(r._id || ""), uid = String(r.userId || "");
+  /** @type {Record<string, (() => Promise<void>) | undefined>} */
   const asDirect = {
-    pending_review: ["admin.releaseAftersaleHold", { packageId: r.packageId, reason: "运营确认买家撤回/解除待审冻结" }, "已解除待审冻结，恢复派单与寄件", `解除待审冻结：${r.packageId}`, `已解除冻结 ${r.packageId}`, false],
-    cancel_pickup_pending: ["admin.confirmDouyinPickupCancelled", { packageId: r.packageId, outcome: "already_picked_up" }, "已升格为在途拦截并冻结7天结算", `撤件升格在途拦截：${r.packageId}`, `已升格在途拦截 ${r.packageId}`, false],
-    in_transit_intercept: ["admin.resolveInTransitReturn", { packageId: r.packageId, outcome: "failed_to_signed_return" }, "拦截失败转签收退货（7天结算继续冻结）", `在途拦截失败转签收退货：${r.packageId}`, `已转签收退货跟进 ${r.packageId}`, false],
+    pending_review: inboxStep(task, "admin.releaseAftersaleHold", { packageId: pkgId, reason: "运营确认买家撤回/解除待审冻结" }, "已解除待审冻结，恢复派单与寄件", `解除待审冻结：${pkgId}`, `已解除冻结 ${pkgId}`, false),
+    cancel_pickup_pending: inboxStep(task, "admin.confirmDouyinPickupCancelled", { packageId: pkgId, outcome: "already_picked_up" }, "已升格为在途拦截并冻结7天结算", `撤件升格在途拦截：${pkgId}`, `已升格在途拦截 ${pkgId}`, false),
+    in_transit_intercept: inboxStep(task, "admin.resolveInTransitReturn", { packageId: pkgId, outcome: "failed_to_signed_return" }, "拦截失败转签收退货（7天结算继续冻结）", `在途拦截失败转签收退货：${pkgId}`, `已转签收退货跟进 ${pkgId}`, false),
   };
-  /** @type {Record<string, InboxStep | undefined>} */
+  /** @type {Record<string, (() => Promise<void>) | undefined>} */
   const directMap = {
     aftersale: r.aftersaleState ? asDirect[r.aftersaleState] : undefined,
-    mp_refund: ["admin.resolveRefund", { refundId: r._id, approve: false }, "已驳回小程序退款申请", `驳回小程序退款：${r._id}`, `已驳回退款 ${r._id}`, false],
-    address_sync: ["admin.syncWeaverDoudianAddress", { userId: r.userId, state: "cold_evicted" }, "已冷降级 cold_evicted 腾出 500 槽位", `地址冷降级：${r.userId}`, "已将织女冷降级腾出槽位", true],
+    mp_refund: inboxStep(task, "admin.resolveRefund", { refundId: docId, approve: false }, "已驳回小程序退款申请", `驳回小程序退款：${docId}`, `已驳回退款 ${docId}`, false),
+    address_sync: inboxStep(task, "admin.syncWeaverDoudianAddress", { userId: uid, state: "cold_evicted" }, "已冷降级 cold_evicted 腾出 500 槽位", `地址冷降级：${uid}`, "已将织女冷降级腾出槽位", true),
   };
   const direct = directMap[task.kind];
-  if (direct) return runInbox(task, ...direct);
+  if (direct) return direct();
   if (task.kind === "review") {
     const chips = STATE.selectedId === task.id ? [...STATE.rejectChips] : [];
     return runInbox(task, "admin.arbitratePhotoReview", {
-      reviewId: r._id, approve: false, rejectPartTags: isRetakeOnly ? ["重拍照片"] : (chips.length ? chips : ["细节返工"]),
+      reviewId: docId, approve: false, rejectPartTags: isRetakeOnly ? ["重拍照片"] : (chips.length ? chips : ["细节返工"]),
       rejectReason: isRetakeOnly ? "照片模糊或角度不全，请补拍清晰正面+侧面成品照" : (chips.length ? `工艺待修整：${chips.join("、")}` : "工艺细节需修整重钩"),
-    }, isRetakeOnly ? "已退回仅重拍照片" : `已退回重钩（${chips.join("、") || "常规返工"}）`, `审照退回：${r._id} (${isRetakeOnly ? "重拍" : "重钩"})`, isRetakeOnly ? "已退回仅重拍照片" : "已退回织女重钩");
+    }, isRetakeOnly ? "已退回仅重拍照片" : `已退回重钩（${chips.join("、") || "常规返工"}）`, `审照退回：${docId} (${isRetakeOnly ? "重拍" : "重钩"})`, isRetakeOnly ? "已退回仅重拍照片" : "已退回织女重钩");
   }
   if (task.kind === "funnel" && r.stage === "sample_inspect") {
-    return runInbox(task, "admin.funnelSampleInspect", { userId: r.userId, trackingNo: String(r.sampleTrackingNo || "") || `SAMPLE_${Date.now()}`, passed: false },
-      "实物终验不通过", `漏斗 3 终验不通过：${r.userId}`, "已登记实物终验不通过");
+    return runInbox(task, "admin.funnelSampleInspect", { userId: uid, trackingNo: String(r.sampleTrackingNo || "") || `SAMPLE_${Date.now()}`, passed: false },
+      "实物终验不通过", `漏斗 3 终验不通过：${uid}`, "已登记实物终验不通过");
   }
   if (task.kind === "payout") {
-    const res = await callAdmin("admin.redownloadBankPayoutCsv", { batchId: task.batchId });
-    downloadTextFile(`bank_payout_${res.batchId || task.batchId}.csv`, res.csvContent || "");
-    addLog(`重下打款 CSV：${task.batchId}`); return showToast(`已下载批次 ${task.batchId} 打款 CSV`);
+    const bid = String(task.batchId || ""), res = await callAdmin("admin.redownloadBankPayoutCsv", { batchId: bid });
+    downloadTextFile(`bank_payout_${res.batchId || bid}.csv`, res.csvContent || "");
+    addLog(`重下打款 CSV：${bid}`); return showToast(`已下载批次 ${bid} 打款 CSV`);
   }
   if (task.kind === "ticket_alert") { STATE.csSelectedId = r._id || ""; return switchTab("cs"); }
   const idx = STATE.tasks.findIndex((t) => t.id === task.id);
@@ -557,7 +556,7 @@ export async function performAdminLogout() {
   showToast("已锁屏退出运营后台"); safeRenderAll();
 }
 
-async function previewCsvChunk(/** @type {Record<string, unknown>} */ payload, /** @type {string} */ fallbackMsg) {
+async function previewCsvChunk(/** @type {import("@wxtz/shared").CloudActionInput<"admin.previewDouyinCsv">} */ payload, /** @type {string} */ fallbackMsg) {
   const res = await callAdmin("admin.previewDouyinCsv", payload);
   if (!res || res.valid === false) throw new Error(Array.isArray(res?.blockingErrors) && res.blockingErrors.length ? res.blockingErrors.slice(0, 3).join("；") : fallbackMsg);
   return res;
@@ -661,14 +660,14 @@ export async function commitCsvStep12() {
   return { preview: { ...preview, validOrderCount: totalValid }, committed };
 }
 
-/** @template R @template {Record<string, unknown>} T @param {readonly R[] | undefined} list @param {string} emptyErr @param {string} action @param {string} key @param {T} total @param {readonly string[]} sumKeys @param {readonly string[]} arrKeys @param {"csvStep3Summary" | "csvStep4Summary"} summaryKey @param {(t: T) => string} makeSummary @param {(t: T) => string} makeLog @param {(rows: readonly R[]) => R[][]} [chunker] */
-async function runChunkedStep(list, emptyErr, action, key, total, sumKeys, arrKeys, summaryKey, makeSummary, makeLog, chunker = /** @type {(rows: readonly R[]) => R[][]} */ (chunkRows)) {
+/** @template R @template {Record<string, unknown>} T @template {object} Res @param {readonly R[] | undefined} list @param {string} emptyErr @param {(chunk: R[]) => Promise<Res>} sendChunk @param {T} total @param {readonly (keyof T & keyof Res & string)[]} sumKeys @param {readonly (keyof T & keyof Res & string)[]} arrKeys @param {"csvStep3Summary" | "csvStep4Summary"} summaryKey @param {(t: T) => string} makeSummary @param {(t: T) => string} makeLog @param {(rows: readonly R[]) => R[][]} [chunker] */
+async function runChunkedStep(list, emptyErr, sendChunk, total, sumKeys, arrKeys, summaryKey, makeSummary, makeLog, chunker = /** @type {(rows: readonly R[]) => R[][]} */ (chunkRows)) {
   if (!Array.isArray(list) || !list.length) throw new Error(emptyErr);
   for (const chunk of chunker(list)) {
-    const res = await callAdmin(action, { [key]: chunk });
+    const resMap = new Map(Object.entries((await sendChunk(chunk)) || {}));
     const dict = /** @type {Record<string, unknown>} */ (total);
-    for (const k of sumKeys) setDictEntry(dict, k, Number(dict[k] ?? 0) + Number(res?.[k] ?? 0));
-    for (const k of arrKeys) { const arr = dict[k], inc = res?.[k]; if (Array.isArray(arr) && Array.isArray(inc)) arr.push(...inc); }
+    for (const k of sumKeys) setDictEntry(dict, k, Number(dict[k] ?? 0) + Number(resMap.get(k) ?? 0));
+    for (const k of arrKeys) { const arr = dict[k], inc = resMap.get(k); if (Array.isArray(arr) && Array.isArray(inc)) arr.push(...inc); }
   }
   const summary = makeSummary(total);
   setDictEntry(STATE, summaryKey, summary);
@@ -676,14 +675,14 @@ async function runChunkedStep(list, emptyErr, action, key, total, sumKeys, arrKe
   return total;
 }
 export const commitCsvStep3 = () => runChunkedStep(
-  STATE.csvLogRows, "请先上传包裹中心导出表 (.xlsx / .csv)", "admin.importDouyinLogistics", "rows",
+  STATE.csvLogRows, "请先上传包裹中心导出表 (.xlsx / .csv)", (rows) => callAdmin("admin.importDouyinLogistics", { rows }),
   { pickupScheduledUpdated: 0, shippedUpdated: 0, signedUpdated: 0, mergedDuplicatesCount: 0, notFoundIds: [] },
   ["pickupScheduledUpdated", "shippedUpdated", "signedUpdated", "mergedDuplicatesCount"], ["notFoundIds"], "csvStep3Summary",
   (t) => `待揽收 ${t.pickupScheduledUpdated} 单 · 实揽发货 ${t.shippedUpdated} 单 · 签收 ${t.signedUpdated} 单`,
   (t) => `包裹中心回导：实揽 ${t.shippedUpdated} / 签收 ${t.signedUpdated}`,
 );
 export const commitCsvStep4 = () => runChunkedStep(
-  STATE.csvBills, "请先上传在线寄件运费账单 (.xlsx / .csv)", "admin.reconcileDouyinShippingBills", "bills",
+  STATE.csvBills, "请先上传在线寄件运费账单 (.xlsx / .csv)", (bills) => callAdmin("admin.reconcileDouyinShippingBills", { bills }),
   { updatedCount: 0, skippedReversalCount: 0, notFoundTrackingNos: [], casConflictTrackingNos: [] },
   ["updatedCount", "skippedReversalCount"], ["notFoundTrackingNos", "casConflictTrackingNos"], "csvStep4Summary",
   (t) => `对账回填运费 ${t.updatedCount} 单 · 未命中 ${t.notFoundTrackingNos.length} 单${t.casConflictTrackingNos.length ? ` · 并发冲突未入账 ${t.casConflictTrackingNos.length} 单（请重试）` : ""}${t.skippedReversalCount ? ` · 延迟冲正跳过 ${t.skippedReversalCount} 单` : ""}`,
@@ -1036,7 +1035,7 @@ const MODAL_BY_ID = /** @type {Record<string, [string, () => void]>} */ ({
 });
 const MODAL_BY_ATTR = /** @type {Record<string, [string, () => void]>} */ ({ "data-open-cooling": ["coolingModal", renderCoolingModalBody], "data-open-safestock": ["safeStockModal", renderSafeStockModalBody] });
 const TOGGLE_STATE_ID = /** @type {Record<string, "showAllLowBagQueue" | "showLegalEditor">} */ ({ btnToggleLowBagQueue: "showAllLowBagQueue", btnToggleLegalEditor: "showLegalEditor" });
-async function syncCloudAlertWebhook(/** @type {Record<string, unknown>} */ patch) {
+async function syncCloudAlertWebhook(/** @type {import("@wxtz/shared").CloudActionInput<"admin.setAlertWebhook">} */ patch) {
   if (!isAdminAuthed()) return null;
   const view = await callAdmin("admin.setAlertWebhook", patch);
   if (view && typeof view === "object" && "source" in view) {
@@ -1127,7 +1126,8 @@ const safeStockPayload = () => {
   }
   return { horizonDays, sasaPct, payload: { horizonDays, shareWeights } };
 };
-const downloadCsvAdmin = (/** @type {string} */ label, /** @type {string} */ action, /** @type {Record<string, unknown>} */ payload, /** @type {(res: Record<string, unknown>) => string} */ fileFn, /** @type {string | ((res: Record<string, unknown>) => string)} */ msg, /** @type {AdminActionOpts} */ opts = {}) =>
+/** @template {CsvAdminAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {(res: import("@wxtz/shared").CloudActionOutput<A>) => string} fileFn @param {string | ((res: import("@wxtz/shared").CloudActionOutput<A>) => string)} msg @param {AdminActionOpts<import("@wxtz/shared").CloudActionOutput<A>>} [opts] */
+const downloadCsvAdmin = (label, action, payload, fileFn, msg, opts = {}) =>
   runAdminAction(label, action, payload, msg, {
     ...opts,
     after: (r) => { const f = fileFn(r); if (f && (opts.requireContent ? r.csvContent : true)) downloadTextFile(f, String(r.csvContent || "")); opts.after?.(r); },
@@ -1369,7 +1369,8 @@ const CLICK_BY_ID = /** @type {Record<string, (btn?: HTMLElement) => unknown>} *
     }, `更新法务协议版本：${contractVersion}`, `法务协议版本 ${contractVersion} 已保存`, { extra: () => { STATE.showLegalEditor = false; } });
   },
 });
-const runWeaverAct = (/** @type {string} */ label, /** @type {string} */ action, /** @type {Record<string, unknown>} */ payload, /** @type {string} */ log, /** @type {string} */ toast, alsoOv = false, /** @type {(() => unknown) | undefined} */ extraAfter = undefined) => runAdminAction(label, action, payload, toast, {
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} label @param {A} action @param {import("@wxtz/shared").CloudActionInput<A>} payload @param {string} log @param {string} toast @param {boolean} [alsoOv] @param {(() => unknown) | undefined} [extraAfter] */
+const runWeaverAct = (label, action, payload, log, toast, alsoOv = false, extraAfter = undefined) => runAdminAction(label, action, payload, toast, {
   log, reload: alsoOv ? () => Promise.all([loadWeaversAndReviewers(), refreshOverview()]) : loadWeaversAndReviewers,
   after: () => { refreshDrawerIfOpen(); extraAfter?.(); },
 });
@@ -1420,18 +1421,18 @@ async function dispatchSingleFromExceptionCard(/** @type {{ excId: string; paylo
 const runRecruitCfg = (/** @type {string} */ label, /** @type {Partial<import("./adminTypes.d.ts").RecruitAdminState>} */ patch, /** @type {string} */ log, /** @type {string} */ toast) => runAdminAction(label, "admin.setConfig", {
   key: "recruitPolicy", value: { passPercentile: STATE.recruitState.passPercentile, regionGates: STATE.recruitState.regionGates, quizBank: STATE.recruitState.quizBank, ...patch },
 }, toast, { refresh: false, log, after: () => { Object.assign(STATE.recruitState, patch); } });
-/** @type {Array<[string, string, string, Record<string, unknown>, string, string]>} */
-const PKG_DIRECT_ROWS = [
-  ["data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", { outcome: "return_to_station" }, "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"],
-  ["data-as-release", "解除售后冻结", "admin.releaseAftersaleHold", {}, "已解除售后冻结", "解除售后冻结"],
-  ["data-as-confirm-refund", "确认待审退单", "admin.confirmPendingAftersaleRefund", {}, "已确认退单并止损", "确认待审退单"],
-  ["data-as-return-station", "登记退货到站", "admin.recordDouyinReturnAtStation", {}, "已登记到站并预付 50% 工价", "登记退货到站"],
-  ["data-as-loss", "快递丢件立项", "admin.recordPackageLogisticsLoss", { reason: "运营售后看板确认快递丢件立项" }, "已立项快递丢件赔付", "快递丢件立项"],
-  ["data-confirm-signed", "确认签收", "admin.confirmPackageSigned", {}, "已确认签收，7 天后解冻入账", "手动确认签收"],
+/** @template {import("@wxtz/shared").AdminCloudAction} A @param {string} attr @param {string} label @param {A} action @param {(packageId: string) => import("@wxtz/shared").CloudActionInput<A>} makePayload @param {string} toastPre @param {string} logPre @returns {[string, (id: string) => Promise<void>]} */
+const pkgDirect = (attr, label, action, makePayload, toastPre, logPre) => [
+  attr, (id) => runAdminAction(label, action, makePayload(id), `${attr === "data-confirm-signed" ? `包裹 ${id} ` : ""}${toastPre}${attr === "data-confirm-signed" ? "" : ` ${id}`}`, { log: `${logPre}：${id}` }),
 ];
-const PKG_DIRECT_ATTRS = Object.fromEntries(PKG_DIRECT_ROWS.map(([attr, label, action, extra, toastPre, logPre]) => [
-  attr, (/** @type {string} */ id) => runAdminAction(label, action, { packageId: id, ...extra }, `${attr === "data-confirm-signed" ? `包裹 ${id} ` : ""}${toastPre}${attr === "data-confirm-signed" ? "" : ` ${id}`}`, { log: `${logPre}：${id}` }),
-]));
+const PKG_DIRECT_ATTRS = Object.fromEntries([
+  pkgDirect("data-as-station-inbox", "在途改退平台站点", "admin.resolveInTransitReturn", (packageId) => ({ packageId, outcome: "return_to_station" }), "已改退平台站点并预付50%工价", "在途改退平台站点(50%预付)"),
+  pkgDirect("data-as-release", "解除售后冻结", "admin.releaseAftersaleHold", (packageId) => ({ packageId }), "已解除售后冻结", "解除售后冻结"),
+  pkgDirect("data-as-confirm-refund", "确认待审退单", "admin.confirmPendingAftersaleRefund", (packageId) => ({ packageId }), "已确认退单并止损", "确认待审退单"),
+  pkgDirect("data-as-return-station", "登记退货到站", "admin.recordDouyinReturnAtStation", (packageId) => ({ packageId }), "已登记到站并预付 50% 工价", "登记退货到站"),
+  pkgDirect("data-as-loss", "快递丢件立项", "admin.recordPackageLogisticsLoss", (packageId) => ({ packageId, reason: "运营售后看板确认快递丢件立项" }), "已立项快递丢件赔付", "快递丢件立项"),
+  pkgDirect("data-confirm-signed", "确认签收", "admin.confirmPackageSigned", (packageId) => ({ packageId }), "已确认签收，7 天后解冻入账", "手动确认签收"),
+]);
 const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) => unknown>} */ ({
   ...PKG_DIRECT_ATTRS,
   "data-spot-lookup": lookupSpotlightOrder,
@@ -1689,17 +1690,14 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
     return runAdminAction("保存退回单号", "admin.updateAftersaleReturnTracking", { packageId: id, returnTrackingNo }, `已保存退回单号 ${returnTrackingNo}`, { log: `登记退回运单号：${id} (${returnTrackingNo})` });
   },
   "data-as-pickup-outcome": (o, btn) => {
-    const id = btn.getAttribute("data-as-pkg");
-    return runAdminAction("撤回在线寄件", "admin.confirmDouyinPickupCancelled", { packageId: id, outcome: o }, o === "cancelled" ? `已确认撤件并转余货 ${id}` : `已升格在途拦截 ${id}`, { log: `撤件处理(${o})：${id}` });
+    const id = btn.getAttribute("data-as-pkg") || "", outcome = o === "cancelled" || o === "already_picked_up" || o === "cancel_failed" ? o : null;
+    return id && outcome && runAdminAction("撤回在线寄件", "admin.confirmDouyinPickupCancelled", { packageId: id, outcome }, outcome === "cancelled" ? `已确认撤件并转余货 ${id}` : `已升格在途拦截 ${id}`, { log: `撤件处理(${outcome})：${id}` });
   },
   "data-as-transit-outcome": (o, btn) => {
-    const id = btn.getAttribute("data-as-pkg"), trk = val(`asTrack_${id}`);
-    return runAdminAction("在途拦截收口", "admin.resolveInTransitReturn", { packageId: id, outcome: o, ...(trk ? { returnTrackingNo: trk } : {}) }, `已完成在途拦截处理 ${id}`, { log: `在途拦截收口(${o})：${id}` });
+    const id = btn.getAttribute("data-as-pkg") || "", trk = val(`asTrack_${id}`), outcome = o === "return_to_weaver_stock" || o === "return_to_station" || o === "failed_to_signed_return" ? o : null;
+    return id && outcome && runAdminAction("在途拦截收口", "admin.resolveInTransitReturn", { packageId: id, outcome, ...(trk ? { returnTrackingNo: trk } : {}) }, `已完成在途拦截处理 ${id}`, { log: `在途拦截收口(${outcome})：${id}` });
   },
-  "data-mp-refund-act": (v, btn) => {
-    const id = btn.getAttribute("data-mp-refund-id"), ok = v === "approve";
-    return runAdminAction("处理小程序退款", "admin.resolveRefund", { refundId: id, approve: ok }, `${ok ? "已同意" : "已驳回"}退款 ${id}`, { log: `${ok ? "同意" : "驳回"}小程序退款：${id}` });
-  },
+  "data-mp-refund-act": (v, btn) => { const id = btn.getAttribute("data-mp-refund-id") || "", ok = v === "approve"; return id && runAdminAction("处理小程序退款", "admin.resolveRefund", { refundId: id, approve: ok }, `${ok ? "已同意" : "已驳回"}退款 ${id}`, { log: `${ok ? "同意" : "驳回"}小程序退款：${id}` }); },
   "data-csv-op": (op) => {
     if (op === "demo_seed") {
       const ts = Date.now().toString().slice(-6);
@@ -1718,10 +1716,12 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-toggle-yarn-stock": (code) => {
     const y = (STATE.studioAssets.yarns || []).find((x) => x._id === code);
     if (!y) return;
-    const next = y.status === "active" ? "out_of_stock" : "active";
-    return runAdminAction("切换毛线状态", "admin.upsertYarn", { ...y, status: next }, `${y.name} 已切为${next === "active" ? "有货" : "断色"}`, {
-      log: `毛线库存切换：${code} -> ${next}`, reload: loadCatalogStudio, after: () => { if ($("yarnModal")?.open) renderYarnModalBody(); },
-    });
+    const next = /** @type {"active" | "out_of_stock"} */ (y.status === "active" ? "out_of_stock" : "active"), itemType = y.itemType === "accessory_kit" || y.itemType === "material_pack" ? y.itemType : "yarn";
+    return runAdminAction("切换毛线状态", "admin.upsertYarn", {
+      _id: y._id, name: y.name || y._id, itemType, unitWeightG: Number(y.unitWeightG ?? 50), unitCostFen: Number(y.unitCostFen ?? 400), supplierSkuCode: y.supplierSkuCode || y._id,
+      ...(y.brand !== undefined ? { brand: y.brand } : {}), ...(y.isBase12 !== undefined ? { isBase12: y.isBase12 } : {}), ...(y.isMaterialPack !== undefined ? { isMaterialPack: y.isMaterialPack } : {}),
+      ...(y.packItems !== undefined ? { packItems: y.packItems } : {}), ...(y.supplierId !== undefined ? { supplierId: y.supplierId } : {}), status: next,
+    }, `${y.name} 已切为${next === "active" ? "有货" : "断色"}`, { log: `毛线库存切换：${code} -> ${next}`, reload: loadCatalogStudio, after: () => { if ($("yarnModal")?.open) renderYarnModalBody(); } });
   },
   "data-prod-switch": (tid) => {
     if (tid === "chkProdZeroProfit") STATE.prod.isZeroProfitSku = !STATE.prod.isZeroProfitSku; else if (tid === "chkProdAutoSyncStock") STATE.prod.autoSyncDoudianStock = STATE.prod.autoSyncDoudianStock === false;
@@ -1768,16 +1768,13 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-toggle-region": (rkey) => runRecruitCfg("切换大区", { regionGates: (STATE.recruitState.regionGates || []).map((g) => (g.key === rkey ? { ...g, open: !g.open } : g)) }, `切换大区招募开关：${rkey}`, "大区开放状态已持久化保存"),
   "data-release-wait": (rkey) => {
     const uidObj = STATE.recruitState.waitingByRegion?.[rkey]?.[0];
-    const uid = typeof uidObj?.userId === "string" ? uidObj.userId : String(uidObj ?? "");
-    return uid && runAdminAction("开闸放行", "admin.funnelReleaseWaitCapacity", { userId: uid }, `已放行 ${uid} 进入待签约阶段`, {
-      log: `大区 ${rkey} 开闸放行等候池织女：${uid}`, reload: () => Promise.all([loadRecruitState(), refreshOverview()]),
-    });
+    const uid = uidObj && typeof uidObj === "object" && "userId" in uidObj && typeof uidObj.userId === "string" ? uidObj.userId : String(uidObj ?? "");
+    return uid && runAdminAction("开闸放行", "admin.funnelReleaseWaitCapacity", { userId: uid }, `已放行 ${uid} 进入待签约阶段`, { log: `大区 ${rkey} 开闸放行等候池织女：${uid}`, reload: () => Promise.all([loadRecruitState(), refreshOverview()]) });
   },
   "data-resync-addr": (v) => {
-    const [userId, state] = v.split(":");
-    return runWeaverAct("同步地址态", "admin.syncWeaverDoudianAddress", { userId, state }, `织女地址态变更：${userId} -> ${state}`,
-      state === "synced" ? "已确认地址已同步" : "已更新地址状态", true,
-      () => { if (state === "synced") maybeAutoRetryBlockedWeaver(userId, (STATE.weavers || []).find((x) => x.userId === userId)?.weaverNo); });
+    const [userId, rawState] = v.split(":"), state = rawState === "pending_sync" || rawState === "synced" || rawState === "dirty_addr_changed" || rawState === "cold_evicted" || rawState === "retired" ? rawState : null;
+    return userId && state && runWeaverAct("同步地址态", "admin.syncWeaverDoudianAddress", { userId, state }, `织女地址态变更：${userId} -> ${state}`,
+      state === "synced" ? "已确认地址已同步" : "已更新地址状态", true, () => { if (state === "synced") maybeAutoRetryBlockedWeaver(userId, (STATE.weavers || []).find((x) => x.userId === userId)?.weaverNo); });
   },
   "data-preflight-del": (v) => {
     const [userId, weaverNo] = v.split(":"), w = STATE.weavers.find((x) => x.userId === userId);
@@ -1789,8 +1786,8 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
         const summary = res?.blockReason || locks || (res?.safeToDelete ? "检查通过，可安全删址" : "存在阻塞项，暂不能删址");
         STATE.lastDeletePreflight = { weaverNo, ok: Boolean(res?.safeToDelete), summary }; showToast(`删址检查：${summary}`, 5000);
       } else {
-        const res = await callAdmin("admin.checkWeaverAddressDeletePreflight", { userId, ...dirtyFlag }), ok = Boolean(res?.canDelete ?? res?.eligible ?? false);
-        const reason = res?.blockingReasons?.join("；") || res?.reason || (ok ? "云端检查通过（助手离线，删前请核对非默认退货址）" : "存在在途单或未结包裹，暂不能删址");
+        const res = await callAdmin("admin.checkWeaverAddressDeletePreflight", { userId, ...dirtyFlag }), ok = Boolean(res?.canDelete ?? false);
+        const reason = res?.reason || (Array.isArray(res?.inFlightPackageIds) && res.inFlightPackageIds.length ? `存在 ${res.inFlightPackageIds.length} 个在途/待撤抖店包裹` : "") || (ok ? "云端检查通过（助手离线，删前请核对非默认退货址）" : "存在在途单或未结包裹，暂不能删址");
         STATE.lastDeletePreflight = { weaverNo, ok, summary: reason }; showToast(`删址检查：${reason}`);
       }
       renderAll(); refreshDrawerIfOpen();
@@ -1801,8 +1798,8 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
     return runWeaverAct("调整信用分", "admin.manageWeaverStatus", { userId, creditScore: Number(s) }, `调整织女信用分：${userId} -> ${s}`, `信用分已调整为 ${s}`);
   },
   "data-switch-pool": (v) => {
-    const [userId, pool] = v.split(":");
-    return runWeaverAct("切换渠道", "admin.promoteWeaverPool", { userId, pool }, `织女切池：${userId} -> ${pool}`, `已切换为${pool === "live" ? "可接抖店" : "仅小程序"}`, true);
+    const [userId, rawPool] = v.split(":"), pool = rawPool === "live" ? "live" : rawPool === "mp" ? "mp" : null;
+    return userId && pool && runWeaverAct("切换渠道", "admin.promoteWeaverPool", { userId, pool }, `织女切池：${userId} -> ${pool}`, `已切换为${pool === "live" ? "可接抖店" : "仅小程序"}`, true);
   },
   "data-toggle-taking": (v) => {
     const [userId, f] = v.split(":"), on = f === "1";
@@ -1815,7 +1812,7 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-toggle-rev": (rid) => {
     const rev = STATE.reviewers.find((r) => r._id === rid);
     if (!rev) return;
-    const next = rev.status === "active" ? "disabled" : "active";
+    const next = /** @type {"active" | "disabled"} */ (rev.status === "active" ? "disabled" : "active");
     return runAdminAction("切换审核员", "admin.upsertReviewer", { username: rev.username, displayName: rev.displayName, status: next },
       `审核员 ${rev.displayName} 已${next === "active" ? "恢复启用" : "停用"}`, { log: `切换审核员状态：${rev.username} -> ${next}`, reload: loadWeaversAndReviewers });
   },
@@ -1842,8 +1839,8 @@ const CLICK_BY_ATTR = /** @type {Record<string, (v: string, btn: HTMLElement) =>
   "data-cool": (v) => updateDoudianCool("presaleCoolMin", Number(v), "预售冷静期"),
   "data-spot-cool": (v) => updateDoudianCool("spotCoolMin", Number(v), "现货冷静期"),
   "data-bag-replenish": (v) => {
-    const [weaverId, mode] = v.split(":");
-    return downloadCsvAdmin("袋码补寄", "admin.recordBagStickerReplenish", { weaverId, mode }, (r) => `bag_replenish_${r.batchId}.csv`,
+    const [weaverId, rawMode] = v.split(":"), mode = rawMode === "solo" ? "solo" : rawMode === "yarn" ? "yarn" : null;
+    return weaverId && mode && downloadCsvAdmin("袋码补寄", "admin.recordBagStickerReplenish", { weaverId, mode }, (r) => `bag_replenish_${r.batchId}.csv`,
       (r) => `已登记补寄 ${r.createdCount} 枚并下载印刷 CSV`, { log: (r) => `登记织女袋码补寄：${r.weaverNo || weaverId} (${mode})`, reload: loadSettings, requireContent: true });
   },
 });

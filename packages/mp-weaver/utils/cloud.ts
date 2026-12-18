@@ -1,46 +1,23 @@
 /// <reference path="../typings/wx.d.ts" />
-import type { ReviewerCloudAction, WeaverCloudAction } from "../../shared/src/contracts/cloudContracts.ts";
+import type {
+  CloudActionInput,
+  CloudActionOutput,
+  ReviewerCloudAction,
+  WeaverCloudAction,
+  WeaverDashboardPackageView,
+} from "../../shared/src/contracts/cloudContracts.ts";
 
 export type WeaverAddressDoc = {
   _id?: string; contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
 };
 export type NormalizedWeChatAddress = Required<Omit<WeaverAddressDoc, "_id">>;
-export type WeaverPackageRaw = {
-  _id: string; channel?: "mp_wechat" | "douyin_online"; status: string; queueSeq?: number; reviewMode?: string;
-  isReadyStockReuse?: boolean; bagQrCode?: string; dueAt?: number; offerExpireAt?: number; buyerProvince?: string; buyerCity?: string;
-  latestRejectPartTags?: string[]; latestRejectReason?: string; earlyRefundPendingAt?: number; pendingStockQcAt?: number; stallPromptedAt?: number; aftersaleState?: string; aftersaleNote?: string;
-  shipmentPreview?: {
-    status?: string; trackingNo?: string; carrierCode?: string; courierName?: string; courierPhone?: string; stationPhone?: string;
-    pickupCode?: string; expectedPickupText?: string; dispatchEligibleAt?: number; reshipRequestedAt?: number; autoReshipCount?: number; labelVerifiedAt?: number;
-  };
-  itemsSnapshot?: Array<{ skuCode?: string; skuName?: string; qty?: number; craftFeeFen?: number; yarnBomSnapshot?: Array<{ yarnCode?: string; consumedG?: number }> }>;
-};
-export type WeaverDashboardData = {
-  user?: {
-    _id?: string; phone?: string; realName?: string; bankName?: string; bankCardMasked?: string; hasBankCard?: boolean;
-    weaverNo?: string; funnelStage?: string; acceptingOrders?: boolean; pauseUntil?: number; defaultSendAddrId?: string; shippingMode?: "auto_pickup" | "self_dropoff";
-  };
-  defaultAddress?: WeaverAddressDoc | null;
-  funnel?: {
-    stage: string; portfolioSubmitted?: boolean; portfolioApproved?: boolean; portfolioRejected?: boolean; portfolioRejectReason?: string;
-    examSampleCode?: string; trialSubmitted?: boolean; trialReviewStatus?: string | null; trialRejected?: boolean; trialRejectReason?: string;
-    sampleShippingMode?: string; sampleTrackingNo?: string; samplePickupWindow?: string; samplePickupCode?: string; sampleShippedAt?: number;
-    sampleWarehouse?: WeaverAddressDoc; cooldownUntil?: number; canReapply?: boolean;
-  } | null;
-  account?: { payableBalanceFen?: number; pendingConfirmFen?: number; monthEarnedFen?: number };
-  incomeEntries?: Array<{ packageId: string; title?: string; qty?: number; craftFeeFen?: number; status?: string }>;
-  starterKit?: { status?: string; trackingNo?: string } | null;
-  yarnSummary?: { redeemableSkeins?: number; minShipSkeins?: number; savedYarnDraft?: Record<string, number> };
-  baseYarns?: Array<{ _id: string; name?: string }>;
-  packages?: WeaverPackageRaw[];
-  yarnClaims?: Array<{ _id: string; status: string; items?: Array<{ yarnCode?: string; qty?: number }> }>;
-};
+export type WeaverPackageRaw = WeaverDashboardPackageView;
+export type WeaverDashboardData = CloudActionOutput<"weaver.dashboard">;
 export type ReviewerSession = {
   token: string; expiresAt: number;
   reviewer: { _id: string; username: string; displayName: string; todayCount?: number; totalCount?: number; exquisiteCount?: number; passCount?: number; rejectCount?: number };
 };
 export type WeaverCloudRuntimeHost = Pick<WeaverGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
-export type WeaverLoginResponse = { user?: { _id?: string; phone?: string } };
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 type SubscribeState = WxSubscribeState;
 
@@ -67,8 +44,8 @@ export const normalizePhoneDigits = (raw: string): string => { const d = String(
 export const fenToYuanText = (fen: number | undefined | null): string => (typeof fen === "number" && Number.isFinite(fen) ? fen / 100 : 0).toFixed(2);
 export const isWeaverLocalDev = (): boolean => Boolean(getGd()?.localDev?.enabled);
 export const getWeaverLocalOpenid = (): string => String(getGd()?.localDev?.openid || "oid_w_live_01");
-export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<WeaverLoginResponse> =>
-  callWeaverCloud<WeaverLoginResponse>("auth.login", { ...(phone ? { phone } : {}), ...(nickname ? { nickname } : {}) });
+export const ensureWeaverLoggedIn = (phone?: string, nickname?: string): Promise<CloudActionOutput<"auth.login">> =>
+  callWeaverCloud("auth.login", { ...(phone ? { phone } : {}), ...(nickname ? { nickname } : {}) });
 
 export function initWeaverCloudRuntime(gd: WeaverCloudRuntimeHost): void {
   if (!wx?.cloud) return;
@@ -135,17 +112,21 @@ export function getCachedWeaverDashboard(maxAgeMs = 60_000): WeaverDashboardData
 export async function fetchWeaverDashboard(opts: { useCache?: boolean; maxAgeMs?: number; silent?: boolean } = {}): Promise<WeaverDashboardData> {
   const gd = getGd(), key = cacheKeyForDash();
   if (opts.useCache) { const hit = getCachedWeaverDashboard(opts.maxAgeMs ?? 10_000); if (hit) return hit; }
-  if (gd?._dashboardInFlight?.key === key) return gd._dashboardInFlight.promise as Promise<WeaverDashboardData>;
+  if (gd?._dashboardInFlight?.key === key) return gd._dashboardInFlight.promise;
   const ver = Number(gd?._dashboardCacheVersion) || 0;
-  const req = callWeaverCloud<WeaverDashboardData>("weaver.dashboard", {}, { silent: opts.silent })
+  const req = callWeaverCloud("weaver.dashboard", {}, { silent: opts.silent })
     .then((data) => { if (gd && (Number(gd._dashboardCacheVersion) || 0) === ver) gd._dashboardCache = { key, data, fetchedAt: Date.now() }; return data; })
     .finally(() => { if (gd?._dashboardInFlight?.promise === req) gd._dashboardInFlight = null; });
   if (gd) gd._dashboardInFlight = { key, promise: req };
   return req;
 }
 
-export async function callWeaverCloud<T = Record<string, unknown>>(action: WeaverCloudAction, payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
-  const data = await dispatchApi<T>(action, payload, opts);
+export async function callWeaverCloud<A extends WeaverCloudAction>(
+  action: A,
+  payload?: CloudActionInput<A>,
+  opts: { silent?: boolean } = {},
+): Promise<CloudActionOutput<A>> {
+  const data = await dispatchApi<CloudActionOutput<A>>(action, isRecord(payload) ? payload : {}, opts);
   if (!READ_ONLY_ACTIONS.has(action)) invalidateWeaverDashboardCache();
   return data;
 }
@@ -179,10 +160,15 @@ export function clearReviewerSession(): void {
   try { wx?.removeStorageSync?.(REVIEWER_SESSION_KEY); } catch (err) { console.warn("[cloud] clearReviewerSession storage failed:", err); }
 }
 
-export function callReviewerCloud<T = Record<string, unknown>, A extends string = string>(action: A & (string extends A ? unknown : ReviewerCloudAction), payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
-  const explicit = typeof payload.reviewerToken === "string" ? payload.reviewerToken.trim() : "";
+export function callReviewerCloud<A extends ReviewerCloudAction>(
+  action: A,
+  payload?: CloudActionInput<A>,
+  opts: { silent?: boolean } = {},
+): Promise<CloudActionOutput<A>> {
+  const rawPayload: Record<string, unknown> = isRecord(payload) ? payload : {};
+  const explicit = typeof rawPayload.reviewerToken === "string" ? rawPayload.reviewerToken.trim() : "";
   const reviewerToken = action !== "reviewer.login" ? explicit || getReviewerSession()?.token || "" : "";
-  return dispatchApi<T>(action, reviewerToken ? { ...payload, reviewerToken } : { ...payload }, opts, reviewerToken ? { reviewerToken } : {});
+  return dispatchApi<CloudActionOutput<A>>(action, reviewerToken ? { ...rawPayload, reviewerToken } : { ...rawPayload }, opts, reviewerToken ? { reviewerToken } : {});
 }
 
 export function refreshWeaverSubscribeState(): Promise<SubscribeState> {

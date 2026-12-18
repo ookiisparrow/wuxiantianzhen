@@ -1,28 +1,18 @@
 /// <reference path="../typings/wx.d.ts" />
-import type { BuyerCloudAction } from "../../shared/src/contracts/cloudContracts.ts";
+import type { BuyerCloudAction, CloudActionInput, CloudActionOutput } from "../../shared/src/contracts/cloudContracts.ts";
 
-export type BuyerSellability = { sellable: boolean; availableReadyUnits?: number; availableUnits?: number };
-export type BuyerProductRaw = {
-  _id: string; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string; priceFen: number;
-  sellable?: boolean; availableUnits?: number; availableReadyUnits?: number; sellability?: BuyerSellability;
-};
-export type BuyerCatalogResponse = {
-  products: BuyerProductRaw[]; readyStockBySku: Record<string, number>; sellabilityByProductId?: Record<string, BuyerSellability>;
-};
+export type BuyerSellability = NonNullable<CloudActionOutput<"buyer.listCatalog">["sellabilityByProductId"]>[string];
+export type BuyerProductRaw = CloudActionOutput<"buyer.listCatalog">["products"][number];
+export type BuyerCatalogResponse = CloudActionOutput<"buyer.listCatalog">;
 export type BuyerAddressRaw = {
   _id?: string; contactName?: string; contactPhone?: string; province?: string; city?: string; district?: string; detail?: string;
 };
-export type BuyerOrderHistoryItem = {
-  order: { _id: string; productId?: string; receiverAddrId?: string; skuCode?: string; qty?: number; totalPaidFen?: number; status: string; createdAt?: number };
-  packageId?: string; packageStatus?: string; trackingNo?: string; carrierCode?: string; latestRefund?: { status: string };
-  prepayPayParams?: Record<string, string>; prepayCreatedAt?: number;
-};
+export type BuyerOrderHistoryItem = CloudActionOutput<"buyer.listOrders">["orders"][number];
 export type BuyerProductView = {
   _id: string; skuCode: string; saleType: "made_to_order" | "ready_stock"; title: string;
   priceYuan: string; sellable: boolean; availableUnits: number; capacityLabel: string;
 };
 export type BuyerCloudRuntimeHost = Pick<BuyerGlobalData, "cloudEnvId" | "cloudResourceAppid" | "_cloudInstance" | "_cloudInitPromise">;
-export type BuyerLoginResponse = { user?: { _id?: string; phone?: string } };
 type CloudResult<T = unknown> = { ok: boolean; data?: T; code?: string; message?: string };
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
@@ -76,20 +66,25 @@ async function getBuyerCloudClient(): Promise<WxCloudInstance> {
   return client;
 }
 
-export async function callBuyerCloud<T = Record<string, unknown>, A extends string = string>(action: A & (string extends A ? unknown : BuyerCloudAction), payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
+export async function callBuyerCloud<A extends BuyerCloudAction>(
+  action: A,
+  payload?: CloudActionInput<A>,
+  opts: { silent?: boolean } = {},
+): Promise<CloudActionOutput<A>> {
   const localDev = getAppGlobal()?.localDev;
   const fail = (msg: string, code?: string): never => {
     if (!opts.silent) wx?.showToast?.({ title: msg, icon: "none", duration: 2600 });
     throw apiErr(msg, code);
   };
-  let body: CloudResult<T>;
+  const reqPayload: Record<string, unknown> = isRecord(payload) ? payload : {};
+  let body: CloudResult<CloudActionOutput<A>>;
   try {
     body = localDev?.enabled && localDev.apiUrl
-      ? await postLocalJson<T>(localDev.apiUrl, { action, app: "mp-buyer", openid: localDev.openid || "oid_b_demo_01", payload })
-      : (((await (await getBuyerCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-buyer", payload } }))?.result || {}) as CloudResult<T>);
+      ? await postLocalJson<CloudActionOutput<A>>(localDev.apiUrl, { action, app: "mp-buyer", openid: localDev.openid || "oid_b_demo_01", payload: reqPayload })
+      : (((await (await getBuyerCloudClient()).callFunction({ name: "wxtz-api", data: { action, app: "mp-buyer", payload: reqPayload } }))?.result || {}) as CloudResult<CloudActionOutput<A>>);
   } catch (err: unknown) { return fail(readErrorMessage(err, "网络异常，请稍后重试"), readErrorCode(err) || "NETWORK_ERROR"); }
   if (!body.ok) return fail(body.message || "请求失败，请稍后重试", body.code);
-  return body.data as T;
+  return body.data as CloudActionOutput<A>;
 }
 
 export function requestBuyerPayment(params: { orderId: string; payParams?: Record<string, unknown>; onPaid: () => void; onFail?: (reason: string) => void }): Promise<boolean> {
@@ -122,7 +117,7 @@ export function requestBuyerPayment(params: { orderId: string; payParams?: Recor
   });
 }
 
-export function ensureBuyerLoggedIn(phoneOrOpts?: string | { phone?: string; phoneCode?: string; nickname?: string; silent?: boolean }, nickname?: string): Promise<BuyerLoginResponse> {
+export function ensureBuyerLoggedIn(phoneOrOpts?: string | { phone?: string; phoneCode?: string; nickname?: string; silent?: boolean }, nickname?: string): Promise<CloudActionOutput<"auth.login">> {
   const o = typeof phoneOrOpts === "object" && phoneOrOpts !== null ? phoneOrOpts : { phone: phoneOrOpts, nickname };
-  return callBuyerCloud<BuyerLoginResponse>("auth.login", { ...(o.phoneCode ? { phoneCode: o.phoneCode } : o.phone && isBuyerLocalDev() ? { phone: o.phone } : {}), ...(o.nickname ? { nickname: o.nickname } : {}) }, { silent: o.silent });
+  return callBuyerCloud("auth.login", { ...(o.phoneCode ? { phoneCode: o.phoneCode } : o.phone && isBuyerLocalDev() ? { phone: o.phone } : {}), ...(o.nickname ? { nickname: o.nickname } : {}) }, { silent: o.silent });
 }

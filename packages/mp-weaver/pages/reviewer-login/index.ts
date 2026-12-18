@@ -1,4 +1,4 @@
-import { callReviewerCloud, saveReviewerSession, type ReviewerSession } from "../../utils/cloud";
+import { callReviewerCloud, saveReviewerSession } from "../../utils/cloud";
 import { createWeaverPage, runBusy } from "../../utils/pageKit";
 
 createWeaverPage({
@@ -17,7 +17,7 @@ createWeaverPage({
     if (!username || !password) return this.setData({ inlineError: "请输入审核账号和登录密码" });
     let redirected = false;
     await runBusy(this, async () => {
-      const res = await callReviewerCloud<{ token?: string; expiresAt?: number; reviewer?: ReviewerSession["reviewer"] }>("reviewer.login", { username, password }, { silent: true });
+      const res = await callReviewerCloud("reviewer.login", { username, password }, { silent: true });
       if (this._unloaded) return;
       if (!res?.token || !res?.reviewer?._id) return this.setData({ inlineError: "登录返回异常，请重试" });
       saveReviewerSession({ token: res.token, expiresAt: Number(res.expiresAt || 0), reviewer: res.reviewer });

@@ -3,7 +3,6 @@ import { safeDecodeQueryParam, shouldShowLoadError } from "../../utils/format";
 import { createWeaverPage, nextReqSeq, runBusy } from "../../utils/pageKit";
 
 type CanonicalTicketType = "yarn_issue" | "pattern_bug" | "order_issue" | "after_sale" | "other";
-type TicketRaw = { _id: string; type?: string; status?: string; content?: string; reply?: string; voiceFileId?: string };
 type TicketView = { _id: string; typeLabel: string; statusLabel: string; resolved: boolean; content: string; reply: string; hasVoice: boolean };
 const TICKET_ALIASES: Record<string, CanonicalTicketType> = {
   yarn_supply: "yarn_issue", pattern_help: "pattern_bug", logistics: "order_issue",
@@ -38,7 +37,7 @@ createWeaverPage({
   async loadTickets() {
     const isStale = nextReqSeq(this);
     try {
-      const tickets = (await callWeaverCloud<TicketRaw[]>("weaver.myTickets", {}, { silent: true })) || [];
+      const tickets = (await callWeaverCloud("weaver.myTickets", {}, { silent: true })) || [];
       if (!isStale()) {
         this.setData({
           tickets: tickets.map((t) => ({

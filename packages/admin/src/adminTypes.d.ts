@@ -1,4 +1,9 @@
 import type {
+  AdminCloudAction,
+  CloudActionInput,
+  CloudActionOutput,
+} from "@wxtz/shared";
+import type {
   DouyinClosedRefundEntry,
   DouyinOrderRow,
   DouyinParcelLogisticsRow,
@@ -43,12 +48,12 @@ export interface AdminInboxTaskRaw {
   doudianAddrSyncState?: string;
   smartFillLine?: string;
   address?: {
+    contactName?: string;
     contactPhone?: string;
     province?: string;
     city?: string;
     district?: string;
     detail?: string;
-    [key: string]: unknown;
   } | null;
   amountFen?: number;
   reason?: string;
@@ -65,7 +70,29 @@ export interface AdminInboxTaskRaw {
   skuCode?: string;
   sampleTrackingNo?: string;
   sampleShippingMode?: string;
-  [key: string]: unknown;
+  doudianShopId?: string;
+  orderId?: string;
+  externalOrderId?: string;
+  manualHoldReason?: string;
+  preferJdUrgentRelay?: boolean;
+  promisedShipDeadlineAt?: number;
+  doudianRiskTags?: string[];
+  scheduledPickupAt?: number;
+  pickupWindowText?: string;
+  bagQrCode?: string;
+  pickedUpAt?: number;
+  itemsSnapshot?: Array<{ skuCode?: string; qty?: number }>;
+  title?: string;
+  content?: string;
+  reply?: string;
+  adminReply?: string;
+  relatedId?: string;
+  alertSeverity?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  senderName?: string;
+  summary?: string;
+  messages?: Array<{ text?: string }>;
 }
 
 export interface AdminInboxTask {
@@ -110,15 +137,18 @@ export interface AdminDispatchPackage {
   bagQrCode?: string;
   pickedUpAt?: number;
   itemsSnapshot?: Array<{ skuCode?: string; qty?: number }>;
-  [key: string]: unknown;
 }
 
 export interface AdminDispatchGroup {
   weaverId?: string;
   weaverNo?: string;
+  doudianShopId?: string;
   doudianAddressAlias?: string;
+  doudianAddrSyncState?: string;
   unscheduledPackageCount?: number;
   packageCount?: number;
+  pickupScheduledCount?: number;
+  deferredPackageCount?: number;
   unscheduledCommaOrderIds?: string;
   commaOrderIds?: string;
   riskLevel?: string;
@@ -127,9 +157,9 @@ export interface AdminDispatchGroup {
   earliestDeadlineAt?: number;
   riskTags?: string[];
   blockedReason?: string;
+  blockedCarriers?: string[];
   packages?: AdminDispatchPackage[];
   scheduledPickupPackages?: AdminDispatchPackage[];
-  [key: string]: unknown;
 }
 
 export interface AdminCoolingOrder {
@@ -249,7 +279,6 @@ export interface AdminBagStickersSummary {
     name?: string;
     realName?: string;
     unusedCount?: number;
-    [key: string]: unknown;
   }>;
   lowStockQueue?: Array<{
     weaverId: string;
@@ -259,7 +288,6 @@ export interface AdminBagStickersSummary {
     status?: string;
     remainingCount?: number;
     unusedCount?: number;
-    [key: string]: unknown;
   }>;
 }
 
@@ -269,7 +297,6 @@ export interface AdminSettings {
     shipPolicy?: string;
     presaleCoolMin?: number;
     spotCoolMin?: number;
-    [key: string]: unknown;
   };
   dispatch?: {
     dispatchStart?: string;
@@ -288,11 +315,9 @@ export interface AdminSettings {
     minShipSkeins?: number;
     shippingFeeInProvFen?: number;
     shippingFeeCrossProvFen?: number;
-    [key: string]: unknown;
   };
   settlementPolicy?: {
     douyinReturnAdvanceBp?: number;
-    [key: string]: unknown;
   };
   entity?: {
     legalEntityId?: string;
@@ -309,11 +334,9 @@ export interface AdminSettings {
     doudianSlotLimit?: number;
     allowOpenidRebind?: boolean;
     allowUnionidRebind?: boolean;
-    [key: string]: unknown;
   };
   warehouse?: {
     returnAddr?: string;
-    [key: string]: unknown;
   };
   legal?: {
     contractVersion?: string;
@@ -325,47 +348,52 @@ export interface AdminSettings {
   alertWebhook?: AdminAlertWebhookStatus | null;
   devices?: AdminAuthorizedDevice[];
   bagStickers?: AdminBagStickersSummary;
-  [key: string]: unknown;
 }
 
 export interface HealthCheckItem {
   status?: "green" | "yellow" | "red" | string;
   summary?: string;
-  metrics?: {
-    ageMin?: number;
-    openCount?: number;
-    [key: string]: unknown;
-  };
-  [key: string]: unknown;
+  metrics?: Record<string, unknown>;
 }
 
 export interface SystemHealthReport {
+  healthy?: boolean;
   status?: "green" | "yellow" | "red" | string;
   checkedAt?: number;
+  envStage?: string;
+  envId?: string;
   checks?: {
     workstationHeartbeat?: HealthCheckItem;
     deadLetters?: HealthCheckItem;
     ledgerReconcile?: HealthCheckItem;
-    [key: string]: HealthCheckItem | undefined;
   };
-  [key: string]: unknown;
 }
 
 export interface DeadLetterItem {
   id: string;
+  service?: string;
   operation?: string;
+  targetId?: string;
   errorMessage?: string;
-  [key: string]: unknown;
+  retryCount?: number;
+  status?: string;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface StudioYarnItem {
   _id: string;
   supplierSkuCode?: string;
   name?: string;
+  brand?: string;
+  itemType?: "yarn" | "accessory_kit" | "material_pack";
+  isBase12?: boolean;
+  isMaterialPack?: boolean;
+  packItems?: Array<{ yarnCode: string; qty: number }>;
+  supplierId?: string;
   unitCostFen?: number;
   unitWeightG?: number;
   status?: string;
-  [key: string]: unknown;
 }
 
 export interface StudioPatternRound {
@@ -378,12 +406,14 @@ export interface StudioPatternRound {
   sts?: number;
   note?: string;
   tip?: string;
+  imageFileId?: string;
   videoId?: string;
 }
 
 export interface StudioPatternPart {
   partName?: string;
   name?: string;
+  moduleId?: string;
   steps?: StudioPatternRound[];
   rounds?: StudioPatternRound[];
 }
@@ -392,7 +422,6 @@ export interface StudioPatternItem {
   _id: string;
   skuCode?: string;
   parts?: StudioPatternPart[];
-  [key: string]: unknown;
 }
 
 export interface StudioStyleItem {
@@ -416,7 +445,7 @@ export interface StudioStyleItem {
   royaltyFen?: number;
   trafficCommissionBp?: number;
   qcOwner?: string;
-  [key: string]: unknown;
+  status?: string;
 }
 
 export interface StudioProductItem {
@@ -432,7 +461,6 @@ export interface StudioProductItem {
     customizable?: boolean;
     priceFen?: number;
   }>;
-  [key: string]: unknown;
 }
 
 export interface StudioAssets {
@@ -449,6 +477,7 @@ export interface AdminWeaver {
   region?: string;
   pool?: string;
   shippingMode?: string;
+  doudianShopId?: string;
   acceptingOrders?: boolean;
   doudianAddrSyncState?: string;
   doudianAddressAlias?: string;
@@ -457,7 +486,6 @@ export interface AdminWeaver {
   inHandCount?: number;
   certifiedStyles?: string[];
   smartAddr?: string;
-  [key: string]: unknown;
 }
 
 export interface AdminReviewer {
@@ -466,20 +494,13 @@ export interface AdminReviewer {
   username: string;
   status?: string;
   boundUserId?: string;
-  [key: string]: unknown;
 }
 
 export interface RecruitAdminState {
   passPercentile: number;
   quizBank: Array<Record<string, unknown>>;
-  waitingByRegion: {
-    jzh: Array<Record<string, unknown>>;
-    south_central: Array<Record<string, unknown>>;
-    national: Array<Record<string, unknown>>;
-    [key: string]: Array<Record<string, unknown>>;
-  };
+  waitingByRegion: Record<string, Array<string | { userId?: string }>>;
   regionGates: Array<{ key: string; name: string; open: boolean }>;
-  [key: string]: unknown;
 }
 
 export interface AnalyticsStyleMetric {
@@ -499,7 +520,8 @@ export interface AnalyticsSummary {
     totalQty: number;
   };
   auditLogs: Array<Record<string, unknown>>;
-  [key: string]: unknown;
+  computedAt?: number;
+  windowDays?: number;
 }
 
 export interface AdminTicket {
@@ -520,20 +542,27 @@ export interface AdminTicket {
   senderName?: string;
   weaverName?: string;
   summary?: string;
-  messages?: Array<{ text?: string; [key: string]: unknown }>;
-  [key: string]: unknown;
+  messages?: Array<{ text?: string }>;
 }
 
 export interface LookupOrderCard {
   found: boolean;
   externalOrderId?: string;
+  matchedExternalOrderId?: string;
+  matchedBy?: "direct" | "parent";
   packageId?: string;
   packageStatus?: string;
   shipmentStatus?: string;
   weaverRegion?: string;
   weaverNo?: string;
   safeProofText?: string;
-  [key: string]: unknown;
+  skuSummary?: string;
+  bagQrCode?: string;
+  trackingNo?: string;
+  carrierCode?: string;
+  pickedUpAt?: number;
+  signedAt?: number;
+  anomalyTypes?: string[];
 }
 
 export interface SelfCheckItem {
@@ -948,77 +977,10 @@ export interface CallAdminOptions {
   signal?: AbortSignal;
 }
 
-export interface AdminActionResultMap {
-  "admin.overview": AdminOverview;
-  "admin.getSettingsSnapshot": AdminSettings;
-  "admin.listCatalogStudioAssets": Partial<StudioAssets>;
-  "admin.listWeavers": { weavers?: AdminWeaver[]; d1SlotsUsed?: number; d2SlotsUsed?: number };
-  "admin.listReviewers": AdminReviewer[];
-  "admin.getRecruitAdminState": RecruitAdminState;
-  "admin.getAnalyticsSummary": AnalyticsSummary;
-  "admin.listTickets": AdminTicket[];
-  "admin.systemHealthCheck": SystemHealthReport;
-  "admin.listDeadLetters": DeadLetterItem[] | { items?: DeadLetterItem[] };
-  "admin.lookupOrderFulfillmentCard": LookupOrderCard;
-  "admin.liveSafeStockPlan": Record<string, SafeStockPlanEntry>;
-  "admin.listWeaverUnusedBagStickers": BagStickerModalState;
-  "admin.setAlertWebhook": AdminAlertWebhookStatus;
-  "admin.issueDeviceSession": {
-    deviceId: string;
-    refreshToken: string;
-    token?: string;
-    expiresAt?: number;
-    refreshExpiresAt?: number;
-  };
-  "admin.login": {
-    token?: string;
-    deviceId?: string;
-    refreshToken?: string;
-    expiresAt?: number;
-    refreshExpiresAt?: number;
-    [key: string]: unknown;
-  };
-  "admin.previewDouyinCsv": {
-    valid?: boolean;
-    blockingErrors?: string[];
-    validOrderCount?: number;
-    newOrderCount?: number;
-    [key: string]: unknown;
-  };
-  "admin.updateSettings": {
-    snapshot?: AdminSettings;
-    [key: string]: unknown;
-  };
-  "admin.publishUnifiedCatalogItem": {
-    initialSafeStock?: number;
-    style?: { _id?: string; [key: string]: unknown };
-    doudianDraftSpec?: Record<string, unknown>;
-    [key: string]: unknown;
-  };
-  "admin.checkWeaverAddressDeletePreflight": {
-    canDelete?: boolean;
-    eligible?: boolean;
-    blockingReasons?: string[];
-    summary?: string;
-    reason?: string;
-    [key: string]: unknown;
-  };
-  "admin.redownloadBankPayoutCsv": {
-    csvContent?: string;
-    filename?: string;
-    [key: string]: unknown;
-  };
-}
-
 export interface CallAdminFn {
-  <K extends keyof AdminActionResultMap>(
-    action: K,
-    payload?: Record<string, unknown>,
+  <A extends AdminCloudAction>(
+    action: A,
+    payload?: CloudActionInput<A>,
     opts?: CallAdminOptions,
-  ): Promise<AdminActionResultMap[K]>;
-  <T = Record<string, unknown>>(
-    action: string,
-    payload?: Record<string, unknown>,
-    opts?: CallAdminOptions,
-  ): Promise<T>;
+  ): Promise<CloudActionOutput<A>>;
 }

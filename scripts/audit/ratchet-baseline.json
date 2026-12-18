@@ -7,7 +7,7 @@
     "cloud": 13,
     "workstation": 148,
     "admin": 9,
-    "mp-weaver": 4,
+    "mp-weaver": 3,
     "mp-buyer": 2
   },
   "watchedFileLines": {
@@ -17,7 +17,7 @@
     "packages/workstation/src/server.ts": 1909,
     "packages/cloud/src/services/fulfillment.ts": 1404,
     "packages/cloud/src/services/buyerMall.ts": 1196,
-    "packages/admin/src/console.js": 2156
+    "packages/admin/src/console.js": 2153
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {

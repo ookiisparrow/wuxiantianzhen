@@ -55,7 +55,7 @@ createWeaverPage({
   async loadHeadPattern(packageId: string, initialStepIdx = 0) {
     const isStale = nextReqSeq(this);
     try {
-      const res = await callWeaverCloud<{ pattern?: { skuCode?: string; parts?: PatternPartItem[] }; patterns?: Array<{ skuCode?: string; parts?: PatternPartItem[] }>; watermarkText?: string }>("weaver.getHeadPattern", { packageId }, { silent: true });
+      const res = await callWeaverCloud("weaver.getHeadPattern", { packageId }, { silent: true });
       if (isStale()) return;
       const multi = Array.isArray(res?.patterns) && res.patterns.length > 1 ? res.patterns : null;
       const parts: PatternPartItem[] = multi

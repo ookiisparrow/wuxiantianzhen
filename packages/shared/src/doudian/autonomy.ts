@@ -99,9 +99,10 @@ export function encodePairingCode(data: ParsedPairingCode): string {
     ...(typeof data.expiresAt === "number" ? { x: data.expiresAt } : {}),
     ...(typeof data.refreshExpiresAt === "number" ? { rx: data.refreshExpiresAt } : {}),
   });
-  const b64 = typeof btoa === "function"
-    ? btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")
-    : Buffer.from(json, "utf8").toString("base64url");
+  const bytes = new TextEncoder().encode(json);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!);
+  const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
   return `wxtz-pair:${b64}`;
 }
 
