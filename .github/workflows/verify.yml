@@ -41,6 +41,21 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: .tools/formal/tla2tools.jar
+          key: tla2tools-v1.7.4
+
+      - name: Bootstrap formal TLA+ toolchain
+        run: node scripts/formal/check-dispatch-reship.mjs --bootstrap-only
+
       - name: Run full verify gate (11 checks + strict tests)
         run: npm run verify
 
@@ -113,3 +128,6 @@ jobs:
 
       - name: Run TLA+ main model, control baseline, and 5 mutants
         run: npm run formal:dispatch-reship
+
+      - name: Run OrderSplitStock TLA+ main model and 3 mutants
+        run: npm run formal:order-split-stock

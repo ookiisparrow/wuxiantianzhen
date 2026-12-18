@@ -28,8 +28,8 @@ const TLA_JAR = path.join(TOOLS_DIR, "tla2tools.jar");
 const STATES_DIR = path.join(TOOLS_DIR, "states");
 
 // Keep SYNC_COMMIT, SYNC_COVERED_SHA256, and COVERED_FILES in sync with .agents/skills/verify-dispatch-reship-formal/SKILL.md
-export const SYNC_COMMIT = "9fa8199";
-export const SYNC_COVERED_SHA256 = "97000db5ce14f4d1df8b1f909bb0586eb77891daf2a253a004b3e99b08c3ae2d";
+export const SYNC_COMMIT = "531b6bb";
+export const SYNC_COVERED_SHA256 = "e6726898c2cf4f64f755a5b82069a3fde3afee66414ed61198ef82c5ed13e129";
 export const COVERED_FILES = Object.freeze([
   "packages/shared/src/shippingSchedule.ts",
   "packages/shared/src/doudian/extractors.ts",
@@ -48,7 +48,7 @@ export const COVERED_FILES = Object.freeze([
   "packages/cloud/src/services/douyinCsv/dispatchQueue.ts",
   "packages/cloud/src/services/douyinCsv.ts",
   "packages/cloud/src/services/buyerMall.ts",
-  "packages/cloud/src/runtime/routes/admin.ts",
+  "packages/cloud/src/runtime/routes/adminDispatch.ts",
   "formal/dispatch-reship/DispatchReship.tla",
   "formal/dispatch-reship/DispatchReship.cfg",
 ]);
@@ -59,25 +59,19 @@ const TRANSITIVE_COVERED_PREFIXES = Object.freeze([
   "packages/shared/src/",
 ]);
 
-// Existing unrelated modules imported by monolithic hubs (admin.ts / egoCdpDriver.ts / server.ts).
+// Existing unrelated modules imported by monolithic hubs (adminDispatch.ts / egoCdpDriver.ts / server.ts).
 // Traversal stops at these known non-dispatch subtrees to avoid false-positive drift when editing
-// payouts, catalog, funnel, wxpay, or product/stock writers, while ANY newly created sidecar
+// dispatch/governance or product/stock writers, while ANY newly created sidecar
 // imported by a covered file is still captured automatically (fail-closed).
 const UNRELATED_HUB_IMPORTS = new Set([
-  "packages/cloud/src/services/supplyAndPayout.ts",
-  "packages/cloud/src/services/catalogAdmin.ts",
-  "packages/cloud/src/services/funnel.ts",
   "packages/cloud/src/services/governance.ts",
   "packages/cloud/src/services/dispatch.ts",
-  "packages/cloud/src/runtime/routes/buyer.ts",
-  "packages/cloud/src/runtime/routes/adminHealth.ts",
   "packages/cloud/src/ports/wxpay.ts",
   "packages/cloud/src/ports/kuaidi100.ts",
   "packages/cloud/src/ports/wechat.ts",
   "packages/cloud/src/kit/ledger.ts",
   "packages/cloud/src/kit/capacity.ts",
   "packages/cloud/src/kit/speed.ts",
-  "packages/cloud/src/kit/analytics.ts",
   "packages/cloud/src/kit/funnelTransition.ts",
   "packages/cloud/src/kit/eligibility.ts",
   "packages/cloud/src/kit/stockLock.ts",

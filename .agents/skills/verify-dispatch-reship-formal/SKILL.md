@@ -1,14 +1,14 @@
 ---
 name: verify-dispatch-reship-formal
-description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / admin.ts）时，必须读取并运行本技能。"
+description: "对「抖店发件 WAL × 售后退单撤件 × 自动换快递」交互状态机执行 TLA+/TLC 形式化模型检验。凡修改工作站发件 WAL 持久化与崩恢复对账（dispatchWalReconciler / stateStore / dispatchWriter）、自动换快递（executeAutoReshipTasks / recordAutoReship / recordAutoReshipCancelOnly）、退单自动撤件（processPendingAutoCancels / cancelScheduledPickup / confirmDouyinPickupCancelled）、退单导入冻结（douyinCsv.ts 售后分支）、抖店物流 CSV 回导（logisticsSync.ts）或相关队列路由（dispatchQueue.ts / adminDispatch.ts）时，必须读取并运行本技能。"
 ---
 
 # 抖店发件 WAL × 售后退单撤件 × 换快递 — 形式化验证技能
 
 本技能用 **TLA+ / TLC** 穷举单包裹、单订单在「工作站顺序执行（含崩溃与 WAL 恢复）× 云端并发事务 × 运营延迟 CSV 回导 × 抖店外部真值」交错下的全部可达状态，检验发件、退单撤件与换快递之间的时序竞态。
 
-- **SYNC_COMMIT**：`9fa8199`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
-- **SYNC_COVERED_SHA256**：`97000db5ce14f4d1df8b1f909bb0586eb77891daf2a253a004b3e99b08c3ae2d`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
+- **SYNC_COMMIT**：`531b6bb`（基线祖先提交；与 `SYNC_COVERED_SHA256` 共同校验）。
+- **SYNC_COVERED_SHA256**：`e6726898c2cf4f64f755a5b82069a3fde3afee66414ed61198ef82c5ed13e129`（仅在确认 `formal/dispatch-reship/DispatchReship.tla` 与当前受覆盖源码一致并跑通全量 TLC 检验后，同步更新本字段与 [scripts/formal/check-dispatch-reship.mjs](../../../scripts/formal/check-dispatch-reship.mjs) 中的 `SYNC_COVERED_SHA256`，无需先提交即可通过 `npm run verify`）。
 - **结果解读约定**：凡读取任意一次 TLC 检验结果（主配置违例反例、突变体反例或状态转移图），**必须使用 `/statechart` 技能解读**。
 - **漂移回对齐**：若代码已多次改动而未同步模型，使用 `/maintain-formal-verification-skill` 核对并拉齐。
 

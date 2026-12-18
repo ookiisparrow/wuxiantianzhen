@@ -35,9 +35,24 @@ type MutantRunSummary = TlcRunSummary & {
   expected: string[];
 };
 
+type OrderSplitStockDrift = {
+  ok: boolean;
+  hasDrift: boolean;
+  syncCommit: string;
+  syncCoveredSha256: string;
+  actualCoveredSha256: string;
+  coveredHashMatched: boolean;
+  coveredHashMismatch: string | null;
+  effectiveCoveredFiles: string[];
+  cfgValidation: OrderSplitStockValidation;
+  sany: { ok: boolean; skipped: boolean; errors: string[]; output: string };
+  gitError: string | null;
+};
+
 type OrderSplitStockModule = {
   REQUIRED_MAIN_INVARIANTS: readonly string[];
   MUTANT_EXPECTATIONS: Readonly<Record<string, readonly string[]>>;
+  COVERED_FILES: readonly string[];
   findToolchain: (rootDir?: string) => {
     available: boolean;
     javaBin: string | null;
@@ -47,9 +62,24 @@ type OrderSplitStockModule = {
     jarValid: boolean;
   };
   validateOrderSplitStockConfigs: (rootDir?: string) => OrderSplitStockValidation;
+  computeCoveredFilesHash: (rootDir?: string, files?: readonly string[]) => string;
+  runSanySyntaxCheck: (rootDir?: string, opts?: { specPath?: string; toolchainRootDir?: string }) => {
+    ok: boolean;
+    skipped: boolean;
+    errors: string[];
+    output: string;
+  };
+  evaluateOrderSplitStockDrift: (opts?: {
+    rootDir?: string;
+    skipGit?: boolean;
+    skipSany?: boolean;
+    toolchainRootDir?: string;
+  }) => OrderSplitStockDrift;
   runOrderSplitStockCheck: (opts?: {
     rootDir?: string;
     cfgOnly?: boolean;
+    driftOnly?: boolean;
+    allowDrift?: boolean;
     mainOnly?: boolean;
     onlyMutant?: string | null;
     showTrace?: boolean;
@@ -57,6 +87,8 @@ type OrderSplitStockModule = {
   }) => {
     ok: boolean;
     cfgOnly: boolean;
+    driftOnly: boolean;
+    drift: OrderSplitStockDrift | null;
     validation: OrderSplitStockValidation;
     mainPassed: boolean;
     main: TlcRunSummary | null;
@@ -151,15 +183,76 @@ test("OrderSplitStock formal configs: fail closed on missing invariant, commente
   }
 });
 
+function copyCoveredFilesToTempRoot(coveredFiles: readonly string[]): string {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wxtz-order-split-drift-test-"));
+  for (const rel of coveredFiles) {
+    const src = path.join(ROOT, rel);
+    const dst = path.join(tmpRoot, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+  }
+  const mutantsSrc = path.join(ROOT, "formal/order-split-stock/mutants");
+  const mutantsDst = path.join(tmpRoot, "formal/order-split-stock/mutants");
+  fs.cpSync(mutantsSrc, mutantsDst, { recursive: true });
+  return tmpRoot;
+}
+
+test("OrderSplitStock formal drift & SANY: clean passes, stockLock drift fails, TLA corruption fails", async () => {
+  const mod = await loadModule();
+  const rootDrift = mod.evaluateOrderSplitStockDrift({ rootDir: ROOT });
+  assert.equal(rootDrift.ok, true, `Expected clean drift check on ROOT, errors: ${[rootDrift.coveredHashMismatch, rootDrift.gitError, ...rootDrift.cfgValidation.errors, ...rootDrift.sany.errors].filter(Boolean).join("; ")}`);
+
+  const cleanTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  try {
+    const cleanRes = mod.evaluateOrderSplitStockDrift({ rootDir: cleanTmp, skipGit: true, toolchainRootDir: ROOT });
+    assert.equal(cleanRes.ok, true);
+    assert.equal(cleanRes.coveredHashMatched, true);
+    assert.equal(cleanRes.sany.ok, true);
+  } finally {
+    fs.rmSync(cleanTmp, { recursive: true, force: true });
+  }
+
+  const stockDriftTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  try {
+    fs.appendFileSync(path.join(stockDriftTmp, "packages/cloud/src/kit/stockLock.ts"), "\nexport const __driftTest = 1;\n");
+    const stockRes = mod.evaluateOrderSplitStockDrift({ rootDir: stockDriftTmp, skipGit: true, toolchainRootDir: ROOT });
+    assert.equal(stockRes.ok, false);
+    assert.equal(stockRes.coveredHashMatched, false);
+  } finally {
+    fs.rmSync(stockDriftTmp, { recursive: true, force: true });
+  }
+
+  const trailingTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  try {
+    fs.appendFileSync(path.join(trailingTmp, "formal/order-split-stock/OrderSplitStock.tla"), "\n@@@\n");
+    const trailingRes = mod.evaluateOrderSplitStockDrift({ rootDir: trailingTmp, skipGit: true, toolchainRootDir: ROOT });
+    assert.equal(trailingRes.ok, false);
+    assert.equal(trailingRes.sany.ok, false);
+  } finally {
+    fs.rmSync(trailingTmp, { recursive: true, force: true });
+  }
+
+  const innerSyntaxTmp = copyCoveredFilesToTempRoot(mod.COVERED_FILES);
+  try {
+    const tlaPath = path.join(innerSyntaxTmp, "formal/order-split-stock/OrderSplitStock.tla");
+    const raw = fs.readFileSync(tlaPath, "utf8").replace("====", "@@@\n====");
+    fs.writeFileSync(tlaPath, raw, "utf8");
+    const innerRes = mod.evaluateOrderSplitStockDrift({ rootDir: innerSyntaxTmp, skipGit: true, toolchainRootDir: ROOT });
+    assert.equal(innerRes.ok, false);
+    assert.equal(innerRes.sany.ok, false);
+  } finally {
+    fs.rmSync(innerSyntaxTmp, { recursive: true, force: true });
+  }
+});
+
 test("OrderSplitStock TLC end-to-end: main model passes with 0 deadlocks and all 3 historical-bug mutants fail on exact invariants", async () => {
   const mod = await loadModule();
   const tc = mod.findToolchain(ROOT);
-  if (!tc.available) {
-    // CI or minimal environment without bootstrapped .tools/formal toolchain: cfg-only already verified above
-    const cfgRes = mod.runOrderSplitStockCheck({ rootDir: ROOT, cfgOnly: true, silent: true });
-    assert.equal(cfgRes.ok, true);
-    return;
-  }
+  assert.equal(
+    tc.available,
+    true,
+    "Formal TLA+ toolchain (.tools/formal/tla2tools.jar + Java >= 11) must be available (fail-closed; run `npm run formal:dispatch-reship -- --bootstrap-only`)",
+  );
 
   const startedAt = Date.now();
   const res = mod.runOrderSplitStockCheck({ rootDir: ROOT, silent: true });

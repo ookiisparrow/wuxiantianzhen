@@ -828,7 +828,7 @@ function buildCases(waveFilter) {
             },
             {
               id: "rename_dispatch_queue_field",
-              relPath: "packages/cloud/src/runtime/routes/admin.ts",
+              relPath: "packages/cloud/src/runtime/routes/adminDispatch.ts",
               search: "return { groups, addressTodos };",
               replace: "return { __brokenGroupsField: groups, addressTodos };",
             },
