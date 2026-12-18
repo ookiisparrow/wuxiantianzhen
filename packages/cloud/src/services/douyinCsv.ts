@@ -7,14 +7,14 @@ import {
   normalizeDoudianShopId, normalizeProvinceBase, resolveDoudianRefundTargets,
   type DouyinOrderCsvRow, type DouyinRefundCsvRow, type ExternalOrderIndexDoc, type Fen,
   type OrderDoc, type OrderPackageDoc, type PackageItemSnapshot, type ParsedClosedRefundEntry,
-  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc, type UserDoc,
+  type PhotoReviewDoc, type ShipmentDoc, type StyleDoc,
 } from "@wxtz/shared";
 import { emitAdminSystemAlert } from "../kit/alerts.ts";
 import { runBounded } from "../kit/concurrency.ts";
 import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { externalOrderIndexId, newOrderId, newPackageId, shipmentId, weaverStockId } from "../kit/ids.ts";
 import {
-  CLEAR_AFTERSALE_PATCH, addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
+  addToMapSet, buildPackageItemSnapshot, cancelPackageShipmentAndStickerTx,
   cancelPendingDispatchOfferTx, casPatchDoc, closeOpenQcReviewsTx, detachOrderFromItems,
   hasActiveAftersaleFreeze, insertSplitCancelledPackageTx, markPackageOrdersRefundedTx,
   mustCasPatchDoc, pushToMapList,
@@ -22,7 +22,7 @@ import {
 import { compactWeaverQueue } from "../kit/queue.ts";
 import { applyShippedWeaverStatsBatch } from "../kit/speed.ts";
 import { isRestockablePackageItem, releaseReservationsByDocIdsTx, restockFilteredItemsTx } from "../kit/stockLock.ts";
-import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
+import { transitionDoc } from "../kit/transition.ts";
 import {
   MAX_CSV_BATCH_ROWS, ensureCriticalAlertTicket, extractDouyinExtIdFromIndex, isPlainRowObject,
   isValidEpochMs, resolveDouyinExternalOrderIndices, safeTrimStr, validateLogisticsTimestamps,
@@ -202,21 +202,6 @@ const mustTransitionOrPatchAftersaleTx = (
 ): Promise<OrderPackageDoc> =>
   mustCasPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, patch, now, `包裹售后状态并发冲突 (${pkg._id})`);
 
-const patchPkgAftersaleTx = (
-  tx: DbAdapter, pkg: OrderPackageDoc, state: NonNullable<OrderPackageDoc["aftersaleState"]>, mergedOrderIds: string[],
-  now: number, extra?: {
-    note?: string; retTrack?: string; guard?: (cur: OrderPackageDoc) => boolean;
-    confirmedRefundOrderIds?: string[]; pendingAftersaleOrderIds?: string[];
-    orderAftersaleMap?: Record<string, "pending_review" | "confirmed">;
-  },
-): Promise<boolean> =>
-  casPatchDoc(tx, COLLECTIONS.ORDER_PACKAGES, pkg, {
-    aftersaleState: state, aftersaleOrderIds: mergedOrderIds, aftersaleRequestedAt: pkg.aftersaleRequestedAt ?? now,
-    ...(extra?.orderAftersaleMap !== undefined ? { orderAftersaleMap: extra.orderAftersaleMap } : {}),
-    ...(extra?.confirmedRefundOrderIds !== undefined ? { confirmedRefundOrderIds: extra.confirmedRefundOrderIds } : {}),
-    ...(extra?.pendingAftersaleOrderIds !== undefined ? { pendingAftersaleOrderIds: extra.pendingAftersaleOrderIds } : {}),
-    ...(extra?.retTrack ? { aftersaleReturnTrackingNo: extra.retTrack } : {}), ...(extra?.note ? { aftersaleNote: extra.note } : {}),
-  }, now, extra?.guard).then((r) => r.updated);
 export async function commitDouyinImport(
   db: DbAdapter,
   params: {

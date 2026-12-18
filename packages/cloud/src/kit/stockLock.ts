@@ -189,7 +189,7 @@ export async function restoreClawedBackWeaverStockTx(db: DbAdapter, pkg: OrderPa
       },
       (cur) => {
         const clawed = cur.clawedBackByPkg?.[pkg._id] ?? 0;
-        const debt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
+        const _debt = cur.clawbackDebtByPkg?.[pkg._id] ?? 0;
         const credited = cur.creditedByPkg?.[pkg._id] ?? cur.items.filter((i) => i.sourcePkgId === pkg._id).length;
         const toAdd = credited === 0 ? totalQty : clawed;
         skuRestored = toAdd;

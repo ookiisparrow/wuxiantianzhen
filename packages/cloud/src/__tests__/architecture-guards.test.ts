@@ -3,11 +3,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isValidWeaverShortCode } from "@wxtz/shared";
+import { CLOUD_INDEX_SPEC, COLLECTIONS, isValidWeaverShortCode, type IndexedFieldFor } from "@wxtz/shared";
+import { CLOUD_INDEX_SPEC as ENSURE_INDEX_SPEC, validateIndexSpec } from "../../../../scripts/ensure-indexes.mjs";
 import { REQUIRED_SCF_TIMER_TRIGGERS, TIMER_TRIGGER_TO_ACTION } from "../main.ts";
 import { REGISTERED_CLOUD_ACTIONS } from "../runtime/router.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+async function loadJsLexer(): Promise<{ lexJsTs: (src: string) => { codeNoComments: string } }> {
+  const url = pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href;
+  return (await import(url)) as { lexJsTs: (src: string) => { codeNoComments: string } };
+}
 
 function walkFiles(dir: string, exts: ReadonlySet<string>, excludeDirs = new Set(["node_modules", "dist", ".git"])): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -414,7 +420,6 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
         "packages/workstation/src/autopilotEngine.ts": 9999,
         "packages/workstation/src/drivers/egoCdpDriver.ts": 9999,
         "packages/workstation/src/server.ts": 9999,
-        "packages/cloud/src/runtime/routes/system.ts": 9999,
         "packages/cloud/src/services/fulfillment.ts": 9999,
         "packages/cloud/src/services/buyerMall.ts": 9999,
         "packages/admin/src/console.js": 9999,
@@ -429,12 +434,20 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
     const res = checkRatchet({ rootDir: tmpRoot, baseline: zeroBaseline, checkR6: true });
     assert.equal(res.ok, false, "Expected spoofed sidecars and oversized admin file to fail ratchet");
     assert.ok(
-      res.violations.some((v) => v.includes("orderPackageStatusInLiteralOutsideRegistry")),
-      `Expected spoofed services/stateWatch.ts to trip orderPackageStatusInLiteralOutsideRegistry; got: ${JSON.stringify(res.violations)}`,
+      res.violations.some((v) =>
+        v.includes("orderPackageStatusInLiteralOutsideRegistry")
+        && v.includes("packages/cloud/src/services/stateWatch.ts")
+        && v.includes("packages/shared/src/stateWatch.ts"),
+      ),
+      `Expected spoofed services/stateWatch.ts to trip orderPackageStatusInLiteralOutsideRegistry with file path & replacement; got: ${JSON.stringify(res.violations)}`,
     );
     assert.ok(
-      res.violations.some((v) => v.includes("directPostAlertWebhookOutsideAlertExit")),
-      `Expected spoofed workstation/kit/alertExit.ts to trip directPostAlertWebhookOutsideAlertExit; got: ${JSON.stringify(res.violations)}`,
+      res.violations.some((v) =>
+        v.includes("directPostAlertWebhookOutsideAlertExit")
+        && v.includes("packages/workstation/src/kit/alertExit.ts")
+        && v.includes("packages/cloud/src/kit/alertExit.ts"),
+      ),
+      `Expected spoofed workstation/kit/alertExit.ts to trip directPostAlertWebhookOutsideAlertExit with file path & replacement; got: ${JSON.stringify(res.violations)}`,
     );
     assert.ok(
       res.violations.some((v) => v.includes('maxFileLines["packages/admin/src/sidecar.js"]')),
@@ -461,9 +474,7 @@ test("Ratchet guard (sidecar evasion): exact-path allowlists reject spoofed stat
 });
 
 test("Architecture guard: zero static or dynamic import() dependency cycles across all 6 packages", async () => {
-  const { lexJsTs } = (await import(pathToFileURL(path.join(ROOT, "scripts/audit/js-lexer.mjs")).href)) as {
-    lexJsTs: (src: string) => { codeNoComments: string };
-  };
+  const { lexJsTs } = await loadJsLexer();
   const scanDirs = [
     path.join(ROOT, "packages/shared/src"),
     path.join(ROOT, "packages/cloud/src"),
@@ -907,14 +918,14 @@ test("Formal drift guard: check-dispatch-reship fails closed on covered/sidecar 
   }
 });
 
-test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", () => {
+test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CAS in production, insert only in kit/ledger.ts)", async () => {
+  const { lexJsTs } = await loadJsLexer();
   const MUTATE_RE = /\b(?:put|update|remove|delete|atomicUpdate|casPatchDoc|mustCasPatchDoc|transitionDoc|mustTransitionDoc)\s*(?:<[^>]*>)?\s*\(\s*(?:[^,\n)]+,\s*)?(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
   const INSERT_RE = /\binsert\s*(?:<[^>]*>)?\s*\(\s*(?:COLLECTIONS\.LEDGER_ENTRIES|["']ledgerEntries["'])/;
-  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const scan = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
-      const clean = stripComments(content);
+      const clean = lexJsTs(content).codeNoComments;
       if (MUTATE_RE.test(clean)) out.push(`${rel}: forbidden mutation/delete on COLLECTIONS.LEDGER_ENTRIES (ledger is strictly append-only)`);
       if (rel !== "packages/cloud/src/kit/ledger.ts" && INSERT_RE.test(clean)) {
         out.push(`${rel}: direct insert into COLLECTIONS.LEDGER_ENTRIES outside packages/cloud/src/kit/ledger.ts`);
@@ -936,15 +947,15 @@ test("Architecture guard: LEDGER_ENTRIES is append-only (no update/put/remove/CA
   assert.equal(scan([{ rel: "packages/cloud/src/services/fake.ts", content: "await tx.insert(COLLECTIONS.LEDGER_ENTRIES, e);" }]).length, 1);
 });
 
-test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", () => {
-  const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access CloudBase DB directly, mp-buyer never calls reviewer.*, and mp-buyer supports shared wx.cloud.Cloud init", async () => {
+  const { lexJsTs } = await loadJsLexer();
   const DIRECT_DB_RE = /\b(?:wx\s*\.\s*cloud|cloud|tcb|cloudbase)\s*\.\s*database\s*\(/i;
   const REVIEWER_ACTION_RE = /["']reviewer\.[A-Za-z0-9_]+["']/;
 
   const scanClients = (entries: ReadonlyArray<{ rel: string; content: string }>): string[] => {
     const out: string[] = [];
     for (const { rel, content } of entries) {
-      const clean = stripComments(content);
+      const clean = lexJsTs(content).codeNoComments;
       if (DIRECT_DB_RE.test(clean)) {
         out.push(`${rel}: forbidden direct CloudBase database() access from client (all DB I/O must go through wxtz-api cloud function)`);
       }
@@ -973,7 +984,7 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
   assert.deepEqual(liveViolations, [], liveViolations.join("\n"));
 
   // Shared CloudBase host invariant: mp-buyer must initialize shared env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })
-  const buyerCloudSrc = stripComments(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8"));
+  const buyerCloudSrc = lexJsTs(fs.readFileSync(path.join(ROOT, "packages/mp-buyer/utils/cloud.ts"), "utf8")).codeNoComments;
   const SHARED_CLOUD_INIT_RE = /new\s+wx\s*\.\s*cloud\s*\.\s*Cloud\s*\(\s*\{\s*resourceAppid\b[\s\S]*?\bresourceEnv\b/;
   assert.equal(SHARED_CLOUD_INIT_RE.test("wx.cloud.init({ env: resourceEnv });"), false);
   assert.match(
@@ -981,4 +992,79 @@ test("Architecture guard: clients (mp-weaver, mp-buyer, admin) never access Clou
     SHARED_CLOUD_INIT_RE,
     "packages/mp-buyer/utils/cloud.ts must initialize shared CloudBase env via new wx.cloud.Cloud({ resourceAppid, resourceEnv })",
   );
+});
+
+test("Architecture guard: shared CLOUD_INDEX_SPEC validates all 30 collections (incl. BAG_STICKERS.idx_batchId) and rejects duplicate key-tuples (IndexOptionsConflict)", () => {
+  assert.strictEqual(ENSURE_INDEX_SPEC, CLOUD_INDEX_SPEC, "scripts/ensure-indexes.mjs must re-export @wxtz/shared CLOUD_INDEX_SPEC");
+
+  const summary = validateIndexSpec();
+  assert.equal(summary.ok, true);
+  assert.equal(summary.collectionCount, 30);
+  assert.ok(summary.totalIndexes >= 99, `Expected >=99 indexes across 30 collections, got ${summary.totalIndexes}`);
+
+  const bagBatchIdx = CLOUD_INDEX_SPEC[COLLECTIONS.BAG_STICKERS].find((idx) => idx.name === "idx_batchId");
+  assert.ok(bagBatchIdx, "BAG_STICKERS must declare idx_batchId to cover batchId queries");
+  assert.deepEqual(bagBatchIdx.keys, [{ field: "batchId", direction: 1 }]);
+  assert.equal(bagBatchIdx.sparse, true);
+
+  // Compile-time literal preservation check for IndexedFieldFor<C>
+  const indexedBagField: IndexedFieldFor<typeof COLLECTIONS.BAG_STICKERS> = "batchId";
+  assert.equal(indexedBagField, "batchId");
+
+  // Duplicate key-tuple fixture must throw IndexOptionsConflict naming collection + both index names
+  const dupFixture = {
+    ...CLOUD_INDEX_SPEC,
+    [COLLECTIONS.BAG_STICKERS]: [
+      ...CLOUD_INDEX_SPEC[COLLECTIONS.BAG_STICKERS],
+      { name: "idx_batchId_conflict", keys: [{ field: "batchId", direction: 1 }] as const },
+    ],
+  };
+  assert.throws(
+    () => validateIndexSpec(dupFixture),
+    /Duplicate index key tuple \(batchId:1\) in bagStickers: idx_batchId vs idx_batchId_conflict \(IndexOptionsConflict\)/,
+  );
+});
+
+test("Architecture guard: packages/admin/src/douyinCsvParse.js never hand-rolls /_\\d+$/ synthetic-child suffix checks", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const INLINE_SUFFIX_RE = /\/_\\d\+\$\//;
+  const REGEXP_CTOR_SUFFIX_RE = /\bnew\s+RegExp\s*\([^)]*_\\\\d\+\$/ ;
+  const LOCAL_SUFFIX_DEF_RE = /\b(?:function\s+(?:strip|has)SyntheticChildSuffix|const\s+(?:strip|has)SyntheticChildSuffix\s*=)/;
+  const USES_SUFFIX_HELPER_RE = /\b(?:strip|has)SyntheticChildSuffix\s*\(/;
+  const SHARED_SUFFIX_IMPORT_RE = /import\s*\{[^}]*\b(?:strip|has)SyntheticChildSuffix\b[^}]*\}\s*from\s*["'](?:\.\/sharedDoudianRules\.js|@wxtz\/shared)["']/;
+
+  const scanAdminCsv = (rel: string, rawSrc: string): string[] => {
+    const out: string[] = [];
+    const { codeNoComments } = lexJsTs(rawSrc);
+    if (INLINE_SUFFIX_RE.test(codeNoComments) || REGEXP_CTOR_SUFFIX_RE.test(codeNoComments)) {
+      out.push(`${rel}: inline /_\\d+$/ synthetic-child suffix regex — import from ./sharedDoudianRules.js or @wxtz/shared instead`);
+    }
+    if (LOCAL_SUFFIX_DEF_RE.test(codeNoComments)) {
+      out.push(`${rel}: local synthetic-child suffix helper definition — import from ./sharedDoudianRules.js or @wxtz/shared instead`);
+    }
+    if (USES_SUFFIX_HELPER_RE.test(codeNoComments) && !SHARED_SUFFIX_IMPORT_RE.test(codeNoComments)) {
+      out.push(`${rel}: uses synthetic-child suffix helper without importing from ./sharedDoudianRules.js or @wxtz/shared`);
+    }
+    return out;
+  };
+
+  // RED proofs
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const id = raw.replace(/_\\d+$/, "");`).length === 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const isSyn = /_\\d+$/.test(raw);`).length === 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const stripSyntheticChildSuffix = (s) => s; stripSyntheticChildSuffix(raw);`).length >= 1);
+  assert.ok(scanAdminCsv("packages/admin/src/douyinCsvParse.js", `const cleanId = stripSyntheticChildSuffix(raw);`).length === 1);
+
+  // GREEN proof when imported from ./sharedDoudianRules.js
+  assert.deepEqual(
+    scanAdminCsv(
+      "packages/admin/src/douyinCsvParse.js",
+      `import { stripSyntheticChildSuffix } from "./sharedDoudianRules.js";\nconst cleanId = stripSyntheticChildSuffix(raw);`,
+    ),
+    [],
+  );
+
+  // Live check on packages/admin/src/douyinCsvParse.js
+  const rel = "packages/admin/src/douyinCsvParse.js";
+  const liveSrc = fs.readFileSync(path.join(ROOT, rel), "utf8");
+  assert.deepEqual(scanAdminCsv(rel, liveSrc), []);
 });

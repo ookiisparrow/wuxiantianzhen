@@ -19,15 +19,15 @@ const EXEMPT_FILES = new Set([
 ]);
 
 // Ratchet allowlist for pre-existing CST HH:MM literals outside businessClock.ts, config.ts defaults, and shipDefaults.ts.
-// Exact baseline total: 22 (kuaidi100.ts: 4, system.ts: 3, autopilotEngine.ts: 13, server.ts: 2).
+// Exact baseline total: 19 (kuaidi100.ts: 4, system.ts: 3, autopilotEngine.ts: 10, server.ts: 2).
 // Decrements are welcome as call sites migrate; any increase or new unlisted file fails this guard.
 const RATCHET_ALLOWLIST: Readonly<Record<string, number>> = {
   "packages/cloud/src/ports/kuaidi100.ts": 4,
   "packages/cloud/src/runtime/routes/system.ts": 3,
-  "packages/workstation/src/autopilotEngine.ts": 13,
+  "packages/workstation/src/autopilotEngine.ts": 10,
   "packages/workstation/src/server.ts": 2,
 };
-const MAX_TOTAL_RATCHET_COUNT = 22;
+const MAX_TOTAL_RATCHET_COUNT = 19;
 
 function walkNonTestTsFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];

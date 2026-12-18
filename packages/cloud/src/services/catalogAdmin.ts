@@ -75,7 +75,7 @@ function sanitizePatternSteps(steps: unknown, fieldPrefix: string): PatternStep[
   });
 }
 function sanitizeYarnBom(rawBom: unknown, allowEmpty: boolean): YarnBomEntry[] {
-  if (rawBom == null) { if (allowEmpty) return []; throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空"); }
+  if (rawBom === null || rawBom === undefined) { if (allowEmpty) return []; throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空"); }
   const list = requireArray(rawBom, "yarnBom");
   if (!allowEmpty && list.length === 0) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "款级线材克重 BOM 不能为空");
   return list.map((raw, idx) => {
@@ -139,7 +139,7 @@ export async function upsertPattern(
     const activeStyles = await db.findWhere<StyleDoc>(COLLECTIONS.STYLES, { status: "active" }, (s) => s.patternId === id, { limit: 1 });
     if (activeStyles.length > 0) throw new AppError(ERROR_CODES.INVALID_STATE_TRANSITION, `图解 ${id} 正被在售款式 (${activeStyles[0]!._id}) 引用，禁止降级为草稿`);
   }
-  let resolvedParts: PatternDoc["parts"] = pat.parts != null ? requireArray(pat.parts, "parts").map((raw, idx) => {
+  let resolvedParts: PatternDoc["parts"] = pat.parts !== null && pat.parts !== undefined ? requireArray(pat.parts, "parts").map((raw, idx) => {
     const obj = requirePlainObject(raw, `parts[${idx}]`), moduleId = optionalString(obj.moduleId, `parts[${idx}].moduleId`);
     return { partName: requireString(obj.partName, `parts[${idx}].partName`), ...(moduleId ? { moduleId } : {}), steps: sanitizePatternSteps(obj.steps, `parts[${idx}].steps`) };
   }) : [];

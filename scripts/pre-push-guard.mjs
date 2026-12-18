@@ -6,8 +6,6 @@
  * produced by `npm run verify`.
  */
 import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { ROOT, evaluateVerifyReceipt, isMainModule, resolveCommitSha } from "./verify-receipt.mjs";
 
 const ZERO_SHA = "0000000000000000000000000000000000000000";

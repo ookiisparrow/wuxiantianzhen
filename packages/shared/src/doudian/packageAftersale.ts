@@ -1,5 +1,5 @@
 import type { OrderPackageDoc, PackageAftersaleState } from "../schemas.ts";
-import type { OrderPackageStatus, ShipmentStatus } from "../status.ts";
+import type { ShipmentStatus } from "../status.ts";
 
 export type PackageOrderAftersaleStage = "pending_review" | "confirmed";
 

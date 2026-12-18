@@ -7,7 +7,6 @@ import {
 } from "@wxtz/shared";
 import { emitAdminSystemAlert, ensureIdempotentAlertTicket } from "../kit/alerts.ts";
 import { evaluateStyleSellabilityBatch, type ProductSellabilityResult } from "../kit/capacity.ts";
-import { runBounded } from "../kit/concurrency.ts";
 import { readConfigValue } from "../kit/config.ts";
 import { findFirst, findWhereChunked, getManyByIds, isRetryableTxConflictError, type DbAdapter } from "../kit/db.ts";
 import { DEFAULT_DISPATCH_MIN_CREDIT_SCORE } from "../kit/eligibility.ts";
@@ -33,7 +32,7 @@ import { cancelScheduledMpPickupForRefund, listBuyerOrders, partitionPackageForP
 export { listBuyerOrders, type BuyerOrderHistoryItem };
 import { sweepExpiredUnpaidOrdersCore, type SweepExpiredUnpaidOrdersOptions } from "./buyerMall/sweeps.ts";
 
-const BATCH_CONCURRENCY = 16, DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000, UNPAID_ORDER_CLOSE_GRACE_MS = 10 * MINUTE_MS;
+const DEFAULT_DOUYIN_RETURN_ADVANCE_BP = 5000;
 const IN_MAKING_STATUSES: readonly OrderPackageDoc["status"][] = ["making", "photo_review", "awaiting_seal", "ready_to_ship"];
 const REFUND_TRIGGER_RULES: Record<Exclude<RefundDoc["trigger"], "buyer_pre_dispatch" | "pilot_deposit">, { allowedFrom: readonly OrderPackageDoc["status"][]; toStatus: OrderPackageDoc["status"] }> = {
   quality_defect: { allowedFrom: ["signed"], toStatus: "quality_refunded" },

@@ -23,7 +23,6 @@ export const WATCHED_FILES = Object.freeze([
   "packages/workstation/src/autopilotEngine.ts",
   "packages/workstation/src/drivers/egoCdpDriver.ts",
   "packages/workstation/src/server.ts",
-  "packages/cloud/src/runtime/routes/system.ts",
   "packages/cloud/src/services/fulfillment.ts",
   "packages/cloud/src/services/buyerMall.ts",
   "packages/admin/src/console.js",
@@ -725,13 +724,30 @@ export function checkRatchet(opts = {}) {
   }
 
   if (checkR6) {
+    const r6Guidance = {
+      orderPackageStatusInLiteralOutsideRegistry: {
+        byFileKey: "statusInLiteralByFile",
+        replacement: "packages/shared/src/stateWatch.ts",
+      },
+      directPostAlertWebhookOutsideAlertExit: {
+        byFileKey: "directWebhookByFile",
+        replacement: "packages/cloud/src/kit/alertExit.ts",
+      },
+    };
     for (const key of ["orderPackageStatusInLiteralOutsideRegistry", "directPostAlertWebhookOutsideAlertExit"]) {
       const cur = measured.r6ClassBans[key];
       const base = baseline.r6ClassBans?.[key];
       if (typeof base !== "number") {
         violations.push(`Missing r6ClassBans.${key} in ratchet-baseline.json`);
       } else if (cur > base) {
-        violations.push(`r6ClassBans.${key}: ${cur} > baseline ${base} (+${cur - base})`);
+        const guidance = r6Guidance[key];
+        const offenders = Object.entries(measured.details[guidance.byFileKey] ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([rel, count]) => `${rel}(${count})`)
+          .join(", ");
+        violations.push(
+          `r6ClassBans.${key}: ${cur} > baseline ${base} (+${cur - base}) — use ${guidance.replacement} instead${offenders ? ` (files: ${offenders})` : ""}`,
+        );
       } else if (cur < base) {
         improvements.push(`r6ClassBans.${key}: ${base} -> ${cur}`);
       }

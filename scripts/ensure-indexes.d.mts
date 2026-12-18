@@ -1,4 +1,10 @@
-export function validateIndexSpec(): {
+import type { CLOUD_INDEX_SPEC as SharedCloudIndexSpec, CloudIndexDef } from "@wxtz/shared";
+
+export declare const CLOUD_INDEX_SPEC: typeof SharedCloudIndexSpec;
+
+export function validateIndexSpec(
+  specMap?: Readonly<Record<string, readonly CloudIndexDef[]>>,
+): {
   ok: boolean;
   collectionCount: number;
   totalIndexes: number;
@@ -17,4 +23,5 @@ export function applyIndexesToCloudBase(opts: {
   existingTables: number;
   createdIndexes: number;
   existingIndexes: number;
+  degradedSparseUniqueIndexes: string[];
 };

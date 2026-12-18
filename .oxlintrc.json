@@ -1,6 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["typescript", "import"],
+  "jsPlugins": ["./scripts/lint/wxtz-oxlint-plugin.mjs"],
   "categories": {
     "correctness": "off",
     "suspicious": "off",
@@ -15,6 +16,17 @@
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error",
     "typescript/no-for-in-array": "error",
+    "typescript/ban-ts-comment": "error",
+    "eqeqeq": "error",
+    "no-unused-vars": [
+      "error",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
+    "no-constant-condition": "error",
     "no-dupe-keys": "error",
     "no-const-assign": "error",
     "no-self-compare": "error",
@@ -22,10 +34,42 @@
     "no-unreachable": "error",
     "no-unsafe-negation": "error",
     "no-duplicate-case": "error",
-    "import/no-cycle": "error"
+    "import/no-cycle": "error",
+    "wxtz/package-boundary": "error",
+    "wxtz/pure-kernel": "error",
+    "wxtz/no-discarded-cas": "error",
+    "wxtz/no-unapproved-suppression": "error",
+    "wxtz/no-raw-innerhtml": "off"
   },
+  "overrides": [
+    {
+      "files": ["**/__tests__/**"],
+      "rules": {
+        "no-unused-vars": "off",
+        "typescript/ban-ts-comment": "off",
+        "typescript/no-floating-promises": "off",
+        "wxtz/no-unapproved-suppression": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/workstation/src/__tests__/alert_and_heartbeat.test.ts",
+        "packages/workstation/src/__tests__/auto_ship_swarm_r3_engine.test.ts"
+      ],
+      "rules": {
+        "typescript/no-misused-promises": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/workstation/src/__tests__/architecture-guards.test.ts"
+      ],
+      "rules": {
+        "typescript/await-thenable": "off"
+      }
+    }
+  ],
   "ignorePatterns": [
-    "**/__tests__/**",
     "packages/workstation/src/ego/sharedRulesSnippet.ts",
     "packages/admin/src/sharedDoudianRules.js"
   ]

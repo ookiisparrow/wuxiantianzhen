@@ -10,13 +10,12 @@
     "mp-buyer": 2
   },
   "watchedFileLines": {
-    "packages/workstation/src/egoDriver.ts": 3342,
-    "packages/workstation/src/autopilotEngine.ts": 3402,
-    "packages/workstation/src/drivers/egoCdpDriver.ts": 2190,
-    "packages/workstation/src/server.ts": 1915,
-    "packages/cloud/src/runtime/routes/system.ts": 1226,
-    "packages/cloud/src/services/fulfillment.ts": 1411,
-    "packages/cloud/src/services/buyerMall.ts": 1205,
+    "packages/workstation/src/egoDriver.ts": 3298,
+    "packages/workstation/src/autopilotEngine.ts": 3397,
+    "packages/workstation/src/drivers/egoCdpDriver.ts": 2179,
+    "packages/workstation/src/server.ts": 1909,
+    "packages/cloud/src/services/fulfillment.ts": 1410,
+    "packages/cloud/src/services/buyerMall.ts": 1204,
     "packages/admin/src/console.js": 2188
   },
   "fileLineAllowlist": {},

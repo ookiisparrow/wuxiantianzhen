@@ -13,7 +13,7 @@ import { findWhereChunked, getManyByIds, type DbAdapter } from "../kit/db.ts";
 import { matchesLegalEntityScope, revertPendingOffersAndAlertDirtyAddress } from "../kit/doudian.ts";
 import { ledgerKeyAccrue, ledgerKeyLossComp, ledgerKeyPayout, ledgerKeyYarnRefund, recruitFunnelId, weaverAccountId, yarnClaimId } from "../kit/ids.ts";
 import { debitYarnPoolAtomic, postLedgerEntry, postLedgerPair } from "../kit/ledger.ts";
-import { escapeCsvCell, pushToMapList, sumPackageCraftFen } from "../kit/orderLifecycle.ts";
+import { escapeCsvCell, pushToMapList } from "../kit/orderLifecycle.ts";
 import { requireString } from "../kit/parse.ts";
 import { mustTransitionDoc, transitionDoc } from "../kit/transition.ts";
 

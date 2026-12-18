@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createAdminApiClient } from "../api.ts";
 import { InMemoryDb, createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt } from "@wxtz/cloud";
 import { COLLECTIONS } from "@wxtz/shared";
 
@@ -11,7 +10,7 @@ const [csvMod, coreMod, viewsMod, consoleMod] = await Promise.all([
 const {
   classifyRefundStatus, mapDouyinOrderRows, mapDouyinParcelCenterRows, mapDouyinRefundRows, parseCsvText,
 } = csvMod;
-const { STATE, resetSensitiveAdminState } = coreMod;
+const { STATE, callAdmin, resetSensitiveAdminState } = coreMod;
 const {
   isPackageEligibleForManualHold, renderAll, renderCoolingModalBody, renderWorkstationExceptionActions,
 } = viewsMod;
@@ -201,29 +200,28 @@ test("R3 M1-05: commitCsvStep12 commits ALL refund chunks BEFORE order chunks an
   }
 });
 
-test("R3 M7-01 & M8-05: Admin API client setAlertWebhook & holdPackage integrate end-to-end with router", async () => {
+test("R3 M7-01 & M8-05: Admin callAdmin setAlertWebhook & holdPackage integrate end-to-end with router", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = 1_765_000_000_000;
   const origEnvWh = process.env.WXTZ_ALERT_WEBHOOK_URL;
+  const origFetch = globalThis.fetch;
   delete process.env.WXTZ_ALERT_WEBHOOK_URL;
   try {
     const tok = signAdminJwt({ sub: "usr_admin_r3", role: "admin", exp: now + 600_000 }, SECRET);
-    const client = createAdminApiClient({
-      endpointUrl: "https://wxtz.example/wxtz-api",
-      getToken: () => tok,
-      fetchImpl: (async (_u: any, init?: RequestInit) => {
-        const b = JSON.parse(String(init?.body ?? "{}"));
-        const res = await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, adminToken: b.adminToken, nowUtcMs: now }, b.action, b.payload ?? {});
-        return jsonResp(res);
-      }) as typeof fetch,
-    });
+    STATE.endpointUrl = "https://wxtz.example/wxtz-api";
+    STATE.adminToken = tok;
+    globalThis.fetch = (async (_u: any, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body ?? "{}"));
+      const res = await dispatchCloudAction({ db, ports, adminJwtSecret: SECRET, adminToken: b.adminToken, nowUtcMs: now }, b.action, b.payload ?? {});
+      return jsonResp(res);
+    }) as typeof fetch;
 
-    const saved = await client.setAlertWebhook({ url: "https://open.feishu.cn/open-apis/bot/v2/hook/secret-r3-tok", enabled: true });
+    const saved = await callAdmin("admin.setAlertWebhook", { url: "https://open.feishu.cn/open-apis/bot/v2/hook/secret-r3-tok", enabled: true });
     assert.equal(saved.source, "db");
     assert.equal(saved.hasUrl, true);
     assert.equal(saved.enabled, true);
-    const toggled = await client.setAlertWebhook({ enabled: false });
+    const toggled = await callAdmin("admin.setAlertWebhook", { enabled: false });
     assert.equal(toggled.enabled, false);
-    const cleared = await client.setAlertWebhook({ clear: true });
+    const cleared = await callAdmin("admin.setAlertWebhook", { url: "" });
     assert.equal(cleared.source, "none");
     assert.equal(cleared.hasUrl, false);
 
@@ -240,10 +238,14 @@ test("R3 M7-01 & M8-05: Admin API client setAlertWebhook & holdPackage integrate
       trackingNo: "YD8899001", pickupRetryCount: 0, version: 1, createdAt: now, updatedAt: now,
     });
 
-    const held = await client.holdPackage({ packageId: "pkg_r3_hold_1", reason: "买家协商改期" });
+    const held = await callAdmin("admin.holdPackage", { packageId: "pkg_r3_hold_1", reason: "买家协商改期" });
     assert.equal(held.package.status, "manual_hold");
-    await assert.rejects(() => client.holdPackage({ packageId: "pkg_r3_hold_sched", reason: "已约快递" }), /INVALID_STATE_TRANSITION/);
+    await assert.rejects(() => callAdmin("admin.holdPackage", { packageId: "pkg_r3_hold_sched", reason: "已约快递" }), /INVALID_STATE_TRANSITION/);
   } finally {
+    globalThis.fetch = origFetch;
+    STATE.endpointUrl = "";
+    STATE.adminToken = "";
+    resetSensitiveAdminState();
     if (origEnvWh === undefined) delete process.env.WXTZ_ALERT_WEBHOOK_URL; else process.env.WXTZ_ALERT_WEBHOOK_URL = origEnvWh;
   }
 });

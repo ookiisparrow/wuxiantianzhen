@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS_VALUES, computeTodayDispatchWindowStartUtcMs, extractC
 import { paymentId } from "../../kit/ids.ts";
 import { reconcileAllWeaverAccounts } from "../../kit/ledger.ts";
 import { optionalBoundedInt, requirePlainObject, requireString } from "../../kit/parse.ts";
-import { DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS, recordDeadLetter, resolveDeadLetter } from "../../kit/resilience.ts";
+import { DISPATCH_TICK_STALE_MS, DLQ_SCENE, WORKSTATION_HEARTBEAT_STALE_MS, WORKSTATION_PROD_STANDBY_MAX_MS, recordDeadLetter } from "../../kit/resilience.ts";
 import { sweepStaleStates } from "../../kit/stateWatch.ts";
 import { releaseExpiredReservations } from "../../kit/stockLock.ts";
 import { transitionDoc } from "../../kit/transition.ts";

@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { AppError, ERROR_CODES, asNonNegativeFen, asPositiveFen, type Fen } from "@wxtz/shared";
+import { AppError, ERROR_CODES, asNonNegativeFen, asPositiveFen } from "@wxtz/shared";
 import type { PaymentPort, PaymentRefundStatus } from "./index.ts";
 import { assertRequiredEnvs, fetchJsonChecked, isPlainRecord, normalizePemEnv, parseHttpUrl, parseTimeoutEnv, pickNonEmptyString, resolveFetchImpl, truncateUtf8Bytes } from "./http.ts";
 

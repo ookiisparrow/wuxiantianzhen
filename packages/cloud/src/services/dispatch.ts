@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import {
-  COLLECTIONS, CST_OFFSET_MS, DAY_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
+  COLLECTIONS, CST_OFFSET_MS, HOUR_MS, MINUTE_MS, AppError, ERROR_CODES, addAwakeHoursCst, buildHorizonDateSet, computeWeaverFreeMin, formatCstYmd,
   isDoudianDispatchEligibleWeaver, isUrgentBreakRegionProtect, normalizeDoudianShopId, normalizeProvinceBase, toCstDate, tryInferRegionFromProvince, type DispatchOfferDoc, type NotificationDoc, type OrderPackageDoc,
   type PatternDoc, type ShipmentDoc, type StyleDoc, type StyleEnrollmentDoc, type SystemConfigDoc, type UserDoc, type WeaverStockDoc
 } from "@wxtz/shared";
@@ -702,11 +702,11 @@ export async function sweepOffersAndStalledPackages(
   if (expiredOffers.length > 0) {
     const pkgMap = await getManyByIds<OrderPackageDoc>(db, COLLECTIONS.ORDER_PACKAGES, expiredOffers.map((o) => o.packageId));
     for (const off of expiredOffers) {
-      if (isStaleOffer(pkgMap.get(off.packageId), off)) { await transitionDoc(db, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); continue; }
+      if (isStaleOffer(pkgMap.get(off.packageId), off)) { const { moved: _staleOfferCancelled } = await transitionDoc(db, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); continue; }
       try {
         const timedOut = await db.transaction(async (tx) => {
           const curPkg = await tx.get<OrderPackageDoc>(COLLECTIONS.ORDER_PACKAGES, off.packageId);
-          if (isStaleOffer(curPkg, off)) { await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); return false; }
+          if (isStaleOffer(curPkg, off)) { const { moved: _staleOfferCancelled } = await transitionDoc(tx, COLLECTIONS.DISPATCH_OFFERS, off, "cancelled", { respondedAt: nowUtcMs }, nowUtcMs); return false; }
           const frozen = hasActiveAftersaleFreeze(curPkg!);
           const weaverDoc = await tx.get<UserDoc>(COLLECTIONS.USERS, off.weaverId);
           const addrBlockedDouyin = Boolean(

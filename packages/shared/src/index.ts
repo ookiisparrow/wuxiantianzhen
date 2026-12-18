@@ -1,4 +1,5 @@
 export * from "./collections.ts";
+export * from "./indexes.ts";
 export * from "./envStage.ts";
 export * from "./errors.ts";
 export * from "./outcome.ts";

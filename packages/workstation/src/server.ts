@@ -627,7 +627,7 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
   let initialProdProfile: PersistedProdCloudProfile | undefined = persisted.prodProfile
     ? { ...persisted.prodProfile }
     : undefined;
-  let hydratedProdProfile = false;
+  let _hydratedProdProfile = false;
   if (!initialProdProfile) {
     if (inferEnvStageFromUrl(cloudEndpointUrl) === "prod") {
       initialProdProfile = buildProdProfile({
@@ -636,14 +636,14 @@ export function createWorkstationServer(opts: WorkstationServerOptions = {}) {
         deviceId,
         deviceRefreshToken,
       });
-      hydratedProdProfile = true;
+      _hydratedProdProfile = true;
     } else if (deviceId && deviceRefreshToken) {
       initialProdProfile = buildProdProfile({
         cloudEndpointUrl: DEFAULT_PROD_CLOUD_ENDPOINT_URL,
         deviceId,
         deviceRefreshToken,
       });
-      hydratedProdProfile = true;
+      _hydratedProdProfile = true;
     }
   }
 

@@ -6,12 +6,13 @@ import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createAdminApiClient } from "../api.ts";
 import {
   DEFAULT_SKEIN_REDEEM_UNIT_FEN, InMemoryDb, REGISTERED_CLOUD_ACTIONS, accrueSettledPackage, bagStickerId,
   createMockExternalPorts, dispatchCloudAction, shipmentId, signAdminJwt, weaverStockId,
 } from "@wxtz/cloud";
 import { COLLECTIONS, ZERO_FEN, asFen } from "@wxtz/shared";
+
+const { STATE, callAdmin, resetSensitiveAdminState } = await import(new URL("../f3b3Core.js", import.meta.url).href);
 
 const ROOT = process.cwd(), SECRET = "wxtz-admin-client-integration-secret-2026", noop = () => {};
 const MP_W = "../../../mp-weaver/pages", MP_B = "../../../mp-buyer/pages";
@@ -109,39 +110,56 @@ function createMockMpRuntime(opts: MockMpOptions = {}) {
   return rt;
 }
 
-test("Admin API client integrates end-to-end with router JWT, Bearer auth, dual-CSV guard, config/tickets, reviewer CRUD, and non-JSON 502 errors", async () => {
+test("Admin callAdmin integrates end-to-end with router JWT, Bearer auth, dual-CSV guard, config/tickets, reviewer CRUD, and non-JSON 502 errors", async () => {
   const db = new InMemoryDb(), ports = createMockExternalPorts(), now = 1_764_000_000_000;
-  let tok: string | undefined, lastAuth = "";
-  const client = createAdminApiClient({
-    endpointUrl: "https://wxtz-cloudbase.example.com/wxtz-api", getToken: () => tok,
-    fetchImpl: createRouterFetch(db, ports, SECRET, () => now, (i) => { lastAuth = String((i?.headers as Record<string, string> | undefined)?.Authorization ?? ""); }),
-  });
-  await assert.rejects(() => client.getOverview(), /FORBIDDEN/);
-  tok = signAdminJwt({ sub: "usr_admin_01", role: "admin", exp: now + 600_000 }, SECRET);
-  assert.deepEqual([(await client.getOverview()).readyToShipCount, lastAuth, (await client.previewDouyinCsv({ orderRows: [] })).valid], [0, `Bearer ${tok}`, false]);
-  await assert.rejects(() => client.commitDouyinCsv({ orderRows: [] }), /VALIDATION_ERROR/);
-  const okPrev = await client.previewDouyinCsv({ orderRows: [], confirmZeroRefundsToday: true });
-  await client.setConfig({ key: "finance", value: { monthlyRevenueTaxAlertFen: 8_000_000 } });
-  assert.deepEqual([okPrev.valid, okPrev.newOrderCount, (await client.getConfig("finance")).value.monthlyRevenueTaxAlertFen, await client.listTickets({ status: "open" })], [true, 0, 8_000_000, []]);
-  await db.insert(COLLECTIONS.USERS, {
-    _id: "usr_w_api_set", roles: ["weaver"], funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26188", realName: "林巧手",
-    regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
-  });
-  const snap0 = await client.getSettingsSnapshot(), upd = await client.updateSettings({ doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
-  assert.deepEqual([snap0.doudian.driver, snap0.bagStickers.lowStockQueue.length, upd.snapshot.doudian.driver, upd.snapshot.dispatch.reviewSlaHours], ["ego_cdp", 1, "doudian_openapi", 3]);
-  const dev = await client.issueDeviceSession({ deviceLabel: "客服伴侣", deviceType: "chrome_ext" }), devList = await client.listDeviceSessions();
-  await client.revokeDeviceSession(dev.deviceId);
-  assert.deepEqual([dev.deviceType, devList.length, devList[0].active, "tokenHash" in devList[0], (await client.listDeviceSessions())[0].active], ["chrome_ext", 1, true, false, false]);
-  const genBag = await client.generateBagStickers({ weaverId: "usr_w_api_set", qty: 5 }), repBag = await client.recordBagStickerReplenish({ weaverId: "usr_w_api_set", mode: "solo", qty: 30 });
-  assert.deepEqual([genBag.createdCount, repBag.status, repBag.remainingCountAfter], [5, "sent", 35]);
-  assert.match(genBag.csvContent, /^code,weaverNo,weaverId,batchId\nZJ26188-/);
-  const createdRev = await client.upsertReviewer({ username: "rev_admin_test", displayName: "测试审照员", password: "password123", status: "active" }), revList = await client.listReviewers();
-  assert.deepEqual([createdRev.username, "passwordHash" in createdRev, revList.length, revList[0].username], ["rev_admin_test", false, 1, "rev_admin_test"]);
-  const htmlErr = createAdminApiClient({
-    endpointUrl: "https://wxtz.example.com/wxtz-api", getToken: () => tok,
-    fetchImpl: (async () => ({ ok: false, status: 502, text: async () => "<html><body>502 Bad Gateway</body></html>" }) as Response) as typeof fetch,
-  });
-  await assert.rejects(() => htmlErr.getOverview(), /\[HTTP_502\].*非 JSON/);
+  const origFetch = globalThis.fetch;
+  let lastAuth = "";
+  try {
+    STATE.endpointUrl = "https://wxtz-cloudbase.example.com/wxtz-api";
+    STATE.adminToken = "";
+    globalThis.fetch = createRouterFetch(db, ports, SECRET, () => now, (i) => {
+      lastAuth = String((i?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+    });
+    await assert.rejects(() => callAdmin("admin.overview"), /FORBIDDEN/);
+    const tok = signAdminJwt({ sub: "usr_admin_01", role: "admin", exp: now + 600_000 }, SECRET);
+    STATE.adminToken = tok;
+    assert.deepEqual(
+      [(await callAdmin("admin.overview")).readyToShipCount, lastAuth, (await callAdmin("admin.previewDouyinCsv", { orderRows: [] })).valid],
+      [0, `Bearer ${tok}`, false],
+    );
+    await assert.rejects(() => callAdmin("admin.commitDouyinCsv", { orderRows: [] }), /VALIDATION_ERROR/);
+    const okPrev = await callAdmin("admin.previewDouyinCsv", { orderRows: [], confirmZeroRefundsToday: true });
+    await callAdmin("admin.setConfig", { key: "finance", value: { monthlyRevenueTaxAlertFen: 8_000_000 } });
+    assert.deepEqual(
+      [okPrev.valid, okPrev.newOrderCount, (await callAdmin("admin.getConfig", { key: "finance" })).value.monthlyRevenueTaxAlertFen, await callAdmin("admin.listTickets", { status: "open" })],
+      [true, 0, 8_000_000, []],
+    );
+    await db.insert(COLLECTIONS.USERS, {
+      _id: "usr_w_api_set", roles: ["weaver"], funnelStage: "approved", acceptingOrders: true, weaverNo: "ZJ26188", realName: "林巧手",
+      regionCode: "jzh", creditScore: 100, dailyCapacityMin: 240, speedFactor: 1, consecutiveTimeouts: 0, verifyLevel: "none", pool: "mp", createdAt: now, updatedAt: now,
+    });
+    const snap0 = await callAdmin("admin.getSettingsSnapshot");
+    const upd = await callAdmin("admin.updateSettings", { doudian: { driver: "doudian_openapi", presaleCoolMin: 0 }, dispatch: { reviewSlaHours: 3 } });
+    assert.deepEqual([snap0.doudian.driver, snap0.bagStickers.lowStockQueue.length, upd.snapshot.doudian.driver, upd.snapshot.dispatch.reviewSlaHours], ["ego_cdp", 1, "doudian_openapi", 3]);
+    const dev = await callAdmin("admin.issueDeviceSession", { deviceLabel: "客服伴侣", deviceType: "chrome_ext" });
+    const devList = await callAdmin("admin.listDeviceSessions");
+    await callAdmin("admin.revokeDeviceSession", { deviceId: dev.deviceId });
+    assert.deepEqual([dev.deviceType, devList.length, devList[0].active, "tokenHash" in devList[0], (await callAdmin("admin.listDeviceSessions"))[0].active], ["chrome_ext", 1, true, false, false]);
+    const genBag = await callAdmin("admin.generateBagStickers", { weaverId: "usr_w_api_set", qty: 5 });
+    const repBag = await callAdmin("admin.recordBagStickerReplenish", { weaverId: "usr_w_api_set", mode: "solo", qty: 30 });
+    assert.deepEqual([genBag.createdCount, repBag.status, repBag.remainingCountAfter], [5, "sent", 35]);
+    assert.match(genBag.csvContent, /^code,weaverNo,weaverId,batchId\nZJ26188-/);
+    const createdRev = await callAdmin("admin.upsertReviewer", { username: "rev_admin_test", displayName: "测试审照员", password: "password123", status: "active" });
+    const revList = await callAdmin("admin.listReviewers");
+    assert.deepEqual([createdRev.username, "passwordHash" in createdRev, revList.length, revList[0].username], ["rev_admin_test", false, 1, "rev_admin_test"]);
+    globalThis.fetch = (async () => ({ ok: false, status: 502, text: async () => "<html><body>502 Bad Gateway</body></html>" }) as Response) as typeof fetch;
+    await assert.rejects(() => callAdmin("admin.overview"), /\[HTTP_502\].*非 JSON/);
+  } finally {
+    globalThis.fetch = origFetch;
+    STATE.endpointUrl = "";
+    STATE.adminToken = "";
+    resetSensitiveAdminState();
+  }
 });
 
 test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8s Reviewer lock, copy & emoji rules", async () => {
@@ -161,13 +179,57 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
   assertPages("packages/mp-weaver", wApp.pages); assertPages("packages/mp-buyer", bApp.pages);
   assert.ok(FORBIDDEN_WEAVER_COPY.length >= 50, `Expected >=50 unified FORBIDDEN_WEAVER_COPY entries, found ${FORBIDDEN_WEAVER_COPY.length}`);
   assert.equal(findWeaverCopyLeaks("<button>点这里听一遍</button>").some(({ term }) => term === "听一遍"), true, "findWeaverCopyLeaks must catch voice-button copy 「听一遍」");
-  const wFiles = [
-    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts", "utils/format.ts"].map((f) => p("packages/mp-weaver", f)),
-    ...wApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-weaver", `${pg}${e}`))),
-  ];
+  const MP_SOURCE_EXTS = new Set([".ts", ".js", ".wxml", ".wxss", ".json"]);
+  const MP_SKIP_DIRS = new Set(["node_modules", "dist", "typings", "__tests__", "__repro__"]);
+  const MP_SKIP_FILES = new Set(["project.config.json", "project.private.config.json", "package.json", "tsconfig.json", "sitemap.json"]);
+  const walkMpSourceFiles = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!MP_SKIP_DIRS.has(ent.name)) out.push(...walkMpSourceFiles(full));
+      } else if (ent.isFile() && MP_SOURCE_EXTS.has(path.extname(ent.name)) && !MP_SKIP_FILES.has(ent.name)) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const stripHoverMediaBlocks = (css: string): string => {
+    let out = "", i = 0;
+    while (i < css.length) {
+      const m = css.slice(i).match(/^@media[^{]*hover:\s*hover[^{]*\{/i);
+      if (m) {
+        let depth = 1;
+        i += m[0].length;
+        while (i < css.length && depth > 0) {
+          if (css[i] === "{") depth++;
+          else if (css[i] === "}") depth--;
+          i++;
+        }
+      } else {
+        out += css[i++];
+      }
+    }
+    return out;
+  };
+  const wFiles = walkMpSourceFiles(p("packages/mp-weaver"));
+  const bFiles = walkMpSourceFiles(p("packages/mp-buyer"));
+  assert.ok(wFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-weaver/utils/pageKit.ts"), "walkMpSourceFiles must cover packages/mp-weaver/utils/pageKit.ts");
+  assert.ok(bFiles.some((abs) => path.relative(ROOT, abs) === "packages/mp-buyer/utils/version.ts"), "walkMpSourceFiles must cover packages/mp-buyer/utils/version.ts");
   const FORBIDDEN_GET_LOCATION_RE = /\bwx\.getLocation\s*\(/;
+  const FORBIDDEN_EASE_IN_RE = /\bease-in\b(?!-out)/i;
+  const FORBIDDEN_SCALE_ZERO_RE = /scale\(\s*0(?:\.0+)?\s*\)/i;
+  const hasUnguardedHover = (css: string) => /:hover\b/.test(stripHoverMediaBlocks(css));
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test('wx.getLocation({ type: "wgs84" })'), true);
   assert.equal(FORBIDDEN_GET_LOCATION_RE.test("wx.getFuzzyLocation({})"), false);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in;"), true);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: all 0.2s ease-in-out;"), false);
+  assert.equal(FORBIDDEN_EASE_IN_RE.test("transition: opacity 0.2s ease-out;"), false);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0);"), true);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0.0);"), true);
+  assert.equal(FORBIDDEN_SCALE_ZERO_RE.test("transform: scale(0.96);"), false);
+  assert.equal(hasUnguardedHover(".btn:hover { opacity: 0.8; }"), true);
+  assert.equal(hasUnguardedHover("@media (hover: hover) { .btn:hover { opacity: 0.8; } }"), false);
   for (const abs of wFiles) {
     const raw = fs.readFileSync(abs, "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""), rel = path.relative(ROOT, abs);
     assert.equal(/[\u{1F300}-\u{1FAFF}]/u.test(raw), false, `${rel} emoji`);
@@ -179,16 +241,19 @@ test("mp-weaver & mp-buyer pages exist and enforce Lyric Pattern Companion, no-8
       const metricLeaks = findWeaverMetricUnitLeaks(raw);
       assert.deepEqual(metricLeaks, [], `${rel} leaked English length unit(s): ${metricLeaks.join(", ")} (use 厘米/毫米)`);
     }
+    if (rel.endsWith(".wxss")) {
+      const cssNoComments = fs.readFileSync(abs, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+      assert.equal(FORBIDDEN_EASE_IN_RE.test(cssNoComments), false, `${rel} must not use ease-in timing`);
+      assert.equal(FORBIDDEN_SCALE_ZERO_RE.test(cssNoComments), false, `${rel} must not use scale(0)`);
+      assert.equal(hasUnguardedHover(cssNoComments), false, `${rel} must not use unguarded :hover outside @media (hover: hover)`);
+    }
   }
+  assert.match(read("packages/mp-weaver/app.wxss"), /prefers-reduced-motion/, "packages/mp-weaver/app.wxss must declare prefers-reduced-motion");
   const patTs = read("packages/mp-weaver/pages/pattern/index.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   for (const re of [/setKeepScreenOn\(\{\s*keepScreenOn:\s*true\s*\}\)/, /vibrateShort\(\{\s*type:\s*"light"\s*\}\)/, /setVisualEffectOnCapture/]) assert.match(patTs, re);
   assert.doesNotMatch(patTs, /createInnerAudioContext|getBackgroundAudioManager/);
   assert.deepEqual([bApp.pages.length, bApp.tabBar?.list?.length, fs.existsSync(p("packages/mp-buyer/pages/deposit-cashier")), fs.existsSync(p("packages/mp-buyer/pages/volunteer"))], [2, 2, false, false]);
   assert.doesNotMatch(read("packages/mp-weaver/pages/reviewer/index.ts"), /countdownSec:\s*8|Math\.max\(8000,/);
-  const bFiles = [
-    ...["app.ts", "app.json", "app.wxss", "utils/cloud.ts"].map((f) => p("packages/mp-buyer", f)),
-    ...bApp.pages.flatMap((pg: string) => [".wxml", ".ts", ".wxss", ".json"].map((e) => p("packages/mp-buyer", `${pg}${e}`))),
-  ].filter((abs) => fs.existsSync(abs));
   const FORBIDDEN_BUYER_COPY_RE = /公益|慈善|零抽佣/;
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("公益手工挂件"), true);
   assert.equal(FORBIDDEN_BUYER_COPY_RE.test("慈善义卖"), true);

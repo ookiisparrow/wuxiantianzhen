@@ -566,7 +566,7 @@ async function scenarioS11() {
     assert(cancelledMade === 5 && escalated === 3 && stillPending === 2 && stock?.availableQty === 5);
     return { aftersale300ParseMs: parseMs, browserHangAutoHealed: true, selfCheck10xCachedBurstMs: cacheBurstMs, autoCancelSucceeded: 5, autoCancelEscalatedToInTransit: 3, autoCancelFailedKeptLoud: 2, weaverStockRestored: 5, exceptionCardsRaised: ws.engine.getSnapshot().exceptions.length };
   } finally {
-    ws.closeTransport(); ws.wsHub.closeAll(); await new Promise<void>((r) => ws.server.close(() => r()));
+    await ws.closeTransport(); ws.wsHub.closeAll(); await new Promise<void>((r) => ws.server.close(() => r()));
   }
 }
 

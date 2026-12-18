@@ -744,7 +744,7 @@ const FUNNEL_META = {
 const AS_COPY = {
   pending_review: [
     "待审售后", "确认已退单（按阶段止损）", "买家已撤回 / 解除冻结",
-    (c, ext) => `当前${PKG_LBL[c.status] || c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
+    (c, _ext) => `当前${PKG_LBL[c.status] || c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
     (c, ext) => ({ addrSmartText: c.safeProofText || `订单 ${ext} 正在手工制作中` }),
   ],
   cancel_pickup_pending: [

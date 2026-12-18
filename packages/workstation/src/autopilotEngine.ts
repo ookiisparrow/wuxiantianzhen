@@ -7,7 +7,6 @@ import {
   formatCstHm,
   formatCstYmd,
   inferEnvStageFromUrl,
-  isAuthExpiredError,
   maskAlertWebhookUrl,
   normalizeDoudianShopId,
   parseEnvStage,
@@ -27,7 +26,6 @@ import {
   type OrdersPullResult,
   type ParcelsReconcileResult,
   type StockSyncResult,
-  type StockSyncTarget,
   type WeaverAddressSyncAction,
   type WeaverAddressSyncResult,
   type WorkstationSyncMode,
@@ -62,7 +60,6 @@ import {
   type RiskForensicsStore,
 } from "./ego/riskForensics.ts";
 import { buildPoisonOrderAlertSpecs, buildQuarantinedCsvAlertSpec } from "./engine/poisonOrderAlerts.ts";
-import { isBrowserNetworkHangError } from "./egoDriver.ts";
 import {
   CLOUD_HEARTBEAT_FAILURE_ALERT_THRESHOLD,
   DESKTOP_NOTIFY_COOLDOWN_MS,
