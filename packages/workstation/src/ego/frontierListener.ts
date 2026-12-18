@@ -1,4 +1,4 @@
-import type { FrontierPushEvent } from "@wxtz/shared";
+import { DOUDIAN_PAGE_URLS, type FrontierPushEvent } from "@wxtz/shared";
 import { isStealthSessionStateEnabled, STEALTH_PAGE_STATE_SYMBOL_KEY } from "./riskGuard.ts";
 
 const FRONTIER_EVENT_PRIORITY: Readonly<Record<FrontierPushEvent["kind"], number>> = {
@@ -238,7 +238,7 @@ try { curHref = await page.evaluate(() => location.href); } catch (err) { consol
 if (curHref && ${loginUrlRegexLiteral}.test(curHref)) return { installed: false, wsReadyState: null, events: [], authRedirected: true };
 if (!curHref || !curHref.startsWith("https://fxg.jinritemai.com/")) {
   try {
-    await page.goto("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { timeout: 15000 });
+    await page.goto(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}, { timeout: 15000 });
     await sleep(600);
     curHref = await page.evaluate(() => location.href);
   } catch (err) {

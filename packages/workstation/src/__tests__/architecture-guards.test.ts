@@ -557,3 +557,63 @@ void test("Workstation architecture guard: Doudian biz-code extraction uses sing
   }
   assert.deepEqual(violations, [], violations.join("\n"));
 });
+
+void test("Workstation architecture guard: Doudian /ffa/ page URLs come from single-source @wxtz/shared DOUDIAN_PAGE_URLS and stay synced with doudian-locators.json", async () => {
+  const { lexJsTs } = await loadJsLexer();
+  const { DOUDIAN_PAGE_URLS } = await import("@wxtz/shared");
+
+  const HARDCODED_FFA_URL_RE = /https:\/\/fxg\.jinritemai\.com\/ffa\/[^\s"'`)]+/g;
+  const scanHardcodedFfaUrls = (rel: string, rawSrc: string): string[] => {
+    const { codeNoComments } = lexJsTs(rawSrc);
+    const hits = codeNoComments.match(HARDCODED_FFA_URL_RE) ?? [];
+    return hits.map(
+      (u) => `${rel}: hardcoded Doudian page URL "${u}" — import DOUDIAN_PAGE_URLS from "@wxtz/shared" instead`,
+    );
+  };
+
+  // RED proofs on real pre-014fa68 drifted URLs in exportCenterDriver.ts & egoDriver.ts
+  assert.ok(
+    scanHardcodedFfaUrls("ego/exportCenterDriver.ts", `export const U = { aftersales: "https://fxg.jinritemai.com/ffa/maftersale/aftersale/list" };`).length === 1,
+    "Must catch stale hardcoded aftersales URL",
+  );
+  assert.ok(
+    scanHardcodedFfaUrls("ego/exportCenterDriver.ts", `export const U = { parcels: "https://fxg.jinritemai.com/ffa/morder/logistics/parcelcenter" };`).length === 1,
+    "Must catch stale hardcoded parcelcenter URL",
+  );
+  assert.ok(
+    scanHardcodedFfaUrls("ego/frontierListener.ts", "const s = `await page.goto(\"https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up\");`;").length === 1,
+    "Must catch hardcoded /ffa/ URL inside template literal",
+  );
+
+  // Parity proof against doudian-locators.json
+  const locators = loadEffectiveLocators();
+  assert.equal(locators.passiveJsonEndpoints.goodsList?.pageUrl, DOUDIAN_PAGE_URLS.goodsList);
+  assert.equal(locators.passiveJsonEndpoints.orderList?.pageUrl, DOUDIAN_PAGE_URLS.orderList);
+  assert.equal(locators.passiveJsonEndpoints.aftersaleList?.pageUrl, DOUDIAN_PAGE_URLS.aftersaleList);
+  assert.equal(locators.passiveJsonEndpoints.parcelCenter?.pageUrl, DOUDIAN_PAGE_URLS.parcelCenter);
+  assert.equal(locators.passiveJsonEndpoints.addressList?.pageUrl, DOUDIAN_PAGE_URLS.addressList);
+  assert.equal(locators.passiveJsonEndpoints.shippingBill?.pageUrl, DOUDIAN_PAGE_URLS.shippingBill);
+  assert.ok(
+    String(locators.writers.productClone.cloneUrlTemplate ?? "").startsWith(`${DOUDIAN_PAGE_URLS.goodsCreate}?`),
+    "doudian-locators.json productClone.cloneUrlTemplate drifted from DOUDIAN_PAGE_URLS.goodsCreate",
+  );
+  assert.equal(locators.writers.productClone.xlsxToolsUrl, DOUDIAN_PAGE_URLS.goodsTools);
+  assert.equal(locators.writers.stockDrawer.goodsListUrl, DOUDIAN_PAGE_URLS.goodsList);
+  assert.equal(locators.writers.stockDrawer.xlsxStockUrl, DOUDIAN_PAGE_URLS.stockManageList);
+  assert.equal(locators.writers.onlinePost.pageUrl, DOUDIAN_PAGE_URLS.onlinePost);
+  assert.equal(locators.writers.addressModal.pageUrl, DOUDIAN_PAGE_URLS.addressList);
+
+  // Live codebase check across workstation + shared (excluding single-source urls.ts)
+  const violations: string[] = [];
+  for (const abs of walkProdTsFiles(SRC_DIR)) {
+    const rel = path.relative(SRC_DIR, abs).replace(/\\/g, "/");
+    violations.push(...scanHardcodedFfaUrls(`packages/workstation/src/${rel}`, fs.readFileSync(abs, "utf8")));
+  }
+  const sharedDir = path.resolve(SRC_DIR, "../../shared/src");
+  for (const abs of walkProdTsFiles(sharedDir)) {
+    const rel = path.relative(sharedDir, abs).replace(/\\/g, "/");
+    if (rel === "doudian/urls.ts") continue;
+    violations.push(...scanHardcodedFfaUrls(`packages/shared/src/${rel}`, fs.readFileSync(abs, "utf8")));
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});

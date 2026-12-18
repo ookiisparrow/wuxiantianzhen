@@ -1,3 +1,4 @@
+import { DOUDIAN_PAGE_URLS } from "./doudian/urls.ts";
 import { AppError, ERROR_CODES } from "./errors.ts";
 import type { OrderFulfillmentCard } from "./doudian/types.ts";
 export type ChannelDriverKind = "ego_cdp" | "doudian_openapi";
@@ -216,7 +217,7 @@ export function buildDoudianTemplateCloneUrl(templateProductId: string, leafCate
   const copyId = String(templateProductId ?? "").trim();
   const cid = String(leafCategoryId ?? "").trim();
   if (!copyId || !cid) throw new AppError(ERROR_CODES.VALIDATION_ERROR, "母版商品 ID 与叶子类目 ID 均不能为空");
-  return `https://fxg.jinritemai.com/ffa/g/create?${new URLSearchParams({ copyid: copyId, cid, entrance: "copy" }).toString()}`;
+  return `${DOUDIAN_PAGE_URLS.goodsCreate}?${new URLSearchParams({ copyid: copyId, cid, entrance: "copy" }).toString()}`;
 }
 export interface TaxBrakeStockResult {
   adjustedSafeQty: number; craftCapQty: number; readyStockQty: number;

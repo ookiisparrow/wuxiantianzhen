@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { DoudianExportReportKind, DoudianExportTriggerResult } from "@wxtz/shared";
+import { DOUDIAN_PAGE_URLS, type DoudianExportReportKind, type DoudianExportTriggerResult } from "@wxtz/shared";
 import { isRecord, writeFileAtomic0600 } from "../fsUtils.ts";
 import { buildInPageRiskFetchSnippet, classifyDoudianApiRisk, type InPageRiskFetchOptions } from "./riskGuard.ts";
 
@@ -52,10 +52,10 @@ export function classifyExportVerifyGate(body: unknown): ExportVerifyGateClassif
 }
 
 export const EXPORT_PAGE_URLS: Readonly<Record<DoudianExportReportKind, string>> = Object.freeze({
-  orders: "https://fxg.jinritemai.com/ffa/morder/order/export",
-  aftersales: "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list",
-  parcels: "https://fxg.jinritemai.com/ffa/logistics/parcelCenter",
-  shipping_bills: "https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping",
+  orders: DOUDIAN_PAGE_URLS.orderExport,
+  aftersales: DOUDIAN_PAGE_URLS.aftersaleList,
+  parcels: DOUDIAN_PAGE_URLS.parcelCenter,
+  shipping_bills: DOUDIAN_PAGE_URLS.shippingBill,
 });
 
 export function buildExportTriggerScriptSnippet(params: {

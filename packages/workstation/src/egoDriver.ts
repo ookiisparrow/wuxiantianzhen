@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   CANCELLED_DOUDIAN_TRACK_STATUSES,
   DOUDIAN_BIZ_CODE_JS_SNIPPET,
+  DOUDIAN_PAGE_URLS,
   WorkstationFaultError,
   classifyWorkstationFault,
   evaluateFourDispatchGates,
@@ -1042,7 +1043,7 @@ const safeFetchJson = (url, init, timeoutMs = 10000, allowLoginPage = false) => 
       captchaExpr: "Boolean(_out?.captchaDetected)",
       riskFlags: (r) => ({ captchaDetected: r.captchaDetected, authRedirected: r.authRedirected }),
       buildBody: () => `
-${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
+${ensureOriginSnippet(DOUDIAN_PAGE_URLS.goodsList)}
 ${buildNodePacedFetchSnippet()}
 const productId = ${JSON.stringify(cleanId)};
 const r = await safeFetchJson("/product/tproduct/previewOnline?product_id=" + encodeURIComponent(productId) + "&need_live_status=true&appid=1&_bid=ffa_goods", { credentials: "include" });
@@ -1306,7 +1307,7 @@ return {
           buildBody: () => `
 const startedAt = Date.now();
 ${buildNodePacedFetchSnippet()}
-${buildRecoverDoudianOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { forceNavigateOnLogin: Boolean(probeOpts?.forceRevalidateAuth) })}
+${buildRecoverDoudianOriginSnippet(DOUDIAN_PAGE_URLS.orderList, { forceNavigateOnLogin: Boolean(probeOpts?.forceRevalidateAuth) })}
 if (preCaptcha) return { ok: false, authRedirected: false, captchaDetected: true, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 if (authBlocked) return { authBlockedBeforeProbe: true, authRedirected: true, captchaDetected: false, checkedAt: Date.now(), durationMs: Date.now() - startedAt };
 const exceptionSubTypes = ${JSON.stringify(ALL_PARCEL_EXCEPTION_SUBTYPES)};
@@ -1370,14 +1371,14 @@ return { checkedAt: Date.now(), authRedirected: all.some((r) => Boolean(r?.authR
         buildBody: () => `
 const startedAt = Date.now();
 ${buildNodePacedFetchSnippet()}
-${buildRecoverDoudianOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", { forceNavigateOnLogin: true })}
+${buildRecoverDoudianOriginSnippet(DOUDIAN_PAGE_URLS.orderList, { forceNavigateOnLogin: true })}
 if (preCaptcha || authBlocked) {
   const mk = (pageUrl) => ({ pageUrl, finalUrl: curHref || pageUrl, authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: true, stopReason: "empty_page", overflowSuggestedCsv: false });
   return {
     authRedirected: !preCaptcha && authBlocked, captchaDetected: preCaptcha, durationMs: Date.now() - startedAt,
-    goods: mk("https://fxg.jinritemai.com/ffa/g/list"), orders: mk("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up"),
-    aftersales: mk("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list"), parcels: mk("https://fxg.jinritemai.com/ffa/logistics/parcelCenter"),
-    addresses: mk("https://fxg.jinritemai.com/ffa/morder/logistics/address-list"), bills: mk("https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping"),
+    goods: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.goodsList)}), orders: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}),
+    aftersales: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.aftersaleList)}), parcels: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}),
+    addresses: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.addressList)}), bills: mk(${JSON.stringify(DOUDIAN_PAGE_URLS.shippingBill)}),
   };
 }
 ${META_PARSER_JS}
@@ -1402,13 +1403,13 @@ const fetchDomain = async (domainUrl, kind, maxPages, reqOpts) => {
 };
 const baseOpts = { nowSec, applyStartSec: startSec, parcelStartSec: startSec, billStartSec: startSec, pkgState: "", searchIds: [] };
 const tasks = [
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/g/list", "goodsList", 10, baseOpts),
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up", "orderList", 10, baseOpts),
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list", "aftersaleList", 10, baseOpts),
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/logistics/parcelCenter", "parcelCenter", 10, baseOpts),
-  () => signedStartSec > 0 ? fetchDomain("https://fxg.jinritemai.com/ffa/logistics/parcelCenter", "parcelCenter", 10, { ...baseOpts, parcelStartSec: signedStartSec, pkgState: "3" }) : Promise.resolve(null),
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/morder/logistics/address-list", "addressList", 25, baseOpts),
-  () => fetchDomain("https://fxg.jinritemai.com/ffa/settlement_center/merchant-shipping", "shippingBill", 10, baseOpts),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.goodsList)}, "goodsList", 10, baseOpts),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.orderList)}, "orderList", 10, baseOpts),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.aftersaleList)}, "aftersaleList", 10, baseOpts),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}, "parcelCenter", 10, baseOpts),
+  () => signedStartSec > 0 ? fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.parcelCenter)}, "parcelCenter", 10, { ...baseOpts, parcelStartSec: signedStartSec, pkgState: "3" }) : Promise.resolve(null),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.addressList)}, "addressList", 25, baseOpts),
+  () => fetchDomain(${JSON.stringify(DOUDIAN_PAGE_URLS.shippingBill)}, "shippingBill", 10, baseOpts),
 ];
 const results = new Array(tasks.length).fill(null);
 let nextIdx = 0;
@@ -1429,7 +1430,7 @@ return { authRedirected: domains.some((d) => Boolean(d.authRedirected)), captcha
 
     async queryAftersalesByOrderIds(orderIds: readonly string[]): Promise<PassiveCaptureResult> {
       const cleanIds = [...new Set(orderIds.map((s) => String(s).trim()).filter(Boolean))];
-      const pageUrl = "https://fxg.jinritemai.com/ffa/merchant-aftersale-workbench/aftersale/list";
+      const pageUrl = DOUDIAN_PAGE_URLS.aftersaleList;
       if (cleanIds.length === 0) {
         return { pageUrl, finalUrl: pageUrl, authRedirected: false, captchaDetected: false, captureMethod: "direct_fetch", responses: [], pagesCaptured: 0, truncated: false, stopReason: "completed" };
       }
@@ -1509,7 +1510,7 @@ return { pageUrl, finalUrl: curHref || pageUrl, authRedirected: false, captchaDe
         captchaExpr: `Boolean(_out?.error && ${DOUDIAN_CAPTCHA_ERR_RE.toString()}.test(String(_out.error)))`,
         riskFlags: (r) => ({ captchaDetected: Boolean(r.error && DOUDIAN_CAPTCHA_ERR_RE.test(r.error)), authRedirected: Boolean(r.error && DOUDIAN_AUTH_ERR_RE.test(r.error)) }),
         buildBody: () => `
-${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/g/list")}
+${ensureOriginSnippet(DOUDIAN_PAGE_URLS.goodsList)}
 ${buildNodePacedFetchSnippet()}
 const payload = ${JSON.stringify(payload)}, reqToken = ${JSON.stringify(cleanTok)};
 const updRes = await safeFetchJson("/stock/manage/edit", { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json, text/plain, */*" }, body: JSON.stringify(payload) });
@@ -1575,7 +1576,7 @@ return {};`,
           authRedirected: r.status === "needs_human_verify" && r.verifyType === "auth_expired",
         }),
         buildBody: () => `
-${ensureOriginSnippet("https://fxg.jinritemai.com/ffa/morder/order/list?tab=stock_up")}
+${ensureOriginSnippet(DOUDIAN_PAGE_URLS.orderList)}
 ${buildNodePacedFetchSnippet()}
 const preSlot = await waitNodeRateSlot("/api/order/export");
 if (preSlot?.abortedByCaptcha) return { ok: false, reportKind: ${JSON.stringify(reportKind)}, status: "needs_human_verify", verifyType: "captcha", reason: "触发抖店安全验证", exportPageUrl: "", saveDir: ${JSON.stringify(saveDir)} };
@@ -1866,7 +1867,7 @@ return {
 const INPUT = ${JSON.stringify(input)}, LOC = ${JSON.stringify(locators)}, inp = INPUT;
 let curHref = await page.evaluate(() => location.href).catch(() => "");
 if (!curHref || !curHref.includes("/logistics/online-post") || ${DOUDIAN_LOGIN_URL_RE.toString()}.test(curHref)) {
-  await page.goto(LOC.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", { timeout: 35000 }); await sleep(600);
+  await page.goto(LOC.pageUrl || ${JSON.stringify(DOUDIAN_PAGE_URLS.onlinePost)}, { timeout: 35000 }); await sleep(600);
 }
 ${buildNodePacedFetchSnippet()}
 ${DOM_HELPERS_JS}
@@ -2194,7 +2195,7 @@ return {
             }),
             buildBody: () => `
 const booking = ${JSON.stringify(rpcPhase1.bookingPayload)};
-${ensureOriginSnippet(locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", 600)}
+${ensureOriginSnippet(locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost, 600)}
 const _p3Url = typeof page.url === "function" ? String(await page.url()) : String(await page.evaluate(() => location.href).catch(() => ""));
 if (${DOUDIAN_LOGIN_URL_RE.toString()}.test(_p3Url)) {
   return { bookRes: { ok: false, authRedirected: true, preflightAborted: true, reason: "AUTH_EXPIRED: Phase 3 前页面跳转至登录页" } };
@@ -3086,7 +3087,7 @@ return { ok: res.ok, readyForSmsInput: res.ok && !INPUT.dryRunCloseModal, readba
     },
 
     async probeOnlinePostDom({ locators }) {
-      const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post";
+      const pageUrl = locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost;
       return runEgoPage<OnlinePostDomProbeResult>({
         timeoutMs: 45_000, ratePath: pageUrl, retryOnSleep: true, forensicsSource: "probeOnlinePostDom",
         captchaExpr: "Boolean(_out?.captchaDetected)",
@@ -3125,7 +3126,7 @@ return { ok: !authRedirected && !probe.captchaDetected && probe.missingSelectors
       assertBrowserLockToken(lockToken, "cancelOnlinePostPickup");
       const wNo = String(weaverNo ?? opts.getPendingCancelWeaverNo?.() ?? "").trim();
       checkWriteAllowed("cancel_pickup", wNo ? { weaverNos: [wNo] } : undefined);
-      const pageUrl = locators.pageUrl || "https://fxg.jinritemai.com/ffa/morder/logistics/online-post", cleanTrack = (trackingNo ?? "").trim();
+      const pageUrl = locators.pageUrl || DOUDIAN_PAGE_URLS.onlinePost, cleanTrack = (trackingNo ?? "").trim();
       const raw = await runEgoPage<
         Partial<CancelPickupExecutionResult> & { finalObs?: { afterRowText?: string; pageCancelledText?: boolean; isLoading: boolean; hasExplicitEmptyState: boolean; renderedRowCount: number } }
       >({
