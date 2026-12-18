@@ -170,7 +170,7 @@ test("[A-F2] engine.stop() during Phase 1 aborts before Phase 3 submit in pipeli
       assert.equal(waveRes.blockedExceptions, 0);
       assert.equal(loadDispatchCheckpoints(walPath).length, 0, "aborted-before-submit weaver must not leave submitting WAL");
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
 
@@ -478,7 +478,7 @@ test("[A-F5] doudian_openapi enforces OpenAPI baseUrl firewall, guards write add
     assert.deepEqual(openApiSyncSkus, ["TZ-SASA-01"]);
   } finally {
     globalThis.fetch = origFetch;
-    wsRef.closeTransport();
+    await wsRef.closeTransport();
     wsRef.wsHub.closeAll();
   }
 });
@@ -1673,7 +1673,7 @@ test("[B-B2] engine.stop() persists autopilotEnabled=false across server restart
       assert.equal(stopRes.status, 200);
       assert.equal(ws1.engine.getSnapshot().config.autopilotEnabled, false);
     } finally {
-      ws1.closeTransport();
+      await ws1.closeTransport();
       ws1.wsHub.closeAll();
       await new Promise<void>((r) => ws1.server.close(() => r()));
     }
@@ -1694,7 +1694,7 @@ test("[B-B2] engine.stop() persists autopilotEnabled=false across server restart
         `Persisted disk config still had autopilotEnabled=${String(loadWorkstationState(statePath).config?.autopilotEnabled)}`,
       );
     } finally {
-      ws2.closeTransport();
+      await ws2.closeTransport();
       ws2.wsHub.closeAll();
     }
   });
@@ -2056,7 +2056,7 @@ test("[B-B9] startup backs up corrupted workstation-state.json to .corrupt-<epoc
         snap.recentLogs.some((l) => l.level === "warn" && /损坏|corrupt|状态文件/i.test(l.text));
       assert.equal(hasWarnCardOrLog, true, "expected warn exception card or warn log entry on corrupt state startup");
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
   });
@@ -2347,6 +2347,6 @@ test("[D-5] DoudianOpenApiDriver verify_delete_3locks fills inFlightPackageCount
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
     await new Promise<void>((resolve) => oaServer.close(() => resolve()));
     ws.wsHub.closeAll();
-    ws.closeTransport();
+    await ws.closeTransport();
   }
 });

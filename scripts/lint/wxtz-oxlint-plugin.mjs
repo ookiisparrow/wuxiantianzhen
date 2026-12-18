@@ -41,6 +41,9 @@ const REASON_FIELD_RE = /\breason="[^"\r\n]+"/;
 const EXPIRES_FIELD_RE = /\bexpires="\d{4}-\d{2}-\d{2}"/;
 const APPROVED_BY_FIELD_RE = /\bapprovedBy="[^"\r\n]+"/;
 const WORKAROUND_MARKER_RE = /\b(?:TODO|FIXME|HACK|XXX)\b/;
+const RAW_HTML_WRITE_PROPS = new Set(["innerHTML", "outerHTML", "srcdoc"]);
+const JSDOC_ANY_TAG_RE =
+  /(?:^|[^\w$])@(type|param|returns|return|typedef|property|prop|satisfies|augments|implements)\b/g;
 
 function normalizeFilename(filename) {
   return String(filename || "").replace(/\\/g, "/");
@@ -1407,11 +1410,75 @@ const noUnapprovedSuppressionRule = {
   },
 };
 
+function collectAssignmentWriteTargets(pattern, out = []) {
+  const cur = unwrapCalleeDown(pattern);
+  if (!cur) return out;
+  if (cur.type === "ArrayPattern") {
+    for (const elem of cur.elements ?? []) {
+      if (elem) collectAssignmentWriteTargets(elem, out);
+    }
+    return out;
+  }
+  if (cur.type === "ObjectPattern") {
+    for (const prop of cur.properties ?? []) {
+      if (prop.type === "Property") {
+        collectAssignmentWriteTargets(prop.value, out);
+      } else if (prop.type === "RestElement") {
+        collectAssignmentWriteTargets(prop.argument, out);
+      }
+    }
+    return out;
+  }
+  if (cur.type === "AssignmentPattern") {
+    collectAssignmentWriteTargets(cur.left, out);
+    return out;
+  }
+  if (cur.type === "RestElement") {
+    collectAssignmentWriteTargets(cur.argument, out);
+    return out;
+  }
+  out.push(cur);
+  return out;
+}
+
+function isNamedGlobalReceiver(expr, targetName) {
+  const cur = unwrapCalleeDown(expr);
+  if (!cur) return false;
+  if (cur.type === "Identifier" && cur.name === targetName) return true;
+  if (
+    cur.type === "MemberExpression" &&
+    cur.object?.type === "Identifier" &&
+    GLOBAL_SCOPE_NAMES.has(cur.object.name)
+  ) {
+    return getMemberPropertyName(cur) === targetName;
+  }
+  return false;
+}
+
+function checkAdminMemberWriteTarget(context, target, reportNode, verb) {
+  if (!target || target.type !== "MemberExpression") return;
+  const prop = getMemberPropertyName(target);
+  if (prop && RAW_HTML_WRITE_PROPS.has(prop)) {
+    context.report({
+      node: reportNode,
+      message: `Raw .${prop} ${verb} is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+    });
+    return;
+  }
+  if (target.computed) {
+    context.report({
+      node: reportNode,
+      message: `Computed property ${verb} (obj[expr]) is forbidden in packages/admin/src to prevent dynamic .innerHTML/.outerHTML/.srcdoc sinks. Use a Map or static property with setHtml(el, html\`...\`) instead.`,
+    });
+  }
+}
+
 const noRawInnerHtmlRule = {
   meta: {
     type: "problem",
     docs: {
-      description: "Forbid raw .innerHTML, .outerHTML, and .insertAdjacentHTML sinks in packages/admin/src.",
+      description:
+        "Forbid raw DOM HTML sinks (.innerHTML, .outerHTML, .srcdoc, .insertAdjacentHTML, .createContextualFragment, document.write/writeln), computed property writes, and Reflect.set / Object.defineProperty(ies) in packages/admin/src.",
     },
     schema: [],
   },
@@ -1420,24 +1487,180 @@ const noRawInnerHtmlRule = {
     if (!/(?:^|\/)packages\/admin\/src\/.*\.js$/.test(normFilename)) return {};
     if (isTestOrReproPath(normFilename)) return {};
     if (/(?:^|\/)packages\/admin\/src\/safeHtml\.js$/.test(normFilename)) return {};
+    if (path.posix.basename(normFilename) === "sharedDoudianRules.js") return {};
+
+    const checkWritePattern = (left, reportNode, verb) => {
+      for (const target of collectAssignmentWriteTargets(left)) {
+        checkAdminMemberWriteTarget(context, target, reportNode, verb);
+      }
+    };
 
     return {
       AssignmentExpression(node) {
-        const prop = getMemberPropertyName(node.left);
-        if (prop === "innerHTML" || prop === "outerHTML") {
-          context.report({
-            node,
-            message: `Raw .${prop} assignment is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
-          });
+        checkWritePattern(node.left, node, "assignment");
+      },
+      UpdateExpression(node) {
+        checkAdminMemberWriteTarget(context, unwrapCalleeDown(node.argument), node, "update");
+      },
+      ForInStatement(node) {
+        if (node.left?.type !== "VariableDeclaration") {
+          checkWritePattern(node.left, node, "assignment");
+        }
+      },
+      ForOfStatement(node) {
+        if (node.left?.type !== "VariableDeclaration") {
+          checkWritePattern(node.left, node, "assignment");
         }
       },
       CallExpression(node) {
-        const prop = getMemberPropertyName(node.callee);
-        if (prop === "insertAdjacentHTML") {
+        const callee = unwrapCalleeDown(node.callee);
+        if (!callee || callee.type !== "MemberExpression") return;
+        const prop = getMemberPropertyName(callee);
+        if (prop === "insertAdjacentHTML" || prop === "createContextualFragment") {
+          context.report({
+            node,
+            message: `Raw .${prop}() call is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+          });
+          return;
+        }
+        if ((prop === "write" || prop === "writeln") && isNamedGlobalReceiver(callee.object, "document")) {
+          context.report({
+            node,
+            message: `Raw document.${prop}() call is forbidden in packages/admin/src. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+          });
+          return;
+        }
+        if (prop === "set" && isNamedGlobalReceiver(callee.object, "Reflect")) {
           context.report({
             node,
             message:
-              "Raw .insertAdjacentHTML() call is forbidden in packages/admin/src. Use setHtml(el, html`...`) from packages/admin/src/safeHtml.js instead.",
+              "Reflect.set() call is forbidden in packages/admin/src to prevent dynamic DOM sink bypasses. Use setHtml(el, html`...`) from packages/admin/src/safeHtml.js instead.",
+          });
+          return;
+        }
+        if (
+          (prop === "defineProperty" || prop === "defineProperties") &&
+          isNamedGlobalReceiver(callee.object, "Object")
+        ) {
+          context.report({
+            node,
+            message: `Object.${prop}() call is forbidden in packages/admin/src to prevent dynamic DOM sink bypasses. Use setHtml(el, html\`...\`) from packages/admin/src/safeHtml.js instead.`,
+          });
+        }
+      },
+    };
+  },
+};
+
+function readBalancedBraces(src, openIdx) {
+  if (src[openIdx] !== "{") return null;
+  let depth = 0;
+  let quote = "";
+  for (let i = openIdx; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < src.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return { body: src.slice(openIdx + 1, i), endIdx: i };
+    }
+  }
+  return null;
+}
+
+function offsetToBlockCommentLoc(comment, charOffset) {
+  const prefix = (comment.value || "").slice(0, charOffset);
+  const lines = prefix.split(/\r?\n/);
+  const line = comment.loc.start.line + lines.length - 1;
+  const col =
+    lines.length === 1
+      ? comment.loc.start.column + 2 + lines[0].length
+      : lines[lines.length - 1].length;
+  return {
+    start: { line, column: col },
+    end: { line, column: col + 1 },
+  };
+}
+
+const noJsdocAnyRule = {
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Forbid explicit `any` inside JSDoc type annotations across production packages and scripts.",
+    },
+    schema: [],
+  },
+  create(context) {
+    const normFilename = normalizeFilename(context.filename);
+    const inScope = /(?:^|\/)(?:packages|scripts)\//.test(normFilename);
+    if (!inScope) return {};
+    if (isTestOrReproPath(normFilename)) return {};
+    const base = path.posix.basename(normFilename);
+    if (base === "sharedRulesSnippet.ts" || base === "sharedDoudianRules.js") return {};
+
+    return {
+      Program() {
+        const comments = context.sourceCode.getAllComments();
+        for (const comment of comments) {
+          if (comment.type !== "Block") continue;
+          const text = comment.value || "";
+          JSDOC_ANY_TAG_RE.lastIndex = 0;
+          let m;
+          while ((m = JSDOC_ANY_TAG_RE.exec(text)) !== null) {
+            const tag = m[1];
+            let idx = m.index + m[0].length;
+            const wsMatch = text.slice(idx).match(/^(?:[ \t]*\r?\n[ \t]*\*|[ \t])*/);
+            if (wsMatch) idx += wsMatch[0].length;
+            if (text[idx] !== "{") continue;
+            const bal = readBalancedBraces(text, idx);
+            if (!bal) continue;
+            if (/\bany\b/.test(bal.body)) {
+              const atOffset = text.indexOf("@", m.index);
+              context.report({
+                loc: offsetToBlockCommentLoc(comment, atOffset >= 0 ? atOffset : m.index),
+                message: `JSDoc @${tag} type must not use \`any\`. Replace with a concrete type or \`unknown\`.`,
+              });
+            }
+          }
+        }
+      },
+    };
+  },
+};
+
+const noEmptyCatchRule = {
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Forbid empty catch blocks in production packages.",
+    },
+    schema: [],
+  },
+  create(context) {
+    const normFilename = normalizeFilename(context.filename);
+    if (!/(?:^|\/)packages\//.test(normFilename)) return {};
+    if (isTestOrReproPath(normFilename)) return {};
+    const base = path.posix.basename(normFilename);
+    if (base === "sharedRulesSnippet.ts" || base === "sharedDoudianRules.js") return {};
+
+    return {
+      CatchClause(node) {
+        if (node.body?.type === "BlockStatement" && node.body.body.length === 0) {
+          context.report({
+            node,
+            message:
+              "Empty catch block is forbidden in production packages. Log, rethrow, or explicitly handle the error.",
           });
         }
       },
@@ -1455,5 +1678,7 @@ export default {
     "no-discarded-cas": noDiscardedCasRule,
     "no-unapproved-suppression": noUnapprovedSuppressionRule,
     "no-raw-innerhtml": noRawInnerHtmlRule,
+    "no-jsdoc-any": noJsdocAnyRule,
+    "no-empty-catch": noEmptyCatchRule,
   },
 };

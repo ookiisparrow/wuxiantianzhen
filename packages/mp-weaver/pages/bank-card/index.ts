@@ -50,7 +50,9 @@ createWeaverPage({
         payableYuan: fenToYuanText(payableFen), existingCardMasked: user?.bankCardMasked || "",
         ready: realName.trim().length >= 2 && BANK_CARD_REGEX.test(this.data.bankCardNo),
       });
-    } catch {}
+    } catch (err) {
+      console.warn("[bank-card] loadBankContext failed:", err);
+    }
   },
 
   onFieldInput(e: WxInputEvent<{ field?: string }>) {

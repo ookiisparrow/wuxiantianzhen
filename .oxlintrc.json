@@ -12,12 +12,24 @@
     "nursery": "off"
   },
   "rules": {
-    "typescript/no-floating-promises": "error",
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          {
+            "from": "package",
+            "package": "node:test",
+            "name": ["test", "describe", "it", "suite", "before", "after", "beforeEach", "afterEach"]
+          }
+        ]
+      }
+    ],
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error",
     "typescript/no-for-in-array": "error",
     "typescript/ban-ts-comment": "error",
     "typescript/no-explicit-any": "error",
+    "typescript/consistent-type-imports": "error",
     "eqeqeq": "error",
     "no-unused-vars": [
       "error",
@@ -40,7 +52,9 @@
     "wxtz/pure-kernel": "error",
     "wxtz/no-discarded-cas": "error",
     "wxtz/no-unapproved-suppression": "error",
-    "wxtz/no-raw-innerhtml": "error"
+    "wxtz/no-raw-innerhtml": "error",
+    "wxtz/no-jsdoc-any": "error",
+    "wxtz/no-empty-catch": "error"
   },
   "overrides": [
     {
@@ -49,31 +63,24 @@
         "no-unused-vars": "off",
         "typescript/ban-ts-comment": "off",
         "typescript/no-explicit-any": "off",
-        "typescript/no-floating-promises": "off",
         "wxtz/no-unapproved-suppression": "off"
       }
     },
     {
-      "files": ["scripts/**"],
-      "rules": {
-        "typescript/no-explicit-any": "off"
-      }
-    },
-    {
       "files": [
-        "packages/workstation/src/__tests__/alert_and_heartbeat.test.ts",
-        "packages/workstation/src/__tests__/auto_ship_swarm_r3_engine.test.ts"
+        "packages/workstation/src/csvHotFolder.ts",
+        "packages/workstation/src/drivers/egoCdpDriver.ts",
+        "packages/workstation/src/drivers/openApiDriver.ts",
+        "packages/workstation/src/ego/riskForensics.ts",
+        "packages/workstation/src/egoDriver.ts",
+        "packages/workstation/src/fsUtils.ts",
+        "packages/workstation/src/server.ts",
+        "packages/workstation/src/stateStore.ts",
+        "packages/workstation/src/wsServer.ts",
+        "packages/workstation/src/xlsxFallback.ts"
       ],
       "rules": {
-        "typescript/no-misused-promises": "off"
-      }
-    },
-    {
-      "files": [
-        "packages/workstation/src/__tests__/architecture-guards.test.ts"
-      ],
-      "rules": {
-        "typescript/await-thenable": "off"
+        "wxtz/no-empty-catch": "off"
       }
     }
   ],

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 3,
   "defaultMaxFileLines": 1200,
-  "maxProseCommentLines": 123,
+  "maxProseCommentLines": 117,
   "swallowedErrors": {
-    "shared": 4,
-    "cloud": 22,
+    "shared": 3,
+    "cloud": 16,
     "workstation": 148,
-    "admin": 43,
-    "mp-weaver": 17,
+    "admin": 9,
+    "mp-weaver": 4,
     "mp-buyer": 2
   },
   "watchedFileLines": {
@@ -17,7 +17,7 @@
     "packages/workstation/src/server.ts": 1909,
     "packages/cloud/src/services/fulfillment.ts": 1405,
     "packages/cloud/src/services/buyerMall.ts": 1196,
-    "packages/admin/src/console.js": 2184
+    "packages/admin/src/console.js": 2156
   },
   "fileLineAllowlist": {},
   "r6ClassBans": {

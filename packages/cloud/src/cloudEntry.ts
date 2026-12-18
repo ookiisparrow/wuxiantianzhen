@@ -39,7 +39,7 @@ export function createTcbCloudAdapter(
       let wxCtx: Record<string, unknown> = {};
       const reqCtx = getRequestContext();
       if (typeof tcb.getCloudbaseContext === "function") {
-        try { const r = tcb.getCloudbaseContext(reqCtx); if (r && typeof r === "object") wxCtx = r; } catch {}
+        try { const r = tcb.getCloudbaseContext(reqCtx); if (r && typeof r === "object") wxCtx = r; } catch (err) { console.warn("[cloudEntry] getCloudbaseContext failed:", err); }
       }
       const scf = extractScfTimerContext(reqCtx);
       const fromOpenid = pickNonEmptyString(wxCtx.WX_FROM_OPENID, wxCtx.FROM_OPENID);
@@ -74,7 +74,7 @@ function parseScfEnvSource(raw: unknown): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("{")) {
-    try { const parsed = JSON.parse(trimmed); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>; } catch {}
+    try { const parsed = JSON.parse(trimmed); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>; } catch (err) { console.warn("[cloudEntry] parseScfEnvSource JSON parse fallback:", err); }
   }
   const out: Record<string, unknown> = {};
   let found = false;

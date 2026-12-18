@@ -20,6 +20,8 @@ const ALL_WXTZ_RULES = {
   "wxtz/no-discarded-cas": "error",
   "wxtz/no-unapproved-suppression": "error",
   "wxtz/no-raw-innerhtml": "error",
+  "wxtz/no-jsdoc-any": "error",
+  "wxtz/no-empty-catch": "error",
 };
 
 function runOxlintOnFixtures(files, rules = ALL_WXTZ_RULES) {
@@ -566,6 +568,147 @@ test("wxtz/pure-kernel and package-boundary (B05) enforce globalThis/Date/Math, 
       ].join("\n"),
     },
     { "wxtz/pure-kernel": "error", "wxtz/package-boundary": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-raw-innerhtml (B06b/B06c) rejects computed property writes, reflection, srcdoc, createContextualFragment, and document.write/writeln", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/admin/src/badHardenedView.js": [
+        "export function bypass(el, prop, markup, a, i, obj, iframe) {",
+        "  el[prop] = markup;",
+        '  el["inner" + "HTML"] = markup;',
+        "  [a[i]] = [markup];",
+        "  ({ k: el[prop] } = obj);",
+        "  el[prop]++;",
+        '  Reflect.set(el, "innerHTML", markup);',
+        '  Object.defineProperty(el, "innerHTML", { value: markup });',
+        '  Object.defineProperties(el, { innerHTML: { value: markup } });',
+        "  document.createRange().createContextualFragment(markup);",
+        "  document.write(markup);",
+        "  document.writeln(markup);",
+        "  iframe.srcdoc = markup;",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-raw-innerhtml": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (let line = 2; line <= 13; line += 1) {
+    assert.ok(
+      bad.output.includes(`badHardenedView.js:${line}:`),
+      `Expected wxtz/no-raw-innerhtml diagnostic on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/admin/src/goodHardenedView.js": [
+        "export function safeRead(el, prop, setHtml, html, map) {",
+        "  const val = el[prop];",
+        "  map.set(prop, val);",
+        "  setHtml(el, html`<span>${val}</span>`);",
+        "}",
+      ].join("\n"),
+      "packages/admin/src/sharedDoudianRules.js": "export function f(el, prop, x) { el[prop] = x; }\n",
+    },
+    { "wxtz/no-raw-innerhtml": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-jsdoc-any (B07a) rejects JSDoc tags containing any and allows concrete types / word-boundary lookalikes", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/admin/src/badJsdoc.js": [
+        "/** @type {any} */",
+        "export const a = 1;",
+        "/**",
+        " * @param {any} x",
+        " * @returns {Promise<any>}",
+        " */",
+        "export async function f(x) { return x; }",
+        "/** @typedef {{ nested: { list: Array<any> } }} BadType */",
+        "/** @property {Record<string, any>} meta */",
+        "/** @satisfies {any} */",
+        "export const c = 1;",
+      ].join("\n"),
+      "scripts/badScriptJsdoc.mjs": [
+        "/** @param {any} arg @return {any} */",
+        "export function g(arg) { return arg; }",
+      ].join("\n"),
+    },
+    { "wxtz/no-jsdoc-any": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const line of [1, 4, 5, 8, 9, 10]) {
+    assert.ok(
+      bad.output.includes(`badJsdoc.js:${line}:`) && bad.output.includes("JSDoc @"),
+      `Expected wxtz/no-jsdoc-any diagnostic on badJsdoc.js:${line}:\n${bad.output}`,
+    );
+  }
+  assert.match(bad.output, /badScriptJsdoc\.mjs:1:.*JSDoc @/);
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/admin/src/goodJsdoc.js": [
+        "/** @type {Record<string, unknown>} */",
+        "export const obj = {};",
+        "/**",
+        " * @param {string} companyName",
+        " * @param {{ anyKey: number; many: boolean }} opts",
+        " * @returns {Promise<void>}",
+        " */",
+        "export async function ok(companyName, opts) { void companyName; void opts; }",
+      ].join("\n"),
+      "packages/admin/src/__tests__/jsdoc.test.js": "/** @type {any} */\nexport const x = 1;\n",
+      "packages/workstation/src/ego/sharedRulesSnippet.ts": "/** @type {any} */\nexport const x = 1;\n",
+    },
+    { "wxtz/no-jsdoc-any": "error" },
+  );
+
+  assert.equal(good.status, 0, good.output);
+});
+
+test("wxtz/no-empty-catch rejects empty catch blocks in production packages and allows handled catches", () => {
+  const bad = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/badCatch.ts": [
+        "export function f() {",
+        "  try { return 1; } catch {}",
+        "  try { return 2; } catch (_e) {}",
+        "  try { return 3; } catch (e) { /* comment only */ }",
+        "  return 0;",
+        "}",
+      ].join("\n"),
+    },
+    { "wxtz/no-empty-catch": "error" },
+  );
+
+  assert.notEqual(bad.status, 0);
+  for (const line of [2, 3, 4]) {
+    assert.ok(
+      bad.output.includes(`badCatch.ts:${line}:`) && bad.output.includes("Empty catch block is forbidden"),
+      `Expected wxtz/no-empty-catch diagnostic on line ${line}:\n${bad.output}`,
+    );
+  }
+
+  const good = runOxlintOnFixtures(
+    {
+      "packages/cloud/src/goodCatch.ts": [
+        "export function f() {",
+        "  try { return 1; } catch (err) { console.warn(err); return 0; }",
+        "}",
+      ].join("\n"),
+      "packages/cloud/src/__tests__/catch.test.ts": "export function t() { try { return 1; } catch {} }\n",
+      "scripts/catchScript.mjs": "export function s() { try { return 1; } catch {} }\n",
+    },
+    { "wxtz/no-empty-catch": "error" },
   );
 
   assert.equal(good.status, 0, good.output);

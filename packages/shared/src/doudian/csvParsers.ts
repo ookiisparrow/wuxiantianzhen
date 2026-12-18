@@ -546,15 +546,19 @@ function decodeCsvBytes(bytes: Uint8Array): { text: string; hadReplacement: bool
       return { text, hadReplacement: text.includes("\uFFFD") };
     }
   }
+  const decodeErrors: string[] = [];
   for (const enc of ["utf-8", "gb18030"] as const) {
     try {
       return { text: new TextDecoder(enc, { fatal: true }).decode(bytes).replace(/^\uFEFF/, ""), hadReplacement: false };
-    } catch {}
+    } catch (err) {
+      decodeErrors.push(`${enc}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   try {
     const text = new TextDecoder("gb18030").decode(bytes).replace(/^\uFEFF/, "");
     return { text, hadReplacement: text.includes("\uFFFD") };
-  } catch {
+  } catch (err) {
+    console.warn("[csvParsers] gb18030 fallback failed:", err, decodeErrors);
     const text = new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
     return { text, hadReplacement: text.includes("\uFFFD") };
   }

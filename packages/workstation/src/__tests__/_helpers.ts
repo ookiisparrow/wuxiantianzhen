@@ -213,7 +213,7 @@ export async function withWorkstationServer<T>(
   };
   try { return await fn({ ws, port, baseUrl, req }); }
   finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
     await new Promise<void>((resolve) => ws.server.close(() => resolve()));
   }
 }

@@ -221,7 +221,7 @@ test("S-09: stop() halts mid-wave dispatch & stock sync immediately, and urgentO
   try {
     assert.equal((await wsAbort.engine.executeDispatchWave({ mode: "full_auto" })).dispatchedWeavers, 1);
     assert.deepEqual(uploaded, ["YD_ZJ26201"]);
-  } finally { wsAbort.closeTransport(); wsAbort.wsHub.closeAll(); }
+  } finally { await wsAbort.closeTransport(); wsAbort.wsHub.closeAll(); }
 
   let abortStock = false;
   const touchedSkus: string[] = [];
@@ -312,7 +312,7 @@ test("S-12: OpenAPI driver checks err_no, honors allowAutoIncrease===false, pagi
     wsOpen.adapter.pullOrdersAndAftersales = async () => ({ driver: "doudian_openapi", ordersCount: 0, aftersalesCount: 0, skippedClosedAftersales: 0, highRiskMakingRefunds: [] });
     await wsOpen.engine.runOrdersAndStockCruise({ pullOnly: true });
     assert.equal(cancelCalled, 1);
-  } finally { wsOpen.closeTransport(); wsOpen.wsHub.closeAll(); }
+  } finally { await wsOpen.closeTransport(); wsOpen.wsHub.closeAll(); }
 });
 
 test("A-01: Strict origin allowlist, X-Workstation-Token on HTTP & WS, minimal /health, and cloudEndpointUrl allowlist", async () => {
@@ -511,7 +511,7 @@ test("Q-08: Self-check never caches red reports, bypasses cache on heal, reads d
     assert.ok(queueQueryShops.includes("D2"));
     assert.equal((await ws.engine.runSelfCheck({ mode: "light", force: false })).fromCache, true);
     assert.equal((await ws.engine.runSelfCheck({ mode: "light", force: false, healedNotes: ["已刷新凭证"] })).fromCache, false);
-  } finally { ws.closeTransport(); ws.wsHub.closeAll(); }
+  } finally { await ws.closeTransport(); ws.wsHub.closeAll(); }
 });
 
 test("Wave1 P0-3/P0-5/P1-2: regional CloudBase URL allowlist, multi-order WAL pending_waybill_upload + Fail-Closed crash recovery, and single tax brake", async () => {

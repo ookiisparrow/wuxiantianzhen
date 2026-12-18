@@ -22,7 +22,9 @@ createWeaverPage({
             province: addr.province || "浙江省", city: addr.city || "杭州市", district: typeof addr.district === "string" ? addr.district.trim() : "", detail: addr.detail || "",
           }
         : { contactName: this.data.contactName || user?.realName || "", contactPhone: normalizePhoneDigits(this.data.contactPhone || user?.phone || "") });
-    } catch {}
+    } catch (err) {
+      console.warn("[address] loadCurrentAddress failed:", err);
+    }
   },
 
   async onChooseWeChatAddress() {

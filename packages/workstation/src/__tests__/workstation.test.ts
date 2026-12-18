@@ -670,7 +670,7 @@ test("M11: Aftersale JSON stage classification (pending_review / confirmed / clo
     assert.equal(reportedOutcomes[1]?.outcome, "already_picked_up");
     assert.ok(ws.engine.getSnapshot().exceptions.some((e) => e.title.includes("已被揽收")));
   } finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
   }
 });
 
@@ -710,7 +710,7 @@ test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecogniz
     assert.equal(item?.status, "fail");
     assert.match(item?.summary ?? "", /未识别/);
   } finally {
-    ws.closeTransport(); ws.wsHub.closeAll();
+    await ws.closeTransport(); ws.wsHub.closeAll();
   }
 
   const badHttpTransport = makeTransport({
@@ -736,7 +736,7 @@ test("M12: probeActiveAftersalesFast and L3 self-check fail closed on unrecogniz
     assert.match(item?.summary ?? "", /完整性校验/);
     assert.doesNotMatch(item?.summary ?? "", /未识别/);
   } finally {
-    wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
+    await wsHttp.closeTransport(); wsHttp.wsHub.closeAll();
   }
 });
 

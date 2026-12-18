@@ -1,4 +1,11 @@
 import { STATE, defaultProdDraft, localStorageGet, localStorageSet } from "../f3b3Core.js";
+import { setDictEntry } from "../safeHtml.js";
+
+/** @typedef {import("../adminTypes.d.ts").ProdDraft} ProdDraft */
+/** @typedef {import("../adminTypes.d.ts").ProdDraftPart} ProdDraftPart */
+/** @typedef {import("../adminTypes.d.ts").ProdDraftRound} ProdDraftRound */
+/** @typedef {import("../adminTypes.d.ts").SafeStockPlanEntry} SafeStockPlanEntry */
+/** @typedef {import("../adminTypes.d.ts").StudioStyleItem} StudioStyleItem */
 
 export const PROD_DRAFT_KEY = "wxtz_prod_draft_v1";
 
@@ -6,39 +13,52 @@ export function saveProductDraftLocally() {
   try {
     STATE.prodDraftSavedAt = Date.now(); STATE.prodDraftRestored = false;
     localStorageSet(PROD_DRAFT_KEY, JSON.stringify({ prod: STATE.prod, activeProdKey: STATE.activeProdKey || "", savedAt: STATE.prodDraftSavedAt }));
-  } catch {}
+  } catch (err) {
+    console.warn("[admin] saveProductDraftLocally failed:", err);
+  }
 }
 
 export const clearProductDraftLocally = () => { STATE.prodDraftSavedAt = 0; STATE.prodDraftRestored = false; localStorageSet(PROD_DRAFT_KEY, ""); };
 
 export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
   try {
-    const raw = localStorageGet(PROD_DRAFT_KEY), parsed = raw ? JSON.parse(raw) : null;
-    if (!parsed?.prod || typeof parsed.prod !== "object") return false;
+    const raw = localStorageGet(PROD_DRAFT_KEY);
+    /** @type {{ prod?: unknown; activeProdKey?: unknown; savedAt?: unknown } | null} */
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed?.prod || typeof parsed.prod !== "object" || Array.isArray(parsed.prod)) return false;
     const savedKey = typeof parsed.activeProdKey === "string" ? parsed.activeProdKey : "";
     if (onlyUnsavedNew && savedKey) return false;
-    const base = defaultProdDraft(), sp = parsed.prod;
+    const base = defaultProdDraft();
+    const sp = /** @type {Record<string, unknown>} */ (parsed.prod);
+    /** @param {unknown} v @param {number} fb @param {number} [min] @returns {number} */
     const finiteNum = (v, fb, min = 0) => {
       const n = Number(v);
       return Number.isFinite(n) && n >= min ? n : fb;
     };
+    /** @param {unknown} v @param {number} fb @param {number} [min] @returns {number} */
     const finiteInt = (v, fb, min = 0) => Math.floor(finiteNum(v, fb, min));
+    /** @param {unknown} v @param {string} fb @returns {string} */
+    const strVal = (v, fb) => (typeof v === "string" ? v : fb);
+    /** @param {unknown} v @param {boolean} fb @returns {boolean} */
+    const boolVal = (v, fb) => (typeof v === "boolean" ? v : fb);
+    /** @type {Record<string, number>} */
     const cleanSelectedYarns = {};
     if (sp.selectedYarns && typeof sp.selectedYarns === "object" && !Array.isArray(sp.selectedYarns)) {
       for (const [k, v] of Object.entries(sp.selectedYarns)) {
         const g = Number(v);
-        if (typeof k === "string" && k.trim() && Number.isFinite(g) && g > 0) cleanSelectedYarns[k] = g;
+        if (typeof k === "string" && k.trim() && Number.isFinite(g) && g > 0) setDictEntry(cleanSelectedYarns, k, g);
       }
     }
+    /** @type {ProdDraftPart[]} */
     const cleanParts = Array.isArray(sp.parts) && sp.parts.length
       ? sp.parts
-        .filter((pt) => pt && typeof pt === "object")
+        .filter(/** @returns {pt is Record<string, unknown>} */ (pt) => Boolean(pt && typeof pt === "object" && !Array.isArray(pt)))
         .map((pt, idx) => ({
           name: typeof pt.name === "string" && pt.name.trim() ? pt.name : `部位${idx + 1}`,
           rounds: Array.isArray(pt.rounds) && pt.rounds.length
             ? pt.rounds
-              .filter((rd) => rd && typeof rd === "object")
-              .map((rd, rIdx) => ({
+              .filter(/** @returns {rd is Record<string, unknown>} */ (rd) => Boolean(rd && typeof rd === "object" && !Array.isArray(rd)))
+              .map(/** @returns {ProdDraftRound} */ (rd, rIdx) => ({
                 r: typeof rd.r === "string" ? rd.r : `R${rIdx + 1}`,
                 text: typeof rd.text === "string" ? rd.text : "",
                 sts: finiteInt(rd.sts, 0, 0),
@@ -50,7 +70,10 @@ export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
       : base.parts;
     const safeParts = cleanParts.length ? cleanParts : base.parts;
     STATE.prod = {
-      ...base, ...sp,
+      title: strVal(sp.title, base.title),
+      skuCode: strVal(sp.skuCode, base.skuCode),
+      patternId: strVal(sp.patternId, base.patternId),
+      shipMode: strVal(sp.shipMode, base.shipMode),
       standardMin: finiteInt(sp.standardMin, base.standardMin, 1),
       priceYuan: finiteNum(sp.priceYuan, base.priceYuan, 0),
       craftFeeYuan: finiteNum(sp.craftFeeYuan, base.craftFeeYuan, 0),
@@ -58,19 +81,31 @@ export function restoreProductDraftLocally({ onlyUnsavedNew = false } = {}) {
       wasteRateBp: finiteInt(sp.wasteRateBp, base.wasteRateBp, 0),
       shipShareYuan: finiteNum(sp.shipShareYuan, base.shipShareYuan, 0),
       accessoryYuan: finiteNum(sp.accessoryYuan, base.accessoryYuan, 0),
+      enableCustom: boolVal(sp.enableCustom, base.enableCustom),
       customExtraYuan: finiteNum(sp.customExtraYuan, base.customExtraYuan, 0),
       customCraftBonusYuan: finiteNum(sp.customCraftBonusYuan, base.customCraftBonusYuan, 0),
+      isZeroProfitSku: boolVal(sp.isZeroProfitSku, base.isZeroProfitSku),
+      autoSyncDoudianStock: boolVal(sp.autoSyncDoudianStock, base.autoSyncDoudianStock),
+      isCreatorCollab: boolVal(sp.isCreatorCollab, base.isCreatorCollab),
+      creatorName: strVal(sp.creatorName, base.creatorName),
       royaltyYuan: finiteNum(sp.royaltyYuan, base.royaltyYuan, 0),
       trafficPct: finiteNum(sp.trafficPct, base.trafficPct, 0),
+      qcOwner: strVal(sp.qcOwner, base.qcOwner),
+      douyinTemplateId: strVal(sp.douyinTemplateId, base.douyinTemplateId),
+      leafCategoryId: strVal(sp.leafCategoryId, base.leafCategoryId),
+      publishMode: strVal(sp.publishMode, base.publishMode),
+      selectedYarns: Object.keys(cleanSelectedYarns).length ? cleanSelectedYarns : base.selectedYarns,
       activePartIdx: Math.min(safeParts.length - 1, finiteInt(sp.activePartIdx, 0, 0)),
       curPreviewRound: finiteInt(sp.curPreviewRound, 0, 0),
-      selectedYarns: Object.keys(cleanSelectedYarns).length ? cleanSelectedYarns : base.selectedYarns,
       parts: safeParts,
     };
     STATE.activeProdKey = savedKey; STATE.prodDraftSavedAt = Number(parsed.savedAt) || Date.now();
     STATE.prodDraftRestored = true; STATE.prodNameError = "";
     return true;
-  } catch { return false; }
+  } catch (err) {
+    console.warn("[admin] restoreProductDraftLocally failed:", err);
+    return false;
+  }
 }
 
 export function initFreshProductDraft() {
@@ -93,8 +128,15 @@ export function buildUnifiedCatalogPayload() {
       ...(rd.note ? { note: String(rd.note).trim() } : {}), ...(rd.videoId ? { videoId: String(rd.videoId).trim() } : {}),
     })),
   }));
-  const shipMode = { presale_7: { kind: "presale", days: 7 }, spot_48: { kind: "spot", hours: 48 }, spot_24: { kind: "spot", hours: 24 } }[p.shipMode] || { kind: "presale", days: 5 };
+  const shipModeMap = new Map([
+    ["presale_7", { kind: "presale", days: 7 }],
+    ["spot_48", { kind: "spot", hours: 48 }],
+    ["spot_24", { kind: "spot", hours: 24 }],
+  ]);
+  const shipMode = shipModeMap.get(p.shipMode) || { kind: "presale", days: 5 };
+  /** @param {unknown} v @param {number} fb @returns {number} */
   const num = (v, fb) => (v === "" || v === null || v === undefined || !Number.isFinite(Number(v)) ? fb : Number(v));
+  /** @param {unknown} v @param {number} fb @param {number} [min] @returns {number} */
   const fen = (v, fb, min = 0) => Math.max(min, Math.round(num(v, fb) * 100));
   return {
     patternPayload: { _id: patternId, skuCode, version: 1, status: "approved", parts },
@@ -112,6 +154,10 @@ export function buildUnifiedCatalogPayload() {
   };
 }
 
+/**
+ * @param {ReturnType<typeof buildUnifiedCatalogPayload>["publishPayload"]} pub
+ * @param {Record<string, SafeStockPlanEntry> | null | undefined} plan
+ */
 export function buildProductXlsxSpec(pub, plan) {
   const sp = plan?.[pub.skuCode], stock = sp && Number.isFinite(Number(sp.totalSafeQty)) ? Math.max(0, Math.floor(Number(sp.totalSafeQty))) : 0;
   const custSp = plan?.[`${pub.skuCode}-CUST`];
@@ -130,13 +176,16 @@ export function buildProductXlsxSpec(pub, plan) {
   };
 }
 
+/** @param {Record<string, SafeStockPlanEntry> | null | undefined} plan */
 export function buildStockXlsxTargets(plan) {
   const styles = Array.isArray(STATE.studioAssets?.styles) ? STATE.studioAssets.styles : [];
+  /** @type {Map<string, StudioStyleItem>} */
   const styleBySku = new Map();
   for (const st of styles) {
     const code = String(st?._id || st?.skuCode || "").trim();
     if (code) styleBySku.set(code, st);
   }
+  /** @type {Map<string, number>} */
   const shelfBySku = new Map();
   for (const d of Array.isArray(STATE.wsSnapshot?.lastStockSync?.details) ? STATE.wsSnapshot.lastStockSync.details : []) {
     const code = String(d?.skuCode || "").trim();

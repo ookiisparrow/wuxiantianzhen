@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type {
+  DoudianOutboundOrderId,
+  DoudianRealSkuOrderId,
+  DoudianShopOrderId,
+  DoudianSyntheticSlotId,
+} from "@wxtz/shared";
 import { loadEffectiveLocators } from "../ariaHealer.ts";
 import { BrowserSession, type BrowserLockToken } from "../browserSession.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
@@ -407,7 +413,7 @@ void test("Workstation architecture guard: BrowserSession has single-owner wirin
       });
     });
   } finally {
-    await engine.dispose();
+    engine.dispose();
   }
 
   // Runtime behavior proof: explicitly passing a distinct BrowserSession throws BROWSER_SESSION_SPLIT_OWNER
@@ -737,10 +743,6 @@ void test("Workstation architecture guard: DoudianOutboundOrderId blocks Doudian
     parseDoudianExternalOrderId,
     toOutboundDoudianOrderId,
   } = await import("@wxtz/shared");
-  type DoudianOutboundOrderId = import("@wxtz/shared").DoudianOutboundOrderId;
-  type DoudianSyntheticSlotId = import("@wxtz/shared").DoudianSyntheticSlotId;
-  type DoudianShopOrderId = import("@wxtz/shared").DoudianShopOrderId;
-  type DoudianRealSkuOrderId = import("@wxtz/shared").DoudianRealSkuOrderId;
 
   // Compile-time type proof: synthetic slot ID MUST NOT be assignable to DoudianOutboundOrderId
   const parsedSynth = parseDoudianExternalOrderId("6948500000000000300_2", "6948500000000000300");

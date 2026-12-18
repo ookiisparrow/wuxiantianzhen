@@ -170,13 +170,13 @@ export function getReviewerSession(): ReviewerSession | null {
 export function saveReviewerSession(session: ReviewerSession): void {
   const gd = getGd();
   if (gd) gd.reviewerSession = session;
-  try { wx?.setStorageSync?.(REVIEWER_SESSION_KEY, session); } catch {}
+  try { wx?.setStorageSync?.(REVIEWER_SESSION_KEY, session); } catch (err) { console.warn("[cloud] saveReviewerSession storage failed:", err); }
 }
 
 export function clearReviewerSession(): void {
   const gd = getGd();
   if (gd) gd.reviewerSession = null;
-  try { wx?.removeStorageSync?.(REVIEWER_SESSION_KEY); } catch {}
+  try { wx?.removeStorageSync?.(REVIEWER_SESSION_KEY); } catch (err) { console.warn("[cloud] clearReviewerSession storage failed:", err); }
 }
 
 export function callReviewerCloud<T = Record<string, unknown>, A extends string = string>(action: A & (string extends A ? unknown : ReviewerCloudAction), payload: Record<string, unknown> = {}, opts: { silent?: boolean } = {}): Promise<T> {
@@ -213,17 +213,17 @@ export function accumulateWeaverSubscribeQuota(options: { force?: boolean; coold
     const activeIds = allIds.filter((id) => items[id] !== "reject" && items[id] !== "ban");
     if ((cache?.synced === true && cache.mainSwitch === false) || !activeIds.length) {
       if (options.force && wx?.openSetting) {
-        try { wx.openSetting({ withSubscriptions: true, complete: () => { void refreshWeaverSubscribeState(); resolve(false); } }); return; } catch {}
+        try { wx.openSetting({ withSubscriptions: true, complete: () => { void refreshWeaverSubscribeState(); resolve(false); } }); return; } catch (err) { console.warn("[cloud] wx.openSetting failed:", err); }
       }
       return resolve(false);
     }
     if (!(cache?.synced === true && activeIds.every((id) => items[id] === "accept"))) {
       const now = Date.now();
       let last = Number(gd?._lastSubscribePromptAt || 0);
-      if (last <= 0) { try { last = Number(wx?.getStorageSync?.(SUB_LAST_PROMPT_KEY) || 0); if (last > 0 && gd) gd._lastSubscribePromptAt = last; } catch {} }
+      if (last <= 0) { try { last = Number(wx?.getStorageSync?.(SUB_LAST_PROMPT_KEY) || 0); if (last > 0 && gd) gd._lastSubscribePromptAt = last; } catch (err) { console.warn("[cloud] getStorageSync subscribe prompt failed:", err); } }
       if (!options.force && last > 0 && now - last < (options.cooldownMs ?? SUB_COOLDOWN_MS)) return resolve(false);
       if (gd) gd._lastSubscribePromptAt = now;
-      try { wx?.setStorageSync?.(SUB_LAST_PROMPT_KEY, now); } catch {}
+      try { wx?.setStorageSync?.(SUB_LAST_PROMPT_KEY, now); } catch (err) { console.warn("[cloud] setStorageSync subscribe prompt failed:", err); }
     }
     let settled = false;
     const finish = (accepted: boolean) => { if (!settled) { settled = true; void refreshWeaverSubscribeState(); resolve(accepted); } };
@@ -269,7 +269,7 @@ export async function uploadWeaverImage(filePath: string, cloudPath: string): Pr
   if (dev?.enabled && (dev.devOrigin || dev.apiUrl)) {
     const origin = dev.devOrigin || String(dev.apiUrl).replace(/\/wxtz-api\/?$/, "");
     let base64 = "";
-    try { const fsm = wx.getFileSystemManager?.(); if (fsm && filePath) base64 = String(fsm.readFileSync(filePath, "base64") || ""); } catch {}
+    try { const fsm = wx.getFileSystemManager?.(); if (fsm && filePath) base64 = String(fsm.readFileSync(filePath, "base64") || ""); } catch (err) { console.warn("[cloud] readFileSync failed before dev upload:", err); }
     const res: CloudResult<{ fileID?: string }> & { fileID?: string } = await postLocalDev<{ fileID?: string }>(`${origin}/__dev/upload`, { fileName: cloudPath.split("/").pop() || "photo.jpg", base64 });
     const fileID = (typeof res.fileID === "string" ? res.fileID : "") || res?.data?.fileID;
     if (!res.ok || !fileID) throw apiErr(res.message || "本地图片上传失败", res.code);

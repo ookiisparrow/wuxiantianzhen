@@ -337,7 +337,7 @@ async function notifyWeaverQcResultBestEffort(
         thing2: { value: (approved ? "请尽快贴袋码封袋寄出" : (rejectReason || "请按审核意见调整")).slice(0, 20) },
       },
     });
-  } catch { /* best-effort subscribe notification */ }
+  } catch (err) { console.warn("[fulfillment] subscribe notification failed:", err); }
 }
 export async function submitReviewerDecision(
   db: DbAdapter, params: { reviewId: string; reviewerId: string; callerWeaverUserId?: string; tokenVersion?: number; verdict: ReviewVerdict; partTags?: string[]; dwellMs: number; notifyPort?: NotificationPort; nowUtcMs?: number },

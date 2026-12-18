@@ -32,8 +32,8 @@ createWeaverPage({
     if (Object.keys(patch).length) this.setData(patch);
   },
   onShow() { void this.loadTickets(); },
-  onHide() { if (this.data.recording) { try { this._recorder?.stop(); } catch {} this.setData({ recording: false }); } },
-  onUnload() { if (this.data.recording) try { this._recorder?.stop(); } catch {} },
+  onHide() { if (this.data.recording) { try { this._recorder?.stop(); } catch (err) { console.warn("[tickets] recorder.stop failed onHide:", err); } this.setData({ recording: false }); } },
+  onUnload() { if (this.data.recording) try { this._recorder?.stop(); } catch (err) { console.warn("[tickets] recorder.stop failed onUnload:", err); } },
 
   async loadTickets() {
     const isStale = nextReqSeq(this);

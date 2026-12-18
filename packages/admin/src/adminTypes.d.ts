@@ -53,6 +53,18 @@ export interface AdminInboxTaskRaw {
   amountFen?: number;
   reason?: string;
   orderIds?: string[];
+  aftersaleNote?: string;
+  aftersaleReturnTrackingNo?: string;
+  courierName?: string;
+  courierPhone?: string;
+  stationPhone?: string;
+  safeProofText?: string;
+  craftFeeFen?: number;
+  duplicateFlag?: boolean;
+  skuName?: string;
+  skuCode?: string;
+  sampleTrackingNo?: string;
+  sampleShippingMode?: string;
   [key: string]: unknown;
 }
 
@@ -89,6 +101,7 @@ export interface AdminDispatchPackage {
   orderIds?: string[];
   skuSummary?: string;
   weaverNo?: string;
+  manualHoldReason?: string;
   preferJdUrgentRelay?: boolean;
   promisedShipDeadlineAt?: number;
   doudianRiskTags?: string[];
@@ -151,6 +164,7 @@ export interface AdminReturnStationItem {
   skuCode?: string;
   returnAdvanceFen?: number;
   returnBalanceFen?: number;
+  returnStationStatus?: string;
   [key: string]: unknown;
 }
 
@@ -162,6 +176,9 @@ export interface AdminCourierClaim {
 
 export interface AdminPendingRefund {
   _id: string;
+  orderId?: string;
+  packageId?: string;
+  trigger?: string;
   amountFen?: number;
   reason?: string;
   [key: string]: unknown;
@@ -230,6 +247,7 @@ export interface AdminBagStickersSummary {
     weaverId: string;
     weaverNo?: string;
     name?: string;
+    realName?: string;
     unusedCount?: number;
     [key: string]: unknown;
   }>;
@@ -237,6 +255,9 @@ export interface AdminBagStickersSummary {
     weaverId: string;
     weaverNo?: string;
     name?: string;
+    realName?: string;
+    status?: string;
+    remainingCount?: number;
     unusedCount?: number;
     [key: string]: unknown;
   }>;
@@ -428,6 +449,7 @@ export interface AdminWeaver {
   region?: string;
   pool?: string;
   shippingMode?: string;
+  acceptingOrders?: boolean;
   doudianAddrSyncState?: string;
   doudianAddressAlias?: string;
   creditScore: number;
@@ -484,8 +506,15 @@ export interface AdminTicket {
   _id: string;
   status?: string;
   type?: string;
+  role?: string;
+  userId?: string;
+  relatedId?: string;
   title?: string;
   content?: string;
+  reply?: string;
+  adminReply?: string;
+  createdAt?: number;
+  updatedAt?: number;
   orderId?: string;
   externalOrderId?: string;
   senderName?: string;
@@ -543,10 +572,12 @@ export interface SelfCheckReport {
 }
 
 export interface WorkstationExceptionCard {
-  id: string;
+  id?: string;
   kind: string;
+  severity?: string;
   title?: string;
   detail?: string;
+  evidenceCopy?: string;
   weaverId?: string;
   weaverNo?: string;
   suggestedFreightFen?: number;
@@ -588,7 +619,21 @@ export interface WorkstationRiskPaused {
   source?: string;
   kind?: string;
   reason?: string;
+  exportPageUrl?: string;
   [key: string]: unknown;
+}
+
+export interface DualEnvState {
+  kind: string;
+  webMode: DbMode | string;
+  wsOnline: boolean;
+  wsStage: AdminEnvStage | string;
+  wsEndpointUrl: string;
+  wsEndpointShort: string;
+  prodLocked: boolean;
+  hasProdRefresh: boolean;
+  heartbeatStale: boolean;
+  heartbeatAgeMin: number;
 }
 
 export interface WorkstationSnapshot {

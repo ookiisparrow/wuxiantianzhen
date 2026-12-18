@@ -56,7 +56,7 @@ export function verifyAndDecryptWxPayV3EnvelopeWithKeys(params: {
   let lastErr: unknown;
   for (const key of orderVerifierKeys(usable, incomingSerial)) {
     let sigOk = false;
-    try { const v = crypto.createVerify("RSA-SHA256"); v.update(signMessage, "utf8"); v.end(); sigOk = v.verify(getCachedPublicKey(key.platformPublicKeyPem), sigBuf); } catch {}
+    try { const v = crypto.createVerify("RSA-SHA256"); v.update(signMessage, "utf8"); v.end(); sigOk = v.verify(getCachedPublicKey(key.platformPublicKeyPem), sigBuf); } catch (err) { console.warn("[webhooks] RSA-SHA256 verify error:", err); }
     if (!sigOk) { lastErr = new AppError(ERROR_CODES.FORBIDDEN, "微信支付回调 RSA-SHA256 签名校验失败"); continue; }
     const keyBuf = Buffer.from(key.apiV3Key, "utf8");
     if (keyBuf.length !== 32) { lastErr = new AppError(ERROR_CODES.VALIDATION_ERROR, "微信支付 APIv3 密钥长度必须为 32 字节"); continue; }

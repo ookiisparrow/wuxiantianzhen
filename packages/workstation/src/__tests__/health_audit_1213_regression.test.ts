@@ -321,7 +321,7 @@ test("[W-F4, W-F5, W-F6, W-F7ab, W-F10, W-F11b] Ambiguous RPC targets, WAL corru
   assert.equal(rpcRes.ambiguous, true);
   assert.deepEqual(rpcRes.failedOrderIds, ["6948000000000001001"]);
 
-  withTempDir("wxtz-wf6-", (dir) => {
+  await withTempDir("wxtz-wf6-", (dir) => {
     const walPath = path.join(dir, "wal.json");
     fs.writeFileSync(
       walPath,

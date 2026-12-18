@@ -7,8 +7,21 @@ import {
   normalizeCarrierCodeForCsv,
   normalizeCstBillTimeText,
 } from "./sharedDoudianRules.js";
+import { setDictEntry } from "./safeHtml.js";
 
-const cols = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.split("|")]));
+/** @typedef {import("./douyinCsvParse.d.ts").DouyinOrderRow} DouyinOrderRow */
+/** @typedef {import("./douyinCsvParse.d.ts").DouyinRefundRow} DouyinRefundRow */
+/** @typedef {import("./douyinCsvParse.d.ts").DouyinClosedRefundEntry} DouyinClosedRefundEntry */
+/** @typedef {import("./douyinCsvParse.d.ts").DouyinParcelLogisticsRow} DouyinParcelLogisticsRow */
+/** @typedef {import("./douyinCsvParse.d.ts").DouyinShippingBillRow} DouyinShippingBillRow */
+/** @typedef {Uint8Array | ArrayBuffer | ArrayBufferView} BinaryInput */
+
+/**
+ * @template {Record<string, string>} T
+ * @param {T} o
+ * @returns {{ [K in keyof T]: string[] }}
+ */
+const cols = (o) => /** @type {{ [K in keyof T]: string[] }} */ (Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v.split("|")])));
 const ORDER_COLS = cols({
   externalOrderId: "子订单编号|子订单号|主订单编号|订单编号|订单号", parentExternalOrderId: "主订单编号|父订单编号",
   skuCode: "商家编码|商品编码|SKU编码|款号", qty: "商品数量|购买数量|数量",
@@ -44,17 +57,26 @@ const RE = {
   addrModYes: /^(?:是|已修改|true|1)$/i,
   rph: /<rPh\b[^>]*>[\s\S]*?<\/rPh>/g, xmlT: /<t\b[^>]*>([\s\S]*?)<\/t>/g,
 };
+/** @param {string} text @returns {string[]} */
 const extractOrderRiskTags = (text) => extractDoudianOrderTags(text);
+/** @param {readonly string[]} cells @returns {boolean} */
 const isSummaryRow = (cells) => {
   const first = (Array.isArray(cells) ? cells : []).map(clean).find(Boolean);
   return Boolean(first && RE.summaryLabel.test(first));
 };
+/** @type {Record<string, string>} */
 const XML_ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
 const MAX_XLSX_MB = 50, MAX_XLSX_BYTES = MAX_XLSX_MB * 1024 * 1024, MAX_XLSX_COL = 1024;
+/** @param {BinaryInput} b @returns {Uint8Array} */
 const toU8 = (b) => (b instanceof Uint8Array ? b : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b));
+/** @param {unknown} v @returns {string} */
 const clean = (v) => String(v ?? "").trim().replace(/^="?(.*?)"?$/s, "$1").replace(/\t/g, "").trim();
+/** @param {readonly string[]} cells @param {number | undefined} col @returns {string} */
 const optCell = (cells, col) => (col !== undefined ? clean(cells[col]) : "");
+/** @param {readonly string[]} cells @param {number | undefined} col @returns {string} */
+const rawCell = (cells, col) => (col !== undefined ? (cells[col] ?? "") : "");
 
+/** @param {BinaryInput} bytes @returns {string} */
 export function decodeCsvBytes(bytes) {
   const u8 = toU8(bytes);
   if (u8.byteLength >= 2) {
@@ -62,15 +84,21 @@ export function decodeCsvBytes(bytes) {
     if (u8[0] === 0xfe && u8[1] === 0xff) return new TextDecoder("utf-16be").decode(u8).replace(/^\uFEFF/, "");
   }
   for (const enc of ["utf-8", "gb18030"]) {
-    try { return new TextDecoder(enc, { fatal: true }).decode(u8).replace(/^\uFEFF/, ""); } catch {}
+    try { return new TextDecoder(enc, { fatal: true }).decode(u8).replace(/^\uFEFF/, ""); }
+    catch (err) { if (enc === "gb18030") console.warn("[csv] fatal gb18030 decode failed, falling back to gbk:", err); }
   }
   try { return new TextDecoder("gb18030").decode(u8).replace(/^\uFEFF/, ""); }
   catch { return new TextDecoder("gbk").decode(u8).replace(/^\uFEFF/, ""); }
 }
 
+/** @param {string} text @returns {string[][]} */
 export function parseCsvText(text) {
-  const src = String(text ?? ""), len = src.length, rows = [];
-  let row = [], i = 0;
+  const src = String(text ?? ""), len = src.length;
+  /** @type {string[][]} */
+  const rows = [];
+  /** @type {string[]} */
+  let row = [];
+  let i = 0;
   const pushRow = () => { if (row.some((c) => c.trim())) rows.push(row); row = []; };
   const scanDelim = () => {
     const start = i;
@@ -105,20 +133,34 @@ export function parseCsvText(text) {
   return rows;
 }
 
+/** @param {string} id @returns {boolean} */
 export function isBadOrderId(id) {
   return isCorruptedExcelOrderId(id);
 }
 
+/**
+ * @template {Record<string, readonly string[]>} S
+ * @param {readonly string[]} header
+ * @param {S} spec
+ * @param {ReadonlyArray<keyof S & string> | null} req
+ * @param {string} prefix
+ * @returns {{ idx: Map<keyof S & string, number>; missing: string[] }}
+ */
 function resolveCols(header, spec, req, prefix) {
-  const idx = {}, missing = [], norm = header.map(clean);
-  for (const [k, aliases] of Object.entries(spec)) {
+  /** @type {Map<keyof S & string, number>} */
+  const idx = new Map();
+  /** @type {string[]} */
+  const missing = [];
+  const norm = header.map(clean);
+  for (const [k, aliases] of /** @type {Array<[keyof S & string, readonly string[]]>} */ (Object.entries(spec))) {
     const pos = aliases.map((a) => norm.indexOf(a)).find((p) => p >= 0) ?? -1;
-    if (pos >= 0) idx[k] = pos;
+    if (pos >= 0) idx.set(k, pos);
     else if (!req || req.includes(k)) missing.push(`${prefix}${k}（可用列名：${aliases.join("/")}）`);
   }
   return { idx, missing };
 }
 
+/** @param {unknown} raw @param {boolean} signed @returns {number} */
 function parseYuan(raw, signed) {
   const s = clean(raw).replace(/[¥￥,，\s]/g, "");
   if (!s || (!signed && (s[0] === "+" || s[0] === "-"))) return NaN;
@@ -131,21 +173,33 @@ function parseYuan(raw, signed) {
   const num = Number(s), scaled = num * 100, rounded = Math.round(scaled);
   return Number.isFinite(num) && (signed || num >= 0) && Number.isSafeInteger(rounded) && Math.abs(scaled - rounded) < 1e-6 ? rounded || 0 : NaN;
 }
+/** @param {unknown} raw @returns {number} */
 export const yuanToFen = (raw) => parseYuan(raw, false);
+/** @param {unknown} raw @returns {number} */
 export const signedYuanToFen = (raw) => parseYuan(raw, true);
 
+/**
+ * @param {string[][]} table
+ * @returns {{ rows: DouyinOrderRow[]; errors: string[]; warnings?: string[] }}
+ */
 export function mapDouyinOrderRows(table) {
   if (table.length < 2) return { rows: [], errors: ["订单表为空或只有表头"] };
-  const req = ["externalOrderId", "skuCode", "qty", "paid", "province", "city", "maskedName", "maskedPhone"];
+  const req = /** @type {const} */ (["externalOrderId", "skuCode", "qty", "paid", "province", "city", "maskedName", "maskedPhone"]);
   const { idx, missing } = resolveCols(table[0], ORDER_COLS, req, "订单表缺少列：");
   if (missing.length) return { rows: [], errors: missing };
-  const rows = [], errors = [], warnings = [];
+  /** @type {DouyinOrderRow[]} */
+  const rows = [];
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {string[]} */
+  const warnings = [];
   let skippedNonPendingCount = 0;
+  /** @type {string[]} */
   const nonPendingSamples = [];
   for (let i = 1; i < table.length; i++) {
     const c = table[i], line = i + 1;
     if (isSummaryRow(c)) continue;
-    const orderStatus = optCell(c, idx.orderStatus), aftersaleStatus = optCell(c, idx.aftersaleStatus);
+    const orderStatus = optCell(c, idx.get("orderStatus")), aftersaleStatus = optCell(c, idx.get("aftersaleStatus"));
     const statusDecision = classifyDoudianOrderStatus(undefined, orderStatus);
     if (statusDecision === "closed") continue;
     if (statusDecision === "non_pending") {
@@ -154,6 +208,7 @@ export function mapDouyinOrderRows(table) {
       continue;
     }
     if (!RE.closedOk.test(aftersaleStatus) && RE.orderAftersaleRefunded.test(aftersaleStatus)) continue;
+    /** @type {"pending_review" | undefined} */
     let aftersaleHoldStage;
     if (aftersaleStatus && !/^(?:-|–|—|--|无|无售后|未申请|暂无)$/i.test(aftersaleStatus)) {
       const asCls = classifyDoudianAftersaleStage(undefined, aftersaleStatus);
@@ -164,21 +219,21 @@ export function mapDouyinOrderRows(table) {
         errors.push(`订单表第 ${line} 行售后状态无法识别（Fail-Closed）：${aftersaleStatus}`);
       }
     }
-    const externalOrderId = clean(c[idx.externalOrderId]);
-    const parentId = optCell(c, idx.parentExternalOrderId), skuCode = clean(c[idx.skuCode]);
-    const qty = Number(clean(c[idx.qty])), paidFen = yuanToFen(c[idx.paid]), trackingNo = optCell(c, idx.trackingNo);
-    const buyerNote = optCell(c, idx.buyerNote), rawTags = optCell(c, idx.doudianRiskTags), addressModified = optCell(c, idx.addressModified);
-    const orderType = optCell(c, idx.orderType);
+    const externalOrderId = optCell(c, idx.get("externalOrderId"));
+    const parentId = optCell(c, idx.get("parentExternalOrderId")), skuCode = optCell(c, idx.get("skuCode"));
+    const qty = Number(optCell(c, idx.get("qty"))), paidFen = yuanToFen(rawCell(c, idx.get("paid"))), trackingNo = optCell(c, idx.get("trackingNo"));
+    const buyerNote = optCell(c, idx.get("buyerNote")), rawTags = optCell(c, idx.get("doudianRiskTags")), addressModified = optCell(c, idx.get("addressModified"));
+    const orderType = optCell(c, idx.get("orderType"));
     const saleModeHint = `${orderType} ${rawTags}`.trim();
     const saleMode = /预售|presale/i.test(saleModeHint)
-      ? "presale"
+      ? /** @type {const} */ ("presale")
       : /现货|当日发|48小时内发货|普通订单|spot/i.test(saleModeHint)
-        ? "spot"
+        ? /** @type {const} */ ("spot")
         : undefined;
-    const promisedCell = idx.promisedShipDeadlineAt !== undefined ? optCell(c, idx.promisedShipDeadlineAt) : "";
+    const promisedCell = idx.has("promisedShipDeadlineAt") ? optCell(c, idx.get("promisedShipDeadlineAt")) : "";
     const promisedRaw = promisedCell ? parseCstDateTimeMs(promisedCell) : undefined;
     if (Number.isNaN(promisedRaw)) {
-      errors.push(`订单表第 ${line} 行承诺发货时间格式非法：${c[idx.promisedShipDeadlineAt] ?? ""}`);
+      errors.push(`订单表第 ${line} 行承诺发货时间格式非法：${rawCell(c, idx.get("promisedShipDeadlineAt"))}`);
     }
     const promisedShipDeadlineAt = typeof promisedRaw === "number" && Number.isFinite(promisedRaw) ? promisedRaw : undefined;
     const riskTagList = rawTags
@@ -186,14 +241,14 @@ export function mapDouyinOrderRows(table) {
       : [];
     if (RE.addrModYes.test(addressModified) || /已修改/.test(addressModified)) riskTagList.push("已改地址");
     const doudianRiskTags = [...new Set(riskTagList)];
-    if (isBadOrderId(externalOrderId)) errors.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${c[idx.externalOrderId] ?? ""}`);
-    if (parentId && isBadOrderId(parentId)) errors.push(`订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${c[idx.parentExternalOrderId] ?? ""}`);
+    if (isBadOrderId(externalOrderId)) errors.push(`订单表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${rawCell(c, idx.get("externalOrderId"))}`);
+    if (parentId && isBadOrderId(parentId)) errors.push(`订单表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${rawCell(c, idx.get("parentExternalOrderId"))}`);
     if (!skuCode) errors.push(`订单表第 ${line} 行商家编码为空`);
-    if (!Number.isSafeInteger(qty) || qty <= 0) errors.push(`订单表第 ${line} 行数量非法：${c[idx.qty]}`);
-    if (!Number.isSafeInteger(paidFen) || paidFen < 0) errors.push(`订单表第 ${line} 行金额非法：${c[idx.paid]}`);
+    if (!Number.isSafeInteger(qty) || qty <= 0) errors.push(`订单表第 ${line} 行数量非法：${rawCell(c, idx.get("qty"))}`);
+    if (!Number.isSafeInteger(paidFen) || paidFen < 0) errors.push(`订单表第 ${line} 行金额非法：${rawCell(c, idx.get("paid"))}`);
     rows.push({
-      externalOrderId, skuCode, qty, paidFen, province: clean(c[idx.province]), city: clean(c[idx.city]),
-      maskedName: clean(c[idx.maskedName]), maskedPhone: clean(c[idx.maskedPhone]),
+      externalOrderId, skuCode, qty, paidFen, province: optCell(c, idx.get("province")), city: optCell(c, idx.get("city")),
+      maskedName: optCell(c, idx.get("maskedName")), maskedPhone: optCell(c, idx.get("maskedPhone")),
       ...(parentId && parentId !== externalOrderId ? { parentExternalOrderId: parentId } : {}),
       ...(promisedShipDeadlineAt !== undefined ? { promisedShipDeadlineAt } : {}),
       ...(saleMode ? { saleMode } : {}),
@@ -216,46 +271,63 @@ export function mapDouyinOrderRows(table) {
     : { rows, errors: [], ...(warnings.length ? { warnings } : {}) };
 }
 
+/** @param {string} raw */
 export function classifyRefundStatus(raw) {
   return classifyDoudianAftersaleStage(undefined, raw);
 }
 
+/** @param {DouyinRefundRow | undefined} prev @param {DouyinRefundRow} next @returns {boolean} */
 function shouldReplaceRefundRow(prev, next) {
   return !prev || (prev.stage === "pending_review" && next.stage === "confirmed") || (prev.refundStatus === "refunding" && next.refundStatus === "refunded");
 }
 
+/**
+ * @param {string[][]} table
+ * @returns {{ rows: DouyinRefundRow[]; closedRefundExternalIds: string[]; closedRefundEntries: DouyinClosedRefundEntry[]; errors: string[]; skippedClosedCount: number }}
+ */
 export function mapDouyinRefundRows(table) {
-  const empty = (errors = []) => ({ rows: [], closedRefundExternalIds: [], errors, skippedClosedCount: 0 });
+  /** @param {string[]} [errors] */
+  const empty = (errors = []) => ({ rows: [], closedRefundExternalIds: [], closedRefundEntries: [], errors, skippedClosedCount: 0 });
   if (table.length < 2) return empty();
   const { idx, missing } = resolveCols(table[0], REFUND_COLS, ["externalOrderId", "refundStatus"], "售后表缺少列：");
   if (missing.length) return empty(missing);
-  const byOrder = new Map(), errors = [], closedEntries = [], activeOrderIds = new Set(), activeAllIds = new Set();
+  /** @type {Map<string, DouyinRefundRow>} */
+  const byOrder = new Map();
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Array<{ extId: string; parent?: string }>} */
+  const closedEntries = [];
+  /** @type {Set<string>} */
+  const activeOrderIds = new Set();
+  /** @type {Set<string>} */
+  const activeAllIds = new Set();
   let skippedClosedCount = 0;
   for (let i = 1; i < table.length; i++) {
     const c = table[i], line = i + 1;
     if (isSummaryRow(c)) continue;
-    const externalOrderId = clean(c[idx.externalOrderId]);
-    if (isBadOrderId(externalOrderId)) { errors.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${c[idx.externalOrderId] ?? ""}`); continue; }
-    const rawParent = optCell(c, idx.parentExternalOrderId);
+    const externalOrderId = optCell(c, idx.get("externalOrderId"));
+    if (isBadOrderId(externalOrderId)) { errors.push(`售后表第 ${line} 行订单号为空、疑似科学计数法或被 Excel 截断：${rawCell(c, idx.get("externalOrderId"))}`); continue; }
+    const rawParent = optCell(c, idx.get("parentExternalOrderId"));
     if (rawParent && isBadOrderId(rawParent)) {
-      errors.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${c[idx.parentExternalOrderId] ?? ""}`);
+      errors.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${rawCell(c, idx.get("parentExternalOrderId"))}`);
       continue;
     }
     const parent = rawParent && rawParent !== externalOrderId ? rawParent : undefined;
-    const res = classifyRefundStatus(clean(c[idx.refundStatus]));
+    const res = classifyRefundStatus(optCell(c, idx.get("refundStatus")));
     if (res.kind === "closed") { skippedClosedCount++; closedEntries.push({ extId: externalOrderId, ...(parent ? { parent } : {}) }); continue; }
-    if (res.kind !== "active") { errors.push(`售后表第 ${line} 行售后状态无法识别：${c[idx.refundStatus] ?? ""}`); continue; }
+    if (res.kind !== "active") { errors.push(`售后表第 ${line} 行售后状态无法识别：${rawCell(c, idx.get("refundStatus"))}`); continue; }
     activeOrderIds.add(externalOrderId);
     activeAllIds.add(externalOrderId);
     if (parent) activeAllIds.add(parent);
-    const returnTrackingNo = optCell(c, idx.returnTrackingNo);
+    const returnTrackingNo = optCell(c, idx.get("returnTrackingNo"));
+    /** @type {DouyinRefundRow} */
     const candidate = {
       externalOrderId,
       ...(parent ? { parentExternalOrderId: parent } : {}),
       refundStatus: res.refundStatus,
       stage: res.stage,
       ...(returnTrackingNo ? { returnTrackingNo } : {}),
-      ...(idx.reason !== undefined ? { reason: clean(c[idx.reason]) } : {}),
+      ...(idx.has("reason") ? { reason: optCell(c, idx.get("reason")) } : {}),
     };
     if (shouldReplaceRefundRow(byOrder.get(externalOrderId), candidate)) byOrder.set(externalOrderId, candidate);
   }
@@ -275,8 +347,10 @@ export function mapDouyinRefundRows(table) {
     skippedClosedCount,
   };
 }
+/** @param {string} raw @returns {string | undefined} */
 export const normalizeCarrierCode = (raw) => normalizeCarrierCodeForCsv(clean(raw));
 
+/** @param {unknown} raw @returns {number | undefined} */
 export function parseCstDateTimeMs(raw) {
   const s = clean(raw);
   if (!s || s === "-" || s === "--") return undefined;
@@ -293,17 +367,22 @@ export function parseCstDateTimeMs(raw) {
     && dt.getUTCHours() === hh && dt.getUTCMinutes() === mm && dt.getUTCSeconds() === ss;
   return ok ? utc - 28800e3 : NaN;
 }
+/** @param {string} s @returns {string} */
 const unescapeXml = (s) => s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (raw, ent) => {
   if (ent in XML_ENT) return XML_ENT[ent];
   const hex = ent[1] === "x" || ent[1] === "X", cp = parseInt(ent.slice(hex ? 2 : 1), hex ? 16 : 10);
   return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : raw;
 });
+/** @param {string} xml @returns {string} */
 const extractXmlText = (xml) => [...xml.replace(RE.rph, "").matchAll(RE.xmlT)].map((m) => unescapeXml(m[1])).join("");
 
+/** @param {Uint8Array<ArrayBuffer>} compressed @returns {Promise<Uint8Array>} */
 async function inflateRaw(compressed) {
   if (typeof DecompressionStream !== "function") throw new Error("当前运行环境不支持 DecompressionStream，无法解析 .xlsx 文件");
   const ds = new DecompressionStream("deflate-raw"), writer = ds.writable.getWriter(), reader = ds.readable.getReader();
-  const writeP = writer.write(compressed).then(() => writer.close()), chunks = [];
+  const writeP = writer.write(compressed).then(() => writer.close());
+  /** @type {Uint8Array[]} */
+  const chunks = [];
   let total = 0;
   try {
     for (let r = await reader.read(); !r.done; r = await reader.read()) {
@@ -321,13 +400,23 @@ async function inflateRaw(compressed) {
   return out;
 }
 
+/**
+ * @param {BinaryInput} bytes
+ * @param {{ xlOnly?: boolean }} [opts]
+ * @returns {Promise<Map<string, Uint8Array>>}
+ */
 async function readZipEntries(bytes, { xlOnly = true } = {}) {
   const u8 = toU8(bytes), view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-  const u16 = (o) => view.getUint16(o, true), u32 = (o) => view.getUint32(o, true);
+  /** @param {number} o @returns {number} */
+  const u16 = (o) => view.getUint16(o, true);
+  /** @param {number} o @returns {number} */
+  const u32 = (o) => view.getUint32(o, true);
   let eocd = -1;
   for (let i = u8.byteLength - 22, min = Math.max(0, u8.byteLength - 65557); i >= min; i--) if (u32(i) === 0x06054b50) { eocd = i; break; }
   if (eocd < 0) throw new Error("无效的 .xlsx/.zip 文件（未找到 ZIP 中央目录结束标记）");
-  const cdSize = u32(eocd + 12), cdOff = u32(eocd + 16), dec = new TextDecoder("utf-8"), files = new Map();
+  const cdSize = u32(eocd + 12), cdOff = u32(eocd + 16), dec = new TextDecoder("utf-8");
+  /** @type {Map<string, Uint8Array>} */
+  const files = new Map();
   if (cdSize === 0xffffffff || cdOff === 0xffffffff) throw new Error("暂不支持 ZIP64 格式压缩文件");
   if (cdOff + cdSize > u8.byteLength) throw new Error("无效的 .xlsx/.zip 文件（ZIP 中央目录越界）");
   let totalBytes = 0;
@@ -346,17 +435,23 @@ async function readZipEntries(bytes, { xlOnly = true } = {}) {
     if (loc + 30 > u8.byteLength || u32(loc) !== 0x04034b50) throw new Error("无效的 .xlsx/.zip 文件（本地文件头损坏或越界）");
     const start = loc + 30 + u16(loc + 26) + u16(loc + 28);
     if (start < loc + 30 || start + comp > u8.byteLength) throw new Error("无效的 .xlsx/.zip 文件（ZIP 数据区越界）");
-    const data = method === 0 ? u8.subarray(start, start + comp) : await inflateRaw(u8.subarray(start, start + comp));
+    const slice = u8.slice(start, start + comp);
+    const data = method === 0 ? slice : await inflateRaw(slice);
     if ((totalBytes += data.byteLength) > MAX_XLSX_BYTES) throw new Error(`${method === 0 ? "未压缩" : "解压后"}文件内容累计超过 ${MAX_XLSX_MB}MB 限制`);
     files.set(name, data);
   }
   return files;
 }
 
+/** @param {string} xml @param {readonly string[]} ss @returns {string[][]} */
 function parseSheetXml(xml, ss) {
-  const rows = [], colIdx = (ls) => [...ls].reduce((a, ch) => a * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
+  /** @type {string[][]} */
+  const rows = [];
+  /** @param {string} ls @returns {number} */
+  const colIdx = (ls) => [...ls].reduce((a, ch) => a * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
   for (const rm of xml.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g)) {
     if (!rm[1]) continue;
+    /** @type {string[]} */
     const cells = [];
     let autoCol = 0;
     for (const cm of rm[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
@@ -367,16 +462,19 @@ function parseSheetXml(xml, ss) {
       const t = /\bt="([^"]+)"/.exec(attrs)?.[1] ?? "", vm = inner && t !== "inlineStr" ? /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(inner) : null;
       const val = !inner ? "" : t === "inlineStr" ? extractXmlText(inner) : t === "s" ? (ss[vm ? Number(vm[1].trim()) : -1] ?? "") : (vm ? unescapeXml(vm[1]) : "");
       while (cells.length < col) cells.push("");
-      cells[col] = val;
+      setDictEntry(cells, col, val);
     }
     if (cells.some((c) => String(c ?? "").trim())) rows.push(cells);
   }
   return rows;
 }
 
+/** @param {ReadonlyArray<string[][]>} tables @returns {string[][]} */
 function mergeTableShards(tables) {
+  /** @type {string[][]} */
   const merged = [];
   let headerSig = "";
+  /** @param {readonly string[]} r @returns {string} */
   const rowSig = (r) => (Array.isArray(r) ? r.map(clean).join("\u001f") : "");
   for (const tbl of tables) {
     if (!Array.isArray(tbl) || tbl.length === 0) continue;
@@ -391,24 +489,33 @@ function mergeTableShards(tables) {
   return merged;
 }
 
+/** @param {ReadonlyMap<string, Uint8Array>} files @returns {string[][]} */
 function parseXlsxFromEntries(files) {
-  const dec = new TextDecoder("utf-8"), ss = [];
+  const dec = new TextDecoder("utf-8");
+  /** @type {string[]} */
+  const ss = [];
   const ssBytes = files.get("xl/sharedStrings.xml");
   if (ssBytes) for (const m of dec.decode(ssBytes).matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)) ss.push(extractXmlText(m[1]));
+  /** @param {string} k @returns {number} */
   const sNum = (k) => Number(/sheet(\d+)\.xml$/i.exec(k)?.[1] ?? 0);
   const sheetKeys = [...files.keys()]
     .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
     .sort((a, b) => sNum(a) - sNum(b));
   if (sheetKeys.length === 0) throw new Error("未在 .xlsx 中找到工作表 xl/worksheets/sheet1.xml");
-  const tables = sheetKeys.map((k) => parseSheetXml(dec.decode(files.get(k)), ss));
+  const tables = sheetKeys.map((k) => {
+    const sheetBytes = files.get(k);
+    return sheetBytes ? parseSheetXml(dec.decode(sheetBytes), ss) : [];
+  });
   return mergeTableShards(tables);
 }
 
+/** @param {BinaryInput} bytes @returns {Promise<string[][]>} */
 export async function parseXlsxBytes(bytes) {
   const files = await readZipEntries(bytes, { xlOnly: true });
   return parseXlsxFromEntries(files);
 }
 
+/** @param {BinaryInput} bytes @returns {Promise<string[][]>} */
 export async function parseSpreadsheetBytes(bytes) {
   const u8 = toU8(bytes);
   const isZip = u8.byteLength >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04;
@@ -422,6 +529,7 @@ export async function parseSpreadsheetBytes(bytes) {
   if (shardKeys.length === 0) {
     throw new Error("压缩包内未找到可解析的 .csv / .xlsx / .txt 表格文件");
   }
+  /** @type {string[][][]} */
   const tables = [];
   for (const k of shardKeys) {
     const data = files.get(k);
@@ -432,29 +540,36 @@ export async function parseSpreadsheetBytes(bytes) {
   return mergeTableShards(tables);
 }
 
+/**
+ * @param {string[][]} table
+ * @returns {{ rows: DouyinParcelLogisticsRow[]; mergedDuplicatesCount: number; errors: string[] }}
+ */
 export function mapDouyinParcelCenterRows(table) {
   if (table.length < 2) return { rows: [], mergedDuplicatesCount: 0, errors: ["包裹中心导出表为空或只有表头"] };
   const { idx, missing } = resolveCols(table[0], PARCEL_COLS, ["externalOrderId", "trackingNo"], "包裹中心表缺少必需列：");
   if (missing.length) return { rows: [], mergedDuplicatesCount: 0, errors: missing };
-  const errors = [], byKey = new Map();
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Map<string, DouyinParcelLogisticsRow>} */
+  const byKey = new Map();
   let merged = 0;
   for (let i = 1; i < table.length; i++) {
     const c = table[i], line = i + 1;
     if (isSummaryRow(c)) continue;
-    const externalOrderId = clean(c[idx.externalOrderId]), trackingNo = clean(c[idx.trackingNo]);
-    if (isBadOrderId(externalOrderId)) { errors.push(`包裹中心表第 ${line} 行订单号为空或疑似科学计数法：${c[idx.externalOrderId] ?? ""}`); continue; }
-    const rawParent = optCell(c, idx.parentExternalOrderId);
+    const externalOrderId = optCell(c, idx.get("externalOrderId")), trackingNo = optCell(c, idx.get("trackingNo"));
+    if (isBadOrderId(externalOrderId)) { errors.push(`包裹中心表第 ${line} 行订单号为空或疑似科学计数法：${rawCell(c, idx.get("externalOrderId"))}`); continue; }
+    const rawParent = optCell(c, idx.get("parentExternalOrderId"));
     if (rawParent && isBadOrderId(rawParent)) {
-      errors.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${c[idx.parentExternalOrderId] ?? ""}`);
+      errors.push(`售后表第 ${line} 行主订单号疑似科学计数法或被 Excel 截断：${rawCell(c, idx.get("parentExternalOrderId"))}`);
       continue;
     }
     const parent = rawParent && rawParent !== externalOrderId ? rawParent : undefined;
-    const carrierCode = idx.carrierCode !== undefined ? normalizeCarrierCode(c[idx.carrierCode]) : undefined;
-    const pickedUpAtMs = idx.pickedUpAt !== undefined ? parseCstDateTimeMs(c[idx.pickedUpAt]) : undefined;
-    const signedAtMs = idx.signedAt !== undefined ? parseCstDateTimeMs(c[idx.signedAt]) : undefined;
-    if (Number.isNaN(pickedUpAtMs)) { errors.push(`包裹中心表第 ${line} 行揽件时间格式非法：${c[idx.pickedUpAt]}`); continue; }
-    if (Number.isNaN(signedAtMs)) { errors.push(`包裹中心表第 ${line} 行签收时间格式非法：${c[idx.signedAt]}`); continue; }
-    const anomaly = optCell(c, idx.anomalyType), key = `${externalOrderId}::${trackingNo}`, prev = byKey.get(key);
+    const carrierCode = idx.has("carrierCode") ? normalizeCarrierCode(rawCell(c, idx.get("carrierCode"))) : undefined;
+    const pickedUpAtMs = idx.has("pickedUpAt") ? parseCstDateTimeMs(rawCell(c, idx.get("pickedUpAt"))) : undefined;
+    const signedAtMs = idx.has("signedAt") ? parseCstDateTimeMs(rawCell(c, idx.get("signedAt"))) : undefined;
+    if (Number.isNaN(pickedUpAtMs)) { errors.push(`包裹中心表第 ${line} 行揽件时间格式非法：${rawCell(c, idx.get("pickedUpAt"))}`); continue; }
+    if (Number.isNaN(signedAtMs)) { errors.push(`包裹中心表第 ${line} 行签收时间格式非法：${rawCell(c, idx.get("signedAt"))}`); continue; }
+    const anomaly = optCell(c, idx.get("anomalyType")), key = `${externalOrderId}::${trackingNo}`, prev = byKey.get(key);
     if (!prev) {
       byKey.set(key, {
         externalOrderId, ...(parent ? { parentExternalOrderId: parent } : {}), ...(trackingNo ? { trackingNo } : {}), ...(carrierCode ? { carrierCode } : {}),
@@ -473,22 +588,31 @@ export function mapDouyinParcelCenterRows(table) {
   return errors.length ? { rows: [], mergedDuplicatesCount: 0, errors } : { rows: [...byKey.values()], mergedDuplicatesCount: merged, errors: [] };
 }
 
+/**
+ * @param {string[][]} table
+ * @returns {{ bills: DouyinShippingBillRow[]; errors: string[] }}
+ */
 export function mapDouyinShippingBillRows(table) {
   if (table.length < 2) return { bills: [], errors: ["在线寄件账单表为空或只有表头"] };
   const { idx, missing } = resolveCols(table[0], BILL_COLS, ["trackingNo", "amountYuan"], "账单表缺少必需列：");
   if (missing.length) return { bills: [], errors: missing };
-  const errors = [], bills = [], occ = new Map();
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {DouyinShippingBillRow[]} */
+  const bills = [];
+  /** @type {Map<string, number>} */
+  const occ = new Map();
   for (let i = 1; i < table.length; i++) {
     const c = table[i], line = i + 1;
     if (isSummaryRow(c)) continue;
-    const trackingNo = clean(c[idx.trackingNo]);
+    const trackingNo = optCell(c, idx.get("trackingNo"));
     if (!trackingNo) { errors.push(`账单表第 ${line} 行运单号为空`); continue; }
-    const fen = signedYuanToFen(c[idx.amountYuan]);
-    if (Number.isNaN(fen)) { errors.push(`账单表第 ${line} 行结算金额非法：${c[idx.amountYuan]}`); continue; }
-    const billId = optCell(c, idx.billId);
-    const rawBillTime = optCell(c, idx.billTime);
+    const fen = signedYuanToFen(rawCell(c, idx.get("amountYuan")));
+    if (Number.isNaN(fen)) { errors.push(`账单表第 ${line} 行结算金额非法：${rawCell(c, idx.get("amountYuan"))}`); continue; }
+    const billId = optCell(c, idx.get("billId"));
+    const rawBillTime = optCell(c, idx.get("billTime"));
     const normBillTime = normalizeCstBillTimeText(rawBillTime);
-    const sig = `${trackingNo}|${optCell(c, idx.feeType)}|${normBillTime}|${fen}`;
+    const sig = `${trackingNo}|${optCell(c, idx.get("feeType"))}|${normBillTime}|${fen}`;
     const billKey = billId ? `csv:id:${billId}` : `csv:${sig}#${occ.set(sig, (occ.get(sig) ?? 0) + 1).get(sig)}`;
     bills.push({ trackingNo, totalCostFen: fen, billKey, lineCount: 1 });
   }

@@ -43,7 +43,37 @@ const OUT_DIR = path.join(REPO_ROOT, ".verify-artifacts", RUN_ID);
 const QC_REQUIRED_CREDIT_SCORE = 100;
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-function ide(tool: string, args: string[] = []): Record<string, any> {
+interface WechatIdeResult {
+  success?: boolean;
+  status?: string;
+  data?: unknown;
+  result?: { result?: unknown };
+  imageWidth?: number;
+  imageHeight?: number;
+  currentPage?: { path?: string };
+  pagePath?: string;
+  path?: string;
+  route?: string;
+  output?: string;
+  logs?: string;
+}
+
+interface WechatIdeResponse {
+  ok?: boolean;
+  status?: string;
+  result?: WechatIdeResult;
+}
+
+interface PendingReviewCard {
+  _id: string;
+  [key: string]: unknown;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function ide(tool: string, args: string[] = []): WechatIdeResult {
   const out = execFileSync("wechatide", ["-c", "antigravity", tool, ...args], {
     cwd: REPO_ROOT,
     encoding: "utf8",
@@ -52,7 +82,7 @@ function ide(tool: string, args: string[] = []): Record<string, any> {
   const s = out.indexOf("{");
   const e = out.lastIndexOf("}");
   if (s < 0 || e < s) throw new Error(`Unexpected wechatide ${tool} output: ${out.slice(0, 400)}`);
-  const parsed = JSON.parse(out.slice(s, e + 1)) as Record<string, any>;
+  const parsed = JSON.parse(out.slice(s, e + 1)) as WechatIdeResponse;
   if (parsed?.status === "pending" || parsed?.result?.status === "pending") {
     throw new Error(`WeChat DevTools requires approval on ${tool}: ${JSON.stringify(parsed)}`);
   }
@@ -117,19 +147,19 @@ function wireWeaver(openid: string, apiBase: string) {
   return evalFn(fn);
 }
 
-async function waitForData<T = any>(
+async function waitForData<T = unknown>(
   dataPath: string,
-  predicate: (v: T) => boolean,
+  predicate: (v: unknown) => boolean,
   opts: { timeoutMs?: number; pollMs?: number; label?: string } = {},
 ): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? 10_000;
   const pollMs = opts.pollMs ?? 300;
   const deadline = Date.now() + timeoutMs;
-  let last: any;
+  let last: unknown;
   while (Date.now() < deadline) {
     try {
       last = getData(dataPath);
-      if (predicate(last)) return last;
+      if (predicate(last)) return last as T;
     } catch {}
     await sleep(pollMs);
   }
@@ -328,18 +358,25 @@ async function main(): Promise<void> {
     mockWx("showModal", { errMsg: "showModal:ok", confirm: true, cancel: false });
 
     nav("reLaunch", "/pages/workbench/index", ["--wait", "1"]);
-    await waitForData("", (d: any) => Boolean(d?.primaryOffer?._id === pkgId || (Array.isArray(d?.otherOffers) && d.otherOffers.some((o: any) => o?._id === pkgId))), { timeoutMs: 12_000, label: "douyin offer on workbench" });
+    await waitForData(
+      "",
+      (d) =>
+        isRecord(d) &&
+        ((isRecord(d.primaryOffer) && d.primaryOffer._id === pkgId) ||
+          (Array.isArray(d.otherOffers) && d.otherOffers.some((o) => isRecord(o) && o._id === pkgId))),
+      { timeoutMs: 12_000, label: "douyin offer on workbench" },
+    );
     shotMp("04-mp-weaver-douyin-offer.jpg");
 
     nav("navigateTo", `/pages/offer-detail/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("pkg", (v: any) => Boolean(v && v._id === pkgId), { label: "offer-detail pkg" });
+    await waitForData("pkg", (v) => isRecord(v) && v._id === pkgId, { label: "offer-detail pkg" });
     tap('button.v10-cta[data-decision="accept"]');
     await waitForRoute("pages/work/index", 10_000);
-    await waitForData("headWork", (v: any) => Boolean(v && v._id === pkgId), { timeoutMs: 10_000, label: "headWork making" });
+    await waitForData("headWork", (v) => isRecord(v) && v._id === pkgId, { timeoutMs: 10_000, label: "headWork making" });
     shotMp("05-mp-weaver-accepted-making.jpg");
 
     nav("navigateTo", `/pages/pattern/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("currStep", (v: any) => Boolean(v), { label: "pattern loaded" });
+    await waitForData("currStep", (v) => Boolean(v), { label: "pattern loaded" });
     let patternStepsWalked = 0;
     for (let i = 0; i < 20; i++) {
       if (getData("isLastStep") === true) break;
@@ -352,17 +389,17 @@ async function main(): Promise<void> {
 
     tap("button.done-btn");
     await waitForRoute("pages/submit/index", 10_000);
-    await waitForData("step", (v: any) => v === "front", { label: "submit front" });
+    await waitForData("step", (v) => v === "front", { label: "submit front" });
     tap('.upload-area[data-slot="frontOnScaleCard"]');
-    await waitForData("step", (v: any) => v === "side", { timeoutMs: 10_000, label: "submit auto-advance side" });
+    await waitForData("step", (v) => v === "side", { timeoutMs: 10_000, label: "submit auto-advance side" });
     tap('.upload-area[data-slot="sidePlumpness"]');
-    await waitForData("sidePlumpness", (v: any) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "side photo uploaded" });
+    await waitForData("sidePlumpness", (v) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "side photo uploaded" });
     tap("button.v10-cta");
-    await waitForData("step", (v: any) => v === "photo_wait", { timeoutMs: 10_000, label: "submit photo_wait" });
+    await waitForData("step", (v) => v === "photo_wait", { timeoutMs: 10_000, label: "submit photo_wait" });
     shotMp("07-mp-weaver-photos-submitted.jpg");
 
     nav("switchTab", "/pages/income/index", ["--wait", "1"]);
-    await waitForData("payableYuan", (v: any) => typeof v === "string", { label: "income loaded" });
+    await waitForData("payableYuan", (v) => typeof v === "string", { label: "income loaded" });
     tap('.utility-link[data-url="/pages/about/index"]');
     await waitForRoute("pages/about/index", 8000);
     await sleep(250);
@@ -375,34 +412,38 @@ async function main(): Promise<void> {
     await waitForRoute("pages/reviewer/index", 8000);
 
     const dbRev = (readDbSnapshot(stack.cloudDbFile).collections.photoReviews ?? []).find(
-      (r: any) => r.targetId === pkgId && r.status === "pending",
+      (r) => r.targetId === pkgId && r.status === "pending",
     ) as { _id: string } | undefined;
     assert(dbRev?._id, `Missing pending photoReview in DB for ${pkgId}`);
-    const pendingList = await waitForData<any[]>("pendingReviews", (arr) => Array.isArray(arr) && arr.some((r) => r._id === dbRev._id), { label: "reviewer pendingReviews" });
+    const pendingList = await waitForData<PendingReviewCard[]>(
+      "pendingReviews",
+      (arr) => Array.isArray(arr) && arr.some((r) => isRecord(r) && r._id === dbRev._id),
+      { label: "reviewer pendingReviews" },
+    );
     const revCard = pendingList.find((r) => r._id === dbRev._id);
     assert(revCard && !("weaverId" in revCard) && !("targetId" in revCard), "Blind QC violated: weaverId or targetId exposed");
 
     tap(`.queue-card[data-id="${dbRev._id}"]`);
-    await waitForData("activeCard", (v: any) => Boolean(v && v._id === dbRev._id), { label: "activeCard opened" });
+    await waitForData("activeCard", (v) => isRecord(v) && v._id === dbRev._id, { label: "activeCard opened" });
     await sleep(2300);
     assert.equal(getData("minDwellReady"), true, "Expected minDwellReady after 2.3s");
     assert.equal(getData("hasPhotoError"), false, "Expected uploaded PNG to render cleanly");
     shotMp("08-mp-reviewer-blind-qc.jpg");
     tap('button.v-exquisite[data-verdict="exquisite"]');
-    await waitForData("activeCard", (v: any) => !v || !v._id || v._id !== dbRev._id, { timeoutMs: 8000, label: "exquisite verdict submitted" });
+    await waitForData("activeCard", (v) => !isRecord(v) || !v._id || v._id !== dbRev._id, { timeoutMs: 8000, label: "exquisite verdict submitted" });
     tap(".exit-btn");
     await waitForRoute("pages/income/index", 8000);
 
     wireWeaver(w1.openid, stack.cloudOrigin);
     nav("reLaunch", `/pages/submit/index?packageId=${pkgId}&step=seal&channel=douyin_online`, ["--wait", "1"]);
-    await waitForData("step", (v: any) => v === "seal", { label: "seal step" });
+    await waitForData("step", (v) => v === "seal", { label: "seal step" });
     tap('.action-card[data-kind="bag"]');
-    await waitForData("bagStickerCode", (v: any) => v === bagCode, { label: "scanned bagCode" });
+    await waitForData("bagStickerCode", (v) => v === bagCode, { label: "scanned bagCode" });
     tap('.action-card[data-slot="sealedPhotoFileId"]');
-    await waitForData("sealedPhotoFileId", (v: any) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "sealed photo uploaded" });
+    await waitForData("sealedPhotoFileId", (v) => typeof v === "string" && v.startsWith("cloud://local-uploads/"), { label: "sealed photo uploaded" });
     shotMp("09-mp-weaver-bag-sealed.jpg");
     tap("button.v10-cta");
-    await waitForData("step", (v: any) => v === "douyin_wait", { timeoutMs: 10_000, label: "douyin_wait after seal" });
+    await waitForData("step", (v) => v === "douyin_wait", { timeoutMs: 10_000, label: "douyin_wait after seal" });
     shotMp("10-mp-weaver-waiting-courier.jpg");
 
     const cardReady = await stack.cloudInvoke<{ packageStatus?: string; bagQrCode?: string; trackingNo?: string }>("admin.lookupOrderFulfillmentCard", { externalOrderId: EXT_ORDER_ID });
@@ -445,9 +486,9 @@ async function main(): Promise<void> {
 
     mockWx("scanCode", { errMsg: "scanCode:ok", result: bookedTrackingNo, scanType: "BARCODE" });
     nav("reLaunch", `/pages/submit/index?packageId=${pkgId}`, ["--wait", "1"]);
-    await waitForData("boundTrackingNo", (v: any) => v === bookedTrackingNo, { timeoutMs: 10_000, label: "real boundTrackingNo on mp-weaver" });
+    await waitForData("boundTrackingNo", (v) => v === bookedTrackingNo, { timeoutMs: 10_000, label: "real boundTrackingNo on mp-weaver" });
     tap('button.v10-cta[data-kind="douyin"]');
-    await waitForData("labelVerified", (v: any) => v === true, { timeoutMs: 8000, label: "douyin waybill verified on mp-weaver" });
+    await waitForData("labelVerified", (v) => v === true, { timeoutMs: 8000, label: "douyin waybill verified on mp-weaver" });
     shotMp("12-mp-weaver-waybill-verified.jpg");
 
     console.log("=== PHASE D: Pickup + bill reconcile -> confirm signed -> 7d settle -> bank payout -> 0-diff ledger ===");
@@ -489,7 +530,7 @@ async function main(): Promise<void> {
     await sleep(200);
     tap("button.v10-cta");
     await waitForCondition(async () => {
-      const u = (readDbSnapshot(stack.cloudDbFile).collections.users ?? []).find((x: any) => x._id === w1.userId) as { bankCardLast4?: string } | undefined;
+      const u = (readDbSnapshot(stack.cloudDbFile).collections.users ?? []).find((x) => x._id === w1.userId) as { bankCardLast4?: string } | undefined;
       return u?.bankCardLast4 === "7766" ? u : null;
     }, { timeoutMs: 8000, pollMs: 250, label: "w1 bankCardLast4 saved" });
 
@@ -545,7 +586,7 @@ async function main(): Promise<void> {
     assert.equal(mpConsoleErrors, "", `Uncaught mp-weaver simulator console errors: ${mpConsoleErrors}`);
 
     const finalReconcile = await stack.cloudDevCron("cron.dailySettleAndReconcile");
-    const mismatches = Array.isArray((finalReconcile as any).mismatches) ? (finalReconcile as any).mismatches : [];
+    const mismatches = isRecord(finalReconcile) && Array.isArray(finalReconcile.mismatches) ? finalReconcile.mismatches : [];
     assert.equal(mismatches.length, 0, `Expected 0 reconcile mismatches, got ${JSON.stringify(finalReconcile)}`);
     const ledgerAudit = verifyPersistedDoubleEntryLedger(stack.cloudDbFile);
     assert.equal(ledgerAudit.unbalancedEntryIds.length, 0, `Unbalanced ledger entries: ${JSON.stringify(ledgerAudit.unbalancedEntryIds)}`);

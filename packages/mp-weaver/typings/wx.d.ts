@@ -1,3 +1,7 @@
+import type { ReviewerSession, WeaverDashboardData } from "../utils/cloud";
+import type { FormattedPackage } from "../utils/format";
+
+declare global {
 interface WxErrorLike {
   errMsg?: string;
   message?: string;
@@ -60,12 +64,12 @@ interface WeaverGlobalData {
   localDev?: WxLocalDevConfig;
   subscribeTemplates?: { dispatchOffer?: string; reviewResult?: string; yarnDispatched?: string };
   user?: Record<string, unknown> | null;
-  _dashboardCache?: { key: string; data: import("../utils/cloud").WeaverDashboardData; fetchedAt: number } | null;
-  _dashboardInFlight?: { key: string; promise: Promise<import("../utils/cloud").WeaverDashboardData> } | null;
+  _dashboardCache?: { key: string; data: WeaverDashboardData; fetchedAt: number } | null;
+  _dashboardInFlight?: { key: string; promise: Promise<WeaverDashboardData> } | null;
   _dashboardCacheVersion?: number;
-  cachedPackages?: import("../utils/format").FormattedPackage[] | null;
+  cachedPackages?: FormattedPackage[] | null;
   cachedPackagesAt?: number;
-  reviewerSession?: import("../utils/cloud").ReviewerSession | null;
+  reviewerSession?: ReviewerSession | null;
   _subscribeState?: WxSubscribeState;
   _lastSubscribePromptAt?: number;
 }
@@ -115,12 +119,13 @@ interface WxApi {
   getSystemInfoSync?(): { platform?: string };
 }
 
-declare var wx: WxApi;
-declare function App<T extends Record<string, unknown> = Record<string, unknown>>(opts: T & ThisType<T>): void;
-declare function Page<
+var wx: WxApi;
+function App<T extends Record<string, unknown> = Record<string, unknown>>(opts: T & ThisType<T>): void;
+function Page<
   D extends Record<string, unknown> = Record<string, unknown>,
   T extends Record<string, unknown> = Record<string, unknown>,
 >(
   opts: T & { data?: D } & ThisType<T & { data: D; setData(patch: Record<string, unknown>, cb?: () => void): void }>,
 ): void;
-declare function getApp<T = { globalData?: WeaverGlobalData }>(): T;
+function getApp<T = { globalData?: WeaverGlobalData }>(): T;
+}

@@ -10,7 +10,20 @@ import {
   type EgoBrowserTransport, type WorkstationCloudClient,
 } from "../packages/workstation/src/index.ts";
 import {
-  computeTaxBrakeSafeStock, formatWeaverShortCode, inferProvinceShortCode, inferRegionFromProvince, nextNonFourShortSeq,
+  computeTaxBrakeSafeStock,
+  formatWeaverShortCode,
+  inferProvinceShortCode,
+  inferRegionFromProvince,
+  nextNonFourShortSeq,
+  type AddressDoc,
+  type LedgerEntryDoc,
+  type OrderPackageDoc,
+  type PhotoReviewDoc,
+  type ShipmentDoc,
+  type UserDoc,
+  type WeaverAccountDoc,
+  type WeaverStockDoc,
+  type YarnClaimDoc,
 } from "@wxtz/shared";
 import { BASE_YARNS } from "./dev/catalog.mjs";
 import {
@@ -59,7 +72,53 @@ function summarizeLatencies() {
   return out;
 }
 
-async function callApi<T = any>(
+interface SimApiPayload {
+  _id?: string;
+  token?: string;
+  createdPackages?: number;
+  autoDispatchedCount?: number;
+  order?: { _id?: string };
+  orderId?: string;
+  inFlightPackageIds?: string[];
+  canDelete?: boolean;
+  groups?: Array<{
+    blockedReason?: unknown;
+    packages?: Array<{ externalOrderIds?: string[]; packageId: string }>;
+  }>;
+  shippedUpdated?: number;
+  signedUpdated?: number;
+  mismatches?: unknown[];
+  batchId?: string;
+  payeeCount?: number;
+  totalAmountFen?: number;
+  exportedClaimCount?: number;
+}
+
+type SimLedgerEntry = LedgerEntryDoc & {
+  direction?: "debit" | "credit";
+  amountFen?: number;
+  idempotencyKey?: string;
+  lines?: Array<LedgerEntryDoc["lines"][number] & { side?: "debit" | "credit"; amountFen?: number }>;
+};
+
+type SimWeaverAccount = WeaverAccountDoc & {
+  craftFeeBalanceFen?: number;
+  weaverId?: string;
+};
+
+interface SimDbCollections {
+  orderPackages?: OrderPackageDoc[];
+  users?: UserDoc[];
+  shipments?: ShipmentDoc[];
+  weaverAccounts?: SimWeaverAccount[];
+  ledgerEntries?: SimLedgerEntry[];
+  photoReviews?: PhotoReviewDoc[];
+  weaverStock?: WeaverStockDoc[];
+  addresses?: AddressDoc[];
+  yarnClaims?: YarnClaimDoc[];
+}
+
+async function callApi<T = SimApiPayload>(
   action: string,
   payload: Record<string, unknown> = {},
   extra: { admin?: boolean; app?: "mp-weaver" | "mp-buyer"; openid?: string; reviewerToken?: string; silent?: boolean } = {},
@@ -73,7 +132,7 @@ async function callApi<T = any>(
   return res;
 }
 
-const mustAdmin = async <T = any>(action: string, payload: Record<string, unknown> = {}): Promise<T> => {
+const mustAdmin = async <T = SimApiPayload>(action: string, payload: Record<string, unknown> = {}): Promise<T> => {
   const r = await callApi<T>(action, payload, { admin: true });
   if (!r.ok) throw new Error(`${action} failed (${r.code}): ${r.message}`);
   return r.data as T;
@@ -86,7 +145,7 @@ async function alignClockTo10amCst(): Promise<number> {
   return deltaHours === 0 ? nowUtcMs : advanceTime(Math.max(60_000, deltaHours * HOUR_MS - cst.getUTCMinutes() * 60_000));
 }
 
-const readDb = (): Record<string, any[]> => readPersistedDb(path.join(DATA_DIR, "db.json")).collections;
+const readDb = (): SimDbCollections => readPersistedDb(path.join(DATA_DIR, "db.json")).collections as unknown as SimDbCollections;
 
 let seed = 20261208;
 const rand = (): number => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
@@ -424,10 +483,10 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
         if (res.ok && useOneStep && exemptCode) stats.totalSealed++;
         if (!res.ok && !firstSubmitErr) firstSubmitErr = `${res.code}: ${res.message}`;
       }
-      const pendingRevs = (readDb().photoReviews ?? []).filter((r: any) => r.status === "pending" && r.scene === "shipment_qc");
+      const pendingRevs = (readDb().photoReviews ?? []).filter((r) => r.status === "pending" && r.scene === "shipment_qc");
       for (let i = 0; i < pendingRevs.length; i++) {
         const verdict = rand() < opts.rejectRate ? "reject" : i % 2 === 0 ? "exquisite" : "pass";
-        const dec = await callApi("reviewer.decide", { reviewId: pendingRevs[i]._id, verdict, dwellMs: 2400 + (i % 5) * 300, partTags: verdict === "reject" ? ["收口线头"] : [] }, { app: "mp-weaver", openid: `oid_rev_sim_0${(i % 3) + 1}`, reviewerToken: reviewerTokens[i % reviewerTokens.length]!, silent: true });
+        const dec = await callApi("reviewer.decide", { reviewId: pendingRevs[i]!._id, verdict, dwellMs: 2400 + (i % 5) * 300, partTags: verdict === "reject" ? ["收口线头"] : [] }, { app: "mp-weaver", openid: `oid_rev_sim_0${(i % 3) + 1}`, reviewerToken: reviewerTokens[i % reviewerTokens.length]!, silent: true });
         if (dec.ok) { if (verdict === "reject") stats.totalQcRejected++; else stats.totalQcPassed++; }
       }
       for (const p of readDb().orderPackages ?? []) {
@@ -443,15 +502,15 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
 
   function auditInvariants(dayLabel: string, nowMs: number) {
     const db = readDb(), pkgs = db.orderPackages ?? [], accounts = db.weaverAccounts ?? [], entries = db.ledgerEntries ?? [];
-    const userMap = new Map((db.users ?? []).map((u: any) => [u._id, u])), shipByPkg = new Map((db.shipments ?? []).map((s: any) => [s.packageId, s]));
-    const isolationViolations = pkgs.filter((p: any) => {
+    const userMap = new Map((db.users ?? []).map((u) => [u._id, u])), shipByPkg = new Map((db.shipments ?? []).map((s) => [s.packageId, s]));
+    const isolationViolations = pkgs.filter((p) => {
       if (p.channel !== "douyin_online" || !p.assignedWeaverId || ["cancelled_full", "settled"].includes(p.status)) return false;
       const u = userMap.get(p.assignedWeaverId);
       return Boolean(u && (u.pool !== "live" || (p.status === "offered" && u.doudianAddrSyncState !== "synced")));
     }).length;
     if (isolationViolations > 0) flagAnomaly("P0", dayLabel, "抖店订单池隔离或地址态约束被突破", `发现 ${isolationViolations} 笔违规包裹`);
 
-    const negAccounts = accounts.filter((a: any) => (a.craftFeeBalanceFen ?? 0) < 0 || (a.yarnPoolBalanceFen ?? 0) < 0);
+    const negAccounts = accounts.filter((a) => (a.craftFeeBalanceFen ?? 0) < 0 || (a.yarnPoolBalanceFen ?? 0) < 0);
     if (negAccounts.length > 0) flagAnomaly("P0", dayLabel, "织女账户或毛线池出现负余额透支", `${negAccounts.length} 个账户余额 < 0`, negAccounts.slice(0, 3));
 
     let debitSum = 0, creditSum = 0;
@@ -461,11 +520,11 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
     }
     if (debitSum !== creditSum) flagAnomaly("P0", dayLabel, "复式记账借贷不平", `debit=${debitSum}, credit=${creditSum}`);
 
-    const accrued = new Set(entries.map((e: any) => String(e.idempotencyKey || e._id || "")).filter((k) => k.startsWith("accrue:")).map((k) => k.slice(7)));
-    const premature = pkgs.filter((p: any) => shipByPkg.get(p._id)?.status === "pickup_scheduled" && accrued.has(p._id)).length;
+    const accrued = new Set(entries.map((e) => String(e.idempotencyKey || e._id || "")).filter((k) => k.startsWith("accrue:")).map((k) => k.slice(7)));
+    const premature = pkgs.filter((p) => shipByPkg.get(p._id)?.status === "pickup_scheduled" && accrued.has(p._id)).length;
     if (premature > 0) flagAnomaly("P0", dayLabel, "未实揽 pickup_scheduled 包裹发生提前入账计提", `prematureAccruals=${premature}`);
 
-    const badStock = (db.weaverStock ?? []).filter((s: any) => (s.availableQty ?? 0) < 0 || (s.reservedQty ?? 0) < 0);
+    const badStock = (db.weaverStock ?? []).filter((s) => (s.availableQty ?? 0) < 0 || (s.reservedQty ?? 0) < 0);
     if (badStock.length > 0) flagAnomaly("P0", dayLabel, "织女现货库存出现负数", `${badStock.length} 条库存异常`, badStock.slice(0, 3));
 
     const byStatus: Record<string, number> = {};
@@ -479,10 +538,10 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
   const cD1 = await mustAdmin("admin.commitDouyinCsv", { orderRows: batchD1, confirmZeroRefundsToday: true, doudianShopId: "D1", dispatchableAtMs: simNow - 1000, autoDispatchNow: true });
   await mustAdmin("cron.dispatchTick", {});
   const dbAfterD1 = readDb();
-  const hardPkgs = (dbAfterD1.orderPackages ?? []).filter((p: any) => p.itemsSnapshot?.some((it: any) => String(it.skuCode).startsWith("TZ-HARD-")));
-  const hardAssigned = hardPkgs.filter((p: any) => Boolean(p.assignedWeaverId)).length;
+  const hardPkgs = (dbAfterD1.orderPackages ?? []).filter((p) => p.itemsSnapshot?.some((it) => String(it.skuCode).startsWith("TZ-HARD-")));
+  const hardAssigned = hardPkgs.filter((p) => Boolean(p.assignedWeaverId)).length;
   if (hardPkgs.length > 0 && hardAssigned === 0) flagAnomaly("P0", "Day1-Enrollment", "认证织女零人接到 TZ-HARD 难款派单", `${hardPkgs.length} 笔卡在 ${hardPkgs[0]?.status}`, { status: hardPkgs[0]?.status });
-  if (cD1.createdPackages > 100 && Number(cD1.autoDispatchedCount ?? 0) <= 100) flagAnomaly("P1", "Day1-DispatchCap", "单次派单 tick 仍被 100 笔截断", `created=${cD1.createdPackages}, autoDispatched=${cD1.autoDispatchedCount}`);
+  if ((cD1.createdPackages ?? 0) > 100 && Number(cD1.autoDispatchedCount ?? 0) <= 100) flagAnomaly("P1", "Day1-DispatchCap", "单次派单 tick 仍被 100 笔截断", `created=${cD1.createdPackages}, autoDispatched=${cD1.autoDispatchedCount}`);
 
   const dupSlice = batchD1.slice(0, 10);
   const stormRes = await Promise.all([
@@ -530,7 +589,7 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
   for (const w of weavers.slice(0, 4)) {
     await mustAdmin("admin.syncWeaverDoudianAddress", { userId: w.userId, state: "dirty_addr_changed", doudianShopId: "D1" });
     const preflight = await mustAdmin("admin.checkWeaverAddressDeletePreflight", { userId: w.userId, doudianShopId: "D1" });
-    if (preflight.inFlightPackageIds.length > 0 && preflight.canDelete) flagAnomaly("P0", "Day3-Lock1", "有在途包裹织女通过了删址预检 Lock1", `${w.weaverNo} inFlight=${preflight.inFlightPackageIds.length}`);
+    if (preflight.inFlightPackageIds && preflight.inFlightPackageIds.length > 0 && preflight.canDelete) flagAnomaly("P0", "Day3-Lock1", "有在途包裹织女通过了删址预检 Lock1", `${w.weaverNo} inFlight=${preflight.inFlightPackageIds.length}`);
   }
   simNow = await advanceTime(32 * HOUR_MS);
   await mustAdmin("cron.fiveMinuteWatchdog", {});
@@ -556,11 +615,11 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
     await mustAdmin("admin.importDouyinLogistics", { rows: readyExtIds.map((x) => ({ externalOrderId: x.extId, trackingNo: x.trackingNo, carrierCode: "yunda" })) });
     auditInvariants("Day 5 (pickup_scheduled)", simNow);
     simNow = await advanceTime(4 * HOUR_MS);
-    stats.totalShipped += (await mustAdmin("admin.importDouyinLogistics", { rows: readyExtIds.map((x) => ({ externalOrderId: x.extId, trackingNo: x.trackingNo, carrierCode: "yunda", pickedUpAtMs: simNow - 30 * 60_000 })) })).shippedUpdated;
+    stats.totalShipped += (await mustAdmin("admin.importDouyinLogistics", { rows: readyExtIds.map((x) => ({ externalOrderId: x.extId, trackingNo: x.trackingNo, carrierCode: "yunda", pickedUpAtMs: simNow - 30 * 60_000 })) })).shippedUpdated ?? 0;
     await mustAdmin("admin.reconcileDouyinShippingBills", { bills: readyExtIds.map((x, idx) => ({ trackingNo: x.trackingNo, totalCostFen: idx % 3 === 0 ? 400 : 320, billKey: idx % 3 === 0 ? `bill_${x.trackingNo}_diff` : `bill_${x.trackingNo}_base` })) });
     await callApi("admin.recordAutoReship", { packageId: readyExtIds[0]!.pkgId, failedTrackingNo: readyExtIds[0]!.trackingNo, failedCarrierCode: "yunda", newTrackingNo: "ZT888899990001", newCarrierCode: "zhongtong", reason: "24h未揽件" }, { admin: true, silent: true });
     simNow = await advanceTime(2 * DAY_MS);
-    stats.totalSigned += (await mustAdmin("admin.importDouyinLogistics", { rows: readyExtIds.slice(2).map((x) => ({ externalOrderId: x.extId, trackingNo: x.trackingNo, carrierCode: "yunda", pickedUpAtMs: simNow - 2 * DAY_MS, signedAtMs: simNow - HOUR_MS })) })).signedUpdated;
+    stats.totalSigned += (await mustAdmin("admin.importDouyinLogistics", { rows: readyExtIds.slice(2).map((x) => ({ externalOrderId: x.extId, trackingNo: x.trackingNo, carrierCode: "yunda", pickedUpAtMs: simNow - 2 * DAY_MS, signedAtMs: simNow - HOUR_MS })) })).signedUpdated ?? 0;
   }
 
   const brake85 = computeTaxBrakeSafeStock({ baseSafeQty: 20, readyStockQty: 4, currentMonthSalesFen: 8_500_000, unitPriceFen: 5900 });
@@ -578,14 +637,14 @@ async function runPhaseC14DaySim(weavers: SimWeaver[], reviewerTokens: string[])
   simNow = await advanceTime(DAY_MS);
   const finalSettle = await mustAdmin("cron.dailySettleAndReconcile", {});
   if (Array.isArray(finalSettle.mismatches) && finalSettle.mismatches.length > 0) flagAnomaly("P0", "Day 15-Settle", "终轮财务对账发现账目不平", `${finalSettle.mismatches.length} 笔 mismatch`, finalSettle.mismatches.slice(0, 3));
-  const overdueUnsettled = (readDb().orderPackages ?? []).filter((p: any) => p.status === "signed" && typeof p.settleEligibleAt === "number" && p.settleEligibleAt <= simNow);
+  const overdueUnsettled = (readDb().orderPackages ?? []).filter((p) => p.status === "signed" && typeof p.settleEligibleAt === "number" && p.settleEligibleAt <= simNow);
   if (overdueUnsettled.length > 0) flagAnomaly("P1", "Day 15-SettleCap", "日终结款存在到期未清零的 signed 包裹（扫批上限不足）", `overdueUnsettled=${overdueUnsettled.length}`);
 
   const dbBeforeClaim = readDb(), addrByOwner = new Map<string, string>();
   for (const a of dbBeforeClaim.addresses ?? []) if (a.type === "weaver_send" && !addrByOwner.has(a.ownerUserId)) addrByOwner.set(a.ownerUserId, a._id);
-  const eligibleAccounts = (dbBeforeClaim.weaverAccounts ?? []).filter((a: any) => (a.yarnPoolBalanceFen ?? 0) >= 1530);
+  const eligibleAccounts = (dbBeforeClaim.weaverAccounts ?? []).filter((a) => (a.yarnPoolBalanceFen ?? 0) >= 1530);
   for (const acc of eligibleAccounts.slice(0, 15)) {
-    const w = weaverById.get(acc.userId ?? acc.weaverId), addrId = w ? addrByOwner.get(w.userId) : undefined;
+    const w = weaverById.get(acc.userId ?? acc.weaverId ?? ""), addrId = w ? addrByOwner.get(w.userId) : undefined;
     if (w && addrId && (await callApi("weaver.submitYarnClaim", { sendAddrId: addrId, items: [{ yarnCode: "YARN-WHITE-01", qty: 3 }] }, { app: "mp-weaver", openid: w.openid, silent: true })).ok) stats.totalYarnClaims++;
   }
   if (eligibleAccounts.length > 0 && stats.totalYarnClaims === 0) flagAnomaly("P1", "Day15-YarnClaim", "有可兑毛线织女但周度毛线申领全部失败", `eligible=${eligibleAccounts.length}, claimed=0`);

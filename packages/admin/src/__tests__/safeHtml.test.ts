@@ -4,14 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as safeHtmlMod from "../safeHtml.js";
 import {
   escHtml,
   html,
   isSafeHtml,
   renderSafeHtml,
+  setDictEntry,
   setHtml,
   setOuterHtml,
-  trustedHtml,
 } from "../safeHtml.js";
 import type { InnerHtmlSink, OuterHtmlSink, SafeHtml } from "../safeHtml.d.ts";
 
@@ -44,10 +45,56 @@ test("nested html, SafeHtml[] arrays, and null/undefined/false compose without d
     "<ul><li>&lt;a&gt;</li><li>b &amp; c</li></ul><div>0<span>ok</span>&lt;bad&gt;0<em>deep</em></div>",
   );
 
-  const trusted = trustedHtml('<span class="badge">OK</span>');
-  assert.equal(isSafeHtml(trusted), true);
-  assert.equal(trustedHtml(trusted), trusted);
-  assert.equal(renderSafeHtml(html`<p>${trusted}</p>`), '<p><span class="badge">OK</span></p>');
+  assert.equal("trustedHtml" in safeHtmlMod, false);
+  assert.equal(Object.hasOwn(safeHtmlMod, "trustedHtml"), false);
+  assert.equal(renderSafeHtml(html`<p>${html`<span class="badge">OK</span>`}</p>`), '<p><span class="badge">OK</span></p>');
+});
+
+test("setDictEntry allows dict/object/array writes and rejects DOM nodes, primitives, and dangerous keys", () => {
+  const dict: Record<string, number> = {};
+  setDictEntry(dict, "alpha", 42);
+  assert.equal(dict.alpha, 42);
+
+  const typedObj = { count: 1, label: "ok" };
+  setDictEntry(typedObj, "count", 2);
+  assert.equal(typedObj.count, 2);
+
+  const arr: string[] = ["a"];
+  setDictEntry(arr, 1, "b");
+  assert.deepEqual(arr, ["a", "b"]);
+
+  assert.throws(() => {
+    setDictEntry(null as unknown as Record<string, unknown>, "a", 1);
+  }, TypeError);
+  assert.throws(() => {
+    setDictEntry("str" as unknown as Record<string, unknown>, "a", 1);
+  }, TypeError);
+
+  for (const dangerousKey of ["__proto__", "constructor", "prototype", "innerHTML", "outerHTML", "srcdoc"]) {
+    assert.throws(() => {
+      setDictEntry(dict, dangerousKey, 1);
+    }, TypeError);
+  }
+
+  const prevNode = (globalThis as Record<string, unknown>).Node;
+  const prevElement = (globalThis as Record<string, unknown>).Element;
+  class FakeNode {}
+  class FakeElement extends FakeNode {}
+  (globalThis as Record<string, unknown>).Node = FakeNode;
+  (globalThis as Record<string, unknown>).Element = FakeElement;
+  try {
+    assert.throws(() => {
+      setDictEntry(new FakeNode() as unknown as Record<string, unknown>, "foo", "bar");
+    }, /DOM nodes/);
+    assert.throws(() => {
+      setDictEntry(new FakeElement() as unknown as Record<string, unknown>, "foo", "bar");
+    }, /DOM nodes/);
+  } finally {
+    if (prevNode === undefined) delete (globalThis as Record<string, unknown>).Node;
+    else (globalThis as Record<string, unknown>).Node = prevNode;
+    if (prevElement === undefined) delete (globalThis as Record<string, unknown>).Element;
+    else (globalThis as Record<string, unknown>).Element = prevElement;
+  }
 });
 
 test("setHtml and setOuterHtml no-op on null elements, write SafeHtml, and reject raw strings at compile-time and runtime", () => {
@@ -99,6 +146,8 @@ test("buildAdminDist copies src/safeHtml.js and excludes .d.ts files", async () 
     const content = fs.readFileSync(copiedSafeHtml, "utf8");
     assert.match(content, /export function setHtml/);
     assert.match(content, /export function html/);
+    assert.match(content, /export function setDictEntry/);
+    assert.doesNotMatch(content, /trustedHtml/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

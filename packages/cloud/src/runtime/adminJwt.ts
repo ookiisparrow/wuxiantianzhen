@@ -18,7 +18,7 @@ function signHs256Jwt(payload: object, secret: string, label: string): string {
   return `${h}.${b}.${crypto.createHmac("sha256", assertJwtSecret(secret, label)).update(`${h}.${b}`).digest("base64url")}`;
 }
 function parseJsonB64Url(part: string, errMsg: string): Record<string, unknown> {
-  try { const parsed = JSON.parse(Buffer.from(part, "base64url").toString("utf8")); if (isPlainRecord(parsed)) return parsed; } catch {}
+  try { const parsed = JSON.parse(Buffer.from(part, "base64url").toString("utf8")); if (isPlainRecord(parsed)) return parsed; } catch (err) { console.warn("[adminJwt] invalid JWT JSON segment:", err); }
   throw new AppError(ERROR_CODES.FORBIDDEN, errMsg);
 }
 function verifyRoleJwt(token: string | undefined, secret: string, nowUtcMs: number, opts: { secretLabel: string; label: string; expectedRole: "admin" | "reviewer" }) {

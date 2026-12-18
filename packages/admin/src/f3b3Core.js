@@ -1,7 +1,8 @@
-import { escHtml } from "./safeHtml.js";
+import { escHtml, setDictEntry } from "./safeHtml.js";
 export { escHtml };
 export const APP_VERSION = "1.0.9";
 export const APP_BUILD_DATE = "2026-12-15";
+/** @param {Location | { hostname?: string; search?: string } | null} [loc] */
 export function resolveLoopbackWorkstationPort(loc = typeof location !== "undefined" ? location : null) {
   try {
     if (!loc || !/^(127\.0\.0\.1|localhost)$/i.test(String(loc.hostname || ""))) return 3881;
@@ -38,45 +39,46 @@ export const NAV_TABS = [
   ["people", "织女与袋码", 0, "settings"], ["funnel_cfg", "新人考题", 0, "settings"],
   ["finance", "账单与报表", 0, "settings"], ["analytics", "经营复盘", 0, "settings"], ["csv", "导入表格", 0, "settings"],
 ].map(([key, lbl, primary, parentGroup]) => ({ key, lbl, ...(primary ? { primary: true } : {}), ...(parentGroup ? { parentGroup } : {}) }));
-export const getParentNavKey = (tab) => NAV_TABS.find((t) => t.key === tab)?.parentGroup || tab;
+export const getParentNavKey = (/** @type {string} */ tab) => NAV_TABS.find((t) => t.key === tab)?.parentGroup || tab;
 export const STITCH_VIDEOS = [
   ["vid_magic_ring", "环形起针防松脱（12秒）"], ["vid_inv_color", "隐形换色无阶梯（15秒）"],
   ["vid_direct_emb", "纯毛线直绣字母居中法（24秒）"], ["vid_inv_dec", "6A 隐形减针无露棉（14秒）"],
   ["vid_seam_join", "头身无痕缝合技巧（20秒）"], ["vid_eye_lock", "安全眼对称定位法（18秒）"],
 ].map(([id, title]) => ({ id, title }));
+/** @type {Record<string, string>} */
 export const YARN_SWATCH_HEX = {
   "YARN-WHITE-01": "#F7F5EE", "YARN-PINK-02": "#F4C2C7", "YARN-CREAM-03": "#F6DF98", "YARN-TAN-04": "#D2B48C",
   "YARN-RED-05": "#C83B32", "YARN-YELLOW-06": "#F5D76E", "YARN-GREEN-07": "#B9DFC7", "YARN-BLUE-08": "#BDD8EC",
   "YARN-PURPLE-09": "#D1C1E5", "YARN-GRAY-10": "#C5CBD4", "YARN-BROWN-11": "#8E664C", "YARN-BLACK-12": "#23262B",
 };
 export const DEVICE_TYPE_LABELS = { win11_helper: "Win11 电脑助手", chrome_ext: "Chrome 伴侣（已退役）" };
-export const isSafeImageHref = (u) => /^(https?:\/\/|\/(?!\/))/.test(String(u ?? "").trim());
-export const errMsg = (e) => (e instanceof Error ? e.message : String(e ?? "未知错误"));
-export const fenToYuan = (fen, digits = 2) => (Number(fen || 0) / 100).toFixed(digits);
-export const fenToInputYuan = (fen) => (Number.isFinite(Number(fen)) ? String(Number((Number(fen) / 100).toFixed(2))) : "0");
+export const isSafeImageHref = (/** @type {unknown} */ u) => /^(https?:\/\/|\/(?!\/))/.test(String(u ?? "").trim());
+export const errMsg = (/** @type {unknown} */ e) => (e instanceof Error ? e.message : String(e ?? "未知错误"));
+export const fenToYuan = (/** @type {unknown} */ fen, digits = 2) => (Number(fen || 0) / 100).toFixed(digits);
+export const fenToInputYuan = (/** @type {unknown} */ fen) => (Number.isFinite(Number(fen)) ? String(Number((Number(fen) / 100).toFixed(2))) : "0");
 
-function parseFiniteNum(raw, label, mustInt = false) {
+function parseFiniteNum(/** @type {unknown} */ raw, /** @type {string} */ label, mustInt = false) {
   const s = String(raw ?? "").trim(), num = Number(s);
   if (!s) throw new Error(`「${label}」不能为空`);
   if (!Number.isFinite(num) || (mustInt && !Number.isInteger(num))) throw new Error(`「${label}」必须为${mustInt ? "整数" : "有效数字"}`);
   return num;
 }
-export function yuanToFenInt(raw, label, { minFen = 0, maxFen = 1_000_000_000 } = {}) {
+export function yuanToFenInt(/** @type {unknown} */ raw, /** @type {string} */ label, { minFen = 0, maxFen = 1_000_000_000 } = {}) {
   const fen = Math.round(parseFiniteNum(raw, label) * 100);
   if (fen < minFen) throw new Error(`「${label}」不得小于 ¥${fenToInputYuan(minFen)}`);
   if (fen > maxFen) throw new Error(`「${label}」不得超过 ¥${fenToInputYuan(maxFen)}`);
   return fen;
 }
-export function parseBoundedInt(raw, label, min, max) {
+export function parseBoundedInt(/** @type {unknown} */ raw, /** @type {string} */ label, /** @type {number} */ min, /** @type {number} */ max) {
   const num = parseFiniteNum(raw, label, true);
   if (num < min || num > max) throw new Error(`「${label}」必须在 ${min} 到 ${max} 之间`);
   return num;
 }
-export const parseHHMMMinutes = (hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + m; };
-export const byteLen = (str) => [...String(str || "").trim()].reduce((n, ch) => n + ((ch.codePointAt(0) || 0) <= 0x7f ? 1 : 2), 0);
-const pad2 = (n) => String(n).padStart(2, "0");
-const cstDate = (ms) => new Date(Number(ms) + 8 * 3600_000);
-export function formatCstDateTime(ms) {
+export const parseHHMMMinutes = (/** @type {string} */ hhmm) => { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + m; };
+export const byteLen = (/** @type {unknown} */ str) => [...String(str || "").trim()].reduce((n, ch) => n + ((ch.codePointAt(0) || 0) <= 0x7f ? 1 : 2), 0);
+const pad2 = (/** @type {number} */ n) => String(n).padStart(2, "0");
+const cstDate = (/** @type {number | string} */ ms) => new Date(Number(ms) + 8 * 3600_000);
+export function formatCstDateTime(/** @type {unknown} */ ms) {
   const num = Number(ms);
   if (!Number.isFinite(num) || num <= 0) return "—";
   const d = cstDate(num);
@@ -84,7 +86,7 @@ export function formatCstDateTime(ms) {
 }
 export const formatCstHHMM = (ms = Date.now()) => { const d = cstDate(ms); return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`; };
 
-export function decodeJwtSubject(token) {
+export function decodeJwtSubject(/** @type {string | null | undefined} */ token) {
   try {
     const p = String(token || "").split(".");
     if (p.length !== 3) return "";
@@ -93,30 +95,30 @@ export function decodeJwtSubject(token) {
     return typeof parsed?.sub === "string" ? parsed.sub : "";
   } catch { return ""; }
 }
-export const looksLikeJwt = (s) => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(String(s || "").trim());
-export const isValidHttpUrl = (s) => { try { return /^https?:$/.test(new URL(String(s || "").trim()).protocol); } catch { return false; } };
-export const localStorageGet = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
-export const localStorageSet = (k, v) => { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch {} };
-export const storageGet = (k) => { try { return sessionStorage.getItem(k) || localStorage.getItem(k) || ""; } catch { return ""; } };
-export const storageSet = (k, v) => { try { for (const st of [sessionStorage, localStorage]) if (v) st.setItem(k, v); else st.removeItem(k); } catch {} };
+export const looksLikeJwt = (/** @type {unknown} */ s) => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(String(s || "").trim());
+export const isValidHttpUrl = (/** @type {unknown} */ s) => { try { return /^https?:$/.test(new URL(String(s || "").trim()).protocol); } catch { return false; } };
+export const localStorageGet = (/** @type {string} */ k) => { try { return typeof localStorage !== "undefined" ? localStorage.getItem(k) || "" : ""; } catch (err) { console.warn("[admin] localStorageGet failed:", errMsg(err)); return ""; } };
+export const localStorageSet = (/** @type {string} */ k, /** @type {string} */ v) => { try { if (typeof localStorage === "undefined") return; if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (err) { console.warn("[admin] localStorageSet failed:", errMsg(err)); } };
+export const storageGet = (/** @type {string} */ k) => { try { return (typeof sessionStorage !== "undefined" ? sessionStorage.getItem(k) : "") || (typeof localStorage !== "undefined" ? localStorage.getItem(k) : "") || ""; } catch (err) { console.warn("[admin] storageGet failed:", errMsg(err)); return ""; } };
+export const storageSet = (/** @type {string} */ k, /** @type {string} */ v) => { try { for (const st of [typeof sessionStorage !== "undefined" ? sessionStorage : null, typeof localStorage !== "undefined" ? localStorage : null]) if (st) { if (v) st.setItem(k, v); else st.removeItem(k); } } catch (err) { console.warn("[admin] storageSet failed:", errMsg(err)); } };
 
-export async function copyTextSafe(text) {
+export async function copyTextSafe(/** @type {unknown} */ text) {
   const str = String(text ?? "");
-  try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(str); return true; } } catch {}
+  try { if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) { await navigator.clipboard.writeText(str); return true; } } catch (err) { console.warn("[admin] clipboard writeText failed:", errMsg(err)); }
   try {
     const ta = Object.assign(document.createElement("textarea"), { value: str });
     Object.assign(ta.style, { position: "fixed", opacity: "0" });
     document.body.appendChild(ta); ta.select();
     const ok = document.execCommand("copy"); ta.remove();
     return ok;
-  } catch { return false; }
+  } catch (err) { console.warn("[admin] clipboard fallback copy failed:", errMsg(err)); return false; }
 }
 
-export function downloadBlobFile(filename, blob) {
+export function downloadBlobFile(/** @type {string} */ filename, /** @type {Blob} */ blob) {
   const url = URL.createObjectURL(blob), a = Object.assign(document.createElement("a"), { href: url, download: filename });
   a.click(); setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
-export const downloadTextFile = (filename, content) =>
+export const downloadTextFile = (/** @type {string} */ filename, /** @type {string} */ content) =>
   downloadBlobFile(filename, new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8;" }));
 
 /** @type {ReadonlyArray<[number, number, number, number, ReadonlyArray<number>] | null>} */
@@ -132,9 +134,9 @@ const QR_EC_M_TABLE = [
 const QR_GF_EXP = new Uint8Array(512);
 const QR_GF_LOG = new Uint8Array(256);
 for (let i = 0, x = 1; i < 255; i++) {
-  QR_GF_EXP[i] = x;
-  QR_GF_EXP[i + 255] = x;
-  QR_GF_LOG[x] = i;
+  setDictEntry(QR_GF_EXP, i, x);
+  setDictEntry(QR_GF_EXP, i + 255, x);
+  setDictEntry(QR_GF_LOG, x, i);
   x <<= 1;
   if (x & 0x100) x ^= 0x11d;
 }
@@ -144,19 +146,19 @@ const qrGfMul = (a, b) => (a && b ? QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]] : 0);
 function qrRsCompute(data, ecLen) {
   let gen = [1];
   for (let i = 0; i < ecLen; i++) {
-    const next = new Array(gen.length + 1).fill(0);
+    const next = Array.from({ length: gen.length + 1 }, () => 0);
     for (let j = 0; j < gen.length; j++) {
-      next[j] ^= gen[j];
-      next[j + 1] ^= qrGfMul(gen[j], QR_GF_EXP[i]);
+      setDictEntry(next, j, next[j] ^ gen[j]);
+      setDictEntry(next, j + 1, next[j + 1] ^ qrGfMul(gen[j], QR_GF_EXP[i]));
     }
     gen = next;
   }
   const rem = new Uint8Array(ecLen);
   for (const b of data) {
     const f = b ^ rem[0];
-    for (let i = 0; i < ecLen - 1; i++) rem[i] = rem[i + 1];
-    rem[ecLen - 1] = 0;
-    if (f) for (let i = 0; i < ecLen; i++) rem[i] ^= qrGfMul(gen[i + 1], f);
+    for (let i = 0; i < ecLen - 1; i++) setDictEntry(rem, i, rem[i + 1]);
+    setDictEntry(rem, ecLen - 1, 0);
+    if (f) for (let i = 0; i < ecLen; i++) setDictEntry(rem, i, rem[i] ^ qrGfMul(gen[i + 1], f));
   }
   return rem;
 }
@@ -209,8 +211,8 @@ export function renderQrSvg(text, sizePx = 220) {
   /** @param {number} r @param {number} c @param {boolean} dark */
   const setFunc = (r, c, dark) => {
     if (r >= 0 && r < n && c >= 0 && c < n) {
-      mat[r][c] = dark ? 1 : -1;
-      func[r][c] = 1;
+      setDictEntry(mat[r], c, dark ? 1 : -1);
+      setDictEntry(func[r], c, 1);
     }
   };
   for (const [fr, fc] of [[0, 0], [0, n - 7], [n - 7, 0]]) {
@@ -232,8 +234,8 @@ export function renderQrSvg(text, sizePx = 220) {
     }
   }
   setFunc(n - 8, 8, true);
-  for (let i = 0; i <= 8; i++) { if (!func[8][i]) func[8][i] = 1; if (!func[i][8]) func[i][8] = 1; }
-  for (let i = n - 8; i < n; i++) { if (!func[8][i]) func[8][i] = 1; if (!func[i][8]) func[i][8] = 1; }
+  for (let i = 0; i <= 8; i++) { if (!func[8][i]) setDictEntry(func[8], i, 1); if (!func[i][8]) setDictEntry(func[i], 8, 1); }
+  for (let i = n - 8; i < n; i++) { if (!func[8][i]) setDictEntry(func[8], i, 1); if (!func[i][8]) setDictEntry(func[i], 8, 1); }
   let bitIdx = 0;
   for (let col = n - 1; col > 0; col -= 2) {
     if (col === 6) col--;
@@ -244,7 +246,7 @@ export function renderQrSvg(text, sizePx = 220) {
         if (func[r][c]) continue;
         const bit = bitIdx < finalBytes.length * 8 ? (finalBytes[bitIdx >> 3] >>> (7 - (bitIdx & 7))) & 1 : 0;
         bitIdx++;
-        mat[r][c] = (bit ^ (((r + c) % 2) === 0 ? 1 : 0)) ? 1 : -1;
+        setDictEntry(mat[r], c, (bit ^ (((r + c) % 2) === 0 ? 1 : 0)) ? 1 : -1);
       }
     }
   }
@@ -270,7 +272,7 @@ export function renderQrSvg(text, sizePx = 220) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges" role="img" aria-label="袋码二维码 ${escHtml(clean)}" style="display:block;border-radius:8px;background:#fff"><rect width="${dim}" height="${dim}" fill="#fff"/><path fill="#111" d="${segs.join("")}"/></svg>`;
 }
 
-export function encodePairingCode(url, d) {
+export function encodePairingCode(/** @type {string} */ url, /** @type {{ deviceId: string; refreshToken: string; token?: string; expiresAt?: number; refreshExpiresAt?: number }} */ d) {
   const raw = JSON.stringify({
     e: url, d: d.deviceId, r: d.refreshToken, ...(d.token ? { t: d.token } : {}),
     ...(typeof d.expiresAt === "number" ? { x: d.expiresAt } : {}),
@@ -339,7 +341,7 @@ export const STATE = {
   authIssue30dDevice: true, authInlineError: "", pendingProdSwitchAfterLogin: false,
 };
 
-export function addLog(txt) { STATE.logs.unshift({ t: formatCstHHMM(Date.now()), txt }); if (STATE.logs.length > 20) STATE.logs.length = 20; }
+export function addLog(/** @type {string} */ txt) { STATE.logs.unshift({ t: formatCstHHMM(Date.now()), txt }); if (STATE.logs.length > 20) STATE.logs.length = 20; }
 export const isAdminAuthed = () => isValidHttpUrl(STATE.endpointUrl) && looksLikeJwt(STATE.adminToken);
 export function syncAdminUserFromToken() { STATE.adminUser = isAdminAuthed() ? (decodeJwtSubject(STATE.adminToken) || "admin") : ""; }
 
@@ -351,11 +353,11 @@ export function resetSensitiveAdminState() {
 }
 const AUTH_FAILURE_CODES = new Set(["UNAUTHORIZED", "AUTH_EXPIRED", "TOKEN_EXPIRED"]);
 const AUTH_FAILURE_MSG_RE = /未登录|登录已过期|登录状态已失效|令牌无效|JWT|已吊销|缺少.*登录凭证|管理凭证已失效|凭证无效|凭证签名|凭证格式|凭证头部|凭证长度|请重新登录/i;
-export const isAuthFailureResponse = (json) => {
+export const isAuthFailureResponse = (/** @type {{ code?: unknown; message?: unknown } | null | undefined} */ json) => {
   const code = String(json?.code || "");
   return AUTH_FAILURE_CODES.has(code) || (code === "FORBIDDEN" && AUTH_FAILURE_MSG_RE.test(String(json?.message || "")));
 };
-export const workstationHeaders = (extra = {}) => {
+export const workstationHeaders = (/** @type {Record<string, string>} */ extra = {}) => {
   const tok = String(STATE.workstationToken || "").trim();
   return { ...(tok ? { "X-Workstation-Token": tok } : {}), ...extra };
 };
@@ -363,17 +365,17 @@ export const buildWorkstationWsUrl = () => {
   const tok = String(STATE.workstationToken || "").trim();
   return tok ? `${WORKSTATION_WS}?token=${encodeURIComponent(tok)}` : WORKSTATION_WS;
 };
-const timeoutSignal = (ms, explicit) =>
+const timeoutSignal = (/** @type {number} */ ms, /** @type {AbortSignal | undefined} */ explicit) =>
   explicit ?? (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ms) : undefined);
 
-async function parseJsonResponse(res) {
+async function parseJsonResponse(/** @type {Response} */ res) {
   const raw = await res.text();
   try { return raw ? JSON.parse(raw) : {}; }
   catch { throw new Error(`[HTTP_${res.status}] 后台返回非 JSON 响应：${raw.slice(0, 140)}`); }
 }
 
 /** @type {import("./adminTypes.d.ts").CallAdminFn} */
-export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ (async function callAdmin(action, payload = {}, opts = {}) {
+export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ (async function callAdmin(/** @type {string} */ action, /** @type {Record<string, unknown>} */ payload = {}, /** @type {import("./adminTypes.d.ts").CallAdminOptions} */ opts = {}) {
   const url = String(STATE.endpointUrl || "").trim();
   if (!url) throw new Error("请先在登录弹窗填写后台 HTTP 地址");
   const token = opts.skipAuth ? "" : String(STATE.adminToken || "").trim();
@@ -393,23 +395,23 @@ export const callAdmin = /** @type {import("./adminTypes.d.ts").CallAdminFn} */ 
   }
   return json.data;
 });
-export const formatWorkstationError = (err) => {
+export const formatWorkstationError = (/** @type {unknown} */ err) => {
   const raw = errMsg(err);
   return /Failed to fetch|NetworkError|Load failed|ECONNREFUSED|fetch failed/i.test(raw) ? "本机电脑助手未启动（请在终端运行 npm run workstation）" : raw;
 };
 export const isLoopbackOriginPage = () =>
   typeof location !== "undefined" && location.protocol === "http:" && /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(location.hostname);
 
-function isEquivalentLoopbackApi(configuredUrl, sameOriginApi) {
+function isEquivalentLoopbackApi(/** @type {string} */ configuredUrl, /** @type {string} */ sameOriginApi) {
   if (!configuredUrl || configuredUrl === sameOriginApi) return true;
   try {
     const a = new URL(configuredUrl), b = new URL(sameOriginApi);
-    const loop = (h) => h === "127.0.0.1" || h === "localhost" || h === "[::1]";
+    const loop = (/** @type {string} */ h) => h === "127.0.0.1" || h === "localhost" || h === "[::1]";
     return a.protocol === b.protocol && a.port === b.port && a.pathname === b.pathname && loop(a.hostname) && loop(b.hostname);
   } catch { return false; }
 }
 
-export function normalizeComparableEndpoint(rawUrl) {
+export function normalizeComparableEndpoint(/** @type {unknown} */ rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "";
   try {
@@ -425,14 +427,14 @@ export function hasDistinctStagingEndpoint() {
   return normalizeComparableEndpoint(st) !== normalizeComparableEndpoint(pr);
 }
 
-function isLoopbackApiUrl(rawUrl) {
+function isLoopbackApiUrl(/** @type {unknown} */ rawUrl) {
   try {
     const h = new URL(String(rawUrl || "").trim()).hostname.toLowerCase();
     return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
   } catch { return false; }
 }
 
-export function getStoredStageJwt(mode) {
+export function getStoredStageJwt(/** @type {string} */ mode) {
   if (mode === "staging") return storageGet(STAGING_JWT_SESSION_KEY) || storageGet(CLOUD_JWT_SESSION_KEY);
   if (mode === "prod") return storageGet(PROD_JWT_SESSION_KEY);
   return STATE.localDevAdminToken || "";
@@ -458,7 +460,7 @@ export function getActiveDbMode() {
   return "prod";
 }
 
-export function formatEndpointShort(rawUrl) {
+export function formatEndpointShort(/** @type {unknown} */ rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "未配置";
   try {
@@ -475,7 +477,7 @@ export function formatEndpointShort(rawUrl) {
   }
 }
 
-export function inferEndpointStage(rawUrl) {
+export function inferEndpointStage(/** @type {unknown} */ rawUrl) {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "";
   if (isLoopbackApiUrl(clean)) return "local";
@@ -547,7 +549,7 @@ export async function refreshLoopbackWorkstationToken(force = false) {
       STATE.workstationToken = info.token.trim(); localStorageSet(WS_TOKEN_STORAGE_KEY, STATE.workstationToken);
       return STATE.workstationToken;
     }
-  } catch {}
+  } catch (err) { console.warn("[admin] refreshLoopbackWorkstationToken failed:", errMsg(err)); }
   return "";
 }
 
@@ -557,7 +559,7 @@ export function computeDispatchWaveTimeoutMs(weaverCount = 1) {
   return Math.max(120_000, Math.min(2_400_000, 60_000 + n * 35_000));
 }
 
-export async function callWorkstation(route, body, reqOpts = {}) {
+export async function callWorkstation(/** @type {string} */ route, /** @type {unknown} */ body = undefined, /** @type {{ timeoutMs?: number; signal?: AbortSignal; _retried?: boolean }} */ reqOpts = {}) {
   const headers = workstationHeaders(body !== undefined ? { "Content-Type": "application/json" } : {});
   const signal = timeoutSignal(reqOpts.timeoutMs ?? 15_000, reqOpts.signal);
   const opts = { method: body !== undefined ? "POST" : "GET", headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(signal ? { signal } : {}) };
@@ -624,15 +626,16 @@ export async function syncCredentialsToWorkstation(force = false) {
   }
 }
 const WS_BACKOFF_MS = [4000, 8000, 15000];
+/** @type {Record<string, import("./adminTypes.d.ts").AutopilotUiMode>} */
 const MODE_FROM_WS = { assist_fill: "assist", full_auto: "full", confirm_once: "confirm" };
 let wsConn = /** @type {WebSocket | null} */ (null), wsReconnectTimer = /** @type {ReturnType<typeof setTimeout> | null} */ (null), wsReconnectStep = 0;
 
-export function connectWorkstationWs(onUpdate, opts = {}) {
+export function connectWorkstationWs(/** @type {(() => void) | undefined} */ onUpdate, /** @type {{ forceReconnect?: boolean }} */ opts = {}) {
   if (typeof WebSocket === "undefined") return { started: false, reason: "unsupported" };
   if (opts?.forceReconnect) {
     if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer); wsReconnectTimer = null; wsReconnectStep = 0;
     lastSyncedCredentialKey = "";
-    if (wsConn) { const prev = wsConn; wsConn = null; STATE.wsOnline = false; try { prev.close(); } catch {} }
+    if (wsConn) { const prev = wsConn; wsConn = null; STATE.wsOnline = false; try { prev.close(); } catch (err) { console.warn("[admin] ws close failed:", errMsg(err)); } }
   } else if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
     return { started: true, reason: wsConn.readyState === WebSocket.OPEN ? "already_open" : "connecting" };
   }
@@ -652,9 +655,10 @@ export function connectWorkstationWs(onUpdate, opts = {}) {
         if (msg.type !== "workstation_state" || !msg.data) return;
         STATE.wsSnapshot = msg.data;
         if (msg.data.lastSelfCheck) STATE.selfCheckReport = msg.data.lastSelfCheck;
-        if (MODE_FROM_WS[msg.data.config?.autopilotMode]) STATE.mode = MODE_FROM_WS[msg.data.config.autopilotMode];
+        const modeKey = typeof msg.data.config?.autopilotMode === "string" ? msg.data.config.autopilotMode : "";
+        if (modeKey && MODE_FROM_WS[modeKey]) STATE.mode = MODE_FROM_WS[modeKey];
         onUpdate?.();
-      } catch {}
+      } catch (err) { console.warn("[admin] ws message parse failed:", errMsg(err)); }
     });
     ws.addEventListener("close", () => {
       if (wsConn !== ws) return;
@@ -667,7 +671,8 @@ export function connectWorkstationWs(onUpdate, opts = {}) {
         wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; connectWorkstationWs(onUpdate); }, base + Math.floor(Math.random() * Math.round(base * 0.25)));
       }
     });
-    ws.addEventListener("error", () => { try { ws.close(); } catch {} });
+    let errClosing = false;
+    ws.addEventListener("error", () => { if (errClosing) return; errClosing = true; try { ws.close(); } catch (err) { console.warn("[admin] ws error close failed:", errMsg(err)); } });
     return { started: true, reason: "connecting" };
   } catch (err) { STATE.wsOnline = false; return { started: false, reason: location.protocol === "https:" ? "mixed_content" : "error", error: errMsg(err) }; }
 }
@@ -700,10 +705,10 @@ export async function bootstrapEndpoint() {
           STATE.stagingApiUrl = DEFAULT_STAGING_API_URL; STATE.cloudApiUrl = prodRef;
         }
       }
-    } catch {}
+    } catch (err) { console.warn("[admin] dev bootstrap failed:", errMsg(err)); }
   }
   const isLoop = !STATE.endpointUrl || isEquivalentLoopbackApi(STATE.endpointUrl, STATE.localDevApiUrl || `${location.origin}/wxtz-api`);
-  const applyCreds = (url, tok) => {
+  const applyCreds = (/** @type {string} */ url, /** @type {string} */ tok) => {
     STATE.endpointUrl = url; STATE.adminToken = tok;
     storageSet(ENDPOINT_SESSION_KEY, url); storageSet(JWT_SESSION_KEY, tok); syncAdminUserFromToken();
   };
@@ -722,7 +727,8 @@ export async function bootstrapEndpoint() {
   if (isLoopbackOriginPage() && (STATE.localDevAdminToken || isAdminAuthed())) await refreshLoopbackWorkstationToken(true);
 }
 
-function collectReviewPhotoObjects(r) {
+/** @typedef {import("./adminTypes.d.ts").AdminInboxTaskRaw & { photoUrls?: unknown; photoSlots?: { frontOnScaleCard?: unknown; sidePlumpness?: unknown } | null; photoFileIds?: unknown[]; aftersaleNote?: string; safeProofText?: string; courierName?: string; courierPhone?: string; stationPhone?: string; aftersaleReturnTrackingNo?: string; sampleTrackingNo?: string; sampleShippingMode?: string; smartAddr?: string; scene?: string; targetId?: string; skuName?: string; skuCode?: string; duplicateFlag?: boolean }} InboxRawExt */
+function collectReviewPhotoObjects(/** @type {InboxRawExt} */ r) {
   const seen = new Set(), labels = ["正面照", "侧面照", "细节图 3", "细节图 4"];
   const raw = [
     ...(Array.isArray(r?.photoUrls) ? r.photoUrls : r?.photoUrls && typeof r.photoUrls === "object" ? Object.values(r.photoUrls) : []),
@@ -737,52 +743,56 @@ function collectReviewPhotoObjects(r) {
     refCap: idx === 0 ? "基准：五官对称度、直绣清晰度、整体比例" : "基准：侧面饱满度、收口平整无露棉",
   }));
 }
+/** @type {Record<string, string>} */
 const PKG_LBL = { pending_dispatch: "待排单", offered: "待织女接单", making: "制作中", photo_review: "待审核照片", ready_to_ship: "待发货", shipped: "已发货", signed: "已签收", manual_hold: "待人工改派" };
+/** @type {Record<string, [string, string, string]>} */
 const FUNNEL_META = {
   apply_entry: ["旧作初筛", "通过，发试钩图解", "稍后处理"], trial_make: ["试钩审照", "通过，发寄样地址", "稍后处理"],
   sample_inspect: ["实物验收", "实物合格，发签约", "不通过"], wait_capacity: ["等候放行", "放行签约", "稍后处理"],
   pending_contract: ["待开通", "确认开通", "稍后处理"],
 };
+/** @type {Record<string, [string, string, string, (c: InboxRawExt, ext: string, note: string) => string, (c: InboxRawExt, ext: string, ct: string) => Partial<import("./adminTypes.d.ts").AdminInboxTask>]>} */
 const AS_COPY = {
   pending_review: [
     "待审售后", "确认已退单（按阶段止损）", "买家已撤回 / 解除冻结",
-    (c, _ext) => `当前${PKG_LBL[c.status] || c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
+    (c, _ext) => `当前${(c.status && PKG_LBL[c.status]) || c.status}（已自动冻结派单与寄件）。${c.aftersaleNote || "可在飞鸽沟通挽留，买家撤回后自动解冻，或直接点确认已退单。"}`,
     (c, ext) => ({ addrSmartText: c.safeProofText || `订单 ${ext} 正在手工制作中` }),
   ],
   cancel_pickup_pending: [
     "撤回预约寄件", "确认已取消寄件（转余货）", "已被揽收 → 升格在途拦截",
-    (c, _e, note) => `助手会自动前往抖店「已寄件」取消寄件；如已手动取消或确认未揽收，可直接点确认转余货。${note}`,
+    (_c, _e, note) => `助手会自动前往抖店「已寄件」取消寄件；如已手动取消或确认未揽收，可直接点确认转余货。${note}`,
     (c, _e, ct) => ({ addrSmartText: ct || c.packageId }),
   ],
   in_transit_intercept: [
     "在途快递拦截", "拦截退回织女余货（100%保留）", "拦截失败 → 转签收退货",
-    (c, _e, note) => `7 天自动结算已立即冻结。请联系快递网点拦截原路退回织女家或改退平台站点，避免人财两空。${note}`,
+    (_c, _e, note) => `7 天自动结算已立即冻结。请联系快递网点拦截原路退回织女家或改退平台站点，避免人财两空。${note}`,
     (c, _e, ct) => ({ addrSmartText: ct || c.packageId, hasStationReturnBtn: true }),
   ],
   signed_return_pending: [
     "签收退货跟进", "退货已到站（先付 50% 工价）", "稍后处理",
-    (c, _e, note) => `7 天自动结算已冻结。请等待买家寄回平台退货站点，验收到站后一键发 50% 预付工价并入库重售。${note}`,
+    (_c, _e, note) => `7 天自动结算已冻结。请等待买家寄回平台退货站点，验收到站后一键发 50% 预付工价并入库重售。${note}`,
     (c, _e, ct) => ({ addrSmartText: [c.aftersaleReturnTrackingNo && `退回单号 ${c.aftersaleReturnTrackingNo}`, ct].filter(Boolean).join(" · ") || c.packageId }),
   ],
 };
 
-export function buildInboxTasksFromOverview(ov) {
+export function buildInboxTasksFromOverview(/** @type {import("./adminTypes.d.ts").AdminOverview | null | undefined} */ ov) {
   if (!ov) return [];
+  /** @type {import("./adminTypes.d.ts").AdminInboxTask[]} */
   const tasks = [];
-  const mk = (id, kind, title, sub, primaryLabel, secondaryLabel, raw, extra = {}) =>
+  const mk = (/** @type {string} */ id, /** @type {string} */ kind, /** @type {string} */ title, /** @type {string} */ sub, /** @type {string} */ primaryLabel, /** @type {string} */ secondaryLabel, /** @type {import("./adminTypes.d.ts").AdminInboxTaskRaw} */ raw, /** @type {Partial<import("./adminTypes.d.ts").AdminInboxTask>} */ extra = {}) =>
     tasks.push({ id, kind, title, sub, primaryLabel, secondaryLabel, raw, done: false, doneText: "", ...extra });
-  for (const c of ov.aftersaleCases || []) {
-    const sp = AS_COPY[c.aftersaleState];
+  for (const c of /** @type {InboxRawExt[]} */ (ov.aftersaleCases || [])) {
+    const sp = c.aftersaleState ? AS_COPY[c.aftersaleState] : undefined;
     if (!sp) continue;
-    const ext = (c.externalOrderIds || []).slice(0, 2).join(" / ") || c.packageId, note = c.aftersaleNote ? `备注：${c.aftersaleNote}` : "";
-    const sku = c.aftersaleState === "pending_review" ? (c.skuSummary || "订单包裹") : (c.skuSummary || c.packageId);
+    const ext = (c.externalOrderIds || []).slice(0, 2).join(" / ") || c.packageId || "", note = c.aftersaleNote ? `备注：${c.aftersaleNote}` : "";
+    const sku = c.aftersaleState === "pending_review" ? (c.skuSummary || "订单包裹") : (c.skuSummary || c.packageId || "");
     const ct = [c.trackingNo && `单号 ${c.trackingNo}`, c.courierName && `快递员 ${c.courierName}`, c.courierPhone, c.stationPhone && `网点 ${c.stationPhone}`].filter(Boolean).join(" · ");
     mk(`as:${c.packageId}`, "aftersale", `${sp[0]} ${ext} · ${sku}`, sp[3](c, ext, note), sp[1], sp[2], c, sp[4](c, ext, ct));
   }
   for (const rf of ov.pendingRefunds || []) {
     mk(`mprf:${rf._id}`, "mp_refund", `买家申请退款 · ¥${fenToYuan(rf.amountFen || 0)}`, rf.reason || "买家发起退款申请", "同意退款", "驳回退款", rf);
   }
-  for (const r of ov.escalatedReviews || []) {
+  for (const r of /** @type {InboxRawExt[]} */ (ov.escalatedReviews || [])) {
     const isTrial = /trial/.test(`${r._id || ""}${r.scene || ""}`) || String(r.targetId || "").startsWith("funnel_");
     const who = r.weaverName || r.weaverNo || "", photos = collectReviewPhotoObjects(r);
     const sku = [r.skuName || r.skuCode].filter(Boolean).join(" · ") || (isTrial ? "新人试钩照片" : "成品照片");
@@ -800,13 +810,13 @@ export function buildInboxTasksFromOverview(ov) {
   for (const p of ov.manualHoldPackages || []) {
     mk(`hold:${p._id}`, "manual_hold", `包裹需要改派给其他织女（${(p.orderIds || []).length || 1} 笔订单）`, "点击后重新放回排单池，自动分给空闲织女", "改派其他人", "稍后处理", p);
   }
-  for (const f of ov.funnelCandidates || []) {
-    const [step, pLbl, sLbl] = FUNNEL_META[f.stage] || FUNNEL_META.pending_contract;
-    const pickupChoice = STATE.pickupChoices.get(f.userId) || (f.sampleShippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup");
+  for (const f of /** @type {InboxRawExt[]} */ (ov.funnelCandidates || [])) {
+    const [step, pLbl, sLbl] = (f.stage && FUNNEL_META[f.stage]) || FUNNEL_META.pending_contract;
+    const pickupChoice = (f.userId ? STATE.pickupChoices.get(f.userId) : "") || (f.sampleShippingMode === "self_dropoff" ? "self_dropoff" : "auto_pickup");
     mk(`funnel:${f.userId}:${f.stage}`, "funnel", `新人 ${f.realName || f.nickname || f.weaverNo || "新织女"} · ${step}`,
       f.sampleTrackingNo ? `寄样快递单号 ${f.sampleTrackingNo}` : "点击确认后自动进入下一步", pLbl, sLbl, f, f.stage === "sample_inspect" ? { pickupChoice } : {});
   }
-  for (const k of ov.pendingStarterKits || []) {
+  for (const k of /** @type {InboxRawExt[]} */ (ov.pendingStarterKits || [])) {
     mk(`kit:${k.userId}`, "starter_kit", `${[k.realName, k.weaverNo].filter(Boolean).join(" · ") || "新织女"} · 待寄袋码与新手包`,
       k.smartAddr || "复制地址寄出后，填入快递单号点确认", "确认已寄出", "稍后处理", k, { addrSmartText: k.smartAddr || "" });
   }
@@ -865,13 +875,13 @@ export const loadCatalogStudio = () => authedLoad(() => callAdmin("admin.listCat
   };
   if (!STATE.activeProdKey && !STATE.prodDraftRestored && STATE.studioAssets.styles.length) loadStyleIntoStudio(STATE.studioAssets.styles[0]._id);
 }, null);
-export function loadStyleIntoStudio(skuCode) {
+export function loadStyleIntoStudio(/** @type {string} */ skuCode) {
   const st = (STATE.studioAssets.styles || []).find((s) => s._id === skuCode);
   if (!st) return;
   const prod = (STATE.studioAssets.products || []).find((p) => p.skuCode === skuCode);
   const pat = (STATE.studioAssets.patterns || []).find((p) => p._id === st.patternId || p.skuCode === skuCode);
   const selectedYarns = Object.fromEntries((st.yarnBom || []).map((i) => [i.yarnCode, i.netWeightG]));
-  if (!Object.keys(selectedYarns).length && STATE.studioAssets.yarns[0]) selectedYarns[STATE.studioAssets.yarns[0]._id] = 20;
+  if (!Object.keys(selectedYarns).length && STATE.studioAssets.yarns[0]) setDictEntry(selectedYarns, STATE.studioAssets.yarns[0]._id, 20);
   const parts = Array.isArray(pat?.parts) && pat.parts.length
     ? pat.parts.map((pt) => ({
         name: pt.partName || pt.name || "主体",
@@ -883,7 +893,7 @@ export function loadStyleIntoStudio(skuCode) {
     : defaultProdDraft().parts;
   const custSku = Array.isArray(prod?.skus) ? prod.skus.find((s) => s?.customizable || /-CUST$/i.test(String(s?.skuCode || ""))) : null;
   const custExtra = custSku && Number.isFinite(Number(custSku.priceFen)) && prod && Number.isFinite(Number(prod.priceFen)) ? Math.max(0, Number(custSku.priceFen) - Number(prod.priceFen)) : 1000;
-  const yuan = (fen, fb) => Number((Number(fen ?? fb) / 100).toFixed(2));
+  const yuan = (/** @type {unknown} */ fen, /** @type {number} */ fb) => Number((Number(fen ?? fb) / 100).toFixed(2));
   STATE.activeProdKey = skuCode; STATE.prodDraftRestored = false;
   STATE.prod = {
     title: prod?.title || st.name || skuCode, skuCode: st._id, patternId: st.patternId || pat?._id || "pat_sasa_01",
@@ -938,21 +948,23 @@ export async function runWorkstationSelfCheckApi({ mode = "light", force = false
   finally { STATE.selfCheckRunning = false; }
 }
 export const loadSystemHealth = () => authedLoad(async () => {
-  const errors = [], catchErr = (e) => (errors.push(errMsg(e)), null);
+  /** @type {string[]} */
+  const errors = [], catchErr = (/** @type {unknown} */ e) => (errors.push(errMsg(e)), null);
   const [healthRes, dlqRes] = await Promise.all([callAdmin("admin.systemHealthCheck", {}).catch(catchErr), callAdmin("admin.listDeadLetters", { limit: 30 }).catch(catchErr)]);
   return { errors, healthRes, dlqRes };
 }, ({ errors, healthRes, dlqRes }) => {
   STATE.healthError = errors.join("；");
   if (healthRes) STATE.health = healthRes;
-  STATE.deadLetters = Array.isArray(dlqRes) ? dlqRes : Array.isArray(dlqRes?.items) ? dlqRes.items : STATE.deadLetters;
+  STATE.deadLetters = Array.isArray(dlqRes) ? dlqRes : (dlqRes && "items" in dlqRes && Array.isArray(dlqRes.items)) ? dlqRes.items : STATE.deadLetters;
 });
 
-export async function loadTabData(tab) {
+export async function loadTabData(/** @type {string} */ tab) {
   if (!isAdminAuthed()) return;
-  const once = (v, fn) => (v ? Promise.resolve() : fn());
+  const once = (/** @type {unknown} */ v, /** @type {() => Promise<unknown>} */ fn) => (v ? Promise.resolve() : fn());
   const ov = () => once(STATE.overview, refreshOverview), st = () => once(STATE.settings, loadSettings), hl = () => once(STATE.health, loadSystemHealth);
+  /** @type {Record<string, () => Promise<unknown>[]>} */
   const loaders = {
-    inbox: () => [refreshOverview(), st(), hl(), once(STATE.tickets.length, () => loadTickets().catch(() => {}))],
+    inbox: () => [refreshOverview(), st(), hl(), once(STATE.tickets.length, () => loadTickets().catch((err) => { console.warn("[admin] loadTickets failed:", errMsg(err)); }))],
     cs: () => [loadTickets(), ov()], product: () => [loadCatalogStudio(), ov()], media: () => [loadCatalogStudio(), ov()],
     people: () => (STATE.settingsSection = "weaver", [loadWeaversAndReviewers(), st(), ov()]),
     funnel_cfg: () => (STATE.settingsSection = "weaver", [loadRecruitState(), loadWeaversAndReviewers(), ov()]),

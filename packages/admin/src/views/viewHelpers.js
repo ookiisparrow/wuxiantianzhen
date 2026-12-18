@@ -1,45 +1,118 @@
-import { STATE, escHtml as esc, getYarnLib } from "../f3b3Core.js";
+import { STATE, getYarnLib } from "../f3b3Core.js";
+import { html, renderSafeHtml } from "../safeHtml.js";
+
+/** @typedef {import("../safeHtml.d.ts").SafeHtml} SafeHtml */
+/** @typedef {import("../safeHtml.d.ts").HtmlInterpolant} HtmlInterpolant */
 
 /** @type {(id: string) => (HTMLElement & import("../adminTypes.d.ts").AdminControlFields) | null} */
 export const byId = (id) => document.getElementById(id);
-export const badge = (cls, txt, extra = "") => `<span class="badge ${cls}"${extra}>${txt}</span>`;
-export const btn = (cls, label, attrs = "") => `<button class="btn ${cls}" ${attrs} type="button">${label}</button>`;
-export const kv = (k, v) => `<div class="kv-line"><span>${k}</span>${v}</div>`;
-export const ri = (left, right = "", cls = "sm") => `<div class="row-item${cls ? ` ${cls}` : ""}">${left}${right}</div>`;
-export const grpRow = (left, right = "", cls = "") => `<div class="grouped-row${cls ? ` ${cls}` : ""}">${left}${right}</div>`;
-export const dlgFld = (id, lbl, ctrl) => `<div class="field"><label for="${id}">${lbl}</label>${ctrl}</div>`;
-export const fldIn = (id, lbl, val, extra = "") =>
-  `<label class="fld"><span class="q-sub">${lbl}</span><input id="${id}" class="grouped-input tabular" value="${esc(val)}" ${extra} /></label>`;
-export const fldGrid = (rows) => rows.map(([id, l, v, ex]) => fldIn(id, l, v, ex)).join("");
-export const segBtn = (active, attr, lbl) => `<button class="seg-btn seg-pill${active ? " active" : ""}" ${attr} type="button">${lbl}</button>`;
-export const segBar = (items, cur, attr) => items.map(([k, l]) => segBtn(cur === k, `${attr}="${esc(k)}"`, l)).join("");
-export const pillBar = (items, cur, attr, cls = "filter-pill tap-btn") =>
-  items.map(([k, l]) => `<button class="${cls}${cur === k ? " active" : ""}" ${attr}="${esc(k)}" type="button">${l}</button>`).join("");
-export const optList = (items, cur) => items.map(([v, l]) => `<option value="${esc(v)}"${cur === v ? " selected" : ""}>${esc(l)}</option>`).join("");
-export const selBox = (id, items, cur, extra = "") => `<select id="${id}" class="grouped-select"${extra}>${optList(items, cur)}</select>`;
-export const swBtn = (checked, attrs) =>
-  `<button type="button" role="switch" aria-checked="${checked}" ${attrs} class="ios-switch"><span class="ios-switch-knob"></span></button>`;
-export const cardBox = (body, cls = "p16 col g12", extra = "") => `<div class="apple-card ${cls}"${extra}>${body}</div>`;
-export const foldBox = (sum, body, extra = 'class="apple-card p14"') =>
-  `<details ${extra}><summary class="details-sum">${sum}</summary><div class="details-body">${body}</div></details>`;
-export const subBox = (body, extra = "") => `<div class="sub-panel"${extra}>${body}</div>`;
-export const taskCard = (head, info, actions, body = "") =>
-  `<article class="task-card"><div class="task-card-head">${head}</div><div class="task-card-info">${info}</div>${body}<div class="task-card-actions">${actions}</div></article>`;
-export const copyPill = (val, lbl, extra = "") => `<button class="copy-pill${extra ? ` ${extra}` : ""}" data-copy-inline="${esc(val)}" type="button">${lbl}</button>`;
-export const popBtn = (label, attrs = "", right = "") => `<button class="popover-item" ${attrs} type="button"><span>${label}</span>${right}</button>`;
-export const emptyRow = (txt, pad = "20px") => `<div class="tc q-sub" style="padding:${pad}">${txt}</div>`;
-export const fx6 = (body) => `<div class="fx g6">${body}</div>`;
-export const btnSet = (items, sz = "btn-xs") => items.map(([c, l, a]) => btn(`${c} ${sz}`, l, a)).join("");
 
-export const renderUnauthedCard = () => `<main class="col-center"><div class="secondary-wrap"><div class="card tc" style="align-items:center;padding:36px 20px">
+/** @param {string} name @param {string | number} val @returns {SafeHtml} */
+const dataAttr = (name, val) => {
+  if (!/^data-[a-z0-9-]+$/i.test(name)) throw new TypeError(`Invalid data attribute name: ${name}`);
+  return html`${name}="${val}"`;
+};
+
+/** @param {string} cls @param {HtmlInterpolant} txt @param {SafeHtml | null} [extra] @returns {SafeHtml} */
+export const badge = (cls, txt, extra = null) =>
+  html`<span class="badge ${cls}"${extra ? html` ${extra}` : ""}>${txt}</span>`;
+
+/** @param {string} cls @param {HtmlInterpolant} label @param {SafeHtml | null} [attrs] @returns {SafeHtml} */
+export const btn = (cls, label, attrs = null) =>
+  html`<button class="btn ${cls}"${attrs ? html` ${attrs}` : ""} type="button">${label}</button>`;
+
+/** @param {HtmlInterpolant} k @param {HtmlInterpolant} v @returns {SafeHtml} */
+export const kv = (k, v) => html`<div class="kv-line"><span>${k}</span>${v}</div>`;
+
+/** @param {HtmlInterpolant} left @param {HtmlInterpolant} [right] @param {string} [cls] @returns {SafeHtml} */
+export const ri = (left, right = "", cls = "sm") =>
+  html`<div class="row-item${cls ? ` ${cls}` : ""}">${left}${right}</div>`;
+
+/** @param {HtmlInterpolant} left @param {HtmlInterpolant} [right] @param {string} [cls] @param {string} [style] @returns {SafeHtml} */
+export const grpRow = (left, right = "", cls = "", style = "") =>
+  html`<div class="grouped-row${cls ? ` ${cls}` : ""}"${style ? html` style="${style}"` : ""}>${left}${right}</div>`;
+
+/** @param {string} id @param {HtmlInterpolant} lbl @param {HtmlInterpolant} ctrl @returns {SafeHtml} */
+export const dlgFld = (id, lbl, ctrl) =>
+  html`<div class="field"><label for="${id}">${lbl}</label>${ctrl}</div>`;
+
+/** @param {string} id @param {HtmlInterpolant} lbl @param {string | number} val @param {SafeHtml | null} [extra] @returns {SafeHtml} */
+export const fldIn = (id, lbl, val, extra = null) =>
+  html`<label class="fld"><span class="q-sub">${lbl}</span><input id="${id}" class="grouped-input tabular" value="${val}"${extra ? html` ${extra}` : ""} /></label>`;
+
+/** @param {ReadonlyArray<readonly [string, HtmlInterpolant, string | number] | readonly [string, HtmlInterpolant, string | number, SafeHtml]>} rows @returns {SafeHtml} */
+export const fldGrid = (rows) => html`${rows.map(([id, l, v, ex]) => fldIn(id, l, v, ex ?? null))}`;
+
+/** @param {boolean} active @param {SafeHtml} attrs @param {HtmlInterpolant} lbl @returns {SafeHtml} */
+export const segBtn = (active, attrs, lbl) =>
+  html`<button class="seg-btn seg-pill${active ? " active" : ""}" ${attrs} type="button">${lbl}</button>`;
+
+/** @param {ReadonlyArray<readonly [string, HtmlInterpolant]>} items @param {string} cur @param {string} attr @returns {SafeHtml} */
+export const segBar = (items, cur, attr) =>
+  html`${items.map(([k, l]) => segBtn(cur === k, dataAttr(attr, k), l))}`;
+
+/** @param {ReadonlyArray<readonly [string | number, HtmlInterpolant]>} items @param {string | number} cur @param {string} attr @param {string} [cls] @returns {SafeHtml} */
+export const pillBar = (items, cur, attr, cls = "filter-pill tap-btn") =>
+  html`${items.map(([k, l]) => html`<button class="${cls}${cur === k ? " active" : ""}" ${dataAttr(attr, k)} type="button">${l}</button>`)}`;
+
+/** @param {ReadonlyArray<readonly [string | number, HtmlInterpolant]>} items @param {string | number | undefined} cur @returns {SafeHtml} */
+export const optList = (items, cur) =>
+  html`${items.map(([v, l]) => html`<option value="${v}"${cur === v ? html` selected` : ""}>${l}</option>`)}`;
+
+/** @param {string} id @param {ReadonlyArray<readonly [string | number, HtmlInterpolant]>} items @param {string | number | undefined} cur @param {SafeHtml | null} [extra] @returns {SafeHtml} */
+export const selBox = (id, items, cur, extra = null) =>
+  html`<select id="${id}" class="grouped-select"${extra ? html` ${extra}` : ""}>${optList(items, cur)}</select>`;
+
+/** @param {boolean | undefined} checked @param {SafeHtml} attrs @returns {SafeHtml} */
+export const swBtn = (checked, attrs) =>
+  html`<button type="button" role="switch" aria-checked="${checked ? "true" : "false"}" ${attrs} class="ios-switch"><span class="ios-switch-knob"></span></button>`;
+
+/** @param {HtmlInterpolant} body @param {string} [cls] @param {SafeHtml | null} [extra] @returns {SafeHtml} */
+export const cardBox = (body, cls = "p16 col g12", extra = null) =>
+  html`<div class="apple-card ${cls}"${extra ? html` ${extra}` : ""}>${body}</div>`;
+
+/** @param {HtmlInterpolant} sum @param {HtmlInterpolant} body @param {SafeHtml} [extra] @returns {SafeHtml} */
+export const foldBox = (sum, body, extra = html`class="apple-card p14"`) =>
+  html`<details ${extra}><summary class="details-sum">${sum}</summary><div class="details-body">${body}</div></details>`;
+
+/** @param {HtmlInterpolant} body @param {SafeHtml | null} [extra] @returns {SafeHtml} */
+export const subBox = (body, extra = null) =>
+  html`<div class="sub-panel"${extra ? html` ${extra}` : ""}>${body}</div>`;
+
+/** @param {HtmlInterpolant} head @param {HtmlInterpolant} info @param {HtmlInterpolant} actions @param {HtmlInterpolant} [body] @returns {SafeHtml} */
+export const taskCard = (head, info, actions, body = "") =>
+  html`<article class="task-card"><div class="task-card-head">${head}</div><div class="task-card-info">${info}</div>${body}<div class="task-card-actions">${actions}</div></article>`;
+
+/** @param {string} val @param {HtmlInterpolant} lbl @param {string} [extra] @returns {SafeHtml} */
+export const copyPill = (val, lbl, extra = "") =>
+  html`<button class="copy-pill${extra ? ` ${extra}` : ""}" data-copy-inline="${val}" type="button">${lbl}</button>`;
+
+/** @param {HtmlInterpolant} label @param {SafeHtml | null} [attrs] @param {HtmlInterpolant} [right] @returns {SafeHtml} */
+export const popBtn = (label, attrs = null, right = "") =>
+  html`<button class="popover-item"${attrs ? html` ${attrs}` : ""} type="button"><span>${label}</span>${right}</button>`;
+
+/** @param {HtmlInterpolant} txt @param {string} [pad] @returns {SafeHtml} */
+export const emptyRow = (txt, pad = "20px") =>
+  html`<div class="tc q-sub" style="padding:${pad}">${txt}</div>`;
+
+/** @param {HtmlInterpolant} body @returns {SafeHtml} */
+export const fx6 = (body) => html`<div class="fx g6">${body}</div>`;
+
+/** @param {ReadonlyArray<readonly [string, HtmlInterpolant, SafeHtml]>} items @param {string} [sz] @returns {SafeHtml} */
+export const btnSet = (items, sz = "btn-xs") => html`${items.map(([c, l, a]) => btn(`${c} ${sz}`, l, a))}`;
+
+/** @returns {SafeHtml} */
+export const renderUnauthedCard = () => html`<main class="col-center"><div class="secondary-wrap"><div class="card tc" style="align-items:center;padding:36px 20px">
   ${badge("b-warn", "尚未登录运营后台")}
   <h2 class="fs-lg" style="margin:6px 0 0">请点击右上角「登录」输入运营口令鉴权</h2>
   <p class="q-sub" style="margin:4px 0 0">支持直连本地开发服或正式 CloudBase HTTP 网关。</p>
-  ${btn("btn-primary btn-sm", "打开运营登录弹窗", 'id="btnOpenAuthInline" style="margin-top:8px"')}
+  ${btn("btn-primary btn-sm", "打开运营登录弹窗", html`id="btnOpenAuthInline" style="margin-top:8px"`)}
 </div></div></main>`;
 
+/** @type {Record<string, string>} */
 const ADDR_SYNC_LABELS = { synced: "地址已同步", dirty_addr_changed: "地址待更新", pending_sync: "待登记地址", cold_evicted: "很久没接单", retired: "已退出" };
-export const plainAddrSyncLabel = (s) => ADDR_SYNC_LABELS[s] || s || "待核对";
+/** @param {string | undefined} s @returns {string} */
+export const plainAddrSyncLabel = (s) => (s ? ADDR_SYNC_LABELS[s] : undefined) || s || "待核对";
 
 export function getActivePart() {
   const parts = STATE.prod.parts || [];
@@ -48,6 +121,7 @@ export function getActivePart() {
 
 const URGENT_DOUDIAN_TAG_RE = /催发货|明日达|优先发货|超时未发货|客服承诺早发货/;
 const URGENT_RISK_TAG_RE = /加急|临期|超时|urgent/i;
+/** @type {ReadonlyArray<readonly [string, string]>} */
 const CARRIER_OPTIONS = [
   ["韵达快递", "韵达快递"], ["中通快递", "中通快递"], ["极兔速递", "极兔速递"], ["申通快递", "申通快递"],
   ["圆通速递", "圆通速递"], ["京东物流", "京东物流"], ["顺丰速运", "顺丰速运"], ["邮政快递包裹", "邮政快递包裹"],
@@ -58,18 +132,21 @@ const HOLD_ELIGIBLE_PKG_STATUSES = new Set([
 ]);
 const HOLD_BLOCKED_SHIP_STATUSES = new Set(["pickup_scheduled", "in_transit", "signed"]);
 
+/** @param {import("../adminTypes.d.ts").AdminDispatchPackage | import("../adminTypes.d.ts").LookupOrderCard | null | undefined} pkg @returns {boolean} */
 export function isPackageEligibleForManualHold(pkg) {
   if (!pkg || typeof pkg !== "object") return false;
-  const pkgId = String(pkg._id || pkg.packageId || "").trim();
+  const pkgId = String(("_id" in pkg ? pkg._id : "") || pkg.packageId || "").trim();
   if (!pkgId) return false;
-  const st = String(pkg.status || pkg.packageStatus || "").trim();
+  const st = String(("status" in pkg ? pkg.status : "") || pkg.packageStatus || "").trim();
   if (!st || !HOLD_ELIGIBLE_PKG_STATUSES.has(st)) return false;
   const shipSt = String(pkg.shipmentStatus || "").trim();
   if (HOLD_BLOCKED_SHIP_STATUSES.has(shipSt)) return false;
   return true;
 }
 
+/** @param {import("../adminTypes.d.ts").WorkstationConfig | Record<string, unknown>} [wsCfg] */
 export function getWsScheduleDefaults(wsCfg = STATE.wsSnapshot?.config || {}) {
+  /** @param {unknown} v @param {string} fb @returns {string} */
   const validHm = (v, fb) => (typeof v === "string" && VALID_HM_RE.test(v.trim()) ? v.trim() : fb);
   const rawMax = Number(wsCfg?.maxFreightFen);
   return {
@@ -83,69 +160,69 @@ export function getWsScheduleDefaults(wsCfg = STATE.wsSnapshot?.config || {}) {
   };
 }
 
+/** @param {string | undefined} cur @returns {ReadonlyArray<readonly [string, string]>} */
 export function carrierOptionsWithCurrent(cur) {
   const c = String(cur || "").trim();
   return c && !CARRIER_OPTIONS.some(([v]) => v === c) ? [[c, c], ...CARRIER_OPTIONS] : CARRIER_OPTIONS;
 }
 
-export function renderWorkstationExceptionActions(ex) {
-  const eid = esc(ex?.id || "");
-  const wid = esc(ex?.weaverId || "");
+/** @param {import("../adminTypes.d.ts").WorkstationExceptionCard | null | undefined} ex @returns {SafeHtml} */
+export function renderWorkstationExceptionActionsSafe(ex) {
+  const eid = ex?.id || "";
+  const wid = ex?.weaverId || "";
   const freightFen = Number(ex?.suggestedFreightFen || 0);
   const hasFreightOverride = Boolean(ex?.weaverId) && Number.isFinite(freightFen) && freightFen > 0;
-  const extOrderId = esc(ex?.externalOrderId || (Array.isArray(ex?.orderIds) ? ex.orderIds[0] : "") || "");
-  const dismiss = (lbl = "知道了") => btn("btn-ghost btn-sm tap-btn", lbl, `data-resolve-ws-exc="${eid}"`);
+  const extOrderId = ex?.externalOrderId || (Array.isArray(ex?.orderIds) ? ex.orderIds[0] : "") || "";
+  const dismiss = (lbl = "知道了") => btn("btn-ghost btn-sm tap-btn", lbl, html`data-resolve-ws-exc="${eid}"`);
   switch (ex?.kind) {
     case "dispatch_ready":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-confirm-ready-wave="1" data-wave="dispatch_all" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "确认发出", html`data-confirm-ready-wave="1" data-wave="dispatch_all" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
     case "awaiting_confirm":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "确认发出", `data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "确认发出", html`data-ws-confirm-weaver="${wid}" data-ws-exc-id="${eid}"`)}${dismiss("先不发")}`);
     case "freight_over_limit":
       return hasFreightOverride
-        ? fx6(`${btn("btn-primary btn-sm tap-btn", `按 ¥${(freightFen / 100).toFixed(2)} 放行发出`, `data-ws-freight-weaver="${wid}" data-ws-freight-fen="${freightFen}" data-ws-exc-id="${eid}"`)}${dismiss("跳过")}`)
-        : fx6(`${btn("btn-soft btn-sm tap-btn", "调整运费上限", 'data-settings-sec="auto"')}${dismiss("知道了")}`);
+        ? fx6(html`${btn("btn-primary btn-sm tap-btn", `按 ¥${(freightFen / 100).toFixed(2)} 放行发出`, html`data-ws-freight-weaver="${wid}" data-ws-freight-fen="${freightFen}" data-ws-exc-id="${eid}"`)}${dismiss("跳过")}`)
+        : fx6(html`${btn("btn-soft btn-sm tap-btn", "调整运费上限", html`data-settings-sec="auto"`)}${dismiss("知道了")}`);
     case "dispatch_wal_stuck":
-      return btn("btn-danger btn-sm tap-btn", "我已在抖店核实未发出，解除锁定", `data-ws-wal-resolve="${wid}" data-ws-exc-id="${eid}"`);
+      return btn("btn-danger btn-sm tap-btn", "我已在抖店核实未发出，解除锁定", html`data-ws-wal-resolve="${wid}" data-ws-exc-id="${eid}"`);
     case "auth_expired":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "检测并恢复登录", 'data-ws-action="resume-risk-pause"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "检测并恢复登录", html`data-ws-action="resume-risk-pause"`)}${dismiss("知道了")}`);
     case "captcha":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "我已完成验证，检测并恢复", 'data-ws-action="resume-risk-pause"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "我已完成验证，检测并恢复", html`data-ws-action="resume-risk-pause"`)}${dismiss("知道了")}`);
     case "making_refund_alert":
-      return fx6(
-        `${btn("btn-danger btn-sm tap-btn", "去售后看板拦截", "data-open-aftersales")}`
-        + `${extOrderId ? btn("btn-soft btn-sm tap-btn", "透视订单进度", `data-ws-lookup-order="${extOrderId}"`) : ""}`
-        + `${dismiss("知道了")}`,
-      );
+      return fx6(html`${btn("btn-danger btn-sm tap-btn", "去售后看板拦截", html`data-open-aftersales`)}${extOrderId ? btn("btn-soft btn-sm tap-btn", "透视订单进度", html`data-ws-lookup-order="${extOrderId}"`) : ""}${dismiss("知道了")}`);
     case "dispatch_blocked": {
       if (wid) {
-        return fx6(`${btn("btn-primary btn-sm tap-btn", "重试该织女发件", `data-ws-retry-weaver="${wid}" data-ws-exc-id="${eid}"`)}${btn("btn-soft btn-sm tap-btn", "查看织女地址", `data-open-weaver-drawer="${wid}"`)}${dismiss("知道了")}`);
+        return fx6(html`${btn("btn-primary btn-sm tap-btn", "重试该织女发件", html`data-ws-retry-weaver="${wid}" data-ws-exc-id="${eid}"`)}${btn("btn-soft btn-sm tap-btn", "查看织女地址", html`data-open-weaver-drawer="${wid}"`)}${dismiss("知道了")}`);
       }
       const txt = `${String(ex?.detail || "")} ${String(ex?.title || "")}`;
       if (ex?.sourcePhase === "reconciling" || /对账|运单/.test(txt)) {
-        return fx6(`${btn("btn-primary btn-sm tap-btn", "现在对账", 'data-wave="reconcile"')}${dismiss("知道了")}`);
+        return fx6(html`${btn("btn-primary btn-sm tap-btn", "现在对账", html`data-wave="reconcile"`)}${dismiss("知道了")}`);
       }
       if (ex?.sourcePhase === "sync_orders" || /热文件夹|配对|售后表/.test(txt)) {
-        return fx6(`${btn("btn-primary btn-sm tap-btn", "扫描热文件夹", 'data-ws-action="scan-hotfolder"')}${dismiss("知道了")}`);
+        return fx6(html`${btn("btn-primary btn-sm tap-btn", "扫描热文件夹", html`data-ws-action="scan-hotfolder"`)}${dismiss("知道了")}`);
       }
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "去织女地址核对", 'data-settings-sec="weaver"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "去织女地址核对", html`data-settings-sec="weaver"`)}${dismiss("知道了")}`);
     }
     case "daily_slot_exhausted": {
       const isReconcileSlot = ex?.sourcePhase === "reconciling" || String(ex?.detail || "").includes("（reconcile）");
-      return fx6(
-        `${btn("btn-primary btn-sm tap-btn", isReconcileSlot ? "手动执行对账" : "手动补跑发件", isReconcileSlot ? 'data-wave="reconcile"' : 'data-wave="dispatch_all"')}`
-        + `${dismiss("知道了")}`,
-      );
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", isReconcileSlot ? "手动执行对账" : "手动补跑发件", isReconcileSlot ? html`data-wave="reconcile"` : html`data-wave="dispatch_all"`)}${dismiss("知道了")}`);
     }
     case "stock_mismatch":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "打开安全库存同步", "data-open-safestock")}${btn("btn-soft btn-sm tap-btn", "下载库存 .xlsx", 'data-ws-download-xlsx="stock"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "打开安全库存同步", html`data-open-safestock`)}${btn("btn-soft btn-sm tap-btn", "下载库存 .xlsx", html`data-ws-download-xlsx="stock"`)}${dismiss("知道了")}`);
     case "listing_fallback":
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "下载建品 .xlsx", `data-ws-download-xlsx="product" data-ws-sku="${esc(ex?.skuCode || "")}"`)}${btn("btn-soft btn-sm tap-btn", "去产品管理", 'data-tab="product"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "下载建品 .xlsx", html`data-ws-download-xlsx="product" data-ws-sku="${ex?.skuCode || ""}"`)}${btn("btn-soft btn-sm tap-btn", "去产品管理", html`data-tab="product"`)}${dismiss("知道了")}`);
     case "tax_redline":
-      return fx6(`${btn("btn-danger btn-sm tap-btn", "核查免税刹车线", 'data-settings-sec="more"')}${btn("btn-soft btn-sm tap-btn", "查看账单报表", 'data-settings-sec="money"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-danger btn-sm tap-btn", "核查免税刹车线", html`data-settings-sec="more"`)}${btn("btn-soft btn-sm tap-btn", "查看账单报表", html`data-settings-sec="money"`)}${dismiss("知道了")}`);
     case "system_error":
     default:
-      return fx6(`${btn("btn-primary btn-sm tap-btn", "运行系统自检", 'data-ws-run-selfcheck="full"')}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", 'data-tab="csv"')}${dismiss("知道了")}`);
+      return fx6(html`${btn("btn-primary btn-sm tap-btn", "运行系统自检", html`data-ws-run-selfcheck="full"`)}${btn("btn-soft btn-sm tap-btn", "手动导表兜底", html`data-tab="csv"`)}${dismiss("知道了")}`);
   }
+}
+
+/** @param {import("../adminTypes.d.ts").WorkstationExceptionCard | null | undefined} ex @returns {string} */
+export function renderWorkstationExceptionActions(ex) {
+  return renderSafeHtml(renderWorkstationExceptionActionsSafe(ex));
 }
 
 export function getDispatchGroups() {
@@ -192,10 +269,20 @@ export function getTaxMetrics() {
   };
 }
 
+/**
+ * @template {Record<string, unknown>} T
+ * @param {T} base
+ * @param {Record<string, unknown> | null | undefined} src
+ * @returns {T}
+ */
 function mergeDef(base, src) {
-  const out = { ...base };
-  if (src) for (const k of Object.keys(base)) if (src[k] !== undefined && src[k] !== "") out[k] = src[k];
-  return out;
+  if (!src) return { ...base };
+  return /** @type {T} */ (Object.fromEntries(
+    Object.entries(base).map(([k, defVal]) => {
+      const v = src[k];
+      return [k, v !== undefined && v !== "" ? v : defVal];
+    }),
+  ));
 }
 
 export function getSettingsDefaults() {

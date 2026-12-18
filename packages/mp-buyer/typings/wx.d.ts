@@ -1,3 +1,6 @@
+import type { BuyerProductView } from "../utils/cloud";
+
+declare global {
 interface WxErrorLike {
   errMsg?: string;
   message?: string;
@@ -49,7 +52,7 @@ interface WxLocalDevConfig {
 }
 interface BuyerCatalogCacheEntry {
   key: string;
-  products: import("../utils/cloud").BuyerProductView[];
+  products: BuyerProductView[];
   fetchedAt: number;
 }
 interface BuyerGlobalData {
@@ -61,7 +64,7 @@ interface BuyerGlobalData {
   pendingCheckoutProductId?: string;
   localDev?: WxLocalDevConfig;
   _buyerCatalogCache?: BuyerCatalogCacheEntry | null;
-  _buyerCatalogInFlight?: { key: string; promise: Promise<import("../utils/cloud").BuyerProductView[]> } | null;
+  _buyerCatalogInFlight?: { key: string; promise: Promise<BuyerProductView[]> } | null;
 }
 type WxGlobalData = BuyerGlobalData;
 interface WxApi {
@@ -77,12 +80,13 @@ interface WxApi {
   getSystemInfoSync?(): { platform?: string };
 }
 
-declare var wx: WxApi;
-declare function App<T extends Record<string, unknown> = Record<string, unknown>>(opts: T & ThisType<T>): void;
-declare function Page<
+var wx: WxApi;
+function App<T extends Record<string, unknown> = Record<string, unknown>>(opts: T & ThisType<T>): void;
+function Page<
   D extends Record<string, unknown> = Record<string, unknown>,
   T extends Record<string, unknown> = Record<string, unknown>,
 >(
   opts: T & { data?: D } & ThisType<T & { data: D; setData(patch: Record<string, unknown>, cb?: () => void): void }>,
 ): void;
-declare function getApp<T = { globalData?: BuyerGlobalData }>(): T;
+function getApp<T = { globalData?: BuyerGlobalData }>(): T;
+}

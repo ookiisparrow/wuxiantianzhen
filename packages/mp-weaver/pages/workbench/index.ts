@@ -14,7 +14,7 @@ function computePauseUntilCst(days: number, nowMs = Date.now()): number | undefi
 }
 
 function readMaxKeep(): number {
-  try { const n = Number(wx?.getStorageSync?.(MAX_KEEP_KEY)); if (n === 2 || n === 3 || n === 4) return n; } catch {}
+  try { const n = Number(wx?.getStorageSync?.(MAX_KEEP_KEY)); if (n === 2 || n === 3 || n === 4) return n; } catch (err) { console.warn("[workbench] readMaxKeep failed:", err); }
   return 3;
 }
 
@@ -85,7 +85,7 @@ createWeaverPage({
   onToggleKeepPicker() { this.setData({ showKeepPicker: !this.data.showKeepPicker, showPausePicker: false }); },
   onPickKeepMax(e: WxEvent) {
     const raw = Number(e?.currentTarget?.dataset?.count || 3), count = raw === 2 || raw === 3 || raw === 4 ? raw : 3;
-    try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch {}
+    try { wx?.setStorageSync?.(MAX_KEEP_KEY, count); } catch (err) { console.warn("[workbench] saveMaxKeep failed:", err); }
     this.setData({ maxKeepOrders: count, atKeepLimit: this.data.workCount >= count, showKeepPicker: false });
     wx?.showToast?.({ title: `手里最多留 ${count} 单`, icon: "none" });
   },

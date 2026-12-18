@@ -132,5 +132,7 @@ export function syncWeaverTabBadges(offerCount: number, redeemableSkeins: number
       if (count > 0) wx.setTabBarBadge({ index, text: String(count > 99 ? "99+" : count) });
       else wx.removeTabBarBadge({ index });
     }
-  } catch {}
+  } catch (err) {
+    console.warn("[format] syncWeaverTabBadges failed:", err);
+  }
 }

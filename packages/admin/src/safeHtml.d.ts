@@ -25,8 +25,16 @@ export interface OuterHtmlSink {
 
 export function escHtml(s: unknown): string;
 export function isSafeHtml(value: unknown): value is SafeHtml;
-export function trustedHtml(raw: string | SafeHtml): SafeHtml;
 export function html(strings: TemplateStringsArray, ...values: HtmlInterpolant[]): SafeHtml;
 export function renderSafeHtml(markup: SafeHtml): string;
 export function setHtml(el: InnerHtmlSink | null | undefined, markup: SafeHtml): void;
 export function setOuterHtml(el: OuterHtmlSink | null | undefined, markup: SafeHtml): void;
+
+export type NonDomTarget<T extends object> = T extends Node ? never : T;
+export function setDictEntry<V>(target: Record<string, V>, key: string, value: V): void;
+export function setDictEntry<V>(target: V[], key: number, value: V): void;
+export function setDictEntry<T extends object, K extends keyof T>(
+  target: NonDomTarget<T>,
+  key: K,
+  value: T[K],
+): void;

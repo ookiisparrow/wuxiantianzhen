@@ -28,16 +28,6 @@ function makeSafeHtml(raw) {
 }
 
 /**
- * Mark an already-escaped HTML fragment string as trusted SafeHtml.
- * @param {string | import("./safeHtml.d.ts").SafeHtml} raw
- * @returns {import("./safeHtml.d.ts").SafeHtml}
- */
-export function trustedHtml(raw) {
-  if (isSafeHtml(raw)) return raw;
-  return makeSafeHtml(String(raw ?? ""));
-}
-
-/**
  * @param {import("./safeHtml.d.ts").HtmlInterpolant} value
  * @returns {string}
  */
@@ -75,7 +65,7 @@ export function html(strings, ...values) {
  */
 export function renderSafeHtml(markup) {
   if (!isSafeHtml(markup)) {
-    throw new TypeError("SafeHtml sink requires a SafeHtml value from html`...` or trustedHtml(...)");
+    throw new TypeError("SafeHtml sink requires a SafeHtml value from html`...`");
   }
   return markup.raw;
 }
@@ -100,4 +90,25 @@ export function setOuterHtml(el, markup) {
   const content = renderSafeHtml(markup);
   if (!el) return;
   el.outerHTML = content;
+}
+
+/**
+ * @template {object} T
+ * @template {keyof T} K
+ * @param {import("./safeHtml.d.ts").NonDomTarget<T>} target
+ * @param {K} key
+ * @param {T[K]} value
+ */
+export function setDictEntry(target, key, value) {
+  if (!target || typeof target !== "object") {
+    throw new TypeError("setDictEntry requires a non-null object target");
+  }
+  if ((typeof Node !== "undefined" && target instanceof Node) || (typeof Element !== "undefined" && target instanceof Element)) {
+    throw new TypeError("setDictEntry refuses DOM nodes");
+  }
+  const k = String(key);
+  if (k === "__proto__" || k === "constructor" || k === "prototype" || k === "innerHTML" || k === "outerHTML" || k === "srcdoc") {
+    throw new TypeError(`setDictEntry refuses dangerous key "${k}"`);
+  }
+  /** @type {Record<PropertyKey, unknown>} */ (/** @type {unknown} */ (target))[key] = value;
 }

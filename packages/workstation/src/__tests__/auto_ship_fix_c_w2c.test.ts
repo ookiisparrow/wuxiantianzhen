@@ -14,7 +14,7 @@ import {
 import { commitDouyinImport, externalOrderIndexId, shipmentId } from "@wxtz/cloud";
 import { WorkstationAlertNotifier } from "../alertNotifier.ts";
 import { WorkstationAutopilotEngine } from "../autopilotEngine.ts";
-import { SalesChannelAdapter } from "../channelRouter.ts";
+import type { SalesChannelAdapter } from "../channelRouter.ts";
 import { DoudianEgoCdpDriver } from "../drivers/egoCdpDriver.ts";
 import { runWorkstationSelfCheck } from "../selfCheck.ts";
 import { DispatchWalStuckError, loadWorkstationState, saveWorkstationState } from "../stateStore.ts";

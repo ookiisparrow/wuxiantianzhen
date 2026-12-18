@@ -690,7 +690,7 @@ test("L2-10 / L7-01: corrupt queue.json raises critical alert and separate dead_
         "corrupt queue.json must trigger a critical webhook alert",
       );
     } finally {
-      ws.closeTransport();
+      await ws.closeTransport();
       ws.wsHub.closeAll();
     }
 
@@ -812,7 +812,7 @@ test("L3-08 (process crash & restart storm): uncaughtException/unhandledRejectio
           );
         }
       } finally {
-        ws.closeTransport();
+        await ws.closeTransport();
         ws.wsHub.closeAll();
       }
     }
